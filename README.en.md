@@ -1,6 +1,9 @@
 <div align="center">
 
-<img src="assets/banner.png" alt="klaw-lean4 — Korean Law Compiler &amp; Lean 4 Formal Verifier" width="100%" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg" />
+  <img src="assets/banner-light.svg" alt="klaw-lean4 — Korean Law Compiler &amp; Lean 4 Formal Verifier" width="100%" />
+</picture>
 
 # klaw-lean4
 
