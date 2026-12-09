@@ -346,6 +346,8 @@ def emit(tables, out, write_if_changed):
         L.append("end KLawC.Brackets\n")
         write_if_changed(os.path.join(out, "lean", "KLawC", "Brackets", f"{I}.lean"), "\n".join(L))
         mods.append(f"KLawC.Brackets.{I}")
+    # 표가 사라진 법령의 옛 모듈을 지운다 (Laws/·Refs/·Shards/ 와 같은 방식: 증분 빌드에 낡은 파일이 남지 않게)
+    klawc._prune_stale_lean(os.path.join(out, "lean", "KLawC", "Brackets"), {m.rsplit(".", 1)[1] + ".lean" for m in mods})
     return mods
 
 
@@ -379,4 +381,13 @@ if __name__ == "__main__":
     assert [r["lo"] for r in read_table(hb)["rows"]] == [0, 10000000]  # 머리줄 뒤 ├ 없음
     tb = read_table(hb.replace("1천만원 이하", "1천만원 미만"))
     assert [f["kind"] for f in check(tb)] == ["bracketGap"]  # 1천만원 한 점이 빔
+    import sys, tempfile
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import klawc
+    with tempfile.TemporaryDirectory() as d:  # 표가 없어진 법령의 옛 모듈은 지우고 다른 파일은 둔다
+        bd = os.path.join(d, "lean", "KLawC", "Brackets")
+        os.makedirs(bd)
+        for fn in ("Lold.lean", "keep.txt"):
+            open(os.path.join(bd, fn), "w").close()
+        assert emit([], d, klawc.write_if_changed) == [] and os.listdir(bd) == ["keep.txt"]
     print("ktax ok")
