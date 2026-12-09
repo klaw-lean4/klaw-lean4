@@ -12,24 +12,30 @@
 ## 구조 한눈에
 
 ```
-원문 XML ─▶ [1 parse] ─▶ [2 resolve] ─▶ [3 check] ──────────────▶ Lean: Refs/*.lean   (인용이 실제로 존재함)
-                │                                                  Laws/*.lean   (조문 골격)
-                └▶ [5 lex] ─▶ [6 parse: Earley+SPPF] ─▶ [7 IR 검사] ─▶ Lean: Checks/C*.lean (충돌 증인)
-                                                                    Checks/F*.lean (적합 요건으로 해소, 일반 정리)
-                                                                    Checks/K*.lean (무모순 인증서)
-                                                                    Checks/Q*.lean (수치 구간 모순)
-                                                                    Checks/T*.lean (법률유보 타입 오류 후보)
+원문 XML ─▶ [1 parse] ─▶ [2 resolve] ─▶ [3 check] ──────────────▶ Lean: Refs/R*.lean    (버킷 단위 인용 존재 증명)
+                │                                                  Laws/B*.lean    (버킷 단위 조문 골격)
+                └▶ [5 lex] ─▶ [6 parse: Earley+SPPF] ─▶ [7 IR 검사] ─▶ Lean: Checks/C*.lean  (충돌 증인·무조건 충돌)
+                                                                    Checks/F*.lean  (적합 요건으로 해소, 일반 정리)
+                                                                    Checks/R*.lean  (행위 한정어 공존, 일반 정리)
+                                                                    Checks/K*.lean  (무모순 인증서)
+                                                                    Checks/Q*.lean  (수치 구간 모순)
+                                                                    Checks/P*.lean, W*.lean (과태료 상한 초과·이내)
+                                                                    Checks/Z*.lean  (기한 차이 제약 Farkas 인증서)
+                                                                    Checks/T*.lean  (법률유보 타입 오류 후보)
+                                                                    Shards/S*.lean  (400모듈 단위 샤드·공리 감사)
 ```
 
 | 디렉터리 | 내용 |
 |---|---|
 | `ksem/` | 주 파이프라인(클라우드 판). 전처리, 링커, 문장 문법, IR 검사, Lean 생성 |
+| `ksem/_ksem_fast.c` | Earley·SPPF·의미 평가 가속용 C 확장. 순수 파이썬 경로와 동치이며 툴체인이 없으면 자동으로 파이썬 경로로 폴백합니다 |
+| `ksem/knp.py`, `ksem/kfine.py` | Kiwi 0.25.1 기반 형태소 명사구 층(템플릿·디스크 캐시), 본문·별표 과태료 금액과 상한 추출·대조 |
 | `ksem/kamend.py`, `ksem/fidelity.py` | 개정문을 이전 본문에 적용해 통합본과 대조, 규범 레코드가 원문 절과 맞는지 검사 |
 | `ksem/analysis.py` | 컴파일러 분석 기법 모음(문법 린트, SCC, 지배자, 도달 정의, Datalog, Farkas 인증서 등). 기법별 상태는 [docs/RIGOR.md](docs/RIGOR.md) 11절 |
-| `compiler/` | 맥 판 앞단과 링커. 실데이터에 맞춰 다듬었고 골격 인식률은 99.86%입니다. `ksem`과 N-버전 교차검증을 합니다 |
+| `compiler/` | 맥 판 앞단과 링커. `--jobs` 병렬 실행을 지원하고 골격 인식률은 99.86%입니다. `ksem/merge_report.py`로 인용 오류·조문 수·위임·정의 충돌 4종 교차검증을 합니다 |
 | `lean/` | 손으로 쓴 Lean 커널과 증명 예시. `lake build` |
 | `pilot/` | v0.1 시범판. 헌법·국회법의 의결 정족수를 손으로 형식화했고, 실제 탄핵 표결 5건을 테스트로 씁니다 |
-| `tests/` | 회귀 테스트, 기법별 시험, 손으로 쓴 견본 XML. `test_benchmark.py`는 합성 견본(`samples/sample_ext/`)으로 결함 종류별 재현율·정밀도와 증분 실행의 동치를 확인합니다 |
+| `tests/` | 회귀 테스트, 기법별 시험, 손으로 쓴 견본 XML. `test_benchmark.py`(합성 견본 `samples/sample_ext/` 재현율·정밀도·증분 동치), `test_audit_counterexamples.py`(감사 반례·건전성 검증), `test_perf_equiv.py`(C 확장·템플릿 캐시·병렬·증분 동치 및 경계 조건 시험)을 포함합니다 |
 | `scripts/check.sh` | 전체 검사. CI도 이 스크립트를 돌립니다 |
 | `scripts/render_review.py` | 발견을 검토 카드로 만들고, 두 스냅샷의 발견 차이를 보고합니다 |
 | `docs/` | [ROADMAP.md](docs/ROADMAP.md)(로드맵), [RIGOR.md](docs/RIGOR.md)(엄밀성 설계), [REVIEW.md](docs/REVIEW.md)(검토 흐름), `reading/`(정독 노트) |
@@ -38,14 +44,14 @@
 
 | 단계 | 하는 일 | 코드 |
 |---|---|---|
-| 1 parse | 법령·자치법규·행정규칙 XML을 조/항/호/목 트리로 읽습니다. 호가지번호(제1호의2), 6자리 조례 조문번호, 본문만 있는 조문도 처리합니다 | `klawc.py: parse_law_xml`, `articles_from_text` |
-| 2 resolve (링커) | "「민법」 제3조", "같은 법", "이 영", "「X」 중 제N조", "제2항제3호" 같은 상대 인용과 "제1조부터 제3조까지 및" 같은 이어지는 목록을 해석합니다. 대상 법이 모호하면 후보를 남깁니다 | `klawc.py: resolve`, `CITE`, `REL_PI`, `LIST_GAP`, `bare_law_before` |
-| 3 check (구조) | 없는 조·항·호나 삭제된 조문 인용, 중복 조문, 위임 미이행 후보, 준용 순환(항 단위, "~를 준용한다"의 목적어만), 부칙 시행일 충돌 | `klawc.py: check`, `tarjan` |
+| 1 parse | 법령·자치법규·행정규칙 XML과 별표를 조/항/호/목 트리로 읽습니다. 호가지번호(제1호의2), 6자리 조례 조문번호, 본문만 있는 조문, 조문별 시행일(`--date`) 필터를 처리하고 Text 층 원문 왕복(`roundtrip`)을 검증합니다 | `klawc.py: parse_law_xml`, `articles_from_text`, `parse_annex` |
+| 2 resolve (링커) | "「민법」 제3조", "같은 법", "이 영", "「X」 중 제N조", "제2항제3호", 목(目)·항 없는 조의 호·별표 인용과 "제1조부터 제3조까지 및" 범위(`art_range`)·목록을 해석합니다. 대상 법이 모호하면 후보를 남깁니다 | `klawc.py: resolve`, `CITE`, `REL_PI`, `LIST_GAP`, `bare_law_before` |
+| 3 check (구조) | 없는 조·항·호·목·별표나 삭제된 조·항 인용(A), 항 없는 조의 호 인용, 중복 조문, 지배자 트리 위임 사슬과 위임 미이행 후보, 준용 순환(항 단위, "~를 준용한다"의 목적어만), 부칙 시행일 충돌 | `klawc.py: check`, `tarjan` |
 | 헌재 대조 | 위헌·헌법불합치 결정이 난 조문이 아직 원문에 있는지, 개선입법 시한이 지났는지 봅니다 | `klawc.py: detc_check` |
 | 5 lex | 인용, 괄호, 서술어 패턴을 정규식으로 토큰으로 나눕니다. 술어 표(`PRED_RULES`)와 조사(받침)를 분석합니다 | `ksem.py: lex_refs`, `lex_pred`, `tags` |
-| 6 parse | 격자(lattice) 단어 태깅 → 문맥자유문법 + Earley → 이진화 SPPF → 집합 값 속성 평가(lazy K-best). 비용이 같고 IR이 다른 해는 **읽기(reading)**로 남깁니다 | `ksem.py: R`(문법), `earley`, `evaluate`, `rank` |
-| 7 IR 검사 | 규범 IR(주체, 양상, 행위, 조건, 예외)을 법령 가족별로 모아 의무·금지 충돌을 찾습니다. 단서, "불구하고", 묵시적 특별규정, 적합 요건으로 해소합니다. 수치 구간, 정의 불일치, 법률유보도 봅니다 | `ksemcheck.py: check_norm_shard`, `resolved`, `check_qty_shard`, `check_def_shard` |
-| emit | 결과를 Lean 정리로 만듭니다. 바뀐 모듈만 다시 쓰므로 `lake build`가 증분 빌드됩니다 | `klawc.py: emit`, `ksemcheck.py: emit_checks` |
+| 6 parse | 격자(lattice) 단어 태깅 → 문맥자유문법 + Earley → 이진화 SPPF → 집합 값 속성 평가(lazy K-best). `_ksem_fast.c` C 확장(순수 파이썬 동치·자동 폴백)으로 가속하고, 비용이 같고 IR이 다른 해는 **읽기(reading)**로 남기며 절단 시 `readings_truncated`를 기록합니다 | `ksem.py: R`(문법), `earley`, `evaluate`, `rank`, `_ksem_fast.c` |
+| 7 IR 검사 | `knp.py` 명사구 층(범위 모호성 읽기 보존)을 포함해 규범 IR(주체, 양상, 행위, 조건, 예외)을 LPT 스케줄링 병렬로 검사합니다. `다음 각 호` 열거·조응어·준용 치환(`"A"는 "B"로 본다`), 스코프 도달 정의·호 라벨 동치, 수치 구간, 과태료 상한(`kfine.py`), 기한 차이 제약 Farkas 인증서(`Checks/Z*`), 법률유보를 봅니다 | `ksemcheck.py: check_norm_shard`, `resolved`, `check_qty_shard`, `check_def_shard`, `deadlines` |
+| emit | 법령·인용을 버킷(`Laws/B*`, `Refs/R*`)으로 묶고 400모듈 단위 샤드(`Shards/S*`)마다 공리 감사를 둡니다. `--incremental`은 무변경 건너뛰기와 `--detc`·인자 변화를 감지합니다 | `klawc.py: emit`, `ksemcheck.py: emit_checks` |
 
 등급:
 - **A**: 구조 결함. 커널이 표를 계산해 확인합니다.
@@ -58,9 +64,9 @@
 | 파일 | 내용 |
 |---|---|
 | `Core/Level.lean` | 위계(`Level`)와 상하 관계 `above`. 비반사성, 이행성 증명 |
-| `Core/Refs.lean` | 조문 트리(균형 BST `ATree`), 인용 `Ref`, `Ref.ok`(인용 대상이 있고 살아 있음). 링커 출력 전체를 이 판정으로 커널이 검사합니다 |
-| `Core/Deontic.lean` | 규범 = 양상, 행위, 조건 원자, 예외 원자. `clash`(충돌), `clash_all`(무조건 충돌), `consistent_of_check`(2^n 배정 열거로 "모든 상황에서 무모순" 증명), `clash_false_of_contra`(서로 반대인 조건 리터럴이 있으면 원자 수와 무관하게 무모순) |
-| `Core/Arith.lean` | 수치 구간 `Iv`, `disjoint_sound`(겹치지 않는 두 구간은 동시에 만족할 수 없음), 위계별 법률유보 타입 |
+| `Core/Refs.lean` | 조문 트리(균형 BST `ATree`), 인용 `Ref`, `Ref.ok`(목·항 없는 조의 호·삭제된 항·별표 존재와 발신 조문 생존 확인), 단형 생성 보조자(`mkP2`, `cA`, `appA` 등). 링커 출력 전체를 이 판정으로 커널이 검사합니다 |
+| `Core/Deontic.lean` | 규범 = 양상, 행위, 조건 원자, 예외 원자. `clash`(충돌), `clash_all`(무조건 충돌), `consistent_of_check`(2^n 배정 열거로 "모든 상황에서 무모순" 증명), `clash_false_of_contra`·`clash_false_of_cond_exc`·`clash_false_of_exc_cond`·`clash_false_of_self_contra`(서로 반대인 조건·예외 리터럴이 있으면 원자 수와 무관하게 무모순) |
+| `Core/Arith.lean` | 수치 구간 `Iv`, `disjoint_sound`, 유리수 열린·닫힌 구간 `memQ`·`disjointQ_sound`(겹치지 않는 두 구간은 동시에 만족할 수 없음), 위계별 법률유보 타입 |
 | `Core/Farkas.lean` | 선형 제약의 Farkas 인증서 검사 `check`와 건전성 정리 `check_sound`. 파이썬이 찾은 기한·금액 모순을 커널이 다시 확인합니다 |
 | `Core/Fine.lean` | 과태료 금액과 상한 `Fine`, `Fine.all_within` |
 | `Core/Readings.lean` | "모든 읽기에서", "어떤 읽기에서" 진술 |
@@ -71,7 +77,7 @@
 | `Theories/GraphCheck.lean` | 도달·고립 계산의 결정 함수. `check.sh` 7c가 파이썬 Datalog 결과와 맞대어 봅니다 |
 | `Theories/Consistency.lean` | 충돌은 `Bool` 계산 결과일 뿐입니다. 언제나 충돌하는 규범 쌍이 있어도(`conflicting_pair_exists`) Lean 논리에는 모순이 들어오지 않습니다 |
 | `Examples/Yaksa.lean` | 실제 예: 약사법 제21조의2제2항. ① 원자를 서로 독립으로 보면 충돌 증인이 있고, ② 적합 제약 아래서는 문법이 내는 **모든 읽기**에서 충돌이 없습니다 |
-| `AuditCmd.lean`, `Audit.lean` | 공리 감사. `KLawC`의 모든 선언이 `propext`, `Classical.choice`, `Quot.sound`만 쓰는지 빌드 중에 확인합니다. 생성 프로젝트는 모듈을 400개씩 샤드(`KLawC/Shards/S*.lean`)로 묶고 샤드마다 감사합니다 |
+| `AuditCmd.lean`, `Audit.lean` | 공리 감사. `KLawC`의 모든 선언(`private` 포함)이 `propext`, `Classical.choice`, `Quot.sound`만 쓰는지 빌드 중에 확인합니다. `Init`/`Std`/`Lean` 모듈 스캔을 건너뛰어 샤드별 감사를 가속하며, 생성 프로젝트는 모듈을 400개씩 샤드(`KLawC/Shards/S*.lean`)로 묶고 샤드마다 감사합니다 |
 
 모든 증명은 `sorry`와 `native_decide` 없이 커널 `decide`나 일반 정리로 닫힙니다.
 
@@ -97,9 +103,13 @@ python3 ksem/klawc.py all --raw tests/samples/sample --out /tmp/kx --incremental
 # 발견을 검토 카드로, 두 실행의 발견 차이를 보고서로
 python3 scripts/render_review.py --build /tmp/kx --out /tmp/kx/REVIEW_CARDS.md
 python3 scripts/render_review.py --diff /tmp/old /tmp/kx --out /tmp/diff.md
+
+# 앞단(compiler/) 병렬 실행과 ksem 교차 검증 리포트
+python3 compiler/build.py --snapshot /tmp/snap --out /tmp/fe --jobs 4
+python3 ksem/merge_report.py --fe /tmp/fe --sem /tmp/kx --out /tmp/kx/REPORT.md
 ```
 
-실데이터는 `--raw <법령 body 디렉터리>`로 넣습니다. 자치법규는 `--context <법률 body>`로 상위법을 문맥으로 줍니다. 문장층 결과는 `ksem.py` 해시를 키로 캐시되므로, 검사 단계만 고치면 캐시를 그대로 다시 씁니다.
+실데이터는 `--raw <법령 body 디렉터리>`로 넣습니다. 자치법규는 `--context <법률 body>`로 상위법을 문맥으로 줍니다. 문장층 결과는 `ksem.py`와 `_ksem_fast.c` 해시를 키로 캐시되므로, 검사 단계만 고치면 캐시를 그대로 다시 씁니다.
 
 ## 지금까지의 결과 (2026-12-09 스냅샷)
 
@@ -113,6 +123,9 @@ python3 scripts/render_review.py --diff /tmp/old /tmp/kx --out /tmp/diff.md
   - 원문 대조로 확인한 정의 충돌:
     - 고흥군 100원 택시 조례와 같은 조례 시행규칙의 "마을 대표자" (운영위원장 / 이·반장)
     - 계룡시 상수도 급수 조례와 그 시행규칙의 "급수공사" (공사 / 설비)
+- **로드맵 Phase 1~4 검증 ([docs/ROADMAP.md](docs/ROADMAP.md))**
+  - `scripts/check.sh`(`CHECK OK`, 공리 감사 487개 선언) 및 `lake env leanchecker --fresh KLawC` 통과
+  - 실데이터 조각(법률 79건, `--part 0/64`): 문장 IR 98.23%(14,111 / 14,365), 유효 인용 8,029 / 8,085, 생성 Lean 522개 작업·샤드 2개 공리 감사 통과, 주체·대상 명사구 파싱 87.8%·83.8%, 규범 레코드 충실도 하한 85.8%
 
 ## 한계
 
