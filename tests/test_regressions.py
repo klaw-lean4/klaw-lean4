@@ -203,4 +203,9 @@ assert kfine.table_fines("┃ │ (100억원 초과,   ┃\n┃ │ 1,000억원 
 # #37 리뷰: 줄바꿈된 '이상' 기준, 이름표 붙은 '과태료: N원 이하'
 assert kfine.table_fines("│100억원 │\n│이상 200억원 미만: 10만원 │") == [100_000]
 assert kfine.table_fines("│과태료: 100만원 이하│") == [1_000_000]
+# 리뷰 사고 절차 문서와 Claude 스킬은 본문이 같다 (#47 리뷰: 한쪽만 고쳐져 어긋나지 않게)
+_bd = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "BRAINSTORMING.md"), encoding="utf-8").read()
+_sk = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".claude", "skills", "brainstorming", "SKILL.md"), encoding="utf-8").read()
+_strip = lambda t: [ln for ln in t[t.index("# 발산 뒤 수렴"):].split("\n") if "같은 내용을" not in ln]
+assert _strip(_bd) == _strip(_sk), "docs/BRAINSTORMING.md 와 .claude/skills/brainstorming/SKILL.md 본문이 다르다"
 print("ok5")
