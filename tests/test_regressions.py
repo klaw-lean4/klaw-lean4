@@ -74,3 +74,14 @@ assert not [f for f in klawc.check([a], refs, dl, j)[0] if f["kind"] == "junyong
 # 적합 요건 탐지 (Lean fit_resolves 로 해소되는 쌍)
 assert ksemcheck.FIT_RX.search("그내용을검토하여이법에적합")
 print("ok3")
+
+# 문장 안의 예외("직접 진료하지 아니하고는")는 예외 원자다. 빠뜨리면 무조건 금지로 읽혀 B 등급 오탐이 난다 (산림보호법 제21조의12②)
+_law = {"id": "9", "name": "시험법", "kind": "", "articles": []}
+_res = [{"ok": True, "role": "main", "unit": "para", "art": 1000, "para": 2, "item": 0, "sent": 0, "text": "t", "refs": [],
+         "readings": 1, "ir": [{"mod": "PROH", "subj": "나무의사", "obj": "처방전등", "verb": "발급", "conds": [],
+                                "excs": ["자기가 직접 진료하지 아니하고는"], "args": []}]}]
+_n = ksemcheck.law_records(_law, _res, {"fam": "f", "level": 1})[0][0]
+assert _n["excs"] and "진료" in _n["excs"][0], _n["excs"]
+# 한정어 비교: 금지의 한정어가 의무 쪽에 없으면 공존 (Restrict.coexist), 모두 있으면 피할 수 없음
+assert not ksemcheck.covers([], ["화물창에"]) and ksemcheck.covers(["개체별로"], [])
+print("ok4")

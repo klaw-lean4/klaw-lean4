@@ -64,6 +64,7 @@
 | `Core/Readings.lean` | "모든 읽기에서", "어떤 읽기에서" 진술 |
 | `Core/OpenTexture.lean` | 불확정 개념을 해석하지 않은 상수로 두는 곳. `opaque`는 이 파일에서만 씁니다 |
 | `Theories/Fit.lean` | **일반 정리 `fit_resolves`**: "이 법에 적합하면 ~하여야 한다"는, '적합'이 금지 조건과 양립할 수 없다는 제약 아래서는 같은 법의 금지 규범과 *어떤 상황에서도* 충돌하지 않습니다. 열거 없이 한 번 증명하고, 생성된 `Checks/F*.lean`은 이 정리를 적용만 합니다 |
+| `Theories/Restrict.lean` | 행위 한정어 정리. 금지 쪽에만 있는 한정어가 있으면 의무를 지키면서 금지를 피하는 이행이 있고(`coexist`), 금지의 한정어가 모두 의무 쪽에 있으면 피할 수 없습니다(`unavoidable`) |
 | `Theories/Consistency.lean` | 충돌은 `Bool` 계산 결과일 뿐입니다. 언제나 충돌하는 규범 쌍이 있어도(`conflicting_pair_exists`) Lean 논리에는 모순이 들어오지 않습니다 |
 | `Examples/Yaksa.lean` | 실제 예: 약사법 제21조의2제2항. ① 원자를 서로 독립으로 보면 충돌 증인이 있고, ② 적합 제약 아래서는 문법이 내는 **모든 읽기**에서 충돌이 없습니다 |
 | `AuditCmd.lean`, `Audit.lean` | 공리 감사. `KLawC`의 모든 선언이 `propext`, `Classical.choice`, `Quot.sound`만 쓰는지 빌드 중에 확인합니다 |
@@ -94,8 +95,8 @@ python3 ksem/granularity.py /tmp/kx
 - **법률 등 5,637건**
   - 골격 인식률 99.86%, 인용 해석률 97.9%, 문장 IR 98.4% (1,167,585 단위)
   - Lean 11,225 모듈 빌드 통과, sorry 0
-  - 충돌 후보 435건 (C). 46건은 `fit_resolves`로 해소가 증명됨
-  - 세분도 기준선: 충돌 후보 가운데 불투명 원자 없이 판정할 수 있는 것은 0건입니다. 아직 확정 모순이 없는 데는 이 거친 세분도의 몫이 큽니다([RIGOR.md 12절](docs/RIGOR.md))
+  - 충돌 후보: 처음 435건(조문 쌍 147). 46건은 `fit_resolves`로 해소가 증명됨
+  - 행위 한정어(곳·때·방법)를 비교한 뒤 27건(조문 쌍 15, 모두 C). 138쌍은 함께 지킬 수 있는 이행이 있음을 `Restrict.coexist`로 보였습니다([RIGOR.md 12절](docs/RIGOR.md))
 - **자치법규 17,242건 (1차분)**
   - 문장 IR 96.95%
   - 원문 대조로 확인한 정의 충돌:

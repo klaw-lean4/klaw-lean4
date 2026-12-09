@@ -72,6 +72,10 @@ POS, NEG = {"OBL", "PERM"}, {"PROH", "NOPOWER"}
 DEONTIC = POS | NEG
 NEG_RX = re.compile(r"(?:이|가)?\s*(?:아닌|아니한|않은|없는|아니하는|않는)\s*(경우|때)$")
 
+# 문장 안의 예외: "직접 진료하지 아니하고는", "다음 각 호의 경우를 제외하고는". 이 원자가 참이면 규범이 적용되지 않는다.
+# ("…에도 불구하고"는 예외가 아니라 우선순위 표지이므로 여기에 넣지 않는다.)
+INLINE_EXC_RX = re.compile(r"(?:아니하고는|않고는|아니하고서는|제외하고는|제외하고|외에는|아니면)$")
+
 def norm_np(s):
     if not s:
         return ""
@@ -221,7 +225,8 @@ def law_records(law, res, ctx):
                 continue
             n = {**base, "mod": mod, "conds": [cond_atom(c) for c in ir.get("conds", [])],
                  "overrides": ir.get("excs", []),
-                 "excs": exempt.get((r["art"], r["para"], r["item"], r["sent"]), []) if r["role"] == "main" else [],
+                 "excs": (exempt.get((r["art"], r["para"], r["item"], r["sent"]), []) if r["role"] == "main" else [])
+                         + [canon(e) for e in ir.get("excs", []) if INLINE_EXC_RX.search(e.strip())],
                  "refs": r.get("refs", [])}
             norms.append(n)
             if ri == 0 and lv >= 2 and mod in ("OBL", "PROH", "NOPOWER") and not art_basis[r["art"]] \
@@ -429,6 +434,12 @@ def resolved(a, b):
             return "묵시적 특별규정 (요건이 더 구체적인 쪽이 우선)"
     return None
 
+RESTRICT_WHY = "금지 쪽 한정어 가운데 의무·허용 쪽에 없는 것이 있다: 그 한정어를 만족하지 않는 방법으로 이행하면 둘 다 지킨다 (Lean Restrict.coexist, 한정어 원자를 해석하지 않을 때)"
+
+def covers(pos_qual, neg_qual):
+    """금지의 한정어가 모두 의무·허용 쪽에도 있는가 (Lean Restrict.covers)."""
+    return set(neg_qual) <= set(pos_qual)
+
 def sig(n):
     return (n["mod"], tuple(tuple(c) for c in n["conds"]), tuple(n["excs"]))
 
@@ -486,14 +497,19 @@ def check_norm_shard(path, stats):
                                 rp["act"] = a["act"]
                             resolved_pairs.append(rp)
                             continue
+                        # 한정어(곳·때·방법) 비교: a 는 의무·허용, b 는 금지·권한없음 쪽이다.
+                        if not covers(a.get("qual", []), b.get("qual", [])):
+                            resolved_pairs.append({"a": brief(a), "b": brief(b), "why": RESTRICT_WHY,
+                                                   "qa": a.get("qual", []), "qb": b.get("qual", [])})
+                            continue
                         if emitted >= PAIR_CAP:
                             extra += 1
                             continue
                         emitted += 1
                         uncond = not a["conds"] and not b["conds"] and not a["excs"] and not b["excs"]
-                        # B(모든 상황에서 충돌)는 두 규범이 '똑같은 행위'를 말할 때만: 목적어 전체 문구와 부사어 한정이 같아야 한다.
-                        # 머리 명사·동사만 같고 한정어가 다르면 다른 행위일 수 있다 → C(읽기에 따라)
-                        same_act = bool(a.get("obj_raw")) and a.get("obj_raw") == b.get("obj_raw") and a.get("qual") == b.get("qual")
+                        # B(모든 상황에서 충돌)는 두 규범이 같은 행위를 말할 때만: 목적어 문구가 같고, 금지의 한정어가
+                        # 의무·허용 쪽에 모두 있어야 한다(Restrict.unavoidable: 의무를 지키는 모든 이행이 금지에 걸림).
+                        same_act = bool(a.get("obj_raw")) and a.get("obj_raw") == b.get("obj_raw")
                         uncond = uncond and same_act
                         ambig = a["readings"] > 1 or b["readings"] > 1
                         conflicts.append({
@@ -683,8 +699,21 @@ def emit_checks(conflicts, certs, qconf, typing, out, write, res_pairs=()):
                 f"  fun v h => fit_resolves _ _ {fa} (by decide) v h\n"]
     fits = [r for r in res_pairs if r.get("a_full") is not None]
 
+    def r_restrict(k, r, mod):
+        qa = ", ".join(str(atom("Q:" + x)) for x in r["qa"])
+        qb = ", ".join(str(atom("Q:" + x)) for x in r["qb"])
+        a, b = r["a"], r["b"]
+        r["lean"] = f"KLawC.Checks.{mod}.r{k}_coexist"
+        return [f"/-- [공존·한정어] 「{lean_doc(a['law'])}」 {a['art']}: {lean_doc(a['text'][:200])}\n"
+                f"  「{lean_doc(b['law'])}」 {b['art']}: {lean_doc(b['text'][:200])}\n"
+                f"  금지 쪽에만 있는 한정어를 만족하지 않는 이행이 의무·허용을 지키면서 금지를 피한다. -/",
+                f"theorem r{k}_coexist : ∃ w : Nat → Bool, KLawC.Restrict.meets w [{qa}] = true ∧ KLawC.Restrict.meets w [{qb}] = false :=\n"
+                f"  KLawC.Restrict.coexist _ _ (by decide)\n"]
+    restricts = [r for r in res_pairs if r.get("why") == RESTRICT_WHY]
+
     flush("C", conflicts, r_conflict)
     flush("F", fits, r_fit)
+    flush("R", restricts, r_restrict)
     flush("K", certs_ok, r_cert)
     flush("Q", qconf, r_qty)
     flush("T", typing, r_typing)
