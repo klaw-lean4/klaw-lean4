@@ -48,7 +48,8 @@ def value(s):
     s = s.strip()
     m = re.fullmatch(r"(\d[\d,]*\s*[천만]?)\s*분\s*의\s*(\d+(?:\.\d+)?)", s)
     if m:
-        return "rate", Fraction(m.group(2)) / krw(m.group(1))
+        d = krw(m.group(1))
+        return ("rate", Fraction(m.group(2)) / d) if d else None  # '0분의 1' 은 수가 아니다
     m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(?:퍼센트|%|％)", s)
     if m:
         return "rate", Fraction(m.group(1)) / 100
@@ -286,6 +287,7 @@ if __name__ == "__main__":
     assert value("50%") == ("rate", Fraction(1, 2))
     assert value("30억원") == ("won", 3 * 10**9)
     assert value("다음 각 호의 구분에 따른 비율") is None
+    assert value("0분의 10") is None
     t = "자산의 100분의 30의 범위에서 대통령령으로 정하는 비율 이상을 보유하여야 한다."
     assert caps_for(t, "비율") == [("rate", [(True, False, Fraction(3, 10))], "100분의 30의 범위에서 대통령령으로 정하는 비율", "자산의")]
     assert caps_for("100분의 5 이상의 범위에서 대통령령으로 정하는 비율", "비율")[0][1] == [(False, False, Fraction(1, 20))]

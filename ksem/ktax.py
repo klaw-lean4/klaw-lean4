@@ -60,11 +60,15 @@ BASE = re.compile(r"^\s*\(?\s*(" + NUMK + r")원\s*\+")
 
 
 def rate(m):
-    """RATE 일치 → (분자, 분모) 정수. '1,000분의 1.5' → (15, 10000), '24퍼센트' → (24, 100)."""
+    """RATE 일치 → (분자, 분모) 정수. '1,000분의 1.5' → (15, 10000), '24퍼센트' → (24, 100).
+    '0분의 1' 처럼 분모가 0이면 수가 아니므로 None."""
     if m.group(3):
         r = Fraction(m.group(3)) / 100
     else:
-        r = Fraction(m.group(2)) / krw(m.group(1))
+        d = krw(m.group(1))
+        if d == 0:
+            return None
+        r = Fraction(m.group(2)) / d
     return r.numerator, r.denominator
 
 
@@ -123,7 +127,10 @@ def parse_formula(cell, header, lo):
         return None, "operator"
     base = krw(bm.group(1)) if bm else 0
     if rates:
-        num, den = rate(rates[0])
+        nd = rate(rates[0])
+        if nd is None:
+            return None, "zeroDenominator"
+        num, den = nd
         if th:
             return (base, krw(th.group(1)), num, den), None
         if bm:
@@ -375,6 +382,7 @@ if __name__ == "__main__":
     assert parse_formula("초과배당금액 × 100분의 14", "", 0)[0] == (0, 0, 7, 50)
     assert parse_formula("84만원 + (과세표준 - 1,400만원) × 15%", "", 0)[0] == (840000, 14000000, 3, 20)
     assert parse_formula("100분의 4 2)", "", 0) == (None, "splitNumber")
+    assert parse_formula("과세표준의 0분의 10", "", 0) == (None, "zeroDenominator")
     assert _join(["500억원 이", "하"]) == "500억원 이하"
     assert _join(["1억7천406만원 ＋ (5억원을 초과하는 금액 × 100분의 4", "2)"]).endswith("100분의 42)")
     hb = "┌──┬──┐\n│과세표준│세율│\n│1천만원 이하│과세표준의 6%│\n├──┼──┤\n│1천만원 초과│60만원 + (1천만원을 초과하는 금액의 15%)│\n└──┴──┘"
