@@ -157,13 +157,23 @@ _dl2["annexes"] = [{"kind": 1, "code": 7000, "title": "과태료의 부과기준
     "┠────┼────┼────┨\n┃타. 관리의무를 이행하지 않은 경우 │법 제98조의 │1500만원 ┃\n\n\n┃ │2제1호 │ ┃\n┠────┼────┼────┨\n┃하. 신고하지 않은 경우 │법 제99조 │300만원 ┃\n┠────┼────┼────┨"}]
 _fs2 = kfine.check_fines([_pl2, _dl2], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])
 assert sorted((f["amount"], f["cap"], f["src"]) for f in _fs2) == [(3_000_000, 5_000_000, "annex-row"), (15_000_000, 20_000_000, "annex-row")], _fs2
-# 가로줄도 칸 경계 줄도 없어 여러 행이 이어지면(상한이 둘 이상) 행 상한을 쓰지 않고 본문 인용 상한으로 돌아간다 (#43 리뷰)
+# 가로줄도 칸 경계 줄도 없이 빈 줄로만 나눈 표: '가.' '나.' 항목 표지에서 새 행이 시작되어 행마다 자기 근거 상한을 쓴다 (#43 리뷰)
 _dl3 = L("44", "근거시험법 시행령", [A(89000, "제89조 법 제99조에 따른 과태료의 부과기준은 별표 7과 같다.")])
 _dl3["kind"] = "대통령령"
 _dl3["annexes"] = [{"kind": 1, "code": 7000, "title": "과태료의 부과기준", "text":
     "┃가. 신고 위반 │법 제99조 │300만원 ┃\n\n┃나. 관리 위반 │법 제98조의2 │1500만원 ┃"}]
 _fs3 = kfine.check_fines([_pl2, _dl3], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])
-assert sorted((f["amount"], f["cap"], f["src"], f["ambiguous"]) for f in _fs3) == [(3_000_000, 5_000_000, "annex-cited", True), (15_000_000, 5_000_000, "annex-cited", True)], _fs3
+assert sorted((f["amount"], f["cap"], f["src"], f["ambiguous"]) for f in _fs3) == [(3_000_000, 5_000_000, "annex-row", False), (15_000_000, 20_000_000, "annex-row", False)], _fs3
+# 한 행 안에 세로로 쌓인 1차·2차·3차 금액 줄은 표지가 없으므로 같은 행으로 잇는다 (#43 리뷰: 실데이터 표본)
+_t4 = "┃가. 신고 위반 │법 제99조 │100만원 ┃\n┃ │ │200만원 ┃\n┃ │ │300만원 ┃\n┠────┼────┼────┨\n┃나. 관리 위반 │법 제98조의2 │1500만원 ┃"
+assert "제99조" in kfine.row_text(_t4, _t4.index("300만원")) and "제98조의2" not in kfine.row_text(_t4, _t4.index("300만원"))
+assert kfine.row_span(_t4, _t4.index("100만원")) == (0, 2)
+# 근거 조 하나에 항마다 상한이 다르면 큰 값을 쓰고 ambiguous 로 둔다
+_pl5 = L("45", "근거시험법", [A(99000, "제99조 ① 500만원 이하의 과태료를 부과한다. ② 300만원 이하의 과태료를 부과한다.")])
+_pl5["kind"] = "법률"
+_dl3["annexes"][0]["text"] = "┃가. 신고 위반 │법 제99조 │400만원 ┃"
+_fs5 = kfine.check_fines([_pl5, _dl3], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])
+assert [(f["amount"], f["cap"], f["src"], f["ambiguous"]) for f in _fs5] == [(4_000_000, 5_000_000, "annex-row", True)], _fs5
 # 근거 칸이 없는 별표는 예전처럼 본문 인용 상한을 쓴다
 _dl3["annexes"][0]["text"] = "┃가. 신고 위반 │300만원 ┃"
 _fs3 = kfine.check_fines([_pl2, _dl3], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])
