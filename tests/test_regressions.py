@@ -174,6 +174,12 @@ _pl5["kind"] = "법률"
 _dl3["annexes"][0]["text"] = "┃가. 신고 위반 │법 제99조 │400만원 ┃"
 _fs5 = kfine.check_fines([_pl5, _dl3], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])
 assert [(f["amount"], f["cap"], f["src"], f["ambiguous"]) for f in _fs5] == [(4_000_000, 5_000_000, "annex-row", True)], _fs5
+# 근거 칸이 항까지 적으면 그 항의 상한만 쓴다 (#39 3번: 수목원정원법 제24조② 10만원이 조 최댓값 100만원으로 잡히던 것)
+_pl6 = L("46", "근거시험법", [A(99000, "제99조", [P(1, "① 500만원 이하의 과태료를 부과한다."), P(2, "② 300만원 이하의 과태료를 부과한다.")])])
+_pl6["kind"] = "법률"
+_dl3["annexes"][0]["text"] = "┃가. 신고 위반 │법 제99조제2항 │400만원 ┃\n┠────┼────┨\n┃나. 보고 위반 │법 제99조제1항 │400만원 ┃\n┠────┼────┨\n┃다. 관리 위반 │법 제99조제3항 │400만원 ┃"
+_fs6 = kfine.check_fines([_pl6, _dl3], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])
+assert sorted((f["cap"], f["ambiguous"]) for f in _fs6) == [(3_000_000, False), (5_000_000, False), (5_000_000, True)], _fs6
 # 근거 칸이 없는 별표는 예전처럼 본문 인용 상한을 쓴다
 _dl3["annexes"][0]["text"] = "┃가. 신고 위반 │300만원 ┃"
 _fs3 = kfine.check_fines([_pl2, _dl3], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])

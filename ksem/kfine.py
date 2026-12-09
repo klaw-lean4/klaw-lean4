@@ -197,12 +197,22 @@ _SUBPART = r"(?:\s*제\d+항|\s*제\d+호(?:의\d+)?|\s*[가-하]목|\s*(?:본�
 CHAIN_NEXT = re.compile(_SUBPART + r"\s*(,|및|또는|와|과|부터)\s*제(\d+)조(?:의(\d+))?")
 CHAIN_UNTIL = re.compile(_SUBPART + r"\s*까지")
 
-def parent_cites(text, codes=()):
-    """'법 제A조' 로 시작하는 인용 목록이 가리키는 상위법 조 번호들. '부터 … 까지' 는 codes(상위법의 조 번호) 안에서 구간을 편다."""
+# 조 바로 뒤의 항: '제69조제1항', '제64조제1항 및 제2항' (#39: 근거 칸이 항까지 적으면 그 항의 상한만 쓴다)
+PARAS_AFTER = re.compile(r"\s*제(\d+)항((?:\s*(?:,|및|또는|와|과)\s*제\d+항)*)")
+
+def _paras_at(text, pos):
+    m = PARAS_AFTER.match(text, pos)
+    if not m:
+        return None
+    return frozenset([int(m.group(1))] + [int(x) for x in re.findall(r"제(\d+)항", m.group(2))])
+
+def parent_cites(text, codes=(), with_paras=False):
+    """'법 제A조' 로 시작하는 인용 목록이 가리키는 상위법 조 번호들. '부터 … 까지' 는 codes(상위법의 조 번호) 안에서 구간을 편다.
+    with_paras 면 (조, 항 집합 또는 None) 을 낸다. 항 집합은 조 바로 뒤에 '제N항'이 붙은 인용에만 있다."""
     out = []
     for m in CITED_PARENT.finditer(text):
         cur = int(m.group(1)) * 1000 + int(m.group(2) or 0)
-        out.append(cur)
+        out.append((cur, _paras_at(text, m.end())))
         pos = m.end()
         while True:
             n = CHAIN_NEXT.match(text, pos)
@@ -213,11 +223,11 @@ def parent_cites(text, codes=()):
             if n.group(1) == "부터":
                 u = CHAIN_UNTIL.match(text, n.end())
                 if u:
-                    out += [c for c in codes if cur < c < nxt]
+                    out += [(c, None) for c in codes if cur < c < nxt]
                     end = u.end()  # '까지' 뒤의 '및 제15조' 도 잇는다 (#37 리뷰)
-            out.append(nxt)
+            out.append((nxt, _paras_at(text, n.end()) if n.group(1) != "부터" else None))
             cur, pos = nxt, end
-    return out
+    return out if with_paras else [c for c, _ in out]
 ANNEX_REF = re.compile(r"(?<![가-힣])별표\s*(\d+)(?:\s*의\s*(\d+))?")
 LOCAL_FACILITY = 500_000       # 지방자치법 제156조제2항: 공공시설 부정사용
 LOCAL_ORDINANCE = 10_000_000   # 지방자치법 제34조제1항: 조례 위반 과태료
@@ -247,27 +257,40 @@ def _article_text(art):
             parts += [sb.get("text", "") for sb in it.get("subs", [])]
     return " ".join(parts)
 
+def _paras_text(art, paras):
+    """조의 일부 항(과 그 호·목) 본문."""
+    parts = []
+    for p in art.get("paras", []):
+        if p.get("no") in paras:
+            parts.append(p.get("text", ""))
+            for it in p.get("items", []):
+                parts.append(it.get("text", ""))
+                parts += [sb.get("text", "") for sb in it.get("subs", [])]
+    return " ".join(parts)
+
 def check_fines(laws, level_of, units):
     """하위 규범의 과태료 금액을 위임한 상위 규범의 상한과 견준다. 반환 [(레코드)].
     상한은 ① 같은 단위가 인용한 법률 조문의 '…원 이하의 과태료'(가장 큰 값), ② 조례는 지방자치법 제34조제1항·제156조제2항.
     상한을 알 수 없는 시행령·시행규칙은 비교하지 않는다. units(law) 는 (조, 항, 호, 본문) 를 낸다."""
     byname = {re.sub(r"\s+", "", l["name"]): l for l in laws}
     arts = {}
-    def art_caps(law, code):
-        key = (law["id"], code)
+    def art_caps(law, code, paras=None):
+        key = (law["id"], code, paras)
         if key not in arts:
-            arts[key] = [c for a in law["articles"] if a["code"] == code and not a.get("deleted")
-                         for c in fine_caps(_article_text(a))]
+            got = [c for a in law["articles"] if a["code"] == code and not a.get("deleted")
+                   for c in fine_caps(_article_text(a) if paras is None else _paras_text(a, paras))]
+            # 항에서 상한을 못 찾으면(상한이 다른 항에 있거나 항 번호가 어긋남) 조 전체로 돌아간다
+            arts[key] = got if got or paras is None else art_caps(law, code)
         return arts[key]
     def unit_caps(text, parent):
         caps = []
         for m in CITED_LAW.finditer(text):
             tl = byname.get(re.sub(r"\s+", "", m.group(1)))
             if tl is not None and not tl.get("context"):
-                caps += art_caps(tl, int(m.group(2)) * 1000 + int(m.group(3) or 0))
+                caps += art_caps(tl, int(m.group(2)) * 1000 + int(m.group(3) or 0), _paras_at(text, m.end()))
         if parent is not None and not parent.get("context"):
-            for code in parent_cites(text, sorted({a["code"] for a in parent["articles"]})):
-                caps += art_caps(parent, code)
+            for code, paras in parent_cites(text, sorted({a["code"] for a in parent["articles"]}), with_paras=True):
+                caps += art_caps(parent, code, paras)
         return caps
 
     def pick(caps, lv, text):
@@ -334,6 +357,8 @@ if __name__ == "__main__":
     assert sentence_fines("매출액 50억원 이상인 자에게 과태료 1천만원을 부과한다") == [10_000_000]
     assert parent_cites("법 제99조 및 제100조에 따른 과태료") == [99000, 100000]
     assert parent_cites("법 제64조제1항 및 제2항에 따른") == [64000]
+    assert parent_cites("법 제64조제1항 및 제2항에 따른", with_paras=True) == [(64000, frozenset({1, 2}))]
+    assert parent_cites("법 제10조, 제12조제1항 또는 제13조의2", with_paras=True) == [(10000, None), (12000, frozenset({1})), (13002, None)]
     assert parent_cites("법 제10조, 제12조제1항 또는 제13조의2") == [10000, 12000, 13002]
     assert parent_cites("법 제20조부터 제23조까지", [20000, 21000, 21002, 22000, 23000]) == [20000, 21000, 21002, 22000, 23000]
     assert parent_cites("「민법」 제3조 및 제4조") == []
