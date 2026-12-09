@@ -132,4 +132,8 @@ assert kfine.table_fines("비고\n   마. 조사권의 대상인 경우: 100억�
 assert kfine.table_fines("│   │   │가. 수입금액이 1,000억원  │\n\n│   │   │초과인 경우: 2,000만원    │") == [20_000_000]
 assert kfine.table_fines("┃ │ (20억원 초     │ (5억원 이하)   ┃\n┃ │과)             │                ┃") == []
 assert kfine.table_fines("    가. 상시근로자 50명(10억원) 이상 100명(40억원) 미만: 100분의 90") == []
+# 과태료 범위 끝값과 괄호 속 과태료 금액은 그대로 둔다 (#4 2차 대조: 도로교통법 '9만원(10만원)', 'N만원 이상 M만원 이하')
+assert kfine.table_fines("│법 제47조 │10만원 이상 100만원 이하 │") == [1_000_000]
+assert kfine.table_fines("│주차를 한 │9만원(10만원) │") == [90_000, 100_000]
+assert kfine.table_fines("│ │과태료 금액 │\n│ │50만원 │") == [500_000]
 print("ok5")

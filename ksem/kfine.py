@@ -68,42 +68,42 @@ def fine_caps(article_text):
             caps += [won(m.group(1)) for m in FIXED_RX.finditer(sent)]
     return caps
 
-BORDER = "│┃|"
 _BORDER_RX = re.compile(r"[│┃|]")
-# 표 안의 기준 금액: '100억원 이하'(비고의 구간), '(20억원 초과)', '50명(10억원) 이상' 처럼 괄호 속 금액 (#4)
-TABLE_AFTER = re.compile(r"^\s*(?:이하(?!의\s*과태료)|이상|미만|초과|\))")
-PAREN_BEFORE = re.compile(r"[(（]\s*$")
+# 표 안의 기준 금액 (#4): 비고의 '…경우: 100억원 이하'(구간 상한), '50명(10억원) 이상'(괄호 속 기준).
+# 'N만원 이상 M만원 이하' 처럼 과태료 범위의 끝값은 기준이 아니다.
+TABLE_UPTO = re.compile(r"^\s*이하(?!의\s*과태료)")
+PAREN_THRESH = re.compile(r"^\s*\)\s*(?:이상|미만|초과|이하)")
+RANGE_START = re.compile(r"원\s*(?:이상|초과)\s*$")
+# 칸 안에서 줄이 바뀌어 아랫줄 같은 칸으로 이어지는 기준 표현 ('1,000억원 │…│초과인 경우')
+CONT_RX = re.compile(r"^(?:초과|미만|이상인|이하인|인\s*경우)")
 
 def _cell_text(line, k):
     """표 한 줄의 k번째 칸(테두리 문자로 나눈 조각) 본문."""
     parts = _BORDER_RX.split(line)
     return parts[k].strip() if k < len(parts) else ""
 
-def _neighbor_cell(lines, i, k, step):
-    """i번째 줄에서 step 방향으로 빈 줄을 건너뛴 다음 줄의 같은 칸 본문. 칸이 줄바꿈으로 이어진 글자를 잇는다."""
-    j = i + step
-    while 0 <= j < len(lines):
-        if lines[j].strip() and not re.fullmatch(r"[\s│┃|]*", lines[j]):
-            return _cell_text(lines[j], k) if _BORDER_RX.search(lines[j]) else lines[j].strip()
-        j += step
+def _next_cell(lines, i, k):
+    """i번째 줄 아래로 빈 줄을 건너뛴 다음 줄의 k번째 칸 본문."""
+    for j in range(i + 1, len(lines)):
+        if not re.fullmatch(r"[\s│┃|]*", lines[j]):
+            return _cell_text(lines[j], k) if _BORDER_RX.search(lines[j]) else ""
     return ""
 
 def table_context(table, start, end):
-    """금액 앞뒤 문맥을 같은 칸 안에서 본다. 칸 안에서 짧으면 위·아래 줄의 같은 칸을 잇는다
-    ('수입금액이 1,000억원' 다음 줄 '초과인 경우', '(20억원 초' 다음 줄 '과)')."""
+    """금액 앞뒤 문맥. 표 줄이면 같은 칸 안에서 보고, 칸 안에서 금액 뒤가 비었거나 한 글자(줄바꿈으로 잘린 '초')면
+    아랫줄 같은 칸이 기준 표현으로 시작할 때만 잇는다."""
     ls = table.rfind("\n", 0, start) + 1
     le = table.find("\n", end)
     le = len(table) if le < 0 else le
-    line = table[ls:le]
     k = len(_BORDER_RX.findall(table[ls:start]))
+    if not k and not _BORDER_RX.search(table[end:le]):
+        return table[max(0, start - 20):start], table[end:end + 12]
+    before = _BORDER_RX.split(table[ls:start])[-1]
     after = _BORDER_RX.split(table[end:le], 1)[0].strip()
-    before = _BORDER_RX.split(table[ls:start])[-1].rstrip() if k else table[max(ls, start - 20):start]
-    lines = table.split("\n")
-    i = table.count("\n", 0, start)
-    if len(after) < 4:
-        after = after + _neighbor_cell(lines, i, k, 1)
-    if len(before.strip()) < 4 and k:
-        before = _neighbor_cell(lines, i, k, -1) + before
+    if len(after) <= 1:
+        nxt = _next_cell(table.split("\n"), table.count("\n", 0, start), k)
+        if CONT_RX.match(after + nxt):
+            after = after + nxt
     return before, after
 
 def table_fines(table):
@@ -112,7 +112,8 @@ def table_fines(table):
     out = []
     for m in MONEY.finditer(table):
         before, after = table_context(table, m.start(), m.end())
-        if THRESH_AFTER.match(after) or TABLE_AFTER.match(after) or THRESH_BEFORE.search(before[-20:]) or PAREN_BEFORE.search(before):
+        if (THRESH_AFTER.match(after) or PAREN_THRESH.match(after) or THRESH_BEFORE.search(before[-20:])
+                or (TABLE_UPTO.match(after) and not RANGE_START.search(before))):
             continue
         out.append(won(m.group(1)))
     if re.search(r"단위\s*[:：]\s*만\s*원", table):
