@@ -165,7 +165,7 @@ flowchart LR
 | `tests/` | Regression tests, per-technique tests, hand-written sample XML (`test_benchmark.py`, `test_audit_counterexamples.py`, `test_perf_equiv.py`) |
 | `scripts/check.sh` | Full verification suite (also run by CI) |
 | `scripts/render_review.py` | Generates human review cards from findings and diffs two snapshots |
-| `docs/` | [ROADMAP.md](docs/ROADMAP.md), [RIGOR.md](docs/RIGOR.md), [REVIEW.md](docs/REVIEW.md), and `reading/` notes |
+| `docs/` | [ROADMAP.md](docs/ROADMAP.md), [RIGOR.md](docs/RIGOR.md), [REVIEW.md](docs/REVIEW.md), and `reading/` (compiler and Lean technique notes) |
 
 <details>
 <summary><b>Compiler logic in detail (<code>ksem/</code>)</b></summary>

@@ -163,9 +163,9 @@ CI(`.github/workflows/ci.yml`)는 이 스크립트를 돌리고, 따로 `leanche
 
 금지 토큰, opaque 위치, 공리 감사, REVIEW 흐름 같은 위생 규칙은 [kuil09/korea-constitution-lean](https://github.com/kuil09/korea-constitution-lean)에서 배웠습니다.
 
-## 11. 정독에서 더 가져온 기법
+## 11. 기법 노트에서 더 가져온 기법
 
-정독 노트(`docs/reading/part1~8.md`, `lean.md`)에서 골라 설계에 넣은 기법입니다.
+기법 노트(`docs/reading/compilers.md`, `lean.md`)에서 골라 설계에 넣은 기법입니다.
 
 상태 열의 뜻: **적용**은 실제 파이프라인이 쓰는 것, **구현**은 코드와 테스트는 있지만 아직 파이프라인에 연결하지 않은 것, **계획**은 아직 코드가 없는 것입니다. 시험은 모두 `scripts/check.sh`가 돌립니다.
 
@@ -201,11 +201,11 @@ CI(`.github/workflows/ci.yml`)는 이 스크립트를 돌리고, 따로 `leanche
 | 공리 감사 | Lean 전체 | `lean/KLawC/AuditCmd.lean` `#audit_axioms` | `check.sh` 5, 6단계 | 적용 |
 | 재배치 가능 모듈 + 링킹 | Lean 생성 | `klawc.emit`: 법령마다 한 모듈, 커널(`Core`, `Theories`)만 import | `check.sh` 6단계 | 적용 |
 
-Lean 쪽 규칙 (정독 노트 `lean.md`):
+Lean 쪽 규칙 (기법 노트 `lean.md`):
 - 판정 함수는 구조적 재귀 `def`만 씁니다. 정초 재귀, `partial`, `opaque`, `open Classical`은 `decide` 경로에 두지 않습니다.
 - 정리는 `∀ (r : Reading) (v : Val)`로 한 번 증명하고, 각 법령 인스턴스는 적용만 합니다. `∀ r ∈ rs, P r`와 `rs.all P = true`의 동치 보조정리를 하나 둡니다.
 - 위임 같은 가정은 `axiom`이 아니라 정리의 가설이나 데이터 필드로 둡니다.
-- 공리가 늘면 빌드가 깨지게 합니다. 정독 노트는 `#print axioms`를 `#guard_msgs`로 고정하는 방법을 적었지만, 실제로는 모든 선언을 한 번에 보는 `#audit_axioms`로 구현했습니다. 그다음 CI가 `leanchecker --fresh`를 돌립니다.
+- 공리가 늘면 빌드가 깨지게 합니다. 기법 노트는 `#print axioms`를 `#guard_msgs`로 고정하는 방법을 적었지만, 실제로는 모든 선언을 한 번에 보는 `#audit_axioms`로 구현했습니다. 그다음 CI가 `leanchecker --fresh`를 돌립니다.
 - 모듈 수천 개는 샤드 모듈(`KLawC/Shards/S*.lean`)로 묶었습니다. (계획) `module` 키워드와 최소 공개면(`@[expose]`)으로 하류 재빌드를 더 줄입니다.
 - 읽지 못한 문서: FPIL의 Structures·Type Classes 장(접근 오류), `decide` 도움말 전문. 이 부분에 기댄 규칙은 실제 툴체인으로 확인한 뒤에만 씁니다.
 
