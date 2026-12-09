@@ -108,6 +108,14 @@ assert _q("1년 6개월 이내") == {"month": (0, 18)}
 # 인용 자리표시는 실제 인용문으로: 다른 조문을 가리키는 주어가 같아 보이면 안 된다
 assert ksemcheck.unref("⟦R0⟧에 따른 위원", ["제3조 제1항"]) == "제3조제1항에 따른 위원"
 assert ksemcheck.unref("⟦R1⟧", ["a"]) == "⟦R1⟧"
+# 정의어의 겹낫표 인용은 원문으로 되돌려 묶고, 다른 정의를 가리키기만 하는 재인용 정의는 비교에서 뺀다 (#3)
+def _defunit(t, art, item):
+    r = ksem.analyze_text(t)[0]; r.update({"unit": "item", "art": art, "para": 1, "item": item, "text": t}); return r
+_defs = ksemcheck.law_records({"id": "9", "name": "시험지침", "kind": ""},
+                              [_defunit("「관외 승진전출자」란 다른 기관으로 승진하여 전출하는 자를 말한다.", 2000, 1000),
+                               _defunit("「관외 감찰전출자」란 감찰 결과에 따라 전출하는 자를 말한다.", 2000, 2000),
+                               _defunit("\"항공기\"란 제6조제9호에 따른 항공기를 말한다.", 100000, 1000)], {"fam": "f", "level": 4})[2]
+assert [d["term"] for d in _defs] == ["관외승진전출자", "관외감찰전출자"], _defs
 # 수치 한정어는 구간으로 비교: '30일 이내' 의무는 '60일 이내' 금지를 피할 수 없고, '10일 이내' 금지는 11일째에 피한다
 assert ksemcheck.covers(["30일이내에"], ["60일이내에"])
 _c, _w = ksemcheck.covers_detail(["30일이내에"], ["10일이내에"])

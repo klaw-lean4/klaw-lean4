@@ -421,12 +421,17 @@ def law_records(law, res, ctx):
         for ri, ir in enumerate(r.get("ir", [])):
             mod = ir.get("mod")
             if mod == "DEF" and ri == 0:
-                body = re.sub(r"[\s\"'“”]", "", ir.get("body", ""))
+                # 인용 자리표시 ⟦Rn⟧ 는 원문으로 되돌린다: 「관외 승진전출자」·「관외 감찰전출자」가 같은 ⟦R0⟧ 로 묶이면 안 된다 (#3)
+                body = re.sub(r"[\s\"'“”]", "", unref(ir.get("body", ""), r.get("refs", [])))
                 # 한 단위에 정의가 둘 이상 붙은 경우(본문만 있는 조문을 통째로 읽은 것)는 건너뛴다
                 multi = len(re.findall(r"[\"“][^\"”]{1,60}[\"”]\s*(?:\([^)]*\)\s*)?(?:이)?(?:란|라\s*함은)", r["text"])) > 1
                 # 용어 열쇠는 원문의 따옴표 속 그대로: "비수기(평일)" 과 "비수기(주말)" 은 다른 용어다
                 qt = re.match(r"^\s*(?:\d+\.\s*)?[\"“]([^\"”]{1,60})[\"”]", r["text"])
                 term = re.sub(r"\s+", "", qt.group(1)) if qt else ir.get("term", "").strip()
+                term = unref(term, r.get("refs", [])).strip("「」")
+                # "제6조제9호에 따른 항공기를 말한다" 는 다른 정의를 가리키기만 한다: 정의 불일치 비교 대상이 아니다 (#3)
+                if DEF_RECITE_RX.fullmatch(body) and DEF_RECITE_RX.fullmatch(body).group("t") == term:
+                    continue
                 sc = art_scope.get(r["art"], ("법", 0))
                 skey = "" if sc[0] in ("법", "영", "규칙", "조례") else f"{law['id']}:{r['art']}:{sc[1]}"
                 if body and not multi:
@@ -1112,6 +1117,10 @@ def check_norm_shard(path, stats):
 
 # 앞 문장을 받는 지시어 주어·목적어("그 임기", "그 기간", "이를"): 같은 조 밖에서는 무엇을 가리키는지 모른다
 ANAPH_RX = re.compile(r"^\s*(?:그|이)\s+(?!법|영|규칙|조례)")
+
+# 정의 본문이 '인용 + 에 따른/의 + 같은 용어' 뿐인 재인용 정의 (공백·따옴표를 뺀 본문에 맞춘다)
+DEF_RECITE_RX = re.compile(r"(?:「[^」]{1,80}」)?(?:같은법|이법|법|이영|영|이규칙|규칙)?(?:제\d+조(?:의\d+)?(?:제\d+항)?(?:제\d+호(?:의\d+)?)?(?:[가-하]목)?)+"
+                           r"(?:에따른|에서정한|에서정하는|의)(?P<t>.+)")
 
 def unref(s, refs):
     """⟦Rn⟧ 자리표시를 실제 인용문으로 되돌린다: 서로 다른 조문을 가리키는 주어·목적어가 같아 보이지 않게."""
