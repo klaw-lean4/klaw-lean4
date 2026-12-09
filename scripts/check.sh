@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# 전체 검사. 종료 코드 0 = 깨끗함. CI 와 PR 전에 돌린다.
+set -uo pipefail
+cd "$(dirname "$0")/.."
+export PATH="$HOME/.elan/bin:$PATH"
+fail=0
+
+echo "== 1. Lean 소스의 금지 토큰"
+banned='\bsorry\b|\badmit\b|native_decide|\+native|^\s*(@\[[^]]*\]\s*)?((private|protected|noncomputable)\s+)*axiom\b|implemented_by|@\[extern|\bunsafe\b|debug\.skipKernelTC|ofReduceBool|sorryAx|\bpartial\s+def\b'
+if grep -rnP "$banned" lean pilot --include='*.lean' | grep -v '^lean/KLawC/AuditCmd.lean:'; then
+  echo "FAIL: 금지 토큰"; fail=1
+fi
+if grep -rnP "native_decide|sorry|axiom |opaque |unsafe " ksem/*.py | grep -vP '^\S+:\d+:\s*#|"""|금지|막는다|sorryAx|# ' | grep -P "lines\.append|L\.append|f\"" ; then
+  echo "FAIL: 생성기가 금지 토큰을 낼 수 있음"; fail=1
+fi
+
+echo "== 2. opaque 는 Core/OpenTexture.lean 에서만"
+if grep -rnP '^\s*((private|protected|noncomputable)\s+)*opaque\b' lean --include='*.lean' | grep -v '^lean/KLawC/Core/OpenTexture.lean:'; then
+  echo "FAIL: OpenTexture 밖의 opaque"; fail=1
+fi
+
+echo "== 3. 모든 모듈이 루트에서 import 됨"
+for f in $(cd lean && find KLawC -name '*.lean' | sort); do
+  m=$(echo "${f%.lean}" | tr / .)
+  case "$m" in KLawC.AuditCmd) continue;; esac
+  grep -rqx "import $m" lean/KLawC.lean lean/KLawC/*.lean lean/KLawC/Core.lean lean/KLawC/Theories.lean 2>/dev/null \
+    || { echo "FAIL: $m 이 어디서도 import 되지 않음"; fail=1; }
+done
+
+echo "== 4. Python 회귀 테스트"
+python3 -I tests/test_regressions.py || fail=1
+(cd compiler && python3 tests.py) || fail=1
+python3 ksem/kfine.py || fail=1
+
+echo "== 5. Lean 커널 빌드 + 공리 감사"
+mkdir -p lean/.lake
+(cd lean && lake build 2>&1) | tee lean/.lake/check.log | grep -E '^(error|warning)' -A6 || true
+grep -q "Build completed successfully" lean/.lake/check.log || { echo "FAIL: 빌드 실패"; fail=1; }
+grep -q "axiom audit ok" lean/.lake/check.log || { echo "FAIL: 공리 감사가 ok 를 내지 않음"; fail=1; }
+grep -q "declaration uses" lean/.lake/check.log && { echo "FAIL: sorry 사용"; fail=1; }
+
+echo "== 6. 견본으로 끝에서 끝까지 (생성 코드도 공리 감사)"
+out=$(mktemp -d)
+python3 ksem/klawc.py all --raw tests/samples/sample --out "$out" > "$out/log.txt" 2>&1 || { cat "$out/log.txt"; fail=1; }
+(cd "$out/lean" && lake build 2>&1) > "$out/lake.txt"
+grep -q "axiom audit ok" "$out/lake.txt" || { tail -20 "$out/lake.txt"; echo "FAIL: 생성 프로젝트 감사"; fail=1; }
+
+echo "== 7. 시범판 빌드"
+(cd pilot && lake build 2>&1 | tail -1) | grep -q "successfully" || { echo "FAIL: pilot"; fail=1; }
+
+echo "== 8. REVIEW 태그에는 이슈 번호가 있어야 함"
+if grep -rnP --include='*.lean' -e '-- REVIEW(?!: #\d+)' lean pilot; then echo "FAIL: 번호 없는 REVIEW 태그"; fail=1; fi
+
+if [ "$fail" -ne 0 ]; then echo "CHECK FAILED"; exit 1; fi
+grep "axiom audit ok" lean/.lake/check.log | tail -1
+echo "CHECK OK"

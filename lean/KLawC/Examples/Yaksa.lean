@@ -1,4 +1,4 @@
-import KLawC.Fit
+import KLawC.Theories.Fit
 /-!
 # 실제 예: 약사법 제21조의2 제2항 (약국 양도 신고)
 

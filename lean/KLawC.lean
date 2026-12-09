@@ -1,5 +1,4 @@
-import KLawC.Kernel
-import KLawC.Deontic
-import KLawC.ArithTyping
-import KLawC.Fit
+import KLawC.Core
+import KLawC.Theories
 import KLawC.Examples.Yaksa
+import KLawC.Audit

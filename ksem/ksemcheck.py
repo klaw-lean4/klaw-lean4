@@ -582,7 +582,7 @@ def lean_doc(t):
     return (t or "").replace("/-", "/ -").replace("-/", "- /")
 
 def kernel_files():
-    return {name: open(os.path.join(HERE, "lean", name), encoding="utf-8").read() for name in ("Deontic.lean", "ArithTyping.lean", "Fit.lean")}
+    return {}  # 커널은 klawc.kernel_tree 가 lean/KLawC 에서 복사한다
 
 M = {"OBL": ".obl", "PERM": ".perm", "PROH": ".proh", "NOPOWER": ".nopower"}
 
@@ -600,13 +600,13 @@ def emit_checks(conflicts, certs, qconf, typing, out, write, res_pairs=()):
         cs = ", ".join(f"({atom(x)}, {'true' if ng else 'false'})" for x, ng in n["conds"])
         ex = ", ".join(str(atom('EXC:' + e)) for e in n["excs"])
         return f"{{ mod := {M[n['mod']]}, act := {actn(act)}, conds := [{cs}], excs := [{ex}] }}"
-    mods, chunk = ["KLawC.Deontic", "KLawC.ArithTyping", "KLawC.Fit"], 400
+    mods, chunk = [], 400
 
     def flush(prefix, items, render):
         for start in range(0, len(items), chunk):
             part = items[start: start + chunk]
             name = f"{prefix}{start // chunk:04d}"
-            L = ["import KLawC.Deontic\nimport KLawC.ArithTyping" + ("\nimport KLawC.Fit" if prefix == "F" else ""), "\n/-! 생성됨: 손으로 고치지 말 것. -/",
+            L = ["import KLawC.Core\nimport KLawC.Theories", "\n/-! 생성됨: 손으로 고치지 말 것. -/",
                  f"namespace KLawC.Checks.{name}", "open KLawC.Deontic KLawC.Arith KLawC.Typing\n"]
             for k, it in enumerate(part, start):
                 L += render(k, it, name)

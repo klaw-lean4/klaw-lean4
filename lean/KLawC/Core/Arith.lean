@@ -1,4 +1,4 @@
-import KLawC.Deontic
+import KLawC.Core.Deontic
 namespace KLawC.Arith
 
 /-- 자연수 구간 [lo, hi] (hi 가 none 이면 위로 열림). 기간·금액·인원·비율(공통 분모로 맞춘 분자)을 담는다. -/

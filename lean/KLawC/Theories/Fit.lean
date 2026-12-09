@@ -1,4 +1,4 @@
-import KLawC.Deontic
+import KLawC.Core.Deontic
 /-!
 # 배경 제약과 '이 법에 적합' (손으로 씀)
 
