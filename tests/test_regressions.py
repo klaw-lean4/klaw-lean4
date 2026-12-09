@@ -10,6 +10,14 @@ def P(no, text="", items=()): return {"no": no, "text": text, "items": list(item
 # 일반 명사 '품목'은 인용이 아니다
 assert ksem.lex_refs("수입업자는 품목을 신고하여야 한다")[1] == []
 assert ksem.lex_refs("제1호가목에 따른 자 및 나목의 자")[1] == ["제1호가목", "나목"]
+# 산술 괄호는 지우지 않고 토큰으로 남긴다 (arith 를 줄 때). 주지 않으면 예전처럼 버린다
+_ar = []
+assert ksem.lex_refs("한도금액(A × B)을 계산한다", _ar)[0] == "한도금액⟦E0⟧을 계산한다" and _ar == ["A × B"]
+assert ksem.lex_refs("한도금액(A × B)을 계산한다")[0] == "한도금액을 계산한다"
+assert ksem.analyze_text("공급가액은 받은 금액에 110분의 100을 곱한 금액으로 한다.")[0]["calc"][0]["expr"][2] == ["num", 10, 11, "rate"]
+# 앞 어절에 붙은 산술 괄호는 이름의 설명: 이름에서 토큰을 떼고 식은 paren_arith 에 (#14 리뷰)
+_r = ksem.analyze_text("공제액은 한도금액(A + B)에 100분의 20을 곱한 금액으로 한다.")[0]
+assert _r["calc"][0]["expr"][1] == ["var", "한도금액"] and _r["paren_arith"][0]["expr"] == ["add", ["var", "A"], ["var", "B"]], _r
 # '나'는 '또는', '와'는 '및'
 assert ksem.analyze_text("사업자나 근로자는 신고하여야 한다")[0]["ir"][0]["subj"] == "(사업자 또는 근로자)"
 assert ksem.analyze_text("사업자와 근로자는 신고하여야 한다")[0]["ir"][0]["subj"] == "(사업자 및 근로자)"

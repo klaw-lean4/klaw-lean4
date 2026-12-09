@@ -17,6 +17,7 @@
 import importlib.machinery, importlib.util, os, re, subprocess, sys, sysconfig
 from collections import defaultdict, Counter
 from functools import lru_cache
+import karith
 
 # ================================================================ 1. clean
 AMEND = re.compile(r"[<〈＜]\s*(?:개정|신설|삭제|전문개정|본조신설|제목개정|종전)[^>〉＞]*[>〉＞]")
@@ -97,8 +98,10 @@ EXCL_RX = re.compile(r"(?:은|는|을|를)?\s*제외(?:한다|하며|한)\s*$")
 INCL_RX = re.compile(r"(?:을|를)?\s*포함(?:한다|하며|한)\s*$")
 _REF_JOSA_RX = re.compile(r"⟧\s+(?=[에의을를은는이가와과로으도만부까])")
 
-def lex_refs(s):
-    """인용·괄호를 토큰으로. 반환: (치환된 문장, refs, aliases, paren_excl, paren_incl, paren_other)"""
+def lex_refs(s, arith=None):
+    """인용·괄호를 토큰으로. 반환: (치환된 문장, refs, aliases, paren_excl, paren_incl, paren_other)
+    arith 에 리스트를 주면 산술 괄호 '(A － B + C)' 는 지우지 않고 앞 어절에 붙은 토큰 ⟦Ek⟧ 로 남기고
+    본문을 arith[k] 에 넣는다 (안쪽 괄호부터라 바깥 식의 본문에는 안쪽 토큰이 들어 있다)."""
     if "이하" in s and "(" in s:
         aliases = [m.group(1).strip() for m in ALIAS_RX.finditer(s)]
         if aliases:
@@ -113,6 +116,8 @@ def lex_refs(s):
                 excl.append(EXCL_RX.sub("", body).strip()); return ""
             if INCL_RX.search(body):
                 incl.append(INCL_RX.sub("", body).strip()); return ""
+            if arith is not None and karith.is_arith(body):
+                arith.append(body); return f"⟦E{len(arith)-1}⟧"
             other.append(body); return ""
         for _ in range(3):  # 중첩 괄호를 안쪽부터
             s2 = PAREN_RX.sub(par, s)
@@ -129,6 +134,23 @@ def lex_refs(s):
         s = _REF_JOSA_RX.sub("⟧", s)
     s = " ".join(s.split())
     return s, refs, aliases, excl, incl, other
+
+
+def arith_of(raw, lexed, arith):
+    """절의 산술: 괄호 식(arith), 말로 된 식, 상자 계산식. 없으면 {} (IR 키를 늘리지 않는다)."""
+    out = {}
+    exprs, wrap = [], not karith.has_table(raw)
+    for b in arith:
+        exprs.append(karith.parse_expr(b, exprs, wrap))
+    if exprs:
+        out["paren_arith"] = [{"text": b, "expr": e, "reason": why} for b, (e, why) in zip(arith, exprs)]
+    calc = karith.phrases(lexed, exprs)
+    if calc:
+        out["calc"] = calc
+    fs = karith.formulas(raw) if "┌" in raw else []
+    if fs:
+        out["formulas"] = fs
+    return out
 
 # ================================================================ 4. lex-pred : 문형 규칙표
 # (이름, 정규식, 양상, 설명). 위에서부터 먼저 맞는 것. 정규식은 문장 끝에 붙는다.
@@ -933,8 +955,9 @@ _DELETED_ONLY_RX = re.compile(r"삭제\s*")
 
 def analyze_clause(clause, ctx):
     """절 하나 → (ok, 결과). 결과는 IR 또는 실패 사유."""
-    s, refs, aliases, excl, incl, other = lex_refs(clause)
-    base = {"refs": refs, "aliases": aliases, "paren_excl": excl, "paren_incl": incl}
+    arith = []
+    s, refs, aliases, excl, incl, other = lex_refs(clause, arith)
+    base = {"refs": refs, "aliases": aliases, "paren_excl": excl, "paren_incl": incl, **arith_of(clause, s, arith)}
     p = lex_pred(s)
     if p is None:
         sp = s.split()
@@ -987,16 +1010,18 @@ def analyze_item(text):
         return True, {"rule": "empty", "readings": 1, "ir": []}
     if _ITEM_END_RX.search(s) and lex_pred(lex_refs(s)[0]) is not None:
         return analyze_clause(s.rstrip("."), {})
-    s2, refs, aliases, excl, incl, other = lex_refs(s.rstrip(".;, "))
+    arith = []
+    s2, refs, aliases, excl, incl, other = lex_refs(s.rstrip(".;, "), arith)
+    ax = arith_of(s, s2, arith)
     words = s2.split()
     if not words:
         return True, {"rule": "refOnly", "readings": 1, "ir": [{"mod": "ITEM", "np": "", "refs": refs}], "refs": refs}
     if len(words) > 60:
-        return False, {"reason": "tooLong", "refs": refs}
+        return False, {"reason": "tooLong", "refs": refs, **ax}
     ok_p, vals_or_best, trunc = _parse_words(words, "ITEM")
     if not ok_p:
         best = vals_or_best
-        return False, {"reason": "itemGrammar", "refs": refs, "at": words[best] if best < len(words) else ""}
+        return False, {"reason": "itemGrammar", "refs": refs, **ax, "at": words[best] if best < len(words) else ""}
     vals = vals_or_best
     best = vals[0][0] if vals else 0
     uniq = {}
@@ -1020,8 +1045,8 @@ def analyze_item(text):
             if uk not in uniq:
                 uniq[uk] = {"mod": "ITEM", "elems": el_v}
     if not uniq:
-        return False, {"reason": "semantics", "refs": refs}
-    return True, {"rule": "item", "readings": len(uniq), "ir": rank(list(uniq.values())), "refs": refs,
+        return False, {"reason": "semantics", "refs": refs, **ax}
+    return True, {"rule": "item", "readings": len(uniq), "ir": rank(list(uniq.values())), "refs": refs, **ax,
                   "readings_truncated": trunc}
 
 def analyze_text(text, article=False):
