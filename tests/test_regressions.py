@@ -105,4 +105,6 @@ assert ksemcheck.covers(["30일이내에"], ["60일이내에"])
 _c, _w = ksemcheck.covers_detail(["30일이내에"], ["10일이내에"])
 assert not _c and _w["t"] == 11 and _w["wa"] == [0, 30] and _w["wb"] == [0, 10]
 assert ksemcheck.covers_detail(["30일이내에"], ["화물창에"]) == (False, None)
+# 특별법 우선: 요건이 더 구체적인 쪽이 특별, 해소 근거가 Lean 정리 이름을 단다
+assert "Specialis" in ksemcheck.SPECIALIS_WHY
 print("ok5")

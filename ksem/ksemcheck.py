@@ -917,6 +917,7 @@ def ref_points_to(refs_texts, art_code, dst_law_name="", same_law=True):
     return False
 
 FIT_RX = re.compile(r"(?:이|같은)\s?(?:법|영|규칙|조례)(?:[^⟧]{0,30})?에\s?(?:적합|맞|위반되지\s?아니)")
+SPECIALIS_WHY = "묵시적 특별규정 (요건이 더 구체적인 쪽이 우선, Lean Specialis.subsumes·resolves)"
 FIT_WHY = "'이 법에 적합' 요건 (같은 법의 금지 조건과 양립 불가, Lean fit_resolves)"
 
 def fit_atom(n):
@@ -945,7 +946,7 @@ def resolved(a, b):
     if a["level"] == b["level"]:
         ca, cb = {tuple(c) for c in a["conds"]}, {tuple(c) for c in b["conds"]}
         if ca < cb or cb < ca:
-            return "묵시적 특별규정 (요건이 더 구체적인 쪽이 우선)"
+            return SPECIALIS_WHY
     return None
 
 RESTRICT_WHY = "금지 쪽 한정어 가운데 의무·허용 쪽에 없는 것이 있다: 그 한정어를 만족하지 않는 방법으로 이행하면 둘 다 지킨다 (Lean Restrict.coexist, 한정어 원자를 해석하지 않을 때)"
@@ -1061,6 +1062,11 @@ def check_norm_shard(path, stats):
                             rp = {"a": brief(a), "b": brief(b), "why": why}
                             if why == FIT_WHY:
                                 rp["a_full"], rp["b_full"] = (a, b) if a["mod"] in POS else (b, a)
+                                rp["act"] = a["act"]
+                            elif why == SPECIALIS_WHY:
+                                ca = {tuple(c) for c in a["conds"]}
+                                cb = {tuple(c) for c in b["conds"]}
+                                rp["g_full"], rp["s_full"] = (a, b) if ca < cb else (b, a)  # 일반, 특별
                                 rp["act"] = a["act"]
                             resolved_pairs.append(rp)
                             continue
@@ -1500,10 +1506,22 @@ def emit_checks(conflicts, certs, qconf, typing, out, write, res_pairs=(), fines
                 f"KLawC.Restrict.inW {w['wb'][0]} {lean_opt(w['wb'][1])} {w['t']} = false := by decide\n"]
     windows = [r for r in res_pairs if r.get("why") == RESTRICT_WIN_WHY]
 
+    def r_specialis(k, r, mod):
+        g, sp = r["g_full"], r["s_full"]
+        r["lean"] = f"KLawC.Checks.{mod}.s{k}_special"
+        return [f"/-- [특별법 우선] 일반: 「{lean_doc(g['law_name'])}」 {ksem_label(g)}: {lean_doc(g['text'][:200])}\n"
+                f"  특별: 「{lean_doc(sp['law_name'])}」 {ksem_label(sp)}: {lean_doc(sp['text'][:200])}\n"
+                f"  특별 쪽 요건이 일반 쪽 요건을 모두 포함한다(커널 확인). 일반이 특별에 양보하면 어떤 상황에서도 충돌이 없다. -/",
+                f"def s{k}g : Norm := {norm_lit(g, r['act'])}", f"def s{k}s : Norm := {norm_lit(sp, r['act'])}",
+                f"theorem s{k}_special : KLawC.Specialis.subsumes s{k}g s{k}s = true := by decide",
+                f"theorem s{k}_resolved : ∀ v, KLawC.Specialis.effClash s{k}g s{k}s v = false := KLawC.Specialis.resolves _ _\n"]
+    specs = [r for r in res_pairs if r.get("why") == SPECIALIS_WHY]
+
     flush("C", conflicts, r_conflict)
     flush("F", fits, r_fit)
     flush("R", restricts, r_restrict)
     flush("I", windows, r_window)
+    flush("S", specs, r_specialis)
     flush("K", certs_ok, r_cert)
     flush("Q", qconf, r_qty)
     flush("T", typing, r_typing)
