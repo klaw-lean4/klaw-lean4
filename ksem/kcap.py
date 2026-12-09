@@ -56,8 +56,45 @@ def caps_for(text, what):
             continue
         v = value(m.group(1))
         if v:
-            out.append((not re.match(LOWER, m.group(2)), v[0], v[1], m.group(0)))
+            pre = re.sub(r"\s+", "", text[max(0, m.start() - 40):m.start()])
+            out.append((not re.match(LOWER, m.group(2)), v[0], v[1], m.group(0), pre))
     return out
+
+
+RATE_OF = re.compile(r"(.+?)의\s*(" + RATE + r")(?:\s*(?:에\s*(?:해당|상당)하는|인)\s*[가-힣]+(?:\s*수)?)?")
+EACH = re.compile(r"다음\s*각\s*호의\s*구분에\s*따른\s*[가-힣 ]+")
+
+
+def values(s, law_pre, kids):
+    """시행령 값 문구 → [(kind, 값, 원문)] 또는 (None, 이유).
+    받는 꼴: 값 하나('연', '각각' 머리말 허용), '기준액의 100분의 N[에 해당하는 금액]'(법률 한도 바로 앞도
+    같은 기준액일 때만), '다음 각 호의 구분에 따른 W'(모든 호가 '…: 값' 으로 끝날 때만, 호마다 한 값)."""
+    s = re.sub(r"\s+", " ", s).strip()
+    core = re.sub(r"^(?:연|각각)\s*", "", s)
+    v = value(core)
+    if v:
+        return [(v[0], v[1], s)]
+    m = RATE_OF.fullmatch(core)
+    if m:
+        base = re.sub(r"\s+", "", m.group(1))
+        if not law_pre.endswith(base + "의") and not law_pre.endswith(base):
+            return None, "baseMismatch"
+        v = value(m.group(2))
+        return [(v[0], v[1], s)]
+    if EACH.fullmatch(s):
+        if not kids:
+            return None, "noItems"
+        out = []
+        for t in kids:
+            t = re.sub(r"<[^>]*>", "", re.sub(r"\s+", " ", t)).strip()
+            if ":" not in t:
+                return None, "itemNotValue"
+            r = values(t.rsplit(":", 1)[1], law_pre, [])
+            if r[0] is None or len(r) != 1:
+                return None, "itemNotValue"
+            out.append((r[0][0], r[0][1], t))
+        return out
+    return None, "notSingleValue"
 
 
 def loc(s):
@@ -79,32 +116,39 @@ def scan(laws):
         if not parent:
             continue
         punits = list(klawc.units(parent))
-        for art, para, item, text in klawc.units(dec):
+        dunits = list(klawc.units(dec))
+        for art, para, item, text in dunits:
             for m in DEF.finditer(text):
                 what = m.group(2)
-                v = value(m.group(3))
                 la, lp, li = loc(m.group(1))
                 scope = [u for u in punits if u[0] == la and (not lp or u[1] == lp) and (not li or u[2] == li)]
                 cs = [c for u in scope for c in caps_for(u[3], what)]
                 if not cs:
                     why["noCap"] += 1
                     continue
-                if v is None:
-                    why["notSingleValue"] += 1
-                    continue
                 if len(cs) > 1:
                     why["ambiguousCap"] += 1
                     continue
-                upper, kind, cap, ctext = cs[0]
-                if kind != v[0]:
+                upper, kind, cap, ctext, pre = cs[0]
+                # 정의가 항(호 아님)에 있고 '다음 각 호' 를 쓰면 그 항의 호들이 값이다. 목까지 내려간 호는 값이 아니다.
+                kids = [u[3] for u in dunits if u[0] == art and u[1] == para and u[2] and u[2] % 1000 == 0] if item == 0 else []
+                if any(u[0] == art and u[1] == para and u[2] % 1000 for u in dunits) and item == 0:
+                    kids = []
+                vs = values(m.group(3), pre, kids)
+                if vs[0] is None:
+                    why[vs[1]] += 1
+                    continue
+                if any(v[0] != kind for v in vs):
                     why["kindMismatch"] += 1
                     continue
-                pairs.append({"law": parent["id"], "law_name": parent["name"], "law_loc": m.group(1).replace(" ", ""),
-                              "dec": dec["id"], "dec_name": dec["name"], "art": art, "para": para, "item": item,
-                              "what": what, "kind": kind, "upper": upper,
-                              "cap": [cap.numerator, cap.denominator], "val": [v[1].numerator, v[1].denominator],
-                              "cap_text": re.sub(r"\s+", " ", ctext), "val_text": m.group(3).strip(),
-                              "ok": (v[1] <= cap) if upper else (v[1] >= cap)})
+                for j, (_, v, vtext) in enumerate(vs):
+                    pairs.append({"law": parent["id"], "law_name": parent["name"], "law_loc": m.group(1).replace(" ", ""),
+                                  "dec": dec["id"], "dec_name": dec["name"], "art": art, "para": para, "item": item,
+                                  "sub": j + 1 if len(vs) > 1 else 0,
+                                  "what": what, "kind": kind, "upper": upper,
+                                  "cap": [cap.numerator, cap.denominator], "val": [v.numerator, v.denominator],
+                                  "cap_text": re.sub(r"\s+", " ", ctext), "val_text": vtext,
+                                  "ok": (v <= cap) if upper else (v >= cap)})
     return pairs, why
 
 
@@ -158,9 +202,15 @@ if __name__ == "__main__":
     assert value("30억원") == ("won", 3 * 10**9)
     assert value("다음 각 호의 구분에 따른 비율") is None
     t = "자산의 100분의 30의 범위에서 대통령령으로 정하는 비율 이상을 보유하여야 한다."
-    assert caps_for(t, "비율") == [(True, "rate", Fraction(3, 10), "100분의 30의 범위에서 대통령령으로 정하는 비율")]
+    assert caps_for(t, "비율") == [(True, "rate", Fraction(3, 10), "100분의 30의 범위에서 대통령령으로 정하는 비율", "자산의")]
+    assert values("연 100분의 20", "", []) == [("rate", Fraction(1, 5), "연 100분의 20")]
+    assert values("자기자본의 100분의 25", "은행의자기자본의", [])[0][1] == Fraction(1, 4)
+    assert values("자기자본의 100분의 25", "총자산의", []) == (None, "baseMismatch")
+    assert [v[1] for v in values("다음 각 호의 구분에 따른 비율", "", ["1. 국가산업단지: 100분의 50 ", "2. 농공단지: 100분의 60"])] == [Fraction(1, 2), Fraction(3, 5)]
+    assert values("다음 각 호의 구분에 따른 비율", "", ["1. 가: 100분의 50", "2. 나: 조례로 정하는 비율"]) == (None, "itemNotValue")
     assert caps_for("100분의 5 이상의 범위에서 대통령령으로 정하는 비율", "비율")[0][0] is False
     assert caps_for("100분의 30의 범위에서 대통령령으로 정하는 기준과 대통령령으로 정하는 비율", "비율") == []
+    assert [c[:3] for c in caps_for("100분의 5 이상의 범위에서 대통령령으로 정하는 비율", "비율")] == [(False, "rate", Fraction(1, 20))]
     m = DEF.search('① 법 제12조제4항제1호에서 "대통령령으로 정하는 비율"이란 100분의 80을 말한다.')
     assert (m.group(1), m.group(2), m.group(3)) == ("제12조제4항제1호", "비율", "100분의 80")
     assert loc("제12조의2제4항제1호") == (12002, 4, 1000)
