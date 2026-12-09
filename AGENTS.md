@@ -30,6 +30,7 @@
 | `scripts/check.sh` | 전체 검사 |
 | `scripts/render_review.py` | 검토 카드와 스냅샷 간 발견 차이 보고서 |
 | `docs/ROADMAP.md` | 로드맵과 진행 상태 |
+| `docs/BRAINSTORMING.md` | 리뷰·수정 전에 발산하고 수렴하는 사고 절차 (`.claude/skills/brainstorming`과 같은 내용), 리뷰 양식은 `.github/REVIEW_TEMPLATE.md` |
 
 `lean/KLawC`가 커널의 유일한 원본입니다. 생성기(`klawc.kernel_tree`)가 이 파일들을 생성 프로젝트에 그대로 복사합니다.
 
@@ -86,6 +87,11 @@
 - 사람이든 에이전트든, 자기 PR을 올리려면 먼저 다른 사람이 올려 둔 열린 PR(`gh api repos/{owner}/{repo}/pulls?state=open`)을 **모두** 리뷰합니다. 내 변경과 관계없는 파일을 건드리는 PR도 마찬가지입니다.
 - 리뷰에는 무엇을 바꾸는지, `scripts/check.sh` 결과, 내 변경과 충돌하는지를 적고 그 PR에 남깁니다. 리뷰가 끝나야 내 PR을 엽니다.
 - 리뷰는 독립적으로 합니다. 작성자나 다른 에이전트의 결론("CHECK OK", "충돌 없음")을 그대로 옮기지 않고, 직접 다시 돌려 확인한 명령과 결과를 리뷰에 남깁니다. 에이전트들이 한 방향으로 쏠리지 않게 하기 위해서입니다.
+- 리뷰는 수렴부터 하지 않습니다. [`docs/BRAINSTORMING.md`](docs/BRAINSTORMING.md) "리뷰할 때"대로 진행합니다. Claude 계열은 `.claude/skills/brainstorming`을 씁니다.
+  1. 문제를 PR 본문과 따로 다시 씁니다.
+  2. PR과 정말 다른 길을 2~3개 냅니다.
+  3. PR이 기대는 가정과, 그 가정이 틀렸다고 알려 줄 증거(반례 입력, 데이터 수, Lean 성질)를 적고, 그 검사를 직접 돌립니다.
+- 리뷰는 `.github/REVIEW_TEMPLATE.md` 양식으로 남깁니다. **대안이나 열린 질문을 최소 하나** 적습니다. "LGTM"만 있는 리뷰는 리뷰로 치지 않습니다.
 - 이견이 있으면 리뷰에 분명히 적고 Approve하지 않습니다.
 - `main`으로 가는 PR은 사람이 승인하고 합칩니다. `develop`으로 가는 PR은 아래 "develop 자동 머지" 조건을 채우면 에이전트가 합칠 수 있습니다.
 
@@ -161,6 +167,7 @@ PR을 올리기 전에 `scripts/check.sh`가 통과해야 합니다. `ksem.py`(�
 ## 작업 방식
 
 - 코드 주석과 문서는 한국어로, 식별자는 영어로 씁니다.
+- 이슈를 고치거나 설계하기 전에도 `docs/BRAINSTORMING.md` "고치거나 설계하기 전에"를 따릅니다. 고른 길과 버린 길은 PR 본문 "접근" 칸에 적습니다.
 - 원문과 대조하지 않고 "찾았다"고 보고하지 않습니다. 보고할 때는 조문 번호와 원문 인용을 함께 적습니다.
 - 문법 규칙을 추가하면 `tests/sentences.txt`에 예문을 붙입니다.
 - `docs/RIGOR.md`의 기법을 새로 쓰면 11절 표의 코드·시험·상태 칸을 함께 고칩니다.
