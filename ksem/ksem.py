@@ -27,7 +27,7 @@ AMEND = re.compile(r"[<〈＜]\s*(?:개\s*정|신\s*설|삭\s*제|전\s*문\s*�
 IMG_TAG = re.compile(r"<img\b[^>]*>(?:\s*</img>)?|</img\s*>", re.I)
 # 그 밖의 태그는 알려진 HTML 태그 이름만 지운다. "<x>" 같은 기호·변수 표기를 조용히 지우지 않기 위해서다 (#30 리뷰)
 HTML_TAG = re.compile(r"</?(?:br|p|div|span|table|thead|tbody|tr|td|th|sup|sub|font|b|i|u|a|strong|em|center|hr|col|colgroup|caption)\b(?:\s[^<>]*)?/?>", re.I)
-FORMULA_ONLY = re.compile(r"(?:\[수식\]\s*)+\.?")
+FORMULA_ONLY = re.compile(r"(?:\[수식\]\s*)+[.。]?")
 BRACKET = re.compile(r"\[(?:본조신설|전문개정|제목개정|종전|시행일|법률|대통령령|헌법불합치|단순위헌|한정위헌)[^\]]*\]")
 HEAD = re.compile(r"^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s*(?:\([^)]*\)\s*|(?=[①-㊿])|$)")
 HEAD_BARE = re.compile(r"^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s+")  # 조문내용 첫머리의 제목 없는 "제3조 "
