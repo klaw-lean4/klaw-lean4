@@ -1,5 +1,5 @@
 blank_issues_enabled: false
 contact_links:
   - name: 해석이 여러 갈래인 문제
-    url: https://github.com/Fnhid/klaw-lean4/discussions
+    url: https://github.com/klaw-lean4/klaw-lean4/discussions
     about: 한 문장이 여러 뜻으로 읽힐 때는 Discussions에서 읽기를 모읍니다.
