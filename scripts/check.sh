@@ -39,6 +39,8 @@ python3 -I ksem/kamend.py || fail=1
 python3 -I ksem/fidelity.py || fail=1
 python3 -I tests/test_benchmark.py || fail=1
 python3 -I tests/test_perf_equiv.py || fail=1
+python3 -I ksem/ktax.py || fail=1
+python3 ksem/kcap.py || fail=1
 
 echo "== 5. Lean 커널 빌드 + 공리 감사"
 mkdir -p lean/.lake
@@ -77,6 +79,28 @@ python3 scripts/render_review.py --build "$out" --out "$out/REVIEW_CARDS.md" > /
   || { echo "FAIL: 검토 카드 생성"; fail=1; }
 python3 scripts/render_review.py --diff "$out" "$out" --out "$out/DIFF.md" > /dev/null && [ -s "$out/DIFF.md" ] \
   || { echo "FAIL: 스냅샷 차이 보고서"; fail=1; }
+
+echo "== 6b. 세법 견본: 누진 구간표와 위임 한도 (정상은 정리, 심어 둔 결함은 반례로)"
+tx=$(mktemp -d)
+python3 ksem/klawc.py all --raw tests/samples/sample_tax --out "$tx" --no-sem > "$tx/log.txt" 2>&1 || { cat "$tx/log.txt"; fail=1; }
+(cd "$tx/lean" && lake build 2>&1) > "$tx/lake.txt"
+grep -q "axiom audit ok" "$tx/lake.txt" || { tail -20 "$tx/lake.txt"; echo "FAIL: 구간표 생성 프로젝트 감사"; fail=1; }
+python3 -I -c "
+import json, sys
+ts = [json.loads(l) for l in open(sys.argv[1], encoding='utf-8')]
+fs = [f for t in ts for f in t['faults']]
+assert len(ts) == 2 and all(t['rows'] and not t['failed'] for t in ts), ts
+assert [(f['kind'], f['grade'], f['at']) for f in fs] == [('bracketJump', 'M', 200000000)], fs
+" "$tx/brackets.jsonl" || { echo "FAIL: 견본 구간표 (정상 1개 통과, 2억원 경계 불일치 1건 M)"; fail=1; }
+python3 -I -c "
+import json, sys
+cs = [json.loads(l) for l in open(sys.argv[1], encoding='utf-8')]
+assert [(c['what'], c['ok']) for c in cs] == [('비율', False), ('금액', True)], cs
+" "$tx/caps.jsonl" || { echo "FAIL: 견본 위임 한도 (비율 40% > 한도 30% 1건만 위반)"; fail=1; }
+grep -q "theorem over_0" "$tx/lean/KLawC/Caps.lean" && grep -q "theorem kept_ok" "$tx/lean/KLawC/Caps.lean" \
+  || { echo "FAIL: 위임 한도 정리 생성"; fail=1; }
+grep -q "theorem L000009_t0_ok" "$tx/lean/KLawC/Brackets/L000009.lean" && grep -q "theorem L000009_t1_jump_0" "$tx/lean/KLawC/Brackets/L000009.lean" \
+  || { echo "FAIL: 구간표 정리 생성"; fail=1; }
 
 echo "== 6c. 견본이 내는 Checks 접두어(F·I·P·R·S·T·V) 생성·빌드 (#25)"
 # tests/samples/sample_checks 는 F(적합 요건)·I(구간)·P(과태료 상한 초과)·R(한정어)·S(특별법)·T(법률유보)·V(원문 표지)를 낸다.
