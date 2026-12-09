@@ -116,6 +116,14 @@ _dl = L("41", "건설시험법 시행령", [A(89000, "제89조 법 제99조 및 
 _dl["kind"] = "대통령령"
 _fs = kfine.check_fines([_pl, _dl], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])
 assert [(f["amount"], f["cap"]) for f in _fs] == [(15_000_000, 15_000_000)], _fs
+# 정의어의 겹낫표 인용은 원문으로 되돌려 묶고, 다른 정의를 가리키기만 하는 재인용 정의는 비교에서 뺀다 (#3)
+def _defunit(t, art, item):
+    r = ksem.analyze_text(t)[0]; r.update({"unit": "item", "art": art, "para": 1, "item": item, "text": t}); return r
+_defs = ksemcheck.law_records({"id": "9", "name": "시험지침", "kind": ""},
+                              [_defunit("「관외 승진전출자」란 다른 기관으로 승진하여 전출하는 자를 말한다.", 2000, 1000),
+                               _defunit("「관외 감찰전출자」란 감찰 결과에 따라 전출하는 자를 말한다.", 2000, 2000),
+                               _defunit("\"항공기\"란 제6조제9호에 따른 항공기를 말한다.", 100000, 1000)], {"fam": "f", "level": 4})[2]
+assert [d["term"] for d in _defs] == ["관외승진전출자", "관외감찰전출자"], _defs
 # 수치 한정어는 구간으로 비교: '30일 이내' 의무는 '60일 이내' 금지를 피할 수 없고, '10일 이내' 금지는 11일째에 피한다
 assert ksemcheck.covers(["30일이내에"], ["60일이내에"])
 _c, _w = ksemcheck.covers_detail(["30일이내에"], ["10일이내에"])

@@ -1129,7 +1129,7 @@ _KSEM_HERE = os.path.dirname(os.path.abspath(__file__))
 def _compute_pipeline_versions():
     p_hash = hashlib.sha256(b"parse-cache-v1\0" + open(os.path.abspath(__file__), "rb").read()).hexdigest()[:16]
     h = hashlib.sha256(b"pipeline-v1\0")
-    for fn in ("klawc.py", "ksem.py", "_ksem_fast.c", "ksemcheck.py", "knp.py", "kfine.py", "analysis.py", "karith.py"):
+    for fn in ("klawc.py", "ksem.py", "_ksem_fast.c", "ksemcheck.py", "knp.py", "kfine.py", "analysis.py", "karith.py", "ktax.py", "kcap.py"):
         fp = os.path.join(_KSEM_HERE, fn)
         if os.path.exists(fp):
             h.update(fn.encode("utf-8") + b"\0" + open(fp, "rb").read() + b"\0")
@@ -1142,6 +1142,9 @@ _PARSE_CACHE_VER, _PIPELINE_VER = _compute_pipeline_versions()
 def _outputs_ready(out_dir, no_sem, no_lean):
     if not (os.path.exists(os.path.join(out_dir, "summary.json")) and os.path.exists(os.path.join(out_dir, "faults.jsonl"))):
         return False
+    for fn in ("brackets.jsonl", "caps.jsonl"):  # [4b tax]·[4c cap] 는 --no-sem 이어도 돈다
+        if not os.path.exists(os.path.join(out_dir, fn)):
+            return False
     if not no_sem:
         for fn in ("coverage.json", "conflicts.jsonl", "resolved.jsonl", "quantity_conflicts.jsonl",
                    "definition_conflicts.jsonl", "typing.jsonl", "fines.jsonl", "farkas_conflicts.jsonl"):
@@ -1286,7 +1289,7 @@ def main():
             f, l, err = _parse_xml_task(t)
             miss_results[f] = (l, err)
 
-    laws, bad, seen_ids = [], [], {}
+    laws, bad, dup, seen_ids = [], [], [], {}  # bad: 실제 해석 실패, dup: 같은 법령ID 라 건너뛴 파일 (#8)
     files_sha256 = {}
     for f in all_files:
         if f in cached_by_file:
@@ -1309,7 +1312,7 @@ def main():
         if l is not None:
             files_sha256[f] = l["sha256"]
         if l and l["id"] and l["id"] in seen_ids:
-            bad.append(f"{f}: 법령ID {l['id']} 중복 (먼저 읽은 {seen_ids[l['id']]} 를 쓴다)")
+            dup.append(f"{f}: 법령ID {l['id']} 중복 (먼저 읽은 {seen_ids[l['id']]} 를 쓴다)")
         elif l and l["id"]:
             seen_ids[l["id"]] = f
             laws.append(l)
@@ -1339,11 +1342,11 @@ def main():
                 if len(eff) == 8 and eff > a.date:
                     art["future"] = True; nfuture += 1
     nctx = sum(1 for l in laws if l.get("context"))
-    print(f"[1 parse] {len(laws) - nctx}개 법령 + 문맥 전용 {nctx}개, 해석 실패 {len(bad)}")
+    print(f"[1 parse] {len(laws) - nctx}개 법령 + 문맥 전용 {nctx}개, 해석 실패 {len(bad)}, 법령ID 중복으로 건너뜀 {len(dup)}")
     refs, deleg, junyong = resolve(laws, a.jobs or None)
     print(f"[2 resolve] 인용 {len(refs)}개 (코퍼스 밖 {sum(1 for r in refs if r['dst'] is None)}), 위임 문구 {len(deleg)}, 준용 {len(junyong)}")
     cur_state = {"sha256": {l["id"]: l["sha256"] for l in laws},
-                 "files_sha256": files_sha256 if not bad else None,
+                 "files_sha256": files_sha256 if not (bad or dup) else None,  # 예전과 같이 중복도 증분 생략 조건
                  "args_sig": args_sig,
                  "edges": sorted({(r["src"], r["dst"]) for r in refs if r.get("dst") and r["src"] != r["dst"]})}
     if a.incremental and os.path.exists(state_path):
@@ -1371,7 +1374,8 @@ def main():
     with open(os.path.join(a.out, "faults.jsonl"), "w", encoding="utf-8") as fo:
         for f in faults:
             fo.write(json.dumps(f, ensure_ascii=False) + "\n")
-    json.dump({"laws": len(laws), "parse_failed": bad[:200], "parse_failed_count": len(bad), "refs": len(refs),
+    json.dump({"laws": len(laws), "parse_failed": bad[:200], "parse_failed_count": len(bad),
+               "duplicate_skipped": dup[:200], "duplicate_skipped_count": len(dup), "refs": len(refs),
                "future_articles_skipped": nfuture,
                "law_articles": {l["id"]: len(l["articles"]) for l in laws if not l.get("context")},
                "roundtrip_checked": sum(l.get("roundtrip_checked", 0) for l in laws),
@@ -1381,6 +1385,17 @@ def main():
     mods = emit(laws, refs, faults, a.out) if not a.no_lean else []
     if not a.no_lean:
         print(f"[4 emit] 구조 Lean 모듈 {len(mods)}개")
+    import ktax
+    tabs, tmods, tst = ktax.run(laws, a.out, None if a.no_lean else write_if_changed)
+    mods += tmods
+    import kcap
+    cps, cwhy, cmods = kcap.run(laws, a.out, None if a.no_lean else write_if_changed)
+    mods += cmods
+    print(f"[4c cap] 한도를 둔 위임 {len(cps)}쌍 대조, 한도 위반 {sum(not c['ok'] for c in cps)}"
+          + (" (짝짓지 못함: " + ", ".join(f"{k} {v}" for k, v in sorted(cwhy.items())) + ")" if cwhy else ""))
+    tg = Counter(f"{f['grade']}/{f['kind']}" for t in tabs for f in t["faults"])
+    print(f"[4b tax] 누진 구간표 {tst['tables']}개 중 {tst['read']}개 형식화 ({tst['rows']}행, 못 읽은 행 {tst['row_failed']}), "
+          f"결함 {tst['faults']}" + (": " + ", ".join(f"{k} {v}" for k, v in sorted(tg.items())) if tg else ""))
     if not a.no_sem:
         import ksemcheck as S, time
         t0 = time.time()

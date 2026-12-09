@@ -148,7 +148,7 @@ theorem opposed_irrefl (m : Mod) : opposed m m = false := by cases m <;> rfl
 theorem sound_norms (a b : Norm) : Means (.parsed a) (.parsed b) (classifyNorms a b) := by
   unfold classifyNorms
   by_cases hc : (a.act == b.act && opposed a.mod b.mod && consistent (lits a ++ lits b)) = true
-  · rw [if_pos hc]
+  · rw [ite_eq_left hc]
     simp only [Bool.and_eq_true] at hc
     obtain ⟨⟨h1, h2⟩, h3⟩ := hc
     cases hL : lits a ++ lits b with
@@ -162,7 +162,7 @@ theorem sound_norms (a b : Norm) : Means (.parsed a) (.parsed b) (classifyNorms 
       refine ⟨⟨witness (lits a ++ lits b), ?_⟩, ⟨fun _ => !p.2, ?_⟩⟩
       · simp [clashU, Unit.meaning, clash_eq, h1, h2, holds_witness _ h3]
       · simp only [clashU, Unit.meaning, clash_eq, hL, not_holds_of_cons, Bool.and_false]
-  · rw [if_neg hc]
+  · rw [ite_eq_right hc]
     simp only [Means]
     intro I v
     simp only [clashU, Unit.meaning, clash_eq]
@@ -175,10 +175,10 @@ theorem sound_norms (a b : Norm) : Means (.parsed a) (.parsed b) (classifyNorms 
 theorem sound_opaque_left (i : Nat) (b : Norm) :
     Means (.opaque i) (.parsed b) (if consistent (lits b) then .undetermined else .free) := by
   by_cases hc : consistent (lits b) = true
-  · rw [if_pos hc]
+  · rw [ite_eq_left hc]
     refine ⟨⟨fun _ => some (foil b), witness (lits b), ?_⟩, ⟨fun _ => none, fun v => rfl⟩⟩
     simp [clashU, Unit.meaning, clash_eq, opposed_opp, holds_witness _ hc]
-  · rw [if_neg hc]
+  · rw [ite_eq_right hc]
     intro I v
     simp only [clashU, Unit.meaning]
     cases I i with
@@ -190,11 +190,11 @@ theorem sound_opaque_left (i : Nat) (b : Norm) :
 theorem sound_opaque_right (a : Norm) (j : Nat) :
     Means (.parsed a) (.opaque j) (if consistent (lits a) then .undetermined else .free) := by
   by_cases hc : consistent (lits a) = true
-  · rw [if_pos hc]
+  · rw [ite_eq_left hc]
     refine ⟨⟨fun _ => some (foil a), witness (lits a), ?_⟩, ⟨fun _ => none, fun v => ?_⟩⟩
     · simp [clashU, Unit.meaning, clash_eq, opposed_opp', holds_witness _ hc]
     · simp [clashU, Unit.meaning]
-  · rw [if_neg hc]
+  · rw [ite_eq_right hc]
     intro I v
     simp only [clashU, Unit.meaning]
     cases I j with
