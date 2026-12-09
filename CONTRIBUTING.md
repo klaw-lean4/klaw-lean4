@@ -13,11 +13,12 @@
 ## 코드 기여
 
 1. [AGENTS.md](AGENTS.md)의 규칙을 먼저 읽습니다. AI 에이전트로 작업할 때도 같은 규칙을 따릅니다.
-2. 바꾼 뒤 `scripts/check.sh`를 돌려 `CHECK OK`가 나와야 합니다. CI도 같은 스크립트를 돌립니다.
-3. 문법 규칙을 늘렸다면 `tests/sentences.txt`에 예문을 붙입니다.
-4. 오탐을 고쳤다면 `tests/test_regressions.py`에 최소 재현을 넣습니다.
-5. 법령 원문 데이터, 인증키, 개인 경로는 커밋하지 않습니다.
-6. PR은 `develop`으로 보냅니다. 합치는 조건은 [AGENTS.md](AGENTS.md)의 "develop 자동 머지"를 따릅니다. `main`은 사람이 합칩니다.
+2. **모든 개발 브랜치는 `develop` 하위에서(`develop`을 기준으로 분기해) 알맞은 카테고리 이름으로 분류해 생성**합니다(예: `feat/...`, `fix/...`, `docs/...`, `refactor/...`, `test/...`, `chore/...`). PR은 `develop`으로 보내며, `main`에는 `develop`에서만 반영합니다.
+3. 바꾼 뒤 `scripts/check.sh`를 돌려 `CHECK OK`가 나와야 합니다. CI도 같은 스크립트를 돌립니다.
+4. 문법 규칙을 늘렸다면 `tests/sentences.txt`에 예문을 붙입니다.
+5. 오탐을 고쳤다면 `tests/test_regressions.py`에 최소 재현을 넣습니다.
+6. 법령 원문 데이터, 인증키, 개인 경로는 커밋하지 않습니다.
+7. `develop`으로 가는 PR을 합치는 조건은 [AGENTS.md](AGENTS.md)의 "develop 자동 머지"를 따릅니다. `main`은 사람이 합칩니다.
 
 ## Lean 코드
 
