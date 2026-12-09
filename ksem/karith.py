@@ -60,12 +60,21 @@ SPLIT = re.compile(r"([＋+×Ｘ*÷/()（）\[\]{}]|(?<=\S)\s*[－−]\s*(?=\S)|
 EREF = re.compile(r"⟦E(\d+)⟧")
 
 
+def name_of(t):
+    """변수 이름. '한도금액⟦E0⟧' 처럼 앞 어절에 붙은 괄호는 그 이름을 풀어 쓴 설명이라
+    이름에서 떼고(식은 paren_arith 에 그대로 남는다) 이름 자리에 식을 넣지 않는다."""
+    return EREF.sub("", t).strip()
+
+
 def number(s):
     """'100분의 24' → ["num", 6, 25, "rate"], '3천만원' → ["num", 30000000, 1, "won"], '12' → ["num", 12, 1, ""]."""
     s = re.sub(r"\s+", "", s)
     m = re.fullmatch(r"(\d[\d,]*[천만]?)분의(\d+(?:\.\d+)?)", s)
     if m:
-        q = Fraction(m.group(2)) / krw(m.group(1))
+        d = krw(m.group(1))
+        if d == 0:  # '0분의 1' 은 수가 아니다
+            return None
+        q = Fraction(m.group(2)) / d
         return ["num", q.numerator, q.denominator, "rate"]
     m = re.fullmatch(r"(\d+(?:\.\d+)?)(?:퍼센트|%|％)", s)
     if m:
@@ -111,8 +120,14 @@ def tokens(s):
         elif re.search(r"[=＝]", t):
             return None
         else:
-            out.append(("val", ["var", t]))
+            v = name_of(t)
+            if not v:
+                return None
+            out.append(("val", ["var", v]))
     return out
+
+
+PAIR = {"(": 0, "（": 0, ")": 0, "）": 0, "[": 1, "]": 1, "{": 2, "}": 2}
 
 
 def parse_expr(s, exprs=(), wrap=True):
@@ -136,7 +151,8 @@ def parse_expr(s, exprs=(), wrap=True):
         if k == "lp":
             pos[0] += 1
             e = add()
-            if peek()[0] != "rp":
+            k2, v2 = peek()
+            if k2 != "rp" or PAIR[v] != PAIR[v2]:  # '(A + B]' 처럼 짝이 다르면 읽지 않는다
                 raise ValueError("paren")
             pos[0] += 1
             return e
@@ -273,7 +289,7 @@ def formulas(text):
             e, why = parse_expr(rhs)
             if frac:
                 e, why = None, "fraction"
-            out.append({"name": name, "expr": e, "text": rhs, "legend": legend,
+            out.append({"name": name, "expr": e, "text": rhs, "legend": dict(legend),
                         "vars": sorted(set(variables(e))) if e else [], "reason": why})
     return out
 
@@ -319,10 +335,12 @@ def phrases(s, exprs=()):
                 continue
             x = m.group("x")
             r = EREF.fullmatch(x)
-            left = exprs[int(r.group(1))][0] if r and int(r.group(1)) < len(exprs) and exprs[int(r.group(1))][0] else ["var", x]
-            out.append({"op": op, "expr": [op, left, n], "text": m.group(0)})
+            left = exprs[int(r.group(1))][0] if r and int(r.group(1)) < len(exprs) and exprs[int(r.group(1))][0] else ["var", name_of(x)]
+            if left == ["var", ""]:
+                continue
+            out.append({"op": op, "expr": [op, left, n], "text": m.group(0), "at": m.start()})
             taken.append((m.start(), m.end()))
-    out.sort(key=lambda d: s.find(d["text"]))
+    out.sort(key=lambda d: d.pop("at"))  # 같은 문구가 되풀이돼도 나온 자리 순서
     return out
 
 
@@ -384,4 +402,16 @@ if __name__ == "__main__":
     p = phrases("제1호의 금액을 12로 나눈 금액에 근속연수를 곱한 금액")
     assert [d["expr"] for d in p] == [["div", ["var", "금액"], ["num", 12, 1, ""]]], p
     assert phrases("발행주식총수의 100분의 10을 초과하여 보유") == []
+    # 리뷰(#14) 반영
+    assert number("0분의 1") is None and parse_expr("A × 0분의 1")[0] is None
+    assert phrases("금액에 0분의 1을 곱한 금액") == []
+    assert parse_expr("(A + B]") == (None, "paren") and parse_expr("[A + (B × C)]")[1] is None
+    e = parse_expr("(한도금액⟦E0⟧ × C)", [(["add", ["var", "A"], ["var", "B"]], None)])[0]
+    assert e == ["mul", ["var", "한도금액"], ["var", "C"]], e
+    p = phrases("한도금액⟦E0⟧에 100분의 20을 곱한 금액", [(["add", ["var", "A"], ["var", "B"]], None)])
+    assert p[0]["expr"][1] == ["var", "한도금액"], p
+    p = phrases("A에 2를 곱한 금액과 B에 3을 곱한 금액, 다시 A에 2를 곱한 금액")
+    assert [d["expr"][1][1] for d in p] == ["A", "B", "A"] and "at" not in p[0], p
+    f = formulas("┌──────┐\n│ X = A × B │\n│ Y = A + B │\n│ A: 갑 │\n└──────┘")
+    assert len(f) == 2 and f[0]["legend"] == f[1]["legend"] and f[0]["legend"] is not f[1]["legend"], f
     print("karith ok")
