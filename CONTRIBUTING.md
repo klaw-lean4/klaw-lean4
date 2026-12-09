@@ -13,6 +13,7 @@
 ## 코드 기여
 
 1. [AGENTS.md](AGENTS.md)의 규칙을 먼저 읽습니다. AI 에이전트로 작업할 때도 같은 규칙을 따릅니다.
+   작업 브랜치는 `develop`에서 만들고, PR도 `develop`으로 보냅니다.
 2. 바꾼 뒤 `scripts/check.sh`를 돌려 `CHECK OK`가 나와야 합니다. CI도 같은 스크립트를 돌립니다.
 3. 문법 규칙을 늘렸다면 `tests/sentences.txt`에 예문을 붙입니다.
 4. 오탐을 고쳤다면 `tests/test_regressions.py`에 최소 재현을 넣습니다.
