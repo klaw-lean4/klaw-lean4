@@ -79,8 +79,60 @@ a = L("20", "순환법", [A(50000, "제50조", [P(1, "① 제52조제1항을 준
                       A(52000, "제52조", [P(1, "① 제50조제1항에 따라 준용되는 제3조를 위반한 때")])])
 refs, dl, j = klawc.resolve([a])
 assert not [f for f in klawc.check([a], refs, dl, j)[0] if f["kind"] == "junyongCycle"]
+# 자기 조 안의 준용은 순환이 아니다 (#5): 항이 자기 조 전체를 준용, 조가 자기 자신을 준용
+def _cyc(l):
+    refs, dl, j = klawc.resolve([l])
+    return [f for f in klawc.check([l], refs, dl, j)[0] if f["kind"] == "junyongCycle"]
+assert not _cyc(L("21", "자기조법", [A(6000, "제6조", [P(1, "① 위원을 둔다."), P(2, "② 위원의 임기는 제6조를 준용한다.")])]))
+assert not _cyc(L("22", "자기조법2", [A(31000, "제31조 점검은 제31조를 준용한다.")]))
+# 다른 조 사이의 상호 준용은 그대로 순환으로 보고한다
+assert len(_cyc(L("23", "상호법", [A(25000, "제25조", [P(1, "① 제31조를 준용한다.")]),
+                                  A(31000, "제31조", [P(1, "① 제25조제1항을 준용한다.")])]))) == 1
+# 간접 순환은 잡는다: ①이 ②를, ②가 조 전체를 준용하면 ①→②→조→① (#29 리뷰)
+assert len(_cyc(L("24", "간접법", [A(6000, "제6조", [P(1, "① 제6조제2항을 준용한다."), P(2, "② 제6조를 준용한다.")])]))) == 1
+# 조 전체를 준용하는 항이 있어도 다른 항끼리의 상호 준용은 잡는다
+assert len(_cyc(L("25", "항순환법", [A(6000, "제6조", [P(1, "① 제6조제3항을 준용한다."), P(2, "② 제6조를 준용한다."),
+                                                      P(3, "③ 제6조제1항을 준용한다.")])]))) == 1
 # 적합 요건 탐지 (Lean fit_resolves 로 해소되는 쌍)
 assert ksemcheck.FIT_RX.search("그내용을검토하여이법에적합")
+# 위헌결정 뒤 개정 표지가 있는 조는 '현행 원문에 남음'과 따로 센다 (#8, #33 리뷰)
+import tempfile
+_DETC_KINDS = {"unconstitutionalInForce", "unconstitutionalAmendedAfter"}
+def _detc(xml, arts, snap="20261209"):
+    with tempfile.TemporaryDirectory() as td:
+        with open(os.path.join(td, "d.xml"), "w", encoding="utf-8") as f:
+            f.write(xml)
+        o, _ = klawc.detc_check([td], [L("50", "시험의료법", arts)], snap)
+    assert {x["kind"] for x in o} <= _DETC_KINDS, o
+    return {x["art"]: x for x in o}
+def _wh(arts, date="<종국일자>20050331</종국일자>"):
+    return ("<DetcService><사건번호>2003헌바71</사건번호>" + date +
+            f"<심판대상조문>「시험의료법」 {arts}</심판대상조문><주문>「시험의료법」 {arts}는 헌법에 위반된다.</주문></DetcService>")
+# 조 본문 표지: 늦은 개정은 따로, 표지 없음은 기존 종류
+_o = _detc(_wh("제25조, 제27조"), [A(25000, "제25조 ① 신고하여야 한다. <개정 2008. 2. 29., 2019. 8. 27.>"), A(27000, "제27조 ① 의료행위를 할 수 없다.")])
+assert (_o[25000]["kind"], _o[27000]["kind"]) == ("unconstitutionalAmendedAfter", "unconstitutionalInForce"), _o
+assert "현행 원문에 아직 있다" in _o[25000]["msg"] and "20190827" in _o[25000]["msg"], _o[25000]["msg"]
+assert "개정 표지 없음" in _o[27000]["msg"], _o[27000]["msg"]
+# 경계: 결정보다 이른 개정, 결정일과 같은 날 개정은 '뒤'가 아니다
+_o = _detc(_wh("제25조, 제27조"), [A(25000, "제25조 ① 신고하여야 한다. <개정 2003. 1. 1.>"), A(27000, "제27조 ① 할 수 없다. <개정 2005. 3. 31.>")])
+assert _o[25000]["kind"] == _o[27000]["kind"] == "unconstitutionalInForce", _o
+# 종국일자가 '2005. 3. 31.'처럼 0채움 없이 와도 같은 날짜로 읽는다
+_o = _detc(_wh("제25조", "<종국일자>2005. 3. 31.</종국일자>"), [A(25000, "제25조 ① 신고하여야 한다. <개정 2019. 8. 27.>")])
+assert _o[25000]["decided"] == "20050331" and _o[25000]["kind"] == "unconstitutionalAmendedAfter", _o
+# 항·호·목에만 있는 표지, 여러 표지 형태([전문개정], [본조신설], [제목개정], 〔 〕, 【 】)
+_arts = [A(25000, "제25조", [P(1, "① 신고하여야 한다. <개정 2019. 8. 27.>")]),
+         A(27000, "제27조", [P(1, "① 다음 각 호", [{"no": 1, "text": "1. 진료", "subs": [{"no": 1, "text": "가. 처방 〔개정 2010. 1. 1.〕"}]}])]),
+         A(28000, "제28조 할 수 없다. [전문개정 2011. 4. 7.]"), A(29000, "제29조 할 수 없다. [본조신설 2015. 1. 28.]"),
+         A(30000, "제30조 할 수 없다. [제목개정 2012. 5. 1.]"), A(31000, "제31조 할 수 없다. 【개정 2013. 6. 1.】")]
+_o = _detc(_wh("제25조, 제27조, 제28조, 제29조, 제30조, 제31조"), _arts)
+assert {k: (v["kind"], v["amended"]) for k, v in _o.items()} == {
+    25000: ("unconstitutionalAmendedAfter", "20190827"), 27000: ("unconstitutionalAmendedAfter", "20100101"),
+    28000: ("unconstitutionalAmendedAfter", "20110407"), 29000: ("unconstitutionalAmendedAfter", "20150128"),
+    30000: ("unconstitutionalAmendedAfter", "20120501"), 31000: ("unconstitutionalAmendedAfter", "20130601")}, _o
+# 불합치는 시한 경과 문장을 유지하고 개정 표지를 덧붙인다
+_o = _detc("<DetcService><사건번호>2003헌바71</사건번호><종국일자>20050331</종국일자>"
+           "<심판대상조문>「시험의료법」 제25조</심판대상조문><주문>「시험의료법」 제25조는 헌법에 합치되지 아니한다. 2006. 12. 31.을 시한으로 개정될 때까지 계속 적용된다.</주문></DetcService>", _arts[:1])
+assert _o[25000]["kind"] == "unconstitutionalAmendedAfter" and "시한 20061231 경과" in _o[25000]["msg"] and "20190827" in _o[25000]["msg"], _o
 print("ok3")
 
 # 문장 안의 예외("직접 진료하지 아니하고는")는 예외 원자다. 빠뜨리면 무조건 금지로 읽혀 B 등급 오탐이 난다 (산림보호법 제21조의12②)
@@ -186,4 +238,22 @@ assert kfine.table_fines("┃ │ (100억원 초과,   ┃\n┃ │ 1,000억원 
 # #37 리뷰: 줄바꿈된 '이상' 기준, 이름표 붙은 '과태료: N원 이하'
 assert kfine.table_fines("│100억원 │\n│이상 200억원 미만: 10만원 │") == [100_000]
 assert kfine.table_fines("│과태료: 100만원 이하│") == [1_000_000]
+# 리뷰 사고 절차 문서와 Claude 스킬은 본문이 같다 (#47 리뷰: 한쪽만 고쳐져 어긋나지 않게)
+_bd = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "BRAINSTORMING.md"), encoding="utf-8").read()
+_sk = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".claude", "skills", "brainstorming", "SKILL.md"), encoding="utf-8").read()
+_strip = lambda t: [ln for ln in t[t.index("# 발산 뒤 수렴"):].split("\n") if "같은 내용을" not in ln]
+assert _strip(_bd) == _strip(_sk), "docs/BRAINSTORMING.md 와 .claude/skills/brainstorming/SKILL.md 본문이 다르다"
+# 충돌 후보를 조문 쌍 단위로 묶는다 (#7: 방위산업기술 보호지침 제28조① vs ② 28건이 한 그룹)
+def _n(law, art, para, item=0):
+    return {"law": law, "law_name": "법" + law, "art": art, "para": para, "item": item}
+def _c(a, b, grade="C", rd=False):
+    return {"grade": grade, "kind": "의무-금지", "scope": "같은 위계", "a_full": a, "b_full": b,
+            "a": {"art": S.ksem_label(a)}, "b": {"art": S.ksem_label(b)}, "reading_dependent": rd, "readings_truncated": False}
+_cs = [_c(_n("1", 28000, 1, 1000), _n("1", 28000, 2)), _c(_n("1", 28000, 2), _n("1", 28000, 1, 2000), "B", True),
+       _c(_n("1", 28000, 1), _n("1", 29000, 1)), _c(_n("2", 5000, 1), _n("1", 28000, 1))]
+_gs = S.group_conflicts(_cs)
+assert [(G["x"]["art"], G["y"]["art"], G["members"], G["grade"]) for G in _gs] == [
+    ("제28조", "제28조", 2, "B"), ("제28조", "제29조", 1, "C"), ("제28조", "제5조", 1, "C")], _gs
+assert _gs[0]["reading_dependent"] == 1 and _gs[0]["rep"]["a"]["art"] == "제28조 제2항" and len(_cs) == 4
+assert [c["group"] for c in _cs][:2] == [0, 0] and len({c["group"] for c in _cs}) == 3
 print("ok5")
