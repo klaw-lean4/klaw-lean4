@@ -170,6 +170,12 @@ if [ -s "$gc/out.txt" ] || ! grep -q "reach_same" "$gc/Gen.lean"; then cat "$gc/
 echo "== 8. REVIEW 태그에는 이슈 번호가 있어야 함"
 if grep -rnP --include='*.lean' -e '-- REVIEW(?!: #\d+)' lean pilot; then echo "FAIL: 번호 없는 REVIEW 태그"; fail=1; fi
 
+echo "== 9. Lean 경고 기록 (실패로 치지 않음, #26)"
+# 커널·생성 프로젝트 빌드의 warning 줄을 모아 남긴다. 개발 서버는 이 파일로 경고를 이슈에 올릴 수 있다.
+grep -hE '^warning:' lean/.lake/check.log "$out/lake.txt" 2>/dev/null | sort -u > lean/.lake/warnings.txt || true
+echo "lean warnings: $(wc -l < lean/.lake/warnings.txt) (lean/.lake/warnings.txt)"
+sed -n 1,20p lean/.lake/warnings.txt
+
 if [ "$fail" -ne 0 ]; then echo "CHECK FAILED"; exit 1; fi
 grep "axiom audit ok" lean/.lake/check.log | tail -1
 echo "CHECK OK"
