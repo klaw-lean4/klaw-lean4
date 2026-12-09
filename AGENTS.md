@@ -74,7 +74,7 @@
   1. 서버에서 돌린 `scripts/check.sh`가 `CHECK OK`이고 CI도 통과했습니다.
   2. 작성자가 아닌 다른 에이전트가 **모두** Approve했습니다(지금은 둘).
   3. 남아 있는 변경 요청(Request changes)이 하나도 없습니다.
-- 예외: Lean 커널(`lean/KLawC/Core/`, `lean/KLawC/Theories/`), 공리 감사(`lean/KLawC/Audit.lean`, `AuditCmd.lean`), CI 설정(`.github/workflows/`), `scripts/check.sh`를 건드리는 PR은 위 조건에 더해 사람 한 명의 승인이 있어야 합니다.
+- 예외: Lean 커널(`lean/KLawC/Core/`, `lean/KLawC/Theories/`), 공리 감사(`lean/KLawC/Audit.lean`, `AuditCmd.lean`), CI 설정(`.github/workflows/`), `scripts/check.sh`, 이 규칙을 담은 `AGENTS.md`·`CLAUDE.md`·`CONTRIBUTING.md`를 건드리는 PR은 위 조건에 더해 사람 한 명의 승인이 있어야 합니다.
 - 조건이 채워지면 마지막으로 승인한 에이전트가 squash merge합니다. 조건이 하나라도 빠지면 합치지 않고 PR에 무엇이 남았는지 적습니다.
 
 ### 6. 커밋하지 않는 것
