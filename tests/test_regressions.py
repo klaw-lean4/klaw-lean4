@@ -234,6 +234,10 @@ _fs7 = kfine.check_fines([_pl7, _dl3], lambda k, n: 2 if k == "대통령령" els
 assert all(f["cap"] == max(f["row_caps"]) for f in _fs7 + _fs5 if f["src"] == "annex-row")
 assert not kfine._ROW_MARK_RX.match(" 거. 신고 ")
 assert sorted((f["amount"], f["cap"], f["ambiguous"]) for f in _fs7) == [(600_000, 500_000, False), (3_000_000, 3_000_000, False)], _fs7
+# 금액이 근거 아랫줄에 쌓인 꼴: 가장 가까운 위 근거 줄을 쓰고 ambiguous (#43 리뷰)
+_dl3["annexes"][0]["text"] = "┃ 신고 위반 │법 제10조제1항 │ ┃\n┃ │ │60만원 ┃\n\n┃ 관리 위반 │법 제12조제1항 │ ┃\n┃ │ │300만원 ┃"
+_fs8 = kfine.check_fines([_pl7, _dl3], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])
+assert sorted((f["amount"], f["cap"], f["ambiguous"]) for f in _fs8) == [(600_000, 500_000, True), (3_000_000, 3_000_000, True)], _fs8
 # 근거 칸이 항까지 적으면 그 항의 상한만 쓴다 (#39 3번: 수목원정원법 제24조② 10만원이 조 최댓값 100만원으로 잡히던 것)
 _pl6 = L("46", "근거시험법", [A(99000, "제99조", [P(1, "① 500만원 이하의 과태료를 부과한다."), P(2, "② 300만원 이하의 과태료를 부과한다.")])])
 _pl6["kind"] = "법률"

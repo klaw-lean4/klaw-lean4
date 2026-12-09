@@ -342,15 +342,19 @@ def check_fines(laws, level_of, units):
                 # 행에 서로 다른 근거 조가 둘 이상이면 빈 줄로만 나뉜 두 행이 이어졌을 수 있다(표지 없는 표).
                 # 그때는 금액이 있는 물리 줄에 적힌 근거 조를 먼저 쓰고, 그 줄에 근거가 없을 때만 행 전체를 쓴다 (#43 리뷰)
                 lo, hi = row_span(ax["text"], pos, tlines)  # 이어 붙인 행 글은 칸이 붙어 '…항법 제' 를 놓치므로 물리 줄마다 센다
+                near = False
                 if len({c for ln in tlines[lo:hi + 1] for c in cited_codes(ln)}) > 1:
-                    line = tlines[ax["text"].count("\n", 0, pos)]
-                    if cited_codes(line):
-                        rcaps = unit_caps(line, parent) or rcaps
-                        row = line
+                    li = ax["text"].count("\n", 0, pos)
+                    # 금액 줄에 근거가 없으면(1·2·3차 금액을 세로로 쌓은 표) 위로 올라가며 가장 가까운 근거 줄을 쓰고,
+                    # 추정이므로 ambiguous 로 둔다 (#43 리뷰)
+                    lj = next((k for k in range(li, lo - 1, -1) if cited_codes(tlines[k])), None)
+                    if lj is not None:
+                        rcaps = unit_caps(tlines[lj], parent) or rcaps
+                        row, near = tlines[lj], lj != li
                 # 상한이 둘 이상이면 대개 근거 조 하나의 항마다 상한이 다른 경우다('법 제69조제1항제6호' → 300만·500만,
                 # 조 단위로 모으기 때문). 가장 큰 값을 쓰고 ambiguous 로 표시한다: 위반 판정은 모든 상한을 넘을 때만 확정이다
                 if rcaps:  # annex-row 에서는 늘 cap == max(row_caps)
-                    rcap, rsrc, ramb = max(rcaps), "annex-row", len(set(rcaps)) > 1
+                    rcap, rsrc, ramb = max(rcaps), "annex-row", len(set(rcaps)) > 1 or near
                 else:
                     if cap is None:
                         continue
