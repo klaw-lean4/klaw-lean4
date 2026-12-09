@@ -208,4 +208,17 @@ _bd = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs"
 _sk = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".claude", "skills", "brainstorming", "SKILL.md"), encoding="utf-8").read()
 _strip = lambda t: [ln for ln in t[t.index("# 발산 뒤 수렴"):].split("\n") if "같은 내용을" not in ln]
 assert _strip(_bd) == _strip(_sk), "docs/BRAINSTORMING.md 와 .claude/skills/brainstorming/SKILL.md 본문이 다르다"
+# 충돌 후보를 조문 쌍 단위로 묶는다 (#7: 방위산업기술 보호지침 제28조① vs ② 28건이 한 그룹)
+def _n(law, art, para, item=0):
+    return {"law": law, "law_name": "법" + law, "art": art, "para": para, "item": item}
+def _c(a, b, grade="C", rd=False):
+    return {"grade": grade, "kind": "의무-금지", "scope": "같은 위계", "a_full": a, "b_full": b,
+            "a": {"art": S.ksem_label(a)}, "b": {"art": S.ksem_label(b)}, "reading_dependent": rd, "readings_truncated": False}
+_cs = [_c(_n("1", 28000, 1, 1000), _n("1", 28000, 2)), _c(_n("1", 28000, 2), _n("1", 28000, 1, 2000), "B", True),
+       _c(_n("1", 28000, 1), _n("1", 29000, 1)), _c(_n("2", 5000, 1), _n("1", 28000, 1))]
+_gs = S.group_conflicts(_cs)
+assert [(G["x"]["art"], G["y"]["art"], G["members"], G["grade"]) for G in _gs] == [
+    ("제28조", "제28조", 2, "B"), ("제28조", "제29조", 1, "C"), ("제28조", "제5조", 1, "C")], _gs
+assert _gs[0]["reading_dependent"] == 1 and _gs[0]["rep"]["a"]["art"] == "제28조 제2항" and len(_cs) == 4
+assert [c["group"] for c in _cs][:2] == [0, 0] and len({c["group"] for c in _cs}) == 3
 print("ok5")

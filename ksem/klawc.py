@@ -1194,7 +1194,8 @@ def _outputs_ready(out_dir, no_sem, no_lean):
             return False
     if not no_sem:
         for fn in ("coverage.json", "conflicts.jsonl", "resolved.jsonl", "quantity_conflicts.jsonl",
-                   "definition_conflicts.jsonl", "typing.jsonl", "fines.jsonl", "farkas_conflicts.jsonl"):
+                   "definition_conflicts.jsonl", "typing.jsonl", "fines.jsonl", "farkas_conflicts.jsonl",
+                   "conflict_groups.jsonl"):
             if not os.path.exists(os.path.join(out_dir, fn)):
                 return False
     if not no_lean and not os.path.exists(os.path.join(out_dir, "lean", "KLawC.lean")):
@@ -1466,6 +1467,10 @@ def main():
               f"법률유보 후보 {len(typing)}, 기한 모순 {len(fconf)}  ({time.time()-t0:.0f}초)")
         for (g, k, sc), v in sorted(cg.items()):
             print(f"        {g} {k} {sc}: {v}")
+        cgroups = S.group_conflicts(conflicts)
+        print(f"        조문 쌍 그룹 {len(cgroups)}개" + (" (큰 순: " + ", ".join(
+            f"{G['x']['law']} {G['x']['art']}·{G['y']['law']} {G['y']['art']} {G['members']}"
+            for G in sorted(cgroups, key=lambda G: -G["members"])[:3]) + ")" if cgroups else ""))
         print("        그룹 크기 분포: " + ", ".join(f"≥{k}: {v}" for k, v in sorted(st["group_size"].items())))
         if not a.no_lean:
             ms, nc, nskip = S.emit_checks(conflicts, certs, qconf, typing, a.out, write_if_changed, res_pairs, fines, fconf)
@@ -1476,6 +1481,7 @@ def main():
                 for r in rows:
                     fo.write(json.dumps({k: v for k, v in r.items() if k not in strip}, ensure_ascii=False) + "\n")
         dump("conflicts.jsonl", conflicts, ("a_full", "b_full"))
+        dump("conflict_groups.jsonl", cgroups)
         dump("resolved.jsonl", res_pairs, ("a_full", "b_full", "g_full", "s_full"))
         dump("quantity_conflicts.jsonl", qconf)
         dump("definition_conflicts.jsonl", dconf)
