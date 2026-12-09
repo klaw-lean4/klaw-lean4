@@ -1373,7 +1373,21 @@ def emit_checks(conflicts, certs, qconf, typing, out, write, res_pairs=(), fines
             L.append(f"/-- 증인 상황: 원자 {witness} 만 참. -/")
             L.append(f"theorem c{k}_witness : clash c{k}a c{k}b (ofList {witness}) = true := by decide +kernel\n")
             c["lean"] = f"KLawC.Checks.{mod}.c{k}_witness"
+        v = cover_verdict(a, b)
+        c["cover"] = v
+        L.append(f"/-- 덮개 판정({v}): 원자 수와 무관한 선형 검사, 뜻은 Cover.classify_sound. -/")
+        L.append(f"theorem c{k}_cover : KLawC.Cover.classifyNorms c{k}a c{k}b = .{v} := by decide\n")
         return L
+
+    def cover_verdict(a, b):
+        """Lean Cover.classifyNorms 를 파이썬으로 그대로 옮긴 것 (같은 행위·반대 양상은 호출하는 쪽이 보장).
+        조건과 예외는 같은 원자 공간을 쓴다(예외 e 는 원자 e 가 거짓이어야 적용). 'free' 는 contra() 가 쌍을 찾는 경우와 같다."""
+        L = [(atom(x), not ng) for x, ng in a["conds"]] + [(atom(e), False) for e in a["excs"]] + \
+            [(atom(x), not ng) for x, ng in b["conds"]] + [(atom(e), False) for e in b["excs"]]
+        S = set(L)
+        if any((x, not v) in S for x, v in L):
+            return "free"
+        return "clashAll" if not L else "clashSome"
 
     def contra(a, b):
         """a·b 의 조건·예외에서 모순되는 원자 쌍 (kind, x, s) 를 찾는다. 없으면 None."""
