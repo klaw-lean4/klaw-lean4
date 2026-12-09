@@ -777,19 +777,23 @@ def check(laws, refs, deleg, junyong, annex=()):
     # 항 단위 그래프: (법, 조, 항). 항 없이 조 전체를 준용하면 (법, 조, 0) → 그 조의 모든 항
     g = defaultdict(set)
     paras_of = defaultdict(set)
+    # 자기 자신을 가리키는 준용(같은 조·같은 항)은 간선으로 넣지 않는다. 순환이 아니라 문장 분석의 잔여물이다 (#5)
     for r in junyong:
         a = (r["src"], r["src_art"], r["src_para"])
         b = (r["dst"], r["dst_art"], r["dst_para"])
+        if a == b:
+            continue
         g[a].add(b)
         paras_of[(r["src"], r["src_art"])].add(r["src_para"])
+    # 보조 간선 (법, 조, 0) → (법, 조, 항). 다만 그 항이 자기 조 전체를 준용하면 그 항으로는 잇지 않는다.
+    # 제6조제2항이 "제6조를 준용"하면 자기 아닌 나머지 항을 가리키므로, 2-노드 자기 순환은 허위다 (#5)
     for (lid, art), ps in paras_of.items():
         for p_ in ps:
-            if p_:
+            if p_ and (lid, art, 0) not in g[(lid, art, p_)]:
                 g[(lid, art, 0)].add((lid, art, p_))
     def plabel(x):
         return f"{artlabel(x[1])}" + (f"제{x[2]}항" if x[2] else "")
     for scc in tarjan(g):
-        real = [x for x in scc if x[2] or len(scc) == 1]
         if len(scc) > 1 or (scc[0] in g.get(scc[0], ())):
             faults.append({"grade": "M", "kind": "junyongCycle", "law": scc[0][0], "art": scc[0][1],
                            "law_name": byid.get(scc[0][0], {}).get("name", ""),
@@ -801,6 +805,35 @@ DETC_RULING = [("위헌", re.compile(r"헌법에\s*위반된다")), ("헌법불�
 DETC_DEADLINE = re.compile(r"(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})\.\s*(?:을|를)?\s*(?:시한으로|까지)")
 
 _DETC_JUMUN_RX = re.compile(r"주\s*문(.{0,600})", re.S)
+# 원문의 개정 표지: "<개정 2007. 4. 11., 2019. 8. 27.>", "[전문개정 2011. 4. 7.]", "[본조신설 2015. 1. 28.]" (#8)
+# 여는·닫는 기호는 < 〈 ＜ [ 〔 【 와 그 짝을 받는다 (#33 리뷰)
+_AMEND_MARK_RX = re.compile(r"[<〈＜\[〔【]\s*(?:개\s*정|신\s*설|전\s*문\s*개\s*정|본\s*조\s*신\s*설|제\s*목\s*개\s*정)([^>〉＞\]〕】]*)[>〉＞\]〕】]")
+_YMD_RX = re.compile(r"(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})")
+
+def ymd(s):
+    """'20050331', '2005. 3. 31.' → '20050331'. 날짜가 아니면 ''."""
+    s = s or ""
+    m = re.search(r"(?<!\d)(\d{8})(?!\d)", s)
+    if m:
+        return m.group(1)
+    d = _YMD_RX.search(s)
+    return f"{d.group(1)}{int(d.group(2)):02d}{int(d.group(3)):02d}" if d else ""
+
+def last_amend_date(art):
+    """조 하나(조문·항·호·목)의 개정 표지 가운데 가장 늦은 날짜 'YYYYMMDD'. 없으면 ''.
+    조 단위 대조라 별표·부칙의 개정 표지는 보지 않는다."""
+    parts = [art.get("text", "")]
+    for p in art.get("paras", []):
+        parts.append(p.get("text", ""))
+        for it in p.get("items", []):
+            parts.append(it.get("text", ""))
+            parts += [sb.get("text", "") for sb in it.get("subs", [])]
+    best = ""
+    for t in parts:
+        for m in _AMEND_MARK_RX.finditer(t or ""):
+            for d in _YMD_RX.finditer(m.group(1)):
+                best = max(best, f"{d.group(1)}{int(d.group(2)):02d}{int(d.group(3)):02d}")
+    return best
 
 def detc_check(dirs, laws, snapshot):
     """헌재결정례 XML 을 읽어 (법령, 조) 별 위헌·헌법불합치를 뽑고, 그 조가 현행 원문에 아직 살아 있는지 본다.
@@ -823,11 +856,12 @@ def detc_check(dirs, laws, snapshot):
             if not ruling_text:
                 m = _DETC_JUMUN_RX.search(fields.get("전문", ""))
                 ruling_text = m.group(1) if m else ""
-            kind = next((k for k, rx in DETC_RULING if rx.search(ruling_text)), None)
-            if not kind:
+            ruling = next((k for k, rx in DETC_RULING if rx.search(ruling_text)), None)
+            if not ruling:
                 continue
             target = fields.get("심판대상조문", "") or ruling_text
             case = (fields.get("사건번호", "") or os.path.basename(f)).strip()
+            decided = ymd(fields.get("종국일자", "") or fields.get("선고일자", ""))
             dl = DETC_DEADLINE.search(ruling_text)
             deadline = f"{dl.group(1)}{int(dl.group(2)):02d}{int(dl.group(3)):02d}" if dl else ""
             last_law = None
@@ -841,14 +875,27 @@ def detc_check(dirs, laws, snapshot):
                 arts = idx[l["id"]].get(code)
                 if not arts or all(a["deleted"] for a in arts):
                     continue
-                if kind == "위헌":
-                    msg = f"헌재 {case} 위헌결정 대상 {artlabel(code)}가 현행 원문에 아직 있다 (결정 뒤 개정 여부 확인 필요)"
+                # 결정(종국일자) 뒤에 그 조에 개정 표지가 있으면 따로 센다: 결정 대상 부분이 바뀌었는지는 원문만으로 알 수 없다
+                amended = max((last_amend_date(a) for a in arts if not a["deleted"]), default="")
+                after = bool(len(decided) == 8 and amended and amended > decided)
+                if ruling == "위헌":
+                    if after:
+                        note = f"종국 {decided} 뒤 개정 표지 {amended}"
+                    elif decided:
+                        note = f"종국 {decided} 뒤 개정 표지 없음"
+                    else:
+                        note = "종국일자 없음, 결정 뒤 개정 여부 모름"
+                    msg = f"헌재 {case} 위헌결정 대상 {artlabel(code)}가 현행 원문에 아직 있다 ({note})"
                 elif deadline and deadline < snapshot:
                     msg = f"헌재 {case} 헌법불합치, 개선입법 시한 {deadline} 경과, {artlabel(code)}가 현행 원문에 있다"
                 else:
                     continue
-                out.append({"grade": "M", "kind": "unconstitutionalInForce", "law": l["id"], "law_name": l["name"],
-                            "art": code, "case": case, "ruling": kind, "deadline": deadline, "msg": msg})
+                if after and ruling != "위헌":
+                    # 불합치는 시한 경과 문장을 남기고 개정 표지를 덧붙인다 (#33 리뷰)
+                    msg += f" (종국 {decided} 뒤 개정 표지 {amended})"
+                out.append({"grade": "M", "kind": "unconstitutionalAmendedAfter" if after else "unconstitutionalInForce",
+                            "law": l["id"], "law_name": l["name"], "art": code, "case": case, "ruling": ruling,
+                            "deadline": deadline, "decided": decided, "amended": amended, "msg": msg})
     return out, seen
 
 def tarjan(g):
@@ -1129,7 +1176,7 @@ _KSEM_HERE = os.path.dirname(os.path.abspath(__file__))
 def _compute_pipeline_versions():
     p_hash = hashlib.sha256(b"parse-cache-v1\0" + open(os.path.abspath(__file__), "rb").read()).hexdigest()[:16]
     h = hashlib.sha256(b"pipeline-v1\0")
-    for fn in ("klawc.py", "ksem.py", "_ksem_fast.c", "ksemcheck.py", "knp.py", "kfine.py", "analysis.py", "karith.py"):
+    for fn in ("klawc.py", "ksem.py", "_ksem_fast.c", "ksemcheck.py", "knp.py", "kfine.py", "analysis.py", "karith.py", "ktax.py", "kcap.py"):
         fp = os.path.join(_KSEM_HERE, fn)
         if os.path.exists(fp):
             h.update(fn.encode("utf-8") + b"\0" + open(fp, "rb").read() + b"\0")
@@ -1142,6 +1189,9 @@ _PARSE_CACHE_VER, _PIPELINE_VER = _compute_pipeline_versions()
 def _outputs_ready(out_dir, no_sem, no_lean):
     if not (os.path.exists(os.path.join(out_dir, "summary.json")) and os.path.exists(os.path.join(out_dir, "faults.jsonl"))):
         return False
+    for fn in ("brackets.jsonl", "caps.jsonl"):  # [4b tax]·[4c cap] 는 --no-sem 이어도 돈다
+        if not os.path.exists(os.path.join(out_dir, fn)):
+            return False
     if not no_sem:
         for fn in ("coverage.json", "conflicts.jsonl", "resolved.jsonl", "quantity_conflicts.jsonl",
                    "definition_conflicts.jsonl", "typing.jsonl", "fines.jsonl", "farkas_conflicts.jsonl"):
@@ -1286,7 +1336,7 @@ def main():
             f, l, err = _parse_xml_task(t)
             miss_results[f] = (l, err)
 
-    laws, bad, seen_ids = [], [], {}
+    laws, bad, dup, seen_ids = [], [], [], {}  # bad: 실제 해석 실패, dup: 같은 법령ID 라 건너뛴 파일 (#8)
     files_sha256 = {}
     for f in all_files:
         if f in cached_by_file:
@@ -1309,7 +1359,7 @@ def main():
         if l is not None:
             files_sha256[f] = l["sha256"]
         if l and l["id"] and l["id"] in seen_ids:
-            bad.append(f"{f}: 법령ID {l['id']} 중복 (먼저 읽은 {seen_ids[l['id']]} 를 쓴다)")
+            dup.append(f"{f}: 법령ID {l['id']} 중복 (먼저 읽은 {seen_ids[l['id']]} 를 쓴다)")
         elif l and l["id"]:
             seen_ids[l["id"]] = f
             laws.append(l)
@@ -1339,11 +1389,11 @@ def main():
                 if len(eff) == 8 and eff > a.date:
                     art["future"] = True; nfuture += 1
     nctx = sum(1 for l in laws if l.get("context"))
-    print(f"[1 parse] {len(laws) - nctx}개 법령 + 문맥 전용 {nctx}개, 해석 실패 {len(bad)}")
+    print(f"[1 parse] {len(laws) - nctx}개 법령 + 문맥 전용 {nctx}개, 해석 실패 {len(bad)}, 법령ID 중복으로 건너뜀 {len(dup)}")
     refs, deleg, junyong = resolve(laws, a.jobs or None)
     print(f"[2 resolve] 인용 {len(refs)}개 (코퍼스 밖 {sum(1 for r in refs if r['dst'] is None)}), 위임 문구 {len(deleg)}, 준용 {len(junyong)}")
     cur_state = {"sha256": {l["id"]: l["sha256"] for l in laws},
-                 "files_sha256": files_sha256 if not bad else None,
+                 "files_sha256": files_sha256 if not (bad or dup) else None,  # 예전과 같이 중복도 증분 생략 조건
                  "args_sig": args_sig,
                  "edges": sorted({(r["src"], r["dst"]) for r in refs if r.get("dst") and r["src"] != r["dst"]})}
     if a.incremental and os.path.exists(state_path):
@@ -1371,7 +1421,8 @@ def main():
     with open(os.path.join(a.out, "faults.jsonl"), "w", encoding="utf-8") as fo:
         for f in faults:
             fo.write(json.dumps(f, ensure_ascii=False) + "\n")
-    json.dump({"laws": len(laws), "parse_failed": bad[:200], "parse_failed_count": len(bad), "refs": len(refs),
+    json.dump({"laws": len(laws), "parse_failed": bad[:200], "parse_failed_count": len(bad),
+               "duplicate_skipped": dup[:200], "duplicate_skipped_count": len(dup), "refs": len(refs),
                "future_articles_skipped": nfuture,
                "law_articles": {l["id"]: len(l["articles"]) for l in laws if not l.get("context")},
                "roundtrip_checked": sum(l.get("roundtrip_checked", 0) for l in laws),
@@ -1381,6 +1432,17 @@ def main():
     mods = emit(laws, refs, faults, a.out) if not a.no_lean else []
     if not a.no_lean:
         print(f"[4 emit] 구조 Lean 모듈 {len(mods)}개")
+    import ktax
+    tabs, tmods, tst = ktax.run(laws, a.out, None if a.no_lean else write_if_changed)
+    mods += tmods
+    import kcap
+    cps, cwhy, cmods = kcap.run(laws, a.out, None if a.no_lean else write_if_changed)
+    mods += cmods
+    print(f"[4c cap] 한도를 둔 위임 {len(cps)}쌍 대조, 한도 위반 {sum(not c['ok'] for c in cps)}"
+          + (" (짝짓지 못함: " + ", ".join(f"{k} {v}" for k, v in sorted(cwhy.items())) + ")" if cwhy else ""))
+    tg = Counter(f"{f['grade']}/{f['kind']}" for t in tabs for f in t["faults"])
+    print(f"[4b tax] 누진 구간표 {tst['tables']}개 중 {tst['read']}개 형식화 ({tst['rows']}행, 못 읽은 행 {tst['row_failed']}), "
+          f"결함 {tst['faults']}" + (": " + ", ".join(f"{k} {v}" for k, v in sorted(tg.items())) if tg else ""))
     if not a.no_sem:
         import ksemcheck as S, time
         t0 = time.time()
@@ -1414,7 +1476,7 @@ def main():
                 for r in rows:
                     fo.write(json.dumps({k: v for k, v in r.items() if k not in strip}, ensure_ascii=False) + "\n")
         dump("conflicts.jsonl", conflicts, ("a_full", "b_full"))
-        dump("resolved.jsonl", res_pairs, ("a_full", "b_full"))
+        dump("resolved.jsonl", res_pairs, ("a_full", "b_full", "g_full", "s_full"))
         dump("quantity_conflicts.jsonl", qconf)
         dump("definition_conflicts.jsonl", dconf)
         dump("typing.jsonl", typing)

@@ -56,21 +56,81 @@ UPTO_RX = re.compile(r"(" + AMT + r")\s?원\s*이하")
 THRESH_AFTER = re.compile(r"^\s*(?:이상|미만|초과|이하인|인\s*경우|을\s*초과|를\s*초과|까지)")
 THRESH_BEFORE = re.compile(r"(?:매출|자산|총액|금액|수입|이익|소득|자본|거래|규모|가액|보증금)[^│\n]{0,12}$")
 
+# 정액 과태료: '1천만원의 과태료를 부과한다' (빈집법 제64조①). 그 금액이 곧 상한이다 (#4)
+FIXED_RX = re.compile(r"(" + AMT + r")\s?원의\s*과태료")
+
 def fine_caps(article_text):
-    """법률 조문에서 과태료 상한들: 과태료를 정한 문장의 모든 'N원 이하'."""
+    """법률 조문에서 과태료 상한들: 과태료를 정한 문장의 모든 'N원 이하'와 정액 'N원의 과태료'."""
     caps = []
     for sent in re.split(r"(?<=다)\.\s*", article_text):
         if "과태료" in sent:
             caps += [won(m.group(1)) for m in UPTO_RX.finditer(sent)]
+            caps += [won(m.group(1)) for m in FIXED_RX.finditer(sent)]
     return caps
+
+_BORDER_RX = re.compile(r"[│┃|]")
+# 표 안의 기준 금액 (#4): 비고의 '…경우: 100억원 이하'(구간 상한), '50명(10억원) 이상'(괄호 속 기준).
+# 'N만원 이상 M만원 이하' 처럼 과태료 범위의 끝값은 기준이 아니다.
+TABLE_UPTO = re.compile(r"^\s*이하(?!의\s*과태료)")
+PAREN_THRESH = re.compile(r"^\s*\)\s*(?:이상|미만|초과|이하)")
+RANGE_START = re.compile(r"원\s*(?:이상|초과)\s*$")
+FINE_LABEL = re.compile(r"과태료(?:\s*금액)?\s*[:：]?\s*$")  # '과태료: 100만원 이하' 는 금액이다 (#37 리뷰)
+# 칸 안에서 줄이 바뀌어 아랫줄 같은 칸으로 이어지는 기준 표현 ('1,000억원 │…│초과인 경우')
+CONT_RX = re.compile(r"^(?:초과|미만|이상|이하인|인\s*경우)")  # 이상: '100억원 │\n│이상 200억원 미만' (#37 리뷰)
+
+def _cell_text(line, k):
+    """표 한 줄의 k번째 칸(테두리 문자로 나눈 조각) 본문."""
+    parts = _BORDER_RX.split(line)
+    return parts[k].strip() if k < len(parts) else ""
+
+def _next_cell(lines, i, k):
+    """i번째 줄 아래로 빈 줄을 건너뛴 다음 줄의 k번째 칸 본문."""
+    for j in range(i + 1, len(lines)):
+        if not re.fullmatch(r"[\s│┃|]*", lines[j]):
+            return _cell_text(lines[j], k) if _BORDER_RX.search(lines[j]) else ""
+    return ""
+
+def _prev_cell(lines, i, k):
+    """i번째 줄 위로 빈 줄을 건너뛴 앞 줄의 k번째 칸 본문."""
+    for j in range(i - 1, -1, -1):
+        if not re.fullmatch(r"[\s│┃|]*", lines[j]):
+            return _cell_text(lines[j], k) if _BORDER_RX.search(lines[j]) else ""
+    return ""
+
+def table_context(table, start, end):
+    """금액 앞뒤 문맥. 표 줄이면 같은 칸 안에서 보고, 칸 안에서 금액 뒤가 비었거나 한 글자(줄바꿈으로 잘린 '초')면
+    아랫줄 같은 칸이 기준 표현으로 시작할 때만 잇는다."""
+    ls = table.rfind("\n", 0, start) + 1
+    le = table.find("\n", end)
+    le = len(table) if le < 0 else le
+    k = len(_BORDER_RX.findall(table[ls:start]))
+    if not k and not _BORDER_RX.search(table[end:le]):
+        return table[max(0, start - 20):start], table[end:end + 12]
+    before = _BORDER_RX.split(table[ls:start])[-1]
+    after = _BORDER_RX.split(table[end:le], 1)[0].strip()
+    lines, i = table.split("\n"), table.count("\n", 0, start)
+    if len(after) <= 1:
+        nxt = _next_cell(lines, i, k)
+        if CONT_RX.match(after + nxt):
+            after = after + nxt
+    if not before.strip() and k:
+        # 칸 첫머리의 금액: 윗줄 같은 칸이 'N원 이상' 으로 끝나면 과태료 범위의 끝값이다 ('50만원 이상 │ … │100만원 이하')
+        prev = _prev_cell(lines, i, k)
+        if RANGE_START.search(prev):
+            before = prev + " "
+        elif re.fullmatch(r"이하", after):
+            before = "\0"  # 금액 칸에 'N원 이하' 만 있는 행: 그 행의 과태료 (화물자동차 운수사업법 시행령 별표 5)
+    return before, after
 
 def table_fines(table):
     """별표(부과기준)에서 과태료 금액으로 보이는 값. 기준 금액(매출액 50억원 이상 등)은 뺀다.
     '(단위: 만원)' 표의 맨 숫자 칸은 만원 단위로 읽는다."""
     out = []
     for m in MONEY.finditer(table):
-        after, before = table[m.end(): m.end() + 12], table[max(0, m.start() - 20): m.start()]
-        if THRESH_AFTER.match(after) or THRESH_BEFORE.search(before):
+        before, after = table_context(table, m.start(), m.end())
+        if (THRESH_AFTER.match(after) or PAREN_THRESH.match(after) or THRESH_BEFORE.search(before[-20:])
+                or (TABLE_UPTO.match(after) and not RANGE_START.search(before) and before != "\0"
+                    and not FINE_LABEL.search(before))):
             continue
         out.append(won(m.group(1)))
     if re.search(r"단위\s*[:：]\s*만\s*원", table):
@@ -85,6 +145,32 @@ def label(won_):
 
 CITED_LAW = re.compile(r"「([^」]{1,80})」\s*제(\d+)조(?:의(\d+))?")
 CITED_PARENT = re.compile(r"(?<![가-힣])법\s*제(\d+)조(?:의(\d+))?")
+# '법 제99조 및 제100조', '법 제10조, 제12조제1항 또는 제13조', '법 제20조부터 제23조까지' 의 이어지는 조 (#4)
+_SUBPART = r"(?:\s*제\d+항|\s*제\d+호(?:의\d+)?|\s*[가-하]목|\s*(?:본문|단서|전단|후단|각\s?호\s?외의\s?부분))*"
+CHAIN_NEXT = re.compile(_SUBPART + r"\s*(,|및|또는|와|과|부터)\s*제(\d+)조(?:의(\d+))?")
+CHAIN_UNTIL = re.compile(_SUBPART + r"\s*까지")
+
+def parent_cites(text, codes=()):
+    """'법 제A조' 로 시작하는 인용 목록이 가리키는 상위법 조 번호들. '부터 … 까지' 는 codes(상위법의 조 번호) 안에서 구간을 편다."""
+    out = []
+    for m in CITED_PARENT.finditer(text):
+        cur = int(m.group(1)) * 1000 + int(m.group(2) or 0)
+        out.append(cur)
+        pos = m.end()
+        while True:
+            n = CHAIN_NEXT.match(text, pos)
+            if not n:
+                break
+            nxt = int(n.group(2)) * 1000 + int(n.group(3) or 0)
+            end = n.end()
+            if n.group(1) == "부터":
+                u = CHAIN_UNTIL.match(text, n.end())
+                if u:
+                    out += [c for c in codes if cur < c < nxt]
+                    end = u.end()  # '까지' 뒤의 '및 제15조' 도 잇는다 (#37 리뷰)
+            out.append(nxt)
+            cur, pos = nxt, end
+    return out
 ANNEX_REF = re.compile(r"(?<![가-힣])별표\s*(\d+)(?:\s*의\s*(\d+))?")
 LOCAL_FACILITY = 500_000       # 지방자치법 제156조제2항: 공공시설 부정사용
 LOCAL_ORDINANCE = 10_000_000   # 지방자치법 제34조제1항: 조례 위반 과태료
@@ -133,8 +219,8 @@ def check_fines(laws, level_of, units):
             if tl is not None and not tl.get("context"):
                 caps += art_caps(tl, int(m.group(2)) * 1000 + int(m.group(3) or 0))
         if parent is not None and not parent.get("context"):
-            for m in CITED_PARENT.finditer(text):
-                caps += art_caps(parent, int(m.group(1)) * 1000 + int(m.group(2) or 0))
+            for code in parent_cites(text, sorted({a["code"] for a in parent["articles"]})):
+                caps += art_caps(parent, code)
         return caps
 
     def pick(caps, lv, text):
@@ -188,4 +274,12 @@ if __name__ == "__main__":
     assert [a for a, *_ in amounts("50만원 이하의 과태료, 1차 위반 10만원")] == [500000, 100000]
     assert sentence_fines("50만원 이하의 과태료를 부과한다. 벌금 100만원 과태료 3만원") == [500000]
     assert sentence_fines("매출액 50억원 이상인 자에게 과태료 1천만원을 부과한다") == [10_000_000]
+    assert parent_cites("법 제99조 및 제100조에 따른 과태료") == [99000, 100000]
+    assert parent_cites("법 제64조제1항 및 제2항에 따른") == [64000]
+    assert parent_cites("법 제10조, 제12조제1항 또는 제13조의2") == [10000, 12000, 13002]
+    assert parent_cites("법 제20조부터 제23조까지", [20000, 21000, 21002, 22000, 23000]) == [20000, 21000, 21002, 22000, 23000]
+    assert parent_cites("「민법」 제3조 및 제4조") == []
+    assert parent_cites("법 제10조부터 제12조까지 및 제15조", [10000, 11000, 12000, 15000]) == [10000, 11000, 12000, 15000]
+    assert fine_caps("① 다음 각 호의 자에게는 1천만원의 과태료를 부과한다.") == [10_000_000]
+    assert fine_caps("① 500만원 이하의 과태료를 부과한다.") == [5_000_000]
     print("ok")

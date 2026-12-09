@@ -11,46 +11,17 @@
   ["add", a, b] ["sub", a, b] ["mul", a, b] ["div", a, b] ["min", a, b] ["max", a, b]
 읽지 못한 식은 버리지 않고 (None, 이유) 로 돌려준다.
 """
+import os
 import re
+import sys
 from fractions import Fraction
 
 
-# 금액 읽기 (ktax 와 같은 규칙, 여기서는 의존 없이 둔다)
-
-BIG = (("조", 10**12), ("억", 10**8), ("만", 10**4))
-SMALL = {"천": 1000, "백": 100, "십": 10}
-
-
-def _small(t):
-    v, num = Fraction(0), ""
-    for ch in t:
-        if ch.isdigit() or ch == ".":
-            num += ch
-        elif ch in SMALL:
-            v += (Fraction(num) if num else 1) * SMALL[ch]
-            num = ""
-        else:
-            raise ValueError(t)
-    return v + (Fraction(num) if num else 0)
-
-
-def krw(s):
-    """한국어 금액 → 원(정수). '3억2천5백만' → 325000000, '1천 500만' → 15000000, '60,000' → 60000,
-    '71만5천' → 715000, '1억7,406만' → 174060000."""
-    s = re.sub(r"[\s,]", "", s)
-    total = Fraction(0)
-    for unit, mul in BIG:
-        if unit in s:
-            head, s = s.split(unit, 1)
-            total += (_small(head) if head else 1) * mul
-    if s:
-        total += _small(s)
-    if total.denominator != 1:
-        raise ValueError(s)
-    return int(total)
-
-
-NUMK = r"\d[\d,.]*\s?(?:[조억천백십만]\s?(?:\d[\d,.]*\s?)?)*"
+# 금액 읽기는 ktax 의 것을 그대로 쓴다 (python3 -I 로 직접 돌릴 때도 같은 폴더에서 찾게)
+_here = os.path.dirname(os.path.abspath(__file__))
+if _here not in sys.path:
+    sys.path.insert(0, _here)
+from ktax import NUMK, krw  # noqa: E402
 
 OPS = {"＋": "+", "+": "+", "－": "-", "-": "-", "−": "-", "×": "*", "x": "*", "X": "*", "Ｘ": "*", "*": "*",
        "÷": "/", "/": "/"}
