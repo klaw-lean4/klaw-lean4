@@ -85,6 +85,30 @@ def label(won_):
 
 CITED_LAW = re.compile(r"「([^」]{1,80})」\s*제(\d+)조(?:의(\d+))?")
 CITED_PARENT = re.compile(r"(?<![가-힣])법\s*제(\d+)조(?:의(\d+))?")
+# '법 제99조 및 제100조', '법 제10조, 제12조제1항 또는 제13조', '법 제20조부터 제23조까지' 의 이어지는 조 (#4)
+_SUBPART = r"(?:\s*제\d+항|\s*제\d+호(?:의\d+)?|\s*[가-하]목|\s*(?:본문|단서|전단|후단|각\s?호\s?외의\s?부분))*"
+CHAIN_NEXT = re.compile(_SUBPART + r"\s*(,|및|또는|와|과|부터)\s*제(\d+)조(?:의(\d+))?")
+CHAIN_UNTIL = re.compile(_SUBPART + r"\s*까지")
+
+def parent_cites(text, codes=()):
+    """'법 제A조' 로 시작하는 인용 목록이 가리키는 상위법 조 번호들. '부터 … 까지' 는 codes(상위법의 조 번호) 안에서 구간을 편다."""
+    out = []
+    for m in CITED_PARENT.finditer(text):
+        cur = int(m.group(1)) * 1000 + int(m.group(2) or 0)
+        out.append(cur)
+        pos = m.end()
+        while True:
+            n = CHAIN_NEXT.match(text, pos)
+            if not n:
+                break
+            nxt = int(n.group(2)) * 1000 + int(n.group(3) or 0)
+            if n.group(1) == "부터":
+                u = CHAIN_UNTIL.match(text, n.end())
+                if u:
+                    out += [c for c in codes if cur < c < nxt]
+            out.append(nxt)
+            cur, pos = nxt, n.end()
+    return out
 ANNEX_REF = re.compile(r"(?<![가-힣])별표\s*(\d+)(?:\s*의\s*(\d+))?")
 LOCAL_FACILITY = 500_000       # 지방자치법 제156조제2항: 공공시설 부정사용
 LOCAL_ORDINANCE = 10_000_000   # 지방자치법 제34조제1항: 조례 위반 과태료
@@ -133,8 +157,8 @@ def check_fines(laws, level_of, units):
             if tl is not None and not tl.get("context"):
                 caps += art_caps(tl, int(m.group(2)) * 1000 + int(m.group(3) or 0))
         if parent is not None and not parent.get("context"):
-            for m in CITED_PARENT.finditer(text):
-                caps += art_caps(parent, int(m.group(1)) * 1000 + int(m.group(2) or 0))
+            for code in parent_cites(text, sorted({a["code"] for a in parent["articles"]})):
+                caps += art_caps(parent, code)
         return caps
 
     def pick(caps, lv, text):
@@ -188,4 +212,9 @@ if __name__ == "__main__":
     assert [a for a, *_ in amounts("50만원 이하의 과태료, 1차 위반 10만원")] == [500000, 100000]
     assert sentence_fines("50만원 이하의 과태료를 부과한다. 벌금 100만원 과태료 3만원") == [500000]
     assert sentence_fines("매출액 50억원 이상인 자에게 과태료 1천만원을 부과한다") == [10_000_000]
+    assert parent_cites("법 제99조 및 제100조에 따른 과태료") == [99000, 100000]
+    assert parent_cites("법 제64조제1항 및 제2항에 따른") == [64000]
+    assert parent_cites("법 제10조, 제12조제1항 또는 제13조의2") == [10000, 12000, 13002]
+    assert parent_cites("법 제20조부터 제23조까지", [20000, 21000, 21002, 22000, 23000]) == [20000, 21000, 21002, 22000, 23000]
+    assert parent_cites("「민법」 제3조 및 제4조") == []
     print("ok")
