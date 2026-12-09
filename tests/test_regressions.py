@@ -79,8 +79,60 @@ a = L("20", "순환법", [A(50000, "제50조", [P(1, "① 제52조제1항을 준
                       A(52000, "제52조", [P(1, "① 제50조제1항에 따라 준용되는 제3조를 위반한 때")])])
 refs, dl, j = klawc.resolve([a])
 assert not [f for f in klawc.check([a], refs, dl, j)[0] if f["kind"] == "junyongCycle"]
+# 자기 조 안의 준용은 순환이 아니다 (#5): 항이 자기 조 전체를 준용, 조가 자기 자신을 준용
+def _cyc(l):
+    refs, dl, j = klawc.resolve([l])
+    return [f for f in klawc.check([l], refs, dl, j)[0] if f["kind"] == "junyongCycle"]
+assert not _cyc(L("21", "자기조법", [A(6000, "제6조", [P(1, "① 위원을 둔다."), P(2, "② 위원의 임기는 제6조를 준용한다.")])]))
+assert not _cyc(L("22", "자기조법2", [A(31000, "제31조 점검은 제31조를 준용한다.")]))
+# 다른 조 사이의 상호 준용은 그대로 순환으로 보고한다
+assert len(_cyc(L("23", "상호법", [A(25000, "제25조", [P(1, "① 제31조를 준용한다.")]),
+                                  A(31000, "제31조", [P(1, "① 제25조제1항을 준용한다.")])]))) == 1
+# 간접 순환은 잡는다: ①이 ②를, ②가 조 전체를 준용하면 ①→②→조→① (#29 리뷰)
+assert len(_cyc(L("24", "간접법", [A(6000, "제6조", [P(1, "① 제6조제2항을 준용한다."), P(2, "② 제6조를 준용한다.")])]))) == 1
+# 조 전체를 준용하는 항이 있어도 다른 항끼리의 상호 준용은 잡는다
+assert len(_cyc(L("25", "항순환법", [A(6000, "제6조", [P(1, "① 제6조제3항을 준용한다."), P(2, "② 제6조를 준용한다."),
+                                                      P(3, "③ 제6조제1항을 준용한다.")])]))) == 1
 # 적합 요건 탐지 (Lean fit_resolves 로 해소되는 쌍)
 assert ksemcheck.FIT_RX.search("그내용을검토하여이법에적합")
+# 위헌결정 뒤 개정 표지가 있는 조는 '현행 원문에 남음'과 따로 센다 (#8, #33 리뷰)
+import tempfile
+_DETC_KINDS = {"unconstitutionalInForce", "unconstitutionalAmendedAfter"}
+def _detc(xml, arts, snap="20261209"):
+    with tempfile.TemporaryDirectory() as td:
+        with open(os.path.join(td, "d.xml"), "w", encoding="utf-8") as f:
+            f.write(xml)
+        o, _ = klawc.detc_check([td], [L("50", "시험의료법", arts)], snap)
+    assert {x["kind"] for x in o} <= _DETC_KINDS, o
+    return {x["art"]: x for x in o}
+def _wh(arts, date="<종국일자>20050331</종국일자>"):
+    return ("<DetcService><사건번호>2003헌바71</사건번호>" + date +
+            f"<심판대상조문>「시험의료법」 {arts}</심판대상조문><주문>「시험의료법」 {arts}는 헌법에 위반된다.</주문></DetcService>")
+# 조 본문 표지: 늦은 개정은 따로, 표지 없음은 기존 종류
+_o = _detc(_wh("제25조, 제27조"), [A(25000, "제25조 ① 신고하여야 한다. <개정 2008. 2. 29., 2019. 8. 27.>"), A(27000, "제27조 ① 의료행위를 할 수 없다.")])
+assert (_o[25000]["kind"], _o[27000]["kind"]) == ("unconstitutionalAmendedAfter", "unconstitutionalInForce"), _o
+assert "현행 원문에 아직 있다" in _o[25000]["msg"] and "20190827" in _o[25000]["msg"], _o[25000]["msg"]
+assert "개정 표지 없음" in _o[27000]["msg"], _o[27000]["msg"]
+# 경계: 결정보다 이른 개정, 결정일과 같은 날 개정은 '뒤'가 아니다
+_o = _detc(_wh("제25조, 제27조"), [A(25000, "제25조 ① 신고하여야 한다. <개정 2003. 1. 1.>"), A(27000, "제27조 ① 할 수 없다. <개정 2005. 3. 31.>")])
+assert _o[25000]["kind"] == _o[27000]["kind"] == "unconstitutionalInForce", _o
+# 종국일자가 '2005. 3. 31.'처럼 0채움 없이 와도 같은 날짜로 읽는다
+_o = _detc(_wh("제25조", "<종국일자>2005. 3. 31.</종국일자>"), [A(25000, "제25조 ① 신고하여야 한다. <개정 2019. 8. 27.>")])
+assert _o[25000]["decided"] == "20050331" and _o[25000]["kind"] == "unconstitutionalAmendedAfter", _o
+# 항·호·목에만 있는 표지, 여러 표지 형태([전문개정], [본조신설], [제목개정], 〔 〕, 【 】)
+_arts = [A(25000, "제25조", [P(1, "① 신고하여야 한다. <개정 2019. 8. 27.>")]),
+         A(27000, "제27조", [P(1, "① 다음 각 호", [{"no": 1, "text": "1. 진료", "subs": [{"no": 1, "text": "가. 처방 〔개정 2010. 1. 1.〕"}]}])]),
+         A(28000, "제28조 할 수 없다. [전문개정 2011. 4. 7.]"), A(29000, "제29조 할 수 없다. [본조신설 2015. 1. 28.]"),
+         A(30000, "제30조 할 수 없다. [제목개정 2012. 5. 1.]"), A(31000, "제31조 할 수 없다. 【개정 2013. 6. 1.】")]
+_o = _detc(_wh("제25조, 제27조, 제28조, 제29조, 제30조, 제31조"), _arts)
+assert {k: (v["kind"], v["amended"]) for k, v in _o.items()} == {
+    25000: ("unconstitutionalAmendedAfter", "20190827"), 27000: ("unconstitutionalAmendedAfter", "20100101"),
+    28000: ("unconstitutionalAmendedAfter", "20110407"), 29000: ("unconstitutionalAmendedAfter", "20150128"),
+    30000: ("unconstitutionalAmendedAfter", "20120501"), 31000: ("unconstitutionalAmendedAfter", "20130601")}, _o
+# 불합치는 시한 경과 문장을 유지하고 개정 표지를 덧붙인다
+_o = _detc("<DetcService><사건번호>2003헌바71</사건번호><종국일자>20050331</종국일자>"
+           "<심판대상조문>「시험의료법」 제25조</심판대상조문><주문>「시험의료법」 제25조는 헌법에 합치되지 아니한다. 2006. 12. 31.을 시한으로 개정될 때까지 계속 적용된다.</주문></DetcService>", _arts[:1])
+assert _o[25000]["kind"] == "unconstitutionalAmendedAfter" and "시한 20061231 경과" in _o[25000]["msg"] and "20190827" in _o[25000]["msg"], _o
 print("ok3")
 
 # 문장 안의 예외("직접 진료하지 아니하고는")는 예외 원자다. 빠뜨리면 무조건 금지로 읽혀 B 등급 오탐이 난다 (산림보호법 제21조의12②)
@@ -122,6 +174,22 @@ assert _q("1년 6개월 이내") == {"month": (0, 18)}
 # 인용 자리표시는 실제 인용문으로: 다른 조문을 가리키는 주어가 같아 보이면 안 된다
 assert ksemcheck.unref("⟦R0⟧에 따른 위원", ["제3조 제1항"]) == "제3조제1항에 따른 위원"
 assert ksemcheck.unref("⟦R1⟧", ["a"]) == "⟦R1⟧"
+# 과태료 상한: '법 제99조 및 제100조' 의 뒤 조도 상한으로 본다 (#4)
+import kfine
+_pl = L("40", "건설시험법", [A(99000, "제99조 ① 500만원 이하의 과태료를 부과한다."), A(100000, "제100조 ① 1천500만원 이하의 과태료를 부과한다.")])
+_pl["kind"] = "법률"
+_dl = L("41", "건설시험법 시행령", [A(89000, "제89조 법 제99조 및 제100조에 따라 과태료 1천500만원을 부과한다.")])
+_dl["kind"] = "대통령령"
+_fs = kfine.check_fines([_pl, _dl], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])
+assert [(f["amount"], f["cap"]) for f in _fs] == [(15_000_000, 15_000_000)], _fs
+# 정의어의 겹낫표 인용은 원문으로 되돌려 묶고, 다른 정의를 가리키기만 하는 재인용 정의는 비교에서 뺀다 (#3)
+def _defunit(t, art, item):
+    r = ksem.analyze_text(t)[0]; r.update({"unit": "item", "art": art, "para": 1, "item": item, "text": t}); return r
+_defs = ksemcheck.law_records({"id": "9", "name": "시험지침", "kind": ""},
+                              [_defunit("「관외 승진전출자」란 다른 기관으로 승진하여 전출하는 자를 말한다.", 2000, 1000),
+                               _defunit("「관외 감찰전출자」란 감찰 결과에 따라 전출하는 자를 말한다.", 2000, 2000),
+                               _defunit("\"항공기\"란 제6조제9호에 따른 항공기를 말한다.", 100000, 1000)], {"fam": "f", "level": 4})[2]
+assert [d["term"] for d in _defs] == ["관외승진전출자", "관외감찰전출자"], _defs
 # 수치 한정어는 구간으로 비교: '30일 이내' 의무는 '60일 이내' 금지를 피할 수 없고, '10일 이내' 금지는 11일째에 피한다
 assert ksemcheck.covers(["30일이내에"], ["60일이내에"])
 _c, _w = ksemcheck.covers_detail(["30일이내에"], ["10일이내에"])
@@ -133,4 +201,25 @@ assert "Specialis" in ksemcheck.SPECIALIS_WHY
 import re as _re
 _fl = _re.findall(r'flush\("([A-Z]+)"', open(os.path.join(os.path.dirname(os.path.abspath(ksemcheck.__file__)), "ksemcheck.py"), encoding="utf-8").read())
 assert len(_fl) == len(set(_fl)), _fl
+# 별표 표 안의 구간 기준 금액은 과태료가 아니다: 비고의 'N원 이하', 칸이 줄바꿈된 '초과', 괄호 속 금액 (#4)
+assert kfine.table_fines("비고\n   마. 조사권의 대상인 경우: 100억원 이하\n") == []
+assert kfine.table_fines("│   │   │가. 수입금액이 1,000억원  │\n\n│   │   │초과인 경우: 2,000만원    │") == [20_000_000]
+assert kfine.table_fines("┃ │ (20억원 초     │ (5억원 이하)   ┃\n┃ │과)             │                ┃") == []
+assert kfine.table_fines("    가. 상시근로자 50명(10억원) 이상 100명(40억원) 미만: 100분의 90") == []
+# 과태료 범위 끝값과 괄호 속 과태료 금액은 그대로 둔다 (#4 2차 대조: 도로교통법 '9만원(10만원)', 'N만원 이상 M만원 이하')
+assert kfine.table_fines("│법 제47조 │10만원 이상 100만원 이하 │") == [1_000_000]
+assert kfine.table_fines("│주차를 한 │9만원(10만원) │") == [90_000, 100_000]
+assert kfine.table_fines("│ │과태료 금액 │\n│ │50만원 │") == [500_000]
+# 칸 안에서 줄이 바뀐 과태료 범위와 'N원 이하' 만 적힌 금액 칸 (#4 3차 대조: 옥외광고물법·화물자동차법 시행령 별표)
+assert kfine.table_fines("│ │50만원 이상 │\n│ │100만원 이하 │") == [1_000_000]
+assert kfine.table_fines("│2) 준수사항을 위반한 경우 │ │500만원 이하 │") == [5_000_000]
+assert kfine.table_fines("┃ │ (100억원 초과,   ┃\n┃ │ 1,000억원 이하 ) ┃") == []
+# #37 리뷰: 줄바꿈된 '이상' 기준, 이름표 붙은 '과태료: N원 이하'
+assert kfine.table_fines("│100억원 │\n│이상 200억원 미만: 10만원 │") == [100_000]
+assert kfine.table_fines("│과태료: 100만원 이하│") == [1_000_000]
+# 리뷰 사고 절차 문서와 Claude 스킬은 본문이 같다 (#47 리뷰: 한쪽만 고쳐져 어긋나지 않게)
+_bd = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "BRAINSTORMING.md"), encoding="utf-8").read()
+_sk = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".claude", "skills", "brainstorming", "SKILL.md"), encoding="utf-8").read()
+_strip = lambda t: [ln for ln in t[t.index("# 발산 뒤 수렴"):].split("\n") if "같은 내용을" not in ln]
+assert _strip(_bd) == _strip(_sk), "docs/BRAINSTORMING.md 와 .claude/skills/brainstorming/SKILL.md 본문이 다르다"
 print("ok5")
