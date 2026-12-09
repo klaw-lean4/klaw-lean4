@@ -1381,6 +1381,12 @@ def main():
     mods = emit(laws, refs, faults, a.out) if not a.no_lean else []
     if not a.no_lean:
         print(f"[4 emit] 구조 Lean 모듈 {len(mods)}개")
+    import ktax
+    tabs, tmods, tst = ktax.run(laws, a.out, None if a.no_lean else write_if_changed)
+    mods += tmods
+    tg = Counter(f"{f['grade']}/{f['kind']}" for t in tabs for f in t["faults"])
+    print(f"[4b tax] 누진 구간표 {tst['tables']}개 중 {tst['read']}개 형식화 ({tst['rows']}행, 못 읽은 행 {tst['row_failed']}), "
+          f"결함 {tst['faults']}" + (": " + ", ".join(f"{k} {v}" for k, v in sorted(tg.items())) if tg else ""))
     if not a.no_sem:
         import ksemcheck as S, time
         t0 = time.time()
