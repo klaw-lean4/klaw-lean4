@@ -144,15 +144,12 @@ def table_fines(table):
 
 _RULE_RX = re.compile(r"[─━┼┠┨├┤┌┐└┘]{3,}")
 
-def row_text(table, pos):
-    """pos 가 든 표 행(가로줄 사이의 줄들)의 본문. 칸마다 줄을 이어 붙인다:
-    '│법 제98조의 │' 다음 줄 '│2제1호 │' → '법 제98조의2제1호'. 가로줄이 없으면 그 줄 하나."""
-    lines = table.split("\n")
+def row_span(table, pos, lines=None):
+    """pos 가 든 표 행의 줄 범위 (lo, hi). row_text 와 같은 규칙."""
+    lines = lines if lines is not None else table.split("\n")
     i = table.count("\n", 0, pos)
     if not _BORDER_RX.search(lines[i]):
-        return lines[i]
-    # 원문 표는 줄 사이에 빈 줄이 끼어 있다 ('…│법 제98조의 │…\n\n\n…│2제1호 │…'): 빈 줄은 건너뛰고 잇는다
-    # 글자 없이 칸 경계만 있는 줄('│   │   │')은 가로줄이 없는 표의 행 경계다: 거기서 멈춘다
+        return i, i
     blank = lambda ln: not ln.strip()
     sep = lambda ln: bool(_RULE_RX.search(ln)) or (bool(_BORDER_RX.search(ln)) and not _BORDER_RX.sub("", ln).strip())
     joinable = lambda ln: not sep(ln) and (bool(_BORDER_RX.search(ln)) or blank(ln))
@@ -162,9 +159,20 @@ def row_text(table, pos):
     hi = i
     while hi + 1 < len(lines) and joinable(lines[hi + 1]):
         hi += 1
+    return lo, hi
+
+def row_text(table, pos, lines=None):
+    """pos 가 든 표 행(가로줄 사이의 줄들)의 본문. 칸마다 줄을 이어 붙인다:
+    '│법 제98조의 │' 다음 줄 '│2제1호 │' → '법 제98조의2제1호'. 가로줄이 없으면 그 줄 하나.
+    원문 표는 줄 사이에 빈 줄이 끼어 있어 빈 줄은 건너뛰고 잇는다. 글자 없이 칸 경계만 있는 줄('│   │   │')은
+    가로줄이 없는 표의 행 경계라 거기서 멈춘다 (row_span)."""
+    lines = lines if lines is not None else table.split("\n")  # 호출부가 표마다 한 번 나눠 넘길 수 있다
+    lo, hi = row_span(table, pos, lines)
+    if lo == hi and not _BORDER_RX.search(lines[lo]):
+        return lines[lo]
     cells = defaultdict(str)
     for ln in lines[lo:hi + 1]:
-        if blank(ln):
+        if not ln.strip():
             continue
         for k, c in enumerate(_BORDER_RX.split(ln)):
             cells[k] += c.strip()
@@ -292,18 +300,27 @@ def check_fines(laws, level_of, units):
                 continue
             caps, art0, txt0 = annex_ctx[ax["code"]]
             cap, src = pick(caps, lv, txt0)
-            for v, pos in table_fine_hits(ax["text"]):
+            tlines = ax["text"].split("\n")
+            hits = table_fine_hits(ax["text"])
+            hit_lines = [ax["text"].count("\n", 0, p) for _, p in hits]
+            for (v, pos), li in zip(hits, hit_lines):
                 # 행의 근거 칸('법 제98조의2제1호')이 가리키는 조의 상한이 있으면 그것을 쓴다 (#28)
-                row = row_text(ax["text"], pos)
-                rcaps = unit_caps(row, parent) if CITED_PARENT.search(row) or CITED_LAW.search(row) else []
-                if rcaps:
-                    rcap, rsrc, ramb = max(rcaps), "annex-row", len(set(rcaps)) > 1
+                lo, hi = row_span(ax["text"], pos, tlines)
+                row = row_text(ax["text"], pos, tlines)
+                # 다른 금액 줄까지 이어졌다면(가로줄·칸 경계 줄 없는 표) 행을 믿지 않는다 (#43 리뷰)
+                crossed = any(lo <= lj <= hi and lj != li for lj in hit_lines)
+                rcaps = unit_caps(row, parent) if not crossed and (CITED_PARENT.search(row) or CITED_LAW.search(row)) else []
+                # 행 하나에서 상한이 둘 이상 나오면, 가로줄 없는 표에서 여러 행이 이어진 것일 수 있다.
+                # 큰 값을 고르면 위반을 놓치고 작은 값을 고르면 오탐이 나므로, 행 상한을 쓰지 않고 별표 단위로 돌아간다 (#43 리뷰)
+                if len(set(rcaps)) == 1:
+                    rcap, rsrc, ramb = rcaps[0], "annex-row", False
                 else:
                     if cap is None:
                         continue
-                    rcap, rsrc, ramb = cap, "annex-" + src, len(set(caps)) > 1
+                    rcap, rsrc, ramb = cap, "annex-" + src, len(set(caps)) > 1 or len(set(rcaps)) > 1 or crossed
                 out.append({"law": l["id"], "law_name": l["name"], "art": art0, "para": 0, "item": 0, "amount": v, "cap": rcap,
-                            "src": rsrc, "ambiguous": ramb, "text": f"[별표 {ax['code'] // 1000}] {ax['title']}: {txt0[:150]}"})
+                            "src": rsrc, "ambiguous": ramb, "row": row[:150], "row_caps": sorted(set(rcaps)),
+                            "text": f"[별표 {ax['code'] // 1000}] {ax['title']}: {txt0[:150]}"})
     return out
 
 if __name__ == "__main__":

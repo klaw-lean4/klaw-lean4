@@ -157,6 +157,17 @@ _dl2["annexes"] = [{"kind": 1, "code": 7000, "title": "과태료의 부과기준
     "┠────┼────┼────┨\n┃타. 관리의무를 이행하지 않은 경우 │법 제98조의 │1500만원 ┃\n\n\n┃ │2제1호 │ ┃\n┠────┼────┼────┨\n┃하. 신고하지 않은 경우 │법 제99조 │300만원 ┃\n┠────┼────┼────┨"}]
 _fs2 = kfine.check_fines([_pl2, _dl2], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])
 assert sorted((f["amount"], f["cap"], f["src"]) for f in _fs2) == [(3_000_000, 5_000_000, "annex-row"), (15_000_000, 20_000_000, "annex-row")], _fs2
+# 가로줄도 칸 경계 줄도 없어 여러 행이 이어지면(상한이 둘 이상) 행 상한을 쓰지 않고 본문 인용 상한으로 돌아간다 (#43 리뷰)
+_dl3 = L("44", "근거시험법 시행령", [A(89000, "제89조 법 제99조에 따른 과태료의 부과기준은 별표 7과 같다.")])
+_dl3["kind"] = "대통령령"
+_dl3["annexes"] = [{"kind": 1, "code": 7000, "title": "과태료의 부과기준", "text":
+    "┃가. 신고 위반 │법 제99조 │300만원 ┃\n\n┃나. 관리 위반 │법 제98조의2 │1500만원 ┃"}]
+_fs3 = kfine.check_fines([_pl2, _dl3], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])
+assert sorted((f["amount"], f["cap"], f["src"], f["ambiguous"]) for f in _fs3) == [(3_000_000, 5_000_000, "annex-cited", True), (15_000_000, 5_000_000, "annex-cited", True)], _fs3
+# 근거 칸이 없는 별표는 예전처럼 본문 인용 상한을 쓴다
+_dl3["annexes"][0]["text"] = "┃가. 신고 위반 │300만원 ┃"
+_fs3 = kfine.check_fines([_pl2, _dl3], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])
+assert [(f["amount"], f["cap"], f["src"]) for f in _fs3] == [(3_000_000, 5_000_000, "annex-cited")], _fs3
 # 가로줄 없이 글자 없는 칸 경계 줄로 행을 나눈 표: 그 줄을 넘어 다음 행과 잇지 않는다
 _t3 = "┃가. 신고 위반 │법 제99조 │300만원 ┃\n┃ │ │ ┃\n┃나. 관리 위반 │법 제98조의2 │1500만원 ┃"
 assert "제98조의2" not in kfine.row_text(_t3, _t3.index("300만원")) and "제99조" in kfine.row_text(_t3, _t3.index("300만원"))
