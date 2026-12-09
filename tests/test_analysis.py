@@ -87,3 +87,21 @@ assert an.art_key("제3조의2") > an.art_key("제3조") and an.art_key("제10�
 assert an.art_range("제2조", "제4조", ["제1조", "제2조", "제3조", "제3조의2", "제4조", "제5조"]) == \
     ["제2조", "제3조", "제3조의2", "제4조"]
 print("analysis ok")
+
+# 명사구 층 (Kiwi 가 있을 때만)
+try:
+    import knp
+    knp.kiwi()
+except Exception as e:  # Kiwi 미설치 환경에서는 건너뛴다
+    print("knp skipped:", e)
+else:
+    r = knp.analyze("사업자 및 근로자의 대표자")
+    assert sorted(map(tuple, r["heads"])) == [("대표자",), ("사업자", "대표자")], r["heads"]   # 범위 모호성: 두 읽기
+    assert knp.analyze("국토교통부장관, 시·도지사 또는 시장·군수")["heads"] == [["국토교통부장관", "시·도지사", "시장·군수"]]
+    assert knp.analyze("⟦R12⟧에 따른 자")["heads"] == [["자"]]
+    assert knp.analyze("그 사실")["heads"] == [["사실"]]                 # 문맥 없는 조각의 품사 보정
+    assert knp.analyze("허가를 받지 아니하고 영업을 한 자")["heads"] == [["자"]]
+    rc = knp.analyze("건축허가를 받은 자의 대리인")
+    assert all(h == ["대리인"] for h in rc["heads"]) and len(rc["readings"]) == 2   # '의' 부착 두 갈래
+    assert not knp.analyze("변경하였")["ok"]
+    print("knp ok")

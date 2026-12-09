@@ -24,9 +24,33 @@ def is_atomic(s):
     return bool(s) and not re.search(r"[\s(⟦]", s)
 
 
+USE_NP = False
+BOUND = {"자", "것", "곳", "경우", "때", "바"}
+
+
+def np_stats(c, prefix, text, defs):
+    """명사구 층(knp) 지표: 파스 성공, 읽기 수, 핵심 명사가 모든 읽기에서 같은지, 정의어 일치."""
+    import knp
+    r = knp.analyze(text)
+    if not r["ok"]:
+        c[f"{prefix}_np_fail_{r['why']}"] += 1
+        return
+    c[f"{prefix}_np_ok"] += 1
+    c[f"{prefix}_np_multi"] += len(r["readings"]) > 1
+    hs = {tuple(h) for h in r["heads"]}
+    c[f"{prefix}_head_stable"] += len(hs) == 1
+    allh = {h for h in sum(r["heads"], [])}
+    c[f"{prefix}_head_bound"] += bool(allh) and allh <= BOUND
+    c[f"{prefix}_head_defined"] += any(h.replace(" ", "") in defs for h in allh)
+
+
 def scan(path):
     c = Counter()
     defs, actors = set(), []
+    if USE_NP:  # 정의어를 먼저 모아 둔다 (한 법령 = 한 파일)
+        for line in open(path, encoding="utf-8"):
+            for m in DEF_TERM_RX.finditer(json.loads(line).get("text", "")):
+                defs.add(m.group(1).replace(" ", ""))
     for line in open(path, encoding="utf-8"):
         d = json.loads(line)
         if d.get("_meta"):
@@ -49,6 +73,11 @@ def scan(path):
         c["object_atomic"] += is_atomic(obj)
         if subj:
             actors.append(subj.replace(" ", ""))
+        if USE_NP:
+            if subj:
+                np_stats(c, "actor", subj, defs)
+            if obj:
+                np_stats(c, "object", obj, defs)
         has_cond_text = bool(COND_RX.search(text))
         c["cond_in_text"] += has_cond_text
         c["cond_in_ir"] += has_cond_text and bool(ir.get("conds"))
@@ -66,14 +95,22 @@ def scan(path):
     return c
 
 
+def _init(np_flag):
+    global USE_NP
+    USE_NP = np_flag
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("build")
     ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument("--np", action="store_true", help="명사구 층(knp, Kiwi 필요) 지표도 잰다")
     a = ap.parse_args()
+    global USE_NP
+    USE_NP = a.np
     files = sorted(glob.glob(os.path.join(a.build, "sem", "*.jsonl")))
     tot = Counter()
-    with Pool(a.jobs) as p:
+    with Pool(a.jobs, initializer=_init, initargs=(a.np,)) as p:
         for c in p.imap_unordered(scan, files, chunksize=16):
             tot.update(c)
     n = tot["norms"] or 1
@@ -89,6 +126,17 @@ def main():
         "amount_in_text": pct("amount_in_text"), "amount_captured_when_in_text": pct("amount_in_ir", "amount_in_text"),
         "multi_reading": pct("multi_reading"),
     }
+    if a.np:
+        for p_ in ("actor", "object"):
+            base = tot[p_] or 1
+            ok = tot[f"{p_}_np_ok"] or 1
+            norms[f"{p_}_np_parsed"] = round(tot[f"{p_}_np_ok"] / base, 4)
+            norms[f"{p_}_np_fail_morph"] = round(tot[f"{p_}_np_fail_morph"] / base, 4)
+            norms[f"{p_}_np_fail_grammar"] = round(tot[f"{p_}_np_fail_grammar"] / base, 4)
+            norms[f"{p_}_np_multi_reading"] = round(tot[f"{p_}_np_multi"] / ok, 4)
+            norms[f"{p_}_head_stable"] = round(tot[f"{p_}_head_stable"] / ok, 4)
+            norms[f"{p_}_head_bound_noun"] = round(tot[f"{p_}_head_bound"] / ok, 4)
+            norms[f"{p_}_head_is_defined_term"] = round(tot[f"{p_}_head_defined"] / ok, 4)
     conf = {}
     cp = os.path.join(a.build, "conflicts.jsonl")
     if os.path.exists(cp):

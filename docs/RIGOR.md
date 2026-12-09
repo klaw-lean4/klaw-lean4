@@ -190,6 +190,7 @@ CI(`.github/workflows/ci.yml`)는 이 스크립트를 돌리고, 따로 `leanche
 | Fourier–Motzkin 소거 + Farkas 인증서 | 수치 제약 | `analysis.fourier_motzkin`, `lean/KLawC/Core/Farkas.lean` `check_sound` | `test_analysis.py`, `check.sh` 7b: 파이썬이 만든 인증서를 Lean `decide`가 다시 확인, 틀린 인증서는 거부 | 구현 (수치 추출과 연결 전) |
 | 차이 제약 + 음의 순환 (Bellman–Ford) | 기한·시행일 | `analysis.negative_cycle`, `diff_to_lin` → 같은 `check_sound` | `test_analysis.py`, `Farkas.example_deadline_clash` | 구현 (기한 추출 전) |
 | 사전식 순서 (계층 시간) | 조문 번호와 범위 | `analysis.art_key`, `art_range`, `klawc.artnum` | `test_analysis.py` 가지 조문 포함 범위 | 적용 (번호), 구현 (범위) |
+| 형태소 단위 명사구 문법 (CYK, 모든 파스 보존) | 주체·대상 명사구 | `ksem/knp.py` (Kiwi 0.25.1 고정) | `test_analysis.py`: 범위 모호성 두 읽기, 관형절, 연결형 절, 조각 품사 보정 | 구현 (측정만, 본 파이프라인 연결 전) |
 | 공리 감사 | Lean 전체 | `lean/KLawC/AuditCmd.lean` `#audit_axioms` | `check.sh` 5, 6단계 | 적용 |
 | 재배치 가능 모듈 + 링킹 | Lean 생성 | `klawc.emit`: 법령마다 한 모듈, 커널(`Core`, `Theories`)만 import | `check.sh` 6단계 | 적용 |
 
@@ -228,3 +229,18 @@ Lean 쪽 규칙 (정독 노트 `lean.md`):
 4. 조건 원자를 hash-consing으로 번호 매겨, 문구가 같으면 같은 원자가 되게 합니다.
 
 단계마다 위 표를 다시 재서 결과 보고서에 함께 싣습니다.
+
+### 0단계 결과: 형태소 단위 명사구 층 (`ksem/knp.py`, `granularity.py --np`)
+
+문장 층이 낸 주체·대상 문자열을 형태소로 나누고 명사구 문법으로 다시 분석했습니다. 관형절("~을 받은 자"), '의' 사슬, "및/또는/그 밖의" 범위를 구조로 세우고, 범위가 갈리면 모든 읽기를 남깁니다.
+
+| 지표 | 주체 | 대상 |
+|---|---|---|
+| 기준선: 낱말 하나로 잡힘 | 48.3% | 16.2% |
+| 명사구 문법으로 파싱됨 | 86.3% | 83.5% |
+| 파싱된 것 가운데 핵심 명사가 모든 읽기에서 같음 | 95.8% | 91.0% |
+| 파싱된 것 가운데 읽기가 둘 이상 | 13.7% | 30.1% |
+| 핵심 명사가 그 법의 정의어 | 27.7% (기준선: 문자열 전체 일치 14.3%) | 6.3% |
+| 핵심 명사가 "자·것·경우" 같은 의존명사 | 3.3% | 1.0% |
+
+파싱 실패(주체 13.7%, 대상 16.5%)의 대부분은 문장 층이 명사구가 아닌 조각(예: 용언으로 끝나는 문자열)을 주체·대상 칸에 넣은 경우입니다. 이 층은 아직 측정에만 쓰고, 문장 파싱률과 칸 표가 기준선 아래로 떨어지지 않는 것을 확인한 뒤 충돌 판정에 연결합니다.
