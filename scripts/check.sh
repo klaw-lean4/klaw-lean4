@@ -45,6 +45,8 @@ out=$(mktemp -d)
 python3 ksem/klawc.py all --raw tests/samples/sample --out "$out" > "$out/log.txt" 2>&1 || { cat "$out/log.txt"; fail=1; }
 (cd "$out/lean" && lake build 2>&1) > "$out/lake.txt"
 grep -q "axiom audit ok" "$out/lake.txt" || { tail -20 "$out/lake.txt"; echo "FAIL: 생성 프로젝트 감사"; fail=1; }
+[ "$(wc -l < "$out/quantity_conflicts.jsonl")" -eq 1 ] && grep -q '"grade": "B"' "$out/quantity_conflicts.jsonl" \
+  || { echo "FAIL: 견본의 임기 모순(정보공개심의위원회 2년 vs 3년)을 B로 못 찾음 (재현율)"; fail=1; }
 python3 ksem/granularity.py "$out" --jobs 1 > "$out/granularity.json" || { echo "FAIL: 세분도 측정"; fail=1; }
 
 echo "== 7. 시범판 빌드"

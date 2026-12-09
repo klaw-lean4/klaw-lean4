@@ -124,7 +124,14 @@ def quantities(text):
             hi = hi if phi is None else (phi if hi is None else min(hi, phi))
         out[kind] = (lo, hi)
     text = RATIO_RX.sub(lambda m: m.group(0).replace("분의", "⁄"), text)  # '3분의 2' 의 '분'을 시간 단위로 읽지 않게
+    text = mask_nonbounds(text)
+    # 복합 기간 "1년 6개월" = 18개월, 복합 금액 "1억 5천만원" = 1억5천만원 은 값 하나다
+    text = re.sub(r"(\d+)\s*년\s*(\d+)\s*개월", lambda m: f"{int(m.group(1)) * 12 + int(m.group(2))}개월", text)
+    text = re.sub(r"(\d+)\s*억\s*(\d+)\s*천만\s*원", lambda m: f"{int(m.group(1)) * 10 + int(m.group(2))}천만원", text)
+    exact = Counter()
     for m in QTY_RX.finditer(text):
+        if PERIOD_AFTER.match(text, m.end()) or PERIOD_BEFORE.search(text, 0, m.start()):
+            continue  # 주기("3년마다", "매 2년")는 범위가 아니다
         v = Fraction(m.group(1).replace(",", ""))
         u = re.sub(r"\s+", "", m.group(2))
         kind, mul = UNIT[u]
@@ -136,6 +143,8 @@ def quantities(text):
             if kind == "ratio" or v.denominator != 1:
                 continue  # 유리수 엄격 부등호는 정수 구간으로 정확히 못 옮긴다 → 판단 보류
             lo, hi = (lo, hi - 1) if rel == "미만" else (lo + 1, hi)
+        if rel is None:
+            exact[kind] += 1
         put(kind, lo, hi)
     for m in re.finditer(r"(\d+)\s*⁄\s*(\d+)\s*(이상|이하|미만|초과)?", text):
         den, num = int(m.group(1)), int(m.group(2))
@@ -144,7 +153,28 @@ def quantities(text):
             continue
         v = Fraction(num, den)
         put("ratio", *({None: (v, v), "이상": (v, None), "이하": (Fraction(0), v)}[rel]))
-    return out
+    # 관계어 없는 값이 한 절에 둘 이상이면 범위가 아니라 목록("홍보 3명, 통계 1명 …")이다. 한 절 안에서
+    # 구간이 비면 분석이 틀린 것이다. 둘 다 버린다(모르는 것은 비교하지 않는다).
+    return {k: v for k, v in out.items() if exact[k] < 2 and (v[1] is None or v[0] <= v[1])}
+
+# 날짜("2025년 1월 1일", "6월 30일"), 괄호 속 보충 설명은 범위 조건이 아니다
+DATE_RX = re.compile(r"\d{4}\s*년(?:\s*\d{1,2}\s*월)?(?:\s*\d{1,2}\s*일)?|\d{1,2}\s*월\s*\d{1,2}\s*일|"
+                     r"\d{1,2}\s*월\s*(?:말일?|초|중|분)|(?:매년|매월|매분기)\s*\d{1,2}\s*(?:월|일)")
+# 비율("1주일에 80시간", "1일 8시간", "연 2회")은 한 번의 범위가 아니라 단위 시간당 양이다
+RATE_RX = re.compile(r"\d+\s*(?:주일|주|일|개월|월|년|시간)\s*(?:에|당|마다)?\s*[\d,.]+\s*(?:시간|분|일|회|명|원|만원)")
+PERIOD_AFTER = re.compile(r"\s*(?:이내|이상|이하)?\s*마다")
+PERIOD_BEFORE = re.compile(r"매\s*$")
+
+SCOPED_QTY = re.compile(r"^\s*(?:이|그)\s?경우|불구하고|준용되는|준용하는")
+
+def mask_nonbounds(text):
+    text = DATE_RX.sub(" ", text)
+    text = RATE_RX.sub(" ", text)
+    prev = None
+    while prev != text:  # 안쪽 괄호부터
+        prev = text
+        text = re.sub(r"\([^()]*\)", " ", text)
+    return text
 
 # 값을 정하는 문장: "위원의 임기는 2년으로 한다", "정원은 5명으로 한다", "수수료는 1만원이다".
 # 같은 대상의 값을 서로 겹치지 않는 구간으로 두 번 정하면, 어떤 상황에서도 둘 다 참일 수 없다 (산술 모순).
@@ -202,10 +232,10 @@ def law_records(law, res, ctx):
                 continue
             if r["unit"] in ("item", "mok") or not ir.get("subj"):
                 continue
-            subj = norm_np(ir["subj"])
+            subj = unref(norm_np(ir["subj"]), r.get("refs", []))
             if BAD_SUBJ.search(subj):
                 continue  # 주어 자리에 동사·부사어 조각이 온 분석('…에 대해서는', '…이 끝나'): 비교 대상에서 뺀다
-            act = f"{norm_np(ir.get('obj'))}|{lemma(ir.get('verb', ''))}"
+            act = unref(f"{norm_np(ir.get('obj'))}|{lemma(ir.get('verb', ''))}", r.get("refs", []))
             if re.search(r"다음\s?각\s?(?:호|목)", (ir.get("obj") or "") + " " + " ".join(ir.get("args", []))):
                 act += f"@{r['art']}.{r['para']}"  # '다음 각 호의 행위'는 그 항에 딸린 목록을 가리킨다: 항마다 다른 행위
             qual = sorted(canon(a) for a in ir.get("args", []) if a)  # 부사어(때·곳·방법·횟수): 행위를 좁히는 한정어
@@ -218,8 +248,16 @@ def law_records(law, res, ctx):
                 qsubj = subj
                 if not BODY_RX.search(subj) and re.search(r"위원|임기|정원|의장", subj):
                     qsubj = f"{art_body.get(r['art']) or '?'}/{subj}"
-                for kind, (lo, hi) in quantities(r["text"]).items():
-                    qtys.append({**base, "subj": qsubj, "mod": mod, "kind": kind, "defin": defin, "lo": [lo.numerator, lo.denominator],
+                anaph = bool(ANAPH_RX.match(ir.get("subj") or "") or ANAPH_RX.match(ir.get("obj") or "")
+                             or (ir.get("obj") or "").strip() in ("이", "그", "이를", "그것"))
+                qqual = sorted({re.sub(r"\d[\d,.]*\s*[가-힣%]{0,2}", "#", unref(a, r.get("refs", [])))
+                                for a in ir.get("args", []) if a})
+                if r["text"].count("(") != r["text"].count(")"):
+                    qqual = None  # 괄호 안에서 잘린 문장 조각: 무엇의 값인지 모른다
+                for kind, (lo, hi) in (quantities(r["text"]).items() if qqual is not None else ()):
+                    qtys.append({**base, "subj": qsubj, "mod": mod, "kind": kind, "defin": defin,
+                                 "anaph": anaph, "qqual": qqual,
+                                 "conds": sorted(cond_atom(c)[0] for c in ir.get("conds", [])), "lo": [lo.numerator, lo.denominator],
                                  "hi": None if hi is None else [hi.numerator, hi.denominator]})
             if mod not in DEONTIC or act == "|":
                 continue
@@ -523,6 +561,16 @@ def check_norm_shard(path, stats):
                 stats["capped_pairs"] += extra
     return conflicts, resolved_pairs, certs
 
+# 앞 문장을 받는 지시어 주어·목적어("그 임기", "그 기간", "이를"): 같은 조 밖에서는 무엇을 가리키는지 모른다
+ANAPH_RX = re.compile(r"^\s*(?:그|이)\s+(?!법|영|규칙|조례)")
+
+def unref(s, refs):
+    """⟦Rn⟧ 자리표시를 실제 인용문으로 되돌린다: 서로 다른 조문을 가리키는 주어·목적어가 같아 보이지 않게."""
+    def sub(m):
+        n = int(m.group(1))
+        return re.sub(r"\s+", "", refs[n]) if n < len(refs) else m.group(0)
+    return re.sub(r"⟦R(\d+)⟧", sub, s) if s else s
+
 def frac(x):
     return None if x is None else Fraction(x[0], x[1])
 
@@ -543,6 +591,23 @@ def check_qty_shard(path):
                 a, b = reps[i], reps[j]
                 if a["law"] == b["law"] and a["art"] == b["art"] and a["para"] == b["para"]:
                     continue  # 같은 항 안 (본문과 단서 등)
+                if a.get("conds", []) != b.get("conds", []):
+                    continue  # 요건이 다르면 서로 다른 경우의 값이다 ("…에 해당하는 경우 60일", 다른 경우 30일)
+                if "PENALTY" in (a.get("mod"), b.get("mod")) or "DEEM" in (a.get("mod"), b.get("mod")):
+                    continue  # 벌칙 범위는 범죄마다 다르고, 간주 기간은 값 정의가 아니다 (벌칙 상한은 kfine 불변식이 본다)
+                if "다음각호" in a["subj"] and not (a["law"] == b["law"] and a["art"] == b["art"]):
+                    continue  # "다음 각 호의 어느 하나에 해당하는 사람"은 조마다 다른 사람이다
+                if any(SCOPED_QTY.search(x["text"]) for x in (a, b)):
+                    continue  # "이 경우", "…에도 불구하고", "준용되는": 값이 그 문맥 안에서만 정해진다 (우선순위·문맥 문제)
+                if len(re.sub(r"[^가-힣]", "", a["subj"].split("/")[-1])) < 2:
+                    continue  # 주어 분석 실패 ("두")
+                same_art = a["law"] == b["law"] and a["art"] == b["art"]
+                if not same_art and (a.get("anaph") or b.get("anaph") or a["subj"].startswith("?/")):
+                    continue  # 지시어("그 임기")나 어느 위원회인지 모르는 주어: 다른 조의 값과는 대상이 같은지 모른다
+                if a.get("qqual") != b.get("qqual"):
+                    continue  # 한정어(기준 시점 "…받은 날부터", 비율의 모수 "…직위 총수의")가 다르면 다른 양이다
+                if a["act"].startswith("|") and not (a.get("defin") and b.get("defin")):
+                    continue  # 목적어가 없는 행위("제출", "통지"): 무엇을 내는지 모르면 같은 행위인지 모른다
                 lo = max(frac(a["lo"]), frac(b["lo"]))
                 his = [h for h in (frac(a["hi"]), frac(b["hi"])) if h is not None]
                 hi = min(his) if his else None

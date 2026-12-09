@@ -85,3 +85,19 @@ assert _n["excs"] and "진료" in _n["excs"][0], _n["excs"]
 # 한정어 비교: 금지의 한정어가 의무 쪽에 없으면 공존 (Restrict.coexist), 모두 있으면 피할 수 없음
 assert not ksemcheck.covers([], ["화물창에"]) and ksemcheck.covers(["개체별로"], [])
 print("ok4")
+
+# 수치 추출: 날짜·주기·괄호 보충·목록은 범위가 아니다 (수치 불일치 오탐 원인)
+_q = ksemcheck.quantities
+assert _q("2025년 1월 1일을 기준으로 3년마다 그 타당성을 검토하여야 한다") == {}
+assert _q("2011년 6월 30일까지 제출하여야 한다") == {}
+assert _q("홍보를 담당하는 5명(4급 1명, 5급 3명), 그 밖의 정원 중 29명은 임기제공무원으로 임용할 수 있다") == {}
+assert _q("30일 이내에 신고하여야 한다") == {"day": (0, 30)}
+assert _q("1년 이상 5년 이하의 징역") == {"month": (12, 60)}
+assert _q("매년 2월 말까지 결산보고서를 제출하여야 한다") == {}
+assert _q("12월말까지 제출한다") == {}
+assert _q("1주일에 80시간을 초과하여 근무하게 할 수 없다") == {}
+assert _q("1년 6개월 이내") == {"month": (0, 18)}
+# 인용 자리표시는 실제 인용문으로: 다른 조문을 가리키는 주어가 같아 보이면 안 된다
+assert ksemcheck.unref("⟦R0⟧에 따른 위원", ["제3조 제1항"]) == "제3조제1항에 따른 위원"
+assert ksemcheck.unref("⟦R1⟧", ["a"]) == "⟦R1⟧"
+print("ok5")
