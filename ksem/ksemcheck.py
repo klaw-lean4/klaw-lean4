@@ -950,9 +950,62 @@ def resolved(a, b):
 
 RESTRICT_WHY = "금지 쪽 한정어 가운데 의무·허용 쪽에 없는 것이 있다: 그 한정어를 만족하지 않는 방법으로 이행하면 둘 다 지킨다 (Lean Restrict.coexist, 한정어 원자를 해석하지 않을 때)"
 
+RESTRICT_WIN_WHY = "의무·허용의 기간·금액 구간 안에 금지의 구간 밖인 값이 있다: 그 값으로 이행하면 둘 다 지킨다 (Lean Restrict.inW, 증인 값을 커널이 계산)"
+
+def qual_template(q):
+    """한정어에서 수치(값·단위·관계어)를 지운 틀: '30일이내에' → '#에'. 틀이 같아야 구간을 비교한다."""
+    return QTY_RX.sub("#", q)
+
+def qual_window(q):
+    """한정어 하나의 구간 {kind: (lo, hi)} (정수만). 수치가 없거나 정수가 아니면 {}."""
+    out = {}
+    for kind, (lo, hi) in quantities(q).items():
+        if lo.denominator != 1 or (hi is not None and hi.denominator != 1):
+            return {}
+        out[kind] = (int(lo), None if hi is None else int(hi))
+    return out
+
+def window_witness(wa, wb):
+    """wa ⊆ wb 가 아니면 wa 안, wb 밖인 정수 하나. 포함되면 None."""
+    (la, ha), (lb, hb) = wa, wb
+    if la < lb:
+        return la
+    if hb is not None and (ha is None or ha > hb):
+        t = max(la, hb + 1)
+        return t if ha is None or t <= ha else None
+    return None
+
+def covers_detail(pos_qual, neg_qual):
+    """금지의 한정어가 모두 의무·허용 쪽에서 따라 나오는가.
+    문자열이 같으면 따라 나온다. 수치 한정어는 틀이 같은 의무 쪽 한정어의 구간이 금지 구간에 포함될 때 따라 나온다
+    ('30일 이내' ⊆ '60일 이내'). 틀이 같은데 포함되지 않으면 증인 값과 함께 (False, 증인)을 돌려준다."""
+    pos = set(pos_qual)
+    witness = None
+    covered = True
+    for x in neg_qual:
+        if x in pos:
+            continue
+        wx = qual_window(x)
+        hit = False
+        if wx:
+            for y in pos:
+                wy = qual_window(y)
+                if wy and qual_template(y) == qual_template(x) and wy.keys() == wx.keys():
+                    bad = [(k, window_witness(wy[k], wx[k])) for k in wx]
+                    bad = [(k, t) for k, t in bad if t is not None]
+                    if not bad:
+                        hit = True
+                    elif witness is None:
+                        k, t = bad[0]
+                        witness = {"kind": k, "t": t, "pos": y, "neg": x, "wa": list(wy[k]), "wb": list(wx[k])}
+                    break
+        if not hit:
+            covered = False
+    return covered, (witness if not covered else None)
+
 def covers(pos_qual, neg_qual):
-    """금지의 한정어가 모두 의무·허용 쪽에도 있는가 (Lean Restrict.covers)."""
-    return set(neg_qual) <= set(pos_qual)
+    """금지의 한정어가 모두 의무·허용 쪽에서 따라 나오는가 (Lean Restrict.covers, 수치는 구간 포함)."""
+    return covers_detail(pos_qual, neg_qual)[0]
 
 def sig(n):
     return (n["mod"], tuple(tuple(c) for c in n["conds"]), tuple(n["excs"]))
@@ -1012,9 +1065,14 @@ def check_norm_shard(path, stats):
                             resolved_pairs.append(rp)
                             continue
                         # 한정어(곳·때·방법) 비교: a 는 의무·허용, b 는 금지·권한없음 쪽이다.
-                        if not covers(a.get("qual", []), b.get("qual", [])):
-                            resolved_pairs.append({"a": brief(a), "b": brief(b), "why": RESTRICT_WHY,
-                                                   "qa": a.get("qual", []), "qb": b.get("qual", [])})
+                        cov, wit = covers_detail(a.get("qual", []), b.get("qual", []))
+                        if not cov:
+                            only_numeric = wit is not None and all(
+                                x in a.get("qual", []) or x == wit["neg"] for x in b.get("qual", []))
+                            resolved_pairs.append({"a": brief(a), "b": brief(b),
+                                                   "why": RESTRICT_WIN_WHY if only_numeric else RESTRICT_WHY,
+                                                   "qa": a.get("qual", []), "qb": b.get("qual", []),
+                                                   **({"win": wit} if only_numeric else {})})
                             continue
                         if emitted >= PAIR_CAP:
                             extra += 1
@@ -1431,9 +1489,21 @@ def emit_checks(conflicts, certs, qconf, typing, out, write, res_pairs=(), fines
         return [analysis.lean_farkas(f"z{k}", cons, f["lam"], doc)]
     flush("Z", list(farkas), r_farkas)
     flush("P", over, r_over)
+    def r_window(k, r, mod):
+        w, a, b = r["win"], r["a"], r["b"]
+        lean_opt = lambda h: "none" if h is None else f"(some {h})"
+        r["lean"] = f"KLawC.Checks.{mod}.w{k}_window"
+        return [f"/-- [공존·구간] 「{lean_doc(a['law'])}」 {a['art']}: {lean_doc(a['text'][:200])}\n"
+                f"  「{lean_doc(b['law'])}」 {b['art']}: {lean_doc(b['text'][:200])}\n"
+                f"  {lean_doc(w['pos'])} 의 구간 안이면서 {lean_doc(w['neg'])} 의 구간 밖인 값 {w['t']} ({w['kind']})으로 이행하면 둘 다 지킨다. -/",
+                f"theorem w{k}_window : KLawC.Restrict.inW {w['wa'][0]} {lean_opt(w['wa'][1])} {w['t']} = true ∧ "
+                f"KLawC.Restrict.inW {w['wb'][0]} {lean_opt(w['wb'][1])} {w['t']} = false := by decide\n"]
+    windows = [r for r in res_pairs if r.get("why") == RESTRICT_WIN_WHY]
+
     flush("C", conflicts, r_conflict)
     flush("F", fits, r_fit)
     flush("R", restricts, r_restrict)
+    flush("I", windows, r_window)
     flush("K", certs_ok, r_cert)
     flush("Q", qconf, r_qty)
     flush("T", typing, r_typing)
