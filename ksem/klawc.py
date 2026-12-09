@@ -15,7 +15,7 @@
   A  : 원문 구조만으로 커널이 증명 (없는/삭제된 조문 인용, 없는 항·호, 중복 번호)
   M  : 기계적 신호, 증명 아님 (위임 미이행 후보, 준용 순환) — 결함이라 단정하지 않는다
 """
-import argparse, glob, json, os, re, sys, hashlib
+import argparse, copy, glob, json, os, pickle, re, sys, hashlib
 from concurrent.futures import ThreadPoolExecutor
 from multiprocessing import Pool
 try:
@@ -54,9 +54,11 @@ def itemlabel(code):
     n, b = divmod(code, 1000)
     return f"제{n}호" + (f"의{b}" if b else "")
 
+_ITEM_NO_RX = re.compile(r"(\d+)(?:의(\d+))?")
+
 def item_no(ho):
     """호 번호. 원문 XML은 '제1호의2'를 <호번호>1.</호번호><호가지번호>2</호가지번호> 로 따로 준다."""
-    m = re.match(r"(\d+)(?:의(\d+))?", txt(ho, "호번호"))
+    m = _ITEM_NO_RX.match(txt(ho, "호번호"))
     if not m:
         return 0
     br = m.group(2) or txt(ho, "호가지번호")
@@ -92,20 +94,24 @@ def first(el, tags, deep=True):
                 return x.text.strip()
     return ""
 
+_PARA_ITEM_HEAD_RX = re.compile(r"\s*(\d+)(?:의(\d+))?\.")
+_PARA_CIRCLED_LEAD_RX = re.compile(r"^[①-㊿]\s*")
+_ART_TEXT_HEAD_RX = re.compile(r"제\s*(\d+)\s*조(?:\s*의\s*(\d+))?\s*(?:\(([^)]*)\))?")
+
 def para_from_text(no, text):
     parts = ITEM_SPLIT.split(text)
     head, items = parts[0], []
     for p in parts[1:]:
-        m = re.match(r"\s*(\d+)(?:의(\d+))?\.", p)
+        m = _PARA_ITEM_HEAD_RX.match(p)
         items.append({"no": artnum(m.group(1), m.group(2) or "") if m else 0, "text": p.strip(), "subs": []})
-    return {"no": no, "text": head.strip(), "items": items, "deleted": bool(DELETED.search(re.sub(r"^[①-㊿]\s*", "", head)))}
+    return {"no": no, "text": head.strip(), "items": items, "deleted": bool(DELETED.search(_PARA_CIRCLED_LEAD_RX.sub("", head)))}
 
 def articles_from_text(full):
     """구조 태그가 없는 본문(행정규칙 등): 원문 텍스트에서 조·항·호를 다시 세운다."""
     arts = []
     for chunk in ART_SPLIT.split(full):
         body = chunk.strip()
-        m = re.match(r"제\s*(\d+)\s*조(?:\s*의\s*(\d+))?\s*(?:\(([^)]*)\))?", body)
+        m = _ART_TEXT_HEAD_RX.match(body)
         if not m:
             continue
         code = artnum(m.group(1), m.group(2) or "")
@@ -144,6 +150,7 @@ BODY_TAGS = frozenset(("조문내용", "조내용", "항내용", "호내용", "�
 _DIGITS6_RX = re.compile(r"\d{6}")
 _PARA_LEAD_RX = re.compile(r"^[①-㊿]\s*")
 _NON_DIGIT_RX = re.compile(r"\D")
+_FAM_SUF_RX = re.compile(r"(?:시행규칙|시행령)$")
 
 def ast_text(art):
     """조 하나의 AST 에 남은 본문 텍스트 (조문내용, 항, 호, 목 순서)."""
@@ -160,7 +167,7 @@ def roundtrip(unit, art):
     want = "".join((x.text or "") for x in unit.iter() if x.tag in BODY_TAGS)
     return norm(want) == norm(ast_text(art))
 
-def parse_law_xml(path):
+def parse_law_xml(path, is_ctx=False, part=None):
     with open(path, "rb") as fh:
         raw = fh.read()
     root = ET.fromstring(raw)
@@ -177,9 +184,11 @@ def parse_law_xml(path):
     has_info = info is not None
     if info is None:
         info = root
-    org = first(info, ("지자체기관명",), deep=not has_info)
-    if not org and (not has_info or len(raw) < 65536):
-        org = first(root, ("지자체기관명",))
+    # <기본정보>/<자치법규기본정보>/<행정규칙기본정보> 헤더 내부는 크기가 작으므로 항상 깊이 탐색하고,
+    # 국가 법령(<법령><기본정보>)이 아닌 경우에만 루트에서 추가 탐색해 대용량 조례(>64KB)에서도 지자체기관명을 놓치지 않는다.
+    org = first(info, ("지자체기관명",), deep=True)
+    if not org and root.tag != "법령":
+        org = first(root, ("지자체기관명",), deep=(not has_info or info.tag != "기본정보"))
     law = {
         "file": os.path.basename(path),
         "sha256": hashlib.sha256(raw).hexdigest(),
@@ -191,7 +200,7 @@ def parse_law_xml(path):
         "articles": [],
     }
     jm = root.find("조문")
-    units_ = list(root.iter("조문단위")) or (list(jm.iter("조")) if jm is not None else list(root.iter("조")))  # 부칙 안의 조는 본문이 아니다
+    units_ = (jm.findall("조문단위") if jm is not None else None) or list(root.iter("조문단위")) or (list(jm.iter("조")) if jm is not None else list(root.iter("조")))  # 부칙 안의 조는 본문이 아니다
     structured = [u for u in units_ if u.find("조문번호") is not None]
     law["roundtrip_checked"] = law["roundtrip_ok"] = 0
     if structured:
@@ -246,29 +255,38 @@ def parse_law_xml(path):
         texts = [(x.text or "") for x in root.iter() if x.tag in ("조문내용", "조내용", "본문") and x.text]
         law["articles"] = articles_from_text("\n".join(texts))
         law["structure"] = "text"
-    # 부칙: 가장 최근 것만 (옛 부칙은 옛 조문 번호를 가리킨다)
-    adds = []
-    for u in root.iter("부칙단위"):
-        d = _NON_DIGIT_RX.sub("", txt(u, "부칙공포일자"))
-        body = "\n".join((x.text or "") for x in u.iter("부칙내용") if x.text)
-        if body:
-            adds.append((d, body))
-    if adds:
-        best_add = max(adds)
-        law["addendum"] = best_add[1]
-        law["addendum_date"] = best_add[0]
-    else:
-        law["addendum"] = ""
-        law["addendum_date"] = ""
+    make_skel = bool(is_ctx)
+    if not make_skel and part and law["id"]:
+        fam = _FAM_SUF_RX.sub("", norm(law["name"]))
+        make_skel = (int(hashlib.md5(fam.encode()).hexdigest()[:8], 16) % part[1] != part[0])
+    # 부칙: 가장 최근 것만 (옛 부칙은 옛 조문 번호를 가리킨다). 문맥 전용(skeleton) 법령은 부칙을 쓰지 않는다.
+    law["addendum"] = ""
+    law["addendum_date"] = ""
+    if not make_skel:
+        adds = []
+        for u in root.iter("부칙단위"):
+            d = _NON_DIGIT_RX.sub("", txt(u, "부칙공포일자"))
+            body = "\n".join((x.text or "") for x in u.iter("부칙내용") if x.text)
+            if body:
+                adds.append((d, body))
+        if adds:
+            best_add = max(adds)
+            law["addendum"] = best_add[1]
+            law["addendum_date"] = best_add[0]
     # 별표·서식: 구분 1 = 별표, 2 = 별지·서식. 번호 = 번호 × 1000 + 가지번호. 과태료가 든 표만 본문을 남긴다(메모리).
     law["annex_known"] = root.find("별표") is not None
     law["annexes"] = []
     for u in root.iter("별표단위"):
         kd = {"별표": 1, "별지": 2, "서식": 2}.get(txt(u, "별표구분"), 0)
         if kd:
-            body = txt(u, "별표내용")
-            law["annexes"].append({"kind": kd, "code": artnum(txt(u, "별표번호"), txt(u, "별표가지번호")), "title": txt(u, "별표제목"),
-                                   "text": body if "과태료" in body else ""})
+            if make_skel:
+                law["annexes"].append({"kind": kd, "code": artnum(txt(u, "별표번호"), txt(u, "별표가지번호")), "title": "", "text": ""})
+            else:
+                body = txt(u, "별표내용")
+                law["annexes"].append({"kind": kd, "code": artnum(txt(u, "별표번호"), txt(u, "별표가지번호")), "title": txt(u, "별표제목"),
+                                       "text": body if "과태료" in body else ""})
+    if make_skel and law["id"]:
+        skeleton(law)
     return law
 
 # ---------------------------------------------------------------- 2. resolve
@@ -281,11 +299,13 @@ JUNYONG = re.compile(r"준용")
 JUNYONG_OBJ = re.compile(r"^(?:\s|제\d+조(?:의\d+)?|제\d+항|제\d+호(?:의\d+)?|제\d+목|부터|까지|및|또는|와|과|ㆍ|·|,|각\s*호|의|규정|전단|후단|본문|단서|중|\([^()]*\)|「[^」]*」|같은\s*법|이\s*법)*(?:을|를)?\s*(?:각각\s*)?준용한다")
 SUB_RX = re.compile(r'["“]([^"”]{1,30})["”](?:은|는)\s*["“]([^"”]{1,30})["”](?:으로|로)')
 
+_JUN_THIS_CASE_RX = re.compile(r"준용한다\.?\s*이\s*경우")
+
 def parse_subs(seg):
     """준용 문장 바로 뒤의 '이 경우 "A"는 "B"로 본다' 치환쌍. 없으면 빈 목록."""
     i = seg.find("준용한다")
     rest = seg[i:] if i >= 0 else ""
-    if not re.match(r"준용한다\.?\s*이\s*경우", rest) or "본다" not in rest:
+    if not _JUN_THIS_CASE_RX.match(rest) or "본다" not in rest:
         return []
     return [[a.strip(), b.strip()] for a, b in SUB_RX.findall(rest[: rest.index("본다") + 2])]
 
@@ -652,6 +672,8 @@ def index(laws):
 ADD_AMEND = re.compile(r"((?:제\d+조(?:의\d+)?(?:제\d+항)?(?:제\d+호(?:의\d+)?)?\s*(?:(?:및|,|·|ㆍ|부터|까지)\s*)?)+)의\s*개정\s*규정")
 ADD_DATE = re.compile(r"\d{4}년\s*\d{1,2}월\s*\d{1,2}일")
 ADD_EFF = re.compile(r"(\d{4}년\s*\d{1,2}월\s*\d{1,2}일|공포\s*후\s*\d+\s*(?:개월|년|일)[^,.]{0,15}날)부터\s*시행")
+_ADD_SENT_SPLIT_RX = re.compile(r"(?<=다)\.\s*|시행하고,|시행하며,")
+_ADD_ART_RX = re.compile(r"제(\d+)조(?:의(\d+))?(?:제(\d+)항)?")
 
 def check(laws, refs, deleg, junyong, annex=()):
     idx = index(laws)
@@ -733,11 +755,13 @@ def check(laws, refs, deleg, junyong, annex=()):
     # 부칙: "제N조의 개정규정" 이 지금 법에 없는 조를 가리키면 A, 같은 조에 시행일이 둘 이상이면 M
     for l in laws:
         add = l.get("addendum") or ""
+        if not add:
+            continue
         dates = defaultdict(set)
-        for sent in re.split(r"(?<=다)\.\s*|시행하고,|시행하며,", add):
+        for sent in _ADD_SENT_SPLIT_RX.split(add):
             dm = ADD_EFF.search(sent)  # 시행일 문장만: "…의 개정규정은 2027년 1월 1일부터 시행" (적용례·특례의 날짜는 아니다)
             for m in ADD_AMEND.finditer(sent):
-                for am in re.finditer(r"제(\d+)조(?:의(\d+))?(?:제(\d+)항)?", m.group(1)):
+                for am in _ADD_ART_RX.finditer(m.group(1)):
                     code = artnum(am.group(1), am.group(2) or "")
                     if dm:
                         dates[(code, am.group(3) or "")].add(dm.group(1))
@@ -776,6 +800,8 @@ def check(laws, refs, deleg, junyong, annex=()):
 DETC_RULING = [("위헌", re.compile(r"헌법에\s*위반된다")), ("헌법불합치", re.compile(r"헌법에\s*합치되지\s*아니한다"))]
 DETC_DEADLINE = re.compile(r"(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})\.\s*(?:을|를)?\s*(?:시한으로|까지)")
 
+_DETC_JUMUN_RX = re.compile(r"주\s*문(.{0,600})", re.S)
+
 def detc_check(dirs, laws, snapshot):
     """헌재결정례 XML 을 읽어 (법령, 조) 별 위헌·헌법불합치를 뽑고, 그 조가 현행 원문에 아직 살아 있는지 본다.
     원문이 결정 뒤 개정됐을 수 있어 확정이 아니라 M 신호다. 불합치는 개선입법 시한이 지났는지도 본다."""
@@ -795,7 +821,7 @@ def detc_check(dirs, laws, snapshot):
                     fields[el.tag] += el.text.strip() + "\n"
             ruling_text = fields.get("주문") or fields.get("결정요지") or fields.get("판시사항") or ""
             if not ruling_text:
-                m = re.search(r"주\s*문(.{0,600})", fields.get("전문", ""), re.S)
+                m = _DETC_JUMUN_RX.search(fields.get("전문", ""))
                 ruling_text = m.group(1) if m else ""
             kind = next((k for k, rx in DETC_RULING if rx.search(ruling_text)), None)
             if not kind:
@@ -846,8 +872,10 @@ def kernel_tree():
     return out
 
 
+_LEAN_IDENT_RX = re.compile(r"[^0-9A-Za-z_]")
+
 def lean_ident(law_id):
-    return "L" + re.sub(r"[^0-9A-Za-z_]", "_", str(law_id))
+    return "L" + _LEAN_IDENT_RX.sub("_", str(law_id))
 
 def lean_doc(t):
     """문서 주석 안에 넣을 원문: 주석을 열고 닫는 토큰을 깨뜨린다."""
@@ -866,8 +894,9 @@ def write_if_changed(path, text):
     os.replace(path + ".tmp", path)
     return True
 
-LAW_BUCKETS = 64
-REF_BUCKETS = 32
+LAW_BUCKETS = 24
+REF_BUCKETS = 12
+_LEAN_LIST_LEAF = 32
 
 def _prune_stale_lean(dirpath, keep_filenames):
     if not os.path.isdir(dirpath):
@@ -878,6 +907,55 @@ def _prune_stale_lean(dirpath, keep_filenames):
                 os.unlink(os.path.join(dirpath, fn))
             except OSError:
                 pass
+
+def _emit_list_n(xs):
+    if not xs:
+        return "nilN"
+    if len(xs) <= _LEAN_LIST_LEAF:
+        acc = "nilN"
+        for i, x in enumerate(reversed(xs), 1):
+            sep = "\n      " if i % 8 == 0 else " "
+            acc = f"(cN (nat_lit {x}){sep}{acc})"
+        return acc
+    mid = len(xs) // 2
+    return f"(appN\n      {_emit_list_n(xs[:mid])}\n      {_emit_list_n(xs[mid:])})"
+
+def _emit_list_p2(xs):
+    if not xs:
+        return "nilP2"
+    if len(xs) <= _LEAN_LIST_LEAF:
+        acc = "nilP2"
+        for i, (x, y) in enumerate(reversed(xs), 1):
+            sep = "\n      " if i % 4 == 0 else " "
+            acc = f"(cP2 (nat_lit {x}) (nat_lit {y}){sep}{acc})"
+        return acc
+    mid = len(xs) // 2
+    return f"(appP2\n      {_emit_list_p2(xs[:mid])}\n      {_emit_list_p2(xs[mid:])})"
+
+def _emit_list_p3(xs):
+    if not xs:
+        return "nilP3"
+    if len(xs) <= _LEAN_LIST_LEAF:
+        acc = "nilP3"
+        for i, (x, y, z) in enumerate(reversed(xs), 1):
+            sep = "\n      " if i % 4 == 0 else " "
+            acc = f"(cP3 (nat_lit {x}) (nat_lit {y}) (nat_lit {z}){sep}{acc})"
+        return acc
+    mid = len(xs) // 2
+    return f"(appP3\n      {_emit_list_p3(xs[:mid])}\n      {_emit_list_p3(xs[mid:])})"
+
+def _emit_list_r5(rs):
+    if not rs:
+        return "nilR5"
+    if len(rs) <= _LEAN_LIST_LEAF:
+        acc = "nilR5"
+        for i, r in enumerate(reversed(rs), 1):
+            sep = "\n    " if i % 2 == 0 else " "
+            acc = (f"(cR5 (nat_lit {r['src_art']}) (nat_lit {r['dst_art']}) (nat_lit {r['dst_para']}) "
+                   f"(nat_lit {r['dst_item']}) (nat_lit {r.get('dst_mok', 0)}){sep}{acc})")
+        return acc
+    mid = len(rs) // 2
+    return f"(appR5\n    {_emit_list_r5(rs[:mid])}\n    {_emit_list_r5(rs[mid:])})"
 
 def emit(laws, refs, faults, out):
     lean = os.path.join(out, "lean")
@@ -902,14 +980,25 @@ def emit(laws, refs, faults, out):
         its = [(p["no"], i["no"]) for p in a["paras"] if not p.get("deleted") for i in p["items"]]  # 삭제된 항의 호·목은 넣지 않는다
         dps = sorted({n for n in ps if all(p.get("deleted") for p in a["paras"] if p["no"] == n)})
         mks = [(p["no"], i["no"], sb["no"]) for p in a["paras"] if not p.get("deleted") for i in p["items"] for sb in i.get("subs", []) if sb["no"]]
-        return (f"(Art.mk {a['code']} {'false' if a['deleted'] else 'true'} {ps} [{', '.join(f'mkP2 {x} {y}' for x, y in its)}] "
-                f"{dps} [{', '.join(f'mkP3 {x} {y} {z}' for x, y, z in mks)}])")
+        return (f"(Art.mk (nat_lit {a['code']}) {'false' if a['deleted'] else 'true'} {_emit_list_n(ps)} {_emit_list_p2(its)} "
+                f"{_emit_list_n(dps)} {_emit_list_p3(mks)})")
+
+    def _emit_list_art(xs):
+        if not xs:
+            return "nilA"
+        if len(xs) <= _LEAN_LIST_LEAF:
+            acc = "nilA"
+            for a in reversed(xs):
+                acc = f"(cA\n    {art_lit(a)}\n    {acc})"
+            return acc
+        mid = len(xs) // 2
+        return f"(appA\n    {_emit_list_art(xs[:mid])}\n    {_emit_list_art(xs[mid:])})"
 
     def tree_lit(xs):
         if not xs:
             return "ATree.leaf"
         m = len(xs) // 2
-        return f"(ATree.node {tree_lit(xs[:m])} {art_lit(xs[m])} {tree_lit(xs[m + 1:])})"
+        return f"(ATree.node\n    {tree_lit(xs[:m])}\n    {art_lit(xs[m])}\n    {tree_lit(xs[m + 1:])})"
 
     needed = {l["id"] for l in laws if not l.get("context")} | {r["dst"] for r in refs if r.get("status") == "ok"} \
         | {f["dst"] for f in faults if f.get("dst")}
@@ -923,7 +1012,7 @@ def emit(laws, refs, faults, out):
         bname = f"B{b:02d}"
         keep_law_files.add(f"{bname}.lean")
         lines = [
-            "import KLawC.Core\nset_option linter.all false\nset_option maxRecDepth 100000\n",
+            "import KLawC.Core.Refs\nset_option linter.all false\nset_option maxRecDepth 100000\n",
             "namespace KLawC.Laws\nopen KLawC\n",
         ]
         for l in law_buckets[b]:
@@ -936,10 +1025,11 @@ def emit(laws, refs, faults, out):
                 # 트리에는 번호마다 하나 (살아 있고 항이 많은 사본). 나머지는 dups: 명세는 둘 다 본다.
                 cs = sorted(by_code[code], key=lambda a: (a["deleted"], -len(a["paras"])))
                 primary.append(cs[0]); dups += cs[1:]
+            ax_pairs = [(x["kind"], x["code"]) for x in l.get("annexes", [])]
             lines.append(f"/-- 「{lean_doc(l['name'])}」 ({lean_doc(l['kind'])}, 시행 {l['effective']}, 원문 sha256 {l['sha256'][:16]}) -/")
             lines.append(
-                f"noncomputable def {I} : Law := Law.mk {numeric[l['id']]}\n  {tree_lit(primary)}\n  [{', '.join(art_lit(a) for a in dups)}]\n  "
-                f"[{', '.join(f'mkP2 {x['kind']} {x['code']}' for x in l.get('annexes', []))}]\n"
+                f"noncomputable def {I} : Law := Law.mk (nat_lit {numeric[l['id']]})\n  {tree_lit(primary)}\n  {_emit_list_art(dups)}\n  "
+                f"{_emit_list_p2(ax_pairs)}\n"
             )
         lines.append("end KLawC.Laws\n")
         write_if_changed(os.path.join(laws_dir, f"{bname}.lean"), "\n".join(lines))
@@ -971,7 +1061,7 @@ def emit(laws, refs, faults, out):
             dep_law_ids.update(r["dst"] for r in rs)
             dep_law_ids.update(f["dst"] for f in fs if f.get("dst"))
         dep_buckets = sorted({law_bucket_of[d] for d in dep_law_ids if d in law_bucket_of})
-        lines = ["import KLawC.Core"] + [f"import KLawC.Laws.B{db:02d}" for db in dep_buckets] + [
+        lines = ["import KLawC.Core.Refs"] + [f"import KLawC.Laws.B{db:02d}" for db in dep_buckets] + [
             "set_option linter.all false",
             "set_option maxRecDepth 100000",
             "\n/-! 인용과 구조 결함 검증 버킷. 생성됨: 손으로 고치지 말 것. -/",
@@ -985,10 +1075,10 @@ def emit(laws, refs, faults, out):
                     by_dst[r["dst"]].append(r)
                 for d, group in sorted(by_dst.items()):
                     D = lean_ident(d)
-                    tup = ", ".join(f"mkR5 {r['src_art']} {r['dst_art']} {r['dst_para']} {r['dst_item']} {r.get('dst_mok', 0)}" for r in group)
+                    r5_expr = _emit_list_r5(group)
                     lines.append(f"/-- 「{lean_doc(l['name'])}」이 「{lean_doc(group[0]['dst_name'])}」를 가리키는 인용 {len(group)}개가 모두 "
                                  f"존재하고 시행 중인 조문(항·호)을 가리킨다. (Ref.ok_sound 로 전체 목록 명세가 따라 나온다) -/")
-                    lines.append(f"theorem {I}_refs_ok_{D} : (mkRefs {I} {D} [{tup}]).all Ref.ok = true := by decide +kernel\n")
+                    lines.append(f"theorem {I}_refs_ok_{D} : (mkRefs {I} {D} {r5_expr}).all Ref.ok = true := by decide +kernel\n")
             for k, f in enumerate(fs):
                 D = lean_ident(f["dst"]) if f.get("dst") else I
                 q = lean_doc(f.get("quote", ""))
@@ -1029,7 +1119,32 @@ def emit(laws, refs, faults, out):
 
 # ---------------------------------------------------------------- main
 SHARD_MODS = 400  # 샤드 하나가 묶는 생성 모듈 수
-_FAM_SUF_RX = re.compile(r"(?:시행규칙|시행령)$")
+_KSEM_HERE = os.path.dirname(os.path.abspath(__file__))
+
+def _compute_pipeline_versions():
+    p_hash = hashlib.sha256(b"parse-cache-v1\0" + open(os.path.abspath(__file__), "rb").read()).hexdigest()[:16]
+    h = hashlib.sha256(b"pipeline-v1\0")
+    for fn in ("klawc.py", "ksem.py", "_ksem_fast.c", "ksemcheck.py", "knp.py", "kfine.py", "analysis.py"):
+        fp = os.path.join(_KSEM_HERE, fn)
+        if os.path.exists(fp):
+            h.update(fn.encode("utf-8") + b"\0" + open(fp, "rb").read() + b"\0")
+    for rel, txt_k in sorted(kernel_tree().items()):
+        h.update(rel.encode("utf-8") + b"\0" + txt_k.encode("utf-8") + b"\0")
+    return p_hash, h.hexdigest()[:16]
+
+_PARSE_CACHE_VER, _PIPELINE_VER = _compute_pipeline_versions()
+
+def _outputs_ready(out_dir, no_sem, no_lean):
+    if not (os.path.exists(os.path.join(out_dir, "summary.json")) and os.path.exists(os.path.join(out_dir, "faults.jsonl"))):
+        return False
+    if not no_sem:
+        for fn in ("coverage.json", "conflicts.jsonl", "resolved.jsonl", "quantity_conflicts.jsonl",
+                   "definition_conflicts.jsonl", "typing.jsonl", "fines.jsonl", "farkas_conflicts.jsonl"):
+            if not os.path.exists(os.path.join(out_dir, fn)):
+                return False
+    if not no_lean and not os.path.exists(os.path.join(out_dir, "lean", "KLawC.lean")):
+        return False
+    return True
 
 def _sha256_file(path):
     with open(path, "rb") as fh:
@@ -1038,12 +1153,7 @@ def _sha256_file(path):
 def _parse_xml_task(task):
     f, is_ctx, part = task
     try:
-        l = parse_law_xml(f)
-        if l and l["id"]:
-            fam = _FAM_SUF_RX.sub("", norm(l["name"]))
-            if is_ctx or (part and int(hashlib.md5(fam.encode()).hexdigest()[:8], 16) % part[1] != part[0]):
-                skeleton(l)
-        return f, l, None
+        return f, parse_law_xml(f, is_ctx=is_ctx, part=part), None
     except Exception as e:
         return f, None, f"{f}: {e}"
 
@@ -1069,44 +1179,125 @@ def main():
     for d in a.context.split(","):
         if d:
             ctx_files += sorted(glob.glob(os.path.join(d, "**", "*.xml"), recursive=True))
+    detc_dirs = [d for d in a.detc.split(",") if d]
+    detc_files = []
+    for d in detc_dirs:
+        detc_files += sorted(glob.glob(os.path.join(d, "**", "*.xml"), recursive=True))
+    eff_date = a.date
+    if detc_dirs and not eff_date:
+        import datetime
+        eff_date = datetime.date.today().strftime("%Y%m%d")
     os.makedirs(a.out, exist_ok=True)
     state_path = os.path.join(a.out, "state.json")
+    parse_cache_path = os.path.join(a.out, "_parse_cache.pkl")
     all_files = files + ctx_files
-    args_sig = [a.part, a.context, a.date, a.detc]
+    hash_files = all_files + detc_files
+    args_sig = [_PIPELINE_VER, a.raw, a.part, a.context, a.date, eff_date, a.detc, bool(a.no_lean), bool(a.no_sem)]
+    outputs_ok = _outputs_ready(a.out, a.no_sem, a.no_lean)
 
-    # 초고속 증분 무변경 경로: XML 전체 파싱과 resolve 전에 원문 sha256 만 병렬 비교하여 바뀐 파일이 0개면 즉시 종료
-    if a.incremental and os.path.exists(state_path) and os.path.exists(os.path.join(a.out, "summary.json")) \
-            and (a.no_sem or os.path.exists(os.path.join(a.out, "coverage.json"))):
+    cur_fsha_pre = None
+    # 초고속 증분 무변경 경로: XML 전체 파싱과 resolve 전에 원문 sha256 만 병렬 비교하여 바뀐 파일이 0개이고 인자·코드·출력이 모두 유효하면 즉시 종료
+    if a.incremental and os.path.exists(state_path) and outputs_ok:
         try:
             with open(state_path, "rb") as sf:
                 prev_fast = _loads(sf.read())
             prev_fsha = prev_fast.get("files_sha256")
-            if prev_fsha and prev_fast.get("args_sig") == args_sig and len(prev_fsha) == len(all_files) \
-                    and all(f in prev_fsha for f in all_files):
-                if len(all_files) >= 32:
+            if prev_fsha and prev_fast.get("args_sig") == args_sig:
+                if len(hash_files) >= 32:
                     with ThreadPoolExecutor(max_workers=min(a.jobs or (os.cpu_count() or 4), 16)) as ex:
-                        cur_fsha = dict(ex.map(_sha256_file, all_files))
+                        cur_fsha_pre = dict(ex.map(_sha256_file, hash_files))
                 else:
-                    cur_fsha = dict(_sha256_file(f) for f in all_files)
-                if cur_fsha == prev_fsha:
+                    cur_fsha_pre = dict(_sha256_file(f) for f in hash_files)
+                if cur_fsha_pre == prev_fsha:
                     json.dump({"changed": [], "dirty": []}, open(os.path.join(a.out, "incremental.json"), "w", encoding="utf-8"), ensure_ascii=False)
                     print(f"[incremental] 바뀐 법령 0, 다시 볼 법령(그것을 인용하는 법령 포함) 0 / {len(prev_fast.get('sha256', {}))}")
                     print("[incremental] 변경 없음: 이전 결과를 그대로 둔다")
                     return
         except Exception:
-            pass
+            cur_fsha_pre = None
+
+    # SHA-256 기반 영구 AST 파싱 캐시: 원문 바이트 해시가 일치하는 법령은 XML 재파싱을 건너뛴다 (mtime 충돌 위험 0)
+    pcache = {}
+    try:
+        if os.path.exists(parse_cache_path):
+            with open(parse_cache_path, "rb") as pf:
+                pver, pdata = pickle.load(pf)
+            if pver == _PARSE_CACHE_VER and isinstance(pdata, dict):
+                pcache = pdata
+    except Exception:
+        pcache = {}
+
+    if pcache and cur_fsha_pre is None:
+        try:
+            if len(all_files) >= 32:
+                with ThreadPoolExecutor(max_workers=min(a.jobs or (os.cpu_count() or 4), 16)) as ex:
+                    cur_fsha_pre = dict(ex.map(_sha256_file, all_files))
+            else:
+                cur_fsha_pre = dict(_sha256_file(f) for f in all_files)
+        except Exception:
+            cur_fsha_pre = None
+
+    ctx_set = set(ctx_files)
+    cached_by_file = {}
+    used_fshas = set()
+    miss_tasks = []
+    pcache_dirty = False
+    for f in all_files:
+        is_ctx = f in ctx_set
+        f_sha = cur_fsha_pre.get(f) if cur_fsha_pre else None
+        hit_law = None
+        if f_sha and f_sha in pcache:
+            lid_c, lname_c, skel_c, full_c = pcache[f_sha]
+            want_skel = bool(is_ctx)
+            if not want_skel and part and lid_c:
+                fam_c = _FAM_SUF_RX.sub("", norm(lname_c))
+                want_skel = (int(hashlib.md5(fam_c.encode()).hexdigest()[:8], 16) % part[1] != part[0])
+            if want_skel:
+                if skel_c is not None:
+                    hit_law = {**skel_c, "file": os.path.basename(f)}
+                elif full_c is not None:
+                    skel_c = skeleton(copy.deepcopy(full_c))
+                    pcache[f_sha] = (lid_c, lname_c, skel_c, full_c)
+                    pcache_dirty = True
+                    hit_law = {**skel_c, "file": os.path.basename(f)}
+            elif full_c is not None:
+                hit_law = {**full_c, "file": os.path.basename(f)}
+        if hit_law is not None:
+            if f_sha in used_fshas:
+                hit_law = copy.deepcopy(hit_law)
+            used_fshas.add(f_sha)
+            cached_by_file[f] = hit_law
+        else:
+            miss_tasks.append((f, is_ctx, part))
+
+    miss_results = {}
+    if len(miss_tasks) >= 32 and (a.jobs == 0 or a.jobs > 1):
+        n_workers = min(a.jobs or (os.cpu_count() or 4), len(miss_tasks))
+        with Pool(n_workers) as pool:
+            for f, l, err in pool.imap(_parse_xml_task, miss_tasks, chunksize=32):
+                miss_results[f] = (l, err)
+    else:
+        for t in miss_tasks:
+            f, l, err = _parse_xml_task(t)
+            miss_results[f] = (l, err)
 
     laws, bad, seen_ids = [], [], {}
     files_sha256 = {}
-    ctx_set = set(ctx_files)
-    parse_tasks = [(f, f in ctx_set, part) for f in all_files]
-    if len(parse_tasks) >= 32 and (a.jobs == 0 or a.jobs > 1):
-        n_workers = min(a.jobs or (os.cpu_count() or 4), len(parse_tasks))
-        with Pool(n_workers) as pool:
-            parsed_iter = list(pool.imap(_parse_xml_task, parse_tasks, chunksize=32))
-    else:
-        parsed_iter = [_parse_xml_task(t) for t in parse_tasks]
-    for f, l, err in parsed_iter:
+    for f in all_files:
+        if f in cached_by_file:
+            l, err = cached_by_file[f], None
+        else:
+            l, err = miss_results[f]
+            if err is None and l is not None and l.get("id"):
+                sha_l = l["sha256"]
+                prev_entry = pcache.get(sha_l)
+                prev_skel = prev_entry[2] if prev_entry else None
+                prev_full = prev_entry[3] if prev_entry else None
+                if l.get("context"):
+                    pcache[sha_l] = (l["id"], l["name"], l, prev_full)
+                else:
+                    pcache[sha_l] = (l["id"], l["name"], prev_skel, l)
+                pcache_dirty = True
         if err is not None:
             bad.append(err)
             continue
@@ -1119,6 +1310,22 @@ def main():
             laws.append(l)
         else:
             bad.append(f)
+
+    if pcache_dirty:
+        try:
+            tmp_pc = f"{parse_cache_path}.{os.getpid()}.tmp"
+            with open(tmp_pc, "wb") as pf:
+                pickle.dump((_PARSE_CACHE_VER, pcache), pf, protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(tmp_pc, parse_cache_path)
+        except Exception:
+            pass
+
+    for df in detc_files:
+        if cur_fsha_pre and df in cur_fsha_pre:
+            files_sha256[df] = cur_fsha_pre[df]
+        elif os.path.exists(df):
+            files_sha256[df] = _sha256_file(df)[1]
+
     nfuture = 0
     if a.date:  # 기준일보다 뒤에 시행되는 조는 문장층 검사에서 뺀다 (지금 시행 중인 조와 짝지어 충돌로 읽지 않게)
         for l in laws:
@@ -1141,14 +1348,14 @@ def main():
         dirty = analysis.remembered_set({tuple(e) for e in prev["edges"]} | {tuple(e) for e in cur_state["edges"]})(changed)
         json.dump({"changed": sorted(changed), "dirty": sorted(dirty)}, open(os.path.join(a.out, "incremental.json"), "w", encoding="utf-8"), ensure_ascii=False)
         print(f"[incremental] 바뀐 법령 {len(changed)}, 다시 볼 법령(그것을 인용하는 법령 포함) {len(dirty)} / {len(cur_state['sha256'])}")
-        if not changed and os.path.exists(os.path.join(a.out, "coverage.json")):
+        if (not changed and prev.get("args_sig") == args_sig and outputs_ok
+                and cur_state["files_sha256"] is not None
+                and prev.get("files_sha256") == cur_state["files_sha256"]):
             print("[incremental] 변경 없음: 이전 결과를 그대로 둔다")
             return
     faults, ok = check(laws, refs, deleg, junyong, annex_refs(laws))
-    if a.detc:
-        import datetime
-        snap = a.date or datetime.date.today().strftime("%Y%m%d")
-        dfs, nd = detc_check([d for d in a.detc.split(",") if d], laws, snap)
+    if detc_dirs:
+        dfs, nd = detc_check(detc_dirs, laws, eff_date)
         faults += dfs
         print(f"[3b detc] 헌재결정례 {nd}건 대조, 위헌·불합치 조문 현존 신호 {len(dfs)}")
     cnt = defaultdict(int)

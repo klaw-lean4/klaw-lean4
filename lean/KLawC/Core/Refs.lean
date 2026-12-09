@@ -38,10 +38,25 @@ def ATree.countCode (c : Nat) : ATree → Nat
   | .leaf => 0
   | .node l a r => l.countCode c + (if a.code == c then 1 else 0) + r.countCode c
 
-/-- 다형 튜플 메타변수·타입클래스 탐색을 건너뛰는 단형 생성 보조자. -/
+/-- 다형 튜플·리스트 메타변수와 타입클래스 탐색을 건너뛰는 단형 생성 보조자. -/
 abbrev mkP2 (a b : Nat) : Nat × Nat := (a, b)
 abbrev mkP3 (a b c : Nat) : Nat × Nat × Nat := (a, b, c)
 abbrev mkR5 (s a p i m : Nat) : Nat × Nat × Nat × Nat × Nat := (s, a, p, i, m)
+abbrev nilN : List Nat := []
+abbrev nilP2 : List (Nat × Nat) := []
+abbrev nilP3 : List (Nat × Nat × Nat) := []
+abbrev nilA : List Art := []
+abbrev nilR5 : List (Nat × Nat × Nat × Nat × Nat) := []
+abbrev cN (a : Nat) (t : List Nat) : List Nat := a :: t
+abbrev cP2 (a b : Nat) (t : List (Nat × Nat)) : List (Nat × Nat) := (a, b) :: t
+abbrev cP3 (a b c : Nat) (t : List (Nat × Nat × Nat)) : List (Nat × Nat × Nat) := (a, b, c) :: t
+abbrev cA (a : Art) (t : List Art) : List Art := a :: t
+abbrev cR5 (s a p i m : Nat) (t : List (Nat × Nat × Nat × Nat × Nat)) : List (Nat × Nat × Nat × Nat × Nat) := (s, a, p, i, m) :: t
+abbrev appN (a b : List Nat) : List Nat := a ++ b
+abbrev appP2 (a b : List (Nat × Nat)) : List (Nat × Nat) := a ++ b
+abbrev appP3 (a b : List (Nat × Nat × Nat)) : List (Nat × Nat × Nat) := a ++ b
+abbrev appA (a b : List Art) : List Art := a ++ b
+abbrev appR5 (a b : List (Nat × Nat × Nat × Nat × Nat)) : List (Nat × Nat × Nat × Nat × Nat) := a ++ b
 
 structure Law where
   id : Nat

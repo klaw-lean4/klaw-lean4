@@ -29,7 +29,7 @@ import re
 from dataclasses import dataclass, field
 
 
-@dataclass
+@dataclass(slots=True)
 class Tok:
     kind: str
     text: str
@@ -117,6 +117,9 @@ def normalize(text):
     return " ".join(t.split())
 
 
+_TAIL_KINDS = frozenset(("LAW", "Q", "REF", "SELF", "SAME", "RP", "FORM", "STRUCT", "LAWNO"))
+
+
 def lex(text):
     text = normalize(text)
     toks = []
@@ -124,23 +127,30 @@ def lex(text):
     n = len(text)
 
     def words(seg, base):
-        for m in _NON_WS_RX.finditer(seg):
-            w = m.group()
-            if w in (",", "，"):
-                toks.append(Tok("COMMA", w, pos=base + m.start()))
+        off = base
+        for raw_w in seg.split(" "):
+            wlen = len(raw_w)
+            if not wlen:
+                off += 1
                 continue
-            end = w.endswith(".") and not _DIGIT_DOT_RX.search(w)
+            w = raw_w
+            if w in (",", "，"):
+                toks.append(Tok("COMMA", w, pos=off))
+                off += wlen + 1
+                continue
+            end = w[-1] == "." and not (wlen >= 2 and w[-2].isdecimal())
             if end:
                 w = w[:-1]
-            comma = w.endswith(",")
+            comma = bool(w) and w[-1] == ","
             if comma:
                 w = w[:-1]
             if w:
-                toks.append(Tok("WORD", w, pos=base + m.start()))
+                toks.append(Tok("WORD", w, pos=off))
             if comma:
-                toks.append(Tok("COMMA", ",", pos=base + m.end() - 1))
+                toks.append(Tok("COMMA", ",", pos=off + wlen - 1))
             if end:
-                toks.append(Tok("END", ".", pos=base + m.end() - 1))
+                toks.append(Tok("END", ".", pos=off + wlen - 1))
+            off += wlen + 1
 
     while i < n:
         m = MASTER.search(text, i)
@@ -163,21 +173,20 @@ def lex(text):
         elif kind == "SAME":
             t.v = s.replace(" ", "")
         j = m.end()
-        if kind in ("LAW", "Q", "REF", "SELF", "SAME", "RP", "FORM", "STRUCT", "LAWNO"):
+        has_tail = kind in _TAIL_KINDS
+        if has_tail and j < n and "\uac00" <= text[j] <= "\ud7a3":
             tm = TAIL.match(text, j)
-            if tm and tm.group():
+            if tm and tm.end() > j:
                 t.josa = tm.group()
                 j = tm.end()
-            # 마침표가 바로 붙은 경우
         toks.append(t)
-        if kind == "DANSEO":
-            pass
-        if j < n and text[j] == "." and kind in ("LAW", "Q", "REF", "SELF", "SAME", "RP", "FORM", "STRUCT", "LAWNO"):
-            toks.append(Tok("END", ".", pos=j))
-            j += 1
-        if j < n and text[j] == "," and kind in ("LAW", "Q", "REF", "SELF", "SAME", "RP", "FORM", "STRUCT", "LAWNO"):
-            toks.append(Tok("COMMA", ",", pos=j))
-            j += 1
+        if has_tail:
+            if j < n and text[j] == ".":
+                toks.append(Tok("END", ".", pos=j))
+                j += 1
+            if j < n and text[j] == ",":
+                toks.append(Tok("COMMA", ",", pos=j))
+                j += 1
         i = j
     return toks
 

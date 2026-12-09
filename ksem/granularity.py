@@ -115,6 +115,10 @@ def _init(np_flag):
     USE_NP = np_flag
 
 
+def _scan_worker(path):
+    return scan(path), knp.pop_new_templates()
+
+
 def _fidelity_scan(sp):
     iss = Counter()
     n = 0
@@ -133,18 +137,44 @@ def main():
     ap.add_argument("--np", action="store_true", help="명사구 층(knp, Kiwi 필요) 지표도 잰다")
     a = ap.parse_args()
     global USE_NP
-    USE_NP = a.np
-    if a.np and knp.available():
-        knp.load_disk_cache(os.path.join(a.build, "sem", "_knp_cache.pkl"))
+    np_avail = bool(a.np and knp.available())
+    USE_NP = np_avail
+    knp_cache_path = os.path.join(a.build, "sem", "_knp_cache.pkl")
+    if np_avail:
+        knp.load_disk_cache(knp_cache_path)
     files = sorted(glob.glob(os.path.join(a.build, "sem", "*.jsonl")))
+    shard_paths = sorted(glob.glob(os.path.join(a.build, "shards", "norm-*.jsonl")))
     tot = Counter()
-    if a.jobs <= 1 or len(files) <= 2:
+    issues, total_n = Counter(), 0
+    new_knp_all = {}
+    use_pool = a.jobs > 1 and (len(files) > 2 or len(shard_paths) >= 8)
+    if use_pool:
+        if np_avail:
+            knp.kiwi()  # fork 전에 Kiwi 모델을 단 한 번 적재하여 작업자들과 CoW 로 공유
+        n_workers = min(a.jobs, max(len(files), len(shard_paths), 1))
+        with Pool(n_workers, initializer=_init, initargs=(np_avail,)) as p:
+            if files:
+                for c, new_knp in p.imap_unordered(_scan_worker, files, chunksize=max(1, min(16, len(files) // n_workers or 1))):
+                    tot.update(c)
+                    if new_knp:
+                        new_knp_all.update(new_knp)
+            if shard_paths:
+                for n_s, iss_s in p.imap(_fidelity_scan, shard_paths, chunksize=max(1, min(8, len(shard_paths) // n_workers or 1))):
+                    total_n += n_s
+                    issues.update(iss_s)
+    else:
         for f in files:
             tot.update(scan(f))
-    else:
-        with Pool(min(a.jobs, len(files)), initializer=_init, initargs=(a.np,)) as p:
-            for c in p.imap_unordered(scan, files, chunksize=max(1, min(16, len(files) // a.jobs or 1))):
-                tot.update(c)
+        if np_avail:
+            nk = knp.pop_new_templates()
+            if nk:
+                new_knp_all.update(nk)
+        for sp in shard_paths:
+            n_s, iss_s = _fidelity_scan(sp)
+            total_n += n_s
+            issues.update(iss_s)
+    if np_avail and new_knp_all:
+        knp.save_disk_cache(knp_cache_path, new_knp_all)
     n = tot["norms"] or 1
     pct = lambda k, d=None: round(tot[k] / (tot[d] if d else n), 4) if (tot[d] if d else n) else None
     norms = {
@@ -158,7 +188,7 @@ def main():
         "amount_in_text": pct("amount_in_text"), "amount_captured_when_in_text": pct("amount_in_ir", "amount_in_text"),
         "multi_reading": pct("multi_reading"),
     }
-    if a.np:
+    if np_avail:
         for p_ in ("actor", "object"):
             base = tot[p_] or 1
             ok = tot[f"{p_}_np_ok"] or 1
@@ -186,18 +216,6 @@ def main():
                                                   for x in cs) / k, 4),
         }
     fid = {}
-    issues, total_n = Counter(), 0
-    shard_paths = sorted(glob.glob(os.path.join(a.build, "shards", "norm-*.jsonl")))
-    if a.jobs > 1 and len(shard_paths) >= 8:
-        with Pool(min(a.jobs, len(shard_paths))) as fp:
-            for n_s, iss_s in fp.imap_unordered(_fidelity_scan, shard_paths, chunksize=4):
-                total_n += n_s
-                issues.update(iss_s)
-    else:
-        for sp in shard_paths:
-            n_s, iss_s = _fidelity_scan(sp)
-            total_n += n_s
-            issues.update(iss_s)
     if total_n:
         fid = {"norms": total_n, "issues": dict(issues), "ok_rate_lower_bound": round(1 - sum(issues.values()) / total_n, 4)}
     json.dump({"norms": norms, "conflicts": conf, "fidelity": fid}, sys.stdout, ensure_ascii=False, indent=1)

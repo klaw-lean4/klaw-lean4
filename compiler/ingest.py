@@ -39,6 +39,20 @@ def clean(text):
     return " ".join(t.split())
 
 
+def clean_trunc(text, limit=4000):
+    if not text:
+        return ""
+    if len(text) > limit * 4:
+        cut = text.find(" ", limit * 3)
+        if cut < 0:
+            cut = text.find("\n", limit * 3)
+        if cut > 0 and text.rfind("<", 0, cut) <= text.rfind(">", 0, cut) and text.rfind("[", 0, cut) <= text.rfind("]", 0, cut):
+            c_pre = clean(text[:cut])
+            if len(c_pre) >= limit:
+                return c_pre[:limit]
+    return clean(text)[:limit]
+
+
 def strip_head(level, t):
     """항·호·목·조의 머리 번호를 떼어 낸다."""
     if level == "조":
@@ -93,12 +107,13 @@ def annex_index(root):
         for u in b:
             adds.append({"공포번호": (u.findtext("부칙공포번호") or "").strip().lstrip("0"),
                          "공포일자": (u.findtext("부칙공포일자") or "").strip(),
-                         "text": clean(u.findtext("부칙내용") or "")[:4000]})
+                         "text": clean_trunc(u.findtext("부칙내용") or "", 4000)})
     return ann, adds
 
 
 def units_of(path, serial):
-    root = ET.parse(path).getroot()
+    with open(path, "rb") as fh:
+        root = ET.fromstring(fh.read())
     law = law_meta(root, serial)
     law["별표"], law["부칙"] = annex_index(root)
     lid = law["법령ID"] or serial

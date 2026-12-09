@@ -41,8 +41,8 @@ def available():
     global _avail
     if _avail is None:
         try:
-            kiwi()
-            _avail = True
+            import kiwipiepy, kiwipiepy_model  # noqa: F401
+            _avail = (kiwipiepy.__version__ == KIWI_VERSION)
         except Exception:
             _avail = False
     return _avail
@@ -70,15 +70,18 @@ REF_RX = re.compile(r"⟦R\d+⟧|다음\s*각\s*(?:호|목)|각\s*(?:호|목)") 
 CONTEXT = "에 관한 규정"
 
 
-def _tag_of(n):
-    return "Qref" + "".join(chr(97 + int(d)) for d in str(n))
+def _tag_of(n, pfx="Qref"):
+    return pfx + "".join(chr(97 + int(d)) for d in str(n))
 
 
 def _template_of(text):
-    """인용 자리표시 ⟦Rn⟧ 등을 순서대로 Qrefa, Qrefb... 템플릿으로 정규화하여 (body, refs_tuple) 반환."""
+    """인용 자리표시 ⟦Rn⟧ 등을 순서대로 Qrefa, Qrefb... 템플릿으로 정규화하여 (body, refs_tuple, pfx) 반환."""
     s = text.strip()
+    pfx = "Qref"
+    while pfx in s:
+        pfx += "z"
     if "⟦" not in s and "호" not in s and "목" not in s:
-        return s, ()
+        return s, (), pfx
     refs = []
     ref_idx = {}
     def repl(m):
@@ -88,20 +91,25 @@ def _template_of(text):
             idx = len(refs)
             refs.append(tok)
             ref_idx[tok] = idx
-        return f" {_tag_of(idx)} "
+        return f" {_tag_of(idx, pfx)} "
     body = REF_RX.sub(repl, s)
-    return body, tuple(refs)
+    return body, tuple(refs), pfx
 
 
-def _units_from_body(body, refs):
+def _units_from_body(body, refs, pfx="Qref"):
     raw = [(t.form, t.tag.split("-")[0]) for t in kiwi().tokenize(body + CONTEXT) if t.start < len(body)]
     toks, k = [], 0
     n_raw = len(raw)
+    plen = len(pfx)
+    n_refs = len(refs)
     while k < n_raw:
         form, tag = raw[k]
-        if tag == "SL" and form.startswith("Qref"):
-            ridx = int("".join(str(ord(c) - 97) for c in form[4:]))
-            toks.append((refs[ridx], "NNP")); k += 1; continue
+        if tag == "SL" and n_refs and len(form) > plen and form.startswith(pfx):
+            tail = form[plen:]
+            if all("a" <= ch <= "j" for ch in tail):
+                ridx = int("".join(str(ord(c) - 97) for c in tail))
+                if 0 <= ridx < n_refs:
+                    toks.append((refs[ridx], "NNP")); k += 1; continue
         if form == "그" and tag == "MM" and k + 2 < n_raw and raw[k + 1][0] == "밖" and raw[k + 2][1] in ("JKG", "JKB"):
             toks.append(("그 밖의", "CJ") if raw[k + 2][1] == "JKG" else ("그 밖에", "MAG")); k += 3; continue
         if tag == "IC" and form in ("자", "것", "곳", "때"):
@@ -150,8 +158,8 @@ def _units_from_body(body, refs):
 
 def units(text):
     """형태소 → 문법 단말 단위 목록 [(종류, 표기)]. 읽을 수 없는 형태소가 있으면 None."""
-    body, refs = _template_of(text)
-    return _units_from_body(body, refs)
+    body, refs, pfx = _template_of(text)
+    return _units_from_body(body, refs, pfx)
 
 
 # 이진화한 규칙: (왼쪽, 오른쪽) → 결과
@@ -296,13 +304,13 @@ def _sub_refs(obj, refs):
     return obj
 
 
-def _analyze_body(body, n_refs):
-    key = (body, n_refs)
+def _analyze_body(body, n_refs, pfx="Qref"):
+    key = (body, n_refs) if pfx == "Qref" else (body, n_refs, pfx)
     hit = _TEMPLATE_CACHE.get(key)
     if hit is not None:
         return hit
     phs = tuple(f"\x01{i}\x01" for i in range(n_refs))
-    us = _units_from_body(body, phs)
+    us = _units_from_body(body, phs, pfx)
     if us is None:
         res = {"ok": False, "why": "morph", "readings": [], "heads": [], "truncated": False}
     else:
@@ -338,7 +346,9 @@ def save_disk_cache(path, extra=None):
     if not _TEMPLATE_CACHE:
         return
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        d = os.path.dirname(path)
+        if d:
+            os.makedirs(d, exist_ok=True)
         tmp = f"{path}.{os.getpid()}.tmp"
         with open(tmp, "wb") as f:
             pickle.dump(((KIWI_VERSION, _KNP_HASH), _TEMPLATE_CACHE), f, protocol=pickle.HIGHEST_PROTOCOL)
@@ -358,8 +368,8 @@ def pop_new_templates():
 @lru_cache(maxsize=200000)
 def analyze(text):
     """명사구 문자열 → {'ok', 'readings': [IR], 'heads': [[...]], 'truncated'}"""
-    body, refs = _template_of(text)
-    res = _analyze_body(body, len(refs))
+    body, refs, pfx = _template_of(text)
+    res = _analyze_body(body, len(refs), pfx)
     if not refs or not res["ok"]:
         return res
     return {

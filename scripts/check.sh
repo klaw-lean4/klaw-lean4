@@ -37,6 +37,7 @@ python3 ksem/kfine.py || fail=1
 python3 -I ksem/kamend.py || fail=1
 python3 -I ksem/fidelity.py || fail=1
 python3 -I tests/test_benchmark.py || fail=1
+python3 -I tests/test_perf_equiv.py || fail=1
 
 echo "== 5. Lean 커널 빌드 + 공리 감사"
 mkdir -p lean/.lake

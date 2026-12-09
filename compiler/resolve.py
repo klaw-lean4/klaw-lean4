@@ -43,7 +43,6 @@ def norm(name):
 class Linker:
     def __init__(self, laws, units, irs):
         self.laws = laws
-        self.units = {u["id"]: u for u in units}
         self.irs = irs
         self.by_name = {}
         for lid, l in laws.items():
@@ -57,12 +56,31 @@ class Linker:
         self.diags = []
         self.override_edges = []
         self.deleg = []
-        self.impl = collections.defaultdict(set)  # (부모 법령ID) -> {조}
+        self.impl = collections.defaultdict(set)  # (부모 법령ID, 조) -> {하위 법령ID}
         self.definitions = collections.defaultdict(list)
         self.articles = collections.defaultdict(list)  # 법령 → 조 키 (원문 순서)
-        for u in units:
-            if u["level"] == "조" and "~" not in u["id"]:
-                self.articles[u["law"]].append(u["id"].split(":")[1])
+        self.prev_art_map = {}
+        self._form_cache = {}
+        self._addenda_nos = {}
+        if units and isinstance(units[0], tuple):
+            self.unit_meta = {u[0]: (u[2], u[3]) for u in units}
+            for uid, ulaw, ulevel, _ in units:
+                if ulevel == "조" and "~" not in uid:
+                    jo = uid.split(":")[1]
+                    arts = self.articles[ulaw]
+                    if arts:
+                        self.prev_art_map[(ulaw, jo)] = arts[-1]
+                    arts.append(jo)
+        else:
+            self.unit_meta = {u["id"]: (u["level"], bool(u.get("deleted"))) for u in units}
+            for u in units:
+                if u["level"] == "조" and "~" not in u["id"]:
+                    uid, ulaw = u["id"], u["law"]
+                    jo = uid.split(":")[1]
+                    arts = self.articles[ulaw]
+                    if arts:
+                        self.prev_art_map[(ulaw, jo)] = arts[-1]
+                    arts.append(jo)
 
     # ---------- 별칭 ----------
     def collect_aliases(self):
@@ -94,12 +112,12 @@ class Linker:
         return None
 
     # ---------- 참조 해석 ----------
-    def resolve_clause(self, r, c, unit):
+    def resolve_clause(self, r, c, u_level):
         cur_law = r["law"]
         parts = [x.split("~")[0] for x in r["id"].split(":")]
         cur_jo = parts[1] if len(parts) > 1 else None
-        cur_hang = parts[2] if len(parts) > 2 and unit["level"] != "조" else None
-        cur_ho = parts[3] if len(parts) > 3 and unit["level"] in ("호", "목") else None
+        cur_hang = parts[2] if len(parts) > 2 and u_level != "조" else None
+        cur_ho = parts[3] if len(parts) > 3 and u_level in ("호", "목") else None
         law_ctx, jo_ctx, last_jo, last_ext, last_ref, hang_ctx, last_hang, annex_next = None, None, None, None, None, None, None, False
         paren_head = None
         last_lawno = None
@@ -250,7 +268,10 @@ class Linker:
             res = self.lookup(law, jo, hang, ho, mok) if not special else special
             if special == "ADDENDA":
                 tl = law if law in self.laws else cur_law
-                nos = {a["공포번호"] for a in self.laws.get(tl, {}).get("부칙", [])}
+                nos = self._addenda_nos.get(tl)
+                if nos is None:
+                    nos = {a["공포번호"] for a in self.laws.get(tl, {}).get("부칙", [])}
+                    self._addenda_nos[tl] = nos
                 if last_lawno and nos:
                     res = "ADDENDA_OK" if last_lawno in nos else "ADDENDA_OTHER"  # 다른 법령(개정법률)의 부칙일 수 있음
             if res == "DANGLING" and not explicit:
@@ -277,9 +298,18 @@ class Linker:
                                    "text": c.get("core", "")[:160]})
             # 위임 구현 표 (시행령/시행규칙이 모법 조문을 가리킴)
             if res in ("OK", "OK_AMBIG", "DELETED") and law != cur_law and jo:
-                self.impl[law].add((jo, cur_law))
+                self.impl[(law, jo)].add(cur_law)
             if ref["role"] == "override" and res in ("OK", "OK_AMBIG"):
                 self.override_edges.append((r["id"], law, jo, hang))
+
+    def _have_forms(self, law, kind):
+        ck = (law, kind)
+        have = self._form_cache.get(ck)
+        if have is None:
+            ann = self.laws[law].get("별표") or []
+            have = {a["no"] for a in ann if (a["kind"] == kind or (kind == "별표" and a["kind"] not in ("서식",)))}
+            self._form_cache[ck] = have
+        return have
 
     def check_form(self, r, ref, law, c, alt=None):
         """'별표 N' / '별지 제N호서식' 존재 검사 (대상 법령의 별표 목록이 있을 때만)."""
@@ -297,12 +327,12 @@ class Linker:
         else:
             kind, no, br = "별표", m.group(2), m.group(3)
         key = no + (br.replace("의", "-") if br else "")
-        have = {a["no"] for a in ann if (a["kind"] == kind or (kind == "별표" and a["kind"] not in ("서식",)))}
+        have = self._have_forms(law, kind)
         if not have or have == {"0"}:  # 목록에 해당 종류가 없거나 번호 없는 단일 별표 → 목록으로 판정 불가
             self.ref_results["FORM_SKIP"] += 1; return
         if key in have:
             self.ref_results["FORM_OK"] += 1
-        elif alt and alt in self.laws and key in {a["no"] for a in self.laws[alt].get("별표") or [] if a["kind"] == kind or (kind == "별표" and a["kind"] != "서식")}:
+        elif alt and alt in self.laws and key in self._have_forms(alt, kind):
             self.ref_results["FORM_OK_AMBIG"] += 1  # 직전에 언급된 다른 법령의 별표·서식으로 읽으면 해석됨
         elif alt and str(alt).startswith("PENDING"):
             self.ref_results["FORM_PENDING"] += 1  # 다른 읽기의 대상 법령이 아직 미수집 → 판정 보류
@@ -312,12 +342,7 @@ class Linker:
                                "target_law": law, "have": sorted(have)[:30], "text": c.get("core", "")[:160]})
 
     def prev_article(self, law, jo):
-        arts = self.articles.get(law, [])
-        try:
-            i = arts.index(jo)
-        except ValueError:
-            return None
-        return arts[i - 1] if i > 0 else None
+        return self.prev_art_map.get((law, jo))
 
     def lookup(self, law, jo, hang, ho, mok):
         if law is None or str(law).startswith("PENDING"):
@@ -327,10 +352,10 @@ class Linker:
         if not jo or jo == "PREV":
             return "UNRESOLVED"
         jid = f"{law}:{jo}"
-        u = self.units.get(jid)
-        if u is None:
+        um = self.unit_meta.get(jid)
+        if um is None:
             return "DANGLING"
-        if u.get("deleted"):
+        if um[1]:
             return "DELETED"
         if mok and not ho:
             return "UNRESOLVED"  # 어느 호의 목인지 알 수 없음
@@ -338,26 +363,26 @@ class Linker:
             hang = None
         if hang:
             hid = f"{jid}:{hang}"
-            u = self.units.get(hid)
-            if u is None:
+            um = self.unit_meta.get(hid)
+            if um is None:
                 return "DANGLING"
-            if u.get("deleted"):
+            if um[1]:
                 return "DELETED"
             base = hid
         else:
             base = jid
         if ho:
             hoid = f"{base}:{ho}" if hang else f"{jid}:0:{ho}"
-            u = self.units.get(hoid)
-            if u is None:
+            um = self.unit_meta.get(hoid)
+            if um is None:
                 return "DANGLING"
-            if u.get("deleted"):
+            if um[1]:
                 return "DELETED"
             if mok:
-                u = self.units.get(f"{hoid}:{mok}")
-                if u is None:
+                um = self.unit_meta.get(f"{hoid}:{mok}")
+                if um is None:
                     return "DANGLING"
-                if u.get("deleted"):
+                if um[1]:
                     return "DELETED"
         return "OK"
 
@@ -391,7 +416,7 @@ class Linker:
                 if not tid:
                     self.stats["위임_대상법령_미수집"] += 1
                     continue
-                ok = any(src == tid for (j, src) in self.impl.get(r["law"], set()) if j == jo)
+                ok = tid in self.impl.get((r["law"], jo), ())
                 if ok:
                     self.stats["위임_구현확인"] += 1
                 else:
@@ -431,13 +456,17 @@ class Linker:
 
     def run(self):
         self.collect_aliases()
+        um = self.unit_meta
         for r in self.irs:
             if r.get("status") != "ok":
                 continue
-            u = self.units[r["id"]]
+            u_meta = um.get(r["id"])
+            if u_meta is None:
+                continue
+            u_level = u_meta[0]
             for s in r.get("sentences", []):
                 for c in [s["main"]] + s["provisos"]:
-                    self.resolve_clause(r, c, u)
+                    self.resolve_clause(r, c, u_level)
         self.check_delegations()
         self.check_definitions()
         return self.diags

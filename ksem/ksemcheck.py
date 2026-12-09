@@ -46,7 +46,9 @@ import analysis
 # 캐시 열쇠: 문장 파서(ksem.py) 전체 + 법령 단위 분석 결과의 형식 번호. 검사 단계(7)만 고치면 캐시는 그대로 쓴다.
 # sem_law / _worker 가 내놓는 레코드 모양을 바꾸면 SEM_FORMAT 을 올릴 것.
 SEM_FORMAT = b"sem-format-2"
-VERSION = hashlib.sha256(open(os.path.join(HERE, "ksem.py"), "rb").read() + SEM_FORMAT).hexdigest()[:16]
+_C_FAST_SRC = os.path.join(HERE, "_ksem_fast.c")
+_C_FAST_BYTES = open(_C_FAST_SRC, "rb").read() if os.path.exists(_C_FAST_SRC) else b""
+VERSION = hashlib.sha256(open(os.path.join(HERE, "ksem.py"), "rb").read() + _C_FAST_BYTES + SEM_FORMAT).hexdigest()[:16]
 REC_VERSION = hashlib.sha256(
     open(os.path.abspath(__file__), "rb").read() + open(os.path.join(HERE, "knp.py"), "rb").read()
 ).hexdigest()[:16]
@@ -726,7 +728,7 @@ def run_sem(laws, out, jobs=None, chains=None):
         os.remove(f)
     knp_cache_path = os.path.join(sem_dir, "_knp_cache.pkl")
     rec_cache_path = os.path.join(sem_dir, "_rec_cache.pkl")
-    np_avail = _knp.available()  # fork 전에 Kiwi 를 단 한 번 적재해 모든 작업자가 CoW 로 공유
+    np_avail = _knp.available()
     if np_avail:
         _knp.load_disk_cache(knp_cache_path)
     rec_ver_key = (VERSION, REC_VERSION, np_avail)
@@ -787,7 +789,8 @@ def run_sem(laws, out, jobs=None, chains=None):
         todo.append((l, out, ctx, volatile))
 
     new_knp_all = {}
-    if len(todo) == 1:
+    todo_arts = sum(len(l["articles"]) for l, *_ in todo)
+    if todo and (len(todo) == 1 or jobs == 1 or (len(todo) <= 8 and todo_arts < 80)):
         for l, out_d, ctx, volatile in todo:
             lid, st, recs, cached, err, new_knp = _worker((l, out_d, ctx))
             if new_knp:
@@ -800,10 +803,18 @@ def run_sem(laws, out, jobs=None, chains=None):
                 new_rec_cache[lid] = (l["sha256"], _ctx_sig(ctx), st, recs)
                 rec_dirty = True
     elif todo:
+        if np_avail:
+            _knp.kiwi()  # fork 전에 Kiwi 모델을 단 한 번 적재해 모든 작업자가 CoW 로 공유
         n_workers = min(jobs or (os.cpu_count() or 4), len(todo))
         meta_by_id = {l["id"]: (l["sha256"], _ctx_sig(ctx), volatile) for l, _, ctx, volatile in todo}
-        jobs_iter = ((l, out_d, ctx) for l, out_d, ctx, _ in todo)
-        chunk = max(1, min(8, len(todo) // (n_workers * 2) or 1))
+        # LPT(Longest Processing Time first) 스케줄링: 조·항·호 텍스트가 큰 법령부터 먼저 배분해 꼬리 지연을 없앤다.
+        # 결과 흡수는 아래에서 원래 laws 순서대로 수행하므로 출력은 작업 순서와 무관하게 100% 결정적이다.
+        def _law_weight(t):
+            arts = t[0]["articles"]
+            return -(len(arts) + sum(len(a.get("paras", ())) * 2 + sum(len(p.get("items", ())) for p in a.get("paras", ())) for a in arts))
+        todo_sorted = sorted(todo, key=_law_weight)
+        jobs_iter = ((l, out_d, ctx) for l, out_d, ctx, _ in todo_sorted)
+        chunk = 1 if len(todo_sorted) <= n_workers * 8 else max(1, min(4, len(todo_sorted) // (n_workers * 4) or 1))
         with Pool(n_workers) as pool:
             for lid, st, recs, cached, err, new_knp in pool.imap_unordered(_worker, jobs_iter, chunksize=chunk):
                 if new_knp:
@@ -824,7 +835,7 @@ def run_sem(laws, out, jobs=None, chains=None):
 
     for f in files.values():
         f.close()
-    if np_avail and new_knp_all:
+    if new_knp_all:
         _knp.save_disk_cache(knp_cache_path, new_knp_all)
     if rec_dirty:
         try:
@@ -1384,7 +1395,7 @@ def emit_checks(conflicts, certs, qconf, typing, out, write, res_pairs=(), fines
         part = within[start: start + chunk]
         name = f"W{start // chunk:04d}"
         keep_checks.add(f"{name}.lean")
-        items = ", ".join(f"⟨{f['amount']}, {f['cap']}, {start + i}⟩" for i, f in enumerate(part))
+        items = ",\n  ".join(f"⟨{f['amount']}, {f['cap']}, {start + i}⟩" for i, f in enumerate(part))
         write(os.path.join(checks_dir, f"{name}.lean"), "\n".join([
             "import KLawC.Core\nimport KLawC.Theories\nset_option linter.all false", "\n/-! 생성됨: 손으로 고치지 말 것. -/", f"namespace KLawC.Checks.{name}\n",
             f"def fs : List Fine := [{items}]", "theorem all_ok : fs.all Fine.ok = true := by decide +kernel",

@@ -14,7 +14,7 @@
                 IR 이 서로 다른 파스만 '해석(reading)'으로 센다. 의미가 같은 파스는 하나로 합친다.
   실패는 버리지 않고 이유와 함께 '형식화 실패' 버킷으로 간다.
 """
-import importlib.machinery, importlib.util, os, re, subprocess, sysconfig
+import importlib.machinery, importlib.util, os, re, subprocess, sys, sysconfig
 from collections import defaultdict, Counter
 from functools import lru_cache
 
@@ -396,14 +396,9 @@ def _load_c_fast():
     if not os.path.exists(c_src):
         return None
     ext_suf = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
-    so_Candidates = [os.path.join(here, f"_ksem_fast{ext_suf}"), os.path.join(here, "_ksem_fast.so")]
-    so_path = so_Candidates[0]
+    so_path = os.path.join(here, f"_ksem_fast{ext_suf}")
     src_mtime = os.path.getmtime(c_src)
-    chosen = None
-    for cand in so_Candidates:
-        if os.path.exists(cand) and os.path.getmtime(cand) >= src_mtime:
-            chosen = cand
-            break
+    chosen = so_path if (os.path.exists(so_path) and os.path.getmtime(so_path) >= src_mtime) else None
     if chosen is None:
         inc = sysconfig.get_path("include") or ""
         if inc and os.path.exists(os.path.join(inc, "Python.h")):
@@ -617,6 +612,55 @@ _RULE_SEM_FN = [_SEM_DISPATCH[s] for _, _, s in GRAMMAR]
 _RULE_COST_RI = [RULE_COST[s] for _, _, s in GRAMMAR]
 K = 12  # 노드마다 유지하는 (비용, 의미값) 개수
 _EPS_VALS = [(0, ())]
+
+def _sem_op_and_tag(name):
+    if name == "empty":
+        return 0, None
+    if name in ("seq", "id", "id_elem", "adv_elem", "sentence"):
+        return 1, None
+    if name.startswith("arg_"):
+        return 2, sys.intern(name[4:])
+    if name in ("advw", "advw_elem"):
+        return 2, sys.intern("ADV")
+    if name in ("subj", "nom", "obj", "dat", "ins", "bare", "com", "cond"):
+        return 2, sys.intern(name.upper())
+    if name.startswith("item_"):
+        return 2, sys.intern(name)
+    if name == "np_conj2":
+        return 3, sys.intern("and")
+    if name == "np_conj2o":
+        return 3, sys.intern("or")
+    if name == "cons":
+        return 4, None
+    if name == "pre_gen":
+        return 5, sys.intern("gen")
+    if name == "pre_rel":
+        return 5, sys.intern("rel")
+    if name in ("pre_adn", "pre_n"):
+        return 5, sys.intern("adn")
+    if name == "np_head":
+        return 6, None
+    if name == "np_conj":
+        return 7, None
+    if name == "relcl":
+        return 8, None
+    if name == "adv":
+        return 9, None
+    if name == "condv":
+        return 10, None
+    if name == "exc":
+        return 11, None
+    return 12, None
+
+if _C_FAST is not None and hasattr(_C_FAST, "init_sem"):
+    _ops_tags = [_sem_op_and_tag(s) for _, _, s in GRAMMAR]
+    _C_FAST.init_sem(
+        K,
+        _RULE_COST_RI,
+        [op for op, _ in _ops_tags],
+        [tg for _, tg in _ops_tags],
+        _RULE_SEM_FN,
+    )
 
 def _select_top_k(out, trunc, sort_ties=True):
     """out: {의미값(불변 튜플/문자열): 최소 비용} (비용 오름차순으로 삽입됨).
@@ -844,9 +888,11 @@ def furthest(chart, n):
     return 0
 
 def _parse_words(words, start):
-    """어절 목록 → (ok, vals_or_best_k, trunc). C 확장이 있으면 C 확장으로, 없으면 파이썬 Earley 로."""
-    if _C_FAST is not None:
+    """어절 목록 → (ok, vals_or_best_k, trunc). C 확장이 있고 길이 한도(63) 이내면 C 확장으로, 아니면 파이썬 Earley 로."""
+    if _C_FAST is not None and len(words) < 64:
         lat_ids = [_tags_cached(w)[1] for w in words]
+        if hasattr(_C_FAST, "parse_eval"):
+            return _C_FAST.parse_eval(lat_ids, _SYM_ID[start])
         ok, k_or_n, sym_nodes, item_nodes = _C_FAST.parse_dag(lat_ids, _SYM_ID[start])
         if not ok:
             return False, k_or_n, False
