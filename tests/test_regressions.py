@@ -136,4 +136,8 @@ assert kfine.table_fines("    가. 상시근로자 50명(10억원) 이상 100명
 assert kfine.table_fines("│법 제47조 │10만원 이상 100만원 이하 │") == [1_000_000]
 assert kfine.table_fines("│주차를 한 │9만원(10만원) │") == [90_000, 100_000]
 assert kfine.table_fines("│ │과태료 금액 │\n│ │50만원 │") == [500_000]
+# 칸 안에서 줄이 바뀐 과태료 범위와 'N원 이하' 만 적힌 금액 칸 (#4 3차 대조: 옥외광고물법·화물자동차법 시행령 별표)
+assert kfine.table_fines("│ │50만원 이상 │\n│ │100만원 이하 │") == [1_000_000]
+assert kfine.table_fines("│2) 준수사항을 위반한 경우 │ │500만원 이하 │") == [5_000_000]
+assert kfine.table_fines("┃ │ (100억원 초과,   ┃\n┃ │ 1,000억원 이하 ) ┃") == []
 print("ok5")

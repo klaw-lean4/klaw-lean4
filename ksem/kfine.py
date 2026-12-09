@@ -89,6 +89,13 @@ def _next_cell(lines, i, k):
             return _cell_text(lines[j], k) if _BORDER_RX.search(lines[j]) else ""
     return ""
 
+def _prev_cell(lines, i, k):
+    """i번째 줄 위로 빈 줄을 건너뛴 앞 줄의 k번째 칸 본문."""
+    for j in range(i - 1, -1, -1):
+        if not re.fullmatch(r"[\s│┃|]*", lines[j]):
+            return _cell_text(lines[j], k) if _BORDER_RX.search(lines[j]) else ""
+    return ""
+
 def table_context(table, start, end):
     """금액 앞뒤 문맥. 표 줄이면 같은 칸 안에서 보고, 칸 안에서 금액 뒤가 비었거나 한 글자(줄바꿈으로 잘린 '초')면
     아랫줄 같은 칸이 기준 표현으로 시작할 때만 잇는다."""
@@ -100,10 +107,18 @@ def table_context(table, start, end):
         return table[max(0, start - 20):start], table[end:end + 12]
     before = _BORDER_RX.split(table[ls:start])[-1]
     after = _BORDER_RX.split(table[end:le], 1)[0].strip()
+    lines, i = table.split("\n"), table.count("\n", 0, start)
     if len(after) <= 1:
-        nxt = _next_cell(table.split("\n"), table.count("\n", 0, start), k)
+        nxt = _next_cell(lines, i, k)
         if CONT_RX.match(after + nxt):
             after = after + nxt
+    if not before.strip() and k:
+        # 칸 첫머리의 금액: 윗줄 같은 칸이 'N원 이상' 으로 끝나면 과태료 범위의 끝값이다 ('50만원 이상 │ … │100만원 이하')
+        prev = _prev_cell(lines, i, k)
+        if RANGE_START.search(prev):
+            before = prev + " "
+        elif re.fullmatch(r"이하", after):
+            before = "\0"  # 금액 칸에 'N원 이하' 만 있는 행: 그 행의 과태료 (화물자동차 운수사업법 시행령 별표 5)
     return before, after
 
 def table_fines(table):
@@ -113,7 +128,7 @@ def table_fines(table):
     for m in MONEY.finditer(table):
         before, after = table_context(table, m.start(), m.end())
         if (THRESH_AFTER.match(after) or PAREN_THRESH.match(after) or THRESH_BEFORE.search(before[-20:])
-                or (TABLE_UPTO.match(after) and not RANGE_START.search(before))):
+                or (TABLE_UPTO.match(after) and not RANGE_START.search(before) and before != "\0")):
             continue
         out.append(won(m.group(1)))
     if re.search(r"단위\s*[:：]\s*만\s*원", table):
