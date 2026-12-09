@@ -151,10 +151,18 @@ def cond_atom(c):
 _FAULT_RX = re.compile(r"(?<![가-힣0-9])(당사자\s*쌍방|쌍방|채권자|채무자)의\s*(?:귀)?책임\s*(?:이\s*)?(있는|없는)\s*사유(?:로\s*인하여|로)?\s*")
 _FAULT_PARTY = {"당사자쌍방": ("채권자", "채무자"), "쌍방": ("채권자", "채무자"), "채권자": ("채권자",), "채무자": ("채무자",)}
 
+_FAULT_CONJ = {"또는", "및", "나", "이나", "혹은", "그리고", "와", "과"}
+_FAULT_PREV_OK = re.compile(r"(?:[가이은는을를에도]|에서|으로|로|에게|하여|하고|하거나|하면|되어|된|한|,)$")
+
 def cond_lits(c):
     """조건 → 리터럴 목록. 책임 사유 구절은 당사자별 리터럴로, 나머지는 cond_atom 하나로."""
     m = _FAULT_RX.search(c)
     if not m:
+        return [cond_atom(c)]
+    # 당사자 앞 어절이 접속어('채권자 또는 채무자의')이거나 조사로 끝나지 않는 수식 명사('연대 채무자의')면 펼치지 않는다.
+    # 앞 어절은 조사로 끝나야 한다('채무가 당사자쌍방의') (#42 리뷰)
+    prev = c[: m.start()].split()
+    if prev and (prev[-1] in _FAULT_CONJ or not _FAULT_PREV_OK.search(prev[-1])):
         return [cond_atom(c)]
     who, pol = "".join(m.group(1).split()), m.group(2)
     if pol == "있는" and len(_FAULT_PARTY[who]) > 1:

@@ -156,7 +156,8 @@ assert not ksemcheck.compatible_sig(ksemcheck.sig(_n538), ksemcheck.sig(_n537))
 assert len(ksemcheck.cond_lits("당사자쌍방의 책임있는 사유로 해제된 경우")) == 1
 assert len(ksemcheck.cond_lits("수급인의 책임있는 사유로 지연된 경우")) == 1
 # 합성어 당사자 이름 안의 '채무자'는 계약 당사자 채무자가 아니다 (#42 리뷰)
-for _s in ("연대채무자의 책임없는 사유로 이행할 수 없게 된 때", "제3채무자의 책임있는 사유로 지연된 경우", "보증채무자의 책임 없는 사유로"):
+for _s in ("연대채무자의 책임없는 사유로 이행할 수 없게 된 때", "제3채무자의 책임있는 사유로 지연된 경우", "보증채무자의 책임 없는 사유로",
+           "연대 채무자의 책임없는 사유로 이행할 수 없게 된 때", "채권자 또는 채무자의 책임없는 사유로 이행할 수 없게 된 때"):
     assert not any(c.startswith("책임:") for c, _ in ksemcheck.cond_lits(_s)), (_s, ksemcheck.cond_lits(_s))
 print("ok4")
 
