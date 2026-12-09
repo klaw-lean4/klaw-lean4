@@ -16,28 +16,49 @@ import difflib
      typing    : 법률 아래 위계가 위임 근거 인용 없이 의무·금지를 지우면 법률유보 타입 오류 후보 (M)
      definition: 같은 가족 안에서 같은 용어를 다르게 정의 (M)
 """
-import json, os, re, sys, hashlib, glob
+import json, os, pickle, re, sys, hashlib, glob
 from collections import Counter, defaultdict
 from fractions import Fraction
 from math import lcm
 from multiprocessing import Pool
 
+try:
+    import orjson as _orjson
+    _loads = _orjson.loads
+    def _dumps_line(obj):
+        return _orjson.dumps(obj).decode("utf-8") + "\n"
+    def _dumps_bytes_line(obj):
+        return _orjson.dumps(obj) + b"\n"
+except ImportError:
+    _orjson = None
+    _loads = json.loads
+    def _dumps_line(obj):
+        return json.dumps(obj, ensure_ascii=False) + "\n"
+    def _dumps_bytes_line(obj):
+        return (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import ksem
+import knp as _knp
+import analysis
 
 # 캐시 열쇠: 문장 파서(ksem.py) 전체 + 법령 단위 분석 결과의 형식 번호. 검사 단계(7)만 고치면 캐시는 그대로 쓴다.
 # sem_law / _worker 가 내놓는 레코드 모양을 바꾸면 SEM_FORMAT 을 올릴 것.
-SEM_FORMAT = b"sem-format-1"
+SEM_FORMAT = b"sem-format-2"
 VERSION = hashlib.sha256(open(os.path.join(HERE, "ksem.py"), "rb").read() + SEM_FORMAT).hexdigest()[:16]
+REC_VERSION = hashlib.sha256(
+    open(os.path.abspath(__file__), "rb").read() + open(os.path.join(HERE, "knp.py"), "rb").read()
+).hexdigest()[:16]
 NSHARD = 64
+_KIND_CODE_RX = re.compile(r"C\d{4}")
 
 LEVEL = {"헌법": 0, "법률": 1, "대통령령": 2, "총리령": 3, "부령": 3, "대법원규칙": 3, "국회규칙": 3, "헌법재판소규칙": 3,
          "중앙선거관리위원회규칙": 3, "감사원규칙": 3, "훈령": 4, "예규": 4, "고시": 4, "공고": 4, "지침": 4,
          "조례": 5, "규칙": 6}
 
 def level_of(kind, name):
-    if re.fullmatch(r"C\d{4}", kind or ""):
+    if _KIND_CODE_RX.fullmatch(kind or ""):
         return 5 if kind == "C0001" else 6  # 자치법규종류: C0001 조례, 그 밖(규칙·훈령·예규)은 조례 아래
     for k, v in LEVEL.items():
         if k and k in (kind or ""):
@@ -53,7 +74,7 @@ def level_of(kind, name):
 
 def family_key(name):
     """법령 가족: 법률과 그 시행령·시행규칙, 조례와 그 시행규칙은 같은 가족. 이름에 지자체가 들어 있어 관할도 갈린다."""
-    n = re.sub(r"\s+", "", name or "")
+    n = "".join((name or "").split())
     for suf in ("시행규칙", "시행령"):
         if n.endswith(suf):
             return n[: -len(suf)]
@@ -74,35 +95,57 @@ NEG_RX = re.compile(r"(?:이|가)?\s*(?:아닌|아니한|않은|없는|아니하
 
 # 문장 안의 예외: "직접 진료하지 아니하고는", "다음 각 호의 경우를 제외하고는". 이 원자가 참이면 규범이 적용되지 않는다.
 # ("…에도 불구하고"는 예외가 아니라 우선순위 표지이므로 여기에 넣지 않는다.)
-INLINE_EXC_RX = re.compile(r"(?:아니하고는|않고는|아니하고서는|제외하고는|제외하고|외에는|아니면)$")
+INLINE_EXC_RX = re.compile(r"(?:아니하고는|않고는|아니하고서는|제외하고는|제외하고|제외하며|외에는|외에도|외에|아니면)$")
+_EXC_TAIL_RX = re.compile(r"(?:(?:은|는|을|를)?\s*(?:제외하고는|제외하고|제외하며|제외한다|제외한)|(?:하지|되지)?\s*(?:아니하고는|않고는|아니하고서는|아니면)|(?:외에는|외에도|외에))$")
+
+def exc_atom(e, refs=()):
+    """예외·괄호 제외·단서를 조건과 같은 명제 원자 공간으로 정규화한다."""
+    s = unref(re.sub(r"\s+", " ", e or "").strip(), refs)
+    stem = _EXC_TAIL_RX.sub("", s).strip()
+    return cond_atom(stem)[0] or canon(s)
+
+_NORM_NP_BRACKET = str.maketrans("", "", "()[]")
+_NORM_NP_DET_RX = re.compile(r"^(?:그|이|해당|당해|각)\s+")
+_CANON_TAIL_RX = re.compile(r"(?:하지|되지|지|하는|되는|한|된|하|인|이|가|는|은|하면|되면|면)$")
+_COND_TAIL_RX = re.compile(r"\s*(?:경우|때)$")
+_LEMMA_TAIL_RX = re.compile(r"(?:하|되|시키|받)$")
 
 def norm_np(s):
     if not s:
         return ""
-    s = re.sub(r"[()\[\]]", "", s)
-    s = re.sub(r"^(?:그|이|해당|당해|각)\s+", "", s)
-    return re.sub(r"\s+", "", s)
+    s = s.translate(_NORM_NP_BRACKET)
+    s = _NORM_NP_DET_RX.sub("", s)
+    return "".join(s.split())
 
 def canon(x):
-    x = re.sub(r"\s+", "", x)
+    x = "".join(x.split())
     while True:
-        y = re.sub(r"(?:하지|되지|지|하는|되는|한|된|하|인|이|가|는|은|하면|되면|면)$", "", x)
+        y = _CANON_TAIL_RX.sub("", x)
         if y == x or not y:
             return x
         x = y
 
+def sort_conj(t):
+    """한 가지 접속어(및, 또는)로만 이어진 조건은 항목을 정렬한다: 'A 및 B' 와 'B 및 A' 는 같은 원자. 및·또는이 섞이면 묶음을 모르므로 그대로 둔다."""
+    for op, other in (("및", "또는"), ("또는", "및")):
+        if op in t and other not in t:
+            parts = [x for x in t.split(op) if x]
+            if len(parts) > 1:
+                return op + "(" + ",".join(sorted(parts)) + ")"
+    return t
+
 def cond_atom(c):
     """조건 → (원자, 부정 여부). 'X하지 아니한 경우' 와 'X하는 경우' 는 같은 원자의 부정/긍정."""
-    c = re.sub(r"\s+", " ", c).strip()
+    c = " ".join(c.split())
     m = NEG_RX.search(c)
     if m:
-        return canon(c[: m.start()]), True
-    c2 = re.sub(r"\s*(?:경우|때)$", "", c)
-    return canon(c2), False
+        return sort_conj(canon(c[: m.start()])), True
+    c2 = _COND_TAIL_RX.sub("", c)
+    return sort_conj(canon(c2)), False
 
 def lemma(v):
     """술어 어간 → 행위 표제어: '공개하' ·'공개' → '공개'."""
-    return re.sub(r"(?:하|되|시키|받)$", "", v or "")
+    return _LEMMA_TAIL_RX.sub("", v or "")
 
 # 수치: 값 + 단위 + 관계
 NUM = r"(\d+(?:,\d{3})*(?:\.\d+)?)"
@@ -114,20 +157,35 @@ UNIT = {"년": ("month", 12), "개월": ("month", 1), "월": ("month", 1), "주"
         "백만원": ("won", 10 ** 6), "만원": ("won", 10 ** 4), "천원": ("won", 1000), "원": ("won", 1),
         "명": ("person", 1), "퍼센트": ("ratio", None), "%": ("ratio", None)}
 
-def quantities(text):
-    """절 하나의 수치 조건 → {단위종류: (lo, hi)} (Fraction, hi None = 열림). 같은 단위의 여러 조건은 교집합."""
+def quantities_ex(text):
+    """절 하나의 수치 조건 → {단위종류: (lo, hi, lo_open, hi_open)} (Fraction, hi None = 열림)."""
     out = {}
-    def put(kind, lo, hi):
+    def put(kind, lo, hi, lo_o=False, hi_o=False):
         if kind in out:
-            plo, phi = out[kind]
-            lo = max(lo, plo)
-            hi = hi if phi is None else (phi if hi is None else min(hi, phi))
-        out[kind] = (lo, hi)
+            plo, phi, plo_o, phi_o = out[kind]
+            if lo > plo:
+                lo_o = lo_o
+            elif plo > lo:
+                lo, lo_o = plo, plo_o
+            else:
+                lo_o = lo_o or plo_o
+            if phi is None:
+                pass
+            elif hi is None:
+                hi, hi_o = phi, phi_o
+            elif hi < phi:
+                pass
+            elif phi < hi:
+                hi, hi_o = phi, phi_o
+            else:
+                hi_o = hi_o or phi_o
+        out[kind] = (lo, hi, lo_o, hi_o)
     text = RATIO_RX.sub(lambda m: m.group(0).replace("분의", "⁄"), text)  # '3분의 2' 의 '분'을 시간 단위로 읽지 않게
     text = mask_nonbounds(text)
-    # 복합 기간 "1년 6개월" = 18개월, 복합 금액 "1억 5천만원" = 1억5천만원 은 값 하나다
+    # 복합 기간 "1년 6개월" = 18개월, 복합 금액 "1억 5천만원" / "2만 5천원" 은 값 하나다
     text = re.sub(r"(\d+)\s*년\s*(\d+)\s*개월", lambda m: f"{int(m.group(1)) * 12 + int(m.group(2))}개월", text)
     text = re.sub(r"(\d+)\s*억\s*(\d+)\s*천만\s*원", lambda m: f"{int(m.group(1)) * 10 + int(m.group(2))}천만원", text)
+    text = re.sub(r"(\d+)\s*만\s*(\d+)\s*천\s*원", lambda m: f"{int(m.group(1)) * 10 + int(m.group(2))}천원", text)
     exact = Counter()
     for m in QTY_RX.finditer(text):
         if PERIOD_AFTER.match(text, m.end()) or PERIOD_BEFORE.search(text, 0, m.start()):
@@ -139,23 +197,29 @@ def quantities(text):
         rel = m.group(3)
         lo, hi = {None: (v, v), "이상": (v, None), "이하": (Fraction(0), v), "이내": (Fraction(0), v),
                   "까지": (Fraction(0), v), "전까지": (Fraction(0), v), "미만": (Fraction(0), v), "초과": (v, None)}[rel]
-        if rel in ("미만", "초과"):
-            if kind == "ratio" or v.denominator != 1:
-                continue  # 유리수 엄격 부등호는 정수 구간으로 정확히 못 옮긴다 → 판단 보류
+        lo_o, hi_o = (rel == "초과"), (rel == "미만")
+        if rel in ("미만", "초과") and kind == "person" and v.denominator == 1:
             lo, hi = (lo, hi - 1) if rel == "미만" else (lo + 1, hi)
+            lo_o, hi_o = False, False
         if rel is None:
             exact[kind] += 1
-        put(kind, lo, hi)
+        put(kind, lo, hi, lo_o, hi_o)
     for m in re.finditer(r"(\d+)\s*⁄\s*(\d+)\s*(이상|이하|미만|초과)?", text):
         den, num = int(m.group(1)), int(m.group(2))
         rel = m.group(3)
-        if den == 0 or rel in ("미만", "초과"):
+        if den == 0:
             continue
         v = Fraction(num, den)
-        put("ratio", *({None: (v, v), "이상": (v, None), "이하": (Fraction(0), v)}[rel]))
+        lo, hi = {None: (v, v), "이상": (v, None), "이하": (Fraction(0), v), "미만": (Fraction(0), v), "초과": (v, None)}[rel]
+        put("ratio", lo, hi, rel == "초과", rel == "미만")
     # 관계어 없는 값이 한 절에 둘 이상이면 범위가 아니라 목록("홍보 3명, 통계 1명 …")이다. 한 절 안에서
     # 구간이 비면 분석이 틀린 것이다. 둘 다 버린다(모르는 것은 비교하지 않는다).
-    return {k: v for k, v in out.items() if exact[k] < 2 and (v[1] is None or v[0] <= v[1])}
+    return {k: v for k, v in out.items()
+            if exact[k] < 2 and (v[1] is None or v[0] < v[1] or (v[0] == v[1] and not v[2] and not v[3]))}
+
+def quantities(text):
+    """닫힌 구간(lo, hi)만 돌려주는 호환 래퍼."""
+    return {k: (lo, hi) for k, (lo, hi, lo_o, hi_o) in quantities_ex(text).items() if not lo_o and not hi_o}
 
 # 날짜("2025년 1월 1일", "6월 30일"), 괄호 속 보충 설명은 범위 조건이 아니다
 DATE_RX = re.compile(r"\d{4}\s*년(?:\s*\d{1,2}\s*월)?(?:\s*\d{1,2}\s*일)?|\d{1,2}\s*월\s*\d{1,2}\s*일|"
@@ -189,6 +253,118 @@ BAD_SUBJ = re.compile(r"(?:해서|대해서|대하여|하려|끝나|있는|하�
 PUBLIC_SUBJ = re.compile(r"(?:장관|청장|처장|국장|과장|실장|기관의?장|기관|위원회|위원장|위원|의장|공무원|법관|판사|검사|장|대통령|국무총리|"
                          r"정부|국가|지방자치단체|시ㆍ도지사|시·도지사|시장|군수|구청장|도지사|교육감|감사원|법원|사무처|사무국|본부|센터|공단|공사)$")
 
+ANAPH_COND = re.compile(r"^(?:이|그)\s*(?:경우|때)$")
+PARA_COND = re.compile(r"^(?:(전)항|제(\d+)항)(?:의|에\s*따른)?\s*(?:경우|때)$")
+EACH_ITEM = re.compile(r"다음\s*각\s*호")
+MAX_FOLD = 25
+
+def resolve_anaphora(res):
+    """같은 조·항 안의 조응어를 앞 문장의 조건·주체로 푼다. 풀 수 없으면 그대로 둔다 (추측하지 않는다).
+    '이 경우' → 바로 앞 본문 문장의 첫 '…경우' 조건, '전항의 경우'·'제N항의 경우' → 그 항의 첫 '…경우' 조건, '그 임기' → 앞 문장의 주체의 임기."""
+    out = list(res)
+    para_cond = {}     # (조, 항) → 가장 최근 본문 문장의 첫 '…경우' 조건
+    last_subj = {}     # 조 → 가장 최근 문장의 주체
+    for k, r in enumerate(res):
+        if not r.get("ok") or r["unit"] not in ("article", "para") or not r.get("ir"):
+            continue
+        art, para, changed = r["art"], r["para"], False
+        new_irs = []
+        for ir in r["ir"]:
+            ir2, conds = dict(ir), []
+            for c in ir.get("conds", []):
+                c0, pm = c.strip(), None
+                pm = PARA_COND.match(c0)
+                ref = None
+                if ANAPH_COND.match(c0):
+                    ref = para_cond.get((art, para))
+                elif pm:
+                    ref = para_cond.get((art, para - 1 if pm.group(1) else int(pm.group(2))))
+                if ref:
+                    conds.append(ref); changed = True
+                else:
+                    conds.append(c)
+            ir2["conds"] = conds
+            sj = (ir.get("subj") or "").strip()
+            ms = ANAPH_RX.match(sj)
+            if ms and art in last_subj and re.match(r"임기", sj[ms.end():].strip()):
+                ir2["subj"] = f"{last_subj[art]}의 {sj[ms.end():].strip()}"; changed = True
+            new_irs.append(ir2)
+        if changed:
+            out[k] = {**r, "ir": new_irs, "anaph_res": True}
+        ir0 = r["ir"][0]
+        if r["role"] == "main":
+            keep = [c for c in ir0.get("conds", []) if re.search(r"(?:경우|때)$", c.strip()) and not ANAPH_COND.match(c.strip())]
+            if keep:
+                para_cond[(art, para)] = keep[0]
+            sj = (ir0.get("subj") or "").strip()
+            if sj and not ANAPH_RX.match(sj):
+                last_subj[art] = sj
+    return out
+
+def fold_items(res):
+    """'다음 각 호의 어느 하나에 해당하는 …' 머리말은 각 호를 하나씩 대입한 규범을 덧붙인다 (호마다 한 가지 갈래). 요약 규범은 그대로 둔다."""
+    items = defaultdict(list)
+    for r in res:
+        if r.get("ok") and r["unit"] == "item" and r.get("ir") and r["ir"][0].get("mod") == "ITEM":
+            items[(r["art"], r["para"])].append(r)
+    extra = []
+    for r in res:
+        if not r.get("ok") or r["unit"] not in ("article", "para") or not r.get("ir") or r["ir"][0].get("mod") not in DEONTIC:
+            continue
+        its = items.get((r["art"], r["para"]), [])
+        if not its or len(its) > MAX_FOLD:
+            continue
+        ir0 = r["ir"][0]
+        in_cond = [i for i, c in enumerate(ir0.get("conds", [])) if EACH_ITEM.search(c)]
+        in_obj = EACH_ITEM.search(ir0.get("obj") or "")
+        in_subj = EACH_ITEM.search(ir0.get("subj") or "")
+        if not (in_cond or in_obj or in_subj):
+            continue
+        for it in its:
+            x = it["ir"][0]
+            irefs = it.get("refs", [])
+            ir2 = dict(ir0)
+            if x.get("cond") and in_cond:
+                cv = unref(x["cond"], irefs)
+                ir2["conds"] = [cv if i in in_cond else c for i, c in enumerate(ir0["conds"])]
+            elif x.get("np") and (in_obj or in_subj):
+                nv = unref(x["np"], irefs)
+                if in_obj:
+                    ir2["obj"] = nv
+                if in_subj:
+                    ir2["subj"] = nv
+            else:
+                continue
+            extra.append({**r, "ir": [ir2], "orig_item": r.get("item", 0), "item": it["item"], "folded": True,
+                          "readings": max(r.get("readings", 1), it.get("readings", 1)),
+                          "readings_truncated": bool(r.get("readings_truncated") or it.get("readings_truncated")),
+                          "text": (r["text"] + " ⟨" + it["text"] + "⟩")[:300]})
+    return res + extra
+
+# 기한의 차이 제약: x_to - x_from <= w (일 단위). 사건은 어간(명사)으로만 식별한다.
+DL_BEFORE = re.compile(r"(?P<e1>[가-힣]{2,8}?)일\s*(?P<d>\d+)\s*일\s*전까지\s*(?P<e2>[가-힣]{2,8}?)(?:하여야|하여야\s*한다)")
+DL_WITHIN = re.compile(r"(?P<e2>[가-힣]{2,8}?)(?:한|된)\s*날부터\s*(?P<d>\d+)\s*일\s*이내에\s*(?:[가-힣]{1,8}\s*){0,3}?(?P<e1>[가-힣]{2,8}?)(?:하여야|하여야\s*한다)")
+DL_AFTER = re.compile(r"(?P<e1>[가-힣]{2,8}?)일부터\s*(?P<d>\d+)\s*일\s*이상\s*경과한\s*(?:후|날)[에는]*\s*(?:[가-힣]{1,8}\s*){0,3}?(?P<e2>[가-힣]{2,8}?)(?:하여야|할\s*수)")
+
+def deadlines(law, fam, res):
+    """조·항 본문에서 두 사건 사이의 일수 제약을 뽑는다: [{fam, law, art, para, e_from, e_to, w, text}]."""
+    out = []
+    for r in res:
+        if not r.get("ok") or r["unit"] not in ("article", "para") or r.get("folded"):
+            continue
+        t = r.get("text", "")
+        for rx, mk in ((DL_BEFORE, lambda m: (m["e1"], m["e2"], -int(m["d"]))),   # e1 일 d 일 전까지 e2: e2 - e1 <= -d
+                       (DL_WITHIN, lambda m: (m["e2"], m["e1"], int(m["d"]))),    # e2 한 날부터 d 일 이내 e1: e1 - e2 <= d
+                       (DL_AFTER, lambda m: (m["e2"], m["e1"], -int(m["d"])))):   # e1 일부터 d 일 이상 경과한 후 e2: e1 - e2 <= -d
+            for m in rx.finditer(t):
+                a, b, w = mk(m)
+                out.append({"fam": fam, "law": law["id"], "law_name": law["name"], "art": r["art"], "para": r["para"],
+                            "item": 0, "e_from": a, "e_to": b, "w": w, "text": t[:240]})
+    return out
+
+SCOPE_RX = re.compile(r"이\s*(법|영|규칙|조례|조|항|장|절)에서")
+LABEL_SUBJ = re.compile(r"^(제\d+조(?:의\d+)?제\d+호)에따른(?:자|것|사람)$")
+
 def law_records(law, res, ctx):
     """한 법령의 결과 → 검사 레코드 (규범·수치·정의·타입 후보). 작업자 프로세스 안에서 만든다."""
     fam, lv = ctx["fam"], ctx["level"]
@@ -198,7 +374,9 @@ def law_records(law, res, ctx):
         if r.get("ok") and r.get("role") == "proviso" and r.get("ir") and r["ir"][0].get("mod") == "EXEMPT":
             ir0 = r["ir"][0]
             atom_txt = " ".join(ir0.get("conds", []) + list(ir0.get("args", [])) + ([ir0["subj"]] if ir0.get("subj") else []))
-            exempt[(r["art"], r["para"], r["item"], r["sent"] - 1)].append(canon(atom_txt) or r["text"])
+            ex_v = exc_atom(atom_txt or r["text"], r.get("refs", []))
+            if ex_v:
+                exempt[(r["art"], r["para"], r["item"], r["sent"] - 1)].append(ex_v)
         for t in r.get("refs", []):
             if re.match(r"^(?:「|법\s*제|영\s*제|같은\s?법)", t.strip()):
                 art_basis[r["art"]] = True
@@ -212,6 +390,23 @@ def law_records(law, res, ctx):
             mb = BODY_RX.search(r.get("text", ""))
             if mb:
                 art_body[r["art"]] = mb.group(1)
+    res = fold_items(resolve_anaphora(res))
+    # 정의의 스코프: 정의 조항의 머리말이 "이 조에서"·"이 항에서" 면 그 조·항 안에서만 통한다.
+    art_scope = {}
+    for r in res:
+        if r["unit"] in ("article", "para") and r["art"] not in art_scope and re.search(r"용어|정의|뜻", r.get("text", "")):
+            ms = SCOPE_RX.search(r.get("text", ""))
+            if ms:
+                art_scope[r["art"]] = (ms.group(1), r["para"] if ms.group(1) == "항" else 0)
+    # "제2조제3호에 따른 자" 는 그 호가 정의한 용어와 같다 (union-find 로 라벨과 용어를 묶는다)
+    uf, lab2term = analysis.UnionFind(), {}
+    for r in res:
+        if r.get("ok") and r.get("item") and r.get("ir") and r["ir"][0].get("mod") == "DEF":
+            qt = re.match(r"^\s*(?:\d+\.\s*)?[\"“]([^\"”]{1,60})[\"”]", r["text"])
+            if qt:
+                lab = f"제{r['art'] // 1000}조" + (f"의{r['art'] % 1000}" if r["art"] % 1000 else "") + f"제{r['item'] // 1000}호"
+                term = re.sub(r"\s+", "", qt.group(1))
+                uf.union(lab, term); lab2term[lab] = term
     norms, qtys, defs, typing = [], [], [], []
     for k, r in enumerate(res):
         if not r.get("ok"):
@@ -225,23 +420,40 @@ def law_records(law, res, ctx):
                 # 용어 열쇠는 원문의 따옴표 속 그대로: "비수기(평일)" 과 "비수기(주말)" 은 다른 용어다
                 qt = re.match(r"^\s*(?:\d+\.\s*)?[\"“]([^\"”]{1,60})[\"”]", r["text"])
                 term = re.sub(r"\s+", "", qt.group(1)) if qt else ir.get("term", "").strip()
+                sc = art_scope.get(r["art"], ("법", 0))
+                skey = "" if sc[0] in ("법", "영", "규칙", "조례") else f"{law['id']}:{r['art']}:{sc[1]}"
                 if body and not multi:
-                    defs.append({"fam": fam, "term": term, "body": body, "law": law["id"],
+                    defs.append({"fam": fam, "term": term, "scope": sc[0], "scope_key": skey, "body": body, "law": law["id"],
                                  "law_name": law["name"], "art": r["art"], "para": r.get("para", 0), "item": r.get("item", 0),
                                  "text": r["text"][:240]})
                 continue
             if r["unit"] in ("item", "mok") or not ir.get("subj"):
                 continue
             subj = unref(norm_np(ir["subj"]), r.get("refs", []))
+            ml = LABEL_SUBJ.match(subj)
+            if ml and ml.group(1) in lab2term and uf.same(ml.group(1), lab2term[ml.group(1)]):
+                subj = lab2term[ml.group(1)]  # "제2조제3호에따른자" → 그 호가 정의한 용어
             if BAD_SUBJ.search(subj):
                 continue  # 주어 자리에 동사·부사어 조각이 온 분석('…에 대해서는', '…이 끝나'): 비교 대상에서 뺀다
             act = unref(f"{norm_np(ir.get('obj'))}|{lemma(ir.get('verb', ''))}", r.get("refs", []))
             if re.search(r"다음\s?각\s?(?:호|목)", (ir.get("obj") or "") + " " + " ".join(ir.get("args", []))):
                 act += f"@{r['art']}.{r['para']}"  # '다음 각 호의 행위'는 그 항에 딸린 목록을 가리킨다: 항마다 다른 행위
-            qual = sorted(canon(a) for a in ir.get("args", []) if a)  # 부사어(때·곳·방법·횟수): 행위를 좁히는 한정어
+            refs_r = r.get("refs", [])
+            qual = sorted(canon(unref(a, refs_r)) for a in ir.get("args", []) if a)  # 부사어(때·곳·방법·횟수): 행위를 좁히는 한정어
+            # 명사구 층: 주체의 범위가 갈리면("A 및 B의 대표자") 읽기마다 다른 주체 열쇠를 낸다. 모두 남기고 하나를 고르지 않는다.
+            variants, sheads, ntrunc = [subj], None, False
+            if _knp.available() and ir.get("subj"):
+                na = _knp.analyze(ir["subj"])
+                if na["ok"]:
+                    ntrunc = na["truncated"]
+                    sheads = sorted({"".join(unref(h, r.get("refs", [])) for h in hs) for hs in na["heads"]})
+                    keys = sorted({_knp.np_key(x) for x in na["readings"]})
+                    if len(keys) > 1:
+                        variants = [f"{subj}⟨{unref(k, r.get('refs', []))}⟩" for k in keys]
             base = {"law": law["id"], "law_name": law["name"], "level": lv, "fam": fam, "art": r["art"],
                     "para": r["para"], "item": r.get("item", 0), "sent": r["sent"], "role": r["role"], "subj": subj,
-                    "act": act, "obj_raw": re.sub(r"\s+", "", ir.get("obj") or "") + (act[act.index("@"):] if "@" in act else ""), "qual": qual, "text": r["text"][:300], "reading": ri, "readings": r.get("readings", 1), "idx": k}
+                    "act": act, "obj_raw": re.sub(r"\s+", "", ir.get("obj") or "") + (act[act.index("@"):] if "@" in act else ""), "qual": qual, "text": r["text"][:300], "reading": ri, "readings": max(r.get("readings", 1), len(variants)), "truncated": bool(r.get("readings_truncated")) or ntrunc, "anaph_res": bool(r.get("anaph_res")), "folded": bool(r.get("folded")),
+                    "idx": k, "subj_heads": sheads}
             if ri == 0:
                 defin = bool(DEFIN_QTY.search(r["text"])) and not NONDEF_QTY.search(r["text"]) and not ir.get("conds") \
                     and r["role"] == "main"
@@ -254,24 +466,31 @@ def law_records(law, res, ctx):
                                 for a in ir.get("args", []) if a})
                 if r["text"].count("(") != r["text"].count(")"):
                     qqual = None  # 괄호 안에서 잘린 문장 조각: 무엇의 값인지 모른다
-                for kind, (lo, hi) in (quantities(r["text"]).items() if qqual is not None else ()):
+                for kind, (lo, hi, lo_o, hi_o) in (quantities_ex(r["text"]).items() if qqual is not None else ()):
                     qtys.append({**base, "subj": qsubj, "mod": mod, "kind": kind, "defin": defin,
                                  "anaph": anaph, "qqual": qqual,
-                                 "conds": sorted(cond_atom(c)[0] for c in ir.get("conds", [])), "lo": [lo.numerator, lo.denominator],
-                                 "hi": None if hi is None else [hi.numerator, hi.denominator]})
+                                 "conds": sorted([list(cond_atom(unref(c, refs_r))) for c in ir.get("conds", [])]),
+                                 "lo": [lo.numerator, lo.denominator],
+                                 "hi": None if hi is None else [hi.numerator, hi.denominator],
+                                 "lo_open": lo_o, "hi_open": hi_o})
             if mod not in DEONTIC or act == "|":
                 continue
-            n = {**base, "mod": mod, "conds": [cond_atom(c) for c in ir.get("conds", [])],
-                 "overrides": ir.get("excs", []),
-                 "excs": (exempt.get((r["art"], r["para"], r["item"], r["sent"]), []) if r["role"] == "main" else [])
-                         + [canon(e) for e in ir.get("excs", []) if INLINE_EXC_RX.search(e.strip())],
-                 "refs": r.get("refs", [])}
-            norms.append(n)
+            ex_inline = [exc_atom(e, refs_r) for e in ir.get("excs", []) if INLINE_EXC_RX.search(e.strip())]
+            ex_paren = [exc_atom(e, refs_r) for e in r.get("paren_excl", [])]
+            ex_prov = exempt.get((r["art"], r["para"], r.get("orig_item", r.get("item", 0)), r["sent"]), []) if r["role"] == "main" else []
+            ex_all = list(dict.fromkeys(e for e in (ex_prov + ex_inline + ex_paren) if e))
+            over_all = [unref(e, refs_r) for e in ir.get("excs", []) if not INLINE_EXC_RX.search(e.strip())]
+            for sv in variants:
+                n = {**base, "subj": sv, "mod": mod, "conds": [cond_atom(unref(c, refs_r)) for c in ir.get("conds", [])],
+                     "overrides": over_all,
+                     "excs": ex_all,
+                     "refs": refs_r}
+                norms.append(n)
             if ri == 0 and lv >= 2 and mod in ("OBL", "PROH", "NOPOWER") and not art_basis[r["art"]] \
                     and not PUBLIC_SUBJ.search(subj) \
                     and not r.get("refs") and r["art"] not in ctx.get("skip_arts", ()):
-                typing.append({**base, "mod": mod})
-    return norms, qtys, defs, typing
+                typing.append({**base, "mod": mod, "rooted": bool(ctx.get("chain")), "chain": ctx.get("chain") or []})
+    return norms, qtys, defs, typing, deadlines(law, fam, res)
 
 # ---------------------------------------------------------------- 5. sem (작업자)
 def sem_law(law):
@@ -280,7 +499,7 @@ def sem_law(law):
         res.update({"law": law["id"], "art": a, "para": p, "item": i, "mok": m, "unit": unit})
         out.append(res)
     for art in law["articles"]:
-        if art.get("deleted"):
+        if art.get("deleted") or art.get("future"):
             continue
         a = art["code"]
         if ksem.clean(art["text"], article=True):
@@ -308,10 +527,60 @@ def sem_law(law):
 
 def new_stats():
     return {"unit": Counter(), "level": Counter(), "mod": Counter(), "rule": Counter(), "fail": Counter(),
-            "tail": Counter(), "at": Counter(), "tags": Counter(), "ambiguous": 0, "examples": defaultdict(list)}
+            "tail": Counter(), "at": Counter(), "tags": Counter(), "ambiguous": 0, "trunc": 0, "unused_defs": 0, "use_before_def": 0, "examples": defaultdict(list)}
+
+_DEF_QT_RX = re.compile(r"^\s*(?:\d+\.\s*)?[\"“]([^\"”]{1,60})[\"”]")
+_SKIP_TITLE_RX = re.compile(r"목적|정의|시행일|적용\s*범위")
+
+def def_flow(res):
+    """정의어 자료 흐름: 활성 변수(analysis.live_names)로 뒤에서 한 번도 쓰이지 않은 정의, 도달 정의(analysis.reaching_definitions)로
+    정의보다 앞에서 쓰인 정의어를 센다. 직선 체인 0→1→…→M-1 위에서 O(M) 단일 순회로 동치 값을 계산한다."""
+    terms = {}
+    for k, r in enumerate(res):
+        if r.get("ok") and r.get("ir") and r["ir"][0].get("mod") == "DEF":
+            qt = _DEF_QT_RX.match(r.get("text", ""))
+            if qt:
+                terms.setdefault(k, "".join(qt.group(1).split()))
+    if not terms:
+        return 0, 0
+    rx = re.compile("|".join(sorted((re.escape(t) for t in set(terms.values())), key=len, reverse=True)))
+    use = {}
+    for k, r in enumerate(res):
+        body = "".join((r.get("text", "")).split())
+        found = set(rx.findall(body))
+        if k in terms:
+            found.discard(terms[k])
+        if found:
+            use[k] = found
+    # 역방향 활성 변수 동치 순회: live_set == live_names(nodes, edges, use, define)[k]
+    unused = 0
+    live_set = set()
+    for k in range(len(res) - 1, -1, -1):
+        t = terms.get(k)
+        if t is not None:
+            if t not in live_set:
+                unused += 1
+            live_set.discard(t)
+        uk = use.get(k)
+        if uk:
+            live_set.update(uk)
+    # 순방향 도달 정의 동치 순회: defined_so_far 에 없으면 입구의 ('?', t) 가 살아 도달함
+    early = 0
+    defined_so_far = set()
+    for k in range(len(res)):
+        uk = use.get(k)
+        if uk:
+            for t in uk:
+                if t not in defined_so_far:
+                    early += 1
+        t = terms.get(k)
+        if t is not None:
+            defined_so_far.add(t)
+    return unused, early
 
 def _stats(law, res, lv):
     st = new_stats()
+    st["unused_defs"], st["use_before_def"] = def_flow(res)
     for r in res:
         key = "ok" if r["ok"] else "fail"
         st["unit"][(r["unit"], key)] += 1
@@ -319,6 +588,7 @@ def _stats(law, res, lv):
         if r["ok"]:
             st["mod"][(r.get("ir") or [{}])[0].get("mod", "?")] += 1
             st["rule"][r.get("rule", "?")] += 1
+            st["trunc"] += bool(r.get("readings_truncated"))
             if r.get("readings", 1) > 1:
                 st["ambiguous"] += 1
                 if len(st["examples"]["ambiguous"]) < 2:
@@ -342,69 +612,228 @@ def _worker(job):
     path = os.path.join(out, "sem", f"{law['id']}.jsonl")
     try:
         res, cached = None, False
+        volatile = any(x.get("future") for x in law["articles"])  # 기준일에 따라 결과가 달라지는 법령은 캐시를 읽고 쓰지 않는다
         try:  # 캐시: 원문 해시와 문법 버전이 같으면 이전 결과를 그대로 쓴다
-            with open(path, encoding="utf-8") as f:
-                meta = json.loads(f.readline())
+            if volatile:
+                raise FileNotFoundError
+            with open(path, "rb") as f:
+                meta = _loads(f.readline())
                 if meta.get("_meta") and meta.get("sha256") == law["sha256"] and meta.get("version") == VERSION:
-                    res = [json.loads(l) for l in f]
+                    res = [_loads(l) for l in f]
                     cached = True
         except (FileNotFoundError, ValueError):
             pass
         if res is None:
             res = sem_law(law)
-            with open(path + ".tmp", "w", encoding="utf-8") as f:
-                f.write(json.dumps({"_meta": True, "sha256": law["sha256"], "version": VERSION}) + "\n")
-                for r in res:
-                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
-            os.replace(path + ".tmp", path)
+            if not volatile:
+                with open(path + ".tmp", "wb") as f:
+                    f.write(_dumps_bytes_line({"_meta": True, "sha256": law["sha256"], "version": VERSION}))
+                    f.writelines(_dumps_bytes_line(r) for r in res)
+                os.replace(path + ".tmp", path)
         recs = law_records(law, res, ctx)
-        return law["id"], _stats(law, res, ctx["level"]), recs, cached, None
+        st = _stats(law, res, ctx["level"])
+        st["examples"] = dict(st["examples"])
+        return law["id"], st, recs, cached, None, _knp.pop_new_templates()
     except Exception as e:  # 한 법령의 실패가 전체를 멈추지 않게. 실패도 결과다.
-        return law["id"], None, ([], [], [], []), False, f"{type(e).__name__}: {e}"
+        return law["id"], None, ([], [], [], [], []), False, f"{type(e).__name__}: {e}", None
 
 def shard_of(key):
     return int(hashlib.md5(key.encode()).hexdigest()[:8], 16) % NSHARD
 
-def run_sem(laws, out, jobs=None):
+def law_ctx(l, chains=None):
+    skip = {a["code"] for a in l["articles"] if _SKIP_TITLE_RX.search(a.get("title", "") or "")}
+    return {"fam": family_key(l["name"]) + ("@" + l["org"] if l.get("org") else ""), "level": level_of(l["kind"], l["name"]), "skip_arts": skip,
+            "chain": (chains or {}).get(l["id"])}
+
+def propagate_junyong(laws, junyong, out, chains=None):
+    """준용 + '이 경우 "A"는 "B"로 본다': 피준용 조(항)의 규범을 호출 지점의 법령·조로 옮기며 A 를 B 로 바꿔 검사 샤드에 더한다.
+    치환쌍이 있는 준용만 옮긴다. 조 단위 준용 순환(강연결 요소)에 든 간선은 건너뛴다. 한 단계만 옮긴다(옮긴 규범을 다시 옮기지 않는다)."""
+    byid = {l["id"]: l for l in laws if not l.get("context")}
+    g = defaultdict(set)
+    for j in junyong:
+        if j.get("dst"):
+            g[(j["src"], j["src_art"])].add((j["dst"], j["dst_art"]))
+    comp = {}
+    for i, c in enumerate(analysis.sccs(g)):
+        for x in c:
+            comp[x] = i if len(c) > 1 or x in g.get(x, ()) else None
+    edges = {}
+    for j in junyong:
+        if j.get("subs") and j.get("dst") and j["src"] in byid and j["dst"] in byid:
+            a, b = (j["src"], j["src_art"]), (j["dst"], j["dst_art"])
+            if comp.get(a) is not None and comp.get(a) == comp.get(b):
+                continue
+            edges[(j["src"], j["src_art"], j["src_para"], j["dst"], j["dst_art"], j["dst_para"])] = j
+    files, n_moved, serial = {}, 0, 10_000_000
+    dst_cache = {}
+    def sub(x, subs):
+        if isinstance(x, list):
+            return [sub(i, subs) for i in x]
+        if isinstance(x, str):
+            pairs = sorted({a: b for a, b in subs if a}.items(), key=lambda kv: -len(kv[0]))
+            if not pairs:
+                return x
+            mp = dict(pairs)
+            pats = [re.escape(a) + (r"(?![서원관소청실표권금비율])" if re.search(r"[가-힣]$", a) else "") for a, _ in pairs]
+            rx = re.compile("|".join(pats))
+            return rx.sub(lambda m: mp[m.group(0)], x)
+        return x
+    for key, j in sorted(edges.items()):
+        dst_id = j["dst"]
+        if dst_id not in dst_cache:
+            path = os.path.join(out, "sem", f"{dst_id}.jsonl")
+            if not os.path.exists(path):
+                dst_cache[dst_id] = None
+            else:
+                with open(path, "rb") as f:
+                    f.readline()  # skip _meta
+                    dst_cache[dst_id] = [_loads(line) for line in f]
+        res = dst_cache[dst_id]
+        if res is None:
+            continue
+        subres = []
+        for r in res:
+            if r.get("ok") and r["art"] == j["dst_art"] and r["unit"] in ("article", "para") and (not j["dst_para"] or r["para"] == j["dst_para"]):
+                irs = [{**ir, **{k: sub(ir.get(k), j["subs"]) for k in ("subj", "obj", "verb", "conds", "args", "excs") if k in ir}} for ir in r.get("ir", [])]
+                subres.append({**r, "art": j["src_art"], "para": j["src_para"], "ir": irs, "text": sub(r.get("text", ""), j["subs"])})
+        if not subres:
+            continue
+        src = byid[j["src"]]
+        norms = law_records(src, subres, law_ctx(src, chains))[0]
+        for n in norms:
+            serial += 1
+            n["idx"] = serial
+            n["junyong_from"] = {"law": j["dst"], "art": j["dst_art"], "para": j["dst_para"], "subs": j["subs"]}
+            sk = ("norm", shard_of(f"{n['fam']}|{n['subj']}|{n['act']}"))
+            if sk not in files:
+                files[sk] = open(os.path.join(out, "shards", f"norm-{sk[1]:02d}.jsonl"), "ab")
+            files[sk].write(_dumps_bytes_line(n))
+            n_moved += 1
+    for f in files.values():
+        f.close()
+    return n_moved
+
+def _ctx_sig(ctx):
+    return (ctx["fam"], ctx["level"], tuple(sorted(ctx.get("skip_arts", ()))), tuple(ctx.get("chain") or ()))
+
+def run_sem(laws, out, jobs=None, chains=None):
     """모든 법령을 병렬로 분석하고, 통계는 합치고, 레코드는 샤드 파일로 흘려 보낸다."""
-    os.makedirs(os.path.join(out, "sem"), exist_ok=True)
+    sem_dir = os.path.join(out, "sem")
+    os.makedirs(sem_dir, exist_ok=True)
     sd = os.path.join(out, "shards")
     os.makedirs(sd, exist_ok=True)
     for f in glob.glob(os.path.join(sd, "*.jsonl")):
         os.remove(f)
+    knp_cache_path = os.path.join(sem_dir, "_knp_cache.pkl")
+    rec_cache_path = os.path.join(sem_dir, "_rec_cache.pkl")
+    np_avail = _knp.available()  # fork 전에 Kiwi 를 단 한 번 적재해 모든 작업자가 CoW 로 공유
+    if np_avail:
+        _knp.load_disk_cache(knp_cache_path)
+    rec_ver_key = (VERSION, REC_VERSION, np_avail)
+    rec_cache = {}
+    try:
+        with open(rec_cache_path, "rb") as rf:
+            rv, rdata = pickle.load(rf)
+        if rv == rec_ver_key and isinstance(rdata, dict):
+            rec_cache = rdata
+    except Exception:
+        rec_cache = {}
+
     files = {}
     def shard(kind, key):
         k = (kind, shard_of(key))
         if k not in files:
-            files[k] = open(os.path.join(sd, f"{kind}-{k[1]:02d}.jsonl"), "a", encoding="utf-8")
+            files[k] = open(os.path.join(sd, f"{kind}-{k[1]:02d}.jsonl"), "wb")
         return files[k]
+
     total = new_stats()
     errors, cached_n, typing_all = {}, 0, []
-    def ctx_of(l):
-        skip = {a["code"] for a in l["articles"] if re.search(r"목적|정의|시행일|적용\s*범위", a.get("title", "") or "")}
-        return {"fam": family_key(l["name"]) + ("@" + l["org"] if l.get("org") else ""), "level": level_of(l["kind"], l["name"]), "skip_arts": skip}
-    jobs_iter = ((l, out, ctx_of(l)) for l in laws)
-    with Pool(jobs or os.cpu_count()) as pool:
-        for lid, st, (norms, qtys, defs, typing), cached, err in pool.imap_unordered(_worker, jobs_iter, chunksize=2):
+
+    def absorb(st, recs, cached):
+        nonlocal cached_n, typing_all
+        norms, qtys, defs, typing, dls = recs
+        cached_n += cached
+        for k in ("unit", "level", "mod", "rule", "fail", "tail", "at", "tags"):
+            total[k].update(st[k])
+        total["ambiguous"] += st["ambiguous"]
+        total["trunc"] += st["trunc"]
+        total["unused_defs"] += st["unused_defs"]; total["use_before_def"] += st["use_before_def"]
+        for k, v in st["examples"].items():
+            if len(total["examples"][k]) < 40:
+                total["examples"][k] += v
+        for n in norms:
+            shard("norm", f"{n['fam']}|{n['subj']}|{n['act']}").write(_dumps_bytes_line(n))
+        for q in qtys:
+            shard("qty", f"{q['fam']}|{q['subj']}|{q['act']}|{q['kind']}").write(_dumps_bytes_line(q))
+        for d in defs:
+            shard("def", f"{d['fam']}|{d['term']}").write(_dumps_bytes_line(d))
+        for d in dls:
+            shard("dl", d["fam"]).write(_dumps_bytes_line(d))
+        typing_all += typing
+
+    todo = []
+    results_by_id = {}
+    new_rec_cache = dict(rec_cache)
+    rec_dirty = False
+    for l in laws:
+        ctx = law_ctx(l, chains)
+        volatile = any(x.get("future") for x in l["articles"])
+        lid = l["id"]
+        if not volatile and lid in rec_cache:
+            sha_saved, csig_saved, st_saved, recs_saved = rec_cache[lid]
+            if sha_saved == l["sha256"] and csig_saved == _ctx_sig(ctx) and os.path.exists(os.path.join(sem_dir, f"{lid}.jsonl")):
+                results_by_id[lid] = (st_saved, recs_saved, True)
+                continue
+        todo.append((l, out, ctx, volatile))
+
+    new_knp_all = {}
+    if len(todo) == 1:
+        for l, out_d, ctx, volatile in todo:
+            lid, st, recs, cached, err, new_knp = _worker((l, out_d, ctx))
+            if new_knp:
+                new_knp_all.update(new_knp)
             if err:
                 errors[lid] = err
                 continue
-            cached_n += cached
-            for k in ("unit", "level", "mod", "rule", "fail", "tail", "at", "tags"):
-                total[k].update(st[k])
-            total["ambiguous"] += st["ambiguous"]
-            for k, v in st["examples"].items():
-                if len(total["examples"][k]) < 40:
-                    total["examples"][k] += v
-            for n in norms:
-                shard("norm", f"{n['fam']}|{n['subj']}|{n['act']}").write(json.dumps(n, ensure_ascii=False) + "\n")
-            for q in qtys:
-                shard("qty", f"{q['fam']}|{q['subj']}|{q['act']}|{q['kind']}").write(json.dumps(q, ensure_ascii=False) + "\n")
-            for d in defs:
-                shard("def", f"{d['fam']}|{d['term']}").write(json.dumps(d, ensure_ascii=False) + "\n")
-            typing_all += typing
+            results_by_id[lid] = (st, recs, cached)
+            if not volatile:
+                new_rec_cache[lid] = (l["sha256"], _ctx_sig(ctx), st, recs)
+                rec_dirty = True
+    elif todo:
+        n_workers = min(jobs or (os.cpu_count() or 4), len(todo))
+        meta_by_id = {l["id"]: (l["sha256"], _ctx_sig(ctx), volatile) for l, _, ctx, volatile in todo}
+        jobs_iter = ((l, out_d, ctx) for l, out_d, ctx, _ in todo)
+        chunk = max(1, min(8, len(todo) // (n_workers * 2) or 1))
+        with Pool(n_workers) as pool:
+            for lid, st, recs, cached, err, new_knp in pool.imap_unordered(_worker, jobs_iter, chunksize=chunk):
+                if new_knp:
+                    new_knp_all.update(new_knp)
+                if err:
+                    errors[lid] = err
+                    continue
+                results_by_id[lid] = (st, recs, cached)
+                sha_l, csig_l, vol_l = meta_by_id[lid]
+                if not vol_l:
+                    new_rec_cache[lid] = (sha_l, csig_l, st, recs)
+                    rec_dirty = True
+
+    for l in laws:
+        item = results_by_id.get(l["id"])
+        if item is not None:
+            absorb(*item)
+
     for f in files.values():
         f.close()
+    if np_avail and new_knp_all:
+        _knp.save_disk_cache(knp_cache_path, new_knp_all)
+    if rec_dirty:
+        try:
+            tmp_rc = f"{rec_cache_path}.{os.getpid()}.tmp"
+            with open(tmp_rc, "wb") as rf:
+                pickle.dump((rec_ver_key, new_rec_cache), rf, protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(tmp_rc, rec_cache_path)
+        except Exception:
+            pass
     return total, errors, cached_n, typing_all
 
 # ---------------------------------------------------------------- 6. coverage
@@ -421,6 +850,8 @@ def coverage(total, errors):
     return {"grammar_version": VERSION, "units": tot, "parsed": ok, "coverage": round(ok / tot, 4) if tot else 0,
             "by_unit": dict(unit), "by_level": dict(level), "by_mod": dict(total["mod"].most_common()),
             "by_rule": dict(total["rule"].most_common()), "ambiguous": total["ambiguous"],
+            "readings_truncated": total["trunc"], "unused_definitions": total["unused_defs"],
+            "use_before_definition": total["use_before_def"], "np_layer": _knp.available(),
             "fail_reason": dict(total["fail"].most_common()),
             "next_grammar_work": {"unknown_predicate_tails": total["tail"].most_common(60),
                                   "grammar_stuck_words": total["at"].most_common(60),
@@ -431,12 +862,22 @@ def coverage(total, errors):
 REF_ART = re.compile(r"제(\d+)조(?:의(\d+))?")
 OTHER_LAW = re.compile(r"^(?:「|같은\s?법|같은\s?영|같은\s?규칙|법\s*제|영\s*제|규칙\s*제)")
 
-def ref_points_to(refs_texts, art_code):
-    """특칙 문구의 인용이 같은 법의 바로 그 조를 가리키는가. 다른 법을 부르는 인용은 제외하고, 조 번호는 정확히 비교."""
+def ref_points_to(refs_texts, art_code, dst_law_name="", same_law=True):
+    """특칙 문구의 인용이 상대 조문을 가리키는가."""
+    dst_norm = re.sub(r"\s+", "", dst_law_name or "")
     for t in refs_texts:
         t = t.strip()
-        if OTHER_LAW.match(t):
-            continue
+        m_other = OTHER_LAW.match(t)
+        if same_law:
+            if m_other:
+                continue
+        else:
+            if m_other:
+                lm = re.match(r"^「([^」]+)」", t)
+                if not lm or re.sub(r"\s+", "", lm.group(1)) != dst_norm:
+                    continue
+            elif not re.match(r"^(?:법|같은\s*법)\s*제", t):
+                continue
         for m in REF_ART.finditer(t):
             if int(m.group(1)) * 1000 + (int(m.group(2)) if m.group(2) else 0) == art_code:
                 return True
@@ -458,6 +899,8 @@ def resolved(a, b):
     for x, y in ((a, b), (b, a)):
         if x["overrides"] and x["law"] == y["law"] and ref_points_to(x["refs"], y["art"]):
             return f"'{x['overrides'][0]}' (특칙이 상대 조문을 가리킴)"
+        if x["overrides"] and x["law"] != y["law"] and x["level"] <= y["level"] and ref_points_to(x["refs"], y["art"], y["law_name"], same_law=False):
+            return f"'{x['overrides'][0]}' (특칙이 상대 법령 조문을 가리킴)"
         if x["law"] == y["law"] and x["art"] == y["art"] and x["overrides"]:
             return "같은 조 안의 '불구하고'·'제외하고' 특칙"
     # '이 법에 적합하면 …하여야/할 수 있다' 와 같은 법의 금지: '적합'은 그 금지 조건과 양립하지 않는다 (Lean fit_resolves)
@@ -482,9 +925,9 @@ def sig(n):
     return (n["mod"], tuple(tuple(c) for c in n["conds"]), tuple(n["excs"]))
 
 def compatible_sig(sa, sb):
-    """두 서명의 조건이 동시에 성립할 수 있는가 (원자 수준)."""
+    """두 서명의 조건·예외가 동시에 성립할 수 있는가 (원자 수준)."""
     pos = {c for c, ng in sa[1] + sb[1] if not ng}
-    neg = {c for c, ng in sa[1] + sb[1] if ng}
+    neg = {c for c, ng in sa[1] + sb[1] if ng} | set(sa[2]) | set(sb[2])
     return not (pos & neg)
 
 def brief(n):
@@ -502,9 +945,9 @@ def size_bucket(n):
 
 def check_norm_shard(path, stats):
     groups = defaultdict(list)
-    with open(path, encoding="utf-8") as f:
+    with open(path, "rb") as f:
         for line in f:
-            n = json.loads(line)
+            n = _loads(line)
             groups[(n["fam"], n["subj"], n["act"])].append(n)
     conflicts, resolved_pairs, certs = [], [], []
     for key, ns in groups.items():
@@ -544,20 +987,23 @@ def check_norm_shard(path, stats):
                             extra += 1
                             continue
                         emitted += 1
-                        uncond = not a["conds"] and not b["conds"] and not a["excs"] and not b["excs"]
+                        uncond = not a["conds"] and not b["conds"] and not a["excs"] and not b["excs"] and not a.get("overrides") and not b.get("overrides")
                         # B(모든 상황에서 충돌)는 두 규범이 같은 행위를 말할 때만: 목적어 문구가 같고, 금지의 한정어가
                         # 의무·허용 쪽에 모두 있어야 한다(Restrict.unavoidable: 의무를 지키는 모든 이행이 금지에 걸림).
                         same_act = bool(a.get("obj_raw")) and a.get("obj_raw") == b.get("obj_raw")
-                        uncond = uncond and same_act
+                        anaph = any(re.match(r"^(?:이|그)\s?경우", x["text"]) and not x.get("anaph_res") for x in (a, b))
+                        trunc = bool(a.get("truncated") or b.get("truncated"))
                         ambig = a["readings"] > 1 or b["readings"] > 1
+                        strict_b = uncond and same_act and not ambig and not trunc and not anaph
                         conflicts.append({
-                            "grade": "B" if uncond and not ambig else "C",
+                            "grade": "B" if strict_b else "C",
                             "kind": "의무-금지" if {"OBL", "PROH"} == {a["mod"], b["mod"]} else
                                     "허용-금지" if {"PERM", "PROH"} == {a["mod"], b["mod"]} else "권한 충돌",
                             "scope": "상위법 충돌" if a["level"] != b["level"] else "같은 위계",
                             "subj": a["subj"], "act": a["act"], "a": brief(a), "b": brief(b), "a_full": a, "b_full": b,
                             "reading_dependent": ambig, "same_act": same_act,
-                            "anaphoric": bool(re.match(r"^(?:이|그)\s?경우", a["text"]) or re.match(r"^(?:이|그)\s?경우", b["text"]))})
+                            "readings_truncated": trunc,
+                            "anaphoric": anaph})
                 stats["capped_pairs"] += extra
     return conflicts, resolved_pairs, certs
 
@@ -576,15 +1022,15 @@ def frac(x):
 
 def check_qty_shard(path):
     groups = defaultdict(list)
-    with open(path, encoding="utf-8") as f:
+    with open(path, "rb") as f:
         for line in f:
-            q = json.loads(line)
+            q = _loads(line)
             groups[(q["fam"], q["subj"], q["act"], q["kind"])].append(q)
     out = []
     for key, qs in groups.items():
         seen = {}
         for q in qs:  # 같은 구간은 하나로
-            seen.setdefault((tuple(q["lo"]), tuple(q["hi"]) if q["hi"] else None), q)
+            seen.setdefault((tuple(q["lo"]), tuple(q["hi"]) if q["hi"] else None, bool(q.get("lo_open")), bool(q.get("hi_open"))), q)
         reps = list(seen.values())
         for i in range(len(reps)):
             for j in range(i + 1, len(reps)):
@@ -608,10 +1054,25 @@ def check_qty_shard(path):
                     continue  # 한정어(기준 시점 "…받은 날부터", 비율의 모수 "…직위 총수의")가 다르면 다른 양이다
                 if a["act"].startswith("|") and not (a.get("defin") and b.get("defin")):
                     continue  # 목적어가 없는 행위("제출", "통지"): 무엇을 내는지 모르면 같은 행위인지 모른다
-                lo = max(frac(a["lo"]), frac(b["lo"]))
-                his = [h for h in (frac(a["hi"]), frac(b["hi"])) if h is not None]
-                hi = min(his) if his else None
-                if hi is not None and hi < lo:
+                alo, ahi, alo_o, ahi_o = frac(a["lo"]), frac(a["hi"]), bool(a.get("lo_open")), bool(a.get("hi_open"))
+                blo, bhi, blo_o, bhi_o = frac(b["lo"]), frac(b["hi"]), bool(b.get("lo_open")), bool(b.get("hi_open"))
+                if alo > blo:
+                    lo, lo_o = alo, alo_o
+                elif blo > alo:
+                    lo, lo_o = blo, blo_o
+                else:
+                    lo, lo_o = alo, alo_o or blo_o
+                if ahi is None:
+                    hi, hi_o = bhi, bhi_o
+                elif bhi is None:
+                    hi, hi_o = ahi, ahi_o
+                elif ahi < bhi:
+                    hi, hi_o = ahi, ahi_o
+                elif bhi < ahi:
+                    hi, hi_o = bhi, bhi_o
+                else:
+                    hi, hi_o = ahi, ahi_o or bhi_o
+                if hi is not None and (hi < lo or (hi == lo and (lo_o or hi_o))):
                     # B(모든 상황에서 모순): 두 문장이 모두 '값을 정하는 문장'이고, 조건·단서가 없고, 한 가지로만 읽히며,
                     # 같은 조 안에 있거나 주어가 특정 기관을 이름으로 가리킬 때. 나머지는 대상이 같은지 불확실 → C
                     strict = a.get("defin") and b.get("defin") and a["readings"] == 1 and b["readings"] == 1 and \
@@ -622,21 +1083,36 @@ def check_qty_shard(path):
                                 "unit": key[3], "subj": key[1], "act": key[2], "a": a, "b": b})
     return out
 
+_NORM_DEF_RX = re.compile(r"(?:을|를|의|및|또는|·|,|\.)")
+
 def norm_def_body(b):
-    return re.sub(r"(?:을|를|의|및|또는|·|,|\.)", "", b)
+    return _NORM_DEF_RX.sub("", b)
 
 def check_def_shard(path):
     groups = defaultdict(list)
-    with open(path, encoding="utf-8") as f:
+    with open(path, "rb") as f:
         for line in f:
-            d = json.loads(line)
-            groups[(d["fam"], d["term"])].append(d)
+            d = _loads(line)
+            groups[(d["fam"], d["term"], d.get("scope_key", ""))].append(d)
     out = []
     for key, ds in groups.items():
+        if len(ds) < 2:
+            continue
         bodies = defaultdict(list)
         for d in ds:  # 문구만 조금 다른 정의(유사도 0.9 이상)는 같은 정의로 묶는다
             nb = norm_def_body(d["body"])
-            hit = next((k for k in bodies if difflib.SequenceMatcher(None, k, nb).ratio() >= 0.9), None)
+            if nb in bodies:
+                bodies[nb].append(d)
+                continue
+            hit = None
+            lnb = len(nb)
+            for k in bodies:
+                if 2 * min(len(k), lnb) < 0.9 * (len(k) + lnb):
+                    continue
+                sm = difflib.SequenceMatcher(None, k, nb)
+                if sm.real_quick_ratio() >= 0.9 and sm.quick_ratio() >= 0.9 and sm.ratio() >= 0.9:
+                    hit = k
+                    break
             bodies[hit if hit is not None else nb].append(d)
         if len(bodies) > 1:
             vs = list(bodies.values())
@@ -645,18 +1121,100 @@ def check_def_shard(path):
                                      for v in vs[:6]]})
     return out
 
-def run_checks(out):
+def check_dl_shard(path):
+    """한 법령 가족의 기한 제약 그래프에서 음의 순환(Bellman–Ford)을 찾고, Farkas 인증서를 파이썬에서 다시 확인한다."""
+    groups = defaultdict(list)
+    with open(path, "rb") as f:
+        for line in f:
+            d = _loads(line)
+            groups[d["fam"]].append(d)
+    out = []
+    for fam, ds in groups.items():
+        ev = {}
+        edges, srcs = [], []
+        for d in ds:
+            u, v = ev.setdefault(d["e_from"], len(ev)), ev.setdefault(d["e_to"], len(ev))
+            if (u != v or d["w"] < 0) and (u, v, d["w"]) not in edges:
+                edges.append((u, v, d["w"])); srcs.append(d)
+        cyc = analysis.negative_cycle(len(ev), edges) if edges else None
+        if not cyc:
+            continue
+        lin = analysis.diff_to_lin(len(ev), edges)
+        lam = [1 if k in cyc else 0 for k in range(len(edges))]
+        if not analysis.farkas_ok(lin, lam):
+            continue
+        used = [k for k in range(len(edges)) if k in cyc]
+        out.append({"grade": "C", "kind": "기한 모순", "fam": fam, "lin": [[a, b] for a, b in (lin[k] for k in used)],
+                    "lam": [1] * len(used), "constraints": [{"law": srcs[k]["law_name"], "art": ksem_label(srcs[k]), "w": edges[k][2],
+                                                             "from": srcs[k]["e_from"], "to": srcs[k]["e_to"], "text": srcs[k]["text"]} for k in used]})
+    return out
+
+def delegation_chains(laws, refs):
+    """위임 사슬: 법률(루트)에서 시작해 '아래 법령이 위 법령을 인용한다'는 간선을 따라 닿는 법령마다, 지배자 트리(analysis.dominators)의
+    직접 지배자 사슬을 낸다. 사슬이 없으면(법률에서 닿지 않음) 그 법령은 위임 근거를 따라갈 수 없다."""
+    lv = {l["id"]: level_of(l.get("kind"), l.get("name")) for l in laws}
+    names = {l["id"]: l["name"] for l in laws}
+    g = defaultdict(set)
+    for lid, v in lv.items():
+        if v <= 1:
+            g["ROOT"].add(lid)
+    for r in refs:
+        a, b = r.get("src"), r.get("dst")
+        if b and a != b and lv.get(b, 9) < lv.get(a, 0):
+            g[b].add(a)
+    idom = analysis.dominators(g, "ROOT")
+    return {lid: [names.get(x, x) for x in reversed(analysis.dominated_by(idom, lid)) if x != "ROOT"] for lid in idom if lid != "ROOT"}
+
+def _check_shard_task(task):
+    kind, p = task
+    if kind == "norm":
+        st = {"group_size": Counter(), "sig_pairs": 0, "capped_pairs": 0}
+        c, r, ce = check_norm_shard(p, st)
+        return kind, (c, r, ce, st)
+    if kind == "qty":
+        return kind, check_qty_shard(p)
+    if kind == "def":
+        return kind, check_def_shard(p)
+    return kind, check_dl_shard(p)
+
+def run_checks(out, jobs=None):
     sd = os.path.join(out, "shards")
     stats = {"group_size": Counter(), "sig_pairs": 0, "capped_pairs": 0}
-    conflicts, res_pairs, certs, qconf, dconf = [], [], [], [], []
-    for p in sorted(glob.glob(os.path.join(sd, "norm-*.jsonl"))):
+    conflicts, res_pairs, certs, qconf, dconf, fconf = [], [], [], [], [], []
+    norm_ps = sorted(glob.glob(os.path.join(sd, "norm-*.jsonl")))
+    qty_ps = sorted(glob.glob(os.path.join(sd, "qty-*.jsonl")))
+    def_ps = sorted(glob.glob(os.path.join(sd, "def-*.jsonl")))
+    dl_ps = sorted(glob.glob(os.path.join(sd, "dl-*.jsonl")))
+    tasks = [("norm", p) for p in norm_ps] + [("qty", p) for p in qty_ps] + [("def", p) for p in def_ps] + [("dl", p) for p in dl_ps]
+    tot_bytes = sum(os.path.getsize(p) for _, p in tasks)
+    if tot_bytes > 512 * 1024 and len(tasks) >= 8:
+        n_workers = min(jobs or (os.cpu_count() or 4), len(tasks))
+        with Pool(n_workers) as pool:
+            results = pool.map(_check_shard_task, tasks, chunksize=4)
+        for kind, payload in results:
+            if kind == "norm":
+                c, r, ce, st = payload
+                conflicts += c; res_pairs += r; certs += ce
+                stats["group_size"].update(st["group_size"])
+                stats["sig_pairs"] += st["sig_pairs"]
+                stats["capped_pairs"] += st["capped_pairs"]
+            elif kind == "qty":
+                qconf += payload
+            elif kind == "def":
+                dconf += payload
+            else:
+                fconf += payload
+        return conflicts, res_pairs, certs, qconf, dconf, fconf, stats
+    for p in norm_ps:
         c, r, ce = check_norm_shard(p, stats)
         conflicts += c; res_pairs += r; certs += ce
-    for p in sorted(glob.glob(os.path.join(sd, "qty-*.jsonl"))):
+    for p in qty_ps:
         qconf += check_qty_shard(p)
-    for p in sorted(glob.glob(os.path.join(sd, "def-*.jsonl"))):
+    for p in def_ps:
         dconf += check_def_shard(p)
-    return conflicts, res_pairs, certs, qconf, dconf, stats
+    for p in dl_ps:
+        fconf += check_dl_shard(p)
+    return conflicts, res_pairs, certs, qconf, dconf, fconf, stats
 
 # ---------------------------------------------------------------- Lean
 def lean_doc(t):
@@ -667,7 +1225,7 @@ def kernel_files():
 
 M = {"OBL": ".obl", "PERM": ".perm", "PROH": ".proh", "NOPOWER": ".nopower"}
 
-def emit_checks(conflicts, certs, qconf, typing, out, write, res_pairs=()):
+def emit_checks(conflicts, certs, qconf, typing, out, write, res_pairs=(), fines=(), farkas=()):
     """규범 충돌(증인·전칭), 무모순 인증서, 수치 모순, 타입 오류 후보를 Lean 정리로. write = 바뀐 파일만 쓰는 함수."""
     lean = os.path.join(out, "lean", "KLawC")
     for name, text in kernel_files().items():
@@ -679,20 +1237,23 @@ def emit_checks(conflicts, certs, qconf, typing, out, write, res_pairs=()):
         return acts.setdefault(a, len(acts))
     def norm_lit(n, act):
         cs = ", ".join(f"({atom(x)}, {'true' if ng else 'false'})" for x, ng in n["conds"])
-        ex = ", ".join(str(atom('EXC:' + e)) for e in n["excs"])
+        ex = ", ".join(str(atom(e)) for e in n["excs"])
         return f"{{ mod := {M[n['mod']]}, act := {actn(act)}, conds := [{cs}], excs := [{ex}] }}"
     mods, chunk = [], 400
+    keep_checks = set()
+    checks_dir = os.path.join(lean, "Checks")
 
     def flush(prefix, items, render):
         for start in range(0, len(items), chunk):
             part = items[start: start + chunk]
             name = f"{prefix}{start // chunk:04d}"
-            L = ["import KLawC.Core\nimport KLawC.Theories", "\n/-! 생성됨: 손으로 고치지 말 것. -/",
+            keep_checks.add(f"{name}.lean")
+            L = ["import KLawC.Core\nimport KLawC.Theories\nset_option linter.all false", "\n/-! 생성됨: 손으로 고치지 말 것. -/",
                  f"namespace KLawC.Checks.{name}", "open KLawC.Deontic KLawC.Arith KLawC.Typing\n"]
             for k, it in enumerate(part, start):
                 L += render(k, it, name)
             L.append(f"end KLawC.Checks.{name}\n")
-            write(os.path.join(lean, "Checks", f"{name}.lean"), "\n".join(L))
+            write(os.path.join(checks_dir, f"{name}.lean"), "\n".join(L))
             mods.append(f"KLawC.Checks.{name}")
 
     def r_conflict(k, c, mod):
@@ -711,20 +1272,54 @@ def emit_checks(conflicts, certs, qconf, typing, out, write, res_pairs=()):
             c["lean"] = f"KLawC.Checks.{mod}.c{k}_witness"
         return L
 
+    def contra(a, b):
+        """a·b 의 조건·예외에서 모순되는 원자 쌍 (kind, x, s) 를 찾는다. 없으면 None."""
+        b_conds = {tuple(c) for c in b["conds"]}
+        b_excs = set(b["excs"])
+        a_conds = {tuple(c) for c in a["conds"]}
+        a_excs = set(a["excs"])
+        for x, s in a["conds"]:
+            if (x, not s) in b_conds:
+                return ("contra", x, s)
+            if not s and x in b_excs:
+                return ("cond_exc", x, False)
+            if (x, not s) in a_conds or (not s and x in a_excs):
+                return ("self", x, False)
+        for x, s in b["conds"]:
+            if not s and x in a_excs:
+                return ("exc_cond", x, False)
+            if (x, not s) in b_conds or (not s and x in b_excs):
+                return ("self", x, False)
+        return None
+
     certs_ok = []
     for a, b in certs:
-        A = sorted({atom(x) for n in (a, b) for x, _ in n["conds"]} | {atom('EXC:' + e) for n in (a, b) for e in n["excs"]})
-        if len(A) <= ATOM_CAP:
-            certs_ok.append((a, b, A))
+        A = sorted({atom(x) for n in (a, b) for x, _ in n["conds"]} | {atom(e) for n in (a, b) for e in n["excs"]})
+        pair = contra(a, b)
+        if pair is not None:  # 서로 반대인 리터럴 또는 조건-예외 모순: 원자 수와 무관하게 일반 정리로 닫는다
+            certs_ok.append((a, b, A, (pair[0], atom(pair[1]), pair[2])))
+        elif len(A) <= ATOM_CAP:
+            certs_ok.append((a, b, A, None))
 
     def r_cert(k, t, mod):
-        a, b, A = t
+        a, b, A, pair = t
         act = a["act"]
-        return [f"/-- 무모순: 「{lean_doc(a['law_name'])}」 {ksem_label(a)} 와 「{lean_doc(b['law_name'])}」 {ksem_label(b)} 는\n"
+        head = [f"/-- 무모순: 「{lean_doc(a['law_name'])}」 {ksem_label(a)} 와 「{lean_doc(b['law_name'])}」 {ksem_label(b)} 는\n"
                 f"  조건이 서로 배타라 어떤 상황에서도 함께 적용되지 않는다. -/",
-                f"def k{k}a : Norm := {norm_lit(a, act)}", f"def k{k}b : Norm := {norm_lit(b, act)}",
-                f"theorem k{k}_consistent : ∀ v, clash k{k}a k{k}b v = false :=\n"
-                f"  consistent_of_check _ _ {A} (by decide) (by decide) (by decide +kernel)\n"]
+                f"def k{k}a : Norm := {norm_lit(a, act)}", f"def k{k}b : Norm := {norm_lit(b, act)}"]
+        if pair is not None:
+            kind, x, s = pair
+            if kind == "contra":
+                thm = f"  clash_false_of_contra _ _ {x} {'true' if s else 'false'} (by decide) (by decide)\n"
+            elif kind == "cond_exc":
+                thm = f"  clash_false_of_cond_exc _ _ {x} (by decide) (by decide)\n"
+            elif kind == "exc_cond":
+                thm = f"  clash_false_of_exc_cond _ _ {x} (by decide) (by decide)\n"
+            else:
+                thm = f"  clash_false_of_self_contra _ _ {x} (by decide)\n"
+            return head + [f"theorem k{k}_consistent : ∀ v, clash k{k}a k{k}b v = false :=\n" + thm]
+        return head + [f"theorem k{k}_consistent : ∀ v, clash k{k}a k{k}b v = false :=\n"
+                       f"  consistent_of_check _ _ {A} (by decide) (by decide) (by decide +kernel)\n"]
 
     def scale(q, L_):
         lo = Fraction(*q["lo"]) * L_
@@ -736,13 +1331,14 @@ def emit_checks(conflicts, certs, qconf, typing, out, write, res_pairs=()):
         dens = [a["lo"][1], b["lo"][1]] + [x[1] for x in (a["hi"], b["hi"]) if x]
         L_ = lcm(*dens)
         (alo, ahi), (blo, bhi) = scale(a, L_), scale(b, L_)
-        fmt = lambda lo, hi: f"⟨{lo}, {'none' if hi is None else f'some {hi}'}⟩"
+        fmt = lambda lo, hi, lo_o, hi_o: f"⟨{lo}, {'none' if hi is None else f'some {hi}'}, {'true' if lo_o else 'false'}, {'true' if hi_o else 'false'}⟩"
         c["lean"] = f"KLawC.Checks.{mod}.q{k}_disjoint"
         return [f"/-- [{c['grade']}·수치 불일치·{c['unit']} (×{L_})] 주체 '{lean_doc(c['subj'])}'\n"
                 f"  A: 「{lean_doc(a['law_name'])}」 {ksem_label(a)}: {lean_doc(a['text'][:200])}\n"
                 f"  B: 「{lean_doc(b['law_name'])}」 {ksem_label(b)}: {lean_doc(b['text'][:200])} -/",
-                f"def q{k}a : Iv := {fmt(alo, ahi)}", f"def q{k}b : Iv := {fmt(blo, bhi)}",
-                f"theorem q{k}_disjoint : ∀ x, ¬ (q{k}a.mem x ∧ q{k}b.mem x) := disjoint_sound _ _ (by decide)\n"]
+                f"def q{k}a : Iv := {fmt(alo, ahi, a.get('lo_open'), a.get('hi_open'))}",
+                f"def q{k}b : Iv := {fmt(blo, bhi, b.get('lo_open'), b.get('hi_open'))}",
+                f"theorem q{k}_disjoint : ∀ p q : Nat, ¬ (q{k}a.memQ p q ∧ q{k}b.memQ p q) := disjointQ_sound _ _ (by decide)\n"]
 
     def r_typing(k, t, mod):
         lv = t["level"]
@@ -776,12 +1372,45 @@ def emit_checks(conflicts, certs, qconf, typing, out, write, res_pairs=()):
                 f"  KLawC.Restrict.coexist _ _ (by decide)\n"]
     restricts = [r for r in res_pairs if r.get("why") == RESTRICT_WHY]
 
+    def r_over(k, f, mod):
+        f["lean"] = f"KLawC.Checks.{mod}.p{k}_over"
+        return [f"/-- [C·과태료 상한 초과] 「{lean_doc(f['law_name'])}」 {ksem_label(f)}: {f['amount']}원, 상한 {f['cap']}원 ({f['src']})\n"
+                f"  {lean_doc(f['text'][:200])} -/",
+                f"def p{k} : Fine := ⟨{f['amount']}, {f['cap']}, {k}⟩",
+                f"theorem p{k}_over : p{k}.cap < p{k}.amount := Fine.over _ (by decide)\n"]
+    over = [f for f in fines if f["amount"] > f["cap"]]
+    within = [f for f in fines if f["amount"] <= f["cap"]]
+    for start in range(0, len(within), chunk):  # 상한 이내인 금액: 모두 상한 이내라는 한 진술
+        part = within[start: start + chunk]
+        name = f"W{start // chunk:04d}"
+        keep_checks.add(f"{name}.lean")
+        items = ", ".join(f"⟨{f['amount']}, {f['cap']}, {start + i}⟩" for i, f in enumerate(part))
+        write(os.path.join(checks_dir, f"{name}.lean"), "\n".join([
+            "import KLawC.Core\nimport KLawC.Theories\nset_option linter.all false", "\n/-! 생성됨: 손으로 고치지 말 것. -/", f"namespace KLawC.Checks.{name}\n",
+            f"def fs : List Fine := [{items}]", "theorem all_ok : fs.all Fine.ok = true := by decide +kernel",
+            "theorem within : ∀ f ∈ fs, f.amount ≤ f.cap := Fine.all_within fs all_ok\n", f"end KLawC.Checks.{name}\n"]))
+        mods.append(f"KLawC.Checks.{name}")
+    def r_farkas(k, f, mod):
+        f["lean"] = f"KLawC.Checks.{mod}.z{k}"
+        cons = [(a, b) for a, b in f["lin"]]
+        doc = "[C·기한 모순] 같은 법령 가족의 기한 제약이 함께 성립할 수 없다 (Farkas 인증서)\n" + "\n".join(
+            f"  「{lean_doc(c['law'])}」 {c['art']}: {lean_doc(c['text'][:120])}" for c in f["constraints"])
+        return [analysis.lean_farkas(f"z{k}", cons, f["lam"], doc)]
+    flush("Z", list(farkas), r_farkas)
+    flush("P", over, r_over)
     flush("C", conflicts, r_conflict)
     flush("F", fits, r_fit)
     flush("R", restricts, r_restrict)
     flush("K", certs_ok, r_cert)
     flush("Q", qconf, r_qty)
     flush("T", typing, r_typing)
+    if os.path.isdir(checks_dir):
+        for fn in os.listdir(checks_dir):
+            if fn.endswith(".lean") and fn not in keep_checks:
+                try:
+                    os.unlink(os.path.join(checks_dir, fn))
+                except OSError:
+                    pass
     json.dump({"atoms": {v: k for k, v in atoms.items()}, "acts": {v: k for k, v in acts.items()}},
               open(os.path.join(out, "check_symbols.json"), "w", encoding="utf-8"), ensure_ascii=False)
     return mods, len(certs_ok), len(certs) - len(certs_ok)

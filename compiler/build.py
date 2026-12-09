@@ -4,6 +4,27 @@
 수집 중인 스냅샷에도 돌릴 수 있다(.part 파일과 manifest에 없는 파일은 건너뜀).
 """
 import argparse, collections, json, os, sys, time
+from multiprocessing import Pool
+
+try:
+    import orjson as _orjson
+    _loads = _orjson.loads
+    def _dump_json_file(path, obj):
+        with open(path, "wb") as f:
+            f.write(_orjson.dumps(obj))
+    def _dump_jsonl_file(path, rows):
+        with open(path, "wb") as f:
+            f.writelines(_orjson.dumps(r) + b"\n" for r in rows)
+except ImportError:
+    _orjson = None
+    _loads = json.loads
+    def _dump_json_file(path, obj):
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False)
+    def _dump_jsonl_file(path, rows):
+        with open(path, "w", encoding="utf-8") as f:
+            for r in rows:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ingest import units_of
@@ -15,12 +36,28 @@ def load_manifest(d):
     p = os.path.join(d, "manifest.jsonl")
     out = []
     if os.path.exists(p):
-        for line in open(p, encoding="utf-8"):
-            try:
-                out.append(json.loads(line))
-            except Exception:
-                pass
+        with open(p, "rb") as fh:
+            for line in fh:
+                try:
+                    out.append(_loads(line))
+                except Exception:
+                    pass
     return out
+
+
+def _ingest_parse_worker(task):
+    path, serial = task
+    if not os.path.exists(path):
+        return serial, None, None, None, None
+    try:
+        law, us = units_of(path, serial)
+        irs = []
+        for u in us:
+            irs.append(parse_unit(u))
+            u.pop("raw", None)
+        return serial, law, us, irs, None
+    except Exception as e:
+        return serial, None, None, None, (path, str(e))
 
 
 def main():
@@ -30,6 +67,7 @@ def main():
     ap.add_argument("--target", default="law")
     ap.add_argument("--out", default=os.path.join(root, "build"))
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--jobs", type=int, default=0)
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     d = os.path.join(a.snapshot, a.target)
@@ -38,34 +76,38 @@ def main():
         man = man[:a.limit]
     t0 = time.time()
     laws, units, irs = {}, [], []
-    for m in man:
-        path = os.path.join(d, "body", m["serial"] + ".xml")
-        if not os.path.exists(path):
-            continue
-        try:
-            law, us = units_of(path, m["serial"])
-        except Exception as e:
-            print("XML 오류", path, e, file=sys.stderr)
-            continue
-        laws[law["법령ID"] or m["serial"]] = law
-        units += us
-    for u in units:
-        irs.append(parse_unit(u))
+    tasks = [(os.path.join(d, "body", m["serial"] + ".xml"), m["serial"]) for m in man]
+    if len(tasks) >= 16 and (a.jobs == 0 or a.jobs > 1):
+        n_workers = min(a.jobs or (os.cpu_count() or 4), len(tasks))
+        with Pool(n_workers) as pool:
+            for serial, law, us, law_irs, err in pool.imap(_ingest_parse_worker, tasks, chunksize=16):
+                if err is not None:
+                    print("XML 오류", err[0], err[1], file=sys.stderr)
+                    continue
+                if law is None:
+                    continue
+                laws[law["법령ID"] or serial] = law
+                units += us
+                irs += law_irs
+    else:
+        for t in tasks:
+            serial, law, us, law_irs, err = _ingest_parse_worker(t)
+            if err is not None:
+                print("XML 오류", err[0], err[1], file=sys.stderr)
+                continue
+            if law is None:
+                continue
+            laws[law["법령ID"] or serial] = law
+            units += us
+            irs += law_irs
     t1 = time.time()
     st = resolve.Linker(laws, units, irs)
     diags = st.run()
     t2 = time.time()
-    with open(os.path.join(a.out, "laws.json"), "w", encoding="utf-8") as f:
-        json.dump(laws, f, ensure_ascii=False)
-    with open(os.path.join(a.out, "units.jsonl"), "w", encoding="utf-8") as f:
-        for u in units:
-            f.write(json.dumps({k: v for k, v in u.items() if k != "raw"}, ensure_ascii=False) + "\n")
-    with open(os.path.join(a.out, "ir.jsonl"), "w", encoding="utf-8") as f:
-        for r in irs:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
-    with open(os.path.join(a.out, "diagnostics.jsonl"), "w", encoding="utf-8") as f:
-        for x in diags:
-            f.write(json.dumps(x, ensure_ascii=False) + "\n")
+    _dump_json_file(os.path.join(a.out, "laws.json"), laws)
+    _dump_jsonl_file(os.path.join(a.out, "units.jsonl"), units)
+    _dump_jsonl_file(os.path.join(a.out, "ir.jsonl"), irs)
+    _dump_jsonl_file(os.path.join(a.out, "diagnostics.jsonl"), diags)
     md = report.coverage(laws, units, irs, diags, st, timing=(t1 - t0, t2 - t1))
     open(os.path.join(a.out, "coverage.md"), "w", encoding="utf-8").write(md)
     print(md)

@@ -1,37 +1,156 @@
 import KLawC.Core.Deontic
 namespace KLawC.Arith
 
-/-- 자연수 구간 [lo, hi] (hi 가 none 이면 위로 열림). 기간·금액·인원·비율(공통 분모로 맞춘 분자)을 담는다. -/
+/-- 자연수 구간 [lo, hi] (hi 가 none 이면 위로 열림). loOpen / hiOpen 이 true 면 열린 끝점(<). -/
 structure Iv where
   lo : Nat
   hi : Option Nat
+  loOpen : Bool := false
+  hiOpen : Bool := false
   deriving Repr, DecidableEq
 
-def Iv.mem (i : Iv) (x : Nat) : Prop := i.lo ≤ x ∧ ∀ h, i.hi = some h → x ≤ h
+def Iv.mem (i : Iv) (x : Nat) : Prop :=
+  (if i.loOpen then i.lo < x else i.lo ≤ x) ∧
+  ∀ h, i.hi = some h → (if i.hiOpen then x < h else x ≤ h)
+
+/-- 유리수 p/q (q > 0) 가 구간에 드는가. 엄격 부등호(<, >)를 정수 이산화 없이 다룬다. -/
+def Iv.memQ (i : Iv) (p q : Nat) : Prop :=
+  0 < q ∧
+  (if i.loOpen then i.lo * q < p else i.lo * q ≤ p) ∧
+  ∀ h, i.hi = some h → (if i.hiOpen then p < h * q else p ≤ h * q)
 
 def Iv.meet (a b : Iv) : Iv :=
-  ⟨max a.lo b.lo, match a.hi, b.hi with
-    | some x, some y => some (min x y)
-    | some x, none => some x
-    | none, y => y⟩
+  let (lo, loOpen) :=
+    if a.lo < b.lo then (b.lo, b.loOpen)
+    else if b.lo < a.lo then (a.lo, a.loOpen)
+    else (a.lo, a.loOpen || b.loOpen)
+  let (hi, hiOpen) := match a.hi, b.hi with
+    | some x, some y =>
+      if x < y then (some x, a.hiOpen)
+      else if y < x then (some y, b.hiOpen)
+      else (some x, a.hiOpen || b.hiOpen)
+    | some x, none => (some x, a.hiOpen)
+    | none, some y => (some y, b.hiOpen)
+    | none, none => (none, false)
+  ⟨lo, hi, loOpen, hiOpen⟩
 
 def Iv.isEmpty (i : Iv) : Bool := match i.hi with
-  | some h => decide (h < i.lo)
+  | some h => decide (h < i.lo) || (decide (h == i.lo) && (i.loOpen || i.hiOpen))
   | none => false
 
-/-- 두 수치 조건의 교집합이 비면, 두 조문을 함께 만족하는 값은 없다 (수치 모순). -/
-theorem disjoint_sound (a b : Iv) (h : (a.meet b).isEmpty = true) : ∀ x, ¬ (a.mem x ∧ b.mem x) := by
-  intro x ⟨⟨la, ha⟩, ⟨lb, hb⟩⟩
-  revert h ha hb
-  cases ea : a.hi <;> cases eb : b.hi <;> simp [Iv.meet, Iv.isEmpty, ea, eb] <;> omega
-
-/-- 교집합에 든 값 하나 = 두 조문을 함께 만족하는 증인. -/
+/-- 교집합에 든 자연수 하나 = 두 조문을 함께 만족하는 증인. -/
 theorem meet_mem (a b : Iv) (x : Nat) (ha : a.mem x) (hb : b.mem x) : (a.meet b).mem x := by
+  rcases a with ⟨alo, ahi, aloO, ahiO⟩
+  rcases b with ⟨blo, bhi, bloO, bhiO⟩
   obtain ⟨la, ha⟩ := ha; obtain ⟨lb, hb⟩ := hb
-  constructor
-  · simp [Iv.meet]; omega
+  refine ⟨?_, ?_⟩
+  · simp only [Iv.meet]
+    by_cases h1 : alo < blo
+    · simp only [h1, ↓reduceIte]; exact lb
+    · by_cases h2 : blo < alo
+      · simp only [h1, ↓reduceIte, h2]; exact la
+      · have heq : alo = blo := by omega
+        simp only [h1, ↓reduceIte, h2]
+        cases aloO <;> cases bloO <;> simp_all <;> omega
   · intro h e
-    cases ea : a.hi <;> cases eb : b.hi <;> simp_all [Iv.meet] <;> omega
+    simp only [Iv.meet] at e ⊢
+    cases ahi with
+    | none =>
+      cases bhi with
+      | none => simp_all
+      | some y =>
+        simp only at e ⊢; injection e with hy; subst hy
+        exact hb y rfl
+    | some x0 =>
+      cases bhi with
+      | none =>
+        simp only at e ⊢; injection e with hx; subst hx
+        exact ha x0 rfl
+      | some y0 =>
+        simp only at e ⊢
+        by_cases h1 : x0 < y0
+        · simp only [h1, ↓reduceIte] at e ⊢; injection e with hx; subst hx; exact ha x0 rfl
+        · by_cases h2 : y0 < x0
+          · simp only [h1, ↓reduceIte, h2] at e ⊢; injection e with hy; subst hy; exact hb y0 rfl
+          · have heq : x0 = y0 := by omega
+            simp only [h1, ↓reduceIte, h2] at e ⊢
+            injection e with hx; subst hx
+            have ha' := ha x0 rfl; have hb' := hb y0 rfl
+            cases ahiO <;> cases bhiO <;> simp_all <;> omega
+
+/-- 교집합에 든 유리수 p/q (q > 0) 하나 = 두 조문을 함께 만족하는 증인. -/
+theorem meet_memQ (a b : Iv) (p q : Nat) (ha : a.memQ p q) (hb : b.memQ p q) : (a.meet b).memQ p q := by
+  rcases a with ⟨alo, ahi, aloO, ahiO⟩
+  rcases b with ⟨blo, bhi, bloO, bhiO⟩
+  obtain ⟨hq, la, ha⟩ := ha; obtain ⟨_, lb, hb⟩ := hb
+  refine ⟨hq, ?_, ?_⟩
+  · simp only [Iv.meet]
+    by_cases h1 : alo < blo
+    · simp only [h1, ↓reduceIte]; exact lb
+    · by_cases h2 : blo < alo
+      · simp only [h1, ↓reduceIte, h2]; exact la
+      · have heq : alo = blo := by omega
+        simp only [h1, ↓reduceIte, h2]
+        cases aloO <;> cases bloO <;> simp_all <;> omega
+  · intro h e
+    simp only [Iv.meet] at e ⊢
+    cases ahi with
+    | none =>
+      cases bhi with
+      | none => simp_all
+      | some y =>
+        simp only at e ⊢; injection e with hy; subst hy
+        exact hb y rfl
+    | some x0 =>
+      cases bhi with
+      | none =>
+        simp only at e ⊢; injection e with hx; subst hx
+        exact ha x0 rfl
+      | some y0 =>
+        simp only at e ⊢
+        by_cases h1 : x0 < y0
+        · simp only [h1, ↓reduceIte] at e ⊢; injection e with hx; subst hx; exact ha x0 rfl
+        · by_cases h2 : y0 < x0
+          · simp only [h1, ↓reduceIte, h2] at e ⊢; injection e with hy; subst hy; exact hb y0 rfl
+          · have heq : x0 = y0 := by omega
+            simp only [h1, ↓reduceIte, h2] at e ⊢
+            injection e with hx; subst hx
+            have ha' := ha x0 rfl; have hb' := hb y0 rfl
+            cases ahiO <;> cases bhiO <;> simp_all <;> omega
+
+theorem isEmpty_not_mem (i : Iv) (h : i.isEmpty = true) : ∀ x, ¬ i.mem x := by
+  rcases i with ⟨lo, hi, loO, hiO⟩
+  intro x ⟨hl, hh⟩
+  cases hi with
+  | none => simp [Iv.isEmpty] at h
+  | some u =>
+    have hhi := hh u rfl
+    simp only [Iv.isEmpty, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+    cases loO <;> cases hiO <;> simp_all <;> omega
+
+theorem isEmpty_not_memQ (i : Iv) (h : i.isEmpty = true) : ∀ p q, ¬ i.memQ p q := by
+  rcases i with ⟨lo, hi, loO, hiO⟩
+  intro p q ⟨hq, hl, hh⟩
+  cases hi with
+  | none => simp [Iv.isEmpty] at h
+  | some u =>
+    have hhi := hh u rfl
+    simp only [Iv.isEmpty, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+    have hlt : ∀ a b : Nat, a < b → a * q + q ≤ b * q := by
+      intro a b hab; simpa [Nat.succ_mul] using Nat.mul_le_mul_right q hab
+    rcases h with hlt' | ⟨rfl, ho⟩
+    · have hmul : u * q + q ≤ lo * q := hlt u lo hlt'
+      cases loO <;> cases hiO <;> simp at hl hhi <;> omega
+    · cases loO <;> cases hiO <;> simp at hl hhi ho <;> omega
+
+/-- 교집합이 비면, 두 조문을 함께 만족하는 자연수는 없다 (수치 모순). -/
+theorem disjoint_sound (a b : Iv) (h : (a.meet b).isEmpty = true) : ∀ x, ¬ (a.mem x ∧ b.mem x) :=
+  fun x ⟨ha, hb⟩ => isEmpty_not_mem (a.meet b) h x (meet_mem a b x ha hb)
+
+/-- 교집합이 비면, 두 조문을 함께 만족하는 유리수 p/q (q > 0) 도 없다 (유리수 수치 모순). -/
+theorem disjointQ_sound (a b : Iv) (h : (a.meet b).isEmpty = true) :
+    ∀ p q : Nat, ¬ (a.memQ p q ∧ b.memQ p q) :=
+  fun p q ⟨ha, hb⟩ => isEmpty_not_memQ (a.meet b) h p q (meet_memQ a b p q ha hb)
 
 end KLawC.Arith
 

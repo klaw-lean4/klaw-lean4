@@ -7,7 +7,15 @@ elab "#audit_axioms" : command => do
   let allowed : List Name := [``propext, ``Classical.choice, ``Quot.sound]
   let mut n : Nat := 0
   let mut bad : Array (Name × Array Name) := #[]
-  let names := env.constants.fold (fun acc nm _ => if (`KLawC).isPrefixOf nm && !nm.isInternal then acc.push nm else acc) (#[] : Array Name)
+  let inKLawC (nm : Name) : Bool :=
+    match env.getModuleIdxFor? nm with
+    | none => true
+    | some idx =>
+      match env.header.moduleNames[idx.toNat]? with
+      | some m => (`KLawC).isPrefixOf m
+      | none => (`KLawC).isPrefixOf nm
+  let names := env.constants.fold (fun acc nm _ =>
+    if (inKLawC nm || (`KLawC).isPrefixOf nm) && (!nm.isInternal || isPrivateName nm) then acc.push nm else acc) (#[] : Array Name)
   for name in names do
     do
       n := n + 1

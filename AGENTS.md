@@ -16,15 +16,19 @@
 | `ksem/ksem.py` | 문장 문법: 렉서, 격자 태거, CFG + Earley, SPPF, 읽기(reading) 열거 |
 | `ksem/ksemcheck.py` | 규범 IR 검사(충돌, 수치, 정의, 법률유보), 해소 규칙, 검사용 Lean 생성 |
 | `ksem/analysis.py` | 분석 기법 모음(문법 린트, SCC, 지배자, 도달 정의, Datalog, Farkas 인증서 등) |
-| `ksem/granularity.py` | 검증 세분도 측정 |
+| `ksem/granularity.py` | 검증 세분도와 규범 레코드 충실도 측정 |
+| `ksem/kamend.py` | 개정문을 이전 본문에 적용해 통합본과 대조 |
+| `ksem/fidelity.py` | 규범 레코드가 원문 절과 맞는지 검사(양상·부정·주체·수치) |
 | `ksem/kfine.py` | 과태료 금액과 상한 추출 |
 | `compiler/` | 맥 판 앞단과 링커. `ksem`과 N-버전 교차검증 |
 | `lean/KLawC/Core/` | Lean 커널 어휘: `Level`, `Refs`, `Deontic`, `Arith`, `Farkas`, `Fine`, `Readings`, `OpenTexture` |
-| `lean/KLawC/Theories/` | 한 번 증명해 두고 생성 코드가 적용만 하는 일반 정리(`Fit`, `Consistency`) |
+| `lean/KLawC/Theories/` | 한 번 증명해 두고 생성 코드가 적용만 하는 일반 정리(`Fit`, `Restrict`, `Consistency`, `DutyClash`, `GraphCheck`) |
 | `lean/KLawC/Audit.lean` | 공리 감사(`#audit_axioms`) |
 | `pilot/` | 헌법·국회법 정족수 시범판 |
-| `tests/` | 회귀 테스트, 기법별 시험, 손으로 쓴 견본 XML |
+| `tests/` | 회귀 테스트, 기법별 시험, 손으로 쓴 견본 XML. `test_benchmark.py`는 `samples/sample_ext/`로 결함 종류별 재현율·정밀도를 확인 |
 | `scripts/check.sh` | 전체 검사 |
+| `scripts/render_review.py` | 검토 카드와 스냅샷 간 발견 차이 보고서 |
+| `docs/ROADMAP.md` | 로드맵과 진행 상태 |
 
 `lean/KLawC`가 커널의 유일한 원본입니다. 생성기(`klawc.kernel_tree`)가 이 파일들을 생성 프로젝트에 그대로 복사합니다.
 
@@ -86,6 +90,7 @@ scripts/check.sh    # 모두 한 번에. 마지막 줄이 CHECK OK 여야 함
 ```bash
 python3 -I tests/test_regressions.py          # 회귀 테스트 (ok, ok2, ok3)
 python3 -I tests/test_analysis.py             # 분석 기법 시험
+python3 -I tests/test_benchmark.py            # 합성 견본으로 결함 종류별 재현율·정밀도, 증분 실행의 동치
 (cd compiler && python3 tests.py)             # 맥 컴파일러 단위 테스트
 (cd lean && lake build)                       # Lean 커널·예시와 공리 감사 (Lean 4.35)
 python3 ksem/klawc.py all --raw tests/samples/sample --out /tmp/kx && (cd /tmp/kx/lean && lake build)  # 끝에서 끝까지

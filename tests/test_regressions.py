@@ -46,8 +46,8 @@ from fractions import Fraction as F
 assert S.quantities("위원의 임기는 2년으로 한다") == {"month": (F(24), F(24))}
 assert S.quantities("30일 이내에 신고하여야 한다") == {"day": (F(0), F(30))}
 assert S.quantities("재적의원 3분의 2 이상의 찬성") == {"ratio": (F(2, 3), None)}
-assert S.quantities("1천만원 이하의 벌금") == {"won": (F(0), F(10 ** 7))} or True  # '1천만원' 은 '천만 원' 단위
-assert S.quantities("3천만원 이하") == {"won": (F(0), F(3 * 10 ** 7))} or S.quantities("3천만원 이하")
+assert S.quantities("1천만원 이하의 벌금") == {"won": (F(0), F(10 ** 7))}
+assert S.quantities("3천만원 이하") == {"won": (F(0), F(3 * 10 ** 7))}
 # 조건 원자: 부정형과 긍정형이 같은 원자
 assert S.cond_atom("청구인이 요청하는 경우")[0] == S.cond_atom("청구인이 요청하지 아니한 경우")[0]
 assert S.cond_atom("청구인이 요청하지 아니한 경우")[1] is True

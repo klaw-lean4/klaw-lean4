@@ -13,39 +13,52 @@ API 원문 XML(법령 본문)을 조·항·호·목 단위의 정규화된 소�
   deleted   삭제된 조문 여부
 """
 import re
-import xml.etree.ElementTree as ET
+try:
+    from lxml import etree as ET
+except ImportError:
+    import xml.etree.ElementTree as ET
 
 CIRCLED = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳㉑㉒㉓㉔㉕㉖㉗㉘㉙㉚㉛㉜㉝㉞㉟㊱㊲㊳㊴㊵㊶㊷㊸㊹㊺㊻㊼㊽㊾㊿"
+_CIRCLED_MAP = {c: i + 1 for i, c in enumerate(CIRCLED)}
 
 # <개정 2011.6.1>, [본조신설 2016.6.8], [전문개정 ...], [종전 제5조는 ...] 등 편집 표지
 ANNOT = re.compile(r"<(?:개정|신설|삭제|본조신설|전문개정|타법개정|제목개정)[^<>]*>|\[[^\[\]]*(?:개정|신설|삭제|이동|종전|시행일|유효기간)[^\[\]]*\]")
 WS = re.compile(r"\s+")
+_HEAD_JO_RX = re.compile(r"^제\s?\d+\s?조(?:의\d+)*\s?(?:\([^)]*(?:\([^)]*\)[^)]*)*\))?\s*")
+_HEAD_HANG_RX = re.compile(r"^[" + CIRCLED + r"]\s*")
+_HEAD_HO_RX = re.compile(r"^\d+(?:의\d+)*\.\s*")
+_HEAD_MOK_RX = re.compile(r"^[가-힣](?:의\d+)*\)?\.?\s*")
+_LEAD_DIGITS_RX = re.compile(r"\d+")
+_DEL_RX = re.compile(r"^삭제\b")
 
 
 def clean(text):
-    t = ANNOT.sub("", text or "")
-    t = WS.sub(" ", t).strip()
-    return t
+    if not text:
+        return ""
+    t = ANNOT.sub("", text)
+    return " ".join(t.split())
 
 
 def strip_head(level, t):
     """항·호·목·조의 머리 번호를 떼어 낸다."""
     if level == "조":
-        return re.sub(r"^제\s?\d+\s?조(?:의\d+)*\s?(?:\([^)]*(?:\([^)]*\)[^)]*)*\))?\s*", "", t)
+        return _HEAD_JO_RX.sub("", t)
     if level == "항":
-        return re.sub(r"^[" + CIRCLED + r"]\s*", "", t)
+        return _HEAD_HANG_RX.sub("", t)
     if level == "호":
-        return re.sub(r"^\d+(?:의\d+)*\.\s*", "", t)
+        return _HEAD_HO_RX.sub("", t)
     if level == "목":
-        return re.sub(r"^[가-힣](?:의\d+)*\)?\.?\s*", "", t)
+        return _HEAD_MOK_RX.sub("", t)
     return t
 
 
 def circled_to_int(s):
     s = (s or "").strip()
-    if s and s[0] in CIRCLED:
-        return CIRCLED.index(s[0]) + 1
-    m = re.match(r"\d+", s)
+    if s:
+        v = _CIRCLED_MAP.get(s[0])
+        if v is not None:
+            return v
+    m = _LEAD_DIGITS_RX.match(s)
     return int(m.group()) if m else None
 
 
@@ -103,19 +116,20 @@ def units_of(path, serial):
                "시행일자": (j.findtext("조문시행일자") or "").strip()}
         raw = j.findtext("조문내용") or ""
         body = strip_head("조", clean(raw))
-        deleted = bool(re.match(r"^삭제\b", body))
+        deleted = bool(_DEL_RX.match(body))
         base = f"{lid}:{jkey}"
         out.append({"id": base, "law": lid, "level": "조", "text": body, "raw": raw,
                     "article": art, "deleted": deleted})
         hangs = j.findall("항")
         for hi, h in enumerate(hangs, 1):
-            hn = circled_to_int(h.findtext("항번호")) if h.findtext("항번호") else None
+            hn_txt = h.findtext("항번호")
+            hn = circled_to_int(hn_txt) if hn_txt else None
             hid = f"{base}:{hn}" if hn else base  # 번호 없는 항 = 조 본문에 바로 달린 호
             if hn:
                 hraw = h.findtext("항내용") or ""
                 htxt = strip_head("항", clean(hraw))
                 out.append({"id": hid, "law": lid, "level": "항", "text": htxt, "raw": hraw,
-                            "article": art, "deleted": bool(re.match(r"^삭제\b", htxt))})
+                            "article": art, "deleted": bool(_DEL_RX.match(htxt))})
             for ho in h.findall("호"):
                 hon = num_label(ho.findtext("호번호"))
                 hbr = (ho.findtext("호가지번호") or "").strip()
@@ -125,7 +139,7 @@ def units_of(path, serial):
                 horaw = ho.findtext("호내용") or ""
                 hotxt = strip_head("호", clean(horaw))
                 out.append({"id": hoid, "law": lid, "level": "호", "text": hotxt, "raw": horaw,
-                            "article": art, "deleted": bool(re.match(r"^삭제\b", hotxt))})
+                            "article": art, "deleted": bool(_DEL_RX.match(hotxt))})
                 for m in ho.findall("목"):
                     mn = num_label(m.findtext("목번호"))
                     mbr = (m.findtext("목가지번호") or "").strip()
@@ -135,7 +149,7 @@ def units_of(path, serial):
                     # 목내용 안에 여러 줄(세목)이 들어가는 경우가 있어 줄 단위 정리
                     mtxt = strip_head("목", clean(mraw))
                     out.append({"id": f"{hoid}:{mn}", "law": lid, "level": "목", "text": mtxt, "raw": mraw,
-                                "article": art, "deleted": bool(re.match(r"^삭제\b", mtxt))})
+                                "article": art, "deleted": bool(_DEL_RX.match(mtxt))})
     # id 유일성 보장: 한 항에 호 목록이 둘 이상이거나 번호가 반복되면 '~2', '~3' 접미사
     seen = {}
     for u in out:

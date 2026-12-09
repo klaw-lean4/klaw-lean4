@@ -14,8 +14,9 @@
                 IR 이 서로 다른 파스만 '해석(reading)'으로 센다. 의미가 같은 파스는 하나로 합친다.
   실패는 버리지 않고 이유와 함께 '형식화 실패' 버킷으로 간다.
 """
-import re
+import importlib.machinery, importlib.util, os, re, subprocess, sysconfig
 from collections import defaultdict, Counter
+from functools import lru_cache
 
 # ================================================================ 1. clean
 AMEND = re.compile(r"[<〈＜]\s*(?:개정|신설|삭제|전문개정|본조신설|제목개정|종전)[^>〉＞]*[>〉＞]")
@@ -25,10 +26,13 @@ HEAD_BARE = re.compile(r"^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s+")  # 조문내�
 PARA_NO = re.compile(r"^\s*[①-⑳㉑-㉟㊱-㊿]\s*")
 ITEM_NO = re.compile(r"^\s*\d+(?:의\d+)?\.\s*")
 MOK_NO = re.compile(r"^\s*[가-하]\.\s*")
+_CLEAN_TRANS = str.maketrans({"ㆍ": "·", "“": '"', "”": '"', "‘": "'", "’": "'"})
 
 def clean(s, article=False):
     """article=True: 조문내용(맨 앞이 항상 조 머리말). 그 밖의 단위는 맨 앞 '제N조'가 인용일 수 있어 제목 있는 머리말만 뗀다."""
-    s = AMEND.sub("", s or "")
+    if not s:
+        return ""
+    s = AMEND.sub("", s)
     s = BRACKET.sub("", s)
     s = HEAD.sub("", s, count=1)
     if article:
@@ -36,8 +40,8 @@ def clean(s, article=False):
     s = PARA_NO.sub("", s, count=1)
     s = ITEM_NO.sub("", s, count=1)
     s = MOK_NO.sub("", s, count=1)
-    s = s.replace("ㆍ", "·").replace("“", "\"").replace("”", "\"").replace("‘", "'").replace("’", "'")
-    return re.sub(r"\s+", " ", s).strip()
+    s = s.translate(_CLEAN_TRANS)
+    return " ".join(s.split())
 
 # ================================================================ 2. split
 SENT_END = re.compile(r"(?<=[다음함임됨])\.\s+(?=\S)")
@@ -91,32 +95,39 @@ ALIAS_RX = re.compile(r"\(\s*이하\s*(?:이\s*(?:조|항|장|절)에서\s*)?\"?
 PAREN_RX = re.compile(r"\(([^()]*)\)")
 EXCL_RX = re.compile(r"(?:은|는|을|를)?\s*제외(?:한다|하며|한)\s*$")
 INCL_RX = re.compile(r"(?:을|를)?\s*포함(?:한다|하며|한)\s*$")
+_REF_JOSA_RX = re.compile(r"⟧\s+(?=[에의을를은는이가와과로으도만부까])")
 
 def lex_refs(s):
     """인용·괄호를 토큰으로. 반환: (치환된 문장, refs, aliases, paren_excl, paren_incl, paren_other)"""
-    aliases = [m.group(1).strip() for m in ALIAS_RX.finditer(s)]
-    s = ALIAS_RX.sub("", s)
+    if "이하" in s and "(" in s:
+        aliases = [m.group(1).strip() for m in ALIAS_RX.finditer(s)]
+        if aliases:
+            s = ALIAS_RX.sub("", s)
+    else:
+        aliases = []
     excl, incl, other = [], [], []
-    def par(m):
-        body = m.group(1).strip()
-        if EXCL_RX.search(body):
-            excl.append(EXCL_RX.sub("", body).strip()); return ""
-        if INCL_RX.search(body):
-            incl.append(INCL_RX.sub("", body).strip()); return ""
-        other.append(body); return ""
-    for _ in range(3):  # 중첩 괄호를 안쪽부터
-        s2 = PAREN_RX.sub(par, s)
-        if s2 == s:
-            break
-        s = s2
+    if "(" in s:
+        def par(m):
+            body = m.group(1).strip()
+            if EXCL_RX.search(body):
+                excl.append(EXCL_RX.sub("", body).strip()); return ""
+            if INCL_RX.search(body):
+                incl.append(INCL_RX.sub("", body).strip()); return ""
+            other.append(body); return ""
+        for _ in range(3):  # 중첩 괄호를 안쪽부터
+            s2 = PAREN_RX.sub(par, s)
+            if s2 == s:
+                break
+            s = s2
     refs = []
     def rep(m):
         refs.append(m.group(0).strip())
         return f" ⟦R{len(refs)-1}⟧"
     # 인용 뒤에 붙은 조사는 살린다: "제3조에" → "⟦R0⟧에"
-    s = CITE_RX.sub(lambda m: rep(m), s)
-    s = re.sub(r"⟧\s+(?=[에의을를은는이가와과로으도만부까])", "⟧", s)
-    s = re.sub(r"\s+", " ", s).strip()
+    s = CITE_RX.sub(rep, s)
+    if refs:
+        s = _REF_JOSA_RX.sub("⟧", s)
+    s = " ".join(s.split())
     return s, refs, aliases, excl, incl, other
 
 # ================================================================ 4. lex-pred : 문형 규칙표
@@ -156,25 +167,25 @@ PRED_RULES = [
     ("decl",       V + r"(?:한다|된다|진다|있다|없다|이다|본다|둔다|따른다|갖는다|가진다|받는다|잃는다|든다|된다|른다|친다|낸다|다)$", "DECL", "서술(구성·효과)"),
 ]
 PRED_RX = [(n, re.compile(r"\s*" + rx), mod, desc) for n, rx, mod, desc in PRED_RULES]
+_PRED_JOSA_RESTORE_RX = re.compile(r"\s*(을|를|으로|로|에)(?=\s)")
 
 def lex_pred(clause):
     """문장 끝 술어를 잘라낸다. 반환 (규칙명, 양상, 앞부분, 동사 어간, 위임 형식) 또는 None"""
     c = clause.rstrip(" .")
+    if not c or c[-1] != "다":
+        return None
     for name, rx, mod, _ in PRED_RX:
         m = rx.search(c)
         if not m:
             continue
         pre = c[: m.start()]
-        mm = re.match(r"\s*(을|를|으로|로|에)(?=\s)", c[m.start():])
+        mm = _PRED_JOSA_RESTORE_RX.match(c, m.start())
         if mm and pre and not pre.endswith(" "):
             pre += mm.group(1)  # 술어 규칙이 먹은 조사를 앞 어절에 되돌린다: "1명을 둔다" → 목적어 "1명"
         v = (m.groupdict().get("v") or "").strip()
         deleg = m.groupdict().get("deleg")
-        if v:  # 동사 어간이 든 어절은 앞부분에서 술어 쪽으로 옮김: "신고하" ← "신고하여야"
-            verb = v
-        else:
-            verb = ""
-        if name.startswith("def") and name == "def":
+        verb = v if v else ""
+        if name == "def":
             pre = c[: m.end()]  # 정의 문장은 통째로 IR 에 (정의어, 정의) 로 분해
         return name, mod, pre.strip(), verb, deleg
     return None
@@ -190,7 +201,8 @@ CONDW_RX = re.compile(r"^(?:\S*?)(?:경우|때)(?:에는|에도|에만|에|는|�
 CONDV_RX = re.compile(r"(?:하면|되면|으면|이면|있으면|없으면|거든|하려면|려면|하려는\s*때)$")
 CONVW = {"따라", "의하여", "관하여", "대하여", "위하여", "통하여", "거쳐", "갈음하여", "포함하여", "따라서", "없이",
          "이내에", "협의하여", "받아", "얻어", "의거하여", "기초하여", "근거하여", "이외에", "외에", "내에", "후에", "전에",
-         "전까지", "이후에", "동안", "동안에", "사이에", "범위에서", "범위에서는", "한하여", "한정하여", "비추어", "불과하고"}
+         "전까지", "이후에", "동안", "동안에", "사이에", "범위에서", "범위에서는", "한하여", "한정하여", "비추어", "불과하고",
+         "대해서는", "대하여는", "관하여는", "관해서는", "의하여는", "따라서는", "있어서는", "있어서"}
 ADVW = {"즉시", "미리", "지체", "함께", "별도로", "따로", "직접", "다시", "각각", "모두", "같이", "매년", "매월", "매일",
         "지체없이", "지체 없이", "반드시", "우선", "우선적으로", "최대한", "성실히", "공정하게", "신속히", "신속하게", "또한",
         "다만", "다시", "이미", "계속", "계속하여", "특히", "항상", "수시로", "정기적으로", "적극", "적극적으로", "서로", "상호"}
@@ -210,54 +222,64 @@ PARTICLES = (("에서는", "DAT"), ("에게는", "DAT"), ("으로는", "INS"), (
 AMBIG_SUF = {"이", "가", "과", "와", "도", "만", "로", "의"}
 NOUN_NA = {"하나", "어느하나"}  # '나'로 끝나는 명사는 드물다: 목록에 있는 것만 명사로도 본다
 # CONJN = 와/과/하고 (그리고), CONJNO = 나/이나/이든 (또는): 연결 조사가 '및'인지 '또는'인지가 의미를 가른다  # 명사 끝 글자이기도 한 조사
+_ADNW_EXACT = frozenset(("한", "할", "된", "될", "인", "하는", "되는", "받은", "있는", "없는"))
+_CONDW_STRIP_RX = re.compile(r"(?:에는|에도|에만|에|는|에서도)$")
+_TAG_CONDV_RX = re.compile(r"(?:하면|되면|있으면|없으면|으면|이면|거든|려면|아니하면|않으면)$")
+_TAG_CONVW_RX = re.compile(r"(?:하여|되어|하여서|하고서|하며|하면서|되며|도록|하게|되게|함으로써|하거나|되거나|이거나|하지\s*아니하고)$")
+_TAG_ADNW_RX = re.compile(r"(?:하는|되는|있는|없는|받는|않는|아니하는|하던|되던|된|될|할|하였던|아니한|않은)$")
+_TAG_HAN_RX = re.compile(r"(?:한|인|던)$")
+_TAG_CONV_SHORT_RX = re.compile(r"(?:여|어|아|게|고|며)$")
 
-def tags(w):
-    """어절 하나의 가능한 (품사, 어간) 집합. 하나로 못 정하면 여러 개 = 격자. 문법이 고른다."""
+def _compute_tags(w):
     if w in CONJW:
-        return {("CONJW", w)}
+        return (("CONJW", w),)
     if w in NOUN_NA:
-        return {("N", w)}
+        return (("N", w),)
     if w in CONVW:
-        return {("CONVW", w)}
+        return (("CONVW", w),)
     if w in ADVW:
-        return {("ADVW", w)}
-    if w in ("한", "할", "된", "될", "인", "하는", "되는", "받은", "있는", "없는"):
-        return {("ADNW", w)}
+        return (("ADVW", w),)
+    if w in _ADNW_EXACT:
+        return (("ADNW", w),)
     if w in DETW:
-        return {("DET", w)}
+        return (("DET", w),)
     if w in ADNW:
-        return {("ADNW", w)}
+        return (("ADNW", w),)
     if EXCW_RX.search(w):
-        return {("EXCW", w)}
+        return (("EXCW", w),)
     if CONDW_RX.match(w):
-        return {("CONDW", re.sub(r"(?:에는|에도|에만|에|는|에서도)$", "", w))}
-    if re.search(r"(?:하면|되면|있으면|없으면|으면|이면|거든|려면|아니하면|않으면)$", w):
-        return {("CONDV", w)}
-    if re.search(r"(?:하여|되어|하여서|하고서|하며|하면서|되며|도록|하게|되게|함으로써|하거나|되거나|이거나|하지\s*아니하고)$", w):
-        return {("CONVW", w)}
-    if re.search(r"(?:하는|되는|있는|없는|받는|않는|아니하는|하던|되던|된|될|할|하였던|아니한|않은)$", w):
-        return {("ADNW", w)}
+        return (("CONDW", _CONDW_STRIP_RX.sub("", w)),)
+    if _TAG_CONDV_RX.search(w):
+        return (("CONDV", w),)
+    if _TAG_CONVW_RX.search(w):
+        return (("CONVW", w),)
+    if _TAG_ADNW_RX.search(w):
+        return (("ADNW", w),)
     out = set()
     for suf, tag in PARTICLES:
         if len(w) > len(suf) and w.endswith(suf):
             stem = w[: -len(suf)]
             if suf in ("은", "는") and stem[-1] in VERB_END and not stem.endswith("⟧"):
-                return {("ADNW", w)}  # 받은, 인정하는 …
+                return (("ADNW", w),)  # 받은, 인정하는 …
             out.add((tag, stem))
             if suf in AMBIG_SUF:
                 out.add(("N", w))
             break
     else:
         last = w[-1]
-        if re.search(r"(?:한|인|던)$", w) and len(w) >= 2:
+        if len(w) >= 2 and _TAG_HAN_RX.search(w):
             out |= {("ADNW", w), ("N", w)}     # 제한·권한(명사) / 정한(관형형)
-        elif batchim(last) == 8 and len(w) >= 2:
+        elif len(w) >= 2 and batchim(last) == 8:
             out |= {("ADNW", w), ("N", w)}     # 받을(관형형) / 법률(명사)
-        elif re.search(r"(?:여|어|아|게|고|며)$", w) and len(w) >= 2:
+        elif len(w) >= 2 and _TAG_CONV_SHORT_RX.search(w):
             out |= {("CONVW", w), ("N", w)}
         else:
             out.add(("N", w))
-    return out
+    return tuple(sorted(out))
+
+def tags(w):
+    """어절 하나의 가능한 (품사, 어간) 집합. 하나로 못 정하면 여러 개 = 격자. 문법이 고른다."""
+    return set(_tags_cached(w)[0])
 
 # ================================================================ 6. 문법 (CFG) + Earley
 # 비단말 X[c] 는 격 c 를 가진 명사구. 단말은 어절 품사.
@@ -324,11 +346,113 @@ while _changed:
         if l not in NULLABLE and all(x in NULLABLE for x in r):
             NULLABLE.add(l); _changed = True
 
+# 정수 기호표 + 필수 단말 비트마스크 (최대 고정점: 완성 가능한 규칙은 절대 잘리지 않음이 귀납으로 보장됨)
+_TERMS = sorted({x for _, r, _ in GRAMMAR for x in r if x not in NONTERM} | {t for _, t in PARTICLES}
+                | {"CONJW", "N", "CONVW", "ADVW", "ADNW", "DET", "EXCW", "CONDW", "CONDV"})
+_NONTERMS_SORTED = sorted(NONTERM)
+_ALL_SYMS = _TERMS + _NONTERMS_SORTED
+_SYM_ID = {s: idx for idx, s in enumerate(_ALL_SYMS)}
+_NONTERM_MASK = 0
+_NULLABLE_MASK = 0
+for _nt in NONTERM:
+    _NONTERM_MASK |= 1 << _SYM_ID[_nt]
+    if _nt in NULLABLE:
+        _NULLABLE_MASK |= 1 << _SYM_ID[_nt]
+
+_ALL_TERM_MASK = (1 << len(_TERMS)) - 1
+_SYM_REQ = {s: (0 if s in NULLABLE else (_ALL_TERM_MASK if s in NONTERM else (1 << _SYM_ID[s]))) for s in _ALL_SYMS}
+_changed = True
+while _changed:
+    _changed = False
+    for _nt in _NONTERMS_SORTED:
+        if _nt in NULLABLE:
+            _nm = 0
+        else:
+            _nm = _ALL_TERM_MASK
+            for _ri in BY_LHS[_nt]:
+                _rm = 0
+                for _x in GRAMMAR[_ri][1]:
+                    _rm |= _SYM_REQ[_x]
+                _nm &= _rm
+        if _nm != _SYM_REQ[_nt]:
+            _SYM_REQ[_nt] = _nm
+            _changed = True
+_RULE_REQ_MASK = []
+for _l, _r, _ in GRAMMAR:
+    _rm = 0
+    for _x in _r:
+        _rm |= _SYM_REQ[_x]
+    _RULE_REQ_MASK.append(_rm)
+
+@lru_cache(maxsize=65536)
+def _tags_cached(w):
+    tp = _compute_tags(w)
+    ip = tuple((_SYM_ID[tag], stem) for tag, stem in tp)
+    return tp, ip
+
+def _load_c_fast():
+    here = os.path.dirname(os.path.abspath(__file__))
+    c_src = os.path.join(here, "_ksem_fast.c")
+    if not os.path.exists(c_src):
+        return None
+    ext_suf = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
+    so_Candidates = [os.path.join(here, f"_ksem_fast{ext_suf}"), os.path.join(here, "_ksem_fast.so")]
+    so_path = so_Candidates[0]
+    src_mtime = os.path.getmtime(c_src)
+    chosen = None
+    for cand in so_Candidates:
+        if os.path.exists(cand) and os.path.getmtime(cand) >= src_mtime:
+            chosen = cand
+            break
+    if chosen is None:
+        inc = sysconfig.get_path("include") or ""
+        if inc and os.path.exists(os.path.join(inc, "Python.h")):
+            tmp_so = f"{so_path}.{os.getpid()}.tmp"
+            try:
+                subprocess.run(
+                    ["gcc", "-O3", "-fPIC", "-shared", f"-I{inc}", c_src, "-o", tmp_so],
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20,
+                )
+                os.replace(tmp_so, so_path)
+                chosen = so_path
+            except Exception:
+                try:
+                    os.unlink(tmp_so)
+                except OSError:
+                    pass
+    if chosen is None:
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("_ksem_fast", chosen)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        rules_int = [(_SYM_ID[l], tuple(_SYM_ID[x] for x in r)) for l, r, _ in GRAMMAR]
+        mod.init_grammar(
+            len(_ALL_SYMS), _NONTERM_MASK, _NULLABLE_MASK, rules_int, _RULE_REQ_MASK,
+            _SYM_ID["Elems"], _SYM_ID["Args"],
+        )
+        return mod
+    except Exception:
+        return None
+
+_C_FAST = _load_c_fast()
+
 def earley(lattice, start):
     """Earley 인식 + 이진화된 역포인터(공유 포리스트, SPPF 와 같은 크기 O(n^3)).
     lattice[i] = {(품사, 어간)}. 반환 (chart, n). 모든 컨테이너는 삽입 순서가 고정된 dict: 결과가 결정적이다."""
     n = len(lattice)
     lat = [sorted(x) for x in lattice]
+    pos_masks = [0] * (n + 1)
+    for idx in range(n):
+        m = 0
+        for tag, _ in lat[idx]:
+            sid = _SYM_ID.get(tag)
+            if sid is not None:
+                m |= 1 << sid
+        pos_masks[idx] = m
+    suf_masks = [0] * (n + 1)
+    for idx in range(n - 1, -1, -1):
+        suf_masks[idx] = suf_masks[idx + 1] | pos_masks[idx]
     chart = [dict() for _ in range(n + 1)]   # item (ri, dot, org) → {(m, child): None}
     waiting = [defaultdict(list) for _ in range(n + 1)]  # sym → [item] (chart[k] 에서 sym 을 기다리는 항목)
     def add(k, item, bp, agenda):
@@ -344,12 +468,15 @@ def earley(lattice, start):
             d[bp] = None
     for k in range(n + 1):
         agenda = []
+        avail = suf_masks[k]
         if k == 0:
             for ri in BY_LHS[start]:
-                add(0, (ri, 0, 0), None, agenda)
+                if (_RULE_REQ_MASK[ri] & ~avail) == 0:
+                    add(0, (ri, 0, 0), None, agenda)
         else:
             agenda = list(chart[k].keys())
-        completed_here = defaultdict(list)  # lhs → [org] 완성된 것 (org==k 인 널 완성 처리용)
+        predicted_here = set()
+        completed_here = defaultdict(set)  # lhs → {org} 완성된 것
         i = 0
         while i < len(agenda):
             item = agenda[i]; i += 1
@@ -358,8 +485,11 @@ def earley(lattice, start):
             if dot < len(rhs):
                 sym = rhs[dot]
                 if sym in NONTERM:
-                    for rj in BY_LHS[sym]:
-                        add(k, (rj, 0, k), None, agenda)
+                    if sym not in predicted_here:
+                        predicted_here.add(sym)
+                        for rj in BY_LHS[sym]:
+                            if (_RULE_REQ_MASK[rj] & ~avail) == 0:
+                                add(k, (rj, 0, k), None, agenda)
                     if sym in NULLABLE or k in completed_here.get(sym, ()):
                         add(k, (ri, dot + 1, org), (k, (sym, k, k)), agenda)
                 elif k < n:
@@ -367,10 +497,11 @@ def earley(lattice, start):
                         if tag == sym:
                             add(k + 1, (ri, dot + 1, org), (k, (sym, k, k + 1, stem)), [])
             else:
-                completed_here[lhs].append(org)
-                for w in list(waiting[org].get(lhs, ())):
-                    wr, wd, wo = w
-                    add(k, (wr, wd + 1, wo), (org, (lhs, org, k)), agenda)
+                if org not in completed_here[lhs]:
+                    completed_here[lhs].add(org)
+                    for w in list(waiting[org].get(lhs, ())):
+                        wr, wd, wo = w
+                        add(k, (wr, wd + 1, wo), (org, (lhs, org, k)), agenda)
     return chart, n
 
 # ================================================================ 7. 의미 (속성 문법, 집합값)
@@ -378,79 +509,37 @@ CAP = 8  # 한 노드에서 유지하는 서로 다른 의미값 상한
 
 def np_str(v):
     if isinstance(v, tuple):
-        if v[0] == "leaf":
+        t0 = v[0]
+        if t0 == "leaf":
             return v[1]
-        if v[0] == "of":
-            return f"[{np_str(v[1])}]의 {np_str(v[2])}" if isinstance(v[1], tuple) and v[1][0] in ("and", "or") else f"{np_str(v[1])}의 {np_str(v[2])}"
-        if v[0] in ("and", "or"):
-            return "(" + (" 및 " if v[0] == "and" else " 또는 ").join(np_str(x) for x in v[1:]) + ")"
-        if v[0] == "mod":
+        if t0 == "of":
+            v1 = v[1]
+            return f"[{np_str(v1)}]의 {np_str(v[2])}" if isinstance(v1, tuple) and v1[0] in ("and", "or") else f"{np_str(v1)}의 {np_str(v[2])}"
+        if t0 in ("and", "or"):
+            return "(" + (" 및 " if t0 == "and" else " 또는 ").join(np_str(x) for x in v[1:]) + ")"
+        if t0 == "mod":
             return f"{v[1]} {np_str(v[2])}"
     return str(v)
 
 def conj_kind(w):
     return "or" if w in ("또는", "혹은", "이나", "나", "이든") else "and"
 
-def apply_sem(name, kids, stems):
-    """kids: 자식 의미값 리스트 (단말은 어간 문자열)."""
-    if name == "empty":
-        return ()
-    if name in ("seq", "id", "id_elem"):
-        return kids[0] if len(kids) == 1 else tuple(kids)
-    if name == "np_head":
-        pre, head = kids
-        v = ("leaf", head)
-        for p in reversed(pre):
-            if p[0] == "gen":
-                v = ("of", p[1], v)
-            else:
-                v = ("mod", p[1], v)
-        return v
-    if name == "np_conj":
-        return (conj_kind(kids[1]), kids[0], kids[2])
-    if name == "np_conj2":
-        return ("and", kids[0], kids[1])
-    if name == "np_conj2o":
-        return ("or", kids[0], kids[1])
-    if name == "pre_gen":
-        return kids[0] + (("gen", kids[1]),)
-    if name == "pre_rel":
-        return kids[0] + (("rel", kids[1]),)
-    if name == "pre_adn":
-        return kids[0] + (("adn", kids[1]),)
-    if name == "pre_n":
-        return kids[0] + (("adn", kids[1]),)
-    if name == "relcl":
-        return " ".join(arg_text(a) for a in kids[0]) + (" " if kids[0] else "") + kids[1]
-    if name == "cons":
-        return kids[0] + (kids[1],)
-    if name.startswith("arg_"):
-        return (name[4:], kids[0])
-    if name == "adv":
-        return ("ADV", " ".join(arg_text(a) for a in kids[0]) + (" " if kids[0] else "") + kids[1])
-    if name == "adv_elem":
-        return kids[0]
-    if name in ("advw", "advw_elem"):
-        return ("ADV", kids[0])
-    if name in ("subj", "nom", "obj", "dat", "ins", "bare", "com"):
-        return (name.upper(), kids[0])
-    if name == "cond":
-        return ("COND", kids[0])
-    if name == "condv":
-        return ("COND", ("leaf", " ".join(arg_text(a) for a in kids[0]) + " " + kids[1]))
-    if name == "exc":
-        return ("EXC", " ".join(arg_text(a) for a in kids[0]) + " " + kids[1])
-    if name == "sentence":
-        return kids[0]
-    if name.startswith("item_"):
-        return (name, kids[0])
-    raise KeyError(name)
-
 def josa(t, k):
     b = batchim(t[-1]) if t else 0
     has = b > 0
-    return {"OBJ": "을" if has else "를", "DAT": "에", "INS": "으로" if has and b != 8 else "로", "NOM": "이" if has else "가",
-            "TOP": "은" if has else "는", "COM": "과" if has else "와"}.get(k, "")
+    if k == "OBJ":
+        return "을" if has else "를"
+    if k == "DAT":
+        return "에"
+    if k == "INS":
+        return "으로" if has and b != 8 else "로"
+    if k == "NOM":
+        return "이" if has else "가"
+    if k == "TOP":
+        return "은" if has else "는"
+    if k == "COM":
+        return "과" if has else "와"
+    return ""
 
 def arg_text(a):
     if isinstance(a, tuple) and len(a) == 2 and isinstance(a[0], str):
@@ -461,14 +550,209 @@ def arg_text(a):
         return t + josa(t, k)
     return np_str(a)
 
+def _sem_np_head(kids):
+    pre, head = kids
+    v = ("leaf", head)
+    for p in reversed(pre):
+        v = ("of", p[1], v) if p[0] == "gen" else ("mod", p[1], v)
+    return v
+
+def _make_sem_fn(name):
+    if name == "empty":
+        return lambda kids: ()
+    if name in ("seq", "id", "id_elem"):
+        return lambda kids: kids[0] if len(kids) == 1 else tuple(kids)
+    if name == "np_head":
+        return _sem_np_head
+    if name == "np_conj":
+        return lambda kids: (conj_kind(kids[1]), kids[0], kids[2])
+    if name == "np_conj2":
+        return lambda kids: ("and", kids[0], kids[1])
+    if name == "np_conj2o":
+        return lambda kids: ("or", kids[0], kids[1])
+    if name == "pre_gen":
+        return lambda kids: kids[0] + (("gen", kids[1]),)
+    if name == "pre_rel":
+        return lambda kids: kids[0] + (("rel", kids[1]),)
+    if name in ("pre_adn", "pre_n"):
+        return lambda kids: kids[0] + (("adn", kids[1]),)
+    if name == "relcl":
+        return lambda kids: (" ".join(arg_text(a) for a in kids[0]) + " " + kids[1]) if kids[0] else kids[1]
+    if name == "cons":
+        return lambda kids: kids[0] + (kids[1],)
+    if name.startswith("arg_"):
+        tag = name[4:]
+        return lambda kids, _t=tag: (_t, kids[0])
+    if name == "adv":
+        return lambda kids: ("ADV", (" ".join(arg_text(a) for a in kids[0]) + " " + kids[1]) if kids[0] else kids[1])
+    if name in ("adv_elem", "sentence"):
+        return lambda kids: kids[0]
+    if name in ("advw", "advw_elem"):
+        return lambda kids: ("ADV", kids[0])
+    if name in ("subj", "nom", "obj", "dat", "ins", "bare", "com"):
+        up = name.upper()
+        return lambda kids, _u=up: (_u, kids[0])
+    if name == "cond":
+        return lambda kids: ("COND", kids[0])
+    if name == "condv":
+        return lambda kids: ("COND", ("leaf", " ".join(arg_text(a) for a in kids[0]) + " " + kids[1]))
+    if name == "exc":
+        return lambda kids: ("EXC", " ".join(arg_text(a) for a in kids[0]) + " " + kids[1])
+    if name.startswith("item_"):
+        return lambda kids, _n=name: (_n, kids[0])
+    raise KeyError(name)
+
+_SEM_DISPATCH = {s: _make_sem_fn(s) for _, _, s in GRAMMAR}
+
+def apply_sem(name, kids, stems):
+    """kids: 자식 의미값 리스트 (단말은 어간 문자열)."""
+    fn = _SEM_DISPATCH.get(name)
+    if fn is not None:
+        return fn(kids)
+    return _make_sem_fn(name)(kids)
+
 RULE_COST = defaultdict(int, {"bare": 2, "advw_elem": 1, "subj": 1, "nom": 1, "obj": 1, "dat": 1, "ins": 1, "com": 1, "adv_elem": 1,
                                "id_elem": 1, "arg_B": 1})
+_RULE_SEM_FN = [_SEM_DISPATCH[s] for _, _, s in GRAMMAR]
+_RULE_COST_RI = [RULE_COST[s] for _, _, s in GRAMMAR]
 K = 12  # 노드마다 유지하는 (비용, 의미값) 개수
+_EPS_VALS = [(0, ())]
+
+def _select_top_k(out, trunc, sort_ties=True):
+    """out: {의미값(불변 튜플/문자열): 최소 비용} (비용 오름차순으로 삽입됨).
+    sort_ties=False 인 내부 노드에서 len(out) <= K 이면 모든 원소가 살아남고 부모 노드는 비용만 보므로
+    repr 정렬을 생략해도 상위 노드의 집합과 절단 결과가 수학적으로 100% 동일하다."""
+    n_out = len(out)
+    if n_out == 0:
+        return []
+    if n_out == 1:
+        v, c = next(iter(out.items()))
+        return [(c, v)]
+    if n_out <= K and not sort_ties:
+        return [(c, v) for v, c in out.items()]
+    if n_out > K:
+        trunc[0] = True
+    res = []
+    cur_c = None
+    bucket = []
+    for v, c in out.items():
+        if cur_c is None:
+            cur_c = c
+            bucket = [v]
+        elif c == cur_c:
+            bucket.append(v)
+        else:
+            if len(bucket) == 1 or (not sort_ties and len(res) + len(bucket) <= K):
+                for bv in bucket:
+                    res.append((cur_c, bv))
+            else:
+                bucket.sort(key=repr)
+                rem = K - len(res)
+                for bv in bucket[:rem]:
+                    res.append((cur_c, bv))
+            if len(res) >= K:
+                return res[:K]
+            cur_c = c
+            bucket = [v]
+    if bucket and len(res) < K:
+        if len(bucket) == 1 or (not sort_ties and len(res) + len(bucket) <= K):
+            for bv in bucket:
+                res.append((cur_c, bv))
+        else:
+            bucket.sort(key=repr)
+            rem = K - len(res)
+            for bv in bucket[:rem]:
+                res.append((cur_c, bv))
+    return res
+
+def _evaluate_dag(sym_nodes, item_nodes):
+    """C 확장이 추출한 도달 가능 SPPF DAG 위에서 지연 K-최선 의미값을 계산."""
+    memo_sym = [None] * len(sym_nodes)
+    memo_item = [None] * len(item_nodes)
+    trunc = [False]
+
+    def sym_vals(sid):
+        res = memo_sym[sid]
+        if res is not None:
+            return res
+        memo_sym[sid] = []
+        cands = []
+        for ri, iid in sym_nodes[sid]:
+            rc = _RULE_COST_RI[ri]
+            iv = _EPS_VALS if iid == -1 else item_vals(iid)
+            for idx, (cost, kids) in enumerate(iv):
+                cands.append((cost + rc, ri, idx, kids))
+        if len(cands) > 1:
+            cands.sort()  # (cost+rc, ri, idx) 가 유일하므로 kids 까지 비교하지 않는 순수 C 정렬
+        out = {}
+        kth = None
+        for c, ri, _idx, kids in cands:
+            if kth is not None and c > kth:
+                break
+            try:
+                v = _RULE_SEM_FN[ri](kids)
+            except (KeyError, IndexError, TypeError):
+                continue
+            if v not in out:
+                out[v] = c
+                if len(out) == K and kth is None:
+                    kth = c
+        res = _select_top_k(out, trunc, sort_ties=(sid == 0))
+        memo_sym[sid] = res
+        return res
+
+    def item_vals(iid):
+        res = memo_item[iid]
+        if res is not None:
+            return res
+        memo_item[iid] = []
+        bps = item_nodes[iid]
+        if len(bps) == 1 and bps[0][0] == -1:
+            _, is_term, cval = bps[0]
+            if is_term:
+                res = [(0, (cval,))]
+            else:
+                res = [(cc, (cv,)) for cc, cv in sym_vals(cval)]
+            memo_item[iid] = res
+            return res
+        cands = []
+        seq = 0
+        for prev_iid, is_term, cval in bps:
+            prev = _EPS_VALS if prev_iid == -1 else item_vals(prev_iid)
+            if not prev:
+                continue
+            cvs = [(0, cval)] if is_term else sym_vals(cval)
+            for pc, pk in prev:
+                for cc, cv in cvs:
+                    cands.append((pc + cc, seq, pk, cv))
+                    seq += 1
+        if len(cands) > 1:
+            cands.sort()  # (pc+cc, seq) 가 유일하므로 순수 C 안정 정렬
+        out = {}
+        kth = None
+        for c, _seq, pk, cv in cands:
+            if kth is not None and c > kth:
+                break
+            t = pk + (cv,)
+            if t not in out:
+                out[t] = c
+                if len(out) == K and kth is None:
+                    kth = c
+        res = _select_top_k(out, trunc, sort_ties=False)
+        memo_item[iid] = res
+        return res
+
+    return sym_vals(0), trunc[0]
 
 def evaluate(chart, start, n):
+    return evaluate_ex(chart, start, n)[0]
+
+def evaluate_ex(chart, start, n):
     """포리스트 위에서 속성(의미값)을 계산. 각 노드에서 비용이 낮은 K 개를 결정적 순서로 유지.
-    비용 = 문장 최상위에 따로 떨어진 요소 수 (최소 부착 원리). 같은 최소 비용의 서로 다른 IR = 진짜 모호성."""
+    비용 = 문장 최상위에 따로 떨어진 요소 수 (최소 부착 원리). 같은 최소 비용의 서로 다른 IR = 진짜 모호성.
+    반환 (값 목록, 잘렸는가): 어느 노드에서든 같은 비용의 서로 다른 값이 K 개를 넘어 버려졌으면 True (readings_truncated)."""
     memo_sym, memo_item = {}, {}
+    trunc = [False]
     def sym_vals(sym, i, j):
         key = (sym, i, j)
         if key in memo_sym:
@@ -480,26 +764,25 @@ def evaluate(chart, start, n):
             item = (ri, len(GRAMMAR[ri][1]), i)
             if item not in chart[j]:
                 continue
-            sem = GRAMMAR[ri][2]
-            rc = RULE_COST[sem]
+            rc = _RULE_COST_RI[ri]
             for idx, (cost, kids) in enumerate(item_vals(item, j)):
-                cands.append((cost + rc, ri, idx, sem, kids))
-        cands.sort(key=lambda x: (x[0], x[1], x[2]))
+                cands.append((cost + rc, ri, idx, kids))
+        if len(cands) > 1:
+            cands.sort()
         out = {}
         kth = None
-        for c, ri, idx, sem, kids in cands:
+        for c, ri, _idx, kids in cands:
             if kth is not None and c > kth:
                 break
             try:
-                v = apply_sem(sem, list(kids), {})
+                v = _RULE_SEM_FN[ri](kids)
             except (KeyError, IndexError, TypeError):
                 continue
-            r = repr(v)
-            if r not in out:
-                out[r] = (c, v)
+            if v not in out:
+                out[v] = c
                 if len(out) == K and kth is None:
                     kth = c
-        res = sorted(out.values(), key=lambda cv: (cv[0], repr(cv[1])))[:K]
+        res = _select_top_k(out, trunc, sort_ties=(sym == start and i == 0 and j == n))
         memo_sym[key] = res
         return res
     def item_vals(item, k):
@@ -509,34 +792,47 @@ def evaluate(chart, start, n):
         memo_item[key] = []
         ri, dot, org = item
         if dot == 0:
-            res = [(0, ())] if k == org else []
+            res = _EPS_VALS if k == org else []
             memo_item[key] = res
             return res
+        bps = chart[k][item]
+        if dot == 1 and len(bps) == 1:
+            m, child = next(iter(bps))
+            if m == org:
+                if len(child) == 4:
+                    res = [(0, (child[3],))]
+                else:
+                    res = [(cc, (cv,)) for cc, cv in sym_vals(*child)]
+                memo_item[key] = res
+                return res
         cands = []
-        for (m, child) in chart[k][item]:
+        seq = 0
+        for (m, child) in bps:
             prev = item_vals((ri, dot - 1, org), m)
             if not prev:
                 continue
             cvs = [(0, child[3])] if len(child) == 4 else sym_vals(*child)
             for pc, pk in prev:
                 for cc, cv in cvs:
-                    cands.append((pc + cc, pk, cv))
-        cands.sort(key=lambda x: x[0])
+                    cands.append((pc + cc, seq, pk, cv))
+                    seq += 1
+        if len(cands) > 1:
+            cands.sort()
         out = {}
         kth = None
-        for c, pk, cv in cands:
+        for c, _seq, pk, cv in cands:
             if kth is not None and c > kth:
                 break
             t = pk + (cv,)
-            r = repr(t)
-            if r not in out:
-                out[r] = (c, t)
+            if t not in out:
+                out[t] = c
                 if len(out) == K and kth is None:
                     kth = c
-        res = sorted(out.values(), key=lambda cv: (cv[0], repr(cv[1])))[:K]
+        res = _select_top_k(out, trunc, sort_ties=False)
         memo_item[key] = res
         return res
-    return sym_vals(start, 0, n)
+    vals = sym_vals(start, 0, n)
+    return vals, trunc[0]
 
 def parsed(chart, start, n):
     return any(GRAMMAR[ri][0] == start and dot == len(GRAMMAR[ri][1]) and org == 0 for (ri, dot, org) in chart[n])
@@ -546,6 +842,22 @@ def furthest(chart, n):
         if any(GRAMMAR[ri][0] in ("Elems", "Args") and org == 0 for (ri, dot, org) in chart[k] if dot == len(GRAMMAR[ri][1])):
             return k
     return 0
+
+def _parse_words(words, start):
+    """어절 목록 → (ok, vals_or_best_k, trunc). C 확장이 있으면 C 확장으로, 없으면 파이썬 Earley 로."""
+    if _C_FAST is not None:
+        lat_ids = [_tags_cached(w)[1] for w in words]
+        ok, k_or_n, sym_nodes, item_nodes = _C_FAST.parse_dag(lat_ids, _SYM_ID[start])
+        if not ok:
+            return False, k_or_n, False
+        vals, trunc = _evaluate_dag(sym_nodes, item_nodes)
+        return True, vals, trunc
+    lattice = [_tags_cached(w)[0] for w in words]
+    chart, n = earley(lattice, start)
+    if not parsed(chart, start, n):
+        return False, furthest(chart, n), False
+    vals, trunc = evaluate_ex(chart, start, n)
+    return True, vals, trunc
 
 # ================================================================ IR
 def ir_from_elems(elems, mod, verb, deleg):
@@ -570,6 +882,8 @@ def ir_from_elems(elems, mod, verb, deleg):
     return ir
 
 DEF_RX = re.compile(r"^\"?(?P<term>[^\"]{1,40}?)\"?(?:이란|란|이라 함은|라 함은)\s*(?P<body>.*?)(?:을|를)?\s*말한다$")
+_ITEM_END_RX = re.compile(r"(?:다|것)\.?$")
+_DELETED_ONLY_RX = re.compile(r"삭제\s*")
 
 def analyze_clause(clause, ctx):
     """절 하나 → (ok, 결과). 결과는 IR 또는 실패 사유."""
@@ -577,7 +891,8 @@ def analyze_clause(clause, ctx):
     base = {"refs": refs, "aliases": aliases, "paren_excl": excl, "paren_incl": incl}
     p = lex_pred(s)
     if p is None:
-        tail = s.split()[-1] if s.split() else ""
+        sp = s.split()
+        tail = sp[-1] if sp else ""
         return False, {**base, "reason": "unknownPredicate", "tail": tail}
     rule, mod, pre, verb, deleg = p
     if mod == "DEF":
@@ -591,18 +906,17 @@ def analyze_clause(clause, ctx):
     words = pre.split()
     if len(words) > 60:
         return False, {**base, "rule": rule, "reason": "tooLong", "words": len(words)}
-    lattice = [tags(w) for w in words]
-    chart, n = earley(lattice, "S")
-    if not parsed(chart, "S", n):
-        best = furthest(chart, n)  # 실패 위치: 가장 길게 파싱된 접두사 끝
+    ok_p, vals_or_best, trunc = _parse_words(words, "S")
+    if not ok_p:
+        best = vals_or_best  # 실패 위치: 가장 길게 파싱된 접두사 끝
         return False, {**base, "rule": rule, "mod": mod, "reason": "grammar",
-                       "at": words[best] if best < len(words) else "", "tags": sorted(t for t, _ in lattice[best]) if best < len(words) else []}
-    vals = evaluate(chart, "S", n)
+                       "at": words[best] if best < len(words) else "",
+                       "tags": sorted(t for t, _ in _tags_cached(words[best])[0]) if best < len(words) else []}
     irs, seen = [], set()
-    for cost, elems in vals:
+    for cost, elems in vals_or_best:
         ir = ir_from_elems(elems, mod, verb, deleg)
         ir["cost"] = cost
-        key = repr(sorted((k, v) for k, v in ir.items() if k not in ("n", "cost")))
+        key = (ir["mod"], ir["subj"], ir["obj"], ir["verb"], tuple(ir["conds"]), tuple(ir["excs"]), tuple(ir["args"]), ir["deleg"])
         if key not in seen:
             seen.add(key); irs.append(ir)
     if not irs:
@@ -610,11 +924,14 @@ def analyze_clause(clause, ctx):
     best = irs[0]["cost"]
     readings = [r for r in irs if r["cost"] == best]
     alts = [r for r in irs if r["cost"] != best]
-    return True, {**base, "rule": rule, "mod": mod, "readings": len(readings), "ir": readings, "alt": alts}
+    return True, {**base, "rule": rule, "mod": mod, "readings": len(readings), "ir": readings, "alt": alts,
+                  "readings_truncated": trunc}
 
 def rank(irs):
     """해석들을 결정적으로 정렬 (재현성을 위한 순서일 뿐, 하나를 고르지 않는다).
     최소 부착 원리: 문장 최상위 요소가 적은 파스 먼저, 그다음 주어가 있는 것."""
+    if len(irs) <= 1:
+        return list(irs)
     return sorted(irs, key=lambda r: (r.get("n", 0), r.get("subj") is None, repr(r)))
 
 def analyze_item(text):
@@ -622,7 +939,7 @@ def analyze_item(text):
     s = clean(text)
     if not s:
         return True, {"rule": "empty", "readings": 1, "ir": []}
-    if lex_pred(lex_refs(s)[0]) is not None and re.search(r"(?:다|것)\.?$", s):
+    if _ITEM_END_RX.search(s) and lex_pred(lex_refs(s)[0]) is not None:
         return analyze_clause(s.rstrip("."), {})
     s2, refs, aliases, excl, incl, other = lex_refs(s.rstrip(".;, "))
     words = s2.split()
@@ -630,33 +947,42 @@ def analyze_item(text):
         return True, {"rule": "refOnly", "readings": 1, "ir": [{"mod": "ITEM", "np": "", "refs": refs}], "refs": refs}
     if len(words) > 60:
         return False, {"reason": "tooLong", "refs": refs}
-    lattice = [tags(w) for w in words]
-    chart, n = earley(lattice, "ITEM")
-    if not parsed(chart, "ITEM", n):
-        return False, {"reason": "itemGrammar", "refs": refs, "at": words[furthest(chart, n)] if furthest(chart, n) < n else ""}
-    vals = evaluate(chart, "ITEM", n)
+    ok_p, vals_or_best, trunc = _parse_words(words, "ITEM")
+    if not ok_p:
+        best = vals_or_best
+        return False, {"reason": "itemGrammar", "refs": refs, "at": words[best] if best < len(words) else ""}
+    vals = vals_or_best
     best = vals[0][0] if vals else 0
-    irs = []
+    uniq = {}
     for c, v in vals:
         if c != best:
             continue
         kind, x = v
         if kind == "item_np":
-            irs.append({"mod": "ITEM", "np": np_str(x)})
+            np_v = np_str(x)
+            uk = ("np", np_v)
+            if uk not in uniq:
+                uniq[uk] = {"mod": "ITEM", "np": np_v}
         elif kind == "item_cond":
-            irs.append({"mod": "ITEM", "cond": np_str(x[1])})
+            cd_v = np_str(x[1])
+            uk = ("cond", cd_v)
+            if uk not in uniq:
+                uniq[uk] = {"mod": "ITEM", "cond": cd_v}
         else:
-            irs.append({"mod": "ITEM", "elems": [arg_text(e[1]) if isinstance(e, tuple) and len(e) == 2 else str(e) for e in x]})
-    uniq = {repr(sorted(i.items())): i for i in irs}
+            el_v = [arg_text(e[1]) if isinstance(e, tuple) and len(e) == 2 else str(e) for e in x]
+            uk = ("elems", tuple(el_v))
+            if uk not in uniq:
+                uniq[uk] = {"mod": "ITEM", "elems": el_v}
     if not uniq:
         return False, {"reason": "semantics", "refs": refs}
-    return True, {"rule": "item", "readings": len(uniq), "ir": rank(list(uniq.values())), "refs": refs}
+    return True, {"rule": "item", "readings": len(uniq), "ir": rank(list(uniq.values())), "refs": refs,
+                  "readings_truncated": trunc}
 
 def analyze_text(text, article=False):
     """조·항 본문 → 문장별 결과 리스트. 각 문장은 본문/단서로 나뉘고 절로 나뉜다."""
     out = []
     t = clean(text, article)
-    if not t or re.fullmatch(r"삭제\s*", t):
+    if not t or _DELETED_ONLY_RX.fullmatch(t):
         return out
     for si, sent in enumerate(sentences(t)):
         role = "main"

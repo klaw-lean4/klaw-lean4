@@ -24,10 +24,10 @@
 
 | 단계 | 기법 | 증명·검사되는 불변식 | 아직 믿고 쓰는 것 |
 |---|---|---|---|
-| 0 수집·적재 | 컴파일러 구조 (앞단 분리) | 원문 sha256 기록. **Text 층 왕복**(구현 전): 파싱한 조·항·호·목을 이어 붙이면 정규화한 원문과 같다 | XML 파서, law.go.kr 응답 |
+| 0 수집·적재 | 컴파일러 구조 (앞단 분리) | 원문 sha256 기록. **Text 층 왕복**(`klawc.roundtrip`, `check.sh` 6단계가 견본에서 확인, 실데이터는 `summary.json`의 `roundtrip_ok`/`roundtrip_checked`로 측정): 파싱한 조·항·호·목을 이어 붙이면 공백을 뺀 원문 본문과 같다 | XML 파서, law.go.kr 응답 |
 | 1 어휘 분석 | 렉서의 역할, 정규 정의, 토큰 인식(최장 일치) | 토큰 구간이 입력을 겹치지 않게 덮는다 (구간 분할 테스트). 인용 패턴은 정규 정의 표 하나에 모은다 | 정규식 표가 한국어 법령 표기를 빠짐없이 덮는지 (커버리지로 측정) |
 | 2 이름 해석 (링커) | 스코프별 기호표, 가장 가까운 선언 규칙 | 인용 하나는 대상이 정확히 하나로 해석되거나, 후보 목록과 함께 "모호"로 기록된다. 대상 존재는 Lean `Ref.ok`를 커널이 계산해 확인한다 | 스코프 규칙이 법령 관행과 맞는지 (회귀 테스트, N-버전 교차검증) |
-| 3 구문 분석 | CFG, 모호성, 오류 처리. Earley는 일반 CFG 파서 | SPPF가 모든 파스를 담는다. 비용 최소인 서로 다른 IR이 모두 읽기가 된다. K-best를 잘라내면 `readings_truncated`를 기록한다(기록은 아직 구현 전) | 문법이 한국어 법령 문장을 옳게 묘사하는지 (판례·해석례 벤치마크로 측정) |
+| 3 구문 분석 | CFG, 모호성, 오류 처리. Earley는 일반 CFG 파서 | SPPF가 모든 파스를 담는다. 비용 최소인 서로 다른 IR이 모두 읽기가 된다. 같은 비용의 서로 다른 값이 K개를 넘어 버려지면 `readings_truncated`를 기록한다(`ksem.evaluate_ex`, `coverage.json`·`conflicts.jsonl`에 실림) | 문법이 한국어 법령 문장을 옳게 묘사하는지 (판례·해석례 벤치마크로 측정) |
 | 4 의미 부여 | SDD, S-속성 정의 | 모든 속성이 합성 속성(S-attributed)이라 평가 순서는 후위 순회이고 순환이 없다. 문법 표에서 검사한다 | 의미 규칙 각각의 법적 의미 (리뷰 이슈) |
 | 5 IR과 타입 | 구문 트리 변형, 타입 식, 타입 검사 | 위계 타입 규칙: 권리 제한·의무 부과·벌칙 규범은 상위 위계의 위임 간선이 있어야 한다 (지방자치법 제28조 단서, 헌법 제75·95조). Lean `wellTyped` | 위임 문구 인식의 완전성 |
 | 6 자료 흐름 | 도달 정의, 활성 변수, 단조 프레임워크, 호출 그래프, Datalog | 정의어 도달 분석, 준용·위임 그래프 분석 | 스코프 표지("이 법에서", "이 조에서") 인식 |
@@ -93,7 +93,7 @@ Norm = { 위계 ℓ, 주체, 양상 ∈ {의무, 허용, 금지, 권한없음}, 
 | 삭제된 조문 | 죽은 정의 | 죽은 정의에 대한 사용 = 삭제 조문 인용 |
 
 - **격자와 종료**: 각 분석은 유한 높이 반격자 위의 단조 전달 함수로 정의하므로, 반복 알고리즘이 고정점에서 끝납니다. 결과는 최대 고정점(MFP)이고, 이상적인 해(IDEAL)보다 보수적입니다. 그래서 "모순 없음"은 안전하게 말할 수 있지만, 후보에는 실제로 없는 경로가 섞일 수 있습니다. 후보 등급이 M인 까닭입니다. 공통 엔진은 `analysis.mfp`입니다.
-- **Datalog**: 이 분석들은 Datalog 규칙으로 적을 수 있습니다. `analysis.datalog`가 반순진 평가와 계층화 부정을 구현하고, 안전하지 않은 규칙과 계층화되지 않은 부정(순환하는 예외)은 거부합니다. 같은 규칙을 Lean의 결정 가능한 함수로 옮겨 작은 사례에서 두 결과를 대조하는 일은 아직 하지 않았습니다.
+- **Datalog**: 이 분석들은 Datalog 규칙으로 적을 수 있습니다. `analysis.datalog`가 반순진 평가와 계층화 부정을 구현하고, 안전하지 않은 규칙과 계층화되지 않은 부정(순환하는 예외)은 거부합니다. `lean/KLawC/Theories/GraphCheck.lean`에 대응하는 결정 함수를 두고 `scripts/check.sh` 7c에서 작은 그래프의 도달·고립 집합이 일치함을 확인합니다.
 
 ## 7. Lean 인코딩
 
@@ -125,7 +125,7 @@ Norm = { 위계 ℓ, 주체, 양상 ∈ {의무, 허용, 금지, 권한없음}, 
 |---|---|---|
 | (가) 적법 수행 불가 | 같은 행위에 의무와 금지 (하지 않으면 의무 위반, 하면 금지 위반) | `clash`, 양상 {의무, 금지} |
 | (나) 관할 간 충돌 | 서로 다른 지자체·위계가 같은 주체에게 상반된 규범 | 위 판정 + `scope` 필드 (같은 위계/상위법/타 관할) |
-| (다) 동시 이행 불가 | 두 의무 A, B와 A∧B가 불가능함을 보이는 원자 제약 | `sat` 제약 아래 두 의무의 동시 충족 불가 (예정) |
+| (다) 동시 이행 불가 | 두 의무 A, B와 A∧B가 불가능함을 보이는 원자 제약 | `sat` 제약 아래 두 의무의 동시 충족 불가 (`Theories/DutyClash.lean`의 `duty_clash`. 정리는 있고, 배타 행위를 문장에서 뽑아 연결하는 일은 아직 하지 않음) |
 
 ## 8. 불변식 검사 (모든 입력에 대해)
 
@@ -177,20 +177,26 @@ CI(`.github/workflows/ci.yml`)는 이 스크립트를 돌리고, 따로 `leanche
 | 파싱 중 실행 금지, 의미는 SPPF 위에서 | 의미 부여 | `ksem.earley`, `ksem.evaluate` | `tests/sentences.txt` | 적용 |
 | 의존 그래프 + 위상 정렬 | 속성 평가, 준용 전파 | `analysis.topo_order` | `test_analysis.py` 순환 거부 | 구현 |
 | 강연결 요소 (반복형 Tarjan) | 준용 순환 | `analysis.sccs` ← `klawc.tarjan` | `test_analysis.py` (5만 단계 사슬 포함) | 적용 |
-| 값 번호 매기기, 교환 연산자 정렬 | 조건 원자 정규화 | `analysis.Interner` | `test_analysis.py`: 및/또는 묶음은 재결합하지 않음 | 구현 |
-| 단일화 + union-find | 주체·약칭 동치 | `analysis.UnionFind` | `test_analysis.py` 약칭 사슬 | 구현 |
+| 값 번호 매기기, 교환 연산자 정렬 | 조건 원자 정규화 | `analysis.Interner`(번호), `ksemcheck.sort_conj`(실제 적용) | `test_analysis.py`: 및/또는 묶음은 재결합하지 않음 | 정렬 정규형은 적용, 번호 매기기는 구현. 작업자 프로세스마다 번호가 달라지면 법령 사이에 같은 원자를 알아볼 수 없으므로 번호 대신 정렬한 문자열을 쓴다 |
+| 단일화 + union-find | 주체·약칭 동치 | `analysis.UnionFind`, `ksemcheck.law_records` ("제2조제3호에 따른 자" = 그 호가 정의한 용어) | `test_analysis.py` 약칭 사슬 | 적용 (호 라벨과 정의어), 약칭 사슬은 구현 |
 | 백패칭 | 미해결 인용·위임 | `klawc.check` (위임 미이행 후보) | `test_regressions.py` | 적용 (M 등급) |
-| 도달 정의, 입구의 가짜 정의 | 정의어 검사 | `analysis.reaching_definitions` | `test_analysis.py` 갈래에서 정의 둘 도달 | 구현 |
-| 활성 변수 (역방향) | 쓰이지 않는 위임·정의 | `analysis.live_names` | `test_analysis.py` | 구현 |
-| 반격자, 단조 프레임워크, MFP | 흐름 분석 공통 | `analysis.mfp` | 위 두 분석이 이것을 씀 | 구현 |
+| 도달 정의, 입구의 가짜 정의 | 정의어 검사 | `analysis.reaching_definitions`, `ksemcheck.def_flow` | `test_analysis.py` 갈래에서 정의 둘 도달 | 적용 (정의보다 앞에서 쓰인 정의어를 `coverage.json` `use_before_definition`으로 측정) |
+| 활성 변수 (역방향) | 쓰이지 않는 위임·정의 | `analysis.live_names`, `ksemcheck.def_flow` | `test_analysis.py` | 적용 (`unused_definitions`로 측정) |
+| 반격자, 단조 프레임워크, MFP | 흐름 분석 공통 | `analysis.mfp` | 위 두 분석이 이것을 씀 | 적용 (`def_flow`가 위 두 분석을 통해 씀) |
 | 상수 전파 격자 (미정/상수/불명) | 금액 | `analysis.const_meet` | `test_analysis.py` | 구현 |
-| 지배자 트리 | 위임 사슬 | `analysis.dominators` | `test_analysis.py` 법률→시행령 둘→규칙 | 구현 |
-| Datalog: 반순진 평가, 안전성, 계층화 부정 | 검사 규칙 명세 | `analysis.datalog` | `test_analysis.py` 이행 폐쇄, 부정 순환·안전성 위반 거부 | 구현 |
-| 기억 집합 (역참조 색인) | 증분 재검사 | `analysis.remembered_set` | `test_analysis.py` | 구현 |
-| Fourier–Motzkin 소거 + Farkas 인증서 | 수치 제약 | `analysis.fourier_motzkin`, `lean/KLawC/Core/Farkas.lean` `check_sound` | `test_analysis.py`, `check.sh` 7b: 파이썬이 만든 인증서를 Lean `decide`가 다시 확인, 틀린 인증서는 거부 | 구현 (수치 추출과 연결 전) |
-| 차이 제약 + 음의 순환 (Bellman–Ford) | 기한·시행일 | `analysis.negative_cycle`, `diff_to_lin` → 같은 `check_sound` | `test_analysis.py`, `Farkas.example_deadline_clash` | 구현 (기한 추출 전) |
-| 사전식 순서 (계층 시간) | 조문 번호와 범위 | `analysis.art_key`, `art_range`, `klawc.artnum` | `test_analysis.py` 가지 조문 포함 범위 | 적용 (번호), 구현 (범위) |
-| 형태소 단위 명사구 문법 (CYK, 모든 파스 보존) | 주체·대상 명사구 | `ksem/knp.py` (Kiwi 0.25.1 고정) | `test_analysis.py`: 범위 모호성 두 읽기, 관형절, 연결형 절, 조각 품사 보정 | 구현 (측정만, 본 파이프라인 연결 전) |
+| 지배자 트리 | 위임 사슬 | `analysis.dominators`, `ksemcheck.delegation_chains` | `test_analysis.py` 법률→시행령 둘→규칙 | 적용 (법률유보 후보에 `chain`·`rooted`를 남김, 등급은 M 그대로) |
+| Datalog: 반순진 평가, 안전성, 계층화 부정 | 검사 규칙 명세 | `analysis.datalog`, `lean/KLawC/Theories/GraphCheck.lean` | `test_analysis.py` 이행 폐쇄, 부정 순환·안전성 위반 거부, `check.sh` 7c: 같은 규칙의 파이썬 결과와 Lean 결정 함수의 도달·고립 집합이 같음 | 구현 (작은 그래프에서 두 구현을 대조, 본 파이프라인의 검사 규칙은 아직 코드로 씀) |
+| 기억 집합 (역참조 색인) | 증분 재검사 | `analysis.remembered_set`, `klawc.py --incremental` | `test_analysis.py`, `test_benchmark.py`: 증분 결과가 처음부터 돌린 결과와 같음 | 적용 (바뀐 법령과 그것을 인용하는 법령을 알리고, 바뀐 것이 없으면 건너뜀. 법령 사이 검사는 캐시된 샤드에서 다시 계산) |
+| Fourier–Motzkin 소거 + Farkas 인증서 | 수치 제약 | `analysis.fourier_motzkin`, `lean/KLawC/Core/Farkas.lean` `check_sound` | `test_analysis.py`, `check.sh` 7b: 파이썬이 만든 인증서를 Lean `decide`가 다시 확인, 틀린 인증서는 거부 | 적용 (기한 차이 제약에 연결, 금액 다변수는 구현) |
+| 차이 제약 + 음의 순환 (Bellman–Ford) | 기한·시행일 | `analysis.negative_cycle`, `diff_to_lin` → 같은 `check_sound` | `test_analysis.py`, `Farkas.example_deadline_clash`, `test_benchmark.py` | 적용 (`ksemcheck.deadlines`, `check_dl_shard`, 생성 `Checks/Z*.lean`) |
+| 사전식 순서 (계층 시간) | 조문 번호와 범위 | `analysis.art_key`, `art_range`, `klawc.artnum` | `test_analysis.py` 가지 조문 포함 범위 | 적용 (번호, `klawc.resolve`의 "제N조부터 제M조까지" 펼침) |
+| 형태소 단위 명사구 문법 (CYK, 모든 파스 보존) | 주체·대상 명사구 | `ksem/knp.py` (Kiwi 0.25.1 고정) | `test_analysis.py`: 범위 모호성 두 읽기, 관형절, 연결형 절, 조각 품사 보정 | 적용 (주체의 범위 모호성은 읽기마다 다른 주체 열쇠로 남김, Kiwi가 없으면 건너뛰고 `np_layer`에 기록) |
+| 서로 반대인 조건 리터럴이면 원자 수와 무관하게 무모순 | 무모순 인증서 | `lean/KLawC/Core/Deontic.lean` `clash_false_of_contra`, `ksemcheck.emit_checks` | 견본 `Checks/K*.lean`이 커널에서 닫힘 | 적용 (열거 인증서의 원자 상한은 이 갈래에는 필요 없음) |
+| 동시 이행 불가 (7.6 (다)) | 의무·의무 충돌 | `lean/KLawC/Theories/DutyClash.lean` `duty_clash` | 빌드와 공리 감사 | 구현 (배타 행위를 뽑는 추출은 아직 없음) |
+| 개정문을 이전 본문에 적용해 통합본과 대조 | 개정 이력 | `ksem/kamend.py` | 자체 시험(`check.sh` 4단계) | 구현 (법령 수집 데이터와 연결 전) |
+| IR을 문형으로 되돌려 원문과 대조 | 번역 충실도 | `ksem/fidelity.py`, `granularity.py`의 `fidelity` | 자체 시험, 견본 | 적용 (측정) |
+| 샤드로 나눈 Lean 생성 모듈 | 대규모 빌드 | `klawc.py` `SHARD_MODS`, `KLawC/Shards/S*.lean` | `test_benchmark.py`, `check.sh` 6단계 | 적용 (샤드마다 공리 감사) |
+| 한 구간 정리 대신 한 번 증명한 일반 정리 | 서로 반대인 조건·한정어·적합 | `Fit`, `Restrict`, `clash_false_of_contra` | 생성 `Checks/` 빌드 | 적용 |
 | 행위 한정어의 포함 관계 (이행 = 한정어 원자의 배정) | 의무·허용 대 금지 | `ksemcheck.covers`, `lean/KLawC/Theories/Restrict.lean` (`coexist`, `unavoidable`), 생성 `Checks/R*.lean` | `test_regressions.py` ok4, 생성 R 모듈 빌드 | 적용 |
 | 공리 감사 | Lean 전체 | `lean/KLawC/AuditCmd.lean` `#audit_axioms` | `check.sh` 5, 6단계 | 적용 |
 | 재배치 가능 모듈 + 링킹 | Lean 생성 | `klawc.emit`: 법령마다 한 모듈, 커널(`Core`, `Theories`)만 import | `check.sh` 6단계 | 적용 |
@@ -200,7 +206,7 @@ Lean 쪽 규칙 (정독 노트 `lean.md`):
 - 정리는 `∀ (r : Reading) (v : Val)`로 한 번 증명하고, 각 법령 인스턴스는 적용만 합니다. `∀ r ∈ rs, P r`와 `rs.all P = true`의 동치 보조정리를 하나 둡니다.
 - 위임 같은 가정은 `axiom`이 아니라 정리의 가설이나 데이터 필드로 둡니다.
 - 공리가 늘면 빌드가 깨지게 합니다. 정독 노트는 `#print axioms`를 `#guard_msgs`로 고정하는 방법을 적었지만, 실제로는 모든 선언을 한 번에 보는 `#audit_axioms`로 구현했습니다. 그다음 CI가 `leanchecker --fresh`를 돌립니다.
-- (계획) 모듈 수천 개는 `module` 키워드와 최소 공개면(`@[expose]`)으로 하류 재빌드를 줄이고, `lean_lib` 루트를 위계별로 나눕니다.
+- 모듈 수천 개는 샤드 모듈(`KLawC/Shards/S*.lean`)로 묶었습니다. (계획) `module` 키워드와 최소 공개면(`@[expose]`)으로 하류 재빌드를 더 줄입니다.
 - 읽지 못한 문서: FPIL의 Structures·Type Classes 장(접근 오류), `decide` 도움말 전문. 이 부분에 기댄 규칙은 실제 툴체인으로 확인한 뒤에만 씁니다.
 
 ## 12. 검증 세분도 기준선 (법률·시행령·시행규칙 4,506건, 2026-12-09)

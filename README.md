@@ -24,13 +24,15 @@
 | 디렉터리 | 내용 |
 |---|---|
 | `ksem/` | 주 파이프라인(클라우드 판). 전처리, 링커, 문장 문법, IR 검사, Lean 생성 |
+| `ksem/kamend.py`, `ksem/fidelity.py` | 개정문을 이전 본문에 적용해 통합본과 대조, 규범 레코드가 원문 절과 맞는지 검사 |
 | `ksem/analysis.py` | 컴파일러 분석 기법 모음(문법 린트, SCC, 지배자, 도달 정의, Datalog, Farkas 인증서 등). 기법별 상태는 [docs/RIGOR.md](docs/RIGOR.md) 11절 |
 | `compiler/` | 맥 판 앞단과 링커. 실데이터에 맞춰 다듬었고 골격 인식률은 99.86%입니다. `ksem`과 N-버전 교차검증을 합니다 |
 | `lean/` | 손으로 쓴 Lean 커널과 증명 예시. `lake build` |
 | `pilot/` | v0.1 시범판. 헌법·국회법의 의결 정족수를 손으로 형식화했고, 실제 탄핵 표결 5건을 테스트로 씁니다 |
-| `tests/` | 회귀 테스트, 기법별 시험, 손으로 쓴 견본 XML |
+| `tests/` | 회귀 테스트, 기법별 시험, 손으로 쓴 견본 XML. `test_benchmark.py`는 합성 견본(`samples/sample_ext/`)으로 결함 종류별 재현율·정밀도와 증분 실행의 동치를 확인합니다 |
 | `scripts/check.sh` | 전체 검사. CI도 이 스크립트를 돌립니다 |
-| `docs/` | [RIGOR.md](docs/RIGOR.md)(엄밀성 설계), [REVIEW.md](docs/REVIEW.md)(검토 흐름), `reading/`(정독 노트) |
+| `scripts/render_review.py` | 발견을 검토 카드로 만들고, 두 스냅샷의 발견 차이를 보고합니다 |
+| `docs/` | [ROADMAP.md](docs/ROADMAP.md)(로드맵), [RIGOR.md](docs/RIGOR.md)(엄밀성 설계), [REVIEW.md](docs/REVIEW.md)(검토 흐름), `reading/`(정독 노트) |
 
 ## 컴파일러 로직 안내 (`ksem/`)
 
@@ -57,7 +59,7 @@
 |---|---|
 | `Core/Level.lean` | 위계(`Level`)와 상하 관계 `above`. 비반사성, 이행성 증명 |
 | `Core/Refs.lean` | 조문 트리(균형 BST `ATree`), 인용 `Ref`, `Ref.ok`(인용 대상이 있고 살아 있음). 링커 출력 전체를 이 판정으로 커널이 검사합니다 |
-| `Core/Deontic.lean` | 규범 = 양상, 행위, 조건 원자, 예외 원자. `clash`(충돌), `clash_all`(무조건 충돌), `consistent_of_check`(2^n 배정 열거로 "모든 상황에서 무모순" 증명) |
+| `Core/Deontic.lean` | 규범 = 양상, 행위, 조건 원자, 예외 원자. `clash`(충돌), `clash_all`(무조건 충돌), `consistent_of_check`(2^n 배정 열거로 "모든 상황에서 무모순" 증명), `clash_false_of_contra`(서로 반대인 조건 리터럴이 있으면 원자 수와 무관하게 무모순) |
 | `Core/Arith.lean` | 수치 구간 `Iv`, `disjoint_sound`(겹치지 않는 두 구간은 동시에 만족할 수 없음), 위계별 법률유보 타입 |
 | `Core/Farkas.lean` | 선형 제약의 Farkas 인증서 검사 `check`와 건전성 정리 `check_sound`. 파이썬이 찾은 기한·금액 모순을 커널이 다시 확인합니다 |
 | `Core/Fine.lean` | 과태료 금액과 상한 `Fine`, `Fine.all_within` |
@@ -65,9 +67,11 @@
 | `Core/OpenTexture.lean` | 불확정 개념을 해석하지 않은 상수로 두는 곳. `opaque`는 이 파일에서만 씁니다 |
 | `Theories/Fit.lean` | **일반 정리 `fit_resolves`**: "이 법에 적합하면 ~하여야 한다"는, '적합'이 금지 조건과 양립할 수 없다는 제약 아래서는 같은 법의 금지 규범과 *어떤 상황에서도* 충돌하지 않습니다. 열거 없이 한 번 증명하고, 생성된 `Checks/F*.lean`은 이 정리를 적용만 합니다 |
 | `Theories/Restrict.lean` | 행위 한정어 정리. 금지 쪽에만 있는 한정어가 있으면 의무를 지키면서 금지를 피하는 이행이 있고(`coexist`), 금지의 한정어가 모두 의무 쪽에 있으면 피할 수 없습니다(`unavoidable`) |
+| `Theories/DutyClash.lean` | 동시 이행 불가: 두 의무가 함께 적용되고 두 행위가 함께 이행될 수 없다는 제약이 있으면 두 의무를 모두 지키는 이행은 없습니다 |
+| `Theories/GraphCheck.lean` | 도달·고립 계산의 결정 함수. `check.sh` 7c가 파이썬 Datalog 결과와 맞대어 봅니다 |
 | `Theories/Consistency.lean` | 충돌은 `Bool` 계산 결과일 뿐입니다. 언제나 충돌하는 규범 쌍이 있어도(`conflicting_pair_exists`) Lean 논리에는 모순이 들어오지 않습니다 |
 | `Examples/Yaksa.lean` | 실제 예: 약사법 제21조의2제2항. ① 원자를 서로 독립으로 보면 충돌 증인이 있고, ② 적합 제약 아래서는 문법이 내는 **모든 읽기**에서 충돌이 없습니다 |
-| `AuditCmd.lean`, `Audit.lean` | 공리 감사. `KLawC`의 모든 선언이 `propext`, `Classical.choice`, `Quot.sound`만 쓰는지 빌드 중에 확인합니다 |
+| `AuditCmd.lean`, `Audit.lean` | 공리 감사. `KLawC`의 모든 선언이 `propext`, `Classical.choice`, `Quot.sound`만 쓰는지 빌드 중에 확인합니다. 생성 프로젝트는 모듈을 400개씩 샤드(`KLawC/Shards/S*.lean`)로 묶고 샤드마다 감사합니다 |
 
 모든 증명은 `sorry`와 `native_decide` 없이 커널 `decide`나 일반 정리로 닫힙니다.
 
@@ -84,8 +88,15 @@ cd /tmp/kx/lean && lake build
 # 커널·예시만
 cd lean && lake build
 
-# 검증 세분도 측정
+# 검증 세분도와 규범 레코드 충실도 측정
 python3 ksem/granularity.py /tmp/kx
+
+# 이전 실행과 견줘 바뀐 법령과 그것을 인용하는 법령만 알리고, 바뀐 것이 없으면 건너뜀
+python3 ksem/klawc.py all --raw tests/samples/sample --out /tmp/kx --incremental
+
+# 발견을 검토 카드로, 두 실행의 발견 차이를 보고서로
+python3 scripts/render_review.py --build /tmp/kx --out /tmp/kx/REVIEW_CARDS.md
+python3 scripts/render_review.py --diff /tmp/old /tmp/kx --out /tmp/diff.md
 ```
 
 실데이터는 `--raw <법령 body 디렉터리>`로 넣습니다. 자치법규는 `--context <법률 body>`로 상위법을 문맥으로 줍니다. 문장층 결과는 `ksem.py` 해시를 키로 캐시되므로, 검사 단계만 고치면 캐시를 그대로 다시 씁니다.

@@ -16,8 +16,28 @@ import collections
 import re
 
 
+_NORM_DOTS = str.maketrans("", "", "ㆍ·")
+_BASE_LAW_SUF_RX = re.compile(r"\s?(?:시행령|시행규칙)$")
+_PAREN_ROLE_RX = re.compile(r"/paren\d+.*$")
+_LAWNO_RX = re.compile(r"제\s?([\d\-]+)\s?호")
+_CONN_JOSA_RX = re.compile(r"^(?:및|또는|부터|까지|와|과|ㆍ|,|내지|이나|나)$")
+_LAW_KIND_END_RX = re.compile(r"(?:법|법률|령|규칙|규정|조례)$")
+_LAW_STRICT_END_RX = re.compile(r"[가-힣]{1,}(?:법|법률)$")
+_CTX_JOSA_RX = re.compile(r"^(?:및|또는|부터|까지|와|과|ㆍ|,|내지)?$")
+_BYEOLPYO_RX = re.compile(r"(별표|부표)(?:제)?(\d+)((?:의\d+)*)")
+_BYEOLJI_RX = re.compile(r"별지(?:제)?(\d+)호((?:의\d+)*)서식")
+_BYEOLPYO_HO_RX = re.compile(r"(?:별표|부표)제\d+호")
+_DEF_SCOPE_RX = re.compile(r"이\s?(장|절|관|조|항|편)에서")
+_THIS_LAW_END_RX = re.compile(r"이\s?(?:법|영|규칙|조례)에서\s?$")
+_PROV_JO_RX = re.compile(r"제\s?\d+\s?조")
+_ENDS_ESEO_RX = re.compile(r"에서\s?$")
+_DEF_VERB_RX = re.compile(r"(?:란|이란|라\s?함은|이라\s?함은|이란\s?|말한다)")
+
+
 def norm(name):
-    return re.sub(r"[\sㆍ·]", "", name or "")
+    if not name:
+        return ""
+    return "".join(name.translate(_NORM_DOTS).split())
 
 
 class Linker:
@@ -66,7 +86,7 @@ class Linker:
     def default_alias(self, law_id, word):
         """시행령·시행규칙의 관용 별칭 (정의가 없을 때의 기본값). '법' → 모법, '영' → 시행령."""
         name = self.laws.get(law_id, {}).get("이름", "")
-        base = re.sub(r"\s?(?:시행령|시행규칙)$", "", name)
+        base = _BASE_LAW_SUF_RX.sub("", name)
         if word == "법" and base != name:
             return self.by_name.get(norm(base), "PENDING:" + base)
         if word == "영":
@@ -86,7 +106,8 @@ class Linker:
         cur_paren, saved = None, None
         for ref in c.get("refs", []):
             k = ref["kind"]
-            m_p = re.search(r"/paren\d+.*$", ref.get("role", ""))
+            role_s = ref.get("role", "")
+            m_p = _PAREN_ROLE_RX.search(role_s) if "/paren" in role_s else None
             pid = m_p.group() if m_p else None
             rp = pid is not None
             if pid != cur_paren:
@@ -104,7 +125,7 @@ class Linker:
                 self.ref_results["LAW_" + ("OK" if tgt else "PENDING")] += 1
                 continue
             if k == "LAWNO":
-                m_no = re.search(r"제\s?([\d\-]+)\s?호", ref["text"])
+                m_no = _LAWNO_RX.search(ref["text"])
                 last_lawno = m_no.group(1).lstrip("0") if m_no else None
                 continue
             if k == "FORM":
@@ -113,7 +134,7 @@ class Linker:
                 if (pv.get("kind") in ("COMMA", "REF") or (pv.get("kind") == "WORD" and pv["text"] in ("및", "또는", "ㆍ"))) \
                         and last_ref and last_ref["law"] != cur_law:
                     fl = last_ref["law"]  # 나열 안에서 직전 다른 법령의 별표
-                if pv.get("kind") == "FORM" or re.match(r"부표", ref["text"]) and pv.get("kind") == "FORM":
+                if pv.get("kind") == "FORM" or (ref["text"].startswith("부표") and pv.get("kind") == "FORM"):
                     self.ref_results["FORM_SKIP"] += 1; continue  # '별지 제N호서식 부표 2' = 서식 안의 부표
                 if pv.get("kind") == "WORD":
                     al = self.aliases[cur_law].get(pv["text"]) or self.default_alias(cur_law, pv["text"])
@@ -158,7 +179,7 @@ class Linker:
             connected = bool(last_ref) and (
                 prev.get("kind") in ("REF", "COMMA")
                 or (prev.get("kind") == "WORD" and pt in ("및", "또는", "내지", "ㆍ", "그리고", "이나", "중"))
-                or re.match(r"^(?:및|또는|부터|까지|와|과|ㆍ|,|내지|이나|나)$", last_ref.get("josa") or "") is not None)
+                or _CONN_JOSA_RX.match(last_ref.get("josa") or "") is not None)
             explicit = prev.get("kind") in ("LAW", "SELF", "SAME")
             law = law_ctx
             # 부칙·별표 안의 참조는 본칙 심볼 테이블 밖 (별도 처리 대상)
@@ -171,8 +192,8 @@ class Linker:
                 special = last_ref["special"]
             if prev.get("kind") == "WORD" and not special:
                 al = self.aliases[cur_law].get(pt) or self.default_alias(cur_law, pt)
-                if not al and len(pt) >= 2 and re.search(r"(?:법|법률|령|규칙|규정|조례)$", pt) and pt not in ("이법",):
-                    al = self.by_name.get(norm(pt)) or ("PENDING:" + pt if re.search(r"[가-힣]{1,}(?:법|법률)$", pt) else None)
+                if not al and len(pt) >= 2 and _LAW_KIND_END_RX.search(pt) and pt not in ("이법",):
+                    al = self.by_name.get(norm(pt)) or ("PENDING:" + pt if _LAW_STRICT_END_RX.search(pt) else None)
                 if not al and pt in ("법", "영", "규칙", "시행령", "시행규칙"):
                     if pt in ("시행령", "시행규칙") and (law_ctx or last_ext):
                         basel = law_ctx or last_ext
@@ -222,7 +243,7 @@ class Linker:
             josa = ref.get("josa") or ""
             if law != cur_law:
                 last_ext = law
-            law_ctx = law if re.match(r"^(?:및|또는|부터|까지|와|과|ㆍ|,|내지)?$", josa) and law != cur_law else None
+            law_ctx = law if _CTX_JOSA_RX.match(josa) and law != cur_law else None
             jo_ctx = None; hang_ctx = None; annex_next = False
             last_ref = {"law": law, "조": jo, "항": hang, "호": ho, "목": mok, "josa": josa, "special": special}
             last_hang = hang
@@ -265,9 +286,9 @@ class Linker:
         if str(law).startswith("PENDING") or law not in self.laws:
             self.ref_results["FORM_PENDING"] += 1; return
         ann = self.laws[law].get("별표") or []
-        t = re.sub(r"\s", "", ref["text"])
-        m = re.match(r"(별표|부표)(?:제)?(\d+)((?:의\d+)*)", t) or re.match(r"별지(?:제)?(\d+)호((?:의\d+)*)서식", t)
-        if re.match(r"(?:별표|부표)제\d+호", t):  # '별표 제N호' = 별표 안의 N호 (별표 번호 아님)
+        t = "".join(ref["text"].split())
+        m = _BYEOLPYO_RX.match(t) or _BYEOLJI_RX.match(t)
+        if _BYEOLPYO_HO_RX.match(t):  # '별표 제N호' = 별표 안의 N호 (별표 번호 아님)
             self.ref_results["FORM_SKIP"] += 1; return
         if not m or not ann:
             self.ref_results["FORM_SKIP"] += 1; return
@@ -388,21 +409,22 @@ class Linker:
                 c = s["main"]
                 if c.get("modality") == "DEFINE" and c.get("term"):
                     scope = "law"
-                    m = re.search(r"이\s?(장|절|관|조|항|편)에서", c["core"])
+                    core_s = c["core"]
+                    m = _DEF_SCOPE_RX.search(core_s)
                     if m:
                         scope = m.group(1)
                     # '법 제N조…에서 "X"란' = 그 조문 안에서만 쓰는 정의 (조문 범위)
-                    qpos = min([i for i in (c["core"].find('"'), c["core"].find("“")) if i >= 0] or [len(c["core"])])
-                    head = c["core"][:qpos].strip()
-                    if scope == "law" and not re.search(r"이\s?(?:법|영|규칙|조례)에서\s?$", head) and (
-                            re.search(r"제\s?\d+\s?조", head) or re.search(r"에서\s?$", head)):
+                    qpos = min([i for i in (core_s.find('"'), core_s.find("“")) if i >= 0] or [len(core_s)])
+                    head = core_s[:qpos].strip()
+                    if scope == "law" and not _THIS_LAW_END_RX.search(head) and (
+                            _PROV_JO_RX.search(head) or _ENDS_ESEO_RX.search(head)):
                         scope = "provision:" + head
-                    if not re.search(r"(?:란|이란|라\s?함은|이라\s?함은|이란\s?|말한다)", c["core"]):
+                    if not _DEF_VERB_RX.search(core_s):
                         scope = "non-definition"
-                    self.definitions[(r["law"], c["term"])].append((r["id"], scope, c["core"]))
+                    self.definitions[(r["law"], c["term"])].append((r["id"], scope, core_s))
         for (law, term), defs in self.definitions.items():
             wide = [d for d in defs if d[1] == "law"]
-            texts = {re.sub(r"\s", "", d[2]) for d in wide}
+            texts = {"".join(d[2].split()) for d in wide}
             if len(wide) > 1 and len(texts) > 1:
                 self.diags.append({"code": "DEF_CONFLICT", "severity": "warning", "law": law, "term": term,
                                    "at": [d[0] for d in wide], "texts": [d[2][:120] for d in wide]})

@@ -269,9 +269,12 @@ def mfp(nodes, edges, transfer, meet, top, entry_val, entry, forward=True):
             succ[b].append(a); pred[a].append(b)
     IN = {n: top for n in nodes}
     OUT = {n: top for n in nodes}
-    work = deque(nodes)
+    ordered = list(nodes) if forward else list(reversed(list(nodes)))
+    work = deque(ordered)
+    in_work = set(ordered)
     while work:
         n = work.popleft()
+        in_work.discard(n)
         if n == entry:
             new_in = entry_val
         else:
@@ -283,7 +286,10 @@ def mfp(nodes, edges, transfer, meet, top, entry_val, entry, forward=True):
         new_out = transfer(n, new_in)
         if new_out != OUT[n]:
             OUT[n] = new_out
-            work.extend(s for s in succ[n] if s not in work)
+            for s in succ[n]:
+                if s not in in_work:
+                    work.append(s)
+                    in_work.add(s)
     return IN, OUT
 
 
@@ -381,9 +387,12 @@ def datalog(facts, rules):
             if ok and len(at[1]) == len(t):
                 yield from match(body, i + 1, e, delta_idx, delta)
 
+    # 안전성 검사 통과 규칙에서 부정 리터럴이 긍정 바인딩보다 앞에 와도 KeyError 가 나지 않도록 긍정 리터럴을 먼저 평가한다
+    ordered_rules = [(h, [x for x in b if x[0] != "not"] + [x for x in b if x[0] == "not"]) for h, b in rules]
+
     # 계층 순서(역위상 순서를 뒤집음)대로 평가
     for comp in reversed(comps):
-        crules = [r for r in rules if r[0][0] in comp]
+        crules = [r for r in ordered_rules if r[0][0] in comp]
         if not crules:
             continue
         delta = defaultdict(set)
@@ -418,11 +427,12 @@ def fourier_motzkin(cons, nvars):
     (Σλ_i a_i = 0, Σλ_i b_i < 0) 를 돌려준다. 해가 있으면 None. λ 는 Lean
     KLawC.Farkas.check 로 다시 확인한다. 변수가 적은 제약(기한·금액 몇 개)용이다."""
     m = len(cons)
+    nv = max([nvars] + [len(a) for a, _ in cons])
     rows = []
     for i, (a, b) in enumerate(cons):
         lam = [Fraction(0)] * m; lam[i] = Fraction(1)
-        rows.append(([Fraction(x) for x in a] + [Fraction(0)] * (nvars - len(a)), Fraction(b), lam))
-    for v in range(nvars):
+        rows.append(([Fraction(x) for x in a] + [Fraction(0)] * (nv - len(a)), Fraction(b), lam))
+    for v in range(nv):
         pos = [r for r in rows if r[0][v] > 0]
         neg = [r for r in rows if r[0][v] < 0]
         rest = [r for r in rows if r[0][v] == 0]
@@ -433,7 +443,7 @@ def fourier_motzkin(cons, nvars):
                 rest.append((a, cp * bp + cn * bn, [cp * x + cn * y for x, y in zip(lp, ln)]))
         rows = rest
     for a, b, lam in rows:
-        if b < 0:
+        if all(x == 0 for x in a) and b < 0:
             den = lcm(*[x.denominator for x in lam]) if lam else 1
             return [int(x * den) for x in lam]
     return None

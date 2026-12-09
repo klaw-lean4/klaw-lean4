@@ -50,6 +50,13 @@ SUBJ = re.compile(r"(?:은|는)$")
 NOT_SUBJ = re.compile(r"(?:에는|에서는|으로는|로는|와는|과는|하여는|에게는|까지는|부터는|외에는|이외에는|다음은|경우는|때는|하고는|에도는)$")
 EMBED_DELEG = re.compile(r"([가-힣ㆍ]*(?:대통령령|총리령|부령|령|규칙|조례|고시|훈령|예규|정관))(?:으로|로)\s?(?:따로\s?)?정하(?:는|여|고|며|되|ㄴ|도록)")
 ENUM = re.compile(r"다음\s?각\s?(?:호|목)|각\s?호의|각\s?목의|다음과\s?같다|다음의\s?(?:어느|각)")
+_GROUP_BELOW_RX = re.compile(r"이하\s?")
+_GROUP_ALIAS_RX = re.compile(r"(?:이)?라\s?한다|라고\s?한다|라\s?하되|이라\s?하고|라\s?하고")
+_GROUP_EXCL_RX = re.compile(r"제외한다$|제외하며|제외하고")
+_GROUP_INCL_RX = re.compile(r"포함한다$|포함하며|포함하고")
+_GROUP_GLOSS_RX = re.compile(r"말한다$")
+_DELEG_AUTH_RX = re.compile(r"([가-힣ㆍ]+?)(?:으로|로)\s?(?:따로\s?)?정한다$|([가-힣ㆍ]+?)(?:으로|로)\s?정하는\s?바에")
+_THIS_CASE_RX = re.compile(r"^이\s?경우")
 
 
 def surface(toks):
@@ -82,13 +89,13 @@ def group_parens(toks):
 def classify_group(inner):
     s = surface([t for t in inner if t.kind != "GROUP"])
     q = [t for t in inner if t.kind == "Q"]
-    if re.search(r"이하\s?", s) and q and re.search(r"(?:이)?라\s?한다|라고\s?한다|라\s?하되|이라\s?하고|라\s?하고", s):
+    if q and _GROUP_BELOW_RX.search(s) and _GROUP_ALIAS_RX.search(s):
         return {"kind": "ALIAS", "terms": [t.v for t in q]}
-    if re.search(r"제외한다$|제외하며|제외하고", s):
+    if _GROUP_EXCL_RX.search(s):
         return {"kind": "EXCLUDE", "text": s}
-    if re.search(r"포함한다$|포함하며|포함하고", s):
+    if _GROUP_INCL_RX.search(s):
         return {"kind": "INCLUDE", "text": s}
-    if re.search(r"말한다$", s):
+    if _GROUP_GLOSS_RX.search(s):
         return {"kind": "GLOSS", "text": s}
     return {"kind": "NOTE", "text": s}
 
@@ -158,6 +165,7 @@ def parse_clause(toks, want_ending=True):
                 prev = t
     collect_groups(toks)
     text = surface(core)
+    full_surf = surface(toks)
     decl_class = None
     if modality == "DECL":
         decl_class = lexicon.refine(text)
@@ -171,18 +179,18 @@ def parse_clause(toks, want_ending=True):
         "core": text,
         "refs": refs,
         "groups": groups,
-        "enum": bool(ENUM.search(surface(toks))),
+        "enum": bool(ENUM.search(full_surf)),
     }
     if modality == "DEFINE":
         q = [t for t in core if t.kind == "Q"]
         if q:
             node["term"] = q[0].v
     if modality == "DELEGATE":
-        m = re.search(r"([가-힣ㆍ]+?)(?:으로|로)\s?(?:따로\s?)?정한다$|([가-힣ㆍ]+?)(?:으로|로)\s?정하는\s?바에", text)
+        m = _DELEG_AUTH_RX.search(text)
         node["authority"] = (m.group(1) or m.group(2)) if m else None
     if modality == "DELEGATE_PERSON":
         node["authority"] = subject
-    node["embedded_delegations"] = [m.group(1) for m in EMBED_DELEG.finditer(surface(toks))]
+    node["embedded_delegations"] = [m.group(1) for m in EMBED_DELEG.finditer(full_surf)]
     return node
 
 
@@ -235,7 +243,7 @@ def parse_unit(u):
             main = parse_clause(parts[0], want_ending=not is_item)
             rel = "MAIN"
             first = surface(parts[0][:2])
-            if si > 0 and re.match(r"^이\s?경우", first):
+            if si > 0 and _THIS_CASE_RX.match(first):
                 rel = "THIS_CASE"
             elif si > 0:
                 rel = "NEXT"

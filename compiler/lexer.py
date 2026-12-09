@@ -72,22 +72,32 @@ MASTER = re.compile(
 TAIL = re.compile(r"(?:(?!제\s?\d)(?!별[표지])(?![가나다라마바사아자차카타파하]목)[가-힣])*")  # 토큰 바로 뒤에 붙은 조사
 
 
+_PARSE_JO_RX = re.compile(r"제(\d+)조((?:의\d+)*)")
+_PARSE_HANG_RX = re.compile(r"제(\d+)항")
+_PARSE_HO_RX = re.compile(r"제(\d+)호((?:의\d+)*)")
+_PARSE_MOK_RX = re.compile(r"(?:^|[조항호])([가나다라마바사아자차카타파하])목((?:의\d+)*)")
+_PARSE_PART_RX = re.compile(r"(본문|단서|전단|후단|각호외의부분|각목외의부분|각호|각목)$")
+_NON_WS_RX = re.compile(r"\S+")
+_DIGIT_DOT_RX = re.compile(r"\d\.$")
+_STRAY_REF_RX = re.compile(r"제\s?\d+\s?[조항호]")
+
+
 def parse_ref(s):
-    s2 = re.sub(r"\s", "", s)
+    s2 = "".join(s.split())
     d = {}
-    m = re.search(r"제(\d+)조((?:의\d+)*)", s2)
+    m = _PARSE_JO_RX.search(s2)
     if m:
         d["조"] = m.group(1) + (m.group(2).replace("의", "-") if m.group(2) else "")
-    m = re.search(r"제(\d+)항", s2)
+    m = _PARSE_HANG_RX.search(s2)
     if m:
         d["항"] = int(m.group(1))
-    m = re.search(r"제(\d+)호((?:의\d+)*)", s2)
+    m = _PARSE_HO_RX.search(s2)
     if m:
         d["호"] = m.group(1) + (m.group(2).replace("의", "-") if m.group(2) else "")
-    m = re.search(r"(?:^|[조항호])([가나다라마바사아자차카타파하])목((?:의\d+)*)", s2)
+    m = _PARSE_MOK_RX.search(s2)
     if m:
         d["목"] = m.group(1) + (m.group(2).replace("의", "-") if m.group(2) else "")
-    m = re.search(r"(본문|단서|전단|후단|각호외의부분|각목외의부분|각호|각목)$", s2)
+    m = _PARSE_PART_RX.search(s2)
     if m:
         d["부분"] = m.group(1)
     return d
@@ -100,11 +110,11 @@ HANJA_GLOSS = re.compile(r"\(([\u4e00-\u9fff\u3400-\u4dbf]+(?:[ㆍ·,\s][\u4e00-
 
 def normalize(text):
     """렉싱 전 정규화: 수식·표 이미지 → [수식], 한자 병기 제거(어절 안 괄호)."""
-    t = IMG.sub(" [수식] ", text)
+    t = IMG.sub(" [수식] ", text) if "<img" in text else text
     t = BOX.sub(" ", t)
-    t = HANJA_GLOSS.sub("", t)
-    t = re.sub(r"\s+", " ", t).strip()
-    return t
+    if "(" in t:
+        t = HANJA_GLOSS.sub("", t)
+    return " ".join(t.split())
 
 
 def lex(text):
@@ -114,12 +124,12 @@ def lex(text):
     n = len(text)
 
     def words(seg, base):
-        for m in re.finditer(r"\S+", seg):
+        for m in _NON_WS_RX.finditer(seg):
             w = m.group()
             if w in (",", "，"):
                 toks.append(Tok("COMMA", w, pos=base + m.start()))
                 continue
-            end = w.endswith(".") and not re.search(r"\d\.$", w)
+            end = w.endswith(".") and not _DIGIT_DOT_RX.search(w)
             if end:
                 w = w[:-1]
             comma = w.endswith(",")
@@ -176,6 +186,6 @@ def stray_refs(toks):
     """참조처럼 보이지만 REF 토큰으로 소비되지 않은 조각 (렉싱 실패 지표)."""
     bad = []
     for t in toks:
-        if t.kind == "WORD" and re.search(r"제\s?\d+\s?[조항호]", t.text):
+        if t.kind == "WORD" and "제" in t.text and _STRAY_REF_RX.search(t.text):
             bad.append(t.text)
     return bad

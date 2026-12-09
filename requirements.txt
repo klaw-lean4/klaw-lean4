@@ -1,2 +1,4 @@
 kiwipiepy==0.25.1
 kiwipiepy_model==0.25.0
+lxml>=5.0
+orjson>=3.9
