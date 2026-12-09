@@ -33,4 +33,27 @@ theorem unavoidable (Ra Rb : List Nat) (h : covers Ra Rb = true) :
   intro x hx
   exact ha x (by simpa using h x hx)
 
+/-! ## 수치 한정어: 구간
+
+"30일 이내에 신고하여야 한다"와 "10일 이내에는 신고할 수 없다"처럼 한정어가 기간·금액 구간이면,
+문자열이 아니라 구간으로 비교한다. 이행 한 번은 값 `t` 하나다. 의무 구간 `[la, ha]`가 금지 구간 `[lb, hb]`에
+포함되지 않으면 의무 구간 안, 금지 구간 밖인 `t`가 있고, 그 `t`로 이행하면 둘 다 지킨다.
+생성 코드는 그런 `t`를 파이썬이 골라 적고 커널이 `decide`로 확인한다. 포함되면 모든 이행이 금지에 걸린다(`window_unavoidable`). -/
+
+/-- `t`가 구간 `[lo, hi]` 안인가 (`hi = none`이면 위로 열림). -/
+def inW (lo : Nat) (hi : Option Nat) (t : Nat) : Bool :=
+  decide (lo ≤ t) && (match hi with | none => true | some h => decide (t ≤ h))
+
+/-- 구간 포함 `[la, ha] ⊆ [lb, hb]`. -/
+def subW (la : Nat) (ha : Option Nat) (lb : Nat) (hb : Option Nat) : Bool :=
+  decide (lb ≤ la) && (match hb, ha with
+    | none, _ => true
+    | some _, none => false
+    | some b, some a => decide (a ≤ b))
+
+theorem window_unavoidable (la lb : Nat) (ha hb : Option Nat) (h : subW la ha lb hb = true) :
+    ∀ t, inW la ha t = true → inW lb hb t = true := by
+  intro t ht
+  cases ha <;> cases hb <;> simp_all [inW, subW] <;> omega
+
 end KLawC.Restrict
