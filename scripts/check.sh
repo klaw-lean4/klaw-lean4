@@ -45,6 +45,7 @@ out=$(mktemp -d)
 python3 ksem/klawc.py all --raw tests/samples/sample --out "$out" > "$out/log.txt" 2>&1 || { cat "$out/log.txt"; fail=1; }
 (cd "$out/lean" && lake build 2>&1) > "$out/lake.txt"
 grep -q "axiom audit ok" "$out/lake.txt" || { tail -20 "$out/lake.txt"; echo "FAIL: 생성 프로젝트 감사"; fail=1; }
+python3 ksem/granularity.py "$out" --jobs 1 > "$out/granularity.json" || { echo "FAIL: 세분도 측정"; fail=1; }
 
 echo "== 7. 시범판 빌드"
 (cd pilot && lake build 2>&1 | tail -1) | grep -q "successfully" || { echo "FAIL: pilot"; fail=1; }
