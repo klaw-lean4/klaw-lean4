@@ -226,6 +226,14 @@ _pl5["kind"] = "법률"
 _dl3["annexes"][0]["text"] = "┃가. 신고 위반 │법 제99조 │400만원 ┃"
 _fs5 = kfine.check_fines([_pl5, _dl3], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])
 assert [(f["amount"], f["cap"], f["src"], f["ambiguous"]) for f in _fs5] == [(4_000_000, 5_000_000, "annex-row", True)], _fs5
+# 표지 없이 빈 줄로만 나뉜 두 행: 금액 줄에 적힌 근거 조를 쓴다 (#43 리뷰 반례)
+_pl7 = L("47", "근거시험법", [A(10000, "제10조 ① 50만원 이하의 과태료를 부과한다."), A(12000, "제12조 ① 300만원 이하의 과태료를 부과한다.")])
+_pl7["kind"] = "법률"
+_dl3["annexes"][0]["text"] = "┃ 신고 위반 │법 제10조제1항 │60만원 ┃\n\n┃ 관리 위반 │법 제12조제1항 │300만원 ┃"
+_fs7 = kfine.check_fines([_pl7, _dl3], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])
+assert all(f["cap"] == max(f["row_caps"]) for f in _fs7 + _fs5 if f["src"] == "annex-row")
+assert not kfine._ROW_MARK_RX.match(" 거. 신고 ")
+assert sorted((f["amount"], f["cap"], f["ambiguous"]) for f in _fs7) == [(600_000, 500_000, False), (3_000_000, 3_000_000, False)], _fs7
 # 근거 칸이 항까지 적으면 그 항의 상한만 쓴다 (#39 3번: 수목원정원법 제24조② 10만원이 조 최댓값 100만원으로 잡히던 것)
 _pl6 = L("46", "근거시험법", [A(99000, "제99조", [P(1, "① 500만원 이하의 과태료를 부과한다."), P(2, "② 300만원 이하의 과태료를 부과한다.")])])
 _pl6["kind"] = "법률"

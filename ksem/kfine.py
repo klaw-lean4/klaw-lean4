@@ -144,7 +144,7 @@ def table_fines(table):
 
 _RULE_RX = re.compile(r"[─━┼┠┨├┤┌┐└┘]{3,}")
 
-_ROW_MARK_RX = re.compile(r"\s*(?:[가-하]|\d{1,3})(?:\.|\))\s")
+_ROW_MARK_RX = re.compile(r"\s*(?:[가나다라마바사아자차카타파하]|\d{1,3})(?:\.|\))\s")  # 항목 표지 글자 14자만 (#43 리뷰)
 
 def row_span(table, pos, lines=None):
     """pos 가 든 표 행의 줄 범위 (lo, hi). row_text 와 같은 규칙."""
@@ -228,6 +228,10 @@ def parent_cites(text, codes=(), with_paras=False):
             out.append((nxt, _paras_at(text, n.end()) if n.group(1) != "부터" else None))
             cur, pos = nxt, end
     return out if with_paras else [c for c, _ in out]
+def cited_codes(text):
+    """본문이 인용한 조 번호들: '법 제N조'(이어지는 조 포함)와 '「X」 제N조'. 법령 이름은 구분하지 않는다."""
+    return parent_cites(text) + [int(m.group(2)) * 1000 + int(m.group(3) or 0) for m in CITED_LAW.finditer(text)]
+
 ANNEX_REF = re.compile(r"(?<![가-힣])별표\s*(\d+)(?:\s*의\s*(\d+))?")
 LOCAL_FACILITY = 500_000       # 지방자치법 제156조제2항: 공공시설 부정사용
 LOCAL_ORDINANCE = 10_000_000   # 지방자치법 제34조제1항: 조례 위반 과태료
@@ -335,9 +339,17 @@ def check_fines(laws, level_of, units):
                 # 행의 근거 칸('법 제98조의2제1호')이 가리키는 조의 상한이 있으면 그것을 쓴다 (#28)
                 row = row_text(ax["text"], pos, tlines)
                 rcaps = unit_caps(row, parent) if CITED_PARENT.search(row) or CITED_LAW.search(row) else []
+                # 행에 서로 다른 근거 조가 둘 이상이면 빈 줄로만 나뉜 두 행이 이어졌을 수 있다(표지 없는 표).
+                # 그때는 금액이 있는 물리 줄에 적힌 근거 조를 먼저 쓰고, 그 줄에 근거가 없을 때만 행 전체를 쓴다 (#43 리뷰)
+                lo, hi = row_span(ax["text"], pos, tlines)  # 이어 붙인 행 글은 칸이 붙어 '…항법 제' 를 놓치므로 물리 줄마다 센다
+                if len({c for ln in tlines[lo:hi + 1] for c in cited_codes(ln)}) > 1:
+                    line = tlines[ax["text"].count("\n", 0, pos)]
+                    if cited_codes(line):
+                        rcaps = unit_caps(line, parent) or rcaps
+                        row = line
                 # 상한이 둘 이상이면 대개 근거 조 하나의 항마다 상한이 다른 경우다('법 제69조제1항제6호' → 300만·500만,
                 # 조 단위로 모으기 때문). 가장 큰 값을 쓰고 ambiguous 로 표시한다: 위반 판정은 모든 상한을 넘을 때만 확정이다
-                if rcaps:
+                if rcaps:  # annex-row 에서는 늘 cap == max(row_caps)
                     rcap, rsrc, ramb = max(rcaps), "annex-row", len(set(rcaps)) > 1
                 else:
                     if cap is None:
