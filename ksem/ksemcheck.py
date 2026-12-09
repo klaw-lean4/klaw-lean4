@@ -159,6 +159,8 @@ UNIT = {"년": ("month", 12), "개월": ("month", 1), "월": ("month", 1), "주"
         "백만원": ("won", 10 ** 6), "만원": ("won", 10 ** 4), "천원": ("won", 1000), "원": ("won", 1),
         "명": ("person", 1), "퍼센트": ("ratio", None), "%": ("ratio", None)}
 
+QTY_DROPPED = 0  # quantities_ex가 버린 수치 구간 수 (작업자 프로세스별 delta로 추적)
+
 def quantities_ex(text):
     """절 하나의 수치 조건 → {단위종류: (lo, hi, lo_open, hi_open)} (Fraction, hi None = 열림)."""
     out = {}
@@ -216,8 +218,11 @@ def quantities_ex(text):
         put("ratio", lo, hi, rel == "초과", rel == "미만")
     # 관계어 없는 값이 한 절에 둘 이상이면 범위가 아니라 목록("홍보 3명, 통계 1명 …")이다. 한 절 안에서
     # 구간이 비면 분석이 틀린 것이다. 둘 다 버린다(모르는 것은 비교하지 않는다).
-    return {k: v for k, v in out.items()
+    kept = {k: v for k, v in out.items()
             if exact[k] < 2 and (v[1] is None or v[0] < v[1] or (v[0] == v[1] and not v[2] and not v[3]))}
+    global QTY_DROPPED
+    QTY_DROPPED += len(out) - len(kept)
+    return kept
 
 def quantities(text):
     """닫힌 구간(lo, hi)만 돌려주는 호환 래퍼."""
@@ -529,7 +534,7 @@ def sem_law(law):
 
 def new_stats():
     return {"unit": Counter(), "level": Counter(), "mod": Counter(), "rule": Counter(), "fail": Counter(),
-            "tail": Counter(), "at": Counter(), "tags": Counter(), "ambiguous": 0, "trunc": 0, "unused_defs": 0, "use_before_def": 0, "examples": defaultdict(list)}
+            "tail": Counter(), "at": Counter(), "tags": Counter(), "ambiguous": 0, "trunc": 0, "unused_defs": 0, "use_before_def": 0, "qty_drop": 0, "examples": defaultdict(list)}
 
 _DEF_QT_RX = re.compile(r"^\s*(?:\d+\.\s*)?[\"“]([^\"”]{1,60})[\"”]")
 _SKIP_TITLE_RX = re.compile(r"목적|정의|시행일|적용\s*범위")
@@ -632,8 +637,10 @@ def _worker(job):
                     f.write(_dumps_bytes_line({"_meta": True, "sha256": law["sha256"], "version": VERSION}))
                     f.writelines(_dumps_bytes_line(r) for r in res)
                 os.replace(path + ".tmp", path)
+        q0 = QTY_DROPPED  # 모듈 카운터 delta: 이 법령의 law_records(→quantities_ex)가 버린 구간 수
         recs = law_records(law, res, ctx)
         st = _stats(law, res, ctx["level"])
+        st["qty_drop"] = QTY_DROPPED - q0
         st["examples"] = dict(st["examples"])
         return law["id"], st, recs, cached, None, _knp.pop_new_templates()
     except Exception as e:  # 한 법령의 실패가 전체를 멈추지 않게. 실패도 결과다.
@@ -668,9 +675,10 @@ def propagate_junyong(laws, junyong, out, chains=None):
             edges[(j["src"], j["src_art"], j["src_para"], j["dst"], j["dst_art"], j["dst_para"])] = j
     files, n_moved, serial = {}, 0, 10_000_000
     dst_cache = {}
-    def sub(x, subs):
+    audit = []  # 실제로 발화된 치환의 감사 추적: 복합명사 손상 등을 사후 검증한다
+    def sub(x, subs, tag=None):
         if isinstance(x, list):
-            return [sub(i, subs) for i in x]
+            return [sub(i, subs, tag) for i in x]
         if isinstance(x, str):
             pairs = sorted({a: b for a, b in subs if a}.items(), key=lambda kv: -len(kv[0]))
             if not pairs:
@@ -678,7 +686,11 @@ def propagate_junyong(laws, junyong, out, chains=None):
             mp = dict(pairs)
             pats = [re.escape(a) + (r"(?![서원관소청실표권금비율])" if re.search(r"[가-힣]$", a) else "") for a, _ in pairs]
             rx = re.compile("|".join(pats))
-            return rx.sub(lambda m: mp[m.group(0)], x)
+            def rep(m):
+                if tag is not None:
+                    audit.append({"field": tag, "before": x, "match": m.group(0), "replaced": mp[m.group(0)]})
+                return mp[m.group(0)]
+            return rx.sub(rep, x)
         return x
     for key, j in sorted(edges.items()):
         dst_id = j["dst"]
@@ -694,10 +706,14 @@ def propagate_junyong(laws, junyong, out, chains=None):
         if res is None:
             continue
         subres = []
+        a0 = len(audit)
         for r in res:
             if r.get("ok") and r["art"] == j["dst_art"] and r["unit"] in ("article", "para") and (not j["dst_para"] or r["para"] == j["dst_para"]):
-                irs = [{**ir, **{k: sub(ir.get(k), j["subs"]) for k in ("subj", "obj", "verb", "conds", "args", "excs") if k in ir}} for ir in r.get("ir", [])]
-                subres.append({**r, "art": j["src_art"], "para": j["src_para"], "ir": irs, "text": sub(r.get("text", ""), j["subs"])})
+                irs = [{**ir, **{k: sub(ir.get(k), j["subs"], k) for k in ("subj", "obj", "verb", "conds", "args", "excs") if k in ir}} for ir in r.get("ir", [])]
+                subres.append({**r, "art": j["src_art"], "para": j["src_para"], "ir": irs, "text": sub(r.get("text", ""), j["subs"], "text")})
+        for e in audit[a0:]:
+            e.update({"src": j["src"], "src_art": j["src_art"], "src_para": j["src_para"],
+                      "dst": j["dst"], "dst_art": j["dst_art"], "dst_para": j["dst_para"]})
         if not subres:
             continue
         src = byid[j["src"]]
@@ -713,6 +729,10 @@ def propagate_junyong(laws, junyong, out, chains=None):
             n_moved += 1
     for f in files.values():
         f.close()
+    if audit:
+        with open(os.path.join(out, "junyong_audit.jsonl"), "w", encoding="utf-8") as f:
+            for e in audit:
+                f.write(_dumps_line(e))
     return n_moved
 
 def _ctx_sig(ctx):
@@ -760,6 +780,7 @@ def run_sem(laws, out, jobs=None, chains=None):
         total["ambiguous"] += st["ambiguous"]
         total["trunc"] += st["trunc"]
         total["unused_defs"] += st["unused_defs"]; total["use_before_def"] += st["use_before_def"]
+        total["qty_drop"] += st.get("qty_drop", 0)  # 구버전 rec_cache 통계에는 이 키가 없다
         for k, v in st["examples"].items():
             if len(total["examples"][k]) < 40:
                 total["examples"][k] += v
@@ -862,7 +883,8 @@ def coverage(total, errors):
             "by_unit": dict(unit), "by_level": dict(level), "by_mod": dict(total["mod"].most_common()),
             "by_rule": dict(total["rule"].most_common()), "ambiguous": total["ambiguous"],
             "readings_truncated": total["trunc"], "unused_definitions": total["unused_defs"],
-            "use_before_definition": total["use_before_def"], "np_layer": _knp.available(),
+            "use_before_definition": total["use_before_def"], "qty_intervals_dropped": total["qty_drop"],
+            "np_layer": _knp.available(),
             "fail_reason": dict(total["fail"].most_common()),
             "next_grammar_work": {"unknown_predicate_tails": total["tail"].most_common(60),
                                   "grammar_stuck_words": total["at"].most_common(60),
