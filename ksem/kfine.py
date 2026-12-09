@@ -151,14 +151,18 @@ def row_text(table, pos):
     i = table.count("\n", 0, pos)
     if not _BORDER_RX.search(lines[i]):
         return lines[i]
+    # 원문 표는 줄 사이에 빈 줄이 끼어 있다 ('…│법 제98조의 │…\n\n\n…│2제1호 │…'): 빈 줄은 건너뛰고 잇는다
+    blank = lambda ln: not ln.strip()
     lo = i
-    while lo > 0 and not _RULE_RX.search(lines[lo - 1]) and _BORDER_RX.search(lines[lo - 1]):
+    while lo > 0 and not _RULE_RX.search(lines[lo - 1]) and (_BORDER_RX.search(lines[lo - 1]) or blank(lines[lo - 1])):
         lo -= 1
     hi = i
-    while hi + 1 < len(lines) and not _RULE_RX.search(lines[hi + 1]) and _BORDER_RX.search(lines[hi + 1]):
+    while hi + 1 < len(lines) and not _RULE_RX.search(lines[hi + 1]) and (_BORDER_RX.search(lines[hi + 1]) or blank(lines[hi + 1])):
         hi += 1
     cells = defaultdict(str)
     for ln in lines[lo:hi + 1]:
+        if blank(ln):
+            continue
         for k, c in enumerate(_BORDER_RX.split(ln)):
             cells[k] += c.strip()
     return " │ ".join(cells[k] for k in sorted(cells))
