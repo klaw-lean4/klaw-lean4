@@ -1384,6 +1384,11 @@ def main():
     import ktax
     tabs, tmods, tst = ktax.run(laws, a.out, None if a.no_lean else write_if_changed)
     mods += tmods
+    import kcap
+    cps, cwhy, cmods = kcap.run(laws, a.out, None if a.no_lean else write_if_changed)
+    mods += cmods
+    print(f"[4c cap] 한도를 둔 위임 {len(cps)}쌍 대조, 한도 위반 {sum(not c['ok'] for c in cps)}"
+          + (" (짝짓지 못함: " + ", ".join(f"{k} {v}" for k, v in sorted(cwhy.items())) + ")" if cwhy else ""))
     tg = Counter(f"{f['grade']}/{f['kind']}" for t in tabs for f in t["faults"])
     print(f"[4b tax] 누진 구간표 {tst['tables']}개 중 {tst['read']}개 형식화 ({tst['rows']}행, 못 읽은 행 {tst['row_failed']}), "
           f"결함 {tst['faults']}" + (": " + ", ".join(f"{k} {v}" for k, v in sorted(tg.items())) if tg else ""))

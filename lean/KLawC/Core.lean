@@ -7,3 +7,4 @@ import KLawC.Core.Fine
 import KLawC.Core.OpenTexture
 import KLawC.Core.Farkas
 import KLawC.Core.Bracket
+import KLawC.Core.Cap
