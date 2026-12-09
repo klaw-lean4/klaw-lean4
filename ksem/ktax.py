@@ -3,12 +3,15 @@
 세율표·공제표·지급률표처럼 "과세표준 구간 → 기본액 + 초과분 × 비율" 로 된 상자 그림 표를 읽어
 행마다 (하한, 상한, 기본액, 기준액, 비율) 을 뽑고, 두 가지를 Lean 커널로 확인한다.
 
-  1. 이웃한 행의 구간이 이어진다: 앞 행의 상한 = 뒷 행의 하한 (끊기거나 겹치면 bracketGap)
+  1. 이웃한 행의 구간이 이어진다: 앞 행의 상한 = 뒷 행의 하한이고, 경계 종류가 (이하, 초과) 또는
+     (미만, 이상) 이라 경계 금액이 정확히 한 행에만 든다 (끊기거나 겹치면 bracketGap)
   2. 경계에서 두 행이 같은 값을 준다: 앞 행 식(경계) = 뒷 행 식(경계) (어긋나면 bracketJump)
 
 누진표의 기본액은 앞 구간까지의 누적액이라 정상이면 2 가 성립한다. 성립하지 않는 경계는
 "구간 경계 X원에서 앞 행 식은 P원, 뒷 행 식은 Q원을 준다" 는 사실만 적는다.
-식을 읽지 못한 행은 버리지 않고 형식화 실패(reason)로 센다.
+식을 읽지 못한 행은 버리지 않고 형식화 실패(reason)로 센다. 구간 칸과 비율·초과 문구가 있는데
+누진 꼴로 읽지 못한 상자도 표 단위 실패(notProgressive)로 남긴다. 범위는 조문 본문 안의 상자 그림 표이고
+별표(별도 파일)는 보지 않는다.
 """
 import json
 import os
@@ -51,7 +54,7 @@ def krw(s):
 NUMK = r"\d[\d,.]*\s?(?:[조억천백십만]\s?(?:\d[\d,.]*\s?)?)*"
 MONEY = re.compile(r"(?<![\d,.])(" + NUMK + r")원")
 BOUND = re.compile(r"(?<![\d,.])(" + NUMK + r")원\s*(이하|초과|이상|미만)")
-RATE = re.compile(r"(?<![\d,.])(\d[\d,]*\s*[천만]?)\s*분\s*의\s*(\d+(?:\.\d+)?)|(?<![\d,.])(\d+(?:\.\d+)?)\s*퍼센트")
+RATE = re.compile(r"(?<![\d,.])(\d[\d,]*\s*[천만]?)\s*분\s*의\s*(\d+(?:\.\d+)?)|(?<![\d,.])(\d+(?:\.\d+)?)\s*(?:퍼센트|%|％)")
 THRESH = re.compile(r"(?<![\d,.])(" + NUMK + r")원\s*(?:을|를)?\s*초과\s*(?:하는\s*)?금액\s*의")
 BASE = re.compile(r"^\s*\(?\s*(" + NUMK + r")원\s*\+")
 
@@ -87,10 +90,24 @@ def parse_range(cell):
     return out
 
 
+def norm_formula(cell):
+    """곱셈 꼴을 '…원을 초과하는 금액의 비율' 꼴로 맞춘다.
+    '(5천만원을 초과하는 초과배당금액 × 100분의 24)', '(과세표준 - 5천만원) × 24퍼센트', '5천만원 초과액 × 24퍼센트',
+    '초과배당금액 × 100분의 14' (금액 전체에 비율)."""
+    t = cell.replace("＋", "+").replace("－", "-").replace("×", "x").replace("Ｘ", "x")
+    t = re.sub(r"\s+", " ", t).strip()
+    t = re.sub(r"(" + NUMK + r")원\s*(?:을|를)?\s*초과하는\s*[가-힣]*금액\s*x\s*", r"\1원을 초과하는 금액의 ", t)
+    t = re.sub(r"[(\[]\s*[가-힣]+\s*-\s*(" + NUMK + r")원\s*[)\]]\s*x\s*", r"\1원을 초과하는 금액의 ", t)
+    t = re.sub(r"(" + NUMK + r")원\s*초과(?:액|분)\s*\)?\s*(?:x|의)\s*", r"\1원을 초과하는 금액의 ", t)
+    t = re.sub(r"(?<![\d,.원])([가-힣]*금액|과세표준)\s*x\s*(?=\d)", r"\1의 ", t)
+    return t
+
+
 def parse_formula(cell, header, lo):
     """세율 칸 → (base, thr, num, den) 또는 (None, 이유)."""
-    t = cell.replace("＋", "+").replace("－", "-").replace("×", "x")
-    t = re.sub(r"\s+", " ", t).strip()
+    t = norm_formula(cell)
+    if re.search(r"\d\s+\d", t):
+        return None, "splitNumber"  # 줄바꿈으로 숫자가 갈렸는데 이어 붙이지 못함
     rates = list(RATE.finditer(t))
     if len(rates) > 1:
         return None, "rate>1"
@@ -155,7 +172,7 @@ def rows_of(box):
             continue
         if cur and len(cells) >= 2 and cells[-2]:
             acc = " ".join(c[-2] for c in cur if len(c) >= 2)
-            if _closed(acc) or (_opens(acc) and _opens(cells[-2])):
+            if _closed(acc) or (_opens(acc) and _opens(cells[-2])) or (not BOUND.search(acc) and BOUND.search(cells[-2])):
                 groups.append(cur)
                 cur = []
         cur.append(cells)
@@ -164,8 +181,19 @@ def rows_of(box):
     out = []
     for g in groups:
         n = max(len(c) for c in g)
-        out.append([re.sub(r"\s+", " ", " ".join(c[i] for c in g if i < len(c))).strip() for i in range(n)])
+        out.append([_join([c[i] for c in g if i < len(c)]) for i in range(n)])
     return out
+
+
+def _join(parts):
+    """한 칸의 여러 줄을 잇는다. 숫자 중간에서 줄이 바뀐 경우('100분의 4' / '2)')는 띄우지 않는다."""
+    s = ""
+    for p in parts:
+        if not p:
+            continue
+        s = s + p if re.search(r"[\d,]$", s) and re.match(r"\d", p) else (s + " " + p if s else p)
+    s = re.sub(r"원\s*(이|초|미)\s+(하|과|상|만)(?![가-힣])", r"원 \1\2", s)  # '500억원 이 하' 처럼 줄이 갈린 경계어
+    return re.sub(r"\s+", " ", s).strip()
 
 
 def read_table(box):
@@ -180,7 +208,12 @@ def read_table(box):
             head.append(r)
             continue
         data.append((r, rg))
-    if len(data) < 2 or not any(THRESH.search(r[-1].replace("＋", "+")) for r, _ in data):
+    if len(data) < 2:
+        return None
+    if not any(THRESH.search(norm_formula(r[-1])) for r, _ in data):
+        # 구간 칸이 둘 이상 읽히고 식 칸에 비율과 '초과' 가 있으면 누진표 후보인데 꼴을 못 읽은 것이다
+        if sum(1 for _, rg in data if rg) >= 2 and any(RATE.search(r[-1]) for r, _ in data) and any("초과" in r[-1] for r, _ in data):
+            return {"header": "", "rows": [], "failed": [{"row": -1, "reason": "notProgressive", "text": data[0][0][-1]}]}
         return None
     header = " ".join(h[-2] for h in head).strip("<> ")
     rows, failed = [], []
@@ -193,7 +226,7 @@ def read_table(box):
             failed.append({"row": k, "reason": why, "text": r[-1]})
             continue
         base, thr, num, den = f
-        rows.append({**rg, "base": base, "thr": thr, "num": num, "den": den, "range_text": r[-2], "formula_text": r[-1]})
+        rows.append({**rg, "lo_in": rg["lo_kind"] != "초과", "hi_in": rg["hi_kind"] == "이하", "base": base, "thr": thr, "num": num, "den": den, "range_text": r[-2], "formula_text": r[-1]})
     return {"header": header, "rows": rows, "failed": failed}
 
 
@@ -214,6 +247,11 @@ def check(tab):
         if a["hi"] != c["lo"]:
             faults.append({"kind": "bracketGap", "row": k,
                            "msg": f"{k + 1}행 상한 {a['hi']}원과 {k + 2}행 하한 {c['lo']}원이 다르다"})
+            continue
+        if a["hi_in"] == c["lo_in"]:
+            faults.append({"kind": "bracketGap", "row": k,
+                           "msg": f"경계 {c['lo']:,}원이 {k + 1}행 '{a['hi_kind']}'와 {k + 2}행 '{c['lo_kind']}'에 "
+                                  + ("둘 다 든다" if a["hi_in"] else "어느 쪽에도 들지 않는다")})
             continue
         b = c["lo"]
         if scaled(a, b) * c["den"] != scaled(c, b) * a["den"]:
@@ -268,7 +306,8 @@ def scan(laws):
 
 def lean_row(r):
     hi = f"some {r['hi']}" if r["hi"] is not None else "none"
-    return f"⟨{r['lo']}, {hi}, {r['base']}, {r['thr']}, {r['num']}, {r['den']}⟩"
+    b = lambda x: "true" if x else "false"
+    return f"⟨{r['lo']}, {hi}, {r['base']}, {r['thr']}, {r['num']}, {r['den']}, {b(r['lo_in'])}, {b(r['hi_in'])}⟩"
 
 
 def emit(tables, out, write_if_changed):
@@ -296,14 +335,14 @@ def emit(tables, out, write_if_changed):
                 continue
             for f in t["faults"]:
                 k = f["row"]
-                a, c = f"({n}[{k}]!)", f"({n}[{k + 1}]!)"
+                a, c = f"({n}[{k}]'(by decide))", f"({n}[{k + 1}]'(by decide))"
                 L.append(f"/-- [{f['kind']}] {klawc.lean_doc(f['msg'])} -/")
                 if f["kind"] == "bracketGap":
                     L.append(f"theorem {n}_gap_{k} : adjacent {a} {c} = false := by decide +kernel\n")
                 elif f["kind"] == "bracketJump":
                     L.append(f"theorem {n}_jump_{k} : adjacent {a} {c} = true ∧ agreeAt {a} {c} {c}.lo = false := by decide +kernel\n")
                 else:
-                    L.append(f"theorem {n}_shape_{k} : Row.wf ({n}[{k}]!) = false := by decide +kernel\n")
+                    L.append(f"theorem {n}_shape_{k} : Row.wf {a} = false := by decide +kernel\n")
         L.append("end KLawC.Brackets\n")
         write_if_changed(os.path.join(out, "lean", "KLawC", "Brackets", f"{I}.lean"), "\n".join(L))
         mods.append(f"KLawC.Brackets.{I}")
@@ -330,4 +369,14 @@ if __name__ == "__main__":
     assert parse_formula("84만원 + (1,400만원을 초과하는 금액의 15퍼센트)", "", 0)[0] == (840000, 14000000, 3, 20)
     assert parse_formula("60,000원＋6천만원 초과금액의 1,000분의 1.5", "", 0)[0] == (60000, 60000000, 3, 2000)
     assert parse_formula("과세표준의 100분의 10", "", 0)[0] == (0, 0, 1, 10)
+    assert parse_formula("806만원 ＋ (5천760만원을 초과하는 초과배당금액 × 100분의 24)", "", 0)[0] == (8060000, 57600000, 6, 25)
+    assert parse_formula("초과배당금액 × 100분의 14", "", 0)[0] == (0, 0, 7, 50)
+    assert parse_formula("84만원 + (과세표준 - 1,400만원) × 15%", "", 0)[0] == (840000, 14000000, 3, 20)
+    assert parse_formula("100분의 4 2)", "", 0) == (None, "splitNumber")
+    assert _join(["500억원 이", "하"]) == "500억원 이하"
+    assert _join(["1억7천406만원 ＋ (5억원을 초과하는 금액 × 100분의 4", "2)"]).endswith("100분의 42)")
+    hb = "┌──┬──┐\n│과세표준│세율│\n│1천만원 이하│과세표준의 6%│\n├──┼──┤\n│1천만원 초과│60만원 + (1천만원을 초과하는 금액의 15%)│\n└──┴──┘"
+    assert [r["lo"] for r in read_table(hb)["rows"]] == [0, 10000000]  # 머리줄 뒤 ├ 없음
+    tb = read_table(hb.replace("1천만원 이하", "1천만원 미만"))
+    assert [f["kind"] for f in check(tb)] == ["bracketGap"]  # 1천만원 한 점이 빔
     print("ktax ok")
