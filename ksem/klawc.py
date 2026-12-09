@@ -777,19 +777,23 @@ def check(laws, refs, deleg, junyong, annex=()):
     # 항 단위 그래프: (법, 조, 항). 항 없이 조 전체를 준용하면 (법, 조, 0) → 그 조의 모든 항
     g = defaultdict(set)
     paras_of = defaultdict(set)
+    # 자기 자신을 가리키는 준용(같은 조·같은 항)은 간선으로 넣지 않는다. 순환이 아니라 문장 분석의 잔여물이다 (#5)
     for r in junyong:
         a = (r["src"], r["src_art"], r["src_para"])
         b = (r["dst"], r["dst_art"], r["dst_para"])
+        if a == b:
+            continue
         g[a].add(b)
         paras_of[(r["src"], r["src_art"])].add(r["src_para"])
+    # 보조 간선 (법, 조, 0) → (법, 조, 항). 다만 그 항이 자기 조 전체를 준용하면 그 항으로는 잇지 않는다.
+    # 제6조제2항이 "제6조를 준용"하면 자기 아닌 나머지 항을 가리키므로, 2-노드 자기 순환은 허위다 (#5)
     for (lid, art), ps in paras_of.items():
         for p_ in ps:
-            if p_:
+            if p_ and (lid, art, 0) not in g[(lid, art, p_)]:
                 g[(lid, art, 0)].add((lid, art, p_))
     def plabel(x):
         return f"{artlabel(x[1])}" + (f"제{x[2]}항" if x[2] else "")
     for scc in tarjan(g):
-        real = [x for x in scc if x[2] or len(scc) == 1]
         if len(scc) > 1 or (scc[0] in g.get(scc[0], ())):
             faults.append({"grade": "M", "kind": "junyongCycle", "law": scc[0][0], "art": scc[0][1],
                            "law_name": byid.get(scc[0][0], {}).get("name", ""),

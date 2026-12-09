@@ -79,6 +79,15 @@ a = L("20", "순환법", [A(50000, "제50조", [P(1, "① 제52조제1항을 준
                       A(52000, "제52조", [P(1, "① 제50조제1항에 따라 준용되는 제3조를 위반한 때")])])
 refs, dl, j = klawc.resolve([a])
 assert not [f for f in klawc.check([a], refs, dl, j)[0] if f["kind"] == "junyongCycle"]
+# 자기 조 안의 준용은 순환이 아니다 (#5): 항이 자기 조 전체를 준용, 조가 자기 자신을 준용
+def _cyc(l):
+    refs, dl, j = klawc.resolve([l])
+    return [f for f in klawc.check([l], refs, dl, j)[0] if f["kind"] == "junyongCycle"]
+assert not _cyc(L("21", "자기조법", [A(6000, "제6조", [P(1, "① 위원을 둔다."), P(2, "② 위원의 임기는 제6조를 준용한다.")])]))
+assert not _cyc(L("22", "자기조법2", [A(31000, "제31조 점검은 제31조를 준용한다.")]))
+# 다른 조 사이의 상호 준용은 그대로 순환으로 보고한다
+assert len(_cyc(L("23", "상호법", [A(25000, "제25조", [P(1, "① 제31조를 준용한다.")]),
+                                  A(31000, "제31조", [P(1, "① 제25조제1항을 준용한다.")])]))) == 1
 # 적합 요건 탐지 (Lean fit_resolves 로 해소되는 쌍)
 assert ksemcheck.FIT_RX.search("그내용을검토하여이법에적합")
 print("ok3")
