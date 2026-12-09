@@ -81,6 +81,15 @@ refs, dl, j = klawc.resolve([a])
 assert not [f for f in klawc.check([a], refs, dl, j)[0] if f["kind"] == "junyongCycle"]
 # 적합 요건 탐지 (Lean fit_resolves 로 해소되는 쌍)
 assert ksemcheck.FIT_RX.search("그내용을검토하여이법에적합")
+# 위헌결정 뒤 개정 표지가 있는 조는 '현행 원문에 남음'과 따로 센다 (#8)
+import tempfile
+with tempfile.TemporaryDirectory() as _td:
+    with open(os.path.join(_td, "d.xml"), "w", encoding="utf-8") as _f:
+        _f.write("<DetcService><사건번호>2003헌바71</사건번호><종국일자>20050331</종국일자>"
+                 "<심판대상조문>「시험의료법」 제25조, 제27조</심판대상조문><주문>「시험의료법」 제25조 및 제27조는 헌법에 위반된다.</주문></DetcService>")
+    _ml = L("50", "시험의료법", [A(25000, "제25조 ① 신고하여야 한다. <개정 2008. 2. 29., 2019. 8. 27.>"), A(27000, "제27조 ① 의료행위를 할 수 없다.")])
+    _o, _seen = klawc.detc_check([_td], [_ml], "20261209")
+    assert sorted((x["art"], x["kind"]) for x in _o) == [(25000, "unconstitutionalAmendedAfter"), (27000, "unconstitutionalInForce")], _o
 print("ok3")
 
 # 문장 안의 예외("직접 진료하지 아니하고는")는 예외 원자다. 빠뜨리면 무조건 금지로 읽혀 B 등급 오탐이 난다 (산림보호법 제21조의12②)
