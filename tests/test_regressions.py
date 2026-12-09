@@ -115,4 +115,8 @@ assert not _c and _w["t"] == 11 and _w["wa"] == [0, 30] and _w["wb"] == [0, 10]
 assert ksemcheck.covers_detail(["30일이내에"], ["화물창에"]) == (False, None)
 # 특별법 우선: 요건이 더 구체적인 쪽이 특별, 해소 근거가 Lean 정리 이름을 단다
 assert "Specialis" in ksemcheck.SPECIALIS_WHY
+# Checks 모듈 접두어는 종류마다 달라야 한다 (과태료 P와 원문 표지 해소가 같은 P를 써서 P0.lean을 덮어쓴 적이 있다)
+import re as _re
+_fl = _re.findall(r'flush\("([A-Z]+)"', open(os.path.join(os.path.dirname(os.path.abspath(ksemcheck.__file__)), "ksemcheck.py"), encoding="utf-8").read())
+assert len(_fl) == len(set(_fl)), _fl
 print("ok5")

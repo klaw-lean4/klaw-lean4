@@ -1539,12 +1539,12 @@ def emit_checks(conflicts, certs, qconf, typing, out, write, res_pairs=(), fines
 
     def r_marker(k, r, mod):
         g, sp = r["g_full"], r["s_full"]
-        r["lean"] = f"KLawC.Checks.{mod}.p{k}_resolved"
+        r["lean"] = f"KLawC.Checks.{mod}.v{k}_resolved"
         return [f"/-- [원문 표지 우선: {lean_doc(r['why'])}] 일반: 「{lean_doc(g['law_name'])}」 {ksem_label(g)}: {lean_doc(g['text'][:200])}\n"
                 f"  특별: 「{lean_doc(sp['law_name'])}」 {ksem_label(sp)}: {lean_doc(sp['text'][:200])}\n"
                 f"  우선순위는 원문 표지가 정한다(전제). 일반이 특별에 양보하면 어떤 상황에서도 충돌이 없다. -/",
-                f"def p{k}g : Norm := {norm_lit(g, r['act'])}", f"def p{k}s : Norm := {norm_lit(sp, r['act'])}",
-                f"theorem p{k}_resolved : ∀ v, KLawC.Specialis.effClash p{k}g p{k}s v = false := KLawC.Specialis.resolves _ _\n"]
+                f"def v{k}g : Norm := {norm_lit(g, r['act'])}", f"def v{k}s : Norm := {norm_lit(sp, r['act'])}",
+                f"theorem v{k}_resolved : ∀ v, KLawC.Specialis.effClash v{k}g v{k}s v = false := KLawC.Specialis.resolves _ _\n"]
     markers = [r for r in res_pairs if r.get("marker")]
 
     flush("C", conflicts, r_conflict)
@@ -1552,7 +1552,7 @@ def emit_checks(conflicts, certs, qconf, typing, out, write, res_pairs=(), fines
     flush("R", restricts, r_restrict)
     flush("I", windows, r_window)
     flush("S", specs, r_specialis)
-    flush("P", markers, r_marker)
+    flush("V", markers, r_marker)
     flush("K", certs_ok, r_cert)
     flush("Q", qconf, r_qty)
     flush("T", typing, r_typing)
