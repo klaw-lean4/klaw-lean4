@@ -492,8 +492,11 @@ def law_records(law, res, ctx):
             ex_prov = exempt.get((r["art"], r["para"], r.get("orig_item", r.get("item", 0)), r["sent"]), []) if r["role"] == "main" else []
             ex_all = list(dict.fromkeys(e for e in (ex_prov + ex_inline + ex_paren) if e))
             over_all = [unref(e, refs_r) for e in ir.get("excs", []) if not INLINE_EXC_RX.search(e.strip())]
+            conds = [cond_atom(unref(c, refs_r)) for c in ir.get("conds", [])]
+            if mod in POS:
+                conds += [(d, False) for d in deleg_atoms(ir.get("args", []))]
             for sv in variants:
-                n = {**base, "subj": sv, "mod": mod, "conds": [cond_atom(unref(c, refs_r)) for c in ir.get("conds", [])],
+                n = {**base, "subj": sv, "mod": mod, "conds": conds,
                      "overrides": over_all,
                      "excs": ex_all,
                      "refs": refs_r}
@@ -931,6 +934,26 @@ def fit_atom(n):
             return c
     return None
 
+# 위임 범위 한정어: "대통령령으로 정하는 범위에서", "총리령으로 정하는 바에 따라" (#44)
+# 의무·허용이 '하위 법령이 정한 범위 안'에서만 선다는 조건이다. 그 하위 법령의 금지 조건이 서는 상황과는
+# 양립하지 않으므로 '이 법에 적합'과 같은 제약(fitClause)이고, Lean fit_resolves 로 해소한다.
+DELEG_RX = re.compile(r"(대통령령|총리령|[가-힣]*부령)\s*(?:으로|이)\s*정하는\s*(?:범위|바|기준|요건|방법|절차)")
+DELEG_WHY = "위임 범위 요건 (하위 법령이 정한 범위 안이라는 조건은 그 법령의 금지 조건과 양립 불가, Lean fit_resolves)"
+
+def deleg_atoms(args):
+    out = []
+    for a in args or ():
+        m = DELEG_RX.search(a or "")
+        if m:
+            out.append("위임:" + m.group(1))
+    return sorted(set(out))
+
+def deleg_atom(n):
+    for c, ng in n["conds"]:
+        if not ng and c.startswith("위임:"):
+            return c
+    return None
+
 def resolved(a, b):
     """기본 논리(default logic)로 해소되는가. 해소 근거를 돌려준다 (없으면 None)."""
     if a["law"] == b["law"] and a["art"] == b["art"] and a["para"] == b["para"] and {a["role"], b["role"]} == {"main", "proviso"}:
@@ -946,6 +969,10 @@ def resolved(a, b):
     for x, y in ((a, b), (b, a)):
         if x["mod"] in POS and y["mod"] not in POS and x["law"] == y["law"] and fit_atom(x) is not None:
             return FIT_WHY
+    # 위임 범위: 상위 법령의 '대통령령으로 정하는 범위에서 할 수 있다'와 같은 가족 하위 법령의 금지
+    for x, y in ((a, b), (b, a)):
+        if x["mod"] in POS and y["mod"] not in POS and x["fam"] == y["fam"] and x["level"] < y["level"] and deleg_atom(x) is not None:
+            return DELEG_WHY
     # 묵시적 특별규정: 같은 위계에서 한쪽 요건이 다른 쪽 요건을 모두 포함하고 더 있으면, 더 구체적인 쪽이 예외로 우선한다
     # (lex specialis). 위계가 다르면 상위법 우선이 먼저이므로 여기서 해소하지 않는다.
     if a["level"] == b["level"]:
@@ -1065,7 +1092,7 @@ def check_norm_shard(path, stats):
                         why = resolved(a, b)
                         if why:
                             rp = {"a": brief(a), "b": brief(b), "why": why}
-                            if why == FIT_WHY:
+                            if why in (FIT_WHY, DELEG_WHY):
                                 rp["a_full"], rp["b_full"] = (a, b) if a["mod"] in POS else (b, a)
                                 rp["act"] = a["act"]
                             elif why == "같은 항의 단서(다만)" or "특칙" in why:
@@ -1476,11 +1503,13 @@ def emit_checks(conflicts, certs, qconf, typing, out, write, res_pairs=(), fines
 
     def r_fit(k, r, mod):
         a, b = r["a_full"], r["b_full"]
-        fa = atom(fit_atom(a))
+        fx = fit_atom(a)
+        fa = atom(fx or deleg_atom(a))
+        what = "'이 법에 적합'" if fx else "위임 범위 요건"
         r["lean"] = f"KLawC.Checks.{mod}.f{k}_resolved"
         return [f"/-- [해소·적합 요건] 「{lean_doc(a['law_name'])}」 {ksem_label(a)}: {lean_doc(a['text'][:200])}\n"
                 f"  「{lean_doc(b['law_name'])}」 {ksem_label(b)}: {lean_doc(b['text'][:200])}\n"
-                f"  '이 법에 적합'(원자 {fa})이 B 의 금지 조건과 양립할 수 없다는 제약 아래, 모든 상황에서 충돌이 없다. -/",
+                f"  {what}(원자 {fa})이 B 의 금지 조건과 양립할 수 없다는 제약 아래, 모든 상황에서 충돌이 없다. -/",
                 f"def f{k}a : Norm := {norm_lit(a, r['act'])}", f"def f{k}b : Norm := {norm_lit(b, r['act'])}",
                 f"theorem f{k}_resolved : ∀ v, sat [fitClause {fa} f{k}b] v = true → clash f{k}a f{k}b v = false :=\n"
                 f"  fun v h => fit_resolves _ _ {fa} (by decide) v h\n"]

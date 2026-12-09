@@ -92,6 +92,19 @@ _n = ksemcheck.law_records(_law, _res, {"fam": "f", "level": 1})[0][0]
 assert _n["excs"] and "진료" in _n["excs"][0], _n["excs"]
 # 한정어 비교: 금지의 한정어가 의무 쪽에 없으면 공존 (Restrict.coexist), 모두 있으면 피할 수 없음
 assert not ksemcheck.covers([], ["화물창에"]) and ksemcheck.covers(["개체별로"], [])
+# 위임 범위: "대통령령으로 정하는 범위안에서 할 수 있다"와 그 시행령의 금지는 fit_resolves 로 해소 (#44, 방송법 제74조① / 시행령 제60조②)
+_dr = lambda mod, args: [{"ok": True, "role": "main", "unit": "para", "art": 74000, "para": 1, "item": 0, "sent": 0, "text": "t", "refs": [],
+                          "readings": 1, "ir": [{"mod": mod, "subj": "방송사업자", "obj": "협찬고지", "verb": "", "conds": [], "excs": [], "args": args}]}]
+_pa = ksemcheck.law_records({"id": "1", "name": "방송법", "kind": "", "articles": []}, _dr("PERM", ["DAT:대통령령으로 정하는 범위안"]), {"fam": "방송", "level": 1})[0][0]
+_pb = ksemcheck.law_records({"id": "2", "name": "방송법 시행령", "kind": "", "articles": []}, _dr("PROH", []), {"fam": "방송", "level": 2})[0][0]
+assert ("위임:대통령령", False) in [tuple(c) for c in _pa["conds"]], _pa["conds"]
+assert ksemcheck.resolved(_pa, _pb) == ksemcheck.DELEG_WHY
+# 위계가 거꾸로이거나(시행령의 위임 허용 vs 법률 금지) 가족이 다르면 해소하지 않는다
+assert ksemcheck.resolved({**_pa, "level": 2}, {**_pb, "level": 1}) is None
+assert ksemcheck.resolved(_pa, {**_pb, "fam": "다른"}) is None
+# 금지 쪽 위임 한정어는 조건으로 올리지 않는다
+_pc = ksemcheck.law_records({"id": "1", "name": "방송법", "kind": "", "articles": []}, _dr("PROH", ["대통령령으로 정하는 바에 따라"]), {"fam": "방송", "level": 1})[0][0]
+assert not _pc["conds"], _pc["conds"]
 print("ok4")
 
 # 수치 추출: 날짜·주기·괄호 보충·목록은 범위가 아니다 (수치 불일치 오탐 원인)
