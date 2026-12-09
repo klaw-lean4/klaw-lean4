@@ -805,6 +805,35 @@ DETC_RULING = [("위헌", re.compile(r"헌법에\s*위반된다")), ("헌법불�
 DETC_DEADLINE = re.compile(r"(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})\.\s*(?:을|를)?\s*(?:시한으로|까지)")
 
 _DETC_JUMUN_RX = re.compile(r"주\s*문(.{0,600})", re.S)
+# 원문의 개정 표지: "<개정 2007. 4. 11., 2019. 8. 27.>", "[전문개정 2011. 4. 7.]", "[본조신설 2015. 1. 28.]" (#8)
+# 여는·닫는 기호는 < 〈 ＜ [ 〔 【 와 그 짝을 받는다 (#33 리뷰)
+_AMEND_MARK_RX = re.compile(r"[<〈＜\[〔【]\s*(?:개\s*정|신\s*설|전\s*문\s*개\s*정|본\s*조\s*신\s*설|제\s*목\s*개\s*정)([^>〉＞\]〕】]*)[>〉＞\]〕】]")
+_YMD_RX = re.compile(r"(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})")
+
+def ymd(s):
+    """'20050331', '2005. 3. 31.' → '20050331'. 날짜가 아니면 ''."""
+    s = s or ""
+    m = re.search(r"(?<!\d)(\d{8})(?!\d)", s)
+    if m:
+        return m.group(1)
+    d = _YMD_RX.search(s)
+    return f"{d.group(1)}{int(d.group(2)):02d}{int(d.group(3)):02d}" if d else ""
+
+def last_amend_date(art):
+    """조 하나(조문·항·호·목)의 개정 표지 가운데 가장 늦은 날짜 'YYYYMMDD'. 없으면 ''.
+    조 단위 대조라 별표·부칙의 개정 표지는 보지 않는다."""
+    parts = [art.get("text", "")]
+    for p in art.get("paras", []):
+        parts.append(p.get("text", ""))
+        for it in p.get("items", []):
+            parts.append(it.get("text", ""))
+            parts += [sb.get("text", "") for sb in it.get("subs", [])]
+    best = ""
+    for t in parts:
+        for m in _AMEND_MARK_RX.finditer(t or ""):
+            for d in _YMD_RX.finditer(m.group(1)):
+                best = max(best, f"{d.group(1)}{int(d.group(2)):02d}{int(d.group(3)):02d}")
+    return best
 
 def detc_check(dirs, laws, snapshot):
     """헌재결정례 XML 을 읽어 (법령, 조) 별 위헌·헌법불합치를 뽑고, 그 조가 현행 원문에 아직 살아 있는지 본다.
@@ -827,11 +856,12 @@ def detc_check(dirs, laws, snapshot):
             if not ruling_text:
                 m = _DETC_JUMUN_RX.search(fields.get("전문", ""))
                 ruling_text = m.group(1) if m else ""
-            kind = next((k for k, rx in DETC_RULING if rx.search(ruling_text)), None)
-            if not kind:
+            ruling = next((k for k, rx in DETC_RULING if rx.search(ruling_text)), None)
+            if not ruling:
                 continue
             target = fields.get("심판대상조문", "") or ruling_text
             case = (fields.get("사건번호", "") or os.path.basename(f)).strip()
+            decided = ymd(fields.get("종국일자", "") or fields.get("선고일자", ""))
             dl = DETC_DEADLINE.search(ruling_text)
             deadline = f"{dl.group(1)}{int(dl.group(2)):02d}{int(dl.group(3)):02d}" if dl else ""
             last_law = None
@@ -845,14 +875,27 @@ def detc_check(dirs, laws, snapshot):
                 arts = idx[l["id"]].get(code)
                 if not arts or all(a["deleted"] for a in arts):
                     continue
-                if kind == "위헌":
-                    msg = f"헌재 {case} 위헌결정 대상 {artlabel(code)}가 현행 원문에 아직 있다 (결정 뒤 개정 여부 확인 필요)"
+                # 결정(종국일자) 뒤에 그 조에 개정 표지가 있으면 따로 센다: 결정 대상 부분이 바뀌었는지는 원문만으로 알 수 없다
+                amended = max((last_amend_date(a) for a in arts if not a["deleted"]), default="")
+                after = bool(len(decided) == 8 and amended and amended > decided)
+                if ruling == "위헌":
+                    if after:
+                        note = f"종국 {decided} 뒤 개정 표지 {amended}"
+                    elif decided:
+                        note = f"종국 {decided} 뒤 개정 표지 없음"
+                    else:
+                        note = "종국일자 없음, 결정 뒤 개정 여부 모름"
+                    msg = f"헌재 {case} 위헌결정 대상 {artlabel(code)}가 현행 원문에 아직 있다 ({note})"
                 elif deadline and deadline < snapshot:
                     msg = f"헌재 {case} 헌법불합치, 개선입법 시한 {deadline} 경과, {artlabel(code)}가 현행 원문에 있다"
                 else:
                     continue
-                out.append({"grade": "M", "kind": "unconstitutionalInForce", "law": l["id"], "law_name": l["name"],
-                            "art": code, "case": case, "ruling": kind, "deadline": deadline, "msg": msg})
+                if after and ruling != "위헌":
+                    # 불합치는 시한 경과 문장을 남기고 개정 표지를 덧붙인다 (#33 리뷰)
+                    msg += f" (종국 {decided} 뒤 개정 표지 {amended})"
+                out.append({"grade": "M", "kind": "unconstitutionalAmendedAfter" if after else "unconstitutionalInForce",
+                            "law": l["id"], "law_name": l["name"], "art": code, "case": case, "ruling": ruling,
+                            "deadline": deadline, "decided": decided, "amended": amended, "msg": msg})
     return out, seen
 
 def tarjan(g):
