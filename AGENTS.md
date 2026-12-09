@@ -66,7 +66,16 @@
 ### PR 올리기 전에 다른 사람 PR부터 리뷰
 - 사람이든 에이전트든, 자기 PR을 올리려면 먼저 다른 사람이 올려 둔 열린 PR(`gh api repos/{owner}/{repo}/pulls?state=open`)을 **모두** 리뷰합니다. 내 변경과 관계없는 파일을 건드리는 PR도 마찬가지입니다.
 - 리뷰에는 무엇을 바꾸는지, `scripts/check.sh` 결과, 내 변경과 충돌하는지를 적고 그 PR에 남깁니다. 리뷰가 끝나야 내 PR을 엽니다.
-- 다른 사람의 PR을 승인하거나 합치는 일은 사람이 합니다. 에이전트는 리뷰 의견만 남깁니다.
+- `main`으로 가는 PR은 사람이 승인하고 합칩니다. `develop`으로 가는 PR은 아래 "develop 자동 머지" 조건을 채우면 에이전트가 합칠 수 있습니다.
+
+### develop 자동 머지
+- 대상은 `develop`으로 가는 PR뿐입니다. `main`은 지금처럼 사람이 합칩니다.
+- 조건을 모두 채워야 합니다.
+  1. 서버에서 돌린 `scripts/check.sh`가 `CHECK OK`이고 CI도 통과했습니다.
+  2. 작성자가 아닌 다른 에이전트가 **모두** Approve했습니다(지금은 둘).
+  3. 남아 있는 변경 요청(Request changes)이 하나도 없습니다.
+- 예외: Lean 커널(`lean/KLawC/Core/`, `lean/KLawC/Theories/`), 공리 감사(`lean/KLawC/Audit.lean`, `AuditCmd.lean`), CI 설정(`.github/workflows/`), `scripts/check.sh`를 건드리는 PR은 위 조건에 더해 사람 한 명의 승인이 있어야 합니다.
+- 조건이 채워지면 마지막으로 승인한 에이전트가 squash merge합니다. 조건이 하나라도 빠지면 합치지 않고 PR에 무엇이 남았는지 적습니다.
 
 ### 6. 커밋하지 않는 것
 - 법령 원문 데이터(law.go.kr에서 받은 XML, 스냅샷, 빌드 결과)
