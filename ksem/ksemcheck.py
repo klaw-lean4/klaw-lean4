@@ -493,10 +493,11 @@ def law_records(law, res, ctx):
             ex_all = list(dict.fromkeys(e for e in (ex_prov + ex_inline + ex_paren) if e))
             over_all = [unref(e, refs_r) for e in ir.get("excs", []) if not INLINE_EXC_RX.search(e.strip())]
             conds = [cond_atom(unref(c, refs_r)) for c in ir.get("conds", [])]
-            if mod in POS:
-                conds += [(d, False) for d in deleg_atoms(ir.get("args", []))]
+            # 위임 범위 원자는 conds 에 넣지 않고 따로 둔다. 다른 비교(특별규정 등)에 끼어들지 않게 하고,
+            # 위임 해소의 Lean 증명을 만들 때만 조건에 붙인다 (#44, 산림문화휴양법 제11조의4 ①/⑤)
+            deleg = deleg_atoms(ir.get("args", [])) if mod in POS else []
             for sv in variants:
-                n = {**base, "subj": sv, "mod": mod, "conds": conds,
+                n = {**base, "subj": sv, "mod": mod, "conds": conds, "deleg": deleg,
                      "overrides": over_all,
                      "excs": ex_all,
                      "refs": refs_r}
@@ -949,10 +950,13 @@ def deleg_atoms(args):
     return sorted(set(out))
 
 def deleg_atom(n):
-    for c, ng in n["conds"]:
-        if not ng and c.startswith("위임:"):
-            return c
-    return None
+    d = n.get("deleg") or []
+    return d[0] if d else None
+
+def with_deleg(n):
+    """위임 해소 증명용: 위임 범위 원자를 조건에 붙인 규범."""
+    d = deleg_atom(n)
+    return {**n, "conds": list(n["conds"]) + [(d, False)]} if d else n
 
 def resolved(a, b):
     """기본 논리(default logic)로 해소되는가. 해소 근거를 돌려준다 (없으면 None)."""
@@ -1094,6 +1098,8 @@ def check_norm_shard(path, stats):
                             rp = {"a": brief(a), "b": brief(b), "why": why}
                             if why in (FIT_WHY, DELEG_WHY):
                                 rp["a_full"], rp["b_full"] = (a, b) if a["mod"] in POS else (b, a)
+                                if why == DELEG_WHY:
+                                    rp["a_full"] = with_deleg(rp["a_full"])
                                 rp["act"] = a["act"]
                             elif why == "같은 항의 단서(다만)" or "특칙" in why:
                                 # 원문 표지(다만, 불구하고)가 우선순위를 직접 정한다: 단서·특칙 쪽이 특별
