@@ -1,0 +1,38 @@
+name: check
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: lean toolchains
+        run: |
+          elan toolchain install "$(cut -d: -f2 lean/lean-toolchain)"
+          elan toolchain install "$(cut -d: -f2 pilot/lean-toolchain)"
+      - name: scripts/check.sh
+        run: bash scripts/check.sh
+  kernel-replay:
+    # 툴체인에 들어 있는 leanchecker 로 모든 선언을 커널에 다시 넣어 확인한다 (--fresh: Init 부터).
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: build kernel
+        run: cd lean && lake build
+      - name: leanchecker --fresh
+        run: cd lean && lake env leanchecker --fresh KLawC

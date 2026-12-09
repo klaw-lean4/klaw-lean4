@@ -29,6 +29,7 @@ done
 
 echo "== 4. Python 회귀 테스트"
 python3 -I tests/test_regressions.py || fail=1
+python3 -I tests/test_analysis.py || fail=1
 (cd compiler && python3 tests.py) || fail=1
 python3 ksem/kfine.py || fail=1
 
@@ -47,6 +48,20 @@ grep -q "axiom audit ok" "$out/lake.txt" || { tail -20 "$out/lake.txt"; echo "FA
 
 echo "== 7. 시범판 빌드"
 (cd pilot && lake build 2>&1 | tail -1) | grep -q "successfully" || { echo "FAIL: pilot"; fail=1; }
+
+echo "== 7b. 파이썬이 만든 Farkas 인증서를 Lean 커널이 다시 확인"
+fk=$(mktemp -d)
+python3 -I -c "
+import sys; sys.path.insert(0, 'ksem'); import analysis as an
+cons = [([1, 0], 3), ([-1, 1], -5), ([0, -1], 0)]
+edges = [(0, 1, -10), (1, 0, 5)]; cyc = an.negative_cycle(2, edges)
+print('import KLawC.Core.Farkas')
+print(an.lean_farkas('gen_fm', cons, an.fourier_motzkin(cons, 2)))
+print(an.lean_farkas('gen_bf', an.diff_to_lin(2, edges), [1 if k in cyc else 0 for k in range(2)]))
+print('#print axioms gen_fm')
+" > "$fk/Gen.lean"
+(cd lean && lake env lean "$fk/Gen.lean" 2>&1) > "$fk/out.txt"
+if grep -q error "$fk/out.txt" || grep -q sorryAx "$fk/out.txt"; then cat "$fk/out.txt"; echo "FAIL: Farkas 인증서"; fail=1; fi
 
 echo "== 8. REVIEW 태그에는 이슈 번호가 있어야 함"
 if grep -rnP --include='*.lean' -e '-- REVIEW(?!: #\d+)' lean pilot; then echo "FAIL: 번호 없는 REVIEW 태그"; fail=1; fi

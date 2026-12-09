@@ -1,0 +1,22 @@
+name: 오탐 신고
+description: 도구가 모순이나 결함이라고 했지만 원문을 보면 아닌 경우
+title: "[오탐] "
+labels: [false-positive]
+body:
+  - type: input
+    id: kind
+    attributes:
+      label: 검사 종류
+      description: 예) danglingArticle, definitionConflict
+    validations:
+      required: true
+  - type: textarea
+    id: text
+    attributes:
+      label: 원문 발췌와 링크
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: 왜 오탐인지

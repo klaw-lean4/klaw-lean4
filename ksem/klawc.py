@@ -607,25 +607,9 @@ def detc_check(dirs, laws, snapshot):
     return out, seen
 
 def tarjan(g):
-    sys.setrecursionlimit(100000)
-    index, low, st, on, out, c = {}, {}, [], set(), [], [0]
-    def sc(v):
-        index[v] = low[v] = c[0]; c[0] += 1; st.append(v); on.add(v)
-        for w in g.get(v, ()):
-            if w not in index:
-                sc(w); low[v] = min(low[v], low[w])
-            elif w in on:
-                low[v] = min(low[v], index[w])
-        if low[v] == index[v]:
-            comp = []
-            while True:
-                w = st.pop(); on.discard(w); comp.append(w)
-                if w == v: break
-            out.append(comp)
-    for v in list(g):
-        if v not in index:
-            sc(v)
-    return out
+    """강연결 요소. analysis.sccs (반복형 Tarjan) 를 쓴다: 깊은 준용 사슬에서도 재귀 한계가 없다."""
+    import analysis
+    return analysis.sccs(g)
 
 # ---------------------------------------------------------------- 4. emit Lean
 LEAN_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lean", "KLawC")

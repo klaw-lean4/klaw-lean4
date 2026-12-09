@@ -139,7 +139,7 @@ Norm = { 위계 ℓ, 주체, 양상 ∈ {의무, 허용, 금지, 권한없음}, 
 
 | 구성요소 | 상태 | 줄이는 방법 |
 |---|---|---|
-| Lean 커널 | 신뢰 | lean4checker로 재확인 |
+| Lean 커널 | 신뢰 | CI에서 툴체인의 `leanchecker --fresh`로 모든 선언을 커널에 다시 넣어 확인 |
 | 정리 진술이 법을 옳게 말하는가 | 사람 검토 | GitHub 이슈로 조문마다 예/아니오 검토, 여러 해석은 Discussions |
 | Python 앞단 (XML → IR) | 신뢰 (가장 큰 부분) | 회귀 테스트, N-버전 교차검증, Text 층 왕복, 판례·해석례 벤치마크 통과율 공개 |
 | 문법이 한국어를 옳게 묘사하는가 | 측정 | 형식화 실패율, 벤치마크 |
@@ -162,31 +162,31 @@ Norm = { 위계 ℓ, 주체, 양상 ∈ {의무, 허용, 금지, 권한없음}, 
 
 정독 노트(`docs/reading/part1~8.md`, `lean.md`)에서 골라 설계에 넣은 것들입니다.
 
-| 기법 | 적용 위치 | 얻는 것 |
-|---|---|---|
-| 토큰 = (이름, 속성), 정규 정의 → NFA → DFA, 최장 일치·먼저 적힌 규칙 우선 | 렉서 | 인용 패턴 표를 하나의 정규 정의 목록으로 두고, 두 패턴이 같은 입력을 다르게 자르면 테스트로 잡는다 |
-| FIRST/FOLLOW, nullable, 쓸모없는 기호 제거 | 문법 린트 | 도달 불가·생산 불가 비단말을 빌드 때 거부한다. Earley 예측을 FIRST로 거른다 |
-| 문맥 자유 문법으로 못 쓰는 성질 (선언 후 사용, 인자 개수 일치) | 링커·속성 단계 | 이 검사는 문법이 아니라 기호표 단계에서 한다 |
-| 파싱 중 실행 금지 → 의미는 파싱 뒤 SPPF 위에서 | 의미 부여 | 의미 동작이 파싱 결정에 영향을 주지 않는다. 모든 파스를 보존한 뒤 평가한다 |
-| 의존 그래프 + 위상 정렬 | 속성 평가, 준용 전파 | 순환이 있으면 평가 불가로 보고한다 (추측하지 않음) |
-| 값 번호 매기기(hash-consing), 교환 연산자 정렬 | 조건 원자 정규화 | 같은 조건은 같은 원자 번호. 단, 및/또는 괄호 묶음은 재결합하지 않는다 |
-| 단일화(unification) + union-find | 주체·행위·약칭 동치 | "같은 법", 약칭, 동의 표현을 동치류로 합친 뒤 충돌을 비교한다 |
-| 백패칭(backpatching) | 미해결 인용·위임 | 나중에 채울 자리 목록을 유지하고, 끝까지 안 채워진 것이 위임 미이행 후보 |
-| 도달 정의, 입구의 가짜 정의 | 정의어 검사 | 정의 둘이 도달하면 정의 충돌. 가짜 정의만 도달하면 정의 없는 용어 사용 |
-| 활성 변수(역방향) | 위임 | 아무도 쓰지 않는 위임·정의를 찾는다 |
-| 가용 식(교집합 만남) vs 합집합 만남 | 읽기 | 교집합 = "모든 읽기에서", 합집합 = "어떤 읽기에서" |
-| 반격자, 단조 프레임워크, MFP, 보수성(IDEAL/MOP) | 모든 흐름 분석 | 종료 보장. "없음"은 안전하고 "있음"은 후보 (M 등급) |
-| 상수 전파 격자 (미정/상수/불명) | 수치 | 조례 금액이 상수로 정해지는지, 별표에 맡겨졌는지 구분한다 |
-| 지배자(dominator) 트리 | 위계·위임 사슬 | 하위 규범까지 가는 모든 위임 경로가 지나는 상위 조문을 찾는다 |
-| 깊이 우선 신장 트리, 역 간선, 자연 루프, SCC | 준용 그래프 | 순환과 그 진입점. SCC 위상 순서로 한 번에 전파 |
-| 영역 계층 (상향 요약, 하향 전파) | 조·항·호·목 스코프 | "이 조에서" 같은 국소 정의의 범위 |
-| 호출 그래프, 호출 문자열, 복제, 요약 기반 문맥 민감 분석 | 준용 | "이 경우 A는 B로 본다" 치환을 호출 지점마다 따로 적용한다 |
-| Datalog (EDB/IDB, 반순진 평가, 안전성, 계층화 부정) | 검사 규칙 전체 | 검사 규칙을 Datalog로 명세한다. 예외(단서)는 계층화 부정이어야 해서 순환 예외를 금지할 근거가 된다 |
-| 기억 집합 (역참조 색인) | 증분 재검사 | 개정된 조문을 가리키는 쪽만 다시 검사한다 |
-| Fourier–Motzkin 소거, Farkas 보조정리 인증서 | 수치 제약 | 선형 제약이 공집합임을 보이는 인증서를 만들고 Lean이 다시 확인한다 |
-| 차이 제약 + 음의 순환 (Bellman–Ford) | 기한·시행일 | "~일 이내", "~일 전까지" 사이의 모순은 음의 순환이 된다 |
-| 사전식 순서 (계층 시간) | 조문 번호 | (조, 가지, 항, 호, 가지, 목) 튜플 비교와 "제1조부터 제3조까지" 범위 확장 |
-| 재배치 가능 모듈 + 링킹 | Lean 생성 | 법령마다 한 모듈, Core만 import. 법령 모듈끼리는 import하지 않는다 |
+상태 열의 뜻: **적용**은 실제 파이프라인이 쓰는 것, **구현**은 코드와 테스트는 있지만 아직 파이프라인에 연결하지 않은 것, **계획**은 아직 코드가 없는 것입니다. 시험은 모두 `scripts/check.sh`가 돌립니다.
+
+| 기법 | 적용 위치 | 코드 | 시험 | 상태 |
+|---|---|---|---|---|
+| 정규 정의, 최장 일치, 먼저 적힌 규칙 우선 | 렉서 | `ksem/ksem.py` `lex_refs`, `analysis.lexer_overlaps` | `test_analysis.py` 겹침 사례, `test_regressions.py` 인용 렉싱 | 적용 (겹침 검사는 구현) |
+| FIRST/FOLLOW, nullable, 쓸모없는 기호 제거 | 문법 린트 | `analysis.grammar_lint`, `ksem.NULLABLE` | `test_analysis.py`: 실제 문장 문법에 생산 불가·도달 불가·미정의 기호가 없음 | 적용 (검사 스크립트에서 매번) |
+| 문맥 자유 문법으로 못 쓰는 성질은 기호표에서 | 링커 | `klawc.resolve`, `compiler/resolve.py` | `test_regressions.py` 인용 해석 | 적용 |
+| 파싱 중 실행 금지, 의미는 SPPF 위에서 | 의미 부여 | `ksem.earley`, `ksem.evaluate` | `tests/sentences.txt` | 적용 |
+| 의존 그래프 + 위상 정렬 | 속성 평가, 준용 전파 | `analysis.topo_order` | `test_analysis.py` 순환 거부 | 구현 |
+| 강연결 요소 (반복형 Tarjan) | 준용 순환 | `analysis.sccs` ← `klawc.tarjan` | `test_analysis.py` (5만 단계 사슬 포함) | 적용 |
+| 값 번호 매기기, 교환 연산자 정렬 | 조건 원자 정규화 | `analysis.Interner` | `test_analysis.py`: 및/또는 묶음은 재결합하지 않음 | 구현 |
+| 단일화 + union-find | 주체·약칭 동치 | `analysis.UnionFind` | `test_analysis.py` 약칭 사슬 | 구현 |
+| 백패칭 | 미해결 인용·위임 | `klawc.check` (위임 미이행 후보) | `test_regressions.py` | 적용 (M 등급) |
+| 도달 정의, 입구의 가짜 정의 | 정의어 검사 | `analysis.reaching_definitions` | `test_analysis.py` 갈래에서 정의 둘 도달 | 구현 |
+| 활성 변수 (역방향) | 쓰이지 않는 위임·정의 | `analysis.live_names` | `test_analysis.py` | 구현 |
+| 반격자, 단조 프레임워크, MFP | 흐름 분석 공통 | `analysis.mfp` | 위 두 분석이 이것을 씀 | 구현 |
+| 상수 전파 격자 (미정/상수/불명) | 금액 | `analysis.const_meet` | `test_analysis.py` | 구현 |
+| 지배자 트리 | 위임 사슬 | `analysis.dominators` | `test_analysis.py` 법률→시행령 둘→규칙 | 구현 |
+| Datalog: 반순진 평가, 안전성, 계층화 부정 | 검사 규칙 명세 | `analysis.datalog` | `test_analysis.py` 이행 폐쇄, 부정 순환·안전성 위반 거부 | 구현 |
+| 기억 집합 (역참조 색인) | 증분 재검사 | `analysis.remembered_set` | `test_analysis.py` | 구현 |
+| Fourier–Motzkin 소거 + Farkas 인증서 | 수치 제약 | `analysis.fourier_motzkin`, `lean/KLawC/Core/Farkas.lean` `check_sound` | `test_analysis.py`, `check.sh` 7b: 파이썬이 만든 인증서를 Lean `decide`가 다시 확인, 틀린 인증서는 거부 | 구현 (수치 추출과 연결 전) |
+| 차이 제약 + 음의 순환 (Bellman–Ford) | 기한·시행일 | `analysis.negative_cycle`, `diff_to_lin` → 같은 `check_sound` | `test_analysis.py`, `Farkas.example_deadline_clash` | 구현 (기한 추출 전) |
+| 사전식 순서 (계층 시간) | 조문 번호와 범위 | `analysis.art_key`, `art_range`, `klawc.artnum` | `test_analysis.py` 가지 조문 포함 범위 | 적용 (번호), 구현 (범위) |
+| 공리 감사 | Lean 전체 | `lean/KLawC/AuditCmd.lean` `#audit_axioms` | `check.sh` 5, 6단계 | 적용 |
+| 재배치 가능 모듈 + 링킹 | Lean 생성 | `klawc.emit`: 법령마다 한 모듈, Core만 import | `check.sh` 6단계 | 적용 |
 
 Lean 쪽 규칙 (정독 노트 `lean.md`):
 - 판정 함수는 구조적 재귀 `def`만 씁니다. 정초 재귀, `partial`, `opaque`, `open Classical`은 `decide` 경로에 두지 않습니다.
