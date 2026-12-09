@@ -127,4 +127,9 @@ assert "Specialis" in ksemcheck.SPECIALIS_WHY
 import re as _re
 _fl = _re.findall(r'flush\("([A-Z]+)"', open(os.path.join(os.path.dirname(os.path.abspath(ksemcheck.__file__)), "ksemcheck.py"), encoding="utf-8").read())
 assert len(_fl) == len(set(_fl)), _fl
+# 별표 표 안의 구간 기준 금액은 과태료가 아니다: 비고의 'N원 이하', 칸이 줄바꿈된 '초과', 괄호 속 금액 (#4)
+assert kfine.table_fines("비고\n   마. 조사권의 대상인 경우: 100억원 이하\n") == []
+assert kfine.table_fines("│   │   │가. 수입금액이 1,000억원  │\n\n│   │   │초과인 경우: 2,000만원    │") == [20_000_000]
+assert kfine.table_fines("┃ │ (20억원 초     │ (5억원 이하)   ┃\n┃ │과)             │                ┃") == []
+assert kfine.table_fines("    가. 상시근로자 50명(10억원) 이상 100명(40억원) 미만: 100분의 90") == []
 print("ok5")
