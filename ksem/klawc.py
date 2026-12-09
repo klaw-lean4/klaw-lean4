@@ -347,7 +347,8 @@ def alt_laws(text, pos, named, own):
     return out[:4]
 
 # 행정규칙 이름의 끝말 (#53). 일반명사이기도 해서('…기준은 별지로 한다') 말뭉치에 있는 이름과 완전히 같을 때만,
-# 그리고 이름과 조문 사이에 공백만 있을 때만 받는다('철도차량기술기준(제11조제2항에 따른 …)'의 괄호 안 조는 자기 문서의 조)
+# 그리고 이름과 조문 사이에 공백만 있을 때만 받는다('철도차량기술기준(제11조제2항에 따른 …)'의 괄호 안 조는 자기 문서의 조).
+# 조사가 붙은 꼴('…기준의 제1조', '…지침에 따른 제1조')은 일부러 받지 않는다: 오탐을 막는 쪽이다 (#59 리뷰)
 _ADM_SUF_RX = re.compile(r"(?:지침|기준|고시|요령|지시|세칙|훈령|예규)$")
 
 def bare_law_before(byname, text, pos, alias=None):
@@ -356,14 +357,16 @@ def bare_law_before(byname, text, pos, alias=None):
     if spans and spans[-1][2] == "중":
         spans = spans[:-1]
     words = [w for _, _, w in spans]
+    adjacent = bool(spans) and not text[spans[-1][1]: pos].strip()  # 마지막 낱말 끝과 조문 사이가 공백뿐
     for k in range(min(8, len(words)), 0, -1):
         cand = "".join(words[-k:])
         if cand in byname and _LAW_SUF_RX.search(cand):
             return cand
-        if cand in byname and _ADM_SUF_RX.search(cand) and not text[spans[-1][1]: pos].strip():
-            return cand
         if alias and cand in alias:
             return alias[cand]
+        # 별칭 뒤에 둔다: 별칭과 겹치면 예전처럼 별칭이 이긴다 (#59 리뷰)
+        if adjacent and cand in byname and _ADM_SUF_RX.search(cand):
+            return cand
     return None
 HEADING = re.compile(r"^\s*제\d+조(?:의\d+)?(?:\([^)]*\))?")
 
