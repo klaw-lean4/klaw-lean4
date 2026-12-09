@@ -110,7 +110,7 @@ HANJA_GLOSS = re.compile(r"\(([\u4e00-\u9fff\u3400-\u4dbf]+(?:[ㆍ·,\s][\u4e00-
 
 def normalize(text):
     """렉싱 전 정규화: 수식·표 이미지 → [수식], 한자 병기 제거(어절 안 괄호)."""
-    t = IMG.sub(" [수식] ", text) if "<img" in text else text
+    t = IMG.sub(" [수식] ", text) if "img" in text else text  # 짝 잃은 </img> 도 지운다 (#6)
     t = BOX.sub(" ", t)
     if "(" in t:
         t = HANJA_GLOSS.sub("", t)

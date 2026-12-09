@@ -81,6 +81,12 @@ refs, dl, j = klawc.resolve([a])
 assert not [f for f in klawc.check([a], refs, dl, j)[0] if f["kind"] == "junyongCycle"]
 # 적합 요건 탐지 (Lean fit_resolves 로 해소되는 쌍)
 assert ksemcheck.FIT_RX.search("그내용을검토하여이법에적합")
+# 행정규칙 원문의 HTML 잔여 태그와 띄어 쓴 개정 표지 (#6)
+assert ksem.clean("금액은 다음 산식에 따른다. </img>") == "금액은 다음 산식에 따른다. [수식]"
+assert ksem.clean("금액은 <img src=\"a.jpg\" alt=\"\"></img> 로 한다.") == "금액은 [수식] 로 한다."
+assert ksem.clean("① 기준은 다음과 같다.<삭 제 2019. 1. 1.>") == "기준은 다음과 같다."
+assert ksem.clean("<개 정 2020.1.1.> 위원은 신고하여야 한다.") == "위원은 신고하여야 한다."
+assert [x["ok"] for x in ksem.analyze_text("위원은 신고하여야 한다. <img src=\"a.jpg\"></img>")] == [True]
 print("ok3")
 
 # 문장 안의 예외("직접 진료하지 아니하고는")는 예외 원자다. 빠뜨리면 무조건 금지로 읽혀 B 등급 오탐이 난다 (산림보호법 제21조의12②)

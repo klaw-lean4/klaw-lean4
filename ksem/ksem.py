@@ -20,7 +20,13 @@ from functools import lru_cache
 import karith
 
 # ================================================================ 1. clean
-AMEND = re.compile(r"[<〈＜]\s*(?:개정|신설|삭제|전문개정|본조신설|제목개정|종전)[^>〉＞]*[>〉＞]")
+# 개정 표지. 행정규칙 원문은 글자 사이를 띄우기도 한다: "<삭 제 2019. 1. 1.>", "<개 정>" (#6)
+AMEND = re.compile(r"[<〈＜]\s*(?:개\s*정|신\s*설|삭\s*제|전\s*문\s*개\s*정|전\s*부\s*개\s*정|일\s*부\s*개\s*정|타\s*법\s*개\s*정"
+                   r"|본\s*조\s*신\s*설|제\s*목\s*개\s*정|종\s*전)[^>〉＞<〈＜]*[>〉＞]")
+# 원문에 남은 HTML 태그: 수식·표 그림 <img …></img>, 짝 잃은 </img>, 그 밖의 영문 태그 (#6)
+IMG_TAG = re.compile(r"<img\b[^>]*>(?:\s*</img>)?|</img\s*>", re.I)
+HTML_TAG = re.compile(r"</?[A-Za-z][A-Za-z0-9]*(?:\s[^<>]*)?/?>")
+FORMULA_ONLY = re.compile(r"(?:\[수식\]\s*)+\.?")
 BRACKET = re.compile(r"\[(?:본조신설|전문개정|제목개정|종전|시행일|법률|대통령령|헌법불합치|단순위헌|한정위헌)[^\]]*\]")
 HEAD = re.compile(r"^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s*(?:\([^)]*\)\s*|(?=[①-㊿])|$)")
 HEAD_BARE = re.compile(r"^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s+")  # 조문내용 첫머리의 제목 없는 "제3조 "
@@ -33,6 +39,9 @@ def clean(s, article=False):
     """article=True: 조문내용(맨 앞이 항상 조 머리말). 그 밖의 단위는 맨 앞 '제N조'가 인용일 수 있어 제목 있는 머리말만 뗀다."""
     if not s:
         return ""
+    if "<" in s:
+        s = IMG_TAG.sub(" [수식] ", s)
+        s = HTML_TAG.sub(" ", s)
     s = AMEND.sub("", s)
     s = BRACKET.sub("", s)
     s = HEAD.sub("", s, count=1)
@@ -1056,6 +1065,8 @@ def analyze_text(text, article=False):
     if not t or _DELETED_ONLY_RX.fullmatch(t):
         return out
     for si, sent in enumerate(sentences(t)):
+        if FORMULA_ONLY.fullmatch(sent):
+            continue  # 그림(수식·표)만 있는 문장: 읽을 문장이 없다
         role = "main"
         m = PROVISO.match(sent)
         if m:

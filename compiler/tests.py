@@ -44,6 +44,11 @@ class Lexer(unittest.TestCase):
         ks = [k for k, _ in kinds("별지 제22호서식 및 법률 제6253호")]
         self.assertIn("FORM", ks); self.assertIn("LAWNO", ks); self.assertNotIn("REF", ks)
 
+    def test_stray_img_close_tag(self):  # #6
+        from lexer import normalize
+        self.assertNotIn("img", normalize("다음 산식에 따른다. </img>"))
+        self.assertNotIn("img", normalize("다음 산식 <img src='a.jpg'></img> 에 따른다."))
+
     def test_subitem_not_paren(self):
         r = parse_unit({"id": "L:1:1:1:가", "law": "L", "level": "목", "text": "사항 1) 지붕 2) 외벽"})
         self.assertEqual(r["status"], "ok")
