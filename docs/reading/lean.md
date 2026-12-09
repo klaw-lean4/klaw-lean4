@@ -1,4 +1,8 @@
-# Lean 4 문서 독서 노트 (klaw)
+# Lean 4 기법 노트: klaw에 어떻게 쓰는가
+
+> 참고한 문서: *The Lean Language Reference* (Lean 4.36.0), *Theorem Proving in Lean 4* (Jeremy Avigad, Leonardo de Moura, Soonho Kong, Sebastian Ullrich), *Functional Programming in Lean* (David Thrane Christiansen). 모두 lean-lang.org에 있습니다.
+>
+> 문서 내용을 옮긴 것이 아니라, klaw의 Lean 커널과 생성 코드를 짤 때 지킬 규칙을 우리 말로 정리한 노트입니다. 항목 끝의 약칭은 근거를 찾아볼 페이지입니다.
 
 약칭: REF=https://lean-lang.org/doc/reference/4.36.0/ , TPIL=https://lean-lang.org/theorem_proving_in_lean4/ , FPIL=https://lean-lang.org/functional_programming_in_lean/
 주의: "(추정)"이 붙은 항목은 문서 발췌에서 확인하지 못한 내용이다. decide 도움말(docstring) 전문은 REF Tactic-Reference에서 읽지 못했다. 반드시 실제 툴체인으로 확인한다.

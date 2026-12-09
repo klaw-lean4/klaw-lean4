@@ -163,7 +163,7 @@ flowchart LR
 | `tests/` | 회귀 테스트, 기법별 시험, 손으로 쓴 견본 XML. `test_benchmark.py`, `test_audit_counterexamples.py`, `test_perf_equiv.py` 포함 |
 | `scripts/check.sh` | 전체 검사. CI도 이 스크립트를 돌립니다 |
 | `scripts/render_review.py` | 발견을 검토 카드로 만들고, 두 스냅샷의 발견 차이를 보고합니다 |
-| `docs/` | [ROADMAP.md](docs/ROADMAP.md)(로드맵), [RIGOR.md](docs/RIGOR.md)(엄밀성 설계), [REVIEW.md](docs/REVIEW.md)(검토 흐름), `reading/`(정독 노트) |
+| `docs/` | [ROADMAP.md](docs/ROADMAP.md)(로드맵), [RIGOR.md](docs/RIGOR.md)(엄밀성 설계), [REVIEW.md](docs/REVIEW.md)(검토 흐름), `reading/`(컴파일러·Lean 기법 노트) |
 
 <details>
 <summary><b>컴파일러 로직 상세 안내 (<code>ksem/</code>)</b></summary>
