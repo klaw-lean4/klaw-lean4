@@ -1143,6 +1143,8 @@ def group_conflicts(conflicts):
                               "members": [], "grades": {}, "reading_dependent_count": 0, "readings_truncated_count": 0}
             groups.append(G)
         G["members"].append(i)
+        pa, pb = c["a_full"].get("para", 0), c["b_full"].get("para", 0)
+        G.setdefault("_paras", set()).add((pa, pb) if a[:2] <= b[:2] else (pb, pa))  # x·y 순서에 맞춘 항 쌍
         G["grades"][c["grade"]] = G["grades"].get(c["grade"], 0) + 1
         G["reading_dependent_count"] += bool(c.get("reading_dependent"))
         G["readings_truncated_count"] += bool(c.get("readings_truncated"))
@@ -1150,7 +1152,9 @@ def group_conflicts(conflicts):
     for G in groups:
         rep = min(G["members"], key=lambda i: (rank(conflicts[i]), i))
         r = conflicts[rep]
-        out.append({**{k: v for k, v in G.items() if k != "members"}, "grade": r["grade"],
+        # 그룹 안의 (x 항, y 항) 쌍: 한 그룹에 다른 쟁점(다른 항 쌍)이 섞였는지 본다 (#55 리뷰)
+        out.append({**{k: v for k, v in G.items() if k not in ("members", "_paras")}, "para_pairs": sorted(map(list, G["_paras"])),
+                    "grade": r["grade"],
                     "members": len(G["members"]), "rep": {"a": r["a"], "b": r["b"]}, "_idx": G["members"]})
     out.sort(key=lambda G: (GRADE_ORDER[G["grade"]], -G["members"], G["_idx"][0]))
     for n, G in enumerate(out):

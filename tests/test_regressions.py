@@ -221,6 +221,7 @@ assert [(G["pair_group"], G["x"]["art"], G["y"]["art"], G["members"], G["grade"]
     (0, "제28조", "제28조", 2, "B", {"C": 1, "B": 1}), (1, "제28조", "제29조", 1, "C", {"C": 1}), (2, "제28조", "제5조", 1, "C", {"C": 1})], _gs
 assert _gs[0]["reading_dependent_count"] == 1 and _gs[0]["rep"]["a"]["art"] == "제28조 제2항" and len(_cs) == 4
 assert [c["pair_group"] for c in _cs] == [0, 0, 1, 2]
+assert _gs[0]["para_pairs"] == [[1, 2], [2, 1]] and _gs[1]["para_pairs"] == [[1, 1]], [G["para_pairs"] for G in _gs]
 # 번호는 출력 순서를 따른다: 처음 나온 그룹이 C 이고 뒤에 B 가 오면 B 그룹이 0번 (#51 리뷰)
 _cs2 = [_c(_n("1", 29000, 1), _n("1", 30000, 1)), _c(_n("1", 28000, 1), _n("1", 28000, 2), "B")]
 assert [G["grade"] for G in S.group_conflicts(_cs2)] == ["B", "C"] and [c["pair_group"] for c in _cs2] == [1, 0]
