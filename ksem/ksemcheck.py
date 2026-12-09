@@ -1144,7 +1144,9 @@ def group_conflicts(conflicts):
             groups.append(G)
         G["members"].append(i)
         pa, pb = c["a_full"].get("para", 0), c["b_full"].get("para", 0)
-        G.setdefault("_paras", set()).add((pa, pb) if a[:2] <= b[:2] else (pb, pa))  # x·y 순서에 맞춘 항 쌍
+        # x·y 순서에 맞춘 항 쌍. 같은 조 안의 쌍은 방향이 없으므로 작은 항을 앞에 둔다 (#55 리뷰)
+        pp = (pa, pb) if a[:2] < b[:2] else (pb, pa) if a[:2] > b[:2] else tuple(sorted((pa, pb)))
+        G.setdefault("_paras", set()).add(pp)
         G["grades"][c["grade"]] = G["grades"].get(c["grade"], 0) + 1
         G["reading_dependent_count"] += bool(c.get("reading_dependent"))
         G["readings_truncated_count"] += bool(c.get("readings_truncated"))
