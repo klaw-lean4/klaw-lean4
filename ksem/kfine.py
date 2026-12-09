@@ -56,12 +56,16 @@ UPTO_RX = re.compile(r"(" + AMT + r")\s?원\s*이하")
 THRESH_AFTER = re.compile(r"^\s*(?:이상|미만|초과|이하인|인\s*경우|을\s*초과|를\s*초과|까지)")
 THRESH_BEFORE = re.compile(r"(?:매출|자산|총액|금액|수입|이익|소득|자본|거래|규모|가액|보증금)[^│\n]{0,12}$")
 
+# 정액 과태료: '1천만원의 과태료를 부과한다' (빈집법 제64조①). 그 금액이 곧 상한이다 (#4)
+FIXED_RX = re.compile(r"(" + AMT + r")\s?원의\s*과태료")
+
 def fine_caps(article_text):
-    """법률 조문에서 과태료 상한들: 과태료를 정한 문장의 모든 'N원 이하'."""
+    """법률 조문에서 과태료 상한들: 과태료를 정한 문장의 모든 'N원 이하'와 정액 'N원의 과태료'."""
     caps = []
     for sent in re.split(r"(?<=다)\.\s*", article_text):
         if "과태료" in sent:
             caps += [won(m.group(1)) for m in UPTO_RX.finditer(sent)]
+            caps += [won(m.group(1)) for m in FIXED_RX.finditer(sent)]
     return caps
 
 def table_fines(table):
@@ -217,4 +221,6 @@ if __name__ == "__main__":
     assert parent_cites("법 제10조, 제12조제1항 또는 제13조의2") == [10000, 12000, 13002]
     assert parent_cites("법 제20조부터 제23조까지", [20000, 21000, 21002, 22000, 23000]) == [20000, 21000, 21002, 22000, 23000]
     assert parent_cites("「민법」 제3조 및 제4조") == []
+    assert fine_caps("① 다음 각 호의 자에게는 1천만원의 과태료를 부과한다.") == [10_000_000]
+    assert fine_caps("① 500만원 이하의 과태료를 부과한다.") == [5_000_000]
     print("ok")
