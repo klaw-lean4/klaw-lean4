@@ -299,6 +299,19 @@ def check_fines(laws, level_of, units):
                 caps += art_caps(parent, code, paras)
         return caps
 
+    def fine_codes(text, parent):
+        """줄이 인용한 조 가운데 과태료 상한이 있는 조. 위반 칸의 '법 제14조제4항을 위반하여'처럼 의무를 정한 조는
+        상한이 없으므로 빠진다: 근거 칸의 조만 센다 (#43 서버 대조: 위반 칸 때문에 거의 모든 행이 '근거 둘 이상'이 되었음)"""
+        out = set()
+        for m in CITED_LAW.finditer(text):
+            tl = byname.get(re.sub(r"\s+", "", m.group(1)))
+            c = int(m.group(2)) * 1000 + int(m.group(3) or 0)
+            if tl is not None and not tl.get("context") and art_caps(tl, c):
+                out.add((tl["id"], c))
+        if parent is not None and not parent.get("context"):
+            out |= {(parent["id"], c) for c in parent_cites(text) if art_caps(parent, c)}
+        return out
+
     def pick(caps, lv, text):
         if caps:
             return max(caps), "cited"
@@ -345,11 +358,11 @@ def check_fines(laws, level_of, units):
                 # 그때는 금액이 있는 물리 줄에 적힌 근거 조를 먼저 쓰고, 그 줄에 근거가 없을 때만 행 전체를 쓴다 (#43 리뷰)
                 lo, hi = row_span(ax["text"], pos, tlines)  # 이어 붙인 행 글은 칸이 붙어 '…항법 제' 를 놓치므로 물리 줄마다 센다
                 near = False
-                if len({c for ln in tlines[lo:hi + 1] for c in cited_codes(ln)}) > 1:
+                if len({c for ln in tlines[lo:hi + 1] for c in fine_codes(ln, parent)}) > 1:
                     li = ax["text"].count("\n", 0, pos)
                     # 금액 줄에 근거가 없으면(1·2·3차 금액을 세로로 쌓은 표) 위로 올라가며 가장 가까운 근거 줄을 쓰고,
                     # 추정이므로 ambiguous 로 둔다 (#43 리뷰)
-                    lj = next((k for k in range(li, lo - 1, -1) if cited_codes(tlines[k])), None)
+                    lj = next((k for k in range(li, lo - 1, -1) if fine_codes(tlines[k], parent)), None)
                     if lj is not None:
                         rcaps = unit_caps(tlines[lj], parent) or rcaps
                         row, near = tlines[lj], lj != li

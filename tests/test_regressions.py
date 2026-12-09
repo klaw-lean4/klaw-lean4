@@ -238,6 +238,13 @@ assert sorted((f["amount"], f["cap"], f["ambiguous"]) for f in _fs7) == [(600_00
 _dl3["annexes"][0]["text"] = "┃ 신고 위반 │법 제10조제1항 │ ┃\n┃ │ │60만원 ┃\n\n┃ 관리 위반 │법 제12조제1항 │ ┃\n┃ │ │300만원 ┃"
 _fs8 = kfine.check_fines([_pl7, _dl3], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])
 assert sorted((f["amount"], f["cap"], f["ambiguous"]) for f in _fs8) == [(600_000, 500_000, True), (3_000_000, 3_000_000, True)], _fs8
+# 위반 칸이 의무 조('법 제11조를 위반하여')를 인용해도 근거 둘로 세지 않는다: 상한 있는 조만 센다 (#43 서버 대조)
+_dl3["annexes"][0]["text"] = "┃ 법 제11조를 위반한 경우 │법 제10조제1항 │60만원 ┃\n┃ │ │ ┃"
+_pl9 = L("49", "근거시험법", [A(10000, "제10조", [P(1, "① 50만원 이하의 과태료를 부과한다."), P(2, "② 100만원 이하의 과태료를 부과한다.")]), A(11000, "제11조 신고하여야 한다.")])
+_pl9["kind"] = "법률"
+_fs9 = kfine.check_fines([_pl9, _dl3], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])
+assert [(f["amount"], f["cap"], f["ambiguous"]) for f in _fs9] == [(600_000, 500_000, False)], _fs9
+assert "┃" not in _fs9[0]["row"], _fs9  # 줄 단위 분기가 아니라 행 전체 경로를 탔다
 # 근거 칸이 항까지 적으면 그 항의 상한만 쓴다 (#39 3번: 수목원정원법 제24조② 10만원이 조 최댓값 100만원으로 잡히던 것)
 _pl6 = L("46", "근거시험법", [A(99000, "제99조", [P(1, "① 500만원 이하의 과태료를 부과한다."), P(2, "② 300만원 이하의 과태료를 부과한다.")])])
 _pl6["kind"] = "법률"
