@@ -103,6 +103,9 @@ assert not ksemcheck.compatible_sig(ksemcheck.sig(_n538), ksemcheck.sig(_n537))
 # "쌍방의 책임있는"은 둘 다인지 어느 한쪽인지 갈리므로 펼치지 않는다. 다른 당사자 이름도 그대로 둔다
 assert len(ksemcheck.cond_lits("당사자쌍방의 책임있는 사유로 해제된 경우")) == 1
 assert len(ksemcheck.cond_lits("수급인의 책임있는 사유로 지연된 경우")) == 1
+# 합성어 당사자 이름 안의 '채무자'는 계약 당사자 채무자가 아니다 (#42 리뷰)
+for _s in ("연대채무자의 책임없는 사유로 이행할 수 없게 된 때", "제3채무자의 책임있는 사유로 지연된 경우", "보증채무자의 책임 없는 사유로"):
+    assert not any(c.startswith("책임:") for c, _ in ksemcheck.cond_lits(_s)), (_s, ksemcheck.cond_lits(_s))
 print("ok4")
 
 # 수치 추출: 날짜·주기·괄호 보충·목록은 범위가 아니다 (수치 불일치 오탐 원인)
