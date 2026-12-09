@@ -48,6 +48,9 @@ class Lexer(unittest.TestCase):
         from lexer import normalize
         self.assertEqual(" ".join(normalize("다음 산식에 따른다. </img>").split()), "다음 산식에 따른다. [수식]")
         self.assertEqual(" ".join(normalize("다음 산식 <IMG src='a.jpg'></IMG> 에 따른다.").split()), "다음 산식 [수식] 에 따른다.")
+        # <img …>와 </img> 사이 본문은 남긴다(ksem.IMG_TAG 와 같은 뜻), 기호 표기 <x> 도 남긴다 (#30 리뷰)
+        self.assertEqual(" ".join(normalize("<img src=a>금액은 100원</img>").split()), "[수식] 금액은 100원 [수식]")
+        self.assertIn("<x>", normalize("값이 <x> 미만이면"))
 
     def test_subitem_not_paren(self):
         r = parse_unit({"id": "L:1:1:1:가", "law": "L", "level": "목", "text": "사항 1) 지붕 2) 외벽"})

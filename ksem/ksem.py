@@ -21,14 +21,17 @@ import karith
 
 # ================================================================ 1. clean
 # 개정 표지. 행정규칙 원문은 글자 사이를 띄우기도 한다: "<삭 제 2019. 1. 1.>", "<개 정>" (#6)
-AMEND = re.compile(r"[<〈＜]\s*(?:개\s*정|신\s*설|삭\s*제|전\s*문\s*개\s*정|전\s*부\s*개\s*정|일\s*부\s*개\s*정|타\s*법\s*개\s*정"
-                   r"|본\s*조\s*신\s*설|제\s*목\s*개\s*정|종\s*전)[^>〉＞<〈＜]*[>〉＞]")
+AMEND = re.compile(r"[<〈＜][ \t]*(?:개[ \t]*정|신[ \t]*설|삭[ \t]*제|전[ \t]*문[ \t]*개[ \t]*정|전[ \t]*부[ \t]*개[ \t]*정|일[ \t]*부[ \t]*개[ \t]*정|타[ \t]*법[ \t]*개[ \t]*정"
+                   r"|본[ \t]*조[ \t]*신[ \t]*설|제[ \t]*목[ \t]*개[ \t]*정|종[ \t]*전)[^>〉＞<〈＜]*[>〉＞]")
 # 원문에 남은 HTML 태그: 수식·표 그림 <img …></img>, 짝 잃은 </img>, 그 밖의 영문 태그 (#6)
 IMG_TAG = re.compile(r"<img\b[^>]*>(?:\s*</img>)?|</img\s*>", re.I)
 # 그 밖의 태그는 알려진 HTML 태그 이름만 지운다. "<x>" 같은 기호·변수 표기를 조용히 지우지 않기 위해서다 (#30 리뷰)
-HTML_TAG = re.compile(r"</?(?:br|p|div|span|table|thead|tbody|tr|td|th|sup|sub|font|b|i|u|a|strong|em|center|hr|col|colgroup|caption)\b(?:\s[^<>]*)?/?>", re.I)
-FORMULA_ONLY = re.compile(r"(?:\[수식\]\s*)+[.。]?")
-BRACKET = re.compile(r"\[(?:본조신설|전문개정|제목개정|종전|시행일|법률|대통령령|헌법불합치|단순위헌|한정위헌)[^\]]*\]")
+HTML_TAG = re.compile(r"</?(?:br|p|div|span|table|thead|tbody|tr|td|th|sup|sub|font|b|i|u|a|strong|em|center|hr|col|colgroup|caption"
+                      r"|li|ul|ol|h[1-6]|blockquote|pre|nobr|small|s|strike|ins|del)\b(?:\s[^<>]*)?/?>", re.I)
+# style·script 는 태그만 지우면 안의 CSS·JS 가 본문에 남으므로 내용째 지운다 (#30 리뷰)
+STYLE_TAG = re.compile(r"<(style|script)\b[^>]*>.*?</\1\s*>", re.I | re.S)
+FORMULA_ONLY = re.compile(r"\s*(?:\[수식\]\s*)+[.。,、]?\s*")
+BRACKET = re.compile(r"\[(?:본조신설|전문개정|전부개정|일부개정|타법개정|제목개정|종전|시행일|법률|대통령령|헌법불합치|단순위헌|한정위헌)[^\]]*\]")
 HEAD = re.compile(r"^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s*(?:\([^)]*\)\s*|(?=[①-㊿])|$)")
 HEAD_BARE = re.compile(r"^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s+")  # 조문내용 첫머리의 제목 없는 "제3조 "
 PARA_NO = re.compile(r"^\s*[①-⑳㉑-㉟㊱-㊿]\s*")
@@ -41,6 +44,7 @@ def clean(s, article=False):
     if not s:
         return ""
     if "<" in s:
+        s = STYLE_TAG.sub(" ", s)
         s = IMG_TAG.sub(" [수식] ", s)
         s = HTML_TAG.sub(" ", s)
     s = AMEND.sub("", s)

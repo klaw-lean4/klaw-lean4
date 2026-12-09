@@ -112,6 +112,13 @@ assert ksem.analyze_text("<img src=\"a.jpg\"></img>") == []
 # 짝 없는 <img …> 단독, 전각 마침표 '。' 로 끝나는 그림 문장 (#30 리뷰)
 assert ksem.clean("금액은 <img src=\"a.jpg\"> 로 한다.") == "금액은 [수식] 로 한다."
 assert ksem.analyze_text("<img src=\"a.jpg\"></img>。") == []
+# style·script 는 내용째, 목록 태그는 태그만 지운다. 개정 표지는 줄을 넘어 잇지 않는다 (#30 리뷰)
+assert ksem.clean("위원은<style>p{color:red}</style> 신고하여야 한다.") == "위원은 신고하여야 한다."
+assert ksem.clean("<ul><li>위원은 신고하여야 한다.</li></ul>") == "위원은 신고하여야 한다."
+assert "개정" in ksem.clean("값이 a <\n개정 대상이면 b > c 이다.")
+assert ksem.clean("기준은 다음과 같다. [일부개정 2019. 1. 1.]") == "기준은 다음과 같다."
+assert ksem.analyze_text("<img src=\"a.jpg\"></img>,") == []
+# 맨 앞 항 기호(①)는 clean 의 PARA_NO 단계가 떼므로 기대값에 없다
 assert [x["ok"] for x in ksem.analyze_text("위원은 <img src=\"a.jpg\"></img> 에 따라 신고하여야 한다.")] == [True]
 # 위헌결정 뒤 개정 표지가 있는 조는 '현행 원문에 남음'과 따로 센다 (#8, #33 리뷰)
 import tempfile

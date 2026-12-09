@@ -103,7 +103,7 @@ def parse_ref(s):
     return d
 
 
-IMG = re.compile(r"<img\b[^>]*>.*?</img\s*>|<img\b[^>]*>|</img\s*>", re.S | re.I)  # 대소문자 무시: ksem.IMG_TAG 와 같은 정책 (#30 리뷰)
+IMG = re.compile(r"<img\b[^>]*>(?:\s*</img\s*>)?|</img\s*>", re.I)  # 사이 본문은 남긴다: ksem.IMG_TAG 와 같은 뜻 (#30 리뷰)  # 대소문자 무시: ksem.IMG_TAG 와 같은 정책 (#30 리뷰)
 BOX = re.compile(r"[┌┐└┘├┤┬┴┼─│━┃┏┓┗┛┣┫┳┻╋]+")
 HANJA_GLOSS = re.compile(r"\(([\u4e00-\u9fff\u3400-\u4dbf]+(?:[ㆍ·,\s][\u4e00-\u9fff]+)*)\)")
 
