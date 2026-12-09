@@ -1,0 +1,82 @@
+import KLaw.Rules
+
+/-!
+# 번역 충실도 검사 1: 역번역
+
+형식화된 규칙을 AI 가 아니라 고정된 템플릿으로 한국어로 되돌리고, 그 문구가 원문에 (띄어쓰기를 무시하고)
+글자 그대로 들어 있는지 확인한다. 규칙을 잘못 옮기면(예: 과반수를 3분의 2로, 재적을 출석으로) 문구가
+원문에서 사라지므로 빌드가 실패한다.
+
+이 검사는 커널 증명이 아니라 컴파일 시점의 실행 검사(`#guard`)다. 무엇을 잡고 무엇을 못 잡는지:
+* 잡는다: 비율, 기준(재적/출석/선거권자/투표자), 요건 종류(출석/찬성)를 잘못 옮긴 경우.
+* 못 잡는다: 규칙을 엉뚱한 조문에 붙인 경우, 원문 자체가 틀린 경우, 해석의 선택 문제.
+-/
+
+namespace KLaw
+
+def Basis.ko : Basis → String
+  | .enrolled => "재적의원"
+  | .present => "출석의원"
+  | .electorate => "국회의원선거권자"
+  | .voters => "투표자"
+
+def Frac.ko (f : Frac) : String :=
+  if f == Frac.majority then "과반수"
+  else s!"{f.den}분의 {f.num}" ++ (if f.strict then " 초과" else " 이상")
+
+/-- 출석 요건의 동사: 국민투표는 "투표", 국회는 "출석". -/
+def attendVerb : Basis → String
+  | .electorate => "투표"
+  | _ => "출석"
+
+def Req.koAttend (r : Req) : String := s!"{r.basis.ko} {r.frac.ko}의 {attendVerb r.basis}"
+def Req.koApprove (r : Req) : String := s!"{r.basis.ko} {r.frac.ko}의 찬성"
+
+/-- 규칙 전체의 역번역. -/
+def VoteRule.ko (r : VoteRule) : String :=
+  match r.attend with
+  | none => r.approve.koApprove
+  | some a => s!"{a.koAttend}과 {r.approve.koApprove}"
+
+/-- 띄어쓰기 무시. -/
+def squash (s : String) : List Char := s.toList.filter (· != ' ')
+
+def isInfix : List Char → List Char → Bool
+  | [], _ => true
+  | _, [] => false
+  | p, c :: cs => (p.isPrefixOf (c :: cs)) || isInfix p cs
+
+/-- 역번역한 각 요건 문구가 원문에 들어 있다. -/
+def phrasesIn (r : VoteRule) (a : Text.Article) : Bool :=
+  let q := squash a.quote
+  isInfix (squash r.approve.koApprove) q &&
+  (match r.attend with
+   | none => true
+   | some a0 => isInfix (squash a0.koAttend) q)
+
+open Text
+
+-- 출석 요건이 원문에 적혀 있는 규칙: 두 문구 모두 확인
+#guard phrasesIn general c49
+#guard phrasesIn general a109
+#guard phrasesIn reVote c53_4
+#guard phrasesIn referendum c130_2
+-- 찬성 요건만 적힌 규칙: 출석 요건은 해석(approveOnly)이 덧붙인 것이므로 replacesAll 쪽으로 확인
+#guard phrasesIn (dismissal .replacesAll) c63_2
+#guard phrasesIn (expel .replacesAll) c64_3
+#guard phrasesIn (martialLawLift .replacesAll) c77_5
+#guard phrasesIn (amendVote .replacesAll) c130_1
+#guard phrasesIn (impeach .replacesAll .byOffice .other) c65_2
+#guard phrasesIn (impeach .replacesAll .byOffice .president) c65_2
+
+-- 일부러 틀린 형식화는 걸러진다 (검사가 실제로 무언가를 잡는지 확인하는 음성 대조군)
+#guard !phrasesIn ⟨none, ⟨Frac.majority, .enrolled⟩⟩ c64_3          -- 제명을 과반수로 잘못 옮김
+#guard !phrasesIn ⟨none, ⟨Frac.twoThirds, .present⟩⟩ c130_1         -- 재적을 출석으로 잘못 옮김
+#guard !phrasesIn ⟨some (maj .enrolled), maj .voters⟩ c130_2        -- 국민투표 출석 기준을 재적으로
+
+/-- info: "재적의원 과반수의 출석과 출석의원 과반수의 찬성" -/
+#guard_msgs in #eval general.ko
+/-- info: "재적의원 3분의 2 이상의 찬성" -/
+#guard_msgs in #eval (impeach .replacesAll .asPresident .actingPresident).ko
+
+end KLaw

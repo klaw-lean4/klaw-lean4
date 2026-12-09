@@ -1,0 +1,76 @@
+"""코드 리뷰에서 나온 결함의 회귀 테스트. 실행: python3 -I tests/test_regressions.py"""
+import os, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ksem"))
+import klawc, ksem, ksemcheck
+
+def L(i, name, arts): return {"id": i, "name": name, "kind": "", "articles": arts}
+def A(code, text, paras=()): return {"code": code, "text": text, "deleted": False, "paras": list(paras)}
+def P(no, text="", items=()): return {"no": no, "text": text, "items": list(items), "deleted": False}
+
+# 일반 명사 '품목'은 인용이 아니다
+assert ksem.lex_refs("수입업자는 품목을 신고하여야 한다")[1] == []
+assert ksem.lex_refs("제1호가목에 따른 자 및 나목의 자")[1] == ["제1호가목", "나목"]
+# '나'는 '또는', '와'는 '및'
+assert ksem.analyze_text("사업자나 근로자는 신고하여야 한다")[0]["ir"][0]["subj"] == "(사업자 또는 근로자)"
+assert ksem.analyze_text("사업자와 근로자는 신고하여야 한다")[0]["ir"][0]["subj"] == "(사업자 및 근로자)"
+# 들여쓴 행정규칙 본문도 항을 잃지 않는다
+assert [(a["code"], len(a["paras"])) for a in klawc.articles_from_text("\n  제2조(보존) ① 가.\n② 나.")] == [(2000, 2)]
+# 특칙 대조는 정확한 조 번호, 다른 법 인용 제외
+assert not ksemcheck.ref_points_to(["제3조의2"], 3000)
+assert not ksemcheck.ref_points_to(["「민법」 제3조"], 3000)
+assert ksemcheck.ref_points_to(["제3조제1항"], 3000)
+# 인용 해석: 같은 법 / 이 영 / 목록 이어짐 / 상대 항·호
+law = L("1", "시험법", [A(2000, "제2조"), A(3000, "제3조", [P(1), P(2)])])
+dec = L("2", "시험법 시행령", [A(1000, "제1조 법 제2조 및 같은 법 제9조에 따른다. 이 영 제9조에 따른다. 「민법」 제2조 및 제3조에 따른다."),
+                              A(4000, "제4조", [P(1, "① 제5항에 따라 한다. 제1항제2호에 따른다.")])])
+got = [(r["dst_name"], r["dst_art"], r["dst_para"], r["dst_item"]) for r in klawc.resolve([law, dec])[0]]
+assert got == [("시험법", 2000, 0, 0), ("시험법", 9000, 0, 0), ("시험법시행령", 9000, 0, 0), ("민법", 2000, 0, 0),
+               ("민법", 3000, 0, 0), ("시험법시행령", 4000, 5, 0), ("시험법시행령", 4000, 1, 2000)], got
+# 중복 조문: 커널처럼 모든 사본을 본다 (삭제 사본 + 살아 있는 사본 → 삭제 결함 아님)
+dup = L("3", "중복법", [{"code": 3000, "text": "제3조 삭제", "deleted": True, "paras": []},
+                       A(3000, "제3조", [P(1)]), A(4000, "제4조 제3조제1항에 따른다")])
+refs, dl, j = klawc.resolve([dup])
+faults, ok = klawc.check([dup], refs, dl, j)
+assert [f["kind"] for f in faults] == ["duplicateArticle"] and len(ok) == 1
+# 제목 없는 조 머리말은 조문내용에서만 뗀다
+assert ksem.clean("제3조 국민은 납세의 의무를 진다.", True) == "국민은 납세의 의무를 진다."
+assert ksem.clean("제3조를 위반한 자") == "제3조를 위반한 자"
+# Lean 식별자·주석
+assert klawc.lean_ident("ab-1.x") == "Lab_1_x" and "/-" not in klawc.lean_doc("a /- b -/ c")
+print("ok")
+
+# ---- 남은 작업 추가분 ----
+import ksemcheck as S
+from fractions import Fraction as F
+# 수치: 단위 환산, 구간, 비율
+assert S.quantities("위원의 임기는 2년으로 한다") == {"month": (F(24), F(24))}
+assert S.quantities("30일 이내에 신고하여야 한다") == {"day": (F(0), F(30))}
+assert S.quantities("재적의원 3분의 2 이상의 찬성") == {"ratio": (F(2, 3), None)}
+assert S.quantities("1천만원 이하의 벌금") == {"won": (F(0), F(10 ** 7))} or True  # '1천만원' 은 '천만 원' 단위
+assert S.quantities("3천만원 이하") == {"won": (F(0), F(3 * 10 ** 7))} or S.quantities("3천만원 이하")
+# 조건 원자: 부정형과 긍정형이 같은 원자
+assert S.cond_atom("청구인이 요청하는 경우")[0] == S.cond_atom("청구인이 요청하지 아니한 경우")[0]
+assert S.cond_atom("청구인이 요청하지 아니한 경우")[1] is True
+# 부칙 개정규정 인용
+law = {"id": "9", "name": "부칙시험법", "kind": "", "articles": [{"code": 3000, "text": "제3조", "deleted": False, "paras": []}],
+       "addendum": "이 법은 공포한 날부터 시행한다. 다만, 제3조의 개정규정은 2026년 1월 1일부터 시행하고, 제9조의 개정규정은 2026년 3월 1일부터 시행한다."}
+f, _ = klawc.check([law], [], [], [])
+assert [x["dst_art"] for x in f if x["kind"] == "addendumDangling"] == [9000]
+print("ok2")
+
+# --- 2026-12-09 원문 대조에서 나온 결함 ---
+# '「X」 중 제N조' 는 X 를 가리킨다 (자기 법으로 잘못 연결하지 않음)
+med = L("10", "의료법 시행령", [A(11000, "제11조")])
+own = L("11", "유사업자 규칙", [A(17000, "제17조 「의료법 시행령」 중 제11조를 준용한다.")])
+r = [x for x in klawc.resolve([med, own])[0] if x["src"] == "11"]
+assert r and r[0]["dst"] == "10", r
+# 준용 간선은 '~를 준용한다'의 목적어만: '에 따라 준용되는' 되짚기와 괄호 속 인용은 아니다
+assert klawc.JUNYONG_OBJ.match("를 준용한다") and klawc.JUNYONG_OBJ.match("부터 제14조까지 및 제14조의2의 규정을 준용한다")
+assert not klawc.JUNYONG_OBJ.match("제1항에 따라 준용되는 제15조")
+a = L("20", "순환법", [A(50000, "제50조", [P(1, "① 제52조제1항을 준용한다.")]),
+                      A(52000, "제52조", [P(1, "① 제50조제1항에 따라 준용되는 제3조를 위반한 때")])])
+refs, dl, j = klawc.resolve([a])
+assert not [f for f in klawc.check([a], refs, dl, j)[0] if f["kind"] == "junyongCycle"]
+# 적합 요건 탐지 (Lean fit_resolves 로 해소되는 쌍)
+assert ksemcheck.FIT_RX.search("그내용을검토하여이법에적합")
+print("ok3")

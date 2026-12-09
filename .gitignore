@@ -1,0 +1,7 @@
+.lake/
+__pycache__/
+*.olean
+build*/
+snap/
+*.tgz
+.env
