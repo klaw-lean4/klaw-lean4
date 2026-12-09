@@ -87,6 +87,15 @@ assert ksem.clean("금액은 <img src=\"a.jpg\" alt=\"\"></img> 로 한다.") ==
 assert ksem.clean("① 기준은 다음과 같다.<삭 제 2019. 1. 1.>") == "기준은 다음과 같다."
 assert ksem.clean("<개 정 2020.1.1.> 위원은 신고하여야 한다.") == "위원은 신고하여야 한다."
 assert [x["ok"] for x in ksem.analyze_text("위원은 신고하여야 한다. <img src=\"a.jpg\"></img>")] == [True]
+# 알려진 HTML 태그만 지운다: <br> 은 지우고 "<x>" 같은 기호 표기는 남긴다 (#30 리뷰)
+assert ksem.clean("위원은<br/>신고하여야 한다.") == "위원은 신고하여야 한다."
+assert "<x>" in ksem.clean("값이 <x> 미만이면 신고하여야 한다.")
+# 새 개정 표지 선택지
+assert ksem.clean("기준은 다음과 같다.<일부개정 2019. 1. 1.>") == "기준은 다음과 같다."
+assert ksem.clean("기준은 다음과 같다.<타 법 개 정 2019. 1. 1.>") == "기준은 다음과 같다."
+# 그림만 있는 조는 빈 결과(호출부는 빈 목록을 그대로 넘긴다), 문장 중간의 [수식]은 읽기를 막지 않는다
+assert ksem.analyze_text("<img src=\"a.jpg\"></img>") == []
+assert [x["ok"] for x in ksem.analyze_text("위원은 <img src=\"a.jpg\"></img> 에 따라 신고하여야 한다.")] == [True]
 print("ok3")
 
 # 문장 안의 예외("직접 진료하지 아니하고는")는 예외 원자다. 빠뜨리면 무조건 금지로 읽혀 B 등급 오탐이 난다 (산림보호법 제21조의12②)

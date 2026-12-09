@@ -46,8 +46,8 @@ class Lexer(unittest.TestCase):
 
     def test_stray_img_close_tag(self):  # #6
         from lexer import normalize
-        self.assertNotIn("img", normalize("다음 산식에 따른다. </img>"))
-        self.assertNotIn("img", normalize("다음 산식 <img src='a.jpg'></img> 에 따른다."))
+        self.assertEqual(" ".join(normalize("다음 산식에 따른다. </img>").split()), "다음 산식에 따른다. [수식]")
+        self.assertEqual(" ".join(normalize("다음 산식 <IMG src='a.jpg'></IMG> 에 따른다.").split()), "다음 산식 [수식] 에 따른다.")
 
     def test_subitem_not_paren(self):
         r = parse_unit({"id": "L:1:1:1:가", "law": "L", "level": "목", "text": "사항 1) 지붕 2) 외벽"})

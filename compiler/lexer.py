@@ -103,14 +103,14 @@ def parse_ref(s):
     return d
 
 
-IMG = re.compile(r"<img[^>]*>.*?</img>|<img[^>]*>|</img>", re.S)
+IMG = re.compile(r"<img\b[^>]*>.*?</img\s*>|<img\b[^>]*>|</img\s*>", re.S | re.I)  # 대소문자 무시: ksem.IMG_TAG 와 같은 정책 (#30 리뷰)
 BOX = re.compile(r"[┌┐└┘├┤┬┴┼─│━┃┏┓┗┛┣┫┳┻╋]+")
 HANJA_GLOSS = re.compile(r"\(([\u4e00-\u9fff\u3400-\u4dbf]+(?:[ㆍ·,\s][\u4e00-\u9fff]+)*)\)")
 
 
 def normalize(text):
     """렉싱 전 정규화: 수식·표 이미지 → [수식], 한자 병기 제거(어절 안 괄호)."""
-    t = IMG.sub(" [수식] ", text) if "img" in text else text  # 짝 잃은 </img> 도 지운다 (#6)
+    t = IMG.sub(" [수식] ", text) if "<" in text else text  # 짝 잃은 </img> 도 지운다 (#6)
     t = BOX.sub(" ", t)
     if "(" in t:
         t = HANJA_GLOSS.sub("", t)
