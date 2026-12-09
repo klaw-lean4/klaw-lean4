@@ -1121,7 +1121,9 @@ def group_conflicts(conflicts):
     """충돌 후보를 조문 쌍 단위로 묶는다 (#7). 같은 두 조(항·호·읽기 무관)와 같은 종류·범위면 한 그룹이다.
     각 후보에 "pair_group" 번호를 달고(conflicts.jsonl 에 실림), 그룹마다 대표 후보와 전개 건수를 돌려준다.
     번호는 돌려주는 순서(등급, 건수 내림차순, 처음 나온 순)와 같다: conflict_groups.jsonl 의 n번째 줄이 그룹 n.
-    후보 자체는 줄이지 않는다: 보고를 읽기 쉽게 할 뿐 판정은 그대로다. resolved.jsonl 의 해소 쌍은 세지 않는다."""
+    후보 자체는 줄이지 않는다: 보고를 읽기 쉽게 할 뿐 판정은 그대로다.
+    resolved.jsonl 의 해소 쌍은 세지 않는다: 호출측(klawc.py)이 해소되지 않은 충돌 후보(conflicts)만 넘긴다는 전제다.
+    para_pairs 의 항 번호 0 은 "항 정보 없음"(조 단위 참조)을 뜻하는 자리표시다."""
     def side(n):
         # law_name 은 키에 넣지 않고 출력용으로만 실어 둔다: 키는 법령 ID 와 조 번호뿐이다
         return (n["law"], n["art"], n["law_name"])
@@ -1131,22 +1133,24 @@ def group_conflicts(conflicts):
     groups, index = [], {}
     for i, c in enumerate(conflicts):
         if c["grade"] not in GRADE_ORDER:
-            raise ValueError(f"알 수 없는 등급 {c['grade']!r}: GRADE_ORDER 에 없다")
+            raise ValueError(f"후보 {i}: 알 수 없는 등급 {c['grade']!r}: GRADE_ORDER 에 없다")
         a, b = side(c["a_full"]), side(c["b_full"])
-        x, y = (a, b) if a[:2] <= b[:2] else (b, a)
+        # x·y 순서와 항 쌍 방향을 같은 비교 한 번으로 정한다 (#55 리뷰): -1 이면 a 가 x, 1 이면 b 가 x, 0 이면 같은 조
+        o = (a[:2] > b[:2]) - (a[:2] < b[:2])
+        x, y = (a, b) if o <= 0 else (b, a)
         key = (x[0], x[1], y[0], y[1], c["kind"], c["scope"])
         G = index.get(key)
         if G is None:
             G = index[key] = {"scope": c["scope"], "kind": c["kind"],
-                              "x": {"law": x[2], "art": ksem_label({"art": x[1]})},
-                              "y": {"law": y[2], "art": ksem_label({"art": y[1]})},
-                              "members": [], "grades": {}, "reading_dependent_count": 0, "readings_truncated_count": 0}
+                              "x": {"law": x[2], "law_id": x[0], "art": ksem_label({"art": x[1]})},
+                              "y": {"law": y[2], "law_id": y[0], "art": ksem_label({"art": y[1]})},
+                              "members": [], "_paras": set(), "grades": {}, "reading_dependent_count": 0, "readings_truncated_count": 0}
             groups.append(G)
         G["members"].append(i)
         pa, pb = c["a_full"].get("para", 0), c["b_full"].get("para", 0)
         # x·y 순서에 맞춘 항 쌍. 같은 조 안의 쌍은 방향이 없으므로 작은 항을 앞에 둔다 (#55 리뷰)
-        pp = (pa, pb) if a[:2] < b[:2] else (pb, pa) if a[:2] > b[:2] else tuple(sorted((pa, pb)))
-        G.setdefault("_paras", set()).add(pp)
+        pp = (pa, pb) if o < 0 else (pb, pa) if o > 0 else tuple(sorted((pa, pb)))
+        G["_paras"].add(pp)
         G["grades"][c["grade"]] = G["grades"].get(c["grade"], 0) + 1
         G["reading_dependent_count"] += bool(c.get("reading_dependent"))
         G["readings_truncated_count"] += bool(c.get("readings_truncated"))

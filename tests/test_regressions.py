@@ -231,6 +231,10 @@ assert S.group_conflicts(_cs3)[0]["rep"]["a"]["art"] == "제28조 제3항"
 # 모르는 등급은 조용히 넘기지 않는다
 try:
     S.group_conflicts([_c(_n("1", 1000, 1), _n("1", 2000, 1), "Z")]); assert False
-except ValueError:
-    pass
+except ValueError as e:
+    assert str(e).startswith("후보 0:"), e  # 어느 후보인지 알린다 (#55 리뷰)
+# 이름이 같아도 법령 ID 가 다르면 다른 법령이다: 그룹 키와 표시가 같은 기준(law_id)을 쓴다 (#55 리뷰)
+_cs4 = [_c(_n("1", 28000, 1), {**_n("9", 29000, 1), "law_name": "법1"})]
+_g4 = S.group_conflicts(_cs4)[0]
+assert (_g4["x"]["law"], _g4["y"]["law"], _g4["x"]["law_id"], _g4["y"]["law_id"]) == ("법1", "법1", "1", "9"), _g4
 print("ok5")
