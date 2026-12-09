@@ -217,8 +217,19 @@ def _c(a, b, grade="C", rd=False):
 _cs = [_c(_n("1", 28000, 1, 1000), _n("1", 28000, 2)), _c(_n("1", 28000, 2), _n("1", 28000, 1, 2000), "B", True),
        _c(_n("1", 28000, 1), _n("1", 29000, 1)), _c(_n("2", 5000, 1), _n("1", 28000, 1))]
 _gs = S.group_conflicts(_cs)
-assert [(G["x"]["art"], G["y"]["art"], G["members"], G["grade"]) for G in _gs] == [
-    ("제28조", "제28조", 2, "B"), ("제28조", "제29조", 1, "C"), ("제28조", "제5조", 1, "C")], _gs
-assert _gs[0]["reading_dependent"] == 1 and _gs[0]["rep"]["a"]["art"] == "제28조 제2항" and len(_cs) == 4
-assert [c["group"] for c in _cs][:2] == [0, 0] and len({c["group"] for c in _cs}) == 3
+assert [(G["pair_group"], G["x"]["art"], G["y"]["art"], G["members"], G["grade"], G["grades"]) for G in _gs] == [
+    (0, "제28조", "제28조", 2, "B", {"C": 1, "B": 1}), (1, "제28조", "제29조", 1, "C", {"C": 1}), (2, "제28조", "제5조", 1, "C", {"C": 1})], _gs
+assert _gs[0]["reading_dependent_count"] == 1 and _gs[0]["rep"]["a"]["art"] == "제28조 제2항" and len(_cs) == 4
+assert [c["pair_group"] for c in _cs] == [0, 0, 1, 2]
+# 번호는 출력 순서를 따른다: 처음 나온 그룹이 C 이고 뒤에 B 가 오면 B 그룹이 0번 (#51 리뷰)
+_cs2 = [_c(_n("1", 29000, 1), _n("1", 30000, 1)), _c(_n("1", 28000, 1), _n("1", 28000, 2), "B")]
+assert [G["grade"] for G in S.group_conflicts(_cs2)] == ["B", "C"] and [c["pair_group"] for c in _cs2] == [1, 0]
+# 같은 등급이면 읽기 의존이 없는 후보가 대표
+_cs3 = [_c(_n("1", 28000, 1), _n("1", 28000, 2), "C", True), _c(_n("1", 28000, 3), _n("1", 28000, 2), "C", False)]
+assert S.group_conflicts(_cs3)[0]["rep"]["a"]["art"] == "제28조 제3항"
+# 모르는 등급은 조용히 넘기지 않는다
+try:
+    S.group_conflicts([_c(_n("1", 1000, 1), _n("1", 2000, 1), "Z")]); assert False
+except ValueError:
+    pass
 print("ok5")

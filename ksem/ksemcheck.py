@@ -1119,36 +1119,45 @@ GRADE_ORDER = {"A": 0, "B": 1, "C": 2, "M": 3}
 
 def group_conflicts(conflicts):
     """충돌 후보를 조문 쌍 단위로 묶는다 (#7). 같은 두 조(항·호·읽기 무관)와 같은 종류·범위면 한 그룹이다.
-    각 후보에 "group" 번호를 달고, 그룹마다 대표 후보(등급이 가장 높은 첫 후보)와 전개 건수를 돌려준다.
-    후보 자체는 줄이지 않는다: 보고를 읽기 쉽게 할 뿐 판정은 그대로다."""
+    각 후보에 "pair_group" 번호를 달고(conflicts.jsonl 에 실림), 그룹마다 대표 후보와 전개 건수를 돌려준다.
+    번호는 돌려주는 순서(등급, 건수 내림차순, 처음 나온 순)와 같다: conflict_groups.jsonl 의 n번째 줄이 그룹 n.
+    후보 자체는 줄이지 않는다: 보고를 읽기 쉽게 할 뿐 판정은 그대로다. resolved.jsonl 의 해소 쌍은 세지 않는다."""
     def side(n):
-        return (n["law"], n["law_name"], n["art"])
+        # law_name 은 키에 넣지 않고 출력용으로만 실어 둔다: 키는 법령 ID 와 조 번호뿐이다
+        return (n["law"], n["art"], n["law_name"])
+    def rank(c):
+        # 대표: 등급이 높은 것, 같은 등급이면 읽기 의존·절단이 없는 것, 그다음 먼저 나온 것 (#51 리뷰)
+        return (GRADE_ORDER[c["grade"]], bool(c.get("reading_dependent")), bool(c.get("readings_truncated")))
     groups, index = [], {}
     for i, c in enumerate(conflicts):
+        if c["grade"] not in GRADE_ORDER:
+            raise ValueError(f"알 수 없는 등급 {c['grade']!r}: GRADE_ORDER 에 없다")
         a, b = side(c["a_full"]), side(c["b_full"])
-        x, y = (a, b) if a <= b else (b, a)
-        key = (x[0], x[2], y[0], y[2], c["kind"], c["scope"])
-        g = index.get(key)
-        if g is None:
-            g = index[key] = len(groups)
-            groups.append({"group": g, "scope": c["scope"], "kind": c["kind"],
-                           "x": {"law": x[1], "art": ksem_label({"art": x[2]})},
-                           "y": {"law": y[1], "art": ksem_label({"art": y[2]})},
-                           "members": 0, "grades": {}, "reading_dependent": 0, "readings_truncated": 0, "rep": i})
-        c["group"] = g
-        G = groups[g]
-        G["members"] += 1
+        x, y = (a, b) if a[:2] <= b[:2] else (b, a)
+        key = (x[0], x[1], y[0], y[1], c["kind"], c["scope"])
+        G = index.get(key)
+        if G is None:
+            G = index[key] = {"scope": c["scope"], "kind": c["kind"],
+                              "x": {"law": x[2], "art": ksem_label({"art": x[1]})},
+                              "y": {"law": y[2], "art": ksem_label({"art": y[1]})},
+                              "members": [], "grades": {}, "reading_dependent_count": 0, "readings_truncated_count": 0}
+            groups.append(G)
+        G["members"].append(i)
         G["grades"][c["grade"]] = G["grades"].get(c["grade"], 0) + 1
-        G["reading_dependent"] += bool(c.get("reading_dependent"))
-        G["readings_truncated"] += bool(c.get("readings_truncated"))
-        if GRADE_ORDER.get(c["grade"], 9) < GRADE_ORDER.get(conflicts[G["rep"]]["grade"], 9):
-            G["rep"] = i
+        G["reading_dependent_count"] += bool(c.get("reading_dependent"))
+        G["readings_truncated_count"] += bool(c.get("readings_truncated"))
+    out = []
     for G in groups:
-        r = conflicts[G["rep"]]
-        G["grade"] = r["grade"]
-        G["rep"] = {"a": r["a"], "b": r["b"]}
-    groups.sort(key=lambda G: (GRADE_ORDER.get(G["grade"], 9), -G["members"], G["group"]))
-    return groups
+        rep = min(G["members"], key=lambda i: (rank(conflicts[i]), i))
+        r = conflicts[rep]
+        out.append({**{k: v for k, v in G.items() if k != "members"}, "grade": r["grade"],
+                    "members": len(G["members"]), "rep": {"a": r["a"], "b": r["b"]}, "_idx": G["members"]})
+    out.sort(key=lambda G: (GRADE_ORDER[G["grade"]], -G["members"], G["_idx"][0]))
+    for n, G in enumerate(out):
+        for i in G.pop("_idx"):
+            conflicts[i]["pair_group"] = n
+        out[n] = {"pair_group": n, **G}
+    return out
 
 # 앞 문장을 받는 지시어 주어·목적어("그 임기", "그 기간", "이를"): 같은 조 밖에서는 무엇을 가리키는지 모른다
 ANAPH_RX = re.compile(r"^\s*(?:그|이)\s+(?!법|영|규칙|조례)")
