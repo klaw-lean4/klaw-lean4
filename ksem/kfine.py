@@ -206,9 +206,10 @@ def _paras_at(text, pos):
         return None
     return frozenset([int(m.group(1))] + [int(x) for x in re.findall(r"제(\d+)항", m.group(2))])
 
-def parent_cites(text, codes=(), with_paras=False):
+def parent_cites(text, codes=(), with_paras=False) -> list:
     """'법 제A조' 로 시작하는 인용 목록이 가리키는 상위법 조 번호들. '부터 … 까지' 는 codes(상위법의 조 번호) 안에서 구간을 편다.
-    with_paras 면 (조, 항 집합 또는 None) 을 낸다. 항 집합은 조 바로 뒤에 '제N항'이 붙은 인용에만 있다."""
+    with_paras 면 list[tuple[int, frozenset | None]] (조, 항 집합), 아니면 list[int] 를 낸다.
+    항 집합은 조 바로 뒤에 '제N항'이 붙은 인용에만 있다('법 제64조 (과태료) 제1항'처럼 사이에 글이 끼면 조 단위)."""
     out = []
     for m in CITED_PARENT.finditer(text):
         cur = int(m.group(1)) * 1000 + int(m.group(2) or 0)
@@ -229,7 +230,8 @@ def parent_cites(text, codes=(), with_paras=False):
             cur, pos = nxt, end
     return out if with_paras else [c for c, _ in out]
 def cited_codes(text):
-    """본문이 인용한 조 번호들: '법 제N조'(이어지는 조 포함)와 '「X」 제N조'. 법령 이름은 구분하지 않는다."""
+    """본문이 인용한 조 번호들: '법 제N조'(이어지는 조 포함)와 '「X」 제N조'. 법령 이름은 구분하지 않는다.
+    행 안의 근거가 둘 이상인지 셀 때 쓴다. 다른 법령의 조('「X」 제12조')도 다른 근거로 센다: 그 행은 줄마다 근거를 따로 본다(의도)."""
     return parent_cites(text) + [int(m.group(2)) * 1000 + int(m.group(3) or 0) for m in CITED_LAW.finditer(text)]
 
 ANNEX_REF = re.compile(r"(?<![가-힣])별표\s*(\d+)(?:\s*의\s*(\d+))?")
@@ -353,7 +355,8 @@ def check_fines(laws, level_of, units):
                         row, near = tlines[lj], lj != li
                 # 상한이 둘 이상이면 대개 근거 조 하나의 항마다 상한이 다른 경우다('법 제69조제1항제6호' → 300만·500만,
                 # 조 단위로 모으기 때문). 가장 큰 값을 쓰고 ambiguous 로 표시한다: 위반 판정은 모든 상한을 넘을 때만 확정이다
-                if rcaps:  # annex-row 에서는 늘 cap == max(row_caps)
+                # row_caps: annex-row 면 비지 않고 cap == max(row_caps). annex-cited 등 본문 상한으로 돌아가면 빈 목록
+                if rcaps:
                     rcap, rsrc, ramb = max(rcaps), "annex-row", len(set(rcaps)) > 1 or near
                 else:
                     if cap is None:
