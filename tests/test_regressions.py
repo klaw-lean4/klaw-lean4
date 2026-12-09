@@ -95,6 +95,31 @@ assert len(_cyc(L("25", "항순환법", [A(6000, "제6조", [P(1, "① 제6조�
                                                       P(3, "③ 제6조제1항을 준용한다.")])]))) == 1
 # 적합 요건 탐지 (Lean fit_resolves 로 해소되는 쌍)
 assert ksemcheck.FIT_RX.search("그내용을검토하여이법에적합")
+# 행정규칙 원문의 HTML 잔여 태그와 띄어 쓴 개정 표지 (#6)
+assert ksem.clean("금액은 다음 산식에 따른다. </img>") == "금액은 다음 산식에 따른다. [수식]"
+assert ksem.clean("금액은 <img src=\"a.jpg\" alt=\"\"></img> 로 한다.") == "금액은 [수식] 로 한다."
+assert ksem.clean("① 기준은 다음과 같다.<삭 제 2019. 1. 1.>") == "기준은 다음과 같다."
+assert ksem.clean("<개 정 2020.1.1.> 위원은 신고하여야 한다.") == "위원은 신고하여야 한다."
+assert [x["ok"] for x in ksem.analyze_text("위원은 신고하여야 한다. <img src=\"a.jpg\"></img>")] == [True]
+# 알려진 HTML 태그만 지운다: <br> 은 지우고 "<x>" 같은 기호 표기는 남긴다 (#30 리뷰)
+assert ksem.clean("위원은<br/>신고하여야 한다.") == "위원은 신고하여야 한다."
+assert "<x>" in ksem.clean("값이 <x> 미만이면 신고하여야 한다.")
+# 새 개정 표지 선택지
+assert ksem.clean("기준은 다음과 같다.<일부개정 2019. 1. 1.>") == "기준은 다음과 같다."
+assert ksem.clean("기준은 다음과 같다.<타 법 개 정 2019. 1. 1.>") == "기준은 다음과 같다."
+# 그림만 있는 조는 빈 결과(호출부는 빈 목록을 그대로 넘긴다), 문장 중간의 [수식]은 읽기를 막지 않는다
+assert ksem.analyze_text("<img src=\"a.jpg\"></img>") == []
+# 짝 없는 <img …> 단독, 전각 마침표 '。' 로 끝나는 그림 문장 (#30 리뷰)
+assert ksem.clean("금액은 <img src=\"a.jpg\"> 로 한다.") == "금액은 [수식] 로 한다."
+assert ksem.analyze_text("<img src=\"a.jpg\"></img>。") == []
+# style·script 는 내용째, 목록 태그는 태그만 지운다. 개정 표지는 줄을 넘어 잇지 않는다 (#30 리뷰)
+assert ksem.clean("위원은<style>p{color:red}</style> 신고하여야 한다.") == "위원은 신고하여야 한다."
+assert ksem.clean("<ul><li>위원은 신고하여야 한다.</li></ul>") == "위원은 신고하여야 한다."
+assert "개정" in ksem.clean("값이 a <\n개정 대상이면 b > c 이다.")
+assert ksem.clean("기준은 다음과 같다. [일부개정 2019. 1. 1.]") == "기준은 다음과 같다."
+assert ksem.analyze_text("<img src=\"a.jpg\"></img>,") == []
+# 맨 앞 항 기호(①)는 clean 의 PARA_NO 단계가 떼므로 기대값에 없다
+assert [x["ok"] for x in ksem.analyze_text("위원은 <img src=\"a.jpg\"></img> 에 따라 신고하여야 한다.")] == [True]
 # 위헌결정 뒤 개정 표지가 있는 조는 '현행 원문에 남음'과 따로 센다 (#8, #33 리뷰)
 import tempfile
 _DETC_KINDS = {"unconstitutionalInForce", "unconstitutionalAmendedAfter"}
