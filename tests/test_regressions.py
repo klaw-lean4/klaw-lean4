@@ -140,4 +140,7 @@ assert kfine.table_fines("│ │과태료 금액 │\n│ │50만원 │") == 
 assert kfine.table_fines("│ │50만원 이상 │\n│ │100만원 이하 │") == [1_000_000]
 assert kfine.table_fines("│2) 준수사항을 위반한 경우 │ │500만원 이하 │") == [5_000_000]
 assert kfine.table_fines("┃ │ (100억원 초과,   ┃\n┃ │ 1,000억원 이하 ) ┃") == []
+# #37 리뷰: 줄바꿈된 '이상' 기준, 이름표 붙은 '과태료: N원 이하'
+assert kfine.table_fines("│100억원 │\n│이상 200억원 미만: 10만원 │") == [100_000]
+assert kfine.table_fines("│과태료: 100만원 이하│") == [1_000_000]
 print("ok5")

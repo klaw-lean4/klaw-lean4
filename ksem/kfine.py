@@ -74,8 +74,9 @@ _BORDER_RX = re.compile(r"[│┃|]")
 TABLE_UPTO = re.compile(r"^\s*이하(?!의\s*과태료)")
 PAREN_THRESH = re.compile(r"^\s*\)\s*(?:이상|미만|초과|이하)")
 RANGE_START = re.compile(r"원\s*(?:이상|초과)\s*$")
+FINE_LABEL = re.compile(r"과태료(?:\s*금액)?\s*[:：]?\s*$")  # '과태료: 100만원 이하' 는 금액이다 (#37 리뷰)
 # 칸 안에서 줄이 바뀌어 아랫줄 같은 칸으로 이어지는 기준 표현 ('1,000억원 │…│초과인 경우')
-CONT_RX = re.compile(r"^(?:초과|미만|이상인|이하인|인\s*경우)")
+CONT_RX = re.compile(r"^(?:초과|미만|이상|이하인|인\s*경우)")  # 이상: '100억원 │\n│이상 200억원 미만' (#37 리뷰)
 
 def _cell_text(line, k):
     """표 한 줄의 k번째 칸(테두리 문자로 나눈 조각) 본문."""
@@ -128,7 +129,8 @@ def table_fines(table):
     for m in MONEY.finditer(table):
         before, after = table_context(table, m.start(), m.end())
         if (THRESH_AFTER.match(after) or PAREN_THRESH.match(after) or THRESH_BEFORE.search(before[-20:])
-                or (TABLE_UPTO.match(after) and not RANGE_START.search(before) and before != "\0")):
+                or (TABLE_UPTO.match(after) and not RANGE_START.search(before) and before != "\0"
+                    and not FINE_LABEL.search(before))):
             continue
         out.append(won(m.group(1)))
     if re.search(r"단위\s*[:：]\s*만\s*원", table):
@@ -160,12 +162,14 @@ def parent_cites(text, codes=()):
             if not n:
                 break
             nxt = int(n.group(2)) * 1000 + int(n.group(3) or 0)
+            end = n.end()
             if n.group(1) == "부터":
                 u = CHAIN_UNTIL.match(text, n.end())
                 if u:
                     out += [c for c in codes if cur < c < nxt]
+                    end = u.end()  # '까지' 뒤의 '및 제15조' 도 잇는다 (#37 리뷰)
             out.append(nxt)
-            cur, pos = nxt, n.end()
+            cur, pos = nxt, end
     return out
 ANNEX_REF = re.compile(r"(?<![가-힣])별표\s*(\d+)(?:\s*의\s*(\d+))?")
 LOCAL_FACILITY = 500_000       # 지방자치법 제156조제2항: 공공시설 부정사용
@@ -275,6 +279,7 @@ if __name__ == "__main__":
     assert parent_cites("법 제10조, 제12조제1항 또는 제13조의2") == [10000, 12000, 13002]
     assert parent_cites("법 제20조부터 제23조까지", [20000, 21000, 21002, 22000, 23000]) == [20000, 21000, 21002, 22000, 23000]
     assert parent_cites("「민법」 제3조 및 제4조") == []
+    assert parent_cites("법 제10조부터 제12조까지 및 제15조", [10000, 11000, 12000, 15000]) == [10000, 11000, 12000, 15000]
     assert fine_caps("① 다음 각 호의 자에게는 1천만원의 과태료를 부과한다.") == [10_000_000]
     assert fine_caps("① 500만원 이하의 과태료를 부과한다.") == [5_000_000]
     print("ok")
