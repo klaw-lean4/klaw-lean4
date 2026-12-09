@@ -17,6 +17,7 @@
 3. 문법 규칙을 늘렸다면 `tests/sentences.txt`에 예문을 붙입니다.
 4. 오탐을 고쳤다면 `tests/test_regressions.py`에 최소 재현을 넣습니다.
 5. 법령 원문 데이터, 인증키, 개인 경로는 커밋하지 않습니다.
+6. PR은 `develop`으로 보냅니다. 합치는 조건은 [AGENTS.md](AGENTS.md)의 "develop 자동 머지"를 따릅니다. `main`은 사람이 합칩니다.
 
 ## Lean 코드
 
