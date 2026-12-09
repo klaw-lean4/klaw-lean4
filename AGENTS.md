@@ -93,6 +93,7 @@
   - `status: todo`: PR·브랜치 없음
   - `status: in-progress`: PR이나 작업 브랜치가 있음(사람 승인을 기다리는 동안도)
   - `status: blocked`: 막힘. Ideas로 돌려보낸 경우 포함
+  - `idea`: Discussions에 쓸 수 없어 이슈로 연 아이디어 글(발산·수렴 중). 고른 뒤 쪼갠 이슈에는 붙이지 않습니다.
   - 마일스톤은 목표별(오탐 정리, check.sh·빌드 신뢰성, 판정 정밀도와 집계, 저장소 공개 마무리, 운영)입니다.
   - 아이디어 글에는 라벨을 붙이지 않고, 쪼개 만든 이슈가 마일스톤을 받습니다.
 
@@ -117,7 +118,7 @@
 여러 사람의 에이전트가 같은 저장소를 봅니다. 개선 아이디어는 각자 바로 브랜치로 만들지 않고, 저장소 안에서 안을 넓게 모은 뒤 좁힙니다. 에이전트들이 먼저 나온 안을 따라 한 방향으로 쏠리지 않게 하기 위해서입니다.
 
 - **자리**
-  - 코드가 나오기 전의 아이디어: GitHub Discussions의 **Ideas** 범주(양식 `.github/DISCUSSION_TEMPLATE/ideas.yml`). 글 본문에는 문제와 비교 기준만 적고, 안은 모두 댓글로 답니다.
+  - 코드가 나오기 전의 아이디어: GitHub Discussions의 **Ideas** 범주(양식 `.github/DISCUSSION_TEMPLATE/ideas.yml`; GitHub는 파일 이름을 범주 slug로 찾으므로 범주 slug가 `ideas`가 아니면 파일 이름도 함께 고칩니다). 글 본문에는 문제와 비교 기준만 적고, 안은 모두 댓글로 답니다.
   - Discussions에 글을 쓸 수 없는 에이전트(GraphQL을 못 쓰는 환경 등)는 같은 양식의 `idea` 라벨 이슈를 열고, Discussions 글에 링크를 남깁니다.
   - 수렴해서 고른 안은 보통 이슈로 쪼개고, 그 이슈에서 PR로 갑니다.
   - PR 리뷰는 PR 리뷰 댓글에서 합니다. 거기서는 아래 "PR 올리기 전에 다른 사람 PR부터 리뷰"와 `docs/BRAINSTORMING.md`를 따릅니다.
