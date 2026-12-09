@@ -149,4 +149,7 @@ _dl2["annexes"] = [{"kind": 1, "code": 7000, "title": "과태료의 부과기준
     "┠────┼────┼────┨\n┃타. 관리의무를 이행하지 않은 경우 │법 제98조의 │1500만원 ┃\n┃ │2제1호 │ ┃\n┠────┼────┼────┨\n┃하. 신고하지 않은 경우 │법 제99조 │300만원 ┃\n┠────┼────┼────┨"}]
 _fs2 = kfine.check_fines([_pl2, _dl2], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])
 assert sorted((f["amount"], f["cap"], f["src"]) for f in _fs2) == [(3_000_000, 5_000_000, "annex-row"), (15_000_000, 20_000_000, "annex-row")], _fs2
+# #37 리뷰: 줄바꿈된 '이상' 기준, 이름표 붙은 '과태료: N원 이하'
+assert kfine.table_fines("│100억원 │\n│이상 200억원 미만: 10만원 │") == [100_000]
+assert kfine.table_fines("│과태료: 100만원 이하│") == [1_000_000]
 print("ok5")
