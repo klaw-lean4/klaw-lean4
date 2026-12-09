@@ -116,4 +116,15 @@ _dl = L("41", "건설시험법 시행령", [A(89000, "제89조 법 제99조 및 
 _dl["kind"] = "대통령령"
 _fs = kfine.check_fines([_pl, _dl], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])
 assert [(f["amount"], f["cap"]) for f in _fs] == [(15_000_000, 15_000_000)], _fs
+# 수치 한정어는 구간으로 비교: '30일 이내' 의무는 '60일 이내' 금지를 피할 수 없고, '10일 이내' 금지는 11일째에 피한다
+assert ksemcheck.covers(["30일이내에"], ["60일이내에"])
+_c, _w = ksemcheck.covers_detail(["30일이내에"], ["10일이내에"])
+assert not _c and _w["t"] == 11 and _w["wa"] == [0, 30] and _w["wb"] == [0, 10]
+assert ksemcheck.covers_detail(["30일이내에"], ["화물창에"]) == (False, None)
+# 특별법 우선: 요건이 더 구체적인 쪽이 특별, 해소 근거가 Lean 정리 이름을 단다
+assert "Specialis" in ksemcheck.SPECIALIS_WHY
+# Checks 모듈 접두어는 종류마다 달라야 한다 (과태료 P와 원문 표지 해소가 같은 P를 써서 P0.lean을 덮어쓴 적이 있다)
+import re as _re
+_fl = _re.findall(r'flush\("([A-Z]+)"', open(os.path.join(os.path.dirname(os.path.abspath(ksemcheck.__file__)), "ksemcheck.py"), encoding="utf-8").read())
+assert len(_fl) == len(set(_fl)), _fl
 print("ok5")
