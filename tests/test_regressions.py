@@ -251,6 +251,12 @@ _pl6["kind"] = "법률"
 _dl3["annexes"][0]["text"] = "┃가. 신고 위반 │법 제99조제2항 │400만원 ┃\n┠────┼────┨\n┃나. 보고 위반 │법 제99조제1항 │400만원 ┃\n┠────┼────┨\n┃다. 관리 위반 │법 제99조제3항 │400만원 ┃"
 _fs6 = kfine.check_fines([_pl6, _dl3], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])
 assert sorted((f["cap"], f["ambiguous"]) for f in _fs6) == [(3_000_000, False), (5_000_000, False), (5_000_000, True)], _fs6
+# 사유 필드: 없는 항(제3항)은 조 전체로 돌아가 para_fallback, 상한이 갈려 caps-differ (#43 리뷰)
+assert sorted((f["cap"], tuple(f["amb_reason"]), f["para_fallback"]) for f in _fs6) == [
+    (3_000_000, (), False), (5_000_000, (), False), (5_000_000, ("caps-differ",), True)], _fs6
+# 항의 구간은 펴지 않고 조 단위로, 가운뎃점은 나열로 (#43 리뷰)
+assert kfine._paras_at("제1항 내지 제3항", 0) is None and kfine._paras_at("제1항부터 제3항까지", 0) is None
+assert kfine._paras_at("제1항~제3항", 0) is None and kfine._paras_at("제1항·제3항", 0) == frozenset({1, 3})
 # 근거 칸이 없는 별표는 예전처럼 본문 인용 상한을 쓴다
 _dl3["annexes"][0]["text"] = "┃가. 신고 위반 │300만원 ┃"
 _fs3 = kfine.check_fines([_pl2, _dl3], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])

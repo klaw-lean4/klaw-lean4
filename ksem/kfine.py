@@ -198,11 +198,14 @@ CHAIN_NEXT = re.compile(_SUBPART + r"\s*(,|및|또는|와|과|부터)\s*제(\d+)
 CHAIN_UNTIL = re.compile(_SUBPART + r"\s*까지")
 
 # 조 바로 뒤의 항: '제69조제1항', '제64조제1항 및 제2항' (#39: 근거 칸이 항까지 적으면 그 항의 상한만 쓴다)
-PARAS_AFTER = re.compile(r"\s*제(\d+)항((?:\s*(?:,|및|또는|와|과)\s*제\d+항)*)")
+PARAS_AFTER = re.compile(r"\s*제(\d+)항((?:\s*(?:,|·|및|또는|와|과)\s*제\d+항)*)")
+# 항의 구간('제1항 내지 제3항', '제1항부터 제3항까지', '제1항~제3항')은 펴지 않고 조 단위로 둔다 (#43 리뷰:
+# 첫 항만 잡으면 뒤 항의 더 큰 상한을 놓쳐 초과로 잘못 잡힌다)
+PARAS_RANGE = re.compile(r"\s*(?:내지|부터|[~～∼-])\s*제\d+항")
 
 def _paras_at(text, pos):
     m = PARAS_AFTER.match(text, pos)
-    if not m:
+    if not m or PARAS_RANGE.match(text, m.end()):
         return None
     return frozenset([int(m.group(1))] + [int(x) for x in re.findall(r"제(\d+)항", m.group(2))])
 
@@ -229,10 +232,6 @@ def parent_cites(text, codes=(), with_paras=False) -> list:
             out.append((nxt, _paras_at(text, n.end()) if n.group(1) != "부터" else None))
             cur, pos = nxt, end
     return out if with_paras else [c for c, _ in out]
-def cited_codes(text):
-    """본문이 인용한 조 번호들: '법 제N조'(이어지는 조 포함)와 '「X」 제N조'. 법령 이름은 구분하지 않는다.
-    행 안의 근거가 둘 이상인지 셀 때 쓴다. 다른 법령의 조('「X」 제12조')도 다른 근거로 센다: 그 행은 줄마다 근거를 따로 본다(의도)."""
-    return parent_cites(text) + [int(m.group(2)) * 1000 + int(m.group(3) or 0) for m in CITED_LAW.finditer(text)]
 
 ANNEX_REF = re.compile(r"(?<![가-힣])별표\s*(\d+)(?:\s*의\s*(\d+))?")
 LOCAL_FACILITY = 500_000       # 지방자치법 제156조제2항: 공공시설 부정사용
@@ -280,23 +279,31 @@ def check_fines(laws, level_of, units):
     상한을 알 수 없는 시행령·시행규칙은 비교하지 않는다. units(law) 는 (조, 항, 호, 본문) 를 낸다."""
     byname = {re.sub(r"\s+", "", l["name"]): l for l in laws}
     arts = {}
+    fell = set()  # 항에서 상한을 못 찾아 조 전체로 돌아간 (법령, 조, 항) 키 (#43 리뷰: para_fallback)
     def art_caps(law, code, paras=None):
         key = (law["id"], code, paras)
         if key not in arts:
             got = [c for a in law["articles"] if a["code"] == code and not a.get("deleted")
                    for c in fine_caps(_article_text(a) if paras is None else _paras_text(a, paras))]
             # 항에서 상한을 못 찾으면(상한이 다른 항에 있거나 항 번호가 어긋남) 조 전체로 돌아간다
+            if not got and paras is not None:
+                fell.add(key)
             arts[key] = got if got or paras is None else art_caps(law, code)
         return arts[key]
-    def unit_caps(text, parent):
+    def unit_caps(text, parent, why=None):
+        """why(set) 를 주면 항에서 조 전체로 돌아간 인용이 있을 때 "para-fallback" 을 넣는다."""
         caps = []
+        def add(law, code, paras):
+            caps.extend(art_caps(law, code, paras))
+            if why is not None and (law["id"], code, paras) in fell:
+                why.add("para-fallback")
         for m in CITED_LAW.finditer(text):
             tl = byname.get(re.sub(r"\s+", "", m.group(1)))
             if tl is not None and not tl.get("context"):
-                caps += art_caps(tl, int(m.group(2)) * 1000 + int(m.group(3) or 0), _paras_at(text, m.end()))
+                add(tl, int(m.group(2)) * 1000 + int(m.group(3) or 0), _paras_at(text, m.end()))
         if parent is not None and not parent.get("context"):
             for code, paras in parent_cites(text, sorted({a["code"] for a in parent["articles"]}), with_paras=True):
-                caps += art_caps(parent, code, paras)
+                add(parent, code, paras)
         return caps
 
     def fine_codes(text, parent):
@@ -353,7 +360,8 @@ def check_fines(laws, level_of, units):
             for v, pos in table_fine_hits(ax["text"]):
                 # 행의 근거 칸('법 제98조의2제1호')이 가리키는 조의 상한이 있으면 그것을 쓴다 (#28)
                 row = row_text(ax["text"], pos, tlines)
-                rcaps = unit_caps(row, parent) if CITED_PARENT.search(row) or CITED_LAW.search(row) else []
+                why = set()
+                rcaps = unit_caps(row, parent, why) if CITED_PARENT.search(row) or CITED_LAW.search(row) else []
                 # 행에 서로 다른 근거 조가 둘 이상이면 빈 줄로만 나뉜 두 행이 이어졌을 수 있다(표지 없는 표).
                 # 그때는 금액이 있는 물리 줄에 적힌 근거 조를 먼저 쓰고, 그 줄에 근거가 없을 때만 행 전체를 쓴다 (#43 리뷰)
                 lo, hi = row_span(ax["text"], pos, tlines)  # 이어 붙인 행 글은 칸이 붙어 '…항법 제' 를 놓치므로 물리 줄마다 센다
@@ -364,19 +372,23 @@ def check_fines(laws, level_of, units):
                     # 추정이므로 ambiguous 로 둔다 (#43 리뷰)
                     lj = next((k for k in range(li, lo - 1, -1) if fine_codes(tlines[k], parent)), None)
                     if lj is not None:
-                        rcaps = unit_caps(tlines[lj], parent) or rcaps
+                        why2 = set()
+                        rcaps, why = (unit_caps(tlines[lj], parent, why2) or rcaps), (why2 or why)
                         row, near = tlines[lj], lj != li
                 # 상한이 둘 이상이면 대개 근거 조 하나의 항마다 상한이 다른 경우다('법 제69조제1항제6호' → 300만·500만,
                 # 조 단위로 모으기 때문). 가장 큰 값을 쓰고 ambiguous 로 표시한다: 위반 판정은 모든 상한을 넘을 때만 확정이다
                 # row_caps: annex-row 면 비지 않고 cap == max(row_caps). annex-cited 등 본문 상한으로 돌아가면 빈 목록
                 if rcaps:
-                    rcap, rsrc, ramb = max(rcaps), "annex-row", len(set(rcaps)) > 1 or near
+                    # amb_reason: ambiguous 의 사유. caps-differ(상한이 둘 이상), near-line(위 줄 근거로 추정) (#43 리뷰)
+                    reasons = (["caps-differ"] if len(set(rcaps)) > 1 else []) + (["near-line"] if near else [])
+                    rcap, rsrc, ramb, fb = max(rcaps), "annex-row", bool(reasons), "para-fallback" in why
                 else:
                     if cap is None:
                         continue
-                    rcap, rsrc, ramb = cap, "annex-" + src, len(set(caps)) > 1
+                    reasons = ["caps-differ"] if len(set(caps)) > 1 else []
+                    rcap, rsrc, ramb, fb = cap, "annex-" + src, bool(reasons), False
                 out.append({"law": l["id"], "law_name": l["name"], "art": art0, "para": 0, "item": 0, "amount": v, "cap": rcap,
-                            "src": rsrc, "ambiguous": ramb, "row": row[:150], "row_caps": sorted(set(rcaps)),
+                            "src": rsrc, "ambiguous": ramb, "amb_reason": reasons, "para_fallback": fb, "row": row[:150], "row_caps": sorted(set(rcaps)),
                             "text": f"[별표 {ax['code'] // 1000}] {ax['title']}: {txt0[:150]}"})
     return out
 
