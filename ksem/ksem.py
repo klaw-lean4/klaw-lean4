@@ -28,7 +28,8 @@ IMG_TAG = re.compile(r"<img\b[^>]*>(?:\s*</img>)?|</img\s*>", re.I)
 # 그 밖의 태그는 알려진 HTML 태그 이름만 지운다. "<x>" 같은 기호·변수 표기를 조용히 지우지 않기 위해서다 (#30 리뷰)
 HTML_TAG = re.compile(r"</?(?:br|p|div|span|table|thead|tbody|tr|td|th|sup|sub|font|b|i|u|a|strong|em|center|hr|col|colgroup|caption"
                       r"|li|ul|ol|h[1-6]|blockquote|pre|nobr|small|s|strike|ins|del"
-                      r"|[ovw]:[A-Za-z]+)\b(?:\s[^<>]*)?/?>", re.I)  # Office 네임스페이스(o:p, v:stroke, w:wrap): 말뭉치에 이 셋만 나옴 (#57)
+                      r"|[ovw]:[A-Za-z]+)\b(?:\s[^<>]*)?/?>", re.I)  # Office 네임스페이스 o:·v:·w: 전체. 말뭉치에서 본 것은 o:p, v:stroke, w:wrap (#57)
+FORMULA_PAREN = re.compile(r"\[수식\]\s+\(")
 # style·script 는 태그만 지우면 안의 CSS·JS 가 본문에 남으므로 내용째 지운다 (#30 리뷰)
 STYLE_TAG = re.compile(r"<(style|script)\b[^>]*>.*?</\1\s*>", re.I | re.S)
 FORMULA_ONLY = re.compile(r"\s*(?:\[수식\]\s*)+[.。,、]?\s*")
@@ -46,8 +47,11 @@ def clean(s, article=False):
         return ""
     if "<" in s:
         s = STYLE_TAG.sub(" ", s)
-        s = IMG_TAG.sub(" [수식] ", s).replace("[수식] (", "[수식](")  # 그림 바로 뒤 괄호 설명은 붙여 둔다: '[수식](이 상품은 …)이' (#57)
+        s = IMG_TAG.sub(" [수식] ", s)
         s = HTML_TAG.sub(" ", s)
+        # 그림 바로 뒤 괄호 설명은 붙여 둔다: '[수식](이 상품은 …)이' (#57). 태그를 지운 뒤에 붙여야
+        # '<img…></img><o:p></o:p>(설명)' 처럼 사이에 낀 태그가 남긴 공백도 넘는다 (#58 리뷰)
+        s = FORMULA_PAREN.sub("[수식](", s)
     s = AMEND.sub("", s)
     s = BRACKET.sub("", s)
     s = HEAD.sub("", s, count=1)

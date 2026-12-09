@@ -162,6 +162,8 @@ assert _o[25000]["kind"] == "unconstitutionalAmendedAfter" and "시한 20061231 
 assert [x["ok"] for x in ksem.analyze_text("매 포장마다 중국어로 <img src=\"a.jpg\"></img>(이 상품은 중국 수출용임)이 표기되어야 한다.")] == [True]
 assert ksem.clean("위원은<o:p></o:p> 신고하여야 한다.<v:stroke joinstyle=\"miter\"/>") == "위원은 신고하여야 한다."
 assert "<x:y>" in ksem.clean("값이 <x:y> 이면")
+# 그림과 괄호 사이에 네임스페이스 태그가 끼어도 붙인다 (#58 리뷰)
+assert "[수식](이 상품은 중국 수출용임)" in ksem.clean("중국어로 <img src=\"a.jpg\"></img><o:p></o:p>(이 상품은 중국 수출용임)이 표기되어야 한다.")
 print("ok3")
 
 # 문장 안의 예외("직접 진료하지 아니하고는")는 예외 원자다. 빠뜨리면 무조건 금지로 읽혀 B 등급 오탐이 난다 (산림보호법 제21조의12②)
