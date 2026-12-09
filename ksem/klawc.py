@@ -777,19 +777,23 @@ def check(laws, refs, deleg, junyong, annex=()):
     # 항 단위 그래프: (법, 조, 항). 항 없이 조 전체를 준용하면 (법, 조, 0) → 그 조의 모든 항
     g = defaultdict(set)
     paras_of = defaultdict(set)
+    # 자기 자신을 가리키는 준용(같은 조·같은 항)은 간선으로 넣지 않는다. 순환이 아니라 문장 분석의 잔여물이다 (#5)
     for r in junyong:
         a = (r["src"], r["src_art"], r["src_para"])
         b = (r["dst"], r["dst_art"], r["dst_para"])
+        if a == b:
+            continue
         g[a].add(b)
         paras_of[(r["src"], r["src_art"])].add(r["src_para"])
+    # 보조 간선 (법, 조, 0) → (법, 조, 항). 다만 그 항이 자기 조 전체를 준용하면 그 항으로는 잇지 않는다.
+    # 제6조제2항이 "제6조를 준용"하면 자기 아닌 나머지 항을 가리키므로, 2-노드 자기 순환은 허위다 (#5)
     for (lid, art), ps in paras_of.items():
         for p_ in ps:
-            if p_:
+            if p_ and (lid, art, 0) not in g[(lid, art, p_)]:
                 g[(lid, art, 0)].add((lid, art, p_))
     def plabel(x):
         return f"{artlabel(x[1])}" + (f"제{x[2]}항" if x[2] else "")
     for scc in tarjan(g):
-        real = [x for x in scc if x[2] or len(scc) == 1]
         if len(scc) > 1 or (scc[0] in g.get(scc[0], ())):
             faults.append({"grade": "M", "kind": "junyongCycle", "law": scc[0][0], "art": scc[0][1],
                            "law_name": byid.get(scc[0][0], {}).get("name", ""),
@@ -801,6 +805,35 @@ DETC_RULING = [("위헌", re.compile(r"헌법에\s*위반된다")), ("헌법불�
 DETC_DEADLINE = re.compile(r"(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})\.\s*(?:을|를)?\s*(?:시한으로|까지)")
 
 _DETC_JUMUN_RX = re.compile(r"주\s*문(.{0,600})", re.S)
+# 원문의 개정 표지: "<개정 2007. 4. 11., 2019. 8. 27.>", "[전문개정 2011. 4. 7.]", "[본조신설 2015. 1. 28.]" (#8)
+# 여는·닫는 기호는 < 〈 ＜ [ 〔 【 와 그 짝을 받는다 (#33 리뷰)
+_AMEND_MARK_RX = re.compile(r"[<〈＜\[〔【]\s*(?:개\s*정|신\s*설|전\s*문\s*개\s*정|본\s*조\s*신\s*설|제\s*목\s*개\s*정)([^>〉＞\]〕】]*)[>〉＞\]〕】]")
+_YMD_RX = re.compile(r"(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})")
+
+def ymd(s):
+    """'20050331', '2005. 3. 31.' → '20050331'. 날짜가 아니면 ''."""
+    s = s or ""
+    m = re.search(r"(?<!\d)(\d{8})(?!\d)", s)
+    if m:
+        return m.group(1)
+    d = _YMD_RX.search(s)
+    return f"{d.group(1)}{int(d.group(2)):02d}{int(d.group(3)):02d}" if d else ""
+
+def last_amend_date(art):
+    """조 하나(조문·항·호·목)의 개정 표지 가운데 가장 늦은 날짜 'YYYYMMDD'. 없으면 ''.
+    조 단위 대조라 별표·부칙의 개정 표지는 보지 않는다."""
+    parts = [art.get("text", "")]
+    for p in art.get("paras", []):
+        parts.append(p.get("text", ""))
+        for it in p.get("items", []):
+            parts.append(it.get("text", ""))
+            parts += [sb.get("text", "") for sb in it.get("subs", [])]
+    best = ""
+    for t in parts:
+        for m in _AMEND_MARK_RX.finditer(t or ""):
+            for d in _YMD_RX.finditer(m.group(1)):
+                best = max(best, f"{d.group(1)}{int(d.group(2)):02d}{int(d.group(3)):02d}")
+    return best
 
 def detc_check(dirs, laws, snapshot):
     """헌재결정례 XML 을 읽어 (법령, 조) 별 위헌·헌법불합치를 뽑고, 그 조가 현행 원문에 아직 살아 있는지 본다.
@@ -823,11 +856,12 @@ def detc_check(dirs, laws, snapshot):
             if not ruling_text:
                 m = _DETC_JUMUN_RX.search(fields.get("전문", ""))
                 ruling_text = m.group(1) if m else ""
-            kind = next((k for k, rx in DETC_RULING if rx.search(ruling_text)), None)
-            if not kind:
+            ruling = next((k for k, rx in DETC_RULING if rx.search(ruling_text)), None)
+            if not ruling:
                 continue
             target = fields.get("심판대상조문", "") or ruling_text
             case = (fields.get("사건번호", "") or os.path.basename(f)).strip()
+            decided = ymd(fields.get("종국일자", "") or fields.get("선고일자", ""))
             dl = DETC_DEADLINE.search(ruling_text)
             deadline = f"{dl.group(1)}{int(dl.group(2)):02d}{int(dl.group(3)):02d}" if dl else ""
             last_law = None
@@ -841,14 +875,27 @@ def detc_check(dirs, laws, snapshot):
                 arts = idx[l["id"]].get(code)
                 if not arts or all(a["deleted"] for a in arts):
                     continue
-                if kind == "위헌":
-                    msg = f"헌재 {case} 위헌결정 대상 {artlabel(code)}가 현행 원문에 아직 있다 (결정 뒤 개정 여부 확인 필요)"
+                # 결정(종국일자) 뒤에 그 조에 개정 표지가 있으면 따로 센다: 결정 대상 부분이 바뀌었는지는 원문만으로 알 수 없다
+                amended = max((last_amend_date(a) for a in arts if not a["deleted"]), default="")
+                after = bool(len(decided) == 8 and amended and amended > decided)
+                if ruling == "위헌":
+                    if after:
+                        note = f"종국 {decided} 뒤 개정 표지 {amended}"
+                    elif decided:
+                        note = f"종국 {decided} 뒤 개정 표지 없음"
+                    else:
+                        note = "종국일자 없음, 결정 뒤 개정 여부 모름"
+                    msg = f"헌재 {case} 위헌결정 대상 {artlabel(code)}가 현행 원문에 아직 있다 ({note})"
                 elif deadline and deadline < snapshot:
                     msg = f"헌재 {case} 헌법불합치, 개선입법 시한 {deadline} 경과, {artlabel(code)}가 현행 원문에 있다"
                 else:
                     continue
-                out.append({"grade": "M", "kind": "unconstitutionalInForce", "law": l["id"], "law_name": l["name"],
-                            "art": code, "case": case, "ruling": kind, "deadline": deadline, "msg": msg})
+                if after and ruling != "위헌":
+                    # 불합치는 시한 경과 문장을 남기고 개정 표지를 덧붙인다 (#33 리뷰)
+                    msg += f" (종국 {decided} 뒤 개정 표지 {amended})"
+                out.append({"grade": "M", "kind": "unconstitutionalAmendedAfter" if after else "unconstitutionalInForce",
+                            "law": l["id"], "law_name": l["name"], "art": code, "case": case, "ruling": ruling,
+                            "deadline": deadline, "decided": decided, "amended": amended, "msg": msg})
     return out, seen
 
 def tarjan(g):
@@ -1147,7 +1194,8 @@ def _outputs_ready(out_dir, no_sem, no_lean):
             return False
     if not no_sem:
         for fn in ("coverage.json", "conflicts.jsonl", "resolved.jsonl", "quantity_conflicts.jsonl",
-                   "definition_conflicts.jsonl", "typing.jsonl", "fines.jsonl", "farkas_conflicts.jsonl"):
+                   "definition_conflicts.jsonl", "typing.jsonl", "fines.jsonl", "farkas_conflicts.jsonl",
+                   "conflict_groups.jsonl"):
             if not os.path.exists(os.path.join(out_dir, fn)):
                 return False
     if not no_lean and not os.path.exists(os.path.join(out_dir, "lean", "KLawC.lean")):
@@ -1419,6 +1467,10 @@ def main():
               f"법률유보 후보 {len(typing)}, 기한 모순 {len(fconf)}  ({time.time()-t0:.0f}초)")
         for (g, k, sc), v in sorted(cg.items()):
             print(f"        {g} {k} {sc}: {v}")
+        cgroups = S.group_conflicts(conflicts)
+        print(f"        조문 쌍 그룹 {len(cgroups)}개" + (" (큰 순: " + ", ".join(
+            f"{G['x']['law']} {G['x']['art']}·{G['y']['law']} {G['y']['art']} {G['members']}"
+            for G in sorted(cgroups, key=lambda G: -G["members"])[:3]) + ")" if cgroups else ""))
         print("        그룹 크기 분포: " + ", ".join(f"≥{k}: {v}" for k, v in sorted(st["group_size"].items())))
         if not a.no_lean:
             ms, nc, nskip = S.emit_checks(conflicts, certs, qconf, typing, a.out, write_if_changed, res_pairs, fines, fconf)
@@ -1429,6 +1481,7 @@ def main():
                 for r in rows:
                     fo.write(json.dumps({k: v for k, v in r.items() if k not in strip}, ensure_ascii=False) + "\n")
         dump("conflicts.jsonl", conflicts, ("a_full", "b_full"))
+        dump("conflict_groups.jsonl", cgroups)
         dump("resolved.jsonl", res_pairs, ("a_full", "b_full", "g_full", "s_full"))
         dump("quantity_conflicts.jsonl", qconf)
         dump("definition_conflicts.jsonl", dconf)

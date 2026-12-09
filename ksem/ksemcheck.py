@@ -1115,6 +1115,41 @@ def check_norm_shard(path, stats):
                 stats["capped_pairs"] += extra
     return conflicts, resolved_pairs, certs
 
+GRADE_ORDER = {"A": 0, "B": 1, "C": 2, "M": 3}
+
+def group_conflicts(conflicts):
+    """충돌 후보를 조문 쌍 단위로 묶는다 (#7). 같은 두 조(항·호·읽기 무관)와 같은 종류·범위면 한 그룹이다.
+    각 후보에 "group" 번호를 달고, 그룹마다 대표 후보(등급이 가장 높은 첫 후보)와 전개 건수를 돌려준다.
+    후보 자체는 줄이지 않는다: 보고를 읽기 쉽게 할 뿐 판정은 그대로다."""
+    def side(n):
+        return (n["law"], n["law_name"], n["art"])
+    groups, index = [], {}
+    for i, c in enumerate(conflicts):
+        a, b = side(c["a_full"]), side(c["b_full"])
+        x, y = (a, b) if a <= b else (b, a)
+        key = (x[0], x[2], y[0], y[2], c["kind"], c["scope"])
+        g = index.get(key)
+        if g is None:
+            g = index[key] = len(groups)
+            groups.append({"group": g, "scope": c["scope"], "kind": c["kind"],
+                           "x": {"law": x[1], "art": ksem_label({"art": x[2]})},
+                           "y": {"law": y[1], "art": ksem_label({"art": y[2]})},
+                           "members": 0, "grades": {}, "reading_dependent": 0, "readings_truncated": 0, "rep": i})
+        c["group"] = g
+        G = groups[g]
+        G["members"] += 1
+        G["grades"][c["grade"]] = G["grades"].get(c["grade"], 0) + 1
+        G["reading_dependent"] += bool(c.get("reading_dependent"))
+        G["readings_truncated"] += bool(c.get("readings_truncated"))
+        if GRADE_ORDER.get(c["grade"], 9) < GRADE_ORDER.get(conflicts[G["rep"]]["grade"], 9):
+            G["rep"] = i
+    for G in groups:
+        r = conflicts[G["rep"]]
+        G["grade"] = r["grade"]
+        G["rep"] = {"a": r["a"], "b": r["b"]}
+    groups.sort(key=lambda G: (GRADE_ORDER.get(G["grade"], 9), -G["members"], G["group"]))
+    return groups
+
 # 앞 문장을 받는 지시어 주어·목적어("그 임기", "그 기간", "이를"): 같은 조 밖에서는 무엇을 가리키는지 모른다
 ANAPH_RX = re.compile(r"^\s*(?:그|이)\s+(?!법|영|규칙|조례)")
 
