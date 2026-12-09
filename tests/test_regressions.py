@@ -93,10 +93,10 @@ assert _n["excs"] and "진료" in _n["excs"][0], _n["excs"]
 # 한정어 비교: 금지의 한정어가 의무 쪽에 없으면 공존 (Restrict.coexist), 모두 있으면 피할 수 없음
 assert not ksemcheck.covers([], ["화물창에"]) and ksemcheck.covers(["개체별로"], [])
 # 위임 범위: "대통령령으로 정하는 범위안에서 할 수 있다"와 그 시행령의 금지는 fit_resolves 로 해소 (#44, 방송법 제74조① / 시행령 제60조②)
-_dr = lambda mod, args: [{"ok": True, "role": "main", "unit": "para", "art": 74000, "para": 1, "item": 0, "sent": 0, "text": "t", "refs": [],
+_dr = lambda mod, args, refs=(): [{"ok": True, "role": "main", "unit": "para", "art": 74000, "para": 1, "item": 0, "sent": 0, "text": "t", "refs": list(refs),
                           "readings": 1, "ir": [{"mod": mod, "subj": "방송사업자", "obj": "협찬고지", "verb": "", "conds": [], "excs": [], "args": args}]}]
 _pa = ksemcheck.law_records({"id": "1", "name": "방송법", "kind": "", "articles": []}, _dr("PERM", ["DAT:대통령령으로 정하는 범위안"]), {"fam": "방송", "level": 1})[0][0]
-_pb = ksemcheck.law_records({"id": "2", "name": "방송법 시행령", "kind": "", "articles": []}, _dr("PROH", []), {"fam": "방송", "level": 2})[0][0]
+_pb = ksemcheck.law_records({"id": "2", "name": "방송법 시행령", "kind": "", "articles": []}, _dr("PROH", [], ["법 제74조제1항"]), {"fam": "방송", "level": 2})[0][0]
 assert _pa["deleg"] == ["위임:대통령령"] and not _pa["conds"], (_pa["deleg"], _pa["conds"])
 assert ksemcheck.resolved(_pa, _pb) == ksemcheck.DELEG_WHY
 # 위계가 거꾸로이거나(시행령의 위임 허용 vs 법률 금지) 가족이 다르면 해소하지 않는다
@@ -110,6 +110,11 @@ assert ksemcheck.resolved(_pa, {**_pb, "level": 1, "law": "1"}) is None
 assert ksemcheck.with_deleg(_pa)["conds"] == [("위임:대통령령", False)]
 # 위임받는 법령 종류가 상대 위계와 맞을 때만: 대통령령 위임은 시행규칙(위계 3) 금지와 해소하지 않는다 (#45 리뷰)
 assert ksemcheck.resolved(_pa, {**_pb, "level": 3}) is None
+# 금지 쪽 조가 위임한 조를 근거로 인용할 때만: 인용이 없거나 다른 조를 인용하면 남긴다 (#45 리뷰)
+assert ksemcheck.resolved(_pa, {**_pb, "art_refs": []}) is None
+assert ksemcheck.resolved(_pa, {**_pb, "art_refs": ["법 제75조"]}) is None
+assert ksemcheck.resolved(_pa, {**_pb, "art_refs": ["「방송법」 제74조제1항"]}) == ksemcheck.DELEG_WHY
+assert ksemcheck.resolved(_pa, {**_pb, "art_refs": ["「다른법」 제74조"]}) is None
 assert ksemcheck.deleg_atoms(["산업통상자원부령으로 정하는 기준에 따라"]) == ["위임:부령"]
 assert ksemcheck.deleg_atoms(["각 부령으로 정하는 범위"]) == ["위임:부령"]
 assert ksemcheck.deleg_atoms(["대통령령으로 정하는 절차에 따라"]) == []
