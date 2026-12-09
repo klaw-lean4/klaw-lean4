@@ -90,6 +90,18 @@ with tempfile.TemporaryDirectory() as _td:
     _ml = L("50", "시험의료법", [A(25000, "제25조 ① 신고하여야 한다. <개정 2008. 2. 29., 2019. 8. 27.>"), A(27000, "제27조 ① 의료행위를 할 수 없다.")])
     _o, _seen = klawc.detc_check([_td], [_ml], "20261209")
     assert sorted((x["art"], x["kind"]) for x in _o) == [(25000, "unconstitutionalAmendedAfter"), (27000, "unconstitutionalInForce")], _o
+    # 항·호·목에만 있는 표지도 본다. 〔 〕 표기도 받는다 (#33 리뷰)
+    _ml2 = L("50", "시험의료법", [
+        A(25000, "제25조", [P(1, "① 신고하여야 한다. <개정 2019. 8. 27.>")]),
+        A(27000, "제27조", [P(1, "① 다음 각 호", [{"no": 1, "text": "1. 진료", "subs": [{"no": 1, "text": "가. 처방 〔개정 2010. 1. 1.〕"}]}])])])
+    _o, _seen = klawc.detc_check([_td], [_ml2], "20261209")
+    assert sorted((x["art"], x["kind"], x["amended"]) for x in _o) == [(25000, "unconstitutionalAmendedAfter", "20190827"), (27000, "unconstitutionalAmendedAfter", "20100101")], _o
+    # 불합치는 시한 경과 문장을 유지하고 개정 표지를 덧붙인다
+    with open(os.path.join(_td, "d.xml"), "w", encoding="utf-8") as _f:
+        _f.write("<DetcService><사건번호>2003헌바71</사건번호><종국일자>20050331</종국일자>"
+                 "<심판대상조문>「시험의료법」 제25조</심판대상조문><주문>「시험의료법」 제25조는 헌법에 합치되지 아니한다. 2006. 12. 31.을 시한으로 개정될 때까지 계속 적용된다.</주문></DetcService>")
+    _o, _seen = klawc.detc_check([_td], [_ml2], "20261209")
+    assert len(_o) == 1 and _o[0]["kind"] == "unconstitutionalAmendedAfter" and "시한 20061231 경과" in _o[0]["msg"] and "20190827" in _o[0]["msg"], _o
 print("ok3")
 
 # 문장 안의 예외("직접 진료하지 아니하고는")는 예외 원자다. 빠뜨리면 무조건 금지로 읽혀 B 등급 오탐이 난다 (산림보호법 제21조의12②)

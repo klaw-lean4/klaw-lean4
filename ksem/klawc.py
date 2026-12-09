@@ -802,7 +802,8 @@ DETC_DEADLINE = re.compile(r"(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})\.\s*(?:을|를)
 
 _DETC_JUMUN_RX = re.compile(r"주\s*문(.{0,600})", re.S)
 # 원문의 개정 표지: "<개정 2007. 4. 11., 2019. 8. 27.>", "[전문개정 2011. 4. 7.]", "[본조신설 2015. 1. 28.]" (#8)
-_AMEND_MARK_RX = re.compile(r"[<〈＜\[]\s*(?:개\s*정|신\s*설|전\s*문\s*개\s*정|본\s*조\s*신\s*설|제\s*목\s*개\s*정)([^>〉＞\]]*)[>〉＞\]]")
+# 여는·닫는 기호는 < 〈 ＜ [ 〔 【 와 그 짝을 받는다 (#33 리뷰)
+_AMEND_MARK_RX = re.compile(r"[<〈＜\[〔【]\s*(?:개\s*정|신\s*설|전\s*문\s*개\s*정|본\s*조\s*신\s*설|제\s*목\s*개\s*정)([^>〉＞\]〕】]*)[>〉＞\]〕】]")
 _YMD_RX = re.compile(r"(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})")
 
 def last_amend_date(art):
@@ -869,8 +870,11 @@ def detc_check(dirs, laws, snapshot):
                     msg = f"헌재 {case} 헌법불합치, 개선입법 시한 {deadline} 경과, {artlabel(code)}가 현행 원문에 있다"
                 else:
                     continue
-                if after:
+                if after and kind == "위헌":
                     msg = f"헌재 {case}({kind}, 종국 {decided}) 대상 {artlabel(code)}에 결정 뒤 개정 표지({amended})가 있다"
+                elif after:
+                    # 불합치는 시한 경과 문장을 남기고 개정 표지를 덧붙인다 (#33 리뷰)
+                    msg += f" (종국 {decided} 뒤 개정 표지 {amended})"
                 out.append({"grade": "M", "kind": "unconstitutionalAmendedAfter" if after else "unconstitutionalInForce",
                             "law": l["id"], "law_name": l["name"], "art": code, "case": case, "ruling": kind,
                             "deadline": deadline, "decided": decided, "amended": amended, "msg": msg})
