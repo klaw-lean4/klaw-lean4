@@ -108,4 +108,9 @@ assert _q("1년 6개월 이내") == {"month": (0, 18)}
 # 인용 자리표시는 실제 인용문으로: 다른 조문을 가리키는 주어가 같아 보이면 안 된다
 assert ksemcheck.unref("⟦R0⟧에 따른 위원", ["제3조 제1항"]) == "제3조제1항에 따른 위원"
 assert ksemcheck.unref("⟦R1⟧", ["a"]) == "⟦R1⟧"
+# 수치 한정어는 구간으로 비교: '30일 이내' 의무는 '60일 이내' 금지를 피할 수 없고, '10일 이내' 금지는 11일째에 피한다
+assert ksemcheck.covers(["30일이내에"], ["60일이내에"])
+_c, _w = ksemcheck.covers_detail(["30일이내에"], ["10일이내에"])
+assert not _c and _w["t"] == 11 and _w["wa"] == [0, 30] and _w["wb"] == [0, 10]
+assert ksemcheck.covers_detail(["30일이내에"], ["화물창에"]) == (False, None)
 print("ok5")
