@@ -114,10 +114,23 @@ def test_c5_refs_mok_and_deleted_para():
     law_mok = L("4", "목검사법", [
         A(1000, "제1조", [P(1, "① 제1항", [{"no": 1000, "text": "1. 제1호", "subs": []}])]),
         A(2000, "제2조 제1조 가목에 따른다."),
+        A(3000, "제3조 제1조 제1항 가목에 따른다."),
     ])
     refs, dl, j = klawc.resolve([law_mok])
     faults, _ = klawc.check([law_mok], refs, dl, j)
-    assert any(f["kind"] == "danglingMok" for f in faults), faults
+    dm = [f for f in faults if f["kind"] == "danglingMok"]
+    assert len(dm) == 2, faults
+    with tempfile.TemporaryDirectory() as d:
+        law_mok = {**law_mok, "effective": "20260101", "sha256": "0" * 64}
+        klawc.emit([law_mok], refs, faults, d)
+        refs_txt = "\n".join(
+            open(os.path.join(d, "lean", "KLawC", "Refs", fn), encoding="utf-8").read()
+            for fn in sorted(os.listdir(os.path.join(d, "lean", "KLawC", "Refs")))
+            if fn.endswith(".lean")
+        )
+        assert "hasItem" not in refs_txt or "0 = true" not in refs_txt, refs_txt
+        assert "L4.live 1000 = true ∧ L4.hasMokAny 1000 0 1 = false" in refs_txt, refs_txt
+        assert "L4.livePara 1000 1 = true ∧ L4.hasMok 1000 1 0 1 = false" in refs_txt, refs_txt
 
     law_del = L("5", "삭제항법", [
         A(1000, "제1조", [P(1, "① 삭제", [{"no": 2000, "text": "2. 제2호", "subs": []}], deleted=True)]),

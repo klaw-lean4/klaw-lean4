@@ -979,7 +979,7 @@ def emit(laws, refs, faults, out):
         ps = [p["no"] for p in a["paras"] if p["no"]]
         its = [(p["no"], i["no"]) for p in a["paras"] if not p.get("deleted") for i in p["items"]]  # 삭제된 항의 호·목은 넣지 않는다
         dps = sorted({n for n in ps if all(p.get("deleted") for p in a["paras"] if p["no"] == n)})
-        mks = [(p["no"], i["no"], sb["no"]) for p in a["paras"] if not p.get("deleted") for i in p["items"] for sb in i.get("subs", []) if sb["no"]]
+        mks = [(p["no"], i["no"], sb["no"]) for p in a["paras"] if not p.get("deleted") for i in p["items"] if i["no"] for sb in i.get("subs", []) if sb["no"]]
         return (f"(Art.mk (nat_lit {a['code']}) {'false' if a['deleted'] else 'true'} {_emit_list_n(ps)} {_emit_list_p2(its)} "
                 f"{_emit_list_n(dps)} {_emit_list_p3(mks)})")
 
@@ -1098,7 +1098,12 @@ def emit(laws, refs, faults, out):
                     else:
                         prop = f"{D}.has {f['dst_art']} = true ∧ {D}.hasItemAny {f['dst_art']} {f['dst_item']} = false"
                 elif f["kind"] == "danglingMok":
-                    if f["dst_para"]:
+                    if not f["dst_item"]:
+                        if f["dst_para"]:
+                            prop = f"{D}.livePara {f['dst_art']} {f['dst_para']} = true ∧ {D}.hasMok {f['dst_art']} {f['dst_para']} 0 {f['dst_mok']} = false"
+                        else:
+                            prop = f"{D}.live {f['dst_art']} = true ∧ {D}.hasMokAny {f['dst_art']} 0 {f['dst_mok']} = false"
+                    elif f["dst_para"]:
                         prop = f"{D}.hasItem {f['dst_art']} {f['dst_para']} {f['dst_item']} = true ∧ {D}.hasMok {f['dst_art']} {f['dst_para']} {f['dst_item']} {f['dst_mok']} = false"
                     else:
                         prop = f"{D}.hasItemAny {f['dst_art']} {f['dst_item']} = true ∧ {D}.hasMokAny {f['dst_art']} {f['dst_item']} {f['dst_mok']} = false"
