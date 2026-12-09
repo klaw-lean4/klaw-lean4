@@ -121,20 +121,45 @@ def table_context(table, start, end):
             before = "\0"  # 금액 칸에 'N원 이하' 만 있는 행: 그 행의 과태료 (화물자동차 운수사업법 시행령 별표 5)
     return before, after
 
-def table_fines(table):
-    """별표(부과기준)에서 과태료 금액으로 보이는 값. 기준 금액(매출액 50억원 이상 등)은 뺀다.
-    '(단위: 만원)' 표의 맨 숫자 칸은 만원 단위로 읽는다."""
+def table_fine_hits(table):
+    """table_fines 와 같되 (금액, 원문 위치) 를 낸다."""
     out = []
     for m in MONEY.finditer(table):
         before, after = table_context(table, m.start(), m.end())
         if (THRESH_AFTER.match(after) or PAREN_THRESH.match(after) or THRESH_BEFORE.search(before[-20:])
                 or (TABLE_UPTO.match(after) and not RANGE_START.search(before) and before != "\0")):
             continue
-        out.append(won(m.group(1)))
+        out.append((won(m.group(1)), m.start()))
     if re.search(r"단위\s*[:：]\s*만\s*원", table):
         for m in re.finditer(r"[│|]\s*(\d[\d,]*)\s*(?=[│|])", table):
-            out.append(int(m.group(1).replace(",", "")) * 10**4)
+            out.append((int(m.group(1).replace(",", "")) * 10**4, m.start(1)))
     return out
+
+def table_fines(table):
+    """별표(부과기준)에서 과태료 금액으로 보이는 값. 기준 금액(매출액 50억원 이상 등)은 뺀다.
+    '(단위: 만원)' 표의 맨 숫자 칸은 만원 단위로 읽는다."""
+    return [v for v, _ in table_fine_hits(table)]
+
+_RULE_RX = re.compile(r"[─━┼┠┨├┤┌┐└┘]{3,}")
+
+def row_text(table, pos):
+    """pos 가 든 표 행(가로줄 사이의 줄들)의 본문. 칸마다 줄을 이어 붙인다:
+    '│법 제98조의 │' 다음 줄 '│2제1호 │' → '법 제98조의2제1호'. 가로줄이 없으면 그 줄 하나."""
+    lines = table.split("\n")
+    i = table.count("\n", 0, pos)
+    if not _BORDER_RX.search(lines[i]):
+        return lines[i]
+    lo = i
+    while lo > 0 and not _RULE_RX.search(lines[lo - 1]) and _BORDER_RX.search(lines[lo - 1]):
+        lo -= 1
+    hi = i
+    while hi + 1 < len(lines) and not _RULE_RX.search(lines[hi + 1]) and _BORDER_RX.search(lines[hi + 1]):
+        hi += 1
+    cells = defaultdict(str)
+    for ln in lines[lo:hi + 1]:
+        for k, c in enumerate(_BORDER_RX.split(ln)):
+            cells[k] += c.strip()
+    return " │ ".join(cells[k] for k in sorted(cells))
 
 def label(won_):
     if won_ % 10**8 == 0: return f"{won_//10**8}억원"
@@ -256,11 +281,18 @@ def check_fines(laws, level_of, units):
                 continue
             caps, art0, txt0 = annex_ctx[ax["code"]]
             cap, src = pick(caps, lv, txt0)
-            if cap is None:
-                continue
-            for v in table_fines(ax["text"]):
-                out.append({"law": l["id"], "law_name": l["name"], "art": art0, "para": 0, "item": 0, "amount": v, "cap": cap,
-                            "src": "annex-" + src, "ambiguous": len(set(caps)) > 1, "text": f"[별표 {ax['code'] // 1000}] {ax['title']}: {txt0[:150]}"})
+            for v, pos in table_fine_hits(ax["text"]):
+                # 행의 근거 칸('법 제98조의2제1호')이 가리키는 조의 상한이 있으면 그것을 쓴다 (#28)
+                row = row_text(ax["text"], pos)
+                rcaps = unit_caps(row, parent) if CITED_PARENT.search(row) or CITED_LAW.search(row) else []
+                if rcaps:
+                    rcap, rsrc, ramb = max(rcaps), "annex-row", len(set(rcaps)) > 1
+                else:
+                    if cap is None:
+                        continue
+                    rcap, rsrc, ramb = cap, "annex-" + src, len(set(caps)) > 1
+                out.append({"law": l["id"], "law_name": l["name"], "art": art0, "para": 0, "item": 0, "amount": v, "cap": rcap,
+                            "src": rsrc, "ambiguous": ramb, "text": f"[별표 {ax['code'] // 1000}] {ax['title']}: {txt0[:150]}"})
     return out
 
 if __name__ == "__main__":
