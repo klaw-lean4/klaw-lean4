@@ -170,6 +170,7 @@ assert ksemcheck.resolved(_pa, {**_pb, "art_refs": ["「다른법」 제74조"]}
 assert ksemcheck.deleg_atoms(["산업통상자원부령으로 정하는 기준에 따라"]) == ["위임:부령"]
 assert ksemcheck.deleg_atoms(["각 부령으로 정하는 범위"]) == ["위임:부령"]
 assert ksemcheck.deleg_atoms(["대통령령으로 정하는 절차에 따라"]) == []
+assert ksemcheck.deleg_atoms(["대통령령으로 정하는 범위에서 총리령으로 정하는 기준에 따라"]) == ["위임:대통령령", "위임:총리령"]
 # 생성 Lean 에 위임 원자를 쓴 fit_resolves 정리가 나온다
 import tempfile as _tf
 with _tf.TemporaryDirectory() as _od:
@@ -177,7 +178,7 @@ with _tf.TemporaryDirectory() as _od:
            "a_full": ksemcheck.with_deleg(_pa), "b_full": _pb, "act": _pa["act"]}
     _w = {}
     ksemcheck.emit_checks([], [], [], [], _od, lambda p, t: _w.__setitem__(p, t), res_pairs=[_rp])
-    _ft = "".join(t for p, t in _w.items() if "/Checks/F" in p)
+    _ft = "".join(t for p, t in _w.items() if "/Checks/F" in p.replace(os.sep, "/"))  # Windows 경로 구분자 (#45 리뷰)
     assert "위임 범위 요건" in _ft and "fit_resolves" in _ft and "fitClause" in _ft, sorted(_w)[:5]
 print("ok4")
 

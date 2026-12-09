@@ -942,15 +942,14 @@ def fit_atom(n):
 # 양립하지 않으므로 '이 법에 적합'과 같은 제약(fitClause)이고, Lean fit_resolves 로 해소한다.
 # 위임받는 법령 종류는 '대통령령', '총리령', '…부령'만 받는다. 'OO부령'은 부처 이름까지 원자에 넣지 않고 '부령'으로 모은다.
 # 명사는 '범위·바·기준'만: '요건·방법·절차'는 '정한 범위 안'이라는 해소 근거와 바로 맞지 않는다 (#45 리뷰)
-DELEG_RX = re.compile(r"(?<![가-힣])(대통령령|총리령|(?:[가-힣]{2,15})?부령)[ \t]*(?:으로|이)[ \t]*정하는[ \t]*(?:범위|바|기준)")
+DELEG_RX = re.compile(r"(?<![가-힣0-9])(대통령령|총리령|(?:[가-힣]{2,15})?부령)[ \t]*(?:으로|이)[ \t]*정하는[ \t]*(?:범위|바|기준)")
 DELEG_WHY = "위임 범위 요건 (위임받은 하위 법령이 정한 범위·기준 안이라는 조건은 그 법령의 금지 조건과 양립 불가, Lean fit_resolves)"
 DELEG_LEVEL = {"대통령령": 2, "총리령": 3, "부령": 3}  # 위임받는 법령의 위계 (LEVEL 과 같은 수)
 
 def deleg_atoms(args, refs=()):
     out = []
     for a in args or ():
-        m = DELEG_RX.search(unref(a or "", refs))
-        if m:
+        for m in DELEG_RX.finditer(unref(a or "", refs)):  # 한 한정어에 위임 표현이 둘이면 둘 다 (#45 리뷰)
             k = "부령" if m.group(1).endswith("부령") else m.group(1)
             out.append("위임:" + k)
     return sorted(set(out))
@@ -979,6 +978,7 @@ def deleg_atom(n):
 def with_deleg(n):
     """위임 해소 증명용: 위임 범위 원자를 조건에 붙인 규범."""
     d = deleg_atom(n)
+    # 조건 리터럴은 (원자, 부정 여부): False 는 '위임 범위 안이다'를 긍정으로 붙인다는 뜻
     return {**n, "conds": list(n["conds"]) + [(d, False)]} if d else n
 
 def resolved(a, b):
