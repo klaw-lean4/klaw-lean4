@@ -108,6 +108,14 @@ assert _q("1년 6개월 이내") == {"month": (0, 18)}
 # 인용 자리표시는 실제 인용문으로: 다른 조문을 가리키는 주어가 같아 보이면 안 된다
 assert ksemcheck.unref("⟦R0⟧에 따른 위원", ["제3조 제1항"]) == "제3조제1항에 따른 위원"
 assert ksemcheck.unref("⟦R1⟧", ["a"]) == "⟦R1⟧"
+# 과태료 상한: '법 제99조 및 제100조' 의 뒤 조도 상한으로 본다 (#4)
+import kfine
+_pl = L("40", "건설시험법", [A(99000, "제99조 ① 500만원 이하의 과태료를 부과한다."), A(100000, "제100조 ① 1천500만원 이하의 과태료를 부과한다.")])
+_pl["kind"] = "법률"
+_dl = L("41", "건설시험법 시행령", [A(89000, "제89조 법 제99조 및 제100조에 따라 과태료 1천500만원을 부과한다.")])
+_dl["kind"] = "대통령령"
+_fs = kfine.check_fines([_pl, _dl], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])
+assert [(f["amount"], f["cap"]) for f in _fs] == [(15_000_000, 15_000_000)], _fs
 # 정의어의 겹낫표 인용은 원문으로 되돌려 묶고, 다른 정의를 가리키기만 하는 재인용 정의는 비교에서 뺀다 (#3)
 def _defunit(t, art, item):
     r = ksem.analyze_text(t)[0]; r.update({"unit": "item", "art": art, "para": 1, "item": item, "text": t}); return r
@@ -127,4 +135,20 @@ assert "Specialis" in ksemcheck.SPECIALIS_WHY
 import re as _re
 _fl = _re.findall(r'flush\("([A-Z]+)"', open(os.path.join(os.path.dirname(os.path.abspath(ksemcheck.__file__)), "ksemcheck.py"), encoding="utf-8").read())
 assert len(_fl) == len(set(_fl)), _fl
+# 별표 표 안의 구간 기준 금액은 과태료가 아니다: 비고의 'N원 이하', 칸이 줄바꿈된 '초과', 괄호 속 금액 (#4)
+assert kfine.table_fines("비고\n   마. 조사권의 대상인 경우: 100억원 이하\n") == []
+assert kfine.table_fines("│   │   │가. 수입금액이 1,000억원  │\n\n│   │   │초과인 경우: 2,000만원    │") == [20_000_000]
+assert kfine.table_fines("┃ │ (20억원 초     │ (5억원 이하)   ┃\n┃ │과)             │                ┃") == []
+assert kfine.table_fines("    가. 상시근로자 50명(10억원) 이상 100명(40억원) 미만: 100분의 90") == []
+# 과태료 범위 끝값과 괄호 속 과태료 금액은 그대로 둔다 (#4 2차 대조: 도로교통법 '9만원(10만원)', 'N만원 이상 M만원 이하')
+assert kfine.table_fines("│법 제47조 │10만원 이상 100만원 이하 │") == [1_000_000]
+assert kfine.table_fines("│주차를 한 │9만원(10만원) │") == [90_000, 100_000]
+assert kfine.table_fines("│ │과태료 금액 │\n│ │50만원 │") == [500_000]
+# 칸 안에서 줄이 바뀐 과태료 범위와 'N원 이하' 만 적힌 금액 칸 (#4 3차 대조: 옥외광고물법·화물자동차법 시행령 별표)
+assert kfine.table_fines("│ │50만원 이상 │\n│ │100만원 이하 │") == [1_000_000]
+assert kfine.table_fines("│2) 준수사항을 위반한 경우 │ │500만원 이하 │") == [5_000_000]
+assert kfine.table_fines("┃ │ (100억원 초과,   ┃\n┃ │ 1,000억원 이하 ) ┃") == []
+# #37 리뷰: 줄바꿈된 '이상' 기준, 이름표 붙은 '과태료: N원 이하'
+assert kfine.table_fines("│100억원 │\n│이상 200억원 미만: 10만원 │") == [100_000]
+assert kfine.table_fines("│과태료: 100만원 이하│") == [1_000_000]
 print("ok5")
