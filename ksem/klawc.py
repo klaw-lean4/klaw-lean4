@@ -346,14 +346,21 @@ def alt_laws(text, pos, named, own):
             out.append(nm)
     return out[:4]
 
+# 행정규칙 이름의 끝말 (#53). 일반명사이기도 해서('…기준은 별지로 한다') 말뭉치에 있는 이름과 완전히 같을 때만,
+# 그리고 이름과 조문 사이에 공백만 있을 때만 받는다('철도차량기술기준(제11조제2항에 따른 …)'의 괄호 안 조는 자기 문서의 조)
+_ADM_SUF_RX = re.compile(r"(?:지침|기준|고시|요령|지시|세칙|훈령|예규)$")
+
 def bare_law_before(byname, text, pos, alias=None):
     """「」 없이 쓴 법령명: '민사소송법 제122조'. 앞쪽 단어들의 가장 긴 접미사가 알려진 법령명이면 그 법."""
-    words = [w.strip("ㆍ·") for w in _KOR_WORD_RX.findall(text, max(0, pos - 60), pos)]
-    if words and words[-1] == "중":
-        words = words[:-1]
+    spans = [(mm.start(), mm.end(), mm.group(0).strip("ㆍ·")) for mm in _KOR_WORD_RX.finditer(text, max(0, pos - 60), pos)]
+    if spans and spans[-1][2] == "중":
+        spans = spans[:-1]
+    words = [w for _, _, w in spans]
     for k in range(min(8, len(words)), 0, -1):
         cand = "".join(words[-k:])
         if cand in byname and _LAW_SUF_RX.search(cand):
+            return cand
+        if cand in byname and _ADM_SUF_RX.search(cand) and not text[spans[-1][1]: pos].strip():
             return cand
         if alias and cand in alias:
             return alias[cand]
