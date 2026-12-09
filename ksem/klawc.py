@@ -1414,7 +1414,7 @@ def main():
                 for r in rows:
                     fo.write(json.dumps({k: v for k, v in r.items() if k not in strip}, ensure_ascii=False) + "\n")
         dump("conflicts.jsonl", conflicts, ("a_full", "b_full"))
-        dump("resolved.jsonl", res_pairs, ("a_full", "b_full"))
+        dump("resolved.jsonl", res_pairs, ("a_full", "b_full", "g_full", "s_full"))
         dump("quantity_conflicts.jsonl", qconf)
         dump("definition_conflicts.jsonl", dconf)
         dump("typing.jsonl", typing)
