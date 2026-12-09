@@ -78,6 +78,19 @@ python3 scripts/render_review.py --build "$out" --out "$out/REVIEW_CARDS.md" > /
 python3 scripts/render_review.py --diff "$out" "$out" --out "$out/DIFF.md" > /dev/null && [ -s "$out/DIFF.md" ] \
   || { echo "FAIL: 스냅샷 차이 보고서"; fail=1; }
 
+echo "== 6c. 생성 검사 모듈 견본: 모든 Checks 접두어가 생성되고 빌드됨 (#25)"
+# tests/samples/sample_checks 는 F(적합 요건)·I(구간)·P(과태료 상한 초과)·R(한정어)·S(특별법)·T(법률유보)·V(원문 표지)를 낸다.
+# C·K·Q 는 6단계 견본(sample), W·Z 는 test_benchmark 의 sample_ext 가 낸다.
+outc=$(mktemp -d)
+python3 ksem/klawc.py all --raw tests/samples/sample_checks --out "$outc" > "$outc/log.txt" 2>&1 || { cat "$outc/log.txt"; fail=1; }
+(cd "$outc/lean" && lake build 2>&1) > "$outc/lake.txt"
+grep -q "axiom audit ok" "$outc/lake.txt" || { tail -20 "$outc/lake.txt"; echo "FAIL: 검사 모듈 견본의 생성 프로젝트 감사"; fail=1; }
+got=$(ls "$outc/lean/KLawC/Checks/" 2>/dev/null | sed -E 's/[0-9]+\.lean$//' | sort -u | tr -d '\n')
+echo "Checks 접두어: $got"
+for p in F I P R S T V; do
+  case "$got" in *"$p"*) ;; *) echo "FAIL: 견본에서 Checks/$p* 가 생성되지 않음"; fail=1;; esac
+done
+
 echo "== 7. 시범판 빌드"
 (cd pilot && lake build 2>&1 | tail -1) | grep -q "successfully" || { echo "FAIL: pilot"; fail=1; }
 
