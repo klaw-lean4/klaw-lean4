@@ -102,6 +102,29 @@ grep -q "theorem over_0" "$tx/lean/KLawC/Caps.lean" && grep -q "theorem kept_ok"
 grep -q "theorem L000009_t0_ok" "$tx/lean/KLawC/Brackets/L000009.lean" && grep -q "theorem L000009_t1_jump_0" "$tx/lean/KLawC/Brackets/L000009.lean" \
   || { echo "FAIL: 구간표 정리 생성"; fail=1; }
 
+echo "== 6c. 견본이 내는 Checks 접두어(F·I·P·R·S·T·V) 생성·빌드 (#25)"
+# tests/samples/sample_checks 는 F(적합 요건)·I(구간)·P(과태료 상한 초과)·R(한정어)·S(특별법)·T(법률유보)·V(원문 표지)를 낸다.
+# C·K·Q 는 6단계 견본(sample), W·Z 는 test_benchmark 의 sample_ext 가 낸다. 조문 ↔ 접두어는 tests/samples/sample_checks/README.md
+outc=$(mktemp -d)
+if ! python3 ksem/klawc.py all --raw tests/samples/sample_checks --out "$outc" > "$outc/log.txt" 2>&1; then
+  tail -20 "$outc/log.txt"; echo "FAIL: 검사 모듈 견본 생성(klawc)"; fail=1
+elif ! (cd "$outc/lean" && lake build > "$outc/lake.txt" 2>&1); then
+  tail -20 "$outc/lake.txt"; echo "FAIL: 검사 모듈 견본의 생성 프로젝트 빌드"; fail=1
+elif ! grep -q "axiom audit ok" "$outc/lake.txt"; then
+  tail -20 "$outc/lake.txt"; echo "FAIL: 검사 모듈 견본의 생성 프로젝트 감사"; fail=1
+else
+  got=$(ls "$outc/lean/KLawC/Checks/" 2>/dev/null | sed -nE 's/^([A-Z])[0-9]+\.lean$/\1/p' | sort -u | tr -d '\n')
+  echo "Checks 접두어: $got"
+  for p in F I P R S T V; do
+    case "$got" in *"$p"*) ;; *) echo "FAIL: 견본에서 Checks/$p* 가 생성되지 않음"; fail=1; continue;; esac
+    # 빈 모듈이 아닌지: 그 접두어 파일마다 theorem 이 하나 이상 있어야 한다
+    for f in "$outc/lean/KLawC/Checks/$p"[0-9]*.lean; do
+      grep -q '^theorem ' "$f" || { echo "FAIL: $(basename "$f") 에 정리가 없음"; fail=1; }
+    done
+  done
+fi
+rm -rf "$outc"
+
 echo "== 7. 시범판 빌드"
 (cd pilot && lake build 2>&1 | tail -1) | grep -q "successfully" || { echo "FAIL: pilot"; fail=1; }
 
