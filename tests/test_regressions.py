@@ -108,6 +108,20 @@ assert not _pc["conds"] and not _pc["deleg"], _pc
 # 위임 원자는 같은 위계의 묵시적 특별규정 비교에 끼지 않는다 (산림문화휴양법 제11조의4 ①'지정할 수 있다' / ⑤'지정하지 못한다')
 assert ksemcheck.resolved(_pa, {**_pb, "level": 1, "law": "1"}) is None
 assert ksemcheck.with_deleg(_pa)["conds"] == [("위임:대통령령", False)]
+# 위임받는 법령 종류가 상대 위계와 맞을 때만: 대통령령 위임은 시행규칙(위계 3) 금지와 해소하지 않는다 (#45 리뷰)
+assert ksemcheck.resolved(_pa, {**_pb, "level": 3}) is None
+assert ksemcheck.deleg_atoms(["산업통상자원부령으로 정하는 기준에 따라"]) == ["위임:부령"]
+assert ksemcheck.deleg_atoms(["각 부령으로 정하는 범위"]) == ["위임:부령"]
+assert ksemcheck.deleg_atoms(["대통령령으로 정하는 절차에 따라"]) == []
+# 생성 Lean 에 위임 원자를 쓴 fit_resolves 정리가 나온다
+import tempfile as _tf
+with _tf.TemporaryDirectory() as _od:
+    _rp = {"a": ksemcheck.brief(_pa), "b": ksemcheck.brief(_pb), "why": ksemcheck.DELEG_WHY, "pairs": 1,
+           "a_full": ksemcheck.with_deleg(_pa), "b_full": _pb, "act": _pa["act"]}
+    _w = {}
+    ksemcheck.emit_checks([], [], [], [], _od, lambda p, t: _w.__setitem__(p, t), res_pairs=[_rp])
+    _ft = "".join(t for p, t in _w.items() if "/Checks/F" in p)
+    assert "위임 범위 요건" in _ft and "fit_resolves" in _ft and "fitClause" in _ft, sorted(_w)[:5]
 print("ok4")
 
 # 수치 추출: 날짜·주기·괄호 보충·목록은 범위가 아니다 (수치 불일치 오탐 원인)

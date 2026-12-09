@@ -495,9 +495,9 @@ def law_records(law, res, ctx):
             conds = [cond_atom(unref(c, refs_r)) for c in ir.get("conds", [])]
             # 위임 범위 원자는 conds 에 넣지 않고 따로 둔다. 다른 비교(특별규정 등)에 끼어들지 않게 하고,
             # 위임 해소의 Lean 증명을 만들 때만 조건에 붙인다 (#44, 산림문화휴양법 제11조의4 ①/⑤)
-            deleg = deleg_atoms(ir.get("args", [])) if mod in POS else []
+            deleg = deleg_atoms(ir.get("args", []), refs_r) if mod in POS else []
             for sv in variants:
-                n = {**base, "subj": sv, "mod": mod, "conds": conds, "deleg": deleg,
+                n = {**base, "subj": sv, "mod": mod, "conds": list(conds), "deleg": list(deleg),
                      "overrides": over_all,
                      "excs": ex_all,
                      "refs": refs_r}
@@ -938,15 +938,19 @@ def fit_atom(n):
 # 위임 범위 한정어: "대통령령으로 정하는 범위에서", "총리령으로 정하는 바에 따라" (#44)
 # 의무·허용이 '하위 법령이 정한 범위 안'에서만 선다는 조건이다. 그 하위 법령의 금지 조건이 서는 상황과는
 # 양립하지 않으므로 '이 법에 적합'과 같은 제약(fitClause)이고, Lean fit_resolves 로 해소한다.
-DELEG_RX = re.compile(r"(대통령령|총리령|[가-힣]*부령)\s*(?:으로|이)\s*정하는\s*(?:범위|바|기준|요건|방법|절차)")
-DELEG_WHY = "위임 범위 요건 (하위 법령이 정한 범위 안이라는 조건은 그 법령의 금지 조건과 양립 불가, Lean fit_resolves)"
+# 위임받는 법령 종류는 '대통령령', '총리령', '…부령'만 받는다. 'OO부령'은 부처 이름까지 원자에 넣지 않고 '부령'으로 모은다.
+# 명사는 '범위·바·기준'만: '요건·방법·절차'는 '정한 범위 안'이라는 해소 근거와 바로 맞지 않는다 (#45 리뷰)
+DELEG_RX = re.compile(r"(?<![가-힣])(대통령령|총리령|(?:[가-힣]{2,15})?부령)[ \t]*(?:으로|이)[ \t]*정하는[ \t]*(?:범위|바|기준)")
+DELEG_WHY = "위임 범위 요건 (위임받은 하위 법령이 정한 범위·기준 안이라는 조건은 그 법령의 금지 조건과 양립 불가, Lean fit_resolves)"
+DELEG_LEVEL = {"대통령령": 2, "총리령": 3, "부령": 3}  # 위임받는 법령의 위계 (LEVEL 과 같은 수)
 
-def deleg_atoms(args):
+def deleg_atoms(args, refs=()):
     out = []
     for a in args or ():
-        m = DELEG_RX.search(a or "")
+        m = DELEG_RX.search(unref(a or "", refs))
         if m:
-            out.append("위임:" + m.group(1))
+            k = "부령" if m.group(1).endswith("부령") else m.group(1)
+            out.append("위임:" + k)
     return sorted(set(out))
 
 def deleg_atom(n):
@@ -975,8 +979,10 @@ def resolved(a, b):
             return FIT_WHY
     # 위임 범위: 상위 법령의 '대통령령으로 정하는 범위에서 할 수 있다'와 같은 가족 하위 법령의 금지
     for x, y in ((a, b), (b, a)):
-        if x["mod"] in POS and y["mod"] not in POS and x["fam"] == y["fam"] and x["level"] < y["level"] and deleg_atom(x) is not None:
-            return DELEG_WHY
+        d = deleg_atom(x)
+        if d is not None and x["mod"] in POS and y["mod"] not in POS and x["fam"] == y["fam"] and x["level"] < y["level"] \
+                and DELEG_LEVEL.get(d.split(":", 1)[1]) == y["level"]:
+            return DELEG_WHY  # 위임받는 법령 종류와 상대 법령의 위계가 같을 때만
     # 묵시적 특별규정: 같은 위계에서 한쪽 요건이 다른 쪽 요건을 모두 포함하고 더 있으면, 더 구체적인 쪽이 예외로 우선한다
     # (lex specialis). 위계가 다르면 상위법 우선이 먼저이므로 여기서 해소하지 않는다.
     if a["level"] == b["level"]:
@@ -1510,7 +1516,7 @@ def emit_checks(conflicts, certs, qconf, typing, out, write, res_pairs=(), fines
     def r_fit(k, r, mod):
         a, b = r["a_full"], r["b_full"]
         fx = fit_atom(a)
-        fa = atom(fx or deleg_atom(a))
+        fa = atom(fx if fx is not None else deleg_atom(a))
         what = "'이 법에 적합'" if fx else "위임 범위 요건"
         r["lean"] = f"KLawC.Checks.{mod}.f{k}_resolved"
         return [f"/-- [해소·적합 요건] 「{lean_doc(a['law_name'])}」 {ksem_label(a)}: {lean_doc(a['text'][:200])}\n"
