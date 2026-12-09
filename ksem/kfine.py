@@ -198,14 +198,16 @@ CHAIN_NEXT = re.compile(_SUBPART + r"\s*(,|및|또는|와|과|부터)\s*제(\d+)
 CHAIN_UNTIL = re.compile(_SUBPART + r"\s*까지")
 
 # 조 바로 뒤의 항: '제69조제1항', '제64조제1항 및 제2항' (#39: 근거 칸이 항까지 적으면 그 항의 상한만 쓴다)
-PARAS_AFTER = re.compile(r"\s*제(\d+)항((?:\s*(?:,|·|및|또는|와|과)\s*제\d+항)*)")
+PARAS_AFTER = re.compile(r"\s*제(\d+)항((?:\s*(?:,|[·ㆍ・]|및|또는|와|과)\s*제\d+항)*)")
 # 항의 구간('제1항 내지 제3항', '제1항부터 제3항까지', '제1항~제3항')은 펴지 않고 조 단위로 둔다 (#43 리뷰:
 # 첫 항만 잡으면 뒤 항의 더 큰 상한을 놓쳐 초과로 잘못 잡힌다)
 PARAS_RANGE = re.compile(r"\s*(?:내지|부터|[~～∼-])\s*제\d+항")
+# 호를 사이에 두고 '같은 조 제N항'으로 항을 더 드는 인용('제1항제2호ㆍ제3호 및 같은 조 제2항부터 제7항까지')도 조 단위로 둔다
+PARAS_SAME = re.compile(r"[^.。\n]{0,40}?같은\s?조\s*제\d+항")
 
 def _paras_at(text, pos):
     m = PARAS_AFTER.match(text, pos)
-    if not m or PARAS_RANGE.match(text, m.end()):
+    if not m or PARAS_RANGE.match(text, m.end()) or PARAS_SAME.match(text, m.end()):
         return None
     return frozenset([int(m.group(1))] + [int(x) for x in re.findall(r"제(\d+)항", m.group(2))])
 
@@ -286,9 +288,11 @@ def check_fines(laws, level_of, units):
             got = [c for a in law["articles"] if a["code"] == code and not a.get("deleted")
                    for c in fine_caps(_article_text(a) if paras is None else _paras_text(a, paras))]
             # 항에서 상한을 못 찾으면(상한이 다른 항에 있거나 항 번호가 어긋남) 조 전체로 돌아간다
-            if not got and paras is not None:
+            whole = got if got or paras is None else art_caps(law, code)
+            # 조 전체에는 상한이 있는데 그 항에는 없을 때만 '돌아감'이다(의무 조처럼 조 전체에 상한이 없으면 아님)
+            if not got and paras is not None and whole:
                 fell.add(key)
-            arts[key] = got if got or paras is None else art_caps(law, code)
+            arts[key] = whole
         return arts[key]
     def unit_caps(text, parent, why=None):
         """why(set) 를 주면 항에서 조 전체로 돌아간 인용이 있을 때 "para-fallback" 을 넣는다."""
