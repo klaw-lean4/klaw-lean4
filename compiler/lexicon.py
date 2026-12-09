@@ -18,6 +18,7 @@
   EVENT        법률효과 발생·소멸     소멸한다 / 승계한다 / 발생한다 / 효력이 생긴다
   NEGATE       부정 서술(효과 배제)    …하지 아니한다 / 않는다
 """
+from functools import lru_cache
 import re
 
 RULES = [
@@ -38,9 +39,18 @@ RULES = [
 RULES_RE = [(k, re.compile(p)) for k, p in RULES]
 
 
-def refine(core):
-    s = core.rstrip(". ")
+@lru_cache(maxsize=65536)
+def _refine_tail(tail):
     for k, rx in RULES_RE:
-        if rx.search(s):
+        if rx.search(tail):
             return k
     return None
+
+
+def refine(core):
+    s = core.rstrip(". ")
+    if not s:
+        return None
+    parts = s.rsplit(" ", 5)
+    tail = " ".join(parts[-5:]) if len(parts) > 5 else s
+    return _refine_tail(tail)

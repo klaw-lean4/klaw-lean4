@@ -43,6 +43,77 @@ theorem clash_all (a b : Norm) (h1 : a.act = b.act) (h2 : opposed a.mod b.mod = 
   intro v
   simp [clash, Norm.applies, h1, h2, ha, hb, ea, eb]
 
+/-- 한쪽 조건에 `x` 가, 다른 쪽 조건에 `x` 의 부정이 있으면 어떤 상황에서도 함께 적용되지 않는다.
+    원자 수와 무관하게 닫히므로 열거 인증서의 원자 상한이 필요 없다. -/
+theorem clash_false_of_contra (a b : Norm) (x : Nat) (s : Bool)
+    (ha : (x, s) ∈ a.conds) (hb : (x, !s) ∈ b.conds) :
+    ∀ v : Val, clash a b v = false := by
+  intro v
+  cases hc : clash a b v
+  · rfl
+  · exfalso
+    simp only [clash, Bool.and_eq_true] at hc
+    obtain ⟨⟨⟨_, _⟩, ha'⟩, hb'⟩ := hc
+    simp only [Norm.applies, Bool.and_eq_true, List.all_eq_true] at ha' hb'
+    have h1 : lit v (x, s) = true := ha'.1 _ ha
+    have h2 : lit v (x, !s) = true := hb'.1 _ hb
+    cases s <;> cases hv : v x <;> simp [lit, hv] at h1 h2
+
+/-- 한쪽 조건에 `(x, false)` 가 있고 다른 쪽 예외에 `x` 가 있으면 어떤 상황에서도 충돌하지 않는다. -/
+theorem clash_false_of_cond_exc (a b : Norm) (x : Nat)
+    (hc : (x, false) ∈ a.conds) (he : x ∈ b.excs) :
+    ∀ v : Val, clash a b v = false := by
+  intro v
+  cases hc_v : clash a b v
+  · rfl
+  · exfalso
+    simp only [clash, Bool.and_eq_true] at hc_v
+    obtain ⟨⟨⟨_, _⟩, ha'⟩, hb'⟩ := hc_v
+    simp only [Norm.applies, Bool.and_eq_true, List.all_eq_true, Bool.not_eq_true',
+      List.any_eq_false] at ha' hb'
+    have h1 : lit v (x, false) = true := ha'.1 _ hc
+    have h2 : ¬ v x = true := hb'.2 x he
+    cases hv : v x <;> simp [lit, hv] at h1 h2
+
+/-- 한쪽 예외에 `x` 가 있고 다른 쪽 조건에 `(x, false)` 가 있으면 어떤 상황에서도 충돌하지 않는다. -/
+theorem clash_false_of_exc_cond (a b : Norm) (x : Nat)
+    (he : x ∈ a.excs) (hc : (x, false) ∈ b.conds) :
+    ∀ v : Val, clash a b v = false := by
+  intro v
+  cases hc_v : clash a b v
+  · rfl
+  · exfalso
+    simp only [clash, Bool.and_eq_true] at hc_v
+    obtain ⟨⟨⟨_, _⟩, ha'⟩, hb'⟩ := hc_v
+    simp only [Norm.applies, Bool.and_eq_true, List.all_eq_true, Bool.not_eq_true',
+      List.any_eq_false] at ha' hb'
+    have h1 : ¬ v x = true := ha'.2 x he
+    have h2 : lit v (x, false) = true := hb'.1 _ hc
+    cases hv : v x <;> simp [lit, hv] at h1 h2
+
+/-- 한 규범 안의 조건과 조건 또는 조건과 예외가 서로 모순되면 어떤 상황에서도 충돌하지 않는다. -/
+theorem clash_false_of_self_contra (a b : Norm) (x : Nat)
+    (h : ((x, false) ∈ a.conds ∧ ((x, true) ∈ a.conds ∨ x ∈ a.excs)) ∨
+         ((x, false) ∈ b.conds ∧ ((x, true) ∈ b.conds ∨ x ∈ b.excs))) :
+    ∀ v : Val, clash a b v = false := by
+  intro v
+  cases hc_v : clash a b v
+  · rfl
+  · exfalso
+    simp only [clash, Bool.and_eq_true] at hc_v
+    obtain ⟨⟨⟨_, _⟩, ha'⟩, hb'⟩ := hc_v
+    simp only [Norm.applies, Bool.and_eq_true, List.all_eq_true, Bool.not_eq_true',
+      List.any_eq_false] at ha' hb'
+    rcases h with ⟨hc, ht | he⟩ | ⟨hc, ht | he⟩
+    · have h1 := ha'.1 _ hc; have h2 := ha'.1 _ ht
+      cases hv : v x <;> simp [lit, hv] at h1 h2
+    · have h1 := ha'.1 _ hc; have h2 : ¬ v x = true := ha'.2 x he
+      cases hv : v x <;> simp [lit, hv] at h1 h2
+    · have h1 := hb'.1 _ hc; have h2 := hb'.1 _ ht
+      cases hv : v x <;> simp [lit, hv] at h1 h2
+    · have h1 := hb'.1 _ hc; have h2 : ¬ v x = true := hb'.2 x he
+      cases hv : v x <;> simp [lit, hv] at h1 h2
+
 theorem all_congr_mem {α} (l : List α) (f g : α → Bool) (h : ∀ x ∈ l, f x = g x) : l.all f = l.all g := by
   induction l with
   | nil => rfl

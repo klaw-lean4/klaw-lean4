@@ -7,20 +7,38 @@
   3. 지방자치법 제34조제1항: 조례 위반 과태료 1천만원
 본문 상한과 별표(부과기준) 금액도 대조한다. 벌금·징역을 정한 조례는 법률 위임 인용이 있는지 본다(제28조 단서).
 """
+from fractions import Fraction
 import re
+from collections import defaultdict
 
 UNIT = {"억": 10**8, "천만": 10**7, "백만": 10**6, "십만": 10**5, "만": 10**4, "천": 10**3, "백": 100, "십": 10, "": 1}
-AMT = r"\d[\d,]*(?:\.\d+)?(?:억|천만|백만|십만|만|천|백)?(?:\s?\d[\d,]*(?:천만|백만|십만|만|천|백))*"
+_SEG = r"(?:\d[\d,]*(?:\.\d+)?\s*(?:억|천만|백만|십만|만|천|백|십)?)"
+AMT = _SEG + r"(?:\s*" + _SEG + r")*"
 MONEY = re.compile(r"(?<![\d,.])(" + AMT + r")\s?원")
-PART = re.compile(r"(\d[\d,]*(?:\.\d+)?)\s*(억|천만|백만|십만|만|천|백)?")
+PART = re.compile(r"(\d[\d,]*(?:\.\d+)?)\s*(억|천만|백만|십만|만|천|백|십)?")
+
+def _subwon(s):
+    total = Fraction(0)
+    for num, unit in PART.findall(s):
+        v = Fraction(num.replace(",", ""))
+        total += v * UNIT[unit or ""]
+    return total
 
 def won(s):
-    """'1천만' → 10000000, '1억 5천만' → 150000000, '500,000' → 500000, '2만5천' → 25000"""
-    total = 0
-    for num, unit in PART.findall(s):
-        v = float(num.replace(",", ""))
-        total += int(round(v * UNIT[unit or ""]))
-    return total
+    """'1천만' → 10000000, '1억 2천 5백만' → 125000000, '1천500만' → 15000000, '2만5천' → 25000"""
+    s = (s or "").strip()
+    if not s:
+        return 0
+    total = Fraction(0)
+    if "억" in s:
+        hi, s = s.split("억", 1)
+        total += (_subwon(hi) if hi.strip() else Fraction(1)) * 10**8
+    if "만" in s:
+        hi, s = s.split("만", 1)
+        total += (_subwon(hi) if hi.strip() else Fraction(1)) * 10**4
+    if s.strip():
+        total += _subwon(s)
+    return int(round(total))
 
 def amounts(text):
     return [(won(m.group(1)), m.start(), m.end()) for m in MONEY.finditer(text) if won(m.group(1)) > 0]
@@ -65,8 +83,109 @@ def label(won_):
     if won_ % 10**4 == 0: return f"{won_//10**4:,}만원"
     return f"{won_:,}원"
 
+CITED_LAW = re.compile(r"「([^」]{1,80})」\s*제(\d+)조(?:의(\d+))?")
+CITED_PARENT = re.compile(r"(?<![가-힣])법\s*제(\d+)조(?:의(\d+))?")
+ANNEX_REF = re.compile(r"(?<![가-힣])별표\s*(\d+)(?:\s*의\s*(\d+))?")
+LOCAL_FACILITY = 500_000       # 지방자치법 제156조제2항: 공공시설 부정사용
+LOCAL_ORDINANCE = 10_000_000   # 지방자치법 제34조제1항: 조례 위반 과태료
+
+def sentence_fines(text):
+    """과태료를 정한 문장의 금액. 기준 금액(매출액 50억원 이상 등)과 벌금·징역이 섞인 문장은 뺀다."""
+    out = []
+    for sent in re.split(r"(?<=다)\.\s*", text):
+        if "과태료" not in sent or re.search(r"벌금|징역|금고", sent):
+            continue
+        for m in MONEY.finditer(sent):
+            v = won(m.group(1))
+            if v <= 0:
+                continue
+            after, before = sent[m.end(): m.end() + 12], sent[max(0, m.start() - 20): m.start()]
+            if THRESH_AFTER.match(after) or THRESH_BEFORE.search(before):
+                continue
+            out.append(v)
+    return out
+
+def _article_text(art):
+    parts = [art.get("text", "")]
+    for p in art.get("paras", []):
+        parts.append(p.get("text", ""))
+        for it in p.get("items", []):
+            parts.append(it.get("text", ""))
+            parts += [sb.get("text", "") for sb in it.get("subs", [])]
+    return " ".join(parts)
+
+def check_fines(laws, level_of, units):
+    """하위 규범의 과태료 금액을 위임한 상위 규범의 상한과 견준다. 반환 [(레코드)].
+    상한은 ① 같은 단위가 인용한 법률 조문의 '…원 이하의 과태료'(가장 큰 값), ② 조례는 지방자치법 제34조제1항·제156조제2항.
+    상한을 알 수 없는 시행령·시행규칙은 비교하지 않는다. units(law) 는 (조, 항, 호, 본문) 를 낸다."""
+    byname = {re.sub(r"\s+", "", l["name"]): l for l in laws}
+    arts = {}
+    def art_caps(law, code):
+        key = (law["id"], code)
+        if key not in arts:
+            arts[key] = [c for a in law["articles"] if a["code"] == code and not a.get("deleted")
+                         for c in fine_caps(_article_text(a))]
+        return arts[key]
+    def unit_caps(text, parent):
+        caps = []
+        for m in CITED_LAW.finditer(text):
+            tl = byname.get(re.sub(r"\s+", "", m.group(1)))
+            if tl is not None and not tl.get("context"):
+                caps += art_caps(tl, int(m.group(2)) * 1000 + int(m.group(3) or 0))
+        if parent is not None and not parent.get("context"):
+            for m in CITED_PARENT.finditer(text):
+                caps += art_caps(parent, int(m.group(1)) * 1000 + int(m.group(2) or 0))
+        return caps
+
+    def pick(caps, lv, text):
+        if caps:
+            return max(caps), "cited"
+        if lv >= 5:
+            cap = LOCAL_FACILITY if ("공공시설" in text and re.search(r"부정(?!(?:기|형|합))", text)) else LOCAL_ORDINANCE
+            return cap, "local-facility" if cap == LOCAL_FACILITY else "local-ordinance"
+        return None, None
+
+    out = []
+    for l in laws:
+        if l.get("context"):
+            continue
+        lv = level_of(l.get("kind"), l.get("name"))
+        if lv < 2:
+            continue
+        nm = re.sub(r"\s+", "", l["name"])
+        parent = byname.get(re.sub(r"(?:시행규칙|시행령)$", "", nm)) if nm != re.sub(r"(?:시행규칙|시행령)$", "", nm) else None
+        annex_ctx = defaultdict(lambda: ([], 0, ""))  # 별표 번호 → (그 별표를 가리킨 단위가 인용한 상한들, 그 단위의 조, 본문)
+        for code, pno, ino, text in units(l):
+            for m in ANNEX_REF.finditer(text):
+                caps0, art0, txt0 = annex_ctx[int(m.group(1)) * 1000 + int(m.group(2) or 0)]
+                annex_ctx[int(m.group(1)) * 1000 + int(m.group(2) or 0)] = (caps0 + unit_caps(text, parent), art0 or code, txt0 or text)
+            fines = sentence_fines(text)
+            if not fines:
+                continue
+            caps = unit_caps(text, parent)
+            cap, src = pick(caps, lv, text)
+            if cap is None:
+                continue
+            for v in fines:
+                out.append({"law": l["id"], "law_name": l["name"], "art": code, "para": pno, "item": ino, "amount": v,
+                            "cap": cap, "src": src, "ambiguous": len(set(caps)) > 1, "text": text[:200]})
+        for ax in l.get("annexes", []):  # 별표(부과기준) 표의 금액
+            if ax["kind"] != 1 or not ax.get("text") or ax["code"] not in annex_ctx:
+                continue
+            caps, art0, txt0 = annex_ctx[ax["code"]]
+            cap, src = pick(caps, lv, txt0)
+            if cap is None:
+                continue
+            for v in table_fines(ax["text"]):
+                out.append({"law": l["id"], "law_name": l["name"], "art": art0, "para": 0, "item": 0, "amount": v, "cap": cap,
+                            "src": "annex-" + src, "ambiguous": len(set(caps)) > 1, "text": f"[별표 {ax['code'] // 1000}] {ax['title']}: {txt0[:150]}"})
+    return out
+
 if __name__ == "__main__":
-    for s, v in [("1천만", 10**7), ("500만", 5*10**6), ("1억 5천만", 15*10**7), ("500,000", 500000), ("2만5천", 25000), ("10", 10)]:
+    for s, v in [("1천만", 10**7), ("500만", 5*10**6), ("1억 5천만", 15*10**7), ("1억 2천 5백만", 125_000_000),
+                 ("1천500만", 15_000_000), ("9007199254740993", 9007199254740993), ("500,000", 500000), ("2만5천", 25000), ("10", 10)]:
         assert won(s) == v, (s, won(s))
     assert [a for a, *_ in amounts("50만원 이하의 과태료, 1차 위반 10만원")] == [500000, 100000]
+    assert sentence_fines("50만원 이하의 과태료를 부과한다. 벌금 100만원 과태료 3만원") == [500000]
+    assert sentence_fines("매출액 50억원 이상인 자에게 과태료 1천만원을 부과한다") == [10_000_000]
     print("ok")

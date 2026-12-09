@@ -32,11 +32,14 @@ def sat (x : Nat → Int) (c : Lin) : Prop := dot c.a x ≤ c.b
 
 /-- 승수로 묶은 결합 제약. 승수가 모자라거나 남으면 나머지는 버린다(승수 0 과 같다). -/
 def comb : List Nat → List Lin → List Int × Int
-  | k :: ks, c :: cs => (addv (smul k c.a) (comb ks cs).1, k * c.b + (comb ks cs).2)
+  | k :: ks, c :: cs =>
+    let r := comb ks cs
+    (addv (smul k c.a) r.1, k * c.b + r.2)
   | _, _ => ([], 0)
 
 def check (ks : List Nat) (cs : List Lin) : Bool :=
-  (comb ks cs).1.all (· == 0) && decide ((comb ks cs).2 < 0)
+  let r := comb ks cs
+  r.1.all (· == 0) && decide (r.2 < 0)
 
 theorem dot_addv : ∀ (u v : List Int) (x : Nat → Int), dot (addv u v) x = dot u x + dot v x
   | [], v, x => by simp [addv, dot]

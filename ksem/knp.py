@@ -14,11 +14,12 @@ ADV(부사, 연결형 용언), DET(관형사). 이진화한 규칙 위에서 CYK
 
 실행 중에 LLM을 쓰지 않는다. Kiwi는 사전·규칙 기반 분석기이고 버전이 같으면 결과가 같다.
 """
-import re
+import hashlib, os, pickle, re, warnings
 from functools import lru_cache
 
 KIWI_VERSION = "0.25.1"
 MAX_READINGS = 8
+_KNP_HASH = hashlib.sha256(open(os.path.abspath(__file__), "rb").read()).hexdigest()[:16]
 
 _kiwi = None
 def kiwi():
@@ -28,8 +29,35 @@ def kiwi():
         from kiwipiepy import Kiwi
         if kiwipiepy.__version__ != KIWI_VERSION:
             raise RuntimeError(f"kiwipiepy {KIWI_VERSION} 이 필요합니다 (지금 {kiwipiepy.__version__})")
-        _kiwi = Kiwi(num_workers=0)
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=DeprecationWarning)
+            _kiwi = Kiwi(num_workers=0)
     return _kiwi
+
+
+_avail = None
+def available():
+    """Kiwi 가 고정 버전으로 설치되어 있는가. 없으면 이 층은 건너뛴다 (결과에 np_layer 로 기록)."""
+    global _avail
+    if _avail is None:
+        try:
+            import kiwipiepy, kiwipiepy_model  # noqa: F401
+            _avail = (kiwipiepy.__version__ == KIWI_VERSION)
+        except Exception:
+            _avail = False
+    return _avail
+
+
+def np_key(x):
+    """명사구 IR 의 표준 문자열. 접속 항목은 정렬해 순서와 무관하게 같은 열쇠가 된다."""
+    if isinstance(x, str):
+        return x
+    if isinstance(x, list):
+        return "[" + ",".join(np_key(i) for i in x) + "]"
+    if isinstance(x, dict):
+        return "{" + ",".join(f"{k}=" + (",".join(sorted(np_key(i) for i in v)) if k == "items" else np_key(v))
+                              for k, v in sorted(x.items())) + "}"
+    return str(x)
 
 
 NOUN = {"NNG", "NNP", "NNB", "NR", "NP", "SN", "SL", "SH", "XPN", "XSN", "XR", "W_SERIAL"}
@@ -42,25 +70,53 @@ REF_RX = re.compile(r"⟦R\d+⟧|다음\s*각\s*(?:호|목)|각\s*(?:호|목)") 
 CONTEXT = "에 관한 규정"
 
 
-def units(text):
-    """형태소 → 문법 단말 단위 목록 [(종류, 표기)]. 읽을 수 없는 형태소가 있으면 None."""
-    refs = REF_RX.findall(text)
-    # 인용 자리표시 ⟦Rn⟧ 은 문맥을 지키도록 라틴 낱말 하나로 바꿔 한 번에 분석하고, 명사 하나로 되돌린다
-    tag_of = lambda n: "Qref" + "".join(chr(97 + int(d)) for d in str(n))
-    body = REF_RX.sub(lambda m: f" {tag_of(refs.index(m.group(0)))} ", text.strip())
-    # 짧은 조각은 문맥이 없어 품사를 잘못 고르므로("그 사실" → 감탄사·부사) 뒤에 문맥을 붙여 분석하고 그 부분은 버린다
+def _tag_of(n, pfx="Qref"):
+    return pfx + "".join(chr(97 + int(d)) for d in str(n))
+
+
+def _template_of(text):
+    """인용 자리표시 ⟦Rn⟧ 등을 순서대로 Qrefa, Qrefb... 템플릿으로 정규화하여 (body, refs_tuple, pfx) 반환."""
+    s = text.strip()
+    pfx = "Qref"
+    while pfx in s:
+        pfx += "z"
+    if "⟦" not in s and "호" not in s and "목" not in s:
+        return s, (), pfx
+    refs = []
+    ref_idx = {}
+    def repl(m):
+        tok = m.group(0)
+        idx = ref_idx.get(tok)
+        if idx is None:
+            idx = len(refs)
+            refs.append(tok)
+            ref_idx[tok] = idx
+        return f" {_tag_of(idx, pfx)} "
+    body = REF_RX.sub(repl, s)
+    return body, tuple(refs), pfx
+
+
+def _units_from_body(body, refs, pfx="Qref"):
     raw = [(t.form, t.tag.split("-")[0]) for t in kiwi().tokenize(body + CONTEXT) if t.start < len(body)]
     toks, k = [], 0
-    while k < len(raw):
+    n_raw = len(raw)
+    plen = len(pfx)
+    n_refs = len(refs)
+    while k < n_raw:
         form, tag = raw[k]
-        if tag == "SL" and form.startswith("Qref"):
-            toks.append((refs[int("".join(str(ord(c) - 97) for c in form[4:]))], "NNP")); k += 1; continue
-        if form == "그" and tag == "MM" and k + 2 < len(raw) and raw[k + 1][0] == "밖" and raw[k + 2][1] in ("JKG", "JKB"):
+        if tag == "SL" and n_refs and len(form) > plen and form.startswith(pfx):
+            tail = form[plen:]
+            if all("a" <= ch <= "j" for ch in tail):
+                ridx = int("".join(str(ord(c) - 97) for c in tail))
+                if 0 <= ridx < n_refs:
+                    toks.append((refs[ridx], "NNP")); k += 1; continue
+        if form == "그" and tag == "MM" and k + 2 < n_raw and raw[k + 1][0] == "밖" and raw[k + 2][1] in ("JKG", "JKB"):
             toks.append(("그 밖의", "CJ") if raw[k + 2][1] == "JKG" else ("그 밖에", "MAG")); k += 3; continue
         if tag == "IC" and form in ("자", "것", "곳", "때"):
             tag = "NNB"   # "따른 자" 의 '자' 를 감탄사로 읽는 경우를 바로잡는다
         toks.append((form, tag)); k += 1
     out = []
+    n_toks = len(toks)
     for i, (form, tag) in enumerate(toks):
         prev = out[-1] if out else None
         if tag in NOUN:
@@ -68,7 +124,7 @@ def units(text):
                 out[-1] = ("N", prev[1] + form)    # 복합명사: "건축" "허가" → "건축허가"
             else:
                 out.append(("N", form))
-        elif form in ("·", "ㆍ") and prev and prev[0] == "N" and i + 1 < len(toks) and toks[i + 1][1] in NOUN:
+        elif form in ("·", "ㆍ") and prev and prev[0] == "N" and i + 1 < n_toks and toks[i + 1][1] in NOUN:
             out[-1] = ("N", prev[1] + form)
         elif tag == "JKG":
             out.append(("GEN", form))
@@ -98,6 +154,12 @@ def units(text):
     if any(u[0] == "V" for u in out):
         return None  # 관형형이나 연결형으로 끝나지 않은 용언: 명사구가 아니다
     return out
+
+
+def units(text):
+    """형태소 → 문법 단말 단위 목록 [(종류, 표기)]. 읽을 수 없는 형태소가 있으면 None."""
+    body, refs, pfx = _template_of(text)
+    return _units_from_body(body, refs, pfx)
 
 
 # 이진화한 규칙: (왼쪽, 오른쪽) → 결과
@@ -227,18 +289,92 @@ def heads(ir):
     return [ir["head"]] if isinstance(ir, dict) and "head" in ir else []
 
 
+_TEMPLATE_CACHE = {}
+_NEW_TEMPLATES = {}
+_PH_RX = re.compile(r"\x01(\d+)\x01")
+
+
+def _sub_refs(obj, refs):
+    if isinstance(obj, str):
+        return _PH_RX.sub(lambda m: refs[int(m.group(1))], obj) if "\x01" in obj else obj
+    if isinstance(obj, list):
+        return [_sub_refs(x, refs) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _sub_refs(v, refs) for k, v in obj.items()}
+    return obj
+
+
+def _analyze_body(body, n_refs, pfx="Qref"):
+    key = (body, n_refs) if pfx == "Qref" else (body, n_refs, pfx)
+    hit = _TEMPLATE_CACHE.get(key)
+    if hit is not None:
+        return hit
+    phs = tuple(f"\x01{i}\x01" for i in range(n_refs))
+    us = _units_from_body(body, phs, pfx)
+    if us is None:
+        res = {"ok": False, "why": "morph", "readings": [], "heads": [], "truncated": False}
+    else:
+        trees, trunc = parse(us)
+        if not trees:
+            res = {"ok": False, "why": "grammar", "readings": [], "heads": [], "truncated": False}
+        else:
+            irs = []
+            for t in trees:
+                x = flat(to_ir(t))
+                if x not in irs:
+                    irs.append(x)
+            res = {"ok": True, "readings": irs, "heads": [heads(x) for x in irs], "truncated": trunc}
+    _TEMPLATE_CACHE[key] = res
+    _NEW_TEMPLATES[key] = res
+    return res
+
+
+def load_disk_cache(path):
+    """디스크에 저장된 형태소·명사구 템플릿 캐시를 부모 프로세스 메모리에 적재한다 (fork CoW 공유)."""
+    try:
+        with open(path, "rb") as f:
+            ver, data = pickle.load(f)
+        if ver == (KIWI_VERSION, _KNP_HASH) and isinstance(data, dict):
+            _TEMPLATE_CACHE.update(data)
+    except Exception:
+        pass
+
+
+def save_disk_cache(path, extra=None):
+    if extra:
+        _TEMPLATE_CACHE.update(extra)
+    if not _TEMPLATE_CACHE:
+        return
+    try:
+        d = os.path.dirname(path)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "wb") as f:
+            pickle.dump(((KIWI_VERSION, _KNP_HASH), _TEMPLATE_CACHE), f, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def pop_new_templates():
+    if not _NEW_TEMPLATES:
+        return None
+    out = dict(_NEW_TEMPLATES)
+    _NEW_TEMPLATES.clear()
+    return out
+
+
 @lru_cache(maxsize=200000)
 def analyze(text):
     """명사구 문자열 → {'ok', 'readings': [IR], 'heads': [[...]], 'truncated'}"""
-    us = units(text)
-    if us is None:
-        return {"ok": False, "why": "morph", "readings": [], "heads": [], "truncated": False}
-    trees, trunc = parse(us)
-    if not trees:
-        return {"ok": False, "why": "grammar", "readings": [], "heads": [], "truncated": False}
-    irs = []
-    for t in trees:
-        x = flat(to_ir(t))
-        if x not in irs:
-            irs.append(x)
-    return {"ok": True, "readings": irs, "heads": [heads(x) for x in irs], "truncated": trunc}
+    body, refs, pfx = _template_of(text)
+    res = _analyze_body(body, len(refs), pfx)
+    if not refs or not res["ok"]:
+        return res
+    return {
+        "ok": True,
+        "readings": _sub_refs(res["readings"], refs),
+        "heads": _sub_refs(res["heads"], refs),
+        "truncated": res["truncated"],
+    }

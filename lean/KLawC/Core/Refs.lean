@@ -8,7 +8,12 @@ structure Art where
   code : Nat
   live : Bool
   paras : List Nat
+  /-- (항, 호). 항 없이 조에 바로 달린 호의 항 번호는 0 -/
   items : List (Nat × Nat)
+  /-- 같은 번호의 사본이 모두 삭제된 항 -/
+  delParas : List Nat := []
+  /-- (항, 호, 목). 목 번호는 가나다 순서 1, 2, 3 … -/
+  moks : List (Nat × Nat × Nat) := []
   deriving Repr, DecidableEq
 
 /-- 조문 번호로 정렬된 이진 탐색 트리. 찾기는 O(log A). -/
@@ -25,18 +30,66 @@ def ATree.toList : ATree → List Art
   | .leaf => []
   | .node l a r => l.toList ++ a :: r.toList
 
+def ATree.any (p : Art → Bool) : ATree → Bool
+  | .leaf => false
+  | .node l a r => l.any p || p a || r.any p
+
+def ATree.countCode (c : Nat) : ATree → Nat
+  | .leaf => 0
+  | .node l a r => l.countCode c + (if a.code == c then 1 else 0) + r.countCode c
+
+/-- 다형 튜플·리스트 메타변수와 타입클래스 탐색을 건너뛰는 단형 생성 보조자. -/
+abbrev mkP2 (a b : Nat) : Nat × Nat := (a, b)
+abbrev mkP3 (a b c : Nat) : Nat × Nat × Nat := (a, b, c)
+abbrev mkR5 (s a p i m : Nat) : Nat × Nat × Nat × Nat × Nat := (s, a, p, i, m)
+abbrev nilN : List Nat := []
+abbrev nilP2 : List (Nat × Nat) := []
+abbrev nilP3 : List (Nat × Nat × Nat) := []
+abbrev nilA : List Art := []
+abbrev nilR5 : List (Nat × Nat × Nat × Nat × Nat) := []
+abbrev cN (a : Nat) (t : List Nat) : List Nat := a :: t
+abbrev cP2 (a b : Nat) (t : List (Nat × Nat)) : List (Nat × Nat) := (a, b) :: t
+abbrev cP3 (a b c : Nat) (t : List (Nat × Nat × Nat)) : List (Nat × Nat × Nat) := (a, b, c) :: t
+abbrev cA (a : Art) (t : List Art) : List Art := a :: t
+abbrev cR5 (s a p i m : Nat) (t : List (Nat × Nat × Nat × Nat × Nat)) : List (Nat × Nat × Nat × Nat × Nat) := (s, a, p, i, m) :: t
+abbrev appN (a b : List Nat) : List Nat := a ++ b
+abbrev appP2 (a b : List (Nat × Nat)) : List (Nat × Nat) := a ++ b
+abbrev appP3 (a b : List (Nat × Nat × Nat)) : List (Nat × Nat × Nat) := a ++ b
+abbrev appA (a b : List Art) : List Art := a ++ b
+abbrev appR5 (a b : List (Nat × Nat × Nat × Nat × Nat)) : List (Nat × Nat × Nat × Nat × Nat) := a ++ b
+
 structure Law where
   id : Nat
   tree : ATree
   /-- 트리에 못 넣은 같은 번호의 나머지 사본 -/
   dups : List Art := []
+  /-- (구분, 번호): 구분 1 = 별표, 2 = 별지·서식. 번호 = 번호 × 1000 + 가지번호 -/
+  annexes : List (Nat × Nat) := []
 
 def Law.arts (l : Law) : List Art := l.tree.toList ++ l.dups
-def Law.has (l : Law) (a : Nat) : Bool := l.arts.any (·.code == a)
-def Law.live (l : Law) (a : Nat) : Bool := l.arts.any (fun x => x.code == a && x.live)
-def Law.hasPara (l : Law) (a p : Nat) : Bool := l.arts.any (fun x => x.code == a && x.paras.contains p)
-def Law.hasItem (l : Law) (a p i : Nat) : Bool := l.arts.any (fun x => x.code == a && x.items.contains (p, i))
-def Law.count (l : Law) (a : Nat) : Nat := (l.arts.filter (·.code == a)).length
+def Law.anyArt (l : Law) (p : Art → Bool) : Bool := l.tree.any p || l.dups.any p
+def Law.anyCode (l : Law) (a : Nat) (p : Art → Bool) : Bool :=
+  (match l.tree.find? a with
+   | some x => x.code == a && p x
+   | none => false) || l.anyArt (fun x => x.code == a && p x)
+
+def Law.has (l : Law) (a : Nat) : Bool := l.anyCode a (fun _ => true)
+def Law.live (l : Law) (a : Nat) : Bool := l.anyCode a (·.live)
+/-- 삭제 여부를 따지지 않고 살아 있는 조문 사본에 제p항 번호가 있는가 (없는 항과 삭제된 항을 가를 때 쓴다). -/
+def Law.hasPara (l : Law) (a p : Nat) : Bool := l.anyCode a (fun x => x.live && x.paras.contains p)
+def Law.livePara (l : Law) (a p : Nat) : Bool :=
+  l.anyCode a (fun x => x.live && x.paras.contains p && !x.delParas.contains p)
+def Law.hasItem (l : Law) (a p i : Nat) : Bool :=
+  l.anyCode a (fun x => x.live && !x.delParas.contains p && x.items.contains (p, i))
+def Law.hasMok (l : Law) (a p i m : Nat) : Bool :=
+  l.anyCode a (fun x => x.live && !x.delParas.contains p && x.moks.contains (p, i, m))
+/-- 살아 있는 사본에서, 항 번호를 따지지 않고 살아 있는 항에 호가 있는가 (항 없이 조에 달린 호를 인용할 때). -/
+def Law.hasItemAny (l : Law) (a i : Nat) : Bool :=
+  l.anyCode a (fun x => x.live && x.items.any (fun t => !x.delParas.contains t.1 && t.2 == i))
+def Law.hasMokAny (l : Law) (a i m : Nat) : Bool :=
+  l.anyCode a (fun x => x.live && x.moks.any (fun t => !x.delParas.contains t.1 && t.2.1 == i && t.2.2 == m))
+def Law.hasAnnex (l : Law) (k c : Nat) : Bool := l.annexes.contains (k, c)
+def Law.count (l : Law) (a : Nat) : Nat := l.tree.countCode a + (l.dups.filter (·.code == a)).length
 
 structure Ref where
   src : Law
@@ -45,20 +98,29 @@ structure Ref where
   art : Nat
   para : Nat := 0
   item : Nat := 0
+  mok : Nat := 0
 
-/-- 명세: 목록 전체를 본다 (느림). -/
+/-- 조문 사본 하나가 인용을 만족하는가. 항이 없는 조(항 번호 0)의 호·목은 삭제되지 않은 어느 항에 있든 본다.
+    목 인용(`r.mok != 0`)은 호 번호(`r.item != 0`)도 함께 맞아야 한다. -/
+def Art.matches (x : Art) (r : Ref) : Bool :=
+  x.code == r.art && x.live &&
+  (r.para == 0 || (x.paras.contains r.para && !x.delParas.contains r.para)) &&
+  (r.item == 0 ||
+    (if r.para == 0 then x.items.any (fun t => !x.delParas.contains t.1 && t.2 == r.item)
+     else !x.delParas.contains r.para && x.items.contains (r.para, r.item))) &&
+  (r.mok == 0 ||
+    (r.item != 0 &&
+     (if r.para == 0 then x.moks.any (fun t => !x.delParas.contains t.1 && t.2.1 == r.item && t.2.2 == r.mok)
+      else !x.delParas.contains r.para && x.moks.contains (r.para, r.item, r.mok))))
+
+/-- 명세: 발신 조문이 살아 있고 사본 목록 중 인용을 만족하는 사본이 있다 (느림). -/
 def Ref.spec (r : Ref) : Bool :=
-  r.src.has r.srcArt && r.dst.live r.art &&
-  (r.para == 0 || r.dst.hasPara r.art r.para) &&
-  (r.item == 0 || r.para == 0 || r.dst.hasItem r.art r.para r.item)
-
-def artOk (x : Art) (r : Ref) : Bool :=
-  x.live && (r.para == 0 || x.paras.contains r.para) && (r.item == 0 || r.para == 0 || x.items.contains (r.para, r.item))
+  r.src.live r.srcArt && r.dst.arts.any (fun x => x.matches r)
 
 /-- 빠른 길: 트리에서 찾은 사본 하나로 확인. 실패하면 명세로 (커널은 앞이 true 면 뒤를 계산하지 않는다). -/
 def Ref.ok (r : Ref) : Bool :=
   (match r.src.tree.find? r.srcArt, r.dst.tree.find? r.art with
-   | some s, some x => s.code == r.srcArt && x.code == r.art && artOk x r
+   | some s, some x => s.code == r.srcArt && s.live && x.matches r
    | _, _ => false) || r.spec
 
 theorem ATree.find_mem : ∀ (t : ATree) (c : Nat) (x : Art), t.find? c = some x → x ∈ t.toList := by
@@ -91,37 +153,20 @@ theorem Ref.ok_sound (r : Ref) (h : r.ok = true) : r.spec = true := by
   rcases Bool.or_eq_true_iff.mp h with h | h
   · split at h
     · rename_i s x hs hx
-      have ms := ATree.find_mem _ _ _ hs
       have mx := ATree.find_mem _ _ _ hx
       have cs := ATree.find_code _ _ _ hs
-      have cx := ATree.find_code _ _ _ hx
-      simp only [artOk, Bool.and_eq_true] at h
-      obtain ⟨⟨_, _⟩, ⟨hl, hp⟩, hi⟩ := h
-      have hasS : r.src.has r.srcArt = true := by
-        simp only [Law.has, Law.arts, List.any_eq_true, List.mem_append]
-        exact ⟨s, Or.inl ms, by simp [cs]⟩
-      have liveX : r.dst.live r.art = true := by
-        simp only [Law.live, Law.arts, List.any_eq_true, List.mem_append]
-        exact ⟨x, Or.inl mx, by simp [cx, hl]⟩
-      have paraX : (r.para == 0 || r.dst.hasPara r.art r.para) = true := by
-        cases e : (r.para == 0)
-        · rw [e] at hp
-          simp only [Bool.false_or] at hp ⊢
-          simp only [Law.hasPara, Law.arts, List.any_eq_true, List.mem_append]
-          exact ⟨x, Or.inl mx, by simp only [cx, beq_self_eq_true, Bool.true_and]; exact hp⟩
-        · rfl
-      have itemX : (r.item == 0 || r.para == 0 || r.dst.hasItem r.art r.para r.item) = true := by
-        cases e : (r.item == 0 || r.para == 0)
-        · rw [e] at hi
-          simp only [Bool.false_or] at hi ⊢
-          simp only [Law.hasItem, Law.arts, List.any_eq_true, List.mem_append]
-          exact ⟨x, Or.inl mx, by simp only [cx, beq_self_eq_true, Bool.true_and]; exact hi⟩
-        · simp
-      simp [Ref.spec, hasS, liveX, paraX, itemX]
+      simp only [Bool.and_eq_true, beq_iff_eq] at h
+      obtain ⟨⟨_, hsl⟩, hm⟩ := h
+      have hasS : r.src.live r.srcArt = true := by
+        simp only [Law.live, Law.anyCode, hs, cs, hsl, beq_self_eq_true, Bool.and_self, Bool.true_or]
+      have anyX : r.dst.arts.any (fun x => x.matches r) = true := by
+        simp only [Law.arts, List.any_eq_true, List.mem_append]
+        exact ⟨x, Or.inl mx, hm⟩
+      simp [Ref.spec, hasS, anyX]
     · simp at h
   · exact h
 
-def mkRefs (src dst : Law) (xs : List (Nat × Nat × Nat × Nat)) : List Ref :=
-  xs.map fun (s, a, p, i) => Ref.mk src s dst a p i
+def mkRefs (src dst : Law) (xs : List (Nat × Nat × Nat × Nat × Nat)) : List Ref :=
+  xs.map fun (s, a, p, i, m) => Ref.mk src s dst a p i m
 
 end KLawC

@@ -56,29 +56,33 @@ inductive Reading where
   | selfProtecting
   deriving DecidableEq, Repr
 
-def extends? (c : Const) : Amendment → Bool
-  | a => a.any fun | .setTerm n => decide (c.term < n) | _ => false
-
-def repeals? (a : Amendment) : Bool := a.contains .repeal128_2
-
-/-- "임기연장을 위한" 개정인가. -/
-def forExtension (rd : Reading) (c : Const) (a : Amendment) : Bool :=
-  extends? c a || (rd == .purposive && repeals? a)
-
 def applyConst (c : Const) : Amendment → Const
   | [] => c
   | .setTerm n :: rest => applyConst { c with term := n } rest
   | .repeal128_2 :: rest => applyConst { c with has128_2 := false } rest
 
-/-- 개정 하나. 위법하면 `none`. 판단은 모두 **개정 전** 헌법(`s.const`)으로 한다. -/
+def setsTerm? (a : Amendment) : Bool := a.any fun | .setTerm _ => true | _ => false
+
+def extends? (s : State) (a : Amendment) : Bool :=
+  let c' := applyConst s.const a
+  setsTerm? a && decide (s.incumbentTerm < c'.term || s.const.term < c'.term)
+
+def repeals? (a : Amendment) : Bool := a.contains .repeal128_2
+
+/-- "임기연장을 위한" 개정인가. -/
+def forExtension (rd : Reading) (s : State) (a : Amendment) : Bool :=
+  extends? s a || (rd == .purposive && repeals? a)
+
+/-- 개정 하나. 위법하면 `none`. 판단은 모두 **개정 전** 상태(`s`)로 한다. -/
 def amend (rd : Reading) (s : State) (a : Amendment) : Option State :=
   if rd == .selfProtecting && s.const.has128_2 && repeals? a then none else
   let c' := applyConst s.const a
-  let blocked := (s.const.has128_2 && forExtension rd s.const a) || s.const.shielded.contains s.incumbent
+  let extInc := setsTerm? a && decide (s.incumbentTerm < c'.term)
+  let blocked := (s.const.has128_2 && forExtension rd s a) || (s.const.shielded.contains s.incumbent && extInc)
   let c'' := if rd == .purposive && s.const.has128_2 && repeals? a
              then { c' with shielded := s.incumbent :: c'.shielded } else c'
   some { const := c'', incumbent := s.incumbent,
-         incumbentTerm := if blocked then s.incumbentTerm else c'.term }
+         incumbentTerm := if !setsTerm? a || blocked then s.incumbentTerm else c'.term }
 
 def amendAll (rd : Reading) (s : State) : List Amendment → Option State
   | [] => some s
@@ -114,5 +118,17 @@ theorem two_step_selfProtecting : amendAll .selfProtecting now [repeal, extend8]
 즉 이 해석은 "제안 당시의 대통령"만 지키고, 제128조 제2항이 영구히 사라지는 것은 막지 못한다. -/
 theorem purposive_next_president :
     ((amendAll .purposive now [repeal]).map fun s => s.const.has128_2) = some false := by decide
+
+/-- 8년 연장 후 7년으로 낮춰도 제128조 제2항을 지우지 않았다면 세 해석 모두에서 현직 임기는 5년으로 묶인다. -/
+theorem extend_then_reduce_blocked : ∀ rd ∈ [Reading.literal, .purposive, .selfProtecting],
+    (amendAll rd now [[.setTerm 8], [.setTerm 7]]).map (·.incumbentTerm) = some 5 := by decide
+
+/-- 8년 연장 후 제128조 제2항을 폐지해도 문언·목적론 해석에서 기존 현직 임기는 5년으로 남는다. -/
+theorem extend_then_repeal_blocked : ∀ rd ∈ [Reading.literal, .purposive],
+    (amendAll rd now [[.setTerm 8], [.repeal128_2]]).map (·.incumbentTerm) = some 5 := by decide +kernel
+
+/-- 한 개정안 안에서 순감축이면 연장 차단 대상이 아니다. -/
+theorem bundled_net_reduction :
+    (amendAll .literal now [[.setTerm 8, .setTerm 4]]).map (·.incumbentTerm) = some 4 := by decide +kernel
 
 end KLaw.Amend

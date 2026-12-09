@@ -3,6 +3,8 @@
 # 사용: ksem/run_all.sh [스냅샷 디렉터리 (기본 raw/2026-12-09)]
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+if [ -d "$ROOT/.venv/bin" ]; then export PATH="$ROOT/.venv/bin:$PATH"; fi
+export PATH="$HOME/.elan/bin:$PATH"
 SNAP="${1:-$ROOT/raw/2026-12-09}"
 OUT="$ROOT/build"
 mkdir -p "$OUT/fe" "$OUT/sem"

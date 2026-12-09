@@ -1,7 +1,9 @@
 .lake/
 __pycache__/
 *.olean
+*.so
 build*/
 snap/
 *.tgz
 .env
+.venv/

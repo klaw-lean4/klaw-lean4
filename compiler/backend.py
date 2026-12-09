@@ -15,13 +15,14 @@
   위계 충돌            위 둘 중 법 위계가 다른 쌍 → 하위법 위반 후보 (상위법 우선으로 '해소'되지만 그 자체가 결함 후보)
   해소됨               '…에도 불구하고'로 명시된 특별규정 관계, 같은 문장의 본문–단서(예외 구조)
 """
-import collections, concurrent.futures as cf, json, os, re, subprocess, sys, time
+import collections, concurrent.futures as cf, json, os, re, shutil, subprocess, sys, time
 
 LEVEL = {"헌법": 0, "법률": 1, "대통령령": 2, "총리령": 3, "대법원규칙": 2, "국회규칙": 2, "헌법재판소규칙": 2,
          "중앙선거관리위원회규칙": 2, "감사원규칙": 2}
 DEON = {"OBLIGE": "O", "DIRECTIVE": "O", "DUTY_NOUN": "O", "PROHIBIT": "F", "CANNOT": "F", "PERMIT": "P"}
 OPP = {("O", "F"), ("F", "O"), ("P", "F"), ("F", "P")}
 KMAX = 12
+Z3_BIN = shutil.which("z3") or "z3"  # pip z3-solver 패키지가 z3 CLI 실행파일을 동봉함
 
 # 양상 어미를 떼어 '행위 어간'만 남긴다
 STRIP = [
@@ -171,10 +172,19 @@ def run_bucket(pairs, norms):
         lines += ["(push)", f"(assert {ca})", f"(assert {cb})", "(check-sat)", f"(get-value ({vs}))", "(pop)",
                   "(push)", f"(assert {ca})", f"(assert (not {cb}))", "(check-sat)", "(pop)",
                   "(push)", f"(assert {cb})", f"(assert (not {ca}))", "(check-sat)", "(pop)"]
-    out = subprocess.run(["z3", "-in", "-T:60"], input="\n".join(lines), capture_output=True, text=True).stdout
+    try:
+        proc = subprocess.run([Z3_BIN, "-in", "-T:60"], input="\n".join(lines), capture_output=True, text=True)
+    except FileNotFoundError as e:
+        raise SystemExit(f"z3 CLI를 찾을 수 없습니다 ({Z3_BIN}) — 'pip install z3-solver'(z3 실행파일 동봉)로 설치한 뒤 다시 실행하세요.") from e
+    if proc.returncode != 0 or proc.stderr.strip():
+        raise RuntimeError(f"z3 비정상 종료 (rc={proc.returncode}) — 스트림 신뢰 불가: {proc.stderr.strip()[:300] or 'stderr 없음'}")
+    out = proc.stdout
     res, i = [], 0
     # 순서대로 소비: sat/unsat, 모델 값들(첫 질의가 sat일 때만), sat/unsat, sat/unsat
     stream = list(re.finditer(r"\b(unsat|sat|unknown)\b|\((a\d+) (true|false)\)|\(\(true true\)\)", out))
+    n_status = sum(1 for m in stream if m.group(1))
+    if n_status != 3 * len(pairs):
+        raise RuntimeError(f"z3 스트림 손상: 상태 토큰 {n_status}개, 기대 {3 * len(pairs)}개 — 쌍당 3회 check-sat 필수")
     k = 0
 
     def next_status():
@@ -243,6 +253,8 @@ def emit_lean(results, norms, keys, outdir, shard=1500):
                 thms.append(f"theorem {name}_ba : definiteOn {xs} {B} {A} = true := by decide")
         elif s1 == "unsat":
             thms.append(f"-- {na['unit']} ↔ {nb['unit']}\ntheorem {name}_consistent : consistentOn {xs} {A} {B} = true := by decide")
+        else:
+            skipped += 1  # z3 미결정(unknown) — 미검증으로 계상
     files = []
     for i in range(0, len(thms), shard):
         fn = os.path.join(outdir, f"Shard{i // shard:04d}.lean")
@@ -253,6 +265,8 @@ def emit_lean(results, norms, keys, outdir, shard=1500):
 
 
 def main(build_dir, lean_dir, workers=None):
+    if not shutil.which("z3"):
+        raise SystemExit("z3 CLI를 찾을 수 없습니다 — 'pip install z3-solver'(z3 실행파일 동봉)로 설치한 뒤 다시 실행하세요.")
     t0 = time.time()
     laws = json.load(open(os.path.join(build_dir, "laws.json"), encoding="utf-8"))
     irs = [json.loads(l) for l in open(os.path.join(build_dir, "ir.jsonl"), encoding="utf-8")]
@@ -353,7 +367,7 @@ def main(build_dir, lean_dir, workers=None):
       f"→ 대립 양상 후보 쌍 {npairs:,} (축소율 {naive / max(npairs, 1):,.0f}배)")
     w(f"- 사전 해소: " + ", ".join(f"{k} {v:,}" for k, v in resolved.items()))
     w(f"- z3: 버킷 {len(pairs_by_bucket):,}개를 {workers}개 스레드로 병렬, 쌍마다 질의 3회(push/pop) — {t2 - t1:.1f}s")
-    w(f"- Lean 재검증: 정리 {lean_n:,}개, 원자 {KMAX}개 초과로 생략 {lean_skip:,}쌍, 파일 {len(files)}개 — {t3 - t2:.1f}s")
+    w(f"- Lean 재검증: 정리 {lean_n:,}개, 미검증 {lean_skip:,}쌍({KMAX}개 원자 초과 또는 z3 미결정), 파일 {len(files)}개 — {t3 - t2:.1f}s")
     w("```\n" + lake.stdout.strip() + "\n```")
     w("\n## 판정\n")
     w("| 분류 | 쌍 |\n|---|---:|")

@@ -2,11 +2,12 @@
 # 전체 검사. 종료 코드 0 = 깨끗함. CI 와 PR 전에 돌린다.
 set -uo pipefail
 cd "$(dirname "$0")/.."
+[ -d "$PWD/.venv/bin" ] && export PATH="$PWD/.venv/bin:$PATH"
 export PATH="$HOME/.elan/bin:$PATH"
 fail=0
 
 echo "== 1. Lean 소스의 금지 토큰"
-banned='\bsorry\b|\badmit\b|native_decide|\+native|^\s*(@\[[^]]*\]\s*)?((private|protected|noncomputable)\s+)*axiom\b|implemented_by|@\[extern|\bunsafe\b|debug\.skipKernelTC|ofReduceBool|sorryAx|\bpartial\s+def\b'
+banned='\bsorry\b|\badmit\b|native_decide|\+native|^\s*(@\[[^]]*\]\s*)?((private|protected|noncomputable)\s+)*axiom\b|implemented_by|@\[extern|\bunsafe\b|debug\.skipKernelTC|ofReduceBool|sorryAx|\bpartial\s+(def|instance|theorem|abbrev)\b|\bLean\.trustCompiler\b'
 if grep -rnP "$banned" lean pilot --include='*.lean' | grep -v '^lean/KLawC/AuditCmd.lean:'; then
   echo "FAIL: 금지 토큰"; fail=1
 fi
@@ -29,9 +30,14 @@ done
 
 echo "== 4. Python 회귀 테스트"
 python3 -I tests/test_regressions.py || fail=1
+python3 -I tests/test_audit_counterexamples.py || fail=1
 python3 -I tests/test_analysis.py || fail=1
 (cd compiler && python3 tests.py) || fail=1
 python3 ksem/kfine.py || fail=1
+python3 -I ksem/kamend.py || fail=1
+python3 -I ksem/fidelity.py || fail=1
+python3 -I tests/test_benchmark.py || fail=1
+python3 -I tests/test_perf_equiv.py || fail=1
 
 echo "== 5. Lean 커널 빌드 + 공리 감사"
 mkdir -p lean/.lake
@@ -48,6 +54,28 @@ grep -q "axiom audit ok" "$out/lake.txt" || { tail -20 "$out/lake.txt"; echo "FA
 [ "$(wc -l < "$out/quantity_conflicts.jsonl")" -eq 1 ] && grep -q '"grade": "B"' "$out/quantity_conflicts.jsonl" \
   || { echo "FAIL: 견본의 임기 모순(정보공개심의위원회 2년 vs 3년)을 B로 못 찾음 (재현율)"; fail=1; }
 python3 ksem/granularity.py "$out" --jobs 1 > "$out/granularity.json" || { echo "FAIL: 세분도 측정"; fail=1; }
+python3 -I -c "
+import json, sys
+s = json.load(open('$out/summary.json'))
+sys.exit(0 if s['roundtrip_checked'] > 0 and s['roundtrip_checked'] == s['roundtrip_ok'] else 1)
+" || { echo "FAIL: Text 층 왕복(파싱한 조·항·호·목을 이으면 원문 본문과 같아야 함)"; fail=1; }
+# 두 구현(compiler/, ksem/)을 같은 견본에 돌려 교차 검증 리포트를 만든다
+mkdir -p "$out/snap/law/body"
+python3 -I -c "
+import glob, json, os, shutil
+for f in sorted(glob.glob('tests/samples/sample/*.xml')):
+    sid = os.path.splitext(os.path.basename(f))[0]
+    shutil.copy(f, '$out/snap/law/body/' + sid + '.xml')
+    open('$out/snap/law/manifest.jsonl', 'a').write(json.dumps({'serial': sid, 'name': sid}) + '\n')
+"
+python3 compiler/build.py --snapshot "$out/snap" --out "$out/fe" > /dev/null 2>&1 || { echo "FAIL: compiler/build.py"; fail=1; }
+python3 ksem/merge_report.py --fe "$out/fe" --sem "$out" --out "$out/REPORT.md" > /dev/null 2>&1 && [ -s "$out/REPORT.md" ] \
+  || { echo "FAIL: 두 구현 교차 검증 리포트"; fail=1; }
+
+python3 scripts/render_review.py --build "$out" --out "$out/REVIEW_CARDS.md" > /dev/null && [ -s "$out/REVIEW_CARDS.md" ] \
+  || { echo "FAIL: 검토 카드 생성"; fail=1; }
+python3 scripts/render_review.py --diff "$out" "$out" --out "$out/DIFF.md" > /dev/null && [ -s "$out/DIFF.md" ] \
+  || { echo "FAIL: 스냅샷 차이 보고서"; fail=1; }
 
 echo "== 7. 시범판 빌드"
 (cd pilot && lake build 2>&1 | tail -1) | grep -q "successfully" || { echo "FAIL: pilot"; fail=1; }
@@ -64,7 +92,32 @@ print(an.lean_farkas('gen_bf', an.diff_to_lin(2, edges), [1 if k in cyc else 0 f
 print('#print axioms gen_fm')
 " > "$fk/Gen.lean"
 (cd lean && lake env lean "$fk/Gen.lean" 2>&1) > "$fk/out.txt"
-if grep -q error "$fk/out.txt" || grep -q sorryAx "$fk/out.txt"; then cat "$fk/out.txt"; echo "FAIL: Farkas 인증서"; fail=1; fi
+if grep -qE "error|sorryAx|trustCompiler|ofReduceBool" "$fk/out.txt"; then cat "$fk/out.txt"; echo "FAIL: Farkas 인증서"; fail=1; fi
+
+echo "== 7c. Datalog(파이썬)와 Lean 커널이 같은 도달·고립 집합을 낸다"
+gc=$(mktemp -d)
+python3 -I - > "$gc/Gen.lean" << 'PYEOF'
+import sys
+sys.path.insert(0, 'ksem')
+import analysis as an
+edges = [(0, 1), (1, 2), (2, 0), (3, 4)]
+nodes = list(range(6))
+db = an.datalog({'edge': set(edges), 'node': {(n,) for n in nodes}}, [
+    (('reach', ('X', 'Y')), [('edge', ('X', 'Y'))]),
+    (('reach', ('X', 'Z')), [('reach', ('X', 'Y')), ('edge', ('Y', 'Z'))]),
+    (('touched', ('X',)), [('edge', ('X', 'Y'))]),
+    (('touched', ('Y',)), [('edge', ('X', 'Y'))]),
+    (('isolated', ('X',)), [('node', ('X',)), ('not', 'touched', ('X',))])])
+pairs = sorted(db['reach'])
+iso = sorted(x for (x,) in db['isolated'])
+print('import KLawC.Theories.GraphCheck\nopen KLawC.GraphCheck\n')
+print(f'def es : Edges := {[list(e) for e in edges]}'.replace('[0, 1]', '(0, 1)').replace('[1, 2]', '(1, 2)').replace('[2, 0]', '(2, 0)').replace('[3, 4]', '(3, 4)'))
+print(f'def ns : List Nat := {nodes}')
+print(f'theorem reach_same : sameSet (reachPairs es ns) {[tuple(p) for p in pairs]} = true := by decide +kernel')
+print(f'theorem isolated_same : sameSet ((isolated ns es).map (fun n => (n, n))) {[(x, x) for x in iso]} = true := by decide +kernel')
+PYEOF
+(cd lean && lake env lean "$gc/Gen.lean" 2>&1) > "$gc/out.txt"
+if [ -s "$gc/out.txt" ] || ! grep -q "reach_same" "$gc/Gen.lean"; then cat "$gc/out.txt"; echo "FAIL: Datalog 와 Lean GraphCheck 불일치"; fail=1; fi
 
 echo "== 8. REVIEW 태그에는 이슈 번호가 있어야 함"
 if grep -rnP --include='*.lean' -e '-- REVIEW(?!: #\d+)' lean pilot; then echo "FAIL: 번호 없는 REVIEW 태그"; fail=1; fi

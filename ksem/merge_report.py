@@ -9,19 +9,25 @@
 사용: python3 merge_report.py --fe build_fe --sem build_sem --out REPORT.md
 """
 import argparse, collections, json, os, re
+try:
+    import orjson as _orjson
+    _loads = _orjson.loads
+except ImportError:
+    _loads = json.loads
 
 
 def jl(p):
     if not os.path.exists(p):
         return []
     out = []
-    for line in open(p, encoding="utf-8"):
-        line = line.strip()
-        if line:
-            try:
-                out.append(json.loads(line))
-            except Exception:
-                pass
+    with open(p, "rb") as fh:
+        for line in fh:
+            line = line.strip()
+            if line:
+                try:
+                    out.append(_loads(line))
+                except Exception:
+                    pass
     return out
 
 
@@ -103,6 +109,38 @@ def main():
             f = sem_link[k]
             w(f"- 「{f.get('law_name','')}」 {f.get('quote','')[:60]} → {f.get('msg','')}")
         w("")
+
+    # 2b~2d. 나머지 세 가지 교차 검증: 법령별 조문 수, 위임 미이행 후보, 정의어 충돌 후보
+    units = jl(os.path.join(a.fe, "units.jsonl"))
+    fe_arts = collections.Counter(u["law"] for u in units if u.get("level") == "조")
+    sem_arts = summ.get("law_articles") or {}
+    both_laws = set(fe_arts) & set(sem_arts)
+    diff_laws = sorted(k for k in both_laws if fe_arts[k] != sem_arts[k])
+    w("## 2b. 법령별 조문 수 대조\n")
+    w("| 구분 | 건수 |\n|---|---:|")
+    w(f"| 두 구현이 모두 읽은 법령 | {len(both_laws):,} |")
+    w(f"| 조문 수가 같음 | {len(both_laws) - len(diff_laws):,} |")
+    w(f"| 조문 수가 다름 | {len(diff_laws):,} |\n")
+    for k in diff_laws[:10]:
+        w(f"- 법령 {k}: 맥북 {fe_arts[k]}개, ksem {sem_arts[k]}개")
+    if diff_laws:
+        w("")
+
+    fe_deleg = {(d["at"].split(":")[0], num(d["at"].split(":")[1] if ":" in d["at"] else None)) for d in diags if d["code"] == "DELEG_UNIMPLEMENTED"}
+    sem_deleg = {(f["law"], divmod(f["art"], 1000)) for f in faults if f.get("kind") == "delegationUnreceived"}
+    w("## 2c. 위임 미이행 후보 대조\n")
+    w("| 구분 | 건수 |\n|---|---:|")
+    w(f"| 두 구현 모두 지적 | {len(fe_deleg & sem_deleg):,} |")
+    w(f"| 맥북만 | {len(fe_deleg - sem_deleg):,} |")
+    w(f"| ksem만 | {len(sem_deleg - fe_deleg):,} |\n")
+
+    fe_terms = {re.sub(r"\s+", "", d.get("term", "")) for d in diags if d["code"] == "DEF_CONFLICT"}
+    sem_terms = {re.sub(r"\s+", "", d.get("term", "")) for d in dc}
+    w("## 2d. 정의어 충돌 후보 대조\n")
+    w("| 구분 | 건수 |\n|---|---:|")
+    w(f"| 두 구현 모두 지적 | {len(fe_terms & sem_terms):,} |")
+    w(f"| 맥북만 | {len(fe_terms - sem_terms):,} |")
+    w(f"| ksem만 | {len(sem_terms - fe_terms):,} |\n")
 
     # 3. 문장층
     w("## 3. 문장 안쪽 의미 (ksem 문법 파서)\n")
