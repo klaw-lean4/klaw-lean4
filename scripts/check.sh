@@ -42,18 +42,16 @@ python3 -I tests/test_perf_equiv.py || fail=1
 python3 -I ksem/ktax.py || fail=1
 python3 ksem/kcap.py || fail=1
 
-echo "== 5. Lean 커널 빌드 + 공리 감사"
+echo "== 5. Lean 커널 빌드 + 공리 감사 + 커널 재검사(leanchecker --fresh)"
+# 판정은 scripts/lake_gate.sh 한 곳에서: 종료 코드, 빌드 완료 줄, error·sorry·감사 FAILED 없음, 감사 ok
 mkdir -p lean/.lake
-(cd lean && lake build 2>&1) | tee lean/.lake/check.log | grep -E '^(error|warning)' -A6 || true
-grep -q "Build completed successfully" lean/.lake/check.log || { echo "FAIL: 빌드 실패"; fail=1; }
-grep -q "axiom audit ok" lean/.lake/check.log || { echo "FAIL: 공리 감사가 ok 를 내지 않음"; fail=1; }
-grep -q "declaration uses" lean/.lake/check.log && { echo "FAIL: sorry 사용"; fail=1; }
+bash scripts/lake_gate.sh lean lean/.lake/check.log "" --replay KLawC || { echo "FAIL: Lean 커널"; fail=1; }
 
 echo "== 6. 견본으로 끝에서 끝까지 (생성 코드도 공리 감사)"
 out=$(mktemp -d)
 python3 ksem/klawc.py all --raw tests/samples/sample --out "$out" > "$out/log.txt" 2>&1 || { cat "$out/log.txt"; fail=1; }
-(cd "$out/lean" && lake build 2>&1) > "$out/lake.txt"
-grep -q "axiom audit ok" "$out/lake.txt" || { tail -20 "$out/lake.txt"; echo "FAIL: 생성 프로젝트 감사"; fail=1; }
+# 샤드마다 감사 ok 가 따로 있어야 하고, 생성 코드도 leanchecker --fresh 로 다시 넣는다
+bash scripts/lake_gate.sh "$out/lean" "$out/lake.txt" KLawC/Shards --replay KLawC || { echo "FAIL: 생성 프로젝트"; fail=1; }
 [ "$(wc -l < "$out/quantity_conflicts.jsonl")" -eq 1 ] && grep -q '"grade": "B"' "$out/quantity_conflicts.jsonl" \
   || { echo "FAIL: 견본의 임기 모순(정보공개심의위원회 2년 vs 3년)을 B로 못 찾음 (재현율)"; fail=1; }
 python3 ksem/granularity.py "$out" --jobs 1 > "$out/granularity.json" || { echo "FAIL: 세분도 측정"; fail=1; }
@@ -83,8 +81,7 @@ python3 scripts/render_review.py --diff "$out" "$out" --out "$out/DIFF.md" > /de
 echo "== 6b. 세법 견본: 누진 구간표와 위임 한도 (정상은 정리, 심어 둔 결함은 반례로)"
 tx=$(mktemp -d)
 python3 ksem/klawc.py all --raw tests/samples/sample_tax --out "$tx" --no-sem > "$tx/log.txt" 2>&1 || { cat "$tx/log.txt"; fail=1; }
-(cd "$tx/lean" && lake build 2>&1) > "$tx/lake.txt"
-grep -q "axiom audit ok" "$tx/lake.txt" || { tail -20 "$tx/lake.txt"; echo "FAIL: 구간표 생성 프로젝트 감사"; fail=1; }
+bash scripts/lake_gate.sh "$tx/lean" "$tx/lake.txt" KLawC/Shards || { echo "FAIL: 구간표 생성 프로젝트"; fail=1; }
 python3 -I -c "
 import json, sys
 ts = [json.loads(l) for l in open(sys.argv[1], encoding='utf-8')]
@@ -108,10 +105,8 @@ echo "== 6c. 견본이 내는 Checks 접두어(F·I·P·R·S·T·V) 생성·빌�
 outc=$(mktemp -d)
 if ! python3 ksem/klawc.py all --raw tests/samples/sample_checks --out "$outc" > "$outc/log.txt" 2>&1; then
   tail -20 "$outc/log.txt"; echo "FAIL: 검사 모듈 견본 생성(klawc)"; fail=1
-elif ! (cd "$outc/lean" && lake build > "$outc/lake.txt" 2>&1); then
-  tail -20 "$outc/lake.txt"; echo "FAIL: 검사 모듈 견본의 생성 프로젝트 빌드"; fail=1
-elif ! grep -q "axiom audit ok" "$outc/lake.txt"; then
-  tail -20 "$outc/lake.txt"; echo "FAIL: 검사 모듈 견본의 생성 프로젝트 감사"; fail=1
+elif ! bash scripts/lake_gate.sh "$outc/lean" "$outc/lake.txt" KLawC/Shards; then
+  echo "FAIL: 검사 모듈 견본의 생성 프로젝트 (빌드·샤드별 감사)"; fail=1
 else
   got=$(ls "$outc/lean/KLawC/Checks/" 2>/dev/null | sed -nE 's/^([A-Z])[0-9]+\.lean$/\1/p' | sort -u | tr -d '\n')
   echo "Checks 접두어: $got"
@@ -125,8 +120,14 @@ else
 fi
 rm -rf "$outc"
 
+echo "== 6d. 게이트 변이 시험: 커널·생성 프로젝트 사본에 결함을 넣으면 lake_gate.sh 가 FAIL 을 내야 함"
+bash tests/test_check_gate.sh lean "$out/lean" || { echo "FAIL: 게이트 변이 시험"; fail=1; }
+
 echo "== 7. 시범판 빌드"
-(cd pilot && lake build 2>&1 | tail -1) | grep -q "successfully" || { echo "FAIL: pilot"; fail=1; }
+pl=$(mktemp)
+(cd pilot && lake build > "$pl" 2>&1) || { tail -20 "$pl"; echo "FAIL: pilot 빌드 종료 코드"; fail=1; }
+grep -q "Build completed successfully" "$pl" || { echo "FAIL: pilot"; fail=1; }
+grep -nE "^error|declaration uses 'sorry'" "$pl" && { echo "FAIL: pilot 오류·sorry"; fail=1; }
 
 echo "== 7b. 파이썬이 만든 Farkas 인증서를 Lean 커널이 다시 확인"
 fk=$(mktemp -d)
