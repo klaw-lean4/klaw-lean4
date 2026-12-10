@@ -15,6 +15,25 @@ record_failure() {
 source "$root/scripts/check_runner.sh"
 wait_checks
 
+fallback_root="$tmp_root/fallback"
+mkdir -p "$fallback_root"
+(
+  unset tmp_root check_jobs
+  export TMPDIR="$fallback_root"
+  source "$root/scripts/check_runner.sh"
+  queue_check "runner defaults" bash -c 'printf "defaults ran\n"'
+  wait_checks
+) > "$tmp_root/defaults.log" 2>&1 || {
+  cat "$tmp_root/defaults.log"
+  echo "runner defaults failed with unset globals"
+  exit 1
+}
+grep -q "PASS: runner defaults" "$tmp_root/defaults.log" || {
+  cat "$tmp_root/defaults.log"
+  echo "runner did not use defaults for unset globals"
+  exit 1
+}
+
 fake_grep() {
   case "$1" in
     error) return 2 ;;

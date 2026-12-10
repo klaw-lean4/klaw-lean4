@@ -5,6 +5,10 @@ Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
 ## 2026-12-10
 
+- [trust-and-limits] `check.sh` 생성 프로젝트 replay와 CI 원본 전체 `kernel-replay`의 검사 범위를 구분합니다. (#96)
+- [trust-and-limits] Clarified the distinct replay scope of the generated project in `check.sh` and CI's full original-kernel `kernel-replay`. (#96)
+- [quickstart-and-ops] 실패 시 `CHECK_KEEP_TMP=1`로 검사 로그와 임시 산출물을 보존하는 방법을 설명합니다. (#96)
+- [quickstart-and-ops] Documented retaining check logs and temporary artifacts after failures with `CHECK_KEEP_TMP=1`. (#96)
 - [quickstart-and-ops] `check.sh`의 단계별 시간·실패 집계, Python 시험 병렬도 설정과 `CHECK OK`의 범위를 설명합니다. (#96)
 - [quickstart-and-ops] Documented `check.sh` phase timings, aggregated failures, Python test parallelism, and the scope of `CHECK OK`. (#96)
 - [전체 / all] PR #103 2차 리뷰 반영: `guide-pdf` CI는 `--strict` 대신 기본 검사(형식·짝·색인 오류만 실패, 신선도는 경고)와 `--check-pdf`(PDF 해시만 엄격 검사)를 쓰도록 바꾸고, `scripts/guide_check.py`가 `merge-base --is-ancestor`로 `basis_commit`의 조상 여부를 확인하게 했으며, squash 머지 안전성을 위해 `basis_commit`을 `develop` 커밋 `a43b421102dd`로 고정했습니다. (#98)

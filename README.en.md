@@ -248,7 +248,7 @@ python3 compiler/build.py --snapshot /tmp/snap --out /tmp/fe --jobs 4
 python3 ksem/merge_report.py --fe /tmp/fe --sem /tmp/kx --out /tmp/kx/REPORT.md
 ```
 
-The full check runs independent tests two at a time by default (`CHECK_JOBS=1`–`4`). It reports each Python suite's exit status and duration, phase timings, and an aggregate failure list before exiting nonzero. `CHECK OK` means the checks explicitly listed in the script passed; it cannot guarantee that every possible defect is absent.
+The full check runs independent tests two at a time by default (`CHECK_JOBS=1`–`4`). It reports each Python suite's exit status and duration, phase timings, and an aggregate failure list before exiting nonzero. To keep temporary logs and artifacts after a failed run, use `CHECK_KEEP_TMP=1 bash scripts/check.sh`. `CHECK OK` means the checks explicitly listed in the script passed; it cannot guarantee that every possible defect is absent.
 
 Pass real statute data via `--raw <law body directory>`. For local ordinances, provide parent statutes as context with `--context <law body directory>`. Sentence-layer results are cached by the hashes of `ksem.py` and `_ksem_fast.c`, so editing only the checking stage reuses the cache.
 

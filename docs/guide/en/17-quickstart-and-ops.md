@@ -49,7 +49,7 @@ cd lean && lake build
 cd pilot && lake build
 ```
 
-Each Python suite reports its exit status and duration; check phases are timed, and failures are summarized before the script exits nonzero. A final `CHECK OK` means the checks explicitly listed in the script passed, not that every possible defect has been ruled out.
+Each Python suite reports its exit status and duration; check phases are timed, and failures are summarized before the script exits nonzero. Use `CHECK_KEEP_TMP=1 bash scripts/check.sh` to retain temporary logs and artifacts after a failed run. A final `CHECK OK` means the checks explicitly listed in the script passed, not that every possible defect has been ruled out.
 
 ## 3. Measurements, Cross-Verification, and Review Cards
 

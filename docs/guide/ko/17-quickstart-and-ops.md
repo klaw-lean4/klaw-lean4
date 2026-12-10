@@ -48,7 +48,7 @@ bash scripts/check.sh
 CHECK_JOBS=1 bash scripts/check.sh
 ```
 
-각 Python 시험의 종료 상태와 실행 시간, 검사 단계별 시간이 출력되고, 실패는 마지막에 이름과 함께 모아 보고합니다. 마지막 줄이 `CHECK OK`이면 스크립트에 명시된 Python 시험, Lean 빌드와 공리 감사, 견본별 검사, 시범판 빌드, Farkas·Datalog 대조가 통과한 것입니다. 이는 가능한 모든 결함이 없음을 보증하는 뜻은 아닙니다.
+각 Python 시험의 종료 상태와 실행 시간, 검사 단계별 시간이 출력되고, 실패는 마지막에 이름과 함께 모아 보고합니다. 실패한 실행의 임시 로그와 산출물을 보존하려면 `CHECK_KEEP_TMP=1 bash scripts/check.sh`를 씁니다. 마지막 줄이 `CHECK OK`이면 스크립트에 명시된 Python 시험, Lean 빌드와 공리 감사, 견본별 검사, 시범판 빌드, Farkas·Datalog 대조가 통과한 것입니다. 이는 가능한 모든 결함이 없음을 보증하는 뜻은 아닙니다.
 
 ## 3. 견본으로 끝에서 끝까지 실행하기
 

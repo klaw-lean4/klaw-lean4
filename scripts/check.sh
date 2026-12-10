@@ -8,7 +8,15 @@ fail=0
 failures=()
 script_started=$SECONDS
 tmp_root=$(mktemp -d)
-trap 'rm -rf "$tmp_root"' EXIT
+cleanup_check_tmp() {
+  local exit_status=$?
+  if [ "$exit_status" -ne 0 ] && [ "${CHECK_KEEP_TMP:-0}" = "1" ]; then
+    echo "INFO: 실패 임시 파일 유지: $tmp_root"
+  else
+    rm -rf "$tmp_root"
+  fi
+}
+trap cleanup_check_tmp EXIT
 
 check_jobs=${CHECK_JOBS:-2}
 case "$check_jobs" in
@@ -106,7 +114,7 @@ wait_checks
 phase_end
 
 phase_start "5. Lean 커널 빌드 + 공리 감사"
-# 생성 프로젝트의 fresh replay가 복사된 Core/Theories와 생성 코드를 함께 재검사하므로 여기서는 중복 실행하지 않는다.
+# 생성 프로젝트의 replay가 복사된 Core/Theories와 생성 코드를 재검사한다. 원본 전용 Audit.lean·Examples/Yaksa.lean은 CI kernel-replay가 검사한다.
 mkdir -p lean/.lake
 bash scripts/lake_gate.sh lean lean/.lake/check.log "" || record_failure "Lean 커널"
 phase_end
@@ -121,8 +129,13 @@ if [ -d "$out/lean" ]; then
 else
   record_failure "기본 견본 Lean 프로젝트가 생성되지 않음"
 fi
-[ "$(wc -l < "$out/quantity_conflicts.jsonl")" -eq 1 ] && grep -q '"grade": "B"' "$out/quantity_conflicts.jsonl" \
-  || record_failure "견본의 임기 모순(정보공개심의위원회 2년 vs 3년)을 B로 못 찾음 (재현율)"
+if [ -f "$out/quantity_conflicts.jsonl" ] \
+  && [ "$(wc -l < "$out/quantity_conflicts.jsonl")" -eq 1 ] \
+  && grep -q '"grade": "B"' "$out/quantity_conflicts.jsonl"; then
+  :
+else
+  record_failure "견본의 임기 모순(정보공개심의위원회 2년 vs 3년)을 B로 못 찾음 (재현율)"
+fi
 python3 ksem/granularity.py "$out" --jobs 1 > "$out/granularity.json" || record_failure "세분도 측정"
 python3 -I -c "
 import json, sys
@@ -281,14 +294,34 @@ phase_end
 
 phase_start "9. Lean 경고 기록 (실패로 치지 않음, #26)"
 # 커널·생성 프로젝트 빌드의 warning 줄을 모아 남긴다. 개발 서버는 이 파일로 경고를 이슈에 올릴 수 있다.
-if grep -hE '^warning:' lean/.lake/check.log "$out/lake.txt" 2>/dev/null | sort -u > lean/.lake/warnings.txt; then
-  :
+warnings_raw="$tmp_root/warnings.raw"
+warnings_file=lean/.lake/warnings.txt
+if : > "$warnings_raw" && : > "$warnings_file"; then
+  for warning_log in lean/.lake/check.log "$out/lake.txt"; do
+    [ -f "$warning_log" ] || continue
+    if grep -hE '^warning:' "$warning_log" >> "$warnings_raw"; then
+      :
+    else
+      rc=$?
+      [ "$rc" -eq 1 ] || record_failure "Lean 경고 로그 검색 명령 오류 (exit $rc)"
+    fi
+  done
+  if sort -u "$warnings_raw" > "$warnings_file"; then
+    :
+  else
+    rc=$?
+    record_failure "Lean 경고 로그 정렬 명령 오류 (exit $rc)"
+  fi
 else
   rc=$?
-  [ "$rc" -eq 1 ] || record_failure "Lean 경고 로그 수집 명령 오류 (exit $rc)"
+  record_failure "Lean 경고 로그 파일 초기화 오류 (exit $rc)"
 fi
-echo "lean warnings: $(wc -l < lean/.lake/warnings.txt) (lean/.lake/warnings.txt)"
-sed -n 1,20p lean/.lake/warnings.txt
+if [ -f "$warnings_file" ]; then
+  echo "lean warnings: $(wc -l < "$warnings_file") ($warnings_file)"
+  sed -n 1,20p "$warnings_file"
+else
+  echo "lean warnings: unavailable"
+fi
 phase_end
 
 echo "== 단계별 실행 시간"

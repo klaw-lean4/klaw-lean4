@@ -785,8 +785,8 @@
     "en": "Trust Boundaries and Limitations"
    },
    "summary": {
-    "ko": "klaw에서 무엇을 믿고(신뢰 기반) 무엇을 의심해야 하는지, 왜 '확정 모순 0건'이 곧 '법에 모순이 없음'을 뜻하지 않는지, 읽기 절단과 세분도, 판례 영역, 현재 연결되지 않은 기능을 솔직하게 설명합니다.",
-    "en": "The Trusted Computing Base (TCB), why '0 Grade B contradictions' reflects granularity rather than perfection, readings_truncated (K=12), fidelity/roundtrip rates, open-textured areas, and check.sh stages."
+    "ko": "klaw에서 무엇을 믿고(신뢰 기반) 무엇을 의심해야 하는지, 왜 '확정 모순 0건'이 곧 '법에 모순이 없음'을 뜻하지 않는지, 읽기 절단과 세분도, 판례 영역, 현재 연결되지 않은 기능, check.sh와 CI의 커널 재검사 범위를 설명합니다.",
+    "en": "The Trusted Computing Base (TCB), why '0 Grade B contradictions' reflects granularity rather than perfection, readings_truncated (K=12), fidelity/roundtrip rates, open-textured areas, and the respective kernel replay scopes of check.sh and CI."
    },
    "files": {
     "ko": "docs/guide/ko/15-trust-and-limits.md",
@@ -797,8 +797,8 @@
     "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "a43b421102dd",
-    "en": "a43b421102dd"
+    "ko": "2d5c41d4b3e9",
+    "en": "2d5c41d4b3e9"
    },
    "sources": [
     "docs/RIGOR.md",

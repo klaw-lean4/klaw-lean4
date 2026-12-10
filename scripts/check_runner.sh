@@ -46,10 +46,12 @@ wait_checks() {
 }
 
 queue_check() {
-  local name=$1 log status
+  local name=$1 log status base_dir jobs
   shift
-  log="$tmp_root/check-$check_counter.log"
-  status="$tmp_root/check-$check_counter.status"
+  base_dir=${tmp_root:-${TMPDIR:-/tmp}}
+  jobs=${check_jobs:-2}
+  log="$base_dir/check-$$-$check_counter.log"
+  status="$base_dir/check-$$-$check_counter.status"
   check_counter=$((check_counter + 1))
   (
     local started=$SECONDS rc
@@ -62,5 +64,5 @@ queue_check() {
   pending_logs+=("$log")
   pending_statuses+=("$status")
   pending_count=$((pending_count + 1))
-  if [ "$pending_count" -ge "$check_jobs" ]; then wait_checks; fi
+  if [ "$pending_count" -ge "$jobs" ]; then wait_checks; fi
 }
