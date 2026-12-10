@@ -578,4 +578,8 @@ assert ksemcheck.level_of("헌법", "대한민국헌법") == 0
 assert ksemcheck.level_of("대법원규칙", "법원조직법 시행규칙") == 3
 assert ksemcheck.level_of("중앙선거관리위원회규칙", "x") == 3
 assert ksemcheck.level_of("국무총리훈령", "x") == 4
+# #105: N-버전 두 구현의 위계 표는 맥 컴파일러가 아는 종류에서 같다. 고치기 전에는 헌법기관 규칙이 맥 컴파일러에서 2였다.
+import backend as _be
+for _k in list(_be.LEVEL) + ["산업통상부령", "국토교통부령"]:
+    assert _be.level_of(_k) == ksemcheck.level_of(_k, "x"), (_k, _be.level_of(_k), ksemcheck.level_of(_k, "x"))
 print("ok7")
