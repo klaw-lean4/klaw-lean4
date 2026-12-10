@@ -13,10 +13,36 @@ record_failure() {
 }
 
 source "$root/scripts/check_runner.sh"
+wait_checks
+
+fake_grep() {
+  case "$1" in
+    error) return 2 ;;
+    no-match) return 1 ;;
+  esac
+}
+fake_grep error | fake_grep no-match | fake_grep no-match
+pipeline_status=("${PIPESTATUS[@]}")
+record_pipeline_errors "injected grep pipeline" "${pipeline_status[@]}" \
+  || { echo "pipeline command error was hidden"; exit 1; }
+[ "${failures[0]}" = "injected grep pipeline (exit 2)" ] || {
+  echo "unexpected pipeline failure: ${failures[0]}"
+  exit 1
+}
+fail=0
+failures=()
+fake_grep no-match | fake_grep no-match | fake_grep no-match
+pipeline_status=("${PIPESTATUS[@]}")
+if record_pipeline_errors "no-match grep pipeline" "${pipeline_status[@]}"; then
+  echo "no-match status was treated as a command error"
+  exit 1
+fi
+
 {
   queue_check "runner success before failure" bash -c 'printf "first ran\n"'
   queue_check "runner injected failure" bash -c 'printf "injected output\n"; exit 7'
   queue_check "runner success after failure" bash -c 'printf "last ran\n"'
+  wait_checks
   wait_checks
 } > "$tmp_root/output.log" 2>&1
 

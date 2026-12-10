@@ -39,22 +39,25 @@ source scripts/check_runner.sh
 
 phase_start "1. Lean 소스의 금지 토큰"
 banned='\bsorry\b|\badmit\b|native_decide|\+native|^\s*(@\[[^]]*\]\s*)?((private|protected|noncomputable)\s+)*axiom\b|implemented_by|@\[extern|\bunsafe\b|debug\.skipKernelTC|ofReduceBool|sorryAx|\bpartial\s+(def|instance|theorem|abbrev)\b|\bLean\.trustCompiler\b'
-if grep -rnP "$banned" lean pilot --include='*.lean' | grep -v '^lean/KLawC/AuditCmd.lean:'; then
+if grep -rnP --include='*.lean' --exclude='AuditCmd.lean' "$banned" lean pilot; then
   record_failure "Lean 금지 토큰"
 else
   rc=$?
   [ "$rc" -eq 1 ] || record_failure "Lean 금지 토큰 검사 명령 오류 (exit $rc)"
 fi
-if grep -rnP "native_decide|sorry|axiom |opaque |unsafe " ksem/*.py | grep -vP '^\S+:\d+:\s*#|"""|금지|막는다|sorryAx|# ' | grep -P "lines\.append|L\.append|f\"" ; then
+
+grep -rnP "native_decide|sorry|axiom |opaque |unsafe " ksem/*.py \
+  | grep -vP '^\S+:\d+:\s*#|"""|금지|막는다|sorryAx|# ' \
+  | grep -P "lines\.append|L\.append|f\""
+generator_scan_status=("${PIPESTATUS[@]}")
+record_pipeline_errors "생성기 금지 토큰 검사 명령 오류" "${generator_scan_status[@]}" || :
+if [ "${generator_scan_status[2]}" -eq 0 ]; then
   record_failure "생성기가 금지 토큰을 낼 수 있음"
-else
-  rc=$?
-  [ "$rc" -eq 1 ] || record_failure "생성기 금지 토큰 검사 명령 오류 (exit $rc)"
 fi
 phase_end
 
 phase_start "2. opaque 는 Core/OpenTexture.lean 에서만"
-if grep -rnP '^\s*((private|protected|noncomputable)\s+)*opaque\b' lean --include='*.lean' | grep -v '^lean/KLawC/Core/OpenTexture.lean:'; then
+if grep -rnP --include='*.lean' --exclude='OpenTexture.lean' '^\s*((private|protected|noncomputable)\s+)*opaque\b' lean; then
   record_failure "OpenTexture 밖의 opaque"
 else
   rc=$?

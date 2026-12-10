@@ -3,10 +3,23 @@ pending_pids=()
 pending_logs=()
 pending_statuses=()
 check_counter=0
+pending_count=0
+
+record_pipeline_errors() {
+  local label=$1 status
+  shift
+  for status in "$@"; do
+    if [ "$status" -ge 2 ]; then
+      record_failure "$label (exit $status)"
+      return 0
+    fi
+  done
+  return 1
+}
 
 wait_checks() {
   local i rc elapsed
-  if [ "${#pending_pids[@]}" -gt 0 ]; then
+  if [ "$pending_count" -gt 0 ]; then
     for i in "${!pending_pids[@]}"; do
       wait "${pending_pids[$i]}" || :
       if [ -r "${pending_statuses[$i]}" ] && read -r rc elapsed < "${pending_statuses[$i]}" \
@@ -29,6 +42,7 @@ wait_checks() {
   pending_pids=()
   pending_logs=()
   pending_statuses=()
+  pending_count=0
 }
 
 queue_check() {
@@ -47,5 +61,6 @@ queue_check() {
   pending_pids+=("$!")
   pending_logs+=("$log")
   pending_statuses+=("$status")
-  if [ "${#pending_pids[@]}" -ge "$check_jobs" ]; then wait_checks; fi
+  pending_count=$((pending_count + 1))
+  if [ "$pending_count" -ge "$check_jobs" ]; then wait_checks; fi
 }
