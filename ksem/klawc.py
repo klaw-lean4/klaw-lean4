@@ -363,7 +363,9 @@ _ADM_SUF_RX = re.compile(r"(?:지침|기준|고시|요령|지시|세칙|훈령|�
 def bare_law_before(byname, text, pos, alias=None, dup=()):
     """「」 없이 쓴 법령명: '민사소송법 제122조'. 앞쪽 단어들의 가장 긴 접미사가 알려진 법령명이면 그 법.
     dup: 말뭉치에서 둘 이상의 문서가 쓰는 이름. 행정규칙 이름 분기는 이 이름을 고르지 않는다(어느 문서인지 모름, #59 리뷰)."""
-    spans = [(mm.start(), mm.end(), mm.group(0).strip("ㆍ·")) for mm in _KOR_WORD_RX.finditer(text, max(0, pos - 60), pos)]
+    # 가운뎃점만 있는 낱말은 빈 낱말이 되므로 뺀다. 남기면 '…지침 ㆍ 제12조'가 이웃으로 판정된다 (#89 리뷰)
+    spans = [(mm.start(), mm.end(), w) for mm in _KOR_WORD_RX.finditer(text, max(0, pos - 60), pos)
+             if (w := mm.group(0).strip("ㆍ·"))]
     if spans and spans[-1][2] == "중":
         spans = spans[:-1]
     words = [w for _, _, w in spans]
