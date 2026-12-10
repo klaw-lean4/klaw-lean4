@@ -163,10 +163,19 @@ assert ksemcheck.with_deleg(_pa)["conds"] == [("위임:대통령령", False)]
 # 위임받는 법령 종류가 상대 위계와 맞을 때만: 대통령령 위임은 시행규칙(위계 3) 금지와 해소하지 않는다 (#45 리뷰)
 assert ksemcheck.resolved(_pa, {**_pb, "level": 3}) is None
 # 금지 쪽 조가 위임한 조를 근거로 인용할 때만: 인용이 없거나 다른 조를 인용하면 남긴다 (#45 리뷰)
-assert ksemcheck.resolved(_pa, {**_pb, "art_refs": []}) is None
-assert ksemcheck.resolved(_pa, {**_pb, "art_refs": ["법 제75조"]}) is None
-assert ksemcheck.resolved(_pa, {**_pb, "art_refs": ["「방송법」 제74조제1항"]}) == ksemcheck.DELEG_WHY
-assert ksemcheck.resolved(_pa, {**_pb, "art_refs": ["「다른법」 제74조"]}) is None
+assert ksemcheck.resolved(_pa, {**_pb, "para_refs": [], "art_refs": []}) is None
+assert ksemcheck.resolved(_pa, {**_pb, "para_refs": [], "art_refs": ["법 제75조"]}) is None
+assert ksemcheck.resolved(_pa, {**_pb, "para_refs": [], "art_refs": ["「방송법」 제74조제1항"]}) == ksemcheck.DELEG_WHY
+assert ksemcheck.resolved(_pa, {**_pb, "para_refs": [], "art_refs": ["「다른법」 제74조"]}) is None
+# 항 단위 근거 (#45 리뷰 2): 같은 조의 다른 항만 제74조를 인용하고, 그 조가 다른 모법 조도 인용하면 해소하지 않는다
+_pm = {**_pb, "para_refs": [], "art_refs": ["법 제74조제1항", "법 제80조"]}
+assert ksemcheck.resolved(_pa, _pm) is None
+# 항 자신이 제74조를 인용하면 해소, 항이 다른 조(제80조)를 인용하면 조 안에 제74조 인용이 있어도 남긴다
+assert ksemcheck.resolved(_pa, {**_pm, "para_refs": ["법 제74조"]}) == ksemcheck.DELEG_WHY
+assert ksemcheck.resolved(_pa, {**_pm, "para_refs": ["법 제80조"]}) is None
+# 항에 인용이 없어도 조 전체가 제74조 하나만 인용하면 조 단위로 받는다 (①이 근거를 밝히고 ②가 이어받는 꼴)
+assert ksemcheck.resolved(_pa, {**_pb, "para_refs": [], "art_refs": ["법 제74조제1항"]}) == ksemcheck.DELEG_WHY
+assert _pb["para_refs"] == ["법 제74조제1항"], _pb["para_refs"]
 assert ksemcheck.deleg_atoms(["산업통상자원부령으로 정하는 기준에 따라"]) == ["위임:부령"]
 assert ksemcheck.deleg_atoms(["각 부령으로 정하는 범위"]) == ["위임:부령"]
 assert ksemcheck.deleg_atoms(["대통령령으로 정하는 절차에 따라"]) == []

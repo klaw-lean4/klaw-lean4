@@ -378,6 +378,7 @@ def law_records(law, res, ctx):
     exempt = defaultdict(list)
     art_basis = defaultdict(bool)
     art_refs = defaultdict(list)  # 조 안 어느 문장이든 상위·다른 법령을 인용한 문구: 위임 근거 확인용 (#45 리뷰)
+    para_refs = defaultdict(list)  # 같은 것을 항 단위로: 항 자신의 인용을 먼저 본다 (#45 리뷰 2)
     for r in res:
         if r.get("ok") and r.get("role") == "proviso" and r.get("ir") and r["ir"][0].get("mod") == "EXEMPT":
             ir0 = r["ir"][0]
@@ -389,6 +390,7 @@ def law_records(law, res, ctx):
             if re.match(r"^(?:「|법\s*제|영\s*제|같은\s?법)", t.strip()):
                 art_basis[r["art"]] = True
                 art_refs[r["art"]].append(t.strip())
+                para_refs[(r["art"], r["para"])].append(t.strip())
     # 조마다 그 조가 다루는 합의제 기관 이름 (맨 처음 나오는 '…위원회/심의회/협의회'). '위원의 임기'처럼 기관을
     # 말하지 않는 주어를 그 기관으로 한정한다 — 서로 다른 위원회의 '위원의 임기'를 같은 대상으로 보지 않기 위해.
     art_body = {}
@@ -502,7 +504,8 @@ def law_records(law, res, ctx):
                 n = {**base, "subj": sv, "mod": mod, "conds": list(conds), "deleg": list(deleg),
                      "overrides": over_all,
                      "excs": ex_all,
-                     "refs": refs_r, "art_refs": sorted(set(art_refs.get(r["art"], [])))}
+                     "refs": refs_r, "art_refs": sorted(set(art_refs.get(r["art"], []))),
+                     "para_refs": sorted(set(para_refs.get((r["art"], r["para"]), [])))}
                 norms.append(n)
             if ri == 0 and lv >= 2 and mod in ("OBL", "PROH", "NOPOWER") and not art_basis[r["art"]] \
                     and not PUBLIC_SUBJ.search(subj) \
@@ -954,10 +957,11 @@ def deleg_atoms(args, refs=()):
             out.append("위임:" + k)
     return sorted(set(out))
 
-def deleg_cites(refs_texts, art_code, law_name):
-    """하위 법령 조의 인용 문구가 상위 법령의 그 조를 가리키는가: '법 제N조'(시행령·시행규칙에서 '법'은 모법) 또는 '「모법」 제N조'.
+def cited_parent_arts(refs_texts, law_name):
+    """하위 법령 인용 문구가 가리키는 상위 법령 조 코드들: '법 제N조'(시행령·시행규칙에서 '법'은 모법) 또는 '「모법」 제N조'.
     ref_points_to 는 '법 제' 를 다른 법령 표지(OTHER_LAW)로 보고 이름 없이 받지 않으므로 따로 둔다."""
     name = re.sub(r"\s+", "", law_name or "")
+    out = set()
     for t in refs_texts:
         t = t.strip()
         lm = re.match(r"^「([^」]+)」", t)
@@ -967,9 +971,21 @@ def deleg_cites(refs_texts, art_code, law_name):
         elif not re.match(r"^(?:같은\s*)?법\s*제", t):
             continue
         for m in REF_ART.finditer(t):
-            if int(m.group(1)) * 1000 + (int(m.group(2)) if m.group(2) else 0) == art_code:
-                return True
-    return False
+            out.add(int(m.group(1)) * 1000 + (int(m.group(2)) if m.group(2) else 0))
+    return out
+
+def deleg_cites(refs_texts, art_code, law_name):
+    """하위 법령 조의 인용 문구가 상위 법령의 그 조를 가리키는가."""
+    return art_code in cited_parent_arts(refs_texts, law_name)
+
+def deleg_basis(y, art_code, law_name):
+    """금지 쪽 규범 y 가 상위 법령 조 art_code 를 위임 근거로 삼는가 (#45 리뷰 2).
+    y 의 항이 모법 조를 인용하면 그 인용만 본다. 항에 인용이 없으면, 그 조 전체가 모법의 한 조만 인용할 때만
+    조 단위 인용을 근거로 받는다. 조의 다른 항이 우연히 그 조를 인용했다고 무관한 항의 금지를 해소하지 않기 위해서다."""
+    pr = cited_parent_arts(y.get("para_refs", []), law_name)
+    if pr:
+        return art_code in pr
+    return cited_parent_arts(y.get("art_refs", []), law_name) == {art_code}
 
 def deleg_atom(n):
     d = n.get("deleg") or []
@@ -1001,7 +1017,7 @@ def resolved(a, b):
         d = deleg_atom(x)
         if d is not None and x["mod"] in POS and y["mod"] not in POS and x["fam"] == y["fam"] and x["level"] < y["level"] \
                 and DELEG_LEVEL.get(d.split(":", 1)[1]) == y["level"] \
-                and deleg_cites(y.get("art_refs", []), x["art"], x["law_name"]):
+                and deleg_basis(y, x["art"], x["law_name"]):
             # 위임받는 법령 종류와 상대 법령의 위계가 같고, 상대 조가 이 조를 근거로 인용할 때만 (#45 리뷰: 다른 근거 조의 금지는 남긴다)
             return DELEG_WHY
     # 묵시적 특별규정: 같은 위계에서 한쪽 요건이 다른 쪽 요건을 모두 포함하고 더 있으면, 더 구체적인 쪽이 예외로 우선한다
