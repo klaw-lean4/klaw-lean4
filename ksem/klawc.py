@@ -461,9 +461,13 @@ def _resolve_one_law(l):
     own_items = {(a["code"], p["no"]): bool(p["items"]) for a in l["articles"] for p in a["paras"]}
     last_explicit = None
     last_code = None
+    # '같은 영'·'같은 규칙'의 대상: 이 조에서 마지막으로 인용한 '…령'·'…규칙' 문서 (#119 리뷰)
+    # '같은 법 시행령 제7조 및 같은 영 제5조'에서 last_explicit 은 갑법이지만 '같은 영'은 갑법 시행령이다
+    last_sub = {}
     for code, pno, ino, text0 in law_units:
         if code != last_code:
             last_explicit, last_code = None, code
+            last_sub = {}
         if not text0 or text0.isspace():
             continue
         text = mask_quotes(text0)
@@ -471,10 +475,12 @@ def _resolve_one_law(l):
             text = " " * len(text)
         spans = []
         prev_end, prev_target, prev_ref = None, None, None
+        qparen_end = None  # 「X」( 괄호 경로로 정한 첫 조의 괄호 닫는 자리 (#74)
         named = [(mm.start(), norm(mm.group(1))) for mm in LAWNAME_RX.finditer(text)] if "「" in text else []
         for m in CITE.finditer(text):
             defaulted = False
             chained_range = False
+            paren_amb = False
             lawname, rel = m.group("law"), m.group("rel")
             m_start, m_end = m.start(), m.end()
             if named:
@@ -486,6 +492,8 @@ def _resolve_one_law(l):
                 continue
             bare = None if (lawname or rel) else bare_law_before(byname_id, text, m_start, alias, dup_names)
             rel_paren = None
+            in_qparen = qparen_end is not None and m_start < qparen_end
+            qparen_end = None
             if not (lawname or rel):
                 # '「X」(제10조, 제12조를 제외한다)': 「X」 바로 뒤 괄호의 첫 조문은 X 의 조다. X 가 말뭉치 이름일 때만 (#61).
                 # 서식 이름처럼 말뭉치에 없는 X('「…회의록(붙임16)」(제12조제7항에 따라 …')는 예전처럼 둔다
@@ -498,6 +506,8 @@ def _resolve_one_law(l):
                 pm = _QUOTED_PAREN_RX.search(text, max(0, m_start - _QUOTED_PAREN_WIN), m_start)
                 if pm and norm(pm.group(1)) in byname_id:
                     bare = norm(pm.group(1))
+                    qparen_end = text.find(")", m_end)
+                    qparen_end = None if qparen_end < 0 else qparen_end
                 elif bare is None:
                     # '이 법(제8조는 제외한다)', '같은 법 시행규칙(제7조제3항 …)': 관계어 마커 바로 뒤 괄호의 첫 조문은
                     # 마커의 대상 것이다 (#65). 대상 판정은 rel 갈래와 같다: 이법/이영/이규칙/이조례 → 자기 문서,
@@ -513,6 +523,8 @@ def _resolve_one_law(l):
                             rel_paren = own
                         elif last_explicit is not None and r65.startswith("같은법시행"):
                             rel_paren = last_explicit + r65[len("같은법"):]
+                        elif r65 in ("같은영", "같은규칙") and last_sub.get(r65[2:]):
+                            rel_paren = last_sub[r65[2:]]
                         elif last_explicit is not None and r65.startswith("같은"):
                             rel_paren = last_explicit
             if lawname:
@@ -538,6 +550,8 @@ def _resolve_one_law(l):
                         spans.append((m_start, m_end, None, 0, 0)); prev_end = None
                         continue
                     target = last_explicit + r[len("같은법"):]
+                elif r in ("같은영", "같은규칙") and last_sub.get(r[2:]):
+                    target = last_sub[r[2:]]
                 elif r.startswith("같은"):
                     if last_explicit is None:
                         spans.append((m_start, m_end, None, 0, 0)); prev_end = None
@@ -557,6 +571,13 @@ def _resolve_one_law(l):
                 continue
             elif prev_end is not None and LIST_GAP.match(REL_TOK.sub("", text[prev_end: m_start])):
                 target = prev_target
+                # 「X」( 괄호 안에서 관계어 없이 이어진 둘째 조부터는 X 의 조인지 지금 문서의 조인지 원문으로 가를 수 없다 (#74).
+                # 고르지 않는다: 대상은 지금처럼 X 로 두고, 지금 문서를 다른 읽기(alts)로 남긴다. 인용 검사는 X 에 그 조가
+                # 없을 때만 alts 를 보므로, 두 읽기 모두에서 없는 조일 때만 danglingArticle 이 된다(status_note ok_ambig).
+                if in_qparen and target is not None and target != own:
+                    qparen_end = text.find(")", m_end)
+                    qparen_end = None if qparen_end < 0 else qparen_end
+                    paren_amb = True
                 gap_clean = REL_TOK.sub("", text[prev_end: m_start])
                 chained_range = bool(_RANGE_GAP_RX.search(gap_clean))
                 if target is None:
@@ -574,6 +595,8 @@ def _resolve_one_law(l):
                 continue
             if defaulted:
                 ref["alts"] = alt_laws(text, m_start, named, own)
+            elif paren_amb:
+                ref["alts"], ref["amb"] = [own], "paren_list"
             spans.append((m_start, m_end, target, ref["dst_art"], ref["dst_para"]))
             tail_jun = text[m_end: m_end + 300]
             is_jun = bool(ref["dst"] and "준용" in tail_jun and not in_paren(text, m_start)
@@ -599,6 +622,11 @@ def _resolve_one_law(l):
                             r2["subs"] = subs
                             junyong.append(r2)
             prev_end, prev_target, prev_ref = m_end, target, ref
+            if target and target != own:
+                if target.endswith("령"):
+                    last_sub["영"] = target
+                elif target.endswith("규칙"):
+                    last_sub["규칙"] = target
         if spans:
             masked_parts = []
             cur_p = 0
