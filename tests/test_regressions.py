@@ -2,6 +2,9 @@
 import os, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ksem"))
 import klawc, ksem, ksemcheck
+import json
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "compiler"))
+import lexer as _lx  # N-버전 동작 대조용 (#58)
 
 def L(i, name, arts): return {"id": i, "name": name, "kind": "", "articles": arts}
 def A(code, text, paras=()): return {"code": code, "text": text, "deleted": False, "paras": list(paras)}
@@ -23,6 +26,45 @@ assert ksem.analyze_text("사업자나 근로자는 신고하여야 한다")[0][
 assert ksem.analyze_text("사업자와 근로자는 신고하여야 한다")[0]["ir"][0]["subj"] == "(사업자 및 근로자)"
 # 들여쓴 행정규칙 본문도 항을 잃지 않는다
 assert [(a["code"], len(a["paras"])) for a in klawc.articles_from_text("\n  제2조(보존) ① 가.\n② 나.")] == [(2000, 2)]
+# '「X」(제10조, 제12조를 제외한다)': 괄호 안 조는 X 의 조, X 가 말뭉치에 없으면(서식 이름 등) 예전처럼 (#61)
+_qa = L("81", "보호사무 운영지침", [A(10000, "제10조"), A(12000, "제12조")])
+_qb = L("82", "신고사무 운영지침", [A(1000, "제1조 「보호사무 운영지침」(제10조, 제12조를 제외한다)을 준용한다."),
+                                   A(2000, "제2조 「회의록(붙임16)」(제3조에 따라 작성한다)을 둔다."), A(3000, "제3조"),
+                                   A(4000, "제4조 「보호사무 운영지침」 제10조를 따른다."),
+                                   A(5000, "제5조 「보호사무 운영지침」（제12조를 따른다）을 준용한다.")])
+_qr = [(r["src_art"], r["dst_name"], r["dst_art"]) for r in klawc.resolve([_qa, _qb])[0] if r["src"] == "82"]
+assert _qr == [(1000, "보호사무운영지침", 10000), (1000, "보호사무운영지침", 12000), (2000, "신고사무운영지침", 3000),
+               (4000, "보호사무운영지침", 10000), (5000, "보호사무운영지침", 12000)], _qr
+# 괄호 안 둘째 조부터는 나열 경로가 첫 조의 대상을 잇고, '이 지침'이 붙은 조는 제 문서로 간다 (#63 리뷰)
+_qm = [[(r["dst_name"], r["dst_art"]) for r in klawc.resolve([L("81", "보호사무 운영지침", [A(10000, "제10조"), A(3000, "제3조")]),
+        L("82", "신고사무 운영지침", [A(1000, t), A(3000, "제3조")])])[0] if r["src"] == "82"]
+       for t in ("제1조 「보호사무 운영지침」(제10조 및 이 지침 제3조를 따른다)을 준용한다.",
+                 "제1조 「보호사무 운영지침」(제10조 및 제3조를 따른다)을 준용한다.")]
+assert _qm == [[("보호사무운영지침", 10000), ("신고사무운영지침", 3000)],
+               [("보호사무운영지침", 10000), ("보호사무운영지침", 3000)]], _qm  # 둘째: 알려진 한계, 바꾸면 의도한 변화인지 확인
+# 짧은 이름은 공백을 7자 넘게 받고, 이름 안과 괄호 앞의 줄바꿈도 공백으로 본다(지금 동작 고정, #63 리뷰)
+_qn = [[(r["dst_name"], r["dst_art"]) for r in klawc.resolve([L("81", "보호사무 운영지침", [A(10000, "제10조")]), L("83", "갑법", [A(10000, "제10조")]),
+        L("82", "신고사무 운영지침", [A(1000, t), A(10000, "제10조")])])[0] if r["src"] == "82"]
+       for t in ("제1조 「보호사무\n운영지침」(제10조를 따른다)을 준용한다.", "제1조 「보호사무 운영지침」 \n (제10조를 따른다)을 준용한다.",
+                 "제1조 「갑법」" + " " * 10 + "(제10조를 따른다)을 준용한다.")]
+assert _qn == [[("보호사무운영지침", 10000)], [("보호사무운영지침", 10000)], [("갑법", 10000)]], _qn
+# 「」 앞 낱말까지 붙이면 다른 법 이름(회계관리법)이 되는 경우에도 괄호 경로(「관리법」)가 이긴다
+_qr2 = [(r["dst_name"], r["dst_art"]) for r in klawc.resolve([L("91", "관리법", [A(10000, "제10조")]),
+        L("92", "회계관리법", [A(10000, "제10조")]), L("93", "갑법", [A(1000, "제1조 회계 「관리법」(제10조를 따른다)을 준용한다.")])])[0]
+        if r["src"] == "93"]
+assert _qr2 == [("관리법", 10000)], _qr2
+# 같은 이름 문서가 둘이면 괄호 경로도 「X」 제N조 일반 경로와 같은 문서로 간다 (#63 리뷰)
+_qd = [L("81", "보호사무 운영지침", [A(10000, "제10조")]), L("83", "보호사무 운영지침", [A(10000, "제10조")]),
+       L("82", "갑지침", [A(1000, "제1조 「보호사무 운영지침」(제10조를 제외한다)을 준용한다."), A(2000, "제2조 「보호사무 운영지침」 제10조를 따른다.")])]
+_qdr = {r["src_art"]: r["dst"] for r in klawc.resolve(_qd)[0] if r["src"] == "82"}
+assert _qdr[1000] == _qdr[2000] in ("81", "83"), _qdr
+# 창 경계: 이름 80자(상한)는 괄호 앞뒤 공백이 있어도 연결, 81자는 「」 이름이 아니다
+# 이름 80자에 괄호 앞뒤 공백 합계 7자(창 90자에 꼭 맞음)는 연결, 8자는 연결하지 않는다 (#63 리뷰)
+for _nm, _ws, _hit in (("가" * 77 + " 지침", (1, 1), True), ("가" * 78 + " 지침", (1, 1), False),
+                       ("가" * 77 + " 지침", (3, 4), True), ("가" * 77 + " 지침", (4, 4), False)):
+    _qw = [(r["dst_name"] != "갑지침") for r in klawc.resolve([L("81", _nm, [A(10000, "제10조")]),
+           L("82", "갑지침", [A(1000, "제1조 「" + _nm + "」" + " " * _ws[0] + "(" + " " * _ws[1] + "제10조를 따른다)")])])[0] if r["src"] == "82"]
+    assert _qw == [_hit], (len(_nm), _ws, _qw)
 # 특칙 대조는 정확한 조 번호, 다른 법 인용 제외
 assert not ksemcheck.ref_points_to(["제3조의2"], 3000)
 assert not ksemcheck.ref_points_to(["「민법」 제3조"], 3000)
@@ -95,6 +137,31 @@ assert len(_cyc(L("25", "항순환법", [A(6000, "제6조", [P(1, "① 제6조�
                                                       P(3, "③ 제6조제1항을 준용한다.")])]))) == 1
 # 적합 요건 탐지 (Lean fit_resolves 로 해소되는 쌍)
 assert ksemcheck.FIT_RX.search("그내용을검토하여이법에적합")
+# 행정규칙 원문의 HTML 잔여 태그와 띄어 쓴 개정 표지 (#6)
+assert ksem.clean("금액은 다음 산식에 따른다. </img>") == "금액은 다음 산식에 따른다. [수식]"
+assert ksem.clean("금액은 <img src=\"a.jpg\" alt=\"\"></img> 로 한다.") == "금액은 [수식] 로 한다."
+assert ksem.clean("① 기준은 다음과 같다.<삭 제 2019. 1. 1.>") == "기준은 다음과 같다."
+assert ksem.clean("<개 정 2020.1.1.> 위원은 신고하여야 한다.") == "위원은 신고하여야 한다."
+assert [x["ok"] for x in ksem.analyze_text("위원은 신고하여야 한다. <img src=\"a.jpg\"></img>")] == [True]
+# 알려진 HTML 태그만 지운다: <br> 은 지우고 "<x>" 같은 기호 표기는 남긴다 (#30 리뷰)
+assert ksem.clean("위원은<br/>신고하여야 한다.") == "위원은 신고하여야 한다."
+assert "<x>" in ksem.clean("값이 <x> 미만이면 신고하여야 한다.")
+# 새 개정 표지 선택지
+assert ksem.clean("기준은 다음과 같다.<일부개정 2019. 1. 1.>") == "기준은 다음과 같다."
+assert ksem.clean("기준은 다음과 같다.<타 법 개 정 2019. 1. 1.>") == "기준은 다음과 같다."
+# 그림만 있는 조는 빈 결과(호출부는 빈 목록을 그대로 넘긴다), 문장 중간의 [수식]은 읽기를 막지 않는다
+assert ksem.analyze_text("<img src=\"a.jpg\"></img>") == []
+# 짝 없는 <img …> 단독, 전각 마침표 '。' 로 끝나는 그림 문장 (#30 리뷰)
+assert ksem.clean("금액은 <img src=\"a.jpg\"> 로 한다.") == "금액은 [수식] 로 한다."
+assert ksem.analyze_text("<img src=\"a.jpg\"></img>。") == []
+# style·script 는 내용째, 목록 태그는 태그만 지운다. 개정 표지는 줄을 넘어 잇지 않는다 (#30 리뷰)
+assert ksem.clean("위원은<style>p{color:red}</style> 신고하여야 한다.") == "위원은 신고하여야 한다."
+assert ksem.clean("<ul><li>위원은 신고하여야 한다.</li></ul>") == "위원은 신고하여야 한다."
+assert "개정" in ksem.clean("값이 a <\n개정 대상이면 b > c 이다.")
+assert ksem.clean("기준은 다음과 같다. [일부개정 2019. 1. 1.]") == "기준은 다음과 같다."
+assert ksem.analyze_text("<img src=\"a.jpg\"></img>,") == []
+# 맨 앞 항 기호(①)는 clean 의 PARA_NO 단계가 떼므로 기대값에 없다
+assert [x["ok"] for x in ksem.analyze_text("위원은 <img src=\"a.jpg\"></img> 에 따라 신고하여야 한다.")] == [True]
 # 위헌결정 뒤 개정 표지가 있는 조는 '현행 원문에 남음'과 따로 센다 (#8, #33 리뷰)
 import tempfile
 _DETC_KINDS = {"unconstitutionalInForce", "unconstitutionalAmendedAfter"}
@@ -133,6 +200,36 @@ assert {k: (v["kind"], v["amended"]) for k, v in _o.items()} == {
 _o = _detc("<DetcService><사건번호>2003헌바71</사건번호><종국일자>20050331</종국일자>"
            "<심판대상조문>「시험의료법」 제25조</심판대상조문><주문>「시험의료법」 제25조는 헌법에 합치되지 아니한다. 2006. 12. 31.을 시한으로 개정될 때까지 계속 적용된다.</주문></DetcService>", _arts[:1])
 assert _o[25000]["kind"] == "unconstitutionalAmendedAfter" and "시한 20061231 경과" in _o[25000]["msg"] and "20190827" in _o[25000]["msg"], _o
+# 그림 바로 뒤 괄호 설명, Office 네임스페이스 태그 (#57: 한국산 쌀의 중국 수출검역요령 ③, 헌법재판소 내규 o:p)
+_r57 = ksem.analyze_text("매 포장마다 중국어로 <img src=\"a.jpg\"></img>(이 상품은 중국 수출용임)이 표기되어야 한다.")
+assert [x["ok"] for x in _r57] == [True] and [(i["mod"], i["verb"]) for i in _r57[0]["ir"]] == [("OBL", "표기되")], _r57
+# 괄호 설명은 어느 읽기의 IR 에도 들어가지 않는다 (#58 리뷰)
+assert "수출용임" not in repr([_r57[0]["ir"], _r57[0]["alt"]]), _r57
+assert ksem.clean("위원은<o:p></o:p> 신고하여야 한다.<v:stroke joinstyle=\"miter\"/>") == "위원은 신고하여야 한다."
+assert "<x:y>" in ksem.clean("값이 <x:y> 이면")
+# 그림과 괄호 사이에 네임스페이스 태그가 끼어도 붙인다 (#58 리뷰)
+assert "[수식](이 상품은 중국 수출용임)" in ksem.clean("중국어로 <img src=\"a.jpg\"></img><o:p></o:p>(이 상품은 중국 수출용임)이 표기되어야 한다.")
+# N-버전 동작 대조: 태그가 끼지 않은 입력에서는 compiler lexer 와 ksem 이 같은 자리에서 붙인다 (#58 리뷰)
+for _t in ("중국어로 <img src=a></img>(설명)이", "중국어로 <img src=a></img>\n  (설명)이", "값 <img src=a>  (단위: 원)",
+           "식은 <img src=a>\n(1) 대상행위", "식은 <img src=a> (가) 대상", "식은 <img src=a> (ⅰ) 먼저"):
+    _lt, _kt = _lx.normalize(_t), " ".join(ksem.clean(_t).split())
+    # 붙였는지와 붙인 뒤 이어지는 글(20자)이 같은지까지 본다 (#58 리뷰)
+    _tail = lambda u: u.split("[수식]", 1)[1][:20] if "[수식]" in u else None
+    assert ("[수식](" in _lt) == ("[수식](" in _kt) and _tail(_lt) == _tail(_kt), (_t, _lt, _kt)
+# 의도한 차이: 사이에 <o:p> 가 끼면 ksem 은 붙이고 lexer 는 붙이지 않는다. '<' 없는 원문 글자 '[수식] (' 은 둘 다 그대로
+_t = "중국어로 <img src=a></img><o:p></o:p>(설명)이"
+assert "[수식](설명)" in ksem.clean(_t) and "[수식](설명)" not in _lx.normalize(_t)
+assert "[수식] (설명)" in ksem.clean("값은 [수식] (설명)이다") and "[수식] (설명)" in _lx.normalize("값은 [수식] (설명)이다")
+assert "[수식](설명)" in ksem.clean("값 <br> [수식] (설명)") and "[수식](설명)" in _lx.normalize("값 <br> [수식] (설명)")
+# 두 구현의 결합 패턴은 같은 문자열이다(의도한 차이는 태그 제거 단계뿐). 한쪽만 고치면 여기서 걸린다 (#58 리뷰)
+assert _lx.FORMULA_PAREN.pattern == ksem.FORMULA_PAREN.pattern
+# 그림 뒤 다음 항목 번호는 붙이지 않는다, 스마트태그 st1: 는 지운다 (#58 서버 집계)
+assert "[수식](1)" not in ksem.clean("식은 <img src=a>\n(1) 대상행위") and "[수식](가)" not in ksem.clean("식은 <img src=a> (가) 대상")
+assert "[수식](ⅰ)" not in ksem.clean("식은 <img src=a> (ⅰ) 먼저") and "[수식](Ⅳ)" not in ksem.clean("식은 <img src=a> (Ⅳ) 다음")
+# 한 글자 음절 전체(가~힣)와 세 자리 번호까지 제외한다. 두 글자 이상은 설명이라 붙인다 (#58 리뷰)
+assert "[수식](한)" not in ksem.clean("식은 <img src=a> (한) 대상") and "[수식](123)" not in ksem.clean("식은 <img src=a> (123) 대상")
+assert "[수식](한도)" in ksem.clean("식은 <img src=a> (한도)") and "[수식](1234)" in ksem.clean("식은 <img src=a> (1234)")
+assert ksem.clean("<st1:time Hour=\"9\">9시</st1:time>까지") == "9시 까지"  # 다른 태그처럼 공백 한 칸으로 바뀜
 print("ok3")
 
 # 문장 안의 예외("직접 진료하지 아니하고는")는 예외 원자다. 빠뜨리면 무조건 금지로 읽혀 B 등급 오탐이 난다 (산림보호법 제21조의12②)
@@ -189,6 +286,21 @@ with _tf.TemporaryDirectory() as _od:
     ksemcheck.emit_checks([], [], [], [], _od, lambda p, t: _w.__setitem__(p, t), res_pairs=[_rp])
     _ft = "".join(t for p, t in _w.items() if "/Checks/F" in p.replace(os.sep, "/"))  # Windows 경로 구분자 (#45 리뷰)
     assert "위임 범위 요건" in _ft and "fit_resolves" in _ft and "fitClause" in _ft, sorted(_w)[:5]
+# 책임 사유 조건은 당사자별 리터럴로 나눈다. 민법 제537조(쌍방 책임 없음)와 제538조①(채권자 책임 있음)은 배타 (#40)
+_rr = lambda t, mod: {"ok": True, "role": "main", "unit": "para", "art": 537000, "para": 0, "item": 0, "sent": 0, "text": t, "refs": [],
+                      "readings": 1, "ir": [{"mod": mod, "subj": "채무자", "obj": "이행", "verb": "청구", "args": [], "excs": [],
+                                             "conds": [t.split(" 때")[0] + " 때"]}]}
+_n537 = ksemcheck.law_records(_law, [_rr("쌍무계약의 당사자 일방의 채무가 당사자쌍방의 책임없는 사유로 이행할 수 없게 된 때 청구하지 못한다", "PROH")], {"fam": "f", "level": 1})[0][0]
+_n538 = ksemcheck.law_records(_law, [_rr("쌍무계약의 당사자일방의 채무가 채권자의 책임있는 사유로 이행할 수 없게 된 때 청구할 수 있다", "PERM")], {"fam": "f", "level": 1})[0][0]
+assert ("책임:채권자", True) in [tuple(c) for c in _n537["conds"]] and ("책임:채권자", False) in [tuple(c) for c in _n538["conds"]], (_n537["conds"], _n538["conds"])
+assert not ksemcheck.compatible_sig(ksemcheck.sig(_n538), ksemcheck.sig(_n537))
+# "쌍방의 책임있는"은 둘 다인지 어느 한쪽인지 갈리므로 펼치지 않는다. 다른 당사자 이름도 그대로 둔다
+assert len(ksemcheck.cond_lits("당사자쌍방의 책임있는 사유로 해제된 경우")) == 1
+assert len(ksemcheck.cond_lits("수급인의 책임있는 사유로 지연된 경우")) == 1
+# 합성어 당사자 이름 안의 '채무자'는 계약 당사자 채무자가 아니다 (#42 리뷰)
+for _s in ("연대채무자의 책임없는 사유로 이행할 수 없게 된 때", "제3채무자의 책임있는 사유로 지연된 경우", "보증채무자의 책임 없는 사유로",
+           "연대 채무자의 책임없는 사유로 이행할 수 없게 된 때", "채권자 또는 채무자의 책임없는 사유로 이행할 수 없게 된 때"):
+    assert not any(c.startswith("책임:") for c, _ in ksemcheck.cond_lits(_s)), (_s, ksemcheck.cond_lits(_s))
 print("ok4")
 
 # 수치 추출: 날짜·주기·괄호 보충·목록은 범위가 아니다 (수치 불일치 오탐 원인)
@@ -262,8 +374,61 @@ def _c(a, b, grade="C", rd=False):
 _cs = [_c(_n("1", 28000, 1, 1000), _n("1", 28000, 2)), _c(_n("1", 28000, 2), _n("1", 28000, 1, 2000), "B", True),
        _c(_n("1", 28000, 1), _n("1", 29000, 1)), _c(_n("2", 5000, 1), _n("1", 28000, 1))]
 _gs = S.group_conflicts(_cs)
-assert [(G["x"]["art"], G["y"]["art"], G["members"], G["grade"]) for G in _gs] == [
-    ("제28조", "제28조", 2, "B"), ("제28조", "제29조", 1, "C"), ("제28조", "제5조", 1, "C")], _gs
-assert _gs[0]["reading_dependent"] == 1 and _gs[0]["rep"]["a"]["art"] == "제28조 제2항" and len(_cs) == 4
-assert [c["group"] for c in _cs][:2] == [0, 0] and len({c["group"] for c in _cs}) == 3
+assert [(G["pair_group"], G["x"]["art"], G["y"]["art"], G["members"], G["grade"], G["grades"]) for G in _gs] == [
+    (0, "제28조", "제28조", 2, "B", {"C": 1, "B": 1}), (1, "제28조", "제29조", 1, "C", {"C": 1}), (2, "제28조", "제5조", 1, "C", {"C": 1})], _gs
+assert _gs[0]["reading_dependent_count"] == 1 and _gs[0]["rep"]["a"]["art"] == "제28조 제2항" and len(_cs) == 4
+assert [c["pair_group"] for c in _cs] == [0, 0, 1, 2]
+assert _gs[0]["para_pairs"] == [[1, 2]] and _gs[1]["para_pairs"] == [[1, 1]], [G["para_pairs"] for G in _gs]
+# 번호는 출력 순서를 따른다: 처음 나온 그룹이 C 이고 뒤에 B 가 오면 B 그룹이 0번 (#51 리뷰)
+_cs2 = [_c(_n("1", 29000, 1), _n("1", 30000, 1)), _c(_n("1", 28000, 1), _n("1", 28000, 2), "B")]
+assert [G["grade"] for G in S.group_conflicts(_cs2)] == ["B", "C"] and [c["pair_group"] for c in _cs2] == [1, 0]
+# 같은 등급이면 읽기 의존이 없는 후보가 대표
+_cs3 = [_c(_n("1", 28000, 1), _n("1", 28000, 2), "C", True), _c(_n("1", 28000, 3), _n("1", 28000, 2), "C", False)]
+assert S.group_conflicts(_cs3)[0]["rep"]["a"]["art"] == "제28조 제3항"
+# 모르는 등급은 조용히 넘기지 않는다
+try:
+    S.group_conflicts([_c(_n("1", 1000, 1), _n("1", 2000, 1), "Z")]); assert False
+except ValueError as e:
+    assert str(e).startswith("후보 0 ("), e  # 어느 후보인지 알린다 (#55 리뷰)
+# 잘못된 등급이 여럿이면 건수와 앞 5건을 한 번에 알리고, conflicts 는 그대로다 (#55 리뷰)
+_bad = [_c(_n("1", 1000 * k, 1), _n("1", 1000 * k + 500, 1), "Z") for k in range(1, 8)]
+try:
+    S.group_conflicts(_bad); assert False
+except ValueError as e:
+    assert "7건" in str(e) and "후보 4 (" in str(e) and "후보 5 (" not in str(e) and "법1(ID 1)" in str(e), e
+assert not any("pair_group" in c for c in _bad)
+# 이름이 같아도 법령 ID 가 다르면 다른 법령이다: 그룹 키와 표시가 같은 기준(law_id)을 쓴다 (#55 리뷰)
+_cs4 = [_c(_n("1", 28000, 1), {**_n("9", 29000, 1), "law_name": "법1"})]
+_g4 = S.group_conflicts(_cs4)[0]
+assert (_g4["x"]["law"], _g4["y"]["law"], _g4["x"]["law_id"], _g4["y"]["law_id"]) == ("법1", "법1", "1", "9"), _g4
+# 한 그룹에 서로 다른 항 쌍이 섞이고, 항 정보 없는(0) 참조도 섞인 경우 (#55 리뷰)
+_cs5 = [_c(_n("1", 28000, 1), _n("1", 29000, 3)), _c(_n("1", 29000, 2), _n("1", 28000, 1)), _c(_n("1", 28000, 0), _n("1", 29000, 3))]
+_g5 = S.group_conflicts(_cs5)
+assert _g5[0]["para_pairs"] == [[0, 3], [1, 2], [1, 3]] and len(_g5) == 1
+# 표시: 같은 조면 조 한 번, 같은 법령 두 조, 다른 법령, 항 쌍 (#55 리뷰)
+assert S.pair_label(_gs[0]) == "법1 제28조 2건 [제1항-제2항]", S.pair_label(_gs[0])
+assert S.pair_label(_g5[0], 2) == "법1 제28조·제29조 3건 [조-제3항, 제1항-제2항 …]", S.pair_label(_g5[0], 2)
+assert S.pair_label(_g4) == "법1(ID 1) 제28조·법1(ID 9) 제29조 1건 [제1항-제1항]", S.pair_label(_g4)
+# 항 정보가 모두 없으면(0-0) 항 쌍 꼬리표를 붙이지 않는다; 대표의 항 쌍과 대표가 그룹 전체인지 (#55 리뷰)
+_g0 = S.group_conflicts([_c(_n("1", 28000, 0), _n("1", 29000, 0))])[0]
+assert S.pair_label(_g5[0], 0) == "법1 제28조·제29조 3건" and _g5[0]["schema"] == S.GROUP_SCHEMA
+assert S.pair_label(_g0) == "법1 제28조·제29조 1건" and _g0["rep_covers_all"] and _g0["rep"]["para_pair"] == [0, 0], _g0
+assert not _g5[0]["rep_covers_all"] and _g5[0]["rep"]["para_pair"] in _g5[0]["para_pairs"], _g5
+# 절단 건수, 등급 키 누락, 직렬화(내부 '_' 키 없음) (#55 리뷰)
+_cs6 = [{**_c(_n("1", 28000, 1), _n("1", 28000, 2)), "readings_truncated": True}]
+assert S.group_conflicts(_cs6)[0]["readings_truncated_count"] == 1
+try:
+    S.group_conflicts([{k: v for k, v in _c(_n("1", 1000, 1), _n("1", 2000, 1)).items() if k != "grade"}]); assert False
+except ValueError as e:
+    assert str(e).startswith("후보 0 ("), e
+assert not any(k.startswith("_") for G in _gs + _g5 for k in G) and json.dumps(_gs + _g5, ensure_ascii=False)
+# 파일에 쓴 뒤 n번째 줄이 pair_group n 이고, 후보의 pair_group 이 그 줄의 그룹을 가리킨다 (#55 리뷰)
+import tempfile
+_cs7 = _cs2 + _cs5
+_g7 = S.group_conflicts(_cs7)
+with tempfile.TemporaryDirectory() as _d:
+    klawc.dump_jsonl(os.path.join(_d, "g.jsonl"), _g7)
+    _rows = [json.loads(l) for l in open(os.path.join(_d, "g.jsonl"), encoding="utf-8")]
+assert [r["pair_group"] for r in _rows] == list(range(len(_g7))) and _rows == json.loads(json.dumps(_g7, ensure_ascii=False))
+assert all(_rows[c["pair_group"]]["kind"] == c["kind"] for c in _cs7)
 print("ok5")

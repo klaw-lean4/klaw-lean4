@@ -145,6 +145,32 @@ def cond_atom(c):
     c2 = _COND_TAIL_RX.sub("", c)
     return sort_conj(canon(c2)), False
 
+# 책임 사유 조건: "채권자의 책임있는 사유로", "당사자쌍방의 책임없는 사유로" (#40)
+# 당사자별 책임 리터럴로 떼어 내면 "채권자 책임 있음"과 "쌍방 책임 없음"이 같은 원자의 긍정·부정이 된다.
+# 채무 관계의 당사자는 채권자와 채무자 둘뿐이므로 "당사자쌍방"은 두 리터럴의 부정으로 펼친다.
+_FAULT_RX = re.compile(r"(?<![가-힣0-9])(당사자\s*쌍방|쌍방|채권자|채무자)의\s*(?:귀)?책임\s*(?:이\s*)?(있는|없는)\s*사유(?:로\s*인하여|로)?\s*")
+_FAULT_PARTY = {"당사자쌍방": ("채권자", "채무자"), "쌍방": ("채권자", "채무자"), "채권자": ("채권자",), "채무자": ("채무자",)}
+
+_FAULT_CONJ = {"또는", "및", "나", "이나", "혹은", "그리고", "와", "과"}
+_FAULT_PREV_OK = re.compile(r"(?:[가이은는을를에도]|에서|으로|로|에게|하여|하고|하거나|하면|되어|된|한|,)$")
+
+def cond_lits(c):
+    """조건 → 리터럴 목록. 책임 사유 구절은 당사자별 리터럴로, 나머지는 cond_atom 하나로."""
+    m = _FAULT_RX.search(c)
+    if not m:
+        return [cond_atom(c)]
+    # 당사자 앞 어절이 접속어('채권자 또는 채무자의')이거나 조사로 끝나지 않는 수식 명사('연대 채무자의')면 펼치지 않는다.
+    # 앞 어절은 조사로 끝나야 한다('채무가 당사자쌍방의') (#42 리뷰)
+    prev = c[: m.start()].split()
+    if prev and (prev[-1] in _FAULT_CONJ or not _FAULT_PREV_OK.search(prev[-1])):
+        return [cond_atom(c)]
+    who, pol = "".join(m.group(1).split()), m.group(2)
+    if pol == "있는" and len(_FAULT_PARTY[who]) > 1:
+        return [cond_atom(c)]  # "쌍방의 책임있는"은 '둘 다'인지 '어느 한쪽'인지 갈려 펼치지 않는다
+    rest = cond_atom(c[: m.start()] + c[m.end():])
+    lits = [("책임:" + p, pol == "없는") for p in _FAULT_PARTY[who]]
+    return lits + ([rest] if rest[0] else [])
+
 def lemma(v):
     """술어 어간 → 행위 표제어: '공개하' ·'공개' → '공개'."""
     return _LEMMA_TAIL_RX.sub("", v or "")
@@ -466,6 +492,7 @@ def law_records(law, res, ctx):
                     keys = sorted({_knp.np_key(x) for x in na["readings"]})
                     if len(keys) > 1:
                         variants = [f"{subj}⟨{unref(k, r.get('refs', []))}⟩" for k in keys]
+            # art 는 정수 조 코드(제N조의M = N*1000+M): group_conflicts 의 x·y 순서와 항 쌍 방향이 이 전제에 기댄다 (#55)
             base = {"law": law["id"], "law_name": law["name"], "level": lv, "fam": fam, "art": r["art"],
                     "para": r["para"], "item": r.get("item", 0), "sent": r["sent"], "role": r["role"], "subj": subj,
                     "act": act, "obj_raw": re.sub(r"\s+", "", ir.get("obj") or "") + (act[act.index("@"):] if "@" in act else ""), "qual": qual, "text": r["text"][:300], "reading": ri, "readings": max(r.get("readings", 1), len(variants)), "truncated": bool(r.get("readings_truncated")) or ntrunc, "anaph_res": bool(r.get("anaph_res")), "folded": bool(r.get("folded")),
@@ -496,7 +523,7 @@ def law_records(law, res, ctx):
             ex_prov = exempt.get((r["art"], r["para"], r.get("orig_item", r.get("item", 0)), r["sent"]), []) if r["role"] == "main" else []
             ex_all = list(dict.fromkeys(e for e in (ex_prov + ex_inline + ex_paren) if e))
             over_all = [unref(e, refs_r) for e in ir.get("excs", []) if not INLINE_EXC_RX.search(e.strip())]
-            conds = [cond_atom(unref(c, refs_r)) for c in ir.get("conds", [])]
+            conds = [l for c in ir.get("conds", []) for l in cond_lits(unref(c, refs_r))]
             # 위임 범위 원자는 conds 에 넣지 않고 따로 둔다. 다른 비교(특별규정 등)에 끼어들지 않게 하고,
             # 위임 해소의 Lean 증명을 만들 때만 조건에 붙인다 (#44, 산림문화휴양법 제11조의4 ①/⑤)
             deleg = deleg_atoms(ir.get("args", []), refs_r) if mod in POS else []
@@ -1193,38 +1220,91 @@ def check_norm_shard(path, stats):
 
 GRADE_ORDER = {"A": 0, "B": 1, "C": 2, "M": 3}
 
+GROUP_SCHEMA = 2  # conflict_groups.jsonl 레코드 형식 판 (#55)
+
 def group_conflicts(conflicts):
     """충돌 후보를 조문 쌍 단위로 묶는다 (#7). 같은 두 조(항·호·읽기 무관)와 같은 종류·범위면 한 그룹이다.
-    각 후보에 "group" 번호를 달고, 그룹마다 대표 후보(등급이 가장 높은 첫 후보)와 전개 건수를 돌려준다.
-    후보 자체는 줄이지 않는다: 보고를 읽기 쉽게 할 뿐 판정은 그대로다."""
+    각 후보에 "pair_group" 번호를 달고(conflicts.jsonl 에 실림), 그룹마다 대표 후보와 전개 건수를 돌려준다.
+    번호는 돌려주는 순서(등급, 건수 내림차순, 처음 나온 순)와 같다: conflict_groups.jsonl 의 n번째 줄이 그룹 n.
+    후보 자체는 줄이지 않는다: 보고를 읽기 쉽게 할 뿐 판정은 그대로다.
+    resolved.jsonl 의 해소 쌍은 세지 않는다: 호출측(klawc.py)이 해소되지 않은 충돌 후보(conflicts)만 넘긴다는 전제다.
+    para_pairs 의 항 번호 0 은 "항 정보 없음"(조 단위 참조)을 뜻하는 자리표시다.
+    전제: 등급은 GRADE_ORDER 의 닫힌 집합(AGENTS.md 9: A/B/C/M)이고, 조 번호 art 는 정수 코드다(law_records 가 만든다. x·y 순서와 항 쌍 방향이 이 전제에 기댄다).
+    부수효과: 등급 검사를 모두 통과한 뒤에만 conflicts 의 각 후보에 pair_group 을 써 넣는다(실패하면 conflicts 는 그대로).
+    rep 는 대표 후보 하나다. 그룹에 항 쌍이 여럿이면(rep_covers_all=False) rep 만으로 그룹 전체를 대변하지 않는다.
+    후보의 필수 키: grade(없거나 모르면 ValueError), kind, scope, a, b, a_full·b_full 의 law·law_name·art.
+    선택 키(없으면 기본값): reading_dependent·readings_truncated(False), a_full·b_full 의 para(0).
+    x·y 표시 이름은 그 그룹에 처음 들어온 후보의 law_name 이다(같은 (law, art) 면 입력 순서).
+    그룹 레코드의 schema 는 GROUP_SCHEMA 다(#55: 2 = pair_group 이 정렬 순 번호, *_count, para_pairs, rep_covers_all)."""
     def side(n):
-        return (n["law"], n["law_name"], n["art"])
+        # law_name 은 키에 넣지 않고 출력용으로만 실어 둔다: 키는 법령 ID 와 조 번호뿐이다
+        return (n["law"], n["art"], n["law_name"])
+    def rank(c):
+        # 대표: 등급이 높은 것, 같은 등급이면 읽기 의존·절단이 없는 것, 그다음 먼저 나온 것 (#51 리뷰)
+        return (GRADE_ORDER[c["grade"]], bool(c.get("reading_dependent")), bool(c.get("readings_truncated")))
+    # 등급 검사를 먼저 모두 돌려, 잘못된 후보를 한 번에 알린다(건수와 앞 5건) (#55 리뷰)
+    bad = [i for i, c in enumerate(conflicts) if c.get("grade") not in GRADE_ORDER]  # 등급 키가 없어도 같은 실패로
+    if bad:
+        def where(i):
+            c = conflicts[i]; af = c.get("a_full", {})
+            return (f"후보 {i} ({c.get('kind')}, 법령 {af.get('law_name')}(ID {af.get('law')}) {c.get('a', {}).get('art')}, "
+                    f"등급 {c.get('grade')!r})")
+        raise ValueError("; ".join(map(where, bad[:5])) + f": 알 수 없는 등급 {len(bad)}건, GRADE_ORDER 에 없다")
     groups, index = [], {}
     for i, c in enumerate(conflicts):
         a, b = side(c["a_full"]), side(c["b_full"])
-        x, y = (a, b) if a <= b else (b, a)
-        key = (x[0], x[2], y[0], y[2], c["kind"], c["scope"])
-        g = index.get(key)
-        if g is None:
-            g = index[key] = len(groups)
-            groups.append({"group": g, "scope": c["scope"], "kind": c["kind"],
-                           "x": {"law": x[1], "art": ksem_label({"art": x[2]})},
-                           "y": {"law": y[1], "art": ksem_label({"art": y[2]})},
-                           "members": 0, "grades": {}, "reading_dependent": 0, "readings_truncated": 0, "rep": i})
-        c["group"] = g
-        G = groups[g]
-        G["members"] += 1
+        # x·y 순서와 항 쌍 방향을 같은 비교 한 번으로 정한다 (#55 리뷰): -1 이면 a 가 x, 1 이면 b 가 x, 0 이면 같은 조
+        o = (a[:2] > b[:2]) - (a[:2] < b[:2])
+        x, y = (a, b) if o <= 0 else (b, a)
+        key = (x[0], x[1], y[0], y[1], c["kind"], c["scope"])
+        G = index.get(key)
+        if G is None:
+            G = index[key] = {"scope": c["scope"], "kind": c["kind"],
+                              "x": {"law": x[2], "law_id": x[0], "art": ksem_label({"art": x[1]})},
+                              "y": {"law": y[2], "law_id": y[0], "art": ksem_label({"art": y[1]})},
+                              "members": [], "grades": {}, "reading_dependent_count": 0, "readings_truncated_count": 0}
+            groups.append(G)
+        pa, pb = c["a_full"].get("para", 0), c["b_full"].get("para", 0)
+        # x·y 순서에 맞춘 항 쌍. 같은 조 안의 쌍은 방향이 없으므로 작은 항을 앞에 둔다 (#55 리뷰)
+        pp = (pa, pb) if o < 0 else (pb, pa) if o > 0 else tuple(sorted((pa, pb)))
+        G["members"].append((i, pp))
         G["grades"][c["grade"]] = G["grades"].get(c["grade"], 0) + 1
-        G["reading_dependent"] += bool(c.get("reading_dependent"))
-        G["readings_truncated"] += bool(c.get("readings_truncated"))
-        if GRADE_ORDER.get(c["grade"], 9) < GRADE_ORDER.get(conflicts[G["rep"]]["grade"], 9):
-            G["rep"] = i
+        G["reading_dependent_count"] += bool(c.get("reading_dependent"))
+        G["readings_truncated_count"] += bool(c.get("readings_truncated"))
+    out = []
     for G in groups:
-        r = conflicts[G["rep"]]
-        G["grade"] = r["grade"]
-        G["rep"] = {"a": r["a"], "b": r["b"]}
-    groups.sort(key=lambda G: (GRADE_ORDER.get(G["grade"], 9), -G["members"], G["group"]))
-    return groups
+        rep, rep_pp = min(G["members"], key=lambda m: (rank(conflicts[m[0]]), m[0]))
+        r = conflicts[rep]
+        paras = {pp for _, pp in G["members"]}
+        # 그룹 안의 (x 항, y 항) 쌍: 한 그룹에 다른 쟁점(다른 항 쌍)이 섞였는지 본다 (#55 리뷰)
+        out.append({"schema": GROUP_SCHEMA, **{k: v for k, v in G.items() if k != "members"}, "para_pairs": sorted(map(list, paras)),
+                    "grade": r["grade"],
+                    "members": len(G["members"]), "rep": {"a": r["a"], "b": r["b"], "para_pair": list(rep_pp)},
+                    "rep_covers_all": len(paras) == 1, "_idx": [i for i, _ in G["members"]]})
+    out.sort(key=lambda G: (GRADE_ORDER[G["grade"]], -G["members"], G["_idx"][0]))
+    for n, G in enumerate(out):
+        for i in G.pop("_idx"):
+            conflicts[i]["pair_group"] = n
+    # pair_group 번호는 한 실행 안에서만 뜻이 있다(정렬 순서). 실행 사이 대조에는 (x, y, kind, scope)를 쓴다
+    return [{"pair_group": n, **G} for n, G in enumerate(out)]
+
+def pair_label(G, max_pairs=3):
+    """그룹 한 줄 표시: 같은 법령이면 법령명 한 번, 같은 조면 조 한 번, 항 쌍은 앞 max_pairs 개 (#55 리뷰).
+    group_conflicts 가 돌려준 레코드만 받는다(members 가 건수인 것). 항 표기는 rep 와 같은 '제N항'이다."""
+    x, y = G["x"], G["y"]
+    if x["law_id"] != y["law_id"]:
+        # 이름이 같은 다른 법령은 법령 ID 를 붙여 가른다 (#55 리뷰)
+        nx, ny = (x["law"], y["law"]) if x["law"] != y["law"] else (f"{x['law']}(ID {x['law_id']})", f"{y['law']}(ID {y['law_id']})")
+        s = f"{nx} {x['art']}·{ny} {y['art']}"
+    else:
+        s = f"{x['law']} {x['art']}" + ("" if x["art"] == y["art"] else f"·{y['art']}")
+    pp = [p for p in G.get("para_pairs", []) if any(p)]  # 항 0 = 항 정보 없음(조 단위): 둘 다 0 이면 적지 않는다
+    def para_side(n):
+        return f"제{n}항" if n else "조"
+    if not pp or max_pairs <= 0:
+        return s + f" {G['members']}건"
+    tail = ", ".join(f"{para_side(a)}-{para_side(b)}" for a, b in pp[:max_pairs]) + (" …" if len(pp) > max_pairs else "")
+    return s + f" {G['members']}건 [{tail}]"
 
 # 앞 문장을 받는 지시어 주어·목적어("그 임기", "그 기간", "이를"): 같은 조 밖에서는 무엇을 가리키는지 모른다
 ANAPH_RX = re.compile(r"^\s*(?:그|이)\s+(?!법|영|규칙|조례)")

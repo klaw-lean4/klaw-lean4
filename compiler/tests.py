@@ -44,6 +44,20 @@ class Lexer(unittest.TestCase):
         ks = [k for k, _ in kinds("별지 제22호서식 및 법률 제6253호")]
         self.assertIn("FORM", ks); self.assertIn("LAWNO", ks); self.assertNotIn("REF", ks)
 
+    def test_stray_img_close_tag(self):  # #6
+        from lexer import normalize
+        self.assertEqual(" ".join(normalize("다음 산식에 따른다. </img>").split()), "다음 산식에 따른다. [수식]")
+        self.assertEqual(" ".join(normalize("다음 산식 <IMG src='a.jpg'></IMG> 에 따른다.").split()), "다음 산식 [수식] 에 따른다.")
+        # <img …>와 </img> 사이 본문은 남긴다(ksem.IMG_TAG 와 같은 뜻), 기호 표기 <x> 도 남긴다 (#30 리뷰)
+        self.assertEqual(" ".join(normalize("<img src=a>금액은 100원</img>").split()), "[수식] 금액은 100원 [수식]")
+        self.assertIn("<x>", normalize("값이 <x> 미만이면"))
+        # 그림 바로 뒤 괄호 설명은 붙인다. 공백 여러 칸·줄바꿈도 (#57, #58 리뷰)
+        self.assertEqual(normalize("중국어로 <img src=a></img>(설명)이"), "중국어로 [수식](설명)이")
+        self.assertEqual(normalize("중국어로 <img src=a></img>\n  (설명)이"), "중국어로 [수식](설명)이")
+        # 차이를 고정: lexer 는 다른 HTML 태그(<o:p> 등)를 지우지 않으므로, 그 태그가 사이에 끼면 붙이지 않는다.
+        # ksem.clean 은 태그를 지운 뒤 붙인다. 두 구현의 동작 차이로 남긴다 (#58 리뷰)
+        self.assertNotIn("[수식](설명)", normalize("중국어로 <img src=a></img><o:p></o:p>(설명)이"))
+
     def test_subitem_not_paren(self):
         r = parse_unit({"id": "L:1:1:1:가", "law": "L", "level": "목", "text": "사항 1) 지붕 2) 외벽"})
         self.assertEqual(r["status"], "ok")

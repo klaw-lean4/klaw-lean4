@@ -311,7 +311,16 @@ def parse_subs(seg):
 
 def in_paren(text, pos):
     return text.count("(", 0, pos) > text.count(")", 0, pos)
-LAWNAME_RX = re.compile(r"「([^」]{1,80})」")
+_QNAME_MAX = 80  # 「」 안 이름의 최대 길이
+LAWNAME_RX = re.compile(r"「([^」]{1,%d})」" % _QNAME_MAX)
+# 조문 바로 앞이 '「X」(' (#61). '$'는 search(text, pos, m_start)의 endpos(=조문 시작)에서 맞는다.
+_QUOTED_PAREN_RX = re.compile(r"「([^」]{1,%d})」\s*[（(]\s*$" % _QNAME_MAX)
+# 위 정규식을 찾을 창: '「' + 이름 + '」' + '(' (3자) 에 괄호 앞뒤 공백을 더한 길이가 창 안이어야 한다.
+# 정규식의 \s* 는 제한이 없고, 공백 상한은 이 창 크기가 정한다: 공백 합계 ≤ 87 - len(이름).
+# 이름이 상한(80자)일 때 7자이고, 짧은 이름은 더 많은 공백도 받는다(시험 _qw). 이름 안·괄호 앞뒤의 줄바꿈도 공백이다
+# 7은 관측값이 아니라 여유값이다: #63 서버 집계에서 바뀐 18건은 「X」 와 괄호 사이 공백이 모두 0자였다
+_QPAREN_WS_MAX = 7
+_QUOTED_PAREN_WIN = _QNAME_MAX + 3 + _QPAREN_WS_MAX
 BARE_LAW = re.compile(r"((?:[가-힣ㆍ·]+\s?){1,8}?)\s*$")
 QUOTED = re.compile(r'"[^"\n]{1,200}?"|“[^“”]{1,200}?”|‘[^‘’]{1,200}?’')
 
@@ -451,6 +460,18 @@ def _resolve_one_law(l):
                 spans.append((m_start, m_end, None, 0, 0)); prev_end = None
                 continue
             bare = None if (lawname or rel) else bare_law_before(byname_id, text, m_start, alias)
+            if not (lawname or rel):
+                # '「X」(제10조, 제12조를 제외한다)': 「X」 바로 뒤 괄호의 첫 조문은 X 의 조다. X 가 말뭉치 이름일 때만 (#61).
+                # 서식 이름처럼 말뭉치에 없는 X('「…회의록(붙임16)」(제12조제7항에 따라 …')는 예전처럼 둔다
+                # 약칭(별칭표)은 보지 않는다: 약칭 「」 문제는 #65 에서 따로 다룬다. 같은 이름의 문서가 둘 이상이어도
+                # 「X」 제N조 일반 인용과 같이 byname_id 그대로 쓴다(dup_names 는 「」 없는 행정규칙 이름에만, #59)
+                # 이 경로는 괄호의 첫 조만 정한다. 둘째 조부터('제10조, 제12조')는 기존 나열 경로(LIST_GAP, prev_target)가
+                # 첫 조의 대상을 이어받는다. '이 지침 제20조'처럼 관계어가 붙은 조는 rel 경로로 따로 간다(시험 _qm)
+                # 한계: 괄호 안에 관계어 없이 X 가 아닌 조가 섞이면 그 조도 X 로 간다(원문만으로 가를 수 없음, 시험 _qm 에 고정)
+                # 이 경로가 bare_law_before 결과보다 우선한다(시험 _qr2)
+                pm = _QUOTED_PAREN_RX.search(text, max(0, m_start - _QUOTED_PAREN_WIN), m_start)
+                if pm and norm(pm.group(1)) in byname_id:
+                    bare = norm(pm.group(1))
             if lawname:
                 target = norm(lawname); last_explicit = target
             elif bare:
@@ -1213,6 +1234,12 @@ def _parse_xml_task(task):
     except Exception as e:
         return f, None, f"{f}: {e}"
 
+def dump_jsonl(path, rows, strip=()):
+    """rows 를 받은 순서 그대로 한 줄에 하나씩 쓴다. 정렬하지 않는다: conflict_groups.jsonl 의 n번째 줄 = pair_group n (#55)."""
+    with open(path, "w", encoding="utf-8") as fo:
+        for r in rows:
+            fo.write(json.dumps({k: v for k, v in r.items() if k not in strip}, ensure_ascii=False) + "\n")
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["all"])
@@ -1469,19 +1496,16 @@ def main():
             print(f"        {g} {k} {sc}: {v}")
         cgroups = S.group_conflicts(conflicts)
         print(f"        조문 쌍 그룹 {len(cgroups)}개" + (" (큰 순: " + ", ".join(
-            f"{G['x']['law']} {G['x']['art']}·{G['y']['law']} {G['y']['art']} {G['members']}"
-            for G in sorted(cgroups, key=lambda G: -G["members"])[:3]) + ")" if cgroups else ""))
+            S.pair_label(G) for G in sorted(cgroups, key=lambda G: -G["members"])[:3]) + ")" if cgroups else ""))
         print("        그룹 크기 분포: " + ", ".join(f"≥{k}: {v}" for k, v in sorted(st["group_size"].items())))
         if not a.no_lean:
             ms, nc, nskip = S.emit_checks(conflicts, certs, qconf, typing, a.out, write_if_changed, res_pairs, fines, fconf)
             mods += ms
             print(f"        무모순 인증서 {nc}개 (원자가 많아 건너뜀 {nskip})")
         def dump(name, rows, strip=()):
-            with open(os.path.join(a.out, name), "w", encoding="utf-8") as fo:
-                for r in rows:
-                    fo.write(json.dumps({k: v for k, v in r.items() if k not in strip}, ensure_ascii=False) + "\n")
+            dump_jsonl(os.path.join(a.out, name), rows, strip)
         dump("conflicts.jsonl", conflicts, ("a_full", "b_full"))
-        dump("conflict_groups.jsonl", cgroups)
+        dump("conflict_groups.jsonl", cgroups)  # 반환 순서 그대로 쓴다: n번째 줄 = pair_group n. 여기서 정렬하지 않는다
         dump("resolved.jsonl", res_pairs, ("a_full", "b_full", "g_full", "s_full"))
         dump("quantity_conflicts.jsonl", qconf)
         dump("definition_conflicts.jsonl", dconf)
@@ -1490,7 +1514,9 @@ def main():
         dump("farkas_conflicts.jsonl", fconf)
         rep.update({"conflicts": {f"{g}/{k}/{sc}": v for (g, k, sc), v in cg.items()}, "resolved": len(res_pairs),
                     "quantity_conflicts": len(qconf), "definition_conflicts": len(dconf), "typing_candidates": len(typing),
-                    "group_size": {str(k): v for k, v in st["group_size"].items()}, "capped_pairs": st["capped_pairs"]})
+                    "group_size": {str(k): v for k, v in st["group_size"].items()}, "capped_pairs": st["capped_pairs"],
+                    # conflicts.jsonl 의 pair_group 과 conflict_groups.jsonl 이 같은 판인지 실행 단위로 남긴다 (#55 리뷰)
+                    "conflict_group_schema": S.GROUP_SCHEMA})
         json.dump(rep, open(os.path.join(a.out, "coverage.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1, default=list)
     if not a.no_lean:
         # 샤드: 생성 모듈을 SHARD_MODS 개씩 묶는다. 샤드마다 공리 감사를 따로 돌리므로 한 모듈이 환경 전체를 불러오지 않고,
