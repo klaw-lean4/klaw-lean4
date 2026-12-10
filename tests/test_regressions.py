@@ -216,6 +216,12 @@ for _t in ("중국어로 <img src=a></img>(설명)이", "중국어로 <img src=a
     # 붙였는지와 붙인 뒤 이어지는 글(20자)이 같은지까지 본다 (#58 리뷰)
     _tail = lambda u: u.split("[수식]", 1)[1][:20] if "[수식]" in u else None
     assert ("[수식](" in _lt) == ("[수식](" in _kt) and _tail(_lt) == _tail(_kt), (_t, _lt, _kt)
+# 두 구현이 같게 동작해야 하는 경계 입력: </img> 끼임, 태그 사이 줄바꿈, 속성 값 안의 '>', HTML 주석 안 괄호 (#72)
+# 뒤의 둘은 지금 두 구현 모두 태그 조각·주석을 남긴다. 같은 결과인지만 고정하고, 남는 조각은 #72 에서 센다
+for _t in ("식은 <img src=a></img>(설명)이", "식은 <img src=a>\n</img>\n(설명)이",
+           '식은 <img alt="a>b" src=c>(설명)이', "식은 <img src=a><!-- (주석) -->(설명)이"):
+    assert " ".join(ksem.clean(_t).split()) == _lx.normalize(_t), (_t, ksem.clean(_t), _lx.normalize(_t))
+assert "[수식](설명)" in _lx.normalize("식은 <img src=a>\n</img>\n(설명)이")
 # 의도한 차이: 사이에 <o:p> 가 끼면 ksem 은 붙이고 lexer 는 붙이지 않는다. '<' 없는 원문 글자 '[수식] (' 은 둘 다 그대로
 _t = "중국어로 <img src=a></img><o:p></o:p>(설명)이"
 assert "[수식](설명)" in ksem.clean(_t) and "[수식](설명)" not in _lx.normalize(_t)
