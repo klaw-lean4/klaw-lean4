@@ -17,8 +17,11 @@
 """
 import collections, concurrent.futures as cf, json, os, re, shutil, subprocess, sys, time
 
-LEVEL = {"헌법": 0, "법률": 1, "대통령령": 2, "총리령": 3, "대법원규칙": 2, "국회규칙": 2, "헌법재판소규칙": 2,
-         "중앙선거관리위원회규칙": 2, "감사원규칙": 2}
+# 헌법기관 규칙은 ksem/ksemcheck.py LEVEL 과 같은 3(총리령·부령과 같은 칸)으로 둔다 (#105).
+# 원문(헌법 제108조·제113조제2항·제64조제1항 등)은 '법률에 저촉되지 아니하는 범위'까지만 정하므로 법률 아래라는 점만 확정이다.
+# 대통령령과의 상하는 원문이 정하지 않는다. 두 구현이 어긋나지 않게 tests/test_regressions.py 가 같음을 단언한다.
+LEVEL = {"헌법": 0, "법률": 1, "대통령령": 2, "총리령": 3, "대법원규칙": 3, "국회규칙": 3, "헌법재판소규칙": 3,
+         "중앙선거관리위원회규칙": 3, "감사원규칙": 3}
 DEON = {"OBLIGE": "O", "DIRECTIVE": "O", "DUTY_NOUN": "O", "PROHIBIT": "F", "CANNOT": "F", "PERMIT": "P"}
 OPP = {("O", "F"), ("F", "O"), ("P", "F"), ("F", "P")}
 KMAX = 12
