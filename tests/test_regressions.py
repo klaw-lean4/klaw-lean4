@@ -232,12 +232,26 @@ assert S.group_conflicts(_cs3)[0]["rep"]["a"]["art"] == "제28조 제3항"
 try:
     S.group_conflicts([_c(_n("1", 1000, 1), _n("1", 2000, 1), "Z")]); assert False
 except ValueError as e:
-    assert str(e).startswith("후보 0:"), e  # 어느 후보인지 알린다 (#55 리뷰)
+    assert str(e).startswith("후보 0 ("), e  # 어느 후보인지 알린다 (#55 리뷰)
 # 이름이 같아도 법령 ID 가 다르면 다른 법령이다: 그룹 키와 표시가 같은 기준(law_id)을 쓴다 (#55 리뷰)
 _cs4 = [_c(_n("1", 28000, 1), {**_n("9", 29000, 1), "law_name": "법1"})]
 _g4 = S.group_conflicts(_cs4)[0]
 assert (_g4["x"]["law"], _g4["y"]["law"], _g4["x"]["law_id"], _g4["y"]["law_id"]) == ("법1", "법1", "1", "9"), _g4
 # 한 그룹에 서로 다른 항 쌍이 섞이고, 항 정보 없는(0) 참조도 섞인 경우 (#55 리뷰)
 _cs5 = [_c(_n("1", 28000, 1), _n("1", 29000, 3)), _c(_n("1", 29000, 2), _n("1", 28000, 1)), _c(_n("1", 28000, 0), _n("1", 29000, 3))]
-assert S.group_conflicts(_cs5)[0]["para_pairs"] == [[0, 3], [1, 2], [1, 3]] and len(S.group_conflicts(_cs5)) == 1
+_g5 = S.group_conflicts(_cs5)
+assert _g5[0]["para_pairs"] == [[0, 3], [1, 2], [1, 3]] and len(_g5) == 1
+# 표시: 같은 조면 조 한 번, 같은 법령 두 조, 다른 법령, 항 쌍 (#55 리뷰)
+assert S.pair_label(_gs[0]) == "법1 제28조 2건 [1항-2항]", S.pair_label(_gs[0])
+assert S.pair_label(_g5[0], 2) == "법1 제28조·제29조 3건 [조-3항, 1항-2항 …]", S.pair_label(_g5[0], 2)
+assert S.pair_label(_g4) == "법1 제28조·법1 제29조 1건 [1항-1항]", S.pair_label(_g4)
+# 절단 건수, 등급 키 누락, 직렬화(내부 '_' 키 없음) (#55 리뷰)
+_cs6 = [{**_c(_n("1", 28000, 1), _n("1", 28000, 2)), "readings_truncated": True}]
+assert S.group_conflicts(_cs6)[0]["readings_truncated_count"] == 1
+try:
+    S.group_conflicts([{k: v for k, v in _c(_n("1", 1000, 1), _n("1", 2000, 1)).items() if k != "grade"}]); assert False
+except ValueError as e:
+    assert str(e).startswith("후보 0 ("), e
+import json as _json
+assert not any(k.startswith("_") for G in _gs + _g5 for k in G) and _json.dumps(_gs + _g5, ensure_ascii=False)
 print("ok5")

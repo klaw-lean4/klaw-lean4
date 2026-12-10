@@ -1469,9 +1469,7 @@ def main():
             print(f"        {g} {k} {sc}: {v}")
         cgroups = S.group_conflicts(conflicts)
         print(f"        조문 쌍 그룹 {len(cgroups)}개" + (" (큰 순: " + ", ".join(
-            (f"{G['x']['law']} {G['x']['art']}·{G['y']['art']}" if G['x']['law_id'] == G['y']['law_id'] else
-             f"{G['x']['law']} {G['x']['art']}·{G['y']['law']} {G['y']['art']}") + f" {G['members']}건"
-            for G in sorted(cgroups, key=lambda G: -G["members"])[:3]) + ")" if cgroups else ""))
+            S.pair_label(G) for G in sorted(cgroups, key=lambda G: -G["members"])[:3]) + ")" if cgroups else ""))
         print("        그룹 크기 분포: " + ", ".join(f"≥{k}: {v}" for k, v in sorted(st["group_size"].items())))
         if not a.no_lean:
             ms, nc, nskip = S.emit_checks(conflicts, certs, qconf, typing, a.out, write_if_changed, res_pairs, fines, fconf)

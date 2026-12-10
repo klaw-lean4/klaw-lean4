@@ -1133,8 +1133,9 @@ def group_conflicts(conflicts):
         return (GRADE_ORDER[c["grade"]], bool(c.get("reading_dependent")), bool(c.get("readings_truncated")))
     groups, index = [], {}
     for i, c in enumerate(conflicts):
-        if c["grade"] not in GRADE_ORDER:
-            raise ValueError(f"후보 {i}: 알 수 없는 등급 {c['grade']!r}: GRADE_ORDER 에 없다")
+        if c.get("grade") not in GRADE_ORDER:  # 등급 키가 없어도 같은 실패로 (#55 리뷰)
+            raise ValueError(f"후보 {i} ({c.get('kind')}, {c.get('a', {}).get('art')}): 알 수 없는 등급 "
+                             f"{c.get('grade')!r}: GRADE_ORDER 에 없다")
         a, b = side(c["a_full"]), side(c["b_full"])
         # x·y 순서와 항 쌍 방향을 같은 비교 한 번으로 정한다 (#55 리뷰): -1 이면 a 가 x, 1 이면 b 가 x, 0 이면 같은 조
         o = (a[:2] > b[:2]) - (a[:2] < b[:2])
@@ -1167,8 +1168,20 @@ def group_conflicts(conflicts):
     for n, G in enumerate(out):
         for i in G.pop("_idx"):
             conflicts[i]["pair_group"] = n
-        out[n] = {"pair_group": n, **G}
-    return out
+    # pair_group 번호는 한 실행 안에서만 뜻이 있다(정렬 순서). 실행 사이 대조에는 (x, y, kind, scope)를 쓴다
+    return [{"pair_group": n, **G} for n, G in enumerate(out)]
+
+def pair_label(G, max_pairs=3):
+    """그룹 한 줄 표시: 같은 법령이면 법령명 한 번, 같은 조면 조 한 번, 항 쌍은 앞 max_pairs 개 (#55 리뷰)."""
+    x, y = G["x"], G["y"]
+    if x["law_id"] != y["law_id"]:
+        s = f"{x['law']} {x['art']}·{y['law']} {y['art']}"
+    else:
+        s = f"{x['law']} {x['art']}" + ("" if x["art"] == y["art"] else f"·{y['art']}")
+    pp = [p for p in G.get("para_pairs", []) if any(p)]  # 항 0 = 항 정보 없음(조 단위): 둘 다 0 이면 적지 않는다
+    side = lambda n: f"{n}항" if n else "조"
+    tail = ", ".join(f"{side(a)}-{side(b)}" for a, b in pp[:max_pairs]) + (" …" if len(pp) > max_pairs else "")
+    return s + f" {G['members']}건" + (f" [{tail}]" if pp else "")
 
 # 앞 문장을 받는 지시어 주어·목적어("그 임기", "그 기간", "이를"): 같은 조 밖에서는 무엇을 가리키는지 모른다
 ANAPH_RX = re.compile(r"^\s*(?:그|이)\s+(?!법|영|규칙|조례)")
