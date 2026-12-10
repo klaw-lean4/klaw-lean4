@@ -234,6 +234,13 @@ try:
     S.group_conflicts([_c(_n("1", 1000, 1), _n("1", 2000, 1), "Z")]); assert False
 except ValueError as e:
     assert str(e).startswith("후보 0 ("), e  # 어느 후보인지 알린다 (#55 리뷰)
+# 잘못된 등급이 여럿이면 건수와 앞 5건을 한 번에 알리고, conflicts 는 그대로다 (#55 리뷰)
+_bad = [_c(_n("1", 1000 * k, 1), _n("1", 1000 * k + 500, 1), "Z") for k in range(1, 8)]
+try:
+    S.group_conflicts(_bad); assert False
+except ValueError as e:
+    assert "7건" in str(e) and "후보 4 (" in str(e) and "후보 5 (" not in str(e) and "법1(ID 1)" in str(e), e
+assert not any("pair_group" in c for c in _bad)
 # 이름이 같아도 법령 ID 가 다르면 다른 법령이다: 그룹 키와 표시가 같은 기준(law_id)을 쓴다 (#55 리뷰)
 _cs4 = [_c(_n("1", 28000, 1), {**_n("9", 29000, 1), "law_name": "법1"})]
 _g4 = S.group_conflicts(_cs4)[0]
@@ -243,9 +250,9 @@ _cs5 = [_c(_n("1", 28000, 1), _n("1", 29000, 3)), _c(_n("1", 29000, 2), _n("1", 
 _g5 = S.group_conflicts(_cs5)
 assert _g5[0]["para_pairs"] == [[0, 3], [1, 2], [1, 3]] and len(_g5) == 1
 # 표시: 같은 조면 조 한 번, 같은 법령 두 조, 다른 법령, 항 쌍 (#55 리뷰)
-assert S.pair_label(_gs[0]) == "법1 제28조 2건 [1항-2항]", S.pair_label(_gs[0])
-assert S.pair_label(_g5[0], 2) == "법1 제28조·제29조 3건 [조-3항, 1항-2항 …]", S.pair_label(_g5[0], 2)
-assert S.pair_label(_g4) == "법1(ID 1) 제28조·법1(ID 9) 제29조 1건 [1항-1항]", S.pair_label(_g4)
+assert S.pair_label(_gs[0]) == "법1 제28조 2건 [제1항-제2항]", S.pair_label(_gs[0])
+assert S.pair_label(_g5[0], 2) == "법1 제28조·제29조 3건 [조-제3항, 제1항-제2항 …]", S.pair_label(_g5[0], 2)
+assert S.pair_label(_g4) == "법1(ID 1) 제28조·법1(ID 9) 제29조 1건 [제1항-제1항]", S.pair_label(_g4)
 # 항 정보가 모두 없으면(0-0) 항 쌍 꼬리표를 붙이지 않는다; 대표의 항 쌍과 대표가 그룹 전체인지 (#55 리뷰)
 _g0 = S.group_conflicts([_c(_n("1", 28000, 0), _n("1", 29000, 0))])[0]
 assert S.pair_label(_g5[0], 0) == "법1 제28조·제29조 3건" and _g5[0]["schema"] == S.GROUP_SCHEMA
@@ -259,4 +266,13 @@ try:
 except ValueError as e:
     assert str(e).startswith("후보 0 ("), e
 assert not any(k.startswith("_") for G in _gs + _g5 for k in G) and json.dumps(_gs + _g5, ensure_ascii=False)
+# 파일에 쓴 뒤 n번째 줄이 pair_group n 이고, 후보의 pair_group 이 그 줄의 그룹을 가리킨다 (#55 리뷰)
+import tempfile
+_cs7 = _cs2 + _cs5
+_g7 = S.group_conflicts(_cs7)
+with tempfile.TemporaryDirectory() as _d:
+    klawc.dump_jsonl(os.path.join(_d, "g.jsonl"), _g7)
+    _rows = [json.loads(l) for l in open(os.path.join(_d, "g.jsonl"), encoding="utf-8")]
+assert [r["pair_group"] for r in _rows] == list(range(len(_g7))) and _rows == json.loads(json.dumps(_g7, ensure_ascii=False))
+assert all(_rows[c["pair_group"]]["kind"] == c["kind"] for c in _cs7)
 print("ok5")

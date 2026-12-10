@@ -462,6 +462,7 @@ def law_records(law, res, ctx):
                     keys = sorted({_knp.np_key(x) for x in na["readings"]})
                     if len(keys) > 1:
                         variants = [f"{subj}⟨{unref(k, r.get('refs', []))}⟩" for k in keys]
+            # art 는 정수 조 코드(제N조의M = N*1000+M): group_conflicts 의 x·y 순서와 항 쌍 방향이 이 전제에 기댄다 (#55)
             base = {"law": law["id"], "law_name": law["name"], "level": lv, "fam": fam, "art": r["art"],
                     "para": r["para"], "item": r.get("item", 0), "sent": r["sent"], "role": r["role"], "subj": subj,
                     "act": act, "obj_raw": re.sub(r"\s+", "", ir.get("obj") or "") + (act[act.index("@"):] if "@" in act else ""), "qual": qual, "text": r["text"][:300], "reading": ri, "readings": max(r.get("readings", 1), len(variants)), "truncated": bool(r.get("readings_truncated")) or ntrunc, "anaph_res": bool(r.get("anaph_res")), "folded": bool(r.get("folded")),
@@ -1126,7 +1127,7 @@ def group_conflicts(conflicts):
     후보 자체는 줄이지 않는다: 보고를 읽기 쉽게 할 뿐 판정은 그대로다.
     resolved.jsonl 의 해소 쌍은 세지 않는다: 호출측(klawc.py)이 해소되지 않은 충돌 후보(conflicts)만 넘긴다는 전제다.
     para_pairs 의 항 번호 0 은 "항 정보 없음"(조 단위 참조)을 뜻하는 자리표시다.
-    전제: 등급은 GRADE_ORDER 의 닫힌 집합(AGENTS.md 9: A/B/C/M)이고, 조 번호 art 는 정수 코드다(law_records 가 만든다).
+    전제: 등급은 GRADE_ORDER 의 닫힌 집합(AGENTS.md 9: A/B/C/M)이고, 조 번호 art 는 정수 코드다(law_records 가 만든다. x·y 순서와 항 쌍 방향이 이 전제에 기댄다).
     부수효과: 등급 검사를 모두 통과한 뒤에만 conflicts 의 각 후보에 pair_group 을 써 넣는다(실패하면 conflicts 는 그대로).
     rep 는 대표 후보 하나다. 그룹에 항 쌍이 여럿이면(rep_covers_all=False) rep 만으로 그룹 전체를 대변하지 않는다.
     후보의 필수 키: grade(없거나 모르면 ValueError), kind, scope, a, b, a_full·b_full 의 law·law_name·art.
@@ -1139,11 +1140,16 @@ def group_conflicts(conflicts):
     def rank(c):
         # 대표: 등급이 높은 것, 같은 등급이면 읽기 의존·절단이 없는 것, 그다음 먼저 나온 것 (#51 리뷰)
         return (GRADE_ORDER[c["grade"]], bool(c.get("reading_dependent")), bool(c.get("readings_truncated")))
+    # 등급 검사를 먼저 모두 돌려, 잘못된 후보를 한 번에 알린다(건수와 앞 5건) (#55 리뷰)
+    bad = [i for i, c in enumerate(conflicts) if c.get("grade") not in GRADE_ORDER]  # 등급 키가 없어도 같은 실패로
+    if bad:
+        def where(i):
+            c = conflicts[i]; af = c.get("a_full", {})
+            return (f"후보 {i} ({c.get('kind')}, 법령 {af.get('law_name')}(ID {af.get('law')}) {c.get('a', {}).get('art')}, "
+                    f"등급 {c.get('grade')!r})")
+        raise ValueError("; ".join(map(where, bad[:5])) + f": 알 수 없는 등급 {len(bad)}건, GRADE_ORDER 에 없다")
     groups, index = [], {}
     for i, c in enumerate(conflicts):
-        if c.get("grade") not in GRADE_ORDER:  # 등급 키가 없어도 같은 실패로 (#55 리뷰)
-            raise ValueError(f"후보 {i} ({c.get('kind')}, 법령 {c.get('a_full', {}).get('law')} {c.get('a', {}).get('art')}): 알 수 없는 등급 "
-                             f"{c.get('grade')!r}: GRADE_ORDER 에 없다")
         a, b = side(c["a_full"]), side(c["b_full"])
         # x·y 순서와 항 쌍 방향을 같은 비교 한 번으로 정한다 (#55 리뷰): -1 이면 a 가 x, 1 이면 b 가 x, 0 이면 같은 조
         o = (a[:2] > b[:2]) - (a[:2] < b[:2])
@@ -1181,7 +1187,8 @@ def group_conflicts(conflicts):
     return [{"pair_group": n, **G} for n, G in enumerate(out)]
 
 def pair_label(G, max_pairs=3):
-    """그룹 한 줄 표시: 같은 법령이면 법령명 한 번, 같은 조면 조 한 번, 항 쌍은 앞 max_pairs 개 (#55 리뷰)."""
+    """그룹 한 줄 표시: 같은 법령이면 법령명 한 번, 같은 조면 조 한 번, 항 쌍은 앞 max_pairs 개 (#55 리뷰).
+    group_conflicts 가 돌려준 레코드만 받는다(members 가 건수인 것). 항 표기는 rep 와 같은 '제N항'이다."""
     x, y = G["x"], G["y"]
     if x["law_id"] != y["law_id"]:
         # 이름이 같은 다른 법령은 법령 ID 를 붙여 가른다 (#55 리뷰)
@@ -1191,11 +1198,11 @@ def pair_label(G, max_pairs=3):
         s = f"{x['law']} {x['art']}" + ("" if x["art"] == y["art"] else f"·{y['art']}")
     pp = [p for p in G.get("para_pairs", []) if any(p)]  # 항 0 = 항 정보 없음(조 단위): 둘 다 0 이면 적지 않는다
     def para_side(n):
-        return f"{n}항" if n else "조"
+        return f"제{n}항" if n else "조"
     if not pp or max_pairs <= 0:
         return s + f" {G['members']}건"
     tail = ", ".join(f"{para_side(a)}-{para_side(b)}" for a, b in pp[:max_pairs]) + (" …" if len(pp) > max_pairs else "")
-    return s + f" {G['members']}건" + (f" [{tail}]" if pp else "")
+    return s + f" {G['members']}건 [{tail}]"
 
 # 앞 문장을 받는 지시어 주어·목적어("그 임기", "그 기간", "이를"): 같은 조 밖에서는 무엇을 가리키는지 모른다
 ANAPH_RX = re.compile(r"^\s*(?:그|이)\s+(?!법|영|규칙|조례)")

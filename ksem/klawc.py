@@ -1213,6 +1213,12 @@ def _parse_xml_task(task):
     except Exception as e:
         return f, None, f"{f}: {e}"
 
+def dump_jsonl(path, rows, strip=()):
+    """rows 를 받은 순서 그대로 한 줄에 하나씩 쓴다. 정렬하지 않는다: conflict_groups.jsonl 의 n번째 줄 = pair_group n (#55)."""
+    with open(path, "w", encoding="utf-8") as fo:
+        for r in rows:
+            fo.write(json.dumps({k: v for k, v in r.items() if k not in strip}, ensure_ascii=False) + "\n")
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["all"])
@@ -1476,9 +1482,7 @@ def main():
             mods += ms
             print(f"        무모순 인증서 {nc}개 (원자가 많아 건너뜀 {nskip})")
         def dump(name, rows, strip=()):
-            with open(os.path.join(a.out, name), "w", encoding="utf-8") as fo:
-                for r in rows:
-                    fo.write(json.dumps({k: v for k, v in r.items() if k not in strip}, ensure_ascii=False) + "\n")
+            dump_jsonl(os.path.join(a.out, name), rows, strip)
         dump("conflicts.jsonl", conflicts, ("a_full", "b_full"))
         dump("conflict_groups.jsonl", cgroups)  # 반환 순서 그대로 쓴다: n번째 줄 = pair_group n. 여기서 정렬하지 않는다
         dump("resolved.jsonl", res_pairs, ("a_full", "b_full", "g_full", "s_full"))
@@ -1489,7 +1493,9 @@ def main():
         dump("farkas_conflicts.jsonl", fconf)
         rep.update({"conflicts": {f"{g}/{k}/{sc}": v for (g, k, sc), v in cg.items()}, "resolved": len(res_pairs),
                     "quantity_conflicts": len(qconf), "definition_conflicts": len(dconf), "typing_candidates": len(typing),
-                    "group_size": {str(k): v for k, v in st["group_size"].items()}, "capped_pairs": st["capped_pairs"]})
+                    "group_size": {str(k): v for k, v in st["group_size"].items()}, "capped_pairs": st["capped_pairs"],
+                    # conflicts.jsonl 의 pair_group 과 conflict_groups.jsonl 이 같은 판인지 실행 단위로 남긴다 (#55 리뷰)
+                    "conflict_group_schema": S.GROUP_SCHEMA})
         json.dump(rep, open(os.path.join(a.out, "coverage.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1, default=list)
     if not a.no_lean:
         # 샤드: 생성 모듈을 SHARD_MODS 개씩 묶는다. 샤드마다 공리 감사를 따로 돌리므로 한 모듈이 환경 전체를 불러오지 않고,
