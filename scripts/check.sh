@@ -110,6 +110,7 @@ queue_check "합성 견본 벤치마크" python3 -I tests/test_benchmark.py
 queue_check "성능 동치 시험" python3 -I tests/test_perf_equiv.py
 queue_check "세율 구간 시험" python3 -I ksem/ktax.py
 queue_check "과태료 상한 시험" python3 ksem/kcap.py
+queue_check "국세·지방세 위치 대응 시험" python3 ksem/kmirror.py
 wait_checks
 phase_end
 
@@ -162,7 +163,7 @@ python3 scripts/render_review.py --diff "$out" "$out" --out "$out/DIFF.md" > "$o
   || { cat "$out/diff.log"; record_failure "스냅샷 차이 보고서"; }
 phase_end
 
-phase_start "6b. 세법 견본: 누진 구간표와 위임 한도"
+phase_start "6b. 세법 견본: 누진 구간표, 위임 한도, 국세↔지방 위치 대응"
 tx="$tmp_root/tax"
 mkdir -p "$tx"
 python3 ksem/klawc.py all --raw tests/samples/sample_tax --out "$tx" --no-sem > "$tx/log.txt" 2>&1 \
@@ -182,6 +183,18 @@ assert [(c['what'], c['ok']) for c in cs] == [('비율', False), ('금액', True
 " "$tx/caps.jsonl" || record_failure "견본 위임 한도 (비율 40% > 한도 30% 1건만 위반)"
 grep -q "theorem over_0" "$tx/lean/KLawC/Caps.lean" && grep -q "theorem kept_ok" "$tx/lean/KLawC/Caps.lean" \
   || record_failure "위임 한도 정리 생성"
+python3 -I -c "
+import json, sys
+ms = [json.loads(l) for l in open(sys.argv[1], encoding='utf-8')]
+bad = sorted({(m['label'], m['check']) for m in ms if not m['ok']})
+assert bad == [('제137조의2', 'local'), ('제137조의2', 'share'), ('제153조', 'local'), ('제97조의2', 'local'), ('제97조의2', 'national')], bad
+assert sum(not m['ok'] for m in ms) == 8, ms
+assert all(m['ok'] for m in ms if m['label'] == '제93조') and not any(m['label'] == '제113조의3' for m in ms), ms
+p153 = [m for m in ms if m['label'] == '제153조']
+assert [m['ok'] for m in p153] == [True, True, False, False] and all(m['how'] == 'position' for m in p153), p153
+" "$tx/mirrors.jsonl" || record_failure "견본 국세 대응 (위치로 제153조 고용 한도 40%·30% 어긋남)"
+grep -q "theorem kept_ok" "$tx/lean/KLawC/Mirrors.lean" && [ "$(grep -c "theorem unmatched_" "$tx/lean/KLawC/Mirrors.lean")" = 8 ] \
+  || record_failure "국세 대응 정리 생성"
 grep -q "theorem L000009_t0_ok" "$tx/lean/KLawC/Brackets/L000009.lean" && grep -q "theorem L000009_t1_jump_0" "$tx/lean/KLawC/Brackets/L000009.lean" \
   || record_failure "구간표 정리 생성"
 phase_end
