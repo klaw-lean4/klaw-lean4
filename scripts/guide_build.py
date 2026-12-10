@@ -198,7 +198,8 @@ def write_stubs(td):
             r = subprocess.run([kpse, name + ".sty"], capture_output=True, text=True)
             found = bool(r.stdout.strip())
         if not found:
-            open(os.path.join(td, name + ".sty"), "w", encoding="utf-8").write(body)
+            with open(os.path.join(td, name + ".sty"), "w", encoding="utf-8") as f:
+                f.write(body)
             out.append(name)
     return out
 
