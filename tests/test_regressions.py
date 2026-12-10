@@ -189,6 +189,23 @@ assert ksem.analyze_text("<img src=\"a.jpg\"></img>,") == []
 assert [x["ok"] for x in ksem.analyze_text("위원은 <img src=\"a.jpg\"></img> 에 따라 신고하여야 한다.")] == [True]
 # 위헌결정 뒤 개정 표지가 있는 조는 '현행 원문에 남음'과 따로 센다 (#8, #33 리뷰)
 import tempfile
+# XML 조문 본문 안의 개정 지시문이 다른 조문 번호로 시작해도 현재 조문 본문을 자르지 않는다.
+_xml_body = ('제1조(개정) 다음과 같이 개정한다.\n'
+             '  제9조제3항 전단 중 "가"를 "나"로 한다.\n'
+             '  제13조 중 "다"를 "라"로 한다.')
+_xml = ('<법령><기본정보><법령ID>1</법령ID><법령명_한글>견본</법령명_한글></기본정보>'
+        '<조문><조문단위><조문번호>1</조문번호><조문여부>조문</조문여부>'
+        f'<조문내용>{_xml_body}</조문내용></조문단위></조문></법령>')
+with tempfile.TemporaryDirectory() as _xml_dir:
+    _xml_path = os.path.join(_xml_dir, "amendment.xml")
+    with open(_xml_path, "w", encoding="utf-8") as _xml_file:
+        _xml_file.write(_xml)
+    _xml_law = klawc.parse_law_xml(_xml_path)
+_xml_article = _xml_law["articles"][0]
+assert len(_xml_law["articles"]) == 1 and _xml_article["code"] == 1000, _xml_law["articles"]
+assert klawc.norm(_xml_article["text"]) == klawc.norm(_xml_body), _xml_article
+assert _xml_law["roundtrip_checked"] == _xml_law["roundtrip_ok"] == 1, _xml_law
+
 _DETC_KINDS = {"unconstitutionalInForce", "unconstitutionalAmendedAfter"}
 def _detc(xml, arts, snap="20261209"):
     with tempfile.TemporaryDirectory() as td:
