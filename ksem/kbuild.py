@@ -18,7 +18,7 @@ up(대상) 의 정의:
 결과는 klawc.py all 과 같은 파일이고, 실행 기록은 OUT/build_status.json 에 남는다.
 같은 OUT 을 두 실행이 동시에 쓰지 않도록 OUT/.kbuild.lock 을 잡는다(다른 OUT 은 동시에 돌아도 된다).
 """
-import argparse, fcntl, json, os, pickle, re, subprocess, sys, tempfile, time
+import argparse, shutil, fcntl, json, os, pickle, re, subprocess, sys, tempfile, time
 from collections import defaultdict
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -110,7 +110,8 @@ def find_targets(spec, meta):
 
 # ---------------------------------------------------------------- 기준 빌드 읽기
 def load_base(base):
-    """전체 빌드 출력(state.json, _parse_cache.pkl)에서 간선, 문서 메타, ID→파일을 읽는다."""
+    """전체 빌드 출력(state.json, _parse_cache.pkl)에서 간선, 문서 메타, ID→파일, 그 빌드의 인자를 읽는다.
+    인자는 klawc args_sig: [판, raw, part, context, date, eff_date, detc, no_lean, no_sem]."""
     import klawc, ksemcheck
     sp = os.path.join(base, "state.json")
     if not os.path.exists(sp):
@@ -143,7 +144,9 @@ def load_base(base):
             l = klawc.parse_law_xml(f, is_ctx=True)
             name, kind = l["name"], l["kind"]
         meta[i] = {"name": name, "kind": kind, "level": ksemcheck.level_of(kind, name), "file": f}
-    return st["edges"], meta
+    sig = st.get("args_sig") or []
+    base_args = {"date": sig[4] if len(sig) > 4 else "", "detc": sig[6] if len(sig) > 6 else ""}
+    return st["edges"], meta, base_args
 
 
 # ---------------------------------------------------------------- 실행
@@ -227,13 +230,19 @@ def cmd_full(a):
 
 
 def cmd_slice(a):
-    edges, meta = load_base(a.base)
+    edges, meta, base_args = load_base(a.base)
+    # 기준일과 헌재결정례는 기준 빌드의 것을 이어받는다. 다르면 시행 전 조문 집합이 달라 기준과 견줄 수 없다 (#79 리뷰).
+    # --date 를 주면 그 날짜로 덮어쓰되 기준과 다르다고 알린다
+    date = a.date or base_args["date"]
+    if a.date and base_args["date"] and a.date != base_args["date"]:
+        print(f"[kbuild] 주의: --date {a.date} 가 기준 빌드의 기준일 {base_args['date']} 와 다릅니다. 결과를 기준과 그대로 견줄 수 없습니다", flush=True)
+    detc = base_args["detc"]
     targets = find_targets(a.target, meta)
     sl, ctx = upward_slice(targets, [tuple(e) for e in edges], meta, down=a.down)
     rows = sorted(sl, key=lambda i: (meta[i]["level"], meta[i]["name"], i))
     plan = {"base": os.path.abspath(a.base), "target": a.target, "target_ids": targets, "down": a.down,
             "slice": [{"id": i, "name": meta[i]["name"], "level": meta[i]["level"]} for i in rows],
-            "context_count": len(ctx)}
+            "context_count": len(ctx), "date": date, "detc": detc}
     print(f"[kbuild] 대상 {', '.join(meta[t]['name'] for t in targets)} → 묶음 {len(sl)}개, 문맥 {len(ctx)}개")
     for r in plan["slice"]:
         print(f"         L{r['level']} {r['name']} ({r['id']})")
@@ -241,15 +250,19 @@ def cmd_slice(a):
         return
     run = Run(a.out, "slice", plan)
     # klawc 는 디렉터리를 받으므로, 묶음과 문맥 파일을 심볼릭 링크로 모은 임시 디렉터리를 만든다(OUT 아래, 실행마다 새로)
+    # 실행이 끝나면 지운다 (#79 리뷰: 반복 실행에 stage-* 가 쌓였다)
     stage = tempfile.mkdtemp(prefix="stage-", dir=a.out)
-    raw_d, ctx_d = os.path.join(stage, "raw"), os.path.join(stage, "ctx")
-    for d, ids in ((raw_d, sl), (ctx_d, ctx)):
-        os.makedirs(d)
-        for k, i in enumerate(sorted(ids)):
-            f = os.path.abspath(meta[i]["file"])
-            os.symlink(f, os.path.join(d, f"{k:06d}_{os.path.basename(f)}"))
-    extra = (["--date", a.date] if a.date else [])
-    run.step("slice", klawc_cmd([raw_d], os.path.join(a.out, "build"), a, context=[ctx_d] if ctx else (), extra=extra))
+    try:
+        raw_d, ctx_d = os.path.join(stage, "raw"), os.path.join(stage, "ctx")
+        for d, ids in ((raw_d, sl), (ctx_d, ctx)):
+            os.makedirs(d)
+            for k, i in enumerate(sorted(ids)):
+                f = os.path.abspath(meta[i]["file"])
+                os.symlink(f, os.path.join(d, f"{k:06d}_{os.path.basename(f)}"))
+        extra = (["--date", date] if date else []) + (["--detc", detc] if detc else [])
+        run.step("slice", klawc_cmd([raw_d], os.path.join(a.out, "build"), a, context=[ctx_d] if ctx else (), extra=extra))
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
     if a.lake and not a.no_lean:
         lake_step(run, os.path.join(a.out, "build", "lean"))
     run.finish()
@@ -262,7 +275,7 @@ def main(argv=None):
         p = sub.add_parser(name)
         p.add_argument("--out", required=True)
         p.add_argument("--jobs", type=int, default=0)
-        p.add_argument("--date", default="", help="기준일 YYYYMMDD (full 은 스냅샷 디렉터리 이름에서 읽음)")
+        p.add_argument("--date", default="", help="기준일 YYYYMMDD (full 은 스냅샷 디렉터리 이름에서, slice 는 기준 빌드에서 읽음)")
         p.add_argument("--no-lean", action="store_true")
         p.add_argument("--no-sem", action="store_true")
         p.add_argument("--lake", action="store_true", help="생성한 Lean 프로젝트를 lake build 까지")

@@ -48,6 +48,17 @@ with tempfile.TemporaryDirectory() as d:
     assert st2["result"] == "ok" and sorted(x["name"] for x in st2["slice"]) == ["정보공개시험법", "정보공개시험법 시행령"], st2
     summ = json.load(open(os.path.join(out2, "build", "summary.json"), encoding="utf-8"))
     assert summ["laws"] == 2, summ
+    # 기준 빌드의 기준일을 이어받고(#79 리뷰), 실행 뒤 stage-* 를 남기지 않는다
+    assert st2["date"] == "20261209", st2
+    sst = json.load(open(os.path.join(out2, "build", "state.json"), encoding="utf-8"))
+    assert sst["args_sig"][4] == "20261209", sst["args_sig"]
+    assert not [x for x in os.listdir(out2) if x.startswith("stage-")], os.listdir(out2)
+    # --date 로 덮어쓰면 그 날짜를 쓰고 다르다고 알린다
+    out3 = os.path.join(d, "out3")
+    r3 = subprocess.run(py + ["slice", "--base", os.path.join(out, "law"), "--target", "000004", "--out", out3, "--no-lean", "--date", "20300101"],
+                        check=True, capture_output=True, text=True)
+    assert "기준일 20261209 와 다릅니다" in r3.stdout, r3.stdout
+    assert json.load(open(os.path.join(out3, "build", "state.json"), encoding="utf-8"))["args_sig"][4] == "20300101"
     # 같은 OUT 에 두 번째 실행이 겹치면 잠금으로 막는다
     import fcntl
     with open(os.path.join(out2, ".kbuild.lock"), "w") as lk:
