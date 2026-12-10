@@ -100,6 +100,8 @@ def roundtrip(ir, strict=True):
     if not res:
         return "fail", g
     keys = {key(x, strict) for r in res for x in r.get("ir", [])}
+    if strict and "unknown_tag" in ir_defects(ir):
+        return "mismatch", g  # 생성문에서 역할 표지가 빠졌으므로 칸이 같아도 ok 로 세지 않는다 (#68 리뷰)
     return ("ok" if key(ir, strict) in keys else "mismatch"), g
 
 def main():

@@ -261,4 +261,8 @@ assert _rt.key(dict(_ia, args=["SUBJ:갑"])) == _rt.key(dict(_ia, args=["NOM:갑
 # 조사 없는 표지(BARE)는 무표지 인자와 같은 칸, 모르는 표지는 결함으로 센다 (#68 리뷰)
 assert _rt.key(dict(_ia, args=["BARE:3년간"])) == _rt.key(dict(_ia, args=["3년간"]))
 assert "unknown_tag" in _rt.ir_defects(dict(_ia, args=["XYZ:갑"])) and "unknown_tag" not in _rt.ir_defects(dict(_ia, args=["BARE:갑"]))
+# 모르는 표지가 든 IR 은 엄격 판정에서 ok 가 아니다 (#68 리뷰: 역할 정보가 빠진 문장이 ok 로 집계되던 것)
+# 고치기 전에는 이 IR 이 ok 였다 (표지 XYZ 가 무표지 칸으로 맞춰져서)
+_iu = {"subj": "시장", "obj": "결과", "verb": "통지하", "mod": "OBL", "conds": [], "args": ["XYZ:지체 없이"]}
+assert _rt.roundtrip(_iu)[0] != "ok", _rt.roundtrip(_iu)
 print("ok6")
