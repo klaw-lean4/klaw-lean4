@@ -1,9 +1,11 @@
 name: close-fixed-issues
 # PR 본문의 닫기 키워드(Fixes #n 등)는 기본 브랜치(main)에 머지될 때만 GitHub가 처리한다.
 # develop으로 머지된 PR도 같은 이슈를 닫도록 한다 (#101). Refs #n 은 닫지 않는다.
-# pull_request_target 은 base 쪽 워크플로를 쓰고, PR 코드는 체크아웃하지 않는다(스크립트만 base 에서 읽음).
+# pull_request_target 은 쓰지 않는다. GitHub가 그 워크플로를 기본 브랜치(main)에서만 가져오고(2025-11-07 변경),
+# 공개 저장소에서는 2026-12-02부터 정책으로 허용해야 돈다. pull_request 는 머지 커밋의 워크플로를 쓰므로
+# develop 에 있으면 바로 동작한다. 포크 PR 은 읽기 전용 토큰이라 닫지 못하니 손으로 닫는다.
 on:
-  pull_request_target:
+  pull_request:
     types: [closed]
     branches: [develop]
 permissions:
@@ -18,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.ref }}
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
           sparse-checkout: .github/scripts
       - uses: actions/github-script@v7
         with:
