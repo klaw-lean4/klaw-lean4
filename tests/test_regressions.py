@@ -186,6 +186,9 @@ assert _lx.FORMULA_PAREN.pattern == ksem.FORMULA_PAREN.pattern
 # 그림 뒤 다음 항목 번호는 붙이지 않는다, 스마트태그 st1: 는 지운다 (#58 서버 집계)
 assert "[수식](1)" not in ksem.clean("식은 <img src=a>\n(1) 대상행위") and "[수식](가)" not in ksem.clean("식은 <img src=a> (가) 대상")
 assert "[수식](ⅰ)" not in ksem.clean("식은 <img src=a> (ⅰ) 먼저") and "[수식](Ⅳ)" not in ksem.clean("식은 <img src=a> (Ⅳ) 다음")
+# 한 글자 음절 전체(가~힣)와 세 자리 번호까지 제외한다. 두 글자 이상은 설명이라 붙인다 (#58 리뷰)
+assert "[수식](한)" not in ksem.clean("식은 <img src=a> (한) 대상") and "[수식](123)" not in ksem.clean("식은 <img src=a> (123) 대상")
+assert "[수식](한도)" in ksem.clean("식은 <img src=a> (한도)") and "[수식](1234)" in ksem.clean("식은 <img src=a> (1234)")
 assert ksem.clean("<st1:time Hour=\"9\">9시</st1:time>까지") == "9시 까지"  # 다른 태그처럼 공백 한 칸으로 바뀜
 print("ok3")
 
