@@ -180,8 +180,12 @@ for _t in ("중국어로 <img src=a></img>(설명)이", "중국어로 <img src=a
 _t = "중국어로 <img src=a></img><o:p></o:p>(설명)이"
 assert "[수식](설명)" in ksem.clean(_t) and "[수식](설명)" not in _lx.normalize(_t)
 assert "[수식] (설명)" in ksem.clean("값은 [수식] (설명)이다") and "[수식] (설명)" in _lx.normalize("값은 [수식] (설명)이다")
+assert "[수식](설명)" in ksem.clean("값 <br> [수식] (설명)") and "[수식](설명)" in _lx.normalize("값 <br> [수식] (설명)")
+# 두 구현의 결합 패턴은 같은 문자열이다(의도한 차이는 태그 제거 단계뿐). 한쪽만 고치면 여기서 걸린다 (#58 리뷰)
+assert _lx.FORMULA_PAREN.pattern == ksem.FORMULA_PAREN.pattern
 # 그림 뒤 다음 항목 번호는 붙이지 않는다, 스마트태그 st1: 는 지운다 (#58 서버 집계)
 assert "[수식](1)" not in ksem.clean("식은 <img src=a>\n(1) 대상행위") and "[수식](가)" not in ksem.clean("식은 <img src=a> (가) 대상")
+assert "[수식](ⅰ)" not in ksem.clean("식은 <img src=a> (ⅰ) 먼저") and "[수식](Ⅳ)" not in ksem.clean("식은 <img src=a> (Ⅳ) 다음")
 assert ksem.clean("<st1:time Hour=\"9\">9시</st1:time>까지") == "9시 까지"  # 다른 태그처럼 공백 한 칸으로 바뀜
 print("ok3")
 
