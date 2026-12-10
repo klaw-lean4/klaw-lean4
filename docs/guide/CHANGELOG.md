@@ -5,6 +5,12 @@ Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
 ## 2026-12-10
 
+- [trust-and-limits] `check.sh` 생성 프로젝트 replay와 CI 원본 전체 `kernel-replay`의 검사 범위를 구분합니다. (#96)
+- [trust-and-limits] Clarified the distinct replay scope of the generated project in `check.sh` and CI's full original-kernel `kernel-replay`. (#96)
+- [quickstart-and-ops] 실패 시 `CHECK_KEEP_TMP=1`로 검사 로그와 임시 산출물을 보존하는 방법을 설명합니다. (#96)
+- [quickstart-and-ops] Documented retaining check logs and temporary artifacts after failures with `CHECK_KEEP_TMP=1`. (#96)
+- [quickstart-and-ops] `check.sh`의 단계별 시간·실패 집계, Python 시험 병렬도 설정과 `CHECK OK`의 범위를 설명합니다. (#96)
+- [quickstart-and-ops] Documented `check.sh` phase timings, aggregated failures, Python test parallelism, and the scope of `CHECK OK`. (#96)
 - [전체 / all] PR #103 2차 리뷰 반영: `guide-pdf` CI는 `--strict` 대신 기본 검사(형식·짝·색인 오류만 실패, 신선도는 경고)와 `--check-pdf`(PDF 해시만 엄격 검사)를 쓰도록 바꾸고, `scripts/guide_check.py`가 `merge-base --is-ancestor`로 `basis_commit`의 조상 여부를 확인하게 했으며, squash 머지 안전성을 위해 `basis_commit`을 `develop` 커밋 `a43b421102dd`로 고정했습니다. (#98)
 - [all] Addressed PR #103 2nd review: switched `guide-pdf` CI from `--strict` to default + `--check-pdf` so staleness remains a non-fatal warning, added `merge-base --is-ancestor` check in `scripts/guide_check.py`, and kept `basis_commit` on `develop` commit `a43b421102dd` for squash-merge safety. (#98)
 - [전체·2장 / all·law-basics] PR #103 리뷰 반영: PDF를 저장소에 커밋하지 않고 `.github/workflows/guide-pdf.yml` CI 산출물로 전환(대안 1, `docs/guide/pdf/`는 `.gitignore`), `scripts/guide_check.py`의 신선도 검사에서 같은 커밋이 해당 장 파일도 함께 고친 경우를 제외, 2장에 헌법기관 규칙(대법원규칙·국회규칙·헌법재판소규칙 등)의 `LEVEL` 순위 차이를 보충, 관련 장의 `basis_commit`을 `0e101e7f697b`로 맞췄습니다. (#98)

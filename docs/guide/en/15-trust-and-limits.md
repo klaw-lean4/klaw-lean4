@@ -3,9 +3,9 @@ id: trust-and-limits
 order: 15
 lang: en
 title: Trust Boundaries and Limitations
-summary: The Trusted Computing Base (TCB), why '0 Grade B contradictions' reflects granularity rather than perfection, readings_truncated (K=12), fidelity/roundtrip rates, open-textured areas, and check.sh stages.
+summary: The Trusted Computing Base (TCB), why '0 Grade B contradictions' reflects granularity rather than perfection, readings_truncated (K=12), fidelity/roundtrip rates, open-textured areas, and the respective kernel replay scopes of check.sh and CI.
 updated: 2026-12-10
-basis_commit: a43b421102dd
+basis_commit: 2d5c41d4b3e9
 sources:
   - docs/RIGOR.md
   - docs/ROADMAP.md
@@ -41,4 +41,6 @@ On the 4,506-statute baseline (`docs/RIGOR.md` §12), only **0.2% (1 of 435)** o
 
 ## 4. `scripts/check.sh` Safety Net
 
-Before any PR merges, `scripts/check.sh` runs: (1) banned-token scan, (2) `opaque` location check, (3) root-import check, (4) 12 Python test suites, (5) `lean/` build + `#audit_axioms`, (6/6b/6c) end-to-end builds & recall checks on `sample`, `sample_tax`, and `sample_checks`, (7) `pilot/` build, (7b/7c) Farkas & Datalog kernel cross-checks, (8) `-- REVIEW: #N` tag check, and (9) Lean warning log.
+Before any PR merges, `scripts/check.sh` runs: (1) banned-token scan, (2) `opaque` location check, (3) root-import check, (4) 12 Python test suites, (5) `lean/` build + `#audit_axioms`, (6/6b/6c) end-to-end builds & recall checks on `sample`, `sample_tax`, and `sample_checks`—including fresh replay of the copied `Core/`, `Theories/`, and generated code—(7) `pilot/` build, (7b/7c) Farkas & Datalog kernel cross-checks, (8) `-- REVIEW: #N` tag check, and (9) Lean warning log.
+
+The separate CI `kernel-replay` job runs `lake env leanchecker --fresh KLawC` on the original kernel. The generated sample project does not copy source-only `Audit.lean` or `Examples/Yaksa.lean`; CI's separate job rechecks them.
