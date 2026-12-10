@@ -315,8 +315,10 @@ _QNAME_MAX = 80  # 「」 안 이름의 최대 길이
 LAWNAME_RX = re.compile(r"「([^」]{1,%d})」" % _QNAME_MAX)
 # 조문 바로 앞이 '「X」(' (#61). '$'는 search(text, pos, m_start)의 endpos(=조문 시작)에서 맞는다.
 _QUOTED_PAREN_RX = re.compile(r"「([^」]{1,%d})」\s*[（(]\s*$" % _QNAME_MAX)
-# 위 정규식을 찾을 창: '「' + 이름 + '」' + '(' 에 괄호 앞뒤 공백 합계 최대 7자. _QNAME_MAX 에서 따라 바뀐다
-_QUOTED_PAREN_WIN = _QNAME_MAX + 10
+# 위 정규식을 찾을 창: '「' + 이름 + '」' + '(' (3자) 에 괄호 앞뒤 공백 합계 최대 _QPAREN_WS_MAX 자.
+# 정규식의 \s* 는 제한이 없고, 공백 상한은 이 창 크기가 정한다(넘으면 연결하지 않음, 시험 _qw)
+_QPAREN_WS_MAX = 7
+_QUOTED_PAREN_WIN = _QNAME_MAX + 3 + _QPAREN_WS_MAX
 BARE_LAW = re.compile(r"((?:[가-힣ㆍ·]+\s?){1,8}?)\s*$")
 QUOTED = re.compile(r'"[^"\n]{1,200}?"|“[^“”]{1,200}?”|‘[^‘’]{1,200}?’')
 
