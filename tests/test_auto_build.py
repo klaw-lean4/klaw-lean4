@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -54,6 +55,46 @@ with tempfile.TemporaryDirectory() as td:
     )
     assert rc == 0
     assert marker.read_text(encoding="utf-8") == "ran"
+    previous_log = auto_build.run_command.last_log
+    rc = auto_build.run_command([str(root / "missing-command")], root)
+    assert rc == 127
+    assert not previous_log.exists()
+    assert "실행 파일을 찾을 수 없습니다" in auto_build.run_command.last_log.read_text(
+        encoding="utf-8"
+    )
+
+with tempfile.TemporaryDirectory() as td:
+    root = Path(td)
+    log = root / "failure.log"
+    log.write_text("build failed\n", encoding="utf-8")
+
+    def missing_gh(command, **kwargs):
+        if command[0] == "git":
+            return subprocess.CompletedProcess(command, 0, stdout="test\n", stderr="")
+        raise FileNotFoundError("gh")
+
+    with mock.patch.object(auto_build.subprocess, "run", side_effect=missing_gh):
+        assert not auto_build.register_failure_issue(log, ["bash"], 1, "124")
+    with mock.patch.object(
+        auto_build.subprocess, "run", side_effect=FileNotFoundError("git")
+    ):
+        body = auto_build.format_failure_issue(log, ["bash"], 1)
+    assert "- 브랜치: `unknown`" in body
+
+with tempfile.TemporaryDirectory() as td:
+    root = Path(td)
+    log = root / "failure.log"
+    log.write_text("build failed\n", encoding="utf-8")
+
+    def malformed_issue_list(command, **kwargs):
+        if command[0] == "git":
+            return subprocess.CompletedProcess(command, 0, stdout="test\n", stderr="")
+        return subprocess.CompletedProcess(command, 0, stdout="{}", stderr="")
+
+    with mock.patch.object(
+        auto_build.subprocess, "run", side_effect=malformed_issue_list
+    ):
+        assert not auto_build.register_failure_issue(log, ["bash"], 1, None)
 
 with tempfile.TemporaryDirectory() as td:
     log = Path(td) / "failure.log"
@@ -228,6 +269,54 @@ with tempfile.TemporaryDirectory() as td:
     assert "`묵시적 특별규정`: **2건**" in report
     assert "`묵시적 특별규정`: **4건**" not in report
     assert "| old |" not in report
+
+with tempfile.TemporaryDirectory() as td:
+    corpus_out = Path(td)
+    law_admrul = corpus_out / "law_admrul"
+    law_admrul.mkdir()
+    for shard_name in ("p00", "p01"):
+        shard = law_admrul / shard_name
+        shard.mkdir()
+        (shard / "summary.json").write_text(
+            json.dumps({
+                "laws": 9,
+                "refs": 10,
+                "refs_ok": 8,
+                "roundtrip_checked": 7,
+                "roundtrip_ok": 6,
+                "faults": {"A/danglingArticle": 2},
+            }),
+            encoding="utf-8",
+        )
+        (shard / "coverage.json").write_text(
+            '{"units": 5, "parsed": 4}',
+            encoding="utf-8",
+        )
+        (shard / "lake.log").write_text(
+            "info: axiom audit ok: 12 declarations\n",
+            encoding="utf-8",
+        )
+        for filename in (
+            "conflicts.jsonl",
+            "resolved.jsonl",
+            "quantity_conflicts.jsonl",
+            "definition_conflicts.jsonl",
+            "typing.jsonl",
+        ):
+            (shard / filename).write_text("", encoding="utf-8")
+    metrics = auto_build._corpus_metrics(corpus_out, "law")
+    assert metrics["laws"] == 9
+    assert metrics["refs"] == 20
+    assert metrics["structural_faults"] == 4
+    assert metrics["audit_declarations"] == 24
+    (law_admrul / "p02").mkdir()
+    assert auto_build._corpus_metrics(corpus_out, "law") == {}
+    try:
+        auto_build._format_corpus_row("test", {})
+    except ValueError as exc:
+        assert "laws" in str(exc)
+    else:
+        raise AssertionError("missing corpus metrics should fail explicitly")
 
 assert auto_build.mode_command("lean", {"lean/KLawC/Core.lean"})[0:2] == [
     "bash",

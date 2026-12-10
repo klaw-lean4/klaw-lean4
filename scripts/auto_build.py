@@ -82,6 +82,12 @@ def wait_for_stable_snapshot(
 
 def run_command(command: Sequence[str], cwd: Path) -> int:
     """빌드 명령을 실행하고 종료 코드를 돌려준다."""
+    previous_log = getattr(run_command, "last_log", None)
+    if previous_log is not None:
+        try:
+            previous_log.unlink(missing_ok=True)
+        except OSError as exc:
+            print(f"== 이전 자동 빌드 로그 정리 실패: {exc}", flush=True)
     print(f"\n== 자동 빌드 시작: {' '.join(command)}", flush=True)
     started = time.monotonic()
     log_file = tempfile.NamedTemporaryFile(
@@ -97,21 +103,33 @@ def run_command(command: Sequence[str], cwd: Path) -> int:
         env = os.environ.copy()
         if command == ["bash", "scripts/check.sh"]:
             env["CHECK_JOBS"] = env.get("CHECK_JOBS", "4")
-        process = subprocess.Popen(
-            command,
-            cwd=cwd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-            env=env,
-        )
-        assert process.stdout is not None
-        with log_path.open("w", encoding="utf-8") as log:
-            for line in process.stdout:
-                print(line, end="", flush=True)
-                log.write(line)
-        returncode = process.wait()
+        try:
+            process = subprocess.Popen(
+                command,
+                cwd=cwd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                env=env,
+            )
+        except FileNotFoundError as exc:
+            returncode = 127
+            message = f"실행 파일을 찾을 수 없습니다 ({command[0]}): {exc}\n"
+            print(f"== 오류: {message.rstrip()}", flush=True)
+            log_path.write_text(message, encoding="utf-8")
+        except OSError as exc:
+            returncode = 1
+            message = f"명령 실행 중 시스템 오류: {exc}\n"
+            print(f"== 오류: {message.rstrip()}", flush=True)
+            log_path.write_text(message, encoding="utf-8")
+        else:
+            assert process.stdout is not None
+            with log_path.open("w", encoding="utf-8") as log:
+                for line in process.stdout:
+                    print(line, end="", flush=True)
+                    log.write(line)
+            returncode = process.wait()
     except KeyboardInterrupt:
         if "process" in locals() and process.poll() is None:
             process.terminate()
@@ -227,9 +245,19 @@ def update_readme_build_report(
 def _read_json(path: Path) -> dict:
     if not path.is_file():
         return {}
-    with path.open(encoding="utf-8") as file:
-        value = json.load(file)
-    return value if isinstance(value, dict) else {}
+    try:
+        with path.open(encoding="utf-8") as file:
+            value = json.load(file)
+    except json.JSONDecodeError as exc:
+        print(f"== 코퍼스 통계 JSON을 읽지 못했습니다: {path.name}: {exc}", flush=True)
+        return {}
+    except OSError as exc:
+        print(f"== 코퍼스 통계 파일을 읽지 못했습니다: {path.name}: {exc}", flush=True)
+        return {}
+    if not isinstance(value, dict):
+        print(f"== 코퍼스 통계 JSON 형식이 객체가 아닙니다: {path.name}", flush=True)
+        return {}
+    return value
 
 
 def _count_jsonl(path: Path) -> int:
@@ -265,8 +293,8 @@ def _corpus_metrics(out: Path, name: str) -> dict[str, int | float]:
     coverage = _read_json(directory / "coverage.json")
     if not summary:
         shards = sorted(path for path in directory.glob("p*") if path.is_dir())
-        shard_metrics = [_corpus_metrics(out / name, shard.name) for shard in shards]
-        if not shard_metrics:
+        shard_metrics = [_corpus_metrics(directory, shard.name) for shard in shards]
+        if not shard_metrics or any(not metrics for metrics in shard_metrics):
             return {}
         additive = (
             "refs",
@@ -282,7 +310,14 @@ def _corpus_metrics(out: Path, name: str) -> dict[str, int | float]:
             "typing_candidates",
             "audit_declarations",
         )
-        combined = {key: sum(int(row[key]) for row in shard_metrics) for key in additive}
+        required = (*additive, "laws", "roundtrip_checked", "roundtrip_ok")
+        if any(any(key not in row for key in required) for row in shard_metrics):
+            print(f"== 코퍼스 샤드 통계에 필수 항목이 없습니다: {directory}", flush=True)
+            return {}
+        combined = {
+            key: sum(int(row.get(key, 0)) for row in shard_metrics)
+            for key in additive
+        }
         combined["laws"] = int(shard_metrics[0]["laws"])
         combined["roundtrip_checked"] = int(shard_metrics[0]["roundtrip_checked"])
         combined["roundtrip_ok"] = int(shard_metrics[0]["roundtrip_ok"])
@@ -312,6 +347,25 @@ def _corpus_metrics(out: Path, name: str) -> dict[str, int | float]:
 
 
 def _format_corpus_row(label: str, metrics: Mapping[str, int | float]) -> str:
+    required = (
+        "laws",
+        "refs",
+        "refs_ok",
+        "roundtrip_checked",
+        "roundtrip_ok",
+        "units",
+        "parsed",
+        "structural_faults",
+        "conflicts",
+        "resolved",
+        "quantity_conflicts",
+        "definition_conflicts",
+        "delegation_candidates",
+        "typing_candidates",
+    )
+    missing = [key for key in required if key not in metrics]
+    if missing:
+        raise ValueError(f"코퍼스 메트릭 항목이 없습니다: {', '.join(missing)}")
     laws = int(metrics["laws"])
     refs = int(metrics["refs"])
     refs_ok = int(metrics["refs_ok"])
@@ -517,13 +571,17 @@ def format_failure_issue(log_path: Path, command: Sequence[str], elapsed: float)
     if len(excerpt) > 60000:
         excerpt = excerpt[-60000:]
         excerpt = "... 앞부분 생략 ...\n" + excerpt
-    branch = subprocess.run(
-        ["git", "branch", "--show-current"],
-        cwd=ROOT,
-        text=True,
-        capture_output=True,
-        check=False,
-    ).stdout.strip()
+    try:
+        branch = subprocess.run(
+            ["git", "branch", "--show-current"],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+        ).stdout.strip()
+    except OSError as exc:
+        print(f"== 현재 브랜치를 확인할 수 없습니다: {exc}", flush=True)
+        branch = "unknown"
     timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
     return (
         "## 자동 빌드 실패\n\n"
@@ -620,9 +678,16 @@ def register_failure_issue(
                 capture_output=True,
                 check=False,
             )
+            last_result = listed
             if listed.returncode == 0:
                 try:
-                    for issue in json.loads(listed.stdout):
+                    issues = json.loads(listed.stdout)
+                    if not isinstance(issues, list) or any(
+                        not isinstance(issue, dict) for issue in issues
+                    ):
+                        print("== 실패 추적 이슈 목록의 JSON 형식이 올바르지 않습니다.", flush=True)
+                        return False
+                    for issue in issues:
                         if issue.get("title") == title:
                             number = str(issue["number"])
                             result = subprocess.run(
@@ -637,8 +702,9 @@ def register_failure_issue(
                                 print(f"== 실패 로그 이슈 #{number}에 등록", flush=True)
                                 return True
                             break
-                except json.JSONDecodeError:
-                    pass
+                except json.JSONDecodeError as exc:
+                    print(f"== 실패 추적 이슈 목록을 읽지 못했습니다: {exc}", flush=True)
+                    return False
 
             created = subprocess.run(
                 ["gh", "issue", "create", "--title", title, "--body-file", body_file.name],
@@ -656,8 +722,17 @@ def register_failure_issue(
         if last_result is not None and last_result.returncode != 0:
             print(last_result.stderr.strip(), flush=True)
         return False
+    except FileNotFoundError:
+        print("== GitHub CLI(gh)가 설치되어 있지 않아 실패 로그를 등록할 수 없습니다.", flush=True)
+        return False
+    except OSError as exc:
+        print(f"== 실패 로그 이슈 등록 중 시스템 오류: {exc}", flush=True)
+        return False
     finally:
-        Path(body_file.name).unlink(missing_ok=True)
+        try:
+            Path(body_file.name).unlink(missing_ok=True)
+        except OSError as exc:
+            print(f"== 실패 이슈 임시 파일 정리 실패: {exc}", flush=True)
 
 
 def changed_files(
@@ -760,14 +835,19 @@ def corpus_python(configured: str | None) -> str:
     python = configured or os.environ.get("KLAW_PYTHON")
     if not python:
         venv_python = ROOT / ".venv" / "bin" / "python"
+        if not venv_python.is_file():
+            venv_python = ROOT / ".venv" / "Scripts" / "python.exe"
         python = str(venv_python) if venv_python.is_file() else sys.executable
-    result = subprocess.run(
-        [python, "-c", "import kiwipiepy"],
-        cwd=ROOT,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            [python, "-c", "import kiwipiepy"],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise RuntimeError(f"Python 실행 파일을 시작할 수 없습니다: {python}: {exc}") from exc
     if result.returncode != 0:
         raise RuntimeError(
             f"전체 코퍼스 분석에는 requirements.txt의 의존성이 필요합니다. "
