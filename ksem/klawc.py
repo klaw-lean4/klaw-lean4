@@ -1240,7 +1240,12 @@ def dump_jsonl(path, rows, strip=()):
         for r in rows:
             fo.write(json.dumps({k: v for k, v in r.items() if k not in strip}, ensure_ascii=False) + "\n")
 
-def main():
+# ── 빌드 단계 (#82) ──────────────────────────────────────────────────────────
+# 한 번의 빌드는 Build 하나에 입력과 단계 사이 산출물을 모으고, 단계 함수를 차례로 부른다.
+# 단계는 STAGES 순서대로 돌고, True 를 돌려주는 단계에서 멈춘다(증분 빌드의 "변경 없음").
+# 전체·부분·증분 빌드는 같은 단계를 다른 입력(파일 목록, 인자)으로 부르는 것이다.
+
+def make_parser():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["all"])
     ap.add_argument("--raw", required=True, help="body/*.xml 이 있는 디렉터리들 (쉼표로 여러 개)")
@@ -1253,81 +1258,122 @@ def main():
     ap.add_argument("--part", default="", help="N/K: 법령 가족 해시로 K 조각 중 N 번째만 검사 (자치법규처럼 큰 코퍼스용)")
     ap.add_argument("--detc", default="", help="헌재결정례 XML 디렉터리들 (쉼표)")
     ap.add_argument("--date", default="", help="스냅샷 날짜 YYYYMMDD (헌법불합치 시한 비교용, 기본: 오늘)")
-    a = ap.parse_args()
+    return ap
+
+def _xml_files(dirs):
     files = []
-    for d in a.raw.split(","):
-        files += sorted(glob.glob(os.path.join(d, "**", "*.xml"), recursive=True))
-    part = tuple(int(x) for x in a.part.split("/")) if a.part else None
-    ctx_files = []
-    for d in a.context.split(","):
+    for d in dirs.split(","):
         if d:
-            ctx_files += sorted(glob.glob(os.path.join(d, "**", "*.xml"), recursive=True))
-    detc_dirs = [d for d in a.detc.split(",") if d]
-    detc_files = []
-    for d in detc_dirs:
-        detc_files += sorted(glob.glob(os.path.join(d, "**", "*.xml"), recursive=True))
-    eff_date = a.date
-    if detc_dirs and not eff_date:
-        import datetime
-        eff_date = datetime.date.today().strftime("%Y%m%d")
-    os.makedirs(a.out, exist_ok=True)
-    state_path = os.path.join(a.out, "state.json")
-    parse_cache_path = os.path.join(a.out, "_parse_cache.pkl")
-    all_files = files + ctx_files
-    hash_files = all_files + detc_files
-    args_sig = [_PIPELINE_VER, a.raw, a.part, a.context, a.date, eff_date, a.detc, bool(a.no_lean), bool(a.no_sem)]
-    outputs_ok = _outputs_ready(a.out, a.no_sem, a.no_lean)
+            files += sorted(glob.glob(os.path.join(d, "**", "*.xml"), recursive=True))
+    return files
 
-    cur_fsha_pre = None
-    # 초고속 증분 무변경 경로: XML 전체 파싱과 resolve 전에 원문 sha256 만 병렬 비교하여 바뀐 파일이 0개이고 인자·코드·출력이 모두 유효하면 즉시 종료
-    if a.incremental and os.path.exists(state_path) and outputs_ok:
-        try:
-            with open(state_path, "rb") as sf:
-                prev_fast = _loads(sf.read())
-            prev_fsha = prev_fast.get("files_sha256")
-            if prev_fsha and prev_fast.get("args_sig") == args_sig:
-                if len(hash_files) >= 32:
-                    with ThreadPoolExecutor(max_workers=min(a.jobs or (os.cpu_count() or 4), 16)) as ex:
-                        cur_fsha_pre = dict(ex.map(_sha256_file, hash_files))
-                else:
-                    cur_fsha_pre = dict(_sha256_file(f) for f in hash_files)
-                if cur_fsha_pre == prev_fsha:
-                    json.dump({"changed": [], "dirty": []}, open(os.path.join(a.out, "incremental.json"), "w", encoding="utf-8"), ensure_ascii=False)
-                    print(f"[incremental] 바뀐 법령 0, 다시 볼 법령(그것을 인용하는 법령 포함) 0 / {len(prev_fast.get('sha256', {}))}")
-                    print("[incremental] 변경 없음: 이전 결과를 그대로 둔다")
-                    return
-        except Exception:
-            cur_fsha_pre = None
+def _sha256_many(paths, jobs):
+    if len(paths) >= 32:
+        with ThreadPoolExecutor(max_workers=min(jobs or (os.cpu_count() or 4), 16)) as ex:
+            return dict(ex.map(_sha256_file, paths))
+    return dict(_sha256_file(f) for f in paths)
 
-    # SHA-256 기반 영구 AST 파싱 캐시: 원문 바이트 해시가 일치하는 법령은 XML 재파싱을 건너뛴다 (mtime 충돌 위험 0)
-    pcache = {}
+class Build:
+    """빌드 한 번의 입력과 단계 사이 산출물.
+
+    입력: 인자 a(make_parser), 검사할 원문 files, 문맥 전용 ctx_files, 헌재결정례 detc_files.
+    files·ctx_files 를 직접 주면 --raw·--context 디렉터리를 훑지 않는다(부분 빌드용). 이때도 args_sig 에는
+    a.raw·a.context 문자열이 들어가므로, 같은 OUT 에 다른 목록을 줄 때는 호출자가 문자열도 다르게 준다.
+    """
+
+    def __init__(self, a, files=None, ctx_files=None):
+        self.a = a
+        self.out = a.out
+        self.jobs = a.jobs or None
+        self.files = _xml_files(a.raw) if files is None else list(files)
+        self.part = tuple(int(x) for x in a.part.split("/")) if a.part else None
+        self.ctx_files = _xml_files(a.context) if ctx_files is None else list(ctx_files)
+        self.detc_dirs = [d for d in a.detc.split(",") if d]
+        self.detc_files = _xml_files(a.detc)
+        self.eff_date = a.date
+        if self.detc_dirs and not self.eff_date:
+            import datetime
+            self.eff_date = datetime.date.today().strftime("%Y%m%d")
+        self.state_path = os.path.join(a.out, "state.json")
+        self.parse_cache_path = os.path.join(a.out, "_parse_cache.pkl")
+        self.all_files = self.files + self.ctx_files
+        self.hash_files = self.all_files + self.detc_files
+        self.args_sig = [_PIPELINE_VER, a.raw, a.part, a.context, a.date, self.eff_date, a.detc, bool(a.no_lean), bool(a.no_sem)]
+        self.outputs_ok = None   # stage_prepare 에서 채운다
+        self.cur_fsha_pre = None  # 원문 파일 → sha256 (미리 계산한 것)
+        self.laws, self.bad, self.dup, self.files_sha256, self.nfuture = [], [], [], {}, 0
+        self.refs = self.deleg = self.junyong = None
+        self.cur_state = None
+        self.faults = self.ok = None
+        self.mods = []
+        self.timings = []  # [(단계 이름, 초)]
+
+    def path(self, name):
+        return os.path.join(self.out, name)
+
+def stage_prepare(b):
+    """출력 디렉터리를 만들고, 이전 출력이 다 있는지 본다."""
+    os.makedirs(b.out, exist_ok=True)
+    b.outputs_ok = _outputs_ready(b.out, b.a.no_sem, b.a.no_lean)
+
+def stage_fast_unchanged(b):
+    """초고속 증분 무변경 경로: XML 전체 파싱과 resolve 전에 원문 sha256 만 병렬 비교하여
+    바뀐 파일이 0개이고 인자·코드·출력이 모두 유효하면 멈춘다."""
+    if not (b.a.incremental and os.path.exists(b.state_path) and b.outputs_ok):
+        return
     try:
-        if os.path.exists(parse_cache_path):
-            with open(parse_cache_path, "rb") as pf:
+        with open(b.state_path, "rb") as sf:
+            prev_fast = _loads(sf.read())
+        prev_fsha = prev_fast.get("files_sha256")
+        if prev_fsha and prev_fast.get("args_sig") == b.args_sig:
+            b.cur_fsha_pre = _sha256_many(b.hash_files, b.a.jobs)
+            if b.cur_fsha_pre == prev_fsha:
+                json.dump({"changed": [], "dirty": []}, open(b.path("incremental.json"), "w", encoding="utf-8"), ensure_ascii=False)
+                print(f"[incremental] 바뀐 법령 0, 다시 볼 법령(그것을 인용하는 법령 포함) 0 / {len(prev_fast.get('sha256', {}))}")
+                print("[incremental] 변경 없음: 이전 결과를 그대로 둔다")
+                return True
+    except Exception:
+        b.cur_fsha_pre = None
+
+def _load_parse_cache(path):
+    try:
+        if os.path.exists(path):
+            with open(path, "rb") as pf:
                 pver, pdata = pickle.load(pf)
             if pver == _PARSE_CACHE_VER and isinstance(pdata, dict):
-                pcache = pdata
+                return pdata
     except Exception:
-        pcache = {}
+        pass
+    return {}
 
-    if pcache and cur_fsha_pre is None:
+def _save_parse_cache(path, pcache):
+    try:
+        tmp_pc = f"{path}.{os.getpid()}.tmp"
+        with open(tmp_pc, "wb") as pf:
+            pickle.dump((_PARSE_CACHE_VER, pcache), pf, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp_pc, path)
+    except Exception:
+        pass
+
+def stage_parse(b):
+    """[1 parse] 원문 XML → 법령 AST. SHA-256 기반 영구 AST 파싱 캐시: 원문 바이트 해시가 일치하는 법령은
+    XML 재파싱을 건너뛴다 (mtime 충돌 위험 0)."""
+    a, part = b.a, b.part
+    pcache = _load_parse_cache(b.parse_cache_path)
+    if pcache and b.cur_fsha_pre is None:
         try:
-            if len(all_files) >= 32:
-                with ThreadPoolExecutor(max_workers=min(a.jobs or (os.cpu_count() or 4), 16)) as ex:
-                    cur_fsha_pre = dict(ex.map(_sha256_file, all_files))
-            else:
-                cur_fsha_pre = dict(_sha256_file(f) for f in all_files)
+            b.cur_fsha_pre = _sha256_many(b.all_files, a.jobs)
         except Exception:
-            cur_fsha_pre = None
+            b.cur_fsha_pre = None
 
-    ctx_set = set(ctx_files)
+    ctx_set = set(b.ctx_files)
     cached_by_file = {}
     used_fshas = set()
     miss_tasks = []
     pcache_dirty = False
-    for f in all_files:
+    for f in b.all_files:
         is_ctx = f in ctx_set
-        f_sha = cur_fsha_pre.get(f) if cur_fsha_pre else None
+        f_sha = b.cur_fsha_pre.get(f) if b.cur_fsha_pre else None
         hit_law = None
         if f_sha and f_sha in pcache:
             lid_c, lname_c, skel_c, full_c = pcache[f_sha]
@@ -1364,9 +1410,8 @@ def main():
             f, l, err = _parse_xml_task(t)
             miss_results[f] = (l, err)
 
-    laws, bad, dup, seen_ids = [], [], [], {}  # bad: 실제 해석 실패, dup: 같은 법령ID 라 건너뛴 파일 (#8)
-    files_sha256 = {}
-    for f in all_files:
+    laws, bad, dup, seen_ids = b.laws, b.bad, b.dup, {}  # bad: 실제 해석 실패, dup: 같은 법령ID 라 건너뛴 파일 (#8)
+    for f in b.all_files:
         if f in cached_by_file:
             l, err = cached_by_file[f], None
         else:
@@ -1385,7 +1430,7 @@ def main():
             bad.append(err)
             continue
         if l is not None:
-            files_sha256[f] = l["sha256"]
+            b.files_sha256[f] = l["sha256"]
         if l and l["id"] and l["id"] in seen_ids:
             dup.append(f"{f}: 법령ID {l['id']} 중복 (먼저 읽은 {seen_ids[l['id']]} 를 쓴다)")
         elif l and l["id"]:
@@ -1395,147 +1440,221 @@ def main():
             bad.append(f)
 
     if pcache_dirty:
-        try:
-            tmp_pc = f"{parse_cache_path}.{os.getpid()}.tmp"
-            with open(tmp_pc, "wb") as pf:
-                pickle.dump((_PARSE_CACHE_VER, pcache), pf, protocol=pickle.HIGHEST_PROTOCOL)
-            os.replace(tmp_pc, parse_cache_path)
-        except Exception:
-            pass
+        _save_parse_cache(b.parse_cache_path, pcache)
 
-    for df in detc_files:
-        if cur_fsha_pre and df in cur_fsha_pre:
-            files_sha256[df] = cur_fsha_pre[df]
+    for df in b.detc_files:
+        if b.cur_fsha_pre and df in b.cur_fsha_pre:
+            b.files_sha256[df] = b.cur_fsha_pre[df]
         elif os.path.exists(df):
-            files_sha256[df] = _sha256_file(df)[1]
+            b.files_sha256[df] = _sha256_file(df)[1]
 
-    nfuture = 0
     if a.date:  # 기준일보다 뒤에 시행되는 조는 문장층 검사에서 뺀다 (지금 시행 중인 조와 짝지어 충돌로 읽지 않게)
         for l in laws:
             for art in l["articles"]:
                 eff = _NON_DIGIT_RX.sub("", art.get("effective", "") or "")
                 if len(eff) == 8 and eff > a.date:
-                    art["future"] = True; nfuture += 1
+                    art["future"] = True; b.nfuture += 1
     nctx = sum(1 for l in laws if l.get("context"))
     print(f"[1 parse] {len(laws) - nctx}개 법령 + 문맥 전용 {nctx}개, 해석 실패 {len(bad)}, 법령ID 중복으로 건너뜀 {len(dup)}")
-    refs, deleg, junyong = resolve(laws, a.jobs or None)
-    print(f"[2 resolve] 인용 {len(refs)}개 (코퍼스 밖 {sum(1 for r in refs if r['dst'] is None)}), 위임 문구 {len(deleg)}, 준용 {len(junyong)}")
-    cur_state = {"sha256": {l["id"]: l["sha256"] for l in laws},
-                 "files_sha256": files_sha256 if not (bad or dup) else None,  # 예전과 같이 중복도 증분 생략 조건
-                 "args_sig": args_sig,
-                 "edges": sorted({(r["src"], r["dst"]) for r in refs if r.get("dst") and r["src"] != r["dst"]})}
-    if a.incremental and os.path.exists(state_path):
-        with open(state_path, "rb") as sf:
-            prev = _loads(sf.read())
-        changed = {lid for lid, h in cur_state["sha256"].items() if prev["sha256"].get(lid) != h} | (set(prev["sha256"]) - set(cur_state["sha256"]))
-        dirty = analysis.remembered_set({tuple(e) for e in prev["edges"]} | {tuple(e) for e in cur_state["edges"]})(changed)
-        json.dump({"changed": sorted(changed), "dirty": sorted(dirty)}, open(os.path.join(a.out, "incremental.json"), "w", encoding="utf-8"), ensure_ascii=False)
-        print(f"[incremental] 바뀐 법령 {len(changed)}, 다시 볼 법령(그것을 인용하는 법령 포함) {len(dirty)} / {len(cur_state['sha256'])}")
-        if (not changed and prev.get("args_sig") == args_sig and outputs_ok
-                and cur_state["files_sha256"] is not None
-                and prev.get("files_sha256") == cur_state["files_sha256"]):
-            print("[incremental] 변경 없음: 이전 결과를 그대로 둔다")
-            return
-    faults, ok = check(laws, refs, deleg, junyong, annex_refs(laws))
-    if detc_dirs:
-        dfs, nd = detc_check(detc_dirs, laws, eff_date)
+
+def stage_resolve(b):
+    """[2 resolve] 인용 링커. 다음 실행이 증분 판정에 쓸 state(원문 해시, 인용 간선)도 여기서 만든다."""
+    b.refs, b.deleg, b.junyong = resolve(b.laws, b.jobs)
+    refs = b.refs
+    print(f"[2 resolve] 인용 {len(refs)}개 (코퍼스 밖 {sum(1 for r in refs if r['dst'] is None)}), 위임 문구 {len(b.deleg)}, 준용 {len(b.junyong)}")
+    b.cur_state = {"sha256": {l["id"]: l["sha256"] for l in b.laws},
+                   "files_sha256": b.files_sha256 if not (b.bad or b.dup) else None,  # 예전과 같이 중복도 증분 생략 조건
+                   "args_sig": b.args_sig,
+                   "edges": sorted({(r["src"], r["dst"]) for r in refs if r.get("dst") and r["src"] != r["dst"]})}
+
+def stage_incremental(b):
+    """[incremental] 이전 state 와 견줘 바뀐 법령과 그것을 (추이적으로) 인용하는 법령을 적는다.
+    법령·원문 파일·인자·출력이 모두 그대로면 멈춘다."""
+    if not (b.a.incremental and os.path.exists(b.state_path)):
+        return
+    with open(b.state_path, "rb") as sf:
+        prev = _loads(sf.read())
+    cur = b.cur_state
+    changed = {lid for lid, h in cur["sha256"].items() if prev["sha256"].get(lid) != h} | (set(prev["sha256"]) - set(cur["sha256"]))
+    dirty = analysis.remembered_set({tuple(e) for e in prev["edges"]} | {tuple(e) for e in cur["edges"]})(changed)
+    json.dump({"changed": sorted(changed), "dirty": sorted(dirty)}, open(b.path("incremental.json"), "w", encoding="utf-8"), ensure_ascii=False)
+    print(f"[incremental] 바뀐 법령 {len(changed)}, 다시 볼 법령(그것을 인용하는 법령 포함) {len(dirty)} / {len(cur['sha256'])}")
+    if (not changed and prev.get("args_sig") == b.args_sig and b.outputs_ok
+            and cur["files_sha256"] is not None
+            and prev.get("files_sha256") == cur["files_sha256"]):
+        print("[incremental] 변경 없음: 이전 결과를 그대로 둔다")
+        return True
+
+def stage_check(b):
+    """[3 check] 구조 검사(+ [3b detc] 헌재결정례 대조). faults.jsonl, summary.json 을 쓴다."""
+    laws = b.laws
+    b.faults, b.ok = check(laws, b.refs, b.deleg, b.junyong, annex_refs(laws))
+    faults = b.faults
+    if b.detc_dirs:
+        dfs, nd = detc_check(b.detc_dirs, laws, b.eff_date)
         faults += dfs
         print(f"[3b detc] 헌재결정례 {nd}건 대조, 위헌·불합치 조문 현존 신호 {len(dfs)}")
     cnt = defaultdict(int)
     for f in faults:
         cnt[(f["grade"], f["kind"])] += 1
-    print(f"[3 check] 유효 인용 {len(ok)}, 진단 {len(faults)}: " + ", ".join(f"{g}/{k} {n}" for (g, k), n in sorted(cnt.items())))
-    os.makedirs(a.out, exist_ok=True)
-    with open(os.path.join(a.out, "faults.jsonl"), "w", encoding="utf-8") as fo:
+    print(f"[3 check] 유효 인용 {len(b.ok)}, 진단 {len(faults)}: " + ", ".join(f"{g}/{k} {n}" for (g, k), n in sorted(cnt.items())))
+    os.makedirs(b.out, exist_ok=True)
+    with open(b.path("faults.jsonl"), "w", encoding="utf-8") as fo:
         for f in faults:
             fo.write(json.dumps(f, ensure_ascii=False) + "\n")
+    bad, dup = b.bad, b.dup
     json.dump({"laws": len(laws), "parse_failed": bad[:200], "parse_failed_count": len(bad),
-               "duplicate_skipped": dup[:200], "duplicate_skipped_count": len(dup), "refs": len(refs),
-               "future_articles_skipped": nfuture,
+               "duplicate_skipped": dup[:200], "duplicate_skipped_count": len(dup), "refs": len(b.refs),
+               "future_articles_skipped": b.nfuture,
                "law_articles": {l["id"]: len(l["articles"]) for l in laws if not l.get("context")},
                "roundtrip_checked": sum(l.get("roundtrip_checked", 0) for l in laws),
                "roundtrip_ok": sum(l.get("roundtrip_ok", 0) for l in laws),
-               "refs_ok": len(ok), "faults": {f"{g}/{k}": n for (g, k), n in cnt.items()}},
-              open(os.path.join(a.out, "summary.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
-    mods = emit(laws, refs, faults, a.out) if not a.no_lean else []
-    if not a.no_lean:
-        print(f"[4 emit] 구조 Lean 모듈 {len(mods)}개")
-    import ktax
-    tabs, tmods, tst = ktax.run(laws, a.out, None if a.no_lean else write_if_changed)
-    mods += tmods
-    import kcap
-    cps, cwhy, cmods = kcap.run(laws, a.out, None if a.no_lean else write_if_changed)
-    mods += cmods
+               "refs_ok": len(b.ok), "faults": {f"{g}/{k}": n for (g, k), n in cnt.items()}},
+              open(b.path("summary.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+
+def stage_emit(b):
+    """[4 emit] 구조 Lean 모듈 (Laws/, Refs/)."""
+    if b.a.no_lean:
+        return
+    b.mods = emit(b.laws, b.refs, b.faults, b.out)
+    print(f"[4 emit] 구조 Lean 모듈 {len(b.mods)}개")
+
+def stage_tables(b):
+    """[4b tax] 누진 구간표, [4c cap] 위임 한도. --no-sem 이어도 돈다."""
+    import ktax, kcap
+    laws, wif = b.laws, (None if b.a.no_lean else write_if_changed)
+    tabs, tmods, tst = ktax.run(laws, b.out, wif)
+    b.mods += tmods
+    cps, cwhy, cmods = kcap.run(laws, b.out, wif)
+    b.mods += cmods
     print(f"[4c cap] 한도를 둔 위임 {len(cps)}쌍 대조, 한도 위반 {sum(not c['ok'] for c in cps)}"
           + (" (짝짓지 못함: " + ", ".join(f"{k} {v}" for k, v in sorted(cwhy.items())) + ")" if cwhy else ""))
     tg = Counter(f"{f['grade']}/{f['kind']}" for t in tabs for f in t["faults"])
     print(f"[4b tax] 누진 구간표 {tst['tables']}개 중 {tst['read']}개 형식화 ({tst['rows']}행, 못 읽은 행 {tst['row_failed']}), "
           f"결함 {tst['faults']}" + (": " + ", ".join(f"{k} {v}" for k, v in sorted(tg.items())) if tg else ""))
-    if not a.no_sem:
-        import ksemcheck as S, time
-        t0 = time.time()
-        total, errs, cached, typing = S.run_sem([l for l in laws if not l.get("context")], a.out, a.jobs or None, chains := S.delegation_chains(laws, refs))
-        npj = S.propagate_junyong(laws, junyong, a.out, chains)
-        print(f"[5b junyong] 치환을 갖춘 준용 {npj}건의 규범을 호출 지점으로 옮김")
-        rep = S.coverage(total, errs)
-        print(f"[5 sem] 문장·항목 {rep['units']}개 중 {rep['parsed']}개를 IR 로 ({rep['coverage']*100:.2f}%), "
-              f"모호 {rep['ambiguous']}개, 캐시 재사용 법령 {cached}, 법령 오류 {len(errs)}  ({time.time()-t0:.0f}초)")
-        for u, c in rep["by_unit"].items():
-            print(f"        {u:8s} {c['ok']:>9} / {c['ok']+c['fail']:<9} {c['rate']*100:6.2f}%")
-        print("        실패 사유: " + ", ".join(f"{k} {v}" for k, v in rep["fail_reason"].items()))
-        t0 = time.time()
-        conflicts, res_pairs, certs, qconf, dconf, fconf, st = S.run_checks(a.out, a.jobs or None)
-        import kfine
-        fines = kfine.check_fines(laws, S.level_of, units)
-        print(f"[7 fine] 과태료 금액 {len(fines)}개 대조, 상한 초과 {sum(1 for f in fines if f['amount'] > f['cap'])}")
-        cg = Counter((c["grade"], c["kind"], c["scope"]) for c in conflicts)
-        print(f"[7 check] 규범 충돌 후보 {len(conflicts)} (상한 초과로 개수만 센 쌍 {st['capped_pairs']}), "
-              f"기본 논리·배타 조건으로 해소 {len(res_pairs)}, 수치 불일치 {len(qconf)}, 정의 불일치 {len(dconf)}, "
-              f"법률유보 후보 {len(typing)}, 기한 모순 {len(fconf)}  ({time.time()-t0:.0f}초)")
-        for (g, k, sc), v in sorted(cg.items()):
-            print(f"        {g} {k} {sc}: {v}")
-        cgroups = S.group_conflicts(conflicts)
-        print(f"        조문 쌍 그룹 {len(cgroups)}개" + (" (큰 순: " + ", ".join(
-            S.pair_label(G) for G in sorted(cgroups, key=lambda G: -G["members"])[:3]) + ")" if cgroups else ""))
-        print("        그룹 크기 분포: " + ", ".join(f"≥{k}: {v}" for k, v in sorted(st["group_size"].items())))
-        if not a.no_lean:
-            ms, nc, nskip = S.emit_checks(conflicts, certs, qconf, typing, a.out, write_if_changed, res_pairs, fines, fconf)
-            mods += ms
-            print(f"        무모순 인증서 {nc}개 (원자가 많아 건너뜀 {nskip})")
-        def dump(name, rows, strip=()):
-            dump_jsonl(os.path.join(a.out, name), rows, strip)
-        dump("conflicts.jsonl", conflicts, ("a_full", "b_full"))
-        dump("conflict_groups.jsonl", cgroups)  # 반환 순서 그대로 쓴다: n번째 줄 = pair_group n. 여기서 정렬하지 않는다
-        dump("resolved.jsonl", res_pairs, ("a_full", "b_full", "g_full", "s_full"))
-        dump("quantity_conflicts.jsonl", qconf)
-        dump("definition_conflicts.jsonl", dconf)
-        dump("typing.jsonl", typing)
-        dump("fines.jsonl", fines)
-        dump("farkas_conflicts.jsonl", fconf)
-        rep.update({"conflicts": {f"{g}/{k}/{sc}": v for (g, k, sc), v in cg.items()}, "resolved": len(res_pairs),
-                    "quantity_conflicts": len(qconf), "definition_conflicts": len(dconf), "typing_candidates": len(typing),
-                    "group_size": {str(k): v for k, v in st["group_size"].items()}, "capped_pairs": st["capped_pairs"],
-                    # conflicts.jsonl 의 pair_group 과 conflict_groups.jsonl 이 같은 판인지 실행 단위로 남긴다 (#55 리뷰)
-                    "conflict_group_schema": S.GROUP_SCHEMA})
-        json.dump(rep, open(os.path.join(a.out, "coverage.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1, default=list)
-    if not a.no_lean:
-        # 샤드: 생성 모듈을 SHARD_MODS 개씩 묶는다. 샤드마다 공리 감사를 따로 돌리므로 한 모듈이 환경 전체를 불러오지 않고,
-        # lake 가 샤드를 병렬로 빌드한다. 감사 대상은 그 샤드가 (추이적으로) 불러온 KLawC 선언 전부다.
-        core = [m for m in mods if m in ("KLawC.Core", "KLawC.Theories")]
-        rest = [m for m in mods if m not in core]
-        shards = []
-        keep_shards = set()
-        shards_dir = os.path.join(a.out, "lean", "KLawC", "Shards")
-        for i in range(0, max(len(rest), 1), SHARD_MODS):
-            name = f"S{i // SHARD_MODS:03d}"
-            keep_shards.add(f"{name}.lean")
-            body = ["import KLawC.AuditCmd"] + [f"import {m}" for m in core + rest[i: i + SHARD_MODS]] + ["", "#audit_axioms"]
-            write_if_changed(os.path.join(shards_dir, f"{name}.lean"), "\n".join(body) + "\n")
-            shards.append(f"KLawC.Shards.{name}")
-        _prune_stale_lean(shards_dir, keep_shards)
-        write_if_changed(os.path.join(a.out, "lean", "KLawC.lean"), "\n".join(f"import {m}" for m in core + shards) + "\n")
-        print(f"[emit] Lean 모듈 {len(mods)}개, 샤드 {len(shards)}개 → {os.path.join(a.out, 'lean')}  (lake build 로 커널 검사, 바뀐 모듈만 다시 빌드)")
-    json.dump(cur_state, open(state_path, "w", encoding="utf-8"), ensure_ascii=False)
+
+def stage_sem(b):
+    """[5 sem] 문장층 IR (+ [5b junyong] 준용 규범을 호출 지점으로). 결과는 b.rep 와 OUT/sem/ 캐시."""
+    if b.a.no_sem:
+        return
+    import ksemcheck as S, time
+    t0 = time.time()
+    laws = b.laws
+    chains = S.delegation_chains(laws, b.refs)
+    total, errs, cached, b.typing = S.run_sem([l for l in laws if not l.get("context")], b.out, b.jobs, chains)
+    npj = S.propagate_junyong(laws, b.junyong, b.out, chains)
+    print(f"[5b junyong] 치환을 갖춘 준용 {npj}건의 규범을 호출 지점으로 옮김")
+    rep = b.rep = S.coverage(total, errs)
+    print(f"[5 sem] 문장·항목 {rep['units']}개 중 {rep['parsed']}개를 IR 로 ({rep['coverage']*100:.2f}%), "
+          f"모호 {rep['ambiguous']}개, 캐시 재사용 법령 {cached}, 법령 오류 {len(errs)}  ({time.time()-t0:.0f}초)")
+    for u, c in rep["by_unit"].items():
+        print(f"        {u:8s} {c['ok']:>9} / {c['ok']+c['fail']:<9} {c['rate']*100:6.2f}%")
+    print("        실패 사유: " + ", ".join(f"{k} {v}" for k, v in rep["fail_reason"].items()))
+
+def stage_norm_checks(b):
+    """[7 fine]·[7 check] 규범 IR 검사, 해소, 검사용 Lean, *.jsonl 과 coverage.json."""
+    if b.a.no_sem:
+        return
+    import ksemcheck as S, time, kfine
+    t0 = time.time()
+    conflicts, res_pairs, certs, qconf, dconf, fconf, st = S.run_checks(b.out, b.jobs)
+    typing = b.typing
+    fines = kfine.check_fines(b.laws, S.level_of, units)
+    print(f"[7 fine] 과태료 금액 {len(fines)}개 대조, 상한 초과 {sum(1 for f in fines if f['amount'] > f['cap'])}")
+    cg = Counter((c["grade"], c["kind"], c["scope"]) for c in conflicts)
+    print(f"[7 check] 규범 충돌 후보 {len(conflicts)} (상한 초과로 개수만 센 쌍 {st['capped_pairs']}), "
+          f"기본 논리·배타 조건으로 해소 {len(res_pairs)}, 수치 불일치 {len(qconf)}, 정의 불일치 {len(dconf)}, "
+          f"법률유보 후보 {len(typing)}, 기한 모순 {len(fconf)}  ({time.time()-t0:.0f}초)")
+    for (g, k, sc), v in sorted(cg.items()):
+        print(f"        {g} {k} {sc}: {v}")
+    cgroups = S.group_conflicts(conflicts)
+    print(f"        조문 쌍 그룹 {len(cgroups)}개" + (" (큰 순: " + ", ".join(
+        S.pair_label(G) for G in sorted(cgroups, key=lambda G: -G["members"])[:3]) + ")" if cgroups else ""))
+    print("        그룹 크기 분포: " + ", ".join(f"≥{k}: {v}" for k, v in sorted(st["group_size"].items())))
+    if not b.a.no_lean:
+        ms, nc, nskip = S.emit_checks(conflicts, certs, qconf, typing, b.out, write_if_changed, res_pairs, fines, fconf)
+        b.mods += ms
+        print(f"        무모순 인증서 {nc}개 (원자가 많아 건너뜀 {nskip})")
+    def dump(name, rows, strip=()):
+        dump_jsonl(b.path(name), rows, strip)
+    dump("conflicts.jsonl", conflicts, ("a_full", "b_full"))
+    dump("conflict_groups.jsonl", cgroups)  # 반환 순서 그대로 쓴다: n번째 줄 = pair_group n. 여기서 정렬하지 않는다
+    dump("resolved.jsonl", res_pairs, ("a_full", "b_full", "g_full", "s_full"))
+    dump("quantity_conflicts.jsonl", qconf)
+    dump("definition_conflicts.jsonl", dconf)
+    dump("typing.jsonl", typing)
+    dump("fines.jsonl", fines)
+    dump("farkas_conflicts.jsonl", fconf)
+    rep = b.rep
+    rep.update({"conflicts": {f"{g}/{k}/{sc}": v for (g, k, sc), v in cg.items()}, "resolved": len(res_pairs),
+                "quantity_conflicts": len(qconf), "definition_conflicts": len(dconf), "typing_candidates": len(typing),
+                "group_size": {str(k): v for k, v in st["group_size"].items()}, "capped_pairs": st["capped_pairs"],
+                # conflicts.jsonl 의 pair_group 과 conflict_groups.jsonl 이 같은 판인지 실행 단위로 남긴다 (#55 리뷰)
+                "conflict_group_schema": S.GROUP_SCHEMA})
+    json.dump(rep, open(b.path("coverage.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1, default=list)
+
+def stage_shards(b):
+    """[emit] 샤드: 생성 모듈을 SHARD_MODS 개씩 묶는다. 샤드마다 공리 감사를 따로 돌리므로 한 모듈이 환경 전체를
+    불러오지 않고, lake 가 샤드를 병렬로 빌드한다. 감사 대상은 그 샤드가 (추이적으로) 불러온 KLawC 선언 전부다."""
+    if b.a.no_lean:
+        return
+    mods = b.mods
+    core = [m for m in mods if m in ("KLawC.Core", "KLawC.Theories")]
+    rest = [m for m in mods if m not in core]
+    shards = []
+    keep_shards = set()
+    shards_dir = os.path.join(b.out, "lean", "KLawC", "Shards")
+    for i in range(0, max(len(rest), 1), SHARD_MODS):
+        name = f"S{i // SHARD_MODS:03d}"
+        keep_shards.add(f"{name}.lean")
+        body = ["import KLawC.AuditCmd"] + [f"import {m}" for m in core + rest[i: i + SHARD_MODS]] + ["", "#audit_axioms"]
+        write_if_changed(os.path.join(shards_dir, f"{name}.lean"), "\n".join(body) + "\n")
+        shards.append(f"KLawC.Shards.{name}")
+    _prune_stale_lean(shards_dir, keep_shards)
+    write_if_changed(os.path.join(b.out, "lean", "KLawC.lean"), "\n".join(f"import {m}" for m in core + shards) + "\n")
+    print(f"[emit] Lean 모듈 {len(mods)}개, 샤드 {len(shards)}개 → {os.path.join(b.out, 'lean')}  (lake build 로 커널 검사, 바뀐 모듈만 다시 빌드)")
+
+def stage_state(b):
+    """다음 증분 실행이 견줄 state.json 을 쓴다. 모든 단계가 끝난 뒤에만 쓴다."""
+    json.dump(b.cur_state, open(b.state_path, "w", encoding="utf-8"), ensure_ascii=False)
+
+STAGES = [
+    ("prepare", stage_prepare),
+    ("fast_unchanged", stage_fast_unchanged),
+    ("parse", stage_parse),
+    ("resolve", stage_resolve),
+    ("incremental", stage_incremental),
+    ("check", stage_check),
+    ("emit", stage_emit),
+    ("tables", stage_tables),
+    ("sem", stage_sem),
+    ("norm_checks", stage_norm_checks),
+    ("shards", stage_shards),
+    ("state", stage_state),
+]
+
+def run_build(b, stages=STAGES):
+    """단계를 차례로 돌린다. 단계마다 걸린 시간을 b.timings 에 적고 OUT/build_stages.json 에 남긴다.
+    True 를 돌려준 단계에서 멈추고 그 단계 이름을 돌려준다(끝까지 돌면 None)."""
+    import time
+    stopped = None
+    try:
+        for name, fn in stages:
+            t0 = time.time()
+            stop = fn(b)
+            b.timings.append((name, round(time.time() - t0, 3)))
+            if stop:
+                stopped = name
+                break
+    finally:
+        if os.path.isdir(b.out):
+            json.dump({"stages": [{"name": n, "seconds": s} for n, s in b.timings], "stopped_at": stopped,
+                       "completed": stopped is not None or len(b.timings) == len(stages)},
+                      open(b.path("build_stages.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    return stopped
+
+def main(argv=None):
+    run_build(Build(make_parser().parse_args(argv)))
 
 if __name__ == "__main__":
     main()
