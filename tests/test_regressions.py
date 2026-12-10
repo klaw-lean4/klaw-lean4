@@ -171,7 +171,7 @@ assert "<x:y>" in ksem.clean("값이 <x:y> 이면")
 assert "[수식](이 상품은 중국 수출용임)" in ksem.clean("중국어로 <img src=\"a.jpg\"></img><o:p></o:p>(이 상품은 중국 수출용임)이 표기되어야 한다.")
 # N-버전 동작 대조: 태그가 끼지 않은 입력에서는 compiler lexer 와 ksem 이 같은 자리에서 붙인다 (#58 리뷰)
 for _t in ("중국어로 <img src=a></img>(설명)이", "중국어로 <img src=a></img>\n  (설명)이", "값 <img src=a>  (단위: 원)",
-           "식은 <img src=a>\n(1) 대상행위", "식은 <img src=a> (가) 대상"):
+           "식은 <img src=a>\n(1) 대상행위", "식은 <img src=a> (가) 대상", "식은 <img src=a> (ⅰ) 먼저"):
     _lt, _kt = _lx.normalize(_t), " ".join(ksem.clean(_t).split())
     # 붙였는지와 붙인 뒤 이어지는 글(20자)이 같은지까지 본다 (#58 리뷰)
     _tail = lambda u: u.split("[수식]", 1)[1][:20] if "[수식]" in u else None
