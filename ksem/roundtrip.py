@@ -3,7 +3,7 @@
 사람 판단 없이 번역 충실도의 필요조건을 잰다. 원문 표면 대조(fidelity.py)와 달리, 파서가 자기 출력의
 뜻을 같은 모양으로 다시 읽는지(파서 ∘ 생성기 = 항등) 본다. 실패한 문장은 정규화 규칙 갱신의 입력이 된다.
 
-실행: python3 ksem/roundtrip.py BUILD_DIR [--limit N]
+실행: python3 ksem/roundtrip.py BUILD_DIR [--limit N] [--loose]
 """
 import glob, json, os, re, sys
 from collections import Counter
@@ -18,7 +18,8 @@ def josa(word, with_b, without_b):
     b = ksem.batchim(word[-1]) if word else -1
     return with_b if b > 0 else without_b
 
-TAG_RX = re.compile(r"^(SUBJ|NOM|OBJ|DAT|INS|COM|TOP):(.*)$")
+# 역할 표지는 문법이 정한 대문자 이름 전부(BARE 등 조사 없는 것 포함). 모르는 표지는 조사 없이 낸다.
+TAG_RX = re.compile(r"^([A-Z]{2,6}):(.*)$")
 TAG_JOSA = {"SUBJ": "NOM", "NOM": "NOM", "OBJ": "OBJ", "DAT": "DAT", "INS": "INS", "COM": "COM", "TOP": "TOP"}
 
 def plain(np):
@@ -30,7 +31,7 @@ def render_arg(a):
     if not m:
         return plain(a)
     t = plain(m.group(2))
-    return t + ksem.josa(t, TAG_JOSA[m.group(1)])
+    return t + ksem.josa(t, TAG_JOSA.get(m.group(1), m.group(1)))
 
 def ir_defects(ir):
     """IR 자체의 결함 표지 (생성기와 무관): 내용 없는 조건 조각, 동사 조각이 든 논항, 남은 역할 표지."""
@@ -51,23 +52,35 @@ def generate(ir):
     subj = plain(ir["subj"])
     parts = []
     for c in ir.get("conds", []):
-        c = c.strip()
+        c = plain(c)  # 묶음 괄호를 남기면 다시 파싱할 때 괄호 부분이 빠진다 (#62)
         parts.append(c + ("에는" if re.search(r"(?:경우|때)$", c) else ""))
     parts.append(subj + josa(subj, "은", "는"))
-    parts += [render_arg(a) for a in ir.get("args", []) if a and a.strip()]
+    # 대상을 인자보다 먼저 쓴다. 인자 뒤에 대상을 쓰면 "신청인에 … 그 결과를"이 대상 하나로 다시 읽힌다 (#62)
     if ir.get("obj"):
         o = plain(ir["obj"])
         parts.append(o + josa(o, "을", "를"))
+    parts += [render_arg(a) for a in ir.get("args", []) if a and a.strip()]
     stem = v[:-1]
     pred = v + ENDING[mod] if mod in ("OBL", "PROH") else stem + ENDING[mod]
     parts.append(pred)
     return " ".join(parts) + "."
 
-def key(ir):
-    return (K.norm_np(ir.get("subj")), K.norm_np(ir.get("obj")), K.lemma(ir.get("verb", "")), ir.get("mod"),
-            tuple(sorted(K.cond_atom(c)[0] for c in ir.get("conds", []))))
+def norm_arg(a):
+    """인자 칸 비교용: 표지(SUBJ는 NOM으로 맞춤)와 묶음 표지를 걷은 명사구."""
+    m = TAG_RX.match((a or "").strip())
+    if not m:
+        return ("", K.norm_np(plain(a)))
+    t = m.group(1)
+    return ("NOM" if t == "SUBJ" else t, K.norm_np(plain(m.group(2))))
 
-def roundtrip(ir):
+def key(ir, strict=True):
+    """비교 칸. strict는 인자 칸(args)도 칸 안 순서 없이 비교한다. 느슨한 판정은 args를 보지 않아
+    인자 경계가 합쳐지거나 갈려도 ok가 된다 (#62)."""
+    k = (K.norm_np(ir.get("subj")), K.norm_np(ir.get("obj")), K.lemma(ir.get("verb", "")), ir.get("mod"),
+         tuple(sorted(K.cond_atom(c)[0] for c in ir.get("conds", []))))
+    return k + (tuple(sorted(norm_arg(a) for a in ir.get("args", []) if a and a.strip())),) if strict else k
+
+def roundtrip(ir, strict=True):
     """(상태, 생성문). 상태: skip | ok | mismatch | fail(재파싱 실패)."""
     g = generate(ir)
     if g is None:
@@ -75,19 +88,20 @@ def roundtrip(ir):
     res = [r for r in ksem.analyze_text(g) if r.get("ok")]
     if not res:
         return "fail", g
-    keys = {key(x) for r in res for x in r.get("ir", [])}
-    return ("ok" if key(ir) in keys else "mismatch"), g
+    keys = {key(x, strict) for r in res for x in r.get("ir", [])}
+    return ("ok" if key(ir, strict) in keys else "mismatch"), g
 
 def main():
     build = sys.argv[1]
     limit = int(sys.argv[sys.argv.index("--limit") + 1]) if "--limit" in sys.argv else 20000
+    loose = "--loose" in sys.argv  # 예전 판정(args 칸 무시)과 비교할 때만
     st, examples, seen = Counter(), {"mismatch": [], "fail": []}, 0
     for f in sorted(glob.glob(os.path.join(build, "sem", "*.jsonl"))):
         for line in open(f, encoding="utf-8"):
             r = json.loads(line)
             if r.get("_meta") or not r.get("ok") or r.get("mod") not in ENDING or r.get("role") != "main":
                 continue
-            s, g = roundtrip(r["ir"][0])
+            s, g = roundtrip(r["ir"][0], strict=not loose)
             st[s] += 1
             if s != "skip":
                 for d in ir_defects(r["ir"][0]):
