@@ -2,6 +2,7 @@
 import os, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ksem"))
 import klawc, ksem, ksemcheck
+import json
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "compiler"))
 import lexer as _lx  # N-버전 동작 대조용 (#58)
 
@@ -313,8 +314,61 @@ def _c(a, b, grade="C", rd=False):
 _cs = [_c(_n("1", 28000, 1, 1000), _n("1", 28000, 2)), _c(_n("1", 28000, 2), _n("1", 28000, 1, 2000), "B", True),
        _c(_n("1", 28000, 1), _n("1", 29000, 1)), _c(_n("2", 5000, 1), _n("1", 28000, 1))]
 _gs = S.group_conflicts(_cs)
-assert [(G["x"]["art"], G["y"]["art"], G["members"], G["grade"]) for G in _gs] == [
-    ("제28조", "제28조", 2, "B"), ("제28조", "제29조", 1, "C"), ("제28조", "제5조", 1, "C")], _gs
-assert _gs[0]["reading_dependent"] == 1 and _gs[0]["rep"]["a"]["art"] == "제28조 제2항" and len(_cs) == 4
-assert [c["group"] for c in _cs][:2] == [0, 0] and len({c["group"] for c in _cs}) == 3
+assert [(G["pair_group"], G["x"]["art"], G["y"]["art"], G["members"], G["grade"], G["grades"]) for G in _gs] == [
+    (0, "제28조", "제28조", 2, "B", {"C": 1, "B": 1}), (1, "제28조", "제29조", 1, "C", {"C": 1}), (2, "제28조", "제5조", 1, "C", {"C": 1})], _gs
+assert _gs[0]["reading_dependent_count"] == 1 and _gs[0]["rep"]["a"]["art"] == "제28조 제2항" and len(_cs) == 4
+assert [c["pair_group"] for c in _cs] == [0, 0, 1, 2]
+assert _gs[0]["para_pairs"] == [[1, 2]] and _gs[1]["para_pairs"] == [[1, 1]], [G["para_pairs"] for G in _gs]
+# 번호는 출력 순서를 따른다: 처음 나온 그룹이 C 이고 뒤에 B 가 오면 B 그룹이 0번 (#51 리뷰)
+_cs2 = [_c(_n("1", 29000, 1), _n("1", 30000, 1)), _c(_n("1", 28000, 1), _n("1", 28000, 2), "B")]
+assert [G["grade"] for G in S.group_conflicts(_cs2)] == ["B", "C"] and [c["pair_group"] for c in _cs2] == [1, 0]
+# 같은 등급이면 읽기 의존이 없는 후보가 대표
+_cs3 = [_c(_n("1", 28000, 1), _n("1", 28000, 2), "C", True), _c(_n("1", 28000, 3), _n("1", 28000, 2), "C", False)]
+assert S.group_conflicts(_cs3)[0]["rep"]["a"]["art"] == "제28조 제3항"
+# 모르는 등급은 조용히 넘기지 않는다
+try:
+    S.group_conflicts([_c(_n("1", 1000, 1), _n("1", 2000, 1), "Z")]); assert False
+except ValueError as e:
+    assert str(e).startswith("후보 0 ("), e  # 어느 후보인지 알린다 (#55 리뷰)
+# 잘못된 등급이 여럿이면 건수와 앞 5건을 한 번에 알리고, conflicts 는 그대로다 (#55 리뷰)
+_bad = [_c(_n("1", 1000 * k, 1), _n("1", 1000 * k + 500, 1), "Z") for k in range(1, 8)]
+try:
+    S.group_conflicts(_bad); assert False
+except ValueError as e:
+    assert "7건" in str(e) and "후보 4 (" in str(e) and "후보 5 (" not in str(e) and "법1(ID 1)" in str(e), e
+assert not any("pair_group" in c for c in _bad)
+# 이름이 같아도 법령 ID 가 다르면 다른 법령이다: 그룹 키와 표시가 같은 기준(law_id)을 쓴다 (#55 리뷰)
+_cs4 = [_c(_n("1", 28000, 1), {**_n("9", 29000, 1), "law_name": "법1"})]
+_g4 = S.group_conflicts(_cs4)[0]
+assert (_g4["x"]["law"], _g4["y"]["law"], _g4["x"]["law_id"], _g4["y"]["law_id"]) == ("법1", "법1", "1", "9"), _g4
+# 한 그룹에 서로 다른 항 쌍이 섞이고, 항 정보 없는(0) 참조도 섞인 경우 (#55 리뷰)
+_cs5 = [_c(_n("1", 28000, 1), _n("1", 29000, 3)), _c(_n("1", 29000, 2), _n("1", 28000, 1)), _c(_n("1", 28000, 0), _n("1", 29000, 3))]
+_g5 = S.group_conflicts(_cs5)
+assert _g5[0]["para_pairs"] == [[0, 3], [1, 2], [1, 3]] and len(_g5) == 1
+# 표시: 같은 조면 조 한 번, 같은 법령 두 조, 다른 법령, 항 쌍 (#55 리뷰)
+assert S.pair_label(_gs[0]) == "법1 제28조 2건 [제1항-제2항]", S.pair_label(_gs[0])
+assert S.pair_label(_g5[0], 2) == "법1 제28조·제29조 3건 [조-제3항, 제1항-제2항 …]", S.pair_label(_g5[0], 2)
+assert S.pair_label(_g4) == "법1(ID 1) 제28조·법1(ID 9) 제29조 1건 [제1항-제1항]", S.pair_label(_g4)
+# 항 정보가 모두 없으면(0-0) 항 쌍 꼬리표를 붙이지 않는다; 대표의 항 쌍과 대표가 그룹 전체인지 (#55 리뷰)
+_g0 = S.group_conflicts([_c(_n("1", 28000, 0), _n("1", 29000, 0))])[0]
+assert S.pair_label(_g5[0], 0) == "법1 제28조·제29조 3건" and _g5[0]["schema"] == S.GROUP_SCHEMA
+assert S.pair_label(_g0) == "법1 제28조·제29조 1건" and _g0["rep_covers_all"] and _g0["rep"]["para_pair"] == [0, 0], _g0
+assert not _g5[0]["rep_covers_all"] and _g5[0]["rep"]["para_pair"] in _g5[0]["para_pairs"], _g5
+# 절단 건수, 등급 키 누락, 직렬화(내부 '_' 키 없음) (#55 리뷰)
+_cs6 = [{**_c(_n("1", 28000, 1), _n("1", 28000, 2)), "readings_truncated": True}]
+assert S.group_conflicts(_cs6)[0]["readings_truncated_count"] == 1
+try:
+    S.group_conflicts([{k: v for k, v in _c(_n("1", 1000, 1), _n("1", 2000, 1)).items() if k != "grade"}]); assert False
+except ValueError as e:
+    assert str(e).startswith("후보 0 ("), e
+assert not any(k.startswith("_") for G in _gs + _g5 for k in G) and json.dumps(_gs + _g5, ensure_ascii=False)
+# 파일에 쓴 뒤 n번째 줄이 pair_group n 이고, 후보의 pair_group 이 그 줄의 그룹을 가리킨다 (#55 리뷰)
+import tempfile
+_cs7 = _cs2 + _cs5
+_g7 = S.group_conflicts(_cs7)
+with tempfile.TemporaryDirectory() as _d:
+    klawc.dump_jsonl(os.path.join(_d, "g.jsonl"), _g7)
+    _rows = [json.loads(l) for l in open(os.path.join(_d, "g.jsonl"), encoding="utf-8")]
+assert [r["pair_group"] for r in _rows] == list(range(len(_g7))) and _rows == json.loads(json.dumps(_g7, ensure_ascii=False))
+assert all(_rows[c["pair_group"]]["kind"] == c["kind"] for c in _cs7)
 print("ok5")
