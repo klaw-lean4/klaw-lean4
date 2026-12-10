@@ -237,4 +237,7 @@ except ValueError as e:
 _cs4 = [_c(_n("1", 28000, 1), {**_n("9", 29000, 1), "law_name": "법1"})]
 _g4 = S.group_conflicts(_cs4)[0]
 assert (_g4["x"]["law"], _g4["y"]["law"], _g4["x"]["law_id"], _g4["y"]["law_id"]) == ("법1", "법1", "1", "9"), _g4
+# 한 그룹에 서로 다른 항 쌍이 섞이고, 항 정보 없는(0) 참조도 섞인 경우 (#55 리뷰)
+_cs5 = [_c(_n("1", 28000, 1), _n("1", 29000, 3)), _c(_n("1", 29000, 2), _n("1", 28000, 1)), _c(_n("1", 28000, 0), _n("1", 29000, 3))]
+assert S.group_conflicts(_cs5)[0]["para_pairs"] == [[0, 3], [1, 2], [1, 3]] and len(S.group_conflicts(_cs5)) == 1
 print("ok5")
