@@ -27,7 +27,11 @@ AMEND = re.compile(r"[<〈＜][ \t]*(?:개[ \t]*정|신[ \t]*설|삭[ \t]*제|�
 IMG_TAG = re.compile(r"<img\b[^>]*>(?:\s*</img>)?|</img\s*>", re.I)
 # 그 밖의 태그는 알려진 HTML 태그 이름만 지운다. "<x>" 같은 기호·변수 표기를 조용히 지우지 않기 위해서다 (#30 리뷰)
 HTML_TAG = re.compile(r"</?(?:br|p|div|span|table|thead|tbody|tr|td|th|sup|sub|font|b|i|u|a|strong|em|center|hr|col|colgroup|caption"
-                      r"|li|ul|ol|h[1-6]|blockquote|pre|nobr|small|s|strike|ins|del)\b(?:\s[^<>]*)?/?>", re.I)
+                      r"|li|ul|ol|h[1-6]|blockquote|pre|nobr|small|s|strike|ins|del"
+                      r"|(?:[ovw]|st1):[A-Za-z]+)\b(?:\s[^<>]*)?/?>", re.I)  # Office 네임스페이스 o:·v:·w: 의 모든 태그 이름과 스마트태그 접두어 st1:. 말뭉치에서 본 것은 o:p, v:stroke, w:wrap 등과 스마트태그 st1:time·st1:address (#57, #58 서버 집계).
+# 일반형 [A-Za-z]+:[A-Za-z]+ 로 넓히지 않는 것은 본문의 기호 표기 <x:y> 를 지우지 않기 위해서다. 새 네임스페이스는 말뭉치에서 확인한 뒤 더한다
+# 다음 항목 번호 "(1) …", "(가) …" 는 붙이지 않는다: 말뭉치에서 붙인 1,007곳 중 778곳이 항목 번호였다 (#58 서버 집계). 한 글자 음절은 가~힣 전체, 숫자는 세 자리까지 제외한다
+FORMULA_PAREN = re.compile(r"\[수식\]\s+\((?![0-9]{1,3}\)|[가-힣ⅰ-ⅻⅠ-Ⅻ]\))")
 # style·script 는 태그만 지우면 안의 CSS·JS 가 본문에 남으므로 내용째 지운다 (#30 리뷰)
 STYLE_TAG = re.compile(r"<(style|script)\b[^>]*>.*?</\1\s*>", re.I | re.S)
 FORMULA_ONLY = re.compile(r"\s*(?:\[수식\]\s*)+[.。,、]?\s*")
@@ -47,6 +51,11 @@ def clean(s, article=False):
         s = STYLE_TAG.sub(" ", s)
         s = IMG_TAG.sub(" [수식] ", s)
         s = HTML_TAG.sub(" ", s)
+        # 그림 바로 뒤 괄호 설명은 붙여 둔다: '[수식](이 상품은 …)이' (원인 이슈 #57). 태그를 지운 뒤에 붙여야
+        # '<img…></img><o:p></o:p>(설명)' 처럼 사이에 낀 태그가 남긴 공백도 넘는다. '[수식]' 은 IMG_TAG 가 만들므로
+        # '<' 가 있는 본문에만 적용한다(compiler/lexer.py 도 같음). 그래서 '<' 가 없는 본문의 글자 '[수식] (' 은 그대로이고,
+        # 태그가 하나라도 있는 본문에서는 원문 글자 '[수식] (' 도 붙는다(시험으로 고정)
+        s = FORMULA_PAREN.sub("[수식](", s)
     s = AMEND.sub("", s)
     s = BRACKET.sub("", s)
     s = HEAD.sub("", s, count=1)

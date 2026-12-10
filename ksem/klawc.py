@@ -311,7 +311,16 @@ def parse_subs(seg):
 
 def in_paren(text, pos):
     return text.count("(", 0, pos) > text.count(")", 0, pos)
-LAWNAME_RX = re.compile(r"「([^」]{1,80})」")
+_QNAME_MAX = 80  # 「」 안 이름의 최대 길이
+LAWNAME_RX = re.compile(r"「([^」]{1,%d})」" % _QNAME_MAX)
+# 조문 바로 앞이 '「X」(' (#61). '$'는 search(text, pos, m_start)의 endpos(=조문 시작)에서 맞는다.
+_QUOTED_PAREN_RX = re.compile(r"「([^」]{1,%d})」\s*[（(]\s*$" % _QNAME_MAX)
+# 위 정규식을 찾을 창: '「' + 이름 + '」' + '(' (3자) 에 괄호 앞뒤 공백을 더한 길이가 창 안이어야 한다.
+# 정규식의 \s* 는 제한이 없고, 공백 상한은 이 창 크기가 정한다: 공백 합계 ≤ 87 - len(이름).
+# 이름이 상한(80자)일 때 7자이고, 짧은 이름은 더 많은 공백도 받는다(시험 _qw). 이름 안·괄호 앞뒤의 줄바꿈도 공백이다
+# 7은 관측값이 아니라 여유값이다: #63 서버 집계에서 바뀐 18건은 「X」 와 괄호 사이 공백이 모두 0자였다
+_QPAREN_WS_MAX = 7
+_QUOTED_PAREN_WIN = _QNAME_MAX + 3 + _QPAREN_WS_MAX
 BARE_LAW = re.compile(r"((?:[가-힣ㆍ·]+\s?){1,8}?)\s*$")
 QUOTED = re.compile(r'"[^"\n]{1,200}?"|“[^“”]{1,200}?”|‘[^‘’]{1,200}?’')
 
@@ -462,6 +471,18 @@ def _resolve_one_law(l):
                 spans.append((m_start, m_end, None, 0, 0)); prev_end = None
                 continue
             bare = None if (lawname or rel) else bare_law_before(byname_id, text, m_start, alias, dup_names)
+            if not (lawname or rel):
+                # '「X」(제10조, 제12조를 제외한다)': 「X」 바로 뒤 괄호의 첫 조문은 X 의 조다. X 가 말뭉치 이름일 때만 (#61).
+                # 서식 이름처럼 말뭉치에 없는 X('「…회의록(붙임16)」(제12조제7항에 따라 …')는 예전처럼 둔다
+                # 약칭(별칭표)은 보지 않는다: 약칭 「」 문제는 #65 에서 따로 다룬다. 같은 이름의 문서가 둘 이상이어도
+                # 「X」 제N조 일반 인용과 같이 byname_id 그대로 쓴다(dup_names 는 「」 없는 행정규칙 이름에만, #59)
+                # 이 경로는 괄호의 첫 조만 정한다. 둘째 조부터('제10조, 제12조')는 기존 나열 경로(LIST_GAP, prev_target)가
+                # 첫 조의 대상을 이어받는다. '이 지침 제20조'처럼 관계어가 붙은 조는 rel 경로로 따로 간다(시험 _qm)
+                # 한계: 괄호 안에 관계어 없이 X 가 아닌 조가 섞이면 그 조도 X 로 간다(원문만으로 가를 수 없음, 시험 _qm 에 고정)
+                # 이 경로가 bare_law_before 결과보다 우선한다(시험 _qr2)
+                pm = _QUOTED_PAREN_RX.search(text, max(0, m_start - _QUOTED_PAREN_WIN), m_start)
+                if pm and norm(pm.group(1)) in byname_id:
+                    bare = norm(pm.group(1))
             if lawname:
                 target = norm(lawname); last_explicit = target
             elif bare:

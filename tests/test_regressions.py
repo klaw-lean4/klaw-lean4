@@ -2,6 +2,8 @@
 import os, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ksem"))
 import klawc, ksem, ksemcheck
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "compiler"))
+import lexer as _lx  # N-버전 동작 대조용 (#58)
 
 def L(i, name, arts): return {"id": i, "name": name, "kind": "", "articles": arts}
 def A(code, text, paras=()): return {"code": code, "text": text, "deleted": False, "paras": list(paras)}
@@ -43,6 +45,45 @@ _gf = L("76", "시험 표시 고시", [A(2000, "제2조")])
 _gg = L("77", "검사 세칙", [A(1000, "제1조 시험 표시 고시 제2조를 따른다. 「시험 표시 고시」 제2조를 따른다.")])
 _gr3 = [(r["dst_name"], r["dst_art"]) for r in klawc.resolve([_gd, _gf, _gg])[0] if r["src"] == "77"]
 assert _gr3[0] == ("검사세칙", 2000) and _gr3[1][0] == "시험표시고시", _gr3
+# '「X」(제10조, 제12조를 제외한다)': 괄호 안 조는 X 의 조, X 가 말뭉치에 없으면(서식 이름 등) 예전처럼 (#61)
+_qa = L("81", "보호사무 운영지침", [A(10000, "제10조"), A(12000, "제12조")])
+_qb = L("82", "신고사무 운영지침", [A(1000, "제1조 「보호사무 운영지침」(제10조, 제12조를 제외한다)을 준용한다."),
+                                   A(2000, "제2조 「회의록(붙임16)」(제3조에 따라 작성한다)을 둔다."), A(3000, "제3조"),
+                                   A(4000, "제4조 「보호사무 운영지침」 제10조를 따른다."),
+                                   A(5000, "제5조 「보호사무 운영지침」（제12조를 따른다）을 준용한다.")])
+_qr = [(r["src_art"], r["dst_name"], r["dst_art"]) for r in klawc.resolve([_qa, _qb])[0] if r["src"] == "82"]
+assert _qr == [(1000, "보호사무운영지침", 10000), (1000, "보호사무운영지침", 12000), (2000, "신고사무운영지침", 3000),
+               (4000, "보호사무운영지침", 10000), (5000, "보호사무운영지침", 12000)], _qr
+# 괄호 안 둘째 조부터는 나열 경로가 첫 조의 대상을 잇고, '이 지침'이 붙은 조는 제 문서로 간다 (#63 리뷰)
+_qm = [[(r["dst_name"], r["dst_art"]) for r in klawc.resolve([L("81", "보호사무 운영지침", [A(10000, "제10조"), A(3000, "제3조")]),
+        L("82", "신고사무 운영지침", [A(1000, t), A(3000, "제3조")])])[0] if r["src"] == "82"]
+       for t in ("제1조 「보호사무 운영지침」(제10조 및 이 지침 제3조를 따른다)을 준용한다.",
+                 "제1조 「보호사무 운영지침」(제10조 및 제3조를 따른다)을 준용한다.")]
+assert _qm == [[("보호사무운영지침", 10000), ("신고사무운영지침", 3000)],
+               [("보호사무운영지침", 10000), ("보호사무운영지침", 3000)]], _qm  # 둘째: 알려진 한계, 바꾸면 의도한 변화인지 확인
+# 짧은 이름은 공백을 7자 넘게 받고, 이름 안과 괄호 앞의 줄바꿈도 공백으로 본다(지금 동작 고정, #63 리뷰)
+_qn = [[(r["dst_name"], r["dst_art"]) for r in klawc.resolve([L("81", "보호사무 운영지침", [A(10000, "제10조")]), L("83", "갑법", [A(10000, "제10조")]),
+        L("82", "신고사무 운영지침", [A(1000, t), A(10000, "제10조")])])[0] if r["src"] == "82"]
+       for t in ("제1조 「보호사무\n운영지침」(제10조를 따른다)을 준용한다.", "제1조 「보호사무 운영지침」 \n (제10조를 따른다)을 준용한다.",
+                 "제1조 「갑법」" + " " * 10 + "(제10조를 따른다)을 준용한다.")]
+assert _qn == [[("보호사무운영지침", 10000)], [("보호사무운영지침", 10000)], [("갑법", 10000)]], _qn
+# 「」 앞 낱말까지 붙이면 다른 법 이름(회계관리법)이 되는 경우에도 괄호 경로(「관리법」)가 이긴다
+_qr2 = [(r["dst_name"], r["dst_art"]) for r in klawc.resolve([L("91", "관리법", [A(10000, "제10조")]),
+        L("92", "회계관리법", [A(10000, "제10조")]), L("93", "갑법", [A(1000, "제1조 회계 「관리법」(제10조를 따른다)을 준용한다.")])])[0]
+        if r["src"] == "93"]
+assert _qr2 == [("관리법", 10000)], _qr2
+# 같은 이름 문서가 둘이면 괄호 경로도 「X」 제N조 일반 경로와 같은 문서로 간다 (#63 리뷰)
+_qd = [L("81", "보호사무 운영지침", [A(10000, "제10조")]), L("83", "보호사무 운영지침", [A(10000, "제10조")]),
+       L("82", "갑지침", [A(1000, "제1조 「보호사무 운영지침」(제10조를 제외한다)을 준용한다."), A(2000, "제2조 「보호사무 운영지침」 제10조를 따른다.")])]
+_qdr = {r["src_art"]: r["dst"] for r in klawc.resolve(_qd)[0] if r["src"] == "82"}
+assert _qdr[1000] == _qdr[2000] in ("81", "83"), _qdr
+# 창 경계: 이름 80자(상한)는 괄호 앞뒤 공백이 있어도 연결, 81자는 「」 이름이 아니다
+# 이름 80자에 괄호 앞뒤 공백 합계 7자(창 90자에 꼭 맞음)는 연결, 8자는 연결하지 않는다 (#63 리뷰)
+for _nm, _ws, _hit in (("가" * 77 + " 지침", (1, 1), True), ("가" * 78 + " 지침", (1, 1), False),
+                       ("가" * 77 + " 지침", (3, 4), True), ("가" * 77 + " 지침", (4, 4), False)):
+    _qw = [(r["dst_name"] != "갑지침") for r in klawc.resolve([L("81", _nm, [A(10000, "제10조")]),
+           L("82", "갑지침", [A(1000, "제1조 「" + _nm + "」" + " " * _ws[0] + "(" + " " * _ws[1] + "제10조를 따른다)")])])[0] if r["src"] == "82"]
+    assert _qw == [_hit], (len(_nm), _ws, _qw)
 # 특칙 대조는 정확한 조 번호, 다른 법 인용 제외
 assert not ksemcheck.ref_points_to(["제3조의2"], 3000)
 assert not ksemcheck.ref_points_to(["「민법」 제3조"], 3000)
@@ -178,6 +219,36 @@ assert {k: (v["kind"], v["amended"]) for k, v in _o.items()} == {
 _o = _detc("<DetcService><사건번호>2003헌바71</사건번호><종국일자>20050331</종국일자>"
            "<심판대상조문>「시험의료법」 제25조</심판대상조문><주문>「시험의료법」 제25조는 헌법에 합치되지 아니한다. 2006. 12. 31.을 시한으로 개정될 때까지 계속 적용된다.</주문></DetcService>", _arts[:1])
 assert _o[25000]["kind"] == "unconstitutionalAmendedAfter" and "시한 20061231 경과" in _o[25000]["msg"] and "20190827" in _o[25000]["msg"], _o
+# 그림 바로 뒤 괄호 설명, Office 네임스페이스 태그 (#57: 한국산 쌀의 중국 수출검역요령 ③, 헌법재판소 내규 o:p)
+_r57 = ksem.analyze_text("매 포장마다 중국어로 <img src=\"a.jpg\"></img>(이 상품은 중국 수출용임)이 표기되어야 한다.")
+assert [x["ok"] for x in _r57] == [True] and [(i["mod"], i["verb"]) for i in _r57[0]["ir"]] == [("OBL", "표기되")], _r57
+# 괄호 설명은 어느 읽기의 IR 에도 들어가지 않는다 (#58 리뷰)
+assert "수출용임" not in repr([_r57[0]["ir"], _r57[0]["alt"]]), _r57
+assert ksem.clean("위원은<o:p></o:p> 신고하여야 한다.<v:stroke joinstyle=\"miter\"/>") == "위원은 신고하여야 한다."
+assert "<x:y>" in ksem.clean("값이 <x:y> 이면")
+# 그림과 괄호 사이에 네임스페이스 태그가 끼어도 붙인다 (#58 리뷰)
+assert "[수식](이 상품은 중국 수출용임)" in ksem.clean("중국어로 <img src=\"a.jpg\"></img><o:p></o:p>(이 상품은 중국 수출용임)이 표기되어야 한다.")
+# N-버전 동작 대조: 태그가 끼지 않은 입력에서는 compiler lexer 와 ksem 이 같은 자리에서 붙인다 (#58 리뷰)
+for _t in ("중국어로 <img src=a></img>(설명)이", "중국어로 <img src=a></img>\n  (설명)이", "값 <img src=a>  (단위: 원)",
+           "식은 <img src=a>\n(1) 대상행위", "식은 <img src=a> (가) 대상", "식은 <img src=a> (ⅰ) 먼저"):
+    _lt, _kt = _lx.normalize(_t), " ".join(ksem.clean(_t).split())
+    # 붙였는지와 붙인 뒤 이어지는 글(20자)이 같은지까지 본다 (#58 리뷰)
+    _tail = lambda u: u.split("[수식]", 1)[1][:20] if "[수식]" in u else None
+    assert ("[수식](" in _lt) == ("[수식](" in _kt) and _tail(_lt) == _tail(_kt), (_t, _lt, _kt)
+# 의도한 차이: 사이에 <o:p> 가 끼면 ksem 은 붙이고 lexer 는 붙이지 않는다. '<' 없는 원문 글자 '[수식] (' 은 둘 다 그대로
+_t = "중국어로 <img src=a></img><o:p></o:p>(설명)이"
+assert "[수식](설명)" in ksem.clean(_t) and "[수식](설명)" not in _lx.normalize(_t)
+assert "[수식] (설명)" in ksem.clean("값은 [수식] (설명)이다") and "[수식] (설명)" in _lx.normalize("값은 [수식] (설명)이다")
+assert "[수식](설명)" in ksem.clean("값 <br> [수식] (설명)") and "[수식](설명)" in _lx.normalize("값 <br> [수식] (설명)")
+# 두 구현의 결합 패턴은 같은 문자열이다(의도한 차이는 태그 제거 단계뿐). 한쪽만 고치면 여기서 걸린다 (#58 리뷰)
+assert _lx.FORMULA_PAREN.pattern == ksem.FORMULA_PAREN.pattern
+# 그림 뒤 다음 항목 번호는 붙이지 않는다, 스마트태그 st1: 는 지운다 (#58 서버 집계)
+assert "[수식](1)" not in ksem.clean("식은 <img src=a>\n(1) 대상행위") and "[수식](가)" not in ksem.clean("식은 <img src=a> (가) 대상")
+assert "[수식](ⅰ)" not in ksem.clean("식은 <img src=a> (ⅰ) 먼저") and "[수식](Ⅳ)" not in ksem.clean("식은 <img src=a> (Ⅳ) 다음")
+# 한 글자 음절 전체(가~힣)와 세 자리 번호까지 제외한다. 두 글자 이상은 설명이라 붙인다 (#58 리뷰)
+assert "[수식](한)" not in ksem.clean("식은 <img src=a> (한) 대상") and "[수식](123)" not in ksem.clean("식은 <img src=a> (123) 대상")
+assert "[수식](한도)" in ksem.clean("식은 <img src=a> (한도)") and "[수식](1234)" in ksem.clean("식은 <img src=a> (1234)")
+assert ksem.clean("<st1:time Hour=\"9\">9시</st1:time>까지") == "9시 까지"  # 다른 태그처럼 공백 한 칸으로 바뀜
 print("ok3")
 
 # 문장 안의 예외("직접 진료하지 아니하고는")는 예외 원자다. 빠뜨리면 무조건 금지로 읽혀 B 등급 오탐이 난다 (산림보호법 제21조의12②)
