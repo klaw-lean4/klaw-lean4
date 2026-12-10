@@ -6,23 +6,25 @@ check_counter=0
 
 wait_checks() {
   local i rc elapsed
-  for i in "${!pending_pids[@]}"; do
-    wait "${pending_pids[$i]}" || :
-    if [ -r "${pending_statuses[$i]}" ] && read -r rc elapsed < "${pending_statuses[$i]}" \
-      && [[ "$rc" =~ ^[0-9]+$ ]] && [[ "$elapsed" =~ ^[0-9]+$ ]]; then
-      :
-    else
-      rc=125
-      elapsed=unknown
-    fi
-    echo "--- ${pending_names[$i]} ---"
-    [ ! -s "${pending_logs[$i]}" ] || cat "${pending_logs[$i]}"
-    if [ "$rc" -eq 0 ]; then
-      echo "PASS: ${pending_names[$i]} (${elapsed}s)"
-    else
-      record_failure "${pending_names[$i]} (exit $rc)"
-    fi
-  done
+  if [ "${#pending_pids[@]}" -gt 0 ]; then
+    for i in "${!pending_pids[@]}"; do
+      wait "${pending_pids[$i]}" || :
+      if [ -r "${pending_statuses[$i]}" ] && read -r rc elapsed < "${pending_statuses[$i]}" \
+        && [[ "$rc" =~ ^[0-9]+$ ]] && [[ "$elapsed" =~ ^[0-9]+$ ]]; then
+        :
+      else
+        rc=125
+        elapsed=unknown
+      fi
+      echo "--- ${pending_names[$i]} ---"
+      [ ! -s "${pending_logs[$i]}" ] || cat "${pending_logs[$i]}"
+      if [ "$rc" -eq 0 ]; then
+        echo "PASS: ${pending_names[$i]} (${elapsed}s)"
+      else
+        record_failure "${pending_names[$i]} (exit $rc)"
+      fi
+    done
+  fi
   pending_names=()
   pending_pids=()
   pending_logs=()
