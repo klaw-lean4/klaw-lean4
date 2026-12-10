@@ -481,12 +481,19 @@ def update_readme_corpus_report(
     ordinance = _corpus_metrics(out, "ordin")
     if not law.get("laws") or not ordinance.get("laws"):
         return False
-    source_audit = _read_json(out / "source_audit.json")
-    try:
-        source_report = _format_source_audit(source_audit)
-    except ValueError as exc:
-        print(f"== 원문 유형별 코퍼스 통계를 갱신하지 못했습니다: {exc}", flush=True)
-        return False
+    # source_audit.json 이 없는 산출물(이 감사가 생기기 전 전체 빌드)도 보고는 갱신하고, 유형별 절만 뺀다.
+    # 파일이 있는데 형식이 틀리면 예전처럼 갱신하지 않는다.
+    audit_path = out / "source_audit.json"
+    if audit_path.is_file():
+        source_audit = _read_json(audit_path)
+        try:
+            source_report = _format_source_audit(source_audit)
+        except ValueError as exc:
+            print(f"== 원문 유형별 코퍼스 통계를 갱신하지 못했습니다: {exc}", flush=True)
+            return False
+    else:
+        print("== source_audit.json 이 없어 원문 유형별 절은 넣지 않습니다", flush=True)
+        source_report = ""
     log_text = (
         build_log.read_text(encoding="utf-8", errors="replace")
         if build_log and build_log.is_file()

@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT / "ksem"))
 import auto_build
 import kbuild
 import source_audit
+import xml.etree.ElementTree as ET
 
 
 with tempfile.TemporaryDirectory() as td:
@@ -180,6 +181,20 @@ with tempfile.TemporaryDirectory() as td:
     assert result["categories"]["licbyl"]["list"]["xml_valid"] == 1
     assert result["categories"]["prec"]["body"]["xml_invalid"] == 1
     assert result["semantic_scope"] == ["law+admrul"]
+
+    # 글자 수는 읽기 단위 경계와 상관없이 ET.parse 로 센 값과 같아야 한다(tail 누락 방지, #129 리뷰)
+    big = root / "big.xml"
+    big.write_text(
+        "<법령>" + "".join(f"<p>본문{i}<b>굵게</b>꼬리{i}문장</p>" for i in range(20000)) + "</법령>",
+        encoding="utf-8",
+    )
+    exact = sum(
+        len(text)
+        for element in ET.parse(big).getroot().iter()
+        for text in (element.text, element.tail)
+        if text and text.strip()
+    )
+    assert source_audit._scan_xml(str(big))[1:] == (40001, exact, ""), source_audit._scan_xml(str(big))
 
 with tempfile.TemporaryDirectory() as td:
     root = Path(td)
@@ -483,6 +498,16 @@ with tempfile.TemporaryDirectory() as td:
     assert "**법률 등**" not in report
     assert "자치법규 (1차분)" not in report
     assert "통합 코퍼스(legacy)" not in report
+    # 원문 유형별 감사(source_audit.json)가 없는 예전 산출물도 보고는 갱신하고 그 절만 뺀다 (#129 리뷰)
+    (corpus_out / "source_audit.json").rename(corpus_out / "source_audit.json.bak")
+    assert auto_build.update_readme_corpus_report(
+        readme,
+        Path("/data/snap/2026-12-09"),
+        corpus_out,
+        completed_date="2026-12-11",
+    )
+    assert "전체 원문 분류 처리 현황" not in readme.read_text(encoding="utf-8")
+    (corpus_out / "source_audit.json.bak").rename(corpus_out / "source_audit.json")
     assert "전체 코퍼스의 논리·배타 조건 해소 세부 내역 (2건)" in report
     assert "`묵시적 특별규정`: **2건**" in report
     assert "`묵시적 특별규정`: **4건**" not in report

@@ -16,16 +16,22 @@ def _scan_xml(path: str) -> tuple[str, int, int, str]:
     root_tag = ""
     elements = 0
     text_characters = 0
+    # 'end' 이벤트 때는 그 요소의 tail(닫는 태그 뒤 글자)이 아직 채워지지 않았을 수 있다(읽기 단위 경계).
+    # 그래서 tail 은 부모의 'end'에서 자식마다 센다. 그때는 자식들의 tail 이 모두 채워져 있다.
+    # 센 자식은 부모에서 떼어 메모리를 돌려준다. 뿌리 요소의 tail 은 공백뿐이라 세지 않는다.
     try:
         for event, element in ET.iterparse(path, events=("start", "end")):
-            if event == "start" and not root_tag:
-                root_tag = str(element.tag)
-            elif event == "end":
-                elements += 1
-                for text in (element.text, element.tail):
-                    if text and text.strip():
-                        text_characters += len(text)
-                element.clear()
+            if event == "start":
+                if not root_tag:
+                    root_tag = str(element.tag)
+                continue
+            elements += 1
+            if element.text and element.text.strip():
+                text_characters += len(element.text)
+            for child in element:
+                if child.tail and child.tail.strip():
+                    text_characters += len(child.tail)
+            del element[:]
     except (OSError, ET.ParseError) as exc:
         return root_tag, elements, text_characters, str(exc)
     return root_tag, elements, text_characters, ""
@@ -64,7 +70,7 @@ def _xml_files(directory: Path) -> list[Path]:
 def _line_count(path: Path) -> int:
     if not path.is_file():
         return 0
-    with path.open(encoding="utf-8") as file:
+    with path.open(encoding="utf-8", errors="replace") as file:
         return sum(1 for _ in file)
 
 
