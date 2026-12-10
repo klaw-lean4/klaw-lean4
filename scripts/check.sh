@@ -98,6 +98,7 @@ phase_end
 
 phase_start "4. Python 회귀·분석·동치 시험 (CHECK_JOBS=$check_jobs)"
 queue_check "검사 실행기 실패 누적 변이 시험" bash tests/test_check_runner.sh
+queue_check "자동 빌드 감시 시험" python3 -I tests/test_auto_build.py
 queue_check "Python 회귀 시험" python3 -I tests/test_regressions.py
 queue_check "공리 감사 반례 시험" python3 -I tests/test_audit_counterexamples.py
 queue_check "분석 기법 시험" python3 -I tests/test_analysis.py
