@@ -481,6 +481,21 @@ assert "제99조" not in kfine.row_text(_t3, _t3.index("1500만원"))
 # #37 리뷰: 줄바꿈된 '이상' 기준, 이름표 붙은 '과태료: N원 이하'
 assert kfine.table_fines("│100억원 │\n│이상 200억원 미만: 10만원 │") == [100_000]
 assert kfine.table_fines("│과태료: 100만원 이하│") == [1_000_000]
+# #39 1번: 칸 안에서 줄이 나뉜 금액 ('1000만' / 빈 줄 / '원', 건설산업기본법 시행령 별표 7 타목 꼴)
+_t39 = ("┃타. 관리 의무 위반 │법 제98조의 │500만원 │1000만  │1500만원 ┃\n\n"
+        "┃경우              │2제1호      │        │원      │         ┃")
+assert sorted(kfine.table_fines(_t39)) == [5_000_000, 10_000_000, 15_000_000]
+assert [_t39[p:p + 5] for v, p in kfine.table_fine_hits(_t39) if v == 10_000_000] == ["1000만"]  # 위치는 금액 칸
+# 단위에서 갈린 꼴 ('1,000' / '만원', 산업안전보건법 시행령 별표 35 꼴)
+assert kfine.table_fines("│위반 │1,000   │\n│ │만원    │") == [10_000_000]
+# '원장'·'원칙' 같은 낱말, 기준 금액('원 이상'), 금액 아닌 칸은 잇지 않는다
+assert kfine.table_fines("│ │1000만 │\n│ │원장 │") == []
+assert kfine.table_fines("│ │1000만 │\n│ │원 이상 │") == []
+assert kfine.table_fines("│ │매출액 50억 │\n│ │원 │") == []
+assert kfine.table_fines("│ │제98조의 │\n│ │2제1호 │") == []
+# #39 2번: '(단위: 만원)' 표의 맨 끝 칸이 '┃'로 끝나도 읽는다. 맨 앞 '┃' 칸(항목 번호)은 그대로 읽지 않는다
+assert kfine.table_fines("(단위: 만원)\n│위반행위 │300 │400 │500 ┃\n") == [3_000_000, 4_000_000, 5_000_000]
+assert kfine.table_fines("(단위: 만원)\n┃1 │위반행위 │300 ┃\n") == [3_000_000]
 # 리뷰 사고 절차 문서와 Claude 스킬은 본문이 같다 (#47 리뷰: 한쪽만 고쳐져 어긋나지 않게)
 _bd = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "BRAINSTORMING.md"), encoding="utf-8").read()
 _sk = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".claude", "skills", "brainstorming", "SKILL.md"), encoding="utf-8").read()
