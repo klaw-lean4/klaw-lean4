@@ -216,6 +216,9 @@ _dl3["annexes"] = [{"kind": 1, "code": 7000, "title": "과태료의 부과기준
     "┃가. 신고 위반 │법 제99조 │300만원 ┃\n\n┃나. 관리 위반 │법 제98조의2 │1500만원 ┃"}]
 _fs3 = kfine.check_fines([_pl2, _dl3], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])
 assert sorted((f["amount"], f["cap"], f["src"], f["ambiguous"]) for f in _fs3) == [(3_000_000, 5_000_000, "annex-row", False), (15_000_000, 20_000_000, "annex-row", False)], _fs3
+# 15번째 이후 목('하.' 다음 '거.')도 새 행으로 끊는다 (#43 리뷰)
+_t3b = "┃하. 신고 위반 │법 제99조 │300만원 ┃\n┃거. 관리 위반 │법 제98조의2 │1500만원 ┃"
+assert "제98조의2" not in kfine.row_text(_t3b, _t3b.index("300만원")) and "제99조" not in kfine.row_text(_t3b, _t3b.index("1500만원"))
 # 한 행 안에 세로로 쌓인 1차·2차·3차 금액 줄은 표지가 없으므로 같은 행으로 잇는다 (#43 리뷰: 실데이터 표본)
 _t4 = "┃가. 신고 위반 │법 제99조 │100만원 ┃\n┃ │ │200만원 ┃\n┃ │ │300만원 ┃\n┠────┼────┼────┨\n┃나. 관리 위반 │법 제98조의2 │1500만원 ┃"
 assert "제99조" in kfine.row_text(_t4, _t4.index("300만원")) and "제98조의2" not in kfine.row_text(_t4, _t4.index("300만원"))
@@ -232,7 +235,8 @@ _pl7["kind"] = "법률"
 _dl3["annexes"][0]["text"] = "┃ 신고 위반 │법 제10조제1항 │60만원 ┃\n\n┃ 관리 위반 │법 제12조제1항 │300만원 ┃"
 _fs7 = kfine.check_fines([_pl7, _dl3], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])
 assert all(f["cap"] == max(f["row_caps"]) for f in _fs7 + _fs5 if f["src"] == "annex-row")
-assert not kfine._ROW_MARK_RX.match(" 거. 신고 ")
+assert kfine._ROW_MARK_RX.match(" 거. 신고 ") and kfine._ROW_MARK_RX.match(" 허) 신고 ")  # 15번째 이후 목 (#43 리뷰)
+assert not kfine._ROW_MARK_RX.match(" 및. 신고 ") and not kfine._ROW_MARK_RX.match(" 등) 신고 ")
 assert sorted((f["amount"], f["cap"], f["ambiguous"]) for f in _fs7) == [(600_000, 500_000, False), (3_000_000, 3_000_000, False)], _fs7
 # 금액이 근거 아랫줄에 쌓인 꼴: 가장 가까운 위 근거 줄을 쓰고 ambiguous (#43 리뷰)
 _dl3["annexes"][0]["text"] = "┃ 신고 위반 │법 제10조제1항 │ ┃\n┃ │ │60만원 ┃\n\n┃ 관리 위반 │법 제12조제1항 │ ┃\n┃ │ │300만원 ┃"
