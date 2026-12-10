@@ -97,7 +97,7 @@ def find_tex():
     return False
 
 
-def rewrite_links(body, ids):
+def rewrite_links(body, ids, lang):
     """장 링크 → 장 앵커, 저장소 상대 경로 → GitHub 주소."""
     def repl(m):
         text, target = m.group(1), m.group(2)
@@ -107,7 +107,7 @@ def rewrite_links(body, ids):
         fm = gc.FILE_RX.match(os.path.basename(path))
         if fm and fm.group(2) in ids and (path.count("/") == 0 or path.startswith("../")):
             return f"[{text}](#chap-{fm.group(2)})"
-        norm = os.path.normpath(os.path.join("docs/guide/ko", path)).replace("\\", "/")
+        norm = os.path.normpath(os.path.join(f"docs/guide/{lang}", path)).replace("\\", "/")
         if norm.startswith(".."):
             return m.group(0)
         return f"[{text}]({REPO_URL}{norm}{('#' + frag) if frag else ''})"
@@ -116,7 +116,7 @@ def rewrite_links(body, ids):
 
 def chapter_md(c, lang, ids):
     t = TEXT[lang]
-    body = rewrite_links(c["body"], ids)
+    body = rewrite_links(c["body"], ids, lang)
     lines = body.splitlines()
     for i, ln in enumerate(lines):
         if ln.startswith("# "):
