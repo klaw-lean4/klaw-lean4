@@ -1124,7 +1124,9 @@ def group_conflicts(conflicts):
     후보 자체는 줄이지 않는다: 보고를 읽기 쉽게 할 뿐 판정은 그대로다.
     resolved.jsonl 의 해소 쌍은 세지 않는다: 호출측(klawc.py)이 해소되지 않은 충돌 후보(conflicts)만 넘긴다는 전제다.
     para_pairs 의 항 번호 0 은 "항 정보 없음"(조 단위 참조)을 뜻하는 자리표시다.
-    전제: 등급은 GRADE_ORDER 의 닫힌 집합(AGENTS.md 9: A/B/C/M)이고, 조 번호 art 는 정수 코드다(law_records 가 만든다)."""
+    전제: 등급은 GRADE_ORDER 의 닫힌 집합(AGENTS.md 9: A/B/C/M)이고, 조 번호 art 는 정수 코드다(law_records 가 만든다).
+    부수효과: 등급 검사를 모두 통과한 뒤에만 conflicts 의 각 후보에 pair_group 을 써 넣는다(실패하면 conflicts 는 그대로).
+    rep 는 대표 후보 하나다. 그룹에 항 쌍이 여럿이면(rep_covers_all=False) rep 만으로 그룹 전체를 대변하지 않는다."""
     def side(n):
         # law_name 은 키에 넣지 않고 출력용으로만 실어 둔다: 키는 법령 ID 와 조 번호뿐이다
         return (n["law"], n["art"], n["law_name"])
@@ -1152,7 +1154,7 @@ def group_conflicts(conflicts):
         pa, pb = c["a_full"].get("para", 0), c["b_full"].get("para", 0)
         # x·y 순서에 맞춘 항 쌍. 같은 조 안의 쌍은 방향이 없으므로 작은 항을 앞에 둔다 (#55 리뷰)
         pp = (pa, pb) if o < 0 else (pb, pa) if o > 0 else tuple(sorted((pa, pb)))
-        G["_paras"].add(pp)
+        G["_paras"].add(pp); G.setdefault("_pp", {})[i] = pp
         G["grades"][c["grade"]] = G["grades"].get(c["grade"], 0) + 1
         G["reading_dependent_count"] += bool(c.get("reading_dependent"))
         G["readings_truncated_count"] += bool(c.get("readings_truncated"))
@@ -1161,9 +1163,10 @@ def group_conflicts(conflicts):
         rep = min(G["members"], key=lambda i: (rank(conflicts[i]), i))
         r = conflicts[rep]
         # 그룹 안의 (x 항, y 항) 쌍: 한 그룹에 다른 쟁점(다른 항 쌍)이 섞였는지 본다 (#55 리뷰)
-        out.append({**{k: v for k, v in G.items() if k not in ("members", "_paras")}, "para_pairs": sorted(map(list, G["_paras"])),
+        out.append({**{k: v for k, v in G.items() if k not in ("members", "_paras", "_pp")}, "para_pairs": sorted(map(list, G["_paras"])),
                     "grade": r["grade"],
-                    "members": len(G["members"]), "rep": {"a": r["a"], "b": r["b"]}, "_idx": G["members"]})
+                    "members": len(G["members"]), "rep": {"a": r["a"], "b": r["b"], "para_pair": list(G["_pp"][rep])},
+                    "rep_covers_all": len(G["_paras"]) == 1, "_idx": G["members"]})
     out.sort(key=lambda G: (GRADE_ORDER[G["grade"]], -G["members"], G["_idx"][0]))
     for n, G in enumerate(out):
         for i in G.pop("_idx"):
@@ -1175,12 +1178,14 @@ def pair_label(G, max_pairs=3):
     """그룹 한 줄 표시: 같은 법령이면 법령명 한 번, 같은 조면 조 한 번, 항 쌍은 앞 max_pairs 개 (#55 리뷰)."""
     x, y = G["x"], G["y"]
     if x["law_id"] != y["law_id"]:
-        s = f"{x['law']} {x['art']}·{y['law']} {y['art']}"
+        # 이름이 같은 다른 법령은 법령 ID 를 붙여 가른다 (#55 리뷰)
+        nx, ny = (x["law"], y["law"]) if x["law"] != y["law"] else (f"{x['law']}(ID {x['law_id']})", f"{y['law']}(ID {y['law_id']})")
+        s = f"{nx} {x['art']}·{ny} {y['art']}"
     else:
         s = f"{x['law']} {x['art']}" + ("" if x["art"] == y["art"] else f"·{y['art']}")
     pp = [p for p in G.get("para_pairs", []) if any(p)]  # 항 0 = 항 정보 없음(조 단위): 둘 다 0 이면 적지 않는다
-    side = lambda n: f"{n}항" if n else "조"
-    tail = ", ".join(f"{side(a)}-{side(b)}" for a, b in pp[:max_pairs]) + (" …" if len(pp) > max_pairs else "")
+    para_side = lambda n: f"{n}항" if n else "조"
+    tail = ", ".join(f"{para_side(a)}-{para_side(b)}" for a, b in pp[:max_pairs]) + (" …" if len(pp) > max_pairs else "")
     return s + f" {G['members']}건" + (f" [{tail}]" if pp else "")
 
 # 앞 문장을 받는 지시어 주어·목적어("그 임기", "그 기간", "이를"): 같은 조 밖에서는 무엇을 가리키는지 모른다
