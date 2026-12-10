@@ -241,6 +241,21 @@ _n = ksemcheck.law_records(_law, _res, {"fam": "f", "level": 1})[0][0]
 assert _n["excs"] and "진료" in _n["excs"][0], _n["excs"]
 # 한정어 비교: 금지의 한정어가 의무 쪽에 없으면 공존 (Restrict.coexist), 모두 있으면 피할 수 없음
 assert not ksemcheck.covers([], ["화물창에"]) and ksemcheck.covers(["개체별로"], [])
+# 책임 사유 조건은 당사자별 리터럴로 나눈다. 민법 제537조(쌍방 책임 없음)와 제538조①(채권자 책임 있음)은 배타 (#40)
+_rr = lambda t, mod: {"ok": True, "role": "main", "unit": "para", "art": 537000, "para": 0, "item": 0, "sent": 0, "text": t, "refs": [],
+                      "readings": 1, "ir": [{"mod": mod, "subj": "채무자", "obj": "이행", "verb": "청구", "args": [], "excs": [],
+                                             "conds": [t.split(" 때")[0] + " 때"]}]}
+_n537 = ksemcheck.law_records(_law, [_rr("쌍무계약의 당사자 일방의 채무가 당사자쌍방의 책임없는 사유로 이행할 수 없게 된 때 청구하지 못한다", "PROH")], {"fam": "f", "level": 1})[0][0]
+_n538 = ksemcheck.law_records(_law, [_rr("쌍무계약의 당사자일방의 채무가 채권자의 책임있는 사유로 이행할 수 없게 된 때 청구할 수 있다", "PERM")], {"fam": "f", "level": 1})[0][0]
+assert ("책임:채권자", True) in [tuple(c) for c in _n537["conds"]] and ("책임:채권자", False) in [tuple(c) for c in _n538["conds"]], (_n537["conds"], _n538["conds"])
+assert not ksemcheck.compatible_sig(ksemcheck.sig(_n538), ksemcheck.sig(_n537))
+# "쌍방의 책임있는"은 둘 다인지 어느 한쪽인지 갈리므로 펼치지 않는다. 다른 당사자 이름도 그대로 둔다
+assert len(ksemcheck.cond_lits("당사자쌍방의 책임있는 사유로 해제된 경우")) == 1
+assert len(ksemcheck.cond_lits("수급인의 책임있는 사유로 지연된 경우")) == 1
+# 합성어 당사자 이름 안의 '채무자'는 계약 당사자 채무자가 아니다 (#42 리뷰)
+for _s in ("연대채무자의 책임없는 사유로 이행할 수 없게 된 때", "제3채무자의 책임있는 사유로 지연된 경우", "보증채무자의 책임 없는 사유로",
+           "연대 채무자의 책임없는 사유로 이행할 수 없게 된 때", "채권자 또는 채무자의 책임없는 사유로 이행할 수 없게 된 때"):
+    assert not any(c.startswith("책임:") for c, _ in ksemcheck.cond_lits(_s)), (_s, ksemcheck.cond_lits(_s))
 print("ok4")
 
 # 수치 추출: 날짜·주기·괄호 보충·목록은 범위가 아니다 (수치 불일치 오탐 원인)

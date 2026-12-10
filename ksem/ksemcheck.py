@@ -145,6 +145,32 @@ def cond_atom(c):
     c2 = _COND_TAIL_RX.sub("", c)
     return sort_conj(canon(c2)), False
 
+# 책임 사유 조건: "채권자의 책임있는 사유로", "당사자쌍방의 책임없는 사유로" (#40)
+# 당사자별 책임 리터럴로 떼어 내면 "채권자 책임 있음"과 "쌍방 책임 없음"이 같은 원자의 긍정·부정이 된다.
+# 채무 관계의 당사자는 채권자와 채무자 둘뿐이므로 "당사자쌍방"은 두 리터럴의 부정으로 펼친다.
+_FAULT_RX = re.compile(r"(?<![가-힣0-9])(당사자\s*쌍방|쌍방|채권자|채무자)의\s*(?:귀)?책임\s*(?:이\s*)?(있는|없는)\s*사유(?:로\s*인하여|로)?\s*")
+_FAULT_PARTY = {"당사자쌍방": ("채권자", "채무자"), "쌍방": ("채권자", "채무자"), "채권자": ("채권자",), "채무자": ("채무자",)}
+
+_FAULT_CONJ = {"또는", "및", "나", "이나", "혹은", "그리고", "와", "과"}
+_FAULT_PREV_OK = re.compile(r"(?:[가이은는을를에도]|에서|으로|로|에게|하여|하고|하거나|하면|되어|된|한|,)$")
+
+def cond_lits(c):
+    """조건 → 리터럴 목록. 책임 사유 구절은 당사자별 리터럴로, 나머지는 cond_atom 하나로."""
+    m = _FAULT_RX.search(c)
+    if not m:
+        return [cond_atom(c)]
+    # 당사자 앞 어절이 접속어('채권자 또는 채무자의')이거나 조사로 끝나지 않는 수식 명사('연대 채무자의')면 펼치지 않는다.
+    # 앞 어절은 조사로 끝나야 한다('채무가 당사자쌍방의') (#42 리뷰)
+    prev = c[: m.start()].split()
+    if prev and (prev[-1] in _FAULT_CONJ or not _FAULT_PREV_OK.search(prev[-1])):
+        return [cond_atom(c)]
+    who, pol = "".join(m.group(1).split()), m.group(2)
+    if pol == "있는" and len(_FAULT_PARTY[who]) > 1:
+        return [cond_atom(c)]  # "쌍방의 책임있는"은 '둘 다'인지 '어느 한쪽'인지 갈려 펼치지 않는다
+    rest = cond_atom(c[: m.start()] + c[m.end():])
+    lits = [("책임:" + p, pol == "없는") for p in _FAULT_PARTY[who]]
+    return lits + ([rest] if rest[0] else [])
+
 def lemma(v):
     """술어 어간 → 행위 표제어: '공개하' ·'공개' → '공개'."""
     return _LEMMA_TAIL_RX.sub("", v or "")
@@ -494,7 +520,7 @@ def law_records(law, res, ctx):
             ex_all = list(dict.fromkeys(e for e in (ex_prov + ex_inline + ex_paren) if e))
             over_all = [unref(e, refs_r) for e in ir.get("excs", []) if not INLINE_EXC_RX.search(e.strip())]
             for sv in variants:
-                n = {**base, "subj": sv, "mod": mod, "conds": [cond_atom(unref(c, refs_r)) for c in ir.get("conds", [])],
+                n = {**base, "subj": sv, "mod": mod, "conds": [l for c in ir.get("conds", []) for l in cond_lits(unref(c, refs_r))],
                      "overrides": over_all,
                      "excs": ex_all,
                      "refs": refs_r}
