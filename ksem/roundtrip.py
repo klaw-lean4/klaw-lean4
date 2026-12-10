@@ -55,11 +55,12 @@ def generate(ir):
         c = plain(c)  # 묶음 괄호를 남기면 다시 파싱할 때 괄호 부분이 빠진다 (#62)
         parts.append(c + ("에는" if re.search(r"(?:경우|때)$", c) else ""))
     parts.append(subj + josa(subj, "은", "는"))
-    # 대상을 인자보다 먼저 쓴다. 인자 뒤에 대상을 쓰면 "신청인에 … 그 결과를"이 대상 하나로 다시 읽힌다 (#62)
+    # 인자 뒤에 대상을 쓴다. 대상을 앞에 쓰면 뒤따르는 조사 없는 부사어와 묶여 obj가 사라진다(#68 측정:
+    # obj+args 차이 455 → 1,467). 배치 순서는 #62에서 따로 잰다.
+    parts += [render_arg(a) for a in ir.get("args", []) if a and a.strip()]
     if ir.get("obj"):
         o = plain(ir["obj"])
         parts.append(o + josa(o, "을", "를"))
-    parts += [render_arg(a) for a in ir.get("args", []) if a and a.strip()]
     stem = v[:-1]
     pred = v + ENDING[mod] if mod in ("OBL", "PROH") else stem + ENDING[mod]
     parts.append(pred)

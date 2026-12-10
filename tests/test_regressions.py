@@ -248,12 +248,11 @@ assert _gs[0]["reading_dependent"] == 1 and _gs[0]["rep"]["a"]["art"] == "제28�
 assert [c["group"] for c in _cs][:2] == [0, 0] and len({c["group"] for c in _cs}) == 3
 print("ok5")
 
-# #62: 왕복 생성기는 cond 묶음 괄호를 걷고, 대상을 인자보다 먼저 쓰고, BARE 같은 표지를 글자로 남기지 않는다.
+# #62: 왕복 생성기는 cond 묶음 괄호를 걷고, BARE 같은 표지를 글자로 남기지 않는다.
 import roundtrip as _rt
 _g = _rt.generate({"subj": "시장", "obj": "그 결과", "verb": "통지하", "mod": "OBL",
                    "conds": ["(상속인 또는 가족)이 신청한 경우"], "args": ["DAT:신청인", "BARE:3년간"]})
 assert "(" not in _g and "BARE" not in _g, _g
-assert _g.index("그 결과를") < _g.index("신청인에"), _g
 # 엄격 판정은 인자 칸이 다르면 같다고 보지 않는다. 느슨한 판정은 인자 칸을 보지 않는다.
 _ia = {"subj": "시장", "obj": "결과", "verb": "통지하", "mod": "OBL", "conds": [], "args": ["DAT:신청인"]}
 _ib = dict(_ia, args=["DAT:신청인 및 그 가족"])
