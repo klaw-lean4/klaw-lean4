@@ -230,11 +230,14 @@ def build(lang, fonts, out_dir, md_only):
     meta = metadata(lang, fonts, basis, built)
     with tempfile.TemporaryDirectory() as td:
         src = os.path.join(td, "book.md")
-        open(src, "w", encoding="utf-8", newline="\n").write(md)
+        with open(src, "w", encoding="utf-8", newline="\n") as f:
+            f.write(md)
         pre = os.path.join(td, "pre.tex")
-        open(pre, "w", encoding="utf-8", newline="\n").write(meta.pop("header-includes-pre") + "\n")
+        with open(pre, "w", encoding="utf-8", newline="\n") as f:
+            f.write(meta.pop("header-includes-pre") + "\n")
         metafile = os.path.join(td, "meta.json")
-        json.dump(meta, open(metafile, "w", encoding="utf-8"), ensure_ascii=False)
+        with open(metafile, "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False)
         pdf = os.path.join(out_dir, f"klaw-guide-{lang}.pdf")
         env = dict(os.environ)
         stubs = write_stubs(td)
