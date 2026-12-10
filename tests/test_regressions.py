@@ -2,6 +2,8 @@
 import os, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ksem"))
 import klawc, ksem, ksemcheck
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "compiler"))
+import lexer as _lx  # N-버전 동작 대조용 (#58)
 
 def L(i, name, arts): return {"id": i, "name": name, "kind": "", "articles": arts}
 def A(code, text, paras=()): return {"code": code, "text": text, "deleted": False, "paras": list(paras)}
@@ -168,11 +170,16 @@ assert "<x:y>" in ksem.clean("값이 <x:y> 이면")
 # 그림과 괄호 사이에 네임스페이스 태그가 끼어도 붙인다 (#58 리뷰)
 assert "[수식](이 상품은 중국 수출용임)" in ksem.clean("중국어로 <img src=\"a.jpg\"></img><o:p></o:p>(이 상품은 중국 수출용임)이 표기되어야 한다.")
 # N-버전 동작 대조: 태그가 끼지 않은 입력에서는 compiler lexer 와 ksem 이 같은 자리에서 붙인다 (#58 리뷰)
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "compiler"))
-import lexer as _lx
 for _t in ("중국어로 <img src=a></img>(설명)이", "중국어로 <img src=a></img>\n  (설명)이", "값 <img src=a>  (단위: 원)",
            "식은 <img src=a>\n(1) 대상행위", "식은 <img src=a> (가) 대상"):
-    assert ("[수식](" in _lx.normalize(_t)) == ("[수식](" in ksem.clean(_t)), _t
+    _lt, _kt = _lx.normalize(_t), " ".join(ksem.clean(_t).split())
+    # 붙였는지와 붙인 뒤 이어지는 글(20자)이 같은지까지 본다 (#58 리뷰)
+    _tail = lambda u: u.split("[수식]", 1)[1][:20] if "[수식]" in u else None
+    assert ("[수식](" in _lt) == ("[수식](" in _kt) and _tail(_lt) == _tail(_kt), (_t, _lt, _kt)
+# 의도한 차이: 사이에 <o:p> 가 끼면 ksem 은 붙이고 lexer 는 붙이지 않는다. '<' 없는 원문 글자 '[수식] (' 은 둘 다 그대로
+_t = "중국어로 <img src=a></img><o:p></o:p>(설명)이"
+assert "[수식](설명)" in ksem.clean(_t) and "[수식](설명)" not in _lx.normalize(_t)
+assert "[수식] (설명)" in ksem.clean("값은 [수식] (설명)이다") and "[수식] (설명)" in _lx.normalize("값은 [수식] (설명)이다")
 # 그림 뒤 다음 항목 번호는 붙이지 않는다, 스마트태그 st1: 는 지운다 (#58 서버 집계)
 assert "[수식](1)" not in ksem.clean("식은 <img src=a>\n(1) 대상행위") and "[수식](가)" not in ksem.clean("식은 <img src=a> (가) 대상")
 assert ksem.clean("<st1:time Hour=\"9\">9시</st1:time>까지") == "9시 까지"  # 다른 태그처럼 공백 한 칸으로 바뀜

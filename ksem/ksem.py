@@ -52,8 +52,8 @@ def clean(s, article=False):
         s = IMG_TAG.sub(" [수식] ", s)
         s = HTML_TAG.sub(" ", s)
         # 그림 바로 뒤 괄호 설명은 붙여 둔다: '[수식](이 상품은 …)이' (원인 이슈 #57). 태그를 지운 뒤에 붙여야
-        # '<img…></img><o:p></o:p>(설명)' 처럼 사이에 낀 태그가 남긴 공백도 넘는다. '<' 가 없는 본문에도 적용한다
-        # (compiler/lexer.py 는 '<' 가 있을 때만)
+        # '<img…></img><o:p></o:p>(설명)' 처럼 사이에 낀 태그가 남긴 공백도 넘는다. '[수식]' 은 IMG_TAG 가 만들므로
+        # '<' 가 있는 본문에만 적용한다(compiler/lexer.py 도 같음). 원문의 글자 '[수식] (' 은 건드리지 않는다
         s = FORMULA_PAREN.sub("[수식](", s)
     s = AMEND.sub("", s)
     s = BRACKET.sub("", s)
