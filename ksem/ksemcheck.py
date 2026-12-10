@@ -403,6 +403,8 @@ def law_records(law, res, ctx):
     fam, lv = ctx["fam"], ctx["level"]
     exempt = defaultdict(list)
     art_basis = defaultdict(bool)
+    art_refs = defaultdict(list)  # 조 안 어느 문장이든 상위·다른 법령을 인용한 문구: 위임 근거 확인용 (#45 리뷰)
+    para_refs = defaultdict(list)  # 같은 것을 항 단위로: 항 자신의 인용을 먼저 본다 (#45 리뷰 2)
     for r in res:
         if r.get("ok") and r.get("role") == "proviso" and r.get("ir") and r["ir"][0].get("mod") == "EXEMPT":
             ir0 = r["ir"][0]
@@ -413,6 +415,8 @@ def law_records(law, res, ctx):
         for t in r.get("refs", []):
             if re.match(r"^(?:「|법\s*제|영\s*제|같은\s?법)", t.strip()):
                 art_basis[r["art"]] = True
+                art_refs[r["art"]].append(t.strip())
+                para_refs[(r["art"], r["para"])].append(t.strip())
     # 조마다 그 조가 다루는 합의제 기관 이름 (맨 처음 나오는 '…위원회/심의회/협의회'). '위원의 임기'처럼 기관을
     # 말하지 않는 주어를 그 기관으로 한정한다 — 서로 다른 위원회의 '위원의 임기'를 같은 대상으로 보지 않기 위해.
     art_body = {}
@@ -519,11 +523,16 @@ def law_records(law, res, ctx):
             ex_prov = exempt.get((r["art"], r["para"], r.get("orig_item", r.get("item", 0)), r["sent"]), []) if r["role"] == "main" else []
             ex_all = list(dict.fromkeys(e for e in (ex_prov + ex_inline + ex_paren) if e))
             over_all = [unref(e, refs_r) for e in ir.get("excs", []) if not INLINE_EXC_RX.search(e.strip())]
+            conds = [l for c in ir.get("conds", []) for l in cond_lits(unref(c, refs_r))]
+            # 위임 범위 원자는 conds 에 넣지 않고 따로 둔다. 다른 비교(특별규정 등)에 끼어들지 않게 하고,
+            # 위임 해소의 Lean 증명을 만들 때만 조건에 붙인다 (#44, 산림문화휴양법 제11조의4 ①/⑤)
+            deleg = deleg_atoms(ir.get("args", []), refs_r) if mod in POS else []
             for sv in variants:
-                n = {**base, "subj": sv, "mod": mod, "conds": [l for c in ir.get("conds", []) for l in cond_lits(unref(c, refs_r))],
+                n = {**base, "subj": sv, "mod": mod, "conds": list(conds), "deleg": list(deleg),
                      "overrides": over_all,
                      "excs": ex_all,
-                     "refs": refs_r}
+                     "refs": refs_r, "art_refs": sorted(set(art_refs.get(r["art"], []))),
+                     "para_refs": sorted(set(para_refs.get((r["art"], r["para"]), [])))}
                 norms.append(n)
             if ri == 0 and lv >= 2 and mod in ("OBL", "PROH", "NOPOWER") and not art_basis[r["art"]] \
                     and not PUBLIC_SUBJ.search(subj) \
@@ -958,6 +967,63 @@ def fit_atom(n):
             return c
     return None
 
+# 위임 범위 한정어: "대통령령으로 정하는 범위에서", "총리령으로 정하는 바에 따라" (#44)
+# 의무·허용이 '하위 법령이 정한 범위 안'에서만 선다는 조건이다. 그 하위 법령의 금지 조건이 서는 상황과는
+# 양립하지 않으므로 '이 법에 적합'과 같은 제약(fitClause)이고, Lean fit_resolves 로 해소한다.
+# 위임받는 법령 종류는 '대통령령', '총리령', '…부령'만 받는다. 'OO부령'은 부처 이름까지 원자에 넣지 않고 '부령'으로 모은다.
+# 명사는 '범위·바·기준'만: '요건·방법·절차'는 '정한 범위 안'이라는 해소 근거와 바로 맞지 않는다 (#45 리뷰)
+DELEG_RX = re.compile(r"(?<![가-힣0-9])(대통령령|총리령|(?:[가-힣]{2,15})?부령)[ \t]*(?:으로|이)[ \t]*정하는[ \t]*(?:범위|바|기준)")
+DELEG_WHY = "위임 범위 요건 (위임받은 하위 법령이 정한 범위·기준 안이라는 조건은 그 법령의 금지 조건과 양립 불가, Lean fit_resolves)"
+DELEG_LEVEL = {"대통령령": 2, "총리령": 3, "부령": 3}  # 위임받는 법령의 위계 (LEVEL 과 같은 수)
+
+def deleg_atoms(args, refs=()):
+    out = []
+    for a in args or ():
+        for m in DELEG_RX.finditer(unref(a or "", refs)):  # 한 한정어에 위임 표현이 둘이면 둘 다 (#45 리뷰)
+            k = "부령" if m.group(1).endswith("부령") else m.group(1)
+            out.append("위임:" + k)
+    return sorted(set(out))
+
+def cited_parent_arts(refs_texts, law_name):
+    """하위 법령 인용 문구가 가리키는 상위 법령 조 코드들: '법 제N조'(시행령·시행규칙에서 '법'은 모법) 또는 '「모법」 제N조'.
+    ref_points_to 는 '법 제' 를 다른 법령 표지(OTHER_LAW)로 보고 이름 없이 받지 않으므로 따로 둔다."""
+    name = re.sub(r"\s+", "", law_name or "")
+    out = set()
+    for t in refs_texts:
+        t = t.strip()
+        lm = re.match(r"^「([^」]+)」", t)
+        if lm:
+            if re.sub(r"\s+", "", lm.group(1)) != name:
+                continue
+        elif not re.match(r"^(?:같은\s*)?법\s*제", t):
+            continue
+        for m in REF_ART.finditer(t):
+            out.add(int(m.group(1)) * 1000 + (int(m.group(2)) if m.group(2) else 0))
+    return out
+
+def deleg_cites(refs_texts, art_code, law_name):
+    """하위 법령 조의 인용 문구가 상위 법령의 그 조를 가리키는가."""
+    return art_code in cited_parent_arts(refs_texts, law_name)
+
+def deleg_basis(y, art_code, law_name):
+    """금지 쪽 규범 y 가 상위 법령 조 art_code 를 위임 근거로 삼는가 (#45 리뷰 2).
+    y 의 항이 모법 조를 인용하면 그 인용만 본다. 항에 인용이 없으면, 그 조 전체가 모법의 한 조만 인용할 때만
+    조 단위 인용을 근거로 받는다. 조의 다른 항이 우연히 그 조를 인용했다고 무관한 항의 금지를 해소하지 않기 위해서다."""
+    pr = cited_parent_arts(y.get("para_refs", []), law_name)
+    if pr:
+        return art_code in pr
+    return cited_parent_arts(y.get("art_refs", []), law_name) == {art_code}
+
+def deleg_atom(n):
+    d = n.get("deleg") or []
+    return d[0] if d else None
+
+def with_deleg(n):
+    """위임 해소 증명용: 위임 범위 원자를 조건에 붙인 규범."""
+    d = deleg_atom(n)
+    # 조건 리터럴은 (원자, 부정 여부): False 는 '위임 범위 안이다'를 긍정으로 붙인다는 뜻
+    return {**n, "conds": list(n["conds"]) + [(d, False)]} if d else n
+
 def resolved(a, b):
     """기본 논리(default logic)로 해소되는가. 해소 근거를 돌려준다 (없으면 None)."""
     if a["law"] == b["law"] and a["art"] == b["art"] and a["para"] == b["para"] and {a["role"], b["role"]} == {"main", "proviso"}:
@@ -973,6 +1039,14 @@ def resolved(a, b):
     for x, y in ((a, b), (b, a)):
         if x["mod"] in POS and y["mod"] not in POS and x["law"] == y["law"] and fit_atom(x) is not None:
             return FIT_WHY
+    # 위임 범위: 상위 법령의 '대통령령으로 정하는 범위에서 할 수 있다'와 같은 가족 하위 법령의 금지
+    for x, y in ((a, b), (b, a)):
+        d = deleg_atom(x)
+        if d is not None and x["mod"] in POS and y["mod"] not in POS and x["fam"] == y["fam"] and x["level"] < y["level"] \
+                and DELEG_LEVEL.get(d.split(":", 1)[1]) == y["level"] \
+                and deleg_basis(y, x["art"], x["law_name"]):
+            # 위임받는 법령 종류와 상대 법령의 위계가 같고, 상대 조가 이 조를 근거로 인용할 때만 (#45 리뷰: 다른 근거 조의 금지는 남긴다)
+            return DELEG_WHY
     # 묵시적 특별규정: 같은 위계에서 한쪽 요건이 다른 쪽 요건을 모두 포함하고 더 있으면, 더 구체적인 쪽이 예외로 우선한다
     # (lex specialis). 위계가 다르면 상위법 우선이 먼저이므로 여기서 해소하지 않는다.
     if a["level"] == b["level"]:
@@ -1092,8 +1166,10 @@ def check_norm_shard(path, stats):
                         why = resolved(a, b)
                         if why:
                             rp = {"a": brief(a), "b": brief(b), "why": why}
-                            if why == FIT_WHY:
+                            if why in (FIT_WHY, DELEG_WHY):
                                 rp["a_full"], rp["b_full"] = (a, b) if a["mod"] in POS else (b, a)
+                                if why == DELEG_WHY:
+                                    rp["a_full"] = with_deleg(rp["a_full"])
                                 rp["act"] = a["act"]
                             elif why == "같은 항의 단서(다만)" or "특칙" in why:
                                 # 원문 표지(다만, 불구하고)가 우선순위를 직접 정한다: 단서·특칙 쪽이 특별
@@ -1591,11 +1667,13 @@ def emit_checks(conflicts, certs, qconf, typing, out, write, res_pairs=(), fines
 
     def r_fit(k, r, mod):
         a, b = r["a_full"], r["b_full"]
-        fa = atom(fit_atom(a))
+        fx = fit_atom(a)
+        fa = atom(fx if fx is not None else deleg_atom(a))
+        what = "'이 법에 적합'" if fx else "위임 범위 요건"
         r["lean"] = f"KLawC.Checks.{mod}.f{k}_resolved"
         return [f"/-- [해소·적합 요건] 「{lean_doc(a['law_name'])}」 {ksem_label(a)}: {lean_doc(a['text'][:200])}\n"
                 f"  「{lean_doc(b['law_name'])}」 {ksem_label(b)}: {lean_doc(b['text'][:200])}\n"
-                f"  '이 법에 적합'(원자 {fa})이 B 의 금지 조건과 양립할 수 없다는 제약 아래, 모든 상황에서 충돌이 없다. -/",
+                f"  {what}(원자 {fa})이 B 의 금지 조건과 양립할 수 없다는 제약 아래, 모든 상황에서 충돌이 없다. -/",
                 f"def f{k}a : Norm := {norm_lit(a, r['act'])}", f"def f{k}b : Norm := {norm_lit(b, r['act'])}",
                 f"theorem f{k}_resolved : ∀ v, sat [fitClause {fa} f{k}b] v = true → clash f{k}a f{k}b v = false :=\n"
                 f"  fun v h => fit_resolves _ _ {fa} (by decide) v h\n"]

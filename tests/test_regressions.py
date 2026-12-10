@@ -241,6 +241,51 @@ _n = ksemcheck.law_records(_law, _res, {"fam": "f", "level": 1})[0][0]
 assert _n["excs"] and "진료" in _n["excs"][0], _n["excs"]
 # 한정어 비교: 금지의 한정어가 의무 쪽에 없으면 공존 (Restrict.coexist), 모두 있으면 피할 수 없음
 assert not ksemcheck.covers([], ["화물창에"]) and ksemcheck.covers(["개체별로"], [])
+# 위임 범위: "대통령령으로 정하는 범위안에서 할 수 있다"와 그 시행령의 금지는 fit_resolves 로 해소 (#44, 방송법 제74조① / 시행령 제60조②)
+_dr = lambda mod, args, refs=(): [{"ok": True, "role": "main", "unit": "para", "art": 74000, "para": 1, "item": 0, "sent": 0, "text": "t", "refs": list(refs),
+                          "readings": 1, "ir": [{"mod": mod, "subj": "방송사업자", "obj": "협찬고지", "verb": "", "conds": [], "excs": [], "args": args}]}]
+_pa = ksemcheck.law_records({"id": "1", "name": "방송법", "kind": "", "articles": []}, _dr("PERM", ["DAT:대통령령으로 정하는 범위안"]), {"fam": "방송", "level": 1})[0][0]
+_pb = ksemcheck.law_records({"id": "2", "name": "방송법 시행령", "kind": "", "articles": []}, _dr("PROH", [], ["법 제74조제1항"]), {"fam": "방송", "level": 2})[0][0]
+assert _pa["deleg"] == ["위임:대통령령"] and not _pa["conds"], (_pa["deleg"], _pa["conds"])
+assert ksemcheck.resolved(_pa, _pb) == ksemcheck.DELEG_WHY
+# 위계가 거꾸로이거나(시행령의 위임 허용 vs 법률 금지) 가족이 다르면 해소하지 않는다
+assert ksemcheck.resolved({**_pa, "level": 2}, {**_pb, "level": 1}) is None
+assert ksemcheck.resolved(_pa, {**_pb, "fam": "다른"}) is None
+# 금지 쪽 위임 한정어는 조건으로 올리지 않는다
+_pc = ksemcheck.law_records({"id": "1", "name": "방송법", "kind": "", "articles": []}, _dr("PROH", ["대통령령으로 정하는 바에 따라"]), {"fam": "방송", "level": 1})[0][0]
+assert not _pc["conds"] and not _pc["deleg"], _pc
+# 위임 원자는 같은 위계의 묵시적 특별규정 비교에 끼지 않는다 (산림문화휴양법 제11조의4 ①'지정할 수 있다' / ⑤'지정하지 못한다')
+assert ksemcheck.resolved(_pa, {**_pb, "level": 1, "law": "1"}) is None
+assert ksemcheck.with_deleg(_pa)["conds"] == [("위임:대통령령", False)]
+# 위임받는 법령 종류가 상대 위계와 맞을 때만: 대통령령 위임은 시행규칙(위계 3) 금지와 해소하지 않는다 (#45 리뷰)
+assert ksemcheck.resolved(_pa, {**_pb, "level": 3}) is None
+# 금지 쪽 조가 위임한 조를 근거로 인용할 때만: 인용이 없거나 다른 조를 인용하면 남긴다 (#45 리뷰)
+assert ksemcheck.resolved(_pa, {**_pb, "para_refs": [], "art_refs": []}) is None
+assert ksemcheck.resolved(_pa, {**_pb, "para_refs": [], "art_refs": ["법 제75조"]}) is None
+assert ksemcheck.resolved(_pa, {**_pb, "para_refs": [], "art_refs": ["「방송법」 제74조제1항"]}) == ksemcheck.DELEG_WHY
+assert ksemcheck.resolved(_pa, {**_pb, "para_refs": [], "art_refs": ["「다른법」 제74조"]}) is None
+# 항 단위 근거 (#45 리뷰 2): 같은 조의 다른 항만 제74조를 인용하고, 그 조가 다른 모법 조도 인용하면 해소하지 않는다
+_pm = {**_pb, "para_refs": [], "art_refs": ["법 제74조제1항", "법 제80조"]}
+assert ksemcheck.resolved(_pa, _pm) is None
+# 항 자신이 제74조를 인용하면 해소, 항이 다른 조(제80조)를 인용하면 조 안에 제74조 인용이 있어도 남긴다
+assert ksemcheck.resolved(_pa, {**_pm, "para_refs": ["법 제74조"]}) == ksemcheck.DELEG_WHY
+assert ksemcheck.resolved(_pa, {**_pm, "para_refs": ["법 제80조"]}) is None
+# 항에 인용이 없어도 조 전체가 제74조 하나만 인용하면 조 단위로 받는다 (①이 근거를 밝히고 ②가 이어받는 꼴)
+assert ksemcheck.resolved(_pa, {**_pb, "para_refs": [], "art_refs": ["법 제74조제1항"]}) == ksemcheck.DELEG_WHY
+assert _pb["para_refs"] == ["법 제74조제1항"], _pb["para_refs"]
+assert ksemcheck.deleg_atoms(["산업통상자원부령으로 정하는 기준에 따라"]) == ["위임:부령"]
+assert ksemcheck.deleg_atoms(["각 부령으로 정하는 범위"]) == ["위임:부령"]
+assert ksemcheck.deleg_atoms(["대통령령으로 정하는 절차에 따라"]) == []
+assert ksemcheck.deleg_atoms(["대통령령으로 정하는 범위에서 총리령으로 정하는 기준에 따라"]) == ["위임:대통령령", "위임:총리령"]
+# 생성 Lean 에 위임 원자를 쓴 fit_resolves 정리가 나온다
+import tempfile as _tf
+with _tf.TemporaryDirectory() as _od:
+    _rp = {"a": ksemcheck.brief(_pa), "b": ksemcheck.brief(_pb), "why": ksemcheck.DELEG_WHY, "pairs": 1,
+           "a_full": ksemcheck.with_deleg(_pa), "b_full": _pb, "act": _pa["act"]}
+    _w = {}
+    ksemcheck.emit_checks([], [], [], [], _od, lambda p, t: _w.__setitem__(p, t), res_pairs=[_rp])
+    _ft = "".join(t for p, t in _w.items() if "/Checks/F" in p.replace(os.sep, "/"))  # Windows 경로 구분자 (#45 리뷰)
+    assert "위임 범위 요건" in _ft and "fit_resolves" in _ft and "fitClause" in _ft, sorted(_w)[:5]
 # 책임 사유 조건은 당사자별 리터럴로 나눈다. 민법 제537조(쌍방 책임 없음)와 제538조①(채권자 책임 있음)은 배타 (#40)
 _rr = lambda t, mod: {"ok": True, "role": "main", "unit": "para", "art": 537000, "para": 0, "item": 0, "sent": 0, "text": t, "refs": [],
                       "readings": 1, "ir": [{"mod": mod, "subj": "채무자", "obj": "이행", "verb": "청구", "args": [], "excs": [],
