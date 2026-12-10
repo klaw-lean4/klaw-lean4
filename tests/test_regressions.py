@@ -258,4 +258,7 @@ _ia = {"subj": "시장", "obj": "결과", "verb": "통지하", "mod": "OBL", "co
 _ib = dict(_ia, args=["DAT:신청인 및 그 가족"])
 assert _rt.key(_ia) != _rt.key(_ib) and _rt.key(_ia, False) == _rt.key(_ib, False)
 assert _rt.key(dict(_ia, args=["SUBJ:갑"])) == _rt.key(dict(_ia, args=["NOM:갑"]))
+# 조사 없는 표지(BARE)는 무표지 인자와 같은 칸, 모르는 표지는 결함으로 센다 (#68 리뷰)
+assert _rt.key(dict(_ia, args=["BARE:3년간"])) == _rt.key(dict(_ia, args=["3년간"]))
+assert "unknown_tag" in _rt.ir_defects(dict(_ia, args=["XYZ:갑"])) and "unknown_tag" not in _rt.ir_defects(dict(_ia, args=["BARE:갑"]))
 print("ok6")

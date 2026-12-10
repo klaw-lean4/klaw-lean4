@@ -20,6 +20,8 @@ def josa(word, with_b, without_b):
 
 # 역할 표지는 문법이 정한 대문자 이름 전부(BARE 등 조사 없는 것 포함). 모르는 표지는 조사 없이 낸다.
 TAG_RX = re.compile(r"^([A-Z]{2,6}):(.*)$")
+# 문법이 내는 조사 없는 표지. 생성문에서 조사 없이 나오므로 비교할 때도 무표지 인자와 같게 본다
+BARE_TAGS = {"BARE"}
 TAG_JOSA = {"SUBJ": "NOM", "NOM": "NOM", "OBJ": "OBJ", "DAT": "DAT", "INS": "INS", "COM": "COM", "TOP": "TOP"}
 
 def plain(np):
@@ -31,7 +33,9 @@ def render_arg(a):
     if not m:
         return plain(a)
     t = plain(m.group(2))
-    return t + ksem.josa(t, TAG_JOSA.get(m.group(1), m.group(1)))
+    if m.group(1) not in TAG_JOSA:  # BARE 등 조사 없는 표지: 조사 없이 낸다 (#68 리뷰)
+        return t
+    return t + ksem.josa(t, TAG_JOSA[m.group(1)])
 
 def ir_defects(ir):
     """IR 자체의 결함 표지 (생성기와 무관): 내용 없는 조건 조각, 동사 조각이 든 논항, 남은 역할 표지."""
@@ -42,6 +46,9 @@ def ir_defects(ir):
         d.append("verb_in_arg")
     if any(TAG_RX.match(x or "") for x in (ir.get("subj"), ir.get("obj"))):
         d.append("tag_in_np")
+    if any((m := TAG_RX.match(a.strip())) and m.group(1) not in TAG_JOSA and m.group(1) not in BARE_TAGS
+           for a in ir.get("args", []) if a):
+        d.append("unknown_tag")  # 알려진 표지 밖: 생성문에서 역할 정보가 빠진다 (#68 리뷰)
     return d
 
 def generate(ir):
@@ -55,8 +62,9 @@ def generate(ir):
         c = plain(c)  # 묶음 괄호를 남기면 다시 파싱할 때 괄호 부분이 빠진다 (#62)
         parts.append(c + ("에는" if re.search(r"(?:경우|때)$", c) else ""))
     parts.append(subj + josa(subj, "은", "는"))
-    # 인자 뒤에 대상을 쓴다. 대상을 앞에 쓰면 뒤따르는 조사 없는 부사어와 묶여 obj가 사라진다(#68 측정:
-    # obj+args 차이 455 → 1,467). 배치 순서는 #62에서 따로 잰다.
+    # 인자 뒤에 대상을 쓴다. 대상을 앞에 쓰면 뒤따르는 조사 없는 부사어와 묶여 obj가 사라진다.
+    # #68 서버 측정(develop b4bff48 빌드, 시도 6,966건, 엄격 판정): 대상 앞 배치는 엄격 ok 5,491 → 4,460,
+    # 재파싱 obj None 0 → 1,659, obj+args 가 함께 다른 건 731 → 2,264. 다섯 배치 비교는 PR #68 댓글.
     parts += [render_arg(a) for a in ir.get("args", []) if a and a.strip()]
     if ir.get("obj"):
         o = plain(ir["obj"])
@@ -72,6 +80,8 @@ def norm_arg(a):
     if not m:
         return ("", K.norm_np(plain(a)))
     t = m.group(1)
+    if t not in TAG_JOSA:  # 조사 없이 생성되는 표지는 무표지 인자와 같은 칸 (#68 리뷰)
+        return ("", K.norm_np(plain(m.group(2))))
     return ("NOM" if t == "SUBJ" else t, K.norm_np(plain(m.group(2))))
 
 def key(ir, strict=True):
