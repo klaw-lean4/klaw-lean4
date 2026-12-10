@@ -130,6 +130,15 @@ with tempfile.TemporaryDirectory() as tmp:
                               check=True, capture_output=True, text=True, cwd=root).stdout
     run([], src, a_dir)
     check("변경 없음" in run(["--incremental"], src, a_dir), "바뀐 것이 없는데 증분 실행이 건너뛰지 않음")
+    # #84: 명사구 층이 켜졌는지(args_sig 10번째 칸)만 달라도 증분이 "변경 없음"으로 건너뛰지 않는다.
+    #       고치기 전에는 이 칸이 없어서 kiwipiepy 유무가 바뀌어도 이전 결과를 그대로 두었다.
+    st_path = a_dir / "state.json"
+    st_raw = st_path.read_bytes()
+    st = json.loads(st_raw)
+    check(len(st["args_sig"]) == 10 and st["args_sig"][9] in (True, False), f"args_sig 10번째 칸이 명사구 층 여부가 아님: {st['args_sig']}")
+    st["args_sig"][9] = not st["args_sig"][9]
+    st_path.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+    check("변경 없음" not in run(["--incremental"], src, a_dir), "명사구 층 여부가 바뀌었는데 증분 실행이 건너뜀")
     law_a = src / "law_A.xml"
     law_a.write_text(law_a.read_text(encoding="utf-8").replace("시험을 목적으로 한다", "시험을 위하여 둔다"), encoding="utf-8")
     run(["--incremental"], src, a_dir)

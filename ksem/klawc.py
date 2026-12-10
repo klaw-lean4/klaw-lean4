@@ -1275,7 +1275,13 @@ def main():
     parse_cache_path = os.path.join(a.out, "_parse_cache.pkl")
     all_files = files + ctx_files
     hash_files = all_files + detc_files
-    args_sig = [_PIPELINE_VER, a.raw, a.part, a.context, a.date, eff_date, a.detc, bool(a.no_lean), bool(a.no_sem)]
+    # 마지막 칸은 명사구 층(kiwipiepy)이 켜졌는지. 환경만 바뀌어도 결과가 달라지므로 증분 판정에 넣는다 (#84).
+    import knp as _knp
+    np_layer = None if a.no_sem else bool(_knp.available())
+    args_sig = [_PIPELINE_VER, a.raw, a.part, a.context, a.date, eff_date, a.detc, bool(a.no_lean), bool(a.no_sem), np_layer]
+    if np_layer is False:
+        print(f"[주의] 명사구 층 꺼짐: kiwipiepy=={_knp.KIWI_VERSION} 를 불러오지 못했습니다 "
+              f"(python3 -I 는 사용자 사이트 패키지를 보지 않습니다). 결과가 명사구 층이 켜진 빌드와 다릅니다.", file=sys.stderr)
     outputs_ok = _outputs_ready(a.out, a.no_sem, a.no_lean)
 
     cur_fsha_pre = None
@@ -1480,6 +1486,8 @@ def main():
         rep = S.coverage(total, errs)
         print(f"[5 sem] 문장·항목 {rep['units']}개 중 {rep['parsed']}개를 IR 로 ({rep['coverage']*100:.2f}%), "
               f"모호 {rep['ambiguous']}개, 캐시 재사용 법령 {cached}, 법령 오류 {len(errs)}  ({time.time()-t0:.0f}초)")
+        if np_layer is False:
+            print("        명사구 층 꺼짐 (kiwipiepy 없음, coverage.json np_layer=false)")
         for u, c in rep["by_unit"].items():
             print(f"        {u:8s} {c['ok']:>9} / {c['ok']+c['fail']:<9} {c['rate']*100:6.2f}%")
         print("        실패 사유: " + ", ".join(f"{k} {v}" for k, v in rep["fail_reason"].items()))
