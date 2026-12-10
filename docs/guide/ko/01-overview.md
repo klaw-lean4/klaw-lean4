@@ -5,7 +5,7 @@ lang: ko
 title: 한눈에 보는 klaw
 summary: klaw가 무엇을 하는 도구인지, 왜 만들었는지, 무엇을 주장하고 무엇을 주장하지 않는지 한 장으로 설명합니다.
 updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+basis_commit: 949dafa07aee
 sources:
   - README.md
   - docs/ROADMAP.md

@@ -5,7 +5,7 @@ lang: en
 title: Frequently Asked Questions
 summary: Answers to common questions on the runtime LLM ban, '0 Grade B contradictions', relationship to courts/lawyers, missing raw XMLs, grades, dual linkers, truncation, and contributing.
 updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+basis_commit: 949dafa07aee
 sources:
   - README.md
   - docs/RIGOR.md

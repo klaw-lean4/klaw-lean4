@@ -9,6 +9,8 @@ Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 - [structure and numeric checks] Clarified middle-dot handling in administrative-rule names and the English term for a cited provision, following review feedback. (#112)
 - [신뢰·실행 / trust and quickstart] 최신 develop `949dafa07aee`의 검사 실행기와 `check.sh` 단계를 다시 대조하고, PR #113에서 달라진 원본 커널·생성 프로젝트 replay 범위를 반영했습니다. (#112)
 - [trust and quickstart] Rechecked the guide against the latest develop `949dafa07aee`, documenting the check runner and the updated original-kernel versus generated-project replay scopes from PR #113. (#112)
+- [도입·개요·Lean·용어집·FAQ / preface, overview, Lean basics, glossary, FAQ] README와 검사 실행기 변경을 재검토하고, Lean 재검사 범위를 바로잡아 기준 커밋을 갱신했습니다. (#112)
+- [preface, overview, Lean basics, glossary, FAQ] Rechecked the README and check-runner changes, corrected the Lean replay scope, and refreshed the basis commits. (#112)
 - [전체 / all] 현재 develop `2d5c41d4b3e9`를 기준으로 영향 장을 다시 대조했습니다. 법령 종류의 가장 긴 이름 우선 판정, 행정규칙 이름 인용, 전체·부분 빌드, 별표 과태료의 행별 근거, Lean 빌드 게이트, 자동 리뷰 승인 규칙과 해설서 검사 의미를 ko/en에 반영하고 `kbuild.py` 등 추적 소스를 보강했습니다. (#112)
 - [all] Re-checked affected chapters against develop `2d5c41d4b3e9`. Updated both languages for longest-kind matching, administrative-rule citations, full/slice builds, annex fine-row provenance, Lean build gates, automatic-review approval rules, and guide-check semantics; added source tracking for `kbuild.py` and related tools. (#112)
 - [trust-and-limits] `check.sh` 생성 프로젝트 replay와 CI 원본 전체 `kernel-replay`의 검사 범위를 구분합니다. (#96)

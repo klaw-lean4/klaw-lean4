@@ -5,7 +5,7 @@ lang: ko
 title: 읽기 전에
 summary: 이 해설서가 누구를 위한 것이고 어떤 순서로 읽으면 되는지, 표기 약속을 안내합니다.
 updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+basis_commit: 949dafa07aee
 sources:
   - README.md
   - docs/guide/README.md

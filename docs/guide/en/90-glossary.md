@@ -5,7 +5,7 @@ lang: en
 title: Glossary
 summary: Plain-language definitions of legal, logic/math, Lean/verification, and compiler/klaw terms used throughout this guide, with chapter cross-references.
 updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+basis_commit: 949dafa07aee
 sources:
   - docs/RIGOR.md
   - README.md

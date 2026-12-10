@@ -5,7 +5,7 @@ lang: en
 title: klaw at a Glance
 summary: What klaw does, why it was built, and a clear line between what it claims and what it does not claim.
 updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+basis_commit: 949dafa07aee
 sources:
   - README.md
   - docs/ROADMAP.md

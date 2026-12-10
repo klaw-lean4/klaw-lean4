@@ -29,8 +29,8 @@
     "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "2d5c41d4b3e9",
-    "en": "2d5c41d4b3e9"
+    "ko": "949dafa07aee",
+    "en": "949dafa07aee"
    },
    "sources": [
     "README.md",
@@ -69,8 +69,8 @@
     "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "2d5c41d4b3e9",
-    "en": "2d5c41d4b3e9"
+    "ko": "949dafa07aee",
+    "en": "949dafa07aee"
    },
    "sources": [
     "README.md",
@@ -270,8 +270,8 @@
     "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "2d5c41d4b3e9",
-    "en": "2d5c41d4b3e9"
+    "ko": "949dafa07aee",
+    "en": "949dafa07aee"
    },
    "sources": [
     "docs/reading/lean.md",
@@ -280,8 +280,10 @@
     "lean/lakefile.toml",
     "lean/lean-toolchain",
     "scripts/check.sh",
+    "scripts/check_runner.sh",
     "scripts/lake_gate.sh",
-    "tests/test_check_gate.sh"
+    "tests/test_check_gate.sh",
+    "tests/test_check_runner.sh"
    ],
    "keywords": {
     "ko": [
@@ -1007,8 +1009,8 @@
     "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "2d5c41d4b3e9",
-    "en": "2d5c41d4b3e9"
+    "ko": "949dafa07aee",
+    "en": "949dafa07aee"
    },
    "sources": [
     "AGENTS.md",
@@ -1049,8 +1051,8 @@
     "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "2d5c41d4b3e9",
-    "en": "2d5c41d4b3e9"
+    "ko": "949dafa07aee",
+    "en": "949dafa07aee"
    },
    "sources": [
     "AGENTS.md",
@@ -1339,6 +1341,7 @@
    "trust-and-limits"
   ],
   "scripts/check_runner.sh": [
+   "lean-basics",
    "quickstart-and-ops",
    "trust-and-limits"
   ],
@@ -1378,6 +1381,7 @@
    "trust-and-limits"
   ],
   "tests/test_check_runner.sh": [
+   "lean-basics",
    "quickstart-and-ops",
    "trust-and-limits"
   ],
