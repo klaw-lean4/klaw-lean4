@@ -329,6 +329,10 @@ _PAREN_ARTS_RX = re.compile(
     r"\s*(?:,|·|ㆍ|및|또는|그리고)?\s*$")
 _PAREN_IN_CITE_RX = re.compile(r"」\s*\(([^()]{1,40})\)")
 _PAREN_ART_RX = re.compile(r"제(\d+)조(?:의(\d+))?")
+# 관계어 마커 바로 뒤 괄호('이 법(제8조는 제외한다)', '같은 법 시행규칙(제7조제3항 …)') (#65).
+# '$'는 search(text, pos, m_start)의 endpos(=인용 제N조 시작)에서 맞는다. 창은 가장 긴 마커 '같은 법 시행규칙'(9자) + 공백 여유.
+_REL_PAREN_RX = re.compile(r"((?:같은\s?법\s?시행(?:령|규칙))|(?:같은\s?법)|(?:이\s?(?:법|영|규칙|조례))|(?:같은\s?영)|(?:같은\s?규칙))\s*[（(]\s*$")
+_REL_PAREN_WIN = 24
 BARE_LAW = re.compile(r"((?:[가-힣ㆍ·]+\s?){1,8}?)\s*$")
 QUOTED = re.compile(r'"[^"\n]{1,200}?"|“[^“”]{1,200}?”|‘[^‘’]{1,200}?’')
 
@@ -481,6 +485,7 @@ def _resolve_one_law(l):
                 spans.append((m_start, m_end, None, 0, 0)); prev_end = None
                 continue
             bare = None if (lawname or rel) else bare_law_before(byname_id, text, m_start, alias, dup_names)
+            rel_paren = None
             if not (lawname or rel):
                 # '「X」(제10조, 제12조를 제외한다)': 「X」 바로 뒤 괄호의 첫 조문은 X 의 조다. X 가 말뭉치 이름일 때만 (#61).
                 # 서식 이름처럼 말뭉치에 없는 X('「…회의록(붙임16)」(제12조제7항에 따라 …')는 예전처럼 둔다
@@ -493,6 +498,23 @@ def _resolve_one_law(l):
                 pm = _QUOTED_PAREN_RX.search(text, max(0, m_start - _QUOTED_PAREN_WIN), m_start)
                 if pm and norm(pm.group(1)) in byname_id:
                     bare = norm(pm.group(1))
+                elif bare is None:
+                    # '이 법(제8조는 제외한다)', '같은 법 시행규칙(제7조제3항 …)': 관계어 마커 바로 뒤 괄호의 첫 조문은
+                    # 마커의 대상 것이다 (#65). 대상 판정은 rel 갈래와 같다: 이법/이영/이규칙/이조례 → 자기 문서,
+                    # 같은법시행X → 마지막 명시 법 + 접미사, 같은 X → 마지막 명시 법. 같은 법의 선행자가 없으면
+                    # 못 정리고 예전처럼 own 폴백(defaulted)이다. bare_law_before가 이미 법명을 찾았으면 그 법이
+                    # 괄호 앞의 법이므로 건드리지 않는다. 둘째 조부터는 나열 경로(LIST_GAP, prev_target)가 잇는다.
+                    # rel 갈래와 달리 last_explicit 을 갱신하지 않는다: '같은 법 시행규칙 제7조 … 같은 법 제3조'에서
+                    # 둘째 '같은 법' 은 시행규칙이 아니라 선행 법(갑법)을 가리킨다.
+                    rm = _REL_PAREN_RX.search(text, max(0, m_start - _REL_PAREN_WIN), m_start)
+                    if rm:
+                        r65 = norm(rm.group(1))
+                        if r65 in ("이법", "이영", "이규칙", "이조례"):
+                            rel_paren = own
+                        elif last_explicit is not None and r65.startswith("같은법시행"):
+                            rel_paren = last_explicit + r65[len("같은법"):]
+                        elif last_explicit is not None and r65.startswith("같은"):
+                            rel_paren = last_explicit
             if lawname:
                 target = norm(lawname); last_explicit = target
                 # 건너뛴 괄호가 조문 목록이면 안의 조도 같은 법의 인용으로 덧붙인다 (#64)
@@ -505,6 +527,8 @@ def _resolve_one_law(l):
                               artnum(am.group(1), am.group(2) or ""), 0, 0)
             elif bare:
                 target = bare; last_explicit = target
+            elif rel_paren:
+                target = rel_paren
             elif rel:
                 r = norm(rel)
                 if r in ("이법", "이영", "이규칙", "이조례"):
