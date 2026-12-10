@@ -58,6 +58,20 @@ try:
     stopped, _ = quiet(klawc.run_build, b3, [s for s in klawc.STAGES if s[0] in ("prepare", "parse", "resolve")])
     assert stopped is None and len(b3.laws) == 4 and b3.refs is not None and b3.faults is None
     assert not os.path.exists(os.path.join(tmp, "C", "state.json"))
+    # sem 없이 norm_checks 를 고르면 AttributeError 가 아니라 이유를 밝힌 오류로 멈춘다 (#83 리뷰)
+    try:
+        quiet(klawc.run_build, b3, [s for s in klawc.STAGES if s[0] in ("check", "norm_checks")])
+        raise AssertionError("norm_checks 가 sem 없이 돌았다")
+    except RuntimeError as e:
+        assert "sem" in str(e)
+    # compare_build 는 문장층 IR(sem/*.jsonl)도 견준다: 한 줄을 바꾸면 DIFFERENT (#83 리뷰)
+    semf = sorted(glob.glob(os.path.join(out_a, "sem", "*.jsonl")))[0]
+    with open(semf, encoding="utf-8") as fh:
+        lines = fh.readlines()
+    with open(semf, "w", encoding="utf-8") as fh:
+        fh.writelines(lines[:-1])
+    r, cmp_log = quiet(compare_build.main, out_a, out_b)
+    assert r == 1 and "sem" in cmp_log, cmp_log
 finally:
     shutil.rmtree(tmp)
 print("ok")

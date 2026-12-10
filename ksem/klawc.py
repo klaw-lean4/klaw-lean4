@@ -1305,6 +1305,7 @@ class Build:
         self.refs = self.deleg = self.junyong = None
         self.cur_state = None
         self.faults = self.ok = None
+        self.rep = self.typing = None  # stage_sem 이 채운다
         self.mods = []
         self.timings = []  # [(단계 이름, 초)]
 
@@ -1552,9 +1553,12 @@ def stage_sem(b):
     print("        실패 사유: " + ", ".join(f"{k} {v}" for k, v in rep["fail_reason"].items()))
 
 def stage_norm_checks(b):
-    """[7 fine]·[7 check] 규범 IR 검사, 해소, 검사용 Lean, *.jsonl 과 coverage.json."""
+    """[7 fine]·[7 check] 규범 IR 검사, 해소, 검사용 Lean, *.jsonl 과 coverage.json.
+    stage_sem 이 같은 Build 에서 먼저 돌아야 한다 (#83 리뷰: 골라 돌릴 때 sem 을 빼면 분명한 오류로 멈춘다)."""
     if b.a.no_sem:
         return
+    if b.rep is None:
+        raise RuntimeError("norm_checks 단계는 sem 단계 뒤에만 돌 수 있다 (같은 Build 에서 sem 을 먼저 돌리세요)")
     import ksemcheck as S, time, kfine
     t0 = time.time()
     conflicts, res_pairs, certs, qconf, dconf, fconf, st = S.run_checks(b.out, b.jobs)

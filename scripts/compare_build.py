@@ -4,15 +4,16 @@
 
 - 보통 파일은 바이트 단위로 견준다.
 - state.json 은 args_sig[0](파이프라인 판: 코드 해시)만 빼고 견준다. 코드를 고치면 이 값은 반드시 바뀐다.
-- _parse_cache.pkl 은 판 번호를 빼고 담긴 AST 를 견준다.
-- build_stages.json(단계별 시간)과 sem/ 캐시(키에 코드 해시가 들어감)는 견주지 않는다.
+- _parse_cache.pkl, sem/_rec_cache.pkl 은 판 번호를 빼고 담긴 내용을 견준다.
+- sem/*.jsonl(문장층 IR, run_checks 의 입력)은 첫 줄 _meta 의 판(version)만 빼고 줄마다 견준다 (#83 리뷰).
+- build_stages.json(단계별 시간)만 견주지 않는다.
 - 원문 파일 경로가 state.json 에 들어가므로 두 빌드는 같은 원문 경로로 돌린다.
 끝 줄이 "SAME" 이면 같고, 아니면 다른 파일을 적고 1 로 끝난다.
 """
 import filecmp, json, os, pickle, sys
 
 SKIP_FILES = {"build_stages.json"}
-SKIP_DIRS = {"sem", ".lake", "build"}
+SKIP_DIRS = {".lake", "build"}
 
 def walk(root):
     out = set()
@@ -25,9 +26,20 @@ def walk(root):
 
 def same(p, q, rel):
     name = os.path.basename(rel)
-    if name == "_parse_cache.pkl":
+    if name in ("_parse_cache.pkl", "_rec_cache.pkl"):
         with open(p, "rb") as a, open(q, "rb") as b:
             return pickle.load(a)[1] == pickle.load(b)[1]
+    if rel.split(os.sep)[0] == "sem" and name.endswith(".jsonl"):
+        def rows(path):
+            out = []
+            with open(path, encoding="utf-8") as fh:
+                for ln in fh:
+                    r = json.loads(ln)
+                    if r.get("_meta"):
+                        r.pop("version", None)
+                    out.append(r)
+            return out
+        return rows(p) == rows(q)
     if name == "state.json":
         with open(p, encoding="utf-8") as a, open(q, encoding="utf-8") as b:
             A, B = json.load(a), json.load(b)
