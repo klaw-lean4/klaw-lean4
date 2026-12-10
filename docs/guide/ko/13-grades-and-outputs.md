@@ -1,0 +1,114 @@
+---
+id: grades-and-outputs
+order: 13
+lang: ko
+title: 등급과 출력 파일 읽는 법
+summary: 발견 등급 A·B·C·M의 정확한 의미, 파이프라인이 출력 디렉터리에 만드는 모든 JSON·JSONL 파일, 검토 카드와 스냅샷 차이 보고서, 그리고 Lean을 몰라도 참여할 수 있는 원문 대조 검토 흐름을 설명합니다.
+updated: 2026-12-10
+basis_commit: a43b421102dd
+sources:
+  - docs/REVIEW.md
+  - ksem/klawc.py
+  - ksem/ksemcheck.py
+  - scripts/render_review.py
+  - ksem/merge_report.py
+keywords:
+  - 등급
+  - 출력 파일
+  - 검토 카드
+  - 원문 대조
+  - REVIEW
+---
+
+# 등급과 출력 파일 읽는 법
+
+파이프라인을 한 번 돌리면 출력 디렉터리(`--out`)에 여러 파일이 생깁니다. 이 장은 발견에 붙는 네 가지 등급이 무엇을 뜻하는지, 각 파일에 무엇이 들어 있는지, 그리고 사람이 원문과 대조해 검토하는 절차를 설명합니다.
+
+## 1. 네 가지 등급: A, B, C, M
+
+`AGENTS.md` 9절과 `docs/REVIEW.md`가 정한 등급 체계입니다. 등급을 부풀리지 않는 것이 이 프로젝트의 핵심 규칙입니다.
+
+| 등급 | 뜻 | 근거 | 예 |
+|---|---|---|---|
+| **A** | 구조 결함 | 원문 조문표만으로 Lean 커널이 확인 | 없는 조·항·호·목·별표 인용, 삭제된 조·항 인용, 중복 조문, 부칙이 없는 조문 가리킴, 누진표 구간 끊김·겹침(`bracketGap`) |
+| **B** | 모든 상황에서 충돌·모순 | 조건·예외·모호성 없이 어떤 상황에서도 성립함을 커널이 증명 | 무조건 의무↔금지(`clash_all`), 같은 위원회 임기 2년 vs 3년(`disjointQ_sound`) |
+| **C** | 증인 상황에서 충돌하거나, 어떤 읽기에서 충돌 | 원자를 독립으로 볼 때 충돌하는 상황 하나(증인)를 커널이 확인. 또는 어간 일치 등 휴리스틱으로 짝지은 수치·기한·과태료 | 조건이 붙은 규범 충돌 후보, 과태료 상한 초과, 기한 모순 |
+| **M** | 기계적 신호 | 커널 증명 없음. 결함이라고 단정하지 않음 | 준용 순환, 위임 미이행 후보, 법률유보 타입 오류 후보, 정의 불일치, 누진표 경계 값 불일치(`bracketJump`), 사본 조건 갈림(`copySplit`), 부칙 시행일 둘 이상(`addendumDateClash`) |
+
+기억할 점 두 가지가 있습니다.
+
+1. **증명되지 않은 것을 "오류"라고 부르지 않습니다.** 특히 M 등급은 이슈 목록에 올리지 않고 결과 보고서에만 둡니다(`docs/REVIEW.md`).
+2. **사람이 검토를 마쳐도 등급은 오르지 않습니다.** 검토는 "Lean 진술이 원문과 같은 뜻으로 번역되었다"는 확인이지, C 등급을 B 등급으로 승격시키는 절차가 아닙니다.
+
+## 2. 출력 파일 안내
+
+`<출력>/` 아래 생기는 파일 목록입니다. JSONL은 한 줄에 JSON 객체 하나가 들어 있는 형식입니다.
+
+| 파일 | 내용 |
+|---|---|
+| `summary.json` | 전체 통계: 법령 수, 인용 수, 진단 건수, `roundtrip_checked` / `roundtrip_ok`, 실행 시간 등 |
+| `faults.jsonl` | 구조 검사(`klawc.py`)가 찾은 진단 목록: A(없는·삭제된 인용 등)와 M(준용 순환, 위임 미이행 등) |
+| `coverage.json` | 문장층 통계: 단위·위계·문형별 IR 비율, 실패 이유별 개수, 정의어 앞선 사용·미사용 정의 수 등 |
+| `conflicts.jsonl` | 규범 충돌 후보 (B·C 등급). 각각 `lean` 정리 이름, `cover` 판정, `pair_group` 번호 포함 |
+| `conflict_groups.jsonl` | `conflicts.jsonl`을 조문 쌍 단위로 묶은 표. n번째 줄이 `pair_group` n |
+| `resolved.jsonl` | 해소 규칙(단서·특칙·적합·위임·특별법·한정어·구간)으로 걸러진 쌍과 해소 근거 |
+| `quantity_conflicts.jsonl` | 수치 불일치 후보 (B·C) |
+| `definition_conflicts.jsonl` | 같은 가족·범위의 정의 차이 (M) |
+| `typing.jsonl` | 법률유보 타입 오류 후보 (M) |
+| `fines.jsonl` | 검사한 과태료 금액과 상한 목록 (상한 초과는 C) |
+| `farkas_conflicts.jsonl` | 기한 모순 후보 (C)과 Farkas 승수 `lam` |
+| `brackets.jsonl` | 누진 구간표 형식화 결과와 `bracketGap`(A)·`bracketJump`(M) |
+| `caps.jsonl` | 위임 한도 짝짓기 결과와 위반 여부 |
+| `incremental.json` | `--incremental` 실행 시 바뀐 법령과 다시 볼 법령 목록 |
+| `check_symbols.json` | `Checks/`의 원자 번호·행위 번호 ↔ 원문 문구 대응표 |
+| `ast/*.json`, `sem/*.jsonl`, `shards/*.jsonl` | 중간 산물: 조문 나무, 문장층 IR 캐시, 검사용 샤드 |
+
+`compiler/`와 함께 돌렸을 때 `ksem/merge_report.py`가 만드는 교차 검증 보고서 `REPORT.md`도 있습니다.
+
+## 3. 검토 카드와 스냅샷 차이 보고서 (`scripts/render_review.py`)
+
+JSONL 파일은 기계가 읽기 좋지만 사람이 훑어보기 어렵습니다. `scripts/render_review.py`가 사람이 읽기 좋은 마크다운 보고서를 만들어 줍니다.
+
+### 검토 카드 만들기
+
+```bash
+python3 scripts/render_review.py --build <출력> --out <출력>/REVIEW_CARDS.md
+```
+
+이 스크립트는 다섯 가지 파일(`faults.jsonl`, `conflicts.jsonl`, `quantity_conflicts.jsonl`, `definition_conflicts.jsonl`, `fines.jsonl`)에서 발견을 모아 다음을 자동으로 붙입니다.
+
+- 조 번호 코드를 한국어 라벨(`3002` → `제3조의2`)로 바꾼 제목
+- 법제처 국가법령정보센터(`law.go.kr/법령/…`) 바로가기 링크
+- 원문 발췌와 붙은 Lean 정리 이름
+- 검토 체크리스트
+
+### 두 실행 사이의 차이 보기
+
+```bash
+python3 scripts/render_review.py --diff <이전_출력> <새_출력> --out diff.md
+```
+
+코드나 법령 스냅샷을 바꾼 뒤 다시 돌렸을 때, 새로 생긴 발견과 사라진 발견이 무엇인지 비교해 줍니다. 오탐을 줄이는 작업을 할 때 필수 도구입니다.
+
+## 4. 사람이 원문과 대조해 검토하는 절차 (`docs/REVIEW.md`)
+
+5장에서 설명했듯이, Lean 커널은 "정리가 증명되었다"는 것만 확인하고 **"그 정리가 법을 옳게 옮겼는가"**는 모릅니다. 이 빈틈을 메우는 일이 원문 대조 검토입니다. Lean 문법을 전혀 몰라도 참여할 수 있습니다.
+
+1. GitHub 이슈 목록에서 `review` 라벨이 붙은 이슈를 엽니다.
+2. 이슈에 적힌 `law.go.kr` 링크를 열어 발췌가 현행 원문과 같은지 봅니다.
+3. 정리의 진술(또는 사람이 읽을 수 있게 풀어 쓴 설명)이 원문과 같은 뜻인지 봅니다.
+4. 양식에서 **"예"**, **"아니오"**, **"잘 모르겠음"** 가운데 하나를 고릅니다. "아니오"이면 어긋나는 부분을 적습니다.
+
+검토자는 법이 옳은지, 입법 의도가 무엇인지 판단하지 않습니다. **진술이 원문과 맞는지만** 봅니다.
+
+### 검토 결과의 반영
+
+- 검토 두 건 이상이 "예"이고 "아니오"가 없으면 이슈에 `reviewed` 라벨을 붙이고, Lean 코드의 `-- REVIEW: #N` 주석을 지웁니다.
+- "아니오"가 하나라도 있으면 원인을 찾습니다. 문법이나 링커가 틀렸으면 고치고 `tests/test_regressions.py`에 회귀 테스트를 남깁니다. 원문 자체가 여러 뜻으로 읽히면 Discussions로 옮겨 읽기를 늘립니다.
+
+## 정리
+
+- A는 구조 결함(커널 확인), B는 모든 상황 충돌(커널 확인), C는 증인 충돌 또는 휴리스틱 짝짓기, M은 증명 없는 기계적 신호입니다.
+- M 등급은 이슈로 올리지 않고 보고서에만 둡니다.
+- `scripts/render_review.py`로 JSONL을 사람이 읽기 좋은 검토 카드와 차이 보고서로 바꿉니다.
+- Lean을 몰라도 원문 대조 검토에 참여할 수 있으며, 검토는 "번역이 원문과 맞는가"만 확인합니다.

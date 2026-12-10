@@ -1,0 +1,71 @@
+---
+id: lean-kernel
+order: 11
+lang: en
+title: Inside the Lean Kernel
+summary: A file-by-file tour of the hand-written Lean kernel in lean/KLawC/—Core definitions, Theories general theorems, AuditCmd/Audit, and the Yaksa example.
+updated: 2026-12-10
+basis_commit: a43b421102dd
+sources:
+  - lean/KLawC.lean
+  - lean/KLawC/Core.lean
+  - lean/KLawC/Theories.lean
+  - lean/KLawC/Core/Level.lean
+  - lean/KLawC/Core/Refs.lean
+  - lean/KLawC/Core/Deontic.lean
+  - lean/KLawC/Core/Arith.lean
+  - lean/KLawC/Core/Farkas.lean
+  - lean/KLawC/Core/Fine.lean
+  - lean/KLawC/Core/Bracket.lean
+  - lean/KLawC/Core/Cap.lean
+  - lean/KLawC/Core/Readings.lean
+  - lean/KLawC/Core/OpenTexture.lean
+  - lean/KLawC/Theories/Fit.lean
+  - lean/KLawC/Theories/Restrict.lean
+  - lean/KLawC/Theories/Specialis.lean
+  - lean/KLawC/Theories/DutyClash.lean
+  - lean/KLawC/Theories/Consistency.lean
+  - lean/KLawC/Theories/GraphCheck.lean
+  - lean/KLawC/Theories/Cover.lean
+  - lean/KLawC/AuditCmd.lean
+  - lean/KLawC/Audit.lean
+  - lean/KLawC/Examples/Yaksa.lean
+keywords:
+  - Lean kernel
+  - general theorems
+  - Core
+  - Theories
+  - axiom audit
+---
+
+# Inside the Lean Kernel
+
+`lean/KLawC/` is the single source of truth copied into every generated project (`klawc.kernel_tree`). Every generated theorem simply instantiates or applies the definitions and general theorems here.
+
+## `Core/` — Vocabulary and Decision Procedures
+
+- **`Core/Level.lean`**: `Level` (`constitution` 0 … `localRule` 6), `Level.above`, `above_irrefl`, `above_trans`.
+- **`Core/Refs.lean`**: `Art`, `ATree`, `Law`, `Ref`, `Art.matches` (supporting `mok`, paragraph-less items, deleted paragraphs, source survival), `Ref.spec`, `Ref.ok`, `Ref.ok_sound`, and monomorphic constructors (`mkP2`, `cA`, `appA`, etc.) to skip typeclass overhead in large generated files.
+- **`Core/Deontic.lean`**: `Mod`, `opposed`, `Norm`, `Val`, `Norm.applies`, `clash`, `ofList`, `subsets`. General theorems: `clash_all`, `clash_false_of_contra`, `clash_false_of_cond_exc`, `clash_false_of_exc_cond`, `clash_false_of_self_contra`, `applies_congr`, and `consistent_of_check` (finite `2^|A|` enumeration).
+- **`Core/Arith.lean`**: `Iv` (intervals with `loOpen`/`hiOpen`), `Iv.mem`, `Iv.memQ`, `Iv.meet`, `Iv.isEmpty`, `disjoint_sound`, `disjointQ_sound`; plus `KLawC.Typing.Clause` and `wellTyped`.
+- **`Core/Farkas.lean`**: `Lin`, `comb`, `check`, `check_sound`, and `example_deadline_clash`.
+- **`Core/Fine.lean`**: `Fine`, `Fine.ok`, `Fine.all_within`, `Fine.over`.
+- **`Core/Bracket.lean`**: `Row`, `Row.scaled`, `Row.wf`, `adjacent`, `agreeAt`, `Table.ok`, `Table.ok_sound`, `jump_sound`, `gap_sound`.
+- **`Core/Cap.lean`**: `Item`, `Item.wf`, `Item.within`, `Item.ok`, `all_ok`, `over_upper`, `under_lower`.
+- **`Core/Readings.lean`**: `forall_readings` (`List.all` → `∀ r ∈ rs`) and `exists_reading` (`List.any` → `∃ r ∈ rs`).
+- **`Core/OpenTexture.lean`**: `Term` label; the **only** file where `opaque` is permitted (`check.sh` step 2).
+
+## `Theories/` — General Theorems
+
+- **`Theories/Fit.lean`**: `fitClause`, `fit_resolves`, `fit_resolves_all`.
+- **`Theories/Restrict.lean`**: `meets`, `covers`, `coexist`, `unavoidable`, `inW`, `subW`, `window_unavoidable`.
+- **`Theories/Specialis.lean`**: `subsumes`, `special_case`, `clash_without_priority`, `yieldTo`, `effClash`, `resolves`.
+- **`Theories/DutyClash.lean`**: `dutyPair`, `mutex`, `fulfills`, `duty_clash` (theorem proved; text extraction not yet wired).
+- **`Theories/Consistency.lean`**: `conflicting_pair_exists`, `conflict_not_explosive` (proves conflicts do not introduce `False`).
+- **`Theories/GraphCheck.lean`**: fuel-bounded structural recursion `step`, `reachFrom`, `reachOf`, `reachPairs`, `isolated`, `sameSet`, `edge_sub_reach` (cross-checked against `analysis.datalog` in `check.sh` 7c).
+- **`Theories/Cover.lean`**: `Unit` (`parsed | opaque`), `Interp`, `Verdict` (`clashAll | clashSome | free | undetermined`), `classifyNorms`, `classify`, `Means`, `classify_sound`, `sat_iff_consistent`, `free_sound`, `some_sound`, `all_sound`.
+
+## `AuditCmd.lean`, `Audit.lean`, and `Examples/Yaksa.lean`
+
+- **`AuditCmd.lean` / `Audit.lean`**: defines `#audit_axioms`, verifying every `KLawC` declaration (including `private`) uses only `propext`, `Classical.choice`, and `Quot.sound`.
+- **`Examples/Yaksa.lean`**: Pharmaceutical Affairs Act Art. 21-2(2) (`witness_R1`, `witness_R2`, `no_conflict_all_readings`).

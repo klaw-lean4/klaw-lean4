@@ -1,0 +1,49 @@
+---
+id: pilot-constitution
+order: 14
+lang: en
+title: Constitution & National Assembly Pilot
+summary: How the v0.1 pilot (pilot/) formalizes Korean constitutional and National Assembly quorum rules in Lean 4.35, tests against 5 historical impeachment votes, and proves 6 case cards.
+updated: 2026-12-10
+basis_commit: a43b421102dd
+sources:
+  - pilot/README.md
+  - pilot/KLaw/Kernel/Vote.lean
+  - pilot/KLaw/Rules.lean
+  - pilot/KLaw/Fidelity.lean
+  - pilot/KLaw/Cases/Impeachments.lean
+  - pilot/KLaw/Findings/Votes.lean
+  - pilot/KLaw/Findings/Amend.lean
+keywords:
+  - pilot
+  - quorum
+  - impeachment votes
+  - constitutional amendment
+  - same-session bar
+  - reverse translation
+---
+
+# Constitution & National Assembly Pilot
+
+`pilot/` is the standalone **v0.1 pilot** built before `ksem/`, manually formalizing Korean Constitution and National Assembly Act voting-quorum rules in Lean 4.35 (`sorry`-free, `native_decide`-free, `cd pilot && lake build`).
+
+## Design Principles (`pilot/README.md`)
+
+Addressing critiques of Lexifina's `lean-us-law`:
+
+1. **Translation fidelity**: `Fidelity.lean` reverse-translates rules into fixed Korean templates and `#guard`-checks them verbatim against `Text/Constitution.lean`; `Cases/Impeachments.lean` tests against 5 historical National Assembly impeachment votes.
+2. **Proofs, not AI opinions**: every finding exhibits a concrete `Tally` witness.
+3. **Ambiguity as a parameter**: `Rules.lean` parameterizes 12 `Reading` combinations (2 special-rule attendance × 2 acting-president quorum × 3 void/fail handling).
+
+## Six Case Cards
+
+1. **`records_pick_readings`**: Across 2004 Roh Moo-hyun (271/195/193, passed), 2016 Park Geun-hye (300/299/234, passed), 2024.12.7 Yoon Suk-yeol 1st (300/195/0, void), 2024.12.14 Yoon Suk-yeol 2nd (300/300/204, passed), and 2024.12.27 Han Duck-soo (300/192/192, passed), **exactly 2 of the 12 readings** match all five outcomes (acting-president quorum = simple majority; void = voters < required yes).
+2. **`tie_already_fails`**: "in case of a tie, it shall be deemed rejected" (Art. 49) follows from "majority of members present" (confirmatory rule).
+3. **`attend_harmless`**: Whether Art. 49's majority-attendance rule applies to enrolled-member-threshold provisions makes no difference to passage (except the degenerate `enrolled = 0` boundary).
+4. **`acting_zone` / `han2024_depends`**: At 300 enrolled members, majority vs. two-thirds diverges **exclusively at 151–199 yes votes** (Han's 192 fell right inside).
+5. **`minority_chooses` / `yoon2024a_session_bar`**: Under National Assembly Act Art. 92 (same-session bar on *rejected* bills) plus the Speaker's "void" rule, a minority of ≥ 101 members controls re-introduction: boycotting yields `void` (can re-introduce), while voting no yields `rejected` (barred).
+6. **`Findings/Amend.lean` (`two_step_literal`)**: Under Art. 128(2) (presidential term-extension amendments do not apply to the incumbent), direct or single-bill repeal+extend is blocked across `literal`, `purposive`, and `selfProtecting` readings; however, a **two-step** amendment (repeal Art. 128(2) first, then extend) succeeds for the incumbent under the `literal` reading.
+
+## Pilot Limitations
+
+- 2004 enrolled count (271) awaits National Assembly minutes verification; `#guard` fidelity is compile-time rather than a kernel proof; the National Referendum Act gap (2014–2026) is not yet formalized.

@@ -1,0 +1,70 @@
+---
+id: sentence-layer
+order: 8
+lang: en
+title: How Sentences Are Read
+summary: How ksem/ksem.py, _ksem_fast.c, and knp.py turn Korean statutory sentences into Norm IR—via cleaning, lexing, predicate rules, word-lattice tagging, Earley+SPPF parsing, S-attributed evaluation, noun-phrase CYK, anaphora, and formalization failures.
+updated: 2026-12-10
+basis_commit: a43b421102dd
+sources:
+  - ksem/ksem.py
+  - ksem/_ksem_fast.c
+  - ksem/knp.py
+  - ksem/ksemcheck.py
+  - ksem/fidelity.py
+  - ksem/roundtrip.py
+  - ksem/granularity.py
+  - tests/sentences.txt
+  - tests/test_perf_equiv.py
+keywords:
+  - sentence layer
+  - lexer
+  - predicate rules
+  - Earley
+  - SPPF
+  - readings
+  - formalization failure
+  - noun phrase
+---
+
+# How Sentences Are Read
+
+To check normative conflicts or numeric caps, klaw must read sentence structure. `ksem/ksem.py` and `ksem/knp.py` do this deterministically with zero runtime LLMs, and count every unparsed sentence as a **formalization failure**.
+
+## 1. Preprocessing (`clean`, `split`, `lex_refs`)
+
+1. **`clean`**: strips article titles, paragraph/subparagraph numbers, editorial tags (`<개정 …>`, `[본조신설 …]`), HTML tags, and turns formula images into `[수식]`.
+2. **`split`**: splits sentences, marks provisos (`다만,`), and splits conjunctive endings (`하며`, `하고`, `하되`) into clauses normalized to sentence-final form.
+3. **`lex_refs`**: replaces citations with tokens `⟦R1⟧`, `⟦R2⟧`, … via longest-match regex rules (`lexer_overlaps` checks for overlaps), and extracts aliases `(이하 "X"이라 한다)`, parenthetical exclusions (`paren_excl`), and inclusions (`paren_incl`).
+
+## 2. Predicate Table (`PRED_RULES`) and Word Lattice (`tags`)
+
+Sentence endings determine the norm modality via a finite regex table `PRED_RULES`: `OBL` ("하여야 한다"), `PROH` ("하여서는 아니 된다", "하지 못한다"), `PERM` ("할 수 있다"), `NOPOWER` ("할 수 없다"), `DEF` ("이란 …을 말한다"), `DELEG` ("대통령령으로 정한다"), `EXEMPT` ("그러하지 아니하다"), `APPLY` ("준용한다"), `SANCTION`, `PENALTY`, `DECL`, etc.
+
+Remaining words are tagged by Korean particle suffixes (`TOP` 은·는, `NOM` 이·가, `OBJ` 을·를, `DAT` 에·에게, `INS` 으로·로, `GEN` 의, `CONDW` 경우·때, `CONDV`, `EXCW`, `CONVW`, `ADNW`, `ADVW`, `DET`, `CONJW`). Because particles like `이` or `과` can be ambiguous, each word receives a **set of candidate tags**—a **word lattice**.
+
+## 3. CFG, Earley, SPPF, and S-Attributed Evaluation
+
+- **`GRAMMAR`**: a context-free grammar checked on every `check.sh` run by `analysis.grammar_lint` (zero unproductive, unreachable, or undefined symbols).
+- **Earley + SPPF**: parses the word lattice without discarding ambiguity, storing all parse trees compactly in a binarized Shared Packed Parse Forest (SPPF). No semantic actions run during parsing.
+- **S-attributed evaluation (`evaluate`)**: every grammar rule has a synthesized attribute function (`sem`). Bottom-up evaluation computes a set of IRs per node, keeping up to **`K = 12`** minimum-cost entries. Parses with equal minimum cost and **distinct IRs** are kept as separate **readings**; if distinct readings exceed `K`, `readings_truncated` is recorded.
+- **C acceleration**: `ksem/_ksem_fast.c` accelerates Earley/SPPF/evaluation, tested for equivalence against pure Python by `tests/test_perf_equiv.py`, with automatic pure-Python fallback.
+
+## 4. Formalization Failures and Measurements
+
+Every unit either becomes IR or is logged in `coverage.json` with a reason: `unknownPredicate`, `tooLong` (> 60 words), `grammar`, `itemGrammar`, or `semantics`.
+
+Quality is measured—not assumed—via:
+
+- `coverage.json` (98.4% on 4,506 statutes; 96.63% on the 29,512-statute corpus)
+- `ksem/granularity.py` (slot capture rates: subject 80.9%, act 92.5%, object 68.2%, condition 98.8% on 304,251 norms in 4,506 statutes)
+- `ksem/fidelity.py` (surface match of modality, negation, subject, numbers)
+- `ksem/roundtrip.py` (IR → canonical sentence → re-parse yields matching IR; 82.9% reported in issue #62)
+
+## 5. Noun-Phrase Layer (`knp.py`) and Cross-Sentence Passes
+
+- **`ksem/knp.py`**: re-parses subject/object noun phrases using fixed **Kiwi 0.25.1** morphemes and a CYK noun-phrase grammar, preserving scope ambiguities ("A and B's representative") as readings. Parsed 86.3% of subjects and 83.5% of objects (95.8% head agreement across readings).
+- **Anaphora (`resolve_anaphora`)**: resolves "in such cases" (`이 경우`) and "such term" (`그 임기`) within the same article/paragraph only; leaves unresolved cases untouched.
+- **Item folding (`fold_items`)**: expands "any of the following subparagraphs" into per-subparagraph norms (up to `MAX_FOLD`).
+- ***Junyong* substitution (`propagate_junyong`)**: copies norms from a referenced article to the caller site with `"A" → "B"` substitutions, one hop deep, skipping cycles.
+- **Definition flow (`def_flow`)**: tracks definition scopes ("in this Act/Article"), reaching definitions, `use_before_definition`, `unused_definitions`, and union-find equivalence for subparagraph-referenced terms.

@@ -31,6 +31,8 @@
 | `scripts/render_review.py` | 검토 카드와 스냅샷 간 발견 차이 보고서 |
 | `docs/ROADMAP.md` | 로드맵과 진행 상태 |
 | `docs/BRAINSTORMING.md` | 리뷰·수정 전에 발산하고 수렴하는 사고 절차 (`.claude/skills/brainstorming`과 같은 내용), 리뷰 양식은 `.github/REVIEW_TEMPLATE.md` |
+| `docs/guide/` | 법·논리·Lean을 모르는 독자를 위한 해설서(한국어·영어 마크다운 원본, PDF, 에이전트용 색인 `index.json`, 유지 절차 `MAINTAINING.md`) |
+| `scripts/guide_check.py`, `scripts/guide_build.py` | 해설서 형식·짝·신선도 검사(`--affected`, `--write`, `--strict`)와 PDF 빌드(`pandoc` + `XeLaTeX`) |
 
 `lean/KLawC`가 커널의 유일한 원본입니다. 생성기(`klawc.kernel_tree`)가 이 파일들을 생성 프로젝트에 그대로 복사합니다.
 
@@ -227,6 +229,22 @@ python3 ksem/klawc.py all --raw tests/samples/sample --out /tmp/kx && (cd /tmp/k
 
 PR을 올리기 전에 `scripts/check.sh`가 통과해야 합니다. `ksem.py`(문법)를 바꾸면 문장층 캐시 버전이 바뀌어, 실데이터를 다시 분석하는 데 시간이 걸립니다.
 
+### 해설서(`docs/guide/`) 유지와 PDF 빌드
+
+- **필요한 도구·라이브러리**
+  - 검사·색인(`scripts/guide_check.py`): Python 3.11+ 표준 라이브러리와 `git`만 사용합니다(추가 패키지 불필요).
+  - PDF 빌드(`scripts/guide_build.py`): `pandoc` 3.x + `XeLaTeX`(TeX Live, MiKTeX 또는 TinyTeX 기본 묶음 — `fontspec`, `fancyvrb`, `xcolor`, `etoolbox`만 사용)와 한글·고정폭·기호 글꼴이 필요합니다(기본값 — Windows: Malgun Gothic / Consolas / GulimChe / Segoe UI Symbol, macOS: Apple SD Gothic Neo / Menlo, Linux: Noto Sans CJK KR / DejaVu Sans Mono / Noto Sans Mono CJK KR; `--main-font` 등이나 `GUIDE_MAIN_FONT` 등 환경변수로 변경 가능).
+- **업데이트 절차**
+  ```bash
+  python3 scripts/guide_check.py --affected   # origin/develop 이후 바뀐 소스가 설명된 장 찾기
+  # ko/·en/ 해당 장 수정, 머리말 updated·basis_commit(develop 조상 커밋) 갱신, CHANGELOG.md 기록
+  python3 scripts/guide_check.py --write      # index.json 과 docs/guide/README.md 목차 재생성
+  python3 scripts/guide_check.py              # 형식·ko/en 짝·색인 검사 (신선도는 경고, CI 기본)
+  python3 scripts/guide_build.py              # 로컬에서 PDF 직접 빌드 시 (CI guide-pdf 가 산출물로 자동 생성)
+  python3 scripts/guide_check.py --check-pdf  # PDF manifest 해시까지 확인 (CI 빌드 후 검증)
+  ```
+- `docs/guide/index.json`은 손으로 고치지 않고 `--write`로만 재생성합니다. 로컬에서 신선도 경고까지 실패로 보려면 `--strict`를 씁니다. PDF(`docs/guide/pdf/`)는 저장소에 커밋하지 않고(`.gitignore`) `.github/workflows/guide-pdf.yml`이 자동으로 빌드해 산출물로 올립니다. 자세한 규칙은 `docs/guide/MAINTAINING.md`에 있습니다.
+
 ## 작업 방식
 
 - 코드 주석과 문서는 한국어로, 식별자는 영어로 씁니다.
@@ -234,3 +252,4 @@ PR을 올리기 전에 `scripts/check.sh`가 통과해야 합니다. `ksem.py`(�
 - 원문과 대조하지 않고 "찾았다"고 보고하지 않습니다. 보고할 때는 조문 번호와 원문 인용을 함께 적습니다.
 - 문법 규칙을 추가하면 `tests/sentences.txt`에 예문을 붙입니다.
 - `docs/RIGOR.md`의 기법을 새로 쓰면 11절 표의 코드·시험·상태 칸을 함께 고칩니다.
+- `docs/guide/index.json`의 `source_to_chapters`에 실린 소스 파일을 바꿨다면 `python3 scripts/guide_check.py --affected`로 영향받는 장을 확인하고 해설서를 함께 갱신합니다(`docs/guide/MAINTAINING.md`).
