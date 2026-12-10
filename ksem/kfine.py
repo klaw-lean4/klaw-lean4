@@ -377,8 +377,9 @@ def check_fines(laws, level_of, units):
                     lj = next((k for k in range(li, lo - 1, -1) if fine_codes(tlines[k], parent)), None)
                     if lj is not None:
                         why2 = set()
-                        rcaps, why = (unit_caps(tlines[lj], parent, why2) or rcaps), (why2 or why)
-                        row, near = tlines[lj], lj != li
+                        new = unit_caps(tlines[lj], parent, why2)
+                        if new:  # 그 줄에서 상한을 얻었을 때만 row·near·사유를 바꾼다: 기록된 row 가 cap 의 출처와 같게 (#43 리뷰)
+                            rcaps, why, row, near = new, why2, tlines[lj], lj != li
                 # 상한이 둘 이상이면 대개 근거 조 하나의 항마다 상한이 다른 경우다('법 제69조제1항제6호' → 300만·500만,
                 # 조 단위로 모으기 때문). 가장 큰 값을 쓰고 ambiguous 로 표시한다: 위반 판정은 모든 상한을 넘을 때만 확정이다
                 # row_caps: annex-row 면 비지 않고 cap == max(row_caps). annex-cited 등 본문 상한으로 돌아가면 빈 목록
