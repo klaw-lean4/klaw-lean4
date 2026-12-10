@@ -276,6 +276,10 @@ assert "[수식](ⅰ)" not in ksem.clean("식은 <img src=a> (ⅰ) 먼저") and 
 assert "[수식](한)" not in ksem.clean("식은 <img src=a> (한) 대상") and "[수식](123)" not in ksem.clean("식은 <img src=a> (123) 대상")
 assert "[수식](한도)" in ksem.clean("식은 <img src=a> (한도)") and "[수식](1234)" in ksem.clean("식은 <img src=a> (1234)")
 assert ksem.clean("<st1:time Hour=\"9\">9시</st1:time>까지") == "9시 까지"  # 다른 태그처럼 공백 한 칸으로 바뀜
+# #105: N-버전 두 구현의 위계 표는 맥 컴파일러가 아는 종류에서 같다. 고치기 전에는 헌법기관 규칙이 맥 컴파일러에서 2였다.
+import backend as _be
+for _k in list(_be.LEVEL) + ["산업통상부령", "국토교통부령"]:
+    assert _be.level_of(_k) == ksemcheck.level_of(_k, "x"), (_k, _be.level_of(_k), ksemcheck.level_of(_k, "x"))
 print("ok3")
 
 # 문장 안의 예외("직접 진료하지 아니하고는")는 예외 원자다. 빠뜨리면 무조건 금지로 읽혀 B 등급 오탐이 난다 (산림보호법 제21조의12②)
@@ -578,8 +582,4 @@ assert ksemcheck.level_of("헌법", "대한민국헌법") == 0
 assert ksemcheck.level_of("대법원규칙", "법원조직법 시행규칙") == 3
 assert ksemcheck.level_of("중앙선거관리위원회규칙", "x") == 3
 assert ksemcheck.level_of("국무총리훈령", "x") == 4
-# #105: N-버전 두 구현의 위계 표는 맥 컴파일러가 아는 종류에서 같다. 고치기 전에는 헌법기관 규칙이 맥 컴파일러에서 2였다.
-import backend as _be
-for _k in list(_be.LEVEL) + ["산업통상부령", "국토교통부령"]:
-    assert _be.level_of(_k) == ksemcheck.level_of(_k, "x"), (_k, _be.level_of(_k), ksemcheck.level_of(_k, "x"))
 print("ok7")
