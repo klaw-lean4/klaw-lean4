@@ -432,3 +432,22 @@ with tempfile.TemporaryDirectory() as _d:
 assert [r["pair_group"] for r in _rows] == list(range(len(_g7))) and _rows == json.loads(json.dumps(_g7, ensure_ascii=False))
 assert all(_rows[c["pair_group"]]["kind"] == c["kind"] for c in _cs7)
 print("ok5")
+
+# #62: 왕복 생성기는 cond 묶음 괄호를 걷고, BARE 같은 표지를 글자로 남기지 않는다.
+import roundtrip as _rt
+_g = _rt.generate({"subj": "시장", "obj": "그 결과", "verb": "통지하", "mod": "OBL",
+                   "conds": ["(상속인 또는 가족)이 신청한 경우"], "args": ["DAT:신청인", "BARE:3년간"]})
+assert "(" not in _g and "BARE" not in _g, _g
+# 엄격 판정은 인자 칸이 다르면 같다고 보지 않는다. 느슨한 판정은 인자 칸을 보지 않는다.
+_ia = {"subj": "시장", "obj": "결과", "verb": "통지하", "mod": "OBL", "conds": [], "args": ["DAT:신청인"]}
+_ib = dict(_ia, args=["DAT:신청인 및 그 가족"])
+assert _rt.key(_ia) != _rt.key(_ib) and _rt.key(_ia, False) == _rt.key(_ib, False)
+assert _rt.key(dict(_ia, args=["SUBJ:갑"])) == _rt.key(dict(_ia, args=["NOM:갑"]))
+# 조사 없는 표지(BARE)는 무표지 인자와 같은 칸, 모르는 표지는 결함으로 센다 (#68 리뷰)
+assert _rt.key(dict(_ia, args=["BARE:3년간"])) == _rt.key(dict(_ia, args=["3년간"]))
+assert "unknown_tag" in _rt.ir_defects(dict(_ia, args=["XYZ:갑"])) and "unknown_tag" not in _rt.ir_defects(dict(_ia, args=["BARE:갑"]))
+# 모르는 표지가 든 IR 은 엄격 판정에서 ok 가 아니다 (#68 리뷰: 역할 정보가 빠진 문장이 ok 로 집계되던 것)
+# 고치기 전에는 이 IR 이 ok 였다 (표지 XYZ 가 무표지 칸으로 맞춰져서)
+_iu = {"subj": "시장", "obj": "결과", "verb": "통지하", "mod": "OBL", "conds": [], "args": ["XYZ:지체 없이"]}
+assert _rt.roundtrip(_iu)[0] != "ok", _rt.roundtrip(_iu)
+print("ok6")
