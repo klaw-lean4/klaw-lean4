@@ -217,12 +217,13 @@ def parse_law_xml(path, is_ctx=False, part=None):
                 continue  # 내용 없는 빈 조 (자치법규 원문에 장 제목 자리로 들어간 것)
             if u.find("항") is None and u.find("호") is None and body:
                 fa = articles_from_text(body)  # 자치법규: 항·호가 조내용 텍스트 안에만 있다
-                if fa:
+                if len(fa) == 1 and fa[0]["code"] == code:
                     art = {"code": code, "title": txt(u, "조제목") or fa[0]["title"], "text": fa[0]["text"],
                            "deleted": fa[0]["deleted"], "paras": fa[0]["paras"], "effective": txt(u, "조문시행일자")}
-                    law["articles"].append(art)
-                    law["roundtrip_checked"] += 1; law["roundtrip_ok"] += roundtrip(u, art)
-                    continue
+                    if roundtrip(u, art):
+                        law["articles"].append(art)
+                        law["roundtrip_checked"] += 1; law["roundtrip_ok"] += 1
+                        continue
             art = {"code": code, "title": txt(u, "조문제목") or txt(u, "조제목"), "text": body,
                    "deleted": bool(DELETED.search(body)), "paras": [], "effective": txt(u, "조문시행일자")}
             for h in u.findall("항"):
