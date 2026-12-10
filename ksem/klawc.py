@@ -311,8 +311,12 @@ def parse_subs(seg):
 
 def in_paren(text, pos):
     return text.count("(", 0, pos) > text.count(")", 0, pos)
-LAWNAME_RX = re.compile(r"「([^」]{1,80})」")
-_QUOTED_PAREN_RX = re.compile(r"「([^」]{1,80})」\s*[（(]\s*$")  # 조문 바로 앞이 '「X」(' (#61)
+_QNAME_MAX = 80  # 「」 안 이름의 최대 길이
+LAWNAME_RX = re.compile(r"「([^」]{1,%d})」" % _QNAME_MAX)
+# 조문 바로 앞이 '「X」(' (#61). '$'는 search(text, pos, m_start)의 endpos(=조문 시작)에서 맞는다.
+_QUOTED_PAREN_RX = re.compile(r"「([^」]{1,%d})」\s*[（(]\s*$" % _QNAME_MAX)
+# 위 정규식을 찾을 창: '「' + 이름 + '」' + '(' 와 그 사이 공백 여유 7자. _QNAME_MAX 에서 따라 바뀐다
+_QUOTED_PAREN_WIN = _QNAME_MAX + 10
 BARE_LAW = re.compile(r"((?:[가-힣ㆍ·]+\s?){1,8}?)\s*$")
 QUOTED = re.compile(r'"[^"\n]{1,200}?"|“[^“”]{1,200}?”|‘[^‘’]{1,200}?’')
 
@@ -457,7 +461,9 @@ def _resolve_one_law(l):
                 # 서식 이름처럼 말뭉치에 없는 X('「…회의록(붙임16)」(제12조제7항에 따라 …')는 예전처럼 둔다
                 # 약칭(별칭표)은 보지 않는다: 약칭 「」 문제는 #65 에서 따로 다룬다. 같은 이름의 문서가 둘 이상이어도
                 # 「X」 제N조 일반 인용과 같이 byname_id 그대로 쓴다(dup_names 는 「」 없는 행정규칙 이름에만, #59)
-                pm = _QUOTED_PAREN_RX.search(text, max(0, m_start - 90), m_start)
+                # 한계: 괄호 안에 X 가 아닌 조가 섞이면('「A」(제10조 및 이 지침 제20조)') 첫 조는 X 로 간다
+                # 이 경로가 bare_law_before 결과보다 우선한다(시험 _qr2)
+                pm = _QUOTED_PAREN_RX.search(text, max(0, m_start - _QUOTED_PAREN_WIN), m_start)
                 if pm and norm(pm.group(1)) in byname_id:
                     bare = norm(pm.group(1))
             if lawname:
