@@ -211,11 +211,13 @@ def source_hash(lang):
     for fn in files:
         if fn.endswith(".md"):
             h.update(fn.encode())
-            h.update(open(os.path.join(GUIDE, lang, fn), "rb").read().replace(b"\r\n", b"\n"))
+            with open(os.path.join(GUIDE, lang, fn), "rb") as f:
+                h.update(f.read().replace(b"\r\n", b"\n"))
     for extra in ("CHANGELOG.md",):
         p = os.path.join(GUIDE, extra)
         if os.path.exists(p):
-            h.update(open(p, "rb").read().replace(b"\r\n", b"\n"))
+            with open(p, "rb") as f:
+                h.update(f.read().replace(b"\r\n", b"\n"))
     return h.hexdigest()
 
 
