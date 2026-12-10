@@ -58,13 +58,17 @@ _KIND_CODE_RX = re.compile(r"C\d{4}")
 LEVEL = {"헌법": 0, "법률": 1, "대통령령": 2, "총리령": 3, "부령": 3, "대법원규칙": 3, "국회규칙": 3, "헌법재판소규칙": 3,
          "중앙선거관리위원회규칙": 3, "감사원규칙": 3, "훈령": 4, "예규": 4, "고시": 4, "공고": 4, "지침": 4,
          "조례": 5, "규칙": 6}
+_LEVEL_KEYS_LONGEST_FIRST = sorted((k for k in LEVEL if k), key=len, reverse=True)
 
 def level_of(kind, name):
     if _KIND_CODE_RX.fullmatch(kind or ""):
         return 5 if kind == "C0001" else 6  # 자치법규종류: C0001 조례, 그 밖(규칙·훈령·예규)은 조례 아래
-    for k, v in LEVEL.items():
-        if k and k in (kind or ""):
-            return v
+    if kind in LEVEL:
+        return LEVEL[kind]
+    # 부분 일치는 긴 이름부터 본다. 표 순서대로 보면 "헌법재판소규칙"이 "헌법"(0)에 먼저 걸린다 (#94).
+    for k in _LEVEL_KEYS_LONGEST_FIRST:
+        if k in (kind or ""):
+            return LEVEL[k]
     n = name or ""
     if n.endswith("시행령"):
         return 2
