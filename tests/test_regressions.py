@@ -3,6 +3,8 @@ import os, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ksem"))
 import klawc, ksem, ksemcheck
 import json
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "compiler"))
+import lexer as _lx  # N-버전 동작 대조용 (#58)
 
 def L(i, name, arts): return {"id": i, "name": name, "kind": "", "articles": arts}
 def A(code, text, paras=()): return {"code": code, "text": text, "deleted": False, "paras": list(paras)}
@@ -96,6 +98,31 @@ assert len(_cyc(L("25", "항순환법", [A(6000, "제6조", [P(1, "① 제6조�
                                                       P(3, "③ 제6조제1항을 준용한다.")])]))) == 1
 # 적합 요건 탐지 (Lean fit_resolves 로 해소되는 쌍)
 assert ksemcheck.FIT_RX.search("그내용을검토하여이법에적합")
+# 행정규칙 원문의 HTML 잔여 태그와 띄어 쓴 개정 표지 (#6)
+assert ksem.clean("금액은 다음 산식에 따른다. </img>") == "금액은 다음 산식에 따른다. [수식]"
+assert ksem.clean("금액은 <img src=\"a.jpg\" alt=\"\"></img> 로 한다.") == "금액은 [수식] 로 한다."
+assert ksem.clean("① 기준은 다음과 같다.<삭 제 2019. 1. 1.>") == "기준은 다음과 같다."
+assert ksem.clean("<개 정 2020.1.1.> 위원은 신고하여야 한다.") == "위원은 신고하여야 한다."
+assert [x["ok"] for x in ksem.analyze_text("위원은 신고하여야 한다. <img src=\"a.jpg\"></img>")] == [True]
+# 알려진 HTML 태그만 지운다: <br> 은 지우고 "<x>" 같은 기호 표기는 남긴다 (#30 리뷰)
+assert ksem.clean("위원은<br/>신고하여야 한다.") == "위원은 신고하여야 한다."
+assert "<x>" in ksem.clean("값이 <x> 미만이면 신고하여야 한다.")
+# 새 개정 표지 선택지
+assert ksem.clean("기준은 다음과 같다.<일부개정 2019. 1. 1.>") == "기준은 다음과 같다."
+assert ksem.clean("기준은 다음과 같다.<타 법 개 정 2019. 1. 1.>") == "기준은 다음과 같다."
+# 그림만 있는 조는 빈 결과(호출부는 빈 목록을 그대로 넘긴다), 문장 중간의 [수식]은 읽기를 막지 않는다
+assert ksem.analyze_text("<img src=\"a.jpg\"></img>") == []
+# 짝 없는 <img …> 단독, 전각 마침표 '。' 로 끝나는 그림 문장 (#30 리뷰)
+assert ksem.clean("금액은 <img src=\"a.jpg\"> 로 한다.") == "금액은 [수식] 로 한다."
+assert ksem.analyze_text("<img src=\"a.jpg\"></img>。") == []
+# style·script 는 내용째, 목록 태그는 태그만 지운다. 개정 표지는 줄을 넘어 잇지 않는다 (#30 리뷰)
+assert ksem.clean("위원은<style>p{color:red}</style> 신고하여야 한다.") == "위원은 신고하여야 한다."
+assert ksem.clean("<ul><li>위원은 신고하여야 한다.</li></ul>") == "위원은 신고하여야 한다."
+assert "개정" in ksem.clean("값이 a <\n개정 대상이면 b > c 이다.")
+assert ksem.clean("기준은 다음과 같다. [일부개정 2019. 1. 1.]") == "기준은 다음과 같다."
+assert ksem.analyze_text("<img src=\"a.jpg\"></img>,") == []
+# 맨 앞 항 기호(①)는 clean 의 PARA_NO 단계가 떼므로 기대값에 없다
+assert [x["ok"] for x in ksem.analyze_text("위원은 <img src=\"a.jpg\"></img> 에 따라 신고하여야 한다.")] == [True]
 # 위헌결정 뒤 개정 표지가 있는 조는 '현행 원문에 남음'과 따로 센다 (#8, #33 리뷰)
 import tempfile
 _DETC_KINDS = {"unconstitutionalInForce", "unconstitutionalAmendedAfter"}
@@ -134,6 +161,36 @@ assert {k: (v["kind"], v["amended"]) for k, v in _o.items()} == {
 _o = _detc("<DetcService><사건번호>2003헌바71</사건번호><종국일자>20050331</종국일자>"
            "<심판대상조문>「시험의료법」 제25조</심판대상조문><주문>「시험의료법」 제25조는 헌법에 합치되지 아니한다. 2006. 12. 31.을 시한으로 개정될 때까지 계속 적용된다.</주문></DetcService>", _arts[:1])
 assert _o[25000]["kind"] == "unconstitutionalAmendedAfter" and "시한 20061231 경과" in _o[25000]["msg"] and "20190827" in _o[25000]["msg"], _o
+# 그림 바로 뒤 괄호 설명, Office 네임스페이스 태그 (#57: 한국산 쌀의 중국 수출검역요령 ③, 헌법재판소 내규 o:p)
+_r57 = ksem.analyze_text("매 포장마다 중국어로 <img src=\"a.jpg\"></img>(이 상품은 중국 수출용임)이 표기되어야 한다.")
+assert [x["ok"] for x in _r57] == [True] and [(i["mod"], i["verb"]) for i in _r57[0]["ir"]] == [("OBL", "표기되")], _r57
+# 괄호 설명은 어느 읽기의 IR 에도 들어가지 않는다 (#58 리뷰)
+assert "수출용임" not in repr([_r57[0]["ir"], _r57[0]["alt"]]), _r57
+assert ksem.clean("위원은<o:p></o:p> 신고하여야 한다.<v:stroke joinstyle=\"miter\"/>") == "위원은 신고하여야 한다."
+assert "<x:y>" in ksem.clean("값이 <x:y> 이면")
+# 그림과 괄호 사이에 네임스페이스 태그가 끼어도 붙인다 (#58 리뷰)
+assert "[수식](이 상품은 중국 수출용임)" in ksem.clean("중국어로 <img src=\"a.jpg\"></img><o:p></o:p>(이 상품은 중국 수출용임)이 표기되어야 한다.")
+# N-버전 동작 대조: 태그가 끼지 않은 입력에서는 compiler lexer 와 ksem 이 같은 자리에서 붙인다 (#58 리뷰)
+for _t in ("중국어로 <img src=a></img>(설명)이", "중국어로 <img src=a></img>\n  (설명)이", "값 <img src=a>  (단위: 원)",
+           "식은 <img src=a>\n(1) 대상행위", "식은 <img src=a> (가) 대상", "식은 <img src=a> (ⅰ) 먼저"):
+    _lt, _kt = _lx.normalize(_t), " ".join(ksem.clean(_t).split())
+    # 붙였는지와 붙인 뒤 이어지는 글(20자)이 같은지까지 본다 (#58 리뷰)
+    _tail = lambda u: u.split("[수식]", 1)[1][:20] if "[수식]" in u else None
+    assert ("[수식](" in _lt) == ("[수식](" in _kt) and _tail(_lt) == _tail(_kt), (_t, _lt, _kt)
+# 의도한 차이: 사이에 <o:p> 가 끼면 ksem 은 붙이고 lexer 는 붙이지 않는다. '<' 없는 원문 글자 '[수식] (' 은 둘 다 그대로
+_t = "중국어로 <img src=a></img><o:p></o:p>(설명)이"
+assert "[수식](설명)" in ksem.clean(_t) and "[수식](설명)" not in _lx.normalize(_t)
+assert "[수식] (설명)" in ksem.clean("값은 [수식] (설명)이다") and "[수식] (설명)" in _lx.normalize("값은 [수식] (설명)이다")
+assert "[수식](설명)" in ksem.clean("값 <br> [수식] (설명)") and "[수식](설명)" in _lx.normalize("값 <br> [수식] (설명)")
+# 두 구현의 결합 패턴은 같은 문자열이다(의도한 차이는 태그 제거 단계뿐). 한쪽만 고치면 여기서 걸린다 (#58 리뷰)
+assert _lx.FORMULA_PAREN.pattern == ksem.FORMULA_PAREN.pattern
+# 그림 뒤 다음 항목 번호는 붙이지 않는다, 스마트태그 st1: 는 지운다 (#58 서버 집계)
+assert "[수식](1)" not in ksem.clean("식은 <img src=a>\n(1) 대상행위") and "[수식](가)" not in ksem.clean("식은 <img src=a> (가) 대상")
+assert "[수식](ⅰ)" not in ksem.clean("식은 <img src=a> (ⅰ) 먼저") and "[수식](Ⅳ)" not in ksem.clean("식은 <img src=a> (Ⅳ) 다음")
+# 한 글자 음절 전체(가~힣)와 세 자리 번호까지 제외한다. 두 글자 이상은 설명이라 붙인다 (#58 리뷰)
+assert "[수식](한)" not in ksem.clean("식은 <img src=a> (한) 대상") and "[수식](123)" not in ksem.clean("식은 <img src=a> (123) 대상")
+assert "[수식](한도)" in ksem.clean("식은 <img src=a> (한도)") and "[수식](1234)" in ksem.clean("식은 <img src=a> (1234)")
+assert ksem.clean("<st1:time Hour=\"9\">9시</st1:time>까지") == "9시 까지"  # 다른 태그처럼 공백 한 칸으로 바뀜
 print("ok3")
 
 # 문장 안의 예외("직접 진료하지 아니하고는")는 예외 원자다. 빠뜨리면 무조건 금지로 읽혀 B 등급 오탐이 난다 (산림보호법 제21조의12②)

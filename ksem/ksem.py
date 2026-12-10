@@ -20,8 +20,22 @@ from functools import lru_cache
 import karith
 
 # ================================================================ 1. clean
-AMEND = re.compile(r"[<〈＜]\s*(?:개정|신설|삭제|전문개정|본조신설|제목개정|종전)[^>〉＞]*[>〉＞]")
-BRACKET = re.compile(r"\[(?:본조신설|전문개정|제목개정|종전|시행일|법률|대통령령|헌법불합치|단순위헌|한정위헌)[^\]]*\]")
+# 개정 표지. 행정규칙 원문은 글자 사이를 띄우기도 한다: "<삭 제 2019. 1. 1.>", "<개 정>" (#6)
+AMEND = re.compile(r"[<〈＜][ \t]*(?:개[ \t]*정|신[ \t]*설|삭[ \t]*제|전[ \t]*문[ \t]*개[ \t]*정|전[ \t]*부[ \t]*개[ \t]*정|일[ \t]*부[ \t]*개[ \t]*정|타[ \t]*법[ \t]*개[ \t]*정"
+                   r"|본[ \t]*조[ \t]*신[ \t]*설|제[ \t]*목[ \t]*개[ \t]*정|종[ \t]*전)[^>〉＞<〈＜]*[>〉＞]")
+# 원문에 남은 HTML 태그: 수식·표 그림 <img …></img>, 짝 잃은 </img>, 그 밖의 영문 태그 (#6)
+IMG_TAG = re.compile(r"<img\b[^>]*>(?:\s*</img>)?|</img\s*>", re.I)
+# 그 밖의 태그는 알려진 HTML 태그 이름만 지운다. "<x>" 같은 기호·변수 표기를 조용히 지우지 않기 위해서다 (#30 리뷰)
+HTML_TAG = re.compile(r"</?(?:br|p|div|span|table|thead|tbody|tr|td|th|sup|sub|font|b|i|u|a|strong|em|center|hr|col|colgroup|caption"
+                      r"|li|ul|ol|h[1-6]|blockquote|pre|nobr|small|s|strike|ins|del"
+                      r"|(?:[ovw]|st1):[A-Za-z]+)\b(?:\s[^<>]*)?/?>", re.I)  # Office 네임스페이스 o:·v:·w: 의 모든 태그 이름과 스마트태그 접두어 st1:. 말뭉치에서 본 것은 o:p, v:stroke, w:wrap 등과 스마트태그 st1:time·st1:address (#57, #58 서버 집계).
+# 일반형 [A-Za-z]+:[A-Za-z]+ 로 넓히지 않는 것은 본문의 기호 표기 <x:y> 를 지우지 않기 위해서다. 새 네임스페이스는 말뭉치에서 확인한 뒤 더한다
+# 다음 항목 번호 "(1) …", "(가) …" 는 붙이지 않는다: 말뭉치에서 붙인 1,007곳 중 778곳이 항목 번호였다 (#58 서버 집계). 한 글자 음절은 가~힣 전체, 숫자는 세 자리까지 제외한다
+FORMULA_PAREN = re.compile(r"\[수식\]\s+\((?![0-9]{1,3}\)|[가-힣ⅰ-ⅻⅠ-Ⅻ]\))")
+# style·script 는 태그만 지우면 안의 CSS·JS 가 본문에 남으므로 내용째 지운다 (#30 리뷰)
+STYLE_TAG = re.compile(r"<(style|script)\b[^>]*>.*?</\1\s*>", re.I | re.S)
+FORMULA_ONLY = re.compile(r"\s*(?:\[수식\]\s*)+[.。,、]?\s*")
+BRACKET = re.compile(r"\[(?:본조신설|전문개정|전부개정|일부개정|타법개정|제목개정|종전|시행일|법률|대통령령|헌법불합치|단순위헌|한정위헌)[^\]]*\]")
 HEAD = re.compile(r"^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s*(?:\([^)]*\)\s*|(?=[①-㊿])|$)")
 HEAD_BARE = re.compile(r"^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s+")  # 조문내용 첫머리의 제목 없는 "제3조 "
 PARA_NO = re.compile(r"^\s*[①-⑳㉑-㉟㊱-㊿]\s*")
@@ -33,6 +47,15 @@ def clean(s, article=False):
     """article=True: 조문내용(맨 앞이 항상 조 머리말). 그 밖의 단위는 맨 앞 '제N조'가 인용일 수 있어 제목 있는 머리말만 뗀다."""
     if not s:
         return ""
+    if "<" in s:
+        s = STYLE_TAG.sub(" ", s)
+        s = IMG_TAG.sub(" [수식] ", s)
+        s = HTML_TAG.sub(" ", s)
+        # 그림 바로 뒤 괄호 설명은 붙여 둔다: '[수식](이 상품은 …)이' (원인 이슈 #57). 태그를 지운 뒤에 붙여야
+        # '<img…></img><o:p></o:p>(설명)' 처럼 사이에 낀 태그가 남긴 공백도 넘는다. '[수식]' 은 IMG_TAG 가 만들므로
+        # '<' 가 있는 본문에만 적용한다(compiler/lexer.py 도 같음). 그래서 '<' 가 없는 본문의 글자 '[수식] (' 은 그대로이고,
+        # 태그가 하나라도 있는 본문에서는 원문 글자 '[수식] (' 도 붙는다(시험으로 고정)
+        s = FORMULA_PAREN.sub("[수식](", s)
     s = AMEND.sub("", s)
     s = BRACKET.sub("", s)
     s = HEAD.sub("", s, count=1)
@@ -1056,6 +1079,8 @@ def analyze_text(text, article=False):
     if not t or _DELETED_ONLY_RX.fullmatch(t):
         return out
     for si, sent in enumerate(sentences(t)):
+        if FORMULA_ONLY.fullmatch(sent):
+            continue  # 그림(수식·표)만 있는 문장: 읽을 문장이 없다
         role = "main"
         m = PROVISO.match(sent)
         if m:
