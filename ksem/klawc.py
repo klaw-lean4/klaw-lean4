@@ -351,8 +351,9 @@ def alt_laws(text, pos, named, own):
 # 조사가 붙은 꼴('…기준의 제1조', '…지침에 따른 제1조')은 일부러 받지 않는다: 오탐을 막는 쪽이다 (#59 리뷰)
 _ADM_SUF_RX = re.compile(r"(?:지침|기준|고시|요령|지시|세칙|훈령|예규)$")
 
-def bare_law_before(byname, text, pos, alias=None):
-    """「」 없이 쓴 법령명: '민사소송법 제122조'. 앞쪽 단어들의 가장 긴 접미사가 알려진 법령명이면 그 법."""
+def bare_law_before(byname, text, pos, alias=None, dup=()):
+    """「」 없이 쓴 법령명: '민사소송법 제122조'. 앞쪽 단어들의 가장 긴 접미사가 알려진 법령명이면 그 법.
+    dup: 말뭉치에서 둘 이상의 문서가 쓰는 이름. 행정규칙 이름 분기는 이 이름을 고르지 않는다(어느 문서인지 모름, #59 리뷰)."""
     spans = [(mm.start(), mm.end(), mm.group(0).strip("ㆍ·")) for mm in _KOR_WORD_RX.finditer(text, max(0, pos - 60), pos)]
     if spans and spans[-1][2] == "중":
         spans = spans[:-1]
@@ -366,7 +367,7 @@ def bare_law_before(byname, text, pos, alias=None):
             return alias[cand]
         # 별칭 뒤에 둔다: 별칭과 겹치면 예전처럼 별칭이 이긴다 (#59 리뷰)
         if adjacent and cand in byname and _ADM_SUF_RX.search(cand):
-            return cand
+            return None if cand in dup else cand
     return None
 HEADING = re.compile(r"^\s*제\d+조(?:의\d+)?(?:\([^)]*\))?")
 
@@ -411,7 +412,7 @@ def _init_resolve_worker(ctx):
     _RESOLVE_CTX = ctx
 
 def _resolve_one_law(l):
-    byname_id, live_labels = _RESOLVE_CTX
+    byname_id, live_labels, dup_names = _RESOLVE_CTX
     refs, deleg, junyong = [], [], []
     own = norm(l["name"])
     lid = l["id"]
@@ -460,7 +461,7 @@ def _resolve_one_law(l):
             if ADDENDA_BEFORE.search(text[max(0, m_start - 50): m_start]) or _AMEND_TAIL_RX.search(text[max(0, m_start - 20): m_start]):
                 spans.append((m_start, m_end, None, 0, 0)); prev_end = None
                 continue
-            bare = None if (lawname or rel) else bare_law_before(byname_id, text, m_start, alias)
+            bare = None if (lawname or rel) else bare_law_before(byname_id, text, m_start, alias, dup_names)
             if lawname:
                 target = norm(lawname); last_explicit = target
             elif bare:
@@ -602,9 +603,11 @@ def _resolve_one_law(l):
 
 def resolve(laws, jobs=None):
     byname_id = {norm(l["name"]): l["id"] for l in laws}
+    seen = Counter(norm(l["name"]) for l in laws)
+    dup_names = frozenset(n for n, k in seen.items() if k > 1)  # 이름이 같은 문서가 둘 이상 (#59 리뷰)
     live_labels = {l["id"]: {artlabel(a["code"]): a["code"] for a in l["articles"] if not a["deleted"]} for l in laws}
     active = [l for l in laws if not l.get("context")]
-    ctx = (byname_id, live_labels)
+    ctx = (byname_id, live_labels, dup_names)
     refs, deleg, junyong = [], [], []
     if len(active) >= 64 and (jobs is None or jobs > 1):
         n_workers = min(jobs or (os.cpu_count() or 4), len(active))
