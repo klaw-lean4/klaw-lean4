@@ -103,7 +103,7 @@ def parse_ref(s):
     return d
 
 
-FORMULA_PAREN = re.compile(r"\[수식\]\s+\(")  # 공백 여러 칸·줄바꿈도 접는다: ksem.FORMULA_PAREN 과 같은 동작 (#58 리뷰)
+FORMULA_PAREN = re.compile(r"\[수식\]\s+\(")  # 공백 여러 칸·줄바꿈도 접는다: ksem.FORMULA_PAREN 과 같은 동작 (#58 리뷰). 다만 lexer 는 <o:p> 같은 다른 태그를 지우지 않아, 그 태그가 사이에 끼면 붙지 않는다(ksem 은 붙음)
 IMG = re.compile(r"<img\b[^>]*>(?:\s*</img\s*>)?|</img\s*>", re.I)  # 사이 본문은 남긴다: ksem.IMG_TAG 와 같은 뜻 (#30 리뷰)  # 대소문자 무시: ksem.IMG_TAG 와 같은 정책 (#30 리뷰)
 BOX = re.compile(r"[┌┐└┘├┤┬┴┼─│━┃┏┓┗┛┣┫┳┻╋]+")
 HANJA_GLOSS = re.compile(r"\(([\u4e00-\u9fff\u3400-\u4dbf]+(?:[ㆍ·,\s][\u4e00-\u9fff]+)*)\)")

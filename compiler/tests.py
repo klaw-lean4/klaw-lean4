@@ -54,6 +54,9 @@ class Lexer(unittest.TestCase):
         # 그림 바로 뒤 괄호 설명은 붙인다. 공백 여러 칸·줄바꿈도 (#57, #58 리뷰)
         self.assertIn("[수식](설명)", normalize("중국어로 <img src=a></img>(설명)이"))
         self.assertIn("[수식](설명)", normalize("중국어로 <img src=a></img>\n  (설명)이"))
+        # 차이를 고정: lexer 는 다른 HTML 태그(<o:p> 등)를 지우지 않으므로, 그 태그가 사이에 끼면 붙이지 않는다.
+        # ksem.clean 은 태그를 지운 뒤 붙인다. 두 구현의 동작 차이로 남긴다 (#58 리뷰)
+        self.assertNotIn("[수식](설명)", normalize("중국어로 <img src=a></img><o:p></o:p>(설명)이"))
 
     def test_subitem_not_paren(self):
         r = parse_unit({"id": "L:1:1:1:가", "law": "L", "level": "목", "text": "사항 1) 지붕 2) 외벽"})
