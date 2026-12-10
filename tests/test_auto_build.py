@@ -33,6 +33,8 @@ with tempfile.TemporaryDirectory() as td:
     (root / ".git" / "HEAD").write_text("changed\n", encoding="utf-8")
     (root / ".lake" / "output.txt").write_text("changed\n", encoding="utf-8")
     assert auto_build.snapshot(root) == first
+    (root / "README.md").write_text("report\n", encoding="utf-8")
+    assert auto_build.snapshot(root, ignore={"README.md"}) == first
 
     (root / "main.py").write_text("print('changed')\n", encoding="utf-8")
     changed = auto_build.snapshot(root)
@@ -112,6 +114,8 @@ with tempfile.TemporaryDirectory() as td:
     assert r"C:\Users\alice" not in body
     assert "Main.lean" in body
     assert "Other.lean" in body
+    redacted = auto_build.redact_local_paths("FAIL(/tmp/tmp.abc/sample/lean)")
+    assert redacted == "FAIL(<local-path>/lean)", redacted
 
 with tempfile.TemporaryDirectory() as td:
     root = Path(td)
@@ -127,11 +131,11 @@ with tempfile.TemporaryDirectory() as td:
             raise KeyboardInterrupt
         return 0
 
-    def fake_wait_for_change(path, previous, *, interval, debounce):
+    def fake_wait_for_change(path, previous, *, interval, debounce, ignore):
         wait_count[0] += 1
         if wait_count[0] == 1:
             (root / "trigger.py").write_text("changed\n", encoding="utf-8")
-        current = auto_build.snapshot(path)
+        current = auto_build.snapshot(path, ignore=ignore)
         if wait_count[0] == 2:
             assert auto_build.changed_files(previous, current) == {"during-build.py"}
         return current
@@ -149,6 +153,49 @@ with tempfile.TemporaryDirectory() as td:
             ["--interval", "0.01", "--debounce", "0", "--", "fake-command"]
         ) == 0
     assert run_count[0] == 3
+    assert wait_count[0] == 2
+
+with tempfile.TemporaryDirectory() as td:
+    root = Path(td)
+    (root / "README.md").write_text("initial report\n", encoding="utf-8")
+    (root / "source.py").write_text("initial\n", encoding="utf-8")
+    run_count = [0]
+    wait_count = [0]
+
+    def fake_run_command(command, cwd):
+        run_count[0] += 1
+        return 0
+
+    fake_run_command.last_log = root / "check.log"
+    fake_run_command.last_elapsed = 1
+
+    def fake_update_report(readme_path, log_path, elapsed):
+        readme_path.write_text(f"report {run_count[0]}\n", encoding="utf-8")
+        return True
+
+    def fake_wait_for_one_change(path, previous, *, interval, debounce, ignore):
+        wait_count[0] += 1
+        current = auto_build.snapshot(path, ignore=ignore)
+        if wait_count[0] == 1:
+            (root / "source.py").write_text("changed\n", encoding="utf-8")
+            return auto_build.snapshot(path, ignore=ignore)
+        assert current == previous
+        raise KeyboardInterrupt
+
+    with (
+        mock.patch.object(auto_build, "ROOT", root),
+        mock.patch.object(auto_build, "run_command", fake_run_command),
+        mock.patch.object(
+            auto_build,
+            "wait_for_stable_snapshot",
+            side_effect=fake_wait_for_one_change,
+        ),
+        mock.patch.object(
+            auto_build, "update_readme_build_report", side_effect=fake_update_report
+        ),
+    ):
+        assert auto_build.main(["--interval", "0.01", "--debounce", "0"]) == 0
+    assert run_count[0] == 2
     assert wait_count[0] == 2
 
 with tempfile.TemporaryDirectory() as td:

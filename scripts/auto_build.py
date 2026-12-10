@@ -30,7 +30,11 @@ EXCLUDED_DIRS = {
 }
 
 
-def snapshot(root: Path) -> dict[str, tuple[int, int, int]]:
+def snapshot(
+    root: Path,
+    *,
+    ignore: set[str] | frozenset[str] = frozenset(),
+) -> dict[str, tuple[int, int, int]]:
     """감시 대상 파일의 크기와 변경 시각을 수집한다."""
     result: dict[str, tuple[int, int, int]] = {}
     root = root.resolve()
@@ -49,6 +53,8 @@ def snapshot(root: Path) -> dict[str, tuple[int, int, int]]:
             except FileNotFoundError:
                 continue
             relative = path.relative_to(root).as_posix()
+            if relative in ignore:
+                continue
             result[relative] = (stat.st_mtime_ns, stat.st_size, stat.st_mode)
     return result
 
@@ -59,18 +65,19 @@ def wait_for_stable_snapshot(
     *,
     interval: float,
     debounce: float,
+    ignore: set[str] | frozenset[str] = frozenset(),
 ) -> dict[str, tuple[int, int, int]]:
     """변경을 감지하고 디바운스 기간 동안 상태가 고정된 스냅샷을 돌려준다."""
     while True:
         time.sleep(interval)
-        current = snapshot(root)
+        current = snapshot(root, ignore=ignore)
         if current == previous:
             continue
         stable_deadline = time.monotonic() + debounce
         stable = current
         while True:
             time.sleep(interval)
-            candidate = snapshot(root)
+            candidate = snapshot(root, ignore=ignore)
             if candidate == stable:
                 remaining = stable_deadline - time.monotonic()
                 if remaining <= 0:
@@ -626,11 +633,12 @@ def redact_local_paths(text: str) -> str:
         return f"<local-path>/{ntpath.basename(path)}{trailing}"
 
     text = re.sub(r"(?<![\w.:/])/(?:[^\s/:]+/)*[^\s/:]+", posix_path, text)
-    return re.sub(
+    text = re.sub(
         r"(?<![\w])(?:[A-Za-z]:\\(?:[^\\\s]+\\)*[^\\\s]+)",
         windows_path,
         text,
     )
+    return re.sub(r"<local-path>(?:<local-path>)+", "<local-path>", text)
 
 
 def register_failure_issue(
@@ -991,7 +999,8 @@ def main(argv: Iterable[str] | None = None) -> int:
     if args.once:
         return initial_status
 
-    previous = snapshot(ROOT)
+    watch_ignore = frozenset({"README.md"})
+    previous = snapshot(ROOT, ignore=watch_ignore)
     print(
         f"== 변경 감시 중 ({args.interval:g}s 폴링, "
         f"{args.debounce:g}s 디바운스): Ctrl-C로 종료",
@@ -1005,10 +1014,10 @@ def main(argv: Iterable[str] | None = None) -> int:
                 previous,
                 interval=args.interval,
                 debounce=args.debounce,
+                ignore=watch_ignore,
             )
             changed = changed_files(before_change, previous)
-            before_build = snapshot(ROOT)
-            before_build.pop("README.md", None)
+            before_build = snapshot(ROOT, ignore=watch_ignore)
             if custom_command:
                 build_command, build_is_corpus = command, False
             else:
@@ -1042,8 +1051,7 @@ def main(argv: Iterable[str] | None = None) -> int:
                     print("== README 전체 코퍼스 통계 갱신", flush=True)
                 else:
                     print("== 전체 코퍼스 산출물에서 통계를 찾지 못함", flush=True)
-            after_build = snapshot(ROOT)
-            after_build.pop("README.md", None)
+            after_build = snapshot(ROOT, ignore=watch_ignore)
             if after_build != before_build:
                 previous = before_build
                 continue

@@ -291,6 +291,8 @@ python3 compiler/build.py --snapshot /tmp/snap --out /tmp/fe --jobs 4
 python3 ksem/merge_report.py --fe /tmp/fe --sem /tmp/kx --out /tmp/kx/REPORT.md
 ```
 
+자동 감시기는 빌드 보고서를 직접 갱신하는 저장소 루트 `README.md`는 감시하지 않습니다.
+
 감시 중 빌드가 실행되는 동안 바뀐 파일도 다음 빌드에서 처리합니다. 실패 로그는 이슈에 자동 등록되며, 로그와 명령에 포함된 로컬 절대 경로는 가려집니다.
 
 전체 검사는 독립 시험을 기본 2개씩 병렬 실행합니다(`CHECK_JOBS=1`~`4`). Python 시험별 종료 상태·시간과 검사 단계별 시간을 출력하고, 실패를 모아 마지막에 비정상 종료합니다. 실패한 실행의 임시 로그와 산출물을 보존하려면 `CHECK_KEEP_TMP=1 bash scripts/check.sh`를 실행합니다. `CHECK OK`는 스크립트에 명시된 검사 통과를 뜻하며, 모든 가능한 결함이 없음을 보증하지는 않습니다.
