@@ -363,6 +363,81 @@ assert kfine.table_fines("│ │과태료 금액 │\n│ │50만원 │") == 
 assert kfine.table_fines("│ │50만원 이상 │\n│ │100만원 이하 │") == [1_000_000]
 assert kfine.table_fines("│2) 준수사항을 위반한 경우 │ │500만원 이하 │") == [5_000_000]
 assert kfine.table_fines("┃ │ (100억원 초과,   ┃\n┃ │ 1,000억원 이하 ) ┃") == []
+# 별표 행의 근거 칸이 가리키는 조의 상한을 쓴다 (#28: 건설산업기본법 시행령 별표 7 타목, 근거 법 제98조의2)
+_pl2 = L("42", "근거시험법", [A(98002, "제98조의2 ① 2천만원 이하의 과태료를 부과한다."), A(99000, "제99조 ① 500만원 이하의 과태료를 부과한다.")])
+_pl2["kind"] = "법률"
+_dl2 = L("43", "근거시험법 시행령", [A(89000, "제89조 법 제99조에 따른 과태료의 부과기준은 별표 7과 같다.")])
+_dl2["kind"] = "대통령령"
+_dl2["annexes"] = [{"kind": 1, "code": 7000, "title": "과태료의 부과기준", "text":
+    "┠────┼────┼────┨\n┃타. 관리의무를 이행하지 않은 경우 │법 제98조의 │1500만원 ┃\n\n\n┃ │2제1호 │ ┃\n┠────┼────┼────┨\n┃하. 신고하지 않은 경우 │법 제99조 │300만원 ┃\n┠────┼────┼────┨"}]
+_fs2 = kfine.check_fines([_pl2, _dl2], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])
+assert sorted((f["amount"], f["cap"], f["src"]) for f in _fs2) == [(3_000_000, 5_000_000, "annex-row"), (15_000_000, 20_000_000, "annex-row")], _fs2
+# 가로줄도 칸 경계 줄도 없이 빈 줄로만 나눈 표: '가.' '나.' 항목 표지에서 새 행이 시작되어 행마다 자기 근거 상한을 쓴다 (#43 리뷰)
+_dl3 = L("44", "근거시험법 시행령", [A(89000, "제89조 법 제99조에 따른 과태료의 부과기준은 별표 7과 같다.")])
+_dl3["kind"] = "대통령령"
+_dl3["annexes"] = [{"kind": 1, "code": 7000, "title": "과태료의 부과기준", "text":
+    "┃가. 신고 위반 │법 제99조 │300만원 ┃\n\n┃나. 관리 위반 │법 제98조의2 │1500만원 ┃"}]
+_fs3 = kfine.check_fines([_pl2, _dl3], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])
+assert sorted((f["amount"], f["cap"], f["src"], f["ambiguous"]) for f in _fs3) == [(3_000_000, 5_000_000, "annex-row", False), (15_000_000, 20_000_000, "annex-row", False)], _fs3
+# 15번째 이후 목('하.' 다음 '거.')도 새 행으로 끊는다 (#43 리뷰)
+_t3b = "┃하. 신고 위반 │법 제99조 │300만원 ┃\n┃거. 관리 위반 │법 제98조의2 │1500만원 ┃"
+assert "제98조의2" not in kfine.row_text(_t3b, _t3b.index("300만원")) and "제99조" not in kfine.row_text(_t3b, _t3b.index("1500만원"))
+# 한 행 안에 세로로 쌓인 1차·2차·3차 금액 줄은 표지가 없으므로 같은 행으로 잇는다 (#43 리뷰: 실데이터 표본)
+_t4 = "┃가. 신고 위반 │법 제99조 │100만원 ┃\n┃ │ │200만원 ┃\n┃ │ │300만원 ┃\n┠────┼────┼────┨\n┃나. 관리 위반 │법 제98조의2 │1500만원 ┃"
+assert "제99조" in kfine.row_text(_t4, _t4.index("300만원")) and "제98조의2" not in kfine.row_text(_t4, _t4.index("300만원"))
+assert kfine.row_span(_t4, _t4.index("100만원")) == (0, 2)
+# 근거 조 하나에 항마다 상한이 다르면 큰 값을 쓰고 ambiguous 로 둔다
+_pl5 = L("45", "근거시험법", [A(99000, "제99조 ① 500만원 이하의 과태료를 부과한다. ② 300만원 이하의 과태료를 부과한다.")])
+_pl5["kind"] = "법률"
+_dl3["annexes"][0]["text"] = "┃가. 신고 위반 │법 제99조 │400만원 ┃"
+_fs5 = kfine.check_fines([_pl5, _dl3], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])
+assert [(f["amount"], f["cap"], f["src"], f["ambiguous"]) for f in _fs5] == [(4_000_000, 5_000_000, "annex-row", True)], _fs5
+# 표지 없이 빈 줄로만 나뉜 두 행: 금액 줄에 적힌 근거 조를 쓴다 (#43 리뷰 반례)
+_pl7 = L("47", "근거시험법", [A(10000, "제10조 ① 50만원 이하의 과태료를 부과한다."), A(12000, "제12조 ① 300만원 이하의 과태료를 부과한다.")])
+_pl7["kind"] = "법률"
+_dl3["annexes"][0]["text"] = "┃ 신고 위반 │법 제10조제1항 │60만원 ┃\n\n┃ 관리 위반 │법 제12조제1항 │300만원 ┃"
+_fs7 = kfine.check_fines([_pl7, _dl3], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])
+assert all(f["cap"] == max(f["row_caps"]) for f in _fs7 + _fs5 if f["src"] == "annex-row")
+assert kfine._ROW_MARK_RX.match(" 거. 신고 ") and kfine._ROW_MARK_RX.match(" 허) 신고 ")  # 15번째 이후 목 (#43 리뷰)
+assert not kfine._ROW_MARK_RX.match(" 및. 신고 ") and not kfine._ROW_MARK_RX.match(" 등) 신고 ")
+assert sorted((f["amount"], f["cap"], f["ambiguous"]) for f in _fs7) == [(600_000, 500_000, False), (3_000_000, 3_000_000, False)], _fs7
+# 금액이 근거 아랫줄에 쌓인 꼴: 가장 가까운 위 근거 줄을 쓰고 ambiguous (#43 리뷰)
+_dl3["annexes"][0]["text"] = "┃ 신고 위반 │법 제10조제1항 │ ┃\n┃ │ │60만원 ┃\n\n┃ 관리 위반 │법 제12조제1항 │ ┃\n┃ │ │300만원 ┃"
+_fs8 = kfine.check_fines([_pl7, _dl3], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])
+assert sorted((f["amount"], f["cap"], f["ambiguous"]) for f in _fs8) == [(600_000, 500_000, True), (3_000_000, 3_000_000, True)], _fs8
+# 위반 칸이 의무 조('법 제11조를 위반하여')를 인용해도 근거 둘로 세지 않는다: 상한 있는 조만 센다 (#43 서버 대조)
+_dl3["annexes"][0]["text"] = "┃ 법 제11조를 위반한 경우 │법 제10조제1항 │60만원 ┃\n┃ │ │ ┃"
+_pl9 = L("49", "근거시험법", [A(10000, "제10조", [P(1, "① 50만원 이하의 과태료를 부과한다."), P(2, "② 100만원 이하의 과태료를 부과한다.")]), A(11000, "제11조 신고하여야 한다.")])
+_pl9["kind"] = "법률"
+_fs9 = kfine.check_fines([_pl9, _dl3], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])
+assert [(f["amount"], f["cap"], f["ambiguous"]) for f in _fs9] == [(600_000, 500_000, False)], _fs9
+assert "┃" not in _fs9[0]["row"], _fs9  # 줄 단위 분기가 아니라 행 전체 경로를 탔다
+# 의무 조의 항('법 제11조제1항을 위반')은 조 전체에도 상한이 없으니 para_fallback 이 아니다 (#43 서버 대조: 11,327건 부풀림)
+_dl3["annexes"][0]["text"] = "┃ 법 제11조제1항을 위반한 경우 │법 제10조제1항 │60만원 ┃\n┃ │ │ ┃"
+_fs9b = kfine.check_fines([_pl9, _dl3], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])
+assert [(f["cap"], f["para_fallback"]) for f in _fs9b] == [(500_000, False)], _fs9b
+# 근거 칸이 항까지 적으면 그 항의 상한만 쓴다 (#39 3번: 수목원정원법 제24조② 10만원이 조 최댓값 100만원으로 잡히던 것)
+_pl6 = L("46", "근거시험법", [A(99000, "제99조", [P(1, "① 500만원 이하의 과태료를 부과한다."), P(2, "② 300만원 이하의 과태료를 부과한다.")])])
+_pl6["kind"] = "법률"
+_dl3["annexes"][0]["text"] = "┃가. 신고 위반 │법 제99조제2항 │400만원 ┃\n┠────┼────┨\n┃나. 보고 위반 │법 제99조제1항 │400만원 ┃\n┠────┼────┨\n┃다. 관리 위반 │법 제99조제3항 │400만원 ┃"
+_fs6 = kfine.check_fines([_pl6, _dl3], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])
+assert sorted((f["cap"], f["ambiguous"]) for f in _fs6) == [(3_000_000, False), (5_000_000, False), (5_000_000, True)], _fs6
+# 사유 필드: 없는 항(제3항)은 조 전체로 돌아가 para_fallback, 상한이 갈려 caps-differ (#43 리뷰)
+assert sorted((f["cap"], tuple(f["amb_reason"]), f["para_fallback"]) for f in _fs6) == [
+    (3_000_000, (), False), (5_000_000, (), False), (5_000_000, ("caps-differ",), True)], _fs6
+# 항의 구간은 펴지 않고 조 단위로, 가운뎃점은 나열로 (#43 리뷰)
+assert kfine._paras_at("제1항 내지 제3항", 0) is None and kfine._paras_at("제1항부터 제3항까지", 0) is None
+assert kfine._paras_at("제1항~제3항", 0) is None and kfine._paras_at("제1항·제3항", 0) == frozenset({1, 3})
+assert kfine._paras_at("제1항ㆍ제3항", 0) == frozenset({1, 3})  # 한글 호환 가운뎃점(U+318D)
+assert kfine._paras_at("제1항제2호ㆍ제3호 및 같은 조 제2항부터 제7항까지", 0) is None
+# 근거 칸이 없는 별표는 예전처럼 본문 인용 상한을 쓴다
+_dl3["annexes"][0]["text"] = "┃가. 신고 위반 │300만원 ┃"
+_fs3 = kfine.check_fines([_pl2, _dl3], lambda k, n: 2 if k == "대통령령" else 1, lambda l: [(a["code"], 0, 0, a["text"]) for a in l["articles"]])
+assert [(f["amount"], f["cap"], f["src"]) for f in _fs3] == [(3_000_000, 5_000_000, "annex-cited")], _fs3
+# 가로줄 없이 글자 없는 칸 경계 줄로 행을 나눈 표: 그 줄을 넘어 다음 행과 잇지 않는다
+_t3 = "┃가. 신고 위반 │법 제99조 │300만원 ┃\n┃ │ │ ┃\n┃나. 관리 위반 │법 제98조의2 │1500만원 ┃"
+assert "제98조의2" not in kfine.row_text(_t3, _t3.index("300만원")) and "제99조" in kfine.row_text(_t3, _t3.index("300만원"))
+assert "제99조" not in kfine.row_text(_t3, _t3.index("1500만원"))
 # #37 리뷰: 줄바꿈된 '이상' 기준, 이름표 붙은 '과태료: N원 이하'
 assert kfine.table_fines("│100억원 │\n│이상 200억원 미만: 10만원 │") == [100_000]
 assert kfine.table_fines("│과태료: 100만원 이하│") == [1_000_000]
