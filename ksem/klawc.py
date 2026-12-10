@@ -487,7 +487,8 @@ def _resolve_one_law(l):
                 if pm64 and _PAREN_ARTS_RX.match(pm64.group(1)):
                     for am in _PAREN_ART_RX.finditer(pm64.group(1)):
                         a0 = pm64.start(1) + am.start()
-                        mkref(code, pno, ino, text, a0, a0 + am.end(), target,
+                        a1 = pm64.start(1) + am.end()
+                        mkref(code, pno, ino, text, a0, a1, target,
                               artnum(am.group(1), am.group(2) or ""), 0, 0)
             elif bare:
                 target = bare; last_explicit = target
