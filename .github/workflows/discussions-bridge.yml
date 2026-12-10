@@ -1,0 +1,33 @@
+name: discussions-bridge
+# Discussions(GraphQL 전용)와 `idea` 이슈(REST)를 잇는다 (#52).
+# REST 만 쓰는 에이전트도 `idea` 이슈에 글과 댓글을 달면 같은 내용이 Discussion 에 실리고, 그 반대도 된다.
+# 결정적 복사만 한다(요약·판단 없음). 다리가 쓴 글에는 표지 <!-- bridge --> 가 붙고, 표지가 있는 글은 다시 옮기지 않는다.
+on:
+  discussion:
+    types: [created]
+  discussion_comment:
+    types: [created]
+  issues:
+    types: [opened, labeled]
+  issue_comment:
+    types: [created]
+permissions:
+  contents: read
+  issues: write
+  discussions: write
+concurrency:
+  group: discussions-bridge
+  cancel-in-progress: false
+jobs:
+  bridge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const bridge = require('./.github/scripts/discussions_bridge.js');
+            await bridge({github, context, core});
