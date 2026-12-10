@@ -312,6 +312,7 @@ def parse_subs(seg):
 def in_paren(text, pos):
     return text.count("(", 0, pos) > text.count(")", 0, pos)
 LAWNAME_RX = re.compile(r"「([^」]{1,80})」")
+_QUOTED_PAREN_RX = re.compile(r"「([^」]{1,80})」\s*[（(]\s*$")  # 조문 바로 앞이 '「X」(' (#61)
 BARE_LAW = re.compile(r"((?:[가-힣ㆍ·]+\s?){1,8}?)\s*$")
 QUOTED = re.compile(r'"[^"\n]{1,200}?"|“[^“”]{1,200}?”|‘[^‘’]{1,200}?’')
 
@@ -451,6 +452,12 @@ def _resolve_one_law(l):
                 spans.append((m_start, m_end, None, 0, 0)); prev_end = None
                 continue
             bare = None if (lawname or rel) else bare_law_before(byname_id, text, m_start, alias)
+            if not (lawname or rel):
+                # '「X」(제10조, 제12조를 제외한다)': 「X」 바로 뒤 괄호의 첫 조문은 X 의 조다. X 가 말뭉치 이름일 때만 (#61).
+                # 서식 이름처럼 말뭉치에 없는 X('「…회의록(붙임16)」(제12조제7항에 따라 …')는 예전처럼 둔다
+                pm = _QUOTED_PAREN_RX.search(text, max(0, m_start - 90), m_start)
+                if pm and norm(pm.group(1)) in byname_id:
+                    bare = norm(pm.group(1))
             if lawname:
                 target = norm(lawname); last_explicit = target
             elif bare:
