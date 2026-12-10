@@ -122,6 +122,39 @@ def table_context(table, start, end):
             before = "\0"  # 금액 칸에 'N원 이하' 만 있는 행: 그 행의 과태료 (화물자동차 운수사업법 시행령 별표 5)
     return before, after
 
+# 칸 안에서 줄이 바뀌어 금액과 '원'이 갈린 꼴: '│1000만  │' / (빈 줄) / '│원      │' (건설산업기본법 시행령 별표 7 타목, #39 1번).
+# 단위에서 갈린 꼴('│1,000   │' / '│만원    │', 산업안전보건법 시행령 별표 35)도 같다.
+# 칸 본문 끝의 금액(뒤에 '원' 없음)과, 아랫줄 같은 칸 첫머리의 낱말 '[단위]원'('원장'·'원칙' 같은 낱말은 아님)을 함께 볼 때만 잇는다.
+_CELL_AMT_END = re.compile(r"(?<![\d,.])(" + AMT + r")\s*$")
+_CELL_WON_HEAD = re.compile(r"^(억|천만|백만|십만|만|천|백|십)?원(?![가-힣])")
+
+def _split_won_hits(table):
+    """칸 안에서 줄이 나뉜 금액의 (금액, 원문 위치). 기준 금액 거르기는 table_fine_hits 와 같다."""
+    out = []
+    lines = table.split("\n")
+    pos = 0
+    for i, ln in enumerate(lines):
+        starts = [0] + [m.end() for m in _BORDER_RX.finditer(ln)]  # 칸 k 의 줄 안 시작 위치
+        for k, cell in enumerate(_BORDER_RX.split(ln)):
+            if not k or "원" in cell:
+                continue
+            m = _CELL_AMT_END.search(cell.rstrip())
+            if not m:
+                continue
+            nxt = _next_cell(lines, i, k)
+            h = _CELL_WON_HEAD.match(nxt)
+            if not h:
+                continue
+            before, after = cell[:m.start()], nxt[h.end():].strip()
+            if (THRESH_AFTER.match(after) or PAREN_THRESH.match(after) or THRESH_BEFORE.search(before[-20:])
+                    or (TABLE_UPTO.match(after) and not FINE_LABEL.search(before))):
+                continue
+            v = won(m.group(1) + (h.group(1) or ""))
+            if v > 0:
+                out.append((v, pos + starts[k] + m.start(1)))
+        pos += len(ln) + 1
+    return out
+
 def table_fine_hits(table):
     """table_fines 와 같되 (금액, 원문 위치) 를 낸다."""
     out = []
@@ -132,8 +165,11 @@ def table_fine_hits(table):
                     and not FINE_LABEL.search(before))):
             continue
         out.append((won(m.group(1)), m.start()))
+    out += _split_won_hits(table)
     if re.search(r"단위\s*[:：]\s*만\s*원", table):
-        for m in re.finditer(r"[│|]\s*(\d[\d,]*)\s*(?=[│|])", table):
+        # 맨 끝 칸은 굵은 테두리 '┃'로 끝날 수 있다 (비료관리법 시행령 별표 4 '300 │ 400 │ 500 ┃', #39 2번).
+        # 앞 경계는 그대로 '│'·'|'만 본다: '┃'로 시작하는 맨 앞 칸은 항목 번호 칸일 수 있다.
+        for m in re.finditer(r"[│|]\s*(\d[\d,]*)\s*(?=[│┃|])", table):
             out.append((int(m.group(1).replace(",", "")) * 10**4, m.start(1)))
     return out
 
