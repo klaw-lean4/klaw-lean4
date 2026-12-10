@@ -1,0 +1,49 @@
+pending_names=()
+pending_pids=()
+pending_logs=()
+pending_statuses=()
+check_counter=0
+
+wait_checks() {
+  local i rc elapsed
+  for i in "${!pending_pids[@]}"; do
+    wait "${pending_pids[$i]}" || :
+    if [ -r "${pending_statuses[$i]}" ] && read -r rc elapsed < "${pending_statuses[$i]}" \
+      && [[ "$rc" =~ ^[0-9]+$ ]] && [[ "$elapsed" =~ ^[0-9]+$ ]]; then
+      :
+    else
+      rc=125
+      elapsed=unknown
+    fi
+    echo "--- ${pending_names[$i]} ---"
+    [ ! -s "${pending_logs[$i]}" ] || cat "${pending_logs[$i]}"
+    if [ "$rc" -eq 0 ]; then
+      echo "PASS: ${pending_names[$i]} (${elapsed}s)"
+    else
+      record_failure "${pending_names[$i]} (exit $rc)"
+    fi
+  done
+  pending_names=()
+  pending_pids=()
+  pending_logs=()
+  pending_statuses=()
+}
+
+queue_check() {
+  local name=$1 log status
+  shift
+  log="$tmp_root/check-$check_counter.log"
+  status="$tmp_root/check-$check_counter.status"
+  check_counter=$((check_counter + 1))
+  (
+    local started=$SECONDS rc
+    if "$@" > "$log" 2>&1; then rc=0; else rc=$?; fi
+    printf '%s %s\n' "$rc" "$((SECONDS - started))" > "$status"
+    exit "$rc"
+  ) &
+  pending_names+=("$name")
+  pending_pids+=("$!")
+  pending_logs+=("$log")
+  pending_statuses+=("$status")
+  if [ "${#pending_pids[@]}" -ge "$check_jobs" ]; then wait_checks; fi
+}

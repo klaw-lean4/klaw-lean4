@@ -882,8 +882,8 @@
     "en": "Running It Yourself"
    },
    "summary": {
-    "ko": "Python과 Lean 4 환경을 준비하고, 전체 검사(check.sh), 견본 실행, 세분도·충실도·왕복 측정, 두 구현 교차 검증, 검토 카드 생성, 그리고 이 해설서를 갱신·PDF 빌드하는 명령을 정리합니다.",
-    "en": "Prerequisites (Python 3.12+, Lean 4 v4.35.0), running check.sh, sample builds, granularity/fidelity/roundtrip, dual-linker cross-checks, review cards, and maintaining/building this guide."
+    "ko": "Python과 Lean 4 환경, 단계별 시간·실패를 보고하는 전체 검사(check.sh), 견본 실행, 세분도·충실도·왕복 측정, 두 구현 교차 검증, 검토 카드와 해설서 빌드를 안내합니다.",
+    "en": "Prerequisites (Python 3.12+, Lean 4 v4.35.0), check.sh with per-test failures and timings, sample builds, granularity/fidelity/roundtrip, dual-linker cross-checks, review cards, and guide maintenance."
    },
    "files": {
     "ko": "docs/guide/ko/17-quickstart-and-ops.md",
@@ -894,8 +894,8 @@
     "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "a43b421102dd",
-    "en": "a43b421102dd"
+    "ko": "2d5c41d4b3e9",
+    "en": "2d5c41d4b3e9"
    },
    "sources": [
     "README.md",

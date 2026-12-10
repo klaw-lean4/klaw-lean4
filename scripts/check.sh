@@ -5,61 +5,127 @@ cd "$(dirname "$0")/.."
 [ -d "$PWD/.venv/bin" ] && export PATH="$PWD/.venv/bin:$PATH"
 export PATH="$HOME/.elan/bin:$PATH"
 fail=0
+failures=()
+script_started=$SECONDS
+tmp_root=$(mktemp -d)
+trap 'rm -rf "$tmp_root"' EXIT
 
-echo "== 1. Lean 소스의 금지 토큰"
+check_jobs=${CHECK_JOBS:-2}
+case "$check_jobs" in
+  1|2|3|4) ;;
+  *) echo "FAIL: CHECK_JOBS 는 1~4 사이의 정수여야 합니다 (현재: $check_jobs)"; exit 2 ;;
+esac
+
+record_failure() {
+  fail=1
+  failures+=("$*")
+  echo "FAIL: $*"
+}
+
+phase_names=()
+phase_durations=()
+phase_start() {
+  active_phase=$1
+  active_phase_started=$SECONDS
+  echo "== $active_phase"
+}
+phase_end() {
+  local elapsed=$((SECONDS - active_phase_started))
+  phase_names+=("$active_phase")
+  phase_durations+=("$elapsed")
+  echo "DONE: $active_phase (${elapsed}s)"
+}
+source scripts/check_runner.sh
+
+phase_start "1. Lean 소스의 금지 토큰"
 banned='\bsorry\b|\badmit\b|native_decide|\+native|^\s*(@\[[^]]*\]\s*)?((private|protected|noncomputable)\s+)*axiom\b|implemented_by|@\[extern|\bunsafe\b|debug\.skipKernelTC|ofReduceBool|sorryAx|\bpartial\s+(def|instance|theorem|abbrev)\b|\bLean\.trustCompiler\b'
 if grep -rnP "$banned" lean pilot --include='*.lean' | grep -v '^lean/KLawC/AuditCmd.lean:'; then
-  echo "FAIL: 금지 토큰"; fail=1
+  record_failure "Lean 금지 토큰"
+else
+  rc=$?
+  [ "$rc" -eq 1 ] || record_failure "Lean 금지 토큰 검사 명령 오류 (exit $rc)"
 fi
 if grep -rnP "native_decide|sorry|axiom |opaque |unsafe " ksem/*.py | grep -vP '^\S+:\d+:\s*#|"""|금지|막는다|sorryAx|# ' | grep -P "lines\.append|L\.append|f\"" ; then
-  echo "FAIL: 생성기가 금지 토큰을 낼 수 있음"; fail=1
+  record_failure "생성기가 금지 토큰을 낼 수 있음"
+else
+  rc=$?
+  [ "$rc" -eq 1 ] || record_failure "생성기 금지 토큰 검사 명령 오류 (exit $rc)"
 fi
+phase_end
 
-echo "== 2. opaque 는 Core/OpenTexture.lean 에서만"
+phase_start "2. opaque 는 Core/OpenTexture.lean 에서만"
 if grep -rnP '^\s*((private|protected|noncomputable)\s+)*opaque\b' lean --include='*.lean' | grep -v '^lean/KLawC/Core/OpenTexture.lean:'; then
-  echo "FAIL: OpenTexture 밖의 opaque"; fail=1
+  record_failure "OpenTexture 밖의 opaque"
+else
+  rc=$?
+  [ "$rc" -eq 1 ] || record_failure "opaque 검사 명령 오류 (exit $rc)"
 fi
+phase_end
 
-echo "== 3. 모든 모듈이 루트에서 import 됨"
-for f in $(cd lean && find KLawC -name '*.lean' | sort); do
-  m=$(echo "${f%.lean}" | tr / .)
-  case "$m" in KLawC.AuditCmd) continue;; esac
-  grep -rqx "import $m" lean/KLawC.lean lean/KLawC/*.lean lean/KLawC/Core.lean lean/KLawC/Theories.lean 2>/dev/null \
-    || { echo "FAIL: $m 이 어디서도 import 되지 않음"; fail=1; }
-done
+phase_start "3. 모든 모듈이 루트에서 import 됨"
+if ! lean_imports=$(grep -hE '^import ' lean/KLawC.lean lean/KLawC/*.lean lean/KLawC/Core.lean lean/KLawC/Theories.lean \
+  | sed 's/^import //' | sort -u); then
+  record_failure "Lean import 목록 검색"
+fi
+if ! module_files=$(cd lean && find KLawC -name '*.lean' | sort); then
+  record_failure "Lean 모듈 파일 목록 검색"
+else
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    m=$(echo "${f%.lean}" | tr / .)
+    case "$m" in KLawC.AuditCmd) continue;; esac
+    if grep -Fxq "$m" <<< "$lean_imports"; then
+      :
+    else
+      rc=$?
+      [ "$rc" -eq 1 ] && record_failure "$m 이 어디서도 import 되지 않음" \
+        || record_failure "$m import 검사 명령 오류 (exit $rc)"
+    fi
+  done <<< "$module_files"
+fi
+phase_end
 
-echo "== 4. Python 회귀 테스트"
-python3 -I tests/test_regressions.py || fail=1
-python3 -I tests/test_audit_counterexamples.py || fail=1
-python3 -I tests/test_analysis.py || fail=1
-(cd compiler && python3 tests.py) || fail=1
-python3 ksem/kfine.py || fail=1
-python3 -I ksem/karith.py || fail=1
-python3 -I ksem/kamend.py || fail=1
-python3 -I ksem/fidelity.py || fail=1
-python3 -I tests/test_benchmark.py || fail=1
-python3 -I tests/test_perf_equiv.py || fail=1
-python3 -I ksem/ktax.py || fail=1
-python3 ksem/kcap.py || fail=1
+phase_start "4. Python 회귀·분석·동치 시험 (CHECK_JOBS=$check_jobs)"
+queue_check "검사 실행기 실패 누적 변이 시험" bash tests/test_check_runner.sh
+queue_check "Python 회귀 시험" python3 -I tests/test_regressions.py
+queue_check "공리 감사 반례 시험" python3 -I tests/test_audit_counterexamples.py
+queue_check "분석 기법 시험" python3 -I tests/test_analysis.py
+queue_check "컴파일러 단위 시험" bash -c 'cd compiler && exec python3 tests.py'
+queue_check "과태료 추출 시험" python3 ksem/kfine.py
+queue_check "수치 산술 시험" python3 -I ksem/karith.py
+queue_check "개정문 병합 시험" python3 -I ksem/kamend.py
+queue_check "규범 충실도 시험" python3 -I ksem/fidelity.py
+queue_check "합성 견본 벤치마크" python3 -I tests/test_benchmark.py
+queue_check "성능 동치 시험" python3 -I tests/test_perf_equiv.py
+queue_check "세율 구간 시험" python3 -I ksem/ktax.py
+queue_check "과태료 상한 시험" python3 ksem/kcap.py
+wait_checks
+phase_end
 
-echo "== 5. Lean 커널 빌드 + 공리 감사 + 커널 재검사(leanchecker --fresh)"
-# 판정은 scripts/lake_gate.sh 한 곳에서: 종료 코드, 빌드 완료 줄, error·sorry·감사 FAILED 없음, 감사 ok
+phase_start "5. Lean 커널 빌드 + 공리 감사"
+# 생성 프로젝트의 fresh replay가 복사된 Core/Theories와 생성 코드를 함께 재검사하므로 여기서는 중복 실행하지 않는다.
 mkdir -p lean/.lake
-bash scripts/lake_gate.sh lean lean/.lake/check.log "" --replay KLawC || { echo "FAIL: Lean 커널"; fail=1; }
+bash scripts/lake_gate.sh lean lean/.lake/check.log "" || record_failure "Lean 커널"
+phase_end
 
-echo "== 6. 견본으로 끝에서 끝까지 (생성 코드도 공리 감사)"
-out=$(mktemp -d)
-python3 ksem/klawc.py all --raw tests/samples/sample --out "$out" > "$out/log.txt" 2>&1 || { cat "$out/log.txt"; fail=1; }
+phase_start "6. 견본으로 끝에서 끝까지 (생성 코드도 공리 감사)"
+out="$tmp_root/sample"
+mkdir -p "$out"
+python3 ksem/klawc.py all --raw tests/samples/sample --out "$out" > "$out/log.txt" 2>&1 || { cat "$out/log.txt"; record_failure "기본 견본 생성"; }
 # 샤드마다 감사 ok 가 따로 있어야 하고, 생성 코드도 leanchecker --fresh 로 다시 넣는다
-bash scripts/lake_gate.sh "$out/lean" "$out/lake.txt" KLawC/Shards --replay KLawC || { echo "FAIL: 생성 프로젝트"; fail=1; }
+if [ -d "$out/lean" ]; then
+  bash scripts/lake_gate.sh "$out/lean" "$out/lake.txt" KLawC/Shards --replay KLawC || record_failure "기본 견본 생성 프로젝트"
+else
+  record_failure "기본 견본 Lean 프로젝트가 생성되지 않음"
+fi
 [ "$(wc -l < "$out/quantity_conflicts.jsonl")" -eq 1 ] && grep -q '"grade": "B"' "$out/quantity_conflicts.jsonl" \
-  || { echo "FAIL: 견본의 임기 모순(정보공개심의위원회 2년 vs 3년)을 B로 못 찾음 (재현율)"; fail=1; }
-python3 ksem/granularity.py "$out" --jobs 1 > "$out/granularity.json" || { echo "FAIL: 세분도 측정"; fail=1; }
+  || record_failure "견본의 임기 모순(정보공개심의위원회 2년 vs 3년)을 B로 못 찾음 (재현율)"
+python3 ksem/granularity.py "$out" --jobs 1 > "$out/granularity.json" || record_failure "세분도 측정"
 python3 -I -c "
 import json, sys
 s = json.load(open('$out/summary.json'))
 sys.exit(0 if s['roundtrip_checked'] > 0 and s['roundtrip_checked'] == s['roundtrip_ok'] else 1)
-" || { echo "FAIL: Text 층 왕복(파싱한 조·항·호·목을 이으면 원문 본문과 같아야 함)"; fail=1; }
+" || record_failure "Text 층 왕복(파싱한 조·항·호·목을 이으면 원문 본문과 같아야 함)"
 # 두 구현(compiler/, ksem/)을 같은 견본에 돌려 교차 검증 리포트를 만든다
 mkdir -p "$out/snap/law/body"
 python3 -I -c "
@@ -68,69 +134,83 @@ for f in sorted(glob.glob('tests/samples/sample/*.xml')):
     sid = os.path.splitext(os.path.basename(f))[0]
     shutil.copy(f, '$out/snap/law/body/' + sid + '.xml')
     open('$out/snap/law/manifest.jsonl', 'a').write(json.dumps({'serial': sid, 'name': sid}) + '\n')
-"
-python3 compiler/build.py --snapshot "$out/snap" --out "$out/fe" > /dev/null 2>&1 || { echo "FAIL: compiler/build.py"; fail=1; }
-python3 ksem/merge_report.py --fe "$out/fe" --sem "$out" --out "$out/REPORT.md" > /dev/null 2>&1 && [ -s "$out/REPORT.md" ] \
-  || { echo "FAIL: 두 구현 교차 검증 리포트"; fail=1; }
+" || record_failure "compiler 교차 검증 스냅샷 생성"
+python3 compiler/build.py --snapshot "$out/snap" --out "$out/fe" > "$out/compiler.log" 2>&1 \
+  || { cat "$out/compiler.log"; record_failure "compiler/build.py"; }
+python3 ksem/merge_report.py --fe "$out/fe" --sem "$out" --out "$out/REPORT.md" > "$out/merge.log" 2>&1 \
+  && [ -s "$out/REPORT.md" ] || { cat "$out/merge.log"; record_failure "두 구현 교차 검증 리포트"; }
 
-python3 scripts/render_review.py --build "$out" --out "$out/REVIEW_CARDS.md" > /dev/null && [ -s "$out/REVIEW_CARDS.md" ] \
-  || { echo "FAIL: 검토 카드 생성"; fail=1; }
-python3 scripts/render_review.py --diff "$out" "$out" --out "$out/DIFF.md" > /dev/null && [ -s "$out/DIFF.md" ] \
-  || { echo "FAIL: 스냅샷 차이 보고서"; fail=1; }
+python3 scripts/render_review.py --build "$out" --out "$out/REVIEW_CARDS.md" > "$out/review.log" 2>&1 && [ -s "$out/REVIEW_CARDS.md" ] \
+  || { cat "$out/review.log"; record_failure "검토 카드 생성"; }
+python3 scripts/render_review.py --diff "$out" "$out" --out "$out/DIFF.md" > "$out/diff.log" 2>&1 && [ -s "$out/DIFF.md" ] \
+  || { cat "$out/diff.log"; record_failure "스냅샷 차이 보고서"; }
+phase_end
 
-echo "== 6b. 세법 견본: 누진 구간표와 위임 한도 (정상은 정리, 심어 둔 결함은 반례로)"
-tx=$(mktemp -d)
-python3 ksem/klawc.py all --raw tests/samples/sample_tax --out "$tx" --no-sem > "$tx/log.txt" 2>&1 || { cat "$tx/log.txt"; fail=1; }
-bash scripts/lake_gate.sh "$tx/lean" "$tx/lake.txt" KLawC/Shards || { echo "FAIL: 구간표 생성 프로젝트"; fail=1; }
+phase_start "6b. 세법 견본: 누진 구간표와 위임 한도"
+tx="$tmp_root/tax"
+mkdir -p "$tx"
+python3 ksem/klawc.py all --raw tests/samples/sample_tax --out "$tx" --no-sem > "$tx/log.txt" 2>&1 \
+  || { cat "$tx/log.txt"; record_failure "세법 견본 생성"; }
+bash scripts/lake_gate.sh "$tx/lean" "$tx/lake.txt" KLawC/Shards || record_failure "구간표 생성 프로젝트"
 python3 -I -c "
 import json, sys
 ts = [json.loads(l) for l in open(sys.argv[1], encoding='utf-8')]
 fs = [f for t in ts for f in t['faults']]
 assert len(ts) == 2 and all(t['rows'] and not t['failed'] for t in ts), ts
 assert [(f['kind'], f['grade'], f['at']) for f in fs] == [('bracketJump', 'M', 200000000)], fs
-" "$tx/brackets.jsonl" || { echo "FAIL: 견본 구간표 (정상 1개 통과, 2억원 경계 불일치 1건 M)"; fail=1; }
+" "$tx/brackets.jsonl" || record_failure "견본 구간표 (정상 1개 통과, 2억원 경계 불일치 1건 M)"
 python3 -I -c "
 import json, sys
 cs = [json.loads(l) for l in open(sys.argv[1], encoding='utf-8')]
 assert [(c['what'], c['ok']) for c in cs] == [('비율', False), ('금액', True)], cs
-" "$tx/caps.jsonl" || { echo "FAIL: 견본 위임 한도 (비율 40% > 한도 30% 1건만 위반)"; fail=1; }
+" "$tx/caps.jsonl" || record_failure "견본 위임 한도 (비율 40% > 한도 30% 1건만 위반)"
 grep -q "theorem over_0" "$tx/lean/KLawC/Caps.lean" && grep -q "theorem kept_ok" "$tx/lean/KLawC/Caps.lean" \
-  || { echo "FAIL: 위임 한도 정리 생성"; fail=1; }
+  || record_failure "위임 한도 정리 생성"
 grep -q "theorem L000009_t0_ok" "$tx/lean/KLawC/Brackets/L000009.lean" && grep -q "theorem L000009_t1_jump_0" "$tx/lean/KLawC/Brackets/L000009.lean" \
-  || { echo "FAIL: 구간표 정리 생성"; fail=1; }
+  || record_failure "구간표 정리 생성"
+phase_end
 
-echo "== 6c. 견본이 내는 Checks 접두어(F·I·P·R·S·T·V) 생성·빌드 (#25)"
+phase_start "6c. 검사 모듈 견본 생성·빌드"
 # tests/samples/sample_checks 는 F(적합 요건)·I(구간)·P(과태료 상한 초과)·R(한정어)·S(특별법)·T(법률유보)·V(원문 표지)를 낸다.
 # C·K·Q 는 6단계 견본(sample), W·Z 는 test_benchmark 의 sample_ext 가 낸다. 조문 ↔ 접두어는 tests/samples/sample_checks/README.md
-outc=$(mktemp -d)
+outc="$tmp_root/checks"
+mkdir -p "$outc"
 if ! python3 ksem/klawc.py all --raw tests/samples/sample_checks --out "$outc" > "$outc/log.txt" 2>&1; then
-  tail -20 "$outc/log.txt"; echo "FAIL: 검사 모듈 견본 생성(klawc)"; fail=1
+  tail -20 "$outc/log.txt"; record_failure "검사 모듈 견본 생성(klawc)"
 elif ! bash scripts/lake_gate.sh "$outc/lean" "$outc/lake.txt" KLawC/Shards; then
-  echo "FAIL: 검사 모듈 견본의 생성 프로젝트 (빌드·샤드별 감사)"; fail=1
+  record_failure "검사 모듈 견본의 생성 프로젝트 (빌드·샤드별 감사)"
 else
   got=$(ls "$outc/lean/KLawC/Checks/" 2>/dev/null | sed -nE 's/^([A-Z])[0-9]+\.lean$/\1/p' | sort -u | tr -d '\n')
   echo "Checks 접두어: $got"
   for p in F I P R S T V; do
-    case "$got" in *"$p"*) ;; *) echo "FAIL: 견본에서 Checks/$p* 가 생성되지 않음"; fail=1; continue;; esac
+    case "$got" in *"$p"*) ;; *) record_failure "견본에서 Checks/$p* 가 생성되지 않음"; continue;; esac
     # 빈 모듈이 아닌지: 그 접두어 파일마다 theorem 이 하나 이상 있어야 한다
     for f in "$outc/lean/KLawC/Checks/$p"[0-9]*.lean; do
-      grep -q '^theorem ' "$f" || { echo "FAIL: $(basename "$f") 에 정리가 없음"; fail=1; }
+      grep -q '^theorem ' "$f" || record_failure "$(basename "$f") 에 정리가 없음"
     done
   done
 fi
-rm -rf "$outc"
+phase_end
 
-echo "== 6d. 게이트 변이 시험: 커널·생성 프로젝트 사본에 결함을 넣으면 lake_gate.sh 가 FAIL 을 내야 함"
-bash tests/test_check_gate.sh lean "$out/lean" || { echo "FAIL: 게이트 변이 시험"; fail=1; }
+phase_start "6d. Lean 게이트 변이 시험"
+bash tests/test_check_gate.sh lean "$out/lean" || record_failure "게이트 변이 시험"
+phase_end
 
-echo "== 7. 시범판 빌드"
-pl=$(mktemp)
-(cd pilot && lake build > "$pl" 2>&1) || { tail -20 "$pl"; echo "FAIL: pilot 빌드 종료 코드"; fail=1; }
-grep -q "Build completed successfully" "$pl" || { echo "FAIL: pilot"; fail=1; }
-grep -nE "^error|declaration uses 'sorry'" "$pl" && { echo "FAIL: pilot 오류·sorry"; fail=1; }
+phase_start "7. 시범판 빌드"
+pl="$tmp_root/pilot.log"
+(cd pilot && lake build > "$pl" 2>&1) || { tail -20 "$pl"; record_failure "pilot 빌드 종료 코드"; }
+grep -q "Build completed successfully" "$pl" || record_failure "pilot 빌드 완료 줄 없음"
+if grep -nE "^error|declaration uses 'sorry'" "$pl"; then
+  record_failure "pilot 오류·sorry"
+else
+  rc=$?
+  [ "$rc" -eq 1 ] || record_failure "pilot 오류 검색 명령 오류 (exit $rc)"
+fi
+phase_end
 
-echo "== 7b. 파이썬이 만든 Farkas 인증서를 Lean 커널이 다시 확인"
-fk=$(mktemp -d)
+phase_start "7b. Farkas 인증서 Lean 재검사"
+fk="$tmp_root/farkas"
+mkdir -p "$fk"
 python3 -I -c "
 import sys; sys.path.insert(0, 'ksem'); import analysis as an
 cons = [([1, 0], 3), ([-1, 1], -5), ([0, -1], 0)]
@@ -139,13 +219,22 @@ print('import KLawC.Core.Farkas')
 print(an.lean_farkas('gen_fm', cons, an.fourier_motzkin(cons, 2)))
 print(an.lean_farkas('gen_bf', an.diff_to_lin(2, edges), [1 if k in cyc else 0 for k in range(2)]))
 print('#print axioms gen_fm')
-" > "$fk/Gen.lean"
-(cd lean && lake env lean "$fk/Gen.lean" 2>&1) > "$fk/out.txt"
-if grep -qE "error|sorryAx|trustCompiler|ofReduceBool" "$fk/out.txt"; then cat "$fk/out.txt"; echo "FAIL: Farkas 인증서"; fail=1; fi
+" > "$fk/Gen.lean" || record_failure "Farkas 인증서 생성"
+if (cd lean && lake env lean "$fk/Gen.lean" 2>&1) > "$fk/out.txt"; then
+  if grep -qE "error|sorryAx|trustCompiler|ofReduceBool" "$fk/out.txt" || ! grep -q "gen_fm" "$fk/out.txt"; then
+    cat "$fk/out.txt"
+    record_failure "Farkas 인증서 Lean 검증 결과"
+  fi
+else
+  cat "$fk/out.txt"
+  record_failure "Farkas Lean 명령 비정상 종료"
+fi
+phase_end
 
-echo "== 7c. Datalog(파이썬)와 Lean 커널이 같은 도달·고립 집합을 낸다"
-gc=$(mktemp -d)
-python3 -I - > "$gc/Gen.lean" << 'PYEOF'
+phase_start "7c. Datalog와 Lean 결과 대조"
+gc="$tmp_root/datalog"
+mkdir -p "$gc"
+if ! python3 -I - > "$gc/Gen.lean" << 'PYEOF'
 import sys
 sys.path.insert(0, 'ksem')
 import analysis as an
@@ -165,18 +254,50 @@ print(f'def ns : List Nat := {nodes}')
 print(f'theorem reach_same : sameSet (reachPairs es ns) {[tuple(p) for p in pairs]} = true := by decide +kernel')
 print(f'theorem isolated_same : sameSet ((isolated ns es).map (fun n => (n, n))) {[(x, x) for x in iso]} = true := by decide +kernel')
 PYEOF
-(cd lean && lake env lean "$gc/Gen.lean" 2>&1) > "$gc/out.txt"
-if [ -s "$gc/out.txt" ] || ! grep -q "reach_same" "$gc/Gen.lean"; then cat "$gc/out.txt"; echo "FAIL: Datalog 와 Lean GraphCheck 불일치"; fail=1; fi
+then
+  record_failure "Datalog Lean 입력 생성"
+elif (cd lean && lake env lean "$gc/Gen.lean" 2>&1) > "$gc/out.txt"; then
+  if [ -s "$gc/out.txt" ] || ! grep -q "reach_same" "$gc/Gen.lean" || ! grep -q "isolated_same" "$gc/Gen.lean"; then
+    cat "$gc/out.txt"
+    record_failure "Datalog 와 Lean GraphCheck 결과 불일치"
+  fi
+else
+  cat "$gc/out.txt"
+  record_failure "Datalog Lean 명령 비정상 종료"
+fi
+phase_end
 
-echo "== 8. REVIEW 태그에는 이슈 번호가 있어야 함"
-if grep -rnP --include='*.lean' -e '-- REVIEW(?!: #\d+)' lean pilot; then echo "FAIL: 번호 없는 REVIEW 태그"; fail=1; fi
+phase_start "8. REVIEW 태그 이슈 번호 검사"
+if grep -rnP --include='*.lean' -e '-- REVIEW(?!: #\d+)' lean pilot; then
+  record_failure "번호 없는 REVIEW 태그"
+else
+  rc=$?
+  [ "$rc" -eq 1 ] || record_failure "REVIEW 태그 검사 명령 오류 (exit $rc)"
+fi
+phase_end
 
-echo "== 9. Lean 경고 기록 (실패로 치지 않음, #26)"
+phase_start "9. Lean 경고 기록 (실패로 치지 않음, #26)"
 # 커널·생성 프로젝트 빌드의 warning 줄을 모아 남긴다. 개발 서버는 이 파일로 경고를 이슈에 올릴 수 있다.
-grep -hE '^warning:' lean/.lake/check.log "$out/lake.txt" 2>/dev/null | sort -u > lean/.lake/warnings.txt || true
+if grep -hE '^warning:' lean/.lake/check.log "$out/lake.txt" 2>/dev/null | sort -u > lean/.lake/warnings.txt; then
+  :
+else
+  rc=$?
+  [ "$rc" -eq 1 ] || record_failure "Lean 경고 로그 수집 명령 오류 (exit $rc)"
+fi
 echo "lean warnings: $(wc -l < lean/.lake/warnings.txt) (lean/.lake/warnings.txt)"
 sed -n 1,20p lean/.lake/warnings.txt
+phase_end
 
-if [ "$fail" -ne 0 ]; then echo "CHECK FAILED"; exit 1; fi
+echo "== 단계별 실행 시간"
+for i in "${!phase_names[@]}"; do
+  printf '%-58s %ss\n' "${phase_names[$i]}" "${phase_durations[$i]}"
+done
+echo "총 실행 시간: $((SECONDS - script_started))s"
+if [ "$fail" -ne 0 ]; then
+  echo "검사 실패 ${#failures[@]}건:"
+  printf ' - %s\n' "${failures[@]}"
+  echo "CHECK FAILED"
+  exit 1
+fi
 grep "axiom audit ok" lean/.lake/check.log | tail -1
 echo "CHECK OK"

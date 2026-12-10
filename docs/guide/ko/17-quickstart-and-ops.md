@@ -3,9 +3,9 @@ id: quickstart-and-ops
 order: 17
 lang: ko
 title: 직접 실행해 보기
-summary: Python과 Lean 4 환경을 준비하고, 전체 검사(check.sh), 견본 실행, 세분도·충실도·왕복 측정, 두 구현 교차 검증, 검토 카드 생성, 그리고 이 해설서를 갱신·PDF 빌드하는 명령을 정리합니다.
+summary: Python과 Lean 4 환경, 단계별 시간·실패를 보고하는 전체 검사(check.sh), 견본 실행, 세분도·충실도·왕복 측정, 두 구현 교차 검증, 검토 카드와 해설서 빌드를 안내합니다.
 updated: 2026-12-10
-basis_commit: a43b421102dd
+basis_commit: 2d5c41d4b3e9
 sources:
   - README.md
   - scripts/check.sh
@@ -43,9 +43,12 @@ keywords:
 
 ```bash
 bash scripts/check.sh
+
+# Python 시험을 직렬로 실행해 진단 (기본 2개 병렬, 1~4개 설정 가능)
+CHECK_JOBS=1 bash scripts/check.sh
 ```
 
-마지막 줄에 `CHECK OK`가 나오면 모든 파이썬 시험, Lean 커널 빌드와 공리 감사, 세 견본 끝에서 끝까지 실행, 시범판 빌드, Farkas·Datalog 커널 대조가 모두 통과한 것입니다.
+각 Python 시험의 종료 상태와 실행 시간, 검사 단계별 시간이 출력되고, 실패는 마지막에 이름과 함께 모아 보고합니다. 마지막 줄이 `CHECK OK`이면 스크립트에 명시된 Python 시험, Lean 빌드와 공리 감사, 견본별 검사, 시범판 빌드, Farkas·Datalog 대조가 통과한 것입니다. 이는 가능한 모든 결함이 없음을 보증하는 뜻은 아닙니다.
 
 ## 3. 견본으로 끝에서 끝까지 실행하기
 

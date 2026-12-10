@@ -3,9 +3,9 @@ id: quickstart-and-ops
 order: 17
 lang: en
 title: Running It Yourself
-summary: Prerequisites (Python 3.12+, Lean 4 v4.35.0), running check.sh, sample builds, granularity/fidelity/roundtrip, dual-linker cross-checks, review cards, and maintaining/building this guide.
+summary: Prerequisites (Python 3.12+, Lean 4 v4.35.0), check.sh with per-test failures and timings, sample builds, granularity/fidelity/roundtrip, dual-linker cross-checks, review cards, and guide maintenance.
 updated: 2026-12-10
-basis_commit: a43b421102dd
+basis_commit: 2d5c41d4b3e9
 sources:
   - README.md
   - scripts/check.sh
@@ -37,6 +37,9 @@ keywords:
 # Full check suite (tests, Lean builds, axiom audit, 3 sample corpora)
 bash scripts/check.sh
 
+# Run Python suites serially for diagnosis (default: 2 in parallel; range: 1–4)
+CHECK_JOBS=1 bash scripts/check.sh
+
 # End-to-end sample run + Lean kernel verification
 python3 ksem/klawc.py all --raw tests/samples/sample --out /tmp/kx
 cd /tmp/kx/lean && lake build
@@ -45,6 +48,8 @@ cd /tmp/kx/lean && lake build
 cd lean && lake build
 cd pilot && lake build
 ```
+
+Each Python suite reports its exit status and duration; check phases are timed, and failures are summarized before the script exits nonzero. A final `CHECK OK` means the checks explicitly listed in the script passed, not that every possible defect has been ruled out.
 
 ## 3. Measurements, Cross-Verification, and Review Cards
 
