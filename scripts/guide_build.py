@@ -257,7 +257,11 @@ def build(lang, fonts, out_dir, md_only):
         if r.returncode != 0:
             return r.returncode
     man_path = os.path.join(out_dir, "manifest.json")
-    man = json.load(open(man_path, encoding="utf-8")) if os.path.exists(man_path) else {}
+    if os.path.exists(man_path):
+        with open(man_path, encoding="utf-8") as f:
+            man = json.load(f)
+    else:
+        man = {}
     man[lang] = {"pdf": f"klaw-guide-{lang}.pdf", "source_sha256": gc.source_hash(lang),
                  "chapters": len(chs), "built": built, "head": basis}
     with open(man_path, "w", encoding="utf-8", newline="\n") as f:
