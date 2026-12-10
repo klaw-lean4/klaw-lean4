@@ -227,6 +227,15 @@ python3 scripts/auto_build.py
 # 감시하지 않고 전체 검사를 한 번만 실행
 python3 scripts/auto_build.py --once
 
+# 전체 빌드 결과를 README에 반영하지 않고 한 번만 실행
+python3 scripts/auto_build.py --once --no-report
+
+# 변경 파일에 따라 Lean, 해설서, 증분 견본 또는 전체 빌드를 선택
+python3 scripts/auto_build.py --mode auto
+
+# 부분 빌드와 전체 빌드 실패 로그를 지정 이슈에 댓글로 등록
+python3 scripts/auto_build.py --mode auto --issue 124
+
 # Python 시험 직렬 실행 (실패 원인 진단)
 CHECK_JOBS=1 bash scripts/check.sh
 
@@ -262,8 +271,10 @@ python3 ksem/merge_report.py --fe /tmp/fe --sem /tmp/kx --out /tmp/kx/REPORT.md
 
 | 항목 | 검증 내용 |
 |---|---|
-| 실행 시간 | 전체 147초 |
+| 실행 시간 | 전체 139초 |
 | 자동 빌드 감시 | 파일 스냅샷 폴링, 디바운스, 일회 실행, 빌드 중 변경 재실행 시험 통과 |
+| 빌드 범위 최적화 | `--mode auto`는 Lean 변경을 커널 빌드로, 해설서 변경을 해설서 검사로, 파서 변경을 증분 견본 빌드로 분기하며 그 외 변경은 전체 검사로 실행 |
+| 실패 로그 등록 | 빌드 실패 로그를 `--issue <번호>` 또는 `KLAW_AUTO_ISSUE` 이슈에 댓글로 등록하며, 지정이 없으면 열려 있는 추적 이슈가 없을 때 새 이슈를 생성 |
 | 회귀·분석·컴파일러 | Python 회귀 7개 묶음과 공리 감사 반례, 분석 기법, 컴파일러 17개 시험 통과 |
 | 인용 구조 | 없는 조·항·호·목·별표, 삭제 항목, 항 없는 조의 호, 준용 순환과 지배자 위임 사슬을 구조 검사로 확인 |
 | 규범 충돌 | 양상 반대 규범과 `clash_all`/증인 상황 충돌을 Lean 커널로 확인하고, 읽기별 해석은 한 읽기만 고르지 않고 매개변수로 남김 |
