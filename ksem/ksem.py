@@ -28,9 +28,10 @@ IMG_TAG = re.compile(r"<img\b[^>]*>(?:\s*</img>)?|</img\s*>", re.I)
 # 그 밖의 태그는 알려진 HTML 태그 이름만 지운다. "<x>" 같은 기호·변수 표기를 조용히 지우지 않기 위해서다 (#30 리뷰)
 HTML_TAG = re.compile(r"</?(?:br|p|div|span|table|thead|tbody|tr|td|th|sup|sub|font|b|i|u|a|strong|em|center|hr|col|colgroup|caption"
                       r"|li|ul|ol|h[1-6]|blockquote|pre|nobr|small|s|strike|ins|del"
-                      r"|[ovw]:[A-Za-z]+)\b(?:\s[^<>]*)?/?>", re.I)  # Office 네임스페이스 o:·v:·w: 전체. 말뭉치에서 본 것은 o:p, v:stroke, w:wrap (#57).
+                      r"|(?:[ovw]|st1):[A-Za-z]+)\b(?:\s[^<>]*)?/?>", re.I)  # Office 네임스페이스 o:·v:·w: 전체. 말뭉치에서 본 것은 o:p, v:stroke, w:wrap 등과 스마트태그 st1:time·st1:address (#57, #58 서버 집계).
 # 일반형 [A-Za-z]+:[A-Za-z]+ 로 넓히지 않는 것은 본문의 기호 표기 <x:y> 를 지우지 않기 위해서다. 새 네임스페이스는 말뭉치에서 확인한 뒤 더한다
-FORMULA_PAREN = re.compile(r"\[수식\]\s+\(")
+# 다음 항목 번호 "(1) …", "(가) …" 는 붙이지 않는다: 말뭉치에서 붙인 1,007곳 중 779곳이 항목 번호였다 (#58 서버 집계)
+FORMULA_PAREN = re.compile(r"\[수식\]\s+\((?![0-9]{1,2}\)|[가-하]\))")
 # style·script 는 태그만 지우면 안의 CSS·JS 가 본문에 남으므로 내용째 지운다 (#30 리뷰)
 STYLE_TAG = re.compile(r"<(style|script)\b[^>]*>.*?</\1\s*>", re.I | re.S)
 FORMULA_ONLY = re.compile(r"\s*(?:\[수식\]\s*)+[.。,、]?\s*")
