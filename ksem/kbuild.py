@@ -18,7 +18,7 @@ up(대상) 의 정의:
 결과는 klawc.py all 과 같은 파일이고, 실행 기록은 OUT/build_status.json 에 남는다.
 같은 OUT 을 두 실행이 동시에 쓰지 않도록 OUT/.kbuild.lock 을 잡는다(다른 OUT 은 동시에 돌아도 된다).
 """
-import argparse, shutil, fcntl, json, os, pickle, re, subprocess, sys, tempfile, time
+import argparse, glob, hashlib, shutil, fcntl, json, os, pickle, re, subprocess, sys, tempfile, time
 from collections import defaultdict
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -118,12 +118,24 @@ def load_base(base):
         raise SystemExit(f"{sp} 이 없습니다. 먼저 full 로 전체 빌드를 돌리세요")
     st = json.load(open(sp, encoding="utf-8"))
     sha_to_id = {h: i for i, h in st["sha256"].items()}
+    sig = st.get("args_sig") or []
     fsha = st.get("files_sha256")
-    if not fsha:  # 해석 실패·중복이 있던 빌드는 파일 해시를 남기지 않는다: 직접 센다
-        raise SystemExit(f"{sp} 에 files_sha256 이 없습니다(그 빌드에 해석 실패나 법령ID 중복이 있었음). 그 빌드의 summary.json 을 먼저 보세요")
+    if not fsha:
+        # 해석 실패·법령ID 중복이 있던 빌드는 파일 해시를 남기지 않는다(서버 admrul 에 중복 495개).
+        # 그 빌드의 원문 디렉터리(args_sig[1] raw, [3] context)를 klawc 와 같은 순서로 다시 훑어 해시로 짝짓는다.
+        # klawc 는 같은 법령ID 가운데 먼저 읽은 파일을 쓰므로, 여기서도 먼저 나온 파일을 고른다.
+        dirs = [d for k in (1, 3) if len(sig) > k for d in (sig[k] or "").split(",") if d]
+        files = [f for d in dirs for f in sorted(glob.glob(os.path.join(d, "**", "*.xml"), recursive=True))]
+        if not files:
+            raise SystemExit(f"{sp} 에 files_sha256 이 없고 원문 디렉터리도 찾지 못했습니다 ({dirs})")
+        print(f"[kbuild] 기준 빌드에 files_sha256 이 없어(해석 실패나 법령ID 중복) 원문 {len(files)}개의 해시를 다시 셉니다", flush=True)
+        fsha = {}
+        for f in files:
+            with open(f, "rb") as fh:
+                fsha[f] = hashlib.sha256(fh.read()).hexdigest()
     id_file = {}
     for f, h in fsha.items():
-        if h in sha_to_id:
+        if h in sha_to_id and sha_to_id[h] not in id_file:
             id_file[sha_to_id[h]] = f
     meta = {}
     pc = os.path.join(base, "_parse_cache.pkl")
@@ -144,7 +156,6 @@ def load_base(base):
             l = klawc.parse_law_xml(f, is_ctx=True)
             name, kind = l["name"], l["kind"]
         meta[i] = {"name": name, "kind": kind, "level": ksemcheck.level_of(kind, name), "file": f}
-    sig = st.get("args_sig") or []
     base_args = {"date": sig[4] if len(sig) > 4 else "", "detc": sig[6] if len(sig) > 6 else ""}
     return st["edges"], meta, base_args
 

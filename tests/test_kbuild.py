@@ -1,5 +1,5 @@
 """전체·부분 빌드 시험 (#78). 실행: python3 -I tests/test_kbuild.py"""
-import json, os, subprocess, sys, tempfile
+import json, os, shutil, subprocess, sys, tempfile
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, os.path.join(ROOT, "ksem"))
 import kbuild as K
@@ -66,4 +66,20 @@ with tempfile.TemporaryDirectory() as d:
         r = subprocess.run(py + ["slice", "--base", os.path.join(out, "law"), "--target", "000004", "--out", out2, "--no-lean"],
                            capture_output=True, text=True)
         assert r.returncode != 0 and "kbuild.lock" in r.stderr, r
+# 기준 빌드에 법령ID 중복이 있으면 files_sha256 이 없다: 원문 디렉터리를 다시 훑어 짝짓는다 (서버 admrul 중복 495개)
+with tempfile.TemporaryDirectory() as d:
+    src = os.path.join(d, "src"); os.makedirs(src)
+    for f in sorted(os.listdir(os.path.join(ROOT, "tests", "samples", "sample"))):
+        shutil.copy(os.path.join(ROOT, "tests", "samples", "sample", f), src)
+    with open(os.path.join(src, "law_A.xml"), encoding="utf-8") as fh:
+        dup = fh.read().replace("<조문내용>", "<조문내용> ", 1)
+    with open(os.path.join(src, "zz_dup_A.xml"), "w", encoding="utf-8") as fh:
+        fh.write(dup)  # 같은 법령ID, 다른 바이트: klawc 는 먼저 읽은 law_A.xml 을 쓴다
+    base = os.path.join(d, "base")
+    subprocess.run([sys.executable, os.path.join(ROOT, "ksem", "klawc.py"), "all", "--raw", src, "--out", base, "--no-lean"],
+                   check=True, capture_output=True)
+    assert json.load(open(os.path.join(base, "state.json"), encoding="utf-8"))["files_sha256"] is None
+    edges, meta, _ = K.load_base(base)
+    assert sorted(meta) == ["000001", "000002", "000003", "000004"], sorted(meta)
+    assert os.path.basename(meta["000001"]["file"]) == "law_A.xml", meta["000001"]
 print("ok")
