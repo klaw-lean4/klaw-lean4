@@ -50,7 +50,7 @@ An initial run on 4,506 statutes produced 702 candidates—all false positives o
 
 `kfine.py` checks ordinance and decree fines (both main text and annex tables) against ceilings in priority order: (1) explicitly cited Act fine cap, (2) Local Autonomy Act Art. 156(2) (500,000 KRW or 5× evaded amount), (3) Local Autonomy Act Art. 34(1) (10 million KRW). Compliant items are batched (400 per `W*` file) via `Fine.all_within`; excesses emit `Fine.over` (`P*`).
 
-For annex tables, the cited statute in the amount's row is preferred. A citation that names a paragraph uses that paragraph's cap; if no cap is found there but one exists in the article, the fallback is recorded as `para_fallback`. If a row has multiple cited articles, the amount line's citation is preferred; otherwise the nearest citation above it is used and marked `ambiguous` with `amb_reason: ["near-line"]`. When the selected row cites articles with different caps, the largest cap is used and `amb_reason: ["caps-differ"]` is recorded. The pairing still involves heuristics, so an excess remains Grade C.
+For annex tables, the cited article or provision in the amount's row is preferred. A citation that names a paragraph uses that paragraph's cap; if no cap is found there but one exists in the article, the fallback is recorded as `para_fallback`. If a row has multiple cited articles, the amount line's citation is preferred; otherwise the nearest citation above it is used and marked `ambiguous` with `amb_reason: ["near-line"]`. When the selected row cites articles with different caps, the largest cap is used and `amb_reason: ["caps-differ"]` is recorded. The pairing still involves heuristics, so an excess remains Grade C.
 
 ## 3. Deadline Contradictions (`deadlines`, `Checks/Z*.lean`)
 

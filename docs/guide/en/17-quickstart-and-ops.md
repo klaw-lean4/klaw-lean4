@@ -3,12 +3,14 @@ id: quickstart-and-ops
 order: 17
 lang: en
 title: Running It Yourself
-summary: Prerequisites, full and targeted builds, check.sh, measurements and cross-checks, review cards, and maintaining/building this guide.
+summary: Prerequisites (Python 3.12+, Lean 4 v4.35.0), full and targeted builds, check.sh phase timings and aggregated failures, sample builds, granularity/fidelity/roundtrip measurements, dual-linker cross-checks, review cards, and guide maintenance.
 updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+basis_commit: 949dafa07aee
 sources:
   - README.md
   - scripts/check.sh
+  - scripts/check_runner.sh
+  - tests/test_check_runner.sh
   - ksem/klawc.py
   - ksem/kbuild.py
   - compiler/build.py
@@ -38,6 +40,9 @@ keywords:
 # Full check suite (tests, Lean builds, axiom audit, 3 sample corpora)
 bash scripts/check.sh
 
+# Run Python suites serially for diagnosis (default: 2 in parallel; range: 1–4)
+CHECK_JOBS=1 bash scripts/check.sh
+
 # End-to-end sample run + Lean kernel verification
 python3 ksem/klawc.py all --raw tests/samples/sample --out /tmp/kx
 cd /tmp/kx/lean && lake build
@@ -46,6 +51,8 @@ cd /tmp/kx/lean && lake build
 cd lean && lake build
 cd pilot && lake build
 ```
+
+Each Python suite reports its exit status and duration; check phases are timed, and failures are summarized before the script exits nonzero. Use `CHECK_KEEP_TMP=1 bash scripts/check.sh` to retain temporary logs and artifacts after a failed run. A final `CHECK OK` means the checks explicitly listed in the script passed, not that every possible defect has been ruled out.
 
 ## 3. Measurements, Cross-Verification, and Review Cards
 

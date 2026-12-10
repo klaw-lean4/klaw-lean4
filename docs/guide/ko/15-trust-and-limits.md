@@ -3,17 +3,19 @@ id: trust-and-limits
 order: 15
 lang: ko
 title: 신뢰 경계와 한계
-summary: klaw에서 무엇을 믿고(신뢰 기반) 무엇을 의심해야 하는지, 왜 '확정 모순 0건'이 곧 '법에 모순이 없음'을 뜻하지 않는지, 읽기 절단과 세분도, 판례 영역, 현재 연결되지 않은 기능을 솔직하게 설명합니다.
+summary: klaw에서 무엇을 믿고(신뢰 기반) 무엇을 의심해야 하는지, 왜 '확정 모순 0건'이 곧 '법에 모순이 없음'을 뜻하지 않는지, 읽기 절단과 세분도, 판례 영역, 현재 연결되지 않은 기능, check.sh와 CI의 커널 재검사 범위를 설명합니다.
 updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+basis_commit: 949dafa07aee
 sources:
   - docs/RIGOR.md
   - docs/ROADMAP.md
   - scripts/check.sh
   - scripts/lake_gate.sh
+  - scripts/check_runner.sh
   - tests/test_audit_counterexamples.py
   - tests/test_benchmark.py
   - tests/test_check_gate.sh
+  - tests/test_check_runner.sh
 keywords:
   - 신뢰 기반
   - TCB
@@ -107,16 +109,16 @@ README와 `docs/RIGOR.md`의 결과에서 지금까지 확정 충돌(B 등급)�
 | 1 | Lean 소스와 생성기의 금지 토큰 검사 (`sorry`, `admit`, `native_decide`, `axiom`, `partial def` 등) |
 | 2 | `opaque`가 `Core/OpenTexture.lean` 밖에는 없는지 검사 |
 | 3 | `KLawC` 아래 모든 모듈이 루트에서 import되는지 검사 |
-| 4 | 파이썬 단위·회귀·감사 반례·분석·벤치마크·C 동치·세법·과태료·충실도 시험 12종 실행 |
-| 5 | `lake_gate.sh`로 종료 코드·빌드 완료·오류·`sorry`·공리 감사 확인, 커널을 `leanchecker --fresh`로 재검사 |
-| 6, 6b, 6c | 세 견본 생성 프로젝트의 빌드·샤드별 감사, 기본 견본의 `leanchecker --fresh` 재검사, 재현율·왕복·교차 검증·검토 카드 확인 |
+| 4 | 파이썬 시험 12종과 검사 실행기의 실패 누적 변이 시험 |
+| 5 | `lake_gate.sh`로 `lean/` 빌드의 종료 코드·완료·오류·`sorry`·공리 감사 확인 |
+| 6, 6b, 6c | 세 견본(`sample`, `sample_tax`, `sample_checks`)의 생성·빌드·샤드별 감사, 기본 견본의 복사된 커널·생성 코드 `leanchecker --fresh` 재검사, 재현율·왕복·교차 검증·검토 카드 확인 |
 | 6d | 커널·생성 프로젝트 사본에 결함을 넣어 빌드 게이트가 거부하는지 변이 시험 |
 | 7 | `pilot/` 시범판 빌드 |
 | 7b, 7c | 파이썬 Farkas 인증서와 Datalog 결과를 Lean 커널이 다시 확인 |
 | 8 | `-- REVIEW` 태그마다 `#이슈번호`가 있는지 검사 |
 | 9 | Lean 경고 수집 (`lean/.lake/warnings.txt`) |
 
-여기에 더해 CI(`.github/workflows/ci.yml`)는 `lake env leanchecker --fresh KLawC`로 커널 재검사를 수행하고, `tests/test_audit_counterexamples.py`는 과거 감사에서 발견된 건전성 약점(`[C1]`–`[C8]`)이 다시 돌아오지 않도록 고정합니다. `lake_gate.sh` 자체의 실패 감지는 `tests/test_check_gate.sh`가 변이 시험으로 확인합니다.
+여기에 더해 CI의 별도 `kernel-replay` 작업(`.github/workflows/ci.yml`)은 원본 전체에 `lake env leanchecker --fresh KLawC`를 수행합니다. `check.sh` 5단계의 원본 빌드·공리 감사와 6단계의 생성 프로젝트 replay는 서로 다른 범위입니다. 생성 프로젝트에는 `Core/`, `Theories/`와 생성 코드가 복사되며, 원본 전용 `Audit.lean`·`Examples/Yaksa.lean`은 CI의 별도 작업에서 재검사합니다. `tests/test_audit_counterexamples.py`는 과거 감사에서 발견된 건전성 약점(`[C1]`–`[C8]`)이 다시 돌아오지 않도록 고정합니다. `tests/test_check_gate.sh`와 `tests/test_check_runner.sh`는 빌드 게이트와 검사 실행기의 실패 감지를 변이 시험으로 확인합니다.
 
 ## 정리
 
