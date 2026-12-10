@@ -451,3 +451,21 @@ assert "unknown_tag" in _rt.ir_defects(dict(_ia, args=["XYZ:갑"])) and "unknown
 _iu = {"subj": "시장", "obj": "결과", "verb": "통지하", "mod": "OBL", "conds": [], "args": ["XYZ:지체 없이"]}
 assert _rt.roundtrip(_iu)[0] != "ok", _rt.roundtrip(_iu)
 print("ok6")
+
+# #65: 관계어 마커 바로 뒤 괄호 속 제N조 — 괄호 안 조는 관계어 마커의 대상 것이다.
+# '같은 법 시행규칙(제7조제3항은 생략한다)': 제7조는 own 이 아니라 마지막 명시 법 + 접미사(같은 법 = 「갑법」).
+_g65a = L("61", "갑법", [A(2000, "제2조"), A(7000, "제7조"), A(8000, "제8조")])
+_g65b = L("62", "갑법 시행규칙", [A(7000, "제7조")])
+_g65c = L("63", "갑령", [A(1000, "제1조 「갑법」 제8조 및 같은 법 시행규칙(제7조제3항은 생략한다)과 같은 법 제2조를 준용한다.")])
+_g65 = [(r["dst_name"], r["dst_art"]) for r in klawc.resolve([_g65a, _g65b, _g65c])[0] if r["src"] == "63"]
+# 괄호 경로가 last_explicit 을 갱신하면 둘째 '같은 법' 이 시행규칙으로 흐르므로 여기서 잡는다
+assert _g65 == [("갑법", 8000), ("갑법시행규칙", 7000), ("갑법", 2000)], _g65
+# '이 법(제8조는 제외한다)': 제8조는 이 법(자기 문서)의 조 — rel 갈래 '이 법 제8조'와 같이 defaulted/alts 가 아니다.
+_g65d = L("64", "을법", [A(8000, "제8조"), A(1000, "제1조 이 법(제8조는 제외한다)을 위반하여 처분한다.")])
+_g65r = [r for r in klawc.resolve([_g65d])[0] if r["src"] == "64" and r["dst_art"] == 8000]
+assert len(_g65r) == 1 and _g65r[0]["dst_name"] == "을법" and "alts" not in _g65r[0], _g65r
+# '이 영(제9조는 생략한다)' 도 같은 갈래: 제9조는 자기 문서(시행령)의 조.
+_g65e = L("65", "병법 시행령", [A(9000, "제9조"), A(1000, "제1조 이 영(제9조는 생략한다)을 준용한다.")])
+_g65er = [r for r in klawc.resolve([_g65e])[0] if r["src"] == "65" and r["dst_art"] == 9000]
+assert len(_g65er) == 1 and _g65er[0]["dst_name"] == "병법시행령" and "alts" not in _g65er[0], _g65er
+print("ok7")
