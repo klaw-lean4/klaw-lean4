@@ -355,17 +355,30 @@ def alt_laws(text, pos, named, own):
             out.append(nm)
     return out[:4]
 
-def bare_law_before(byname, text, pos, alias=None):
-    """「」 없이 쓴 법령명: '민사소송법 제122조'. 앞쪽 단어들의 가장 긴 접미사가 알려진 법령명이면 그 법."""
-    words = [w.strip("ㆍ·") for w in _KOR_WORD_RX.findall(text, max(0, pos - 60), pos)]
-    if words and words[-1] == "중":
-        words = words[:-1]
+# 행정규칙 이름의 끝말 (#53). 일반명사이기도 해서('…기준은 별지로 한다') 말뭉치에 있는 이름과 완전히 같을 때만,
+# 그리고 이름과 조문 사이에 공백만 있을 때만 받는다('철도차량기술기준(제11조제2항에 따른 …)'의 괄호 안 조는 자기 문서의 조).
+# 조사가 붙은 꼴('…기준의 제1조', '…지침에 따른 제1조')은 일부러 받지 않는다: 오탐을 막는 쪽이다 (#59 리뷰)
+_ADM_SUF_RX = re.compile(r"(?:지침|기준|고시|요령|지시|세칙|훈령|예규)$")
+
+def bare_law_before(byname, text, pos, alias=None, dup=()):
+    """「」 없이 쓴 법령명: '민사소송법 제122조'. 앞쪽 단어들의 가장 긴 접미사가 알려진 법령명이면 그 법.
+    dup: 말뭉치에서 둘 이상의 문서가 쓰는 이름. 행정규칙 이름 분기는 이 이름을 고르지 않는다(어느 문서인지 모름, #59 리뷰)."""
+    # 가운뎃점만 있는 낱말은 빈 낱말이 되므로 뺀다. 남기면 '…지침 ㆍ 제12조'가 이웃으로 판정된다 (#89 리뷰)
+    spans = [(mm.start(), mm.end(), w) for mm in _KOR_WORD_RX.finditer(text, max(0, pos - 60), pos)
+             if (w := mm.group(0).strip("ㆍ·"))]
+    if spans and spans[-1][2] == "중":
+        spans = spans[:-1]
+    words = [w for _, _, w in spans]
+    adjacent = bool(spans) and not text[spans[-1][1]: pos].strip()  # 마지막 낱말 끝과 조문 사이가 공백뿐
     for k in range(min(8, len(words)), 0, -1):
         cand = "".join(words[-k:])
         if cand in byname and _LAW_SUF_RX.search(cand):
             return cand
         if alias and cand in alias:
             return alias[cand]
+        # 별칭 뒤에 둔다: 별칭과 겹치면 예전처럼 별칭이 이긴다 (#59 리뷰)
+        if adjacent and cand in byname and _ADM_SUF_RX.search(cand):
+            return None if cand in dup else cand
     return None
 HEADING = re.compile(r"^\s*제\d+조(?:의\d+)?(?:\([^)]*\))?")
 
@@ -410,7 +423,7 @@ def _init_resolve_worker(ctx):
     _RESOLVE_CTX = ctx
 
 def _resolve_one_law(l):
-    byname_id, live_labels = _RESOLVE_CTX
+    byname_id, live_labels, dup_names = _RESOLVE_CTX
     refs, deleg, junyong = [], [], []
     own = norm(l["name"])
     lid = l["id"]
@@ -459,7 +472,7 @@ def _resolve_one_law(l):
             if ADDENDA_BEFORE.search(text[max(0, m_start - 50): m_start]) or _AMEND_TAIL_RX.search(text[max(0, m_start - 20): m_start]):
                 spans.append((m_start, m_end, None, 0, 0)); prev_end = None
                 continue
-            bare = None if (lawname or rel) else bare_law_before(byname_id, text, m_start, alias)
+            bare = None if (lawname or rel) else bare_law_before(byname_id, text, m_start, alias, dup_names)
             if not (lawname or rel):
                 # '「X」(제10조, 제12조를 제외한다)': 「X」 바로 뒤 괄호의 첫 조문은 X 의 조다. X 가 말뭉치 이름일 때만 (#61).
                 # 서식 이름처럼 말뭉치에 없는 X('「…회의록(붙임16)」(제12조제7항에 따라 …')는 예전처럼 둔다
@@ -613,9 +626,11 @@ def _resolve_one_law(l):
 
 def resolve(laws, jobs=None):
     byname_id = {norm(l["name"]): l["id"] for l in laws}
+    seen = Counter(norm(l["name"]) for l in laws)
+    dup_names = frozenset(n for n, k in seen.items() if k > 1)  # 이름이 같은 문서가 둘 이상 (#59 리뷰)
     live_labels = {l["id"]: {artlabel(a["code"]): a["code"] for a in l["articles"] if not a["deleted"]} for l in laws}
     active = [l for l in laws if not l.get("context")]
-    ctx = (byname_id, live_labels)
+    ctx = (byname_id, live_labels, dup_names)
     refs, deleg, junyong = [], [], []
     if len(active) >= 64 and (jobs is None or jobs > 1):
         n_workers = min(jobs or (os.cpu_count() or 4), len(active))
