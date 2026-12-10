@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import datetime
+import ntpath
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 import time
-import datetime
 import json
+from collections.abc import Mapping
 from collections.abc import Iterable, Sequence
 
 
@@ -165,6 +168,12 @@ def update_readme_build_report(
     heading = "### 최근 전체 빌드 결과"
     divider = "\n---\n"
     text = readme_path.read_text(encoding="utf-8")
+    current_date = datetime.datetime.now().astimezone().date().isoformat()
+    text, date_substitutions = re.subn(
+        r"(<!-- AUTO_BUILD_DATE -->).*?(<!-- /AUTO_BUILD_DATE -->)",
+        rf"\g<1>{current_date}\g<2>",
+        text,
+    )
     start = text.find(heading)
     if start < 0:
         return False
@@ -190,6 +199,8 @@ def update_readme_build_report(
 
     block = (
         f"{heading}\n\n"
+        f"전체 코드 검증 실행일: **{current_date}**. "
+        "코퍼스 통계 기준일은 상단 스냅샷 날짜를 따르며 전체 빌드에서 재산출되지 않습니다.\n\n"
         f"전체 검증은 `bash scripts/check.sh`로 실행해 "
         f"`{status}`를 확인했습니다.\n\n"
         "| 항목 | 검증 결과 |\n"
@@ -210,6 +221,289 @@ def update_readme_build_report(
     block += "\n"
     text = text[:start] + block + text[end:]
     readme_path.write_text(text, encoding="utf-8")
+    return date_substitutions > 0 or start >= 0
+
+
+def _read_json(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    with path.open(encoding="utf-8") as file:
+        value = json.load(file)
+    return value if isinstance(value, dict) else {}
+
+
+def _count_jsonl(path: Path) -> int:
+    if not path.is_file():
+        return 0
+    with path.open(encoding="utf-8") as file:
+        return sum(1 for line in file if line.strip())
+
+
+def _audit_count(directory: Path) -> int:
+    for path in (
+        directory / "lake.log",
+        directory / "lean" / "lake.log",
+        directory / "lean" / ".lake" / "check.log",
+    ):
+        if path.is_file():
+            matches = re.findall(
+                r"axiom audit ok:\s*(\d+)\s*declarations",
+                path.read_text(encoding="utf-8", errors="replace"),
+            )
+            if matches:
+                return int(matches[-1])
+    return 0
+
+
+def _corpus_metrics(out: Path, name: str) -> dict[str, int | float]:
+    directory = out / name
+    if name == "law" and (out / "law_admrul").is_dir():
+        directory = out / "law_admrul"
+    elif not directory.is_dir() and name == "law":
+        directory = out / "law_admrul"
+    summary = _read_json(directory / "summary.json")
+    coverage = _read_json(directory / "coverage.json")
+    if not summary:
+        shards = sorted(path for path in directory.glob("p*") if path.is_dir())
+        shard_metrics = [_corpus_metrics(out / name, shard.name) for shard in shards]
+        if not shard_metrics:
+            return {}
+        additive = (
+            "refs",
+            "refs_ok",
+            "structural_faults",
+            "delegation_candidates",
+            "units",
+            "parsed",
+            "conflicts",
+            "resolved",
+            "quantity_conflicts",
+            "definition_conflicts",
+            "typing_candidates",
+            "audit_declarations",
+        )
+        combined = {key: sum(int(row[key]) for row in shard_metrics) for key in additive}
+        combined["laws"] = int(shard_metrics[0]["laws"])
+        combined["roundtrip_checked"] = int(shard_metrics[0]["roundtrip_checked"])
+        combined["roundtrip_ok"] = int(shard_metrics[0]["roundtrip_ok"])
+        return combined
+    faults = summary.get("faults", {})
+    if not isinstance(faults, Mapping):
+        faults = {}
+    return {
+        "laws": int(summary.get("laws", 0)),
+        "refs": int(summary.get("refs", 0)),
+        "refs_ok": int(summary.get("refs_ok", 0)),
+        "roundtrip_checked": int(summary.get("roundtrip_checked", 0)),
+        "roundtrip_ok": int(summary.get("roundtrip_ok", 0)),
+        "structural_faults": sum(
+            int(count) for key, count in faults.items() if str(key).startswith("A/")
+        ),
+        "delegation_candidates": int(faults.get("M/delegationUnreceived", 0)),
+        "units": int(coverage.get("units", 0)),
+        "parsed": int(coverage.get("parsed", 0)),
+        "conflicts": _count_jsonl(directory / "conflicts.jsonl"),
+        "resolved": _count_jsonl(directory / "resolved.jsonl"),
+        "quantity_conflicts": _count_jsonl(directory / "quantity_conflicts.jsonl"),
+        "definition_conflicts": _count_jsonl(directory / "definition_conflicts.jsonl"),
+        "typing_candidates": _count_jsonl(directory / "typing.jsonl"),
+        "audit_declarations": _audit_count(directory),
+    }
+
+
+def _format_corpus_row(label: str, metrics: Mapping[str, int | float]) -> str:
+    laws = int(metrics["laws"])
+    refs = int(metrics["refs"])
+    refs_ok = int(metrics["refs_ok"])
+    checked = int(metrics["roundtrip_checked"])
+    roundtrip_ok = int(metrics["roundtrip_ok"])
+    units = int(metrics["units"])
+    parsed = int(metrics["parsed"])
+    ref_pct = 100 * refs_ok / refs if refs else 0
+    roundtrip_pct = 100 * roundtrip_ok / checked if checked else 0
+    ir_pct = 100 * parsed / units if units else 0
+    return (
+        f"| {label} | {laws:,} | {refs_ok:,}/{refs:,} ({ref_pct:.2f}%) | "
+        f"{roundtrip_ok:,}/{checked:,} ({roundtrip_pct:.3f}%) | "
+        f"{parsed:,}/{units:,} ({ir_pct:.2f}%) | "
+        f"{int(metrics['structural_faults']):,} | {int(metrics['conflicts']):,} | "
+        f"{int(metrics['resolved']):,} | {int(metrics['quantity_conflicts']):,} | "
+        f"{int(metrics['definition_conflicts']):,} | "
+        f"{int(metrics['delegation_candidates']):,} | "
+        f"{int(metrics['typing_candidates']):,} | "
+        f"{int(metrics.get('audit_declarations', 0)):,} |"
+    )
+
+
+def update_readme_corpus_report(
+    readme_path: Path,
+    snapshot: Path,
+    out: Path,
+    completed_date: str | None = None,
+    build_log: Path | None = None,
+) -> bool:
+    """전체 코퍼스 산출물을 집계해 README 자동 통계 영역을 갱신한다."""
+    law = _corpus_metrics(out, "law")
+    ordinance = _corpus_metrics(out, "ordin")
+    if not law.get("laws") or not ordinance.get("laws"):
+        return False
+    log_text = (
+        build_log.read_text(encoding="utf-8", errors="replace")
+        if build_log and build_log.is_file()
+        else ""
+    )
+    audit_counts = [
+        int(value)
+        for value in re.findall(
+            r"axiom audit ok:\s*(\d+)\s*declarations",
+            log_text,
+        )
+    ]
+    if not law.get("audit_declarations") and audit_counts:
+        law["audit_declarations"] = audit_counts[0]
+    if not ordinance.get("audit_declarations") and len(audit_counts) > 1:
+        ordinance["audit_declarations"] = sum(audit_counts[1:])
+
+    snapshot_date = re.search(r"\d{4}-?\d{2}-?\d{2}", snapshot.name)
+    snap_label = snapshot_date.group(0) if snapshot_date else snapshot.name
+    if len(snap_label) == 8 and snap_label.isdigit():
+        snap_label = f"{snap_label[:4]}-{snap_label[4:6]}-{snap_label[6:]}"
+    build_date = completed_date or datetime.datetime.now().astimezone().date().isoformat()
+    heading = "### 최신 전체 코퍼스 빌드"
+    generated = (
+        "<!-- AUTO_CORPUS_REPORT_START -->\n"
+        f"{heading}\n\n"
+        f"입력 스냅샷: **{snap_label}** · 코퍼스 재분석 완료: **{build_date}**\n\n"
+        "| 코퍼스 | 법령 | 유효 인용 / 전체 | 원문 왕복 | IR 파싱 | 구조 신호(A) | 충돌 후보 | 해소 쌍 | 수치 충돌 | 정의 충돌 | 위임 미이행 후보(M) | 법률유보 후보 | Lean 감사 선언(실행 합계) |\n"
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n"
+        f"{_format_corpus_row('법령·행정규칙', law)}\n"
+        f"{_format_corpus_row('자치법규', ordinance)}\n\n"
+        "위임 미이행과 법률유보 수치는 기계적 후보이며, 법령상 결함으로 단정하지 않습니다. "
+        "Lean 감사 선언은 각 빌드 실행의 검사 수를 합산하며, 자치법규는 16개 분할 빌드의 합계라 "
+        "프로젝트 간 고유 선언 수와 같지 않습니다. "
+        "전체 코드 검증(`scripts/check.sh`)은 코퍼스 재분석을 수행하지 않으므로 별도로 기록합니다.\n"
+        "<!-- AUTO_CORPUS_REPORT_END -->\n"
+    )
+    text = readme_path.read_text(encoding="utf-8")
+    pattern = re.compile(
+        r"<!-- AUTO_CORPUS_REPORT_START -->.*?<!-- AUTO_CORPUS_REPORT_END -->",
+        re.DOTALL,
+    )
+    if pattern.search(text):
+        text = pattern.sub(lambda _: generated, text, count=1)
+    else:
+        insertion_point = text.find("\n| 검증 대상 코퍼스 |")
+        if insertion_point < 0:
+            return False
+        text = (
+            text[:insertion_point]
+            + "\n\n"
+            + generated
+            + text[insertion_point:]
+        )
+
+    integrated_row = (
+        f"| **법령·행정규칙 통합 (`law` + `admrul`)** | **{int(law['laws']):,}건** | "
+        f"원문 왕복 **{int(law['roundtrip_ok']):,} / {int(law['roundtrip_checked']):,}** "
+        f"({100 * int(law['roundtrip_ok']) / max(1, int(law['roundtrip_checked'])):.3f}%)<br>"
+        f"유효 인용 **{int(law['refs_ok']):,} / {int(law['refs']):,}** "
+        f"({100 * int(law['refs_ok']) / max(1, int(law['refs'])):.2f}%)<br>"
+        f"문장·항목 IR **{int(law['parsed']):,} / {int(law['units']):,}** "
+        f"({100 * int(law['parsed']) / max(1, int(law['units'])):.2f}%) | "
+        f"구조 결함 신호(A) **{int(law['structural_faults']):,}**<br>"
+        f"규범 충돌 후보 **{int(law['conflicts']):,}** · "
+        f"해소 **{int(law['resolved']):,}**<br>"
+        f"수치 충돌 **{int(law['quantity_conflicts']):,}** · "
+        f"정의 충돌 **{int(law['definition_conflicts']):,}**<br>"
+        f"위임 미이행 후보(M) **{int(law['delegation_candidates']):,}** · "
+        f"법률유보 후보 **{int(law['typing_candidates']):,}** | "
+        f"Lean 감사 **{int(law.get('audit_declarations', 0)):,}개 선언** 통과 |"
+    )
+    text = re.sub(
+        r"(?m)^\| \*\*법령·행정규칙 통합 .*?$",
+        lambda _: integrated_row,
+        text,
+        count=1,
+    )
+    text = re.sub(r"(?m)^\| \*\*법률 등\*\*.*\n", "", text, count=1)
+    text = re.sub(r"(?m)^\| \*\*자치법규 \(1차분\)\*\*.*\n", "", text, count=1)
+
+    resolved_dir = out / "law_admrul"
+    if not resolved_dir.is_dir():
+        resolved_dir = out / "law"
+    resolution_labels = (
+        ("Restrict.coexist", "Restrict.coexist"),
+        ("묵시적 특별규정", "묵시적 특별규정"),
+        ("같은 조 특칙", "같은 조 안의"),
+        ("적합 조건", "'이 법에 적합'"),
+        ("단서", "단서(다만)"),
+        ("위임 범위 요건", "위임 범위 요건"),
+        ("배타 조건", "조건이 서로 배타"),
+    )
+    resolution_counts: dict[str, int] = {}
+    resolved_file = resolved_dir / "resolved.jsonl"
+    if resolved_file.is_file():
+        for line in resolved_file.open(encoding="utf-8"):
+            if not line.strip():
+                continue
+            why = str(json.loads(line).get("why", ""))
+            label = next(
+                (name for name, marker in resolution_labels if marker in why),
+                "기타",
+            )
+            resolution_counts[label] = resolution_counts.get(label, 0) + 1
+    details_match = re.search(
+        r"<details>\n<summary><b>(?:통합 코퍼스\(|"
+        r"전체 코퍼스의 논리·배타 조건 해소 세부 내역)",
+        text,
+    )
+    if details_match:
+        details_start = details_match.start()
+        details_end = text.find("</details>", details_start)
+        if details_end >= 0:
+            details_end += len("</details>")
+            details = (
+                "<details>\n"
+                f"<summary><b>전체 코퍼스의 논리·배타 조건 해소 세부 내역 "
+                f"({sum(resolution_counts.values()):,}건)</b></summary>\n\n"
+                + "".join(
+                    f"- `{label}`: **{count:,}건**\n"
+                    for label, count in resolution_counts.items()
+                )
+                + "\n</details>"
+            )
+            text = text[:details_start] + details + text[details_end:]
+
+    text = re.sub(
+        r"Axioms_Audited-[^)]*",
+        "Axioms_Audited-"
+        f"{int(law.get('audit_declarations', 0)):,}-blueviolet.svg".replace(",", "%2C"),
+        text,
+        count=1,
+    )
+    text = re.sub(
+        r"Across \*\*[\d,]+\*\* integrated statutes &amp; administrative rules, "
+        r"it verified \*\*[\d,]+\*\* valid cross-references and audited "
+        r"\*\*[\d,]+\*\* Lean 4 declarations",
+        "Across **{laws:,}** integrated statutes &amp; administrative rules, "
+        "it verified **{refs:,}** valid cross-references and audited "
+        "**{audit:,}** Lean 4 declarations".format(
+            laws=int(law["laws"]),
+            refs=int(law["refs_ok"]),
+            audit=int(law.get("audit_declarations", 0)),
+        ),
+        text,
+        count=1,
+    )
+
+    heading_anchor = re.sub(r"[^\w가-힣 -]", "", heading).strip().lower().replace(" ", "-")
+    text = re.sub(
+        r"(\[한눈에 보는 결과\]\(#)[^)]+(\))",
+        rf"\g<1>{heading_anchor}\2",
+        text,
+        count=1,
+    )
+    readme_path.write_text(text, encoding="utf-8")
     return True
 
 
@@ -219,7 +513,7 @@ def format_failure_issue(log_path: Path, command: Sequence[str], elapsed: float)
     lines = text.splitlines()
     if len(lines) > 220:
         lines = ["... 앞부분 생략 ..."] + lines[-220:]
-    excerpt = "\n".join(lines)
+    excerpt = redact_local_paths("\n".join(lines))
     if len(excerpt) > 60000:
         excerpt = excerpt[-60000:]
         excerpt = "... 앞부분 생략 ...\n" + excerpt
@@ -234,13 +528,50 @@ def format_failure_issue(log_path: Path, command: Sequence[str], elapsed: float)
     return (
         "## 자동 빌드 실패\n\n"
         f"- 브랜치: `{branch or 'unknown'}`\n"
-        f"- 명령: `{' '.join(command)}`\n"
+        f"- 명령: `{redact_local_paths(' '.join(command))}`\n"
         f"- 시간: {elapsed:.1f}초\n"
         f"- UTC: `{timestamp}`\n\n"
         "### 실패 로그\n\n"
         "```text\n"
         f"{excerpt}\n"
         "```\n"
+    )
+
+
+def redact_local_paths(text: str) -> str:
+    """이슈에 올리는 로그와 명령에서 로컬 절대 경로를 가린다."""
+    known_roots = sorted(
+        {str(ROOT), str(Path.home()), tempfile.gettempdir(), "/Users", "/Volumes"},
+        key=len,
+        reverse=True,
+    )
+    for root in known_roots:
+        if root and root != "/":
+            text = re.sub(
+                re.escape(root) + r"(?=$|[/\\\s:])",
+                "<local-path>",
+                text,
+            )
+
+    def posix_path(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        suffix = len(raw) - len(raw.rstrip(".,;)]}"))
+        path = raw[:-suffix] if suffix else raw
+        trailing = raw[-suffix:] if suffix else ""
+        return f"<local-path>/{Path(path).name}{trailing}"
+
+    def windows_path(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        suffix = len(raw) - len(raw.rstrip(".,;)]}"))
+        path = raw[:-suffix] if suffix else raw
+        trailing = raw[-suffix:] if suffix else ""
+        return f"<local-path>/{ntpath.basename(path)}{trailing}"
+
+    text = re.sub(r"(?<![\w.:/])/(?:[^\s/:]+/)*[^\s/:]+", posix_path, text)
+    return re.sub(
+        r"(?<![\w])(?:[A-Za-z]:\\(?:[^\\\s]+\\)*[^\\\s]+)",
+        windows_path,
+        text,
     )
 
 
@@ -376,15 +707,95 @@ def mode_command(mode: str, files: set[str]) -> list[str]:
             for name in files
         )
         if parser_touched:
-            return [
-                "bash",
-                "-c",
-                "set -e; "
-                "python3 ksem/klawc.py all --raw tests/samples/sample "
-                "--out /tmp/klaw-auto-incremental --incremental; "
-                "cd /tmp/klaw-auto-incremental/lean; lake build",
-            ]
+            return ["__KLAW_CORPUS__"]
     return ["bash", "scripts/check.sh"]
+
+
+def resolve_snapshot(configured: str | None) -> Path:
+    if configured:
+        candidate = Path(configured).expanduser().resolve()
+    elif os.environ.get("KLAW_SNAPSHOT"):
+        candidate = Path(os.environ["KLAW_SNAPSHOT"]).expanduser().resolve()
+    else:
+        candidates = (
+            ROOT / "raw" / "2026-12-09",
+            ROOT.parent / "snap" / "2026-12-09",
+        )
+        candidate = next((path for path in candidates if path.is_dir()), candidates[0])
+    required = ("law", "admrul", "ordin")
+    missing = [name for name in required if not (candidate / name).is_dir()]
+    if missing:
+        raise FileNotFoundError(
+            f"전체 코퍼스 스냅샷 {candidate}에 디렉터리가 없습니다: {', '.join(missing)}. "
+            "--snapshot 또는 KLAW_SNAPSHOT으로 전체 스냅샷 경로를 지정하세요."
+        )
+    return candidate
+
+
+def corpus_command(
+    snapshot: Path,
+    output: Path,
+    jobs: int,
+    python: str,
+) -> list[str]:
+    command = [
+        python,
+        "ksem/kbuild.py",
+        "full",
+        "--snap",
+        str(snapshot),
+        "--out",
+        str(output),
+        "--jobs",
+        str(jobs),
+        "--lake",
+    ]
+    detc = snapshot / "detc"
+    if detc.is_dir():
+        command.append("--detc")
+    return command
+
+
+def corpus_python(configured: str | None) -> str:
+    python = configured or os.environ.get("KLAW_PYTHON")
+    if not python:
+        venv_python = ROOT / ".venv" / "bin" / "python"
+        python = str(venv_python) if venv_python.is_file() else sys.executable
+    result = subprocess.run(
+        [python, "-c", "import kiwipiepy"],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"전체 코퍼스 분석에는 requirements.txt의 의존성이 필요합니다. "
+            f"`{python}`에서 kiwipiepy를 불러오지 못했습니다. "
+            "--python 또는 KLAW_PYTHON으로 올바른 환경을 지정하세요."
+        )
+    return python
+
+
+def corpus_output(args, snapshot: Path) -> Path:
+    if args.corpus_out:
+        return Path(args.corpus_out).expanduser().resolve()
+    if os.environ.get("KLAW_CORPUS_OUT"):
+        return Path(os.environ["KLAW_CORPUS_OUT"]).expanduser().resolve()
+    return ROOT / "build" / f"corpus-{snapshot.name}"
+
+
+def selected_build(args, changed: set[str]) -> tuple[list[str], bool]:
+    selected_mode = args.mode
+    if selected_mode == "auto" and mode_command("auto", changed) == ["__KLAW_CORPUS__"]:
+        selected_mode = "corpus"
+    if selected_mode == "corpus":
+        snapshot_dir = resolve_snapshot(args.snapshot)
+        output = corpus_output(args, snapshot_dir)
+        jobs = args.jobs or (os.cpu_count() or 4)
+        python = corpus_python(args.python)
+        return corpus_command(snapshot_dir, output, jobs, python), True
+    return mode_command(selected_mode, changed), False
 
 
 def parser() -> argparse.ArgumentParser:
@@ -415,9 +826,27 @@ def parser() -> argparse.ArgumentParser:
     )
     arg_parser.add_argument(
         "--mode",
-        choices=("auto", "full", "lean", "guide", "incremental"),
+        choices=("auto", "full", "corpus", "lean", "guide", "incremental"),
         default="full",
-        help="빌드 범위: auto(변경 파일 판정), full, lean, guide, incremental",
+        help="빌드 범위: auto(변경 파일 판정), full(저장소 검사), corpus(전체 법령), lean, guide, incremental",
+    )
+    arg_parser.add_argument(
+        "--snapshot",
+        help="전체 코퍼스 입력 스냅샷 경로 (또는 KLAW_SNAPSHOT)",
+    )
+    arg_parser.add_argument(
+        "--corpus-out",
+        help="전체 코퍼스 빌드 출력 경로 (또는 KLAW_CORPUS_OUT)",
+    )
+    arg_parser.add_argument(
+        "--jobs",
+        type=int,
+        default=0,
+        help="코퍼스 빌드 병렬 작업 수 (기본: CPU 코어 수)",
+    )
+    arg_parser.add_argument(
+        "--python",
+        help="전체 코퍼스 분석에 사용할 Python (또는 KLAW_PYTHON)",
     )
     arg_parser.add_argument(
         "--issue",
@@ -437,13 +866,16 @@ def main(argv: Iterable[str] | None = None) -> int:
         parser().error("--interval 은 0보다 커야 합니다")
     if args.debounce < 0:
         parser().error("--debounce 는 0 이상이어야 합니다")
+    if args.jobs < 0:
+        parser().error("--jobs 는 0 이상이어야 합니다")
 
     custom_command = bool(args.command)
     command = list(args.command)
     if command and command[0] == "--":
         command = command[1:]
+    is_corpus = False
     if not command:
-        command = mode_command(args.mode, set())
+        command, is_corpus = selected_build(args, set())
 
     initial_status = run_command(command, ROOT)
     if initial_status != 0 and hasattr(run_command, "last_log"):
@@ -465,6 +897,17 @@ def main(argv: Iterable[str] | None = None) -> int:
         )
         if updated:
             print("== README 최근 전체 빌드 결과 갱신", flush=True)
+    if initial_status == 0 and is_corpus and not args.no_report:
+        snapshot_dir = resolve_snapshot(args.snapshot)
+        if update_readme_corpus_report(
+            ROOT / "README.md",
+            snapshot_dir,
+            corpus_output(args, snapshot_dir),
+            build_log=run_command.last_log,
+        ):
+            print("== README 전체 코퍼스 통계 갱신", flush=True)
+        else:
+            print("== 전체 코퍼스 산출물에서 통계를 찾지 못함", flush=True)
     if args.once:
         return initial_status
 
@@ -486,10 +929,10 @@ def main(argv: Iterable[str] | None = None) -> int:
             changed = changed_files(before_change, previous)
             before_build = snapshot(ROOT)
             before_build.pop("README.md", None)
-            build_command = command if custom_command else mode_command(
-                args.mode,
-                changed,
-            )
+            if custom_command:
+                build_command, build_is_corpus = command, False
+            else:
+                build_command, build_is_corpus = selected_build(args, changed)
             status = run_command(build_command, ROOT)
             if status != 0 and hasattr(run_command, "last_log"):
                 register_failure_issue(
@@ -508,10 +951,21 @@ def main(argv: Iterable[str] | None = None) -> int:
                     run_command.last_log,
                     run_command.last_elapsed,
                 )
+            if status == 0 and build_is_corpus and not args.no_report:
+                snapshot_dir = resolve_snapshot(args.snapshot)
+                if update_readme_corpus_report(
+                    ROOT / "README.md",
+                    snapshot_dir,
+                    corpus_output(args, snapshot_dir),
+                    build_log=run_command.last_log,
+                ):
+                    print("== README 전체 코퍼스 통계 갱신", flush=True)
+                else:
+                    print("== 전체 코퍼스 산출물에서 통계를 찾지 못함", flush=True)
             after_build = snapshot(ROOT)
             after_build.pop("README.md", None)
             if after_build != before_build:
-                previous = after_build
+                previous = before_build
                 continue
             previous = after_build
     except KeyboardInterrupt:
