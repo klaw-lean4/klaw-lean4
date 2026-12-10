@@ -461,9 +461,13 @@ def _resolve_one_law(l):
     own_items = {(a["code"], p["no"]): bool(p["items"]) for a in l["articles"] for p in a["paras"]}
     last_explicit = None
     last_code = None
+    # '같은 영'·'같은 규칙'의 대상: 이 조에서 마지막으로 인용한 '…령'·'…규칙' 문서 (#119 리뷰)
+    # '같은 법 시행령 제7조 및 같은 영 제5조'에서 last_explicit 은 갑법이지만 '같은 영'은 갑법 시행령이다
+    last_sub = {}
     for code, pno, ino, text0 in law_units:
         if code != last_code:
             last_explicit, last_code = None, code
+            last_sub = {}
         if not text0 or text0.isspace():
             continue
         text = mask_quotes(text0)
@@ -519,6 +523,8 @@ def _resolve_one_law(l):
                             rel_paren = own
                         elif last_explicit is not None and r65.startswith("같은법시행"):
                             rel_paren = last_explicit + r65[len("같은법"):]
+                        elif r65 in ("같은영", "같은규칙") and last_sub.get(r65[2:]):
+                            rel_paren = last_sub[r65[2:]]
                         elif last_explicit is not None and r65.startswith("같은"):
                             rel_paren = last_explicit
             if lawname:
@@ -544,6 +550,8 @@ def _resolve_one_law(l):
                         spans.append((m_start, m_end, None, 0, 0)); prev_end = None
                         continue
                     target = last_explicit + r[len("같은법"):]
+                elif r in ("같은영", "같은규칙") and last_sub.get(r[2:]):
+                    target = last_sub[r[2:]]
                 elif r.startswith("같은"):
                     if last_explicit is None:
                         spans.append((m_start, m_end, None, 0, 0)); prev_end = None
@@ -614,6 +622,11 @@ def _resolve_one_law(l):
                             r2["subs"] = subs
                             junyong.append(r2)
             prev_end, prev_target, prev_ref = m_end, target, ref
+            if target and target != own:
+                if target.endswith("령"):
+                    last_sub["영"] = target
+                elif target.endswith("규칙"):
+                    last_sub["규칙"] = target
         if spans:
             masked_parts = []
             cur_p = 0
