@@ -1117,6 +1117,8 @@ def check_norm_shard(path, stats):
 
 GRADE_ORDER = {"A": 0, "B": 1, "C": 2, "M": 3}
 
+GROUP_SCHEMA = 2  # conflict_groups.jsonl 레코드 형식 판 (#55)
+
 def group_conflicts(conflicts):
     """충돌 후보를 조문 쌍 단위로 묶는다 (#7). 같은 두 조(항·호·읽기 무관)와 같은 종류·범위면 한 그룹이다.
     각 후보에 "pair_group" 번호를 달고(conflicts.jsonl 에 실림), 그룹마다 대표 후보와 전개 건수를 돌려준다.
@@ -1126,7 +1128,11 @@ def group_conflicts(conflicts):
     para_pairs 의 항 번호 0 은 "항 정보 없음"(조 단위 참조)을 뜻하는 자리표시다.
     전제: 등급은 GRADE_ORDER 의 닫힌 집합(AGENTS.md 9: A/B/C/M)이고, 조 번호 art 는 정수 코드다(law_records 가 만든다).
     부수효과: 등급 검사를 모두 통과한 뒤에만 conflicts 의 각 후보에 pair_group 을 써 넣는다(실패하면 conflicts 는 그대로).
-    rep 는 대표 후보 하나다. 그룹에 항 쌍이 여럿이면(rep_covers_all=False) rep 만으로 그룹 전체를 대변하지 않는다."""
+    rep 는 대표 후보 하나다. 그룹에 항 쌍이 여럿이면(rep_covers_all=False) rep 만으로 그룹 전체를 대변하지 않는다.
+    후보의 필수 키: grade(없거나 모르면 ValueError), kind, scope, a, b, a_full·b_full 의 law·law_name·art.
+    선택 키(없으면 기본값): reading_dependent·readings_truncated(False), a_full·b_full 의 para(0).
+    x·y 표시 이름은 그 그룹에 처음 들어온 후보의 law_name 이다(같은 (law, art) 면 입력 순서).
+    그룹 레코드의 schema 는 GROUP_SCHEMA 다(#55: 2 = pair_group 이 정렬 순 번호, *_count, para_pairs, rep_covers_all)."""
     def side(n):
         # law_name 은 키에 넣지 않고 출력용으로만 실어 둔다: 키는 법령 ID 와 조 번호뿐이다
         return (n["law"], n["art"], n["law_name"])
@@ -1136,7 +1142,7 @@ def group_conflicts(conflicts):
     groups, index = [], {}
     for i, c in enumerate(conflicts):
         if c.get("grade") not in GRADE_ORDER:  # 등급 키가 없어도 같은 실패로 (#55 리뷰)
-            raise ValueError(f"후보 {i} ({c.get('kind')}, {c.get('a', {}).get('art')}): 알 수 없는 등급 "
+            raise ValueError(f"후보 {i} ({c.get('kind')}, 법령 {c.get('a_full', {}).get('law')} {c.get('a', {}).get('art')}): 알 수 없는 등급 "
                              f"{c.get('grade')!r}: GRADE_ORDER 에 없다")
         a, b = side(c["a_full"]), side(c["b_full"])
         # x·y 순서와 항 쌍 방향을 같은 비교 한 번으로 정한다 (#55 리뷰): -1 이면 a 가 x, 1 이면 b 가 x, 0 이면 같은 조
@@ -1148,25 +1154,25 @@ def group_conflicts(conflicts):
             G = index[key] = {"scope": c["scope"], "kind": c["kind"],
                               "x": {"law": x[2], "law_id": x[0], "art": ksem_label({"art": x[1]})},
                               "y": {"law": y[2], "law_id": y[0], "art": ksem_label({"art": y[1]})},
-                              "members": [], "_paras": set(), "grades": {}, "reading_dependent_count": 0, "readings_truncated_count": 0}
+                              "members": [], "grades": {}, "reading_dependent_count": 0, "readings_truncated_count": 0}
             groups.append(G)
-        G["members"].append(i)
         pa, pb = c["a_full"].get("para", 0), c["b_full"].get("para", 0)
         # x·y 순서에 맞춘 항 쌍. 같은 조 안의 쌍은 방향이 없으므로 작은 항을 앞에 둔다 (#55 리뷰)
         pp = (pa, pb) if o < 0 else (pb, pa) if o > 0 else tuple(sorted((pa, pb)))
-        G["_paras"].add(pp); G.setdefault("_pp", {})[i] = pp
+        G["members"].append((i, pp))
         G["grades"][c["grade"]] = G["grades"].get(c["grade"], 0) + 1
         G["reading_dependent_count"] += bool(c.get("reading_dependent"))
         G["readings_truncated_count"] += bool(c.get("readings_truncated"))
     out = []
     for G in groups:
-        rep = min(G["members"], key=lambda i: (rank(conflicts[i]), i))
+        rep, rep_pp = min(G["members"], key=lambda m: (rank(conflicts[m[0]]), m[0]))
         r = conflicts[rep]
+        paras = {pp for _, pp in G["members"]}
         # 그룹 안의 (x 항, y 항) 쌍: 한 그룹에 다른 쟁점(다른 항 쌍)이 섞였는지 본다 (#55 리뷰)
-        out.append({**{k: v for k, v in G.items() if k not in ("members", "_paras", "_pp")}, "para_pairs": sorted(map(list, G["_paras"])),
+        out.append({"schema": GROUP_SCHEMA, **{k: v for k, v in G.items() if k != "members"}, "para_pairs": sorted(map(list, paras)),
                     "grade": r["grade"],
-                    "members": len(G["members"]), "rep": {"a": r["a"], "b": r["b"], "para_pair": list(G["_pp"][rep])},
-                    "rep_covers_all": len(G["_paras"]) == 1, "_idx": G["members"]})
+                    "members": len(G["members"]), "rep": {"a": r["a"], "b": r["b"], "para_pair": list(rep_pp)},
+                    "rep_covers_all": len(paras) == 1, "_idx": [i for i, _ in G["members"]]})
     out.sort(key=lambda G: (GRADE_ORDER[G["grade"]], -G["members"], G["_idx"][0]))
     for n, G in enumerate(out):
         for i in G.pop("_idx"):
@@ -1184,7 +1190,10 @@ def pair_label(G, max_pairs=3):
     else:
         s = f"{x['law']} {x['art']}" + ("" if x["art"] == y["art"] else f"·{y['art']}")
     pp = [p for p in G.get("para_pairs", []) if any(p)]  # 항 0 = 항 정보 없음(조 단위): 둘 다 0 이면 적지 않는다
-    para_side = lambda n: f"{n}항" if n else "조"
+    def para_side(n):
+        return f"{n}항" if n else "조"
+    if not pp or max_pairs <= 0:
+        return s + f" {G['members']}건"
     tail = ", ".join(f"{para_side(a)}-{para_side(b)}" for a, b in pp[:max_pairs]) + (" …" if len(pp) > max_pairs else "")
     return s + f" {G['members']}건" + (f" [{tail}]" if pp else "")
 

@@ -2,7 +2,7 @@
 import os, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ksem"))
 import klawc, ksem, ksemcheck
-import json as _json
+import json
 
 def L(i, name, arts): return {"id": i, "name": name, "kind": "", "articles": arts}
 def A(code, text, paras=()): return {"code": code, "text": text, "deleted": False, "paras": list(paras)}
@@ -248,6 +248,7 @@ assert S.pair_label(_g5[0], 2) == "법1 제28조·제29조 3건 [조-3항, 1항-
 assert S.pair_label(_g4) == "법1(ID 1) 제28조·법1(ID 9) 제29조 1건 [1항-1항]", S.pair_label(_g4)
 # 항 정보가 모두 없으면(0-0) 항 쌍 꼬리표를 붙이지 않는다; 대표의 항 쌍과 대표가 그룹 전체인지 (#55 리뷰)
 _g0 = S.group_conflicts([_c(_n("1", 28000, 0), _n("1", 29000, 0))])[0]
+assert S.pair_label(_g5[0], 0) == "법1 제28조·제29조 3건" and _g5[0]["schema"] == S.GROUP_SCHEMA
 assert S.pair_label(_g0) == "법1 제28조·제29조 1건" and _g0["rep_covers_all"] and _g0["rep"]["para_pair"] == [0, 0], _g0
 assert not _g5[0]["rep_covers_all"] and _g5[0]["rep"]["para_pair"] in _g5[0]["para_pairs"], _g5
 # 절단 건수, 등급 키 누락, 직렬화(내부 '_' 키 없음) (#55 리뷰)
@@ -257,5 +258,5 @@ try:
     S.group_conflicts([{k: v for k, v in _c(_n("1", 1000, 1), _n("1", 2000, 1)).items() if k != "grade"}]); assert False
 except ValueError as e:
     assert str(e).startswith("후보 0 ("), e
-assert not any(k.startswith("_") for G in _gs + _g5 for k in G) and _json.dumps(_gs + _g5, ensure_ascii=False)
+assert not any(k.startswith("_") for G in _gs + _g5 for k in G) and json.dumps(_gs + _g5, ensure_ascii=False)
 print("ok5")
