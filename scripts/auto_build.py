@@ -396,6 +396,79 @@ def _format_corpus_row(label: str, metrics: Mapping[str, int | float]) -> str:
     )
 
 
+def _format_source_audit(audit: Mapping[str, object]) -> str:
+    categories = audit.get("categories")
+    if not isinstance(categories, Mapping) or not categories:
+        raise ValueError("원문 유형별 메트릭이 없거나 객체 형식이 아닙니다")
+    semantic_scope = audit.get("semantic_scope", [])
+    if not isinstance(semantic_scope, list) or any(
+        not isinstance(item, str) for item in semantic_scope
+    ):
+        raise ValueError("원문 유형별 분석 범위 형식이 올바르지 않습니다")
+    labels = {
+        "law": "법령",
+        "admrul": "행정규칙",
+        "ordin": "자치법규",
+        "detc": "헌재결정례",
+        "decc": "행정심판례",
+        "expc": "법령해석례",
+        "licbyl": "licbyl 목록",
+        "prec": "판례",
+        "trty": "조약",
+    }
+    rows = []
+    for code, entry in sorted(categories.items()):
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"{code} 원문 유형 메트릭 형식이 객체가 아닙니다")
+        body = entry.get("body")
+        listing = entry.get("list")
+        if not isinstance(body, Mapping) or not isinstance(listing, Mapping):
+            raise ValueError(f"{code} 본문/목록 XML 메트릭이 없습니다")
+        values = (
+            entry.get("catalog_records"),
+            body.get("files"),
+            body.get("xml_valid"),
+            listing.get("files"),
+            listing.get("xml_valid"),
+            body.get("text_characters"),
+            listing.get("text_characters"),
+        )
+        if any(not isinstance(value, int) or value < 0 for value in values):
+            raise ValueError(f"{code} 원문 유형 메트릭에 음수나 비정수 값이 있습니다")
+        catalog, body_files, body_valid, list_files, list_valid, body_chars, list_chars = values
+        missing = entry.get("body_missing_records")
+        if missing is not None and (not isinstance(missing, int) or missing < 0):
+            raise ValueError(f"{code} 본문 미확보 건수가 올바르지 않습니다")
+        if code in {"law", "admrul"} and "law+admrul" in semantic_scope:
+            scope = "규범 분석"
+        elif code == "ordin" and "ordin" in semantic_scope:
+            scope = "규범 분석"
+        elif code == "detc" and "detc" in semantic_scope:
+            scope = "헌재 대조"
+        elif entry.get("mode") == "list-only":
+            scope = "목록 XML 점검 (본문 없음)"
+        elif body_files:
+            scope = "XML 구조·본문 점검"
+        else:
+            scope = "XML 입력 없음"
+        missing_label = "—" if missing is None else f"{missing:,}"
+        rows.append(
+            f"| {labels.get(str(code), str(code))} | {catalog:,} | "
+            f"{body_valid:,}/{body_files:,} | {list_valid:,}/{list_files:,} | "
+            f"{missing_label} | {body_chars + list_chars:,} | {scope} |"
+        )
+    return (
+        "#### 전체 원문 분류 처리 현황\n\n"
+        "| 원문 유형 | 카탈로그 항목 | 본문 XML 정상/전체 | 목록 XML 정상/전체 | 본문 미확보 추정 | XML 텍스트 문자 | 처리 범위 |\n"
+        "|---|---:|---:|---:|---:|---:|---|\n"
+        + "\n".join(rows)
+        + "\n\n"
+        "XML 정상 수와 텍스트 문자는 원문 구조·입력 범위 점검값이며 법적 결론이 아닙니다. "
+        "규범 분석은 법령·행정규칙·자치법규에 적용하고, 그 밖의 유형은 XML 구조와 본문 가용성만 점검합니다. "
+        "licbyl은 목록 XML만 있어 본문 분석을 하지 않습니다.\n"
+    )
+
+
 def update_readme_corpus_report(
     readme_path: Path,
     snapshot: Path,
@@ -407,6 +480,12 @@ def update_readme_corpus_report(
     law = _corpus_metrics(out, "law")
     ordinance = _corpus_metrics(out, "ordin")
     if not law.get("laws") or not ordinance.get("laws"):
+        return False
+    source_audit = _read_json(out / "source_audit.json")
+    try:
+        source_report = _format_source_audit(source_audit)
+    except ValueError as exc:
+        print(f"== 원문 유형별 코퍼스 통계를 갱신하지 못했습니다: {exc}", flush=True)
         return False
     log_text = (
         build_log.read_text(encoding="utf-8", errors="replace")
@@ -439,6 +518,7 @@ def update_readme_corpus_report(
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n"
         f"{_format_corpus_row('법령·행정규칙', law)}\n"
         f"{_format_corpus_row('자치법규', ordinance)}\n\n"
+        f"{source_report}\n"
         "위임 미이행과 법률유보 수치는 기계적 후보이며, 법령상 결함으로 단정하지 않습니다. "
         "Lean 감사 선언은 각 빌드 실행의 검사 수를 합산하며, 자치법규는 16개 분할 빌드의 합계라 "
         "프로젝트 간 고유 선언 수와 같지 않습니다. "

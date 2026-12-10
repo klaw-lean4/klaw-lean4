@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import subprocess
@@ -13,8 +14,11 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "ksem"))
 
 import auto_build
+import kbuild
+import source_audit
 
 
 with tempfile.TemporaryDirectory() as td:
@@ -47,6 +51,135 @@ with tempfile.TemporaryDirectory() as td:
         debounce=0.02,
     )
     assert stable == changed
+
+with tempfile.TemporaryDirectory() as td:
+    root = Path(td)
+    snapshot = root / "snapshot"
+    expected_roots = {
+        "law": "법령",
+        "admrul": "AdmRulService",
+        "ordin": "LawService",
+        "detc": "DetcService",
+        "decc": "PrecService",
+        "expc": "ExpcService",
+        "licbyl": "ListService",
+        "prec": "PrecService",
+        "trty": "BothTrtyService",
+    }
+    for category, root_tag in expected_roots.items():
+        directory = snapshot / category
+        directory.mkdir(parents=True)
+        (directory / "catalog.jsonl").write_text(
+            '{"serial":"1"}\n' + ('{"serial":"2"}\n' if category == "licbyl" else ""),
+            encoding="utf-8",
+        )
+        subdir = "list" if category == "licbyl" else "body"
+        source_dir = directory / subdir
+        source_dir.mkdir()
+        (source_dir / "sample.xml").write_text(
+            f"<{root_tag}><text>본문</text></{root_tag}>",
+            encoding="utf-8",
+        )
+    dry_run = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "ksem" / "kbuild.py"),
+            "full",
+            "--snap",
+            str(snapshot),
+            "--out",
+            str(root / "kbuild-output"),
+            "--dry-run",
+        ],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert dry_run.returncode == 0, dry_run.stderr
+    plan = json.loads(dry_run.stdout)
+    assert set(plan["source_types"]) == set(expected_roots)
+    assert plan["detc"] == str(snapshot / "detc" / "body")
+
+    no_detc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "ksem" / "kbuild.py"),
+            "full",
+            "--snap",
+            str(snapshot),
+            "--out",
+            str(root / "kbuild-no-detc"),
+            "--no-detc",
+            "--dry-run",
+        ],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert no_detc.returncode == 0, no_detc.stderr
+    assert json.loads(no_detc.stdout)["detc"] is None
+
+    runs = []
+
+    class FakeRun:
+        def __init__(self, out, mode, info):
+            self.steps = []
+            runs.append(self)
+
+        def step(self, name, command, cwd=None):
+            self.steps.append((name, command))
+
+        def finish(self):
+            pass
+
+    with mock.patch.object(kbuild, "Run", FakeRun):
+        kbuild.cmd_full(
+            argparse.Namespace(
+                snap=str(snapshot),
+                out=str(root / "full-output"),
+                date="",
+                jobs=2,
+                no_lean=True,
+                no_sem=True,
+                lake=False,
+                detc=True,
+                dry_run=False,
+                law_only=False,
+            )
+        )
+    assert [name for name, _ in runs[0].steps] == [
+        "all-source-xml-audit",
+        "law+admrul",
+        "ordin",
+    ]
+    assert "--semantic-scope" in runs[0].steps[0][1]
+
+    (snapshot / "prec" / "body" / "invalid.xml").write_text(
+        "<PrecService>",
+        encoding="utf-8",
+    )
+    output = root / "output"
+    assert source_audit.main([
+        "--snap",
+        str(snapshot),
+        "--out",
+        str(output),
+        "--jobs",
+        "2",
+        "--semantic-scope",
+        "law+admrul",
+    ]) == 1
+    result = json.loads((output / "source_audit.json").read_text(encoding="utf-8"))
+    assert result["category_count"] == 9
+    assert result["invalid_xml_files"] == 1
+    assert result["categories"]["law"]["body"]["root_tags"] == {"법령": 1}
+    assert result["categories"]["licbyl"]["mode"] == "list-only"
+    assert result["categories"]["licbyl"]["body_missing_records"] is None
+    assert result["categories"]["licbyl"]["list"]["xml_valid"] == 1
+    assert result["categories"]["prec"]["body"]["xml_invalid"] == 1
+    assert result["semantic_scope"] == ["law+admrul"]
 
 with tempfile.TemporaryDirectory() as td:
     root = Path(td)
@@ -278,6 +411,44 @@ with tempfile.TemporaryDirectory() as td:
                 for _ in range(count)
             )
             (directory / filename).write_text(contents, encoding="utf-8")
+    source_categories = {}
+    for code in (
+        "law",
+        "admrul",
+        "ordin",
+        "detc",
+        "decc",
+        "expc",
+        "licbyl",
+        "prec",
+        "trty",
+    ):
+        body_files = 0 if code == "licbyl" else 1
+        list_files = 1 if code == "licbyl" else 0
+        source_categories[code] = {
+            "catalog_records": 1,
+            "body_missing_records": None if code == "licbyl" else 0,
+            "mode": "list-only" if code == "licbyl" else "body",
+            "body": {
+                "files": body_files,
+                "xml_valid": body_files,
+                "xml_invalid": 0,
+                "text_characters": 10,
+            },
+            "list": {
+                "files": list_files,
+                "xml_valid": list_files,
+                "xml_invalid": 0,
+                "text_characters": 0,
+            },
+        }
+    (corpus_out / "source_audit.json").write_text(
+        json.dumps({
+            "semantic_scope": ["law+admrul", "ordin", "detc"],
+            "categories": source_categories,
+        }),
+        encoding="utf-8",
+    )
     readme = root / "README.md"
     readme.write_text(
         "## 📊 한눈에 보는 검증 결과\n\n"
@@ -316,6 +487,10 @@ with tempfile.TemporaryDirectory() as td:
     assert "`묵시적 특별규정`: **2건**" in report
     assert "`묵시적 특별규정`: **4건**" not in report
     assert "| old |" not in report
+    assert "전체 원문 분류 처리 현황" in report
+    assert "| 헌재결정례 | 1 | 1/1 |" in report
+    assert "| licbyl 목록 | 1 | 0/0 | 1/1 | — |" in report
+    assert "licbyl은 목록 XML만 있어 본문 분석을 하지 않습니다." in report
 
 with tempfile.TemporaryDirectory() as td:
     corpus_out = Path(td)
