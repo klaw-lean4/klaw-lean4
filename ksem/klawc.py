@@ -321,6 +321,14 @@ _QUOTED_PAREN_RX = re.compile(r"「([^」]{1,%d})」\s*[（(]\s*$" % _QNAME_MAX)
 # 7은 관측값이 아니라 여유값이다: #63 서버 집계에서 바뀐 18건은 「X」 와 괄호 사이 공백이 모두 0자였다
 _QPAREN_WS_MAX = 7
 _QUOTED_PAREN_WIN = _QNAME_MAX + 3 + _QPAREN_WS_MAX
+# 「X」 뒤 건너뛴 괄호가 조문 목록일 때 안의 조도 같은 법의 인용으로 덧붙인다 (#64): '(제132조 및)', '(제10조, 제12조)'.
+# 해설이 섞인 '(제132조 기준)' 같은 목록 아닌 괄호는 손대지 않는다
+_PAREN_ARTS_RX = re.compile(
+    r"^\s*제\d+조(?:의\d+)?"
+    r"(?:\s*(?:,|·|ㆍ|및|또는|그리고)\s*제\d+조(?:의\d+)?)*"
+    r"\s*(?:,|·|ㆍ|및|또는|그리고)?\s*$")
+_PAREN_IN_CITE_RX = re.compile(r"」\s*\(([^()]{1,40})\)")
+_PAREN_ART_RX = re.compile(r"제(\d+)조(?:의(\d+))?")
 BARE_LAW = re.compile(r"((?:[가-힣ㆍ·]+\s?){1,8}?)\s*$")
 QUOTED = re.compile(r'"[^"\n]{1,200}?"|“[^“”]{1,200}?”|‘[^‘’]{1,200}?’')
 
@@ -487,6 +495,14 @@ def _resolve_one_law(l):
                     bare = norm(pm.group(1))
             if lawname:
                 target = norm(lawname); last_explicit = target
+                # 건너뛴 괄호가 조문 목록이면 안의 조도 같은 법의 인용으로 덧붙인다 (#64)
+                pm64 = _PAREN_IN_CITE_RX.search(text, m_start, m_end)
+                if pm64 and _PAREN_ARTS_RX.match(pm64.group(1)):
+                    for am in _PAREN_ART_RX.finditer(pm64.group(1)):
+                        a0 = pm64.start(1) + am.start()
+                        a1 = pm64.start(1) + am.end()
+                        mkref(code, pno, ino, text, a0, a1, target,
+                              artnum(am.group(1), am.group(2) or ""), 0, 0)
             elif bare:
                 target = bare; last_explicit = target
             elif rel:
