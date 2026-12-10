@@ -451,3 +451,10 @@ assert "unknown_tag" in _rt.ir_defects(dict(_ia, args=["XYZ:갑"])) and "unknown
 _iu = {"subj": "시장", "obj": "결과", "verb": "통지하", "mod": "OBL", "conds": [], "args": ["XYZ:지체 없이"]}
 assert _rt.roundtrip(_iu)[0] != "ok", _rt.roundtrip(_iu)
 print("ok6")
+# #94: 종류 이름이 다른 종류 이름을 품어도 긴 쪽으로 분류한다. 고치기 전에는 헌법재판소규칙이 0(헌법)이었다.
+assert ksemcheck.level_of("헌법재판소규칙", "헌법재판소 심판 규칙") == 3
+assert ksemcheck.level_of("헌법", "대한민국헌법") == 0
+assert ksemcheck.level_of("대법원규칙", "법원조직법 시행규칙") == 3
+assert ksemcheck.level_of("중앙선거관리위원회규칙", "x") == 3
+assert ksemcheck.level_of("국무총리훈령", "x") == 4
+print("ok7")
