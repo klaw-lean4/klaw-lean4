@@ -5,11 +5,12 @@ lang: en
 title: Glossary
 summary: Plain-language definitions of legal, logic/math, Lean/verification, and compiler/klaw terms used throughout this guide, with chapter cross-references.
 updated: 2026-12-10
-basis_commit: a43b421102dd
+basis_commit: 949dafa07aee
 sources:
   - docs/RIGOR.md
   - README.md
   - AGENTS.md
+  - ksem/kbuild.py
   - lean/KLawC/Core/Deontic.lean
   - lean/KLawC/Core/Refs.lean
 keywords:
@@ -78,4 +79,6 @@ keywords:
 | **IR** | Intermediate representation between raw text and Lean | 6, 8 |
 | **Reading / `readings_truncated`** | Distinct minimal-cost parse; truncated when > `K=12` equal-cost IRs | 8, 15 |
 | **Roundtrip** | Text roundtrip (`klawc.roundtrip`) and IR roundtrip (`roundtrip.py`) | 6, 8, 15 |
+| **Full snapshot build** | `ksem/kbuild.py full` | Builds statutes/admin rules, then ordinances with the law build as context | 6, 17 |
+| **Targeted slice** | `ksem/kbuild.py slice` | Builds a target with its cited same-or-higher-tier documents and parent statutes | 6, 17 |
 | **SPPF** | Shared Packed Parse Forest storing all Earley parses compactly | 8 |

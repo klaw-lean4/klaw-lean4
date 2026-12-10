@@ -5,11 +5,12 @@ lang: ko
 title: 용어집
 summary: 법령, 논리·수학, Lean·검증, 컴파일러·klaw 네 영역의 용어를 쉬운 한 줄 뜻과 영어 표기, 관련 장 번호와 함께 가나다순으로 모았습니다.
 updated: 2026-12-10
-basis_commit: a43b421102dd
+basis_commit: 949dafa07aee
 sources:
   - docs/RIGOR.md
   - README.md
   - AGENTS.md
+  - ksem/kbuild.py
   - lean/KLawC/Core/Deontic.lean
   - lean/KLawC/Core/Refs.lean
 keywords:
@@ -106,6 +107,8 @@ keywords:
 | **읽기 절단** | `readings_truncated` | 비용 최소 해석이 K=12개를 넘어 일부를 버렸다는 표지 | 8장, 15장 |
 | **조응어** | anaphora | "이 경우", "그 임기"처럼 앞 문장을 가리키는 말 | 8장 |
 | **증분 실행** | `--incremental` | 이전 실행과 비교해 바뀐 법령과 그에 기대는 법령만 다시 검사 | 6장, 18장 |
+| **전체 빌드** | `ksem/kbuild.py full` | 스냅샷의 법률·행정규칙을 빌드하고 자치법규는 법률을 문맥으로 빌드 | 6장, 17장 |
+| **부분 슬라이스** | `ksem/kbuild.py slice` | 대상과 인용으로 연결된 같은·상위 위계 문서를 닫힌 묶음으로 검사 | 6장, 17장 |
 | **충실도** | fidelity | IR이 원문과 같은 뜻인지 대조해 잰 값 (`fidelity.py`, `pilot/Fidelity.lean`) | 8장, 14장, 15장 |
 | **형식화 실패** | formalization failure | 문법이 읽지 못한 문장을 추측으로 채우지 않고 따로 센 것 | 1장, 8장 |
 | **합성 속성 (SDD)** | S-attributed SDD | 자식 노드의 뜻만으로 부모 노드의 뜻을 계산하는 의미 규칙 | 8장 |

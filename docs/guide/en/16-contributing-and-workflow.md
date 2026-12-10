@@ -5,7 +5,7 @@ lang: en
 title: Contributing and Workflow
 summary: How to contribute without Lean, the zero-runtime-LLM rule and gated rule-table updates, Idea → Issue → PR workflow, dev/<category>-<task> branching, PR review rules, and develop auto-merge.
 updated: 2026-12-10
-basis_commit: a43b421102dd
+basis_commit: 2d5c41d4b3e9
 sources:
   - CONTRIBUTING.md
   - AGENTS.md
@@ -45,4 +45,4 @@ No LLM may ever run inside the verification pipeline (`AGENTS.md` §1). The sole
 
 Before opening a PR, review **all** open PRs independently using `.github/REVIEW_TEMPLATE.md` and run `scripts/check.sh` yourself. Label issues **blocking** (Request changes) vs. **non-blocking**; re-review only when `HEAD` changes (diff-only, max 3 rounds per reviewer).
 
-PRs to `develop` may be squash-merged once `check.sh` + CI pass, all non-author agents approve, and zero Request changes remain—**except** PRs touching the Lean kernel (`Core/`, `Theories/`), `Audit*.lean`, CI workflows, `scripts/check.sh`, or `AGENTS.md`/`CLAUDE.md`/`CONTRIBUTING.md`, which require human approval.
+PRs to `develop` may be squash-merged once `check.sh` + CI pass, every listed automatic-review agent whose account differs from the author approves (at least one is required), and zero Request changes remain—including requests from reviewers outside that roster. PRs touching the Lean kernel (`Core/`, `Theories/`), `Audit*.lean`, CI workflows, `scripts/check.sh`, or `AGENTS.md`/`CLAUDE.md`/`CONTRIBUTING.md` also require human approval.

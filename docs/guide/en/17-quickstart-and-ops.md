@@ -3,13 +3,16 @@ id: quickstart-and-ops
 order: 17
 lang: en
 title: Running It Yourself
-summary: Prerequisites (Python 3.12+, Lean 4 v4.35.0), check.sh with per-test failures and timings, sample builds, granularity/fidelity/roundtrip, dual-linker cross-checks, review cards, and guide maintenance.
+summary: Prerequisites (Python 3.12+, Lean 4 v4.35.0), full and targeted builds, check.sh phase timings and aggregated failures, sample builds, granularity/fidelity/roundtrip measurements, dual-linker cross-checks, review cards, and guide maintenance.
 updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+basis_commit: 949dafa07aee
 sources:
   - README.md
   - scripts/check.sh
+  - scripts/check_runner.sh
+  - tests/test_check_runner.sh
   - ksem/klawc.py
+  - ksem/kbuild.py
   - compiler/build.py
   - ksem/merge_report.py
   - scripts/render_review.py
@@ -66,11 +69,23 @@ python3 ksem/merge_report.py --fe /tmp/fe --sem /tmp/kx --out /tmp/kx/REPORT.md
 
 For real `law.go.kr` data, use `--raw <law body dir>`, `--context <parent law dir>` for ordinances, `--part N/K` for sharded runs, and `--incremental` to re-check only changed statutes and their dependents.
 
+For a full snapshot or a targeted build slice, use `ksem/kbuild.py`:
+
+```bash
+python3 ksem/kbuild.py full --snap /path/to/snapshot --out /tmp/full
+python3 ksem/kbuild.py slice --base /tmp/full/law --target "개인정보 보호법 시행령" --out /tmp/part --dry-run
+```
+
+`full` builds statutes and administrative rules together, then ordinances with the law build as context. `slice` follows cited same-or-higher-tier documents, named parent statutes, and the Constitution; `--down` also adds documents that directly cite the target. Use `--dry-run` to inspect the plan.
+
 ## 4. Maintaining and Rebuilding This Guide
 
 ```bash
 python3 scripts/guide_check.py --affected    # find chapters affected since origin/develop
 python3 scripts/guide_check.py --write       # regenerate index.json and README TOC
 python3 scripts/guide_build.py               # build ko & en PDFs in docs/guide/pdf/
-python3 scripts/guide_check.py --strict      # check format, pairs, freshness, and PDFs
+python3 scripts/guide_check.py               # check format, language pairs, and index (freshness is a warning)
+python3 scripts/guide_check.py --check-pdf   # check PDF source hashes
 ```
+
+Use `--strict` only when freshness warnings should fail the check.

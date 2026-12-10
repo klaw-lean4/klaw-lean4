@@ -5,10 +5,11 @@ lang: ko
 title: 법령의 기초
 summary: 법을 공부한 적이 없는 독자를 위해 법령의 위계, 조·항·호·목 구조, 인용·준용·위임·정의·단서 같은 개념을 klaw가 다루는 범위 안에서 설명합니다.
 updated: 2026-12-10
-basis_commit: a43b421102dd
+basis_commit: 2d5c41d4b3e9
 sources:
   - lean/KLawC/Core/Level.lean
   - ksem/klawc.py
+  - ksem/ksemcheck.py
   - ksem/kfine.py
 keywords:
   - 위계
@@ -54,6 +55,8 @@ klaw는 이 위계를 Lean의 열거형 `Level`로 둡니다(`lean/KLawC/Core/Le
 같은 번호 안에서는 위아래가 없습니다. 예를 들어 총리령과 부령은 같은 단계로 봅니다. "a가 b보다 엄격히 위에 있다"(`above`)는 성질은 자기 자신보다 위일 수 없고(비반사성), a가 b 위이고 b가 c 위이면 a가 c 위라는(이행성) 두 정리로 확인해 두었습니다.
 
 헌법기관 규칙(대법원규칙, 국회규칙, 헌법재판소규칙, 중앙선거관리위원회규칙, 감사원규칙)은 `ksem/ksemcheck.py`의 `LEVEL` 표에서 총리령·부령과 같은 `rank` 3으로 두고, 독립 앞단 `compiler/backend.py`의 `LEVEL` 표에서는 대법원규칙·국회규칙·헌법재판소규칙을 `rank` 2로 둡니다.
+
+문서 종류 이름이 다른 이름을 포함할 때는 정확히 일치하는 종류를 먼저 찾고, 부분 일치가 필요하면 더 긴 이름을 먼저 봅니다. 예를 들어 `헌법재판소규칙`을 `헌법`으로 잘못 분류하지 않게 합니다(`ksem/ksemcheck.py`의 `level_of`).
 
 > 참고: 이 표는 klaw가 쓰는 단순화입니다. 실제 법체계에서 조례와 행정규칙의 관계, 법규명령과 행정규칙의 구분 등은 더 복잡합니다. klaw는 이 번호를 "상위법 인용이 있는가", "위임 근거가 필요한가" 같은 기계적 검사에만 씁니다.
 

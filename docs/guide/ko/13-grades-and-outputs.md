@@ -3,12 +3,13 @@ id: grades-and-outputs
 order: 13
 lang: ko
 title: 등급과 출력 파일 읽는 법
-summary: 발견 등급 A·B·C·M의 정확한 의미, 파이프라인이 출력 디렉터리에 만드는 모든 JSON·JSONL 파일, 검토 카드와 스냅샷 차이 보고서, 그리고 Lean을 몰라도 참여할 수 있는 원문 대조 검토 흐름을 설명합니다.
+summary: 발견 등급 A·B·C·M, 파이프라인·전체/부분 빌드의 출력 파일, 과태료 행별 근거 정보, 검토 카드와 원문 대조 검토 흐름을 설명합니다.
 updated: 2026-12-10
-basis_commit: a43b421102dd
+basis_commit: 2d5c41d4b3e9
 sources:
   - docs/REVIEW.md
   - ksem/klawc.py
+  - ksem/kbuild.py
   - ksem/ksemcheck.py
   - scripts/render_review.py
   - ksem/merge_report.py
@@ -55,11 +56,13 @@ keywords:
 | `quantity_conflicts.jsonl` | 수치 불일치 후보 (B·C) |
 | `definition_conflicts.jsonl` | 같은 가족·범위의 정의 차이 (M) |
 | `typing.jsonl` | 법률유보 타입 오류 후보 (M) |
-| `fines.jsonl` | 검사한 과태료 금액과 상한 목록 (상한 초과는 C) |
+| `fines.jsonl` | 검사한 과태료 금액과 상한 목록 (상한 초과는 C; 별표 행은 `row`, `row_caps`, `src`, `amb_reason`, `para_fallback`으로 근거를 기록) |
 | `farkas_conflicts.jsonl` | 기한 모순 후보 (C)과 Farkas 승수 `lam` |
 | `brackets.jsonl` | 누진 구간표 형식화 결과와 `bracketGap`(A)·`bracketJump`(M) |
 | `caps.jsonl` | 위임 한도 짝짓기 결과와 위반 여부 |
 | `incremental.json` | `--incremental` 실행 시 바뀐 법령과 다시 볼 법령 목록 |
+| `build_stages.json` | `klawc.py` 단계별 실행 시간과 중단·완료 상태 |
+| `build_status.json` | `kbuild.py` 전체·부분 빌드의 계획, 명령, 종료 코드, 실행 결과 |
 | `check_symbols.json` | `Checks/`의 원자 번호·행위 번호 ↔ 원문 문구 대응표 |
 | `ast/*.json`, `sem/*.jsonl`, `shards/*.jsonl` | 중간 산물: 조문 나무, 문장층 IR 캐시, 검사용 샤드 |
 

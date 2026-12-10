@@ -5,13 +5,17 @@ lang: en
 title: Trust Boundaries and Limitations
 summary: The Trusted Computing Base (TCB), why '0 Grade B contradictions' reflects granularity rather than perfection, readings_truncated (K=12), fidelity/roundtrip rates, open-textured areas, and the respective kernel replay scopes of check.sh and CI.
 updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+basis_commit: 949dafa07aee
 sources:
   - docs/RIGOR.md
   - docs/ROADMAP.md
   - scripts/check.sh
+  - scripts/lake_gate.sh
+  - scripts/check_runner.sh
   - tests/test_audit_counterexamples.py
   - tests/test_benchmark.py
+  - tests/test_check_gate.sh
+  - tests/test_check_runner.sh
 keywords:
   - TCB
   - limitations
@@ -41,6 +45,6 @@ On the 4,506-statute baseline (`docs/RIGOR.md` §12), only **0.2% (1 of 435)** o
 
 ## 4. `scripts/check.sh` Safety Net
 
-Before any PR merges, `scripts/check.sh` runs: (1) banned-token scan, (2) `opaque` location check, (3) root-import check, (4) 12 Python test suites, (5) `lean/` build + `#audit_axioms`, (6/6b/6c) end-to-end builds & recall checks on `sample`, `sample_tax`, and `sample_checks`—including fresh replay of the copied `Core/`, `Theories/`, and generated code—(7) `pilot/` build, (7b/7c) Farkas & Datalog kernel cross-checks, (8) `-- REVIEW: #N` tag check, and (9) Lean warning log.
+Before any PR merges, `scripts/check.sh` runs: (1) banned-token scan, (2) `opaque` location check, (3) root-import check, (4) 12 Python test suites plus the check-runner failure-accumulation mutation test, (5) `lake_gate.sh` checks the original `lean/` build, errors/`sorry`, and axiom audit, (6/6b/6c) end-to-end builds and shard audits for `sample`, `sample_tax`, and `sample_checks`—the primary generated project also replays its copied `Core/`, `Theories/`, and generated code with `leanchecker --fresh`—(6d) mutation tests check that the gate rejects injected faults, (7) `pilot/` build, (7b/7c) Farkas & Datalog kernel cross-checks, (8) `-- REVIEW: #N` tag check, and (9) Lean warning log.
 
-The separate CI `kernel-replay` job runs `lake env leanchecker --fresh KLawC` on the original kernel. The generated sample project does not copy source-only `Audit.lean` or `Examples/Yaksa.lean`; CI's separate job rechecks them.
+The separate CI `kernel-replay` job runs `lake env leanchecker --fresh KLawC` on the original kernel, including source-only `Audit.lean` and `Examples/Yaksa.lean`; this is distinct from the generated-project replay in `check.sh`.
