@@ -103,6 +103,7 @@ def parse_ref(s):
     return d
 
 
+FORMULA_PAREN = re.compile(r"\[수식\]\s+\(")  # 공백 여러 칸·줄바꿈도 접는다: ksem.FORMULA_PAREN 과 같은 동작 (#58 리뷰)
 IMG = re.compile(r"<img\b[^>]*>(?:\s*</img\s*>)?|</img\s*>", re.I)  # 사이 본문은 남긴다: ksem.IMG_TAG 와 같은 뜻 (#30 리뷰)  # 대소문자 무시: ksem.IMG_TAG 와 같은 정책 (#30 리뷰)
 BOX = re.compile(r"[┌┐└┘├┤┬┴┼─│━┃┏┓┗┛┣┫┳┻╋]+")
 HANJA_GLOSS = re.compile(r"\(([\u4e00-\u9fff\u3400-\u4dbf]+(?:[ㆍ·,\s][\u4e00-\u9fff]+)*)\)")
@@ -110,7 +111,7 @@ HANJA_GLOSS = re.compile(r"\(([\u4e00-\u9fff\u3400-\u4dbf]+(?:[ㆍ·,\s][\u4e00-
 
 def normalize(text):
     """렉싱 전 정규화: 수식·표 이미지 → [수식], 한자 병기 제거(어절 안 괄호)."""
-    t = IMG.sub(" [수식] ", text).replace("[수식] (", "[수식](") if "<" in text else text  # 짝 잃은 </img> 도 지운다 (#6), 괄호 설명은 붙임 (#57)
+    t = FORMULA_PAREN.sub("[수식](", IMG.sub(" [수식] ", text)) if "<" in text else text  # 짝 잃은 </img> 도 지운다 (#6), 괄호 설명은 붙임 (#57)
     t = BOX.sub(" ", t)
     if "(" in t:
         t = HANJA_GLOSS.sub("", t)

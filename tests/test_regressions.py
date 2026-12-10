@@ -159,7 +159,10 @@ _o = _detc("<DetcService><사건번호>2003헌바71</사건번호><종국일자>
            "<심판대상조문>「시험의료법」 제25조</심판대상조문><주문>「시험의료법」 제25조는 헌법에 합치되지 아니한다. 2006. 12. 31.을 시한으로 개정될 때까지 계속 적용된다.</주문></DetcService>", _arts[:1])
 assert _o[25000]["kind"] == "unconstitutionalAmendedAfter" and "시한 20061231 경과" in _o[25000]["msg"] and "20190827" in _o[25000]["msg"], _o
 # 그림 바로 뒤 괄호 설명, Office 네임스페이스 태그 (#57: 한국산 쌀의 중국 수출검역요령 ③, 헌법재판소 내규 o:p)
-assert [x["ok"] for x in ksem.analyze_text("매 포장마다 중국어로 <img src=\"a.jpg\"></img>(이 상품은 중국 수출용임)이 표기되어야 한다.")] == [True]
+_r57 = ksem.analyze_text("매 포장마다 중국어로 <img src=\"a.jpg\"></img>(이 상품은 중국 수출용임)이 표기되어야 한다.")
+assert [x["ok"] for x in _r57] == [True] and [(i["mod"], i["verb"]) for i in _r57[0]["ir"]] == [("OBL", "표기되")], _r57
+# 괄호 설명은 어느 읽기의 IR 에도 들어가지 않는다 (#58 리뷰)
+assert "수출용임" not in repr([_r57[0]["ir"], _r57[0]["alt"]]), _r57
 assert ksem.clean("위원은<o:p></o:p> 신고하여야 한다.<v:stroke joinstyle=\"miter\"/>") == "위원은 신고하여야 한다."
 assert "<x:y>" in ksem.clean("값이 <x:y> 이면")
 # 그림과 괄호 사이에 네임스페이스 태그가 끼어도 붙인다 (#58 리뷰)
