@@ -455,6 +455,8 @@ def _resolve_one_law(l):
             if not (lawname or rel):
                 # '「X」(제10조, 제12조를 제외한다)': 「X」 바로 뒤 괄호의 첫 조문은 X 의 조다. X 가 말뭉치 이름일 때만 (#61).
                 # 서식 이름처럼 말뭉치에 없는 X('「…회의록(붙임16)」(제12조제7항에 따라 …')는 예전처럼 둔다
+                # 약칭(별칭표)은 보지 않는다: 약칭 「」 문제는 #65 에서 따로 다룬다. 같은 이름의 문서가 둘 이상이어도
+                # 「X」 제N조 일반 인용과 같이 byname_id 그대로 쓴다(dup_names 는 「」 없는 행정규칙 이름에만, #59)
                 pm = _QUOTED_PAREN_RX.search(text, max(0, m_start - 90), m_start)
                 if pm and norm(pm.group(1)) in byname_id:
                     bare = norm(pm.group(1))
