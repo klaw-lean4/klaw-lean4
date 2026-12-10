@@ -251,6 +251,7 @@ python3 ksem/merge_report.py --fe /tmp/fe --sem /tmp/kx --out /tmp/kx/REPORT.md
 
 | 문서 | 설명 |
 |---|---|
+| [docs/guide/README.md](docs/guide/README.md) | 법·논리·Lean을 모르는 독자를 위한 해설서 (한국어·English, [PDF](docs/guide/pdf/klaw-guide-ko.pdf)) |
 | [docs/RIGOR.md](docs/RIGOR.md) | 컴파일러 이론 대응표, 불변식, 신뢰 경계 |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Phase 1~4 구현 내역 및 한계 기록 |
 | [docs/REVIEW.md](docs/REVIEW.md) | Lean을 몰라도 참여할 수 있는 원문 대조 검토 절차 |

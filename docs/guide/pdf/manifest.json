@@ -1,0 +1,16 @@
+{
+ "en": {
+  "pdf": "klaw-guide-en.pdf",
+  "source_sha256": "855e3ad3c4f4a0a6314335f72318fd61a2be01b3e06517cdb1c587a0d7fd9f47",
+  "chapters": 21,
+  "built": "2026-12-10",
+  "head": "a43b421102dd"
+ },
+ "ko": {
+  "pdf": "klaw-guide-ko.pdf",
+  "source_sha256": "09b428cd1ae0d2204bd1d573c471f1b810ee9709a77b4c4aa337ab6d581f552a",
+  "chapters": 21,
+  "built": "2026-12-10",
+  "head": "a43b421102dd"
+ }
+}
