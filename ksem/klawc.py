@@ -1313,7 +1313,11 @@ class Build:
         self.parse_cache_path = os.path.join(a.out, "_parse_cache.pkl")
         self.all_files = self.files + self.ctx_files
         self.hash_files = self.all_files + self.detc_files
-        self.args_sig = [_PIPELINE_VER, a.raw, a.part, a.context, a.date, self.eff_date, a.detc, bool(a.no_lean), bool(a.no_sem)]
+        # 마지막 칸은 명사구 층(kiwipiepy)이 켜졌는지. 환경만 바뀌어도 결과가 달라지므로 증분 판정에 넣는다 (#84).
+        import knp as _knp
+        self.np_layer = None if a.no_sem else bool(_knp.available())
+        self.args_sig = [_PIPELINE_VER, a.raw, a.part, a.context, a.date, self.eff_date, a.detc, bool(a.no_lean), bool(a.no_sem),
+                         self.np_layer]
         self.outputs_ok = None   # stage_prepare 에서 채운다
         self.cur_fsha_pre = None  # 원문 파일 → sha256 (미리 계산한 것)
         self.laws, self.bad, self.dup, self.files_sha256, self.nfuture = [], [], [], {}, 0
@@ -1331,6 +1335,10 @@ def stage_prepare(b):
     """출력 디렉터리를 만들고, 이전 출력이 다 있는지 본다."""
     os.makedirs(b.out, exist_ok=True)
     b.outputs_ok = _outputs_ready(b.out, b.a.no_sem, b.a.no_lean)
+    if b.np_layer is False:
+        import knp as _knp
+        print(f"[주의] 명사구 층 꺼짐: kiwipiepy=={_knp.KIWI_VERSION} 를 불러오지 못했습니다 "
+              f"(python3 -I 는 사용자 사이트 패키지를 보지 않습니다). 결과가 명사구 층이 켜진 빌드와 다릅니다.", file=sys.stderr)
 
 def stage_fast_unchanged(b):
     """초고속 증분 무변경 경로: XML 전체 파싱과 resolve 전에 원문 sha256 만 병렬 비교하여
@@ -1563,6 +1571,8 @@ def stage_sem(b):
     rep = b.rep = S.coverage(total, errs)
     print(f"[5 sem] 문장·항목 {rep['units']}개 중 {rep['parsed']}개를 IR 로 ({rep['coverage']*100:.2f}%), "
           f"모호 {rep['ambiguous']}개, 캐시 재사용 법령 {cached}, 법령 오류 {len(errs)}  ({time.time()-t0:.0f}초)")
+    if b.np_layer is False:
+        print("        명사구 층 꺼짐 (kiwipiepy 없음, coverage.json np_layer=false)")
     for u, c in rep["by_unit"].items():
         print(f"        {u:8s} {c['ok']:>9} / {c['ok']+c['fail']:<9} {c['rate']*100:6.2f}%")
     print("        실패 사유: " + ", ".join(f"{k} {v}" for k, v in rep["fail_reason"].items()))

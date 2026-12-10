@@ -111,7 +111,7 @@ def find_targets(spec, meta):
 # ---------------------------------------------------------------- 기준 빌드 읽기
 def load_base(base):
     """전체 빌드 출력(state.json, _parse_cache.pkl)에서 간선, 문서 메타, ID→파일, 그 빌드의 인자를 읽는다.
-    인자는 klawc args_sig: [판, raw, part, context, date, eff_date, detc, no_lean, no_sem]."""
+    인자는 klawc args_sig: [판, raw, part, context, date, eff_date, detc, no_lean, no_sem, np_layer]."""
     import klawc, ksemcheck
     sp = os.path.join(base, "state.json")
     if not os.path.exists(sp):
