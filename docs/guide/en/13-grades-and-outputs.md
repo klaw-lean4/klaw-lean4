@@ -3,12 +3,13 @@ id: grades-and-outputs
 order: 13
 lang: en
 title: Grades and Output Files
-summary: Exact definitions of Grades A, B, C, and M, all JSON/JSONL output files, review cards and snapshot diffs via render_review.py, and the human source-text review workflow.
+summary: Exact definitions of Grades A, B, C, and M, pipeline and build outputs, annex fine-row provenance, review cards, and source-text review.
 updated: 2026-12-10
-basis_commit: a43b421102dd
+basis_commit: 2d5c41d4b3e9
 sources:
   - docs/REVIEW.md
   - ksem/klawc.py
+  - ksem/kbuild.py
   - ksem/ksemcheck.py
   - scripts/render_review.py
   - ksem/merge_report.py
@@ -41,6 +42,9 @@ Grade M signals are kept in reports and **not** filed as GitHub issues. Human re
 - `conflicts.jsonl` & `conflict_groups.jsonl`: conflict candidates (B/C) and article-pair groups (`n`-th line = `pair_group n`).
 - `resolved.jsonl`: pairs resolved by certificates, markers, `fit`, *lex specialis*, restrictors, or windows.
 - `quantity_conflicts.jsonl`, `definition_conflicts.jsonl`, `typing.jsonl`, `fines.jsonl`, `farkas_conflicts.jsonl`, `brackets.jsonl`, `caps.jsonl`, `incremental.json`, `check_symbols.json`.
+- `build_stages.json`: per-stage durations and completion state from `klawc.py`.
+- `build_status.json`: plan, commands, exit codes, and result for `kbuild.py` full/slice runs.
+- Annex fine rows in `fines.jsonl` include provenance such as `row`, `row_caps`, `src`, `amb_reason`, and `para_fallback`; these fields expose heuristic matches rather than changing the C grade.
 - `ast/*.json`, `sem/*.jsonl`, `shards/*.jsonl`: intermediate caches and shards.
 
 ## 3. Review Cards & Human Review (`scripts/render_review.py`, `docs/REVIEW.md`)

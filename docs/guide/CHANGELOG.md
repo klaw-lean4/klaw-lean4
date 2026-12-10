@@ -5,6 +5,8 @@ Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
 ## 2026-12-10
 
+- [전체 / all] 현재 develop `2d5c41d4b3e9`를 기준으로 영향 장을 다시 대조했습니다. 법령 종류의 가장 긴 이름 우선 판정, 행정규칙 이름 인용, 전체·부분 빌드, 별표 과태료의 행별 근거, Lean 빌드 게이트, 자동 리뷰 승인 규칙과 해설서 검사 의미를 ko/en에 반영하고 `kbuild.py` 등 추적 소스를 보강했습니다. (#112)
+- [all] Re-checked affected chapters against develop `2d5c41d4b3e9`. Updated both languages for longest-kind matching, administrative-rule citations, full/slice builds, annex fine-row provenance, Lean build gates, automatic-review approval rules, and guide-check semantics; added source tracking for `kbuild.py` and related tools. (#112)
 - [전체 / all] PR #103 2차 리뷰 반영: `guide-pdf` CI는 `--strict` 대신 기본 검사(형식·짝·색인 오류만 실패, 신선도는 경고)와 `--check-pdf`(PDF 해시만 엄격 검사)를 쓰도록 바꾸고, `scripts/guide_check.py`가 `merge-base --is-ancestor`로 `basis_commit`의 조상 여부를 확인하게 했으며, squash 머지 안전성을 위해 `basis_commit`을 `develop` 커밋 `a43b421102dd`로 고정했습니다. (#98)
 - [all] Addressed PR #103 2nd review: switched `guide-pdf` CI from `--strict` to default + `--check-pdf` so staleness remains a non-fatal warning, added `merge-base --is-ancestor` check in `scripts/guide_check.py`, and kept `basis_commit` on `develop` commit `a43b421102dd` for squash-merge safety. (#98)
 - [전체·2장 / all·law-basics] PR #103 리뷰 반영: PDF를 저장소에 커밋하지 않고 `.github/workflows/guide-pdf.yml` CI 산출물로 전환(대안 1, `docs/guide/pdf/`는 `.gitignore`), `scripts/guide_check.py`의 신선도 검사에서 같은 커밋이 해당 장 파일도 함께 고친 경우를 제외, 2장에 헌법기관 규칙(대법원규칙·국회규칙·헌법재판소규칙 등)의 `LEVEL` 순위 차이를 보충, 관련 장의 `basis_commit`을 `0e101e7f697b`로 맞췄습니다. (#98)

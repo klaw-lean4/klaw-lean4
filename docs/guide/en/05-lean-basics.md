@@ -5,13 +5,15 @@ lang: en
 title: Lean and the Proof Checker
 summary: What Lean 4 is, why only its small kernel needs to be trusted, how to read Lean definitions and theorems, decide vs. native_decide, banned tokens, and the #audit_axioms check.
 updated: 2026-12-10
-basis_commit: a43b421102dd
+basis_commit: 2d5c41d4b3e9
 sources:
   - lean/KLawC/AuditCmd.lean
   - lean/KLawC/Audit.lean
   - lean/lakefile.toml
   - lean/lean-toolchain
   - scripts/check.sh
+  - scripts/lake_gate.sh
+  - tests/test_check_gate.sh
   - docs/reading/lean.md
 keywords:
   - Lean 4
@@ -61,6 +63,8 @@ Checking `2^n` truth assignments (`consistent_of_check`) works up to 12 atoms (`
 
 1. **Token scan** (step 1): forbids `sorry`, `admit`, `native_decide`, `+native`, `axiom`, `implemented_by`, `@[extern`, `unsafe`, `debug.skipKernelTC`, `ofReduceBool`, `sorryAx`, `partial def/instance/theorem/abbrev`, and `Lean.trustCompiler` in Lean sources and Python generators, and restricts `opaque` to `Core/OpenTexture.lean` (step 2).
 2. **Semantic axiom audit** (`lean/KLawC/AuditCmd.lean`, `Audit.lean`): `#audit_axioms` inspects every declaration in `KLawC` (including `private` ones) and fails the build if any declaration uses an axiom outside Lean's three standard axioms: `propext`, `Classical.choice`, and `Quot.sound`.
+
+`scripts/check.sh` does not trust a log line alone: the shared `scripts/lake_gate.sh` checks the process exit code, build-completion marker, errors/`sorry`, and axiom-audit results. It also replays the kernel and primary generated sample with `leanchecker --fresh`. `tests/test_check_gate.sh` injects faults into kernel and generated-project copies to verify that the gate rejects them.
 
 ## 7. What Lean Does NOT Guarantee
 

@@ -5,7 +5,7 @@ lang: ko
 title: 규범 충돌 검사와 해소
 summary: 같은 주체·행위에 반대 양상을 주는 규범 쌍을 찾고, 배타 조건·단서·특칙·적합·위임 범위·특별법·한정어·구간으로 걸러 낸 뒤 남은 후보를 B·C 등급과 Lean 정리로 내는 과정을 단계별로 설명합니다. 정의 충돌과 법률유보 후보도 다룹니다.
 updated: 2026-12-10
-basis_commit: a43b421102dd
+basis_commit: 2d5c41d4b3e9
 sources:
   - ksem/ksemcheck.py
   - lean/KLawC/Core/Deontic.lean

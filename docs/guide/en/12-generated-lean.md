@@ -5,7 +5,7 @@ lang: en
 title: Reading Generated Lean Code
 summary: Layout of the generated <out>/lean/KLawC/ project—24 Laws buckets, 12 Refs buckets, Checks prefixes, Brackets, Caps, 400-module Shards with #audit_axioms, and check_symbols.json.
 updated: 2026-12-10
-basis_commit: a43b421102dd
+basis_commit: 2d5c41d4b3e9
 sources:
   - ksem/klawc.py
   - ksem/ksemcheck.py

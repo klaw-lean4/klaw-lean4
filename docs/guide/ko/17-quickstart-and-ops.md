@@ -3,13 +3,14 @@ id: quickstart-and-ops
 order: 17
 lang: ko
 title: 직접 실행해 보기
-summary: Python과 Lean 4 환경을 준비하고, 전체 검사(check.sh), 견본 실행, 세분도·충실도·왕복 측정, 두 구현 교차 검증, 검토 카드 생성, 그리고 이 해설서를 갱신·PDF 빌드하는 명령을 정리합니다.
+summary: Python과 Lean 4 환경, 전체·부분 빌드, 검사(check.sh), 측정·교차 검증, 검토 카드, 해설서 PDF 갱신 명령을 정리합니다.
 updated: 2026-12-10
-basis_commit: a43b421102dd
+basis_commit: 2d5c41d4b3e9
 sources:
   - README.md
   - scripts/check.sh
   - ksem/klawc.py
+  - ksem/kbuild.py
   - compiler/build.py
   - ksem/merge_report.py
   - scripts/render_review.py
@@ -110,6 +111,15 @@ python3 ksem/klawc.py all --raw /path/to/body --out /tmp/part0 --part 0/8
 python3 ksem/klawc.py all --raw /path/to/body --out /tmp/out --incremental
 ```
 
+스냅샷에 있는 법률·행정규칙·자치법규를 정해진 순서로 빌드하거나 일부 법령만 확인하려면 `ksem/kbuild.py`를 씁니다.
+
+```bash
+python3 ksem/kbuild.py full --snap /path/to/snapshot --out /tmp/full
+python3 ksem/kbuild.py slice --base /tmp/full/law --target "개인정보 보호법 시행령" --out /tmp/part --dry-run
+```
+
+`full`은 법률·행정규칙을 함께 빌드한 뒤 자치법규를 상위 법률 문맥과 빌드합니다. `slice`는 대상을 포함해 인용하는 같은 위계·상위 위계 문서와 이름상 부모 법령을 따라가며, `--down`은 대상을 직접 인용하는 문서도 추가합니다. 계획은 `--dry-run`으로 확인할 수 있습니다.
+
 ## 7. 이 해설서를 갱신하고 PDF로 만들기
 
 코드를 수정한 뒤 어느 장을 다시 봐야 하는지 확인하고, 색인과 PDF를 다시 만듭니다.
@@ -124,8 +134,10 @@ python3 scripts/guide_check.py --write
 # 한국어·영어 PDF 다시 만들기 (docs/guide/pdf/)
 python3 scripts/guide_build.py
 
-# 형식·색인·신선도·PDF 최신 여부 모두 검사
-python3 scripts/guide_check.py --strict
+# 형식·ko/en 짝·색인 검사 (신선도는 경고)
+python3 scripts/guide_check.py
+# 생성된 PDF의 원문 해시 검사
+python3 scripts/guide_check.py --check-pdf
 ```
 
-이 명령들의 자세한 규칙은 `docs/guide/MAINTAINING.md`에 있습니다.
+`--strict`는 신선도 경고까지 실패로 처리할 때만 사용합니다. 각 검사와 기준 커밋 규칙은 `docs/guide/MAINTAINING.md`에 있습니다.

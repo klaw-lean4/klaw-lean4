@@ -29,8 +29,8 @@
     "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "a43b421102dd",
-    "en": "a43b421102dd"
+    "ko": "2d5c41d4b3e9",
+    "en": "2d5c41d4b3e9"
    },
    "sources": [
     "README.md",
@@ -69,8 +69,8 @@
     "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "a43b421102dd",
-    "en": "a43b421102dd"
+    "ko": "2d5c41d4b3e9",
+    "en": "2d5c41d4b3e9"
    },
    "sources": [
     "README.md",
@@ -112,12 +112,13 @@
     "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "a43b421102dd",
-    "en": "a43b421102dd"
+    "ko": "2d5c41d4b3e9",
+    "en": "2d5c41d4b3e9"
    },
    "sources": [
     "ksem/kfine.py",
     "ksem/klawc.py",
+    "ksem/ksemcheck.py",
     "lean/KLawC/Core/Level.lean"
    ],
    "keywords": {
@@ -213,8 +214,8 @@
     "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "a43b421102dd",
-    "en": "a43b421102dd"
+    "ko": "2d5c41d4b3e9",
+    "en": "2d5c41d4b3e9"
    },
    "sources": [
     "docs/RIGOR.md",
@@ -269,8 +270,8 @@
     "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "a43b421102dd",
-    "en": "a43b421102dd"
+    "ko": "2d5c41d4b3e9",
+    "en": "2d5c41d4b3e9"
    },
    "sources": [
     "docs/reading/lean.md",
@@ -278,7 +279,9 @@
     "lean/KLawC/AuditCmd.lean",
     "lean/lakefile.toml",
     "lean/lean-toolchain",
-    "scripts/check.sh"
+    "scripts/check.sh",
+    "scripts/lake_gate.sh",
+    "tests/test_check_gate.sh"
    ],
    "keywords": {
     "ko": [
@@ -307,8 +310,8 @@
     "en": "A Tour of the Pipeline"
    },
    "summary": {
-    "ko": "원문 XML이 Lean 정리가 되기까지 klaw가 거치는 단계를 실행 로그의 단계 이름 순서대로 따라가고, 단계마다 무엇이 입력되고 무엇이 나오는지 설명합니다.",
-    "en": "Following klaw's main command step by step—from raw law.go.kr XML through parsing, citation linking, structural checks, sentence parsing, semantic checks, Lean code generation, and lake build."
+    "ko": "원문 XML이 Lean 정리가 되기까지의 파이프라인과 전체 스냅샷 빌드·부분 슬라이스 실행을 설명합니다.",
+    "en": "The pipeline from raw law.go.kr XML through Lean verification, plus full snapshot builds and targeted slices."
    },
    "files": {
     "ko": "docs/guide/ko/06-pipeline.md",
@@ -319,11 +322,12 @@
     "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "a43b421102dd",
-    "en": "a43b421102dd"
+    "ko": "2d5c41d4b3e9",
+    "en": "2d5c41d4b3e9"
    },
    "sources": [
     "compiler/README.md",
+    "ksem/kbuild.py",
     "ksem/klawc.py",
     "ksem/ksem.py",
     "ksem/ksemcheck.py",
@@ -367,8 +371,8 @@
     "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "a43b421102dd",
-    "en": "a43b421102dd"
+    "ko": "2d5c41d4b3e9",
+    "en": "2d5c41d4b3e9"
    },
    "sources": [
     "compiler/resolve.py",
@@ -417,8 +421,8 @@
     "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "a43b421102dd",
-    "en": "a43b421102dd"
+    "ko": "2d5c41d4b3e9",
+    "en": "2d5c41d4b3e9"
    },
    "sources": [
     "ksem/_ksem_fast.c",
@@ -474,8 +478,8 @@
     "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "a43b421102dd",
-    "en": "a43b421102dd"
+    "ko": "2d5c41d4b3e9",
+    "en": "2d5c41d4b3e9"
    },
    "sources": [
     "ksem/ksemcheck.py",
@@ -515,8 +519,8 @@
     "en": "Numeric Checks"
    },
    "summary": {
-    "ko": "수치 구간 불일치, 과태료 상한, 기한 모순(Farkas 인증서), 누진 구간표, 위임 한도 다섯 가지 수치 검사가 무엇을 비교하고 어떤 Lean 정리로 확인되는지, 오탐을 줄이려고 무엇을 비교하지 않는지 설명합니다.",
-    "en": "How klaw verifies numeric interval mismatches, administrative fine ceilings, deadline contradictions (Farkas certificates), progressive tax/rate brackets, and delegation caps—and how false positives are filtered."
+    "ko": "수치 구간 불일치, 과태료 상한, 기한 모순(Farkas 인증서), 누진 구간표, 위임 한도 다섯 가지 수치 검사와 별표 과태료의 행별 근거 추적을 설명합니다.",
+    "en": "How klaw verifies numeric intervals, fine ceilings, deadline contradictions, progressive brackets, delegation caps, and traces fine-table ceilings to individual rows."
    },
    "files": {
     "ko": "docs/guide/ko/10-numeric-checks.md",
@@ -527,8 +531,8 @@
     "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "a43b421102dd",
-    "en": "a43b421102dd"
+    "ko": "2d5c41d4b3e9",
+    "en": "2d5c41d4b3e9"
    },
    "sources": [
     "ksem/analysis.py",
@@ -649,8 +653,8 @@
     "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "a43b421102dd",
-    "en": "a43b421102dd"
+    "ko": "2d5c41d4b3e9",
+    "en": "2d5c41d4b3e9"
    },
    "sources": [
     "ksem/kcap.py",
@@ -687,8 +691,8 @@
     "en": "Grades and Output Files"
    },
    "summary": {
-    "ko": "발견 등급 A·B·C·M의 정확한 의미, 파이프라인이 출력 디렉터리에 만드는 모든 JSON·JSONL 파일, 검토 카드와 스냅샷 차이 보고서, 그리고 Lean을 몰라도 참여할 수 있는 원문 대조 검토 흐름을 설명합니다.",
-    "en": "Exact definitions of Grades A, B, C, and M, all JSON/JSONL output files, review cards and snapshot diffs via render_review.py, and the human source-text review workflow."
+    "ko": "발견 등급 A·B·C·M, 파이프라인·전체/부분 빌드의 출력 파일, 과태료 행별 근거 정보, 검토 카드와 원문 대조 검토 흐름을 설명합니다.",
+    "en": "Exact definitions of Grades A, B, C, and M, pipeline and build outputs, annex fine-row provenance, review cards, and source-text review."
    },
    "files": {
     "ko": "docs/guide/ko/13-grades-and-outputs.md",
@@ -699,11 +703,12 @@
     "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "a43b421102dd",
-    "en": "a43b421102dd"
+    "ko": "2d5c41d4b3e9",
+    "en": "2d5c41d4b3e9"
    },
    "sources": [
     "docs/REVIEW.md",
+    "ksem/kbuild.py",
     "ksem/klawc.py",
     "ksem/ksemcheck.py",
     "ksem/merge_report.py",
@@ -797,15 +802,17 @@
     "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "a43b421102dd",
-    "en": "a43b421102dd"
+    "ko": "2d5c41d4b3e9",
+    "en": "2d5c41d4b3e9"
    },
    "sources": [
     "docs/RIGOR.md",
     "docs/ROADMAP.md",
     "scripts/check.sh",
+    "scripts/lake_gate.sh",
     "tests/test_audit_counterexamples.py",
-    "tests/test_benchmark.py"
+    "tests/test_benchmark.py",
+    "tests/test_check_gate.sh"
    ],
    "keywords": {
     "ko": [
@@ -845,8 +852,8 @@
     "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "a43b421102dd",
-    "en": "a43b421102dd"
+    "ko": "2d5c41d4b3e9",
+    "en": "2d5c41d4b3e9"
    },
    "sources": [
     ".github/REVIEW_TEMPLATE.md",
@@ -882,8 +889,8 @@
     "en": "Running It Yourself"
    },
    "summary": {
-    "ko": "Python과 Lean 4 환경을 준비하고, 전체 검사(check.sh), 견본 실행, 세분도·충실도·왕복 측정, 두 구현 교차 검증, 검토 카드 생성, 그리고 이 해설서를 갱신·PDF 빌드하는 명령을 정리합니다.",
-    "en": "Prerequisites (Python 3.12+, Lean 4 v4.35.0), running check.sh, sample builds, granularity/fidelity/roundtrip, dual-linker cross-checks, review cards, and maintaining/building this guide."
+    "ko": "Python과 Lean 4 환경, 전체·부분 빌드, 검사(check.sh), 측정·교차 검증, 검토 카드, 해설서 PDF 갱신 명령을 정리합니다.",
+    "en": "Prerequisites, full and targeted builds, check.sh, measurements and cross-checks, review cards, and maintaining/building this guide."
    },
    "files": {
     "ko": "docs/guide/ko/17-quickstart-and-ops.md",
@@ -894,12 +901,13 @@
     "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "a43b421102dd",
-    "en": "a43b421102dd"
+    "ko": "2d5c41d4b3e9",
+    "en": "2d5c41d4b3e9"
    },
    "sources": [
     "README.md",
     "compiler/build.py",
+    "ksem/kbuild.py",
     "ksem/klawc.py",
     "ksem/merge_report.py",
     "scripts/check.sh",
@@ -995,13 +1003,14 @@
     "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "a43b421102dd",
-    "en": "a43b421102dd"
+    "ko": "2d5c41d4b3e9",
+    "en": "2d5c41d4b3e9"
    },
    "sources": [
     "AGENTS.md",
     "README.md",
     "docs/RIGOR.md",
+    "ksem/kbuild.py",
     "lean/KLawC/Core/Deontic.lean",
     "lean/KLawC/Core/Refs.lean"
    ],
@@ -1036,15 +1045,17 @@
     "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "a43b421102dd",
-    "en": "a43b421102dd"
+    "ko": "2d5c41d4b3e9",
+    "en": "2d5c41d4b3e9"
    },
    "sources": [
     "AGENTS.md",
     "README.md",
     "docs/REVIEW.md",
     "docs/RIGOR.md",
-    "docs/guide/MAINTAINING.md"
+    "docs/guide/MAINTAINING.md",
+    "scripts/guide_build.py",
+    "scripts/guide_check.py"
    ],
    "keywords": {
     "ko": [
@@ -1133,6 +1144,12 @@
   "ksem/karith.py": [
    "numeric-checks"
   ],
+  "ksem/kbuild.py": [
+   "glossary",
+   "grades-and-outputs",
+   "pipeline",
+   "quickstart-and-ops"
+  ],
   "ksem/kcap.py": [
    "generated-lean",
    "numeric-checks"
@@ -1159,6 +1176,7 @@
   "ksem/ksemcheck.py": [
    "generated-lean",
    "grades-and-outputs",
+   "law-basics",
    "legal-reasoning",
    "norm-checks",
    "numeric-checks",
@@ -1317,10 +1335,16 @@
    "trust-and-limits"
   ],
   "scripts/guide_build.py": [
+   "faq",
    "quickstart-and-ops"
   ],
   "scripts/guide_check.py": [
+   "faq",
    "quickstart-and-ops"
+  ],
+  "scripts/lake_gate.sh": [
+   "lean-basics",
+   "trust-and-limits"
   ],
   "scripts/render_review.py": [
    "grades-and-outputs",
@@ -1339,6 +1363,10 @@
    "trust-and-limits"
   ],
   "tests/test_benchmark.py": [
+   "trust-and-limits"
+  ],
+  "tests/test_check_gate.sh": [
+   "lean-basics",
    "trust-and-limits"
   ],
   "tests/test_perf_equiv.py": [

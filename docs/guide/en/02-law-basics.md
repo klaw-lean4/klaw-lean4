@@ -5,10 +5,11 @@ lang: en
 title: Statutory Basics
 summary: Korean legal hierarchy, the article-paragraph-subparagraph-item tree, citations, mutatis mutandis (junyong), delegation, definitions, provisos (danseo), and statutory reservation explained for non-lawyers.
 updated: 2026-12-10
-basis_commit: a43b421102dd
+basis_commit: 2d5c41d4b3e9
 sources:
   - lean/KLawC/Core/Level.lean
   - ksem/klawc.py
+  - ksem/ksemcheck.py
   - ksem/kfine.py
 keywords:
   - hierarchy
@@ -54,6 +55,8 @@ klaw encodes this in `lean/KLawC/Core/Level.lean` as an enumeration `Level`, ass
 Items with the same rank (such as Prime Ministerial and Ministerial Rules) have no ordering between them. `Level.above` is proved irreflexive and transitive.
 
 Constitutional-organ rules (Supreme Court, National Assembly, Constitutional Court, National Election Commission, and Board of Audit and Inspection rules) are mapped to `rank` 3 in `ksem/ksemcheck.py` (`LEVEL`), while the independent front-end `compiler/backend.py` (`LEVEL`) maps Supreme Court, National Assembly, and Constitutional Court rules to `rank` 2.
+
+When kind names contain one another, `level_of` first checks an exact kind and then tries partial matches from longest to shortest. This prevents `Constitutional Court Rule` (`헌법재판소규칙`) from being classified as `Constitution` (`헌법`).
 
 ### Law Families
 

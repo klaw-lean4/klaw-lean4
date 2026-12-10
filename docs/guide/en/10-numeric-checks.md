@@ -3,9 +3,9 @@ id: numeric-checks
 order: 10
 lang: en
 title: Numeric Checks
-summary: How klaw verifies numeric interval mismatches, administrative fine ceilings, deadline contradictions (Farkas certificates), progressive tax/rate brackets, and delegation caps—and how false positives are filtered.
+summary: How klaw verifies numeric intervals, fine ceilings, deadline contradictions, progressive brackets, delegation caps, and traces fine-table ceilings to individual rows.
 updated: 2026-12-10
-basis_commit: a43b421102dd
+basis_commit: 2d5c41d4b3e9
 sources:
   - ksem/ksemcheck.py
   - ksem/kfine.py
@@ -48,7 +48,9 @@ An initial run on 4,506 statutes produced 702 candidates—all false positives o
 
 ## 2. Administrative Fine Ceilings (`kfine.py`, `Checks/W*`, `P*`)
 
-`kfine.py` checks ordinance and decree fines (both main text and annex tables) against ceilings in priority order: (1) explicitly cited Act fine cap, (2) Local Autonomy Act Art. 156(2) (500,000 KRW or 5× evaded amount), (3) Local Autonomy Act Art. 34(1) (10 million KRW). Compliant items are batched (400 per `W*` file) via `Fine.all_within`; excesses emit `Fine.over` (`P*`, Grade C because fine-to-cap pairing uses stem matching).
+`kfine.py` checks ordinance and decree fines (both main text and annex tables) against ceilings in priority order: (1) explicitly cited Act fine cap, (2) Local Autonomy Act Art. 156(2) (500,000 KRW or 5× evaded amount), (3) Local Autonomy Act Art. 34(1) (10 million KRW). Compliant items are batched (400 per `W*` file) via `Fine.all_within`; excesses emit `Fine.over` (`P*`).
+
+For annex tables, the cited statute in the amount's row is preferred. A citation that names a paragraph uses that paragraph's cap; if no cap is found there but one exists in the article, the fallback is recorded as `para_fallback`. If a row has multiple cited articles, the amount line's citation is preferred; otherwise the nearest citation above it is used and marked `ambiguous` with `amb_reason: ["near-line"]`. When the selected row cites articles with different caps, the largest cap is used and `amb_reason: ["caps-differ"]` is recorded. The pairing still involves heuristics, so an excess remains Grade C.
 
 ## 3. Deadline Contradictions (`deadlines`, `Checks/Z*.lean`)
 

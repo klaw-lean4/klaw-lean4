@@ -5,13 +5,15 @@ lang: ko
 title: 신뢰 경계와 한계
 summary: klaw에서 무엇을 믿고(신뢰 기반) 무엇을 의심해야 하는지, 왜 '확정 모순 0건'이 곧 '법에 모순이 없음'을 뜻하지 않는지, 읽기 절단과 세분도, 판례 영역, 현재 연결되지 않은 기능을 솔직하게 설명합니다.
 updated: 2026-12-10
-basis_commit: a43b421102dd
+basis_commit: 2d5c41d4b3e9
 sources:
   - docs/RIGOR.md
   - docs/ROADMAP.md
   - scripts/check.sh
+  - scripts/lake_gate.sh
   - tests/test_audit_counterexamples.py
   - tests/test_benchmark.py
+  - tests/test_check_gate.sh
 keywords:
   - 신뢰 기반
   - TCB
@@ -106,14 +108,15 @@ README와 `docs/RIGOR.md`의 결과에서 지금까지 확정 충돌(B 등급)�
 | 2 | `opaque`가 `Core/OpenTexture.lean` 밖에는 없는지 검사 |
 | 3 | `KLawC` 아래 모든 모듈이 루트에서 import되는지 검사 |
 | 4 | 파이썬 단위·회귀·감사 반례·분석·벤치마크·C 동치·세법·과태료·충실도 시험 12종 실행 |
-| 5 | `lean/` 빌드 + 공리 감사 (`axiom audit ok`) + `sorry` 경고 확인 |
-| 6, 6b, 6c | 세 가지 견본(`sample`, `sample_tax`, `sample_checks`)으로 끝에서 끝까지 실행, 생성 프로젝트 빌드·감사, 재현율(2년 vs 3년 B등급, 경계 불일치 M, 한도 위반, `F·I·P·R·S·T·V` 생성), 왕복, 교차 검증 리포트, 검토 카드 확인 |
+| 5 | `lake_gate.sh`로 종료 코드·빌드 완료·오류·`sorry`·공리 감사 확인, 커널을 `leanchecker --fresh`로 재검사 |
+| 6, 6b, 6c | 세 견본 생성 프로젝트의 빌드·샤드별 감사, 기본 견본의 `leanchecker --fresh` 재검사, 재현율·왕복·교차 검증·검토 카드 확인 |
+| 6d | 커널·생성 프로젝트 사본에 결함을 넣어 빌드 게이트가 거부하는지 변이 시험 |
 | 7 | `pilot/` 시범판 빌드 |
 | 7b, 7c | 파이썬 Farkas 인증서와 Datalog 결과를 Lean 커널이 다시 확인 |
 | 8 | `-- REVIEW` 태그마다 `#이슈번호`가 있는지 검사 |
 | 9 | Lean 경고 수집 (`lean/.lake/warnings.txt`) |
 
-여기에 더해 CI(`.github/workflows/ci.yml`)는 `lake env leanchecker --fresh KLawC`로 커널 재검사를 수행하고, `tests/test_audit_counterexamples.py`는 과거 감사에서 발견된 건전성 약점(`[C1]`–`[C8]`)이 다시 돌아오지 않도록 고정합니다.
+여기에 더해 CI(`.github/workflows/ci.yml`)는 `lake env leanchecker --fresh KLawC`로 커널 재검사를 수행하고, `tests/test_audit_counterexamples.py`는 과거 감사에서 발견된 건전성 약점(`[C1]`–`[C8]`)이 다시 돌아오지 않도록 고정합니다. `lake_gate.sh` 자체의 실패 감지는 `tests/test_check_gate.sh`가 변이 시험으로 확인합니다.
 
 ## 정리
 

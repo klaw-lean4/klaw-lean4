@@ -5,13 +5,15 @@ lang: ko
 title: 자주 묻는 질문
 summary: LLM을 쓰지 않는 이유, '확정 모순 0건'의 의미, 법률가와의 관계, 원문 데이터가 없는 이유, 등급, 두 링커, 읽기 절단, 기여 방법 등 자주 나오는 질문에 답합니다.
 updated: 2026-12-10
-basis_commit: a43b421102dd
+basis_commit: 2d5c41d4b3e9
 sources:
   - README.md
   - docs/RIGOR.md
   - AGENTS.md
   - docs/REVIEW.md
   - docs/guide/MAINTAINING.md
+  - scripts/guide_check.py
+  - scripts/guide_build.py
 keywords:
   - FAQ
   - 질문
@@ -60,4 +62,4 @@ C 등급은 "원문과 대조해 검토해 볼 후보"이지 확정된 오류가
 
 ### Q9. 코드가 바뀌면 이 해설서도 자동으로 바뀌나요?
 
-본문이 자동으로 바뀌지는 않지만, **어느 장을 고쳐야 하는지는 자동으로 찾을 수 있습니다.** 각 장 머리말의 `sources` 목록과 `basis_commit`을 `python3 scripts/guide_check.py --affected`가 비교해, 수정된 소스를 설명하는 장을 바로 알려 줍니다. 장을 고친 뒤 `--write`로 색인(`docs/guide/index.json`)과 차례를 갱신하고, `scripts/guide_build.py`로 PDF를 다시 만듭니다(`docs/guide/MAINTAINING.md`).
+본문이 자동으로 바뀌지는 않지만, **어느 장을 다시 읽을지는 자동으로 찾을 수 있습니다.** `python3 scripts/guide_check.py --affected`는 지정한 기준(기본값 `origin/develop`) 이후 바뀐 소스와 장 머리말의 `sources`를 대조합니다. 별도로 기본 검사는 `basis_commit` 이후 설명 대상 소스의 변경을 신선도 경고로 냅니다. 장을 갱신한 뒤 `--write`로 색인·차례를 만들고 PDF를 다시 빌드합니다. 기본 검사는 형식·짝·색인 오류만 실패로 처리하고, `--check-pdf`는 PDF 원문 해시를 확인합니다. `--strict`는 신선도 경고까지 실패로 만들 때 사용합니다(`docs/guide/MAINTAINING.md`).

@@ -5,7 +5,7 @@ lang: ko
 title: 기여와 협업 규칙
 summary: Lean을 몰라도 참여하는 방법, 실행 파이프라인에서 LLM을 금지하는 규칙과 유일한 예외, 아이디어→이슈→PR 흐름, 브랜치 이름, PR 리뷰와 자동 머지 조건을 설명합니다.
 updated: 2026-12-10
-basis_commit: a43b421102dd
+basis_commit: 2d5c41d4b3e9
 sources:
   - CONTRIBUTING.md
   - AGENTS.md
@@ -98,8 +98,8 @@ klaw 저장소는 사람 기여자와 여러 AI 에이전트가 함께 작업합
 `develop`으로 가는 PR은 다음 세 조건을 모두 채우면 마지막으로 승인한 에이전트가 squash merge할 수 있습니다(`main`은 사람이 합침).
 
 1. 서버에서 돌린 `scripts/check.sh`가 `CHECK OK`이고 CI 통과.
-2. 작성자가 아닌 다른 에이전트가 모두 Approve.
-3. 남아 있는 변경 요청(Request changes)이 0건.
+2. 자동 리뷰 에이전트 명단에서 작성 계정과 다른 에이전트가 모두 Approve해야 하며, 최소 한 명은 있어야 합니다.
+3. 명단 밖을 포함해 남아 있는 변경 요청(Request changes)이 0건이어야 합니다.
 
 **예외 (사람 승인 필수)**: Lean 커널(`lean/KLawC/Core/`, `Theories/`), 공리 감사(`Audit.lean`, `AuditCmd.lean`), CI 설정(`.github/workflows/`), `scripts/check.sh`, 규칙 문서(`AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`)를 건드리는 PR은 사람 한 명의 승인이 추가로 있어야 합니다.
 

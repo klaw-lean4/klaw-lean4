@@ -5,13 +5,15 @@ lang: en
 title: Trust Boundaries and Limitations
 summary: The Trusted Computing Base (TCB), why '0 Grade B contradictions' reflects granularity rather than perfection, readings_truncated (K=12), fidelity/roundtrip rates, open-textured areas, and check.sh stages.
 updated: 2026-12-10
-basis_commit: a43b421102dd
+basis_commit: 2d5c41d4b3e9
 sources:
   - docs/RIGOR.md
   - docs/ROADMAP.md
   - scripts/check.sh
+  - scripts/lake_gate.sh
   - tests/test_audit_counterexamples.py
   - tests/test_benchmark.py
+  - tests/test_check_gate.sh
 keywords:
   - TCB
   - limitations
@@ -41,4 +43,4 @@ On the 4,506-statute baseline (`docs/RIGOR.md` §12), only **0.2% (1 of 435)** o
 
 ## 4. `scripts/check.sh` Safety Net
 
-Before any PR merges, `scripts/check.sh` runs: (1) banned-token scan, (2) `opaque` location check, (3) root-import check, (4) 12 Python test suites, (5) `lean/` build + `#audit_axioms`, (6/6b/6c) end-to-end builds & recall checks on `sample`, `sample_tax`, and `sample_checks`, (7) `pilot/` build, (7b/7c) Farkas & Datalog kernel cross-checks, (8) `-- REVIEW: #N` tag check, and (9) Lean warning log.
+Before any PR merges, `scripts/check.sh` runs: (1) banned-token scan, (2) `opaque` location check, (3) root-import check, (4) 12 Python test suites, (5) the shared `lake_gate.sh` for exit status, build completion, errors/`sorry`, and axiom audit, plus `leanchecker --fresh` replay of the kernel, (6/6b/6c) generated-project builds and shard audits for `sample`, `sample_tax`, and `sample_checks` (the primary sample is also replayed), (6d) mutation tests proving the gate rejects injected faults, (7) `pilot/` build, (7b/7c) Farkas & Datalog kernel cross-checks, (8) `-- REVIEW: #N` tag check, and (9) Lean warning log. `tests/test_check_gate.sh` exercises the shared gate independently on copies of the kernel and a generated project.

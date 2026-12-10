@@ -5,13 +5,15 @@ lang: ko
 title: Lean과 증명 검사기
 summary: Lean 4가 무엇인지, 커널이 무엇을 보장하는지, decide와 일반 정리, 금지 토큰과 공리 감사가 왜 필요한지를 Lean을 처음 보는 독자 기준으로 설명합니다.
 updated: 2026-12-10
-basis_commit: a43b421102dd
+basis_commit: 2d5c41d4b3e9
 sources:
   - lean/KLawC/AuditCmd.lean
   - lean/KLawC/Audit.lean
   - lean/lakefile.toml
   - lean/lean-toolchain
   - scripts/check.sh
+  - scripts/lake_gate.sh
+  - tests/test_check_gate.sh
   - docs/reading/lean.md
 keywords:
   - Lean 4
@@ -194,6 +196,8 @@ cd lean && lake build          # 손으로 쓴 커널·정리·예시 빌드 + �
 ```
 
 `lake build`가 성공하고 공리 감사가 `ok`를 내면, `lean/KLawC/` 아래 모든 정리가 커널에서 확인되고 허용된 공리만 쓴다는 뜻입니다.
+
+`scripts/check.sh`는 빌드 로그의 마지막 문구만 보지 않습니다. 공통 게이트 `scripts/lake_gate.sh`가 명령 종료 코드, 빌드 완료, 오류·`sorry`, 공리 감사 결과를 확인하고, 커널과 기본 생성 견본은 `leanchecker --fresh`로 다시 검사합니다. `tests/test_check_gate.sh`는 커널·생성 프로젝트 사본에 결함을 넣어 게이트가 실패를 잡는지도 시험합니다.
 
 ## 9. Lean이 보장하지 않는 것
 

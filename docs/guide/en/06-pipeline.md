@@ -3,11 +3,12 @@ id: pipeline
 order: 6
 lang: en
 title: A Tour of the Pipeline
-summary: Following klaw's main command step by step—from raw law.go.kr XML through parsing, citation linking, structural checks, sentence parsing, semantic checks, Lean code generation, and lake build.
+summary: The pipeline from raw law.go.kr XML through Lean verification, plus full snapshot builds and targeted slices.
 updated: 2026-12-10
-basis_commit: a43b421102dd
+basis_commit: 2d5c41d4b3e9
 sources:
   - ksem/klawc.py
+  - ksem/kbuild.py
   - ksem/ksem.py
   - ksem/ksemcheck.py
   - ksem/run_all.sh
@@ -35,6 +36,7 @@ This chapter walks through every stage printed in the console log.
 ## Overview
 
 - `ksem/klawc.py`: Stages 1–4 (XML parsing, citation resolution, structural checks, structural Lean emission) and overall orchestration.
+- `ksem/kbuild.py`: full snapshot builds of statutes/admin rules/ordinances and upward-closed targeted slices.
 - `ksem/ksem.py`: Stage 5 sentence parser (lexer, lattice tagger, CFG + Earley + SPPF, S-attributed evaluation).
 - `ksem/ksemcheck.py`: Stages 5–7 orchestration, coverage, semantic checks, and `Checks/` Lean emission.
 - `ksem/knp.py`, `kfine.py`, `kcap.py`, `ktax.py`, `karith.py`: noun-phrase layer, fine ceilings, delegation caps, progressive tax tables, arithmetic expressions.
@@ -42,7 +44,7 @@ This chapter walks through every stage printed in the console log.
 ## Stage by Stage
 
 1. **`[1 parse]` XML → Article Tree**: `parse_law_xml` builds an Article/Paragraph/Subparagraph/Item tree, encodes branch articles (`3002`), reads annexes, filters by `--date` if given, records sha256, and verifies **Text-layer roundtrip** (`klawc.roundtrip`: concatenating parsed units matches raw body text modulo whitespace; 99.997% on the 29,512-statute corpus). Outputs `ast/*.json`.
-2. **`[2 resolve]` Linker**: `resolve` maps citations ("「민법」 제3조", "the same Act", "this Decree", "Arts. 1–3", aliases) to absolute addresses using nested scopes (`corpus → statute → alias → article → paragraph`, most-closely nested rule). Outcomes are `ok`, `ambiguous`, or `external`. Also collects delegation and *junyong* phrases. Cross-checked independently against `compiler/resolve.py` via `ksem/merge_report.py`.
+2. **`[2 resolve]` Linker**: `resolve` maps citations ("「민법」 제3조", "the same Act", "this Decree", "Arts. 1–3", aliases) to absolute addresses using nested scopes (`corpus → statute → alias → article → paragraph`, most-closely nested rule). Outcomes are `ok`, `ambiguous`, or `external`. Also collects delegation and *junyong* phrases. Cross-checked independently against `compiler/resolve.py` via `ksem/merge_report.py`. Unquoted administrative-rule names use a narrow match: the exact corpus title must end in a recognized suffix and be followed by the article number with whitespace only. Aliases take precedence, and duplicate titles or titles with an attached postposition are not guessed.
 3. **`[3 check]` & `[3b detc]` Structural Checks**: Detects missing/deleted citations (Grade A), duplicate articles (A), unreceived delegations (M), *junyong* cycles (M), addenda clashes, and Constitutional Court decision matches (`--detc`). Writes `faults.jsonl` and `summary.json`.
 4. **`[4 emit]`, `[4b tax]`, `[4c cap]`**: Emits `Laws/B00..B23.lean`, `Refs/R00..R11.lean`, copies the kernel (`kernel_tree`), and creates 400-module shards (`Shards/S*.lean`). Even with `--no-sem`, runs progressive bracket checks (`ktax.py` → `brackets.jsonl`, `Brackets/`) and delegation cap checks (`kcap.py` → `caps.jsonl`, `Caps.lean`).
 5. **`[5 sem]` & `[5b junyong]` Sentence Layer**: Cleans editorial tags, splits provisos and clauses, lexes citations (`⟦Rk⟧`) and predicates (`PRED_RULES`), lattice-tags words, runs Earley + SPPF (`_ksem_fast.c` with pure-Python fallback), and evaluates S-attributed semantics keeping up to `K = 12` distinct IR readings. Unparsed sentences are logged with failure reasons into `coverage.json`. Also runs `knp.py` (Kiwi 0.25.1), `resolve_anaphora`, `fold_items`, and `propagate_junyong` (`[5b junyong]`). Cached per statute in `sem/<id>.jsonl` keyed by source sha256 + grammar/C-extension hashes (`ksem/semfill.py` can pre-fill this cache).
@@ -53,3 +55,9 @@ This chapter walks through every stage printed in the console log.
 
 - `--incremental` compares `state.json` via `analysis.remembered_set` to identify changed statutes and statutes citing them, skipping work if nothing changed. `write_if_changed` avoids touching unchanged `.lean` files so `lake build` only rebuilds modified modules.
 - Common flags: `--raw`, `--out`, `--context` (parent statutes for ordinances), `--no-sem`, `--no-lean`, `--jobs`, `--part N/K`, `--detc`, `--date`.
+
+## Full Snapshot Builds and Slices
+
+`ksem/kbuild.py full --snap <snapshot> --out <out>` builds statutes and administrative rules together, then ordinances with the law build as context when present. It uses incremental runs and can optionally build the generated Lean projects with `--lake`.
+
+`ksem/kbuild.py slice --base <out>/law --target "<statute name or ID>" --out <slice-out>` selects the target and its upward closure through cited same-or-higher-tier documents, named parent statutes, and the Constitution. Documents cited by the slice but outside it are context only. `--down` also adds documents that directly cite the target; `--dry-run` prints the plan without building.
