@@ -5,7 +5,7 @@ lang: en
 title: Contributing and Workflow
 summary: How to contribute without Lean, the zero-runtime-LLM rule and gated rule-table updates, Idea → Issue → PR workflow, dev/<category>-<task> branching, PR review rules, and develop auto-merge.
 updated: 2026-12-10
-basis_commit: 0e101e7f697b
+basis_commit: a43b421102dd
 sources:
   - CONTRIBUTING.md
   - AGENTS.md

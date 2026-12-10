@@ -5,7 +5,7 @@ lang: ko
 title: 용어집
 summary: 법령, 논리·수학, Lean·검증, 컴파일러·klaw 네 영역의 용어를 쉬운 한 줄 뜻과 영어 표기, 관련 장 번호와 함께 가나다순으로 모았습니다.
 updated: 2026-12-10
-basis_commit: 0e101e7f697b
+basis_commit: a43b421102dd
 sources:
   - docs/RIGOR.md
   - README.md

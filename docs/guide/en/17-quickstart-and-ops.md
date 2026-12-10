@@ -5,7 +5,7 @@ lang: en
 title: Running It Yourself
 summary: Prerequisites (Python 3.12+, Lean 4 v4.35.0), running check.sh, sample builds, granularity/fidelity/roundtrip, dual-linker cross-checks, review cards, and maintaining/building this guide.
 updated: 2026-12-10
-basis_commit: 0e101e7f697b
+basis_commit: a43b421102dd
 sources:
   - README.md
   - scripts/check.sh

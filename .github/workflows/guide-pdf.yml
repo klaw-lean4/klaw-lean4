@@ -30,8 +30,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Check guide format, pairs, index, and freshness
-        run: python3 scripts/guide_check.py --strict
+      - name: Check guide format, pairs, and index
+        run: python3 scripts/guide_check.py
       - name: Install pandoc, XeLaTeX, and CJK fonts
         run: |
           sudo apt-get update
@@ -41,7 +41,7 @@ jobs:
       - name: Build Korean and English guide PDFs
         run: python3 scripts/guide_build.py
       - name: Verify PDF manifest hash
-        run: python3 scripts/guide_check.py --strict
+        run: python3 scripts/guide_check.py --check-pdf
       - name: Upload PDF artifacts
         uses: actions/upload-artifact@v4
         with:

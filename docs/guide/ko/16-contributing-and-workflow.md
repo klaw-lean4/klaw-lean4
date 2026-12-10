@@ -5,7 +5,7 @@ lang: ko
 title: 기여와 협업 규칙
 summary: Lean을 몰라도 참여하는 방법, 실행 파이프라인에서 LLM을 금지하는 규칙과 유일한 예외, 아이디어→이슈→PR 흐름, 브랜치 이름, PR 리뷰와 자동 머지 조건을 설명합니다.
 updated: 2026-12-10
-basis_commit: 0e101e7f697b
+basis_commit: a43b421102dd
 sources:
   - CONTRIBUTING.md
   - AGENTS.md

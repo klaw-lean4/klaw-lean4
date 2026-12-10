@@ -5,7 +5,7 @@ lang: ko
 title: 직접 실행해 보기
 summary: Python과 Lean 4 환경을 준비하고, 전체 검사(check.sh), 견본 실행, 세분도·충실도·왕복 측정, 두 구현 교차 검증, 검토 카드 생성, 그리고 이 해설서를 갱신·PDF 빌드하는 명령을 정리합니다.
 updated: 2026-12-10
-basis_commit: 0e101e7f697b
+basis_commit: a43b421102dd
 sources:
   - README.md
   - scripts/check.sh

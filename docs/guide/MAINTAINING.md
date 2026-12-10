@@ -23,6 +23,7 @@ keywords:
 ```
 
 - `updated`와 `basis_commit`은 **문장을 고친 날**이 아니라 **내용을 코드와 대조한 시점**입니다. 오탈자만 고쳤다면 바꾸지 않아도 됩니다.
+- `basis_commit`은 반드시 `develop`에 있는 커밋(`git merge-base HEAD origin/develop` 또는 `origin/develop`)을 적습니다. 작업 브랜치의 커밋을 적으면 squash 머지 뒤 `develop`의 조상이 아니게 됩니다.
 - `sources`는 ko·en 짝이 같아야 합니다. 장이 새 파일을 설명하게 되면 두 언어 모두에 넣습니다.
 
 ## 2. 코드를 바꾼 사람이 할 일
@@ -31,7 +32,7 @@ keywords:
 2. 알려 준 장을 ko·en 모두 다시 읽고, 코드와 다른 곳을 고칩니다. 고칠 것이 없으면 그대로 두어도 되지만, 대조했다는 뜻으로 `updated`·`basis_commit`을 올립니다.
 3. `CHANGELOG.md` 맨 위 날짜 아래에 한 줄을 남깁니다: `- [장 id] 무엇을 왜 고쳤는지 (#이슈)`.
 4. `python3 scripts/guide_check.py --write` 로 색인과 차례를 다시 만듭니다.
-5. `python3 scripts/guide_check.py --strict` 가 `ok`인지 확인합니다. PDF는 저장소에 커밋하지 않고(`.gitignore`), `.github/workflows/guide-pdf.yml`이 PR·머지 시 자동으로 빌드해 Actions 산출물로 올립니다. 로컬에서 직접 확인하려면 `python3 scripts/guide_build.py`를 돌립니다.
+5. `python3 scripts/guide_check.py` 가 `ok`인지 확인합니다(기본 실행과 CI는 형식·짝·색인 오류만 실패로 치고, 신선도는 경고로 보여 줍니다; PDF 빌드 뒤 CI는 `--check-pdf`로 해시 일치까지 확인하며, 로컬에서 신선도 경고까지 실패로 보려면 `--strict`를 씁니다). PDF는 저장소에 커밋하지 않고(`.gitignore`), `.github/workflows/guide-pdf.yml`이 PR·머지 시 자동으로 빌드해 Actions 산출물로 올립니다. 로컬에서 직접 확인하려면 `python3 scripts/guide_build.py`를 돌립니다.
 
 ## 3. 새 장을 더할 때
 

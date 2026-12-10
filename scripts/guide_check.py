@@ -4,9 +4,10 @@
 장(章) 문서마다 머리말(front matter)에 갱신일, 기준 커밋, 설명하는 소스 파일을 적는다.
 이 스크립트는 머리말을 하나뿐인 원본으로 보고 다음을 한다.
 
-  python3 scripts/guide_check.py            검사만 (형식·색인·목차 불일치는 실패, 신선도는 경고)
-  python3 scripts/guide_check.py --write    docs/guide/index.json 과 README 목차를 머리말에서 다시 만든다
-  python3 scripts/guide_check.py --strict   신선도 경고와 PDF 미갱신도 실패로 친다
+  python3 scripts/guide_check.py             검사만 (형식·색인·목차 불일치는 실패, 신선도·PDF는 경고)
+  python3 scripts/guide_check.py --write     docs/guide/index.json 과 README 목차를 머리말에서 다시 만든다
+  python3 scripts/guide_check.py --check-pdf PDF manifest.json 누락·해시 불일치를 실패로 (신선도는 경고 유지, CI용)
+  python3 scripts/guide_check.py --strict    신선도 경고와 PDF 미갱신도 실패로 친다
   python3 scripts/guide_check.py --affected [기준]   기준(기본 origin/develop) 이후 바뀐 소스가
                                                      설명된 장을 알려 준다 (에이전트용)
 
@@ -236,6 +237,9 @@ def staleness(chapters):
             if git("cat-file", "-e", basis + "^{commit}") is None:
                 out.append((c["file"], basis, None))
                 continue
+            if git("merge-base", "--is-ancestor", basis, "HEAD") is None:
+                out.append((c["file"], basis, "not-ancestor"))
+                continue
             log = git("log", "--format=%H\t%h %s", f"{basis}..HEAD", "--", *c["sources"])
             commits = []
             for ln in (log or "").splitlines():
@@ -277,6 +281,8 @@ def affected(chapters, base):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--write", action="store_true", help="index.json 과 README 목차를 다시 만든다")
+    ap.add_argument("--check-pdf", action="store_true",
+                    help="PDF manifest.json 누락·해시 불일치를 실패로 (신선도는 경고 유지, CI용)")
     ap.add_argument("--strict", action="store_true", help="신선도·PDF 경고도 실패로")
     ap.add_argument("--affected", nargs="?", const="origin/develop", metavar="BASE",
                     help="BASE 이후 바뀐 소스가 설명된 장을 알려 준다")
@@ -315,17 +321,26 @@ def main():
     for f, basis, commits in staleness(chapters):
         if commits is None:
             warnings.append(f"{f}: 기준 커밋 {basis} 을 이 클론에서 찾을 수 없어 신선도를 판정하지 못함")
+        elif commits == "not-ancestor":
+            warnings.append(f"{f}: 기준 커밋 {basis} 이 현재 브랜치(HEAD)의 조상이 아님 (develop 커밋으로 적어야 함)")
         else:
             warnings.append(f"{f}: 기준 커밋 {basis} 뒤에 설명 대상 소스가 바뀜 ({len(commits)}건, 최근: {commits[0]})")
+    pdf_issues = []
     man_path = os.path.join(GUIDE, "pdf", "manifest.json")
     if os.path.exists(man_path):
         man = json.load(open(man_path, encoding="utf-8"))
         for lang in LANGS:
             ent = man.get(lang)
             if not ent:
-                warnings.append(f"pdf/klaw-guide-{lang}.pdf 가 아직 만들어지지 않음 (python3 scripts/guide_build.py)")
+                pdf_issues.append(f"pdf/klaw-guide-{lang}.pdf 가 아직 만들어지지 않음 (python3 scripts/guide_build.py)")
             elif ent.get("source_sha256") != source_hash(lang):
-                warnings.append(f"pdf/klaw-guide-{lang}.pdf 가 지금 원문보다 오래됨 (python3 scripts/guide_build.py)")
+                pdf_issues.append(f"pdf/klaw-guide-{lang}.pdf 가 지금 원문보다 오래됨 (python3 scripts/guide_build.py)")
+    elif a.check_pdf:
+        pdf_issues.append("docs/guide/pdf/manifest.json 이 없음 (python3 scripts/guide_build.py)")
+    if a.check_pdf:
+        errors.extend(pdf_issues)
+    else:
+        warnings.extend(pdf_issues)
 
     for e in errors:
         print("FAIL:", e)

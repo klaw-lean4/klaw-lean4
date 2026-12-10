@@ -5,7 +5,7 @@ lang: ko
 title: 자주 묻는 질문
 summary: LLM을 쓰지 않는 이유, '확정 모순 0건'의 의미, 법률가와의 관계, 원문 데이터가 없는 이유, 등급, 두 링커, 읽기 절단, 기여 방법 등 자주 나오는 질문에 답합니다.
 updated: 2026-12-10
-basis_commit: 0e101e7f697b
+basis_commit: a43b421102dd
 sources:
   - README.md
   - docs/RIGOR.md

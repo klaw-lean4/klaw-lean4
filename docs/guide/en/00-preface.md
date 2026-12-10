@@ -5,7 +5,7 @@ lang: en
 title: Before You Read
 summary: Who this guide is for, how to read it, and the notation conventions used throughout.
 updated: 2026-12-10
-basis_commit: 0e101e7f697b
+basis_commit: a43b421102dd
 sources:
   - README.md
   - docs/guide/README.md
