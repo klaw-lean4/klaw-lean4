@@ -7,3 +7,4 @@ snap/
 *.tgz
 .env
 .venv/
+docs/guide/pdf/

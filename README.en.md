@@ -253,7 +253,7 @@ Pass real statute data via `--raw <law body directory>`. For local ordinances, p
 
 | Document | Description |
 |---|---|
-| [docs/guide/README.md](docs/guide/README.md) | Human-oriented guide for readers new to law, logic, and Lean (Korean & English, [PDF](docs/guide/pdf/klaw-guide-en.pdf)) |
+| [docs/guide/README.md](docs/guide/README.md) | Human-oriented guide for readers new to law, logic, and Lean (Korean & English; PDFs built by CI `guide-pdf`) |
 | [docs/RIGOR.md](docs/RIGOR.md) | Compiler-theory mapping, invariants, and trust boundaries |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Phase 1–4 implementation summary and known limitations |
 | [docs/REVIEW.md](docs/REVIEW.md) | Source-text review workflow (no Lean knowledge required) |

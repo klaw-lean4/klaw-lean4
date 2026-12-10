@@ -5,5 +5,7 @@ Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
 ## 2026-12-10
 
+- [전체·2장 / all·law-basics] PR #103 리뷰 반영: PDF를 저장소에 커밋하지 않고 `.github/workflows/guide-pdf.yml` CI 산출물로 전환(대안 1, `docs/guide/pdf/`는 `.gitignore`), `scripts/guide_check.py`의 신선도 검사에서 같은 커밋이 해당 장 파일도 함께 고친 경우를 제외, 2장에 헌법기관 규칙(대법원규칙·국회규칙·헌법재판소규칙 등)의 `LEVEL` 순위 차이를 보충, 관련 장의 `basis_commit`을 `0e101e7f697b`로 맞췄습니다. (#98)
+- [all / law-basics] Addressed PR #103 review: switched PDFs to CI artifacts via `.github/workflows/guide-pdf.yml` (Alternative 1, gitignored `docs/guide/pdf/`), excluded same-commit chapter updates from staleness warnings in `scripts/guide_check.py`, documented constitutional-organ rule ranks in Chapter 2, and synced `basis_commit` to `0e101e7f697b`. (#98)
 - [전체 / all] 해설서 첫 판. 한국어·영어 21개 장, 에이전트용 색인(`index.json`), 형식·신선도 검사(`scripts/guide_check.py`), PDF 빌드(`scripts/guide_build.py`)를 만들었습니다. 기준 커밋 `a43b421102dd` (develop). (#98)
 - [all] First edition: 21 chapters in Korean and English, agent index, format/freshness checker, and PDF build. Basis commit `a43b421102dd` (develop). (#98)

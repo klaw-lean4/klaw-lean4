@@ -229,10 +229,10 @@ PR을 올리기 전에 `scripts/check.sh`가 통과해야 합니다. `ksem.py`(�
   python3 scripts/guide_check.py --affected   # origin/develop 이후 바뀐 소스가 설명된 장 찾기
   # ko/·en/ 해당 장 수정, 머리말 updated·basis_commit 갱신, docs/guide/CHANGELOG.md 기록
   python3 scripts/guide_check.py --write      # index.json 과 docs/guide/README.md 목차 재생성
-  python3 scripts/guide_build.py              # docs/guide/pdf/klaw-guide-{ko,en}.pdf 재생성
-  python3 scripts/guide_check.py --strict     # 형식·ko/en 짝·색인·신선도·PDF 해시 확인
+  python3 scripts/guide_check.py --strict     # 형식·ko/en 짝·색인·신선도 확인
+  python3 scripts/guide_build.py              # 로컬에서 PDF 직접 빌드 시 (CI guide-pdf 가 산출물로 자동 생성)
   ```
-- `docs/guide/index.json`은 손으로 고치지 않고 `--write`로만 재생성합니다. `pandoc`/`xelatex`이 없는 환경이면 PR 본문에 "PDF 미갱신"을 적습니다. 자세한 규칙은 `docs/guide/MAINTAINING.md`에 있습니다.
+- `docs/guide/index.json`은 손으로 고치지 않고 `--write`로만 재생성합니다. PDF(`docs/guide/pdf/`)는 저장소에 커밋하지 않고(`.gitignore`) `.github/workflows/guide-pdf.yml`이 자동으로 빌드해 산출물로 올립니다. 자세한 규칙은 `docs/guide/MAINTAINING.md`에 있습니다.
 
 ## 작업 방식
 

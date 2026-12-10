@@ -180,9 +180,10 @@ def build_index(chapters):
         "how_to_use": [
             "소스 파일을 바꿨으면 source_to_chapters 에서 그 파일을 찾아 해당 장을 다시 읽고 고친다.",
             "장을 고쳤으면 머리말의 updated·basis_commit 을 고치고 CHANGELOG.md 에 한 줄 남긴다.",
-            "그다음 python3 scripts/guide_check.py --write 와 python3 scripts/guide_build.py 를 돌린다.",
+            "그다음 python3 scripts/guide_check.py --write 를 돌린다. PDF 는 CI(guide-pdf)가 산출물로 만든다.",
         ],
-        "pdf": {lang: f"docs/guide/pdf/klaw-guide-{lang}.pdf" for lang in LANGS},
+        "pdf_artifact": "GitHub Actions (guide-pdf)",
+        "pdf_build_cmd": "python3 scripts/guide_build.py",
         "chapters": out,
         "source_to_chapters": {k: sorted(v) for k, v in sorted(rev.items())},
     }
@@ -218,7 +219,16 @@ def source_hash(lang):
 
 
 def staleness(chapters):
-    """[(file, basis, [커밋])] — 기준 커밋 뒤에 sources 를 바꾼 커밋. 기준 커밋을 모르면 커밋 자리에 None."""
+    """[(file, basis, [커밋])] — 기준 커밋 뒤에 sources 를 바꾼 커밋. 기준 커밋을 모르면 커밋 자리에 None.
+    같은 커밋이 그 장 파일 자체도 함께 고쳤으면(문서와 소스를 한 커밋에서 함께 갱신) 낡음으로 치지 않는다."""
+    touched_cache = {}
+
+    def touched(full_h):
+        if full_h not in touched_cache:
+            out_files = git("show", "--pretty=format:", "--name-only", full_h)
+            touched_cache[full_h] = {x for x in (out_files or "").splitlines() if x}
+        return touched_cache[full_h]
+
     out = []
     for lang in LANGS:
         for c in chapters[lang]:
@@ -226,8 +236,15 @@ def staleness(chapters):
             if git("cat-file", "-e", basis + "^{commit}") is None:
                 out.append((c["file"], basis, None))
                 continue
-            log = git("log", "--format=%h %s", f"{basis}..HEAD", "--", *c["sources"])
-            commits = [x for x in (log or "").splitlines() if x]
+            log = git("log", "--format=%H\t%h %s", f"{basis}..HEAD", "--", *c["sources"])
+            commits = []
+            for ln in (log or "").splitlines():
+                if not ln.strip():
+                    continue
+                full_h, _, label = ln.partition("\t")
+                if c["file"] in touched(full_h):
+                    continue
+                commits.append(label)
             if commits:
                 out.append((c["file"], basis, commits))
     return out
@@ -301,13 +318,14 @@ def main():
         else:
             warnings.append(f"{f}: 기준 커밋 {basis} 뒤에 설명 대상 소스가 바뀜 ({len(commits)}건, 최근: {commits[0]})")
     man_path = os.path.join(GUIDE, "pdf", "manifest.json")
-    man = json.load(open(man_path, encoding="utf-8")) if os.path.exists(man_path) else {}
-    for lang in LANGS:
-        ent = man.get(lang)
-        if not ent:
-            warnings.append(f"pdf/klaw-guide-{lang}.pdf 가 아직 만들어지지 않음 (python3 scripts/guide_build.py)")
-        elif ent.get("source_sha256") != source_hash(lang):
-            warnings.append(f"pdf/klaw-guide-{lang}.pdf 가 지금 원문보다 오래됨 (python3 scripts/guide_build.py)")
+    if os.path.exists(man_path):
+        man = json.load(open(man_path, encoding="utf-8"))
+        for lang in LANGS:
+            ent = man.get(lang)
+            if not ent:
+                warnings.append(f"pdf/klaw-guide-{lang}.pdf 가 아직 만들어지지 않음 (python3 scripts/guide_build.py)")
+            elif ent.get("source_sha256") != source_hash(lang):
+                warnings.append(f"pdf/klaw-guide-{lang}.pdf 가 지금 원문보다 오래됨 (python3 scripts/guide_build.py)")
 
     for e in errors:
         print("FAIL:", e)

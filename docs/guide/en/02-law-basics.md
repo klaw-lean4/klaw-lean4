@@ -53,6 +53,8 @@ klaw encodes this in `lean/KLawC/Core/Level.lean` as an enumeration `Level`, ass
 
 Items with the same rank (such as Prime Ministerial and Ministerial Rules) have no ordering between them. `Level.above` is proved irreflexive and transitive.
 
+Constitutional-organ rules (Supreme Court, National Assembly, Constitutional Court, National Election Commission, and Board of Audit and Inspection rules) are mapped to `rank` 3 in `ksem/ksemcheck.py` (`LEVEL`), while the independent front-end `compiler/backend.py` (`LEVEL`) maps Supreme Court, National Assembly, and Constitutional Court rules to `rank` 2.
+
 ### Law Families
 
 klaw groups an Act together with its Presidential Decree and Ministerial Rules into one **law family** (`ksemcheck.family_key`). A local ordinance and its implementing local rule likewise form one family. Most semantic conflict and numeric checks compare norms **within the same family**, so unrelated statutes that happen to use the same noun are not compared blindly.

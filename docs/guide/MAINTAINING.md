@@ -31,7 +31,7 @@ keywords:
 2. 알려 준 장을 ko·en 모두 다시 읽고, 코드와 다른 곳을 고칩니다. 고칠 것이 없으면 그대로 두어도 되지만, 대조했다는 뜻으로 `updated`·`basis_commit`을 올립니다.
 3. `CHANGELOG.md` 맨 위 날짜 아래에 한 줄을 남깁니다: `- [장 id] 무엇을 왜 고쳤는지 (#이슈)`.
 4. `python3 scripts/guide_check.py --write` 로 색인과 차례를 다시 만듭니다.
-5. PDF를 만들 수 있으면 `python3 scripts/guide_build.py` 를 돌려 `pdf/`를 함께 커밋합니다. 만들 수 없는 환경이면 PR 본문에 "PDF 미갱신"이라고 적습니다. 다음에 PDF를 만드는 사람이 함께 갱신합니다(`guide_check`가 경고로 알려 줌).
+5. `python3 scripts/guide_check.py --strict` 가 `ok`인지 확인합니다. PDF는 저장소에 커밋하지 않고(`.gitignore`), `.github/workflows/guide-pdf.yml`이 PR·머지 시 자동으로 빌드해 Actions 산출물로 올립니다. 로컬에서 직접 확인하려면 `python3 scripts/guide_build.py`를 돌립니다.
 
 ## 3. 새 장을 더할 때
 

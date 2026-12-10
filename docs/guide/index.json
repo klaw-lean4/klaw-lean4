@@ -4,12 +4,10 @@
  "how_to_use": [
   "소스 파일을 바꿨으면 source_to_chapters 에서 그 파일을 찾아 해당 장을 다시 읽고 고친다.",
   "장을 고쳤으면 머리말의 updated·basis_commit 을 고치고 CHANGELOG.md 에 한 줄 남긴다.",
-  "그다음 python3 scripts/guide_check.py --write 와 python3 scripts/guide_build.py 를 돌린다."
+  "그다음 python3 scripts/guide_check.py --write 를 돌린다. PDF 는 CI(guide-pdf)가 산출물로 만든다."
  ],
- "pdf": {
-  "ko": "docs/guide/pdf/klaw-guide-ko.pdf",
-  "en": "docs/guide/pdf/klaw-guide-en.pdf"
- },
+ "pdf_artifact": "GitHub Actions (guide-pdf)",
+ "pdf_build_cmd": "python3 scripts/guide_build.py",
  "chapters": [
   {
    "id": "preface",
@@ -31,8 +29,8 @@
     "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "a43b421102dd",
-    "en": "a43b421102dd"
+    "ko": "0e101e7f697b",
+    "en": "0e101e7f697b"
    },
    "sources": [
     "README.md",
@@ -71,8 +69,8 @@
     "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "a43b421102dd",
-    "en": "a43b421102dd"
+    "ko": "0e101e7f697b",
+    "en": "0e101e7f697b"
    },
    "sources": [
     "README.md",
@@ -847,8 +845,8 @@
     "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "a43b421102dd",
-    "en": "a43b421102dd"
+    "ko": "0e101e7f697b",
+    "en": "0e101e7f697b"
    },
    "sources": [
     ".github/REVIEW_TEMPLATE.md",
@@ -896,8 +894,8 @@
     "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "a43b421102dd",
-    "en": "a43b421102dd"
+    "ko": "0e101e7f697b",
+    "en": "0e101e7f697b"
    },
    "sources": [
     "README.md",
@@ -997,8 +995,8 @@
     "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "a43b421102dd",
-    "en": "a43b421102dd"
+    "ko": "0e101e7f697b",
+    "en": "0e101e7f697b"
    },
    "sources": [
     "AGENTS.md",
@@ -1038,8 +1036,8 @@
     "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "a43b421102dd",
-    "en": "a43b421102dd"
+    "ko": "0e101e7f697b",
+    "en": "0e101e7f697b"
    },
    "sources": [
     "AGENTS.md",
