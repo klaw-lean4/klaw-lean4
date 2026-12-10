@@ -36,7 +36,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pandoc texlive-xetex texlive-latex-recommended lmodern \
+            pandoc texlive-xetex texlive-latex-recommended texlive-fonts-recommended lmodern \
             fonts-noto-cjk fonts-dejavu-core
       - name: Build Korean and English guide PDFs
         run: python3 scripts/guide_build.py
