@@ -17,7 +17,6 @@
 """
 import argparse, copy, glob, json, os, pickle, re, sys, hashlib
 from concurrent.futures import ThreadPoolExecutor
-from multiprocessing import Pool
 try:
     from lxml import etree as ET
     _HAS_LXML = True
@@ -32,6 +31,8 @@ except ImportError:
     _loads = json.loads
 from collections import defaultdict, Counter
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from kmem import Pool  # fork 전 gc.freeze (#180)
+import kmem
 import analysis
 
 CIRCLED = {c: i + 1 for i, c in enumerate("①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳㉑㉒㉓㉔㉕㉖㉗㉘㉙㉚㉛㉜㉝㉞㉟㊱㊲㊳㊴㊵㊶㊷㊸㊹㊺㊻㊼㊽㊾㊿")}
@@ -2049,23 +2050,41 @@ STAGES = [
 ]
 
 def run_build(b, stages=STAGES):
-    """단계를 차례로 돌린다. 단계마다 걸린 시간을 b.timings 에 적고 OUT/build_stages.json 에 남긴다.
+    """단계를 차례로 돌린다. 단계마다 걸린 시간과 메모리(kmem.snapshot)를 b.timings 에 적고 OUT/build_stages.json 에 남긴다.
+    파일은 단계가 끝날 때마다 다시 쓴다. OOM 으로 죽어도(SIGKILL 은 finally 를 거치지 않는다) 마지막으로 끝난 단계까지 남고,
+    "running" 이 죽기 직전에 돌던 단계다 (#178, #180).
     True 를 돌려준 단계에서 멈추고 그 단계 이름을 돌려준다(끝까지 돌면 None)."""
     import time
-    stopped = None
+    stopped = current = None
+    mem = {}  # 단계 이름 → 그 단계가 끝난 뒤 kmem.snapshot()
+
+    def save(running=None):
+        if not os.path.isdir(b.out):
+            return
+        p = b.path("build_stages.json")
+        rows = [{"name": n, "seconds": s, "mem": mem.get(n)} for n, s in b.timings]
+        st = {"stages": rows, "stopped_at": stopped,
+              "completed": stopped is not None or len(b.timings) == len(stages),
+              "running": running, "cgroup_limit": kmem.cgroup_limit()}
+        with open(p + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False, indent=1)
+        os.replace(p + ".tmp", p)
+
     try:
         for name, fn in stages:
+            current = name
+            save(running=name)
             t0 = time.time()
-            stop = fn(b)
+            with kmem.Sampler() as smp:
+                stop = fn(b)
             b.timings.append((name, round(time.time() - t0, 3)))
+            mem[name] = {**kmem.snapshot(), **smp.peak}
+            current = None
             if stop:
                 stopped = name
                 break
     finally:
-        if os.path.isdir(b.out):
-            json.dump({"stages": [{"name": n, "seconds": s} for n, s in b.timings], "stopped_at": stopped,
-                       "completed": stopped is not None or len(b.timings) == len(stages)},
-                      open(b.path("build_stages.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        save(running=current)  # 예외로 끝나면 그 단계 이름이 남는다
     return stopped
 
 def main(argv=None):
