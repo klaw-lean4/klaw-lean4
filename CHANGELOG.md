@@ -22,6 +22,7 @@
 - 해설서(`docs/guide/`, 한국어·영어, PDF는 CI 산출물).
 - CI: `check.sh`, `leanchecker` 재검사, CodeQL, 해설서 PDF, develop 머지 시 이슈 닫기, Discussions 다리.
 - 릴리스 절차: `VERSION`, 이 변경 기록, `scripts/release_check.py`, `Dockerfile`, `scripts/install.sh`, 릴리스 워크플로(#155).
+- 법령 원문 수집기 `scripts/fetch/`와 스냅샷 목록 `scripts/snapshot_manifest.py`, `data/snapshots/`. 릴리스에는 원문 대신 목록이 들어감(#155).
 
 ### 바뀜
 - 규범 충돌 후보를 조문 쌍 단위로 묶어 보고(`conflict_groups.jsonl`).
