@@ -261,6 +261,7 @@ Pass real statute data via `--raw <law body directory>`. For local ordinances, p
 | [docs/guide/README.md](docs/guide/README.md) | Human-oriented guide for readers new to law, logic, and Lean (Korean & English; PDFs built by CI `guide-pdf`) |
 | [docs/RIGOR.md](docs/RIGOR.md) | Compiler-theory mapping, invariants, and trust boundaries |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Phase 1–4 implementation summary and known limitations |
+| [docs/RELEASING.md](docs/RELEASING.md) · [CHANGELOG.md](CHANGELOG.md) | Versioning, release criteria and cadence, Linux install (container, `install.sh`), changelog (Korean) |
 | [docs/REVIEW.md](docs/REVIEW.md) | Source-text review workflow (no Lean knowledge required) |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Guide for reviewers, false-positive reporters, and code/Lean contributors |
 | [AGENTS.md](AGENTS.md) | Rules followed by both AI coding agents and human contributors |

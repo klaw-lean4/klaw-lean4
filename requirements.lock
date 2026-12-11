@@ -1,0 +1,10 @@
+# 실제로 검증한 정확한 판 (#155). 범위는 requirements.txt, 설치·이미지·CI 는 이 파일을 씁니다.
+# 판을 바꾸면 scripts/check.sh 가 CHECK OK 인지 확인하고, 같은 PR에서 이 파일을 고칩니다.
+# kiwipiepy 판은 문장층 결과(명사구 층)에 닿으므로 바꾸면 결과 경로 변경과 같이 다룹니다.
+kiwipiepy==0.25.1
+kiwipiepy_model==0.25.0
+numpy==2.5.5
+tqdm==4.70.1
+lxml==6.2.1
+orjson==3.13.0
+z3-solver==5.5.0.0

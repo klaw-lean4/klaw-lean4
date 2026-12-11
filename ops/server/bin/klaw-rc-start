@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Remote Control 호스트(`claude remote-control`)가 떠 있지 않으면 tmux 안에 띄운다.
+# 이미 떠 있으면(사람이 손으로 띄운 것 포함) 아무것도 하지 않는다. 떠 있는 것을 끄거나 다시 띄우지 않는다.
+#
+# 설정: ~/.config/klaw/rc.env
+#   RC_DIR=<Remote Control 이 쓸 폴더>   (필수)
+#   RC_TMUX=klaw-rc                       (tmux 세션 이름, 기본 klaw-rc)
+#   RC_ARGS=""                            (claude remote-control 에 넘길 인자)
+#
+# 종료 코드: 0 이미 떠 있음, 10 새로 띄움, 1 설정 오류
+# --dry-run 이면 무엇을 할지 출력만 한다.
+set -u
+CONF="${KLAW_RC_ENV:-$HOME/.config/klaw/rc.env}"
+DRY=0
+[ "${1:-}" = "--dry-run" ] && DRY=1
+
+if [ ! -r "$CONF" ]; then
+  echo "klaw-rc-start: 설정 파일 없음: $CONF" >&2
+  exit 1
+fi
+# shellcheck disable=SC1090
+. "$CONF"
+RC_TMUX="${RC_TMUX:-klaw-rc}"
+RC_ARGS="${RC_ARGS:-}"
+if [ -z "${RC_DIR:-}" ] || [ ! -d "$RC_DIR" ]; then
+  echo "klaw-rc-start: RC_DIR 이 없거나 폴더가 아님: ${RC_DIR:-}" >&2
+  exit 1
+fi
+export PATH="$HOME/.local/bin:$HOME/.elan/bin:/usr/local/bin:/usr/bin:/bin"
+
+# 내 계정에서 RC_DIR 을 작업 폴더로 쓰는 `claude remote-control` 이 있는가
+running() {
+  local pid cwd
+  for pid in $(pgrep -u "$(id -u)" -f '(^|/)claude remote-control( |$)'); do
+    cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null) || continue
+    [ "$cwd" = "$(readlink -f "$RC_DIR")" ] && return 0
+  done
+  return 1
+}
+
+if running; then
+  echo "klaw-rc-start: 이미 떠 있음"
+  exit 0
+fi
+
+# 끝나면 30초 쉬고 다시 띄운다(네트워크가 늦게 붙는 부팅 직후, 일시 오류 대비).
+LOOP="while true; do claude remote-control $RC_ARGS; echo \"[\$(date '+%F %T')] remote-control 끝남(\$?), 30초 뒤 다시\"; sleep 30; done"
+
+if tmux has-session -t "$RC_TMUX" 2>/dev/null; then
+  CMD=(tmux new-window -t "$RC_TMUX" -n rc -c "$RC_DIR" "$LOOP")
+else
+  CMD=(tmux new-session -d -s "$RC_TMUX" -n rc -c "$RC_DIR" "$LOOP")
+fi
+if [ "$DRY" = 1 ]; then
+  printf 'klaw-rc-start(dry-run):'; printf ' %q' "${CMD[@]}"; echo
+  exit 10
+fi
+"${CMD[@]}" || exit 1
+echo "klaw-rc-start: 새로 띄움 (tmux $RC_TMUX)"
+exit 10
