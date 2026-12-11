@@ -585,4 +585,141 @@ assert auto_build.mode_command("auto", {"docs/guide/ko/test.md"}) == [
 ]
 assert auto_build.mode_command("auto", {"ksem/ksem.py"}) == ["__KLAW_CORPUS__"]
 
+# 코퍼스 결과를 바꾸는 파일은 전체 코퍼스로 (#135). Theories 는 lean 전용 판정보다 앞선다
+for name in ("ksem/analysis.py", "ksem/knp.py", "requirements.txt", "lean-toolchain",
+             "lean/KLawC/Theories/Fit.lean", "ksem/kbuild.py", "compiler/link.py"):
+    assert auto_build.mode_command("auto", {name}) == ["__KLAW_CORPUS__"], name
+assert auto_build.mode_command("auto", {"lean/KLawC/Examples/Foo.lean"})[0:2] == ["bash", "scripts/lake_gate.sh"]
+assert auto_build.mode_command("auto", {"README.md"}) == ["bash", "scripts/check.sh"]
+
+
+def make_snapshot(root, name, status, *, age=3600.0, log=None):
+    snap = root / name
+    for kind in ("law", "admrul", "ordin"):
+        (snap / kind / "body").mkdir(parents=True, exist_ok=True)
+    status_path = snap / "status.json"
+    status_path.write_text(json.dumps(status), encoding="utf-8")
+    old = os.path.getmtime(status_path) - age
+    os.utime(status_path, (old, old))
+    if log is not None:
+        (snap / "fetch_all.log").write_text(log, encoding="utf-8")
+    return snap
+
+
+DONE = {kind: {"phase": "done"} for kind in ("law", "admrul", "ordin")}
+
+# 스냅샷 완료 판정: status.json 의 모든 분류가 done 이고, 필수 분류가 있고, 한동안 조용해야 한다
+with tempfile.TemporaryDirectory() as td:
+    root = Path(td)
+    done = make_snapshot(root, "2026-12-09", {**DONE, "licbyl": {"phase": "done_list_only"}})
+    assert auto_build.snapshot_state(done) == (True, "완료")
+    busy = make_snapshot(root, "2026-12-10", {**DONE, "prec": {"phase": "body"}})
+    ok, why = auto_build.snapshot_state(busy)
+    assert not ok and "prec" in why, why
+    fresh = make_snapshot(root, "2026-12-11", DONE, age=0)
+    ok, why = auto_build.snapshot_state(fresh)
+    assert not ok and "대기" in why, why
+    assert auto_build.snapshot_state(fresh, settle=0)[0]
+    no_ordin = make_snapshot(root, "2026-12-12", {"law": {"phase": "done"}, "admrul": {"phase": "done"}})
+    ok, why = auto_build.snapshot_state(no_ordin)
+    assert not ok and "ordin" in why, why
+    running_log = make_snapshot(root, "2026-12-13", DONE, log="=== fetch_all started at x ===\n[done] target=law\n")
+    assert not auto_build.snapshot_state(running_log)[0]
+    finished_log = make_snapshot(
+        root, "2026-12-14", DONE,
+        log="=== fetch_all started at x ===\n=== fetch_all finished at y ===\n",
+    )
+    assert auto_build.snapshot_state(finished_log)[0]
+    (root / "2026-12-15").mkdir()  # status.json 없음
+    (root / "notes").mkdir()       # 날짜 이름이 아님
+
+    # 가장 최근의 끝난 스냅샷: 12-15(status 없음), 12-13(받는 중)을 건너뛰고 12-14
+    assert auto_build.latest_snapshot([root]) == finished_log.resolve()
+    assert auto_build.latest_snapshot([root], settle=0) == finished_log.resolve()
+    with mock.patch.dict(os.environ, {"KLAW_SNAP_ROOT": str(root)}, clear=False):
+        os.environ.pop("KLAW_SNAPSHOT", None)
+        assert auto_build.snapshot_roots() == [root.resolve()]
+        assert auto_build.resolve_snapshot(None) == finished_log.resolve()
+    assert auto_build.resolve_snapshot(None, str(root)) == finished_log.resolve()
+    assert auto_build.resolve_snapshot(str(done)) == done.resolve()
+    with tempfile.TemporaryDirectory() as empty:
+        try:
+            auto_build.resolve_snapshot(None, empty)
+        except FileNotFoundError as exc:
+            assert "받기가 끝난 스냅샷" in str(exc)
+        else:
+            raise AssertionError("빈 스냅샷 root 는 FileNotFoundError 여야 함")
+
+    # 지문: 같은 날짜를 다시 받으면(status.json 이 바뀌면) 다시 빌드한다
+    out = root / "out"
+    assert auto_build.snapshot_needs_build(done, out)
+    auto_build.record_build_input(done, out)
+    marker = json.loads((out / auto_build.BUILD_INPUT_MARKER).read_text(encoding="utf-8"))
+    assert marker["snapshot"] == "2026-12-09" and marker["fingerprint"] == auto_build.snapshot_fingerprint(done)
+    assert not auto_build.snapshot_needs_build(done, out)
+    (done / "status.json").write_text(json.dumps({**DONE, "law": {"phase": "done", "updated_at": "later"}}), encoding="utf-8")
+    assert auto_build.snapshot_needs_build(done, out)
+
+# 병렬 수는 메모리로도 묶인다
+with mock.patch("builtins.open", mock.mock_open(read_data="MemTotal: 48000000 kB\nMemAvailable: 8388608 kB\n")):
+    jobs = auto_build.default_jobs(per_job_gb=2)
+assert jobs == min(os.cpu_count() or 4, 2), jobs  # 8GB * 0.7 // 2 = 2
+
+# 외부 계기(새 스냅샷)가 오면 저장소가 그대로여도 돌아온다
+with tempfile.TemporaryDirectory() as td:
+    root = Path(td)
+    (root / "a.py").write_text("x\n", encoding="utf-8")
+    first = auto_build.snapshot(root)
+    calls = [0]
+
+    def ready():
+        calls[0] += 1
+        return calls[0] >= 2
+
+    assert auto_build.wait_for_stable_snapshot(root, first, interval=0.01, debounce=0, external=ready) == first
+    assert calls[0] == 2
+
+# 감시 시작 때 아직 빌드하지 않은 스냅샷이 있으면 --mode full 이어도 코퍼스 빌드를 돌리고, 성공하면 입력을 기록한다
+with tempfile.TemporaryDirectory() as td:
+    root = Path(td)
+    (root / "README.md").write_text("readme\n", encoding="utf-8")
+    snaps = root / "snaps"
+    snap = make_snapshot(snaps, "2026-12-20", DONE)
+    out = root / "corpus"
+    commands = []
+
+    def fake_run(command, cwd):
+        commands.append(command)
+        return 0
+
+    fake_run.last_log = root / "log"
+    fake_run.last_elapsed = 1
+    with (
+        mock.patch.object(auto_build, "ROOT", root),
+        mock.patch.object(auto_build, "run_command", side_effect=fake_run),
+        mock.patch.object(auto_build, "corpus_python", return_value="python3"),
+        mock.patch.object(auto_build, "update_readme_corpus_report", return_value=True) as report,
+        mock.patch.object(auto_build, "update_readme_build_report", return_value=False),
+    ):
+        argv = ["--once", "--snap-root", str(snaps), "--corpus-out", str(out), "--jobs", "2"]
+        assert auto_build.main(argv) == 0
+        assert commands[-1][1:3] == ["ksem/kbuild.py", "full"], commands
+        assert commands[-1][commands[-1].index("--snap") + 1] == str(snap.resolve())
+        assert report.call_args[0][1] == snap.resolve()
+        assert not auto_build.snapshot_needs_build(snap.resolve(), out)
+        # 두 번째 실행: 이미 빌드한 지문이라 기본 check.sh 로 돌아간다
+        assert auto_build.main(argv) == 0
+        assert commands[-1] == ["bash", "scripts/check.sh"], commands
+        # 실패하면 기록하지 않는다
+        (snap / "status.json").write_text(json.dumps({**DONE, "x": {"phase": "done"}}), encoding="utf-8")
+        old = os.path.getmtime(snap / "status.json") - 3600
+        os.utime(snap / "status.json", (old, old))
+        with mock.patch.object(auto_build, "run_command", return_value=1), \
+             mock.patch.object(auto_build, "register_failure_issue"):
+            assert auto_build.main(argv) == 1
+        assert auto_build.snapshot_needs_build(snap.resolve(), out)
+        # 스냅샷 감시를 끄면 코퍼스를 돌리지 않는다
+        assert auto_build.main(argv + ["--no-snapshot-watch"]) == 0
+        assert commands[-1] == ["bash", "scripts/check.sh"], commands
+
 print("자동 빌드 감시 시험 ok")

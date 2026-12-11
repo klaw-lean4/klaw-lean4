@@ -257,7 +257,11 @@ python3 scripts/auto_build.py --once --no-report
 # 변경 파일에 따라 Lean, 해설서, 전체 코퍼스 재분석 또는 검사 빌드를 선택
 python3 scripts/auto_build.py --mode auto
 
-# 원문 스냅샷 전체를 처리해 통계를 다시 산출하고 README를 갱신
+# 받기가 끝난 가장 최근 스냅샷(YYYY-MM-DD/status.json의 모든 분류가 done)으로 전체 코퍼스를 돌림.
+# 감시 중에는 새 스냅샷 받기가 끝나면(또는 같은 날짜를 다시 받으면) 코퍼스 빌드를 다시 시작
+python3 scripts/auto_build.py --mode auto --snap-root /path/to/snap
+
+# 원문 스냅샷 하나를 골라 처리해 통계를 다시 산출하고 README를 갱신
 python3 scripts/auto_build.py --mode corpus \
   --snapshot /path/to/snapshot \
   --corpus-out build/corpus \

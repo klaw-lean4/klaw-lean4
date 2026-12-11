@@ -14,7 +14,7 @@ import tempfile
 import time
 import json
 from collections.abc import Mapping
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -66,12 +66,16 @@ def wait_for_stable_snapshot(
     interval: float,
     debounce: float,
     ignore: set[str] | frozenset[str] = frozenset(),
+    external: Callable[[], bool] | None = None,
 ) -> dict[str, tuple[int, int, int]]:
-    """변경을 감지하고 디바운스 기간 동안 상태가 고정된 스냅샷을 돌려준다."""
+    """변경을 감지하고 디바운스 기간 동안 상태가 고정된 스냅샷을 돌려준다.
+    external 이 True 를 돌려주면(새 법령 스냅샷 등) 저장소가 그대로여도 previous 를 돌려준다."""
     while True:
         time.sleep(interval)
         current = snapshot(root, ignore=ignore)
         if current == previous:
+            if external is not None and external():
+                return previous
             continue
         stable_deadline = time.monotonic() + debounce
         stable = current
@@ -838,6 +842,29 @@ def changed_files(
     return {key for key in keys if previous.get(key) != current.get(key)}
 
 
+# 바뀌면 전체 코퍼스 결과가 달라질 수 있는 파일 (#135). 파이프라인이 import 하는 모듈, 의존성, Lean 판, 일반 정리
+CORPUS_INPUT_FILES = frozenset({
+    "ksem/ksem.py",
+    "ksem/klawc.py",
+    "ksem/ksemcheck.py",
+    "ksem/kbuild.py",
+    "ksem/source_audit.py",
+    "ksem/analysis.py",
+    "ksem/knp.py",
+    "requirements.txt",
+    "lean-toolchain",
+    "lean/lean-toolchain",
+})
+CORPUS_INPUT_PREFIXES = ("compiler/", "lean/KLawC/Core/", "lean/KLawC/Theories/")
+
+
+def corpus_affecting(files: Iterable[str]) -> bool:
+    return any(
+        name in CORPUS_INPUT_FILES or name.startswith(CORPUS_INPUT_PREFIXES)
+        for name in files
+    )
+
+
 def mode_command(mode: str, files: set[str]) -> list[str]:
     """부분 빌드 모드에 맞는 짧은 결정적 명령을 선택한다."""
     if mode == "full":
@@ -856,6 +883,10 @@ def mode_command(mode: str, files: set[str]) -> list[str]:
             "cd /tmp/klaw-auto-incremental/lean; lake build",
         ]
     if mode == "auto":
+        # 코퍼스 결과를 바꿀 수 있는 파일이 하나라도 있으면 전체 코퍼스를 돌린다(#135).
+        # lean/KLawC/Theories/ 도 여기 들므로 lean 전용 판정보다 먼저 본다
+        if corpus_affecting(files):
+            return ["__KLAW_CORPUS__"]
         lean_only = bool(files) and all(
             name.startswith("lean/")
             or name.startswith("pilot/")
@@ -871,35 +902,179 @@ def mode_command(mode: str, files: set[str]) -> list[str]:
         )
         if guide_only:
             return ["python3", "scripts/guide_check.py", "--strict"]
-        parser_touched = bool(files) and any(
-            name in {"ksem/ksem.py", "ksem/klawc.py", "ksem/ksemcheck.py"}
-            or name.startswith("compiler/")
-            for name in files
-        )
-        if parser_touched:
-            return ["__KLAW_CORPUS__"]
     return ["bash", "scripts/check.sh"]
 
 
-def resolve_snapshot(configured: str | None) -> Path:
+SNAPSHOT_NAME = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+REQUIRED_KINDS = ("law", "admrul", "ordin")
+DONE_PHASES = frozenset({"done", "done_list_only"})
+# status.json 이 마지막으로 바뀐 뒤 이만큼 조용해야 받기가 끝났다고 본다.
+# fetch_all.sh 는 분류를 하나씩 받으므로, 한 분류가 끝나고 다음 분류가 시작하기 전의 몇 초를 완료로 읽지 않게 한다
+DEFAULT_SNAPSHOT_SETTLE = 600.0
+
+
+def snapshot_roots(configured: str | None = None) -> list[Path]:
+    """날짜별 스냅샷 디렉터리(YYYY-MM-DD)를 담은 상위 디렉터리 목록."""
+    if configured:
+        raw = [configured]
+    elif os.environ.get("KLAW_SNAP_ROOT"):
+        raw = os.environ["KLAW_SNAP_ROOT"].split(os.pathsep)
+    else:
+        raw = [str(ROOT / "raw"), str(ROOT / "snap"), str(ROOT.parent / "snap")]
+    roots: list[Path] = []
+    for item in raw:
+        if not item:
+            continue
+        path = Path(item).expanduser().resolve()
+        if path.is_dir() and path not in roots:
+            roots.append(path)
+    return roots
+
+
+def snapshot_state(
+    path: Path,
+    *,
+    settle: float = DEFAULT_SNAPSHOT_SETTLE,
+    now: float | None = None,
+) -> tuple[bool, str]:
+    """스냅샷 받기가 끝났는지 status.json 으로 판정한다. (완료 여부, 이유)."""
+    status_path = path / "status.json"
+    if not status_path.is_file():
+        return False, "status.json 없음"
+    try:
+        status = json.loads(status_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return False, f"status.json 을 읽지 못함: {exc}"
+    if not isinstance(status, dict):
+        return False, "status.json 형식이 객체가 아님"
+    for kind in sorted(status):
+        entry = status[kind]
+        phase = entry.get("phase") if isinstance(entry, dict) else None
+        if phase not in DONE_PHASES:
+            return False, f"{kind} 받는 중 (phase {phase})"
+    missing = [kind for kind in REQUIRED_KINDS if kind not in status or not (path / kind).is_dir()]
+    if missing:
+        return False, f"필수 분류 없음: {', '.join(missing)}"
+    log = path / "fetch_all.log"
+    if log.is_file():
+        marks = [
+            line for line in log.read_text(encoding="utf-8", errors="replace").splitlines()
+            if line.startswith("=== fetch_all ")
+        ]
+        if marks and "finished" not in marks[-1]:
+            return False, "fetch_all.log 가 아직 끝나지 않음"
+    age = (time.time() if now is None else now) - status_path.stat().st_mtime
+    if age < settle:
+        return False, f"status.json 이 {age:.0f}초 전에 바뀜 ({settle:.0f}초 대기)"
+    return True, "완료"
+
+
+def latest_snapshot(
+    roots: Sequence[Path],
+    *,
+    settle: float = DEFAULT_SNAPSHOT_SETTLE,
+) -> Path | None:
+    """받기가 끝난 스냅샷 가운데 날짜가 가장 늦은 것. 같은 날짜면 앞 root 의 것."""
+    candidates: dict[str, Path] = {}
+    for root in roots:
+        try:
+            children = sorted(root.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            if SNAPSHOT_NAME.match(child.name) and child.is_dir():
+                candidates.setdefault(child.name, child.resolve())
+    for name in sorted(candidates, reverse=True):
+        if snapshot_state(candidates[name], settle=settle)[0]:
+            return candidates[name]
+    return None
+
+
+def snapshot_fingerprint(path: Path) -> str:
+    """스냅샷 이름과 status.json 내용의 해시. 같은 날짜에 다시 받으면 updated_at 이 바뀌어 지문도 바뀐다."""
+    import hashlib
+
+    digest = hashlib.sha256(path.name.encode("utf-8") + b"\0")
+    status_path = path / "status.json"
+    if status_path.is_file():
+        digest.update(status_path.read_bytes())
+    return digest.hexdigest()
+
+
+BUILD_INPUT_MARKER = "auto_build_input.json"
+
+
+def snapshot_needs_build(snapshot_dir: Path, output: Path) -> bool:
+    """이 스냅샷 지문으로 성공한 코퍼스 빌드가 output 에 없으면 True."""
+    marker = _read_json(output / BUILD_INPUT_MARKER)
+    return marker.get("fingerprint") != snapshot_fingerprint(snapshot_dir)
+
+
+def record_build_input(snapshot_dir: Path, output: Path) -> None:
+    """성공한 코퍼스 빌드의 입력(스냅샷 지문, 저장소 커밋)을 남긴다. 다음 감시에서 같은 입력을 다시 돌리지 않는다."""
+    try:
+        commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, capture_output=True, check=False,
+        ).stdout.strip()
+    except OSError:
+        commit = ""
+    output.mkdir(parents=True, exist_ok=True)
+    marker = output / BUILD_INPUT_MARKER
+    tmp = marker.with_suffix(".tmp")
+    tmp.write_text(json.dumps({
+        "snapshot": snapshot_dir.name,
+        "fingerprint": snapshot_fingerprint(snapshot_dir),
+        "commit": commit,
+        "finished": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+    }, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, marker)
+
+
+def resolve_snapshot(
+    configured: str | None,
+    snap_root: str | None = None,
+    *,
+    settle: float = DEFAULT_SNAPSHOT_SETTLE,
+) -> Path:
     if configured:
         candidate = Path(configured).expanduser().resolve()
     elif os.environ.get("KLAW_SNAPSHOT"):
         candidate = Path(os.environ["KLAW_SNAPSHOT"]).expanduser().resolve()
     else:
-        candidates = (
-            ROOT / "raw" / "2026-12-09",
-            ROOT.parent / "snap" / "2026-12-09",
-        )
-        candidate = next((path for path in candidates if path.is_dir()), candidates[0])
-    required = ("law", "admrul", "ordin")
-    missing = [name for name in required if not (candidate / name).is_dir()]
+        roots = snapshot_roots(snap_root)
+        found = latest_snapshot(roots, settle=settle)
+        if found is None:
+            raise FileNotFoundError(
+                "받기가 끝난 스냅샷(YYYY-MM-DD, status.json 의 모든 분류가 done)을 찾지 못했습니다. "
+                f"찾은 곳: {', '.join(str(root) for root in roots) or '없음'}. "
+                "--snap-root, KLAW_SNAP_ROOT, --snapshot 또는 KLAW_SNAPSHOT 으로 지정하세요."
+            )
+        candidate = found
+    missing = [name for name in REQUIRED_KINDS if not (candidate / name).is_dir()]
     if missing:
         raise FileNotFoundError(
             f"전체 코퍼스 스냅샷 {candidate}에 디렉터리가 없습니다: {', '.join(missing)}. "
             "--snapshot 또는 KLAW_SNAPSHOT으로 전체 스냅샷 경로를 지정하세요."
         )
     return candidate
+
+
+def default_jobs(per_job_gb: float | None = None) -> int:
+    """코퍼스 빌드 병렬 수. CPU 수와, 지금 남은 메모리의 70% 를 작업당 메모리로 나눈 값 가운데 작은 것.
+    서버에서 자치법규 빌드가 OOM 으로 죽은 적이 있어 메모리로도 묶는다. 결과는 병렬 수와 무관하다."""
+    cpu = os.cpu_count() or 4
+    if per_job_gb is None:
+        per_job_gb = float(os.environ.get("KLAW_JOB_MEM_GB", "3"))
+    try:
+        with open("/proc/meminfo", encoding="ascii") as file:
+            meminfo = dict(
+                (line.split(":")[0], int(line.split()[1]))
+                for line in file if line.split()[1:2] and line.split()[1].isdigit()
+            )
+        available_gb = meminfo["MemAvailable"] / (1024 * 1024)
+    except (OSError, KeyError, ValueError, IndexError):
+        return max(1, min(cpu, 4))
+    return max(1, min(cpu, int(available_gb * 0.7 // max(per_job_gb, 0.5))))
 
 
 def corpus_command(
@@ -960,17 +1135,76 @@ def corpus_output(args, snapshot: Path) -> Path:
     return ROOT / "build" / f"corpus-{snapshot.name}"
 
 
-def selected_build(args, changed: set[str]) -> tuple[list[str], bool]:
-    selected_mode = args.mode
+def selected_build(
+    args,
+    changed: set[str],
+    snapshot_dir: Path | None = None,
+) -> tuple[list[str], Path | None]:
+    """실행할 명령과, 코퍼스 빌드라면 그 입력 스냅샷. snapshot_dir 를 주면 그 스냅샷으로 코퍼스를 돌린다."""
+    selected_mode = "corpus" if snapshot_dir is not None else args.mode
     if selected_mode == "auto" and mode_command("auto", changed) == ["__KLAW_CORPUS__"]:
         selected_mode = "corpus"
     if selected_mode == "corpus":
-        snapshot_dir = resolve_snapshot(args.snapshot)
+        if snapshot_dir is None:
+            snapshot_dir = resolve_snapshot(args.snapshot, args.snap_root, settle=args.snapshot_settle)
         output = corpus_output(args, snapshot_dir)
-        jobs = args.jobs or (os.cpu_count() or 4)
+        jobs = args.jobs or default_jobs()
         python = corpus_python(args.python)
-        return corpus_command(snapshot_dir, output, jobs, python), True
-    return mode_command(selected_mode, changed), False
+        return corpus_command(snapshot_dir, output, jobs, python), snapshot_dir
+    return mode_command(selected_mode, changed), None
+
+
+def pending_snapshot(args) -> Path | None:
+    """받기가 끝났지만 아직 이 지문으로 코퍼스 빌드가 성공하지 않은 스냅샷. 없으면 None."""
+    try:
+        snapshot_dir = resolve_snapshot(args.snapshot, args.snap_root, settle=args.snapshot_settle)
+    except FileNotFoundError:
+        return None
+    if (snapshot_dir / "status.json").is_file() and not snapshot_state(
+        snapshot_dir, settle=args.snapshot_settle
+    )[0]:
+        return None  # --snapshot 으로 고른 스냅샷이 아직 받는 중
+    if not snapshot_needs_build(snapshot_dir, corpus_output(args, snapshot_dir)):
+        return None
+    return snapshot_dir
+
+
+def run_build(args, command: list[str], snapshot_dir: Path | None) -> int:
+    """명령 하나를 돌리고, 실패 이슈와 README 보고, 코퍼스 입력 기록까지 한다."""
+    status = run_command(command, ROOT)
+    if status != 0 and hasattr(run_command, "last_log"):
+        register_failure_issue(
+            run_command.last_log,
+            command,
+            run_command.last_elapsed,
+            args.issue,
+        )
+    if (
+        not args.no_report
+        and command == ["bash", "scripts/check.sh"]
+        and hasattr(run_command, "last_log")
+    ):
+        if update_readme_build_report(
+            ROOT / "README.md",
+            run_command.last_log,
+            run_command.last_elapsed,
+        ):
+            print("== README 최근 전체 빌드 결과 갱신", flush=True)
+    if status == 0 and snapshot_dir is not None:
+        output = corpus_output(args, snapshot_dir)
+        record_build_input(snapshot_dir, output)
+        if not args.no_report:
+            # 빌드를 시작할 때 고른 스냅샷으로 보고한다. 빌드 중에 새 스냅샷이 끝나도 섞지 않는다
+            if update_readme_corpus_report(
+                ROOT / "README.md",
+                snapshot_dir,
+                output,
+                build_log=run_command.last_log,
+            ):
+                print("== README 전체 코퍼스 통계 갱신", flush=True)
+            else:
+                print("== 전체 코퍼스 산출물에서 통계를 찾지 못함", flush=True)
+    return status
 
 
 def parser() -> argparse.ArgumentParser:
@@ -1010,6 +1244,27 @@ def parser() -> argparse.ArgumentParser:
         help="전체 코퍼스 입력 스냅샷 경로 (또는 KLAW_SNAPSHOT)",
     )
     arg_parser.add_argument(
+        "--snap-root",
+        help="날짜별 스냅샷(YYYY-MM-DD)을 담은 디렉터리 (또는 KLAW_SNAP_ROOT, 기본: raw/, snap/, ../snap/)",
+    )
+    arg_parser.add_argument(
+        "--snapshot-settle",
+        type=float,
+        default=DEFAULT_SNAPSHOT_SETTLE,
+        help="status.json 이 마지막으로 바뀐 뒤 받기 완료로 볼 때까지 기다리는 시간(초), 기본값 600",
+    )
+    arg_parser.add_argument(
+        "--snapshot-interval",
+        type=float,
+        default=60.0,
+        help="새 스냅샷을 확인하는 간격(초), 기본값 60",
+    )
+    arg_parser.add_argument(
+        "--no-snapshot-watch",
+        action="store_true",
+        help="스냅샷 받기가 끝나도 코퍼스 빌드를 시작하지 않음",
+    )
+    arg_parser.add_argument(
         "--corpus-out",
         help="전체 코퍼스 빌드 출력 경로 (또는 KLAW_CORPUS_OUT)",
     )
@@ -1017,7 +1272,7 @@ def parser() -> argparse.ArgumentParser:
         "--jobs",
         type=int,
         default=0,
-        help="코퍼스 빌드 병렬 작업 수 (기본: CPU 코어 수)",
+        help="코퍼스 빌드 병렬 작업 수 (기본: CPU 수와 남은 메모리로 정함, KLAW_JOB_MEM_GB 작업당 GB)",
     )
     arg_parser.add_argument(
         "--python",
@@ -1043,101 +1298,89 @@ def main(argv: Iterable[str] | None = None) -> int:
         parser().error("--debounce 는 0 이상이어야 합니다")
     if args.jobs < 0:
         parser().error("--jobs 는 0 이상이어야 합니다")
+    if args.snapshot_settle < 0 or args.snapshot_interval <= 0:
+        parser().error("--snapshot-settle 은 0 이상, --snapshot-interval 은 0보다 커야 합니다")
 
     custom_command = bool(args.command)
     command = list(args.command)
     if command and command[0] == "--":
         command = command[1:]
-    is_corpus = False
-    if not command:
-        command, is_corpus = selected_build(args, set())
+    watch_snapshots = not custom_command and not args.no_snapshot_watch
+    # 실패한 스냅샷 지문은 저장소가 바뀔 때까지 다시 돌리지 않는다(한 시간짜리 실패 빌드를 되풀이하지 않게)
+    attempted: set[str] = set()
 
-    initial_status = run_command(command, ROOT)
-    if initial_status != 0 and hasattr(run_command, "last_log"):
-        register_failure_issue(
-            run_command.last_log,
-            command,
-            run_command.last_elapsed,
-            args.issue,
-        )
-    if (
-        not args.no_report
-        and command == ["bash", "scripts/check.sh"]
-        and hasattr(run_command, "last_log")
-    ):
-        updated = update_readme_build_report(
-            ROOT / "README.md",
-            run_command.last_log,
-            run_command.last_elapsed,
-        )
-        if updated:
-            print("== README 최근 전체 빌드 결과 갱신", flush=True)
-    if initial_status == 0 and is_corpus and not args.no_report:
-        snapshot_dir = resolve_snapshot(args.snapshot)
-        if update_readme_corpus_report(
-            ROOT / "README.md",
-            snapshot_dir,
-            corpus_output(args, snapshot_dir),
-            build_log=run_command.last_log,
-        ):
-            print("== README 전체 코퍼스 통계 갱신", flush=True)
-        else:
-            print("== 전체 코퍼스 산출물에서 통계를 찾지 못함", flush=True)
+    def pending() -> Path | None:
+        if not watch_snapshots:
+            return None
+        found = pending_snapshot(args)
+        if found is None or snapshot_fingerprint(found) in attempted:
+            return None
+        return found
+
+    def build_for(changed: set[str], snapshot_dir: Path | None) -> int:
+        if custom_command:
+            return run_build(args, command, None)
+        if snapshot_dir is not None:
+            attempted.add(snapshot_fingerprint(snapshot_dir))
+            print(f"== 새 스냅샷 {snapshot_dir.name}: 전체 코퍼스 빌드", flush=True)
+        try:
+            build_command, build_snapshot = selected_build(args, changed, snapshot_dir)
+        except FileNotFoundError as exc:
+            # 스냅샷이 없을 때 감시 루프가 죽지 않게 한다(#135)
+            print(f"== 코퍼스 빌드를 시작하지 못함: {exc}", flush=True)
+            return 1
+        return run_build(args, build_command, build_snapshot)
+
+    initial_status = build_for(set(), pending())
     if args.once:
         return initial_status
 
     watch_ignore = frozenset({"README.md"})
     previous = snapshot(ROOT, ignore=watch_ignore)
+    roots = snapshot_roots(args.snap_root) if watch_snapshots else []
     print(
         f"== 변경 감시 중 ({args.interval:g}s 폴링, "
         f"{args.debounce:g}s 디바운스): Ctrl-C로 종료",
         flush=True,
     )
+    poll_snapshots = watch_snapshots and bool(
+        roots or args.snapshot or os.environ.get("KLAW_SNAPSHOT")
+    )
+    if poll_snapshots:
+        print(
+            f"== 스냅샷 감시: {', '.join(str(root) for root in roots) or args.snapshot or os.environ.get('KLAW_SNAPSHOT')} "
+            f"({args.snapshot_interval:g}s마다, 받기 끝난 뒤 {args.snapshot_settle:g}s)",
+            flush=True,
+        )
+    last_poll = [time.monotonic()]
+    hit: list[Path | None] = [None]
+
+    def snapshot_ready() -> bool:
+        if time.monotonic() - last_poll[0] < args.snapshot_interval:
+            return False
+        last_poll[0] = time.monotonic()
+        hit[0] = pending()
+        return hit[0] is not None
+
     try:
         while True:
             before_change = previous
+            hit[0] = None
+            wait_options = {"external": snapshot_ready} if poll_snapshots else {}
             previous = wait_for_stable_snapshot(
                 ROOT,
                 previous,
                 interval=args.interval,
                 debounce=args.debounce,
                 ignore=watch_ignore,
+                **wait_options,
             )
             changed = changed_files(before_change, previous)
+            if changed:
+                attempted.clear()
+                hit[0] = hit[0] or pending()
             before_build = snapshot(ROOT, ignore=watch_ignore)
-            if custom_command:
-                build_command, build_is_corpus = command, False
-            else:
-                build_command, build_is_corpus = selected_build(args, changed)
-            status = run_command(build_command, ROOT)
-            if status != 0 and hasattr(run_command, "last_log"):
-                register_failure_issue(
-                    run_command.last_log,
-                    build_command,
-                    run_command.last_elapsed,
-                    args.issue,
-                )
-            if (
-                not args.no_report
-                and build_command == ["bash", "scripts/check.sh"]
-                and hasattr(run_command, "last_log")
-            ):
-                update_readme_build_report(
-                    ROOT / "README.md",
-                    run_command.last_log,
-                    run_command.last_elapsed,
-                )
-            if status == 0 and build_is_corpus and not args.no_report:
-                snapshot_dir = resolve_snapshot(args.snapshot)
-                if update_readme_corpus_report(
-                    ROOT / "README.md",
-                    snapshot_dir,
-                    corpus_output(args, snapshot_dir),
-                    build_log=run_command.last_log,
-                ):
-                    print("== README 전체 코퍼스 통계 갱신", flush=True)
-                else:
-                    print("== 전체 코퍼스 산출물에서 통계를 찾지 못함", flush=True)
+            build_for(changed, hit[0])
             after_build = snapshot(ROOT, ignore=watch_ignore)
             if after_build != before_build:
                 previous = before_build
