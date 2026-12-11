@@ -1061,10 +1061,10 @@ def resolve_snapshot(
 
 def default_jobs(per_job_gb: float | None = None) -> int:
     """코퍼스 빌드 병렬 수. CPU 수와, 지금 남은 메모리의 70% 를 작업당 메모리로 나눈 값 가운데 작은 것.
-    서버에서 자치법규 빌드가 OOM 으로 죽은 적이 있어 메모리로도 묶는다. 결과는 병렬 수와 무관하다."""
+    서버에서 자치법규 빌드가 OOM 으로 죽은 적이 있어 메모리로도 묶는다(병렬 8, 상한 36GB에서 자치법규 의미 단계가 OOM). 결과는 병렬 수와 무관하다."""
     cpu = os.cpu_count() or 4
     if per_job_gb is None:
-        per_job_gb = float(os.environ.get("KLAW_JOB_MEM_GB", "3"))
+        per_job_gb = float(os.environ.get("KLAW_JOB_MEM_GB", "6"))
     try:
         with open("/proc/meminfo", encoding="ascii") as file:
             meminfo = dict(
