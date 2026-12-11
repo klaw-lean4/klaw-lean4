@@ -790,3 +790,17 @@ with _tf2.TemporaryDirectory() as _td:
     _pl = open(os.path.join(_td, "lean", "KLawC", "PenaltyTargets.lean"), encoding="utf-8").read()
 assert _pl.count("theorem target_") == 2 and "noDuty ([none] : List (Option Mod)) = true := by decide" in _pl
 print("ok14")
+
+# --- #179: 가운뎃점 글자(· ㆍ ・ ‧)만 다른 법령 이름을 잇는다. 정확한 이름이 먼저, 겹치는 이름은 잇지 않는다 ---
+_dl = [L("900", "초ㆍ중등교육법", [A(2000, "제2조")]),
+       L("901", "가·나규정", [A(1000, "제1조")]), L("902", "가ㆍ나규정", [A(1000, "제1조")]),
+       L("903", "갑조례", [A(3000, "제3조 「초·중등교육법」 제2조에 따른 학교와 「초・중등교육법」 제2조, 「가・나규정」 제1조, 「가·나규정」 제1조")])]
+_dr = [(r["dst_name"], r["dst"]) for r in klawc.resolve(_dl)[0] if r["src"] == "903"]
+assert _dr == [("초·중등교육법", "900"), ("초・중등교육법", "900"), ("가・나규정", None), ("가·나규정", "901")], _dr
+assert klawc.name_key("초 · 중등교육법") == klawc.name_key("초ㆍ중등교육법") == klawc.name_key("초‧중등교육법")
+# 맥 판(compiler/resolve.py)도 같은 규칙 (N-버전)
+import resolve as _rs
+_lk = _rs.Linker({"900": {"이름": "초ㆍ중등교육법", "약칭": ""}, "901": {"이름": "가·나규정", "약칭": ""},
+                  "902": {"이름": "가ㆍ나규정", "약칭": ""}}, {}, {})
+assert [_lk.law_id(n) for n in ("초·중등교육법", "초・중등교육법", "가・나규정", "가·나규정", "없는법")] == ["900", "900", None, "901", None]
+print("ok15")
