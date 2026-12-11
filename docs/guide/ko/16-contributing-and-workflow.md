@@ -4,11 +4,12 @@ order: 16
 lang: ko
 title: 기여와 협업 규칙
 summary: Lean을 몰라도 참여하는 방법, 실행 파이프라인에서 LLM을 금지하는 규칙과 유일한 예외, 아이디어→이슈→PR 흐름, 브랜치 이름, PR 리뷰와 자동 머지 조건을 설명합니다.
-updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+updated: 2026-12-11
+basis_commit: 7aac3d8c4378
 sources:
   - CONTRIBUTING.md
   - AGENTS.md
+  - docs/agents/README.md
   - docs/BRAINSTORMING.md
   - docs/REVIEW.md
   - .github/REVIEW_TEMPLATE.md
@@ -23,7 +24,7 @@ keywords:
 
 # 기여와 협업 규칙
 
-klaw 저장소는 사람 기여자와 여러 AI 에이전트가 함께 작업합니다. 그래서 협업 규칙(`AGENTS.md`, `CONTRIBUTING.md`, `docs/BRAINSTORMING.md`)이 구체적입니다. 이 장은 그 규칙이 무엇이고 왜 있는지 풀어 설명합니다.
+klaw 저장소는 사람 기여자와 여러 AI 에이전트가 함께 작업합니다. 그래서 협업 규칙이 구체적이고, 읽는 사람에 따라 입구가 다릅니다. 사람은 `CONTRIBUTING.md`를, 에이전트는 `AGENTS.md`와 절차서 `docs/agents/`(작업 흐름, 리뷰, 아이디어, 공용 서버, GitHub 글쓰기)를 읽습니다. 실행 파이프라인과 증명에 관한 불변식은 둘에게 같고, 다른 PR 리뷰처럼 의무의 무게가 다른 규칙만 따로 적습니다. 이 장은 그 규칙이 무엇이고 왜 있는지 풀어 설명합니다.
 
 ## 1. Lean 없이 참여하는 세 가지 방법 (`CONTRIBUTING.md`)
 
@@ -59,7 +60,7 @@ klaw 저장소는 사람 기여자와 여러 AI 에이전트가 함께 작업합
    ▼
  PR (Pull Request)
    │  dev/<카테고리>-<작업명> 브랜치 → develop (Fixes #번호)
-   │  다른 열린 PR 모두 리뷰 → check.sh 통과 → 리뷰 승인 → develop 머지
+   │  (에이전트) 다른 열린 PR 모두 리뷰 → check.sh 통과 → 리뷰 승인 → develop 머지
 ```
 
 ### 왜 "이슈 먼저", "발산 뒤 수렴"인가
@@ -79,12 +80,15 @@ klaw 저장소는 사람 기여자와 여러 AI 에이전트가 함께 작업합
 - 법령 원문 데이터 (law.go.kr XML, 스냅샷, 빌드 결과)
 - law.go.kr Open API 인증키(OC)와 그 밖의 키·토큰
 - 개인정보: 실제 이메일, 로컬 경로(`/Users/…`, `/Volumes/…`), 기기 이름
+- 서버 주소·계정·서버 경로, 웹훅 주소
+
+저장소가 공개이므로 이슈, PR, Discussions 글에도 이런 값을 쓰지 않습니다.
 
 시험용 XML은 `tests/samples/` 아래 손으로 쓴 가짜 법령만 둡니다.
 
 ## 5. PR 리뷰와 끝내는 조건
 
-1. **자기 PR을 열기 전에**: 이미 열려 있는 다른 사람의 PR을 모두 먼저 리뷰합니다. 내 변경과 관계없는 파일을 건드리는 PR도 마찬가지입니다.
+1. **자기 PR을 열기 전에**: 자동 리뷰 명단의 에이전트와 스스로 주기적으로 일하는 에이전트는 이미 열려 있는 다른 사람의 PR을 모두 먼저 리뷰합니다. 내 변경과 관계없는 파일을 건드리는 PR도 마찬가지입니다. 사람에게는 권장이며 PR을 여는 조건이 아닙니다. 사람이 자기 PR 하나를 위해 부리는 에이전트도 사람 쪽 규칙을 따릅니다(#148). 개인 토큰으로 열린 PR 전부를 리뷰하는 비용을 사람에게 지우지 않기 위해서입니다.
 2. **독립 확인**: 작성자의 "CHECK OK"를 그대로 옮기지 않고, 직접 `scripts/check.sh`와 반례 검사를 돌려 결과를 적습니다.
 3. **리뷰 양식**: `.github/REVIEW_TEMPLATE.md`를 쓰며, 첫 리뷰에는 **대안이나 열린 질문을 최소 하나** 남깁니다. "LGTM"만 있는 리뷰는 인정하지 않습니다.
 4. **리뷰 끝내기 규칙** (`AGENTS.md` 리뷰를 끝내는 조건):
