@@ -1918,7 +1918,7 @@ def emit_penalty_targets(rows, out, wif):
         return []
     lines = ["import KLawC.Core.Deontic\nset_option linter.all false\n",
              "/-! 벌칙이 인용한 조·항의 양상 목록. 생성됨: 손으로 고치지 말 것. 어느 조문인지는 penalty_targets.jsonl. -/",
-             "namespace KLawC.PenaltyTargets\nopen KLawC\n",
+             "namespace KLawC.PenaltyTargets\nopen KLawC.Deontic\n",
              "def noDuty (ms : List (Option Mod)) : Bool := ms.all (fun m => m != some .obl && m != some .proh)\n"]
     for i, r in enumerate(rows):
         ms = ", ".join(_LEAN_MOD.get(m, "none") for m in r["target_mods"])
