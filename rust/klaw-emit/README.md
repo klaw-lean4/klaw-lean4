@@ -1,6 +1,7 @@
 # klaw-emit
 
-`ksem/klawc.py` 의 4단계 emit(구조 Lean 모듈 생성)을 Rust 로 옮긴 것입니다 (#180).
+`ksem/klawc.py` 의 4단계 emit(구조 Lean 모듈 생성)과, 7단계 검사용 Lean(`ksem/ksemcheck.py` `emit_checks`),
+샤드 묶기(`ksem/klawc.py` `stage_shards`)를 Rust 로 옮긴 것입니다 (#180). 뒤의 둘은 아래 "검사 Lean 과 샤드" 절에 있습니다.
 같은 입력이면 파이썬과 **바이트까지 같은 파일**을 쓰고, 내용이 같은 파일은 **건드리지 않습니다**
 (`write_if_changed`: mtime·inode 그대로. lake 증분 빌드가 기대는 성질). 결정적 코드만 씁니다.
 
@@ -125,12 +126,148 @@ JSONL 을 그대로 이어 받거나, 파이프라인이 이미 쓰는 파일을
 - **JSON 읽기**: 같은 키가 두 번 오면 값은 뒤의 것, 자리는 처음 것(파이썬 dict). 짝 없는 서로게이트(`\ud800`)는 파이썬 str 은 받지만
   여기서는 오류입니다(그 경우 파이썬도 파일에 쓸 때 UnicodeEncodeError).
 
+## 검사 Lean 과 샤드 (`klaw-emit checks`, `klaw-emit shards`)
+
+### 옮긴 것
+
+| 파이썬 | Rust (`src/checks.rs`) |
+|---|---|
+| `ksemcheck.emit_checks(conflicts, certs, qconf, typing, out, write_if_changed, res_pairs, fines, farkas)` | `emit_checks(input, out, mutations)` |
+| 그 안의 `atom`, `actn`, `norm_lit`, `flush`, `r_conflict`, `cover_verdict`, `contra`, `r_cert`, `scale`, `r_qty`, `r_typing`, `r_fit`, `r_restrict`, `fine_auths`, `r_over`, 상한 이내(`W`) 덩어리, `r_farkas`(+ `analysis.lean_farkas`), `r_window`, `r_specialis`, `r_marker` | 같은 이름 |
+| `ksemcheck.ksem_label`, `fit_atom`(`FIT_RX`), `deleg_atom`, `M`, `ATOM_CAP`, `*_WHY` 상수, `kfine.LOCAL_*`·`LEAN_CONST` | 같은 이름·상수 |
+| `check_symbols.json` (원자·행위 번호표) | 같은 바이트 |
+| `klawc.stage_shards` (`SHARD_MODS` = 400) | `shards(mods, out)` |
+
+### 쓰기
+
+```bash
+klaw-emit checks --in DIR --out OUT [--mutations FILE] [--jobs N]
+klaw-emit shards --mods MODS.json --out OUT
+```
+
+- `checks` 입력: `DIR/{conflicts,certs,qconf,typing,res_pairs,fines,farkas}.jsonl`. `stage_norm_checks` 가 `emit_checks` 에 넘기는
+  목록 일곱 개(`farkas` = `fconf`)를 한 줄에 하나씩 `json.dumps(…, ensure_ascii=False)` 한 것(`a_full` 등을 **지우지 않은** 원래 dict).
+  `certs` 의 한 줄은 `[a, b]`.
+- `checks` 출력: `OUT/lean/KLawC/Checks/{W,Z,P,C,F,R,I,S,V,K,Q,T}NNNN.lean`(바뀐 것만 씀), 남은 낡은 `Checks/*.lean` 지우기,
+  `OUT/check_symbols.json`(파이썬처럼 늘 다시 씀). stdout: `{"mods": [...], "certs_ok": N, "certs_skipped": M}`
+  (파이썬 반환값 `(mods, len(certs_ok), len(certs) - len(certs_ok))`).
+- `--mutations FILE`: 파이썬 `emit_checks` 가 받은 dict 를 고치는 일(`c["lean"] = …`, 충돌의 `c["cover"] = …`)을
+  `[목록 이름, 줄 번호(0부터), {키: 값}]` JSONL 로, 파이썬이 고치는 순서대로 씁니다. 목록 이름은
+  `conflicts`, `qconf`, `typing`, `res_pairs`, `fines`, `farkas`. 같은 해소 쌍이 여러 갈래(F·R·I·S·V)에 들면 줄이 여러 개이고
+  뒤의 것이 이깁니다. 차례로 `update` 하면 키 자리(처음 넣은 자리)와 값이 파이썬과 같아집니다.
+- `shards` 입력: `b.mods` 를 JSON 배열로 쓴 파일. 출력: `OUT/lean/KLawC/Shards/SNNN.lean`, `OUT/lean/KLawC.lean`, 낡은 샤드 지우기.
+  stdout: 샤드 모듈 이름 배열.
+
+파이썬 쪽 통합(다른 작업)은 `stage_norm_checks` 의 `S.emit_checks(...)` 줄을 다음으로 바꾸면 됩니다:
+
+```python
+names = ("conflicts", "certs", "qconf", "typing", "res_pairs", "fines", "farkas")
+lists = dict(zip(names, (conflicts, certs, qconf, typing, res_pairs, fines, fconf)))
+d = b.path("emit_checks_in"); os.makedirs(d, exist_ok=True)
+for n, rows in lists.items():
+    with open(os.path.join(d, n + ".jsonl"), "w", encoding="utf-8") as fo:
+        for r in rows:
+            fo.write(json.dumps(r, ensure_ascii=False) + "\n")
+mut = os.path.join(d, "mutations.jsonl")
+r = subprocess.run([BIN, "checks", "--in", d, "--out", b.out, "--mutations", mut, "--jobs", str(b.jobs or 0)],
+                   capture_output=True, text=True, check=True)
+res = json.loads(r.stdout)
+with open(mut, encoding="utf-8") as f:
+    for line in f:
+        n, i, kv = json.loads(line)
+        lists[n][i].update(kv)
+ms, nc, nskip = res["mods"], res["certs_ok"], res["certs_skipped"]
+```
+
+`stage_shards` 는 `json.dump(b.mods, …)` 한 파일로 `BIN shards --mods F --out b.out` 을 부르고 요약 한 줄을 찍으면 됩니다.
+
+### 견주기
+
+```bash
+python3 rust/klaw-emit/compare_checks.py tests/samples/sample_checks          # 견본 (문장층 포함 파이프라인)
+python3 rust/klaw-emit/compare_checks.py --synthetic                          # 손으로 만든 극단 입력
+python3 rust/klaw-emit/compare_checks.py SNAP/law/body@40 SNAP/admrul/body@40 # 말뭉치 표본 (DIR@N: N개마다 하나)
+python3 rust/klaw-emit/compare_checks.py --files LIST                         # 경로 목록 (같은 법령 가족을 모을 때)
+python3 rust/klaw-emit/compare_checks.py --bench-py DUMPDIR OUT               # 파이썬 emit_checks 만 (시간·RSS)
+```
+
+`compare_checks.py` 는 파이프라인을 shards 앞까지(sem, norm_checks 포함) 돌리고, `emit_checks` 를 감싸 받은 인자를 깊은 사본으로
+붙잡습니다. 파이썬은 그 사본(메모리 안의 원래 형: 튜플 등)으로, Rust 는 그것을 쓴 JSONL 로 돌립니다. 견주는 것:
+
+1. 새 디렉터리: `Checks/*.lean`·`check_symbols.json` 바이트, 반환값, 고친 목록 여섯 개(파이썬이 고친 dict 의 `json.dumps` 와
+   Rust 변경을 JSON 에 적용한 것: 키 순서까지).
+2. 무변경 재실행(교차): `.lean` 은 하나도 다시 쓰지 않고 `check_symbols.json` 만 다시 쓴다(둘 다).
+3. 같은 손질(남는 `Z9999.lean`, `.lean` 이 아닌 파일, 한 파일 내용 바꿈, 한 파일 CRLF) 뒤 같은 파일만 다시 쓰고 지운다.
+4. 목록마다 850개 넘게 되풀이한 입력(덩어리 여러 개, 원자·행위 번호가 이어짐), 그 뒤 원래 입력으로 다시(남는 덩어리 지우기).
+5. `stage_shards`: 파이프라인의 `b.mods`, 빈 목록, 합성 목록(1000개 사이에 `KLawC.Core`·`KLawC.Theories`)에서 새 트리·무변경·손질.
+
+`--synthetic` 은 contra·cond_exc·exc_cond·자기 모순(조건, 예외) 인증서, 원자 13개(건너뜀)와 12개, 부정 표지가 0/1 정수인 조건,
+`True` 와 `1` 이 같은 원자가 되는 경우, 음수·10^20 이 넘는 조 번호와 항·호, 주석 토큰·제어 문자·200자 넘는 본문과 이모지(코드포인트 자르기),
+한 해소 쌍이 F·S·V 갈래에 함께 드는 경우, 위임 원자와 원자 None, 지방자치법 상한 상수 세 개, `unit` 있음·None,
+음수 분모·`hi` 가 None·`[]` 인 구간, 구간 증인 None, 상한과 같은 금액, 이미 `lean` 키가 있는 dict 를 넣었습니다.
+
+### 견준 결과
+
+항목 수는 파이프라인이 넘긴 원래 입력(base) 기준입니다. 경우마다 4)의 850개 넘게 늘린 입력과 5)의 샤드 세 가지도 함께 견줍니다.
+
+| 입력 | 법령 | conflicts | certs | qconf | typing | res_pairs | fines | farkas | cases | mismatches |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `tests/samples/sample` | 4 | 2 | 1 | 1 | 0 | 1 | 0 | 0 | 83 | 0 |
+| `tests/samples/sample_admrul` | 1 | 0 | 0 | 0 | 4 | 0 | 0 | 0 | 65 | 0 |
+| `tests/samples/sample_checks` | 2 | 0 | 0 | 0 | 1 | 6 | 1 | 0 | 99 | 0 |
+| `tests/samples/sample_ext` | 5 | 5 | 0 | 0 | 0 | 0 | 5 | 1 | 86 | 0 |
+| `tests/samples/{sample_tax, equiv, sample_detc}` | 5, 3, 1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 56씩 | 0 |
+| `--synthetic` | | 4 | 9 | 2 | 2 | 8 | 5 | 1 | 111 | 0 |
+| 2026-12-09 스냅샷 `law@40` + `admrul@40` | 750 | 3 | 0 | 0 | 1831 | 44 | 0 | 0 | 102 | 0 |
+| 같은 스냅샷 `law@12` + `admrul@60` + `ordin@400` | 1283 | 3 | 0 | 0 | 2266 | 115 | 127 | 0 | 121 | 0 |
+| 법령명에 건축·도로·식품·의료·소방이 든 법령 전부 (`--files`) | 269 | 6 | 0 | 0 | 314 | 49 | 1131 | 0 | 101 | 0 |
+| 법령명에 공무원·주택·조세·관세·지방세·국세·소득세·교육이 든 법령 전부 | 447 | 3 | 0 | 0 | 638 | 112 | 804 | 0 | 115 | 0 |
+
+말뭉치 표본에서는 무모순 인증서·수치 불일치·Farkas 가 나오지 않았습니다. 그 갈래는 견본과 `--synthetic` 으로만 견줬습니다.
+파이프라인 한 번의 최대 RSS 는 0.87~1.26 GB 입니다(문장층 포함, jobs 2).
+
+### 잰 값
+
+말뭉치의 검사 결과가 작아서, 표본(`law@40`+`admrul@40`)과 `--synthetic` 입력을 목록마다 2만 개 넘게 되풀이한 덤프
+(JSONL 137 MB, 14만 줄, 결과 Lean 모듈 349개)로 쟀습니다. 두 도구가 쓴 트리는 바이트까지 같습니다.
+
+| | 시간 | 최대 RSS |
+|---|---|---|
+| 파이썬 `emit_checks` 만 (목록이 이미 메모리에 있을 때) | 1.3~1.5 s | (파이프라인 프로세스 안) |
+| 파이썬 JSONL 읽기 + `emit_checks` (`--bench-py`) | 5.2~5.4 s (읽기 3.4 s) | 630 MB |
+| Rust `checks`, jobs 1 (JSONL 읽기 포함, 처음 쓰기·무변경) | 2.3 s | 22 MB |
+| Rust `checks`, jobs 2 | 2.0 s | 24 MB |
+| Rust `checks`, jobs 4 | 1.7 s | |
+
+Rust 는 목록을 1024줄 창으로만 들고 있어 메모리는 작지만, 시간은 파이썬 `emit_checks` 본체와 비슷하거나 느립니다:
+원자 번호 때문에 콜백이 차례로 돌아야 하고 JSON 해석(해소 쌍은 갈래 고르기 1번 + 갈래마다 고른 줄만 다시)이 시간의 대부분입니다.
+`KLAW_EMIT_TIMING=1` 이면 갈래마다 걸린 시간을 stderr 에 찍습니다. 지금 파이프라인에서는 파이썬이 같은 목록을 계속 들고 있으므로
+(`conflicts.jsonl` 등을 쓰는 데도 씀) `checks` 로 바꿔도 메모리·시간 이득은 없습니다. 앞 단계(`run_checks`)를 옮겨 그 출력을
+JSONL 로 곧바로 이어 받을 때 쓸모가 생깁니다. `shards` 는 모듈 이름만 다루므로 잴 만한 시간이 없습니다.
+
+### 맞춘 파이썬 의미 (함정)
+
+- **원자·행위 번호**: `setdefault` 순서가 곧 번호입니다. 파이썬이 부르는 순서를 그대로 따릅니다: 인증서 고르기(조건 a·b, 예외 a·b),
+  `W`, `Z`, `P`, `C`(증인 원자 → `norm_lit` a·b: 조건 → 예외 → 행위), `F`(적합·위임 원자 먼저), `R`(`"Q:"+x`), `I`, `S`, `V`, `K`, `Q`, `T`.
+  키는 파이썬 hash/eq(`True == 1`, 첫 값을 남김). 그래서 목록은 줄 단위로 읽되 콜백은 입력 순서대로 하나씩 돌고, JSON 해석만 1024줄씩 병렬로 합니다.
+- **`contra`·`cover_verdict` 의 집합**: `tuple(c)` 는 원소의 hash/eq 로, `(x, not s)` 의 `not s` 는 bool 이라 정수 0/1 표지와도 같습니다.
+- **`ksem_label`**: `art // 1000`, `art % 1000` 은 내림 나눗셈(음수 조 번호), 큰 정수도 글자로. `para`·`item` 은 참거짓.
+- **`text[:200]`, `[:120]`**: 코드포인트 단위. `lean_doc` 은 None·빈 값이면 빈 문자열.
+- **`FIT_RX`**: 파이썬 `\s` 는 `str.isspace()`(유니코드 White_Space + U+001C..U+001F)라 `[\s\x1C-\x1F]` 로 씁니다. 참거짓만 씁니다.
+- **`scale`**: `int(Fraction(*lo) * lcm(*dens))` 는 0 쪽 버림, `math.lcm` 은 절댓값. `Fraction(*[])` = 0, 분모 0 은 오류.
+  i128 을 넘으면 오류로 멈춥니다(파이썬은 크기 제한 없음: 실데이터에서 나오지 않음).
+- **`hi is None` 과 참거짓**: 분모 목록은 `if x`(참거짓), 구간 끝은 `is None` 으로 가립니다(`[]` 이면 0).
+- **`fine_auths`**: `f.get("auths") or [f["cap"]]`, 상한 값 → `Local.*` 상수는 `auth_srcs` 에 그 출처가 있을 때만.
+  `unit` 은 키가 없을 때만 `원`(None 이면 `None`).
+- **`check_symbols.json`**: `json.dump` 기본 구분자, 정수 키는 `"0"`, 내용과 무관하게 늘 다시 씀(같은 inode 에 덮어씀).
+- **덩어리 이름**: `{prefix}{start // 400:04d}`, 비면 파일을 쓰지 않고, 남은 `.lean` 은 지웁니다(디렉터리면 무시).
+- **`stage_shards`**: `max(len(rest), 1)` 이라 모듈이 없어도 `S000` 하나. 코어 두 모듈은 순서·중복 그대로 모든 샤드 앞에.
+- 메모리 안 파이썬 값과 JSON 의 차이: 튜플은 JSON 에서 목록이 됩니다. 생성 코드에 튜플의 `repr` 이 들어가는 자리는 없습니다
+  (`auths`·원자 목록은 `sorted` 의 목록). 견주기가 메모리 안의 원래 값으로 파이썬을 돌리므로 이 가정도 함께 확인됩니다.
+
 ## 옮기지 않은 것 (뒤에 할 일)
 
-- `ksem/ksemcheck.py` `emit_checks(conflicts, certs, qconf, typing, out, write, res_pairs, fines, farkas)` (약 250줄):
-  `Checks/*.lean`(충돌 인증서, 수치·정의 충돌, 법률유보, 해소, 과태료 `FineA`, Farkas 등)과 `KLawC/Checks` 의 낡은 파일 지우기,
-  각 결과 dict 에 `c["lean"] = "KLawC.Checks.…"` 를 붙이는 일. 입력이 문장층(sem)·검사 단계의 산출물이고 결과 dict 를 고치므로
-  이 크레이트와 따로 옮기는 편이 낫습니다. 그 안의 `lean_doc`, `kernel_files` 는 여기 것과 같은 일을 합니다.
 - `ktax.run`, `kequiv.run`, `kcap.run`, `kmirror.run` (`stage_tables`): 분석과 Lean 쓰기(`write_if_changed` 를 받아 씀)가 섞여 있습니다.
-- `stage_shards`: `Shards/*.lean` 과 `KLawC.lean`(모든 mods 를 묶는 import 목록). 짧지만 checks·tables 의 mods 가 필요합니다.
-- 파이썬 `stage_emit` 에서 이 바이너리를 부르는 통합.
+- 파이썬 `stage_emit`·`stage_norm_checks`·`stage_shards` 에서 이 바이너리를 부르는 통합.
+- `run_checks`(규범 충돌 찾기)와 `kfine.check_fines`: `emit_checks` 의 입력을 만드는 쪽. 이것이 Rust 로 오기 전에는
+  파이썬이 목록을 들고 있어야 하므로(`conflicts.jsonl` 등을 쓰는 데도 씀) `checks` 의 메모리 이득은 없고, JSONL 을 쓰는 비용만 늡니다.

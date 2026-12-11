@@ -5,6 +5,7 @@
 //! (`write_if_changed`: lake 증분 빌드가 기대는 성질). 결정적 코드만 쓴다.
 
 pub mod pyval;
+pub mod checks;
 
 use md5::Md5;
 use pyval::{divmod1000, int_mod, json_str, py_cmp, py_eq, V, R};
@@ -72,7 +73,7 @@ pub fn write_if_changed(path: &Path, text: &str) -> R<bool> {
 }
 
 /// `_prune_stale_lean`: `.lean` 으로 끝나고 keep 에 없는 것을 지운다(실패는 무시).
-fn prune_stale_lean(dir: &Path, keep: &HashSet<String>) {
+pub(crate) fn prune_stale_lean(dir: &Path, keep: &HashSet<String>) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let name = e.file_name();
@@ -570,7 +571,7 @@ fn numeric_of(id: &V) -> R<String> {
     }
 }
 
-fn for_lines(path: &Path, mut f: impl FnMut(String) -> R<()>) -> R<()> {
+pub(crate) fn for_lines(path: &Path, mut f: impl FnMut(String) -> R<()>) -> R<()> {
     let rd = BufReader::new(fs::File::open(path).map_err(|e| format!("{}: {}", path.display(), e))?);
     for line in rd.lines() {
         let line = line.map_err(|e| format!("{}: {}", path.display(), e))?;
