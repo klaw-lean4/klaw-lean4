@@ -1260,7 +1260,8 @@ def emit(laws, refs, faults, out):
                     lines.append(f"/-- 「{lean_doc(l['name'])}」이 「{lean_doc(group[0]['dst_name'])}」를 가리키는 인용 {len(group)}개가 모두 "
                                  f"존재하고 시행 중인 조문(항·호)을 가리킨다. (Ref.ok_sound 로 전체 목록 명세가 따라 나온다) -/")
                     lines.append(f"theorem {I}_refs_ok_{D} : (mkRefs {I} {D} {r5_expr}).all Ref.ok = true := by decide +kernel\n")
-            for k, f in enumerate(fs):
+            fault_seen = defaultdict(int)
+            for f in fs:
                 D = lean_ident(f["dst"]) if f.get("dst") else I
                 q = lean_doc(f.get("quote", ""))
                 doc = f"[{f['kind']}] {artlabel(f['art']) if f['art'] else '부칙'}: {lean_doc(f['msg'])}\n  원문: …{q}… -/"
@@ -1296,7 +1297,7 @@ def emit(laws, refs, faults, out):
                     lines.append("/- " + doc + "\n")
                     continue
                 lines.append("/-- " + doc)
-                lines.append(f"theorem {I}_fault_{k} : {prop} := by decide +kernel\n")
+                lines.append(f"theorem {I}_fault_{fault_key(f, fault_seen)} : {prop} := by decide +kernel\n")
         lines.append("end KLawC.Refs\n")
         write_if_changed(os.path.join(refs_dir, f"{rname}.lean"), "\n".join(lines))
         mods.append(f"KLawC.Refs.{rname}")
@@ -1377,7 +1378,7 @@ def make_parser():
     ap.add_argument("--incremental", action="store_true", help="이전 실행의 state.json 과 견줘 바뀐 법령과 그것을 인용하는 법령을 알리고, 바뀐 것이 없으면 건너뛴다")
     ap.add_argument("--part", default="", help="N/K: 법령 가족 해시로 K 조각 중 N 번째만 검사 (자치법규처럼 큰 코퍼스용)")
     ap.add_argument("--detc", default="", help="헌재결정례 XML 디렉터리들 (쉼표)")
-    ap.add_argument("--date", default="", type=_ymd, help="스냅샷 날짜 YYYYMMDD (헌법불합치 시한 비교용, 기본: 오늘)")
+    ap.add_argument("--date", default="", type=_ymd, help="스냅샷 날짜 YYYYMMDD (헌법불합치 시한 비교용, 기본: --raw 경로의 날짜 폴더)")
     return ap
 
 def _xml_files(dirs):
@@ -1392,6 +1393,28 @@ def _sha256_many(paths, jobs):
         with ThreadPoolExecutor(max_workers=min(jobs or (os.cpu_count() or 4), 16)) as ex:
             return dict(ex.map(_sha256_file, paths))
     return dict(_sha256_file(f) for f in paths)
+
+_PATH_DATE_RX = re.compile(r"^(\d{4})-?(\d{2})-?(\d{2})$")
+
+_FAULT_KEY_FIELDS = ("kind", "art", "para", "item", "dst", "dst_art", "dst_para", "dst_item", "dst_mok", "annex_kind", "annex_code")
+
+def fault_key(f, seen):
+    """구조 결함 정리 이름 꼬리: 결함 내용(종류, 출처 조·항·호, 대상 법령·조·항·호·목, 별표)의 해시 8자리.
+    목록 순번을 쓰지 않으므로 다른 결함이 늘거나 줄어도 이름이 그대로다. 같은 내용이 겹치면 그 안에서만 _2, _3 (#138)"""
+    h = hashlib.sha256(json.dumps([f.get(k) for k in _FAULT_KEY_FIELDS], ensure_ascii=False).encode()).hexdigest()[:8]
+    seen[h] += 1
+    return h if seen[h] == 1 else f"{h}_{seen[h]}"
+
+def path_date(dirs):
+    """--raw 경로(쉼표 목록)를 앞에서부터 보며, 디렉터리 이름 가운데 아래에서 위로 처음 나오는 날짜 YYYYMMDD. 없으면 ""."""
+    for d in (dirs or "").split(","):
+        if not d:
+            continue
+        for part in reversed(os.path.normpath(d).split(os.sep)):
+            m = _PATH_DATE_RX.match(part)
+            if m:
+                return "".join(m.groups())
+    return ""
 
 class Build:
     """빌드 한 번의 입력과 단계 사이 산출물.
@@ -1412,8 +1435,10 @@ class Build:
         self.detc_files = _xml_files(a.detc)
         self.eff_date = a.date
         if self.detc_dirs and not self.eff_date:
-            import datetime
-            self.eff_date = datetime.date.today().strftime("%Y%m%d")
+            # 실행한 날이 아니라 스냅샷 경로의 날짜를 쓴다. 같은 입력이면 다른 날 돌려도 같은 결과가 나와야 한다 (#138)
+            self.eff_date = path_date(a.raw)
+            if not self.eff_date:
+                sys.exit("--detc 를 쓰려면 --date YYYYMMDD 가 필요합니다 (--raw 경로에서 스냅샷 날짜를 찾지 못함)")
         self.state_path = os.path.join(a.out, "state.json")
         self.parse_cache_path = os.path.join(a.out, "_parse_cache.pkl")
         self.all_files = self.files + self.ctx_files
