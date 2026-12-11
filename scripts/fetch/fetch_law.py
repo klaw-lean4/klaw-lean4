@@ -447,7 +447,8 @@ def main():
             dst = os.path.join(body_dir, f"{it['serial']}.xml")
             if not os.path.exists(dst) or os.path.getsize(dst) < 40:
                 continue
-            raw = open(dst, "rb").read()
+            with open(dst, "rb") as f:
+                raw = f.read()
             rec = dict(it)
             rec["bytes"] = len(raw)
             rec["sha256"] = hashlib.sha256(raw).hexdigest()
