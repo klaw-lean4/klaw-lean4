@@ -3,6 +3,11 @@
 새 기록은 맨 위에 씁니다. 형식: `- [장 id] 무엇을 왜 고쳤는지 (#이슈)`.
 Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
+## 2026-12-11
+
+- [파이프라인·등급과 출력·빠른 시작·용어집 / pipeline, grades and outputs, quickstart, glossary] 전체 스냅샷 빌드에 모든 원문 유형의 병렬 XML 감사가 포함되고, 규범 분석과 XML 구조 집계의 범위가 다름을 문서화했습니다. (#128)
+- [pipeline, grades and outputs, quickstart, glossary] Documented the parallel XML audit of every source type in full snapshot builds and distinguished its scope from normative analysis. (#128)
+
 ## 2026-12-10
 
 - [구조·수치 검사 / structure and numeric checks] 리뷰 의견을 반영해 행정규칙 이름의 가운데점 처리와 영문 조문 인용 용어를 명확히 했습니다. (#112)

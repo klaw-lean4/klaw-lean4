@@ -2,7 +2,7 @@
 """전체 빌드와 부분 빌드 (#78). 스냅샷 디렉터리 하나를 받아 klawc.py all 을 정해진 순서로 돌린다.
 
     # 전체: 법률·행정규칙 → 자치법규(법률을 문맥으로). 두 번째부터는 바뀐 법령만 다시 본다(--incremental)
-    python3 ksem/kbuild.py full  --snap SNAP_DIR --out OUT [--jobs N] [--lake] [--detc]
+    python3 ksem/kbuild.py full  --snap SNAP_DIR --out OUT [--jobs N] [--lake]
     # 부분: 대상 법령과 그 위로 닫힌 묶음 up(대상)만 검사한다(#50). 전체 빌드 결과(OUT/law 또는 OUT/ordin)를 기준으로 쓴다
     python3 ksem/kbuild.py slice --base OUT/law --target "개인정보 보호법 시행령" --out OUT2 [--down] [--lake]
     # 무엇을 할지만 보기
@@ -224,11 +224,44 @@ def cmd_full(a):
     date = a.date or snap_date(snap)
     extra = ["--incremental"] + (["--date", date] if date else [])
     detc = corpus_dir(snap, "detc") if a.detc else None
-    plan = {"snap": snap, "date": date, "law": law_dirs, "ordin": ordin, "detc": detc}
+    source_types = sorted(
+        name for name in os.listdir(snap)
+        if os.path.isdir(os.path.join(snap, name))
+        and (
+            os.path.isfile(os.path.join(snap, name, "catalog.jsonl"))
+            or os.path.isdir(os.path.join(snap, name, "body"))
+            or os.path.isdir(os.path.join(snap, name, "list"))
+        )
+    )
+    plan = {
+        "snap": snap,
+        "date": date,
+        "law": law_dirs,
+        "ordin": ordin,
+        "detc": detc,
+        "source_types": source_types,
+    }
     if a.dry_run:
         print(json.dumps(plan, ensure_ascii=False, indent=1))
         return
     run = Run(a.out, "full", plan)
+    audit_command = [
+        sys.executable,
+        os.path.join(HERE, "source_audit.py"),
+        "--snap",
+        snap,
+        "--out",
+        a.out,
+        "--jobs",
+        str(a.jobs or os.cpu_count() or 1),
+        "--semantic-scope",
+        "law+admrul",
+    ]
+    if ordin and not a.law_only:
+        audit_command += ["--semantic-scope", "ordin"]
+    if detc:
+        audit_command += ["--semantic-scope", "detc"]
+    run.step("all-source-xml-audit", audit_command)
     law_out = os.path.join(a.out, "law")
     run.step("law+admrul", klawc_cmd(law_dirs, law_out, a, extra=extra + (["--detc", detc] if detc else [])))
     if ordin and not a.law_only:
@@ -294,7 +327,12 @@ def main(argv=None):
         if name == "full":
             p.add_argument("--snap", required=True, help="스냅샷 디렉터리 (law/ admrul/ ordin/ … 아래 body/)")
             p.add_argument("--law-only", action="store_true", help="자치법규 빌드 생략")
-            p.add_argument("--detc", action="store_true", help="헌재결정례(detc)도 넣음")
+            p.add_argument(
+                "--detc",
+                action=argparse.BooleanOptionalAction,
+                default=True,
+                help="헌재결정례(detc)를 규범과 대조 (기본: 스냅샷에 있으면 실행)",
+            )
         else:
             p.add_argument("--base", required=True, help="기준 전체 빌드 출력(OUT/law 또는 OUT/ordin)")
             p.add_argument("--target", required=True, help="법령 이름 또는 법령ID, 쉼표로 여럿")
