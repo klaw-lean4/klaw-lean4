@@ -972,8 +972,10 @@ assert _sv[("84", 9000)][0]["kind"] == "article" and _sv[("84", 9000)][0]["new_a
 assert _sv[("84", 7000)][0]["kind"] == "names" and _sv[("84", 7000)][0]["new_art"] == 0 and "new_exists" not in _sv[("84", 7000)][0], _sv
 assert _sv[("85", 9000)] is None, _sv
 _cls = {x["src_art"]: x["class"] for x in _ext if x["src"] == "84"}
-assert _cls == {2000: "renamed", 3000: "treaty", 4000: "absent", 6000: "spelling"}, _cls
-assert _st["clauses"] == {"names": 2, "article": 2} and _st["external_cites"] == {"renamed": 1, "treaty": 1, "absent": 1, "spelling": 1}, _st
+# 가운뎃점만 다른 이름(6000)은 #179 뒤 링커가 바로 잇는다: 코퍼스 밖 인용이 아니다
+assert _cls == {2000: "renamed", 3000: "treaty", 4000: "absent"}, _cls
+assert [r["dst"] for r in _refs if r["src"] == "84" and r.get("dst_name") == "가운데·점시험법"] == ["83"]
+assert _st["clauses"] == {"names": 2, "article": 2} and _st["external_cites"] == {"renamed": 1, "treaty": 1, "absent": 1}, _st
 # 옛 이름으로 인용한 조 번호를 새 법의 같은 번호로 읽지 않는다: via 에 새 조가 없다
 assert [v["new_art"] for x in _ext if x["class"] == "renamed" for v in x["via"]] == [0]
 # 조 번호형 사실은 Lean 에서 새 조 존재로 확인한다 (생성 문장만 확인, 커널 검사는 check.sh 6단계 견본)
