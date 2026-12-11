@@ -54,6 +54,15 @@ def main():
     assert [u["reason"] for u in negative["unparsed"]] == ["missing_location"], negative
     assert kamend.numeric_replacements(negative) == [], negative
 
+    # 목 구분은 가~하 14자만이다. '각목'·'항목'처럼 그 사이 다른 음절이 목 앞에 오면
+    # 위치로 읽지 않고(ValueError 없이) unparsed에 남긴다.
+    for word in ("각목", "항목"):
+        odd = kamend.parse_amendments_detailed(f'제12조제2호{word} 중 "1천만원"을 "2천만원"으로 한다.')
+        assert odd["ops"] == [] and len(odd["unparsed"]) == 1, odd
+    for k, ch in enumerate(kamend._MOK, 1):
+        one = kamend.parse_amendments_detailed(f'제1조제1호{ch}목 중 "1원"을 "2원"으로 한다.')
+        assert [x["position"] for x in one["ops"]] == [(1000, 0, 1000, k, "")], one
+
     sample = os.path.join(ROOT, "tests", "samples", "amend")
     laws = [klawc.parse_law_xml(os.path.join(sample, name)) for name in sorted(os.listdir(sample)) if name.endswith(".xml")]
     items, stats = kamend_impact.scan(laws)

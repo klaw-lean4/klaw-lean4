@@ -9,11 +9,12 @@ def artnum(n: str, branch: str | None) -> int:
 
 _MOK = "가나다라마바사아자차카타파하"
 _PART = r"(?:전단|후단|본문|단서)"
-_ABS_LOC = r"제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?(?:\s*[가-하]목)?"
+_MOK_LOC = rf"[{_MOK}]목"
+_ABS_LOC = rf"제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?(?:\s*{_MOK_LOC})?"
 _REL_LOC = (
-    r"같은\s*조(?:\s*같은\s*항)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?(?:\s*[가-하]목)?|"
-    r"같은\s*항(?:\s*제\d+호(?:의\d+)?)?(?:\s*[가-하]목)?|"
-    r"같은\s*호(?:\s*[가-하]목)?"
+    rf"같은\s*조(?:\s*같은\s*항)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?(?:\s*{_MOK_LOC})?|"
+    rf"같은\s*항(?:\s*제\d+호(?:의\d+)?)?(?:\s*{_MOK_LOC})?|"
+    rf"같은\s*호(?:\s*{_MOK_LOC})?"
 )
 _LOC = rf"(?P<loc>{_ABS_LOC}|{_REL_LOC})(?:\s*(?P<part>{_PART}))?"
 _OP = re.compile(
@@ -51,7 +52,7 @@ def _location(loc: str, part: str, previous: tuple | None) -> tuple | None:
         return None
     p = re.search(r"제(\d+)항", loc)
     i = re.search(r"제(\d+)호(?:의(\d+))?", loc)
-    mk = re.search(r"([가-하])목", loc)
+    mk = re.search(rf"([{_MOK}])목", loc)
     if p:
         para = int(p.group(1))
         item = mok = 0
