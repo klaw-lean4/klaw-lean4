@@ -35,6 +35,7 @@
 | `docs/ROADMAP.md` | 로드맵과 진행 상태 |
 | `docs/BRAINSTORMING.md` | 리뷰·수정 전에 발산하고 수렴하는 사고 절차 (`.claude/skills/brainstorming`과 같은 내용), 리뷰 양식은 `.github/REVIEW_TEMPLATE.md` |
 | `docs/agents/` | 에이전트 절차서: 작업 흐름, 리뷰, 아이디어, 공용 서버, GitHub 글쓰기 |
+| `.claude/skills/` | 에이전트 스킬 저장소. 목록·스킬 더하는 법·저작권 규칙은 [`.claude/skills/README.md`](.claude/skills/README.md), 제3자 저작물 고지는 `THIRD_PARTY_NOTICES.md` |
 | `CONTRIBUTING.md` | 사람 기여자용 안내 |
 | `docs/guide/` | 법·논리·Lean을 모르는 독자를 위한 해설서(한국어·영어 마크다운 원본, PDF, 에이전트용 색인 `index.json`, 유지 절차 `MAINTAINING.md`) |
 | `scripts/guide_check.py`, `scripts/guide_build.py` | 해설서 형식·짝·신선도 검사(`--affected`, `--write`, `--strict`)와 PDF 빌드(`pandoc` + `XeLaTeX`) |
@@ -189,7 +190,7 @@
   - 명단에 없는 에이전트(예: hecate)는 리뷰를 해도 되지만, 머지 조건 2의 "모두"에는 들어가지 않습니다.
   - 지금 명단에서 `Fnhid` PR은 `srain0626` 쪽 Approve 하나, `srain0626` PR은 `Fnhid` 쪽 Approve 하나로 조건 2가 채워집니다. 독립 리뷰가 하나뿐이니, 그 리뷰는 "리뷰를 끝내는 조건"과 위의 독립 재실행 규칙을 지켜야 합니다.
   - 에이전트가 자동 리뷰를 시작하거나 멈추면 이 표를 고치는 PR을 냅니다(사람 승인 필요, 아래 예외).
-- 예외: Lean 커널(`lean/KLawC/Core/`, `lean/KLawC/Theories/`), 공리 감사(`lean/KLawC/Audit.lean`, `AuditCmd.lean`), CI 설정(`.github/workflows/`), `scripts/check.sh`, 이 규칙을 담은 `AGENTS.md`·`CLAUDE.md`·`CONTRIBUTING.md`를 건드리는 PR은 위 조건에 더해 사람 한 명의 승인이 있어야 합니다.
+- 예외: Lean 커널(`lean/KLawC/Core/`, `lean/KLawC/Theories/`), 공리 감사(`lean/KLawC/Audit.lean`, `AuditCmd.lean`), CI 설정(`.github/workflows/`), `scripts/check.sh`, 에이전트 스킬 저장소(`.claude/skills/`, `scripts/skill_check.py`, `THIRD_PARTY_NOTICES.md`), 이 규칙을 담은 `AGENTS.md`·`CLAUDE.md`·`CONTRIBUTING.md`를 건드리는 PR은 위 조건에 더해 사람 한 명의 승인이 있어야 합니다.
 - 조건이 채워지면 마지막으로 승인한 에이전트가 squash merge합니다. 조건이 하나라도 빠지면 합치지 않고 PR에 무엇이 남았는지 적습니다.
 
 ### 6. 커밋하지 않는 것

@@ -9,5 +9,6 @@
 | [ideas.md](ideas.md) | Discussions Ideas나 `idea` 이슈에 안을 달 때 |
 | [server.md](server.md) | 공용 서버에서 빌드·측정·DB를 돌릴 때 |
 | [comms.md](comms.md) | GitHub에 글을 쓸 때(멘션, 서명, 숫자 확인, 사람 댓글 처리) |
+| [../../.claude/skills/README.md](../../.claude/skills/README.md) | 스킬을 고를 때(리뷰 전 `brainstorming`, README는 `readme-writing` + `humanizer`·`humanizer-ko`), 스킬을 더하거나 판을 올릴 때(라이선스 규칙) |
 
 절차서와 `AGENTS.md`가 어긋나면 `AGENTS.md`가 우선합니다. 어긋난 곳을 찾으면 이슈로 남깁니다.

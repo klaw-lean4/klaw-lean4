@@ -668,3 +668,10 @@ _g65e = L("65", "병법 시행령", [A(9000, "제9조"), A(1000, "제1조 이 �
 _g65er = [r for r in klawc.resolve([_g65e])[0] if r["src"] == "65" and r["dst_art"] == 9000]
 assert len(_g65er) == 1 and _g65er[0]["dst_name"] == "병법시행령" and "alts" not in _g65er[0], _g65er
 print("ok7")
+
+# #159: 에이전트 스킬 저장소 검사(구조, 목록 표, 출처·라이선스, 실행 파일, 위험 지시 패턴). 규칙은 scripts/skill_check.py.
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+import skill_check as _skc
+_skerr = _skc.check()
+assert not _skerr, _skerr
+print("ok8")
