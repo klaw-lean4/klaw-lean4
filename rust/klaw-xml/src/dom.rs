@@ -1,0 +1,400 @@
+//! lxml ElementTree 가 보여 주는 만큼만 담은 작은 DOM.
+//!
+//! 노드는 문서 순서로 한 배열에 들어가므로 자손은 `i+1..end` 구간이다.
+//! 노드 종류는 요소, 글(Text 와 CDATA 를 이어 붙인 것), 그 밖(주석·처리명령)이다.
+//! 글은 요소의 첫 자식 자리에 있는 것(lxml `.text`)만 남긴다. tail 은 쓰지 않는다.
+//! lxml 의 `.text` 는 첫 자식 노드(요소·주석·처리명령) 앞의 글이므로 "그 밖" 노드도 남긴다.
+//!
+//! 기본은 quick-xml 로 읽는다(빠름). DOCTYPE 이 있으면(내부 엔티티 정의가 있을 수 있다)
+//! roxmltree 로 읽는다. `strict` 면 늘 roxmltree 로 읽는다: roxmltree 는 XML 1.0 적격성
+//! (허용 글자, 속성 중복 등)을 libxml2 처럼 엄격히 따지고, quick-xml 은 덜 따진다.
+
+use std::borrow::Cow;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Elem,
+    Text,
+    Other,
+}
+
+struct N<'a> {
+    kind: Kind,
+    /// 요소 이름 (이름공간이 있으면 lxml 태그가 "{ns}이름" 이라 어떤 태그와도 같지 않다 → ns = true)
+    name: u32,
+    ns: bool,
+    text: Cow<'a, str>,
+    first_child: u32,
+    next_sibling: u32,
+    /// 자손 구간 끝 (배타)
+    end: u32,
+}
+
+const NONE: u32 = u32::MAX;
+
+pub struct Dom<'a> {
+    nodes: Vec<N<'a>>,
+    /// 요소 이름표 (이름은 몇십 가지뿐이라 노드마다 들고 있지 않는다)
+    names: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+pub struct El<'d, 'a> {
+    dom: &'d Dom<'a>,
+    i: u32,
+}
+
+impl<'d, 'a> El<'d, 'a> {
+    fn n(&self) -> &'d N<'a> {
+        &self.dom.nodes[self.i as usize]
+    }
+    pub fn is_tag(&self, tag: &str) -> bool {
+        let n = self.n();
+        n.kind == Kind::Elem && !n.ns && self.dom.names[n.name as usize] == tag
+    }
+    pub fn tag_in(&self, tags: &[&str]) -> bool {
+        let n = self.n();
+        n.kind == Kind::Elem && !n.ns && tags.contains(&self.dom.names[n.name as usize].as_str())
+    }
+    /// 직계 자식 (모든 종류)
+    pub fn children(self) -> impl Iterator<Item = El<'d, 'a>> {
+        let dom = self.dom;
+        let mut c = self.n().first_child;
+        std::iter::from_fn(move || {
+            if c == NONE {
+                return None;
+            }
+            let e = El { dom, i: c };
+            c = dom.nodes[c as usize].next_sibling;
+            Some(e)
+        })
+    }
+    /// 자기 자신과 자손, 문서 순서 (lxml `iter()`)
+    pub fn descendants(self) -> impl Iterator<Item = El<'d, 'a>> {
+        let dom = self.dom;
+        (self.i..self.n().end).map(move |i| El { dom, i })
+    }
+    /// lxml `.text`: 첫 자식이 글이면 그 글. 빈 글은 None 과 같이 다룬다(파이썬에서 둘 다 거짓).
+    pub fn text(self) -> Option<&'d str> {
+        let c = self.n().first_child;
+        if c == NONE {
+            return None;
+        }
+        let n = &self.dom.nodes[c as usize];
+        if n.kind == Kind::Text && !n.text.is_empty() {
+            Some(&n.text)
+        } else {
+            None
+        }
+    }
+}
+
+struct Builder<'a> {
+    nodes: Vec<N<'a>>,
+    /// 열린 요소들
+    stack: Vec<u32>,
+    /// 각 열린 요소의 마지막 자식
+    last: Vec<u32>,
+    root_done: bool,
+    names: Vec<String>,
+    name_ids: std::collections::HashMap<Box<[u8]>, u32, std::hash::BuildHasherDefault<Fnv>>,
+}
+
+impl<'a> Builder<'a> {
+    fn new() -> Self {
+        Builder { nodes: Vec::with_capacity(1024), stack: Vec::new(), last: Vec::new(), root_done: false, names: Vec::new(), name_ids: Default::default() }
+    }
+    fn intern(&mut self, name: &[u8]) -> Result<u32, String> {
+        if let Some(&i) = self.name_ids.get(name) {
+            return Ok(i);
+        }
+        let s = std::str::from_utf8(name).map_err(|e| format!("XMLSyntaxError: {}", e))?.to_string();
+        let i = self.names.len() as u32;
+        self.names.push(s);
+        self.name_ids.insert(name.into(), i);
+        Ok(i)
+    }
+    fn push(&mut self, kind: Kind, name: u32, ns: bool, text: Cow<'a, str>) -> u32 {
+        let i = self.nodes.len() as u32;
+        self.nodes.push(N { kind, name, ns, text, first_child: NONE, next_sibling: NONE, end: i + 1 });
+        if let Some(&p) = self.stack.last() {
+            let l = self.last.last_mut().unwrap();
+            if *l == NONE {
+                self.nodes[p as usize].first_child = i;
+            } else {
+                self.nodes[*l as usize].next_sibling = i;
+            }
+            *l = i;
+        }
+        i
+    }
+    fn open(&mut self, name: u32, ns: bool) -> Result<(), String> {
+        if self.stack.is_empty() && self.root_done {
+            return Err("XMLSyntaxError: Extra content at the end of the document".into());
+        }
+        let i = self.push(Kind::Elem, name, ns, Cow::Borrowed(""));
+        self.stack.push(i);
+        self.last.push(NONE);
+        Ok(())
+    }
+    fn close(&mut self) {
+        let i = self.stack.pop().unwrap();
+        self.last.pop();
+        self.nodes[i as usize].end = self.nodes.len() as u32;
+        if self.stack.is_empty() {
+            self.root_done = true;
+        }
+    }
+    /// 글: 앞 형제가 글이면 이어 붙인다 (Text 와 CDATA 가 섞여도 lxml 은 한 덩이다)
+    fn text(&mut self, t: Cow<'a, str>) -> Result<(), String> {
+        if self.stack.is_empty() {
+            // 루트 밖의 글은 공백만 허용
+            if t.chars().all(|c| matches!(c, ' ' | '\t' | '\n' | '\r')) {
+                return Ok(());
+            }
+            return Err("XMLSyntaxError: text outside the root element".into());
+        }
+        if t.is_empty() {
+            return Ok(());
+        }
+        let l = *self.last.last().unwrap();
+        if l != NONE {
+            if self.nodes[l as usize].kind == Kind::Text {
+                let prev = &mut self.nodes[l as usize].text;
+                prev.to_mut().push_str(&t);
+            }
+            // 앞에 요소·주석이 있으면 이 글은 그 노드의 tail 이다. parse_law_xml 은 tail 을 읽지 않으므로 버린다.
+            return Ok(());
+        }
+        self.push(Kind::Text, 0, false, t);
+        Ok(())
+    }
+    fn other(&mut self) {
+        if !self.stack.is_empty() {
+            self.push(Kind::Other, 0, false, Cow::Borrowed(""));
+        }
+    }
+    fn finish(self) -> Result<Dom<'a>, String> {
+        if !self.stack.is_empty() {
+            return Err("XMLSyntaxError: Premature end of data".into());
+        }
+        if self.nodes.is_empty() {
+            return Err("XMLSyntaxError: Document is empty".into());
+        }
+        Ok(Dom { nodes: self.nodes, names: self.names })
+    }
+}
+
+impl<'a> Dom<'a> {
+    pub fn root<'d>(&'d self) -> El<'d, 'a> {
+        El { dom: self, i: 0 }
+    }
+
+    /// `s` 는 디코드하고 줄끝을 정규화한 글 (`normalize_eol`).
+    pub fn parse(s: &'a str, strict: bool) -> Result<Dom<'a>, String> {
+        if strict || has_doctype(s) {
+            return Self::parse_rox(s);
+        }
+        Self::parse_quick(s)
+    }
+
+    fn parse_quick(s: &'a str) -> Result<Dom<'a>, String> {
+        use quick_xml::events::Event;
+        fn err(e: &dyn std::fmt::Display) -> String {
+            format!("XMLSyntaxError: {}", e)
+        }
+        // XML 1.0 Char 가 아닌 글자 (C0 제어 문자, U+FFFE, U+FFFF) 는 어디에 있든 lxml 이 거부한다
+        if let Some(c) = bad_char(s.as_bytes()) {
+            return Err(format!("XMLSyntaxError: invalid char U+{:04X}", c));
+        }
+        // from_str 로 읽으므로 빌린 조각은 s 의 부분이다: 다시 UTF-8 검사하지 않고 s 를 자른다(경계는 '<', '>' 라 글자 경계다)
+        let utf8 = |c: Cow<'a, [u8]>| -> Result<Cow<'a, str>, String> {
+            Ok(match c {
+                Cow::Borrowed(x) => {
+                    let off = x.as_ptr() as usize - s.as_ptr() as usize;
+                    Cow::Borrowed(s.get(off..off + x.len()).ok_or_else(|| err(&"bad slice"))?)
+                }
+                Cow::Owned(x) => Cow::Owned(String::from_utf8(x).map_err(|e| err(&e))?),
+            })
+        };
+        let mut rd = quick_xml::Reader::from_str(s);
+        rd.config_mut().check_end_names = true;
+        rd.config_mut().check_comments = true;
+        let mut b = Builder::new();
+        // 열린 요소마다 기본 이름공간이 켜져 있는지
+        let mut def_ns: Vec<bool> = Vec::new();
+        // 선언된 접두어 (선언한 요소의 깊이, 접두어). 접두어 이름공간은 드물다
+        let mut prefixes: Vec<(usize, Vec<u8>)> = Vec::new();
+        let open_el = |b: &mut Builder<'a>,
+                       e: &quick_xml::events::BytesStart<'a>,
+                       def_ns: &mut Vec<bool>,
+                       prefixes: &mut Vec<(usize, Vec<u8>)>|
+         -> Result<(), String> {
+            let depth = def_ns.len();
+            let mut dflt = *def_ns.last().unwrap_or(&false);
+            for a in e.attributes() {
+                let a = a.map_err(|x| err(&x))?;
+                if a.value.contains(&b'<') {
+                    return Err("XMLSyntaxError: Unescaped '<' not allowed in attributes values".into());
+                }
+                let k = a.key.as_ref();
+                if k == b"xmlns" {
+                    dflt = !a.value.is_empty();
+                } else if let Some(p) = k.strip_prefix(b"xmlns:") {
+                    prefixes.push((depth, p.to_vec()));
+                }
+            }
+            let name = e.name();
+            let name = name.as_ref();
+            let colon = name.iter().position(|&c| c == b':');
+            if let Some(i) = colon {
+                let p = &name[..i];
+                if p != b"xml" && !prefixes.iter().any(|(_, q)| q.as_slice() == p) {
+                    return Err("XMLSyntaxError: Namespace prefix is not defined".into());
+                }
+            }
+            let ns = dflt || colon.is_some();
+            let id = b.intern(name)?;
+            def_ns.push(dflt);
+            b.open(id, ns)
+        };
+        let close = |b: &mut Builder<'a>, def_ns: &mut Vec<bool>, prefixes: &mut Vec<(usize, Vec<u8>)>| {
+            def_ns.pop();
+            let d = def_ns.len();
+            while prefixes.last().map_or(false, |(x, _)| *x >= d) {
+                prefixes.pop();
+            }
+            b.close();
+        };
+        loop {
+            match rd.read_event().map_err(|e| err(&e))? {
+                Event::Start(e) => open_el(&mut b, &e, &mut def_ns, &mut prefixes)?,
+                Event::Empty(e) => {
+                    open_el(&mut b, &e, &mut def_ns, &mut prefixes)?;
+                    close(&mut b, &mut def_ns, &mut prefixes);
+                }
+                Event::End(_) => {
+                    if b.stack.is_empty() {
+                        return Err("XMLSyntaxError: unexpected end tag".into());
+                    }
+                    close(&mut b, &mut def_ns, &mut prefixes);
+                }
+                Event::Text(t) => {
+                    let raw = utf8(t.into_inner())?;
+                    if raw.contains("]]>") {
+                        return Err("XMLSyntaxError: Sequence ']]>' not allowed in content".into());
+                    }
+                    let u = match raw {
+                        Cow::Borrowed(x) => quick_xml::escape::unescape(x).map_err(|e| err(&e))?,
+                        Cow::Owned(x) => Cow::Owned(quick_xml::escape::unescape(&x).map_err(|e| err(&e))?.into_owned()),
+                    };
+                    // 문자 참조가 푼 글자도 XML Char 여야 한다 (&#1; 같은 것은 lxml 이 거부한다)
+                    if matches!(u, Cow::Owned(_)) && !u.chars().all(is_xml_char) {
+                        return Err("XMLSyntaxError: xmlParseCharRef: invalid xmlChar value".into());
+                    }
+                    b.text(u)?;
+                }
+                Event::CData(t) => {
+                    if b.stack.is_empty() {
+                        return Err("XMLSyntaxError: CDATA outside the root element".into());
+                    }
+                    b.text(utf8(t.into_inner())?)?;
+                }
+                Event::Comment(_) | Event::PI(_) => b.other(),
+                Event::Decl(_) => {}
+                Event::DocType(_) => return Self::parse_rox(s),
+                Event::Eof => break,
+            }
+        }
+        b.finish()
+    }
+
+    fn parse_rox(s: &'a str) -> Result<Dom<'a>, String> {
+        let opt = roxmltree::ParsingOptions { allow_dtd: true, nodes_limit: u32::MAX };
+        let doc = roxmltree::Document::parse_with_options(s, opt).map_err(|e| format!("XMLSyntaxError: {}", e))?;
+        let mut b = Builder::new();
+        fn walk<'a>(b: &mut Builder<'a>, n: roxmltree::Node) -> Result<(), String> {
+            for c in n.children() {
+                if c.is_element() {
+                    let ns = c.tag_name().namespace().map_or(false, |u| !u.is_empty());
+                    let id = b.intern(c.tag_name().name().as_bytes())?;
+                    b.open(id, ns)?;
+                    walk(b, c)?;
+                    b.close();
+                } else if c.is_text() {
+                    b.text(Cow::Owned(c.text().unwrap_or("").to_string()))?;
+                } else {
+                    b.other();
+                }
+            }
+            Ok(())
+        }
+        let r = doc.root_element();
+        let id = b.intern(r.tag_name().name().as_bytes())?;
+        b.open(id, r.tag_name().namespace().map_or(false, |u| !u.is_empty()))?;
+        walk(&mut b, r)?;
+        b.close();
+        b.finish()
+    }
+}
+
+/// 글 전체에서 XML Char 가 아닌 첫 글자 (바이트로 본다: C0 제어 문자와 U+FFFE/U+FFFF = EF BF BE/BF)
+fn bad_char(b: &[u8]) -> Option<u32> {
+    // 거의 늘 깨끗하므로 먼저 분기 없는 훑기(벡터화된다)로 있는지만 본다
+    let ctl = b.chunks(4096).any(|ch| ch.iter().fold(false, |acc, &c| acc | ((c < 0x20) & (c != b'\t') & (c != b'\n') & (c != b'\r'))));
+    let ef = b.chunks(4096).any(|ch| ch.iter().fold(false, |acc, &c| acc | (c == 0xEF)));
+    if !ctl && !ef {
+        return None;
+    }
+    if ctl {
+        if let Some(&c) = b.iter().find(|&&c| c < 0x20 && !matches!(c, b'\t' | b'\n' | b'\r')) {
+            return Some(c as u32);
+        }
+    }
+    // U+FFFE, U+FFFF 만 찾는다: EF BF 뒤에 BE/BF
+    b.windows(3).find(|w| w[0] == 0xEF && w[1] == 0xBF && (w[2] == 0xBE || w[2] == 0xBF)).map(|w| 0xFFFE + (w[2] - 0xBE) as u32)
+}
+
+/// XML 1.0 Char
+fn is_xml_char(c: char) -> bool {
+    matches!(c as u32, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF)
+}
+
+fn has_doctype(s: &str) -> bool {
+    s.contains("<!DOCTYPE")
+}
+
+/// 줄끝 정규화 (XML 1.0 2.11): \r\n 과 홀로 선 \r 을 \n 으로. 문자 참조 &#13; 는 이 뒤에 풀리므로 \r 로 남는다.
+pub fn normalize_eol(s: &str) -> Cow<'_, str> {
+    let b = s.as_bytes();
+    if !b.contains(&b'\r') {
+        return Cow::Borrowed(s);
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut rest = b;
+    while let Some(i) = rest.iter().position(|&c| c == b'\r') {
+        out.extend_from_slice(&rest[..i]);
+        out.push(b'\n');
+        rest = if rest.get(i + 1) == Some(&b'\n') { &rest[i + 2..] } else { &rest[i + 1..] };
+    }
+    out.extend_from_slice(rest);
+    // \r 은 한 바이트 ASCII 라 UTF-8 경계가 깨지지 않는다
+    Cow::Owned(String::from_utf8(out).unwrap())
+}
+
+/// 요소 이름 표에 쓰는 FNV-1a (짧은 키라 SipHash 보다 빠르다)
+#[derive(Default)]
+struct Fnv(u64);
+impl std::hash::Hasher for Fnv {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 { 0xcbf29ce484222325 } else { self.0 };
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        self.0 = h;
+    }
+}
