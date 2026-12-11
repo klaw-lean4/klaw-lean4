@@ -114,6 +114,7 @@ queue_check "세율 구간 시험" python3 -I ksem/ktax.py
 queue_check "세율표 함수 동치 자체 시험" python3 -I ksem/kequiv.py
 queue_check "세율표 함수 동치 회귀 시험" python3 -I tests/test_kequiv.py
 queue_check "과태료 상한 시험" python3 ksem/kcap.py
+queue_check "과징금 산정 사슬 시험" python3 ksem/ksurch.py
 queue_check "국세·지방세 위치 대응 시험" python3 ksem/kmirror.py
 queue_check "실법령 변이 시험 도구" python3 -I tests/test_mutation_survey.py
 wait_checks
@@ -189,6 +190,15 @@ assert [(c['what'], c['ok']) for c in cs] == [('비율', False), ('금액', True
 " "$tx/caps.jsonl" || record_failure "견본 위임 한도 (비율 40% > 한도 30% 1건만 위반)"
 grep -q "theorem over_0" "$tx/lean/KLawC/Caps.lean" && grep -q "theorem kept_ok" "$tx/lean/KLawC/Caps.lean" \
   || record_failure "위임 한도 정리 생성"
+python3 -I -c "
+import json, sys
+cs = [json.loads(l) for l in open(sys.argv[1], encoding='utf-8')]
+got = sorted((c['law_name'], c['which'], c['status']) for c in cs)
+assert got == [('시험가맹법', 'fallback', 'open@all'), ('시험가맹법', 'main', 'open@all'),
+               ('시험공정법', 'fallback', 'closed@decree'), ('시험공정법', 'main', 'closed@decree')], got
+" "$tx/surcharges.jsonl" || record_failure "견본 과징금 사슬 (가중 50·30 닫힘, 100·30 은 증인으로 열림)"
+grep -q "_within : ∀ b v₀ vs" "$tx/lean/KLawC/Surcharges.lean" && grep -q "_open : w" "$tx/lean/KLawC/Surcharges.lean" \
+  || record_failure "과징금 사슬 정리 생성"
 python3 -I -c "
 import json, sys
 ms = [json.loads(l) for l in open(sys.argv[1], encoding='utf-8')]

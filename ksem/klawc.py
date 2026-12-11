@@ -284,6 +284,9 @@ def parse_law_xml(path, is_ctx=False, part=None):
         texts = [(x.text or "") for x in root.iter() if x.tag in ("조문내용", "조내용", "본문") and x.text]
         law["articles"] = articles_from_text("\n".join(texts))
         law["structure"] = "text"
+        if not law["articles"] and "과징금" in law["name"]:
+            # 조 없이 I. 1. 가. 로 나눈 과징금 고시: 산정 사슬의 자르는 문장을 찾도록 원문을 남긴다 (#224)
+            law["plain_text"] = "\n".join(texts)
     make_skel = bool(is_ctx)
     if not make_skel and part and law["id"]:
         fam = _FAM_SUF_RX.sub("", norm(law["name"]))
@@ -304,7 +307,8 @@ def parse_law_xml(path, is_ctx=False, part=None):
             best_add = max(adds)
             law["addendum"] = best_add[1]
             law["addendum_date"] = best_add[0]
-    # 별표·서식: 구분 1 = 별표, 2 = 별지·서식. 번호 = 번호 × 1000 + 가지번호. 과태료가 든 표만 본문을 남긴다(메모리).
+    # 별표·서식: 구분 1 = 별표, 2 = 별지·서식. 번호 = 번호 × 1000 + 가지번호. 과태료가 든 표와 과징금 부과기준 표만
+    # 본문을 남긴다(메모리, 과징금은 #224).
     law["annex_known"] = root.find("별표") is not None
     law["annexes"] = []
     for u in root.iter("별표단위"):
@@ -315,7 +319,7 @@ def parse_law_xml(path, is_ctx=False, part=None):
             else:
                 body = txt(u, "별표내용")
                 law["annexes"].append({"kind": kd, "code": artnum(txt(u, "별표번호"), txt(u, "별표가지번호")), "title": txt(u, "별표제목"),
-                                       "text": body if "과태료" in body else ""})
+                                       "text": body if ("과태료" in body or "과징금" in txt(u, "별표제목")) else ""})
     if make_skel and law["id"]:
         skeleton(law)
     return law
@@ -1454,7 +1458,7 @@ _KSEM_HERE = os.path.dirname(os.path.abspath(__file__))
 def _compute_pipeline_versions():
     p_hash = hashlib.sha256(b"parse-cache-v1\0" + open(os.path.abspath(__file__), "rb").read()).hexdigest()[:16]
     h = hashlib.sha256(b"pipeline-v1\0")
-    for fn in ("klawc.py", "ksem.py", "_ksem_fast.c", "ksemcheck.py", "knp.py", "kfine.py", "analysis.py", "karith.py", "ktax.py", "kequiv.py", "kcap.py", "kmirror.py"):
+    for fn in ("klawc.py", "ksem.py", "_ksem_fast.c", "ksemcheck.py", "knp.py", "kfine.py", "analysis.py", "karith.py", "ktax.py", "kequiv.py", "kcap.py", "kmirror.py", "ksurch.py"):
         fp = os.path.join(_KSEM_HERE, fn)
         if os.path.exists(fp):
             h.update(fn.encode("utf-8") + b"\0" + open(fp, "rb").read() + b"\0")
@@ -1467,7 +1471,7 @@ _PARSE_CACHE_VER, _PIPELINE_VER = _compute_pipeline_versions()
 def _outputs_ready(out_dir, no_sem, no_lean):
     if not (os.path.exists(os.path.join(out_dir, "summary.json")) and os.path.exists(os.path.join(out_dir, "faults.jsonl"))):
         return False
-    for fn in ("brackets.jsonl", "equiv.jsonl", "caps.jsonl"):  # [4b tax]·[4c cap] 는 --no-sem 이어도 돈다
+    for fn in ("brackets.jsonl", "equiv.jsonl", "caps.jsonl", "surcharges.jsonl"):  # [4b tax]·[4c cap]·[4f surch] 는 --no-sem 이어도 돈다
         if not os.path.exists(os.path.join(out_dir, fn)):
             return False
     if not no_sem:
@@ -1817,8 +1821,9 @@ def stage_emit(b):
     print(f"[4 emit] 구조 Lean 모듈 {len(b.mods)}개")
 
 def stage_tables(b):
-    """[4b tax] 누진 구간표, [4c equiv] 세율표 함수 동치, [4d cap] 위임 한도, [4e mirror] 국세↔지방 대응. --no-sem 이어도 돈다."""
-    import ktax, kequiv, kcap, kmirror
+    """[4b tax] 누진 구간표, [4c equiv] 세율표 함수 동치, [4d cap] 위임 한도, [4e mirror] 국세↔지방 대응,
+    [4f surch] 과징금 산정 사슬(#224). --no-sem 이어도 돈다."""
+    import ktax, kequiv, kcap, kmirror, ksurch
     laws, wif = b.laws, (None if b.a.no_lean else write_if_changed)
     tabs, tmods, tst = ktax.run(laws, b.out, wif)
     b.mods += tmods
@@ -1830,6 +1835,12 @@ def stage_tables(b):
     b.mods += cmods
     print(f"[4c cap] 한도를 둔 위임 {len(cps)}쌍 대조, 한도 위반 {sum(not c['ok'] for c in cps)}"
           + (" (짝짓지 못함: " + ", ".join(f"{k} {v}" for k, v in sorted(cwhy.items())) + ")" if cwhy else ""))
+    sch, sst, smods = ksurch.run(laws, b.out, wif)
+    b.mods += smods
+    scnt = Counter(c["status"] for c in sch)
+    print(f"[4f surch] 법률 과징금 상한 {sst['lawCaps']}개, 단계 사슬 {len(sch)}개"
+          + "".join(f", {k} {v}" for k, v in sorted(scnt.items()))
+          + "".join(f", {k} {sst[k]}" for k in ("noDecree", "noStagedAnnex", "notStaged", "annexNoCitedCap") if sst[k]))
     mis, mst, mmods = kmirror.run(laws, b.out, wif)
     b.mods += mmods
     print(f"[4d mirror] 국세 대응 조문 {mst['paired']}개 · 값 {mst['items']}개 대조, 어긋남 {mst['unmatched']}"
