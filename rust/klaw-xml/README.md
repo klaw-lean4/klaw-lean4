@@ -102,3 +102,20 @@ python3 rust/klaw-xml/compare.py [--ctx] [--strict] [--part K/N] [--jobs 2] [--l
 | law 앞 2000 | 147 MB | 4.77 s, 31 MB | 0.86 s, 16 MB | 0.45 s, 17 MB |
 
 law 표본에서 XML 읽기만 보면 roxmltree 1.55 s, quick-xml DOM 0.5 s 였습니다. 그래서 기본을 quick-xml 로 두었습니다.
+
+## 파이프라인에서 쓰기
+
+`KLAW_RUST_XML=1 python3 ksem/klawc.py all …` 이면 1단계(`stage_parse`)가 파싱 캐시에 없는 파일을 이 실행 파일로 읽습니다.
+값이 경로면 그 실행 파일을 씁니다. 켰는데 실행 파일이 없으면 파이썬으로 돌아가지 않고 멈춥니다.
+Rust 가 오류를 낸 파일은 파이썬으로 다시 읽어 오류 문구(`bad`)까지 같게 하고, `fine_text.paras` 는 튜플로 되돌립니다.
+`tests/test_rust_xml.py` 가 견본 두 묶음에서 두 파서의 빌드 출력이 같은지(`scripts/compare_build.py`) 봅니다.
+
+2026-12-12 개발 서버, `klawc.py all --no-sem --no-lean --jobs 2`, 2026-12-09 스냅샷 표본, 빌드 출력 비교는 모두 SAME:
+
+| 표본 | 파이썬 파서 | Rust 파서 | 최고 RSS |
+|---|---:|---:|---:|
+| 법령 282 + 행정규칙 500 | 9.6초 | 3.9초 | 둘 다 약 150MB |
+| 자치법규 2000 + 법령 문맥 5640 | 42.5초 | 28.0초 | 둘 다 약 730MB |
+
+최고 메모리가 같은 것은 최고치가 파싱이 아니라 주 프로세스가 쥔 법령 목록에서 나오기 때문입니다. 메모리를 줄이려면
+다음 단계들도 법령별 파일로 흘려 쓰거나 Rust 로 옮겨야 합니다(#180).

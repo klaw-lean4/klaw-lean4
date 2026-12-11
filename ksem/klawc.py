@@ -1355,6 +1355,58 @@ def _parse_xml_task(task):
     except Exception as e:
         return f, None, f"{f}: {e}"
 
+def _rust_xml_bin():
+    """KLAW_RUST_XML: 비었거나 0 이면 파이썬 파서. 1 이면 저장소의 rust/klaw-xml 릴리스 빌드, 그 밖의 값은 실행 파일 경로 (#180).
+    켰는데 실행 파일이 없으면 조용히 파이썬으로 돌아가지 않고 멈춘다(어느 파서로 만든 결과인지 늘 분명하게)."""
+    v = os.environ.get("KLAW_RUST_XML", "").strip()
+    if v in ("", "0"):
+        return None
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "rust", "klaw-xml", "target", "release", "klaw-xml") if v == "1" else v
+    if not os.access(path, os.X_OK):
+        sys.exit(f"KLAW_RUST_XML={v}: 실행 파일이 없습니다 ({path}). rust/klaw-xml 에서 cargo build --release 를 먼저 하세요")
+    return path
+
+
+def _parse_xml_rust(bin_path, tasks, jobs, tmp_dir):
+    """tasks(_parse_xml_task 와 같은 (파일, 문맥 여부, part))를 Rust 파서로 읽어 (파일, 법령, 오류)를 차례로 낸다.
+    출력은 파이썬 parse_law_xml 과 같은 dict 다(rust/klaw-xml/compare.py 로 대조). 두 가지만 파이썬 쪽에서 맞춘다:
+    - Rust 가 오류를 낸 파일은 파이썬으로 다시 읽는다. 오류 문구가 bad 목록에 그대로 남기 때문이다.
+    - JSON 에는 튜플이 없으므로 fine_text.paras 의 (번호, 본문) 짝을 튜플로 되돌린다."""
+    import subprocess, tempfile
+    groups = {}
+    for f, is_ctx, part in tasks:
+        groups.setdefault((bool(is_ctx), part), []).append(f)
+    for (is_ctx, part), files in groups.items():
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".lst", dir=tmp_dir, delete=False) as lf:
+            lf.write("".join(f + "\n" for f in files))
+        try:
+            cmd = [bin_path, "parse", "--jobs", str(jobs or os.cpu_count() or 1), "--list", lf.name]
+            if is_ctx:
+                cmd.append("--ctx")
+            if part:
+                cmd += ["--part", f"{part[0]}/{part[1]}"]
+            with subprocess.Popen(cmd, stdout=subprocess.PIPE) as pr:
+                n = 0
+                for line in pr.stdout:
+                    row = json.loads(line)
+                    f, l, err = row["file"], row["law"], row["err"]
+                    if f != files[n]:
+                        raise RuntimeError(f"klaw-xml 출력 순서가 입력과 다릅니다: {f} != {files[n]}")
+                    n += 1
+                    if err is not None or l is None:
+                        yield _parse_xml_task((f, is_ctx, part))
+                        continue
+                    for a in l["articles"]:
+                        ft = a.get("fine_text")
+                        if ft:
+                            ft["paras"] = [tuple(x) for x in ft["paras"]]
+                    yield f, l, None
+            if pr.returncode != 0 or n != len(files):
+                raise RuntimeError(f"klaw-xml 이 실패했습니다 (rc {pr.returncode}, {n}/{len(files)}개)")
+        finally:
+            os.unlink(lf.name)
+
+
 def dump_jsonl(path, rows, strip=()):
     """rows 를 받은 순서 그대로 한 줄에 하나씩 쓴다. 정렬하지 않는다: conflict_groups.jsonl 의 n번째 줄 = pair_group n (#55)."""
     with open(path, "w", encoding="utf-8") as fo:
@@ -1561,7 +1613,13 @@ def stage_parse(b):
             miss_tasks.append((f, is_ctx, part))
 
     miss_results = {}
-    if len(miss_tasks) >= 32 and (a.jobs == 0 or a.jobs > 1):
+    rust_bin = _rust_xml_bin() if miss_tasks else None
+    if rust_bin:
+        os.makedirs(b.out, exist_ok=True)
+        for f, l, err in _parse_xml_rust(rust_bin, miss_tasks, a.jobs, b.out):
+            miss_results[f] = (l, err)
+        print(f"[1 parse] Rust 파서(klaw-xml)로 {len(miss_tasks)}개 읽음")
+    elif len(miss_tasks) >= 32 and (a.jobs == 0 or a.jobs > 1):
         n_workers = min(a.jobs or (os.cpu_count() or 4), len(miss_tasks))
         with Pool(n_workers) as pool:
             for f, l, err in pool.imap(_parse_xml_task, miss_tasks, chunksize=32):
