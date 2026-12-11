@@ -1010,3 +1010,42 @@ assert _a3["paras"] == [] and "3. 셋째" in _a3["text"]        # 1 부터 차�
 _nrows, _nst = ktrty.treaty_norms([dict(_t1, arts={1000: "체약당사자는 서로 협력하여야 한다."}, contiguous=True)])
 assert _nst["treaties"] == 1 and _nst["units"] == 1 and _nst["parsed"] == 1 and _nrows[0]["mod"] == "OBL", (_nst, _nrows)
 print("ok19")
+# --- #212: 자치법규 법률유보 (지방자치법 제28조제1항 단서, 제29조). 받는 쪽 어휘 표와 위임 근거, Lean KLawC.LocalReserve ---
+assert [ksemcheck.local_addr(x) for x in ("누구든지", "흡연자", "구민", "당직근무자", "위원및사무보조자", "수탁자", "지원받고자하는부모또는보호자",
+                                          "기본계획", "관리자", "건축물관리자", "전결권자")] == \
+    ["resident", "resident", "resident", "official", "official", "benef", "benef", "other", "other", "resident", "official"]
+# 조례(5)의 근거는 법령만: 다른 조례 인용은 근거가 아니다. 규칙(6)은 조례 인용도 근거다.
+assert ksemcheck.local_basis(["「주차장법」 제12조"], 5) and ksemcheck.local_basis(["법 제12조"], 5)
+assert not ksemcheck.local_basis(["「갑시 주차장 조례」 제5조"], 5) and not ksemcheck.local_basis(["제3조"], 5)
+assert ksemcheck.local_basis(["「갑시 주차장 조례」 제5조"], 6) and ksemcheck.local_basis(["조례 제5조"], 6)
+def _lr(art, mod, subj, text, refs=()):
+    return {"ok": True, "role": "main", "unit": "article", "art": art, "para": 0, "item": 0, "sent": 0, "text": text, "refs": list(refs),
+            "readings": 1, "ir": [{"mod": mod, "subj": subj, "obj": "행위", "verb": "하", "conds": [], "excs": [], "args": []}]}
+_ord = {"id": "500", "name": "갑시 질서 조례", "kind": "C0001", "articles": []}
+_ord_res = [_lr(1000, "DECL", "이 조례", "이 조례는 갑시의 질서에 필요한 사항을 정함을 목적으로 한다"),
+            _lr(3000, "PROH", "누구든지", "누구든지 공원에서 야영하여서는 아니 된다"),                                # 결함: 모든 읽기
+            _lr(4000, "OBL", "흡연자", "흡연자는 「국민건강증진법」 제9조에 따라 금연구역을 지켜야 한다", ["「국민건강증진법」 제9조"]),  # 근거 있음
+            _lr(5000, "OBL", "당직근무자", "당직근무자는 근무일지를 써야 한다"),                                      # 행정 내부
+            _lr(6000, "OBL", "수탁자", "수탁자는 시설을 관리하여야 한다"),                                         # 수익 상대방: 어떤 읽기
+            _lr(7000, "OBL", "시민", "시민은 질서 유지에 적극 협조하여야 한다"),                                     # 훈시: 어떤 읽기
+            _lr(8000, "PROH", "누구든지", "누구든지 「갑시 공원 조례」 제2조의 시설을 훼손하여서는 아니 된다", ["「갑시 공원 조례」 제2조"])]  # 조례 인용은 근거 아님
+_cnt = __import__("collections").Counter()
+_ty = ksemcheck.law_records(_ord, _ord_res, {"fam": "갑시질서조례@갑시", "level": 5}, _cnt)[3]
+_got = [(t["art"], t["local"]["addr"], t["local"]["all_readings"], t["local"]["hortatory"]) for t in _ty]
+assert _got == [(3000, "resident", True, False), (6000, "benef", False, False), (7000, "resident", False, True), (8000, "resident", True, False)], _got
+assert _cnt == {"resident|none": 3, "resident|basis": 1, "official|none": 1, "benef|none": 1}, _cnt
+# 제1조가 「법」의 위임을 말하면 제3조도 '어떤 읽기'로 내려간다 (제1조 선언을 근거로 보는 읽기)
+_ord_res2 = [_lr(1000, "DECL", "이 조례", "이 조례는 「갑법」에서 위임된 사항을 정함을 목적으로 한다", ["「갑법」"])] + _ord_res[1:2]
+_ty2 = ksemcheck.law_records(_ord, _ord_res2, {"fam": "갑시질서조례@갑시", "level": 5})[3]
+assert [(t["art"], t["local"]["purpose_basis"], t["local"]["all_readings"]) for t in _ty2] == [(3000, True, False)], _ty2
+# 법률 아래 위계(시행령 등)는 예전 판정 그대로
+_ty3 = ksemcheck.law_records({"id": "501", "name": "갑법 시행령", "kind": "대통령령", "articles": []}, _ord_res[1:2], {"fam": "갑법", "level": 2})[3]
+assert len(_ty3) == 1 and "local" not in _ty3[0]
+# 생성 Lean: 모든 읽기는 all_unreserved, 어떤 읽기는 엄한 읽기에서 어긋남 + 어떤 읽기에서 지킴 (Theories/LocalReserve.lean)
+with _tf.TemporaryDirectory() as _td:
+    _w = {}
+    ksemcheck.emit_checks([], [], [], _ty, _td, lambda p_, t_: _w.__setitem__(os.path.basename(p_), t_))
+    _tl = "".join(t_ for n_, t_ in _w.items() if n_.startswith("T"))
+assert _tl.count("LocalReserve.all_unreserved") == 2 and _tl.count("reserved KLawC.LocalReserve.strict") == 2, _tl
+assert "⟨.proh, .resident, false, false, false⟩" in _tl and "⟨.obl, .benef, false, false, false⟩" in _tl
+print("ok21")

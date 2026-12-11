@@ -4,8 +4,8 @@ order: 9
 lang: en
 title: Normative Conflict Checks & Resolution
 summary: Grouping norms by (family, subject, act), filtering via mutual-exclusion certificates (K*), textual/legal resolution rules (V*, F*, S*), act restrictors & windows (R*, I*), grading remaining candidates (B/C, C*), definition conflicts, and statutory reservation (T*).
-updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+updated: 2026-12-12
+basis_commit: dc4eb7039b1b
 sources:
   - ksem/ksemcheck.py
   - lean/KLawC/Core/Deontic.lean
@@ -14,6 +14,7 @@ sources:
   - lean/KLawC/Theories/Specialis.lean
   - lean/KLawC/Theories/Cover.lean
   - lean/KLawC/Core/Arith.lean
+  - lean/KLawC/Theories/LocalReserve.lean
 keywords:
   - norm conflict
   - resolution
@@ -51,3 +52,4 @@ In the 29,512-statute corpus (2026-12-09), 2,070 pairs were resolved (`Restrict.
 
 - **Definition conflicts (`definition_conflicts.jsonl`, Grade M)**: `check_def_shard` groups definitions by `(family, term, scope_key)` and flags pairs whose normalized bodies differ (≥ 0.9 similarity merged). Verified examples include `"공직자"` (Ministry of Land, Infrastructure and Transport directive Art. 2(4) vs. (7)) and `"마을 대표자"` (Goheung County 100-won Taxi Ordinance vs. Implementing Rule).
 - **Statutory reservation (`typing.jsonl`, Grade M, `Checks/T*.lean`)**: lower-tier (`level > 1`) obligations/prohibitions/no-power clauses without a higher-tier delegation citation emit `wellTyped t = false`, enriched with dominator-tree `chain` and `rooted` metadata.
+- **Local legislation (levels 5–6, #212)**: following Local Autonomy Act Art. 28(1) proviso (statutory delegation is required only for restricting residents' rights or imposing duties on them) and Art. 29 (rules within statutes or ordinances), `local_addr` sorts the addressee into `official`, `benef` (beneficiaries and contract parties), `resident`, or `other`; only `resident`/`benef` become candidates. An ordinance's basis must cite a statute or decree, not another ordinance (`local_basis`). Three interpretive choices stay parameters (`Theories/LocalReserve.lean` `Reading`): whether duties on beneficiaries count, whether the Art. 1 purpose clause's cited statute counts as per-article delegation, and whether hortatory sentences bind. Generated code proves `all_unreserved` (every reading) or `strict` failure plus an `∃` passing reading. Lean only checks the per-reading verdict given the lexicon's classification, so the grade stays M; denominators go to `coverage.json` `local_reserve`.

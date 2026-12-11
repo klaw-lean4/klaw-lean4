@@ -4,8 +4,8 @@ order: 4
 lang: ko
 title: 법 해석 원칙을 수학으로 옮기기
 summary: 상위법·특별법 우선, 단서와 예외, '이 법에 적합', 행위 한정어, 법률유보, 열린 개념, 폭발 원리 방지 같은 법철학적 원칙을 klaw가 어떤 수학적 명제로 옮기고 무엇을 전제로 남기는지 설명합니다.
-updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+updated: 2026-12-12
+basis_commit: dc4eb7039b1b
 sources:
   - lean/KLawC/Theories/Specialis.lean
   - lean/KLawC/Theories/Fit.lean
@@ -17,6 +17,7 @@ sources:
   - lean/KLawC/Core/Arith.lean
   - ksem/ksemcheck.py
   - docs/RIGOR.md
+  - lean/KLawC/Theories/LocalReserve.lean
 keywords:
   - 상위법 우선
   - 특별법 우선
@@ -226,6 +227,8 @@ def wellTyped (c : Clause) : Bool :=
 ### 전제
 
 이 판정은 "위임 근거를 인용했는가"를 **인용 문구로** 봅니다. 위임 문구 인식이 완전하지 않고, 인용 없이도 위임 관계가 성립하는 경우가 있으므로 결과는 기계적 신호(M 등급)입니다. Lean이 확인하는 것은 "이 자료에 대해 판정 함수가 false를 낸다"는 계산이지 "이 조문이 법률유보 원칙에 어긋난다"는 법적 판단이 아닙니다. klaw는 위임 사슬을 지배자 트리로 분석해 후보에 `chain`, `rooted` 정보를 붙이지만 등급은 그대로 M입니다(`docs/RIGOR.md` 11절).
+
+자치법규는 지방자치법 제28조제1항 단서의 범위(주민의 권리 제한·의무 부과)만 봅니다. 받는 쪽을 어휘 표로 나누고, 해석이 갈리는 세 곳(수익 상대방, 제1조가 든 법령, 훈시 문장)을 읽기 매개변수로 둔 판정 `KLawC.LocalReserve.reserved`를 씁니다(`lean/KLawC/Theories/LocalReserve.lean`, 9장 11절).
 
 ## 9. 열린 개념과 판례·재량 영역
 

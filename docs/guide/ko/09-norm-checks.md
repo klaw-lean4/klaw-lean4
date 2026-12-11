@@ -4,8 +4,8 @@ order: 9
 lang: ko
 title: 규범 충돌 검사와 해소
 summary: 같은 주체·행위에 반대 양상을 주는 규범 쌍을 찾고, 배타 조건·단서·특칙·적합·위임 범위·특별법·한정어·구간으로 걸러 낸 뒤 남은 후보를 B·C 등급과 Lean 정리로 내는 과정을 단계별로 설명합니다. 정의 충돌과 법률유보 후보도 다룹니다.
-updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+updated: 2026-12-12
+basis_commit: dc4eb7039b1b
 sources:
   - ksem/ksemcheck.py
   - lean/KLawC/Core/Deontic.lean
@@ -14,6 +14,7 @@ sources:
   - lean/KLawC/Theories/Specialis.lean
   - lean/KLawC/Theories/Cover.lean
   - lean/KLawC/Core/Arith.lean
+  - lean/KLawC/Theories/LocalReserve.lean
 keywords:
   - 규범 충돌
   - 해소
@@ -250,6 +251,25 @@ theorem t0_illtyped : wellTyped t0 = false := by decide
 ```
 
 Lean이 확인하는 것은 "이 자료(위계 2, 의무, 근거 없음)에 대해 `wellTyped`가 거짓"이라는 계산입니다. 위임 문구 인식이 완전하지 않으므로 등급은 M입니다. 위임 사슬을 지배자 트리로 분석해 `chain`(사슬), `rooted`(법률에 뿌리를 두는가)를 함께 남깁니다. `docs/ROADMAP.md`의 실데이터 조각(법률 79건)에서는 법률유보 후보가 107건(M) 나왔습니다.
+
+### 자치법규: 지방자치법 제28조제1항 단서 (#212)
+
+조례에 대해서는 지방자치법 제28조제1항 단서가 대상을 좁힙니다. "주민의 권리 제한 또는 의무 부과에 관한 사항이나 벌칙을 정할 때에는 법률의 위임이 있어야 한다." 규칙은 제29조대로 "법령 또는 조례의 범위에서" 정합니다. 그래서 위계 5·6은 따로 판정합니다.
+
+- 받는 쪽: 어휘 표(`ksemcheck.local_addr`)가 주어를 행정 내부(`official`), 수익·계약 상대방(`benef`), 주민·사인(`resident`), 그 밖(`other`, 사물·모르는 말)으로 나눕니다. 후보는 `resident`·`benef`만 냅니다.
+- 근거: 조례는 그 조가 법령을 인용해야 근거로 칩니다. 다른 조례 인용은 근거가 아닙니다. 규칙은 법령이나 조례 인용을 칩니다(`local_basis`).
+- 읽기: 수익 상대방의 의무도 주민의 의무 부과인가, 제1조(목적)가 든 법령을 조마다의 근거로 볼 것인가, 훈시 문장("노력하여야", "협조하여야")도 의무인가. 셋을 고르지 않고 매개변수로 둡니다(`lean/KLawC/Theories/LocalReserve.lean`의 `Reading`).
+
+```lean
+/-- [M·조례 법률유보 후보·모든 읽기] 「갑시 질서 조례」 제3조 (위계 5): 받는 쪽 resident, 조 안 위임 근거 인용 없음 -/
+def t0 : KLawC.LocalReserve.Clause := ⟨.proh, .resident, false, false, false⟩
+theorem t0_unreserved : ∀ r, KLawC.LocalReserve.reserved r t0 = false :=
+  KLawC.LocalReserve.all_unreserved _ (by decide)
+```
+
+어떤 읽기에서만 걸리는 후보는 가장 엄한 읽기(`strict`)에서 어긋남과, 지키는 읽기가 있음을 함께 냅니다. `strict_least`(엄한 읽기에서 지키면 모든 읽기에서 지킴)가 있어서 엄한 읽기 하나로 "어떤 읽기에서 어긋남"이 판정됩니다. 받는 쪽·근거별 분모는 `coverage.json`의 `local_reserve`에 남습니다.
+
+Lean이 여기서 맡는 몫은 작습니다. 분류가 주어졌을 때 읽기마다의 판정을 증명할 뿐이고, 주어를 어느 갈래에 넣을지는 어휘 표가 정합니다. 2026-12-09 자치법규 빌드의 옛 후보 261,103건을 새 표로 나누면 주민·사인 44,870, 수익 상대방 50,243, 행정 내부 66,650, 그 밖 99,340이었고, 주민·사인 무작위 40건 가운데 9건이 오분류였습니다(#212). 등급은 M입니다.
 
 ## 12. 이 검사가 말하지 않는 것
 
