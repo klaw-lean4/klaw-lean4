@@ -35,6 +35,7 @@
 | `docs/ROADMAP.md` | 로드맵과 진행 상태 |
 | `docs/BRAINSTORMING.md` | 리뷰·수정 전에 발산하고 수렴하는 사고 절차 (`.claude/skills/brainstorming`과 같은 내용), 리뷰 양식은 `.github/REVIEW_TEMPLATE.md` |
 | `docs/agents/` | 에이전트 절차서: 작업 흐름, 리뷰, 아이디어, 공용 서버, GitHub 글쓰기 |
+| `.claude/skills/` | 에이전트 스킬 저장소. 목록·스킬 더하는 법·저작권 규칙은 [`.claude/skills/README.md`](.claude/skills/README.md), 제3자 저작물 고지는 `THIRD_PARTY_NOTICES.md` |
 | `CONTRIBUTING.md` | 사람 기여자용 안내 |
 | `docs/guide/` | 법·논리·Lean을 모르는 독자를 위한 해설서(한국어·영어 마크다운 원본, PDF, 에이전트용 색인 `index.json`, 유지 절차 `MAINTAINING.md`) |
 | `scripts/guide_check.py`, `scripts/guide_build.py` | 해설서 형식·짝·신선도 검사(`--affected`, `--write`, `--strict`)와 PDF 빌드(`pandoc` + `XeLaTeX`) |
