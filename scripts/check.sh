@@ -112,6 +112,7 @@ queue_check "성능 동치 시험" python3 -I tests/test_perf_equiv.py
 queue_check "세율 구간 시험" python3 -I ksem/ktax.py
 queue_check "과태료 상한 시험" python3 ksem/kcap.py
 queue_check "국세·지방세 위치 대응 시험" python3 ksem/kmirror.py
+queue_check "실법령 변이 시험 도구" python3 -I tests/test_mutation_survey.py
 wait_checks
 phase_end
 
