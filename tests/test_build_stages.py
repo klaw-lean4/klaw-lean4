@@ -39,6 +39,20 @@ try:
     assert [s["name"] for s in st["stages"]] == names and st["completed"] and st["stopped_at"] is None
     assert "[1 parse] 4개 법령" in log, log
 
+    # 레코드 캐시는 법령별 파일 + 색인 (#180). 옛 단일 파일은 남지 않는다
+    import pickle
+    assert not os.path.exists(os.path.join(out, "sem", "_rec_cache.pkl"))
+    _, rec_idx = pickle.load(open(os.path.join(out, "sem", "_rec_index.pkl"), "rb"))
+    assert len(rec_idx) == 4 and len(glob.glob(os.path.join(out, "sem", "_rec", "*.pkl"))) == 4, rec_idx
+    # 옛 _rec_cache.pkl 이 있으면 지우고, 레코드 캐시 없이도 같은 출력이 나온다
+    pickle.dump(("old", {}), open(os.path.join(out, "sem", "_rec_cache.pkl"), "wb"))
+    sem_args = ["all", "--raw", src, "--out", os.path.join(tmp, "R"), "--no-lean"]
+    quiet(klawc.run_build, klawc.Build(klawc.make_parser().parse_args(sem_args)))
+    shutil.copy(os.path.join(out, "sem", "_rec_cache.pkl"), os.path.join(tmp, "R", "sem", "_rec_cache.pkl"))
+    _, log = quiet(klawc.run_build, klawc.Build(klawc.make_parser().parse_args(sem_args)))  # 두 번째: 레코드 캐시 재사용
+    assert "캐시 재사용 법령 4" in log, log
+    assert not os.path.exists(os.path.join(tmp, "R", "sem", "_rec_cache.pkl"))
+
     # 무변경: 원문 해시만 보고 멈춘다
     b2 = klawc.Build(klawc.make_parser().parse_args(args))
     stopped, log = quiet(klawc.run_build, b2)

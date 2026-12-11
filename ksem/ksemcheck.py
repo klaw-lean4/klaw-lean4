@@ -691,6 +691,32 @@ def _worker(job):
     except Exception as e:  # 한 법령의 실패가 전체를 멈추지 않게. 실패도 결과다.
         return law["id"], None, ([], [], [], [], []), False, f"{type(e).__name__}: {e}", None
 
+_REC_NAME_RX = re.compile(r"[0-9A-Za-z_.-]{1,120}")
+
+def _rec_path(rec_dir, lid):
+    """법령 하나의 레코드 캐시 파일. 법령ID 가 파일 이름으로 쓰기 어려우면 해시를 쓴다."""
+    name = lid if _REC_NAME_RX.fullmatch(lid) and not lid.startswith(".") else "h" + hashlib.sha256(lid.encode()).hexdigest()
+    return os.path.join(rec_dir, name + ".pkl")
+
+def _worker_disk(job):
+    """_worker 를 돌리고 (통계, 레코드)를 법령별 캐시 파일에 직접 쓴다. 주 프로세스에는 작은 값만 돌려준다 (#180).
+    기준일에 따라 달라지는 법령(volatile)도 파일에 쓰지만, 색인에 넣지 않으므로 다음 실행이 캐시로 쓰지 않는다."""
+    law, out, ctx, rec_path, ver_key = job
+    lid, st, recs, cached, err, new_knp = _worker((law, out, ctx))
+    if err is None:
+        tmp = f"{rec_path}.{os.getpid()}.tmp"
+        with open(tmp, "wb") as f:
+            pickle.dump((ver_key, law["sha256"], _ctx_sig(ctx), st, recs), f, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp, rec_path)
+    return lid, cached, err, new_knp
+
+def _load_rec(rec_path, ver_key):
+    with open(rec_path, "rb") as f:
+        v, _sha, _csig, st, recs = pickle.load(f)
+    if v != ver_key:
+        raise RuntimeError(f"레코드 캐시 판이 다릅니다: {rec_path}")
+    return st, recs
+
 def shard_of(key):
     return int(hashlib.md5(key.encode()).hexdigest()[:8], 16) % NSHARD
 
@@ -792,19 +818,28 @@ def run_sem(laws, out, jobs=None, chains=None):
     for f in glob.glob(os.path.join(sd, "*.jsonl")):
         os.remove(f)
     knp_cache_path = os.path.join(sem_dir, "_knp_cache.pkl")
-    rec_cache_path = os.path.join(sem_dir, "_rec_cache.pkl")
+    # 레코드 캐시 (#180): 법령마다 sem/_rec/<법령>.pkl 하나, 주 프로세스는 색인(법령 → 원문 해시, 문맥 서명)만 쥔다.
+    # 예전에는 모든 법령의 레코드를 담은 _rec_cache.pkl 하나를 통째로 읽고 다시 써서, 주 프로세스가 말뭉치 전체의
+    # 레코드를 쥐었다(#178 측정: sem 단계에서 주 프로세스 +7.3GB). 옛 파일은 옮기지 않고 지운다. 무거운 문장 분석은
+    # sem/<법령>.jsonl 캐시에 따로 있으므로 첫 실행은 레코드 추출만 다시 한다.
+    old_rec_cache = os.path.join(sem_dir, "_rec_cache.pkl")
+    if os.path.exists(old_rec_cache):
+        os.remove(old_rec_cache)
+    rec_dir = os.path.join(sem_dir, "_rec")
+    os.makedirs(rec_dir, exist_ok=True)
+    rec_index_path = os.path.join(sem_dir, "_rec_index.pkl")
     np_avail = _knp.available()
     if np_avail:
         _knp.load_disk_cache(knp_cache_path)
     rec_ver_key = (VERSION, REC_VERSION, np_avail)
-    rec_cache = {}
+    rec_index = {}
     try:
-        with open(rec_cache_path, "rb") as rf:
+        with open(rec_index_path, "rb") as rf:
             rv, rdata = pickle.load(rf)
         if rv == rec_ver_key and isinstance(rdata, dict):
-            rec_cache = rdata
+            rec_index = rdata
     except Exception:
-        rec_cache = {}
+        rec_index = {}
 
     files = {}
     def shard(kind, key):
@@ -840,64 +875,67 @@ def run_sem(laws, out, jobs=None, chains=None):
         typing_all += typing
 
     todo = []
-    results_by_id = {}
-    new_rec_cache = dict(rec_cache)
+    done = {}  # 법령 → (레코드 파일, cached). 레코드 자체는 쥐지 않는다
+    new_index = dict(rec_index)
     rec_dirty = False
     for l in laws:
         ctx = law_ctx(l, chains)
         volatile = any(x.get("future") for x in l["articles"])
         lid = l["id"]
-        if not volatile and lid in rec_cache:
-            sha_saved, csig_saved, st_saved, recs_saved = rec_cache[lid]
-            if sha_saved == l["sha256"] and csig_saved == _ctx_sig(ctx) and os.path.exists(os.path.join(sem_dir, f"{lid}.jsonl")):
-                results_by_id[lid] = (st_saved, recs_saved, True)
-                continue
+        rp = _rec_path(rec_dir, lid)
+        if not volatile and rec_index.get(lid) == (l["sha256"], _ctx_sig(ctx)) and os.path.exists(rp) \
+                and os.path.exists(os.path.join(sem_dir, f"{lid}.jsonl")):
+            done[lid] = (rp, True)
+            continue
         todo.append((l, out, ctx, volatile))
 
     new_knp_all = {}
     todo_arts = sum(len(l["articles"]) for l, *_ in todo)
     if todo and (len(todo) == 1 or jobs == 1 or (len(todo) <= 8 and todo_arts < 80)):
         for l, out_d, ctx, volatile in todo:
-            lid, st, recs, cached, err, new_knp = _worker((l, out_d, ctx))
+            lid, cached, err, new_knp = _worker_disk((l, out_d, ctx, _rec_path(rec_dir, l["id"]), rec_ver_key))
             if new_knp:
                 new_knp_all.update(new_knp)
             if err:
                 errors[lid] = err
                 continue
-            results_by_id[lid] = (st, recs, cached)
+            done[lid] = (_rec_path(rec_dir, lid), cached)
             if not volatile:
-                new_rec_cache[lid] = (l["sha256"], _ctx_sig(ctx), st, recs)
+                new_index[lid] = (l["sha256"], _ctx_sig(ctx))
                 rec_dirty = True
     elif todo:
         if np_avail:
             _knp.kiwi()  # fork 전에 Kiwi 모델을 단 한 번 적재해 모든 작업자가 CoW 로 공유
         n_workers = min(jobs or (os.cpu_count() or 4), len(todo))
-        meta_by_id = {l["id"]: (l["sha256"], _ctx_sig(ctx), volatile) for l, _, ctx, volatile in todo}
+        meta_by_id = {l["id"]: (l["sha256"], _ctx_sig(ctx), volatile) for l, _, ctx, volatile in todo}  # 작은 값만
         # LPT(Longest Processing Time first) 스케줄링: 조·항·호 텍스트가 큰 법령부터 먼저 배분해 꼬리 지연을 없앤다.
         # 결과 흡수는 아래에서 원래 laws 순서대로 수행하므로 출력은 작업 순서와 무관하게 100% 결정적이다.
         def _law_weight(t):
             arts = t[0]["articles"]
             return -(len(arts) + sum(len(a.get("paras", ())) * 2 + sum(len(p.get("items", ())) for p in a.get("paras", ())) for a in arts))
         todo_sorted = sorted(todo, key=_law_weight)
-        jobs_iter = ((l, out_d, ctx) for l, out_d, ctx, _ in todo_sorted)
+        jobs_iter = ((l, out_d, ctx, _rec_path(rec_dir, l["id"]), rec_ver_key) for l, out_d, ctx, _ in todo_sorted)
         chunk = 1 if len(todo_sorted) <= n_workers * 8 else max(1, min(4, len(todo_sorted) // (n_workers * 4) or 1))
         with Pool(n_workers) as pool:
-            for lid, st, recs, cached, err, new_knp in pool.imap_unordered(_worker, jobs_iter, chunksize=chunk):
+            for lid, cached, err, new_knp in pool.imap_unordered(_worker_disk, jobs_iter, chunksize=chunk):
                 if new_knp:
                     new_knp_all.update(new_knp)
                 if err:
                     errors[lid] = err
                     continue
-                results_by_id[lid] = (st, recs, cached)
+                done[lid] = (_rec_path(rec_dir, lid), cached)
                 sha_l, csig_l, vol_l = meta_by_id[lid]
                 if not vol_l:
-                    new_rec_cache[lid] = (sha_l, csig_l, st, recs)
+                    new_index[lid] = (sha_l, csig_l)
                     rec_dirty = True
 
+    # 흡수는 원래 laws 순서대로, 한 법령씩 파일에서 읽어 샤드로 흘려 쓴다. 주 프로세스는 법령 하나만 쥔다
     for l in laws:
-        item = results_by_id.get(l["id"])
+        item = done.get(l["id"])
         if item is not None:
-            absorb(*item)
+            st, recs = _load_rec(item[0], rec_ver_key)
+            absorb(st, recs, item[1])
+            del st, recs
 
     for f in files.values():
         f.close()
@@ -905,10 +943,10 @@ def run_sem(laws, out, jobs=None, chains=None):
         _knp.save_disk_cache(knp_cache_path, new_knp_all)
     if rec_dirty:
         try:
-            tmp_rc = f"{rec_cache_path}.{os.getpid()}.tmp"
+            tmp_rc = f"{rec_index_path}.{os.getpid()}.tmp"
             with open(tmp_rc, "wb") as rf:
-                pickle.dump((rec_ver_key, new_rec_cache), rf, protocol=pickle.HIGHEST_PROTOCOL)
-            os.replace(tmp_rc, rec_cache_path)
+                pickle.dump((rec_ver_key, new_index), rf, protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(tmp_rc, rec_index_path)
         except Exception:
             pass
     return total, errors, cached_n, typing_all
