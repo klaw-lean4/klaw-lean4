@@ -374,8 +374,8 @@
     "en": "2026-12-11"
    },
    "basis_commit": {
-    "ko": "4501abe3d28b",
-    "en": "4501abe3d28b"
+    "ko": "b0c09f3a00a9",
+    "en": "b0c09f3a00a9"
    },
    "sources": [
     "compiler/resolve.py",
@@ -706,8 +706,8 @@
     "en": "2026-12-11"
    },
    "basis_commit": {
-    "ko": "7aac3d8c4378",
-    "en": "7aac3d8c4378"
+    "ko": "b0c09f3a00a9",
+    "en": "b0c09f3a00a9"
    },
    "sources": [
     "docs/REVIEW.md",
