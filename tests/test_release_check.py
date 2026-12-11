@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import release_check as rc  # noqa: E402
 
 README = "x\n<!-- AUTO_CORPUS_REPORT_START -->\n입력 스냅샷: **2026-12-09** · 끝\n<!-- AUTO_CORPUS_REPORT_END -->\n"
+SNAP = '{"date": "2026-12-09", "sha256": "ab", "bodies": 3}\n'
 LOG = "# 변경 기록\n\n## [Unreleased]\n\n### 추가\n- 무엇\n"
 
 
@@ -62,7 +63,7 @@ def test_semver_and_bump() -> None:
 
 def test_first_release_flow() -> None:
     root = repo()
-    build = commit(root, {"ksem/a.py": "1\n", "README.md": README, "CHANGELOG.md": LOG, "VERSION": "0.0.0\n"}, "init")
+    build = commit(root, {"ksem/a.py": "1\n", "README.md": README, "CHANGELOG.md": LOG, "VERSION": "0.0.0\n", "data/snapshots/2026-12-09.json": SNAP}, "init")
     # prepare 전: [0.1.0] 절 없음
     assert any("절이 없음" in m for m in failures(root))
     rc.prepare("0.1.0", "2026-12-09", build, "2026-12-12", root=root)
@@ -84,7 +85,7 @@ def test_first_release_flow() -> None:
 
 def test_build_commit_must_match_result_paths() -> None:
     root = repo()
-    build = commit(root, {"ksem/a.py": "1\n", "README.md": README, "CHANGELOG.md": LOG, "VERSION": "0.0.0\n"}, "init")
+    build = commit(root, {"ksem/a.py": "1\n", "README.md": README, "CHANGELOG.md": LOG, "VERSION": "0.0.0\n", "data/snapshots/2026-12-09.json": SNAP}, "init")
     commit(root, {"ksem/a.py": "2\n"}, "result change after build")
     rc.prepare("0.1.0", "2026-12-09", build, "2026-12-12", root=root)
     commit(root, {}, "release")
@@ -92,7 +93,7 @@ def test_build_commit_must_match_result_paths() -> None:
     assert len(bad) == 1 and "결과 경로 변경" in bad[0] and "ksem/a.py" in bad[0], bad
     # 문서만 바뀐 것은 괜찮음
     root2 = repo()
-    b2 = commit(root2, {"ksem/a.py": "1\n", "README.md": README, "CHANGELOG.md": LOG, "VERSION": "0.0.0\n"}, "init")
+    b2 = commit(root2, {"ksem/a.py": "1\n", "README.md": README, "CHANGELOG.md": LOG, "VERSION": "0.0.0\n", "data/snapshots/2026-12-09.json": SNAP}, "init")
     commit(root2, {"docs/x.md": "doc\n"}, "docs")
     rc.prepare("0.1.0", "2026-12-09", b2, "2026-12-12", root=root2)
     commit(root2, {}, "release")
@@ -101,16 +102,25 @@ def test_build_commit_must_match_result_paths() -> None:
 
 def test_data_date_must_match_readme() -> None:
     root = repo()
-    build = commit(root, {"README.md": README, "CHANGELOG.md": LOG, "VERSION": "0.0.0\n"}, "init")
+    build = commit(root, {"README.md": README, "CHANGELOG.md": LOG, "VERSION": "0.0.0\n", "data/snapshots/2026-12-09.json": SNAP}, "init")
     rc.prepare("0.1.0", "2026-12-16", build, "2026-12-17", root=root)
     commit(root, {}, "release")
     bad = failures(root)
-    assert len(bad) == 1 and "입력 스냅샷" in bad[0], bad
+    assert len(bad) == 2 and "입력 스냅샷" in bad[0] and "스냅샷 목록" in bad[1], bad
+
+
+def test_snapshot_list_required() -> None:
+    root = repo()
+    build = commit(root, {"README.md": README, "CHANGELOG.md": LOG, "VERSION": "0.0.0\n"}, "init")
+    rc.prepare("0.1.0", "2026-12-09", build, "2026-12-12", root=root)
+    commit(root, {}, "release")
+    bad = failures(root)
+    assert len(bad) == 1 and "data/snapshots/2026-12-09.json" in bad[0], bad
 
 
 def test_second_release_bump_and_tag() -> None:
     root = repo()
-    b1 = commit(root, {"ksem/a.py": "1\n", "README.md": README, "CHANGELOG.md": LOG, "VERSION": "0.0.0\n"}, "init")
+    b1 = commit(root, {"ksem/a.py": "1\n", "README.md": README, "CHANGELOG.md": LOG, "VERSION": "0.0.0\n", "data/snapshots/2026-12-09.json": SNAP}, "init")
     rc.prepare("0.1.0", "2026-12-09", b1, "2026-12-12", root=root)
     commit(root, {}, "release 0.1.0")
     sh(root, "tag", "v0.1.0")

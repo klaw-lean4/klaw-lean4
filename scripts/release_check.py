@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import json
 import re
 import subprocess
 import sys
@@ -187,6 +188,14 @@ def run_check(head: str, root: Path = ROOT, allow_major: bool = False, worktree:
         snap = None
     res.append((snap is not None and snap == sec["data"],
                 f"README 코퍼스 보고의 입력 스냅샷({snap})과 CHANGELOG 데이터 날짜({sec['data']})가 같음"))
+
+    snap_rel = f"data/snapshots/{sec['data']}.json"
+    try:
+        snap_meta = json.loads(show(rev, snap_rel, root))
+        res.append((isinstance(snap_meta, dict) and snap_meta.get("date") == sec["data"] and bool(snap_meta.get("sha256")),
+                    f"스냅샷 목록 {snap_rel} 이 있고 날짜가 맞음 (본문 {snap_meta.get('bodies') if isinstance(snap_meta, dict) else 0}건)"))
+    except (FileNotFoundError, subprocess.CalledProcessError, ValueError, AttributeError):
+        res.append((False, f"스냅샷 목록 {snap_rel} 이 없거나 올바르지 않음 (scripts/snapshot_manifest.py build 로 만듦)"))
 
     sha = sec["build"]
     if not sha:

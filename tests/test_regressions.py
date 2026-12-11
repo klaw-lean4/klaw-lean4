@@ -690,3 +690,53 @@ _s = __import__("collections").defaultdict(int); _n1 = [klawc.fault_key(f, _s) f
 _s = __import__("collections").defaultdict(int); _n2 = [klawc.fault_key(f, _s) for f in ({**_k1, "dst_art": 8000}, _k1, _k2, _k2)]
 assert _n2[1:3] == _n1 and _n2[3] == _n1[1] + "_2" and len(set(_n2)) == 4, (_n1, _n2)
 print("ok9")
+# 조례 과태료 근거 상한 (#170): 근거 법률(제1조·약칭 '법')의 과태료 조, 구절별 상한, 면탈 구절의 배수, 과태료가 아닌 금액
+import copy as _copy
+def _A(code, text, paras=(), title=""): return {**A(code, text, paras), "title": title}
+def _I(no, text): return {"no": no, "text": text, "subs": []}
+_gap = L("100", "갑법", [_A(3000, "제3조(의무) 누구든지 상품권을 불법 환전하여서는 아니 된다."),
+                         _A(9000, "제9조(과태료)", [P(1, "① 다음 각 호의 어느 하나에 해당하는 자에게는 2천만원 이하의 과태료를 부과한다.", [_I(1, "1. 제3조를 위반한 자")]),
+                                                   P(2, "② 제5조를 위반한 자에게는 500만원 이하의 과태료를 부과한다.")], title="과태료")])
+_gap["kind"] = "법률"
+_gap = klawc.skeleton(_copy.deepcopy(_gap))  # 조례 빌드처럼 문맥 법률로: 본문은 비고 과태료 조만 fine_text 에 남는다
+assert _gap["articles"][1]["text"] == "" and "2천만원" in _gap["articles"][1]["fine_text"]["all"]
+assert "fine_text" not in _gap["articles"][0]
+_good = L("200", "갑시 상품권 조례", [
+    _A(1000, "제1조(목적) 이 조례는 「갑법」에서 위임된 사항을 정한다.", title="목적"),
+    _A(10000, "제10조(과태료)", [P(1, "① 다음 각 호의 어느 하나에 해당하는 자에게는 2천만원 이하의 과태료를 부과한다.", [_I(1, "1. 「갑법」 제3조를 위반한 자")])], title="과태료"),
+    _A(11000, "제11조(공공시설) 공공시설을 부정사용한 자에게는 50만원 이하의 과태료를 부과한다.", title="과태료"),
+    _A(12000, "제12조(사용료) ① 사기나 그 밖의 부정한 방법으로 사용료의 징수를 면한 자에 대하여는 1천만원의 범위내에서 그 징수를 면한 금액의 5배 이내의 과태료를, 공공시설을 부정사용한 자에 대하여는 50만원 이하의 과태료를 부과한다.", title="과태료")])
+_alias = L("210", "을도 소비자 조례", [
+    _A(1000, "제1조(목적) 이 조례는 소비자의 권익을 증진한다.", title="목적"),
+    _A(2000, "제2조(정의) 이 조례에서 「갑법」(이하 \"법\"이라 한다)에서 정한 용어를 쓴다.", title="정의"),
+    _A(45000, "제45조(과태료)", [P(1, "① 다음 각 호의 어느 하나에 해당하는 경우 2천만원 이하의 과태료에 처한다.", [_I(1, "1. 법 제3조를 위반한 사람")])], title="과태료")])
+_bad = L("300", "병시 질서 조례", [_A(5000, "제5조(과태료) 제3조를 위반한 자에게는 1천5백만원 이하의 과태료를 부과한다.", title="과태료")])
+_nonfine = L("400", "정구 사회복지기금 조례", [
+    _A(3000, "제3조(기금의 재원)", [P(1, "① 기금은 다음 각 호의 재원으로 조성한다.", [_I(6, "6. 장애인전용주차구역 위반 과태료 : 3억원")])], title="기금의 재원"),
+    _A(5000, "제5조(기금의 운용) ⑤ 장애인주차위반 과태료 재원의 2억원 이내에서 운용할 수 있다.", title="기금의 운용"),
+    _A(7000, "제7조(포상금) 과태료를 부과한 경우 신고자에게 1건당 5,000원의 포상금을 지급할 수 있다.", title="포상금")])
+for _l in (_good, _alias, _bad, _nonfine):
+    _l["kind"] = "C0001"
+_lf = kfine.check_fines([_gap, _good, _alias, _bad, _nonfine], ksemcheck.level_of, klawc.units)
+_got = [(f["law"], f["art"], f["amount"], f["auths"], f["src"], f.get("unit", "원")) for f in _lf]
+assert kfine.local_fines("사용료의 징수를 면한 사람에 대하여는 그 징수를 면한 금액의 5배 이내의 과태료와 공공시설물을 부정사용한 사람에 대하여는 50만원 이하의 과태료를 부과한다.") \
+    == [(5, "evasion"), (500_000, "facility")]
+assert _got == [
+    ("200", 10000, 20_000_000, [5_000_000, 10_000_000, 20_000_000], "basis-law", "원"),  # 갑법 제9조(제3조 위반)가 덮는다
+    ("200", 11000, 500_000, [500_000], "local-facility", "원"),  # 공공시설은 제156조제2항만
+    ("200", 12000, 5, [5], "local-evasion", "배"),  # 면탈 구절: '1천만원의 범위내에서'가 아니라 5배 ≤ 5배
+    ("200", 12000, 500_000, [500_000], "local-facility", "원"),  # 같은 문장의 공공시설 구절은 50만원
+    ("210", 45000, 20_000_000, [5_000_000, 10_000_000, 20_000_000], "basis-law", "원"),  # 약칭 '법 제3조'
+    ("300", 5000, 15_000_000, [10_000_000], "local-ordinance", "원"),  # 근거 법률 없음: 제34조제1항만, 초과
+], _got  # 기금 재원·포상금 금액은 세지 않는다
+# 생성 Lean 은 근거 상한 목록을 적고, 지방자치법 상한은 KLawC.Local 상수로 쓴다 (Examples/LocalFine.lean 과 같은 꼴)
+import tempfile as _tf
+with _tf.TemporaryDirectory() as _td:
+    _w = {}
+    ksemcheck.emit_checks([], [], [], [], _td, lambda p_, t_: _w.__setitem__(os.path.basename(p_), t_), fines=_lf)
+    _pl_ = "".join(t_ for n_, t_ in _w.items() if n_.startswith("P"))
+    _wl_ = "".join(t_ for n_, t_ in _w.items() if n_.startswith("W"))
+    assert "⟨15000000, [Local.ordinanceCap], 0⟩" in _pl_ and "FineA.over" in _pl_, _pl_
+    assert "[5000000, Local.ordinanceCap, 20000000]" in _wl_ and "[Local.evasionTimes]" in _wl_ and "[Local.facilityCap]" in _wl_, _wl_
+print("ok10")
+

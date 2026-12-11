@@ -33,7 +33,7 @@ jobs:
             echo "main 에는 develop 에서만 PR 로 반영합니다 (지금: $HEAD_REF)"; exit 1
           fi
       - name: release_check.py 시험
-        run: python3 -I tests/test_release_check.py
+        run: python3 -I tests/test_release_check.py && python3 -I tests/test_snapshot_manifest.py
       - name: release_check.py check
         run: |
           git fetch --tags --force origin
@@ -116,7 +116,8 @@ jobs:
           data=$(sed -n "s/^## \[$VER\] - .* · 데이터 \([0-9-]*\)$/\1/p" CHANGELOG.md)
           mkdir dist
           git archive --format=tar.gz --prefix="klaw-lean4-$VER/" -o "dist/klaw-lean4-$VER.tar.gz" HEAD
-          (cd dist && sha256sum ./*.tar.gz > SHA256SUMS)
+          cp "data/snapshots/$data.json" "dist/snapshot-$data.json"
+          (cd dist && sha256sum ./*.tar.gz ./*.json > SHA256SUMS)
           {
             echo
             echo "### 설치 (리눅스)"
@@ -125,6 +126,16 @@ jobs:
             echo "docker pull ghcr.io/${GITHUB_REPOSITORY,,}:$VER"
             echo "# 또는 원본 묶음"
             echo "tar xzf klaw-lean4-$VER.tar.gz && cd klaw-lean4-$VER && bash scripts/install.sh --check"
+            echo '```'
+            echo
+            echo "### 법령 데이터"
+            echo
+            echo "릴리스에는 법령 원문이 없습니다. \`scripts/fetch/\`로 직접 받고(law.go.kr Open API 인증키 필요),"
+            echo "\`snapshot-$data.json\`(과 파일별 목록 \`snapshot-files-$data.jsonl.gz\`)으로 같은 입력인지 확인합니다."
+            echo
+            echo '```bash'
+            echo "bash scripts/fetch/fetch_all.sh --oc <인증키> snap/$data"
+            echo "python3 scripts/snapshot_manifest.py verify snap/$data snapshot-$data.json --files snapshot-files-$data.jsonl.gz"
             echo '```'
           } >> notes.md
           git config user.name "github-actions[bot]"

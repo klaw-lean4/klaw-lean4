@@ -276,6 +276,12 @@ def parent_cites(text, codes=(), with_paras=False) -> list:
 ANNEX_REF = re.compile(r"(?<![가-힣])별표\s*(\d+)(?:\s*의\s*(\d+))?")
 LOCAL_FACILITY = 500_000       # 지방자치법 제156조제2항: 공공시설 부정사용
 LOCAL_ORDINANCE = 10_000_000   # 지방자치법 제34조제1항: 조례 위반 과태료
+EVASION_TIMES = 5              # 지방자치법 제156조제2항: 징수를 면한 금액의 5배 이내
+# Lean 상수 이름 (Core/Fine.lean KLawC.Local): 생성 코드는 이 상한을 숫자 대신 상수로 적는다
+LEAN_CONST = {"local-ordinance": "Local.ordinanceCap", "local-facility": "Local.facilityCap", "local-evasion": "Local.evasionTimes"}
+ALIAS_DEF = re.compile(r"「([^」]{1,80})」\s*(?:\([^)]{0,30}\)\s*)?\(\s*이하\s*[\"“]([^\"”]{1,20})[\"”]\s*(?:이)?라\s?한다")
+LAWNAME = re.compile(r"「([^」]{1,80})」")
+ART_NO = re.compile(r"제(\d+)조(?:의(\d+))?")
 
 def sentence_fines(text):
     """과태료를 정한 문장의 금액. 기준 금액(매출액 50억원 이상 등)과 벌금·징역이 섞인 문장은 뺀다."""
@@ -293,7 +299,59 @@ def sentence_fines(text):
             out.append(v)
     return out
 
+# 조례 과태료 문장 읽기 (#170). 법률·시행령 쪽은 sentence_fines 를 그대로 쓴다.
+# 과태료가 아닌 금액: 포상금·기금 재원 조(조 제목)와 구절. '과태료 재원의 2억원', '1건당 5,000원의 포상금'
+NONFINE_TITLE = re.compile(r"포상|기금|재원|보상")
+NONFINE_CLAUSE = re.compile(r"포상금|포상|재원|기금|보상금")
+# 한 문장 안의 과태료 구절 경계: '…5배 이내의 과태료를, 공공시설을 …50만원 이하의 과태료를 부과한다'
+# '…5배 이내의 과태료와 공공시설물을 부정사용한 …' 처럼 '과태료와'·'과태료 및'로 잇는 꼴도 경계다
+CLAUSE_END = re.compile(r"과태료(?:(?:를|에|는|은)?\s*[,，]|와\s|\s*및\s)")
+# 지방자치법 제156조제2항의 면탈 구절: 금액이 아니라 '면한 금액의 N배' 로 대조한다
+EVASION = re.compile(r"징수를\s*면한")
+FACILITY = re.compile(r"공공시설")
+FACILITY_MISUSE = re.compile(r"부정(?!(?:기|형|합))")
+
+def fine_clauses(sent):
+    """과태료 구절마다 나눈 문장 조각. 경계는 '과태료를,'·'과태료에,' 이다."""
+    out, pos = [], 0
+    for m in CLAUSE_END.finditer(sent):
+        out.append(sent[pos:m.end()])
+        pos = m.end()
+    out.append(sent[pos:])
+    return [c for c in out if c.strip()]
+
+def local_fines(text, title=""):
+    """조례 단위의 과태료 (값, 종류). 종류: ordinance(제34조제1항), facility(제156조제2항 공공시설),
+    evasion(제156조제2항 면탈, 값은 배수). 포상금·기금 재원 조와 구절의 금액은 세지 않는다."""
+    if NONFINE_TITLE.search(title or ""):
+        return []
+    out = []
+    for sent in re.split(r"(?<=다)\.\s*", text):
+        if "과태료" not in sent or re.search(r"벌금|징역|금고", sent):
+            continue
+        for cl in fine_clauses(sent):
+            if "과태료" not in cl or NONFINE_CLAUSE.search(cl):
+                continue
+            if EVASION.search(cl):
+                t = TIMES_RX.search(cl)
+                if t:
+                    out.append((int(t.group(1)), "evasion"))
+                    continue
+            kind = "facility" if FACILITY.search(cl) and FACILITY_MISUSE.search(cl) else "ordinance"
+            for m in MONEY.finditer(cl):
+                v = won(m.group(1))
+                if v <= 0:
+                    continue
+                after, before = cl[m.end(): m.end() + 12], cl[max(0, m.start() - 20): m.start()]
+                if THRESH_AFTER.match(after) or THRESH_BEFORE.search(before):
+                    continue
+                out.append((v, kind))
+    return out
+
 def _article_text(art):
+    ft = art.get("fine_text")
+    if ft and not art.get("text"):  # 문맥 법률: klawc.skeleton 이 과태료 조 본문만 남긴다 (#170)
+        return ft["all"]
     parts = [art.get("text", "")]
     for p in art.get("paras", []):
         parts.append(p.get("text", ""))
@@ -304,6 +362,9 @@ def _article_text(art):
 
 def _paras_text(art, paras):
     """조의 일부 항(과 그 호·목) 본문."""
+    ft = art.get("fine_text")
+    if ft and not art.get("text"):
+        return " ".join(t for no, t in ft["paras"] if no in paras)
     parts = []
     for p in art.get("paras", []):
         if p.get("no") in paras:
@@ -332,7 +393,10 @@ def check_fines(laws, level_of, units):
                 fell.add(key)
             arts[key] = whole
         return arts[key]
-    def unit_caps(text, parent, why=None):
+    def usable(tl, ctx_ok=False):
+        """상한을 읽을 수 있는 법령. 문맥 법령은 조례에서만 쓴다: skeleton 이 남긴 과태료 조 본문(fine_text)뿐이다 (#170)"""
+        return tl is not None and (ctx_ok or not tl.get("context"))
+    def unit_caps(text, parent, why=None, ctx_ok=False):
         """why(set) 를 주면 항에서 조 전체로 돌아간 인용이 있을 때 "para-fallback" 을 넣는다."""
         caps = []
         def add(law, code, paras):
@@ -341,9 +405,9 @@ def check_fines(laws, level_of, units):
                 why.add("para-fallback")
         for m in CITED_LAW.finditer(text):
             tl = byname.get(re.sub(r"\s+", "", m.group(1)))
-            if tl is not None and not tl.get("context"):
+            if usable(tl, ctx_ok):
                 add(tl, int(m.group(2)) * 1000 + int(m.group(3) or 0), _paras_at(text, m.end()))
-        if parent is not None and not parent.get("context"):
+        if usable(parent, ctx_ok):
             for code, paras in parent_cites(text, sorted({a["code"] for a in parent["articles"]}), with_paras=True):
                 add(parent, code, paras)
         return caps
@@ -360,6 +424,92 @@ def check_fines(laws, level_of, units):
         if parent is not None and not parent.get("context"):
             out |= {(parent["id"], c) for c in parent_cites(text) if art_caps(parent, c)}
         return out
+
+    def local_basis(l, ulist):
+        """조례의 근거 법률: 제1조(목적)가 「」로 든 법률과 약칭 '법'(「X」(이하 "법"이라 한다))이 가리키는 법률.
+        반환 (근거 법률 목록, 약칭 '법'의 법률 또는 None, 조 번호 → 제목)."""
+        alias = None
+        names = []
+        for code, _p, _i, text in ulist:
+            for am in ALIAS_DEF.finditer(text):
+                if re.sub(r"\s+", "", am.group(2)) == "법":
+                    alias = alias or byname.get(re.sub(r"\s+", "", am.group(1)))
+            if code == 1000:
+                names += [re.sub(r"\s+", "", m.group(1)) for m in LAWNAME.finditer(text)]
+        basis = []
+        for tl in [byname.get(n) for n in names] + [alias]:
+            if tl is not None and tl is not l and level_of(tl.get("kind"), tl.get("name")) == 1 and tl not in basis:
+                basis.append(tl)
+        return basis, alias, {a["code"]: a.get("title", "") for a in l["articles"]}
+
+    def fine_articles(tl):
+        """법률의 과태료 조: (조, 상한들, 본문이 든 다른 조 번호들)."""
+        key = ("fa", tl["id"])
+        if key not in arts:
+            fa = []
+            for a in tl["articles"]:
+                if a.get("deleted"):
+                    continue
+                txt = _article_text(a)
+                caps = fine_caps(txt)
+                if caps:
+                    refs = {int(m.group(1)) * 1000 + int(m.group(2) or 0) for m in ART_NO.finditer(txt)} - {a["code"]}
+                    fa.append((a["code"], caps, refs))
+            arts[key] = fa
+        return arts[key]
+
+    def offense_refs(text, alias):
+        """단위가 인용한 (법률 id, 조) 들: 「X」 제N조 와 약칭 '법 제N조'."""
+        out = set()
+        for m in CITED_LAW.finditer(text):
+            tl = byname.get(re.sub(r"\s+", "", m.group(1)))
+            if tl is not None:
+                out.add((tl["id"], int(m.group(2)) * 1000 + int(m.group(3) or 0)))
+        if alias is not None:
+            out |= {(alias["id"], c) for c in parent_cites(text)}
+        return out
+
+    def local_records(l, local, ulist, code, pno, ino, text):
+        """조례 단위 하나의 과태료 기록. 근거 상한(auths)은 각각 따로 주어진 권한이다:
+        지방자치법 제34조제1항 또는 제156조제2항, 단위가 인용한 법률 조문의 상한, 근거 법률의 과태료 조 상한.
+        근거를 더하면 초과 판정은 줄기만 한다(초과는 모든 근거 상한을 넘어야 한다, Fine.lean FineA.over)."""
+        basis, alias, titles = local
+        fines = local_fines(text, titles.get(code, ""))
+        if not fines:
+            return []
+        cited = unit_caps(text, alias, ctx_ok=True)
+        # 이 단위와 그 아래 호가 인용한 위반 조. 항 단위면 같은 항의 호, 조 단위(항 없음)면 같은 조의 모든 단위
+        sub = " ".join(t for c, p, i, t in ulist if c == code and (p == pno if pno else True) and (ino == 0 or i == ino))
+        refs = offense_refs(sub, alias)
+        bcaps, fallback = [], []
+        any_basis = any(lid == tl["id"] for lid, _ in refs for tl in basis)
+        for tl in basis:
+            mine = {c for lid, c in refs if lid == tl["id"]}
+            for acode, caps, arefs in fine_articles(tl):
+                # 위반 조를 인용했으면 그 조를 호에 든 과태료 조만 (조 단위로 모은 상한)
+                if mine and (acode in mine or mine & arefs):
+                    bcaps += caps
+                # 근거 법률을 하나도 인용하지 않은 '과태료' 조: 근거 법률의 모든 과태료 조 (조례 위반 과태료에만, 아래)
+                elif not any_basis and "과태료" in titles.get(code, ""):
+                    fallback += caps
+        recs = []
+        for v, kind in fines:
+            if kind == "evasion":
+                auths = [("local-evasion", EVASION_TIMES)]
+            else:
+                # 공공시설 부정사용은 지방자치법 제156조제2항이 근거라 근거 법률의 과태료 조로 넓히지 않는다
+                base = ("local-facility", LOCAL_FACILITY) if kind == "facility" else ("local-ordinance", LOCAL_ORDINANCE)
+                auths = [base] + [("cited", c) for c in cited] + [("basis-law", c) for c in bcaps]
+                if kind == "ordinance":
+                    auths += [("basis-law", c) for c in fallback]
+            src, cap = max(auths, key=lambda sc: sc[1])  # 같은 값이면 앞(지방자치법)이 이긴다
+            rec = {"law": l["id"], "law_name": l["name"], "art": code, "para": pno, "item": ino, "amount": v,
+                   "cap": cap, "src": src, "ambiguous": len(set(cited)) > 1, "text": text[:200],
+                   "auths": sorted({c for _, c in auths}), "auth_srcs": sorted({s for s, _ in auths})}
+            if kind == "evasion":
+                rec["unit"] = "배"
+            recs.append(rec)
+        return recs
 
     def pick(caps, lv, text):
         if caps:
@@ -379,10 +529,15 @@ def check_fines(laws, level_of, units):
         nm = re.sub(r"\s+", "", l["name"])
         parent = byname.get(re.sub(r"(?:시행규칙|시행령)$", "", nm)) if nm != re.sub(r"(?:시행규칙|시행령)$", "", nm) else None
         annex_ctx = defaultdict(lambda: ([], 0, ""))  # 별표 번호 → (그 별표를 가리킨 단위가 인용한 상한들, 그 단위의 조, 본문)
-        for code, pno, ino, text in units(l):
+        ulist = list(units(l))
+        local = local_basis(l, ulist) if lv == 5 else None
+        for code, pno, ino, text in ulist:
             for m in ANNEX_REF.finditer(text):
                 caps0, art0, txt0 = annex_ctx[int(m.group(1)) * 1000 + int(m.group(2) or 0)]
                 annex_ctx[int(m.group(1)) * 1000 + int(m.group(2) or 0)] = (caps0 + unit_caps(text, parent), art0 or code, txt0 or text)
+            if local is not None:
+                out += local_records(l, local, ulist, code, pno, ino, text)
+                continue
             fines = sentence_fines(text)
             if not fines:
                 continue
