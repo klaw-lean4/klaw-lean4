@@ -35,6 +35,31 @@ run kernel_clean "$kernel" pass <<< ':'
 run kernel_sorry "$kernel" fail <<< "printf '\ntheorem gate_mut_sorry : False := sorry\n' >> $leaf"
 run kernel_type_error "$kernel" fail <<< "printf '\ntheorem gate_mut_type : (1 : Nat) = 2 := rfl\n' >> $leaf"
 run kernel_new_axiom "$kernel" fail <<< "printf '\naxiom gate_mut_ax : False\ntheorem gate_mut_use : False := gate_mut_ax\n' >> $leaf"
+# 커널을 건너뛰고 거짓 정리를 넣음: 빌드와 공리 감사는 통과하고, --replay(--fresh 없는 leanchecker)만 잡는다 (#96)
+run kernel_replay_clean "$kernel" pass "" --replay KLawC <<< ':'
+run kernel_skip_tc "$kernel" fail "" --replay KLawC <<'MUT'
+cat >> KLawC/AuditCmd.lean <<'LEAN'
+
+open Lean in
+run_meta do
+  let ty := mkApp3 (mkConst ``Eq [1]) (mkConst ``Nat) (mkNatLit 1) (mkNatLit 2)
+  let val := mkApp2 (mkConst ``Eq.refl [1]) (mkConst ``Nat) (mkNatLit 1)
+  withOptions (fun o => o.setBool (`debug ++ `skipKernelTC) true) <|
+    addDecl (.thmDecl { name := `gate_mut_skip, levelParams := [], type := ty, value := val })
+LEAN
+MUT
+# 같은 변이에 --replay 를 주지 않으면 게이트가 통과한다: replay 가 하는 일이 있다는 대조군
+run kernel_skip_tc_no_replay "$kernel" pass <<'MUT'
+cat >> KLawC/AuditCmd.lean <<'LEAN'
+
+open Lean in
+run_meta do
+  let ty := mkApp3 (mkConst ``Eq [1]) (mkConst ``Nat) (mkNatLit 1) (mkNatLit 2)
+  let val := mkApp2 (mkConst ``Eq.refl [1]) (mkConst ``Nat) (mkNatLit 1)
+  withOptions (fun o => o.setBool (`debug ++ `skipKernelTC) true) <|
+    addDecl (.thmDecl { name := `gate_mut_skip, levelParams := [], type := ty, value := val })
+LEAN
+MUT
 
 # 생성 프로젝트(샤드별 감사)
 run gen_clean "$gen" pass KLawC/Shards <<< ':'

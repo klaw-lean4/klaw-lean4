@@ -116,16 +116,17 @@ wait_checks
 phase_end
 
 phase_start "5. Lean 커널 빌드 + 공리 감사"
-# 생성 프로젝트의 replay가 복사된 Core/Theories와 생성 코드를 재검사한다. 원본 전용 Audit.lean·Examples/Yaksa.lean은 CI kernel-replay가 검사한다.
+# 원본 커널의 모든 모듈(원본에만 있는 Audit.lean·Examples/Yaksa.lean 포함)을 커널에 다시 넣는다(--fresh 없이 수 초, #96).
+# Init·Lean 라이브러리까지 처음부터 넣는 --fresh 는 CI kernel-replay 작업이 한다.
 mkdir -p lean/.lake
-bash scripts/lake_gate.sh lean lean/.lake/check.log "" || record_failure "Lean 커널"
+bash scripts/lake_gate.sh lean lean/.lake/check.log "" --replay KLawC || record_failure "Lean 커널"
 phase_end
 
 phase_start "6. 견본으로 끝에서 끝까지 (생성 코드도 공리 감사)"
 out="$tmp_root/sample"
 mkdir -p "$out"
 python3 ksem/klawc.py all --raw tests/samples/sample --out "$out" > "$out/log.txt" 2>&1 || { cat "$out/log.txt"; record_failure "기본 견본 생성"; }
-# 샤드마다 감사 ok 가 따로 있어야 하고, 생성 코드도 leanchecker --fresh 로 다시 넣는다
+# 샤드마다 감사 ok 가 따로 있어야 하고, 복사된 커널과 생성 코드도 leanchecker 로 다시 넣는다
 if [ -d "$out/lean" ]; then
   bash scripts/lake_gate.sh "$out/lean" "$out/lake.txt" KLawC/Shards --replay KLawC || record_failure "기본 견본 생성 프로젝트"
 else
