@@ -1,0 +1,793 @@
+//! ksem.py 7단계: 공유 포리스트 위의 지연 K-최선 의미 평가 (`_ksem_fast.c` `parse_eval` 과 같은 순서).
+//!
+//! `rust/ksem-fast-py` 의 평가기를 파이썬 객체 없이 옮긴 것입니다. 의미값은 해시 콘싱한 번호(vid)이고,
+//! 값은 str 또는 튜플뿐입니다(어간·꼬리표·합친 글이 str). 같은 비용 안의 순서는 파이썬 `repr` 의
+//! UTF-8 바이트 순서(= 코드포인트 순서)로 정합니다.
+use crate::grammar::*;
+use crate::py::repr_str;
+use ksem_earley::{extract_dag, recognize, Child, Dag};
+use hashbrown::HashTable;
+use rustc_hash::FxHashSet;
+
+pub type Vid = u32;
+
+#[derive(Clone, Copy)]
+enum Ent {
+    /// 글 번호
+    Str(u32),
+    /// 튜플: 원소 판(arena)의 (시작, 길이)
+    Tup(u32, u32),
+}
+
+/// 해시 콘싱한 값 표. 튜플은 원소 vid 를 한 판에 이어 두어 튜플마다 할당하지 않는다(C판과 같은 방식).
+pub struct Store {
+    ents: Vec<Ent>,
+    arena: Vec<Vid>,
+    strs: Vec<Box<str>>,
+    /// 글마다 파이썬 repr (튜플 repr 은 만들지 않고 구조로 비교한다)
+    srepr: Vec<Box<str>>,
+    ix: HashTable<Vid>,
+    scratch: Vec<Vid>,
+    pub empty: Vid,
+}
+
+fn hash_str(x: &str) -> u64 {
+    use std::hash::{BuildHasher, Hash, Hasher};
+    let mut h = rustc_hash::FxBuildHasher.build_hasher();
+    0u8.hash(&mut h);
+    x.hash(&mut h);
+    h.finish()
+}
+
+fn hash_tup(es: &[Vid]) -> u64 {
+    use std::hash::{BuildHasher, Hash, Hasher};
+    let mut h = rustc_hash::FxBuildHasher.build_hasher();
+    1u8.hash(&mut h);
+    es.hash(&mut h);
+    h.finish()
+}
+
+impl Store {
+    pub fn new() -> Self {
+        let mut s = Store { ents: vec![], arena: vec![], strs: vec![], srepr: vec![], ix: HashTable::new(), scratch: vec![], empty: 0 };
+        s.empty = s.tup(&[]);
+        s
+    }
+    fn ent_hash(&self, i: Vid) -> u64 {
+        match self.ents[i as usize] {
+            Ent::Str(k) => hash_str(&self.strs[k as usize]),
+            Ent::Tup(o, l) => hash_tup(&self.arena[o as usize..(o + l) as usize]),
+        }
+    }
+    pub fn s(&mut self, x: &str) -> Vid {
+        let h = hash_str(x);
+        let (ents, strs) = (&self.ents, &self.strs);
+        if let Some(&i) = self.ix.find(h, |&i| matches!(ents[i as usize], Ent::Str(k) if &*strs[k as usize] == x)) {
+            return i;
+        }
+        let i = self.ents.len() as Vid;
+        self.ents.push(Ent::Str(self.strs.len() as u32));
+        self.strs.push(x.into());
+        let mut o = String::new();
+        repr_str(&mut o, x);
+        self.srepr.push(o.into_boxed_str());
+        self.insert(h, i);
+        i
+    }
+    fn insert(&mut self, h: u64, i: Vid) {
+        let mut ix = std::mem::take(&mut self.ix);
+        ix.insert_unique(h, i, |&j| self.ent_hash(j));
+        self.ix = ix;
+    }
+    pub fn tup(&mut self, es: &[Vid]) -> Vid {
+        let h = hash_tup(es);
+        let (ents, arena) = (&self.ents, &self.arena);
+        if let Some(&i) = self.ix.find(h, |&i| matches!(ents[i as usize], Ent::Tup(o, l) if &arena[o as usize..(o + l) as usize] == es)) {
+            return i;
+        }
+        let i = self.ents.len() as Vid;
+        self.ents.push(Ent::Tup(self.arena.len() as u32, es.len() as u32));
+        self.arena.extend_from_slice(es);
+        self.insert(h, i);
+        i
+    }
+    pub fn elems(&self, v: Vid) -> Option<&[Vid]> {
+        match self.ents[v as usize] {
+            Ent::Tup(o, l) => Some(&self.arena[o as usize..(o + l) as usize]),
+            _ => None,
+        }
+    }
+    pub fn str_of(&self, v: Vid) -> Option<&str> {
+        match self.ents[v as usize] {
+            Ent::Str(k) => Some(&self.strs[k as usize]),
+            _ => None,
+        }
+    }
+    fn srepr_of(&self, v: Vid) -> &[u8] {
+        match self.ents[v as usize] {
+            Ent::Str(k) => self.srepr[k as usize].as_bytes(),
+            _ => b"(",
+        }
+    }
+    fn append1(&mut self, t: Vid, e: Vid) -> Option<Vid> {
+        let mut b = std::mem::take(&mut self.scratch);
+        b.clear();
+        b.extend_from_slice(self.elems(t)?);
+        b.push(e);
+        let r = self.tup(&b);
+        self.scratch = b;
+        Some(r)
+    }
+    /// `repr(a)` 와 `repr(b)` 의 바이트(= 코드포인트) 순서 비교. 문자열을 만들지 않는다.
+    ///
+    /// 파이썬 repr 은 접두어 없는 부호다(str 은 닫는 따옴표로, 튜플은 짝 맞는 닫는 괄호로 끝나며 안의 따옴표는
+    /// 이스케이프된다). 그래서 서로 다른 두 값의 repr 은 짧은 쪽 길이 안에서 갈리고, 튜플끼리는 처음 다른
+    /// 원소의 repr 비교로 정해진다. 한쪽 튜플이 다른 쪽의 앞부분이면 닫는 글자를 직접 견준다.
+    pub fn cmp_repr(&self, a: Vid, b: Vid) -> std::cmp::Ordering {
+        use std::cmp::Ordering::*;
+        if a == b {
+            return Equal;
+        }
+        match (self.elems(a), self.elems(b)) {
+            (None, None) => self.srepr_of(a).cmp(self.srepr_of(b)),
+            (None, Some(_)) => self.srepr_of(a)[0].cmp(&b'('),
+            (Some(_), None) => b'('.cmp(&self.srepr_of(b)[0]),
+            (Some(x), Some(y)) => self.cmp_seq(x.len(), |i| x[i], y.len(), |i| y[i]),
+        }
+    }
+    /// 원소 열 두 개를 튜플로 보았을 때의 repr 비교.
+    pub fn cmp_seq(&self, xl: usize, x: impl Fn(usize) -> Vid, yl: usize, y: impl Fn(usize) -> Vid) -> std::cmp::Ordering {
+        use std::cmp::Ordering::*;
+        let n = xl.min(yl);
+        for i in 0..n {
+            let (a, b) = (x(i), y(i));
+            if a != b {
+                return self.cmp_repr(a, b);
+            }
+        }
+        if xl == yl {
+            return Equal;
+        }
+        // 짧은 쪽(s)이 긴 쪽(l)의 앞부분: s 의 닫는 글자와 l 의 다음 바이트를 견준다
+        let short_first = xl < yl;
+        let (sl, l0) = if short_first { (xl, y(0)) } else { (yl, x(0)) };
+        let o = match sl {
+            0 => b')'.cmp(&self.first_byte(l0)), // "()" 대 "(…"
+            1 => b')'.cmp(&b' '),                 // "(a,)" 대 "(a, …"
+            _ => b')'.cmp(&b','),                 // "(a, b)" 대 "(a, b, …"
+        };
+        if short_first { o } else { o.reverse() }
+    }
+    fn first_byte(&self, v: Vid) -> u8 {
+        self.srepr_of(v)[0]
+    }
+    /// 파이썬 `repr(v)` 문자열.
+    pub fn repr(&self, v: Vid) -> String {
+        match self.elems(v) {
+            None => std::str::from_utf8(self.srepr_of(v)).unwrap().to_string(),
+            Some(es) => {
+                let mut o = String::from("(");
+                for (i, &c) in es.iter().enumerate() {
+                    if i > 0 {
+                        o.push_str(", ");
+                    }
+                    o.push_str(&self.repr(c));
+                }
+                if es.len() == 1 {
+                    o.push(',');
+                }
+                o.push(')');
+                o
+            }
+        }
+    }
+    /// `str(v)` 를 붙인다. `require` 면 str 이 아닐 때 거짓(파이썬 TypeError).
+    pub fn put_str(&mut self, sb: &mut String, v: Vid, require: bool) -> bool {
+        if let Some(s) = self.str_of(v) {
+            sb.push_str(s);
+            return true;
+        }
+        if require {
+            return false;
+        }
+        sb.push_str(&self.repr(v));
+        true
+    }
+}
+
+pub struct Kw {
+    pub leaf: Vid, pub of: Vid, pub md: Vid, pub gen: Vid, pub and: Vid, pub or: Vid,
+    pub adv: Vid, pub cond: Vid, pub exc: Vid, pub obj: Vid, pub dat: Vid, pub ins: Vid, pub nom: Vid, pub top: Vid, pub com: Vid,
+    or_words: [Vid; 5],
+    rule_tag: Vec<Option<Vid>>,
+}
+
+impl Kw {
+    pub fn new(st: &mut Store) -> Kw {
+        let t = &*TABLES;
+        let mut k = Kw {
+            leaf: st.s("leaf"), of: st.s("of"), md: st.s("mod"), gen: st.s("gen"), and: st.s("and"), or: st.s("or"),
+            adv: st.s("ADV"), cond: st.s("COND"), exc: st.s("EXC"), obj: st.s("OBJ"), dat: st.s("DAT"),
+            ins: st.s("INS"), nom: st.s("NOM"), top: st.s("TOP"), com: st.s("COM"),
+            or_words: [0; 5], rule_tag: vec![],
+        };
+        for (i, w) in ["또는", "혹은", "이나", "나", "이든"].iter().enumerate() {
+            k.or_words[i] = st.s(w);
+        }
+        k.rule_tag = t.tag.iter().map(|x| x.as_ref().map(|s| st.s(s))).collect();
+        k
+    }
+}
+
+fn batchim_last(s: &str) -> i32 {
+    match s.chars().last() {
+        None => 0,
+        Some(c) => batchim(c),
+    }
+}
+
+/// `ksem.josa(t, k)` 의 꼬리 (`k` 는 꼬리표 vid).
+pub fn josa_for(k: &Kw, kind: Vid, t: &str) -> &'static str {
+    let b = batchim_last(t);
+    let has = b > 0;
+    if kind == k.obj {
+        if has { "을" } else { "를" }
+    } else if kind == k.dat {
+        "에"
+    } else if kind == k.ins {
+        if has && b != 8 { "으로" } else { "로" }
+    } else if kind == k.nom {
+        if has { "이" } else { "가" }
+    } else if kind == k.top {
+        if has { "은" } else { "는" }
+    } else if kind == k.com {
+        if has { "과" } else { "와" }
+    } else {
+        ""
+    }
+}
+
+/// `np_str` (top_req: 결과가 str 이어야 하는 자리인가 — 'leaf' 는 v[1] 을 그대로 돌려주므로).
+pub fn np_str(st: &mut Store, k: &Kw, sb: &mut String, v: Vid, top_req: bool) -> bool {
+    if let Some(es) = st.elems(v) {
+        let es = es.to_vec();
+        if es.is_empty() {
+            return false;
+        }
+        let t0 = es[0];
+        if t0 == k.leaf {
+            if es.len() < 2 {
+                return false;
+            }
+            return st.put_str(sb, es[1], top_req);
+        }
+        if t0 == k.of {
+            if es.len() < 3 {
+                return false;
+            }
+            let mut bracket = false;
+            if let Some(e1) = st.elems(es[1]) {
+                if e1.is_empty() {
+                    return false;
+                }
+                bracket = e1[0] == k.and || e1[0] == k.or;
+            }
+            if bracket {
+                sb.push('[');
+            }
+            if !np_str(st, k, sb, es[1], false) {
+                return false;
+            }
+            sb.push_str(if bracket { "]의 " } else { "의 " });
+            return np_str(st, k, sb, es[2], false);
+        }
+        if t0 == k.and || t0 == k.or {
+            let sep = if t0 == k.and { " 및 " } else { " 또는 " };
+            sb.push('(');
+            for (j, &x) in es.iter().enumerate().skip(1) {
+                if j > 1 {
+                    sb.push_str(sep);
+                }
+                if !np_str(st, k, sb, x, true) {
+                    return false;
+                }
+            }
+            sb.push(')');
+            return true;
+        }
+        if t0 == k.md {
+            if es.len() < 3 {
+                return false;
+            }
+            if !st.put_str(sb, es[1], false) {
+                return false;
+            }
+            sb.push(' ');
+            return np_str(st, k, sb, es[2], false);
+        }
+    }
+    st.put_str(sb, v, false)
+}
+
+/// `arg_text(a)`.
+pub fn arg_text(st: &mut Store, k: &Kw, sb: &mut String, a: Vid) -> bool {
+    if let Some(es) = st.elems(a) {
+        if es.len() == 2 {
+            let (kv, vv) = (es[0], es[1]);
+            if st.str_of(kv).is_some() {
+                if kv == k.adv {
+                    return st.put_str(sb, vv, true);
+                }
+                let s0 = sb.len();
+                if !np_str(st, k, sb, vv, true) {
+                    return false;
+                }
+                let j = josa_for(k, kv, &sb[s0..]);
+                sb.push_str(j);
+                return true;
+            }
+        }
+    }
+    np_str(st, k, sb, a, true)
+}
+
+#[derive(Clone, Copy)]
+pub struct CV {
+    pub cost: i32,
+    pub vid: Vid,
+}
+
+#[derive(Clone, Copy)]
+struct Memo {
+    state: u8,
+    n: u8,
+    vals: [CV; K],
+}
+
+impl Default for Memo {
+    fn default() -> Self {
+        Memo { state: 0, n: 0, vals: [CV { cost: 0, vid: 0 }; K] }
+    }
+}
+
+impl Memo {
+    fn sl(&self) -> &[CV] {
+        &self.vals[..self.n as usize]
+    }
+    fn of(v: &[CV]) -> Memo {
+        let mut m = Memo { state: 2, n: v.len() as u8, ..Default::default() };
+        m.vals[..v.len()].copy_from_slice(v);
+        m
+    }
+}
+
+/// `_select_top_k` (C판 `finalize_top_k`): 비용 순으로 놓인 서로 다른 값 중 K 개의 자리.
+/// 같은 비용 묶음은 필요할 때만 repr 순(같으면 원래 순서)으로 정렬한다.
+fn select(costs: &[i32], sort_ties: bool, trunc: &mut bool, cmp: impl Fn(usize, usize) -> std::cmp::Ordering) -> Vec<usize> {
+    let n = costs.len();
+    if n <= 1 || (n <= K && !sort_ties) {
+        return (0..n).collect();
+    }
+    if n > K {
+        *trunc = true;
+    }
+    let mut out = Vec::new();
+    let mut b = 0;
+    while b < n && out.len() < K {
+        let c = costs[b];
+        let mut e = b + 1;
+        while e < n && costs[e] == c {
+            e += 1;
+        }
+        let blen = e - b;
+        let rem = K - out.len();
+        if blen == 1 || (!sort_ties && blen <= rem) {
+            out.extend(b..e);
+        } else {
+            let mut idx: Vec<usize> = (b..e).collect();
+            idx.sort_by(|&x, &y| cmp(x, y).then(x.cmp(&y)));
+            out.extend(idx.into_iter().take(rem));
+        }
+        b = e;
+    }
+    out
+}
+
+struct Eval<'a> {
+    st: &'a mut Store,
+    k: &'a Kw,
+    t: &'a Tables,
+    dag: &'a Dag,
+    /// 격자 칸 (어절, 후보) 의 어간 vid
+    lat_vid: Vec<Vec<Vid>>,
+    msym: Vec<Memo>,
+    mitem: Vec<Memo>,
+    trunc: bool,
+}
+
+impl Eval<'_> {
+    fn args_tail(&mut self, args: Vid, tail: Vid) -> Option<Vid> {
+        let es = self.st.elems(args)?.to_vec();
+        let mut sb = String::new();
+        for (i, &a) in es.iter().enumerate() {
+            if i > 0 {
+                sb.push(' ');
+            }
+            if !arg_text(self.st, self.k, &mut sb, a) {
+                return None;
+            }
+        }
+        sb.push(' ');
+        if !self.st.put_str(&mut sb, tail, true) {
+            return None;
+        }
+        Some(self.st.s(&sb))
+    }
+
+    fn apply(&mut self, ri: usize, kids: Vid) -> Option<Vid> {
+        let ks = self.st.elems(kids).map(|x| x.to_vec()).unwrap_or_default();
+        let n = ks.len();
+        let k = self.k;
+        match self.t.op[ri] {
+            OP_EMPTY => Some(self.st.empty),
+            OP_ID1 => Some(if n == 1 { ks[0] } else { kids }),
+            OP_TAG1 => {
+                if n < 1 { None } else { let t = k.rule_tag[ri].unwrap(); Some(self.st.tup(&[t, ks[0]])) }
+            }
+            OP_TAG2 => {
+                if n < 2 { None } else { let t = k.rule_tag[ri].unwrap(); Some(self.st.tup(&[t, ks[0], ks[1]])) }
+            }
+            OP_CONS => if n < 2 { None } else { self.st.append1(ks[0], ks[1]) },
+            OP_PRE_TAG => {
+                if n < 2 {
+                    None
+                } else {
+                    let t = k.rule_tag[ri].unwrap();
+                    let p = self.st.tup(&[t, ks[1]]);
+                    self.st.append1(ks[0], p)
+                }
+            }
+            OP_NP_HEAD => {
+                if n < 2 {
+                    return None;
+                }
+                let ps = self.st.elems(ks[0])?.to_vec();
+                let mut v = self.st.tup(&[k.leaf, ks[1]]);
+                for &p in ps.iter().rev() {
+                    let pe = self.st.elems(p)?;
+                    if pe.len() < 2 {
+                        return None;
+                    }
+                    let (ptag, p1) = (pe[0], pe[1]);
+                    let op = if ptag == k.gen { k.of } else { k.md };
+                    v = self.st.tup(&[op, p1, v]);
+                }
+                Some(v)
+            }
+            OP_NP_CONJ => {
+                if n < 3 {
+                    None
+                } else {
+                    let op = if k.or_words.contains(&ks[1]) { k.or } else { k.and };
+                    Some(self.st.tup(&[op, ks[0], ks[2]]))
+                }
+            }
+            OP_RELCL => {
+                if n < 2 { None } else if ks[0] == self.st.empty { Some(ks[1]) } else { self.args_tail(ks[0], ks[1]) }
+            }
+            OP_ADV => {
+                if n < 2 {
+                    None
+                } else if ks[0] == self.st.empty {
+                    Some(self.st.tup(&[k.adv, ks[1]]))
+                } else {
+                    let s = self.args_tail(ks[0], ks[1])?;
+                    Some(self.st.tup(&[k.adv, s]))
+                }
+            }
+            OP_CONDV => {
+                if n < 2 {
+                    None
+                } else {
+                    let s = self.args_tail(ks[0], ks[1])?;
+                    let l = self.st.tup(&[k.leaf, s]);
+                    Some(self.st.tup(&[k.cond, l]))
+                }
+            }
+            OP_EXC => {
+                if n < 2 {
+                    None
+                } else {
+                    let s = self.args_tail(ks[0], ks[1])?;
+                    Some(self.st.tup(&[k.exc, s]))
+                }
+            }
+            o => panic!("의미 연산 {o}"),
+        }
+    }
+
+    fn finalize(&mut self, uniq: Vec<CV>, sort_ties: bool) -> Vec<CV> {
+        let costs: Vec<i32> = uniq.iter().map(|u| u.cost).collect();
+        let st = &*self.st;
+        let pick = select(&costs, sort_ties, &mut self.trunc, |x, y| st.cmp_repr(uniq[x].vid, uniq[y].vid));
+        pick.into_iter().map(|i| uniq[i]).collect()
+    }
+
+    fn collect<F: FnMut(&mut Self, usize) -> Option<Vid>>(&mut self, costs: &[i32], mut f: F) -> Vec<CV> {
+        let mut seen = FxHashSet::default();
+        let mut uniq = Vec::new();
+        let mut kth: Option<i32> = None;
+        for (i, &c) in costs.iter().enumerate() {
+            if kth.map_or(false, |k| c > k) {
+                break;
+            }
+            let Some(v) = f(self, i) else { continue };
+            if seen.insert(v) {
+                uniq.push(CV { cost: c, vid: v });
+                if uniq.len() == K && kth.is_none() {
+                    kth = Some(c);
+                }
+            }
+        }
+        uniq
+    }
+
+    fn eval_item(&mut self, iid: usize) -> Memo {
+        if self.mitem[iid].state != 0 {
+            return self.mitem[iid];
+        }
+        self.mitem[iid].state = 1;
+        let r = self.eval_item_inner(iid);
+        self.mitem[iid] = Memo::of(&r);
+        self.mitem[iid]
+    }
+
+    fn eval_item_inner(&mut self, iid: usize) -> Vec<CV> {
+        let edges = &self.dag.item_nodes[iid];
+        let mut out = Vec::new();
+        if edges.len() == 1 {
+            let (prev, ch) = edges[0];
+            let stem = match ch {
+                Child::Term { m, stem: j } => Some(self.lat_vid[m][j]),
+                Child::Sym(_) => None,
+            };
+            match prev {
+                None => {
+                    match ch {
+                        Child::Term { .. } => {
+                            let t = self.st.tup(&[stem.unwrap()]);
+                            out.push(CV { cost: 0, vid: t });
+                        }
+                        Child::Sym(s) => {
+                            for x in self.eval_sym(s).sl() {
+                                let t = self.st.tup(&[x.vid]);
+                                out.push(CV { cost: x.cost, vid: t });
+                            }
+                        }
+                    }
+                    return out;
+                }
+                Some(p) => {
+                    let pvm = self.eval_item(p);
+                    let pv = pvm.sl();
+                    if pv.is_empty() {
+                        return out;
+                    }
+                    match ch {
+                        Child::Term { .. } => {
+                            for x in pv {
+                                if let Some(t) = self.st.append1(x.vid, stem.unwrap()) {
+                                    out.push(CV { cost: x.cost, vid: t });
+                                }
+                            }
+                            return out;
+                        }
+                        Child::Sym(s) => {
+                            let cvm = self.eval_sym(s);
+                            let cv = cvm.sl();
+                            if cv.is_empty() {
+                                return out;
+                            }
+                            if pv.len() == 1 {
+                                for y in cv {
+                                    if let Some(t) = self.st.append1(pv[0].vid, y.vid) {
+                                        out.push(CV { cost: pv[0].cost + y.cost, vid: t });
+                                    }
+                                }
+                                return out;
+                            } else if cv.len() == 1 {
+                                for x in pv {
+                                    if let Some(t) = self.st.append1(x.vid, cv[0].vid) {
+                                        out.push(CV { cost: x.cost + cv[0].cost, vid: t });
+                                    }
+                                }
+                                return out;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut cands: Vec<(i32, usize, Vid, Vid)> = Vec::new();
+        let mut seq = 0;
+        for ei in 0..self.dag.item_nodes[iid].len() {
+            let (prev, ch) = self.dag.item_nodes[iid][ei];
+            let pvals = match prev {
+                None => vec![CV { cost: 0, vid: self.st.empty }],
+                Some(p) => {
+                    let pv = self.eval_item(p);
+                    if pv.n == 0 {
+                        continue;
+                    }
+                    pv.sl().to_vec()
+                }
+            };
+            let cvals = match ch {
+                Child::Term { m, stem: j } => vec![CV { cost: 0, vid: self.lat_vid[m][j] }],
+                Child::Sym(s) => {
+                    let cv = self.eval_sym(s);
+                    if cv.n == 0 {
+                        continue;
+                    }
+                    cv.sl().to_vec()
+                }
+            };
+            for x in &pvals {
+                for y in &cvals {
+                    cands.push((x.cost + y.cost, seq, x.vid, y.vid));
+                    seq += 1;
+                }
+            }
+        }
+        if cands.is_empty() {
+            return out;
+        }
+        cands.sort_unstable_by_key(|c| (c.0, c.1));
+        // 값 pk + (cv,) 는 해시 콘싱이라 (pk, cv) 짝이 같을 때만 같다. 뽑힌 것만 튜플로 만든다.
+        let mut seen = FxHashSet::default();
+        let mut uniq: Vec<(i32, Vid, Vid)> = Vec::new();
+        let mut kth: Option<i32> = None;
+        for &(c, _, p, v) in &cands {
+            if kth.map_or(false, |k| c > k) {
+                break;
+            }
+            if self.st.elems(p).is_none() {
+                continue; // 파이썬 TypeError
+            }
+            if seen.insert((p, v)) {
+                uniq.push((c, p, v));
+                if uniq.len() == K && kth.is_none() {
+                    kth = Some(c);
+                }
+            }
+        }
+        let costs: Vec<i32> = uniq.iter().map(|u| u.0).collect();
+        let st = &*self.st;
+        let pick = select(&costs, false, &mut self.trunc, |x, y| {
+            let (px, vx) = (st.elems(uniq[x].1).unwrap(), uniq[x].2);
+            let (py, vy) = (st.elems(uniq[y].1).unwrap(), uniq[y].2);
+            st.cmp_seq(px.len() + 1, |i| if i < px.len() { px[i] } else { vx },
+                       py.len() + 1, |i| if i < py.len() { py[i] } else { vy })
+        });
+        pick.into_iter().map(|i| CV { cost: uniq[i].0, vid: self.st.append1(uniq[i].1, uniq[i].2).unwrap() }).collect()
+    }
+
+    fn eval_sym(&mut self, sid: usize) -> Memo {
+        if self.msym[sid].state != 0 {
+            return self.msym[sid];
+        }
+        self.msym[sid].state = 1;
+        let r = self.eval_sym_inner(sid);
+        self.msym[sid] = Memo::of(&r);
+        self.msym[sid]
+    }
+
+    fn eval_sym_inner(&mut self, sid: usize) -> Vec<CV> {
+        let edges = self.dag.sym_nodes[sid].clone();
+        if edges.len() == 1 {
+            let (ri, iid) = edges[0];
+            let rc = self.t.cost[ri];
+            match iid {
+                None => {
+                    return match self.apply(ri, self.st.empty) {
+                        Some(v) => vec![CV { cost: rc, vid: v }],
+                        None => vec![],
+                    };
+                }
+                Some(i) => {
+                    let ivm = self.eval_item(i);
+                    let iv = ivm.sl();
+                    if iv.is_empty() {
+                        return vec![];
+                    }
+                    if iv.len() == 1 {
+                        return match self.apply(ri, iv[0].vid) {
+                            Some(v) => vec![CV { cost: iv[0].cost + rc, vid: v }],
+                            None => vec![],
+                        };
+                    }
+                }
+            }
+        }
+        let mut cands: Vec<(i32, usize, usize, Vid)> = Vec::new();
+        for &(ri, iid) in &edges {
+            let rc = self.t.cost[ri];
+            match iid {
+                None => cands.push((rc, ri, 0, self.st.empty)),
+                Some(i) => {
+                    for (idx, x) in self.eval_item(i).sl().iter().enumerate() {
+                        cands.push((x.cost + rc, ri, idx, x.vid));
+                    }
+                }
+            }
+        }
+        if cands.is_empty() {
+            return vec![];
+        }
+        cands.sort_unstable_by_key(|c| (c.0, c.1, c.2));
+        let costs: Vec<i32> = cands.iter().map(|c| c.0).collect();
+        let uniq = self.collect(&costs, |me, i| me.apply(cands[i].1, cands[i].3));
+        self.finalize(uniq, sid == 0)
+    }
+}
+
+/// 파싱 결과: 성공이면 (비용, 값) 목록과 잘림 여부, 실패면 가장 길게 읽힌 접두사 끝.
+pub enum Parse {
+    Ok(Vec<CV>, bool),
+    No(usize),
+}
+
+/// `_parse_words(words, start)` 의 C 확장 경로(`parse_eval`). lattice[m] = (품사, 어간) 목록.
+pub fn parse_eval(st: &mut Store, k: &Kw, lattice: &[Vec<(&'static str, String)>], start: &str) -> Parse {
+    let t = &*TABLES;
+    let tags: Vec<Vec<usize>> = lattice.iter().map(|c| c.iter().map(|(tg, _)| t.sym_id[*tg]).collect()).collect();
+    let sid = t.sym_id[start];
+    let c = recognize(&t.grammar, &tags, sid).expect("인식");
+    if !c.parsed(sid) {
+        return Parse::No(c.best_prefix());
+    }
+    let dag = extract_dag(&c, sid);
+    // C판은 포리스트 간선 순서로 어간을 인턴하지만 vid 번호는 결과에 영향이 없다
+    let lat_vid: Vec<Vec<Vid>> = lattice.iter().map(|c| c.iter().map(|(_, w)| st.s(w)).collect()).collect();
+    let mut ev = Eval {
+        st, k, t, dag: &dag, lat_vid,
+        msym: vec![Memo::default(); dag.sym_nodes.len()],
+        mitem: vec![Memo::default(); dag.item_nodes.len()],
+        trunc: false,
+    };
+    let root = ev.eval_sym(0).sl().to_vec();
+    Parse::Ok(root, ev.trunc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 구조 비교(cmp_repr)가 repr 문자열 비교와 같은지: 접두어·빈 튜플·한 원소 튜플·따옴표 섞인 글.
+    #[test]
+    fn cmp_repr_matches_repr_strings() {
+        let mut st = Store::new();
+        let words = ["", "a", "ab", "b", "'", "\"", "a'b", "가", "가나", "\u{200b}", "\\"];
+        let mut vs: Vec<Vid> = words.iter().map(|w| st.s(w)).collect();
+        let base = vs.clone();
+        for &x in &base {
+            vs.push(st.tup(&[x]));
+            for &y in &base {
+                vs.push(st.tup(&[x, y]));
+                let t1 = st.tup(&[x]);
+                vs.push(st.tup(&[t1, y]));
+                vs.push(st.tup(&[x, y, x]));
+            }
+        }
+        let e = st.empty;
+        vs.push(e);
+        let ee = st.tup(&[e]);
+        vs.push(ee);
+        for &a in &vs {
+            for &b in &vs {
+                let (ra, rb) = (st.repr(a), st.repr(b));
+                assert_eq!(st.cmp_repr(a, b), ra.as_bytes().cmp(rb.as_bytes()), "{ra} / {rb}");
+            }
+        }
+    }
+}
