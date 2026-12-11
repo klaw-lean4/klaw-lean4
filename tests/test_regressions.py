@@ -824,4 +824,15 @@ assert [r["link"] for r in _trows] == ["live", "absent", "live", "unverifiable",
 assert len(_tfs) == 1 and _tfs[0]["kind"] == "treatyCiteMissing" and _tfs[0]["grade"] == "M"
 assert "「갑 협정」 제9조가 조약 원문(조약 1) 본문에 없다 (본문의 조는 제1조~제4조)" in _tfs[0]["msg"], _tfs[0]["msg"]
 assert _tst["cites"] == 6       # 조약 꼴이 아닌 이름('갑법')과 이미 이어진 인용은 보지 않는다
+# 조약 조문의 '1.'·'가.'·'(1)' 은 항·호·목으로, '가.' 만 있는 조는 항 하나로 (#190)
+_al = ktrty.as_law({"id": "9", "name": "무 협약", "arts": {
+    1000: "(정의)\n이 협약의 목적상,\n가. \"갑\"이란 을을 말한다.\n나. \"병\"이란 정을 말한다.",
+    2000: "1. 체약국은 협력한다.\n2. 체약국은 다음을 한다.\n가. 통보\n나. 협의\n(1) 서면\n(2) 구두",
+    3000: "체약당사자는 서로 협력한다.\n3. 셋째"}})
+_a1, _a2, _a3 = _al["articles"]
+assert _a1["text"] == "" and _a1["paras"][0]["no"] == 1 and [i["no"] for i in _a1["paras"][0]["items"]] == ["가", "나"]
+assert [p["no"] for p in _a2["paras"]] == [1, 2] and [x["no"] for x in _a2["paras"][1]["items"][1]["subs"]] == ["1", "2"]
+assert _a3["paras"] == [] and "3. 셋째" in _a3["text"]        # 1 부터 차례가 아닌 번호로는 나누지 않는다
+_nrows, _nst = ktrty.treaty_norms([dict(_t1, arts={1000: "체약당사자는 서로 협력하여야 한다."}, contiguous=True)])
+assert _nst["treaties"] == 1 and _nst["units"] == 1 and _nst["parsed"] == 1 and _nrows[0]["mod"] == "OBL", (_nst, _nrows)
 print("ok16")

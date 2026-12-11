@@ -135,3 +135,76 @@ def treaty_check(treaties, refs, laws):
         st[row["link"]] += 1
         rows.append(row)
     return rows, faults, dict(st)
+
+
+# ---------------------------------------------------------------- 조약 조문의 문장 문법 (#190, 형식화만)
+# 조약 번역문의 번호 체계: '1.' 은 항, '가.' 는 호, '(1)'·'1)' 은 목에 대응시킨다. 줄 첫머리의 번호만 본다.
+_P_RX = re.compile(r"^\s*(\d{1,2})\.\s+(?=\S)", re.M)
+_I_RX = re.compile(r"^\s*([가-하])\.\s+(?=\S)", re.M)
+_S_RX = re.compile(r"^\s*\(?(\d{1,2})\)\s+(?=\S)", re.M)
+
+
+def _split(rx, text):
+    """줄 첫머리 번호로 나눈다. 반환: (앞 글, [(번호, 글)]). 번호가 1(가)부터 차례로 늘 때만 나눈다."""
+    ms = list(rx.finditer(text))
+    want = (lambda k: str(k + 1)) if rx is not _I_RX else (lambda k: "가나다라마바사아자차카타파하"[k] if k < 14 else "")
+    keep = []
+    for m in ms:
+        if m.group(1) == want(len(keep)):
+            keep.append(m)
+    if not keep:
+        return text.strip(), []
+    out = []
+    for i, m in enumerate(keep):
+        end = keep[i + 1].start() if i + 1 < len(keep) else len(text)
+        out.append((m.group(1), text[m.end():end].strip()))
+    return text[:keep[0].start()].strip(), out
+
+
+def as_law(t):
+    """조약 → sem_law 가 받는 법령 꼴. 조 제목 줄(괄호 제목)은 본문에서 뺀다.
+    '1.' 이 없고 '가.' 만 있는 조는 조 본문 아래 항 하나(1)로 둔다(조 머리글 '이 협약의 목적상,' 이 그 항의 앞 글)."""
+    def para(no, txt):
+        head, its = _split(_I_RX, txt)
+        items = []
+        for ino, itxt in its:
+            ihead, subs = _split(_S_RX, itxt)
+            items.append({"no": ino, "text": ihead, "subs": [{"no": sn, "text": sx} for sn, sx in subs]})
+        return {"no": int(no), "text": head, "items": items, "deleted": False}
+
+    arts = []
+    for code, body in sorted(t["arts"].items()):
+        body = re.sub(r"^\s*\([^()\n]{0,60}\)\s*\n", "", body)
+        lead, ps = _split(_P_RX, body)
+        if ps:
+            arts.append({"code": code, "text": lead, "deleted": False, "paras": [para(n, x) for n, x in ps]})
+        elif _split(_I_RX, lead)[1]:
+            arts.append({"code": code, "text": "", "deleted": False, "paras": [para(1, lead)]})
+        else:
+            arts.append({"code": code, "text": lead, "deleted": False, "paras": []})
+    return {"id": "T" + t["id"], "name": t["name"], "kind": "조약", "articles": arts}
+
+
+def treaty_norms(treaties):
+    """조 구조가 읽히는 조약의 조문을 법령과 같은 문장 문법(ksemcheck.sem_law)에 넣는다. 형식화만 하고 검사는 하지 않는다:
+    조약의 위계(Level)가 정해지지 않았기 때문이다(#190). 반환: (단위별 레코드, 집계)."""
+    import ksemcheck as S
+    rows, st, mods, fails = [], Counter(), Counter(), Counter()
+    for t in treaties:
+        if not t["contiguous"]:
+            continue
+        st["treaties"] += 1
+        for r in S.sem_law(as_law(t)):
+            ok = bool(r.get("ok"))
+            st["ok" if ok else "fail"] += 1
+            mod = (r.get("ir") or [{}])[0].get("mod", "?") if ok else None
+            if ok:
+                mods[mod] += 1
+            else:
+                fails[r.get("reason", "?")] += 1
+            rows.append({"treaty": t["id"], "treaty_no": t["no"], "art": r["art"], "para": r["para"], "item": r["item"],
+                         "mok": r["mok"], "unit": r["unit"], "ok": ok, "mod": mod, "reason": None if ok else r.get("reason"),
+                         "text": r.get("text", ""), "ir": r.get("ir") if ok else None})
+    n = st["ok"] + st["fail"]
+    return rows, {"treaties": st["treaties"], "units": n, "parsed": st["ok"], "coverage": round(st["ok"] / n, 4) if n else 0,
+                  "by_mod": dict(mods.most_common()), "fail_reason": dict(fails.most_common())}

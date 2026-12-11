@@ -277,7 +277,8 @@ def cmd_full(a):
     run.step("all-source-xml-audit", audit_command)
     law_out = os.path.join(a.out, "law")
     run.step("law+admrul", klawc_cmd(law_dirs, law_out, a, extra=extra + (["--detc", detc] if detc else [])
-                                                  + (["--cases", ",".join(cases)] if cases else []) + textra))
+                                                  + (["--cases", ",".join(cases)] if cases else []) + textra
+                                                  + (["--trty-norms"] if trty else [])))  # 조약 형식화는 법률 빌드에서 한 번만
     if ordin and not a.law_only:
         run.step("ordin", klawc_cmd([ordin], os.path.join(a.out, "ordin"), a, context=law_dirs[:1], extra=extra + textra))
     if a.lake and not a.no_lean:
