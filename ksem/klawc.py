@@ -457,6 +457,7 @@ ADDENDA_BEFORE = re.compile(r"부칙\s*(?:\([^)]{0,40}\)\s*)?$")
 LIST_GAP = re.compile(r"^\s*(?:(?:및|또는|·|ㆍ|,|부터|까지|에서|내지|와|과|이나|나|그리고)\s*){0,3}$")
 REL_PI = re.compile(r"(?P<same>(?:같은|이|동)\s?(?:조|항)\s*)?(?:제(?P<p>\d+)항(?:\s*제(?P<i>\d+)호(?:의(?P<ib>\d+))?(?:\s*(?P<m1>[가나다라마바사아자차카타파하])목)?)?|(?<![\d항])제(?P<i2>\d+)호(?:의(?P<ib2>\d+))?(?:\s*(?P<m2>[가나다라마바사아자차카타파하])목)?)(?!\s*(?:의\s*\d+\s*)?(?:서식|증|표))")
 # '별지 제3호서식', '법률 제12345호', '고시 제2020-1호' 같은 문서 번호는 조문 인용이 아니다
+_FRAG_TOK_RX = re.compile(r"본문|단서|전단|후단|각\s?호\s?외의\s?부분|\s*\([^)]{0,80}\)")
 NOT_REL_BEFORE = re.compile(r"(?:같은\s?표|비고|전조|전항|전호|별표\s*\d+(?:의\d+)?|부칙|별지|별표|서식|법률|령|규칙|고시|훈령|예규|조례|공고|지침|규정|결정|사건|등록|허가|면허|번호)\s*$")
 
 _RESOLVE_CTX = None
@@ -682,7 +683,9 @@ def _resolve_one_law(l):
             for an in anchors:
                 if an[1] <= m_start and (prev is None or an[1] > prev[1]):
                     prev = an
-            chained = prev is not None and LIST_GAP.match(masked[prev[1]: m_start])
+            # '제81조제1항 본문ㆍ제3항': 앞 인용 뒤의 조각 표지(본문·단서·전단·후단·각 호 외의 부분)와 괄호는 나열을 끊지 않는다.
+            # 조 인용 고리는 REL_TOK 로 지운 뒤 LIST_GAP 을 보지만, 여기서는 사이의 다른 항 인용까지 지우지 않도록 표지만 지운다 (#207)
+            chained = prev is not None and LIST_GAP.match(_FRAG_TOK_RX.sub("", masked[prev[1]: m_start]))
             tgt, art = own, code
             own_para0 = False
             same = (m.group("same") or "").replace(" ", "")
