@@ -10,7 +10,9 @@ UNITS="$HOME/.config/systemd/user"
 CFG="$HOME/.config/klaw"
 
 if [ "${1:-}" = "--uninstall" ]; then
-  systemctl --user disable --now klaw-health.timer 2>/dev/null || true
+  systemctl --user disable --now klaw-health.timer klaw-janitor.timer klaw-status-check.timer klaw-status-daily.timer 2>/dev/null || true
+  rm -f "$UNITS"/klaw-janitor.{service,timer} "$UNITS"/klaw-status-check.{service,timer} "$UNITS"/klaw-status-daily.{service,timer} \
+        "$BIN/klaw-janitor" "$BIN/klaw-status"
   systemctl --user disable klaw-rc.service 2>/dev/null || true
   rm -f "$UNITS/klaw-health.timer" "$UNITS/klaw-health.service" "$UNITS/klaw-rc.service" \
         "$BIN/klaw-health" "$BIN/klaw-rc-start" "$BIN/klaw-queue"
@@ -25,10 +27,12 @@ fi
 
 mkdir -p "$BIN" "$UNITS" "$CFG"
 install -m 755 "$HERE/bin/klaw-rc-start" "$HERE/bin/klaw-health" "$HERE/bin/klaw-queue" \
-               "$HERE/bin/psi_guard.py" "$HERE/bin/klaw-psi-notify" "$HERE/bin/klaw-boot-report" "$BIN/"
+               "$HERE/bin/psi_guard.py" "$HERE/bin/klaw-psi-notify" "$HERE/bin/klaw-boot-report" \
+               "$HERE/bin/klaw-janitor" "$HERE/bin/klaw-status" "$BIN/"
 install -m 644 "$HERE/systemd/klaw-rc.service" "$HERE/systemd/klaw-health.service" \
                "$HERE/systemd/klaw-health.timer" "$HERE/systemd/klaw-psi-guard.service" \
-               "$HERE/systemd/klaw-boot-report.service" "$UNITS/"
+               "$HERE/systemd/klaw-boot-report.service" "$HERE"/systemd/klaw-janitor.{service,timer} \
+               "$HERE"/systemd/klaw-status-check.{service,timer} "$HERE"/systemd/klaw-status-daily.{service,timer} "$UNITS/"
 if [ ! -e "$CFG/rc.env" ]; then
   printf 'RC_DIR=%s\nRC_TMUX=klaw-rc\nRC_ARGS=\n' "${RC_DIR:-$PWD}" > "$CFG/rc.env"
   echo "만듦: $CFG/rc.env (RC_DIR 을 확인하세요)"
@@ -41,7 +45,12 @@ if [ ! -e "$CFG/psi-guard.env" ]; then
   printf '# PSI_ARGS=--freeze app.slice/<빌드 서비스>.service --stop <검색엔진>.service\nPSI_ARGS=\n# MENTION=<GitHub 로그인>,<GitHub 로그인>\n' > "$CFG/psi-guard.env"
   echo "만듦: $CFG/psi-guard.env (멈출 빌드·멘션할 사람)"
 fi
+if [ ! -e "$CFG/janitor.env" ]; then
+  printf '# ROOTS=<빌드 출력 폴더>,<폴더>\nROOTS=\nKEEP_DAYS=7\nKEEP=\n# 1 이면 지움(기본은 보고만)\nDELETE=0\n' > "$CFG/janitor.env"
+  echo "만듦: $CFG/janitor.env (ROOTS 를 채우면 정리 후보를 알림)"
+fi
 systemctl --user daemon-reload
+systemctl --user enable --now klaw-janitor.timer klaw-status-check.timer klaw-status-daily.timer
 systemctl --user enable klaw-rc.service
 systemctl --user enable klaw-boot-report.service
 systemctl --user enable --now klaw-psi-guard.service

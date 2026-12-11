@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+# 서버 상태: 디스크·메모리·swap 경고(--check, 10분마다)와 하루 한 줄 요약(--daily).
+# 경고는 수준이 바뀔 때만 Discord 에 알린다(ok → 경고 → 위험 → ok). 아무것도 멈추거나 지우지 않는다.
+#
+# 설정: ~/.config/klaw/status.env (없어도 됨)
+#   DISKS=/,/data             볼 마운트(쉼표)
+#   DISK_WARN=85, DISK_CRIT=95     사용률 %
+#   MEM_WARN=15, MEM_CRIT=7        남은 메모리(MemAvailable) %
+#   SWAP_WARN=80, SWAP_CRIT=95     swap 사용률 %
+#   DCARD_DIR=, CHANNEL=builds     (health.env 값을 함께 읽음)
+# 상태: ~/.local/state/klaw/status.json
+# 쓰기: klaw-status --check | --daily | --print
+import json, os, shutil, subprocess, sys
+from pathlib import Path
+
+HOME = Path.home()
+STATE = HOME / ".local/state/klaw/status.json"
+
+
+def conf(p):
+    out = {}
+    try:
+        for line in p.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                out[k.strip()] = v.strip().strip("'\"")
+    except OSError:
+        pass
+    return out
+
+
+def meminfo():
+    m = {}
+    for line in open("/proc/meminfo"):
+        k, v = line.split(":", 1)
+        m[k] = int(v.split()[0]) * 1024
+    return m
+
+
+def queue_status():
+    try:
+        r = subprocess.run(["klaw-queue", "--status"], capture_output=True, text=True, timeout=10)
+        head = r.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        head = "?"
+    waiting = 0
+    for pid in os.listdir("/proc"):
+        if pid.isdigit():
+            try:
+                cmd = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+            except OSError:
+                continue
+            if len(cmd) > 1 and cmd[0].endswith(b"flock") and cmd[1] == b"9":
+                waiting += 1
+    return head, waiting
+
+
+def failed_units():
+    r = subprocess.run(["systemctl", "--user", "list-units", "--failed", "--plain", "--no-legend", "klaw-*"],
+                       capture_output=True, text=True)
+    return [l.split()[0] for l in r.stdout.splitlines() if l.strip()]
+
+
+def level(v, warn, crit, low=False):
+    if low:
+        return "crit" if v <= crit else "warn" if v <= warn else "ok"
+    return "crit" if v >= crit else "warn" if v >= warn else "ok"
+
+
+def measure(cfg):
+    out = {}
+    for d in [x for x in cfg.get("DISKS", "/,/data").split(",") if x]:
+        try:
+            u = shutil.disk_usage(d)
+            out[f"disk {d}"] = (round(100 * u.used / u.total), level(100 * u.used / u.total,
+                                float(cfg.get("DISK_WARN", 85)), float(cfg.get("DISK_CRIT", 95))))
+        except OSError:
+            pass
+    m = meminfo()
+    avail = 100 * m["MemAvailable"] / m["MemTotal"]
+    out["mem avail"] = (round(avail), level(avail, float(cfg.get("MEM_WARN", 15)), float(cfg.get("MEM_CRIT", 7)), low=True))
+    if m.get("SwapTotal"):
+        sw = 100 * (m["SwapTotal"] - m["SwapFree"]) / m["SwapTotal"]
+        out["swap"] = (round(sw), level(sw, float(cfg.get("SWAP_WARN", 80)), float(cfg.get("SWAP_CRIT", 95))))
+    return out, m
+
+
+def notify(cfg, title, color, lines):
+    d = cfg.get("DCARD_DIR")
+    if not d:
+        return False
+    sys.path.insert(0, d)
+    try:
+        import dcard
+        dcard.send(cfg.get("CHANNEL", "builds"), [dcard.embed(title, getattr(dcard, color), desc="\n".join(lines)[:3500])])
+        return True
+    except Exception as e:
+        print(f"klaw-status: Discord 보고 실패: {e}", file=sys.stderr)
+        return False
+
+
+def label(k, v):
+    names = {"mem avail": "남은 메모리", "swap": "swap 사용"}
+    name = names.get(k, k.replace("disk ", "디스크 "))
+    return f"{name} {v}%"
+
+
+def main():
+    cfg = {**conf(HOME / ".config/klaw/health.env"), **conf(HOME / ".config/klaw/status.env")}
+    vals, m = measure(cfg)
+    try:
+        st = json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        st = {}
+    mode = sys.argv[1] if len(sys.argv) > 1 else "--print"
+    if mode == "--check":
+        changed = [(k, v, lv, st.get(k, "ok")) for k, (v, lv) in vals.items() if lv != st.get(k, "ok")]
+        if changed:
+            worst = max((lv for _, _, lv, _ in changed), key=["ok", "warn", "crit"].index)
+            title = {"ok": "🟢 서버 자원 정상으로 돌아옴", "warn": "🟡 서버 자원 경고", "crit": "🔴 서버 자원 위험"}[worst]
+            lines = [f"{label(k, v)}: {prev} → {lv}" for k, v, lv, prev in changed]
+            color = {"ok": "GREEN", "warn": "YELLOW", "crit": "RED"}[worst]
+            if notify(cfg, title, color, lines) or not cfg.get("DCARD_DIR"):
+                for k, v, lv, _ in changed:
+                    st[k] = lv
+        for k in list(st):
+            if k.startswith(("disk ", "mem ", "swap")) and k not in vals:
+                del st[k]
+    head, waiting = queue_status()
+    fails = failed_units()
+    line = " · ".join(label(k, v) for k, (v, _) in vals.items())
+    line += f" · 빌드 줄: {head}" + (f", 기다림 {waiting}" if waiting else "")
+    line += f" · 실패한 klaw 유닛: {', '.join(fails) if fails else '없음'}"
+    if mode == "--daily":
+        bad = any(lv != "ok" for _, lv in vals.values()) or fails
+        notify(cfg, "📋 서버 하루 요약", "YELLOW" if bad else "GREEN", [line])
+    print(line)
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    STATE.write_text(json.dumps(st, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
