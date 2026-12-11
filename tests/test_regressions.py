@@ -680,6 +680,9 @@ def _f136(date, dst_eff="", src_eff="", dst_art_eff="", src_art_eff=""):
 _A136 = [("danglingArticle", "A", ()), ("deletedArticle", "A", ())]
 assert _f136("20261209", dst_eff="20270309") == [("danglingArticle", "M", ("dst_effective",)), ("deletedArticle", "M", ("dst_effective",))]
 assert _f136("", dst_eff="20270309") == _A136                       # 기준일 없음: 그대로
+assert _f136("2026-12-09", dst_eff="20260101") == _A136             # 구분자 있는 기준일도 날짜 순서로 비교 (PR #149 리뷰)
+assert _f136("2026-12-09", dst_eff="20270309")[0][1] == "M"
+assert klawc.make_parser().parse_args(["all", "--raw", "x", "--out", "y", "--date", "2026-12-09"]).date == "20261209"
 assert _f136("20261209", dst_eff="2026.12.09") == _A136              # 기준일과 같은 날 시행: 그대로
 assert _f136("20261209", dst_eff="99991231") == _A136                # 자리 표시자
 assert _f136("20261209", src_eff="20270101") == [("danglingArticle", "M", ("src_effective",)), ("deletedArticle", "M", ("src_effective",))]

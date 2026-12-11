@@ -848,6 +848,7 @@ def check(laws, refs, deleg, junyong, annex=(), date=""):
     # 시행 전 개정 판본이 들어온다). 출처·대상 판본의 시행일, 출처·대상 조의 조문시행일자 가운데 하나라도 기준일보다
     # 뒤이면 A 를 M 으로 내리고 그 사실을 붙인다. 커널 정리(_fault_)는 A 만 내므로 이 결함은 커널 진술에서 빠진다. (#136)
     # 99991231 같은 9999 년 값은 실제 시행일이 아니라 자리 표시자라 '모름'으로 보고 쓰지 않는다.
+    date = _NON_DIGIT_RX.sub("", date or "")  # "2026-12-09"·"2026.12.09"도 YYYYMMDD로 맞춰 문자열 비교가 날짜 순서가 되게
     if date:
         def _after(v):
             d = _NON_DIGIT_RX.sub("", v or "")
@@ -1357,6 +1358,13 @@ def dump_jsonl(path, rows, strip=()):
 # 단계는 STAGES 순서대로 돌고, True 를 돌려주는 단계에서 멈춘다(증분 빌드의 "변경 없음").
 # 전체·부분·증분 빌드는 같은 단계를 다른 입력(파일 목록, 인자)으로 부르는 것이다.
 
+def _ymd(v):
+    """--date 값을 YYYYMMDD로 맞춘다. 구분자(-, .)는 지우고, 여덟 자리가 아니면 거부한다."""
+    d = _NON_DIGIT_RX.sub("", v)
+    if v and len(d) != 8:
+        raise argparse.ArgumentTypeError(f"날짜는 YYYYMMDD 여덟 자리여야 합니다: {v!r}")
+    return d
+
 def make_parser():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["all"])
@@ -1369,7 +1377,7 @@ def make_parser():
     ap.add_argument("--incremental", action="store_true", help="이전 실행의 state.json 과 견줘 바뀐 법령과 그것을 인용하는 법령을 알리고, 바뀐 것이 없으면 건너뛴다")
     ap.add_argument("--part", default="", help="N/K: 법령 가족 해시로 K 조각 중 N 번째만 검사 (자치법규처럼 큰 코퍼스용)")
     ap.add_argument("--detc", default="", help="헌재결정례 XML 디렉터리들 (쉼표)")
-    ap.add_argument("--date", default="", help="스냅샷 날짜 YYYYMMDD (헌법불합치 시한 비교용, 기본: 오늘)")
+    ap.add_argument("--date", default="", type=_ymd, help="스냅샷 날짜 YYYYMMDD (헌법불합치 시한 비교용, 기본: 오늘)")
     return ap
 
 def _xml_files(dirs):
