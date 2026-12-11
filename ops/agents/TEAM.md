@@ -60,3 +60,11 @@ export KLAW_AGENT=claude:server-ops
 klaw-todo claim 4 && klaw-todo focus "재부팅 복구 설정 점검"
 klaw-todo done 4 && klaw-todo idle
 ```
+
+## 설계 원칙: 재귀는 정리로, 계산은 인증서로
+
+- 위임·준용 사슬, 조·항·호 중첩처럼 재귀 구조에 대한 성질은 일반 정리로 한 번만 증명합니다.
+- 법령마다는 Python·Rust가 만든 작은 인증서만 Lean 커널이 확인합니다.
+- 다 펼친 사슬이나 큰 항을 커널 `decide`로 계산하지 않습니다.
+- 사슬은 Lean 밖에서 한 번 풀어 메모하고, 바뀐 부분만 다시 확인합니다.
+- 예: `Fit.lean`의 `fit_resolves`, `Farkas`의 `check_sound`.
