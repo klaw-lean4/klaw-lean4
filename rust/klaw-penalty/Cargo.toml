@@ -1,0 +1,25 @@
+[package]
+name = "klaw-penalty"
+version = "0.1.0"
+edition = "2021"
+description = "벌칙 인용 조·항의 의무·금지 양상 점검 (ksem/klawc.py penalty_targets + emit_penalty_targets 포팅)"
+license = "Apache-2.0"
+
+[lib]
+name = "klaw_penalty"
+path = "src/lib.rs"
+
+[[bin]]
+name = "klaw-penalty"
+path = "src/main.rs"
+
+[dependencies]
+klaw-xml = { path = "../klaw-xml" }
+klaw-rec = { path = "../klaw-rec" }
+indexmap = { version = "2", features = ["serde"] }
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[profile.release]
+opt-level = 3
