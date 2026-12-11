@@ -4,8 +4,8 @@ order: 8
 lang: en
 title: How Sentences Are Read
 summary: How ksem/ksem.py, _ksem_fast.c, and knp.py turn Korean statutory sentences into Norm IR—via cleaning, lexing, predicate rules, word-lattice tagging, Earley+SPPF parsing, S-attributed evaluation, noun-phrase CYK, anaphora, and formalization failures.
-updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+updated: 2026-12-12
+basis_commit: 127fc289ec1b
 sources:
   - ksem/ksem.py
   - ksem/_ksem_fast.c
@@ -41,7 +41,7 @@ To check normative conflicts or numeric caps, klaw must read sentence structure.
 
 Sentence endings determine the norm modality via a finite regex table `PRED_RULES`: `OBL` ("하여야 한다"), `PROH` ("하여서는 아니 된다", "하지 못한다"), `PERM` ("할 수 있다"), `NOPOWER` ("할 수 없다"), `DEF` ("이란 …을 말한다"), `DELEG` ("대통령령으로 정한다"), `EXEMPT` ("그러하지 아니하다"), `APPLY` ("준용한다"), `SANCTION`, `PENALTY`, `DECL`, etc.
 
-Remaining words are tagged by Korean particle suffixes (`TOP` 은·는, `NOM` 이·가, `OBJ` 을·를, `DAT` 에·에게, `INS` 으로·로, `GEN` 의, `CONDW` 경우·때, `CONDV`, `EXCW`, `CONVW`, `ADNW`, `ADVW`, `DET`, `CONJW`). Because particles like `이` or `과` can be ambiguous, each word receives a **set of candidate tags**—a **word lattice**.
+Remaining words are tagged by Korean particle suffixes (`TOP` 은·는, `NOM` 이·가, `OBJ` 을·를, `DAT` 에·에게, `INS` 으로·로, `GEN` 의, `CONDW` 경우·때, `CONDV`, `EXCW`, `CONVW`, `ADNW`, `ADVW`, `DET`, `CONJW`). Because particles like `이` or `과` can be ambiguous, each word receives a **set of candidate tags**—a **word lattice**. The ending 은 is also two things: a topic particle after a noun (법**은**) and an adnominal ending after a verb stem with a final consonant (자필로 적**은** 신고서, "the form written by hand"). The tagger recognizes the adnominal use from a table of stem-final syllables (`VERB_END`) and, for stems that also end common nouns, a whole-word table (`ADN_EUN_EXACT`: 적은, 입은, 남은 …); 목적은 and 수입은 stay topics. …하려는 is adnominal too. Before these tables, 적은 was read as the subject 적, lifting nouns inside the relative clause into the main verb's arguments (#191).
 
 ## 3. CFG, Earley, SPPF, and S-Attributed Evaluation
 
