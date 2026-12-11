@@ -4,8 +4,8 @@ order: 7
 lang: en
 title: Structural Checks
 summary: Missing or deleted citations, duplicate articles, unreceived delegations, junyong cycles, addenda signals, Constitutional Court cross-checks, and how Ref.ok / Ref.ok_sound verify linker output in Lean.
-updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+updated: 2026-12-11
+basis_commit: 4501abe3d28b
 sources:
   - ksem/klawc.py
   - lean/KLawC/Core/Refs.lean
@@ -59,7 +59,7 @@ Unquoted administrative-rule names are resolved only in a narrow form: a corpus 
 
 ## 3. Why Grade A Still Has Premises
 
-A Grade A finding proves that **given the parsed article table and resolved address**, the target is absent. It still assumes: (1) the linker resolved "the same Act" or aliases accurately, and (2) the `law.go.kr` XML is accurate. That is why klaw maintains a second, independent linker in `compiler/resolve.py`, cross-checks both via `ksem/merge_report.py`, and audits random agreed samples against raw texts (`AGENTS.md` §8).
+A Grade A finding proves that **given the parsed article table and resolved address**, the target is absent. It still assumes: (1) the linker resolved "the same Act" or aliases accurately, (2) the `law.go.kr` XML is accurate, and (3) the target version is in force on the reference date. A snapshot holds one version per law, so a promulgated but not-yet-effective amendment replaces the version in force. With `--date`, `check` therefore downgrades a fault from A to M when the target version's effective date (`시행일자`) is after the reference date, records `dst_effective`, and emits no kernel `_fault_` theorem for it (#136). That is why klaw maintains a second, independent linker in `compiler/resolve.py`, cross-checks both via `ksem/merge_report.py`, and audits random agreed samples against raw texts (`AGENTS.md` §8).
 
 ## 4. Signals (`delegationUnreceived`, `junyongCycle`, `detc_check`)
 

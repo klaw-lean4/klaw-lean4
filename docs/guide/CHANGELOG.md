@@ -3,6 +3,11 @@
 새 기록은 맨 위에 씁니다. 형식: `- [장 id] 무엇을 왜 고쳤는지 (#이슈)`.
 Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
+## 2026-12-11
+
+- [구조 검사 / structure checks] 대상 판본이 기준일 뒤에 시행되면 A 결함을 M으로 내리는 규칙을 A 등급의 셋째 전제로 적었습니다. (#136)
+- [structure checks] Documented the third Grade A premise: faults against a target version effective after the reference date are downgraded to M. (#136)
+
 ## 2026-12-10
 
 - [구조·수치 검사 / structure and numeric checks] 리뷰 의견을 반영해 행정규칙 이름의 가운데점 처리와 영문 조문 인용 용어를 명확히 했습니다. (#112)

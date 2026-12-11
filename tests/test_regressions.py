@@ -664,3 +664,14 @@ _g65e = L("65", "병법 시행령", [A(9000, "제9조"), A(1000, "제1조 이 �
 _g65er = [r for r in klawc.resolve([_g65e])[0] if r["src"] == "65" and r["dst_art"] == 9000]
 assert len(_g65er) == 1 and _g65er[0]["dst_name"] == "병법시행령" and "alts" not in _g65er[0], _g65er
 print("ok7")
+# #136: 대상 판본이 기준일 뒤에 시행되면 그 판본의 삭제·없는 조 인용은 기준일 결함으로 말할 수 없다 → A 대신 M, 사실을 붙인다.
+# 기준일이 없거나 판본 시행일이 기준일 이전이면 그대로 A.
+def _f136(eff, date):
+    dst = dict(L("71", "정법", [A(2000, "제2조"), {**A(3000, "제3조 삭제"), "deleted": True}]), effective=eff)
+    laws = [dst, L("72", "정법 시행령", [A(1000, "제1조 「정법」 제3조 및 「정법」 제9조에 따른다.")])]
+    refs, dl, j = klawc.resolve(laws)[:3]
+    return sorted((f["kind"], f["grade"], f.get("dst_effective")) for f in klawc.check(laws, refs, dl, j, (), date)[0] if f["law"] == "72")
+assert _f136("20270309", "20261209") == [("danglingArticle", "M", "20270309"), ("deletedArticle", "M", "20270309")], _f136("20270309", "20261209")
+assert _f136("20270309", "") == [("danglingArticle", "A", None), ("deletedArticle", "A", None)]
+assert _f136("2026.12.09", "20261209") == [("danglingArticle", "A", None), ("deletedArticle", "A", None)]
+print("ok8")
