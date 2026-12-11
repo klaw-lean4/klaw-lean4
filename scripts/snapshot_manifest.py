@@ -52,8 +52,8 @@ def scan(snap: Path, jobs: int = 4) -> dict[str, list[tuple[str, int, str]]]:
         body = tdir / "body"
         files = sorted(body.glob("*.xml")) if body.is_dir() else []
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, jobs)) as ex:
-            hashes = list(ex.map(sha256_file, files))
-        out[tdir.name] = [(f.stem, f.stat().st_size, h) for f, h in zip(files, hashes)]
+            results = list(ex.map(sha256_and_size, files))
+        out[tdir.name] = [(f.stem, size, h) for f, (h, size) in zip(files, results)]
     return out
 
 
