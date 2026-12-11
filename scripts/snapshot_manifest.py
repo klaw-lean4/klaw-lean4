@@ -28,12 +28,14 @@ from pathlib import Path
 SCHEMA = 1
 
 
-def sha256_file(path: Path) -> str:
+def sha256_and_size(path: Path) -> tuple[str, int]:
     h = hashlib.sha256()
+    size = 0
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
-    return h.hexdigest()
+            size += len(chunk)
+    return h.hexdigest(), size
 
 
 def count_lines(path: Path) -> int:
