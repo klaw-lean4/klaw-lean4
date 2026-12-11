@@ -73,16 +73,43 @@ def _clean(text):
     return _TAG_RX.sub(" ", text or "").replace("&lt;", "<").replace("&gt;", ">")
 
 
+# 조 사이에 와도 법령명이 바뀌지 않는 말: 항·호·목 번호, 단서·본문·전단·후단, 접속어, 서식 표시
+_KEEP_RX = re.compile(r"제\s*\d+\s*(?:항|호|목)(?:\s*의\s*\d+)?|[가-하]목|\[[^\]]*\]|및|또는|단서|본문|전단|후단|각\s*호|각\s*목|각|등|[^가-힣]")
+
+
+def _depth_mask(seg):
+    """괄호 안의 글자를 표시한다: 괄호 안의 '제N조'(예: '(… 부칙 제2조로 폐지)', '(현행 … 참조)')는 인용이 아니다."""
+    out, d = [], 0
+    for ch in seg:
+        if ch == "(":
+            d += 1
+        out.append(d > 0)
+        if ch == ")" and d:
+            d -= 1
+    return out
+
+
 def extract_bare(text):
-    """「」 없는 인용 목록 (판례 참조조문). 반환: [(법령명, 옛 판인가, 조 코드, 원문 조각)].
+    """「」 없는 인용 목록 (판례 참조조문). 반환: [(법령명, 옛 판인가, 조 코드, 원문 조각, 앞 이름을 이어 읽었나)].
     '/'·'[n]' 로 나뉜 묶음 안에서는 앞 법령명을 이어 쓴다 ("형법 제31조 제1항, 제314조 제1항").
-    '같은 법 시행령' 은 앞 법령명에 ' 시행령' 을 붙인다."""
+    '같은 법 시행령' 은 앞 법령명에 ' 시행령' 을 붙인다. 괄호 안의 조는 인용으로 보지 않는다.
+    조 사이에 읽지 못한 낱말(새 법령명일 수 있음)이 있으면 앞 이름을 잇지 않는다. '부칙 제N조' 는 본칙 조가 아니라 뺀다."""
     out = []
     for seg in re.split(r"\s*/\s*|\[\d+\]", _clean(text)):
         law, old, pos = None, False, 0
+        inpar = _depth_mask(seg)
         for m in _ART_RX.finditer(seg):
-            head = re.split(r"[,;]", seg[pos:m.start()])[-1]  # 앞 인용과의 쉼표 뒤만: 이름은 쉼표를 넘지 않는다
+            if inpar[m.start()]:
+                continue
+            raw = seg[pos:m.start()]
+            # 괄호 밖 마지막 쉼표 뒤만: 이름은 쉼표를 넘지 않는다
+            cut = max((i for i, ch in enumerate(raw) if ch in ",;" and not inpar[pos + i]), default=-1)
+            head = raw[cut + 1:]
+            pos = m.end()
+            if re.search(r"부칙\s*$", head):
+                continue
             b = _BARE_TAIL_RX.search(head)
+            carried = False
             if b:
                 name = _LEAD_RX.sub("", b.group("law")).strip()
                 rel = re.match(r"(?:같은|동)\s*법\s*(.*)$", b.group("law"))
@@ -91,9 +118,15 @@ def extract_bare(text):
                 if name and not re.fullmatch(r"(?:같은|동)\s*법.*", name):
                     law = name
                     old = bool(b.group("old")) or bool(b.group("paren") and _OLD_PAREN_RX.search(b.group("paren")))
+                else:
+                    law = None
+            else:
+                rest = _KEEP_RX.sub("", re.sub(r"\([^()]*\)", "", head))
+                if rest:
+                    law = None  # 읽지 못한 이름: 앞 이름으로 잇지 않는다
+                carried = True
             if law:
-                out.append((law, old, klawc.artnum(m.group("a"), m.group("ab") or ""), seg[max(0, m.start() - 40):m.end()]))
-            pos = m.end()
+                out.append((law, old, klawc.artnum(m.group("a"), m.group("ab") or ""), seg[max(0, m.start() - 40):m.end()], carried))
     return out
 
 
@@ -153,7 +186,7 @@ def case_check(dirs, laws):
             case_no = (fields.get("사건번호") or fields.get("안건번호") or "").strip()
             date = doc_date(fields.get(date_tag, ""))
             text = "\n".join(fields.get(t, "") for t in cite_tags)
-            cites = [c + (False,) for c in extract_bare(text)] if bare else extract_quoted(text)
+            cites = extract_bare(text) if bare else extract_quoted(text)
             if cites:
                 s["docs_with_cites"] += 1
             seen = set()
@@ -165,7 +198,7 @@ def case_check(dirs, laws):
                 s["cites"] += 1
                 k = name_key(ALIAS.get(law_name.strip(), law_name))
                 row = {"kind": kind, "doc": doc_id, "case": case_no, "date": date, "law_name": law_name,
-                       "art": code, "old": old, "quote": quote.strip(), **({"via_same_law": True} if rel else {})}
+                       "art": code, "old": old, "quote": quote.strip(), **({"carried": True} if rel else {})}
                 l = byname.get(k) if k not in dup else None
                 if l is None:
                     row["link"] = "ambiguous" if k in dup else "unlinked"
@@ -180,7 +213,7 @@ def case_check(dirs, laws):
                 s["linked_" + row["link"]] += 1
                 eff = klawc.ymd(l.get("effective", ""))
                 if row["link"] != "live":
-                    if rel:
+                    if rel and not bare:
                         s["missing_via_same_law"] += 1     # '같은 법' 이 가리키는 법령은 본문만으로 확정할 수 없다
                     elif old:
                         s["missing_old_version"] += 1      # '구 …법' 이나 '개정되기 전의 것': 옛 판을 인용했다
@@ -193,8 +226,9 @@ def case_check(dirs, laws):
                             "source": kind, "doc": doc_id, "case": case_no, "doc_date": date, "law_effective": eff,
                             "quote": row["quote"],
                             "msg": (f"{ {'prec': '판례', 'expc': '법령해석례', 'decc': '행정심판례'}[kind]} {case_no or doc_id}"
-                                    f"({date})가 인용한 {klawc.artlabel(code)}가, 그 날짜에 이미 시행 중이던 현행 원문"
-                                    f"(시행 {eff})에 {what}"),
+                                    f"({date})가 인용한 「{l['name']}」 {klawc.artlabel(code)}가, 그 날짜에 이미 시행 중이던 현행 원문"
+                                    f"(시행 {eff})에 {what}" + (" (법령명은 앞 인용에서 이어 읽음)" if rel else "")),
+                            "carried": rel,
                         })
                         s["signal"] += 1
                 rows.append(row)
