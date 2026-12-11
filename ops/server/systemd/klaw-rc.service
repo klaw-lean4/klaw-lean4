@@ -1,0 +1,15 @@
+[Unit]
+Description=klaw: Remote Control 호스트를 tmux 안에 띄움 (이미 떠 있으면 그대로 둠)
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# 이미 떠 있으면 0, 새로 띄우면 10. 둘 다 성공으로 친다.
+SuccessExitStatus=10
+ExecStart=%h/.local/bin/klaw-rc-start
+# 유닛을 멈춰도 tmux 와 Remote Control 은 끄지 않는다(그 안에서 스레드들이 일하고 있다).
+KillMode=none
+
+[Install]
+WantedBy=default.target
