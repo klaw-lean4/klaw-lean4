@@ -40,4 +40,9 @@ assert g.next_level("crit", calm, t, since, 160, 60) == ("ok", None)
 # 조용한 중에 다시 오르면 시계를 지운다
 assert g.next_level("warn", warn, t, 100, 130, 60) == ("warn", None)
 
+import json
+p = json.loads(g.status_payload("warn", "ok", warn, ["x 멈춤"], ["x"], []))
+assert p["level"] == "warn" and p["prev"] == "ok" and p["some_avg10"] == 12.0
+assert p["actions"] == ["x 멈춤"] and p["frozen"] == ["x"]
+
 print("ok")

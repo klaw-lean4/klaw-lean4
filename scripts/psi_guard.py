@@ -8,6 +8,8 @@
 - crit: 알림을 보내고 `--stop`으로 받은 사용자 유닛(예: Elasticsearch)을 내린다.
 - ok로 돌아오면(되돌림 문턱 아래로 `--calm` 초 동안) 멈춘 cgroup을 풀고,
   내렸던 유닛을 다시 띄운다.
+- 알림 명령에는 상태 JSON을 넘긴다. 등급이 바뀔 때와 `--status-every` 초마다
+  부르므로, 받는 쪽은 메시지 하나를 고쳐 쓰는 상태판으로 만들 수 있다.
 
 다른 사용자의 프로세스는 건드리지 못한다. 남의 폭주를 막지는 못하고 우리
 쪽 피해만 줄인다.
@@ -132,12 +134,22 @@ def systemctl_user(action: str, unit: str, dry: bool) -> str:
     return f"{unit} {action} rc={r.returncode}"
 
 
-def notify(cmd: str | None, msg: str, dry: bool) -> None:
-    print(msg, flush=True)
+def status_payload(level: str, prev: str | None, s: Sample, actions: list[str],
+                   frozen: list[str], stopped: list[str]) -> str:
+    """알림 명령에 넘길 상태 한 덩어리(JSON). prev가 있으면 등급이 바뀐 것이다."""
+    return json.dumps({
+        "level": level, "prev": prev, **dataclasses.asdict(s),
+        "actions": actions, "frozen": frozen, "stopped": stopped,
+        "time": int(time.time()),
+    }, ensure_ascii=False)
+
+
+def notify(cmd: str | None, payload: str, dry: bool) -> None:
+    print(payload, flush=True)
     if not cmd or dry:
         return
     try:
-        subprocess.run(shlex.split(cmd) + [msg], timeout=20)
+        subprocess.run(shlex.split(cmd) + [payload], timeout=20)
     except (OSError, subprocess.TimeoutExpired) as e:
         print(f"알림 실패: {e}", file=sys.stderr, flush=True)
 
@@ -145,11 +157,6 @@ def notify(cmd: str | None, msg: str, dry: bool) -> None:
 def read_sample(pressure: Path, meminfo: Path) -> Sample:
     some, full = parse_pressure(pressure.read_text())
     return Sample(some, full, parse_meminfo(meminfo.read_text()))
-
-
-def describe(s: Sample) -> str:
-    return (f"PSI some avg10={s.some_avg10:.1f}% full avg10={s.full_avg10:.1f}% "
-            f"가용 {s.available_mb} MB")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -161,7 +168,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--stop", action="append", default=[],
                     help="crit에서 내릴 사용자 유닛")
     ap.add_argument("--notify-cmd", default=os.environ.get("KLAW_PSI_NOTIFY_CMD"),
-                    help="알림 명령. 마지막 인자로 문장을 붙여 부른다")
+                    help="알림 명령. 마지막 인자로 상태 JSON을 붙여 부른다")
+    ap.add_argument("--status-every", type=float, default=60.0,
+                    help="등급이 그대로여도 이 초마다 상태를 보낸다(0이면 바뀔 때만)")
     ap.add_argument("--pressure", type=Path, default=Path("/proc/pressure/memory"))
     ap.add_argument("--meminfo", type=Path, default=Path("/proc/meminfo"))
     ap.add_argument("--dry-run", action="store_true")
@@ -177,9 +186,11 @@ def main(argv: list[str] | None = None) -> int:
     level, calm_since = "ok", None
     frozen: list[str] = []
     stopped: list[str] = []
+    last_sent = None
     while True:
         s = read_sample(a.pressure, a.meminfo)
-        new, calm_since = next_level(level, s, t, calm_since, time.monotonic(), a.calm)
+        now = time.monotonic()
+        new, calm_since = next_level(level, s, t, calm_since, now, a.calm)
         if new != level:
             done: list[str] = []
             if new in ("warn", "crit"):
@@ -193,19 +204,18 @@ def main(argv: list[str] | None = None) -> int:
                         done.append(systemctl_user("stop", unit, a.dry_run))
                         stopped.append(unit)
             if new == "ok":
-                # 내렸던 유닛(ES 등)을 먼저 올리지 않고, 빌드부터 풀어 준다
+                # 빌드부터 풀고, 내렸던 유닛(ES 등)은 그 뒤에 올린다
                 for rel in frozen:
                     done.append(set_frozen(rel, False, a.dry_run))
                 for unit in stopped:
                     done.append(systemctl_user("start", unit, a.dry_run))
                 frozen, stopped = [], []
-            notify(a.notify_cmd,
-                   f"[psi-guard] {level} → {new}: {describe(s)}"
-                   + ("\n" + "\n".join(done) if done else ""),
-                   a.dry_run)
-            level = new
+            notify(a.notify_cmd, status_payload(new, level, s, done, frozen, stopped), a.dry_run)
+            level, last_sent = new, now
+        elif last_sent is None or (a.status_every > 0 and now - last_sent >= a.status_every):
+            notify(a.notify_cmd, status_payload(level, None, s, [], frozen, stopped), a.dry_run)
+            last_sent = now
         time.sleep(a.interval)
-
 
 if __name__ == "__main__":
     raise SystemExit(main())
