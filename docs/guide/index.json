@@ -320,16 +320,17 @@
     "en": "docs/guide/en/06-pipeline.md"
    },
    "updated": {
-    "ko": "2026-12-11",
-    "en": "2026-12-11"
+    "ko": "2026-12-12",
+    "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "08aab403ff3c",
-    "en": "08aab403ff3c"
+    "ko": "eca5ec68aff8",
+    "en": "eca5ec68aff8"
    },
    "sources": [
     "compiler/README.md",
     "ksem/kbuild.py",
+    "ksem/kdeleg.py",
     "ksem/klawc.py",
     "ksem/ksem.py",
     "ksem/ksemcheck.py",
@@ -591,8 +592,8 @@
     "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "7e654a0ae39f",
-    "en": "7e654a0ae39f"
+    "ko": "eca5ec68aff8",
+    "en": "eca5ec68aff8"
    },
    "sources": [
     "lean/KLawC.lean",
@@ -603,6 +604,7 @@
     "lean/KLawC/Core/Bracket.lean",
     "lean/KLawC/Core/Calendar.lean",
     "lean/KLawC/Core/Cap.lean",
+    "lean/KLawC/Core/Deleg.lean",
     "lean/KLawC/Core/Deontic.lean",
     "lean/KLawC/Core/Farkas.lean",
     "lean/KLawC/Core/Fine.lean",
@@ -707,12 +709,13 @@
     "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "7e654a0ae39f",
-    "en": "7e654a0ae39f"
+    "ko": "eca5ec68aff8",
+    "en": "eca5ec68aff8"
    },
    "sources": [
     "docs/REVIEW.md",
     "ksem/kbuild.py",
+    "ksem/kdeleg.py",
     "ksem/klawc.py",
     "ksem/ksemcheck.py",
     "ksem/merge_report.py",
@@ -1168,6 +1171,10 @@
    "generated-lean",
    "numeric-checks"
   ],
+  "ksem/kdeleg.py": [
+   "grades-and-outputs",
+   "pipeline"
+  ],
   "ksem/kfine.py": [
    "law-basics",
    "numeric-checks"
@@ -1252,6 +1259,9 @@
   "lean/KLawC/Core/Cap.lean": [
    "lean-kernel",
    "numeric-checks"
+  ],
+  "lean/KLawC/Core/Deleg.lean": [
+   "lean-kernel"
   ],
   "lean/KLawC/Core/Deontic.lean": [
    "glossary",

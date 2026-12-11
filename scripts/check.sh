@@ -168,7 +168,7 @@ python3 scripts/render_review.py --diff "$out" "$out" --out "$out/DIFF.md" > "$o
   || { cat "$out/diff.log"; record_failure "스냅샷 차이 보고서"; }
 phase_end
 
-phase_start "6b. 세법 견본: 누진 구간표, 위임 한도, 국세↔지방 위치 대응"
+phase_start "6b. 세법 견본: 누진 구간표, 위임 한도, 위임 근거 대조, 국세↔지방 위치 대응"
 tx="$tmp_root/tax"
 mkdir -p "$tx"
 python3 ksem/klawc.py all --raw tests/samples/sample_tax --out "$tx" --no-sem > "$tx/log.txt" 2>&1 \
@@ -186,6 +186,19 @@ import json, sys
 cs = [json.loads(l) for l in open(sys.argv[1], encoding='utf-8')]
 assert [(c['what'], c['ok']) for c in cs] == [('비율', False), ('금액', True)], cs
 " "$tx/caps.jsonl" || record_failure "견본 위임 한도 (비율 40% > 한도 30% 1건만 위반)"
+python3 -I -c "
+import json, sys
+ds = [json.loads(l) for l in open(sys.argv[1], encoding='utf-8')]
+got = [(d['dec_name'], d['loc'], d['verdict'], d['grade'], d['spelling'], d['wit_loc']) for d in ds]
+assert got == [('시험세법 시행령', '제3조제1항', 'exact', '', False, ''), ('시험세법 시행령', '제3조제2항', 'exact', '', False, ''),
+               ('시험위임법 시행령', '제2조제1항', 'exact', '', False, ''),
+               ('시험위임법 시행령', '제2조제2항제1호', 'misplaced', 'M', False, '제2조제2항제2호'),
+               ('시험위임법 시행령', '제3조', 'noDeleg', 'A', False, ''),
+               ('시험위임법 시행령', '제4조제1항', 'drift', '', True, ''), ('시험위임법 시행령', '제4조제1항', 'drift', 'M', False, ''),
+               ('시험위임법 시행규칙', '제4조제1항', 'exact', '', False, ''), ('시험위임법 시행규칙', '제4조제2항', 'noDeleg', 'A', False, '')], got
+" "$tx/deleg.jsonl" || record_failure "견본 위임 근거 대조 (일치 4, 다른 위치 1, 문언 차이 1, 표기 차이 1, 위임 문언 없음 2)"
+[ "$(grep -c "by decide +kernel" "$tx/lean/KLawC/Delegs.lean")" = 4 ] && grep -q "noDeleg_sound d3 v3" "$tx/lean/KLawC/Delegs.lean" \
+  || record_failure "위임 근거 대조 정리 생성"
 grep -q "theorem over_0" "$tx/lean/KLawC/Caps.lean" && grep -q "theorem kept_ok" "$tx/lean/KLawC/Caps.lean" \
   || record_failure "위임 한도 정리 생성"
 python3 -I -c "

@@ -5,6 +5,7 @@ Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
 ## 2026-12-12
 
+- [파이프라인·Lean 커널·등급과 출력(한·영) / pipeline, Lean kernel, grades and outputs] 위임 근거 대조 단계 `[4c deleg]`(`kdeleg.py`, `deleg.jsonl`, `Core/Deleg.lean`)를 더했습니다. (#205)
 - [구조 검사·Lean 커널·등급과 출력(한·영) / structure checks, Lean kernel, grades and outputs] 문언 신호 다섯 종류, `Core/Calendar.lean`, `penalty_targets.jsonl`을 더했습니다. (#141, #142)
 
 ## 2026-12-11

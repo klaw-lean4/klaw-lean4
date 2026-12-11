@@ -1818,7 +1818,7 @@ def stage_emit(b):
 
 def stage_tables(b):
     """[4b tax] 누진 구간표, [4c equiv] 세율표 함수 동치, [4d cap] 위임 한도, [4e mirror] 국세↔지방 대응. --no-sem 이어도 돈다."""
-    import ktax, kequiv, kcap, kmirror
+    import ktax, kequiv, kcap, kmirror, kdeleg
     laws, wif = b.laws, (None if b.a.no_lean else write_if_changed)
     tabs, tmods, tst = ktax.run(laws, b.out, wif)
     b.mods += tmods
@@ -1830,6 +1830,9 @@ def stage_tables(b):
     b.mods += cmods
     print(f"[4c cap] 한도를 둔 위임 {len(cps)}쌍 대조, 한도 위반 {sum(not c['ok'] for c in cps)}"
           + (" (짝짓지 못함: " + ", ".join(f"{k} {v}" for k, v in sorted(cwhy.items())) + ")" if cwhy else ""))
+    drs, dwhy, dmods = kdeleg.run(laws, b.out, wif, b.a.date)
+    b.mods += dmods
+    print(kdeleg.summary(drs, dwhy))
     mis, mst, mmods = kmirror.run(laws, b.out, wif)
     b.mods += mmods
     print(f"[4d mirror] 국세 대응 조문 {mst['paired']}개 · 값 {mst['items']}개 대조, 어긋남 {mst['unmatched']}"
