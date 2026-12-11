@@ -400,6 +400,10 @@ assert len(ksemcheck.cond_lits("수급인의 책임있는 사유로 지연된 �
 for _s in ("연대채무자의 책임없는 사유로 이행할 수 없게 된 때", "제3채무자의 책임있는 사유로 지연된 경우", "보증채무자의 책임 없는 사유로",
            "연대 채무자의 책임없는 사유로 이행할 수 없게 된 때", "채권자 또는 채무자의 책임없는 사유로 이행할 수 없게 된 때"):
     assert not any(c.startswith("책임:") for c, _ in ksemcheck.cond_lits(_s)), (_s, ksemcheck.cond_lits(_s))
+# #71: 'A 또는 이와 유사한 B'의 '이와'는 지시어 하나다. 고치기 전에는 '((A 또는 이) 및 유사한 B)' 읽기가 첫째였다
+_r71 = ksem.analyze_text("한국자유총연맹 또는 이와 유사한 명칭을 사용하여서는 아니 된다.")[0]["ir"]
+assert [x["obj"] for x in _r71] == ["(한국자유총연맹 또는 이와 유사한 명칭)"], [x["obj"] for x in _r71]
+assert ksem.tags("이와") == {("N", "이와")}
 print("ok4")
 
 # 수치 추출: 날짜·주기·괄호 보충·목록은 범위가 아니다 (수치 불일치 오탐 원인)
