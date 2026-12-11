@@ -102,7 +102,8 @@ if ! flock -n 9; then
     best=$(order_tickets | head -1)
     if [ -z "$best" ] || [ "$TICKETS/$best" = "$TK" ]; then
       # 우선순위 상속: 내가 지금 잡고 있는 일보다 앞서면, 그 일이 빨리 끝나도록 CPU·IO 가중치를 기본값으로 올린다
-      read -r hprio hunit _ < "$LOCK.holder.meta" 2>/dev/null
+      hprio=""; hunit=""
+      [ -r "$LOCK.holder.meta" ] && read -r hprio hunit _ < "$LOCK.holder.meta"
       if [ -n "${hunit:-}" ] && [ "${hprio:-5}" -gt "$PRIO" ] && [ "${boosted:-}" != "$hunit" ]; then
         systemctl --user set-property --runtime "$hunit" CPUWeight=100 IOWeight=100 2>/dev/null && boosted=$hunit
       fi
