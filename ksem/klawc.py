@@ -1364,6 +1364,7 @@ _RUST_ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file
 RUST_STAGES = {
     "parse": [("klaw-xml", "klaw-xml")],
     "resolve": [("klaw-resolve", "klaw-resolve")],
+    "check": [("klaw-check", "klaw-check")],
     "emit": [("klaw-emit", "klaw-emit")],
     "norm_checks": [("klaw-norm", "klaw-norm"), ("klaw-emit", "klaw-emit")],  # 뒤의 것은 검사 Lean(emit_checks)
     "shards": [("klaw-emit", "klaw-emit")],
@@ -1581,6 +1582,9 @@ class Build:
         self.timings = []  # [(단계 이름, 초)]
         self.rust = rust_stages()  # Rust 가 맡을 단계 (#180, 기본은 비어 있음 = 모두 파이썬)
         self.rust_tmp = self.rust_laws = None
+        self.rust_resolve = None  # klaw-resolve 의 출력 디렉터리(refs·deleg·annex 를 check 가 그대로 읽는다)
+        self.junyong_idx = None   # junyong[i] 가 refs 의 몇 번째 dict 인가
+        self.rust_refs_checked = None  # klaw-check 가 고친 뒤의 refs 파일
 
     def path(self, name):
         return os.path.join(self.out, name)
@@ -1746,21 +1750,23 @@ def _resolve_rust(b):
     파이썬에서 junyong 의 원소는 refs 의 원소와 같은 dict 객체라서 check 가 refs 를 고치면 junyong 에도 보인다.
     그래서 junyong 줄은 내용이 같은 refs 의 (처음) 객체로 바꿔 넣는다. 내용이 같은 두 인용은 check 가 똑같이 고친다."""
     d = os.path.join(_rust_dir(b), "resolve")
-    _rust_run([b.rust["resolve"]["klaw-resolve"], "--jobs", _rust_jobs(b), "--out", d, _rust_laws_jsonl(b)])
+    _rust_run([b.rust["resolve"]["klaw-resolve"], "--jobs", _rust_jobs(b), "--annex", "--out", d, _rust_laws_jsonl(b)])
     with open(os.path.join(d, "junyong.jsonl"), encoding="utf-8") as fh:
         jlines = fh.read().splitlines()
     want, by_line, refs = set(jlines), {}, []
     with open(os.path.join(d, "refs.jsonl"), encoding="utf-8") as fh:
-        for ln in fh:
+        for i, ln in enumerate(fh):
             r = json.loads(ln)
             refs.append(r)
             ln = ln.rstrip("\n")
             if ln in want and ln not in by_line:
-                by_line[ln] = r
+                by_line[ln] = i
     missing = [ln for ln in jlines if ln not in by_line]
     if missing:
         raise RuntimeError(f"klaw-resolve: refs 에 없는 준용 {len(missing)}개: {missing[0][:200]}")
-    junyong = [by_line[ln] for ln in jlines]
+    b.junyong_idx = [by_line[ln] for ln in jlines]
+    junyong = [refs[i] for i in b.junyong_idx]
+    b.rust_resolve = d
     with open(os.path.join(d, "deleg.jsonl"), encoding="utf-8") as fh:
         deleg = [json.loads(ln) for ln in fh]
     print(f"[2 resolve] Rust 링커(klaw-resolve)로 법령 {len(b.laws)}개 풀음")
@@ -1797,23 +1803,70 @@ def stage_incremental(b):
         print("[incremental] 변경 없음: 이전 결과를 그대로 둔다")
         return True
 
+def _check_rust(b):
+    """klaw-check 로 check(+ detc_check). 결함은 OUT/faults.jsonl 에 바로 쓰고, check 가 고친 인용을 다시 읽어
+    b.refs 로 삼는다(junyong 은 같은 dict 객체가 되게 refs 안의 자리로 다시 잇는다). b.ok 는 만들지 않고 건수만 돌려준다.
+    알려진 차이: 준용 순환(junyongCycle)의 차례와 law·art 는 파이썬이 set 차례(PYTHONHASHSEED)를 따르므로 실행마다 다르다(#206)."""
+    d = _rust_dir(b)
+    if b.rust_resolve:
+        refs_p, deleg_p, annex_p = (os.path.join(b.rust_resolve, n) for n in ("refs.jsonl", "deleg.jsonl", "annex.jsonl"))
+        jidx = b.junyong_idx
+    else:
+        refs_p = _write_jsonl(os.path.join(d, "refs.jsonl"), b.refs)
+        deleg_p = _write_jsonl(os.path.join(d, "deleg.jsonl"), b.deleg)
+        annex_p = _write_jsonl(os.path.join(d, "annex.jsonl"), annex_refs(b.laws))
+        pos = {id(r): i for i, r in enumerate(b.refs)}
+        jidx = [pos[id(j)] for j in b.junyong]
+    jidx_p = os.path.join(d, "junyong_idx.txt")
+    with open(jidx_p, "w") as fo:
+        fo.write("".join(f"{i}\n" for i in jidx))
+    refs2_p, stats_p = os.path.join(d, "refs.checked.jsonl"), os.path.join(d, "check_stats.json")
+    cmd = [b.rust["check"]["klaw-check"], "check", "--laws", _rust_laws_jsonl(b), "--laws-plain", "--refs", refs_p, "--deleg", deleg_p,
+           "--junyong-idx", jidx_p, "--annex", annex_p, "--faults-out", b.path("faults.jsonl"), "--refs-out", refs2_p,
+           "--stats-out", stats_p, "--jobs", _rust_jobs(b)]
+    if b.a.date:
+        cmd += ["--date", b.a.date]
+    if b.detc_dirs:
+        cmd += ["--detc", ",".join(b.detc_dirs), "--snapshot", b.eff_date]
+    _rust_run(cmd)
+    with open(stats_p, encoding="utf-8") as fh:
+        st = json.load(fh)
+    b.refs = []
+    with open(refs2_p, encoding="utf-8") as fh:
+        for ln in fh:
+            b.refs.append(json.loads(ln))
+    b.junyong = [b.refs[i] for i in jidx]
+    b.rust_refs_checked = refs2_p  # emit 이 그대로 읽는다
+    with open(b.path("faults.jsonl"), encoding="utf-8") as fh:
+        b.faults = [json.loads(ln) for ln in fh]
+    print(f"[3 check] Rust(klaw-check)로 인용 {st['refs']}개 검사")
+    if b.detc_dirs:
+        print(f"[3b detc] 헌재결정례 {st['detc_seen']}건 대조, 위헌·불합치 조문 현존 신호 {st['detc_faults']}")
+    return st["refs_ok"]
+
 def stage_check(b):
     """[3 check] 구조 검사(+ [3b detc] 헌재결정례 대조). faults.jsonl, summary.json 을 쓴다."""
     laws = b.laws
-    b.faults, b.ok = check(laws, b.refs, b.deleg, b.junyong, annex_refs(laws), b.a.date)
-    faults = b.faults
-    if b.detc_dirs:
-        dfs, nd = detc_check(b.detc_dirs, laws, b.eff_date)
-        faults += dfs
-        print(f"[3b detc] 헌재결정례 {nd}건 대조, 위헌·불합치 조문 현존 신호 {len(dfs)}")
+    if "check" in b.rust:
+        n_ok = _check_rust(b)
+        faults = b.faults
+    else:
+        b.faults, b.ok = check(laws, b.refs, b.deleg, b.junyong, annex_refs(laws), b.a.date)
+        faults = b.faults
+        if b.detc_dirs:
+            dfs, nd = detc_check(b.detc_dirs, laws, b.eff_date)
+            faults += dfs
+            print(f"[3b detc] 헌재결정례 {nd}건 대조, 위헌·불합치 조문 현존 신호 {len(dfs)}")
+        n_ok = len(b.ok)
     cnt = defaultdict(int)
     for f in faults:
         cnt[(f["grade"], f["kind"])] += 1
-    print(f"[3 check] 유효 인용 {len(b.ok)}, 진단 {len(faults)}: " + ", ".join(f"{g}/{k} {n}" for (g, k), n in sorted(cnt.items())))
+    print(f"[3 check] 유효 인용 {n_ok}, 진단 {len(faults)}: " + ", ".join(f"{g}/{k} {n}" for (g, k), n in sorted(cnt.items())))
     os.makedirs(b.out, exist_ok=True)
-    with open(b.path("faults.jsonl"), "w", encoding="utf-8") as fo:
-        for f in faults:
-            fo.write(json.dumps(f, ensure_ascii=False) + "\n")
+    if "check" not in b.rust:  # Rust 는 faults.jsonl 을 이미 썼다
+        with open(b.path("faults.jsonl"), "w", encoding="utf-8") as fo:
+            for f in faults:
+                fo.write(json.dumps(f, ensure_ascii=False) + "\n")
     bad, dup = b.bad, b.dup
     json.dump({"laws": len(laws), "parse_failed": bad[:200], "parse_failed_count": len(bad),
                "duplicate_skipped": dup[:200], "duplicate_skipped_count": len(dup), "refs": len(b.refs),
@@ -1821,7 +1874,7 @@ def stage_check(b):
                "law_articles": {l["id"]: len(l["articles"]) for l in laws if not l.get("context")},
                "roundtrip_checked": sum(l.get("roundtrip_checked", 0) for l in laws),
                "roundtrip_ok": sum(l.get("roundtrip_ok", 0) for l in laws),
-               "refs_ok": len(b.ok), "faults": {f"{g}/{k}": n for (g, k), n in cnt.items()}},
+               "refs_ok": n_ok, "faults": {f"{g}/{k}": n for (g, k), n in cnt.items()}},
               open(b.path("summary.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 
 def stage_emit(b):
@@ -1831,11 +1884,10 @@ def stage_emit(b):
     if "emit" in b.rust:
         # 입력: parse 뒤의 법령(resolve 와 같은 파일), check 가 고친 뒤의 인용, stage_check 가 쓴 faults.jsonl
         d = _rust_dir(b)
-        refs_p = _write_jsonl(os.path.join(d, "refs.checked.jsonl"), b.refs)
+        refs_p = b.rust_refs_checked or _write_jsonl(os.path.join(d, "refs.emit.jsonl"), b.refs)
         b.mods = json.loads(_rust_run([b.rust["emit"]["klaw-emit"], "--laws", _rust_laws_jsonl(b), "--refs", refs_p,
                                        "--faults", b.path("faults.jsonl"), "--out", b.out, "--kernel", LEAN_SRC,
                                        "--jobs", _rust_jobs(b)]))
-        os.unlink(refs_p)
         print("[4 emit] Rust(klaw-emit)로 구조 Lean 을 씀")
     else:
         b.mods = emit(b.laws, b.refs, b.faults, b.out)
