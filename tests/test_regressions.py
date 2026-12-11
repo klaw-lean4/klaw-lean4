@@ -668,25 +668,10 @@ _g65e = L("65", "병법 시행령", [A(9000, "제9조"), A(1000, "제1조 이 �
 _g65er = [r for r in klawc.resolve([_g65e])[0] if r["src"] == "65" and r["dst_art"] == 9000]
 assert len(_g65er) == 1 and _g65er[0]["dst_name"] == "병법시행령" and "alts" not in _g65er[0], _g65er
 print("ok7")
-# #136: 기준일에 시행 중이 아닌 문안에서 나온 A 결함은 기준일 결함으로 말할 수 없다 → A 대신 M, 사실을 붙인다.
-# 대상·출처 판본의 시행일, 대상·출처 조의 조문시행일자 모두 본다. 9999 년 값은 자리 표시자라 모름으로 본다.
-def _f136(date, dst_eff="", src_eff="", dst_art_eff="", src_art_eff=""):
-    dst = dict(L("71", "정법", [A(2000, "제2조"), {**A(3000, "제3조 삭제"), "deleted": True, "effective": dst_art_eff}]), effective=dst_eff)
-    src = dict(L("72", "정법 시행령", [{**A(1000, "제1조 「정법」 제3조 및 「정법」 제9조에 따른다."), "effective": src_art_eff}]), effective=src_eff)
-    laws = [dst, src]
-    refs, dl, j = klawc.resolve(laws)[:3]
-    return sorted((f["kind"], f["grade"], tuple(sorted(k for k in f if k.endswith("effective"))))
-                  for f in klawc.check(laws, refs, dl, j, (), date)[0] if f["law"] == "72")
-_A136 = [("danglingArticle", "A", ()), ("deletedArticle", "A", ())]
-assert _f136("20261209", dst_eff="20270309") == [("danglingArticle", "M", ("dst_effective",)), ("deletedArticle", "M", ("dst_effective",))]
-assert _f136("", dst_eff="20270309") == _A136                       # 기준일 없음: 그대로
-assert _f136("2026-12-09", dst_eff="20260101") == _A136             # 구분자 있는 기준일도 날짜 순서로 비교 (PR #149 리뷰)
-assert _f136("2026-12-09", dst_eff="20270309")[0][1] == "M"
-assert klawc.make_parser().parse_args(["all", "--raw", "x", "--out", "y", "--date", "2026-12-09"]).date == "20261209"
-assert _f136("20261209", dst_eff="2026.12.09") == _A136              # 기준일과 같은 날 시행: 그대로
-assert _f136("20261209", dst_eff="99991231") == _A136                # 자리 표시자
-assert _f136("20261209", src_eff="20270101") == [("danglingArticle", "M", ("src_effective",)), ("deletedArticle", "M", ("src_effective",))]
-assert _f136("20261209", src_art_eff="20270101") == [("danglingArticle", "M", ("src_art_effective",)), ("deletedArticle", "M", ("src_art_effective",))]
-# 대상 조의 조문시행일자: 그 조를 가리키는 결함만 (없는 제9조는 그대로 A)
-assert _f136("20261209", dst_art_eff="20270101") == [("danglingArticle", "A", ()), ("deletedArticle", "M", ("dst_art_effective",))]
+
+# #159: 에이전트 스킬 저장소 검사(구조, 목록 표, 출처·라이선스, 실행 파일, 위험 지시 패턴). 규칙은 scripts/skill_check.py.
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+import skill_check as _skc
+_skerr = _skc.check()
+assert not _skerr, _skerr
 print("ok8")

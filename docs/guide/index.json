@@ -854,19 +854,20 @@
     "en": "docs/guide/en/16-contributing-and-workflow.md"
    },
    "updated": {
-    "ko": "2026-12-10",
-    "en": "2026-12-10"
+    "ko": "2026-12-11",
+    "en": "2026-12-11"
    },
    "basis_commit": {
-    "ko": "2d5c41d4b3e9",
-    "en": "2d5c41d4b3e9"
+    "ko": "4b62181eaa67",
+    "en": "4b62181eaa67"
    },
    "sources": [
     ".github/REVIEW_TEMPLATE.md",
     "AGENTS.md",
     "CONTRIBUTING.md",
     "docs/BRAINSTORMING.md",
-    "docs/REVIEW.md"
+    "docs/REVIEW.md",
+    "docs/agents/README.md"
    ],
    "keywords": {
     "ko": [
@@ -1124,6 +1125,9 @@
   "docs/ROADMAP.md": [
    "overview",
    "trust-and-limits"
+  ],
+  "docs/agents/README.md": [
+   "contributing-and-workflow"
   ],
   "docs/guide/MAINTAINING.md": [
    "faq"

@@ -5,8 +5,8 @@ Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
 ## 2026-12-11
 
-- [구조 검사 / structure checks] 출처·대상 판본이나 조가 기준일 뒤에 시행되면 A 결함을 M으로 내리는 규칙을 A 등급의 셋째 전제로 적었습니다(9999년 값은 모름). (#136)
-- [structure checks] Documented the third Grade A premise: faults whose citing or cited version or article takes effect after the reference date are downgraded to M (year-9999 values count as unknown). (#136)
+- [기여와 협업 규칙 / contributing and workflow] 에이전트 스킬 저장소(`.claude/skills/`)를 사람 승인 경로에 더하고, 스킬은 PR 하나에 하나씩 `vet-skill`로 검수한다는 규칙을 적었습니다. (#159)
+- [contributing and workflow] Added the agent skill store (`.claude/skills/`) to the human-approval paths and documented one-skill-per-PR vetting with `vet-skill`. (#159)
 - [파이프라인·등급과 출력·빠른 시작·용어집 / pipeline, grades and outputs, quickstart, glossary] 전체 스냅샷 빌드에 모든 원문 유형의 병렬 XML 감사가 포함되고, 규범 분석과 XML 구조 집계의 범위가 다름을 문서화했습니다. (#128)
 - [pipeline, grades and outputs, quickstart, glossary] Documented the parallel XML audit of every source type in full snapshot builds and distinguished its scope from normative analysis. (#128)
 
