@@ -374,8 +374,8 @@
     "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "7e654a0ae39f",
-    "en": "7e654a0ae39f"
+    "ko": "4ea343707b55",
+    "en": "4ea343707b55"
    },
    "sources": [
     "compiler/resolve.py",

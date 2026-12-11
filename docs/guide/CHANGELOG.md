@@ -5,6 +5,8 @@ Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
 ## 2026-12-12
 
+- [구조 검사(한·영) / structure checks] 헌재 대조가 주문만 문장별로 읽고, 「」 없는 법령명·구판·일부 위헌·항호 삭제·조문참고자료 표지를 다루도록 바뀐 것을 적었습니다. (#208, #209)
+- [structure checks] Documented that the Constitutional Court cross-check reads only the operative part, sentence by sentence, and handles bare law names, old versions, partial holdings, deleted paragraphs and article reference notes. (#208, #209)
 - [구조 검사·Lean 커널·등급과 출력(한·영) / structure checks, Lean kernel, grades and outputs] 문언 신호 다섯 종류, `Core/Calendar.lean`, `penalty_targets.jsonl`을 더했습니다. (#141, #142)
 
 ## 2026-12-11

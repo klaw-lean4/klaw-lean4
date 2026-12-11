@@ -197,7 +197,7 @@ flowchart LR
 | 1 parse | 법령·자치법규·행정규칙 XML과 별표를 조/항/호/목 트리로 읽습니다. 호가지번호(제1호의2), 6자리 조례 조문번호, 본문만 있는 조문, 조문별 시행일(`--date`) 필터를 처리하고 Text 층 원문 왕복(`roundtrip`)을 검증합니다 | `klawc.py: parse_law_xml`, `articles_from_text`, `parse_annex` |
 | 2 resolve (링커) | "「민법」 제3조", "같은 법", "이 영", "「X」 중 제N조", "제2항제3호", 목(目)·항 없는 조의 호·별표 인용과 "제1조부터 제3조까지 및" 범위(`art_range`)·목록을 해석합니다. 대상 법이 모호하면 후보를 남깁니다 | `klawc.py: resolve`, `CITE`, `REL_PI`, `LIST_GAP`, `bare_law_before` |
 | 3 check (구조) | 없는 조·항·호·목·별표나 삭제된 조·항 인용(A), 항 없는 조의 호 인용, 중복 조문, 지배자 트리 위임 사슬과 위임 미이행 후보, 준용 순환(항 단위, "~를 준용한다"의 목적어만), 부칙 시행일 충돌 | `klawc.py: check`, `tarjan` |
-| 헌재 대조 | 위헌·헌법불합치 결정이 난 조문이 아직 원문에 있는지, 개선입법 시한이 지났는지 봅니다. 결정 뒤 개정 표지가 있는 조는 `unconstitutionalAmendedAfter`로 따로 셉니다 | `klawc.py: detc_check` |
+| 헌재 대조 | 결정 주문에서 위헌·헌법불합치 대상 조를 뽑아, 아직 원문에 있는지, 개선입법 시한이 지났는지 봅니다. 결정 뒤 개정 표지가 있는 조는 `unconstitutionalAmendedAfter`로 따로 셉니다 | `klawc.py: detc_check` |
 | 5 lex | 인용, 괄호, 서술어 패턴을 정규식으로 토큰으로 나눕니다. 술어 표(`PRED_RULES`)와 조사(받침)를 분석합니다 | `ksem.py: lex_refs`, `lex_pred`, `tags` |
 | 6 parse | 격자(lattice) 단어 태깅 → 문맥자유문법 + Earley → 이진화 SPPF → 집합 값 속성 평가(lazy K-best). `_ksem_fast.c` C 확장(순수 파이썬 동치·자동 폴백)으로 가속하고, 비용이 같고 IR이 다른 해는 **읽기(reading)**로 남기며 절단 시 `readings_truncated`를 기록합니다 | `ksem.py: R`(문법), `earley`, `evaluate`, `rank`, `_ksem_fast.c` |
 | 7 IR 검사 | `knp.py` 명사구 층(범위 모호성 읽기 보존)을 포함해 규범 IR(주체, 양상, 행위, 조건, 예외)을 LPT 스케줄링 병렬로 검사합니다. `다음 각 호` 열거·조응어·준용 치환(`"A"는 "B"로 본다`), 스코프 도달 정의·호 라벨 동치, 수치 구간, 과태료 상한(`kfine.py`), 기한 차이 제약 Farkas 인증서(`Checks/Z*`), 법률유보를 봅니다 | `ksemcheck.py: check_norm_shard`, `resolved`, `check_qty_shard`, `check_def_shard`, `deadlines` |

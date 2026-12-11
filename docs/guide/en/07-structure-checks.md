@@ -5,7 +5,7 @@ lang: en
 title: Structural Checks
 summary: Missing or deleted citations, duplicate articles, unreceived delegations, junyong cycles, addenda signals, Constitutional Court cross-checks, and how Ref.ok / Ref.ok_sound verify linker output in Lean.
 updated: 2026-12-12
-basis_commit: 7e654a0ae39f
+basis_commit: 4ea343707b55
 sources:
   - ksem/klawc.py
   - lean/KLawC/Core/Refs.lean
@@ -69,4 +69,4 @@ A Grade A finding proves that **given the parsed article table and resolved addr
 
 - **`delegationUnreceived` (M)**: An Act says "prescribed by Presidential Decree", but the Decree never cites `Act Art. N`. Grade M because the Decree might implement the matter without an explicit citation. Delegation chains are also analyzed via dominator trees (`analysis.dominators`).
 - **`junyongCycle` (M)**: Iterative Tarjan SCC (`klawc.tarjan`) on the **paragraph-level** *junyong* graph (avoiding false 2-node self-cycles when Art. 6(2) cites "Art. 6"). Example verified against source text: Anti-Corruption & Civil Rights Commission directive Art. 25(5) ↔ Art. 31.
-- **`detc_check` (`--detc`)**: Cross-checks Constitutional Court decisions against current XMLs to flag still-present unconstitutional/nonconforming provisions (`unconstitutionalAmendedAfter` tracked separately if amended after decision).
+- **`detc_check` (`--detc`)**: Cross-checks Constitutional Court decisions against current XMLs to flag still-present unconstitutional/nonconforming provisions (`unconstitutionalAmendedAfter` tracked separately if amended after decision). The ruling is read only from the operative part (주문: the `<주문>` field, or the full text from the `주 문` heading to the `이 유` heading), sentence by sentence; law names without 「」 are matched against corpus names; provisions after `중`/`가운데`, addenda, and quoted text are not targets. Old versions and partial holdings signal only if the quoted wording is still literally in the current article; deleted paragraphs/items give no signal. Amendment evidence includes `<조문참고자료>` marks (#209) and the earliest addendum date (last enactment or full revision). The Ministry of Government Legislation's own decision notes on articles serve as a control (`annotated`). No Lean theorem: the inputs are text extractions and the only computation is a date comparison.

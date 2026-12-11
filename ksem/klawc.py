@@ -243,17 +243,28 @@ def parse_law_xml(path, is_ctx=False, part=None):
             body = txt(u, "조문내용") or txt(u, "조내용")
             if not body.strip() and u.find("항") is None and u.find("호") is None:
                 continue  # 내용 없는 빈 조 (자치법규 원문에 장 제목 자리로 들어간 것)
+            note = txt(u, "조문참고자료")
+            nd = note_date(note)  # 본문이 아니라 참고 칸에만 있는 조 단위 개정·이동 표지 (#209)
+            nds = note_detc(note) if "헌" in note else []
             if u.find("항") is None and u.find("호") is None and body:
                 fa = articles_from_text(body)  # 자치법규: 항·호가 조내용 텍스트 안에만 있다
                 if len(fa) == 1 and fa[0]["code"] == code:
                     art = {"code": code, "title": txt(u, "조제목") or fa[0]["title"], "text": fa[0]["text"],
                            "deleted": fa[0]["deleted"], "paras": fa[0]["paras"], "effective": txt(u, "조문시행일자")}
+                    if nd:
+                        art["note_date"] = nd
+                    if nds:
+                        art["note_detc"] = nds
                     if roundtrip(u, art):
                         law["articles"].append(art)
                         law["roundtrip_checked"] += 1; law["roundtrip_ok"] += 1
                         continue
             art = {"code": code, "title": txt(u, "조문제목") or txt(u, "조제목"), "text": body,
                    "deleted": bool(DELETED.search(body)), "paras": [], "effective": txt(u, "조문시행일자")}
+            if nd:
+                art["note_date"] = nd
+            if nds:
+                art["note_detc"] = nds  # 법제처의 헌재 결정 주석: 주문 추출과 따로 세는 대조군 (#208)
             for h in u.findall("항"):
                 hn = txt(h, "항번호")
                 ptxt = txt(h, "항내용")
@@ -291,6 +302,9 @@ def parse_law_xml(path, is_ctx=False, part=None):
     # 부칙: 가장 최근 것만 (옛 부칙은 옛 조문 번호를 가리킨다). 문맥 전용(skeleton) 법령은 부칙을 쓰지 않는다.
     law["addendum"] = ""
     law["addendum_date"] = ""
+    # 원문 XML 은 마지막 제정·전부개정 뒤의 부칙만 싣는다: 가장 이른 부칙 공포일이 지금 조 번호 체계의 시작일이다 (#208)
+    law["base_date"] = min((d for d in (_NON_DIGIT_RX.sub("", txt(u, "부칙공포일자")) for u in root.iter("부칙단위")) if len(d) == 8),
+                           default="")
     if not make_skel:
         adds = []
         for u in root.iter("부칙단위"):
@@ -1064,10 +1078,152 @@ def check(laws, refs, deleg, junyong, annex=(), date=""):
     return faults, ok
 
 # ---------------------------------------------------------------- 헌재결정례 대조
-DETC_RULING = [("위헌", re.compile(r"헌법에\s*위반된다")), ("헌법불합치", re.compile(r"헌법에\s*합치되지\s*아니한다"))]
+# 판단은 주문에만 있다. 결정요지·판시사항·이유에는 반대의견과 사건 개요의 "헌법에 위반된다"가 섞인다 (#208).
+# 순서가 중요하다: 한정 판단과 합헌을 먼저 가른다.
+# "위반된다고 선언할 수 없다"(위헌 정족수 미달)와 "위반된다고 주장하면서"는 위헌 판단이 아니다.
+# "위헌임을 확인한다"는 공권력 행사·불행사(입법 부작위 등)에 대한 주문이라 조문 대상으로 읽지 않는다.
+DETC_RULING = [("한정위헌", re.compile(r"해석하는\s*한\s*헌법에\s*위반(?:된다|되고|되며)(?!고)")),
+               ("한정합헌", re.compile(r"해석하는\s*한\s*헌법에\s*위반되지\s*아니(?:한다|하고|하며)")),
+               ("위헌선언불가", re.compile(r"헌법에\s*위반된다고\s*선언할\s*수\s*없")),
+               ("합헌", re.compile(r"헌법에\s*위반되지\s*아니(?:한다|하고|하며)")),
+               ("위헌", re.compile(r"헌법에\s*위반(?:된다|되고|되며)(?!고)")),
+               ("헌법불합치", re.compile(r"헌법에\s*합치(?:되지|하지)\s*아니(?:한다|하나|하고|하므로|하며)"))]
 DETC_DEADLINE = re.compile(r"(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})\.\s*(?:을|를)?\s*(?:시한으로|까지)")
+_DETC_INTERIM = (("적용중지", re.compile(r"적용을\s*중지")), ("계속적용", re.compile(r"계속\s*적용")))
+_DH = r"[^\S\n]*"  # 줄바꿈이 아닌 공백(전각 공백 포함)
+# 주문 머리: 【주 문】·[주 문]은 어디서나, 괄호 없는 "주 문"은 줄 첫머리에서만. 끝은 이유 머리
+_DETC_JUMUN_RX = re.compile(
+    r"(?:[\[【]" + _DH + "주" + _DH + "문" + _DH + r"[\]】]|(?:^|\n)" + _DH + "주" + _DH + r"문(?=[^\S\n]|\n))(.*?)"
+    r"(?=[\[【]" + _DH + "이" + _DH + "유" + _DH + r"[\]】]|\n" + _DH + "이" + _DH + r"유(?:" + _DH + r"\n|[^\S\n]{2,}|[^\S\n]+\d)|$)", re.S)
+# 문장(…다.)과, 한 문장 안 판단 사이의 이음("…위반되고, …", "…아니하며, …")에서 자른다
+_DETC_SENT_RX = re.compile(r"(?<=다)\.(?=\s|$)|(?<=[고며])\s*,(?=\s)")
+_DETC_ART_RX = re.compile(r"제(\d+)조(?:의(\d+))?")
+_DETC_MASK_RXS = (re.compile(r"‘[^’]*’"), re.compile(r"“[^”]*”"), re.compile(r'"[^"\n]*"'), re.compile(r"'[^'\n]*'"),
+                  re.compile(r"\([^()]*\)"))
+_DETC_PHRASE_RX = re.compile(r"[‘“\"']([^’”\"'\n]{2,200})[’”\"']")
+_DETC_OLD_RX = re.compile(r"^\s*\([^()]*전의\s*것")
+_DETC_GU_RX = re.compile(r"(?<![가-힣])구\s*$")
+_DETC_SUBUNIT_RX = re.compile(r"\s*제(\d+)항(?:\s*(?:전문|후문|본문|단서|전단|후단))?(?:\s*제(\d+)호(?:의(\d+))?)?")
+_DETC_PARTIAL_RX = re.compile(r"중|가운데|부분|전단|후단|본문|단서")
+_DETC_QUAL_RX = re.compile(r"(?<![가-힣])(?:중|가운데)(?![가-힣])")
+_DETC_UNIT_RX = re.compile(r",|(?<![가-힣])및(?![가-힣])|(?<=부분)(?:과|와)(?=\s)")  # "… 부분과 제3조 …"도 단위 경계
 
-_DETC_JUMUN_RX = re.compile(r"주\s*문(.{0,600})", re.S)
+def _detc_mask(t):
+    """인용부호·괄호 속을 같은 길이 공백으로: 위치를 지키며 대상이 아닌 조문 번호를 가린다."""
+    out = list(t)
+    for rx in _DETC_MASK_RXS:
+        for m in rx.finditer(t):
+            out[m.start():m.end()] = " " * (m.end() - m.start())
+    return "".join(out)
+
+def detc_jumun(fields):
+    """주문 문자열. <주문> 칸이 있으면 그것, 없으면 전문의 주문 머리부터 이유 머리까지. 결정요지·판시사항은 쓰지 않는다."""
+    if fields.get("주문", "").strip():
+        return fields["주문"]
+    m = _DETC_JUMUN_RX.search(fields.get("전문", ""))
+    return m.group(1).strip() if m else ""
+
+def _detc_law_before(byname, ms, pos):
+    """ms[pos] 의 '제N조' 바로 앞에 붙은 법령명. 「」 안이거나, 공백 경계에서 시작하는 가장 긴 접미가 코퍼스 법령명인 것.
+    (법령, '구' 접두 여부, 법령명 끝 위치) 또는 (None, False, pos)."""
+    base = max(0, pos - 90)
+    head = ms[base:pos].rstrip()
+    name_end = base + len(head)
+    if head.endswith("」"):
+        i = head.rfind("「")
+        l = byname.get(norm(head[i + 1:-1])) if i >= 0 else None
+        return (l, bool(_DETC_GU_RX.search(head[:i])), name_end) if l else (None, False, pos)
+    for m in [None] + list(re.finditer(r"\s+", head)):  # 앞에서부터: 가장 긴 접미
+        st = m.end() if m else 0
+        nm = norm(head[st:])
+        if nm.startswith("구") and nm[1:] in byname and nm not in byname:
+            return byname[nm[1:]], True, name_end
+        if nm in byname:
+            return byname[nm], bool(_DETC_GU_RX.search(head[:st])), name_end
+    return None, False, pos
+
+def detc_targets(jumun, byname):
+    """주문 문장마다 (판단, 대상 목록). 대상은 {law, code, old, partial, phrases, unit, deadline, interim}.
+    불합치의 시한·잠정적용 문장은 바로 앞 불합치 문장의 대상에 붙인다."""
+    out, last_hbh = [], None
+    for sent in _DETC_SENT_RX.split(jumun):
+        if not sent.strip():
+            continue
+        ruling = next((k for k, rx in DETC_RULING if rx.search(sent)), None)
+        dl = DETC_DEADLINE.search(sent)
+        interim = next((k for k, rx in _DETC_INTERIM if rx.search(sent)), "")
+        if ruling is None:
+            if last_hbh is not None and (dl or interim):
+                for t in last_hbh[1]:
+                    if dl and not t["deadline"]:
+                        t["deadline"] = f"{dl.group(1)}{int(dl.group(2)):02d}{int(dl.group(3)):02d}"
+                    t["interim"] = t["interim"] or interim
+            continue
+        targets = []
+        if ruling in ("위헌", "헌법불합치"):
+            ms = _detc_mask(sent)
+            cur, cur_old = None, False
+            pos, open_qual = 0, False
+            for unit_m in list(_DETC_UNIT_RX.finditer(ms)) + [None]:
+                end = unit_m.start() if unit_m else len(ms)
+                u0, u1, pos = pos, end, (unit_m.end() if unit_m else len(ms))
+                if open_qual:
+                    # 앞 단위의 '중 …'이 아직 '부분'으로 닫히지 않았다: "제19조 중 제7조 및 제10조의 죄에 관한 부분"
+                    open_qual = "부분" not in ms[u0:u1]
+                    continue
+                q = _DETC_QUAL_RX.search(ms, u0, u1)
+                qpos = q.start() if q else u1
+                open_qual = bool(q) and "부분" not in ms[q.end():u1]
+                for am in _DETC_ART_RX.finditer(ms, u0, u1):
+                    if am.start() >= qpos:
+                        break  # '중'·'가운데' 뒤는 대상을 좁히는 문구다. 거기 나온 법령명도 잇지 않는다
+                    l, old, name_end = _detc_law_before(byname, ms, am.start())
+                    if l is not None:
+                        # 법령명과 조 사이 괄호: "(… 개정되기 전의 것)"이면 이미 바뀐 판이 대상이다
+                        cur, cur_old = l, old or bool(_DETC_OLD_RX.search(sent[name_end:am.start()]))
+                    if cur is None:
+                        continue
+                    if re.search(r"부칙\s*$", ms[max(u0, am.start() - 10):am.start()]):
+                        continue
+                    unit = sent[u0:u1].strip()
+                    sub = _DETC_SUBUNIT_RX.match(ms, am.end(), u1)
+                    targets.append({"law": cur, "code": artnum(am.group(1), am.group(2) or ""), "old": cur_old,
+                                    "para": int(sub.group(1)) if sub else 0,
+                                    "item": artnum(sub.group(2), sub.group(3) or "") if sub and sub.group(2) else 0,
+                                    "partial": bool(_DETC_PARTIAL_RX.search(ms, am.end(), u1)),
+                                    "phrases": _detc_phrases(sent, ms, am.end(), u1),
+                                    "unit": unit[:200], "deadline": "", "interim": interim})
+                    if dl and ruling == "헌법불합치":
+                        targets[-1]["deadline"] = f"{dl.group(1)}{int(dl.group(2)):02d}{int(dl.group(3)):02d}"
+                    break  # 한 단위의 대상은 첫 조 하나다. 뒤의 조("같은 법 제82조를 준용하지 아니한 것")는 대상을 좁히는 문구
+        out.append((ruling, targets))
+        if ruling == "헌법불합치":
+            last_hbh = out[-1]
+    return out
+
+def _detc_phrases(sent, ms, start, end):
+    """대상 조를 좁히는 인용 문구. 다른 조 인용(… 제90조 가운데 ‘…’) 뒤의 문구는 그 조의 것이라 뺀다.
+    줄임표(…)가 든 문구는 원문 그대로가 아니라 뺀다."""
+    nxt = _DETC_ART_RX.search(ms, start, end)
+    stop = nxt.start() if nxt else end
+    return [p for m in _DETC_PHRASE_RX.finditer(sent, start, end) if m.start() < stop
+            for p in [m.group(1)] if "…" not in p and "..." not in p]
+
+_PHRASE_FOLD_RX = re.compile(r"[\s「」『』<>〈〉.,ㆍ·]")
+
+def _phrase_key(t):
+    """문구 대조용: 공백, 낫표, 가운뎃점, 마침표·쉼표를 지운다 ("형법 제319조" ↔ "「형법」 제319조")."""
+    return _PHRASE_FOLD_RX.sub("", t or "")
+
+def _art_text(a):
+    parts = [a.get("text", "")]
+    for p in a.get("paras", []):
+        parts.append(p.get("text", ""))
+        for it in p.get("items", []):
+            parts.append(it.get("text", ""))
+            parts += [sb.get("text", "") for sb in it.get("subs", [])]
+    return _phrase_key(" ".join(parts))
+
 # 원문의 개정 표지: "<개정 2007. 4. 11., 2019. 8. 27.>", "[전문개정 2011. 4. 7.]", "[본조신설 2015. 1. 28.]" (#8)
 # 여는·닫는 기호는 < 〈 ＜ [ 〔 【 와 그 짝을 받는다 (#33 리뷰)
 _AMEND_MARK_RX = re.compile(r"[<〈＜\[〔【]\s*(?:개\s*정|신\s*설|전\s*문\s*개\s*정|본\s*조\s*신\s*설|제\s*목\s*개\s*정)([^>〉＞\]〕】]*)[>〉＞\]〕】]")
@@ -1082,9 +1238,38 @@ def ymd(s):
     d = _YMD_RX.search(s)
     return f"{d.group(1)}{int(d.group(2)):02d}{int(d.group(3)):02d}" if d else ""
 
+# <조문참고자료> 의 조 단위 표지: "[전문개정 2008.3.28]", "[본조신설 …]", "[제목개정 …]",
+# "[제12조에서 이동, 종전 제18조는 제24조로 이동 <2018.3.22>]". 다른 법령 개정규정의 유효기간 참고("… 유효함")는 표지가 아니다 (#209)
+_NOTE_MARK_RX = re.compile(r"[\[〔【]([^\]〕】]*(?:개\s*정|신\s*설|이\s*동)[^\]〕】]*)[\]〕】]")
+
+# 법제처가 단 헌재 결정 주석: "[단순위헌, 2018헌마1162, 2022.1.27, 국회법(… 개정된 것) 제54조의2 제1항 본문은 …]".
+# 개정 표지가 아니다. 다만 "… 헌법재판소에서 위헌 결정된 이 조를 개정함"은 개정 표지다.
+_NOTE_DETC_RX = re.compile(r"\[\s*(단순위헌|헌법불합치|한정위헌|한정합헌)\s*[,，]\s*((?:\d{2,4}헌[가-힣]{1,2}\d+\s*[,，·ㆍ]?\s*)+)[,，]?\s*(\d{4}\.\s*\d{1,2}\.\s*\d{1,2})")
+_CASE_NO_RX = re.compile(r"\d{2,4}헌[가-힣]{1,2}\d+")
+
+def note_detc(note):
+    """<조문참고자료> 의 헌재 결정 주석 [(판단, (사건번호, …), 'YYYYMMDD')]. 판단은 detc_check 의 이름으로 맞춘다."""
+    out = []
+    for m in _NOTE_DETC_RX.finditer(note or ""):
+        ruling = {"단순위헌": "위헌", "헌법불합치": "헌법불합치"}.get(m.group(1), m.group(1))
+        out.append((ruling, tuple(_CASE_NO_RX.findall(m.group(2))), ymd(m.group(3))))
+    return out
+
+def note_date(note):
+    """<조문참고자료> 문자열에서 개정·신설·이동 표지의 가장 늦은 날짜 'YYYYMMDD'. 없으면 ''."""
+    best = ""
+    for m in _NOTE_MARK_RX.finditer(note or ""):
+        if "유효" in m.group(1):
+            continue
+        if _CASE_NO_RX.search(m.group(1)) and not re.search(r"개정함|삭제함", m.group(1)):
+            continue  # 헌재 결정 주석: 날짜는 결정일이지 개정일이 아니다
+        for d in _YMD_RX.finditer(m.group(1)):
+            best = max(best, f"{d.group(1)}{int(d.group(2)):02d}{int(d.group(3)):02d}")
+    return best
+
 def last_amend_date(art):
     """조 하나(조문·항·호·목)의 개정 표지 가운데 가장 늦은 날짜 'YYYYMMDD'. 없으면 ''.
-    조 단위 대조라 별표·부칙의 개정 표지는 보지 않는다."""
+    조 단위 대조라 별표·부칙의 개정 표지는 보지 않는다. <조문참고자료> 의 표지(note_date)도 본다 (#209)."""
     parts = [art.get("text", "")]
     for p in art.get("paras", []):
         parts.append(p.get("text", ""))
@@ -1096,13 +1281,42 @@ def last_amend_date(art):
         for m in _AMEND_MARK_RX.finditer(t or ""):
             for d in _YMD_RX.finditer(m.group(1)):
                 best = max(best, f"{d.group(1)}{int(d.group(2)):02d}{int(d.group(3)):02d}")
-    return best
+    return max(best, art.get("note_date", ""))
 
-def detc_check(dirs, laws, snapshot):
-    """헌재결정례 XML 을 읽어 (법령, 조) 별 위헌·헌법불합치를 뽑고, 그 조가 현행 원문에 아직 살아 있는지 본다.
-    원문이 결정 뒤 개정됐을 수 있어 확정이 아니라 M 신호다. 불합치는 개선입법 시한이 지났는지도 본다."""
+def _detc_sub_gone(arts, para, item):
+    """주문이 집은 항·호가 지금 조에 없거나 삭제됐는가. 항 번호가 없는 조(호만 있음)는 항을 따지지 않는다."""
+    if not para:
+        return False
+    for a in arts:
+        ps = [p for p in a.get("paras", []) if p.get("no") == para]
+        if not ps:
+            if all(p.get("no") == 0 for p in a.get("paras", [])) and a.get("paras"):
+                ps = a["paras"]  # 항 없이 호만 있는 조
+            else:
+                continue
+        for p in ps:
+            if p.get("deleted"):
+                continue
+            if not item:
+                return False
+            for it in p.get("items", []):
+                if it.get("no") == item and not DELETED.search(re.sub(r"^\s*\d+(?:의\d+)?\.\s*", "", it.get("text", ""))):
+                    return False
+    return True
+
+def detc_check(dirs, laws, snapshot, stats=None):
+    """헌재결정례 XML 의 주문에서 위헌·헌법불합치 대상 (법령, 조)을 뽑고, 그 조가 현행 원문에 아직 살아 있는지 본다.
+    원문이 결정 뒤 개정됐을 수 있어 확정이 아니라 M 신호다. 불합치는 개선입법 시한이 지났는지도 본다.
+    구판(… 개정되기 전의 것)·일부 위헌(중 ‘…’ 부분)은 주문이 집은 문구가 현행 조에 글자 그대로 있을 때만 신호를 낸다 (#208)."""
     byname = {norm(l["name"]): l for l in laws}
     idx = index(laws)
+    st = stats if stats is not None else {}
+    for k in ("docs", "jumun", "sent_위헌", "sent_헌법불합치", "sent_합헌", "sent_한정위헌", "sent_한정합헌", "sent_위헌선언불가",
+              "targets", "gone", "old_skip", "phrase_gone", "deadline_open", "signals", "annotated_signals"):
+        st.setdefault(k, 0)
+    # 대조군: 법제처가 현행 조에 단 위헌·불합치 주석. 주문 추출이 이 가운데 몇을 신호로 냈는지 센다
+    st["annotations"] = sum(1 for l in laws for a in l["articles"] if not a["deleted"]
+                            for r, _, _ in a.get("note_detc", ()) if r in ("위헌", "헌법불합치"))
     out, seen = [], 0
     for d in dirs:
         for f in sorted(glob.glob(os.path.join(d, "**", "*.xml"), recursive=True)):
@@ -1111,54 +1325,76 @@ def detc_check(dirs, laws, snapshot):
             except Exception:
                 continue
             seen += 1
+            st["docs"] += 1
             fields = defaultdict(str)
             for el in root.iter():
                 if isinstance(el.tag, str) and el.text and el.text.strip():
                     fields[el.tag] += el.text.strip() + "\n"
-            ruling_text = fields.get("주문") or fields.get("결정요지") or fields.get("판시사항") or ""
-            if not ruling_text:
-                m = _DETC_JUMUN_RX.search(fields.get("전문", ""))
-                ruling_text = m.group(1) if m else ""
-            ruling = next((k for k, rx in DETC_RULING if rx.search(ruling_text)), None)
-            if not ruling:
+            jumun = detc_jumun(fields)
+            if not jumun:
                 continue
-            target = fields.get("심판대상조문", "") or ruling_text
+            st["jumun"] += 1
             case = (fields.get("사건번호", "") or os.path.basename(f)).strip()
             decided = ymd(fields.get("종국일자", "") or fields.get("선고일자", ""))
-            dl = DETC_DEADLINE.search(ruling_text)
-            deadline = f"{dl.group(1)}{int(dl.group(2)):02d}{int(dl.group(3)):02d}" if dl else ""
-            last_law = None
-            for m in CITE.finditer(target):
-                if m.group("law"):
-                    last_law = norm(m.group("law"))
-                if not last_law or last_law not in byname:
-                    continue
-                l = byname[last_law]
-                code = artnum(m.group("a"), m.group("ab") or "")
-                arts = idx[l["id"]].get(code)
-                if not arts or all(a["deleted"] for a in arts):
-                    continue
-                # 결정(종국일자) 뒤에 그 조에 개정 표지가 있으면 따로 센다: 결정 대상 부분이 바뀌었는지는 원문만으로 알 수 없다
-                amended = max((last_amend_date(a) for a in arts if not a["deleted"]), default="")
-                after = bool(len(decided) == 8 and amended and amended > decided)
-                if ruling == "위헌":
-                    if after:
-                        note = f"종국 {decided} 뒤 개정 표지 {amended}"
-                    elif decided:
-                        note = f"종국 {decided} 뒤 개정 표지 없음"
+            done, emitted = set(), set()  # 신호는 조마다 하나
+            for ruling, targets in detc_targets(jumun, byname):
+                st["sent_" + ruling] += 1
+                for t in targets:
+                    l, code = t["law"], t["code"]
+                    key = (l["id"], code, t["para"], t["item"])
+                    if key in done or (l["id"], code) in emitted:
+                        continue
+                    done.add(key)
+                    st["targets"] += 1
+                    arts = [a for a in idx[l["id"]].get(code, ()) if not a["deleted"]]
+                    if not arts or _detc_sub_gone(arts, t["para"], t["item"]):
+                        st["gone"] += 1  # 조·항·호가 없거나 삭제됐다
+                        continue
+                    body = "".join(_art_text(a) for a in arts)
+                    present = [p for p in t["phrases"] if _phrase_key(p) and _phrase_key(p) in body]
+                    if t["old"] and not present:
+                        st["old_skip"] += 1  # 이미 바뀐 판이 대상이고, 그 문구가 지금 조에 있다는 근거가 없다
+                        continue
+                    if t["partial"] and t["phrases"] and not present:
+                        st["phrase_gone"] += 1
+                        continue
+                    # 결정(종국일자) 뒤에 그 조에 개정 표지가 있으면 따로 센다: 결정 대상 부분이 바뀌었는지는 원문만으로 알 수 없다
+                    amended = max((last_amend_date(a) for a in arts), default="")
+                    base = l.get("base_date", "")
+                    if base and base > amended and len(decided) == 8 and base > decided:
+                        amended = base  # 결정 뒤 전부개정·제정: 지금 조는 결정 당시 조 번호 체계가 아니다
+                    mark = "전부개정·제정" if base and amended == base else "개정 표지"
+                    after = bool(len(decided) == 8 and amended and amended > decided)
+                    deadline = t["deadline"]
+                    lab = artlabel(code)
+                    extra = (" (구판 대상, 주문 문구가 현행 조에 있음)" if t["old"] else
+                             " (일부 대상, 주문 문구가 현행 조에 있음)" if present else "")
+                    if ruling == "위헌":
+                        if after:
+                            note = f"종국 {decided} 뒤 {mark} {amended}"
+                        elif decided:
+                            note = f"종국 {decided} 뒤 개정 표지 없음"
+                        else:
+                            note = "종국일자 없음, 결정 뒤 개정 여부 모름"
+                        msg = f"헌재 {case} 위헌결정 대상 {lab}가 현행 원문에 아직 있다 ({note}){extra}"
+                    elif deadline and deadline < snapshot:
+                        msg = f"헌재 {case} 헌법불합치, 개선입법 시한 {deadline} 경과, {lab}가 현행 원문에 있다{extra}"
+                        if after:
+                            # 불합치는 시한 경과 문장을 남기고 개정 표지를 덧붙인다 (#33 리뷰)
+                            msg += f" (종국 {decided} 뒤 {mark} {amended})"
                     else:
-                        note = "종국일자 없음, 결정 뒤 개정 여부 모름"
-                    msg = f"헌재 {case} 위헌결정 대상 {artlabel(code)}가 현행 원문에 아직 있다 ({note})"
-                elif deadline and deadline < snapshot:
-                    msg = f"헌재 {case} 헌법불합치, 개선입법 시한 {deadline} 경과, {artlabel(code)}가 현행 원문에 있다"
-                else:
-                    continue
-                if after and ruling != "위헌":
-                    # 불합치는 시한 경과 문장을 남기고 개정 표지를 덧붙인다 (#33 리뷰)
-                    msg += f" (종국 {decided} 뒤 개정 표지 {amended})"
-                out.append({"grade": "M", "kind": "unconstitutionalAmendedAfter" if after else "unconstitutionalInForce",
-                            "law": l["id"], "law_name": l["name"], "art": code, "case": case, "ruling": ruling,
-                            "deadline": deadline, "decided": decided, "amended": amended, "msg": msg})
+                        st["deadline_open"] += 1
+                        continue
+                    st["signals"] += 1
+                    emitted.add((l["id"], code))
+                    cases = set(_CASE_NO_RX.findall(case))
+                    annotated = any(cases & set(c) for a in arts for _, c, _ in a.get("note_detc", ()))
+                    st["annotated_signals"] += annotated
+                    out.append({"grade": "M", "kind": "unconstitutionalAmendedAfter" if after else "unconstitutionalInForce",
+                                "law": l["id"], "law_name": l["name"], "art": code, "case": case, "ruling": ruling,
+                                "deadline": deadline, "decided": decided, "amended": amended,
+                                "old_version": t["old"], "partial": t["partial"], "phrases_present": present,
+                                "interim": t["interim"], "unit": t["unit"], "annotated": annotated, "msg": msg})
     return out, seen
 
 def tarjan(g):
