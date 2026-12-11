@@ -1394,7 +1394,7 @@ def _sha256_many(paths, jobs):
             return dict(ex.map(_sha256_file, paths))
     return dict(_sha256_file(f) for f in paths)
 
-_PATH_DATE_RX = re.compile(r"^(\d{4})-?(\d{2})-?(\d{2})$")
+_PATH_DATE_RX = re.compile(r"(\d{4})-?(\d{2})-?(\d{2})")  # kbuild.snap_date 와 같은 규칙: 이름 안 어디든
 
 _FAULT_KEY_FIELDS = ("kind", "art", "para", "item", "dst", "dst_art", "dst_para", "dst_item", "dst_mok", "annex_kind", "annex_code")
 
@@ -1411,7 +1411,7 @@ def path_date(dirs):
         if not d:
             continue
         for part in reversed(os.path.normpath(d).split(os.sep)):
-            m = _PATH_DATE_RX.match(part)
+            m = _PATH_DATE_RX.search(part)
             if m:
                 return "".join(m.groups())
     return ""
