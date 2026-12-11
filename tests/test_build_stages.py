@@ -91,7 +91,8 @@ try:
     assert r == 1 and "sem" in cmp_log, cmp_log
     # 단계별 메모리 칸: 끝난 단계마다 snapshot 이 있다
     st = json.load(open(os.path.join(out_a, "build_stages.json"), encoding="utf-8"))
-    assert st["running"] is None and all(set(r["mem"]) >= {"rss", "maxrss", "cgroup_peak"} for r in st["stages"]), st
+    assert st["running"] is None and all(set(r["mem"]) >= {"rss", "maxrss", "cgroup_peak", "pss_total_peak", "worker_private_peak"}
+                                          for r in st["stages"]), st
 
     # SIGKILL: finally 를 거치지 않아도 앞 단계 기록과 죽은 단계 이름이 남는다
     import subprocess
@@ -126,4 +127,18 @@ with kmem.Pool(2) as p:
     assert gc.get_freeze_count() > 0
     assert p.map(abs, [-3, -1, 2]) == [3, 1, 2]
 assert gc.get_freeze_count() == 0
+
+# kmem.Sampler: 작업자의 고유 메모리를 따로 잰다. 작업자가 64MB 를 새로 잡으면 worker_private_peak 가 그만큼 오른다
+import time as _time
+def _hold(n):
+    b = bytearray(n)
+    for i in range(0, n, 4096):
+        b[i] = 1
+    _time.sleep(1.0)
+    return len(b)
+with kmem.Sampler(interval=0.2) as smp:
+    with kmem.Pool(1) as p:
+        assert p.apply(_hold, (64 << 20,)) == 64 << 20
+pk = smp.peak
+assert pk["workers_peak"] >= 1 and pk["worker_private_peak"] >= 60 << 20 and pk["pss_total_peak"] >= pk["worker_private_peak"], pk
 print("ok")

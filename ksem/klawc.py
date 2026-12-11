@@ -2046,9 +2046,10 @@ def run_build(b, stages=STAGES):
             current = name
             save(running=name)
             t0 = time.time()
-            stop = fn(b)
+            with kmem.Sampler() as smp:
+                stop = fn(b)
             b.timings.append((name, round(time.time() - t0, 3)))
-            mem[name] = kmem.snapshot()
+            mem[name] = {**kmem.snapshot(), **smp.peak}
             current = None
             if stop:
                 stopped = name
