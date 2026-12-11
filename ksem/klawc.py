@@ -322,7 +322,7 @@ def parse_law_xml(path, is_ctx=False, part=None):
 
 # ---------------------------------------------------------------- 2. resolve
 CITE = re.compile(
-    r"(?:「(?P<law>[^」]{1,80})」\s*(?:\([^)]{0,40}\)\s*)?(?:중\s*)?|(?P<rel>같은\s?법\s?시행(?:령|규칙)|같은\s?법|(?<![가-힣])이\s?(?:법|영|규칙|조례)|같은\s?영|같은\s?규칙|(?<![가-힣])(?:법|영|규칙|조례))\s*(?:중\s*)?)?"
+    r"(?:「(?P<law>[^」]{1,80})」\s*(?:\([^)]{0,40}\)\s*)?(?:중\s*)?|(?P<rel>같은\s?법\s?시행(?:령|규칙)|같은\s?법|(?<![가-힣])동\s?법(?:\s?시행(?:령|규칙))?|(?<![가-힣])이\s?(?:법|영|규칙|조례)|같은\s?영|같은\s?규칙|(?<![가-힣])(?:법|영|규칙|조례))\s*(?:중\s*)?)?"
     r"제(?P<a>\d+)조(?:의(?P<ab>\d+))?(?:\([^()]{1,40}\))?(?:\s*제(?P<p>\d+)항)?(?:\s*제(?P<i>\d+)호(?:의(?P<ib>\d+))?)?(?:\s*(?P<m>[가나다라마바사아자차카타파하])목)?")
 DELEG = re.compile(r"(대통령령|총리령|[가-힣]+부령|부령|조례|규칙)(?:으로|로)\s*정(?:한다|하는|할|하여|하되)")
 JUNYONG = re.compile(r"준용")
@@ -455,6 +455,9 @@ REL_TOK = re.compile(r"제\d+(?:항|호)(?:의\d+)?|[가나다라마바사아자
 ALIAS_DEF = re.compile(r"「([^」]{1,80})」\s*(?:\([^)]{0,30}\)\s*)?\(\s*이하\s*[\"“]([^\"”]{1,20})[\"”]\s*(?:이)?라\s?한다")
 ADDENDA_BEFORE = re.compile(r"부칙\s*(?:\([^)]{0,40}\)\s*)?$")
 LIST_GAP = re.compile(r"^\s*(?:(?:및|또는|·|ㆍ|,|부터|까지|에서|내지|와|과|이나|나|그리고)\s*){0,3}$")
+_JUN_REL_GAP_RX = re.compile(r"^\s*(?:에\s*따라|에서|에\s*의하여)\s*준용(?:되는|하는)\s*$")
+_OLD_VER_RX = re.compile(r"\([^)]*(?:개정|폐지)되기\s*전의\s*것[^)]*\)")
+_OLD_PREFIX_RX = re.compile(r"종전의\s*$")
 REL_PI = re.compile(r"(?P<same>(?:같은|이|동)\s?(?:조|항)\s*)?(?:제(?P<p>\d+)항(?:\s*제(?P<i>\d+)호(?:의(?P<ib>\d+))?(?:\s*(?P<m1>[가나다라마바사아자차카타파하])목)?)?|(?<![\d항])제(?P<i2>\d+)호(?:의(?P<ib2>\d+))?(?:\s*(?P<m2>[가나다라마바사아자차카타파하])목)?)(?!\s*(?:의\s*\d+\s*)?(?:서식|증|표))")
 # '별지 제3호서식', '법률 제12345호', '고시 제2020-1호' 같은 문서 번호는 조문 인용이 아니다
 NOT_REL_BEFORE = re.compile(r"(?:같은\s?표|비고|전조|전항|전호|별표\s*\d+(?:의\d+)?|부칙|별지|별표|서식|법률|령|규칙|고시|훈령|예규|조례|공고|지침|규정|결정|사건|등록|허가|면허|번호)\s*$")
@@ -558,8 +561,11 @@ def _resolve_one_law(l):
                             rel_paren = last_sub[r65[2:]]
                         elif last_explicit is not None and r65.startswith("같은"):
                             rel_paren = last_explicit
+            old_ver = False
             if lawname:
                 target = norm(lawname); last_explicit = target
+                # '종전의 「민법」(… 개정되기 전의 것을 말한다) 제877조': 현행 판본이 아니라 옛 판본의 조 (#220)
+                old_ver = bool(_OLD_VER_RX.search(text[m_start:m_end]) or _OLD_PREFIX_RX.search(text[max(0, m_start - 8):m_start]))
                 # 건너뛴 괄호가 조문 목록이면 안의 조도 같은 법의 인용으로 덧붙인다 (#64)
                 pm64 = _PAREN_IN_CITE_RX.search(text, m_start, m_end)
                 if pm64 and _PAREN_ARTS_RX.match(pm64.group(1)):
@@ -574,6 +580,8 @@ def _resolve_one_law(l):
                 target = rel_paren
             elif rel:
                 r = norm(rel)
+                if r.startswith("동법"):  # '동법' = '같은 법' (#220)
+                    r = "같은법" + r[2:]
                 if r in ("이법", "이영", "이규칙", "이조례"):
                     target = own
                 elif r.startswith("같은법시행"):
@@ -600,8 +608,13 @@ def _resolve_one_law(l):
             elif _EXT_LAW_RX.search(text[max(0, m_start - 30): m_start]):
                 spans.append((m_start, m_end, None, 0, 0)); prev_end, prev_target = m_end, None
                 continue
+            elif prev_end is not None and prev_target not in (None, own) and _JUN_REL_GAP_RX.match(text[prev_end: m_start]):
+                # '「민법」 제940조의7에 따라 준용되는 제940조': 준용하는 조와 같은 법의 조 (#220)
+                target = prev_target
+                old_ver = bool(prev_ref and prev_ref.get("old_version"))
             elif prev_end is not None and LIST_GAP.match(REL_TOK.sub("", text[prev_end: m_start])):
                 target = prev_target
+                old_ver = bool(prev_ref and prev_ref.get("old_version") and prev_target == (prev_ref or {}).get("dst_name"))
                 # 「X」( 괄호 안에서 관계어 없이 이어진 둘째 조부터는 X 의 조인지 지금 문서의 조인지 원문으로 가를 수 없다 (#74).
                 # 고르지 않는다: 대상은 지금처럼 X 로 두고, 지금 문서를 다른 읽기(alts)로 남긴다. 인용 검사는 X 에 그 조가
                 # 없을 때만 alts 를 보므로, 두 읽기 모두에서 없는 조일 때만 danglingArticle 이 된다(status_note ok_ambig).
@@ -624,6 +637,8 @@ def _resolve_one_law(l):
             if not ref:
                 spans.append((m_start, m_end, None, 0, 0)); prev_end = None
                 continue
+            if old_ver:
+                ref["old_version"] = True
             if defaulted:
                 ref["alts"] = alt_laws(text, m_start, named, own)
             elif paren_amb:
@@ -690,8 +705,12 @@ def _resolve_one_law(l):
                 chained = False
             if same and same[0] in "같동" and prev is not None:
                 tgt, art = prev[2], prev[3]
-            elif chained:
+            elif chained and not (m.group("p") and not prev[4] and prev[3]):
+                # '제289조 및 제1항': 앞 인용이 조 전체면 뒤의 조 없는 '제N항'은 이 조의 항이다(다른 조의 항이면
+                # '같은 조 제N항'으로 쓴다). '제10조제1항 및 제2항'처럼 앞 인용에 항이 있을 때만 그 조를 잇는다 (#220)
                 tgt, art = prev[2], prev[3]
+            elif chained:
+                chained = False
             if m.group("p"):
                 para = int(m.group("p"))
                 item = artnum(m.group("i"), m.group("ib") or "") if m.group("i") else 0
@@ -933,6 +952,8 @@ def check(laws, refs, deleg, junyong, annex=(), date=""):
     for r in refs:
         if r["dst"] is None:
             r["status"] = "external"; continue
+        if r.get("old_version"):
+            r["status"] = "oldVersion"; continue  # 옛 판본을 가리킨다: 현행 원문과 대조하지 않음 (#220)
         if r.get("alts") and not ref_resolves(idx, r["dst"], r):
             for nm in r["alts"]:
                 al = byname_chk.get(nm)
