@@ -9,7 +9,11 @@
 #   3. 로그에 "axiom audit FAILED" 가 없고 "axiom audit ok" 가 하나 이상
 #   4. 샤드 디렉터리를 주면, 그 안의 샤드 파일마다 "axiom audit ok" 가 따로 찍혀야 함
 #      (샤드 하나가 실패해도 다른 샤드의 ok 때문에 통과하던 구멍을 막는다)
-#   5. --replay 를 주면 `lake env leanchecker --fresh <루트모듈>` 로 모든 선언을 Init 부터 커널에 다시 넣는다
+#   5. --replay 를 주면 `lake env leanchecker <루트모듈> <그 아래 모든 모듈>` 로 이 프로젝트의 선언을 커널에 다시 넣는다.
+#      `--fresh` 는 쓰지 않는다(#96): `AuditCmd.lean` 이 `import Lean` 을 해서 `--fresh` 는 Lean 라이브러리 전체를
+#      Init 부터 다시 넣고 약 100초가 걸린다. 우리 모듈만 넣으면 수 초다. 툴체인의 Init·Lean `.olean` 은
+#      CI `kernel-replay` 작업이 PR 마다 `--fresh` 로 다시 확인한다. LAKE_GATE_FRESH=1 이면 여기서도 `--fresh` 를 쓴다.
+#      커널을 건너뛰고 들어간 선언(debug.skipKernelTC)은 빌드·공리 감사를 통과하지만 이 단계에서 거부된다(시험 kernel_skip_tc).
 # 실패 사유는 표준 출력에 "FAIL(...)" 로 적는다.
 set -uo pipefail
 dir=$1; log=$2; shards=${3:-}; replay=
@@ -39,9 +43,17 @@ if [ -n "$shards" ]; then
 fi
 
 if [ -n "$replay" ]; then
-  (cd "$dir" && lake env leanchecker --fresh "$replay" 2>&1) > "$log.replay"
+  if [ "${LAKE_GATE_FRESH:-0}" = 1 ]; then
+    replay_args=(--fresh "$replay")
+  else
+    # 루트 모듈과, 루트 이름 디렉터리 아래 모든 .lean 모듈(KLawC/Core/Arith.lean → KLawC.Core.Arith)
+    mapfile -t replay_mods < <(cd "$dir" && find "${replay//.//}" -name '*.lean' | sed 's/\.lean$//; s#/#.#g' | sort)
+    replay_args=("$replay" "${replay_mods[@]}")
+    [ "${#replay_mods[@]}" -gt 0 ] || say "replay 할 모듈이 없음 (${replay//.//}/)"
+  fi
+  (cd "$dir" && lake env leanchecker "${replay_args[@]}" 2>&1) > "$log.replay"
   rc=$?
-  [ "$rc" -eq 0 ] || { tail -5 "$log.replay"; say "leanchecker --fresh $replay 종료 코드 $rc"; }
+  [ "$rc" -eq 0 ] || { tail -5 "$log.replay"; say "leanchecker ${replay_args[0]} … 종료 코드 $rc (모듈 ${#replay_args[@]}개)"; }
 fi
 
 if [ "$bad" -ne 0 ]; then
