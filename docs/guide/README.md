@@ -36,7 +36,7 @@ This directory holds **human-oriented documentation for readers with no backgrou
 | 17 | [직접 실행해 보기](ko/17-quickstart-and-ops.md) | [Running It Yourself](en/17-quickstart-and-ops.md) | 2026-12-11 |
 | 18 | [컴파일러 분석 기법 해설](ko/18-compiler-techniques.md) | [Compiler Analysis Techniques](en/18-compiler-techniques.md) | 2026-12-10 |
 | 90 | [용어집](ko/90-glossary.md) | [Glossary](en/90-glossary.md) | 2026-12-11 |
-| 91 | [자주 묻는 질문](ko/91-faq.md) | [Frequently Asked Questions](en/91-faq.md) | 2026-12-10 |
+| 91 | [자주 묻는 질문](ko/91-faq.md) | [Frequently Asked Questions](en/91-faq.md) | 2026-12-11 |
 <!-- guide-toc:end -->
 
 ## 디렉터리 구성 / Layout

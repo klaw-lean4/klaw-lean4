@@ -706,8 +706,8 @@
     "en": "2026-12-11"
    },
    "basis_commit": {
-    "ko": "08aab403ff3c",
-    "en": "08aab403ff3c"
+    "ko": "7aac3d8c4378",
+    "en": "7aac3d8c4378"
    },
    "sources": [
     "docs/REVIEW.md",
@@ -1051,12 +1051,12 @@
     "en": "docs/guide/en/91-faq.md"
    },
    "updated": {
-    "ko": "2026-12-10",
-    "en": "2026-12-10"
+    "ko": "2026-12-11",
+    "en": "2026-12-11"
    },
    "basis_commit": {
-    "ko": "949dafa07aee",
-    "en": "949dafa07aee"
+    "ko": "7aac3d8c4378",
+    "en": "7aac3d8c4378"
    },
    "sources": [
     "AGENTS.md",

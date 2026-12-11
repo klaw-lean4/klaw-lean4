@@ -4,8 +4,8 @@ order: 91
 lang: en
 title: Frequently Asked Questions
 summary: Answers to common questions on the runtime LLM ban, '0 Grade B contradictions', relationship to courts/lawyers, missing raw XMLs, grades, dual linkers, truncation, and contributing.
-updated: 2026-12-10
-basis_commit: 949dafa07aee
+updated: 2026-12-11
+basis_commit: 7aac3d8c4378
 sources:
   - README.md
   - docs/RIGOR.md
@@ -39,7 +39,7 @@ Raw `law.go.kr` data and snapshots are large and change frequently, and API keys
 
 ### Q5. Are Grade C or Grade M findings "errors"?
 
-No. Grade **A** is a kernel-checked structural table fault; Grade **B** is an unconditional clash across all situations; Grade **C** is a witness clash assuming independent atoms (or stem-matched numeric candidate) for human review; Grade **M** is an unproved mechanical signal kept in reports only (`AGENTS.md` §9).
+No. Grade **A** is a structural fault the kernel checks over the extracted article table (extraction itself is outside the kernel); Grade **B** is an unconditional clash across all situations; Grade **C** is a witness clash assuming independent atoms (or stem-matched numeric candidate) for human review; Grade **M** is an unproved mechanical signal kept in reports only (`AGENTS.md` §9).
 
 ### Q6. Why maintain two separate linkers/front-ends (`ksem/` and `compiler/`)?
 
