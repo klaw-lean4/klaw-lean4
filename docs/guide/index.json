@@ -530,12 +530,12 @@
     "en": "docs/guide/en/10-numeric-checks.md"
    },
    "updated": {
-    "ko": "2026-12-10",
-    "en": "2026-12-10"
+    "ko": "2026-12-12",
+    "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "2d5c41d4b3e9",
-    "en": "2d5c41d4b3e9"
+    "ko": "4ea343707b55",
+    "en": "4ea343707b55"
    },
    "sources": [
     "ksem/analysis.py",
