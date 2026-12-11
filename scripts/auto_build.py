@@ -856,6 +856,9 @@ def mode_command(mode: str, files: set[str]) -> list[str]:
             "cd /tmp/klaw-auto-incremental/lean; lake build",
         ]
     if mode == "auto":
+        # 결과에 닿는 파일(klawc._PIPELINE_VER 가 해시하는 것과 같은 범위)이 바뀌면 전체 코퍼스 (#135, #161)
+        if bool(files) and any(corpus_affecting(name) for name in files):
+            return ["__KLAW_CORPUS__"]
         lean_only = bool(files) and all(
             name.startswith("lean/")
             or name.startswith("pilot/")
@@ -871,14 +874,20 @@ def mode_command(mode: str, files: set[str]) -> list[str]:
         )
         if guide_only:
             return ["python3", "scripts/guide_check.py", "--strict"]
-        parser_touched = bool(files) and any(
-            name in {"ksem/ksem.py", "ksem/klawc.py", "ksem/ksemcheck.py"}
-            or name.startswith("compiler/")
-            for name in files
-        )
-        if parser_touched:
-            return ["__KLAW_CORPUS__"]
     return ["bash", "scripts/check.sh"]
+
+
+def corpus_affecting(name: str) -> bool:
+    """같은 스냅샷에서 전체 코퍼스 결과(발견·등급·IR·생성 Lean)를 바꿀 수 있는 파일.
+    파이프라인 모듈(ksem/ 의 .py·.c), 맥 판 compiler/, 생성 프로젝트에 복사되는 커널(lean/KLawC/Core·Theories),
+    의존성과 툴체인. lean/ 의 예시·감사만 바뀌면 lake 만 돌린다."""
+    return (
+        (name.startswith("ksem/") and name.endswith((".py", ".c")))
+        or name.startswith("compiler/")
+        or name in {"lean/KLawC/Core.lean", "lean/KLawC/Theories.lean", "lean/KLawC/AuditCmd.lean",
+                    "requirements.txt", "requirements.lock", "lean-toolchain"}
+        or name.startswith(("lean/KLawC/Core/", "lean/KLawC/Theories/"))
+    )
 
 
 def resolve_snapshot(configured: str | None) -> Path:
@@ -1108,7 +1117,13 @@ def main(argv: Iterable[str] | None = None) -> int:
             if custom_command:
                 build_command, build_is_corpus = command, False
             else:
-                build_command, build_is_corpus = selected_build(args, changed)
+                try:
+                    build_command, build_is_corpus = selected_build(args, changed)
+                except FileNotFoundError as exc:
+                    # 스냅샷이 없어도 감시는 계속한다: 이번 변경은 건너뛰고 다음 변경을 기다린다 (#135)
+                    print(f"== 전체 코퍼스 빌드를 건너뜀: {exc}", flush=True)
+                    previous = snapshot(ROOT, ignore=watch_ignore)
+                    continue
             status = run_command(build_command, ROOT)
             if status != 0 and hasattr(run_command, "last_log"):
                 register_failure_issue(
@@ -1128,7 +1143,7 @@ def main(argv: Iterable[str] | None = None) -> int:
                     run_command.last_elapsed,
                 )
             if status == 0 and build_is_corpus and not args.no_report:
-                snapshot_dir = resolve_snapshot(args.snapshot)
+                snapshot_dir = resolve_snapshot(args.snapshot)  # selected_build 가 방금 찾은 경로라 여기서는 있다
                 if update_readme_corpus_report(
                     ROOT / "README.md",
                     snapshot_dir,

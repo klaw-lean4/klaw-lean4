@@ -574,10 +574,15 @@ assert auto_build.mode_command("guide", {"docs/guide/ko/test.md"}) == [
     "scripts/guide_check.py",
     "--strict",
 ]
-assert auto_build.mode_command("auto", {"lean/KLawC/Core.lean"})[0:2] == [
+assert auto_build.mode_command("auto", {"lean/KLawC/Examples/Yaksa.lean"})[0:2] == [
     "bash",
     "scripts/lake_gate.sh",
 ]
+# 결과에 닿는 파일은 전체 코퍼스 (#135): 커널, 파이프라인 모듈, 의존성, 툴체인
+for _name in ("lean/KLawC/Core.lean", "lean/KLawC/Theories/Fit.lean", "ksem/analysis.py", "ksem/knp.py",
+              "ksem/kfine.py", "ksem/_ksem_fast.c", "requirements.txt", "lean-toolchain", "compiler/resolve.py"):
+    assert auto_build.mode_command("auto", {_name}) == ["__KLAW_CORPUS__"], _name
+assert auto_build.mode_command("auto", {"scripts/render_review.py"}) == ["bash", "scripts/check.sh"]
 assert auto_build.mode_command("auto", {"docs/guide/ko/test.md"}) == [
     "python3",
     "scripts/guide_check.py",
