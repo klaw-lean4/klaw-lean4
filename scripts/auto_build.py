@@ -1241,10 +1241,38 @@ def pending_snapshot(args) -> Path | None:
     return snapshot_dir
 
 
+def corpus_lock_path(snapshot_dir: Path) -> Path:
+    """한 서버에서 코퍼스 빌드를 하나만 돌리기 위한 잠금 파일. 스냅샷을 담은 공용 디렉터리에 둔다.
+    두 사람의 코퍼스 빌드가 겹쳐 공용 서버가 메모리 부족으로 멈춘 적이 있다(2026-12-11)."""
+    if os.environ.get("KLAW_BUILD_LOCK"):
+        return Path(os.environ["KLAW_BUILD_LOCK"]).expanduser()
+    return snapshot_dir.parent / ".corpus-build.lock"
+
+
+def acquire_corpus_lock(path: Path):
+    """잡으면 열린 파일(쥐고 있는 동안 잠금 유지), 다른 빌드가 쥐고 있으면 None."""
+    import fcntl
+
+    try:
+        handle = open(path, "a+", encoding="utf-8")
+    except OSError as exc:
+        print(f"== 코퍼스 빌드 잠금 파일을 열지 못함({exc}): 잠금 없이 진행", flush=True)
+        return open(os.devnull, "w", encoding="utf-8")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        return None
+    return handle
+
+
 def run_build(args, command: list[str], snapshot_dir: Path | None) -> int:
     """명령 하나를 돌리고, 실패 이슈와 README 보고, 코퍼스 입력 기록까지 한다."""
     status = run_command(command, ROOT)
-    if status != 0 and hasattr(run_command, "last_log"):
+    if status < 0:
+        # 신호로 멈춘 실행(사람이 멈춤, 서버 재시작, OOM 상한)은 코드 결함이 아니므로 이슈를 만들지 않는다
+        print(f"== 신호 {-status}로 멈춤: 실패 이슈는 남기지 않음", flush=True)
+    elif status != 0 and hasattr(run_command, "last_log"):
         register_failure_issue(
             run_command.last_log,
             command,
@@ -1402,10 +1430,18 @@ def main(argv: Iterable[str] | None = None) -> int:
             # 스냅샷이 없을 때 감시 루프가 죽지 않게 한다(#135)
             print(f"== 코퍼스 빌드를 시작하지 못함: {exc}", flush=True)
             return 1
-        if snapshot_dir is not None:
-            attempted.add(snapshot_fingerprint(snapshot_dir))
-            print(f"== 새 스냅샷 {snapshot_dir.name}: 전체 코퍼스 빌드", flush=True)
-        return run_build(args, build_command, build_snapshot)
+        if build_snapshot is None:
+            return run_build(args, build_command, None)
+        lock = acquire_corpus_lock(corpus_lock_path(build_snapshot))
+        if lock is None:
+            # 기록하지 않으므로 다음 스냅샷 확인 때 다시 시도한다
+            print(f"== 다른 코퍼스 빌드가 돌고 있어 미룹니다 ({corpus_lock_path(build_snapshot).name})", flush=True)
+            return 75
+        with lock:
+            if snapshot_dir is not None:
+                attempted.add(snapshot_fingerprint(snapshot_dir))
+                print(f"== 새 스냅샷 {snapshot_dir.name}: 전체 코퍼스 빌드", flush=True)
+            return run_build(args, build_command, build_snapshot)
 
     initial_status = build_for(set(), pending())
     if args.once:

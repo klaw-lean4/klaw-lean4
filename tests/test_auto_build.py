@@ -741,6 +741,25 @@ with tempfile.TemporaryDirectory() as td:
             (snap / "status.json").write_text(json.dumps({**DONE, "z": {"phase": "done"}}), encoding="utf-8")
             os.utime(snap / "status.json", (old, old))
             assert auto_build.main(argv) == 75  # 상한을 못 걸면 상한 없이 돌리지 않는다
+        # 다른 코퍼스 빌드가 잠금을 쥐고 있으면 미루고 기록하지 않는다
+        os.environ["KLAW_MEMORY_MAX_GB"] = "0"
+        (snap / "status.json").write_text(json.dumps({**DONE, "w": {"phase": "done"}}), encoding="utf-8")
+        os.utime(snap / "status.json", (old, old))
+        held = auto_build.acquire_corpus_lock(auto_build.corpus_lock_path(snap.resolve()))
+        assert held is not None
+        before = len(commands)
+        assert auto_build.main(argv) == 75
+        assert len(commands) == before
+        assert auto_build.snapshot_needs_build(snap.resolve(), out)
+        held.close()
+        assert auto_build.main(argv) == 0 and len(commands) == before + 1
+        # 신호로 멈춘 실행은 실패 이슈를 만들지 않는다
+        (snap / "status.json").write_text(json.dumps({**DONE, "v": {"phase": "done"}}), encoding="utf-8")
+        os.utime(snap / "status.json", (old, old))
+        with mock.patch.object(auto_build, "run_command", return_value=-15), \
+             mock.patch.object(auto_build, "register_failure_issue") as issue:
+            assert auto_build.main(argv) == -15
+            assert not issue.called
         os.environ.pop("KLAW_MEMORY_MAX_GB")
 
 with mock.patch.object(auto_build, "_meminfo_gb", return_value={"MemTotal": 46.0}):
