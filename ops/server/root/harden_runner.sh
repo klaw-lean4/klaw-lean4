@@ -10,7 +10,7 @@
 #     NoNewPrivileges, PrivateTmp, ProtectSystem=full, ProtectKernel*, ProtectControlGroups=no(klaw-queue 가
 #     사용자 scope 를 만들어야 함)
 # - runner 가 작업을 돌리는 중이면(Runner.Worker) 다시 띄우지 않고 멈춘다. 돌고 있는 일은 죽이지 않는다.
-# - runner 계정이 sudo·docker·adm 무리에 들어 있으면 경고한다(공개 저장소의 작업이 root 와 같은 힘을 갖게 됨).
+# - runner 계정이 관리자·docker·adm 무리에 들어 있으면 경고한다(공개 저장소의 작업이 root 와 같은 힘을 갖게 됨).
 set -euo pipefail
 
 MEM=8G
