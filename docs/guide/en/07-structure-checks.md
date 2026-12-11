@@ -4,10 +4,11 @@ order: 7
 lang: en
 title: Structural Checks
 summary: Missing or deleted citations, duplicate articles, unreceived delegations, junyong cycles, addenda signals, Constitutional Court cross-checks, and how Ref.ok / Ref.ok_sound verify linker output in Lean.
-updated: 2026-12-11
-basis_commit: 4501abe3d28b
+updated: 2026-12-12
+basis_commit: 1542c92aac15
 sources:
   - ksem/klawc.py
+  - ksem/kcase.py
   - lean/KLawC/Core/Refs.lean
   - compiler/resolve.py
   - ksem/merge_report.py
@@ -66,3 +67,4 @@ A Grade A finding proves that **given the parsed article table and resolved addr
 - **`delegationUnreceived` (M)**: An Act says "prescribed by Presidential Decree", but the Decree never cites `Act Art. N`. Grade M because the Decree might implement the matter without an explicit citation. Delegation chains are also analyzed via dominator trees (`analysis.dominators`).
 - **`junyongCycle` (M)**: Iterative Tarjan SCC (`klawc.tarjan`) on the **paragraph-level** *junyong* graph (avoiding false 2-node self-cycles when Art. 6(2) cites "Art. 6"). Example verified against source text: Anti-Corruption & Civil Rights Commission directive Art. 25(5) ↔ Art. 31.
 - **`detc_check` (`--detc`)**: Cross-checks Constitutional Court decisions against current XMLs to flag still-present unconstitutional/nonconforming provisions (`unconstitutionalAmendedAfter` tracked separately if amended after decision).
+- **`kcase.case_check` (`--cases`, #188)**: Links the articles cited by court precedents (`참조조문`, law names written without 「」), legal interpretations (`안건명`, `질의요지`) and administrative appeal decisions (`재결요지`, `이유`) to the statute corpus; on by default in `kbuild full`. These documents apply or interpret law, so no norm IR is built and their outcomes are not used. Output: `case_cites.jsonl` (link state `live`/`deleted`/`absent`/`unlinked`/`ambiguous`) and `summary.json` → `cases`. The only signal, `caseCiteMissing` (M), fires when the document date is on or after the current version's effective date and the cited article is absent or deleted in that version; earlier documents count as `missing_version_unknown`, citations of a former version ("구 …법") as `missing_old_version`.

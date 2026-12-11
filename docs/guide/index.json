@@ -370,15 +370,16 @@
     "en": "docs/guide/en/07-structure-checks.md"
    },
    "updated": {
-    "ko": "2026-12-11",
-    "en": "2026-12-11"
+    "ko": "2026-12-12",
+    "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "4501abe3d28b",
-    "en": "4501abe3d28b"
+    "ko": "1542c92aac15",
+    "en": "1542c92aac15"
    },
    "sources": [
     "compiler/resolve.py",
+    "ksem/kcase.py",
     "ksem/klawc.py",
     "ksem/merge_report.py",
     "lean/KLawC/Core/Refs.lean"
@@ -702,12 +703,12 @@
     "en": "docs/guide/en/13-grades-and-outputs.md"
    },
    "updated": {
-    "ko": "2026-12-11",
-    "en": "2026-12-11"
+    "ko": "2026-12-12",
+    "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "7aac3d8c4378",
-    "en": "7aac3d8c4378"
+    "ko": "1542c92aac15",
+    "en": "1542c92aac15"
    },
    "sources": [
     "docs/REVIEW.md",
@@ -1166,6 +1167,9 @@
   "ksem/kcap.py": [
    "generated-lean",
    "numeric-checks"
+  ],
+  "ksem/kcase.py": [
+   "structure-checks"
   ],
   "ksem/kfine.py": [
    "law-basics",

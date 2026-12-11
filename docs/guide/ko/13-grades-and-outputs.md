@@ -4,8 +4,8 @@ order: 13
 lang: ko
 title: 등급과 출력 파일 읽는 법
 summary: 발견 등급 A·B·C·M, 파이프라인·전체/부분 빌드와 원문 유형별 XML 감사의 출력 파일, 과태료 행별 근거 정보, 검토 카드와 원문 대조 검토 흐름을 설명합니다.
-updated: 2026-12-11
-basis_commit: 7aac3d8c4378
+updated: 2026-12-12
+basis_commit: 1542c92aac15
 sources:
   - docs/REVIEW.md
   - ksem/klawc.py
@@ -50,6 +50,7 @@ keywords:
 |---|---|
 | `summary.json` | 전체 통계: 법령 수, 인용 수, 진단 건수, `roundtrip_checked` / `roundtrip_ok`, 실행 시간 등 |
 | `faults.jsonl` | 구조 검사(`klawc.py`)가 찾은 진단 목록: A(없는·삭제된 인용 등)와 M(준용 순환, 위임 미이행 등) |
+| `case_cites.jsonl` | 판례·법령해석례·행정심판례가 인용한 조문과 이음 상태(#188). 신호 `caseCiteMissing`(M)은 `faults.jsonl`에 |
 | `coverage.json` | 문장층 통계: 단위·위계·문형별 IR 비율, 실패 이유별 개수, 정의어 앞선 사용·미사용 정의 수 등 |
 | `conflicts.jsonl` | 규범 충돌 후보 (B·C 등급). 각각 `lean` 정리 이름, `cover` 판정, `pair_group` 번호 포함 |
 | `conflict_groups.jsonl` | `conflicts.jsonl`을 조문 쌍 단위로 묶은 표. n번째 줄이 `pair_group` n |

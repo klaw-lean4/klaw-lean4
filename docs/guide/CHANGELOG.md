@@ -3,6 +3,10 @@
 새 기록은 맨 위에 씁니다. 형식: `- [장 id] 무엇을 왜 고쳤는지 (#이슈)`.
 Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
+## 2026-12-12
+
+- [구조 검사·등급과 출력(한·영) / structure checks, grades and outputs] 판례·법령해석례·행정심판례 인용 대조(`--cases`, `case_cites.jsonl`, `caseCiteMissing`)를 더했습니다. (#188)
+
 ## 2026-12-11
 
 - [등급과 출력·FAQ(한·영) / grades and outputs, FAQ] A 등급 설명을 RIGOR 9절 신뢰 기반과 맞췄습니다. 커널은 추출된 조문표 위의 사실을 확인하고, 추출 자체는 커널 밖입니다. (#137)
