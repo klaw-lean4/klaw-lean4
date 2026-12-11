@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import ntpath
+import shutil
 import os
 from pathlib import Path
 import re
@@ -1074,7 +1075,62 @@ def default_jobs(per_job_gb: float | None = None) -> int:
         available_gb = meminfo["MemAvailable"] / (1024 * 1024)
     except (OSError, KeyError, ValueError, IndexError):
         return max(1, min(cpu, 4))
+    if memory_cap_gb() > 0:
+        available_gb = min(available_gb, memory_cap_gb())  # 빌드에 건 상한 안에서 나눈다
     return max(1, min(cpu, int(available_gb * 0.7 // max(per_job_gb, 0.5))))
+
+
+def _meminfo_gb() -> dict[str, float]:
+    """/proc/meminfo 를 GB 로. 읽지 못하면 빈 dict."""
+    try:
+        with open("/proc/meminfo", encoding="ascii") as file:
+            rows = [line.split() for line in file]
+    except OSError:
+        return {}
+    return {
+        row[0].rstrip(":"): int(row[1]) / (1024 * 1024)
+        for row in rows if len(row) >= 2 and row[1].isdigit()
+    }
+
+
+def memory_cap_gb() -> float:
+    """코퍼스 빌드 전체(자식 프로세스와 lake build 포함)에 거는 메모리 상한(GB). 0 이면 상한 없음.
+    기본은 24GB 와 전체 메모리의 절반 가운데 작은 것. 공용 서버가 OOM 으로 멈춘 적이 있어(2026-12-11)
+    상한을 넘으면 빌드만 죽고 서버의 다른 작업은 남게 한다. KLAW_MEMORY_MAX_GB 로 바꾼다."""
+    if os.environ.get("KLAW_MEMORY_MAX_GB"):
+        return max(0.0, float(os.environ["KLAW_MEMORY_MAX_GB"]))
+    total = _meminfo_gb().get("MemTotal", 0.0)
+    return min(24.0, total / 2) if total else 24.0
+
+
+def memory_capped(command: list[str], cap_gb: float) -> list[str]:
+    """systemd-run --user --scope 로 메모리 상한을 건 명령. 스왑으로 넘치지 않게 스왑도 막는다.
+    systemd 사용자 세션이 없으면 상한 없이 돌리지 않고 알린다(호출자가 고른다)."""
+    if cap_gb <= 0:
+        return command
+    return [
+        "systemd-run", "--user", "--scope", "--quiet",
+        "-p", f"MemoryMax={cap_gb:g}G",
+        "-p", "MemorySwapMax=0",
+        "--",
+        *command,
+    ]
+
+
+def can_cap_memory() -> bool:
+    return bool(shutil.which("systemd-run")) and bool(os.environ.get("XDG_RUNTIME_DIR"))
+
+
+def memory_available_for(cap_gb: float) -> tuple[bool, str]:
+    """지금 남은 메모리가 상한만큼 있는지. 다른 사람의 큰 작업이 돌고 있으면 그 위에 얹지 않는다."""
+    if cap_gb <= 0:
+        return True, "상한 없음"
+    available = _meminfo_gb().get("MemAvailable")
+    if available is None:
+        return True, "meminfo 없음"
+    if available < cap_gb:
+        return False, f"남은 메모리 {available:.1f}GB < 빌드 상한 {cap_gb:g}GB"
+    return True, f"남은 메모리 {available:.1f}GB"
 
 
 def corpus_command(
@@ -1150,8 +1206,24 @@ def selected_build(
         output = corpus_output(args, snapshot_dir)
         jobs = args.jobs or default_jobs()
         python = corpus_python(args.python)
-        return corpus_command(snapshot_dir, output, jobs, python), snapshot_dir
+        command = corpus_command(snapshot_dir, output, jobs, python)
+        cap = memory_cap_gb()
+        if cap > 0:
+            if not can_cap_memory():
+                raise MemoryCapError(
+                    "systemd-run --user 를 쓸 수 없어 메모리 상한을 걸 수 없습니다. "
+                    "KLAW_MEMORY_MAX_GB=0 으로 상한 없이 돌리려면 직접 정하세요."
+                )
+            ok, why = memory_available_for(cap)
+            if not ok:
+                raise MemoryCapError(f"지금은 코퍼스 빌드를 시작하지 않습니다: {why}")
+            command = memory_capped(command, cap)
+        return command, snapshot_dir
     return mode_command(selected_mode, changed), None
+
+
+class MemoryCapError(RuntimeError):
+    """메모리 상한을 지킬 수 없어 코퍼스 빌드를 미룬다."""
 
 
 def pending_snapshot(args) -> Path | None:
@@ -1320,15 +1392,19 @@ def main(argv: Iterable[str] | None = None) -> int:
     def build_for(changed: set[str], snapshot_dir: Path | None) -> int:
         if custom_command:
             return run_build(args, command, None)
-        if snapshot_dir is not None:
-            attempted.add(snapshot_fingerprint(snapshot_dir))
-            print(f"== 새 스냅샷 {snapshot_dir.name}: 전체 코퍼스 빌드", flush=True)
         try:
             build_command, build_snapshot = selected_build(args, changed, snapshot_dir)
+        except MemoryCapError as exc:
+            # 기록하지 않으므로 다음 스냅샷 확인 때 다시 시도한다
+            print(f"== {exc}", flush=True)
+            return 75
         except FileNotFoundError as exc:
             # 스냅샷이 없을 때 감시 루프가 죽지 않게 한다(#135)
             print(f"== 코퍼스 빌드를 시작하지 못함: {exc}", flush=True)
             return 1
+        if snapshot_dir is not None:
+            attempted.add(snapshot_fingerprint(snapshot_dir))
+            print(f"== 새 스냅샷 {snapshot_dir.name}: 전체 코퍼스 빌드", flush=True)
         return run_build(args, build_command, build_snapshot)
 
     initial_status = build_for(set(), pending())

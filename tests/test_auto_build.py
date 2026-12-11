@@ -702,6 +702,7 @@ with tempfile.TemporaryDirectory() as td:
         mock.patch.object(auto_build, "update_readme_build_report", return_value=False),
     ):
         argv = ["--once", "--snap-root", str(snaps), "--corpus-out", str(out), "--jobs", "2"]
+        os.environ["KLAW_MEMORY_MAX_GB"] = "0"
         assert auto_build.main(argv) == 0
         assert commands[-1][1:3] == ["ksem/kbuild.py", "full"], commands
         assert commands[-1][commands[-1].index("--snap") + 1] == str(snap.resolve())
@@ -721,5 +722,31 @@ with tempfile.TemporaryDirectory() as td:
         # 스냅샷 감시를 끄면 코퍼스를 돌리지 않는다
         assert auto_build.main(argv + ["--no-snapshot-watch"]) == 0
         assert commands[-1] == ["bash", "scripts/check.sh"], commands
+
+        # 메모리 상한: systemd-run 으로 감싸고, 남은 메모리가 상한보다 적으면 빌드를 미루고 기록하지 않는다
+        (snap / "status.json").write_text(json.dumps({**DONE, "y": {"phase": "done"}}), encoding="utf-8")
+        os.utime(snap / "status.json", (old, old))
+        os.environ["KLAW_MEMORY_MAX_GB"] = "20"
+        with mock.patch.object(auto_build, "can_cap_memory", return_value=True), \
+             mock.patch.object(auto_build, "_meminfo_gb", return_value={"MemTotal": 46.0, "MemAvailable": 7.0}):
+            assert auto_build.main(argv) == 75
+            assert commands[-1] == ["bash", "scripts/check.sh"], commands  # 아무것도 돌리지 않음
+        assert auto_build.snapshot_needs_build(snap.resolve(), out)
+        with mock.patch.object(auto_build, "can_cap_memory", return_value=True), \
+             mock.patch.object(auto_build, "_meminfo_gb", return_value={"MemTotal": 46.0, "MemAvailable": 40.0}):
+            assert auto_build.main(argv) == 0
+        assert commands[-1][:7] == ["systemd-run", "--user", "--scope", "--quiet", "-p", "MemoryMax=20G", "-p"], commands
+        assert "MemorySwapMax=0" in commands[-1] and "ksem/kbuild.py" in commands[-1]
+        with mock.patch.object(auto_build, "can_cap_memory", return_value=False):
+            (snap / "status.json").write_text(json.dumps({**DONE, "z": {"phase": "done"}}), encoding="utf-8")
+            os.utime(snap / "status.json", (old, old))
+            assert auto_build.main(argv) == 75  # 상한을 못 걸면 상한 없이 돌리지 않는다
+        os.environ.pop("KLAW_MEMORY_MAX_GB")
+
+with mock.patch.object(auto_build, "_meminfo_gb", return_value={"MemTotal": 46.0}):
+    os.environ.pop("KLAW_MEMORY_MAX_GB", None)
+    assert auto_build.memory_cap_gb() == 23.0
+with mock.patch.object(auto_build, "_meminfo_gb", return_value={"MemTotal": 128.0}):
+    assert auto_build.memory_cap_gb() == 24.0
 
 print("자동 빌드 감시 시험 ok")
