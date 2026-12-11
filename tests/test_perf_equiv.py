@@ -384,20 +384,20 @@ with tempfile.TemporaryDirectory() as td16d:
     for f in sorted((ROOT / "tests" / "samples" / "sample").glob("*.xml")):
         (raw_d / f.name).write_bytes(f.read_bytes())
     subprocess.run(
-        [sys.executable, str(ROOT / "ksem" / "klawc.py"), "all", "--raw", str(raw_d), "--detc", str(detc_d),
+        [sys.executable, str(ROOT / "ksem" / "klawc.py"), "all", "--raw", str(raw_d), "--detc", str(detc_d), "--date", "20261209",
          "--out", str(out_d), "--no-lean", "--no-sem"],
         check=True, capture_output=True, text=True, cwd=ROOT,
     )
     for f in sorted((ROOT / "tests" / "samples" / "sample_detc").glob("*.xml")):
         (detc_d / f.name).write_bytes(f.read_bytes())
     r_detc_1 = subprocess.run(
-        [sys.executable, str(ROOT / "ksem" / "klawc.py"), "all", "--raw", str(raw_d), "--detc", str(detc_d),
+        [sys.executable, str(ROOT / "ksem" / "klawc.py"), "all", "--raw", str(raw_d), "--detc", str(detc_d), "--date", "20261209",
          "--out", str(out_d), "--no-lean", "--no-sem", "--incremental"],
         check=True, capture_output=True, text=True, cwd=ROOT,
     )
     assert "변경 없음" not in r_detc_1.stdout, "--detc XML 추가 시 --incremental 이 건너뛰면 안 됨"
     r_detc_2 = subprocess.run(
-        [sys.executable, str(ROOT / "ksem" / "klawc.py"), "all", "--raw", str(raw_d), "--detc", str(detc_d),
+        [sys.executable, str(ROOT / "ksem" / "klawc.py"), "all", "--raw", str(raw_d), "--detc", str(detc_d), "--date", "20261209",
          "--out", str(out_d), "--no-lean", "--no-sem", "--incremental"],
         check=True, capture_output=True, text=True, cwd=ROOT,
     )
