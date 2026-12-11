@@ -669,25 +669,9 @@ _g65er = [r for r in klawc.resolve([_g65e])[0] if r["src"] == "65" and r["dst_ar
 assert len(_g65er) == 1 and _g65er[0]["dst_name"] == "병법시행령" and "alts" not in _g65er[0], _g65er
 print("ok7")
 
-# #159: 에이전트 스킬 저장소 — 폴더, SKILL.md 머리말 name, .claude/skills/README.md 목록 표가 서로 맞고,
-# 밖에서 가져온 스킬(출처 칸에 github 링크)에는 LICENSE 파일이 있다.
-_skroot = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".claude", "skills")
-_skdirs = sorted(d for d in os.listdir(_skroot) if os.path.isdir(os.path.join(_skroot, d)))
-for _d in _skdirs:
-    _p = os.path.join(_skroot, _d, "SKILL.md")
-    assert os.path.exists(_p), f"{_d}: SKILL.md 없음"
-    _head = open(_p, encoding="utf-8").read().split("---")[1]
-    _nm = _re.search(r"^name:\s*(\S+)\s*$", _head, _re.M)
-    assert _nm and _nm.group(1) == _d, f"{_d}: 머리말 name 이 폴더 이름과 다름 ({_nm and _nm.group(1)})"
-    assert _re.search(r"^description:\s*\S", _head, _re.M), f"{_d}: 머리말 description 없음"
-_skrows = {}
-for _ln in open(os.path.join(_skroot, "README.md"), encoding="utf-8"):
-    _m = _re.match(r"^\| `([a-z0-9-]+)` \|(.*)$", _ln)
-    if _m:
-        _skrows[_m.group(1)] = _m.group(2)
-assert sorted(_skrows) == _skdirs, (sorted(_skrows), _skdirs)
-for _d, _row in _skrows.items():
-    if "](https://github.com/" in _row.split("|")[1]:
-        assert _re.search(r"[0-9a-f]{40}", _row), f"{_d}: 가져온 스킬에 고정 커밋 없음"
-        assert any(f.startswith("LICENSE") for f in os.listdir(os.path.join(_skroot, _d))), f"{_d}: LICENSE 없음"
+# #159: 에이전트 스킬 저장소 검사(구조, 목록 표, 출처·라이선스, 실행 파일, 위험 지시 패턴). 규칙은 scripts/skill_check.py.
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+import skill_check as _skc
+_skerr = _skc.check()
+assert not _skerr, _skerr
 print("ok8")

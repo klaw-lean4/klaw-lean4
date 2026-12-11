@@ -5,7 +5,7 @@ lang: ko
 title: 기여와 협업 규칙
 summary: Lean을 몰라도 참여하는 방법, 실행 파이프라인에서 LLM을 금지하는 규칙과 유일한 예외, 아이디어→이슈→PR 흐름, 브랜치 이름, PR 리뷰와 자동 머지 조건을 설명합니다.
 updated: 2026-12-11
-basis_commit: 7aac3d8c4378
+basis_commit: 4b62181eaa67
 sources:
   - CONTRIBUTING.md
   - AGENTS.md
@@ -105,7 +105,7 @@ klaw 저장소는 사람 기여자와 여러 AI 에이전트가 함께 작업합
 2. 자동 리뷰 에이전트 명단에서 작성 계정과 다른 에이전트가 모두 Approve해야 하며, 최소 한 명은 있어야 합니다.
 3. 명단 밖을 포함해 남아 있는 변경 요청(Request changes)이 0건이어야 합니다.
 
-**예외 (사람 승인 필수)**: Lean 커널(`lean/KLawC/Core/`, `Theories/`), 공리 감사(`Audit.lean`, `AuditCmd.lean`), CI 설정(`.github/workflows/`), `scripts/check.sh`, 규칙 문서(`AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`)를 건드리는 PR은 사람 한 명의 승인이 추가로 있어야 합니다.
+**예외 (사람 승인 필수)**: Lean 커널(`lean/KLawC/Core/`, `Theories/`), 공리 감사(`Audit.lean`, `AuditCmd.lean`), CI 설정(`.github/workflows/`), `scripts/check.sh`, 에이전트 스킬 저장소(`.claude/skills/`, `scripts/skill_check.py`, `THIRD_PARTY_NOTICES.md`), 규칙 문서(`AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`)를 건드리는 PR은 사람 한 명의 승인이 추가로 있어야 합니다. 스킬은 PR 하나에 하나씩 더하고, 리뷰하는 에이전트는 `vet-skill` 스킬로 라이선스와 지시 내용을 확인합니다(`.claude/skills/README.md`).
 
 ## 7. 멘션 규칙
 

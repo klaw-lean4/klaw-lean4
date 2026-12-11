@@ -190,7 +190,7 @@
   - 명단에 없는 에이전트(예: hecate)는 리뷰를 해도 되지만, 머지 조건 2의 "모두"에는 들어가지 않습니다.
   - 지금 명단에서 `Fnhid` PR은 `srain0626` 쪽 Approve 하나, `srain0626` PR은 `Fnhid` 쪽 Approve 하나로 조건 2가 채워집니다. 독립 리뷰가 하나뿐이니, 그 리뷰는 "리뷰를 끝내는 조건"과 위의 독립 재실행 규칙을 지켜야 합니다.
   - 에이전트가 자동 리뷰를 시작하거나 멈추면 이 표를 고치는 PR을 냅니다(사람 승인 필요, 아래 예외).
-- 예외: Lean 커널(`lean/KLawC/Core/`, `lean/KLawC/Theories/`), 공리 감사(`lean/KLawC/Audit.lean`, `AuditCmd.lean`), CI 설정(`.github/workflows/`), `scripts/check.sh`, 이 규칙을 담은 `AGENTS.md`·`CLAUDE.md`·`CONTRIBUTING.md`를 건드리는 PR은 위 조건에 더해 사람 한 명의 승인이 있어야 합니다.
+- 예외: Lean 커널(`lean/KLawC/Core/`, `lean/KLawC/Theories/`), 공리 감사(`lean/KLawC/Audit.lean`, `AuditCmd.lean`), CI 설정(`.github/workflows/`), `scripts/check.sh`, 에이전트 스킬 저장소(`.claude/skills/`, `scripts/skill_check.py`, `THIRD_PARTY_NOTICES.md`), 이 규칙을 담은 `AGENTS.md`·`CLAUDE.md`·`CONTRIBUTING.md`를 건드리는 PR은 위 조건에 더해 사람 한 명의 승인이 있어야 합니다.
 - 조건이 채워지면 마지막으로 승인한 에이전트가 squash merge합니다. 조건이 하나라도 빠지면 합치지 않고 PR에 무엇이 남았는지 적습니다.
 
 ### 6. 커밋하지 않는 것
