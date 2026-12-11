@@ -508,8 +508,16 @@ def update_readme_corpus_report(
     ]
     if not law.get("audit_declarations") and audit_counts:
         law["audit_declarations"] = audit_counts[0]
+    # 자치법규 감사 수를 로그에서 더했으면, 더한 줄 수가 곧 분할 실행 수다 (#200)
+    ordinance_runs = 1
     if not ordinance.get("audit_declarations") and len(audit_counts) > 1:
         ordinance["audit_declarations"] = sum(audit_counts[1:])
+        ordinance_runs = len(audit_counts) - 1
+    ordinance_note = (
+        f"자치법규는 {ordinance_runs}개 분할 빌드의 합계라 프로젝트 간 고유 선언 수와 같지 않습니다. "
+        if ordinance_runs > 1
+        else ""
+    )
 
     snapshot_date = re.search(r"\d{4}-?\d{2}-?\d{2}", snapshot.name)
     snap_label = snapshot_date.group(0) if snapshot_date else snapshot.name
@@ -527,8 +535,8 @@ def update_readme_corpus_report(
         f"{_format_corpus_row('자치법규', ordinance)}\n\n"
         f"{source_report}\n"
         "위임 미이행과 법률유보 수치는 기계적 후보이며, 법령상 결함으로 단정하지 않습니다. "
-        "Lean 감사 선언은 각 빌드 실행의 검사 수를 합산하며, 자치법규는 16개 분할 빌드의 합계라 "
-        "프로젝트 간 고유 선언 수와 같지 않습니다. "
+        "Lean 감사 선언은 각 빌드 실행의 검사 수를 합산합니다. "
+        f"{ordinance_note}"
         "전체 코드 검증(`scripts/check.sh`)은 코퍼스 재분석을 수행하지 않으므로 별도로 기록합니다.\n"
         "<!-- AUTO_CORPUS_REPORT_END -->\n"
     )
