@@ -844,16 +844,34 @@ def check(laws, refs, deleg, junyong, annex=(), date=""):
         # 조문 사본이 여럿이고 조건이 사본마다 나뉜 드문 경우: 커널 명세(사본 하나가 모두 만족)와 어긋난다. 결함이라 단정하지 않는다.
         r["status"] = "fault"; faults.append({"grade": "M", "kind": "copySplit", **base,
             "msg": f"{al}의 같은 번호 사본이 여럿이고 항·호·목 조건을 한 사본이 모두 만족하지 않는다"}); continue
-    # 대상 판본이 기준일 뒤에 시행되면(스냅샷에 시행 전 개정 판본만 있음) 기준일 문안으로는 결함을 말할 수 없다.
-    # A 를 M 으로 내리고 사실만 붙인다. 커널 정리(_fault_)는 A 만 내므로 이 결함은 커널 진술에서 빠진다. (#136)
+    # 기준일에 시행 중이 아닌 문안에서 나온 A 결함은 기준일 결함으로 말할 수 없다(스냅샷에는 법령마다 판본이 하나뿐이라
+    # 시행 전 개정 판본이 들어온다). 출처·대상 판본의 시행일, 출처·대상 조의 조문시행일자 가운데 하나라도 기준일보다
+    # 뒤이면 A 를 M 으로 내리고 그 사실을 붙인다. 커널 정리(_fault_)는 A 만 내므로 이 결함은 커널 진술에서 빠진다. (#136)
+    # 99991231 같은 9999 년 값은 실제 시행일이 아니라 자리 표시자라 '모름'으로 보고 쓰지 않는다.
     if date:
+        def _after(v):
+            d = _NON_DIGIT_RX.sub("", v or "")
+            return d if len(d) == 8 and not d.startswith("9999") and d > date else ""
+        def _art_after(law_id, code):
+            return max((_after(a.get("effective")) for a in idx[law_id].get(code, [])), default="") if code else ""
         for f in faults:
-            if f["grade"] != "A" or not f.get("dst"):
+            if f["grade"] != "A":
                 continue
-            eff = _NON_DIGIT_RX.sub("", byid[f["dst"]].get("effective", "") or "")
-            if len(eff) == 8 and eff > date:
-                f["grade"], f["dst_effective"] = "M", eff
-                f["msg"] += f" (대상 판본 시행일 {eff}이 기준일 {date}보다 뒤: 기준일에 시행 중인 문안은 스냅샷에 없다)"
+            why = []
+            for side, lid, code in (("src", f.get("law"), f.get("art")), ("dst", f.get("dst"), f.get("dst_art"))):
+                if not lid or lid not in byid:
+                    continue
+                eff = _after(byid[lid].get("effective"))
+                if eff:
+                    f[f"{side}_effective"] = eff
+                    why.append(f"{'출처' if side == 'src' else '대상'} 판본 시행일 {eff}")
+                aeff = _art_after(lid, code)
+                if aeff:
+                    f[f"{side}_art_effective"] = aeff
+                    why.append(f"{'출처' if side == 'src' else '대상'} {artlabel(code)} 시행일 {aeff}")
+            if why:
+                f["grade"] = "M"
+                f["msg"] += f" ({', '.join(why)}이 기준일 {date}보다 뒤: 기준일에 시행 중인 문안이 스냅샷에 없다)"
     # 위임 미이행 후보: 법률의 "대통령령으로 정한다"를 시행령이 한 번도 "법 제N조"로 받지 않음
     byname = {norm(l["name"]): l for l in laws}
     received = set((r["src"], r["dst"], r["dst_art"]) for r in refs if r["dst"])

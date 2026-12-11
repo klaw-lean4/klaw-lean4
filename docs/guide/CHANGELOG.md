@@ -5,8 +5,8 @@ Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
 ## 2026-12-11
 
-- [구조 검사 / structure checks] 대상 판본이 기준일 뒤에 시행되면 A 결함을 M으로 내리는 규칙을 A 등급의 셋째 전제로 적었습니다. (#136)
-- [structure checks] Documented the third Grade A premise: faults against a target version effective after the reference date are downgraded to M. (#136)
+- [구조 검사 / structure checks] 출처·대상 판본이나 조가 기준일 뒤에 시행되면 A 결함을 M으로 내리는 규칙을 A 등급의 셋째 전제로 적었습니다(9999년 값은 모름). (#136)
+- [structure checks] Documented the third Grade A premise: faults whose citing or cited version or article takes effect after the reference date are downgraded to M (year-9999 values count as unknown). (#136)
 
 ## 2026-12-10
 
