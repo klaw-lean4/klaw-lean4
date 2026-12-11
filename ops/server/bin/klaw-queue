@@ -38,7 +38,8 @@ order_tickets() {
   local now t p ns
   now=$(date +%s)
   for t in $(ls "$TICKETS" 2>/dev/null); do
-    kill -0 "${t##*.}" 2>/dev/null || { rm -f "$TICKETS/$t" 2>/dev/null; continue; }
+    # kill -0 은 다른 계정의 살아 있는 프로세스에도 실패하므로(EPERM) /proc 로 본다. 다른 계정의 표를 지우지 않기 위해서다.
+    [ -d "/proc/${t##*.}" ] || { rm -f "$TICKETS/$t" 2>/dev/null; continue; }
     p=${t%%.*}; ns=${t#*.}; ns=${ns%%.*}
     echo "$(( p * AGE_SEC - (now - ns / 1000000000) )) $ns $t"
   done | sort -n -k1,1 -k2,2 | awk '{print $3}'
@@ -85,7 +86,8 @@ if [ -e "$PAUSE" ]; then
   echo "klaw-queue: 서버 자원 위험으로 새 일을 잠시 받지 않음, 풀릴 때까지 기다림: $(cat "$PAUSE" 2>/dev/null)" >&2
   while [ -e "$PAUSE" ]; do sleep 30; done
 fi
-if ! flock -n 9; then
+# 이미 기다리는 표가 있으면 바로 잠그지 않고 줄을 선다. 앞의 일이 막 끝난 순간에 온 일이 기다리던 일을 앞지르지 않게.
+if [ -n "$(order_tickets)" ] || ! flock -n 9; then
   if [ "$WAIT" = 0 ]; then
     echo "klaw-queue: 다른 일이 돌고 있어 그만둠: $(cat "$INFO" 2>/dev/null)" >&2
     exit 75
