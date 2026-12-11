@@ -1,0 +1,951 @@
+//! `ksem/ksemcheck.py` 의 `emit_checks` 와 `ksem/klawc.py` 의 `stage_shards` 를 옮긴 것.
+//!
+//! 입력은 파이썬이 `emit_checks` 에 넘기는 목록 일곱 개를 한 줄에 하나씩 `json.dumps(…, ensure_ascii=False)` 한 JSONL
+//! (`conflicts`, `certs`, `qconf`, `typing`, `res_pairs`, `fines`, `farkas`). 원자·행위 번호가 쓰는 순서에 따라 매겨지므로
+//! 파이썬과 같은 순서로 차례로 돈다. 목록은 줄 단위로 읽고 400개(덩어리)씩만 들고 있는다.
+//!
+//! 파이썬 `emit_checks` 는 받은 dict 에 `lean`(과 충돌에는 `cover`)을 붙인다. 여기서는 그 변경을
+//! `[목록 이름, 번호, {키: 값}]` JSONL 로 낸다. 파이썬 쪽은 차례로 `lists[name][i].update(d)` 하면 같아진다
+//! (같은 해소 쌍이 여러 갈래에 들면 뒤의 줄이 덮는다. 키 자리는 처음 넣은 자리 그대로: 파이썬과 같다).
+
+use crate::pyval::{divmod1000, json_str, py_cmp, py_eq, V, R};
+use crate::{for_lines, lean_doc, prune_stale_lean, write_if_changed};
+use regex::Regex;
+use std::cmp::Ordering;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+const CHUNK: usize = 400;
+const ATOM_CAP: usize = 12;
+pub const SHARD_MODS: usize = 400;
+
+const SPECIALIS_WHY: &str = "묵시적 특별규정 (요건이 더 구체적인 쪽이 우선, Lean Specialis.subsumes·resolves)";
+const RESTRICT_WHY: &str = "금지 쪽 한정어 가운데 의무·허용 쪽에 없는 것이 있다: 그 한정어를 만족하지 않는 방법으로 이행하면 둘 다 지킨다 (Lean Restrict.coexist, 한정어 원자를 해석하지 않을 때)";
+const RESTRICT_WIN_WHY: &str = "의무·허용의 기간·금액 구간 안에 금지의 구간 밖인 값이 있다: 그 값으로 이행하면 둘 다 지킨다 (Lean Restrict.inW, 증인 값을 커널이 계산)";
+
+/// kfine.LOCAL_ORDINANCE 등과 kfine.LEAN_CONST (출처, 상한 값, Lean 상수)
+const LOCAL_CONSTS: [(&str, &str, &str); 3] = [
+    ("local-ordinance", "10000000", "Local.ordinanceCap"),
+    ("local-facility", "500000", "Local.facilityCap"),
+    ("local-evasion", "5", "Local.evasionTimes"),
+];
+
+const HEAD: &str = "import KLawC.Core\nimport KLawC.Theories\nset_option linter.all false";
+const GEN: &str = "\n/-! 생성됨: 손으로 고치지 말 것. -/";
+
+/// 파이썬 `\s` (str 패턴) = str.isspace(): 유니코드 White_Space 에 U+001C..U+001F 를 더한 것
+fn fit_rx() -> Regex {
+    let s = r"[\s\x1C-\x1F]";
+    Regex::new(&format!("(?:이|같은){s}?(?:법|영|규칙|조례)(?:[^⟧]{{0,30}})?에{s}?(?:적합|맞|위반되지{s}?아니)")).unwrap()
+}
+
+// ------------------------------------------------------------ 값 도우미
+
+fn s(v: &V) -> String {
+    v.to_py_str()
+}
+
+fn doc(d: &V, k: &str) -> R<String> {
+    lean_doc(Some(d.at(k)?))
+}
+
+/// `lean_doc(d[k][:n])` (코드포인트 단위로 자른다)
+fn doc_cut(d: &V, k: &str, n: usize) -> R<String> {
+    match d.at(k)? {
+        V::Str(t) => {
+            let cut: String = t.chars().take(n).collect();
+            lean_doc(Some(&V::Str(cut)))
+        }
+        V::List(xs) => lean_doc(Some(&V::List(xs.iter().take(n).cloned().collect()))),
+        v => Err(format!("TypeError: '{}' object is not subscriptable", v.type_name())),
+    }
+}
+
+fn idx(v: &V, i: usize) -> R<&V> {
+    match v {
+        V::List(xs) => xs.get(i).ok_or_else(|| "IndexError: list index out of range".to_string()),
+        _ => Err(format!("TypeError: '{}' object is not subscriptable", v.type_name())),
+    }
+}
+
+/// `for x, y in xs`: 원소마다 길이 2 로 풀기
+fn pair(v: &V) -> R<(&V, &V)> {
+    match v {
+        V::List(xs) if xs.len() == 2 => Ok((&xs[0], &xs[1])),
+        V::List(xs) => Err(format!("ValueError: expected 2 values to unpack, got {}", xs.len())),
+        _ => Err(format!("TypeError: cannot unpack non-iterable {} object", v.type_name())),
+    }
+}
+
+fn int_text(v: &V) -> R<String> {
+    match v {
+        V::Int(t) => Ok(t.clone()),
+        V::Bool(b) => Ok(if *b { "1".into() } else { "0".into() }),
+        _ => Err(format!("TypeError: 정수가 아닌 값 {} (이 포팅은 정수만 받는다)", v.type_name())),
+    }
+}
+
+fn i128_of(v: &V) -> R<i128> {
+    int_text(v)?.parse::<i128>().map_err(|_| "OverflowError: 정수가 i128 을 넘는다 (파이썬은 크기 제한 없음)".to_string())
+}
+
+fn mod_lit(n: &V) -> R<&'static str> {
+    match n.at("mod")? {
+        V::Str(m) if m == "OBL" => Ok(".obl"),
+        V::Str(m) if m == "PERM" => Ok(".perm"),
+        V::Str(m) if m == "PROH" => Ok(".proh"),
+        V::Str(m) if m == "NOPOWER" => Ok(".nopower"),
+        v => Err(format!("KeyError: {}", v.to_py_str())),
+    }
+}
+
+fn tf(b: bool) -> &'static str {
+    if b {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+fn list_repr<T: std::fmt::Display>(xs: impl IntoIterator<Item = T>) -> String {
+    let v: Vec<String> = xs.into_iter().map(|x| x.to_string()).collect();
+    format!("[{}]", v.join(", "))
+}
+
+/// `ksem_label(r)`: 조 번호는 내림 나눗셈
+fn ksem_label(r: &V) -> R<String> {
+    let (q, rem) = divmod1000(&int_text(r.at("art")?)?);
+    let mut out = format!("제{}조", q);
+    if rem != 0 {
+        out.push_str(&format!("의{}", rem));
+    }
+    if let Some(p) = r.get("para") {
+        if p.truthy() {
+            out.push_str(&format!(" 제{}항", s(p)));
+        }
+    }
+    if let Some(it) = r.get("item") {
+        if it.truthy() {
+            out.push_str(&format!(" 제{}호", divmod1000(&int_text(it)?).0));
+        }
+    }
+    Ok(out)
+}
+
+fn is_why(r: &V, w: &str) -> bool {
+    r.get("why").map_or(false, |v| py_eq(v, &V::Str(w.into())))
+}
+
+// ------------------------------------------------------------ 상태
+
+/// `atoms.setdefault(c, len(atoms))`: 파이썬 hash/eq 로 같은 값은 같은 번호(처음 본 값을 남긴다)
+#[derive(Default)]
+struct Sym {
+    idx: HashMap<String, usize>,
+    vals: Vec<V>,
+}
+
+impl Sym {
+    fn get(&mut self, v: &V) -> R<usize> {
+        let k = v.key()?;
+        if let Some(&i) = self.idx.get(&k) {
+            return Ok(i);
+        }
+        let i = self.vals.len();
+        self.idx.insert(k, i);
+        self.vals.push(v.clone());
+        Ok(i)
+    }
+    fn json(&self) -> String {
+        let mut o = String::from("{");
+        for (i, v) in self.vals.iter().enumerate() {
+            if i > 0 {
+                o.push_str(", ");
+            }
+            o.push_str(&format!("\"{}\": ", i));
+            v.json(&mut o);
+        }
+        o.push('}');
+        o
+    }
+}
+
+struct Ctx {
+    checks_dir: PathBuf,
+    keep: HashSet<String>,
+    mods: Vec<String>,
+    atoms: Sym,
+    acts: Sym,
+    mutw: Option<BufWriter<fs::File>>,
+    written: usize,
+    unchanged: usize,
+    fit: Regex,
+}
+
+impl Ctx {
+    fn write(&mut self, name: &str, text: &str) -> R<()> {
+        if write_if_changed(&self.checks_dir.join(format!("{}.lean", name)), text)? {
+            self.written += 1;
+        } else {
+            self.unchanged += 1;
+        }
+        Ok(())
+    }
+    fn mutate(&mut self, list: &str, i: usize, kv: &[(&str, &str)]) -> R<()> {
+        let Some(w) = self.mutw.as_mut() else { return Ok(()) };
+        let mut o = String::from("[");
+        json_str(&mut o, list);
+        o.push_str(&format!(", {}, {{", i));
+        for (j, (k, v)) in kv.iter().enumerate() {
+            if j > 0 {
+                o.push_str(", ");
+            }
+            json_str(&mut o, k);
+            o.push_str(": ");
+            json_str(&mut o, v);
+        }
+        o.push_str("}]\n");
+        w.write_all(o.as_bytes()).map_err(|e| e.to_string())
+    }
+    fn norm_lit(&mut self, n: &V, act: &V) -> R<String> {
+        let mut cs = Vec::new();
+        for c in n.at("conds")?.as_list()? {
+            let (x, ng) = pair(c)?;
+            cs.push(format!("({}, {})", self.atoms.get(x)?, tf(ng.truthy())));
+        }
+        let mut ex = Vec::new();
+        for e in n.at("excs")?.as_list()? {
+            ex.push(self.atoms.get(e)?.to_string());
+        }
+        let m = mod_lit(n)?;
+        let a = self.acts.get(act)?;
+        Ok(format!("{{ mod := {}, act := {}, conds := [{}], excs := [{}] }}", m, a, cs.join(", "), ex.join(", ")))
+    }
+}
+
+/// `flush(prefix, items, render)` 를 줄 단위로: 400개마다 파일 하나
+struct Chunker {
+    prefix: &'static str,
+    k: usize,
+    cur: Option<(String, Vec<String>)>,
+}
+
+impl Chunker {
+    fn new(prefix: &'static str) -> Self {
+        Chunker { prefix, k: 0, cur: None }
+    }
+    fn name_of(&self, k: usize) -> String {
+        format!("{}{:04}", self.prefix, k / CHUNK)
+    }
+    /// 다음 항목의 (번호, 모듈 이름). 덩어리가 차면 앞 덩어리를 쓴다.
+    fn next(&mut self, ctx: &mut Ctx) -> R<(usize, String)> {
+        if self.k % CHUNK == 0 {
+            self.close(ctx)?;
+            let name = self.name_of(self.k);
+            ctx.keep.insert(format!("{}.lean", name));
+            let l = vec![HEAD.to_string(), GEN.to_string(), format!("namespace KLawC.Checks.{}", name), "open KLawC.Deontic KLawC.Arith KLawC.Typing\n".to_string()];
+            self.cur = Some((name, l));
+        }
+        let k = self.k;
+        self.k += 1;
+        Ok((k, self.cur.as_ref().unwrap().0.clone()))
+    }
+    fn add(&mut self, lines: Vec<String>) {
+        self.cur.as_mut().unwrap().1.extend(lines);
+    }
+    fn close(&mut self, ctx: &mut Ctx) -> R<()> {
+        if let Some((name, mut l)) = self.cur.take() {
+            l.push(format!("end KLawC.Checks.{}\n", name));
+            ctx.write(&name, &l.join("\n"))?;
+            ctx.mods.push(format!("KLawC.Checks.{}", name));
+        }
+        Ok(())
+    }
+}
+
+const WINDOW: usize = 1024;
+
+/// JSONL 을 줄 번호와 함께 차례로. `want(i)` 가 참인 줄만 JSON 으로 읽는다.
+/// 읽기(JSON 해석)는 WINDOW 줄씩 rayon 으로 나눠 하고, 콜백은 입력 순서대로 하나씩 부른다(원자 번호가 순서에 달려 있다).
+fn each_where(path: &Path, want: impl Fn(usize) -> bool, mut f: impl FnMut(usize, V) -> R<()>) -> R<()> {
+    use rayon::prelude::*;
+    let mut buf: Vec<(usize, String)> = Vec::with_capacity(WINDOW);
+    let mut i = 0usize;
+    let mut run = |buf: &mut Vec<(usize, String)>| -> R<()> {
+        let vs: Vec<R<V>> = buf
+            .par_iter()
+            .map(|(j, line)| crate::pyval::parse_json(line).map_err(|e| format!("{}:{}: {}", path.display(), j + 1, e)))
+            .collect();
+        for ((j, _), v) in buf.iter().zip(vs) {
+            f(*j, v?)?;
+        }
+        buf.clear();
+        Ok(())
+    };
+    for_lines(path, |line| {
+        if want(i) {
+            buf.push((i, line));
+            if buf.len() == WINDOW {
+                run(&mut buf)?;
+            }
+        }
+        i += 1;
+        Ok(())
+    })?;
+    run(&mut buf)
+}
+
+fn each(path: &Path, f: impl FnMut(usize, V) -> R<()>) -> R<()> {
+    each_where(path, |_| true, f)
+}
+
+// ------------------------------------------------------------ 갈래마다 그리기
+
+fn r_conflict(ctx: &mut Ctx, k: usize, c: &V, md: &str, i: usize) -> R<Vec<String>> {
+    let (a, b) = (c.at("a_full")?, c.at("b_full")?);
+    let mut witness = BTreeSet::new();
+    for n in [a, b] {
+        for x in n.at("conds")?.as_list()? {
+            let (x, ng) = pair(x)?;
+            if !ng.truthy() {
+                witness.insert(ctx.atoms.get(x)?);
+            }
+        }
+    }
+    let wl = list_repr(witness.iter());
+    let act = c.at("act")?;
+    let mut l = vec![
+        format!(
+            "/-- [{}·{}·{}] 주체 '{}', 행위 '{}'\n  A: 「{}」 {}: {}\n  B: 「{}」 {}: {} -/",
+            s(c.at("grade")?), s(c.at("kind")?), s(c.at("scope")?), doc(c, "subj")?, doc(c, "act")?,
+            doc(a, "law_name")?, ksem_label(a)?, doc_cut(a, "text", 200)?,
+            doc(b, "law_name")?, ksem_label(b)?, doc_cut(b, "text", 200)?
+        ),
+        format!("def c{}a : Norm := {}", k, ctx.norm_lit(a, act)?),
+        format!("def c{}b : Norm := {}", k, ctx.norm_lit(b, act)?),
+    ];
+    let lean;
+    if py_eq(c.at("grade")?, &V::Str("B".into())) {
+        l.push(format!("theorem c{k}_all : ∀ v, clash c{k}a c{k}b v = true := clash_all _ _ rfl rfl rfl rfl rfl rfl\n"));
+        lean = format!("KLawC.Checks.{}.c{}_all", md, k);
+    } else {
+        l.push(format!("/-- 증인 상황: 원자 {} 만 참. -/", wl));
+        l.push(format!("theorem c{k}_witness : clash c{k}a c{k}b (ofList {wl}) = true := by decide +kernel\n"));
+        lean = format!("KLawC.Checks.{}.c{}_witness", md, k);
+    }
+    let v = cover_verdict(ctx, a, b)?;
+    ctx.mutate("conflicts", i, &[("lean", &lean), ("cover", v)])?;
+    l.push(format!("/-- 덮개 판정({}): 원자 수와 무관한 선형 검사, 뜻은 Cover.classify_sound. -/", v));
+    l.push(format!("theorem c{k}_cover : KLawC.Cover.classifyNorms c{k}a c{k}b = .{v} := by decide\n"));
+    Ok(l)
+}
+
+fn cover_verdict(ctx: &mut Ctx, a: &V, b: &V) -> R<&'static str> {
+    let mut l: Vec<(usize, bool)> = Vec::new();
+    for n in [a, b] {
+        for x in n.at("conds")?.as_list()? {
+            let (x, ng) = pair(x)?;
+            l.push((ctx.atoms.get(x)?, !ng.truthy()));
+        }
+        for e in n.at("excs")?.as_list()? {
+            l.push((ctx.atoms.get(e)?, false));
+        }
+    }
+    let set: HashSet<(usize, bool)> = l.iter().copied().collect();
+    if l.iter().any(|&(x, v)| set.contains(&(x, !v))) {
+        return Ok("free");
+    }
+    Ok(if l.is_empty() { "clashAll" } else { "clashSome" })
+}
+
+/// `contra(a, b)`: (종류, 원자 값, s 의 참거짓)
+fn contra<'a>(a: &'a V, b: &'a V) -> R<Option<(&'static str, &'a V, bool)>> {
+    let tkey = |x: &V, s: bool| -> R<String> { Ok(format!("{}\u{0}i{}", x.key()?, s as u8)) };
+    let conds_set = |n: &V| -> R<HashSet<String>> {
+        let mut h = HashSet::new();
+        for c in n.at("conds")?.as_list()? {
+            let (x, s) = pair(c)?;
+            h.insert(format!("{}\u{0}{}", x.key()?, s.key()?));
+        }
+        Ok(h)
+    };
+    let excs_set = |n: &V| -> R<HashSet<String>> {
+        let mut h = HashSet::new();
+        for e in n.at("excs")?.as_list()? {
+            h.insert(e.key()?);
+        }
+        Ok(h)
+    };
+    let (bc, be, ac, ae) = (conds_set(b)?, excs_set(b)?, conds_set(a)?, excs_set(a)?);
+    for c in a.at("conds")?.as_list()? {
+        let (x, sv) = pair(c)?;
+        let st = sv.truthy();
+        if bc.contains(&tkey(x, !st)?) {
+            return Ok(Some(("contra", x, st)));
+        }
+        if !st && be.contains(&x.key()?) {
+            return Ok(Some(("cond_exc", x, false)));
+        }
+        if ac.contains(&tkey(x, !st)?) || (!st && ae.contains(&x.key()?)) {
+            return Ok(Some(("self", x, false)));
+        }
+    }
+    for c in b.at("conds")?.as_list()? {
+        let (x, sv) = pair(c)?;
+        let st = sv.truthy();
+        if !st && ae.contains(&x.key()?) {
+            return Ok(Some(("exc_cond", x, false)));
+        }
+        if bc.contains(&tkey(x, !st)?) || (!st && be.contains(&x.key()?)) {
+            return Ok(Some(("self", x, false)));
+        }
+    }
+    Ok(None)
+}
+
+struct CertOk {
+    line: usize,
+    atoms: Vec<usize>,
+    pair: Option<(&'static str, usize, bool)>,
+}
+
+fn r_cert(ctx: &mut Ctx, k: usize, cert: &V, t: &CertOk) -> R<Vec<String>> {
+    let (a, b) = pair(cert)?;
+    let act = a.at("act")?;
+    let mut head = vec![
+        format!(
+            "/-- 무모순: 「{}」 {} 와 「{}」 {} 는\n  조건이 서로 배타라 어떤 상황에서도 함께 적용되지 않는다. -/",
+            doc(a, "law_name")?, ksem_label(a)?, doc(b, "law_name")?, ksem_label(b)?
+        ),
+        format!("def k{}a : Norm := {}", k, ctx.norm_lit(a, act)?),
+        format!("def k{}b : Norm := {}", k, ctx.norm_lit(b, act)?),
+    ];
+    let thm = match t.pair {
+        Some((kind, x, sv)) => match kind {
+            "contra" => format!("  clash_false_of_contra _ _ {} {} (by decide) (by decide)\n", x, tf(sv)),
+            "cond_exc" => format!("  clash_false_of_cond_exc _ _ {} (by decide) (by decide)\n", x),
+            "exc_cond" => format!("  clash_false_of_exc_cond _ _ {} (by decide) (by decide)\n", x),
+            _ => format!("  clash_false_of_self_contra _ _ {} (by decide)\n", x),
+        },
+        None => format!("  consistent_of_check _ _ {} (by decide) (by decide) (by decide +kernel)\n", list_repr(t.atoms.iter())),
+    };
+    head.push(format!("theorem k{k}_consistent : ∀ v, clash k{k}a k{k}b v = false :=\n{thm}"));
+    Ok(head)
+}
+
+/// `Fraction(*xs)`: (분자, 분모), 분모 0 은 ZeroDivisionError
+fn frac(v: &V) -> R<(i128, i128)> {
+    let xs = v.as_list()?;
+    let (n, d) = match xs.len() {
+        0 => (0, 1),
+        1 => (i128_of(&xs[0])?, 1),
+        2 => (i128_of(&xs[0])?, i128_of(&xs[1])?),
+        n => return Err(format!("TypeError: Fraction() takes at most 2 arguments ({} given)", n)),
+    };
+    if d == 0 {
+        return Err("ZeroDivisionError: Fraction(n, 0)".into());
+    }
+    Ok((n, d))
+}
+
+fn gcd(a: i128, b: i128) -> i128 {
+    let (mut a, mut b) = (a.abs(), b.abs());
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+/// `int(Fraction(n, d) * L)`: 0 쪽으로 버림
+fn scale1(n: i128, d: i128, l: i128) -> R<i128> {
+    let g = gcd(n, d).max(1);
+    let (mut n, mut d) = (n / g, d / g);
+    if d < 0 {
+        n = -n;
+        d = -d;
+    }
+    let g2 = gcd(l, d).max(1);
+    let num = n.checked_mul(l / g2).ok_or("OverflowError: i128")?;
+    Ok(num / (d / g2))
+}
+
+fn r_qty(ctx: &mut Ctx, k: usize, c: &V, md: &str, i: usize) -> R<Vec<String>> {
+    let (a, b) = (c.at("a")?, c.at("b")?);
+    let mut dens = vec![i128_of(idx(a.at("lo")?, 1)?)?, i128_of(idx(b.at("lo")?, 1)?)?];
+    for q in [a, b] {
+        let h = q.at("hi")?;
+        if h.truthy() {
+            dens.push(i128_of(idx(h, 1)?)?);
+        }
+    }
+    // math.lcm: 절댓값, 0 이 있으면 0
+    let mut l: i128 = 1;
+    for d in &dens {
+        if *d == 0 {
+            l = 0;
+            break;
+        }
+        let g = gcd(l, *d);
+        l = (l / g).checked_mul(d.abs()).ok_or("OverflowError: i128")?;
+    }
+    let scale = |q: &V| -> R<(i128, Option<i128>)> {
+        let (n, d) = frac(q.at("lo")?)?;
+        let lo = scale1(n, d, l)?;
+        let h = q.at("hi")?;
+        let hi = if matches!(h, V::Null) {
+            None
+        } else {
+            let (n, d) = frac(h)?;
+            Some(scale1(n, d, l)?)
+        };
+        Ok((lo, hi))
+    };
+    let ((alo, ahi), (blo, bhi)) = (scale(a)?, scale(b)?);
+    let fmt = |lo: i128, hi: Option<i128>, q: &V| {
+        let o = |k: &str| q.get(k).map_or(false, |v| v.truthy());
+        format!("⟨{}, {}, {}, {}⟩", lo, hi.map_or("none".to_string(), |h| format!("some {}", h)), tf(o("lo_open")), tf(o("hi_open")))
+    };
+    ctx.mutate("qconf", i, &[("lean", &format!("KLawC.Checks.{}.q{}_disjoint", md, k))])?;
+    Ok(vec![
+        format!(
+            "/-- [{}·수치 불일치·{} (×{})] 주체 '{}'\n  A: 「{}」 {}: {}\n  B: 「{}」 {}: {} -/",
+            s(c.at("grade")?), s(c.at("unit")?), l, doc(c, "subj")?,
+            doc(a, "law_name")?, ksem_label(a)?, doc_cut(a, "text", 200)?,
+            doc(b, "law_name")?, ksem_label(b)?, doc_cut(b, "text", 200)?
+        ),
+        format!("def q{}a : Iv := {}", k, fmt(alo, ahi, a)),
+        format!("def q{}b : Iv := {}", k, fmt(blo, bhi, b)),
+        format!("theorem q{k}_disjoint : ∀ p q : Nat, ¬ (q{k}a.memQ p q ∧ q{k}b.memQ p q) := disjointQ_sound _ _ (by decide)\n"),
+    ])
+}
+
+fn r_typing(ctx: &mut Ctx, k: usize, t: &V, md: &str, i: usize) -> R<Vec<String>> {
+    let lv = s(t.at("level")?);
+    ctx.mutate("typing", i, &[("lean", &format!("KLawC.Checks.{}.t{}_illtyped", md, k))])?;
+    Ok(vec![
+        format!(
+            "/-- [M·법률유보 타입 오류 후보] 「{}」 {} (위계 {}): 상위법 인용 없이 {}\n  {} -/",
+            doc(t, "law_name")?, ksem_label(t)?, lv, s(t.at("mod")?), doc_cut(t, "text", 200)?
+        ),
+        format!("def t{} : Clause := ⟨{}, {}, false⟩", k, lv, mod_lit(t)?),
+        format!("theorem t{k}_illtyped : wellTyped t{k} = false := by decide\n"),
+    ])
+}
+
+fn fit_atom<'a>(ctx: &Ctx, n: &'a V) -> R<Option<&'a V>> {
+    for c in n.at("conds")?.as_list()? {
+        let (x, ng) = pair(c)?;
+        if !ng.truthy() {
+            let t = x.as_str().ok_or_else(|| format!("TypeError: expected string, got {}", x.type_name()))?;
+            if ctx.fit.is_match(t) {
+                return Ok(Some(x));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn deleg_atom(n: &V) -> V {
+    match n.get("deleg") {
+        Some(V::List(xs)) if !xs.is_empty() => xs[0].clone(),
+        Some(V::Str(t)) if !t.is_empty() => V::Str(t.chars().next().unwrap().to_string()),
+        _ => V::Null,
+    }
+}
+
+fn r_fit(ctx: &mut Ctx, k: usize, r: &V, md: &str, i: usize) -> R<Vec<String>> {
+    let (a, b) = (r.at("a_full")?, r.at("b_full")?);
+    let fx = fit_atom(ctx, a)?;
+    let fa = match fx {
+        Some(x) => ctx.atoms.get(x)?,
+        None => ctx.atoms.get(&deleg_atom(a))?,
+    };
+    let what = if fx.map_or(false, |x| x.truthy()) { "'이 법에 적합'" } else { "위임 범위 요건" };
+    ctx.mutate("res_pairs", i, &[("lean", &format!("KLawC.Checks.{}.f{}_resolved", md, k))])?;
+    let act = r.at("act")?;
+    Ok(vec![
+        format!(
+            "/-- [해소·적합 요건] 「{}」 {}: {}\n  「{}」 {}: {}\n  {}(원자 {})이 B 의 금지 조건과 양립할 수 없다는 제약 아래, 모든 상황에서 충돌이 없다. -/",
+            doc(a, "law_name")?, ksem_label(a)?, doc_cut(a, "text", 200)?,
+            doc(b, "law_name")?, ksem_label(b)?, doc_cut(b, "text", 200)?, what, fa
+        ),
+        format!("def f{}a : Norm := {}", k, ctx.norm_lit(a, act)?),
+        format!("def f{}b : Norm := {}", k, ctx.norm_lit(b, act)?),
+        format!("theorem f{k}_resolved : ∀ v, sat [fitClause {fa} f{k}b] v = true → clash f{k}a f{k}b v = false :=\n  fun v h => fit_resolves _ _ {fa} (by decide) v h\n"),
+    ])
+}
+
+fn q_atoms(ctx: &mut Ctx, v: &V) -> R<String> {
+    let mut o = Vec::new();
+    for x in v.as_list()? {
+        let t = x.as_str().ok_or_else(|| format!("TypeError: can only concatenate str (not \"{}\") to str", x.type_name()))?;
+        o.push(ctx.atoms.get(&V::Str(format!("Q:{}", t)))?.to_string());
+    }
+    Ok(o.join(", "))
+}
+
+fn r_restrict(ctx: &mut Ctx, k: usize, r: &V, md: &str, i: usize) -> R<Vec<String>> {
+    let qa = q_atoms(ctx, r.at("qa")?)?;
+    let qb = q_atoms(ctx, r.at("qb")?)?;
+    let (a, b) = (r.at("a")?, r.at("b")?);
+    ctx.mutate("res_pairs", i, &[("lean", &format!("KLawC.Checks.{}.r{}_coexist", md, k))])?;
+    Ok(vec![
+        format!(
+            "/-- [공존·한정어] 「{}」 {}: {}\n  「{}」 {}: {}\n  금지 쪽에만 있는 한정어를 만족하지 않는 이행이 의무·허용을 지키면서 금지를 피한다. -/",
+            doc(a, "law")?, s(a.at("art")?), doc_cut(a, "text", 200)?, doc(b, "law")?, s(b.at("art")?), doc_cut(b, "text", 200)?
+        ),
+        format!("theorem r{k}_coexist : ∃ w : Nat → Bool, KLawC.Restrict.meets w [{qa}] = true ∧ KLawC.Restrict.meets w [{qb}] = false :=\n  KLawC.Restrict.coexist _ _ (by decide)\n"),
+    ])
+}
+
+fn r_window(ctx: &mut Ctx, k: usize, r: &V, md: &str, i: usize) -> R<Vec<String>> {
+    let (w, a, b) = (r.at("win")?, r.at("a")?, r.at("b")?);
+    let opt = |h: &V| if matches!(h, V::Null) { "none".to_string() } else { format!("(some {})", s(h)) };
+    ctx.mutate("res_pairs", i, &[("lean", &format!("KLawC.Checks.{}.w{}_window", md, k))])?;
+    let (wa, wb, t) = (w.at("wa")?, w.at("wb")?, s(w.at("t")?));
+    Ok(vec![
+        format!(
+            "/-- [공존·구간] 「{}」 {}: {}\n  「{}」 {}: {}\n  {} 의 구간 안이면서 {} 의 구간 밖인 값 {} ({})으로 이행하면 둘 다 지킨다. -/",
+            doc(a, "law")?, s(a.at("art")?), doc_cut(a, "text", 200)?, doc(b, "law")?, s(b.at("art")?), doc_cut(b, "text", 200)?,
+            doc(w, "pos")?, doc(w, "neg")?, t, s(w.at("kind")?)
+        ),
+        format!(
+            "theorem w{k}_window : KLawC.Restrict.inW {} {} {t} = true ∧ KLawC.Restrict.inW {} {} {t} = false := by decide\n",
+            s(idx(wa, 0)?), opt(idx(wa, 1)?), s(idx(wb, 0)?), opt(idx(wb, 1)?)
+        ),
+    ])
+}
+
+fn r_specialis(ctx: &mut Ctx, k: usize, r: &V, md: &str, i: usize) -> R<Vec<String>> {
+    let (g, sp) = (r.at("g_full")?, r.at("s_full")?);
+    ctx.mutate("res_pairs", i, &[("lean", &format!("KLawC.Checks.{}.s{}_special", md, k))])?;
+    let act = r.at("act")?;
+    Ok(vec![
+        format!(
+            "/-- [특별법 우선] 일반: 「{}」 {}: {}\n  특별: 「{}」 {}: {}\n  특별 쪽 요건이 일반 쪽 요건을 모두 포함한다(커널 확인). 일반이 특별에 양보하면 어떤 상황에서도 충돌이 없다. -/",
+            doc(g, "law_name")?, ksem_label(g)?, doc_cut(g, "text", 200)?, doc(sp, "law_name")?, ksem_label(sp)?, doc_cut(sp, "text", 200)?
+        ),
+        format!("def s{}g : Norm := {}", k, ctx.norm_lit(g, act)?),
+        format!("def s{}s : Norm := {}", k, ctx.norm_lit(sp, act)?),
+        format!("theorem s{k}_special : KLawC.Specialis.subsumes s{k}g s{k}s = true := by decide"),
+        format!("theorem s{k}_resolved : ∀ v, KLawC.Specialis.effClash s{k}g s{k}s v = false := KLawC.Specialis.resolves _ _\n"),
+    ])
+}
+
+fn r_marker(ctx: &mut Ctx, k: usize, r: &V, md: &str, i: usize) -> R<Vec<String>> {
+    let (g, sp) = (r.at("g_full")?, r.at("s_full")?);
+    ctx.mutate("res_pairs", i, &[("lean", &format!("KLawC.Checks.{}.v{}_resolved", md, k))])?;
+    let act = r.at("act")?;
+    Ok(vec![
+        format!(
+            "/-- [원문 표지 우선: {}] 일반: 「{}」 {}: {}\n  특별: 「{}」 {}: {}\n  우선순위는 원문 표지가 정한다(전제). 일반이 특별에 양보하면 어떤 상황에서도 충돌이 없다. -/",
+            doc(r, "why")?, doc(g, "law_name")?, ksem_label(g)?, doc_cut(g, "text", 200)?, doc(sp, "law_name")?, ksem_label(sp)?, doc_cut(sp, "text", 200)?
+        ),
+        format!("def v{}g : Norm := {}", k, ctx.norm_lit(g, act)?),
+        format!("def v{}s : Norm := {}", k, ctx.norm_lit(sp, act)?),
+        format!("theorem v{k}_resolved : ∀ v, KLawC.Specialis.effClash v{k}g v{k}s v = false := KLawC.Specialis.resolves _ _\n"),
+    ])
+}
+
+/// `fine_auths(f)`
+fn fine_auths(f: &V) -> R<String> {
+    let mut srcs = HashSet::new();
+    if let Some(v) = f.get("auth_srcs") {
+        for x in v.as_list()? {
+            srcs.insert(x.key()?);
+        }
+    }
+    let consts: HashMap<String, &str> =
+        LOCAL_CONSTS.iter().filter(|(sname, _, _)| srcs.contains(&format!("s{}", sname))).map(|(_, val, lean)| (format!("i{}", val), *lean)).collect();
+    let mut o = Vec::new();
+    for c in auth_list(f)?.as_list()? {
+        o.push(match consts.get(&c.key()?) {
+            Some(n) => n.to_string(),
+            None => s(c),
+        });
+    }
+    Ok(format!("[{}]", o.join(", ")))
+}
+
+/// `f.get("auths") or [f["cap"]]`
+fn auth_list(f: &V) -> R<V> {
+    match f.get("auths") {
+        Some(v) if v.truthy() => Ok(v.clone()),
+        _ => Ok(V::List(vec![f.at("cap")?.clone()])),
+    }
+}
+
+fn r_over(ctx: &mut Ctx, k: usize, f: &V, md: &str, i: usize) -> R<Vec<String>> {
+    ctx.mutate("fines", i, &[("lean", &format!("KLawC.Checks.{}.p{}_over", md, k))])?;
+    let unit = f.get("unit").map_or("원".to_string(), s);
+    let amount = s(f.at("amount")?);
+    Ok(vec![
+        format!(
+            "/-- [C·과태료 상한 초과] 「{}」 {}: {}{}, 근거 상한 {}{} ({})\n  {} -/",
+            doc(f, "law_name")?, ksem_label(f)?, amount, unit, s(&auth_list(f)?), unit, s(f.at("src")?), doc_cut(f, "text", 200)?
+        ),
+        format!("def p{} : FineA := ⟨{}, {}, {}⟩", k, amount, fine_auths(f)?, k),
+        format!("theorem p{k}_over : p{k}.auths ≠ [] ∧ ∀ c ∈ p{k}.auths, c < p{k}.amount :=\n  ⟨by decide +kernel, FineA.over _ (by decide +kernel)⟩\n"),
+    ])
+}
+
+fn r_farkas(ctx: &mut Ctx, k: usize, f: &V, md: &str, i: usize) -> R<Vec<String>> {
+    ctx.mutate("farkas", i, &[("lean", &format!("KLawC.Checks.{}.z{}", md, k))])?;
+    let mut cs = Vec::new();
+    for c in f.at("lin")?.as_list()? {
+        let (a, b) = pair(c)?;
+        let xs: Vec<String> = a.as_list()?.iter().map(s).collect();
+        cs.push(format!("⟨[{}], {}⟩", xs.join(", "), s(b)));
+    }
+    let ls: Vec<String> = f.at("lam")?.as_list()?.iter().map(s).collect();
+    let mut lines = Vec::new();
+    for c in f.at("constraints")?.as_list()? {
+        lines.push(format!("  「{}」 {}: {}", doc(c, "law")?, s(c.at("art")?), doc_cut(c, "text", 120)?));
+    }
+    let docs = format!("[C·기한 모순] 같은 법령 가족의 기한 제약이 함께 성립할 수 없다 (Farkas 인증서)\n{}", lines.join("\n"));
+    Ok(vec![format!(
+        "/-- {} -/\ntheorem z{} : ∀ x : Nat → Int, ¬ ∀ c ∈ ([{}] : List KLawC.Farkas.Lin), KLawC.Farkas.sat x c :=\n  fun x => KLawC.Farkas.check_sound [{}] _ x (by decide)\n",
+        docs, k, cs.join(", "), ls.join(", ")
+    )])
+}
+
+type Render = fn(&mut Ctx, usize, &V, &str, usize) -> R<Vec<String>>;
+
+/// 한 목록(파일)을 돌며 고른 항목만 한 갈래로 쓴다.
+fn flush_file(ctx: &mut Ctx, prefix: &'static str, path: &Path, pick: impl Fn(&V) -> R<bool>, render: Render) -> R<()> {
+    flush_lines(ctx, prefix, path, |_| true, pick, render)
+}
+
+fn flush_lines(ctx: &mut Ctx, prefix: &'static str, path: &Path, lines: impl Fn(usize) -> bool, pick: impl Fn(&V) -> R<bool>, render: Render) -> R<()> {
+    let mut ch = Chunker::new(prefix);
+    each_where(path, lines, |i, v| {
+        if !pick(&v)? {
+            return Ok(());
+        }
+        let (k, md) = ch.next(ctx)?;
+        let l = render(ctx, k, &v, &md, i)?;
+        ch.add(l);
+        Ok(())
+    })?;
+    ch.close(ctx)
+}
+
+pub struct ChecksOut {
+    pub mods: Vec<String>,
+    pub certs_ok: usize,
+    pub certs_total: usize,
+    pub written: usize,
+    pub unchanged: usize,
+}
+
+/// `emit_checks(conflicts, certs, qconf, typing, out, write_if_changed, res_pairs, fines, farkas)`.
+/// `input` 에 `{conflicts,certs,qconf,typing,res_pairs,fines,farkas}.jsonl`. `mutations` 가 있으면 결과 dict 변경을 거기에.
+pub fn emit_checks(input: &Path, out: &Path, mutations: Option<&Path>) -> R<ChecksOut> {
+    let t0 = std::time::Instant::now();
+    let timing = std::env::var_os("KLAW_EMIT_TIMING").is_some();
+    let lap = |what: &str| {
+        if timing {
+            eprintln!("  {:>8.3}s {}", t0.elapsed().as_secs_f64(), what);
+        }
+    };
+    let p = |n: &str| input.join(format!("{}.jsonl", n));
+    let checks_dir = out.join("lean").join("KLawC").join("Checks");
+    let mutw = match mutations {
+        Some(m) => Some(BufWriter::new(fs::File::create(m).map_err(|e| format!("{}: {}", m.display(), e))?)),
+        None => None,
+    };
+    let mut ctx = Ctx {
+        checks_dir: checks_dir.clone(),
+        keep: HashSet::new(),
+        mods: Vec::new(),
+        atoms: Sym::default(),
+        acts: Sym::default(),
+        mutw,
+        written: 0,
+        unchanged: 0,
+        fit: fit_rx(),
+    };
+    // 무모순 인증서 고르기 (원자 번호가 여기서 먼저 매겨진다)
+    let mut certs_ok: Vec<CertOk> = Vec::new();
+    let mut certs_total = 0usize;
+    each(&p("certs"), |i, cert| {
+        certs_total += 1;
+        let (a, b) = pair(&cert)?;
+        let mut set = BTreeSet::new();
+        for n in [a, b] {
+            for c in n.at("conds")?.as_list()? {
+                set.insert(ctx.atoms.get(pair(c)?.0)?);
+            }
+        }
+        for n in [a, b] {
+            for e in n.at("excs")?.as_list()? {
+                set.insert(ctx.atoms.get(e)?);
+            }
+        }
+        let atoms: Vec<usize> = set.into_iter().collect();
+        if let Some((kind, x, sv)) = contra(a, b)? {
+            let xa = ctx.atoms.get(x)?;
+            certs_ok.push(CertOk { line: i, atoms, pair: Some((kind, xa, sv)) });
+        } else if atoms.len() <= ATOM_CAP {
+            certs_ok.push(CertOk { line: i, atoms, pair: None });
+        }
+        Ok(())
+    })?;
+    lap("certs");
+    // 상한 이내 과태료: 덩어리마다 한 진술
+    let over_pick = |f: &V| -> R<bool> { Ok(py_cmp(f.at("amount")?, f.at("cap")?)? == Ordering::Greater) };
+    {
+        let mut k = 0usize;
+        let mut cur: Vec<String> = Vec::new();
+        let flush_w = |ctx: &mut Ctx, start: usize, items: &mut Vec<String>| -> R<()> {
+            let name = format!("W{:04}", start / CHUNK);
+            ctx.keep.insert(format!("{}.lean", name));
+            let text = [
+                HEAD.to_string(),
+                GEN.to_string(),
+                format!("namespace KLawC.Checks.{}\n", name),
+                format!("def fs : List FineA := [{}]", items.join(",\n  ")),
+                "theorem all_ok : fs.all FineA.ok = true := by decide +kernel".to_string(),
+                "theorem within : ∀ f ∈ fs, ∃ c ∈ f.auths, f.amount ≤ c := FineA.all_within fs all_ok\n".to_string(),
+                format!("end KLawC.Checks.{}\n", name),
+            ]
+            .join("\n");
+            ctx.write(&name, &text)?;
+            ctx.mods.push(format!("KLawC.Checks.{}", name));
+            items.clear();
+            Ok(())
+        };
+        each(&p("fines"), |_, f| {
+            // within = amount <= cap
+            let o = py_cmp(f.at("amount")?, f.at("cap")?)?;
+            if o == Ordering::Greater {
+                return Ok(());
+            }
+            cur.push(format!("⟨{}, {}, {}⟩", s(f.at("amount")?), fine_auths(&f)?, k));
+            k += 1;
+            if cur.len() == CHUNK {
+                flush_w(&mut ctx, k - CHUNK, &mut cur)?;
+            }
+            Ok(())
+        })?;
+        if !cur.is_empty() {
+            let start = k - cur.len();
+            flush_w(&mut ctx, start, &mut cur)?;
+        }
+    }
+    lap("W");
+    flush_file(&mut ctx, "Z", &p("farkas"), |_| Ok(true), r_farkas)?;
+    flush_file(&mut ctx, "P", &p("fines"), over_pick, r_over)?;
+    lap("Z,P");
+    flush_file(&mut ctx, "C", &p("conflicts"), |_| Ok(true), r_conflict)?;
+    lap("C");
+    // 해소 쌍: 한 번 읽어 갈래(F·R·I·S·V)를 정해 두고, 갈래마다 그 줄만 다시 읽는다
+    let rp = p("res_pairs");
+    let picks: [fn(&V) -> bool; 5] = [
+        |r| r.get("a_full").map_or(false, |v| !matches!(v, V::Null)),
+        |r| is_why(r, RESTRICT_WHY),
+        |r| is_why(r, RESTRICT_WIN_WHY),
+        |r| is_why(r, SPECIALIS_WHY),
+        |r| r.get("marker").map_or(false, |v| v.truthy()),
+    ];
+    let mut cats: Vec<u8> = Vec::new();
+    each(&rp, |_, r| {
+        let mut m = 0u8;
+        for (b, pk) in picks.iter().enumerate() {
+            if pk(&r) {
+                m |= 1 << b;
+            }
+        }
+        cats.push(m);
+        Ok(())
+    })?;
+    let renders: [(&'static str, Render); 5] = [("F", r_fit), ("R", r_restrict), ("I", r_window), ("S", r_specialis), ("V", r_marker)];
+    for (b, (prefix, render)) in renders.into_iter().enumerate() {
+        if cats.iter().any(|m| m & (1 << b) != 0) {
+            flush_lines(&mut ctx, prefix, &rp, |i| cats.get(i).map_or(false, |m| m & (1 << b) != 0), |_| Ok(true), render)?;
+        }
+    }
+    lap("res_pairs");
+    {
+        let mut ch = Chunker::new("K");
+        let mut j = 0usize;
+        let ok: HashSet<usize> = certs_ok.iter().map(|c| c.line).collect();
+        each_where(&p("certs"), |i| ok.contains(&i), |i, cert| {
+            if j >= certs_ok.len() || certs_ok[j].line != i {
+                return Ok(());
+            }
+            let (k, _) = ch.next(&mut ctx)?;
+            let l = r_cert(&mut ctx, k, &cert, &certs_ok[j])?;
+            ch.add(l);
+            j += 1;
+            Ok(())
+        })?;
+        ch.close(&mut ctx)?;
+    }
+    lap("K");
+    flush_file(&mut ctx, "Q", &p("qconf"), |_| Ok(true), r_qty)?;
+    flush_file(&mut ctx, "T", &p("typing"), |_| Ok(true), r_typing)?;
+    lap("Q,T");
+    prune_stale_lean(&checks_dir, &ctx.keep);
+    let sym = format!("{{\"atoms\": {}, \"acts\": {}}}", ctx.atoms.json(), ctx.acts.json());
+    let sp = out.join("check_symbols.json");
+    fs::write(&sp, sym).map_err(|e| format!("{}: {}", sp.display(), e))?;
+    if let Some(mut w) = ctx.mutw.take() {
+        w.flush().map_err(|e| e.to_string())?;
+    }
+    Ok(ChecksOut { mods: ctx.mods, certs_ok: certs_ok.len(), certs_total, written: ctx.written, unchanged: ctx.unchanged })
+}
+
+/// `stage_shards(b)`: mods 를 SHARD_MODS 개씩 샤드로 묶고 KLawC.lean 을 쓴다. 샤드 모듈 이름을 돌려준다.
+pub fn shards(mods: &[String], out: &Path) -> R<(Vec<String>, usize)> {
+    let is_core = |m: &String| m == "KLawC.Core" || m == "KLawC.Theories";
+    let core: Vec<&String> = mods.iter().filter(|m| is_core(m)).collect();
+    let rest: Vec<&String> = mods.iter().filter(|m| !is_core(m)).collect();
+    let dir = out.join("lean").join("KLawC").join("Shards");
+    let mut shards = Vec::new();
+    let mut keep = HashSet::new();
+    let mut written = 0;
+    let mut i = 0;
+    while i < rest.len().max(1) {
+        let name = format!("S{:03}", i / SHARD_MODS);
+        keep.insert(format!("{}.lean", name));
+        let mut body = vec!["import KLawC.AuditCmd".to_string()];
+        body.extend(core.iter().chain(rest[i..(i + SHARD_MODS).min(rest.len())].iter()).map(|m| format!("import {}", m)));
+        body.push(String::new());
+        body.push("#audit_axioms".into());
+        if write_if_changed(&dir.join(format!("{}.lean", name)), &(body.join("\n") + "\n"))? {
+            written += 1;
+        }
+        shards.push(format!("KLawC.Shards.{}", name));
+        i += SHARD_MODS;
+    }
+    prune_stale_lean(&dir, &keep);
+    let top: Vec<String> = core.iter().map(|m| m.to_string()).chain(shards.iter().cloned()).map(|m| format!("import {}", m)).collect();
+    if write_if_changed(&out.join("lean").join("KLawC.lean"), &(top.join("\n") + "\n"))? {
+        written += 1;
+    }
+    Ok((shards, written))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fit_regex() {
+        let r = fit_rx();
+        assert!(r.is_match("이 법에 적합한"));
+        assert!(r.is_match("같은법 시행령에\u{1c}맞게"));
+        assert!(!r.is_match("이 법⟧에 적합"));
+        assert!(r.is_match("이\u{3000}조례에 위반되지\u{85}아니"));
+    }
+    #[test]
+    fn scale_trunc() {
+        assert_eq!(scale1(1, 3, 6).unwrap(), 2);
+        assert_eq!(scale1(-1, 2, 2).unwrap(), -1);
+        assert_eq!(scale1(1, -2, 4).unwrap(), -2);
+    }
+}

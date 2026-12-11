@@ -18,6 +18,7 @@ klaw-xml = { path = "../klaw-xml" }
 rayon = "1"
 sha2 = "0.10"
 md-5 = "0.10"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl"] }
 
 [profile.release]
 opt-level = 3
