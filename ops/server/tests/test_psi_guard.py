@@ -5,8 +5,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "scripts"))
+ROOT = Path(__file__).resolve().parent.parent  # ops/server
+sys.path.insert(0, str(ROOT / "bin"))
 
 import psi_guard as g
 
@@ -52,7 +52,7 @@ import subprocess
 import tempfile
 import time
 
-SCRIPT = ROOT / "scripts" / "psi_guard.py"
+SCRIPT = ROOT / "bin" / "psi_guard.py"
 CRIT = "some avg10=50.00 avg60=0 avg300=0 total=1\nfull avg10=30.00 avg60=0 avg300=0 total=1\n"
 MEM = "MemAvailable: 40000000 kB\n"
 

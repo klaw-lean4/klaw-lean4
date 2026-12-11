@@ -14,8 +14,8 @@
 다른 사용자의 프로세스는 건드리지 못한다. 남의 폭주를 막지는 못하고 우리
 쪽 피해만 줄인다.
 
-    python3 scripts/psi_guard.py --once            # 지금 상태만 출력
-    python3 scripts/psi_guard.py \\
+    python3 ops/server/bin/psi_guard.py --once            # 지금 상태만 출력
+    python3 ops/server/bin/psi_guard.py \\
         --freeze app.slice/<빌드 서비스>.service \\
         --stop <검색엔진 서비스>.service \\
         --notify-cmd '<알림 명령>'
