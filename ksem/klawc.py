@@ -835,6 +835,8 @@ def days_in(y, m):
 def text_signals(text):
     """한 단위 본문에서 (종류, 내용, 원문 조각) 들. 종류: citeOrder, invalidDate, repeatedWord."""
     out = []
+    if not text:
+        return out
     for m in _SIG_SEQ_RX.finditer(text):
         rk = [_SIG_RANK[u.group(1) or u.group(2)] for u in _SIG_UNIT_RX.finditer(m.group(0))]
         if rk[0] == 3 or _SIG_SEQ_SKIP_RX.search(text[max(0, m.start() - 12):m.start()]):
@@ -1199,7 +1201,7 @@ def write_if_changed(path, text):
     except FileNotFoundError:
         pass
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path + ".tmp", "w", encoding="utf-8") as f:
+    with open(path + ".tmp", "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
     os.replace(path + ".tmp", path)
     return True
@@ -1493,7 +1495,7 @@ def _parse_xml_task(task):
 
 def dump_jsonl(path, rows, strip=()):
     """rows 를 받은 순서 그대로 한 줄에 하나씩 쓴다. 정렬하지 않는다: conflict_groups.jsonl 의 n번째 줄 = pair_group n (#55)."""
-    with open(path, "w", encoding="utf-8") as fo:
+    with open(path, "w", encoding="utf-8", newline="\n") as fo:
         for r in rows:
             fo.write(json.dumps({k: v for k, v in r.items() if k not in strip}, ensure_ascii=False) + "\n")
 
@@ -1625,7 +1627,7 @@ def stage_fast_unchanged(b):
         if prev_fsha and prev_fast.get("args_sig") == b.args_sig:
             b.cur_fsha_pre = _sha256_many(b.hash_files, b.a.jobs)
             if b.cur_fsha_pre == prev_fsha:
-                json.dump({"changed": [], "dirty": []}, open(b.path("incremental.json"), "w", encoding="utf-8"), ensure_ascii=False)
+                json.dump({"changed": [], "dirty": []}, open(b.path("incremental.json"), "w", encoding="utf-8", newline="\n"), ensure_ascii=False)
                 print(f"[incremental] 바뀐 법령 0, 다시 볼 법령(그것을 인용하는 법령 포함) 0 / {len(prev_fast.get('sha256', {}))}")
                 print("[incremental] 변경 없음: 이전 결과를 그대로 둔다")
                 return True
@@ -1774,7 +1776,7 @@ def stage_incremental(b):
     cur = b.cur_state
     changed = {lid for lid, h in cur["sha256"].items() if prev["sha256"].get(lid) != h} | (set(prev["sha256"]) - set(cur["sha256"]))
     dirty = analysis.remembered_set({tuple(e) for e in prev["edges"]} | {tuple(e) for e in cur["edges"]})(changed)
-    json.dump({"changed": sorted(changed), "dirty": sorted(dirty)}, open(b.path("incremental.json"), "w", encoding="utf-8"), ensure_ascii=False)
+    json.dump({"changed": sorted(changed), "dirty": sorted(dirty)}, open(b.path("incremental.json"), "w", encoding="utf-8", newline="\n"), ensure_ascii=False)
     print(f"[incremental] 바뀐 법령 {len(changed)}, 다시 볼 법령(그것을 인용하는 법령 포함) {len(dirty)} / {len(cur['sha256'])}")
     if (not changed and prev.get("args_sig") == b.args_sig and b.outputs_ok
             and cur["files_sha256"] is not None
@@ -1796,7 +1798,7 @@ def stage_check(b):
         cnt[(f["grade"], f["kind"])] += 1
     print(f"[3 check] 유효 인용 {len(b.ok)}, 진단 {len(faults)}: " + ", ".join(f"{g}/{k} {n}" for (g, k), n in sorted(cnt.items())))
     os.makedirs(b.out, exist_ok=True)
-    with open(b.path("faults.jsonl"), "w", encoding="utf-8") as fo:
+    with open(b.path("faults.jsonl"), "w", encoding="utf-8", newline="\n") as fo:
         for f in faults:
             fo.write(json.dumps(f, ensure_ascii=False) + "\n")
     bad, dup = b.bad, b.dup
@@ -1807,7 +1809,7 @@ def stage_check(b):
                "roundtrip_checked": sum(l.get("roundtrip_checked", 0) for l in laws),
                "roundtrip_ok": sum(l.get("roundtrip_ok", 0) for l in laws),
                "refs_ok": len(b.ok), "faults": {f"{g}/{k}": n for (g, k), n in cnt.items()}},
-              open(b.path("summary.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+              open(b.path("summary.json"), "w", encoding="utf-8", newline="\n"), ensure_ascii=False, indent=1)
 
 def stage_emit(b):
     """[4 emit] 구조 Lean 모듈 (Laws/, Refs/)."""
@@ -1998,7 +2000,7 @@ def stage_norm_checks(b):
                 "group_size": {str(k): v for k, v in st["group_size"].items()}, "capped_pairs": st["capped_pairs"],
                 # conflicts.jsonl 의 pair_group 과 conflict_groups.jsonl 이 같은 판인지 실행 단위로 남긴다 (#55 리뷰)
                 "conflict_group_schema": S.GROUP_SCHEMA})
-    json.dump(rep, open(b.path("coverage.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1, default=list)
+    json.dump(rep, open(b.path("coverage.json"), "w", encoding="utf-8", newline="\n"), ensure_ascii=False, indent=1, default=list)
 
 def stage_shards(b):
     """[emit] 샤드: 생성 모듈을 SHARD_MODS 개씩 묶는다. 샤드마다 공리 감사를 따로 돌리므로 한 모듈이 환경 전체를
@@ -2023,7 +2025,7 @@ def stage_shards(b):
 
 def stage_state(b):
     """다음 증분 실행이 견줄 state.json 을 쓴다. 모든 단계가 끝난 뒤에만 쓴다."""
-    json.dump(b.cur_state, open(b.state_path, "w", encoding="utf-8"), ensure_ascii=False)
+    json.dump(b.cur_state, open(b.state_path, "w", encoding="utf-8", newline="\n"), ensure_ascii=False)
 
 STAGES = [
     ("prepare", stage_prepare),
@@ -2057,10 +2059,43 @@ def run_build(b, stages=STAGES):
         if os.path.isdir(b.out):
             json.dump({"stages": [{"name": n, "seconds": s} for n, s in b.timings], "stopped_at": stopped,
                        "completed": stopped is not None or len(b.timings) == len(stages)},
-                      open(b.path("build_stages.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+                      open(b.path("build_stages.json"), "w", encoding="utf-8", newline="\n"), ensure_ascii=False, indent=1)
     return stopped
 
+def _find_rust_bin():
+    env_bin = os.environ.get("KLAW_RUST_BIN", "").strip()
+    if env_bin:
+        if os.path.isfile(env_bin):
+            return env_bin
+        raise RuntimeError(f"KLAW_RUST_BIN 경로에 실행 파일이 없습니다: {env_bin}")
+    root = os.path.dirname(_KSEM_HERE)
+    exe = "klaw-pipeline.exe" if os.name == "nt" else "klaw-pipeline"
+    for sub in ("release", "debug"):
+        cand = os.path.join(root, "rust", "target", sub, exe)
+        if os.path.isfile(cand):
+            return cand
+    import shutil
+    found = shutil.which("klaw-pipeline")
+    if found:
+        return found
+    raise RuntimeError("KLAW_RUST=1 이지만 klaw-pipeline 바이너리를 찾을 수 없습니다")
+
+
+def _run_rust_pipeline(argv_list):
+    import subprocess
+    bin_path = _find_rust_bin()
+    env = os.environ.copy()
+    env.setdefault("KLAW_KIWI_PY", sys.executable)
+    return subprocess.run([bin_path, *argv_list], env=env, check=False).returncode
+
+
 def main(argv=None):
+    if os.environ.get("KLAW_RUST", "").strip() == "1":
+        args_list = list(sys.argv[1:] if argv is None else argv)
+        rc = _run_rust_pipeline(args_list)
+        if rc != 0:
+            raise SystemExit(rc)
+        return
     run_build(Build(make_parser().parse_args(argv)))
 
 if __name__ == "__main__":

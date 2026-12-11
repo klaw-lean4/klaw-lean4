@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "klaw-xml",
+    "klaw-resolve",
+    "klaw-check",
+    "klaw-emit",
+    "klaw-tables",
+    "ksem-earley",
+    "ksem-front",
+    "klaw-rec",
+    "klaw-junyong",
+    "klaw-norm",
+    "klaw-fine",
+    "klaw-penalty",
+    "klaw-np",
+    "klaw-pipeline",
+]
+exclude = ["ksem-fast-py"]
+
+[profile.release]
+opt-level = 3

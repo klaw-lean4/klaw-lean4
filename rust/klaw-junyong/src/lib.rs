@@ -8,7 +8,7 @@
 use fancy_regex::RegexBuilder;
 use indexmap::IndexMap;
 use klaw_rec::pyre::PyRe;
-use klaw_rec::rec::{law_ctx, law_records, KnpTable};
+use klaw_rec::rec::{collect_knp_subjs, law_ctx, law_records, KnpTable};
 use klaw_rec::text::{level_of, py_str};
 use klaw_rec::util::truthy;
 use klaw_rec::{dumps_line, shard_of};
@@ -502,15 +502,11 @@ pub struct PropagateReport {
     pub audit_count: usize,
 }
 
-/// `ksemcheck.propagate_junyong(laws, junyong, out, chains)` 포팅.
-pub fn propagate_junyong(
-    laws: &[Value],
+fn collect_junyong_edges<'a>(
+    laws: &'a [Value],
     junyong: &[Value],
-    out_dir: &Path,
-    chains: Option<&Map<String, Value>>,
-    knp: Option<&KnpTable>,
-) -> R<PropagateReport> {
-    let mut byid: HashMap<String, &Value> = HashMap::new();
+) -> R<(HashMap<String, &'a Value>, BTreeMap<(String, i64, i64, String, i64, i64), JunyongEdge>)> {
+    let mut byid: HashMap<String, &'a Value> = HashMap::new();
     for l in laws {
         if truthy(l.get("context")) {
             continue;
@@ -576,6 +572,134 @@ pub fn propagate_junyong(
             },
         );
     }
+    Ok((byid, edges))
+}
+
+fn load_dst_sem<'a>(
+    dst_cache: &'a mut HashMap<String, Option<Vec<Value>>>,
+    sem_dir: &Path,
+    dst: &str,
+) -> R<Option<&'a [Value]>> {
+    if !dst_cache.contains_key(dst) {
+        let path = sem_dir.join(format!("{dst}.jsonl"));
+        if !path.exists() {
+            dst_cache.insert(dst.to_string(), None);
+        } else {
+            let f = File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+            let mut rd = BufReader::new(f);
+            let mut first = String::new();
+            rd.read_line(&mut first).map_err(|e| e.to_string())?;
+            let mut recs = Vec::new();
+            for (i, line) in rd.lines().enumerate() {
+                let line = line.map_err(|e| format!("read {}:{}: {e}", path.display(), i + 2))?;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let rv: Value = serde_json::from_str(&line)
+                    .map_err(|e| format!("json {}:{}: {e}", path.display(), i + 2))?;
+                recs.push(rv);
+            }
+            dst_cache.insert(dst.to_string(), Some(recs));
+        }
+    }
+    Ok(dst_cache.get(dst).and_then(|o| o.as_deref()))
+}
+
+fn build_edge_subres(
+    j: &JunyongEdge,
+    res: &[Value],
+    mut audit: Option<&mut Vec<AuditEntry>>,
+) -> R<Vec<Value>> {
+    let compiled = compile_subs(&j.subs)?;
+    let edge_meta = (
+        j.src.as_str(),
+        j.src_art,
+        j.src_para,
+        j.dst.as_str(),
+        j.dst_art,
+        j.dst_para,
+    );
+    let mut subres = Vec::new();
+    for r in res {
+        if !truthy(r.get("ok")) {
+            continue;
+        }
+        let r_art = r.get("art").and_then(|x| x.as_i64());
+        let r_unit = r.get("unit").and_then(|x| x.as_str());
+        let r_para = r.get("para").and_then(|x| x.as_i64());
+        if r_art != Some(j.dst_art) || !matches!(r_unit, Some("article" | "para")) {
+            continue;
+        }
+        if j.dst_para != 0 && r_para != Some(j.dst_para) {
+            continue;
+        }
+        let r_obj = r.as_object().ok_or("sem rec not dict")?;
+        let mut dummy_audit = Vec::new();
+        let audit_ref = match audit.as_deref_mut() {
+            Some(a) => a,
+            None => &mut dummy_audit,
+        };
+        let mut new_irs = Vec::new();
+        if let Some(Value::Array(ir_arr)) = r_obj.get("ir") {
+            for irv in ir_arr {
+                let mut ir2 = irv.as_object().ok_or("ir not dict")?.clone();
+                for fld in ["subj", "obj", "verb", "conds", "args", "excs"] {
+                    if let Some(orig) = ir2.get(fld).cloned() {
+                        let rep = sub_value(&orig, compiled.as_ref(), fld, edge_meta, audit_ref);
+                        ir2.insert(fld.to_string(), rep);
+                    }
+                }
+                new_irs.push(Value::Object(ir2));
+            }
+        }
+        let orig_text = r_obj
+            .get("text")
+            .cloned()
+            .unwrap_or_else(|| Value::String(String::new()));
+        let rep_text = sub_value(&orig_text, compiled.as_ref(), "text", edge_meta, audit_ref);
+        let mut r2 = r_obj.clone();
+        r2.insert("art".into(), json!(j.src_art));
+        r2.insert("para".into(), json!(j.src_para));
+        r2.insert("ir".into(), Value::Array(new_irs));
+        r2.insert("text".into(), rep_text);
+        subres.push(Value::Object(r2));
+    }
+    Ok(subres)
+}
+
+/// `propagate_junyong` 이 `law_records` 에 넘길 치환된 주어(`ir["subj"]`) 목록을 중복 제거해 수집한다.
+pub fn collect_junyong_subjs(laws: &[Value], junyong: &[Value], out_dir: &Path) -> R<Vec<String>> {
+    let (_byid, edges) = collect_junyong_edges(laws, junyong)?;
+    let sem_dir = out_dir.join("sem");
+    let mut dst_cache: HashMap<String, Option<Vec<Value>>> = HashMap::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for (_k, j) in edges {
+        let Some(res) = load_dst_sem(&mut dst_cache, &sem_dir, &j.dst)? else {
+            continue;
+        };
+        let subres = build_edge_subres(&j, res, None)?;
+        if subres.is_empty() {
+            continue;
+        }
+        for s in collect_knp_subjs(&subres)? {
+            if seen.insert(s.clone()) {
+                out.push(s);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `ksemcheck.propagate_junyong(laws, junyong, out, chains)` 포팅.
+pub fn propagate_junyong(
+    laws: &[Value],
+    junyong: &[Value],
+    out_dir: &Path,
+    chains: Option<&Map<String, Value>>,
+    knp: Option<&KnpTable>,
+) -> R<PropagateReport> {
+    let (byid, edges) = collect_junyong_edges(laws, junyong)?;
 
     let mut dst_cache: HashMap<String, Option<Vec<Value>>> = HashMap::new();
     let mut files: HashMap<u32, BufWriter<File>> = HashMap::new();
@@ -586,82 +710,10 @@ pub fn propagate_junyong(
     let sem_dir = out_dir.join("sem");
 
     for (_k, j) in edges {
-        if !dst_cache.contains_key(&j.dst) {
-            let path = sem_dir.join(format!("{}.jsonl", j.dst));
-            if !path.exists() {
-                dst_cache.insert(j.dst.clone(), None);
-            } else {
-                let f = File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
-                let mut rd = BufReader::new(f);
-                let mut first = String::new();
-                rd.read_line(&mut first).map_err(|e| e.to_string())?;
-                let mut recs = Vec::new();
-                for (i, line) in rd.lines().enumerate() {
-                    let line = line.map_err(|e| format!("read {}:{}: {e}", path.display(), i + 2))?;
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    let rv: Value = serde_json::from_str(&line)
-                        .map_err(|e| format!("json {}:{}: {e}", path.display(), i + 2))?;
-                    recs.push(rv);
-                }
-                dst_cache.insert(j.dst.clone(), Some(recs));
-            }
-        }
-        let Some(Some(res)) = dst_cache.get(&j.dst) else {
+        let Some(res) = load_dst_sem(&mut dst_cache, &sem_dir, &j.dst)? else {
             continue;
         };
-
-        let compiled = compile_subs(&j.subs)?;
-        let edge_meta = (
-            j.src.as_str(),
-            j.src_art,
-            j.src_para,
-            j.dst.as_str(),
-            j.dst_art,
-            j.dst_para,
-        );
-        let mut subres = Vec::new();
-        for r in res {
-            if !truthy(r.get("ok")) {
-                continue;
-            }
-            let r_art = r.get("art").and_then(|x| x.as_i64());
-            let r_unit = r.get("unit").and_then(|x| x.as_str());
-            let r_para = r.get("para").and_then(|x| x.as_i64());
-            if r_art != Some(j.dst_art) || !matches!(r_unit, Some("article" | "para")) {
-                continue;
-            }
-            if j.dst_para != 0 && r_para != Some(j.dst_para) {
-                continue;
-            }
-            let r_obj = r.as_object().ok_or("sem rec not dict")?;
-            let mut new_irs = Vec::new();
-            if let Some(Value::Array(ir_arr)) = r_obj.get("ir") {
-                for irv in ir_arr {
-                    let mut ir2 = irv.as_object().ok_or("ir not dict")?.clone();
-                    for fld in ["subj", "obj", "verb", "conds", "args", "excs"] {
-                        if let Some(orig) = ir2.get(fld).cloned() {
-                            let rep = sub_value(&orig, compiled.as_ref(), fld, edge_meta, &mut audit);
-                            ir2.insert(fld.to_string(), rep);
-                        }
-                    }
-                    new_irs.push(Value::Object(ir2));
-                }
-            }
-            let orig_text = r_obj
-                .get("text")
-                .cloned()
-                .unwrap_or_else(|| Value::String(String::new()));
-            let rep_text = sub_value(&orig_text, compiled.as_ref(), "text", edge_meta, &mut audit);
-            let mut r2 = r_obj.clone();
-            r2.insert("art".into(), json!(j.src_art));
-            r2.insert("para".into(), json!(j.src_para));
-            r2.insert("ir".into(), Value::Array(new_irs));
-            r2.insert("text".into(), rep_text);
-            subres.push(Value::Object(r2));
-        }
-
+        let subres = build_edge_subres(&j, res, Some(&mut audit))?;
         if subres.is_empty() {
             continue;
         }
@@ -814,8 +866,18 @@ mod tests {
                 "subs": [["갑", "정"]]
             }),
         ];
-        let rep = propagate_junyong(&[dst_law, src_law, cyc_law], &jun, &tmp.0, None, None).unwrap();
+        let rep = propagate_junyong(
+            &[dst_law.clone(), src_law.clone(), cyc_law.clone()],
+            &jun,
+            &tmp.0,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(rep.moved, 1);
+
+        let subjs = collect_junyong_subjs(&[dst_law, src_law, cyc_law], &jun, &tmp.0).unwrap();
+        assert_eq!(subjs, vec!["을".to_string()]);
 
         let mut texts = Vec::new();
         for e in std::fs::read_dir(tmp.0.join("shards")).unwrap() {

@@ -28,13 +28,27 @@ LISTS = ("conflicts", "certs", "qconf", "typing", "res_pairs", "fines", "farkas"
 MUT = ("conflicts", "qconf", "typing", "res_pairs", "fines", "farkas")
 
 
+def default_bin():
+    exe = "klaw-emit" + (".exe" if os.name == "nt" else "")
+    for cand in (
+        os.path.join(ROOT, "rust", "target", "release", exe),
+        os.path.join(HERE, "target", "release", exe),
+        os.path.join(ROOT, "rust", "target", "release", "klaw-emit"),
+        os.path.join(HERE, "target", "release", "klaw-emit"),
+    ):
+        if os.path.exists(cand):
+            return cand
+    return os.path.join(ROOT, "rust", "target", "release", exe)
+
+
 def snapshot(root):
     out = {}
     for d, _, fs in os.walk(root):
         for f in fs:
             p = os.path.join(d, f)
             st = os.stat(p)
-            out[os.path.relpath(p, root)] = (hashlib.sha256(open(p, "rb").read()).hexdigest(), st.st_mtime_ns, st.st_ino)
+            rel = os.path.relpath(p, root).replace("\\", "/")
+            out[rel] = (hashlib.sha256(open(p, "rb").read()).hexdigest(), st.st_mtime_ns, st.st_ino)
     return out
 
 
@@ -45,7 +59,7 @@ def dumps(x):
 def write_dump(args, d):
     os.makedirs(d, exist_ok=True)
     for name in LISTS:
-        with open(os.path.join(d, f"{name}.jsonl"), "w", encoding="utf-8") as fo:
+        with open(os.path.join(d, f"{name}.jsonl"), "w", encoding="utf-8", newline="\n") as fo:
             for r in args[name]:
                 fo.write(dumps(r) + "\n")
 
@@ -70,7 +84,7 @@ def run_py(args, out):
 def run_rs(binp, dump, out, mut):
     os.makedirs(out, exist_ok=True)
     t0 = time.perf_counter()
-    r = subprocess.run([binp, "checks", "--in", dump, "--out", out, "--mutations", mut], capture_output=True, text=True)
+    r = subprocess.run([binp, "checks", "--in", dump, "--out", out, "--mutations", mut], capture_output=True, text=True, encoding="utf-8")
     dt = time.perf_counter() - t0
     if r.returncode != 0:
         raise SystemExit(f"klaw-emit checks 실패: {r.stderr}")
@@ -147,11 +161,11 @@ SUB_SHARDS = ("lean/KLawC/Shards/", "lean/KLawC.lean")
 def tamper_checks(root):
     C = os.path.join(root, "lean", "KLawC", "Checks")
     os.makedirs(C, exist_ok=True)
-    open(os.path.join(C, "Z9999.lean"), "w").write("-- stale\n")
-    open(os.path.join(C, "keep.txt"), "w").write("not lean\n")
+    open(os.path.join(C, "Z9999.lean"), "w", encoding="utf-8", newline="\n").write("-- stale\n")
+    open(os.path.join(C, "keep.txt"), "w", encoding="utf-8", newline="\n").write("not lean\n")
     fs = sorted(f for f in os.listdir(C) if f.endswith(".lean") and f != "Z9999.lean")
     if fs:
-        with open(os.path.join(C, fs[0]), "a") as f:
+        with open(os.path.join(C, fs[0]), "a", encoding="utf-8", newline="\n") as f:
             f.write("-- edited\n")
     if len(fs) > 1:
         p = os.path.join(C, fs[-1])
@@ -291,9 +305,9 @@ def run_py_shards(mods, out):
 
 def run_rs_shards(binp, mods, out, work):
     p = os.path.join(work, "mods.json")
-    with open(p, "w", encoding="utf-8") as f:
+    with open(p, "w", encoding="utf-8", newline="\n") as f:
         json.dump(mods, f, ensure_ascii=False)
-    r = subprocess.run([binp, "shards", "--mods", p, "--out", out], capture_output=True, text=True)
+    r = subprocess.run([binp, "shards", "--mods", p, "--out", out], capture_output=True, text=True, encoding="utf-8")
     if r.returncode != 0:
         raise SystemExit(f"klaw-emit shards 실패: {r.stderr}")
 
@@ -314,11 +328,11 @@ def compare_shards(c, binp, mods, work, tag):
     c.check(f"[shards {tag}] 무변경 재실행", ca == (set(), set()) and cb == (set(), set()), (ca, cb))
     for root in (A, B):
         S = os.path.join(root, "lean", "KLawC", "Shards")
-        open(os.path.join(S, "S999.lean"), "w").write("-- stale\n")
-        open(os.path.join(S, "x.txt"), "w").write("x\n")
+        open(os.path.join(S, "S999.lean"), "w", encoding="utf-8", newline="\n").write("-- stale\n")
+        open(os.path.join(S, "x.txt"), "w", encoding="utf-8", newline="\n").write("x\n")
         p = os.path.join(root, "lean", "KLawC.lean")
         open(p, "wb").write(open(p, "rb").read().replace(b"\n", b"\r\n"))
-        with open(os.path.join(S, "S000.lean"), "a") as f:
+        with open(os.path.join(S, "S000.lean"), "a", encoding="utf-8", newline="\n") as f:
             f.write("-- edited\n")
     sa, sb = snapshot(A), snapshot(B)
     time.sleep(0.05)
@@ -337,7 +351,7 @@ def amplify(args, want=850):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--jobs", type=int, default=2)
-    ap.add_argument("--bin", default=os.path.join(ROOT, "rust", "klaw-emit", "target", "release", "klaw-emit"))
+    ap.add_argument("--bin", default=default_bin())
     ap.add_argument("--work")
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--bench-py", nargs=2)

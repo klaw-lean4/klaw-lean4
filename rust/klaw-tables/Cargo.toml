@@ -2,8 +2,12 @@
 name = "klaw-tables"
 version = "0.1.0"
 edition = "2021"
-description = "빌드 tables 단계(ksem/ktax.py, kequiv.py, kmirror.py) 포팅"
+description = "빌드 tables 단계(ksem/ktax.py, kequiv.py, kcap.py, kmirror.py) 포팅"
 license = "Apache-2.0"
+
+[lib]
+name = "klaw_tables"
+path = "src/lib.rs"
 
 [[bin]]
 name = "klaw-tables"

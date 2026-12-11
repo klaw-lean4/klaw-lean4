@@ -6,7 +6,29 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
-use std::os::unix::fs::FileExt;
+
+#[cfg(unix)]
+pub(crate) fn read_exact_at(f: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    f.read_exact_at(buf, offset)
+}
+
+#[cfg(windows)]
+pub(crate) fn read_exact_at(f: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let n = f.seek_read(buf, offset)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "failed to fill whole buffer",
+            ));
+        }
+        offset += n as u64;
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
 
 pub struct Grouped {
     file: File,
@@ -86,6 +108,7 @@ impl Grouped {
                 break;
             }
             let line = buf.strip_suffix(b"\n").unwrap_or(&buf);
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
             let key = key_of(kind, line);
             let g = *index.entry(key).or_insert_with(|| {
                 groups.push(Vec::new());
@@ -103,7 +126,7 @@ impl Grouped {
             .iter()
             .map(|&(off, len)| {
                 let mut buf = vec![0u8; len as usize];
-                self.file.read_exact_at(&mut buf, off).unwrap();
+                read_exact_at(&self.file, &mut buf, off).unwrap();
                 buf
             })
             .collect()
@@ -115,7 +138,7 @@ impl Grouped {
             .iter()
             .map(|&(off, len)| {
                 buf.resize(len as usize, 0);
-                self.file.read_exact_at(&mut buf, off).unwrap();
+                read_exact_at(&self.file, &mut buf, off).unwrap();
                 serde_json::from_slice::<Value>(&buf).unwrap_or_else(|e| panic!("샤드 줄을 읽지 못함: {e}"))
             })
             .collect()

@@ -24,6 +24,19 @@ import dump_inputs  # noqa: E402
 KERNEL = os.path.join(ROOT, "lean", "KLawC")
 
 
+def default_bin():
+    exe = "klaw-emit" + (".exe" if os.name == "nt" else "")
+    for cand in (
+        os.path.join(ROOT, "rust", "target", "release", exe),
+        os.path.join(HERE, "target", "release", exe),
+        os.path.join(ROOT, "rust", "target", "release", "klaw-emit"),
+        os.path.join(HERE, "target", "release", "klaw-emit"),
+    ):
+        if os.path.exists(cand):
+            return cand
+    return os.path.join(ROOT, "rust", "target", "release", exe)
+
+
 def snapshot(root):
     """상대경로 → (sha256, mtime_ns, inode)"""
     out = {}
@@ -31,7 +44,8 @@ def snapshot(root):
         for f in fs:
             p = os.path.join(d, f)
             st = os.stat(p)
-            out[os.path.relpath(p, root)] = (hashlib.sha256(open(p, "rb").read()).hexdigest(), st.st_mtime_ns, st.st_ino)
+            rel = os.path.relpath(p, root).replace("\\", "/")
+            out[rel] = (hashlib.sha256(open(p, "rb").read()).hexdigest(), st.st_mtime_ns, st.st_ino)
     return out
 
 
@@ -90,12 +104,12 @@ def touched(before, after):
 def tamper(root):
     """두 트리에 똑같이 하는 손질"""
     L = os.path.join(root, "lean", "KLawC")
-    open(os.path.join(L, "Laws", "B99.lean"), "w").write("-- stale\n")
-    open(os.path.join(L, "Refs", "R99.lean"), "w").write("-- stale\n")
-    open(os.path.join(L, "Laws", "keep.txt"), "w").write("not lean\n")
+    open(os.path.join(L, "Laws", "B99.lean"), "w", encoding="utf-8", newline="\n").write("-- stale\n")
+    open(os.path.join(L, "Refs", "R99.lean"), "w", encoding="utf-8", newline="\n").write("-- stale\n")
+    open(os.path.join(L, "Laws", "keep.txt"), "w", encoding="utf-8", newline="\n").write("not lean\n")
     laws = sorted(f for f in os.listdir(os.path.join(L, "Laws")) if f.startswith("B") and f != "B99.lean")
     if laws:
-        with open(os.path.join(L, "Laws", laws[0]), "a") as f:
+        with open(os.path.join(L, "Laws", laws[0]), "a", encoding="utf-8", newline="\n") as f:
             f.write("-- edited\n")
     # CRLF: 파이썬 텍스트 모드 읽기는 같은 내용으로 본다 → 다시 쓰지 않아야 한다
     p = os.path.join(L, "Core.lean")
@@ -166,7 +180,7 @@ def main():
     ap.add_argument("--every", type=int, default=1)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--jobs", type=int, default=2)
-    ap.add_argument("--bin", default=os.path.join(ROOT, "rust", "klaw-emit", "target", "release", "klaw-emit"))
+    ap.add_argument("--bin", default=default_bin())
     ap.add_argument("--work")
     ap.add_argument("--bench-py", nargs=2)
     ap.add_argument("--synthetic", action="store_true", help="손으로 만든 극단 입력으로 견준다")

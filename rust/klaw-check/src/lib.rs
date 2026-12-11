@@ -7,6 +7,9 @@
 
 pub mod nonprint;
 pub mod py;
+pub mod runner;
+
+pub use runner::{run_check_files, CheckFileStats, CheckOpts};
 
 use indexmap::{IndexMap, IndexSet};
 use py::*;
@@ -41,6 +44,7 @@ macro_rules! re_static {
 re_static!(add_amend, r"((?:제\d+조(?:의\d+)?(?:제\d+항)?(?:제\d+호(?:의\d+)?)?\s*(?:(?:및|,|·|ㆍ|부터|까지)\s*)?)+)의\s*개정\s*규정");
 re_static!(add_eff, r"(\d{4}년\s*\d{1,2}월\s*\d{1,2}일|공포\s*후\s*\d+\s*(?:개월|년|일)[^,.]{0,15}날)부터\s*시행");
 re_static!(add_art, r"제(\d+)조(?:의(\d+))?(?:제(\d+)항)?");
+re_static!(heading_rx, r"\A\s*제\d+조(?:의\d+)?(?:\([^)]*\))?");
 re_static!(amend_mark, r"[<〈＜\[〔【]\s*(?:개\s*정|신\s*설|전\s*문\s*개\s*정|본\s*조\s*신\s*설|제\s*목\s*개\s*정)([^>〉＞\]〕】]*)[>〉＞\]〕】]");
 re_static!(ymd_rx, r"(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})");
 re_static!(detc_deadline, r"(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})\.\s*(?:을|를)?\s*(?:시한으로|까지)");
@@ -175,6 +179,8 @@ pub struct LawIn {
     addendum: Value,
     #[serde(default = "empty_str")]
     addendum_date: Value,
+    #[serde(default)]
+    add_signals: Vec<Value>,
 }
 
 /// klaw-xml parse 출력 한 줄 `{"file", "law", "err"}`
@@ -222,6 +228,8 @@ pub struct Law {
     /// `index(laws)[id]`: 조 번호 → 같은 번호의 사본들 (처음 나온 차례)
     arts: IndexMap<Code, Vec<Art>>,
     add: Option<Addendum>,
+    /// 문언 신호(#142, #187): 문맥 전용이 아닐 때 compact_law 에서 문서 차례로 추출한다
+    sig_faults: Vec<Obj>,
 }
 
 /// `_after(v)`: 기준일보다 뒤인 시행일(9999년 자리 표시자 제외)이면 그 값, 아니면 "".
@@ -327,6 +335,7 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
         }
         Some(ad)
     };
+    let sig_faults = if truthy(&l.context) { vec![] } else { signal_faults_for_law(&l)? };
     Ok(Law {
         id: l.id,
         name: l.name,
@@ -335,7 +344,229 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
         have,
         arts,
         add,
+        sig_faults,
     })
+}
+
+fn sig_fault_obj(
+    lid: &str,
+    lname: &str,
+    art: Value,
+    para: Value,
+    item: Value,
+    add_date: Option<&str>,
+    sig: &klaw_xml::signals::SigInfo,
+    quote: &str,
+) -> Obj {
+    use klaw_xml::signals::SigInfo;
+    let mut pairs: Vec<(&str, Value)> = vec![
+        ("grade", s("M")),
+        ("law", s(lid)),
+        ("law_name", s(lname)),
+        ("kind", s(sig.kind())),
+        ("art", art),
+        ("para", para),
+        ("item", item),
+    ];
+    if let Some(d) = add_date {
+        pairs.push(("addendum_date", s(d)));
+    }
+    match sig {
+        SigInfo::CiteOrder { cite } => pairs.push(("cite", s(cite))),
+        SigInfo::InvalidDate { date, text } => {
+            pairs.push(("date", Value::Array(vec![Value::from(date[0]), Value::from(date[1]), Value::from(date[2])])));
+            pairs.push(("text", s(text)));
+        }
+        SigInfo::RepeatedWord { word } => pairs.push(("word", s(word))),
+    }
+    pairs.push(("quote", s(quote)));
+    let msg = match add_date {
+        Some(d) => format!("부칙({d}): {}", sig.msg()),
+        None => sig.msg(),
+    };
+    pairs.push(("msg", s(&msg)));
+    obj(pairs)
+}
+
+fn parse_add_signal(v: &Value) -> R<(String, klaw_xml::signals::SigInfo, String)> {
+    use klaw_xml::signals::SigInfo;
+    let arr = v.as_array().ok_or_else(|| format!("add_signals 원소가 배열이 아니다: {v}"))?;
+    if arr.len() != 4 {
+        return Err(format!("add_signals 원소 길이가 4가 아니다: {v}"));
+    }
+    let d = py_str(&arr[0]);
+    let kind = arr[1].as_str().ok_or_else(|| format!("add_signals kind 가 문자열이 아니다: {v}"))?;
+    let info = arr[2].as_object().ok_or_else(|| format!("add_signals info 가 dict 가 아니다: {v}"))?;
+    let q = arr[3].as_str().ok_or_else(|| format!("add_signals quote 가 문자열이 아니다: {v}"))?.to_string();
+    let si = match kind {
+        "citeOrder" => SigInfo::CiteOrder {
+            cite: info.get("cite").and_then(|x| x.as_str()).ok_or("citeOrder.cite")?.to_string(),
+        },
+        "invalidDate" => {
+            let ds = info.get("date").and_then(|x| x.as_array()).ok_or("invalidDate.date")?;
+            if ds.len() != 3 {
+                return Err("invalidDate.date len != 3".into());
+            }
+            let as_i = |x: &Value| x.as_i64().ok_or("invalidDate.date int");
+            SigInfo::InvalidDate {
+                date: [as_i(&ds[0])?, as_i(&ds[1])?, as_i(&ds[2])?],
+                text: info.get("text").and_then(|x| x.as_str()).ok_or("invalidDate.text")?.to_string(),
+            }
+        }
+        "repeatedWord" => SigInfo::RepeatedWord {
+            word: info.get("word").and_then(|x| x.as_str()).ok_or("repeatedWord.word")?.to_string(),
+        },
+        _ => return Err(format!("모르는 add_signals kind: {kind}")),
+    };
+    Ok((d, si, q))
+}
+
+fn first_gap(nos: &[Code]) -> Option<(Code, Code)> {
+    for (k, n) in nos.iter().enumerate() {
+        if *n != Code::S(k as i64 + 1) {
+            let prev = if k > 0 { nos[k - 1].clone() } else { Code::ZERO };
+            return Some((prev, n.clone()));
+        }
+    }
+    None
+}
+
+fn div1000_exact(n: &Code) -> Option<Code> {
+    match n {
+        Code::S(v) => (v.rem_euclid(1000) == 0).then(|| Code::S(v.div_euclid(1000))),
+        Code::B(s) => {
+            if s.starts_with('-') {
+                None
+            } else if s.ends_with("000") {
+                Some(Code::from_dec(&s[..s.len() - 3]))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn signal_faults_for_law(l: &LawIn) -> R<Vec<Obj>> {
+    const CIRC_NO: [&str; 20] = ["①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩", "⑪", "⑫", "⑬", "⑭", "⑮", "⑯", "⑰", "⑱", "⑲", "⑳"];
+    let mut out = Vec::new();
+    // 1. units(l) 위의 text_signals
+    for a in &l.articles {
+        if truthy(&a.deleted) {
+            continue;
+        }
+        let acode = Code::from_value(&a.code)?;
+        let atxt = text_of(&a.text)?;
+        let head = heading_rx().replacen(atxt, 1, "");
+        for ts in klaw_xml::signals::text_signals(head.as_ref()) {
+            out.push(sig_fault_obj(&l.id, &l.name, acode.to_value(), Value::from(0), Value::from(0), None, &ts.info, &ts.quote));
+        }
+        for p in &a.paras {
+            if truthy(&p.deleted) {
+                continue;
+            }
+            let pno = Code::from_value(&p.no)?;
+            for ts in klaw_xml::signals::text_signals(text_of(&p.text)?) {
+                out.push(sig_fault_obj(&l.id, &l.name, acode.to_value(), pno.to_value(), Value::from(0), None, &ts.info, &ts.quote));
+            }
+            for it in &p.items {
+                let ino = Code::from_value(&it.no)?;
+                let mut s = String::from(text_of(&it.text)?);
+                s.push(' ');
+                for (k, sb) in it.subs.iter().enumerate() {
+                    if k > 0 {
+                        s.push(' ');
+                    }
+                    s.push_str(text_of(&sb.text)?);
+                }
+                for ts in klaw_xml::signals::text_signals(&s) {
+                    out.push(sig_fault_obj(&l.id, &l.name, acode.to_value(), pno.to_value(), ino.to_value(), None, &ts.info, &ts.quote));
+                }
+            }
+        }
+    }
+    // 2. add_signals
+    for item in &l.add_signals {
+        let (d, si, q) = parse_add_signal(item)?;
+        out.push(sig_fault_obj(&l.id, &l.name, Value::from(0), Value::from(0), Value::from(0), Some(&d), &si, &q));
+    }
+    // 3. paraJump / itemJump (원문 조문 차례, 모든 조문 사본 수 기준)
+    let mut seen: HashMap<Code, usize> = HashMap::new();
+    for a in &l.articles {
+        *seen.entry(Code::from_value(&a.code)?).or_insert(0) += 1;
+    }
+    for a in &l.articles {
+        let acode = Code::from_value(&a.code)?;
+        if truthy(&a.deleted) || seen[&acode] > 1 {
+            continue;
+        }
+        let mut nos: Vec<Code> = Vec::new();
+        for p in &a.paras {
+            let pno = Code::from_value(&p.no)?;
+            if pno.nz() {
+                nos.push(pno);
+            }
+        }
+        if nos.first() == Some(&Code::S(2)) && text_of(&a.text)?.contains('①') {
+            nos.insert(0, Code::S(1));
+        }
+        if let Some((prev, cur)) = first_gap(&nos) {
+            let f0 = |n: &Code| -> String {
+                if let Some(v) = n.small() {
+                    if (1..=20).contains(&v) {
+                        return CIRC_NO[(v - 1) as usize].to_string();
+                    }
+                }
+                n.to_string()
+            };
+            let msg = if prev.nz() {
+                format!("원문 XML의 {} 항 번호가 {} 다음 {}로 이어진다", artlabel(&acode), f0(&prev), f0(&cur))
+            } else {
+                format!("원문 XML의 {} 항 번호가 {}부터 시작한다", artlabel(&acode), f0(&cur))
+            };
+            out.push(obj(vec![
+                ("grade", s("M")),
+                ("law", s(&l.id)),
+                ("law_name", s(&l.name)),
+                ("kind", s("paraJump")),
+                ("art", acode.to_value()),
+                ("para", Value::from(0)),
+                ("item", Value::from(0)),
+                ("numbers", Value::Array(nos.iter().map(|n| n.to_value()).collect())),
+                ("msg", s(&msg)),
+            ]));
+        }
+        for p in &a.paras {
+            let mut its: Vec<Code> = Vec::with_capacity(p.items.len());
+            for it in &p.items {
+                its.push(Code::from_value(&it.no)?);
+            }
+            if its.is_empty() || its.iter().any(|n| !n.nz()) {
+                continue;
+            }
+            let bases: Vec<Code> = its.iter().filter_map(div1000_exact).collect();
+            if let Some((prev, cur)) = first_gap(&bases) {
+                let pno = Code::from_value(&p.no)?;
+                let where_ = artlabel(&acode) + &(if pno.nz() { format!(" 제{pno}항") } else { String::new() });
+                let msg = if prev.nz() {
+                    format!("원문 XML의 {where_} 호 번호가 제{prev}호 다음 제{cur}호로 이어진다")
+                } else {
+                    format!("원문 XML의 {where_} 호 번호가 제{cur}호부터 시작한다")
+                };
+                out.push(obj(vec![
+                    ("grade", s("M")),
+                    ("law", s(&l.id)),
+                    ("law_name", s(&l.name)),
+                    ("kind", s("itemJump")),
+                    ("art", acode.to_value()),
+                    ("para", pno.to_value()),
+                    ("item", Value::from(0)),
+                    ("numbers", Value::Array(bases.iter().map(|n| n.to_value()).collect())),
+                    ("msg", s(&msg)),
+                ]));
+            }
+        }
+    }
+    Ok(out)
 }
 
 // ------------------------------------------------------------ 검사
@@ -575,6 +806,11 @@ impl Checker {
             }
         }
         Ok(out)
+    }
+
+    /// 문언 신호 (#142, #187)
+    pub fn signal_faults(&self) -> Vec<Obj> {
+        self.laws.iter().flat_map(|l| l.sig_faults.iter().cloned()).collect()
     }
 
     /// 인용 하나: r 을 파이썬처럼 고치고(status 등) 결함을 낸다.
@@ -974,14 +1210,19 @@ pub fn glob_xml(d: &str) -> Vec<String> {
         }
     }
     let mut out = vec![];
-    // os.path.join(d, "**", "*.xml"): d 가 '/' 로 끝나지 않으면 '/' 를 붙인다
-    let base = if d.ends_with('/') || d.is_empty() { d.to_string() } else { format!("{d}/") };
+    // os.path.join(d, "**", "*.xml"): d 가 구분자로 끝나지 않으면 os.sep 를 붙인다
+    let sep = std::path::MAIN_SEPARATOR;
+    let base = if d.is_empty() || d.ends_with('/') || (cfg!(windows) && d.ends_with('\\')) {
+        d.to_string()
+    } else {
+        format!("{d}{sep}")
+    };
     let root = if base.is_empty() { "." } else { base.as_str() };
     let mut raw = vec![];
     walk(std::path::Path::new(root), &mut raw);
     for p in raw {
-        // walk 는 root 를 앞에 붙여 준다. root 가 "." 이면 glob 은 "./" 없이 돌려준다.
-        let p = if base.is_empty() { p.trim_start_matches("./").to_string() } else { p };
+        // walk 는 root 를 앞에 붙여 준다. root 가 "." 이면 glob 은 "./" (윈도우는 ".\") 없이 돌려준다.
+        let p = if base.is_empty() { p.trim_start_matches("./").trim_start_matches(".\\").to_string() } else { p };
         out.push(p);
     }
     out.sort();
@@ -989,7 +1230,11 @@ pub fn glob_xml(d: &str) -> Vec<String> {
 }
 
 fn basename(p: &str) -> &str {
-    p.rsplit('/').next().unwrap_or(p)
+    if cfg!(windows) {
+        p.rsplit(&['/', '\\'][..]).next().unwrap_or(p)
+    } else {
+        p.rsplit('/').next().unwrap_or(p)
+    }
 }
 
 /// 결정례 파일 하나: (읽었는가, 결함들)

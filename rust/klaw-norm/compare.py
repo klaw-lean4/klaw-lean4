@@ -16,6 +16,19 @@ ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, os.path.join(ROOT, "ksem"))
 import ksemcheck as S
 
+def default_bin():
+    exe = "klaw-norm" + (".exe" if os.name == "nt" else "")
+    for cand in (
+        os.path.join(ROOT, "rust", "target", "release", exe),
+        os.path.join(HERE, "target", "release", exe),
+        os.path.join(ROOT, "rust", "target", "release", "klaw-norm"),
+        os.path.join(HERE, "target", "release", "klaw-norm"),
+    ):
+        if os.path.exists(cand):
+            return cand
+    return os.path.join(ROOT, "rust", "target", "release", exe)
+
+
 def dumps(o):
     return json.dumps(o, ensure_ascii=False)
 
@@ -120,7 +133,7 @@ def qty_probe(outs, binp):
     fr = lambda f: [f.numerator, f.denominator]
     exp = [dumps([S.qual_template(t), [[k, fr(lo), None if hi is None else fr(hi), lo_o, hi_o] for k, (lo, hi, lo_o, hi_o) in S.quantities_ex(t).items()],
                   [[k, lo, hi] for k, (lo, hi) in S.qual_window(t).items()]]) for t in xs]
-    r = subprocess.run([binp, "probe-qty"], input="".join(dumps(t) + "\n" for t in xs), capture_output=True, text=True, check=True)
+    r = subprocess.run([binp, "probe-qty"], input="".join(dumps(t) + "\n" for t in xs), capture_output=True, text=True, encoding="utf-8", check=True)
     got = r.stdout.splitlines()
     mism = sum(1 for e, g in zip(exp, got) if e != g) + abs(len(exp) - len(got))
     for t, e, g in [(t, e, g) for t, e, g in zip(xs, exp, got) if e != g][:5]:
@@ -129,7 +142,7 @@ def qty_probe(outs, binp):
     return 1 if mism else 0
 
 def main(argv):
-    jobs, binp, outs, mode = 1, os.path.join(HERE, "target", "release", "klaw-norm"), [], None
+    jobs, binp, outs, mode = 1, default_bin(), [], None
     it = iter(argv)
     for a in it:
         if a == "--jobs":

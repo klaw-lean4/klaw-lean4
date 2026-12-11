@@ -18,6 +18,19 @@ import ksem  # noqa: E402
 import karith  # noqa: E402
 
 
+def default_bin():
+    exe = "ksem-front" + (".exe" if os.name == "nt" else "")
+    for cand in (
+        os.path.join(ROOT, "rust", "target", "release", exe),
+        os.path.join(HERE, "target", "release", exe),
+        os.path.join(ROOT, "rust", "target", "release", "ksem-front"),
+        os.path.join(HERE, "target", "release", "ksem-front"),
+    ):
+        if os.path.exists(cand):
+            return cand
+    return os.path.join(ROOT, "rust", "target", "release", exe)
+
+
 def first_diff(a, b, path="$"):
     if isinstance(a, tuple):
         a = list(a)
@@ -137,7 +150,7 @@ def main():
     ap.add_argument("--every", type=int, default=1)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--jobs", type=int, default=1)
-    ap.add_argument("--bin", default=os.path.join(HERE, "target", "release", "ksem-front"))
+    ap.add_argument("--bin", default=default_bin())
     ap.add_argument("--keep", help="요청·기대값 JSONL 을 남길 디렉터리")
     ap.add_argument("--show", type=int, default=5)
     a = ap.parse_args()
@@ -170,10 +183,10 @@ def main():
     d = a.keep or tempfile.mkdtemp(prefix="ksem-front-")
     os.makedirs(d, exist_ok=True)
     rin = os.path.join(d, "req.jsonl")
-    with open(rin, "w", encoding="utf-8") as fh:
+    with open(rin, "w", encoding="utf-8", newline="\n") as fh:
         for r in reqs:
             fh.write(json.dumps(r, ensure_ascii=False) + "\n")
-    with open(os.path.join(d, "py.jsonl"), "w", encoding="utf-8") as fh:
+    with open(os.path.join(d, "py.jsonl"), "w", encoding="utf-8", newline="\n") as fh:
         for e in exp:
             fh.write(e + "\n")
     t0 = time.time()

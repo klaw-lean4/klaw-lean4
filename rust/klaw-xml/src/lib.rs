@@ -6,6 +6,7 @@
 mod dom;
 pub mod py;
 mod pytables;
+pub mod signals;
 
 use py::{is_decimal, isdigit, mul1000_add, norm, prefix_chars, py_int, strip, Int};
 use regex::Regex;
@@ -192,6 +193,7 @@ pub struct Law {
     pub structure: &'static str,
     pub addendum: String,
     pub addendum_date: String,
+    pub add_signals: Option<Vec<signals::AddSignal>>,
     pub annex_known: bool,
     pub annexes: Vec<Annex>,
     /// skeleton() 이 맨 끝에 덧붙인다
@@ -271,7 +273,7 @@ fn articles_from_text(full: &str) -> R<Vec<Art>> {
     Ok(arts)
 }
 
-fn skeleton(law: &mut Law) {
+pub fn skeleton(law: &mut Law) {
     law.context = true;
     law.addendum = String::new();
     for x in law.annexes.iter_mut() {
@@ -435,7 +437,8 @@ fn items_of(parent: El) -> R<Vec<Item>> {
 
 /// `os.path.basename`
 fn basename(p: &str) -> &str {
-    match p.rfind('/') {
+    let sep = if cfg!(windows) { p.rfind(['/', '\\']) } else { p.rfind('/') };
+    match sep {
         Some(i) => &p[i + 1..],
         None => p,
     }
@@ -443,7 +446,7 @@ fn basename(p: &str) -> &str {
 
 /// `os.path.splitext(p)[0]`: 맨 앞의 점들은 확장자 구분으로 보지 않는다.
 fn splitext_stem(p: &str) -> &str {
-    let sep = p.rfind('/').map(|i| i as isize).unwrap_or(-1);
+    let sep = (if cfg!(windows) { p.rfind(['/', '\\']) } else { p.rfind('/') }).map(|i| i as isize).unwrap_or(-1);
     if let Some(dot) = p.rfind('.') {
         if dot as isize > sep {
             let start = (sep + 1) as usize;
@@ -552,6 +555,7 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
         structure: "",
         addendum: String::new(),
         addendum_date: String::new(),
+        add_signals: None,
         annex_known: false,
         annexes: vec![],
         context: false,
@@ -685,21 +689,25 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
             }
         }
     }
-    // 부칙: 가장 최근 것만
+    // 부칙: 가장 최근 것만. 문언 신호(#142)는 모든 부칙에서 뽑는다.
     if !make_skel {
-        let mut best: Option<(String, String)> = None;
+        let mut adds: Vec<(String, String)> = Vec::new();
         for u in iter_tag(root, "부칙단위") {
             let d: String = txt(u, "부칙공포일자").chars().filter(|&c| is_decimal(c)).collect();
             let parts: Vec<String> = iter_tag(u, "부칙내용").filter_map(|x| text(x).map(|t| t.to_string())).collect();
             let body = parts.join("\n");
             if !body.is_empty() {
-                let cand = (d, body);
-                if best.as_ref().map_or(true, |b| cand > *b) {
-                    best = Some(cand);
-                }
+                adds.push((d, body));
             }
         }
-        if let Some((d, b)) = best {
+        let mut sigs = Vec::new();
+        for (d, body) in &adds {
+            for sig in signals::text_signals(body) {
+                sigs.push(signals::AddSignal { date: d.clone(), sig });
+            }
+        }
+        law.add_signals = Some(sigs);
+        if let Some((d, b)) = adds.into_iter().max() {
             law.addendum = b;
             law.addendum_date = d;
         }
@@ -870,6 +878,11 @@ pub fn write_law(out: &mut String, l: &Law) {
     o.s("structure", l.structure);
     o.s("addendum", &l.addendum);
     o.s("addendum_date", &l.addendum_date);
+    if let Some(sigs) = &l.add_signals {
+        list(o.key("add_signals"), sigs, |out, a| {
+            signals::write_add_signal_json(out, a);
+        });
+    }
     o.b("annex_known", l.annex_known);
     list(o.key("annexes"), &l.annexes, |out, x| {
         let mut o = Obj::new(out);

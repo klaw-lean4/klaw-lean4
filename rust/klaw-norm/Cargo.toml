@@ -5,6 +5,10 @@ edition = "2021"
 description = "규범 IR 샤드 검사 (ksem/ksemcheck.py run_checks·group_conflicts 포팅)"
 license = "Apache-2.0"
 
+[lib]
+name = "klaw_norm"
+path = "src/lib.rs"
+
 [[bin]]
 name = "klaw-norm"
 path = "src/main.rs"

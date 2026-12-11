@@ -10,13 +10,8 @@
 //! 출력: DIR/refs.jsonl, DIR/deleg.jsonl, DIR/junyong.jsonl (--annex 면 DIR/annex.jsonl).
 //! 각 파일의 줄 순서는 파이썬 resolve 가 돌려주는 목록의 순서와 같다(법령 순서대로 이어 붙임).
 
-use klaw_resolve::{annex_one, resolve_one, write_annex, write_deleg, write_ref, Ctx, Law, LawHead, Wrapped};
-use rayon::prelude::*;
-use serde::de::DeserializeOwned;
-use std::collections::HashSet;
-use std::io::{BufRead, BufReader, BufWriter, Write};
-
-const WINDOW: usize = 256;
+use klaw_resolve::{run_resolve, ResolveOpts};
+use std::io::{BufRead, BufWriter, Write};
 
 fn usage() -> ! {
     eprintln!("usage: klaw-resolve [--jobs N] [--annex] --out DIR INPUT.jsonl...");
@@ -26,39 +21,6 @@ fn usage() -> ! {
 fn die(msg: String) -> ! {
     eprintln!("klaw-resolve: {}", msg);
     std::process::exit(1);
-}
-
-/// 입력 줄을 창 단위로 읽어 f 에 넘긴다. 빈 줄은 건너뛴다.
-fn for_windows(inputs: &[String], mut f: impl FnMut(Vec<String>)) {
-    let mut win = Vec::with_capacity(WINDOW);
-    for p in inputs {
-        let fh = std::fs::File::open(p).unwrap_or_else(|e| die(format!("{}: {}", p, e)));
-        for line in BufReader::with_capacity(1 << 20, fh).lines() {
-            let line = line.unwrap_or_else(|e| die(format!("{}: {}", p, e)));
-            if line.trim().is_empty() {
-                continue;
-            }
-            win.push(line);
-            if win.len() == WINDOW {
-                f(std::mem::take(&mut win));
-            }
-        }
-    }
-    if !win.is_empty() {
-        f(win);
-    }
-}
-
-fn decode<L: DeserializeOwned>(line: &str, wrapped: bool) -> Result<Option<L>, String> {
-    if wrapped {
-        let w: Wrapped<L> = serde_json::from_str(line).map_err(|e| e.to_string())?;
-        if w.err.is_some() {
-            return Ok(None);
-        }
-        Ok(w.law)
-    } else {
-        serde_json::from_str::<L>(line).map(Some).map_err(|e| e.to_string())
-    }
 }
 
 /// `klaw-resolve probe`: 한 줄에 JSON 문자열 하나를 받아 손으로 옮긴 정규식(CITE, REL_PI, ANNEX_A/B, mask_quotes)의
@@ -105,131 +67,39 @@ fn main() {
         return;
     }
     let mut args = std::env::args().skip(1);
-    let (mut jobs, mut annex, mut out, mut inputs) = (0usize, false, None::<String>, Vec::<String>::new());
+    let (mut jobs, mut annex, mut out, mut junyong_idx_out, mut inputs) = (0usize, false, None::<String>, None::<String>, Vec::<String>::new());
     while let Some(a) = args.next() {
         match a.as_str() {
             "--jobs" => jobs = args.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
             "--annex" => annex = true,
             "--out" => out = Some(args.next().unwrap_or_else(|| usage())),
+            "--junyong-idx-out" => junyong_idx_out = Some(args.next().unwrap_or_else(|| usage())),
             "--" => inputs.extend(args.by_ref()),
             _ if a.starts_with("--") => usage(),
             _ => inputs.push(a),
         }
     }
-    let out = out.unwrap_or_else(|| usage());
+    let out_dir = out.unwrap_or_else(|| usage());
     if inputs.is_empty() {
         usage();
     }
-    std::fs::create_dir_all(&out).unwrap_or_else(|e| die(format!("{}: {}", out, e)));
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(jobs).build().unwrap();
-
-    // 꼴 가리기: 첫 줄이 {"law": …, "err": …} 이면 klaw-xml parse 출력
-    let mut wrapped = None;
-    for_windows(&inputs[..1], |w| {
-        if wrapped.is_none() {
-            let v: serde_json::Value = serde_json::from_str(&w[0]).unwrap_or_else(|e| die(format!("첫 줄: {}", e)));
-            wrapped = Some(v.get("err").is_some() && v.get("law").is_some() && v.get("articles").is_none());
-        }
-    });
-    let wrapped = wrapped.unwrap_or(false);
-
-    let t_start = std::time::Instant::now();
-    // 1차: 문맥. keep[k] = k번째 줄을 쓰는가, active[k] = 풀 대상인가(문맥 전용이 아님)
-    let mut ctx = Ctx::default();
-    let mut keep: Vec<bool> = Vec::new();
-    let mut active: Vec<bool> = Vec::new();
-    let mut seen_ids: HashSet<String> = HashSet::new();
-    let mut base = 0usize;
-    for_windows(&inputs, |w| {
-        let heads: Vec<Result<Option<LawHead>, String>> = pool.install(|| w.par_iter().map(|l| decode::<LawHead>(l, wrapped)).collect());
-        for (k, h) in heads.into_iter().enumerate() {
-            let h = h.unwrap_or_else(|e| die(format!("{}번째 줄: {}", base + k + 1, e)));
-            let ok = match &h {
-                Some(l) if !l.id.is_empty() => seen_ids.insert(l.id.clone()),
-                _ => false,
-            };
-            keep.push(ok);
-            active.push(ok && !h.as_ref().unwrap().context);
-            if ok {
-                ctx.add(h.as_ref().unwrap());
-            }
-        }
-        base += w.len();
-    });
-    drop(seen_ids);
-
-    let t_ctx = t_start.elapsed().as_secs_f64();
-    // 2차: 법령마다 풀기
-    let open = |n: &str| BufWriter::with_capacity(1 << 20, std::fs::File::create(format!("{}/{}", out, n)).unwrap_or_else(|e| die(format!("{}: {}", n, e))));
-    let (mut fr, mut fd, mut fj) = (open("refs.jsonl"), open("deleg.jsonl"), open("junyong.jsonl"));
-    let mut fa = if annex { Some(open("annex.jsonl")) } else { None };
-    let (mut nr, mut nd, mut nj, mut na) = (0usize, 0usize, 0usize, 0usize);
-    let mut base = 0usize;
-    let ctx = &ctx;
-    for_windows(&inputs, |w| {
-        let res: Vec<Option<(String, String, String, String, [usize; 4])>> = pool.install(|| {
-            w.par_iter()
-                .enumerate()
-                .map(|(k, line)| {
-                    if !active[base + k] {
-                        return None;
-                    }
-                    let l: Law = decode::<Law>(line, wrapped).unwrap_or_else(|e| die(format!("{}번째 줄: {}", base + k + 1, e))).unwrap();
-                    let o = resolve_one(&l, ctx);
-                    let (mut r, mut d, mut j, mut a) = (String::new(), String::new(), String::new(), String::new());
-                    for x in &o.refs {
-                        write_ref(&mut r, &l.id, &l.name, x);
-                    }
-                    for x in &o.deleg {
-                        write_deleg(&mut d, &l.id, &l.name, x);
-                    }
-                    for &x in &o.junyong {
-                        write_ref(&mut j, &l.id, &l.name, &o.refs[x]);
-                    }
-                    let mut nan = 0;
-                    if annex {
-                        let an = annex_one(&l).unwrap_or_else(|e| die(format!("{}번째 줄 annex: {}", base + k + 1, e)));
-                        nan = an.len();
-                        for x in &an {
-                            write_annex(&mut a, &l.id, &l.name, x);
-                        }
-                    }
-                    Some((r, d, j, a, [o.refs.len(), o.deleg.len(), o.junyong.len(), nan]))
-                })
-                .collect()
-        });
-        for (r, d, j, a, n) in res.into_iter().flatten() {
-            fr.write_all(r.as_bytes()).unwrap();
-            fd.write_all(d.as_bytes()).unwrap();
-            fj.write_all(j.as_bytes()).unwrap();
-            if let Some(fa) = fa.as_mut() {
-                fa.write_all(a.as_bytes()).unwrap();
-            }
-            nr += n[0];
-            nd += n[1];
-            nj += n[2];
-            na += n[3];
-        }
-        base += w.len();
-    });
-    for f in [&mut fr, &mut fd, &mut fj] {
-        f.flush().unwrap();
-    }
-    if let Some(fa) = fa.as_mut() {
-        fa.flush().unwrap();
-    }
-
-    let nlaw = keep.iter().filter(|&&x| x).count();
-    let nact = active.iter().filter(|&&x| x).count();
+    let opts = ResolveOpts {
+        inputs,
+        out_dir,
+        junyong_idx_out,
+        annex,
+        jobs,
+    };
+    let st = run_resolve(&opts).unwrap_or_else(|e| die(e));
     eprintln!(
         "[klaw-resolve] 법령 {} (풀 대상 {}), 인용 {}, 위임 문구 {}, 준용 {}{} (문맥 {:.2} s, 풀기 {:.2} s)",
-        nlaw,
-        nact,
-        nr,
-        nd,
-        nj,
-        if annex { format!(", 별표 인용 {}", na) } else { String::new() },
-        t_ctx,
-        t_start.elapsed().as_secs_f64() - t_ctx
+        st.laws,
+        st.active,
+        st.refs,
+        st.deleg,
+        st.junyong,
+        if opts.annex { format!(", 별표 인용 {}", st.annex) } else { String::new() },
+        st.t_ctx_s,
+        st.t_resolve_s
     );
 }

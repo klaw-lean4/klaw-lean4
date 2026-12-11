@@ -11,7 +11,7 @@ WORK 에 laws.jsonl(파이프라인 prepare·parse·resolve 뒤의 b.laws), py/,
 cases=N mismatches=M 을 찍고, 어긋나면 첫 JSON 경로를 보이고 1 로 끝난다.
 파이썬은 python3 (-I 아님: kiwipiepy 가 사용자 site 에 있다).
 """
-import argparse, contextlib, io, json, os, subprocess, sys, time
+import argparse, contextlib, io, json, os, shutil, subprocess, sys, time
 from collections import Counter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -19,25 +19,38 @@ WT = os.path.abspath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, os.path.join(WT, "ksem"))
 import klawc  # noqa: E402
 
-BIN = os.path.join(HERE, "target", "release", "klaw-tables")
+
+def default_bin():
+    exe = "klaw-tables" + (".exe" if os.name == "nt" else "")
+    for cand in (
+        os.path.join(WT, "rust", "target", "release", exe),
+        os.path.join(HERE, "target", "release", exe),
+        os.path.join(WT, "rust", "target", "release", "klaw-tables"),
+        os.path.join(HERE, "target", "release", "klaw-tables"),
+    ):
+        if os.path.exists(cand):
+            return cand
+    return os.path.join(WT, "rust", "target", "release", exe)
+
+
+BIN = default_bin()
 
 
 def stage_tables_rust(b, laws_jsonl, binary=BIN, jobs=None):
-    """klawc.stage_tables 와 같은 출력·b.mods 를 내는 대체: ktax·kequiv·kmirror 는 Rust, kcap 은 파이썬."""
-    import kcap
+    """klawc.stage_tables 와 같은 출력·b.mods 를 내는 대체: ktax·kequiv·kcap·kmirror 모두 Rust."""
     cmd = [binary, "run", "--laws", laws_jsonl, "--out", b.out] + (["--no-lean"] if b.a.no_lean else [])
     if jobs:
         cmd += ["--jobs", str(jobs)]
-    s = json.loads(subprocess.run(cmd, check=True, stdout=subprocess.PIPE).stdout)
-    wif = None if b.a.no_lean else klawc.write_if_changed
+    s = json.loads(subprocess.run(cmd, check=True, stdout=subprocess.PIPE).stdout.decode("utf-8"))
     b.mods += s["tmods"]
     b.mods += s["emods"]
     e = s["equiv"]
     print(f"[4c equiv] 명시 세율표 {e['pairs']}쌍: 동치 {e['ok']}, 반례 {e['counterexample']}, 보류 {e['hold']}")
-    cps, cwhy, cmods = kcap.run(b.laws, b.out, wif)
-    b.mods += cmods
-    print(f"[4c cap] 한도를 둔 위임 {len(cps)}쌍 대조, 한도 위반 {sum(not c['ok'] for c in cps)}"
-          + (" (짝짓지 못함: " + ", ".join(f"{k} {v}" for k, v in sorted(cwhy.items())) + ")" if cwhy else ""))
+    b.mods += s["cmods"]
+    cp = s["cap"]
+    cwhy = cp["why"]
+    print(f"[4c cap] 한도를 둔 위임 {cp['pairs']}쌍 대조, 한도 위반 {cp['violated']}"
+          + (" (짝짓지 못함: " + ", ".join(f"{k} {v}" for k, v in cwhy) + ")" if cwhy else ""))
     b.mods += s["mmods"]
     mst = Counter(s["mirror"])
     print(f"[4d mirror] 국세 대응 조문 {mst['paired']}개 · 값 {mst['items']}개 대조, 어긋남 {mst['unmatched']}"
@@ -129,7 +142,7 @@ def main():
     a = ap.parse_args()
     files = []
     if a.files:
-        files += [l.strip() for l in open(a.files) if l.strip()]
+        files += [l.strip() for l in open(a.files, encoding="utf-8") if l.strip()]
     for d in a.raw:
         for dp, _, fs in os.walk(d):
             files += [os.path.join(dp, f) for f in sorted(fs) if f.endswith(".xml")]
@@ -137,14 +150,14 @@ def main():
     t0 = time.time()
     b = build_laws(files, a.work)
     laws_jsonl = os.path.join(a.work, "laws.jsonl")
-    with open(laws_jsonl, "w", encoding="utf-8") as f:
+    with open(laws_jsonl, "w", encoding="utf-8", newline="\n") as f:
         for l in b.laws:
             f.write(json.dumps(l, ensure_ascii=False) + "\n")
     print(f"법령 {len(b.laws)}개 ({time.time() - t0:.1f}초)")
     res = {}
     for side in ("py", "rs"):
         out = os.path.join(a.work, side)
-        subprocess.run(["rm", "-rf", out], check=True)
+        shutil.rmtree(out, ignore_errors=True)
         os.makedirs(out)
         b.out, b.mods = out, []
         b.a.no_lean = a.no_lean

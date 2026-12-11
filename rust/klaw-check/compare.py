@@ -22,6 +22,19 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(ROOT, "ksem"))
 
 
+def default_bin():
+    exe = "klaw-check" + (".exe" if os.name == "nt" else "")
+    for cand in (
+        os.path.join(ROOT, "rust", "target", "release", exe),
+        os.path.join(HERE, "target", "release", exe),
+        os.path.join(ROOT, "rust", "target", "release", "klaw-check"),
+        os.path.join(HERE, "target", "release", "klaw-check"),
+    ):
+        if os.path.exists(cand):
+            return cand
+    return os.path.join(ROOT, "rust", "target", "release", exe)
+
+
 def first_diff(a, b, path="$"):
     if isinstance(a, tuple):
         a = list(a)
@@ -56,7 +69,7 @@ def first_diff(a, b, path="$"):
 
 
 def dumpl(path, rows):
-    with open(path, "w", encoding="utf-8") as f:
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
         for r in rows:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
 
@@ -87,7 +100,8 @@ def py_run(work, date, detc, snapshot):
     dumpl(os.path.join(work, "py_faults.jsonl"), faults)
     dumpl(os.path.join(work, "py_refs.jsonl"), refs)
     dumpl(os.path.join(work, "py_ok.jsonl"), ok)
-    json.dump({"detc_seen": nd}, open(os.path.join(work, "py_stats.json"), "w"))
+    with open(os.path.join(work, "py_stats.json"), "w", encoding="utf-8", newline="\n") as f:
+        json.dump({"detc_seen": nd}, f)
 
 
 # ---------------------------------------------------------------- 입력 만들기
@@ -123,7 +137,7 @@ def make_inputs(a, work):
     dumpl(os.path.join(work, "laws.jsonl"), laws)
     dumpl(os.path.join(work, "refs.jsonl"), refs)
     dumpl(os.path.join(work, "deleg.jsonl"), b.deleg)
-    with open(os.path.join(work, "junyong_idx.txt"), "w") as f:
+    with open(os.path.join(work, "junyong_idx.txt"), "w", encoding="utf-8", newline="\n") as f:
         f.writelines(f"{i}\n" for i in jidx)
     dumpl(os.path.join(work, "annex.jsonl"), klawc.annex_refs(laws))
     return len(files), len(laws), len(refs), len(b.junyong)
@@ -209,7 +223,7 @@ def make_synthetic(seed, work):
     dumpl(os.path.join(work, "laws.jsonl"), laws)
     dumpl(os.path.join(work, "refs.jsonl"), refs)
     dumpl(os.path.join(work, "deleg.jsonl"), deleg)
-    with open(os.path.join(work, "junyong_idx.txt"), "w") as f:
+    with open(os.path.join(work, "junyong_idx.txt"), "w", encoding="utf-8", newline="\n") as f:
         f.writelines(f"{i}\n" for i in jidx)
     dumpl(os.path.join(work, "annex.jsonl"), annex)
     # 헌재결정례 XML (작은 것): 주문·결정요지·전문 가운데 어디에 주문이 있는지, 종국일자 꼴, 시한, 이름공간, 주석, 깨진 XML
@@ -239,11 +253,19 @@ def make_synthetic(seed, work):
 
 
 def timed(cmd, env=None):
-    t = subprocess.run(["/usr/bin/time", "-f", "%e s %M KB"] + cmd, capture_output=True, text=True, env=env)
+    if os.path.exists("/usr/bin/time"):
+        t = subprocess.run(["/usr/bin/time", "-f", "%e s %M KB"] + cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
+        if t.returncode:
+            sys.stderr.write(t.stdout + t.stderr)
+            raise SystemExit(f"실패: {' '.join(cmd)}")
+        return t.stderr.strip().splitlines()[-1]
+    t0 = time.perf_counter()
+    t = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
+    dt = time.perf_counter() - t0
     if t.returncode:
         sys.stderr.write(t.stdout + t.stderr)
         raise SystemExit(f"실패: {' '.join(cmd)}")
-    return t.stderr.strip().splitlines()[-1]
+    return f"{dt:.2f} s"
 
 
 # ---------------------------------------------------------------- 견주기
@@ -368,7 +390,7 @@ def main():
     ap.add_argument("--reuse", action="store_true", help="--work 의 입력 JSONL 을 다시 쓴다")
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--show", type=int, default=10)
-    ap.add_argument("--bin", default=os.path.join(HERE, "target", "release", "klaw-check"))
+    ap.add_argument("--bin", default=default_bin())
     ap.add_argument("--py-run", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--synthetic", type=int, default=0, help="합성 입력 N 개(seed 0..N-1)를 견준다 (--raw 대신)")
     a = ap.parse_args()

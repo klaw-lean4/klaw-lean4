@@ -375,14 +375,14 @@ def emit(items, out, write_if_changed):
 def run(laws, out, write_if_changed=None):
     items, st = scan(laws)
     number_rows = [x for law in laws if not law.get("context") for x in law_numbers(law)]
-    with open(os.path.join(out, "number_roles.jsonl"), "w", encoding="utf-8") as fo:
+    with open(os.path.join(out, "number_roles.jsonl"), "w", encoding="utf-8", newline="\n") as fo:
         for row in number_rows:
             j = {k: v for k, v in row.items() if k not in ("context", "ordinal", "role_count")}
             j["val"] = [row["val"].numerator, row["val"].denominator]
             j["unit"] = {"rate": "율", "won": "원", "person": "명", "year": "년"}[row["unit"]]
             fo.write(json.dumps(j, ensure_ascii=False) + "\n")
     st["numberRoles"] = len(number_rows)
-    with open(os.path.join(out, "mirrors.jsonl"), "w", encoding="utf-8") as fo:
+    with open(os.path.join(out, "mirrors.jsonl"), "w", encoding="utf-8", newline="\n") as fo:
         for i in items:
             j = dict(i, val=[i["val"].numerator, i["val"].denominator], xs=[[x.numerator, x.denominator] for x in i["xs"]])
             fo.write(json.dumps(j, ensure_ascii=False) + "\n")

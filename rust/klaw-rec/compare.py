@@ -21,6 +21,19 @@ ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, os.path.join(ROOT, "ksem"))
 
 
+def default_bin():
+    exe = "klaw-rec" + (".exe" if os.name == "nt" else "")
+    for cand in (
+        os.path.join(ROOT, "rust", "target", "release", exe),
+        os.path.join(HERE, "target", "release", exe),
+        os.path.join(ROOT, "rust", "target", "release", "klaw-rec"),
+        os.path.join(HERE, "target", "release", "klaw-rec"),
+    ):
+        if os.path.exists(cand):
+            return cand
+    return os.path.join(ROOT, "rust", "target", "release", exe)
+
+
 def collect(paths, every):
     files = []
     for p in paths:
@@ -202,7 +215,7 @@ def main():
     ap.add_argument("--every", type=int, default=1)
     ap.add_argument("--jobs", type=int, default=2)
     ap.add_argument("--rust-jobs", type=int, default=2)
-    ap.add_argument("--bin", default=os.path.join(HERE, "target", "release", "klaw-rec"))
+    ap.add_argument("--bin", default=default_bin())
     ap.add_argument("--no-knp", action="store_true", help="명사구 층 없이 견준다 (knp.available() 이 False 인 환경)")
     ap.add_argument("--build-only", action="store_true")
     ap.add_argument("--mutate", default="", help="이 작업폴더의 입력을 바꿔 합성 입력을 만든다 (--work 에)")
@@ -225,13 +238,17 @@ def main():
     rsd = os.path.join(a.work, "rs_shards")
     os.makedirs(rsd, exist_ok=True)
     per = os.path.join(a.work, "rs_laws.jsonl")
-    cmd = ["/usr/bin/time", "-f", "%e s %M KB", a.bin, "records", "--laws", os.path.join(a.work, "laws.jsonl"),
-           "--sem-dir", os.path.join(a.work, "out", "sem"), "--chains", os.path.join(a.work, "chains.json"),
-           "--shards", rsd, "--out", per, "--jobs", str(a.rust_jobs)]
+    raw_cmd = [a.bin, "records", "--laws", os.path.join(a.work, "laws.jsonl"),
+               "--sem-dir", os.path.join(a.work, "out", "sem"), "--chains", os.path.join(a.work, "chains.json"),
+               "--shards", rsd, "--out", per, "--jobs", str(a.rust_jobs)]
     if not a.no_knp:
-        cmd += ["--knp", os.path.join(a.work, "knp.jsonl")]
-    r = subprocess.run(cmd, capture_output=True, text=True)
+        raw_cmd += ["--knp", os.path.join(a.work, "knp.jsonl")]
+    cmd = (["/usr/bin/time", "-f", "%e s %M KB"] + raw_cmd) if os.path.exists("/usr/bin/time") else raw_cmd
+    t_r0 = time.time()
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     sys.stderr.write(r.stderr)
+    if not os.path.exists("/usr/bin/time"):
+        print(f"rust records {time.time() - t_r0:.2f} s", file=sys.stderr)
     if r.returncode != 0:
         print("rust failed", r.returncode)
         sys.exit(2)
@@ -261,18 +278,42 @@ def main():
     if pyf != rsf:
         print(f"shard file sets differ: py-only {sorted(set(pyf) - set(rsf))} rs-only {sorted(set(rsf) - set(pyf))}")
         mism += 1
+    import ksemcheck as S
+    has_orjson = getattr(S, "_orjson", None) is not None
     for fn in sorted(set(pyf) & set(rsf)):
         cases += 1
         pb = open(os.path.join(pyd, fn), "rb").read(); rb = open(os.path.join(rsd, fn), "rb").read()
-        if pb != rb:
-            mism += 1
-            pl, rl = pb.split(b"\n"), rb.split(b"\n")
-            i = next((i for i, (x, y) in enumerate(zip(pl, rl)) if x != y), min(len(pl), len(rl)))
-            if shown < 10:
-                print(f"shard {fn}: line {i} differs (py {len(pl)} lines, rs {len(rl)} lines)")
-                print("  py:", pl[i][:300].decode("utf-8", "replace") if i < len(pl) else None)
-                print("  rs:", rl[i][:300].decode("utf-8", "replace") if i < len(rl) else None)
-                shown += 1
+        if has_orjson:
+            if pb != rb:
+                mism += 1
+                pl, rl = pb.split(b"\n"), rb.split(b"\n")
+                i = next((i for i, (x, y) in enumerate(zip(pl, rl)) if x != y), min(len(pl), len(rl)))
+                if shown < 10:
+                    print(f"shard {fn}: line {i} differs (py {len(pl)} lines, rs {len(rl)} lines)")
+                    print("  py:", pl[i][:300].decode("utf-8", "replace") if i < len(pl) else None)
+                    print("  rs:", rl[i][:300].decode("utf-8", "replace") if i < len(rl) else None)
+                    shown += 1
+        else:
+            pl, rl = pb.splitlines(), rb.splitlines()
+            if len(pl) != len(rl):
+                mism += 1
+                if shown < 10:
+                    print(f"shard {fn}: line count {len(pl)} != {len(rl)}")
+                    shown += 1
+                continue
+            for i, (px, rx) in enumerate(zip(pl, rl)):
+                po = json.loads(px.decode("utf-8"))
+                ro = json.loads(rx.decode("utf-8"))
+                d = first_diff(po, ro, f"{fn}[{i}]")
+                cp = json.dumps(po, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                if d or cp != rx:
+                    mism += 1
+                    if shown < 10:
+                        print(f"shard {fn}: line {i} differs: {d or 'compact bytes differ'}")
+                        print("  py:", cp[:300].decode("utf-8", "replace"))
+                        print("  rs:", rx[:300].decode("utf-8", "replace"))
+                        shown += 1
+                    break
     errs = sum(1 for e in exp if e["err"])
     print(f"python law_records+_stats {t_py:.1f}s, laws={len(exp)} py_errors={errs} knp_texts="
           f"{sum(1 for _ in open(os.path.join(a.work, 'knp.jsonl'), encoding='utf-8'))} shard_files={len(pyf)}")

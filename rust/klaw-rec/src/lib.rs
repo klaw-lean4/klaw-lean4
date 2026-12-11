@@ -13,6 +13,7 @@ pub mod util;
 
 use md5::{Digest, Md5};
 use rec::{law_ctx, law_records, KnpTable, Records};
+pub use rec::collect_knp_subjs;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader};
 use util::*;
@@ -174,5 +175,35 @@ mod tests {
         assert_eq!(text::cond_atom("신고하지 아니한 경우"), ("신고".to_string(), true));
         // U+001C 는 파이썬에서 공백이다
         assert_eq!(text::canon("공개\u{1c}하지"), "공개");
+    }
+
+    #[test]
+    fn collect_knp_subjs_matches_law_records_filter() {
+        let res0 = vec![
+            json!({
+                "ok": true, "unit": "article", "role": "main", "art": 1000, "para": 0, "item": 0, "sent": 0,
+                "refs": [],
+                "text": "제1조 사업자는 신고하여야 한다.",
+                "ir": [
+                    {"mod": "OBL", "subj": "사업자", "obj": null, "verb": "신고하", "conds": [], "args": [], "excs": []},
+                    {"mod": "OBL", "subj": "에 대해서", "obj": null, "verb": "신고하", "conds": [], "args": [], "excs": []},
+                    {"mod": "OBL", "subj": "이 끝나", "obj": null, "verb": "신고하", "conds": [], "args": [], "excs": []},
+                ]
+            }),
+            json!({
+                "ok": true, "unit": "item", "role": "main", "art": 2000, "para": 0, "item": 1000, "sent": 0,
+                "refs": [],
+                "text": "1. \"대상자\"란 ...",
+                "ir": [{"mod": "DEF", "term": "대상자", "body": "..."}]
+            }),
+            json!({
+                "ok": true, "unit": "article", "role": "main", "art": 3000, "para": 0, "item": 0, "sent": 0,
+                "refs": [],
+                "text": "제3조 제2조제1호에 따른 자는 허가를 받아야 한다.",
+                "ir": [{"mod": "OBL", "subj": "제2조제1호에 따른 자", "obj": "허가", "verb": "받", "conds": [], "args": [], "excs": []}]
+            }),
+        ];
+        let subjs = collect_knp_subjs(&res0).unwrap();
+        assert_eq!(subjs, vec!["사업자".to_string(), "제2조제1호에 따른 자".to_string()]);
     }
 }

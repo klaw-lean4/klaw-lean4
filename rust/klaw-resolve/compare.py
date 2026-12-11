@@ -17,12 +17,25 @@ python3 rust/klaw-resolve/compare.py --fuzz N [--seed S]
 python3 rust/klaw-resolve/compare.py --bench-py LAWS.jsonl [--jobs N]
   JSONL 을 읽어 resolve 만 재고 걸린 시간과 최대 RSS(자식 프로세스 포함)를 적는다.
 """
-import argparse, glob, json, os, resource, shutil, subprocess, sys, tempfile, time
+import argparse, glob, json, os, shutil, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(ROOT, "ksem"))
 import klawc  # noqa: E402
+
+
+def default_bin(name="klaw-resolve", crate_dir=HERE):
+    exe = name + (".exe" if os.name == "nt" else "")
+    for cand in (
+        os.path.join(ROOT, "rust", "target", "release", exe),
+        os.path.join(crate_dir, "target", "release", exe),
+        os.path.join(ROOT, "rust", "target", "release", name),
+        os.path.join(crate_dir, "target", "release", name),
+    ):
+        if os.path.exists(cand):
+            return cand
+    return os.path.join(ROOT, "rust", "target", "release", exe)
 
 
 def first_diff(a, b, path="$"):
@@ -101,10 +114,14 @@ def bench_py(path, jobs):
     t = time.time()
     refs, deleg, jun = klawc.resolve(laws, jobs)
     dt = time.time() - t
-    me = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    ch = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-    print(f"python resolve jobs={jobs}: {dt:.2f} s, refs={len(refs)} deleg={len(deleg)} junyong={len(jun)}, "
-          f"max RSS self={me / 1024:.0f} MB, largest child={ch / 1024:.0f} MB")
+    try:
+        import resource
+        me = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        ch = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+        rss = f", max RSS self={me / 1024:.0f} MB, largest child={ch / 1024:.0f} MB"
+    except ImportError:
+        rss = ""
+    print(f"python resolve jobs={jobs}: {dt:.2f} s, refs={len(refs)} deleg={len(deleg)} junyong={len(jun)}{rss}")
 
 
 FUZZ_PIECES = ["제", "조", "항", "호", "목", "의", "1", "2", "12", "٣", " ", "\n", "\x1c", "가", "나", "같은", "이", "동", "법", "영",
@@ -151,8 +168,8 @@ def main():
     ap.add_argument("--work", default="")
     ap.add_argument("--keep", action="store_true", help="작업 디렉터리를 지우지 않는다")
     ap.add_argument("--wrapped", action="store_true", help="klaw-xml parse 출력을 그대로 넣는 길도 견준다")
-    ap.add_argument("--bin", default=os.path.join(HERE, "target", "release", "klaw-resolve"))
-    ap.add_argument("--xml-bin", default=os.path.join(ROOT, "rust", "klaw-xml", "target", "release", "klaw-xml"))
+    ap.add_argument("--bin", default=default_bin("klaw-resolve", HERE))
+    ap.add_argument("--xml-bin", default=default_bin("klaw-xml", os.path.join(ROOT, "rust", "klaw-xml")))
     ap.add_argument("--show", type=int, default=10)
     ap.add_argument("--bench-py")
     ap.add_argument("--fuzz", type=int, default=0, help="무작위 문자열 N개로 손으로 옮긴 정규식만 견준다")
@@ -175,7 +192,7 @@ def main():
         klawc.stage_prepare(b)
         klawc.stage_parse(b)
         lj = os.path.join(work, "laws.jsonl")
-        with open(lj, "w", encoding="utf-8") as fo:
+        with open(lj, "w", encoding="utf-8", newline="\n") as fo:
             for l in b.laws:
                 fo.write(json.dumps(l, ensure_ascii=False) + "\n")
         t = time.time()

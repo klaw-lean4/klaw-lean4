@@ -12,10 +12,16 @@ sys.path.insert(0, os.path.join(ROOT, "ksem"))
 
 
 def default_bin():
-    base = os.path.join(HERE, "target", "release", "klaw-junyong")
-    if os.name == "nt" and os.path.exists(base + ".exe"):
-        return base + ".exe"
-    return base
+    exe = "klaw-junyong" + (".exe" if os.name == "nt" else "")
+    for cand in (
+        os.path.join(ROOT, "rust", "target", "release", exe),
+        os.path.join(HERE, "target", "release", exe),
+        os.path.join(ROOT, "rust", "target", "release", "klaw-junyong"),
+        os.path.join(HERE, "target", "release", "klaw-junyong"),
+    ):
+        if os.path.exists(cand):
+            return cand
+    return os.path.join(ROOT, "rust", "target", "release", exe)
 
 
 def first_diff(a, b, path="$"):

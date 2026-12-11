@@ -11,7 +11,21 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "ksem"))
 import ksem  # noqa: E402
 
-BIN = Path(__file__).resolve().parent / "target/release/ksem-earley"
+def _default_bin():
+    exe = "ksem-earley" + (".exe" if os.name == "nt" else "")
+    here = Path(__file__).resolve().parent
+    for cand in (
+        ROOT / "rust" / "target" / "release" / exe,
+        here / "target" / "release" / exe,
+        ROOT / "rust" / "target" / "release" / "ksem-earley",
+        here / "target" / "release" / "ksem-earley",
+    ):
+        if cand.exists():
+            return cand
+    return ROOT / "rust" / "target" / "release" / exe
+
+
+BIN = _default_bin()
 TEXT_TAGS = re.compile(r"<(조문내용|항내용|호내용|목내용)>(.*?)</\1>", re.S)
 
 

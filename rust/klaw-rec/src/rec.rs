@@ -259,9 +259,74 @@ fn deadlines(law: &Value, fam: &str, res: &[Cow<Value>]) -> R<Vec<Value>> {
     Ok(out)
 }
 
+pub fn build_label_terms(res: &[Cow<'_, Value>]) -> R<(Uf, HashMap<String, String>)> {
+    let x = rx();
+    let mut uf = Uf::default();
+    let mut lab2term: HashMap<String, String> = HashMap::new();
+    for r in res.iter().map(|c| c.as_ref()) {
+        if truthy(r.get("ok")) && truthy(r.get("item")) && truthy(r.get("ir")) && mod_of(&ir_list(r)[0]) == Some("DEF") {
+            if let Some(qt) = x.def_qt.captures(as_s(req(r, "text")?)?) {
+                let art = gi(r, "art")?;
+                let item = gi(r, "item")?;
+                let mut lab = format!("제{}조", art.div_euclid(1000));
+                if art.rem_euclid(1000) != 0 {
+                    lab += &format!("의{}", art.rem_euclid(1000));
+                }
+                lab += &format!("제{}호", item.div_euclid(1000));
+                let term = norm(qt.get(1).unwrap().as_str());
+                uf.union(&lab, &term);
+                lab2term.insert(lab, term);
+            }
+        }
+    }
+    Ok((uf, lab2term))
+}
+
+/// `law_records` 가 KNP 분석을 요청할 모든 `ir["subj"]` 를 중복 제거해 수집한다.
+pub fn collect_knp_subjs(res0: &[Value]) -> R<Vec<String>> {
+    let x = rx();
+    let res = fold_items(resolve_anaphora(res0)?)?;
+    let (mut uf, lab2term) = build_label_terms(&res)?;
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for r in res.iter().map(|c| c.as_ref()) {
+        if !truthy(r.get("ok")) {
+            continue;
+        }
+        let refs_r = gl(r, "refs")?;
+        for (ri, ir) in ir_list(r).iter().enumerate() {
+            let mds = mod_of(ir);
+            if mds == Some("DEF") && ri == 0 {
+                continue;
+            }
+            let unit = as_s(req(r, "unit")?)?;
+            if unit == "item" || unit == "mok" || !truthy(ir.get("subj")) {
+                continue;
+            }
+            let ir_subj = as_s(req(ir, "subj")?)?;
+            let mut subj = unref(&norm_np(ir_subj), &refs_r);
+            if let Some(ml) = x.label_subj.captures(&subj) {
+                let g = ml.get(1).unwrap().as_str().to_string();
+                if let Some(t) = lab2term.get(&g).cloned() {
+                    if uf.same(&g, &t) {
+                        subj = t;
+                    }
+                }
+            }
+            if x.bad_subj.is_match(&subj) {
+                continue;
+            }
+            if seen.insert(ir_subj.to_string()) {
+                out.push(ir_subj.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// 단순 union-find (같은 묶음인지만 묻는다)
 #[derive(Default)]
-struct Uf {
+pub struct Uf {
     p: HashMap<String, String>,
 }
 impl Uf {
@@ -372,24 +437,7 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
             }
         }
     }
-    let mut uf = Uf::default();
-    let mut lab2term: HashMap<String, String> = HashMap::new();
-    for r in res.iter().map(|c| c.as_ref()) {
-        if truthy(r.get("ok")) && truthy(r.get("item")) && truthy(r.get("ir")) && mod_of(&ir_list(r)[0]) == Some("DEF") {
-            if let Some(qt) = x.def_qt.captures(as_s(req(r, "text")?)?) {
-                let art = gi(r, "art")?;
-                let item = gi(r, "item")?;
-                let mut lab = format!("제{}조", art.div_euclid(1000));
-                if art.rem_euclid(1000) != 0 {
-                    lab += &format!("의{}", art.rem_euclid(1000));
-                }
-                lab += &format!("제{}호", item.div_euclid(1000));
-                let term = norm(qt.get(1).unwrap().as_str());
-                uf.union(&lab, &term);
-                lab2term.insert(lab, term);
-            }
-        }
-    }
+    let (mut uf, lab2term) = build_label_terms(&res)?;
     let (mut norms, mut qtys, mut defs, mut typing) = (vec![], vec![], vec![], vec![]);
     let mut dropped = 0i64;
     for (k, r) in res.iter().map(|c| c.as_ref()).enumerate() {

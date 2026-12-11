@@ -11,7 +11,21 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "ksem"))
 import klawc, ktax, kmirror, kequiv  # noqa: E402
 
-BIN = os.path.join(HERE, "target", "release", "klaw-tables")
+def default_bin():
+    exe = "klaw-tables" + (".exe" if os.name == "nt" else "")
+    root = os.path.abspath(os.path.join(HERE, "..", ".."))
+    for cand in (
+        os.path.join(root, "rust", "target", "release", exe),
+        os.path.join(HERE, "target", "release", exe),
+        os.path.join(root, "rust", "target", "release", "klaw-tables"),
+        os.path.join(HERE, "target", "release", "klaw-tables"),
+    ):
+        if os.path.exists(cand):
+            return cand
+    return os.path.join(root, "rust", "target", "release", exe)
+
+
+BIN = default_bin()
 VE = "ValueError"
 
 TOK = ["1", "2", "0", "5", "12", "1,000", "60,000", "1.5", "0.5", "3.", ".5", "１", "٣", "²", "①", ",", ".", " ", "  ", "\x1c", "　",

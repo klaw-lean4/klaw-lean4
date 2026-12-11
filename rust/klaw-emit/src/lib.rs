@@ -11,7 +11,7 @@ use md5::Md5;
 use pyval::{divmod1000, int_mod, json_str, py_cmp, py_eq, V, R};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -22,7 +22,7 @@ const LEAN_LIST_LEAF: usize = 32;
 const WINDOW: usize = 256;
 /// emit 이 읽지 않는 큰 값: 건너뛰어 메모리와 시간을 아낀다.
 /// 법령 dict 에서 emit 이 읽는 키는 id, context, name, kind, effective, sha256, articles[].{code, deleted, paras[].{no, deleted, items[].{no, subs[].no}}}, annexes[].{kind, code} 뿐이다.
-const LAW_SKIP: &[&str] = &["text", "title", "fine_text", "addendum", "addendum_date", "file", "org"];
+const LAW_SKIP: &[&str] = &["text", "title", "fine_text", "addendum", "addendum_date", "add_signals", "file", "org"];
 /// 인용에서 emit 이 읽는 키는 status, src, dst, dst_name, src_art, dst_art, dst_para, dst_item, dst_mok 뿐이다.
 const REF_SKIP: &[&str] = &["quote", "alts", "src_name"];
 
@@ -77,9 +77,8 @@ pub(crate) fn prune_stale_lean(dir: &Path, keep: &HashSet<String>) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let name = e.file_name();
-        use std::os::unix::ffi::OsStrExt;
-        let b = name.as_bytes();
-        if b.ends_with(b".lean") && !name.to_str().map_or(false, |s| keep.contains(s)) {
+        let is_lean = name.to_string_lossy().ends_with(".lean");
+        if is_lean && !name.to_str().map_or(false, |s| keep.contains(s)) {
             let _ = fs::remove_file(e.path());
         }
     }
@@ -658,11 +657,24 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
     })?;
     flush_refs(&mut rwin, &mut needed)?;
     let mut fault_by_src: HashMap<String, Vec<V>> = HashMap::new();
+    let mut invalid_dates: BTreeSet<(i64, i64, i64)> = BTreeSet::new();
     for_lines(faults, |line| {
         let f = pyval::parse_json(&line)?;
         if let Some(d) = f.get("dst") {
             if d.truthy() {
                 needed.insert(d.key()?);
+            }
+        }
+        if matches!(f.get("kind"), Some(V::Str(s)) if s == "invalidDate") {
+            let ds = f.at("date")?.as_list()?;
+            if ds.len() == 3 {
+                let p_i64 = |v: &V| -> R<i64> {
+                    match v {
+                        V::Int(s) => s.parse::<i64>().map_err(|_| format!("invalidDate: invalid int {}", s)),
+                        _ => Err(format!("invalidDate: expected int, got {}", v.type_name())),
+                    }
+                };
+                invalid_dates.insert((p_i64(&ds[0])?, p_i64(&ds[1])?, p_i64(&ds[2])?));
             }
         }
         if matches!(f.at("grade")?, V::Str(s) if s == "A") {
@@ -820,6 +832,22 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
     prune_stale_lean(&refs_dir, &keep_r);
     mods.extend(law_files.iter().map(|(n, _)| format!("KLawC.Laws.{}", n)));
     mods.extend(ref_files.iter().map(|(n, _)| format!("KLawC.Refs.{}", n)));
+    let dpath = lean.join("KLawC").join("Dates.lean");
+    if !invalid_dates.is_empty() {
+        let mut lines = vec![
+            "import KLawC.Core.Calendar\nset_option linter.all false\n".to_string(),
+            "/-! 원문에 나온, 달력에 없는 날짜. 생성됨: 손으로 고치지 말 것. 어느 조문인지는 faults.jsonl 의 invalidDate. -/".to_string(),
+            "namespace KLawC.Dates\nopen KLawC.Calendar\n".to_string(),
+        ];
+        for (y, m, d) in &invalid_dates {
+            lines.push(format!("theorem invalid_{}_{}_{} : Date.valid {} {} {} = false := by decide\n", y, m, d, y, m, d));
+        }
+        lines.push("end KLawC.Dates\n".to_string());
+        count(write_if_changed(&dpath, &lines.join("\n"))?);
+        mods.push("KLawC.Dates".into());
+    } else if dpath.exists() {
+        let _ = fs::remove_file(&dpath);
+    }
     Ok(Stats { mods, written, unchanged, laws: n_laws })
 }
 

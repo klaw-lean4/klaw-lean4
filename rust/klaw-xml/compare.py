@@ -14,6 +14,19 @@ sys.path.insert(0, os.path.join(ROOT, "ksem"))
 import klawc  # noqa: E402
 
 
+def default_bin():
+    exe = "klaw-xml" + (".exe" if os.name == "nt" else "")
+    for cand in (
+        os.path.join(ROOT, "rust", "target", "release", exe),
+        os.path.join(HERE, "target", "release", exe),
+        os.path.join(ROOT, "rust", "target", "release", "klaw-xml"),
+        os.path.join(HERE, "target", "release", "klaw-xml"),
+    ):
+        if os.path.exists(cand):
+            return cand
+    return os.path.join(ROOT, "rust", "target", "release", exe)
+
+
 def first_diff(a, b, path="$"):
     """처음 다른 자리(JSON 경로)와 이유."""
     if isinstance(a, tuple):  # 파이썬 튜플은 JSON 배열이 된다
@@ -68,7 +81,7 @@ def main():
     ap.add_argument("--strict", action="store_true", help="Rust 쪽 XML 을 roxmltree 로 읽는다")
     ap.add_argument("--jobs", type=int, default=2)
     ap.add_argument("--limit", type=int, default=0)
-    ap.add_argument("--bin", default=os.path.join(HERE, "target", "release", "klaw-xml"))
+    ap.add_argument("--bin", default=default_bin())
     ap.add_argument("--show", type=int, default=10, help="불일치를 몇 개까지 보일지")
     a = ap.parse_args()
     files = collect(a.paths, a.limit)
