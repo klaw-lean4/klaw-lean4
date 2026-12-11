@@ -65,7 +65,9 @@ if ! flock -n 9; then
     exit 75
   fi
   echo "klaw-queue: 앞의 일이 끝나길 기다림: $(cat "$INFO" 2>/dev/null)" >&2
-  flock 9
+  # 기다리던 flock 이 신호로 끊기면 잠금 없이 다음 줄로 가지 않는다: 그대로 두면 앞의 일과 함께 돌고,
+  # 잠금 정보 파일도 덮어써 --status 가 틀린 일을 보여 준다 (#183)
+  flock 9 || { echo "klaw-queue: 잠금을 기다리다 끊김, 돌리지 않음" >&2; exit 75; }
 fi
 ( umask 002; printf '%s %s (%s, 시작 %s)\n' "$(id -un)" "$NAME" "pid $$" "$(date '+%F %T')" > "$INFO" ) 2>/dev/null
 trap ': > "$INFO" 2>/dev/null' EXIT
