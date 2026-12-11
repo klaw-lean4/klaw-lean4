@@ -3,12 +3,14 @@
 - 단계 순서가 정해져 있고, 증분 무변경이면 fast_unchanged 에서 멈춘다.
 - 파일 목록을 직접 넘긴 Build 가 디렉터리를 훑은 Build 와 같은 결과를 낸다(부분 빌드가 기댈 성질).
 - 단계 하나만 골라 돌릴 수 있다(앞 단계 산출물을 Build 에 채운 뒤).
+- build_stages.json 은 단계마다 다시 써서, SIGKILL(OOM)로 죽어도 끝난 단계와 죽은 단계가 남는다 (#180).
+- kmem.Pool 은 fork 전에 gc.freeze 하고 닫을 때 unfreeze 한다 (#180).
 """
 import contextlib, glob, io, json, os, shutil, sys, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "ksem"))
 sys.path.insert(0, os.path.join(HERE, "..", "scripts"))
-import klawc, compare_build
+import klawc, compare_build, kmem
 
 SAMPLE = os.path.join(HERE, "samples", "sample")
 names = [n for n, _ in klawc.STAGES]
@@ -72,6 +74,41 @@ try:
         fh.writelines(lines[:-1])
     r, cmp_log = quiet(compare_build.main, out_a, out_b)
     assert r == 1 and "sem" in cmp_log, cmp_log
+    # 단계별 메모리 칸: 끝난 단계마다 snapshot 이 있다
+    st = json.load(open(os.path.join(out_a, "build_stages.json"), encoding="utf-8"))
+    assert st["running"] is None and all(set(r["mem"]) >= {"rss", "maxrss", "cgroup_peak"} for r in st["stages"]), st
+
+    # SIGKILL: finally 를 거치지 않아도 앞 단계 기록과 죽은 단계 이름이 남는다
+    import subprocess
+    out_k = os.path.join(tmp, "K")
+    code = ("import os,signal,sys; sys.path.insert(0, sys.argv[1]); import klawc\n"
+            "b = klawc.Build(klawc.make_parser().parse_args(['all','--raw',sys.argv[2],'--out',sys.argv[3],'--no-lean']))\n"
+            "kill = lambda b: os.kill(os.getpid(), signal.SIGKILL)\n"
+            "klawc.run_build(b, [s for s in klawc.STAGES if s[0] in ('prepare','parse')] + [('boom', kill)])\n")
+    r = subprocess.run([sys.executable, "-I", "-c", code, os.path.join(HERE, "..", "ksem"), src, out_k],
+                       capture_output=True, text=True)
+    assert r.returncode == -9, (r.returncode, r.stderr)
+    st = json.load(open(os.path.join(out_k, "build_stages.json"), encoding="utf-8"))
+    assert [x["name"] for x in st["stages"]] == ["prepare", "parse"] and st["running"] == "boom", st
+
+    # 예외로 끝나도 그 단계 이름이 남는다
+    def fail(b):
+        raise ValueError("x")
+    b4 = klawc.Build(klawc.make_parser().parse_args(["all", "--raw", src, "--out", os.path.join(tmp, "E"), "--no-lean"]))
+    try:
+        quiet(klawc.run_build, b4, [klawc.STAGES[0], ("fail", fail)])
+        raise AssertionError("예외가 새지 않았다")
+    except ValueError:
+        pass
+    st = json.load(open(os.path.join(tmp, "E", "build_stages.json"), encoding="utf-8"))
+    assert st["running"] == "fail" and [x["name"] for x in st["stages"]] == ["prepare"], st
 finally:
     shutil.rmtree(tmp)
+
+# kmem.Pool: 결과는 multiprocessing.Pool 과 같고, 닫힌 뒤 freeze 가 풀린다
+import gc
+with kmem.Pool(2) as p:
+    assert gc.get_freeze_count() > 0
+    assert p.map(abs, [-3, -1, 2]) == [3, 1, 2]
+assert gc.get_freeze_count() == 0
 print("ok")

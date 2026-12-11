@@ -6,7 +6,6 @@
 """
 import argparse, glob, json, os, re, sys
 from collections import Counter
-from multiprocessing import Pool
 try:
     import orjson as _orjson
     _loads = _orjson.loads
@@ -14,6 +13,7 @@ except ImportError:
     _loads = json.loads
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from kmem import Pool  # fork 전 gc.freeze (#180)
 import ksemcheck
 import fidelity
 import knp

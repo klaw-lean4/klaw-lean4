@@ -20,7 +20,6 @@ import json, os, pickle, re, sys, hashlib, glob
 from collections import Counter, defaultdict
 from fractions import Fraction
 from math import lcm
-from multiprocessing import Pool
 
 try:
     import orjson as _orjson
@@ -39,6 +38,7 @@ except ImportError:
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+from kmem import Pool  # fork 전 gc.freeze (#180)
 import ksem
 import knp as _knp
 import analysis
