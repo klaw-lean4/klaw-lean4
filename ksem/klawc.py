@@ -839,7 +839,7 @@ def own_eff_clause(root, info, effective):
     prom = _d8(first(info, ("공포일자", "발령일자")))
     pno = _NON_DIGIT_RX.sub("", first(info, ("공포번호", "발령번호"))).lstrip("0")
     eff = _d8(effective)
-    if not prom or not eff:
+    if not prom or not eff or eff[0] == 9999:  # 자치법규 시행일자 9999.12.31. 은 모름 표시
         return None
     body = None
     for u in root.iter():
@@ -952,8 +952,12 @@ def period_faults(laws, date=""):
                      "msg": f"부칙 '{c['text']}'에 따른 시행일은 {'.'.join(map(str, exp))}." +
                             ("(민법 제157조·제160조로 계산)" if how == "elapsed" else "") +
                             f"인데 법령정보 시행일자는 {'.'.join(map(str, eff))}.이다"}
+                f["meta_is_prom"] = eff == prom  # 시행일자가 공포일과 같다: 자치법규 메타데이터에 흔한 기본값
                 if how == "elapsed":
-                    f.update(n=c["n"], unit=c["unit"])
+                    # 초일을 산입하면(제157조 본문과 다른 셈) 시행일자와 맞는가
+                    f.update(n=c["n"], unit=c["unit"], first_day_counted=p_succ(p_expiry(prom, c["n"], c["unit"])) == eff)
+                    if f["first_day_counted"]:
+                        f["msg"] += ". 초일을 산입해 세면 시행일자와 같다"
                 out.append(f)
         v = c.get("valid")
         if v and basis:
@@ -1604,7 +1608,8 @@ def emit(laws, refs, faults, out):
     elif os.path.exists(dpath):
         os.remove(dpath)
     # 시행일·유효기간(#221): 어긋난다는 주장을 Period.lean 의 정의로 커널이 계산해 닫는다
-    pfs = [f for f in faults if f["kind"] in ("effectiveDate", "validityExpired")]
+    # 날짜를 그대로 적은 조항("2025년 1월 1일부터", "공포한 날부터")의 어긋남은 계산이 없어 정리를 만들지 않는다
+    pfs = [f for f in faults if f["kind"] == "validityExpired" or (f["kind"] == "effectiveDate" and f["form"] == "elapsed")]
     ppath = os.path.join(lean, "KLawC", "Periods.lean")
     if pfs:
         day = lambda t: f"⟨{t[0]}, {t[1]}, {t[2]}⟩"
@@ -1616,8 +1621,9 @@ def emit(laws, refs, faults, out):
         for f in pfs:
             lines.append("/-- " + f["law_name"].replace("-/", "") + ": " + f["msg"].replace("-/", "") + " -/")
             if f["kind"] == "effectiveDate":
-                lhs = f"elapsedDay {day(f['prom'])} {f['n']} .{f['unit']}" if f["form"] == "elapsed" else f"({day(f['expect'])} : Day)"
-                prop = f"{lhs} ≠ {day(f['eff'])}"
+                prop = f"elapsedDay {day(f['prom'])} {f['n']} .{f['unit']} ≠ {day(f['eff'])}"
+                if f.get("first_day_counted"):
+                    prop += f" ∧ succ (expiry {day(f['prom'])} {f['n']} .{f['unit']}) = {day(f['eff'])}"
             else:
                 prop = (f"∀ z : Bool, before (lastDay {day(f['start'])} {f['n']} .{f['unit']} z) {day(f['basis'])} = true")
             lines.append(f"theorem p_{f['law']}_{fault_key(f, seen)} : {prop} := by decide +kernel\n")

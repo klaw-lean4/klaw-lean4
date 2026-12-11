@@ -853,6 +853,8 @@ _pl = [dict(L("94", "시행일시험법", []), eff_clause=_c, context=False),
        dict(L("96", "유효기간시험규칙", []), eff_clause=_vc, context=False)]
 _pf = {f["law"]: f for f in klawc.period_faults(_pl, "20261209")}
 assert set(_pf) == {"95", "96"} and _pf["95"]["kind"] == "effectiveDate" and _pf["95"]["expect"] == [2025, 7, 2], _pf
+assert _pf["95"]["meta_is_prom"] is False and _pf["95"]["first_day_counted"] is True and "초일을 산입" in _pf["95"]["msg"]   # 2025.1.1.+6개월, 초일 산입 → 7.1.
+assert _clause("기본정보", _law, _u("20250101", "100", "부칙 이 법은 공포한 날부터 시행한다."), "99991231") is None   # 모름 표시
 assert _pf["96"]["kind"] == "validityExpired" and _pf["96"]["ends"] == [[2022, 3, 1], [2022, 2, 28]] and all(f["grade"] == "M" for f in _pf.values())
 assert {f["law"] for f in klawc.period_faults(_pl, "20220228")} == {"95"}   # 산입 읽기의 말일 당일: 두 읽기 모두 끝나지 않음
 print("ok20")
