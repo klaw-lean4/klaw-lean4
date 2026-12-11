@@ -702,12 +702,12 @@
     "en": "docs/guide/en/13-grades-and-outputs.md"
    },
    "updated": {
-    "ko": "2026-12-11",
-    "en": "2026-12-11"
+    "ko": "2026-12-12",
+    "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "7aac3d8c4378",
-    "en": "7aac3d8c4378"
+    "ko": "7e654a0ae39f",
+    "en": "7e654a0ae39f"
    },
    "sources": [
     "docs/REVIEW.md",

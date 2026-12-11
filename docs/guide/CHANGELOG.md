@@ -3,6 +3,11 @@
 새 기록은 맨 위에 씁니다. 형식: `- [장 id] 무엇을 왜 고쳤는지 (#이슈)`.
 Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
+## 2026-12-12
+
+- [등급과 출력(한·영) / grades and outputs] `build_stages.json`에 단계별 메모리 칸과 `running`을 더하고, 단계마다 다시 써서 메모리 부족으로 죽어도 기록이 남는다는 점을 적었습니다. (#180)
+- [grades and outputs] Documented the per-stage memory fields and `running` in `build_stages.json`, which is now rewritten after every stage so a record survives an out-of-memory kill. (#180)
+
 ## 2026-12-11
 
 - [등급과 출력·FAQ(한·영) / grades and outputs, FAQ] A 등급 설명을 RIGOR 9절 신뢰 기반과 맞췄습니다. 커널은 추출된 조문표 위의 사실을 확인하고, 추출 자체는 커널 밖입니다. (#137)
