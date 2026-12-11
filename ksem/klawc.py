@@ -629,7 +629,8 @@ def _resolve_one_law(l):
                 ref["alts"] = alt_laws(text, m_start, named, own)
             elif paren_amb:
                 ref["alts"], ref["amb"] = [own], "paren_list"
-            spans.append((m_start, m_end, target, ref["dst_art"], ref["dst_para"]))
+            spans.append((m_start, m_end, target, ref["dst_art"], ref["dst_para"],
+                          "i" if m.group("i") else ("p" if m.group("p") else "a")))
             tail_jun = text[m_end: m_end + 300]
             is_jun = bool(ref["dst"] and "준용" in tail_jun and not in_paren(text, m_start)
                           and JUNYONG_OBJ.match(tail_jun))
@@ -684,8 +685,13 @@ def _resolve_one_law(l):
                 if an[1] <= m_start and (prev is None or an[1] > prev[1]):
                     prev = an
             # '제81조제1항 본문ㆍ제3항': 앞 인용 뒤의 조각 표지(본문·단서·전단·후단·각 호 외의 부분)와 괄호는 나열을 끊지 않는다.
-            # 조 인용 고리는 REL_TOK 로 지운 뒤 LIST_GAP 을 보지만, 여기서는 사이의 다른 항 인용까지 지우지 않도록 표지만 지운다 (#207)
-            chained = prev is not None and LIST_GAP.match(_FRAG_TOK_RX.sub("", masked[prev[1]: m_start]))
+            # 조 인용 고리는 REL_TOK 로 지운 뒤 LIST_GAP 을 보지만, 여기서는 사이의 다른 항 인용까지 지우지 않도록 표지만 지운다 (#207).
+            # 표지를 건너 이을 때는 앞 인용의 마지막 단위와 같은 단위일 때만 잇는다: '제5조제1항 본문ㆍ제3항'(항 뒤 항)은 잇고,
+            # '제2조제2호 단서 및 제2항'(호 뒤 항)은 예전처럼 지금 조의 항으로 둔다(제2조에 항이 없는 정의 조 등)
+            gap = masked[prev[1]: m_start] if prev is not None else ""
+            chained = prev is not None and (bool(LIST_GAP.match(gap)) or (
+                bool(LIST_GAP.match(_FRAG_TOK_RX.sub("", gap)))
+                and len(prev) > 5 and prev[5] == ("p" if m.group("p") else "i")))
             tgt, art = own, code
             own_para0 = False
             same = (m.group("same") or "").replace(" ", "")
@@ -712,7 +718,7 @@ def _resolve_one_law(l):
                     para = pno if own_items.get((code, pno)) else 0
                     own_para0 = pno == 0 and bool(own_items.get((code, 0)))
                 if not para and not own_para0:
-                    anchors.append((m_start, m_end, tgt, art, 0))
+                    anchors.append((m_start, m_end, tgt, art, 0, "i"))
                     continue
             if tgt is None:
                 anchors.append((m_start, m_end, None, 0, para)); continue
@@ -720,7 +726,7 @@ def _resolve_one_law(l):
             r = mkref(code, pno, ino, text, m_start, m_end, tgt, art, para, item, GANADA.index(mk) + 1 if mk else 0)
             if r:
                 r["relative"] = True
-            anchors.append((m_start, m_end, tgt, art, para))
+            anchors.append((m_start, m_end, tgt, art, para, "p" if m.group("p") and not m.group("i") else "i"))
         for m in DELEG.finditer(text0):
             deleg.append({"law": lid, "law_name": lname, "art": code, "para": pno, "to": m.group(1),
                           "quote": text[max(0, m.start() - 40): m.end() + 10]})
