@@ -3,9 +3,9 @@ id: quickstart-and-ops
 order: 17
 lang: ko
 title: 직접 실행해 보기
-summary: Python과 Lean 4 환경, 전체·부분 빌드, 단계별 시간·실패 집계를 제공하는 검사(check.sh), 견본 실행, 세분도·충실도·왕복 측정, 두 구현 교차 검증, 검토 카드와 해설서 PDF 갱신을 안내합니다.
-updated: 2026-12-10
-basis_commit: 949dafa07aee
+summary: Python과 Lean 4 환경, 모든 원문 유형의 XML 감사가 포함된 전체 빌드·부분 빌드, 검사(check.sh), 견본 실행, 세분도·충실도·왕복 측정, 두 구현 교차 검증, 검토 카드와 해설서 PDF 갱신을 안내합니다.
+updated: 2026-12-11
+basis_commit: 08aab403ff3c
 sources:
   - README.md
   - scripts/check.sh
@@ -13,6 +13,7 @@ sources:
   - tests/test_check_runner.sh
   - ksem/klawc.py
   - ksem/kbuild.py
+  - ksem/source_audit.py
   - compiler/build.py
   - ksem/merge_report.py
   - scripts/render_review.py
@@ -116,14 +117,14 @@ python3 ksem/klawc.py all --raw /path/to/body --out /tmp/part0 --part 0/8
 python3 ksem/klawc.py all --raw /path/to/body --out /tmp/out --incremental
 ```
 
-스냅샷에 있는 법률·행정규칙·자치법규를 정해진 순서로 빌드하거나 일부 법령만 확인하려면 `ksem/kbuild.py`를 씁니다.
+스냅샷의 모든 원문 유형 XML을 감사하고, 지원되는 법률·행정규칙·자치법규를 빌드하거나 일부 법령만 확인하려면 `ksem/kbuild.py`를 씁니다.
 
 ```bash
 python3 ksem/kbuild.py full --snap /path/to/snapshot --out /tmp/full
 python3 ksem/kbuild.py slice --base /tmp/full/law --target "개인정보 보호법 시행령" --out /tmp/part --dry-run
 ```
 
-`full`은 법률·행정규칙을 함께 빌드한 뒤 자치법규를 상위 법률 문맥과 빌드합니다. `slice`는 대상을 포함해 인용하는 같은 위계·상위 위계 문서와 이름상 부모 법령을 따라가며, `--down`은 대상을 직접 인용하는 문서도 추가합니다. 계획은 `--dry-run`으로 확인할 수 있습니다.
+`full`은 발견된 모든 원문 유형의 `body/`·`list/` XML을 병렬 점검해 유형별 카탈로그 수, XML 유효성, 루트 태그, 본문 가용성을 `source_audit.json`에 기록합니다. 잘못된 XML은 빌드를 실패시킵니다. 규범 분석은 법령·행정규칙·자치법규에 적용하고 헌재결정례는 기본 대조합니다(`--no-detc`로 생략 가능). 판례·행정심판례·법령해석례·조약은 XML 구조와 가용성만 집계하며, `licbyl`은 목록 자료만 점검합니다. `slice`는 대상을 포함해 인용하는 같은 위계·상위 위계 문서와 이름상 부모 법령을 따라가며, `--down`은 대상을 직접 인용하는 문서도 추가합니다. 계획은 `--dry-run`으로 확인할 수 있습니다.
 
 ## 7. 이 해설서를 갱신하고 PDF로 만들기
 

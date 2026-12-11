@@ -312,20 +312,20 @@
     "en": "A Tour of the Pipeline"
    },
    "summary": {
-    "ko": "원문 XML이 Lean 정리가 되기까지의 파이프라인과 전체 스냅샷 빌드·부분 슬라이스 실행을 설명합니다.",
-    "en": "The pipeline from raw law.go.kr XML through Lean verification, plus full snapshot builds and targeted slices."
+    "ko": "원문 XML이 Lean 정리가 되기까지의 파이프라인, 모든 원문 유형의 XML 감사, 전체 스냅샷 빌드·부분 슬라이스 실행을 설명합니다.",
+    "en": "The pipeline from raw law.go.kr XML through Lean verification, including all-source XML audits, full snapshot builds, and targeted slices."
    },
    "files": {
     "ko": "docs/guide/ko/06-pipeline.md",
     "en": "docs/guide/en/06-pipeline.md"
    },
    "updated": {
-    "ko": "2026-12-10",
-    "en": "2026-12-10"
+    "ko": "2026-12-11",
+    "en": "2026-12-11"
    },
    "basis_commit": {
-    "ko": "2d5c41d4b3e9",
-    "en": "2d5c41d4b3e9"
+    "ko": "08aab403ff3c",
+    "en": "08aab403ff3c"
    },
    "sources": [
     "compiler/README.md",
@@ -334,7 +334,8 @@
     "ksem/ksem.py",
     "ksem/ksemcheck.py",
     "ksem/run_all.sh",
-    "ksem/semfill.py"
+    "ksem/semfill.py",
+    "ksem/source_audit.py"
    ],
    "keywords": {
     "ko": [
@@ -693,20 +694,20 @@
     "en": "Grades and Output Files"
    },
    "summary": {
-    "ko": "발견 등급 A·B·C·M, 파이프라인·전체/부분 빌드의 출력 파일, 과태료 행별 근거 정보, 검토 카드와 원문 대조 검토 흐름을 설명합니다.",
-    "en": "Exact definitions of Grades A, B, C, and M, pipeline and build outputs, annex fine-row provenance, review cards, and source-text review."
+    "ko": "발견 등급 A·B·C·M, 파이프라인·전체/부분 빌드와 원문 유형별 XML 감사의 출력 파일, 과태료 행별 근거 정보, 검토 카드와 원문 대조 검토 흐름을 설명합니다.",
+    "en": "Exact definitions of Grades A, B, C, and M, pipeline/build and per-source XML audit outputs, annex fine-row provenance, review cards, and source-text review."
    },
    "files": {
     "ko": "docs/guide/ko/13-grades-and-outputs.md",
     "en": "docs/guide/en/13-grades-and-outputs.md"
    },
    "updated": {
-    "ko": "2026-12-10",
-    "en": "2026-12-10"
+    "ko": "2026-12-11",
+    "en": "2026-12-11"
    },
    "basis_commit": {
-    "ko": "2d5c41d4b3e9",
-    "en": "2d5c41d4b3e9"
+    "ko": "08aab403ff3c",
+    "en": "08aab403ff3c"
    },
    "sources": [
     "docs/REVIEW.md",
@@ -714,6 +715,7 @@
     "ksem/klawc.py",
     "ksem/ksemcheck.py",
     "ksem/merge_report.py",
+    "ksem/source_audit.py",
     "scripts/render_review.py"
    ],
    "keywords": {
@@ -893,20 +895,20 @@
     "en": "Running It Yourself"
    },
    "summary": {
-    "ko": "Python과 Lean 4 환경, 전체·부분 빌드, 단계별 시간·실패 집계를 제공하는 검사(check.sh), 견본 실행, 세분도·충실도·왕복 측정, 두 구현 교차 검증, 검토 카드와 해설서 PDF 갱신을 안내합니다.",
-    "en": "Prerequisites (Python 3.12+, Lean 4 v4.35.0), full and targeted builds, check.sh phase timings and aggregated failures, sample builds, granularity/fidelity/roundtrip measurements, dual-linker cross-checks, review cards, and guide maintenance."
+    "ko": "Python과 Lean 4 환경, 모든 원문 유형의 XML 감사가 포함된 전체 빌드·부분 빌드, 검사(check.sh), 견본 실행, 세분도·충실도·왕복 측정, 두 구현 교차 검증, 검토 카드와 해설서 PDF 갱신을 안내합니다.",
+    "en": "Prerequisites (Python 3.12+, Lean 4 v4.35.0), full builds with all-source XML audits, targeted builds, check.sh, sample builds, granularity/fidelity/roundtrip measurements, dual-linker cross-checks, review cards, and guide maintenance."
    },
    "files": {
     "ko": "docs/guide/ko/17-quickstart-and-ops.md",
     "en": "docs/guide/en/17-quickstart-and-ops.md"
    },
    "updated": {
-    "ko": "2026-12-10",
-    "en": "2026-12-10"
+    "ko": "2026-12-11",
+    "en": "2026-12-11"
    },
    "basis_commit": {
-    "ko": "949dafa07aee",
-    "en": "949dafa07aee"
+    "ko": "08aab403ff3c",
+    "en": "08aab403ff3c"
    },
    "sources": [
     "README.md",
@@ -914,6 +916,7 @@
     "ksem/kbuild.py",
     "ksem/klawc.py",
     "ksem/merge_report.py",
+    "ksem/source_audit.py",
     "scripts/check.sh",
     "scripts/check_runner.sh",
     "scripts/guide_build.py",
@@ -1005,12 +1008,12 @@
     "en": "docs/guide/en/90-glossary.md"
    },
    "updated": {
-    "ko": "2026-12-10",
-    "en": "2026-12-10"
+    "ko": "2026-12-11",
+    "en": "2026-12-11"
    },
    "basis_commit": {
-    "ko": "949dafa07aee",
-    "en": "949dafa07aee"
+    "ko": "08aab403ff3c",
+    "en": "08aab403ff3c"
    },
    "sources": [
     "AGENTS.md",
@@ -1206,6 +1209,11 @@
   ],
   "ksem/semfill.py": [
    "pipeline"
+  ],
+  "ksem/source_audit.py": [
+   "grades-and-outputs",
+   "pipeline",
+   "quickstart-and-ops"
   ],
   "lean/KLawC.lean": [
    "lean-kernel"

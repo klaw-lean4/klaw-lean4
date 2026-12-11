@@ -3,12 +3,13 @@ id: pipeline
 order: 6
 lang: en
 title: A Tour of the Pipeline
-summary: The pipeline from raw law.go.kr XML through Lean verification, plus full snapshot builds and targeted slices.
-updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+summary: The pipeline from raw law.go.kr XML through Lean verification, including all-source XML audits, full snapshot builds, and targeted slices.
+updated: 2026-12-11
+basis_commit: 08aab403ff3c
 sources:
   - ksem/klawc.py
   - ksem/kbuild.py
+  - ksem/source_audit.py
   - ksem/ksem.py
   - ksem/ksemcheck.py
   - ksem/run_all.sh
@@ -58,6 +59,8 @@ This chapter walks through every stage printed in the console log.
 
 ## Full Snapshot Builds and Slices
 
-`ksem/kbuild.py full --snap <snapshot> --out <out>` builds statutes and administrative rules together, then ordinances with the law build as context when present. It uses incremental runs and can optionally build the generated Lean projects with `--lake`.
+`ksem/kbuild.py full --snap <snapshot> --out <out>` first checks every discovered source category's `body/` and `list/` XML in parallel. It writes catalog counts, XML validity, root tags, and body availability by category to `source_audit.json`; invalid XML makes the build fail. This is an XML structure/availability inventory, not legal analysis of every source type.
+
+Normative analysis applies to statutes, administrative rules, and ordinances; Constitutional Court decisions are cross-checked against statutes by default (`--no-detc` disables that step). Case law, administrative appeals, statutory interpretations, and treaties receive the XML audit only. `licbyl` has list data but no body XML. The build uses incremental runs and can optionally build generated Lean projects with `--lake`.
 
 `ksem/kbuild.py slice --base <out>/law --target "<statute name or ID>" --out <slice-out>` selects the target and its upward closure through cited same-or-higher-tier documents, named parent statutes, and the Constitution. Documents cited by the slice but outside it are context only. `--down` also adds documents that directly cite the target; `--dry-run` prints the plan without building.

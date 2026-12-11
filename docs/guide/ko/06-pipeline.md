@@ -3,12 +3,13 @@ id: pipeline
 order: 6
 lang: ko
 title: 파이프라인 한 바퀴
-summary: 원문 XML이 Lean 정리가 되기까지의 파이프라인과 전체 스냅샷 빌드·부분 슬라이스 실행을 설명합니다.
-updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+summary: 원문 XML이 Lean 정리가 되기까지의 파이프라인, 모든 원문 유형의 XML 감사, 전체 스냅샷 빌드·부분 슬라이스 실행을 설명합니다.
+updated: 2026-12-11
+basis_commit: 08aab403ff3c
 sources:
   - ksem/klawc.py
   - ksem/kbuild.py
+  - ksem/source_audit.py
   - ksem/ksem.py
   - ksem/ksemcheck.py
   - ksem/run_all.sh
@@ -54,7 +55,7 @@ klaw는 프로그래밍 언어의 컴파일러와 같은 모양을 하고 있습
 | 파일 | 맡은 일 |
 |---|---|
 | `ksem/klawc.py` | 1~4단계: XML 파싱, 인용 연결(링커), 구조 검사, 구조 Lean 생성. 전체 실행을 지휘 |
-| `ksem/kbuild.py` | 스냅샷의 법령·행정규칙·자치법규 전체 빌드와 대상 법령의 위로 닫힌 부분 빌드 |
+| `ksem/kbuild.py` | 모든 스냅샷 원문 유형의 XML 감사, 지원되는 법령·행정규칙·자치법규 전체 빌드, 대상 법령의 위로 닫힌 부분 빌드 |
 | `ksem/ksem.py` | 5단계의 문장 분석: 렉서, 격자 태거, 문법, Earley 파서, 의미 평가 |
 | `ksem/ksemcheck.py` | 5~7단계 지휘: 모든 문장을 IR로, 커버리지 측정, 의미 검사, 검사용 Lean 생성 |
 | `ksem/knp.py` | 명사구 층: 주체·대상 명사구를 형태소 단위로 다시 분석 |
@@ -251,7 +252,9 @@ Lean이 모든 생성 정리를 커널에서 확인하고, 샤드마다 공리 �
 
 ## 11. 전체 스냅샷과 부분 빌드
 
-`ksem/kbuild.py`는 law·행정규칙을 함께 빌드하고, 스냅샷에 자치법규가 있으면 법률 빌드를 문맥으로 삼아 별도로 빌드합니다.
+`ksem/kbuild.py full`은 먼저 스냅샷 안에서 발견한 모든 원문 유형의 `body/`·`list/` XML을 병렬로 점검하고, 유형별 카탈로그 수·XML 유효성·루트 태그·본문 가용성을 `source_audit.json`에 기록합니다. 잘못된 XML이 있으면 빌드를 실패시킵니다. 이 감사는 XML 입력의 구조·가용성 집계이지, 모든 유형에 대한 법적 분석은 아닙니다.
+
+규범 분석은 법령·행정규칙·자치법규에 적용하고, 헌재결정례는 기본으로 법령과 대조합니다(`--no-detc`로 생략 가능). 판례·행정심판례·법령해석례·조약은 XML 감사만 하며, `licbyl`은 본문 없이 목록 자료만 점검합니다.
 
 ```bash
 python3 ksem/kbuild.py full --snap <스냅샷> --out <출력>

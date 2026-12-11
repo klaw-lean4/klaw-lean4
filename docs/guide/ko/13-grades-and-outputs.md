@@ -3,13 +3,14 @@ id: grades-and-outputs
 order: 13
 lang: ko
 title: 등급과 출력 파일 읽는 법
-summary: 발견 등급 A·B·C·M, 파이프라인·전체/부분 빌드의 출력 파일, 과태료 행별 근거 정보, 검토 카드와 원문 대조 검토 흐름을 설명합니다.
-updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+summary: 발견 등급 A·B·C·M, 파이프라인·전체/부분 빌드와 원문 유형별 XML 감사의 출력 파일, 과태료 행별 근거 정보, 검토 카드와 원문 대조 검토 흐름을 설명합니다.
+updated: 2026-12-11
+basis_commit: 08aab403ff3c
 sources:
   - docs/REVIEW.md
   - ksem/klawc.py
   - ksem/kbuild.py
+  - ksem/source_audit.py
   - ksem/ksemcheck.py
   - scripts/render_review.py
   - ksem/merge_report.py
@@ -63,6 +64,7 @@ keywords:
 | `incremental.json` | `--incremental` 실행 시 바뀐 법령과 다시 볼 법령 목록 |
 | `build_stages.json` | `klawc.py` 단계별 실행 시간과 중단·완료 상태 |
 | `build_status.json` | `kbuild.py` 전체·부분 빌드의 계획, 명령, 종료 코드, 실행 결과 |
+| `source_audit.json` | 전체 빌드에서 발견한 원문 유형별 카탈로그·본문·목록 수, XML 유효성·루트 태그·텍스트 규모·본문 누락 및 규범 분석 범위 |
 | `check_symbols.json` | `Checks/`의 원자 번호·행위 번호 ↔ 원문 문구 대응표 |
 | `ast/*.json`, `sem/*.jsonl`, `shards/*.jsonl` | 중간 산물: 조문 나무, 문장층 IR 캐시, 검사용 샤드 |
 
