@@ -684,3 +684,41 @@ pub fn lean_req(g: &Grammar) -> (String, String) {
     let rr: Vec<Vec<usize>> = g.rules.iter().map(|r| bits(r.req)).collect();
     (format!("{:?}", sr), format!("{:?}", rr))
 }
+
+/// 공유 포리스트가 나타내는 파스 트리(유도) 수. 넘치면 `u128::MAX` 에서 멈춘다.
+/// 의미값은 서로 다른 트리가 같은 값을 낼 수 있으므로 이 수는 서로 다른 읽기 수의 상한이다.
+pub fn count_trees(d: &Dag) -> u128 {
+    fn sym(d: &Dag, s: usize, ms: &mut Vec<Option<u128>>, mi: &mut Vec<Option<u128>>) -> u128 {
+        if let Some(v) = ms[s] {
+            return v;
+        }
+        ms[s] = Some(0); // 순환 방지
+        let mut t: u128 = 0;
+        for &(_, iid) in &d.sym_nodes[s] {
+            let c = match iid { None => 1, Some(i) => item(d, i, ms, mi) };
+            t = t.saturating_add(c);
+        }
+        ms[s] = Some(t);
+        t
+    }
+    fn item(d: &Dag, i: usize, ms: &mut Vec<Option<u128>>, mi: &mut Vec<Option<u128>>) -> u128 {
+        if let Some(v) = mi[i] {
+            return v;
+        }
+        mi[i] = Some(0);
+        let mut t: u128 = 0;
+        for &(p, ch) in &d.item_nodes[i] {
+            let a = match p { None => 1, Some(p) => item(d, p, ms, mi) };
+            let b = match ch { Child::Term { .. } => 1, Child::Sym(s) => sym(d, s, ms, mi) };
+            t = t.saturating_add(a.saturating_mul(b));
+        }
+        mi[i] = Some(t);
+        t
+    }
+    if d.sym_nodes.is_empty() {
+        return 0;
+    }
+    let mut ms = vec![None; d.sym_nodes.len()];
+    let mut mi = vec![None; d.item_nodes.len()];
+    sym(d, 0, &mut ms, &mut mi)
+}

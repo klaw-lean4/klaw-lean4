@@ -124,6 +124,9 @@ pub fn run_with(input: &str, limits: Limits, cert: bool) -> Result<String, Strin
                     continue;
                 }
                 let d = extract_dag(&c, start);
+                if cert {
+                    writeln!(out, "T {}", crate::count_trees(&d)).unwrap();
+                }
                 writeln!(out, "OK {} {} {}", c.n, d.sym_nodes.len(), d.item_nodes.len()).unwrap();
                 for s in &d.sym_nodes {
                     out.push('s');

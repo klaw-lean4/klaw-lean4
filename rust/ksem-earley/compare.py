@@ -108,6 +108,12 @@ def main():
     if a.cert:
         res = subprocess.run([str(BIN), "--cert"], input="\n".join(inp) + "\n", capture_output=True, text=True, check=True)
         cs = [l.split() for l in res.stdout.splitlines() if l.startswith("C ")]
+        ts = sorted(int(l.split()[1]) for l in res.stdout.splitlines() if l.startswith("T "))
+        if ts:
+            q = lambda f: ts[min(len(ts) - 1, int(len(ts) * f))]
+            over = lambda k: sum(1 for t in ts if t > k)
+            print(f"파스 트리 수(파싱된 {len(ts)}문장): 중앙값 {q(0.5)}, 90% {q(0.9)}, 99% {q(0.99)}, 최대 {ts[-1]}; "
+                  f"12개 넘음 {over(12)}, 16개 넘음 {over(16)}, 1000개 넘음 {over(1000)}")
         items = sum(int(c[1]) for c in cs)
         miss = sum(int(c[2]) for c in cs)
         badc = sum(1 for c in cs if c[3] != "ok")
