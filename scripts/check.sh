@@ -110,6 +110,8 @@ queue_check "규범 충실도 시험" python3 -I ksem/fidelity.py
 queue_check "합성 견본 벤치마크" python3 -I tests/test_benchmark.py
 queue_check "성능 동치 시험" python3 -I tests/test_perf_equiv.py
 queue_check "세율 구간 시험" python3 -I ksem/ktax.py
+queue_check "세율표 함수 동치 자체 시험" python3 -I ksem/kequiv.py
+queue_check "세율표 함수 동치 회귀 시험" python3 -I tests/test_kequiv.py
 queue_check "과태료 상한 시험" python3 ksem/kcap.py
 queue_check "국세·지방세 위치 대응 시험" python3 ksem/kmirror.py
 queue_check "실법령 변이 시험 도구" python3 -I tests/test_mutation_survey.py
@@ -200,6 +202,28 @@ grep -q "theorem kept_ok" "$tx/lean/KLawC/Mirrors.lean" && [ "$(grep -c "theorem
   || record_failure "국세 대응 정리 생성"
 grep -q "theorem L000009_t0_ok" "$tx/lean/KLawC/Brackets/L000009.lean" && grep -q "theorem L000009_t1_jump_0" "$tx/lean/KLawC/Brackets/L000009.lean" \
   || record_failure "구간표 정리 생성"
+phase_end
+
+phase_start "6bb. 국세·지방세 세율표 함수 동치 견본"
+eq="$tmp_root/equiv"
+mkdir -p "$eq"
+python3 ksem/klawc.py all --raw tests/samples/equiv --out "$eq" --no-sem > "$eq/log.txt" 2>&1 \
+  || { cat "$eq/log.txt"; record_failure "세율표 함수 동치 견본 생성"; }
+bash scripts/lake_gate.sh "$eq/lean" "$eq/lake.txt" KLawC/Shards || record_failure "세율표 함수 동치 생성 프로젝트"
+python3 -I -c "
+import json, sys
+es = [json.loads(l) for l in open(sys.argv[1], encoding='utf-8')]
+assert [(e['pair'], e['status']) for e in es] == [(0, 'ok'), (1, 'counterexample')] + [(i, 'hold') for i in range(2, 9)], es
+assert es[0]['relation'] == 'R1' and es[0]['rows'] == 2, es[0]
+assert es[1]['relation'] == 'R1' and es[1]['counterexample']['x'] == 10000001, es[1]
+bs = [json.loads(l) for l in open(sys.argv[2], encoding='utf-8')]
+faults = [(f['kind'], f.get('at')) for t in bs for f in t['faults']]
+assert faults == [('bracketJump', 10000000)], faults
+" "$eq/equiv.jsonl" "$eq/brackets.jsonl" || record_failure "동치 견본의 정확한 결과 집합"
+grep -q "theorem pair_0_all" "$eq/lean/KLawC/Equivs/P00.lean" \
+  && grep -q "theorem pair_1_counterexample" "$eq/lean/KLawC/Equivs/P01.lean" \
+  && grep -q "theorem pair_1_not_all" "$eq/lean/KLawC/Equivs/P01.lean" \
+  || record_failure "동치·반례 정리 생성"
 phase_end
 
 phase_start "6c. 검사 모듈 견본 생성·빌드"
