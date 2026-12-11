@@ -167,6 +167,10 @@ def fetch_xml(url: str, limiter: RateLimiter, retries: int = 5, timeout: int = 2
             root = ET.fromstring(data)
             if root.tag.lower() == "html":
                 raise ValueError("received HTML instead of API XML")
+            if root.tag.lower() == "ccmsservice" or root.find("resultCode") is not None:
+                code = (root.findtext("resultCode") or "").strip()
+                msg = (root.findtext("resultMsg") or root.findtext("resultmsg") or "").strip()
+                raise ValueError(f"API Error ({code}): {msg}")
             if root.tag == "Law" and len(list(root)) == 0 and "없습니다" in (root.text or ""):
                 raise UnavailableError((root.text or "").strip())
             return data
