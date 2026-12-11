@@ -675,3 +675,18 @@ import skill_check as _skc
 _skerr = _skc.check()
 assert not _skerr, _skerr
 print("ok8")
+# #138: 같은 입력이면 같은 결과. (1) --detc 기준일은 실행한 날이 아니라 --raw 경로의 날짜 폴더
+assert klawc.path_date("snap/2026-12-09/law/body") == "20261209"
+assert klawc.path_date("/x/snap/20261209/ordin/body,/y/other") == "20261209"
+assert klawc.path_date("tests/samples/sample") == ""
+assert klawc.path_date("tests/samples/sample,snap/2026-12-09/admrul/body") == "20261209"  # 첫 경로에 날짜가 없으면 다음 경로
+import kbuild as _kb  # 스냅샷 폴더 이름 규칙은 kbuild.snap_date 와 같다 (PR #156 리뷰)
+for _snap in ("snap/2026-12-09", "snap/20261209", "snap/snap-2026-12-09", "snap/2026-12-09_full"):
+    assert klawc.path_date(_snap + "/law/body") == _kb.snap_date(_snap) == "20261209", _snap
+# (2) 구조 결함 정리 이름은 내용 해시: 앞에 결함이 하나 끼어도 나머지 이름은 그대로, 같은 내용은 _2
+_k1 = {"kind": "danglingArticle", "art": 1000, "dst": "71", "dst_art": 9000}
+_k2 = {"kind": "deletedArticle", "art": 1000, "dst": "71", "dst_art": 3000}
+_s = __import__("collections").defaultdict(int); _n1 = [klawc.fault_key(f, _s) for f in (_k1, _k2)]
+_s = __import__("collections").defaultdict(int); _n2 = [klawc.fault_key(f, _s) for f in ({**_k1, "dst_art": 8000}, _k1, _k2, _k2)]
+assert _n2[1:3] == _n1 and _n2[3] == _n1[1] + "_2" and len(set(_n2)) == 4, (_n1, _n2)
+print("ok9")

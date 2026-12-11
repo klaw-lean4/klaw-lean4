@@ -1,0 +1,15 @@
+[Unit]
+Description=klaw: 메모리 압력(PSI) 감시, 우리 빌드를 먼저 멈춤 (#150)
+
+[Service]
+# PSI_ARGS 예: --freeze app.slice/<빌드 서비스>.service --stop <검색엔진>.service
+EnvironmentFile=-%h/.config/klaw/psi-guard.env
+ExecStart=/usr/bin/python3 -I %h/.local/bin/psi_guard.py $PSI_ARGS --notify-cmd %h/.local/bin/klaw-psi-notify
+# SIGKILL·OOM 으로 죽어 finally 가 못 돌아도 멈춘 빌드를 푼다
+ExecStopPost=/usr/bin/python3 -I %h/.local/bin/psi_guard.py --release $PSI_ARGS
+Restart=always
+RestartSec=5
+MemoryMax=64M
+
+[Install]
+WantedBy=default.target

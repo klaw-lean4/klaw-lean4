@@ -1,6 +1,6 @@
 # 개발 서버 운영 도구
 
-팀 개발 서버에서 쓰는 사용자 단위 도구입니다. 모두 root 없이 한 계정의 사용자 유닛(`systemctl --user`)으로 돕니다. 서버 전역 설정(oomd, 사용자별 메모리 상한, 워치독)은 #150 에서 따로 다룹니다.
+팀 개발 서버에서 쓰는 사용자 단위 도구입니다. 모두 root 없이 한 계정의 사용자 유닛(`systemctl --user`)으로 돕니다. 서버 전역 설정(oomd, 사용자별 메모리 상한, 워치독)은 `root/apply_oom_server.sh` 하나에 있고 root 로 따로 돌립니다(#150).
 
 | 파일 | 하는 일 |
 |---|---|
@@ -9,6 +9,11 @@
 | `bin/klaw-queue` | 무거운 일(코퍼스 빌드, `check.sh`, `lake build`)을 한 번에 하나만 돌리는 줄입니다. 앞의 일을 기다렸다가 메모리 상한을 걸고 돌립니다. |
 | `systemd/klaw-rc.service` | 부팅 때 `klaw-rc-start` 를 부릅니다. 멈춰도 tmux 는 끄지 않습니다(`KillMode=none`). |
 | `systemd/klaw-health.{service,timer}` | 부팅 2분 뒤와 5분마다 `klaw-health` 를 부릅니다. |
+| `bin/psi_guard.py` | 메모리 압력(PSI `/proc/pressure/memory`)과 가용 메모리로 ok/warn/crit 를 정합니다. warn 에서 지정한 이 계정의 빌드 cgroup 을 `cgroup.freeze` 로 멈추고, crit 에서 지정한 사용자 유닛(검색엔진 등)을 내립니다. 조용해지면 되돌립니다. 끝나거나 죽어도 멈춘 것을 풉니다. |
+| `bin/klaw-psi-notify` | `psi_guard` 상태를 Discord 에 고정한 메시지 하나로 계속 고칩니다. crit 에 들어갈 때만 새 메시지로 멘션하고 ok 로 돌아오면 그 메시지를 지웁니다. |
+| `bin/klaw-boot-report` | 부팅 때 한 번, 이전 부팅이 정상 종료였는지와 전역 OOM kill 수를 Discord 에 알립니다. |
+| `systemd/klaw-psi-guard.service`, `systemd/klaw-boot-report.service` | 위 두 가지를 사용자 유닛으로 띄웁니다. 설정은 `~/.config/klaw/psi-guard.env`(`PSI_ARGS`, `MENTION`, `DCARD_DIR`, `CHANNEL`). |
+| `root/apply_oom_server.sh` | 서버 전역(root): 사용자별 `MemoryHigh` 36G·`MemoryMax` 40G, oomd 가 SSH 세션을 포함한 사용자 slice 와 swap 을 봄, softdog + `RuntimeWatchdogSec=60s`, 패닉·소프트 락업 10초 뒤 재부팅. 빌드가 돌거나 36G 넘게 쓰는 사용자가 있으면 멈춥니다. |
 | `install.sh` | 위 파일을 이 계정에 설치하고 켭니다. `--uninstall` 로 되돌립니다. |
 
 ## 설치
