@@ -8,3 +8,4 @@ snap
 *.tgz
 .env
 docs/guide/pdf
+ops

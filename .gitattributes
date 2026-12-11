@@ -1,0 +1,2 @@
+# 릴리스 원본 묶음(git archive)에서 뺄 경로 (#155). 서버 전용 코드는 ops/ 에만 둡니다.
+ops/ export-ignore

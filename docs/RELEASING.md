@@ -31,7 +31,7 @@
    - 머리 브랜치가 `develop`이고, `release-blocker` 라벨이 붙은 열린 이슈가 없음
 2. **서버 `scripts/check.sh`가 `CHECK OK`**: 릴리스 머리에서. 명령, 마지막 줄, 공리 감사 수를 릴리스 PR에 붙입니다.
 3. **CI 통과**: `check`, `kernel-replay`(`leanchecker --fresh`), CodeQL.
-4. **깨끗한 리눅스 설치**: CI `release / install-image`(이미지를 만들고 그 안에서 `check.sh`)와 `release / install-tarball`(아무것도 없는 `ubuntu:24.04`에 원본 묶음을 풀고 `install.sh --check`)이 통과.
+4. **깨끗한 리눅스 설치**: CI `release / install-image`(이미지를 만들고 그 안에서 `check.sh`)와 `release / install-tarball`(아무것도 없는 `ubuntu:24.04`에 원본 묶음을 풀고 `install.sh --check`)이 통과. 두 시험은 서버 전용 코드(`ops/`)가 이미지와 묶음에 없는지도 확인합니다(`.dockerignore`, `.gitattributes`의 `export-ignore`).
 5. **발견 차이**: 지난 릴리스가 있으면 `scripts/render_review.py --diff <지난 빌드> <이번 빌드>`의 새로 생김·사라짐 수를 릴리스 PR에 붙입니다.
 6. **사람이 승인하고 합칩니다.** 방식은 **Create a merge commit**입니다. squash나 rebase를 하면 `main`과 `develop`의 이력이 갈라져 다음 릴리스 PR이 충돌합니다.
 
