@@ -790,3 +790,13 @@ with _tf2.TemporaryDirectory() as _td:
     _pl = open(os.path.join(_td, "lean", "KLawC", "PenaltyTargets.lean"), encoding="utf-8").read()
 assert _pl.count("theorem target_") == 2 and "noDuty ([none] : List (Option Mod)) = true := by decide" in _pl
 print("ok14")
+
+# #193: '「을법」 제10조제1항부터 제3항까지, 같은 조 제7항, 제26조제1항' 의 제26조는 을법의 조다.
+# '같은 조' 가 나열 사이에 오면 앞 인용의 법령을 잇는다(예전에는 자기 법으로 가서 danglingArticle)
+_c193 = [L("1", "갑법", [A(1000, "제1조(특례) 「을법」 제10조제1항부터 제3항까지, 같은 조 제7항, 제26조제1항 및 제29조의3에 따른 권한은 도지사의 권한으로 한다."),
+                       A(2000, "제2조 제1조제1항, 같은 조 제2항 및 제3조에 따른다."), A(3000, "제3조 x")]),
+         L("2", "을법", [A(10000, "x"), A(26000, "x"), A(29003, "x")])]
+_r193 = klawc.resolve(_c193, 1)[0]
+assert {(r["src_art"], r["dst"], r["dst_art"]) for r in _r193 if r["src_art"] == 1000} == {(1000, "2", 10000), (1000, "2", 26000), (1000, "2", 29003)}, _r193
+assert {(r["dst"], r["dst_art"]) for r in _r193 if r["src_art"] == 2000} == {("1", 1000), ("1", 3000)}   # 자기 법 나열은 그대로
+print("ok17")  # ok11~16 은 #139·#187·#189 브랜치
