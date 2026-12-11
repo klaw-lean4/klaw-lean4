@@ -85,6 +85,16 @@ pub fn run_with(input: &str, limits: Limits, cert: bool) -> Result<String, Strin
                         Err(e) => e.replace(' ', "_"),
                     };
                     let same = full.parsed(start) == c.parsed(start);
+                    if let Ok(dir) = std::env::var("KSEM_CLOSED_LEAN_DIR") {
+                        let (ts, bs, ws) = crate::lean_closed_tables(gr, &full.items, full.n);
+                        let (gs, ls, _) = crate::lean_cert(gr, &lat, &[]);
+                        let idx = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
+                        let body = format!(
+                            "import KLawC.Theories.EarleyCert\nopen KLawC.EarleyCert\nset_option maxRecDepth 1000000\n\n-- 항목 {}\ndef g : Gram := {gs}\ndef lat : Lat := {ls}\ndef T : Table := {ts}\ndef byLhs : List (List Nat) := {bs}\ndef W : Waits := {ws}\n\nexample : closedT g lat {start} T byLhs W = true := by decide +kernel\n",
+                            full.items.len()
+                        );
+                        std::fs::write(format!("{dir}/Closed{idx:05}.lean"), body).map_err(|e| e.to_string())?;
+                    }
                     writeln!(out, "C {} {} {} {} {} {} {}", ct.len(), missing, st, pruned, full.items.len(), cl, same).unwrap();
                     if let Ok(dir) = std::env::var("KSEM_CERT_LEAN_DIR") {
                         if let Some(r) = crate::root_index(&c, &ct, start) {
@@ -95,7 +105,7 @@ pub fn run_with(input: &str, limits: Limits, cert: bool) -> Result<String, Strin
                             let (gs, ls, cs) = crate::lean_cert(gr, &lat, &pc);
                             let idx = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
                             let body = format!(
-                                "import KLawC.Theories.EarleyCert\nopen KLawC.EarleyCert\nset_option maxRecDepth 100000\n\ndef g : Gram := {gs}\ndef lat : Lat := {ls}\ndef cert : List Entry := {cs}\n\nexample : valid g lat cert = true := by decide\n"
+                                "import KLawC.Theories.EarleyCert\nopen KLawC.EarleyCert\nset_option maxRecDepth 100000\n\ndef g : Gram := {gs}\ndef lat : Lat := {ls}\ndef cert : List Entry := {cs}\n\nexample : valid g lat cert = true := by decide +kernel\n"
                             );
                             std::fs::write(format!("{dir}/Cert{idx:05}.lean"), body).map_err(|e| e.to_string())?;
                         }

@@ -593,3 +593,42 @@ pub fn check_closed(g: &Grammar, lattice: &[Vec<usize>], start: usize, items: &[
     }
     Ok(())
 }
+
+/// Lean `closedT` 에 넣을 색인(`T`, `byLhs`, `W`)을 Lean 식으로 씁니다.
+pub fn lean_closed_tables(g: &Grammar, items: &[Item], n: usize) -> (String, String, String) {
+    let nr = g.rules.len();
+    let mut t = vec![vec![Vec::<(usize, usize)>::new(); nr]; n + 1];
+    let mut w = vec![vec![Vec::<(usize, usize, usize)>::new(); g.num_syms]; n + 1];
+    for it in items {
+        t[it.k][it.ri].push((it.dot, it.org));
+        if let Some(&s) = g.rules[it.ri].rhs.get(it.dot) {
+            w[it.k][s].push((it.ri, it.dot, it.org));
+        }
+    }
+    // 뒤쪽 빈 칸은 잘라 식을 줄인다(getD 가 [] 를 돌려주므로 뜻은 같다).
+    fn trim<T: Clone>(v: &mut Vec<Vec<T>>) {
+        while v.last().map_or(false, |x| x.is_empty()) {
+            v.pop();
+        }
+    }
+    let mut ts = String::from("[");
+    for (k, row) in t.iter_mut().enumerate() {
+        trim(row);
+        if k > 0 {
+            ts.push_str(",\n ");
+        }
+        ts.push_str(&format!("{:?}", row));
+    }
+    ts.push(']');
+    let mut ws = String::from("[");
+    for (k, row) in w.iter_mut().enumerate() {
+        trim(row);
+        if k > 0 {
+            ws.push_str(",\n ");
+        }
+        ws.push_str(&format!("{:?}", row));
+    }
+    ws.push(']');
+    let bl: Vec<Vec<usize>> = g.by_lhs.clone();
+    (ts, format!("{:?}", bl), ws)
+}
