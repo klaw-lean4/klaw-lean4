@@ -263,13 +263,16 @@ def parse_law_xml(path, is_ctx=False, part=None):
     # 부칙: 가장 최근 것만 (옛 부칙은 옛 조문 번호를 가리킨다). 문맥 전용(skeleton) 법령은 부칙을 쓰지 않는다.
     law["addendum"] = ""
     law["addendum_date"] = ""
+    adds = []
+    for u in root.iter("부칙단위"):
+        d = _NON_DIGIT_RX.sub("", txt(u, "부칙공포일자"))
+        body = "\n".join((x.text or "") for x in u.iter("부칙내용") if x.text)
+        if body:
+            adds.append((d, body))
+    # 인용 간주 규정은 옛 부칙에 있다(이름을 바꾸거나 전부개정한 때). 모든 부칙에서 그 문장만 남기고, 문맥 전용 법령도 남긴다:
+    # 조례 빌드에서 법률 쪽 간주 규정으로 조례의 옛 법령명 인용을 가른다 (#139)
+    law["deeming"] = deeming_clauses(adds, law["name"]) if law["name"] else []
     if not make_skel:
-        adds = []
-        for u in root.iter("부칙단위"):
-            d = _NON_DIGIT_RX.sub("", txt(u, "부칙공포일자"))
-            body = "\n".join((x.text or "") for x in u.iter("부칙내용") if x.text)
-            if body:
-                adds.append((d, body))
         if adds:
             best_add = max(adds)
             law["addendum"] = best_add[1]
@@ -780,6 +783,78 @@ ADD_EFF = re.compile(r"(\d{4}년\s*\d{1,2}월\s*\d{1,2}일|공포\s*후\s*\d+\s*
 _ADD_SENT_SPLIT_RX = re.compile(r"(?<=다)\.\s*|시행하고,|시행하며,")
 _ADD_ART_RX = re.compile(r"제(\d+)조(?:의(\d+))?(?:제(\d+)항)?")
 
+# ---------------------------------------------------------------- 부칙 인용 간주 규정 (#139, #140)
+# "이 법 시행 당시 다른 법령에서 종전의 「X」 또는 그 규정을 인용한 경우 … 이 법 또는 이 법의 해당 규정을 인용한 것으로 본다."
+# 문장을 "…인용한 경우"(옛 대상) 와 "…인용한 것으로 본다"(새 대상) 앞뒤로 나눠, 옛 대상에서 법령명과 조 번호만 읽는다.
+# 대부분은 "해당 규정"으로 이어 줄 뿐 조 번호를 적지 않는다(2026-12-09 법령 전체에서 조 번호형 9건). 그때 새 조는 고르지 않는다.
+DEEM_IF = re.compile(r"인용(?:한|하고\s*있는|하고\s*있을|하는|하였던|되어\s*있는)\s*경우")
+DEEM_THEN = re.compile(r"인용(?:한|하는|하고\s*있는)\s*것으로\s*본다")
+_DEEM_SENT_RX = re.compile(r"(?<=다\.)\s+|\n")
+_DEEM_ART_HEAD_RX = re.compile(r"^\s*제(\d+)조(?:의(\d+))?\s*\(")
+_DEEM_QNAME_RX = re.compile(r"「([^」]{1,80})」")
+# 「」 없이 쓴 옛 법령명: "종전의 교육법", "종전의 중기관리법ㆍ중기관리법시행령 또는 중기관리법시행규칙"
+# 이름 바로 뒤가 이 꼴일 때만 그 법령 자체(또는 그 규정)를 인용한 것이다. "「X」에 따른 ○○공단"처럼 X 의 무엇을 가리키면 아니다.
+_DEEM_NAME_TAIL_RX = re.compile(r"\s*(?:제\d+조(?:의\d+)?(?:부터\s*제\d+조(?:의\d+)?까지)?(?:의\s*규정)?\s*(?:을|를|또는|및|$)|또는|및|이나|나\s|과\s|와\s|ㆍ|·|,|의\s*(?:해당\s*)?(?:규정|조항|조문)|(?:을|를)\s*(?:인용|$)|종전의\s*(?:규정|조항))")
+_DEEM_BARE_RX = re.compile(r"(?<![가-힣])((?:[가-힣]{1,40}(?:법률|법)(?:\s?(?:시행령|시행규칙))?|[가-힣]{1,40}(?:령|규칙)))(?=" + _DEEM_NAME_TAIL_RX.pattern + ")")
+# 이름이 아닌 일반 낱말("그 법의 규정", "종전의 법률"), 그리고 이름은 구분자 바로 뒤에서만 시작한다("…육성을 위한관세…법"처럼 띄어쓰기에서 잘린 조각은 버림)
+_DEEM_BARE_STOP = frozenset(("법", "법률", "령", "규칙", "시행령", "시행규칙", "종전법", "종전법률", "이법", "같은법", "동법", "동령", "동규칙"))
+_DEEM_BARE_BEFORE_RX = re.compile(r"(?:^|ㆍ|·|,|(?:^|\s)(?:종전의|또는|및|에서)|[가-힣」](?:과|와|이나))\s*$")
+# 조 자체를 인용한 것: "종전의 제14조를", "제65조의2 또는 제65조의3의 규정을", "제16조제1항 단서를". "제66조의 규정에 의한 ○○"은 아니다.
+_DEEM_ART_RX = re.compile(r"제(\d+)조(?:의(\d+))?(?:제\d+항)?(?:제\d+호)?\s*(?:본문|단서|전단|후단)?(?:의\s*(?:개정\s*)?규정)?(?=\s*(?:을|를|또는|및|,|ㆍ|·))")
+_DEEM_OTHER_RX = re.compile(r"다른\s*(?:법령|법률|법규)(?:\s*등)?\s*(?:에서|에)")
+_DEEM_GENERAL_RX = re.compile(r"종전의\s*(?:규정|조항|조문)|그\s*규정")
+
+
+def deeming_clauses(adds, host_name):
+    """부칙단위 목록 [(공포일, 본문)] 에서 인용 간주 문장을 읽는다. 결과는 문장마다 하나:
+    kind = names(옛 법령명 → 새 법령) | article(옛 조 → 새 조) | unread(간주 문장이지만 옛 대상을 읽지 못함, 형식화 실패).
+    old 는 정규화한 옛 법령명. 이름 없이 "종전의 규정"이면 이 법령 자신이다."""
+    host = norm(host_name)
+    out = []
+    for date, body in adds:
+        add_art = 0
+        for line in body.split("\n"):
+            hm = _DEEM_ART_HEAD_RX.match(line)
+            if hm:
+                add_art = artnum(hm.group(1), hm.group(2) or "")
+            for sent in _DEEM_SENT_RX.split(line):
+                im, tm = DEEM_IF.search(sent), DEEM_THEN.search(sent)
+                if not im or not tm or tm.start() < im.end():
+                    continue
+                old_s, new_s = sent[:im.start()], sent[im.end():tm.start()]
+                rec = {"add_date": date, "add_art": add_art, "quote": " ".join(sent.split())[:240]}
+                nq = _DEEM_QNAME_RX.findall(new_s)
+                new_law = norm(nq[-1]) if nq else host
+                # 옛 조 → 새 조: 옛 쪽 조 목록과 새 쪽 조 목록이 짝을 이룰 때만
+                k0 = old_s.find("종전의")
+                if k0 >= 0:
+                    seg = old_s[k0:]
+                    oq = _DEEM_QNAME_RX.search(seg)
+                    old_law = norm(oq.group(1)) if oq and seg[oq.end():].lstrip().startswith("제") else host
+                    oa = [artnum(m.group(1), m.group(2) or "") for m in _DEEM_ART_RX.finditer(seg)]
+                    na = [artnum(m.group(1), m.group(2) or "") for m in _DEEM_ART_RX.finditer(new_s)]
+                    if oa and len(oa) == len(na):
+                        out.append({**rec, "kind": "article", "old": [old_law], "new_law": new_law,
+                                    "maps": [[old_law, a, b] for a, b in zip(oa, na)]})
+                        continue
+                names = []
+                for m in _DEEM_QNAME_RX.finditer(old_s):
+                    if _DEEM_NAME_TAIL_RX.match(old_s, m.end()):
+                        names.append(norm(m.group(1)))
+                om = _DEEM_OTHER_RX.search(old_s)
+                b0 = k0 + 3 if k0 >= 0 else (om.end() if om else -1)
+                if b0 >= 0:  # 「」 없는 이름은 "종전의" 또는 "다른 법령에서" 뒤에서만 찾는다
+                    seg = _DEEM_QNAME_RX.sub(lambda m: " " * len(m.group(0)), old_s[b0:])
+                    names += [norm(m.group(1)) for m in _DEEM_BARE_RX.finditer(seg)
+                              if norm(m.group(1)) not in _DEEM_BARE_STOP and _DEEM_BARE_BEFORE_RX.search(seg[:m.start()])]
+                if not names and _DEEM_GENERAL_RX.search(old_s) and "종전의" in old_s:
+                    names = [host]
+                if names:
+                    out.append({**rec, "kind": "names", "old": list(dict.fromkeys(names)), "new_law": new_law})
+                else:
+                    out.append({**rec, "kind": "unread", "old": [], "new_law": new_law})
+    return out
+
 def check(laws, refs, deleg, junyong, annex=(), date=""):
     idx = index(laws)
     byid = {l["id"]: l for l in laws}
@@ -933,6 +1008,75 @@ def check(laws, refs, deleg, junyong, annex=(), date=""):
                            "law_name": byid.get(scc[0][0], {}).get("name", ""),
                            "msg": "준용 순환: " + " → ".join(f"{byid.get(x[0],{}).get('name','?')} {plabel(x)}" for x in scc)})
     return faults, ok
+
+# 코퍼스 밖 인용 분류 (#139). 조약·협정처럼 원래 법령 코퍼스에 없는 대상은 따로 센다.
+_TREATY_RX = re.compile(r"(?:협약|협정|조약|의정서|규약|헌장|약정|합의서)(?:$|[^가-힣])")
+_SPELL_RX = re.compile(r"[\sㆍ·・]")
+_SAVABLE_KINDS = ("danglingArticle", "deletedArticle", "danglingPara", "deletedPara", "danglingItem", "danglingMok")
+
+
+def deeming_report(laws, refs, faults):
+    """부칙 인용 간주 규정 표로 (1) 다른 법령이 인용한 끊어진 조·항에 간주 사실(saved_by)을 붙이고 (2) 코퍼스 밖 인용을 분류한다.
+    결함의 등급과 건수는 바꾸지 않는다. 간주 규정이 '해당 규정'으로만 이으면 새 조를 고르지 않는다(AGENTS.md 3).
+    돌려주는 것: (간주 규정 표 행, 코퍼스 밖 인용 행, 집계)"""
+    byname = {norm(l["name"]): l for l in laws}
+    byspell = {}
+    for l in laws:
+        byspell.setdefault(_SPELL_RX.sub("", l["name"]), l)
+    table, by_old, by_art = [], defaultdict(list), {}
+    for l in laws:
+        for c in l.get("deeming", ()):
+            nl = byname.get(c["new_law"])
+            row = {"host": l["id"], "host_name": l["name"], **c, "new_law_id": nl["id"] if nl else None}
+            table.append(row)
+            for nm in row["old"]:
+                by_old[nm].append(row)
+            for old_law, oa, na in row.get("maps", ()):
+                by_art.setdefault((old_law, oa), (row, na))
+    idx = index(laws) if by_art else {}
+
+    def fact(row, new_art=0):
+        out = {"host": row["host"], "host_name": row["host_name"], "add_date": row["add_date"], "add_art": row["add_art"],
+               "kind": row["kind"], "new_law": row["new_law_id"], "new_law_name": row["new_law"], "new_art": new_art}
+        if new_art and row["new_law_id"]:
+            out["new_exists"] = any(not a["deleted"] for a in idx[row["new_law_id"]].get(new_art, ()))
+        return out
+
+    nsaved = Counter()
+    byid = {l["id"]: l for l in laws}
+    for f in faults:
+        if f["kind"] not in _SAVABLE_KINDS or not f.get("dst") or f.get("law") == f["dst"]:
+            continue  # 간주 규정은 '다른 법령에서'의 인용에만 적용된다
+        dn = norm(byid[f["dst"]]["name"])
+        hit = by_art.get((dn, f.get("dst_art")))
+        saved = [fact(hit[0], hit[1])] if hit else []
+        saved += [fact(r) for r in by_old.get(dn, ()) if r["kind"] == "names"]
+        if saved:
+            saved.sort(key=lambda s: (s["kind"] != "article", -int(s["add_date"] or 0)))
+            f["saved_by"] = saved
+            nsaved[saved[0]["kind"]] += 1
+    ext, ncls = [], Counter()
+    for r in refs:
+        if r.get("dst") is not None:
+            continue
+        nm = r.get("dst_name") or ""
+        row = {"src": r["src"], "src_name": r["src_name"], "src_art": r["src_art"], "src_para": r["src_para"],
+               "src_item": r["src_item"], "dst_name": nm, "dst_art": r["dst_art"], "quote": r["quote"]}
+        hit = by_art.get((nm, r["dst_art"]))
+        via = ([fact(hit[0], hit[1])] if hit else []) + [fact(x) for x in by_old.get(nm, ()) if x["kind"] == "names"]
+        if via:
+            row["class"], row["via"] = "renamed", via
+        elif nm and _SPELL_RX.sub("", nm) in byspell:
+            row["class"], row["spelled_as"] = "spelling", byspell[_SPELL_RX.sub("", nm)]["id"]
+        elif nm and _TREATY_RX.search(nm):
+            row["class"] = "treaty"
+        else:
+            row["class"] = "absent"
+        ncls[row["class"]] += 1
+        ext.append(row)
+    stats = {"clauses": dict(Counter(r["kind"] for r in table)), "saved_faults": dict(nsaved), "external_cites": dict(ncls)}
+    return table, ext, stats
+
 
 # ---------------------------------------------------------------- 헌재결정례 대조
 DETC_RULING = [("위헌", re.compile(r"헌법에\s*위반된다")), ("헌법불합치", re.compile(r"헌법에\s*합치되지\s*아니한다"))]
@@ -1138,6 +1282,16 @@ def _emit_list_r5(rs):
     mid = len(rs) // 2
     return f"(appR5\n    {_emit_list_r5(rs[:mid])}\n    {_emit_list_r5(rs[mid:])})"
 
+def _saved_art(faults):
+    """조 번호형 간주 사실(saved_by 첫째가 article 이고 새 법령이 코퍼스에 있음). Lean 에서 새 조의 존재를 확인한다."""
+    for f in faults:
+        if f.get("grade") != "A":
+            continue
+        sv = (f.get("saved_by") or [None])[0]
+        if sv and sv["kind"] == "article" and sv.get("new_law") and "new_exists" in sv:
+            yield sv
+
+
 def emit(laws, refs, faults, out):
     lean = os.path.join(out, "lean")
     laws_dir = os.path.join(lean, "KLawC", "Laws")
@@ -1182,7 +1336,7 @@ def emit(laws, refs, faults, out):
         return f"(ATree.node\n    {tree_lit(xs[:m])}\n    {art_lit(xs[m])}\n    {tree_lit(xs[m + 1:])})"
 
     needed = {l["id"] for l in laws if not l.get("context")} | {r["dst"] for r in refs if r.get("status") == "ok"} \
-        | {f["dst"] for f in faults if f.get("dst")}
+        | {f["dst"] for f in faults if f.get("dst")} | {sv["new_law"] for sv in _saved_art(faults)}
     law_buckets = defaultdict(list)
     for l in laws:
         if l["id"] in needed:
@@ -1241,6 +1395,7 @@ def emit(laws, refs, faults, out):
             dep_law_ids.add(l["id"])
             dep_law_ids.update(r["dst"] for r in rs)
             dep_law_ids.update(f["dst"] for f in fs if f.get("dst"))
+            dep_law_ids.update(sv["new_law"] for sv in _saved_art(fs))
         dep_buckets = sorted({law_bucket_of[d] for d in dep_law_ids if d in law_bucket_of})
         lines = ["import KLawC.Core.Refs"] + [f"import KLawC.Laws.B{db:02d}" for db in dep_buckets] + [
             "set_option linter.all false",
@@ -1297,7 +1452,14 @@ def emit(laws, refs, faults, out):
                     lines.append("/- " + doc + "\n")
                     continue
                 lines.append("/-- " + doc)
-                lines.append(f"theorem {I}_fault_{fault_key(f, fault_seen)} : {prop} := by decide +kernel\n")
+                fk = fault_key(f, fault_seen)
+                lines.append(f"theorem {I}_fault_{fk} : {prop} := by decide +kernel\n")
+                for sv in _saved_art([f]):
+                    # 부칙 간주 규정이 옛 조를 새 조로 잇는다: 새 조가 지금 있는지(살아 있는지)를 커널이 확인한다 (#140)
+                    N = lean_ident(sv["new_law"])
+                    lines.append(f"/-- [saved_by] 「{lean_doc(sv['host_name'])}」 부칙({sv['add_date']}) {artlabel(sv['add_art']) if sv['add_art'] else ''}: "
+                                 f"다른 법령이 인용한 종전 {artlabel(f['dst_art'])}를 「{lean_doc(sv['new_law_name'])}」 {artlabel(sv['new_art'])}를 인용한 것으로 본다 -/")
+                    lines.append(f"theorem {I}_fault_{fk}_saved : {N}.live {sv['new_art']} = {'true' if sv['new_exists'] else 'false'} := by decide +kernel\n")
         lines.append("end KLawC.Refs\n")
         write_if_changed(os.path.join(refs_dir, f"{rname}.lean"), "\n".join(lines))
         mods.append(f"KLawC.Refs.{rname}")
@@ -1648,6 +1810,11 @@ def stage_check(b):
         dfs, nd = detc_check(b.detc_dirs, laws, b.eff_date)
         faults += dfs
         print(f"[3b detc] 헌재결정례 {nd}건 대조, 위헌·불합치 조문 현존 신호 {len(dfs)}")
+    deem, ext, dstat = deeming_report(laws, b.refs, faults)
+    cl, ec = dstat["clauses"], dstat["external_cites"]
+    print(f"[3c deeming] 부칙 인용 간주 문장 {len(deem)} (법령명 {cl.get('names', 0)}, 조 번호 {cl.get('article', 0)}, "
+          f"읽지 못함 {cl.get('unread', 0)}), 간주 사실을 붙인 구조 결함 {sum(dstat['saved_faults'].values())}, "
+          f"코퍼스 밖 인용 {len(ext)}: " + ", ".join(f"{k} {v}" for k, v in sorted(ec.items())))
     cnt = defaultdict(int)
     for f in faults:
         cnt[(f["grade"], f["kind"])] += 1
@@ -1656,8 +1823,10 @@ def stage_check(b):
     with open(b.path("faults.jsonl"), "w", encoding="utf-8") as fo:
         for f in faults:
             fo.write(json.dumps(f, ensure_ascii=False) + "\n")
+    dump_jsonl(b.path("deeming.jsonl"), deem)
+    dump_jsonl(b.path("external_cites.jsonl"), ext)
     bad, dup = b.bad, b.dup
-    json.dump({"laws": len(laws), "parse_failed": bad[:200], "parse_failed_count": len(bad),
+    json.dump({"laws": len(laws), "deeming": dstat, "parse_failed": bad[:200], "parse_failed_count": len(bad),
                "duplicate_skipped": dup[:200], "duplicate_skipped_count": len(dup), "refs": len(b.refs),
                "future_articles_skipped": b.nfuture,
                "law_articles": {l["id"]: len(l["articles"]) for l in laws if not l.get("context")},

@@ -690,3 +690,79 @@ _s = __import__("collections").defaultdict(int); _n1 = [klawc.fault_key(f, _s) f
 _s = __import__("collections").defaultdict(int); _n2 = [klawc.fault_key(f, _s) for f in ({**_k1, "dst_art": 8000}, _k1, _k2, _k2)]
 assert _n2[1:3] == _n1 and _n2[3] == _n1[1] + "_2" and len(set(_n2)) == 4, (_n1, _n2)
 print("ok9")
+
+# --- #139·#140: 부칙 인용 간주 규정 표 ---
+_dc = lambda s, host="을법": klawc.deeming_clauses([("20200101", s)], host)
+# 옛 법령명 → 이 법. 부칙 조 머리("제16조(…)")가 출처 조가 된다
+_d = _dc("제16조(다른 법령과의 관계) 이 법 시행 당시 다른 법령에서 종전의 「갑법」 또는 그 규정을 인용한 경우에 이 법 가운데 그에 해당하는 규정이 있을 때에는 종전의 규정을 갈음하여 이 법 또는 이 법의 해당 규정을 인용한 것으로 본다.")
+assert [(x["kind"], x["old"], x["new_law"], x["add_art"]) for x in _d] == [("names", ["갑법"], "을법", 16000)], _d
+# 「」 없이 쓴 옛 이름 여럿
+_d = _dc("다른 법령에서 종전의 병법ㆍ병법시행령 또는 병법시행규칙을 인용하고 있는 경우에 이 규칙중 그에 해당하는 규정이 있는 경우에는 이 규칙의 해당규정을 인용한 것으로 본다.")
+assert _d[0]["kind"] == "names" and _d[0]["old"] == ["병법", "병법시행령", "병법시행규칙"], _d
+# 이름 없이 "종전의 규정": 이 법 자신의 옛 규정
+_d = _dc("이 법 시행 당시 다른 법령에서 종전의 규정을 인용한 경우에 이 법 가운데 그에 해당하는 규정이 있는 때에는 종전의 규정을 갈음하여 이 법의 해당 규정을 인용한 것으로 본다.")
+assert _d[0]["kind"] == "names" and _d[0]["old"] == ["을법"], _d
+# 조 번호를 적은 간주: 옛 조와 새 조가 짝을 이룰 때만 article
+_d = _dc("이 법 시행 당시 다른 법령에서 종전의 제14조를 인용한 경우에는 제14조의2의 개정규정을 인용한 것으로 본다.")
+assert _d[0]["kind"] == "article" and _d[0]["maps"] == [["을법", 14000, 14002]], _d
+_d = _dc("이 법 시행 당시 다른 법령에서 종전의 제65조의2 또는 제65조의3의 규정을 인용하고 있는 경우에는 이 법 제65조의3 또는 제65조의4의 규정을 인용한 것으로 본다.")
+assert _d[0]["maps"] == [["을법", 65002, 65003], ["을법", 65003, 65004]], _d
+# 조가 아니라 조에 따른 기관을 이으면 조 번호 간주가 아니다. 옛 대상을 읽지 못하면 형식화 실패(unread)로 센다
+_d = _dc("이 법 시행 당시 다른 법령에서 종전의 제66조의 규정에 의한 정공단을 인용한 경우에는 제66조의 개정규정에 의한 정진흥원을 인용한 것으로 본다.")
+assert [x["kind"] for x in _d] == ["unread"], _d
+_d = _dc("이 법 시행 당시 다른 법령에서 「갑법」에 따른 갑공단을 인용한 경우에는 이 법에 따른 공단을 인용한 것으로 본다.")
+assert [x["kind"] for x in _d] == ["unread"], _d
+# 간주 문장이 아니면 표에 넣지 않는다
+assert _dc("이 법은 공포한 날부터 시행한다.") == []
+
+def _dl(i, name, arts, adds=()):
+    l = L(i, name, arts); l["deeming"] = klawc.deeming_clauses(list(adds), name); return l
+_host = _dl("81", "새시험법", [A(1000, "제1조"), A(9002, "제9조의2")],
+            [("20200101", "제2조(다른 법령과의 관계) 이 법 시행 당시 다른 법령에서 종전의 「옛시험법」 또는 그 규정을 인용한 경우에 이 법의 해당 규정을 인용한 것으로 본다."),
+             ("20240101", "제2조(다른 법령과의 관계) 이 법 시행 당시 다른 법령에서 종전의 제9조를 인용한 경우에는 제9조의2의 개정규정을 인용한 것으로 본다.")])
+_whole = _dl("82", "전부시험법", [A(1000, "제1조")],
+             [("20180101", "제3조(다른 법령과의 관계) 이 법 시행 당시 다른 법령에서 종전의 「전부시험법」 또는 그 규정을 인용한 경우에 이 법의 해당 규정을 인용한 것으로 본다.")])
+_mid = L("83", "가운데ㆍ점시험법", [A(1000, "제1조")])
+_cite = L("84", "인용하는시험법", [
+    A(1000, "제1조 「새시험법」 제9조에 따른다."), A(2000, "제2조 「옛시험법」 제4조에 따른다."),
+    A(3000, "제3조 「대한민국과 가상국 간의 시험협정」 제2조에 따른다."), A(4000, "제4조 「없는시험법」 제2조에 따른다."),
+    A(5000, "제5조 「전부시험법」 제7조에 따른다."), A(6000, "제6조 「가운데·점시험법」 제1조에 따른다.")])
+_self = L("85", "자기시험법", [A(1000, "제1조 제9조에 따른다.")])
+_self["deeming"] = klawc.deeming_clauses([("20240101", "이 법 시행 당시 다른 법령에서 종전의 제9조를 인용한 경우에는 제1조를 인용한 것으로 본다.")], "자기시험법")
+_laws = [_host, _whole, _mid, _cite, _self]
+_refs, _dg, _jy = klawc.resolve(_laws)
+_f, _ = klawc.check(_laws, _refs, _dg, _jy)
+_before = [(x["grade"], x["kind"], x["law"], x.get("dst_art")) for x in _f]
+_tab, _ext, _st = klawc.deeming_report(_laws, _refs, _f)
+# 등급과 건수는 그대로, 사실만 붙는다
+assert [(x["grade"], x["kind"], x["law"], x.get("dst_art")) for x in _f] == _before
+_sv = {(x["law"], x["dst_art"]): x.get("saved_by") for x in _f if x["kind"] == "danglingArticle"}
+# 조 번호형: 새 조와 그 존재. 해당 규정형(전부개정): 새 조를 고르지 않는다. 자기 법 안 인용에는 붙이지 않는다
+assert _sv[("84", 9000)][0]["kind"] == "article" and _sv[("84", 9000)][0]["new_art"] == 9002 and _sv[("84", 9000)][0]["new_exists"] is True, _sv
+assert _sv[("84", 7000)][0]["kind"] == "names" and _sv[("84", 7000)][0]["new_art"] == 0 and "new_exists" not in _sv[("84", 7000)][0], _sv
+assert _sv[("85", 9000)] is None, _sv
+_cls = {x["src_art"]: x["class"] for x in _ext if x["src"] == "84"}
+assert _cls == {2000: "renamed", 3000: "treaty", 4000: "absent", 6000: "spelling"}, _cls
+assert _st["clauses"] == {"names": 2, "article": 2} and _st["external_cites"] == {"renamed": 1, "treaty": 1, "absent": 1, "spelling": 1}, _st
+# 옛 이름으로 인용한 조 번호를 새 법의 같은 번호로 읽지 않는다: via 에 새 조가 없다
+assert [v["new_art"] for x in _ext if x["class"] == "renamed" for v in x["via"]] == [0]
+# 조 번호형 사실은 Lean 에서 새 조 존재로 확인한다 (생성 문장만 확인, 커널 검사는 check.sh 6단계 견본)
+import tempfile as _tf
+for _l in _laws:
+    _l.update(effective="20260101", sha256="0" * 64, annexes=[])
+with _tf.TemporaryDirectory() as _td:
+    klawc.emit(_laws, _refs, _f, _td)
+    _lean = "".join(open(os.path.join(_td, "lean", "KLawC", "Refs", n), encoding="utf-8").read() for n in os.listdir(os.path.join(_td, "lean", "KLawC", "Refs")))
+assert "_saved : L81.live 9002 = true := by decide +kernel" in _lean, _lean[-800:]
+print("ok10")
+# 원문 대조 뒤 더한 꼴: "인용하고 있는 것으로 본다", 조 범위로 든 옛 법령, "종전의" 없이 「」 없는 이름
+assert _dc("다른 법령에서 종전의 「갑법」의 규정을 인용하고 있는 경우에 이 법의 해당 규정을 인용하고 있는 것으로 본다.")[0]["old"] == ["갑법"]
+assert _dc("다른 법령에서 종전의 「갑법 시행령」 제17조부터 제21조까지의 규정을 인용하고 있는 경우 이 영의 해당 규정을 인용한 것으로 본다.")[0]["old"] == ["갑법시행령"]
+assert _dc("다른 법령에서 갑공단법 또는 갑공단을 인용한 경우에는 을공단법 또는 을공단을 각각 인용한 것으로 본다.")[0]["old"] == ["갑공단법"]
+assert [x["kind"] for x in _dc("다른 법령에서 종전의 「갑법」 제61조에 따른 방재기술을 인용한 경우에는 이 법 제14조에 따른 신기술을 인용한 것으로 본다.")] == ["unread"]
+print("ok11")
+# 일반 낱말과 띄어쓰기에서 잘린 조각은 옛 이름이 아니다. 띄어 쓴 "X법 시행령"은 한 이름
+assert _dc("다른 법령에서 종전의 「갑법」 또는 그 법의 규정을 인용한 경우 이 법의 해당 규정을 인용한 것으로 본다.")[0]["old"] == ["갑법"]
+assert _dc("다른 법령에서 종전의 갑법 시행령의 규정을 인용하고 있는 경우 이 영의 해당 규정을 인용한 것으로 본다.")[0]["old"] == ["갑법시행령"]
+assert _dc("다른 법령에서 종전의 병육성을 위한병법과 정법 또는 그 규정을 인용하고 있는 경우 이 법의 해당 규정을 인용한 것으로 본다.")[0]["old"] == ["정법"]
+print("ok12")
