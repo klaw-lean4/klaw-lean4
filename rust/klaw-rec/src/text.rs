@@ -1,0 +1,326 @@
+//! ksemcheck.py 의 문자열 정규화 함수들: unref, norm_np, canon, sort_conj, cond_atom, cond_lits, lemma,
+//! exc_atom, deleg_atoms, family_key, level_of, ksem_label.
+
+use crate::pyre::PyRe;
+use crate::util::*;
+use serde_json::Value;
+use std::sync::OnceLock;
+
+pub struct Rx {
+    pub unref: PyRe,
+    pub ws_run: PyRe,
+    pub norm_np_det: PyRe,
+    pub canon_tail: PyRe,
+    pub cond_tail: PyRe,
+    pub lemma_tail: PyRe,
+    pub neg: PyRe,
+    pub inline_exc: PyRe,
+    pub exc_tail: PyRe,
+    pub fault: PyRe,
+    pub fault_prev_ok: PyRe,
+    pub deleg: PyRe,
+    // quantities
+    pub ratio: PyRe,
+    pub qty: PyRe,
+    pub ratio2: PyRe,
+    pub comp_ym: PyRe,
+    pub comp_eok: PyRe,
+    pub comp_man: PyRe,
+    pub date: PyRe,
+    pub rate: PyRe,
+    pub paren: PyRe,
+    // law_records
+    pub body: PyRe,
+    pub defin_qty: PyRe,
+    pub nondef_qty: PyRe,
+    pub bad_subj: PyRe,
+    pub public_subj: PyRe,
+    pub anaph_cond: PyRe,
+    pub para_cond: PyRe,
+    pub each_item: PyRe,
+    pub anaph: PyRe,
+    pub kyungu_tail: PyRe,
+    pub imgi: PyRe,
+    pub dl_before: PyRe,
+    pub dl_within: PyRe,
+    pub dl_after: PyRe,
+    pub scope: PyRe,
+    pub label_subj: PyRe,
+    pub basis_ref: PyRe,
+    pub term_word: PyRe,
+    pub def_qt: PyRe,
+    pub def_body_strip: PyRe,
+    pub def_multi: PyRe,
+    pub def_recite: PyRe,
+    pub next_items: PyRe,
+    pub qqual_num: PyRe,
+    pub qsubj_word: PyRe,
+    pub skip_title: PyRe,
+}
+
+pub fn rx() -> &'static Rx {
+    static R: OnceLock<Rx> = OnceLock::new();
+    R.get_or_init(|| Rx {
+        unref: PyRe::new(r"⟦R(\d+)⟧"),
+        ws_run: PyRe::new(r"\s+"),
+        norm_np_det: PyRe::anchored(r"(?:그|이|해당|당해|각)\s+"),
+        canon_tail: PyRe::new(r"(?:하지|되지|지|하는|되는|한|된|하|인|이|가|는|은|하면|되면|면)$"),
+        cond_tail: PyRe::new(r"\s*(?:경우|때)$"),
+        lemma_tail: PyRe::new(r"(?:하|되|시키|받)$"),
+        neg: PyRe::new(r"(?:이|가)?\s*(?:아닌|아니한|않은|없는|아니하는|않는)\s*(경우|때)$"),
+        inline_exc: PyRe::new(r"(?:아니하고는|않고는|아니하고서는|제외하고는|제외하고|제외하며|외에는|외에도|외에|아니면)$"),
+        exc_tail: PyRe::new(r"(?:(?:은|는|을|를)?\s*(?:제외하고는|제외하고|제외하며|제외한다|제외한)|(?:하지|되지)?\s*(?:아니하고는|않고는|아니하고서는|아니면)|(?:외에는|외에도|외에))$"),
+        fault: PyRe::new(r"(?<![가-힣0-9])(당사자\s*쌍방|쌍방|채권자|채무자)의\s*(?:귀)?책임\s*(?:이\s*)?(있는|없는)\s*사유(?:로\s*인하여|로)?\s*"),
+        fault_prev_ok: PyRe::new(r"(?:[가이은는을를에도]|에서|으로|로|에게|하여|하고|하거나|하면|되어|된|한|,)$"),
+        deleg: PyRe::new(r"(?<![가-힣0-9])(대통령령|총리령|(?:[가-힣]{2,15})?부령)[ \t]*(?:으로|이)[ \t]*정하는[ \t]*(?:범위|바|기준)"),
+        ratio: PyRe::new(r"(\d+)\s*분의\s*(\d+)\s*(이상|이하|미만|초과)?"),
+        qty: PyRe::new(concat!(r"(\d+(?:,\d{3})*(?:\.\d+)?)", r"\s*(년|개월|월|주|일|시간|분|억\s*원|천만\s*원|백만\s*원|만\s*원|천\s*원|원|명|퍼센트|%)", r"\s*(이내|이상|이하|미만|초과|까지|전까지)?")),
+        ratio2: PyRe::new(r"(\d+)\s*⁄\s*(\d+)\s*(이상|이하|미만|초과)?"),
+        comp_ym: PyRe::new(r"(\d+)\s*년\s*(\d+)\s*개월"),
+        comp_eok: PyRe::new(r"(\d+)\s*억\s*(\d+)\s*천만\s*원"),
+        comp_man: PyRe::new(r"(\d+)\s*만\s*(\d+)\s*천\s*원"),
+        date: PyRe::new(concat!(r"\d{4}\s*년(?:\s*\d{1,2}\s*월)?(?:\s*\d{1,2}\s*일)?|\d{1,2}\s*월\s*\d{1,2}\s*일|", r"\d{1,2}\s*월\s*(?:말일?|초|중|분)|(?:매년|매월|매분기)\s*\d{1,2}\s*(?:월|일)")),
+        rate: PyRe::new(r"\d+\s*(?:주일|주|일|개월|월|년|시간)\s*(?:에|당|마다)?\s*[\d,.]+\s*(?:시간|분|일|회|명|원|만원)"),
+        paren: PyRe::new(r"\([^()]*\)"),
+        body: PyRe::new(r"([가-힣·ㆍ]{2,}(?:위원회|심의회|협의회|심의위원회|조정위원회))"),
+        defin_qty: PyRe::new(concat!(r"(?:은|는)\s.*\d[\d,.]*\s*(?:년|개월|월|일|시간|분|명|인|원|퍼센트|%)\s*(?:이내|이하|이상|미만|초과)?\s*(?:으로|로)\s*한다$|", r"(?:은|는)\s.*\d[\d,.]*\s*(?:년|개월|월|일|시간|분|명|인|원)\s*(?:이내|이하|이상)?(?:으)?(?:로\s*)?(?:이다|한다)$")),
+        nondef_qty: PyRe::new(r#"["“”]|다만|각각|마다|\d{4}\s*년\s*\d{1,2}\s*월|부터|까지|본다|경우|에\s*한정|외의|초과하는|이내의\s"#),
+        bad_subj: PyRe::new(r"(?:해서|대해서|대하여|하려|끝나|있는|하는|되는|한|된|하여|에서|으로|로|에게|경우)$"),
+        public_subj: PyRe::new(concat!(r"(?:장관|청장|처장|국장|과장|실장|기관의?장|기관|위원회|위원장|위원|의장|공무원|법관|판사|검사|장|대통령|국무총리|", r"정부|국가|지방자치단체|시ㆍ도지사|시·도지사|시장|군수|구청장|도지사|교육감|감사원|법원|사무처|사무국|본부|센터|공단|공사)$")),
+        anaph_cond: PyRe::anchored(r"^(?:이|그)\s*(?:경우|때)$"),
+        para_cond: PyRe::anchored(r"^(?:(전)항|제(\d+)항)(?:의|에\s*따른)?\s*(?:경우|때)$"),
+        each_item: PyRe::new(r"다음\s*각\s*호"),
+        anaph: PyRe::anchored(r"^\s*(?:그|이)\s+(?!법|영|규칙|조례)"),
+        kyungu_tail: PyRe::new(r"(?:경우|때)$"),
+        imgi: PyRe::anchored(r"임기"),
+        dl_before: PyRe::new(r"(?P<e1>[가-힣]{2,8}?)일\s*(?P<d>\d+)\s*일\s*전까지\s*(?P<e2>[가-힣]{2,8}?)(?:하여야|하여야\s*한다)"),
+        dl_within: PyRe::new(r"(?P<e2>[가-힣]{2,8}?)(?:한|된)\s*날부터\s*(?P<d>\d+)\s*일\s*이내에\s*(?:[가-힣]{1,8}\s*){0,3}?(?P<e1>[가-힣]{2,8}?)(?:하여야|하여야\s*한다)"),
+        dl_after: PyRe::new(r"(?P<e1>[가-힣]{2,8}?)일부터\s*(?P<d>\d+)\s*일\s*이상\s*경과한\s*(?:후|날)[에는]*\s*(?:[가-힣]{1,8}\s*){0,3}?(?P<e2>[가-힣]{2,8}?)(?:하여야|할\s*수)"),
+        scope: PyRe::new(r"이\s*(법|영|규칙|조례|조|항|장|절)에서"),
+        label_subj: PyRe::anchored(r"^(제\d+조(?:의\d+)?제\d+호)에따른(?:자|것|사람)$"),
+        basis_ref: PyRe::anchored(r"^(?:「|법\s*제|영\s*제|같은\s?법)"),
+        term_word: PyRe::new(r"용어|정의|뜻"),
+        def_qt: PyRe::anchored(r#"^\s*(?:\d+\.\s*)?["“]([^"”]{1,60})["”]"#),
+        def_body_strip: PyRe::new(r#"[\s"'“”]"#),
+        def_multi: PyRe::new(r#"["“][^"”]{1,60}["”]\s*(?:\([^)]*\)\s*)?(?:이)?(?:란|라\s*함은)"#),
+        def_recite: PyRe::full(concat!(r"(?:「[^」]{1,80}」)?(?:같은법|이법|법|이영|영|이규칙|규칙)?(?:제\d+조(?:의\d+)?(?:제\d+항)?(?:제\d+호(?:의\d+)?)?(?:[가-하]목)?)+", r"(?:에따른|에서정한|에서정하는|의)(?P<t>.+)")),
+        next_items: PyRe::new(r"다음\s?각\s?(?:호|목)"),
+        qqual_num: PyRe::new(r"\d[\d,.]*\s*[가-힣%]{0,2}"),
+        qsubj_word: PyRe::new(r"위원|임기|정원|의장"),
+        skip_title: PyRe::new(r"목적|정의|시행일|적용\s*범위"),
+    })
+}
+
+/// `unref(s, refs)`: ⟦Rn⟧ → 공백을 지운 인용문
+pub fn unref(s_: &str, refs: &[&str]) -> String {
+    if s_.is_empty() {
+        return String::new();
+    }
+    if !s_.contains('⟦') {
+        return s_.to_string();
+    }
+    rx().unref.sub_with(s_, |m| {
+        let g = m.get(1).unwrap().as_str();
+        match py_int_small(g) {
+            Some(n) if n >= 0 && (n as usize) < refs.len() => norm(refs[n as usize]),
+            _ => m.get(0).unwrap().as_str().to_string(),
+        }
+    })
+}
+
+pub fn norm_np(x: &str) -> String {
+    if x.is_empty() {
+        return String::new();
+    }
+    let t: String = x.chars().filter(|c| !matches!(c, '(' | ')' | '[' | ']')).collect();
+    let t = rx().norm_np_det.sub(&t, "");
+    norm(&t)
+}
+
+pub fn canon(x: &str) -> String {
+    let mut x = norm(x);
+    loop {
+        let y = rx().canon_tail.sub(&x, "");
+        if y == x || y.is_empty() {
+            return x;
+        }
+        x = y;
+    }
+}
+
+pub fn sort_conj(t: String) -> String {
+    for (op, other) in [("및", "또는"), ("또는", "및")] {
+        if t.contains(op) && !t.contains(other) {
+            let mut parts: Vec<&str> = t.split(op).filter(|x| !x.is_empty()).collect();
+            if parts.len() > 1 {
+                parts.sort();
+                return format!("{op}({})", parts.join(","));
+            }
+        }
+    }
+    t
+}
+
+pub fn cond_atom(c: &str) -> (String, bool) {
+    let c = split_ws(c).join(" ");
+    if let Some(m) = rx().neg.captures(&c) {
+        let st = m.get(0).unwrap().start();
+        return (sort_conj(canon(&c[..st])), true);
+    }
+    let c2 = rx().cond_tail.sub(&c, "");
+    (sort_conj(canon(&c2)), false)
+}
+
+const FAULT_CONJ: &[&str] = &["또는", "및", "나", "이나", "혹은", "그리고", "와", "과"];
+
+fn fault_party(who: &str) -> &'static [&'static str] {
+    match who {
+        "당사자쌍방" | "쌍방" => &["채권자", "채무자"],
+        "채권자" => &["채권자"],
+        "채무자" => &["채무자"],
+        _ => &[],
+    }
+}
+
+pub fn cond_lits(c: &str) -> R<Vec<(String, bool)>> {
+    // 빠른 거르기: 식이 맞으려면 "책임" 이 있어야 한다 (뒤보기 식은 되짚기 엔진이라 느리다)
+    let m = if c.contains("책임") { rx().fault.captures(c) } else { None };
+    let Some(m) = m else { return Ok(vec![cond_atom(c)]) };
+    let m0 = m.get(0).unwrap();
+    let prev = split_ws(&c[..m0.start()]);
+    if let Some(last) = prev.last() {
+        if FAULT_CONJ.contains(last) || !rx().fault_prev_ok.is_match(last) {
+            return Ok(vec![cond_atom(c)]);
+        }
+    }
+    let who = norm(m.get(1).unwrap().as_str());
+    let pol = m.get(2).unwrap().as_str();
+    let party = fault_party(&who);
+    if party.is_empty() {
+        return Err(format!("KeyError: '{who}'"));
+    }
+    if pol == "있는" && party.len() > 1 {
+        return Ok(vec![cond_atom(c)]);
+    }
+    let rest = cond_atom(&format!("{}{}", &c[..m0.start()], &c[m0.end()..]));
+    let mut lits: Vec<(String, bool)> = party.iter().map(|p| (format!("책임:{p}"), pol == "없는")).collect();
+    if !rest.0.is_empty() {
+        lits.push(rest);
+    }
+    Ok(lits)
+}
+
+pub fn lemma(v: &str) -> String {
+    rx().lemma_tail.sub(v, "")
+}
+
+pub fn exc_atom(e: &str, refs: &[&str]) -> String {
+    let s0 = rx().ws_run.sub(e, " ");
+    let s_ = unref(strip(&s0), refs);
+    let stem0 = rx().exc_tail.sub(&s_, "");
+    let stem = strip(&stem0);
+    let a = cond_atom(stem).0;
+    if !a.is_empty() {
+        a
+    } else {
+        canon(&s_)
+    }
+}
+
+pub fn deleg_atoms(args: &[&str], refs: &[&str]) -> Vec<String> {
+    let mut out = vec![];
+    for a in args {
+        let t = unref(a, refs);
+        if !t.contains("정하는") {
+            continue; // 빠른 거르기: 식이 맞으려면 "정하는" 이 있어야 한다
+        }
+        for m in rx().deleg.captures_all(&t) {
+            let g = m.get(1).unwrap().as_str();
+            let k = if g.ends_with("부령") { "부령" } else { g };
+            out.push(format!("위임:{k}"));
+        }
+    }
+    sorted_set(out)
+}
+
+pub fn family_key(name: &str) -> String {
+    let n = norm(name);
+    for suf in ["시행규칙", "시행령"] {
+        if let Some(x) = n.strip_suffix(suf) {
+            return x.to_string();
+        }
+    }
+    n
+}
+
+const LEVEL: &[(&str, i64)] = &[
+    ("헌법", 0), ("법률", 1), ("대통령령", 2), ("총리령", 3), ("부령", 3), ("대법원규칙", 3), ("국회규칙", 3),
+    ("헌법재판소규칙", 3), ("중앙선거관리위원회규칙", 3), ("감사원규칙", 3), ("훈령", 4), ("예규", 4), ("고시", 4),
+    ("공고", 4), ("지침", 4), ("조례", 5), ("규칙", 6),
+];
+/// `sorted(LEVEL, key=len, reverse=True)` (파이썬이 낸 순서 그대로)
+const LEVEL_LONGEST_FIRST: &[&str] = &[
+    "중앙선거관리위원회규칙", "헌법재판소규칙", "대법원규칙", "감사원규칙", "대통령령", "국회규칙", "총리령", "헌법",
+    "법률", "부령", "훈령", "예규", "고시", "공고", "지침", "조례", "규칙",
+];
+
+fn level_get(k: &str) -> Option<i64> {
+    LEVEL.iter().find(|(x, _)| *x == k).map(|(_, v)| *v)
+}
+
+/// `level_of(kind, name)`; kind·name 은 None 이면 ""
+pub fn level_of(kind: Option<&str>, name: Option<&str>) -> i64 {
+    let kd = kind.unwrap_or("");
+    let cs: Vec<char> = kd.chars().collect();
+    if cs.len() == 5 && cs[0] == 'C' && cs[1..].iter().all(|&c| klaw_xml::py::is_decimal(c)) {
+        return if kd == "C0001" { 5 } else { 6 };
+    }
+    if let Some(k) = kind {
+        if let Some(v) = level_get(k) {
+            return v;
+        }
+    }
+    for k in LEVEL_LONGEST_FIRST {
+        if kd.contains(k) {
+            return level_get(k).unwrap();
+        }
+    }
+    let n = name.unwrap_or("");
+    if n.ends_with("시행령") {
+        return 2;
+    }
+    if n.ends_with("시행규칙") {
+        return 3;
+    }
+    if n.ends_with("조례") {
+        return 5;
+    }
+    1
+}
+
+pub fn ksem_label(r: &Value) -> R<String> {
+    let art = gi(r, "art")?;
+    let mut s_ = format!("제{}조", art.div_euclid(1000));
+    if art.rem_euclid(1000) != 0 {
+        s_ += &format!("의{}", art.rem_euclid(1000));
+    }
+    if truthy(r.get("para")) {
+        s_ += &format!(" 제{}항", py_str(req(r, "para")?));
+    }
+    if truthy(r.get("item")) {
+        s_ += &format!(" 제{}호", gi(r, "item")?.div_euclid(1000));
+    }
+    Ok(s_)
+}
+
+/// f-string 에 넣은 값 (정수·글)
+pub fn py_str(v: &Value) -> String {
+    match v {
+        Value::String(x) => x.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(true) => "True".into(),
+        Value::Bool(false) => "False".into(),
+        Value::Null => "None".into(),
+        other => other.to_string(),
+    }
+}
