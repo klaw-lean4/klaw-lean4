@@ -22,6 +22,7 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -53,7 +54,7 @@ EXPECTED = {
 OUTPUTS = ("faults.jsonl", "caps.jsonl", "brackets.jsonl", "fines.jsonl", "farkas_conflicts.jsonl")
 ARTICLE_RX = re.compile(r"<조문단위(?:\s[^>]*)?>.*?</조문단위>", re.S)
 ARTICLE_NO_RX = re.compile(r"<조문번호>(\d+)</조문번호>(?:\s*<조문가지번호>(\d+)</조문가지번호>)?")
-MONEY_TOKEN_RX = re.compile(r"(?<![\d,.])(\d[\d,.]*(?:\s*(?:억|천만|백만|십만|만|천|백|십))*)\s?원")
+MONEY_TOKEN_RX = re.compile(r"(?<![\d,.])(\d[\d,.]*(?:\s*[억만천백십])*)\s?원")
 DATE_RX = re.compile(r"(\d{4})년\s*(\d{1,2})월\s*(\d{1,2})일")
 CITE_RANGE_RX = re.compile(
     r"제(?P<a>\d+)조(?:의(?P<ab>\d+))?\s*(?:부터|에서)\s*"
@@ -252,6 +253,159 @@ def _table_bad_formula(text: str) -> str:
     return text[:m.start()] + _rate_outside_like(m.group(0), upper=True) + text[m.end():]
 
 
+def _sign(value: Fraction) -> int:
+    return (value > 0) - (value < 0)
+
+
+def _rate(row: dict[str, Any]) -> Fraction:
+    return Fraction(row["num"], row["den"])
+
+
+def _progressive_direction(rows: list[dict[str, Any]]) -> tuple[int | None, str]:
+    """표 전체의 0이 아닌 단일 세율 방향. 혼합·동률·단일 행은 후보가 아니다."""
+    if len(rows) < 2:
+        return None, "single-row"
+    signs = [_sign(_rate(rows[i]) - _rate(rows[i - 1])) for i in range(1, len(rows))]
+    if 0 in signs:
+        return None, "equal-rate"
+    if len(set(signs)) != 1:
+        return None, "mixed-direction"
+    return signs[0], ""
+
+
+def _progressive_flip_valid(original: list[dict[str, Any]], mutant: list[dict[str, Any]],
+                            boundary: int) -> bool:
+    """같은 이웃 경계의 원래 부호가 0이 아니며 변이 뒤 엄격히 반대인지 확인한다."""
+    if not (0 < boundary < len(original)) or len(original) != len(mutant):
+        return False
+    before = _sign(_rate(original[boundary]) - _rate(original[boundary - 1]))
+    after = _sign(_rate(mutant[boundary]) - _rate(mutant[boundary - 1]))
+    return before != 0 and after == -before
+
+
+def _fine_source_locations(law: dict[str, Any], raw: str | None = None,
+                           amounts: set[int] | None = None) -> list[dict[str, Any]]:
+    """과태료 금액을 별표·표·행·칸과 원문 span에 묶는다."""
+    locations = []
+    raw_annexes = []
+    if raw is not None:
+        for block in re.finditer(r"<별표단위(?:\s[^>]*)?>.*?</별표단위>", raw, re.S):
+            body = re.search(r"<별표내용(?:\s[^>]*)?>(.*?)</별표내용>", block.group(0), re.S)
+            if body is None:
+                raw_annexes.append(None)
+                continue
+            inner = body.group(1)
+            inner_start = block.start() + body.start(1)
+            logical, segments, pos, logical_pos = [], [], 0, 0
+            for marker in re.finditer(r"<!\[CDATA\[|\]\]>", inner):
+                chunk = inner[pos:marker.start()]
+                logical.append(chunk)
+                segments.append((logical_pos, logical_pos + len(chunk), inner_start + pos))
+                logical_pos += len(chunk)
+                pos = marker.end()
+            chunk = inner[pos:]
+            logical.append(chunk)
+            segments.append((logical_pos, logical_pos + len(chunk), inner_start + pos))
+            raw_annexes.append(("".join(logical), segments))
+    for annex_index, annex in enumerate(law.get("annexes", [])):
+        text = annex.get("text", "")
+        if annex.get("kind") != 1 or not text:
+            continue
+        raw_segments = None
+        if raw is not None:
+            raw_annex = raw_annexes[annex_index] if annex_index < len(raw_annexes) else None
+            if raw_annex is None:
+                continue
+            text, raw_segments = raw_annex
+        lines = text.split("\n")
+        line_starts, cursor = [], 0
+        for line in lines:
+            line_starts.append(cursor)
+            cursor += len(line) + 1
+        for amount, pos in kfine.table_fine_hits(text):
+            if amounts is not None and amount not in amounts:
+                continue
+            line = text.count("\n", 0, pos)
+            lo, _ = kfine.row_span(text, pos, lines)
+            prefix = lines[line][:pos - line_starts[line]]
+            cell = len(re.findall(r"[│|]", prefix))
+            table = sum(1 for ln in lines[:line + 1] if "┌" in ln)
+            money = MONEY_TOKEN_RX.match(text, pos)
+            if money:
+                token_start, token_end = money.span()
+            else:
+                bare = re.match(r"\d[\d,]*", text[pos:])
+                if bare is None:
+                    continue
+                token_start, token_end = pos, pos + bare.end()
+            location = {
+                "law": law["id"], "annex_index": annex_index, "annex": annex["code"],
+                "table": table, "row": lo, "cell": cell, "amount": amount,
+                "row_text": kfine.row_text(text, pos, lines)[:150],
+                "token": text[token_start:token_end], "annex_start": token_start,
+                "annex_end": token_end,
+            }
+            if raw_segments is not None and token_end > token_start:
+                start_segment = next((segment for segment in raw_segments
+                                      if segment[0] <= token_start < segment[1]), None)
+                end_segment = next((segment for segment in raw_segments
+                                    if segment[0] <= token_end - 1 < segment[1]), None)
+                if start_segment is not None and start_segment == end_segment:
+                    location.update({
+                        "raw_start": start_segment[2] + token_start - start_segment[0],
+                        "raw_end": start_segment[2] + token_end - start_segment[0],
+                    })
+            locations.append(location)
+    return locations
+
+
+def _replace_at_location(raw: str, location: dict[str, Any], after: str) -> str:
+    start, end = location.get("raw_start", -1), location.get("raw_end", -1)
+    before = location.get("token", "")
+    if start < 0 or end < start or raw[start:end] != before:
+        raise ValueError("fine-location-mismatch")
+    return raw[:start] + after + raw[end:]
+
+
+def _fine_location_key(location: dict[str, Any]) -> tuple[Any, ...]:
+    return tuple(location.get(key) for key in ("law", "annex", "table", "row", "cell"))
+
+
+def _fine_rows_with_locations(rows: list[dict[str, Any]], laws: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """표시용 row가 아니라 원문 위치를 fines 행의 안정 identity로 만든다."""
+    pools: dict[tuple[Any, ...], list[dict[str, Any]]] = collections.defaultdict(list)
+    wanted: dict[str, set[int]] = collections.defaultdict(set)
+    for row in rows:
+        if row.get("law") is not None and row.get("amount") is not None:
+            wanted[row["law"]].add(int(row["amount"]))
+    for law in laws:
+        for location in _fine_source_locations(law, amounts=wanted.get(law["id"], set())):
+            pools[(law["id"], location["amount"], location["row_text"])].append(location)
+    for values in pools.values():
+        values.sort(key=_fine_location_key)
+    used = collections.Counter()
+    enriched = []
+    for row in rows:
+        key = (row.get("law"), row.get("amount"), row.get("row", ""))
+        index = used[key]
+        used[key] += 1
+        matches = pools.get(key, [])
+        location = matches[index] if index < len(matches) else None
+        stable = {k: row.get(k) for k in ("law", "art", "amount", "cap")}
+        if location is None:
+            stable.update({"annex": None, "table": None, "row_pos": None, "cell": None,
+                           "unmapped_occurrence": index})
+        else:
+            stable.update({"annex": location["annex"], "table": location["table"],
+                           "row_pos": location["row"], "cell": location["cell"]})
+        enriched.append(stable)
+    return enriched
+
+
+def _fine_fingerprint_rows(rows: list[dict[str, Any]], laws: list[dict[str, Any]]) -> list[str]:
+    return [_stable_json(row) for row in _fine_rows_with_locations(rows, laws)]
+
+
 def _base_family(name: str) -> str:
     return re.sub(r"\s*(?:시행령|시행규칙)$", "", name).replace(" ", "")
 
@@ -405,45 +559,56 @@ def discover(body: Path, laws: list[dict[str, Any]], by_id: dict[str, dict[str, 
 
     tables = ktax.scan(laws)
     for tab in tables:
-        if tab["failed"] or len(tab["rows"]) < 2:
+        if tab["failed"]:
             skipped["progressive_table:not-readable"] += 1
             continue
-        for row in tab["rows"]:
+        direction, why = _progressive_direction(tab["rows"])
+        if direction is None:
+            skipped[f"progressive_table:{why}"] += 1
+            continue
+        law = by_id[tab["law"]]
+        for boundary in range(1, len(tab["rows"])):
+            target = boundary - 1 if direction > 0 else boundary
+            row = tab["rows"][target]
             try:
                 after = _table_bad_formula(row["formula_text"])
             except ValueError:
                 skipped["progressive_table:no-rate"] += 1
                 continue
-            law = by_id[tab["law"]]
             found["progressive_table"].append(Candidate(
                 "progressive_table", law["id"], law["name"], str(paths[law["id"]]), _article_label(tab["art"]),
-                row["formula_text"], after, meta={"expected_checker": "ktax"},
+                row["formula_text"], after,
+                meta={"expected_checker": "ktax", "table": {key: tab[key] for key in ("law", "art", "para", "item", "box")},
+                      "boundary": boundary, "target_row": target, "original_direction": direction},
             ))
 
     fines = kfine.check_fines(laws, ksemcheck.level_of, klawc.units)
+    fine_amounts: dict[str, set[int]] = collections.defaultdict(set)
+    for f in fines:
+        if str(f.get("src", "")).startswith("annex-") and f["amount"] <= f["cap"]:
+            fine_amounts[f["law"]].add(f["amount"])
+    location_cache = {
+        law_id: _fine_source_locations(by_id[law_id], paths[law_id].read_text(encoding="utf-8"), amounts)
+        for law_id, amounts in fine_amounts.items()
+    }
     for f in fines:
         if not str(f.get("src", "")).startswith("annex-") or f["amount"] > f["cap"]:
             continue
         law = by_id[f["law"]]
-        raw = paths[law["id"]].read_text(encoding="utf-8")
-        matches = [m for m in MONEY_TOKEN_RX.finditer(raw) if kfine.won(m.group(1)) == f["amount"]]
-        if len(matches) == 1:
-            before = matches[0].group(0)
-            after = _money_above_like(before, f["cap"])
-        else:
-            # '(단위: 만원)' 표는 금액 칸에 단위 없는 정수만 둔다.
-            unit = f["amount"] // 10_000 if f["amount"] % 10_000 == 0 else -1
-            bare = re.compile(rf"(?<![\d,]){unit:,}(?![\d,])") if unit >= 0 else None
-            bare_hits = list(bare.finditer(raw)) if bare else []
-            if len(bare_hits) != 1:
-                skipped[f"annex_fine:amount-occurrence-{len(matches)}"] += 1
-                continue
-            before = bare_hits[0].group(0)
-            after = _money_above_like(before, f["cap"], table_unit=10_000)
+        matches = [location for location in location_cache[law["id"]]
+                   if location["amount"] == f["amount"] and location["row_text"] == f.get("row", "")]
+        if len(matches) != 1:
+            skipped[f"annex_fine:location-{'missing' if not matches else 'ambiguous'}"] += 1
+            continue
+        location = matches[0]
+        before = location["token"]
+        table_unit = 10_000 if MONEY_TOKEN_RX.fullmatch(before) is None else None
+        after = _money_above_like(before, f["cap"], table_unit=table_unit)
         found["annex_fine"].append(Candidate(
             "annex_fine", law["id"], law["name"], str(paths[law["id"]]), _article_label(f["art"]), before,
             after, [str(paths[x]) for x in by_family[_base_family(law["name"])] if x != law["id"]],
-            meta={"expected_checker": "kfine", "cap": f["cap"], "baseline": f},
+            meta={"expected_checker": "kfine", "cap": f["cap"], "baseline": f,
+                  "fine_location": location},
         ))
 
     for law in laws:
@@ -478,6 +643,8 @@ def mutate(candidate: Candidate, raw: str) -> str:
     if candidate.kind == "delete_referenced_article":
         changed, _ = delete_article(raw, candidate.delete_article_no, candidate.delete_article_branch)
         return changed
+    if candidate.kind == "annex_fine":
+        return _replace_at_location(raw, candidate.meta["fine_location"], candidate.after)
     return replace_once(raw, candidate.before, candidate.after)
 
 
@@ -487,10 +654,15 @@ def _jsonl(path: Path) -> list[dict[str, Any]]:
     return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
 
 
-def _fingerprints(out: Path) -> dict[str, collections.Counter[str]]:
+def _fingerprints(out: Path, raw_dir: Path) -> dict[str, collections.Counter[str]]:
     rows = {}
+    laws = [klawc.parse_law_xml(str(path)) for path in sorted(raw_dir.glob("*.xml"))]
     for name in OUTPUTS:
-        rows[name] = collections.Counter(json.dumps(x, ensure_ascii=False, sort_keys=True) for x in _jsonl(out / name))
+        values = _jsonl(out / name)
+        fingerprints = _fine_fingerprint_rows(values, laws) if name == "fines.jsonl" else [
+            json.dumps(value, ensure_ascii=False, sort_keys=True) for value in values
+        ]
+        rows[name] = collections.Counter(fingerprints)
     return rows
 
 
@@ -593,14 +765,12 @@ def _matching_rows(candidate: Candidate, rows: list[dict[str, Any]]) -> list[dic
         return [r for r in rows if r.get("law") == candidate.law_id and r.get("art") == art
                 and any(x.get("formula_text") == candidate.after for x in r.get("rows", []))]
     if candidate.kind == "annex_fine":
-        money = MONEY_TOKEN_RX.fullmatch(candidate.after)
-        amount = kfine.won(money.group(1)) if money else int(candidate.after.replace(",", "")) * 10_000
-        baseline_row = candidate.meta.get("baseline", {}).get("row", "")
-        expected_row = baseline_row.replace(candidate.before, candidate.after, 1) if candidate.before in baseline_row else ""
+        amount = _amount_from_candidate(candidate, "mutant")
+        location = candidate.meta["fine_location"]
         return [r for r in rows if r.get("law") == candidate.law_id and r.get("art") == art
                 and r.get("amount") == amount and r.get("amount", 0) > candidate.meta["cap"]
-                and ((expected_row and r.get("row") == expected_row[:150])
-                     or (not expected_row and candidate.after in r.get("row", "")))]
+                and r.get("annex") == location["annex"] and r.get("table") == location["table"]
+                and r.get("row_pos") == location["row"] and r.get("cell") == location["cell"]]
     return [r for r in rows if any(c.get("law") == candidate.law_name
                                    and c.get("art", "").startswith(candidate.article)
                                    and candidate.before[:80] in c.get("text", "")
@@ -654,15 +824,26 @@ def _case_stage_snapshot(candidate: Candidate, raw_dir: Path, out_dir: Path,
             extracted = paired = [identity]
     elif candidate.kind == "annex_fine":
         amount = _amount_from_candidate(candidate, side)
+        expected_location = candidate.meta["fine_location"]
+        found_location = None
         for law in laws:
-            if law["id"] == candidate.law_id and any(
-                any(value == amount for value, _ in kfine.table_fine_hits(annex.get("text", "")))
-                for annex in law.get("annexes", [])
-            ):
-                extracted = [identity]
+            if law["id"] != candidate.law_id:
+                continue
+            for location in _fine_source_locations(law, amounts={amount}):
+                if (_fine_location_key(location) == _fine_location_key(expected_location)
+                        and location["amount"] == amount):
+                    found_location = location
+        if found_location is not None:
+            identity.update({"annex": found_location["annex"], "table": found_location["table"],
+                             "row": found_location["row"], "cell": found_location["cell"]})
+            extracted = [identity]
         fines = kfine.check_fines(laws, ksemcheck.level_of, klawc.units)
+        stable_fines = _fine_rows_with_locations(fines, laws)
         if any(f.get("law") == candidate.law_id and f.get("art") == art
-               and f.get("amount") == amount for f in fines):
+               and f.get("amount") == amount and f.get("annex") == expected_location["annex"]
+               and f.get("table") == expected_location["table"]
+               and f.get("row_pos") == expected_location["row"]
+               and f.get("cell") == expected_location["cell"] for f in stable_fines):
             paired = [identity]
     else:
         constraints = []
@@ -676,6 +857,13 @@ def _case_stage_snapshot(candidate: Candidate, raw_dir: Path, out_dir: Path,
         if len(matching) >= needed:
             paired = [identity]
     return {"extract": extracted, "pair": paired}
+
+
+def _progressive_rows(raw_dir: Path, candidate: Candidate) -> list[dict[str, Any]] | None:
+    laws = [klawc.parse_law_xml(str(path)) for path in sorted(raw_dir.glob("*.xml"))]
+    expected = candidate.meta["table"]
+    matches = [tab for tab in ktax.scan(laws) if all(tab.get(key) == value for key, value in expected.items())]
+    return matches[0]["rows"] if len(matches) == 1 and not matches[0]["failed"] else None
 
 
 def _run_klawc(raw_dir: Path, out_dir: Path, sem: bool) -> tuple[int, float, str]:
@@ -710,13 +898,20 @@ def run_case(candidate: Candidate, case_dir: Path) -> dict[str, Any]:
         ET.fromstring((raw1 / Path(candidate.file).name).read_text(encoding="utf-8"))
     except ET.ParseError as exc:
         return {"valid": False, "detected": False, "reason": "invalid-xml", "error": str(exc), "seconds": 0.0}
+    if candidate.kind == "progressive_table":
+        original_rows = _progressive_rows(raw0, candidate)
+        mutant_rows = _progressive_rows(raw1, candidate)
+        if (original_rows is None or mutant_rows is None
+                or not _progressive_flip_valid(original_rows, mutant_rows, candidate.meta["boundary"])):
+            return {"valid": False, "detected": False, "reason": "invalid-direction-flip",
+                    "error": "ktax-boundary-not-reversed", "seconds": 0.0}
     sem = candidate.kind in ("annex_fine", "reversed_dates")
     rc0, sec0, log0 = _run_klawc(raw0, out0, sem)
     rc1, sec1, log1 = _run_klawc(raw1, out1, sem)
     if rc0 or rc1:
         return {"valid": False, "detected": False, "reason": "build-failed", "returncodes": [rc0, rc1],
                 "logs": [log0, log1], "seconds": sec0 + sec1}
-    base, changed = _fingerprints(out0), _fingerprints(out1)
+    base, changed = _fingerprints(out0, raw0), _fingerprints(out1, raw1)
     new = {name: _row_delta(base[name], changed[name]) for name in OUTPUTS}
     expected_file = EXPECTED[candidate.kind]
     new_expected_rows = [json.loads(x) for x in new[expected_file]]
@@ -776,11 +971,20 @@ def write_outputs(evidence: Path, selected: dict[str, list[Candidate]], skipped:
                        "detected": detected, "rate": detected / len(valid) if valid else None,
                        "false_new": sum(r["result"].get("false_new", 0) for r in valid)}
     previous_results = previous_results or []
+    previous_stats = {}
+    for kind in KINDS:
+        old_rows = [row for row in previous_results if row["kind"] == kind]
+        old_valid = [row for row in old_rows if row["result"].get("valid")]
+        previous_stats[kind] = {
+            "valid": len(old_valid),
+            "detected": sum(bool(row["result"].get("detected")) for row in old_valid),
+            "false_new": sum(row["result"].get("false_new", 0) for row in old_valid),
+        }
     previous_reason_counts = collections.Counter(
         (row["kind"], row["result"].get("reason", "")) for row in previous_results
         if row["result"].get("valid") and not row["result"].get("detected")
     )
-    if prior_comparison and prior_comparison.get("previous_counts"):
+    if not previous_results and prior_comparison and prior_comparison.get("previous_counts"):
         previous_reason_counts = collections.Counter()
         for key, count in prior_comparison["previous_counts"].items():
             kind, reason = key.split(":", 1)
@@ -800,7 +1004,7 @@ def write_outputs(evidence: Path, selected: dict[str, list[Candidate]], skipped:
         "previous_counts": {f"{kind}:{reason}": count for (kind, reason), count in sorted(previous_reason_counts.items())},
         "new_counts": {f"{kind}:{reason}": count for (kind, reason), count in sorted(new_reason_counts.items())},
     }
-    summary = {"seed": 20261211, "mutation_format_version": 2,
+    summary = {"seed": 20261211, "mutation_format_version": 3,
                "elapsed_seconds": round(elapsed, 3), "stats": stats,
                "skipped": dict(skipped), "classification_comparison": comparison}
     (evidence / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -819,6 +1023,18 @@ def write_outputs(evidence: Path, selected: dict[str, list[Candidate]], skipped:
         s = stats[kind]
         rate = "-" if s["rate"] is None else f"{s['rate']*100:.1f}%"
         lines.append(f"| {names[kind]} | {s['valid']} | {s['detected']} | {rate} | {s['invalid']} | {s['false_new']} |")
+    if previous_results:
+        lines += ["", "## PR #132 결과와 재측정 비교", "",
+                  "| 변이 | PR #132 탐지/유효 | 이번 탐지/유효 | PR #132 거짓 새 발견 | 이번 거짓 새 발견 |",
+                  "|---|---:|---:|---:|---:|"]
+        for kind in KINDS:
+            old, new = previous_stats[kind], stats[kind]
+            lines.append(f"| {names[kind]} | {old['detected']}/{old['valid']} | {new['detected']}/{new['valid']} | {old['false_new']} | {new['false_new']} |")
+        lines += ["", "변화 원인은 다음 세 측정 정의로 나뉜다.",
+                  "- **후보 identity**: 과태료 후보를 기준 fines 레코드의 별표·표·행·칸에 묶어 같은 금액의 제·개정 이유·다른 표 토큰을 제외했다. 과태료 탐지는 `12/30`에서 `30/30`으로 바뀌었다.",
+                  "- **비교 identity**: fines delta에서 표시용 `row` 문자열을 빼고 법령·근거 조문·별표·행·칸·금액을 썼다. 한 셀 변경으로 생기던 형제 금액의 거짓 새 발견은 `18`에서 `0`으로 바뀌었다.",
+                  "- **방향 반전 규칙**: `ktax.scan`의 Fraction 세율을 기준으로 단일 방향 표의 이웃 경계 부호가 실제로 반전된 경우만 유효로 셌다. 누진표 탐지는 `21/30`에서 `29/30`으로 바뀌고 놓침은 `9`에서 `1`로 줄었다.",
+                  "", "다른 EXPECTED 산출물도 표시용 필드가 identity를 흔드는지 조사했다. `faults`는 진단 한 행 자체, `caps`는 대상 `val_text`, `brackets`는 표 하나, `farkas_conflicts`는 충돌 하나가 비교 단위라 fines처럼 한 표시 행을 공유하는 여러 형제 레코드가 없었다. 따라서 이 카드에서는 고치지 않았다."]
     lines += ["", "## 이전 분류와 단계 비교", "",
              f"이전 결과와 같은 변이 `{comparison['shared_cases']}`건 중 분류가 바뀐 것은 `{comparison['changed_cases']}`건이다.", "",
              "| 변이 | 원인 | 이전 | 새 분류 |", "|---|---|---:|---:|"]

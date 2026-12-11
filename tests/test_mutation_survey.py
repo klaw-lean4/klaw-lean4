@@ -154,14 +154,18 @@ def test_false_new_counts_nonmatching_delta_inside_expected_file():
     ) == 2
 
 
-def test_fine_match_requires_mutated_source_row_not_only_same_amount():
+def test_fine_match_requires_mutated_source_location_not_only_same_amount():
+    location = {"annex": 1000, "table": 1, "row": 4, "cell": 2}
     candidate = SURVEY.Candidate(
         kind="annex_fine", law_id="1", law_name="시험령", file="x.xml", article="제3조",
         before="50만원", after="200만원",
-        meta={"cap": 1_000_000, "baseline": {"row": "가. 위반 50만원"}},
+        meta={"cap": 1_000_000, "baseline": {"row": "가. 위반 50만원"},
+              "fine_location": location},
     )
-    unrelated = {"law": "1", "art": 3000, "amount": 2_000_000, "cap": 1_000_000, "row": "나. 별도 위반 200만원"}
-    mutated = {"law": "1", "art": 3000, "amount": 2_000_000, "cap": 1_000_000, "row": "가. 위반 200만원"}
+    unrelated = {"law": "1", "art": 3000, "amount": 2_000_000, "cap": 1_000_000,
+                 "annex": 1000, "table": 1, "row_pos": 5, "cell": 2}
+    mutated = {"law": "1", "art": 3000, "amount": 2_000_000, "cap": 1_000_000,
+               "annex": 1000, "table": 1, "row_pos": 4, "cell": 2}
     assert SURVEY._matching_rows(candidate, [unrelated, mutated]) == [mutated]
 
 
@@ -201,6 +205,68 @@ def test_rate_mutation_preserves_source_notation():
     }
     for before, expected in cases.items():
         assert SURVEY._rate_outside_like(before, upper=True) == expected
+
+
+def _fine_law(annex_text):
+    return {
+        "id": "1", "name": "시험령", "kind": "대통령령", "articles": [],
+        "annexes": [{"kind": 1, "code": 1000, "title": "과태료 기준", "text": annex_text}],
+    }
+
+
+def test_fine_location_mutation_changes_annex_not_same_amount_in_revision_reason():
+    table = "┌──┬──┐\n│ 위반 │ 50만원 │\n└──┴──┘"
+    raw = (f"<법령><제개정이유>50만원</제개정이유><별표><별표단위>"
+           f"<별표내용><![CDATA[{table}]]></별표내용></별표단위></별표></법령>")
+    [location] = SURVEY._fine_source_locations(_fine_law(table), raw)
+    changed = SURVEY._replace_at_location(raw, location, "200만원")
+    assert "<제개정이유>50만원</제개정이유>" in changed
+    assert "│ 위반 │ 200만원 │" in changed
+    assert changed.count("200만원") == 1
+
+
+def test_fine_delta_ignores_display_row_changes_for_unchanged_sibling_amounts():
+    original = "┌──┬──┬──┬──┐\n│ 위반 │ 10만원 │ 20만원 │ 30만원 │\n└──┴──┴──┴──┘"
+    mutant = original.replace("20만원", "200만원")
+    baseline_law, mutant_law = _fine_law(original), _fine_law(mutant)
+    baseline_row = SURVEY.kfine.row_text(original, original.index("10만원"))[:150]
+    mutant_row = SURVEY.kfine.row_text(mutant, mutant.index("10만원"))[:150]
+    common = {"law": "1", "art": 3000, "cap": 1_000_000, "src": "annex-cited"}
+    baseline_rows = [{**common, "amount": amount, "row": baseline_row}
+                     for amount in (100_000, 200_000, 300_000)]
+    mutant_rows = [{**common, "amount": amount, "row": mutant_row}
+                   for amount in (100_000, 2_000_000, 300_000)]
+    baseline = SURVEY.collections.Counter(SURVEY._fine_fingerprint_rows(baseline_rows, [baseline_law]))
+    changed = SURVEY.collections.Counter(SURVEY._fine_fingerprint_rows(mutant_rows, [mutant_law]))
+    delta = SURVEY._row_delta(baseline, changed)
+    expected = [row for row in map(SURVEY.json.loads, delta) if row["amount"] == 2_000_000]
+    assert len(delta) == 1
+    assert SURVEY._false_new_count({"fines.jsonl": delta}, "fines.jsonl", expected) == 0
+
+
+def _tax_rows(first, last):
+    table = f"""세율표
+┌────────┬────────────────────────┐
+│과세표준│세율│
+├────────┼────────────────────────┤
+│1천만원 이하│과세표준의 100분의 {first}│
+├────────┼────────────────────────┤
+│1천만원 초과│50만원 + (1천만원을 초과하는 금액의 100분의 {last})│
+└────────┴────────────────────────┘"""
+    law = {"id": "1", "name": "시험법", "articles": [
+        {"code": 1000, "text": "제1조", "paras": [{"no": 1, "text": table, "items": []}]}
+    ]}
+    [scanned] = SURVEY.ktax.scan([law])
+    assert not scanned["failed"]
+    return scanned["rows"]
+
+
+def test_progressive_flip_requires_strict_reversal_of_original_direction():
+    decreasing = _tax_rows(20, 10)
+    increasing = _tax_rows(10, 20)
+    large_last = _tax_rows(10, 999999)
+    assert SURVEY._progressive_flip_valid(decreasing, large_last, 1)
+    assert not SURVEY._progressive_flip_valid(increasing, large_last, 1)
 
 
 def test_all_mutation_kinds_share_ordered_stage_classification():
