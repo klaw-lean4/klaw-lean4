@@ -790,3 +790,38 @@ assert _cst["decc"]["missing_via_same_law"] == 1
 assert _cst["expc"]["unlinked"] == 1 and _cst["expc"]["linked_live"] == 1
 assert {r["link"] for r in _rows} == {"live", "deleted", "absent", "unlinked"}
 print("ok15")  # ok11·12 는 #139, ok13·14 는 #141·#142 브랜치
+
+# --- #188 단계 2: 조약 원문 대조 ---
+import ktrty
+_TX = ('<BothTrtyService><조약일련번호>{id}</조약일련번호><조약명_한글>{name}</조약명_한글><조약번호>{no}</조약번호>'
+       '<발효일자>20000101</발효일자><조약내용><조약내용><![CDATA[{body}]]></조약내용></조약내용></BothTrtyService>')
+with _tf3.TemporaryDirectory() as _td:
+    _bodies = {
+        # [본문] 안의 조. 줄 첫머리의 본문 속 인용('제2조 내지 …', '제3조의 규정은')은 머리가 아니고, 부속서의 제1조에서 자른다
+        "1": ("갑 협정", "1", "[공고문]\n공포한다 제9조\n[/공고문]\n[본문]\n제1조\n목적\n제2조(정의)\n정의\n제3조 체약당사자는 협력한다.\n"
+              "제2조 내지 제3조의 규정은 적용한다.\n제3조의 규정은 준용한다.\n제4조\n끝\n부속서\n제1조\n부속서 조\n[/본문]"),
+        # [본문] 표시 없음: 공고문·조약번호 덩어리를 뺀 전체
+        "2": ("을 협약", "2", "[조약번호]\n⊙조약 제2호 제7조\n[/조약번호]\n제1조\n가\n제2조\n나\n제3조\n다"),
+        # 조 구조가 없는 조약(본문이 첨부파일에만)
+        "3": ("병 약정", "3", "[공고문]\n공포한다.\n[/공고문]"),
+        # 같은 이름의 조약이 둘
+        "4": ("정 약정", "4", "제1조\n가\n제2조\n나\n제3조\n다"), "5": ("정 약정", "5", "제1조\n가\n제2조\n나\n제3조\n다"),
+    }
+    for i, (nm, no, body) in _bodies.items():
+        open(os.path.join(_td, f"{i}.xml"), "w", encoding="utf-8").write(_TX.format(id=i, name=nm, no=no, body=body))
+    _ts = ktrty.load_treaties([_td])
+_t1 = next(t for t in _ts if t["id"] == "1")
+assert sorted(_t1["arts"]) == [1000, 2000, 3000, 4000] and _t1["contiguous"] and _t1["n"] == 4, _t1
+assert "제2조 내지 제3조의 규정은" in _t1["arts"][3000]
+_t2 = next(t for t in _ts if t["id"] == "2")
+assert sorted(_t2["arts"]) == [1000, 2000, 3000] and _t2["contiguous"]
+assert not next(t for t in _ts if t["id"] == "3")["contiguous"]
+_R = lambda nm, art: {"dst": None, "dst_name": nm, "dst_art": art, "src": "81", "src_name": "조약시험법", "src_art": 5000, "quote": ""}
+_trows, _tfs, _tst = ktrty.treaty_check(_ts, [_R("갑협정", 2000), _R("갑 협정", 9000), _R("을협약", 3000), _R("병약정", 1000),
+                                            _R("정약정", 1000), _R("무협정", 1000), _R("갑법", 1000),
+                                            dict(_R("갑협정", 1000), dst="71")], [])
+assert [r["link"] for r in _trows] == ["live", "absent", "live", "unverifiable", "ambiguous", "unlinked"], _trows
+assert len(_tfs) == 1 and _tfs[0]["kind"] == "treatyCiteMissing" and _tfs[0]["grade"] == "M"
+assert "「갑 협정」 제9조가 조약 원문(조약 1) 본문에 없다 (본문의 조는 제1조~제4조)" in _tfs[0]["msg"], _tfs[0]["msg"]
+assert _tst["cites"] == 6       # 조약 꼴이 아닌 이름('갑법')과 이미 이어진 인용은 보지 않는다
+print("ok16")

@@ -447,6 +447,8 @@ def _format_source_audit(audit: Mapping[str, object]) -> str:
             scope = "헌재 대조"
         elif code in {"prec", "expc", "decc"} and code in semantic_scope:
             scope = "인용 대조"  # 판례·해석례·심판례가 인용한 조문을 법령에 잇는다 (#188)
+        elif code == "trty" and "trty" in semantic_scope:
+            scope = "조약 대조"  # 법령이 인용한 조약의 조를 조약 원문에 잇는다 (#188)
         elif entry.get("mode") == "list-only":
             scope = "목록 XML 점검 (본문 없음)"
         elif body_files:
