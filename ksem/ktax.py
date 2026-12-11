@@ -308,10 +308,25 @@ def _norm_item(text):
     return re.sub(r"(이상|이하|미만|초과)일\s*경우", r"\1인 경우", t)
 
 
+def _mask_parens(t):
+    """괄호 안 글자를 □ 로 가린다(길이 그대로). 괄호 속 덧말의 '…미만인 경우에는' 을 호 조건으로 읽지 않으려고."""
+    out, depth = [], 0
+    for ch in t:
+        if ch in "(（":
+            depth += 1
+            out.append(ch)
+        elif ch in ")）" and depth:
+            depth -= 1
+            out.append(ch)
+        else:
+            out.append("□" if depth else ch)
+    return "".join(out)
+
+
 def item_case(text):
-    """호 본문 → (구간 dict, 식 문자열) 또는 (None, 이유)."""
+    """호 본문 → (구간 dict, 식 문자열) 또는 (None, 이유). 조건은 괄호 밖에서만 찾는다."""
     t = _norm_item(text)
-    m = CASE.search(t)
+    m = CASE.search(_mask_parens(t))
     if not m:
         return None, "noCase"
     before, after = t[:m.start()], t[m.end():].strip()
@@ -332,13 +347,14 @@ def item_case(text):
 def item_subject(text):
     """호 머리의 구간 대상 이름 ('소송목적의 값이' → '값', '…(이하 "초과소득월액"이라 한다)이' → '초과소득월액')."""
     t = _norm_item(text)
-    m = TAIL_RANGE.search(t[:CASE.search(t).start()] if CASE.search(t) else t)
+    c = CASE.search(_mask_parens(t))
+    m = TAIL_RANGE.search(t[:c.start()] if c else t)
     head = t[:m.start()] if m else t
-    al = re.search(r"\(이하[^)]*?[\"“]([^\"”]+)[\"”]\s*(?:이)?라\s*한다\)\s*[이가]?\s*$", head)
+    al = re.search(r"\(이하[^)]*?[\"“]([^\"”]+)[\"”]\s*(?:이)?라\s*한다\)\s*[이가은는]?\s*$", head)
     if al:
         return al.group(1).split()[-1]
     head = re.sub(r"\([^()]*\)", "", head)
-    w = re.sub(r"\s*[이가]\s*$", "", head).split()
+    w = re.sub(r"\s*[이가은는]\s*$", "", head).split()
     return w[-1] if w else ""
 
 
@@ -352,6 +368,10 @@ def item_formula(f, rg):
     if rg["hi"] is not None:  # '50만원 미만 초과소득월액의 30퍼센트': 구간을 되풀이한 앞머리
         m = re.match(r"(" + NUMK + r")원\s*(?:미만|이하)\s*", f)
         if m and krw(m.group(1)) == rg["hi"]:
+            f = f[m.end():]
+    elif rg["lo"] > 0:  # '100만원 이상 초과소득월액의 50퍼센트'
+        m = re.match(r"(" + NUMK + r")원\s*(?:이상|초과)(?![가-힣])\s*", f)
+        if m and krw(m.group(1)) == rg["lo"]:
             f = f[m.end():]
     r = RATE.fullmatch(f)
     if r:
@@ -378,6 +398,7 @@ def item_formula(f, rg):
 
 def read_items(items):
     """한 항의 호 목록 → 구간표 dict 또는 None (구간표 후보가 아님)."""
+    items = [it for it in items if not re.match(r"^\s*\d+(?:의\d+)?\.\s*삭제", it.get("text", ""))]  # '2. 삭제 <2025.12.16>'
     cases = [(it, *item_case(it["text"])) for it in items]
     money = [c for c in cases if c[1] is not None and c[2]]
     if len(money) < 2:
@@ -411,7 +432,10 @@ def read_items(items):
         failed.append({"row": -1, "reason": "mixedRate", "text": ""})
     if rows and [r["lo"] for r in rows] == sorted((r["lo"] for r in rows), reverse=True) and len(rows) > 1:
         rows.reverse()  # 큰 구간부터 적은 표 (방위사업 착수금 등)
-    if [r["lo"] for r in rows] != sorted(r["lo"] for r in rows):
+    if len(rows) > 1 and all(r["hi"] is None for r in rows):
+        # '50만원을 초과하는 경우 … / 100만원을 초과하는 경우 …': 큰 문턱이 앞 호를 덮는 누적 문턱이라 구간표가 아니다
+        failed.append({"row": -1, "reason": "cumulativeThreshold", "text": ""})
+    elif [r["lo"] for r in rows] != sorted(r["lo"] for r in rows):
         failed.append({"row": -1, "reason": "order", "text": ""})
     return {"header": "", "rows": rows, "failed": failed, "form": "items",
             "step": kinds <= {"const", "rate", "opaque"}}
@@ -570,6 +594,16 @@ if __name__ == "__main__":
     its = [{"no": 1, "text": "1. 값이 1천만원 미만인 경우에는 그 값에 1만분의 50을 곱한 금액"}, {"no": 2, "text": "2. 값이 1천만원 이상인 경우에는 별표에 따른 금액"}]
     assert [f["reason"] for f in read_items(its)["failed"]] == ["noRate"]  # 금액 식 표에서 못 읽은 호는 표 전체 실패
     assert read_items([{"no": 1, "text": "1. 매출액이 1억원 이상인 경우: 1만원"}, {"no": 2, "text": "2. 자본금이 1억원 미만인 경우: 2만원"}]) is None
+    # 괄호 속 덧말의 '…미만인 경우에는' 은 호 조건이 아니다 (국민내일배움카드 운영규정 제46조제3항, #225 리뷰)
+    assert item_case("1. 일반훈련과정: 계좌잔액에서 200만원(훈련비 지원액이 200만원 미만인 경우에는 해당 지원액)을 사용한 것으로 본다") == (None, "noCase")
+    assert read_items([{"no": 1, "text": "1. 값이 1천만원 미만인 경우: 1천원"}, {"no": 2, "text": "2. 삭제 <2025.12.16>"},
+                       {"no": 3, "text": "3. 값이 1천만원 이상인 경우: 1만원"}])["failed"] == []  # 삭제된 호는 건너뜀
+    tb = read_items([{"no": 1, "text": "1. 연 사용료가 50만원을 초과하는 경우에는 연 6회 이내"},
+                     {"no": 2, "text": "2. 연 사용료가 100만원을 초과하는 경우에는 연 12회 이내"}])
+    assert [f["reason"] for f in tb["failed"]] == ["cumulativeThreshold"]  # 누적 문턱: 구간표로 세지 않음
+    assert item_subject("1. 소송목적의 값은 1천만원 미만인 경우: 1천원") == "값"
+    rg, f = item_case("3. 초과소득월액이 100만원 이상인 경우: 100만원 이상 초과소득월액의 50퍼센트")
+    assert item_formula(f, rg) == ((0, 0, 1, 2), "linear")
     import sys, tempfile
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import klawc
