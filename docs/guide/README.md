@@ -23,11 +23,11 @@ This directory holds **human-oriented documentation for readers with no backgrou
 | 04 | [법 해석 원칙을 수학으로 옮기기](ko/04-legal-reasoning.md) | [Translating Legal Principles into Math](en/04-legal-reasoning.md) | 2026-12-10 |
 | 05 | [Lean과 증명 검사기](ko/05-lean-basics.md) | [Lean and the Proof Checker](en/05-lean-basics.md) | 2026-12-10 |
 | 06 | [파이프라인 한 바퀴](ko/06-pipeline.md) | [A Tour of the Pipeline](en/06-pipeline.md) | 2026-12-11 |
-| 07 | [구조 검사](ko/07-structure-checks.md) | [Structural Checks](en/07-structure-checks.md) | 2026-12-11 |
+| 07 | [구조 검사](ko/07-structure-checks.md) | [Structural Checks](en/07-structure-checks.md) | 2026-12-12 |
 | 08 | [문장을 읽는 법](ko/08-sentence-layer.md) | [How Sentences Are Read](en/08-sentence-layer.md) | 2026-12-10 |
 | 09 | [규범 충돌 검사와 해소](ko/09-norm-checks.md) | [Normative Conflict Checks & Resolution](en/09-norm-checks.md) | 2026-12-10 |
 | 10 | [수치 검사](ko/10-numeric-checks.md) | [Numeric Checks](en/10-numeric-checks.md) | 2026-12-10 |
-| 11 | [Lean 커널 정리 해설](ko/11-lean-kernel.md) | [Inside the Lean Kernel](en/11-lean-kernel.md) | 2026-12-10 |
+| 11 | [Lean 커널 정리 해설](ko/11-lean-kernel.md) | [Inside the Lean Kernel](en/11-lean-kernel.md) | 2026-12-12 |
 | 12 | [생성되는 Lean 코드 읽는 법](ko/12-generated-lean.md) | [Reading Generated Lean Code](en/12-generated-lean.md) | 2026-12-10 |
 | 13 | [등급과 출력 파일 읽는 법](ko/13-grades-and-outputs.md) | [Grades and Output Files](en/13-grades-and-outputs.md) | 2026-12-12 |
 | 14 | [헌법·국회법 정족수 시범판](ko/14-pilot-constitution.md) | [Constitution & National Assembly Pilot](en/14-pilot-constitution.md) | 2026-12-10 |

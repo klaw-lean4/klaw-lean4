@@ -740,3 +740,53 @@ with _tf.TemporaryDirectory() as _td:
     assert "[5000000, Local.ordinanceCap, 20000000]" in _wl_ and "[Local.evasionTimes]" in _wl_ and "[Local.facilityCap]" in _wl_, _wl_
 print("ok10")
 
+
+# --- #142: 문언 신호(M) ---
+_ts = lambda t: [(k, i) for k, i, _ in klawc.text_signals(t)]
+assert _ts("시장은 제9항제3항에 따른 신고를 받는다") == [("citeOrder", {"cite": "제9항제3항"})]
+assert _ts("「의료법」 제2호제2항제5호에 따른 사람") == [("citeOrder", {"cite": "제2호제2항제5호"})]
+assert _ts("제3조제1항제2호가목에 따른 사람") == []                        # 바른 순서
+assert _ts("별표 2 가목제8호 중 다음을 고친다") == []                      # 별표 안 구조
+assert _ts("군정법령제120호제2조는 폐지한다") == []                         # 문서 번호
+assert _ts("2008년 6월 31일까지 수립하여야 한다") == [("invalidDate", {"date": [2008, 6, 31], "text": "2008년 6월 31일"})]
+assert _ts("2023. 2. 29. 부터 시행한다")[0][1]["date"] == [2023, 2, 29] and _ts("2024. 2. 29. 부터 시행한다") == []
+assert _ts("2015년 6월 00일까지") == [] and _ts("8529. 90. 96.30 품목") == []   # 자리 표시자, 품목번호
+assert _ts("다만, 이 이 규칙 시행일부터") == [("repeatedWord", {"word": "이"})] and _ts("청장 및 및 관계자") == [("repeatedWord", {"word": "및"})]
+assert _ts("가능한 한 한 곳에 둔다") == [] and _ts("각 각 실시한다") == []      # 바른 문장, 띄어쓰기 판단
+assert _ts("「갑법」이 이 법에 어긋나면") == [] and _ts('"및" 및 "또는"') == []     # 인용부호 안
+# Python days_in 은 Lean Calendar.daysIn 과 같은 정의: 그레고리력과 대조
+import calendar as _cal
+assert all(klawc.days_in(y, m) == _cal.monthrange(y, m)[1] for y in range(1900, 2101) for m in range(1, 13))
+_sg = L("91", "신호법", [A(3000, "제3조", [P(1, "① 가."), P(2, "② 나."), P(4, "④ 다.")]),
+                        A(4000, "제4조", [P(0, "", [{"no": 1000, "text": "1.", "subs": []}, {"no": 2000, "text": "2.", "subs": []},
+                                                     {"no": 2002, "text": "2의2.", "subs": []}, {"no": 4000, "text": "4.", "subs": []}])]),
+                        A(5000, "제5조 ① 첫째 항", [P(2, "② 나."), P(3, "③ 다.")])])  # ①이 조문내용에 있음: 건너뜀 아님
+_sg["add_signals"] = [("20080101", k, i, q) for k, i, q in klawc.text_signals("2008년 6월 31일까지")]
+_sf = {(f["kind"], f["art"]): f for f in klawc.signal_faults([_sg])}
+assert _sf[("paraJump", 3000)]["msg"].endswith("② 다음 ④로 이어진다") and ("paraJump", 5000) not in _sf
+assert _sf[("itemJump", 4000)]["numbers"] == [1, 2, 4] and "제2호 다음 제4호" in _sf[("itemJump", 4000)]["msg"]   # 가지번호 2의2 는 건너뜀 아님
+assert _sf[("invalidDate", 0)]["addendum_date"] == "20080101" and all(f["grade"] == "M" for f in _sf.values())
+print("ok13")
+
+# --- #141: 벌칙이 인용한 조·항에 의무·금지 양상이 없는 경우(M) ---
+import tempfile as _tf2
+def _sem(law, art, para, mod, refs=(), subj=None, ok=True, item=0):
+    return {"law": law, "art": art, "para": para, "item": item, "ok": ok, "refs": list(refs), "text": f"{art}",
+            "ir": [{"mod": mod, "subj": subj, "conds": []}], **({"mod": mod} if mod != "DEF" else {})}
+with _tf2.TemporaryDirectory() as _td:
+    rows = [_sem("92", 1000, 0, "DEF"), _sem("92", 2000, 0, "OBL"), _sem("92", 3000, 1, "DELEG"), _sem("92", 3000, 2, "DECL"),
+            _sem("92", 6000, 0, "DEF", ok=False),
+            _sem("92", 4000, 0, "PENALTY", ["제1조"], "⟦R0⟧를 위반한 자"), _sem("92", 4000, 1, "PENALTY", ["제2조"], "⟦R0⟧를 위반한 자"),
+            _sem("92", 4000, 2, "PENALTY", ["제3조제1항"], "⟦R0⟧의 규정을 위반한 자"), _sem("92", 4000, 3, "PENALTY", ["제3조"], "⟦R0⟧를 위반한 자"),
+            _sem("92", 4000, 4, "SANCTION", ["제6조"], "⟦R0⟧를 위반한 자"), _sem("92", 4000, 5, "PENALTY", ["「갑법」제2조"], "⟦R0⟧를 위반한 자")]
+    with open(os.path.join(_td, "92.jsonl"), "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"_meta": True}) + "\n" + "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n")
+    _pt, _pst = klawc.penalty_targets(_td, [{"id": "92", "name": "벌칙시험법"}])
+# 정의만(제1조)·위임만(제3조제1항) → 후보. 의무(제2조), 서술형이 섞인 조 전체(제3조) → 아님. 형식화 실패(제6조) → 보류. 다른 법령 → 범위 밖
+assert sorted((r["target_art"], r["target_para"]) for r in _pt) == [(1000, 0), (3000, 1)], _pt
+assert _pst == {"penalty_refs": 6, "candidates": 2, "has_duty_or_other": 2, "held_failed": 1, "out_of_scope": 1}, _pst
+with _tf2.TemporaryDirectory() as _td:
+    klawc.emit_penalty_targets(_pt, _td, klawc.write_if_changed)
+    _pl = open(os.path.join(_td, "lean", "KLawC", "PenaltyTargets.lean"), encoding="utf-8").read()
+assert _pl.count("theorem target_") == 2 and "noDuty ([none] : List (Option Mod)) = true := by decide" in _pl
+print("ok14")

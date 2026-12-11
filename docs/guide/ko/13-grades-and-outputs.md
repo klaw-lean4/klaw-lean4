@@ -35,7 +35,7 @@ keywords:
 | **A** | 구조 결함 | 원문에서 추출한 조문표 위에서 Lean 커널이 확인(추출의 정확성은 커널 밖, `docs/RIGOR.md` 9절) | 없는 조·항·호·목·별표 인용, 삭제된 조·항 인용, 중복 조문, 부칙이 없는 조문 가리킴, 누진표 구간 끊김·겹침(`bracketGap`) |
 | **B** | 모든 상황에서 충돌·모순 | 조건·예외·모호성 없이 어떤 상황에서도 성립함을 커널이 증명 | 무조건 의무↔금지(`clash_all`), 같은 위원회 임기 2년 vs 3년(`disjointQ_sound`) |
 | **C** | 증인 상황에서 충돌하거나, 어떤 읽기에서 충돌 | 원자를 독립으로 볼 때 충돌하는 상황 하나(증인)를 커널이 확인. 또는 어간 일치 등 휴리스틱으로 짝지은 수치·기한·과태료 | 조건이 붙은 규범 충돌 후보, 과태료 상한 초과, 기한 모순 |
-| **M** | 기계적 신호 | 커널 증명 없음. 결함이라고 단정하지 않음 | 준용 순환, 위임 미이행 후보, 법률유보 타입 오류 후보, 정의 불일치, 누진표 경계 값 불일치(`bracketJump`), 사본 조건 갈림(`copySplit`), 부칙 시행일 둘 이상(`addendumDateClash`) |
+| **M** | 기계적 신호 | 커널 증명 없음. 결함이라고 단정하지 않음 | 준용 순환, 위임 미이행 후보, 법률유보 타입 오류 후보, 정의 불일치, 누진표 경계 값 불일치(`bracketJump`), 사본 조건 갈림(`copySplit`), 부칙 시행일 둘 이상(`addendumDateClash`), 문언 신호(`citeOrder`·`invalidDate`·`repeatedWord`·`paraJump`·`itemJump`), 벌칙이 인용한 조·항에 의무·금지 없음(`penaltyTargetNoDuty`) |
 
 기억할 점 두 가지가 있습니다.
 
@@ -57,6 +57,7 @@ keywords:
 | `quantity_conflicts.jsonl` | 수치 불일치 후보 (B·C) |
 | `definition_conflicts.jsonl` | 같은 가족·범위의 정의 차이 (M) |
 | `typing.jsonl` | 법률유보 타입 오류 후보 (M) |
+| `penalty_targets.jsonl` | 벌칙·과태료 문장이 "…을 위반한"으로 가리키는 같은 법 조·항의 모든 읽기에 의무·금지 양상이 없는 경우 (M). 집계(보류·범위 밖 포함)는 `coverage.json`의 `penalty_targets` |
 | `fines.jsonl` | 검사한 과태료 금액과 상한 목록 (상한 초과는 C; 별표 행은 `row`, `row_caps`, `src`, `amb_reason`, `para_fallback`으로 근거를 기록) |
 | `farkas_conflicts.jsonl` | 기한 모순 후보 (C)과 Farkas 승수 `lam` |
 | `brackets.jsonl` | 누진 구간표 형식화 결과와 `bracketGap`(A)·`bracketJump`(M) |
