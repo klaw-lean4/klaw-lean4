@@ -193,6 +193,11 @@ impl<'g> Builder<'g> {
 
 /// 어절 격자: `lattice[m]`은 어절 `m`의 품사(기호 번호) 후보 목록입니다.
 pub fn recognize<'g>(g: &'g Grammar, lattice: &[Vec<usize>], start: usize) -> Result<Chart<'g>, Error> {
+    recognize_with(g, lattice, start, true)
+}
+
+/// `prune` 이 거짓이면 요구 마스크로 예측을 줄이지 않습니다. 닫힘 인증서(`closed`)는 이 차트로 냅니다.
+pub fn recognize_with<'g>(g: &'g Grammar, lattice: &[Vec<usize>], start: usize, prune: bool) -> Result<Chart<'g>, Error> {
     let n = lattice.len();
     if n > g.limits.max_len {
         return Err(Error::LatticeLen(n));
@@ -212,6 +217,9 @@ pub fn recognize<'g>(g: &'g Grammar, lattice: &[Vec<usize>], start: usize) -> Re
     let mut suffix = vec![0u64; n + 1];
     for k in (0..n).rev() {
         suffix[k] = suffix[k + 1] | pos[k];
+    }
+    if !prune {
+        suffix = vec![u64::MAX; n + 1];
     }
     let size = (n + 1) * g.rules.len() * (g.limits.max_rhs + 1) * (n + 1);
     let mut b = Builder {
@@ -544,4 +552,44 @@ pub fn lean_cert(g: &Grammar, lattice: &[Vec<usize>], cert: &[(Item, Just)]) -> 
     }
     cs.push(']');
     (gs, ls, cs)
+}
+
+/// Lean `closed` 를 그대로 옮긴 검사(시험용). 실패하면 걸린 항목 번호.
+pub fn check_closed(g: &Grammar, lattice: &[Vec<usize>], start: usize, items: &[Item]) -> Result<(), String> {
+    use std::collections::HashSet;
+    let set: HashSet<(usize, usize, usize, usize)> = items.iter().map(|i| (i.k, i.ri, i.dot, i.org)).collect();
+    let has = |k, ri, dot, org| set.contains(&(k, ri, dot, org));
+    if g.rules.iter().any(|r| !g.is_nonterm(r.lhs)) {
+        return Err("좌변이 단말인 규칙".into());
+    }
+    for (ri, r) in g.rules.iter().enumerate() {
+        if r.lhs == start && !has(0, ri, 0, 0) {
+            return Err(format!("시작 예측 없음: 규칙 {ri}"));
+        }
+    }
+    for (x, it) in items.iter().enumerate() {
+        let r = &g.rules[it.ri];
+        match r.rhs.get(it.dot) {
+            Some(&s) if g.is_nonterm(s) => {
+                for &rj in &g.by_lhs[s] {
+                    if !has(it.k, rj, 0, it.k) {
+                        return Err(format!("예측 빠짐: 항목 {x}"));
+                    }
+                }
+            }
+            Some(&s) => {
+                if lattice.get(it.k).map_or(false, |c| c.contains(&s)) && !has(it.k + 1, it.ri, it.dot + 1, it.org) {
+                    return Err(format!("읽기 빠짐: 항목 {x}"));
+                }
+            }
+            None => {
+                for p in items.iter().filter(|p| p.k == it.org) {
+                    if g.rules[p.ri].rhs.get(p.dot) == Some(&r.lhs) && !has(it.k, p.ri, p.dot + 1, p.org) {
+                        return Err(format!("완성 빠짐: 항목 {x}"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }

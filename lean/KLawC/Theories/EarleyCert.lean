@@ -188,6 +188,161 @@ theorem parsed_of_valid (g : Gram) (lat : Lat) (es : List Entry) (hv : valid g l
   rw [hdot, List.take_length, horg] at hseq
   exact Gen.rule (rule_mem_of_getElem? hr) hseq
 
+/-! ## 닫힘과 완전성
+
+항목 목록 `S` 가 Earley 규칙(시작, 예측, 읽기, 완성)에 닫혀 있으면, 문법이 허락하는 모든 덮음이
+`S` 에 완성 항목으로 나타난다(`complete_of_closed`). 파서가 "이 문장은 읽히지 않는다"거나
+"읽기는 이것뿐이다"라고 할 때 그 근거가 된다. 여기서는 요구 마스크로 예측을 줄이지 않은 차트를 다룬다.
+-/
+
+/-- `S` 가 Earley 규칙에 닫혀 있는가(결정 함수). -/
+def closed (g : Gram) (lat : Lat) (start : Nat) (S : List Item) : Bool :=
+  g.rules.all (fun r => g.isNT r.lhs) &&
+  (List.range g.rules.length).all (fun ri =>
+    match g.rules[ri]? with
+    | some r => r.lhs != start || S.contains ⟨0, ri, 0, 0⟩
+    | none => true) &&
+  S.all (fun it =>
+    match g.rules[it.ri]? with
+    | none => true
+    | some r =>
+      match r.rhs[it.dot]? with
+      | some s =>
+        if g.isNT s then
+          (List.range g.rules.length).all (fun rj =>
+            match g.rules[rj]? with
+            | some r' => r'.lhs != s || S.contains ⟨it.k, rj, 0, it.k⟩
+            | none => true)
+        else
+          !(lat.getD it.k []).contains s || S.contains ⟨it.k + 1, it.ri, it.dot + 1, it.org⟩
+      | none =>
+        S.all (fun p =>
+          p.k != it.org ||
+          (match g.rules[p.ri]? with
+           | some rp => rp.rhs[p.dot]? != some r.lhs
+           | none => true) ||
+          S.contains ⟨it.k, p.ri, p.dot + 1, p.org⟩))
+
+section Closed
+variable {g : Gram} {lat : Lat} {start : Nat} {S : List Item}
+
+theorem closed_lhs_nt (h : closed g lat start S = true) {r : Rule} (hr : r ∈ g.rules) :
+    g.isNT r.lhs = true := by
+  unfold closed at h
+  simp only [Bool.and_eq_true, List.all_eq_true] at h
+  exact h.1.1 r hr
+
+theorem closed_init (h : closed g lat start S = true) {ri : Nat} {r : Rule}
+    (hr : g.rules[ri]? = some r) (hs : r.lhs = start) : (⟨0, ri, 0, 0⟩ : Item) ∈ S := by
+  unfold closed at h
+  simp only [Bool.and_eq_true, List.all_eq_true, List.mem_range] at h
+  have hi : ri < g.rules.length := (List.getElem?_eq_some_iff.mp hr).1
+  have := h.1.2 ri hi
+  rw [hr] at this
+  simpa [hs] using this
+
+theorem closed_item (h : closed g lat start S = true) {it : Item} (hit : it ∈ S) {r : Rule}
+    (hr : g.rules[it.ri]? = some r) :
+    (∀ s, r.rhs[it.dot]? = some s → g.isNT s = true →
+        ∀ rj r', g.rules[rj]? = some r' → r'.lhs = s → (⟨it.k, rj, 0, it.k⟩ : Item) ∈ S) ∧
+    (∀ s, r.rhs[it.dot]? = some s → g.isNT s = false → s ∈ lat.getD it.k [] →
+        (⟨it.k + 1, it.ri, it.dot + 1, it.org⟩ : Item) ∈ S) ∧
+    (r.rhs[it.dot]? = none → ∀ p ∈ S, p.k = it.org → ∀ rp, g.rules[p.ri]? = some rp →
+        rp.rhs[p.dot]? = some r.lhs → (⟨it.k, p.ri, p.dot + 1, p.org⟩ : Item) ∈ S) := by
+  unfold closed at h
+  simp only [Bool.and_eq_true, List.all_eq_true] at h
+  have h2 := h.2 it hit
+  rw [hr] at h2
+  simp only at h2
+  refine ⟨?_, ?_, ?_⟩
+  · intro s hs hnt rj r' hr' hl
+    rw [hs] at h2
+    simp only [hnt, ↓reduceIte, List.all_eq_true, List.mem_range] at h2
+    have hj : rj < g.rules.length := (List.getElem?_eq_some_iff.mp hr').1
+    have := h2 rj hj
+    rw [hr'] at this
+    simpa [hl] using this
+  · intro s hs hnt hm
+    rw [hs] at h2
+    simp only [hnt] at h2
+    simp at h2
+    rcases h2 with h2 | h2
+    · exact absurd (by simpa using hm) h2
+    · exact h2
+  · intro hn p hp hpk rp hrp hget
+    rw [hn] at h2
+    simp only [List.all_eq_true] at h2
+    have := h2 p hp
+    rw [hrp] at this
+    simpa [hpk, hget] using this
+
+/-- 점 앞 `d` 개를 이미 읽은 항목에서, 다음 기호들이 `[m, j)` 를 덮으면 점을 끝까지 옮긴 항목이 있다. -/
+theorem take_append_getElem {l : List Nat} {d : Nat} {s : Nat} {rest : List Nat}
+    (h : l.drop d = s :: rest) : l[d]? = some s := by
+  have : (l.drop d)[0]? = some s := by rw [h]; rfl
+  simpa using this
+
+mutual
+/-- `S` 의 항목이 기다리는 기호가 `[k, j)` 를 덮으면, 점을 넘긴 항목이 `S` 에 있다. -/
+theorem advance (hc : closed g lat start S = true) {s k j : Nat} (hg : Gen g lat s k j) :
+    ∀ (it : Item) (r : Rule), it ∈ S → g.rules[it.ri]? = some r → r.rhs[it.dot]? = some s → it.k = k →
+      (⟨j, it.ri, it.dot + 1, it.org⟩ : Item) ∈ S := by
+  intro it r hit hr hs hk
+  match hg with
+  | .term hnt hm =>
+    have := (closed_item hc hit hr).2.1 s hs hnt (by rw [hk]; exact hm)
+    rw [hk] at this
+    exact this
+  | .rule (r := r') hmem hseq =>
+    obtain ⟨rj, hrj⟩ := List.mem_iff_getElem?.mp hmem
+    have hnt : g.isNT r'.lhs = true := closed_lhs_nt hc hmem
+    have hpred := (closed_item hc hit hr).1 r'.lhs hs hnt rj r' hrj rfl
+    rw [hk] at hpred
+    have hfull := prefix_in hc hseq rj r' hrj (List.prefix_refl _) hpred
+    exact (closed_item hc hfull hrj).2.2 (by simp) it hit hk r hr hs
+/-- 규칙 `rj` 의 우변 접두 `xs` 가 `[k, m)` 를 덮으면 항목 `(m, rj, |xs|, k)` 가 `S` 에 있다. -/
+theorem prefix_in (hc : closed g lat start S = true) {xs : List Nat} {k m : Nat} (hq : GenSeq g lat xs k m) :
+    ∀ (rj : Nat) (r : Rule), g.rules[rj]? = some r → xs <+: r.rhs → (⟨k, rj, 0, k⟩ : Item) ∈ S →
+      (⟨m, rj, xs.length, k⟩ : Item) ∈ S := by
+  intro rj r hr hpre h0
+  match hq with
+  | .nil => simpa using h0
+  | .snoc (xs := ys) (s := s) (k := m') hys hgs =>
+    have hpre' : ys <+: r.rhs := (List.prefix_append ys [s]).trans hpre
+    have ih := prefix_in hc hys rj r hr hpre' h0
+    have hs : r.rhs[ys.length]? = some s := by
+      obtain ⟨t, ht⟩ := hpre
+      rw [← ht]
+      simp
+    have := advance hc hgs ⟨m', rj, ys.length, k⟩ r ih hr hs rfl
+    simpa using this
+end
+
+/-- 완전성: 닫힌 `S` 에는 시작 기호가 `[0, n)` 을 덮는 모든 방법의 완성 항목이 있다. -/
+theorem complete_of_closed (hc : closed g lat start S = true) {n : Nat} (hnt : g.isNT start = true)
+    (hg : Gen g lat start 0 n) :
+    ∃ ri r, g.rules[ri]? = some r ∧ r.lhs = start ∧ (⟨n, ri, r.rhs.length, 0⟩ : Item) ∈ S := by
+  match hg with
+  | .term hnt' _ => rw [hnt] at hnt'; cases hnt'
+  | .rule (r := r) hmem hseq =>
+    obtain ⟨ri, hri⟩ := List.mem_iff_getElem?.mp hmem
+    exact ⟨ri, r, hri, rfl, prefix_in hc hseq ri r hri (List.prefix_refl _) (closed_init hc hri rfl)⟩
+
+/-- 따름 정리(형식화 실패의 근거): 닫힌 `S` 에 시작 기호의 완성 항목이 없으면, 문법은 그 문장을 읽지 못한다. -/
+theorem not_parsed_of_closed (hc : closed g lat start S = true) {n : Nat} (hnt : g.isNT start = true)
+    (hnone : S.all (fun it => it.k != n || it.org != 0 || it.ri ≥ g.rules.length ||
+        (match g.rules[it.ri]? with
+         | some r => r.lhs != start || it.dot != r.rhs.length
+         | none => true)) = true) :
+    ¬ Gen g lat start 0 n := by
+  intro hg
+  obtain ⟨ri, r, hr, hl, hm⟩ := complete_of_closed hc hnt hg
+  have := List.all_eq_true.mp hnone _ hm
+  have hi : ri < g.rules.length := (List.getElem?_eq_some_iff.mp hr).1
+  simp [hr, hl, Nat.not_le.mpr hi] at this
+
+end Closed
+
 /-! ## 작은 예: `S → a S | a`, 입력 `a a` -/
 
 def exG : Gram := { rules := [⟨0, [1, 0]⟩, ⟨0, [1]⟩], nonterm := [true, false] }
@@ -203,5 +358,14 @@ example : valid exG exLat exCert = true := by decide
 
 example : Gen exG exLat 0 0 2 :=
   parsed_of_valid exG exLat exCert (by decide) 8 _ rfl ⟨0, [1, 0]⟩ rfl rfl rfl
+
+/-- 읽지 못하는 입력 `a b`(b 는 문법에 없는 품사 2): 닫힌 차트에 완성 항목이 없다. -/
+def exG2 : Gram := { rules := [⟨0, [1, 0]⟩, ⟨0, [1]⟩], nonterm := [true, false, false] }
+def exLat2 : Lat := [[1], [2]]
+def exChart2 : List Item :=
+  [⟨0, 0, 0, 0⟩, ⟨0, 1, 0, 0⟩, ⟨1, 0, 1, 0⟩, ⟨1, 1, 1, 0⟩, ⟨1, 0, 0, 1⟩, ⟨1, 1, 0, 1⟩]
+
+example : ¬ Gen exG2 exLat2 0 0 2 :=
+  not_parsed_of_closed (S := exChart2) (by decide) rfl (by decide)
 
 end KLawC.EarleyCert

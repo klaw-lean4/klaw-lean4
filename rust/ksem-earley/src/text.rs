@@ -79,7 +79,13 @@ pub fn run_with(input: &str, limits: Limits, cert: bool) -> Result<String, Strin
                         Err(i) => format!("bad@{i}"),
                     };
                     let pruned = crate::root_index(&c, &ct, start).map_or(0, |r| crate::prune_certificate(&ct, r).len());
-                    writeln!(out, "C {} {} {} {}", ct.len(), missing, st, pruned).unwrap();
+                    let full = crate::recognize_with(gr, &lat, start, false).map_err(|e| format!("{e:?}"))?;
+                    let cl = match crate::check_closed(gr, &lat, start, &full.items) {
+                        Ok(()) => "closed".to_string(),
+                        Err(e) => e.replace(' ', "_"),
+                    };
+                    let same = full.parsed(start) == c.parsed(start);
+                    writeln!(out, "C {} {} {} {} {} {} {}", ct.len(), missing, st, pruned, full.items.len(), cl, same).unwrap();
                     if let Ok(dir) = std::env::var("KSEM_CERT_LEAN_DIR") {
                         if let Some(r) = crate::root_index(&c, &ct, start) {
                             let pc = crate::prune_certificate(&ct, r);

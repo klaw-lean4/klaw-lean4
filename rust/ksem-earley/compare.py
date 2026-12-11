@@ -114,8 +114,12 @@ def main():
         pr = sorted(int(c[4]) for c in cs if int(c[4]) > 0)
         if pr:
             print(f"줄인 인증서(파싱된 {len(pr)}문장): 중앙값 {pr[len(pr)//2]}, 최대 {pr[-1]}")
+        notc = sum(1 for c in cs if c[6] != "closed")
+        diff = sum(1 for c in cs if c[7] != "true")
+        fl = sorted(int(c[5]) for c in cs)
+        print(f"닫힘(줄이지 않은 차트): 닫히지 않음 {notc}, 파싱 여부 다름 {diff}, 항목 중앙값 {fl[len(fl)//2]}, 최대 {fl[-1]}")
         print(f"인증서: 문장 {len(cs)}개, 항목 {items}개, 근거 없음 {miss}, 검사 실패 {badc}, 문장당 최대 {max(int(c[1]) for c in cs)}")
-        sys.exit(1 if miss or badc else 0)
+        sys.exit(1 if miss or badc or notc or diff else 0)
     res = subprocess.run([str(BIN)], input="\n".join(inp) + "\n", capture_output=True, text=True, check=True)
     rl = res.stdout.splitlines()
     pos = bad = ok_n = 0
