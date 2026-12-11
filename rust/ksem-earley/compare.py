@@ -95,6 +95,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("paths", nargs="+")
     ap.add_argument("--limit", type=int, default=50)
+    ap.add_argument("--cert", action="store_true", help="문장마다 인증서를 만들어 시험용 검사기로 확인")
     a = ap.parse_args()
     if ksem._C_FAST is None or not hasattr(ksem._C_FAST, "parse_dag"):
         sys.exit("C 확장이 없다")
@@ -104,6 +105,17 @@ def main():
         inp.append(f"S {start}")
         inp += ["L " + " ".join(str(t) for t, _ in cell) for cell in lat]
         inp.append("E")
+    if a.cert:
+        res = subprocess.run([str(BIN), "--cert"], input="\n".join(inp) + "\n", capture_output=True, text=True, check=True)
+        cs = [l.split() for l in res.stdout.splitlines() if l.startswith("C ")]
+        items = sum(int(c[1]) for c in cs)
+        miss = sum(int(c[2]) for c in cs)
+        badc = sum(1 for c in cs if c[3] != "ok")
+        pr = sorted(int(c[4]) for c in cs if int(c[4]) > 0)
+        if pr:
+            print(f"줄인 인증서(파싱된 {len(pr)}문장): 중앙값 {pr[len(pr)//2]}, 최대 {pr[-1]}")
+        print(f"인증서: 문장 {len(cs)}개, 항목 {items}개, 근거 없음 {miss}, 검사 실패 {badc}, 문장당 최대 {max(int(c[1]) for c in cs)}")
+        sys.exit(1 if miss or badc else 0)
     res = subprocess.run([str(BIN)], input="\n".join(inp) + "\n", capture_output=True, text=True, check=True)
     rl = res.stdout.splitlines()
     pos = bad = ok_n = 0

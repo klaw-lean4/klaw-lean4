@@ -36,3 +36,20 @@ fn limits_are_errors_not_truncation() {
     assert!(Grammar::new(2, 1, 0, many, None, None, Limits::default()).is_err());
     assert_eq!(Grammar::new(65, 1, 0, vec![], None, None, Limits::default()).err(), Some(Error::NumSyms));
 }
+
+#[test]
+fn certificate_checks() {
+    let g = g();
+    let lat = vec![vec![1]; 4];
+    let c = recognize(&g, &lat, 0).unwrap();
+    let (cert, missing) = certificate(&c);
+    assert_eq!(missing, 0);
+    assert_eq!(cert.len(), c.items.len());
+    assert_eq!(check_certificate(&g, &lat, &cert), Ok(()));
+    // 근거를 하나 망가뜨리면 검사가 잡는다.
+    let mut bad = cert.clone();
+    if let Some(e) = bad.iter_mut().find(|e| matches!(e.1, Just::Scan(_))) {
+        e.0.k += 1;
+    }
+    assert!(check_certificate(&g, &lat, &bad).is_err());
+}

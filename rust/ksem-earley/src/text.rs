@@ -27,6 +27,11 @@ fn o(v: Option<usize>) -> String {
 
 /// 입력 전체를 읽어 문장마다 결과를 이어 붙인 문자열을 돌려줍니다.
 pub fn run(input: &str, limits: Limits) -> Result<String, String> {
+    run_with(input, limits, false)
+}
+
+/// `cert` 이면 문장마다 인증서를 만들고 시험용 검사기로 확인한 줄(`C <항목 수> <근거 없음> <ok|bad@자리>`)을 덧붙입니다.
+pub fn run_with(input: &str, limits: Limits, cert: bool) -> Result<String, String> {
     let mut lines = input.lines();
     let head = lines.next().ok_or("빈 입력")?;
     let mut w = head.split_whitespace();
@@ -67,6 +72,29 @@ pub fn run(input: &str, limits: Limits) -> Result<String, String> {
             Some("E") => {
                 let gr = g.as_ref().ok_or("S 없이 E")?;
                 let c = recognize(gr, &lat, start).map_err(|e| format!("인식 오류: {e:?}"))?;
+                if cert {
+                    let (ct, missing) = crate::certificate(&c);
+                    let st = match crate::check_certificate(gr, &lat, &ct) {
+                        Ok(()) => "ok".to_string(),
+                        Err(i) => format!("bad@{i}"),
+                    };
+                    let pruned = crate::root_index(&c, &ct, start).map_or(0, |r| crate::prune_certificate(&ct, r).len());
+                    writeln!(out, "C {} {} {} {}", ct.len(), missing, st, pruned).unwrap();
+                    if let Ok(dir) = std::env::var("KSEM_CERT_LEAN_DIR") {
+                        if let Some(r) = crate::root_index(&c, &ct, start) {
+                            let pc = crate::prune_certificate(&ct, r);
+                            if crate::check_certificate(gr, &lat, &pc).is_err() {
+                                return Err("줄인 인증서 검사 실패".into());
+                            }
+                            let (gs, ls, cs) = crate::lean_cert(gr, &lat, &pc);
+                            let idx = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
+                            let body = format!(
+                                "import KLawC.Theories.EarleyCert\nopen KLawC.EarleyCert\nset_option maxRecDepth 100000\n\ndef g : Gram := {gs}\ndef lat : Lat := {ls}\ndef cert : List Entry := {cs}\n\nexample : valid g lat cert = true := by decide\n"
+                            );
+                            std::fs::write(format!("{dir}/Cert{idx:05}.lean"), body).map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
                 if !c.parsed(start) {
                     writeln!(out, "NO {}", c.best_prefix()).unwrap();
                     continue;

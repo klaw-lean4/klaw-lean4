@@ -4,7 +4,8 @@ use std::io::{Read, Write};
 fn main() {
     let mut s = String::new();
     std::io::stdin().read_to_string(&mut s).expect("표준 입력");
-    match ksem_earley::text::run(&s, ksem_earley::Limits::default()) {
+    let cert = std::env::args().any(|a| a == "--cert");
+    match ksem_earley::text::run_with(&s, ksem_earley::Limits::default(), cert) {
         Ok(o) => std::io::stdout().write_all(o.as_bytes()).expect("표준 출력"),
         Err(e) => {
             eprintln!("{e}");

@@ -370,3 +370,178 @@ pub fn extract_dag(c: &Chart, start: usize) -> Dag {
     }
     dag
 }
+
+/// 인증서 항목의 근거(Lean `KLawC.EarleyCert.Just`와 같은 꼴). 번호는 인증서 안의 앞선 자리.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Just {
+    Pred,
+    Scan(usize),
+    Comp(usize, usize),
+}
+
+/// 차트를 Lean 이 검사할 인증서로 바꿉니다. 항목마다 근거 하나를 고르고, 근거가 가리키는
+/// 항목이 늘 앞에 오도록 늘어놓습니다. 근거를 찾지 못한 항목은 넣지 않습니다
+/// (인식기가 맞다면 없어야 하며, 그 수를 함께 돌려줍니다).
+pub fn certificate(c: &Chart) -> (Vec<(Item, Just)>, usize) {
+    let g = c.g;
+    let nitems = c.items.len();
+    let mut pos: Vec<Option<usize>> = vec![None; nitems];
+    let mut out: Vec<(Item, Just)> = Vec::with_capacity(nitems);
+    // 완성 항목 찾기: (기호, 시작, 끝) → 차트 번호들
+    let completed = |sym: usize, i: usize, j: usize| -> Vec<usize> {
+        g.by_lhs[sym]
+            .iter()
+            .filter_map(|&ri| c.slot(j, ri, g.rules[ri].rhs.len(), i))
+            .collect()
+    };
+    loop {
+        let mut progress = false;
+        for id in 0..nitems {
+            if pos[id].is_some() {
+                continue;
+            }
+            let it = &c.items[id];
+            let just = if it.dot == 0 {
+                Some(Just::Pred)
+            } else {
+                let mut found = None;
+                for e in &it.bps {
+                    let Some(p) = c.slot(e.m, it.ri, it.dot - 1, it.org) else { continue };
+                    let Some(pp) = pos[p] else { continue };
+                    match e.stem {
+                        Some(_) => {
+                            found = Some(Just::Scan(pp));
+                        }
+                        None => {
+                            if let Some(cc) = completed(e.sym, e.m, it.k).into_iter().find_map(|x| pos[x]) {
+                                found = Some(Just::Comp(pp, cc));
+                            }
+                        }
+                    }
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                found
+            };
+            if let Some(j) = just {
+                pos[id] = Some(out.len());
+                out.push((it.clone(), j));
+                progress = true;
+            }
+        }
+        if !progress || out.len() == nitems {
+            break;
+        }
+    }
+    let missing = nitems - out.len();
+    (out, missing)
+}
+
+/// Lean `okAt` 을 그대로 옮긴 검사(시험용, 신뢰 기반이 아님).
+pub fn check_certificate(g: &Grammar, lattice: &[Vec<usize>], cert: &[(Item, Just)]) -> Result<(), usize> {
+    for (idx, (it, j)) in cert.iter().enumerate() {
+        let Some(r) = g.rules.get(it.ri) else { return Err(idx) };
+        let ok = match *j {
+            Just::Pred => it.dot == 0 && it.k == it.org,
+            Just::Scan(p) => {
+                p < idx && {
+                    let ep = &cert[p].0;
+                    ep.ri == it.ri && ep.org == it.org && ep.dot + 1 == it.dot && ep.k + 1 == it.k
+                        && r.rhs.get(ep.dot).map_or(false, |&s| {
+                            !g.is_nonterm(s) && lattice.get(ep.k).map_or(false, |cell| cell.contains(&s))
+                        })
+                }
+            }
+            Just::Comp(p, cc) => {
+                p < idx && cc < idx && {
+                    let (ep, ec) = (&cert[p].0, &cert[cc].0);
+                    ep.ri == it.ri && ep.org == it.org && ep.dot + 1 == it.dot && ec.org == ep.k && ec.k == it.k
+                        && g.rules.get(ec.ri).map_or(false, |rc| {
+                            ec.dot == rc.rhs.len() && r.rhs.get(ep.dot) == Some(&rc.lhs)
+                        })
+                }
+            }
+        };
+        if !ok {
+            return Err(idx);
+        }
+    }
+    Ok(())
+}
+
+/// 인증서에서 `root` 자리 항목이 기대는 항목만 남깁니다(순서와 근거 번호는 다시 매김).
+/// "파싱됐다"를 확인하는 데는 이것으로 충분합니다.
+pub fn prune_certificate(cert: &[(Item, Just)], root: usize) -> Vec<(Item, Just)> {
+    let mut need = vec![false; cert.len()];
+    need[root] = true;
+    for idx in (0..=root).rev() {
+        if !need[idx] {
+            continue;
+        }
+        match cert[idx].1 {
+            Just::Pred => {}
+            Just::Scan(p) => need[p] = true,
+            Just::Comp(p, c) => {
+                need[p] = true;
+                need[c] = true;
+            }
+        }
+    }
+    let mut map = vec![usize::MAX; cert.len()];
+    let mut out = Vec::new();
+    for idx in 0..=root {
+        if need[idx] {
+            map[idx] = out.len();
+            let j = match cert[idx].1 {
+                Just::Pred => Just::Pred,
+                Just::Scan(p) => Just::Scan(map[p]),
+                Just::Comp(p, c) => Just::Comp(map[p], map[c]),
+            };
+            out.push((cert[idx].0.clone(), j));
+        }
+    }
+    out
+}
+
+/// 시작 기호의 완성 항목 `(n, ri, |rhs|, 0)` 이 인증서 몇째 자리에 있는지.
+pub fn root_index(c: &Chart, cert: &[(Item, Just)], start: usize) -> Option<usize> {
+    cert.iter().position(|(it, _)| {
+        it.k == c.n && it.org == 0 && c.g.rules[it.ri].lhs == start && it.dot == c.g.rules[it.ri].rhs.len()
+    })
+}
+
+/// 인증서를 Lean 식으로 씁니다(`KLawC.EarleyCert` 의 `Gram`, `Lat`, `List Entry`).
+pub fn lean_cert(g: &Grammar, lattice: &[Vec<usize>], cert: &[(Item, Just)]) -> (String, String, String) {
+    use std::fmt::Write;
+    let mut gs = String::from("{ rules := [");
+    for (i, r) in g.rules.iter().enumerate() {
+        if i > 0 {
+            gs.push_str(", ");
+        }
+        write!(gs, "⟨{}, {:?}⟩", r.lhs, r.rhs).unwrap();
+    }
+    gs.push_str("], nonterm := [");
+    for s in 0..g.num_syms {
+        if s > 0 {
+            gs.push_str(", ");
+        }
+        gs.push_str(if g.is_nonterm(s) { "true" } else { "false" });
+    }
+    gs.push_str("] }");
+    let ls = format!("{:?}", lattice);
+    let mut cs = String::from("[");
+    for (i, (it, j)) in cert.iter().enumerate() {
+        if i > 0 {
+            cs.push_str(",\n  ");
+        }
+        let js = match j {
+            Just::Pred => ".pred".to_string(),
+            Just::Scan(p) => format!("(.scan {p})"),
+            Just::Comp(p, c) => format!("(.comp {p} {c})"),
+        };
+        write!(cs, "⟨⟨{}, {}, {}, {}⟩, {}⟩", it.k, it.ri, it.dot, it.org, js).unwrap();
+    }
+    cs.push(']');
+    (gs, ls, cs)
+}
