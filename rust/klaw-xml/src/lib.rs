@@ -1,0 +1,886 @@
+//! klaw-xml: `ksem/klawc.py` 의 `parse_law_xml` 을 Rust 로 옮긴 것.
+//!
+//! 같은 XML 을 넣으면 파이썬이 돌려주는 dict 와 키·키 순서·값·형(정수/참거짓/문자열)이
+//! 모두 같은 JSON 을 낸다. 비교는 `compare.py` 가 한다.
+
+mod dom;
+pub mod py;
+mod pytables;
+
+use py::{is_decimal, isdigit, mul1000_add, norm, prefix_chars, py_int, strip, Int};
+use regex::Regex;
+use dom::{Dom, El};
+use sha2::{Digest, Sha256};
+use std::sync::OnceLock;
+
+// ------------------------------------------------------------ 상수 (klawc.py 와 같은 이름)
+
+const CIRCLED: &str = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳㉑㉒㉓㉔㉕㉖㉗㉘㉙㉚㉛㉜㉝㉞㉟㊱㊲㊳㊴㊵㊶㊷㊸㊹㊺㊻㊼㊽㊾㊿";
+const GANADA: &str = "가나다라마바사아자차카타파하";
+const INFO_TAGS: &[&str] = &["기본정보", "자치법규기본정보", "행정규칙기본정보"];
+const ID_TAGS: &[&str] = &["법령ID", "자치법규ID", "행정규칙ID", "법령일련번호", "자치법규일련번호", "행정규칙일련번호"];
+const NAME_TAGS: &[&str] = &["법령명_한글", "법령명한글", "자치법규명", "행정규칙명", "법령명"];
+const KIND_TAGS: &[&str] = &["법종구분", "자치법규종류", "행정규칙종류", "법령구분명"];
+const EFF_TAGS: &[&str] = &["시행일자", "시행일자_", "발령일자"];
+const BODY_TAGS: &[&str] = &["조문내용", "조내용", "항내용", "호내용", "목내용"];
+
+/// `CIRCLED.get(c, default)`
+fn circled(c: &str, default: i64) -> i64 {
+    let mut it = c.chars();
+    if let (Some(ch), None) = (it.next(), it.next()) {
+        if let Some(i) = CIRCLED.chars().position(|x| x == ch) {
+            return i as i64 + 1;
+        }
+    }
+    default
+}
+
+/// `GANADA.index(mm) + 1 if mm in GANADA else 0`. mm 은 `[:1]` 이므로 빈 문자열일 수 있고,
+/// 파이썬에서 `"" in GANADA` 는 True, `GANADA.index("")` 는 0 이다 → 1.
+fn ganada(mm: &str) -> i64 {
+    match mm.chars().next() {
+        None => 1,
+        Some(ch) => GANADA.chars().position(|x| x == ch).map(|i| i as i64 + 1).unwrap_or(0),
+    }
+}
+
+/// 원문자 범위 [①-⑳㉑-㉟㊱-㊿] (PARA_SPLIT)
+fn is_para_mark(c: char) -> bool {
+    matches!(c, '\u{2460}'..='\u{2473}' | '\u{3251}'..='\u{325F}' | '\u{32B1}'..='\u{32BF}')
+}
+
+struct Rx {
+    /// ART_SPLIT 의 앞보기 본문: 줄 첫머리에서 고정해 맞춘다
+    art_split: Regex,
+    /// ITEM_SPLIT 의 앞보기 본문
+    item_split: Regex,
+    para_item_head: Regex,
+    art_text_head: Regex,
+    item_no: Regex,
+    deleted: Regex,
+    lead_circled: Regex,
+}
+
+fn rx() -> &'static Rx {
+    static R: OnceLock<Rx> = OnceLock::new();
+    R.get_or_init(|| {
+        let s = format!("[{}]", py::space_class());
+        let d = format!("[{}]", py::decimal_class());
+        let mk = |p: String| Regex::new(&p).unwrap();
+        Rx {
+            // (?m)(?=^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s*(?:\(|\s|$))
+            art_split: mk(format!(r"(?m)\A{s}*제{s}*{d}+{s}*조(?:{s}*의{s}*{d}+)?{s}*(?:\(|{s}|$)")),
+            // (?m)(?=^\s*\d+(?:의\d+)?\.\s)
+            item_split: mk(format!(r"\A{s}*{d}+(?:의{d}+)?\.{s}")),
+            // \s*(\d+)(?:의(\d+))?\.
+            para_item_head: mk(format!(r"\A{s}*({d}+)(?:의({d}+))?\.")),
+            // 제\s*(\d+)\s*조(?:\s*의\s*(\d+))?\s*(?:\(([^)]*)\))?
+            art_text_head: mk(format!(r"\A제{s}*({d}+){s}*조(?:{s}*의{s}*({d}+))?{s}*(?:\(([^)]*)\))?")),
+            // (\d+)(?:의(\d+))?
+            item_no: mk(format!(r"\A({d}+)(?:의({d}+))?")),
+            // ^\s*(제\d+조(의\d+)?\s*)?삭제\s*(<|〈|\[|$)   — 파이썬 $ 는 끝, 또는 끝의 줄바꿈 바로 앞
+            deleted: mk(format!(r"\A{s}*(?:제{d}+조(?:의{d}+)?{s}*)?삭제{s}*(?:<|〈|\[|\n?\z)")),
+            // ^[①-㊿]\s*
+            lead_circled: mk(format!(r"\A[\x{{2460}}-\x{{32BF}}]{s}*")),
+        }
+    })
+}
+
+fn deleted(s: &str) -> bool {
+    rx().deleted.is_match(s)
+}
+
+fn strip_lead_circled(s: &str) -> &str {
+    match rx().lead_circled.find(s) {
+        Some(m) => &s[m.end()..],
+        None => s,
+    }
+}
+
+/// `re.split(lookahead, text)` (파이썬 3.7+): 앞보기가 맞는 자리마다 자른다. 0 에서 맞으면 첫 조각은 "".
+/// `line_start` 이면 앞보기가 `^`(MULTILINE) 로 시작하므로 줄 첫머리만 후보로 본다.
+fn split_lookahead<'a>(text: &'a str, at: impl Fn(&'a str, usize) -> bool, line_start: bool) -> Vec<&'a str> {
+    let mut cuts = Vec::new();
+    if line_start {
+        if at(text, 0) {
+            cuts.push(0);
+        }
+        for (i, b) in text.bytes().enumerate() {
+            if b == b'\n' && at(text, i + 1) {
+                cuts.push(i + 1);
+            }
+        }
+    } else {
+        for (i, _) in text.char_indices() {
+            if at(text, i) {
+                cuts.push(i);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(cuts.len() + 1);
+    let mut prev = 0;
+    for c in cuts {
+        out.push(&text[prev..c]);
+        prev = c;
+    }
+    out.push(&text[prev..]);
+    out
+}
+
+fn art_split(text: &str) -> Vec<&str> {
+    let r = &rx().art_split;
+    split_lookahead(text, |t, i| i < t.len() && r.is_match(&t[i..]), true)
+}
+
+fn item_split(text: &str) -> Vec<&str> {
+    let r = &rx().item_split;
+    split_lookahead(text, |t, i| i < t.len() && r.is_match(&t[i..]), true)
+}
+
+fn para_split(text: &str) -> Vec<&str> {
+    split_lookahead(text, |t, i| t[i..].chars().next().map_or(false, is_para_mark), false)
+}
+
+// ------------------------------------------------------------ AST
+
+pub struct Sub {
+    pub no: Int,
+    pub text: String,
+}
+pub struct Item {
+    pub no: Int,
+    pub text: String,
+    pub subs: Vec<Sub>,
+}
+pub struct Para {
+    pub no: Int,
+    pub text: String,
+    pub items: Vec<Item>,
+    pub deleted: bool,
+}
+pub struct FineText {
+    pub all: String,
+    pub paras: Vec<(Int, String)>,
+}
+/// 키 순서: code, title, text, deleted, paras, [effective], [fine_text] — 파이썬 dict 삽입 순서와 같다.
+pub struct Art {
+    pub code: Int,
+    pub title: String,
+    pub text: String,
+    pub deleted: bool,
+    pub paras: Vec<Para>,
+    pub effective: Option<String>,
+    pub fine_text: Option<FineText>,
+}
+pub struct Annex {
+    pub kind: i64,
+    pub code: Int,
+    pub title: String,
+    pub text: String,
+}
+pub struct Law {
+    pub file: String,
+    pub sha256: String,
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub effective: String,
+    pub org: String,
+    pub articles: Vec<Art>,
+    pub roundtrip_checked: i64,
+    pub roundtrip_ok: i64,
+    pub structure: &'static str,
+    pub addendum: String,
+    pub addendum_date: String,
+    pub annex_known: bool,
+    pub annexes: Vec<Annex>,
+    /// skeleton() 이 맨 끝에 덧붙인다
+    pub context: bool,
+}
+
+type R<T> = Result<T, String>;
+
+fn artnum(no: &str, branch: &str) -> R<Int> {
+    let n = if isdigit(no) { py_int(no)? } else { Int::Small(0) };
+    let b = if isdigit(branch) { py_int(branch)? } else { Int::Small(0) };
+    Ok(mul1000_add(&n, &b))
+}
+
+fn para_from_text(no: Int, text: &str) -> R<Para> {
+    let parts = item_split(text);
+    let head = parts[0];
+    let mut items = Vec::new();
+    for p in &parts[1..] {
+        let no = match rx().para_item_head.captures(p) {
+            Some(m) => artnum(m.get(1).unwrap().as_str(), m.get(2).map_or("", |g| g.as_str()))?,
+            None => Int::Small(0),
+        };
+        items.push(Item { no, text: strip(p).to_string(), subs: vec![] });
+    }
+    Ok(Para { no, text: strip(head).to_string(), items, deleted: deleted(strip_lead_circled(head)) })
+}
+
+fn articles_from_text(full: &str) -> R<Vec<Art>> {
+    let mut arts = Vec::new();
+    for chunk in art_split(full) {
+        let body = strip(chunk);
+        let m = match rx().art_text_head.captures(body) {
+            Some(m) => m,
+            None => continue,
+        };
+        let code = artnum(m.get(1).unwrap().as_str(), m.get(2).map_or("", |g| g.as_str()))?;
+        let mend = m.get(0).unwrap().end();
+        let mut paras = Vec::new();
+        let rest = &body[mend..];
+        let ps = para_split(rest);
+        let head: String;
+        if ps.len() > 1 {
+            for (k, p) in ps[1..].iter().enumerate() {
+                let ps_ = strip(p);
+                paras.push(para_from_text(Int::Small(circled(prefix_chars(ps_, 1), k as i64 + 1)), ps_)?);
+            }
+            head = format!("{}{}", &body[..mend], ps[0]);
+        } else {
+            let mut pp = para_from_text(Int::Small(0), rest)?;
+            let sep = if !pp.items.is_empty() { prefix_chars(&pp.items[0].text, 10).to_string() } else { String::new() };
+            head = if sep.is_empty() {
+                body.to_string()
+            } else {
+                // body[m.end():].split(sep)[0]
+                let first = match rest.find(sep.as_str()) {
+                    Some(i) => &rest[..i],
+                    None => rest,
+                };
+                format!("{}{}", &body[..mend], first)
+            };
+            if !pp.items.is_empty() {
+                pp.text = String::new();
+                paras.push(pp);
+            }
+        }
+        arts.push(Art {
+            code,
+            title: m.get(3).map_or("", |g| g.as_str()).to_string(),
+            text: strip(&head).to_string(),
+            deleted: deleted(body),
+            paras,
+            effective: None,
+            fine_text: None,
+        });
+    }
+    Ok(arts)
+}
+
+fn skeleton(law: &mut Law) {
+    law.context = true;
+    law.addendum = String::new();
+    for x in law.annexes.iter_mut() {
+        x.text = String::new();
+    }
+    for a in law.articles.iter_mut() {
+        let paras: Vec<(Int, String)> = a
+            .paras
+            .iter()
+            .map(|p| {
+                let mut v: Vec<&str> = vec![&p.text];
+                v.extend(p.items.iter().map(|it| it.text.as_str()));
+                v.extend(p.items.iter().flat_map(|it| it.subs.iter().map(|s| s.text.as_str())));
+                (p.no.clone(), v.join(" "))
+            })
+            .collect();
+        let mut w: Vec<&str> = vec![&a.text];
+        w.extend(paras.iter().map(|(_, t)| t.as_str()));
+        let whole = w.join(" ");
+        if whole.contains("과태료") {
+            a.fine_text = Some(FineText { all: whole, paras });
+        }
+        a.text = String::new();
+        for p in a.paras.iter_mut() {
+            p.text = String::new();
+            for it in p.items.iter_mut() {
+                it.text = String::new();
+                for s in it.subs.iter_mut() {
+                    s.text = String::new();
+                }
+            }
+        }
+    }
+}
+
+fn ast_text(art: &Art) -> String {
+    let mut s = art.text.clone();
+    for p in &art.paras {
+        s.push_str(&p.text);
+        for it in &p.items {
+            s.push_str(&it.text);
+            for sb in &it.subs {
+                s.push_str(&sb.text);
+            }
+        }
+    }
+    s
+}
+
+// ------------------------------------------------------------ ElementTree(lxml) 의미
+
+/// lxml 의 태그 비교: 이름공간이 있으면 태그는 "{ns}이름" 이라 우리 태그와 같을 수 없다.
+fn is_tag(n: &El, tag: &str) -> bool {
+    n.is_tag(tag)
+}
+
+fn tag_in(n: &El, tags: &[&str]) -> bool {
+    n.tag_in(tags)
+}
+
+/// `el.find(tag)`: 첫 직계 자식
+fn find<'a, 'i>(el: El<'a, 'i>, tag: &str) -> Option<El<'a, 'i>> {
+    el.children().find(|c| is_tag(c, tag))
+}
+
+/// `el.findall(tag)`
+fn findall<'a, 'i>(el: El<'a, 'i>, tag: &'a str) -> impl Iterator<Item = El<'a, 'i>> + 'a {
+    el.children().filter(move |c| is_tag(c, tag))
+}
+
+/// `el.find(".//" + tag)`: 문서 순서로 첫 자손 (자기 자신은 빼고)
+fn find_desc<'a, 'i>(el: El<'a, 'i>, tag: &str) -> Option<El<'a, 'i>> {
+    el.descendants().skip(1).find(|c| is_tag(c, tag))
+}
+
+/// `el.iter(tag)`: 자기 자신을 포함한 문서 순서
+fn iter_tag<'a, 'i>(el: El<'a, 'i>, tag: &'a str) -> impl Iterator<Item = El<'a, 'i>> + 'a {
+    el.descendants().filter(move |c| is_tag(c, tag))
+}
+
+/// `el.text` (dom.rs 참고)
+fn text<'a>(el: El<'a, '_>) -> Option<&'a str> {
+    el.text()
+}
+
+fn txt(el: El, tag: &str) -> String {
+    match find(el, tag).and_then(text) {
+        Some(t) => strip(t).to_string(),
+        None => String::new(),
+    }
+}
+
+fn first(el: Option<El>, tags: &[&str], deep: bool) -> String {
+    let el = match el {
+        Some(e) => e,
+        None => return String::new(),
+    };
+    for t in tags {
+        if let Some(x) = find(el, t) {
+            if let Some(s) = text(x) {
+                let s = strip(s);
+                if !s.is_empty() {
+                    return s.to_string();
+                }
+            }
+        }
+    }
+    if deep {
+        for t in tags {
+            if let Some(x) = find_desc(el, t) {
+                if let Some(s) = text(x) {
+                    let s = strip(s);
+                    if !s.is_empty() {
+                        return s.to_string();
+                    }
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn roundtrip(unit: El, art: &Art) -> bool {
+    let mut want = String::new();
+    for x in unit.descendants() {
+        if tag_in(&x, BODY_TAGS) {
+            if let Some(t) = text(x) {
+                want.push_str(t);
+            }
+        }
+    }
+    norm(&want) == norm(&ast_text(art))
+}
+
+fn item_no(ho: El) -> R<Int> {
+    let s = txt(ho, "호번호");
+    let m = match rx().item_no.captures(&s) {
+        Some(m) => m,
+        None => return Ok(Int::Small(0)),
+    };
+    let br = match m.get(2) {
+        Some(g) if !g.as_str().is_empty() => g.as_str().to_string(),
+        _ => txt(ho, "호가지번호"),
+    };
+    artnum(m.get(1).unwrap().as_str(), if br != "0" { &br } else { "" })
+}
+
+fn items_of(parent: El) -> R<Vec<Item>> {
+    let mut items = Vec::new();
+    for ho in findall(parent, "호") {
+        let mut item = Item { no: item_no(ho)?, text: txt(ho, "호내용"), subs: vec![] };
+        for mok in findall(ho, "목") {
+            let mm = txt(mok, "목번호");
+            let mm = prefix_chars(&mm, 1);
+            item.subs.push(Sub { no: Int::Small(ganada(mm)), text: txt(mok, "목내용") });
+        }
+        items.push(item);
+    }
+    Ok(items)
+}
+
+/// `os.path.basename`
+fn basename(p: &str) -> &str {
+    match p.rfind('/') {
+        Some(i) => &p[i + 1..],
+        None => p,
+    }
+}
+
+/// `os.path.splitext(p)[0]`: 맨 앞의 점들은 확장자 구분으로 보지 않는다.
+fn splitext_stem(p: &str) -> &str {
+    let sep = p.rfind('/').map(|i| i as isize).unwrap_or(-1);
+    if let Some(dot) = p.rfind('.') {
+        if dot as isize > sep {
+            let start = (sep + 1) as usize;
+            if p[start..dot].bytes().any(|b| b != b'.') {
+                return &p[..dot];
+            }
+        }
+    }
+    p
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{:02x}", b));
+    }
+    s
+}
+
+/// 바이트 → 글. lxml 처럼 BOM 과 XML 선언의 encoding 을 따른다 (말뭉치는 모두 UTF-8).
+fn decode(raw: &[u8]) -> R<std::borrow::Cow<'_, str>> {
+    if let Some((enc, n)) = encoding_rs::Encoding::for_bom(raw) {
+        let (t, had_err) = enc.decode_without_bom_handling(&raw[n..]);
+        return if had_err { Err(format!("XMLSyntaxError: invalid {}", enc.name())) } else { Ok(t) };
+    }
+    let mut enc = encoding_rs::UTF_8;
+    if raw.starts_with(b"<?xml") {
+        let end = raw.iter().position(|&b| b == b'>').unwrap_or(raw.len());
+        let decl = String::from_utf8_lossy(&raw[..end]);
+        if let Some(i) = decl.find("encoding") {
+            let rest = decl[i + 8..].trim_start().trim_start_matches('=').trim_start();
+            let q = rest.chars().next().unwrap_or('"');
+            if let Some(label) = rest[q.len_utf8().min(rest.len())..].split(q).next() {
+                enc = encoding_rs::Encoding::for_label(label.trim().as_bytes())
+                    .ok_or_else(|| format!("LookupError: unknown encoding {}", label))?;
+            }
+        }
+    }
+    let (t, had_err) = enc.decode_without_bom_handling(raw);
+    if had_err {
+        return Err(format!("XMLSyntaxError: invalid {}", enc.name()));
+    }
+    Ok(t)
+}
+
+/// `parse_law_xml(path, is_ctx, part)`. 오류는 파이썬에서 예외가 나는 경우다.
+pub fn parse_law_xml(path: &str, is_ctx: bool, part: Option<(i64, i64)>, strict: bool) -> R<Law> {
+    let raw = std::fs::read(path).map_err(|e| format!("OSError: {}", e))?;
+    parse_law_bytes(path, &raw, is_ctx, part, strict)
+}
+
+/// `strict` 면 XML 을 roxmltree 로 읽는다(적격성 검사가 lxml 에 더 가깝고 느리다).
+pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, i64)>, strict: bool) -> R<Law> {
+    let decoded = decode(raw)?;
+    let s = dom::normalize_eol(&decoded);
+    let doc = Dom::parse(&s, strict)?;
+    let root = doc.root();
+
+    let mut info = None;
+    for t in INFO_TAGS {
+        info = find(root, t);
+        if info.is_some() {
+            break;
+        }
+    }
+    if info.is_none() {
+        for t in INFO_TAGS {
+            info = find_desc(root, t);
+            if info.is_some() {
+                break;
+            }
+        }
+    }
+    let has_info = info.is_some();
+    let info_tag_is_basic = info.map_or(false, |i| is_tag(&i, "기본정보"));
+    let info = Some(info.unwrap_or(root));
+    let mut org = first(info, &["지자체기관명"], true);
+    if org.is_empty() && !is_tag(&root, "법령") {
+        org = first(Some(root), &["지자체기관명"], !has_info || !info_tag_is_basic);
+    }
+    let or_root = |tags: &[&str]| {
+        let v = first(info, tags, true);
+        if !v.is_empty() {
+            v
+        } else if !has_info {
+            first(Some(root), tags, true)
+        } else {
+            String::new()
+        }
+    };
+    let mut id = or_root(ID_TAGS);
+    if id.is_empty() {
+        id = splitext_stem(basename(path)).to_string();
+    }
+    let mut law = Law {
+        file: basename(path).to_string(),
+        sha256: hex(&Sha256::digest(raw)),
+        id,
+        name: or_root(NAME_TAGS),
+        kind: or_root(KIND_TAGS),
+        effective: or_root(EFF_TAGS),
+        org,
+        articles: vec![],
+        roundtrip_checked: 0,
+        roundtrip_ok: 0,
+        structure: "",
+        addendum: String::new(),
+        addendum_date: String::new(),
+        annex_known: false,
+        annexes: vec![],
+        context: false,
+    };
+
+    let jm = find(root, "조문");
+    let mut units: Vec<El> = jm.map(|j| findall(j, "조문단위").collect()).unwrap_or_default();
+    if units.is_empty() {
+        units = iter_tag(root, "조문단위").collect();
+    }
+    if units.is_empty() {
+        units = iter_tag(jm.unwrap_or(root), "조").collect();
+    }
+    let structured: Vec<El> = units.into_iter().filter(|u| find(*u, "조문번호").is_some()).collect();
+    if !structured.is_empty() {
+        for u in structured {
+            let yn = txt(u, "조문여부");
+            if !(yn == "조문" || yn.is_empty() || yn == "Y") {
+                continue;
+            }
+            let no = txt(u, "조문번호");
+            let code = if no.chars().count() == 6 && no.chars().all(is_decimal) && txt(u, "조문가지번호").is_empty() {
+                // 자치법규: 000102 = 제1조의2
+                let cut = no.char_indices().nth(4).unwrap().0;
+                let hi = py_int(&no[..cut])?;
+                let lo = py_int(&no[cut..])?;
+                let hs = match hi { Int::Small(v) => v.to_string(), Int::Big(s) => s };
+                let ls = match lo { Int::Small(0) => String::new(), Int::Small(v) => v.to_string(), Int::Big(s) => s };
+                artnum(&hs, &ls)?
+            } else {
+                artnum(&no, &txt(u, "조문가지번호"))?
+            };
+            let mut body = txt(u, "조문내용");
+            if body.is_empty() {
+                body = txt(u, "조내용");
+            }
+            let has_hang = find(u, "항").is_some();
+            let has_ho = find(u, "호").is_some();
+            if strip(&body).is_empty() && !has_hang && !has_ho {
+                continue;
+            }
+            if !has_hang && !has_ho && !body.is_empty() {
+                let mut fa = articles_from_text(&body)?;
+                if fa.len() == 1 && fa[0].code == code {
+                    let f = fa.pop().unwrap();
+                    let mut title = txt(u, "조제목");
+                    if title.is_empty() {
+                        title = f.title;
+                    }
+                    let art = Art {
+                        code: code.clone(),
+                        title,
+                        text: f.text,
+                        deleted: f.deleted,
+                        paras: f.paras,
+                        effective: Some(txt(u, "조문시행일자")),
+                        fine_text: None,
+                    };
+                    if roundtrip(u, &art) {
+                        law.articles.push(art);
+                        law.roundtrip_checked += 1;
+                        law.roundtrip_ok += 1;
+                        continue;
+                    }
+                }
+            }
+            let mut title = txt(u, "조문제목");
+            if title.is_empty() {
+                title = txt(u, "조제목");
+            }
+            let mut art = Art {
+                code,
+                title,
+                deleted: deleted(&body),
+                text: body,
+                paras: vec![],
+                effective: Some(txt(u, "조문시행일자")),
+                fine_text: None,
+            };
+            for h in findall(u, "항") {
+                let hn = txt(h, "항번호");
+                let ptxt = txt(h, "항내용");
+                let dflt = art.paras.len() as i64 + 1;
+                let no = if !hn.is_empty() { circled(prefix_chars(&hn, 1), dflt) } else { dflt };
+                let del = deleted(strip_lead_circled(&ptxt));
+                let items = items_of(h)?;
+                art.paras.push(Para { no: Int::Small(no), text: ptxt, items, deleted: del });
+            }
+            if art.paras.is_empty() {
+                // 항 없이 호가 조문 바로 아래
+                let items = items_of(u)?;
+                if !items.is_empty() {
+                    art.paras.push(Para { no: Int::Small(0), text: String::new(), items, deleted: false });
+                }
+            }
+            let ok = roundtrip(u, &art);
+            law.articles.push(art);
+            law.roundtrip_checked += 1;
+            law.roundtrip_ok += ok as i64;
+        }
+        law.structure = "xml";
+    } else {
+        let joined: Vec<String> = root
+            .descendants()
+            .filter(|x| tag_in(x, &["조문내용", "조내용", "본문"]))
+            .filter_map(|x| text(x).map(|t| t.to_string()))
+            .collect();
+        law.articles = articles_from_text(&joined.join("\n"))?;
+        law.structure = "text";
+    }
+
+    let mut make_skel = is_ctx;
+    if !make_skel {
+        if let Some((k, n)) = part {
+            if !law.id.is_empty() {
+                let mut fam = norm(&law.name);
+                for suf in ["시행규칙", "시행령"] {
+                    if let Some(f) = fam.strip_suffix(suf) {
+                        fam = f.to_string();
+                        break;
+                    }
+                }
+                let h = md5::compute_hex8(fam.as_bytes());
+                if n == 0 {
+                    return Err("ZeroDivisionError: integer modulo by zero".into());
+                }
+                // 파이썬 % 는 나머지의 부호가 나누는 수를 따른다
+                let r = (h as i64) % n;
+                let r = if r != 0 && ((r < 0) != (n < 0)) { r + n } else { r };
+                make_skel = r != k;
+            }
+        }
+    }
+    // 부칙: 가장 최근 것만
+    if !make_skel {
+        let mut best: Option<(String, String)> = None;
+        for u in iter_tag(root, "부칙단위") {
+            let d: String = txt(u, "부칙공포일자").chars().filter(|&c| is_decimal(c)).collect();
+            let parts: Vec<String> = iter_tag(u, "부칙내용").filter_map(|x| text(x).map(|t| t.to_string())).collect();
+            let body = parts.join("\n");
+            if !body.is_empty() {
+                let cand = (d, body);
+                if best.as_ref().map_or(true, |b| cand > *b) {
+                    best = Some(cand);
+                }
+            }
+        }
+        if let Some((d, b)) = best {
+            law.addendum = b;
+            law.addendum_date = d;
+        }
+    }
+    law.annex_known = find(root, "별표").is_some();
+    for u in iter_tag(root, "별표단위") {
+        let kd = match txt(u, "별표구분").as_str() {
+            "별표" => 1,
+            "별지" | "서식" => 2,
+            _ => 0,
+        };
+        if kd == 0 {
+            continue;
+        }
+        let code = artnum(&txt(u, "별표번호"), &txt(u, "별표가지번호"))?;
+        if make_skel {
+            law.annexes.push(Annex { kind: kd, code, title: String::new(), text: String::new() });
+        } else {
+            let body = txt(u, "별표내용");
+            let text = if body.contains("과태료") { body } else { String::new() };
+            law.annexes.push(Annex { kind: kd, code, title: txt(u, "별표제목"), text });
+        }
+    }
+    if make_skel && !law.id.is_empty() {
+        skeleton(&mut law);
+    }
+    Ok(law)
+}
+
+mod md5 {
+    use md5::{Digest, Md5};
+    /// `int(hashlib.md5(b).hexdigest()[:8], 16)`
+    pub fn compute_hex8(b: &[u8]) -> u32 {
+        let d = Md5::digest(b);
+        u32::from_be_bytes([d[0], d[1], d[2], d[3]])
+    }
+}
+
+// ------------------------------------------------------------ JSON (키 순서 = 파이썬 dict 삽입 순서)
+
+pub fn json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+struct Obj<'a> {
+    out: &'a mut String,
+    first: bool,
+}
+impl<'a> Obj<'a> {
+    fn new(out: &'a mut String) -> Self {
+        out.push('{');
+        Obj { out, first: true }
+    }
+    fn key(&mut self, k: &str) -> &mut String {
+        if !self.first {
+            self.out.push_str(", ");
+        }
+        self.first = false;
+        json_str(self.out, k);
+        self.out.push_str(": ");
+        self.out
+    }
+    fn s(&mut self, k: &str, v: &str) {
+        let o = self.key(k);
+        json_str(o, v);
+    }
+    fn i(&mut self, k: &str, v: &Int) {
+        let o = self.key(k);
+        v.write(o);
+    }
+    fn n(&mut self, k: &str, v: i64) {
+        let o = self.key(k);
+        o.push_str(&v.to_string());
+    }
+    fn b(&mut self, k: &str, v: bool) {
+        let o = self.key(k);
+        o.push_str(if v { "true" } else { "false" });
+    }
+    fn end(self) {
+        self.out.push('}');
+    }
+}
+
+fn list<T>(out: &mut String, xs: &[T], f: impl Fn(&mut String, &T)) {
+    out.push('[');
+    for (i, x) in xs.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        f(out, x);
+    }
+    out.push(']');
+}
+
+fn write_item(out: &mut String, it: &Item) {
+    let mut o = Obj::new(out);
+    o.i("no", &it.no);
+    o.s("text", &it.text);
+    list(o.key("subs"), &it.subs, |out, s| {
+        let mut o = Obj::new(out);
+        o.i("no", &s.no);
+        o.s("text", &s.text);
+        o.end();
+    });
+    o.end();
+}
+
+fn write_para(out: &mut String, p: &Para) {
+    let mut o = Obj::new(out);
+    o.i("no", &p.no);
+    o.s("text", &p.text);
+    list(o.key("items"), &p.items, write_item);
+    o.b("deleted", p.deleted);
+    o.end();
+}
+
+fn write_art(out: &mut String, a: &Art) {
+    let mut o = Obj::new(out);
+    o.i("code", &a.code);
+    o.s("title", &a.title);
+    o.s("text", &a.text);
+    o.b("deleted", a.deleted);
+    list(o.key("paras"), &a.paras, write_para);
+    if let Some(e) = &a.effective {
+        o.s("effective", e);
+    }
+    if let Some(f) = &a.fine_text {
+        let out = o.key("fine_text");
+        let mut fo = Obj::new(out);
+        fo.s("all", &f.all);
+        list(fo.key("paras"), &f.paras, |out, (no, t)| {
+            out.push('[');
+            no.write(out);
+            out.push_str(", ");
+            json_str(out, t);
+            out.push(']');
+        });
+        fo.end();
+    }
+    o.end();
+}
+
+/// 법령 dict 를 JSON 으로. 키 순서는 파이썬과 같다.
+pub fn write_law(out: &mut String, l: &Law) {
+    let mut o = Obj::new(out);
+    o.s("file", &l.file);
+    o.s("sha256", &l.sha256);
+    o.s("id", &l.id);
+    o.s("name", &l.name);
+    o.s("kind", &l.kind);
+    o.s("effective", &l.effective);
+    o.s("org", &l.org);
+    list(o.key("articles"), &l.articles, write_art);
+    o.n("roundtrip_checked", l.roundtrip_checked);
+    o.n("roundtrip_ok", l.roundtrip_ok);
+    o.s("structure", l.structure);
+    o.s("addendum", &l.addendum);
+    o.s("addendum_date", &l.addendum_date);
+    o.b("annex_known", l.annex_known);
+    list(o.key("annexes"), &l.annexes, |out, x| {
+        let mut o = Obj::new(out);
+        o.n("kind", x.kind);
+        o.i("code", &x.code);
+        o.s("title", &x.title);
+        o.s("text", &x.text);
+        o.end();
+    });
+    if l.context {
+        o.b("context", true);
+    }
+    o.end();
+}

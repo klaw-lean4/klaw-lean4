@@ -1,0 +1,178 @@
+//! klaw-rec: `ksem/ksemcheck.py` 의 레코드 추출(`_worker` 가 문장 분석 뒤에 하는 일)을 Rust 로 옮긴 것.
+//!
+//! 입력은 파이썬(또는 문장 파서 포팅)이 쓴 `OUT/sem/<law_id>.jsonl`(첫 줄 `_meta`, 그다음 IR 한 줄씩)과
+//! 법령 dict, 위임 사슬(`delegation_chains`), 명사구 층 표(`knp.analyze` 결과)다.
+//! 법령마다 `(st, recs)` 를 내고, 샤드 줄(`{norm,qty,def,dl}-NN.jsonl`)을 `run_sem.absorb` 와 같은 바이트로 쓴다.
+
+pub mod pyre;
+pub mod qty;
+pub mod rec;
+pub mod stats;
+pub mod text;
+pub mod util;
+
+use md5::{Digest, Md5};
+use rec::{law_ctx, law_records, KnpTable, Records};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader};
+use util::*;
+
+pub const NSHARD: u32 = 64;
+
+/// `shard_of(key)`: `int(md5(key).hexdigest()[:8], 16) % NSHARD`
+pub fn shard_of(key: &str) -> u32 {
+    let d = Md5::digest(key.as_bytes());
+    let v = u32::from_be_bytes([d[0], d[1], d[2], d[3]]);
+    v % NSHARD
+}
+
+/// `_dumps_bytes_line(obj)` (orjson: 빈칸 없는 구분자, 비 ASCII 그대로, 제어 문자만 이스케이프 — serde_json 과 같다)
+pub fn dumps_line(v: &Value) -> Vec<u8> {
+    let mut b = serde_json::to_vec(v).expect("json");
+    b.push(b'\n');
+    b
+}
+
+pub struct LawOut {
+    pub id: Value,
+    pub st: Option<Value>,
+    pub recs: Option<Records>,
+    pub err: Option<String>,
+}
+
+impl LawOut {
+    pub fn to_json(&self) -> Value {
+        let recs = match &self.recs {
+            Some(r) => json!([r.norms, r.qtys, r.defs, r.typing, r.dls]),
+            None => json!([[], [], [], [], []]),
+        };
+        json!({"id": self.id, "st": self.st, "recs": recs, "err": self.err})
+    }
+}
+
+/// sem 캐시 읽기. `_meta` 의 sha256 이 법령의 것과 다르거나(있을 때) version 이 다르면(주었을 때) 오류.
+pub fn read_sem(path: &std::path::Path, law: &Value, version: Option<&str>) -> R<Vec<Value>> {
+    let f = std::fs::File::open(path).map_err(|e| format!("sem cache {}: {e}", path.display()))?;
+    let mut rd = BufReader::new(f);
+    let mut line = String::new();
+    rd.read_line(&mut line).map_err(|e| e.to_string())?;
+    let meta: Value = serde_json::from_str(&line).map_err(|e| format!("sem meta: {e}"))?;
+    if !truthy(meta.get("_meta")) {
+        return Err("sem cache: no _meta".into());
+    }
+    if let Some(sha) = law.get("sha256") {
+        if meta.get("sha256") != Some(sha) {
+            return Err("sem cache: sha256 mismatch".into());
+        }
+    }
+    if let Some(v) = version {
+        if meta.get("version").and_then(|x| x.as_str()) != Some(v) {
+            return Err("sem cache: version mismatch".into());
+        }
+    }
+    let mut res = vec![];
+    for l in rd.lines() {
+        let l = l.map_err(|e| e.to_string())?;
+        res.push(serde_json::from_str(&l).map_err(|e| format!("sem row: {e}"))?);
+    }
+    Ok(res)
+}
+
+/// `_worker` 의 sem 뒤 부분: law_ctx → law_records → _stats (+ qty_drop)
+pub fn process_rows(law: &Value, res: &[Value], chains: Option<&serde_json::Map<String, Value>>, knp: Option<&KnpTable>) -> R<(Value, Records)> {
+    let ctx = law_ctx(law, chains)?;
+    let recs = law_records(law, res, &ctx, knp)?;
+    let st = stats::stats(law, res, ctx.level, recs.qty_dropped)?;
+    Ok((st, recs))
+}
+
+pub fn process_law(law: &Value, sem_dir: &std::path::Path, version: Option<&str>, chains: Option<&serde_json::Map<String, Value>>, knp: Option<&KnpTable>) -> LawOut {
+    let id = law.get("id").cloned().unwrap_or(Value::Null);
+    let path = sem_dir.join(format!("{}.jsonl", text::py_str(&id)));
+    let r = read_sem(&path, law, version).and_then(|res| process_rows(law, &res, chains, knp));
+    match r {
+        Ok((st, recs)) => LawOut { id, st: Some(st), recs: Some(recs), err: None },
+        Err(e) => LawOut { id, st: None, recs: None, err: Some(e) },
+    }
+}
+
+/// `absorb` 가 쓰는 샤드 줄: (종류, 샤드 번호, 바이트) 를 norms → qtys → defs → dls 순서로
+pub fn shard_lines(r: &Records) -> R<Vec<(&'static str, u32, Vec<u8>)>> {
+    let mut out = vec![];
+    let g = |v: &Value, k: &str| -> R<String> { Ok(text::py_str(req(v, k)?)) };
+    for n in &r.norms {
+        out.push(("norm", shard_of(&format!("{}|{}|{}", g(n, "fam")?, g(n, "subj")?, g(n, "act")?)), dumps_line(n)));
+    }
+    for q in &r.qtys {
+        out.push(("qty", shard_of(&format!("{}|{}|{}|{}", g(q, "fam")?, g(q, "subj")?, g(q, "act")?, g(q, "kind")?)), dumps_line(q)));
+    }
+    for d in &r.defs {
+        out.push(("def", shard_of(&format!("{}|{}", g(d, "fam")?, g(d, "term")?)), dumps_line(d)));
+    }
+    for d in &r.dls {
+        out.push(("dl", shard_of(&g(d, "fam")?), dumps_line(d)));
+    }
+    Ok(out)
+}
+
+/// knp 표 읽기: 줄마다 `{"text","ok","truncated","heads","keys"}`
+pub fn read_knp(path: &std::path::Path) -> R<KnpTable> {
+    let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut t = KnpTable::new();
+    for l in BufReader::new(f).lines() {
+        let l = l.map_err(|e| e.to_string())?;
+        if l.trim().is_empty() {
+            continue;
+        }
+        let v: Value = serde_json::from_str(&l).map_err(|e| e.to_string())?;
+        let strs = |x: &Value| -> R<Vec<String>> {
+            x.as_array().ok_or("not a list")?.iter().map(|y| as_s(y).map(|z| z.to_string())).collect()
+        };
+        let heads = match v.get("heads") {
+            Some(Value::Array(a)) => a.iter().map(strs).collect::<R<Vec<_>>>()?,
+            _ => vec![],
+        };
+        let keys = match v.get("keys") {
+            Some(k) => strs(k)?,
+            None => vec![],
+        };
+        t.insert(
+            as_s(req(&v, "text")?)?.to_string(),
+            rec::Knp { ok: truthy(v.get("ok")), truncated: v.get("truncated").cloned().unwrap_or(Value::Bool(false)), heads, keys },
+        );
+    }
+    Ok(t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shard_of_matches_python() {
+        assert_eq!(shard_of("a|b|c"), 62);
+        assert_eq!(shard_of("민법|채권자|이행|청구"), 56);
+        assert_eq!(shard_of(""), 25);
+    }
+
+    #[test]
+    fn quantities_like_python() {
+        let (q, d) = qty::quantities_ex("위원의 임기는 1년 6개월 이내로 하며 3분의 2 이상, 5명 미만").unwrap();
+        let got: Vec<String> = q.iter().map(|(k, v)| format!("{k} {} {:?} {} {}", v.lo, v.hi.as_ref().map(|h| h.to_string()), v.lo_o, v.hi_o)).collect();
+        assert_eq!(got, vec!["month 0 Some(\"18\") false false", "person 0 Some(\"4\") false false", "ratio 2/3 None false false"]);
+        assert_eq!(d, 0);
+        let (q, d) = qty::quantities_ex("홍보 3명, 통계 1명").unwrap();
+        assert!(q.is_empty());
+        assert_eq!(d, 1);
+    }
+
+    #[test]
+    fn conds_like_python() {
+        let l = text::cond_lits("채무가 당사자쌍방의 책임없는 사유로 이행할 수 없게 된 경우").unwrap();
+        assert_eq!(l, vec![("책임:채권자".to_string(), true), ("책임:채무자".to_string(), true), ("채무가이행할수없게".to_string(), false)]);
+        assert_eq!(text::canon("공개하지"), "공개");
+        assert_eq!(text::cond_atom("신고하지 아니한 경우"), ("신고".to_string(), true));
+        // U+001C 는 파이썬에서 공백이다
+        assert_eq!(text::canon("공개\u{1c}하지"), "공개");
+    }
+}
