@@ -199,7 +199,9 @@ def valid_cached_xml(path: str) -> bool:
     if not os.path.exists(path) or os.path.getsize(path) < 40:
         return False
     try:
-        ET.parse(path)
+        root = ET.parse(path).getroot()
+        if root.tag.lower() == "ccmsservice" or root.find("resultCode") is not None:
+            return False
         return True
     except Exception:
         return False
