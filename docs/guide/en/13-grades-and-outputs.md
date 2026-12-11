@@ -5,7 +5,7 @@ lang: en
 title: Grades and Output Files
 summary: Exact definitions of Grades A, B, C, and M, pipeline/build and per-source XML audit outputs, annex fine-row provenance, review cards, and source-text review.
 updated: 2026-12-12
-basis_commit: 1542c92aac15
+basis_commit: 7e654a0ae39f
 sources:
   - docs/REVIEW.md
   - ksem/klawc.py
@@ -45,6 +45,7 @@ Grade M signals are kept in reports and **not** filed as GitHub issues. Human re
 - `coverage.json`: sentence-layer IR rates by unit/tier/modality, failure reasons, `use_before_definition`, `unused_definitions`.
 - `conflicts.jsonl` & `conflict_groups.jsonl`: conflict candidates (B/C) and article-pair groups (`n`-th line = `pair_group n`).
 - `resolved.jsonl`: pairs resolved by certificates, markers, `fit`, *lex specialis*, restrictors, or windows.
+- `penalty_targets.jsonl`: penal/fine provisions ("whoever violates Art. N") whose same-statute target has no obligation or prohibition in any reading (M); counts incl. held and out-of-scope in `coverage.json` → `penalty_targets`.
 - `quantity_conflicts.jsonl`, `definition_conflicts.jsonl`, `typing.jsonl`, `fines.jsonl`, `farkas_conflicts.jsonl`, `brackets.jsonl`, `caps.jsonl`, `incremental.json`, `check_symbols.json`.
 - `build_stages.json`: per-stage durations and completion state from `klawc.py`.
 - `build_status.json`: plan, commands, exit codes, and result for `kbuild.py` full/slice runs.

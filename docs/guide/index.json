@@ -374,8 +374,8 @@
     "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "1542c92aac15",
-    "en": "1542c92aac15"
+    "ko": "7e654a0ae39f",
+    "en": "7e654a0ae39f"
    },
    "sources": [
     "compiler/resolve.py",
@@ -589,12 +589,12 @@
     "en": "docs/guide/en/11-lean-kernel.md"
    },
    "updated": {
-    "ko": "2026-12-10",
-    "en": "2026-12-10"
+    "ko": "2026-12-12",
+    "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "a43b421102dd",
-    "en": "a43b421102dd"
+    "ko": "7e654a0ae39f",
+    "en": "7e654a0ae39f"
    },
    "sources": [
     "lean/KLawC.lean",
@@ -603,6 +603,7 @@
     "lean/KLawC/Core.lean",
     "lean/KLawC/Core/Arith.lean",
     "lean/KLawC/Core/Bracket.lean",
+    "lean/KLawC/Core/Calendar.lean",
     "lean/KLawC/Core/Cap.lean",
     "lean/KLawC/Core/Deontic.lean",
     "lean/KLawC/Core/Farkas.lean",
@@ -708,8 +709,8 @@
     "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "1542c92aac15",
-    "en": "1542c92aac15"
+    "ko": "7e654a0ae39f",
+    "en": "7e654a0ae39f"
    },
    "sources": [
     "docs/REVIEW.md",
@@ -1252,6 +1253,9 @@
   "lean/KLawC/Core/Bracket.lean": [
    "lean-kernel",
    "numeric-checks"
+  ],
+  "lean/KLawC/Core/Calendar.lean": [
+   "lean-kernel"
   ],
   "lean/KLawC/Core/Cap.lean": [
    "lean-kernel",

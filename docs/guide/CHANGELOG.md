@@ -6,6 +6,7 @@ Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 ## 2026-12-12
 
 - [구조 검사·등급과 출력(한·영) / structure checks, grades and outputs] 판례·법령해석례·행정심판례 인용 대조(`--cases`, `case_cites.jsonl`, `caseCiteMissing`)와 조약 원문 대조(`--trty`, `treaty_cites.jsonl`, `treatyCiteMissing`)와 조약 조문 형식화(`--trty-norms`, `treaty_norms.jsonl`)를 더했습니다. (#188, #190)
+- [구조 검사·Lean 커널·등급과 출력(한·영) / structure checks, Lean kernel, grades and outputs] 문언 신호 다섯 종류, `Core/Calendar.lean`, `penalty_targets.jsonl`을 더했습니다. (#141, #142)
 
 ## 2026-12-11
 
