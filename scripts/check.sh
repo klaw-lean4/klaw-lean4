@@ -114,6 +114,7 @@ queue_check "세율표 함수 동치 자체 시험" python3 -I ksem/kequiv.py
 queue_check "세율표 함수 동치 회귀 시험" python3 -I tests/test_kequiv.py
 queue_check "과태료 상한 시험" python3 ksem/kcap.py
 queue_check "국세·지방세 위치 대응 시험" python3 ksem/kmirror.py
+queue_check "특칙·원칙 비율 요건 대조 시험" python3 -I tests/test_kquorum.py
 queue_check "실법령 변이 시험 도구" python3 -I tests/test_mutation_survey.py
 wait_checks
 phase_end
@@ -202,6 +203,20 @@ grep -q "theorem kept_ok" "$tx/lean/KLawC/Mirrors.lean" && [ "$(grep -c "theorem
   || record_failure "국세 대응 정리 생성"
 grep -q "theorem L000009_t0_ok" "$tx/lean/KLawC/Brackets/L000009.lean" && grep -q "theorem L000009_t1_jump_0" "$tx/lean/KLawC/Brackets/L000009.lean" \
   || record_failure "구간표 정리 생성"
+phase_end
+
+phase_start "6ba. 특칙·원칙 결의·보유 비율 요건 견본"
+qu="$tmp_root/quorum"
+mkdir -p "$qu"
+python3 ksem/klawc.py all --raw tests/samples/sample_quorum --out "$qu" --no-sem > "$qu/log.txt" 2>&1 \
+  || { cat "$qu/log.txt"; record_failure "비율 요건 견본 생성"; }
+bash scripts/lake_gate.sh "$qu/lean" "$qu/lake.txt" KLawC/Shards || record_failure "비율 요건 생성 프로젝트"
+python3 -I -c "
+import json, sys
+ps = [json.loads(l) for l in open(sys.argv[1], encoding='utf-8')]
+assert [p['relation'] for p in ps] == ['narrower', 'same', 'wider', 'wider', 'apart'], ps
+" "$qu/quorum.jsonl" || record_failure "견본 비율 요건 관계 (좁음·같음·넓음 2·비교 불가)"
+[ "$(grep -c '^theorem' "$qu/lean/KLawC/Quorums.lean")" = 10 ] || record_failure "비율 요건 정리 생성"
 phase_end
 
 phase_start "6bb. 국세·지방세 세율표 함수 동치 견본"
