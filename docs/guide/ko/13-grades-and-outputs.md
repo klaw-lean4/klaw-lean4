@@ -49,10 +49,12 @@ keywords:
 | 파일 | 내용 |
 |---|---|
 | `summary.json` | 전체 통계: 법령 수, 인용 수, 진단 건수, `roundtrip_checked` / `roundtrip_ok`, 실행 시간 등 |
-| `faults.jsonl` | 구조 검사(`klawc.py`)가 찾은 진단 목록: A(없는·삭제된 인용 등)와 M(준용 순환, 위임 미이행 등) |
+| `faults.jsonl` | 구조 검사(`klawc.py`)가 찾은 진단 목록: A(없는·삭제된 인용 등)와 M(준용 순환, 위임 미이행 등). 다른 법령이 인용한 끊어진 조·항에 부칙 간주 규정이 있으면 `saved_by` 사실이 붙습니다(등급은 그대로) |
 | `case_cites.jsonl` | 판례·법령해석례·행정심판례가 인용한 조문과 이음 상태(#188). 신호 `caseCiteMissing`(M)은 `faults.jsonl`에 |
 | `treaty_cites.jsonl` | 법령이 인용한 조약의 조와 조약 원문에 이은 상태(#188). 신호 `treatyCiteMissing`(M)은 `faults.jsonl`에 |
 | `treaty_norms.jsonl` | 조약 조문을 문장 문법으로 형식화한 결과(#190). 검사에는 쓰지 않음 |
+| `deeming.jsonl` | 모든 부칙에서 읽은 인용 간주 규정 표: 근거 법령·부칙 공포일·조, 꼴(`names`·`article`·`unread`), 옛 대상, 새 법령 |
+| `external_cites.jsonl` | 코퍼스 밖 법령명 인용마다 분류: `renamed`(간주 규정이 잇는 옛 이름, `via`에 근거), `spelling`, `treaty`, `absent`. `summary.json`의 `deeming`에 분류별 수 |
 | `coverage.json` | 문장층 통계: 단위·위계·문형별 IR 비율, 실패 이유별 개수, 정의어 앞선 사용·미사용 정의 수 등 |
 | `conflicts.jsonl` | 규범 충돌 후보 (B·C 등급). 각각 `lean` 정리 이름, `cover` 판정, `pair_group` 번호 포함 |
 | `conflict_groups.jsonl` | `conflicts.jsonl`을 조문 쌍 단위로 묶은 표. n번째 줄이 `pair_group` n |

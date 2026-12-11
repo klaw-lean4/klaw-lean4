@@ -38,10 +38,12 @@ Grade M signals are kept in reports and **not** filed as GitHub issues. Human re
 ## 2. Output Files in `<out>/`
 
 - `summary.json`: counts of statutes, citations, faults, `roundtrip_checked` / `roundtrip_ok`, timings.
-- `faults.jsonl`: structural diagnostics (Grades A and M).
+- `faults.jsonl`: structural diagnostics (Grades A and M). Dangling citations from other statutes carry `saved_by` when an addendum deeming clause covers them (grade unchanged).
 - `case_cites.jsonl`: articles cited by precedents, legal interpretations and administrative appeal decisions, with link state (#188); the `caseCiteMissing` (M) signal goes to `faults.jsonl`.
 - `treaty_cites.jsonl`: treaty articles cited by statutes and their link to the treaty text (#188); the `treatyCiteMissing` (M) signal goes to `faults.jsonl`.
 - `treaty_norms.jsonl`: treaty clauses formalized by the sentence grammar (#190); not used by any check yet.
+- `deeming.jsonl`: addendum citation-deeming clauses read from every addendum (`names`, `article`, `unread`).
+- `external_cites.jsonl`: each out-of-corpus statute citation classified as `renamed` (with the deeming clause in `via`), `spelling`, `treaty`, or `absent`; counts in `summary.json` → `deeming`.
 - `coverage.json`: sentence-layer IR rates by unit/tier/modality, failure reasons, `use_before_definition`, `unused_definitions`.
 - `conflicts.jsonl` & `conflict_groups.jsonl`: conflict candidates (B/C) and article-pair groups (`n`-th line = `pair_group n`).
 - `resolved.jsonl`: pairs resolved by certificates, markers, `fit`, *lex specialis*, restrictors, or windows.
