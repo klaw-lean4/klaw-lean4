@@ -110,15 +110,15 @@ README와 `docs/RIGOR.md`의 결과에서 지금까지 확정 충돌(B 등급)�
 | 2 | `opaque`가 `Core/OpenTexture.lean` 밖에는 없는지 검사 |
 | 3 | `KLawC` 아래 모든 모듈이 루트에서 import되는지 검사 |
 | 4 | 파이썬 시험 12종과 검사 실행기의 실패 누적 변이 시험 |
-| 5 | `lake_gate.sh`로 `lean/` 빌드의 종료 코드·완료·오류·`sorry`·공리 감사 확인 |
-| 6, 6b, 6c | 세 견본(`sample`, `sample_tax`, `sample_checks`)의 생성·빌드·샤드별 감사, 기본 견본의 복사된 커널·생성 코드 `leanchecker --fresh` 재검사, 재현율·왕복·교차 검증·검토 카드 확인 |
-| 6d | 커널·생성 프로젝트 사본에 결함을 넣어 빌드 게이트가 거부하는지 변이 시험 |
+| 5 | `lake_gate.sh`로 `lean/` 빌드의 종료 코드·완료·오류·`sorry`·공리 감사 확인, 원본 커널의 모든 모듈을 `leanchecker`로 재검사(`--fresh` 없이) |
+| 6, 6b, 6c | 세 견본(`sample`, `sample_tax`, `sample_checks`)의 생성·빌드·샤드별 감사, 기본 견본의 복사된 커널·생성 코드 `leanchecker` 재검사, 재현율·왕복·교차 검증·검토 카드 확인 |
+| 6d | 커널·생성 프로젝트 사본에 결함을 넣어 빌드 게이트가 거부하는지 변이 시험(커널 검사를 건너뛰고 넣은 거짓 정리는 재검사가 거부하는지 포함) |
 | 7 | `pilot/` 시범판 빌드 |
 | 7b, 7c | 파이썬 Farkas 인증서와 Datalog 결과를 Lean 커널이 다시 확인 |
 | 8 | `-- REVIEW` 태그마다 `#이슈번호`가 있는지 검사 |
 | 9 | Lean 경고 수집 (`lean/.lake/warnings.txt`) |
 
-여기에 더해 CI의 별도 `kernel-replay` 작업(`.github/workflows/ci.yml`)은 원본 전체에 `lake env leanchecker --fresh KLawC`를 수행합니다. `check.sh` 5단계의 원본 빌드·공리 감사와 6단계의 생성 프로젝트 replay는 서로 다른 범위입니다. 생성 프로젝트에는 `Core/`, `Theories/`와 생성 코드가 복사되며, 원본 전용 `Audit.lean`·`Examples/Yaksa.lean`은 CI의 별도 작업에서 재검사합니다. `tests/test_audit_counterexamples.py`는 과거 감사에서 발견된 건전성 약점(`[C1]`–`[C8]`)이 다시 돌아오지 않도록 고정합니다. `tests/test_check_gate.sh`와 `tests/test_check_runner.sh`는 빌드 게이트와 검사 실행기의 실패 감지를 변이 시험으로 확인합니다.
+여기에 더해 CI의 별도 `kernel-replay` 작업(`.github/workflows/ci.yml`)은 원본 전체에 `lake env leanchecker --fresh KLawC`를 수행합니다. `check.sh`의 재검사는 `--fresh` 없이 우리 모듈만 커널에 다시 넣습니다. `AuditCmd.lean`이 `import Lean`을 하므로 `--fresh`는 Lean 라이브러리 전체를 처음부터 다시 넣어 약 100초가 걸리기 때문입니다. 툴체인의 Init·Lean `.olean`까지 다시 넣는 `--fresh` 재검사는 CI가 PR마다 합니다. 서버에서도 하려면 `LAKE_GATE_FRESH=1 bash scripts/check.sh`로 돌립니다. `tests/test_audit_counterexamples.py`는 과거 감사에서 발견된 건전성 약점(`[C1]`–`[C8]`)이 다시 돌아오지 않도록 고정합니다. `tests/test_check_gate.sh`와 `tests/test_check_runner.sh`는 빌드 게이트와 검사 실행기의 실패 감지를 변이 시험으로 확인합니다.
 
 ## 정리
 
