@@ -1,0 +1,29 @@
+[package]
+name = "klaw-fine"
+version = "0.1.0"
+edition = "2021"
+description = "과태료·벌칙 상한 대조 (ksem/kfine.py check_fines 포팅)"
+license = "Apache-2.0"
+
+[lib]
+name = "klaw_fine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "klaw-fine"
+path = "src/main.rs"
+
+[dependencies]
+klaw-xml = { path = "../klaw-xml" }
+klaw-rec = { path = "../klaw-rec" }
+fancy-regex = "0.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+num-bigint = "0.4"
+num-rational = "0.4"
+num-traits = "0.2"
+num-integer = "0.1"
+rayon = "1"
+
+[profile.release]
+opt-level = 3
