@@ -42,3 +42,21 @@
 
 - 사람이 해야 하는 일(머지, 사람 승인, 서버 관리자 일)은 `#human-task` 채널에 모읍니다. 세션 이어받기, 관리자 권한, 접속 방법은 GitHub 에 쓰지 않고 이 채널에만 씁니다.
 - 빌드 결과와 서버 상태는 `#builds` 채널에 갑니다.
+
+## agent-todo
+
+에이전트(각 Claude 세션, Discord 봇, hecate)는 작업을 시작하거나 바꾸거나 끝낼 때 `klaw-todo`로 기록합니다. 기록은 팀 Discord 서버의 #agent-todo 보드에 모입니다. 사람이 할 일은 #human-task에 둡니다.
+
+- 이름: `KLAW_AGENT`를 정합니다. 형식은 `claude:<작업>`, `klaw-bot:<스레드>`, `hecate`입니다.
+- 시작할 때: `klaw-todo claim <id>`로 맡거나, 목록에 없으면 `klaw-todo add "<이름>" --prio P1 --area ops --claim`으로 만들면서 맡습니다.
+- 하는 동안: `klaw-todo focus "<지금 하는 일>"`로 지금 신경 쓰는 일을 한 줄로 적습니다.
+- 끝낼 때: `klaw-todo done <id>`, 그리고 `klaw-todo idle`. 손을 뗄 때는 `klaw-todo release <id>`.
+- 할 일과 focus에는 민감 정보(서버 주소, 포트, 경로, 계정, 토큰, 이메일)를 넣지 않습니다. 넣으면 거부됩니다.
+
+예시:
+
+```bash
+export KLAW_AGENT=claude:server-ops
+klaw-todo claim 4 && klaw-todo focus "재부팅 복구 설정 점검"
+klaw-todo done 4 && klaw-todo idle
+```
