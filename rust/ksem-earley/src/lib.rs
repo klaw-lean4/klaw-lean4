@@ -556,6 +556,17 @@ pub fn lean_cert(g: &Grammar, lattice: &[Vec<usize>], cert: &[(Item, Just)]) -> 
 
 /// Lean `closed` 를 그대로 옮긴 검사(시험용). 실패하면 걸린 항목 번호.
 pub fn check_closed(g: &Grammar, lattice: &[Vec<usize>], start: usize, items: &[Item]) -> Result<(), String> {
+    check_closed_with(g, lattice, start, items, false)
+}
+
+/// `prune` 이면 Lean `closedT` 처럼, 남은 입력에 요구 품사가 없는 규칙의 예측은 요구하지 않는다.
+pub fn check_closed_with(g: &Grammar, lattice: &[Vec<usize>], start: usize, items: &[Item], prune: bool) -> Result<(), String> {
+    let n = lattice.len();
+    let mut suffix = vec![0u64; n + 1];
+    for k in (0..n).rev() {
+        suffix[k] = suffix[k + 1] | lattice[k].iter().fold(0u64, |a, &t| a | (1u64 << t));
+    }
+    let need = |k: usize, rj: usize| !prune || g.rules[rj].req & !suffix.get(k).copied().unwrap_or(0) == 0;
     use std::collections::HashSet;
     let set: HashSet<(usize, usize, usize, usize)> = items.iter().map(|i| (i.k, i.ri, i.dot, i.org)).collect();
     let has = |k, ri, dot, org| set.contains(&(k, ri, dot, org));
@@ -563,7 +574,7 @@ pub fn check_closed(g: &Grammar, lattice: &[Vec<usize>], start: usize, items: &[
         return Err("좌변이 단말인 규칙".into());
     }
     for (ri, r) in g.rules.iter().enumerate() {
-        if r.lhs == start && !has(0, ri, 0, 0) {
+        if r.lhs == start && need(0, ri) && !has(0, ri, 0, 0) {
             return Err(format!("시작 예측 없음: 규칙 {ri}"));
         }
     }
@@ -572,7 +583,7 @@ pub fn check_closed(g: &Grammar, lattice: &[Vec<usize>], start: usize, items: &[
         match r.rhs.get(it.dot) {
             Some(&s) if g.is_nonterm(s) => {
                 for &rj in &g.by_lhs[s] {
-                    if !has(it.k, rj, 0, it.k) {
+                    if need(it.k, rj) && !has(it.k, rj, 0, it.k) {
                         return Err(format!("예측 빠짐: 항목 {x}"));
                     }
                 }
@@ -631,4 +642,45 @@ pub fn lean_closed_tables(g: &Grammar, items: &[Item], n: usize) -> (String, Str
     ws.push(']');
     let bl: Vec<Vec<usize>> = g.by_lhs.clone();
     (ts, format!("{:?}", bl), ws)
+}
+
+/// 파이썬 `_SYM_REQ` 와 같은 고정점: 기호를 어떻게 펼쳐도 반드시 나오는 단말 품사 마스크.
+pub fn sym_req(g: &Grammar) -> Vec<u64> {
+    let all_term: u64 = (0..g.num_syms).filter(|&s| !g.is_nonterm(s)).fold(0, |a, s| a | (1u64 << s));
+    let mut req: Vec<u64> = (0..g.num_syms)
+        .map(|s| {
+            if (g.nullable >> s) & 1 == 1 { 0 } else if g.is_nonterm(s) { all_term } else { 1u64 << s }
+        })
+        .collect();
+    loop {
+        let mut changed = false;
+        for s in 0..g.num_syms {
+            if !g.is_nonterm(s) {
+                continue;
+            }
+            let nm = if (g.nullable >> s) & 1 == 1 {
+                0
+            } else {
+                g.by_lhs[s].iter().fold(all_term, |a, &ri| a & g.rules[ri].rhs.iter().fold(0, |b, &x| b | req[x]))
+            };
+            if nm != req[s] {
+                req[s] = nm;
+                changed = true;
+            }
+        }
+        if !changed {
+            return req;
+        }
+    }
+}
+
+fn bits(m: u64) -> Vec<usize> {
+    (0..64).filter(|&i| (m >> i) & 1 == 1).collect()
+}
+
+/// Lean `reqOk` 에 넣을 `symReq`, `ruleReq` 를 Lean 식으로.
+pub fn lean_req(g: &Grammar) -> (String, String) {
+    let sr: Vec<Vec<usize>> = sym_req(g).into_iter().map(bits).collect();
+    let rr: Vec<Vec<usize>> = g.rules.iter().map(|r| bits(r.req)).collect();
+    (format!("{:?}", sr), format!("{:?}", rr))
 }
