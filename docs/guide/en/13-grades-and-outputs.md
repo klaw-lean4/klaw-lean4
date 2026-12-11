@@ -1,0 +1,59 @@
+---
+id: grades-and-outputs
+order: 13
+lang: en
+title: Grades and Output Files
+summary: Exact definitions of Grades A, B, C, and M, pipeline/build and per-source XML audit outputs, annex fine-row provenance, review cards, and source-text review.
+updated: 2026-12-11
+basis_commit: 7aac3d8c4378
+sources:
+  - docs/REVIEW.md
+  - ksem/klawc.py
+  - ksem/kbuild.py
+  - ksem/source_audit.py
+  - ksem/ksemcheck.py
+  - scripts/render_review.py
+  - ksem/merge_report.py
+keywords:
+  - grades
+  - output files
+  - review cards
+  - source review
+  - REVIEW
+---
+
+# Grades and Output Files
+
+## 1. Grades A, B, C, and M (`AGENTS.md` §9, `docs/REVIEW.md`)
+
+| Grade | Meaning | Basis |
+|---|---|---|
+| **A** | Structural defect | Verified by Lean kernel over the parsed article table; whether the table was parsed correctly is outside the kernel (`docs/RIGOR.md` §9) (missing/deleted citations, duplicate articles, `bracketGap`) |
+| **B** | Unconditional clash / contradiction | Verified by kernel for all situations (`clash_all`, unambiguous identical-target `disjointQ_sound`) |
+| **C** | Witness / reading-dependent clash | Kernel witness assuming independent atoms, or heuristic stem-matched quantity/fine/deadline candidates |
+| **M** | Mechanical signal | No kernel proof; never asserted as a defect (*junyong* cycles, unreceived delegations, statutory reservation, definition differences, `bracketJump`) |
+
+Grade M signals are kept in reports and **not** filed as GitHub issues. Human review confirms translation fidelity—it never promotes a grade.
+
+## 2. Output Files in `<out>/`
+
+- `summary.json`: counts of statutes, citations, faults, `roundtrip_checked` / `roundtrip_ok`, timings.
+- `faults.jsonl`: structural diagnostics (Grades A and M).
+- `coverage.json`: sentence-layer IR rates by unit/tier/modality, failure reasons, `use_before_definition`, `unused_definitions`.
+- `conflicts.jsonl` & `conflict_groups.jsonl`: conflict candidates (B/C) and article-pair groups (`n`-th line = `pair_group n`).
+- `resolved.jsonl`: pairs resolved by certificates, markers, `fit`, *lex specialis*, restrictors, or windows.
+- `quantity_conflicts.jsonl`, `definition_conflicts.jsonl`, `typing.jsonl`, `fines.jsonl`, `farkas_conflicts.jsonl`, `brackets.jsonl`, `caps.jsonl`, `incremental.json`, `check_symbols.json`.
+- `build_stages.json`: per-stage durations and completion state from `klawc.py`.
+- `build_status.json`: plan, commands, exit codes, and result for `kbuild.py` full/slice runs.
+- `source_audit.json`: per-source catalog/body/list counts, XML validity and root tags, text volume, missing-body estimate, and normative-analysis scope from a full snapshot build.
+- Annex fine rows in `fines.jsonl` include provenance such as `row`, `row_caps`, `src`, `amb_reason`, and `para_fallback`; these fields expose heuristic matches rather than changing the C grade.
+- `ast/*.json`, `sem/*.jsonl`, `shards/*.jsonl`: intermediate caches and shards.
+
+## 3. Review Cards & Human Review (`scripts/render_review.py`, `docs/REVIEW.md`)
+
+```bash
+python3 scripts/render_review.py --build <out> --out <out>/REVIEW_CARDS.md
+python3 scripts/render_review.py --diff <old> <new> --out diff.md
+```
+
+Human reviewers (no Lean knowledge needed) open `review`-labeled GitHub issues, compare the `law.go.kr` source text against the theorem statement, and answer **Yes / No / Unsure**. Two Yes votes with zero No votes earn the `reviewed` label and remove `-- REVIEW: #N` tags; any No vote triggers a parser/linker fix + regression test or a Discussions thread for new readings.

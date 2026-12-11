@@ -2,6 +2,13 @@
 
 <!-- 무엇을, 왜 바꿨는지 한두 문단으로 적습니다. -->
 
+## 접근
+
+<!-- docs/BRAINSTORMING.md. 고른 길, 생각했지만 버린 길 1~2개와 버린 이유(증거로). -->
+
+- 고른 길:
+- 버린 길과 이유:
+
 ## 검증 결과
 
 ```bash
@@ -29,7 +36,8 @@ bash scripts/check.sh
 
 ### PR 선행 리뷰
 
-- [ ] 열린 PR을 모두 확인하고 리뷰를 남겼다 (`gh api repos/{owner}/{repo}/pulls?state=open`)
+- [ ] (에이전트, 의무) 열린 PR을 모두 확인하고 리뷰를 남겼다 (`gh api repos/{owner}/{repo}/pulls?state=open`)
+- [ ] (사람, 권장) 다른 PR 리뷰에 참여했다. 사람은 비워 둬도 됩니다
 
 ### Lean 증명
 

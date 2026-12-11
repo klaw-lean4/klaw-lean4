@@ -58,13 +58,17 @@ _KIND_CODE_RX = re.compile(r"C\d{4}")
 LEVEL = {"헌법": 0, "법률": 1, "대통령령": 2, "총리령": 3, "부령": 3, "대법원규칙": 3, "국회규칙": 3, "헌법재판소규칙": 3,
          "중앙선거관리위원회규칙": 3, "감사원규칙": 3, "훈령": 4, "예규": 4, "고시": 4, "공고": 4, "지침": 4,
          "조례": 5, "규칙": 6}
+_LEVEL_KEYS_LONGEST_FIRST = sorted((k for k in LEVEL if k), key=len, reverse=True)
 
 def level_of(kind, name):
     if _KIND_CODE_RX.fullmatch(kind or ""):
         return 5 if kind == "C0001" else 6  # 자치법규종류: C0001 조례, 그 밖(규칙·훈령·예규)은 조례 아래
-    for k, v in LEVEL.items():
-        if k and k in (kind or ""):
-            return v
+    if kind in LEVEL:
+        return LEVEL[kind]
+    # 부분 일치는 긴 이름부터 본다. 표 순서대로 보면 "헌법재판소규칙"이 "헌법"(0)에 먼저 걸린다 (#94).
+    for k in _LEVEL_KEYS_LONGEST_FIRST:
+        if k in (kind or ""):
+            return LEVEL[k]
     n = name or ""
     if n.endswith("시행령"):
         return 2
@@ -144,6 +148,32 @@ def cond_atom(c):
         return sort_conj(canon(c[: m.start()])), True
     c2 = _COND_TAIL_RX.sub("", c)
     return sort_conj(canon(c2)), False
+
+# 책임 사유 조건: "채권자의 책임있는 사유로", "당사자쌍방의 책임없는 사유로" (#40)
+# 당사자별 책임 리터럴로 떼어 내면 "채권자 책임 있음"과 "쌍방 책임 없음"이 같은 원자의 긍정·부정이 된다.
+# 채무 관계의 당사자는 채권자와 채무자 둘뿐이므로 "당사자쌍방"은 두 리터럴의 부정으로 펼친다.
+_FAULT_RX = re.compile(r"(?<![가-힣0-9])(당사자\s*쌍방|쌍방|채권자|채무자)의\s*(?:귀)?책임\s*(?:이\s*)?(있는|없는)\s*사유(?:로\s*인하여|로)?\s*")
+_FAULT_PARTY = {"당사자쌍방": ("채권자", "채무자"), "쌍방": ("채권자", "채무자"), "채권자": ("채권자",), "채무자": ("채무자",)}
+
+_FAULT_CONJ = {"또는", "및", "나", "이나", "혹은", "그리고", "와", "과"}
+_FAULT_PREV_OK = re.compile(r"(?:[가이은는을를에도]|에서|으로|로|에게|하여|하고|하거나|하면|되어|된|한|,)$")
+
+def cond_lits(c):
+    """조건 → 리터럴 목록. 책임 사유 구절은 당사자별 리터럴로, 나머지는 cond_atom 하나로."""
+    m = _FAULT_RX.search(c)
+    if not m:
+        return [cond_atom(c)]
+    # 당사자 앞 어절이 접속어('채권자 또는 채무자의')이거나 조사로 끝나지 않는 수식 명사('연대 채무자의')면 펼치지 않는다.
+    # 앞 어절은 조사로 끝나야 한다('채무가 당사자쌍방의') (#42 리뷰)
+    prev = c[: m.start()].split()
+    if prev and (prev[-1] in _FAULT_CONJ or not _FAULT_PREV_OK.search(prev[-1])):
+        return [cond_atom(c)]
+    who, pol = "".join(m.group(1).split()), m.group(2)
+    if pol == "있는" and len(_FAULT_PARTY[who]) > 1:
+        return [cond_atom(c)]  # "쌍방의 책임있는"은 '둘 다'인지 '어느 한쪽'인지 갈려 펼치지 않는다
+    rest = cond_atom(c[: m.start()] + c[m.end():])
+    lits = [("책임:" + p, pol == "없는") for p in _FAULT_PARTY[who]]
+    return lits + ([rest] if rest[0] else [])
 
 def lemma(v):
     """술어 어간 → 행위 표제어: '공개하' ·'공개' → '공개'."""
@@ -377,6 +407,8 @@ def law_records(law, res, ctx):
     fam, lv = ctx["fam"], ctx["level"]
     exempt = defaultdict(list)
     art_basis = defaultdict(bool)
+    art_refs = defaultdict(list)  # 조 안 어느 문장이든 상위·다른 법령을 인용한 문구: 위임 근거 확인용 (#45 리뷰)
+    para_refs = defaultdict(list)  # 같은 것을 항 단위로: 항 자신의 인용을 먼저 본다 (#45 리뷰 2)
     for r in res:
         if r.get("ok") and r.get("role") == "proviso" and r.get("ir") and r["ir"][0].get("mod") == "EXEMPT":
             ir0 = r["ir"][0]
@@ -387,6 +419,8 @@ def law_records(law, res, ctx):
         for t in r.get("refs", []):
             if re.match(r"^(?:「|법\s*제|영\s*제|같은\s?법)", t.strip()):
                 art_basis[r["art"]] = True
+                art_refs[r["art"]].append(t.strip())
+                para_refs[(r["art"], r["para"])].append(t.strip())
     # 조마다 그 조가 다루는 합의제 기관 이름 (맨 처음 나오는 '…위원회/심의회/협의회'). '위원의 임기'처럼 기관을
     # 말하지 않는 주어를 그 기관으로 한정한다 — 서로 다른 위원회의 '위원의 임기'를 같은 대상으로 보지 않기 위해.
     art_body = {}
@@ -421,12 +455,17 @@ def law_records(law, res, ctx):
         for ri, ir in enumerate(r.get("ir", [])):
             mod = ir.get("mod")
             if mod == "DEF" and ri == 0:
-                body = re.sub(r"[\s\"'“”]", "", ir.get("body", ""))
+                # 인용 자리표시 ⟦Rn⟧ 는 원문으로 되돌린다: 「관외 승진전출자」·「관외 감찰전출자」가 같은 ⟦R0⟧ 로 묶이면 안 된다 (#3)
+                body = re.sub(r"[\s\"'“”]", "", unref(ir.get("body", ""), r.get("refs", [])))
                 # 한 단위에 정의가 둘 이상 붙은 경우(본문만 있는 조문을 통째로 읽은 것)는 건너뛴다
                 multi = len(re.findall(r"[\"“][^\"”]{1,60}[\"”]\s*(?:\([^)]*\)\s*)?(?:이)?(?:란|라\s*함은)", r["text"])) > 1
                 # 용어 열쇠는 원문의 따옴표 속 그대로: "비수기(평일)" 과 "비수기(주말)" 은 다른 용어다
                 qt = re.match(r"^\s*(?:\d+\.\s*)?[\"“]([^\"”]{1,60})[\"”]", r["text"])
                 term = re.sub(r"\s+", "", qt.group(1)) if qt else ir.get("term", "").strip()
+                term = unref(term, r.get("refs", [])).strip("「」")
+                # "제6조제9호에 따른 항공기를 말한다" 는 다른 정의를 가리키기만 한다: 정의 불일치 비교 대상이 아니다 (#3)
+                if DEF_RECITE_RX.fullmatch(body) and DEF_RECITE_RX.fullmatch(body).group("t") == term:
+                    continue
                 sc = art_scope.get(r["art"], ("법", 0))
                 skey = "" if sc[0] in ("법", "영", "규칙", "조례") else f"{law['id']}:{r['art']}:{sc[1]}"
                 if body and not multi:
@@ -457,6 +496,7 @@ def law_records(law, res, ctx):
                     keys = sorted({_knp.np_key(x) for x in na["readings"]})
                     if len(keys) > 1:
                         variants = [f"{subj}⟨{unref(k, r.get('refs', []))}⟩" for k in keys]
+            # art 는 정수 조 코드(제N조의M = N*1000+M): group_conflicts 의 x·y 순서와 항 쌍 방향이 이 전제에 기댄다 (#55)
             base = {"law": law["id"], "law_name": law["name"], "level": lv, "fam": fam, "art": r["art"],
                     "para": r["para"], "item": r.get("item", 0), "sent": r["sent"], "role": r["role"], "subj": subj,
                     "act": act, "obj_raw": re.sub(r"\s+", "", ir.get("obj") or "") + (act[act.index("@"):] if "@" in act else ""), "qual": qual, "text": r["text"][:300], "reading": ri, "readings": max(r.get("readings", 1), len(variants)), "truncated": bool(r.get("readings_truncated")) or ntrunc, "anaph_res": bool(r.get("anaph_res")), "folded": bool(r.get("folded")),
@@ -487,11 +527,16 @@ def law_records(law, res, ctx):
             ex_prov = exempt.get((r["art"], r["para"], r.get("orig_item", r.get("item", 0)), r["sent"]), []) if r["role"] == "main" else []
             ex_all = list(dict.fromkeys(e for e in (ex_prov + ex_inline + ex_paren) if e))
             over_all = [unref(e, refs_r) for e in ir.get("excs", []) if not INLINE_EXC_RX.search(e.strip())]
+            conds = [l for c in ir.get("conds", []) for l in cond_lits(unref(c, refs_r))]
+            # 위임 범위 원자는 conds 에 넣지 않고 따로 둔다. 다른 비교(특별규정 등)에 끼어들지 않게 하고,
+            # 위임 해소의 Lean 증명을 만들 때만 조건에 붙인다 (#44, 산림문화휴양법 제11조의4 ①/⑤)
+            deleg = deleg_atoms(ir.get("args", []), refs_r) if mod in POS else []
             for sv in variants:
-                n = {**base, "subj": sv, "mod": mod, "conds": [cond_atom(unref(c, refs_r)) for c in ir.get("conds", [])],
+                n = {**base, "subj": sv, "mod": mod, "conds": list(conds), "deleg": list(deleg),
                      "overrides": over_all,
                      "excs": ex_all,
-                     "refs": refs_r}
+                     "refs": refs_r, "art_refs": sorted(set(art_refs.get(r["art"], []))),
+                     "para_refs": sorted(set(para_refs.get((r["art"], r["para"]), [])))}
                 norms.append(n)
             if ri == 0 and lv >= 2 and mod in ("OBL", "PROH", "NOPOWER") and not art_basis[r["art"]] \
                     and not PUBLIC_SUBJ.search(subj) \
@@ -917,6 +962,7 @@ def ref_points_to(refs_texts, art_code, dst_law_name="", same_law=True):
     return False
 
 FIT_RX = re.compile(r"(?:이|같은)\s?(?:법|영|규칙|조례)(?:[^⟧]{0,30})?에\s?(?:적합|맞|위반되지\s?아니)")
+SPECIALIS_WHY = "묵시적 특별규정 (요건이 더 구체적인 쪽이 우선, Lean Specialis.subsumes·resolves)"
 FIT_WHY = "'이 법에 적합' 요건 (같은 법의 금지 조건과 양립 불가, Lean fit_resolves)"
 
 def fit_atom(n):
@@ -924,6 +970,63 @@ def fit_atom(n):
         if not ng and FIT_RX.search(c):
             return c
     return None
+
+# 위임 범위 한정어: "대통령령으로 정하는 범위에서", "총리령으로 정하는 바에 따라" (#44)
+# 의무·허용이 '하위 법령이 정한 범위 안'에서만 선다는 조건이다. 그 하위 법령의 금지 조건이 서는 상황과는
+# 양립하지 않으므로 '이 법에 적합'과 같은 제약(fitClause)이고, Lean fit_resolves 로 해소한다.
+# 위임받는 법령 종류는 '대통령령', '총리령', '…부령'만 받는다. 'OO부령'은 부처 이름까지 원자에 넣지 않고 '부령'으로 모은다.
+# 명사는 '범위·바·기준'만: '요건·방법·절차'는 '정한 범위 안'이라는 해소 근거와 바로 맞지 않는다 (#45 리뷰)
+DELEG_RX = re.compile(r"(?<![가-힣0-9])(대통령령|총리령|(?:[가-힣]{2,15})?부령)[ \t]*(?:으로|이)[ \t]*정하는[ \t]*(?:범위|바|기준)")
+DELEG_WHY = "위임 범위 요건 (위임받은 하위 법령이 정한 범위·기준 안이라는 조건은 그 법령의 금지 조건과 양립 불가, Lean fit_resolves)"
+DELEG_LEVEL = {"대통령령": 2, "총리령": 3, "부령": 3}  # 위임받는 법령의 위계 (LEVEL 과 같은 수)
+
+def deleg_atoms(args, refs=()):
+    out = []
+    for a in args or ():
+        for m in DELEG_RX.finditer(unref(a or "", refs)):  # 한 한정어에 위임 표현이 둘이면 둘 다 (#45 리뷰)
+            k = "부령" if m.group(1).endswith("부령") else m.group(1)
+            out.append("위임:" + k)
+    return sorted(set(out))
+
+def cited_parent_arts(refs_texts, law_name):
+    """하위 법령 인용 문구가 가리키는 상위 법령 조 코드들: '법 제N조'(시행령·시행규칙에서 '법'은 모법) 또는 '「모법」 제N조'.
+    ref_points_to 는 '법 제' 를 다른 법령 표지(OTHER_LAW)로 보고 이름 없이 받지 않으므로 따로 둔다."""
+    name = re.sub(r"\s+", "", law_name or "")
+    out = set()
+    for t in refs_texts:
+        t = t.strip()
+        lm = re.match(r"^「([^」]+)」", t)
+        if lm:
+            if re.sub(r"\s+", "", lm.group(1)) != name:
+                continue
+        elif not re.match(r"^(?:같은\s*)?법\s*제", t):
+            continue
+        for m in REF_ART.finditer(t):
+            out.add(int(m.group(1)) * 1000 + (int(m.group(2)) if m.group(2) else 0))
+    return out
+
+def deleg_cites(refs_texts, art_code, law_name):
+    """하위 법령 조의 인용 문구가 상위 법령의 그 조를 가리키는가."""
+    return art_code in cited_parent_arts(refs_texts, law_name)
+
+def deleg_basis(y, art_code, law_name):
+    """금지 쪽 규범 y 가 상위 법령 조 art_code 를 위임 근거로 삼는가 (#45 리뷰 2).
+    y 의 항이 모법 조를 인용하면 그 인용만 본다. 항에 인용이 없으면, 그 조 전체가 모법의 한 조만 인용할 때만
+    조 단위 인용을 근거로 받는다. 조의 다른 항이 우연히 그 조를 인용했다고 무관한 항의 금지를 해소하지 않기 위해서다."""
+    pr = cited_parent_arts(y.get("para_refs", []), law_name)
+    if pr:
+        return art_code in pr
+    return cited_parent_arts(y.get("art_refs", []), law_name) == {art_code}
+
+def deleg_atom(n):
+    d = n.get("deleg") or []
+    return d[0] if d else None
+
+def with_deleg(n):
+    """위임 해소 증명용: 위임 범위 원자를 조건에 붙인 규범."""
+    d = deleg_atom(n)
+    # 조건 리터럴은 (원자, 부정 여부): False 는 '위임 범위 안이다'를 긍정으로 붙인다는 뜻
+    return {**n, "conds": list(n["conds"]) + [(d, False)]} if d else n
 
 def resolved(a, b):
     """기본 논리(default logic)로 해소되는가. 해소 근거를 돌려준다 (없으면 None)."""
@@ -940,19 +1043,80 @@ def resolved(a, b):
     for x, y in ((a, b), (b, a)):
         if x["mod"] in POS and y["mod"] not in POS and x["law"] == y["law"] and fit_atom(x) is not None:
             return FIT_WHY
+    # 위임 범위: 상위 법령의 '대통령령으로 정하는 범위에서 할 수 있다'와 같은 가족 하위 법령의 금지
+    for x, y in ((a, b), (b, a)):
+        d = deleg_atom(x)
+        if d is not None and x["mod"] in POS and y["mod"] not in POS and x["fam"] == y["fam"] and x["level"] < y["level"] \
+                and DELEG_LEVEL.get(d.split(":", 1)[1]) == y["level"] \
+                and deleg_basis(y, x["art"], x["law_name"]):
+            # 위임받는 법령 종류와 상대 법령의 위계가 같고, 상대 조가 이 조를 근거로 인용할 때만 (#45 리뷰: 다른 근거 조의 금지는 남긴다)
+            return DELEG_WHY
     # 묵시적 특별규정: 같은 위계에서 한쪽 요건이 다른 쪽 요건을 모두 포함하고 더 있으면, 더 구체적인 쪽이 예외로 우선한다
     # (lex specialis). 위계가 다르면 상위법 우선이 먼저이므로 여기서 해소하지 않는다.
     if a["level"] == b["level"]:
         ca, cb = {tuple(c) for c in a["conds"]}, {tuple(c) for c in b["conds"]}
         if ca < cb or cb < ca:
-            return "묵시적 특별규정 (요건이 더 구체적인 쪽이 우선)"
+            return SPECIALIS_WHY
     return None
 
 RESTRICT_WHY = "금지 쪽 한정어 가운데 의무·허용 쪽에 없는 것이 있다: 그 한정어를 만족하지 않는 방법으로 이행하면 둘 다 지킨다 (Lean Restrict.coexist, 한정어 원자를 해석하지 않을 때)"
 
+RESTRICT_WIN_WHY = "의무·허용의 기간·금액 구간 안에 금지의 구간 밖인 값이 있다: 그 값으로 이행하면 둘 다 지킨다 (Lean Restrict.inW, 증인 값을 커널이 계산)"
+
+def qual_template(q):
+    """한정어에서 수치(값·단위·관계어)를 지운 틀: '30일이내에' → '#에'. 틀이 같아야 구간을 비교한다."""
+    return QTY_RX.sub("#", q)
+
+def qual_window(q):
+    """한정어 하나의 구간 {kind: (lo, hi)} (정수만). 수치가 없거나 정수가 아니면 {}."""
+    out = {}
+    for kind, (lo, hi) in quantities(q).items():
+        if lo.denominator != 1 or (hi is not None and hi.denominator != 1):
+            return {}
+        out[kind] = (int(lo), None if hi is None else int(hi))
+    return out
+
+def window_witness(wa, wb):
+    """wa ⊆ wb 가 아니면 wa 안, wb 밖인 정수 하나. 포함되면 None."""
+    (la, ha), (lb, hb) = wa, wb
+    if la < lb:
+        return la
+    if hb is not None and (ha is None or ha > hb):
+        t = max(la, hb + 1)
+        return t if ha is None or t <= ha else None
+    return None
+
+def covers_detail(pos_qual, neg_qual):
+    """금지의 한정어가 모두 의무·허용 쪽에서 따라 나오는가.
+    문자열이 같으면 따라 나온다. 수치 한정어는 틀이 같은 의무 쪽 한정어의 구간이 금지 구간에 포함될 때 따라 나온다
+    ('30일 이내' ⊆ '60일 이내'). 틀이 같은데 포함되지 않으면 증인 값과 함께 (False, 증인)을 돌려준다."""
+    pos = set(pos_qual)
+    witness = None
+    covered = True
+    for x in neg_qual:
+        if x in pos:
+            continue
+        wx = qual_window(x)
+        hit = False
+        if wx:
+            for y in pos:
+                wy = qual_window(y)
+                if wy and qual_template(y) == qual_template(x) and wy.keys() == wx.keys():
+                    bad = [(k, window_witness(wy[k], wx[k])) for k in wx]
+                    bad = [(k, t) for k, t in bad if t is not None]
+                    if not bad:
+                        hit = True
+                    elif witness is None:
+                        k, t = bad[0]
+                        witness = {"kind": k, "t": t, "pos": y, "neg": x, "wa": list(wy[k]), "wb": list(wx[k])}
+                    break
+        if not hit:
+            covered = False
+    return covered, (witness if not covered else None)
+
 def covers(pos_qual, neg_qual):
-    """금지의 한정어가 모두 의무·허용 쪽에도 있는가 (Lean Restrict.covers)."""
-    return set(neg_qual) <= set(pos_qual)
+    """금지의 한정어가 모두 의무·허용 쪽에서 따라 나오는가 (Lean Restrict.covers, 수치는 구간 포함)."""
+    return covers_detail(pos_qual, neg_qual)[0]
 
 def sig(n):
     return (n["mod"], tuple(tuple(c) for c in n["conds"]), tuple(n["excs"]))
@@ -1006,15 +1170,33 @@ def check_norm_shard(path, stats):
                         why = resolved(a, b)
                         if why:
                             rp = {"a": brief(a), "b": brief(b), "why": why}
-                            if why == FIT_WHY:
+                            if why in (FIT_WHY, DELEG_WHY):
                                 rp["a_full"], rp["b_full"] = (a, b) if a["mod"] in POS else (b, a)
+                                if why == DELEG_WHY:
+                                    rp["a_full"] = with_deleg(rp["a_full"])
+                                rp["act"] = a["act"]
+                            elif why == "같은 항의 단서(다만)" or "특칙" in why:
+                                # 원문 표지(다만, 불구하고)가 우선순위를 직접 정한다: 단서·특칙 쪽이 특별
+                                spec = a if (a["role"] == "proviso" or (a["overrides"] and why != "같은 항의 단서(다만)")) else b
+                                rp["g_full"], rp["s_full"] = (b, a) if spec is a else (a, b)
+                                rp["act"] = a["act"]
+                                rp["marker"] = True
+                            elif why == SPECIALIS_WHY:
+                                ca = {tuple(c) for c in a["conds"]}
+                                cb = {tuple(c) for c in b["conds"]}
+                                rp["g_full"], rp["s_full"] = (a, b) if ca < cb else (b, a)  # 일반, 특별
                                 rp["act"] = a["act"]
                             resolved_pairs.append(rp)
                             continue
                         # 한정어(곳·때·방법) 비교: a 는 의무·허용, b 는 금지·권한없음 쪽이다.
-                        if not covers(a.get("qual", []), b.get("qual", [])):
-                            resolved_pairs.append({"a": brief(a), "b": brief(b), "why": RESTRICT_WHY,
-                                                   "qa": a.get("qual", []), "qb": b.get("qual", [])})
+                        cov, wit = covers_detail(a.get("qual", []), b.get("qual", []))
+                        if not cov:
+                            only_numeric = wit is not None and all(
+                                x in a.get("qual", []) or x == wit["neg"] for x in b.get("qual", []))
+                            resolved_pairs.append({"a": brief(a), "b": brief(b),
+                                                   "why": RESTRICT_WIN_WHY if only_numeric else RESTRICT_WHY,
+                                                   "qa": a.get("qual", []), "qb": b.get("qual", []),
+                                                   **({"win": wit} if only_numeric else {})})
                             continue
                         if emitted >= PAIR_CAP:
                             extra += 1
@@ -1040,8 +1222,100 @@ def check_norm_shard(path, stats):
                 stats["capped_pairs"] += extra
     return conflicts, resolved_pairs, certs
 
+GRADE_ORDER = {"A": 0, "B": 1, "C": 2, "M": 3}
+
+GROUP_SCHEMA = 2  # conflict_groups.jsonl 레코드 형식 판 (#55)
+
+def group_conflicts(conflicts):
+    """충돌 후보를 조문 쌍 단위로 묶는다 (#7). 같은 두 조(항·호·읽기 무관)와 같은 종류·범위면 한 그룹이다.
+    각 후보에 "pair_group" 번호를 달고(conflicts.jsonl 에 실림), 그룹마다 대표 후보와 전개 건수를 돌려준다.
+    번호는 돌려주는 순서(등급, 건수 내림차순, 처음 나온 순)와 같다: conflict_groups.jsonl 의 n번째 줄이 그룹 n.
+    후보 자체는 줄이지 않는다: 보고를 읽기 쉽게 할 뿐 판정은 그대로다.
+    resolved.jsonl 의 해소 쌍은 세지 않는다: 호출측(klawc.py)이 해소되지 않은 충돌 후보(conflicts)만 넘긴다는 전제다.
+    para_pairs 의 항 번호 0 은 "항 정보 없음"(조 단위 참조)을 뜻하는 자리표시다.
+    전제: 등급은 GRADE_ORDER 의 닫힌 집합(AGENTS.md 9: A/B/C/M)이고, 조 번호 art 는 정수 코드다(law_records 가 만든다. x·y 순서와 항 쌍 방향이 이 전제에 기댄다).
+    부수효과: 등급 검사를 모두 통과한 뒤에만 conflicts 의 각 후보에 pair_group 을 써 넣는다(실패하면 conflicts 는 그대로).
+    rep 는 대표 후보 하나다. 그룹에 항 쌍이 여럿이면(rep_covers_all=False) rep 만으로 그룹 전체를 대변하지 않는다.
+    후보의 필수 키: grade(없거나 모르면 ValueError), kind, scope, a, b, a_full·b_full 의 law·law_name·art.
+    선택 키(없으면 기본값): reading_dependent·readings_truncated(False), a_full·b_full 의 para(0).
+    x·y 표시 이름은 그 그룹에 처음 들어온 후보의 law_name 이다(같은 (law, art) 면 입력 순서).
+    그룹 레코드의 schema 는 GROUP_SCHEMA 다(#55: 2 = pair_group 이 정렬 순 번호, *_count, para_pairs, rep_covers_all)."""
+    def side(n):
+        # law_name 은 키에 넣지 않고 출력용으로만 실어 둔다: 키는 법령 ID 와 조 번호뿐이다
+        return (n["law"], n["art"], n["law_name"])
+    def rank(c):
+        # 대표: 등급이 높은 것, 같은 등급이면 읽기 의존·절단이 없는 것, 그다음 먼저 나온 것 (#51 리뷰)
+        return (GRADE_ORDER[c["grade"]], bool(c.get("reading_dependent")), bool(c.get("readings_truncated")))
+    # 등급 검사를 먼저 모두 돌려, 잘못된 후보를 한 번에 알린다(건수와 앞 5건) (#55 리뷰)
+    bad = [i for i, c in enumerate(conflicts) if c.get("grade") not in GRADE_ORDER]  # 등급 키가 없어도 같은 실패로
+    if bad:
+        def where(i):
+            c = conflicts[i]; af = c.get("a_full", {})
+            return (f"후보 {i} ({c.get('kind')}, 법령 {af.get('law_name')}(ID {af.get('law')}) {c.get('a', {}).get('art')}, "
+                    f"등급 {c.get('grade')!r})")
+        raise ValueError("; ".join(map(where, bad[:5])) + f": 알 수 없는 등급 {len(bad)}건, GRADE_ORDER 에 없다")
+    groups, index = [], {}
+    for i, c in enumerate(conflicts):
+        a, b = side(c["a_full"]), side(c["b_full"])
+        # x·y 순서와 항 쌍 방향을 같은 비교 한 번으로 정한다 (#55 리뷰): -1 이면 a 가 x, 1 이면 b 가 x, 0 이면 같은 조
+        o = (a[:2] > b[:2]) - (a[:2] < b[:2])
+        x, y = (a, b) if o <= 0 else (b, a)
+        key = (x[0], x[1], y[0], y[1], c["kind"], c["scope"])
+        G = index.get(key)
+        if G is None:
+            G = index[key] = {"scope": c["scope"], "kind": c["kind"],
+                              "x": {"law": x[2], "law_id": x[0], "art": ksem_label({"art": x[1]})},
+                              "y": {"law": y[2], "law_id": y[0], "art": ksem_label({"art": y[1]})},
+                              "members": [], "grades": {}, "reading_dependent_count": 0, "readings_truncated_count": 0}
+            groups.append(G)
+        pa, pb = c["a_full"].get("para", 0), c["b_full"].get("para", 0)
+        # x·y 순서에 맞춘 항 쌍. 같은 조 안의 쌍은 방향이 없으므로 작은 항을 앞에 둔다 (#55 리뷰)
+        pp = (pa, pb) if o < 0 else (pb, pa) if o > 0 else tuple(sorted((pa, pb)))
+        G["members"].append((i, pp))
+        G["grades"][c["grade"]] = G["grades"].get(c["grade"], 0) + 1
+        G["reading_dependent_count"] += bool(c.get("reading_dependent"))
+        G["readings_truncated_count"] += bool(c.get("readings_truncated"))
+    out = []
+    for G in groups:
+        rep, rep_pp = min(G["members"], key=lambda m: (rank(conflicts[m[0]]), m[0]))
+        r = conflicts[rep]
+        paras = {pp for _, pp in G["members"]}
+        # 그룹 안의 (x 항, y 항) 쌍: 한 그룹에 다른 쟁점(다른 항 쌍)이 섞였는지 본다 (#55 리뷰)
+        out.append({"schema": GROUP_SCHEMA, **{k: v for k, v in G.items() if k != "members"}, "para_pairs": sorted(map(list, paras)),
+                    "grade": r["grade"],
+                    "members": len(G["members"]), "rep": {"a": r["a"], "b": r["b"], "para_pair": list(rep_pp)},
+                    "rep_covers_all": len(paras) == 1, "_idx": [i for i, _ in G["members"]]})
+    out.sort(key=lambda G: (GRADE_ORDER[G["grade"]], -G["members"], G["_idx"][0]))
+    for n, G in enumerate(out):
+        for i in G.pop("_idx"):
+            conflicts[i]["pair_group"] = n
+    # pair_group 번호는 한 실행 안에서만 뜻이 있다(정렬 순서). 실행 사이 대조에는 (x, y, kind, scope)를 쓴다
+    return [{"pair_group": n, **G} for n, G in enumerate(out)]
+
+def pair_label(G, max_pairs=3):
+    """그룹 한 줄 표시: 같은 법령이면 법령명 한 번, 같은 조면 조 한 번, 항 쌍은 앞 max_pairs 개 (#55 리뷰).
+    group_conflicts 가 돌려준 레코드만 받는다(members 가 건수인 것). 항 표기는 rep 와 같은 '제N항'이다."""
+    x, y = G["x"], G["y"]
+    if x["law_id"] != y["law_id"]:
+        # 이름이 같은 다른 법령은 법령 ID 를 붙여 가른다 (#55 리뷰)
+        nx, ny = (x["law"], y["law"]) if x["law"] != y["law"] else (f"{x['law']}(ID {x['law_id']})", f"{y['law']}(ID {y['law_id']})")
+        s = f"{nx} {x['art']}·{ny} {y['art']}"
+    else:
+        s = f"{x['law']} {x['art']}" + ("" if x["art"] == y["art"] else f"·{y['art']}")
+    pp = [p for p in G.get("para_pairs", []) if any(p)]  # 항 0 = 항 정보 없음(조 단위): 둘 다 0 이면 적지 않는다
+    def para_side(n):
+        return f"제{n}항" if n else "조"
+    if not pp or max_pairs <= 0:
+        return s + f" {G['members']}건"
+    tail = ", ".join(f"{para_side(a)}-{para_side(b)}" for a, b in pp[:max_pairs]) + (" …" if len(pp) > max_pairs else "")
+    return s + f" {G['members']}건 [{tail}]"
+
 # 앞 문장을 받는 지시어 주어·목적어("그 임기", "그 기간", "이를"): 같은 조 밖에서는 무엇을 가리키는지 모른다
 ANAPH_RX = re.compile(r"^\s*(?:그|이)\s+(?!법|영|규칙|조례)")
+
+# 정의 본문이 '인용 + 에 따른/의 + 같은 용어' 뿐인 재인용 정의 (공백·따옴표를 뺀 본문에 맞춘다)
+DEF_RECITE_RX = re.compile(r"(?:「[^」]{1,80}」)?(?:같은법|이법|법|이영|영|이규칙|규칙)?(?:제\d+조(?:의\d+)?(?:제\d+항)?(?:제\d+호(?:의\d+)?)?(?:[가-하]목)?)+"
+                           r"(?:에따른|에서정한|에서정하는|의)(?P<t>.+)")
 
 def unref(s, refs):
     """⟦Rn⟧ 자리표시를 실제 인용문으로 되돌린다: 서로 다른 조문을 가리키는 주어·목적어가 같아 보이지 않게."""
@@ -1303,7 +1577,21 @@ def emit_checks(conflicts, certs, qconf, typing, out, write, res_pairs=(), fines
             L.append(f"/-- 증인 상황: 원자 {witness} 만 참. -/")
             L.append(f"theorem c{k}_witness : clash c{k}a c{k}b (ofList {witness}) = true := by decide +kernel\n")
             c["lean"] = f"KLawC.Checks.{mod}.c{k}_witness"
+        v = cover_verdict(a, b)
+        c["cover"] = v
+        L.append(f"/-- 덮개 판정({v}): 원자 수와 무관한 선형 검사, 뜻은 Cover.classify_sound. -/")
+        L.append(f"theorem c{k}_cover : KLawC.Cover.classifyNorms c{k}a c{k}b = .{v} := by decide\n")
         return L
+
+    def cover_verdict(a, b):
+        """Lean Cover.classifyNorms 를 파이썬으로 그대로 옮긴 것 (같은 행위·반대 양상은 호출하는 쪽이 보장).
+        조건과 예외는 같은 원자 공간을 쓴다(예외 e 는 원자 e 가 거짓이어야 적용). 'free' 는 contra() 가 쌍을 찾는 경우와 같다."""
+        L = [(atom(x), not ng) for x, ng in a["conds"]] + [(atom(e), False) for e in a["excs"]] + \
+            [(atom(x), not ng) for x, ng in b["conds"]] + [(atom(e), False) for e in b["excs"]]
+        S = set(L)
+        if any((x, not v) in S for x, v in L):
+            return "free"
+        return "clashAll" if not L else "clashSome"
 
     def contra(a, b):
         """a·b 의 조건·예외에서 모순되는 원자 쌍 (kind, x, s) 를 찾는다. 없으면 None."""
@@ -1383,11 +1671,13 @@ def emit_checks(conflicts, certs, qconf, typing, out, write, res_pairs=(), fines
 
     def r_fit(k, r, mod):
         a, b = r["a_full"], r["b_full"]
-        fa = atom(fit_atom(a))
+        fx = fit_atom(a)
+        fa = atom(fx if fx is not None else deleg_atom(a))
+        what = "'이 법에 적합'" if fx else "위임 범위 요건"
         r["lean"] = f"KLawC.Checks.{mod}.f{k}_resolved"
         return [f"/-- [해소·적합 요건] 「{lean_doc(a['law_name'])}」 {ksem_label(a)}: {lean_doc(a['text'][:200])}\n"
                 f"  「{lean_doc(b['law_name'])}」 {ksem_label(b)}: {lean_doc(b['text'][:200])}\n"
-                f"  '이 법에 적합'(원자 {fa})이 B 의 금지 조건과 양립할 수 없다는 제약 아래, 모든 상황에서 충돌이 없다. -/",
+                f"  {what}(원자 {fa})이 B 의 금지 조건과 양립할 수 없다는 제약 아래, 모든 상황에서 충돌이 없다. -/",
                 f"def f{k}a : Norm := {norm_lit(a, r['act'])}", f"def f{k}b : Norm := {norm_lit(b, r['act'])}",
                 f"theorem f{k}_resolved : ∀ v, sat [fitClause {fa} f{k}b] v = true → clash f{k}a f{k}b v = false :=\n"
                 f"  fun v h => fit_resolves _ _ {fa} (by decide) v h\n"]
@@ -1405,23 +1695,34 @@ def emit_checks(conflicts, certs, qconf, typing, out, write, res_pairs=(), fines
                 f"  KLawC.Restrict.coexist _ _ (by decide)\n"]
     restricts = [r for r in res_pairs if r.get("why") == RESTRICT_WHY]
 
+    def fine_auths(f):
+        """금액 한 건의 근거 상한 Lean 목록. 조례 기록은 auths(근거 상한들), 그 밖은 cap 하나 (#170).
+        지방자치법이 정한 상한은 숫자 대신 Core/Fine.lean 의 KLawC.Local 상수로 적는다."""
+        import kfine
+        srcs = set(f.get("auth_srcs", ()))
+        consts = {getattr(kfine, n): kfine.LEAN_CONST[s] for s, n in
+                  (("local-ordinance", "LOCAL_ORDINANCE"), ("local-facility", "LOCAL_FACILITY"), ("local-evasion", "EVASION_TIMES")) if s in srcs}
+        return "[" + ", ".join(consts.get(c, str(c)) for c in (f.get("auths") or [f["cap"]])) + "]"
     def r_over(k, f, mod):
         f["lean"] = f"KLawC.Checks.{mod}.p{k}_over"
-        return [f"/-- [C·과태료 상한 초과] 「{lean_doc(f['law_name'])}」 {ksem_label(f)}: {f['amount']}원, 상한 {f['cap']}원 ({f['src']})\n"
+        unit = f.get("unit", "원")
+        return [f"/-- [C·과태료 상한 초과] 「{lean_doc(f['law_name'])}」 {ksem_label(f)}: {f['amount']}{unit}, "
+                f"근거 상한 {f.get('auths') or [f['cap']]}{unit} ({f['src']})\n"
                 f"  {lean_doc(f['text'][:200])} -/",
-                f"def p{k} : Fine := ⟨{f['amount']}, {f['cap']}, {k}⟩",
-                f"theorem p{k}_over : p{k}.cap < p{k}.amount := Fine.over _ (by decide)\n"]
+                f"def p{k} : FineA := ⟨{f['amount']}, {fine_auths(f)}, {k}⟩",
+                f"theorem p{k}_over : p{k}.auths ≠ [] ∧ ∀ c ∈ p{k}.auths, c < p{k}.amount :=\n"
+                f"  ⟨by decide +kernel, FineA.over _ (by decide +kernel)⟩\n"]
     over = [f for f in fines if f["amount"] > f["cap"]]
     within = [f for f in fines if f["amount"] <= f["cap"]]
-    for start in range(0, len(within), chunk):  # 상한 이내인 금액: 모두 상한 이내라는 한 진술
+    for start in range(0, len(within), chunk):  # 상한 이내인 금액: 모두 어떤 근거 상한 이내라는 한 진술
         part = within[start: start + chunk]
         name = f"W{start // chunk:04d}"
         keep_checks.add(f"{name}.lean")
-        items = ",\n  ".join(f"⟨{f['amount']}, {f['cap']}, {start + i}⟩" for i, f in enumerate(part))
+        items = ",\n  ".join(f"⟨{f['amount']}, {fine_auths(f)}, {start + i}⟩" for i, f in enumerate(part))
         write(os.path.join(checks_dir, f"{name}.lean"), "\n".join([
             "import KLawC.Core\nimport KLawC.Theories\nset_option linter.all false", "\n/-! 생성됨: 손으로 고치지 말 것. -/", f"namespace KLawC.Checks.{name}\n",
-            f"def fs : List Fine := [{items}]", "theorem all_ok : fs.all Fine.ok = true := by decide +kernel",
-            "theorem within : ∀ f ∈ fs, f.amount ≤ f.cap := Fine.all_within fs all_ok\n", f"end KLawC.Checks.{name}\n"]))
+            f"def fs : List FineA := [{items}]", "theorem all_ok : fs.all FineA.ok = true := by decide +kernel",
+            "theorem within : ∀ f ∈ fs, ∃ c ∈ f.auths, f.amount ≤ c := FineA.all_within fs all_ok\n", f"end KLawC.Checks.{name}\n"]))
         mods.append(f"KLawC.Checks.{name}")
     def r_farkas(k, f, mod):
         f["lean"] = f"KLawC.Checks.{mod}.z{k}"
@@ -1431,9 +1732,44 @@ def emit_checks(conflicts, certs, qconf, typing, out, write, res_pairs=(), fines
         return [analysis.lean_farkas(f"z{k}", cons, f["lam"], doc)]
     flush("Z", list(farkas), r_farkas)
     flush("P", over, r_over)
+    def r_window(k, r, mod):
+        w, a, b = r["win"], r["a"], r["b"]
+        lean_opt = lambda h: "none" if h is None else f"(some {h})"
+        r["lean"] = f"KLawC.Checks.{mod}.w{k}_window"
+        return [f"/-- [공존·구간] 「{lean_doc(a['law'])}」 {a['art']}: {lean_doc(a['text'][:200])}\n"
+                f"  「{lean_doc(b['law'])}」 {b['art']}: {lean_doc(b['text'][:200])}\n"
+                f"  {lean_doc(w['pos'])} 의 구간 안이면서 {lean_doc(w['neg'])} 의 구간 밖인 값 {w['t']} ({w['kind']})으로 이행하면 둘 다 지킨다. -/",
+                f"theorem w{k}_window : KLawC.Restrict.inW {w['wa'][0]} {lean_opt(w['wa'][1])} {w['t']} = true ∧ "
+                f"KLawC.Restrict.inW {w['wb'][0]} {lean_opt(w['wb'][1])} {w['t']} = false := by decide\n"]
+    windows = [r for r in res_pairs if r.get("why") == RESTRICT_WIN_WHY]
+
+    def r_specialis(k, r, mod):
+        g, sp = r["g_full"], r["s_full"]
+        r["lean"] = f"KLawC.Checks.{mod}.s{k}_special"
+        return [f"/-- [특별법 우선] 일반: 「{lean_doc(g['law_name'])}」 {ksem_label(g)}: {lean_doc(g['text'][:200])}\n"
+                f"  특별: 「{lean_doc(sp['law_name'])}」 {ksem_label(sp)}: {lean_doc(sp['text'][:200])}\n"
+                f"  특별 쪽 요건이 일반 쪽 요건을 모두 포함한다(커널 확인). 일반이 특별에 양보하면 어떤 상황에서도 충돌이 없다. -/",
+                f"def s{k}g : Norm := {norm_lit(g, r['act'])}", f"def s{k}s : Norm := {norm_lit(sp, r['act'])}",
+                f"theorem s{k}_special : KLawC.Specialis.subsumes s{k}g s{k}s = true := by decide",
+                f"theorem s{k}_resolved : ∀ v, KLawC.Specialis.effClash s{k}g s{k}s v = false := KLawC.Specialis.resolves _ _\n"]
+    specs = [r for r in res_pairs if r.get("why") == SPECIALIS_WHY]
+
+    def r_marker(k, r, mod):
+        g, sp = r["g_full"], r["s_full"]
+        r["lean"] = f"KLawC.Checks.{mod}.v{k}_resolved"
+        return [f"/-- [원문 표지 우선: {lean_doc(r['why'])}] 일반: 「{lean_doc(g['law_name'])}」 {ksem_label(g)}: {lean_doc(g['text'][:200])}\n"
+                f"  특별: 「{lean_doc(sp['law_name'])}」 {ksem_label(sp)}: {lean_doc(sp['text'][:200])}\n"
+                f"  우선순위는 원문 표지가 정한다(전제). 일반이 특별에 양보하면 어떤 상황에서도 충돌이 없다. -/",
+                f"def v{k}g : Norm := {norm_lit(g, r['act'])}", f"def v{k}s : Norm := {norm_lit(sp, r['act'])}",
+                f"theorem v{k}_resolved : ∀ v, KLawC.Specialis.effClash v{k}g v{k}s v = false := KLawC.Specialis.resolves _ _\n"]
+    markers = [r for r in res_pairs if r.get("marker")]
+
     flush("C", conflicts, r_conflict)
     flush("F", fits, r_fit)
     flush("R", restricts, r_restrict)
+    flush("I", windows, r_window)
+    flush("S", specs, r_specialis)
+    flush("V", markers, r_marker)
     flush("K", certs_ok, r_cert)
     flush("Q", qconf, r_qty)
     flush("T", typing, r_typing)

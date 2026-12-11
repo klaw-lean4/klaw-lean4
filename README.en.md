@@ -127,7 +127,7 @@ theorem no_conflict_all_readings :
 
 - **Legal hierarchy**: `Constitution → Act → Presidential Decree → Ministerial Order → Administrative Rule → Ordinance/Regulation`
 - **Finding grades**:
-  - **A**: Structural defect (citation to a non-existent article, paragraph, sub-paragraph, item, or schedule). Confirmed by the Lean kernel via lookup-table computation.
+  - **A**: Structural defect (citation to a non-existent article, paragraph, sub-paragraph, item, or schedule). The Lean kernel confirms, by computation, that the target is absent or marked deleted **in the article table the generator extracted from the source**. Whether that table and the citation links were extracted correctly is outside the kernel (the Python front end) and is measured by regression tests and N-version cross-checking ([trusted base](docs/RIGOR.md#9-신뢰-기반-tcb-정리)).
   - **B**: Conflict in all situations (`clash_all`).
   - **C**: Conflict in a witness situation, or conflict depending on the reading.
   - **M**: Mechanical signal only. Not asserted to be a defect.
@@ -165,7 +165,7 @@ flowchart LR
 | `tests/` | Regression tests, per-technique tests, hand-written sample XML (`test_benchmark.py`, `test_audit_counterexamples.py`, `test_perf_equiv.py`) |
 | `scripts/check.sh` | Full verification suite (also run by CI) |
 | `scripts/render_review.py` | Generates human review cards from findings and diffs two snapshots |
-| `docs/` | [ROADMAP.md](docs/ROADMAP.md), [RIGOR.md](docs/RIGOR.md), [REVIEW.md](docs/REVIEW.md), and `reading/` notes |
+| `docs/` | [ROADMAP.md](docs/ROADMAP.md), [RIGOR.md](docs/RIGOR.md), [REVIEW.md](docs/REVIEW.md), and `reading/` (compiler and Lean technique notes) |
 
 <details>
 <summary><b>Compiler logic in detail (<code>ksem/</code>)</b></summary>
@@ -223,6 +223,9 @@ All proofs close with kernel `decide` or general theorems — zero `sorry` and z
 # Full check suite (tests, Lean build, axiom audit, end-to-end sample)
 bash scripts/check.sh
 
+# Run Python tests serially for diagnosis
+CHECK_JOBS=1 bash scripts/check.sh
+
 # End-to-end run on the sample XML corpus
 python3 ksem/klawc.py all --raw tests/samples/sample --out /tmp/kx
 cd /tmp/kx/lean && lake build
@@ -245,6 +248,8 @@ python3 compiler/build.py --snapshot /tmp/snap --out /tmp/fe --jobs 4
 python3 ksem/merge_report.py --fe /tmp/fe --sem /tmp/kx --out /tmp/kx/REPORT.md
 ```
 
+The full check runs independent tests two at a time by default (`CHECK_JOBS=1`–`4`). It reports each Python suite's exit status and duration, phase timings, and an aggregate failure list before exiting nonzero. To keep temporary logs and artifacts after a failed run, use `CHECK_KEEP_TMP=1 bash scripts/check.sh`. `CHECK OK` means the checks explicitly listed in the script passed; it cannot guarantee that every possible defect is absent.
+
 Pass real statute data via `--raw <law body directory>`. For local ordinances, provide parent statutes as context with `--context <law body directory>`. Sentence-layer results are cached by the hashes of `ksem.py` and `_ksem_fast.c`, so editing only the checking stage reuses the cache.
 
 ---
@@ -253,8 +258,10 @@ Pass real statute data via `--raw <law body directory>`. For local ordinances, p
 
 | Document | Description |
 |---|---|
+| [docs/guide/README.md](docs/guide/README.md) | Human-oriented guide for readers new to law, logic, and Lean (Korean & English; PDFs built by CI `guide-pdf`) |
 | [docs/RIGOR.md](docs/RIGOR.md) | Compiler-theory mapping, invariants, and trust boundaries |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Phase 1–4 implementation summary and known limitations |
+| [docs/RELEASING.md](docs/RELEASING.md) · [CHANGELOG.md](CHANGELOG.md) | Versioning, release criteria and cadence, Linux install (container, `install.sh`), changelog (Korean) |
 | [docs/REVIEW.md](docs/REVIEW.md) | Source-text review workflow (no Lean knowledge required) |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Guide for reviewers, false-positive reporters, and code/Lean contributors |
 | [AGENTS.md](AGENTS.md) | Rules followed by both AI coding agents and human contributors |

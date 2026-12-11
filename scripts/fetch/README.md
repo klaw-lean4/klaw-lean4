@@ -1,0 +1,71 @@
+# 법령 원문 수집기
+
+릴리스에는 법령 원문이 들어 있지 않습니다. 이 수집기로 law.go.kr Open API에서 직접 받습니다(#155).
+
+## 준비
+
+1. law.go.kr Open API 인증키(OC)를 받습니다. https://open.law.go.kr 에서 회원 가입 뒤 Open API 사용을 신청합니다.
+2. Python 3.11+만 있으면 됩니다(표준 라이브러리만 씀).
+
+인증키는 저장소, 커밋, 이슈, 로그에 남기지 않습니다(AGENTS.md 규칙 6). 수집기는 오류 메시지에서 키를 가립니다.
+
+## 받기
+
+```bash
+# 전체 (약 26GB, 처음이면 하루 넘게 걸림. 끊겨도 다시 돌리면 이어받음)
+bash scripts/fetch/fetch_all.sh --oc <인증키> snap/$(date +%F)
+
+# 셸 기록에 키를 남기지 않으려면 환경변수로
+read -rs KLAW_OC && export KLAW_OC
+bash scripts/fetch/fetch_all.sh snap/$(date +%F)
+
+# 일부 유형만
+KLAW_FETCH_TARGETS="law admrul" bash scripts/fetch/fetch_all.sh --oc <인증키> snap/$(date +%F)
+
+# 한 유형, 처음 몇 건만 (시험용)
+python3 scripts/fetch/fetch_law.py --target law --snapshot snap/test --oc <인증키> --limit 20
+```
+
+기본 속도는 초당 4건, 동시 요청 4개입니다(`fetch_all.sh <스냅샷> <rps> <workers>`). 공용 API이므로 올리지 않는 것을 권합니다.
+
+| 유형 | 내용 | 대략 건수(2026-12) |
+|---|---|---:|
+| `law` | 법령 | 5,600 |
+| `admrul` | 행정규칙 | 24,000 |
+| `ordin` | 자치법규 | 162,000 |
+| `detc` | 헌재결정례 | 38,000 |
+| `expc` | 법령해석례 | 9,000 |
+| `prec` | 판례 (국세법령정보시스템 본문 없는 것은 건너뜀) | 175,000 |
+| `decc` | 행정심판례 | 35,000 |
+| `trty` | 조약 | 3,600 |
+| `licbyl` | 별표·서식 (목록만) | 40,000 |
+
+## 구조
+
+```
+snap/<날짜>/
+  status.json                 유형별 진행 상황
+  <유형>/list/page_NNNNN.xml  목록 페이지
+  <유형>/catalog.jsonl        목록에서 뽑은 항목(일련번호, ID, 이름, 종류, 시행일)
+  <유형>/body/<일련번호>.xml  본문
+  <유형>/manifest.jsonl       받은 본문의 바이트와 sha256
+  <유형>/unavailable.jsonl    API가 본문 없음으로 답한 항목
+  <유형>/failed.jsonl         재시도 뒤에도 실패한 항목(있을 때만)
+```
+
+`ksem/kbuild.py full --snap snap/<날짜>`가 이 구조를 그대로 읽습니다.
+
+## 릴리스의 입력과 맞춰 보기
+
+릴리스마다 그 결과를 만든 스냅샷의 목록이 있습니다. 요약은 저장소 `data/snapshots/<날짜>.json`과 릴리스 자산 `snapshot-<날짜>.json`, 파일별 목록은 릴리스 자산 `snapshot-files-<날짜>.jsonl.gz`입니다.
+
+```bash
+python3 scripts/snapshot_manifest.py verify snap/<날짜> data/snapshots/<날짜>.json \
+  --files snapshot-files-<날짜>.jsonl.gz
+```
+
+마지막 줄이 `SNAPSHOT SAME`이면 릴리스와 같은 입력입니다. 법령은 계속 바뀌고 API는 지난 시점의 목록을 그대로 다시 주지 않으므로, 다른 날 받은 스냅샷은 보통 `SNAPSHOT DIFFERS`가 나오고 다른 유형과 파일을 알려 줍니다.
+
+## 출처
+
+팀 공용 서버에서 2026-12-09 스냅샷을 받을 때 쓰던 스크립트를 저장소로 옮겼습니다. 옮기면서 https 기본 주소, `--base-url`, `KLAW_OC` 환경변수, 오류 메시지의 키 가리기, 스냅샷 디렉터리 필수 인자, 보수적인 기본 속도(초당 4건)를 더했습니다.

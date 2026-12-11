@@ -1,0 +1,350 @@
+#!/usr/bin/env python3
+"""전체 빌드와 부분 빌드 (#78). 스냅샷 디렉터리 하나를 받아 klawc.py all 을 정해진 순서로 돌린다.
+
+    # 전체: 법률·행정규칙 → 자치법규(법률을 문맥으로). 두 번째부터는 바뀐 법령만 다시 본다(--incremental)
+    python3 ksem/kbuild.py full  --snap SNAP_DIR --out OUT [--jobs N] [--lake]
+    # 부분: 대상 법령과 그 위로 닫힌 묶음 up(대상)만 검사한다(#50). 전체 빌드 결과(OUT/law 또는 OUT/ordin)를 기준으로 쓴다
+    python3 ksem/kbuild.py slice --base OUT/law --target "개인정보 보호법 시행령" --out OUT2 [--down] [--lake]
+    # 무엇을 할지만 보기
+    python3 ksem/kbuild.py slice --base OUT/law --target 정보공개법 --dry-run
+
+up(대상) 의 정의:
+  - 대상 문서(이름이나 법령ID, 쉼표로 여럿)에서 시작한다.
+  - 인용 간선 src→dst 를 따라가되, dst 의 위계가 src 보다 낮지 않을 때만 간다(같은 위계·상위 위계). 위계는 ksemcheck.level_of.
+  - 이름 부모를 더한다: 'X 시행규칙' → 'X 시행령', 'X'; 'X 시행령' → 'X'. 말뭉치에 있을 때만.
+  - 헌법이 말뭉치에 있으면 늘 넣는다("헌법까지").
+  - --down 이면 대상 문서를 인용하는 문서(한 단계)도 넣는다: 대상을 바꿨을 때 영향을 받는 아래쪽.
+묶음 안의 문서는 검사 대상(--raw), 묶음 밖이지만 묶음이 인용하는 문서는 문맥(--context)으로만 쓴다.
+결과는 klawc.py all 과 같은 파일이고, 실행 기록은 OUT/build_status.json 에 남는다.
+같은 OUT 을 두 실행이 동시에 쓰지 않도록 OUT/.kbuild.lock 을 잡는다(다른 OUT 은 동시에 돌아도 된다).
+"""
+import argparse, glob, hashlib, shutil, fcntl, json, os, pickle, re, subprocess, sys, tempfile, time
+from collections import defaultdict
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+CORPORA_LAW = ("law", "admrul")   # 법률·시행령·시행규칙, 행정규칙: 한 빌드로 함께 본다(위계 사이 검사)
+CORPUS_ORDIN = "ordin"            # 자치법규: 법률 빌드를 문맥으로 따로 본다
+_SUFFIX_PARENTS = ((" 시행규칙", (" 시행령", "")), (" 시행령", ("",)))
+
+
+def corpus_dir(snap, name):
+    """스냅샷 안 말뭉치 디렉터리: <snap>/<name>/body 가 있으면 그것, 없으면 <snap>/<name>."""
+    d = os.path.join(snap, name, "body")
+    if os.path.isdir(d):
+        return d
+    d = os.path.join(snap, name)
+    return d if os.path.isdir(d) else None
+
+
+def snap_date(snap):
+    m = re.search(r"(\d{4})-?(\d{2})-?(\d{2})", os.path.basename(os.path.normpath(snap)))
+    return "".join(m.groups()) if m else ""
+
+
+# ---------------------------------------------------------------- 묶음 계산 (순수 함수: 시험 대상)
+def norm_name(s):
+    return "".join((s or "").split())
+
+
+def name_parents(name, by_name):
+    """'X 시행규칙' → ['X 시행령', 'X'] 가운데 말뭉치에 있는 문서 ID."""
+    out = []
+    for suf, parents in _SUFFIX_PARENTS:
+        if (name or "").endswith(suf):
+            base = name[: -len(suf)]
+            for p in parents:
+                out += by_name.get(norm_name(base + p), [])
+            break
+    return out
+
+
+def upward_slice(targets, edges, meta, down=False):
+    """targets: 문서 ID 목록. edges: (src, dst) 목록. meta: {id: {"name", "level"}}.
+    돌려주는 것: (묶음 ID 집합, 문맥 ID 집합). 같은 입력이면 늘 같은 결과."""
+    out_e = defaultdict(set)
+    in_e = defaultdict(set)
+    for s, d in edges:
+        if s != d:
+            out_e[s].add(d)
+            in_e[d].add(s)
+    by_name = defaultdict(list)
+    for i, m in meta.items():
+        by_name[norm_name(m.get("name"))].append(i)
+    lv = lambda i: meta.get(i, {}).get("level", 99)
+    seen, stack = set(), sorted(set(targets))
+    while stack:
+        i = stack.pop()
+        if i in seen:
+            continue
+        seen.add(i)
+        nxt = [d for d in out_e[i] if d in meta and lv(d) <= lv(i)]
+        nxt += name_parents(meta.get(i, {}).get("name"), by_name)
+        stack += sorted(set(nxt) - seen)
+    seen |= {i for i, m in meta.items() if m.get("level") == 0}  # 헌법
+    if down:
+        seen |= {s for t in targets for s in in_e[t] if s in meta}
+    ctx = {d for i in seen for d in out_e[i] if d in meta} - seen
+    return seen, ctx
+
+
+def find_targets(spec, meta):
+    """'이름' 또는 '법령ID'(쉼표로 여럿) → ID 목록. 이름은 공백을 무시하고 정확히 같은 것만. 없거나 여럿이면 오류."""
+    ids = []
+    by_name = defaultdict(list)
+    for i, m in meta.items():
+        by_name[norm_name(m.get("name"))].append(i)
+    for t in [x.strip() for x in spec.split(",") if x.strip()]:
+        if t in meta:
+            ids.append(t)
+            continue
+        hit = sorted(by_name.get(norm_name(t), []))
+        if not hit:
+            raise SystemExit(f"대상을 찾지 못함: {t!r} (이름은 공백을 빼고 정확히 같아야 합니다. 법령ID 도 됩니다)")
+        if len(hit) > 1:
+            raise SystemExit(f"이름이 같은 문서가 {len(hit)}개: {t!r} → 법령ID 로 고르세요: {', '.join(hit)}")
+        ids += hit
+    return ids
+
+
+# ---------------------------------------------------------------- 기준 빌드 읽기
+def load_base(base):
+    """전체 빌드 출력(state.json, _parse_cache.pkl)에서 간선, 문서 메타, ID→파일, 그 빌드의 인자를 읽는다.
+    인자는 klawc args_sig: [판, raw, part, context, date, eff_date, detc, no_lean, no_sem, np_layer]."""
+    import klawc, ksemcheck
+    sp = os.path.join(base, "state.json")
+    if not os.path.exists(sp):
+        raise SystemExit(f"{sp} 이 없습니다. 먼저 full 로 전체 빌드를 돌리세요")
+    st = json.load(open(sp, encoding="utf-8"))
+    sha_to_id = {h: i for i, h in st["sha256"].items()}
+    sig = st.get("args_sig") or []
+    fsha = st.get("files_sha256")
+    if not fsha:
+        # 해석 실패·법령ID 중복이 있던 빌드는 파일 해시를 남기지 않는다(서버 admrul 에 중복 495개).
+        # 그 빌드의 원문 디렉터리(args_sig[1] raw, [3] context)를 klawc 와 같은 순서로 다시 훑어 해시로 짝짓는다.
+        # klawc 는 같은 법령ID 가운데 먼저 읽은 파일을 쓰므로, 여기서도 먼저 나온 파일을 고른다.
+        dirs = [d for k in (1, 3) if len(sig) > k for d in (sig[k] or "").split(",") if d]
+        files = [f for d in dirs for f in sorted(glob.glob(os.path.join(d, "**", "*.xml"), recursive=True))]
+        if not files:
+            raise SystemExit(f"{sp} 에 files_sha256 이 없고 원문 디렉터리도 찾지 못했습니다 ({dirs})")
+        print(f"[kbuild] 기준 빌드에 files_sha256 이 없어(해석 실패나 법령ID 중복) 원문 {len(files)}개의 해시를 다시 셉니다", flush=True)
+        fsha = {}
+        for f in files:
+            with open(f, "rb") as fh:
+                fsha[f] = hashlib.sha256(fh.read()).hexdigest()
+    id_file = {}
+    for f, h in fsha.items():
+        if h in sha_to_id and sha_to_id[h] not in id_file:
+            id_file[sha_to_id[h]] = f
+    meta = {}
+    pc = os.path.join(base, "_parse_cache.pkl")
+    pdata = {}
+    if os.path.exists(pc):
+        try:
+            ver, pdata = pickle.load(open(pc, "rb"))
+            if ver != klawc._PARSE_CACHE_VER:
+                pdata = {}
+        except Exception:
+            pdata = {}
+    for i, f in id_file.items():
+        h = fsha[f]
+        if h in pdata:
+            _, name, skel, full = pdata[h]
+            kind = (skel or full or {}).get("kind", "")
+        else:  # 캐시 판이 다르면 머리만 다시 읽는다
+            l = klawc.parse_law_xml(f, is_ctx=True)
+            name, kind = l["name"], l["kind"]
+        meta[i] = {"name": name, "kind": kind, "level": ksemcheck.level_of(kind, name), "file": f}
+    base_args = {"date": sig[4] if len(sig) > 4 else "", "detc": sig[6] if len(sig) > 6 else ""}
+    return st["edges"], meta, base_args
+
+
+# ---------------------------------------------------------------- 실행
+class Run:
+    """한 OUT 에 대한 실행 기록과 잠금."""
+    def __init__(self, out, mode, info):
+        os.makedirs(out, exist_ok=True)
+        self.out = out
+        self.lock = open(os.path.join(out, ".kbuild.lock"), "w")
+        try:
+            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit(f"{out} 에서 다른 빌드가 돌고 있습니다(.kbuild.lock). 다른 --out 을 쓰거나 끝나기를 기다리세요")
+        self.status = {"mode": mode, **info, "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "steps": [], "result": "running"}
+        self.save()
+
+    def save(self):
+        p = os.path.join(self.out, "build_status.json")
+        tmp = p + ".tmp"
+        json.dump(self.status, open(tmp, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        os.replace(tmp, p)
+
+    def step(self, name, cmd, cwd=None):
+        t0 = time.time()
+        print(f"[kbuild] {name}: {' '.join(cmd)}", flush=True)
+        rc = subprocess.call(cmd, cwd=cwd)
+        self.status["steps"].append({"name": name, "cmd": cmd, "rc": rc, "seconds": round(time.time() - t0, 1)})
+        self.save()
+        if rc != 0:
+            self.finish(f"failed: {name} (rc {rc})")
+            raise SystemExit(rc)
+
+    def finish(self, result="ok"):
+        self.status["result"] = result
+        self.status["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        self.save()
+        print(f"[kbuild] {result}", flush=True)
+
+
+def klawc_cmd(raw, out, a, context=(), extra=()):
+    cmd = [sys.executable, os.path.join(HERE, "klawc.py"), "all", "--raw", ",".join(raw), "--out", out]
+    if context:
+        cmd += ["--context", ",".join(context)]
+    if a.jobs:
+        cmd += ["--jobs", str(a.jobs)]
+    if a.no_lean:
+        cmd += ["--no-lean"]
+    if a.no_sem:
+        cmd += ["--no-sem"]
+    return cmd + list(extra)
+
+
+def lake_step(run, lean_dir):
+    if os.path.isdir(lean_dir):
+        run.step(f"lake build {os.path.basename(os.path.dirname(lean_dir))}", ["lake", "build"], cwd=lean_dir)
+
+
+def cmd_full(a):
+    snap = os.path.abspath(a.snap)
+    law_dirs = [d for d in (corpus_dir(snap, c) for c in CORPORA_LAW) if d]
+    if not law_dirs:
+        raise SystemExit(f"{snap} 에 law/admrul 디렉터리가 없습니다")
+    ordin = corpus_dir(snap, CORPUS_ORDIN)
+    date = a.date or snap_date(snap)
+    extra = ["--incremental"] + (["--date", date] if date else [])
+    detc = corpus_dir(snap, "detc") if a.detc else None
+    source_types = sorted(
+        name for name in os.listdir(snap)
+        if os.path.isdir(os.path.join(snap, name))
+        and (
+            os.path.isfile(os.path.join(snap, name, "catalog.jsonl"))
+            or os.path.isdir(os.path.join(snap, name, "body"))
+            or os.path.isdir(os.path.join(snap, name, "list"))
+        )
+    )
+    plan = {
+        "snap": snap,
+        "date": date,
+        "law": law_dirs,
+        "ordin": ordin,
+        "detc": detc,
+        "source_types": source_types,
+    }
+    if a.dry_run:
+        print(json.dumps(plan, ensure_ascii=False, indent=1))
+        return
+    run = Run(a.out, "full", plan)
+    audit_command = [
+        sys.executable,
+        os.path.join(HERE, "source_audit.py"),
+        "--snap",
+        snap,
+        "--out",
+        a.out,
+        "--jobs",
+        str(a.jobs or os.cpu_count() or 1),
+        "--semantic-scope",
+        "law+admrul",
+    ]
+    if ordin and not a.law_only:
+        audit_command += ["--semantic-scope", "ordin"]
+    if detc:
+        audit_command += ["--semantic-scope", "detc"]
+    run.step("all-source-xml-audit", audit_command)
+    law_out = os.path.join(a.out, "law")
+    run.step("law+admrul", klawc_cmd(law_dirs, law_out, a, extra=extra + (["--detc", detc] if detc else [])))
+    if ordin and not a.law_only:
+        run.step("ordin", klawc_cmd([ordin], os.path.join(a.out, "ordin"), a, context=law_dirs[:1], extra=extra))
+    if a.lake and not a.no_lean:
+        lake_step(run, os.path.join(law_out, "lean"))
+        if ordin and not a.law_only:
+            lake_step(run, os.path.join(a.out, "ordin", "lean"))
+    run.finish()
+
+
+def cmd_slice(a):
+    edges, meta, base_args = load_base(a.base)
+    # 기준일과 헌재결정례는 기준 빌드의 것을 이어받는다. 다르면 시행 전 조문 집합이 달라 기준과 견줄 수 없다 (#79 리뷰).
+    # --date 를 주면 그 날짜로 덮어쓰되 기준과 다르다고 알린다
+    date = a.date or base_args["date"]
+    if a.date and base_args["date"] and a.date != base_args["date"]:
+        print(f"[kbuild] 주의: --date {a.date} 가 기준 빌드의 기준일 {base_args['date']} 와 다릅니다. 결과를 기준과 그대로 견줄 수 없습니다", flush=True)
+    detc = base_args["detc"]
+    targets = find_targets(a.target, meta)
+    sl, ctx = upward_slice(targets, [tuple(e) for e in edges], meta, down=a.down)
+    rows = sorted(sl, key=lambda i: (meta[i]["level"], meta[i]["name"], i))
+    plan = {"base": os.path.abspath(a.base), "target": a.target, "target_ids": targets, "down": a.down,
+            "slice": [{"id": i, "name": meta[i]["name"], "level": meta[i]["level"]} for i in rows],
+            "context_count": len(ctx), "date": date, "detc": detc}
+    print(f"[kbuild] 대상 {', '.join(meta[t]['name'] for t in targets)} → 묶음 {len(sl)}개, 문맥 {len(ctx)}개")
+    for r in plan["slice"]:
+        print(f"         L{r['level']} {r['name']} ({r['id']})")
+    if a.dry_run:
+        return
+    run = Run(a.out, "slice", plan)
+    # klawc 는 디렉터리를 받으므로, 묶음과 문맥 파일을 심볼릭 링크로 모은 임시 디렉터리를 만든다(OUT 아래, 실행마다 새로)
+    # 실행이 끝나면 지운다 (#79 리뷰: 반복 실행에 stage-* 가 쌓였다)
+    stage = tempfile.mkdtemp(prefix="stage-", dir=a.out)
+    try:
+        raw_d, ctx_d = os.path.join(stage, "raw"), os.path.join(stage, "ctx")
+        for d, ids in ((raw_d, sl), (ctx_d, ctx)):
+            os.makedirs(d)
+            for k, i in enumerate(sorted(ids)):
+                f = os.path.abspath(meta[i]["file"])
+                os.symlink(f, os.path.join(d, f"{k:06d}_{os.path.basename(f)}"))
+        extra = (["--date", date] if date else []) + (["--detc", detc] if detc else [])
+        run.step("slice", klawc_cmd([raw_d], os.path.join(a.out, "build"), a, context=[ctx_d] if ctx else (), extra=extra))
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+    if a.lake and not a.no_lean:
+        lake_step(run, os.path.join(a.out, "build", "lean"))
+    run.finish()
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="전체·부분 빌드 (#78)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("full", "slice"):
+        p = sub.add_parser(name)
+        p.add_argument("--out", required=True)
+        p.add_argument("--jobs", type=int, default=0)
+        p.add_argument("--date", default="", help="기준일 YYYYMMDD (full 은 스냅샷 디렉터리 이름에서, slice 는 기준 빌드에서 읽음)")
+        p.add_argument("--no-lean", action="store_true")
+        p.add_argument("--no-sem", action="store_true")
+        p.add_argument("--lake", action="store_true", help="생성한 Lean 프로젝트를 lake build 까지")
+        p.add_argument("--dry-run", action="store_true", help="계획만 출력")
+        if name == "full":
+            p.add_argument("--snap", required=True, help="스냅샷 디렉터리 (law/ admrul/ ordin/ … 아래 body/)")
+            p.add_argument("--law-only", action="store_true", help="자치법규 빌드 생략")
+            p.add_argument(
+                "--detc",
+                action=argparse.BooleanOptionalAction,
+                default=True,
+                help="헌재결정례(detc)를 규범과 대조 (기본: 스냅샷에 있으면 실행)",
+            )
+        else:
+            p.add_argument("--base", required=True, help="기준 전체 빌드 출력(OUT/law 또는 OUT/ordin)")
+            p.add_argument("--target", required=True, help="법령 이름 또는 법령ID, 쉼표로 여럿")
+            p.add_argument("--down", action="store_true", help="대상을 인용하는 문서(한 단계)도 넣음")
+    a = ap.parse_args(argv)
+    if a.cmd == "full":
+        cmd_full(a)
+    else:
+        if not a.dry_run:
+            os.makedirs(a.out, exist_ok=True)
+        cmd_slice(a)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,46 @@
+name: skills
+# 에이전트 스킬 저장소 검사 (#159): 구조·목록·출처·라이선스·실행 파일·위험 지시 꼴. 규칙은 scripts/skill_check.py.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+    paths:
+      - ".claude/skills/**"
+      - "THIRD_PARTY_NOTICES.md"
+      - "scripts/skill_check.py"
+      - "tests/test_skill_check.py"
+      - ".github/workflows/skills.yml"
+  push:
+    branches: [develop, main]
+    paths:
+      - ".claude/skills/**"
+      - "THIRD_PARTY_NOTICES.md"
+      - "scripts/skill_check.py"
+permissions:
+  contents: read
+jobs:
+  skill-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 검사 스크립트 시험
+        run: python3 -I tests/test_skill_check.py
+      - name: skill_check
+        run: python3 -I scripts/skill_check.py
+      - name: PR 하나에 스킬 하나
+        # 색인·고지·검사만 고치거나 저장소를 처음 세우는 PR은 사람이 'skills: bulk' 라벨을 붙여 넘깁니다
+        if: "${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'skills: bulk') }}"
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        # 세 점(merge-base 기준): PR이 갈라진 뒤 develop에 들어온 다른 스킬 변경은 세지 않는다 (#171)
+        run: |
+          n=$(git diff --name-only "$BASE...$HEAD" -- .claude/skills | awk -F/ 'NF>3 {print $3}' | sort -u | wc -l)
+          echo "바뀐 스킬 폴더: $n"
+          if [ "$n" -gt 1 ]; then
+            echo "스킬 PR은 하나에 스킬 하나입니다 (.claude/skills/README.md). 색인·고지만 고치는 PR은 사람이 'skills: bulk' 라벨을 붙입니다."
+            git diff --name-only "$BASE...$HEAD" -- .claude/skills | awk -F/ 'NF>3 {print $3}' | sort -u
+            exit 1
+          fi

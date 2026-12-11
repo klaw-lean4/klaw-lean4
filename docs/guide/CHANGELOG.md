@@ -1,0 +1,36 @@
+# 해설서 갱신 기록 / Guide Change Log
+
+새 기록은 맨 위에 씁니다. 형식: `- [장 id] 무엇을 왜 고쳤는지 (#이슈)`.
+Newest first. Format: `- [chapter id] what changed and why (#issue)`.
+
+## 2026-12-11
+
+- [등급과 출력·FAQ(한·영) / grades and outputs, FAQ] A 등급 설명을 RIGOR 9절 신뢰 기반과 맞췄습니다. 커널은 추출된 조문표 위의 사실을 확인하고, 추출 자체는 커널 밖입니다. (#137)
+- [grades and outputs, FAQ] Aligned the Grade A wording with the RIGOR §9 trusted base: the kernel checks facts over the extracted article table; the extraction itself is outside the kernel. (#137)
+- [기여와 협업 규칙 / contributing and workflow] 에이전트 스킬 저장소(`.claude/skills/`)를 사람 승인 경로에 더하고, 스킬은 PR 하나에 하나씩 `vet-skill`로 검수한다는 규칙을 적었습니다. (#159)
+- [contributing and workflow] Added the agent skill store (`.claude/skills/`) to the human-approval paths and documented one-skill-per-PR vetting with `vet-skill`. (#159)
+- [파이프라인·등급과 출력·빠른 시작·용어집 / pipeline, grades and outputs, quickstart, glossary] 전체 스냅샷 빌드에 모든 원문 유형의 병렬 XML 감사가 포함되고, 규범 분석과 XML 구조 집계의 범위가 다름을 문서화했습니다. (#128)
+- [pipeline, grades and outputs, quickstart, glossary] Documented the parallel XML audit of every source type in full snapshot builds and distinguished its scope from normative analysis. (#128)
+
+## 2026-12-10
+
+- [구조·수치 검사 / structure and numeric checks] 리뷰 의견을 반영해 행정규칙 이름의 가운데점 처리와 영문 조문 인용 용어를 명확히 했습니다. (#112)
+- [structure and numeric checks] Clarified middle-dot handling in administrative-rule names and the English term for a cited provision, following review feedback. (#112)
+- [신뢰·실행 / trust and quickstart] 최신 develop `949dafa07aee`의 검사 실행기와 `check.sh` 단계를 다시 대조하고, PR #113에서 달라진 원본 커널·생성 프로젝트 replay 범위를 반영했습니다. (#112)
+- [trust and quickstart] Rechecked the guide against the latest develop `949dafa07aee`, documenting the check runner and the updated original-kernel versus generated-project replay scopes from PR #113. (#112)
+- [도입·개요·Lean·용어집·FAQ / preface, overview, Lean basics, glossary, FAQ] README와 검사 실행기 변경을 재검토하고, Lean 재검사 범위를 바로잡아 기준 커밋을 갱신했습니다. (#112)
+- [preface, overview, Lean basics, glossary, FAQ] Rechecked the README and check-runner changes, corrected the Lean replay scope, and refreshed the basis commits. (#112)
+- [전체 / all] 현재 develop `2d5c41d4b3e9`를 기준으로 영향 장을 다시 대조했습니다. 법령 종류의 가장 긴 이름 우선 판정, 행정규칙 이름 인용, 전체·부분 빌드, 별표 과태료의 행별 근거, Lean 빌드 게이트, 자동 리뷰 승인 규칙과 해설서 검사 의미를 ko/en에 반영하고 `kbuild.py` 등 추적 소스를 보강했습니다. (#112)
+- [all] Re-checked affected chapters against develop `2d5c41d4b3e9`. Updated both languages for longest-kind matching, administrative-rule citations, full/slice builds, annex fine-row provenance, Lean build gates, automatic-review approval rules, and guide-check semantics; added source tracking for `kbuild.py` and related tools. (#112)
+- [trust-and-limits] `check.sh` 생성 프로젝트 replay와 CI 원본 전체 `kernel-replay`의 검사 범위를 구분합니다. (#96)
+- [trust-and-limits] Clarified the distinct replay scope of the generated project in `check.sh` and CI's full original-kernel `kernel-replay`. (#96)
+- [quickstart-and-ops] 실패 시 `CHECK_KEEP_TMP=1`로 검사 로그와 임시 산출물을 보존하는 방법을 설명합니다. (#96)
+- [quickstart-and-ops] Documented retaining check logs and temporary artifacts after failures with `CHECK_KEEP_TMP=1`. (#96)
+- [quickstart-and-ops] `check.sh`의 단계별 시간·실패 집계, Python 시험 병렬도 설정과 `CHECK OK`의 범위를 설명합니다. (#96)
+- [quickstart-and-ops] Documented `check.sh` phase timings, aggregated failures, Python test parallelism, and the scope of `CHECK OK`. (#96)
+- [전체 / all] PR #103 2차 리뷰 반영: `guide-pdf` CI는 `--strict` 대신 기본 검사(형식·짝·색인 오류만 실패, 신선도는 경고)와 `--check-pdf`(PDF 해시만 엄격 검사)를 쓰도록 바꾸고, `scripts/guide_check.py`가 `merge-base --is-ancestor`로 `basis_commit`의 조상 여부를 확인하게 했으며, squash 머지 안전성을 위해 `basis_commit`을 `develop` 커밋 `a43b421102dd`로 고정했습니다. (#98)
+- [all] Addressed PR #103 2nd review: switched `guide-pdf` CI from `--strict` to default + `--check-pdf` so staleness remains a non-fatal warning, added `merge-base --is-ancestor` check in `scripts/guide_check.py`, and kept `basis_commit` on `develop` commit `a43b421102dd` for squash-merge safety. (#98)
+- [전체·2장 / all·law-basics] PR #103 리뷰 반영: PDF를 저장소에 커밋하지 않고 `.github/workflows/guide-pdf.yml` CI 산출물로 전환(대안 1, `docs/guide/pdf/`는 `.gitignore`), `scripts/guide_check.py`의 신선도 검사에서 같은 커밋이 해당 장 파일도 함께 고친 경우를 제외, 2장에 헌법기관 규칙(대법원규칙·국회규칙·헌법재판소규칙 등)의 `LEVEL` 순위 차이를 보충, 관련 장의 `basis_commit`을 `0e101e7f697b`로 맞췄습니다. (#98)
+- [all / law-basics] Addressed PR #103 review: switched PDFs to CI artifacts via `.github/workflows/guide-pdf.yml` (Alternative 1, gitignored `docs/guide/pdf/`), excluded same-commit chapter updates from staleness warnings in `scripts/guide_check.py`, documented constitutional-organ rule ranks in Chapter 2, and synced `basis_commit` to `0e101e7f697b`. (#98)
+- [전체 / all] 해설서 첫 판. 한국어·영어 21개 장, 에이전트용 색인(`index.json`), 형식·신선도 검사(`scripts/guide_check.py`), PDF 빌드(`scripts/guide_build.py`)를 만들었습니다. 기준 커밋 `a43b421102dd` (develop). (#98)
+- [all] First edition: 21 chapters in Korean and English, agent index, format/freshness checker, and PDF build. Basis commit `a43b421102dd` (develop). (#98)

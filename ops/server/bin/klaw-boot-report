@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+# 서버가 다시 켜지면 Discord #builds 에 한 번 알린다 (#150): 이전 부팅이 정상 종료였는지, 끝나기 전 OOM 이 있었는지.
+# 사용자 유닛 klaw-boot-report.service 가 로그인 없이(linger) 부팅 때 부른다. 아무것도 죽이거나 다시 시작하지 않는다.
+import subprocess, sys
+from pathlib import Path
+
+
+def dcard_dir():
+    for name in ("psi-guard.env", "health.env"):
+        try:
+            for line in (Path.home() / ".config/klaw" / name).read_text().splitlines():
+                if line.startswith("DCARD_DIR=") and line.split("=", 1)[1].strip():
+                    return line.split("=", 1)[1].strip().strip("'\"")
+        except OSError:
+            pass
+    return None
+
+
+if not dcard_dir():
+    sys.exit(0)
+sys.path.insert(0, dcard_dir())
+import dcard
+
+
+def jr(*args):
+    return subprocess.run(["journalctl", "--no-pager", *args], capture_output=True, text=True).stdout
+
+
+def main():
+    boots = [l.split() for l in jr("--list-boots").splitlines()[1:] if l.strip()]
+    if len(boots) < 2:
+        return
+    prev = boots[-2]
+    last_lines = jr("-b", "-1", "-n", "200", "-o", "short-iso").splitlines()
+    clean = any("systemd-shutdown" in l or "Reached target shutdown" in l or "Journal stopped" in l for l in last_lines)
+    kern = jr("-b", "-1", "-k", "-o", "short-iso")
+    ooms = [l for l in kern.splitlines() if "Out of memory: Killed process" in l]
+    end = " ".join(prev[-3:-1]) if len(prev) >= 4 else "?"
+    if clean:
+        title, color = "🔁 서버 다시 켜짐 (정상 종료 뒤)", dcard.GREEN
+    else:
+        title, color = "⚠️ 서버 다시 켜짐 (정상 종료 기록 없음: 멈춤·강제 재부팅 가능)", dcard.RED
+    fields = [("이전 부팅 마지막 기록", end), ("이전 부팅 전역 OOM kill", str(len(ooms)))]
+    if ooms:
+        fields.append(("마지막 OOM", ooms[-1][:19], False))
+    emb = dcard.embed(title, color, fields, desc="사용자 서비스는 linger 로 다시 떴습니다. 끊긴 빌드는 각자 확인이 필요합니다.",
+                      footer="boot-report · #150")
+    dcard.send("builds", [emb])
+
+
+if __name__ == "__main__":
+    main()

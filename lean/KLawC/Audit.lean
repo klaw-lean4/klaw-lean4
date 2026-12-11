@@ -2,6 +2,7 @@ import KLawC.AuditCmd
 import KLawC.Core
 import KLawC.Theories
 import KLawC.Examples.Yaksa
+import KLawC.Examples.LocalFine
 /-!
 # 공리 감사
 

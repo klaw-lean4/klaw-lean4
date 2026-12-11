@@ -1,0 +1,53 @@
+---
+id: norm-checks
+order: 9
+lang: en
+title: Normative Conflict Checks & Resolution
+summary: Grouping norms by (family, subject, act), filtering via mutual-exclusion certificates (K*), textual/legal resolution rules (V*, F*, S*), act restrictors & windows (R*, I*), grading remaining candidates (B/C, C*), definition conflicts, and statutory reservation (T*).
+updated: 2026-12-10
+basis_commit: 2d5c41d4b3e9
+sources:
+  - ksem/ksemcheck.py
+  - lean/KLawC/Core/Deontic.lean
+  - lean/KLawC/Theories/Fit.lean
+  - lean/KLawC/Theories/Restrict.lean
+  - lean/KLawC/Theories/Specialis.lean
+  - lean/KLawC/Theories/Cover.lean
+  - lean/KLawC/Core/Arith.lean
+keywords:
+  - norm conflict
+  - resolution
+  - consistency certificate
+  - witness
+  - cover
+  - definition conflict
+  - statutory reservation
+---
+
+# Normative Conflict Checks & Resolution
+
+`ksemcheck.check_norm_shard` groups norms by `(law_family, subject, act)` and pairs positive (`OBL`, `PERM`) against negative (`PROH`, `NOPOWER`) signatures (capping emitted pairs per signature pair at `PAIR_CAP`).
+
+## 1. Filtering Out Non-Conflicts (With Lean Proofs)
+
+Every resolved pair is saved in `resolved.jsonl` and backed by a Lean theorem:
+
+1. **Mutually exclusive conditions (`Checks/K*.lean`)**: If conditions/exceptions contradict (`clash_false_of_contra`, `clash_false_of_cond_exc`, `clash_false_of_exc_cond`, `clash_false_of_self_contra`—no atom cap) or ≤ 12 atoms pass exhaustive `consistent_of_check`, the pair is proved conflict-free for all `v`.
+2. **Textual overrides (`Checks/V*.lean`)**: Same-paragraph proviso (`다만`) or `불구하고`/`제외하고` marker pointing to the other norm → `Specialis.resolves` (priority by textual marker is the premise).
+3. **"Conforms to this Act" & delegation scope (`Checks/F*.lean`)**: Obligation/permission conditioned on `fit` or delegation scope + same-family prohibition → `fit_resolves`.
+4. **Implicit *lex specialis* (`Checks/S*.lean`)**: Same tier where one condition set strictly subsumes the other → `Specialis.subsumes` + `resolves`.
+5. **Act restrictors & numeric windows (`Checks/R*.lean`, `I*.lean`)**: Extra restrictor on prohibition → `Restrict.coexist`; non-included numeric window → concrete value witness checked via `Restrict.inW`.
+
+In the 29,512-statute corpus (2026-12-09), 2,070 pairs were resolved (`Restrict.coexist` 973, implicit specialis 817, same-article special rule 203, `fit_resolves` 57, proviso 18, etc.) plus 1 consistency certificate.
+
+## 2. Remaining Candidates: Grade B vs. Grade C (`Checks/C*.lean`)
+
+- **Grade B** (`c{k}_all` via `clash_all`): **only** when both norms have no conditions, no exceptions, no override markers, identical object text (`same_act`), single reading (`readings == 1`), no `readings_truncated`, and no unresolved anaphora.
+- **Grade C** (`c{k}_witness` via `decide +kernel`): all other remaining pairs. Proves that **if atoms are independent**, a witness valuation `ofList […]` makes both apply.
+- **Cover verdict (`c{k}_cover`)**: every candidate also gets `Cover.classifyNorms` (`clashAll`, `clashSome`, or `free`).
+- **Grouping (`conflict_groups.jsonl`)**: `group_conflicts` groups candidates by article pair `(law_a, art_a, law_b, art_b, kind, scope)` for readable reporting without dropping any candidate.
+
+## 3. Definition Conflicts & Statutory Reservation
+
+- **Definition conflicts (`definition_conflicts.jsonl`, Grade M)**: `check_def_shard` groups definitions by `(family, term, scope_key)` and flags pairs whose normalized bodies differ (≥ 0.9 similarity merged). Verified examples include `"공직자"` (Ministry of Land, Infrastructure and Transport directive Art. 2(4) vs. (7)) and `"마을 대표자"` (Goheung County 100-won Taxi Ordinance vs. Implementing Rule).
+- **Statutory reservation (`typing.jsonl`, Grade M, `Checks/T*.lean`)**: lower-tier (`level > 1`) obligations/prohibitions/no-power clauses without a higher-tier delegation citation emit `wellTyped t = false`, enriched with dominator-tree `chain` and `rooted` metadata.

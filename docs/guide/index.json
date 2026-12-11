@@ -1,0 +1,1404 @@
+{
+ "schema": 1,
+ "about": "docs/guide 장(章) 색인. scripts/guide_check.py --write 가 각 장의 머리말에서 만든다. 손으로 고치지 말 것.",
+ "how_to_use": [
+  "소스 파일을 바꿨으면 source_to_chapters 에서 그 파일을 찾아 해당 장을 다시 읽고 고친다.",
+  "장을 고쳤으면 머리말의 updated·basis_commit 을 고치고 CHANGELOG.md 에 한 줄 남긴다.",
+  "그다음 python3 scripts/guide_check.py --write 를 돌린다. PDF 는 CI(guide-pdf)가 산출물로 만든다."
+ ],
+ "pdf_artifact": "GitHub Actions (guide-pdf)",
+ "pdf_build_cmd": "python3 scripts/guide_build.py",
+ "chapters": [
+  {
+   "id": "preface",
+   "order": 0,
+   "title": {
+    "ko": "읽기 전에",
+    "en": "Before You Read"
+   },
+   "summary": {
+    "ko": "이 해설서가 누구를 위한 것이고 어떤 순서로 읽으면 되는지, 표기 약속을 안내합니다.",
+    "en": "Who this guide is for, how to read it, and the notation conventions used throughout."
+   },
+   "files": {
+    "ko": "docs/guide/ko/00-preface.md",
+    "en": "docs/guide/en/00-preface.md"
+   },
+   "updated": {
+    "ko": "2026-12-10",
+    "en": "2026-12-10"
+   },
+   "basis_commit": {
+    "ko": "949dafa07aee",
+    "en": "949dafa07aee"
+   },
+   "sources": [
+    "README.md",
+    "docs/guide/README.md"
+   ],
+   "keywords": {
+    "ko": [
+     "읽는 법",
+     "독자",
+     "표기"
+    ],
+    "en": [
+     "how to read",
+     "audience",
+     "notation"
+    ]
+   }
+  },
+  {
+   "id": "overview",
+   "order": 1,
+   "title": {
+    "ko": "한눈에 보는 klaw",
+    "en": "klaw at a Glance"
+   },
+   "summary": {
+    "ko": "klaw가 무엇을 하는 도구인지, 왜 만들었는지, 무엇을 주장하고 무엇을 주장하지 않는지 한 장으로 설명합니다.",
+    "en": "What klaw does, why it was built, and a clear line between what it claims and what it does not claim."
+   },
+   "files": {
+    "ko": "docs/guide/ko/01-overview.md",
+    "en": "docs/guide/en/01-overview.md"
+   },
+   "updated": {
+    "ko": "2026-12-10",
+    "en": "2026-12-10"
+   },
+   "basis_commit": {
+    "ko": "949dafa07aee",
+    "en": "949dafa07aee"
+   },
+   "sources": [
+    "README.md",
+    "docs/ROADMAP.md",
+    "lean/KLawC/Examples/Yaksa.lean"
+   ],
+   "keywords": {
+    "ko": [
+     "개요",
+     "목표",
+     "결정적 컴파일러",
+     "검증 결과"
+    ],
+    "en": [
+     "overview",
+     "goals",
+     "deterministic compiler",
+     "verification results"
+    ]
+   }
+  },
+  {
+   "id": "law-basics",
+   "order": 2,
+   "title": {
+    "ko": "법령의 기초",
+    "en": "Statutory Basics"
+   },
+   "summary": {
+    "ko": "법을 공부한 적이 없는 독자를 위해 법령의 위계, 조·항·호·목 구조, 인용·준용·위임·정의·단서 같은 개념을 klaw가 다루는 범위 안에서 설명합니다.",
+    "en": "Korean legal hierarchy, the article-paragraph-subparagraph-item tree, citations, mutatis mutandis (junyong), delegation, definitions, provisos (danseo), and statutory reservation explained for non-lawyers."
+   },
+   "files": {
+    "ko": "docs/guide/ko/02-law-basics.md",
+    "en": "docs/guide/en/02-law-basics.md"
+   },
+   "updated": {
+    "ko": "2026-12-10",
+    "en": "2026-12-10"
+   },
+   "basis_commit": {
+    "ko": "2d5c41d4b3e9",
+    "en": "2d5c41d4b3e9"
+   },
+   "sources": [
+    "ksem/kfine.py",
+    "ksem/klawc.py",
+    "ksem/ksemcheck.py",
+    "lean/KLawC/Core/Level.lean"
+   ],
+   "keywords": {
+    "ko": [
+     "위계",
+     "조항호목",
+     "인용",
+     "준용",
+     "위임",
+     "단서",
+     "법률유보"
+    ],
+    "en": [
+     "hierarchy",
+     "article tree",
+     "citation",
+     "junyong",
+     "delegation",
+     "proviso",
+     "statutory reservation"
+    ]
+   }
+  },
+  {
+   "id": "logic-basics",
+   "order": 3,
+   "title": {
+    "ko": "논리와 수학의 기초",
+    "en": "Logic and Math Basics"
+   },
+   "summary": {
+    "ko": "명제와 진리값, 상황(진리값 배정), 충돌의 정의, '모든'과 '어떤', 증인, 구간, 선형 부등식, 그래프 등 klaw를 이해하는 데 필요한 논리·수학 개념을 예와 함께 설명합니다.",
+    "en": "Propositions, truth values, valuations (situations), the definition of a clash, 'for all' vs 'there exists', witnesses, numeric intervals, linear inequalities, and graphs explained with examples."
+   },
+   "files": {
+    "ko": "docs/guide/ko/03-logic-basics.md",
+    "en": "docs/guide/en/03-logic-basics.md"
+   },
+   "updated": {
+    "ko": "2026-12-10",
+    "en": "2026-12-10"
+   },
+   "basis_commit": {
+    "ko": "a43b421102dd",
+    "en": "a43b421102dd"
+   },
+   "sources": [
+    "lean/KLawC/Core/Arith.lean",
+    "lean/KLawC/Core/Deontic.lean",
+    "lean/KLawC/Core/Farkas.lean",
+    "lean/KLawC/Examples/Yaksa.lean"
+   ],
+   "keywords": {
+    "ko": [
+     "명제",
+     "진리값",
+     "상황",
+     "증인",
+     "전칭",
+     "존재",
+     "구간",
+     "그래프"
+    ],
+    "en": [
+     "proposition",
+     "truth value",
+     "valuation",
+     "witness",
+     "universal",
+     "existential",
+     "interval",
+     "graph"
+    ]
+   }
+  },
+  {
+   "id": "legal-reasoning",
+   "order": 4,
+   "title": {
+    "ko": "법 해석 원칙을 수학으로 옮기기",
+    "en": "Translating Legal Principles into Math"
+   },
+   "summary": {
+    "ko": "상위법·특별법 우선, 단서와 예외, '이 법에 적합', 행위 한정어, 법률유보, 열린 개념, 폭발 원리 방지 같은 법철학적 원칙을 klaw가 어떤 수학적 명제로 옮기고 무엇을 전제로 남기는지 설명합니다.",
+    "en": "How klaw translates principles like lex superior, lex specialis, provisos, 'conforms to this Act', act restrictors, statutory reservation, open texture, and non-explosion into Lean theorems—and what remains as an explicit premise."
+   },
+   "files": {
+    "ko": "docs/guide/ko/04-legal-reasoning.md",
+    "en": "docs/guide/en/04-legal-reasoning.md"
+   },
+   "updated": {
+    "ko": "2026-12-10",
+    "en": "2026-12-10"
+   },
+   "basis_commit": {
+    "ko": "2d5c41d4b3e9",
+    "en": "2d5c41d4b3e9"
+   },
+   "sources": [
+    "docs/RIGOR.md",
+    "ksem/ksemcheck.py",
+    "lean/KLawC/Core/Arith.lean",
+    "lean/KLawC/Core/OpenTexture.lean",
+    "lean/KLawC/Theories/Consistency.lean",
+    "lean/KLawC/Theories/Cover.lean",
+    "lean/KLawC/Theories/DutyClash.lean",
+    "lean/KLawC/Theories/Fit.lean",
+    "lean/KLawC/Theories/Restrict.lean",
+    "lean/KLawC/Theories/Specialis.lean"
+   ],
+   "keywords": {
+    "ko": [
+     "상위법 우선",
+     "특별법 우선",
+     "기본 논리",
+     "단서",
+     "법률유보",
+     "열린 개념",
+     "폭발 원리"
+    ],
+    "en": [
+     "lex superior",
+     "lex specialis",
+     "default logic",
+     "proviso",
+     "statutory reservation",
+     "open texture",
+     "principle of explosion"
+    ]
+   }
+  },
+  {
+   "id": "lean-basics",
+   "order": 5,
+   "title": {
+    "ko": "Lean과 증명 검사기",
+    "en": "Lean and the Proof Checker"
+   },
+   "summary": {
+    "ko": "Lean 4가 무엇인지, 커널이 무엇을 보장하는지, decide와 일반 정리, 금지 토큰과 공리 감사가 왜 필요한지를 Lean을 처음 보는 독자 기준으로 설명합니다.",
+    "en": "What Lean 4 is, why only its small kernel needs to be trusted, how to read Lean definitions and theorems, decide vs. native_decide, banned tokens, and the #audit_axioms check."
+   },
+   "files": {
+    "ko": "docs/guide/ko/05-lean-basics.md",
+    "en": "docs/guide/en/05-lean-basics.md"
+   },
+   "updated": {
+    "ko": "2026-12-10",
+    "en": "2026-12-10"
+   },
+   "basis_commit": {
+    "ko": "949dafa07aee",
+    "en": "949dafa07aee"
+   },
+   "sources": [
+    "docs/reading/lean.md",
+    "lean/KLawC/Audit.lean",
+    "lean/KLawC/AuditCmd.lean",
+    "lean/lakefile.toml",
+    "lean/lean-toolchain",
+    "scripts/check.sh",
+    "scripts/check_runner.sh",
+    "scripts/lake_gate.sh",
+    "tests/test_check_gate.sh",
+    "tests/test_check_runner.sh"
+   ],
+   "keywords": {
+    "ko": [
+     "Lean 4",
+     "커널",
+     "decide",
+     "공리 감사",
+     "sorry",
+     "native_decide"
+    ],
+    "en": [
+     "Lean 4",
+     "kernel",
+     "decide",
+     "axiom audit",
+     "sorry",
+     "native_decide"
+    ]
+   }
+  },
+  {
+   "id": "pipeline",
+   "order": 6,
+   "title": {
+    "ko": "파이프라인 한 바퀴",
+    "en": "A Tour of the Pipeline"
+   },
+   "summary": {
+    "ko": "원문 XML이 Lean 정리가 되기까지의 파이프라인, 모든 원문 유형의 XML 감사, 전체 스냅샷 빌드·부분 슬라이스 실행을 설명합니다.",
+    "en": "The pipeline from raw law.go.kr XML through Lean verification, including all-source XML audits, full snapshot builds, and targeted slices."
+   },
+   "files": {
+    "ko": "docs/guide/ko/06-pipeline.md",
+    "en": "docs/guide/en/06-pipeline.md"
+   },
+   "updated": {
+    "ko": "2026-12-11",
+    "en": "2026-12-11"
+   },
+   "basis_commit": {
+    "ko": "08aab403ff3c",
+    "en": "08aab403ff3c"
+   },
+   "sources": [
+    "compiler/README.md",
+    "ksem/kbuild.py",
+    "ksem/klawc.py",
+    "ksem/ksem.py",
+    "ksem/ksemcheck.py",
+    "ksem/run_all.sh",
+    "ksem/semfill.py",
+    "ksem/source_audit.py"
+   ],
+   "keywords": {
+    "ko": [
+     "파이프라인",
+     "단계",
+     "출력 파일",
+     "캐시",
+     "증분"
+    ],
+    "en": [
+     "pipeline",
+     "stages",
+     "outputs",
+     "cache",
+     "incremental"
+    ]
+   }
+  },
+  {
+   "id": "structure-checks",
+   "order": 7,
+   "title": {
+    "ko": "구조 검사",
+    "en": "Structural Checks"
+   },
+   "summary": {
+    "ko": "없는 조문·삭제된 조문 인용, 중복 조문, 위임 미이행 후보, 준용 순환, 부칙 신호, 헌재결정 대조 같은 구조 검사가 무엇을 확인하고 Lean 커널이 어디까지 보증하는지 설명합니다.",
+    "en": "Missing or deleted citations, duplicate articles, unreceived delegations, junyong cycles, addenda signals, Constitutional Court cross-checks, and how Ref.ok / Ref.ok_sound verify linker output in Lean."
+   },
+   "files": {
+    "ko": "docs/guide/ko/07-structure-checks.md",
+    "en": "docs/guide/en/07-structure-checks.md"
+   },
+   "updated": {
+    "ko": "2026-12-11",
+    "en": "2026-12-11"
+   },
+   "basis_commit": {
+    "ko": "4501abe3d28b",
+    "en": "4501abe3d28b"
+   },
+   "sources": [
+    "compiler/resolve.py",
+    "ksem/klawc.py",
+    "ksem/merge_report.py",
+    "lean/KLawC/Core/Refs.lean"
+   ],
+   "keywords": {
+    "ko": [
+     "구조 결함",
+     "없는 조문",
+     "삭제된 조문",
+     "준용 순환",
+     "위임 미이행",
+     "헌재결정",
+     "Ref.ok"
+    ],
+    "en": [
+     "structural fault",
+     "dangling citation",
+     "deleted article",
+     "junyong cycle",
+     "unreceived delegation",
+     "Constitutional Court",
+     "Ref.ok"
+    ]
+   }
+  },
+  {
+   "id": "sentence-layer",
+   "order": 8,
+   "title": {
+    "ko": "문장을 읽는 법",
+    "en": "How Sentences Are Read"
+   },
+   "summary": {
+    "ko": "법령 문장을 규범 IR로 바꾸는 문장층(렉서, 술어 규칙표, 격자 태거, 문맥 자유 문법, Earley 파서, SPPF, 의미 평가, 읽기)과 명사구 층, 조응어·각 호·준용 처리, 형식화 실패와 충실도 측정을 설명합니다.",
+    "en": "How ksem/ksem.py, _ksem_fast.c, and knp.py turn Korean statutory sentences into Norm IR—via cleaning, lexing, predicate rules, word-lattice tagging, Earley+SPPF parsing, S-attributed evaluation, noun-phrase CYK, anaphora, and formalization failures."
+   },
+   "files": {
+    "ko": "docs/guide/ko/08-sentence-layer.md",
+    "en": "docs/guide/en/08-sentence-layer.md"
+   },
+   "updated": {
+    "ko": "2026-12-10",
+    "en": "2026-12-10"
+   },
+   "basis_commit": {
+    "ko": "2d5c41d4b3e9",
+    "en": "2d5c41d4b3e9"
+   },
+   "sources": [
+    "ksem/_ksem_fast.c",
+    "ksem/fidelity.py",
+    "ksem/granularity.py",
+    "ksem/knp.py",
+    "ksem/ksem.py",
+    "ksem/ksemcheck.py",
+    "ksem/roundtrip.py",
+    "tests/sentences.txt",
+    "tests/test_perf_equiv.py"
+   ],
+   "keywords": {
+    "ko": [
+     "문장층",
+     "렉서",
+     "술어 규칙표",
+     "Earley",
+     "SPPF",
+     "읽기",
+     "형식화 실패",
+     "명사구"
+    ],
+    "en": [
+     "sentence layer",
+     "lexer",
+     "predicate rules",
+     "Earley",
+     "SPPF",
+     "readings",
+     "formalization failure",
+     "noun phrase"
+    ]
+   }
+  },
+  {
+   "id": "norm-checks",
+   "order": 9,
+   "title": {
+    "ko": "규범 충돌 검사와 해소",
+    "en": "Normative Conflict Checks & Resolution"
+   },
+   "summary": {
+    "ko": "같은 주체·행위에 반대 양상을 주는 규범 쌍을 찾고, 배타 조건·단서·특칙·적합·위임 범위·특별법·한정어·구간으로 걸러 낸 뒤 남은 후보를 B·C 등급과 Lean 정리로 내는 과정을 단계별로 설명합니다. 정의 충돌과 법률유보 후보도 다룹니다.",
+    "en": "Grouping norms by (family, subject, act), filtering via mutual-exclusion certificates (K*), textual/legal resolution rules (V*, F*, S*), act restrictors & windows (R*, I*), grading remaining candidates (B/C, C*), definition conflicts, and statutory reservation (T*)."
+   },
+   "files": {
+    "ko": "docs/guide/ko/09-norm-checks.md",
+    "en": "docs/guide/en/09-norm-checks.md"
+   },
+   "updated": {
+    "ko": "2026-12-10",
+    "en": "2026-12-10"
+   },
+   "basis_commit": {
+    "ko": "2d5c41d4b3e9",
+    "en": "2d5c41d4b3e9"
+   },
+   "sources": [
+    "ksem/ksemcheck.py",
+    "lean/KLawC/Core/Arith.lean",
+    "lean/KLawC/Core/Deontic.lean",
+    "lean/KLawC/Theories/Cover.lean",
+    "lean/KLawC/Theories/Fit.lean",
+    "lean/KLawC/Theories/Restrict.lean",
+    "lean/KLawC/Theories/Specialis.lean"
+   ],
+   "keywords": {
+    "ko": [
+     "규범 충돌",
+     "해소",
+     "무모순 인증서",
+     "증인",
+     "덮개",
+     "정의 충돌",
+     "법률유보"
+    ],
+    "en": [
+     "norm conflict",
+     "resolution",
+     "consistency certificate",
+     "witness",
+     "cover",
+     "definition conflict",
+     "statutory reservation"
+    ]
+   }
+  },
+  {
+   "id": "numeric-checks",
+   "order": 10,
+   "title": {
+    "ko": "수치 검사",
+    "en": "Numeric Checks"
+   },
+   "summary": {
+    "ko": "수치 구간 불일치, 과태료 상한, 기한 모순(Farkas 인증서), 누진 구간표, 위임 한도 다섯 가지 수치 검사와 별표 과태료의 행별 근거 추적을 설명합니다.",
+    "en": "How klaw verifies numeric intervals, fine ceilings, deadline contradictions, progressive brackets, delegation caps, and traces fine-table ceilings to individual rows."
+   },
+   "files": {
+    "ko": "docs/guide/ko/10-numeric-checks.md",
+    "en": "docs/guide/en/10-numeric-checks.md"
+   },
+   "updated": {
+    "ko": "2026-12-10",
+    "en": "2026-12-10"
+   },
+   "basis_commit": {
+    "ko": "2d5c41d4b3e9",
+    "en": "2d5c41d4b3e9"
+   },
+   "sources": [
+    "ksem/analysis.py",
+    "ksem/karith.py",
+    "ksem/kcap.py",
+    "ksem/kfine.py",
+    "ksem/ksemcheck.py",
+    "ksem/ktax.py",
+    "lean/KLawC/Core/Arith.lean",
+    "lean/KLawC/Core/Bracket.lean",
+    "lean/KLawC/Core/Cap.lean",
+    "lean/KLawC/Core/Farkas.lean",
+    "lean/KLawC/Core/Fine.lean"
+   ],
+   "keywords": {
+    "ko": [
+     "수치 불일치",
+     "구간",
+     "과태료 상한",
+     "기한 모순",
+     "Farkas",
+     "누진 구간표",
+     "위임 한도"
+    ],
+    "en": [
+     "numeric mismatch",
+     "interval",
+     "fine ceiling",
+     "deadline contradiction",
+     "Farkas",
+     "progressive bracket",
+     "delegation cap"
+    ]
+   }
+  },
+  {
+   "id": "lean-kernel",
+   "order": 11,
+   "title": {
+    "ko": "Lean 커널 정리 해설",
+    "en": "Inside the Lean Kernel"
+   },
+   "summary": {
+    "ko": "lean/KLawC 아래 손으로 쓴 Lean 파일을 하나씩 열어, 각 정의와 일반 정리가 쉬운 말로 무엇을 말하는지, 생성 코드가 그것을 어떻게 쓰는지 설명합니다.",
+    "en": "A file-by-file tour of the hand-written Lean kernel in lean/KLawC/—Core definitions, Theories general theorems, AuditCmd/Audit, and the Yaksa example."
+   },
+   "files": {
+    "ko": "docs/guide/ko/11-lean-kernel.md",
+    "en": "docs/guide/en/11-lean-kernel.md"
+   },
+   "updated": {
+    "ko": "2026-12-10",
+    "en": "2026-12-10"
+   },
+   "basis_commit": {
+    "ko": "a43b421102dd",
+    "en": "a43b421102dd"
+   },
+   "sources": [
+    "lean/KLawC.lean",
+    "lean/KLawC/Audit.lean",
+    "lean/KLawC/AuditCmd.lean",
+    "lean/KLawC/Core.lean",
+    "lean/KLawC/Core/Arith.lean",
+    "lean/KLawC/Core/Bracket.lean",
+    "lean/KLawC/Core/Cap.lean",
+    "lean/KLawC/Core/Deontic.lean",
+    "lean/KLawC/Core/Farkas.lean",
+    "lean/KLawC/Core/Fine.lean",
+    "lean/KLawC/Core/Level.lean",
+    "lean/KLawC/Core/OpenTexture.lean",
+    "lean/KLawC/Core/Readings.lean",
+    "lean/KLawC/Core/Refs.lean",
+    "lean/KLawC/Examples/Yaksa.lean",
+    "lean/KLawC/Theories.lean",
+    "lean/KLawC/Theories/Consistency.lean",
+    "lean/KLawC/Theories/Cover.lean",
+    "lean/KLawC/Theories/DutyClash.lean",
+    "lean/KLawC/Theories/Fit.lean",
+    "lean/KLawC/Theories/GraphCheck.lean",
+    "lean/KLawC/Theories/Restrict.lean",
+    "lean/KLawC/Theories/Specialis.lean"
+   ],
+   "keywords": {
+    "ko": [
+     "Lean 커널",
+     "일반 정리",
+     "Core",
+     "Theories",
+     "공리 감사"
+    ],
+    "en": [
+     "Lean kernel",
+     "general theorems",
+     "Core",
+     "Theories",
+     "axiom audit"
+    ]
+   }
+  },
+  {
+   "id": "generated-lean",
+   "order": 12,
+   "title": {
+    "ko": "생성되는 Lean 코드 읽는 법",
+    "en": "Reading Generated Lean Code"
+   },
+   "summary": {
+    "ko": "klaw가 출력 디렉터리에 만드는 Lean 프로젝트(<out>/lean/KLawC/)의 폴더 구조, 버킷과 샤드, Checks 접두어, check_symbols.json, 공리 감사 방식을 설명합니다.",
+    "en": "Layout of the generated <out>/lean/KLawC/ project—24 Laws buckets, 12 Refs buckets, Checks prefixes, Brackets, Caps, 400-module Shards with #audit_axioms, and check_symbols.json."
+   },
+   "files": {
+    "ko": "docs/guide/ko/12-generated-lean.md",
+    "en": "docs/guide/en/12-generated-lean.md"
+   },
+   "updated": {
+    "ko": "2026-12-10",
+    "en": "2026-12-10"
+   },
+   "basis_commit": {
+    "ko": "2d5c41d4b3e9",
+    "en": "2d5c41d4b3e9"
+   },
+   "sources": [
+    "ksem/kcap.py",
+    "ksem/klawc.py",
+    "ksem/ksemcheck.py",
+    "ksem/ktax.py",
+    "lean/KLawC/AuditCmd.lean",
+    "tests/samples/sample_checks/README.md"
+   ],
+   "keywords": {
+    "ko": [
+     "생성 코드",
+     "버킷",
+     "샤드",
+     "Checks",
+     "check_symbols.json",
+     "write_if_changed"
+    ],
+    "en": [
+     "generated code",
+     "buckets",
+     "shards",
+     "Checks",
+     "check_symbols.json",
+     "write_if_changed"
+    ]
+   }
+  },
+  {
+   "id": "grades-and-outputs",
+   "order": 13,
+   "title": {
+    "ko": "등급과 출력 파일 읽는 법",
+    "en": "Grades and Output Files"
+   },
+   "summary": {
+    "ko": "발견 등급 A·B·C·M, 파이프라인·전체/부분 빌드와 원문 유형별 XML 감사의 출력 파일, 과태료 행별 근거 정보, 검토 카드와 원문 대조 검토 흐름을 설명합니다.",
+    "en": "Exact definitions of Grades A, B, C, and M, pipeline/build and per-source XML audit outputs, annex fine-row provenance, review cards, and source-text review."
+   },
+   "files": {
+    "ko": "docs/guide/ko/13-grades-and-outputs.md",
+    "en": "docs/guide/en/13-grades-and-outputs.md"
+   },
+   "updated": {
+    "ko": "2026-12-11",
+    "en": "2026-12-11"
+   },
+   "basis_commit": {
+    "ko": "7aac3d8c4378",
+    "en": "7aac3d8c4378"
+   },
+   "sources": [
+    "docs/REVIEW.md",
+    "ksem/kbuild.py",
+    "ksem/klawc.py",
+    "ksem/ksemcheck.py",
+    "ksem/merge_report.py",
+    "ksem/source_audit.py",
+    "scripts/render_review.py"
+   ],
+   "keywords": {
+    "ko": [
+     "등급",
+     "출력 파일",
+     "검토 카드",
+     "원문 대조",
+     "REVIEW"
+    ],
+    "en": [
+     "grades",
+     "output files",
+     "review cards",
+     "source review",
+     "REVIEW"
+    ]
+   }
+  },
+  {
+   "id": "pilot-constitution",
+   "order": 14,
+   "title": {
+    "ko": "헌법·국회법 정족수 시범판",
+    "en": "Constitution & National Assembly Pilot"
+   },
+   "summary": {
+    "ko": "주 파이프라인(ksem/) 이전에 만든 v0.1 시범판(pilot/)이 대한민국 헌법과 국회법의 의결 정족수를 어떻게 형식화했고, 실제 탄핵 표결 5건과 개헌 우회 시나리오에서 무엇을 증명했는지 설명합니다.",
+    "en": "How the v0.1 pilot (pilot/) formalizes Korean constitutional and National Assembly quorum rules in Lean 4.35, tests against 5 historical impeachment votes, and proves 6 case cards."
+   },
+   "files": {
+    "ko": "docs/guide/ko/14-pilot-constitution.md",
+    "en": "docs/guide/en/14-pilot-constitution.md"
+   },
+   "updated": {
+    "ko": "2026-12-10",
+    "en": "2026-12-10"
+   },
+   "basis_commit": {
+    "ko": "a43b421102dd",
+    "en": "a43b421102dd"
+   },
+   "sources": [
+    "pilot/KLaw/Cases/Impeachments.lean",
+    "pilot/KLaw/Fidelity.lean",
+    "pilot/KLaw/Findings/Amend.lean",
+    "pilot/KLaw/Findings/Votes.lean",
+    "pilot/KLaw/Kernel/Vote.lean",
+    "pilot/KLaw/Rules.lean",
+    "pilot/README.md"
+   ],
+   "keywords": {
+    "ko": [
+     "시범판",
+     "정족수",
+     "탄핵 표결",
+     "개헌",
+     "일사부재의",
+     "역번역 검사"
+    ],
+    "en": [
+     "pilot",
+     "quorum",
+     "impeachment votes",
+     "constitutional amendment",
+     "same-session bar",
+     "reverse translation"
+    ]
+   }
+  },
+  {
+   "id": "trust-and-limits",
+   "order": 15,
+   "title": {
+    "ko": "신뢰 경계와 한계",
+    "en": "Trust Boundaries and Limitations"
+   },
+   "summary": {
+    "ko": "klaw에서 무엇을 믿고(신뢰 기반) 무엇을 의심해야 하는지, 왜 '확정 모순 0건'이 곧 '법에 모순이 없음'을 뜻하지 않는지, 읽기 절단과 세분도, 판례 영역, 현재 연결되지 않은 기능, check.sh와 CI의 커널 재검사 범위를 설명합니다.",
+    "en": "The Trusted Computing Base (TCB), why '0 Grade B contradictions' reflects granularity rather than perfection, readings_truncated (K=12), fidelity/roundtrip rates, open-textured areas, and the respective kernel replay scopes of check.sh and CI."
+   },
+   "files": {
+    "ko": "docs/guide/ko/15-trust-and-limits.md",
+    "en": "docs/guide/en/15-trust-and-limits.md"
+   },
+   "updated": {
+    "ko": "2026-12-10",
+    "en": "2026-12-10"
+   },
+   "basis_commit": {
+    "ko": "949dafa07aee",
+    "en": "949dafa07aee"
+   },
+   "sources": [
+    "docs/RIGOR.md",
+    "docs/ROADMAP.md",
+    "scripts/check.sh",
+    "scripts/check_runner.sh",
+    "scripts/lake_gate.sh",
+    "tests/test_audit_counterexamples.py",
+    "tests/test_benchmark.py",
+    "tests/test_check_gate.sh",
+    "tests/test_check_runner.sh"
+   ],
+   "keywords": {
+    "ko": [
+     "신뢰 기반",
+     "TCB",
+     "한계",
+     "세분도",
+     "읽기 절단",
+     "check.sh"
+    ],
+    "en": [
+     "TCB",
+     "limitations",
+     "granularity",
+     "readings_truncated",
+     "check.sh"
+    ]
+   }
+  },
+  {
+   "id": "contributing-and-workflow",
+   "order": 16,
+   "title": {
+    "ko": "기여와 협업 규칙",
+    "en": "Contributing and Workflow"
+   },
+   "summary": {
+    "ko": "Lean을 몰라도 참여하는 방법, 실행 파이프라인에서 LLM을 금지하는 규칙과 유일한 예외, 아이디어→이슈→PR 흐름, 브랜치 이름, PR 리뷰와 자동 머지 조건을 설명합니다.",
+    "en": "How to contribute without Lean, the zero-runtime-LLM rule and gated rule-table updates, Idea → Issue → PR workflow, dev/<category>-<task> branching, PR review rules, and develop auto-merge."
+   },
+   "files": {
+    "ko": "docs/guide/ko/16-contributing-and-workflow.md",
+    "en": "docs/guide/en/16-contributing-and-workflow.md"
+   },
+   "updated": {
+    "ko": "2026-12-11",
+    "en": "2026-12-11"
+   },
+   "basis_commit": {
+    "ko": "4b62181eaa67",
+    "en": "4b62181eaa67"
+   },
+   "sources": [
+    ".github/REVIEW_TEMPLATE.md",
+    "AGENTS.md",
+    "CONTRIBUTING.md",
+    "docs/BRAINSTORMING.md",
+    "docs/REVIEW.md",
+    "docs/agents/README.md"
+   ],
+   "keywords": {
+    "ko": [
+     "기여",
+     "협업",
+     "브랜치",
+     "리뷰",
+     "자동 머지",
+     "LLM 금지"
+    ],
+    "en": [
+     "contributing",
+     "workflow",
+     "branches",
+     "review",
+     "auto-merge",
+     "no runtime LLM"
+    ]
+   }
+  },
+  {
+   "id": "quickstart-and-ops",
+   "order": 17,
+   "title": {
+    "ko": "직접 실행해 보기",
+    "en": "Running It Yourself"
+   },
+   "summary": {
+    "ko": "Python과 Lean 4 환경, 모든 원문 유형의 XML 감사가 포함된 전체 빌드·부분 빌드, 검사(check.sh), 견본 실행, 세분도·충실도·왕복 측정, 두 구현 교차 검증, 검토 카드와 해설서 PDF 갱신을 안내합니다.",
+    "en": "Prerequisites (Python 3.12+, Lean 4 v4.35.0), full builds with all-source XML audits, targeted builds, check.sh, sample builds, granularity/fidelity/roundtrip measurements, dual-linker cross-checks, review cards, and guide maintenance."
+   },
+   "files": {
+    "ko": "docs/guide/ko/17-quickstart-and-ops.md",
+    "en": "docs/guide/en/17-quickstart-and-ops.md"
+   },
+   "updated": {
+    "ko": "2026-12-11",
+    "en": "2026-12-11"
+   },
+   "basis_commit": {
+    "ko": "08aab403ff3c",
+    "en": "08aab403ff3c"
+   },
+   "sources": [
+    "README.md",
+    "compiler/build.py",
+    "ksem/kbuild.py",
+    "ksem/klawc.py",
+    "ksem/merge_report.py",
+    "ksem/source_audit.py",
+    "scripts/check.sh",
+    "scripts/check_runner.sh",
+    "scripts/guide_build.py",
+    "scripts/guide_check.py",
+    "scripts/render_review.py",
+    "tests/test_check_runner.sh"
+   ],
+   "keywords": {
+    "ko": [
+     "빠른 시작",
+     "실행 명령",
+     "check.sh",
+     "견본",
+     "해설서 갱신"
+    ],
+    "en": [
+     "quickstart",
+     "commands",
+     "check.sh",
+     "samples",
+     "guide maintenance"
+    ]
+   }
+  },
+  {
+   "id": "compiler-techniques",
+   "order": 18,
+   "title": {
+    "ko": "컴파일러 분석 기법 해설",
+    "en": "Compiler Analysis Techniques"
+   },
+   "summary": {
+    "ko": "docs/RIGOR.md 11절과 ksem/analysis.py에 들어 있는 컴파일러·정적 분석 기법들을 비전공자도 이해할 수 있는 비유와 법령 사례로 풀어 설명하고, 각 기법의 적용 상태를 정리합니다.",
+    "en": "Plain-language guide to the static analysis algorithms in ksem/analysis.py and docs/RIGOR.md §11—grammar lint, Tarjan SCC, dominators, reaching definitions, live names, Datalog + GraphCheck, Farkas/Bellman-Ford, and their pipeline status."
+   },
+   "files": {
+    "ko": "docs/guide/ko/18-compiler-techniques.md",
+    "en": "docs/guide/en/18-compiler-techniques.md"
+   },
+   "updated": {
+    "ko": "2026-12-10",
+    "en": "2026-12-10"
+   },
+   "basis_commit": {
+    "ko": "a43b421102dd",
+    "en": "a43b421102dd"
+   },
+   "sources": [
+    "docs/RIGOR.md",
+    "docs/reading/compilers.md",
+    "ksem/analysis.py",
+    "lean/KLawC/Theories/GraphCheck.lean",
+    "tests/test_analysis.py"
+   ],
+   "keywords": {
+    "ko": [
+     "컴파일러 기법",
+     "자료 흐름 분석",
+     "도달 정의",
+     "강연결 요소",
+     "지배자 트리",
+     "Datalog",
+     "Farkas"
+    ],
+    "en": [
+     "compiler techniques",
+     "dataflow analysis",
+     "reaching definitions",
+     "strongly connected components",
+     "dominator tree",
+     "Datalog",
+     "Farkas"
+    ]
+   }
+  },
+  {
+   "id": "glossary",
+   "order": 90,
+   "title": {
+    "ko": "용어집",
+    "en": "Glossary"
+   },
+   "summary": {
+    "ko": "법령, 논리·수학, Lean·검증, 컴파일러·klaw 네 영역의 용어를 쉬운 한 줄 뜻과 영어 표기, 관련 장 번호와 함께 가나다순으로 모았습니다.",
+    "en": "Plain-language definitions of legal, logic/math, Lean/verification, and compiler/klaw terms used throughout this guide, with chapter cross-references."
+   },
+   "files": {
+    "ko": "docs/guide/ko/90-glossary.md",
+    "en": "docs/guide/en/90-glossary.md"
+   },
+   "updated": {
+    "ko": "2026-12-11",
+    "en": "2026-12-11"
+   },
+   "basis_commit": {
+    "ko": "08aab403ff3c",
+    "en": "08aab403ff3c"
+   },
+   "sources": [
+    "AGENTS.md",
+    "README.md",
+    "docs/RIGOR.md",
+    "ksem/kbuild.py",
+    "lean/KLawC/Core/Deontic.lean",
+    "lean/KLawC/Core/Refs.lean"
+   ],
+   "keywords": {
+    "ko": [
+     "용어집",
+     "glossary"
+    ],
+    "en": [
+     "glossary",
+     "terms"
+    ]
+   }
+  },
+  {
+   "id": "faq",
+   "order": 91,
+   "title": {
+    "ko": "자주 묻는 질문",
+    "en": "Frequently Asked Questions"
+   },
+   "summary": {
+    "ko": "LLM을 쓰지 않는 이유, '확정 모순 0건'의 의미, 법률가와의 관계, 원문 데이터가 없는 이유, 등급, 두 링커, 읽기 절단, 기여 방법 등 자주 나오는 질문에 답합니다.",
+    "en": "Answers to common questions on the runtime LLM ban, '0 Grade B contradictions', relationship to courts/lawyers, missing raw XMLs, grades, dual linkers, truncation, and contributing."
+   },
+   "files": {
+    "ko": "docs/guide/ko/91-faq.md",
+    "en": "docs/guide/en/91-faq.md"
+   },
+   "updated": {
+    "ko": "2026-12-11",
+    "en": "2026-12-11"
+   },
+   "basis_commit": {
+    "ko": "7aac3d8c4378",
+    "en": "7aac3d8c4378"
+   },
+   "sources": [
+    "AGENTS.md",
+    "README.md",
+    "docs/REVIEW.md",
+    "docs/RIGOR.md",
+    "docs/guide/MAINTAINING.md",
+    "scripts/guide_build.py",
+    "scripts/guide_check.py"
+   ],
+   "keywords": {
+    "ko": [
+     "FAQ",
+     "질문"
+    ],
+    "en": [
+     "FAQ",
+     "questions"
+    ]
+   }
+  }
+ ],
+ "source_to_chapters": {
+  ".github/REVIEW_TEMPLATE.md": [
+   "contributing-and-workflow"
+  ],
+  "AGENTS.md": [
+   "contributing-and-workflow",
+   "faq",
+   "glossary"
+  ],
+  "CONTRIBUTING.md": [
+   "contributing-and-workflow"
+  ],
+  "README.md": [
+   "faq",
+   "glossary",
+   "overview",
+   "preface",
+   "quickstart-and-ops"
+  ],
+  "compiler/README.md": [
+   "pipeline"
+  ],
+  "compiler/build.py": [
+   "quickstart-and-ops"
+  ],
+  "compiler/resolve.py": [
+   "structure-checks"
+  ],
+  "docs/BRAINSTORMING.md": [
+   "contributing-and-workflow"
+  ],
+  "docs/REVIEW.md": [
+   "contributing-and-workflow",
+   "faq",
+   "grades-and-outputs"
+  ],
+  "docs/RIGOR.md": [
+   "compiler-techniques",
+   "faq",
+   "glossary",
+   "legal-reasoning",
+   "trust-and-limits"
+  ],
+  "docs/ROADMAP.md": [
+   "overview",
+   "trust-and-limits"
+  ],
+  "docs/agents/README.md": [
+   "contributing-and-workflow"
+  ],
+  "docs/guide/MAINTAINING.md": [
+   "faq"
+  ],
+  "docs/guide/README.md": [
+   "preface"
+  ],
+  "docs/reading/compilers.md": [
+   "compiler-techniques"
+  ],
+  "docs/reading/lean.md": [
+   "lean-basics"
+  ],
+  "ksem/_ksem_fast.c": [
+   "sentence-layer"
+  ],
+  "ksem/analysis.py": [
+   "compiler-techniques",
+   "numeric-checks"
+  ],
+  "ksem/fidelity.py": [
+   "sentence-layer"
+  ],
+  "ksem/granularity.py": [
+   "sentence-layer"
+  ],
+  "ksem/karith.py": [
+   "numeric-checks"
+  ],
+  "ksem/kbuild.py": [
+   "glossary",
+   "grades-and-outputs",
+   "pipeline",
+   "quickstart-and-ops"
+  ],
+  "ksem/kcap.py": [
+   "generated-lean",
+   "numeric-checks"
+  ],
+  "ksem/kfine.py": [
+   "law-basics",
+   "numeric-checks"
+  ],
+  "ksem/klawc.py": [
+   "generated-lean",
+   "grades-and-outputs",
+   "law-basics",
+   "pipeline",
+   "quickstart-and-ops",
+   "structure-checks"
+  ],
+  "ksem/knp.py": [
+   "sentence-layer"
+  ],
+  "ksem/ksem.py": [
+   "pipeline",
+   "sentence-layer"
+  ],
+  "ksem/ksemcheck.py": [
+   "generated-lean",
+   "grades-and-outputs",
+   "law-basics",
+   "legal-reasoning",
+   "norm-checks",
+   "numeric-checks",
+   "pipeline",
+   "sentence-layer"
+  ],
+  "ksem/ktax.py": [
+   "generated-lean",
+   "numeric-checks"
+  ],
+  "ksem/merge_report.py": [
+   "grades-and-outputs",
+   "quickstart-and-ops",
+   "structure-checks"
+  ],
+  "ksem/roundtrip.py": [
+   "sentence-layer"
+  ],
+  "ksem/run_all.sh": [
+   "pipeline"
+  ],
+  "ksem/semfill.py": [
+   "pipeline"
+  ],
+  "ksem/source_audit.py": [
+   "grades-and-outputs",
+   "pipeline",
+   "quickstart-and-ops"
+  ],
+  "lean/KLawC.lean": [
+   "lean-kernel"
+  ],
+  "lean/KLawC/Audit.lean": [
+   "lean-basics",
+   "lean-kernel"
+  ],
+  "lean/KLawC/AuditCmd.lean": [
+   "generated-lean",
+   "lean-basics",
+   "lean-kernel"
+  ],
+  "lean/KLawC/Core.lean": [
+   "lean-kernel"
+  ],
+  "lean/KLawC/Core/Arith.lean": [
+   "lean-kernel",
+   "legal-reasoning",
+   "logic-basics",
+   "norm-checks",
+   "numeric-checks"
+  ],
+  "lean/KLawC/Core/Bracket.lean": [
+   "lean-kernel",
+   "numeric-checks"
+  ],
+  "lean/KLawC/Core/Cap.lean": [
+   "lean-kernel",
+   "numeric-checks"
+  ],
+  "lean/KLawC/Core/Deontic.lean": [
+   "glossary",
+   "lean-kernel",
+   "logic-basics",
+   "norm-checks"
+  ],
+  "lean/KLawC/Core/Farkas.lean": [
+   "lean-kernel",
+   "logic-basics",
+   "numeric-checks"
+  ],
+  "lean/KLawC/Core/Fine.lean": [
+   "lean-kernel",
+   "numeric-checks"
+  ],
+  "lean/KLawC/Core/Level.lean": [
+   "law-basics",
+   "lean-kernel"
+  ],
+  "lean/KLawC/Core/OpenTexture.lean": [
+   "lean-kernel",
+   "legal-reasoning"
+  ],
+  "lean/KLawC/Core/Readings.lean": [
+   "lean-kernel"
+  ],
+  "lean/KLawC/Core/Refs.lean": [
+   "glossary",
+   "lean-kernel",
+   "structure-checks"
+  ],
+  "lean/KLawC/Examples/Yaksa.lean": [
+   "lean-kernel",
+   "logic-basics",
+   "overview"
+  ],
+  "lean/KLawC/Theories.lean": [
+   "lean-kernel"
+  ],
+  "lean/KLawC/Theories/Consistency.lean": [
+   "lean-kernel",
+   "legal-reasoning"
+  ],
+  "lean/KLawC/Theories/Cover.lean": [
+   "lean-kernel",
+   "legal-reasoning",
+   "norm-checks"
+  ],
+  "lean/KLawC/Theories/DutyClash.lean": [
+   "lean-kernel",
+   "legal-reasoning"
+  ],
+  "lean/KLawC/Theories/Fit.lean": [
+   "lean-kernel",
+   "legal-reasoning",
+   "norm-checks"
+  ],
+  "lean/KLawC/Theories/GraphCheck.lean": [
+   "compiler-techniques",
+   "lean-kernel"
+  ],
+  "lean/KLawC/Theories/Restrict.lean": [
+   "lean-kernel",
+   "legal-reasoning",
+   "norm-checks"
+  ],
+  "lean/KLawC/Theories/Specialis.lean": [
+   "lean-kernel",
+   "legal-reasoning",
+   "norm-checks"
+  ],
+  "lean/lakefile.toml": [
+   "lean-basics"
+  ],
+  "lean/lean-toolchain": [
+   "lean-basics"
+  ],
+  "pilot/KLaw/Cases/Impeachments.lean": [
+   "pilot-constitution"
+  ],
+  "pilot/KLaw/Fidelity.lean": [
+   "pilot-constitution"
+  ],
+  "pilot/KLaw/Findings/Amend.lean": [
+   "pilot-constitution"
+  ],
+  "pilot/KLaw/Findings/Votes.lean": [
+   "pilot-constitution"
+  ],
+  "pilot/KLaw/Kernel/Vote.lean": [
+   "pilot-constitution"
+  ],
+  "pilot/KLaw/Rules.lean": [
+   "pilot-constitution"
+  ],
+  "pilot/README.md": [
+   "pilot-constitution"
+  ],
+  "scripts/check.sh": [
+   "lean-basics",
+   "quickstart-and-ops",
+   "trust-and-limits"
+  ],
+  "scripts/check_runner.sh": [
+   "lean-basics",
+   "quickstart-and-ops",
+   "trust-and-limits"
+  ],
+  "scripts/guide_build.py": [
+   "faq",
+   "quickstart-and-ops"
+  ],
+  "scripts/guide_check.py": [
+   "faq",
+   "quickstart-and-ops"
+  ],
+  "scripts/lake_gate.sh": [
+   "lean-basics",
+   "trust-and-limits"
+  ],
+  "scripts/render_review.py": [
+   "grades-and-outputs",
+   "quickstart-and-ops"
+  ],
+  "tests/samples/sample_checks/README.md": [
+   "generated-lean"
+  ],
+  "tests/sentences.txt": [
+   "sentence-layer"
+  ],
+  "tests/test_analysis.py": [
+   "compiler-techniques"
+  ],
+  "tests/test_audit_counterexamples.py": [
+   "trust-and-limits"
+  ],
+  "tests/test_benchmark.py": [
+   "trust-and-limits"
+  ],
+  "tests/test_check_gate.sh": [
+   "lean-basics",
+   "trust-and-limits"
+  ],
+  "tests/test_check_runner.sh": [
+   "lean-basics",
+   "quickstart-and-ops",
+   "trust-and-limits"
+  ],
+  "tests/test_perf_equiv.py": [
+   "sentence-layer"
+  ]
+ }
+}

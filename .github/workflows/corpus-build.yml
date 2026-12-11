@@ -1,0 +1,83 @@
+name: corpus-build
+# 전체 코퍼스 빌드를 팀 개발 서버의 self-hosted runner 에서 한 번에 하나만 돌린다 (#161, #135).
+# - 계기: develop 에 결과에 닿는 파일이 바뀐 push, 새 스냅샷(repository_dispatch: snapshot), 수동(workflow_dispatch)
+# - 한 번에 하나: GitHub concurrency(같은 워크플로끼리) + 서버의 공용 빌드 줄 klaw-queue(손 빌드·자동 빌드와도)
+# - runner 등록 전에는 돌지 않는다: 저장소 변수 KLAW_CORPUS_RUNNER 가 'true' 일 때만 작업을 만든다.
+# - 서버 경로·계정은 여기 쓰지 않는다. runner 쪽 환경변수로 받는다:
+#     KLAW_SNAP_ROOT  스냅샷들이 있는 폴더(아래에 YYYY-MM-DD 폴더)
+#     KLAW_QUEUE      klaw-queue 실행 파일 (없으면 PATH 의 klaw-queue)
+on:
+  push:
+    branches: [develop]
+    paths:
+      - "ksem/**.py"
+      - "ksem/**.c"
+      - "compiler/**"
+      - "lean/KLawC/Core.lean"
+      - "lean/KLawC/Core/**"
+      - "lean/KLawC/Theories.lean"
+      - "lean/KLawC/Theories/**"
+      - "lean/KLawC/AuditCmd.lean"
+      - "requirements.txt"
+      - "requirements.lock"
+      - "lean-toolchain"
+  repository_dispatch:
+    types: [snapshot]
+  workflow_dispatch:
+    inputs:
+      snapshot:
+        description: "스냅샷 날짜 폴더 이름 (비우면 가장 최근)"
+        required: false
+        default: ""
+permissions:
+  contents: read
+concurrency:
+  group: corpus-build
+  cancel-in-progress: false
+jobs:
+  corpus:
+    if: vars.KLAW_CORPUS_RUNNER == 'true'
+    runs-on: [self-hosted, linux, klaw-corpus]
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - name: 스냅샷 고르기
+        id: snap
+        env:
+          WANT: ${{ github.event.inputs.snapshot || github.event.client_payload.snapshot || '' }}
+        run: |
+          test -n "${KLAW_SNAP_ROOT:-}" || { echo "runner 에 KLAW_SNAP_ROOT 가 없음"; exit 1; }
+          if [ -n "$WANT" ]; then snap="$KLAW_SNAP_ROOT/$WANT"; else snap="$(ls -d "$KLAW_SNAP_ROOT"/20??-??-?? | sort | tail -1)"; fi
+          test -d "$snap/law" || { echo "스냅샷이 없음: $(basename "$snap")"; exit 1; }
+          echo "dir=$snap" >> "$GITHUB_OUTPUT"
+          echo "name=$(basename "$snap")" >> "$GITHUB_OUTPUT"
+      - name: 전체 코퍼스 빌드 (공용 빌드 줄, 메모리 상한)
+        env:
+          SNAP: ${{ steps.snap.outputs.dir }}
+        run: |
+          set -o pipefail
+          out="$RUNNER_TEMP/corpus-${{ steps.snap.outputs.name }}"
+          echo "OUT=$out" >> "$GITHUB_ENV"
+          "${KLAW_QUEUE:-klaw-queue}" --mem 36G --name "actions corpus ${GITHUB_SHA::12}" -- \
+            python3 ksem/kbuild.py full --snap "$SNAP" --out "$out" --jobs 12 --lake --detc 2>&1 | tail -200
+      - name: 요약
+        if: always()
+        run: |
+          {
+            echo "### 전체 코퍼스 빌드"
+            echo "- 코드: \`${GITHUB_SHA::12}\`, 스냅샷: \`${{ steps.snap.outputs.name }}\`"
+            for part in law ordin; do
+              f="$OUT/$part/summary.json"
+              [ -f "$f" ] && python3 -I -c "import json,sys; s=json.load(open(sys.argv[1])); print(f'- {sys.argv[2]}: 법령 {s[\"laws\"]}, 인용 {s[\"refs\"]}, 진단 ' + ', '.join(f'{k} {v}' for k, v in sorted(s['faults'].items())))" "$f" "$part"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: 결과 요약 파일 올리기
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: corpus-${{ steps.snap.outputs.name }}-${{ github.sha }}
+          path: |
+            ${{ env.OUT }}/build_status.json
+            ${{ env.OUT }}/law/summary.json
+            ${{ env.OUT }}/ordin/summary.json
+          if-no-files-found: warn

@@ -17,10 +17,25 @@
 import importlib.machinery, importlib.util, os, re, subprocess, sys, sysconfig
 from collections import defaultdict, Counter
 from functools import lru_cache
+import karith
 
 # ================================================================ 1. clean
-AMEND = re.compile(r"[<〈＜]\s*(?:개정|신설|삭제|전문개정|본조신설|제목개정|종전)[^>〉＞]*[>〉＞]")
-BRACKET = re.compile(r"\[(?:본조신설|전문개정|제목개정|종전|시행일|법률|대통령령|헌법불합치|단순위헌|한정위헌)[^\]]*\]")
+# 개정 표지. 행정규칙 원문은 글자 사이를 띄우기도 한다: "<삭 제 2019. 1. 1.>", "<개 정>" (#6)
+AMEND = re.compile(r"[<〈＜][ \t]*(?:개[ \t]*정|신[ \t]*설|삭[ \t]*제|전[ \t]*문[ \t]*개[ \t]*정|전[ \t]*부[ \t]*개[ \t]*정|일[ \t]*부[ \t]*개[ \t]*정|타[ \t]*법[ \t]*개[ \t]*정"
+                   r"|본[ \t]*조[ \t]*신[ \t]*설|제[ \t]*목[ \t]*개[ \t]*정|종[ \t]*전)[^>〉＞<〈＜]*[>〉＞]")
+# 원문에 남은 HTML 태그: 수식·표 그림 <img …></img>, 짝 잃은 </img>, 그 밖의 영문 태그 (#6)
+IMG_TAG = re.compile(r"<img\b[^>]*>(?:\s*</img>)?|</img\s*>", re.I)
+# 그 밖의 태그는 알려진 HTML 태그 이름만 지운다. "<x>" 같은 기호·변수 표기를 조용히 지우지 않기 위해서다 (#30 리뷰)
+HTML_TAG = re.compile(r"</?(?:br|p|div|span|table|thead|tbody|tr|td|th|sup|sub|font|b|i|u|a|strong|em|center|hr|col|colgroup|caption"
+                      r"|li|ul|ol|h[1-6]|blockquote|pre|nobr|small|s|strike|ins|del"
+                      r"|(?:[ovw]|st1):[A-Za-z]+)\b(?:\s[^<>]*)?/?>", re.I)  # Office 네임스페이스 o:·v:·w: 의 모든 태그 이름과 스마트태그 접두어 st1:. 말뭉치에서 본 것은 o:p, v:stroke, w:wrap 등과 스마트태그 st1:time·st1:address (#57, #58 서버 집계).
+# 일반형 [A-Za-z]+:[A-Za-z]+ 로 넓히지 않는 것은 본문의 기호 표기 <x:y> 를 지우지 않기 위해서다. 새 네임스페이스는 말뭉치에서 확인한 뒤 더한다
+# 다음 항목 번호 "(1) …", "(가) …" 는 붙이지 않는다: 말뭉치에서 붙인 1,007곳 중 778곳이 항목 번호였다 (#58 서버 집계). 한 글자 음절은 가~힣 전체, 숫자는 세 자리까지 제외한다
+FORMULA_PAREN = re.compile(r"\[수식\]\s+\((?![0-9]{1,3}\)|[가-힣ⅰ-ⅻⅠ-Ⅻ]\))")
+# style·script 는 태그만 지우면 안의 CSS·JS 가 본문에 남으므로 내용째 지운다 (#30 리뷰)
+STYLE_TAG = re.compile(r"<(style|script)\b[^>]*>.*?</\1\s*>", re.I | re.S)
+FORMULA_ONLY = re.compile(r"\s*(?:\[수식\]\s*)+[.。,、]?\s*")
+BRACKET = re.compile(r"\[(?:본조신설|전문개정|전부개정|일부개정|타법개정|제목개정|종전|시행일|법률|대통령령|헌법불합치|단순위헌|한정위헌)[^\]]*\]")
 HEAD = re.compile(r"^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s*(?:\([^)]*\)\s*|(?=[①-㊿])|$)")
 HEAD_BARE = re.compile(r"^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s+")  # 조문내용 첫머리의 제목 없는 "제3조 "
 PARA_NO = re.compile(r"^\s*[①-⑳㉑-㉟㊱-㊿]\s*")
@@ -32,6 +47,15 @@ def clean(s, article=False):
     """article=True: 조문내용(맨 앞이 항상 조 머리말). 그 밖의 단위는 맨 앞 '제N조'가 인용일 수 있어 제목 있는 머리말만 뗀다."""
     if not s:
         return ""
+    if "<" in s:
+        s = STYLE_TAG.sub(" ", s)
+        s = IMG_TAG.sub(" [수식] ", s)
+        s = HTML_TAG.sub(" ", s)
+        # 그림 바로 뒤 괄호 설명은 붙여 둔다: '[수식](이 상품은 …)이' (원인 이슈 #57). 태그를 지운 뒤에 붙여야
+        # '<img…></img><o:p></o:p>(설명)' 처럼 사이에 낀 태그가 남긴 공백도 넘는다. '[수식]' 은 IMG_TAG 가 만들므로
+        # '<' 가 있는 본문에만 적용한다(compiler/lexer.py 도 같음). 그래서 '<' 가 없는 본문의 글자 '[수식] (' 은 그대로이고,
+        # 태그가 하나라도 있는 본문에서는 원문 글자 '[수식] (' 도 붙는다(시험으로 고정)
+        s = FORMULA_PAREN.sub("[수식](", s)
     s = AMEND.sub("", s)
     s = BRACKET.sub("", s)
     s = HEAD.sub("", s, count=1)
@@ -97,8 +121,10 @@ EXCL_RX = re.compile(r"(?:은|는|을|를)?\s*제외(?:한다|하며|한)\s*$")
 INCL_RX = re.compile(r"(?:을|를)?\s*포함(?:한다|하며|한)\s*$")
 _REF_JOSA_RX = re.compile(r"⟧\s+(?=[에의을를은는이가와과로으도만부까])")
 
-def lex_refs(s):
-    """인용·괄호를 토큰으로. 반환: (치환된 문장, refs, aliases, paren_excl, paren_incl, paren_other)"""
+def lex_refs(s, arith=None):
+    """인용·괄호를 토큰으로. 반환: (치환된 문장, refs, aliases, paren_excl, paren_incl, paren_other)
+    arith 에 리스트를 주면 산술 괄호 '(A － B + C)' 는 지우지 않고 앞 어절에 붙은 토큰 ⟦Ek⟧ 로 남기고
+    본문을 arith[k] 에 넣는다 (안쪽 괄호부터라 바깥 식의 본문에는 안쪽 토큰이 들어 있다)."""
     if "이하" in s and "(" in s:
         aliases = [m.group(1).strip() for m in ALIAS_RX.finditer(s)]
         if aliases:
@@ -113,6 +139,8 @@ def lex_refs(s):
                 excl.append(EXCL_RX.sub("", body).strip()); return ""
             if INCL_RX.search(body):
                 incl.append(INCL_RX.sub("", body).strip()); return ""
+            if arith is not None and karith.is_arith(body):
+                arith.append(body); return f"⟦E{len(arith)-1}⟧"
             other.append(body); return ""
         for _ in range(3):  # 중첩 괄호를 안쪽부터
             s2 = PAREN_RX.sub(par, s)
@@ -129,6 +157,23 @@ def lex_refs(s):
         s = _REF_JOSA_RX.sub("⟧", s)
     s = " ".join(s.split())
     return s, refs, aliases, excl, incl, other
+
+
+def arith_of(raw, lexed, arith):
+    """절의 산술: 괄호 식(arith), 말로 된 식, 상자 계산식. 없으면 {} (IR 키를 늘리지 않는다)."""
+    out = {}
+    exprs, wrap = [], not karith.has_table(raw)
+    for b in arith:
+        exprs.append(karith.parse_expr(b, exprs, wrap))
+    if exprs:
+        out["paren_arith"] = [{"text": b, "expr": e, "reason": why} for b, (e, why) in zip(arith, exprs)]
+    calc = karith.phrases(lexed, exprs)
+    if calc:
+        out["calc"] = calc
+    fs = karith.formulas(raw) if "┌" in raw else []
+    if fs:
+        out["formulas"] = fs
+    return out
 
 # ================================================================ 4. lex-pred : 문형 규칙표
 # (이름, 정규식, 양상, 설명). 위에서부터 먼저 맞는 것. 정규식은 문장 끝에 붙는다.
@@ -221,6 +266,9 @@ PARTICLES = (("에서는", "DAT"), ("에게는", "DAT"), ("으로는", "INS"), (
              ("나", "CONJNO"))
 AMBIG_SUF = {"이", "가", "과", "와", "도", "만", "로", "의"}
 NOUN_NA = {"하나", "어느하나"}  # '나'로 끝나는 명사는 드물다: 목록에 있는 것만 명사로도 본다
+# '이와'는 앞 항목을 가리키는 지시어('이와 같은·유사한·관련된')로만 본다. '이'(명사) + '와'(접속)로 자르면
+# 'A 또는 이와 유사한 B'가 '((A 또는 이) 및 유사한 B)'로도 읽힌다 (#71). 이 표의 낱말은 N 하나로만 태깅된다
+NOUN_NA = NOUN_NA | {"이와"}
 # CONJN = 와/과/하고 (그리고), CONJNO = 나/이나/이든 (또는): 연결 조사가 '및'인지 '또는'인지가 의미를 가른다  # 명사 끝 글자이기도 한 조사
 _ADNW_EXACT = frozenset(("한", "할", "된", "될", "인", "하는", "되는", "받은", "있는", "없는"))
 _CONDW_STRIP_RX = re.compile(r"(?:에는|에도|에만|에|는|에서도)$")
@@ -933,8 +981,9 @@ _DELETED_ONLY_RX = re.compile(r"삭제\s*")
 
 def analyze_clause(clause, ctx):
     """절 하나 → (ok, 결과). 결과는 IR 또는 실패 사유."""
-    s, refs, aliases, excl, incl, other = lex_refs(clause)
-    base = {"refs": refs, "aliases": aliases, "paren_excl": excl, "paren_incl": incl}
+    arith = []
+    s, refs, aliases, excl, incl, other = lex_refs(clause, arith)
+    base = {"refs": refs, "aliases": aliases, "paren_excl": excl, "paren_incl": incl, **arith_of(clause, s, arith)}
     p = lex_pred(s)
     if p is None:
         sp = s.split()
@@ -987,16 +1036,18 @@ def analyze_item(text):
         return True, {"rule": "empty", "readings": 1, "ir": []}
     if _ITEM_END_RX.search(s) and lex_pred(lex_refs(s)[0]) is not None:
         return analyze_clause(s.rstrip("."), {})
-    s2, refs, aliases, excl, incl, other = lex_refs(s.rstrip(".;, "))
+    arith = []
+    s2, refs, aliases, excl, incl, other = lex_refs(s.rstrip(".;, "), arith)
+    ax = arith_of(s, s2, arith)
     words = s2.split()
     if not words:
         return True, {"rule": "refOnly", "readings": 1, "ir": [{"mod": "ITEM", "np": "", "refs": refs}], "refs": refs}
     if len(words) > 60:
-        return False, {"reason": "tooLong", "refs": refs}
+        return False, {"reason": "tooLong", "refs": refs, **ax}
     ok_p, vals_or_best, trunc = _parse_words(words, "ITEM")
     if not ok_p:
         best = vals_or_best
-        return False, {"reason": "itemGrammar", "refs": refs, "at": words[best] if best < len(words) else ""}
+        return False, {"reason": "itemGrammar", "refs": refs, **ax, "at": words[best] if best < len(words) else ""}
     vals = vals_or_best
     best = vals[0][0] if vals else 0
     uniq = {}
@@ -1020,8 +1071,8 @@ def analyze_item(text):
             if uk not in uniq:
                 uniq[uk] = {"mod": "ITEM", "elems": el_v}
     if not uniq:
-        return False, {"reason": "semantics", "refs": refs}
-    return True, {"rule": "item", "readings": len(uniq), "ir": rank(list(uniq.values())), "refs": refs,
+        return False, {"reason": "semantics", "refs": refs, **ax}
+    return True, {"rule": "item", "readings": len(uniq), "ir": rank(list(uniq.values())), "refs": refs, **ax,
                   "readings_truncated": trunc}
 
 def analyze_text(text, article=False):
@@ -1031,6 +1082,8 @@ def analyze_text(text, article=False):
     if not t or _DELETED_ONLY_RX.fullmatch(t):
         return out
     for si, sent in enumerate(sentences(t)):
+        if FORMULA_ONLY.fullmatch(sent):
+            continue  # 그림(수식·표)만 있는 문장: 읽을 문장이 없다
         role = "main"
         m = PROVISO.match(sent)
         if m:

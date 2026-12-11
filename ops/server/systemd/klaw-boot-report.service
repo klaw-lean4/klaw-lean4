@@ -1,0 +1,13 @@
+[Unit]
+Description=klaw: 서버 재부팅 알림 (#150)
+After=network-online.target
+
+[Service]
+Type=oneshot
+# 부팅 직후 네트워크가 늦을 수 있어 조금 기다린다
+ExecStartPre=/bin/sleep 30
+ExecStart=/usr/bin/python3 -I %h/.local/bin/klaw-boot-report
+MemoryMax=64M
+
+[Install]
+WantedBy=default.target
