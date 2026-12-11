@@ -1454,7 +1454,7 @@ _KSEM_HERE = os.path.dirname(os.path.abspath(__file__))
 def _compute_pipeline_versions():
     p_hash = hashlib.sha256(b"parse-cache-v1\0" + open(os.path.abspath(__file__), "rb").read()).hexdigest()[:16]
     h = hashlib.sha256(b"pipeline-v1\0")
-    for fn in ("klawc.py", "ksem.py", "_ksem_fast.c", "ksemcheck.py", "knp.py", "kfine.py", "analysis.py", "karith.py", "ktax.py", "kequiv.py", "kcap.py", "kmirror.py"):
+    for fn in ("klawc.py", "ksem.py", "_ksem_fast.c", "ksemcheck.py", "knp.py", "kfine.py", "analysis.py", "karith.py", "ktax.py", "kequiv.py", "kcap.py", "kmirror.py", "klimit.py"):
         fp = os.path.join(_KSEM_HERE, fn)
         if os.path.exists(fp):
             h.update(fn.encode("utf-8") + b"\0" + open(fp, "rb").read() + b"\0")
@@ -1817,7 +1817,8 @@ def stage_emit(b):
     print(f"[4 emit] 구조 Lean 모듈 {len(b.mods)}개")
 
 def stage_tables(b):
-    """[4b tax] 누진 구간표, [4c equiv] 세율표 함수 동치, [4d cap] 위임 한도, [4e mirror] 국세↔지방 대응. --no-sem 이어도 돈다."""
+    """[4b tax] 누진 구간표, [4c equiv] 세율표 함수 동치, [4d cap] 위임 한도, [4e mirror] 국세↔지방 대응,
+    [4f limit] 공소시효 표와 법정형 (#210). --no-sem 이어도 돈다."""
     import ktax, kequiv, kcap, kmirror
     laws, wif = b.laws, (None if b.a.no_lean else write_if_changed)
     tabs, tmods, tst = ktax.run(laws, b.out, wif)
@@ -1830,6 +1831,17 @@ def stage_tables(b):
     b.mods += cmods
     print(f"[4c cap] 한도를 둔 위임 {len(cps)}쌍 대조, 한도 위반 {sum(not c['ok'] for c in cps)}"
           + (" (짝짓지 못함: " + ", ".join(f"{k} {v}" for k, v in sorted(cwhy.items())) + ")" if cwhy else ""))
+    import klimit
+    lst, lmods = klimit.run(laws, b.out, wif)
+    b.mods += lmods
+    eqs = ", ".join(f"{e['a'][0]}·{e['b'][0]} " + "/".join(f"{t} {'같음' if e[t] == 'same' else '반례'}" for t in ("R1", "R2"))
+                    for e in lst["equiv"])
+    print(f"[4f limit] 공소시효 표 {lst['tables']}개 중 {lst['tables_read']}개 형식화" + (f" (표끼리 {eqs})" if eqs else "")
+          + f", 법정형 {lst['crimes']}개 (못 읽음 " + ", ".join(f"{k} {v}" for k, v in sorted(lst["fails"].items())) + ")"
+          + f", 호가 겹침 {lst.get('overlap', 0)}, 수식 읽기에 따라 다름 {lst.get('readings_differ', 0)}"
+          + (f", 공소시효 특례 {lst['overrides']} (일반 기간보다 김 {lst.get('override_longer', 0)}, 짧음 {lst.get('override_shorter', 0)},"
+             f" 섞임 {lst.get('override_mixed', 0)})" if lst.get("overrides") else "")
+          + (f", 커널 순서 어긋남 {len(lst['faults'])}" if lst["faults"] else ""))
     mis, mst, mmods = kmirror.run(laws, b.out, wif)
     b.mods += mmods
     print(f"[4d mirror] 국세 대응 조문 {mst['paired']}개 · 값 {mst['items']}개 대조, 어긋남 {mst['unmatched']}"

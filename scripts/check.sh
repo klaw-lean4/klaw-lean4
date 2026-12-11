@@ -114,6 +114,7 @@ queue_check "세율표 함수 동치 자체 시험" python3 -I ksem/kequiv.py
 queue_check "세율표 함수 동치 회귀 시험" python3 -I tests/test_kequiv.py
 queue_check "과태료 상한 시험" python3 ksem/kcap.py
 queue_check "국세·지방세 위치 대응 시험" python3 ksem/kmirror.py
+queue_check "공소시효 표·법정형 자체 시험" python3 -I ksem/klimit.py
 queue_check "실법령 변이 시험 도구" python3 -I tests/test_mutation_survey.py
 wait_checks
 phase_end
@@ -224,6 +225,16 @@ grep -q "theorem pair_0_all" "$eq/lean/KLawC/Equivs/P00.lean" \
   && grep -q "theorem pair_1_counterexample" "$eq/lean/KLawC/Equivs/P01.lean" \
   && grep -q "theorem pair_1_not_all" "$eq/lean/KLawC/Equivs/P01.lean" \
   || record_failure "동치·반례 정리 생성"
+phase_end
+
+phase_start "6bc. 공소시효 표·법정형 견본 (#210)"
+# 형사절차법·군사절차법 표가 모든 형에서 같다는 정리, 겹침·읽기 갈림 증인, 벌칙 기간. 깨진 사본(제4호 6년)은 반례를 낸다
+lm="$tmp_root/limit"
+mkdir -p "$lm"
+python3 -I tests/test_klimit.py "$lm" > "$lm/log.txt" 2>&1 || { cat "$lm/log.txt"; record_failure "공소시효 표 견본"; }
+for v in good bad; do
+  bash scripts/lake_gate.sh "$lm/$v/lean" "$lm/$v-lake.txt" KLawC/Shards || record_failure "공소시효 표 생성 프로젝트 ($v)"
+done
 phase_end
 
 phase_start "6c. 검사 모듈 견본 생성·빌드"

@@ -198,6 +198,7 @@ CI(`.github/workflows/ci.yml`)는 이 스크립트를 돌리고, 따로 `leanche
 | 샤드로 나눈 Lean 생성 모듈 | 대규모 빌드 | `klawc.py` `SHARD_MODS`, `KLawC/Shards/S*.lean` | `test_benchmark.py`, `check.sh` 6단계 | 적용 (샤드마다 공리 감사) |
 | 한 구간 정리 대신 한 번 증명한 일반 정리 | 서로 반대인 조건·한정어·적합 | `Fit`, `Restrict`, `clash_false_of_contra` | 생성 `Checks/` 빌드 | 적용 |
 | 행위 한정어의 포함 관계 (이행 = 한정어 원자의 배정) | 의무·허용 대 금지 | `ksemcheck.covers`, `lean/KLawC/Theories/Restrict.lean` (`coexist`, `unavoidable`), 생성 `Checks/R*.lean` | `test_regressions.py` ok4, 생성 R 모듈 빌드 | 적용 |
+| 무한 정의역을 경계에서 자른 유한 검사 | 공소시효 표(모든 법정형), 표끼리 동치, 호 겹침과 가장 좁은 호 | `ksem/klimit.py`, `lean/KLawC/Core/Limitation.lean` (`fits_clip`, `forall_of_all`, `sameAs_all`, `InclRel.sound`), 생성 `KLawC/Limitations.lean` | `tests/test_klimit.py`, `check.sh` 6bc: 견본 동치 정리와 깨진 사본의 반례 정리 | 적용 (#210) |
 | 공리 감사 | Lean 전체 | `lean/KLawC/AuditCmd.lean` `#audit_axioms` | `check.sh` 5, 6단계 | 적용 |
 | 재배치 가능 모듈 + 링킹 | Lean 생성 | `klawc.emit`: 법령마다 한 모듈, 커널(`Core`, `Theories`)만 import | `check.sh` 6단계 | 적용 |
 
