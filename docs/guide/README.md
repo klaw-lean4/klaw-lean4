@@ -23,7 +23,7 @@ This directory holds **human-oriented documentation for readers with no backgrou
 | 04 | [법 해석 원칙을 수학으로 옮기기](ko/04-legal-reasoning.md) | [Translating Legal Principles into Math](en/04-legal-reasoning.md) | 2026-12-10 |
 | 05 | [Lean과 증명 검사기](ko/05-lean-basics.md) | [Lean and the Proof Checker](en/05-lean-basics.md) | 2026-12-10 |
 | 06 | [파이프라인 한 바퀴](ko/06-pipeline.md) | [A Tour of the Pipeline](en/06-pipeline.md) | 2026-12-11 |
-| 07 | [구조 검사](ko/07-structure-checks.md) | [Structural Checks](en/07-structure-checks.md) | 2026-12-10 |
+| 07 | [구조 검사](ko/07-structure-checks.md) | [Structural Checks](en/07-structure-checks.md) | 2026-12-11 |
 | 08 | [문장을 읽는 법](ko/08-sentence-layer.md) | [How Sentences Are Read](en/08-sentence-layer.md) | 2026-12-10 |
 | 09 | [규범 충돌 검사와 해소](ko/09-norm-checks.md) | [Normative Conflict Checks & Resolution](en/09-norm-checks.md) | 2026-12-10 |
 | 10 | [수치 검사](ko/10-numeric-checks.md) | [Numeric Checks](en/10-numeric-checks.md) | 2026-12-10 |
@@ -32,11 +32,11 @@ This directory holds **human-oriented documentation for readers with no backgrou
 | 13 | [등급과 출력 파일 읽는 법](ko/13-grades-and-outputs.md) | [Grades and Output Files](en/13-grades-and-outputs.md) | 2026-12-11 |
 | 14 | [헌법·국회법 정족수 시범판](ko/14-pilot-constitution.md) | [Constitution & National Assembly Pilot](en/14-pilot-constitution.md) | 2026-12-10 |
 | 15 | [신뢰 경계와 한계](ko/15-trust-and-limits.md) | [Trust Boundaries and Limitations](en/15-trust-and-limits.md) | 2026-12-10 |
-| 16 | [기여와 협업 규칙](ko/16-contributing-and-workflow.md) | [Contributing and Workflow](en/16-contributing-and-workflow.md) | 2026-12-10 |
+| 16 | [기여와 협업 규칙](ko/16-contributing-and-workflow.md) | [Contributing and Workflow](en/16-contributing-and-workflow.md) | 2026-12-11 |
 | 17 | [직접 실행해 보기](ko/17-quickstart-and-ops.md) | [Running It Yourself](en/17-quickstart-and-ops.md) | 2026-12-11 |
 | 18 | [컴파일러 분석 기법 해설](ko/18-compiler-techniques.md) | [Compiler Analysis Techniques](en/18-compiler-techniques.md) | 2026-12-10 |
 | 90 | [용어집](ko/90-glossary.md) | [Glossary](en/90-glossary.md) | 2026-12-11 |
-| 91 | [자주 묻는 질문](ko/91-faq.md) | [Frequently Asked Questions](en/91-faq.md) | 2026-12-10 |
+| 91 | [자주 묻는 질문](ko/91-faq.md) | [Frequently Asked Questions](en/91-faq.md) | 2026-12-11 |
 <!-- guide-toc:end -->
 
 ## 디렉터리 구성 / Layout

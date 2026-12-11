@@ -1,0 +1,12 @@
+.git
+**/.lake
+**/__pycache__
+**/*.so
+.venv
+build*
+snap
+*.tgz
+.env
+docs/guide/pdf
+# 팀 서버 운영 도구는 배포 이미지에 넣지 않음
+ops

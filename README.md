@@ -149,7 +149,7 @@ theorem no_conflict_all_readings :
 
 - **대상 위계**: `헌법 → 법률 → 시행령 → 시행규칙 → 행정규칙 → 조례·규칙`
 - **발견 등급**:
-  - **A**: 구조 결함 (없는 조·항·호·목·별표 인용 등). 커널이 표를 계산해 확인합니다.
+  - **A**: 구조 결함 (없는 조·항·호·목·별표 인용 등). 생성기가 원문에서 추출한 법령 표에서 인용 대상이 없거나 삭제로 표시돼 있음을 Lean 커널이 계산해 확인합니다. 표를 원문에서 옳게 추출했는지와 인용을 옳게 이었는지는 커널 밖(Python 앞단)이며, 회귀 테스트와 N-버전 교차검증으로 측정합니다([신뢰 기반](docs/RIGOR.md#9-신뢰-기반-tcb-정리)).
   - **B**: 모든 상황에서 충돌합니다(`clash_all`).
   - **C**: 증인 상황에서 충돌하거나, 읽기에 따라 충돌합니다.
   - **M**: 기계적 신호입니다. 결함이라고 단정하지 않습니다.
@@ -347,6 +347,7 @@ python3 ksem/merge_report.py --fe /tmp/fe --sem /tmp/kx --out /tmp/kx/REPORT.md
 | [docs/guide/README.md](docs/guide/README.md) | 법·논리·Lean을 모르는 독자를 위한 해설서 (한국어·English, PDF는 CI `guide-pdf` 산출물) |
 | [docs/RIGOR.md](docs/RIGOR.md) | 컴파일러 이론 대응표, 불변식, 신뢰 경계 |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Phase 1~4 구현 내역 및 한계 기록 |
+| [docs/RELEASING.md](docs/RELEASING.md) · [CHANGELOG.md](CHANGELOG.md) | 버전 체계, 릴리스 기준과 주기, 리눅스 설치(컨테이너·`install.sh`), 변경 기록 |
 | [docs/REVIEW.md](docs/REVIEW.md) | Lean을 몰라도 참여할 수 있는 원문 대조 검토 절차 |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | 검토·오탐 신고·코드/Lean 기여 안내 |
 | [AGENTS.md](AGENTS.md) | AI 에이전트와 사람 기여자가 함께 따르는 규칙 |

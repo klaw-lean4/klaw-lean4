@@ -1,0 +1,51 @@
+# 개발 서버 운영 도구
+
+팀 개발 서버에서 쓰는 사용자 단위 도구입니다. 모두 root 없이 한 계정의 사용자 유닛(`systemctl --user`)으로 돕니다. 서버 전역 설정(oomd, 사용자별 메모리 상한, 워치독)은 `root/apply_oom_server.sh` 하나에 있고 root 로 따로 돌립니다(#150).
+
+| 파일 | 하는 일 |
+|---|---|
+| `bin/klaw-rc-start` | Remote Control 호스트(`claude remote-control`)가 없으면 tmux 안에 띄웁니다. 이미 떠 있으면 아무것도 하지 않습니다. 끝나면 30초 뒤 다시 띄웁니다. |
+| `bin/klaw-health` | 5분마다 이 계정의 상주 서비스(`klaw-*`, enable 되고 oneshot 이 아닌 것)와 Remote Control 을 보고, 내려간 것만 다시 띄웁니다. 부팅 뒤 첫 점검은 Discord 에 한 번 알리고, 그 뒤에는 고친 것이 있을 때만 알립니다. |
+| `bin/klaw-queue` | 무거운 일(코퍼스 빌드, `check.sh`, `lake build`)을 한 번에 하나만 돌리는 줄입니다. 앞의 일을 기다렸다가 메모리 상한을 걸고 돌립니다. |
+| `systemd/klaw-rc.service` | 부팅 때 `klaw-rc-start` 를 부릅니다. 멈춰도 tmux 는 끄지 않습니다(`KillMode=none`). |
+| `systemd/klaw-health.{service,timer}` | 부팅 2분 뒤와 5분마다 `klaw-health` 를 부릅니다. |
+| `bin/psi_guard.py` | 메모리 압력(PSI `/proc/pressure/memory`)과 가용 메모리로 ok/warn/crit 를 정합니다. warn 에서 지정한 이 계정의 빌드 cgroup 을 `cgroup.freeze` 로 멈추고, crit 에서 지정한 사용자 유닛(검색엔진 등)을 내립니다. 조용해지면 되돌립니다. 끝나거나 죽어도 멈춘 것을 풉니다. |
+| `bin/klaw-psi-notify` | `psi_guard` 상태를 Discord 에 고정한 메시지 하나로 계속 고칩니다. crit 에 들어갈 때만 새 메시지로 멘션하고 ok 로 돌아오면 그 메시지를 지웁니다. |
+| `bin/klaw-boot-report` | 부팅 때 한 번, 이전 부팅이 정상 종료였는지와 전역 OOM kill 수를 Discord 에 알립니다. |
+| `systemd/klaw-psi-guard.service`, `systemd/klaw-boot-report.service` | 위 두 가지를 사용자 유닛으로 띄웁니다. 설정은 `~/.config/klaw/psi-guard.env`(`PSI_ARGS`, `MENTION`, `DCARD_DIR`, `CHANNEL`). |
+| `root/apply_oom_server.sh` | 서버 전역(root): 사용자별 `MemoryHigh` 36G·`MemoryMax` 40G, oomd 가 SSH 세션을 포함한 사용자 slice 와 swap 을 봄, softdog + `RuntimeWatchdogSec=60s`, 패닉·소프트 락업 10초 뒤 재부팅. 빌드가 돌거나 36G 넘게 쓰는 사용자가 있으면 멈춥니다. |
+| `install.sh` | 위 파일을 이 계정에 설치하고 켭니다. `--uninstall` 로 되돌립니다. |
+
+## 설치
+
+```bash
+RC_DIR=<Remote Control 폴더> ops/server/install.sh
+klaw-health --dry-run        # 무엇을 다시 띄울지 미리 보기
+```
+
+설정 파일은 `~/.config/klaw/` 에 있습니다.
+
+- `rc.env`: `RC_DIR`(필수), `RC_TMUX`(tmux 세션 이름), `RC_ARGS`
+- `health.env`: `SKIP`(뺄 유닛), `DCARD_DIR`(Discord 보고 모듈 폴더, 비우면 로그만), `CHANNEL`
+- `queue.env`: `QUEUE_LOCK`, `QUEUE_MEM`
+
+로그인하지 않아도 부팅 때 사용자 유닛이 뜨려면 그 계정의 linger 가 켜져 있어야 합니다(`loginctl show-user <계정> -p Linger`). 꺼져 있으면 관리자가 한 번 `loginctl enable-linger` 를 합니다.
+
+## 빌드 줄 (`klaw-queue`)
+
+```bash
+klaw-queue --status
+klaw-queue --name "corpus develop" --mem 36G -- python3 ksem/kbuild.py full ...
+klaw-queue --no-wait -- scripts/check.sh   # 돌고 있는 일이 있으면 기다리지 않고 75 로 끝냄
+```
+
+- 모든 계정이 같은 잠금 파일을 씁니다. 팀 공용 폴더에 둔 스크립트 옆의 `queue.env` 가 기본값을 정하고, 개인 `~/.config/klaw/queue.env` 가 덮어씁니다.
+- 잠금 파일은 `scripts/auto_build.py` 의 코퍼스 잠금(`KLAW_BUILD_LOCK`)과 같은 파일로 둡니다. 자동 빌드와 손으로 돌린 빌드가 서로를 기다립니다.
+- 상한은 `systemd-run --user --scope -p MemoryMax=… -p MemorySwapMax=0` 입니다. 넘으면 그 일만 거둬지고 다른 사람의 일은 남습니다.
+- 줄을 거치지 않은 일은 막지 못합니다. 그래서 GitHub Actions self-hosted runner 로 옮기는 안(#161)에서도 runner 의 작업이 같은 잠금을 잡게 합니다.
+
+## 안전 규칙
+
+- 이 도구들은 자기 계정의 사용자 유닛과 tmux 세션만 건드립니다. 다른 사람의 프로세스와 빌드는 멈추거나 죽이지 않습니다.
+- 떠 있는 Remote Control 은 다시 띄우지 않습니다. 없을 때만 새로 띄웁니다.
+- 빌드처럼 한 번 도는 유닛은 `klaw-health` 대상이 아닙니다. 끊긴 빌드를 자동으로 다시 돌리면 여러 개가 한꺼번에 떠 메모리가 다시 모자랄 수 있습니다.

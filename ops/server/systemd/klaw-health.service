@@ -1,0 +1,7 @@
+[Unit]
+Description=klaw: 상주 서비스와 Remote Control 점검, 내려간 것만 다시 띄움
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %h/.local/bin/klaw-health --quiet
+MemoryMax=128M

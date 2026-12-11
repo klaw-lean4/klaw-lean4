@@ -1,0 +1,31 @@
+# 변경 기록
+
+이 파일은 [Keep a Changelog](https://keepachangelog.com/ko/1.1.0/) 형식을 따르고, 버전은 [`docs/RELEASING.md`](docs/RELEASING.md)의 규칙(SemVer, `1.0.0` 전까지 0.x)을 따릅니다.
+
+- 판정 결과에 닿는 변경(`ksem/`, `compiler/`, `lean/KLawC/`, `pilot/`)을 `develop`에 합치는 PR은 `[Unreleased]`에 한 줄을 남깁니다.
+- 릴리스 절 제목의 "데이터"는 그 릴리스 README 코퍼스 통계를 만든 법령 스냅샷 날짜, "빌드 커밋"은 그 통계를 만든 전체 코퍼스 빌드의 코드 커밋입니다. 결과는 코드 버전과 데이터 날짜 둘로 정해집니다.
+- 절은 `scripts/release_check.py --prepare`가 만듭니다. 손으로 고치는 것은 본문 줄뿐입니다.
+
+## [Unreleased]
+
+첫 릴리스(`0.1.0`)에 들어갈 내용입니다. `main`의 첫 커밋 뒤로 `develop`에 쌓인 작업 전체입니다.
+
+### 추가
+- 법령 XML 파싱, 인용 링커, 구조 검사, Lean 4 생성(`ksem/klawc.py`)과 문장 문법(렉서, 격자 태거, CFG + Earley, SPPF, 읽기 열거).
+- 규범 IR 검사: 양상 충돌, 수치 구간, 정의 불일치, 법률유보, 위임 미이행. 해소 규칙(상위법·특별법·단서·적합 조건·위임 범위)을 Lean 일반 정리로 증명하고 생성 코드는 적용만 함.
+- 세법 검사: 누진 구간표의 이어짐과 경계값, 위임 한도, 국세·지방세 위치 대응(`ktax`, `kmirror`).
+- 과태료 금액과 상한 추출(`kfine`, `kcap`), 개정문 병합 대조(`kamend`), 규범 레코드 충실도(`fidelity`), IR 왕복 검사.
+- 맥 판 앞단과 링커(`compiler/`)로 N-버전 교차검증.
+- 헌법·국회법 정족수 시범판(`pilot/`).
+- 스냅샷 전체 빌드(`kbuild full`)와 위로 닫힌 부분 빌드(`slice`), 자동 빌드 감시와 README 코퍼스 보고, 원문 XML 감사.
+- 실제 법령 변이 시험(`mutation_survey`), 합성 견본 벤치마크, Lean 게이트 변이 시험.
+- 해설서(`docs/guide/`, 한국어·영어, PDF는 CI 산출물).
+- CI: `check.sh`, `leanchecker` 재검사, CodeQL, 해설서 PDF, develop 머지 시 이슈 닫기, Discussions 다리.
+- 릴리스 절차: `VERSION`, 이 변경 기록, `scripts/release_check.py`, `Dockerfile`, `scripts/install.sh`, 릴리스 워크플로(#155).
+
+### 바뀜
+- 규범 충돌 후보를 조문 쌍 단위로 묶어 보고(`conflict_groups.jsonl`).
+- 기여 규칙: 이슈 먼저, `dev/<카테고리>-<작업명>` 브랜치, 리뷰를 끝내는 조건, develop 자동 머지.
+
+### 고침
+- 인용 링커, 별표 과태료, 정규화(HTML·Office 태그), 준용 순환, 헌재결정 대조의 오탐 다수(이슈 #3–#8, #28, #39, #53–#74 등).

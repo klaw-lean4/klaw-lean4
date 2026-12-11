@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+# psi_guard 상태판: Discord 채널에 메시지 하나를 고정해 두고 그 메시지만 고친다 (#150).
+# 인자: psi_guard 가 넘기는 상태 JSON. 상태(메시지 id, 최근 변화)는 ~/.config/klaw/psi-guard-board.json.
+# 설정 ~/.config/klaw/psi-guard.env: DCARD_DIR(Discord 보고 모듈 폴더), CHANNEL, MENTION(crit 때 멘션할 GitHub 로그인, 쉼표)
+import datetime as dt, json, os, sys
+from pathlib import Path
+
+CFG = Path.home() / ".config/klaw"
+
+
+def env(path):
+    out = {}
+    try:
+        for line in path.read_text().splitlines():
+            k, sep, v = line.partition("=")
+            if sep and not k.lstrip().startswith("#"):
+                out[k.strip()] = v.strip().strip("'\"")
+    except OSError:
+        pass
+    return out
+
+
+CONF = {**env(CFG / "health.env"), **env(CFG / "psi-guard.env")}
+if not CONF.get("DCARD_DIR"):
+    sys.exit(0)  # Discord 보고가 꺼져 있음(로그만)
+sys.path.insert(0, CONF["DCARD_DIR"])
+import dcard
+
+STATE = CFG / "psi-guard-board.json"
+CHAN = CONF.get("CHANNEL", "builds")
+KST = dt.timezone(dt.timedelta(hours=9))
+LOOK = {"ok": ("🟢 메모리 정상", dcard.GREEN), "warn": ("🟡 메모리 압력: 경고", dcard.YELLOW),
+        "crit": ("🔴 메모리 압력: 위험", dcard.RED)}
+
+
+MENTION = tuple(x.strip().lower() for x in CONF.get("MENTION", "").split(",") if x.strip())  # ghfeed.env DISCORD_IDS 로 찾음
+
+
+def mention_ids():
+    out = []
+    try:
+        for line in (CFG / "ghfeed.env").read_text().splitlines():
+            if line.startswith("DISCORD_IDS="):
+                for pair in line.split("=", 1)[1].strip().strip("'\"").split(","):
+                    k, _, v = pair.partition(":")
+                    if k.strip().lower() in MENTION and v.strip():
+                        out.append(v.strip())
+    except OSError:
+        pass
+    return out
+
+
+def ping(st, p, cid):
+    """crit 에 들어갈 때만 새 메시지로 멘션한다(고친 메시지는 알림이 가지 않음). ok 로 돌아오면 지운다."""
+    if p.get("prev") and p["level"] == "crit" and not st.get("ping"):
+        ids = mention_ids()
+        if ids:
+            body = {"content": " ".join(f"<@{i}>" for i in ids) + " 서버 메모리 위험 (psi-guard). 고정 상태판 참고.",
+                    "allowed_mentions": {"users": ids}, "message_reference": {"message_id": st.get("mid")}}
+            try:
+                st["ping"] = dcard.call("POST", f"/channels/{cid}/messages", body)["id"]
+            except RuntimeError as e:
+                print(f"멘션 실패: {e}", file=sys.stderr)
+    elif p["level"] == "ok" and st.get("ping"):
+        try:
+            dcard.call("DELETE", f"/channels/{cid}/messages/{st['ping']}")
+        except RuntimeError as e:
+            print(f"멘션 지우기 실패: {e}", file=sys.stderr)
+        st.pop("ping", None)
+
+
+def load():
+    try:
+        return json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def main():
+    p = json.loads(sys.argv[-1])
+    st = load()
+    when = dt.datetime.fromtimestamp(p["time"], KST).strftime("%m-%d %H:%M:%S")
+    hist = st.get("history", [])
+    if p.get("prev"):
+        line = f"`{when}` {p['prev']} → {p['level']}"
+        if p.get("actions"):
+            line += " · " + ", ".join(p["actions"])
+        hist = (hist + [line])[-8:]
+    title, color = LOOK.get(p["level"], LOOK["ok"])
+    fields = [
+        ("PSI some avg10", f"{p['some_avg10']:.1f}%"),
+        ("PSI full avg10", f"{p['full_avg10']:.1f}%"),
+        ("가용 메모리", f"{p['available_mb'] / 1024:.1f} GB"),
+        ("멈춘 작업", ", ".join(x.rsplit('/', 1)[-1] for x in p.get("frozen", [])) or "없음"),
+        ("내린 서비스", ", ".join(p.get("stopped", [])) or "없음"),
+        ("최근 변화", "\n".join(reversed(hist)) or "아직 없음", False),
+    ]
+    emb = dcard.embed(title, color, fields, desc=f"마지막 갱신 {when} KST · 이 메시지가 계속 고쳐집니다",
+                      footer="psi-guard · #150")
+    body = {"embeds": [emb], "content": "", "allowed_mentions": {"parse": []}}
+    cid, mid = st.get("channel"), st.get("mid")
+    if cid and mid:
+        try:
+            dcard.call("PATCH", f"/channels/{cid}/messages/{mid}", body)
+        except RuntimeError as e:
+            if "HTTP 404" not in str(e):
+                print(e, file=sys.stderr)
+                STATE.write_text(json.dumps(dict(st, history=hist), ensure_ascii=False))
+                return
+            mid = None  # 메시지가 지워졌을 때만 새로 올린다
+    if not mid:
+        cid = dcard.channel(CHAN)
+        mid = dcard.call("POST", f"/channels/{cid}/messages", body)["id"]
+        try:
+            dcard.call("PUT", f"/channels/{cid}/pins/{mid}")
+        except RuntimeError as e:
+            print(f"고정 실패: {e}", file=sys.stderr)
+    st.update(channel=cid, mid=mid, history=hist)
+    ping(st, p, cid)
+    STATE.write_text(json.dumps(st, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

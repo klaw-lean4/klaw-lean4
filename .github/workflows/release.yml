@@ -1,0 +1,147 @@
+name: release
+# 릴리스 절차 (#155, docs/RELEASING.md)
+# - main 으로 가는 PR: 릴리스 기준 가운데 기계로 가를 수 있는 것(release_check.py, release-blocker 이슈,
+#   머리가 develop 인지)과 깨끗한 리눅스 설치 시험(컨테이너 이미지, 원본 묶음 + install.sh)을 돌린다.
+# - main 에 push: VERSION 의 태그가 없으면 태그, GitHub Release(원본 묶음 + SHA256SUMS), 컨테이너 이미지를 올린다.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  gate:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 머리 브랜치는 develop
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          if [ "$HEAD_REF" != develop ]; then
+            echo "main 에는 develop 에서만 PR 로 반영합니다 (지금: $HEAD_REF)"; exit 1
+          fi
+      - name: release_check.py 시험
+        run: python3 -I tests/test_release_check.py
+      - name: release_check.py check
+        run: |
+          git fetch --tags --force origin
+          python3 scripts/release_check.py check --head HEAD
+      - name: 열린 release-blocker 이슈 없음
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          n=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --label release-blocker --json number --jq length)
+          if [ "$n" != 0 ]; then
+            gh issue list -R "$GITHUB_REPOSITORY" --state open --label release-blocker
+            exit 1
+          fi
+  install-image:
+    # 빈 러너에서 이미지를 만들고 그 안에서 check.sh
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: docker build
+        run: docker build -t klaw-lean4:test .
+      - name: 서버 전용 코드(ops/)가 이미지에 없음
+        run: docker run --rm klaw-lean4:test bash -c 'test ! -e ops'
+      - name: check.sh (컨테이너 안)
+        run: docker run --rm klaw-lean4:test bash scripts/check.sh 2>&1 | tee check.log; tail -1 check.log | grep -qx 'CHECK OK'
+  install-tarball:
+    # 원본 묶음을 아무것도 없는 Ubuntu 컨테이너에 풀고 install.sh --check
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: 원본 묶음
+        run: |
+          git archive --format=tar.gz --prefix=klaw-lean4/ -o /tmp/src.tar.gz HEAD
+          if tar tzf /tmp/src.tar.gz | grep -q '^klaw-lean4/ops/'; then echo "서버 전용 코드(ops/)가 묶음에 들어감"; exit 1; fi
+      - name: 빈 ubuntu:24.04 에서 설치와 검사
+        run: |
+          docker run --rm -v /tmp/src.tar.gz:/src.tar.gz:ro ubuntu:24.04 bash -euo pipefail -c '
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+              ca-certificates curl gcc libc6-dev python3 python3-dev python3-venv >/dev/null
+            useradd -m klaw
+            su klaw -c "cd ~ && tar xzf /src.tar.gz && cd klaw-lean4 && bash scripts/install.sh --check" 2>&1 | tee /tmp/install.log
+            tail -2 /tmp/install.log | grep -q "CHECK OK"
+          '
+  publish:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 버전과 태그
+        id: v
+        run: |
+          git fetch --tags --force origin
+          ver=$(tr -d '[:space:]' < VERSION)
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          if [ "$ver" = 0.0.0 ] || git rev-parse -q --verify "refs/tags/v$ver" >/dev/null; then
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: 릴리스 기준 다시 확인
+        if: steps.v.outputs.new == 'true'
+        run: python3 scripts/release_check.py check --head HEAD
+      - name: 태그와 GitHub Release
+        if: steps.v.outputs.new == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ steps.v.outputs.version }}
+        run: |
+          python3 scripts/release_check.py notes "$VER" > notes.md
+          data=$(sed -n "s/^## \[$VER\] - .* · 데이터 \([0-9-]*\)$/\1/p" CHANGELOG.md)
+          mkdir dist
+          git archive --format=tar.gz --prefix="klaw-lean4-$VER/" -o "dist/klaw-lean4-$VER.tar.gz" HEAD
+          (cd dist && sha256sum ./*.tar.gz > SHA256SUMS)
+          {
+            echo
+            echo "### 설치 (리눅스)"
+            echo
+            echo '```bash'
+            echo "docker pull ghcr.io/${GITHUB_REPOSITORY,,}:$VER"
+            echo "# 또는 원본 묶음"
+            echo "tar xzf klaw-lean4-$VER.tar.gz && cd klaw-lean4-$VER && bash scripts/install.sh --check"
+            echo '```'
+          } >> notes.md
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "v$VER" -m "v$VER · 데이터 $data"
+          git push origin "v$VER"
+          gh release create "v$VER" dist/* --title "v$VER · 데이터 $data" --notes-file notes.md --verify-tag
+      - name: 컨테이너 이미지
+        if: steps.v.outputs.new == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ steps.v.outputs.version }}
+        run: |
+          img="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker build -t "$img:$VER" -t "$img:latest" \
+            --label org.opencontainers.image.source="https://github.com/$GITHUB_REPOSITORY" \
+            --label org.opencontainers.image.version="$VER" .
+          docker push "$img:$VER"
+          docker push "$img:latest"

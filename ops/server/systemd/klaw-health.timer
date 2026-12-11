@@ -1,0 +1,10 @@
+[Unit]
+Description=klaw: 부팅 2분 뒤와 5분마다 자동 복구 점검
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Persistent=false
+
+[Install]
+WantedBy=timers.target
