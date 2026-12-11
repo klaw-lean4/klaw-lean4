@@ -5,7 +5,7 @@ lang: en
 title: Grades and Output Files
 summary: Exact definitions of Grades A, B, C, and M, pipeline/build and per-source XML audit outputs, annex fine-row provenance, review cards, and source-text review.
 updated: 2026-12-11
-basis_commit: 08aab403ff3c
+basis_commit: 7aac3d8c4378
 sources:
   - docs/REVIEW.md
   - ksem/klawc.py
@@ -28,7 +28,7 @@ keywords:
 
 | Grade | Meaning | Basis |
 |---|---|---|
-| **A** | Structural defect | Verified by Lean kernel over the parsed article table (missing/deleted citations, duplicate articles, `bracketGap`) |
+| **A** | Structural defect | Verified by Lean kernel over the parsed article table; whether the table was parsed correctly is outside the kernel (`docs/RIGOR.md` §9) (missing/deleted citations, duplicate articles, `bracketGap`) |
 | **B** | Unconditional clash / contradiction | Verified by kernel for all situations (`clash_all`, unambiguous identical-target `disjointQ_sound`) |
 | **C** | Witness / reading-dependent clash | Kernel witness assuming independent atoms, or heuristic stem-matched quantity/fine/deadline candidates |
 | **M** | Mechanical signal | No kernel proof; never asserted as a defect (*junyong* cycles, unreceived delegations, statutory reservation, definition differences, `bracketJump`) |

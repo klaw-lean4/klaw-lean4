@@ -127,7 +127,7 @@ theorem no_conflict_all_readings :
 
 - **Legal hierarchy**: `Constitution → Act → Presidential Decree → Ministerial Order → Administrative Rule → Ordinance/Regulation`
 - **Finding grades**:
-  - **A**: Structural defect (citation to a non-existent article, paragraph, sub-paragraph, item, or schedule). Confirmed by the Lean kernel via lookup-table computation.
+  - **A**: Structural defect (citation to a non-existent article, paragraph, sub-paragraph, item, or schedule). The Lean kernel confirms, by computation, that the target is absent or marked deleted **in the article table the generator extracted from the source**. Whether that table and the citation links were extracted correctly is outside the kernel (the Python front end) and is measured by regression tests and N-version cross-checking ([trusted base](docs/RIGOR.md#9-신뢰-기반-tcb-정리)).
   - **B**: Conflict in all situations (`clash_all`).
   - **C**: Conflict in a witness situation, or conflict depending on the reading.
   - **M**: Mechanical signal only. Not asserted to be a defect.
