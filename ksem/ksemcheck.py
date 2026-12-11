@@ -1695,23 +1695,34 @@ def emit_checks(conflicts, certs, qconf, typing, out, write, res_pairs=(), fines
                 f"  KLawC.Restrict.coexist _ _ (by decide)\n"]
     restricts = [r for r in res_pairs if r.get("why") == RESTRICT_WHY]
 
+    def fine_auths(f):
+        """금액 한 건의 근거 상한 Lean 목록. 조례 기록은 auths(근거 상한들), 그 밖은 cap 하나 (#170).
+        지방자치법이 정한 상한은 숫자 대신 Core/Fine.lean 의 KLawC.Local 상수로 적는다."""
+        import kfine
+        srcs = set(f.get("auth_srcs", ()))
+        consts = {getattr(kfine, n): kfine.LEAN_CONST[s] for s, n in
+                  (("local-ordinance", "LOCAL_ORDINANCE"), ("local-facility", "LOCAL_FACILITY"), ("local-evasion", "EVASION_TIMES")) if s in srcs}
+        return "[" + ", ".join(consts.get(c, str(c)) for c in (f.get("auths") or [f["cap"]])) + "]"
     def r_over(k, f, mod):
         f["lean"] = f"KLawC.Checks.{mod}.p{k}_over"
-        return [f"/-- [C·과태료 상한 초과] 「{lean_doc(f['law_name'])}」 {ksem_label(f)}: {f['amount']}원, 상한 {f['cap']}원 ({f['src']})\n"
+        unit = f.get("unit", "원")
+        return [f"/-- [C·과태료 상한 초과] 「{lean_doc(f['law_name'])}」 {ksem_label(f)}: {f['amount']}{unit}, "
+                f"근거 상한 {f.get('auths') or [f['cap']]}{unit} ({f['src']})\n"
                 f"  {lean_doc(f['text'][:200])} -/",
-                f"def p{k} : Fine := ⟨{f['amount']}, {f['cap']}, {k}⟩",
-                f"theorem p{k}_over : p{k}.cap < p{k}.amount := Fine.over _ (by decide)\n"]
+                f"def p{k} : FineA := ⟨{f['amount']}, {fine_auths(f)}, {k}⟩",
+                f"theorem p{k}_over : p{k}.auths ≠ [] ∧ ∀ c ∈ p{k}.auths, c < p{k}.amount :=\n"
+                f"  ⟨by decide +kernel, FineA.over _ (by decide +kernel)⟩\n"]
     over = [f for f in fines if f["amount"] > f["cap"]]
     within = [f for f in fines if f["amount"] <= f["cap"]]
-    for start in range(0, len(within), chunk):  # 상한 이내인 금액: 모두 상한 이내라는 한 진술
+    for start in range(0, len(within), chunk):  # 상한 이내인 금액: 모두 어떤 근거 상한 이내라는 한 진술
         part = within[start: start + chunk]
         name = f"W{start // chunk:04d}"
         keep_checks.add(f"{name}.lean")
-        items = ",\n  ".join(f"⟨{f['amount']}, {f['cap']}, {start + i}⟩" for i, f in enumerate(part))
+        items = ",\n  ".join(f"⟨{f['amount']}, {fine_auths(f)}, {start + i}⟩" for i, f in enumerate(part))
         write(os.path.join(checks_dir, f"{name}.lean"), "\n".join([
             "import KLawC.Core\nimport KLawC.Theories\nset_option linter.all false", "\n/-! 생성됨: 손으로 고치지 말 것. -/", f"namespace KLawC.Checks.{name}\n",
-            f"def fs : List Fine := [{items}]", "theorem all_ok : fs.all Fine.ok = true := by decide +kernel",
-            "theorem within : ∀ f ∈ fs, f.amount ≤ f.cap := Fine.all_within fs all_ok\n", f"end KLawC.Checks.{name}\n"]))
+            f"def fs : List FineA := [{items}]", "theorem all_ok : fs.all FineA.ok = true := by decide +kernel",
+            "theorem within : ∀ f ∈ fs, ∃ c ∈ f.auths, f.amount ≤ c := FineA.all_within fs all_ok\n", f"end KLawC.Checks.{name}\n"]))
         mods.append(f"KLawC.Checks.{name}")
     def r_farkas(k, f, mod):
         f["lean"] = f"KLawC.Checks.{mod}.z{k}"

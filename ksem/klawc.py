@@ -138,6 +138,13 @@ def skeleton(law):
     law["addendum"] = ""
     law["annexes"] = [{**x, "text": ""} for x in law.get("annexes", [])]
     for a in law["articles"]:
+        # 과태료 조는 본문을 fine_text 에 따로 남긴다: 조례가 근거로 든 법률의 과태료 상한을 kfine 이 읽는다 (#170).
+        # text 는 비우므로 다른 단계는 예전처럼 번호 구조만 본다
+        paras = [(p["no"], " ".join([p["text"]] + [it["text"] for it in p["items"]]
+                                    + [sb.get("text", "") for it in p["items"] for sb in it.get("subs", [])])) for p in a["paras"]]
+        whole = " ".join([a["text"]] + [t for _, t in paras])
+        if "과태료" in whole:
+            a["fine_text"] = {"all": whole, "paras": paras}
         a["text"] = ""
         for p in a["paras"]:
             p["text"] = ""
