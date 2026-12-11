@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+# 서버 자동 복구 점검: 우리 계정의 상주 사용자 서비스(klaw-*)와 Remote Control 호스트가 떠 있는지 보고,
+# 내려가 있으면 다시 띄운다. 부팅 뒤 첫 점검은 결과를 Discord 에 한 번 알리고, 그 뒤에는 고친 것이 있을 때만 알린다.
+#
+# 건드리는 것은 이 계정의 사용자 유닛과 tmux 세션뿐이다. 다른 사람의 프로세스, 빌드, 떠 있는 서비스는 건드리지 않는다.
+# 빌드 유닛(한 번 도는 일)은 대상이 아니다: Type=simple 이고 enable 된 상주 서비스만 본다.
+#
+# 설정(없어도 됨): ~/.config/klaw/health.env
+#   SKIP=klaw-foo.service,klaw-bar.service   점검에서 뺄 유닛
+#   DCARD_DIR=<dcard.py 가 있는 폴더>          Discord 보고용. 없으면 로그만 남긴다
+#   CHANNEL=builds                            보고할 채널 이름
+# 상태: ~/.local/state/klaw/health.json (마지막으로 보고한 부팅 id)
+# 쓰기: klaw-health [--dry-run] [--quiet]
+import json, os, subprocess, sys, time
+from pathlib import Path
+
+HOME = Path.home()
+UNIT_DIR = HOME / ".config/systemd/user"
+CONF = HOME / ".config/klaw/health.env"
+STATE = HOME / ".local/state/klaw/health.json"
+RC_START = HOME / ".local/bin/klaw-rc-start"
+SELF_UNITS = {"klaw-health.service", "klaw-rc.service"}
+
+
+def sh(*args, check=False):
+    return subprocess.run(list(args), capture_output=True, text=True, check=check)
+
+
+def conf():
+    out = {}
+    try:
+        for line in CONF.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                out[k.strip()] = v.strip().strip("'\"")
+    except OSError:
+        pass
+    return out
+
+
+def resident_units(skip):
+    """enable 된 klaw-*.service 가운데 상주형(oneshot 이 아님)만."""
+    wants = UNIT_DIR / "default.target.wants"
+    names = sorted(p.name for p in wants.glob("klaw-*.service")) if wants.is_dir() else []
+    out = []
+    for n in names:
+        if n in skip or n in SELF_UNITS:
+            continue
+        typ = sh("systemctl", "--user", "show", n, "-p", "Type", "--value").stdout.strip()
+        if typ == "oneshot":
+            continue
+        out.append(n)
+    return out
+
+
+def state_of(unit):
+    return sh("systemctl", "--user", "is-active", unit).stdout.strip()
+
+
+def boot_id():
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def load_state():
+    try:
+        return json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(st):
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(st, ensure_ascii=False))
+    tmp.replace(STATE)
+
+
+def notify(cfg, title, ok, lines):
+    d = cfg.get("DCARD_DIR")
+    if not d:
+        return False
+    sys.path.insert(0, d)
+    try:
+        import dcard
+        color = dcard.GREEN if ok else dcard.YELLOW
+        emb = dcard.embed(title, color, desc="\n".join(lines)[:3500])
+        dcard.send(cfg.get("CHANNEL", "builds"), [emb])
+        return True
+    except Exception as e:  # 알림 실패는 점검 실패가 아니다
+        print(f"klaw-health: Discord 보고 실패: {e}", file=sys.stderr)
+        return False
+
+
+def main():
+    dry = "--dry-run" in sys.argv
+    quiet = "--quiet" in sys.argv
+    cfg = conf()
+    skip = {s.strip() for s in cfg.get("SKIP", "").split(",") if s.strip()}
+    fixed, broken, fine = [], [], []
+
+    for u in resident_units(skip):
+        s = state_of(u)
+        if s in ("active", "activating", "reloading"):
+            fine.append(u)
+            continue
+        if dry:
+            fixed.append(f"{u}: {s} → (dry-run) 다시 시작")
+            continue
+        sh("systemctl", "--user", "reset-failed", u)
+        sh("systemctl", "--user", "start", u)
+        s2 = state_of(u)
+        (fixed if s2 in ("active", "activating") else broken).append(f"{u}: {s} → {s2}")
+
+    if RC_START.exists():
+        # 확인만 직접 하고, 띄우기는 klaw-rc.service 에 맡긴다. 이 점검 유닛 안에서 tmux 를 띄우면
+        # 점검이 끝날 때 systemd 가 같은 cgroup 의 tmux 까지 거둬 간다.
+        r = sh(str(RC_START), "--dry-run")
+        msg = (r.stdout + r.stderr).strip().splitlines()
+        if r.returncode == 0:
+            fine.append("Remote Control")
+        elif r.returncode == 10 and dry:
+            fixed.append("Remote Control: 내려가 있음 → (dry-run) klaw-rc.service 다시 시작")
+        elif r.returncode == 10:
+            sh("systemctl", "--user", "reset-failed", "klaw-rc.service")
+            sh("systemctl", "--user", "restart", "klaw-rc.service")
+            time.sleep(5)
+            r2 = sh(str(RC_START), "--dry-run")
+            if r2.returncode == 0:
+                fixed.append("Remote Control: 내려가 있어 tmux 에 다시 띄움")
+            else:
+                broken.append("Remote Control: klaw-rc.service 를 다시 시작했지만 아직 안 보임")
+        else:
+            broken.append("Remote Control: " + (msg[-1] if msg else f"종료 코드 {r.returncode}"))
+
+    st = load_state()
+    bid = boot_id()
+    first = st.get("boot") != bid
+    for l in fixed + broken:
+        print("klaw-health:", l)
+    if not quiet:
+        print(f"klaw-health: 정상 {len(fine)}, 고침 {len(fixed)}, 실패 {len(broken)}")
+    if dry:
+        return 0
+    if first or fixed or broken:
+        ok = not broken
+        if first:
+            title = "🩺 부팅 뒤 점검: " + ("모두 떠 있음" if ok and not fixed else "고친 것 있음" if ok else "다시 못 띄운 것 있음")
+        else:
+            title = "🩺 자동 복구: " + ("다시 띄움" if ok else "다시 못 띄운 것 있음")
+        lines = [f"정상: {', '.join(fine) or '없음'}"]
+        lines += [f"고침: {l}" for l in fixed] + [f"실패: {l}" for l in broken]
+        if notify(cfg, title, ok, lines) or not cfg.get("DCARD_DIR"):
+            st["boot"] = bid
+            save_state(st)
+    return 1 if broken else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

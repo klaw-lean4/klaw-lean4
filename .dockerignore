@@ -1,0 +1,10 @@
+.git
+**/.lake
+**/__pycache__
+**/*.so
+.venv
+build*
+snap
+*.tgz
+.env
+docs/guide/pdf

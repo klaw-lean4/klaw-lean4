@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# 무거운 일(코퍼스 빌드, check.sh, lake build)을 서버에서 한 번에 하나만 돌리는 줄.
+# 모든 계정이 같은 잠금 파일을 쓴다. scripts/auto_build.py 의 코퍼스 잠금(KLAW_BUILD_LOCK)과 같은 파일이라
+# 자동 빌드와 손으로 돌리는 빌드가 서로를 기다린다. 앞의 일이 끝날 때까지 기다렸다가 메모리 상한을 걸고 돌린다.
+#
+#   klaw-queue [--mem 36G] [--name 설명] [--no-wait] -- 명령 [인자...]
+#   klaw-queue --status      지금 누가 잡고 있는지
+#
+# 설정(없어도 됨): 이 스크립트 옆의 queue.env(팀 공용 기본값), 그다음 ~/.config/klaw/queue.env(개인)
+#   QUEUE_LOCK=<잠금 파일 경로>   (기본: $KLAW_BUILD_LOCK)
+#   QUEUE_MEM=36G                 (기본 메모리 상한)
+# 상한은 systemd-run --user --scope 로 건다(MemoryMax, MemorySwapMax=0). 넘으면 이 일만 커널이 거둔다.
+set -u
+SHARED_CONF="$(dirname "$(readlink -f "$0")")/queue.env"
+CONF="${KLAW_QUEUE_ENV:-$HOME/.config/klaw/queue.env}"
+# shellcheck disable=SC1090
+[ -r "$SHARED_CONF" ] && . "$SHARED_CONF"
+# shellcheck disable=SC1090
+[ -r "$CONF" ] && . "$CONF"
+LOCK="${QUEUE_LOCK:-${KLAW_BUILD_LOCK:-}}"
+MEM="${QUEUE_MEM:-36G}"
+NAME=""
+WAIT=1
+
+if [ -z "$LOCK" ]; then
+  echo "klaw-queue: 잠금 파일이 정해지지 않음 (QUEUE_LOCK 또는 KLAW_BUILD_LOCK)" >&2
+  exit 2
+fi
+INFO="$LOCK.holder"
+
+if [ "${1:-}" = "--status" ]; then
+  if flock -n "$LOCK" true 2>/dev/null; then
+    echo "비어 있음"
+  else
+    echo "사용 중: $(cat "$INFO" 2>/dev/null || echo '(정보 없음: 이 도구 밖에서 잡음)')"
+  fi
+  exit 0
+fi
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --mem) MEM="$2"; shift 2 ;;
+    --name) NAME="$2"; shift 2 ;;
+    --no-wait) WAIT=0; shift ;;
+    --) shift; break ;;
+    *) break ;;
+  esac
+done
+if [ $# -eq 0 ]; then
+  echo "쓰기: klaw-queue [--mem 36G] [--name 설명] [--no-wait] -- 명령 [인자...]" >&2
+  exit 2
+fi
+[ -z "$NAME" ] && NAME="$(basename "$1")"
+
+# 잠금 파일은 팀 공용 폴더(setgid)에 두고 그룹이 쓸 수 있게 한다.
+( umask 002; : >> "$LOCK" ) 2>/dev/null
+exec 9<>"$LOCK" || { echo "klaw-queue: 잠금 파일을 열 수 없음: $LOCK" >&2; exit 2; }
+if ! flock -n 9; then
+  if [ "$WAIT" = 0 ]; then
+    echo "klaw-queue: 다른 일이 돌고 있어 그만둠: $(cat "$INFO" 2>/dev/null)" >&2
+    exit 75
+  fi
+  echo "klaw-queue: 앞의 일이 끝나길 기다림: $(cat "$INFO" 2>/dev/null)" >&2
+  flock 9
+fi
+( umask 002; printf '%s %s (%s, 시작 %s)\n' "$(id -un)" "$NAME" "pid $$" "$(date '+%F %T')" > "$INFO" ) 2>/dev/null
+trap ': > "$INFO" 2>/dev/null' EXIT
+
+systemd-run --user --scope --quiet --collect \
+  -p MemoryMax="$MEM" -p MemorySwapMax=0 \
+  --description="klaw-queue: $NAME" -- "$@"
