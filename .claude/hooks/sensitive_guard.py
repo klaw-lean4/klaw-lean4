@@ -99,15 +99,16 @@ def bash_texts(cmd):
             continue
         if t in FILE_FLAGS:
             # gh api -F key=@file / -F key=value, git commit -F file, gh --body-file file
-            if "=" in nxt:
-                k, v = nxt.split("=", 1)
-                if v.startswith("@"):
-                    files.append(v[1:])
-                    kept.append(k)
+            if nxt:
+                if "=" in nxt:
+                    k, v = nxt.split("=", 1)
+                    if v.startswith("@"):
+                        files.append(v[1:])
+                        kept.append(k)
+                    else:
+                        kept.append(nxt)
                 else:
-                    kept.append(nxt)
-            else:
-                files.append(nxt)
+                    files.append(nxt)
             i += 2
             continue
         m = re.match(r"^(--body-file|--file|--input|--notes-file)=(.*)$", t)
