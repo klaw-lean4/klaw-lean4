@@ -26,13 +26,16 @@ if [ "${1:-}" = "--uninstall" ]; then
 fi
 
 mkdir -p "$BIN" "$UNITS" "$CFG"
-install -m 755 "$HERE/bin/klaw-rc-start" "$HERE/bin/klaw-health" "$HERE/bin/klaw-queue" \
+install -m 755 "$HERE/bin/klaw-rc-start" "$HERE/bin/klaw-health" \
                "$HERE/bin/psi_guard.py" "$HERE/bin/klaw-psi-notify" "$HERE/bin/klaw-boot-report" \
                "$HERE/bin/klaw-janitor" "$HERE/bin/klaw-status" "$BIN/"
 install -m 644 "$HERE/systemd/klaw-rc.service" "$HERE/systemd/klaw-health.service" \
                "$HERE/systemd/klaw-health.timer" "$HERE/systemd/klaw-psi-guard.service" \
                "$HERE/systemd/klaw-boot-report.service" "$HERE"/systemd/klaw-janitor.{service,timer} \
                "$HERE"/systemd/klaw-status-check.{service,timer} "$HERE"/systemd/klaw-status-daily.{service,timer} "$UNITS/"
+# klaw-queue 는 모든 계정이 같은 잠금을 쓰도록 팀 공용 폴더의 사본(옆에 queue.env)을 가리키는 링크일 수 있다.
+# 링크면 덮어쓰지 않는다(덮어쓰면 queue.env 를 못 찾아 잠금 없이 끝난다).
+[ -L "$BIN/klaw-queue" ] || install -m 755 "$HERE/bin/klaw-queue" "$BIN/"
 if [ ! -e "$CFG/rc.env" ]; then
   printf 'RC_DIR=%s\nRC_TMUX=klaw-rc\nRC_ARGS=\n' "${RC_DIR:-$PWD}" > "$CFG/rc.env"
   echo "만듦: $CFG/rc.env (RC_DIR 을 확인하세요)"
