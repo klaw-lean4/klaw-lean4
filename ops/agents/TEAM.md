@@ -50,6 +50,7 @@
 - 이름: `KLAW_AGENT`를 정합니다. 형식은 `claude:<작업>`, `klaw-bot:<스레드>`, `hecate`입니다.
 - 시작할 때: `klaw-todo claim <id>`로 맡거나, 목록에 없으면 `klaw-todo add "<이름>" --prio P1 --area ops --claim`으로 만들면서 맡습니다.
 - 하는 동안: `klaw-todo focus "<지금 하는 일>"`로 지금 신경 쓰는 일을 한 줄로 적습니다.
+- 30분마다: 작업 중인 에이전트는 30분마다 `klaw-todo focus "<짧은 한 줄>"`로 하고 있는 일을 알린다. 초점이 바뀌었을 때만 호출하고, 설명이나 추가 출력은 붙이지 않는다. 일이 끝나면 `klaw-todo idle`.
 - 끝낼 때: `klaw-todo done <id>`, 그리고 `klaw-todo idle`. 손을 뗄 때는 `klaw-todo release <id>`.
 - 할 일과 focus에는 민감 정보(서버 주소, 포트, 경로, 계정, 토큰, 이메일)를 넣지 않습니다. 넣으면 거부됩니다.
 
