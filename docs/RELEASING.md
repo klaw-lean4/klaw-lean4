@@ -28,6 +28,7 @@
    - CHANGELOG에 그 버전 절이 있고 제목에 릴리스 날짜와 데이터 날짜가 있음
    - README 코퍼스 보고의 입력 스냅샷 날짜 = CHANGELOG 데이터 날짜
    - 절의 빌드 커밋이 릴리스 머리의 조상이고, 둘 사이에 결과 경로 변경이 없음
+   - 데이터 날짜의 스냅샷 목록 `data/snapshots/<날짜>.json`이 있음
    - 머리 브랜치가 `develop`이고, `release-blocker` 라벨이 붙은 열린 이슈가 없음
 2. **서버 `scripts/check.sh`가 `CHECK OK`**: 릴리스 머리에서. 명령, 마지막 줄, 공리 감사 수를 릴리스 PR에 붙입니다.
 3. **CI 통과**: `check`, `kernel-replay`(`leanchecker --fresh`), CodeQL.
@@ -49,15 +50,32 @@
 3. **준비 PR**: `develop`에서 `dev/chore-release-X.Y.Z` 브랜치를 만들고
    ```bash
    python3 scripts/release_check.py bump      # 필요한 올림 폭과 다음 버전
+   python3 scripts/snapshot_manifest.py build <스냅샷> --date <스냅샷 날짜> \
+     --out data/snapshots/<스냅샷 날짜>.json --files snapshot-files-<스냅샷 날짜>.jsonl.gz
    python3 scripts/release_check.py prepare X.Y.Z --data <스냅샷 날짜> --build-commit <빌드 커밋>
    python3 scripts/release_check.py check --worktree
    ```
-   `VERSION`과 `CHANGELOG.md`만 바뀝니다. 이 PR을 `develop`에 합칩니다.
+   `VERSION`, `CHANGELOG.md`, `data/snapshots/<날짜>.json`이 바뀝니다. 파일별 목록(`snapshot-files-…jsonl.gz`)은 커밋하지 않고 게시 뒤 릴리스 자산으로 올립니다. 이 PR을 `develop`에 합칩니다.
 4. **릴리스 PR**: `develop → main` PR을 엽니다. 제목 `릴리스 vX.Y.Z · 데이터 YYYY-MM-DD`, 본문에 기준 2·5 결과와 CHANGELOG 절을 붙입니다. 사람을 리뷰어로 지정합니다.
 5. **게시(자동)**: 사람이 merge commit으로 합치면 `release / publish`가
    - 태그 `vX.Y.Z`를 달고,
-   - GitHub Release를 엽니다(본문은 CHANGELOG 절, 자산은 `klaw-lean4-X.Y.Z.tar.gz`와 `SHA256SUMS`),
+   - GitHub Release를 엽니다(본문은 CHANGELOG 절, 자산은 `klaw-lean4-X.Y.Z.tar.gz`, `snapshot-<날짜>.json`, `SHA256SUMS`),
    - 컨테이너 이미지 `ghcr.io/klaw-lean4/klaw-lean4:X.Y.Z`(와 `latest`)를 올립니다.
+6. **파일별 목록 올리기**: 준비 PR에서 만든 목록을 올립니다.
+   ```bash
+   gh release upload vX.Y.Z snapshot-files-<날짜>.jsonl.gz
+   ```
+
+## 릴리스에 들어가는 것
+
+| 들어감 | 들어가지 않음 |
+|---|---|
+| 코드(원본 묶음, 컨테이너 이미지) | 법령 원문 XML(스냅샷 전체 약 26GB, 계속 바뀜) |
+| 수집기 `scripts/fetch/`와 사용법 | law.go.kr Open API 인증키(OC). 쓰는 사람이 직접 받습니다 |
+| 스냅샷 목록: 요약 `snapshot-<날짜>.json`(유형별 건수·바이트·합산 해시), 파일별 `snapshot-files-<날짜>.jsonl.gz`(일련번호·바이트·sha256) | 서버 전용 코드 `ops/`, 서버 경로·계정 |
+| 결과: README 코퍼스 통계, CHANGELOG | 빌드 산출물 전체 |
+
+같은 결과를 다시 내려면: 수집기로 같은 날짜의 스냅샷을 받고 `snapshot_manifest.py verify`로 입력이 같은지 확인한 뒤, 같은 버전의 코드로 `kbuild.py full`을 돌립니다. law.go.kr는 지난 시점의 목록을 그대로 다시 주지 않으므로, 나중에 받은 스냅샷은 보통 다릅니다. `verify`가 어느 유형·어느 파일이 다른지 알려 줍니다.
 
 ## 설치 (리눅스)
 
@@ -68,6 +86,7 @@
 ```bash
 docker pull ghcr.io/klaw-lean4/klaw-lean4:<버전>
 docker run --rm ghcr.io/klaw-lean4/klaw-lean4:<버전>                       # check.sh
+# 법령 원문은 따로 받습니다 (scripts/fetch/README.md)
 docker run --rm -v <스냅샷>:/snap:ro -v <출력>:/out ghcr.io/klaw-lean4/klaw-lean4:<버전> \
   python3 ksem/kbuild.py full --snap /snap --out /out --jobs 4 --lake --detc
 ```
