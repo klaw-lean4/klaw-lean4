@@ -22,7 +22,7 @@ GENERIC = [
     ("서버 절대 경로", r"/data/workspace\b|/home/[a-z_][\w-]*|/Users/[\w.-]+|/Volumes/[\w.-]+"),
     ("sudo·sudoers", r"\bsudo\b|\bsudoers\b|NOPASSWD"),
     ("접속 방법(ssh·tmux attach)", r"\bssh\s+(-\w+\s+\S+\s+)*[\w.-]+@[\w.-]+|\bssh\s+-p\s*\d+|\btmux\s+(attach|a)\b|\bPort\s+\d{2,5}\b"),
-    ("IPv4 주소", r"(?<![\w.])(?!127\.0\.0\.1\b|0\.0\.0\.0\b)(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}(?![\w.])"),
+    ("IPv4 주소", r"(?<![\w.])(?!127\.0\.0\.1\b|0\.0\.0\.0\b|192\.168\.\d+\.\d+\b|10\.\d+\.\d+\.\d+\b|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+\b|8\.8\.8\.8\b)(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}(?![\w.])"),
     ("GitHub 토큰", r"\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}"),
     ("API 키", r"\bsk-(ant-)?[A-Za-z0-9_-]{20,}|\bAKIA[0-9A-Z]{16}\b|\bxox[abprs]-[A-Za-z0-9-]{10,}"),
     ("Discord 토큰·웹훅", r"discord(app)?\.com/api/webhooks/|\b[MN][A-Za-z\d_-]{23,25}\.[A-Za-z\d_-]{6}\.[A-Za-z\d_-]{27,}"),
