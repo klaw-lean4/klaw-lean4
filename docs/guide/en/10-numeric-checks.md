@@ -3,13 +3,14 @@ id: numeric-checks
 order: 10
 lang: en
 title: Numeric Checks
-summary: How klaw verifies numeric intervals, fine ceilings, deadline contradictions, progressive brackets, delegation caps, and traces fine-table ceilings to individual rows.
-updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+summary: How klaw verifies numeric intervals, fine ceilings, deadline contradictions, progressive brackets, delegation caps, surcharge calculation chains, and traces fine-table ceilings to individual rows.
+updated: 2026-12-12
+basis_commit: 4ea343707b55
 sources:
   - ksem/ksemcheck.py
   - ksem/kfine.py
   - ksem/kcap.py
+  - ksem/ksurch.py
   - ksem/ktax.py
   - ksem/karith.py
   - ksem/analysis.py
@@ -18,6 +19,7 @@ sources:
   - lean/KLawC/Core/Farkas.lean
   - lean/KLawC/Core/Bracket.lean
   - lean/KLawC/Core/Cap.lean
+  - lean/KLawC/Core/Surcharge.lean
 keywords:
   - numeric mismatch
   - interval
@@ -26,11 +28,12 @@ keywords:
   - Farkas
   - progressive bracket
   - delegation cap
+  - surcharge
 ---
 
 # Numeric Checks
 
-klaw runs five deterministic numeric checks, each backed by Lean kernel verification:
+klaw runs six deterministic numeric checks, each backed by Lean kernel verification:
 
 | Check | Question | Module | Lean | Grade |
 |---|---|---|---|---|
@@ -39,6 +42,7 @@ klaw runs five deterministic numeric checks, each backed by Lean kernel verifica
 | Deadline clash | Are linear deadline constraints infeasible? | `ksemcheck.deadlines` | `Farkas.check_sound` (`Z*`) | C |
 | Progressive brackets | Are table intervals contiguous and continuous at joins? | `ksem/ktax.py` | `Bracket.Table.ok_sound`, `jump_sound`, `gap_sound` | A (gap) / M (jump) |
 | Delegation cap | Does Decree value lie within Act's delegated bound? | `ksem/kcap.py` | `Cap.all_ok`, `over_upper`, `under_lower` | counterexample |
+| Surcharge chain | Does the amount after the Decree annex's upward adjustments stay within the Act's ceiling? | `ksem/ksurch.py` | `Surcharge.stages_within`, `clamp_within`, `Wit.exceeds` | C for a reading-dependent witness |
 
 ## 1. Numeric Mismatches (`Checks/Q*.lean`)
 
@@ -63,3 +67,7 @@ For boxed tax/rate tables in article bodies, `ktax.py` checks: (1) `adjacent` (p
 ## 5. Delegation Caps (`kcap.py`, `Core/Cap.lean`)
 
 Pairs `"prescribed by Presidential Decree within cap W"` in an Act with `"prescribed by Presidential Decree means V"` in the Decree (same kind: ratio or KRW). Lean cross-multiplies `(vn/vd)` vs `(cn/cd)` via `Item.within`, proving `kept_ok` (`all_ok`) or `over_k` (`over_upper` / `under_lower`).
+
+## 6. Surcharge Calculation Chains (`ksurch.py`, `Core/Surcharge.lean`)
+
+Economic statutes put a surcharge (과징금) ceiling in the Act ("not exceeding the relevant turnover multiplied by 6/100") and let a Decree annex compute it in stages: a basic amount up to the ceiling, then upward adjustments ("within 100/100 of the basic amount", "within 50/100"), then reductions. Because the adjustments multiply, the final amount can exceed the ceiling unless a clamp sentence ("the total may not exceed …", "if it exceeds the statutory limit, the statutory limit is imposed") appears in the Decree or in the implementing notice (고시). `ksurch` reads the Act ceiling, the annex's basic bound (by the table's basis column or the violated provision), the list of upward-adjustment bounds, clamp sentences, and notices whose purpose clause cites the Act, its Decree and the annex. Two readings stay parameters: whether "adjust within …" includes increases (`adjUp`/`adjDown`), and whether the notice's summed-limit sentence for jointly decided violations also covers a single violation (`sumOne`/`sumMany`). Lean proves once, by induction on the stage list, that a path respecting every stage ends at most at v₀ × Π(1 + uᵢ) (`path_bound`), hence within the ceiling when the product is (`stages_within`) or when a clamp applies (`clamp_within`); open chains get a kernel-checked witness path (`Wit.breaks`, `Wit.exceeds`). Annexes that do not tie the basic stage to the Act's base are counted as `unbounded` with no witness.

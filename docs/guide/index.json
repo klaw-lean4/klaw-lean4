@@ -522,20 +522,20 @@
     "en": "Numeric Checks"
    },
    "summary": {
-    "ko": "수치 구간 불일치, 과태료 상한, 기한 모순(Farkas 인증서), 누진 구간표, 위임 한도 다섯 가지 수치 검사와 별표 과태료의 행별 근거 추적을 설명합니다.",
-    "en": "How klaw verifies numeric intervals, fine ceilings, deadline contradictions, progressive brackets, delegation caps, and traces fine-table ceilings to individual rows."
+    "ko": "수치 구간 불일치, 과태료 상한, 기한 모순(Farkas 인증서), 누진 구간표, 위임 한도, 과징금 산정 사슬 여섯 가지 수치 검사와 별표 과태료의 행별 근거 추적을 설명합니다.",
+    "en": "How klaw verifies numeric intervals, fine ceilings, deadline contradictions, progressive brackets, delegation caps, surcharge calculation chains, and traces fine-table ceilings to individual rows."
    },
    "files": {
     "ko": "docs/guide/ko/10-numeric-checks.md",
     "en": "docs/guide/en/10-numeric-checks.md"
    },
    "updated": {
-    "ko": "2026-12-10",
-    "en": "2026-12-10"
+    "ko": "2026-12-12",
+    "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "2d5c41d4b3e9",
-    "en": "2d5c41d4b3e9"
+    "ko": "4ea343707b55",
+    "en": "4ea343707b55"
    },
    "sources": [
     "ksem/analysis.py",
@@ -543,12 +543,14 @@
     "ksem/kcap.py",
     "ksem/kfine.py",
     "ksem/ksemcheck.py",
+    "ksem/ksurch.py",
     "ksem/ktax.py",
     "lean/KLawC/Core/Arith.lean",
     "lean/KLawC/Core/Bracket.lean",
     "lean/KLawC/Core/Cap.lean",
     "lean/KLawC/Core/Farkas.lean",
-    "lean/KLawC/Core/Fine.lean"
+    "lean/KLawC/Core/Fine.lean",
+    "lean/KLawC/Core/Surcharge.lean"
    ],
    "keywords": {
     "ko": [
@@ -558,7 +560,8 @@
      "기한 모순",
      "Farkas",
      "누진 구간표",
-     "위임 한도"
+     "위임 한도",
+     "과징금"
     ],
     "en": [
      "numeric mismatch",
@@ -567,7 +570,8 @@
      "deadline contradiction",
      "Farkas",
      "progressive bracket",
-     "delegation cap"
+     "delegation cap",
+     "surcharge"
     ]
    }
   },
@@ -591,8 +595,8 @@
     "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "7e654a0ae39f",
-    "en": "7e654a0ae39f"
+    "ko": "4ea343707b55",
+    "en": "4ea343707b55"
    },
    "sources": [
     "lean/KLawC.lean",
@@ -610,6 +614,7 @@
     "lean/KLawC/Core/OpenTexture.lean",
     "lean/KLawC/Core/Readings.lean",
     "lean/KLawC/Core/Refs.lean",
+    "lean/KLawC/Core/Surcharge.lean",
     "lean/KLawC/Examples/Yaksa.lean",
     "lean/KLawC/Theories.lean",
     "lean/KLawC/Theories/Consistency.lean",
@@ -1197,6 +1202,9 @@
    "pipeline",
    "sentence-layer"
   ],
+  "ksem/ksurch.py": [
+   "numeric-checks"
+  ],
   "ksem/ktax.py": [
    "generated-lean",
    "numeric-checks"
@@ -1283,6 +1291,10 @@
    "glossary",
    "lean-kernel",
    "structure-checks"
+  ],
+  "lean/KLawC/Core/Surcharge.lean": [
+   "lean-kernel",
+   "numeric-checks"
   ],
   "lean/KLawC/Examples/Yaksa.lean": [
    "lean-kernel",

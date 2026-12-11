@@ -5,7 +5,7 @@ lang: ko
 title: Lean 커널 정리 해설
 summary: lean/KLawC 아래 손으로 쓴 Lean 파일을 하나씩 열어, 각 정의와 일반 정리가 쉬운 말로 무엇을 말하는지, 생성 코드가 그것을 어떻게 쓰는지 설명합니다.
 updated: 2026-12-12
-basis_commit: 7e654a0ae39f
+basis_commit: 4ea343707b55
 sources:
   - lean/KLawC.lean
   - lean/KLawC/Core.lean
@@ -18,6 +18,7 @@ sources:
   - lean/KLawC/Core/Fine.lean
   - lean/KLawC/Core/Bracket.lean
   - lean/KLawC/Core/Cap.lean
+  - lean/KLawC/Core/Surcharge.lean
   - lean/KLawC/Core/Calendar.lean
   - lean/KLawC/Core/Readings.lean
   - lean/KLawC/Core/OpenTexture.lean
@@ -59,6 +60,7 @@ lean/KLawC/
 │   ├── Fine.lean          과태료 상한
 │   ├── Bracket.lean       누진 구간표
 │   ├── Cap.lean           위임 한도
+│   ├── Surcharge.lean     과징금 산정 사슬
 │   ├── Calendar.lean      그레고리력 날짜
 │   ├── Readings.lean      '모든 읽기', '어떤 읽기'
 │   └── OpenTexture.lean   열린 개념 (opaque 허용 유일한 파일)
@@ -196,6 +198,10 @@ klaw 의미 검사의 중심입니다(3장, 9장).
 ## Core/Cap.lean — 위임 한도
 
 10장 6절에서 설명했습니다. `Item`(시행령 값, 법률 한도, 상한/하한, 엄격 여부), `Item.wf`, `Item.within`, `Item.ok`, 정리 `all_ok`, `over_upper`, `under_lower`.
+
+## Core/Surcharge.lean — 과징금 산정 사슬
+
+10장 7절에서 설명했습니다. `Frac`, `step`, `grow`, `path`, `last`, `Item`(기본 단계 상한, 법률 상한, 가중 단계 목록, 자르는 문장), `basicOk`, `within`, `closedByStages`, `Item.ok`, `Wit`, 정리 `path_bound`(단계 목록 귀납), `grow_pos`, `stages_within`, `clamp_within`, `Wit.exceeds`, `Wit.not_closed`.
 
 ## Core/Calendar.lean — 그레고리력 날짜
 

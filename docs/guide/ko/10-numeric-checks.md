@@ -3,13 +3,14 @@ id: numeric-checks
 order: 10
 lang: ko
 title: 수치 검사
-summary: 수치 구간 불일치, 과태료 상한, 기한 모순(Farkas 인증서), 누진 구간표, 위임 한도 다섯 가지 수치 검사와 별표 과태료의 행별 근거 추적을 설명합니다.
-updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+summary: 수치 구간 불일치, 과태료 상한, 기한 모순(Farkas 인증서), 누진 구간표, 위임 한도, 과징금 산정 사슬 여섯 가지 수치 검사와 별표 과태료의 행별 근거 추적을 설명합니다.
+updated: 2026-12-12
+basis_commit: 4ea343707b55
 sources:
   - ksem/ksemcheck.py
   - ksem/kfine.py
   - ksem/kcap.py
+  - ksem/ksurch.py
   - ksem/ktax.py
   - ksem/karith.py
   - ksem/analysis.py
@@ -18,6 +19,7 @@ sources:
   - lean/KLawC/Core/Farkas.lean
   - lean/KLawC/Core/Bracket.lean
   - lean/KLawC/Core/Cap.lean
+  - lean/KLawC/Core/Surcharge.lean
 keywords:
   - 수치 불일치
   - 구간
@@ -26,11 +28,12 @@ keywords:
   - Farkas
   - 누진 구간표
   - 위임 한도
+  - 과징금
 ---
 
 # 수치 검사
 
-법령에는 숫자가 많습니다. 기간("30일 이내"), 임기("2년"), 인원("5명 이상"), 금액("100만원 이하"), 비율("100분의 30"), 세율표. 숫자는 문장의 다른 부분보다 정확히 비교할 수 있어서, klaw는 숫자에 대해 다섯 가지 검사를 합니다.
+법령에는 숫자가 많습니다. 기간("30일 이내"), 임기("2년"), 인원("5명 이상"), 금액("100만원 이하"), 비율("100분의 30"), 세율표. 숫자는 문장의 다른 부분보다 정확히 비교할 수 있어서, klaw는 숫자에 대해 여섯 가지 검사를 합니다.
 
 | 검사 | 묻는 것 | 코드 | Lean | 등급 |
 |---|---|---|---|---|
@@ -39,6 +42,7 @@ keywords:
 | 기한 모순 | 여러 기한 제약이 함께 성립할 수 있는가 | `ksemcheck.deadlines`, `check_dl_shard` | `Farkas.check_sound` (`Z*`) | C |
 | 누진 구간표 | 세율표 구간이 이어지고 경계 값이 같은가 | `ksem/ktax.py` | `Bracket.Table.ok_sound`, `jump_sound`, `gap_sound` | 끊김·겹침 A, 경계 불일치 M |
 | 위임 한도 | 시행령 값이 법률의 위임 한도 안인가 | `ksem/kcap.py` | `Cap.all_ok`, `over_upper`, `under_lower` | 반례 정리 |
+| 과징금 산정 사슬 | 시행령 별표의 가중 단계를 거친 금액이 법률 상한 안인가 | `ksem/ksurch.py` | `Surcharge.stages_within`, `clamp_within`, `Wit.exceeds` | 읽기에 따른 증인은 C |
 
 ## 1. 수치를 읽는 법
 
@@ -245,7 +249,29 @@ theorem z0 : ∀ x : Nat → Int, ¬ ∀ c ∈ (cs : List Lin), sat x c := fun x
 
 생성 코드 `Caps.lean`은 한도 안인 항목을 `kept_ok`로 한꺼번에 닫고, 넘는 항목마다 `over_k`를 냅니다. `scripts/check.sh` 6b단계의 견본에서는 비율 40% > 한도 30%인 한 건만 위반이어야 합니다.
 
-## 7. 수치 한정어와 규범 충돌의 관계
+## 7. 과징금 산정 사슬 (`ksem/ksurch.py`, `Core/Surcharge.lean`)
+
+### 무엇을 비교하나
+
+공정거래법 같은 경제 법률은 과징금 상한을 법률에 두고("관련매출액에 100분의 6을 곱한 금액을 초과하지 아니하는 범위"), 시행령 별표가 산정을 단계로 나눕니다. 기본 산정기준(상한까지), 1차 조정("기본 산정기준의 100분의 100 범위에서 … 조정"), 2차 조정, 부과과징금(감액)입니다. 가중 단계가 곱해지므로 기본 단계가 상한 안이어도 최종 금액이 상한을 넘을 수 있습니다. 그래서 "과징금의 총액은 …를 초과할 수 없다", "법정 한도액을 넘으면 법정 한도액으로 한다" 같은 **자르는 문장**이 시행령이나 고시에 있는지가 사슬을 닫습니다.
+
+`ksurch`는 법률 상한(비율·배수·기준액·금액, 매출액이 없는 경우의 금액), 별표의 기본 단계 상한(표의 근거 칸이 가리키는 조항, 또는 법률 문장의 위반 조항), 가중 단계 상한 목록, 자르는 문장, 그리고 목적 조항이 「법률」·같은 법 시행령·별표를 인용하는 고시를 읽어 사슬 하나로 냅니다. 읽기가 갈리는 곳 두 군데는 고르지 않고 매개변수로 둡니다. "… 범위에서 조정한다"가 가중을 포함하는가(`adjUp`/`adjDown`), 고시의 "여러 개의 위반행위를 함께 심리하여 … 법상 한도를 합산하여 적용한다"가 한 건에도 적용되는가(`sumOne`/`sumMany`)입니다. 별표가 기본 단계를 법률 기준액에 묶지 않으면(부과기준율을 고시 그림 표에 맡김 등) `unbounded`로 세고 증인을 내지 않습니다.
+
+### Lean 정리
+
+| 정의·정리 | 뜻 |
+|---|---|
+| `step u v v'` | 가중 상한 u를 지킨 한 걸음: `v' × d ≤ v × (d + n)` |
+| `grow us` | 단계 목록의 곱 Π(1 + uᵢ) (분자, 분모), 구조적 재귀 |
+| `path_bound` | 모든 단계를 지킨 궤적의 마지막 금액 ≤ v₀ × Π(1 + uᵢ). 단계 목록 귀납으로 한 번만 증명 |
+| `stages_within` | 단계 곱으로 닫히면 모든 기준액·모든 궤적에서 최종 금액이 법률 상한 안 |
+| `clamp_within` | 자르는 문장이 있으면 min(금액, 상한)은 언제나 상한 안 |
+| `Wit.breaks`, `Wit.exceeds` | 생성기가 낸 증인 궤적(기준액, 단계별 금액)이 모든 단계를 지키면서 상한을 넘는다 |
+| `Wit.not_closed` | 증인이 있으면 단계 곱으로 닫힌다는 판정과 어긋날 수 없다 |
+
+생성 코드 `Surcharges.lean`은 읽기마다 `Item`을 두고, 닫힌 사슬은 `stages_within`을 적용하거나 `ok`를 `decide`로 닫고, 열린 사슬은 증인 반례를 냅니다. `scripts/check.sh` 6b단계 견본에서 가중 50·30은 닫히고 100·30은 증인으로 열려야 합니다.
+
+## 8. 수치 한정어와 규범 충돌의 관계
 
 수치는 규범 충돌 검사(9장)에서도 쓰입니다. "30일 이내에 신고하여야 한다"와 "60일 이내에는 신고할 수 없다"처럼 한정어가 수치이면, 문자열이 아니라 구간으로 비교합니다. 의무 구간 [0, 30]이 금지 구간 [0, 60]에 포함되므로 피할 수 없는 충돌 후보로 남고(`Restrict.window_unavoidable`), 포함되지 않으면 공존 증인을 커널이 확인합니다(`Checks/I*.lean`). `docs/RIGOR.md` 12.4절에 따르면 법률 4,506건에서는 아직 이 경우에 해당하는 쌍이 없고, 시간·금액이 규범 IR의 칸으로 올라가면 생길 것으로 적고 있습니다.
 
@@ -259,6 +285,7 @@ theorem z0 : ∀ x : Nat → Int, ¬ ∀ c ∈ (cs : List Lin), sat x c := fun x
 기한 모순     차이 제약의 음의 순환 → 승수                      Z*  Farkas.check_sound
 누진 구간표   이어짐(A) · 경계 값 일치(M)                       Brackets/  Table.ok_sound, jump/gap_sound
 위임 한도     시행령 값이 법률 한도 안                          Caps.lean  all_ok, over_upper, under_lower
+과징금 사슬   가중 단계 곱 또는 자르는 문장으로 상한 안          Surcharges.lean  stages_within / Wit.exceeds
 ```
 
 공통 원칙은 같습니다. 찾기는 파이썬이 하고, 확인은 커널이 하며, "통과하면 성질이 성립한다"는 일반 정리는 한 번만 손으로 증명합니다.

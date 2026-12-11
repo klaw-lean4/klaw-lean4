@@ -5,6 +5,8 @@ Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
 ## 2026-12-12
 
+- [수치 검사·Lean 커널(한·영) / numeric checks, Lean kernel] 과징금 산정 사슬 검사(`ksurch.py`, `Core/Surcharge.lean`)를 더했습니다. (#224)
+- [numeric checks, Lean kernel] Added the surcharge calculation chain check (`ksurch.py`, `Core/Surcharge.lean`). (#224)
 - [구조 검사·Lean 커널·등급과 출력(한·영) / structure checks, Lean kernel, grades and outputs] 문언 신호 다섯 종류, `Core/Calendar.lean`, `penalty_targets.jsonl`을 더했습니다. (#141, #142)
 
 ## 2026-12-11
