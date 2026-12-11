@@ -1454,7 +1454,7 @@ _KSEM_HERE = os.path.dirname(os.path.abspath(__file__))
 def _compute_pipeline_versions():
     p_hash = hashlib.sha256(b"parse-cache-v1\0" + open(os.path.abspath(__file__), "rb").read()).hexdigest()[:16]
     h = hashlib.sha256(b"pipeline-v1\0")
-    for fn in ("klawc.py", "ksem.py", "_ksem_fast.c", "ksemcheck.py", "knp.py", "kfine.py", "analysis.py", "karith.py", "ktax.py", "kequiv.py", "kcap.py", "kmirror.py"):
+    for fn in ("klawc.py", "ksem.py", "_ksem_fast.c", "ksemcheck.py", "knp.py", "kfine.py", "analysis.py", "karith.py", "ktax.py", "kequiv.py", "kcap.py", "kmirror.py", "khours.py"):
         fp = os.path.join(_KSEM_HERE, fn)
         if os.path.exists(fp):
             h.update(fn.encode("utf-8") + b"\0" + open(fp, "rb").read() + b"\0")
@@ -1817,8 +1817,9 @@ def stage_emit(b):
     print(f"[4 emit] 구조 Lean 모듈 {len(b.mods)}개")
 
 def stage_tables(b):
-    """[4b tax] 누진 구간표, [4c equiv] 세율표 함수 동치, [4d cap] 위임 한도, [4e mirror] 국세↔지방 대응. --no-sem 이어도 돈다."""
-    import ktax, kequiv, kcap, kmirror
+    """[4b tax] 누진 구간표, [4c equiv] 세율표 함수 동치, [4d cap] 위임 한도, [4e mirror] 국세↔지방 대응,
+    [4f hours] 근로시간 상한·연장 허용. --no-sem 이어도 돈다."""
+    import ktax, kequiv, kcap, kmirror, khours
     laws, wif = b.laws, (None if b.a.no_lean else write_if_changed)
     tabs, tmods, tst = ktax.run(laws, b.out, wif)
     b.mods += tmods
@@ -1834,6 +1835,11 @@ def stage_tables(b):
     b.mods += mmods
     print(f"[4d mirror] 국세 대응 조문 {mst['paired']}개 · 값 {mst['items']}개 대조, 어긋남 {mst['unmatched']}"
           f" ({mst['articlesFlagged']}개 조문, 일몰 지남 {mst['sunsetPassed']}, 대응 없음 {mst['noCounterpart']})")
+    _, hps, hmods, hst = khours.run(laws, b.out, wif, b.a.date or path_date(b.a.raw), b.all_files)
+    b.mods += hmods
+    print(f"[4f hours] 근로시간 단위 {hst['units']}개 중 못 읽음 {hst['unread']}, 레코드 {hst['records']}"
+          f" (부칙 효력 기한 지남 {hst['expired']}), 허용 {hst['allows']}, 짝 "
+          + ", ".join(f"{k} {v}" for k, v in hst["pairs"].items()))
     tg = Counter(f"{f['grade']}/{f['kind']}" for t in tabs for f in t["faults"])
     print(f"[4b tax] 누진 구간표 {tst['tables']}개 중 {tst['read']}개 형식화 ({tst['rows']}행, 못 읽은 행 {tst['row_failed']}), "
           f"결함 {tst['faults']}" + (": " + ", ".join(f"{k} {v}" for k, v in sorted(tg.items())) if tg else ""))

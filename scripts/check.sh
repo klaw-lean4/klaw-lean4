@@ -115,6 +115,7 @@ queue_check "세율표 함수 동치 자체 시험" python3 -I ksem/kequiv.py
 queue_check "세율표 함수 동치 회귀 시험" python3 -I tests/test_kequiv.py
 queue_check "과태료 상한 시험" python3 ksem/kcap.py
 queue_check "국세·지방세 위치 대응 시험" python3 ksem/kmirror.py
+queue_check "근로시간 상한 시험" python3 -I ksem/khours.py
 queue_check "실법령 변이 시험 도구" python3 -I tests/test_mutation_survey.py
 wait_checks
 phase_end
@@ -225,6 +226,27 @@ grep -q "theorem pair_0_all" "$eq/lean/KLawC/Equivs/P00.lean" \
   && grep -q "theorem pair_1_counterexample" "$eq/lean/KLawC/Equivs/P01.lean" \
   && grep -q "theorem pair_1_not_all" "$eq/lean/KLawC/Equivs/P01.lean" \
   || record_failure "동치·반례 정리 생성"
+phase_end
+
+phase_start "6bc. 근로시간 상한 견본 (#213)"
+hr="$tmp_root/hours"
+mkdir -p "$hr"
+python3 ksem/klawc.py all --raw tests/samples/sample_hours --out "$hr" --no-sem --date 20261209 > "$hr/log.txt" 2>&1 \
+  || { cat "$hr/log.txt"; record_failure "근로시간 견본 생성"; }
+bash scripts/lake_gate.sh "$hr/lean" "$hr/lake.txt" KLawC/Shards || record_failure "근로시간 견본 생성 프로젝트"
+python3 -I -c "
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1], encoding='utf-8')]
+recs = {r['rec']['id']: r['rec'] for r in rows if 'rec' in r}
+pairs = [r['pair'] for r in rows if 'pair' in r]
+got = sorted((recs[p['cap']]['law_name'], p['verdict']) for p in pairs if p['verdict'] not in ('le',))
+# 정상(근로시험법): 특칙이 연소자를 적용에서 빼므로 서로소. 결함(근로시험이법): 제외가 없어 특칙과 연소자 상한이 겹친다(inherit, C)
+assert got == [('근로시험법', 'disj'), ('근로시험법', 'specialis'), ('근로시험이법', 'inherit'), ('근로시험이법', 'specialis')], got
+assert [r['expired'] for r in recs.values() if r['art'] == 2000 and r['para'] == 4] == ['20201231', '20201231'], recs
+assert not [r for r in rows if 'fail' in r], rows
+" "$hr/hours.jsonl" || record_failure "근로시간 견본의 정확한 짝 판정"
+grep -q "_disj : Scope.disj" "$hr/lean/KLawC/HoursChecks.lean" && grep -q "_psub : Scope.psub" "$hr/lean/KLawC/HoursChecks.lean" \
+  && grep -q "_clash : clashAt" "$hr/lean/KLawC/HoursChecks.lean" || record_failure "근로시간 정리 생성"
 phase_end
 
 phase_start "6c. 검사 모듈 견본 생성·빌드"
