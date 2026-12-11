@@ -5,6 +5,7 @@ Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
 ## 2026-12-12
 
+- [구조 검사·Lean 커널(한·영) / structure checks, Lean kernel] 부칙 시행일·유효기간 신호(`effectiveDate`, `validityExpired`)와 민법 제157조~제160조 기간 계산 `Core/Period.lean`을 더했습니다. (#221)
 - [구조 검사·Lean 커널·등급과 출력(한·영) / structure checks, Lean kernel, grades and outputs] 문언 신호 다섯 종류, `Core/Calendar.lean`, `penalty_targets.jsonl`을 더했습니다. (#141, #142)
 
 ## 2026-12-11

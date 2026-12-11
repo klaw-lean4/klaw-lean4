@@ -374,8 +374,8 @@
     "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "7e654a0ae39f",
-    "en": "7e654a0ae39f"
+    "ko": "eca5ec68aff8",
+    "en": "eca5ec68aff8"
    },
    "sources": [
     "compiler/resolve.py",
@@ -591,8 +591,8 @@
     "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "7e654a0ae39f",
-    "en": "7e654a0ae39f"
+    "ko": "eca5ec68aff8",
+    "en": "eca5ec68aff8"
    },
    "sources": [
     "lean/KLawC.lean",
@@ -608,6 +608,7 @@
     "lean/KLawC/Core/Fine.lean",
     "lean/KLawC/Core/Level.lean",
     "lean/KLawC/Core/OpenTexture.lean",
+    "lean/KLawC/Core/Period.lean",
     "lean/KLawC/Core/Readings.lean",
     "lean/KLawC/Core/Refs.lean",
     "lean/KLawC/Examples/Yaksa.lean",
@@ -1275,6 +1276,9 @@
   "lean/KLawC/Core/OpenTexture.lean": [
    "lean-kernel",
    "legal-reasoning"
+  ],
+  "lean/KLawC/Core/Period.lean": [
+   "lean-kernel"
   ],
   "lean/KLawC/Core/Readings.lean": [
    "lean-kernel"

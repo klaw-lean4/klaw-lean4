@@ -804,3 +804,55 @@ _lk = _rs.Linker({"900": {"이름": "초ㆍ중등교육법", "약칭": ""}, "901
                   "902": {"이름": "가ㆍ나규정", "약칭": ""}}, {}, {})
 assert [_lk.law_id(n) for n in ("초·중등교육법", "초・중등교육법", "가・나규정", "가·나규정", "없는법")] == ["900", "900", None, "901", None]
 print("ok15")
+
+# --- #221: 부칙 시행일 조항과 유효기간을 민법 제157조·제159조·제160조로 계산 (Lean Core/Period.lean 과 같은 정의) ---
+import datetime as _dt, calendar as _cal2, xml.etree.ElementTree as _ET
+_D = lambda t: _dt.date(*t)
+_T = lambda d: (d.year, d.month, d.day)
+for _y in (1999, 2000, 2023, 2024):   # 다음 날·전날은 그레고리력과 같다
+    _x = _dt.date(_y, 1, 1)
+    while _x.year == _y:
+        assert klawc.p_succ(_T(_x)) == _T(_x + _dt.timedelta(days=1)) and klawc.p_pred(_T(_x)) == _T(_x - _dt.timedelta(days=1))
+        _x += _dt.timedelta(days=1)
+def _ref_elapsed(p, n, unit):
+    """독립 참조: 기산일(다음 날)의 n개월 뒤 해당일, 그 달에 없으면 그 달 말일 다음 날. 일은 n+1일 뒤."""
+    if unit == "days":
+        return _T(_D(p) + _dt.timedelta(days=n + 1))
+    s = _D(p) + _dt.timedelta(days=1)
+    k = n * (12 if unit == "years" else 1)
+    y, m = divmod(s.month - 1 + k, 12); y += s.year; m += 1
+    last = _cal2.monthrange(y, m)[1]
+    return _T(_dt.date(y, m, s.day)) if s.day <= last else _T(_dt.date(y, m, last) + _dt.timedelta(days=1))
+for _p in [(2020, 1, 1), (2023, 8, 30), (2023, 8, 31), (2024, 1, 30), (2024, 2, 28), (2023, 12, 31), (2025, 1, 31)]:
+    for _n, _u in [(1, "days"), (30, "days"), (90, "days"), (1, "months"), (3, "months"), (6, "months"), (18, "months"), (1, "years"), (2, "years")]:
+        assert klawc.p_elapsed_day(_p, _n, _u) == _ref_elapsed(_p, _n, _u), (_p, _n, _u)
+assert klawc.p_elapsed_day((2023, 8, 30), 6, "months") == (2024, 3, 1)   # 제160조③: 2월 31일 없음 → 2월 말일 만료
+assert klawc.p_last_day((2020, 3, 1), 2, "years", False) == (2022, 3, 1) and klawc.p_last_day((2020, 3, 1), 2, "years", True) == (2022, 2, 28)
+def _xml(info_tag, info, adds):
+    return _ET.fromstring(f"<R><{info_tag}>{info}</{info_tag}>{adds}</R>")
+def _clause(info_tag, info, adds, eff):
+    r = _xml(info_tag, info, adds)
+    return klawc.own_eff_clause(r, r.find(info_tag), eff)
+_law = "<공포일자>20250101</공포일자><공포번호>00100</공포번호>"
+_u = lambda d, n, body: f"<부칙단위><부칙공포일자>{d}</부칙공포일자><부칙공포번호>{n}</부칙공포번호><부칙내용>{body}</부칙내용></부칙단위>"
+_c = _clause("기본정보", _law, _u("20200301", "50", "부칙 &lt;제50호&gt; 이 법은 공포한 날부터 시행한다.") +
+             _u("20250101", "100", "부칙 &lt;제100호,2025.1.1&gt;\n제1조(시행일) 이 법은 공포 후 6개월이 경과한 날부터 시행한다. 다만, 제3조는 공포한 날부터 시행한다."), "20250702")
+assert (_c["form"], _c["n"], _c["unit"], _c["proviso"]) == ("elapsed", 6, "months", True), _c   # 이 판본의 부칙만, 단서 표시
+assert _clause("기본정보", _law, _u("20250101", "100", "부칙(정부조직법) &lt;제100호,2025.1.1&gt;\n이 법은 공포한 날부터 시행한다."), "20250101") is None  # 타법개정
+assert _clause("기본정보", _law, _u("20250101", "99", "부칙 이 법은 공포한 날부터 시행한다."), "20250101") is None   # 번호가 다른 부칙
+assert _clause("기본정보", _law, _u("20250101", "100", "부칙 이 고시는 2015년 00월 00일부터 시행한다."), "20151014") is None   # 자리 표시자 날짜
+_oc = _clause("자치법규기본정보", "<공포일자>20081201</공포일자><공포번호>749</공포번호>",
+              "<부칙><부칙공포일자>20081201</부칙공포일자><부칙공포번호>749</부칙공포번호><부칙내용>부    칙  이 조례는 공포 후 20일이 경과한 날부터 시행한다.\n"
+              "부칙 &lt;개정 2008.12.1 조례제0749호&gt; 이 조례는 공포한 날부터 시행한다.</부칙내용></부칙>", "20081201")
+assert _oc["form"] == "prom", _oc   # 자치법규: 이어 붙은 부칙의 마지막 조각
+_vc = _clause("기본정보", "<공포일자>20200301</공포일자><공포번호>7</공포번호>",
+              _u("20200301", "7", "부칙 &lt;제7호&gt; 제1조(시행일) 이 규칙은 공포한 날부터 시행한다. 제2조(유효기간) 이 규칙은 공포한 날부터 2년간 효력을 가진다."), "20200301")
+assert _vc["valid"]["n"] == 2 and _vc["valid"]["unit"] == "years"
+_pl = [dict(L("94", "시행일시험법", []), eff_clause=_c, context=False),
+       dict(L("95", "어긋남시험법", []), eff_clause={**_c, "eff": [2025, 7, 1]}, context=False),
+       dict(L("96", "유효기간시험규칙", []), eff_clause=_vc, context=False)]
+_pf = {f["law"]: f for f in klawc.period_faults(_pl, "20261209")}
+assert set(_pf) == {"95", "96"} and _pf["95"]["kind"] == "effectiveDate" and _pf["95"]["expect"] == [2025, 7, 2], _pf
+assert _pf["96"]["kind"] == "validityExpired" and _pf["96"]["ends"] == [[2022, 3, 1], [2022, 2, 28]] and all(f["grade"] == "M" for f in _pf.values())
+assert {f["law"] for f in klawc.period_faults(_pl, "20220228")} == {"95"}   # 산입 읽기의 말일 당일: 두 읽기 모두 끝나지 않음
+print("ok20")
