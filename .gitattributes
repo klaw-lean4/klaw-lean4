@@ -1,0 +1,2 @@
+# 팀 서버 운영 도구는 릴리스 소스 묶음(git archive)에서 뺌
+ops/ export-ignore
