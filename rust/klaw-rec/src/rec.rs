@@ -49,6 +49,11 @@ pub struct Knp {
 
 pub type KnpTable = HashMap<String, Knp>;
 
+/// `--knp-collect` (통합용): 표를 보지 않고 law_records 가 `knp.analyze` 를 부를 주어 글을 모은다.
+/// 그 자리 뒤의 흐름(어느 IR 을 보는가)은 명사구 결과와 무관하므로, 모은 글이 파이썬이 부르는 글과 같다.
+/// 결과 레코드는 쓰지 않는다(명사구 결과 자리에 ok=false 를 넣고 계속한다).
+pub static KNP_COLLECT: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+
 const DEONTIC: &[&str] = &["OBL", "PERM", "PROH", "NOPOWER"];
 const POS: &[&str] = &["OBL", "PERM"];
 const MAX_FOLD: usize = 25;
@@ -473,7 +478,9 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
             let mut variants = vec![subj.clone()];
             let mut sheads = Value::Null;
             let mut ntrunc = Value::Bool(false);
-            if let Some(tab) = knp {
+            if let Some(c) = KNP_COLLECT.get() {
+                c.lock().unwrap().insert(ir_subj.to_string());
+            } else if let Some(tab) = knp {
                 let na = tab.get(ir_subj).ok_or_else(|| format!("knp table has no entry for {ir_subj:?}"))?;
                 if na.ok {
                     ntrunc = na.truncated.clone();

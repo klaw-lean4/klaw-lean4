@@ -1366,16 +1366,20 @@ RUST_STAGES = {
     "resolve": [("klaw-resolve", "klaw-resolve")],
     "check": [("klaw-check", "klaw-check")],
     "emit": [("klaw-emit", "klaw-emit")],
+    "tables": [("klaw-tables", "klaw-tables")],  # ktax·kequiv·kmirror. kcap 은 아직 파이썬
     "norm_checks": [("klaw-norm", "klaw-norm"), ("klaw-emit", "klaw-emit")],  # 뒤의 것은 검사 Lean(emit_checks)
     "shards": [("klaw-emit", "klaw-emit")],
+    "sem_rec": [("klaw-rec", "klaw-rec")],  # 문장층 레코드 추출(law_records·_stats·샤드). 명사구 층(kiwipiepy)은 파이썬
+    "sem_front": [("ksem-front", "ksem-front")],  # sem_law 의 문장 분석. 레코드 추출은 파이썬
 }
+RUST_OPT_IN = {"sem_front"}  # all 에 들지 않는 단계 (ksem-front 는 아직 한 줄 속도가 파이썬+C 보다 느림)
 
 def rust_stages():
     """{단계: {실행 파일 이름: 경로}}. 환경변수 KLAW_RUST, KLAW_RUST_XML 을 읽는다. 잘못된 이름이나 없는 실행 파일은 멈춘다."""
     v = os.environ.get("KLAW_RUST", "").strip()
     names = [x.strip() for x in v.split(",") if x.strip()]
     if "all" in names:
-        names = list(RUST_STAGES)
+        names = [x for x in RUST_STAGES if x not in RUST_OPT_IN] + [x for x in names if x in RUST_OPT_IN]
     bad = [x for x in names if x not in RUST_STAGES]
     if bad:
         sys.exit(f"KLAW_RUST={v}: 모르는 단계 {', '.join(bad)} (쓸 수 있는 것: {', '.join(RUST_STAGES)}, all)")
@@ -1897,6 +1901,8 @@ def stage_tables(b):
     """[4b tax] 누진 구간표, [4c equiv] 세율표 함수 동치, [4d cap] 위임 한도, [4e mirror] 국세↔지방 대응. --no-sem 이어도 돈다."""
     import ktax, kequiv, kcap, kmirror
     laws, wif = b.laws, (None if b.a.no_lean else write_if_changed)
+    if "tables" in b.rust:
+        return _tables_rust(b, kcap, wif)
     tabs, tmods, tst = ktax.run(laws, b.out, wif)
     b.mods += tmods
     eqs, emods = kequiv.run(tabs, b.out, wif)
@@ -1915,6 +1921,29 @@ def stage_tables(b):
     print(f"[4b tax] 누진 구간표 {tst['tables']}개 중 {tst['read']}개 형식화 ({tst['rows']}행, 못 읽은 행 {tst['row_failed']}), "
           f"결함 {tst['faults']}" + (": " + ", ".join(f"{k} {v}" for k, v in sorted(tg.items())) if tg else ""))
 
+def _tables_rust(b, kcap, wif):
+    """stage_tables 를 klaw-tables(ktax·kequiv·kmirror)로. kcap 은 파이썬. b.mods 차례(tmods, emods, cmods, mmods)와 출력 줄이 같다."""
+    cmd = [b.rust["tables"]["klaw-tables"], "run", "--laws", _rust_laws_jsonl(b), "--out", b.out, "--jobs", _rust_jobs(b)]
+    if b.a.no_lean:
+        cmd.append("--no-lean")
+    s = json.loads(_rust_run(cmd))
+    print("[4b tax] Rust(klaw-tables)로 누진 구간표·세율표 동치·국세 대응을 봄")
+    b.mods += s["tmods"]
+    b.mods += s["emods"]
+    e = s["equiv"]
+    print(f"[4c equiv] 명시 세율표 {e['pairs']}쌍: 동치 {e['ok']}, 반례 {e['counterexample']}, 보류 {e['hold']}")
+    cps, cwhy, cmods = kcap.run(b.laws, b.out, wif)
+    b.mods += cmods
+    print(f"[4c cap] 한도를 둔 위임 {len(cps)}쌍 대조, 한도 위반 {sum(not c['ok'] for c in cps)}"
+          + (" (짝짓지 못함: " + ", ".join(f"{k} {v}" for k, v in sorted(cwhy.items())) + ")" if cwhy else ""))
+    b.mods += s["mmods"]
+    mst = Counter(s["mirror"])
+    print(f"[4d mirror] 국세 대응 조문 {mst['paired']}개 · 값 {mst['items']}개 대조, 어긋남 {mst['unmatched']}"
+          f" ({mst['articlesFlagged']}개 조문, 일몰 지남 {mst['sunsetPassed']}, 대응 없음 {mst['noCounterpart']})")
+    tst, tg = s["tax"], s["tax_grades"]
+    print(f"[4b tax] 누진 구간표 {tst['tables']}개 중 {tst['read']}개 형식화 ({tst['rows']}행, 못 읽은 행 {tst['row_failed']}), "
+          f"결함 {tst['faults']}" + (": " + ", ".join(f"{k} {v}" for k, v in tg) if tg else ""))
+
 def stage_sem(b):
     """[5 sem] 문장층 IR (+ [5b junyong] 준용 규범을 호출 지점으로). 결과는 b.rep 와 OUT/sem/ 캐시."""
     if b.a.no_sem:
@@ -1923,7 +1952,11 @@ def stage_sem(b):
     t0 = time.time()
     laws = b.laws
     chains = S.delegation_chains(laws, b.refs)
-    total, errs, cached, b.typing = S.run_sem([l for l in laws if not l.get("context")], b.out, b.jobs, chains)
+    front = b.rust.get("sem_front", {}).get("ksem-front")
+    rec = b.rust.get("sem_rec", {}).get("klaw-rec")
+    total, errs, cached, b.typing = S.run_sem([l for l in laws if not l.get("context")], b.out, b.jobs, chains,
+                                              front=front, front_dir=os.path.join(_rust_dir(b), "sem") if (front or rec) else None,
+                                              rec=rec)
     npj = S.propagate_junyong(laws, b.junyong, b.out, chains)
     print(f"[5b junyong] 치환을 갖춘 준용 {npj}건의 규범을 호출 지점으로 옮김")
     rep = b.rep = S.coverage(total, errs)

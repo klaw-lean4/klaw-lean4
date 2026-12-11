@@ -1,6 +1,6 @@
-"""KLAW_RUST(Rust 단계: parse, resolve, emit, norm_checks, shards)로 만든 빌드가 순수 파이썬 빌드와 같은지 견본으로 본다 (#180).
+"""KLAW_RUST(Rust 단계: klawc.RUST_STAGES)로 만든 빌드가 순수 파이썬 빌드와 같은지 견본으로 본다 (#180).
 실행: python3 tests/test_rust_pipeline.py (kiwipiepy 가 사용자 site 에 있으므로 -I 없이).
-rust/ 의 릴리스 빌드(klaw-xml, klaw-resolve, klaw-emit, klaw-norm) 가운데 하나라도 없으면 건너뛴다."""
+RUST_STAGES 의 릴리스 빌드 가운데 하나라도 없으면 건너뛴다."""
 import contextlib, io, os, subprocess, sys, tempfile, shutil
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -47,13 +47,23 @@ try:
             assert not [f for f in os.listdir(rs) if f.startswith(".rust-")], "임시 디렉터리가 남음"
             print(f"{tag}: SAME")
     # 한 단계만 켜기, 옛 이름 KLAW_RUST_XML
-    for env in ({"KLAW_RUST": "norm_checks"}, {"KLAW_RUST": "resolve,emit"}, {"KLAW_RUST_XML": "1"}):
+    for env in ({"KLAW_RUST": "norm_checks"}, {"KLAW_RUST": "resolve,emit"}, {"KLAW_RUST": "check"}, {"KLAW_RUST": "sem_rec"},
+                {"KLAW_RUST": "sem_front"}, {"KLAW_RUST": "all,sem_front"}, {"KLAW_RUST_XML": "1"}):
         rs = os.path.join(tmp, "one")
         shutil.rmtree(rs, ignore_errors=True)
         build(rs, CASES[1][1], {**OFF, **env})
         with contextlib.redirect_stdout(io.StringIO()) as log:
             rc = compare_build.main(os.path.join(tmp, "py-sample_ext"), rs)
         assert rc == 0, (env, log.getvalue())
+    # 캐시가 있는 OUT 에 다시: 파이썬 두 번째 실행과 Rust 두 번째 실행(캐시 재사용 경로), 그리고 Rust 가 만든 캐시를 파이썬이 읽기
+    py, rs = os.path.join(tmp, "py-sample_ext"), os.path.join(tmp, "rs-sample_ext")
+    log_py, log_rs = build(py, CASES[1][1], OFF), build(rs, CASES[1][1], {**OFF, "KLAW_RUST": "all"})
+    assert "캐시 재사용 법령 5" in log_py and "캐시 재사용 법령 5" in log_rs, (log_py, log_rs)
+    with contextlib.redirect_stdout(io.StringIO()) as log:
+        assert compare_build.main(py, rs) == 0, log.getvalue()
+    build(rs, CASES[1][1], OFF)
+    with contextlib.redirect_stdout(io.StringIO()) as log:
+        assert compare_build.main(py, rs) == 0, log.getvalue()
     # 모르는 단계 이름, 없는 실행 파일은 파이썬으로 몰래 돌아가지 않고 멈춘다
     for env, msg in (({"KLAW_RUST": "parse,nope"}, "모르는 단계"), ({"KLAW_RUST_XML": os.path.join(tmp, "nope")}, "실행 파일이 없습니다")):
         r = subprocess.run([sys.executable, os.path.join(ROOT, "ksem", "klawc.py"), "all", "--raw", os.path.join(S, "sample"),

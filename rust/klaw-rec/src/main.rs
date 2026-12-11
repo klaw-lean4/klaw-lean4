@@ -9,7 +9,7 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "usage: klaw-rec records --laws FILE --sem-dir DIR [--chains FILE] [--knp FILE] \
-[--sem-version V] [--shards DIR] [--out FILE|-] [--jobs N] [--window N]";
+[--knp-collect FILE] [--sem-version V] [--shards DIR] [--out FILE|-] [--jobs N] [--window N]";
 
 fn die(msg: &str) -> ! {
     eprintln!("{msg}");
@@ -43,6 +43,10 @@ fn main() {
             _ => die("chains must be a JSON object"),
         }
     });
+    let collect = opt.get("knp-collect").cloned();
+    if collect.is_some() {
+        rec::KNP_COLLECT.set(Default::default()).unwrap();
+    }
     let knp = opt.get("knp").map(|p| read_knp(Path::new(p)).unwrap_or_else(|e| die(&format!("knp: {e}"))));
     if jobs > 0 {
         rayon::ThreadPoolBuilder::new().num_threads(jobs).build_global().unwrap();
@@ -130,5 +134,15 @@ fn main() {
         f.flush().unwrap();
     }
     out.flush().unwrap();
+    if let Some(p) = collect {
+        // 모은 주어 글을 정렬해 한 줄에 하나(JSON 문자열)씩
+        let mut v: Vec<String> = rec::KNP_COLLECT.get().unwrap().lock().unwrap().drain().collect();
+        v.sort();
+        let mut w = BufWriter::new(File::create(&p).expect("knp-collect"));
+        for t in v {
+            serde_json::to_writer(&mut w, &t).unwrap();
+            w.write_all(b"\n").unwrap();
+        }
+    }
     eprintln!("klaw-rec: laws={n_laws} errors={n_err}");
 }
