@@ -29,6 +29,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -111,26 +112,51 @@ def next_level(cur: str, s: Sample, t: Thresholds, calm_since: float | None,
 
 
 def user_cgroup_root() -> Path:
+    # 시험에서는 가짜 cgroup 트리를 쓴다
+    if os.environ.get("KLAW_PSI_CGROUP_ROOT"):
+        return Path(os.environ["KLAW_PSI_CGROUP_ROOT"])
     uid = os.getuid()
     return Path(f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service")
 
 
-def set_frozen(rel: str, frozen: bool, dry: bool) -> str:
-    path = user_cgroup_root() / rel / "cgroup.freeze"
+def set_frozen(rel: str, frozen: bool, dry: bool, root: Path | None = None) -> tuple[bool, str]:
+    """(성공 여부, 기록 문장). 대상 cgroup이 없으면(유닛이 안 돌고 있음) 실패로 돌려준다."""
+    path = (root or user_cgroup_root()) / rel / "cgroup.freeze"
     if dry:
-        return f"(dry) {path} <- {int(frozen)}"
+        return True, f"(dry) {path} <- {int(frozen)}"
     try:
         path.write_text("1" if frozen else "0")
-        return f"{rel} {'멈춤' if frozen else '풀림'}"
+        return True, f"{rel} {'멈춤' if frozen else '풀림'}"
     except OSError as e:
-        return f"{rel} {'멈춤' if frozen else '풀기'} 실패: {e}"
+        return False, f"{rel} {'멈춤' if frozen else '풀기'} 실패: {e}"
+
+
+def release(freeze: list[str], stopped: list[str], dry: bool,
+            root: Path | None = None) -> list[str]:
+    """멈춘 것을 모두 풀고 내린 유닛을 올린다. 시작·끝·신호 때 부른다.
+
+    `freeze`는 멈췄다고 기록된 것이 아니라 감시 대상 전체다. 이전 실행이
+    죽으면서 남긴 멈춤도 풀어야 하기 때문이다. 이미 풀린 cgroup에 0을 쓰는
+    것은 아무 일도 하지 않는다.
+    """
+    done = []
+    for rel in freeze:
+        path = (root or user_cgroup_root()) / rel / "cgroup.freeze"
+        if dry or path.exists():
+            done.append(set_frozen(rel, False, dry, root)[1])
+    for unit in stopped:
+        done.append(systemctl_user("start", unit, dry))
+    return done
 
 
 def systemctl_user(action: str, unit: str, dry: bool) -> str:
     cmd = ["systemctl", "--user", action, unit]
     if dry:
         return "(dry) " + " ".join(cmd)
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f"{unit} {action} 실패: {e}"
     return f"{unit} {action} rc={r.returncode}"
 
 
@@ -175,6 +201,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--meminfo", type=Path, default=Path("/proc/meminfo"))
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--once", action="store_true", help="지금 표본과 등급만 출력")
+    ap.add_argument("--release", action="store_true",
+                    help="--freeze 대상을 모두 풀고 끝낸다(유닛 ExecStopPost용, SIGKILL 뒤에도 풀리게)")
     a = ap.parse_args(argv)
     t = Thresholds()
 
@@ -183,39 +211,63 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({**dataclasses.asdict(s), "level": raw_level(s, t)}))
         return 0
 
+    if a.release:
+        for line in release(a.freeze, [], a.dry_run):
+            print(line, flush=True)
+        return 0
+
+    # 이전 실행이 죽으면서 남긴 멈춤을 먼저 푼다
+    for line in release(a.freeze, [], a.dry_run):
+        print(line, flush=True)
+
+    def on_term(signum, frame):
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, on_term)
+
     level, calm_since = "ok", None
     frozen: list[str] = []
     stopped: list[str] = []
     last_sent = None
-    while True:
-        s = read_sample(a.pressure, a.meminfo)
-        now = time.monotonic()
-        new, calm_since = next_level(level, s, t, calm_since, now, a.calm)
-        if new != level:
-            done: list[str] = []
-            if new in ("warn", "crit"):
-                for rel in a.freeze:
-                    if rel not in frozen:
-                        done.append(set_frozen(rel, True, a.dry_run))
-                        frozen.append(rel)
-            if new == "crit":
-                for unit in a.stop:
-                    if unit not in stopped:
-                        done.append(systemctl_user("stop", unit, a.dry_run))
-                        stopped.append(unit)
-            if new == "ok":
-                # 빌드부터 풀고, 내렸던 유닛(ES 등)은 그 뒤에 올린다
-                for rel in frozen:
-                    done.append(set_frozen(rel, False, a.dry_run))
-                for unit in stopped:
-                    done.append(systemctl_user("start", unit, a.dry_run))
-                frozen, stopped = [], []
-            notify(a.notify_cmd, status_payload(new, level, s, done, frozen, stopped), a.dry_run)
-            level, last_sent = new, now
-        elif last_sent is None or (a.status_every > 0 and now - last_sent >= a.status_every):
-            notify(a.notify_cmd, status_payload(level, None, s, [], frozen, stopped), a.dry_run)
-            last_sent = now
-        time.sleep(a.interval)
+    try:
+        while True:
+            try:
+                s = read_sample(a.pressure, a.meminfo)
+            except (OSError, ValueError) as e:
+                print(f"표본 읽기 실패: {e}", file=sys.stderr, flush=True)
+                time.sleep(a.interval)
+                continue
+            now = time.monotonic()
+            new, calm_since = next_level(level, s, t, calm_since, now, a.calm)
+            if new != level:
+                done: list[str] = []
+                if new in ("warn", "crit"):
+                    for rel in a.freeze:
+                        if rel not in frozen:
+                            ok, line = set_frozen(rel, True, a.dry_run)
+                            done.append(line)
+                            if ok:
+                                frozen.append(rel)
+                if new == "crit":
+                    for unit in a.stop:
+                        if unit not in stopped:
+                            done.append(systemctl_user("stop", unit, a.dry_run))
+                            stopped.append(unit)
+                if new == "ok":
+                    # 빌드부터 풀고, 내렸던 유닛(ES 등)은 그 뒤에 올린다
+                    done += release(frozen, stopped, a.dry_run)
+                    frozen, stopped = [], []
+                notify(a.notify_cmd, status_payload(new, level, s, done, frozen, stopped), a.dry_run)
+                level, last_sent = new, now
+            elif last_sent is None or (a.status_every > 0 and now - last_sent >= a.status_every):
+                notify(a.notify_cmd, status_payload(level, None, s, [], frozen, stopped), a.dry_run)
+                last_sent = now
+            time.sleep(a.interval)
+    finally:
+        # 어떤 이유로 끝나든(예외, SIGTERM) 멈춘 빌드와 내린 유닛을 되돌린다
+        done = release(a.freeze, stopped, a.dry_run)
+        for line in done:
+            print(line, flush=True)
+
 
 if __name__ == "__main__":
     raise SystemExit(main())
