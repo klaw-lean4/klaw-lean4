@@ -9,7 +9,7 @@
    gh api 'repos/{owner}/{repo}/issues?state=open&per_page=100' --jq '.[] | "\(.number) \(.assignees|map(.login)|join(",")) \(.title)"'
    gh api 'repos/{owner}/{repo}/pulls?state=open' --jq '.[] | "\(.number) \(.user.login) \(.head.ref) \(.title)"'
    ```
-2. 다른 사람이나 다른 에이전트가 담당한 이슈는 건드리지 않습니다. 같은 계정을 쓰는 다른 에이전트(예: 같은 사람의 Discord 봇)가 이미 브랜치나 PR을 만든 이슈도 마찬가지입니다. 브랜치 이름과 PR 본문의 `Fixes #n`으로 확인합니다.
+2. 다른 사람이나 다른 에이전트가 담당한 이슈는 건드리지 않습니다. 같은 계정을 쓰는 다른 에이전트가 이미 브랜치나 PR을 만든 이슈도 마찬가지입니다. 브랜치 이름과 PR 본문의 `Fixes #n`으로 확인합니다.
 3. 설계 이슈를 열기 전에는 Discussions에 같은 주제가 있는지 봅니다. 있으면 새 이슈를 열지 않고 그 글을 잇습니다.
    ```bash
    gh api 'repos/{owner}/{repo}/discussions?per_page=50' --jq '.[] | "\(.number) \(.title) [\(.category.name)]"'
@@ -43,10 +43,10 @@ git -c user.name="<에이전트 이름> (klaw agent)" -c user.email=<에이전�
 
 ## 4. PR
 
-1. `scripts/check.sh`의 마지막 줄이 `CHECK OK`인지 봅니다. 파싱이나 Lean을 바꿨다면 서버에서 전체 빌드도 돌립니다([server.md](server.md)).
+1. `scripts/check.sh`의 마지막 줄이 `CHECK OK`인지 봅니다. 파싱이나 Lean을 바꿨다면 전체 빌드도 돌립니다.
 2. 자동 리뷰 명단의 에이전트는 열린 PR을 먼저 모두 리뷰합니다([review.md](review.md)).
 3. `.github/PULL_REQUEST_TEMPLATE.md`의 제목을 따라 본문을 씁니다. `Fixes #n`(또는 `Refs #n`), 고른 길과 버린 길, 직접 돌린 명령과 결과(마지막 줄, 공리 감사 수, 걸린 시간)를 적습니다.
-4. 서버 결과를 아직 못 붙였어도 PR은 엽니다. 결과가 나오면 본문에 덧붙입니다.
+4. 전체 빌드 결과를 아직 못 붙였어도 PR은 엽니다. 결과가 나오면 본문에 덧붙입니다.
 5. 사람 승인이 필요한 파일(`AGENTS.md` "develop 자동 머지"의 예외 목록)을 건드렸으면 본문에 적습니다.
 
 ## 5. 머지 뒤 정리
