@@ -324,7 +324,7 @@ def cmd_full(a):
     if ordin and not a.law_only:
         # 자치법규가 많으면 시·도 묶음 조각마다 따로 돈다. 다른 조각은 문맥(--context)으로 주어 조각 사이 인용도 풀린다.
         # 표본에서 조각 결과를 합치면 나누지 않은 실행과 줄 단위로 같았다(#178, equiv.jsonl 은 조각마다 같은 줄이 반복)
-        shard_dirs = stage_ordin_shards(ordin, a.out, a.ordin_shard_max)
+        shard_dirs = stage_ordin_shards(ordin, a.out, getattr(a, "ordin_shard_max", ORDIN_SHARD_MAX))
         if shard_dirs:
             run.status["ordin_shards"] = [os.path.basename(d) for d in shard_dirs]
             for d in shard_dirs:
