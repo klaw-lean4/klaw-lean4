@@ -4,8 +4,8 @@ order: 7
 lang: en
 title: Structural Checks
 summary: Missing or deleted citations, duplicate articles, unreceived delegations, junyong cycles, addenda signals, Constitutional Court cross-checks, and how Ref.ok / Ref.ok_sound verify linker output in Lean.
-updated: 2026-12-11
-basis_commit: 4501abe3d28b
+updated: 2026-12-12
+basis_commit: 7e654a0ae39f
 sources:
   - ksem/klawc.py
   - lean/KLawC/Core/Refs.lean
@@ -39,6 +39,10 @@ Structural checks inspect only article numbers and citation links—no sentence 
 | `copySplit` | M | Multiple copies of an article split para/item/mok conditions across copies |
 | `delegationUnreceived` | M | Act delegates to Presidential Decree, which never cites "Act Art. N" |
 | `addendumDateClash` | M | Recent addendum assigns two different effective dates to the same article |
+| `citeOrder` | M | A citation whose units do not descend Article > Paragraph > Subparagraph > Item ("Para. 9 Para. 3"); annex structure and document numbers excluded |
+| `invalidDate` | M | A date not on the calendar ("June 31, 2008"), also in every addendum; closed by `decide` on `Calendar.Date.valid` in `Dates.lean` |
+| `repeatedWord` | M | A function word repeated ("이 이", "및 및"); quotes, table lines and spacing questions excluded |
+| `paraJump` / `itemJump` | M | Paragraph or subparagraph numbers in the source XML do not run 1, 2, … (branch numbers ignored); stated as a fact about the XML |
 | `junyongCycle` | M | Cycle in paragraph-level *junyong* (mutatis mutandis) graph |
 
 Grade A means the Lean kernel checked the structural table; Grade M means a mechanical signal, not a proved defect.
