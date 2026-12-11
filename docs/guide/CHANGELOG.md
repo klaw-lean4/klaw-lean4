@@ -5,6 +5,7 @@ Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
 ## 2026-12-12
 
+- [수치 검사(한·영) / numeric checks] 특칙·원칙 결의·보유 비율 요건 대조(`kquorum.py`, `Core/Quorum.lean`)를 더했습니다. (#219)
 - [구조 검사·Lean 커널·등급과 출력(한·영) / structure checks, Lean kernel, grades and outputs] 문언 신호 다섯 종류, `Core/Calendar.lean`, `penalty_targets.jsonl`을 더했습니다. (#141, #142)
 
 ## 2026-12-11
