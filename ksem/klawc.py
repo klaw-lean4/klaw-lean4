@@ -1355,16 +1355,79 @@ def _parse_xml_task(task):
     except Exception as e:
         return f, None, f"{f}: {e}"
 
+# ── Rust 단계 (#180) ─────────────────────────────────────────────────────────
+# KLAW_RUST=단계,단계,… (또는 all) 로 고른 단계를 rust/ 의 릴리스 빌드가 맡는다. 비어 있으면 모두 파이썬(기본).
+# KLAW_RUST_XML=1 은 parse 의 옛 이름이고, 1 이 아닌 값은 klaw-xml 실행 파일 경로다.
+# 켠 단계의 실행 파일이 없으면 조용히 파이썬으로 돌아가지 않고 멈춘다(어느 쪽으로 만든 결과인지 늘 분명하게).
+# 새 단계를 옮기면 이 표에 (크레이트, 실행 파일) 을 더하고 그 단계 함수에서 b.rust 를 보면 된다.
+_RUST_ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "rust")
+RUST_STAGES = {
+    "parse": [("klaw-xml", "klaw-xml")],
+    "resolve": [("klaw-resolve", "klaw-resolve")],
+    "emit": [("klaw-emit", "klaw-emit")],
+    "norm_checks": [("klaw-norm", "klaw-norm"), ("klaw-emit", "klaw-emit")],  # 뒤의 것은 검사 Lean(emit_checks)
+    "shards": [("klaw-emit", "klaw-emit")],
+}
+
+def rust_stages():
+    """{단계: {실행 파일 이름: 경로}}. 환경변수 KLAW_RUST, KLAW_RUST_XML 을 읽는다. 잘못된 이름이나 없는 실행 파일은 멈춘다."""
+    v = os.environ.get("KLAW_RUST", "").strip()
+    names = [x.strip() for x in v.split(",") if x.strip()]
+    if "all" in names:
+        names = list(RUST_STAGES)
+    bad = [x for x in names if x not in RUST_STAGES]
+    if bad:
+        sys.exit(f"KLAW_RUST={v}: 모르는 단계 {', '.join(bad)} (쓸 수 있는 것: {', '.join(RUST_STAGES)}, all)")
+    out = {}
+    for st in names:
+        out[st] = {}
+        for crate, exe in RUST_STAGES[st]:
+            path = os.path.join(_RUST_ROOT, crate, "target", "release", exe)
+            if not os.access(path, os.X_OK):
+                sys.exit(f"KLAW_RUST={v}: {st} 단계의 실행 파일이 없습니다 ({path}). rust/{crate} 에서 cargo build --release 를 먼저 하세요")
+            out[st][exe] = path
+    x = os.environ.get("KLAW_RUST_XML", "").strip()
+    if x not in ("", "0"):
+        path = os.path.join(_RUST_ROOT, "klaw-xml", "target", "release", "klaw-xml") if x == "1" else x
+        if not os.access(path, os.X_OK):
+            sys.exit(f"KLAW_RUST_XML={x}: 실행 파일이 없습니다 ({path}). rust/klaw-xml 에서 cargo build --release 를 먼저 하세요")
+        out["parse"] = {"klaw-xml": path}
+    return out
+
 def _rust_xml_bin():
-    """KLAW_RUST_XML: 비었거나 0 이면 파이썬 파서. 1 이면 저장소의 rust/klaw-xml 릴리스 빌드, 그 밖의 값은 실행 파일 경로 (#180).
-    켰는데 실행 파일이 없으면 조용히 파이썬으로 돌아가지 않고 멈춘다(어느 파서로 만든 결과인지 늘 분명하게)."""
-    v = os.environ.get("KLAW_RUST_XML", "").strip()
-    if v in ("", "0"):
-        return None
-    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "rust", "klaw-xml", "target", "release", "klaw-xml") if v == "1" else v
-    if not os.access(path, os.X_OK):
-        sys.exit(f"KLAW_RUST_XML={v}: 실행 파일이 없습니다 ({path}). rust/klaw-xml 에서 cargo build --release 를 먼저 하세요")
+    """parse 단계를 Rust 가 맡으면 klaw-xml 경로, 아니면 None (옛 이름, rust_stages 를 본다)."""
+    return rust_stages().get("parse", {}).get("klaw-xml")
+
+def _rust_dir(b):
+    """Rust 단계 사이에 주고받는 파일을 둘 임시 디렉터리(OUT 안, 빌드가 끝나면 지운다)."""
+    if b.rust_tmp is None:
+        import tempfile
+        os.makedirs(b.out, exist_ok=True)
+        b.rust_tmp = tempfile.mkdtemp(prefix=".rust-", dir=b.out)
+    return b.rust_tmp
+
+def _rust_run(cmd, **kw):
+    """실행 파일을 돌리고 표준 출력을 돌려준다. 실패하면 표준 오류를 붙여 멈춘다(파이썬으로 돌아가지 않음)."""
+    import subprocess
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kw)
+    if r.returncode != 0:
+        raise RuntimeError(f"{os.path.basename(cmd[0])} 실패 (rc {r.returncode}): {' '.join(cmd[1:])}\n{r.stderr[-4000:]}")
+    return r.stdout
+
+def _rust_jobs(b):
+    return str(b.jobs or os.cpu_count() or 1)
+
+def _write_jsonl(path, rows):
+    with open(path, "w", encoding="utf-8") as fo:
+        for r in rows:
+            fo.write(json.dumps(r, ensure_ascii=False) + "\n")
     return path
+
+def _rust_laws_jsonl(b):
+    """b.laws 를 한 줄에 법령 하나로 쓴다(한 번만). parse 뒤로 b.laws 는 바뀌지 않으므로 resolve 와 emit 이 함께 쓴다."""
+    if b.rust_laws is None:
+        b.rust_laws = _write_jsonl(os.path.join(_rust_dir(b), "laws.jsonl"), b.laws)
+    return b.rust_laws
 
 
 def _parse_xml_rust(bin_path, tasks, jobs, tmp_dir):
@@ -1516,6 +1579,8 @@ class Build:
         self.rep = self.typing = None  # stage_sem 이 채운다
         self.mods = []
         self.timings = []  # [(단계 이름, 초)]
+        self.rust = rust_stages()  # Rust 가 맡을 단계 (#180, 기본은 비어 있음 = 모두 파이썬)
+        self.rust_tmp = self.rust_laws = None
 
     def path(self, name):
         return os.path.join(self.out, name)
@@ -1613,7 +1678,7 @@ def stage_parse(b):
             miss_tasks.append((f, is_ctx, part))
 
     miss_results = {}
-    rust_bin = _rust_xml_bin() if miss_tasks else None
+    rust_bin = b.rust.get("parse", {}).get("klaw-xml") if miss_tasks else None
     if rust_bin:
         os.makedirs(b.out, exist_ok=True)
         for f, l, err in _parse_xml_rust(rust_bin, miss_tasks, a.jobs, b.out):
@@ -1676,9 +1741,37 @@ def stage_parse(b):
     nctx = sum(1 for l in laws if l.get("context"))
     print(f"[1 parse] {len(laws) - nctx}개 법령 + 문맥 전용 {nctx}개, 해석 실패 {len(bad)}, 법령ID 중복으로 건너뜀 {len(dup)}")
 
+def _resolve_rust(b):
+    """klaw-resolve 로 resolve(b.laws) 와 같은 (refs, deleg, junyong) 을 얻는다.
+    파이썬에서 junyong 의 원소는 refs 의 원소와 같은 dict 객체라서 check 가 refs 를 고치면 junyong 에도 보인다.
+    그래서 junyong 줄은 내용이 같은 refs 의 (처음) 객체로 바꿔 넣는다. 내용이 같은 두 인용은 check 가 똑같이 고친다."""
+    d = os.path.join(_rust_dir(b), "resolve")
+    _rust_run([b.rust["resolve"]["klaw-resolve"], "--jobs", _rust_jobs(b), "--out", d, _rust_laws_jsonl(b)])
+    with open(os.path.join(d, "junyong.jsonl"), encoding="utf-8") as fh:
+        jlines = fh.read().splitlines()
+    want, by_line, refs = set(jlines), {}, []
+    with open(os.path.join(d, "refs.jsonl"), encoding="utf-8") as fh:
+        for ln in fh:
+            r = json.loads(ln)
+            refs.append(r)
+            ln = ln.rstrip("\n")
+            if ln in want and ln not in by_line:
+                by_line[ln] = r
+    missing = [ln for ln in jlines if ln not in by_line]
+    if missing:
+        raise RuntimeError(f"klaw-resolve: refs 에 없는 준용 {len(missing)}개: {missing[0][:200]}")
+    junyong = [by_line[ln] for ln in jlines]
+    with open(os.path.join(d, "deleg.jsonl"), encoding="utf-8") as fh:
+        deleg = [json.loads(ln) for ln in fh]
+    print(f"[2 resolve] Rust 링커(klaw-resolve)로 법령 {len(b.laws)}개 풀음")
+    return refs, deleg, junyong
+
 def stage_resolve(b):
     """[2 resolve] 인용 링커. 다음 실행이 증분 판정에 쓸 state(원문 해시, 인용 간선)도 여기서 만든다."""
-    b.refs, b.deleg, b.junyong = resolve(b.laws, b.jobs)
+    if "resolve" in b.rust:
+        b.refs, b.deleg, b.junyong = _resolve_rust(b)
+    else:
+        b.refs, b.deleg, b.junyong = resolve(b.laws, b.jobs)
     refs = b.refs
     print(f"[2 resolve] 인용 {len(refs)}개 (코퍼스 밖 {sum(1 for r in refs if r['dst'] is None)}), 위임 문구 {len(b.deleg)}, 준용 {len(b.junyong)}")
     b.cur_state = {"sha256": {l["id"]: l["sha256"] for l in b.laws},
@@ -1735,7 +1828,17 @@ def stage_emit(b):
     """[4 emit] 구조 Lean 모듈 (Laws/, Refs/)."""
     if b.a.no_lean:
         return
-    b.mods = emit(b.laws, b.refs, b.faults, b.out)
+    if "emit" in b.rust:
+        # 입력: parse 뒤의 법령(resolve 와 같은 파일), check 가 고친 뒤의 인용, stage_check 가 쓴 faults.jsonl
+        d = _rust_dir(b)
+        refs_p = _write_jsonl(os.path.join(d, "refs.checked.jsonl"), b.refs)
+        b.mods = json.loads(_rust_run([b.rust["emit"]["klaw-emit"], "--laws", _rust_laws_jsonl(b), "--refs", refs_p,
+                                       "--faults", b.path("faults.jsonl"), "--out", b.out, "--kernel", LEAN_SRC,
+                                       "--jobs", _rust_jobs(b)]))
+        os.unlink(refs_p)
+        print("[4 emit] Rust(klaw-emit)로 구조 Lean 을 씀")
+    else:
+        b.mods = emit(b.laws, b.refs, b.faults, b.out)
     print(f"[4 emit] 구조 Lean 모듈 {len(b.mods)}개")
 
 def stage_tables(b):
@@ -1787,6 +1890,8 @@ def stage_norm_checks(b):
         return
     if b.rep is None:
         raise RuntimeError("norm_checks 단계는 sem 단계 뒤에만 돌 수 있다 (같은 Build 에서 sem 을 먼저 돌리세요)")
+    if "norm_checks" in b.rust:
+        return _norm_checks_rust(b)
     import ksemcheck as S, time, kfine
     t0 = time.time()
     conflicts, res_pairs, certs, qconf, dconf, fconf, st = S.run_checks(b.out, b.jobs)
@@ -1825,12 +1930,100 @@ def stage_norm_checks(b):
                 "conflict_group_schema": S.GROUP_SCHEMA})
     json.dump(rep, open(b.path("coverage.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1, default=list)
 
+def _norm_checks_rust(b):
+    """stage_norm_checks 를 klaw-norm(run_checks + group_conflicts)과 klaw-emit checks(emit_checks)로.
+    충돌·해소 쌍 목록은 파이썬 메모리에 올리지 않는다: 건수와 집계는 check_stats.json, 큰 그룹 셋은 conflict_groups.jsonl
+    에서 읽는다. 파이썬 emit_checks 는 받은 dict 에 lean·cover 를 넣고, 그 뒤에 *.jsonl 을 쓰므로 그 키가 파일에 남는다.
+    그래서 klaw-emit 이 낸 고침(--mutations)을 같은 순서로 파일 줄에 넣는다. typing(문장층)과 fines(kfine)는 파이썬이 만든다."""
+    import ksemcheck as S, time, kfine
+    t0 = time.time()
+    d = _rust_dir(b)
+    nd = os.path.join(d, "norm")
+    cmd = [b.rust["norm_checks"]["klaw-norm"], "check", "--shards", b.path("shards"), "--out", nd, "--jobs", _rust_jobs(b)]
+    if not b.a.no_lean:
+        cmd.append("--full")
+    _rust_run(cmd)
+    with open(os.path.join(nd, "check_stats.json"), encoding="utf-8") as fh:
+        st = json.load(fh)
+    typing = b.typing
+    fines = kfine.check_fines(b.laws, S.level_of, units)
+    print(f"[7 fine] 과태료 금액 {len(fines)}개 대조, 상한 초과 {sum(1 for f in fines if f['amount'] > f['cap'])}")
+    cg = {tuple(k.split("/")): v for k, v in st["conflict_counts"].items()}
+    print(f"[7 check] 규범 충돌 후보 {st['conflicts']} (상한 초과로 개수만 센 쌍 {st['capped_pairs']}), "
+          f"기본 논리·배타 조건으로 해소 {st['resolved']}, 수치 불일치 {st['quantity_conflicts']}, 정의 불일치 {st['definition_conflicts']}, "
+          f"법률유보 후보 {len(typing)}, 기한 모순 {st['farkas_conflicts']}  ({time.time()-t0:.0f}초)")
+    for (g, k, sc), v in sorted(cg.items()):
+        print(f"        {g} {k} {sc}: {v}")
+    top = []  # sorted(cgroups, key=-members)[:3] 과 같다(안정 정렬: 같은 건수면 앞의 것)
+    with open(os.path.join(nd, "conflict_groups.jsonl"), encoding="utf-8") as fh:
+        for i, ln in enumerate(fh):
+            G = json.loads(ln)
+            top = sorted(top + [(-G["members"], i, G)], key=lambda t: t[:2])[:3]
+    print(f"        조문 쌍 그룹 {st['conflict_groups']}개" + (" (큰 순: " + ", ".join(
+        S.pair_label(G) for _, _, G in top) + ")" if st["conflict_groups"] else ""))
+    gsz = {int(k): v for k, v in st["group_size"].items()}
+    print("        그룹 크기 분포: " + ", ".join(f"≥{k}: {v}" for k, v in sorted(gsz.items())))
+    muts = {}
+    if not b.a.no_lean:
+        ed = os.path.join(d, "emit_checks_in")
+        os.makedirs(ed, exist_ok=True)
+        for name, src in (("conflicts", "conflicts.full.jsonl"), ("certs", "certs.jsonl"), ("qconf", "quantity_conflicts.jsonl"),
+                          ("res_pairs", "resolved.full.jsonl"), ("farkas", "farkas_conflicts.jsonl")):
+            os.symlink(os.path.join(nd, src), os.path.join(ed, name + ".jsonl"))
+        _write_jsonl(os.path.join(ed, "typing.jsonl"), typing)
+        _write_jsonl(os.path.join(ed, "fines.jsonl"), fines)
+        mut = os.path.join(d, "mutations.jsonl")
+        res = json.loads(_rust_run([b.rust["norm_checks"]["klaw-emit"], "checks", "--in", ed, "--out", b.out, "--mutations", mut,
+                                    "--jobs", _rust_jobs(b)]))
+        b.mods += res["mods"]
+        print(f"        무모순 인증서 {res['certs_ok']}개 (원자가 많아 건너뜀 {res['certs_skipped']})")
+        print("        [7 check] Rust(klaw-norm, klaw-emit checks)로 검사하고 검사 Lean 을 씀")
+        with open(mut, encoding="utf-8") as fh:
+            for ln in fh:
+                name, i, kv = json.loads(ln)
+                muts.setdefault(name, {}).setdefault(i, {}).update(kv)  # 차례로 update 한 것과 키 자리·값이 같다
+    else:
+        print("        [7 check] Rust(klaw-norm)로 검사")
+    for name, rows in (("typing", typing), ("fines", fines)):
+        for i, kv in muts.get(name, {}).items():
+            rows[i].update(kv)
+    for name, fn in (("conflicts", "conflicts.jsonl"), ("res_pairs", "resolved.jsonl"), ("qconf", "quantity_conflicts.jsonl"),
+                     ("farkas", "farkas_conflicts.jsonl"), (None, "definition_conflicts.jsonl"), (None, "conflict_groups.jsonl")):
+        m = muts.get(name)
+        if not m:
+            os.replace(os.path.join(nd, fn), b.path(fn))
+            continue
+        with open(os.path.join(nd, fn), encoding="utf-8") as fi, open(b.path(fn), "w", encoding="utf-8") as fo:
+            for i, ln in enumerate(fi):
+                kv = m.get(i)
+                if kv:
+                    r = json.loads(ln)
+                    r.update(kv)
+                    ln = json.dumps(r, ensure_ascii=False) + "\n"
+                fo.write(ln)
+    dump_jsonl(b.path("typing.jsonl"), typing)
+    dump_jsonl(b.path("fines.jsonl"), fines)
+    rep = b.rep
+    rep.update({"conflicts": st["conflict_counts"], "resolved": st["resolved"],
+                "quantity_conflicts": st["quantity_conflicts"], "definition_conflicts": st["definition_conflicts"],
+                "typing_candidates": len(typing), "group_size": st["group_size"], "capped_pairs": st["capped_pairs"],
+                "conflict_group_schema": S.GROUP_SCHEMA})
+    json.dump(rep, open(b.path("coverage.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1, default=list)
+    if st.get("qual_order_ambiguous"):
+        print(f"        [주의] 한정어 순서가 갈리는 해소 쌍 {st['qual_order_ambiguous']}개 (Rust klaw-norm 은 처음 나온 순서, 파이썬은 집합 순서: #202)")
+
 def stage_shards(b):
     """[emit] 샤드: 생성 모듈을 SHARD_MODS 개씩 묶는다. 샤드마다 공리 감사를 따로 돌리므로 한 모듈이 환경 전체를
     불러오지 않고, lake 가 샤드를 병렬로 빌드한다. 감사 대상은 그 샤드가 (추이적으로) 불러온 KLawC 선언 전부다."""
     if b.a.no_lean:
         return
     mods = b.mods
+    if "shards" in b.rust:
+        mp = _write_jsonl(os.path.join(_rust_dir(b), "mods.json"), [mods])
+        shards = json.loads(_rust_run([b.rust["shards"]["klaw-emit"], "shards", "--mods", mp, "--out", b.out]))
+        print("[emit] Rust(klaw-emit shards)로 샤드를 씀")
+        print(f"[emit] Lean 모듈 {len(mods)}개, 샤드 {len(shards)}개 → {os.path.join(b.out, 'lean')}  (lake build 로 커널 검사, 바뀐 모듈만 다시 빌드)")
+        return
     core = [m for m in mods if m in ("KLawC.Core", "KLawC.Theories")]
     rest = [m for m in mods if m not in core]
     shards = []
@@ -1879,6 +2072,10 @@ def run_build(b, stages=STAGES):
                 stopped = name
                 break
     finally:
+        if getattr(b, "rust_tmp", None):
+            import shutil
+            shutil.rmtree(b.rust_tmp, ignore_errors=True)
+            b.rust_tmp = b.rust_laws = None
         if os.path.isdir(b.out):
             json.dump({"stages": [{"name": n, "seconds": s} for n, s in b.timings], "stopped_at": stopped,
                        "completed": stopped is not None or len(b.timings) == len(stages)},
