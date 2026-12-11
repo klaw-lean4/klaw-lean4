@@ -32,9 +32,13 @@ _DOT_RX = re.compile(r"[ㆍ·・‧]")
 # 「」 없는 법령명: 조 번호 바로 앞(끝 고정)의 한글 낱말들(공백 포함)로 법·령·규칙 따위로 끝난다.
 # 낱말은 '제1항' 같은 단위 번호로 시작하지 않는다. '구'(옛 판)와 '(… 개정되기 전의 것)' 은 따로 본다.
 _TOKEN = r"(?!제\s*\d)[가-힣ㆍ·][가-힣ㆍ·0-9]*"
+# 이름 끝은 낱말 안이든('…에관한법률') 띄어 쓴 낱말이든('…에 관한 법률') 법·법률·령·규칙·규정·조례
+_NAME_END = r"(?:(?<=법률)|(?<=법)|(?<=령)|(?<=규칙)|(?<=규정)|(?<=조례))"
 _BARE_TAIL_RX = re.compile(
-    r"(?P<old>(?<![가-힣])구\s+)?(?P<law>" + _TOKEN + r"(?:\s+" + _TOKEN + r"){0,6}?(?:법률|법|령|규칙|규정|조례))"
+    r"(?P<old>(?<![가-힣])구\s+)?(?P<law>" + _TOKEN + r"(?:\s+" + _TOKEN + r"){0,9}" + _NAME_END + r")"
     r"\s*(?P<paren>\([^()]{0,80}\)\s*)?$")
+# 판례·심판례가 줄여 쓰는 이름 → 코퍼스 이름 (줄임말 일반은 다루지 않는다: 원문 이름 그대로만)
+ALIAS = {"헌법": "대한민국헌법"}
 _ART_RX = re.compile(r"제\s*(?P<a>\d+)\s*조(?:\s*의\s*(?P<ab>\d+))?")
 _OLD_PAREN_RX = re.compile(r"(?:개정|폐지|제정)되기\s*전|전의\s*것")
 # 낱말 앞에 붙는 꾸밈말. '[1] 형법' 의 번호, '및 같은 법' 의 접속어는 법령명이 아니다.
@@ -77,7 +81,7 @@ def extract_bare(text):
     for seg in re.split(r"\s*/\s*|\[\d+\]", _clean(text)):
         law, old, pos = None, False, 0
         for m in _ART_RX.finditer(seg):
-            head = seg[pos:m.start()]
+            head = re.split(r"[,;]", seg[pos:m.start()])[-1]  # 앞 인용과의 쉼표 뒤만: 이름은 쉼표를 넘지 않는다
             b = _BARE_TAIL_RX.search(head)
             if b:
                 name = _LEAD_RX.sub("", b.group("law")).strip()
@@ -99,17 +103,26 @@ def extract_quoted(text):
     out, last = [], None
     t = _clean(text)
     for m in klawc.CITE.finditer(t):
+        rel = False
         if m.group("law"):
             last = m.group("law").strip()
             law = last
         elif m.group("rel") and re.match(r"(?:같은|동)\s?법$", m.group("rel").strip()) and last:
-            law = last
+            law, rel = last, True
         else:
             continue
         prev = t[max(0, m.start() - 60):m.start()]
         old = bool(re.search(r"(?<![가-힣])구\s*$", prev)) or bool(_OLD_PAREN_RX.search(t[m.start():m.start() + 120].split("제", 1)[0]))
-        out.append((law, old, klawc.artnum(m.group("a"), m.group("ab") or ""), t[max(0, m.start() - 20):m.end()]))
+        out.append((law, old, klawc.artnum(m.group("a"), m.group("ab") or ""), t[max(0, m.start() - 20):m.end()], rel))
     return out
+
+
+def doc_date(s):
+    """문서 날짜 YYYYMMDD. 단기(檀紀) 연도(예: 4288 = 1955)는 서기로 바꾼다. 날짜가 아니면 ''."""
+    d = klawc.ymd(s)
+    if d and int(d[:4]) > 3000:
+        d = f"{int(d[:4]) - 2333:04d}{d[4:]}"
+    return d
 
 
 def case_check(dirs, laws):
@@ -138,21 +151,21 @@ def case_check(dirs, laws):
             doc_id = (fields.get("판례정보일련번호") or fields.get("법령해석례일련번호")
                       or fields.get("행정심판례일련번호") or os.path.basename(f)).strip()
             case_no = (fields.get("사건번호") or fields.get("안건번호") or "").strip()
-            date = klawc.ymd(fields.get(date_tag, ""))
+            date = doc_date(fields.get(date_tag, ""))
             text = "\n".join(fields.get(t, "") for t in cite_tags)
-            cites = extract_bare(text) if bare else extract_quoted(text)
+            cites = [c + (False,) for c in extract_bare(text)] if bare else extract_quoted(text)
             if cites:
                 s["docs_with_cites"] += 1
             seen = set()
-            for law_name, old, code, quote in cites:
+            for law_name, old, code, quote, rel in cites:
                 key = (name_key(law_name), code, old)
                 if key in seen:
                     continue
                 seen.add(key)
                 s["cites"] += 1
-                k = name_key(law_name)
+                k = name_key(ALIAS.get(law_name.strip(), law_name))
                 row = {"kind": kind, "doc": doc_id, "case": case_no, "date": date, "law_name": law_name,
-                       "art": code, "old": old, "quote": quote.strip()}
+                       "art": code, "old": old, "quote": quote.strip(), **({"via_same_law": True} if rel else {})}
                 l = byname.get(k) if k not in dup else None
                 if l is None:
                     row["link"] = "ambiguous" if k in dup else "unlinked"
@@ -167,7 +180,9 @@ def case_check(dirs, laws):
                 s["linked_" + row["link"]] += 1
                 eff = klawc.ymd(l.get("effective", ""))
                 if row["link"] != "live":
-                    if old:
+                    if rel:
+                        s["missing_via_same_law"] += 1     # '같은 법' 이 가리키는 법령은 본문만으로 확정할 수 없다
+                    elif old:
                         s["missing_old_version"] += 1      # '구 …법' 이나 '개정되기 전의 것': 옛 판을 인용했다
                     elif not date or not eff or date < eff:
                         s["missing_version_unknown"] += 1  # 문서 날짜에 시행 중이던 판을 현행 원문으로 알 수 없다

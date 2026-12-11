@@ -749,7 +749,12 @@ assert _eb("구 근로기준법(1997. 3. 13. 법률 제5305호로 폐지되기 �
     ("근로기준법", True, 27000), ("근로기준법 시행령", False, 5002)]     # '구 …(…전의 것)' 은 옛 판, 괄호 속 '제5305호' 는 조가 아님
 assert _eb("민사소송법 제202조, 같은 법 시행규칙 제3조, 제4조") == [("민사소송법", False, 202000), ("민사소송법 시행규칙", False, 3000), ("민사소송법 시행규칙", False, 4000)]
 assert _eb("부동산등기법 제14조 제1항 제2호, 동법 제15조") == [("부동산등기법", False, 14000), ("부동산등기법", False, 15000)]
-_eq = lambda t: [(n, o, c) for n, o, c, _ in kcase.extract_quoted(t)]
+_eq = lambda t: [(n, o, c) for n, o, c, _, _r in kcase.extract_quoted(t)]
+# 띄어 쓴 긴 법령명('… 관한 법률')과 쉼표 뒤 새 이름, 단기 날짜, '같은 법' 표시 (실데이터 표본 대조에서 찾음)
+assert _eb("민사집행법 제280조, 채무자 회생 및 파산에 관한 법률 제355조 제1항, 제359조") == [
+    ("민사집행법", False, 280000), ("채무자 회생 및 파산에 관한 법률", False, 355000), ("채무자 회생 및 파산에 관한 법률", False, 359000)]
+assert kcase.doc_date("42880617") == "19550617" and kcase.doc_date("20210301") == "20210301"
+assert [r for *_x, r in kcase.extract_quoted("「갑법」 제1조, 같은 법 제2조")] == [False, True]
 assert _eq("「갑법」 제48조제1항 및 「을법」 제3조, 같은 법 제53조, 이 법 제2조") == [("갑법", False, 48000), ("을법", False, 3000), ("을법", False, 53000)]
 assert _eq("구 「갑법」(2010. 12. 27. 법률 제10408호로 개정되기 전의 것) 제94조") == [("갑법", True, 94000)]
 assert kcase.name_key("초ㆍ중등교육법") == kcase.name_key("초·중등 교육법")   # 가운뎃점 글자와 공백 (#179)
@@ -757,13 +762,15 @@ _X = {"prec": '<PrecService><판례정보일련번호>{id}</판례정보일련�
       "expc": '<ExpcService><법령해석례일련번호>{id}</법령해석례일련번호><안건번호>{no}</안건번호><해석일자>{d}</해석일자><안건명>{c}</안건명></ExpcService>',
       "decc": '<PrecService><행정심판례일련번호>{id}</행정심판례일련번호><사건번호>{no}</사건번호><의결일자>{d}</의결일자><재결요지>{c}</재결요지></PrecService>'}
 _cl = [dict(L("71", "대조시험법", [A(1000, "제1조"), dict(A(2000, "제2조 삭제"), deleted=True)]), effective="20200101"),
+       dict(L("70", "대한민국헌법", [A(1000, "제1조")]), effective="19880225"),
        dict(L("72", "대조시험법 시행령", [A(1000, "제1조")]), effective="20200101")]
 with _tf3.TemporaryDirectory() as _td:
     docs = [("prec", "1", "가1", "20210301", "대조시험법 제1조, 제2조, 제9조"),          # 살아 있음, 삭제, 없음(시행 뒤) → 신호 2
             ("prec", "2", "가2", "20190301", "대조시험법 제9조"),                          # 현행 판보다 앞: 판 모름
             ("prec", "3", "가3", "20210301", "구 대조시험법(2019. 1. 1. 법률 제1호로 개정되기 전의 것) 제9조"),  # 옛 판
             ("expc", "4", "21-1", "20210301", "「대조시험법 시행령」 제1조 및 「없는법」 제3조"),   # 이음 1, 코퍼스 밖 1
-            ("decc", "5", "2021-1", "20210301", "「대조시험법」 제7조에 따른 처분")]               # 신호 1
+            ("decc", "5", "2021-1", "20210301", "「대조시험법」 제7조에 따른 처분, 같은 법 제8조"),  # 신호 1, '같은 법' 은 신호 없음
+            ("prec", "6", "가6", "20210301", "헌법 제1조")]                                    # 헌법 → 대한민국헌법
     for k, i, no, d, c in docs:
         os.makedirs(os.path.join(_td, k), exist_ok=True)
         open(os.path.join(_td, k, f"{i}.xml"), "w", encoding="utf-8").write(_X[k].format(id=i, no=no, d=d, c=c))
@@ -771,7 +778,8 @@ with _tf3.TemporaryDirectory() as _td:
 assert sorted((f["source"], f["art"]) for f in _cf) == [("decc", 7000), ("prec", 2000), ("prec", 9000)], _cf
 assert all(f["grade"] == "M" and f["kind"] == "caseCiteMissing" for f in _cf)
 assert "삭제돼 있다" in next(f["msg"] for f in _cf if f["art"] == 2000) and "(시행 20200101)" in _cf[0]["msg"]
-assert _cst["prec"]["missing_version_unknown"] == 1 and _cst["prec"]["missing_old_version"] == 1 and _cst["prec"]["linked_live"] == 1
+assert _cst["prec"]["missing_version_unknown"] == 1 and _cst["prec"]["missing_old_version"] == 1 and _cst["prec"]["linked_live"] == 2
+assert _cst["decc"]["missing_via_same_law"] == 1
 assert _cst["expc"]["unlinked"] == 1 and _cst["expc"]["linked_live"] == 1
 assert {r["link"] for r in _rows} == {"live", "deleted", "absent", "unlinked"}
 print("ok15")  # ok11·12 는 #139, ok13·14 는 #141·#142 브랜치
