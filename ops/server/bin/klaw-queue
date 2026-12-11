@@ -30,7 +30,19 @@ if [ -z "$LOCK" ]; then
 fi
 INFO="$LOCK.holder"
 TICKETS="$LOCK.wait"
+AGE_SEC="${QUEUE_AGE_SEC:-3600}"   # 기다린 시간이 이만큼 지날 때마다 우선순위가 한 단계 오른다(굶주림 막기)
 PAUSE="$LOCK.pause"    # 이 파일이 있으면 새 일을 받지 않고 기다린다(klaw-status 가 메모리 위험일 때 만든다)   # 기다리는 일 표: 파일 이름 <우선순위>.<대기 시작 ns>.<pid>, 내용은 계정과 이름
+
+# 살아 있는 표를 실제 순서(우선순위 - 기다린 시간/AGE_SEC, 같으면 먼저 온 순)로 출력한다.
+order_tickets() {
+  local now t p ns
+  now=$(date +%s)
+  for t in $(ls "$TICKETS" 2>/dev/null); do
+    kill -0 "${t##*.}" 2>/dev/null || { rm -f "$TICKETS/$t" 2>/dev/null; continue; }
+    p=${t%%.*}; ns=${t#*.}; ns=${ns%%.*}
+    echo "$(( p * AGE_SEC - (now - ns / 1000000000) )) $ns $t"
+  done | sort -n -k1,1 -k2,2 | awk '{print $3}'
+}
 
 usage() { echo "쓰기: klaw-queue [--mem 36G] [--name 설명] [--no-wait] -- 명령 [인자...] | --status | --help" >&2; }
 case "${1:-}" in -h|--help) usage; exit 0 ;; esac
@@ -42,8 +54,8 @@ if [ "${1:-}" = "--status" ]; then
     echo "사용 중: $(cat "$INFO" 2>/dev/null || echo '(정보 없음: 이 도구 밖에서 잡음)')"
   fi
   [ -e "$PAUSE" ] && echo "  새 일 받지 않음: $(cat "$PAUSE" 2>/dev/null)"
-  for t in $(ls "$TICKETS" 2>/dev/null | sort -t. -k1,1n -k2,2n); do
-    kill -0 "${t##*.}" 2>/dev/null && echo "  기다림 p${t%%.*}: $(cat "$TICKETS/$t" 2>/dev/null)"
+  for t in $(order_tickets); do
+    echo "  기다림 p${t%%.*}: $(cat "$TICKETS/$t" 2>/dev/null)"
   done
   exit 0
 fi
@@ -87,12 +99,13 @@ if ! flock -n 9; then
   trap 'rm -f "$TK"' EXIT
   while :; do
     if [ -e "$PAUSE" ]; then sleep 30; continue; fi
-    best=""
-    for t in $(ls "$TICKETS" 2>/dev/null | sort -t. -k1,1n -k2,2n); do
-      if kill -0 "${t##*.}" 2>/dev/null; then best="$t"; break; fi
-      rm -f "$TICKETS/$t" 2>/dev/null   # 끝난(죽은) 일의 표
-    done
+    best=$(order_tickets | head -1)
     if [ -z "$best" ] || [ "$TICKETS/$best" = "$TK" ]; then
+      # 우선순위 상속: 내가 지금 잡고 있는 일보다 앞서면, 그 일이 빨리 끝나도록 CPU·IO 가중치를 기본값으로 올린다
+      read -r hprio hunit _ < "$LOCK.holder.meta" 2>/dev/null
+      if [ -n "${hunit:-}" ] && [ "${hprio:-5}" -gt "$PRIO" ] && [ "${boosted:-}" != "$hunit" ]; then
+        systemctl --user set-property --runtime "$hunit" CPUWeight=100 IOWeight=100 2>/dev/null && boosted=$hunit
+      fi
       # 기다리던 flock 이 신호로 끊기면 잠금 없이 다음 줄로 가지 않는다 (#183)
       flock -w 5 9; rc=$?
       [ $rc = 0 ] && break
@@ -104,12 +117,17 @@ if ! flock -n 9; then
   rm -f "$TK"
 fi
 ( umask 002; printf '%s %s (%s, 시작 %s)\n' "$(id -un)" "$NAME" "pid $$" "$(date '+%F %T')" > "$INFO" ) 2>/dev/null
-trap ': > "$INFO" 2>/dev/null' EXIT
+UNIT="klaw-queue-$$"
+( umask 002; printf '%s %s.scope\n' "$PRIO" "$UNIT" > "$LOCK.holder.meta" ) 2>/dev/null
+trap ': > "$INFO" 2>/dev/null; : > "$LOCK.holder.meta" 2>/dev/null' EXIT
 
 # 로그인 세션 밖(에이전트 셸, cron)에서는 사용자 버스 주소가 비어 systemd-run --user 가 실패한다 (#176)
 : "${XDG_RUNTIME_DIR:=/run/user/$(id -u)}"
 : "${DBUS_SESSION_BUS_ADDRESS:=unix:path=$XDG_RUNTIME_DIR/bus}"
 export XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
-systemd-run --user --scope --quiet --collect \
+# CPU·IO 가중치를 낮춰(기본 100 → 20) 대화형 세션과 봇이 빌드에 밀리지 않게 한다. 빌드만 돌 때는 CPU 를 다 쓴다
+# (가중치는 경쟁할 때의 몫일 뿐이다). 더 앞선 일이 기다리면 위의 우선순위 상속이 100 으로 올린다.
+systemd-run --user --scope --quiet --collect --unit="$UNIT" \
   -p MemoryMax="$MEM" -p MemorySwapMax=0 \
+  -p CPUWeight="${QUEUE_CPU_WEIGHT:-20}" -p IOWeight="${QUEUE_IO_WEIGHT:-20}" \
   --description="klaw-queue: $NAME" -- "$@"
