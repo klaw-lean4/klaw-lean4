@@ -3,13 +3,14 @@ id: numeric-checks
 order: 10
 lang: en
 title: Numeric Checks
-summary: How klaw verifies numeric intervals, fine ceilings, deadline contradictions, progressive brackets, delegation caps, and traces fine-table ceilings to individual rows.
-updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+summary: How klaw verifies numeric intervals, fine ceilings, deadline contradictions, progressive brackets, delegation caps, statute-of-limitations tables, and traces fine-table ceilings to individual rows.
+updated: 2026-12-12
+basis_commit: eca5ec68aff8
 sources:
   - ksem/ksemcheck.py
   - ksem/kfine.py
   - ksem/kcap.py
+  - ksem/klimit.py
   - ksem/ktax.py
   - ksem/karith.py
   - ksem/analysis.py
@@ -18,6 +19,7 @@ sources:
   - lean/KLawC/Core/Farkas.lean
   - lean/KLawC/Core/Bracket.lean
   - lean/KLawC/Core/Cap.lean
+  - lean/KLawC/Core/Limitation.lean
 keywords:
   - numeric mismatch
   - interval
@@ -63,3 +65,9 @@ For boxed tax/rate tables in article bodies, `ktax.py` checks: (1) `adjacent` (p
 ## 5. Delegation Caps (`kcap.py`, `Core/Cap.lean`)
 
 Pairs `"prescribed by Presidential Decree within cap W"` in an Act with `"prescribed by Presidential Decree means V"` in the Decree (same kind: ratio or KRW). Lean cross-multiplies `(vn/vd)` vs `(cn/cd)` via `Item.within`, proving `kept_ok` (`all_ok`) or `over_k` (`over_upper` / `under_lower`).
+
+## 6. Statute-of-Limitations Tables (`klimit.py`, `Core/Limitation.lean`)
+
+Reads tables like Criminal Procedure Act Art. 249(1) ("crimes punishable by imprisonment with a maximum of 10 years or more: 10 years"). Tables are found by their lead sentence, not by name, so the Military Court Act Art. 291(1) is read too. Each row is a list of groups (one "maximum N years or more / less than" modifier plus a list of penalty kinds). Two things the text does not settle stay as parameters: whether the modifier also covers kinds without a maximum (row 5 "maximum 10 years or more of suspension of qualifications or fine"; reading R2 leaves fines uncovered, R1 gives fines 5 years), and overlapping rows (rows 4 and 5 both match a 3-year maximum; `periods` lists every literal match, `spec` takes the narrowest matching group per penalty kind). Penalty clauses ("... shall be punished by ...") in Acts are read into penalty lists, with two readings for "N years or less of imprisonment or imprisonment without labor"; the heaviest penalty follows Criminal Act Arts. 41 and 50, and the Art. 41 order is re-read from the source (`kernelOrderDrift` if it differs). Special limitation periods ("notwithstanding Art. 249(1), 10 years") are listed next to the general period of their target crimes (`override`), without judgment.
+
+Lean: `fits_clip` (cutting the maximum at the table bound `M` preserves every match) and `forall_of_all` turn "for every penalty" into a finite `decide` over `allPens M`; `InclRel.sound`, `specDefined_all`, `sameAs_all`, `uncovered_kind`, `heaviest`, `crime`. The generated `Limitations.lean` has per-table `specDefined`, overlap witnesses, uncovered kinds (e.g. forfeiture of qualifications; fines under R2), `same_`/`diff_` between tables, and `sigs_ok` for every penalty signature. `check.sh` step 6bc runs `tests/samples/sample_limit/` and a broken copy (row 4 changed to 6 years) that must yield a counterexample. Not covered: Art. 253-2 ("crimes of killing a person punishable by death") depends on the elements of the crime, and starting points, suspensions and evidence-based extensions depend on facts.

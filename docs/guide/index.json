@@ -320,12 +320,12 @@
     "en": "docs/guide/en/06-pipeline.md"
    },
    "updated": {
-    "ko": "2026-12-11",
-    "en": "2026-12-11"
+    "ko": "2026-12-12",
+    "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "08aab403ff3c",
-    "en": "08aab403ff3c"
+    "ko": "eca5ec68aff8",
+    "en": "eca5ec68aff8"
    },
    "sources": [
     "compiler/README.md",
@@ -522,33 +522,35 @@
     "en": "Numeric Checks"
    },
    "summary": {
-    "ko": "수치 구간 불일치, 과태료 상한, 기한 모순(Farkas 인증서), 누진 구간표, 위임 한도 다섯 가지 수치 검사와 별표 과태료의 행별 근거 추적을 설명합니다.",
-    "en": "How klaw verifies numeric intervals, fine ceilings, deadline contradictions, progressive brackets, delegation caps, and traces fine-table ceilings to individual rows."
+    "ko": "수치 구간 불일치, 과태료 상한, 기한 모순(Farkas 인증서), 누진 구간표, 위임 한도, 공소시효 표 여섯 가지 수치 검사와 별표 과태료의 행별 근거 추적을 설명합니다.",
+    "en": "How klaw verifies numeric intervals, fine ceilings, deadline contradictions, progressive brackets, delegation caps, statute-of-limitations tables, and traces fine-table ceilings to individual rows."
    },
    "files": {
     "ko": "docs/guide/ko/10-numeric-checks.md",
     "en": "docs/guide/en/10-numeric-checks.md"
    },
    "updated": {
-    "ko": "2026-12-10",
-    "en": "2026-12-10"
+    "ko": "2026-12-12",
+    "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "2d5c41d4b3e9",
-    "en": "2d5c41d4b3e9"
+    "ko": "eca5ec68aff8",
+    "en": "eca5ec68aff8"
    },
    "sources": [
     "ksem/analysis.py",
     "ksem/karith.py",
     "ksem/kcap.py",
     "ksem/kfine.py",
+    "ksem/klimit.py",
     "ksem/ksemcheck.py",
     "ksem/ktax.py",
     "lean/KLawC/Core/Arith.lean",
     "lean/KLawC/Core/Bracket.lean",
     "lean/KLawC/Core/Cap.lean",
     "lean/KLawC/Core/Farkas.lean",
-    "lean/KLawC/Core/Fine.lean"
+    "lean/KLawC/Core/Fine.lean",
+    "lean/KLawC/Core/Limitation.lean"
    ],
    "keywords": {
     "ko": [
@@ -591,8 +593,8 @@
     "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "7e654a0ae39f",
-    "en": "7e654a0ae39f"
+    "ko": "eca5ec68aff8",
+    "en": "eca5ec68aff8"
    },
    "sources": [
     "lean/KLawC.lean",
@@ -607,6 +609,7 @@
     "lean/KLawC/Core/Farkas.lean",
     "lean/KLawC/Core/Fine.lean",
     "lean/KLawC/Core/Level.lean",
+    "lean/KLawC/Core/Limitation.lean",
     "lean/KLawC/Core/OpenTexture.lean",
     "lean/KLawC/Core/Readings.lean",
     "lean/KLawC/Core/Refs.lean",
@@ -1180,6 +1183,9 @@
    "quickstart-and-ops",
    "structure-checks"
   ],
+  "ksem/klimit.py": [
+   "numeric-checks"
+  ],
   "ksem/knp.py": [
    "sentence-layer"
   ],
@@ -1271,6 +1277,10 @@
   "lean/KLawC/Core/Level.lean": [
    "law-basics",
    "lean-kernel"
+  ],
+  "lean/KLawC/Core/Limitation.lean": [
+   "lean-kernel",
+   "numeric-checks"
   ],
   "lean/KLawC/Core/OpenTexture.lean": [
    "lean-kernel",

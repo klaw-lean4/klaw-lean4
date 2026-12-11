@@ -5,6 +5,8 @@ Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
 ## 2026-12-12
 
+- [파이프라인·수치 검사·Lean 커널(한·영) / pipeline, numeric checks, Lean kernel] 공소시효 표 검사(`klimit.py`, `Core/Limitation.lean`, `[4f limit]`)를 더했습니다. (#210)
+- [pipeline, numeric checks, Lean kernel] Added the statute-of-limitations table check (`klimit.py`, `Core/Limitation.lean`, `[4f limit]`). (#210)
 - [구조 검사·Lean 커널·등급과 출력(한·영) / structure checks, Lean kernel, grades and outputs] 문언 신호 다섯 종류, `Core/Calendar.lean`, `penalty_targets.jsonl`을 더했습니다. (#141, #142)
 
 ## 2026-12-11

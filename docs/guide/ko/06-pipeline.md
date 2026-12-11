@@ -4,8 +4,8 @@ order: 6
 lang: ko
 title: 파이프라인 한 바퀴
 summary: 원문 XML이 Lean 정리가 되기까지의 파이프라인, 모든 원문 유형의 XML 감사, 전체 스냅샷 빌드·부분 슬라이스 실행을 설명합니다.
-updated: 2026-12-11
-basis_commit: 08aab403ff3c
+updated: 2026-12-12
+basis_commit: eca5ec68aff8
 sources:
   - ksem/klawc.py
   - ksem/kbuild.py
@@ -59,7 +59,7 @@ klaw는 프로그래밍 언어의 컴파일러와 같은 모양을 하고 있습
 | `ksem/ksem.py` | 5단계의 문장 분석: 렉서, 격자 태거, 문법, Earley 파서, 의미 평가 |
 | `ksem/ksemcheck.py` | 5~7단계 지휘: 모든 문장을 IR로, 커버리지 측정, 의미 검사, 검사용 Lean 생성 |
 | `ksem/knp.py` | 명사구 층: 주체·대상 명사구를 형태소 단위로 다시 분석 |
-| `ksem/kfine.py`, `kcap.py`, `ktax.py`, `karith.py` | 과태료 상한, 위임 한도, 누진 구간표, 산술식 |
+| `ksem/kfine.py`, `kcap.py`, `ktax.py`, `karith.py`, `klimit.py` | 과태료 상한, 위임 한도, 누진 구간표, 산술식, 공소시효 표와 법정형 |
 
 ## 1. [1 parse] 원문 XML을 조문 나무로
 
@@ -133,10 +133,11 @@ klaw는 프로그래밍 언어의 컴파일러와 같은 모양을 하고 있습
 - 손으로 쓴 커널(`lean/KLawC/Core`, `Theories`)을 생성 프로젝트에 그대로 복사합니다(`kernel_tree`). `lean/KLawC`가 커널의 유일한 원본입니다.
 - 모듈을 400개씩 샤드(`Shards/S*.lean`)로 묶고 샤드마다 공리 감사를 둡니다.
 
-같은 단계에서 문장층과 별도로 도는 검사 두 가지가 있습니다. `--no-sem`을 주어도 돕니다.
+같은 단계에서 문장층과 별도로 도는 검사가 있습니다. `--no-sem`을 주어도 돕니다.
 
 - `[4b tax]`: 조문 본문 속 누진 구간표(세율표 등)를 읽어 구간이 이어지는지, 경계에서 값이 같은지 확인 (`ksem/ktax.py`, 출력 `brackets.jsonl`, Lean `Brackets/`)
 - `[4c cap]`: "100분의 30의 범위에서 대통령령으로 정하는 비율" 같은 위임 한도와 시행령 값을 짝지어 비교 (`ksem/kcap.py`, 출력 `caps.jsonl`, Lean `Caps.lean`)
+- `[4f limit]`: 공소시효 표를 읽어 호 겹침·수식 읽기 갈림·표끼리 동치를 보고, 법률 벌칙의 법정형과 공소시효 특례를 잇기 (`ksem/klimit.py`, 출력 `limitation.jsonl`, Lean `Limitations.lean`)
 
 10장에서 다룹니다.
 

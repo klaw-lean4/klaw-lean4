@@ -5,7 +5,7 @@ lang: en
 title: Inside the Lean Kernel
 summary: A file-by-file tour of the hand-written Lean kernel in lean/KLawC/—Core definitions, Theories general theorems, AuditCmd/Audit, and the Yaksa example.
 updated: 2026-12-12
-basis_commit: 7e654a0ae39f
+basis_commit: eca5ec68aff8
 sources:
   - lean/KLawC.lean
   - lean/KLawC/Core.lean
@@ -19,6 +19,7 @@ sources:
   - lean/KLawC/Core/Bracket.lean
   - lean/KLawC/Core/Cap.lean
   - lean/KLawC/Core/Calendar.lean
+  - lean/KLawC/Core/Limitation.lean
   - lean/KLawC/Core/Readings.lean
   - lean/KLawC/Core/OpenTexture.lean
   - lean/KLawC/Theories/Fit.lean
@@ -54,6 +55,7 @@ keywords:
 - **`Core/Bracket.lean`**: `Row`, `Row.scaled`, `Row.wf`, `adjacent`, `agreeAt`, `Table.ok`, `Table.ok_sound`, `jump_sound`, `gap_sound`.
 - **`Core/Cap.lean`**: `Item`, `Item.wf`, `Item.within`, `Item.ok`, `all_ok`, `over_upper`, `under_lower`.
 - **`Core/Calendar.lean`**: `leap`, `daysIn` (non-recursive match on the month), `Date.valid`, `valid_false_of_month`, `valid_false_of_gt`; generated `Dates.lean` closes `Date.valid y m d = false` by `decide` for each invalid date found in the source.
+- **`Core/Limitation.lean`**: `Pen`, `Group`, `Row`, `periods`, `spec`, `heaviest`, `fits_clip`, `forall_of_all`, `InclRel.sound`, `specDefined_all`, `sameAs_all`, `uncovered_kind`; cuts the maximum term at the table bound so "for every penalty" becomes a finite check. `Kind.rank` (Criminal Act Arts. 41 and 50) carries `-- REVIEW: #210`.
 - **`Core/Readings.lean`**: `forall_readings` (`List.all` → `∀ r ∈ rs`) and `exists_reading` (`List.any` → `∃ r ∈ rs`).
 - **`Core/OpenTexture.lean`**: `Term` label; the **only** file where `opaque` is permitted (`check.sh` step 2).
 

@@ -5,7 +5,7 @@ lang: ko
 title: Lean 커널 정리 해설
 summary: lean/KLawC 아래 손으로 쓴 Lean 파일을 하나씩 열어, 각 정의와 일반 정리가 쉬운 말로 무엇을 말하는지, 생성 코드가 그것을 어떻게 쓰는지 설명합니다.
 updated: 2026-12-12
-basis_commit: 7e654a0ae39f
+basis_commit: eca5ec68aff8
 sources:
   - lean/KLawC.lean
   - lean/KLawC/Core.lean
@@ -19,6 +19,7 @@ sources:
   - lean/KLawC/Core/Bracket.lean
   - lean/KLawC/Core/Cap.lean
   - lean/KLawC/Core/Calendar.lean
+  - lean/KLawC/Core/Limitation.lean
   - lean/KLawC/Core/Readings.lean
   - lean/KLawC/Core/OpenTexture.lean
   - lean/KLawC/Theories/Fit.lean
@@ -60,6 +61,7 @@ lean/KLawC/
 │   ├── Bracket.lean       누진 구간표
 │   ├── Cap.lean           위임 한도
 │   ├── Calendar.lean      그레고리력 날짜
+│   ├── Limitation.lean    공소시효 표
 │   ├── Readings.lean      '모든 읽기', '어떤 읽기'
 │   └── OpenTexture.lean   열린 개념 (opaque 허용 유일한 파일)
 ├── Theories/              한 번 증명해 두는 일반 정리
@@ -200,6 +202,10 @@ klaw 의미 검사의 중심입니다(3장, 9장).
 ## Core/Calendar.lean — 그레고리력 날짜
 
 7장 7절의 `invalidDate`에 씁니다. `leap`(윤년), `daysIn`(달마다 날 수, 재귀 없는 match), `Date.valid`, 정리 `valid_false_of_month`, `valid_false_of_gt`. 생성 모듈 `Dates.lean`은 원문에 나온 날짜마다 `Date.valid y m d = false`를 `decide`로 닫습니다.
+
+## Core/Limitation.lean — 공소시효 표
+
+10장 7절에서 설명했습니다. `Pen`, `Group`, `Row`, `periods`, `spec`, `heaviest`, 정리 `fits_clip`, `forall_of_all`, `InclRel.sound`, `specDefined_all`, `sameAs_all`, `uncovered_kind`. 장기를 표의 경계에서 잘라 '모든 형에서'를 유한 검사로 닫습니다. `Kind.rank`(형법 제41조·제50조의 경중)에는 사람 확인 표시 `-- REVIEW: #210`이 있습니다.
 
 ## Core/Readings.lean — 읽기는 매개변수
 
