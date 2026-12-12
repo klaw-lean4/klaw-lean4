@@ -33,7 +33,6 @@ try:
     for f in glob.glob(os.path.join(SAMPLE, "*.xml")):
         shutil.copy(f, src)
     out = os.path.join(tmp, "out")
-    N = len(glob.glob(os.path.join(src, "*.xml")))  # 견본 수는 세어서 쓴다 (#195: 견본을 더하면 깨졌다)
     args = ["all", "--raw", src, "--out", out, "--incremental", "--no-lean"]
 
     b = klawc.Build(klawc.make_parser().parse_args(args))
