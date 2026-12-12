@@ -11,6 +11,7 @@
 
 mod conv;
 mod kmem;
+mod knpcache;
 mod pickle;
 mod pyjson;
 
@@ -1340,9 +1341,9 @@ fn stage_sem(b: &mut Build) -> R<bool> {
         c.extend(["--knp-templates".into(), ps(&tp), "--chains-out".into(), ps(&chp)]);
         tail(&mut c, &r1);
         run(&c.iter().map(|x| x.as_str()).collect::<Vec<_>>())?;
-        // 다시 분석한 법령에서 부른 글의 템플릿을 _knp_cache.pkl 에 더한다(파이썬 피클이라 작은 파이썬 조각)
-        let tps = ps(&tp);
-        b.env.py(&["knp-save", "--out", &b.a.out, "--templates", &tps], None)?;
+        // 다시 분석한 법령에서 부른 글의 템플릿을 _knp_cache.pkl 에 더한다: 옛 피클은 흘려 옮기고 열쇠만 쥔다(knpcache.rs)
+        let ver = vec![py_str(b.env.pv("kiwi_version")), py_str(b.env.pv("knp_hash"))];
+        knpcache::add(&Path::new(&b.a.out).join("sem").join("_knp_cache.pkl"), &tp, &ver).map_err(e("_knp_cache.pkl"))?;
         let rep1 = read_json(&r1)?;
         println!("[5 sem] Rust 문장층(klaw-sem)으로 법령 {}개", s(&rep1, "laws"));
         (rep1.clone(), rep1)
@@ -1730,6 +1731,21 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().map(|x| x.as_str()) == Some("knp-add") {
+        // klaw-build knp-add CACHE TEMPLATES KIWI_VERSION KNP_HASH: _knp_cache.pkl 에 템플릿 줄을 흘려 덧붙임(시험·측정용)
+        if argv.len() != 5 {
+            eprintln!("usage: klaw-build knp-add CACHE TEMPLATES KIWI_VERSION KNP_HASH");
+            std::process::exit(2);
+        }
+        match knpcache::add(Path::new(&argv[1]), Path::new(&argv[2]), &argv[3..5]) {
+            Ok((n, kept)) => println!("{{\"added\": {n}, \"kept_old\": {kept}}}"),
+            Err(x) => {
+                eprintln!("knp-add: {x}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let a = parse_args(&argv);
     let env = match env_setup(&a) {
         Ok(x) => x,

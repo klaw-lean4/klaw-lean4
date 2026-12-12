@@ -7,6 +7,7 @@
   kbuild       견본으로 만든 가짜 스냅샷에 kbuild.py full 을 KLAW_DRIVER=python·rust 로(rust 는 두 번: 증분 무변경)
   corpus-law   스냅샷 law 30번째마다 + admrul 60번째마다 (--detc 없이, --date 스냅샷 날짜)
   corpus-ordin 스냅샷 ordin 300번째마다 + 문맥 law 전체 (corpus-* 는 KLAW_SNAP 에 스냅샷 폴더를 준다)
+  knp-full     KLAW_KNP_FULL(전체 빌드 크기의 _knp_cache.pkl)의 사본에 knp-add 로 덧붙인 것이 파이썬 update 와 같은지(파이썬이 통째로 읽으므로 수 GB)
 순수 파이썬, KLAW_RUST=all(sem_rec 길), KLAW_RUST=all,sem(klaw-sem 길), klaw-build 를 견준다. 명사구 층은 KLAW_KIWI_LIB 이 있으면
 libkiwi(klaw-knp), KLAW_KIWI=0 이면 kiwipiepy 표로 간다.
 cases=N mismatches=M 을 찍고, 어긋나면 1 로 끝난다. 빌드마다 프로세스별 최대 RSS(VmHWM)를 0.1초마다 모아
@@ -265,11 +266,59 @@ def corpus_ordin(T, tmp, jobs):
     triple(T, "corpus-ordin-nolean", ["--raw", raw, "--context", os.path.join(SNAP, "law", "body"), "--date", "20261209", "--no-lean"], tmp, jobs)
 
 
+_DIGEST = r"""
+import pickle, json, sys, hashlib
+p, tpl = sys.argv[1], (sys.argv[2] if len(sys.argv) > 2 else None)
+ver, d = pickle.load(open(p, "rb"))
+if tpl:  # ksemcheck._knp_templates 와 같은 거르기
+    new = {}
+    for ln in open(tpl, encoding="utf-8"):
+        r = json.loads(ln); k = tuple(r["key"])
+        if k not in d and k not in new:
+            new[k] = r["res"]
+    d.update(new)
+h = hashlib.sha256()
+for k in sorted(d, key=repr):
+    h.update(repr(k).encode()); h.update(repr(d[k]).encode())
+print(repr(ver), len(d), h.hexdigest())
+"""
+
+
+_MAKE_TPL = r"""
+import pickle, json, sys, random
+ver, d = pickle.load(open(sys.argv[1], "rb"))
+random.seed(1)
+with open(sys.argv[2], "w", encoding="utf-8") as f:
+    for k in random.sample(list(d), 500):
+        nk = (k[0] + " 새",) + tuple(k[1:])
+        for key, res in ((k, d[k]), (nk, d[k]), (nk, {"ok": False})):
+            f.write(json.dumps({"text": "", "key": list(key), "res": res}, ensure_ascii=False) + "\n")
+print(json.dumps(list(ver)))
+"""
+
+
+def knp_full(T, tmp, jobs):
+    """KLAW_KNP_FULL(전체 빌드의 _knp_cache.pkl)의 사본에 klaw-build knp-add 로 템플릿을 덧붙이고, 파이썬이 통째로 읽어
+    _knp_templates·update 한 것과 내용(정렬한 repr 의 sha256)이 같은지 본다. 원본은 고치지 않는다."""
+    src = os.environ.get("KLAW_KNP_FULL", "")
+    if not src:
+        raise SystemExit("knp-full 에는 KLAW_KNP_FULL 이 필요합니다")
+    cp, tpl = os.path.join(tmp, "knp_full.pkl"), os.path.join(tmp, "knp_tpl.jsonl")
+    shutil.copy(src, cp)
+    # 템플릿 줄 만들기(통째로 읽으므로 따로 프로세스): 있는 열쇠(건너뜀), 새 열쇠, 같은 새 열쇠 다시(앞 것이 남음)
+    ver = json.loads(subprocess.run([sys.executable, "-c", _MAKE_TPL, cp, tpl], capture_output=True, text=True, check=True).stdout)
+    ref = subprocess.run([sys.executable, "-c", _DIGEST, cp, tpl], capture_output=True, text=True, check=True).stdout
+    o, e, rc, dt, st = measured([DRIVER, "knp-add", cp, tpl, ver[0], ver[1]], os.environ.copy())
+    print(f"  knp-add: {dt:.1f} s, {st['max_mb']} MB, {o.strip()}")
+    got = subprocess.run([sys.executable, "-c", _DIGEST, cp], capture_output=True, text=True, check=True).stdout
+    T.check("knp-full 덧붙이기 = 파이썬 update", rc == 0 and ref == got, f"{ref}\n{got}\n{e}")
+
+
 def main():
     argv = sys.argv[1:]
     jobs = int(argv[argv.index("--jobs") + 1]) if "--jobs" in argv else 2
     keep = argv[argv.index("--keep") + 1] if "--keep" in argv else None
-    what = [x for x in argv if x in ("samples", "incremental", "kbuild", "corpus-law", "corpus-ordin")] or ["samples", "incremental", "kbuild"]
+    what = [x for x in argv if x in ("samples", "incremental", "kbuild", "corpus-law", "corpus-ordin", "knp-full")] or ["samples", "incremental", "kbuild"]
     if any(w.startswith("corpus") for w in what) and not SNAP:
         raise SystemExit("corpus-* 에는 KLAW_SNAP(스냅샷 폴더)이 필요합니다")
     tmp = keep or tempfile.mkdtemp(prefix="kbuild-cmp-")
@@ -278,7 +327,8 @@ def main():
     try:
         for w in what:
             print(f"== {w}")
-            {"samples": samples, "incremental": incremental, "kbuild": kbuild_full, "corpus-law": corpus_law, "corpus-ordin": corpus_ordin}[w](T, tmp, jobs)
+            {"samples": samples, "incremental": incremental, "kbuild": kbuild_full, "corpus-law": corpus_law, "corpus-ordin": corpus_ordin,
+             "knp-full": knp_full}[w](T, tmp, jobs)
     finally:
         if not keep:
             shutil.rmtree(tmp, ignore_errors=True)

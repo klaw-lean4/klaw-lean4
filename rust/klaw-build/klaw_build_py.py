@@ -8,7 +8,8 @@
   knp --laws F --out OUT --chains F --todo F --sem-bin B --rec-bin B --texts F --tmp D --jobs N -- 공통인자…
                              ksemcheck.sem_caches_rust 를 법령을 한 줄씩 읽게 고친 것 → 명사구 표 경로(없으면 빈 줄).
                              libkiwi 를 못 쓸 때만(kiwipiepy). 레코드 캐시는 읽지도 쓰지도 않는다(klaw-sem --rec-ver 가 씀)
-  knp-save --out OUT --templates F   klaw-sem --knp-templates 의 줄을 _knp_cache.pkl 에 더함(ksemcheck.knp_cache_add)
+  knp-save --out OUT --templates F   klaw-sem --knp-templates 의 줄을 _knp_cache.pkl 에 더함(ksemcheck.knp_cache_add).
+                             구동기는 쓰지 않음(src/knpcache.rs 가 흘려 덧붙임). 견주기용으로 남김
 """
 import json, os, sys
 
@@ -28,7 +29,7 @@ def probe(argv):
     kiwi_args, why = S.rust_knp() if knp.available() else (None, None)
     print(json.dumps({"rec_ver": S.rec_ver_json(), "kiwi_args": kiwi_args, "kiwi_why": why, "kiwi_lib_version": S.KIWI_LIB_VERSION,
                       "pipeline_ver": klawc._PIPELINE_VER, "parse_cache_ver": klawc._PARSE_CACHE_VER,
-                      "np_avail": bool(knp.available()), "kiwi_version": knp.KIWI_VERSION, "sem_version": S.VERSION,
+                      "np_avail": bool(knp.available()), "kiwi_version": knp.KIWI_VERSION, "knp_hash": knp._KNP_HASH, "sem_version": S.VERSION,
                       "orjson": S._orjson is not None, "group_schema": S.GROUP_SCHEMA,
                       "lean_src": klawc.LEAN_SRC}, ensure_ascii=False))
 

@@ -38,11 +38,18 @@
 |---|---|---|---|
 | `probe` | `env_setup` | 없음 | 판 번호(`_PIPELINE_VER`, `_PARSE_CACHE_VER`, `ksemcheck.VERSION`, 레코드 캐시 `rec_ver_json`), kiwipiepy·orjson 여부, libkiwi 인자(`rust_knp`), `GROUP_SCHEMA`, `LEAN_SRC` |
 | `parse-err` | `stage_parse` | klaw-xml 이 오류를 낸 파일 목록 | 오류 문구가 `summary.json` 에 그대로 남아 파이썬으로 다시 읽음(`_parse_xml_rust` 와 같음) |
-| `knp-save` | `stage_sem` | klaw-sem `--knp-templates` 줄 | `_knp_cache.pkl`(파이썬 피클)에 새 템플릿을 더함(`ksemcheck.knp_cache_add`) |
 | `knp` | `knp_table` | laws.jsonl 을 한 줄씩, klaw-sem 이 모은 주어 글, 다시 분석할 법령 목록 | libkiwi 를 못 쓸 때만: kiwipiepy 로 명사구 표 (`ksemcheck.sem_caches_rust` 를 법령 목록 없이 돌게 고친 것) |
 
 레코드 캐시(법령별 `sem/_rec/<법령>.pkl` 과 색인 `sem/_rec_index.pkl`, #186)는 파이썬 조각이 아니라 klaw-sem `--rec-ver` 가
-한 법령씩 쓰고 읽습니다(색인만 쥠). 옛 `_rec_cache.pkl` 은 지웁니다. 남은 피클 통째 읽기는 `knp-save`·`knp` 의 `_knp_cache.pkl` 입니다.
+한 법령씩 쓰고 읽습니다(색인만 쥠). 옛 `_rec_cache.pkl` 은 지웁니다.
+
+명사구 캐시 `sem/_knp_cache.pkl` 에 새 템플릿을 더하는 일(`ksemcheck.knp_cache_add`)은 `src/knpcache.rs` 가 합니다. 옛 피클을 두 번
+흘려 읽습니다. 처음에는 바깥 dict 의 열쇠 자리에 메모(`BINGET`)로 오는 번호만 고르고, 두 번째에는 연산을 새 파일로 그대로
+옮기며(FRAME 연산만 뺌) 열쇠만 모읍니다. 그 뒤 옛 캐시와 앞 줄에 없는 템플릿을 같은 dict 에 `SETITEMS` 로 덧붙이고 닫습니다.
+값은 만들지 않으므로 쥐는 것은 열쇠 집합뿐입니다. 판이 다르거나 피클이 아니거나 끝이 잘렸으면(파이썬 `pickle.load` 가 실패하는 경우)
+새 템플릿만으로 새로 쓰고, 이 판독기가 모르는 연산은 오류로 멈춥니다(조용히 지우지 않음). 더할 것이 없으면 파일을 건드리지 않습니다.
+`klaw-build knp-add CACHE TEMPLATES KIWI_VERSION KNP_HASH` 로 따로 돌릴 수 있습니다. 통째 읽기가 남은 곳은 libkiwi 를 못 쓸 때의
+`knp` 조각(kiwipiepy 분석에 캐시가 필요함)뿐입니다.
 
 ## 쓰기
 
@@ -126,8 +133,8 @@ python3 rust/klaw-build/compare.py samples incremental kbuild corpus-law corpus-
 
 klaw-build 의 sem 단계(law+admrul Lean, `build_stages.json` 의 `mem`): 37.6 s, 구동기와 자손 PSS 합 최고 665 MB, 그 가운데
 klaw-sem 이 고유 654 MB 입니다(같은 입력 순수 파이썬 run_sem 은 PSS 합 1327 MB). klaw-sem 의 대부분은 libkiwi 모델이고
-(모델 없이 돌던 klaw-sem 은 67~127 MB), 레코드 캐시는 색인(법령마다 해시·문맥 서명)만 쥡니다. 다른 프로세스: `knp-save`
-205 MB(law, `_knp_cache.pkl` 9.6 MB)·80 MB(ordin), klaw-check 150 MB, klaw-num 140 MB, 나머지 50 MB 아래.
+(모델 없이 돌던 klaw-sem 은 67~127 MB), 레코드 캐시는 색인(법령마다 해시·문맥 서명)만 쥡니다. 다른 프로세스: (이때는 파이썬 `knp-save`
+205 MB, 지금은 구동기 안의 `knpcache.rs`), klaw-check 150 MB, klaw-num 140 MB, 나머지 50 MB 아래.
 (`build_stages.json` 의 `maxrss` 는 리눅스가 exec 앞 프로세스의 최고치를 이어받으므로 부른 쪽 크기가 섞일 수 있습니다.)
 
 ### 전체 빌드로 옮겨 보기
@@ -142,6 +149,8 @@ state 약 100 MB, 피클 묶음 수십 MB), 법률+행정규칙에서 30 MB 안�
 까지 갈 수 있었습니다. 지금은 klaw-sem 이 법령 하나씩 파일로 쓰고, 쥐는 것은 색인뿐입니다(표본 595 법령에서 피클 88 KB,
 자치법규 전체로 셈하면 수십 MB). klaw-sem 은 libkiwi 모델(약 0.5 GB)에 창(jobs×4 법령)과 준용 원본 법령을 더한 만큼입니다.
 
-남은 통째 읽기는 `_knp_cache.pkl`(명사구 템플릿)입니다. 전체 빌드의 피클이 237 MB(law)·259 MB(ordin)이고 표본에서 피클 9.6 MB →
-`knp-save` 205 MB 였으므로, `knp-save` 가 sem 단계 끝에 수 GB(추정 2~3 GB)까지 갈 수 있습니다. 파이썬 `run_sem` 도 같은 피클을
-통째로 듭니다. 새 템플릿만 덧붙이게(옛 항목은 흘려 옮기고 열쇠만 쥠) Rust 로 쓰면 없앨 수 있습니다.
+명사구 캐시: 전체 빌드의 `_knp_cache.pkl` 은 237 MB(law)·259 MB(ordin, 템플릿 545504개, 메모 2030만 개)입니다. 파이썬은 이것을
+통째로 읽는 데만 3.0 GB(17.6 s)가 듭니다. ordin 피클 사본에 템플릿 1500줄(있는 열쇠 500, 새 열쇠 500, 같은 새 열쇠 다시 500)을
+`knp-add` 로 덧붙이면 9.3 s, 최대 RSS 115 MB 이고(메모를 모두 쥐던 첫 판은 2.2 GB, 열쇠 후보만 쥔 판은 0.8 GB), 파이썬이 통째로
+읽어 `_knp_templates`·`update` 한 것과 내용(정렬한 repr 의 sha256)이 같습니다(`compare.py knp-full`). 쓴 파일은 FRAME 이 빠지고
+새 항목이 끝에 붙어 바이트는 다르지만 파이썬이 그대로 읽습니다.
