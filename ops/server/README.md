@@ -7,7 +7,7 @@
 | `bin/klaw-rc-start` | Remote Control 호스트(`claude remote-control`)가 없으면 tmux 안에 띄웁니다. 이미 떠 있으면 아무것도 하지 않습니다. 끝나면 30초 뒤 다시 띄웁니다. |
 | `bin/klaw-health` | 5분마다 이 계정의 상주 서비스(`klaw-*`, enable 되고 oneshot 이 아닌 것)와 Remote Control 을 보고, 내려간 것만 다시 띄웁니다. 부팅 뒤 첫 점검은 Discord 에 한 번 알리고, 그 뒤에는 고친 것이 있을 때만 알립니다. |
 | `bin/klaw-queue` | 무거운 일(코퍼스 빌드, `check.sh`, `lake build`)의 공용 줄입니다. 메모리·CPU 예산 안에서 겹쳐 돌리고, 일마다 메모리 상한을 겁니다(#241). |
-| `bin/klaw-queue-board`, `systemd/klaw-queue-board.service` | 빌드 줄 현황판. Discord 채널(`build-queue`, 없으면 봇만 쓰게 만듦)에 메시지 하나를 고정하고, 도는 일·기다리는 일·최근 끝난 일이 바뀔 때마다 그 메시지를 고칩니다. 줄은 읽기만 합니다. `--print`로 보낼 내용을 미리 봅니다. 설정은 `~/.config/klaw/queue-board.env`(`CHANNEL`, `REPO`)(#254). |
+| `bin/klaw-queue-board`, `systemd/klaw-queue-board.service` | 빌드 줄 현황판. Discord 채널(`build-queue`, 없으면 봇만 쓰게 만듦)에 메시지 하나를 두고, 서버 메모리와 도는 일의 실제 메모리, 기다리는 일 전부, 최근 끝난 일을 5초마다 확인해 바뀌면 그 메시지를 고칩니다(#263). 55분마다 알림 없이 새 메시지로 바꿉니다(Discord 가 1시간 넘은 메시지의 수정 횟수를 따로 제한). 줄은 읽기만 합니다. `--print`로 보낼 내용을 미리 봅니다. 설정은 `~/.config/klaw/queue-board.env`(`CHANNEL`, `REPO`)(#254). |
 | `systemd/klaw-rc.service` | 부팅 때 `klaw-rc-start` 를 부릅니다. 멈춰도 tmux 는 끄지 않습니다(`KillMode=none`). |
 | `systemd/klaw-health.{service,timer}` | 부팅 2분 뒤와 5분마다 `klaw-health` 를 부릅니다. |
 | `bin/psi_guard.py` | 메모리 압력(PSI `/proc/pressure/memory`)과 가용 메모리로 ok/warn/crit 를 정합니다. warn 에서 지정한 이 계정의 빌드 cgroup 을 `cgroup.freeze` 로 멈추고, crit 에서 지정한 사용자 유닛(검색엔진 등)을 내립니다. 조용해지면 되돌립니다. 끝나거나 죽어도 멈춘 것을 풉니다. |
