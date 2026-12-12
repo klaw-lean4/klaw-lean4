@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """파이썬 klawc.parse_law_xml 과 Rust klaw-xml 의 출력을 파일마다 견준다.
 
-python3 rust/klaw-xml/compare.py [--ctx] [--strict] [--part K/N] [--jobs N] [--limit N] [--bin PATH] 경로...
+python3 rust/klaw-xml/compare.py [--ctx] [--strict] [--part K/N] [--jobs N] [--limit N] [--bin PATH] [--from LIST] 경로...
 경로가 디렉터리면 그 아래 *.xml 을 이름순으로 모은다(--limit 이면 앞의 N개).
 값(디코드한 JSON)과 json.dumps(ensure_ascii=False) 바이트(키 순서까지)를 모두 견준다.
 양쪽이 모두 오류면 일치로 센다(오류 문구는 견주지 않는다). 불일치가 하나라도 있으면 종료 코드 1.
@@ -62,7 +62,8 @@ def collect(paths, limit):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("paths", nargs="+")
+    ap.add_argument("paths", nargs="*")
+    ap.add_argument("--from", dest="from_list", help="한 줄에 경로 하나인 목록 파일(인자 길이 제한을 피한다)")
     ap.add_argument("--ctx", action="store_true")
     ap.add_argument("--part")
     ap.add_argument("--strict", action="store_true", help="Rust 쪽 XML 을 roxmltree 로 읽는다")
@@ -71,7 +72,11 @@ def main():
     ap.add_argument("--bin", default=os.path.join(HERE, "target", "release", "klaw-xml"))
     ap.add_argument("--show", type=int, default=10, help="불일치를 몇 개까지 보일지")
     a = ap.parse_args()
-    files = collect(a.paths, a.limit)
+    paths = list(a.paths)
+    if a.from_list:
+        with open(a.from_list, encoding="utf-8") as fl:
+            paths += [ln.rstrip("\n") for ln in fl if ln.strip()]
+    files = collect(paths, a.limit)
     part = tuple(int(x) for x in a.part.split("/")) if a.part else None
     cmd = [a.bin, "parse", "--jobs", str(a.jobs), "--list", "-"]
     if a.ctx:
@@ -85,6 +90,7 @@ def main():
     proc.stdin.write("".join(f + "\n" for f in files).encode())
     proc.stdin.close()
     n = bad = both_err = 0
+    sig = {}  # 견준 부칙 문언 신호(#142)의 종류별 수: 새 경로가 실제로 돌았는지 본다
     for f in files:
         line = proc.stdout.readline()
         if not line:
@@ -106,6 +112,8 @@ def main():
             else:
                 both_err += 1
         else:
+            for x in py.get("add_signals", ()):
+                sig[x[1]] = sig.get(x[1], 0) + 1
             why = first_diff(py, r["law"])
             if why is None and json.dumps(py, ensure_ascii=False) != json.dumps(r["law"], ensure_ascii=False):
                 why = ("$", "json.dumps bytes differ")
@@ -114,7 +122,7 @@ def main():
             if bad <= a.show:
                 print(f"MISMATCH {f}: {why[0]}: {why[1]}")
     proc.wait()
-    print(f"files={n} mismatches={bad} both_err={both_err}")
+    print(f"files={n} mismatches={bad} both_err={both_err} add_signals={dict(sorted(sig.items()))}")
     sys.exit(1 if bad or proc.returncode else 0)
 
 
