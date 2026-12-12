@@ -36,7 +36,13 @@ def num(cell: str) -> int | None:
 
 
 def parse_table(lines: list[str]) -> tuple[list[str], list[list[str]]]:
-    rows = [ln for ln in lines if ln.lstrip().startswith("|")]
+    # 블록의 첫 연속 표만 읽는다. 블록에는 원문 유형별 표처럼 다른 표가 뒤따를 수 있다(#246)
+    rows: list[str] = []
+    for ln in lines:
+        if ln.lstrip().startswith("|"):
+            rows.append(ln)
+        elif rows:
+            break
     if len(rows) < 3:
         raise ValueError("코퍼스 보고 블록에 표가 없음")
     split = lambda ln: [c.strip() for c in ln.strip().strip("|").split("|")]

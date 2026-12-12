@@ -1,0 +1,14 @@
+[Unit]
+Description=klaw: 빌드 줄 현황판 (바뀔 때마다 Discord 메시지 하나를 고침, #254)
+
+[Service]
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 %h/.local/bin/klaw-queue-board
+Restart=always
+RestartSec=15
+TimeoutStopSec=30
+MemoryMax=128M
+Nice=10
+
+[Install]
+WantedBy=default.target

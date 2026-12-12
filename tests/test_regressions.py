@@ -1052,4 +1052,28 @@ with _tf.TemporaryDirectory() as _td:
 assert _tl.count("LocalReserve.all_unreserved") == 2 and _tl.count("reserved KLawC.LocalReserve.strict") == 3, _tl
 assert "⟨.proh, .other, false, false, false⟩" in _tl
 assert "⟨.proh, .resident, false, false, false⟩" in _tl and "⟨.obl, .benef, false, false, false⟩" in _tl
+
+# 읽기 잘림 표시는 최소 비용 읽기가 바뀔 수 있을 때만 켠다 (#245). 더 비싼 대안만 버린 문장은 잘림이 아니고,
+# C 확장(parse_eval)·파이썬 DAG·파이썬 차트 세 평가기가 같은 표시를 낸다.
+import ksem as _K245
+for _s in ["② 굴착기계등의 운전자는 유도자의 유도에 따라야 한다", "③제1항의 신청인은 구조의 사유를 소명하여야 한다"]:
+    _ok, _r = _K245.analyze_clause(_s, {})
+    assert _ok and _r["mod"] == "OBL" and _r["readings_truncated"] is False, (_s, _r)
+    _w = _K245.lex_pred(_K245.lex_refs(_s, [])[0])[2].split()
+    _ch, _n = _K245.earley([_K245._tags_cached(x)[0] for x in _w], "S")
+    assert _K245.evaluate_ex(_ch, "S", _n)[1] is False
+    if _K245._C_FAST is not None:
+        _ids = [_K245._tags_cached(x)[1] for x in _w]
+        assert not _K245._C_FAST.parse_eval(_ids, _K245._SYM_ID["S"])[2]
+        _okd, _k, _sn, _in = _K245._C_FAST.parse_dag(_ids, _K245._SYM_ID["S"])
+        assert _K245._evaluate_dag(_sn, _in)[1] is False
+# 루트 최소 비용 m 이하로 이어질 수 있는 버린 값은 잘림이다 (바깥 비용 + 버린 비용 <= m)
+assert _K245._best_truncated(("s", 0), [(1, "v")], {("i", 1): 0}, [(("s", 0), ("i", 1), 1)], [], {("i", 1): 0}) is True
+assert _K245._best_truncated(("s", 0), [(1, "v")], {("i", 1): 1}, [(("s", 0), ("i", 1), 1)], [], {("i", 1): 0}) is False
+# '…하려는 자는' 의 주어는 '하려'가 아니라 '하려는 자' ('하는 자'와 같게)
+for _s, _subj in [("영업을 하려는 자는 시장에게 신고하여야 한다.", "영업을 하려는 자"),
+                  ("허가를 받으려는 자는 시장에게 신청하여서는 아니 된다.", "허가를 받으려는 자")]:
+    _ok, _r = _K245.analyze_clause(_s, {})
+    assert _ok and _r["ir"][0]["subj"] == _subj, (_s, _r["ir"])
+assert _K245.analyze_clause("고려는 시장이 하여야 한다.", {})[1]["ir"][0]["subj"] == "고려"   # '려는'으로 끝나는 명사는 그대로
 print("ok21")

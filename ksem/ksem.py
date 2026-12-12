@@ -277,7 +277,7 @@ _ADNW_EXACT = frozenset(("한", "할", "된", "될", "인", "하는", "되는", 
 _CONDW_STRIP_RX = re.compile(r"(?:에는|에도|에만|에|는|에서도)$")
 _TAG_CONDV_RX = re.compile(r"(?:하면|되면|있으면|없으면|으면|이면|거든|려면|아니하면|않으면)$")
 _TAG_CONVW_RX = re.compile(r"(?:하여|되어|하여서|하고서|하며|하면서|되며|도록|하게|되게|함으로써|하거나|되거나|이거나|하지\s*아니하고)$")
-_TAG_ADNW_RX = re.compile(r"(?:하는|되는|있는|없는|받는|않는|아니하는|하던|되던|된|될|할|하였던|아니한|않은)$")
+_TAG_ADNW_RX = re.compile(r"(?:하려는|되려는|으려는|하는|되는|있는|없는|받는|않는|아니하는|하던|되던|된|될|할|하였던|아니한|않은)$")
 _TAG_HAN_RX = re.compile(r"(?:한|인|던)$")
 _TAG_CONV_SHORT_RX = re.compile(r"(?:여|어|아|게|고|며)$")
 
@@ -713,6 +713,45 @@ if _C_FAST is not None and hasattr(_C_FAST, "init_sem"):
         _RULE_SEM_FN,
     )
 
+def _note_drop(dn, c):
+    """노드에서 버린 후보의 비용 c 를 기록한다. dn[0] = 그 노드에서 버린 후보 비용의 최솟값(없으면 None)."""
+    if dn[0] is None or c < dn[0]:
+        dn[0] = c
+
+def _best_truncated(root, root_vals, drops, sym_edges, item_edges, inside):
+    """루트의 최소 비용 읽기 집합이 K-최선 절단 때문에 빠졌을 수 있는가 (#245).
+
+    규칙 비용이 모두 0 이상이므로, 노드 X 에서 비용 d 로 버린 값은 루트에서 비용 d + out(X) 이상인 읽기만 만든다.
+    out(X) 는 X 를 품는 바깥 문맥의 최소 비용(바깥 비용)이다. 버린 값마다 d + out(X) 가 루트 최소 비용 m 보다 크면
+    최소 비용 읽기(ir)는 모두 남아 있고 잘린 것은 더 비싼 대안(alt)뿐이므로 잘림으로 치지 않는다.
+    sym_edges: (기호 노드, 항목 노드 또는 None, 규칙 비용), item_edges: (항목 노드, 앞 항목 또는 None, 자식 기호 또는 None).
+    inside: 노드 → 남은 값의 최소 비용(값이 없으면 키가 없음). C 확장(parse_eval)도 같은 규칙으로 계산한다."""
+    if not root_vals or not drops:
+        return False
+    m = root_vals[0][0]
+    out = {root: 0}
+    changed = True
+    while changed:  # 음이 아닌 비용의 DAG: 완화가 더 바뀌지 않을 때까지
+        changed = False
+        for sk, ik, rc in sym_edges:
+            if sk in out and ik is not None:
+                v = out[sk] + rc
+                if v < out.get(ik, v + 1):
+                    out[ik] = v; changed = True
+        for ik, pk, ck in item_edges:
+            if ik not in out:
+                continue
+            base = out[ik]
+            ci = 0 if ck is None else inside.get(ck)
+            pi = 0 if pk is None else inside.get(pk)
+            if ci is None or pi is None:
+                continue  # 값이 없는 쪽이 있으면 이 갈래로는 루트 읽기가 생기지 않는다
+            if pk is not None and base + ci < out.get(pk, base + ci + 1):
+                out[pk] = base + ci; changed = True
+            if ck is not None and base + pi < out.get(ck, base + pi + 1):
+                out[ck] = base + pi; changed = True
+    return any(k in out and d + out[k] <= m for k, d in drops.items())
+
 def _select_top_k(out, trunc, sort_ties=True):
     """out: {의미값(불변 튜플/문자열): 최소 비용} (비용 오름차순으로 삽입됨).
     sort_ties=False 인 내부 노드에서 len(out) <= K 이면 모든 원소가 살아남고 부모 노드는 비용만 보므로
@@ -726,7 +765,7 @@ def _select_top_k(out, trunc, sort_ties=True):
     if n_out <= K and not sort_ties:
         return [(c, v) for v, c in out.items()]
     if n_out > K:
-        trunc[0] = True
+        _note_drop(trunc, sorted(out.values())[K])  # 남는 K 개 다음 값이 버린 값 가운데 가장 싸다
     res = []
     cur_c = None
     bucket = []
@@ -764,7 +803,7 @@ def _evaluate_dag(sym_nodes, item_nodes):
     """C 확장이 추출한 도달 가능 SPPF DAG 위에서 지연 K-최선 의미값을 계산."""
     memo_sym = [None] * len(sym_nodes)
     memo_item = [None] * len(item_nodes)
-    trunc = [False]
+    drops, sym_edges, item_edges, inside = {}, [], [], {}
 
     def sym_vals(sid):
         res = memo_sym[sid]
@@ -774,6 +813,7 @@ def _evaluate_dag(sym_nodes, item_nodes):
         cands = []
         for ri, iid in sym_nodes[sid]:
             rc = _RULE_COST_RI[ri]
+            sym_edges.append((("s", sid), None if iid == -1 else ("i", iid), rc))
             iv = _EPS_VALS if iid == -1 else item_vals(iid)
             for idx, (cost, kids) in enumerate(iv):
                 cands.append((cost + rc, ri, idx, kids))
@@ -781,8 +821,10 @@ def _evaluate_dag(sym_nodes, item_nodes):
             cands.sort()  # (cost+rc, ri, idx) 가 유일하므로 kids 까지 비교하지 않는 순수 C 정렬
         out = {}
         kth = None
+        dn = [None]
         for c, ri, _idx, kids in cands:
             if kth is not None and c > kth:
+                _note_drop(dn, c)
                 break
             try:
                 v = _RULE_SEM_FN[ri](kids)
@@ -792,7 +834,11 @@ def _evaluate_dag(sym_nodes, item_nodes):
                 out[v] = c
                 if len(out) == K and kth is None:
                     kth = c
-        res = _select_top_k(out, trunc, sort_ties=(sid == 0))
+        res = _select_top_k(out, dn, sort_ties=(sid == 0))
+        if dn[0] is not None:
+            drops[("s", sid)] = dn[0]
+        if res:
+            inside[("s", sid)] = min(c for c, _ in res)
         memo_sym[sid] = res
         return res
 
@@ -802,12 +848,16 @@ def _evaluate_dag(sym_nodes, item_nodes):
             return res
         memo_item[iid] = []
         bps = item_nodes[iid]
+        for prev_iid, is_term, cval in bps:
+            item_edges.append((("i", iid), None if prev_iid == -1 else ("i", prev_iid), None if is_term else ("s", cval)))
         if len(bps) == 1 and bps[0][0] == -1:
             _, is_term, cval = bps[0]
             if is_term:
                 res = [(0, (cval,))]
             else:
                 res = [(cc, (cv,)) for cc, cv in sym_vals(cval)]
+            if res:
+                inside[("i", iid)] = min(c for c, _ in res)
             memo_item[iid] = res
             return res
         cands = []
@@ -825,19 +875,26 @@ def _evaluate_dag(sym_nodes, item_nodes):
             cands.sort()  # (pc+cc, seq) 가 유일하므로 순수 C 안정 정렬
         out = {}
         kth = None
+        dn = [None]
         for c, _seq, pk, cv in cands:
             if kth is not None and c > kth:
+                _note_drop(dn, c)
                 break
             t = pk + (cv,)
             if t not in out:
                 out[t] = c
                 if len(out) == K and kth is None:
                     kth = c
-        res = _select_top_k(out, trunc, sort_ties=False)
+        res = _select_top_k(out, dn, sort_ties=False)
+        if dn[0] is not None:
+            drops[("i", iid)] = dn[0]
+        if res:
+            inside[("i", iid)] = min(c for c, _ in res)
         memo_item[iid] = res
         return res
 
-    return sym_vals(0), trunc[0]
+    vals = sym_vals(0)
+    return vals, _best_truncated(("s", 0), vals, drops, sym_edges, item_edges, inside)
 
 def evaluate(chart, start, n):
     return evaluate_ex(chart, start, n)[0]
@@ -845,9 +902,10 @@ def evaluate(chart, start, n):
 def evaluate_ex(chart, start, n):
     """포리스트 위에서 속성(의미값)을 계산. 각 노드에서 비용이 낮은 K 개를 결정적 순서로 유지.
     비용 = 문장 최상위에 따로 떨어진 요소 수 (최소 부착 원리). 같은 최소 비용의 서로 다른 IR = 진짜 모호성.
-    반환 (값 목록, 잘렸는가): 어느 노드에서든 같은 비용의 서로 다른 값이 K 개를 넘어 버려졌으면 True (readings_truncated)."""
+    반환 (값 목록, 잘렸는가): 어느 노드에서 버린 값이 최소 비용 읽기를 바꿀 수 있으면 True (readings_truncated).
+    더 비싼 대안만 버렸으면 False (_best_truncated, #245)."""
     memo_sym, memo_item = {}, {}
-    trunc = [False]
+    drops, sym_edges, item_edges, inside = {}, [], [], {}
     def sym_vals(sym, i, j):
         key = (sym, i, j)
         if key in memo_sym:
@@ -860,14 +918,17 @@ def evaluate_ex(chart, start, n):
             if item not in chart[j]:
                 continue
             rc = _RULE_COST_RI[ri]
+            sym_edges.append((("s",) + key, ("i", item, j), rc))
             for idx, (cost, kids) in enumerate(item_vals(item, j)):
                 cands.append((cost + rc, ri, idx, kids))
         if len(cands) > 1:
             cands.sort()
         out = {}
         kth = None
+        dn = [None]
         for c, ri, _idx, kids in cands:
             if kth is not None and c > kth:
+                _note_drop(dn, c)
                 break
             try:
                 v = _RULE_SEM_FN[ri](kids)
@@ -877,7 +938,11 @@ def evaluate_ex(chart, start, n):
                 out[v] = c
                 if len(out) == K and kth is None:
                     kth = c
-        res = _select_top_k(out, trunc, sort_ties=(sym == start and i == 0 and j == n))
+        res = _select_top_k(out, dn, sort_ties=(sym == start and i == 0 and j == n))
+        if dn[0] is not None:
+            drops[("s",) + key] = dn[0]
+        if res:
+            inside[("s",) + key] = min(c for c, _ in res)
         memo_sym[key] = res
         return res
     def item_vals(item, k):
@@ -888,16 +953,23 @@ def evaluate_ex(chart, start, n):
         ri, dot, org = item
         if dot == 0:
             res = _EPS_VALS if k == org else []
+            if res:
+                inside[("i",) + key] = 0
             memo_item[key] = res
             return res
         bps = chart[k][item]
+        for (m, child) in bps:
+            item_edges.append((("i",) + key, ("i", (ri, dot - 1, org), m), None if len(child) == 4 else ("s",) + tuple(child)))
         if dot == 1 and len(bps) == 1:
             m, child = next(iter(bps))
             if m == org:
+                inside[("i", (ri, 0, org), org)] = 0  # 앞 항목은 빈 항목: item_vals 를 부르지 않으므로 여기서 적는다
                 if len(child) == 4:
                     res = [(0, (child[3],))]
                 else:
                     res = [(cc, (cv,)) for cc, cv in sym_vals(*child)]
+                if res:
+                    inside[("i",) + key] = min(c for c, _ in res)
                 memo_item[key] = res
                 return res
         cands = []
@@ -915,19 +987,25 @@ def evaluate_ex(chart, start, n):
             cands.sort()
         out = {}
         kth = None
+        dn = [None]
         for c, _seq, pk, cv in cands:
             if kth is not None and c > kth:
+                _note_drop(dn, c)
                 break
             t = pk + (cv,)
             if t not in out:
                 out[t] = c
                 if len(out) == K and kth is None:
                     kth = c
-        res = _select_top_k(out, trunc, sort_ties=False)
+        res = _select_top_k(out, dn, sort_ties=False)
+        if dn[0] is not None:
+            drops[("i",) + key] = dn[0]
+        if res:
+            inside[("i",) + key] = min(c for c, _ in res)
         memo_item[key] = res
         return res
     vals = sym_vals(start, 0, n)
-    return vals, trunc[0]
+    return vals, _best_truncated(("s", start, 0, n), vals, drops, sym_edges, item_edges, inside)
 
 def parsed(chart, start, n):
     return any(GRAMMAR[ri][0] == start and dot == len(GRAMMAR[ri][1]) and org == 0 for (ri, dot, org) in chart[n])
