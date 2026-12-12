@@ -184,7 +184,11 @@ def notify(cfg, title, color, lines):
     sys.path.insert(0, d)
     try:
         import dcard
-        dcard.send(cfg.get("CHANNEL", "builds"), [dcard.embed(title, getattr(dcard, color), desc="\n".join(lines)[:3500])])
+        desc, chan = "\n".join(lines)[:3500], cfg.get("CHANNEL", "builds")
+        if hasattr(dcard, "alert"):     # 자원 단계가 바뀐 경보만 본문에 한 줄, 하루 요약과 조치 세부는 스레드에만
+            dcard.alert(title, getattr(dcard, color), desc, main=not title.startswith(("📋", "🛠️")), chan=chan)
+        else:
+            dcard.send(chan, [dcard.embed(title, getattr(dcard, color), desc=desc)])
         return True
     except Exception as e:
         print(f"klaw-status: Discord 보고 실패: {e}", file=sys.stderr)

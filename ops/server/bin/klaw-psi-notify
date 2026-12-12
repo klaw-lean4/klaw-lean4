@@ -56,7 +56,9 @@ def ping(st, p, cid):
         ids = mention_ids()
         if ids:
             body = {"content": " ".join(f"<@{i}>" for i in ids) + " 서버 메모리 위험 (psi-guard). 고정 상태판 참고.",
-                    "allowed_mentions": {"users": ids}, "message_reference": {"message_id": st.get("mid")}}
+                    "allowed_mentions": {"users": ids}}
+            if not hasattr(dcard, "upsert"):    # 스레드에 보낼 때는 본문 메시지를 답장으로 걸 수 없다
+                body["message_reference"] = {"message_id": st.get("mid")}
             try:
                 st["ping"] = dcard.call("POST", f"/channels/{cid}/messages", body)["id"]
             except RuntimeError as e:
@@ -93,10 +95,18 @@ def main():
         ("가용 메모리", f"{p['available_mb'] / 1024:.1f} GB"),
         ("멈춘 작업", ", ".join(x.rsplit('/', 1)[-1] for x in p.get("frozen", [])) or "없음"),
         ("내린 서비스", ", ".join(p.get("stopped", [])) or "없음"),
-        ("최근 변화", "\n".join(reversed(hist)) or "아직 없음", False),
+        ("최근 변화", "\n".join(reversed(hist[-3:])) or "아직 없음", False),     # 본문은 최근 3줄, 전체 기록은 스레드
     ]
     emb = dcard.embed(title, color, fields, desc=f"마지막 갱신 {when} KST · 이 메시지가 계속 고쳐집니다",
                       footer="psi-guard · #150")
+    if hasattr(dcard, "upsert"):
+        # 카테고리 메시지 하나를 고치고, 상태가 바뀐 기록은 그 메시지의 스레드에 한 줄씩 남긴다
+        detail = [dcard.embed(title, color, desc=hist[-1], footer="psi-guard · #150")] if p.get("prev") else None
+        mid = dcard.upsert("메모리 상태", [emb], detail, chan=CHAN)
+        st.update(channel=dcard.thread_of("메모리 상태", CHAN), mid=mid, history=hist)
+        ping(st, p, st["channel"])          # 멘션도 스레드에서
+        STATE.write_text(json.dumps(st, ensure_ascii=False))
+        return
     body = {"embeds": [emb], "content": "", "allowed_mentions": {"parse": []}}
     cid, mid = st.get("channel"), st.get("mid")
     if cid and mid:
