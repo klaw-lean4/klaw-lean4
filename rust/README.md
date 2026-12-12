@@ -8,7 +8,8 @@
 | `resolve` | `klaw-resolve` | `resolve`, `annex_refs` |
 | `check` | `klaw-check` | `check`, `detc_check` |
 | `emit` | `klaw-emit` | `emit` |
-| `tables` | `klaw-tables` | `ktax.run`, `kequiv.run`, `kmirror.run` (`kcap.run` 은 파이썬) |
+| `tables` | `klaw-tables` + `klaw-num caps` | `ktax.run`, `kequiv.run`, `kmirror.run`, `kcap.run` (`kamend_impact.run` 은 파이썬) |
+| `fines` | `klaw-num fines` | `norm_checks` 안의 `kfine.check_fines` |
 | `sem_rec` | `klaw-rec` | `run_sem` 의 `law_records`, `_stats`, 샤드 쓰기 |
 | `sem_front` | `ksem-front` | `sem_law` 의 문장 분석(`ksem.clean`, `analyze_text`, `analyze_item`) |
 | `sem` (`all` 에 들지 않음) | `klaw-sem` (+ `klaw-rec`) | `stage_sem` 전체(sem_law·sem 캐시·레코드·coverage·위임 사슬·준용 옮기기·penalty_targets). 켜면 `sem_front`·`sem_rec` 대신 |
@@ -19,7 +20,7 @@
 ## 빌드에서 켜기
 
 ```bash
-for c in klaw-xml klaw-resolve klaw-check klaw-emit klaw-tables klaw-rec klaw-norm ksem-front klaw-sem klaw-audit; do (cd rust/$c && cargo build --release -j 2); done
+for c in klaw-xml klaw-resolve klaw-check klaw-emit klaw-tables klaw-num klaw-rec klaw-norm ksem-front klaw-sem klaw-audit; do (cd rust/$c && cargo build --release -j 2); done
 KLAW_RUST=all python3 ksem/klawc.py all --raw … --out OUT          # 모든 Rust 단계
 KLAW_RUST=resolve,norm_checks python3 ksem/klawc.py all …          # 고른 단계만
 ```
@@ -35,7 +36,7 @@ KLAW_RUST=resolve,norm_checks python3 ksem/klawc.py all …          # 고른 �
 
 `norm_checks` 는 충돌·해소 쌍을 파이썬 메모리에 올리지 않습니다. 로그와 `coverage.json` 의 건수는 `klaw-norm` 의
 `check_stats.json`, 큰 그룹 셋은 `conflict_groups.jsonl` 에서 읽고, `emit_checks` 가 넣는 `lean`·`cover` 키는
-`klaw-emit checks --mutations` 를 받아 파일 줄에 넣습니다. `typing`(문장층)과 `fines`(`kfine.check_fines`)는 파이썬이 만듭니다.
+`klaw-emit checks --mutations` 를 받아 파일 줄에 넣습니다. `typing` 은 문장층(파이썬 또는 `sem`), `fines` 는 `kfine.check_fines` 또는 `klaw-num fines`(단계 `fines`)가 만듭니다.
 
 `check` 는 `klaw-check` 가 고친 인용을 다시 읽어 `b.refs` 로 삼고, 준용은 refs 안의 자리로 다시 잇습니다
 (파이썬에서 준용 dict 는 refs 의 dict 와 같은 객체). `junyongCycle` 의 차례와 `law`·`art` 는 파이썬이 set 차례
@@ -72,3 +73,16 @@ kiwipiepy 로 분석해 `--knp` 표로 넘깁니다(파이썬과 같은 글을 �
 두 번째 실행은 sem 캐시를 읽어 레코드·준용 옮기기만 다시 하므로 3 s 입니다. 명사구 층이 부를 주어 글은 문장 분석과 준용 치환이
 끝나야 알 수 있고(새로 분석하는 법령은 sem 캐시가 없으며, `klaw-rec --knp-collect` 는 준용 치환 뒤의 글을 모으지 못함),
 kiwipiepy 는 파이썬에만 있어 표를 먼저 만들어 한 번에 돌릴 수 없습니다. 줄일 곳은 사이의 명사구 표(15 s, 첫 실행 뒤에 따로 돎)입니다.
+
+### klaw-num(`fines`, `tables` 의 kcap) 병합 뒤 (`all` 에 sem_front 포함)
+
+| 입력 | 파이썬 | `all` | `all,sem` |
+|---|---|---|---|
+| 법률·시행령·시행규칙이 모두 있는 960 가족 가운데 8번째마다 120 가족(360 파일), `--no-lean` | 60.6 s, 1123 MB | 51.8 s, 1138 MB | 55.2 s, 1075 MB |
+| 같은 표본, Lean 생성 | 60.6 s, 1128 MB | 54.6 s, 1137 MB | 53.1 s, 1076 MB |
+| law/30 + admrul/60, `--no-lean` | 46.9 s, 907 MB | 38.6 s, 922 MB | 40.9 s, 958 MB |
+| 같은 표본, Lean 생성 | 47.4 s, 905 MB | 38.7 s, 915 MB | 42.0 s, 956 MB |
+| ordin/300 + law 문맥, `--no-lean` | 32.4 s, 1398 MB | 25.6 s, 1028 MB | 28.2 s, 1025 MB |
+
+모두 SAME. 가족 표본은 위임 한도 17쌍(짝짓지 못함 1456)과 과태료 금액 2484개가 나와 kcap·kfine 경로를 실제로 탑니다.
+가족 표본(Lean) 단계 초: 파이썬 tables 2.2 · sem 48.9 · norm_checks 3.3, `all` 0.7 · 46.3 · 3.1, `all,sem` 0.6 · 47.3 · 0.8.

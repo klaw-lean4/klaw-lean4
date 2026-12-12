@@ -48,13 +48,23 @@ try:
             print(f"{tag}: SAME")
     # 한 단계만 켜기, 옛 이름 KLAW_RUST_XML
     for env in ({"KLAW_RUST": "norm_checks"}, {"KLAW_RUST": "resolve,emit"}, {"KLAW_RUST": "check"}, {"KLAW_RUST": "sem_rec"},
-                {"KLAW_RUST": "sem_front"}, {"KLAW_RUST": "all,sem_front"}, {"KLAW_RUST_XML": "1"}):
+                {"KLAW_RUST": "sem_front"}, {"KLAW_RUST": "fines"}, {"KLAW_RUST": "fines,norm_checks"}, {"KLAW_RUST_XML": "1"}):
         rs = os.path.join(tmp, "one")
         shutil.rmtree(rs, ignore_errors=True)
         build(rs, CASES[1][1], {**OFF, **env})
         with contextlib.redirect_stdout(io.StringIO()) as log:
             rc = compare_build.main(os.path.join(tmp, "py-sample_ext"), rs)
         assert rc == 0, (env, log.getvalue())
+    # tables 만(klaw-tables + klaw-num caps): 위임 한도 짝이 있는 견본(sample_tax), lean 과 --no-lean
+    for extra in ([], ["--no-lean"]):
+        tag = "sample_tax" + ("-nolean" if extra else "")
+        rs = os.path.join(tmp, "one")
+        shutil.rmtree(rs, ignore_errors=True)
+        log_rs = build(rs, CASES[3][1] + extra, {**OFF, "KLAW_RUST": "tables"})
+        assert "[4c cap] 한도를 둔 위임 2쌍 대조, 한도 위반 1" in log_rs, log_rs
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            rc = compare_build.main(os.path.join(tmp, "py-" + tag), rs)
+        assert rc == 0, (tag, log.getvalue())
     # 캐시가 있는 OUT 에 다시: 파이썬 두 번째 실행과 Rust 두 번째 실행(캐시 재사용 경로), 그리고 Rust 가 만든 캐시를 파이썬이 읽기
     py, rs = os.path.join(tmp, "py-sample_ext"), os.path.join(tmp, "rs-sample_ext")
     log_py, log_rs = build(py, CASES[1][1], OFF), build(rs, CASES[1][1], {**OFF, "KLAW_RUST": "all"})

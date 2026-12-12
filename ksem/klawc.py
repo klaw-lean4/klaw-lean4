@@ -1506,7 +1506,8 @@ RUST_STAGES = {
     "resolve": [("klaw-resolve", "klaw-resolve")],
     "check": [("klaw-check", "klaw-check")],
     "emit": [("klaw-emit", "klaw-emit")],
-    "tables": [("klaw-tables", "klaw-tables")],  # ktax·kequiv·kmirror. kcap 은 아직 파이썬
+    "tables": [("klaw-tables", "klaw-tables"), ("klaw-num", "klaw-num")],  # ktax·kequiv·kmirror, kcap(klaw-num caps). kamend_impact 는 파이썬
+    "fines": [("klaw-num", "klaw-num")],  # norm_checks 의 kfine.check_fines (klaw-num fines)
     "norm_checks": [("klaw-norm", "klaw-norm"), ("klaw-emit", "klaw-emit")],  # 뒤의 것은 검사 Lean(emit_checks)
     "shards": [("klaw-emit", "klaw-emit")],
     "audit": [("klaw-audit", "klaw-audit")],  # kbuild.py full 의 all-source-xml-audit (source_audit.py)
@@ -2072,8 +2073,16 @@ def stage_tables(b):
     print(f"[4b tax] 누진 구간표 {tst['tables']}개 중 {tst['read']}개 형식화 ({tst['rows']}행, 못 읽은 행 {tst['row_failed']}), "
           f"결함 {tst['faults']}" + (": " + ", ".join(f"{k} {v}" for k, v in sorted(tg.items())) if tg else ""))
 
+def _fines(b, S, kfine):
+    """kfine.check_fines(b.laws, S.level_of, units) 또는 KLAW_RUST 에 fines 가 있으면 klaw-num fines 의 줄(키 순서까지 같음)."""
+    if "fines" not in b.rust:
+        return kfine.check_fines(b.laws, S.level_of, units)
+    out = _rust_run([b.rust["fines"]["klaw-num"], "fines", "--laws", _rust_laws_jsonl(b), "--jobs", _rust_jobs(b)])
+    print(f"[7 fine] Rust(klaw-num)로 과태료 금액을 읽음")
+    return [json.loads(x) for x in out.splitlines() if x.strip()]
+
 def _tables_rust(b, kcap, wif):
-    """stage_tables 를 klaw-tables(ktax·kequiv·kmirror)로. kcap·kamend_impact 는 파이썬. b.mods 차례(tmods, emods, cmods, mmods,
+    """stage_tables 를 klaw-tables(ktax·kequiv·kmirror)와 klaw-num caps(kcap)로. kamend_impact 는 파이썬. b.mods 차례(tmods, emods, cmods, mmods,
     amods)와 출력 줄이 같다."""
     cmd = [b.rust["tables"]["klaw-tables"], "run", "--laws", _rust_laws_jsonl(b), "--out", b.out, "--jobs", _rust_jobs(b)]
     if b.a.no_lean:
@@ -2084,7 +2093,13 @@ def _tables_rust(b, kcap, wif):
     b.mods += s["emods"]
     e = s["equiv"]
     print(f"[4c equiv] 명시 세율표 {e['pairs']}쌍: 동치 {e['ok']}, 반례 {e['counterexample']}, 보류 {e['hold']}")
-    cps, cwhy, cmods = kcap.run(b.laws, b.out, wif)
+    ccmd = [b.rust["tables"]["klaw-num"], "caps", "--laws", _rust_laws_jsonl(b), "--out", b.out, "--jobs", _rust_jobs(b)]
+    if wif is None:
+        ccmd.append("--no-lean")
+    c = json.loads(_rust_run(ccmd))
+    with open(os.path.join(b.out, "caps.jsonl"), encoding="utf-8") as fh:
+        cps = [json.loads(x) for x in fh]
+    cwhy, cmods = c["why"], c["mods"]
     b.mods += cmods
     print(f"[4c cap] 한도를 둔 위임 {len(cps)}쌍 대조, 한도 위반 {sum(not c['ok'] for c in cps)}"
           + (" (짝짓지 못함: " + ", ".join(f"{k} {v}" for k, v in sorted(cwhy.items())) + ")" if cwhy else ""))
@@ -2279,7 +2294,7 @@ def stage_norm_checks(b):
     t0 = time.time()
     conflicts, res_pairs, certs, qconf, dconf, fconf, st = S.run_checks(b.out, b.jobs)
     typing = b.typing
-    fines = kfine.check_fines(b.laws, S.level_of, units)
+    fines = _fines(b, S, kfine)
     pens, pst = penalty_targets(os.path.join(b.out, "sem"), b.laws)
     print(f"[7 penalty] 벌칙이 인용한 같은 법 조·항 {pst.get('penalty_refs', 0)}개, 의무·금지 양상 없음 {len(pens)}"
           f" (형식화 실패로 보류 {pst.get('held_failed', 0)}, 다른 법령 등 범위 밖 {pst.get('out_of_scope', 0)}, 대상 없음 {pst.get('no_target', 0)})")
@@ -2322,7 +2337,7 @@ def _norm_checks_rust(b):
     """stage_norm_checks 를 klaw-norm(run_checks + group_conflicts)과 klaw-emit checks(emit_checks)로.
     충돌·해소 쌍 목록은 파이썬 메모리에 올리지 않는다: 건수와 집계는 check_stats.json, 큰 그룹 셋은 conflict_groups.jsonl
     에서 읽는다. 파이썬 emit_checks 는 받은 dict 에 lean·cover 를 넣고, 그 뒤에 *.jsonl 을 쓰므로 그 키가 파일에 남는다.
-    그래서 klaw-emit 이 낸 고침(--mutations)을 같은 순서로 파일 줄에 넣는다. typing(문장층)과 fines(kfine)는 파이썬이 만든다."""
+    그래서 klaw-emit 이 낸 고침(--mutations)을 같은 순서로 파일 줄에 넣는다. typing 은 문장층, fines 는 _fines(kfine 또는 klaw-num)가 만든다."""
     import ksemcheck as S, time, kfine
     t0 = time.time()
     d = _rust_dir(b)
@@ -2334,7 +2349,7 @@ def _norm_checks_rust(b):
     with open(os.path.join(nd, "check_stats.json"), encoding="utf-8") as fh:
         st = json.load(fh)
     typing = b.typing
-    fines = kfine.check_fines(b.laws, S.level_of, units)
+    fines = _fines(b, S, kfine)
     if b.rust_penalty:  # klaw-sem 이 sem 단계에서 낸 penalty_targets (sem 폴더는 그 뒤 바뀌지 않는다)
         with open(b.rust_penalty[0], encoding="utf-8") as fh:
             pens = [json.loads(x) for x in fh]

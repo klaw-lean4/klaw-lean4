@@ -764,6 +764,8 @@ pub fn json_str(out: &mut String, s: &str) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"), // json.dumps 는 \b·\f 를 짧게 쓴다
+            '\u{c}' => out.push_str("\\f"),
             c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
             c => out.push(c),
         }
@@ -922,4 +924,17 @@ pub fn write_law(out: &mut String, l: &Law) {
         o.b("context", true);
     }
     o.end();
+}
+
+#[cfg(test)]
+mod json_tests {
+    use super::json_str;
+
+    #[test]
+    fn json_str_matches_python_dumps() {
+        // python3 -c 'import json; print(json.dumps("a\x08\x0c\x01\x1f\n\t\r\"\\가", ensure_ascii=False))'
+        let mut s = String::new();
+        json_str(&mut s, "a\u{8}\u{c}\u{1}\u{1f}\n\t\r\"\\가");
+        assert_eq!(s, r#""a\b\f\u0001\u001f\n\t\r\"\\가""#);
+    }
 }
