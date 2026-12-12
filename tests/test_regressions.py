@@ -1018,6 +1018,14 @@ assert [ksemcheck.local_addr(x) for x in ("누구든지", "흡연자", "구민",
 assert ksemcheck.local_basis(["「주차장법」 제12조"], 5) and ksemcheck.local_basis(["법 제12조"], 5)
 assert not ksemcheck.local_basis(["「갑시 주차장 조례」 제5조"], 5) and not ksemcheck.local_basis(["제3조"], 5)
 assert ksemcheck.local_basis(["「갑시 주차장 조례」 제5조"], 6) and ksemcheck.local_basis(["조례 제5조"], 6)
+# 국가 부령은 법령이다: 「…규칙」이라도 이 자치법규의 지자체 이름으로 시작하지 않으면 근거 (PR #248 리뷰). '도시 …'·'군 …' 법령도.
+for _r in ("「주차장법 시행규칙」 제6조", "「도로와 다른 시설의 연결에 관한 규칙」 제3조", "「도시 공업지역의 관리 및 활성화에 관한 특별법 시행규칙」 제2조"):
+    assert ksemcheck.local_basis([_r], 5, "경기도 가평군"), _r
+assert not ksemcheck.local_basis(["「가평군사무인계인수규칙」 제2조"], 5, "경기도 가평군")
+assert not ksemcheck.local_basis(["「경기도 공유재산 관리 규칙」 제3조"], 5, "경기도 가평군")
+# 사물 판정은 주어 꼬리만: 사물을 목적어로 품은 사람 주어는 사람이다. 불이익 처분 상대방은 수익 상대방이 아니다. '누구도'는 주민 (PR #248 재리뷰)
+assert [ksemcheck.local_addr(x) for x in ("사용료를체납한자", "수수료를납부하여야하는자", "사업계획을제출한자", "사용료", "시정명령을받은자", "누구도")] == \
+    ["resident", "resident", "resident", "thing", "resident", "resident"]
 def _lr(art, mod, subj, text, refs=()):
     return {"ok": True, "role": "main", "unit": "article", "art": art, "para": 0, "item": 0, "sent": 0, "text": text, "refs": list(refs),
             "readings": 1, "ir": [{"mod": mod, "subj": subj, "obj": "행위", "verb": "하", "conds": [], "excs": [], "args": []}]}

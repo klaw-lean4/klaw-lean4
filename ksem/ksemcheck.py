@@ -310,7 +310,11 @@ LOCAL_ADDR_RESIDENT = re.compile(
 # 공무원도 사인도 될 수 있는 말: 어느 쪽으로도 세지 않는다 (지방공기업 '관리자', 시설 '책임자', 단체 '대표자')
 LOCAL_ADDR_AMBIG = re.compile(r"(?<!건축물)(?:관리자|책임자|대표자)(?:등)?$")
 # 사람이 아닌 주어: 단서의 대상이 아님을 확실히 아는 경우만 (thing). 모르는 주어는 other 로 두고 읽기로 남긴다 (PR #248 리뷰)
-LOCAL_ADDR_THING = re.compile(r"잔액|이자$|기금|계획|장부|대책|회의록|사용료|수수료|의안|예산|재산$|물품$")
+# 꼬리에 고정: 주어의 머리 명사가 사물일 때만. "사용료를 체납한 자"는 사람이다 (PR #248 재리뷰)
+LOCAL_ADDR_THING = re.compile(r"(?:잔액|이자|기금|계획|장부|대책|회의록|사용료|수수료|의안|예산|재산|물품)(?:등)?$")
+# 불이익 처분의 상대방은 수익 상대방이 아니다 ("시정명령을 받은 자", "과태료 처분을 받은 자")
+LOCAL_ADDR_SANCTIONED = re.compile(r"(?:처분|명령|통지|고지|부과)을받은")
+
 # 주어 안 어디에 있든 쪽을 정하는 말 (꼬리만 보면 '위원 및 사무보조자'가 '…자'로, '지원받고자 하는 보호자'가 '보호자'로 간다)
 LOCAL_ADDR_OFFICIAL_IN = re.compile(r"위원|공무원|공무직|직원|위촉된|사무보조|인계|대리하는자|대리자|담당자|결재자|감사반|공용차량|소속")
 LOCAL_ADDR_BENEF_IN = re.compile(r"받고자|받으려|받은|받는|신청|응시|위탁|수탁|하고자하는|하려는")
@@ -325,6 +329,10 @@ def local_addr(subj):
     s = re.sub(r"[\s⟨⟩]", "", subj or "")
     if LOCAL_ADDR_THING.search(s):
         return "thing"
+    if s.startswith("누구"):
+        return "resident"  # "누구도"가 꼬리 '도'로 행정 내부에 가지 않게
+    if LOCAL_ADDR_SANCTIONED.search(s) and LOCAL_ADDR_RESIDENT.search(s):
+        return "resident"
     if LOCAL_ADDR_AMBIG.search(s):
         return "other"
     if LOCAL_ADDR_OFFICIAL.search(s) or LOCAL_ADDR_OFFICIAL_IN.search(s):
@@ -335,25 +343,36 @@ def local_addr(subj):
         return "resident"
     return "other"
 
-def local_basis(ref_texts, lv):
-    """인용 문구가 위임 근거인가. 조례(5)는 법령만(「…조례」·「…규칙」은 아님), 규칙(6)은 법령 또는 조례."""
+def local_law_name(n, org=""):
+    """「…」 이름이 자치법규인가: '조례'가 들었거나, 이 자치법규의 지자체 이름(원문 지자체기관명의 낱말)으로 시작한다.
+    국가 부령(「주차장법 시행규칙」, 「도로와 다른 시설의 연결에 관한 규칙」)은 법령이다 (PR #248 리뷰).
+    지자체 이름을 접두 패턴으로 추측하지 않는다: '도시 …', '군 …' 으로 시작하는 국가 법령이 있다."""
+    if "조례" in n:
+        return True
+    k = "".join(n.split())
+    return any(k.startswith(t) for t in (org or "").split() if len(t) >= 2)
+
+def local_basis(ref_texts, lv, org=""):
+    """인용 문구가 위임 근거인가. 조례(5)는 법령만(자치법규 「…조례」·「○○시 …규칙」은 아님, 국가 부령은 법령),
+    규칙(6)은 법령 또는 조례."""
     for t in ref_texts:
         m = _LOCAL_REF_LAW.match(t or "")
         if m:
             n = (m.group("n") or "").strip()
-            if not n or not re.search(r"(?:조례|규칙)$", n) or lv >= 6 and n.endswith("조례"):
+            local = bool(n) and local_law_name(n, org)
+            if not local or lv >= 6 and "조례" in n:
                 return True
         if lv >= 6 and _LOCAL_REF_ORD.match(t or ""):
             return True
     return False
 
-def local_purpose_basis(res, lv):
+def local_purpose_basis(res, lv, org=""):
     """제1조(목적)가 상위 법령을 드는가 ("「갑법」에서 위임된 사항", "「갑법」에 따라 필요한 사항").
     이것을 조마다의 위임 근거로 볼지는 읽기(KLawC.LocalReserve.Reading.purposeDelegates)로 남긴다."""
     for r in res:
         if r.get("art") == 1000:
             names = re.findall(r"「([^」]+)」", r.get("text") or "")
-            if local_basis([f"「{n}」" for n in names] + list(r.get("refs") or []), lv):
+            if local_basis([f"「{n}」" for n in names] + list(r.get("refs") or []), lv, org):
                 return True
     return False
 
@@ -612,9 +631,9 @@ def law_records(law, res, ctx, counts=None):
             if ri == 0 and lv >= 5 and mod in ("OBL", "PROH", "NOPOWER") and r["art"] not in ctx.get("skip_arts", ()):
                 # 자치법규: 받는 쪽과 위임 근거를 나눠 적고, 어떤 읽기에서 단서에 걸리는 것만 후보로 낸다 (KLawC.LocalReserve)
                 addr = local_addr(subj)
-                abasis = local_basis(all_refs.get(r["art"], []), lv)
+                abasis = local_basis(all_refs.get(r["art"], []), lv, law.get("org", ""))
                 if purpose is None:
-                    purpose = local_purpose_basis(res, lv)
+                    purpose = local_purpose_basis(res, lv, law.get("org", ""))
                 hort = bool(LOCAL_HORTATORY.search(r["text"]))
                 if counts is not None:
                     counts[f"{addr}|{'basis' if abasis else 'purpose' if purpose else 'none'}"] += 1
