@@ -5,6 +5,7 @@ Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
 ## 2026-12-12
 
+- [문장을 읽는 법(한·영) / sentence layer] 주제 조사 "은"과 관형형 어미 "은"을 태거가 가르는 표(`VERB_END`, `ADN_EUN_EXACT`)와 "…하려는"을 설명했습니다. (#191)
 - [구조 검사·Lean 커널·등급과 출력(한·영) / structure checks, Lean kernel, grades and outputs] 문언 신호 다섯 종류, `Core/Calendar.lean`, `penalty_targets.jsonl`을 더했습니다. (#141, #142)
 
 ## 2026-12-11
