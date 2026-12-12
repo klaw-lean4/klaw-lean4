@@ -259,6 +259,30 @@ assert len(_xml_law["articles"]) == 1 and _xml_article["code"] == 1000, _xml_law
 assert klawc.norm(_xml_article["text"]) == klawc.norm(_xml_body), _xml_article
 assert _xml_law["roundtrip_checked"] == _xml_law["roundtrip_ok"] == 1, _xml_law
 
+# 자치법규 원문은 별표·별지를 모두 '서식'으로, 별표번호를 첨부 순번으로 적는다. 구분·번호는 제목에서 읽는다 (#252).
+# 「영동군 하수도 사용 조례」처럼 별표 1~6, 별지 1·2가 순번 0001~0008 로 붙은 꼴을 줄여 만든 견본
+_ax = ('<자치법규><자치법규기본정보><자치법규ID>9</자치법규ID><자치법규명>가군 견본 조례</자치법규명></자치법규기본정보>'
+       '<조문><조>{arts}</조></조문><별표>{units}</별표></자치법규>')
+def _ax_unit(no, title):
+    return (f'<별표단위><별표번호>{no:04d}</별표번호><별표가지번호>00</별표가지번호><별표구분>서식</별표구분>'
+            f'<별표제목>{title}</별표제목></별표단위>')
+_ax_art = ('<조문단위><조문번호>1</조문번호><조문여부>Y</조문여부>'
+           '<조내용>제1조(사용료) 사용료는 별표 3의 기준에 따르고, 신청은 별지 제2호서식에 따른다.</조내용></조문단위>')
+for _titles, _grade in ((["[별표 1] 가", "[별표 2] 나", "[별표 3] 다", "[별지 제1호서식] 라", "[별지 제2호서식] 마"], None),
+                         (["[별표 1] 가", "[별지 제1호서식] 라"], "A"),
+                         (["별표", "[별지 제1호서식] 라"], "M")):
+    with tempfile.TemporaryDirectory() as _xml_dir:
+        _xml_path = os.path.join(_xml_dir, "ordin.xml")
+        with open(_xml_path, "w", encoding="utf-8") as _xml_file:
+            _xml_file.write(_ax.format(arts=_ax_art, units="".join(_ax_unit(i + 1, t) for i, t in enumerate(_titles))))
+        _xl = klawc.parse_law_xml(_xml_path)
+    _xl["name"] = _xl["name"] or "가군 견본 조례"
+    _af = [f for f in klawc.check([_xl], [], [], [], klawc.annex_refs([_xl]))[0] if f["kind"] == "danglingAnnex"]
+    if _grade is None:
+        assert sorted((a["kind"], a["code"]) for a in _xl["annexes"])[:3] == [(1, 1000), (1, 2000), (1, 3000)], _xl["annexes"]
+        assert _af == [], _af
+    else:
+        assert _af and {f["grade"] for f in _af} == {_grade}, (_titles, _af)
 _DETC_KINDS = {"unconstitutionalInForce", "unconstitutionalAmendedAfter"}
 def _detc(xml, arts, snap="20261209"):
     with tempfile.TemporaryDirectory() as td:

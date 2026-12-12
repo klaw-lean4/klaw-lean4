@@ -312,17 +312,28 @@ def parse_law_xml(path, is_ctx=False, part=None):
             law["addendum"] = best_add[1]
             law["addendum_date"] = best_add[0]
     # 별표·서식: 구분 1 = 별표, 2 = 별지·서식. 번호 = 번호 × 1000 + 가지번호. 과태료가 든 표만 본문을 남긴다(메모리).
+    # 자치법규 원문은 별표·별지를 모두 <별표구분>서식</별표구분>으로, <별표번호>는 첨부 순번(0001, 0002, …)으로 적는다.
+    # 실제 구분과 번호는 제목("[별표 3] …", "[별지 제2호서식] …")에 있으므로 제목에서 읽히면 그것을 쓴다 (#252).
+    # 제목에서 번호를 읽지 못한 항목이 하나라도 있으면 목록의 번호를 믿을 수 없으므로 annex_unsure 로 표시한다.
     law["annex_known"] = root.find("별표") is not None
     law["annexes"] = []
+    law["annex_unsure"] = False
     for u in root.iter("별표단위"):
         kd = {"별표": 1, "별지": 2, "서식": 2}.get(txt(u, "별표구분"), 0)
         if kd:
+            title = txt(u, "별표제목")
+            code = artnum(txt(u, "별표번호"), txt(u, "별표가지번호"))
+            tm = ANNEX_TITLE.match(title or "")
+            if tm:
+                kd = 1 if tm.group(1) == "별표" else 2
+                code = int(tm.group(2)) * 1000 + int(tm.group(3) or 0)
+            else:
+                law["annex_unsure"] = True
             if make_skel:
-                law["annexes"].append({"kind": kd, "code": artnum(txt(u, "별표번호"), txt(u, "별표가지번호")), "title": "", "text": ""})
+                law["annexes"].append({"kind": kd, "code": code, "title": "", "text": ""})
             else:
                 body = txt(u, "별표내용")
-                law["annexes"].append({"kind": kd, "code": artnum(txt(u, "별표번호"), txt(u, "별표가지번호")), "title": txt(u, "별표제목"),
-                                       "text": body if "과태료" in body else ""})
+                law["annexes"].append({"kind": kd, "code": code, "title": title, "text": body if "과태료" in body else ""})
     if make_skel and law["id"]:
         skeleton(law)
     return law
@@ -1077,17 +1088,22 @@ def signal_faults(laws):
     return out
 
 
+ANNEX_TITLE = re.compile(r"^\s*[\[［(]?\s*(별표|별지)\s*(?:제\s*)?(\d+)\s*(?:호)?\s*(?:의\s*(\d+))?")
+
 def check(laws, refs, deleg, junyong, annex=(), date=""):
     idx = index(laws)
     byid = {l["id"]: l for l in laws}
     faults, ok = [], []
     have = {l["id"]: {(a["kind"], a["code"]) for a in l.get("annexes", [])} for l in laws}
+    unsure = {l["id"] for l in laws if l.get("annex_unsure")}
     for x in annex:  # 없는 별표·별지 인용
         if (x["kind"], x["annex"]) not in have[x["law"]]:
             nm = ("별표 " if x["kind"] == 1 else "별지 제") + f"{x['annex'] // 1000}" + (f"의{x['annex'] % 1000}" if x["annex"] % 1000 else "") + ("" if x["kind"] == 1 else "호서식")
-            faults.append({"grade": "A", "kind": "danglingAnnex", "law": x["law"], "law_name": x["law_name"], "art": x["art"],
+            u = x["law"] in unsure  # 번호를 읽지 못한 별표가 있으면 목록에 없다고 단정하지 않는다
+            faults.append({"grade": "M" if u else "A", "kind": "danglingAnnex", "law": x["law"], "law_name": x["law_name"], "art": x["art"],
                            "para": x["para"], "item": x["item"], "dst": x["law"], "dst_art": 0, "annex_kind": x["kind"],
-                           "annex_code": x["annex"], "quote": x["quote"], "msg": f"이 법령의 별표 목록에 없는 인용: {nm}"})
+                           "annex_code": x["annex"], "quote": x["quote"],
+                           "msg": f"이 법령의 별표 목록에 없는 인용: {nm}" + (" (번호를 읽지 못한 별표가 있어 확인 못함)" if u else "")})
     # 중복 조문번호
     for l in laws:
         if l.get("context"):
