@@ -6,6 +6,7 @@
 mod dom;
 pub mod py;
 mod pytables;
+pub mod signals;
 
 use py::{is_decimal, isdigit, mul1000_add, norm, prefix_chars, py_int, strip, Int};
 use regex::Regex;
@@ -192,6 +193,8 @@ pub struct Law {
     pub structure: &'static str,
     pub addendum: String,
     pub addendum_date: String,
+    /// 모든 부칙의 문언 신호 (부칙공포일자, 신호). 문맥 전용이면 키가 없다 (#142)
+    pub add_signals: Option<Vec<(String, signals::Signal)>>,
     pub annex_known: bool,
     pub annexes: Vec<Annex>,
     /// skeleton() 이 맨 끝에 덧붙인다
@@ -552,6 +555,7 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
         structure: "",
         addendum: String::new(),
         addendum_date: String::new(),
+        add_signals: None,
         annex_known: false,
         annexes: vec![],
         context: false,
@@ -688,17 +692,23 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
     // 부칙: 가장 최근 것만
     if !make_skel {
         let mut best: Option<(String, String)> = None;
+        // 부칙의 문언 신호(#142)는 모든 부칙에서 뽑는다 (옛 부칙 포함)
+        let mut sigs = Vec::new();
         for u in iter_tag(root, "부칙단위") {
             let d: String = txt(u, "부칙공포일자").chars().filter(|&c| is_decimal(c)).collect();
             let parts: Vec<String> = iter_tag(u, "부칙내용").filter_map(|x| text(x).map(|t| t.to_string())).collect();
             let body = parts.join("\n");
             if !body.is_empty() {
+                for g in signals::text_signals(&body) {
+                    sigs.push((d.clone(), g));
+                }
                 let cand = (d, body);
                 if best.as_ref().map_or(true, |b| cand > *b) {
                     best = Some(cand);
                 }
             }
         }
+        law.add_signals = Some(sigs);
         if let Some((d, b)) = best {
             law.addendum = b;
             law.addendum_date = d;
@@ -870,6 +880,29 @@ pub fn write_law(out: &mut String, l: &Law) {
     o.s("structure", l.structure);
     o.s("addendum", &l.addendum);
     o.s("addendum_date", &l.addendum_date);
+    if let Some(sg) = &l.add_signals {
+        list(o.key("add_signals"), sg, |out, (d, g)| {
+            out.push('[');
+            json_str(out, d);
+            out.push_str(", ");
+            json_str(out, g.kind);
+            out.push_str(", ");
+            let mut io = Obj::new(out);
+            match &g.info {
+                signals::SigInfo::Cite(c) => io.s("cite", c),
+                signals::SigInfo::Date(y, m, dd, t) => {
+                    let o = io.key("date");
+                    o.push_str(&format!("[{y}, {m}, {dd}]"));
+                    io.s("text", t);
+                }
+                signals::SigInfo::Word(w) => io.s("word", w),
+            }
+            io.end();
+            out.push_str(", ");
+            json_str(out, &g.quote);
+            out.push(']');
+        });
+    }
     o.b("annex_known", l.annex_known);
     list(o.key("annexes"), &l.annexes, |out, x| {
         let mut o = Obj::new(out);

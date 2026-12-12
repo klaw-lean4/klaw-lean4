@@ -1536,6 +1536,8 @@ def _parse_xml_rust(bin_path, tasks, jobs, tmp_dir):
                         ft = a.get("fine_text")
                         if ft:
                             ft["paras"] = [tuple(x) for x in ft["paras"]]
+                    if "add_signals" in l:  # 파이썬 파서는 튜플로 둔다(#142)
+                        l["add_signals"] = [tuple(x) for x in l["add_signals"]]
                     yield f, l, None
             if pr.returncode != 0 or n != len(files):
                 raise RuntimeError(f"klaw-xml 이 실패했습니다 (rc {pr.returncode}, {n}/{len(files)}개)")

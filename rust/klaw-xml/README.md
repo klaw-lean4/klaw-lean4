@@ -4,6 +4,8 @@
 법제처 XML(법령·행정규칙·자치법규)을 조·항·호·목 AST dict 로 바꿉니다. 같은 입력에서
 파이썬 dict 와 키, 키 순서, 값, 형(정수·참거짓·문자열)까지 같은 JSON 을 냅니다 (#180).
 
+부칙의 문언 신호(#142) `add_signals` 를 만드는 `text_signals`·`days_in` 도 옮겼습니다(`src/signals.rs`).
+
 결정적 코드만 씁니다. 파이프라인에 LLM 은 없습니다.
 
 ## 빌드
@@ -31,8 +33,10 @@ target/release/klaw-xml parse [--ctx] [--strict] [--part K/N] [--jobs N] [--list
 ## 파이썬과 견주기
 
 ```bash
-python3 rust/klaw-xml/compare.py [--ctx] [--strict] [--part K/N] [--jobs 2] [--limit N] 경로...
+python3 rust/klaw-xml/compare.py [--ctx] [--strict] [--part K/N] [--jobs 2] [--limit N] [--from 목록] 경로...
 ```
+
+`--from` 은 한 줄에 경로 하나인 목록 파일입니다(경로가 많아 명령행 길이를 넘을 때). 끝 줄에 견준 `add_signals` 의 종류별 수를 적습니다.
 
 경로가 디렉터리면 그 아래 `*.xml` 을 이름순으로 모읍니다(`--limit N` 이면 앞의 N개).
 디코드한 값의 첫 차이 자리(JSON 경로)와, `json.dumps(…, ensure_ascii=False)` 바이트 일치(키 순서)를 모두 봅니다.
@@ -67,6 +71,13 @@ python3 rust/klaw-xml/compare.py [--ctx] [--strict] [--part K/N] [--jobs 2] [--l
   태그가 `{ns}이름` 이라 어떤 태그와도 같지 않습니다. `xmlns=""` 는 이름공간을 끕니다.
 - **줄끝**: `\r\n`, 홀로 선 `\r` 은 `\n` 이 되고, 문자 참조 `&#13;` 은 `\r` 로 남습니다.
 - **인코딩**: BOM 과 XML 선언의 `encoding` 을 따릅니다(말뭉치는 모두 UTF-8).
+- **`add_signals` (#142)**: 문맥 전용(skeleton)이 아닐 때만 `addendum_date` 뒤에 키가 생기고, 본문이 빈 부칙은 건너뜁니다.
+  원소는 튜플 `(부칙공포일자, 종류, info, 원문 조각)` 이라 JSON 배열이고, 파이프라인은 받은 뒤 튜플로 되돌립니다.
+  날짜 식의 뒤보기 `(?<!\d)`, `(?<![\d.])` 와 앞보기 `(?!\d)` 는 맞은 자리에서 손으로 보고, 실패하면 한 글자 뒤에서 다시 찾습니다
+  (그 시작 자리에서 맞을 수 있는 길이는 하나뿐이라 파이썬 역추적과 같습니다). 같은 어절 식
+  `(?<![^\s(])(…)\s+\1(?=\s)` 은 역참조가 있어 글자 배열에서 손으로 찾습니다(갈래끼리 앞부분이 겹치지 않음).
+  `_SIG_SEQ_SKIP_RX` 의 `$` 는 참거짓만 쓰고 앞이 `\s*` 라 `\z` 로 바꿔도 같습니다. 인용 가리기(`Q` × 글자 수)와 표 줄 가리기는
+  글자 수를 지키므로 가린 문자열의 글자 위치로 원문을 자릅니다.
 
 ## XML 읽기
 
@@ -91,6 +102,19 @@ python3 rust/klaw-xml/compare.py [--ctx] [--strict] [--part K/N] [--jobs 2] [--l
 | 가장 큰 행정규칙 (11 MB) | 1 | 0 |
 | `tests/samples` + 손으로 쓴 함정 견본 (기본·`--strict`·`--ctx`·`--part 1/3`) | 55 × 4 | 0 (양쪽 오류 18) |
 
+`add_signals`(#142)를 옮긴 뒤 다시 견준 결과(2026-12-12). 괄호는 견준 신호 수입니다.
+
+| 표본 | 파일 | 불일치 |
+|---|---:|---:|
+| `tests/samples` | 22 | 0 |
+| law·admrul·ordin 각각 앞 2000 + 50개마다 하나 (기본, `--ctx`, `--part 1/3`) | (2072 + 2447 + 5206) × 3 | 0 |
+| law 전체 (citeOrder 52, invalidDate 4, repeatedWord 2) | 5640 | 0 |
+| admrul 전체 | 24367 | 0 |
+| ordin 5개마다 하나 | 32469 | 0 |
+| 부칙에 무작위 조각(인용 번호 열, 날짜 두 꼴, 유니코드 숫자, 따옴표, 표 글자, 같은 어절)을 넣은 합성 XML, 시드 3개 (citeOrder 13538, invalidDate 20470, repeatedWord 66122) | 20000 | 0 |
+
+`python3 tests/test_rust_xml.py` 도 ok 입니다(Rust 쪽 `add_signals` 를 튜플로 되돌려야 파싱 캐시가 같습니다).
+
 ## 잰 값
 
 12코어 공용 서버, 페이지 캐시가 데워진 상태, 세 번 잰 값이 같았습니다. 파이썬은 한 프로세스에서 파일마다
@@ -107,7 +131,7 @@ law 표본에서 XML 읽기만 보면 roxmltree 1.55 s, quick-xml DOM 0.5 s 였�
 
 `KLAW_RUST_XML=1 python3 ksem/klawc.py all …` 이면 1단계(`stage_parse`)가 파싱 캐시에 없는 파일을 이 실행 파일로 읽습니다.
 값이 경로면 그 실행 파일을 씁니다. 켰는데 실행 파일이 없으면 파이썬으로 돌아가지 않고 멈춥니다.
-Rust 가 오류를 낸 파일은 파이썬으로 다시 읽어 오류 문구(`bad`)까지 같게 하고, `fine_text.paras` 는 튜플로 되돌립니다.
+Rust 가 오류를 낸 파일은 파이썬으로 다시 읽어 오류 문구(`bad`)까지 같게 하고, `fine_text.paras` 와 `add_signals` 는 튜플로 되돌립니다.
 `tests/test_rust_xml.py` 가 견본 두 묶음에서 두 파서의 빌드 출력이 같은지(`scripts/compare_build.py`) 봅니다.
 
 2026-12-12 개발 서버, `klawc.py all --no-sem --no-lean --jobs 2`, 2026-12-09 스냅샷 표본, 빌드 출력 비교는 모두 SAME:
