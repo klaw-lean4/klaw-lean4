@@ -16,7 +16,7 @@
 | `systemd/klaw-psi-guard.service`, `systemd/klaw-boot-report.service` | 위 두 가지를 사용자 유닛으로 띄웁니다. 설정은 `~/.config/klaw/psi-guard.env`(`PSI_ARGS`, `MENTION`, `DCARD_DIR`, `CHANNEL`). |
 | `root/harden_runner.sh` | GitHub Actions self-hosted runner 서비스(`actions.runner.*.service`)에 메모리 상한(기본 8G, swap 0)과 권한 제한(`NoNewPrivileges`, `ProtectSystem=full` 등)을 drop-in 으로 덧붙입니다. runner 가 작업 중이면 다시 띄우지 않습니다. runner 계정이 관리자·docker 무리에 있으면 경고합니다(#161). |
 | `root/apply_oom_server.sh` | 서버 전역(root): 사용자별 `MemoryHigh` 36G·`MemoryMax` 40G, oomd 가 SSH 세션을 포함한 사용자 slice 와 swap 을 봄, softdog + `RuntimeWatchdogSec=60s`, 패닉·소프트 락업 10초 뒤 재부팅. 빌드가 돌거나 36G 넘게 쓰는 사용자가 있으면 멈춥니다. |
-| `bin/klaw-status` + `klaw-status-check.timer` | 2분마다 디스크·메모리·swap 을 보고, 수준이 바뀔 때만 Discord 에 알립니다. 메모리는 커널 워터마크처럼 세 단계(주의: 새 일 멈춤, 위험: 우리 빌드 얼림, 치명: 사람 알림)로, 남은 메모리와 PSI 중 나쁜 쪽을 씁니다(#271). |
+| `bin/klaw-status` + `klaw-status-check.timer` | 2분마다 디스크·메모리·swap 을 보고, 수준이 바뀔 때만 Discord 에 알립니다. 메모리는 커널 워터마크처럼 세 단계(주의: 새 일 멈춤, 위험: 우리 빌드 얼림, 치명: 사람 알림)로, 남은 메모리와 PSI 중 나쁜 쪽을 씁니다(#271). swap 은 쓰인 양이 아니라 다시 읽는 속도로 보고, 진입·해제 기준을 달리하고 10분 머문 뒤에만 내려갑니다(#275). |
 | `klaw-status-daily.timer` | 매일 아침 9시(한국 시각) 한 줄 요약: 디스크, 메모리, swap, 빌드 줄(잡은 일과 기다리는 수), 실패한 `klaw-*` 유닛. |
 | `bin/klaw-janitor` + `klaw-janitor.timer` | 매일 새벽 4시 30분, 보관 기간(기본 7일) 동안 안 바뀐 이 계정의 빌드 출력 폴더를 찾아 알립니다. 기본은 보고만 하고, 설정에서 `DELETE=1` 로 켜야 지웁니다. git 저장소·워크트리, 프로세스가 쓰는 폴더, `KEEP` 이름은 건드리지 않습니다. |
 | `install.sh` | 위 파일을 이 계정에 설치하고 켭니다. `--uninstall` 로 되돌립니다. |
