@@ -1,0 +1,367 @@
+//! `ksemcheck.propagate_junyong(laws, junyong, out, chains)`.
+//!
+//! 하는 일(파이썬과 같음):
+//! - 치환쌍(`subs`)이 있는 준용 간선마다 피준용 조(항)의 sem 줄(`OUT/sem/<dst>.jsonl`, 디스크에서 읽음)을 골라
+//!   글을 바꾸고, 호출 법령의 `law_records(...)[0]`(규범)을 만들어 `idx`(10,000,001 부터)·`junyong_from` 을 붙여
+//!   `OUT/shards/norm-NN.jsonl` 끝에 덧붙인다.
+//! - 실제로 일어난 치환을 `OUT/junyong_audit.jsonl` 에 쓴다(하나도 없으면 파일을 건드리지 않음).
+//! - 옮긴 규범 수를 돌려준다.
+//!
+//! 파이썬은 피준용 법령의 sem 줄 전체를 dict 에 들고 있지만, 이 판은 간선이 쓰는 조의 `ok` 인 조·항 줄만 든다.
+
+use crate::pyjson::{self, Style};
+use klaw_rec::rec::{law_ctx, law_records, KnpTable};
+use klaw_rec::util::{truthy, R};
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::Path;
+
+type Node = (String, i64);
+
+fn gs(j: &Value, k: &str) -> R<String> {
+    match j.get(k) {
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(v) => Err(format!("TypeError: junyong {k} = {v}")),
+        None => Err(format!("KeyError: '{k}'")),
+    }
+}
+
+fn gi(j: &Value, k: &str) -> R<i64> {
+    j.get(k).and_then(|v| v.as_i64()).ok_or_else(|| format!("KeyError: '{k}'"))
+}
+
+/// Tarjan(반복형). 노드 → 순환 성분 번호(크기 2 이상이거나 제 고리가 있을 때만)
+fn cyclic_comp(g: &HashMap<Node, BTreeSet<Node>>) -> HashMap<Node, usize> {
+    let mut nodes: Vec<&Node> = g.keys().collect();
+    nodes.extend(g.values().flatten());
+    let mut index: HashMap<&Node, usize> = HashMap::new();
+    let mut low: HashMap<&Node, usize> = HashMap::new();
+    let mut on: HashSet<&Node> = HashSet::new();
+    let mut st: Vec<&Node> = vec![];
+    let mut n = 0usize;
+    let mut out: HashMap<Node, usize> = HashMap::new();
+    let mut ncomp = 0usize;
+    let empty = BTreeSet::new();
+    for root in nodes {
+        if index.contains_key(root) {
+            continue;
+        }
+        let mut work: Vec<(&Node, std::collections::btree_set::Iter<Node>)> = vec![(root, g.get(root).unwrap_or(&empty).iter())];
+        index.insert(root, n);
+        low.insert(root, n);
+        n += 1;
+        st.push(root);
+        on.insert(root);
+        while !work.is_empty() {
+            let v = work.last().unwrap().0;
+            let mut pushed = None;
+            while let Some(w) = work.last_mut().unwrap().1.next() {
+                if !index.contains_key(w) {
+                    pushed = Some(w);
+                    break;
+                }
+                if on.contains(w) {
+                    let lv = low[v].min(index[w]);
+                    low.insert(v, lv);
+                }
+            }
+            if let Some(w) = pushed {
+                index.insert(w, n);
+                low.insert(w, n);
+                n += 1;
+                st.push(w);
+                on.insert(w);
+                work.push((w, g.get(w).unwrap_or(&empty).iter()));
+                continue;
+            }
+            work.pop();
+            if let Some((p, _)) = work.last() {
+                let lp = low[p].min(low[v]);
+                low.insert(p, lp);
+            }
+            if low[v] == index[v] {
+                let mut comp = vec![];
+                loop {
+                    let w = st.pop().unwrap();
+                    on.remove(w);
+                    comp.push(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                let cyclic = comp.len() > 1 || g.get(comp[0]).map(|s| s.contains(comp[0])).unwrap_or(false);
+                if cyclic {
+                    for x in comp {
+                        out.insert(x.clone(), ncomp);
+                    }
+                }
+                ncomp += 1;
+            }
+        }
+    }
+    out
+}
+
+/// `re.search(r"[가-힣]$", a)`: `$` 는 끝의 줄바꿈 앞에서도 맞는다
+fn ends_hangul(a: &str) -> bool {
+    let cs: Vec<char> = a.chars().rev().take(2).collect();
+    let h = |c: char| ('가'..='힣').contains(&c);
+    match cs.as_slice() {
+        [c, ..] if h(*c) => true,
+        ['\n', c] => h(*c),
+        _ => false,
+    }
+}
+
+const BLOCK: &[char] = &['서', '원', '관', '소', '청', '실', '표', '권', '금', '비', '율'];
+
+struct Subst {
+    /// (a, b, 뒤보기 금지 여부) — 길이 내림차순(같으면 처음 나온 순서)
+    pairs: Vec<(String, String, bool)>,
+}
+
+impl Subst {
+    fn new(subs: &Value) -> Subst {
+        let mut m: indexmap::IndexMap<String, String> = indexmap::IndexMap::new();
+        if let Some(a) = subs.as_array() {
+            for p in a {
+                let (x, y) = (p.get(0).and_then(|v| v.as_str()).unwrap_or(""), p.get(1).and_then(|v| v.as_str()).unwrap_or(""));
+                if !x.is_empty() {
+                    m.insert(x.to_string(), y.to_string());
+                }
+            }
+        }
+        let mut pairs: Vec<(String, String, bool)> = m.into_iter().map(|(a, b)| { let h = ends_hangul(&a); (a, b, h) }).collect();
+        pairs.sort_by_key(|p| std::cmp::Reverse(p.0.chars().count()));
+        Subst { pairs }
+    }
+
+    /// `rx.sub(rep, x)` (대안 순서대로 시도하는 글자 그대로의 식)
+    fn sub_str(&self, x: &str, tag: Option<&str>, audit: &mut Vec<Map<String, Value>>) -> String {
+        if self.pairs.is_empty() {
+            return x.to_string();
+        }
+        let mut out = String::with_capacity(x.len());
+        let mut pos = 0;
+        'outer: while pos < x.len() {
+            let rest = &x[pos..];
+            for (a, b, la) in &self.pairs {
+                if rest.starts_with(a.as_str()) {
+                    if *la {
+                        if let Some(c) = rest[a.len()..].chars().next() {
+                            if BLOCK.contains(&c) {
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some(t) = tag {
+                        let mut e = Map::new();
+                        e.insert("field".into(), Value::String(t.into()));
+                        e.insert("before".into(), Value::String(x.into()));
+                        e.insert("match".into(), Value::String(a.clone()));
+                        e.insert("replaced".into(), Value::String(b.clone()));
+                        audit.push(e);
+                    }
+                    out.push_str(b);
+                    pos += a.len();
+                    continue 'outer;
+                }
+            }
+            let c = rest.chars().next().unwrap();
+            out.push(c);
+            pos += c.len_utf8();
+        }
+        out
+    }
+
+    /// `sub(x, subs, tag)`: 목록은 원소마다, 글은 바꾸고, 그 밖은 그대로
+    fn sub(&self, x: &Value, tag: Option<&str>, audit: &mut Vec<Map<String, Value>>) -> Value {
+        match x {
+            Value::Array(a) => Value::Array(a.iter().map(|i| self.sub(i, tag, audit)).collect()),
+            Value::String(s) => Value::String(self.sub_str(s, tag, audit)),
+            other => other.clone(),
+        }
+    }
+}
+
+pub struct JunyongEnv<'a> {
+    pub out: &'a Path,
+    pub style: Style,
+    pub chains: Option<&'a Map<String, Value>>,
+    pub knp: Option<&'a KnpTable>,
+}
+
+/// 간선 목록 (정렬 순서). `byid` 는 문맥 전용이 아닌 법령 id 의 집합.
+pub fn edges(junyong: &[Value], byid: &HashSet<String>) -> R<Vec<Value>> {
+    let mut g: HashMap<Node, BTreeSet<Node>> = HashMap::new();
+    for j in junyong {
+        if truthy(j.get("dst")) {
+            g.entry((gs(j, "src")?, gi(j, "src_art")?)).or_default().insert((gs(j, "dst")?, gi(j, "dst_art")?));
+        }
+    }
+    let comp = cyclic_comp(&g);
+    let mut edges: BTreeMap<(String, i64, i64, String, i64, i64), &Value> = BTreeMap::new();
+    for j in junyong {
+        if !(truthy(j.get("subs")) && truthy(j.get("dst"))) {
+            continue;
+        }
+        let (src, dst) = (gs(j, "src")?, gs(j, "dst")?);
+        if !(byid.contains(&src) && byid.contains(&dst)) {
+            continue;
+        }
+        let a: Node = (src.clone(), gi(j, "src_art")?);
+        let b: Node = (dst.clone(), gi(j, "dst_art")?);
+        if let (Some(x), Some(y)) = (comp.get(&a), comp.get(&b)) {
+            if x == y {
+                continue;
+            }
+        }
+        edges.insert((src, a.1, gi(j, "src_para")?, dst, b.1, gi(j, "dst_para")?), j);
+    }
+    Ok(edges.into_values().cloned().collect())
+}
+
+/// 피준용 법령의 줄 가운데 간선이 고를 수 있는 것만 (ok, 조 번호가 맞음, 조·항 단위)
+fn load_dst(path: &Path, arts: &HashSet<i64>) -> R<Option<Vec<Value>>> {
+    let f = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut rd = BufReader::new(f);
+    let mut line = Vec::new();
+    rd.read_until(b'\n', &mut line).map_err(|e| e.to_string())?;
+    let mut out = vec![];
+    loop {
+        line.clear();
+        if rd.read_until(b'\n', &mut line).map_err(|e| e.to_string())? == 0 {
+            break;
+        }
+        let r: Value = serde_json::from_slice(&line).map_err(|e| format!("JSONDecodeError: {e}"))?;
+        if !truthy(r.get("ok")) {
+            continue;
+        }
+        let art = r.get("art").and_then(|v| v.as_i64());
+        let unit = r.get("unit").and_then(|v| v.as_str());
+        if art.map(|a| arts.contains(&a)).unwrap_or(false) && matches!(unit, Some("article") | Some("para")) {
+            out.push(r);
+        }
+    }
+    Ok(Some(out))
+}
+
+/// `propagate_junyong`. `src_laws` 는 간선의 src 법령(문맥 전용 아님, 같은 id 가 여럿이면 마지막).
+pub fn propagate(edges: &[Value], src_laws: &HashMap<String, Value>, env: &JunyongEnv) -> R<u64> {
+    let mut need: HashMap<String, HashSet<i64>> = HashMap::new();
+    for j in edges {
+        need.entry(gs(j, "dst")?).or_default().insert(gi(j, "dst_art")?);
+    }
+    let mut dst_cache: HashMap<String, Option<Vec<Value>>> = HashMap::new();
+    let mut files: HashMap<u32, BufWriter<File>> = HashMap::new();
+    let mut audit: Vec<Map<String, Value>> = vec![];
+    let (mut n_moved, mut serial) = (0u64, 10_000_000i64);
+    for j in edges {
+        let dst_id = gs(j, "dst")?;
+        if !dst_cache.contains_key(&dst_id) {
+            let p = env.out.join("sem").join(format!("{dst_id}.jsonl"));
+            dst_cache.insert(dst_id.clone(), load_dst(&p, &need[&dst_id])?);
+        }
+        let res = match &dst_cache[&dst_id] {
+            Some(r) => r,
+            None => continue,
+        };
+        let (dst_art, dst_para) = (gi(j, "dst_art")?, gi(j, "dst_para")?);
+        let sb = Subst::new(j.get("subs").unwrap_or(&Value::Null));
+        let mut subres = vec![];
+        let a0 = audit.len();
+        for r in res {
+            if r.get("art").and_then(|v| v.as_i64()) != Some(dst_art) {
+                continue;
+            }
+            if dst_para != 0 && r.get("para") != Some(&Value::from(dst_para)) {
+                continue;
+            }
+            let mut irs = vec![];
+            if let Some(ir_list) = r.get("ir") {
+                for ir in ir_list.as_array().ok_or("ir is not a list")? {
+                    let mut o = ir.as_object().ok_or("ir is not a dict")?.clone();
+                    for k in ["subj", "obj", "verb", "conds", "args", "excs"] {
+                        if let Some(v) = o.get(k) {
+                            let nv = sb.sub(v, Some(k), &mut audit);
+                            o.insert(k.into(), nv);
+                        }
+                    }
+                    irs.push(Value::Object(o));
+                }
+            }
+            let mut o = r.as_object().unwrap().clone();
+            o.insert("art".into(), j["src_art"].clone());
+            o.insert("para".into(), j["src_para"].clone());
+            o.insert("ir".into(), Value::Array(irs));
+            let t = sb.sub(r.get("text").unwrap_or(&Value::String(String::new())), Some("text"), &mut audit);
+            o.insert("text".into(), t);
+            subres.push(Value::Object(o));
+        }
+        for e in &mut audit[a0..] {
+            for k in ["src", "src_art", "src_para", "dst", "dst_art", "dst_para"] {
+                e.insert(k.into(), j[k].clone());
+            }
+        }
+        if subres.is_empty() {
+            continue;
+        }
+        let src = src_laws.get(&gs(j, "src")?).ok_or("src law missing")?;
+        let ctx = law_ctx(src, env.chains)?;
+        let norms = law_records(src, &subres, &ctx, env.knp)?.norms;
+        let mut jf = Map::new();
+        jf.insert("law".into(), j["dst"].clone());
+        jf.insert("art".into(), j["dst_art"].clone());
+        jf.insert("para".into(), j["dst_para"].clone());
+        jf.insert("subs".into(), j["subs"].clone());
+        let jf = Value::Object(jf);
+        for mut n in norms {
+            serial += 1;
+            let o = n.as_object_mut().ok_or("norm is not a dict")?;
+            o.insert("idx".into(), Value::from(serial));
+            o.insert("junyong_from".into(), jf.clone());
+            let g = |k: &str| klaw_rec::text::py_str(o.get(k).unwrap_or(&Value::Null));
+            let sk = klaw_rec::shard_of(&format!("{}|{}|{}", g("fam"), g("subj"), g("act")));
+            if !files.contains_key(&sk) {
+                let p = env.out.join("shards").join(format!("norm-{sk:02}.jsonl"));
+                let f = OpenOptions::new().create(true).append(true).open(p).map_err(|e| e.to_string())?;
+                files.insert(sk, BufWriter::new(f));
+            }
+            files.get_mut(&sk).unwrap().write_all(&pyjson::line(&n, env.style)).map_err(|e| e.to_string())?;
+            n_moved += 1;
+        }
+    }
+    for (_, mut f) in files {
+        f.flush().map_err(|e| e.to_string())?;
+    }
+    if !audit.is_empty() {
+        let mut f = BufWriter::new(File::create(env.out.join("junyong_audit.jsonl")).map_err(|e| e.to_string())?);
+        for e in audit {
+            f.write_all(&pyjson::line(&Value::Object(e), env.style)).map_err(|e| e.to_string())?;
+        }
+        f.flush().map_err(|e| e.to_string())?;
+    }
+    Ok(n_moved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn subst_like_python() {
+        let sb = Subst::new(&json!([["법원", "위원회"], ["법", "규칙"], ["", "x"], ["법", "영"]]));
+        let mut au = vec![];
+        // "법원" 이 먼저(길이), "법" 은 뒤에 "원" 이 오면 안 됨 → "법원장"의 "법원" 은 바꾸고, "법관"의 "법"은 그대로
+        assert_eq!(sb.sub_str("법원장과 법관과 법", Some("t"), &mut au), "위원회장과 법관과 영");
+        assert_eq!(au.len(), 2);
+        assert!(ends_hangul("가\n"));
+        assert!(!ends_hangul("a"));
+    }
+}

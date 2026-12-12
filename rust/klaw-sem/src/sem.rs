@@ -1,0 +1,252 @@
+//! `ksemcheck.sem_law(law)` 와 `_worker(job)` 의 sem 캐시 처리.
+
+use crate::pyjson::{self, Style};
+use klaw_rec::rec::KnpTable;
+use klaw_rec::util::{truthy, R};
+use ksem_front::V;
+use num_traits::ToPrimitive;
+use serde_json::{Map, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+
+/// ksem-front 의 값(삽입 순서 dict) → serde 값. orjson 은 64비트(부호 있는 i64 와 u64)를 넘는 정수에서
+/// `JSONEncodeError: Integer exceeds 64-bit range` 를 낸다. 이 판은 두 꼴 모두에서 그 오류를 낸다
+/// (`json.dumps` 꼴은 큰 정수를 그대로 쓰지만 serde 값이 담지 못한다: README "남은 것").
+pub fn v_to_json(v: V) -> R<Value> {
+    Ok(match v {
+        V::Null => Value::Null,
+        V::Bool(b) => Value::Bool(b),
+        V::Int(i) => {
+            if let Some(x) = i.to_i64() {
+                Value::from(x)
+            } else if let Some(x) = i.to_u64() {
+                Value::from(x)
+            } else {
+                return Err("JSONEncodeError: Integer exceeds 64-bit range".into());
+            }
+        }
+        V::Str(s) => Value::String(s),
+        V::List(xs) => Value::Array(xs.into_iter().map(v_to_json).collect::<R<Vec<_>>>()?),
+        V::Dict(es) => {
+            let mut m = Map::with_capacity(es.len());
+            for (k, x) in es {
+                m.insert(k, v_to_json(x)?);
+            }
+            Value::Object(m)
+        }
+    })
+}
+
+fn key<'a>(d: &'a Value, k: &str) -> R<&'a Value> {
+    d.get(k).ok_or_else(|| format!("KeyError: '{k}'"))
+}
+
+fn text_of(d: &Value) -> R<&str> {
+    key(d, "text")?.as_str().ok_or_else(|| "TypeError: text is not a str".to_string())
+}
+
+fn list_of<'a>(d: &'a Value, k: &str) -> R<&'a Vec<Value>> {
+    key(d, k)?.as_array().ok_or_else(|| format!("TypeError: {k} is not a list"))
+}
+
+/// `put(res, a, p, i, m, unit)`: `res.update({"law", "art", "para", "item", "mok", "unit"})`
+fn put(out: &mut Vec<Value>, res: V, law_id: &Value, a: &Value, p: &Value, i: &Value, m: &Value, unit: &str) -> R<()> {
+    let mut r = v_to_json(res)?;
+    let o = r.as_object_mut().ok_or("analyze 결과가 dict 가 아님")?;
+    o.insert("law".into(), law_id.clone());
+    o.insert("art".into(), a.clone());
+    o.insert("para".into(), p.clone());
+    o.insert("item".into(), i.clone());
+    o.insert("mok".into(), m.clone());
+    o.insert("unit".into(), Value::String(unit.into()));
+    out.push(r);
+    Ok(())
+}
+
+/// `sem_law(law)`: 조·항·호·목을 파이썬과 같은 순서·조건으로 ksem 에 보낸다.
+pub fn sem_law(law: &Value) -> R<Vec<Value>> {
+    let mut out = vec![];
+    let id = key(law, "id")?;
+    let zero = Value::from(0);
+    for art in list_of(law, "articles")? {
+        if truthy(art.get("deleted")) || truthy(art.get("future")) {
+            continue;
+        }
+        let a = key(art, "code")?;
+        let at = text_of(art)?;
+        if !ksem_front::clean(at, true).is_empty() {
+            for r in ksem_front::analyze_text(at, true) {
+                put(&mut out, r, id, a, &zero, &zero, &zero, "article")?;
+            }
+        }
+        for para in list_of(art, "paras")? {
+            if truthy(para.get("deleted")) {
+                continue;
+            }
+            let pt = text_of(para)?;
+            let pno = key(para, "no")?;
+            if !pt.is_empty() {
+                for r in ksem_front::analyze_text(pt, false) {
+                    put(&mut out, r, id, a, pno, &zero, &zero, "para")?;
+                }
+            }
+            for it in list_of(para, "items")? {
+                let itext = text_of(it)?;
+                let t = ksem_front::clean(itext, false);
+                if !t.is_empty() && t != "삭제" {
+                    let (ok, mut r) = ksem_front::analyze_item(itext);
+                    r.set("ok", V::Bool(ok));
+                    r.set("text", V::Str(t));
+                    put(&mut out, r, id, a, pno, key(it, "no")?, &zero, "item")?;
+                }
+                let subs = match it.get("subs") {
+                    None => continue,
+                    Some(Value::Array(s)) => s,
+                    Some(_) => return Err("TypeError: subs is not a list".into()),
+                };
+                for sub in subs {
+                    let stext = text_of(sub)?;
+                    let t = ksem_front::clean(stext, false);
+                    if !t.is_empty() && t != "삭제" {
+                        let (ok, mut r) = ksem_front::analyze_item(stext);
+                        r.set("ok", V::Bool(ok));
+                        r.set("text", V::Str(t));
+                        put(&mut out, r, id, a, pno, key(it, "no")?, key(sub, "no")?, "mok")?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `volatile = any(x.get("future") for x in law["articles"])`
+pub fn volatile(law: &Value) -> bool {
+    law.get("articles").and_then(|a| a.as_array()).map(|a| a.iter().any(|x| truthy(x.get("future")))).unwrap_or(false)
+}
+
+/// 캐시 읽기. `Ok(None)` 은 파이썬의 `FileNotFoundError`/`ValueError`(다시 분석), `Err` 는 그 밖의 예외(법령 오류).
+fn read_cache(path: &Path, law: &Value, version: &str) -> R<Option<Vec<Value>>> {
+    let f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("OSError: {e}")),
+    };
+    let mut rd = BufReader::new(f);
+    let mut line = Vec::new();
+    rd.read_until(b'\n', &mut line).map_err(|e| format!("OSError: {e}"))?;
+    let meta: Value = match serde_json::from_slice(&line) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    let mo = match &meta {
+        Value::Object(o) => o,
+        _ => return Err("AttributeError: 'list' object has no attribute 'get'".into()),
+    };
+    if !truthy(mo.get("_meta")) {
+        return Ok(None);
+    }
+    let sha = key(law, "sha256")?;
+    if mo.get("sha256") != Some(sha) || mo.get("version").and_then(|v| v.as_str()) != Some(version) {
+        return Ok(None);
+    }
+    let mut res = vec![];
+    loop {
+        line.clear();
+        let n = rd.read_until(b'\n', &mut line).map_err(|e| format!("OSError: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        match serde_json::from_slice::<Value>(&line) {
+            Ok(v) => res.push(v),
+            Err(_) => return Ok(None),
+        }
+    }
+    Ok(Some(res))
+}
+
+/// 작업자 하나의 결과 (`_worker` 가 돌려주는 것에서 부모가 쓰는 것)
+pub struct WorkOut {
+    pub st: Option<Value>,
+    pub shard_lines: Vec<(&'static str, u32, Vec<u8>)>,
+    pub typing: Vec<Value>,
+    pub cached: bool,
+    pub err: Option<String>,
+}
+
+/// `absorb` 의 샤드 줄: norms → qtys → defs → dls
+pub fn shard_lines(r: &klaw_rec::rec::Records, style: Style) -> R<Vec<(&'static str, u32, Vec<u8>)>> {
+    let g = |v: &Value, k: &str| -> R<String> { Ok(klaw_rec::text::py_str(key(v, k)?)) };
+    let mut out = Vec::with_capacity(r.norms.len() + r.qtys.len() + r.defs.len() + r.dls.len());
+    for n in &r.norms {
+        out.push(("norm", klaw_rec::shard_of(&format!("{}|{}|{}", g(n, "fam")?, g(n, "subj")?, g(n, "act")?)), pyjson::line(n, style)));
+    }
+    for q in &r.qtys {
+        out.push(("qty", klaw_rec::shard_of(&format!("{}|{}|{}|{}", g(q, "fam")?, g(q, "subj")?, g(q, "act")?, g(q, "kind")?)), pyjson::line(q, style)));
+    }
+    for d in &r.defs {
+        out.push(("def", klaw_rec::shard_of(&format!("{}|{}", g(d, "fam")?, g(d, "term")?)), pyjson::line(d, style)));
+    }
+    for d in &r.dls {
+        out.push(("dl", klaw_rec::shard_of(&g(d, "fam")?), pyjson::line(d, style)));
+    }
+    Ok(out)
+}
+
+pub struct Env<'a> {
+    pub sem_dir: &'a Path,
+    pub version: &'a str,
+    pub style: Style,
+    pub chains: Option<&'a Map<String, Value>>,
+    pub knp: Option<&'a KnpTable>,
+}
+
+fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
+    let id = klaw_rec::text::py_str(key(law, "id")?);
+    let path = env.sem_dir.join(format!("{id}.jsonl"));
+    let vol = volatile(law);
+    let mut cached = false;
+    let mut res = None;
+    if !vol {
+        res = read_cache(&path, law, env.version)?;
+        cached = res.is_some();
+    }
+    let res = match res {
+        Some(r) => r,
+        None => {
+            let res = sem_law(law)?;
+            if !vol {
+                let mut meta = Map::new();
+                meta.insert("_meta".into(), Value::Bool(true));
+                meta.insert("sha256".into(), key(law, "sha256")?.clone());
+                meta.insert("version".into(), Value::String(env.version.into()));
+                let mut tmp = path.clone().into_os_string();
+                tmp.push(".tmp");
+                let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp).map_err(|e| format!("OSError: {e}"))?);
+                f.write_all(&pyjson::line(&Value::Object(meta), env.style)).map_err(|e| e.to_string())?;
+                let mut buf = Vec::with_capacity(512);
+                for r in &res {
+                    buf.clear();
+                    pyjson::write(&mut buf, r, env.style);
+                    buf.push(b'\n');
+                    f.write_all(&buf).map_err(|e| e.to_string())?;
+                }
+                f.into_inner().map_err(|e| e.to_string())?;
+                std::fs::rename(&tmp, &path).map_err(|e| format!("OSError: {e}"))?;
+            }
+            res
+        }
+    };
+    let (st, recs) = klaw_rec::process_rows(law, &res, env.chains, env.knp)?;
+    drop(res);
+    let lines = shard_lines(&recs, env.style)?;
+    Ok(WorkOut { st: Some(st), shard_lines: lines, typing: recs.typing, cached, err: None })
+}
+
+/// `_worker((law, out, ctx))`. 실패한 법령은 err 만 채운다(파이썬은 `f"{type(e).__name__}: {e}"`).
+pub fn worker(law: &Value, env: &Env) -> WorkOut {
+    match work_inner(law, env) {
+        Ok(w) => w,
+        Err(e) => WorkOut { st: None, shard_lines: vec![], typing: vec![], cached: false, err: Some(e) },
+    }
+}
