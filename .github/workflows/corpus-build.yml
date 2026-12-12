@@ -7,6 +7,7 @@ name: corpus-build
 # - 서버 경로·계정은 여기 쓰지 않는다. runner 쪽 환경변수로 받는다:
 #     KLAW_SNAP_ROOT  스냅샷들이 있는 폴더(아래에 YYYY-MM-DD 폴더)
 #     KLAW_QUEUE      klaw-queue 실행 파일 (없으면 PATH 의 klaw-queue)
+#     KLAW_IR_INBOX   IR 보고서에 넣을 지표 파일을 둘 폴더(없으면 넘기지 않음, #288). 올리는 일은 다른 계정이 한다
 #     KLAW_OUT_ROOT   빌드 출력을 둘 폴더(한 번에 약 35G). 없으면 RUNNER_TEMP
 # - 로그와 올리는 파일에서 서버 경로를 가린다(공개 저장소라 Actions 기록도 공개, #256)
 on:
@@ -46,7 +47,7 @@ jobs:
     steps:
       - name: 서버 경로 가리기
         run: |
-          for v in "${KLAW_SNAP_ROOT:-}" "${KLAW_OUT_ROOT:-}" "${KLAW_QUEUE:-}" "$HOME"; do
+          for v in "${KLAW_SNAP_ROOT:-}" "${KLAW_IR_INBOX:-}" "${KLAW_OUT_ROOT:-}" "${KLAW_QUEUE:-}" "$HOME"; do
             if [ -n "$v" ]; then echo "::add-mask::$v"; fi
           done
       - uses: actions/checkout@v4
@@ -63,6 +64,7 @@ jobs:
           echo "dir=$snap" >> "$GITHUB_OUTPUT"
           echo "name=$(basename "$snap")" >> "$GITHUB_OUTPUT"
       - name: 전체 코퍼스 빌드 (공용 빌드 줄, 메모리 상한)
+        id: build
         env:
           SNAP: ${{ steps.snap.outputs.dir }}
         run: |
@@ -90,6 +92,19 @@ jobs:
             echo "- 코드: \`${GITHUB_SHA::12}\`, 스냅샷: \`${{ steps.snap.outputs.name }}\`"
             if [ -n "${OUT:-}" ]; then python3 -I scripts/corpus_summary.py "$OUT"; fi
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: IR 보고서에 지표 넘기기 (숫자만, #288)
+        # 보고서는 빌드의 성패와 관계없다. 여기서 실패해도 빌드는 성공으로 둔다
+        if: always() && (steps.build.outcome == 'success' || steps.build.outcome == 'failure')
+        continue-on-error: true
+        env:
+          SNAP: ${{ steps.snap.outputs.dir }}
+        run: |
+          if [ -z "${KLAW_IR_INBOX:-}" ]; then echo "KLAW_IR_INBOX 가 없어 넘기지 않음"; exit 0; fi
+          if [ "${{ steps.build.outcome }}" = success ]; then
+            python3 -I scripts/ir_metrics.py pack "$OUT" --commit "$GITHUB_SHA" --snap "$SNAP" --to "$KLAW_IR_INBOX"
+          else
+            python3 -I scripts/ir_metrics.py fail --commit "$GITHUB_SHA" --snap-date "$(basename "$SNAP")" --to "$KLAW_IR_INBOX"
+          fi
       - name: 올릴 파일 모으기 (서버 경로는 빼고)
         if: always()
         run: |

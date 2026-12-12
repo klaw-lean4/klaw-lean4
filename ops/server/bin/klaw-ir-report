@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""IR 보고서를 만들어 보고서 레포와 vault Reports/ 에 올린다 (#287, #288).
+
+    klaw-ir-report            지금 한 번 만든다
+    klaw-ir-report --tick     새 빌드 기록이 있거나 오늘 보고서를 아직 만들지 않았을 때만 (타이머가 10분마다 부름)
+
+설정: ~/.config/klaw/ir-report.env (없으면 --tick 은 아무것도 하지 않는다)
+  INBOX=        빌드 기록 파일이 들어오는 폴더(scripts/ir_metrics.py 의 --to). runner 는 여기에만 쓴다
+  REPORT_REPO=  보고서 레포의 git 주소. 비우면 올리지 않고 vault 에만 둔다
+  REPORT_BRANCH=main
+  SSH_KEY=      보고서 레포에만 등록한 배포 키. runner 에는 두지 않는다
+  VAULT=        vault 폴더. 비우면 복사하지 않는다
+  CODE_REPO=, CODE_BRANCH=develop   생성 스크립트를 받을 곳(읽기만). CODE_DIR= 을 주면 받지 않고 그 폴더를 쓴다
+  QUEUE_HIST=   빌드 줄의 기록 파일. 빌드의 최고 메모리를 여기서 찾는다
+  DAILY_HOUR=7  하루 한 번 만드는 때(한국 시각)
+상태: ~/.local/state/klaw/ir-report/ (status.json, done/, 작업용 클론)
+
+올리지 못하면 빌드 기록을 INBOX 에 그대로 두고, 다음에 원격의 최신 상태에서 다시 만든다. 메인 레포에는 쓰지 않는다.
+"""
+import fcntl, hashlib, json, os, shutil, subprocess, sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+HOME = Path.home()
+CONF = Path(os.environ.get("KLAW_IR_CONF") or HOME / ".config/klaw/ir-report.env")
+STATE = Path(os.environ.get("KLAW_IR_STATE") or HOME / ".local/state/klaw/ir-report")
+KST = timezone(timedelta(hours=9))
+RETRY = 3600    # 실패한 뒤 다시 해 보기까지(초)
+
+
+class Failed(Exception):
+    pass
+
+
+def conf():
+    out = {}
+    if CONF.is_file():
+        for line in CONF.read_text().splitlines():
+            k, eq, v = line.strip().partition("=")
+            if eq and not k.startswith("#"):
+                out[k.strip()] = v.strip().strip("'\"")
+    return out
+
+
+def now():
+    return datetime.now(KST)
+
+
+def load(p, default):
+    try:
+        return json.loads(Path(p).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def run(*cmd, env=None, what=""):
+    try:
+        r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=600, env=env)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Failed(f"{what}: {type(e).__name__}")
+    if r.returncode:
+        raise Failed(f"{what}: {(r.stderr or r.stdout).strip()[-400:]}")
+    return r.stdout
+
+
+class Publisher:
+    def __init__(self, c):
+        self.c, self.errors = c, []
+        self.inbox = Path(c["INBOX"]) if c.get("INBOX") else None
+        self.work = STATE / "report"
+        self.env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+        if c.get("SSH_KEY"):
+            self.env["GIT_SSH_COMMAND"] = f"ssh -i '{c['SSH_KEY']}' -o IdentitiesOnly=yes -o BatchMode=yes"
+
+    def git(self, *a, what="git"):
+        return run("git", "-C", self.work, *a, env=self.env, what=what)
+
+    def tool(self, *a, what):
+        return run(sys.executable, "-I", self.code / "scripts/ir_report.py", *a, what=what)
+
+    def items(self):
+        return sorted(self.inbox.glob("*.json")) if self.inbox and self.inbox.is_dir() else []
+
+    def get_code(self):
+        if self.c.get("CODE_DIR"):
+            return Path(self.c["CODE_DIR"])
+        d, branch = STATE / "code", self.c.get("CODE_BRANCH") or "develop"
+        if not (d / ".git").is_dir():
+            run("git", "clone", "-q", "--depth", "1", "--branch", branch,
+                self.c.get("CODE_REPO") or "https://github.com/klaw-lean4/klaw-lean4", d, what="생성 스크립트 받기")
+        run("git", "-C", d, "fetch", "-q", "--depth", "1", "origin", branch, what="생성 스크립트 받기")
+        run("git", "-C", d, "reset", "-q", "--hard", "FETCH_HEAD", what="생성 스크립트 받기")
+        return d
+
+    def get_report(self):
+        """작업용 클론을 원격의 최신 상태로 맞춘다. 올리지 못한 것은 INBOX 에 있으므로 잃지 않는다."""
+        repo, b = self.c.get("REPORT_REPO"), self.c.get("REPORT_BRANCH") or "main"
+        if not repo:
+            self.work.mkdir(parents=True, exist_ok=True)
+            return
+        if not (self.work / ".git").is_dir():
+            if self.work.is_dir():      # 레포 없이 쌓은 것. 레포가 비어 있으면 아래에서 옮긴다
+                self.work.rename(STATE / "report.local")
+            run("git", "clone", "-q", repo, self.work, env=self.env, what="보고서 레포 받기")
+        self.git("remote", "set-url", "origin", repo)
+        self.git("fetch", "-q", "origin", what="보고서 레포 받기")
+        self.git("symbolic-ref", "HEAD", f"refs/heads/{b}")
+        if self.git("ls-remote", "--heads", "origin", b, what="보고서 레포 보기").strip():
+            self.git("reset", "-q", "--hard", f"origin/{b}")
+        self.git("clean", "-qfd")
+        old = STATE / "report.local"
+        if old.is_dir() and not (self.work / "data/metrics.jsonl").is_file():
+            shutil.copytree(old, self.work, dirs_exist_ok=True)
+
+    def comment(self):
+        """보고서 레포의 코멘트가 원본. 레포 쪽은 그대로인데 vault 쪽만 고쳤으면 vault 의 글을 쓴다."""
+        def read(p):
+            return self.tool("comment", p, what="코멘트 읽기").strip("\n") if p.is_file() else None
+        last_f = STATE / "comment.txt"
+        last = last_f.read_text(encoding="utf-8") if last_f.is_file() else ""
+        text = read(self.work / "reports/latest.md") or ""
+        if self.c.get("VAULT"):
+            try:
+                mine = read(Path(self.c["VAULT"]) / "Reports/latest.md")
+            except Failed as e:     # 덮어쓰면 사람이 쓴 글을 잃는다. 이번에는 vault 를 건드리지 않는다
+                self.errors.append(f"vault: {e}")
+                self.c["VAULT"] = ""
+            else:
+                if mine is not None and mine != last and text == last:
+                    text = mine
+        return text
+
+    def peak(self, item):
+        """빌드 줄 기록에서 이 커밋 빌드의 최고 메모리."""
+        row = item.get("row") or {}
+        if row and row["build"].get("peak_bytes") is None and self.c.get("QUEUE_HIST"):
+            try:
+                lines = Path(self.c["QUEUE_HIST"]).read_text(encoding="utf-8").splitlines()
+            except OSError:
+                return
+            for ln in reversed(lines):
+                try:
+                    h = json.loads(ln)
+                except ValueError:
+                    continue
+                if row["commit"][:12] in h.get("name", "") and h.get("rc") == 0 and h.get("anon"):
+                    row["build"]["peak_bytes"] = int(h["anon"])
+                    return
+
+    def publish(self, files, daily):
+        """돌려주는 값: 보고서를 새로 만들었는가."""
+        self.code = self.get_code()
+        self.get_report()
+        gh = STATE / "github.json"
+        try:
+            self.tool("github", "--out", gh, what="GitHub 읽기")
+        except Failed as e:
+            if not files:   # 하루 한 번 갱신은 GitHub 데이터가 전부다. 보고서를 그대로 두고 내일 다시 한다
+                self.errors.append(str(e))
+                return False
+            print(e, file=sys.stderr)
+            if "error" not in load(gh, {}):     # 어제 읽은 것을 오늘 값처럼 쓰지 않는다
+                gh.write_text(json.dumps({"at": now().isoformat(), "error": "읽지 못함"}))
+        text = self.comment()
+        cf = STATE / "comment.new"
+        cf.write_text(text, encoding="utf-8")
+        tmp = STATE / "items"
+        shutil.rmtree(tmp, ignore_errors=True)
+        tmp.mkdir()
+        for f in files:
+            item = load(f, None)
+            if not isinstance(item, dict):      # 깨진 파일 하나가 뒤의 기록을 막지 않게 옆으로 치운다
+                f.rename(f.with_suffix(".bad"))
+                self.errors.append(f"빌드 기록을 읽지 못함: {f.name}")
+                continue
+            self.peak(item)
+            (tmp / f.name).write_text(json.dumps(item, ensure_ascii=False), encoding="utf-8")
+        files = [f for f in files if (tmp / f.name).is_file()]
+        if files:
+            self.tool("apply", self.work, *sorted(tmp.iterdir()), what="빌드 기록 넣기")
+        self.tool("render", self.work, "--date", now().date(), "--github", gh, "--comment-file", cf, what="보고서 만들기")
+        self.tool("guard", self.work, what="민감 정보 검사")
+        if self.c.get("REPORT_REPO"):
+            self.git("add", "-A")
+            if self.git("status", "--porcelain").strip():
+                self.git("-c", f"user.name={self.c.get('GIT_NAME') or 'klaw-lean4 report'}",
+                         "-c", f"user.email={self.c.get('GIT_EMAIL') or 'klaw-lean4-report@users.noreply.github.com'}",
+                         "commit", "-q", "-m", f"보고서 {now().date()}" + (" (새 빌드)" if files else ""))
+            self.git("push", "-q", "origin", f"HEAD:refs/heads/{self.c.get('REPORT_BRANCH') or 'main'}", what="보고서 레포에 올리기")
+        done = STATE / "done"
+        done.mkdir(exist_ok=True)
+        for f in files:
+            shutil.copyfile(f, done / f.name)
+            f.unlink()
+        cf.replace(STATE / "comment.txt")
+        self.to_vault()
+        return True
+
+    def to_vault(self):
+        """vault 에 같은 파일을 둔다. vault 의 커밋은 vault 쪽 자동 저장이 한다."""
+        if not self.c.get("VAULT"):
+            return
+        src, dst = self.work / "reports", Path(self.c["VAULT"]) / "Reports"
+        digest = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+        try:
+            if not dst.parent.is_dir():
+                raise OSError("vault 폴더가 없음")
+            for f in sorted(p for p in src.rglob("*") if p.is_file()):
+                t = dst / f.relative_to(src)
+                if not (t.is_file() and digest(t) == digest(f)):
+                    t.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(f, t)
+                if digest(t) != digest(f):
+                    raise OSError(f"복사한 내용이 다름: {t.name}")
+        except OSError as e:
+            self.errors.append(f"vault 복사: {e.strerror or e}")
+
+
+def main(argv):
+    tick = "--tick" in argv
+    c = conf()
+    if not c:
+        print("설정이 없음: ir-report.env", file=sys.stderr)
+        return 0 if tick else 2
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(STATE / "lock", "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("다른 보고서 생성이 돌고 있음")
+            return 0
+        st = load(STATE / "status.json", {})
+        p, t = Publisher(c), now()
+        files = p.items()
+        daily = st.get("daily") != str(t.date()) and t.hour >= int(c.get("DAILY_HOUR") or 7)
+        if tick:
+            if st.get("errors") and t.timestamp() - st.get("at", 0) < RETRY:
+                print("\n".join(st["errors"]), file=sys.stderr)     # 유닛이 실패로 남아 상태 요약에 보이게 한다
+                return 1
+            if not (files or daily or st.get("errors")):
+                return 0
+        made = False
+        try:
+            made = p.publish(files, daily)
+        except Failed as e:
+            p.errors.append(str(e))
+        st.update(at=t.timestamp(), errors=p.errors, daily=str(t.date()) if daily or made else st.get("daily"))
+        if made:
+            st["made"] = t.isoformat()
+        (STATE / "status.json").write_text(json.dumps(st, ensure_ascii=False, indent=1), encoding="utf-8")
+        for e in p.errors:
+            print(f"실패: {e}", file=sys.stderr)
+        if made:
+            print(f"보고서 {t.date()} 을 만듦")
+        return 1 if p.errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

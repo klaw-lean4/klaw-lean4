@@ -19,6 +19,7 @@
 | `bin/klaw-status` + `klaw-status-check.timer` | 2분마다 디스크·메모리·swap 을 보고, 수준이 바뀔 때만 Discord 에 알립니다. 메모리는 커널 워터마크처럼 세 단계(주의: 새 일 멈춤, 위험: 우리 빌드 얼림, 치명: 사람 알림)로, 남은 메모리와 PSI 중 나쁜 쪽을 씁니다(#271). swap 은 쓰인 양이 아니라 다시 읽는 속도로 보고, 진입·해제 기준을 달리하고 10분 머문 뒤에만 내려갑니다(#275). |
 | `klaw-status-daily.timer` | 매일 아침 9시(한국 시각) 한 줄 요약: 디스크, 메모리, swap, 빌드 줄(잡은 일과 기다리는 수), 실패한 `klaw-*` 유닛. |
 | `bin/klaw-janitor` + `klaw-janitor.timer` | 매일 새벽 4시 30분, 보관 기간(기본 7일) 동안 안 바뀐 이 계정의 빌드 출력 폴더를 찾아 알립니다. 기본은 보고만 하고, 설정에서 `DELETE=1` 로 켜야 지웁니다. git 저장소·워크트리, 프로세스가 쓰는 폴더, `KEEP` 이름은 건드리지 않습니다. |
+| `bin/klaw-ir-report` + `klaw-ir-report.timer` | 사람이 읽는 현황 보고서를 만들어 보고서 레포와 vault `Reports/`에 올립니다(#289). 새 빌드 기록이 들어왔을 때와 하루 한 번 돕니다. 설정은 아래 "IR 보고서" 절에 있습니다. |
 | `install.sh` | 위 파일을 이 계정에 설치하고 켭니다. `--uninstall` 로 되돌립니다. |
 
 ## 설치
@@ -120,6 +121,27 @@ klaw-queue --slots auto    # 자동(기본): 4개에서 시작해 1 ~ 코어 수
 - 공용 `queue.env`의 기본 상한(`QUEUE_MEM`)은 46G입니다. 자치법규 전체 빌드가 36G 안에서 끝나지 않아 올렸습니다(#178). `corpus-build` 워크플로는 `--mem`을 주지 않고 이 기본값을 씁니다.
 - 줄을 거치지 않은 일은 막지 못합니다. 그래서 GitHub Actions self-hosted runner 로 옮기는 안(#161)에서도 runner 의 작업이 같은 잠금을 잡게 합니다.
 
+## IR 보고서 (#289)
+
+```
+corpus-build(runner) ── 지표 파일 ──▶ INBOX ──▶ klaw-ir-report(서버 계정) ──▶ 보고서 레포 ──▶ Pages
+                                                                        └──▶ vault Reports/ (같은 내용)
+```
+
+- runner 는 숫자만 든 파일을 INBOX 에 쓰고 끝납니다. 보고서 레포의 배포 키는 runner 에 두지 않습니다.
+- 타이머가 10분마다 봅니다. 새 파일이 있거나, 그날 보고서를 아직 만들지 않았고 아침 7시가 지났으면 만듭니다.
+- 올리지 못하면 파일을 INBOX 에 그대로 두고 한 시간 뒤 다시 합니다. 그동안 유닛이 실패로 남아 `klaw-status` 요약에 나옵니다. 이유는 상태 폴더의 `status.json`에 있습니다.
+- 민감 정보 훅과 같은 패턴으로 검사하고, 하나라도 걸리면 올리지 않습니다.
+- 손으로 돌린 전체 빌드는 이렇게 넘깁니다: `python3 scripts/ir_metrics.py pack <출력> --commit <40자 해시> --snap <스냅샷> --to <INBOX>`
+
+켜는 순서:
+
+1. INBOX 폴더를 만듭니다. runner 계정과 서버 계정이 함께 쓸 수 있는 무리 쓰기 권한이 필요합니다.
+2. runner 의 `.env` 에 `KLAW_IR_INBOX` 를 더하고 runner 서비스를 다시 띄웁니다.
+3. 보고서 레포를 만들고 그 레포에만 쓰기 배포 키를 등록합니다.
+4. `~/.config/klaw/ir-report.env` 에 `INBOX`, `REPORT_REPO`, `SSH_KEY`, `VAULT` 를 적습니다. 항목의 뜻은 `bin/klaw-ir-report` 머리말에 있습니다. `REPORT_REPO` 를 비우면 vault 에만 두고, 나중에 채우면 그동안 쌓인 지표가 함께 올라갑니다.
+5. `ops/server/install.sh` 를 돌립니다.
+
 ## GitHub Actions self-hosted runner (#161)
 
 서버에 runner 하나가 전용 계정(관리자·docker 무리 밖)의 시스템 서비스로 돕니다. 라벨은 `klaw-corpus` 입니다.
@@ -131,7 +153,7 @@ klaw-queue --slots auto    # 자동(기본): 4개에서 시작해 1 ~ 코어 수
 
 - 둘 다 무거운 일은 `klaw-queue` 를 거칩니다. runner 가 하나라 작업도 한 번에 하나만 돌고, 손 빌드·자동 빌드와는 같은 잠금으로 줄을 섭니다.
 - concurrency 무리는 워크플로마다 따로입니다. 한 무리로 묶으면 GitHub 가 기다리던 작업을 새 작업으로 바꿔 버려(무리마다 대기 하나), PR 검사가 코퍼스 빌드를 밀어낼 수 있습니다.
-- runner 쪽 환경변수는 runner 폴더의 `.env` 에 둡니다: `KLAW_SNAP_ROOT`(스냅샷 폴더), `KLAW_QUEUE`(`klaw-queue` 경로), `KLAW_OUT_ROOT`(코퍼스 빌드 출력 폴더, runner 계정이 쓸 수 있고 50G 넘게 남은 디스크. 없으면 runner 홈의 임시 폴더를 쓰고, 자리가 모자라면 시작 전에 실패합니다). 바꾸면 runner 서비스를 다시 띄워야 읽습니다. 워크플로에는 서버 경로를 적지 않습니다.
+- runner 쪽 환경변수는 runner 폴더의 `.env` 에 둡니다: `KLAW_SNAP_ROOT`(스냅샷 폴더), `KLAW_QUEUE`(`klaw-queue` 경로), `KLAW_IR_INBOX`(IR 보고서에 넣을 지표 파일을 둘 폴더. 없으면 넘기지 않음), `KLAW_OUT_ROOT`(코퍼스 빌드 출력 폴더, runner 계정이 쓸 수 있고 50G 넘게 남은 디스크. 없으면 runner 홈의 임시 폴더를 쓰고, 자리가 모자라면 시작 전에 실패합니다). 바꾸면 runner 서비스를 다시 띄워야 읽습니다. 워크플로에는 서버 경로를 적지 않습니다.
 - Python 의존성은 `requirements.lock` 해시마다 runner 홈의 venv 하나를 만들어 다시 씁니다. Lean 은 runner 계정의 elan 을 씁니다.
 - 켜고 끄기: 저장소 변수 `KLAW_CORPUS_RUNNER=true` 가 있어야 둘 다 돌고, `KLAW_SERVER_CHECK=false` 로 `server-check` 만 끕니다.
 
