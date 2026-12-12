@@ -154,7 +154,19 @@ with tempfile.TemporaryDirectory() as td:
         "all-source-xml-audit",
         "law+admrul",
         "ordin",
+        "doc detc",
+        "doc prec",
+        "doc expc",
+        "doc decc",
+        "doc trty",
+        "doc licbyl",
     ]
+    # 법령 아닌 원문은 법령을 문맥으로, 법령 빌드의 규범을 비교 대상으로 받는다. 별표는 법령 원문을 다른 경로로 읽는다 (#258)
+    by_name = dict(runs[0].steps)
+    prec, byl = by_name["doc prec"], by_name["doc licbyl"]
+    assert prec[prec.index("--doc") + 1] == "prec" and prec[prec.index("--norms-from") + 1] == str(root / "full-output" / "law")
+    assert byl[byl.index("--raw") + 1] == str(root / "full-output" / "licbyl-src")
+    assert (root / "full-output" / "licbyl-src").resolve() == (snapshot / "law" / "body").resolve()
     assert "--semantic-scope" in runs[0].steps[0][1]
 
     (snapshot / "prec" / "body" / "invalid.xml").write_text(
@@ -525,6 +537,22 @@ with tempfile.TemporaryDirectory() as td:
         readme, Path("/data/snap/2026-12-09"), corpus_out, completed_date="2026-12-11", build_log=blog)
     report_log = readme.read_text(encoding="utf-8")
     assert "자치법규는 3개 분할 빌드의 합계라" in report_log, report_log[-800:]
+    assert "법령 아닌 원문의 규범 분석" not in report_log
+    # 판례 빌드가 있으면 표에 실리고, 그 감사 줄은 자치법규 수에 섞이지 않는다 (#258)
+    prec_out = corpus_out / "prec"
+    prec_out.mkdir()
+    (prec_out / "summary.json").write_text(json.dumps({
+        "laws": 5, "refs": 7, "refs_ok": 6, "doc": "prec", "doc_stats": {"docs": 4, "docs_read": 3},
+        "faults": {"M/danglingArticle": 2, "M/citeOrder": 1}}), encoding="utf-8")
+    (prec_out / "coverage.json").write_text(json.dumps({"units": 10, "parsed": 8}), encoding="utf-8")
+    blog.write_text("axiom audit ok: 12 declarations\n" + "axiom audit ok: 5 declarations\n" * 3
+                    + "[kbuild] lake build prec: lake build\naxiom audit ok: 9 declarations\n[kbuild] ok\n", encoding="utf-8")
+    assert auto_build.update_readme_corpus_report(
+        readme, Path("/data/snap/2026-12-09"), corpus_out, completed_date="2026-12-11", build_log=blog)
+    report_doc = readme.read_text(encoding="utf-8")
+    assert "자치법규는 3개 분할 빌드의 합계라" in report_doc
+    assert "| 판례 | 3/4 | 6/7 | 8/10 (80.00%) | 2 | 0 | 0 |" in report_doc, report_doc[-2500:]
+    assert "규범 분석(판결요지·주문), 인용 대조" in report_doc
 
 with tempfile.TemporaryDirectory() as td:
     corpus_out = Path(td)
