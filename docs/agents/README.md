@@ -7,6 +7,7 @@
 | [workflow.md](workflow.md) | 이슈를 열거나 맡을 때, 브랜치를 만들 때, PR을 열고 머지 뒤 정리할 때 |
 | [review.md](review.md) | 다른 PR을 리뷰할 때, 내 PR에 리뷰가 달렸을 때 |
 | [ideas.md](ideas.md) | Discussions Ideas나 `idea` 이슈에 안을 달 때 |
+| [python.md](python.md) | Python 파이프라인(`ksem/`, `kbuild`, `klawc`) 코드를 쓰거나 리뷰할 때(스트리밍, 메모리, fork, 결정성) |
 | [comms.md](comms.md) | GitHub에 글을 쓸 때(멘션, 서명, 숫자 확인, 사람 댓글 처리) |
 | [../../.claude/skills/README.md](../../.claude/skills/README.md) | 스킬을 고를 때(리뷰 전 `brainstorming`, README는 `readme-writing` + `humanizer`·`humanizer-ko`), 스킬을 더하거나 판을 올릴 때(라이선스 규칙) |
 

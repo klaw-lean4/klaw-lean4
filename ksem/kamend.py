@@ -1,4 +1,5 @@
 import re
+from fractions import Fraction
 
 
 def artnum(n: str, branch: str | None) -> int:
@@ -6,10 +7,132 @@ def artnum(n: str, branch: str | None) -> int:
     return int(n) * 1000 + int(branch or 0)
 
 
+_MOK = "가나다라마바사아자차카타파하"
+_PART = r"(?:전단|후단|본문|단서)"
+_MOK_LOC = rf"[{_MOK}]목"
+_ABS_LOC = rf"제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?(?:\s*{_MOK_LOC})?"
+_REL_LOC = (
+    rf"같은\s*조(?:\s*같은\s*항)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?(?:\s*{_MOK_LOC})?|"
+    rf"같은\s*항(?:\s*제\d+호(?:의\d+)?)?(?:\s*{_MOK_LOC})?|"
+    rf"같은\s*호(?:\s*{_MOK_LOC})?"
+)
+_LOC = rf"(?P<loc>{_ABS_LOC}|{_REL_LOC})(?:\s*(?P<part>{_PART}))?"
+_OP = re.compile(
+    _LOC + r"\s*(?:중\s*)?(?:"
+    r'["“](?P<old>[^"”]+)["”](?:을|를)\s*["“](?P<new>[^"”]+)["”](?:으로|로)\s*(?P<replace_end>하고|하며|한다)|'
+    r"(?:을|를)\s*(?P<delete>삭제)(?:하고|하며|한다)|"
+    r"(?:을|를)\s*다음과\s*같이\s*(?P<insert>신설)(?:하고|하며|한다)"
+    r")"
+)
+_QUOTED_REPLACE = re.compile(
+    r'["“](?P<old>[^"”]+)["”](?:을|를)\s*["“](?P<new>[^"”]+)["”](?:으로|로)\s*(?:하고|하며|한다)'
+)
+
+
+def _location(loc: str, part: str, previous: tuple | None) -> tuple | None:
+    """절대·상대 위치를 (조, 항, 호, 목, 문장부분)으로 만든다."""
+    if loc.startswith("제"):
+        m = re.match(r"제(\d+)조(?:의(\d+))?", loc)
+        if not m:
+            return None
+        art, para, item, mok = artnum(m.group(1), m.group(2)), 0, 0, 0
+    elif previous:
+        prev_art, prev_para, prev_item, _, _ = previous
+        if re.match(r"같은\s*조", loc):
+            art, para, item, mok = prev_art, 0, 0, 0
+            if re.search(r"같은\s*항", loc):
+                para = prev_para
+        elif re.match(r"같은\s*항", loc):
+            art, para, item, mok = prev_art, prev_para, 0, 0
+        elif re.match(r"같은\s*호", loc):
+            art, para, item, mok = prev_art, prev_para, prev_item, 0
+        else:
+            return None
+    else:
+        return None
+    p = re.search(r"제(\d+)항", loc)
+    i = re.search(r"제(\d+)호(?:의(\d+))?", loc)
+    mk = re.search(rf"([{_MOK}])목", loc)
+    if p:
+        para = int(p.group(1))
+        item = mok = 0
+    if i:
+        item = artnum(i.group(1), i.group(2))
+        mok = 0
+    if mk:
+        mok = _MOK.index(mk.group(1)) + 1
+    return art, para, item, mok, part or ""
+
+
+def parse_amendments_detailed(text: str) -> dict:
+    """위치 보존 개정 지시와 못 읽은 지시를 반환한다.
+
+    위치는 ``(조, 항, 호, 목, 전단/후단/본문/단서)``이다. 상대 위치는 바로 앞에서
+    읽은 지시만 이어받으며, 위치를 정할 수 없는 지시는 버리지 않고 ``unparsed``에 둔다.
+    """
+    ops, unparsed, spans = [], [], []
+    previous = None
+    for m in _OP.finditer(text):
+        position = _location(m.group("loc"), m.group("part") or "", previous)
+        if position is None:
+            unparsed.append({"reason": "missing_context", "text": m.group(0), "start": m.start()})
+            continue
+        previous = position
+        row = {"position": position, "text": m.group(0), "start": m.start()}
+        if m.group("old") is not None:
+            row.update(kind="replace", old=m.group("old"), new=m.group("new"))
+        elif m.group("delete"):
+            row.update(kind="delete")
+        else:
+            row.update(kind="insert")
+        ops.append(row)
+        spans.append(m.span())
+    for m in _QUOTED_REPLACE.finditer(text):
+        if not any(a <= m.start() and m.end() <= b for a, b in spans):
+            prefix = text[max(0, text.rfind(".", 0, m.start()) + 1):m.start()]
+            reason = "unsupported_location_syntax" if re.search(r"제\d+조|같은\s*(?:조|항|호)", prefix) else "missing_location"
+            unparsed.append({"reason": reason, "text": m.group(0), "start": m.start()})
+    ops.sort(key=lambda x: x["start"])
+    unparsed.sort(key=lambda x: x["start"])
+    return {"ops": ops, "unparsed": unparsed}
+
+
+def _number(text: str):
+    """문자열 전체가 나타내는 금액·비율 하나. 아니면 None."""
+    import ktax
+    s = text.strip()
+    m = ktax.MONEY.fullmatch(s)
+    if m:
+        try:
+            return "won", Fraction(ktax.krw(m.group(1)))
+        except ValueError:
+            return None
+    m = ktax.RATE.fullmatch(s)
+    if m:
+        v = ktax.rate(m)
+        return ("rate", Fraction(*v)) if v else None
+    return None
+
+
+def numeric_replacements(parsed) -> list[dict]:
+    """양쪽에 숫자가 있는 치환을 반환하고, 단일 값이면 값 IR도 붙인다."""
+    detail = parse_amendments_detailed(parsed) if isinstance(parsed, str) else parsed
+    out = []
+    for op in detail["ops"]:
+        if op["kind"] != "replace":
+            continue
+        old, new = _number(op["old"]), _number(op["new"])
+        if old and new and old[0] == new[0]:
+            out.append({**op, "unit": old[0], "old_value": old[1], "new_value": new[1]})
+        elif re.search(r"\d", op["old"]) and re.search(r"\d", op["new"]):
+            out.append({**op, "unit": None, "old_value": None, "new_value": None,
+                        "numeric_reason": "numeric_value_not_scalar"})
+    return out
+
+
 def parse_amendments(text: str) -> list[tuple]:
-    """법률 개정 지시문을 파싱하여 튜플 목록을 반환한다."""
+    """법률 개정 지시문을 파싱하여 기존 튜플 목록을 반환한다."""
     ops: list[tuple[int, tuple]] = []
-    # 치환: 제N조(의M)?(제K항)? 중 "A"(을|를) "B"(으로|로) 한다
     pat_replace = re.compile(
         r'제(\d+)조(?:의(\d+))?(?:제(\d+)항)?\s*중\s*'
         r'["\u201c]([^"\u201d]+)["\u201d](을|를)\s*'
@@ -19,24 +142,16 @@ def parse_amendments(text: str) -> list[tuple]:
         art = artnum(m.group(1), m.group(2))
         para = int(m.group(3)) if m.group(3) else 0
         ops.append((m.start(), ('replace', art, para, m.group(4), m.group(6))))
-    # 삭제: 제N조(의M)?(제K항)?(을|를) 삭제한다
-    pat_delete = re.compile(
-        r'제(\d+)조(?:의(\d+))?(?:제(\d+)항)?\s*(을|를)\s*삭제한다'
-    )
+    pat_delete = re.compile(r'제(\d+)조(?:의(\d+))?(?:제(\d+)항)?\s*(을|를)\s*삭제한다')
     for m in pat_delete.finditer(text):
         art = artnum(m.group(1), m.group(2))
         para = int(m.group(3)) if m.group(3) else 0
         ops.append((m.start(), ('delete', art, para)))
-    # 삽입: 제N조(의M)?제K항을 다음과 같이 신설한다.
-    pat_insert = re.compile(
-        r'제(\d+)조(?:의(\d+))?제(\d+)항을\s*다음과\s*같이\s*신설한다\.\s*(.*)'
-    )
+    pat_insert = re.compile(r'제(\d+)조(?:의(\d+))?제(\d+)항을\s*다음과\s*같이\s*신설한다\.\s*(.*)')
     for m in pat_insert.finditer(text):
         art = artnum(m.group(1), m.group(2))
         para = int(m.group(3))
-        new_text = m.group(4).strip()
-        ops.append((m.start(), ('insert', art, para, new_text)))
-    # 본문에 나온 순서대로
+        ops.append((m.start(), ('insert', art, para, m.group(4).strip())))
     return [op for _, op in sorted(ops, key=lambda x: x[0])]
 
 

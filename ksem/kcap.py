@@ -7,8 +7,12 @@
 짝짓기 조건 (모두 만족해야 검사):
   - 시행령에 `"대통령령으로(이) 정하는 W"이란/은 V을 말한다 / V로 한다` 가 있고, 그 앞에 가장 가까운 법률 위치
     (`법 제X조[제Y항][제Z호]` 또는 앞 정의에 이은 `같은 조·항·호`) 가 있다
-  - 법률 그 위치에 `한도 + 한도 문구 + … 대통령령으로 정하는 W` 가 정확히 한 번 있다
-  - V 가 값이다: 값 하나, '기준액의 비율'(법률 한도 앞 기준액과 같을 때), 또는 '다음 각 호의 구분에 따른 W'(호마다 값 하나)
+  - 법률 그 위치에 `한도 + 한도 문구 + … 대통령령으로 정하는 W` 가 정확히 한 번 있다. 한도 문구에는
+    `X부터 Y까지의 범위에서`(두 끝 포함, Y 는 'X의 N퍼센트에 해당하는 금액'일 수 있음)도 있다. 법률이
+    `다음 각 호의 어느 하나에서 정한 범위에서` 로 범위를 호에 두면, 시행령의 호와 수·머리말이 같을 때 호끼리 짝짓는다
+  - V 가 값이다: 값 하나, '기준액의 비율'(법률 한도 앞 기준액과 같을 때), '다음 각 호의 구분에 따른 W'(호마다 값 하나,
+    호 값이 '다음 각 목의 구분에 따른 W' 이면 목마다), 또는 'V을 말하되 … 다음 각 호의 … 비율'(V 와 호 값 모두).
+    호 값은 첫 콜론 뒤에서 '다만' 앞까지이고, 단서 안의 값은 짝짓지 않고 proviso 로 센다
   - 한도와 V 가 같은 종류(비율끼리, 금액끼리)다
 시행령의 따옴표 정의 "대통령령으로 정하는 …" 는 하나도 버리지 않는다. 짝짓지 못하면 reason 별로 센다.
 """
@@ -37,9 +41,14 @@ PHRASE = "|".join(p for p, _, _ in PHRASES)
 DELEG = r"대통령령(?:으로|이)\s*정하는"
 QUOTE = re.compile(r"[\"“]\s*" + DELEG + r"\s*([^\"”]+?)\s*[\"”]")
 TAIL = re.compile(r"\s*(?:이란|란|은|는)\s*([^\"“]*?)\s*(?:[을를]\s*말(?:한다|하며|하고)|(?:으로|로)\s*한다)")
-LAWREF = re.compile(r"(?<![가-힣」])법\s*(제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호)?)")
+LAWREF = re.compile(r"(?<![가-힣」])법\s*(제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호)?)((?:\s*(?:및|,)\s*제\d+항)*)")
 SAME = re.compile(r"같은\s*(조|항|호)(?:\s*제(\d+)항)?(?:\s*제(\d+)호)?")
 OTHER = re.compile(r"「|(?<![가-힣])영\s*제\d+조")
+# 'X부터 Y까지의 범위에서': 두 끝을 모두 포함한다. Y 는 값이거나 '기준액의 N퍼센트에 해당하는 금액' (부가가치세법 제61조제1항)
+UPTO = rf"(?:({NUMK})원\s*의\s*({RATE})\s*에\s*(?:해당|상당)하는\s*금액|({VAL}))"
+# 법률이 범위를 각 호에 둔 꼴 (지방세법 제110조제1항): '다음 각 호의 어느 하나에서 정한 범위에서 대통령령으로 정하는 W'
+EACH_CAP = r"다음\s*각\s*호의\s*어느\s*하나에서\s*정한\s*범위" + IN + r"\s*" + DELEG + r"\s*"
+ITEM_RANGE = re.compile(rf"(?:(.+?)\s*의\s*)?({VAL})\s*(?:부터|에서)\s*({VAL})\s*까지\s*\.?")
 LOC = re.compile(r"제(\d+)조(?:의(\d+))?(?:\s*제(\d+)항)?(?:\s*제(\d+)호)?")
 
 
@@ -68,6 +77,21 @@ def caps_for(text, what):
     w = r"\s*".join(map(re.escape, re.sub(r"\s+", "", what)))
     rx = re.compile(f"({VAL})\\s*({PHRASE})[^.]{{0,40}}?{DELEG}\\s*{w}(?=[을를이가은는의과와으로에도및\\s,.)」]|$)")
     out = []
+    rr = re.compile(f"({VAL})\\s*(?:부터|에서)\\s*{UPTO}\\s*까지의\\s*범위{IN}[^.]{{0,40}}?{DELEG}\\s*{w}(?=[을를이가은는의과와로에도및\\s,.)」]|$)")
+    for m in rr.finditer(text):
+        g = m.group(0)
+        if "대통령령" in g[: g.rfind("대통령령")]:
+            continue
+        lo = value(m.group(1))
+        if m.group(4):
+            hi = value(m.group(4))
+        else:
+            r = value(m.group(3))
+            hi = ("won", krw(m.group(2)) * r[1]) if r and r[0] == "rate" else None
+        if not lo or not hi or lo[0] != hi[0]:
+            continue
+        pre = re.sub(r"\s+", "", text[max(0, m.start() - 40):m.start()])
+        out.append((lo[0], [(False, False, lo[1]), (True, False, hi[1])], re.sub(r"\s+", " ", g), pre))
     for m in rx.finditer(text):
         g = m.group(0)
         # 한도와 이 W 사이에 다른 '대통령령으로 정하는' 이 끼면 그 한도는 이 W 의 것이 아니다
@@ -90,6 +114,18 @@ def caps_for(text, what):
     return out
 
 
+def item_value(t):
+    """호 하나 'N. 머리말: 값[. 다만, …]' → (머리말, 값 문구, 단서가 있는가) 또는 None.
+    값은 첫 콜론 뒤에서 '다만' 앞까지다. 단서 안의 목 값('가. …: 100분의 43')은 본문 값이 아니다."""
+    t = re.sub(r"<[^>]*>", "", re.sub(r"\s+", " ", t)).strip()
+    if ":" not in t:
+        return None
+    head, body = t.split(":", 1)
+    head = re.sub(r"^\d+(?:의\d+)?\.\s*", "", head).strip()
+    pm = re.search(r"[.,]?\s*다만\s*,", body)
+    if pm:
+        body = body[:pm.start()]
+    return head, body.strip().rstrip("."), bool(pm)
 def _noparen(s):
     """괄호 안 덧말을 뗀다: '개인부담금(… 제외한다)합계액' → '개인부담금합계액'."""
     while re.search(r"\([^()]*\)", s):
@@ -179,7 +215,7 @@ RATE_OF = re.compile(r"(.+?)의\s*(" + RATE + r")(?:\s*(?:에\s*(?:해당|상당
 EACH = re.compile(r"다음\s*각\s*호의\s*구분에\s*따른\s*[가-힣 ]+")
 
 
-def values(s, law_pre, kids):
+def values(s, law_pre, kids, notes=None):
     """시행령 값 문구 → [(kind, 값, 원문)] 또는 (None, 이유).
     받는 꼴: 값 하나('연', '각각' 머리말 허용), '기준액의 100분의 N[에 해당하는 금액]'(법률 한도 바로 앞도
     같은 기준액일 때만), '다음 각 호의 구분에 따른 W'(모든 호가 '…: 값' 으로 끝날 때만, 호마다 한 값)."""
@@ -195,18 +231,39 @@ def values(s, law_pre, kids):
             return None, "baseMismatch"
         v = value(m.group(2))
         return [(v[0], v[1], s)]
+    # 'V을 말하되, 2019년부터 2021년까지 … 다음 각 호의 연도별 비율' (종합부동산세법 시행령 제2조의4): V 와 호 값 모두
+    m = re.fullmatch(r"(.+?)\s*[을를]\s*말하되\s*,?.*?다음\s*각\s*호의\s*[가-힣 ]+", s)
+    if m:
+        head = values(m.group(1), law_pre, [])
+        if head[0] is None or len(head) != 1:
+            return None, "notSingleValue"
+        if not kids:
+            return None, "noItems"
+        rest = values("다음 각 호의 구분에 따른 값", law_pre, kids, notes)
+        return rest if rest[0] is None else head + rest
     if EACH.fullmatch(s):
         if not kids:
             return None, "noItems"
         out = []
         for t in kids:
-            t = re.sub(r"<[^>]*>", "", re.sub(r"\s+", " ", t)).strip()
-            if ":" not in t:
+            iv = item_value(t)
+            if iv is None:
                 return None, "itemNotValue"
-            r = values(t.rsplit(":", 1)[1], law_pre, [])
-            if r[0] is None or len(r) != 1:
-                return None, "itemNotValue"
-            out.append((r[0][0], r[0][1], t))
+            # 호 값이 '다음 각 목의 구분에 따른 W 가. …: 값 나. …: 값' 이면 목마다 값 하나
+            mk = re.match(r"다음\s*각\s*목의\s*구분에\s*따른\s*[가-힣 ]+?\s+(?=[가-하]\.\s)", iv[1])
+            segs = [g for g in re.split(r"\s(?=[가-하]\.\s)", " " + iv[1][mk.end():]) if g.strip()] if mk else [None]
+            tt = re.sub(r"<[^>]*>", "", re.sub(r"\s+", " ", t)).strip()
+            for g in segs:
+                if g is not None:
+                    if ":" not in g:
+                        return None, "itemNotValue"
+                    g = g.split(":", 1)[1].strip().rstrip(".")
+                r = values(iv[1] if g is None else g, law_pre, [])
+                if r[0] is None or len(r) != 1:
+                    return None, "itemNotValue"
+                out.append((r[0][0], r[0][1], tt))
+            if iv[2] and notes is not None:
+                notes.append("proviso")
         return out
     return None, "notSingleValue"
 
@@ -232,7 +289,7 @@ def definitions(text):
         before = text[seg:q.start()]
         refs = [(r.end(), "law", r) for r in LAWREF.finditer(before)] + [(r.end(), "same", r) for r in SAME.finditer(before)]
         other = [r.end() for r in OTHER.finditer(before)]
-        where, why = None, None
+        where, why, more = None, None, []
         if not refs:
             why = "noLawRef"
         else:
@@ -243,6 +300,8 @@ def definitions(text):
                 why = "farRef"
             elif k == "law":
                 where = loc(r.group(1))
+                # '법 제13조제1항 및 제2항에서': 뒤의 항도 같은 정의의 위치다
+                more = [(where[0], int(n), 0) for n in re.findall(r"제(\d+)항", r.group(2) or "")] if where[1] else []
             elif prev is None:
                 why = "noLawRef"
             else:
@@ -260,8 +319,28 @@ def definitions(text):
             seg = q.end()
         else:
             out.append((what, where, t.group(1), why))
+            if why is None:
+                out.extend((what, w2, t.group(1), None) for w2 in more)
             seg = t.end()
     return out
+
+
+def item_caps(head_text, items, what):
+    """법률 단위가 '다음 각 호의 어느 하나에서 정한 범위에서 대통령령으로 정하는 W' 이면 호마다
+    (호 번호, 머리말, kind, [두 경계], 원문, 기준액 앞말). 꼴이 아니면 None, 호를 못 읽으면 (None, 이유)."""
+    w = r"\s*".join(map(re.escape, re.sub(r"\s+", "", what)))
+    if not re.search(EACH_CAP + w + r"(?=[을를이가은는의과와로에도및\s,.)」]|$)", head_text):
+        return None
+    out = []
+    for code, t in items:
+        iv = item_value(t)
+        m = ITEM_RANGE.fullmatch(iv[1]) if iv else None
+        lo, hi = (value(m.group(2)), value(m.group(3))) if m else (None, None)
+        if not lo or not hi or lo[0] != hi[0]:
+            return None, "itemCapShape"
+        base = re.sub(r"\s+", "", m.group(1) or "")
+        out.append((code, iv[0], lo[0], [(False, False, lo[1]), (True, False, hi[1])], iv[1], base + "의" if base else ""))
+    return out or (None, "itemCapShape")
 
 
 def scan(laws):
@@ -317,11 +396,74 @@ def scan(laws):
                 if bad:
                     why[bad] += 1
                     continue
-                pair(art, para, item, what, where, vtext, caps_for, None)
+                la, lp, li = where
+                scope = [u for u in punits if u[0] == la and (not lp or u[1] == lp) and (not li or u[2] == li)]
+                cs = [c for u in scope for c in caps_for(u[3], what)]
+                if not cs:
+                    ic = [r for u in scope if not u[2] for r in [item_caps(u[3], [(v[2], v[3]) for v in punits if v[0] == u[0] and v[1] == u[1] and v[2] and v[2] % 1000 == 0], what)] if r is not None]
+                    if len(ic) == 1:
+                        _pair_items(ic[0], dec, parent, art, para, item, what, vtext, dunits, la, lp, pairs, why)
+                        continue
+                    why["noCap" if not ic else "ambiguousCap"] += 1
+                    continue
+                if len(cs) > 1:
+                    why["ambiguousCap"] += 1
+                    continue
+                kind, bounds, ctext, pre = cs[0]
+                # 정의가 항(호 아님)에 있고 '다음 각 호' 를 쓰면 그 항의 호들이 값이다. 목까지 내려간 호는 값이 아니다.
+                kids = [u[3] for u in dunits if u[0] == art and u[1] == para and u[2] and u[2] % 1000 == 0] if item == 0 else []
+                if any(u[0] == art and u[1] == para and u[2] % 1000 for u in dunits) and item == 0:
+                    kids = []
+                notes = []
+                vs = values(vtext, pre, kids, notes)
+                why.update(notes)
+                if vs[0] is None:
+                    why[vs[1]] += 1
+                    continue
+                if any(v[0] != kind for v in vs):
+                    why["kindMismatch"] += 1
+                    continue
+                for j, (_, v, vt) in enumerate(vs):
+                    _add(pairs, parent, dec, locstr(la, lp, li), art, para, item, j + 1 if len(vs) > 1 else 0, what, kind, bounds, ctext, v, vt)
             # 따옴표 없이 '법 제X조제Y항에 따른 W은 V로 한다' 로 채운 꼴. 사유는 assign: 을 붙여 따로 센다.
             for what, where, vtext in assignments(text):
                 pair(art, para, item, what, where, vtext, caps_named, "assign")
     return pairs, why
+
+
+def _add(pairs, parent, dec, law_loc, art, para, item, sub, what, kind, bounds, ctext, v, vt):
+    for upper, strict, cap in bounds:
+        ok = (v < cap if strict else v <= cap) if upper else (v > cap if strict else v >= cap)
+        pairs.append({"law": parent["id"], "law_name": parent["name"], "law_loc": law_loc,
+                      "dec": dec["id"], "dec_name": dec["name"], "art": art, "para": para, "item": item,
+                      "sub": sub, "what": what, "kind": kind, "upper": upper, "strict": strict,
+                      "cap": [cap.numerator, cap.denominator], "val": [v.numerator, v.denominator],
+                      "cap_text": ctext, "val_text": vt, "ok": ok})
+
+
+def _pair_items(ic, dec, parent, art, para, item, what, vtext, dunits, la, lp, pairs, why):
+    """법률 호마다의 범위 ↔ 시행령 '다음 각 호의 구분에 따른 W' 의 호 값. 호 수와 머리말이 모두 같아야 짝짓는다."""
+    if ic[0] is None:
+        why[ic[1]] += 1
+        return
+    if item or not EACH.fullmatch(re.sub(r"\s+", " ", vtext).strip()):
+        why["itemMismatch"] += 1
+        return
+    kids = [u for u in dunits if u[0] == art and u[1] == para and u[2] and u[2] % 1000 == 0]
+    ivs = [item_value(u[3]) for u in kids]
+    key = lambda h: re.sub(r"\s+", "", h)
+    if len(kids) != len(ic) or any(iv is None or key(iv[0]) != key(c[1]) for iv, c in zip(ivs, ic)):
+        why["itemMismatch"] += 1
+        return
+    for (code, _, kind, bounds, ctext, pre), iv, u in zip(ic, ivs, kids):
+        vs = values(iv[1], pre, [])
+        if vs[0] is None or len(vs) != 1 or vs[0][0] != kind:
+            why["itemNotValue" if vs[0] is None else "kindMismatch"] += 1
+            continue
+        if iv[2]:
+            why["proviso"] += 1
+        _add(pairs, parent, dec, locstr(la, lp, code), art, para, u[2], 0, what, kind, bounds, ctext, vs[0][1],
+             re.sub(r"<[^>]*>", "", re.sub(r"\s+", " ", u[3])).strip())
 
 
 def fmt(kind, q):
@@ -405,4 +547,16 @@ if __name__ == "__main__":
     d = definitions('법 제3조에서 "대통령령으로 정하는 기관"이란 다음 각 호의 기관을 말한다.')
     assert d[0][1] == (3000, 0, 0) and d[0][2] == "다음 각 호의 기관"
     assert loc("제12조의2제4항제1호") == (12002, 4, 1000)
+    assert caps_for("100분의 60부터 100분의 100까지의 범위에서 대통령령으로 정하는 공정시장가액비율을 곱한다", "공정시장가액비율")[0][1] == \
+        [(False, False, Fraction(3, 5)), (True, False, Fraction(1))]
+    assert caps_for("8천만원부터 8천만원의 130퍼센트에 해당하는 금액까지의 범위에서 대통령령으로 정하는 금액에 미달하는", "금액")[0][1] == \
+        [(False, False, 8 * 10**7), (True, False, 104 * 10**6)]
+    assert caps_for("100분의 5부터 1억원까지의 범위에서 대통령령으로 정하는 율", "율") == []  # 두 끝의 종류가 다르면 한도가 아니다
+    d = definitions('① 법 제13조제1항 및 제2항에서 "대통령령으로 정하는 비율"이란 100분의 100을 말한다.')
+    assert [l for _, l, _, _ in d] == [(13000, 1, 0), (13000, 2, 0)]
+    assert item_value("2. 주택: 시가표준액의 100분의 60. 다만, 1주택은 다음 각 목에 따른다. 가. 3억원 이하: 100분의 43") == ("주택", "시가표준액의 100분의 60", True)
+    assert [v[1] for v in values("100분의 60을 말하되, 2019년부터 2020년까지는 다음 각 호의 연도별 비율", "", ["1. 2019년: 100분의 85", "2. 2020년: 100분의 90"])] == \
+        [Fraction(3, 5), Fraction(17, 20), Fraction(9, 10)]
+    assert item_caps("다음 각 호의 어느 하나에서 정한 범위에서 대통령령으로 정하는 비율을 곱한다", [(1000, "1. 토지: 시가표준액의 100분의 50부터 100분의 90까지")], "비율")[0][3] == \
+        [(False, False, Fraction(1, 2)), (True, False, Fraction(9, 10))]
     print("kcap ok")

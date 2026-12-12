@@ -106,6 +106,7 @@ Norm = { 위계 ℓ, 주체, 양상 ∈ {의무, 허용, 금지, 권한없음}, 
 - `decide`와 `decide +kernel`만 씁니다. `native_decide`(`decide +native`)는 `Lean.ofReduceBool`로 컴파일러를 신뢰 기반에 넣으므로(`Lean.trustCompiler` 공리) **금지**합니다.
 - **공리 감사**: 모든 선언이 쓰는 공리는 `propext`, `Classical.choice`, `Quot.sound` 가운데 일부여야 합니다. `Audit.lean`의 `#audit_axioms`가 빌드 중에 `KLawC`의 모든 선언을 검사하고, CI는 툴체인에 들어 있는 `leanchecker --fresh`로 `.olean`을 커널에 다시 넣어 확인합니다.
 - **일반 정리 우선**: 사례마다 2^n을 열거하기보다 성질을 한 번 증명하고(`fit_resolves`, `consistent_of_check`, `disjoint_sound`, `check_sound`), 생성 코드는 그 정리를 적용만 합니다. 그래야 Lean이 표 조회보다 많은 일을 합니다.
+- **재귀는 정리로, 계산은 인증서로**: 위임·준용 사슬, 조·항·호 중첩처럼 재귀 구조에 대한 성질은 일반 정리로 한 번만 증명합니다. 법령마다는 Lean 밖 코드(지금은 Python)가 만든 인증서를 커널이 확인합니다(예: `Core/Farkas.lean`의 `check_sound`, `Theories/Fit.lean`의 `fit_resolves`). 사슬 전체를 펼친 항이나 법령 여러 개를 가로지르는 탐색을 커널 `decide`로 계산하지 않습니다. 법령 하나의 인용 목록을 한 번 훑는 `refs_ok`(`klawc.py`, `Ref.ok_sound`가 전체 명세를 보장)는 그 법령 크기에 비례하는 인증서 확인이라 이 원칙 안에 듭니다. AGENTS.md 규칙 7("커널 `decide`나 일반 정리로 닫는다")을 이렇게 좁혀 읽습니다.
 
 ### 7.3 폭발 원리 방지 (상충 허용)
 - 법령은 공리가 아니라 **값**입니다. 생성 코드는 `axiom`이나 `opaque` 없이 `def`만 만듭니다. 규범 사이의 충돌은 `Bool` 계산 결과일 뿐이어서 Lean 논리에 모순을 들여오지 않습니다(`Theories/Consistency.lean`).
@@ -189,6 +190,8 @@ CI(`.github/workflows/ci.yml`)는 이 스크립트를 돌리고, 따로 `leanche
 | 기억 집합 (역참조 색인) | 증분 재검사 | `analysis.remembered_set`, `klawc.py --incremental` | `test_analysis.py`, `test_benchmark.py`: 증분 결과가 처음부터 돌린 결과와 같음 | 적용 (바뀐 법령과 그것을 인용하는 법령을 알리고, 바뀐 것이 없으면 건너뜀. 법령 사이 검사는 캐시된 샤드에서 다시 계산) |
 | Fourier–Motzkin 소거 + Farkas 인증서 | 수치 제약 | `analysis.fourier_motzkin`, `lean/KLawC/Core/Farkas.lean` `check_sound` | `test_analysis.py`, `check.sh` 7b: 파이썬이 만든 인증서를 Lean `decide`가 다시 확인, 틀린 인증서는 거부 | 적용 (기한 차이 제약에 연결, 금액 다변수는 구현) |
 | 차이 제약 + 음의 순환 (Bellman–Ford) | 기한·시행일 | `analysis.negative_cycle`, `diff_to_lin` → 같은 `check_sound` | `test_analysis.py`, `Farkas.example_deadline_clash`, `test_benchmark.py` | 적용 (`ksemcheck.deadlines`, `check_dl_shard`, 생성 `Checks/Z*.lean`) |
+| 역(曆)에 의한 기간 계산 (민법 제157조·제159조·제160조) | 부칙 시행일·유효기간 | `lean/KLawC/Core/Period.lean` (`elapsed_days`, `elapsed_months_of_exists`, `elapsed_months_of_missing`), `klawc.own_eff_clause`, `klawc.period_faults` | `test_regressions.py` ok20 (`datetime` 독립 참조), `check.sh` 6c: 견본 `Periods.lean` 빌드 | 적용 (effectiveDate·validityExpired, M) |
+| 특칙·원칙 비율 요건 포함 관계 | 결의·보유 비율 | `ksem/kquorum.py`, `lean/KLawC/Core/Quorum.lean` `covers_sound` (Farkas 승수로 함의, 구체적 배정으로 비함의) | `test_kquorum.py`, `check.sh` 6bc 견본(좁음·같음·넓음·비교 불가) | 적용 ("제N조에도 불구하고" 특칙과 인용한 원칙, 생성 `Quorums.lean`) |
 | 사전식 순서 (계층 시간) | 조문 번호와 범위 | `analysis.art_key`, `art_range`, `klawc.artnum` | `test_analysis.py` 가지 조문 포함 범위 | 적용 (번호, `klawc.resolve`의 "제N조부터 제M조까지" 펼침) |
 | 형태소 단위 명사구 문법 (CYK, 모든 파스 보존) | 주체·대상 명사구 | `ksem/knp.py` (Kiwi 0.25.1 고정) | `test_analysis.py`: 범위 모호성 두 읽기, 관형절, 연결형 절, 조각 품사 보정 | 적용 (주체의 범위 모호성은 읽기마다 다른 주체 열쇠로 남김, Kiwi가 없으면 건너뛰고 `np_layer`에 기록) |
 | 서로 반대인 조건 리터럴이면 원자 수와 무관하게 무모순 | 무모순 인증서 | `lean/KLawC/Core/Deontic.lean` `clash_false_of_contra`, `ksemcheck.emit_checks` | 견본 `Checks/K*.lean`이 커널에서 닫힘 | 적용 (열거 인증서의 원자 상한은 이 갈래에는 필요 없음) |

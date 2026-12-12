@@ -42,6 +42,8 @@ jobs:
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: 스냅샷 고르기
         id: snap
         env:

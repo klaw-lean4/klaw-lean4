@@ -1,0 +1,72 @@
+name: server-check
+# scripts/check.sh 를 팀 개발 서버의 self-hosted runner 에서 공용 빌드 줄(klaw-queue)을 거쳐 돌린다 (#161).
+# GitHub-hosted 의 check 워크플로(ci.yml)는 그대로 두고, 이것은 서버 툴체인·메모리 상한에서 한 번 더 돈다.
+#
+# 공개 저장소이므로 self-hosted runner 에는 이 저장소 안에서 온 코드만 올린다.
+# - 계기: develop·main 에 push, 그리고 같은 저장소 브랜치에서 연 PR(초안 제외)만.
+# - 포크에서 온 PR 은 작업을 만들지 않는다(아래 if). pull_request_target 은 쓰지 않는다.
+# - 토큰은 읽기 권한만, checkout 은 자격 증명을 남기지 않는다.
+# 한 번에 하나: runner 가 하나뿐이고, 무거운 일은 klaw-queue 잠금을 잡아 손 빌드·코퍼스 빌드와도 겹치지 않는다.
+# 같은 PR·브랜치의 이전 실행은 새 push 가 오면 취소한다(코퍼스 빌드와 다른 concurrency 무리라 서로 취소하지 않음).
+# 끄기: 저장소 변수 KLAW_SERVER_CHECK 를 'false' 로. runner 가 없으면(KLAW_CORPUS_RUNNER != 'true') 돌지 않는다.
+# 서버 경로·계정은 여기 쓰지 않는다. runner 쪽 환경변수 KLAW_QUEUE(없으면 PATH 의 klaw-queue)로 받는다.
+on:
+  push:
+    branches: [develop, main]
+    paths-ignore: ["docs/**", "site/**", "**/*.md"]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore: ["docs/**", "site/**", "**/*.md"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: server-check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    if: >-
+      vars.KLAW_CORPUS_RUNNER == 'true' && vars.KLAW_SERVER_CHECK != 'false' &&
+      (github.event_name != 'pull_request' ||
+       (github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft))
+    runs-on: [self-hosted, linux, klaw-corpus]
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Python 환경 (requirements.lock 해시별 venv, runner 홈에 둠)
+        run: |
+          set -eu
+          key=$(sha256sum requirements.lock | cut -c1-16)
+          venv="$HOME/.cache/klaw-venv/$key"
+          if [ ! -x "$venv/bin/python" ]; then
+            python3 -m venv "$venv.tmp"
+            "$venv.tmp/bin/pip" install --quiet -r requirements.lock
+            mv "$venv.tmp" "$venv"
+          fi
+          ln -sfn "$venv" .venv
+          .venv/bin/python -I -c "import kiwipiepy, lxml, orjson, z3; print('python deps ok')"
+      - name: Lean 툴체인
+        run: |
+          set -eu
+          export PATH="$HOME/.elan/bin:$PATH"
+          command -v elan >/dev/null || { echo "runner 계정에 elan 이 없음"; exit 1; }
+          for f in lean/lean-toolchain pilot/lean-toolchain; do
+            elan toolchain install "$(cut -d: -f2 "$f")"
+          done
+      - name: scripts/check.sh (공용 빌드 줄, 메모리 상한)
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/check.log"
+          rc=0
+          "${KLAW_QUEUE:-klaw-queue}" --name "actions check ${GITHUB_SHA::12}" --mem 12G -- \
+            bash scripts/check.sh 2>&1 | tee "$log" || rc=$?
+          {
+            echo "### scripts/check.sh (서버)"
+            echo "- 코드: \`${GITHUB_SHA::12}\`, 종료 코드 $rc"
+            echo '```'
+            tail -15 "$log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
