@@ -152,7 +152,17 @@ class Tally:
                 print("  " + (first_diff(py[1], rs[1]) or "JSON 바이트(키 순서) 차이"))
 
 
-def run_calls(calls, tally, jobs, bin_):
+def run_calls(calls, tally, jobs, bin_, batch=50000):
+    """calls 를 batch 개씩 나눠 견준다 (메모리)."""
+    tp = tr = 0.0
+    for i in range(0, len(calls), batch):
+        a, b = _run_calls(calls[i:i + batch], tally, jobs, bin_)
+        tp += a
+        tr += b
+    return tp, tr
+
+
+def _run_calls(calls, tally, jobs, bin_):
     """calls: [(fn, args)]. 파이썬은 이 프로세스에서, Rust 는 call 서브명령 한 번에."""
     if not calls:
         return 0.0, 0.0
@@ -313,8 +323,9 @@ def unit_calls():
 DIG = re.compile(r"\d")
 
 
-def text_calls(laws):
-    """법령마다 본문 단위·별표 본문에서 호출을 만든다 (숫자나 '과태료'가 든 글만)."""
+def text_calls(laws, sink=None, batch=50000):
+    """법령마다 본문 단위·별표 본문에서 호출을 만든다 (숫자나 '과태료'가 든 글만).
+    sink 를 주면 batch 개 모일 때마다 sink(호출들) 로 넘기고 비운다 (메모리)."""
     C = []
     add = lambda f, *a: C.append((f, list(a)))
     byname = {re.sub(r"\s+", "", l["name"]): l for l in laws}
@@ -337,10 +348,21 @@ def text_calls(laws):
             whats.add(q.group(1))
     whats = sorted(whats)[:400]
     skipped = 0
+    size = [0]
     for t, codes, title, annex in texts:
         if not (DIG.search(t) or "과태료" in t):
             continue
+        n0 = len(C)
         skipped += _text_calls_one(add, t, codes, title, annex, whats)
+        size[0] += len(t) * (len(C) - n0)
+        if sink is not None and (len(C) >= batch or size[0] > 40_000_000):
+            size[0] = 0
+            sink(C)
+            C = []
+            add = lambda f, *a: C.append((f, list(a)))
+    if sink is not None and C:
+        sink(C)
+        C = []
     if skipped:
         print(f"  파이썬 re 가 {PY_TIMEOUT}초를 넘겨 금액 위치 호출(won·table_context·row_text)을 만들지 못한 본문 {skipped}개", flush=True)
     return C
@@ -365,7 +387,7 @@ def _text_calls_one(add, t, codes, title, annex, whats):
         add("kfine.local_fines", t, title)
         if "법" in t:
             add("kfine.parent_cites", t, codes, True)
-        for m in re.finditer(r"조", t):
+        for m in list(re.finditer(r"조", t))[:100]:
             add("kfine.paras_at", t, m.end())
         tab = annex or kfine._BORDER_RX.search(t)
         if tab:
@@ -391,9 +413,8 @@ def _text_calls_one(add, t, codes, title, annex, whats):
             for w, _l, v, _b in kcap.definitions(t):
                 if v is not None:
                     add("kcap.values", v, "", [])
-            for w in whats:
-                if w.replace(" ", "")[:1] in t:
-                    add("kcap.caps_for", t, w)
+            for w in [w for w in whats if w.replace(" ", "")[:1] in t][:60]:
+                add("kcap.caps_for", t, w)
         for m in re.finditer(f"(?:{kcap.VAL})", t):
             add("kcap.value", m.group(0))
         return slow
@@ -507,11 +528,15 @@ def main():
         ctx = [x for x in open(a.ctx).read().splitlines() if x] if a.ctx else []
         laws = build_laws(files, ctx, work, a.jobs)
         if not a.no_units:
-            print(f"  법령 {len(laws)}개 읽음, 호출 만드는 중", flush=True)
-            calls = text_calls(laws)
-            print(f"  호출 {len(calls)}개", flush=True)
-            t_py, t_rs = run_calls(calls, tally, a.jobs, a.bin)
-            print(f"  단위 호출 {len(calls)}개  파이썬 {t_py:.1f}s  Rust {t_rs:.1f}s")
+            print(f"  법령 {len(laws)}개 읽음, 호출을 만들며 견주는 중", flush=True)
+            acc = [0, 0.0, 0.0]
+
+            def sink(cs):
+                tp, trs = _run_calls(cs, tally, a.jobs, a.bin)
+                acc[0] += len(cs); acc[1] += tp; acc[2] += trs
+
+            text_calls(laws, sink)
+            print(f"  단위 호출 {acc[0]}개  파이썬 {acc[1]:.1f}s  Rust {acc[2]:.1f}s  (불일치 {tally.bad})", flush=True)
         if not a.no_whole:
             whole(laws, tally, work, a.jobs, a.bin, a.tag)
     print("  함수별 (사례, 불일치): " + ", ".join(f"{k} {v[0]}/{v[1]}" for k, v in sorted(tally.by_fn.items())))

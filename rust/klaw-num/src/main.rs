@@ -79,7 +79,11 @@ fn main() {
             }
         }
         "caps" => {
+            let t0 = std::time::Instant::now();
             let ls = read_laws(laws.as_deref().unwrap_or_else(|| usage()));
+            if std::env::var("KN_TIME").is_ok() {
+                eprintln!("load {:.2}s", t0.elapsed().as_secs_f64());
+            }
             let dir = std::path::PathBuf::from(out.unwrap_or_else(|| usage()));
             let (pairs, why) = match kcap::scan(&ls, jobs) {
                 Ok(x) => x,
@@ -88,6 +92,9 @@ fn main() {
                     std::process::exit(1);
                 }
             };
+            if std::env::var("KN_TIME").is_ok() {
+                eprintln!("scan {:.2}s", t0.elapsed().as_secs_f64());
+            }
             std::fs::create_dir_all(&dir).unwrap();
             let mut f = std::io::BufWriter::new(std::fs::File::create(dir.join("caps.jsonl")).unwrap());
             for p in &pairs {

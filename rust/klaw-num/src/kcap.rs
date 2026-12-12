@@ -85,14 +85,48 @@ fn caps_rx(what: &str) -> Re {
     ))
 }
 
+/// W 마다 한 번만 정규식을 만든다. 스레드들이 함께 쓴다(파이썬은 부를 때마다 패턴을 다시 만든다; 결과는 같다)
 #[derive(Default)]
-pub struct CapsCache {
-    m: HashMap<String, Re>,
+pub struct CapsCache;
+
+fn caps_rx_cached(what: &str) -> std::sync::Arc<Re> {
+    static M: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::sync::Arc<Re>>>> = std::sync::OnceLock::new();
+    let m = M.get_or_init(Default::default);
+    if let Some(r) = m.lock().unwrap().get(what) {
+        return r.clone();
+    }
+    let r = std::sync::Arc::new(caps_rx(what));
+    m.lock().unwrap().entry(what.to_string()).or_insert(r).clone()
+}
+
+fn w_pat(what: &str) -> String {
+    let w: Vec<String> = rm_ws(what).chars().map(|c| fancy_regex::escape(&c.to_string()).into_owned()).collect();
+    w.join(r"\s*")
+}
+
+fn gate_cached(what: &str) -> std::sync::Arc<Re> {
+    static M: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::sync::Arc<Re>>>> = std::sync::OnceLock::new();
+    let m = M.get_or_init(Default::default);
+    if let Some(r) = m.lock().unwrap().get(what) {
+        return r.clone();
+    }
+    let r = std::sync::Arc::new(Re::new(&format!(r"(?:{})[^.]{{0,40}}?{}\s*{}", phrase_alt(), DELEG, w_pat(what))));
+    m.lock().unwrap().entry(what.to_string()).or_insert(r).clone()
 }
 
 /// kcap.caps_for
-pub fn caps_for(text: &str, what: &str, cache: &mut CapsCache) -> Vec<Cap> {
-    let rx = cache.m.entry(what.to_string()).or_insert_with(|| caps_rx(what));
+pub fn caps_for(text: &str, what: &str, _cache: &mut CapsCache) -> Vec<Cap> {
+    // 일치하려면 공백을 지운 본문에 '대통령령' 과 공백을 지운 W 가 있어야 한다(W 의 글자 사이는 \s* 다).
+    // 없으면 정규식을 만들지 않는다: 결과는 같고, W 마다 큰 유니코드 클래스를 컴파일하는 비용을 던다
+    if !text.contains("대통령령") || !rm_ws(text).contains(&rm_ws(what)) {
+        return Vec::new();
+    }
+    // 전체 패턴의 뒷부분 `(PHRASE)[^.]{0,40}?DELEG\s*W` 가 본문에 없으면 전체도 맞지 않는다. 이 패턴은 \d 클래스가 없어
+    // 싸게 만든다(전체 패턴은 W 마다 컴파일에 수 ms 가 든다)
+    if !gate_cached(what).is_search(text) {
+        return Vec::new();
+    }
+    let rx = caps_rx_cached(what);
     let mut out = Vec::new();
     for m in rx.finditer(text) {
         let g = m.all();
