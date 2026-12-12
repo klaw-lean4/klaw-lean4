@@ -55,6 +55,17 @@ REC_VERSION = hashlib.sha256(
     open(os.path.abspath(__file__), "rb").read() + open(os.path.join(HERE, "knp.py"), "rb").read()
 ).hexdigest()[:16]
 NSHARD = 64
+
+def _canon(o):
+    if isinstance(o, (set, frozenset)):
+        return sorted(o, key=repr)
+    return str(o)
+
+def law_input_sig(law):
+    """문장층에 들어가는 법령 AST 의 해시. 원문이 같아도 klawc 파서가 조·항·호를 다르게 나누면 달라진다(#300).
+    원문 파일 이름(file)은 뺀다."""
+    return hashlib.sha256(json.dumps({k: v for k, v in law.items() if k != "file"}, sort_keys=True,
+                                     ensure_ascii=False, default=_canon).encode("utf-8")).hexdigest()[:16]
 _KIND_CODE_RX = re.compile(r"C\d{4}")
 
 LEVEL = {"헌법": 0, "법률": 1, "대통령령": 2, "총리령": 3, "부령": 3, "대법원규칙": 3, "국회규칙": 3, "헌법재판소규칙": 3,
@@ -776,7 +787,8 @@ def _stats(law, res, lv):
     return st
 
 def _worker(job):
-    law, out, ctx = job
+    law, out, ctx, *rest = job  # 넷째 값은 부모가 미리 계산한 law_input_sig(#300)
+    sig = rest[0] if rest else None
     path = os.path.join(out, "sem", f"{law['id']}.jsonl")
     try:
         res, cached = None, False
@@ -784,13 +796,15 @@ def _worker(job):
         # 벌칙 대상(penalty_targets)·준용 옮김(propagate_junyong)이 이 파일을 읽으므로, 안 쓰면 그 법령이 조용히 빠지거나
         # 다른 기준일에 쓴 옛 파일이 읽힌다(#299). _meta.volatile 이 참인 파일은 다음 실행도 캐시로 쓰지 않는다.
         volatile = any(x.get("future") for x in law["articles"])
-        try:  # 캐시: 원문 해시와 문법 버전이 같고 기준일에 매이지 않은 결과면 그대로 쓴다
+        if sig is None:
+            sig = law_input_sig(law)  # 원문 해시만으로는 파서 변경을 모른다(#300)
+        try:  # 캐시: 원문 해시·문법 버전·파서 결과가 같고 기준일에 매이지 않은 결과면 그대로 쓴다
             if volatile:
                 raise FileNotFoundError
             with open(path, "rb") as f:
                 meta = _loads(f.readline())
-                if meta.get("_meta") and meta.get("sha256") == law["sha256"] and meta.get("version") == VERSION \
-                        and not meta.get("volatile"):
+                if isinstance(meta, dict) and meta.get("_meta") and meta.get("sha256") == law["sha256"] and meta.get("version") == VERSION \
+                        and not meta.get("volatile") and meta.get("ast") == sig:
                     res = [_loads(l) for l in f]
                     cached = True
         except (FileNotFoundError, ValueError):
@@ -798,7 +812,7 @@ def _worker(job):
         if res is None:
             res = sem_law(law)
             with open(path + ".tmp", "wb") as f:
-                f.write(_dumps_bytes_line({"_meta": True, "sha256": law["sha256"], "version": VERSION,
+                f.write(_dumps_bytes_line({"_meta": True, "sha256": law["sha256"], "version": VERSION, "ast": sig,
                                            **({"volatile": True} if volatile else {})}))
                 f.writelines(_dumps_bytes_line(r) for r in res)
             os.replace(path + ".tmp", path)
@@ -823,8 +837,8 @@ def _rec_path(rec_dir, lid):
 def _worker_disk(job):
     """_worker 를 돌리고 (통계, 레코드)를 법령별 캐시 파일에 직접 쓴다. 주 프로세스에는 작은 값만 돌려준다 (#180).
     기준일에 따라 달라지는 법령(volatile)도 파일에 쓰지만, 색인에 넣지 않으므로 다음 실행이 캐시로 쓰지 않는다."""
-    law, out, ctx, rec_path, ver_key = job
-    lid, st, recs, cached, err, new_knp = _worker((law, out, ctx))
+    law, out, ctx, rec_path, ver_key, sig = job
+    lid, st, recs, cached, err, new_knp = _worker((law, out, ctx, sig))
     if err is None:
         tmp = f"{rec_path}.{os.getpid()}.tmp"
         with open(tmp, "wb") as f:
@@ -1032,20 +1046,21 @@ def run_sem(laws, out, jobs=None, chains=None):
         volatile = any(x.get("future") for x in l["articles"])
         lid = l["id"]
         rp = _rec_path(rec_dir, lid)
-        if not volatile and rec_index.get(lid) == (l["sha256"], _ctx_sig(ctx)) and os.path.exists(rp) \
+        sig = law_input_sig(l)
+        if not volatile and rec_index.get(lid) == (l["sha256"], _ctx_sig(ctx), sig) and os.path.exists(rp) \
                 and os.path.exists(os.path.join(sem_dir, f"{lid}.jsonl")):
             done[lid] = (rp, True)
             continue
         if volatile and lid in new_index:  # volatile 작업자가 레코드 파일을 덮어쓰므로 옛 색인을 남기면 다음 실행이 그 파일을 캐시로 쓴다(#299)
             del new_index[lid]
             rec_dirty = True
-        todo.append((l, out, ctx, volatile))
+        todo.append((l, out, ctx, volatile, sig))
 
     new_knp_all = {}
     todo_arts = sum(len(l["articles"]) for l, *_ in todo)
     if todo and (len(todo) == 1 or jobs == 1 or (len(todo) <= 8 and todo_arts < 80)):
-        for l, out_d, ctx, volatile in todo:
-            lid, cached, err, new_knp = _worker_disk((l, out_d, ctx, _rec_path(rec_dir, l["id"]), rec_ver_key))
+        for l, out_d, ctx, volatile, sig in todo:
+            lid, cached, err, new_knp = _worker_disk((l, out_d, ctx, _rec_path(rec_dir, l["id"]), rec_ver_key, sig))
             if new_knp:
                 new_knp_all.update(new_knp)
             if err:
@@ -1053,20 +1068,20 @@ def run_sem(laws, out, jobs=None, chains=None):
                 continue
             done[lid] = (_rec_path(rec_dir, lid), cached)
             if not volatile:
-                new_index[lid] = (l["sha256"], _ctx_sig(ctx))
+                new_index[lid] = (l["sha256"], _ctx_sig(ctx), sig)
                 rec_dirty = True
     elif todo:
         if np_avail:
             _knp.kiwi()  # fork 전에 Kiwi 모델을 단 한 번 적재해 모든 작업자가 CoW 로 공유
         n_workers = min(jobs or (os.cpu_count() or 4), len(todo))
-        meta_by_id = {l["id"]: (l["sha256"], _ctx_sig(ctx), volatile) for l, _, ctx, volatile in todo}  # 작은 값만
+        meta_by_id = {l["id"]: (l["sha256"], _ctx_sig(ctx), volatile, sig) for l, _, ctx, volatile, sig in todo}  # 작은 값만
         # LPT(Longest Processing Time first) 스케줄링: 조·항·호 텍스트가 큰 법령부터 먼저 배분해 꼬리 지연을 없앤다.
         # 결과 흡수는 아래에서 원래 laws 순서대로 수행하므로 출력은 작업 순서와 무관하게 100% 결정적이다.
         def _law_weight(t):
             arts = t[0]["articles"]
             return -(len(arts) + sum(len(a.get("paras", ())) * 2 + sum(len(p.get("items", ())) for p in a.get("paras", ())) for a in arts))
         todo_sorted = sorted(todo, key=_law_weight)
-        jobs_iter = ((l, out_d, ctx, _rec_path(rec_dir, l["id"]), rec_ver_key) for l, out_d, ctx, _ in todo_sorted)
+        jobs_iter = ((l, out_d, ctx, _rec_path(rec_dir, l["id"]), rec_ver_key, sig) for l, out_d, ctx, _, sig in todo_sorted)
         chunk = 1 if len(todo_sorted) <= n_workers * 8 else max(1, min(4, len(todo_sorted) // (n_workers * 4) or 1))
         with Pool(n_workers) as pool:
             for lid, cached, err, new_knp in pool.imap_unordered(_worker_disk, jobs_iter, chunksize=chunk):
@@ -1076,9 +1091,9 @@ def run_sem(laws, out, jobs=None, chains=None):
                     errors[lid] = err
                     continue
                 done[lid] = (_rec_path(rec_dir, lid), cached)
-                sha_l, csig_l, vol_l = meta_by_id[lid]
+                sha_l, csig_l, vol_l, sig_l = meta_by_id[lid]
                 if not vol_l:
-                    new_index[lid] = (sha_l, csig_l)
+                    new_index[lid] = (sha_l, csig_l, sig_l)
                     rec_dirty = True
 
     # 흡수는 원래 laws 순서대로, 한 법령씩 파일에서 읽어 샤드로 흘려 쓴다. 주 프로세스는 법령 하나만 쥔다
