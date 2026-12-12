@@ -108,4 +108,18 @@ with tempfile.TemporaryDirectory() as td:
     proc.send_signal(signal.SIGTERM)
     proc.wait(10)
 
+    # 감시 대상 유닛이 안 돌고 있으면(cgroup 없음) 멈추기를 건너뛰고 실패를 기록하지 않는다
+    pressure.write_text(CRIT)
+    out = td / "payloads"
+    note = td / "note.sh"
+    note.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$1\" >> {out}\n")
+    note.chmod(0o755)
+    proc = subprocess.Popen(cmd[:4] + ["gone.service"] + cmd[5:] + ["--notify-cmd", f"/bin/sh {note}"], env=env,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    assert wait_for(lambda: out.exists() and '"prev": "ok"' in out.read_text()), "등급이 바뀐 알림이 없음"
+    proc.send_signal(signal.SIGTERM)
+    proc.wait(10)
+    assert "실패" not in out.read_text(), "없는 cgroup 을 멈추려다 실패를 기록함"
+    assert not (td / "cg" / "gone.service").exists()
+
 print("ok")

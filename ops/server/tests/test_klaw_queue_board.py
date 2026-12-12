@@ -140,5 +140,28 @@ class Publish(unittest.TestCase):
         self.assertEqual(b.st["mid"], "9")
 
 
+    def test_living_never_rotates(self):
+        # LIVING=1: 카테고리 메시지 하나만 고치고, 오래된 메시지여도 새 메시지로 바꾸지 않는다
+        b, calls = self.board(None, age=5 * 3600)
+        ups = []
+        b.d.upsert = lambda cat, embeds, detail=None, chan=None: ups.append((cat, chan, len(embeds)))
+        b.conf = {"LIVING": "1", "CHANNEL": "builds"}
+        b.publish(self.PARTS)
+        self.assertEqual(calls, [])
+        self.assertEqual(ups, [("빌드 줄 현황", "builds", len(self.PARTS))])
+
+
+class Compact(unittest.TestCase):
+    def test_three_lines_without_core_table(self):
+        (title, _, d), = qb.compact(snap(done=[{"name": "lake build", "rc": 0, "dur": 90, "at": 1500}]), now=2000)
+        self.assertEqual(title, "🏗️ 빌드 줄 · 도는 중 1 · 기다리는 중 2")
+        self.assertEqual(len(d.splitlines()), 3)
+        self.assertNotIn("코어", d)
+        self.assertIn("먼저", d.splitlines()[1])
+
+    def test_load_alone_does_not_change(self):
+        busy = snap(cores=[1.0] * 12, mem={"total": 46 * G, "used": 40 * G, "swap": 8 * G, "swap_used": 0})
+        self.assertEqual(qb.compact(snap(), now=2000), qb.compact(busy, now=2600))
+
 if __name__ == "__main__":
     unittest.main()

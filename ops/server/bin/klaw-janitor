@@ -112,8 +112,11 @@ def notify(cfg, title, lines):
     sys.path.insert(0, d)
     try:
         import dcard
-        dcard.send(cfg.get("CHANNEL", "builds"), [dcard.embed(title, dcard.BLUE if hasattr(dcard, "BLUE") else dcard.GREEN,
-                                                              desc="\n".join(lines)[:3500])])
+        color, desc, chan = dcard.BLUE if hasattr(dcard, "BLUE") else dcard.GREEN, "\n".join(lines)[:3500], cfg.get("CHANNEL", "builds")
+        if hasattr(dcard, "alert"):     # 정리 보고는 "서버 경보" 스레드에만
+            dcard.alert(title, color, desc, main=False, chan=chan)
+        else:
+            dcard.send(chan, [dcard.embed(title, color, desc=desc)])
     except Exception as e:
         print(f"klaw-janitor: Discord 보고 실패: {e}", file=sys.stderr)
 
