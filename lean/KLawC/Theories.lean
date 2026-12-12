@@ -6,3 +6,4 @@ import KLawC.Theories.GraphCheck
 import KLawC.Theories.Specialis
 import KLawC.Theories.Cover
 import KLawC.Theories.EarleyCert
+import KLawC.Theories.LocalReserve

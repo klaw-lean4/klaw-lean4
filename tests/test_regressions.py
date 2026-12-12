@@ -1010,3 +1010,78 @@ assert _a3["paras"] == [] and "3. 셋째" in _a3["text"]        # 1 부터 차�
 _nrows, _nst = ktrty.treaty_norms([dict(_t1, arts={1000: "체약당사자는 서로 협력하여야 한다."}, contiguous=True)])
 assert _nst["treaties"] == 1 and _nst["units"] == 1 and _nst["parsed"] == 1 and _nrows[0]["mod"] == "OBL", (_nst, _nrows)
 print("ok19")
+# --- #212: 자치법규 법률유보 (지방자치법 제28조제1항 단서, 제29조). 받는 쪽 어휘 표와 위임 근거, Lean KLawC.LocalReserve ---
+assert [ksemcheck.local_addr(x) for x in ("누구든지", "흡연자", "구민", "당직근무자", "위원및사무보조자", "수탁자", "지원받고자하는부모또는보호자",
+                                          "기본계획", "관리자", "건축물관리자", "전결권자", "민원인", "방문객")] == \
+    ["resident", "resident", "resident", "official", "official", "benef", "benef", "thing", "other", "resident", "official", "other", "other"]
+# 조례(5)의 근거는 법령만: 다른 조례 인용은 근거가 아니다. 규칙(6)은 조례 인용도 근거다.
+assert ksemcheck.local_basis(["「주차장법」 제12조"], 5) and ksemcheck.local_basis(["법 제12조"], 5)
+assert not ksemcheck.local_basis(["「갑시 주차장 조례」 제5조"], 5) and not ksemcheck.local_basis(["제3조"], 5)
+assert ksemcheck.local_basis(["「갑시 주차장 조례」 제5조"], 6) and ksemcheck.local_basis(["조례 제5조"], 6)
+# 국가 부령은 법령이다: 「…규칙」이라도 이 자치법규의 지자체 이름으로 시작하지 않으면 근거 (PR #248 리뷰). '도시 …'·'군 …' 법령도.
+for _r in ("「주차장법 시행규칙」 제6조", "「도로와 다른 시설의 연결에 관한 규칙」 제3조", "「도시 공업지역의 관리 및 활성화에 관한 특별법 시행규칙」 제2조"):
+    assert ksemcheck.local_basis([_r], 5, "경기도 가평군"), _r
+assert not ksemcheck.local_basis(["「가평군사무인계인수규칙」 제2조"], 5, "경기도 가평군")
+assert not ksemcheck.local_basis(["「경기도 공유재산 관리 규칙」 제3조"], 5, "경기도 가평군")
+# 사물 판정은 주어 꼬리만: 사물을 목적어로 품은 사람 주어는 사람이다. 불이익 처분 상대방은 수익 상대방이 아니다. '누구도'는 주민 (PR #248 재리뷰)
+assert [ksemcheck.local_addr(x) for x in ("사용료를체납한자", "수수료를납부하여야하는자", "사업계획을제출한자", "사용료", "시정명령을받은자", "누구도")] == \
+    ["resident", "resident", "resident", "thing", "resident", "resident"]
+def _lr(art, mod, subj, text, refs=()):
+    return {"ok": True, "role": "main", "unit": "article", "art": art, "para": 0, "item": 0, "sent": 0, "text": text, "refs": list(refs),
+            "readings": 1, "ir": [{"mod": mod, "subj": subj, "obj": "행위", "verb": "하", "conds": [], "excs": [], "args": []}]}
+_ord = {"id": "500", "name": "갑시 질서 조례", "kind": "C0001", "articles": []}
+_ord_res = [_lr(1000, "DECL", "이 조례", "이 조례는 갑시의 질서에 필요한 사항을 정함을 목적으로 한다"),
+            _lr(3000, "PROH", "누구든지", "누구든지 공원에서 야영하여서는 아니 된다"),                                # 결함: 모든 읽기
+            _lr(4000, "OBL", "흡연자", "흡연자는 「국민건강증진법」 제9조에 따라 금연구역을 지켜야 한다", ["「국민건강증진법」 제9조"]),  # 근거 있음
+            _lr(5000, "OBL", "당직근무자", "당직근무자는 근무일지를 써야 한다"),                                      # 행정 내부
+            _lr(6000, "OBL", "수탁자", "수탁자는 시설을 관리하여야 한다"),                                         # 수익 상대방: 어떤 읽기
+            _lr(7000, "OBL", "시민", "시민은 질서 유지에 적극 협조하여야 한다"),                                     # 훈시: 어떤 읽기
+            _lr(8000, "PROH", "누구든지", "누구든지 「갑시 공원 조례」 제2조의 시설을 훼손하여서는 아니 된다", ["「갑시 공원 조례」 제2조"]),  # 조례 인용은 근거 아님
+            _lr(9000, "PROH", "민원인", "민원인은 청사에서 소란을 피워서는 아니 된다"),                              # 모르는 사람 주어: 어떤 읽기 (PR #248 리뷰)
+            _lr(10000, "OBL", "기본계획", "기본계획은 5년마다 세워야 한다")]                                        # 사물 주어: 후보 아님
+_cnt = __import__("collections").Counter()
+_ty = ksemcheck.law_records(_ord, _ord_res, {"fam": "갑시질서조례@갑시", "level": 5}, _cnt)[3]
+_got = [(t["art"], t["local"]["addr"], t["local"]["all_readings"], t["local"]["hortatory"]) for t in _ty]
+assert _got == [(3000, "resident", True, False), (6000, "benef", False, False), (7000, "resident", False, True), (8000, "resident", True, False),
+                (9000, "other", False, False)], _got
+assert _cnt == {"resident|none": 3, "resident|basis": 1, "official|none": 1, "benef|none": 1, "other|none": 1, "thing|none": 1}, _cnt
+# 제1조가 「법」의 위임을 말하면 제3조도 '어떤 읽기'로 내려간다 (제1조 선언을 근거로 보는 읽기)
+_ord_res2 = [_lr(1000, "DECL", "이 조례", "이 조례는 「갑법」에서 위임된 사항을 정함을 목적으로 한다", ["「갑법」"])] + _ord_res[1:2]
+_ty2 = ksemcheck.law_records(_ord, _ord_res2, {"fam": "갑시질서조례@갑시", "level": 5})[3]
+assert [(t["art"], t["local"]["purpose_basis"], t["local"]["all_readings"]) for t in _ty2] == [(3000, True, False)], _ty2
+# 법률 아래 위계(시행령 등)는 예전 판정 그대로
+_ty3 = ksemcheck.law_records({"id": "501", "name": "갑법 시행령", "kind": "대통령령", "articles": []}, _ord_res[1:2], {"fam": "갑법", "level": 2})[3]
+assert len(_ty3) == 1 and "local" not in _ty3[0]
+# 생성 Lean: 모든 읽기는 all_unreserved, 어떤 읽기는 엄한 읽기에서 어긋남 + 어떤 읽기에서 지킴 (Theories/LocalReserve.lean)
+with _tf.TemporaryDirectory() as _td:
+    _w = {}
+    ksemcheck.emit_checks([], [], [], _ty, _td, lambda p_, t_: _w.__setitem__(os.path.basename(p_), t_))
+    _tl = "".join(t_ for n_, t_ in _w.items() if n_.startswith("T"))
+assert _tl.count("LocalReserve.all_unreserved") == 2 and _tl.count("reserved KLawC.LocalReserve.strict") == 3, _tl
+assert "⟨.proh, .other, false, false, false⟩" in _tl
+assert "⟨.proh, .resident, false, false, false⟩" in _tl and "⟨.obl, .benef, false, false, false⟩" in _tl
+
+# 읽기 잘림 표시는 최소 비용 읽기가 바뀔 수 있을 때만 켠다 (#245). 더 비싼 대안만 버린 문장은 잘림이 아니고,
+# C 확장(parse_eval)·파이썬 DAG·파이썬 차트 세 평가기가 같은 표시를 낸다.
+import ksem as _K245
+for _s in ["② 굴착기계등의 운전자는 유도자의 유도에 따라야 한다", "③제1항의 신청인은 구조의 사유를 소명하여야 한다"]:
+    _ok, _r = _K245.analyze_clause(_s, {})
+    assert _ok and _r["mod"] == "OBL" and _r["readings_truncated"] is False, (_s, _r)
+    _w = _K245.lex_pred(_K245.lex_refs(_s, [])[0])[2].split()
+    _ch, _n = _K245.earley([_K245._tags_cached(x)[0] for x in _w], "S")
+    assert _K245.evaluate_ex(_ch, "S", _n)[1] is False
+    if _K245._C_FAST is not None:
+        _ids = [_K245._tags_cached(x)[1] for x in _w]
+        assert not _K245._C_FAST.parse_eval(_ids, _K245._SYM_ID["S"])[2]
+        _okd, _k, _sn, _in = _K245._C_FAST.parse_dag(_ids, _K245._SYM_ID["S"])
+        assert _K245._evaluate_dag(_sn, _in)[1] is False
+# 루트 최소 비용 m 이하로 이어질 수 있는 버린 값은 잘림이다 (바깥 비용 + 버린 비용 <= m)
+assert _K245._best_truncated(("s", 0), [(1, "v")], {("i", 1): 0}, [(("s", 0), ("i", 1), 1)], [], {("i", 1): 0}) is True
+assert _K245._best_truncated(("s", 0), [(1, "v")], {("i", 1): 1}, [(("s", 0), ("i", 1), 1)], [], {("i", 1): 0}) is False
+# '…하려는 자는' 의 주어는 '하려'가 아니라 '하려는 자' ('하는 자'와 같게)
+for _s, _subj in [("영업을 하려는 자는 시장에게 신고하여야 한다.", "영업을 하려는 자"),
+                  ("허가를 받으려는 자는 시장에게 신청하여서는 아니 된다.", "허가를 받으려는 자")]:
+    _ok, _r = _K245.analyze_clause(_s, {})
+    assert _ok and _r["ir"][0]["subj"] == _subj, (_s, _r["ir"])
+assert _K245.analyze_clause("고려는 시장이 하여야 한다.", {})[1]["ir"][0]["subj"] == "고려"   # '려는'으로 끝나는 명사는 그대로
+print("ok21")

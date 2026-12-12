@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""빌드 줄 현황판: Discord 채널에 메시지 하나를 고정해 두고 그 메시지만 고친다 (#254).
+
+  klaw-queue-board            계속 지켜보며 바뀔 때마다 고침 (klaw-queue-board.service)
+  klaw-queue-board --print    보낼 내용을 화면에만 출력
+
+POLL 초마다 줄의 상태 파일과 메모리·CPU(#266)를 읽고, 보이는 내용이 바뀌었을 때만 PATCH 한다. 경과 시간과 예상 시작은
+Discord 의 상대 시각(<t:…:R>)이라 고치지 않아도 화면에서 흐른다. 줄의 순서나 일에는 손대지 않고, 아무도 멘션하지 않는다.
+기다리는 일은 모두 보여 준다. 길면 링크를 빼고 이름을 줄여서 embed 상한(합계 6000자) 안에 담는다 (#263).
+Discord 는 올린 지 1시간 넘은 메시지를 고치는 횟수를 따로 제한하므로, ROTATE 초마다 알림 없이 새 메시지로 바꾼다.
+HEARTBEAT 초 동안 바뀐 것이 없어도 한 번 고쳐 시각을 새로 찍는다. 그 시각이 오래됐으면 현황판이 멈춘 것이다.
+
+설정 ~/.config/klaw/queue-board.env (health.env 값을 함께 읽음)
+  DCARD_DIR=<Discord 보고 모듈 폴더>(필수)  CHANNEL=build-queue  CATEGORY=자동 알림  REPO=<owner/repo, 번호를 이슈 링크로>
+"""
+import collections, datetime as dt, glob, importlib.machinery, importlib.util, json, os, re, shutil, signal, sys, time
+from pathlib import Path
+
+CFG = Path.home() / ".config/klaw"
+STATE = CFG / "queue-board.json"
+POLL, HEARTBEAT, ETA_SLACK, ROTATE = 5, 300, 120, 55 * 60
+MAX_DONE, EMBED_MAX, TOTAL_MAX = 6, 4000, 5800
+TREND_SEC, TREND_N = 30, 20      # 메모리 추이: 30초마다 하나, 20개(10분)
+GREEN, BLUE, YELLOW, GREY = 0x2EA043, 0x2F81F7, 0xD29922, 0x6E7781
+G = 2 ** 30
+
+
+def env(path):
+    out = {}
+    try:
+        for line in path.read_text().splitlines():
+            k, eq, v = line.partition("=")
+            if eq and not k.lstrip().startswith("#"):
+                out[k.strip()] = v.strip().strip("'\"")
+    except OSError:
+        pass
+    return out
+
+
+def load_queue():
+    """PATH 의 klaw-queue 를 모듈로 읽는다(상태 파일을 읽는 법을 두 번 적지 않으려고). (모듈, 경로, mtime)"""
+    path = os.path.realpath(shutil.which("klaw-queue") or sys.exit("klaw-queue 를 찾을 수 없음"))
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_loader("kq", importlib.machinery.SourceFileLoader("kq", path))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m, path, os.stat(path).st_mtime
+
+
+def scope_stat(pid, name):
+    """줄에서 도는 일의 cgroup 값 {이름: 수}. 다른 계정의 일도 읽을 수 있다. 못 읽으면 None."""
+    for d in glob.glob(f"/sys/fs/cgroup/user.slice/user-*.slice/user@*.service/klawqueue.slice/klaw-queue-{pid}.scope"):
+        try:
+            return {k: int(v) for k, v in (x.split() for x in Path(d, name).read_text().splitlines())}
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def scope_mem(pid):
+    """실제 메모리(페이지 캐시 제외)."""
+    st = scope_stat(pid, "memory.stat")
+    return st and sum(st.get(k, 0) for k in ("anon", "shmem", "kernel"))
+
+
+class Cpu:
+    """CPU 사용은 누적값이라 지난번과의 차이로 구한다. 두 번째 호출부터 값이 나온다."""
+    def __init__(self):
+        self.cores, self.jobs = {}, {}
+
+    @staticmethod
+    def read():
+        out = {}
+        for line in Path("/proc/stat").read_text().splitlines():
+            k, *v = line.split()
+            if k.startswith("cpu") and k != "cpu":
+                v = [int(x) for x in v[:8]]             # guest 는 user 에 이미 들어 있다
+                out[int(k[3:])] = (sum(v) - v[3] - v[4], sum(v))    # (바쁜 시간, 전체). 입출력 대기는 놀고 있는 것으로 센다
+        return out
+
+    def usage(self, now_cores):
+        """코어마다 0~1."""
+        out = []
+        for i, (busy, total) in sorted(now_cores.items()):
+            b, t = self.cores.get(i, (busy, total))
+            out.append(min(1.0, max(0.0, (busy - b) / (total - t))) if total > t else 0.0)
+        self.cores = now_cores
+        return out
+
+    def job(self, pid, usec, at):
+        """지난번부터 지금까지 쓴 코어 수. 처음 보는 일은 None."""
+        old, self.jobs[pid] = self.jobs.get(pid), (usec, at)
+        return max(0.0, (usec - old[0]) / 1e6 / (at - old[1])) if old and at > old[1] else None
+
+    def forget(self, alive):
+        self.jobs = {p: v for p, v in self.jobs.items() if p in alive}
+
+
+def server_mem(kq):
+    total, swap = kq.meminfo("MemTotal"), kq.meminfo("SwapTotal")
+    return {"total": total, "used": total - kq.meminfo("MemAvailable"), "swap": swap, "swap_used": swap - kq.meminfo("SwapFree")}
+
+
+def reserve(kq, q, t, hist):
+    """시작할 때 예약할 (메모리, 코어). klaw-queue 와 같은 추정을 쓴다."""
+    if t.get("old") or t.get("exclusive"):
+        return q.cap_mem, q.cap_cpu
+    _, mem, cpu = kq.estimate(t, hist.get(kq.job_key(t["name"]), []))
+    return min(mem, q.cap_mem), min(cpu, q.cap_cpu)
+
+
+def snapshot(kq, cpu):
+    """줄의 지금 상태. 계획은 새로 세우지 않고, 기다리는 프로세스가 저장해 둔 것(<lock>.plan)을 읽는다."""
+    q = kq.Queue(kq.load_conf())
+    q.setup()
+    with q.mutex():
+        out, run, wait = q.outsider(), q.running(), q.tickets()
+    starts, base = {}, 0
+    try:
+        p = Path(q.lock + ".plan")
+        starts, base = json.loads(p.read_text())["starts"], p.stat().st_mtime
+    except (OSError, ValueError, KeyError):
+        pass
+    done = []
+    try:
+        for line in q.histf.read_text().splitlines()[-MAX_DONE:]:
+            done.append(json.loads(line))
+    except (OSError, ValueError):
+        pass
+    for r in run:
+        m = scope_mem(r["pid"])
+        r["used"] = r.get("used", 0) if m is None else m
+        c = scope_stat(r["pid"], "cpu.stat")
+        r["cpu_used"] = cpu.job(r["pid"], c["usage_usec"], time.monotonic()) if c else None
+    cpu.forget({r["pid"] for r in run})
+    hist = q.history()
+    return {"mem": server_mem(kq), "budget": q.cap_mem, "cores": cpu.usage(cpu.read()), "cap_cpu": q.cap_cpu, "outsider": out, "paused": q.pause.read_text().strip() if q.pause.exists() else "",
+            "running": [{k: r.get(k) for k in ("id", "name", "start", "res_mem", "res_cpu", "used", "cpu_used")} for r in run],
+            "waiting": [{"id": t["id"], "name": t["name"], "prio": t["prio"],
+                         **dict(zip(("mem", "cpu"), reserve(kq, q, t, hist))), "alone": bool(t.get("old") or t.get("exclusive")),
+                         "eta": base + starts[t["id"]] if starts.get(t["id"]) else None} for t in wait],
+            "done": done[::-1]}
+
+
+def steady(snap, shown):
+    """조금씩 흔들리는 값은 지난번에 보여 준 값을 그대로 써서 쓸데없이 고치지 않는다. shown 을 고쳐 쓴다."""
+    for t in snap["waiting"]:
+        old = shown.get(t["id"])
+        if t["eta"] and old and abs(old - t["eta"]) < ETA_SLACK:
+            t["eta"] = old
+    shown.clear()
+    shown.update({t["id"]: t["eta"] for t in snap["waiting"] if t["eta"]})
+    return snap
+
+
+def text(name, repo, n=80):
+    """마크다운과 멘션으로 읽히지 않게 하고, #번호는 이슈 링크로 바꾼다."""
+    name = name if len(name) <= n else name[:n - 1] + "…"
+    s = re.sub(r"([\\*_~`|>\[\]()<@])", r"\\\1", name)
+    return re.sub(r"#(\d+)", rf"[#\1](https://github.com/{repo}/issues/\1)", s) if repo else s
+
+
+def span(sec):
+    m, s = divmod(int(sec), 60)
+    h, m = divmod(m, 60)
+    return f"{h}시간 {m}분" if h else f"{m}분 {s}초" if m else f"{s}초"
+
+
+def gb(x):
+    return f"{x / G:.1f}"
+
+
+def bar(x, total, n=12):
+    k = min(n, max(0, round(n * x / total))) if total else 0
+    return "`" + "█" * k + "░" * (n - k) + "`"
+
+
+def spark(xs, total):
+    return "".join("▁▂▃▄▅▆▇█"[min(7, int(8 * x / total))] for x in xs) if total else ""
+
+
+def core_grid(cores, cols=3):
+    """코어마다 막대와 %. 휴대전화 폭에 맞게 한 줄에 셋."""
+    cells = [f"{i:>2} {'█' * round(4 * c):░<4}{100 * c:>4.0f}%" for i, c in enumerate(cores)]
+    return "```\n" + "\n".join(" ".join(cells[i:i + cols]) for i in range(0, len(cells), cols)) + "\n```"
+
+
+def head_part(snap, repo, trend, n):
+    run, m = snap["running"], snap["mem"]
+    cores = snap["cores"]
+    L = [f"**메모리** {bar(m['used'], m['total'], 20)} **{gb(m['used'])}** / {gb(m['total'])} GB · 여유 {gb(m['total'] - m['used'])} GB",
+         f"-# 빌드 줄 사용 {gb(sum(r['used'] or 0 for r in run))} GB · 예약 {gb(sum(r['res_mem'] for r in run))} / {gb(snap['budget'])} GB"
+         f" · swap {gb(m['swap_used'])} / {gb(m['swap'])} GB"]
+    if len(trend) > 1:
+        L.append(f"-# 최근 {len(trend) * TREND_SEC // 60}분 {spark(trend, m['total'])}")
+    L += ["", f"**CPU** {bar(sum(cores), len(cores), 20)} **{sum(cores):.1f}** / {len(cores)} 코어 사용",
+          f"-# 빌드 줄 사용 {sum(r['cpu_used'] or 0 for r in run):.1f} · 할당 {sum(r['res_cpu'] for r in run):.1f} / {snap['cap_cpu']:.0f} 코어 (할당은 예약. 코어가 남으면 넘겨 씀)",
+          core_grid(cores), f"**도는 중 {len(run) + bool(snap['outsider'])}**"]
+    if snap["paused"]:
+        L[:0] = [f"⏸️ **새 일을 받지 않는 중**: {text(snap['paused'], '')}", ""]
+    if snap["outsider"]:
+        L.append(f"🔒 {text(snap['outsider'], repo, n)} · 혼자 돎")
+    for r in run:
+        L.append(f"▶️ {text(r['name'], repo, n)} · <t:{int(r['start'])}:R> 시작\n"
+                 f"{bar(r['used'] or 0, r['res_mem'])} 메모리 {gb(r['used'] or 0)} / {gb(r['res_mem'])} GB\n"
+                 f"{bar(r['cpu_used'] or 0, r['res_cpu'])} CPU {'–' if r['cpu_used'] is None else format(r['cpu_used'], '.1f')} / {r['res_cpu']:.1f} 코어")
+    if not run and not snap["outsider"]:
+        L.append("-# 없음")
+    return "\n".join(L)
+
+
+def wait_part(snap, repo, n, now, limit=None):
+    # 예상 시작 순. 예상이 없으면 줄 선 순서 그대로 앞에 둔다.
+    wait, L = sorted(snap["waiting"], key=lambda t: t["eta"] or 0), []
+    for i, t in enumerate(wait[:limit], 1):
+        eta = "곧 시작" if not t["eta"] or t["eta"] <= now else f"<t:{int(t['eta'])}:R>"
+        mem = "혼자" if t["alone"] else f"{t['mem'] / G:.0f} GB · {t['cpu']:.1f}코어"
+        L.append(f"`{i:>2}` {text(t['name'], repo, n)} · p{t['prio']} · {mem} · {eta}")
+    if limit is not None and len(wait) > limit:
+        L.append(f"외 {len(wait) - limit}개 (Discord 글자 수 상한)")
+    return "\n".join(L) or "-# 없음"
+
+
+def done_part(snap, repo, n):
+    L = []
+    for h in snap["done"]:
+        mark = "✅" if h.get("rc") == 0 else f"❌ 종료 코드 {h.get('rc')} ·"
+        L.append(f"{mark} {text(h.get('name', '?'), repo, n)} · {span(h.get('dur', 0))} · 최대 {gb(h.get('anon', 0))} GB · <t:{int(h.get('at', 0))}:R>")
+    return "\n".join(L + ["-# ✅ 는 종료 코드 0 이라는 뜻입니다. 검사 통과 여부는 로그에서 확인합니다"])
+
+
+def view(snap, repo="", now=None, trend=()):
+    """보낼 embed 들 [(제목, 색, 본문)]. 상대 시각은 <t:…:R> 로만 쓴다: 시간이 흐르는 것만으로는 바뀌지 않아야 한다.
+    일을 빠뜨리지 않으려고, 상한을 넘으면 링크를 빼고 이름을 줄여 다시 만든다. 그래도 넘칠 때만 뒤를 자르고 수를 적는다."""
+    now = now or time.time()
+    n, w, u = len(snap["running"]) + bool(snap["outsider"]), len(snap["waiting"]), snap["mem"]
+    title = f"🏗️ 빌드 줄 · 도는 중 {n} · 기다리는 중 {w} · 메모리 {100 * u['used'] // max(1, u['total'])}% · CPU {100 * sum(snap['cores']) / max(1, len(snap['cores'])):.0f}%"
+    color = YELLOW if snap["paused"] or u["used"] > 0.9 * u["total"] else BLUE if n else GREEN
+    tries = [(repo, 60, None), ("", 60, None), ("", 32, None), ("", 18, None)] + [("", 18, k) for k in range(w, -1, -5)]
+    for link, size, limit in tries:
+        out = [(title, color, head_part(snap, link, trend, size)),
+               (f"⏳ 기다리는 중 {w} · 예상 시작 순", color, wait_part(snap, link, size, now, limit))]
+        if snap["done"]:
+            out.append(("🏁 최근 끝남", color, done_part(snap, link, size)))
+        if all(len(d) <= EMBED_MAX for _, _, d in out) and sum(len(t) + len(d) for t, _, d in out) <= TOTAL_MAX:
+            return out
+    return [(title, color, "표시할 내용이 너무 깁니다. 서버에서 klaw-queue --status 로 확인하세요")]
+
+
+class Board:
+    def __init__(self, conf):
+        if not conf.get("DCARD_DIR"):
+            sys.exit("queue-board.env 에 DCARD_DIR 이 없음")
+        sys.path.insert(0, conf["DCARD_DIR"])
+        import dcard
+        self.d, self.conf = dcard, conf
+        try:
+            self.st = json.loads(STATE.read_text())
+        except (OSError, ValueError):
+            self.st = {}
+
+    def save(self):
+        tmp = STATE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.st))
+        tmp.replace(STATE)
+
+    def channel(self):
+        """채널을 이름으로 찾고, 없으면 봇만 쓸 수 있게 만든다."""
+        name, d = self.conf.get("CHANNEL") or "build-queue", self.d
+        chans = d.call("GET", f"/guilds/{d.GUILD}/channels")
+        for c in chans:
+            if c["type"] == 0 and c["name"] == name:
+                return c["id"]
+        me, send = d.call("GET", "/users/@me")["id"], 1 << 11
+        body = {"name": name, "type": 0, "topic": "서버 빌드 줄(klaw-queue) 현황. 메시지 하나가 실시간으로 고쳐집니다. 봇만 씁니다.",
+                "permission_overwrites": [
+                    {"id": d.GUILD, "type": 0, "allow": "0", "deny": str(send | 1 << 35 | 1 << 36 | 1 << 38)},
+                    {"id": me, "type": 1, "allow": str(send | 1 << 13 | 1 << 14 | 1 << 16), "deny": "0"}]}
+        cat = next((c for c in chans if c["type"] == 4 and c["name"] == (self.conf.get("CATEGORY") or "자동 알림")), None)
+        if cat:
+            body["parent_id"] = cat["id"]
+        return d.call("POST", f"/guilds/{d.GUILD}/channels", body)["id"]
+
+    def publish(self, parts, foot="5초마다 확인하고, 바뀌면 이 메시지를 고칩니다"):
+        embeds = [{"title": t, "color": c, "description": d} for t, c, d in parts]
+        embeds[-1].update(footer={"text": foot}, timestamp=dt.datetime.now(dt.timezone.utc).isoformat())
+        body = {"content": "", "embeds": embeds, "allowed_mentions": {"parse": []}}
+        old = self.st.get("mid")
+        if old and time.time() - sent_at(old) < ROTATE:
+            try:
+                self.d.call("PATCH", f"/channels/{self.st['channel']}/messages/{old}", body)
+                return
+            except RuntimeError as e:
+                if "HTTP 404" not in str(e):
+                    raise           # 메시지가 지워졌을 때만 새로 올린다. 그 밖의 실패로 메시지가 늘어나지 않게
+                old = None
+        prev = self.st.get("channel")
+        cid = self.channel()
+        mid = self.d.call("POST", f"/channels/{cid}/messages", dict(body, flags=1 << 12))["id"]     # 알림 없이
+        self.st = {"channel": cid, "mid": mid}
+        self.save()
+        if old:     # 새 메시지를 올린 뒤에 지워 현황이 비는 순간이 없게 한다
+            try:
+                self.d.call("DELETE", f"/channels/{prev}/messages/{old}")
+            except RuntimeError as e:
+                print(f"옛 메시지 지우기 실패: {e}", file=sys.stderr, flush=True)
+
+
+def sent_at(mid):
+    """Discord 메시지 id 에 들어 있는 올린 시각."""
+    return ((int(mid) >> 22) + 1420070400000) / 1000
+
+
+def stop(*_):
+    raise SystemExit(0)
+
+
+def main():
+    conf = {**env(CFG / "health.env"), "CHANNEL": "", **env(CFG / "queue-board.env")}
+    repo = conf.get("REPO", "")
+    kq, path, mtime = load_queue()
+    if "--print" in sys.argv:
+        cpu = Cpu()
+        snapshot(kq, cpu)
+        time.sleep(2)
+        for t, _, d in view(snapshot(kq, cpu), repo):
+            print(f"== {t}\n{d}\n")
+        return
+    board, shown, last, sent, wait = Board(conf), {}, None, 0.0, POLL
+    cpu = Cpu()
+    trend, sampled = collections.deque(maxlen=TREND_N), 0.0
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        while True:
+            try:
+                if os.stat(path).st_mtime != mtime:     # 줄 도구가 바뀌면 새 판으로 읽는다
+                    kq, path, mtime = load_queue()
+                snap = steady(snapshot(kq, cpu), shown)
+                if time.time() - sampled >= TREND_SEC:
+                    trend.append(snap["mem"]["used"])
+                    sampled = time.time()
+                v = view(snap, repo, trend=trend)
+                if v != last or time.time() - sent >= HEARTBEAT:
+                    board.publish(v)
+                    last, sent = v, time.time()
+                wait = POLL
+            except Exception as e:      # 네트워크나 상태 파일의 일시 오류로 멈추지 않는다
+                print(f"{type(e).__name__}: {str(e)[:200]}", file=sys.stderr, flush=True)
+                wait = min(wait * 2, 120)
+            time.sleep(wait)
+    finally:
+        if last:
+            try:
+                board.publish([(t, GREY, d) for t, _, d in last], "현황판이 멈췄습니다. 위 내용은 멈추기 전 상태입니다")
+            except Exception:
+                pass
+
+
+if __name__ == "__main__":
+    main()

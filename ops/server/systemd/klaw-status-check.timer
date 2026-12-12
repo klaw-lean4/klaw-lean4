@@ -3,7 +3,7 @@ Description=klaw: 10분마다 서버 자원 경고 점검
 
 [Timer]
 OnBootSec=3min
-OnUnitActiveSec=10min
+OnUnitActiveSec=2min
 
 [Install]
 WantedBy=timers.target
