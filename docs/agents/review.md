@@ -18,6 +18,7 @@
    git fetch origin pull/N/head && git switch --detach FETCH_HEAD
    bash scripts/check.sh 2>&1 | tail -3     # 마지막 줄, 공리 감사 수, 걸린 시간을 적는다
    ```
+   Python 파이프라인 코드를 바꾸는 PR이면 [python.md](python.md) 7절의 표도 함께 봅니다.
    작성자나 다른 에이전트의 "CHECK OK", "충돌 없음"을 옮겨 적지 않습니다. 같은 결론이라도 내가 돌린 명령과 결과를 적습니다.
 5. `.github/REVIEW_TEMPLATE.md` 양식으로 씁니다. 첫 리뷰에는 대안이나 열린 질문을 최소 하나 적습니다.
 6. 지적마다 **차단**과 **비차단**을 표시합니다. 차단이 있으면 Request changes, 없으면 Approve입니다. 판정을 못 내릴 때(검사를 못 돌림 등)만 Comment로 하고 이유를 적습니다.

@@ -24,6 +24,12 @@ assert _r["calc"][0]["expr"][1] == ["var", "한도금액"] and _r["paren_arith"]
 # '나'는 '또는', '와'는 '및'
 assert ksem.analyze_text("사업자나 근로자는 신고하여야 한다")[0]["ir"][0]["subj"] == "(사업자 또는 근로자)"
 assert ksem.analyze_text("사업자와 근로자는 신고하여야 한다")[0]["ir"][0]["subj"] == "(사업자 및 근로자)"
+# '…에도 또한 같다'의 '또한'은 부사다. 접속어로 읽으면 앞부분이 접속어로 끝나 늘 문법 실패였다 (#192). '또한'을 뺀 문장과 IR 이 같아야 한다
+for _t in ("이를 변경하려는 경우에도 또한 같다.", "공증담당영사의 이동이 있을 때에도 또한 같다."):
+    _a, _b = ksem.analyze_text(_t)[0], ksem.analyze_text(_t.replace(" 또한", ""))[0]
+    assert _a["ok"] and _a["ir"] == _b["ir"] and _a["rule"] == "same_also", (_t, _a)
+# '또한'이 문장 끝 '같다' 바로 앞이 아니면 그대로 접속어다: 이 규칙은 다른 문장을 바꾸지 않는다
+assert ksem.lex_pred("갑은 또한 을과 같다")[0] == "same"
 # 들여쓴 행정규칙 본문도 항을 잃지 않는다
 assert [(a["code"], len(a["paras"])) for a in klawc.articles_from_text("\n  제2조(보존) ① 가.\n② 나.")] == [(2000, 2)]
 # 「」 없이 쓴 행정규칙 이름('…운영지침 제6조')은 말뭉치의 이름과 완전히 같을 때 그 문서로 잇는다 (#53)
@@ -791,6 +797,15 @@ with _tf2.TemporaryDirectory() as _td:
 assert _pl.count("theorem target_") == 2 and "noDuty ([none] : List (Option Mod)) = true := by decide" in _pl
 print("ok14")
 
+# #193: '「을법」 제10조제1항부터 제3항까지, 같은 조 제7항, 제26조제1항' 의 제26조는 을법의 조다.
+# '같은 조' 가 나열 사이에 오면 앞 인용의 법령을 잇는다(예전에는 자기 법으로 가서 danglingArticle)
+_c193 = [L("1", "갑법", [A(1000, "제1조(특례) 「을법」 제10조제1항부터 제3항까지, 같은 조 제7항, 제26조제1항 및 제29조의3에 따른 권한은 도지사의 권한으로 한다."),
+                       A(2000, "제2조 제1조제1항, 같은 조 제2항 및 제3조에 따른다."), A(3000, "제3조 x")]),
+         L("2", "을법", [A(10000, "x"), A(26000, "x"), A(29003, "x")])]
+_r193 = klawc.resolve(_c193, 1)[0]
+assert {(r["src_art"], r["dst"], r["dst_art"]) for r in _r193 if r["src_art"] == 1000} == {(1000, "2", 10000), (1000, "2", 26000), (1000, "2", 29003)}, _r193
+assert {(r["dst"], r["dst_art"]) for r in _r193 if r["src_art"] == 2000} == {("1", 1000), ("1", 3000)}   # 자기 법 나열은 그대로
+print("ok17")  # ok11~16 은 #139·#187·#189 브랜치
 # --- #179: 가운뎃점 글자(· ㆍ ・ ‧)만 다른 법령 이름을 잇는다. 정확한 이름이 먼저, 겹치는 이름은 잇지 않는다 ---
 _dl = [L("900", "초ㆍ중등교육법", [A(2000, "제2조")]),
        L("901", "가·나규정", [A(1000, "제1조")]), L("902", "가ㆍ나규정", [A(1000, "제1조")]),
@@ -804,3 +819,99 @@ _lk = _rs.Linker({"900": {"이름": "초ㆍ중등교육법", "약칭": ""}, "901
                   "902": {"이름": "가ㆍ나규정", "약칭": ""}}, {}, {})
 assert [_lk.law_id(n) for n in ("초·중등교육법", "초・중등교육법", "가・나규정", "가·나규정", "없는법")] == ["900", "900", None, "901", None]
 print("ok15")
+
+# --- #188: 판례·법령해석례·행정심판례 인용 대조층 ---
+import kcase, tempfile as _tf3
+_eb = lambda t: [(n, o, c) for n, o, c, _q, _r in kcase.extract_bare(t)]
+# 괄호 안의 조('… 부칙 제2조로 폐지', '현행 … 참조')는 인용이 아니고, 앞 이름은 괄호 뒤 조로 잇지 않는다 (판례 참조조문 표본)
+assert _eb("헌법 제23조 제1항, 제37조 제2항, 구 회사정리법(2005. 3. 31. 법률 제7428호 채무자 회생 및 파산에 관한 법률 부칙 제2조로 폐지) "
+           "제234조 제1항(현행 채무자 회생 및 파산에 관한 법률 제244조 제1항 참조)") == [
+    ("헌법", False, 23000), ("헌법", False, 37000), ("회사정리법", True, 234000)]
+assert _eb("갑법 제1조, 을과 병 제2조") == [("갑법", False, 1000)]          # 읽지 못한 낱말 뒤로는 잇지 않는다
+assert _eb("갑법 제1조, 같은 법 부칙 제2조, 제3조") == [("갑법", False, 1000), ("갑법", False, 3000)]
+assert [r for *_x, r in kcase.extract_bare("갑법 제1조, 제2조")] == [False, True]
+assert _eb("[1] 형법 제314조 제1항 / [2] 형법 제31조 제1항, 제314조 제1항<br/>") == [("형법", False, 314000), ("형법", False, 31000), ("형법", False, 314000)]
+assert _eb("구 근로기준법(1997. 3. 13. 법률 제5305호로 폐지되기 전의 것) 제27조, 근로기준법 시행령 제5조의2") == [
+    ("근로기준법", True, 27000), ("근로기준법 시행령", False, 5002)]     # '구 …(…전의 것)' 은 옛 판, 괄호 속 '제5305호' 는 조가 아님
+assert _eb("민사소송법 제202조, 같은 법 시행규칙 제3조, 제4조") == [("민사소송법", False, 202000), ("민사소송법 시행규칙", False, 3000), ("민사소송법 시행규칙", False, 4000)]
+assert _eb("부동산등기법 제14조 제1항 제2호, 동법 제15조") == [("부동산등기법", False, 14000), ("부동산등기법", False, 15000)]
+_eq = lambda t: [(n, o, c) for n, o, c, _, _r in kcase.extract_quoted(t)]
+# 띄어 쓴 긴 법령명('… 관한 법률')과 쉼표 뒤 새 이름, 단기 날짜, '같은 법' 표시 (실데이터 표본 대조에서 찾음)
+assert _eb("민사집행법 제280조, 채무자 회생 및 파산에 관한 법률 제355조 제1항, 제359조") == [
+    ("민사집행법", False, 280000), ("채무자 회생 및 파산에 관한 법률", False, 355000), ("채무자 회생 및 파산에 관한 법률", False, 359000)]
+assert kcase.doc_date("42880617") == "19550617" and kcase.doc_date("20210301") == "20210301"
+assert [r for *_x, r in kcase.extract_quoted("「갑법」 제1조, 같은 법 제2조")] == [False, True]
+assert _eq("「갑법」 제48조제1항 및 「을법」 제3조, 같은 법 제53조, 이 법 제2조") == [("갑법", False, 48000), ("을법", False, 3000), ("을법", False, 53000)]
+assert _eq("구 「갑법」(2010. 12. 27. 법률 제10408호로 개정되기 전의 것) 제94조") == [("갑법", True, 94000)]
+assert kcase.name_key("초ㆍ중등교육법") == kcase.name_key("초·중등 교육법")   # 가운뎃점 글자와 공백 (#179)
+_X = {"prec": '<PrecService><판례정보일련번호>{id}</판례정보일련번호><사건번호>{no}</사건번호><선고일자>{d}</선고일자><참조조문>{c}</참조조문></PrecService>',
+      "expc": '<ExpcService><법령해석례일련번호>{id}</법령해석례일련번호><안건번호>{no}</안건번호><해석일자>{d}</해석일자><안건명>{c}</안건명></ExpcService>',
+      "decc": '<PrecService><행정심판례일련번호>{id}</행정심판례일련번호><사건번호>{no}</사건번호><의결일자>{d}</의결일자><재결요지>{c}</재결요지></PrecService>'}
+_cl = [dict(L("71", "대조시험법", [A(1000, "제1조"), dict(A(2000, "제2조 삭제"), deleted=True)]), effective="20200101"),
+       dict(L("70", "대한민국헌법", [A(1000, "제1조")]), effective="19880225"),
+       dict(L("72", "대조시험법 시행령", [A(1000, "제1조")]), effective="20200101")]
+with _tf3.TemporaryDirectory() as _td:
+    docs = [("prec", "1", "가1", "20210301", "대조시험법 제1조, 제2조, 제9조"),          # 살아 있음, 삭제, 없음(시행 뒤) → 신호 2
+            ("prec", "2", "가2", "20190301", "대조시험법 제9조"),                          # 현행 판보다 앞: 판 모름
+            ("prec", "3", "가3", "20210301", "구 대조시험법(2019. 1. 1. 법률 제1호로 개정되기 전의 것) 제9조"),  # 옛 판
+            ("expc", "4", "21-1", "20210301", "「대조시험법 시행령」 제1조 및 「없는법」 제3조"),   # 이음 1, 코퍼스 밖 1
+            ("decc", "5", "2021-1", "20210301", "「대조시험법」 제7조에 따른 처분, 같은 법 제8조"),  # 신호 1, '같은 법' 은 신호 없음
+            ("prec", "6", "가6", "20210301", "헌법 제1조")]                                    # 헌법 → 대한민국헌법
+    for k, i, no, d, c in docs:
+        os.makedirs(os.path.join(_td, k), exist_ok=True)
+        open(os.path.join(_td, k, f"{i}.xml"), "w", encoding="utf-8").write(_X[k].format(id=i, no=no, d=d, c=c))
+    _rows, _cf, _cst = kcase.case_check([os.path.join(_td, k) for k in ("prec", "expc", "decc")], _cl)
+assert sorted((f["source"], f["art"]) for f in _cf) == [("decc", 7000), ("prec", 2000), ("prec", 9000)], _cf
+assert all(f["grade"] == "M" and f["kind"] == "caseCiteMissing" for f in _cf)
+assert "삭제돼 있다" in next(f["msg"] for f in _cf if f["art"] == 2000) and "(시행 20200101)" in _cf[0]["msg"]
+assert _cst["prec"]["missing_version_unknown"] == 1 and _cst["prec"]["missing_old_version"] == 1 and _cst["prec"]["linked_live"] == 2
+assert _cst["decc"]["missing_via_same_law"] == 1
+assert _cst["expc"]["unlinked"] == 1 and _cst["expc"]["linked_live"] == 1
+assert {r["link"] for r in _rows} == {"live", "deleted", "absent", "unlinked"}
+print("ok18")  # ok11·12 는 #139, ok17 은 #193 브랜치
+
+# --- #188 단계 2: 조약 원문 대조 ---
+import ktrty
+_TX = ('<BothTrtyService><조약일련번호>{id}</조약일련번호><조약명_한글>{name}</조약명_한글><조약번호>{no}</조약번호>'
+       '<발효일자>20000101</발효일자><조약내용><조약내용><![CDATA[{body}]]></조약내용></조약내용></BothTrtyService>')
+with _tf3.TemporaryDirectory() as _td:
+    _bodies = {
+        # [본문] 안의 조. 줄 첫머리의 본문 속 인용('제2조 내지 …', '제3조의 규정은')은 머리가 아니고, 부속서의 제1조에서 자른다
+        "1": ("갑 협정", "1", "[공고문]\n공포한다 제9조\n[/공고문]\n[본문]\n제1조\n목적\n제2조(정의)\n정의\n제3조 체약당사자는 협력한다.\n"
+              "제2조 내지 제3조의 규정은 적용한다.\n제3조의 규정은 준용한다.\n제4조\n끝\n부속서\n제1조\n부속서 조\n[/본문]"),
+        # [본문] 표시 없음: 공고문·조약번호 덩어리를 뺀 전체
+        "2": ("을 협약", "2", "[조약번호]\n⊙조약 제2호 제7조\n[/조약번호]\n제1조\n가\n제2조\n나\n제3조\n다"),
+        # 조 구조가 없는 조약(본문이 첨부파일에만)
+        "3": ("병 약정", "3", "[공고문]\n공포한다.\n[/공고문]"),
+        # 같은 이름의 조약이 둘
+        "4": ("정 약정", "4", "제1조\n가\n제2조\n나\n제3조\n다"), "5": ("정 약정", "5", "제1조\n가\n제2조\n나\n제3조\n다"),
+    }
+    for i, (nm, no, body) in _bodies.items():
+        open(os.path.join(_td, f"{i}.xml"), "w", encoding="utf-8").write(_TX.format(id=i, name=nm, no=no, body=body))
+    _ts = ktrty.load_treaties([_td])
+_t1 = next(t for t in _ts if t["id"] == "1")
+assert sorted(_t1["arts"]) == [1000, 2000, 3000, 4000] and _t1["contiguous"] and _t1["n"] == 4, _t1
+assert "제2조 내지 제3조의 규정은" in _t1["arts"][3000]
+_t2 = next(t for t in _ts if t["id"] == "2")
+assert sorted(_t2["arts"]) == [1000, 2000, 3000] and _t2["contiguous"]
+assert not next(t for t in _ts if t["id"] == "3")["contiguous"]
+_R = lambda nm, art: {"dst": None, "dst_name": nm, "dst_art": art, "src": "81", "src_name": "조약시험법", "src_art": 5000, "quote": ""}
+_trows, _tfs, _tst = ktrty.treaty_check(_ts, [_R("갑협정", 2000), _R("갑 협정", 9000), _R("을협약", 3000), _R("병약정", 1000),
+                                            _R("정약정", 1000), _R("무협정", 1000), _R("갑법", 1000),
+                                            dict(_R("갑협정", 1000), dst="71")], [])
+assert [r["link"] for r in _trows] == ["live", "absent", "live", "unverifiable", "ambiguous", "unlinked"], _trows
+assert len(_tfs) == 1 and _tfs[0]["kind"] == "treatyCiteMissing" and _tfs[0]["grade"] == "M"
+assert "「갑 협정」 제9조가 조약 원문(조약 1) 본문에 없다 (본문의 조는 제1조~제4조)" in _tfs[0]["msg"], _tfs[0]["msg"]
+assert _tst["cites"] == 6       # 조약 꼴이 아닌 이름('갑법')과 이미 이어진 인용은 보지 않는다
+# 조약 조문의 '1.'·'가.'·'(1)' 은 항·호·목으로, '가.' 만 있는 조는 항 하나로 (#190)
+_al = ktrty.as_law({"id": "9", "name": "무 협약", "arts": {
+    1000: "(정의)\n이 협약의 목적상,\n가. \"갑\"이란 을을 말한다.\n나. \"병\"이란 정을 말한다.",
+    2000: "1. 체약국은 협력한다.\n2. 체약국은 다음을 한다.\n가. 통보\n나. 협의\n(1) 서면\n(2) 구두",
+    3000: "체약당사자는 서로 협력한다.\n3. 셋째"}})
+_a1, _a2, _a3 = _al["articles"]
+assert _a1["text"] == "" and _a1["paras"][0]["no"] == 1 and [i["no"] for i in _a1["paras"][0]["items"]] == ["가", "나"]
+assert [p["no"] for p in _a2["paras"]] == [1, 2] and [x["no"] for x in _a2["paras"][1]["items"][1]["subs"]] == ["1", "2"]
+assert _a3["paras"] == [] and "3. 셋째" in _a3["text"]        # 1 부터 차례가 아닌 번호로는 나누지 않는다
+_nrows, _nst = ktrty.treaty_norms([dict(_t1, arts={1000: "체약당사자는 서로 협력하여야 한다."}, contiguous=True)])
+assert _nst["treaties"] == 1 and _nst["units"] == 1 and _nst["parsed"] == 1 and _nrows[0]["mod"] == "OBL", (_nst, _nrows)
+print("ok19")

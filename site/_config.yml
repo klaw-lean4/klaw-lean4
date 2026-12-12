@@ -1,0 +1,47 @@
+# klaw-lean4 프로젝트 사이트 (#216). 빌드: .github/workflows/pages.yml
+# 숫자와 변경 기록은 손으로 적지 않는다. scripts/site_data.py 가 빌드 때 README·CHANGELOG·VERSION 에서
+# _data/generated/, _includes/generated/ 를 만든다(저장소에 커밋하지 않음).
+title: klaw-lean4
+tagline: 대한민국 법령 컴파일러 · Lean 4 형식 검증기
+description: >-
+  대한민국 법령 원문(law.go.kr XML)을 결정적 컴파일러로 읽어 Lean 4 정리로 옮기고,
+  인용 구조·규범 충돌·수치 모순·위임 범위를 Lean 커널로 검사합니다. 실행 중에는 LLM을 쓰지 않습니다.
+url: https://klaw-lean4.github.io
+baseurl: /klaw-lean4
+lang: ko_KR
+locale: ko_KR
+repository: klaw-lean4/klaw-lean4
+repo_url: https://github.com/klaw-lean4/klaw-lean4
+logo: /assets/img/logo.svg
+social:
+  name: klaw-lean4
+  links:
+    - https://github.com/klaw-lean4/klaw-lean4
+
+markdown: kramdown
+kramdown:
+  input: GFM
+  hard_wrap: false
+  syntax_highlighter_opts:
+    disable: true
+plugins:
+  - jekyll-seo-tag
+  - jekyll-sitemap
+
+nav:
+  - { title: 개요, url: / }
+  - { title: 작동 원리, url: /how-it-works/ }
+  - { title: 결과, url: /results/ }
+  - { title: 사례, url: /cases/ }
+  - { title: 릴리스, url: /releases/ }
+  - { title: 설치, url: /install/ }
+  - { title: English, url: /en/ }
+
+defaults:
+  - scope: { path: "" }
+    values: { layout: default, image: /assets/img/og.png }
+  - scope: { path: "en" }
+    values: { lang: en, locale: en_US }
+
+exclude:
+  - README.md
