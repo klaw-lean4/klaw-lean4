@@ -363,7 +363,30 @@ def status(q):
     for t in sorted(wait, key=lambda t: (starts.get(t["id"], 0), t["rank"])):
         eta = f" (약 {fmt_dur(starts[t['id']])} 뒤)" if starts.get(t["id"]) else ""
         print(f"  기다림 p{t['prio']}: {t['user']} {t['name']}{eta}")
+    known = {int(t["id"].rsplit(".", 1)[1]) for t in wait} | {int(r.get("pid", 0)) for r in run}
+    for pid, args in strays(q, known):
+        print(f"  줄에 없음: pid {pid} {args} (대기표도 실행 기록도 없음, #250)")
     return 0
+
+
+def strays(q, known):
+    """이 잠금의 파일(잠금, 대기표, 실행 파일)을 열고 있는 klaw-queue 프로세스 가운데 대기표도 실행 파일도 없는 것.
+    옛 셸 판은 잠금 파일을, 새 판은 (지워졌더라도) 자기 대기표를 열고 있다. 열린 파일은 같은 계정만 볼 수 있다."""
+    me = os.getpid()
+    for d in Path("/proc").iterdir():
+        if not d.name.isdigit() or int(d.name) in known or int(d.name) == me:
+            continue
+        try:
+            argv = (d / "cmdline").read_bytes().split(b"\0")
+            i = next((i for i, a in enumerate(argv[:3]) if a.endswith(b"klaw-queue")), None)
+            if i is None:
+                continue
+            if not any(os.readlink(f).startswith(q.lock) for f in (d / "fd").iterdir()):
+                continue
+        except OSError:
+            continue
+        name = next((argv[j + 1] for j in range(i + 1, len(argv) - 1) if argv[j] == b"--name"), argv[-2] if len(argv) > 1 else b"")
+        yield int(d.name), name.decode(errors="replace")[:80]
 
 
 # ---------- 기다림과 실행 ----------
@@ -379,6 +402,16 @@ def acquire(q, me, wait):
         ticket = write_locked(tpath, head, me)
     try:
         while True:
+            # 내 표가 사라졌거나 다른 파일로 바뀌었으면 같은 이름으로 다시 쓴다(#250). 없으면 남과 --status 에 보이지 않는다.
+            with q.mutex():
+                try:
+                    lost = os.stat(tpath).st_ino != os.fstat(ticket.fileno()).st_ino
+                except OSError:
+                    lost = True
+                if lost:
+                    ticket.close()
+                    ticket = write_locked(tpath, head, me)
+                    print("klaw-queue: 대기표가 사라져 다시 씀", file=sys.stderr, flush=True)
             paused = q.pause.exists()
             if not paused:
                 with q.mutex():

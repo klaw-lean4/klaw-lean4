@@ -67,5 +67,16 @@ flock "$T/lock" sh -c "$(job x 3)" & sleep 1
 "$Q" --mem 64M --name b -- sh -c "$(job b 2)" 2>/dev/null & sleep 4
 flock "$T/lock" sh -c "$(job y 0)"; wait
 [ "$(events)" = "sx ex sb eb sy ey " ] || bad "배타 잠금과 겹침: $(events)"
+# 대기표가 사라져도 기다리는 프로세스가 다시 쓴다, 표 없는 klaw-queue 프로세스는 --status 에 보인다 (#250)
+reset
+"$Q" --mem 600M --name a -- sh -c "$(job a 6)" 2>/dev/null & sleep 1
+"$Q" --mem 600M --name b -- sh -c "$(job b 0)" 2>/dev/null & sleep 1
+rm -f "$T"/lock.wait/*; sleep 4
+[ -n "$(ls "$T/lock.wait")" ] || bad "사라진 대기표를 다시 쓰지 않음"
+"$Q" --status | grep -q "기다림 p5: .* b" || bad "다시 쓴 표가 상태에 없음: $("$Q" --status)"
+bash -c 'exec 9<>"$1"; exec -a klaw-queue sleep 5' _ "$T/lock" & S=$!; sleep 0.5
+"$Q" --status | grep -q "줄에 없음: pid $S" || bad "표 없는 프로세스를 보여 주지 않음: $("$Q" --status)"
+kill $S 2>/dev/null; wait
+[ "$(events)" = "sa ea sb eb " ] || bad "다시 쓴 표의 일: $(events)"
 [ $fail -eq 0 ] && echo "klaw-queue 시험 ok"
 exit $fail
