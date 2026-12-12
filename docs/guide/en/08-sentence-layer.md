@@ -59,6 +59,17 @@ A sentence read this way records the rules it used in `norm`, and each rule reco
 
 `scripts/propose_norm_rules.py` collects candidates (`propose`) and filters them (`gate`). Candidates may come from an LLM, from word frequencies alone (`--no-llm`), or from a person. All pass the same gate, and the build reads only the accepted table.
 
+For spacing rules, code (`knorm.basis`) determines which article the rule follows and stores it in `basis`. A rule with no matching article, or one that contradicts an article, is rejected. The sources are the [Hangeul orthography](https://korean.go.kr/kornorms/regltn/regltnView.do?regltn_code=0001) (a Ministry of Culture notice, published by the National Institute of Korean Language) and the Ministry of Government Legislation's [drafting standard for statutes](https://opinion.lawmaking.go.kr/lmKnlg/abRprStd).
+
+| Basis | Corrected | Rejected |
+|---|---|---|
+| Orthography art. 41 (particles) | `사업자 는` → `사업자는` | |
+| Art. 42 (bound nouns) | `할수 있다` → `할 수 있다` | `검토한바`, `되는지`, `법률대로`: the same form may be an ending or a particle |
+| Art. 45 (connectives) | `법인또는` → `법인 또는` | `소유자등`: the attached '등' may belong to a defined abbreviation |
+| Art. 47 (auxiliary verbs) | `신고하여야한다` → `신고하여야 한다` | `해지하면` → `해지 하면`: this would change the predicate |
+| Drafting standard | `기간내에` → `기간 내에`, `아니된다` → `아니 된다` | `국내에`, `시행전후`, `개인전을` |
+| Art. 2 (words) | `발간요령` → `발간 요령`, `허가하 여` → `허가하여` | `경정청구하여야` → `경정 청구하여야` |
+
 ## 3. CFG, Earley, SPPF, and S-Attributed Evaluation
 
 - **`GRAMMAR`**: a context-free grammar checked on every `check.sh` run by `analysis.grammar_lint` (zero unproductive, unreachable, or undefined symbols).

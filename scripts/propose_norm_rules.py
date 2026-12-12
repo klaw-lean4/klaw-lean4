@@ -27,6 +27,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "ksem"))
 import knorm, ksem
 
+MIN_WORD = 50  # 띄거나 붙여서 생긴 말이 읽히는 문장에 이만큼은 나와야 한다
 JOSA = ("을", "를")  # 명사 뒤에만 붙는 조사. '의'·'에는' 은 부사와 조사 뒤에도 붙는다('각각의', '기관에서의')
 SCHEMA = {"type": "object", "required": ["rules", "nouns"], "properties": {"nouns": {"type": "array", "maxItems": 12, "items": {"type": "string"}}, "rules": {"type": "array", "maxItems": 12, "items": {
     "type": "object", "required": ["find", "to"], "properties": {"find": {"type": "string"}, "to": {"type": "string"}}}}}}
@@ -39,7 +40,14 @@ PROMPT = """다음은 대한민국 법령 문장 가운데 파서가 읽지 못�
 - find: 문장에 있는 그대로의 짧은 글(한 어절에서 세 어절, 한글 두 자 이상). to: 바로잡은 글.
 - 글자를 바꾸거나 더하거나 빼지 마세요. 띄어쓰기와 마침표·따옴표만 바꿀 수 있습니다.
 - 숫자, 괄호, 쉼표는 건드리지 마세요. 고칠 곳이 없으면 빈 목록을 주세요.
-예: "신고하여야한다" → "신고하여야 한다", "허가하 여" → "허가하여", "아니 하다" → "아니하다"
+- 근거는 「한글 맞춤법」과 법제처 「알기 쉬운 법령 정비기준」입니다.
+  1) 조사는 앞말에 붙인다(제41항): "사업자 는" → "사업자는"
+  2) 의존 명사는 띈다(제42항): "할수 있다" → "할 수 있다", "신청한자는" → "신청한 자는", "필요한때" → "필요한 때"
+  3) 및·또는·겸·내지는 띈다(제45항): "법인또는" → "법인 또는". '소유자등'의 '등'은 약칭일 수 있으니 고치지 마세요.
+  4) 보조 용언은 띈다(제47항): "신고하여야한다" → "신고하여야 한다", "하지아니한다" → "하지 아니한다"
+  5) 중·내·외·전·후·이상·이하·미만·이내는 띈다: "기간내에" → "기간 내에"
+  6) '아니 된다'는 띄고 '아니하다'는 붙인다. 한 낱말이 끊긴 것은 붙인다: "허가하 여" → "허가하여"
+  7) 명사끼리 이어진 전문용어(영업정지, 건축허가)는 붙여 써도 되니 고치지 마세요.
 찾은 것이 없으면 빈 목록을 주세요.
 
 문장:
@@ -154,6 +162,14 @@ def suspects(text, v, min_noun):
     for w in ws:
         if not knorm.why_not_noun(w) and all(t != "N" for t, _ in ksem._tags_cached(w)[0]) and noun_uses(v, w) >= min_noun:
             out.append({"noun": w})
+    for w in ws:  # 어문 규범의 조항이 정한 자리(의존 명사, 등·및, 보조 용언, 중·내·전·후). 붙은 표기가 흔해도 찾는다
+        if len(w) >= 3 and re.fullmatch(r"[가-힣]+", w):
+            for i in range(1, len(w)):
+                x = {"find": w, "to": w[:i] + " " + w[i:]}
+                b = knorm.basis(x["find"], x["to"])
+                if b and b != ["맞춤법 제2항"] and not bad_form(x) and all(v[y] >= MIN_WORD for y in knorm.need_words(x["find"], x["to"])):
+                    out.append(x)
+                    break
     for w in ws:  # 붙은 어절: 말뭉치에 거의 없고, 나누면 둘 다 흔하다
         if len(w) >= 4 and v[w] < 3 and re.fullmatch(r"[가-힣]+", w):
             cut = max(range(2, len(w) - 1), key=lambda i: min(v[w[:i]], v[w[i:]]))
@@ -163,7 +179,8 @@ def suspects(text, v, min_noun):
                     out.append(x)
     for x, y in zip(ws, ws[1:]):  # 끊긴 어절: 붙이면 흔하고, 한쪽은 홀로 거의 쓰이지 않는다
         if re.fullmatch(r"[가-힣]+", x + y) and v[x + y] >= 100 and min(v[x], v[y]) < 5 and x + " " + y in text:
-            out.append({"find": x + " " + y, "to": x + y})
+            if not bad_form({"find": x + " " + y, "to": x + y}):
+                out.append({"find": x + " " + y, "to": x + y})
     for ch in sorted(set(re.findall(r"(?<=[가-힣])[\uff01-\uff5e]", text))):
         out.append({"find": ch, "to": ". " if ch == "．" else unicodedata.normalize("NFKC", ch)})
     return out
@@ -230,7 +247,7 @@ def _try(task):
     return name(rule), out
 
 
-def judge(props, fails, seen_ok, min_gain, min_noun, jobs):
+def judge(props, fails, seen_ok, vocab_, min_gain, min_noun, jobs):
     """안마다 (받음?, 까닭, 새로 읽힌 문장). 순서가 정해져 있어 같은 입력이면 같은 결과."""
     verdict, todo, seen = [], [], {}
     for p in props:
@@ -239,6 +256,10 @@ def judge(props, fails, seen_ok, min_gain, min_noun, jobs):
             why = "같은 규칙이 이미 있음"
         if not why and "noun" in p and seen_ok[name(p)] < min_noun:
             why = "읽히는 문장에서 명사로 쓰인 증거가 모자람"
+        if not why and "find" in p:
+            rare = [w for w in knorm.need_words(p["find"], p["to"]) if vocab_[w] < MIN_WORD]
+            if rare:
+                why = "읽히는 문장에서 낱말로 흔히 쓰이지 않는 말이 생김"
         if why:
             verdict.append((p, why, []))
             continue
@@ -255,7 +276,7 @@ def judge(props, fails, seen_ok, min_gain, min_noun, jobs):
             why = f"새로 읽히는 문장이 {gain}개"
         elif bad:
             why = "부정이 있는 문장이 허용으로 읽힘"
-        elif "find" in p and len(p["find"]) > 1 and seen_ok[name(p)] > gain:
+        elif "find" in p and len(p["find"]) > 1 and {"맞춤법 제2항", "맞춤법 제2항 한 낱말"} & set(knorm.basis(p["find"], p["to"])) and seen_ok[name(p)] > gain:
             why = f"이미 읽히는 문장에 더 흔한 표기({seen_ok[name(p)]}회)"
         verdict.append((p, why, new))
     return verdict
@@ -295,7 +316,8 @@ def gate(a):
     fails = [f for f in fails if any(holds(p, f["text"]) for p in props if not bad_form(p))]
     with Pool(a.jobs) as pool:
         fails = [f for f, bad in zip(fails, pool.map(still_failing, fails, chunksize=200)) if bad]
-    verdict = judge(props, fails, evidence(a.build, [p for p in props if not bad_form(p)], vocab(a.build, a.work, a.jobs)), a.min_gain, a.min_noun, a.jobs)
+    v = vocab(a.build, a.work, a.jobs)
+    verdict = judge(props, fails, evidence(a.build, [p for p in props if not bad_form(p)], v), v, a.min_gain, a.min_noun, a.jobs)
     good = [p for p, why, _ in verdict if not why]
     with open(os.path.join(a.work, "verdict.jsonl"), "w", encoding="utf-8") as f:
         for p, why, new in verdict:
@@ -305,7 +327,10 @@ def gate(a):
     print(f"[gate] 안 {len(props)}개, 받음 {len(good)}개, 새로 읽히는 문장 {sum(texts.values())}건(서로 다른 글 {len(texts)}). 떨어진 까닭:",
           dict(Counter(re.sub(r"[\d]+", "N", w) for _, w, _ in verdict if w)))
     if a.accept and good:
-        row = lambda p: {k: p[k] for k in ("find", "to", "noun", "by", "src") if k in p}
+        for p in good:
+            if len(p.get("find", "")) > 1:
+                p["basis"] = knorm.basis(p["find"], p["to"])
+        row = lambda p: {k: p[k] for k in ("find", "to", "basis", "noun", "by", "src") if k in p}
         rules = sorted(have + [row(p) for p in good if "find" in p], key=lambda r: r["find"])
         nouns = sorted(have_n + [row(p) for p in good if "noun" in p], key=lambda r: r["noun"])
         dump = lambda xs: "".join("\n" + json.dumps(x, ensure_ascii=False) + ("," if i + 1 < len(xs) else "") for i, x in enumerate(xs))
