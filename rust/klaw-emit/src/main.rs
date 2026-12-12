@@ -6,6 +6,9 @@
 //! klaw-emit checks --in DIR --out OUT [--mutations FILE] [--jobs N]
 //!   파이썬 `ksemcheck.emit_checks` 와 같은 Checks/*.lean, check_symbols.json 을 쓴다.
 //!   stdout: {"mods": [...], "certs_ok": N, "certs_skipped": M}
+//! klaw-emit penalty --rows P.jsonl --out OUT
+//!   파이썬 `klawc.emit_penalty_targets(rows, out, write_if_changed)` 와 같은 KLawC/PenaltyTargets.lean 을 쓴다
+//!   (행이 없으면 지운다). stdout: 반환값(mods) JSON 배열.
 //! klaw-emit shards --mods FILE --out OUT
 //!   파이썬 `klawc.stage_shards` 와 같은 Shards/*.lean, KLawC.lean 을 쓴다. stdout: 샤드 모듈 이름 JSON 배열.
 
@@ -14,6 +17,7 @@ use std::path::PathBuf;
 fn usage() -> ! {
     eprintln!("usage: klaw-emit checks --in DIR --out OUT [--mutations FILE] [--jobs N]");
     eprintln!("       klaw-emit shards --mods FILE --out OUT");
+    eprintln!("       klaw-emit penalty --rows FILE --out OUT");
     eprintln!("       klaw-emit --laws FILE --refs FILE --faults FILE --out DIR [--kernel DIR] [--jobs N] [--mods FILE]");
     std::process::exit(2);
 }
@@ -87,12 +91,36 @@ fn main_shards(mut args: impl Iterator<Item = String>) {
     }
 }
 
+fn main_penalty(mut args: impl Iterator<Item = String>) {
+    let (mut rows, mut out) = (None, None);
+    while let Some(a) = args.next() {
+        let mut v = || PathBuf::from(args.next().unwrap_or_else(|| usage()));
+        match a.as_str() {
+            "--rows" => rows = Some(v()),
+            "--out" => out = Some(v()),
+            _ => usage(),
+        }
+    }
+    let (Some(rows), Some(out)) = (rows, out) else { usage() };
+    match klaw_emit::emit_penalty_targets(&rows, &out) {
+        Ok(st) => {
+            println!("{}", klaw_emit::mods_json(&st.mods));
+            eprintln!("[7 penalty] 벌칙 대상 Lean 정리 {}개 (파일 {})", st.rows, if st.written { "씀" } else { "그대로" });
+        }
+        Err(e) => die(e),
+    }
+}
+
 fn main() {
     let mut args = std::env::args().skip(1).peekable();
     match args.peek().map(|s| s.as_str()) {
         Some("checks") => {
             args.next();
             return main_checks(args);
+        }
+        Some("penalty") => {
+            args.next();
+            return main_penalty(args);
         }
         Some("shards") => {
             args.next();
