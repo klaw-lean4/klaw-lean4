@@ -380,7 +380,9 @@
    },
    "sources": [
     "compiler/resolve.py",
+    "ksem/kcase.py",
     "ksem/klawc.py",
+    "ksem/ktrty.py",
     "ksem/merge_report.py",
     "lean/KLawC/Core/Refs.lean"
    ],
@@ -421,12 +423,12 @@
     "en": "docs/guide/en/08-sentence-layer.md"
    },
    "updated": {
-    "ko": "2026-12-10",
-    "en": "2026-12-10"
+    "ko": "2026-12-12",
+    "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "2d5c41d4b3e9",
-    "en": "2d5c41d4b3e9"
+    "ko": "127fc289ec1b",
+    "en": "127fc289ec1b"
    },
    "sources": [
     "ksem/_ksem_fast.c",
@@ -1173,6 +1175,9 @@
    "generated-lean",
    "numeric-checks"
   ],
+  "ksem/kcase.py": [
+   "structure-checks"
+  ],
   "ksem/kdeleg.py": [
    "grades-and-outputs",
    "pipeline"
@@ -1212,6 +1217,9 @@
   "ksem/ktax.py": [
    "generated-lean",
    "numeric-checks"
+  ],
+  "ksem/ktrty.py": [
+   "structure-checks"
   ],
   "ksem/merge_report.py": [
    "grades-and-outputs",
