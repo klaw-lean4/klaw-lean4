@@ -1012,8 +1012,8 @@ assert _nst["treaties"] == 1 and _nst["units"] == 1 and _nst["parsed"] == 1 and 
 print("ok19")
 # --- #212: 자치법규 법률유보 (지방자치법 제28조제1항 단서, 제29조). 받는 쪽 어휘 표와 위임 근거, Lean KLawC.LocalReserve ---
 assert [ksemcheck.local_addr(x) for x in ("누구든지", "흡연자", "구민", "당직근무자", "위원및사무보조자", "수탁자", "지원받고자하는부모또는보호자",
-                                          "기본계획", "관리자", "건축물관리자", "전결권자")] == \
-    ["resident", "resident", "resident", "official", "official", "benef", "benef", "other", "other", "resident", "official"]
+                                          "기본계획", "관리자", "건축물관리자", "전결권자", "민원인", "방문객")] == \
+    ["resident", "resident", "resident", "official", "official", "benef", "benef", "thing", "other", "resident", "official", "other", "other"]
 # 조례(5)의 근거는 법령만: 다른 조례 인용은 근거가 아니다. 규칙(6)은 조례 인용도 근거다.
 assert ksemcheck.local_basis(["「주차장법」 제12조"], 5) and ksemcheck.local_basis(["법 제12조"], 5)
 assert not ksemcheck.local_basis(["「갑시 주차장 조례」 제5조"], 5) and not ksemcheck.local_basis(["제3조"], 5)
@@ -1028,12 +1028,15 @@ _ord_res = [_lr(1000, "DECL", "이 조례", "이 조례는 갑시의 질서에 �
             _lr(5000, "OBL", "당직근무자", "당직근무자는 근무일지를 써야 한다"),                                      # 행정 내부
             _lr(6000, "OBL", "수탁자", "수탁자는 시설을 관리하여야 한다"),                                         # 수익 상대방: 어떤 읽기
             _lr(7000, "OBL", "시민", "시민은 질서 유지에 적극 협조하여야 한다"),                                     # 훈시: 어떤 읽기
-            _lr(8000, "PROH", "누구든지", "누구든지 「갑시 공원 조례」 제2조의 시설을 훼손하여서는 아니 된다", ["「갑시 공원 조례」 제2조"])]  # 조례 인용은 근거 아님
+            _lr(8000, "PROH", "누구든지", "누구든지 「갑시 공원 조례」 제2조의 시설을 훼손하여서는 아니 된다", ["「갑시 공원 조례」 제2조"]),  # 조례 인용은 근거 아님
+            _lr(9000, "PROH", "민원인", "민원인은 청사에서 소란을 피워서는 아니 된다"),                              # 모르는 사람 주어: 어떤 읽기 (PR #248 리뷰)
+            _lr(10000, "OBL", "기본계획", "기본계획은 5년마다 세워야 한다")]                                        # 사물 주어: 후보 아님
 _cnt = __import__("collections").Counter()
 _ty = ksemcheck.law_records(_ord, _ord_res, {"fam": "갑시질서조례@갑시", "level": 5}, _cnt)[3]
 _got = [(t["art"], t["local"]["addr"], t["local"]["all_readings"], t["local"]["hortatory"]) for t in _ty]
-assert _got == [(3000, "resident", True, False), (6000, "benef", False, False), (7000, "resident", False, True), (8000, "resident", True, False)], _got
-assert _cnt == {"resident|none": 3, "resident|basis": 1, "official|none": 1, "benef|none": 1}, _cnt
+assert _got == [(3000, "resident", True, False), (6000, "benef", False, False), (7000, "resident", False, True), (8000, "resident", True, False),
+                (9000, "other", False, False)], _got
+assert _cnt == {"resident|none": 3, "resident|basis": 1, "official|none": 1, "benef|none": 1, "other|none": 1, "thing|none": 1}, _cnt
 # 제1조가 「법」의 위임을 말하면 제3조도 '어떤 읽기'로 내려간다 (제1조 선언을 근거로 보는 읽기)
 _ord_res2 = [_lr(1000, "DECL", "이 조례", "이 조례는 「갑법」에서 위임된 사항을 정함을 목적으로 한다", ["「갑법」"])] + _ord_res[1:2]
 _ty2 = ksemcheck.law_records(_ord, _ord_res2, {"fam": "갑시질서조례@갑시", "level": 5})[3]
@@ -1046,6 +1049,7 @@ with _tf.TemporaryDirectory() as _td:
     _w = {}
     ksemcheck.emit_checks([], [], [], _ty, _td, lambda p_, t_: _w.__setitem__(os.path.basename(p_), t_))
     _tl = "".join(t_ for n_, t_ in _w.items() if n_.startswith("T"))
-assert _tl.count("LocalReserve.all_unreserved") == 2 and _tl.count("reserved KLawC.LocalReserve.strict") == 2, _tl
+assert _tl.count("LocalReserve.all_unreserved") == 2 and _tl.count("reserved KLawC.LocalReserve.strict") == 3, _tl
+assert "⟨.proh, .other, false, false, false⟩" in _tl
 assert "⟨.proh, .resident, false, false, false⟩" in _tl and "⟨.obl, .benef, false, false, false⟩" in _tl
 print("ok21")

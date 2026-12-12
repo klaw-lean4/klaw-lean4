@@ -292,7 +292,7 @@ PUBLIC_SUBJ = re.compile(r"(?:장관|청장|처장|국장|과장|실장|기관�
                          r"정부|국가|지방자치단체|시ㆍ도지사|시·도지사|시장|군수|구청장|도지사|교육감|감사원|법원|사무처|사무국|본부|센터|공단|공사)$")
 
 # 자치법규의 법률유보 (지방자치법 제28조제1항 단서, 제29조; #212). 받는 쪽 어휘 표: 행정 내부 → 수익·계약 상대방 → 주민·사인 차례로 본다.
-# 어느 표에도 없는 주어(계획·장부·기금 같은 사물, 모르는 말)는 other: 단서 후보로 세지 않고 수만 센다.
+# 사물 주어(계획·장부·기금)는 thing 으로 빼고, 어느 표에도 없는 주어는 other: 주민으로 볼지는 읽기(otherIsResident)로 남긴다.
 # 표는 데이터다. 판정(읽기마다 단서를 지키는가)은 Lean KLawC.LocalReserve 가 한다.
 LOCAL_ADDR_OFFICIAL = re.compile(
     r"(?:장관|청장|처장|국장|과장|실장|기관의?장|기관|위원회|위원장|위원|의장|공무원|법관|판사|검사|장|대통령|국무총리|정부|국가|"
@@ -308,7 +308,9 @@ LOCAL_ADDR_RESIDENT = re.compile(
     r"(?:주민|시민|도민|군민|구민|누구든지|누구|국민|사람|소유자|점유자|사업자|사업주|영업자|이용자|사용자|운전자|관람자|방청인|보호자|"
     r"입장자|방문자|거주자|세대주|납세자|납세의무자|건축주|관리주체|배출자|흡연자|보행자|자)(?:등)?$")
 # 공무원도 사인도 될 수 있는 말: 어느 쪽으로도 세지 않는다 (지방공기업 '관리자', 시설 '책임자', 단체 '대표자')
-LOCAL_ADDR_AMBIG = re.compile(r"(?<!건축물)(?:관리자|책임자|대표자)(?:등)?$|잔액|이자$|기금|계획|장부")
+LOCAL_ADDR_AMBIG = re.compile(r"(?<!건축물)(?:관리자|책임자|대표자)(?:등)?$")
+# 사람이 아닌 주어: 단서의 대상이 아님을 확실히 아는 경우만 (thing). 모르는 주어는 other 로 두고 읽기로 남긴다 (PR #248 리뷰)
+LOCAL_ADDR_THING = re.compile(r"잔액|이자$|기금|계획|장부|대책|회의록|사용료|수수료|의안|예산|재산$|물품$")
 # 주어 안 어디에 있든 쪽을 정하는 말 (꼬리만 보면 '위원 및 사무보조자'가 '…자'로, '지원받고자 하는 보호자'가 '보호자'로 간다)
 LOCAL_ADDR_OFFICIAL_IN = re.compile(r"위원|공무원|공무직|직원|위촉된|사무보조|인계|대리하는자|대리자|담당자|결재자|감사반|공용차량|소속")
 LOCAL_ADDR_BENEF_IN = re.compile(r"받고자|받으려|받은|받는|신청|응시|위탁|수탁|하고자하는|하려는")
@@ -319,8 +321,10 @@ _LOCAL_REF_LAW = re.compile(r"^\s*(?:「(?P<n>[^」]+)」|(?:법|영|같은\s?�
 _LOCAL_REF_ORD = re.compile(r"^\s*(?:조례|이\s?조례|같은\s?조례)\s*제")
 
 def local_addr(subj):
-    """자치법규 의무·금지 문장의 받는 쪽: resident · benef · official · other."""
+    """자치법규 의무·금지 문장의 받는 쪽: resident · benef · official · thing · other(모름)."""
     s = re.sub(r"[\s⟨⟩]", "", subj or "")
+    if LOCAL_ADDR_THING.search(s):
+        return "thing"
     if LOCAL_ADDR_AMBIG.search(s):
         return "other"
     if LOCAL_ADDR_OFFICIAL.search(s) or LOCAL_ADDR_OFFICIAL_IN.search(s):
@@ -614,7 +618,7 @@ def law_records(law, res, ctx, counts=None):
                 hort = bool(LOCAL_HORTATORY.search(r["text"]))
                 if counts is not None:
                     counts[f"{addr}|{'basis' if abasis else 'purpose' if purpose else 'none'}"] += 1
-                if addr in ("resident", "benef") and not abasis:
+                if addr in ("resident", "benef", "other") and not abasis:
                     typing.append({**base, "mod": mod, "rooted": bool(ctx.get("chain")), "chain": ctx.get("chain") or [],
                                    "local": {"addr": addr, "art_basis": False, "purpose_basis": purpose, "hortatory": hort,
                                              "all_readings": addr == "resident" and not purpose and not hort}})

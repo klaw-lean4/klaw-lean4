@@ -12,10 +12,11 @@ import KLawC.Core.Readings
 증명하지 않는다. 이 파일이 증명하는 것은, 분류가 주어졌을 때 단서를 지키는지의 판정이 읽기마다 어떻게
 갈리는지다.
 
-해석이 갈리는 세 곳은 고르지 않고 매개변수(`Reading`)로 남긴다(AGENTS.md 규칙 3).
+해석이 갈리는 네 곳은 고르지 않고 매개변수(`Reading`)로 남긴다(AGENTS.md 규칙 3).
 - 수익·계약 관계의 상대방(지원을 받는 사람, 수탁자, 사용 허가를 받은 사람)에게 지우는 의무도 "주민의 의무 부과"인가.
 - 제1조(목적)가 든 상위 법령("「갑법」에서 위임된 사항", "「갑법」에 따라")을 조마다의 위임 근거로 볼 것인가.
 - "노력하여야 한다", "협조하여야 한다" 같은 훈시 문장도 의무 부과인가.
+- 어휘 표가 모르는 사람 주어("민원인", "방문객")를 주민으로 볼 것인가. 모르는 것을 "주민 아님"으로 고르지 않는다(PR #248 리뷰).
 
 (벌칙은 과태료 상한 검사(`Core/Fine.lean`)와 벌칙 위임 검사가 맡는다. 여기서는 의무·금지만 본다.)
 -/
@@ -30,8 +31,10 @@ inductive Addr
   | benef
   /-- 행정 내부 (공무원, 출납원, 위원회, 의원, 기관 …): 단서의 대상이 아니다 -/
   | official
-  /-- 사람이 아닌 주어(계획·장부·기금 …)나 어휘 표가 모르는 주어 -/
+  /-- 어휘 표가 모르는 주어 ("민원인", "방문객", "관리자" …): 주민일 수도 아닐 수도 있다 -/
   | other
+  /-- 사람이 아닌 주어 (계획·장부·기금 …): 단서의 대상이 아니다 -/
+  | thing
   deriving DecidableEq, Repr
 
 structure Clause where
@@ -49,19 +52,20 @@ structure Reading where
   benefIsResident : Bool
   purposeDelegates : Bool
   hortatoryBinds : Bool
+  otherIsResident : Bool
   deriving DecidableEq, Repr
 
 def readings : List Reading :=
-  [⟨false, false, false⟩, ⟨false, false, true⟩, ⟨false, true, false⟩, ⟨false, true, true⟩,
-   ⟨true, false, false⟩, ⟨true, false, true⟩, ⟨true, true, false⟩, ⟨true, true, true⟩]
+  [false, true].flatMap fun b => [false, true].flatMap fun p => [false, true].flatMap fun o =>
+    [false, true].map fun u => ⟨b, p, o, u⟩
 
-/-- 가장 엄한 읽기: 수익 상대방도 주민, 제1조 선언은 근거가 아님, 훈시도 의무. -/
-def strict : Reading := ⟨true, false, true⟩
+/-- 가장 엄한 읽기: 수익 상대방도 주민, 제1조 선언은 근거가 아님, 훈시도 의무, 모르는 주어도 주민. -/
+def strict : Reading := ⟨true, false, true, true⟩
 
 def burdens (c : Clause) : Bool := c.mod == .obl || c.mod == .proh || c.mod == .nopower
 
 def onResident (r : Reading) (c : Clause) : Bool :=
-  c.addr == .resident || (r.benefIsResident && c.addr == .benef)
+  c.addr == .resident || (r.benefIsResident && c.addr == .benef) || (r.otherIsResident && c.addr == .other)
 
 def binds (r : Reading) (c : Clause) : Bool := !c.hortatory || r.hortatoryBinds
 
@@ -81,17 +85,22 @@ theorem official_reserved (c : Clause) (h : c.addr = .official) (r : Reading) : 
 theorem basis_reserved (c : Clause) (h : c.artBasis = true) (r : Reading) : reserved r c = true := by
   simp [reserved, delegated, h]
 
+/-- 사람이 아닌 주어는 어떤 읽기에서도 단서에 걸리지 않는다. -/
+theorem thing_reserved (c : Clause) (h : c.addr = .thing) (r : Reading) : reserved r c = true := by
+  simp [reserved, onResident, h]
+
 /-- 허용은 의무 부과가 아니다. -/
 theorem perm_reserved (c : Clause) (h : c.mod = .perm) (r : Reading) : reserved r c = true := by
   simp [reserved, burdens, h]
 
 /-- 가장 엄한 읽기에서 지키면 모든 읽기에서 지킨다. 그래서 "어떤 읽기에서 어긋남"은 엄한 읽기 하나로 판정된다. -/
 theorem strict_least (c : Clause) (h : reserved strict c = true) (r : Reading) : reserved r c = true := by
-  rcases r with ⟨b, p, o⟩
-  cases b <;> cases p <;> cases o <;>
-    cases hm : c.mod <;> cases ha : c.addr <;> cases hb : c.artBasis <;> cases hp : c.purposeBasis <;>
-    cases hh : c.hortatory <;>
-    simp_all [reserved, strict, burdens, onResident, binds, delegated]
+  rcases c with ⟨m, a, ab, pb, ho⟩
+  rcases r with ⟨b, p, o, u⟩
+  cases ab
+  · cases a <;> cases m <;> cases ho <;>
+      simp_all [reserved, strict, burdens, onResident, binds, delegated]
+  · simp [reserved, delegated]
 
 /-- 주민에게 지우는 구속력 있는 의무·금지에 근거 인용도 제1조 선언도 없으면, 모든 읽기에서 어긋난다. -/
 theorem resident_unbased (c : Clause) (hb : burdens c = true) (ha : c.addr = .resident)
@@ -99,10 +108,10 @@ theorem resident_unbased (c : Clause) (hb : burdens c = true) (ha : c.addr = .re
     reserved r c = false := by
   simp [reserved, onResident, binds, delegated, ha, h0, h1, h2, hb]
 
-/-- 읽기 목록이 세 매개변수의 모든 조합이다 (목록에 대한 판정이 곧 모든 읽기에 대한 판정). -/
+/-- 읽기 목록이 네 매개변수의 모든 조합이다 (목록에 대한 판정이 곧 모든 읽기에 대한 판정). -/
 theorem readings_complete (r : Reading) : r ∈ readings := by
-  rcases r with ⟨b, p, o⟩
-  cases b <;> cases p <;> cases o <;> decide
+  rcases r with ⟨b, p, o, u⟩
+  cases b <;> cases p <;> cases o <;> cases u <;> decide
 
 /-- 생성 코드용: 목록 위의 Bool 판정에서 모든 읽기에 대한 명제로. -/
 theorem all_unreserved (c : Clause) (h : readings.all (fun r => !reserved r c) = true) (r : Reading) :
