@@ -193,6 +193,7 @@ pub struct Law {
     pub structure: &'static str,
     pub addendum: String,
     pub addendum_date: String,
+    pub amendment: String,
     pub add_signals: Option<Vec<signals::AddSignal>>,
     pub annex_known: bool,
     pub annexes: Vec<Annex>,
@@ -541,6 +542,12 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
     if id.is_empty() {
         id = splitext_stem(basename(path)).to_string();
     }
+    let amendment = iter_tag(root, "개정문내용")
+        .filter_map(|x| text(x).map(strip))
+        .filter(|t| !t.is_empty())
+        .last()
+        .unwrap_or("")
+        .to_string();
     let mut law = Law {
         file: basename(path).to_string(),
         sha256: hex(&Sha256::digest(raw)),
@@ -555,6 +562,7 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
         structure: "",
         addendum: String::new(),
         addendum_date: String::new(),
+        amendment,
         add_signals: None,
         annex_known: false,
         annexes: vec![],
@@ -878,6 +886,7 @@ pub fn write_law(out: &mut String, l: &Law) {
     o.s("structure", l.structure);
     o.s("addendum", &l.addendum);
     o.s("addendum_date", &l.addendum_date);
+    o.s("amendment", &l.amendment);
     if let Some(sigs) = &l.add_signals {
         list(o.key("add_signals"), sigs, |out, a| {
             signals::write_add_signal_json(out, a);

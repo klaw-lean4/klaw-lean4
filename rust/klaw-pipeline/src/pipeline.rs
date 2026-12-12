@@ -266,11 +266,56 @@ pub fn find_kernel_dir() -> Result<PathBuf, String> {
     Err("Lean 커널 디렉터리(lean/KLawC)를 찾지 못했습니다 (KLAW_KERNEL_DIR 또는 저장소 루트 확인)".into())
 }
 
+pub fn find_repo_root() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors() {
+            if anc.join("ksem").join("klawc.py").is_file() {
+                return Some(anc.to_path_buf());
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for anc in cwd.ancestors() {
+            if anc.join("ksem").join("klawc.py").is_file() {
+                return Some(anc.to_path_buf());
+            }
+        }
+    }
+    let cand = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    if cand.join("ksem").join("klawc.py").is_file() {
+        return Some(cand);
+    }
+    None
+}
+
+pub fn find_python() -> String {
+    if let Ok(v) = std::env::var("KLAW_KIWI_PY") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() && !matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "off" | "none" | "false") {
+            return trimmed.to_string();
+        }
+    }
+    for cand in ["python3", "python", "py"] {
+        if std::process::Command::new(cand).arg("--version").output().is_ok() {
+            return cand.to_string();
+        }
+    }
+    "python".to_string()
+}
+
 fn outputs_ready(out_dir: &Path, no_sem: bool, no_lean: bool) -> bool {
     if !(out_dir.join("summary.json").is_file() && out_dir.join("faults.jsonl").is_file()) {
         return false;
     }
-    for fnm in ["brackets.jsonl", "equiv.jsonl", "caps.jsonl"] {
+    for fnm in [
+        "brackets.jsonl",
+        "equiv.jsonl",
+        "caps.jsonl",
+        "mirrors.jsonl",
+        "deleg.jsonl",
+        "amend_impact.jsonl",
+        "quorum.jsonl",
+    ] {
         if !out_dir.join(fnm).is_file() {
             return false;
         }
@@ -691,6 +736,7 @@ struct SemTotal {
     unused_defs: i64,
     use_before_def: i64,
     qty_drop: i64,
+    local_reserve: std::collections::BTreeMap<String, i64>,
     examples: IndexMap<String, Vec<Value>>,
 }
 
@@ -752,6 +798,13 @@ impl SemTotal {
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
         self.qty_drop += st.get("qty_drop").and_then(|v| v.as_i64()).unwrap_or(0);
+        if let Some(Value::Object(lr)) = st.get("local_reserve") {
+            for (k, v) in lr {
+                if let Some(n) = v.as_i64() {
+                    *self.local_reserve.entry(k.clone()).or_default() += n;
+                }
+            }
+        }
         if let Some(Value::Object(ex)) = st.get("examples") {
             for (k, v) in ex {
                 if let Value::Array(arr) = v {
@@ -810,6 +863,11 @@ impl SemTotal {
         rep.insert("unused_definitions".into(), json!(self.unused_defs));
         rep.insert("use_before_definition".into(), json!(self.use_before_def));
         rep.insert("qty_intervals_dropped".into(), json!(self.qty_drop));
+        let mut lr_map = Map::new();
+        for (k, v) in &self.local_reserve {
+            lr_map.insert(k.clone(), json!(v));
+        }
+        rep.insert("local_reserve".into(), Value::Object(lr_map));
         rep.insert("np_layer".into(), Value::Bool(np_avail));
         rep.insert("fail_reason".into(), Value::Object(self.fail.most_common_map()));
         let mut next_gw = Map::new();
@@ -1524,6 +1582,42 @@ pub fn run_pipeline(opts: AllOpts) -> Result<(), String> {
         })?;
         tsum.print_stage_logs();
         mods.extend(tsum.all_mods());
+
+        // extra tables: kdeleg, kamend_impact, kquorum
+        if let Some(root) = find_repo_root() {
+            let script = root.join("ksem").join("ktables_extra.py");
+            if script.is_file() {
+                let py = find_python();
+                let mut cmd = std::process::Command::new(&py);
+                cmd.arg(&script)
+                    .arg("--laws")
+                    .arg(&laws_jsonl)
+                    .arg("--out")
+                    .arg(&opts.out);
+                if opts.no_lean {
+                    cmd.arg("--no-lean");
+                }
+                if !opts.date.is_empty() {
+                    cmd.arg("--date").arg(&opts.date);
+                }
+                let output = cmd.output().map_err(|e| format!("ktables_extra spawn failed: {e}"))?;
+                if !output.status.success() {
+                    let err = String::from_utf8_lossy(&output.stderr);
+                    return Err(format!("ktables_extra failed: {err}"));
+                }
+                let out_str = String::from_utf8_lossy(&output.stdout);
+                for line in out_str.lines() {
+                    if let Some(rest) = line.strip_prefix("__MODS__:") {
+                        if let Ok(ms) = serde_json::from_str::<Vec<String>>(rest) {
+                            mods.extend(ms);
+                        }
+                    } else {
+                        println!("{line}");
+                    }
+                }
+            }
+        }
+
         timings.push(("tables", (t0.elapsed().as_secs_f64() * 1000.0).round() / 1000.0));
 
         // 9. sem

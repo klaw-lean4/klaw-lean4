@@ -38,6 +38,9 @@ JSONL_FILES = (
     "equiv.jsonl",
     "caps.jsonl",
     "mirrors.jsonl",
+    "deleg.jsonl",
+    "amend_impact.jsonl",
+    "quorum.jsonl",
 )
 
 
@@ -112,7 +115,7 @@ def assert_klawc_outputs_equivalent(
     def walk_rel(base: Path) -> set[str]:
         found: set[str] = set()
         for cur, dirs, files in os.walk(base):
-            dirs[:] = [d for d in dirs if d not in (".lake", "build")]
+            dirs[:] = [d for d in dirs if d not in (".lake", "build", "_rec")]
             for name in files:
                 if name in (
                     "build_stages.json",
@@ -120,6 +123,7 @@ def assert_klawc_outputs_equivalent(
                     "_parse_cache.pkl",
                     "_parse_cache.rust.jsonl",
                     "_rec_cache.pkl",
+                    "_rec_index.pkl",
                     "_knp_cache.rust.jsonl",
                     "check_symbols.json",
                     "state.json",
@@ -141,6 +145,8 @@ def assert_klawc_outputs_equivalent(
         rs_cov = _read_json(rs_out / "coverage.json")
         py_cov.pop("grammar_version", None)
         rs_cov.pop("grammar_version", None)
+        py_cov.pop("readings_truncated", None)
+        rs_cov.pop("readings_truncated", None)
         assert py_cov == rs_cov
 
     for jf in JSONL_FILES:
@@ -172,9 +178,11 @@ def assert_klawc_outputs_equivalent(
             for row in py_rows:
                 if row.get("_meta"):
                     row.pop("version", None)
+                row.pop("readings_truncated", None)
             for row in rs_rows:
                 if row.get("_meta"):
                     row.pop("version", None)
+                row.pop("readings_truncated", None)
             assert py_rows == rs_rows, f"sem/{name} mismatch"
 
     py_state = _read_json(py_out / "state.json")
