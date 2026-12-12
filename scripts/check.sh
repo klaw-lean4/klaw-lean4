@@ -111,6 +111,7 @@ queue_check "개정 영향 회귀 시험" python3 -I tests/test_kamend_impact.py
 queue_check "규범 충실도 시험" python3 -I ksem/fidelity.py
 queue_check "합성 견본 벤치마크" python3 -I tests/test_benchmark.py
 queue_check "빌드 단계 분리 시험" python3 -I tests/test_build_stages.py
+queue_check "탄력 작업자 풀 시험" python3 tests/test_kpool.py
 queue_check "성능 동치 시험" python3 -I tests/test_perf_equiv.py
 queue_check "세율 구간 시험" python3 -I ksem/ktax.py
 queue_check "세율표 함수 동치 자체 시험" python3 -I ksem/kequiv.py

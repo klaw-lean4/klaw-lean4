@@ -20,11 +20,12 @@ up(대상) 의 정의:
 결과는 klawc.py all 과 같은 파일이고, 실행 기록은 OUT/build_status.json 에 남는다.
 같은 OUT 을 두 실행이 동시에 쓰지 않도록 OUT/.kbuild.lock 을 잡는다(다른 OUT 은 동시에 돌아도 된다).
 """
-import argparse, glob, hashlib, shutil, fcntl, json, os, pickle, re, subprocess, sys, tempfile, time
+import argparse, glob, hashlib, itertools, shutil, fcntl, json, os, pickle, re, subprocess, sys, tempfile, time
 from collections import defaultdict
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import kpool
 
 CORPORA_LAW = ("law", "admrul")   # 법률·시행령·시행규칙, 행정규칙: 한 빌드로 함께 본다(위계 사이 검사)
 CORPUS_ORDIN = "ordin"            # 자치법규: 법률 빌드를 문맥으로 따로 본다
@@ -187,14 +188,16 @@ class Run:
     def step(self, name, cmd, cwd=None, before=()):
         """cmd 를 돌린다. before 의 명령들을 먼저 차례로 돌리고, 하나라도 실패하면 거기서 멈춘다(기록은 한 단계)."""
         t0 = time.time()
-        print(f"[kbuild] {name}: {' '.join(cmd)}" + (f" (앞에 나눠 돌림 {len(before)}번)" if before else ""), flush=True)
-        for c in (*before, cmd):
+        print(f"[kbuild] {name}: {' '.join(cmd)}" + (" (나눠 돌린 뒤)" if before else ""), flush=True)
+        ran = 0
+        for c in itertools.chain(before, [cmd]):
             rc = subprocess.call(c, cwd=cwd)
+            ran += 1
             if rc != 0:
                 break
         rec = {"name": name, "cmd": c, "rc": rc, "seconds": round(time.time() - t0, 1)}
         if before:
-            rec["batches"] = len(before)
+            rec["batches"] = ran - (c is cmd)
         self.status["steps"].append(rec)
         self.save()
         if rc != 0:
@@ -221,13 +224,27 @@ def klawc_cmd(raw, out, a, context=(), extra=()):
     return cmd + list(extra)
 
 
+LAKE_MODULE_MEM = 12 * 2 ** 30  # 모듈 하나에 잡아 두는 메모리. 36G 상한에서 3개씩이 끝까지 간 값이다 (#247)
+
+
+def lake_batch_now(n):
+    """이번 묶음의 모듈 수. 빌드 줄의 몫(KLAW_GRANT)이 줄어 있으면 n 보다 적게, 최소 1 (#259)."""
+    g = kpool.grant()
+    return max(1, min(n, g[0] // LAKE_MODULE_MEM)) if g else n
+
+
 def lake_batches(lean_dir, n):
-    """생성 프로젝트의 모듈을 이름순으로 n 개씩 묶은 lake build 명령들. n <= 0 이면 []."""
+    """생성 프로젝트의 모듈을 이름순으로 많아야 n 개씩 묶은 lake build 명령들. n <= 0 이면 없음.
+    묶음 크기는 그 묶음을 돌리기 직전에 정한다(하나씩 내놓는다)."""
     if n <= 0:
-        return []
+        return
     mods = sorted(os.path.relpath(f, lean_dir)[:-len(".lean")].replace(os.sep, ".")
                   for f in glob.glob(os.path.join(lean_dir, "KLawC", "**", "*.lean"), recursive=True))
-    return [["lake", "build"] + [f"+{m}" for m in mods[i:i + n]] for i in range(0, len(mods), n)]
+    i = 0
+    while i < len(mods):
+        k = lake_batch_now(n)
+        yield ["lake", "build"] + [f"+{m}" for m in mods[i:i + k]]
+        i += k
 
 
 def lake_step(run, lean_dir, batch=0):
@@ -235,7 +252,7 @@ def lake_step(run, lean_dir, batch=0):
     lake 는 준비된 모듈을 코어 수만큼 한꺼번에 올려, 전체 코퍼스에서는 메모리 상한을 넘긴다 (#256)."""
     if os.path.isdir(lean_dir):
         run.step(f"lake build {os.path.basename(os.path.dirname(lean_dir))}", ["lake", "build"], cwd=lean_dir,
-                 before=lake_batches(lean_dir, batch))
+                 before=lake_batches(lean_dir, batch) if batch > 0 else ())
 
 
 _REGION_RX = re.compile(r"<지자체기관명>(?:<!\[CDATA\[)?\s*([^<\]]*)")

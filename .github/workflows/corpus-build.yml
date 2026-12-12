@@ -76,9 +76,11 @@ jobs:
           free=$(df -BG --output=avail "$out" | tail -1 | tr -dc 0-9)
           if [ "$free" -lt 50 ]; then echo "출력 디스크에 남은 자리가 ${free}G 뿐임(50G 필요)"; exit 1; fi
           # 메모리 상한은 서버의 공용 queue.env(QUEUE_MEM)를 따른다. 워크플로에 박지 않아 서버 설정만 바꾸면 된다
-          # --jobs 2, 모듈 3개씩: 상한 안에서 끝까지 간 값 (#180 측정, #247). 12 는 법령 단계에서만 57G 를 쓴다
-          "${KLAW_QUEUE:-klaw-queue}" --name "actions corpus ${GITHUB_SHA::12}" --cpu 3 -- \
-            python3 ksem/kbuild.py full --snap "$SNAP" --out "$out" --jobs 2 --lake --lake-batch 3 --detc 2>&1 \
+          # --elastic: 줄이 비면 상한까지 작업자를 늘리고, 작은 일이 기다리면 16G 까지 줄여 자리를 내준다 (#259).
+          # --jobs 12 는 최대치다. 몫(KLAW_GRANT) 없이 12 로 돌리면 법령 단계에서만 57G 를 쓴다 (#180)
+          "${KLAW_QUEUE:-klaw-queue}" --name "actions corpus ${GITHUB_SHA::12}" --elastic 16G -- \
+            sh -c 'test -s "${KLAW_GRANT:?}" && exec "$@"' sh \
+            python3 ksem/kbuild.py full --snap "$SNAP" --out "$out" --jobs 12 --lake --lake-batch 3 --detc 2>&1 \
             | tee "$out/kbuild.log" | tail -200
       - name: 요약
         if: always()
