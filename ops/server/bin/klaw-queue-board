@@ -4,20 +4,23 @@
   klaw-queue-board            계속 지켜보며 바뀔 때마다 고침 (klaw-queue-board.service)
   klaw-queue-board --print    보낼 내용을 화면에만 출력
 
-POLL 초마다 줄의 상태 파일을 읽고, 보이는 내용이 바뀌었을 때만 PATCH 한다. 경과 시간과 예상 시작은 Discord 의
-상대 시각(<t:…:R>)이라 고치지 않아도 화면에서 흐른다. 줄의 순서나 일에는 손대지 않고, 아무도 멘션하지 않는다.
+POLL 초마다 줄의 상태 파일과 메모리를 읽고, 보이는 내용이 바뀌었을 때만 PATCH 한다. 경과 시간과 예상 시작은
+Discord 의 상대 시각(<t:…:R>)이라 고치지 않아도 화면에서 흐른다. 줄의 순서나 일에는 손대지 않고, 아무도 멘션하지 않는다.
+기다리는 일은 모두 보여 준다. 길면 링크를 빼고 이름을 줄여서 embed 상한(합계 6000자) 안에 담는다 (#263).
+Discord 는 올린 지 1시간 넘은 메시지를 고치는 횟수를 따로 제한하므로, ROTATE 초마다 알림 없이 새 메시지로 바꾼다.
 HEARTBEAT 초 동안 바뀐 것이 없어도 한 번 고쳐 시각을 새로 찍는다. 그 시각이 오래됐으면 현황판이 멈춘 것이다.
 
 설정 ~/.config/klaw/queue-board.env (health.env 값을 함께 읽음)
   DCARD_DIR=<Discord 보고 모듈 폴더>(필수)  CHANNEL=build-queue  CATEGORY=자동 알림  REPO=<owner/repo, 번호를 이슈 링크로>
 """
-import datetime as dt, importlib.machinery, importlib.util, json, os, re, shutil, signal, sys, time
+import collections, datetime as dt, glob, importlib.machinery, importlib.util, json, os, re, shutil, signal, sys, time
 from pathlib import Path
 
 CFG = Path.home() / ".config/klaw"
 STATE = CFG / "queue-board.json"
-POLL, HEARTBEAT, ETA_SLACK = 5, 300, 120
-MAX_WAIT, MAX_DONE = 20, 6
+POLL, HEARTBEAT, ETA_SLACK, ROTATE = 5, 300, 120, 55 * 60
+MAX_DONE, EMBED_MAX, TOTAL_MAX = 6, 4000, 5800
+TREND_SEC, TREND_N = 30, 20      # 메모리 추이: 30초마다 하나, 20개(10분)
 GREEN, BLUE, YELLOW, GREY = 0x2EA043, 0x2F81F7, 0xD29922, 0x6E7781
 G = 2 ** 30
 
@@ -44,6 +47,29 @@ def load_queue():
     return m, path, os.stat(path).st_mtime
 
 
+def scope_mem(pid):
+    """줄에서 도는 일의 실제 메모리(페이지 캐시 제외). 다른 계정의 일도 읽을 수 있다. 못 읽으면 None."""
+    for d in glob.glob(f"/sys/fs/cgroup/user.slice/user-*.slice/user@*.service/klawqueue.slice/klaw-queue-{pid}.scope"):
+        try:
+            st = dict(x.split() for x in Path(d, "memory.stat").read_text().splitlines())
+            return sum(int(st.get(k, 0)) for k in ("anon", "shmem", "kernel"))
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def server_mem(kq):
+    total, swap = kq.meminfo("MemTotal"), kq.meminfo("SwapTotal")
+    return {"total": total, "used": total - kq.meminfo("MemAvailable"), "swap": swap, "swap_used": swap - kq.meminfo("SwapFree")}
+
+
+def reserve(kq, q, t, hist):
+    """시작할 때 예약할 메모리. klaw-queue 와 같은 추정을 쓴다."""
+    if t.get("old") or t.get("exclusive"):
+        return q.cap_mem
+    return min(kq.estimate(t, hist.get(kq.job_key(t["name"]), []))[1], q.cap_mem)
+
+
 def snapshot(kq):
     """줄의 지금 상태. 계획은 새로 세우지 않고, 기다리는 프로세스가 저장해 둔 것(<lock>.plan)을 읽는다."""
     q = kq.Queue(kq.load_conf())
@@ -62,9 +88,14 @@ def snapshot(kq):
             done.append(json.loads(line))
     except (OSError, ValueError):
         pass
-    return {"outsider": out, "paused": q.pause.read_text().strip() if q.pause.exists() else "",
+    for r in run:
+        m = scope_mem(r["pid"])
+        r["used"] = r.get("used", 0) if m is None else m
+    hist = q.history()
+    return {"mem": server_mem(kq), "budget": q.cap_mem, "outsider": out, "paused": q.pause.read_text().strip() if q.pause.exists() else "",
             "running": [{k: r.get(k) for k in ("id", "name", "start", "res_mem", "res_cpu", "used")} for r in run],
             "waiting": [{"id": t["id"], "name": t["name"], "prio": t["prio"],
+                         "mem": reserve(kq, q, t, hist), "alone": bool(t.get("old") or t.get("exclusive")),
                          "eta": base + starts[t["id"]] if starts.get(t["id"]) else None} for t in wait],
             "done": done[::-1]}
 
@@ -93,43 +124,75 @@ def span(sec):
     return f"{h}시간 {m}분" if h else f"{m}분 {s}초" if m else f"{s}초"
 
 
-def view(snap, repo="", now=None):
-    """(제목, 색, 본문). 상대 시각은 <t:…:R> 로만 쓴다: 시간이 흐르는 것만으로는 본문이 바뀌지 않아야 한다."""
-    now = now or time.time()
-    run, wait, L = snap["running"], snap["waiting"], []
-    n = len(run) + bool(snap["outsider"])
+def gb(x):
+    return f"{x / G:.1f}"
+
+
+def bar(x, total, n=12):
+    k = min(n, max(0, round(n * x / total))) if total else 0
+    return "`" + "█" * k + "░" * (n - k) + "`"
+
+
+def spark(xs, total):
+    return "".join("▁▂▃▄▅▆▇█"[min(7, int(8 * x / total))] for x in xs) if total else ""
+
+
+def head_part(snap, repo, trend, n):
+    run, m = snap["running"], snap["mem"]
+    L = [f"{bar(m['used'], m['total'], 20)} **{gb(m['used'])}** / {gb(m['total'])} GB · 여유 {gb(m['total'] - m['used'])} GB",
+         f"-# 빌드 줄 사용 {gb(sum(r['used'] or 0 for r in run))} GB · 예약 {gb(sum(r['res_mem'] for r in run))} / {gb(snap['budget'])} GB"
+         f" · swap {gb(m['swap_used'])} / {gb(m['swap'])} GB"]
+    if len(trend) > 1:
+        L.append(f"-# 최근 {len(trend) * TREND_SEC // 60}분 {spark(trend, m['total'])}")
+    L += ["", f"**도는 중 {len(run) + bool(snap['outsider'])}**"]
     if snap["paused"]:
-        L += [f"⏸️ **새 일을 받지 않는 중**: {text(snap['paused'], '')}", ""]
-    L.append(f"**도는 중 {n}**")
+        L[:0] = [f"⏸️ **새 일을 받지 않는 중**: {text(snap['paused'], '')}", ""]
     if snap["outsider"]:
-        L.append(f"🔒 {text(snap['outsider'], repo)} · 혼자 돎")
+        L.append(f"🔒 {text(snap['outsider'], repo, n)} · 혼자 돎")
     for r in run:
-        L.append(f"▶️ {text(r['name'], repo)}\n-# <t:{int(r['start'])}:R> 시작 · 메모리 {round((r['used'] or 0) / G)}/{r['res_mem'] / G:.0f} GB")
-    if not n:
+        L.append(f"▶️ {text(r['name'], repo, n)} · <t:{int(r['start'])}:R> 시작\n"
+                 f"{bar(r['used'] or 0, r['res_mem'])} {gb(r['used'] or 0)} / 예약 {gb(r['res_mem'])} GB")
+    if not run and not snap["outsider"]:
         L.append("-# 없음")
-    L += ["", f"**기다리는 중 {len(wait)}**"]
+    return "\n".join(L)
+
+
+def wait_part(snap, repo, n, now, limit=None):
     # 예상 시작 순. 예상이 없으면 줄 선 순서 그대로 앞에 둔다.
-    for i, t in enumerate(sorted(wait, key=lambda t: t["eta"] or 0)[:MAX_WAIT], 1):
-        eta = "곧 시작" if not t["eta"] or t["eta"] <= now else f"<t:{int(t['eta'])}:R> 시작 예상"
-        L.append(f"`{i:>2}` {text(t['name'], repo, 60)} · {eta}")
-    if len(wait) > MAX_WAIT:
-        L.append(f"-# 외 {len(wait) - MAX_WAIT}개")
-    if not wait:
-        L.append("-# 없음")
-    if snap["done"]:
-        L += ["", "**최근 끝남**", "-# ✅ 는 종료 코드 0 이라는 뜻입니다. 검사 통과 여부는 로그에서 확인합니다"]
-        for h in snap["done"]:
-            mark = "✅" if h.get("rc") == 0 else f"❌ 종료 코드 {h.get('rc')} ·"
-            L.append(f"{mark} {text(h.get('name', '?'), repo, 60)} · {span(h.get('dur', 0))} · <t:{int(h.get('at', 0))}:R>")
-    title = f"🏗️ 빌드 줄 · 도는 중 {n} · 기다리는 중 {len(wait)}"
-    color = YELLOW if snap["paused"] else BLUE if n else GREEN
-    body = L[0]
-    for line in L[1:]:      # 본문 상한 4096 자. 줄 가운데에서 자르면 링크가 깨지므로 줄 단위로 자른다
-        if len(body) + len(line) > 3900:
-            body += "\n-# …줄임"
-            break
-        body += "\n" + line
-    return title, color, body
+    wait, L = sorted(snap["waiting"], key=lambda t: t["eta"] or 0), []
+    for i, t in enumerate(wait[:limit], 1):
+        eta = "곧 시작" if not t["eta"] or t["eta"] <= now else f"<t:{int(t['eta'])}:R>"
+        mem = "혼자" if t["alone"] else f"{t['mem'] / G:.0f} GB"
+        L.append(f"`{i:>2}` {text(t['name'], repo, n)} · p{t['prio']} · {mem} · {eta}")
+    if limit is not None and len(wait) > limit:
+        L.append(f"외 {len(wait) - limit}개 (Discord 글자 수 상한)")
+    return "\n".join(L) or "-# 없음"
+
+
+def done_part(snap, repo, n):
+    L = []
+    for h in snap["done"]:
+        mark = "✅" if h.get("rc") == 0 else f"❌ 종료 코드 {h.get('rc')} ·"
+        L.append(f"{mark} {text(h.get('name', '?'), repo, n)} · {span(h.get('dur', 0))} · 최대 {gb(h.get('anon', 0))} GB · <t:{int(h.get('at', 0))}:R>")
+    return "\n".join(L + ["-# ✅ 는 종료 코드 0 이라는 뜻입니다. 검사 통과 여부는 로그에서 확인합니다"])
+
+
+def view(snap, repo="", now=None, trend=()):
+    """보낼 embed 들 [(제목, 색, 본문)]. 상대 시각은 <t:…:R> 로만 쓴다: 시간이 흐르는 것만으로는 바뀌지 않아야 한다.
+    일을 빠뜨리지 않으려고, 상한을 넘으면 링크를 빼고 이름을 줄여 다시 만든다. 그래도 넘칠 때만 뒤를 자르고 수를 적는다."""
+    now = now or time.time()
+    n, w, u = len(snap["running"]) + bool(snap["outsider"]), len(snap["waiting"]), snap["mem"]
+    title = f"🏗️ 빌드 줄 · 도는 중 {n} · 기다리는 중 {w} · 메모리 {100 * u['used'] // max(1, u['total'])}%"
+    color = YELLOW if snap["paused"] or u["used"] > 0.9 * u["total"] else BLUE if n else GREEN
+    tries = [(repo, 60, None), ("", 60, None), ("", 32, None), ("", 18, None)] + [("", 18, k) for k in range(w, -1, -5)]
+    for link, size, limit in tries:
+        out = [(title, color, head_part(snap, link, trend, size)),
+               (f"⏳ 기다리는 중 {w} · 예상 시작 순", color, wait_part(snap, link, size, now, limit))]
+        if snap["done"]:
+            out.append(("🏁 최근 끝남", color, done_part(snap, link, size)))
+        if all(len(d) <= EMBED_MAX for _, _, d in out) and sum(len(t) + len(d) for t, _, d in out) <= TOTAL_MAX:
+            return out
+    return [(title, color, "표시할 내용이 너무 깁니다. 서버에서 klaw-queue --status 로 확인하세요")]
 
 
 class Board:
@@ -166,24 +229,34 @@ class Board:
             body["parent_id"] = cat["id"]
         return d.call("POST", f"/guilds/{d.GUILD}/channels", body)["id"]
 
-    def publish(self, title, color, desc, foot="바뀌면 바로 이 메시지를 고칩니다"):
-        emb = {"title": title, "color": color, "description": desc, "footer": {"text": foot},
-               "timestamp": dt.datetime.now(dt.timezone.utc).isoformat()}
-        body = {"content": "", "embeds": [emb], "allowed_mentions": {"parse": []}}
-        if self.st.get("mid"):
+    def publish(self, parts, foot="5초마다 확인하고, 바뀌면 이 메시지를 고칩니다"):
+        embeds = [{"title": t, "color": c, "description": d} for t, c, d in parts]
+        embeds[-1].update(footer={"text": foot}, timestamp=dt.datetime.now(dt.timezone.utc).isoformat())
+        body = {"content": "", "embeds": embeds, "allowed_mentions": {"parse": []}}
+        old = self.st.get("mid")
+        if old and time.time() - sent_at(old) < ROTATE:
             try:
-                self.d.call("PATCH", f"/channels/{self.st['channel']}/messages/{self.st['mid']}", body)
+                self.d.call("PATCH", f"/channels/{self.st['channel']}/messages/{old}", body)
                 return
             except RuntimeError as e:
                 if "HTTP 404" not in str(e):
                     raise           # 메시지가 지워졌을 때만 새로 올린다. 그 밖의 실패로 메시지가 늘어나지 않게
-        self.st = {"channel": self.channel()}
-        self.st["mid"] = self.d.call("POST", f"/channels/{self.st['channel']}/messages", body)["id"]
+                old = None
+        prev = self.st.get("channel")
+        cid = self.channel()
+        mid = self.d.call("POST", f"/channels/{cid}/messages", dict(body, flags=1 << 12))["id"]     # 알림 없이
+        self.st = {"channel": cid, "mid": mid}
         self.save()
-        try:
-            self.d.call("PUT", f"/channels/{self.st['channel']}/pins/{self.st['mid']}")
-        except RuntimeError as e:
-            print(f"고정 실패: {e}", file=sys.stderr, flush=True)
+        if old:     # 새 메시지를 올린 뒤에 지워 현황이 비는 순간이 없게 한다
+            try:
+                self.d.call("DELETE", f"/channels/{prev}/messages/{old}")
+            except RuntimeError as e:
+                print(f"옛 메시지 지우기 실패: {e}", file=sys.stderr, flush=True)
+
+
+def sent_at(mid):
+    """Discord 메시지 id 에 들어 있는 올린 시각."""
+    return ((int(mid) >> 22) + 1420070400000) / 1000
 
 
 def stop(*_):
@@ -195,18 +268,24 @@ def main():
     repo = conf.get("REPO", "")
     kq, path, mtime = load_queue()
     if "--print" in sys.argv:
-        print("\n".join(map(str, view(snapshot(kq), repo))))
+        for t, _, d in view(snapshot(kq), repo):
+            print(f"== {t}\n{d}\n")
         return
     board, shown, last, sent, wait = Board(conf), {}, None, 0.0, POLL
+    trend, sampled = collections.deque(maxlen=TREND_N), 0.0
     signal.signal(signal.SIGTERM, stop)
     try:
         while True:
             try:
                 if os.stat(path).st_mtime != mtime:     # 줄 도구가 바뀌면 새 판으로 읽는다
                     kq, path, mtime = load_queue()
-                v = view(steady(snapshot(kq), shown), repo)
+                snap = steady(snapshot(kq), shown)
+                if time.time() - sampled >= TREND_SEC:
+                    trend.append(snap["mem"]["used"])
+                    sampled = time.time()
+                v = view(snap, repo, trend=trend)
                 if v != last or time.time() - sent >= HEARTBEAT:
-                    board.publish(*v)
+                    board.publish(v)
                     last, sent = v, time.time()
                 wait = POLL
             except Exception as e:      # 네트워크나 상태 파일의 일시 오류로 멈추지 않는다
@@ -216,7 +295,7 @@ def main():
     finally:
         if last:
             try:
-                board.publish(last[0], GREY, last[2], "현황판이 멈췄습니다. 위 내용은 멈추기 전 상태입니다")
+                board.publish([(t, GREY, d) for t, _, d in last], "현황판이 멈췄습니다. 위 내용은 멈추기 전 상태입니다")
             except Exception:
                 pass
 
