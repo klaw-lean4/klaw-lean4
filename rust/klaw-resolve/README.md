@@ -38,7 +38,7 @@ target/release/klaw-resolve [--jobs N] [--annex] --out DIR INPUT.jsonl...
 ### 메모리
 
 입력 파일을 두 번 읽습니다. 1차에서는 법령마다 id, 이름, `context`, 조의 `code`·`deleted` 만 읽어 문맥
-(`byname_id`, `live_labels`, `dup_names`)을 만듭니다. 2차에서는 256줄씩 창으로 읽어 rayon 으로 법령마다 병렬로 풀고
+(`byname_id`, `live_labels`, `dup_names`)을 만들고, 다 읽은 뒤 `fold_index(byname_id)` 를 만듭니다. 2차에서는 256줄씩 창으로 읽어 rayon 으로 법령마다 병렬로 풀고
 바로 씁니다. 문맥은 모든 스레드가 참조로 함께 읽습니다. 파이썬은 `Pool` 일꾼마다 문맥을 pickle 로 복사하고,
 법령 전체를 메모리에 들고 있는 상태에서 돕니다. 그래서 입력은 파일이어야 합니다(표준 입력은 두 번 읽을 수 없습니다).
 
@@ -84,6 +84,12 @@ python3 rust/klaw-resolve/compare.py --bench-py LAWS.jsonl --jobs N
 - **참거짓**: 파이썬의 `elif bare:`, `elif rel_paren:`, `if target and …` 는 빈 문자열을 거짓으로 봅니다. 이름이 빈 법령
   (`own == ""`), 공백뿐인 「 」, 별칭값이 빈 경우가 있어 `None` 과 `""` 를 나눠 둡니다.
 - **`same.replace(" ", "")`**: ASCII 공백만 지웁니다. `같은 조\n제1항` 의 `same` 은 `같은조\n` 이라 `endswith("항")` 이 거짓입니다.
+- **가운뎃점 접기 (#179, PR #194)**: `name_key(s) = norm(s).translate(_DOTS_FOLD)` 로 · (U+00B7), ・ (U+30FB), ‧ (U+2027) 을
+  ㆍ (U+318D) 로 바꿉니다(`str.maketrans` 의 한 글자 → 한 글자 표라 글자별 치환과 같습니다). `fold_index` 는 키마다 id 목록을 모아
+  서로 다른 id 가 둘 이상이면 그 키를 버리므로, 남는 키의 값은 하나뿐이고 `byname_id` 를 도는 순서와 상관없습니다.
+  `lookup_law` 는 빈 이름이면 None, 정확한 이름이 먼저, 없으면 접은 키입니다. `mkref` 의 `dst`, 「X」( 괄호 경로, `par.get(r)`
+  (법·영·조례) 확인 세 곳만 바뀌었고 `bare_law_before`, `dup_names`, `dst_name` 은 그대로 정확한 이름을 씁니다.
+  `compare.py --fold-stats` 는 `lookup_law` 를 옛 동작(`byname_id.get`)으로 바꿔 파이썬을 한 번 더 돌리고 달라진 줄 수를 적습니다.
 - **dict 순서**: 같은 이름이면 `byname_id` 는 나중 법령, `alias` 는 나중 정의를 씁니다. 키 순서는 기본 12칸 뒤에
   `alts`(+`amb`) 또는 `relative`, `range` 다음 `subs` 입니다.
 - **`analysis.art_range`**: 조 라벨 `제n조의b` 의 순서 `(n, b)` 는 `code = n*1000+b` 의 순서와 같아 코드로 비교합니다.
@@ -105,6 +111,17 @@ python3 rust/klaw-resolve/compare.py --bench-py LAWS.jsonl --jobs N
 | `--fuzz` 100000 × 시드 5개 (CITE·REL_PI·ANNEX·mask_quotes) | | | | | | 0 |
 
 모든 표본에서 `b.laws` JSONL 입력과 klaw-xml parse 출력(`--wrapped`) 입력 모두 불일치 0 입니다.
+
+#179 가운뎃점 접기(PR #194)를 옮긴 뒤 위 표본을 모두 다시 돌려 불일치 0 이었습니다(2026-12-12, `--wrapped`, `--fuzz` 시드 1~3).
+`--fold-stats` 로 센, 접기 때문에 달라진 줄은 다음과 같습니다(모두 `dst` 가 None 에서 id 로 바뀐 것).
+
+| 표본 | refs 바뀜 | junyong 늚 |
+|---|---:|---:|
+| law 앞 3000 + admrul 앞 1000 | 6 | 0 |
+| 같은 4000, `--part 1/3` | 0 | 0 |
+| ordin 앞 2000 + law 전체 문맥 | 73 | 1 |
+| 손으로 쓴 가운뎃점 견본 9개(겹치는 이름, 「X」( 괄호, 시행령·시행규칙의 법·영, 같은 이름 두 법령) | 13 → 18 줄 (9 줄 바뀌고 5 줄 새로) | 6 |
+
 
 ## 잰 값
 

@@ -157,6 +157,7 @@ fn main() {
         base += w.len();
     });
     drop(seen_ids);
+    ctx.finish();
 
     let t_ctx = t_start.elapsed().as_secs_f64();
     // 2차: 법령마다 풀기
