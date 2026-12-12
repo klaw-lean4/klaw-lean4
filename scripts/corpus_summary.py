@@ -9,6 +9,7 @@ import argparse, json, re
 from collections import Counter
 from pathlib import Path
 
+DOCS = ("detc", "prec", "expc", "decc", "trty", "licbyl")  # 법령 아닌 원문의 유형별 빌드 (#258). ksem/kdocs.py KINDS
 _ABS = re.compile(r"/[^\s,\"']+")
 
 
@@ -42,8 +43,10 @@ def report(out):
         for x in s.get("steps", []):
             lines.append(f"  - {x['name']}: {x['seconds'] / 60:.0f}분" + (f", 종료 코드 {x['rc']}" if x["rc"] else ""))
     shards = len(s.get("ordin_shards", [])) if st.is_file() else 0
-    for part in ("law", "ordin"):
+    for part in ("law", "ordin", *DOCS):
         rows = [load(f) for f in summaries(out, part)]
+        if not rows and part in DOCS:
+            continue                     # 유형별 빌드를 끈 실행이나 예전 산출물
         if not rows:
             lines.append(f"- {part}: 결과 없음")
             continue
@@ -60,7 +63,7 @@ def report(out):
 
 def export(out, dest):
     out, dest = Path(out), Path(dest)
-    for f in [out / "build_status.json", *summaries(out, "law"), *summaries(out, "ordin")]:
+    for f in [out / "build_status.json", *(f for part in ("law", "ordin", *DOCS) for f in summaries(out, part))]:
         if f.is_file():
             t = dest / f.relative_to(out)
             t.parent.mkdir(parents=True, exist_ok=True)

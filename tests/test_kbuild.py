@@ -80,7 +80,7 @@ with tempfile.TemporaryDirectory() as d:
     subprocess.run([sys.executable, os.path.join(ROOT, "ksem", "klawc.py"), "all", "--raw", src, "--out", base, "--no-lean"],
                    check=True, capture_output=True)
     assert json.load(open(os.path.join(base, "state.json"), encoding="utf-8"))["files_sha256"] is None
-    edges, meta, _ = K.load_base(base)
+    edges, meta, _own, _ = K.load_base(base)
     assert sorted(meta) == ["000001", "000002", "000003", "000004", "000007"]  # law_G.xml(000007)은 d4b813b 에서 더해진 견본, sorted(meta)
     assert os.path.basename(meta["000001"]["file"]) == "law_A.xml", meta["000001"]
 # 자치법규 조각 (#178): 시·도로 묶고, 시·도 하나는 쪼개지 않으며, 같은 입력이면 같은 조각
@@ -125,6 +125,23 @@ with tempfile.TemporaryDirectory() as d:
         assert ws[k] == sum(x[k] for x in ss), (k, ws[k], [x[k] for x in ss])
     for k in ("laws", "roundtrip_checked", "roundtrip_ok"):  # 문맥을 포함한 값이라 조각마다 전체와 같다
         assert all(x[k] == ws[k] for x in ss), (k, ws[k], [x[k] for x in ss])
+    # slice 는 조각 빌드에서도 나누지 않은 빌드와 같은 묶음을 낸다. 조각 하나를 줘도 같다 (#261)
+    def plan(base, target, rc=0):
+        r = subprocess.run(py + ["slice", "--base", base, "--target", target, "--out", os.path.join(d, "sl"), "--dry-run"], capture_output=True, text=True)
+        assert (r.returncode == 0) == (rc == 0), (base, target, r.stdout, r.stderr)
+        return r.stderr if rc else [x for x in r.stdout.splitlines() if x.startswith(("[kbuild] 대상", "         L"))]
+    NA = next(x["name"] for x in K.load_bases(w[0])[1].values() if "나도" in x["name"])
+    want = plan(w[0], NA)
+    assert "묶음 2개" in want[0], want
+    for b in (os.path.join(split, "ordin"), *s_):
+        assert plan(b, NA) == want, b
+    assert K.load_bases(os.path.join(split, "ordin"))[0] == K.load_bases(w[0])[0]
+    LAW = next(m["name"] for i, m in K.load_bases(w[0])[1].items() if i not in K.load_bases(w[0])[2])
+    assert "문맥으로만" in plan(w[0], LAW, rc=1)          # 법률은 자치법규 빌드의 문맥이라 거부한다
+    sj = os.path.join(s_[1], "state.json")
+    os.rename(sj, sj + ".x")
+    assert "p01 이 끝나지 않았습니다" in plan(os.path.join(split, "ordin"), NA, rc=1)
+    os.rename(sj + ".x", sj)
     # 워크플로 요약: 조각을 합쳐 적고, 내보낸 파일에 절대 경로가 없다 (#256)
     cs = [sys.executable, "-I", os.path.join(ROOT, "scripts", "corpus_summary.py"), split]
     txt = subprocess.run(cs, check=True, capture_output=True, text=True).stdout

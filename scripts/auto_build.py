@@ -353,6 +353,48 @@ def _corpus_metrics(out: Path, name: str) -> dict[str, int | float]:
     }
 
 
+# 법령과 같은 파이프라인을 탄 다른 원문 (#258). kbuild 가 OUT/<유형>/ 에 낸다. ksem/kdocs.py KINDS 와 같은 순서
+DOC_SCOPES = {
+    "detc": ("헌재결정례", "규범 분석(결정요지·주문), 헌재 대조"),
+    "prec": ("판례", "규범 분석(판결요지·주문), 인용 대조"),
+    "expc": ("법령해석례", "규범 분석(회답), 인용 대조"),
+    "decc": ("행정심판례", "규범 분석(재결요지·주문), 인용 대조"),
+    "trty": ("조약", "규범 분석(조약 안), 조약 대조"),
+    "licbyl": ("별표·서식", "규범 분석(법령 XML 의 별표 본문, 표 제외)"),
+}
+
+
+def _doc_kinds(out: Path) -> list[str]:
+    """이 산출물에서 규범 분석까지 끝난, 법령 아닌 원문 유형."""
+    return [k for k in DOC_SCOPES if _read_json(out / k / "coverage.json") and _read_json(out / k / "summary.json").get("doc") == k]
+
+
+def _format_doc_kinds(out: Path) -> str:
+    """법령 아닌 원문의 결과 표. 없으면 빈 글."""
+    rows = []
+    for kind in _doc_kinds(out):
+        m = _corpus_metrics(out, kind)
+        summary = _read_json(out / kind / "summary.json")
+        stats = summary.get("doc_stats", {})
+        missing = sum(int(n) for k, n in summary.get("faults", {}).items()
+                      if str(k).split("/")[-1].startswith(("dangling", "deleted")))
+        units, parsed = int(m["units"]), int(m["parsed"])
+        rows.append(
+            f"| {DOC_SCOPES[kind][0]} | {int(stats.get('docs_read', 0)):,}/{int(stats.get('docs', 0)):,} | "
+            f"{int(m['refs_ok']):,}/{int(m['refs']):,} | {parsed:,}/{units:,}" + (f" ({parsed / units:.2%})" if units else "") +
+            f" | {missing:,} | {int(m['conflicts']):,} | {int(m['resolved']):,} | {int(m.get('audit_declarations') or 0):,} |"
+        )
+    if not rows:
+        return ""
+    return (
+        "#### 법령 아닌 원문의 규범 분석\n\n"
+        "| 원문 유형 | 읽은 문서 / 전체 | 유효 인용 / 전체 | IR 파싱 | 없는·삭제된 조 인용 | 충돌 후보 | 해소 쌍 | Lean 감사 선언 |\n"
+        "|---|---:|---:|---:|---:|---:|---:|---:|\n" + "\n".join(rows) + "\n\n"
+        "판례류는 요지·회답·주문만 읽고, 문서마다 사안 조건을 붙입니다. 그래서 판례류가 낀 충돌 후보는 모든 상황의 모순(B)이 아닙니다. "
+        "문서 날짜가 현행 판보다 앞서면 없는 조 인용을 세지 않습니다.\n\n"
+    )
+
+
 def _format_corpus_row(label: str, metrics: Mapping[str, int | float]) -> str:
     required = (
         "laws",
@@ -396,7 +438,7 @@ def _format_corpus_row(label: str, metrics: Mapping[str, int | float]) -> str:
     )
 
 
-def _format_source_audit(audit: Mapping[str, object]) -> str:
+def _format_source_audit(audit: Mapping[str, object], docs: Iterable[str] = ()) -> str:
     categories = audit.get("categories")
     if not isinstance(categories, Mapping) or not categories:
         raise ValueError("원문 유형별 메트릭이 없거나 객체 형식이 아닙니다")
@@ -450,11 +492,13 @@ def _format_source_audit(audit: Mapping[str, object]) -> str:
         elif code == "trty" and "trty" in semantic_scope:
             scope = "조약 대조"  # 법령이 인용한 조약의 조를 조약 원문에 잇는다 (#188)
         elif entry.get("mode") == "list-only":
-            scope = "목록 XML 점검 (본문 없음)"
+            scope = "목록 XML 점검 (본문 없음)"  # 아래에서 별표 빌드가 있으면 바뀐다
         elif body_files:
             scope = "XML 구조·본문 점검"
         else:
             scope = "XML 입력 없음"
+        if code in docs:
+            scope = DOC_SCOPES[str(code)][1]
         missing_label = "—" if missing is None else f"{missing:,}"
         rows.append(
             f"| {labels.get(str(code), str(code))} | {catalog:,} | "
@@ -468,8 +512,9 @@ def _format_source_audit(audit: Mapping[str, object]) -> str:
         + "\n".join(rows)
         + "\n\n"
         "XML 정상 수와 텍스트 문자는 원문 구조·입력 범위 점검값이며 법적 결론이 아닙니다. "
-        "규범 분석은 법령·행정규칙·자치법규에 적용하고, 그 밖의 유형은 XML 구조와 본문 가용성만 점검합니다. "
-        "licbyl은 목록 XML만 있어 본문 분석을 하지 않습니다.\n"
+        + ("규범 분석의 범위는 처리 범위 칸과 같습니다. licbyl은 목록 XML만 있어, 본문은 법령 XML 안의 별표에서 읽습니다.\n" if docs else
+           "규범 분석은 법령·행정규칙·자치법규에 적용하고, 그 밖의 유형은 XML 구조와 본문 가용성만 점검합니다. "
+           "licbyl은 목록 XML만 있어 본문 분석을 하지 않습니다.\n")
     )
 
 
@@ -491,18 +536,22 @@ def update_readme_corpus_report(
     if audit_path.is_file():
         source_audit = _read_json(audit_path)
         try:
-            source_report = _format_source_audit(source_audit)
+            source_report = _format_source_audit(source_audit, _doc_kinds(out))
         except ValueError as exc:
             print(f"== 원문 유형별 코퍼스 통계를 갱신하지 못했습니다: {exc}", flush=True)
             return False
     else:
         print("== source_audit.json 이 없어 원문 유형별 절은 넣지 않습니다", flush=True)
         source_report = ""
+    source_report += "\n" + _format_doc_kinds(out) if _doc_kinds(out) else ""
     log_text = (
         build_log.read_text(encoding="utf-8", errors="replace")
         if build_log and build_log.is_file()
         else ""
     )
+    # 법령 아닌 원문의 lake build 구간은 뺀다: 아래에서 첫 줄 뒤의 감사 줄을 모두 자치법규로 센다 (#258)
+    log_text = re.sub(
+        r"^\[kbuild\] lake build (?:" + "|".join(DOC_SCOPES) + r"):.*?(?=^\[kbuild\]|\Z)", "", log_text, flags=re.S | re.M)
     audit_counts = [
         int(value)
         for value in re.findall(

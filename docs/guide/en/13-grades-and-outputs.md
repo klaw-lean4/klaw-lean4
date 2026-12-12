@@ -5,7 +5,7 @@ lang: en
 title: Grades and Output Files
 summary: Exact definitions of Grades A, B, C, and M, pipeline/build and per-source XML audit outputs, annex fine-row provenance, review cards, and source-text review.
 updated: 2026-12-12
-basis_commit: eca5ec68aff8
+basis_commit: c39784ce8bf4
 sources:
   - docs/REVIEW.md
   - ksem/klawc.py
@@ -42,7 +42,8 @@ Grade M signals are kept in reports and **not** filed as GitHub issues. Human re
 - `faults.jsonl`: structural diagnostics (Grades A and M).
 - `case_cites.jsonl`: articles cited by precedents, legal interpretations and administrative appeal decisions, with link state (#188); the `caseCiteMissing` (M) signal goes to `faults.jsonl`.
 - `treaty_cites.jsonl`: treaty articles cited by statutes and their link to the treaty text (#188); the `treatyCiteMissing` (M) signal goes to `faults.jsonl`.
-- `treaty_norms.jsonl`: treaty clauses formalized by the sentence grammar (#190); not used by any check yet.
+- `treaty_norms.jsonl`: treaty clauses formalized by the sentence grammar (#190); contradictions inside a treaty are checked by the `trty/` build.
+- `detc/`, `prec/`, `expc/`, `decc/`, `trty/`, `licbyl/`: per-type builds made by `kbuild full` (#258), holding the same files; `summary.json` adds `doc` and `doc_stats` (documents read, sections not read, citations not judged). Contradictions involving case documents have `scope` `같은 문서` (same document), `문서 사이` (between documents) or `문서와 법령` (document vs statute) and never exceed C.
 - `coverage.json`: sentence-layer IR rates by unit/tier/modality, failure reasons, `use_before_definition`, `unused_definitions`.
 - `conflicts.jsonl` & `conflict_groups.jsonl`: conflict candidates (B/C) and article-pair groups (`n`-th line = `pair_group n`).
 - `resolved.jsonl`: pairs resolved by certificates, markers, `fit`, *lex specialis*, restrictors, or windows.

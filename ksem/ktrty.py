@@ -48,24 +48,25 @@ def parse_treaty(path):
     root = ET.fromstring(open(path, "rb").read())
     if not root.tag.endswith("TrtyService"):
         return None
-    body = _text(root, "조약내용")
+    body = _text(root, "조약내용").replace("&nbsp;", " ").replace("&middot;", "·")
     m = _BODY_RX.search(body)
     # [본문] 표시가 없는 조약은 공고문·조약번호 덩어리를 뺀 전체를 본문으로 본다
     text = m.group(1) if m else re.sub(r"\[(공고문|조약번호)\].*?\[/\1\]", "", body, flags=re.S)
     arts, order = {}, []
     if text.strip():
-        heads = []
+        heads, stop = [], len(text)
         for h in _HEAD_RX.finditer(text):
             if not _is_head(h.group("rest")):
                 continue
             code = klawc.artnum(h.group(1), h.group(2) or "")
             if heads and code == 1000:
+                stop = h.start()  # 마지막 조가 뒤에 붙은 부속서를 삼키지 않게 (#258)
                 break  # 번호가 제1조로 다시 시작: 부속서·의정서·별첨. 앞의 본칙만 본다
             if heads and code <= heads[-1][1]:
                 continue  # 거꾸로 가는 번호는 머리가 아니다(본문 속 인용이 줄 첫머리에 온 것)
             heads.append((h, code))
         for i, (h, code) in enumerate(heads):
-            end = heads[i + 1][0].start() if i + 1 < len(heads) else len(text)
+            end = heads[i + 1][0].start() if i + 1 < len(heads) else stop
             arts[code] = text[h.end():end].strip()
             order.append(code)
     mains = [c // 1000 for c in order if c % 1000 == 0]

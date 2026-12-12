@@ -119,6 +119,7 @@ queue_check "세율표 함수 동치 회귀 시험" python3 -I tests/test_kequiv
 queue_check "과태료 상한 시험" python3 ksem/kcap.py
 queue_check "국세·지방세 위치 대응 시험" python3 ksem/kmirror.py
 queue_check "특칙·원칙 비율 요건 대조 시험" python3 -I tests/test_kquorum.py
+queue_check "법령 아닌 원문 시험" python3 -I tests/test_kdocs.py
 queue_check "실법령 변이 시험 도구" python3 -I tests/test_mutation_survey.py
 wait_checks
 phase_end

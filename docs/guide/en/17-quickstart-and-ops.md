@@ -4,8 +4,8 @@ order: 17
 lang: en
 title: Running It Yourself
 summary: Prerequisites (Python 3.12+, Lean 4 v4.35.0), full builds with all-source XML audits, targeted builds, check.sh, sample builds, granularity/fidelity/roundtrip measurements, dual-linker cross-checks, review cards, and guide maintenance.
-updated: 2026-12-11
-basis_commit: 08aab403ff3c
+updated: 2026-12-12
+basis_commit: c39784ce8bf4
 sources:
   - README.md
   - scripts/check.sh
@@ -77,7 +77,7 @@ python3 ksem/kbuild.py full --snap /path/to/snapshot --out /tmp/full
 python3 ksem/kbuild.py slice --base /tmp/full/law --target "개인정보 보호법 시행령" --out /tmp/part --dry-run
 ```
 
-`full` checks the `body/` and `list/` XML in every discovered source category in parallel and records catalog counts, XML validity, root tags, and body availability in `source_audit.json`. Invalid XML makes the build fail. Normative analysis applies to statutes, administrative rules, and ordinances; Constitutional Court decisions are cross-checked by default (`--no-detc` disables that step). Case law, administrative appeals, statutory interpretations, and treaties receive only the XML structure/availability audit; `licbyl` has list data but no body XML. `slice` follows cited same-or-higher-tier documents, named parent statutes, and the Constitution; `--down` also adds documents that directly cite the target. Use `--dry-run` to inspect the plan.
+`full` checks the `body/` and `list/` XML in every discovered source category in parallel and records catalog counts, XML validity, root tags, and body availability in `source_audit.json`. Invalid XML makes the build fail. Normative analysis applies to every source type (#258). Statutes, administrative rules and ordinances are built first; the other six types then go through the same stages (citation linking → sentence grammar → contradiction checks → Lean) with statutes as context (`--no-docs` skips them). Chapter 6 lists the sections read for each type. `slice` follows cited same-or-higher-tier documents, named parent statutes, and the Constitution; `--down` also adds documents that directly cite the target. Use `--dry-run` to inspect the plan.
 
 ## 4. Maintaining and Rebuilding This Guide
 

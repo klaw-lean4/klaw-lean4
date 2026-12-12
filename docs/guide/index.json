@@ -325,13 +325,14 @@
     "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "eca5ec68aff8",
-    "en": "eca5ec68aff8"
+    "ko": "c39784ce8bf4",
+    "en": "c39784ce8bf4"
    },
    "sources": [
     "compiler/README.md",
     "ksem/kbuild.py",
     "ksem/kdeleg.py",
+    "ksem/kdocs.py",
     "ksem/klawc.py",
     "ksem/ksem.py",
     "ksem/ksemcheck.py",
@@ -376,12 +377,13 @@
     "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "eca5ec68aff8",
-    "en": "eca5ec68aff8"
+    "ko": "c39784ce8bf4",
+    "en": "c39784ce8bf4"
    },
    "sources": [
     "compiler/resolve.py",
     "ksem/kcase.py",
+    "ksem/kdocs.py",
     "ksem/klawc.py",
     "ksem/ktrty.py",
     "ksem/merge_report.py",
@@ -716,8 +718,8 @@
     "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "eca5ec68aff8",
-    "en": "eca5ec68aff8"
+    "ko": "c39784ce8bf4",
+    "en": "c39784ce8bf4"
    },
    "sources": [
     "docs/REVIEW.md",
@@ -915,12 +917,12 @@
     "en": "docs/guide/en/17-quickstart-and-ops.md"
    },
    "updated": {
-    "ko": "2026-12-11",
-    "en": "2026-12-11"
+    "ko": "2026-12-12",
+    "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "08aab403ff3c",
-    "en": "08aab403ff3c"
+    "ko": "c39784ce8bf4",
+    "en": "c39784ce8bf4"
    },
    "sources": [
     "README.md",
@@ -1184,6 +1186,10 @@
   "ksem/kdeleg.py": [
    "grades-and-outputs",
    "pipeline"
+  ],
+  "ksem/kdocs.py": [
+   "pipeline",
+   "structure-checks"
   ],
   "ksem/kfine.py": [
    "law-basics",
