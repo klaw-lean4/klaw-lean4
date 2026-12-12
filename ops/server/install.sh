@@ -10,8 +10,8 @@ UNITS="$HOME/.config/systemd/user"
 CFG="$HOME/.config/klaw"
 
 if [ "${1:-}" = "--uninstall" ]; then
-  systemctl --user disable --now klaw-health.timer klaw-janitor.timer klaw-status-check.timer klaw-status-daily.timer 2>/dev/null || true
-  rm -f "$UNITS"/klaw-janitor.{service,timer} "$UNITS"/klaw-status-check.{service,timer} "$UNITS"/klaw-status-daily.{service,timer} \
+  systemctl --user disable --now klaw-health.timer klaw-janitor.timer klaw-ir-report.timer klaw-status-check.timer klaw-status-daily.timer 2>/dev/null || true
+  rm -f "$UNITS"/klaw-ir-report.{service,timer} "$BIN/klaw-ir-report" "$UNITS"/klaw-janitor.{service,timer} "$UNITS"/klaw-status-check.{service,timer} "$UNITS"/klaw-status-daily.{service,timer} \
         "$BIN/klaw-janitor" "$BIN/klaw-status"
   systemctl --user disable klaw-rc.service 2>/dev/null || true
   rm -f "$UNITS/klaw-health.timer" "$UNITS/klaw-health.service" "$UNITS/klaw-rc.service" \
@@ -30,11 +30,11 @@ fi
 mkdir -p "$BIN" "$UNITS" "$CFG"
 install -m 755 "$HERE/bin/klaw-rc-start" "$HERE/bin/klaw-health" \
                "$HERE/bin/psi_guard.py" "$HERE/bin/klaw-psi-notify" "$HERE/bin/klaw-boot-report" \
-               "$HERE/bin/klaw-janitor" "$HERE/bin/klaw-status" "$HERE/bin/klaw-queue-board" "$BIN/"
+               "$HERE/bin/klaw-janitor" "$HERE/bin/klaw-status" "$HERE/bin/klaw-queue-board" "$HERE/bin/klaw-ir-report" "$BIN/"
 install -m 644 "$HERE/systemd/klaw-rc.service" "$HERE/systemd/klaw-health.service" \
                "$HERE/systemd/klaw-health.timer" "$HERE/systemd/klaw-psi-guard.service" \
                "$HERE/systemd/klaw-queue-board.service" "$HERE/systemd/klaw-boot-report.service" "$HERE"/systemd/klaw-janitor.{service,timer} \
-               "$HERE"/systemd/klaw-status-check.{service,timer} "$HERE"/systemd/klaw-status-daily.{service,timer} "$UNITS/"
+               "$HERE"/systemd/klaw-status-check.{service,timer} "$HERE"/systemd/klaw-status-daily.{service,timer} "$HERE"/systemd/klaw-ir-report.{service,timer} "$UNITS/"
 # klaw-queue 는 모든 계정이 같은 잠금을 쓰도록 팀 공용 폴더의 사본(옆에 queue.env)을 가리키는 링크일 수 있다.
 # 링크면 덮어쓰지 않는다(덮어쓰면 queue.env 를 못 찾아 잠금 없이 끝난다).
 [ -L "$BIN/klaw-queue" ] || install -m 755 "$HERE/bin/klaw-queue" "$BIN/"
@@ -59,7 +59,7 @@ if [ ! -e "$CFG/janitor.env" ]; then
   echo "만듦: $CFG/janitor.env (ROOTS 를 채우면 정리 후보를 알림)"
 fi
 systemctl --user daemon-reload
-systemctl --user enable --now klaw-janitor.timer klaw-status-check.timer klaw-status-daily.timer
+systemctl --user enable --now klaw-ir-report.timer klaw-janitor.timer klaw-status-check.timer klaw-status-daily.timer
 systemctl --user enable klaw-rc.service
 systemctl --user enable klaw-boot-report.service
 systemctl --user enable --now klaw-psi-guard.service

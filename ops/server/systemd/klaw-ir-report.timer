@@ -1,0 +1,9 @@
+[Unit]
+Description=klaw: 10분마다 IR 보고서를 새로 만들 일이 있는지 봄
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=10min
+
+[Install]
+WantedBy=timers.target
