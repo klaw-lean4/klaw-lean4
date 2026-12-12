@@ -508,8 +508,16 @@ def update_readme_corpus_report(
     ]
     if not law.get("audit_declarations") and audit_counts:
         law["audit_declarations"] = audit_counts[0]
+    # 자치법규 감사 수를 로그에서 더했으면, 더한 줄 수가 곧 분할 실행 수다 (#200)
+    ordinance_runs = 1
     if not ordinance.get("audit_declarations") and len(audit_counts) > 1:
         ordinance["audit_declarations"] = sum(audit_counts[1:])
+        ordinance_runs = len(audit_counts) - 1
+    ordinance_note = (
+        f"자치법규는 {ordinance_runs}개 분할 빌드의 합계라 프로젝트 간 고유 선언 수와 같지 않습니다. "
+        if ordinance_runs > 1
+        else ""
+    )
 
     snapshot_date = re.search(r"\d{4}-?\d{2}-?\d{2}", snapshot.name)
     snap_label = snapshot_date.group(0) if snapshot_date else snapshot.name
@@ -527,8 +535,8 @@ def update_readme_corpus_report(
         f"{_format_corpus_row('자치법규', ordinance)}\n\n"
         f"{source_report}\n"
         "위임 미이행과 법률유보 수치는 기계적 후보이며, 법령상 결함으로 단정하지 않습니다. "
-        "Lean 감사 선언은 각 빌드 실행의 검사 수를 합산하며, 자치법규는 16개 분할 빌드의 합계라 "
-        "프로젝트 간 고유 선언 수와 같지 않습니다. "
+        "Lean 감사 선언은 각 빌드 실행의 검사 수를 합산합니다. "
+        f"{ordinance_note}"
         "전체 코드 검증(`scripts/check.sh`)은 코퍼스 재분석을 수행하지 않으므로 별도로 기록합니다.\n"
         "<!-- AUTO_CORPUS_REPORT_END -->\n"
     )
@@ -856,6 +864,9 @@ def mode_command(mode: str, files: set[str]) -> list[str]:
             "cd /tmp/klaw-auto-incremental/lean; lake build",
         ]
     if mode == "auto":
+        # 결과에 닿는 파일(klawc._PIPELINE_VER 가 해시하는 것과 같은 범위)이 바뀌면 전체 코퍼스 (#135, #161)
+        if bool(files) and any(corpus_affecting(name) for name in files):
+            return ["__KLAW_CORPUS__"]
         lean_only = bool(files) and all(
             name.startswith("lean/")
             or name.startswith("pilot/")
@@ -871,14 +882,20 @@ def mode_command(mode: str, files: set[str]) -> list[str]:
         )
         if guide_only:
             return ["python3", "scripts/guide_check.py", "--strict"]
-        parser_touched = bool(files) and any(
-            name in {"ksem/ksem.py", "ksem/klawc.py", "ksem/ksemcheck.py"}
-            or name.startswith("compiler/")
-            for name in files
-        )
-        if parser_touched:
-            return ["__KLAW_CORPUS__"]
     return ["bash", "scripts/check.sh"]
+
+
+def corpus_affecting(name: str) -> bool:
+    """같은 스냅샷에서 전체 코퍼스 결과(발견·등급·IR·생성 Lean)를 바꿀 수 있는 파일.
+    파이프라인 모듈(ksem/ 의 .py·.c), 맥 판 compiler/, 생성 프로젝트에 복사되는 커널(lean/KLawC/Core·Theories),
+    의존성과 툴체인. lean/ 의 예시·감사만 바뀌면 lake 만 돌린다."""
+    return (
+        (name.startswith("ksem/") and name.endswith((".py", ".c")))
+        or name.startswith("compiler/")
+        or name in {"lean/KLawC/Core.lean", "lean/KLawC/Theories.lean", "lean/KLawC/AuditCmd.lean",
+                    "requirements.txt", "requirements.lock", "lean-toolchain"}
+        or name.startswith(("lean/KLawC/Core/", "lean/KLawC/Theories/"))
+    )
 
 
 def resolve_snapshot(configured: str | None) -> Path:
@@ -1108,7 +1125,13 @@ def main(argv: Iterable[str] | None = None) -> int:
             if custom_command:
                 build_command, build_is_corpus = command, False
             else:
-                build_command, build_is_corpus = selected_build(args, changed)
+                try:
+                    build_command, build_is_corpus = selected_build(args, changed)
+                except FileNotFoundError as exc:
+                    # 스냅샷이 없어도 감시는 계속한다: 이번 변경은 건너뛰고 다음 변경을 기다린다 (#135)
+                    print(f"== 전체 코퍼스 빌드를 건너뜀: {exc}", flush=True)
+                    previous = snapshot(ROOT, ignore=watch_ignore)
+                    continue
             status = run_command(build_command, ROOT)
             if status != 0 and hasattr(run_command, "last_log"):
                 register_failure_issue(
@@ -1128,7 +1151,7 @@ def main(argv: Iterable[str] | None = None) -> int:
                     run_command.last_elapsed,
                 )
             if status == 0 and build_is_corpus and not args.no_report:
-                snapshot_dir = resolve_snapshot(args.snapshot)
+                snapshot_dir = resolve_snapshot(args.snapshot)  # selected_build 가 방금 찾은 경로라 여기서는 있다
                 if update_readme_corpus_report(
                     ROOT / "README.md",
                     snapshot_dir,

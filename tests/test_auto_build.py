@@ -516,6 +516,15 @@ with tempfile.TemporaryDirectory() as td:
     assert "| 헌재결정례 | 1 | 1/1 |" in report
     assert "| licbyl 목록 | 1 | 0/0 | 1/1 | — |" in report
     assert "licbyl은 목록 XML만 있어 본문 분석을 하지 않습니다." in report
+    # 분할 수는 상수가 아니다 (#200): 빌드 로그가 없으면 분할 문장이 없고,
+    # 빌드 로그의 감사 줄을 더했으면 첫 줄(법령) 뒤의 줄 수를 쓴다
+    assert "16개 분할" not in report and "분할 빌드의 합계" not in report
+    blog = corpus_out / "build.log"
+    blog.write_text("axiom audit ok: 12 declarations\n" + "axiom audit ok: 5 declarations\n" * 3, encoding="utf-8")
+    assert auto_build.update_readme_corpus_report(
+        readme, Path("/data/snap/2026-12-09"), corpus_out, completed_date="2026-12-11", build_log=blog)
+    report_log = readme.read_text(encoding="utf-8")
+    assert "자치법규는 3개 분할 빌드의 합계라" in report_log, report_log[-800:]
 
 with tempfile.TemporaryDirectory() as td:
     corpus_out = Path(td)
@@ -574,10 +583,15 @@ assert auto_build.mode_command("guide", {"docs/guide/ko/test.md"}) == [
     "scripts/guide_check.py",
     "--strict",
 ]
-assert auto_build.mode_command("auto", {"lean/KLawC/Core.lean"})[0:2] == [
+assert auto_build.mode_command("auto", {"lean/KLawC/Examples/Yaksa.lean"})[0:2] == [
     "bash",
     "scripts/lake_gate.sh",
 ]
+# 결과에 닿는 파일은 전체 코퍼스 (#135): 커널, 파이프라인 모듈, 의존성, 툴체인
+for _name in ("lean/KLawC/Core.lean", "lean/KLawC/Theories/Fit.lean", "ksem/analysis.py", "ksem/knp.py",
+              "ksem/kfine.py", "ksem/_ksem_fast.c", "requirements.txt", "lean-toolchain", "compiler/resolve.py"):
+    assert auto_build.mode_command("auto", {_name}) == ["__KLAW_CORPUS__"], _name
+assert auto_build.mode_command("auto", {"scripts/render_review.py"}) == ["bash", "scripts/check.sh"]
 assert auto_build.mode_command("auto", {"docs/guide/ko/test.md"}) == [
     "python3",
     "scripts/guide_check.py",
