@@ -20,6 +20,7 @@ sources:
   - lean/KLawC/Core/Cap.lean
   - lean/KLawC/Core/Deleg.lean
   - lean/KLawC/Core/Calendar.lean
+  - lean/KLawC/Core/Period.lean
   - lean/KLawC/Core/Readings.lean
   - lean/KLawC/Core/OpenTexture.lean
   - lean/KLawC/Theories/Fit.lean
@@ -62,6 +63,7 @@ lean/KLawC/
 │   ├── Cap.lean           위임 한도
 │   ├── Deleg.lean         위임 근거 대조
 │   ├── Calendar.lean      그레고리력 날짜
+│   ├── Period.lean        기간 계산 (민법 제157조~제160조)
 │   ├── Readings.lean      '모든 읽기', '어떤 읽기'
 │   └── OpenTexture.lean   열린 개념 (opaque 허용 유일한 파일)
 ├── Theories/              한 번 증명해 두는 일반 정리
@@ -206,6 +208,21 @@ klaw 의미 검사의 중심입니다(3장, 9장).
 ## Core/Calendar.lean — 그레고리력 날짜
 
 7장 7절의 `invalidDate`에 씁니다. `leap`(윤년), `daysIn`(달마다 날 수, 재귀 없는 match), `Date.valid`, 정리 `valid_false_of_month`, `valid_false_of_gt`. 생성 모듈 `Dates.lean`은 원문에 나온 날짜마다 `Date.valid y m d = false`를 `decide`로 닫습니다.
+
+## Core/Period.lean — 기간 계산 (민법 제157조~제160조)
+
+7장의 `effectiveDate`·`validityExpired`에 씁니다. `Day`(연, 월, 일), `succ`(다음 날), `pred`(전날), `addDays`, `shiftMonths`(n개월 뒤 해당한 날, 그 달에 없을 수 있음), `monthEnd`(제160조②③), `expiry`(기간의 말일), `elapsedDay`("공포 후 n 단위가 경과한 날" = 초일을 빼고 센 기간의 말일 다음 날), `lastDay`(초일 산입 여부 `zeroHour`를 읽기로 받음), `before`(날짜 순서).
+
+| 정리 | 뜻 |
+|---|---|
+| `succ_valid` | 달력에 있는 날의 다음 날도 달력에 있다 |
+| `succ_pred` | 전날의 다음 날은 그 날이다(서기 1년 뒤) |
+| `elapsed_days` | "n일이 경과한 날"은 공포일의 n+1일 뒤 |
+| `elapsed_months_of_exists` | 해당일이 있으면 "n개월이 경과한 날"은 기산일의 n개월 뒤 해당일 |
+| `elapsed_months_of_missing` | 해당일이 없으면 그 달 말일의 다음 날(제160조③) |
+| `elapsed_years` | 연은 12n개월 |
+
+제161조(말일이 공휴일이면 다음 날)는 행위 기한의 규정이라 시행일 계산에 넣지 않습니다. 생성 모듈 `Periods.lean`은 어긋난 법령마다 정리 하나를 `decide`로 닫습니다.
 
 ## Core/Readings.lean — 읽기는 매개변수
 
