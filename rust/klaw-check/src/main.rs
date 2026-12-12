@@ -213,6 +213,13 @@ fn main() {
         write_obj(&mut fo, &f);
         nfaults += 1;
     }
+    // 3b. 문언 신호 (signal_faults, #142)
+    for l in &ck.laws {
+        for f in &l.signals {
+            write_obj(&mut fo, f);
+            nfaults += 1;
+        }
+    }
     // 4. 인용
     let jidx: Option<Vec<usize>> = a.junyong_idx.as_ref().map(|p| {
         let mut v = vec![];
