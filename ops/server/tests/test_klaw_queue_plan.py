@@ -44,14 +44,16 @@ class Plan(unittest.TestCase):
                 self.assertIn(0, kq.plan(rand_jobs(r, 6), [], MEM, CPU, fixed, 0.01).values())
 
     def test_near_optimal(self):
-        """같은 우선순위 6개: 모든 순서를 다 놓아 본 것과 견준다."""
+        """같은 우선순위 6개: 끝 시각의 합(평균 대기)을 모든 순서를 다 놓아 본 것과 견준다."""
         r, worst = random.Random(3), 1.0
         for _ in range(12):
             jobs = rand_jobs(r, 6)
             for j in jobs:
                 j.cls = 5
-            best = min(kq.place(o, [], MEM, CPU)[1][0] for o in itertools.permutations(jobs))
-            worst = max(worst, check(jobs, kq.plan(jobs, [], MEM, CPU, budget_s=5)) / best)
+            best = min(kq.place(o, [], MEM, CPU)[1][0][0] for o in itertools.permutations(jobs))
+            got = kq.plan(jobs, [], MEM, CPU, budget_s=5)
+            check(jobs, got)
+            worst = max(worst, sum(got[j.id] + j.dur for j in jobs) / best)
         self.assertLessEqual(worst, 1.02)
 
     def test_lower_class_never_delays_higher(self):
@@ -90,6 +92,13 @@ class Estimate(unittest.TestCase):
         self.assertEqual(kq.estimate(dict(t, heavy=True), h)[1], 44 * G)        # 코퍼스 빌드는 늘 --mem
         self.assertEqual(kq.estimate(dict(t, mem=2 * G), h)[1], 2 * G)
 
+    def test_default_duration(self):
+        """기록이 없을 때: 코퍼스 빌드만 4시간, 측정은 heavy 라도 10분(SJF 순서를 부풀리지 않게)."""
+        t = {"mem": 8 * G, "cpu": None, "heavy": True}
+        self.assertEqual(kq.estimate(dict(t, name="릴리스 빌드 develop"), [])[0], kq.DEFAULT_HEAVY_DUR)
+        self.assertEqual(kq.estimate(dict(t, name="#147 PG+ES 측정"), [])[0], kq.DEFAULT_DUR)
+        self.assertEqual(kq.estimate(dict(t, name="x", build=True), [])[0], kq.DEFAULT_HEAVY_DUR)
+
     def test_size(self):
         self.assertEqual([kq.parse_size(x) for x in ("36G", "1.5G", "512M", "44GiB")], [36 * G, 3 * G // 2, G // 2, 44 * G])
 
@@ -99,8 +108,22 @@ def report():
     c = lambda i: J(f"check{i}", 140, 7 * G, 2.3, seq=i)
     jobs = [c(i) for i in range(9)] + [J("link1", 510, 8 * G, 1), J("link2", 510, 8 * G, 1), J("dot", 510, 16 * G, 1),
             J("rust", 600, 4 * G, 3), J("pilot", 60, 6 * G, 4), J("audit", 600, 16 * G, 1, heavy=True)]
-    serial, st = sum(j.dur for j in jobs), kq.plan(jobs, [], MEM, CPU)
-    print(f"한 번에 하나: {serial / 60:.0f}분, 겹쳐 돌리기: {check(jobs, st) / 60:.0f}분")
+    def show(label, st):
+        print(f"{label}: 전체 {check(jobs, st) / 60:.0f}분, 평균 끝 {sum(st[j.id] + j.dur for j in jobs) / len(jobs) / 60:.1f}분")
+    t, fifo = 0.0, {}
+    for j in jobs:
+        fifo[j.id], t = t, t + j.dur
+    show("한 번에 하나(도착 순)", fifo)
+    show("겹쳐 돌리기 + 짧은 일 먼저", kq.plan(jobs, [], MEM, CPU))
+    # 비교: 전체 끝 시각만 줄이는 목적(290e0a5)
+    best = None
+    for k in (lambda j: -j.dur, lambda j: -j.mem, lambda j: 0):
+        o = sorted(jobs, key=lambda j: (k(j), j.seq))
+        st = kq.place(o, [], MEM, CPU)[0]
+        m = check(jobs, st)
+        if best is None or m < best[0]:
+            best = (m, st)
+    show("겹쳐 돌리기 + 긴 일 먼저(전체 끝 최소)", best[1])
 
 
 if __name__ == "__main__":
