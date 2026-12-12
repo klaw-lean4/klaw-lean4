@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """klaw-queue 배치 시험 (#241). 자원 한도와 겹침 금지를 지키는지, 작은 입력에서 최적과 얼마나 먼지 본다.
   python3 -I ops/server/tests/test_klaw_queue_plan.py [--report]"""
-import importlib.machinery, importlib.util, itertools, random, sys, unittest
+import importlib.machinery, importlib.util, itertools, os, random, sys, unittest
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -201,6 +201,111 @@ class Elastic(unittest.TestCase):
             self.assertLessEqual(e["res_cpu"] + sum(x["res_cpu"] for x in run), CPU + 1e-6)
         self.assertEqual((e["res_mem"], e["res_cpu"]), (MEM, CPU))
         self.assertLess(longest, 600)
+
+
+def dy(i, res, claim, used=0, start=0, first=1, mem=None):
+    return {"id": i, "claim": int(claim * G), "mem": int((mem or claim) * G), "res_mem": int(res * G), "used": int(used * G),
+            "start": start, "start_mem": int(first * G), "res_cpu": 1.0}
+
+
+class Lease(unittest.TestCase):
+    """메모리 몫의 동적 배분 (#262)."""
+
+    def test_safe_matches_brute_force(self):
+        def brute(jobs, cap):
+            for o in itertools.permutations(jobs):
+                free = cap - sum(a for a, _ in jobs)
+                for a, c in o:
+                    if free < 0 or c - a > free:
+                        break
+                    free += a
+                else:
+                    return True
+            return False
+        r, seen = random.Random(11), set()
+        for _ in range(3000):
+            js = [(a, a + r.randint(0, 20)) for a in (r.randint(1, 14) for _ in range(r.randint(1, 5)))]
+            got = kq.safe([dy(i, a, c, a) for i, (a, c) in enumerate(js)], 36 * G)
+            self.assertEqual(got, brute(js, 36))
+            seen.add(got)
+        self.assertEqual(seen, {True, False})
+
+    def test_lease(self):
+        L = lambda me, others=(), contended=True: tuple(x // G for x in kq.lease(me, list(others), contended, MEM)[:2])
+        self.assertEqual(L(dy(1, 4, 16, 1), contended=False), (16, 16))             # 혼자면 최대치까지
+        self.assertEqual(L(dy(1, 16, 16, 1)), (3, 16))                              # 기다리는 일이 있으면 사용량 + 2G
+        self.assertEqual(L(dy(1, 3, 16, 12)), (15, 16))                             # 자라면 늘린다(12 + 12/4)
+        self.assertEqual(L(dy(1, 10, 30, 10, start=1), [dy(2, 22, 30, 22)]), (10, 30))   # 안전한 순서가 깨지면 그대로
+        self.assertEqual(L(dy(1, 7, 7, 6.8, mem=16)), (8, 16))                      # 실측 최대치가 빗나가면 --mem 으로
+        self.assertGreaterEqual(kq.lease(dy(1, 8, 30, 12), [dy(2, 30, 30, 30)], True, MEM)[0], 8 * G)
+
+    def test_slots(self):
+        S = kq.next_slots
+        self.assertEqual(S(4, 4, 3, {}, 12), 5)                        # 다 찼고 기다리면 하나 늘린다
+        self.assertEqual(S(4, 2, 3, {}, 12), 4)                        # 덜 찼으면 늘려도 소용없다
+        self.assertEqual(S(4, 4, 0, {}, 12), 4)
+        self.assertEqual(S(12, 12, 5, {}, 12), 12)
+        self.assertEqual(S(8, 6, 5, {"memory": 25}, 12), 3)            # 압력이 높으면 도는 수의 절반
+        self.assertEqual(S(1, 1, 5, {"io": 90}, 12), 1)
+        self.assertEqual(S(4, 4, 3, {"cpu": 95}, 12), 4)               # CPU 가 붐비면 늘리지 않는다
+
+    def test_cpu_lease(self):
+        self.assertEqual(kq.cpu_lease(3, None, True), 3)
+        self.assertEqual(kq.cpu_lease(3, 1.0, False), 3)
+        self.assertAlmostEqual(kq.cpu_lease(3, 1.0, True), 1.2)
+        self.assertEqual(kq.cpu_lease(3, 9, True), 3)
+        self.assertEqual(kq.cpu_lease(3, 0, True), 0.5)
+
+    def test_start_mem(self):
+        h = [{"rc": 0, "anon": 4 * G}] * 3
+        self.assertEqual(kq.start_mem({}, [], 16 * G), 4 * G)
+        self.assertEqual(kq.start_mem({}, [], 3 * G), 3 * G)
+        self.assertAlmostEqual(kq.start_mem({}, h, 7 * G) / G, 4.9, places=2)
+        self.assertEqual(kq.start_mem({"min_mem": 9 * G}, [], 9 * G), 9 * G)
+        self.assertEqual(kq.start_mem({"exclusive": True}, [], MEM), MEM)
+
+    def simulate(self, specs, dynamic):
+        """(모두 끝난 시각, 쥔 메모리 합의 최고). specs: [(들어온 때, 걸리는 초, 최대치 G, 실제 최고 G, 자라는 꼴)].
+        몫이 모자라면 그 일은 memory.high 에 걸린 것처럼 나아가지 못한다. 1초에 한 걸음."""
+        wait, run, t, peak = [dict(dy(i, 0, s[2]), spec=s, done=0) for i, s in enumerate(specs)], [], 0, 0
+        while wait or run:
+            here = [w for w in wait if w["spec"][0] <= t]
+            for w in here:
+                first = min(w["claim"], 4 * G) if dynamic else w["claim"]
+                new = dict(w, res_mem=first, start_mem=first, start=t)
+                if len(run) < 12 and kq.fits_budget(run, first, 0, MEM, 99) and kq.safe([*run, new], MEM):
+                    wait.remove(w)
+                    run.append(new)
+            for j in run:
+                _, dur, _, top, shape = j["spec"]
+                x = (j["done"] + 1) / dur
+                want = int(top * G * {"일찍": min(1, x * 8), "고르게": x, "늦게": max(0.1, (x - 0.8) * 5)}[shape])
+                j["used"] = min(want, j["res_mem"])     # 몫까지는 차오르고 거기서 느려진다
+                j["done"] += want <= j["res_mem"]
+                if dynamic:
+                    j["res_mem"], j["claim"], _ = kq.lease(j, [o for o in run if o is not j], bool(wait), MEM)
+                total = sum(map(kq.held, run))
+                self.assertLessEqual(total, MEM)
+                peak = max(peak, total)
+            run = [j for j in run if j["done"] < j["spec"][1]]
+            t += 1
+            self.assertLess(t, 20000, f"멈춤: 기다림 {len(wait)}, 도는 일 " + str([(j["start"], *(round(j[k] / G, 2) for k in ("res_mem", "used", "claim")), j["spec"]) for j in run]))
+        return t, peak
+
+    def test_no_overflow_no_deadlock_and_faster(self):
+        """무작위로 자라는 일들: 예산을 넘지 않고, 모두 끝나고, 시작할 때의 예약을 지키는 방식보다 빠르다."""
+        r, ratio = random.Random(12), []
+        for _ in range(40):
+            specs = []
+            for _ in range(r.randint(4, 14)):
+                claim = r.choice([8, 16, 16, 24, 36])
+                specs.append((r.randint(0, 200), r.choice([60, 150, 400, 900]), claim,
+                              claim * r.choice([0.1, 0.3, 0.3, 0.6, 1.0]), r.choice(["일찍", "고르게", "늦게"])))
+            ratio.append(self.simulate(specs, True)[0] / self.simulate(specs, False)[0])
+        mean = sum(ratio) / len(ratio)
+        if os.environ.get("REPORT"):
+            print(f"전체 시간 비(동적/고정): 평균 {mean:.2f}, 최소 {min(ratio):.2f}, 최대 {max(ratio):.2f}")
+        self.assertLess(mean, 0.8)
 
 
 if __name__ == "__main__":

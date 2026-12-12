@@ -94,5 +94,15 @@ until_mem 1024 "작은 일이 끝난 뒤 다시 오르지 않음"
 wait; [ ! -e "$(cat "$T/gp")" ] || bad "끝난 일의 몫 파일이 남음"
 "$Q" --name t -- sh -c '[ -z "${KLAW_GRANT:-}" ]' 2>/dev/null || bad "탄력 아닌 일에 몫을 줌"
 unset QUEUE_RAISE_SEC
+# 슬롯: 자원이 남아도 정한 수까지만 돌고, auto 로 되돌리면 다시 겹친다 (#262)
+reset
+"$Q" --slots 0 2>/dev/null; [ $? -eq 2 ] || bad "--slots 0 을 받음"
+"$Q" --slots 1 > /dev/null
+"$Q" --mem 64M --cpu 1 --name a -- sh -c "$(job a 4)" 2>/dev/null & sleep 1
+"$Q" --status | grep -q "동시에 1개까지(고정), 지금 1개" || bad "슬롯이 상태에 없음: $("$Q" --status)"
+"$Q" --no-wait --mem 64M --cpu 1 --name b -- true 2>/dev/null; [ $? -eq 75 ] || bad "슬롯을 넘겨 돌림"
+"$Q" --slots auto > /dev/null
+"$Q" --no-wait --mem 64M --cpu 1 --name b -- true 2>/dev/null || bad "auto 로 되돌린 뒤에도 막힘"
+wait
 [ $fail -eq 0 ] && echo "klaw-queue 시험 ok"
 exit $fail
