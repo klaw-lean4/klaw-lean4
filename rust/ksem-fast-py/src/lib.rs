@@ -9,6 +9,7 @@ use pyo3::exceptions::{PyIndexError, PyKeyError, PyRuntimeError, PyTypeError, Py
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PySequence, PyString, PyTuple};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 const MAX_K: usize = 16;
@@ -133,8 +134,13 @@ fn init_sem(
     Ok(())
 }
 
+/// 위치마다 가능한 품사 번호들.
+type TagTable = Vec<Vec<usize>>;
+/// 파이썬 격자의 원래 칸들(어간을 꺼낼 때 다시 읽습니다).
+type Cells<'py> = Vec<Bound<'py, PyAny>>;
+
 /// 격자를 읽어 품사 번호 표와 원래 칸(어간을 꺼내려고)을 돌려줍니다.
-fn read_lattice<'py>(g: &Grammar, lat: &Bound<'py, PyAny>) -> PyResult<(Vec<Vec<usize>>, Vec<Bound<'py, PyAny>>)> {
+fn read_lattice<'py>(g: &Grammar, lat: &Bound<'py, PyAny>) -> PyResult<(TagTable, Cells<'py>)> {
     if !(lat.is_instance_of::<PyList>() || lat.is_instance_of::<PyTuple>()) {
         return Err(PyTypeError::new_err("lattice must be a list or tuple"));
     }
@@ -175,7 +181,7 @@ fn stem<'py>(cells: &[Bound<'py, PyAny>], m: usize, j: usize) -> PyResult<Bound<
 }
 
 /// 차트를 만들고, 파싱되면 공유 포리스트를, 아니면 `best_prefix`를 돌려줍니다.
-fn run<'py>(st: &State, lat: &Bound<'py, PyAny>, start: i64) -> PyResult<(Result<Dag, usize>, Vec<Bound<'py, PyAny>>, usize)> {
+fn run<'py>(st: &State, lat: &Bound<'py, PyAny>, start: i64) -> PyResult<(Result<Dag, usize>, Cells<'py>, usize)> {
     let (tags, cells) = read_lattice(&st.g, lat)?;
     if start < 0 || start as usize >= st.g.num_syms {
         return Err(PyValueError::new_err("start_sym out of range"));
@@ -224,10 +230,20 @@ fn parse_dag<'py>(py: Python<'py>, lat: &Bound<'py, PyAny>, start: i64) -> PyRes
 // 해시 콘싱한 의미값
 // ---------------------------------------------------------------------------
 
-type Vid = u32;
+/// 해시 콘싱한 의미값의 번호. 같은 번호면 파이썬에서도 같은 값이다.
+/// 기호·항목 노드 번호(`usize`)와 섞이지 않게 newtype 으로 둔다.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct Vid(u32);
+
+impl Vid {
+    fn ix(self) -> usize {
+        self.0 as usize
+    }
+}
 
 enum Val {
-    Tup(Vec<Vid>),
+    /// 튜플은 자식 번호 배열. 여러 곳에서 함께 읽으므로 `Rc` 로 나눠 가진다(복사 없이 빌림 검사기를 통과).
+    Tup(Rc<[Vid]>),
     /// 튜플이 아닌 파이썬 값. str 이면 내용도 둔다.
     Obj(Py<PyAny>, Option<String>),
 }
@@ -235,7 +251,7 @@ enum Val {
 struct Vals<'py> {
     py: Python<'py>,
     vals: Vec<Val>,
-    tup_ix: HashMap<Vec<Vid>, Vid>,
+    tup_ix: HashMap<Rc<[Vid]>, Vid>,
     obj_ix: HashMap<isize, Vec<Vid>>,
     repr: Vec<Option<Box<[u8]>>>,
     mat: Vec<Option<Py<PyAny>>>,
@@ -250,9 +266,8 @@ enum R {
 
 impl<'py> Vals<'py> {
     fn new(py: Python<'py>) -> Self {
-        let mut v = Vals { py, vals: vec![], tup_ix: HashMap::new(), obj_ix: HashMap::new(), repr: vec![], mat: vec![], empty: 0 };
-        v.empty = v.push(Val::Tup(vec![]));
-        v.tup_ix.insert(vec![], v.empty);
+        let mut v = Vals { py, vals: vec![], tup_ix: HashMap::new(), obj_ix: HashMap::new(), repr: vec![], mat: vec![], empty: Vid(0) };
+        v.empty = v.tup(&[]);
         v
     }
 
@@ -260,15 +275,16 @@ impl<'py> Vals<'py> {
         self.vals.push(x);
         self.repr.push(None);
         self.mat.push(None);
-        (self.vals.len() - 1) as Vid
+        Vid((self.vals.len() - 1) as u32)
     }
 
     fn tup(&mut self, es: &[Vid]) -> Vid {
         if let Some(&v) = self.tup_ix.get(es) {
             return v;
         }
-        let v = self.push(Val::Tup(es.to_vec()));
-        self.tup_ix.insert(es.to_vec(), v);
+        let rc: Rc<[Vid]> = es.into();
+        let v = self.push(Val::Tup(Rc::clone(&rc)));
+        self.tup_ix.insert(rc, v);
         v
     }
 
@@ -284,7 +300,7 @@ impl<'py> Vals<'py> {
         let h = o.hash()?;
         if let Some(cands) = self.obj_ix.get(&h) {
             for &c in cands {
-                if let Val::Obj(co, _) = &self.vals[c as usize] {
+                if let Val::Obj(co, _) = &self.vals[c.ix()] {
                     let cb = co.bind(self.py);
                     if cb.is(o) || cb.eq(o)? {
                         return Ok(c);
@@ -303,9 +319,10 @@ impl<'py> Vals<'py> {
         self.obj(&o)
     }
 
-    fn elems(&self, v: Vid) -> Option<&[Vid]> {
-        match &self.vals[v as usize] {
-            Val::Tup(es) => Some(es),
+    /// 튜플이면 자식 번호들(`Rc` 를 복제하므로 값 복사가 없다).
+    fn elems(&self, v: Vid) -> Option<Rc<[Vid]>> {
+        match &self.vals[v.ix()] {
+            Val::Tup(es) => Some(Rc::clone(es)),
             _ => None,
         }
     }
@@ -322,39 +339,39 @@ impl<'py> Vals<'py> {
     }
 
     fn materialize(&mut self, v: Vid) -> PyResult<Bound<'py, PyAny>> {
-        if let Some(o) = &self.mat[v as usize] {
+        if let Some(o) = &self.mat[v.ix()] {
             return Ok(o.bind(self.py).clone());
         }
-        let o = match &self.vals[v as usize] {
+        let o = match &self.vals[v.ix()] {
             Val::Obj(o, _) => o.bind(self.py).clone(),
             Val::Tup(es) => {
-                let es = es.clone();
+                let es = Rc::clone(es);
                 let mut kids = Vec::with_capacity(es.len());
-                for c in es {
+                for &c in es.iter() {
                     kids.push(self.materialize(c)?);
                 }
                 PyTuple::new(self.py, kids)?.into_any()
             }
         };
-        self.mat[v as usize] = Some(o.clone().unbind());
+        self.mat[v.ix()] = Some(o.clone().unbind());
         Ok(o)
     }
 
     fn ensure_repr(&mut self, v: Vid) -> PyResult<()> {
-        if self.repr[v as usize].is_some() {
+        if self.repr[v.ix()].is_some() {
             return Ok(());
         }
-        let r: Vec<u8> = match &self.vals[v as usize] {
+        let r: Vec<u8> = match &self.vals[v.ix()] {
             Val::Obj(o, _) => o.bind(self.py).repr()?.to_str()?.as_bytes().to_vec(),
             Val::Tup(es) => {
-                let es = es.clone();
+                let es = Rc::clone(es);
                 let mut b = vec![b'('];
                 for (i, &c) in es.iter().enumerate() {
                     self.ensure_repr(c)?;
                     if i > 0 {
                         b.extend_from_slice(b", ");
                     }
-                    b.extend_from_slice(self.repr[c as usize].as_ref().unwrap());
+                    b.extend_from_slice(self.repr[c.ix()].as_ref().unwrap());
                 }
                 if es.len() == 1 {
                     b.push(b',');
@@ -363,12 +380,12 @@ impl<'py> Vals<'py> {
                 b
             }
         };
-        self.repr[v as usize] = Some(r.into_boxed_slice());
+        self.repr[v.ix()] = Some(r.into_boxed_slice());
         Ok(())
     }
 
     fn is_str(&self, v: Vid) -> Option<&str> {
-        match &self.vals[v as usize] {
+        match &self.vals[v.ix()] {
             Val::Obj(_, Some(s)) => Some(s),
             _ => None,
         }
@@ -432,7 +449,6 @@ struct Eval<'a, 'py> {
 impl<'a, 'py> Eval<'a, 'py> {
     fn np_str(&mut self, sb: &mut String, v: Vid, top_req: bool) -> PyResult<bool> {
         if let Some(es) = self.v.elems(v) {
-            let es = es.to_vec();
             if es.is_empty() {
                 return Ok(false);
             }
@@ -531,7 +547,6 @@ impl<'a, 'py> Eval<'a, 'py> {
 
     fn args_tail(&mut self, args: Vid, tail: Vid) -> PyResult<R> {
         let Some(es) = self.v.elems(args) else { return Ok(R::Skip) };
-        let es = es.to_vec();
         let mut sb = String::new();
         for (i, &a) in es.iter().enumerate() {
             if i > 0 {
@@ -554,7 +569,7 @@ impl<'a, 'py> Eval<'a, 'py> {
     }
 
     fn apply(&mut self, ri: usize, kids: Vid) -> PyResult<R> {
-        let ks = self.v.elems(kids).map(|x| x.to_vec()).unwrap_or_default();
+        let ks: Rc<[Vid]> = self.v.elems(kids).unwrap_or_else(|| Rc::from(Vec::new()));
         let n = ks.len();
         Ok(match self.sem.op[ri] {
             OP_EMPTY => R::V(self.v.empty),
@@ -580,7 +595,6 @@ impl<'a, 'py> Eval<'a, 'py> {
                     return Ok(R::Skip);
                 }
                 let Some(ps) = self.v.elems(ks[0]) else { return Ok(R::Skip) };
-                let ps = ps.to_vec();
                 let mut v = self.v.tup(&[self.k.leaf, ks[1]]);
                 for &p in ps.iter().rev() {
                     let Some(pe) = self.v.elems(p) else { return Ok(R::Skip) };
@@ -686,8 +700,8 @@ impl<'a, 'py> Eval<'a, 'py> {
                 }
                 let mut idx: Vec<usize> = (b..e).collect();
                 idx.sort_by(|&x, &y| {
-                    let rx = self.v.repr[uniq[x].vid as usize].as_ref().unwrap();
-                    let ry = self.v.repr[uniq[y].vid as usize].as_ref().unwrap();
+                    let rx = self.v.repr[uniq[x].vid.ix()].as_ref().unwrap();
+                    let ry = self.v.repr[uniq[y].vid.ix()].as_ref().unwrap();
                     rx.cmp(ry).then(x.cmp(&y))
                 });
                 for &i in idx.iter().take(rem) {
@@ -705,7 +719,7 @@ impl<'a, 'py> Eval<'a, 'py> {
         let mut uniq = Vec::new();
         let mut kth: Option<i64> = None;
         for (i, &c) in costs.iter().enumerate() {
-            if kth.map_or(false, |k| c > k) {
+            if kth.is_some_and(|k| c > k) {
                 break;
             }
             let R::V(v) = f(self, i)? else { continue };
@@ -842,7 +856,9 @@ impl<'a, 'py> Eval<'a, 'py> {
     }
 
     fn eval_sym_inner(&mut self, sid: usize) -> PyResult<Vec<CV>> {
-        let edges = self.dag.sym_nodes[sid].clone();
+        // `self.dag` 는 `&'a Dag` 라 참조만 꺼내 쓰면 `self` 를 빌리지 않는다(복제 불필요).
+        let dag: &'a Dag = self.dag;
+        let edges = &dag.sym_nodes[sid];
         if edges.len() == 1 {
             let (ri, iid) = edges[0];
             let rc = self.sem.cost[ri];
@@ -868,7 +884,7 @@ impl<'a, 'py> Eval<'a, 'py> {
             }
         }
         let mut cands: Vec<(i64, usize, usize, Vid)> = Vec::new();
-        for &(ri, iid) in &edges {
+        for &(ri, iid) in edges {
             let rc = self.sem.cost[ri];
             match iid {
                 None => cands.push((rc, ri, 0, self.v.empty)),
@@ -904,7 +920,7 @@ fn parse_eval<'py>(py: Python<'py>, lat: &Bound<'py, PyAny>, start: i64) -> PyRe
         leaf: v.s("leaf")?, of: v.s("of")?, md: v.s("mod")?, gen: v.s("gen")?, and: v.s("and")?, or: v.s("or")?,
         adv: v.s("ADV")?, cond: v.s("COND")?, exc: v.s("EXC")?, obj: v.s("OBJ")?, dat: v.s("DAT")?,
         ins: v.s("INS")?, nom: v.s("NOM")?, top: v.s("TOP")?, com: v.s("COM")?,
-        or_words: [0; 5], rule_tag: vec![],
+        or_words: [Vid(0); 5], rule_tag: vec![],
     };
     for (i, w) in ["또는", "혹은", "이나", "나", "이든"].iter().enumerate() {
         kk.or_words[i] = v.obj(&PyString::new(py, w).into_any())?;

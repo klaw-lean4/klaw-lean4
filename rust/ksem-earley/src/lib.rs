@@ -25,17 +25,43 @@ impl Default for Limits {
     }
 }
 
+/// 문법·격자가 상한이나 모양을 어길 때. 잘라 내지 않고 이 오류로 알린다.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
+    /// 기호 수가 0이거나 64를 넘음(마스크가 `u64`).
     NumSyms,
+    /// `Elems`/`Args` 기호 번호가 범위 밖.
     SpecialSym,
+    /// 규칙이 없거나 `Limits::max_rules` 를 넘음.
     Rules,
+    /// 이 번호의 규칙: 좌변이 범위 밖이거나 우변이 `Limits::max_rhs` 를 넘음.
     RuleShape(usize),
+    /// 이 번호의 규칙: 우변 기호가 범위 밖.
     RhsSym(usize),
+    /// 어절 수가 `Limits::max_len` 을 넘음(값은 받은 어절 수).
     LatticeLen(usize),
+    /// 시작 기호가 범위 밖.
     StartSym,
+    /// 이 위치 어절의 품사 번호가 범위 밖.
     TagId(usize),
 }
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::NumSyms => write!(f, "기호 수가 범위 밖(1..=64)"),
+            Error::SpecialSym => write!(f, "Elems/Args 기호 번호가 범위 밖"),
+            Error::Rules => write!(f, "규칙 수가 범위 밖"),
+            Error::RuleShape(r) => write!(f, "규칙 {r}: 좌변이나 우변 길이가 범위 밖"),
+            Error::RhsSym(r) => write!(f, "규칙 {r}: 우변 기호가 범위 밖"),
+            Error::LatticeLen(n) => write!(f, "어절 {n}개: 상한을 넘음"),
+            Error::StartSym => write!(f, "시작 기호가 범위 밖"),
+            Error::TagId(k) => write!(f, "어절 {k}: 품사 번호가 범위 밖"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
 
 #[derive(Clone, Debug)]
 pub struct Rule {
@@ -70,7 +96,7 @@ impl Grammar {
         if num_syms == 0 || num_syms > MAX_SYMS {
             return Err(Error::NumSyms);
         }
-        if elems_sym.map_or(false, |s| s >= num_syms) || args_sym.map_or(false, |s| s >= num_syms) {
+        if elems_sym.is_some_and(|s| s >= num_syms) || args_sym.is_some_and(|s| s >= num_syms) {
             return Err(Error::SpecialSym);
         }
         if rules.is_empty() || rules.len() > limits.max_rules {
@@ -147,8 +173,8 @@ impl<'g> Chart<'g> {
     /// 파싱되지 않았을 때 C판이 돌려주는 값: `Elems`나 `Args`가 `[0, k)`를 덮는 가장 큰 `k`.
     pub fn best_prefix(&self) -> usize {
         for k in (0..=self.n).rev() {
-            if self.g.elems_sym.map_or(false, |s| self.complete_at(s, 0, k))
-                || self.g.args_sym.map_or(false, |s| self.complete_at(s, 0, k))
+            if self.g.elems_sym.is_some_and(|s| self.complete_at(s, 0, k))
+                || self.g.args_sym.is_some_and(|s| self.complete_at(s, 0, k))
             {
                 return k;
             }
@@ -238,11 +264,13 @@ pub fn recognize_with<'g>(g: &'g Grammar, lattice: &[Vec<usize>], start: usize, 
                 b.add(0, ri, 0, 0, None, Some(&mut agenda));
             }
         } else {
-            for id in next_pos_start..b.chart.items.len() {
-                if b.chart.items[id].k == k {
-                    agenda.push(id);
-                }
-            }
+            agenda.extend(
+                b.chart.items[next_pos_start..]
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, it)| it.k == k)
+                    .map(|(i, _)| next_pos_start + i),
+            );
         }
         let mut predicted = 0u64;
         let mut completed = vec![0u64; k + 1];
@@ -456,8 +484,8 @@ pub fn check_certificate(g: &Grammar, lattice: &[Vec<usize>], cert: &[(Item, Jus
                 p < idx && {
                     let ep = &cert[p].0;
                     ep.ri == it.ri && ep.org == it.org && ep.dot + 1 == it.dot && ep.k + 1 == it.k
-                        && r.rhs.get(ep.dot).map_or(false, |&s| {
-                            !g.is_nonterm(s) && lattice.get(ep.k).map_or(false, |cell| cell.contains(&s))
+                        && r.rhs.get(ep.dot).is_some_and(|&s| {
+                            !g.is_nonterm(s) && lattice.get(ep.k).is_some_and(|cell| cell.contains(&s))
                         })
                 }
             }
@@ -465,7 +493,7 @@ pub fn check_certificate(g: &Grammar, lattice: &[Vec<usize>], cert: &[(Item, Jus
                 p < idx && cc < idx && {
                     let (ep, ec) = (&cert[p].0, &cert[cc].0);
                     ep.ri == it.ri && ep.org == it.org && ep.dot + 1 == it.dot && ec.org == ep.k && ec.k == it.k
-                        && g.rules.get(ec.ri).map_or(false, |rc| {
+                        && g.rules.get(ec.ri).is_some_and(|rc| {
                             ec.dot == rc.rhs.len() && r.rhs.get(ep.dot) == Some(&rc.lhs)
                         })
                 }
@@ -589,7 +617,7 @@ pub fn check_closed_with(g: &Grammar, lattice: &[Vec<usize>], start: usize, item
                 }
             }
             Some(&s) => {
-                if lattice.get(it.k).map_or(false, |c| c.contains(&s)) && !has(it.k + 1, it.ri, it.dot + 1, it.org) {
+                if lattice.get(it.k).is_some_and(|c| c.contains(&s)) && !has(it.k + 1, it.ri, it.dot + 1, it.org) {
                     return Err(format!("읽기 빠짐: 항목 {x}"));
                 }
             }
@@ -618,7 +646,7 @@ pub fn lean_closed_tables(g: &Grammar, items: &[Item], n: usize) -> (String, Str
     }
     // 뒤쪽 빈 칸은 잘라 식을 줄인다(getD 가 [] 를 돌려주므로 뜻은 같다).
     fn trim<T: Clone>(v: &mut Vec<Vec<T>>) {
-        while v.last().map_or(false, |x| x.is_empty()) {
+        while v.last().is_some_and(|x| x.is_empty()) {
             v.pop();
         }
     }
