@@ -292,6 +292,30 @@ def stage_ordin_shards(ordin, out, limit):
     return dirs
 
 
+def doc_steps(run, a, snap, law_dirs, law_out, extra):
+    """법령 아닌 원문(헌재·판례·해석례·심판례·조약·별표)을 같은 파이프라인으로 (#258). 법령을 문맥으로 주고 법령 빌드의 규범과 맞댄다.
+    별표·서식의 본문은 법령 XML 안에 있으므로 licbyl 은 법령 원문을 읽는다. 문맥과 경로가 겹치지 않게 심볼릭 링크로 준다."""
+    import kdocs
+    outs = []
+    for kind in kdocs.KINDS:
+        if kind == "licbyl":
+            if not os.path.isdir(os.path.join(snap, kind)):
+                continue
+            raw = os.path.join(os.path.abspath(a.out), "licbyl-src")
+            if os.path.islink(raw):
+                os.remove(raw)
+            os.makedirs(os.path.dirname(raw), exist_ok=True)
+            os.symlink(law_dirs[0], raw)
+        else:
+            raw = corpus_dir(snap, kind)
+        if not raw:
+            continue
+        o = os.path.join(a.out, kind)
+        run.step(f"doc {kind}", klawc_cmd([raw], o, a, context=law_dirs, extra=extra + ["--doc", kind, "--norms-from", law_out]))
+        outs.append(o)
+    return outs
+
+
 def cmd_full(a):
     snap = os.path.abspath(a.snap)
     law_dirs = [d for d in (corpus_dir(snap, c) for c in CORPORA_LAW) if d]
@@ -372,9 +396,10 @@ def cmd_full(a):
             o = os.path.join(a.out, "ordin")
             run.step("ordin", klawc_cmd([ordin], o, a, context=law_dirs[:1], extra=extra + textra))
             ordin_outs.append(o)
+    doc_outs = doc_steps(run, a, snap, law_dirs, law_out, extra) if getattr(a, "docs", True) else []
     if a.lake and not a.no_lean:
         lake_step(run, os.path.join(law_out, "lean"))
-        for o in ordin_outs:
+        for o in ordin_outs + doc_outs:
             lake_step(run, os.path.join(o, "lean"))
     run.finish()
 
@@ -440,6 +465,12 @@ def main(argv=None):
                 action=argparse.BooleanOptionalAction,
                 default=True,
                 help="헌재결정례(detc)를 규범과 대조 (기본: 스냅샷에 있으면 실행)",
+            )
+            p.add_argument(
+                "--docs",
+                action=argparse.BooleanOptionalAction,
+                default=True,
+                help="헌재·판례·해석례·심판례·조약·별표도 문장층·충돌 검사·Lean 까지 (#258, 기본: 스냅샷에 있으면 실행)",
             )
             p.add_argument(
                 "--trty",
