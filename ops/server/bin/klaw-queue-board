@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""빌드 줄 현황판: Discord 채널에 메시지 하나를 고정해 두고 그 메시지만 고친다 (#254).
+
+  klaw-queue-board            계속 지켜보며 바뀔 때마다 고침 (klaw-queue-board.service)
+  klaw-queue-board --print    보낼 내용을 화면에만 출력
+
+POLL 초마다 줄의 상태 파일을 읽고, 보이는 내용이 바뀌었을 때만 PATCH 한다. 경과 시간과 예상 시작은 Discord 의
+상대 시각(<t:…:R>)이라 고치지 않아도 화면에서 흐른다. 줄의 순서나 일에는 손대지 않고, 아무도 멘션하지 않는다.
+HEARTBEAT 초 동안 바뀐 것이 없어도 한 번 고쳐 시각을 새로 찍는다. 그 시각이 오래됐으면 현황판이 멈춘 것이다.
+
+설정 ~/.config/klaw/queue-board.env (health.env 값을 함께 읽음)
+  DCARD_DIR=<Discord 보고 모듈 폴더>(필수)  CHANNEL=build-queue  CATEGORY=자동 알림  REPO=<owner/repo, 번호를 이슈 링크로>
+"""
+import datetime as dt, importlib.machinery, importlib.util, json, os, re, shutil, signal, sys, time
+from pathlib import Path
+
+CFG = Path.home() / ".config/klaw"
+STATE = CFG / "queue-board.json"
+POLL, HEARTBEAT, ETA_SLACK = 5, 300, 120
+MAX_WAIT, MAX_DONE = 20, 6
+GREEN, BLUE, YELLOW, GREY = 0x2EA043, 0x2F81F7, 0xD29922, 0x6E7781
+G = 2 ** 30
+
+
+def env(path):
+    out = {}
+    try:
+        for line in path.read_text().splitlines():
+            k, eq, v = line.partition("=")
+            if eq and not k.lstrip().startswith("#"):
+                out[k.strip()] = v.strip().strip("'\"")
+    except OSError:
+        pass
+    return out
+
+
+def load_queue():
+    """PATH 의 klaw-queue 를 모듈로 읽는다(상태 파일을 읽는 법을 두 번 적지 않으려고). (모듈, 경로, mtime)"""
+    path = os.path.realpath(shutil.which("klaw-queue") or sys.exit("klaw-queue 를 찾을 수 없음"))
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_loader("kq", importlib.machinery.SourceFileLoader("kq", path))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m, path, os.stat(path).st_mtime
+
+
+def snapshot(kq):
+    """줄의 지금 상태. 계획은 새로 세우지 않고, 기다리는 프로세스가 저장해 둔 것(<lock>.plan)을 읽는다."""
+    q = kq.Queue(kq.load_conf())
+    q.setup()
+    with q.mutex():
+        out, run, wait = q.outsider(), q.running(), q.tickets()
+    starts, base = {}, 0
+    try:
+        p = Path(q.lock + ".plan")
+        starts, base = json.loads(p.read_text())["starts"], p.stat().st_mtime
+    except (OSError, ValueError, KeyError):
+        pass
+    done = []
+    try:
+        for line in q.histf.read_text().splitlines()[-MAX_DONE:]:
+            done.append(json.loads(line))
+    except (OSError, ValueError):
+        pass
+    return {"outsider": out, "paused": q.pause.read_text().strip() if q.pause.exists() else "",
+            "running": [{k: r.get(k) for k in ("id", "name", "start", "res_mem", "res_cpu", "used")} for r in run],
+            "waiting": [{"id": t["id"], "name": t["name"], "prio": t["prio"],
+                         "eta": base + starts[t["id"]] if starts.get(t["id"]) else None} for t in wait],
+            "done": done[::-1]}
+
+
+def steady(snap, shown):
+    """조금씩 흔들리는 값은 지난번에 보여 준 값을 그대로 써서 쓸데없이 고치지 않는다. shown 을 고쳐 쓴다."""
+    for t in snap["waiting"]:
+        old = shown.get(t["id"])
+        if t["eta"] and old and abs(old - t["eta"]) < ETA_SLACK:
+            t["eta"] = old
+    shown.clear()
+    shown.update({t["id"]: t["eta"] for t in snap["waiting"] if t["eta"]})
+    return snap
+
+
+def text(name, repo, n=80):
+    """마크다운과 멘션으로 읽히지 않게 하고, #번호는 이슈 링크로 바꾼다."""
+    name = name if len(name) <= n else name[:n - 1] + "…"
+    s = re.sub(r"([\\*_~`|>\[\]()<@])", r"\\\1", name)
+    return re.sub(r"#(\d+)", rf"[#\1](https://github.com/{repo}/issues/\1)", s) if repo else s
+
+
+def span(sec):
+    m, s = divmod(int(sec), 60)
+    h, m = divmod(m, 60)
+    return f"{h}시간 {m}분" if h else f"{m}분 {s}초" if m else f"{s}초"
+
+
+def view(snap, repo="", now=None):
+    """(제목, 색, 본문). 상대 시각은 <t:…:R> 로만 쓴다: 시간이 흐르는 것만으로는 본문이 바뀌지 않아야 한다."""
+    now = now or time.time()
+    run, wait, L = snap["running"], snap["waiting"], []
+    n = len(run) + bool(snap["outsider"])
+    if snap["paused"]:
+        L += [f"⏸️ **새 일을 받지 않는 중**: {text(snap['paused'], '')}", ""]
+    L.append(f"**도는 중 {n}**")
+    if snap["outsider"]:
+        L.append(f"🔒 {text(snap['outsider'], repo)} · 혼자 돎")
+    for r in run:
+        L.append(f"▶️ {text(r['name'], repo)}\n-# <t:{int(r['start'])}:R> 시작 · 메모리 {round((r['used'] or 0) / G)}/{r['res_mem'] / G:.0f} GB")
+    if not n:
+        L.append("-# 없음")
+    L += ["", f"**기다리는 중 {len(wait)}**"]
+    # 예상 시작 순. 예상이 없으면 줄 선 순서 그대로 앞에 둔다.
+    for i, t in enumerate(sorted(wait, key=lambda t: t["eta"] or 0)[:MAX_WAIT], 1):
+        eta = "곧 시작" if not t["eta"] or t["eta"] <= now else f"<t:{int(t['eta'])}:R> 시작 예상"
+        L.append(f"`{i:>2}` {text(t['name'], repo, 60)} · {eta}")
+    if len(wait) > MAX_WAIT:
+        L.append(f"-# 외 {len(wait) - MAX_WAIT}개")
+    if not wait:
+        L.append("-# 없음")
+    if snap["done"]:
+        L += ["", "**최근 끝남**", "-# ✅ 는 종료 코드 0 이라는 뜻입니다. 검사 통과 여부는 로그에서 확인합니다"]
+        for h in snap["done"]:
+            mark = "✅" if h.get("rc") == 0 else f"❌ 종료 코드 {h.get('rc')} ·"
+            L.append(f"{mark} {text(h.get('name', '?'), repo, 60)} · {span(h.get('dur', 0))} · <t:{int(h.get('at', 0))}:R>")
+    title = f"🏗️ 빌드 줄 · 도는 중 {n} · 기다리는 중 {len(wait)}"
+    color = YELLOW if snap["paused"] else BLUE if n else GREEN
+    body = L[0]
+    for line in L[1:]:      # 본문 상한 4096 자. 줄 가운데에서 자르면 링크가 깨지므로 줄 단위로 자른다
+        if len(body) + len(line) > 3900:
+            body += "\n-# …줄임"
+            break
+        body += "\n" + line
+    return title, color, body
+
+
+class Board:
+    def __init__(self, conf):
+        if not conf.get("DCARD_DIR"):
+            sys.exit("queue-board.env 에 DCARD_DIR 이 없음")
+        sys.path.insert(0, conf["DCARD_DIR"])
+        import dcard
+        self.d, self.conf = dcard, conf
+        try:
+            self.st = json.loads(STATE.read_text())
+        except (OSError, ValueError):
+            self.st = {}
+
+    def save(self):
+        tmp = STATE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.st))
+        tmp.replace(STATE)
+
+    def channel(self):
+        """채널을 이름으로 찾고, 없으면 봇만 쓸 수 있게 만든다."""
+        name, d = self.conf.get("CHANNEL") or "build-queue", self.d
+        chans = d.call("GET", f"/guilds/{d.GUILD}/channels")
+        for c in chans:
+            if c["type"] == 0 and c["name"] == name:
+                return c["id"]
+        me, send = d.call("GET", "/users/@me")["id"], 1 << 11
+        body = {"name": name, "type": 0, "topic": "서버 빌드 줄(klaw-queue) 현황. 메시지 하나가 실시간으로 고쳐집니다. 봇만 씁니다.",
+                "permission_overwrites": [
+                    {"id": d.GUILD, "type": 0, "allow": "0", "deny": str(send | 1 << 35 | 1 << 36 | 1 << 38)},
+                    {"id": me, "type": 1, "allow": str(send | 1 << 13 | 1 << 14 | 1 << 16), "deny": "0"}]}
+        cat = next((c for c in chans if c["type"] == 4 and c["name"] == (self.conf.get("CATEGORY") or "자동 알림")), None)
+        if cat:
+            body["parent_id"] = cat["id"]
+        return d.call("POST", f"/guilds/{d.GUILD}/channels", body)["id"]
+
+    def publish(self, title, color, desc, foot="바뀌면 바로 이 메시지를 고칩니다"):
+        emb = {"title": title, "color": color, "description": desc, "footer": {"text": foot},
+               "timestamp": dt.datetime.now(dt.timezone.utc).isoformat()}
+        body = {"content": "", "embeds": [emb], "allowed_mentions": {"parse": []}}
+        if self.st.get("mid"):
+            try:
+                self.d.call("PATCH", f"/channels/{self.st['channel']}/messages/{self.st['mid']}", body)
+                return
+            except RuntimeError as e:
+                if "HTTP 404" not in str(e):
+                    raise           # 메시지가 지워졌을 때만 새로 올린다. 그 밖의 실패로 메시지가 늘어나지 않게
+        self.st = {"channel": self.channel()}
+        self.st["mid"] = self.d.call("POST", f"/channels/{self.st['channel']}/messages", body)["id"]
+        self.save()
+        try:
+            self.d.call("PUT", f"/channels/{self.st['channel']}/pins/{self.st['mid']}")
+        except RuntimeError as e:
+            print(f"고정 실패: {e}", file=sys.stderr, flush=True)
+
+
+def stop(*_):
+    raise SystemExit(0)
+
+
+def main():
+    conf = {**env(CFG / "health.env"), "CHANNEL": "", **env(CFG / "queue-board.env")}
+    repo = conf.get("REPO", "")
+    kq, path, mtime = load_queue()
+    if "--print" in sys.argv:
+        print("\n".join(map(str, view(snapshot(kq), repo))))
+        return
+    board, shown, last, sent, wait = Board(conf), {}, None, 0.0, POLL
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        while True:
+            try:
+                if os.stat(path).st_mtime != mtime:     # 줄 도구가 바뀌면 새 판으로 읽는다
+                    kq, path, mtime = load_queue()
+                v = view(steady(snapshot(kq), shown), repo)
+                if v != last or time.time() - sent >= HEARTBEAT:
+                    board.publish(*v)
+                    last, sent = v, time.time()
+                wait = POLL
+            except Exception as e:      # 네트워크나 상태 파일의 일시 오류로 멈추지 않는다
+                print(f"{type(e).__name__}: {str(e)[:200]}", file=sys.stderr, flush=True)
+                wait = min(wait * 2, 120)
+            time.sleep(wait)
+    finally:
+        if last:
+            try:
+                board.publish(last[0], GREY, last[2], "현황판이 멈췄습니다. 위 내용은 멈추기 전 상태입니다")
+            except Exception:
+                pass
+
+
+if __name__ == "__main__":
+    main()
