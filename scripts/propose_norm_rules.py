@@ -46,11 +46,14 @@ PROMPT = """다음은 대한민국 법령 문장 가운데 파서가 읽지 못�
 """
 
 
+_OK_RX, _FAIL_RX = re.compile(r'"ok": ?true'), re.compile(r'"ok": ?false')  # sem/ 은 공백 없는 JSON 이다
+
+
 def rows(build, want_ok):
     for f in sorted(glob.glob(os.path.join(build, "sem", "*.jsonl"))):
         with open(f, encoding="utf-8") as fh:
             for line in fh:
-                if ('"ok": false' in line) == want_ok:
+                if bool(_FAIL_RX.search(line)) == want_ok:
                     continue
                 r = json.loads(line)
                 if bool(r.get("ok")) == want_ok and r.get("text"):
@@ -122,7 +125,7 @@ def _words(files):
     for f in files:
         with open(f, encoding="utf-8") as fh:
             for line in fh:
-                if '"ok": true' in line:
+                if _OK_RX.search(line):
                     c.update((json.loads(line).get("text") or "").split())
     return c
 

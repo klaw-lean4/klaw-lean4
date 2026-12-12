@@ -71,7 +71,7 @@ def run(*args):
 with tempfile.TemporaryDirectory() as td:
     build, work = os.path.join(td, "b"), os.path.join(td, "w")
     os.makedirs(os.path.join(build, "sem"))
-    row = lambda t, ok, unit="para": json.dumps({"text": t, "ok": ok, "unit": unit, "law": "1", "art": 1000, **({} if ok else {"reason": "grammar"})}, ensure_ascii=False)
+    row = lambda t, ok, unit="para": json.dumps({"text": t, "ok": ok, "unit": unit, "law": "1", "art": 1000, **({} if ok else {"reason": "grammar"})}, ensure_ascii=False, separators=(",", ":"))
     with open(os.path.join(build, "sem", "1.jsonl"), "w", encoding="utf-8") as f:
         f.write("\n".join([row("법인은 분할을 신고하여야 한다", True)] * 30 + [row("위원은 즉시 신고한다", True)] * 30
                           + [row("주식의 분할 또는 병합", False, "item"), row("회사의 분할 또는 합병", False, "item"),
