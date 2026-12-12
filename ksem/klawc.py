@@ -2101,6 +2101,7 @@ def stage_sem(b):
     npj = S.propagate_junyong(laws, b.junyong, b.out, chains)
     print(f"[5b junyong] 치환을 갖춘 준용 {npj}건의 규범을 호출 지점으로 옮김")
     rep = b.rep = S.coverage(total, errs)
+    b.sem_errors = errs
     print(f"[5 sem] 문장·항목 {rep['units']}개 중 {rep['parsed']}개를 IR 로 ({rep['coverage']*100:.2f}%), "
           f"모호 {rep['ambiguous']}개, 캐시 재사용 법령 {cached}, 법령 오류 {len(errs)}  ({time.time()-t0:.0f}초)")
     if b.np_layer is False:
@@ -2274,6 +2275,8 @@ def stage_shards(b):
 
 def stage_state(b):
     """다음 증분 실행이 견줄 state.json 을 쓴다. 모든 단계가 끝난 뒤에만 쓴다."""
+    if getattr(b, "sem_errors", None):  # 실패한 법령이 있으면 다음 증분이 "변경 없음"으로 건너뛰지 않게 남기지 않는다(#299)
+        return
     json.dump(b.cur_state, open(b.state_path, "w", encoding="utf-8"), ensure_ascii=False)
 
 STAGES = [
@@ -2330,7 +2333,13 @@ def run_build(b, stages=STAGES):
     return stopped
 
 def main(argv=None):
-    run_build(Build(make_parser().parse_args(argv)))
+    b = Build(make_parser().parse_args(argv))
+    run_build(b)
+    errs = getattr(b, "sem_errors", None)
+    if errs:  # 법령 하나의 문장층 실패는 분모에서 빠져 커버리지가 그대로 보이므로, 끝까지 돌린 뒤 실패로 끝낸다(#299)
+        print(f"[5 sem] 문장층에서 실패한 법령 {len(errs)}개 (coverage.json law_errors): "
+              + ", ".join(f"{k} {v}" for k, v in sorted(errs.items())[:5]), file=sys.stderr)
+        sys.exit(3)
 
 if __name__ == "__main__":
     main()
