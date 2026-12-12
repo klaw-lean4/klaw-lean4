@@ -5,10 +5,11 @@ lang: ko
 title: 등급과 출력 파일 읽는 법
 summary: 발견 등급 A·B·C·M, 파이프라인·전체/부분 빌드와 원문 유형별 XML 감사의 출력 파일, 과태료 행별 근거 정보, 검토 카드와 원문 대조 검토 흐름을 설명합니다.
 updated: 2026-12-12
-basis_commit: 7e654a0ae39f
+basis_commit: eca5ec68aff8
 sources:
   - docs/REVIEW.md
   - ksem/klawc.py
+  - ksem/kdeleg.py
   - ksem/kbuild.py
   - ksem/source_audit.py
   - ksem/ksemcheck.py
@@ -68,6 +69,7 @@ keywords:
 | `farkas_conflicts.jsonl` | 기한 모순 후보 (C)과 Farkas 승수 `lam` |
 | `brackets.jsonl` | 누진 구간표 형식화 결과와 `bracketGap`(A)·`bracketJump`(M) |
 | `caps.jsonl` | 위임 한도 짝짓기 결과와 위반 여부 |
+| `deleg.jsonl` | 따옴표 위임 문구마다 인용 위치와 판정(`exact`·`misplaced`·`drift`·`noDeleg`), 표기 차이(`spelling`), 시행일 어긋남(`skew`), 등급(위임 문언 없음은 A, 시행일이 기준일 뒤거나 다른 판정은 M) (#205) |
 | `incremental.json` | `--incremental` 실행 시 바뀐 법령과 다시 볼 법령 목록 |
 | `build_stages.json` | `klawc.py` 단계별 실행 시간, 중단·완료 상태, 단계가 끝난 뒤의 메모리(`mem`: 주 프로세스 RSS·최고 RSS, 작업자 최고 RSS, cgroup 현재·최고치)와 cgroup 상한. 단계마다 다시 쓰므로 메모리 부족으로 죽어도 `running`이 죽은 단계를 가리킵니다 |
 | `build_status.json` | `kbuild.py` 전체·부분 빌드의 계획, 명령, 종료 코드, 실행 결과 |

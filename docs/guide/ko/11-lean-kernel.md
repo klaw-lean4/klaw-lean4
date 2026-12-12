@@ -5,7 +5,7 @@ lang: ko
 title: Lean 커널 정리 해설
 summary: lean/KLawC 아래 손으로 쓴 Lean 파일을 하나씩 열어, 각 정의와 일반 정리가 쉬운 말로 무엇을 말하는지, 생성 코드가 그것을 어떻게 쓰는지 설명합니다.
 updated: 2026-12-12
-basis_commit: 7e654a0ae39f
+basis_commit: eca5ec68aff8
 sources:
   - lean/KLawC.lean
   - lean/KLawC/Core.lean
@@ -18,6 +18,7 @@ sources:
   - lean/KLawC/Core/Fine.lean
   - lean/KLawC/Core/Bracket.lean
   - lean/KLawC/Core/Cap.lean
+  - lean/KLawC/Core/Deleg.lean
   - lean/KLawC/Core/Calendar.lean
   - lean/KLawC/Core/Readings.lean
   - lean/KLawC/Core/OpenTexture.lean
@@ -59,6 +60,7 @@ lean/KLawC/
 │   ├── Fine.lean          과태료 상한
 │   ├── Bracket.lean       누진 구간표
 │   ├── Cap.lean           위임 한도
+│   ├── Deleg.lean         위임 근거 대조
 │   ├── Calendar.lean      그레고리력 날짜
 │   ├── Readings.lean      '모든 읽기', '어떤 읽기'
 │   └── OpenTexture.lean   열린 개념 (opaque 허용 유일한 파일)
@@ -196,6 +198,10 @@ klaw 의미 검사의 중심입니다(3장, 9장).
 ## Core/Cap.lean — 위임 한도
 
 10장 6절에서 설명했습니다. `Item`(시행령 값, 법률 한도, 상한/하한, 엄격 여부), `Item.wf`, `Item.within`, `Item.ok`, 정리 `all_ok`, `over_upper`, `under_lower`.
+
+## Core/Deleg.lean — 위임 근거 대조
+
+하위 법령이 `법 제X조제Y항에서 "대통령령으로 정하는 W"`처럼 옮긴 위임 문구가 그 상위 조항에 있는지 봅니다(#205). 원문과 문구는 공백을 지운 코드포인트 목록(`List Nat`)입니다. `isInfix`(연속 부분열, 구조적 재귀)와 명세 정리 `isInfix_iff`(`isInfix p t = true ↔ ∃ s u, t = s ++ p ++ u`), 위계별 위임 표지 `marks`(`대통령령`·`부령`·`총리령` 뒤에 `으로`·`이`·`(`·`또는` 등), `Item`(위계, 문구, 인용 조항 원문, 증인 원문), 판정 `Item.verdict`(`exact`·`misplaced`·`drift`·`noDeleg`)를 둡니다. 정리 `exact_sound`, `misplaced_sound`, `drift_sound`, `noDeleg_sound`는 판정마다 원문에 대해 무엇이 참인지를 모든 입력에서 보입니다. 예를 들어 `noDeleg_sound`는 문구도, 그 위계의 어떤 위임 표지도 인용 조항 원문에 없다는 것입니다. 생성 모듈 `Delegs.lean`은 발견마다 `verdict = …`를 `decide +kernel`로 닫고 이 정리를 적용합니다. 원문을 조·항·호로 잘라 내는 일은 커널 밖(파이썬 추출)입니다.
 
 ## Core/Calendar.lean — 그레고리력 날짜
 
