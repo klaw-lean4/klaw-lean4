@@ -37,8 +37,8 @@ grep -q "MemoryMax=67108864 -p MemorySwapMax=0" "$T/env.txt" || bad "메모리 �
 reset
 "$Q" --mem 64M --cpu 1 --name a -- sh -c "$(job a 4)" & "$Q" --mem 64M --cpu 1 --name b -- sh -c "$(job b 4)" 2>/dev/null & wait
 case "$(events)" in "sa sb "*|"sb sa "*) ;; *) bad "겹치지 않음: $(events)" ;; esac
-# 합이 예산을 넘거나(메모리), 무거운 일끼리거나, 측정이면 겹치지 않는다
-for o in "--mem 600M --name a|--mem 600M --name b" "--mem 64M --name 코퍼스1|--mem 64M --name 코퍼스2" "--mem 64M --name 측정|--mem 64M --name b"; do
+# 합이 예산을 넘거나(메모리), 무거운 일끼리거나, 벤치(독점)면 겹치지 않는다
+for o in "--mem 600M --name a|--mem 600M --name b" "--mem 64M --name 코퍼스1|--mem 64M --name 코퍼스2" "--mem 64M --name 벤치|--mem 64M --name b" "--mem 64M --name 측정1|--mem 64M --name 측정2"; do
   reset
   # shellcheck disable=SC2086
   "$Q" --cpu 1 ${o%|*} -- sh -c "$(job a 2)" 2>/dev/null & sleep 1
