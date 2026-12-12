@@ -19,24 +19,32 @@ assert g.parse_meminfo("MemTotal: 48000000 kB\nMemAvailable: 4194304 kB\n") == 4
 
 t = g.Thresholds()
 calm = g.Sample(0.0, 0.0, 40000)
-warn = g.Sample(12.0, 0.0, 40000)
+warn = g.Sample(12.0, 0.0, 12000)
 low = g.Sample(0.0, 0.0, 5000)
-crit = g.Sample(30.0, 8.0, 40000)
+crit = g.Sample(30.0, 8.0, 12000)
 assert g.raw_level(calm, t) == "ok"
 assert g.raw_level(warn, t) == "warn"
 assert g.raw_level(low, t) == "warn"
 assert g.raw_level(crit, t) == "crit"
 assert g.raw_level(g.Sample(0, 0, 2000), t) == "crit"
+assert g.raw_level(g.Sample(30.0, 8.0, 40000), t) == "ok"  # 넉넉할 때 PSI 만으로는 올리지 않음
 
 # 올라갈 때는 바로
 assert g.next_level("ok", crit, t, None, 0, 60) == ("crit", None)
 # warn 문턱 바로 아래(되돌림 문턱 위)에서는 crit에 머문다
-assert g.next_level("crit", g.Sample(8.0, 0.0, 40000), t, None, 0, 60) == ("crit", None)
+assert g.next_level("crit", g.Sample(8.0, 0.0, 12000), t, None, 0, 60) == ("crit", None)
 # 조용해진 뒤 calm 초가 지나야 ok
 lvl, since = g.next_level("crit", calm, t, None, 100, 60)
 assert (lvl, since) == ("crit", 100)
 assert g.next_level("crit", calm, t, since, 130, 60) == ("crit", 100)
 assert g.next_level("crit", calm, t, since, 160, 60) == ("ok", None)
+# 가용 메모리가 넉넉하면(>= psi_gate_avail_mb) PSI가 남아 있어도 calm 초 뒤 ok로 내려온다 (#295)
+rich_psi = g.Sample(1.0, 7.0, 40000)
+lvl, since = g.next_level("crit", rich_psi, t, None, 100, 60)
+assert (lvl, since) == ("crit", 100)
+assert g.next_level("crit", rich_psi, t, since, 160, 60) == ("ok", None)
+# 반면 가용 메모리가 문턱 아래면 같은 PSI가 회복을 막는다
+assert g.next_level("crit", g.Sample(1.0, 7.0, 12000), t, None, 100, 60) == ("crit", None)
 # 조용한 중에 다시 오르면 시계를 지운다
 assert g.next_level("warn", warn, t, 100, 130, 60) == ("warn", None)
 
@@ -54,7 +62,7 @@ import time
 
 SCRIPT = ROOT / "bin" / "psi_guard.py"
 CRIT = "some avg10=50.00 avg60=0 avg300=0 total=1\nfull avg10=30.00 avg60=0 avg300=0 total=1\n"
-MEM = "MemAvailable: 40000000 kB\n"
+MEM = "MemAvailable: 12000000 kB\n"
 
 
 def wait_for(pred, secs=10.0):
