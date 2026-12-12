@@ -1649,7 +1649,7 @@ _KSEM_HERE = os.path.dirname(os.path.abspath(__file__))
 def _compute_pipeline_versions():
     p_hash = hashlib.sha256(b"parse-cache-v1\0" + open(os.path.abspath(__file__), "rb").read()).hexdigest()[:16]
     h = hashlib.sha256(b"pipeline-v1\0")
-    for fn in ("klawc.py", "ksem.py", "_ksem_fast.c", "ksemcheck.py", "knp.py", "kfine.py", "analysis.py", "karith.py", "ktax.py", "kequiv.py", "kcap.py", "kmirror.py", "kamend.py", "kamend_impact.py", "kquorum.py"):
+    for fn in ("klawc.py", "ksem.py", "_ksem_fast.c", "ksemcheck.py", "knp.py", "kfine.py", "analysis.py", "karith.py", "ktax.py", "kequiv.py", "kcap.py", "kmirror.py", "kamend.py", "kamend_impact.py", "kquorum.py", "kdeleg.py"):
         fp = os.path.join(_KSEM_HERE, fn)
         if os.path.exists(fp):
             h.update(fn.encode("utf-8") + b"\0" + open(fp, "rb").read() + b"\0")
@@ -2056,8 +2056,8 @@ def stage_emit(b):
 
 def stage_tables(b):
     """[4b tax] 누진 구간표, [4c equiv] 세율표 함수 동치, [4d cap] 위임 한도, [4e mirror] 대응, [4f amend] 개정 영향,
-    [4e quorum] 특칙·원칙 비율 요건."""
-    import ktax, kequiv, kcap, kmirror, kamend_impact, kquorum
+    [4e quorum] 특칙·원칙 비율 요건, 위임 근거 대조(#205)."""
+    import ktax, kequiv, kcap, kmirror, kamend_impact, kquorum, kdeleg
     laws, wif = b.laws, (None if b.a.no_lean else write_if_changed)
     tabs, tmods, tst = ktax.run(laws, b.out, wif)
     b.mods += tmods
@@ -2069,6 +2069,9 @@ def stage_tables(b):
     b.mods += cmods
     print(f"[4c cap] 한도를 둔 위임 {len(cps)}쌍 대조, 한도 위반 {sum(not c['ok'] for c in cps)}"
           + (" (짝짓지 못함: " + ", ".join(f"{k} {v}" for k, v in sorted(cwhy.items())) + ")" if cwhy else ""))
+    drs, dwhy, dmods = kdeleg.run(laws, b.out, wif, b.a.date)
+    b.mods += dmods
+    print(kdeleg.summary(drs, dwhy))
     mis, mst, mmods = kmirror.run(laws, b.out, wif)
     b.mods += mmods
     print(f"[4d mirror] 국세 대응 조문 {mst['paired']}개 · 값 {mst['items']}개 대조, 어긋남 {mst['unmatched']}"
