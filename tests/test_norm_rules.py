@@ -117,7 +117,7 @@ with tempfile.TemporaryDirectory() as td:
 with tempfile.TemporaryDirectory() as td:
     d = P.Dict(td)
     sp = lambda f, t: d.why_not({"find": f, "to": t})
-    assert d.why_not({"noun": "분할"}) is None and d.why_not({"noun": "각각"}) is None and d.why_not({"noun": "즉시"}) == "사전에 명사로 없음"
+    assert d.why_not({"noun": "분할"}) is None and d.why_not({"noun": "각각"}) == "사전에 부사로도 있음" and d.why_not({"noun": "즉시"}) == "사전에 명사로 없음"
     assert sp("발간요령을", "발간 요령을") is None and sp("영업정지", "영업 정지") is None and sp("과태료", "과태 료") == "사전에 한 낱말로 있음"
     assert sp("발간가나", "발간 가나") == "나눈 말이 사전에 없음" and sp("신고하여야한다", "신고하여야 한다") is None
 srv.shutdown()

@@ -311,7 +311,9 @@ class Dict:
 
     def why_not(self, p):
         if "noun" in p:
-            return None if any("명사" in pos.split("·") for _, pos in self.look(p["noun"])) else "사전에 명사로 없음"
+            pos = {x for _, s in self.look(p["noun"]) for x in s.split("·")}
+            # '각각 별표 12에 의한 사항을' 의 '각각' 은 부사다. 명사로 읽으면 뒤의 명사구에 묶여 목적어의 범위가 틀어진다
+            return "사전에 명사로 없음" if "명사" not in pos else "사전에 부사로도 있음" if "부사" in pos else None
         for kind, x, y in knorm.edits(p["find"], p["to"]):
             if kind != "띔" or knorm._article(kind, x, y)[0] != "맞춤법 제2항" or x == "수":
                 continue
