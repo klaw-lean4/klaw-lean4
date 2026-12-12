@@ -13,6 +13,7 @@
 | `bin/klaw-psi-notify` | `psi_guard` 상태를 Discord 에 고정한 메시지 하나로 계속 고칩니다. crit 에 들어갈 때만 새 메시지로 멘션하고 ok 로 돌아오면 그 메시지를 지웁니다. |
 | `bin/klaw-boot-report` | 부팅 때 한 번, 이전 부팅이 정상 종료였는지와 전역 OOM kill 수를 Discord 에 알립니다. |
 | `systemd/klaw-psi-guard.service`, `systemd/klaw-boot-report.service` | 위 두 가지를 사용자 유닛으로 띄웁니다. 설정은 `~/.config/klaw/psi-guard.env`(`PSI_ARGS`, `MENTION`, `DCARD_DIR`, `CHANNEL`). |
+| `root/harden_runner.sh` | GitHub Actions self-hosted runner 서비스(`actions.runner.*.service`)에 메모리 상한(기본 8G, swap 0)과 권한 제한(`NoNewPrivileges`, `ProtectSystem=full` 등)을 drop-in 으로 덧붙입니다. runner 가 작업 중이면 다시 띄우지 않습니다. runner 계정이 관리자·docker 무리에 있으면 경고합니다(#161). |
 | `root/apply_oom_server.sh` | 서버 전역(root): 사용자별 `MemoryHigh` 36G·`MemoryMax` 40G, oomd 가 SSH 세션을 포함한 사용자 slice 와 swap 을 봄, softdog + `RuntimeWatchdogSec=60s`, 패닉·소프트 락업 10초 뒤 재부팅. 빌드가 돌거나 36G 넘게 쓰는 사용자가 있으면 멈춥니다. |
 | `bin/klaw-status` + `klaw-status-check.timer` | 10분마다 디스크·남은 메모리·swap 을 보고, 수준(정상·경고·위험)이 바뀔 때만 Discord 에 알립니다. |
 | `klaw-status-daily.timer` | 매일 아침 9시(한국 시각) 한 줄 요약: 디스크, 메모리, swap, 빌드 줄(잡은 일과 기다리는 수), 실패한 `klaw-*` 유닛. |
@@ -49,6 +50,33 @@ klaw-queue --no-wait -- scripts/check.sh   # 돌고 있는 일이 있으면 기�
 - 상한은 `systemd-run --user --scope -p MemoryMax=… -p MemorySwapMax=0` 입니다. 넘으면 그 일만 거둬지고 다른 사람의 일은 남습니다.
 - 공용 `queue.env`의 기본 상한(`QUEUE_MEM`)은 46G입니다. 자치법규 전체 빌드가 36G 안에서 끝나지 않아 올렸습니다(#178). `corpus-build` 워크플로는 `--mem`을 주지 않고 이 기본값을 씁니다.
 - 줄을 거치지 않은 일은 막지 못합니다. 그래서 GitHub Actions self-hosted runner 로 옮기는 안(#161)에서도 runner 의 작업이 같은 잠금을 잡게 합니다.
+
+## GitHub Actions self-hosted runner (#161)
+
+서버에 runner 하나가 전용 계정(관리자·docker 무리 밖)의 시스템 서비스로 돕니다. 라벨은 `klaw-corpus` 입니다.
+
+| 워크플로 | 계기 | 하는 일 |
+|---|---|---|
+| `corpus-build` | develop 에 결과에 닿는 파일이 바뀐 push, 새 스냅샷(`repository_dispatch: snapshot`), 수동 | 전체 코퍼스 빌드 |
+| `server-check` | develop·main push, 같은 저장소 브랜치의 PR(초안 제외), 수동 | `scripts/check.sh` |
+
+- 둘 다 무거운 일은 `klaw-queue` 를 거칩니다. runner 가 하나라 작업도 한 번에 하나만 돌고, 손 빌드·자동 빌드와는 같은 잠금으로 줄을 섭니다.
+- concurrency 무리는 워크플로마다 따로입니다. 한 무리로 묶으면 GitHub 가 기다리던 작업을 새 작업으로 바꿔 버려(무리마다 대기 하나), PR 검사가 코퍼스 빌드를 밀어낼 수 있습니다.
+- runner 쪽 환경변수는 runner 폴더의 `.env` 에 둡니다: `KLAW_SNAP_ROOT`(스냅샷 폴더), `KLAW_QUEUE`(`klaw-queue` 경로). 워크플로에는 서버 경로를 적지 않습니다.
+- Python 의존성은 `requirements.lock` 해시마다 runner 홈의 venv 하나를 만들어 다시 씁니다. Lean 은 runner 계정의 elan 을 씁니다.
+- 켜고 끄기: 저장소 변수 `KLAW_CORPUS_RUNNER=true` 가 있어야 둘 다 돌고, `KLAW_SERVER_CHECK=false` 로 `server-check` 만 끕니다.
+
+### 공개 저장소에서 지키는 것
+
+GitHub 는 공개 저장소에 self-hosted runner 를 쓰면 포크 PR 이 runner 에서 코드를 돌릴 수 있다고 경고합니다. 그래서:
+
+- self-hosted 작업의 계기는 push(develop·main), `workflow_dispatch`, `repository_dispatch`, 같은 저장소 브랜치의 `pull_request` 뿐입니다. 포크 PR 은 `if` 에서 걸러 작업을 만들지 않습니다. `pull_request_target` 은 쓰지 않습니다.
+- 작업 토큰은 `contents: read`, checkout 은 `persist-credentials: false` 입니다.
+- 저장소 설정의 Actions → General → "Approval for running fork pull request workflows from contributors" 는 "Require approval for all external contributors" 로 둡니다(포크 PR 은 GitHub-hosted 의 `check` 만 돌지만, 그것도 승인 뒤에).
+- 조직 단위 runner 는 runner group 에 묶입니다. 그 group 의 저장소 접근은 이 저장소 하나로 좁히고, "Allow public repositories" 를 켭니다. 꺼져 있으면 작업이 runner 에 닿지 않고 queued 로 남습니다.
+- 서비스에는 `root/harden_runner.sh` 로 메모리 상한과 권한 제한을 겁니다.
+
+새로 등록할 때(관리자): 저장소나 조직 설정의 Actions → Runners → New self-hosted runner 에서 받은 등록 토큰으로 runner 계정에서 `config.sh --unattended --url <저장소 주소> --token <토큰> --name <이름> --labels klaw-corpus` 를 하고, root 로 `./svc.sh install <계정>` 과 `root/harden_runner.sh` 를 돌립니다.
 
 ## 안전 규칙
 
