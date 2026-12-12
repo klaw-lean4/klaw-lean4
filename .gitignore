@@ -8,3 +8,10 @@ snap/
 .env
 .venv/
 docs/guide/pdf/
+# 사이트 생성 파일 (scripts/site_data.py, #216)
+site/_data/generated/
+site/_includes/generated/
+site/_site/
+site/.jekyll-cache/
+site/assets/img/logo.svg
+site/assets/img/banner-*.svg
