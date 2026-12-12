@@ -189,6 +189,7 @@ CI(`.github/workflows/ci.yml`)는 이 스크립트를 돌리고, 따로 `leanche
 | 기억 집합 (역참조 색인) | 증분 재검사 | `analysis.remembered_set`, `klawc.py --incremental` | `test_analysis.py`, `test_benchmark.py`: 증분 결과가 처음부터 돌린 결과와 같음 | 적용 (바뀐 법령과 그것을 인용하는 법령을 알리고, 바뀐 것이 없으면 건너뜀. 법령 사이 검사는 캐시된 샤드에서 다시 계산) |
 | Fourier–Motzkin 소거 + Farkas 인증서 | 수치 제약 | `analysis.fourier_motzkin`, `lean/KLawC/Core/Farkas.lean` `check_sound` | `test_analysis.py`, `check.sh` 7b: 파이썬이 만든 인증서를 Lean `decide`가 다시 확인, 틀린 인증서는 거부 | 적용 (기한 차이 제약에 연결, 금액 다변수는 구현) |
 | 차이 제약 + 음의 순환 (Bellman–Ford) | 기한·시행일 | `analysis.negative_cycle`, `diff_to_lin` → 같은 `check_sound` | `test_analysis.py`, `Farkas.example_deadline_clash`, `test_benchmark.py` | 적용 (`ksemcheck.deadlines`, `check_dl_shard`, 생성 `Checks/Z*.lean`) |
+| 특칙·원칙 비율 요건 포함 관계 | 결의·보유 비율 | `ksem/kquorum.py`, `lean/KLawC/Core/Quorum.lean` `covers_sound` (Farkas 승수로 함의, 구체적 배정으로 비함의) | `test_kquorum.py`, `check.sh` 6bc 견본(좁음·같음·넓음·비교 불가) | 적용 ("제N조에도 불구하고" 특칙과 인용한 원칙, 생성 `Quorums.lean`) |
 | 사전식 순서 (계층 시간) | 조문 번호와 범위 | `analysis.art_key`, `art_range`, `klawc.artnum` | `test_analysis.py` 가지 조문 포함 범위 | 적용 (번호, `klawc.resolve`의 "제N조부터 제M조까지" 펼침) |
 | 형태소 단위 명사구 문법 (CYK, 모든 파스 보존) | 주체·대상 명사구 | `ksem/knp.py` (Kiwi 0.25.1 고정) | `test_analysis.py`: 범위 모호성 두 읽기, 관형절, 연결형 절, 조각 품사 보정 | 적용 (주체의 범위 모호성은 읽기마다 다른 주체 열쇠로 남김, Kiwi가 없으면 건너뛰고 `np_layer`에 기록) |
 | 서로 반대인 조건 리터럴이면 원자 수와 무관하게 무모순 | 무모순 인증서 | `lean/KLawC/Core/Deontic.lean` `clash_false_of_contra`, `ksemcheck.emit_checks` | 견본 `Checks/K*.lean`이 커널에서 닫힘 | 적용 (열거 인증서의 원자 상한은 이 갈래에는 필요 없음) |

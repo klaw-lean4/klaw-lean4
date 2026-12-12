@@ -106,6 +106,8 @@ queue_check "컴파일러 단위 시험" bash -c 'cd compiler && exec python3 te
 queue_check "과태료 추출 시험" python3 ksem/kfine.py
 queue_check "수치 산술 시험" python3 -I ksem/karith.py
 queue_check "개정문 병합 시험" python3 -I ksem/kamend.py
+queue_check "개정 영향 자체 시험" python3 -I ksem/kamend_impact.py
+queue_check "개정 영향 회귀 시험" python3 -I tests/test_kamend_impact.py
 queue_check "규범 충실도 시험" python3 -I ksem/fidelity.py
 queue_check "합성 견본 벤치마크" python3 -I tests/test_benchmark.py
 queue_check "빌드 단계 분리 시험" python3 -I tests/test_build_stages.py
@@ -115,6 +117,7 @@ queue_check "세율표 함수 동치 자체 시험" python3 -I ksem/kequiv.py
 queue_check "세율표 함수 동치 회귀 시험" python3 -I tests/test_kequiv.py
 queue_check "과태료 상한 시험" python3 ksem/kcap.py
 queue_check "국세·지방세 위치 대응 시험" python3 ksem/kmirror.py
+queue_check "특칙·원칙 비율 요건 대조 시험" python3 -I tests/test_kquorum.py
 queue_check "실법령 변이 시험 도구" python3 -I tests/test_mutation_survey.py
 wait_checks
 phase_end
@@ -208,6 +211,36 @@ grep -q "theorem kept_ok" "$tx/lean/KLawC/Mirrors.lean" && [ "$(grep -c "theorem
   || record_failure "국세 대응 정리 생성"
 grep -q "theorem L000009_t0_ok" "$tx/lean/KLawC/Brackets/L000009.lean" && grep -q "theorem L000009_t1_jump_0" "$tx/lean/KLawC/Brackets/L000009.lean" \
   || record_failure "구간표 정리 생성"
+phase_end
+
+phase_start "6ba. 국세 개정의 지방세 반영 견본"
+am="$tmp_root/amend"
+mkdir -p "$am"
+python3 ksem/klawc.py all --raw tests/samples/amend --out "$am" --no-sem > "$am/log.txt" 2>&1 \
+  || { cat "$am/log.txt"; record_failure "개정 영향 견본 생성"; }
+bash scripts/lake_gate.sh "$am/lean" "$am/lake.txt" KLawC/Shards || record_failure "개정 영향 생성 프로젝트"
+python3 -I -c "
+import json, sys
+xs = [json.loads(l) for l in open(sys.argv[1], encoding='utf-8')]
+assert [x['status'] for x in xs] == ['follows', 'stale', 'no_pair'], xs
+" "$am/amend_impact.jsonl" || record_failure "개정 영향의 정확한 분류 집합"
+grep -q "theorem new_relation_unmatched_0" "$am/lean/KLawC/AmendImpact.lean" \
+  && grep -q "theorem mismatches_wf" "$am/lean/KLawC/AmendImpact.lean" \
+  || record_failure "개정 영향 불대응 정리 생성"
+phase_end
+
+phase_start "6bc. 특칙·원칙 결의·보유 비율 요건 견본"
+qu="$tmp_root/quorum"
+mkdir -p "$qu"
+python3 ksem/klawc.py all --raw tests/samples/sample_quorum --out "$qu" --no-sem > "$qu/log.txt" 2>&1 \
+  || { cat "$qu/log.txt"; record_failure "비율 요건 견본 생성"; }
+bash scripts/lake_gate.sh "$qu/lean" "$qu/lake.txt" KLawC/Shards || record_failure "비율 요건 생성 프로젝트"
+python3 -I -c "
+import json, sys
+ps = [json.loads(l) for l in open(sys.argv[1], encoding='utf-8')]
+assert [p['relation'] for p in ps] == ['narrower', 'same', 'wider', 'wider', 'apart'], ps
+" "$qu/quorum.jsonl" || record_failure "견본 비율 요건 관계 (좁음·같음·넓음 2·비교 불가)"
+[ "$(grep -c '^theorem' "$qu/lean/KLawC/Quorums.lean")" = 10 ] || record_failure "비율 요건 정리 생성"
 phase_end
 
 phase_start "6bb. 국세·지방세 세율표 함수 동치 견본"

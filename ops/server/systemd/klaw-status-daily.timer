@@ -1,0 +1,9 @@
+[Unit]
+Description=klaw: 매일 아침 9시(한국 시각) 서버 요약
+
+[Timer]
+OnCalendar=*-*-* 09:00:00 Asia/Seoul
+Persistent=true
+
+[Install]
+WantedBy=timers.target
