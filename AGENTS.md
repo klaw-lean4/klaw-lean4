@@ -23,6 +23,7 @@
 | `ksem/granularity.py` | 검증 세분도와 규범 레코드 충실도 측정 |
 | `ksem/kamend.py` | 개정문을 이전 본문에 적용해 통합본과 대조 |
 | `ksem/fidelity.py` | 규범 레코드가 원문 절과 맞는지 검사(양상·부정·주체·수치) |
+| `ksem/kdocs.py` | 법령 아닌 원문(헌재결정례·판례·해석례·심판례·조약·별표)을 법령과 같은 파이프라인에 넣는 변환. 읽는 칸은 유형마다 고정 |
 | `ksem/kfine.py` | 과태료 금액과 상한 추출 |
 | `compiler/` | 맥 판 앞단과 링커. `ksem`과 N-버전 교차검증 |
 | `lean/KLawC/Core/` | Lean 커널 어휘: `Level`, `Refs`, `Deontic`, `Arith`, `Farkas`, `Fine`, `Readings`, `OpenTexture` |
