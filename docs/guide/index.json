@@ -210,12 +210,12 @@
     "en": "docs/guide/en/04-legal-reasoning.md"
    },
    "updated": {
-    "ko": "2026-12-10",
-    "en": "2026-12-10"
+    "ko": "2026-12-12",
+    "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "2d5c41d4b3e9",
-    "en": "2d5c41d4b3e9"
+    "ko": "dc4eb7039b1b",
+    "en": "dc4eb7039b1b"
    },
    "sources": [
     "docs/RIGOR.md",
@@ -226,6 +226,7 @@
     "lean/KLawC/Theories/Cover.lean",
     "lean/KLawC/Theories/DutyClash.lean",
     "lean/KLawC/Theories/Fit.lean",
+    "lean/KLawC/Theories/LocalReserve.lean",
     "lean/KLawC/Theories/Restrict.lean",
     "lean/KLawC/Theories/Specialis.lean"
    ],
@@ -482,12 +483,12 @@
     "en": "docs/guide/en/09-norm-checks.md"
    },
    "updated": {
-    "ko": "2026-12-10",
-    "en": "2026-12-10"
+    "ko": "2026-12-12",
+    "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "2d5c41d4b3e9",
-    "en": "2d5c41d4b3e9"
+    "ko": "dc4eb7039b1b",
+    "en": "dc4eb7039b1b"
    },
    "sources": [
     "ksem/ksemcheck.py",
@@ -495,6 +496,7 @@
     "lean/KLawC/Core/Deontic.lean",
     "lean/KLawC/Theories/Cover.lean",
     "lean/KLawC/Theories/Fit.lean",
+    "lean/KLawC/Theories/LocalReserve.lean",
     "lean/KLawC/Theories/Restrict.lean",
     "lean/KLawC/Theories/Specialis.lean"
    ],
@@ -1349,6 +1351,10 @@
   "lean/KLawC/Theories/GraphCheck.lean": [
    "compiler-techniques",
    "lean-kernel"
+  ],
+  "lean/KLawC/Theories/LocalReserve.lean": [
+   "legal-reasoning",
+   "norm-checks"
   ],
   "lean/KLawC/Theories/Restrict.lean": [
    "lean-kernel",

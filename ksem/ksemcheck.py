@@ -14,6 +14,7 @@ import difflib
                  단서·특칙은 기본 논리로 해소. 조건이 배타면 무모순 인증서(모든 진리값 배정 검사)를 Lean 으로.
      quantity  : 같은 (가족, 주체, 행위, 단위) 의 수치 구간이 서로소면 수치 모순 (Lean: 구간 교집합이 빔)
      typing    : 법률 아래 위계가 위임 근거 인용 없이 의무·금지를 지우면 법률유보 타입 오류 후보 (M)
+                 자치법규(조례·규칙)는 지방자치법 제28조제1항 단서·제29조대로 받는 쪽과 근거를 나누고 읽기로 남김 (#212)
      definition: 같은 가족 안에서 같은 용어를 다르게 정의 (M)
 """
 import json, os, pickle, re, sys, hashlib, glob
@@ -293,6 +294,91 @@ BAD_SUBJ = re.compile(r"(?:해서|대해서|대하여|하려|끝나|있는|하�
 PUBLIC_SUBJ = re.compile(r"(?:장관|청장|처장|국장|과장|실장|기관의?장|기관|위원회|위원장|위원|의장|공무원|법관|판사|검사|장|대통령|국무총리|"
                          r"정부|국가|지방자치단체|시ㆍ도지사|시·도지사|시장|군수|구청장|도지사|교육감|감사원|법원|사무처|사무국|본부|센터|공단|공사)$")
 
+# 자치법규의 법률유보 (지방자치법 제28조제1항 단서, 제29조; #212). 받는 쪽 어휘 표: 행정 내부 → 수익·계약 상대방 → 주민·사인 차례로 본다.
+# 사물 주어(계획·장부·기금)는 thing 으로 빼고, 어느 표에도 없는 주어는 other: 주민으로 볼지는 읽기(otherIsResident)로 남긴다.
+# 표는 데이터다. 판정(읽기마다 단서를 지키는가)은 Lean KLawC.LocalReserve 가 한다.
+LOCAL_ADDR_OFFICIAL = re.compile(
+    r"(?:장관|청장|처장|국장|과장|실장|기관의?장|기관|위원회|위원장|위원|의장|공무원|법관|판사|검사|장|대통령|국무총리|정부|국가|"
+    r"지방자치단체|시ㆍ도지사|시·도지사|시장|군수|구청장|도지사|교육감|감사원|법원|사무처|사무국|본부|센터|공단|공사|"
+    r"의원|간사|서기|출납원|출납공무원|관리관|운용관|보호관|감사관|징수관|분임관|담당자|근무자|당직사령|사령|공무관|운전원|지출원|"
+    r"분과|협의회|협의체|자문단|심의회|회의|의회|재단|소송수행자|소송대리인|직원|인계자|인수자|권자|이사|감사|평가단|조사반|"
+    r"[시군구도읍면동리])(?:등)?$")
+LOCAL_ADDR_BENEF = re.compile(
+    r"(?:수탁자|수탁관리자|수탁기관|수탁법인|위탁받은자|대상자|보조사업자|받은자|받으려는자|받고자하는자|받는자|신청인|신청자|선정된자|합격한사람|"
+    r"합격한자|대행업자|대행자|대행기관|금고|가맹점|대행점|입주자|입주기업|임차인|회원|참여자|수상자|장학생|수혜자|입소자|운영자|운영주체|"
+    r"운영기관|계약상대자|사업시행자|허가를받은자|되려는자|되고자하는자)(?:등)?$")
+LOCAL_ADDR_RESIDENT = re.compile(
+    r"(?:주민|시민|도민|군민|구민|누구든지|누구|국민|사람|소유자|점유자|사업자|사업주|영업자|이용자|사용자|운전자|관람자|방청인|보호자|"
+    r"입장자|방문자|거주자|세대주|납세자|납세의무자|건축주|관리주체|배출자|흡연자|보행자|자)(?:등)?$")
+# 공무원도 사인도 될 수 있는 말: 어느 쪽으로도 세지 않는다 (지방공기업 '관리자', 시설 '책임자', 단체 '대표자')
+LOCAL_ADDR_AMBIG = re.compile(r"(?<!건축물)(?:관리자|책임자|대표자)(?:등)?$")
+# 사람이 아닌 주어: 단서의 대상이 아님을 확실히 아는 경우만 (thing). 모르는 주어는 other 로 두고 읽기로 남긴다 (PR #248 리뷰)
+# 꼬리에 고정: 주어의 머리 명사가 사물일 때만. "사용료를 체납한 자"는 사람이다 (PR #248 재리뷰)
+LOCAL_ADDR_THING = re.compile(r"(?:잔액|이자|기금|계획|장부|대책|회의록|사용료|수수료|의안|예산|재산|물품)(?:등)?$")
+# 불이익 처분의 상대방은 수익 상대방이 아니다 ("시정명령을 받은 자", "과태료 처분을 받은 자")
+LOCAL_ADDR_SANCTIONED = re.compile(r"(?:처분|명령|통지|고지|부과)을받은")
+
+# 주어 안 어디에 있든 쪽을 정하는 말 (꼬리만 보면 '위원 및 사무보조자'가 '…자'로, '지원받고자 하는 보호자'가 '보호자'로 간다)
+LOCAL_ADDR_OFFICIAL_IN = re.compile(r"위원|공무원|공무직|직원|위촉된|사무보조|인계|대리하는자|대리자|담당자|결재자|감사반|공용차량|소속")
+LOCAL_ADDR_BENEF_IN = re.compile(r"받고자|받으려|받은|받는|신청|응시|위탁|수탁|하고자하는|하려는")
+# 훈시 문장: 노력·협조·참여를 바라는 꼴 (구속력 있는 의무로 볼지는 읽기로 남긴다)
+LOCAL_HORTATORY = re.compile(r"노력하여야|노력해야|힘써야|협조하여야|협조해야|협력하여야|협력해야|이바지하여야|참여하여야|"
+                             r"적극(?:적으로|적인)?\s|최대한")
+_LOCAL_REF_LAW = re.compile(r"^\s*(?:「(?P<n>[^」]+)」|(?:법|영|같은\s?법|시행령|시행규칙)\s*(?:제|에))")
+_LOCAL_REF_ORD = re.compile(r"^\s*(?:조례|이\s?조례|같은\s?조례)\s*제")
+
+def local_addr(subj):
+    """자치법규 의무·금지 문장의 받는 쪽: resident · benef · official · thing · other(모름)."""
+    s = re.sub(r"[\s⟨⟩]", "", subj or "")
+    if LOCAL_ADDR_THING.search(s):
+        return "thing"
+    if s.startswith("누구"):
+        return "resident"  # "누구도"가 꼬리 '도'로 행정 내부에 가지 않게
+    if LOCAL_ADDR_SANCTIONED.search(s) and LOCAL_ADDR_RESIDENT.search(s):
+        return "resident"
+    if LOCAL_ADDR_AMBIG.search(s):
+        return "other"
+    if LOCAL_ADDR_OFFICIAL.search(s) or LOCAL_ADDR_OFFICIAL_IN.search(s):
+        return "official"
+    if LOCAL_ADDR_BENEF.search(s) or LOCAL_ADDR_BENEF_IN.search(s):
+        return "benef"
+    if LOCAL_ADDR_RESIDENT.search(s):
+        return "resident"
+    return "other"
+
+def local_law_name(n, org=""):
+    """「…」 이름이 자치법규인가: '조례'가 들었거나, 이 자치법규의 지자체 이름(원문 지자체기관명의 낱말)으로 시작한다.
+    국가 부령(「주차장법 시행규칙」, 「도로와 다른 시설의 연결에 관한 규칙」)은 법령이다 (PR #248 리뷰).
+    지자체 이름을 접두 패턴으로 추측하지 않는다: '도시 …', '군 …' 으로 시작하는 국가 법령이 있다."""
+    if "조례" in n:
+        return True
+    k = "".join(n.split())
+    return any(k.startswith(t) for t in (org or "").split() if len(t) >= 2)
+
+def local_basis(ref_texts, lv, org=""):
+    """인용 문구가 위임 근거인가. 조례(5)는 법령만(자치법규 「…조례」·「○○시 …규칙」은 아님, 국가 부령은 법령),
+    규칙(6)은 법령 또는 조례."""
+    for t in ref_texts:
+        m = _LOCAL_REF_LAW.match(t or "")
+        if m:
+            n = (m.group("n") or "").strip()
+            local = bool(n) and local_law_name(n, org)
+            if not local or lv >= 6 and "조례" in n:
+                return True
+        if lv >= 6 and _LOCAL_REF_ORD.match(t or ""):
+            return True
+    return False
+
+def local_purpose_basis(res, lv, org=""):
+    """제1조(목적)가 상위 법령을 드는가 ("「갑법」에서 위임된 사항", "「갑법」에 따라 필요한 사항").
+    이것을 조마다의 위임 근거로 볼지는 읽기(KLawC.LocalReserve.Reading.purposeDelegates)로 남긴다."""
+    for r in res:
+        if r.get("art") == 1000:
+            names = re.findall(r"「([^」]+)」", r.get("text") or "")
+            if local_basis([f"「{n}」" for n in names] + list(r.get("refs") or []), lv, org):
+                return True
+    return False
+
 ANAPH_COND = re.compile(r"^(?:이|그)\s*(?:경우|때)$")
 PARA_COND = re.compile(r"^(?:(전)항|제(\d+)항)(?:의|에\s*따른)?\s*(?:경우|때)$")
 EACH_ITEM = re.compile(r"다음\s*각\s*호")
@@ -405,14 +491,16 @@ def deadlines(law, fam, res):
 SCOPE_RX = re.compile(r"이\s*(법|영|규칙|조례|조|항|장|절)에서")
 LABEL_SUBJ = re.compile(r"^(제\d+조(?:의\d+)?제\d+호)에따른(?:자|것|사람)$")
 
-def law_records(law, res, ctx):
-    """한 법령의 결과 → 검사 레코드 (규범·수치·정의·타입 후보). 작업자 프로세스 안에서 만든다."""
+def law_records(law, res, ctx, counts=None):
+    """한 법령의 결과 → 검사 레코드 (규범·수치·정의·타입 후보). 작업자 프로세스 안에서 만든다.
+    counts: 자치법규 의무·금지 문장의 받는 쪽·근거별 수 (coverage.json local_reserve 의 분모)."""
     fam, lv = ctx["fam"], ctx["level"]
     doc, case_atom = ctx.get("doc", ""), ctx.get("case_atom")
     exempt = defaultdict(list)
     art_basis = defaultdict(bool)
     art_refs = defaultdict(list)  # 조 안 어느 문장이든 상위·다른 법령을 인용한 문구: 위임 근거 확인용 (#45 리뷰)
     para_refs = defaultdict(list)  # 같은 것을 항 단위로: 항 자신의 인용을 먼저 본다 (#45 리뷰 2)
+    all_refs = defaultdict(list)  # 조 안의 모든 인용 문구: 자치법규 위임 근거(local_basis)용
     for r in res:
         if r.get("ok") and r.get("role") == "proviso" and r.get("ir") and r["ir"][0].get("mod") == "EXEMPT":
             ir0 = r["ir"][0]
@@ -421,6 +509,7 @@ def law_records(law, res, ctx):
             if ex_v:
                 exempt[(r["art"], r["para"], r["item"], r["sent"] - 1)].append(ex_v)
         for t in r.get("refs", []):
+            all_refs[r["art"]].append(t)
             if re.match(r"^(?:「|법\s*제|영\s*제|같은\s?법)", t.strip()):
                 art_basis[r["art"]] = True
                 art_refs[r["art"]].append(t.strip())
@@ -453,6 +542,7 @@ def law_records(law, res, ctx):
                 term = re.sub(r"\s+", "", qt.group(1))
                 uf.union(lab, term); lab2term[lab] = term
     norms, qtys, defs, typing = [], [], [], []
+    purpose = None  # 제1조 위임 선언: 자치법규 후보가 처음 나올 때 한 번 계산
     for k, r in enumerate(res):
         if not r.get("ok"):
             continue
@@ -551,7 +641,20 @@ def law_records(law, res, ctx):
                 # 요지·회답은 문서가 인용한 법령 가족마다 넣는다(없으면 문서 안에서만). 주문은 당사자에게만 미친다 (#258)
                 fams = ctx.get("fams") if r["art"] != kdocs.ORDER else None
                 norms += [{**n, "fam": x} for x in fams] if fams else [n]
-            if ri == 0 and not doc and lv >= 2 and mod in ("OBL", "PROH", "NOPOWER") and not art_basis[r["art"]] \
+            if ri == 0 and not doc and lv >= 5 and mod in ("OBL", "PROH", "NOPOWER") and r["art"] not in ctx.get("skip_arts", ()):
+                # 자치법규: 받는 쪽과 위임 근거를 나눠 적고, 어떤 읽기에서 단서에 걸리는 것만 후보로 낸다 (KLawC.LocalReserve)
+                addr = local_addr(subj)
+                abasis = local_basis(all_refs.get(r["art"], []), lv, law.get("org", ""))
+                if purpose is None:
+                    purpose = local_purpose_basis(res, lv, law.get("org", ""))
+                hort = bool(LOCAL_HORTATORY.search(r["text"]))
+                if counts is not None:
+                    counts[f"{addr}|{'basis' if abasis else 'purpose' if purpose else 'none'}"] += 1
+                if addr in ("resident", "benef", "other") and not abasis:
+                    typing.append({**base, "mod": mod, "rooted": bool(ctx.get("chain")), "chain": ctx.get("chain") or [],
+                                   "local": {"addr": addr, "art_basis": False, "purpose_basis": purpose, "hortatory": hort,
+                                             "all_readings": addr == "resident" and not purpose and not hort}})
+            elif ri == 0 and not doc and lv >= 2 and mod in ("OBL", "PROH", "NOPOWER") and not art_basis[r["art"]] \
                     and not PUBLIC_SUBJ.search(subj) \
                     and not r.get("refs") and r["art"] not in ctx.get("skip_arts", ()):
                 typing.append({**base, "mod": mod, "rooted": bool(ctx.get("chain")), "chain": ctx.get("chain") or []})
@@ -592,7 +695,7 @@ def sem_law(law):
 
 def new_stats():
     return {"unit": Counter(), "level": Counter(), "mod": Counter(), "rule": Counter(), "fail": Counter(),
-            "tail": Counter(), "at": Counter(), "tags": Counter(), "ambiguous": 0, "trunc": 0, "unused_defs": 0, "use_before_def": 0, "qty_drop": 0, "examples": defaultdict(list)}
+            "tail": Counter(), "at": Counter(), "tags": Counter(), "ambiguous": 0, "trunc": 0, "unused_defs": 0, "use_before_def": 0, "qty_drop": 0, "local_reserve": Counter(), "examples": defaultdict(list)}
 
 _DEF_QT_RX = re.compile(r"^\s*(?:\d+\.\s*)?[\"“]([^\"”]{1,60})[\"”]")
 _SKIP_TITLE_RX = re.compile(r"목적|정의|시행일|적용\s*범위")
@@ -696,8 +799,10 @@ def _worker(job):
                     f.writelines(_dumps_bytes_line(r) for r in res)
                 os.replace(path + ".tmp", path)
         q0 = QTY_DROPPED  # 모듈 카운터 delta: 이 법령의 law_records(→quantities_ex)가 버린 구간 수
-        recs = law_records(law, res, ctx)
+        lr = Counter()
+        recs = law_records(law, res, ctx, lr)
         st = _stats(law, res, ctx["level"])
+        st["local_reserve"] = dict(lr)
         st["qty_drop"] = QTY_DROPPED - q0
         st["examples"] = dict(st["examples"])
         return law["id"], st, recs, cached, None, _knp.pop_new_templates()
@@ -900,6 +1005,7 @@ def run_sem(laws, out, jobs=None, chains=None):
         total["trunc"] += st["trunc"]
         total["unused_defs"] += st["unused_defs"]; total["use_before_def"] += st["use_before_def"]
         total["qty_drop"] += st.get("qty_drop", 0)  # 구버전 rec_cache 통계에는 이 키가 없다
+        total["local_reserve"].update(st.get("local_reserve", {}))
         for k, v in st["examples"].items():
             if len(total["examples"][k]) < 40:
                 total["examples"][k] += v
@@ -1006,6 +1112,7 @@ def coverage(total, errors):
             "by_rule": dict(total["rule"].most_common()), "ambiguous": total["ambiguous"],
             "readings_truncated": total["trunc"], "unused_definitions": total["unused_defs"],
             "use_before_definition": total["use_before_def"], "qty_intervals_dropped": total["qty_drop"],
+            "local_reserve": dict(sorted(total["local_reserve"].items())),
             "np_layer": _knp.available(),
             "fail_reason": dict(total["fail"].most_common()),
             "next_grammar_work": {"unknown_predicate_tails": total["tail"].most_common(60),
@@ -1764,6 +1871,25 @@ def emit_checks(conflicts, certs, qconf, typing, out, write, res_pairs=(), fines
 
     def r_typing(k, t, mod):
         lv = t["level"]
+        loc = t.get("local")
+        if loc:  # 자치법규: 지방자치법 제28조제1항 단서·제29조, 읽기는 KLawC.LocalReserve.readings (#212)
+            b = lambda x: "true" if x else "false"
+            cl = f"⟨{M[t['mod']]}, .{loc['addr']}, {b(loc['art_basis'])}, {b(loc['purpose_basis'])}, {b(loc['hortatory'])}⟩"
+            head = (f"/-- [M·조례 법률유보 후보·{'모든 읽기' if loc['all_readings'] else '어떤 읽기'}] 「{lean_doc(t['law_name'])}」 "
+                    f"{ksem_label(t)} (위계 {lv}): 받는 쪽 {loc['addr']}, 조 안 위임 근거 인용 없음"
+                    f"{', 제1조 위임 선언 있음' if loc['purpose_basis'] else ''}{', 훈시 꼴' if loc['hortatory'] else ''}\n"
+                    f"  {lean_doc(t['text'][:200])} -/")
+            L = [head, f"def t{k} : KLawC.LocalReserve.Clause := {cl}"]
+            if loc["all_readings"]:
+                t["lean"] = f"KLawC.Checks.{mod}.t{k}_unreserved"
+                L.append(f"theorem t{k}_unreserved : ∀ r, KLawC.LocalReserve.reserved r t{k} = false :=\n"
+                         f"  KLawC.LocalReserve.all_unreserved _ (by decide)\n")
+            else:
+                t["lean"] = f"KLawC.Checks.{mod}.t{k}_strict"
+                L.append(f"theorem t{k}_strict : KLawC.LocalReserve.reserved KLawC.LocalReserve.strict t{k} = false := by decide")
+                L.append(f"theorem t{k}_some : ∃ r ∈ KLawC.LocalReserve.readings, KLawC.LocalReserve.reserved r t{k} = true :=\n"
+                         f"  KLawC.exists_reading _ _ (by decide)\n")
+            return L
         t["lean"] = f"KLawC.Checks.{mod}.t{k}_illtyped"
         return [f"/-- [M·법률유보 타입 오류 후보] 「{lean_doc(t['law_name'])}」 {ksem_label(t)} (위계 {lv}): 상위법 인용 없이 {t['mod']}\n"
                 f"  {lean_doc(t['text'][:200])} -/",

@@ -66,6 +66,7 @@ KEEP_FREE = 2 * G    # 겹쳐 시작할 때 남겨 둘 가용 메모리
 GRANT_SEC, RAISE_SEC = 3.0, 15.0    # 탄력 일의 몫을 다시 보는 간격, 늘리기 전에 여유가 이어져야 하는 시간
 MIN_CPU = 1.0        # 탄력 일의 최소 코어
 START_MEM = 4 * G    # 기록이 없는 일의 첫 몫
+WARM_SEC = 60        # 기록이 없는 일은 이 시간이 지나면 첫 몫을 지켜 주지 않고 실제 사용량만 본다
 HIGH_SLACK = G       # memory.high 는 페이지 캐시도 세므로 몫보다 이만큼 위에 건다(여기에 매핑한 파일을 더한다)
 SLOT_START, SLOT_SEC = 4, 10.0      # 자동 슬롯의 처음 값과 다시 보는 간격
 BLOCK_SEC = 600      # 앞선 일이 자리를 못 얻고 이만큼 기다렸으면 뒤의 일이 새치기하지 않는다
@@ -189,6 +190,12 @@ def start_mem(job, hist, claim):
     return min(claim, int(max(ok) * 1.1) + G // 2 if len(ok) >= MIN_SAMPLES else START_MEM)
 
 
+def floor_mem(job, elapsed):
+    """몫의 하한. 기록이 있으면 곧 그만큼 쓸 것을 알므로 첫 몫을 지켜 준다. 기록이 없으면 첫 몫은 어림이라,
+    처음 WARM_SEC 동안만 지킨다. 그 뒤 1G 를 쓰는 일이 4G 를 쥐고 있지 않게."""
+    return job["start_mem"] if job.get("known") or elapsed < WARM_SEC else 0
+
+
 def headroom(used):
     """지금 사용량 위에 두는 여유. 1초마다 다시 보므로 그동안 자랄 만큼이면 된다."""
     return max(2 * G, used // 4)
@@ -232,7 +239,7 @@ def lease(me, others, contended, cap_mem):
     top = min(me["mem"], cap_mem)
     if used + G // 2 > claim:       # 실측으로 낮춰 잡은 최대치가 빗나갔다. --mem 으로 되돌린다
         claim = top
-    need = min(claim, max(me["start_mem"], used + headroom(used)))
+    need = min(claim, max(me.get("floor", me["start_mem"]), used + headroom(used)))
     room = cap_mem - sum(map(held, others))
     for goal in ([need] if contended else [claim, need]):
         new = max(min(goal, room), min(goal, now))
@@ -485,6 +492,7 @@ class Queue:
         """도는 일 info 의 새 몫을 info 에 적는다. mutex 안에서 부른다."""
         others = [r for r in self.running() if r["id"] != info["id"]]
         contended = bool(self.pause.exists() or any(r.get("min_mem") for r in others) or self.tickets())
+        info["floor"] = floor_mem(info, time.time() - info["start"])
         info["res_mem"], info["claim"], want = lease(info, others, contended, self.cap_mem)
         info["ask"] = want if want > info["res_mem"] else 0
         info["res_cpu"] = cpu_lease(info["start_cpu"], info.get("rate"), contended)
@@ -619,7 +627,8 @@ def acquire(q, me, wait):
                         mem, cpu = min(mem, q.cap_mem), min(cpu, q.cap_cpu)
                         info = dict(me, id=tpath.name, start=time.time(), res_mem=mem, res_cpu=cpu, used=0)
                         if q.dynamic and not me.get("min_mem") and not me["exclusive"]:
-                            info.update(claim=claim, start_mem=mem, start_cpu=cpu)
+                            info.update(claim=claim, start_mem=mem, start_cpu=cpu, known=sum(
+                                h.get("rc") == 0 for h in hist.get(job_key(me["name"]), [])) >= MIN_SAMPLES)
                         # 작은 일이 잇따라 새치기해서, 최대치가 큰 앞선 일이 안전 검사를 끝내 통과하지 못하는 일을 막는다
                         ahead = any(starts.get(t["id"]) == 0 and not t.get("old") and (t["cls"], t["ns"]) < (mine["cls"], ns)
                                     and time.time() - t["ns"] / 1e9 > BLOCK_SEC for t in waiting)

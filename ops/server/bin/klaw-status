@@ -1,12 +1,20 @@
 #!/usr/bin/env python3
-# 서버 상태: 디스크·메모리·swap 경고(--check, 10분마다)와 하루 한 줄 요약(--daily).
+# 서버 상태: 디스크·메모리·swap 경고(--check, 2분마다)와 하루 한 줄 요약(--daily).
 # 경고는 수준이 바뀔 때만 Discord 에 알린다(ok → 경고 → 위험 → ok). 아무것도 멈추거나 지우지 않는다.
 #
 # 설정: ~/.config/klaw/status.env (없어도 됨)
 #   DISKS=/,/data             볼 마운트(쉼표)
 #   DISK_WARN=85, DISK_CRIT=95     사용률 %
-#   MEM_WARN=15, MEM_CRIT=7        남은 메모리(MemAvailable) %
-#   SWAP_WARN=80, SWAP_CRIT=95     swap 사용률 %
+#   메모리는 커널 워터마크(high/low/min)처럼 세 단계로 본다. 남은 메모리(MemAvailable) % 와 메모리 압박(PSI avg60 %) 중
+#   더 나쁜 쪽을 쓴다. 커널 워터마크 자체(이 서버에서 합쳐 250MB 안팎)는 경보로 쓰기엔 너무 늦어 치명의 바닥으로만 쓴다.
+#     주의(warn)  : MEM_WARN=15 % 이하 또는 PSI some ≥ PSI_WARN=25   → 빌드 줄이 새 일을 받지 않음
+#     위험(crit)  : MEM_CRIT=7 % 이하  또는 PSI full ≥ PSI_CRIT=15   → 우리 빌드 일을 얼림(freeze), swap 비우기
+#     치명(fatal) : MEM_FATAL=3 % 이하 또는 커널 min 워터마크의 4배 이하 또는 PSI full ≥ PSI_FATAL=40
+#                   → 위와 같고, 사람이 볼 일로 알림(#human-task)
+#   swap 은 쓰인 양이 아니라 다시 읽어 들이는 속도(swap-in, MB/s, 지난 검사 뒤 평균)로 본다. 쓰인 swap 은 문제가 아니다.
+#   SWAPIN_WARN=2, SWAPIN_CRIT=20  swap-in MB/s
+#   깜빡임 막기: 한 단계 오를 때는 두 번 연속(주의) 또는 바로(위험 이상), 내려갈 때는 HOLD_MIN=10 분을 머문 뒤
+#   기준보다 넉넉히 좋아졌을 때만(히스테리시스). 정상 복귀 알림은 경보가 NOTIFY_MIN=15 분 넘게 이어졌을 때만 보낸다.
 #   DCARD_DIR=, CHANNEL=builds     (health.env 값을 함께 읽음)
 # 상태: ~/.local/state/klaw/status.json
 #   RELIEF=1                       메모리·swap 위험일 때 우리 것만 덜어 냄(아래), 0 이면 알리기만
@@ -17,7 +25,7 @@
 #   3. swap 위험이고 남은 메모리가 쓰인 swap + 4G 보다 크면 swap 을 비운다(swapoff/swapon, 페이지를 메모리로 되돌릴 뿐)
 #   4. 다른 계정의 큰 메모리·swap 사용은 이름만 알린다(사람이 판단)
 # 쓰기: klaw-status --check | --daily | --print
-import json, os, shutil, subprocess, sys
+import json, os, shutil, subprocess, sys, time
 from pathlib import Path
 
 HOME = Path.home()
@@ -69,13 +77,69 @@ def failed_units():
     return [l.split()[0] for l in r.stdout.splitlines() if l.strip()]
 
 
+ORDER = ["ok", "warn", "crit", "fatal"]
+
+
+def watermark_min():
+    """커널 zone 워터마크 min 의 합(바이트). 이보다 남은 메모리가 적으면 할당하는 작업이 직접 회수하며 멈춘다."""
+    pages = 0
+    try:
+        for line in open("/proc/zoneinfo"):
+            w = line.split()
+            if len(w) == 2 and w[0] == "min":
+                pages += int(w[1])
+    except OSError:
+        pass
+    return pages * os.sysconf("SC_PAGE_SIZE")
+
+
+def psi(kind):
+    """/proc/pressure/memory 의 some·full avg60 (%)."""
+    try:
+        for line in open("/proc/pressure/memory"):
+            w = line.split()
+            if w[0] == kind:
+                return float(dict(x.split("=") for x in w[1:])["avg60"])
+    except (OSError, KeyError, ValueError):
+        pass
+    return 0.0
+
+
+def mem_level(cfg, m, relax=False):
+    """relax 면 풀어 줄 때의 기준: 남은 메모리는 3%p 더, PSI 는 0.6배 아래로 내려와야 한 단계 낮다."""
+    pct = 100 * m["MemAvailable"] / m["MemTotal"] - (3 if relax else 0)
+    some, full = [x / 0.6 if relax else x for x in (psi("some"), psi("full"))]
+    f = lambda k, d: float(cfg.get(k, d))
+    if pct <= f("MEM_FATAL", 3) or m["MemAvailable"] <= 4 * watermark_min() or full >= f("PSI_FATAL", 40):
+        return "fatal"
+    if pct <= f("MEM_CRIT", 7) or full >= f("PSI_CRIT", 15):
+        return "crit"
+    if pct <= f("MEM_WARN", 15) or some >= f("PSI_WARN", 25):
+        return "warn"
+    return "ok"
+
+
 def level(v, warn, crit, low=False):
     if low:
         return "crit" if v <= crit else "warn" if v <= warn else "ok"
     return "crit" if v >= crit else "warn" if v >= warn else "ok"
 
 
-def measure(cfg):
+def vmstat():
+    out = {}
+    try:
+        for line in open("/proc/vmstat"):
+            k, v = line.split()
+            if k in ("pswpin", "pswpout"):
+                out[k] = int(v)
+    except OSError:
+        pass
+    return out
+
+
+def measure(cfg, st, relax=None):
+    """{키: (값, 수준)}. relax 에 든 키는 풀어 주는 기준으로 잰다."""
+    relax = relax or set()
     out = {}
     for d in [x for x in cfg.get("DISKS", "/,/data").split(",") if x]:
         try:
@@ -86,11 +150,31 @@ def measure(cfg):
             pass
     m = meminfo()
     avail = 100 * m["MemAvailable"] / m["MemTotal"]
-    out["mem avail"] = (round(avail), level(avail, float(cfg.get("MEM_WARN", 15)), float(cfg.get("MEM_CRIT", 7)), low=True))
-    if m.get("SwapTotal"):
-        sw = 100 * (m["SwapTotal"] - m["SwapFree"]) / m["SwapTotal"]
-        out["swap"] = (round(sw), level(sw, float(cfg.get("SWAP_WARN", 80)), float(cfg.get("SWAP_CRIT", 95))))
+    out["mem avail"] = (round(avail), mem_level(cfg, m, "mem avail" in relax))
+    now, vs, prev = time.time(), vmstat(), st.get("_vm", {})
+    if m.get("SwapTotal") and prev.get("t") and now > prev["t"]:
+        rate = (vs.get("pswpin", 0) - prev.get("pswpin", 0)) * os.sysconf("SC_PAGE_SIZE") / 2 ** 20 / (now - prev["t"])
+        k = 0.5 if "swap in" in relax else 1
+        out["swap in"] = (round(rate, 1), level(rate, k * float(cfg.get("SWAPIN_WARN", 2)), k * float(cfg.get("SWAPIN_CRIT", 20))))
+    st["_vm"] = dict(vs, t=now)
     return out, m
+
+
+def settle(cfg, raw, relaxed, st, now):
+    """깜빡임을 거른 수준. 오를 때: 위험 이상은 바로, 주의는 두 번 연속. 내릴 때: HOLD_MIN 을 머물고 풀어 주는 기준도 낮을 때."""
+    hold = 60 * float(cfg.get("HOLD_MIN", 10))
+    out = {}
+    for k, (v, lv) in raw.items():
+        cur, since = st.get(k, "ok"), st.get(k + "@", now)
+        up = ORDER.index(lv) > ORDER.index(cur)
+        if up and (lv != "warn" or st.get(k + "?") == lv):
+            out[k] = (v, lv)
+        elif not up and lv != cur and now - since >= hold and ORDER.index(relaxed[k][1]) < ORDER.index(cur):
+            out[k] = (v, relaxed[k][1])
+        else:
+            out[k] = (v, cur)
+        st[k + "?"] = lv if up else None
+    return out
 
 
 def notify(cfg, title, color, lines):
@@ -174,8 +258,9 @@ def relieve(cfg, vals, m, st):
     did = []
     if cfg.get("RELIEF", "1") != "1":
         return did
-    mem_crit = vals.get("mem avail", (0, "ok"))[1] == "crit"
-    swap_crit = vals.get("swap", (0, "ok"))[1] == "crit"
+    mem_lv = ORDER.index(vals.get("mem avail", (0, "ok"))[1])
+    mem_warn, mem_crit = mem_lv >= 1, mem_lv >= 2       # 주의부터 새 일을 멈추고, 위험부터 얼린다
+    swap_crit = vals.get("swap in", (0, "ok"))[1] in ("crit", "fatal")
     if swap_crit:
         used = m["SwapTotal"] - m["SwapFree"]
         if m["MemAvailable"] > used + 4 * 1024 ** 3:
@@ -186,14 +271,14 @@ def relieve(cfg, vals, m, st):
             did.append("swap 을 비울 메모리가 모자람")
     lock = queue_lock(cfg)
     pause = Path(lock + ".pause") if lock else None
-    if (mem_crit or swap_crit) and pause and not pause.exists():
+    if (mem_warn or swap_crit) and pause and not pause.exists():
         try:
-            pause.write_text("klaw-status: " + ", ".join(k for k, (v, lv) in vals.items() if lv == "crit") + " 위험\n")
+            pause.write_text("klaw-status: " + ", ".join(f"{k} {lv}" for k, (v, lv) in vals.items() if lv != "ok") + "\n")
             os.chmod(pause, 0o664)
             did.append("빌드 줄: 새 일 받지 않음")
         except OSError:
             pass
-    if not (mem_crit or swap_crit) and pause and pause.exists() and pause.read_text().startswith("klaw-status"):
+    if not (mem_warn or swap_crit) and pause and pause.exists() and pause.read_text().startswith("klaw-status"):
         pause.unlink(missing_ok=True)
         did.append("빌드 줄: 다시 받음")
     frozen = st.get("frozen", [])
@@ -212,38 +297,50 @@ def relieve(cfg, vals, m, st):
 
 
 def label(k, v):
-    names = {"mem avail": "남은 메모리", "swap": "swap 사용"}
+    if k == "swap in":
+        return f"swap 다시 읽기 {v}MB/s"
+    names = {"mem avail": "남은 메모리"}
     name = names.get(k, k.replace("disk ", "디스크 "))
     return f"{name} {v}%"
 
 
 def main():
     cfg = {**conf(HOME / ".config/klaw/health.env"), **conf(HOME / ".config/klaw/status.env")}
-    vals, m = measure(cfg)
     try:
         st = json.loads(STATE.read_text())
     except (OSError, ValueError):
         st = {}
+    st.pop("swap", None)                                  # 예전 기준(쓰인 swap %)의 상태
+    now = time.time()
+    relaxed, _ = measure(cfg, dict(st), relax={"mem avail", "swap in"})
+    raw, m = measure(cfg, st)
     mode = sys.argv[1] if len(sys.argv) > 1 else "--print"
+    vals = settle(cfg, raw, relaxed, st, now) if mode == "--check" else raw
     if mode == "--check":
         changed = [(k, v, lv, st.get(k, "ok")) for k, (v, lv) in vals.items() if lv != st.get(k, "ok")]
+        # 짧게 스친 경보의 정상 복귀는 알리지 않는다
+        quiet = [c for c in changed if c[2] == "ok" and now - st.get(c[0] + "@", now) < 60 * float(cfg.get("NOTIFY_MIN", 15))]
+        for k, v, lv, _ in quiet:
+            st[k], st[k + "@"] = lv, now
+        changed = [c for c in changed if c not in quiet]
         did = relieve(cfg, vals, m, st)
         if did and not changed:
             notify(cfg, "🛠️ 서버 자원 덜어 냄", "YELLOW", did)
         if changed:
-            worst = max((lv for _, _, lv, _ in changed), key=["ok", "warn", "crit"].index)
-            title = {"ok": "🟢 서버 자원 정상으로 돌아옴", "warn": "🟡 서버 자원 경고", "crit": "🔴 서버 자원 위험"}[worst]
+            worst = max((lv for _, _, lv, _ in changed), key=ORDER.index)
+            title = {"ok": "🟢 서버 자원 정상으로 돌아옴", "warn": "🟡 서버 자원 주의", "crit": "🔴 서버 자원 위험",
+                     "fatal": "🚨 서버 메모리 치명: #human-task 확인 필요"}[worst]
             lines = [f"{label(k, v)}: {prev} → {lv}" for k, v, lv, prev in changed]
             if did:
                 lines += ["한 일: " + "; ".join(did)]
             if worst != "ok":
                 lines += ["메모리·swap 상위(다른 계정 것은 알리기만 함):"] + top_users()
-            color = {"ok": "GREEN", "warn": "YELLOW", "crit": "RED"}[worst]
+            color = {"ok": "GREEN", "warn": "YELLOW", "crit": "RED", "fatal": "RED"}[worst]
             if notify(cfg, title, color, lines) or not cfg.get("DCARD_DIR"):
                 for k, v, lv, _ in changed:
-                    st[k] = lv
+                    st[k], st[k + "@"] = lv, now
         for k in list(st):
-            if k.startswith(("disk ", "mem ", "swap")) and k not in vals:
+            if k.startswith(("disk ", "mem ", "swap")) and k.rstrip("@?") not in vals and k != "_vm":
                 del st[k]
     head, waiting = queue_status()
     fails = failed_units()

@@ -186,6 +186,7 @@ CI(`.github/workflows/ci.yml`)는 이 스크립트를 돌리고, 따로 `leanche
 | 반격자, 단조 프레임워크, MFP | 흐름 분석 공통 | `analysis.mfp` | 위 두 분석이 이것을 씀 | 적용 (`def_flow`가 위 두 분석을 통해 씀) |
 | 상수 전파 격자 (미정/상수/불명) | 금액 | `analysis.const_meet` | `test_analysis.py` | 구현 |
 | 지배자 트리 | 위임 사슬 | `analysis.dominators`, `ksemcheck.delegation_chains` | `test_analysis.py` 법률→시행령 둘→규칙 | 적용 (법률유보 후보에 `chain`·`rooted`를 남김, 등급은 M 그대로) |
+| 읽기 매개변수가 셋인 타입 판정 | 자치법규 법률유보 (지방자치법 제28조제1항 단서, 제29조) | `ksemcheck.local_addr`·`local_basis`·`local_purpose_basis`, `lean/KLawC/Theories/LocalReserve.lean` (`strict_least`, `all_unreserved`) | `test_regressions.py` ok21: 합성 조례 6조의 받는 쪽·근거·읽기, 생성 `Checks/T*.lean` 꼴 | 적용 (받는 쪽은 어휘 표가 정하므로 등급은 M, 분모는 `coverage.json` `local_reserve`, #212) |
 | Datalog: 반순진 평가, 안전성, 계층화 부정 | 검사 규칙 명세 | `analysis.datalog`, `lean/KLawC/Theories/GraphCheck.lean` | `test_analysis.py` 이행 폐쇄, 부정 순환·안전성 위반 거부, `check.sh` 7c: 같은 규칙의 파이썬 결과와 Lean 결정 함수의 도달·고립 집합이 같음 | 구현 (작은 그래프에서 두 구현을 대조, 본 파이프라인의 검사 규칙은 아직 코드로 씀) |
 | 기억 집합 (역참조 색인) | 증분 재검사 | `analysis.remembered_set`, `klawc.py --incremental` | `test_analysis.py`, `test_benchmark.py`: 증분 결과가 처음부터 돌린 결과와 같음 | 적용 (바뀐 법령과 그것을 인용하는 법령을 알리고, 바뀐 것이 없으면 건너뜀. 법령 사이 검사는 캐시된 샤드에서 다시 계산) |
 | Fourier–Motzkin 소거 + Farkas 인증서 | 수치 제약 | `analysis.fourier_motzkin`, `lean/KLawC/Core/Farkas.lean` `check_sound` | `test_analysis.py`, `check.sh` 7b: 파이썬이 만든 인증서를 Lean `decide`가 다시 확인, 틀린 인증서는 거부 | 적용 (기한 차이 제약에 연결, 금액 다변수는 구현) |

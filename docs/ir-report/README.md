@@ -1,0 +1,86 @@
+# 현황 보고서(IR 보고서)
+
+사람이 읽는 현황 보고서를 스크립트가 만듭니다(#289). LLM은 쓰지 않고, 같은 입력이면 같은 파일이 나옵니다. 생성된 보고서와 지표 시계열은 이 저장소에 커밋하지 않고 별도의 보고서 레포에 둡니다.
+
+| 파일 | 하는 일 |
+|---|---|
+| `scripts/ir_metrics.py` | 빌드 출력에서 지표 한 줄을 뽑습니다(#284) |
+| `scripts/ir_findings.py`, `findings.jsonl` | 원문 대조가 끝난 발견 목록과 그 검사(#286) |
+| `scripts/ir_report.py`, `template.md` | 보고서를 만듭니다(#285) |
+| `ops/server/bin/klaw-ir-report` | 보고서 레포와 vault에 올립니다. 팀 서버에서만 씁니다(#287, #288) |
+
+## 견본으로 돌려 보기
+
+```bash
+python3 ksem/klawc.py all --raw tests/samples/sample --out /tmp/out/law
+python3 scripts/ir_metrics.py pack /tmp/out --commit "$(git rev-parse HEAD)" --to /tmp/in
+python3 scripts/ir_report.py apply /tmp/report /tmp/in/*.json
+python3 scripts/ir_report.py github --out /tmp/github.json     # 없어도 됨. 그 자리는 "갱신 실패"로 남음
+python3 scripts/ir_report.py render /tmp/report --github /tmp/github.json
+python3 -I tests/test_ir_report.py
+```
+
+## 지표 한 줄(`data/metrics.jsonl`)
+
+한 줄이 전체 빌드 하나입니다. 커밋과 스냅샷 날짜가 같은 줄은 하나만 남습니다. 열을 더할 때는 `SCHEMA`를 올리고 아래 표에 적습니다. 옛 줄에 없는 열은 `null`로 읽습니다.
+
+`null`은 "모름"입니다. 파일이 없거나 조각 하나의 값을 모르면 `null`이고, 0은 세어 보니 0건이라는 뜻입니다.
+
+| 열 | 뜻 | 나오는 곳 |
+|---|---|---|
+| `schema` | 줄의 형식 번호. 지금 1 | |
+| `finished` | 빌드가 끝난 때(한국 시각) | `build_status.json` |
+| `commit` | 빌드한 커밋, 40자 | 부르는 쪽 |
+| `snapshot.date`, `snapshot.sha256` | 법령 스냅샷의 날짜와, 파일별 해시 목록의 해시 | `build_status.json`, 스냅샷의 `manifest.jsonl` |
+| `build.seconds` | 빌드 단계들의 시간 합. 자치법규 단계가 기록에 없으면 `null` | `build_status.json` |
+| `build.peak_bytes` | 최고 메모리(바이트) | 빌드 줄 기록 |
+
+`corpora`에는 코퍼스(`law` 법령·행정규칙, `ordin` 자치법규)마다 다음 열이 있습니다. 조각 빌드는 조각의 합입니다. `laws`, `roundtrip_*`는 조각마다 전체 문맥을 다시 세므로 첫 조각의 값을 씁니다.
+
+| 열 | 뜻 | 나오는 곳 |
+|---|---|---|
+| `laws` | 읽은 법령 수 | `summary.json` |
+| `refs`, `refs_ok` | 인용 수, 대상이 실제로 있는 인용 수 | `summary.json` |
+| `roundtrip_checked`, `roundtrip_ok` | 원문 왕복을 검사한 수, 맞은 수 | `summary.json` |
+| `units`, `parsed` | 문장 단위 수, 규범 형식으로 읽은 수 | `coverage.json` |
+| `grade_a`, `grade_b`, `grade_c`, `grade_m` | 등급별 신호 수. 구조 결함, 충돌, 수치 충돌, 정의 불일치를 더한 값. 법률유보 후보(`typing.jsonl`)는 등급이 없어 넣지 않음 | `summary.json`, `*conflicts.jsonl` |
+| `conflicts`, `resolved`, `quantity_conflicts`, `definition_conflicts` | 충돌 후보, 해소된 쌍, 수치 충돌, 정의 불일치 | 같은 이름의 `.jsonl` |
+| `audit_declarations`, `audit_runs` | 공리 감사를 통과한 선언 수의 합, 감사를 돌린 횟수 | `lake.log` |
+
+## 발견 목록(`findings.jsonl`)
+
+한 줄이 발견 하나이고, 사람이 PR로 고칩니다. 보고서에는 `verdict`가 `확인`이고 마지막 빌드에도 있는 것만 나옵니다.
+
+| 칸 | 뜻 |
+|---|---|
+| `id` | `결함 종류:법령 ID:조`. 정의 불일치는 끝에 용어를 붙입니다. 검사가 나머지 칸에서 다시 만들어 맞춥니다 |
+| `kind`, `grade` | 빌드가 낸 결함 종류와 등급(A/B/C/M) |
+| `places` | 조문들. `law` 이름, `law_id` 법령 ID, `art` 조문 번호, `quote` 원문 인용. 인용 결함은 첫 번째가 인용한 조문입니다 |
+| `term` | 정의 불일치의 용어 |
+| `fact` | 대조로 확인한 사실. 값을 판단하는 말은 쓰지 않습니다(AGENTS.md 5항) |
+| `verdict` | `확인`, `거짓`, `보류` |
+| `checked_by`, `checked`, `snapshot` | 대조한 사람이나 도구, 대조한 날, 대조한 스냅샷 |
+| `issue`, `regression` | 관련 이슈 번호, 회귀 시험 이름. `거짓`은 둘 가운데 하나가 있어야 합니다. 고친 뒤에는 `regression`을 적습니다 |
+
+```bash
+python3 scripts/ir_findings.py check                     # 형식
+python3 scripts/ir_findings.py verify --snap <스냅샷>     # 인용이 원문 XML에 글자 그대로 있는지
+python3 scripts/ir_findings.py status <빌드 출력>         # 빌드에 같은 발견이 있는지
+```
+
+인용은 원문 XML에서 옮깁니다. 빌드 출력의 `text`는 파서가 문장 끝을 다듬은 글이라 원문과 다를 수 있습니다("말하며"가 "말한다"로 나옵니다).
+
+"현재 빌드에 없음"은 빌드마다 바뀌므로 이 목록이 아니라 보고서 레포의 사본(`data/findings.jsonl`의 `in_build`)에 적힙니다.
+
+## 증감의 기준
+
+- 빌드 지표(유효 인용률, IR 파싱률, 공리 감사 선언 수)는 바로 앞 빌드와 비교합니다.
+- 열린 버그와 대조 끝난 발견은 기간(7일)이 시작할 때와 비교합니다. 이슈의 라벨은 지금 붙은 것을 씁니다.
+
+## 법 분야
+
+지금은 법령 위계, 구조 검사 종류, 원문 유형으로 나눕니다. 세법이나 노동법 같은 법 분야로 나누려면 법령을 분야에 잇는 공식 분류표가 있어야 하는데, 스냅샷 목록에는 그런 열이 없습니다.
+
+## 코멘트
+
+보고서의 "이번 기간 코멘트"만 사람이 씁니다. 보고서 레포의 `reports/latest.md`에서 시작 줄과 끝 줄 사이를 고치면, 다시 만들 때 그대로 옮깁니다. 시작 줄이나 끝 줄이 없어지면 생성이 멈춥니다.

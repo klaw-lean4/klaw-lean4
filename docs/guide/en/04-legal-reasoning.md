@@ -4,8 +4,8 @@ order: 4
 lang: en
 title: Translating Legal Principles into Math
 summary: How klaw translates principles like lex superior, lex specialis, provisos, 'conforms to this Act', act restrictors, statutory reservation, open texture, and non-explosion into Lean theorems—and what remains as an explicit premise.
-updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+updated: 2026-12-12
+basis_commit: dc4eb7039b1b
 sources:
   - lean/KLawC/Theories/Specialis.lean
   - lean/KLawC/Theories/Fit.lean
@@ -17,6 +17,7 @@ sources:
   - lean/KLawC/Core/Arith.lean
   - ksem/ksemcheck.py
   - docs/RIGOR.md
+  - lean/KLawC/Theories/LocalReserve.lean
 keywords:
   - lex superior
   - lex specialis
@@ -84,7 +85,7 @@ Because restrictor atoms are uninterpreted, `coexist` means "a coexisting interp
 
 ## 8. Statutory Reservation as Type Checking (`Core/Arith.lean`)
 
-`KLawC.Typing.wellTyped` checks that any clause below statute level (`level > 1`) imposing `obl`, `proh`, or `nopower` has `basis = true` (cites a higher-tier delegation). Because delegation-phrase detection is incomplete, failures are Grade M candidates.
+`KLawC.Typing.wellTyped` checks that any clause below statute level (`level > 1`) imposing `obl`, `proh`, or `nopower` has `basis = true` (cites a higher-tier delegation). Because delegation-phrase detection is incomplete, failures are Grade M candidates. Local legislation uses `KLawC.LocalReserve.reserved` instead (`Theories/LocalReserve.lean`, #212): only duties on residents need a statutory basis (Local Autonomy Act Art. 28(1) proviso), and four interpretive choices stay reading parameters.
 
 ## 9. Open Texture, Precedents, and Discretion (`Core/OpenTexture.lean`)
 
