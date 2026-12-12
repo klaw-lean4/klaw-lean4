@@ -50,6 +50,9 @@ keywords:
 |---|---|
 | `summary.json` | 전체 통계: 법령 수, 인용 수, 진단 건수, `roundtrip_checked` / `roundtrip_ok`, 실행 시간 등 |
 | `faults.jsonl` | 구조 검사(`klawc.py`)가 찾은 진단 목록: A(없는·삭제된 인용 등)와 M(준용 순환, 위임 미이행 등) |
+| `case_cites.jsonl` | 판례·법령해석례·행정심판례가 인용한 조문과 이음 상태(#188). 신호 `caseCiteMissing`(M)은 `faults.jsonl`에 |
+| `treaty_cites.jsonl` | 법령이 인용한 조약의 조와 조약 원문에 이은 상태(#188). 신호 `treatyCiteMissing`(M)은 `faults.jsonl`에 |
+| `treaty_norms.jsonl` | 조약 조문을 문장 문법으로 형식화한 결과(#190). 검사에는 쓰지 않음 |
 | `coverage.json` | 문장층 통계: 단위·위계·문형별 IR 비율, 실패 이유별 개수, 정의어 앞선 사용·미사용 정의 수 등 |
 | `conflicts.jsonl` | 규범 충돌 후보 (B·C 등급). 각각 `lean` 정리 이름, `cover` 판정, `pair_group` 번호 포함 |
 | `conflict_groups.jsonl` | `conflicts.jsonl`을 조문 쌍 단위로 묶은 표. n번째 줄이 `pair_group` n |

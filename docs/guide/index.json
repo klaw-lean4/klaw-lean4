@@ -379,7 +379,9 @@
    },
    "sources": [
     "compiler/resolve.py",
+    "ksem/kcase.py",
     "ksem/klawc.py",
+    "ksem/ktrty.py",
     "ksem/merge_report.py",
     "lean/KLawC/Core/Refs.lean"
    ],
@@ -1168,6 +1170,9 @@
    "generated-lean",
    "numeric-checks"
   ],
+  "ksem/kcase.py": [
+   "structure-checks"
+  ],
   "ksem/kfine.py": [
    "law-basics",
    "numeric-checks"
@@ -1200,6 +1205,9 @@
   "ksem/ktax.py": [
    "generated-lean",
    "numeric-checks"
+  ],
+  "ksem/ktrty.py": [
+   "structure-checks"
   ],
   "ksem/merge_report.py": [
    "grades-and-outputs",
