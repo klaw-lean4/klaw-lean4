@@ -263,7 +263,7 @@ theorem z0 : ∀ x : Nat → Int, ¬ ∀ c ∈ (cs : List Lin), sat x c := fun x
 | `entail_one` | `W ∧ g ∧ ¬a` 의 Farkas 인증서가 통과하면 `W ∧ g → a` |
 | `covers_sound` | 원칙의 갈래마다 특칙의 한 갈래를 고르고 부등식마다 승수를 두어 통과하면, `W` 아래 모든 배정에서 원칙 → 특칙 |
 
-생성 코드 `Quorums.lean`은 짝마다 함의 방향을 `covers_sound`로, 함의하지 않는 방향을 구체적 배정(증인)의 `decide`로 닫습니다. `scripts/check.sh` 6ba단계 견본은 좁음·같음·넓음 2·비교 불가 다섯 짝이어야 합니다.
+생성 코드 `Quorums.lean`은 짝마다 함의 방향을 `covers_sound`로, 함의하지 않는 방향을 구체적 배정(증인)의 `decide`로 닫습니다. `scripts/check.sh` 6bc단계 견본은 좁음·같음·넓음 2·비교 불가 다섯 짝이어야 합니다.
 
 ## 8. 수치 한정어와 규범 충돌의 관계
 
