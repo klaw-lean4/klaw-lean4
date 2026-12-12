@@ -42,6 +42,9 @@ def why_not(find, to):
         return None if to == (". " if plain == "." else plain) else "글자 하나 규칙은 전각·호환 글자만(마침표는 '. ')"
     if len(_HAN_RX.findall(find)) < 2 or find != find.strip() or to != to.strip():
         return "한글 두 자 이상이고 앞뒤 공백이 없어야 함"  # ' .' → '' 같은 규칙은 문장을 이어 붙인다
+    # 마침표는 문장을 나눈다. '…한다 기술료는' 처럼 '다' 와 다음 말 사이에 더하는 것만 받고, 지우는 것은 받지 않는다(부록 문장 부호 1)
+    if find.count(".") != to.count(".") and re.sub(r"(?<=다)\.(?= [가-힣])", "", to) != find:
+        return "마침표를 지우거나 문장 끝이 아닌 곳에 더함"
     return None if basis(find, to) else "띄어쓰기 규범으로 설명되지 않음"
 
 
