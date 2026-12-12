@@ -1369,10 +1369,12 @@ RUST_STAGES = {
     "tables": [("klaw-tables", "klaw-tables")],  # ktax·kequiv·kmirror. kcap 은 아직 파이썬
     "norm_checks": [("klaw-norm", "klaw-norm"), ("klaw-emit", "klaw-emit")],  # 뒤의 것은 검사 Lean(emit_checks)
     "shards": [("klaw-emit", "klaw-emit")],
+    "audit": [("klaw-audit", "klaw-audit")],  # kbuild.py full 의 all-source-xml-audit (source_audit.py)
     "sem_rec": [("klaw-rec", "klaw-rec")],  # 문장층 레코드 추출(law_records·_stats·샤드). 명사구 층(kiwipiepy)은 파이썬
-    "sem_front": [("ksem-front", "ksem-front")],  # sem_law 의 문장 분석. 레코드 추출은 파이썬
+    "sem_front": [("ksem-front", "ksem-front")],
+    "sem": [("klaw-sem", "klaw-sem")],  # 문장층 단계 전체(sem_law·캐시·레코드·통계·준용 옮기기). 켜면 sem_front·sem_rec 대신  # sem_law 의 문장 분석. 레코드 추출은 파이썬
 }
-RUST_OPT_IN = {"sem_front"}  # all 에 들지 않는 단계 (ksem-front 는 아직 한 줄 속도가 파이썬+C 보다 느림)
+RUST_OPT_IN = {"sem_front", "sem"}  # all 에 들지 않는 단계 (ksem-front 는 아직 한 줄 속도가 파이썬+C 보다 느림)
 
 def rust_stages():
     """{단계: {실행 파일 이름: 경로}}. 환경변수 KLAW_RUST, KLAW_RUST_XML 을 읽는다. 잘못된 이름이나 없는 실행 파일은 멈춘다."""
@@ -1944,6 +1946,43 @@ def _tables_rust(b, kcap, wif):
     print(f"[4b tax] 누진 구간표 {tst['tables']}개 중 {tst['read']}개 형식화 ({tst['rows']}행, 못 읽은 행 {tst['row_failed']}), "
           f"결함 {tst['faults']}" + (": " + ", ".join(f"{k} {v}" for k, v in tg) if tg else ""))
 
+def _sem_rust(b, S):
+    """stage_sem 전체를 klaw-sem 으로(#180, 켜려면 KLAW_RUST 에 sem). 명사구 층이 켜져 있으면 두 번 돈다:
+    첫 번째(--knp-collect)는 law_records 가 knp.analyze 를 부를 주어 글(run_sem 과 준용 치환 뒤)을 모으고 sem 캐시를 채우며,
+    파이썬(kiwipiepy)이 그 글만 분석해 표를 만든 뒤 두 번째가 표를 받아 최종 출력을 쓴다(sem 캐시를 읽으므로 빠름).
+    레코드 캐시(_rec_cache.pkl)와 명사구 캐시(_knp_cache.pkl)는 쓰지 않는다(피클. 없거나 예전 것이어도 결과는 같다).
+    돌려줌: (coverage, 캐시 재사용 수, 준용 이동 수, 법령 오류 수)."""
+    d = os.path.join(_rust_dir(b), "klaw-sem")
+    os.makedirs(d, exist_ok=True)
+    refs_p = b.rust_refs_checked or _write_jsonl(os.path.join(d, "refs.jsonl"), b.refs)
+    jun_p = _write_jsonl(os.path.join(d, "junyong.jsonl"), b.junyong)
+    common = ["--version", S.VERSION, "--json", "orjson" if S._orjson is not None else "std", "--jobs", _rust_jobs(b)]
+    base = [b.rust["sem"]["klaw-sem"], "run", "--laws", _rust_laws_jsonl(b), "--out", b.out, "--refs", refs_p, "--junyong", jun_p] + common
+    cov, typ, r1, r2, chp = (os.path.join(d, n) for n in ("coverage.json", "typing.jsonl", "report1.json", "report2.json", "chains.json"))
+    # 첫 번째: sem 캐시를 채우고(캐시 재사용 수는 이 실행의 것), 위임 사슬과 명사구 층이 부를 주어 글을 모은다
+    cp = os.path.join(d, "knp.collect.jsonl")
+    _rust_run(base + ["--knp-collect", cp, "--report", r1, "--chains-out", chp])
+    with open(cp, encoding="utf-8") as fh:
+        texts = [json.loads(x) for x in fh]
+    # 파이썬 run_sem 이 남기는 피클 캐시 둘과 명사구 표 (klaw-rec 를 씀)
+    rec_bin = os.path.join(_RUST_ROOT, "klaw-rec", "target", "release", "klaw-rec")
+    if not os.access(rec_bin, os.X_OK):
+        sys.exit(f"KLAW_RUST: sem 단계에는 klaw-rec 도 필요합니다 ({rec_bin})")
+    kp = S.sem_caches_rust([l for l in b.laws if not l.get("context")], b.out, chp, b.rust["sem"]["klaw-sem"], rec_bin,
+                           common, texts, os.path.join(d, "caches"), b.jobs)
+    # 두 번째: 표를 받아 최종 출력(sem 캐시를 읽으므로 문장 분석을 다시 하지 않음. volatile 법령만 다시)
+    _rust_run(base + (["--knp", kp] if kp else []) + ["--coverage", cov, "--typing", typ, "--report", r2])
+    with open(r1, encoding="utf-8") as fh:
+        rep1 = json.load(fh)
+    with open(r2, encoding="utf-8") as fh:
+        rep2 = json.load(fh)
+    with open(cov, encoding="utf-8") as fh:
+        b.rep = json.load(fh)
+    with open(typ, encoding="utf-8") as fh:
+        b.typing = [json.loads(x) for x in fh]
+    print(f"[5 sem] Rust 문장층(klaw-sem)으로 법령 {rep1['laws']}개 (명사구 층이 부를 글 {len(texts)})")
+    return b.rep, rep1["cached"], rep2["junyong_moved"], rep2["errors"]
+
 def stage_sem(b):
     """[5 sem] 문장층 IR (+ [5b junyong] 준용 규범을 호출 지점으로). 결과는 b.rep 와 OUT/sem/ 캐시."""
     if b.a.no_sem:
@@ -1951,6 +1990,11 @@ def stage_sem(b):
     import ksemcheck as S, time
     t0 = time.time()
     laws = b.laws
+    if "sem" in b.rust:
+        rep, cached, npj, nerr = _sem_rust(b, S)
+        print(f"[5b junyong] 치환을 갖춘 준용 {npj}건의 규범을 호출 지점으로 옮김")
+        _print_sem(b, rep, cached, nerr, t0)
+        return
     chains = S.delegation_chains(laws, b.refs)
     front = b.rust.get("sem_front", {}).get("ksem-front")
     rec = b.rust.get("sem_rec", {}).get("klaw-rec")
@@ -1959,9 +2003,13 @@ def stage_sem(b):
                                               rec=rec)
     npj = S.propagate_junyong(laws, b.junyong, b.out, chains)
     print(f"[5b junyong] 치환을 갖춘 준용 {npj}건의 규범을 호출 지점으로 옮김")
-    rep = b.rep = S.coverage(total, errs)
+    b.rep = S.coverage(total, errs)
+    _print_sem(b, b.rep, cached, len(errs), t0)
+
+def _print_sem(b, rep, cached, nerr, t0):
+    import time
     print(f"[5 sem] 문장·항목 {rep['units']}개 중 {rep['parsed']}개를 IR 로 ({rep['coverage']*100:.2f}%), "
-          f"모호 {rep['ambiguous']}개, 캐시 재사용 법령 {cached}, 법령 오류 {len(errs)}  ({time.time()-t0:.0f}초)")
+          f"모호 {rep['ambiguous']}개, 캐시 재사용 법령 {cached}, 법령 오류 {nerr}  ({time.time()-t0:.0f}초)")
     if b.np_layer is False:
         print("        명사구 층 꺼짐 (kiwipiepy 없음, coverage.json np_layer=false)")
     for u, c in rep["by_unit"].items():

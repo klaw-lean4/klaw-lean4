@@ -2,7 +2,7 @@
 //!
 //!   klaw-sem run --laws LAWS.jsonl --out OUT (--version V | --ksem-dir DIR) [--refs REFS.jsonl | --chains CHAINS.json]
 //!                [--junyong JUNYONG.jsonl] [--knp KNP.jsonl] [--json orjson|std] [--jobs N] [--window N]
-//!                [--coverage FILE] [--typing FILE] [--report FILE] [--chains-out FILE]
+//!                [--coverage FILE] [--typing FILE] [--report FILE] [--chains-out FILE] [--knp-collect FILE]
 //!                [--penalty FILE] [--penalty-stats FILE]
 //!   klaw-sem chains --laws LAWS.jsonl --refs REFS.jsonl [--out FILE]
 //!   klaw-sem penalty --laws LAWS.jsonl --sem-dir DIR [--out FILE] [--stats FILE] [--jobs N]
@@ -186,6 +186,11 @@ fn cmd_run(o: HashMap<String, String>) {
         write_file(p, pyjson::std_string(&Value::Object(chains.clone())).as_bytes());
     }
     let knp = o.get("knp").map(|p| klaw_rec::read_knp(Path::new(p)).unwrap_or_else(|e| die(&format!("knp: {e}"))));
+    // --knp-collect (통합용): 명사구 표를 보지 않고 law_records 가 knp.analyze 를 부를 주어 글(run_sem 과 준용 치환 뒤)을 모은다.
+    // 이때 레코드·coverage 의 명사구 칸은 층이 꺼진 것처럼 나오므로, 부르는 쪽은 표를 만든 뒤 --knp 로 다시 돌린다.
+    if o.contains_key("knp-collect") {
+        klaw_rec::rec::KNP_COLLECT.set(Default::default()).unwrap();
+    }
 
     // 2. run_sem: 법령마다 sem 캐시·분석·레코드, 부모는 법령 순서로 합친다
     let sem_dir = out.join("sem");
@@ -285,6 +290,12 @@ fn cmd_run(o: HashMap<String, String>) {
     }
     let report = json!({"laws": n_laws, "cached": cached_n, "errors": errors.len(), "typing": n_typing, "junyong_moved": n_moved,
                         "units": rep["units"], "parsed": rep["parsed"], "penalty": pen, "sem_seconds": (t_sem * 1000.0).round() / 1000.0});
+    if let Some(p) = o.get("knp-collect") {
+        let mut v: Vec<String> = klaw_rec::rec::KNP_COLLECT.get().unwrap().lock().unwrap().drain().collect();
+        v.sort();
+        let body: String = v.iter().map(|t| pyjson::std_string(&Value::String(t.clone())) + "\n").collect();
+        write_file(p, body.as_bytes());
+    }
     if let Some(p) = o.get("report") {
         write_file(p, pyjson::std_string(&report).as_bytes());
     }

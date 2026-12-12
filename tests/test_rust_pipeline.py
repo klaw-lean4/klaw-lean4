@@ -64,6 +64,42 @@ try:
     build(rs, CASES[1][1], OFF)
     with contextlib.redirect_stdout(io.StringIO()) as log:
         assert compare_build.main(py, rs) == 0, log.getvalue()
+    # klaw-sem(문장층 전체, 켜야만 도는 단계): 새로, 캐시 재사용, Rust 가 만든 캐시를 파이썬이 읽기
+    for name, args in CASES:
+        py, rs = os.path.join(tmp, "py-" + name), os.path.join(tmp, "sem-" + name)
+        log_rs = build(rs, args, {**OFF, "KLAW_RUST": "all,sem"})
+        assert "Rust 문장층(klaw-sem)" in log_rs, log_rs[-800:]
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            assert compare_build.main(py, rs) == 0, (name, log.getvalue())
+    py, rs = os.path.join(tmp, "py-sample_ext"), os.path.join(tmp, "sem-sample_ext")
+    log_rs = build(rs, CASES[1][1], {**OFF, "KLAW_RUST": "all,sem"})
+    assert "캐시 재사용 법령 5" in log_rs, log_rs
+    with contextlib.redirect_stdout(io.StringIO()) as log:
+        assert compare_build.main(py, rs) == 0, log.getvalue()
+    build(rs, CASES[1][1], OFF)
+    with contextlib.redirect_stdout(io.StringIO()) as log:
+        assert compare_build.main(py, rs) == 0, log.getvalue()
+    print("sem: SAME")
+    # klaw-audit(source_audit.py): 견본으로 만든 가짜 스냅샷(깨진 XML 하나 포함, 파이썬에 미루는 길)
+    snap = os.path.join(tmp, "snap")
+    for kind, src in (("law", "sample"), ("admrul", "sample_admrul"), ("ordin", "sample_tax"), ("detc", "sample_detc")):
+        os.makedirs(os.path.join(snap, kind, "body"))
+        for f in sorted(os.listdir(os.path.join(S, src))):
+            if f.endswith(".xml"):
+                shutil.copy(os.path.join(S, src, f), os.path.join(snap, kind, "body", f))
+    with open(os.path.join(snap, "law", "body", "broken.xml"), "w", encoding="utf-8") as fo:
+        fo.write("<법령><조문>깨짐</법령>\n")
+    scope = ["--semantic-scope", "law+admrul", "--semantic-scope", "ordin", "--semantic-scope", "detc"]
+    outs = {}
+    for tag, cmd in (("py", [sys.executable, os.path.join(ROOT, "ksem", "source_audit.py")]),
+                     ("rs", [os.path.join(ROOT, "rust", "klaw-audit", "target", "release", "klaw-audit"), "--python", sys.executable,
+                             "--ksem", os.path.join(ROOT, "ksem")])):
+        o = os.path.join(tmp, "audit-" + tag)
+        r = subprocess.run(cmd + ["--snap", snap, "--out", o, "--jobs", "2"] + scope, capture_output=True, text=True)
+        outs[tag] = (r.returncode, r.stdout, open(os.path.join(o, "source_audit.json"), "rb").read())
+    assert outs["py"] == outs["rs"], (outs["py"][:2], outs["rs"][:2])
+    assert b"broken.xml" in outs["py"][2]
+    print("audit: SAME")
     # 모르는 단계 이름, 없는 실행 파일은 파이썬으로 몰래 돌아가지 않고 멈춘다
     for env, msg in (({"KLAW_RUST": "parse,nope"}, "모르는 단계"), ({"KLAW_RUST_XML": os.path.join(tmp, "nope")}, "실행 파일이 없습니다")):
         r = subprocess.run([sys.executable, os.path.join(ROOT, "ksem", "klawc.py"), "all", "--raw", os.path.join(S, "sample"),

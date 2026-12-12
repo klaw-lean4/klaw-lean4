@@ -904,6 +904,133 @@ def _knp_rows(texts):
                      "keys": sorted({_knp.np_key(x) for x in na["readings"]}) if na["ok"] else []})
     return rows, _knp.pop_new_templates()
 
+def knp_table(texts, path, jobs=None):
+    """명사구 층 표(klaw-rec·klaw-sem 의 --knp)를 path 에 쓴다. texts 마다 knp.analyze 를 kiwipiepy 로 돌린다(새 템플릿은 버림).
+    결과는 템플릿 캐시와 무관하므로 디스크 캐시를 먼저 읽어 빠르게 한다."""
+    _knp.load_disk_cache(os.path.join(os.path.dirname(path), "_knp_cache.pkl"))
+    chunks = [texts[i: i + 64] for i in range(0, len(texts), 64)]
+    if len(chunks) > 1 and jobs != 1:
+        _knp.kiwi()
+        with Pool(min(jobs or (os.cpu_count() or 4), len(chunks))) as pool:
+            outs = list(pool.imap(_knp_rows, chunks))
+    else:
+        outs = [_knp_rows(c) for c in chunks]
+    with open(path, "w", encoding="utf-8") as fo:
+        for rows, _ in outs:
+            for r in rows:
+                fo.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+def sem_caches_rust(laws, out, chains_path, sem_bin, rec_bin, base_args, all_texts, tmp, jobs=None):
+    """klaw-sem 모드(#180)에서 파이썬 run_sem 이 남기는 피클 캐시 둘(_rec_cache.pkl, _knp_cache.pkl)을 같은 내용으로 쓰고,
+    klaw-sem 최종 실행에 넘길 명사구 표 파일 경로를 돌려준다. laws 는 문맥 전용이 아닌 법령, sem 캐시는 이미 채워져 있다.
+    - 다시 분석할 법령(레코드 캐시가 맞지 않는 것)에서 law_records 가 부르는 주어 글 S1 을 모은다: 기준일에 따라 바뀌지 않는 법령은
+      klaw-rec --knp-collect, 바뀌는(volatile, sem 캐시 없음) 법령은 준용 없이 klaw-sem --knp-collect(sem 폴더는 같은 곳).
+    - S1 은 kiwipiepy 로 분석해 새 템플릿을 남기고(파이썬 작업자와 같음), 나머지 글(레코드 캐시 법령, 준용 치환 뒤)은 표에만 넣는다.
+    - 다시 분석한 법령 가운데 volatile 이 아닌 것은 klaw-rec 의 (st, recs) 를 파이썬 꼴로 되돌려 레코드 캐시에 넣는다."""
+    import subprocess, shutil
+    def run(cmd):
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"{os.path.basename(cmd[0])} 실패 (rc {r.returncode}): {r.stderr[-3000:]}")
+    def dump(path, rows):
+        with open(path, "w", encoding="utf-8") as fo:
+            for l in rows:
+                fo.write(json.dumps(l, ensure_ascii=False) + "\n")
+        return path
+    os.makedirs(tmp, exist_ok=True)
+    sem_dir = os.path.join(out, "sem")
+    knp_cache_path = os.path.join(sem_dir, "_knp_cache.pkl")
+    rec_cache_path = os.path.join(sem_dir, "_rec_cache.pkl")
+    np_avail = _knp.available()
+    if np_avail:
+        _knp.load_disk_cache(knp_cache_path)
+    rec_ver_key = (VERSION, REC_VERSION, np_avail)
+    rec_cache = {}
+    try:
+        with open(rec_cache_path, "rb") as rf:
+            rv, rdata = pickle.load(rf)
+        if rv == rec_ver_key and isinstance(rdata, dict):
+            rec_cache = rdata
+    except Exception:
+        rec_cache = {}
+    with open(chains_path, encoding="utf-8") as fh:
+        chains = json.load(fh)
+    todo, vol = [], []
+    for l in laws:
+        ctx = law_ctx(l, chains)
+        if any(x.get("future") for x in l["articles"]):
+            vol.append(l)
+            continue
+        lid = l["id"]
+        if lid in rec_cache:
+            sha_saved, csig_saved, _, _ = rec_cache[lid]
+            if sha_saved == l["sha256"] and csig_saved == _ctx_sig(ctx) and os.path.exists(os.path.join(sem_dir, f"{lid}.jsonl")):
+                continue
+        todo.append(l)
+    rec_base = [rec_bin, "records", "--sem-dir", sem_dir, "--chains", chains_path, "--sem-version", VERSION,
+                "--jobs", str(jobs or os.cpu_count() or 1)]
+    s1 = set()
+    if np_avail and todo:
+        cp = os.path.join(tmp, "s1.jsonl")
+        run(rec_base + ["--laws", dump(os.path.join(tmp, "todo.jsonl"), todo), "--knp-collect", cp, "--out", os.devnull])
+        with open(cp, encoding="utf-8") as fh:
+            s1.update(json.loads(x) for x in fh)
+    if np_avail and vol:
+        vd = os.path.join(tmp, "vol")
+        os.makedirs(vd, exist_ok=True)
+        if not os.path.exists(os.path.join(vd, "sem")):
+            os.symlink(os.path.abspath(sem_dir), os.path.join(vd, "sem"))
+        cp = os.path.join(tmp, "s1v.jsonl")
+        run([sem_bin, "run", "--laws", dump(os.path.join(tmp, "vol.jsonl"), vol), "--out", vd, "--chains", chains_path,
+             "--knp-collect", cp] + base_args)
+        with open(cp, encoding="utf-8") as fh:
+            s1.update(json.loads(x) for x in fh)
+    kp = os.path.join(tmp, "knp.jsonl")
+    new_knp_all = {}
+    if np_avail:
+        rest = sorted(set(all_texts) - s1)
+        rows_all = []
+        for texts, keep in ((sorted(s1), True), (rest, False)):
+            chunks = [texts[i: i + 64] for i in range(0, len(texts), 64)]
+            if not chunks:
+                continue
+            if len(chunks) > 1 and jobs != 1:
+                _knp.kiwi()
+                with Pool(min(jobs or (os.cpu_count() or 4), len(chunks))) as pool:
+                    outs = list(pool.imap(_knp_rows, chunks))
+            else:
+                n0 = set(_knp._TEMPLATE_CACHE)
+                outs = [_knp_rows(c) for c in chunks]
+                if not keep:  # 이 프로세스 캐시에 새로 든 템플릿은 저장 대상이 아니다
+                    for k in set(_knp._TEMPLATE_CACHE) - n0:
+                        del _knp._TEMPLATE_CACHE[k]
+            for rows, nt in outs:
+                rows_all += rows
+                if keep and nt:
+                    new_knp_all.update(nt)
+        dump(kp, rows_all)
+    if todo:
+        recs_p = os.path.join(tmp, "recs.jsonl")
+        run(rec_base + ["--laws", os.path.join(tmp, "todo.jsonl") if os.path.exists(os.path.join(tmp, "todo.jsonl"))
+                        else dump(os.path.join(tmp, "todo.jsonl"), todo), "--out", recs_p] + (["--knp", kp] if np_avail else []))
+        new_rec_cache = dict(rec_cache)
+        meta = {l["id"]: (l["sha256"], _ctx_sig(law_ctx(l, chains))) for l in todo}
+        with open(recs_p, encoding="utf-8") as fh:
+            for ln in fh:
+                row = json.loads(ln)
+                if row["err"] is None:
+                    new_rec_cache[row["id"]] = meta[row["id"]] + (_st_from_rec(row["st"]), _recs_from_rec(row["recs"]))
+        try:
+            tmp_rc = f"{rec_cache_path}.{os.getpid()}.tmp"
+            with open(tmp_rc, "wb") as rf:
+                pickle.dump((rec_ver_key, new_rec_cache), rf, protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(tmp_rc, rec_cache_path)
+        except Exception:
+            pass
+    if new_knp_all:
+        _knp.save_disk_cache(knp_cache_path, new_knp_all)
+    return kp if np_avail else None
+
 _COUNTER_STATS = ("unit", "level", "mod", "rule", "fail", "tail", "at", "tags")
 
 def _st_from_rec(st):

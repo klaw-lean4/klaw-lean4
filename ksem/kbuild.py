@@ -245,9 +245,11 @@ def cmd_full(a):
         print(json.dumps(plan, ensure_ascii=False, indent=1))
         return
     run = Run(a.out, "full", plan)
-    audit_command = [
+    from klawc import rust_stages
+    audit_bin = rust_stages().get("audit", {}).get("klaw-audit")  # KLAW_RUST 에 audit 가 있으면 Rust 판 (#180)
+    audit_command = ([audit_bin, "--python", sys.executable, "--ksem", HERE] if audit_bin else [
         sys.executable,
-        os.path.join(HERE, "source_audit.py"),
+        os.path.join(HERE, "source_audit.py")]) + [
         "--snap",
         snap,
         "--out",
