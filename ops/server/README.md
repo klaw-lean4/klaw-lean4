@@ -42,6 +42,7 @@ klaw-queue --no-wait -- scripts/check.sh   # 돌고 있는 일이 있으면 기�
 - 모든 계정이 같은 잠금 파일을 씁니다. 팀 공용 폴더에 둔 스크립트 옆의 `queue.env` 가 기본값을 정하고, 개인 `~/.config/klaw/queue.env` 가 덮어씁니다.
 - 잠금 파일은 `scripts/auto_build.py` 의 코퍼스 잠금(`KLAW_BUILD_LOCK`)과 같은 파일로 둡니다. 자동 빌드와 손으로 돌린 빌드가 서로를 기다립니다.
 - 상한은 `systemd-run --user --scope -p MemoryMax=… -p MemorySwapMax=0` 입니다. 넘으면 그 일만 거둬지고 다른 사람의 일은 남습니다.
+- 공용 `queue.env`의 기본 상한(`QUEUE_MEM`)은 46G입니다. 자치법규 전체 빌드가 36G 안에서 끝나지 않아 올렸습니다(#178). `corpus-build` 워크플로는 `--mem`을 주지 않고 이 기본값을 씁니다.
 - 줄을 거치지 않은 일은 막지 못합니다. 그래서 GitHub Actions self-hosted runner 로 옮기는 안(#161)에서도 runner 의 작업이 같은 잠금을 잡게 합니다.
 
 ## 안전 규칙

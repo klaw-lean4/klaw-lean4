@@ -16,7 +16,8 @@ import collections
 import re
 
 
-_NORM_DOTS = str.maketrans("", "", "ㆍ·")
+# 가운뎃점 네 가지(U+00B7, U+318D, U+30FB, U+2027)를 한 글자로. 이름 찾기의 두 번째 단계에서만 쓴다 (#179, ksem/klawc.py name_key 와 같음)
+_DOTS_FOLD = str.maketrans({"·": "ㆍ", "・": "ㆍ", "‧": "ㆍ"})
 _BASE_LAW_SUF_RX = re.compile(r"\s?(?:시행령|시행규칙)$")
 _PAREN_ROLE_RX = re.compile(r"/paren\d+.*$")
 _LAWNO_RX = re.compile(r"제\s?([\d\-]+)\s?호")
@@ -37,7 +38,11 @@ _DEF_VERB_RX = re.compile(r"(?:란|이란|라\s?함은|이라\s?함은|이란\s?
 def norm(name):
     if not name:
         return ""
-    return "".join(name.translate(_NORM_DOTS).split())
+    return "".join(name.split())
+
+
+def name_key(name):
+    return norm(name).translate(_DOTS_FOLD)
 
 
 class Linker:
@@ -49,6 +54,11 @@ class Linker:
             for k in (l["이름"], l["약칭"]):
                 if k:
                     self.by_name[norm(k)] = lid
+        # 정확한 이름이 없을 때만 쓰는 가운뎃점 키. 키 하나에 문서가 둘 이상이면 넣지 않는다 (#179)
+        groups = collections.defaultdict(set)
+        for k, lid in self.by_name.items():
+            groups[name_key(k)].add(lid)
+        self.by_fold = {k: next(iter(v)) for k, v in groups.items() if len(v) == 1}
         self.aliases = collections.defaultdict(dict)  # law -> alias -> law id or None
         self.stats = collections.Counter()
         self.ref_results = collections.Counter()
@@ -94,21 +104,28 @@ class Linker:
                             att = g.get("attach") or {}
                             tgt = None
                             if att.get("kind") == "LAW":
-                                tgt = self.by_name.get(norm(att.get("v")), "PENDING:" + (att.get("v") or ""))
+                                tgt = (self.law_id(att.get("v")) or "PENDING:" + (att.get("v") or ""))
                             elif att.get("kind") == "SELF":
                                 tgt = r["law"]
                             for t in g["terms"]:
                                 if tgt and t not in self.aliases[r["law"]]:
                                     self.aliases[r["law"]][t] = tgt
 
+    def law_id(self, name):
+        """정확한 이름이 먼저, 없으면 가운뎃점을 맞춘 키(겹치지 않을 때만) (#179)."""
+        if not name:
+            return None
+        lid = self.by_name.get(norm(name))
+        return lid if lid is not None else self.by_fold.get(name_key(name))
+
     def default_alias(self, law_id, word):
         """시행령·시행규칙의 관용 별칭 (정의가 없을 때의 기본값). '법' → 모법, '영' → 시행령."""
         name = self.laws.get(law_id, {}).get("이름", "")
         base = _BASE_LAW_SUF_RX.sub("", name)
         if word == "법" and base != name:
-            return self.by_name.get(norm(base), "PENDING:" + base)
+            return (self.law_id(base) or "PENDING:" + base)
         if word == "영":
-            return self.by_name.get(norm(base + " 시행령"), "PENDING:" + base + " 시행령")
+            return (self.law_id(base + " 시행령") or "PENDING:" + base + " 시행령")
         return None
 
     # ---------- 참조 해석 ----------
@@ -136,7 +153,7 @@ class Linker:
                     paren_head = last_ref
                 cur_paren = pid
             if k == "LAW":
-                tgt = self.by_name.get(norm(ref["v"]))
+                tgt = self.law_id(ref["v"])
                 law_ctx = tgt or ("PENDING:" + ref["v"])
                 last_ext = law_ctx
                 self.ref_by_kind["LAW"] += 1
@@ -211,12 +228,12 @@ class Linker:
             if prev.get("kind") == "WORD" and not special:
                 al = self.aliases[cur_law].get(pt) or self.default_alias(cur_law, pt)
                 if not al and len(pt) >= 2 and _LAW_KIND_END_RX.search(pt) and pt not in ("이법",):
-                    al = self.by_name.get(norm(pt)) or ("PENDING:" + pt if _LAW_STRICT_END_RX.search(pt) else None)
+                    al = self.law_id(pt) or ("PENDING:" + pt if _LAW_STRICT_END_RX.search(pt) else None)
                 if not al and pt in ("법", "영", "규칙", "시행령", "시행규칙"):
                     if pt in ("시행령", "시행규칙") and (law_ctx or last_ext):
                         basel = law_ctx or last_ext
                         bname = self.laws.get(basel, {}).get("이름") or str(basel).replace("PENDING:", "")
-                        al = self.by_name.get(norm(bname + " " + pt)) or ("PENDING:" + bname + " " + pt)
+                        al = self.law_id(bname + " " + pt) or ("PENDING:" + bname + " " + pt)
                     else:
                         al = "PENDING:별칭(" + pt + ")"  # 정의를 찾지 못한 별칭: 자기 법령으로 풀지 않는다
                 if al:
@@ -411,7 +428,7 @@ class Linker:
                     tname = law["이름"] + " 시행규칙"
                 else:
                     continue
-                tid = self.by_name.get(norm(tname))
+                tid = self.law_id(tname)
                 self.stats["위임"] += 1
                 if not tid:
                     self.stats["위임_대상법령_미수집"] += 1

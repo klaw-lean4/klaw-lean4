@@ -38,3 +38,13 @@ jobs:
         run: cd lean && lake build
       - name: leanchecker --fresh
         run: cd lean && lake env leanchecker --fresh KLawC
+  ops:
+    # 서버 운영 도구(ops/server)의 시험. 서버 없이 가짜 systemd-run·PSI 입력으로 돈다 (#150, #176)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: psi_guard
+        run: python3 -I ops/server/tests/test_psi_guard.py
+      - name: klaw-queue
+        run: bash ops/server/tests/test_klaw_queue.sh
