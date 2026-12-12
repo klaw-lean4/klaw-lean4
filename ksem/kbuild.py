@@ -31,6 +31,8 @@ sys.path.insert(0, HERE)
 
 CORPORA_LAW = ("law", "admrul")   # 법률·시행령·시행규칙, 행정규칙: 한 빌드로 함께 본다(위계 사이 검사)
 CORPUS_ORDIN = "ordin"            # 자치법규: 법률 빌드를 문맥으로 따로 본다
+CORPORA_CASES = ("prec", "expc", "decc")  # 판례·법령해석례·행정심판례: 법률 빌드의 인용 대조층 (#188)
+CORPUS_TRTY = "trty"                      # 조약: 법률·자치법규 빌드의 코퍼스 밖 조약 인용을 조약 원문에 잇는다 (#188)
 _SUFFIX_PARENTS = ((" 시행규칙", (" 시행령", "")), (" 시행령", ("",)))
 
 
@@ -298,6 +300,9 @@ def cmd_full(a):
     date = a.date or snap_date(snap)
     extra = ["--incremental"] + (["--date", date] if date else [])
     detc = corpus_dir(snap, "detc") if a.detc else None
+    # 판례·법령해석례·행정심판례: 인용 대조층 (#188). 스냅샷에 있는 것만
+    cases = [d for d in (corpus_dir(snap, c) for c in CORPORA_CASES) if d] if getattr(a, "cases", True) else []
+    trty = corpus_dir(snap, CORPUS_TRTY) if getattr(a, "trty", True) else None
     source_types = sorted(
         name for name in os.listdir(snap)
         if os.path.isdir(os.path.join(snap, name))
@@ -313,6 +318,8 @@ def cmd_full(a):
         "law": law_dirs,
         "ordin": ordin,
         "detc": detc,
+        "cases": cases,
+        "trty": trty,
         "source_types": source_types,
     }
     if a.dry_run:
@@ -335,11 +342,19 @@ def cmd_full(a):
         audit_command += ["--semantic-scope", "ordin"]
     if detc:
         audit_command += ["--semantic-scope", "detc"]
+    for c in CORPORA_CASES:
+        if cases and corpus_dir(snap, c):
+            audit_command += ["--semantic-scope", c]
+    if trty:
+        audit_command += ["--semantic-scope", CORPUS_TRTY]
+    textra = ["--trty", trty] if trty else []
     run.step("all-source-xml-audit", audit_command)
     law_out = os.path.join(a.out, "law")
-    run.step("law+admrul", klawc_cmd(law_dirs, law_out, a, extra=extra + (["--detc", detc] if detc else [])))
+    run.step("law+admrul", klawc_cmd(law_dirs, law_out, a, extra=extra + (["--detc", detc] if detc else [])
+                                                  + (["--cases", ",".join(cases)] if cases else []) + textra
+                                                  + (["--trty-norms"] if trty else [])))  # 조약 형식화는 법률 빌드에서 한 번만
     if ordin and not a.law_only:
-        run.step("ordin", klawc_cmd([ordin], os.path.join(a.out, "ordin"), a, context=law_dirs[:1], extra=extra))
+        run.step("ordin", klawc_cmd([ordin], os.path.join(a.out, "ordin"), a, context=law_dirs[:1], extra=extra + textra))
     if a.lake and not a.no_lean:
         lake_step(run, os.path.join(law_out, "lean"))
         if ordin and not a.law_only:
@@ -415,6 +430,18 @@ def main(argv=None):
                 action=argparse.BooleanOptionalAction,
                 default=True,
                 help="헌재결정례(detc)를 규범과 대조 (기본: 스냅샷에 있으면 실행)",
+            )
+            p.add_argument(
+                "--trty",
+                action=argparse.BooleanOptionalAction,
+                default=True,
+                help="조약 원문 대조 (#188, 기본: 스냅샷에 있으면 실행)",
+            )
+            p.add_argument(
+                "--cases",
+                action=argparse.BooleanOptionalAction,
+                default=True,
+                help="판례·법령해석례·행정심판례 인용 대조 (#188, 기본: 스냅샷에 있으면 실행)",
             )
         else:
             p.add_argument("--base", required=True, help="기준 전체 빌드 출력(OUT/law 또는 OUT/ordin)")
