@@ -1688,6 +1688,10 @@ def make_parser():
     ap.add_argument("--incremental", action="store_true", help="이전 실행의 state.json 과 견줘 바뀐 법령과 그것을 인용하는 법령을 알리고, 바뀐 것이 없으면 건너뛴다")
     ap.add_argument("--part", default="", help="N/K: 법령 가족 해시로 K 조각 중 N 번째만 검사 (자치법규처럼 큰 코퍼스용)")
     ap.add_argument("--detc", default="", help="헌재결정례 XML 디렉터리들 (쉼표)")
+    ap.add_argument("--trty", default="", help="조약 XML 디렉터리들 (쉼표). 코퍼스 밖 조약 인용을 조약 원문의 조에 잇는다 (#188)")
+    ap.add_argument("--trty-norms", action="store_true",
+                    help="--trty 의 조약 조문을 문장 문법으로 형식화만 한다(검사 없음, #190). treaty_norms.jsonl")
+    ap.add_argument("--cases", default="", help="판례·법령해석례·행정심판례 XML 디렉터리들 (쉼표). 인용 대조층 (#188)")
     ap.add_argument("--date", default="", type=_ymd, help="스냅샷 날짜 YYYYMMDD (헌법불합치 시한 비교용, 기본: --raw 경로의 날짜 폴더)")
     return ap
 
@@ -1743,6 +1747,10 @@ class Build:
         self.ctx_files = _xml_files(a.context) if ctx_files is None else list(ctx_files)
         self.detc_dirs = [d for d in a.detc.split(",") if d]
         self.detc_files = _xml_files(a.detc)
+        self.case_dirs = [d for d in getattr(a, "cases", "").split(",") if d]
+        self.case_files = _xml_files(a.cases) if self.case_dirs else []
+        self.trty_dirs = [d for d in getattr(a, "trty", "").split(",") if d]
+        self.trty_files = _xml_files(a.trty) if self.trty_dirs else []
         self.eff_date = a.date
         if self.detc_dirs and not self.eff_date:
             # 실행한 날이 아니라 스냅샷 경로의 날짜를 쓴다. 같은 입력이면 다른 날 돌려도 같은 결과가 나와야 한다 (#138)
@@ -1752,12 +1760,12 @@ class Build:
         self.state_path = os.path.join(a.out, "state.json")
         self.parse_cache_path = os.path.join(a.out, "_parse_cache.pkl")
         self.all_files = self.files + self.ctx_files
-        self.hash_files = self.all_files + self.detc_files
+        self.hash_files = self.all_files + self.detc_files + self.case_files + self.trty_files
         # 마지막 칸은 명사구 층(kiwipiepy)이 켜졌는지. 환경만 바뀌어도 결과가 달라지므로 증분 판정에 넣는다 (#84).
         import knp as _knp
         self.np_layer = None if a.no_sem else bool(_knp.available())
         self.args_sig = [_PIPELINE_VER, a.raw, a.part, a.context, a.date, self.eff_date, a.detc, bool(a.no_lean), bool(a.no_sem),
-                         self.np_layer]
+                         self.np_layer] + ([a.cases] if self.case_dirs else []) + (["trty:" + a.trty + (":norms" if getattr(a, "trty_norms", False) else "")] if self.trty_dirs else [])  # 끝에만 붙여 kbuild 의 sig 칸 번호를 지킨다
         self.outputs_ok = None   # stage_prepare 에서 채운다
         self.cur_fsha_pre = None  # 원문 파일 → sha256 (미리 계산한 것)
         self.laws, self.bad, self.dup, self.files_sha256, self.nfuture = [], [], [], {}, 0
@@ -1906,7 +1914,7 @@ def stage_parse(b):
     if pcache_dirty:
         _save_parse_cache(b.parse_cache_path, pcache)
 
-    for df in b.detc_files:
+    for df in b.detc_files + b.case_files + b.trty_files:
         if b.cur_fsha_pre and df in b.cur_fsha_pre:
             b.files_sha256[df] = b.cur_fsha_pre[df]
         elif os.path.exists(df):
@@ -1963,6 +1971,39 @@ def stage_check(b):
     print(f"[3c deeming] 부칙 인용 간주 문장 {len(deem)} (법령명 {cl.get('names', 0)}, 조 번호 {cl.get('article', 0)}, "
           f"읽지 못함 {cl.get('unread', 0)}), 간주 사실을 붙인 구조 결함 {sum(dstat['saved_faults'].values())}, "
           f"코퍼스 밖 인용 {len(ext)}: " + ", ".join(f"{k} {v}" for k, v in sorted(ec.items())))
+    trty_stats = None
+    if b.trty_dirs:
+        import ktrty
+        treaties = ktrty.load_treaties(b.trty_dirs)
+        trows, tfs, trty_stats = ktrty.treaty_check(treaties, b.refs, laws)
+        faults += tfs
+        os.makedirs(b.out, exist_ok=True)
+        with open(b.path("treaty_cites.jsonl"), "w", encoding="utf-8") as fo:
+            for r in trows:
+                fo.write(json.dumps(r, ensure_ascii=False) + "\n")
+        print(f"[3e trty] 조약 {trty_stats.get('treaties', 0)}건(조 구조 {trty_stats.get('treaties_with_articles', 0)}), "
+              f"조약 인용 {trty_stats.get('cites', 0)}, 조까지 이음 {trty_stats.get('live', 0)}, 신호 {len(tfs)}")
+        if getattr(b.a, "trty_norms", False):
+            nrows, trty_stats["norms"] = ktrty.treaty_norms(treaties)
+            with open(b.path("treaty_norms.jsonl"), "w", encoding="utf-8") as fo:
+                for r in nrows:
+                    fo.write(json.dumps(r, ensure_ascii=False, default=list) + "\n")
+            ns = trty_stats["norms"]
+            print(f"[3e trty] 조약 {ns['treaties']}건의 문장·항목 {ns['units']}개 중 {ns['parsed']}개를 IR 로 "
+                  f"({ns['coverage'] * 100:.2f}%), 검사는 하지 않음(#190)")
+    case_stats = None
+    if b.case_dirs:
+        import kcase
+        crows, cfs, case_stats = kcase.case_check(b.case_dirs, laws)
+        faults += cfs
+        os.makedirs(b.out, exist_ok=True)
+        with open(b.path("case_cites.jsonl"), "w", encoding="utf-8") as fo:
+            for r in crows:
+                fo.write(json.dumps(r, ensure_ascii=False) + "\n")
+        name = {"prec": "판례", "expc": "법령해석례", "decc": "행정심판례"}
+        print("[3d cases] " + ", ".join(
+            f"{name[k]} {v.get('docs', 0)}건(인용 {v.get('cites', 0)}, 이음 {v.get('linked', 0)}, 신호 {v.get('signal', 0)})"
+            for k, v in case_stats.items()))
     cnt = defaultdict(int)
     for f in faults:
         cnt[(f["grade"], f["kind"])] += 1
@@ -1980,7 +2021,9 @@ def stage_check(b):
                "law_articles": {l["id"]: len(l["articles"]) for l in laws if not l.get("context")},
                "roundtrip_checked": sum(l.get("roundtrip_checked", 0) for l in laws),
                "roundtrip_ok": sum(l.get("roundtrip_ok", 0) for l in laws),
-               "refs_ok": len(b.ok), "faults": {f"{g}/{k}": n for (g, k), n in cnt.items()}},
+               "refs_ok": len(b.ok), "faults": {f"{g}/{k}": n for (g, k), n in cnt.items()},
+               **({"cases": case_stats} if case_stats is not None else {}),
+               **({"treaties": trty_stats} if trty_stats is not None else {})},
               open(b.path("summary.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 
 def stage_emit(b):
