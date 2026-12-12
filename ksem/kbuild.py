@@ -145,7 +145,8 @@ def load_bases(base):
         edges.update(map(tuple, e))
         own |= o
         for i, x in m.items():
-            meta.setdefault(i, x)
+            if i in o or i not in meta:
+                meta[i] = x
     return sorted(edges), meta, own, args
 
 

@@ -45,6 +45,9 @@ laws = {
     "2": LAW.format(id="000002", name="시험법 시행령", kind="대통령령", eff="20200101",
                     arts=ART.format(n=1, t="제1조(신고) 사업자는 변경신고서를 제출하여야 한다.") + ART.format(n=2, t="제2조(표) 기준은 별표 1과 같다."),
                     annex=ANX.format(n="0001", k="별표", title="신고 기준(제1조 관련)", t="1. 사업자는 변경신고서를 제출하여서는 아니 된다.\n2. 법 제2조에 따른 자는 제외한다.\n3. 제9조에 따른 신고를 한다.\n4. 법 제7조에 따른 신고를 한다.\n5. 법 제1조의\n 2에 따른 신고를 한다.\n6. 원형 표면의 경사도는 8분의 1로 한다. 다만, 국토교통부장관은 그 헬기장의 입지조건을 고려하여 특히 필요하다고 인정하는 경우에는 20분의 1 이상 8분의 1 미만의 범위에서 그 경사도를 따로 정할 수 있다.\n7. 전이 표면의 경사도는 2분의 1로 한다. 다만, 국토교통부장관은 그 헬기장의 입지조건을 고려하여 특히 필요하다고 인정하는 경우에는 4분의 1 이상 2분의 1 미만의 범위에서 그 경사도를 따로 정할 수 있다.")),
+    "3": LAW.format(id="000003", name="시험 위원회 규칙", kind="선거관리위원회규칙", eff="20200101",
+                    arts=ART.format(n=1, t="제1조(기준) 기준은 별표 1과 같다."),
+                    annex=ANX.format(n="0001", k="별표", title="보고 기준(제1조 관련)", t="1. 주민은 보고서를 제출하여야 한다.")),
 }
 docs = {
     "prec": {"1": "<PrecService><판례정보일련번호>1</판례정보일련번호><사건번호>2021다1</사건번호><선고일자>20210301</선고일자>"
@@ -96,6 +99,7 @@ with tempfile.TemporaryDirectory() as td:
         build(*args)
         assert "변경 없음" in build(*args), kind              # 증분: 같은 입력이면 멈춘다
         assert os.path.exists(os.path.join(o, "lean", "KLawC.lean")), kind
+        assert load(os.path.join(o, "typing.jsonl")) == [], kind  # 판례류·별표는 법률유보(typing) 경로에 들어가지 않는다
         res[kind] = (load(os.path.join(o, "conflicts.jsonl")), load(os.path.join(o, "faults.jsonl")),
                      json.load(open(os.path.join(o, "summary.json"), encoding="utf-8")), o)
 
