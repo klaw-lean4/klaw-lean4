@@ -12,13 +12,13 @@ G = qb.G
 
 
 def job(i, name, eta, **kw):
-    return {"id": str(i), "name": name, "prio": 5, "eta": eta, "mem": 7 * G, "alone": False, **kw}
+    return {"id": str(i), "name": name, "prio": 5, "eta": eta, "mem": 7 * G, "cpu": 2.0, "alone": False, **kw}
 
 
 def snap(**kw):
-    s = {"outsider": None, "paused": "", "done": [], "budget": 36 * G,
+    s = {"outsider": None, "paused": "", "done": [], "budget": 36 * G, "cap_cpu": 12, "cores": [0.5] * 12,
          "mem": {"total": 46 * G, "used": 23 * G, "swap": 8 * G, "swap_used": G},
-         "running": [{"id": "r", "name": "check.sh #12", "start": 1000, "res_mem": 8 * G, "res_cpu": 2, "used": 4 * G}],
+         "running": [{"id": "r", "name": "check.sh #12", "start": 1000, "res_mem": 8 * G, "res_cpu": 2, "used": 4 * G, "cpu_used": 1.5}],
          "waiting": [job("a", "나중", 5000), job("b", "먼저", None)]}
     return {**s, **kw}
 
@@ -33,7 +33,7 @@ class View(unittest.TestCase):
 
     def test_order_and_link(self):
         v = qb.view(snap(), "o/r", now=2000)
-        self.assertIn("도는 중 1 · 기다리는 중 2 · 메모리 50%", v[0][0])
+        self.assertIn("도는 중 1 · 기다리는 중 2 · 메모리 50% · CPU 50%", v[0][0])
         d = body(v)
         self.assertLess(d.index("먼저"), d.index("나중"))
         self.assertIn("[#12](https://github.com/o/r/issues/12)", d)
@@ -42,9 +42,28 @@ class View(unittest.TestCase):
         d = body(qb.view(snap(), trend=[0, 23 * G, 46 * G]))
         self.assertIn("**23.0** / 46.0 GB · 여유 23.0 GB", d)
         self.assertIn("빌드 줄 사용 4.0 GB · 예약 8.0 / 36.0 GB · swap 1.0 / 8.0 GB", d)
-        self.assertIn("`██████░░░░░░` 4.0 / 예약 8.0 GB", d)
+        self.assertIn("`██████░░░░░░` 메모리 4.0 / 8.0 GB", d)
         self.assertIn("▁▅█", d)
         self.assertEqual(qb.bar(9 * G, 8 * G, 4), "`████`")      # 예약을 넘겨 써도 막대는 넘치지 않음
+
+    def test_cpu(self):
+        d = body(qb.view(snap(cores=[0, 0.25, 1.0, 0.5])))
+        self.assertIn("**1.8** / 4 코어 사용", d)
+        self.assertIn("빌드 줄 사용 1.5 · 할당 2.0 / 12 코어", d)
+        self.assertIn(" 0 ░░░░   0%  1 █░░░  25%  2 ████ 100%\n 3 ██░░  50%", d)
+        self.assertIn("CPU 1.5 / 2.0 코어", d)
+        s = snap()
+        s["running"][0]["cpu_used"] = None      # 막 시작했거나 읽지 못한 일
+        self.assertIn("CPU – / 2.0 코어", body(qb.view(s)))
+
+    def test_cpu_usage_is_a_difference(self):
+        c = qb.Cpu()
+        self.assertEqual(c.usage({0: (100, 1000), 1: (0, 1000)}), [0.0, 0.0])
+        self.assertEqual(c.usage({0: (150, 1100), 1: (100, 1100)}), [0.5, 1.0])
+        self.assertIsNone(c.job(7, 1_000_000, 10.0))
+        self.assertAlmostEqual(c.job(7, 11_000_000, 15.0), 2.0)
+        c.forget(set())
+        self.assertIsNone(c.job(7, 12_000_000, 20.0))
 
     def test_no_markdown_or_mention(self):
         self.assertEqual(qb.text("@everyone **x** <@1> [a](b)", ""), r"\@everyone \*\*x\*\* \<\@1\> \[a\]\(b\)")
