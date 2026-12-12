@@ -193,7 +193,7 @@ grep -q "theorem L000031_t0_ok" "$tx/lean/KLawC/Brackets/L000031.lean" && grep -
 python3 -I -c "
 import json, sys
 cs = [json.loads(l) for l in open(sys.argv[1], encoding='utf-8')]
-assert [(c['what'], c['ok']) for c in cs] == [('비율', False), ('금액', True)], cs
+assert [(c['what'], c['ok']) for c in cs if c.get('form') != 'assign'] == [('비율', False), ('금액', True)], cs
 " "$tx/caps.jsonl" || record_failure "견본 위임 한도 (비율 40% > 한도 30% 1건만 위반)"
 python3 -I -c "
 import json, sys
@@ -208,6 +208,12 @@ assert got == [('시험세법 시행령', '제3조제1항', 'exact', '', False, 
 " "$tx/deleg.jsonl" || record_failure "견본 위임 근거 대조 (일치 4, 다른 위치 1, 문언 차이 1, 표기 차이 1, 위임 문언 없음 2)"
 [ "$(grep -c "by decide +kernel" "$tx/lean/KLawC/Delegs.lean")" = 4 ] && grep -q "noDeleg_sound d3 v3" "$tx/lean/KLawC/Delegs.lean" \
   || record_failure "위임 근거 대조 정리 생성"
+python3 -I -c "
+import json, sys
+cs = [json.loads(l) for l in open(sys.argv[1], encoding='utf-8') if json.loads(l).get('form') == 'assign']
+assert [(c['what'], c['upper'], c['ok']) for c in cs] == [('직장가입자의 보험료율', True, True), ('지역가입자의 보험료율', True, False),
+    ('재해부담금의 금액', False, True), ('재해부담금의 금액', True, True)], cs
+" "$tx/caps.jsonl" || record_failure "견본 따옴표 없는 위임 한도 ('법 …에 따른 W은 V로 한다', 지역 보험료율 7.19% > 5% 1건만 위반)"
 grep -q "theorem over_0" "$tx/lean/KLawC/Caps.lean" && grep -q "theorem kept_ok" "$tx/lean/KLawC/Caps.lean" \
   || record_failure "위임 한도 정리 생성"
 python3 -I -c "
