@@ -6,7 +6,7 @@
 |---|---|
 | `bin/klaw-rc-start` | Remote Control 호스트(`claude remote-control`)가 없으면 tmux 안에 띄웁니다. 이미 떠 있으면 아무것도 하지 않습니다. 끝나면 30초 뒤 다시 띄웁니다. |
 | `bin/klaw-health` | 5분마다 이 계정의 상주 서비스(`klaw-*`, enable 되고 oneshot 이 아닌 것)와 Remote Control 을 보고, 내려간 것만 다시 띄웁니다. 부팅 뒤 첫 점검은 Discord 에 한 번 알리고, 그 뒤에는 고친 것이 있을 때만 알립니다. |
-| `bin/klaw-queue` | 무거운 일(코퍼스 빌드, `check.sh`, `lake build`)을 한 번에 하나만 돌리는 줄입니다. 앞의 일을 기다렸다가 메모리 상한을 걸고 돌립니다. |
+| `bin/klaw-queue` | 무거운 일(코퍼스 빌드, `check.sh`, `lake build`)의 공용 줄입니다. 메모리·CPU 예산 안에서 겹쳐 돌리고, 일마다 메모리 상한을 겁니다(#241). |
 | `systemd/klaw-rc.service` | 부팅 때 `klaw-rc-start` 를 부릅니다. 멈춰도 tmux 는 끄지 않습니다(`KillMode=none`). |
 | `systemd/klaw-health.{service,timer}` | 부팅 2분 뒤와 5분마다 `klaw-health` 를 부릅니다. |
 | `bin/psi_guard.py` | 메모리 압력(PSI `/proc/pressure/memory`)과 가용 메모리로 ok/warn/crit 를 정합니다. warn 에서 지정한 이 계정의 빌드 cgroup 을 `cgroup.freeze` 로 멈추고, crit 에서 지정한 사용자 유닛(검색엔진 등)을 내립니다. 조용해지면 되돌립니다. 끝나거나 죽어도 멈춘 것을 풉니다. |
@@ -31,7 +31,7 @@ klaw-health --dry-run        # 무엇을 다시 띄울지 미리 보기
 
 - `rc.env`: `RC_DIR`(필수), `RC_TMUX`(tmux 세션 이름), `RC_ARGS`
 - `health.env`: `SKIP`(뺄 유닛), `DCARD_DIR`(Discord 보고 모듈 폴더, 비우면 로그만), `CHANNEL`
-- `queue.env`: `QUEUE_LOCK`, `QUEUE_MEM`
+- `queue.env`: `QUEUE_LOCK`, `QUEUE_MEM`, `QUEUE_BUDGET_MEM`, `QUEUE_CPUS`
 - `status.env`: `DISKS`, `DISK_WARN`/`DISK_CRIT`(%), `MEM_WARN`/`MEM_CRIT`(남은 %), `SWAP_WARN`/`SWAP_CRIT`(%)
 - `janitor.env`: `ROOTS`(쉼표), `KEEP_DAYS`, `KEEP`(fnmatch, 쉼표), `DELETE`
 
@@ -42,11 +42,34 @@ klaw-health --dry-run        # 무엇을 다시 띄울지 미리 보기
 ```bash
 klaw-queue --status
 klaw-queue --name "corpus develop" --mem 36G -- python3 ksem/kbuild.py full ...
-klaw-queue --no-wait -- scripts/check.sh   # 돌고 있는 일이 있으면 기다리지 않고 75 로 끝냄
+klaw-queue --name "check.sh #123" --mem 12G -- scripts/check.sh
+klaw-queue --no-wait -- scripts/check.sh   # 지금 자리가 없으면 기다리지 않고 75 로 끝냄
+klaw-queue --exclusive -- ./bench.sh       # 시간을 재는 일: 혼자 돌림
 ```
+
+### 무엇을 겹쳐 돌리나 (#241)
+
+일을 (메모리, CPU, 예상 시간) 상자로 보고, 전체가 가장 일찍 끝나는 배치를 찾습니다.
+
+1. 예상치는 같은 이름 꼴의 지난 성공 실행에서 얻습니다(번호·커밋·날짜는 빼고 비교). 성공 기록이 3번 모이기 전에는 `--mem`을 그대로 예약합니다. 그 뒤에는 실제로 쓴 메모리(페이지 캐시 제외)의 최댓값 × 1.5 + 1G를 예약합니다. `--mem`은 그대로 그 일의 상한입니다.
+2. 우선순위 순으로, 앞에 놓은 일을 미루지 않는 가장 이른 자리에 놓습니다. 큰 일이 자리를 기다리는 동안, 그 전에 끝날 작은 일이 사이에 낍니다.
+3. 같은 우선순위 안에서는 여러 정렬(긴 일 먼저, 자원을 많이 쓰는 일 먼저 등)과 지역 탐색으로 순서를 바꿔 보고 가장 일찍 끝나는 것을 씁니다. 시험에서는 일 6개의 모든 순서를 다 해 본 최적과 2% 안에서 같았습니다.
+
+겹치지 않는 것:
+
+- 이름에 `코퍼스`·`릴리스 빌드`·`전체 빌드`·`측정`이 있거나 `kbuild`를 부르는 일끼리(AGENTS.md "무거운 작업"). `check.sh` 같은 작은 일은 예산이 남으면 그 옆에서 돕니다.
+- 이름에 `측정`·`벤치`가 있거나 `--exclusive`를 준 일은 혼자 돕니다.
+- 잠금 파일을 배타로 잡는 도구(`KLAW_BUILD_LOCK`)와는 서로 기다립니다.
+
+메모리를 지키는 장치는 세 겹입니다: 일마다 `MemoryMax`, 계정의 줄 전체(`klawqueue.slice`)에 거는 상한, 시작하기 전에 보는 실제 가용 메모리.
+
+빨리 끝나게 하려면 `--mem`을 꼭 필요한 만큼만 줍니다. 안 주면 `QUEUE_MEM` 전체라서, 기록이 모이기 전에는 혼자 돕니다. 이름은 같은 종류끼리 같은 꼴로 씁니다.
+
 
 - 모든 계정이 같은 잠금 파일을 씁니다. 팀 공용 폴더에 둔 스크립트 옆의 `queue.env` 가 기본값을 정하고, 개인 `~/.config/klaw/queue.env` 가 덮어씁니다.
 - 잠금 파일은 `scripts/auto_build.py` 의 코퍼스 잠금(`KLAW_BUILD_LOCK`)과 같은 파일로 둡니다. 자동 빌드와 손으로 돌린 빌드가 서로를 기다립니다.
+- 겹칠 때 예약 합의 한도는 `queue.env`의 `QUEUE_BUDGET_MEM`(기본: 전체 메모리의 78%)과 `QUEUE_CPUS`(기본: 코어 수)입니다.
+- 스크립트를 바꿀 때는 새 파일을 옆에 쓰고 `mv`로 바꿉니다. 제자리에서 덮어쓰면 기다리던 프로세스가 깨집니다.
 - 상한은 `systemd-run --user --scope -p MemoryMax=… -p MemorySwapMax=0` 입니다. 넘으면 그 일만 거둬지고 다른 사람의 일은 남습니다.
 - 공용 `queue.env`의 기본 상한(`QUEUE_MEM`)은 46G입니다. 자치법규 전체 빌드가 36G 안에서 끝나지 않아 올렸습니다(#178). `corpus-build` 워크플로는 `--mem`을 주지 않고 이 기본값을 씁니다.
 - 줄을 거치지 않은 일은 막지 못합니다. 그래서 GitHub Actions self-hosted runner 로 옮기는 안(#161)에서도 runner 의 작업이 같은 잠금을 잡게 합니다.

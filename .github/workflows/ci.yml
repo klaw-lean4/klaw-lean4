@@ -47,4 +47,6 @@ jobs:
       - name: psi_guard
         run: python3 -I ops/server/tests/test_psi_guard.py
       - name: klaw-queue
-        run: bash ops/server/tests/test_klaw_queue.sh
+        run: |
+          python3 -I ops/server/tests/test_klaw_queue_plan.py
+          bash ops/server/tests/test_klaw_queue.sh
