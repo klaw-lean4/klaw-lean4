@@ -5,7 +5,7 @@ LLM 은 쓰지 않는다(가짜 서버). 확인하는 것:
 - 표는 읽지 못한 문장에만 닿는다: 이미 읽히는 문장의 결과는 글자 하나 다르지 않다
 - 게이트: 증거 없는 안, 새로 읽히는 문장이 없는 안을 떨어뜨린다. 잘린 답은 '안 없음' 이 아니라 실패다
 """
-import contextlib, http.server, io, json, os, sys, tempfile, threading
+import contextlib, http.server, io, json, os, sys, tempfile, threading, urllib.parse
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path[:0] = [os.path.join(ROOT, "ksem"), os.path.join(ROOT, "scripts")]
 import knorm, ksem
@@ -57,6 +57,13 @@ knorm.TABLE = OLD
 class Fake(http.server.BaseHTTPRequestHandler):
     answers, seen = [], []
 
+    def do_GET(self):   # 가짜 우리말샘
+        w = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)["q"][0]
+        hit = {"분할": ("분할", "명사"), "즉시": ("즉시", "부사"), "각각": ("각각", "명사·부사"), "요령": ("요령", "명사"), "과태료": ("과태-료", "명사"), "영업정지": ("영업^정지", ""), "정지": ("정지", "명사")}.get(w)
+        ch = {"total": 1, "item": [{"word": hit[0], "sense": {"pos": hit[1], "type": "일반어"}}]} if hit else {"total": 0}
+        body = json.dumps({"channel": ch}).encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+
     def do_POST(self):
         self.seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
         content = self.answers.pop(0)
@@ -69,7 +76,7 @@ class Fake(http.server.BaseHTTPRequestHandler):
 
 srv = http.server.HTTPServer(("127.0.0.1", 0), Fake)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
-os.environ.update(OPENAI_BASE_URL=f"http://127.0.0.1:{srv.server_port}/v1", OPENAI_API_KEY="시험용-아님".encode("ascii", "ignore").decode() or "x")
+os.environ.update(OPENDICT_URL=f"http://127.0.0.1:{srv.server_port}/d", OPENDICT_API_KEY="x", OPENAI_BASE_URL=f"http://127.0.0.1:{srv.server_port}/v1", OPENAI_API_KEY="시험용-아님".encode("ascii", "ignore").decode() or "x")
 
 
 def run(*args):
@@ -107,5 +114,11 @@ with tempfile.TemporaryDirectory() as td:
     rules, nouns = knorm.load()
     assert rules == [] and [n["noun"] for n in nouns] == ["분할"] and nouns[0]["src"]["text"] == "주식의 분할 또는 병합", nouns
     knorm.PATH, knorm.load.__defaults__ = path, defaults
+with tempfile.TemporaryDirectory() as td:
+    d = P.Dict(td)
+    sp = lambda f, t: d.why_not({"find": f, "to": t})
+    assert d.why_not({"noun": "분할"}) is None and d.why_not({"noun": "각각"}) is None and d.why_not({"noun": "즉시"}) == "사전에 명사로 없음"
+    assert sp("발간요령을", "발간 요령을") is None and sp("영업정지", "영업 정지") is None and sp("과태료", "과태 료") == "사전에 한 낱말로 있음"
+    assert sp("발간가나", "발간 가나") == "나눈 말이 사전에 없음" and sp("신고하여야한다", "신고하여야 한다") is None
 srv.shutdown()
 print("test_norm_rules ok")

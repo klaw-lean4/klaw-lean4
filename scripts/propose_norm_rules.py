@@ -18,7 +18,7 @@ LLM 은 안을 낼 뿐이다. 받아들이는 것은 아래 게이트이고, 빌
 물을 문장은 읽히는 문장의 어절 빈도표로 먼저 추린다(suspects): 명사 품사가 없는데 조사를 달고 쓰이는 낱말, 나누거나 붙이면 흔한 어절이 되는 곳.
 이미 읽히던 문장의 IR 은 바뀔 수 없다: 문장층은 읽지 못한 문장에만 표를 적용한다(ksem._retry, 시험 tests/test_norm_rules.py).
 """
-import argparse, glob, hashlib, json, os, re, sys, unicodedata, urllib.request
+import argparse, glob, hashlib, json, os, re, sys, unicodedata, urllib.parse, urllib.request
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from multiprocessing import Pool
@@ -282,6 +282,47 @@ def judge(props, fails, seen_ok, vocab_, min_gain, min_noun, jobs):
     return verdict
 
 
+class Dict:
+    """우리말샘(국립국어원) 찾기. 환경변수 OPENDICT_API_KEY 가 있을 때만 쓴다(https://opendict.korean.go.kr/service/openApiInfo). 답은 work/dict.json 에 두어 같은 낱말을 다시 묻지 않는다.
+    품사와 낱말 경계만 본다. 뜻풀이는 남기지 않는다(CC BY-SA 2.0 KR)."""
+    URL = "https://opendict.korean.go.kr/api/search"
+
+    def __init__(self, work):
+        self.key, self.path = os.environ.get("OPENDICT_API_KEY"), os.path.join(work, "dict.json")
+        self.got = json.load(open(self.path, encoding="utf-8")) if os.path.exists(self.path) else {}
+
+    def look(self, w):
+        """[(표제어 표기, 품사)]. 표기의 '-' 는 한 낱말 안의 경계, '^' 는 붙여 써도 되는 구, 빈칸은 띄어 쓰는 구."""
+        if w not in self.got:
+            q = urllib.parse.urlencode({"key": self.key, "q": w, "req_type": "json", "part": "word", "advanced": "y", "method": "exact", "num": 100})
+            try:
+                with urllib.request.urlopen(f"{os.environ.get('OPENDICT_URL', self.URL)}?{q}", timeout=30) as res:
+                    d = json.load(res)
+            except (OSError, ValueError) as e:
+                raise SystemExit(f"[gate] 우리말샘 찾기 실패: {type(e).__name__}") from None   # 주소에 키가 있어 원래 오류를 찍지 않는다
+            if "channel" not in d:   # 020 등록되지 않은 키, 021 일시 중지 등. '사전에 없음' 과 섞이지 않게 멈춘다
+                raise SystemExit(f"[gate] 우리말샘 오류: {json.dumps(d, ensure_ascii=False)[:200].replace(self.key, '<key>')}")
+            ch = d["channel"]
+            as_list = lambda x: x if isinstance(x, list) else [x]
+            self.got[w] = sorted({(i["word"], s.get("pos") or "") for i in as_list(ch.get("item", [])) for s in as_list(i["sense"]) if s.get("type") != "방언"})
+            with open(self.path, "w", encoding="utf-8") as f:
+                json.dump(self.got, f, ensure_ascii=False, indent=0, sort_keys=True)
+        return [tuple(x) for x in self.got[w]]
+
+    def why_not(self, p):
+        if "noun" in p:
+            return None if any("명사" in pos.split("·") for _, pos in self.look(p["noun"])) else "사전에 명사로 없음"
+        for kind, x, y in knorm.edits(p["find"], p["to"]):
+            if kind != "띔" or knorm._article(kind, x, y)[0] != "맞춤법 제2항" or x == "수":
+                continue
+            stems = [y] + [y[:-len(m.group())] for m in [re.search(r"(?:에서|에게|으로|[을를은는이가의에로와과도만])$", y)] if m and len(y) - len(m.group()) > 1]
+            if any(not re.search(r"[ ^]", w) for s in stems for w, _ in self.look(x + s)):
+                return "사전에 한 낱말로 있음"
+            if not any(self.look(s) for s in stems):
+                return "나눈 말이 사전에 없음"
+        return None
+
+
 def still_failing(f):
     """지금 문법(표 없이)으로도 읽지 못하는가. 기준 빌드가 옛 문법이면 이미 고쳐진 문장이 섞여 있다."""
     knorm.TABLE = knorm.Table([])
@@ -318,6 +359,11 @@ def gate(a):
         fails = [f for f, bad in zip(fails, pool.map(still_failing, fails, chunksize=200)) if bad]
     v = vocab(a.build, a.work, a.jobs)
     verdict = judge(props, fails, evidence(a.build, [p for p in props if not bad_form(p)], v), v, a.min_gain, a.min_noun, a.jobs)
+    d = Dict(a.work)
+    if d.key:
+        verdict = [(p, why or d.why_not(p), new) for p, why, new in verdict]
+    else:
+        print("[gate] OPENDICT_API_KEY 가 없어 우리말샘 확인을 건너뜀")
     good = [p for p, why, _ in verdict if not why]
     with open(os.path.join(a.work, "verdict.jsonl"), "w", encoding="utf-8") as f:
         for p, why, new in verdict:
@@ -328,9 +374,11 @@ def gate(a):
           dict(Counter(re.sub(r"[\d]+", "N", w) for _, w, _ in verdict if w)))
     if a.accept and good:
         for p in good:
+            if d.key and ("noun" in p or "맞춤법 제2항" in knorm.basis(p["find"], p["to"])):
+                p["dict"] = "우리말샘"
             if len(p.get("find", "")) > 1:
                 p["basis"] = knorm.basis(p["find"], p["to"])
-        row = lambda p: {k: p[k] for k in ("find", "to", "basis", "noun", "by", "src") if k in p}
+        row = lambda p: {k: p[k] for k in ("find", "to", "basis", "noun", "dict", "by", "src") if k in p}
         rules = sorted(have + [row(p) for p in good if "find" in p], key=lambda r: r["find"])
         nouns = sorted(have_n + [row(p) for p in good if "noun" in p], key=lambda r: r["noun"])
         dump = lambda xs: "".join("\n" + json.dumps(x, ensure_ascii=False) + ("," if i + 1 < len(xs) else "") for i, x in enumerate(xs))
