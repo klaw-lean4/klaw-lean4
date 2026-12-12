@@ -4,8 +4,8 @@ order: 11
 lang: ko
 title: Lean 커널 정리 해설
 summary: lean/KLawC 아래 손으로 쓴 Lean 파일을 하나씩 열어, 각 정의와 일반 정리가 쉬운 말로 무엇을 말하는지, 생성 코드가 그것을 어떻게 쓰는지 설명합니다.
-updated: 2026-12-10
-basis_commit: a43b421102dd
+updated: 2026-12-12
+basis_commit: 7e654a0ae39f
 sources:
   - lean/KLawC.lean
   - lean/KLawC/Core.lean
@@ -18,6 +18,7 @@ sources:
   - lean/KLawC/Core/Fine.lean
   - lean/KLawC/Core/Bracket.lean
   - lean/KLawC/Core/Cap.lean
+  - lean/KLawC/Core/Calendar.lean
   - lean/KLawC/Core/Readings.lean
   - lean/KLawC/Core/OpenTexture.lean
   - lean/KLawC/Theories/Fit.lean
@@ -58,6 +59,7 @@ lean/KLawC/
 │   ├── Fine.lean          과태료 상한
 │   ├── Bracket.lean       누진 구간표
 │   ├── Cap.lean           위임 한도
+│   ├── Calendar.lean      그레고리력 날짜
 │   ├── Readings.lean      '모든 읽기', '어떤 읽기'
 │   └── OpenTexture.lean   열린 개념 (opaque 허용 유일한 파일)
 ├── Theories/              한 번 증명해 두는 일반 정리
@@ -194,6 +196,10 @@ klaw 의미 검사의 중심입니다(3장, 9장).
 ## Core/Cap.lean — 위임 한도
 
 10장 6절에서 설명했습니다. `Item`(시행령 값, 법률 한도, 상한/하한, 엄격 여부), `Item.wf`, `Item.within`, `Item.ok`, 정리 `all_ok`, `over_upper`, `under_lower`.
+
+## Core/Calendar.lean — 그레고리력 날짜
+
+7장 7절의 `invalidDate`에 씁니다. `leap`(윤년), `daysIn`(달마다 날 수, 재귀 없는 match), `Date.valid`, 정리 `valid_false_of_month`, `valid_false_of_gt`. 생성 모듈 `Dates.lean`은 원문에 나온 날짜마다 `Date.valid y m d = false`를 `decide`로 닫습니다.
 
 ## Core/Readings.lean — 읽기는 매개변수
 
