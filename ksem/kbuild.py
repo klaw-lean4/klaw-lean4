@@ -2,6 +2,8 @@
 """전체 빌드와 부분 빌드 (#78). 스냅샷 디렉터리 하나를 받아 klawc.py all 을 정해진 순서로 돌린다.
 
     # 전체: 법률·행정규칙 → 자치법규(법률을 문맥으로). 두 번째부터는 바뀐 법령만 다시 본다(--incremental)
+    # 자치법규가 --ordin-shard-max(기본 45000)건보다 많으면 시·도 묶음 조각마다 따로 돌고, 다른 조각은 문맥으로 준다(#178).
+    # 결과는 OUT/ordin/pNN/ 에 조각별로 남는다. 합치면 나누지 않은 실행과 같다(equiv.jsonl 은 조각마다 같은 줄이 반복).
     python3 ksem/kbuild.py full  --snap SNAP_DIR --out OUT [--jobs N] [--lake]
     # 부분: 대상 법령과 그 위로 닫힌 묶음 up(대상)만 검사한다(#50). 전체 빌드 결과(OUT/law 또는 OUT/ordin)를 기준으로 쓴다
     python3 ksem/kbuild.py slice --base OUT/law --target "개인정보 보호법 시행령" --out OUT2 [--down] [--lake]
@@ -217,6 +219,79 @@ def lake_step(run, lean_dir):
         run.step(f"lake build {os.path.basename(os.path.dirname(lean_dir))}", ["lake", "build"], cwd=lean_dir)
 
 
+_REGION_RX = re.compile(r"<지자체기관명>(?:<!\[CDATA\[)?\s*([^<\]]*)")
+ORDIN_SHARD_MAX = 45000  # 자치법규 조각 하나의 최대 건수 (#178: 16만 건을 한 번에 올리면 38~40GB 상한을 넘는다)
+
+
+def ordin_region(path):
+    """자치법규 XML 의 지자체기관명 첫 낱말(시·도). 머리 4KB 에 없으면 파일 전체를 본다. 없으면 '?'."""
+    with open(path, "rb") as f:
+        head = f.read(4096).decode("utf-8", "replace")
+    m = _REGION_RX.search(head)
+    if not m:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            m = _REGION_RX.search(f.read())
+    words = m.group(1).split() if m else []
+    return words[0] if words else "?"
+
+
+def ordin_shards(files_by_region, limit):
+    """{시·도: [파일...]} → [[파일...], ...]. 시·도 하나는 쪼개지 않는다(조례와 그 시행규칙, 광역과 기초가 함께).
+    큰 시·도부터 들어갈 수 있는 첫 조각에 넣는다(first-fit decreasing). 같은 입력이면 늘 같은 결과."""
+    shards = []  # [[건수, [파일...]]]
+    for region in sorted(files_by_region, key=lambda r: (-len(files_by_region[r]), r)):
+        files = sorted(files_by_region[region])
+        for sh in shards:
+            if sh[0] + len(files) <= limit:
+                sh[0] += len(files)
+                sh[1] += files
+                break
+        else:
+            shards.append([len(files), list(files)])
+    return [sorted(sh[1]) for sh in shards]
+
+
+_SHARD_DIR_RX = re.compile(r"^p\d{2}$")
+
+def clear_stale_ordin(ordin_out, shards):
+    """자치법규 출력 폴더에서 이번 실행 방식과 맞지 않는 옛 산출물을 지운다 (#247 리뷰).
+    조각으로 돌면 위에 남은 나누지 않은 실행의 파일(summary.json 등)을, 나누지 않으면 pNN 조각 폴더를 지운다.
+    auto_build._corpus_metrics 는 ordin/summary.json 이 있으면 조각을 보지 않으므로 둘이 함께 남으면 옛 숫자를 읽는다."""
+    if not os.path.isdir(ordin_out):
+        return
+    for name in os.listdir(ordin_out):
+        p = os.path.join(ordin_out, name)
+        if _SHARD_DIR_RX.match(name) and os.path.isdir(p):
+            if name not in shards:
+                shutil.rmtree(p)
+        elif shards:
+            if os.path.isdir(p) and not os.path.islink(p):
+                shutil.rmtree(p)
+            else:
+                os.remove(p)
+
+def stage_ordin_shards(ordin, out, limit):
+    """자치법규를 시·도 묶음 조각으로 나눠 OUT/ordin-stage/pNN 에 심볼릭 링크로 모은다. 조각이 하나면 [] (나누지 않음).
+    같은 파일은 실행마다 같은 경로에 놓여 klawc --incremental 의 파일 해시 비교가 그대로 맞는다."""
+    files = sorted(glob.glob(os.path.join(ordin, "**", "*.xml"), recursive=True))
+    if limit <= 0 or len(files) <= limit:
+        return []
+    by_region = defaultdict(list)
+    for f in files:
+        by_region[ordin_region(f)].append(f)
+    parts = ordin_shards(by_region, limit)
+    stage = os.path.join(out, "ordin-stage")
+    shutil.rmtree(stage, ignore_errors=True)
+    dirs = []
+    for k, part in enumerate(parts):
+        d = os.path.join(stage, f"p{k:02d}")
+        os.makedirs(d)
+        for f in part:
+            os.symlink(os.path.abspath(f), os.path.join(d, os.path.relpath(f, ordin).replace(os.sep, "__")))
+        dirs.append(d)
+    return dirs
+
+
 def cmd_full(a):
     snap = os.path.abspath(a.snap)
     law_dirs = [d for d in (corpus_dir(snap, c) for c in CORPORA_LAW) if d]
@@ -279,12 +354,28 @@ def cmd_full(a):
     run.step("law+admrul", klawc_cmd(law_dirs, law_out, a, extra=extra + (["--detc", detc] if detc else [])
                                                   + (["--cases", ",".join(cases)] if cases else []) + textra
                                                   + (["--trty-norms"] if trty else [])))  # 조약 형식화는 법률 빌드에서 한 번만
+    ordin_outs = []
     if ordin and not a.law_only:
-        run.step("ordin", klawc_cmd([ordin], os.path.join(a.out, "ordin"), a, context=law_dirs[:1], extra=extra + textra))
+        # 자치법규가 많으면 시·도 묶음 조각마다 따로 돈다. 다른 조각은 문맥(--context)으로 주어 조각 사이 인용도 풀린다.
+        # 표본에서 조각 결과를 합치면 나누지 않은 실행과 줄 단위로 같았다(#178, equiv.jsonl 은 조각마다 같은 줄이 반복)
+        shard_dirs = stage_ordin_shards(ordin, a.out, getattr(a, "ordin_shard_max", ORDIN_SHARD_MAX))
+        if not getattr(a, "dry_run", False):
+            clear_stale_ordin(os.path.join(a.out, "ordin"), [os.path.basename(d) for d in shard_dirs])
+        if shard_dirs:
+            run.status["ordin_shards"] = [os.path.basename(d) for d in shard_dirs]
+            for d in shard_dirs:
+                o = os.path.join(a.out, "ordin", os.path.basename(d))
+                ctx = law_dirs[:1] + [x for x in shard_dirs if x != d]
+                run.step(f"ordin {os.path.basename(d)}", klawc_cmd([d], o, a, context=ctx, extra=extra + textra))
+                ordin_outs.append(o)
+        else:
+            o = os.path.join(a.out, "ordin")
+            run.step("ordin", klawc_cmd([ordin], o, a, context=law_dirs[:1], extra=extra + textra))
+            ordin_outs.append(o)
     if a.lake and not a.no_lean:
         lake_step(run, os.path.join(law_out, "lean"))
-        if ordin and not a.law_only:
-            lake_step(run, os.path.join(a.out, "ordin", "lean"))
+        for o in ordin_outs:
+            lake_step(run, os.path.join(o, "lean"))
     run.finish()
 
 
@@ -342,6 +433,8 @@ def main(argv=None):
         if name == "full":
             p.add_argument("--snap", required=True, help="스냅샷 디렉터리 (law/ admrul/ ordin/ … 아래 body/)")
             p.add_argument("--law-only", action="store_true", help="자치법규 빌드 생략")
+            p.add_argument("--ordin-shard-max", type=int, default=ORDIN_SHARD_MAX,
+                           help=f"자치법규 조각 하나의 최대 건수, 0 이면 나누지 않음 (기본 {ORDIN_SHARD_MAX}, #178)")
             p.add_argument(
                 "--detc",
                 action=argparse.BooleanOptionalAction,
