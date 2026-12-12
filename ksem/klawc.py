@@ -1511,10 +1511,12 @@ RUST_STAGES = {
     "shards": [("klaw-emit", "klaw-emit")],
     "audit": [("klaw-audit", "klaw-audit")],  # kbuild.py full 의 all-source-xml-audit (source_audit.py)
     "sem_rec": [("klaw-rec", "klaw-rec")],  # 문장층 레코드 추출(law_records·_stats·샤드). 명사구 층(kiwipiepy)은 파이썬
-    "sem_front": [("ksem-front", "ksem-front")],
-    "sem": [("klaw-sem", "klaw-sem")],  # 문장층 단계 전체(sem_law·캐시·레코드·통계·준용 옮기기). 켜면 sem_front·sem_rec 대신  # sem_law 의 문장 분석. 레코드 추출은 파이썬
+    "sem_front": [("ksem-front", "ksem-front")],  # sem_law 의 문장 분석. 레코드 추출은 파이썬(또는 sem_rec)
+    "sem": [("klaw-sem", "klaw-sem")],  # 문장층 단계 전체(sem_law·캐시·레코드·통계·준용 옮기기). 켜면 sem_front·sem_rec 대신
 }
-RUST_OPT_IN = {"sem_front", "sem"}  # all 에 들지 않는 단계 (ksem-front 는 아직 한 줄 속도가 파이썬+C 보다 느림)
+# all 에 들지 않는 단계. sem 은 klaw-sem 을 두 번 부르고 명사구 표(kiwipiepy)를 그 사이에 따로 만들어,
+# law+admrul 표본(jobs 2)에서 파이썬과 비슷하다(sem_front 를 쓴 all 이 더 빠름)
+RUST_OPT_IN = {"sem"}
 
 def rust_stages():
     """{단계: {실행 파일 이름: 경로}}. 환경변수 KLAW_RUST, KLAW_RUST_XML 을 읽는다. 잘못된 이름이나 없는 실행 파일은 멈춘다."""

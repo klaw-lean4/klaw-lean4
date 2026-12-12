@@ -10,7 +10,7 @@
 | `emit` | `klaw-emit` | `emit` |
 | `tables` | `klaw-tables` | `ktax.run`, `kequiv.run`, `kmirror.run` (`kcap.run` 은 파이썬) |
 | `sem_rec` | `klaw-rec` | `run_sem` 의 `law_records`, `_stats`, 샤드 쓰기 |
-| `sem_front` (`all` 에 들지 않음) | `ksem-front` | `sem_law` 의 문장 분석(`ksem.clean`, `analyze_text`, `analyze_item`) |
+| `sem_front` | `ksem-front` | `sem_law` 의 문장 분석(`ksem.clean`, `analyze_text`, `analyze_item`) |
 | `sem` (`all` 에 들지 않음) | `klaw-sem` (+ `klaw-rec`) | `stage_sem` 전체(sem_law·sem 캐시·레코드·coverage·위임 사슬·준용 옮기기·penalty_targets). 켜면 `sem_front`·`sem_rec` 대신 |
 | `audit` | `klaw-audit` | `kbuild.py full` 의 `source_audit.py` |
 | `norm_checks` | `klaw-norm` + `klaw-emit checks` | `ksemcheck.run_checks`, `group_conflicts`, `emit_checks` |
@@ -25,8 +25,8 @@ KLAW_RUST=resolve,norm_checks python3 ksem/klawc.py all …          # 고른 �
 ```
 
 - `KLAW_RUST` 는 쉼표로 가른 단계 이름 또는 `all` 입니다. 비어 있으면 모두 파이썬입니다(기본).
-  `all` 에는 `sem_front`·`sem` 이 들지 않습니다(새로 분석하는 속도가 아직 파이썬+C 확장과 비슷하거나 느림).
-  함께 쓰려면 `all,sem` 또는 `all,sem_front`.
+  `all` 에는 `sem` 이 들지 않습니다(klaw-sem 을 두 번 부르고 그 사이에 명사구 표를 kiwipiepy 로 따로 만들어,
+  law+admrul 표본에서 파이썬과 비슷하고 `sem_front` 를 쓴 `all` 보다 느림). 함께 쓰려면 `all,sem`.
 - `KLAW_RUST_XML=1` 은 `parse` 의 옛 이름입니다. `1` 이 아닌 값은 `klaw-xml` 실행 파일 경로입니다.
 - 실행 파일은 `rust/<크레이트>/target/release/<이름>` 에서 찾습니다. 켠 단계의 실행 파일이 없거나 이름을 모르면
   파이썬으로 돌아가지 않고 멈춥니다.
@@ -53,18 +53,22 @@ kiwipiepy 로 분석해 `--knp` 표로 넘깁니다(파이썬과 같은 글을 �
 
 견주기: `python3 tests/test_rust_pipeline.py` (견본마다 파이썬 빌드와 `KLAW_RUST=all` 빌드를 `scripts/compare_build.py` 로 견줌).
 
-## 견준 결과 (2026-12-09 스냅샷, `scripts/compare_build.py`, develop 병합 뒤)
+## 견준 결과 (2026-12-09 스냅샷, `scripts/compare_build.py`, ksem-earley 속도 개선 병합 뒤)
 
-모두 SAME 입니다. `--jobs 2`, `MemoryMax=3G`. 시간은 공용 서버 부하가 있을 때 잰 값이라 흔들립니다.
+모두 SAME 입니다. `--jobs 2`, `MemoryMax=3G`. 시간은 공용 서버 부하(load 5~15)가 있을 때 잰 값이라 ±10 s 흔들립니다.
 최대 RSS 는 `/usr/bin/time` 의 값(가장 큰 한 프로세스)이고, 문장층 작업자(kiwipiepy 포함)가 정합니다.
+아래 `all` 은 `sem_front` 를 `all` 에 넣기 전의 값(`all,sem_front` 열이 지금의 `all`)입니다.
 
-| 입력 | 파이썬 | `KLAW_RUST=all` | `KLAW_RUST=all,sem` |
-|---|---|---|---|
-| `tests/samples` 8개 × (lean, `--no-lean`), sem 은 8개 | | SAME | SAME (`tests/test_rust_pipeline.py`) |
-| law 30번째마다 188 + admrul 60번째마다 407, `--no-lean` | 60.7 s, 908 MB | 53.4 s, 925 MB | 71.4 s, 958 MB |
-| 같은 표본, Lean 생성(lake 없음) | 56.5 s, 899 MB | 55.6 s, 921 MB | 63.2 s, 958 MB |
-| ordin 300번째마다 542 + 문맥 law 전체 5640, `--no-lean` | 41.0 s, 1394 MB | 28.3 s, 1030 MB | 37.7 s, 1028 MB |
+| 입력 | 파이썬 | `all`(sem_front 없이) | `all,sem` | `all,sem_front` |
+|---|---|---|---|---|
+| `tests/samples` 8개 × (lean, `--no-lean`) | | SAME | SAME | SAME (`tests/test_rust_pipeline.py`) |
+| law 30번째마다 188 + admrul 60번째마다 407, `--no-lean` | 50.2 s, 905 MB | 58.8 s, 919 MB | 52.5 s, 953 MB | 40.5 s, 924 MB |
+| 같은 표본, Lean 생성(lake 없음) | 49.8 s, 906 MB | 61.2 s, 923 MB | 53.6 s, 958 MB | 44.3 s, 921 MB |
+| ordin 300번째마다 542 + 문맥 law 전체 5640, `--no-lean` | 32.8 s, 1405 MB | 31.4 s, 1029 MB | 32.6 s, 1028 MB | 23.3 s, 1034 MB |
 
-단계별 초(law+admrul, Lean): 파이썬 parse 1.3 · resolve 1.2 · check 1.2 · tables 1.7 · sem 47.5 · norm_checks 2.2,
-`all` 0.6 · 0.7 · 0.6 · 0.2 · 50.1 · 2.2, `all,sem` 0.5 · 0.7 · 0.5 · 0.2 · 59.5 · 0.5.
-`sem` 이 느린 것은 klaw-sem 을 두 번 부르고 명사구 표를 따로 만들기 때문이고, 새로 분석하는 속도는 ksem-front 가 정합니다.
+문장층 단계 초(law+admrul `--no-lean`, 세 번 번갈아): 파이썬 43 · 48 · 40, `sem` 48 · 42 · 37, `sem_front` 35 · 34 · 33.
+`all`(sem_front 없이)의 sem 단계는 파이썬과 같은 코드인데 53 · 55 초로 잡혀, 부하에 따른 흔들림이 이 정도입니다.
+`sem` 단계 45 초의 안(한 번 잰 값): klaw-sem 첫 실행 26.5 s, 명사구 표(klaw-rec 수집 + kiwipiepy + 레코드 캐시) 15.4 s, 두 번째 실행 3.0 s.
+두 번째 실행은 sem 캐시를 읽어 레코드·준용 옮기기만 다시 하므로 3 s 입니다. 명사구 층이 부를 주어 글은 문장 분석과 준용 치환이
+끝나야 알 수 있고(새로 분석하는 법령은 sem 캐시가 없으며, `klaw-rec --knp-collect` 는 준용 치환 뒤의 글을 모으지 못함),
+kiwipiepy 는 파이썬에만 있어 표를 먼저 만들어 한 번에 돌릴 수 없습니다. 줄일 곳은 사이의 명사구 표(15 s, 첫 실행 뒤에 따로 돎)입니다.
