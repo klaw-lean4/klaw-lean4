@@ -4,12 +4,15 @@ order: 8
 lang: en
 title: How Sentences Are Read
 summary: How ksem/ksem.py, _ksem_fast.c, and knp.py turn Korean statutory sentences into Norm IR—via cleaning, lexing, predicate rules, word-lattice tagging, Earley+SPPF parsing, S-attributed evaluation, noun-phrase CYK, anaphora, and formalization failures.
-updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+updated: 2026-12-12
+basis_commit: eb501c0d9409
 sources:
   - ksem/ksem.py
   - ksem/_ksem_fast.c
   - ksem/knp.py
+  - ksem/knorm.py
+  - ksem/norm_rules.json
+  - scripts/propose_norm_rules.py
   - ksem/ksemcheck.py
   - ksem/fidelity.py
   - ksem/roundtrip.py
@@ -42,6 +45,19 @@ To check normative conflicts or numeric caps, klaw must read sentence structure.
 Sentence endings determine the norm modality via a finite regex table `PRED_RULES`: `OBL` ("하여야 한다"), `PROH` ("하여서는 아니 된다", "하지 못한다"), `PERM` ("할 수 있다"), `NOPOWER` ("할 수 없다"), `DEF` ("이란 …을 말한다"), `DELEG` ("대통령령으로 정한다"), `EXEMPT` ("그러하지 아니하다"), `APPLY` ("준용한다"), `SANCTION`, `PENALTY`, `DECL`, etc.
 
 Remaining words are tagged by Korean particle suffixes (`TOP` 은·는, `NOM` 이·가, `OBJ` 을·를, `DAT` 에·에게, `INS` 으로·로, `GEN` 의, `CONDW` 경우·때, `CONDV`, `EXCW`, `CONVW`, `ADNW`, `ADVW`, `DET`, `CONJW`). Because particles like `이` or `과` can be ambiguous, each word receives a **set of candidate tags**—a **word lattice**.
+
+### Rule table for sentences that failed to parse
+
+`ksem/norm_rules.json` is a data table used only when a sentence the grammar could not read is tried **a second time** (`ksem/knorm.py`, #273). Sentences that already parse never reach it, so their IR does not change.
+
+| Field | What it does | Example |
+|---|---|---|
+| `rules` | Fixes spacing, periods, and quotation marks only. A rule that changes any letter cannot enter the table | `신고하여야한다` → `신고하여야 한다` |
+| `nouns` | Words that may also be read as nouns. The original tags stay, and every resulting reading is kept | "주식의 **분할** 또는 병합" |
+
+A sentence read this way records the rules it used in `norm`, and each rule records its source sentence in `src`.
+
+`scripts/propose_norm_rules.py` collects candidates (`propose`) and filters them (`gate`). Candidates may come from an LLM, from word frequencies alone (`--no-llm`), or from a person. All pass the same gate, and the build reads only the accepted table.
 
 ## 3. CFG, Earley, SPPF, and S-Attributed Evaluation
 

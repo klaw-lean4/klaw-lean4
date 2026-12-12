@@ -424,21 +424,24 @@
     "en": "docs/guide/en/08-sentence-layer.md"
    },
    "updated": {
-    "ko": "2026-12-10",
-    "en": "2026-12-10"
+    "ko": "2026-12-12",
+    "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "2d5c41d4b3e9",
-    "en": "2d5c41d4b3e9"
+    "ko": "eb501c0d9409",
+    "en": "eb501c0d9409"
    },
    "sources": [
     "ksem/_ksem_fast.c",
     "ksem/fidelity.py",
     "ksem/granularity.py",
+    "ksem/knorm.py",
     "ksem/knp.py",
     "ksem/ksem.py",
     "ksem/ksemcheck.py",
+    "ksem/norm_rules.json",
     "ksem/roundtrip.py",
+    "scripts/propose_norm_rules.py",
     "tests/sentences.txt",
     "tests/test_perf_equiv.py"
    ],
@@ -1197,6 +1200,9 @@
    "quickstart-and-ops",
    "structure-checks"
   ],
+  "ksem/knorm.py": [
+   "sentence-layer"
+  ],
   "ksem/knp.py": [
    "sentence-layer"
   ],
@@ -1228,6 +1234,9 @@
    "grades-and-outputs",
    "quickstart-and-ops",
    "structure-checks"
+  ],
+  "ksem/norm_rules.json": [
+   "sentence-layer"
   ],
   "ksem/roundtrip.py": [
    "sentence-layer"
@@ -1408,6 +1417,9 @@
   "scripts/lake_gate.sh": [
    "lean-basics",
    "trust-and-limits"
+  ],
+  "scripts/propose_norm_rules.py": [
+   "sentence-layer"
   ],
   "scripts/render_review.py": [
    "grades-and-outputs",

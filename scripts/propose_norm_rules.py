@@ -27,7 +27,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "ksem"))
 import knorm, ksem
 
-JOSA = ("을", "를", "의", "에서", "에는", "으로")  # 관형형·부사 뒤에 붙지 않는 조사: 앞말이 명사라는 증거
+JOSA = ("을", "를")  # 명사 뒤에만 붙는 조사. '의'·'에는' 은 부사와 조사 뒤에도 붙는다('각각의', '기관에서의')
 SCHEMA = {"type": "object", "required": ["rules", "nouns"], "properties": {"nouns": {"type": "array", "maxItems": 12, "items": {"type": "string"}}, "rules": {"type": "array", "maxItems": 12, "items": {
     "type": "object", "required": ["find", "to"], "properties": {"find": {"type": "string"}, "to": {"type": "string"}}}}}}
 PROMPT = """다음은 대한민국 법령 문장 가운데 파서가 읽지 못한 것입니다. 두 가지만 찾으세요.
@@ -158,7 +158,9 @@ def suspects(text, v, min_noun):
         if len(w) >= 4 and v[w] < 3 and re.fullmatch(r"[가-힣]+", w):
             cut = max(range(2, len(w) - 1), key=lambda i: min(v[w[:i]], v[w[i:]]))
             if min(v[w[:cut]], v[w[cut:]]) >= 300:
-                out.append({"find": w, "to": w[:cut] + " " + w[cut:]})
+                x = {"find": w, "to": w[:cut] + " " + w[cut:]}
+                if not bad_form(x):
+                    out.append(x)
     for x, y in zip(ws, ws[1:]):  # 끊긴 어절: 붙이면 흔하고, 한쪽은 홀로 거의 쓰이지 않는다
         if re.fullmatch(r"[가-힣]+", x + y) and v[x + y] >= 100 and min(v[x], v[y]) < 5 and x + " " + y in text:
             out.append({"find": x + " " + y, "to": x + y})
@@ -185,7 +187,8 @@ def propose(a):
                 x, src = hints[k][0]
                 f.write(json.dumps({**x, "by": "vocab", "src": {q: src[q] for q in ("law", "art", "text")}}, ensure_ascii=False) + "\n")
         return 0
-    fs = picked[: a.limit] if a.limit else picked
+    ask_from = fs if a.all else picked
+    fs = ask_from[: a.limit] if a.limit else ask_from
     batches = [fs[i:i + a.batch] for i in range(0, len(fs), a.batch)]
     found, errors, done = defaultdict(list), 0, 0
 
@@ -323,6 +326,7 @@ def main(argv=None):
         p.add_argument("--jobs", type=int, default=2)
         p.add_argument("--min-noun", type=int, default=20, help="읽히는 문장에서 '낱말+조사' 가 나와야 하는 수")
         if name == "propose":
+            p.add_argument("--all", action="store_true", help="빈도표로 추리지 않고 읽지 못한 문장을 자주 나온 것부터 묻는다")
             p.add_argument("--no-llm", action="store_true", help="LLM 없이 빈도표의 의심 목록을 그대로 안으로 낸다")
             p.add_argument("--model", default="gemma-e4b")
             p.add_argument("--limit", type=int, default=0, help="물어볼 문장 수, 자주 나온 것부터 (0 이면 전부)")

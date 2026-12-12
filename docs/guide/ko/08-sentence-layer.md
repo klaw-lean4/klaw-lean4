@@ -4,12 +4,15 @@ order: 8
 lang: ko
 title: 문장을 읽는 법
 summary: 법령 문장을 규범 IR로 바꾸는 문장층(렉서, 술어 규칙표, 격자 태거, 문맥 자유 문법, Earley 파서, SPPF, 의미 평가, 읽기)과 명사구 층, 조응어·각 호·준용 처리, 형식화 실패와 충실도 측정을 설명합니다.
-updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+updated: 2026-12-12
+basis_commit: eb501c0d9409
 sources:
   - ksem/ksem.py
   - ksem/_ksem_fast.c
   - ksem/knp.py
+  - ksem/knorm.py
+  - ksem/norm_rules.json
+  - scripts/propose_norm_rules.py
   - ksem/ksemcheck.py
   - ksem/fidelity.py
   - ksem/roundtrip.py
@@ -102,6 +105,19 @@ keywords:
 표에 없는 꼴로 끝나는 문장은 `unknownPredicate`(미등록 술어)로 실패합니다. 규칙표에 새 꼴을 더하는 것이 커버리지를 올리는 대표적인 방법입니다.
 
 > 참고: 이 규칙표가 데이터(표)라는 점이 중요합니다. `AGENTS.md`는 LLM을 쓸 수 있는 유일한 자리를 "파싱에 실패한 문장을 주고 규칙 표의 갱신안을 받는 것"으로 정합니다. 갱신안은 실행 코드가 아니라 표의 변경이어야 하고, 전체 말뭉치에서 파싱률이 떨어지지 않으며 이미 파싱되던 문장의 IR이 바뀌지 않아야 받아들여집니다(16장).
+
+### 읽지 못한 문장에만 쓰는 표기 규칙 표
+
+`ksem/norm_rules.json`은 문법이 읽지 못한 문장을 **한 번 더** 읽을 때만 쓰는 데이터 표입니다(`ksem/knorm.py`, #273). 이미 읽히는 문장에는 닿지 않으므로 그 문장의 IR은 바뀌지 않습니다.
+
+| 칸 | 하는 일 | 예 |
+|---|---|---|
+| `rules` | 띄어쓰기와 마침표·따옴표만 바로잡습니다. 글자가 하나라도 달라지는 규칙은 표에 들어가지 못합니다 | `신고하여야한다` → `신고하여야 한다` |
+| `nouns` | 명사로도 읽을 어절입니다. 원래 품사는 그대로 두고 명사를 더하며, 읽기가 갈리면 모두 남깁니다 | "주식의 **분할** 또는 병합" |
+
+표로 읽은 문장에는 쓴 규칙이 `norm` 칸에 남습니다. 규칙마다 어느 문장에서 나왔는지(`src`)도 적습니다.
+
+갱신안은 `scripts/propose_norm_rules.py`가 모으고(`propose`) 거릅니다(`gate`). 안은 LLM이 내거나(`propose`), 어절 빈도표만으로 내거나(`--no-llm`), 사람이 씁니다. 누가 냈든 같은 게이트를 지나고, 빌드는 통과한 표만 읽습니다.
 
 ## 4. 격자: 한 어절에 여러 품사
 

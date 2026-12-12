@@ -5,6 +5,7 @@ Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
 ## 2026-12-12
 
+- [문장을 읽는 법(한·영) / sentence layer] 읽지 못한 문장에만 쓰는 표기 규칙 표(`knorm.py`, `norm_rules.json`)와 갱신안 도구(`scripts/propose_norm_rules.py`)를 더했습니다. (#273)
 - [파이프라인·Lean 커널·등급과 출력(한·영) / pipeline, Lean kernel, grades and outputs] 위임 근거 대조 단계 `[4c deleg]`(`kdeleg.py`, `deleg.jsonl`, `Core/Deleg.lean`)를 더했습니다. (#205)
 - [구조 검사·Lean 커널(한·영) / structure checks, Lean kernel] 부칙 시행일·유효기간 신호(`effectiveDate`, `validityExpired`)와 민법 제157조~제160조 기간 계산 `Core/Period.lean`을 더했습니다. (#221)
 - [수치 검사(한·영) / numeric checks] 구간표 검사가 각 호 꼴 구간(「민사소송 등 인지법」 제2조제1항 등)과 계단표를 읽는다는 것을 더했습니다. (#218)

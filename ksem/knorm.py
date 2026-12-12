@@ -37,7 +37,15 @@ def why_not(find, to):
         return None if to == (". " if plain == "." else plain) else "글자 하나 규칙은 전각·호환 글자만(마침표는 '. ')"
     if len(_HAN_RX.findall(find)) < 2 or find != find.strip() or to != to.strip():
         return "한글 두 자 이상이고 앞뒤 공백이 없어야 함"  # ' .' → '' 같은 규칙은 문장을 이어 붙인다
+    if len(_CUT_VERB_RX.findall(to)) > len(_CUT_VERB_RX.findall(find)):
+        return "동사나 접미사를 쪼갬"
     return None
+
+
+# '정정 하며', '투자자 들을', '신고 하여야': 어간·어근에서 하다·되다·들을 떼면 술어가 '하다' 로 바뀐다. '하여야 한다' 의 '한' 은 보조용언이라 띄는 것이 맞다
+_CUT_VERB_RX = re.compile(r"(?<=[가-힣])(?<![야지게도면고록]) (?:하|한|할|함|해|했|되|된|될|됨|돼|들[은을의이에])")
+# 이미 조사가 붙은 어절('기관에서의' 의 '기관에서'). 명사로 읽으면 조사의 뜻이 사라진다
+_WITH_JOSA_RX = re.compile(r"(?:에|에게|에서|부터|까지|으로|로서|로써|마다|에도|[아어]서)$")
 
 
 def why_not_noun(w):
@@ -46,6 +54,8 @@ def why_not_noun(w):
         return "한글 2~10자 어절이 아님"
     if re.search(r"(?:하는|되는|있는|없는|않는|받는|아니한|않은|하여|되어|하면|되면|경우|때)$", w):
         return "활용형이나 조건 꼴"
+    if _WITH_JOSA_RX.search(w):
+        return "조사가 이미 붙음"
     return None
 
 
