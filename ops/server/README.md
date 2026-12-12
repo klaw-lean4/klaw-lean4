@@ -158,3 +158,12 @@ GitHub 는 공개 저장소에 self-hosted runner 를 쓰면 포크 PR 이 runne
 - 이 도구들은 자기 계정의 사용자 유닛과 tmux 세션만 건드립니다. 다른 사람의 프로세스와 빌드는 멈추거나 죽이지 않습니다.
 - 떠 있는 Remote Control 은 다시 띄우지 않습니다. 없을 때만 새로 띄웁니다.
 - 빌드처럼 한 번 도는 유닛은 `klaw-health` 대상이 아닙니다. 끊긴 빌드를 자동으로 다시 돌리면 여러 개가 한꺼번에 떠 메모리가 다시 모자랄 수 있습니다.
+
+## Copilot 전용 러너 (#292)
+
+Copilot cloud agent 가 쓰는 조직 러너입니다(라벨 `klaw-copilot`). 작업마다 새 컨테이너를 띄우고, 작업 하나가 끝나면 컨테이너를 버립니다.
+
+- 상한: 메모리 8G(swap 없음), CPU 3, 낮은 CPU 몫, 프로세스 수 제한, 권한 모두 뺌. 호스트 경로·도커 소켓·비밀값은 붙이지 않고, 러너 등록 정보만 읽기 전용으로 붙입니다.
+- 빌드 줄이 새 일을 멈춘 동안(메모리 주의 이상)에는 다음 작업을 받지 않습니다.
+- 준비: `copilot-runner/runner.sh build`, 조직 러너 등록 토큰으로 `runner.sh register <토큰>`, 그다음 `klaw-copilot-runner.service`를 켭니다.
+- Copilot 을 self-hosted 에서 돌리려면 저장소 설정에서 Copilot 의 내장 방화벽을 꺼야 합니다(GitHub 문서). 그래서 격리는 이 컨테이너가 맡습니다.
