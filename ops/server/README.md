@@ -14,6 +14,9 @@
 | `bin/klaw-boot-report` | 부팅 때 한 번, 이전 부팅이 정상 종료였는지와 전역 OOM kill 수를 Discord 에 알립니다. |
 | `systemd/klaw-psi-guard.service`, `systemd/klaw-boot-report.service` | 위 두 가지를 사용자 유닛으로 띄웁니다. 설정은 `~/.config/klaw/psi-guard.env`(`PSI_ARGS`, `MENTION`, `DCARD_DIR`, `CHANNEL`). |
 | `root/apply_oom_server.sh` | 서버 전역(root): 사용자별 `MemoryHigh` 36G·`MemoryMax` 40G, oomd 가 SSH 세션을 포함한 사용자 slice 와 swap 을 봄, softdog + `RuntimeWatchdogSec=60s`, 패닉·소프트 락업 10초 뒤 재부팅. 빌드가 돌거나 36G 넘게 쓰는 사용자가 있으면 멈춥니다. |
+| `bin/klaw-status` + `klaw-status-check.timer` | 10분마다 디스크·남은 메모리·swap 을 보고, 수준(정상·경고·위험)이 바뀔 때만 Discord 에 알립니다. |
+| `klaw-status-daily.timer` | 매일 아침 9시(한국 시각) 한 줄 요약: 디스크, 메모리, swap, 빌드 줄(잡은 일과 기다리는 수), 실패한 `klaw-*` 유닛. |
+| `bin/klaw-janitor` + `klaw-janitor.timer` | 매일 새벽 4시 30분, 보관 기간(기본 7일) 동안 안 바뀐 이 계정의 빌드 출력 폴더를 찾아 알립니다. 기본은 보고만 하고, 설정에서 `DELETE=1` 로 켜야 지웁니다. git 저장소·워크트리, 프로세스가 쓰는 폴더, `KEEP` 이름은 건드리지 않습니다. |
 | `install.sh` | 위 파일을 이 계정에 설치하고 켭니다. `--uninstall` 로 되돌립니다. |
 
 ## 설치
@@ -28,6 +31,8 @@ klaw-health --dry-run        # 무엇을 다시 띄울지 미리 보기
 - `rc.env`: `RC_DIR`(필수), `RC_TMUX`(tmux 세션 이름), `RC_ARGS`
 - `health.env`: `SKIP`(뺄 유닛), `DCARD_DIR`(Discord 보고 모듈 폴더, 비우면 로그만), `CHANNEL`
 - `queue.env`: `QUEUE_LOCK`, `QUEUE_MEM`
+- `status.env`: `DISKS`, `DISK_WARN`/`DISK_CRIT`(%), `MEM_WARN`/`MEM_CRIT`(남은 %), `SWAP_WARN`/`SWAP_CRIT`(%)
+- `janitor.env`: `ROOTS`(쉼표), `KEEP_DAYS`, `KEEP`(fnmatch, 쉼표), `DELETE`
 
 로그인하지 않아도 부팅 때 사용자 유닛이 뜨려면 그 계정의 linger 가 켜져 있어야 합니다(`loginctl show-user <계정> -p Linger`). 꺼져 있으면 관리자가 한 번 `loginctl enable-linger` 를 합니다.
 

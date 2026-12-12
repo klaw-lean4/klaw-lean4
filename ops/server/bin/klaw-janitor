@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+# 오래된 빌드 출력 정리: 보관 규칙에 맞는 폴더를 찾아 알리고, 설정에서 켰을 때만 지운다.
+#
+# 대상: ROOTS 에 적은 폴더의 바로 아래 폴더 하나하나. 이 계정 소유이고, git 저장소·워크트리가 아니고,
+#       KEEP 에 걸리지 않고, 안의 파일이 KEEP_DAYS 일 동안 바뀌지 않았고, 어느 프로세스도 그 안을 쓰고 있지 않은 것.
+# 기본은 보고만 한다(DELETE=0). 지우기는 사람이 설정에서 DELETE=1 로 켠다.
+#
+# 설정: ~/.config/klaw/janitor.env
+#   ROOTS=<폴더>,<폴더>      정리 후보를 찾을 폴더(쉼표)
+#   KEEP_DAYS=7              이 기간 안에 바뀐 파일이 하나라도 있으면 남김
+#   KEEP=gold*,release       남길 이름(fnmatch, 쉼표)
+#   DELETE=0                 1 이면 지움
+#   DCARD_DIR=, CHANNEL=builds   Discord 보고(health.env 와 같음, 비우면 로그만)
+# 쓰기: klaw-janitor [--dry-run] [--quiet]
+import fnmatch, os, shutil, sys, time
+from pathlib import Path
+
+CONF = Path.home() / ".config/klaw/janitor.env"
+HEALTH = Path.home() / ".config/klaw/health.env"
+
+
+def conf(p):
+    out = {}
+    try:
+        for line in p.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                out[k.strip()] = v.strip().strip("'\"")
+    except OSError:
+        pass
+    return out
+
+
+def in_use_paths():
+    """이 계정 프로세스의 작업 폴더와 열린 파일(실제 경로)."""
+    uid, out = os.getuid(), set()
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != uid:
+                continue
+            out.add(os.readlink(f"/proc/{pid}/cwd"))
+            for fd in os.listdir(f"/proc/{pid}/fd"):
+                try:
+                    out.add(os.readlink(f"/proc/{pid}/fd/{fd}"))
+                except OSError:
+                    pass
+        except OSError:
+            continue
+    return out
+
+
+def recent(path, cutoff):
+    """cutoff 뒤에 바뀐 파일이 하나라도 있으면 True(찾는 대로 멈춤). 크기도 함께 센다."""
+    size = 0
+    for root, dirs, files in os.walk(path, followlinks=False):
+        try:
+            if os.lstat(root).st_mtime > cutoff:
+                return True, size
+        except OSError:
+            pass
+        for f in files:
+            try:
+                st = os.lstat(os.path.join(root, f))
+            except OSError:
+                continue
+            if st.st_mtime > cutoff:
+                return True, size
+            size += st.st_blocks * 512
+    return False, size
+
+
+def candidates(cfg):
+    roots = [r for r in cfg.get("ROOTS", "").split(",") if r.strip()]
+    keep = [k.strip() for k in cfg.get("KEEP", "").split(",") if k.strip()]
+    days = float(cfg.get("KEEP_DAYS", "7"))
+    cutoff = time.time() - days * 86400
+    used = in_use_paths()
+    uid = os.getuid()
+    out = []
+    for r in roots:
+        root = Path(os.path.expanduser(r.strip()))
+        if not root.is_dir():
+            continue
+        for d in sorted(root.iterdir()):
+            if not d.is_dir() or d.is_symlink():
+                continue
+            if any(fnmatch.fnmatch(d.name, k) for k in keep):
+                continue
+            try:
+                if d.stat().st_uid != uid:
+                    continue
+            except OSError:
+                continue
+            if (d / ".git").exists():
+                continue
+            real = os.path.realpath(d)
+            if any(u == real or u.startswith(real + os.sep) for u in used):
+                continue
+            new, size = recent(d, cutoff)
+            if not new:
+                out.append((d, size))
+    return out, days
+
+
+def notify(cfg, title, lines):
+    d = cfg.get("DCARD_DIR")
+    if not d:
+        return
+    sys.path.insert(0, d)
+    try:
+        import dcard
+        dcard.send(cfg.get("CHANNEL", "builds"), [dcard.embed(title, dcard.BLUE if hasattr(dcard, "BLUE") else dcard.GREEN,
+                                                              desc="\n".join(lines)[:3500])])
+    except Exception as e:
+        print(f"klaw-janitor: Discord 보고 실패: {e}", file=sys.stderr)
+
+
+def gb(n):
+    return f"{n / 1024 ** 3:.1f}G"
+
+
+def main():
+    cfg = {**conf(HEALTH), **conf(CONF)}
+    dry = "--dry-run" in sys.argv
+    delete = cfg.get("DELETE", "0") == "1" and not dry
+    found, days = candidates(cfg)
+    total = sum(s for _, s in found)
+    removed, failed = [], []
+    if delete:
+        for d, s in found:
+            try:
+                shutil.rmtree(d)
+                removed.append((d, s))
+            except OSError as e:
+                failed.append(f"{d.name}: {e.strerror}")
+    for d, s in found:
+        print(f"{'지움' if (d, s) in removed else '후보'} {gb(s):>7} {d}")
+    print(f"klaw-janitor: {len(found)}개 {gb(total)} ({days:g}일 넘게 안 바뀜), 지움 {len(removed)}, 실패 {len(failed)}")
+    if dry or "--quiet" in sys.argv or not found:
+        return 0
+    top = sorted(found, key=lambda x: -x[1])[:10]
+    lines = [f"{days:g}일 넘게 안 바뀐 우리 빌드 출력 {len(found)}개, {gb(total)}"]
+    lines += [f"- {d.name} {gb(s)}" for d, s in top]
+    lines.append(f"지움 {len(removed)}개" if delete else "보고만 했습니다. 지우기는 설정에서 켭니다(DELETE=1).")
+    lines += [f"실패: {f}" for f in failed[:5]]
+    notify(cfg, "🧹 빌드 출력 정리" + (" (지움)" if delete else " (후보)"), lines)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
