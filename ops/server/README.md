@@ -7,7 +7,7 @@
 | `bin/klaw-rc-start` | Remote Control 호스트(`claude remote-control`)가 없으면 tmux 안에 띄웁니다. 이미 떠 있으면 아무것도 하지 않습니다. 끝나면 30초 뒤 다시 띄웁니다. |
 | `bin/klaw-health` | 5분마다 이 계정의 상주 서비스(`klaw-*`, enable 되고 oneshot 이 아닌 것)와 Remote Control 을 보고, 내려간 것만 다시 띄웁니다. 부팅 뒤 첫 점검은 Discord 에 한 번 알리고, 그 뒤에는 고친 것이 있을 때만 알립니다. |
 | `bin/klaw-queue` | 무거운 일(코퍼스 빌드, `check.sh`, `lake build`)의 공용 줄입니다. 메모리·CPU 예산 안에서 겹쳐 돌리고, 일마다 메모리 상한을 겁니다(#241). |
-| `bin/klaw-queue-board`, `systemd/klaw-queue-board.service` | 빌드 줄 현황판. Discord 채널(`build-queue`, 없으면 봇만 쓰게 만듦)에 메시지 하나를 고정하고, 도는 일·기다리는 일·최근 끝난 일이 바뀔 때마다 그 메시지를 고칩니다. 줄은 읽기만 합니다. `--print`로 보낼 내용을 미리 봅니다. 설정은 `~/.config/klaw/queue-board.env`(`CHANNEL`, `REPO`)(#254). |
+| `bin/klaw-queue-board`, `systemd/klaw-queue-board.service` | 빌드 줄 현황판. Discord 채널(`build-queue`, 없으면 봇만 쓰게 만듦)에 메시지 하나를 두고, 서버 메모리와 코어별 CPU 사용률, 도는 일마다 예약한 메모리·코어와 실제 사용, 기다리는 일 전부, 최근 끝난 일을 5초마다 확인해 바뀌면 그 메시지를 고칩니다(#263, #266). 할당 코어는 배치에 쓰는 예약일 뿐이라 일을 코어에 고정하거나 제한하지 않습니다. 55분마다 알림 없이 새 메시지로 바꿉니다(Discord 가 1시간 넘은 메시지의 수정 횟수를 따로 제한). 줄은 읽기만 합니다. `--print`로 보낼 내용을 미리 봅니다. 설정은 `~/.config/klaw/queue-board.env`(`CHANNEL`, `REPO`)(#254). |
 | `systemd/klaw-rc.service` | 부팅 때 `klaw-rc-start` 를 부릅니다. 멈춰도 tmux 는 끄지 않습니다(`KillMode=none`). |
 | `systemd/klaw-health.{service,timer}` | 부팅 2분 뒤와 5분마다 `klaw-health` 를 부릅니다. |
 | `bin/psi_guard.py` | 메모리 압력(PSI `/proc/pressure/memory`)과 가용 메모리로 ok/warn/crit 를 정합니다. warn 에서 지정한 이 계정의 빌드 cgroup 을 `cgroup.freeze` 로 멈추고, crit 에서 지정한 사용자 유닛(검색엔진 등)을 내립니다. 조용해지면 되돌립니다. 끝나거나 죽어도 멈춘 것을 풉니다. |
@@ -46,6 +46,7 @@ klaw-queue --name "corpus develop" --mem 36G -- python3 ksem/kbuild.py full ...
 klaw-queue --name "check.sh #123" --mem 12G -- scripts/check.sh
 klaw-queue --no-wait -- scripts/check.sh   # 지금 자리가 없으면 기다리지 않고 75 로 끝냄
 klaw-queue --exclusive -- ./bench.sh       # 시간을 재는 일: 혼자 돌림
+klaw-queue --name "corpus develop" --elastic 16G -- python3 ksem/kbuild.py full ... --jobs 12   # 줄 상태에 따라 16G~상한
 ```
 
 ### 무엇을 겹쳐 돌리나 (#241)
@@ -61,6 +62,44 @@ klaw-queue --exclusive -- ./bench.sh       # 시간을 재는 일: 혼자 돌림
 - 이름에 `코퍼스`·`릴리스 빌드`·`전체 빌드`·`측정`이 있거나 `kbuild`를 부르는 일끼리(AGENTS.md "무거운 작업"). `check.sh` 같은 작은 일은 예산이 남으면 그 옆에서 돕니다.
 - 이름에 `측정`·`벤치`가 있거나 `--exclusive`를 준 일은 혼자 돕니다.
 - 잠금 파일을 배타로 잡는 도구(`KLAW_BUILD_LOCK`)와는 서로 기다립니다.
+
+### 메모리 몫과 동시에 도는 수 (#262)
+
+`--mem`은 최대치이고, 지금 쥔 몫은 따로 바뀝니다.
+
+- 줄에 다른 일이 없으면 몫은 최대치까지 갑니다. 기다리는 일이 있으면 "지금 사용량 + 여유(2G나 사용량의 1/4 가운데 큰 값)"로 줄여 나머지를 내줍니다. 기록이 없는 일은 4G로 시작합니다.
+- 새 일을 받거나 몫을 늘리는 것은, 그 뒤에도 모든 일이 최대치까지 커져 끝날 수 있는 순서가 남을 때만 합니다(은행원 알고리즘). 예산이 남아 보여도 기다리는 일이 있으면 이 검사에 걸린 것입니다.
+- 그래서 `--mem`을 꼭 필요한 만큼만 주는 것이 여전히 중요합니다. 최대치가 크면 안전한 순서가 잘 나오지 않습니다.
+- 몫은 `memory.high`로 겁니다. 넘는 일은 죽지 않고 느려집니다. 최대치는 전처럼 `memory.max`입니다.
+- 코어 예약은 최근 20초 동안 실제로 쓴 양의 1.2배까지 낮춥니다.
+
+동시에 도는 일의 수(슬롯)도 바뀝니다.
+
+```bash
+klaw-queue --slots 6       # 6개까지로 고정
+klaw-queue --slots auto    # 자동(기본): 4개에서 시작해 1 ~ 코어 수(QUEUE_MAX_JOBS)
+```
+
+자동일 때는 자리가 다 찼고 기다리는 일이 있으면 10초마다 하나씩 늘립니다. 메모리나 IO 압력(PSI)이 높으면 도는 수의 절반으로 줄입니다. CPU가 붐비면 늘리지 않습니다. 줄여도 돌고 있는 일은 멈추지 않습니다.
+
+`queue.env`에 `QUEUE_DYNAMIC=0`을 두면 몫과 자동 슬롯을 끄고 시작할 때의 예약을 끝까지 지킵니다.
+
+### 큰 빌드가 자리를 내주고 되찾기 (`--elastic`, #259)
+
+전체 빌드가 예산을 다 쥐면 작은 일이 몇 시간씩 기다립니다. `--elastic 최소메모리`로 넣은 일은 도는 동안 몫이 바뀝니다.
+
+| 줄 상태 | 탄력 일의 몫 |
+|---|---|
+| 비어 있음 | 최대(`--mem`, `--cpu`. 안 주면 예산 전부) |
+| 작은 일이 기다림 | 예산에서 다른 일의 예약과, 들어올 일의 몫을 뺀 나머지. 최소까지만 줄임 |
+| 작은 일이 끝남 | 여유가 15초(`QUEUE_RAISE_SEC`) 이어지면 다시 늘림 |
+| 메모리 위험(`<lock>.pause`) | 최소 |
+
+- 줄은 몫을 `KLAW_GRANT` 환경변수가 가리키는 파일에 `{"mem": 바이트, "cpu": 코어}`로 씁니다. `ksem/kpool.py`의 풀이 작업 묶음이 끝날 때마다 읽고 작업자를 끝내거나 새로 띄웁니다. 결과는 작업자 수와 상관없이 같습니다(`tests/test_kpool.py`).
+- 작은 일은 빌드가 메모리를 실제로 내놓은 뒤에 시작합니다. 몫만 줄고 아직 쥐고 있으면 기다립니다.
+- 최소는 작업자가 하나일 때의 최고치보다 크게 잡습니다. 전체 코퍼스 빌드는 16G입니다(주 프로세스 12.3G + 작업자 1.8G, #180 측정).
+- 몫을 읽지 않는 명령에는 쓰지 않습니다. 줄어들지 않으므로 작은 일이 끼지 못하고, 예약이 최소로 잡혀 예산을 넘길 수 있습니다.
+- Lean 단계는 `--lake-batch`의 묶음 크기를 줄이는 것까지만 합니다. 한 묶음이 도는 동안에는 바꾸지 않습니다.
 
 메모리를 지키는 장치는 세 겹입니다: 일마다 `MemoryMax`, 계정의 줄 전체(`klawqueue.slice`)에 거는 상한, 시작하기 전에 보는 실제 가용 메모리.
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """빌드 줄 현황판 시험 (#254). Discord 와 줄 없이 돈다.  python3 -I ops/server/tests/test_klaw_queue_board.py"""
-import importlib.machinery, importlib.util, sys, types, unittest
+import importlib.machinery, importlib.util, sys, time, types, unittest
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -11,11 +11,20 @@ spec.loader.exec_module(qb)
 G = qb.G
 
 
+def job(i, name, eta, **kw):
+    return {"id": str(i), "name": name, "prio": 5, "eta": eta, "mem": 7 * G, "cpu": 2.0, "alone": False, **kw}
+
+
 def snap(**kw):
-    s = {"outsider": None, "paused": "", "done": [],
-         "running": [{"id": "r", "name": "check.sh #12", "start": 1000, "res_mem": 8 * G, "res_cpu": 2, "used": 4 * G}],
-         "waiting": [{"id": "a", "name": "나중", "prio": 5, "eta": 5000}, {"id": "b", "name": "먼저", "prio": 5, "eta": None}]}
+    s = {"outsider": None, "paused": "", "done": [], "budget": 36 * G, "cap_cpu": 12, "cores": [0.5] * 12,
+         "mem": {"total": 46 * G, "used": 23 * G, "swap": 8 * G, "swap_used": G},
+         "running": [{"id": "r", "name": "check.sh #12", "start": 1000, "res_mem": 8 * G, "res_cpu": 2, "used": 4 * G, "cpu_used": 1.5}],
+         "waiting": [job("a", "나중", 5000), job("b", "먼저", None)]}
     return {**s, **kw}
+
+
+def body(parts):
+    return "\n".join(d for _, _, d in parts)
 
 
 class View(unittest.TestCase):
@@ -23,24 +32,65 @@ class View(unittest.TestCase):
         self.assertEqual(qb.view(snap(), now=2000), qb.view(snap(), now=2300))
 
     def test_order_and_link(self):
-        t, _, d = qb.view(snap(), "o/r", now=2000)
-        self.assertIn("도는 중 1 · 기다리는 중 2", t)
+        v = qb.view(snap(), "o/r", now=2000)
+        self.assertIn("도는 중 1 · 기다리는 중 2 · 메모리 50% · CPU 50%", v[0][0])
+        d = body(v)
         self.assertLess(d.index("먼저"), d.index("나중"))
         self.assertIn("[#12](https://github.com/o/r/issues/12)", d)
-        self.assertIn("메모리 4/8 GB", d)
+
+    def test_memory(self):
+        d = body(qb.view(snap(), trend=[0, 23 * G, 46 * G]))
+        self.assertIn("**23.0** / 46.0 GB · 여유 23.0 GB", d)
+        self.assertIn("빌드 줄 사용 4.0 GB · 예약 8.0 / 36.0 GB · swap 1.0 / 8.0 GB", d)
+        self.assertIn("`██████░░░░░░` 메모리 4.0 / 8.0 GB", d)
+        self.assertIn("▁▅█", d)
+        self.assertEqual(qb.bar(9 * G, 8 * G, 4), "`████`")      # 예약을 넘겨 써도 막대는 넘치지 않음
+
+    def test_cpu(self):
+        d = body(qb.view(snap(cores=[0, 0.25, 1.0, 0.5])))
+        self.assertIn("**1.8** / 4 코어 사용", d)
+        self.assertIn("빌드 줄 사용 1.5 · 할당 2.0 / 12 코어", d)
+        self.assertIn(" 0 ░░░░   0%  1 █░░░  25%  2 ████ 100%\n 3 ██░░  50%", d)
+        self.assertIn("CPU 1.5 / 2.0 코어", d)
+        s = snap()
+        s["running"][0]["cpu_used"] = None      # 막 시작했거나 읽지 못한 일
+        self.assertIn("CPU – / 2.0 코어", body(qb.view(s)))
+
+    def test_cpu_usage_is_a_difference(self):
+        c = qb.Cpu()
+        self.assertEqual(c.usage({0: (100, 1000), 1: (0, 1000)}), [0.0, 0.0])
+        self.assertEqual(c.usage({0: (150, 1100), 1: (100, 1100)}), [0.5, 1.0])
+        self.assertIsNone(c.job(7, 1_000_000, 10.0))
+        self.assertAlmostEqual(c.job(7, 11_000_000, 15.0), 2.0)
+        c.forget(set())
+        self.assertIsNone(c.job(7, 12_000_000, 20.0))
 
     def test_no_markdown_or_mention(self):
         self.assertEqual(qb.text("@everyone **x** <@1> [a](b)", ""), r"\@everyone \*\*x\*\* \<\@1\> \[a\]\(b\)")
 
-    def test_limit(self):
-        w = [{"id": str(i), "name": f"#{i} " + "가" * 200, "prio": 5, "eta": 9000 + i} for i in range(60)]
-        d = qb.view(snap(waiting=w), "owner/repository", now=2000)[2]
-        self.assertLessEqual(len(d), 4096)
+    def fits(self, v):
+        self.assertLessEqual(len(v), 10)
+        self.assertTrue(all(len(d) <= 4096 for _, _, d in v))
+        self.assertLessEqual(sum(len(t) + len(d) for t, _, d in v), 5900)
+
+    def test_shows_every_job(self):
+        """일 60개(이름이 길어도)를 하나도 빠뜨리지 않고 Discord 상한 안에 담는다."""
+        done = [{"rc": 0, "name": "#1 " + "나" * 90, "dur": 9, "anon": G, "at": 1}] * 6
+        for n in (25, 60):
+            v = qb.view(snap(waiting=[job(i, f"#{i} " + "가" * 200, 9000 + i) for i in range(n)], done=done), "owner/repository", 2000)
+            self.fits(v)
+            self.assertTrue(all(f"`{i:>2}` #{i - 1} " in v[1][2] or f"[#{i - 1}]" in v[1][2] for i in range(1, n + 1)), n)
+            self.assertNotIn("외 ", v[1][2])
+
+    def test_says_how_many_are_cut(self):
+        v = qb.view(snap(waiting=[job(i, "가" * 99, 9000 + i) for i in range(300)]), now=2000)
+        self.fits(v)
+        self.assertRegex(v[1][2], r"외 \d+개")
 
     def test_empty_outsider_paused(self):
-        self.assertIn("도는 중 0", qb.view(snap(running=[], waiting=[]))[0])
-        self.assertIn("도는 중 1", qb.view(snap(running=[], outsider="옛 일"))[0])
-        self.assertIn("받지 않는 중", qb.view(snap(paused="메모리 위험"))[2])
+        self.assertIn("도는 중 0", qb.view(snap(running=[], waiting=[]))[0][0])
+        self.assertIn("도는 중 1", qb.view(snap(running=[], outsider="옛 일"))[0][0])
+        self.assertIn("받지 않는 중", body(qb.view(snap(paused="메모리 위험"))))
 
     def test_steady_eta(self):
         shown = {}
@@ -53,7 +103,9 @@ class View(unittest.TestCase):
 
 
 class Publish(unittest.TestCase):
-    def board(self, fail):
+    PARTS = [("t", 0, "a"), ("u", 0, "b")]
+
+    def board(self, fail, age=0):
         calls = []
 
         def call(m, path, body=None):
@@ -61,24 +113,31 @@ class Publish(unittest.TestCase):
             if m == "PATCH" and fail:
                 raise RuntimeError(f"discord: HTTP {fail}")
             return {"id": "9"}
+        mid = str(int((time.time() - age) * 1000 - 1420070400000) << 22)
         b = object.__new__(qb.Board)
-        b.d, b.conf, b.st = types.SimpleNamespace(call=call, GUILD="g"), {}, {"channel": "c", "mid": "m"}
+        b.d, b.conf, b.st = types.SimpleNamespace(call=call, GUILD="g"), {}, {"channel": "c", "mid": mid}
         b.channel, b.save = lambda: "c", lambda: None
         return b, calls
 
     def test_edits_in_place(self):
         b, calls = self.board(None)
-        b.publish("t", 0, "d")
+        b.publish(self.PARTS)
         self.assertEqual(calls, ["PATCH"])
 
     def test_reposts_only_when_deleted(self):
         b, calls = self.board(404)
-        b.publish("t", 0, "d")
-        self.assertEqual(calls, ["PATCH", "POST", "PUT"])
+        b.publish(self.PARTS)
+        self.assertEqual(calls, ["PATCH", "POST"])
         b, calls = self.board(500)
         with self.assertRaises(RuntimeError):
-            b.publish("t", 0, "d")
+            b.publish(self.PARTS)
         self.assertEqual(calls, ["PATCH"])
+
+    def test_rotates_before_an_hour(self):
+        b, calls = self.board(None, age=56 * 60)
+        b.publish(self.PARTS)
+        self.assertEqual(calls, ["POST", "DELETE"])
+        self.assertEqual(b.st["mid"], "9")
 
 
 if __name__ == "__main__":

@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """무거운 일(코퍼스 빌드, check.sh, lake build)의 공용 줄. 메모리·CPU 가 남으면 겹쳐 돌린다 (#241).
 
-  klaw-queue [--mem 36G] [--cpu N] [--name 설명] [--prio N] [--exclusive] [--no-wait] -- 명령 [인자...]
+  klaw-queue [--mem 36G] [--cpu N] [--name 설명] [--prio N] [--elastic 16G] [--exclusive] [--no-wait] -- 명령 [인자...]
   klaw-queue --status      돌고 있는 일과 기다리는 일(예상 시작 시각)
+  klaw-queue --slots N|auto  동시에 돌릴 일의 수를 정한다. auto(기본)는 서버 압력을 보고 스스로 늘리고 줄인다 (#262)
   --mem        이 일의 메모리 상한(MemoryMax). 넘으면 이 일만 거둬진다.
   --prio N     작을수록 먼저(기본 5). 릴리스 빌드는 1, 결과 목록 등 그 뒤 일은 2.
   --cpu N      이 일이 쓰는 코어 수(스레드 수). 주면 기록보다 먼저 쓴다. 단일 스레드면 1.
+  --elastic M  줄 상태에 따라 커졌다 작아지는 일. M 은 최소 메모리이고 --mem 과 --cpu 는 최대다 (#259).
+               작은 일이 기다리면 몫을 M 까지 줄여 자리를 내주고, 줄이 비면 다시 최대까지 준다.
+               KLAW_GRANT 파일의 몫을 보고 스스로 줄일 줄 아는 명령에만 쓴다(ksem/kbuild.py). M 은 작업자 하나일 때의 최고치보다 크게.
   --exclusive  혼자 돌린다(옆에 남이 있으면 시간이 흔들리는 벤치마크). 이름에 '벤치'가 있으면 저절로 켜진다.
                '측정'이라는 이름만으로는 혼자 돌지 않는다. 1코어로 오래 도는 측정이 줄 전체를 막았다(호송 효과).
 
@@ -20,6 +24,21 @@
 도는 동안(다단계 피드백 큐, MLFQ): 일의 CPU 몫(cpu.weight)은 처음에 크고, QUEUE_QUANTUM 초(기본 900)를 쓸 때마다
   반으로 줄어 처음의 1/4 에서 멈춘다. 새로 들어온 짧은 일이 오래 도는 일과 CPU 를 나눌 때 먼저 끝난다.
   몫은 커널 CFS 가 cpu.weight 비율대로 나눈다. 코어가 남으면 몫과 상관없이 다 쓴다.
+
+탄력 일의 몫: 감싼 프로세스가 GRANT_SEC 마다 "예산 - 다른 일의 예약 - 지금 들어올 수 있는 대기 일의 몫"을 계산해
+  <lock>.run/<일>.grant 에 {"mem", "cpu"} 로 쓴다. 줄일 때는 바로, 늘릴 때는 그 여유가 RAISE_SEC 동안 이어질 때만.
+  기다리는 일은 탄력 일이 실제로 메모리를 내놓은 뒤(예약과 사용량 가운데 큰 값으로 셈)에 시작한다.
+
+메모리 몫(lease)과 최대치(claim) (은행원 알고리즘, #262): 일마다 최대치(--mem, 기록이 모이면 실측)와 지금 빌려준 몫을 따로 둔다.
+  - 줄에 다른 일이 없으면 몫은 최대치까지. 기다리는 일이 있으면 몫을 "지금 사용량 + 여유"로 줄여 남는 만큼 내준다.
+  - 새 일을 받거나 몫을 늘리는 것은, 그 뒤에도 모든 일이 최대치까지 커져 끝날 수 있는 순서가 하나라도 남을 때만 한다.
+    그래서 겹친 일들이 함께 커져도 예산을 넘지 않고, 서로 메모리를 기다리며 멈추지도 않는다.
+  - 몫은 커널의 memory.high 로 건다. 넘는 일은 죽지 않고 느려지며, 몫이 늘면 다시 달린다. --mem(memory.max)은 그대로 상한이다.
+동시에 도는 일의 수(슬롯, #262): 자리가 다 찼고 기다리는 일이 있으면 SLOT_SEC 마다 하나씩 늘린다.
+  서버의 메모리·IO 압력(PSI)이 높으면 지금 도는 수의 절반으로 줄인다(AIMD). CPU 가 붐비면 늘리지 않는다.
+  줄여도 돌고 있는 일은 그대로 두고 새 일만 받지 않는다. 코어 예약도 실제로 쓰는 만큼으로 따라간다.
+
+  QUEUE_DYNAMIC=0 이면 메모리 몫과 슬롯을 끈다(시작할 때의 예약을 끝까지 유지).
 
 상태 파일은 모두 잠금 파일 옆에 둔다. 상주 서비스는 없고 기다리는 프로세스가 스스로 계획을 다시 본다.
   <lock>        돌고 있는 동안 공유 잠금. 배타 잠금을 잡는 도구(옛 klaw-queue, KLAW_BUILD_LOCK)와는 서로 기다린다.
@@ -44,6 +63,12 @@ BUILD_RE = re.compile(r"코퍼스|corpus|릴리[스즈] 빌드|전체 빌드", r
 DEFAULT_DUR, DEFAULT_HEAVY_DUR, DEFAULT_CPU = 600.0, 4 * 3600.0, 3.0
 MIN_SAMPLES = 3      # 이만큼 성공 기록이 있어야 --mem 대신 실측 메모리로 예약한다
 KEEP_FREE = 2 * G    # 겹쳐 시작할 때 남겨 둘 가용 메모리
+GRANT_SEC, RAISE_SEC = 3.0, 15.0    # 탄력 일의 몫을 다시 보는 간격, 늘리기 전에 여유가 이어져야 하는 시간
+MIN_CPU = 1.0        # 탄력 일의 최소 코어
+START_MEM = 4 * G    # 기록이 없는 일의 첫 몫
+HIGH_SLACK = G       # memory.high 는 페이지 캐시도 세므로 몫보다 이만큼 위에 건다(여기에 매핑한 파일을 더한다)
+SLOT_START, SLOT_SEC = 4, 10.0      # 자동 슬롯의 처음 값과 다시 보는 간격
+BLOCK_SEC = 600      # 앞선 일이 자리를 못 얻고 이만큼 기다렸으면 뒤의 일이 새치기하지 않는다
 
 
 # ---------- 계획(순수 함수, tests/test_klaw_queue_plan.py) ----------
@@ -139,7 +164,7 @@ def job_key(name):
 
 def estimate(job, hist):
     """(예상 초, 예약 메모리, CPU 코어). hist 는 같은 key 의 지난 기록."""
-    heavy = job["heavy"]
+    heavy, elastic = job["heavy"], job.get("min_mem")
     ok = [h for h in hist if h.get("rc") == 0][-10:]
     dur = sorted(h["dur"] for h in ok)
     # 기록이 없으면: 코퍼스 빌드만 4시간으로 본다. 측정처럼 heavy 라도 빌드가 아닌 일은 기본 10분.
@@ -149,9 +174,100 @@ def estimate(job, hist):
     cpus = sorted(h["cpu"] / max(h["dur"], 1) for h in ok)
     cpu = job.get("cpu") or (max(0.5, cpus[len(cpus) // 2]) if cpus else DEFAULT_CPU)
     mem = job["mem"]
+    if elastic:     # 최소 몫이면 시작할 수 있다. 커지는 것은 시작한 뒤의 일이다
+        return max(d, 5.0), min(elastic, mem), MIN_CPU
     if len(ok) >= MIN_SAMPLES and not heavy:
         mem = min(mem, int(max(h["anon"] for h in hist[-10:]) * 1.5) + G)
     return max(d, 5.0), mem, cpu
+
+
+def start_mem(job, hist, claim):
+    """처음 빌려줄 몫. 최대치(claim)보다 작을 수 있다. 탄력 일과 독점하는 일은 최대치 그대로."""
+    if job.get("min_mem") or job.get("exclusive"):
+        return claim
+    ok = [h["anon"] for h in hist if h.get("rc") == 0][-10:]
+    return min(claim, int(max(ok) * 1.1) + G // 2 if len(ok) >= MIN_SAMPLES else START_MEM)
+
+
+def headroom(used):
+    """지금 사용량 위에 두는 여유. 1초마다 다시 보므로 그동안 자랄 만큼이면 된다."""
+    return max(2 * G, used // 4)
+
+
+def held(r):
+    """돌고 있는 일이 쥔 메모리. 몫이 줄어도 실제로 내놓을 때까지는 쓰고 있는 만큼 쥔 것으로 본다."""
+    return max(r["res_mem"], r.get("used", 0)) if r.get("min_mem") or "claim" in r else r["res_mem"]
+
+
+def safe(run, cap_mem):
+    """은행원 알고리즘의 안전 검사: 저마다 최대치까지 커져도 하나씩 모두 끝날 수 있는 순서가 있는가.
+    자원이 메모리 하나뿐이라 모자란 양이 작은 일부터 끝내 보는 것으로 충분하다.
+    탄력 일은 최소까지 줄일 수 있으니 최소만 쥐고 더 필요하지 않은 것으로 본다."""
+    jobs = [(r["min_mem"], r["min_mem"]) if r.get("min_mem") else (held(r), max(r.get("claim", 0), held(r))) for r in run]
+    free = cap_mem - sum(a for a, _ in jobs)
+    for need, alloc in sorted((c - a, a) for a, c in jobs):
+        if need > free:
+            return False
+        free += alloc
+    return free >= 0
+
+
+def next_slots(n, running, waiting, psi, top):
+    """자동 슬롯의 다음 값(1 ~ top). psi: {"memory": some avg10, "io": full avg10, "cpu": some avg10} (%)."""
+    if psi.get("memory", 0) > 10 or psi.get("io", 0) > 40:
+        return max(1, min(n, running) // 2)
+    if waiting and running >= n and psi.get("cpu", 0) < 80:
+        return min(top, n + 1)
+    return min(n, top)
+
+
+def cpu_lease(first, rate, contended):
+    """코어 예약: 기다리는 일이 있으면 최근에 실제로 쓴 코어의 1.2배까지 낮춘다(처음 예약이 최대)."""
+    return first if rate is None or not contended else min(first, max(0.5, rate * 1.2))
+
+
+def lease(me, others, contended, cap_mem):
+    """도는 일 me 의 새 (몫, 최대치, 바라는 몫). 줄이는 것은 바로, 늘리는 것은 자리가 있고 안전할 때만."""
+    used, now, claim = me.get("used", 0), me["res_mem"], me["claim"]
+    top = min(me["mem"], cap_mem)
+    if used + G // 2 > claim:       # 실측으로 낮춰 잡은 최대치가 빗나갔다. --mem 으로 되돌린다
+        claim = top
+    need = min(claim, max(me["start_mem"], used + headroom(used)))
+    room = cap_mem - sum(map(held, others))
+    for goal in ([need] if contended else [claim, need]):
+        new = max(min(goal, room), min(goal, now))
+        if new <= now or safe([*others, dict(me, res_mem=new, claim=claim)], cap_mem):
+            return new, claim, need
+    # 안전한 순서가 이미 깨진 상태(최대치가 빗나갔거나 옛 klaw-queue 가 섞임): 가장 먼저 시작한 일 하나는 자라게 두어 멈추지 않게 한다
+    # 안전한 상태에서 내 요청만 거절된 것이면 기다린다. 먼저 끝날 수 있는 다른 일이 있다
+    if (not safe([*others, dict(me, claim=claim)], cap_mem)
+            and all(me["start"] <= r["start"] for r in others if not r.get("min_mem"))):
+        now = max(now, min(need, room))
+    return now, claim, need
+
+
+def fits_budget(run, mem, cpu, cap_mem, cap_cpu):
+    """계획은 탄력 일이 최소로 줄 것을 보고 세우므로, 실제로 줄었는지 여기서 확인한다. 몫보다 더 쓰는 일도 여기서 걸린다."""
+    if not any(r.get("min_mem") or "claim" in r for r in run):
+        return True
+    return (sum(map(held, run)) + mem <= cap_mem and sum(r["res_cpu"] for r in run) + cpu <= cap_cpu + 1e-9)
+
+
+def share(me, others, wants, cap_mem, cap_cpu, free=INF):
+    """탄력 일 me 의 몫 (메모리, 코어). others: 돌고 있는 다른 일, wants: 자리만 나면 들어올 대기 일의 [(메모리, 코어)].
+    free: 지금 서버의 가용 메모리. 줄 밖의 프로세스가 메모리를 쓰고 있으면 그만큼 덜 준다."""
+    el = [r for r in others if r.get("min_mem")]
+    want_m, want_c = sum(w[0] for w in wants), sum(w[1] for w in wants)
+    fixed_m = sum(max(r["res_mem"], r.get("ask", 0)) for r in others if not r.get("min_mem"))
+    fixed_c = sum(r["res_cpu"] for r in others if not r.get("min_mem"))
+    # 탄력 일이 여럿이면 최소 몫을 뺀 나머지를 똑같이 나눈다. 남이 아직 쥐고 있는 것은 넘보지 않는다
+    spare_m = (cap_mem - fixed_m - want_m - me["min_mem"] - sum(r["min_mem"] for r in el)) / (1 + len(el))
+    spare_c = (cap_cpu - fixed_c - want_c - MIN_CPU * (1 + len(el))) / (1 + len(el))
+    mem = min(me["min_mem"] + spare_m, cap_mem - sum(map(held, others)) - want_m)
+    owed = sum(max(0, r["res_mem"] - r.get("used", 0)) for r in others)
+    mem = min(mem, me.get("used", 0) + free - owed - want_m - KEEP_FREE, me["mem"], cap_mem)
+    cpu = min(MIN_CPU + spare_c, cap_cpu - sum(r["res_cpu"] for r in others) - want_c, me.get("cpu") or cap_cpu)
+    return int(max(mem, me["min_mem"])), max(cpu, MIN_CPU)
 
 
 # ---------- 상태 파일 ----------
@@ -187,6 +303,14 @@ def meminfo(key):
     return 0
 
 
+def pressure():
+    out = {}
+    for k, kind in (("memory", "some"), ("io", "full"), ("cpu", "some")):
+        with contextlib.suppress(OSError, AttributeError), open(f"/proc/pressure/{k}") as f:
+            out[k] = float(re.search(rf"^{kind} avg10=([\d.]+)", f.read(), re.M)[1])
+    return out
+
+
 def try_lock(fd, how):
     try:
         fcntl.flock(fd, how | fcntl.LOCK_NB)
@@ -205,6 +329,7 @@ class Queue:
         self.pause, self.histf = Path(self.lock + ".pause"), Path(self.lock + ".hist")
         self.age = int(conf.get("QUEUE_AGE_SEC") or 3600)
         self.cap_cpu = float(conf.get("QUEUE_CPUS") or os.cpu_count() or 4)
+        self.dynamic = str(conf.get("QUEUE_DYNAMIC", "1")) != "0"
         self.cap_mem = parse_size(conf.get("QUEUE_BUDGET_MEM") or f"{int(meminfo('MemTotal') * 0.78 / G)}G")
 
     def setup(self):
@@ -223,6 +348,8 @@ class Queue:
             with open(p) as f:
                 if try_lock(f, fcntl.LOCK_SH):
                     p.unlink(missing_ok=True)
+                    if p.suffix == ".json":
+                        p.with_suffix(".grant").unlink(missing_ok=True)
                     return None
                 return json.loads(f.read().split("\n", 1)[1])
         except (OSError, ValueError, IndexError):
@@ -233,6 +360,12 @@ class Queue:
         for p in sorted(self.rund.glob("*.json")):
             r = self._locked_json(p)
             if r:
+                if r.get("claim", 0) > r["res_mem"] and not os.path.isdir(f"/proc/{r['pid']}"):
+                    r["res_mem"] = r["claim"]       # 몫을 고쳐 줄 프로세스가 죽었다. 최대치를 쥔 것으로 본다
+                    if r["user"] == getpass.getuser():
+                        set_high(f"klaw-queue-{r['pid']}.scope", None)
+                        with contextlib.suppress(OSError), open(p, "r+") as f:
+                            rewrite(f, f"{r['user']} {r['name']}", r)
                 out.append(r)
         return out
 
@@ -295,7 +428,7 @@ class Queue:
     def schedule(self, run, waiting):
         """{표 이름: 지금부터 몇 초 뒤 시작}. 같은 상태에서는 저장해 둔 계획을 쓴다."""
         now = time.time()
-        sig = hashlib.sha1(json.dumps([[r["id"] for r in run], [(t["id"], t["cls"]) for t in waiting],
+        sig = hashlib.sha1(json.dumps(["262", self.dynamic, [(r["id"], r["res_mem"] // G) for r in run], [(t["id"], t["cls"]) for t in waiting],
                                        int(now // 20), self.cap_mem, self.cap_cpu]).encode()).hexdigest()
         cache = Path(self.lock + ".plan")
         with contextlib.suppress(OSError, ValueError, KeyError):
@@ -305,9 +438,11 @@ class Queue:
         hist = self.history()
 
         def job(t, elapsed=None):
-            dur, mem, cpu = estimate(t, hist.get(job_key(t["name"]), []))
+            dur, mem, cpu = self.ask(t, hist)
             if elapsed is not None:     # 돌고 있는 일: 시작할 때 예약한 값, 남은 시간
-                mem, cpu, dur = t["res_mem"], t["res_cpu"], max(dur - elapsed, elapsed * 0.25, 5.0)
+                dur = max(dur - elapsed, elapsed * 0.25, 5.0)
+                if not t.get("min_mem"):    # 탄력 일은 최소까지 줄 수 있다고 보고 계획한다
+                    mem, cpu = t["res_mem"], t["res_cpu"]
             if t.get("exclusive"):
                 mem, cpu = self.cap_mem, self.cap_cpu
             return Job(t["id"], dur, mem, cpu, t["heavy"], t.get("cls", 0), t.get("ns", 0))
@@ -318,6 +453,56 @@ class Queue:
             tmp.write_text(json.dumps({"sig": sig, "starts": starts}))
             os.replace(tmp, cache)
         return starts
+
+    def slots(self, running=None, waiting=0):
+        """(동시에 돌릴 수, 자동인가). running 을 주면(mutex 안) 때가 됐을 때 값을 고친다."""
+        top = int(self.conf.get("QUEUE_MAX_JOBS") or self.cap_cpu)
+        f, st = Path(self.lock + ".slots"), {}
+        with contextlib.suppress(OSError, ValueError):
+            st = json.loads(f.read_text())
+        if st.get("fixed"):
+            return int(st["fixed"]), False
+        if not self.dynamic:
+            return 10 ** 6, False
+        n, now = int(st.get("n") or min(SLOT_START, top)), time.time()
+        if running is not None and now - st.get("at", 0) >= SLOT_SEC:
+            n = next_slots(n, running, waiting, pressure(), top)
+            self.put_slots({"n": n, "at": now})
+        return n, True
+
+    def put_slots(self, st):
+        tmp = Path(f"{self.lock}.slots.{os.getpid()}")
+        tmp.write_text(json.dumps(st))
+        os.replace(tmp, self.lock + ".slots")
+
+    def ask(self, t, hist):
+        """(예상 초, 시작할 때 필요한 메모리, 코어)."""
+        h = hist.get(job_key(t["name"]), [])
+        d, mem, cpu = estimate(t, h)
+        return d, (start_mem(t, h, min(mem, self.cap_mem)) if self.dynamic else mem), cpu
+
+    def lease_of(self, info):
+        """도는 일 info 의 새 몫을 info 에 적는다. mutex 안에서 부른다."""
+        others = [r for r in self.running() if r["id"] != info["id"]]
+        contended = bool(self.pause.exists() or any(r.get("min_mem") for r in others) or self.tickets())
+        info["res_mem"], info["claim"], want = lease(info, others, contended, self.cap_mem)
+        info["ask"] = want if want > info["res_mem"] else 0
+        info["res_cpu"] = cpu_lease(info["start_cpu"], info.get("rate"), contended)
+        return not others
+
+    def share_of(self, info):
+        """도는 탄력 일 info 의 지금 몫. mutex 안에서 부른다."""
+        if self.pause.exists():     # 서버 메모리가 위험한 동안에는 최소로
+            return info["min_mem"], MIN_CPU
+        run, waiting, hist = self.running(), self.tickets(), self.history()
+        starts = self.schedule(run, waiting) if waiting else {}
+        wants = []
+        for t in waiting:
+            if starts.get(t["id"]) == 0 and not t.get("exclusive") and not t.get("old"):
+                _, mem, cpu = self.ask(t, hist)
+                wants.append((min(mem, self.cap_mem), min(cpu, self.cap_cpu)))
+        return share(info, [r for r in run if r["id"] != info["id"]], wants,
+                     self.cap_mem, self.cap_cpu, meminfo("MemAvailable"))
 
     def fits_now(self, run, mem):
         """지금 실제로 남은 메모리로도 되는가. 돌고 있는 일이 예약만큼 다 쓴다고 본다. 혼자면 늘 된다."""
@@ -351,13 +536,18 @@ def status(q):
     with q.mutex():
         out, run, wait = q.outsider(), q.running(), q.tickets()
         starts = q.schedule(run, wait) if not out else {}
+        n, auto = q.slots()
     if out:
         print(f"사용 중: {out}")
     elif not run:
         print("비어 있음")
     for r in run:
         print(f"사용 중: {r['user']} {r['name']} (pid {r['pid']}, 시작 {time.strftime('%F %T', time.localtime(r['start']))}, "
-              f"예약 {r['res_mem'] / G:.0f}G·{r['res_cpu']:.1f}코어, 사용 {r.get('used', 0) / G:.1f}G)")
+              f"{'몫' if r.get('min_mem') or 'claim' in r else '예약'} {r['res_mem'] / G:.0f}G·{r['res_cpu']:.1f}코어"
+              f"{' (최소 %.0fG)' % (r['min_mem'] / G) if r.get('min_mem') else ''}, 사용 {r.get('used', 0) / G:.1f}G"
+              f"{', 최대 %.0fG' % (r['claim'] / G) if 'claim' in r else ''})")
+    if run and (auto or n < 10 ** 6):
+        print(f"  동시에 {n}개까지({'자동' if auto else '고정'}), 지금 {len(run)}개")
     if q.pause.exists():
         print(f"  새 일 받지 않음: {q.pause.read_text().strip()}")
     for t in sorted(wait, key=lambda t: (starts.get(t["id"], 0), t["rank"])):
@@ -421,12 +611,22 @@ def acquire(q, me, wait):
                         waiting = q.tickets_with_self(tpath.name, me, ns)
                         mine = next(t for t in waiting if t["id"] == tpath.name)
                         starts = q.schedule(run, waiting)
-                        _, mem, cpu = estimate(mine, q.history().get(job_key(me["name"]), []))
+                        hist = q.history()
+                        claim = min(estimate(mine, hist.get(job_key(me["name"]), []))[1], q.cap_mem)
+                        _, mem, cpu = q.ask(mine, hist)
                         if me["exclusive"]:
-                            mem, cpu = q.cap_mem, q.cap_cpu
+                            mem, cpu, claim = q.cap_mem, q.cap_cpu, q.cap_mem
                         mem, cpu = min(mem, q.cap_mem), min(cpu, q.cap_cpu)
-                        if starts.get(tpath.name) == 0 and q.fits_now(run, mem):
-                            info = dict(me, id=tpath.name, start=time.time(), res_mem=mem, res_cpu=cpu, used=0)
+                        info = dict(me, id=tpath.name, start=time.time(), res_mem=mem, res_cpu=cpu, used=0)
+                        if q.dynamic and not me.get("min_mem") and not me["exclusive"]:
+                            info.update(claim=claim, start_mem=mem, start_cpu=cpu)
+                        # 작은 일이 잇따라 새치기해서, 최대치가 큰 앞선 일이 안전 검사를 끝내 통과하지 못하는 일을 막는다
+                        ahead = any(starts.get(t["id"]) == 0 and not t.get("old") and (t["cls"], t["ns"]) < (mine["cls"], ns)
+                                    and time.time() - t["ns"] / 1e9 > BLOCK_SEC for t in waiting)
+                        room = not run or len(run) < q.slots(len(run), len(waiting))[0]
+                        if (room and starts.get(tpath.name) == 0 and fits_budget(run, mem, cpu, q.cap_mem, q.cap_cpu)
+                                and not (run and ahead) and (not q.dynamic or not run or safe([*run, info], q.cap_mem))
+                                and q.fits_now(run, mem)):
                             runf = write_locked(q.rund / f"{tpath.name}.json", head, info)
                             return lockf, runf, info
                     lockf.close()
@@ -449,6 +649,12 @@ def acquire(q, me, wait):
 SLICE = "klawqueue.slice"
 
 
+def set_high(scope, high):
+    subprocess.run(["systemctl", "--user", "set-property", "--runtime", scope,
+                    f"MemoryHigh={high if high is not None else 'infinity'}"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def slice_props(q, weight=None):
     """이 계정의 줄 전체에 거는 상한. 예상이 빗나가 여럿이 한꺼번에 커져도 서버는 멈추지 않는다."""
     cap = max(q.cap_mem, parse_size(q.conf.get("QUEUE_MEM") or "36G"))
@@ -459,14 +665,51 @@ def slice_props(q, weight=None):
 
 
 def cgroup_use(pid, scope):
-    """(실제 메모리, CPU 초). 페이지 캐시는 뺀다: 모자라면 커널이 거둬 가므로 예약할 필요가 없다."""
+    """(실제 메모리, CPU 초, 매핑한 파일). 페이지 캐시는 뺀다: 모자라면 커널이 거둬 가므로 예약할 필요가 없다."""
     rel = open(f"/proc/{pid}/cgroup").read().strip().rpartition("::")[2]
     if not rel.endswith(scope):
         return None
     d = Path("/sys/fs/cgroup" + rel)
     st = dict(x.split() for x in (d / "memory.stat").read_text().splitlines())
     cpu = dict(x.split() for x in (d / "cpu.stat").read_text().splitlines())
-    return sum(int(st.get(k, 0)) for k in ("anon", "shmem", "kernel")), int(cpu["usage_usec"]) / 1e6
+    return sum(int(st.get(k, 0)) for k in ("anon", "shmem", "kernel")), int(cpu["usage_usec"]) / 1e6, int(st.get("file_mapped", 0))
+
+
+class Grant:
+    """탄력 일의 몫 파일. 줄일 때는 바로, 늘릴 때는 여유가 RAISE_SEC 동안 이어질 때만 고친다.
+    작은 일이 잇따라 들어올 때 작업자를 띄웠다 끝내기를 되풀이하지 않게."""
+
+    def __init__(self, q, info):
+        self.q, self.info, self.path = q, info, q.rund / f"{info['id']}.grant"
+        self.since, self.level = None, None       # 여유가 이어진 시작 시각과 그동안의 가장 작은 몫
+        self.raise_sec = float(q.conf.get("QUEUE_RAISE_SEC") or RAISE_SEC)
+        self.write()
+
+    def write(self):
+        tmp = self.path.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({"mem": self.info["res_mem"], "cpu": self.info["res_cpu"]}))
+        os.replace(tmp, self.path)
+
+    def step(self, now, want):
+        """계산한 몫 want 를 보고 고칠 값을 돌려준다. 그대로면 None. 메모리와 코어를 따로 본다."""
+        have = (self.info["res_mem"], self.info["res_cpu"])
+        if want[0] <= have[0] and want[1] <= have[1]:
+            self.since = None
+            return want if want != have else None
+        self.level = want if self.since is None else tuple(map(min, self.level, want))
+        self.since = now if self.since is None else self.since
+        ripe = now - self.since >= self.raise_sec
+        new = tuple(max(h, l) if ripe and w > h else min(h, w) for h, l, w in zip(have, self.level, want))
+        if ripe:
+            self.since = None
+        return new if new != have else None
+
+    def tick(self):
+        """mutex 안에서 부른다. 고친 값은 info(실행 파일에 쓸 내용)에도 적는다."""
+        new = self.step(time.time(), self.q.share_of(self.info))
+        if new:
+            self.info["res_mem"], self.info["res_cpu"] = new
+            self.write()
 
 
 def execute(q, lockf, runf, info, cmd):
@@ -477,15 +720,20 @@ def execute(q, lockf, runf, info, cmd):
         os.environ["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={os.environ['XDG_RUNTIME_DIR']}/bus"
     slice_props(q)
     scope = f"klaw-queue-{os.getpid()}.scope"
+    grant, env = None, None
+    if info.get("min_mem"):
+        grant = Grant(q, info)
+        env = dict(os.environ, KLAW_GRANT=str(grant.path))
     # 잠금 파일 둘을 일이 물려받는다. 이 프로세스가 먼저 죽어도 일이 끝날 때까지 자리를 차지한다.
     p = subprocess.Popen(["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={scope}", f"--slice={SLICE}",
                           "-p", f"MemoryMax={info['mem']}", "-p", "MemorySwapMax=0",
                           "-p", f"CPUWeight={400 if info['prio'] <= 2 else 100}",
                           f"--description=klaw-queue: {info['name']}", "--", *cmd],
-                         pass_fds=(lockf.fileno(), runf.fileno()))
+                         pass_fds=(lockf.fileno(), runf.fileno()), env=env)
     peak = cpu = 0
     head, wrote = f"{info['user']} {info['name']}", 0.0
-    base = 400 if info["prio"] <= 2 else 100
+    base, every = 400 if info["prio"] <= 2 else 100, 0.9 if "claim" in info else GRANT_SEC if grant else 5
+    high, mapped, marks = None, 0, [(info["start"], 0.0)]
     quantum, level = float(q.conf.get("QUEUE_QUANTUM") or 900), 0
     while True:
         try:
@@ -493,6 +741,10 @@ def execute(q, lockf, runf, info, cmd):
             break
         except subprocess.TimeoutExpired:
             pass
+        except SystemExit:
+            if high is not None:    # 이 프로세스만 끊겼다. 몫을 늘려 줄 이가 없으니 일이 느려진 채 남지 않게 푼다
+                set_high(scope, None)
+            raise
         except KeyboardInterrupt:
             continue        # 터미널의 Ctrl-C 는 일도 함께 받는다. 끝나길 기다린다
         # MLFQ: 몫(quantum)을 다 쓸 때마다 CPU 몫을 한 단계 내린다(처음, 1/2, 1/4)
@@ -504,11 +756,27 @@ def execute(q, lockf, runf, info, cmd):
         with contextlib.suppress(OSError, ValueError, KeyError):
             u = cgroup_use(p.pid, scope)
             if u:
-                peak, cpu = max(peak, u[0]), u[1]
-                if time.time() - wrote > 5:
-                    wrote, info["used"] = time.time(), u[0]
-                    with q.mutex():
-                        rewrite(runf, head, info)
+                peak, cpu, mapped = max(peak, u[0]), u[1], u[2]
+                info["used"] = u[0]
+                # 최근 20초 동안 쓴 코어 수. 막 시작한 일은 아직 모르는 것으로 둔다
+                marks = [m for m in marks if time.time() - m[0] < 20] or marks[-1:]
+                if time.time() - info["start"] > 20:
+                    info["rate"] = round((cpu - marks[0][1]) / max(time.time() - marks[0][0], 1), 2)
+                marks.append((time.time(), cpu))
+        with contextlib.suppress(OSError, ValueError, KeyError):
+            if time.time() - wrote > every:
+                wrote = time.time()
+                with q.mutex():
+                    if grant:
+                        grant.tick()
+                    alone = q.lease_of(info) if "claim" in info else True
+                    rewrite(runf, head, info)
+                # 옆에 남이 없거나 몫이 상한이면 걸지 않는다. 256M 단위로 올려 자잘한 변화에 다시 걸지 않게 한다
+                new = None if alone or info["res_mem"] >= min(info["mem"], q.cap_mem) else (
+                    (info["res_mem"] + HIGH_SLACK + mapped) // (G // 4) + 1) * (G // 4)
+                if new != high:
+                    high = new
+                    set_high(scope, high)
     if cpu:
         h = {"key": job_key(info["name"]), "name": info["name"], "dur": round(time.time() - info["start"], 1),
              "cpu": round(cpu, 1), "anon": peak, "rc": rc, "at": int(time.time())}
@@ -516,11 +784,13 @@ def execute(q, lockf, runf, info, cmd):
             f.write(json.dumps(h, ensure_ascii=False) + "\n")
     with contextlib.suppress(OSError):
         (q.rund / f"{info['id']}.json").unlink()
+    if grant:
+        grant.path.unlink(missing_ok=True)
     return rc if rc >= 0 else 128 - rc
 
 
-USAGE = ("쓰기: klaw-queue [--mem 36G] [--cpu N] [--name 설명] [--prio N] [--exclusive] [--no-wait] -- 명령 [인자...]"
-         " | --status | --help")
+USAGE = ("쓰기: klaw-queue [--mem 36G] [--cpu N] [--name 설명] [--prio N] [--elastic 최소메모리] [--exclusive] [--no-wait] -- 명령 [인자...]"
+         " | --status | --slots N|auto | --help")
 
 
 def main(argv):
@@ -531,7 +801,17 @@ def main(argv):
     conf = load_conf()
     if argv[:1] in (["--status"], ["status"]):
         return status(Queue(conf))
-    opt = {"--mem": conf.get("QUEUE_MEM") or "36G", "--cpu": None, "--name": "", "--prio": conf.get("QUEUE_PRIO") or "5"}
+    if argv[:1] == ["--slots"]:
+        if len(argv) != 2 or not (argv[1] == "auto" or argv[1].isdigit() and int(argv[1]) > 0):
+            print("klaw-queue: --slots 뒤에는 1 이상의 수나 auto", file=sys.stderr)
+            return 2
+        q = Queue(conf)
+        with q.mutex():
+            q.put_slots({} if argv[1] == "auto" else {"fixed": int(argv[1])})
+        print(f"동시에 돌릴 일: {'자동' if argv[1] == 'auto' else argv[1] + '개'}")
+        return 0
+    opt = {"--mem": conf.get("QUEUE_MEM") or "36G", "--cpu": None, "--name": "", "--prio": conf.get("QUEUE_PRIO") or "5",
+           "--elastic": None}
     wait, excl = True, False
     while argv and argv[0].startswith("-"):
         a = argv.pop(0)
@@ -551,15 +831,22 @@ def main(argv):
         return 2
     try:
         mem, cpu, prio = parse_size(opt["--mem"]), float(opt["--cpu"]) if opt["--cpu"] else None, int(opt["--prio"])
+        low = parse_size(opt["--elastic"]) if opt["--elastic"] else None
+        if low and excl:
+            raise ValueError("--elastic 과 --exclusive 는 함께 쓸 수 없음")
+        if low and low > mem:
+            raise ValueError(f"--elastic({opt['--elastic']}) 은 최소 메모리라 --mem({opt['--mem']}) 보다 클 수 없음")
     except ValueError as e:
         print(f"klaw-queue: {e}", file=sys.stderr)
         return 2
     q = Queue(conf)
     name = " ".join(opt["--name"].split()) or os.path.basename(argv[0])
-    excl = excl or bool(EXCL_RE.search(name))
+    excl = not low and (excl or bool(EXCL_RE.search(name)))
     me = {"user": getpass.getuser(), "name": name, "pid": os.getpid(), "prio": prio, "mem": mem, "cpu": cpu,
           "exclusive": excl, "heavy": excl or bool(HEAVY_RE.search(name) or HEAVY_CMD_RE.search(" ".join(argv))),
           "build": bool(HEAVY_CMD_RE.search(" ".join(argv)))}
+    if low:
+        me["min_mem"] = min(low, q.cap_mem)
     for s in (signal.SIGTERM, signal.SIGHUP):
         if signal.getsignal(s) != signal.SIG_IGN:
             signal.signal(s, lambda n, _: sys.exit(128 + n))    # 기다리다 끊기면 표를 지우고 나간다

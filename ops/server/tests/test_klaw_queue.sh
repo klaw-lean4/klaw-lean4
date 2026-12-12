@@ -78,5 +78,31 @@ bash -c 'exec 9<>"$1"; exec -a klaw-queue sleep 5' _ "$T/lock" & S=$!; sleep 0.5
 "$Q" --status | grep -q "줄에 없음: pid $S" || bad "표 없는 프로세스를 보여 주지 않음: $("$Q" --status)"
 kill $S 2>/dev/null; wait
 [ "$(events)" = "sa ea sb eb " ] || bad "다시 쓴 표의 일: $(events)"
+# 탄력 일: 비어 있으면 몫이 최대까지 오르고, 작은 일이 오면 줄여 자리를 내주고, 끝나면 다시 오른다 (#259)
+reset
+export QUEUE_RAISE_SEC=2
+"$Q" --elastic 64M --exclusive -- true 2>/dev/null; [ $? -eq 2 ] || bad "--elastic 과 --exclusive 를 함께 받음"
+"$Q" --elastic 2G --mem 1G -- true 2>/dev/null; [ $? -eq 2 ] || bad "최소가 최대보다 큼"
+"$Q" --elastic 256M --mem 1G --name 코퍼스 -- sh -c 'echo "$KLAW_GRANT" > '"$T/gp"'; echo se >> '"$T/ev"'; sleep 32; echo ee >> '"$T/ev" 2>/dev/null &
+mem() { python3 -I -c 'import json,sys; print(int(json.load(open(sys.argv[1]))["mem"]) >> 20)' "$(cat "$T/gp")"; }
+until_mem() { for _ in $(seq 60); do [ "$(mem)" = "$1" ] && return; sleep 0.25; done; bad "$2: 몫 $(mem)M, 기대 $1M"; }
+sleep 1; until_mem 1024 "빈 줄에서 최대로 오르지 않음"
+"$Q" --mem 512M --cpu 1 --name b -- sh -c "$(job b 4)" 2>/dev/null & B=$!
+until_mem 512 "작은 일이 왔는데 줄지 않음"
+wait $B; [ "$(events)" = "se sb eb " ] || bad "탄력 일 옆에서 돌지 않음: $(events)"
+until_mem 1024 "작은 일이 끝난 뒤 다시 오르지 않음"
+wait; [ ! -e "$(cat "$T/gp")" ] || bad "끝난 일의 몫 파일이 남음"
+"$Q" --name t -- sh -c '[ -z "${KLAW_GRANT:-}" ]' 2>/dev/null || bad "탄력 아닌 일에 몫을 줌"
+unset QUEUE_RAISE_SEC
+# 슬롯: 자원이 남아도 정한 수까지만 돌고, auto 로 되돌리면 다시 겹친다 (#262)
+reset
+"$Q" --slots 0 2>/dev/null; [ $? -eq 2 ] || bad "--slots 0 을 받음"
+"$Q" --slots 1 > /dev/null
+"$Q" --mem 64M --cpu 1 --name a -- sh -c "$(job a 4)" 2>/dev/null & sleep 1
+"$Q" --status | grep -q "동시에 1개까지(고정), 지금 1개" || bad "슬롯이 상태에 없음: $("$Q" --status)"
+"$Q" --no-wait --mem 64M --cpu 1 --name b -- true 2>/dev/null; [ $? -eq 75 ] || bad "슬롯을 넘겨 돌림"
+"$Q" --slots auto > /dev/null
+"$Q" --no-wait --mem 64M --cpu 1 --name b -- true 2>/dev/null || bad "auto 로 되돌린 뒤에도 막힘"
+wait
 [ $fail -eq 0 ] && echo "klaw-queue 시험 ok"
 exit $fail

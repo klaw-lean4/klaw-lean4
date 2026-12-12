@@ -167,9 +167,9 @@ with tempfile.TemporaryDirectory() as d:
         f = os.path.join(lean, "KLawC", m + ".lean")
         os.makedirs(os.path.dirname(f), exist_ok=True)
         open(f, "w").close()
-    b = K.lake_batches(lean, 2)
+    b = list(K.lake_batches(lean, 2))
     assert [c[2:] for c in b] == [["+KLawC.A", "+KLawC.B"], ["+KLawC.Checks.C", "+KLawC.Checks.D"], ["+KLawC.E"]], b
-    assert K.lake_batches(lean, 0) == []
+    assert list(K.lake_batches(lean, 0)) == []
     bindir, log = os.path.join(d, "bin"), os.path.join(d, "calls")
     os.makedirs(bindir)
     with open(os.path.join(bindir, "lake"), "w") as f:
