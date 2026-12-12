@@ -45,6 +45,7 @@ klaw-queue --name "corpus develop" --mem 36G -- python3 ksem/kbuild.py full ...
 klaw-queue --name "check.sh #123" --mem 12G -- scripts/check.sh
 klaw-queue --no-wait -- scripts/check.sh   # 지금 자리가 없으면 기다리지 않고 75 로 끝냄
 klaw-queue --exclusive -- ./bench.sh       # 시간을 재는 일: 혼자 돌림
+klaw-queue --name "corpus develop" --elastic 16G -- python3 ksem/kbuild.py full ... --jobs 12   # 줄 상태에 따라 16G~상한
 ```
 
 ### 무엇을 겹쳐 돌리나 (#241)
@@ -60,6 +61,23 @@ klaw-queue --exclusive -- ./bench.sh       # 시간을 재는 일: 혼자 돌림
 - 이름에 `코퍼스`·`릴리스 빌드`·`전체 빌드`·`측정`이 있거나 `kbuild`를 부르는 일끼리(AGENTS.md "무거운 작업"). `check.sh` 같은 작은 일은 예산이 남으면 그 옆에서 돕니다.
 - 이름에 `측정`·`벤치`가 있거나 `--exclusive`를 준 일은 혼자 돕니다.
 - 잠금 파일을 배타로 잡는 도구(`KLAW_BUILD_LOCK`)와는 서로 기다립니다.
+
+### 큰 빌드가 자리를 내주고 되찾기 (`--elastic`, #259)
+
+전체 빌드가 예산을 다 쥐면 작은 일이 몇 시간씩 기다립니다. `--elastic 최소메모리`로 넣은 일은 도는 동안 몫이 바뀝니다.
+
+| 줄 상태 | 탄력 일의 몫 |
+|---|---|
+| 비어 있음 | 최대(`--mem`, `--cpu`. 안 주면 예산 전부) |
+| 작은 일이 기다림 | 예산에서 다른 일의 예약과, 들어올 일의 몫을 뺀 나머지. 최소까지만 줄임 |
+| 작은 일이 끝남 | 여유가 15초(`QUEUE_RAISE_SEC`) 이어지면 다시 늘림 |
+| 메모리 위험(`<lock>.pause`) | 최소 |
+
+- 줄은 몫을 `KLAW_GRANT` 환경변수가 가리키는 파일에 `{"mem": 바이트, "cpu": 코어}`로 씁니다. `ksem/kpool.py`의 풀이 작업 묶음이 끝날 때마다 읽고 작업자를 끝내거나 새로 띄웁니다. 결과는 작업자 수와 상관없이 같습니다(`tests/test_kpool.py`).
+- 작은 일은 빌드가 메모리를 실제로 내놓은 뒤에 시작합니다. 몫만 줄고 아직 쥐고 있으면 기다립니다.
+- 최소는 작업자가 하나일 때의 최고치보다 크게 잡습니다. 전체 코퍼스 빌드는 16G입니다(주 프로세스 12.3G + 작업자 1.8G, #180 측정).
+- 몫을 읽지 않는 명령에는 쓰지 않습니다. 줄어들지 않으므로 작은 일이 끼지 못하고, 예약이 최소로 잡혀 예산을 넘길 수 있습니다.
+- Lean 단계는 `--lake-batch`의 묶음 크기를 줄이는 것까지만 합니다. 한 묶음이 도는 동안에는 바꾸지 않습니다.
 
 메모리를 지키는 장치는 세 겹입니다: 일마다 `MemoryMax`, 계정의 줄 전체(`klawqueue.slice`)에 거는 상한, 시작하기 전에 보는 실제 가용 메모리.
 

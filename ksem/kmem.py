@@ -4,6 +4,7 @@
   주 프로세스가 쥔 큰 구조(법령 AST, 캐시)를 GC 가 작업자 안에서 훑으면 객체 머리를 건드려
   fork 로 나눠 가진 페이지가 작업자마다 복사된다. freeze 하면 그 객체들은 GC 대상에서 빠진다.
   결과에는 영향이 없다(순환 참조 수거가 Pool 이 닫힐 때까지 미뤄질 뿐이고, 닫힐 때 unfreeze 한다).
+  빌드 줄이 몫을 줄 때(KLAW_GRANT)는 도는 동안 작업자 수를 바꾸는 kpool.ElasticPool 을 쓴다 (#259).
 - `snapshot()`: 지금 메모리 상태(주 프로세스 현재·최고 RSS, 작업자 최고 RSS, cgroup current/peak)를
   바이트 단위 정수로 돌려준다. 읽을 수 없는 값은 None.
 
@@ -12,6 +13,8 @@
 import gc
 import multiprocessing
 import os
+
+import kpool
 
 try:
     import resource
@@ -26,7 +29,7 @@ class Pool:
         gc.collect()
         gc.freeze()
         try:
-            self._pool = multiprocessing.Pool(*args, **kwargs)
+            self._pool = (kpool.ElasticPool if kpool.grant() else multiprocessing.Pool)(*args, **kwargs)
         except BaseException:
             gc.unfreeze()
             raise

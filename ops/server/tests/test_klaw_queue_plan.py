@@ -126,5 +126,82 @@ def report():
     show("겹쳐 돌리기 + 긴 일 먼저(전체 끝 최소)", best[1])
 
 
+def el(i, res, used=0, low=16, cpu=12.0, res_cpu=12.0):
+    return {"id": i, "min_mem": low * G, "mem": 44 * G, "cpu": cpu, "res_mem": res * G, "res_cpu": res_cpu, "used": int(used * G)}
+
+
+def fx(i, res, cpu=2.0):
+    return {"id": i, "res_mem": res * G, "res_cpu": cpu, "used": 0}
+
+
+class Elastic(unittest.TestCase):
+    """탄력 일의 몫 (#259)."""
+
+    def test_share(self):
+        me = el("e", 16)
+        self.assertEqual(kq.share(me, [], [], MEM, CPU), (36 * G, 12))                                  # 비면 최대
+        self.assertEqual(kq.share(me, [], [(8 * G, 2)], MEM, CPU), (28 * G, 10))                        # 기다리는 일 몫을 뺀다
+        self.assertEqual(kq.share(me, [fx("a", 8)], [(8 * G, 3)], MEM, CPU), (20 * G, 7))
+        self.assertEqual(kq.share(me, [fx("a", 8)] * 4, [], MEM, CPU), (16 * G, 4))                     # 최소 아래로는 안 간다
+        self.assertEqual(kq.share(dict(me, mem=20 * G, cpu=3), [], [], MEM, CPU), (20 * G, 3))          # --mem, --cpu 가 최대
+        self.assertEqual(kq.share(el("e", 16, 10), [], [], MEM, CPU, free=12 * G)[0], 20 * G)           # 줄 밖에서 쓰는 메모리
+        self.assertEqual(kq.share(el("a", 8, low=8), [el("b", 8, low=8, res_cpu=1.0)], [], MEM, CPU), (18 * G, 6))  # 둘이면 나눈다
+
+    def test_starts_only_after_release(self):
+        # 몫은 줄었지만 아직 30G 를 쥐고 있으면 8G 일은 기다린다
+        self.assertFalse(kq.fits_budget([el("e", 28, used=30, res_cpu=10)], 8 * G, 2, MEM, CPU))
+        self.assertTrue(kq.fits_budget([el("e", 28, used=27, res_cpu=10)], 8 * G, 2, MEM, CPU))
+        self.assertFalse(kq.fits_budget([el("e", 28, used=27, res_cpu=12)], 8 * G, 2, MEM, CPU))
+
+    def grant(self, res, cpu):
+        g = kq.Grant.__new__(kq.Grant)
+        g.info, g.since, g.level, g.raise_sec = {"res_mem": res, "res_cpu": cpu}, None, None, 15
+        return g
+
+    def test_lower_now_raise_later(self):
+        g = self.grant(30, 10)
+        self.assertEqual(g.step(0, (20, 8)), (20, 8))
+        g = self.grant(20, 8)
+        self.assertIsNone(g.step(0, (36, 12)))
+        self.assertIsNone(g.step(6, (28, 12)))
+        self.assertEqual(g.step(15, (36, 12)), (28, 12))    # 이어진 동안의 가장 작은 여유까지만
+        g = self.grant(20, 8)
+        g.step(0, (36, 12))
+        self.assertIsNone(g.step(9, (20, 8)))               # 여유가 끊기면 처음부터 다시 센다
+        self.assertIsNone(g.step(16, (36, 12)))
+        self.assertEqual(self.grant(20, 8).step(0, (30, 4)), (20, 4))   # 코어는 바로 줄이고 메모리는 기다린다
+
+    def test_never_over_budget(self):
+        """무작위로 일이 들고 나는 동안 쥔 메모리의 합이 예산을 넘지 않고, 기다리는 작은 일은 곧 시작하고, 비면 최대로 돌아간다.
+        탄력 일의 사용량은 몫보다 늦게 따라간다고 본다(한 걸음에 3G)."""
+        r = random.Random(7)
+        e, g = el("e", 16), None
+        g = self.grant(e["res_mem"], e["res_cpu"])
+        g.info = e
+        run, wait, longest = [], [], 0
+        for t in range(0, 6000, 3):
+            run = [x for x in run if x["end"] > t]
+            if t < 5000 and r.random() < 0.05 and len(wait) < 3:
+                wait.append(dict(fx(t, r.choice([3, 5, 8]), r.choice([1.0, 2.0])), at=t))
+            small = [J(w["id"], 200, w["res_mem"], w["res_cpu"], seq=w["id"], cls=5) for w in wait]
+            base = [J("e", 9999, e["min_mem"], kq.MIN_CPU, heavy=True)] + [J(x["id"], max(1, x["end"] - t), x["res_mem"], x["res_cpu"]) for x in run]
+            st = kq.plan(small, base, MEM, CPU, budget_s=0.01)
+            for w in list(wait):
+                if st[w["id"]] == 0 and kq.fits_budget([e, *run], w["res_mem"], w["res_cpu"], MEM, CPU):
+                    wait.remove(w)
+                    run.append(dict(w, end=t + r.choice([30, 200, 400])))
+                    longest = max(longest, t - w["at"])
+                    break
+            want = kq.share(e, run, [(w["res_mem"], w["res_cpu"]) for w in wait if st[w["id"]] == 0 ], MEM, CPU)
+            new = g.step(t, want)
+            if new:
+                e["res_mem"], e["res_cpu"] = new
+            e["used"] += max(-3 * G, min(3 * G, e["res_mem"] - e["used"]))
+            self.assertLessEqual(kq.held(e) + sum(x["res_mem"] for x in run), MEM)
+            self.assertLessEqual(e["res_cpu"] + sum(x["res_cpu"] for x in run), CPU + 1e-6)
+        self.assertEqual((e["res_mem"], e["res_cpu"]), (MEM, CPU))
+        self.assertLess(longest, 600)
+
+
 if __name__ == "__main__":
     report() if "--report" in sys.argv else unittest.main()
