@@ -38,6 +38,13 @@ lvl, since = g.next_level("crit", calm, t, None, 100, 60)
 assert (lvl, since) == ("crit", 100)
 assert g.next_level("crit", calm, t, since, 130, 60) == ("crit", 100)
 assert g.next_level("crit", calm, t, since, 160, 60) == ("ok", None)
+# 가용 메모리가 넉넉하면(>= psi_gate_avail_mb) PSI가 남아 있어도 calm 초 뒤 ok로 내려온다 (#295)
+rich_psi = g.Sample(1.0, 7.0, 40000)
+lvl, since = g.next_level("crit", rich_psi, t, None, 100, 60)
+assert (lvl, since) == ("crit", 100)
+assert g.next_level("crit", rich_psi, t, since, 160, 60) == ("ok", None)
+# 반면 가용 메모리가 문턱 아래면 같은 PSI가 회복을 막는다
+assert g.next_level("crit", g.Sample(1.0, 7.0, 12000), t, None, 100, 60) == ("crit", None)
 # 조용한 중에 다시 오르면 시계를 지운다
 assert g.next_level("warn", warn, t, 100, 130, 60) == ("warn", None)
 

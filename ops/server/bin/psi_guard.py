@@ -54,8 +54,10 @@ class Thresholds:
     # 되돌림 문턱: 경보 문턱의 절반 아래, 가용은 경보 문턱 + 2GB 위
     calm_ratio: float = 0.5
     calm_avail_extra_mb: int = 2048
-    # 가용 메모리가 이보다 많으면 PSI 만으로는 올리지 않는다. 넉넉할 때의 PSI 는 페이지 캐시 회수·느린 디스크에서
-    # 잠깐 튀는 값이라, 이것으로 올렸다 내렸다 하면 경보가 깜빡인다(2026-12-12: 가용 40GB 에서 full 7%로 crit).
+    # 가용 메모리가 이보다 많으면 PSI 만으로는 올리지 않고, 이미 올라간 경보의 회복(is_calm)도 막지 않는다.
+    # 넉넉할 때의 PSI 는 페이지 캐시 회수·느린 디스크에서 잠깐 튀는 값이라 경보가 깜빡이거나 crit 에 고착된다
+    # (2026-12-12: 가용 40GB 에서 full 7%로 crit). 급격한 메모리 하락은 짧은 표본 간격(--interval)에서
+    # warn_avail_mb(6GB)/crit_avail_mb(3GB) 문턱으로 잡는다.
     psi_gate_avail_mb: int = 16384
 
 
@@ -91,9 +93,10 @@ def raw_level(s: Sample, t: Thresholds) -> str:
 
 
 def is_calm(s: Sample, t: Thresholds) -> bool:
+    psi = s.available_mb < t.psi_gate_avail_mb
     return (
-        s.some_avg10 < t.warn_some * t.calm_ratio
-        and s.full_avg10 < t.crit_full * t.calm_ratio
+        (not psi or s.some_avg10 < t.warn_some * t.calm_ratio)
+        and (not psi or s.full_avg10 < t.crit_full * t.calm_ratio)
         and s.available_mb > t.warn_avail_mb + t.calm_avail_extra_mb
     )
 
