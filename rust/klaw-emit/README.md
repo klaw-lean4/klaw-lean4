@@ -14,6 +14,8 @@
 | `write_if_changed`, `_prune_stale_lean` | `write_if_changed`, `prune_stale_lean` |
 | `_emit_list_n/_p2/_p3/_r5` | `emit_list_n/p2/p3/r5` |
 | `emit(laws, refs, faults, out)` 와 안의 `art_lit`, `_emit_list_art`, `tree_lit` | `emit(laws, refs, faults, out, kernel)` 와 `art_lit`, `emit_list_art`, `tree_lit`, `law_chunk`, `ref_chunk` |
+| `emit` 끝의 달력에 없는 날짜 `KLawC/Dates.lean` (#142: 결함 가운데 `invalidDate` 의 `date` 모음을 정렬, 없으면 파일을 지움) | `emit` 끝 |
+| `emit_penalty_targets(rows, out, wif)` (#141, `stage_norm_checks` 가 `emit_checks` 앞에서 부름) | `emit_penalty_targets(rows, out)`, CLI `klaw-emit penalty` |
 | `stage_emit` 의 출력 `b.mods` | CLI 가 stdout(또는 `--mods FILE`)에 JSON 배열로 |
 
 `src/pyval.rs` 는 파이썬 값의 의미(아래 "맞춘 파이썬 의미")를 JSON 에서 옮긴 작은 값 형과 JSON 읽기입니다.
@@ -45,6 +47,19 @@ b.mods = json.loads(r.stdout)
 print(f"[4 emit] 구조 Lean 모듈 {len(b.mods)}개")
 ```
 
+### `klaw-emit penalty` (#141)
+
+```bash
+target/release/klaw-emit penalty --rows penalty_targets.jsonl --out OUT   # stdout: mods JSON 배열 ([] 또는 ["KLawC.PenaltyTargets"])
+```
+
+- 입력은 `klawc.penalty_targets(sem_dir, laws)` 의 첫 반환값(후보 행)을 한 줄에 하나씩 쓴 JSONL 입니다. `stage_norm_checks` 가
+  `dump("penalty_targets.jsonl", pens)` 로 쓰는 파일과 같은 꼴이라 그 파일을 그대로 줄 수 있습니다(지금은 `emit_penalty_targets`
+  를 그 dump 보다 먼저 부르므로, 통합할 때 dump 를 앞으로 옮기거나 따로 씁니다). `penalty_targets` 자체는 아직 파이썬입니다.
+- `OUT/lean/KLawC/PenaltyTargets.lean` 을 `write_if_changed` 로 쓰고, 행이 없으면 그 파일을 지우고 `[]` 를 냅니다.
+  행은 한 줄씩 읽어 Lean 줄로 바꾸고 버립니다. 쓰는 키: `target_mods`(`_LEAN_MOD.get(m, "none")`), `law_name`·`msg`(`lean_doc`), `art`(`artlabel`).
+- 파이썬 쪽: `b.mods += json.loads(subprocess.run([BIN, "penalty", "--rows", P, "--out", b.out], capture_output=True, text=True, check=True).stdout)`
+
 ## 파이썬과 견주기
 
 ```bash
@@ -64,7 +79,20 @@ python3 rust/klaw-emit/dump_inputs.py --out DUMPDIR 원문디렉터리[@N]... # 
 3. 같은 손질 뒤(남는 `B99.lean`·`R99.lean`, `.lean` 이 아닌 파일, 한 파일 내용 바꿈, `Core.lean` 을 CRLF 로 바꿈):
    두 도구가 같은 파일만 다시 쓰고 같은 파일만 지우며, 결과 트리가 바이트까지 같다.
 
+4. 결함에 `invalidDate` 가 있으면, 그것을 뺀 결함으로 두 트리에 다시 돌려 `KLawC/Dates.lean` 을 함께 지우는지.
+
+`python3 rust/klaw-emit/compare_penalty.py [--synthetic | 원문디렉터리[@N]...]` 는 파이프라인을 sem 까지 돌려
+`penalty_targets` 행을 얻고 `PenaltyTargets.lean` 바이트·mods, 무변경 재실행(교차), 손질(내용 바꿈, CRLF) 뒤 다시 쓴 파일,
+빈 행으로 지우기를 견줍니다. `--synthetic` 은 모르는 양상·빈 양상 목록·40개 양상, 주석 토큰, 이름 None, 10^25 조 번호·가지 조를 넣습니다.
+
 `lake build` 는 돌리지 않습니다. 바이트 일치가 검사입니다.
+
+develop 병합 뒤(문언 신호 #142, 벌칙 대상 #141, 2026-12-12) 다시 견준 값: `compare.py --synthetic`(invalidDate 7개, 겹침·뒤섞임) 107 cases,
+견본 6개 폴더 합쳐서(invalidDate 1개) 152 cases, `law@6`+`admrul@24` 130 cases, `compare_checks.py --synthetic` 111 cases,
+견본 합쳐서 138 cases, `law@40`+`admrul@40` 102 cases, `compare_penalty.py --synthetic`(30행) 12 cases, 견본 합쳐서(후보 1행) 12 cases,
+`law@40`(141 법령) 과 `law@10`(564 법령, 파이프라인 97 s, 최대 RSS 1.1 GB) 각 5 cases. 모두 mismatches=0.
+말뭉치 표본에서는 `penalty_targets` 후보가 0행이라(벌칙이 인용한 같은 법 조·항 90개 가운데 67개는 의무·금지 양상이 있고,
+범위 밖 14, 보류 6, 대상 없음 3) 그 경로의 쓰기는 견본과 합성 행으로, 말뭉치는 빈 행(파일 지우기)으로만 견줬습니다.
 
 ## 견준 결과
 

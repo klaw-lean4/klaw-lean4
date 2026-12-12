@@ -158,6 +158,10 @@ def synthetic():
     faults.append({"grade": "B", "kind": "danglingArticle", "law": "000010", "art": 1000, "dst": "000012", "msg": "m"})
     faults.append({"grade": "A", "kind": "danglingArticle", "law": "ctxonly", "art": 1000, "dst": "000011", "dst_art": 1,
                    "quote": "q", "msg": "m"})
+    # 달력에 없는 날짜 (#142): 겹치는 날짜, 차례가 뒤섞인 날짜 → KLawC/Dates.lean
+    for y, m, d in ([2023, 2, 30], [1999, 4, 31], [2023, 2, 30], [2000, 2, 30], [2023, 13, 1], [1999, 4, 31], [2023, 2, 29]):
+        faults.append({"grade": "M", "kind": "invalidDate", "law": "000010", "law_name": "가법", "art": 1000, "para": 0,
+                       "item": 0, "date": [y, m, d], "text": f"{y}년 {m}월 {d}일", "quote": "q", "msg": "m"})
     return laws, refs, faults
 
 
@@ -228,6 +232,23 @@ def main():
     ta, tb = touched(sa, sa2), touched(sb, sb2)
     c.check("손질 뒤 다시 쓴 파일과 지운 파일", ta == tb, f"py={ta} rs={tb}")
     print(f"손질 뒤 다시 쓴 파일 {sorted(ta[0])}, 지운 파일 {sorted(ta[1])}")
+    # 4) 달력에 없는 날짜가 사라진 입력: 두 도구가 KLawC/Dates.lean 을 같이 지우는지
+    nd = sum(f.get("kind") == "invalidDate" for f in b.faults)
+    print(f"invalidDate 결함 {nd}개")
+    if nd:
+        class B2:
+            pass
+        b2 = B2()
+        b2.laws, b2.refs, b2.faults = b.laws, b.refs, [f for f in b.faults if f.get("kind") != "invalidDate"]
+        dump2 = os.path.join(work, "dump2")
+        dump_inputs.dump(b2, dump2)
+        sa, sb = snapshot(A), snapshot(Bd)
+        mp3, _ = run_py(b2, A)
+        mr3, _ = run_rs(a.bin, dump2, Bd, a.jobs)
+        c.check("날짜 없앤 뒤 mods", mp3 == mr3 and "KLawC.Dates" not in mr3, f"{mp3[-3:]} vs {mr3[-3:]}")
+        sa2, sb2 = c.trees("날짜 없앤 뒤 트리", A, Bd)
+        ta, tb = touched(sa, sa2), touched(sb, sb2)
+        c.check("날짜 없앤 뒤 다시 쓴 파일과 지운 파일", ta == tb and "lean/KLawC/Dates.lean" in ta[1], f"py={ta} rs={tb}")
     print(f"cases={c.cases} mismatches={c.mism}")
     if not a.work:
         shutil.rmtree(work, ignore_errors=True)

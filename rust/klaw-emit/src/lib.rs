@@ -658,8 +658,15 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
     })?;
     flush_refs(&mut rwin, &mut needed)?;
     let mut fault_by_src: HashMap<String, Vec<V>> = HashMap::new();
+    // 달력에 없는 날짜(#142): {tuple(f["date"]) for f in faults if f["kind"] == "invalidDate"}
+    let mut dates: Vec<V> = Vec::new();
     for_lines(faults, |line| {
         let f = pyval::parse_json(&line)?;
+        if matches!(f.at("kind")?, V::Str(k) if k == "invalidDate") {
+            let d = f.at("date")?;
+            d.as_list()?;
+            dates.push(d.clone());
+        }
         if let Some(d) = f.get("dst") {
             if d.truthy() {
                 needed.insert(d.key()?);
@@ -820,6 +827,33 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
     prune_stale_lean(&refs_dir, &keep_r);
     mods.extend(law_files.iter().map(|(n, _)| format!("KLawC.Laws.{}", n)));
     mods.extend(ref_files.iter().map(|(n, _)| format!("KLawC.Refs.{}", n)));
+    // KLawC/Dates.lean: 날짜마다 Calendar.Date.valid 가 false 임을 decide 로 닫는다
+    let mut err = None;
+    dates.sort_by(|a, b| py_cmp(a, b).unwrap_or_else(|e| {
+        err.get_or_insert(e);
+        std::cmp::Ordering::Equal
+    }));
+    if let Some(e) = err {
+        return Err(e);
+    }
+    dates.dedup_by(|a, b| py_eq(a, b));
+    let dpath = lean.join("KLawC").join("Dates.lean");
+    if !dates.is_empty() {
+        let mut s = String::from("import KLawC.Core.Calendar\nset_option linter.all false\n\n/-! 원문에 나온, 달력에 없는 날짜. 생성됨: 손으로 고치지 말 것. 어느 조문인지는 faults.jsonl 의 invalidDate. -/\nnamespace KLawC.Dates\nopen KLawC.Calendar\n");
+        for d in &dates {
+            let ymd = d.as_list()?;
+            if ymd.len() != 3 {
+                return Err(format!("ValueError: 날짜가 세 수가 아니다: {}", d.to_py_str()));
+            }
+            let (y, m, dd) = (ymd[0].to_py_str(), ymd[1].to_py_str(), ymd[2].to_py_str());
+            s.push_str(&format!("\ntheorem invalid_{y}_{m}_{dd} : Date.valid {y} {m} {dd} = false := by decide\n"));
+        }
+        s.push_str("\nend KLawC.Dates\n");
+        count(write_if_changed(&dpath, &s)?);
+        mods.push("KLawC.Dates".into());
+    } else if dpath.exists() {
+        fs::remove_file(&dpath).map_err(|e| format!("{}: {}", dpath.display(), e))?;
+    }
     Ok(Stats { mods, written, unchanged, laws: n_laws })
 }
 
@@ -841,4 +875,60 @@ pub fn mods_json(mods: &[String]) -> String {
     }
     s.push(']');
     s
+}
+
+// ------------------------------------------------------------ 벌칙이 인용한 조·항의 양상 (#141)
+
+/// `_LEAN_MOD.get(m, "none")`
+fn lean_mod(m: &V) -> R<&'static str> {
+    match m {
+        V::Str(s) => Ok(match s.as_str() {
+            "OBL" => "some .obl",
+            "PROH" => "some .proh",
+            "PERM" => "some .perm",
+            "NOPOWER" => "some .nopower",
+            _ => "none",
+        }),
+        V::List(_) | V::Dict(_) => Err(format!("TypeError: unhashable type: '{}'", m.type_name())),
+        _ => Ok("none"),
+    }
+}
+
+pub struct PenaltyStats {
+    pub mods: Vec<String>,
+    pub rows: usize,
+    pub written: bool,
+}
+
+/// `emit_penalty_targets(rows, out, write_if_changed)`: rows 는 `penalty_targets(...)` 의 첫 반환값을 한 줄에 하나씩 쓴 JSONL.
+/// 한 줄씩 읽어 바로 Lean 줄로 바꾼다(행 dict 는 들고 있지 않는다).
+pub fn emit_penalty_targets(rows: &Path, out: &Path) -> R<PenaltyStats> {
+    let path = out.join("lean").join("KLawC").join("PenaltyTargets.lean");
+    let mut s = String::from(
+        "import KLawC.Core.Deontic\nset_option linter.all false\n\n/-! 벌칙이 인용한 조·항의 양상 목록. 생성됨: 손으로 고치지 말 것. 어느 조문인지는 penalty_targets.jsonl. -/\nnamespace KLawC.PenaltyTargets\nopen KLawC.Deontic\n\ndef noDuty (ms : List (Option Mod)) : Bool := ms.all (fun m => m != some .obl && m != some .proh)\n",
+    );
+    let mut n = 0usize;
+    for_lines(rows, |line| {
+        let r = pyval::parse_json(&line)?;
+        let ms: Vec<&str> = r.at("target_mods")?.as_list()?.iter().map(lean_mod).collect::<R<_>>()?;
+        s.push_str(&format!(
+            "\n/-- 「{}」 {}: {} -/\ntheorem target_{} : noDuty ([{}] : List (Option Mod)) = true := by decide\n",
+            lean_doc(Some(r.at("law_name")?))?,
+            artlabel(r.at("art")?)?,
+            lean_doc(Some(r.at("msg")?))?,
+            n,
+            ms.join(", ")
+        ));
+        n += 1;
+        Ok(())
+    })?;
+    if n == 0 {
+        if path.exists() {
+            fs::remove_file(&path).map_err(|e| format!("{}: {}", path.display(), e))?;
+        }
+        return Ok(PenaltyStats { mods: vec![], rows: 0, written: false });
+    }
+    s.push_str("\nend KLawC.PenaltyTargets\n");
+    let written = write_if_changed(&path, &s)?;
+    Ok(PenaltyStats { mods: vec!["KLawC.PenaltyTargets".into()], rows: n, written })
 }
