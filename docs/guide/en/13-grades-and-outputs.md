@@ -40,12 +40,15 @@ Grade M signals are kept in reports and **not** filed as GitHub issues. Human re
 
 - `summary.json`: counts of statutes, citations, faults, `roundtrip_checked` / `roundtrip_ok`, timings.
 - `faults.jsonl`: structural diagnostics (Grades A and M).
+- `case_cites.jsonl`: articles cited by precedents, legal interpretations and administrative appeal decisions, with link state (#188); the `caseCiteMissing` (M) signal goes to `faults.jsonl`.
+- `treaty_cites.jsonl`: treaty articles cited by statutes and their link to the treaty text (#188); the `treatyCiteMissing` (M) signal goes to `faults.jsonl`.
+- `treaty_norms.jsonl`: treaty clauses formalized by the sentence grammar (#190); not used by any check yet.
 - `coverage.json`: sentence-layer IR rates by unit/tier/modality, failure reasons, `use_before_definition`, `unused_definitions`.
 - `conflicts.jsonl` & `conflict_groups.jsonl`: conflict candidates (B/C) and article-pair groups (`n`-th line = `pair_group n`).
 - `resolved.jsonl`: pairs resolved by certificates, markers, `fit`, *lex specialis*, restrictors, or windows.
 - `penalty_targets.jsonl`: penal/fine provisions ("whoever violates Art. N") whose same-statute target has no obligation or prohibition in any reading (M); counts incl. held and out-of-scope in `coverage.json` → `penalty_targets`.
 - `quantity_conflicts.jsonl`, `definition_conflicts.jsonl`, `typing.jsonl`, `fines.jsonl`, `farkas_conflicts.jsonl`, `brackets.jsonl`, `caps.jsonl`, `deleg.jsonl` (delegation basis verdicts, #205), `incremental.json`, `check_symbols.json`.
-- `build_stages.json`: per-stage durations and completion state from `klawc.py`.
+- `build_stages.json`: per-stage durations and completion state from `klawc.py`, plus memory after each stage (`mem`: main-process RSS and peak RSS, peak worker RSS, cgroup current and peak) and the cgroup limit. It is rewritten after every stage, so if the build is killed for lack of memory, `running` names the stage that was running.
 - `build_status.json`: plan, commands, exit codes, and result for `kbuild.py` full/slice runs.
 - `source_audit.json`: per-source catalog/body/list counts, XML validity and root tags, text volume, missing-body estimate, and normative-analysis scope from a full snapshot build.
 - Annex fine rows in `fines.jsonl` include provenance such as `row`, `row_caps`, `src`, `amb_reason`, and `para_fallback`; these fields expose heuristic matches rather than changing the C grade.

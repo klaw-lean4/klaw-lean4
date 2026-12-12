@@ -1,0 +1,9 @@
+[Unit]
+Description=klaw: 매일 새벽 4시 30분(한국 시각) 빌드 출력 정리
+
+[Timer]
+OnCalendar=*-*-* 04:30:00 Asia/Seoul
+Persistent=true
+
+[Install]
+WantedBy=timers.target

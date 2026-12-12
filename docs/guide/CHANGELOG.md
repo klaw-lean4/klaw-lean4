@@ -6,6 +6,10 @@ Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 ## 2026-12-12
 
 - [파이프라인·Lean 커널·등급과 출력(한·영) / pipeline, Lean kernel, grades and outputs] 위임 근거 대조 단계 `[4c deleg]`(`kdeleg.py`, `deleg.jsonl`, `Core/Deleg.lean`)를 더했습니다. (#205)
+- [수치 검사(한·영) / numeric checks] 특칙·원칙 결의·보유 비율 요건 대조(`kquorum.py`, `Core/Quorum.lean`)를 더했습니다. (#219)
+- [구조 검사·등급과 출력(한·영) / structure checks, grades and outputs] 판례·법령해석례·행정심판례 인용 대조(`--cases`, `case_cites.jsonl`, `caseCiteMissing`)와 조약 원문 대조(`--trty`, `treaty_cites.jsonl`, `treatyCiteMissing`)와 조약 조문 형식화(`--trty-norms`, `treaty_norms.jsonl`)를 더했습니다. (#188, #190)
+- [등급과 출력(한·영) / grades and outputs] `build_stages.json`에 단계별 메모리 칸과 `running`을 더하고, 단계마다 다시 써서 메모리 부족으로 죽어도 기록이 남는다는 점을 적었습니다. (#180)
+- [grades and outputs] Documented the per-stage memory fields and `running` in `build_stages.json`, which is now rewritten after every stage so a record survives an out-of-memory kill. (#180)
 - [구조 검사·Lean 커널·등급과 출력(한·영) / structure checks, Lean kernel, grades and outputs] 문언 신호 다섯 종류, `Core/Calendar.lean`, `penalty_targets.jsonl`을 더했습니다. (#141, #142)
 
 ## 2026-12-11

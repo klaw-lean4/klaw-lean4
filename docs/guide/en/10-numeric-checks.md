@@ -4,8 +4,8 @@ order: 10
 lang: en
 title: Numeric Checks
 summary: How klaw verifies numeric intervals, fine ceilings, deadline contradictions, progressive brackets, delegation caps, and traces fine-table ceilings to individual rows.
-updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+updated: 2026-12-12
+basis_commit: eca5ec6
 sources:
   - ksem/ksemcheck.py
   - ksem/kfine.py
@@ -18,6 +18,8 @@ sources:
   - lean/KLawC/Core/Farkas.lean
   - lean/KLawC/Core/Bracket.lean
   - lean/KLawC/Core/Cap.lean
+  - ksem/kquorum.py
+  - lean/KLawC/Core/Quorum.lean
 keywords:
   - numeric mismatch
   - interval
@@ -63,3 +65,7 @@ For boxed tax/rate tables in article bodies, `ktax.py` checks: (1) `adjacent` (p
 ## 5. Delegation Caps (`kcap.py`, `Core/Cap.lean`)
 
 Pairs `"prescribed by Presidential Decree within cap W"` in an Act with `"prescribed by Presidential Decree means V"` in the Decree (same kind: ratio or KRW). Lean cross-multiplies `(vn/vd)` vs `(cn/cd)` via `Item.within`, proving `kept_ok` (`all_ok`) or `over_k` (`over_upper` / `under_lower`).
+
+## 6. Special-rule vs. general-rule vote and holding ratios (`kquorum.py`, `Core/Quorum.lean`)
+
+When a provision says "notwithstanding Article N" and sets a different ratio (e.g. two-thirds of members present instead of a majority), both requirements are read as integer linear inequalities over member, attendance, vote and share counts, with disjunctions for "or with the consent of all shareholders". Lean proves one of same / wider / narrower / apart: implications via Farkas multipliers (`covers_sound`), non-implications via a concrete witness checked by `decide`. Only the numeric requirement is compared; a unit with an attendance or vote condition that cannot be read is skipped and counted.
