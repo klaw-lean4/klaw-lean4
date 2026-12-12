@@ -4,8 +4,8 @@ order: 8
 lang: ko
 title: 문장을 읽는 법
 summary: 법령 문장을 규범 IR로 바꾸는 문장층(렉서, 술어 규칙표, 격자 태거, 문맥 자유 문법, Earley 파서, SPPF, 의미 평가, 읽기)과 명사구 층, 조응어·각 호·준용 처리, 형식화 실패와 충실도 측정을 설명합니다.
-updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+updated: 2026-12-12
+basis_commit: a0f582cff643
 sources:
   - ksem/ksem.py
   - ksem/_ksem_fast.c
@@ -98,6 +98,8 @@ keywords:
 | `establish` | "…을 둔다" | `ESTABLISH` (기관 설치) |
 | `effective` | "…시행한다" | `EFFECTIVE` |
 | `decl` | 그 밖의 "…한다", "…된다" 등 | `DECL` (서술) |
+
+술어 바로 앞이 '명사 + 또는/및'이면 그 명사를 술어에 붙입니다. "허가를 취소 또는 정지할 수 있다"의 술어는 `취소 또는 정지`이고 목적어는 `허가`입니다. 두 문장으로 나누지는 않습니다. "취소 또는 정지하여야 한다"는 둘 다 하라는 뜻이 아니기 때문입니다.
 
 표에 없는 꼴로 끝나는 문장은 `unknownPredicate`(미등록 술어)로 실패합니다. 규칙표에 새 꼴을 더하는 것이 커버리지를 올리는 대표적인 방법입니다.
 

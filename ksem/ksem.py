@@ -1060,6 +1060,29 @@ DEF_RX = re.compile(r"^\"?(?P<term>[^\"]{1,40}?)\"?(?:이란|란|이라 함은|�
 _ITEM_END_RX = re.compile(r"(?:다|것)\.?$")
 _DELETED_ONLY_RX = re.compile(r"삭제\s*")
 
+_PRED_NOUN_RX = re.compile(r"[가-힣ㆍ·]{2,}$")
+_PRED_STEM_RX = re.compile(r"[가-힣ㆍ·]{2,}(?:하|되)?$")
+_NOT_PRED_NOUN_RX = re.compile(r"(?:경우|때|것|자|등)$")
+
+
+def _pred_coord(words, verb):
+    """술어를 떼고 남은 앞부분이 '취소 또는' 으로 끝나면 서술 명사를 술어에 붙인다: '허가를' + '취소 또는 정지'.
+    앞부분이 접속어로 끝나는 절은 문법에 받을 규칙이 없어 모두 실패한다. 그래서 이미 읽히는 문장은 여기서 바뀌지 않는다.
+    둘로 나누지 않는다: '취소 또는 정지하여야 한다' 는 둘 다 하라는 뜻이 아니다."""
+    if len(words) < 2 or words[-1] not in ("또는", "및", "혹은") or not _PRED_STEM_RX.match(verb or ""):
+        return words, verb
+    def noun(w):
+        return _PRED_NOUN_RX.match(w) and not _NOT_PRED_NOUN_RX.search(w) and ("N", w) in _tags_cached(w)[0]
+    i = len(words) - 2
+    if not noun(words[i]):
+        return words, verb
+    while i and words[i - 1][-1] == "," and noun(words[i - 1][:-1]):   # '구축, 운영 및 관리하여야'
+        i -= 1
+    if i and any(t == "GEN" for t, _ in _tags_cached(words[i - 1])[0]):   # '허가의 취소 또는 정지할 수 있다': 명사가 관형어에 걸려 술어가 아니다
+        return words, verb
+    return words[:i], " ".join(words[i:]) + " " + verb
+
+
 def analyze_clause(clause, ctx):
     """절 하나 → (ok, 결과). 결과는 IR 또는 실패 사유."""
     arith = []
@@ -1079,7 +1102,7 @@ def analyze_clause(clause, ctx):
         return True, {**base, "rule": rule, "readings": 1, "ir": [{"mod": mod, "subj": None, "obj": None, "verb": verb,
                                                                    "conds": [], "excs": [], "args": [], "deleg": deleg}]}
     # 술어 어간 어절이 앞부분 끝에 남아 있으면 떼어 낸다 (정규식이 v 로 이미 가져감)
-    words = pre.split()
+    words, verb = _pred_coord(pre.split(), verb)
     if len(words) > 60:
         return False, {**base, "rule": rule, "reason": "tooLong", "words": len(words)}
     ok_p, vals_or_best, trunc = _parse_words(words, "S")

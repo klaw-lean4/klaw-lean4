@@ -4,8 +4,8 @@ order: 8
 lang: en
 title: How Sentences Are Read
 summary: How ksem/ksem.py, _ksem_fast.c, and knp.py turn Korean statutory sentences into Norm IR—via cleaning, lexing, predicate rules, word-lattice tagging, Earley+SPPF parsing, S-attributed evaluation, noun-phrase CYK, anaphora, and formalization failures.
-updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+updated: 2026-12-12
+basis_commit: a0f582cff643
 sources:
   - ksem/ksem.py
   - ksem/_ksem_fast.c
@@ -40,6 +40,8 @@ To check normative conflicts or numeric caps, klaw must read sentence structure.
 ## 2. Predicate Table (`PRED_RULES`) and Word Lattice (`tags`)
 
 Sentence endings determine the norm modality via a finite regex table `PRED_RULES`: `OBL` ("하여야 한다"), `PROH` ("하여서는 아니 된다", "하지 못한다"), `PERM` ("할 수 있다"), `NOPOWER` ("할 수 없다"), `DEF` ("이란 …을 말한다"), `DELEG` ("대통령령으로 정한다"), `EXEMPT` ("그러하지 아니하다"), `APPLY` ("준용한다"), `SANCTION`, `PENALTY`, `DECL`, etc.
+
+If the words right before the predicate are a noun plus "또는" (or) or "및" (and), that noun joins the predicate: in "허가를 취소 또는 정지할 수 있다" the predicate is `취소 또는 정지` and the object is `허가`. The clause is not split in two, because "must revoke or suspend" does not require both.
 
 Remaining words are tagged by Korean particle suffixes (`TOP` 은·는, `NOM` 이·가, `OBJ` 을·를, `DAT` 에·에게, `INS` 으로·로, `GEN` 의, `CONDW` 경우·때, `CONDV`, `EXCW`, `CONVW`, `ADNW`, `ADVW`, `DET`, `CONJW`). Because particles like `이` or `과` can be ambiguous, each word receives a **set of candidate tags**—a **word lattice**.
 
