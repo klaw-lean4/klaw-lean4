@@ -66,7 +66,7 @@ keywords:
 | `brackets.jsonl` | 누진 구간표 형식화 결과와 `bracketGap`(A)·`bracketJump`(M) |
 | `caps.jsonl` | 위임 한도 짝짓기 결과와 위반 여부 |
 | `incremental.json` | `--incremental` 실행 시 바뀐 법령과 다시 볼 법령 목록 |
-| `build_stages.json` | `klawc.py` 단계별 실행 시간과 중단·완료 상태 |
+| `build_stages.json` | `klawc.py` 단계별 실행 시간, 중단·완료 상태, 단계가 끝난 뒤의 메모리(`mem`: 주 프로세스 RSS·최고 RSS, 작업자 최고 RSS, cgroup 현재·최고치)와 cgroup 상한. 단계마다 다시 쓰므로 메모리 부족으로 죽어도 `running`이 죽은 단계를 가리킵니다 |
 | `build_status.json` | `kbuild.py` 전체·부분 빌드의 계획, 명령, 종료 코드, 실행 결과 |
 | `source_audit.json` | 전체 빌드에서 발견한 원문 유형별 카탈로그·본문·목록 수, XML 유효성·루트 태그·텍스트 규모·본문 누락 및 규범 분석 범위 |
 | `check_symbols.json` | `Checks/`의 원자 번호·행위 번호 ↔ 원문 문구 대응표 |

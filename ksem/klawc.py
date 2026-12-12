@@ -17,7 +17,6 @@
 """
 import argparse, copy, glob, json, os, pickle, re, sys, hashlib
 from concurrent.futures import ThreadPoolExecutor
-from multiprocessing import Pool
 try:
     from lxml import etree as ET
     _HAS_LXML = True
@@ -32,6 +31,8 @@ except ImportError:
     _loads = json.loads
 from collections import defaultdict, Counter
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from kmem import Pool  # fork 전 gc.freeze (#180)
+import kmem
 import analysis
 
 CIRCLED = {c: i + 1 for i, c in enumerate("①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳㉑㉒㉓㉔㉕㉖㉗㉘㉙㉚㉛㉜㉝㉞㉟㊱㊲㊳㊴㊵㊶㊷㊸㊹㊺㊻㊼㊽㊾㊿")}
@@ -226,7 +227,11 @@ def parse_law_xml(path, is_ctx=False, part=None):
         "effective": first(info, EFF_TAGS) or (first(root, EFF_TAGS) if not has_info else ""),
         "org": org or "",
         "articles": [],
+        "amendment": "",
     }
+    amendments = [(x.text or "").strip() for x in root.iter("개정문내용") if (x.text or "").strip()]
+    if amendments:
+        law["amendment"] = amendments[-1]
     jm = root.find("조문")
     units_ = (jm.findall("조문단위") if jm is not None else None) or list(root.iter("조문단위")) or (list(jm.iter("조")) if jm is not None else list(root.iter("조")))  # 부칙 안의 조는 본문이 아니다
     structured = [u for u in units_ if u.find("조문번호") is not None]
@@ -1454,7 +1459,7 @@ _KSEM_HERE = os.path.dirname(os.path.abspath(__file__))
 def _compute_pipeline_versions():
     p_hash = hashlib.sha256(b"parse-cache-v1\0" + open(os.path.abspath(__file__), "rb").read()).hexdigest()[:16]
     h = hashlib.sha256(b"pipeline-v1\0")
-    for fn in ("klawc.py", "ksem.py", "_ksem_fast.c", "ksemcheck.py", "knp.py", "kfine.py", "analysis.py", "karith.py", "ktax.py", "kequiv.py", "kcap.py", "kmirror.py"):
+    for fn in ("klawc.py", "ksem.py", "_ksem_fast.c", "ksemcheck.py", "knp.py", "kfine.py", "analysis.py", "karith.py", "ktax.py", "kequiv.py", "kcap.py", "kmirror.py", "kamend.py", "kamend_impact.py"):
         fp = os.path.join(_KSEM_HERE, fn)
         if os.path.exists(fp):
             h.update(fn.encode("utf-8") + b"\0" + open(fp, "rb").read() + b"\0")
@@ -1467,7 +1472,7 @@ _PARSE_CACHE_VER, _PIPELINE_VER = _compute_pipeline_versions()
 def _outputs_ready(out_dir, no_sem, no_lean):
     if not (os.path.exists(os.path.join(out_dir, "summary.json")) and os.path.exists(os.path.join(out_dir, "faults.jsonl"))):
         return False
-    for fn in ("brackets.jsonl", "equiv.jsonl", "caps.jsonl"):  # [4b tax]·[4c cap] 는 --no-sem 이어도 돈다
+    for fn in ("brackets.jsonl", "equiv.jsonl", "caps.jsonl", "amend_impact.jsonl"):  # [4b tax]·[4c cap]·[4f amend] 는 --no-sem 이어도 돈다
         if not os.path.exists(os.path.join(out_dir, fn)):
             return False
     if not no_sem:
@@ -1860,8 +1865,8 @@ def stage_emit(b):
     print(f"[4 emit] 구조 Lean 모듈 {len(b.mods)}개")
 
 def stage_tables(b):
-    """[4b tax] 누진 구간표, [4c equiv] 세율표 함수 동치, [4d cap] 위임 한도, [4e mirror] 국세↔지방 대응. --no-sem 이어도 돈다."""
-    import ktax, kequiv, kcap, kmirror
+    """[4b tax] 누진 구간표, [4c equiv] 세율표 함수 동치, [4d cap] 위임 한도, [4e mirror] 대응, [4f amend] 개정 영향."""
+    import ktax, kequiv, kcap, kmirror, kamend_impact
     laws, wif = b.laws, (None if b.a.no_lean else write_if_changed)
     tabs, tmods, tst = ktax.run(laws, b.out, wif)
     b.mods += tmods
@@ -1877,6 +1882,10 @@ def stage_tables(b):
     b.mods += mmods
     print(f"[4d mirror] 국세 대응 조문 {mst['paired']}개 · 값 {mst['items']}개 대조, 어긋남 {mst['unmatched']}"
           f" ({mst['articlesFlagged']}개 조문, 일몰 지남 {mst['sunsetPassed']}, 대응 없음 {mst['noCounterpart']})")
+    ais, ast, amods = kamend_impact.run(laws, b.out, wif)
+    b.mods += amods
+    ac = ast["classifications"]
+    print(f"[4f amend] 숫자 개정 {len(ais)}건: " + ", ".join(f"{k} {ac[k]}" for k in sorted(ac)))
     tg = Counter(f"{f['grade']}/{f['kind']}" for t in tabs for f in t["faults"])
     print(f"[4b tax] 누진 구간표 {tst['tables']}개 중 {tst['read']}개 형식화 ({tst['rows']}행, 못 읽은 행 {tst['row_failed']}), "
           f"결함 {tst['faults']}" + (": " + ", ".join(f"{k} {v}" for k, v in sorted(tg.items())) if tg else ""))
@@ -2084,23 +2093,41 @@ STAGES = [
 ]
 
 def run_build(b, stages=STAGES):
-    """단계를 차례로 돌린다. 단계마다 걸린 시간을 b.timings 에 적고 OUT/build_stages.json 에 남긴다.
+    """단계를 차례로 돌린다. 단계마다 걸린 시간과 메모리(kmem.snapshot)를 b.timings 에 적고 OUT/build_stages.json 에 남긴다.
+    파일은 단계가 끝날 때마다 다시 쓴다. OOM 으로 죽어도(SIGKILL 은 finally 를 거치지 않는다) 마지막으로 끝난 단계까지 남고,
+    "running" 이 죽기 직전에 돌던 단계다 (#178, #180).
     True 를 돌려준 단계에서 멈추고 그 단계 이름을 돌려준다(끝까지 돌면 None)."""
     import time
-    stopped = None
+    stopped = current = None
+    mem = {}  # 단계 이름 → 그 단계가 끝난 뒤 kmem.snapshot()
+
+    def save(running=None):
+        if not os.path.isdir(b.out):
+            return
+        p = b.path("build_stages.json")
+        rows = [{"name": n, "seconds": s, "mem": mem.get(n)} for n, s in b.timings]
+        st = {"stages": rows, "stopped_at": stopped,
+              "completed": stopped is not None or len(b.timings) == len(stages),
+              "running": running, "cgroup_limit": kmem.cgroup_limit()}
+        with open(p + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False, indent=1)
+        os.replace(p + ".tmp", p)
+
     try:
         for name, fn in stages:
+            current = name
+            save(running=name)
             t0 = time.time()
-            stop = fn(b)
+            with kmem.Sampler() as smp:
+                stop = fn(b)
             b.timings.append((name, round(time.time() - t0, 3)))
+            mem[name] = {**kmem.snapshot(), **smp.peak}
+            current = None
             if stop:
                 stopped = name
                 break
     finally:
-        if os.path.isdir(b.out):
-            json.dump({"stages": [{"name": n, "seconds": s} for n, s in b.timings], "stopped_at": stopped,
-                       "completed": stopped is not None or len(b.timings) == len(stages)},
-                      open(b.path("build_stages.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        save(running=current)  # 예외로 끝나면 그 단계 이름이 남는다
     return stopped
 
 def main(argv=None):
