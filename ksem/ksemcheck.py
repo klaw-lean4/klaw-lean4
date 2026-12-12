@@ -474,6 +474,9 @@ def law_records(law, res, ctx):
                     continue
                 sc = art_scope.get(r["art"], ("법", 0))
                 skey = "" if sc[0] in ("법", "영", "규칙", "조례") else f"{law['id']}:{r['art']}:{sc[1]}"
+                # 조약의 '네덜란드에 있어서는' 은 '네덜' 의 정의가 아니다: 낱말 가운데의 '란' 을 정의 표지로 읽은 것 (#258)
+                if law.get("doc") and not qt and re.search(re.escape(term) + r"란[가-힣]", r["text"]):
+                    continue
                 if body and not multi:
                     defs.append({"fam": fam, "term": term, "scope": sc[0], "scope_key": skey, "body": body, "law": law["id"],
                                  "law_name": law["name"], "art": r["art"], "para": r.get("para", 0), "item": r.get("item", 0),
@@ -1442,7 +1445,8 @@ def check_qty_shard(path):
                     continue  # "이 경우", "…에도 불구하고", "준용되는": 값이 그 문맥 안에서만 정해진다 (우선순위·문맥 문제)
                 if len(re.sub(r"[^가-힣]", "", a["subj"].split("/")[-1])) < 2:
                     continue  # 주어 분석 실패 ("두")
-                same_art = a["law"] == b["law"] and a["art"] == b["art"]
+                # 별표 하나는 여러 항목을 담는다: 문단마다 '그 경사도' 의 대상이 다르므로 같은 조로 보지 않는다 (#258)
+                same_art = a["law"] == b["law"] and a["art"] == b["art"] and a["art"] < kdocs.ANNEX_MIN
                 if not same_art and (a.get("anaph") or b.get("anaph") or a["subj"].startswith("?/")):
                     continue  # 지시어("그 임기")나 어느 위원회인지 모르는 주어: 다른 조의 값과는 대상이 같은지 모른다
                 if a.get("qqual") != b.get("qqual"):
@@ -1472,7 +1476,7 @@ def check_qty_shard(path):
                     # 같은 조 안에 있거나 주어가 특정 기관을 이름으로 가리킬 때. 나머지는 대상이 같은지 불확실 → C
                     strict = a.get("defin") and b.get("defin") and a["readings"] == 1 and b["readings"] == 1 and \
                         a["subj"] == b["subj"] and "의" in a["subj"].split("/")[-1] and (
-                            (a["law"] == b["law"] and a["art"] == b["art"]) or
+                            same_art or
                             (not a["subj"].startswith("?/") and BODY_RX.search(a["subj"]) and "⟦" not in a["subj"]))
                     out.append({"grade": "B" if strict else "C", "kind": "수치 불일치",
                                 "unit": key[3], "subj": key[1], "act": key[2], "a": a, "b": b})

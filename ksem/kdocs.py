@@ -30,6 +30,7 @@ CASE_LEVEL = 9  # 규범의 위계 밖. 특별규정·상위법 해소 규칙은
 SEC = 100_000_000
 SECTIONS = {1: "주문", 2: "판결요지", 3: "결정요지", 4: "재결요지", 5: "회답", 6: "별표", 7: "서식", 8: "부록"}
 _SEC_OF = {v: k for k, v in SECTIONS.items()}
+ANNEX_MIN = 6 * SEC  # 이 위의 조 코드는 별표·서식·부록이다
 ORDER = _SEC_OF["주문"] * SEC  # 주문 칸의 코드
 
 # 유형별: (ID 칸, 사건번호 칸, 날짜 칸, {읽는 칸: 칸 이름}, 주문을 담은 본문 칸, 읽지 않는 칸, 인용 법령을 더 찾을 칸)
@@ -216,7 +217,7 @@ def annex_blocks(text, vocab):
 
     def flush():
         if cur:
-            t = _MARK_RX.sub("", join_wrapped(cur, vocab), count=1)
+            t = _SPLIT_BRANCH_RX.sub(r"\1", _MARK_RX.sub("", join_wrapped(cur, vocab), count=1))
             if _SENT_RX.search(t):
                 out.append(t)
             else:
@@ -278,6 +279,10 @@ def parse(kind, root, path, sha, artnum):
     return parse_licbyl(root, path, sha, artnum)
 
 
+# 줄바꿈에 끊긴 가지번호: '제25조의 6제1항' → '제25조의6제1항'. '제3조의 2개월' 은 건드리지 않는다
+_SPLIT_BRANCH_RX = re.compile(r"(제\s?\d+조의)\s+(?=\d{1,2}(?:제\d|\s?(?:에|및|와|의|ㆍ|·|,|\)|제\d)))")
+
+
 def unverifiable(law, dst, ref):
     """이어지지 않는 인용을 '없는 조' 라고 말할 수 없는 까닭. 말할 수 있으면 None."""
     k = law.get("doc")
@@ -289,6 +294,8 @@ def unverifiable(law, dst, ref):
         eff = re.sub(r"\D", "", dst.get("effective") or "")
         if not law["doc_date"] or len(eff) != 8 or law["doc_date"] < eff:
             return "versionUnknown"  # 문서 날짜에 시행 중이던 판을 현행 원문으로 알 수 없다
+    if k == "licbyl" and ref.get("bare"):
+        return "bareArticle"         # 별표 안의 계약서·약정이 쓰는 자기 조 번호일 수 있다
     if k == "trty":
         if dst["id"] != law["id"]:
             return "versionUnknown"  # 조약이 적은 국내법은 체결 당시의 판이다

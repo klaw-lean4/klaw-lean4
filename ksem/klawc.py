@@ -479,7 +479,8 @@ _OTHER_TREATY_RX = re.compile(r"(?<!이 )(?<!이)(?<!본 )(?<!본)(?:협약|협�
 
 # 서식 원문에서 닫는 낫표가 깨진 이름: '특별법? 제10조'. 이름을 다 읽지 못했으므로 자기 법령의 조로 보지 않는다 (#258)
 _BROKEN_NAME_RX = re.compile(r"(?:법|법률|령|규칙|규정|조례)\s*[?？」｣』\ufffd]+\s*$")
-_THIS_TREATY_RX = re.compile(r"(?<![가-힣])(?:이|본)\s?(?:협약|협정|조약|의정서|규약|헌장|약정)(?:의)?\s*$")
+_THIS_TREATY_RX = re.compile(r"(?<![가-힣])(?:이|본)\s?(협약|협정|조약|의정서|규약|헌장|약정)(?:의)?\s*$")
+_TREATY_KIND_RX = re.compile(r"협약|협정|조약|의정서|규약|헌장|약정")
 
 _RESOLVE_CTX = None
 
@@ -518,6 +519,7 @@ def _resolve_one_law(l):
             for am in ALIAS_DEF.finditer(_t):
                 alias[norm(am.group(2))] = norm(am.group(1))
     own_items = {(a["code"], p["no"]): bool(p["items"]) for a in l["articles"] for p in a["paras"]}
+    own_treaty = (_TREATY_KIND_RX.findall(l["name"]) or [""])[-1] if doc == "trty" else ""
     last_explicit = None
     last_code = None
     # '같은 영'·'같은 규칙'의 대상: 이 조에서 마지막으로 인용한 '…령'·'…규칙' 문서 (#119 리뷰)
@@ -534,6 +536,7 @@ def _resolve_one_law(l):
             text = " " * len(text)
         spans = []
         prev_end, prev_target, prev_ref = None, None, None
+        bare_spans = set()
         qparen_end = None  # 「X」( 괄호 경로로 정한 첫 조의 괄호 닫는 자리 (#74)
         named = [(mm.start(), norm(mm.group(1))) for mm in LAWNAME_RX.finditer(text)] if "「" in text else []
         for m in CITE.finditer(text):
@@ -658,8 +661,15 @@ def _resolve_one_law(l):
             if not ref:
                 spans.append((m_start, m_end, None, 0, 0)); prev_end = None
                 continue
-            if doc == "trty" and _THIS_TREATY_RX.search(text[max(0, m_start - 12): m_start]):
-                ref["explicit"] = True
+            if doc == "trty" and own_treaty:
+                tm = _THIS_TREATY_RX.search(text[max(0, m_start - 12): m_start])
+                # 항공협정의 '이 협약 제90조' 는 시카고협약이다: 자기 이름의 종류와 같을 때만 자기를 가리킨다
+                if tm and tm.group(1) == own_treaty:
+                    ref["explicit"] = True
+            # 별표 본문의 이름 없는 '제6조' 는 표준계약서·부록 약정 자신의 조일 수 있다. 제목의 '(제8조 관련)' 은 딸린 법령의 조다
+            if doc == "licbyl" and pno and (defaulted or (prev_ref and prev_ref.get("bare") and not (lawname or bare or rel_paren or rel))):
+                ref["bare"] = True
+                bare_spans.add((m_start, m_end))
             if doc and rel and norm(rel).startswith("같은"):
                 ref["same_law"] = True
             if defaulted:
@@ -755,6 +765,8 @@ def _resolve_one_law(l):
             r = mkref(code, pno, ino, text, m_start, m_end, tgt, art, para, item, GANADA.index(mk) + 1 if mk else 0)
             if r:
                 r["relative"] = True
+                if prev is not None and (prev[0], prev[1]) in bare_spans:
+                    r["bare"] = True
             anchors.append((m_start, m_end, tgt, art, para))
         for m in () if doc in kdocs.CASE else DELEG.finditer(text0):
             deleg.append({"law": lid, "law_name": lname, "art": code, "para": pno, "to": m.group(1),
