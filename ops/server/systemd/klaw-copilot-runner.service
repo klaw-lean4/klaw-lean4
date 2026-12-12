@@ -1,0 +1,11 @@
+[Unit]
+Description=klaw: Copilot 전용 러너, 작업마다 새 컨테이너 (#292)
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/klaw-copilot-runner loop
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=default.target
