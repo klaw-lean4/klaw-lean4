@@ -4,7 +4,7 @@
     # 전체: 법률·행정규칙 → 자치법규(법률을 문맥으로). 두 번째부터는 바뀐 법령만 다시 본다(--incremental)
     # 자치법규가 --ordin-shard-max(기본 45000)건보다 많으면 시·도 묶음 조각마다 따로 돌고, 다른 조각은 문맥으로 준다(#178).
     # 결과는 OUT/ordin/pNN/ 에 조각별로 남는다. 합치면 나누지 않은 실행과 같다(equiv.jsonl 은 조각마다 같은 줄이 반복).
-    python3 ksem/kbuild.py full  --snap SNAP_DIR --out OUT [--jobs N] [--lake]
+    python3 ksem/kbuild.py full  --snap SNAP_DIR --out OUT [--jobs N] [--lake [--lake-batch N]]
     # 부분: 대상 법령과 그 위로 닫힌 묶음 up(대상)만 검사한다(#50). 전체 빌드 결과(OUT/law 또는 OUT/ordin)를 기준으로 쓴다
     python3 ksem/kbuild.py slice --base OUT/law --target "개인정보 보호법 시행령" --out OUT2 [--down] [--lake]
     # 무엇을 할지만 보기
@@ -184,11 +184,18 @@ class Run:
         json.dump(self.status, open(tmp, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
         os.replace(tmp, p)
 
-    def step(self, name, cmd, cwd=None):
+    def step(self, name, cmd, cwd=None, before=()):
+        """cmd 를 돌린다. before 의 명령들을 먼저 차례로 돌리고, 하나라도 실패하면 거기서 멈춘다(기록은 한 단계)."""
         t0 = time.time()
-        print(f"[kbuild] {name}: {' '.join(cmd)}", flush=True)
-        rc = subprocess.call(cmd, cwd=cwd)
-        self.status["steps"].append({"name": name, "cmd": cmd, "rc": rc, "seconds": round(time.time() - t0, 1)})
+        print(f"[kbuild] {name}: {' '.join(cmd)}" + (f" (앞에 나눠 돌림 {len(before)}번)" if before else ""), flush=True)
+        for c in (*before, cmd):
+            rc = subprocess.call(c, cwd=cwd)
+            if rc != 0:
+                break
+        rec = {"name": name, "cmd": c, "rc": rc, "seconds": round(time.time() - t0, 1)}
+        if before:
+            rec["batches"] = len(before)
+        self.status["steps"].append(rec)
         self.save()
         if rc != 0:
             self.finish(f"failed: {name} (rc {rc})")
@@ -214,9 +221,21 @@ def klawc_cmd(raw, out, a, context=(), extra=()):
     return cmd + list(extra)
 
 
-def lake_step(run, lean_dir):
+def lake_batches(lean_dir, n):
+    """생성 프로젝트의 모듈을 이름순으로 n 개씩 묶은 lake build 명령들. n <= 0 이면 []."""
+    if n <= 0:
+        return []
+    mods = sorted(os.path.relpath(f, lean_dir)[:-len(".lean")].replace(os.sep, ".")
+                  for f in glob.glob(os.path.join(lean_dir, "KLawC", "**", "*.lean"), recursive=True))
+    return [["lake", "build"] + [f"+{m}" for m in mods[i:i + n]] for i in range(0, len(mods), n)]
+
+
+def lake_step(run, lean_dir, batch=0):
+    """lake build. batch 를 주면 모듈을 그 수만큼씩 먼저 빌드한 뒤 전체를 한 번 더 돌린다.
+    lake 는 준비된 모듈을 코어 수만큼 한꺼번에 올려, 전체 코퍼스에서는 메모리 상한을 넘긴다 (#256)."""
     if os.path.isdir(lean_dir):
-        run.step(f"lake build {os.path.basename(os.path.dirname(lean_dir))}", ["lake", "build"], cwd=lean_dir)
+        run.step(f"lake build {os.path.basename(os.path.dirname(lean_dir))}", ["lake", "build"], cwd=lean_dir,
+                 before=lake_batches(lean_dir, batch))
 
 
 _REGION_RX = re.compile(r"<지자체기관명>(?:<!\[CDATA\[)?\s*([^<\]]*)")
@@ -373,9 +392,10 @@ def cmd_full(a):
             run.step("ordin", klawc_cmd([ordin], o, a, context=law_dirs[:1], extra=extra + textra))
             ordin_outs.append(o)
     if a.lake and not a.no_lean:
-        lake_step(run, os.path.join(law_out, "lean"))
+        batch = getattr(a, "lake_batch", 0)
+        lake_step(run, os.path.join(law_out, "lean"), batch)
         for o in ordin_outs:
-            lake_step(run, os.path.join(o, "lean"))
+            lake_step(run, os.path.join(o, "lean"), batch)
     run.finish()
 
 
@@ -414,7 +434,7 @@ def cmd_slice(a):
     finally:
         shutil.rmtree(stage, ignore_errors=True)
     if a.lake and not a.no_lean:
-        lake_step(run, os.path.join(a.out, "build", "lean"))
+        lake_step(run, os.path.join(a.out, "build", "lean"), getattr(a, "lake_batch", 0))
     run.finish()
 
 
@@ -429,6 +449,8 @@ def main(argv=None):
         p.add_argument("--no-lean", action="store_true")
         p.add_argument("--no-sem", action="store_true")
         p.add_argument("--lake", action="store_true", help="생성한 Lean 프로젝트를 lake build 까지")
+        p.add_argument("--lake-batch", type=int, default=0,
+                       help="--lake 때 모듈을 이 수만큼씩 나눠 빌드해 메모리를 아낌, 0 이면 나누지 않음 (#256)")
         p.add_argument("--dry-run", action="store_true", help="계획만 출력")
         if name == "full":
             p.add_argument("--snap", required=True, help="스냅샷 디렉터리 (law/ admrul/ ordin/ … 아래 body/)")

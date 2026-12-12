@@ -125,6 +125,14 @@ with tempfile.TemporaryDirectory() as d:
         assert ws[k] == sum(x[k] for x in ss), (k, ws[k], [x[k] for x in ss])
     for k in ("laws", "roundtrip_checked", "roundtrip_ok"):  # 문맥을 포함한 값이라 조각마다 전체와 같다
         assert all(x[k] == ws[k] for x in ss), (k, ws[k], [x[k] for x in ss])
+    # 워크플로 요약: 조각을 합쳐 적고, 내보낸 파일에 절대 경로가 없다 (#256)
+    cs = [sys.executable, "-I", os.path.join(ROOT, "scripts", "corpus_summary.py"), split]
+    txt = subprocess.run(cs, check=True, capture_output=True, text=True).stdout
+    assert f"인용 {ws['refs']}," in txt and "조각 2/2개" in txt and "결과: ok" in txt, txt
+    rep = os.path.join(d, "report")
+    subprocess.run(cs + ["--export", rep], check=True, capture_output=True)
+    assert os.path.isfile(os.path.join(rep, "ordin", "p01", "summary.json"))
+    assert d not in open(os.path.join(rep, "build_status.json"), encoding="utf-8").read()
     # 같은 출력 폴더에서 나누지 않은 실행 뒤 조각 실행: 위에 남은 옛 요약을 지워 자동 보고가 조각 합을 읽는다 (#247 리뷰)
     subprocess.run(py + ["full", "--snap", snap, "--out", whole, "--no-lean", "--ordin-shard-max", "3"], check=True, capture_output=True)
     assert sorted(os.listdir(os.path.join(whole, "ordin"))) == ["p00", "p01"], os.listdir(os.path.join(whole, "ordin"))
@@ -134,5 +142,40 @@ with tempfile.TemporaryDirectory() as d:
     # 거꾸로 조각 실행 뒤 나누지 않은 실행: 조각 폴더를 지운다
     subprocess.run(py + ["full", "--snap", snap, "--out", whole, "--no-lean", "--ordin-shard-max", "0"], check=True, capture_output=True)
     assert not any(n.startswith("p0") for n in os.listdir(os.path.join(whole, "ordin")))
+
+# --lake-batch: 모듈을 이름순으로 나눠 먼저 빌드하고 끝에 전체를 한 번 더. 실패하면 거기서 멈추고 실패로 남긴다 (#256)
+with tempfile.TemporaryDirectory() as d:
+    lean = os.path.join(d, "law", "lean")
+    for m in ("B", "A", "Checks/C", "Checks/D", "E"):
+        f = os.path.join(lean, "KLawC", m + ".lean")
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        open(f, "w").close()
+    b = K.lake_batches(lean, 2)
+    assert [c[2:] for c in b] == [["+KLawC.A", "+KLawC.B"], ["+KLawC.Checks.C", "+KLawC.Checks.D"], ["+KLawC.E"]], b
+    assert K.lake_batches(lean, 0) == []
+    bindir, log = os.path.join(d, "bin"), os.path.join(d, "calls")
+    os.makedirs(bindir)
+    with open(os.path.join(bindir, "lake"), "w") as f:
+        f.write(f'#!/bin/sh\necho "$*" >> "{log}"\ncase "$*" in *"$LAKE_FAIL"*) exit 3;; esac\n')
+    os.chmod(os.path.join(bindir, "lake"), 0o755)
+    old = os.environ["PATH"]
+    os.environ["PATH"] = bindir + os.pathsep + old
+    try:
+        for fail, want_rc, want_calls in (("없음", 0, 4), ("Checks.C", 3, 2)):
+            os.environ["LAKE_FAIL"] = fail
+            if os.path.exists(log):
+                os.remove(log)
+            run = K.Run(os.path.join(d, "o" + str(want_rc)), "full", {})
+            try:
+                K.lake_step(run, lean, 2)
+                rc = 0
+            except SystemExit as e:
+                rc = e.code
+            calls = open(log).read().splitlines()
+            assert rc == want_rc and len(calls) == want_calls, (fail, rc, calls)
+            assert (calls[-1] == "build") == (want_rc == 0) and run.status["steps"][-1]["rc"] == want_rc, calls
+    finally:
+        os.environ["PATH"] = old
+        del os.environ["LAKE_FAIL"]
 
 print("ok")
