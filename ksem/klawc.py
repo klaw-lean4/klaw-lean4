@@ -40,6 +40,27 @@ GANADA = "가나다라마바사아자차카타파하"
 def norm(s):
     return "".join(s.split()) if s else ""
 
+# 가운뎃점 네 가지(U+00B7 · , U+318D ㆍ, U+30FB ・, U+2027 ‧). 이름 찾기의 두 번째 단계에서만 한 글자로 맞춘다 (#179)
+_DOTS_FOLD = str.maketrans({"·": "ㆍ", "・": "ㆍ", "‧": "ㆍ"})
+
+def name_key(s):
+    """가운뎃점 글자만 다른 이름을 같은 키로. norm() 결과(dst_name 등)는 바꾸지 않는다 (#179)."""
+    return norm(s).translate(_DOTS_FOLD)
+
+def fold_index(byname_id):
+    """name_key → id. 같은 키를 쓰는 서로 다른 이름이 둘 이상이면 그 키는 넣지 않는다(어느 문서인지 모름, #179)."""
+    groups = {}
+    for n, i in byname_id.items():
+        groups.setdefault(name_key(n), []).append(i)
+    return {k: v[0] for k, v in groups.items() if len(set(v)) == 1}
+
+def lookup_law(byname_id, fold_id, name):
+    """정확한 이름이 먼저, 없으면 가운뎃점을 맞춘 키(겹치지 않을 때만). 이미 이어지던 인용의 dst 는 그대로다."""
+    if not name:
+        return None
+    i = byname_id.get(name)
+    return i if i is not None else fold_id.get(name_key(name))
+
 def txt(el, tag):
     x = el.find(tag)
     return (x.text or "").strip() if x is not None and x.text else ""
@@ -205,7 +226,11 @@ def parse_law_xml(path, is_ctx=False, part=None):
         "effective": first(info, EFF_TAGS) or (first(root, EFF_TAGS) if not has_info else ""),
         "org": org or "",
         "articles": [],
+        "amendment": "",
     }
+    amendments = [(x.text or "").strip() for x in root.iter("개정문내용") if (x.text or "").strip()]
+    if amendments:
+        law["amendment"] = amendments[-1]
     jm = root.find("조문")
     units_ = (jm.findall("조문단위") if jm is not None else None) or list(root.iter("조문단위")) or (list(jm.iter("조")) if jm is not None else list(root.iter("조")))  # 부칙 안의 조는 본문이 아니다
     structured = [u for u in units_ if u.find("조문번호") is not None]
@@ -448,7 +473,7 @@ def _init_resolve_worker(ctx):
     _RESOLVE_CTX = ctx
 
 def _resolve_one_law(l):
-    byname_id, live_labels, dup_names = _RESOLVE_CTX
+    byname_id, live_labels, dup_names, fold_id = _RESOLVE_CTX
     refs, deleg, junyong = [], [], []
     own = norm(l["name"])
     lid = l["id"]
@@ -460,7 +485,7 @@ def _resolve_one_law(l):
         ref = {"src": lid, "src_name": lname, "src_art": code, "src_para": pno, "src_item": ino,
                "dst_name": target, "dst_art": art, "dst_para": para, "dst_item": item, "dst_mok": mok,
                "quote": text[max(0, m0 - 30): m1 + 30],
-               "dst": lid if target == own else byname_id.get(target)}
+               "dst": lid if target == own else lookup_law(byname_id, fold_id, target)}
         refs.append(ref)
         return ref
 
@@ -517,7 +542,7 @@ def _resolve_one_law(l):
                 # 한계: 괄호 안에 관계어 없이 X 가 아닌 조가 섞이면 그 조도 X 로 간다(원문만으로 가를 수 없음, 시험 _qm 에 고정)
                 # 이 경로가 bare_law_before 결과보다 우선한다(시험 _qr2)
                 pm = _QUOTED_PAREN_RX.search(text, max(0, m_start - _QUOTED_PAREN_WIN), m_start)
-                if pm and norm(pm.group(1)) in byname_id:
+                if pm and lookup_law(byname_id, fold_id, norm(pm.group(1))) is not None:
                     bare = norm(pm.group(1))
                     qparen_end = text.find(")", m_end)
                     qparen_end = None if qparen_end < 0 else qparen_end
@@ -572,7 +597,7 @@ def _resolve_one_law(l):
                     target = last_explicit
                 else:
                     target = par.get(r)
-                    if target is not None and (target not in byname_id or (r == "법" and not _LAW_ONLY_SUF_RX.search(target))):
+                    if target is not None and (lookup_law(byname_id, fold_id, target) is None or (r == "법" and not _LAW_ONLY_SUF_RX.search(target))):
                         target = None
                     if target is None:
                         prev_end, prev_target = m_end, None
@@ -711,7 +736,7 @@ def resolve(laws, jobs=None):
     dup_names = frozenset(n for n, k in seen.items() if k > 1)  # 이름이 같은 문서가 둘 이상 (#59 리뷰)
     live_labels = {l["id"]: {artlabel(a["code"]): a["code"] for a in l["articles"] if not a["deleted"]} for l in laws}
     active = [l for l in laws if not l.get("context")]
-    ctx = (byname_id, live_labels, dup_names)
+    ctx = (byname_id, live_labels, dup_names, fold_index(byname_id))
     refs, deleg, junyong = [], [], []
     if len(active) >= 64 and (jobs is None or jobs > 1):
         n_workers = min(jobs or (os.cpu_count() or 4), len(active))
@@ -1436,7 +1461,7 @@ _KSEM_HERE = os.path.dirname(os.path.abspath(__file__))
 def _compute_pipeline_versions():
     p_hash = hashlib.sha256(b"parse-cache-v1\0" + open(os.path.abspath(__file__), "rb").read()).hexdigest()[:16]
     h = hashlib.sha256(b"pipeline-v1\0")
-    for fn in ("klawc.py", "ksem.py", "_ksem_fast.c", "ksemcheck.py", "knp.py", "kfine.py", "analysis.py", "karith.py", "ktax.py", "kequiv.py", "kcap.py", "kmirror.py"):
+    for fn in ("klawc.py", "ksem.py", "_ksem_fast.c", "ksemcheck.py", "knp.py", "kfine.py", "analysis.py", "karith.py", "ktax.py", "kequiv.py", "kcap.py", "kmirror.py", "kamend.py", "kamend_impact.py"):
         fp = os.path.join(_KSEM_HERE, fn)
         if os.path.exists(fp):
             h.update(fn.encode("utf-8") + b"\0" + open(fp, "rb").read() + b"\0")
@@ -1449,7 +1474,7 @@ _PARSE_CACHE_VER, _PIPELINE_VER = _compute_pipeline_versions()
 def _outputs_ready(out_dir, no_sem, no_lean):
     if not (os.path.exists(os.path.join(out_dir, "summary.json")) and os.path.exists(os.path.join(out_dir, "faults.jsonl"))):
         return False
-    for fn in ("brackets.jsonl", "equiv.jsonl", "caps.jsonl"):  # [4b tax]·[4c cap] 는 --no-sem 이어도 돈다
+    for fn in ("brackets.jsonl", "equiv.jsonl", "caps.jsonl", "amend_impact.jsonl"):  # [4b tax]·[4c cap]·[4f amend] 는 --no-sem 이어도 돈다
         if not os.path.exists(os.path.join(out_dir, fn)):
             return False
     if not no_sem:
@@ -1799,8 +1824,8 @@ def stage_emit(b):
     print(f"[4 emit] 구조 Lean 모듈 {len(b.mods)}개")
 
 def stage_tables(b):
-    """[4b tax] 누진 구간표, [4c equiv] 세율표 함수 동치, [4d cap] 위임 한도, [4e mirror] 국세↔지방 대응. --no-sem 이어도 돈다."""
-    import ktax, kequiv, kcap, kmirror
+    """[4b tax] 누진 구간표, [4c equiv] 세율표 함수 동치, [4d cap] 위임 한도, [4e mirror] 대응, [4f amend] 개정 영향."""
+    import ktax, kequiv, kcap, kmirror, kamend_impact
     laws, wif = b.laws, (None if b.a.no_lean else write_if_changed)
     tabs, tmods, tst = ktax.run(laws, b.out, wif)
     b.mods += tmods
@@ -1816,6 +1841,10 @@ def stage_tables(b):
     b.mods += mmods
     print(f"[4d mirror] 국세 대응 조문 {mst['paired']}개 · 값 {mst['items']}개 대조, 어긋남 {mst['unmatched']}"
           f" ({mst['articlesFlagged']}개 조문, 일몰 지남 {mst['sunsetPassed']}, 대응 없음 {mst['noCounterpart']})")
+    ais, ast, amods = kamend_impact.run(laws, b.out, wif)
+    b.mods += amods
+    ac = ast["classifications"]
+    print(f"[4f amend] 숫자 개정 {len(ais)}건: " + ", ".join(f"{k} {ac[k]}" for k in sorted(ac)))
     tg = Counter(f"{f['grade']}/{f['kind']}" for t in tabs for f in t["faults"])
     print(f"[4b tax] 누진 구간표 {tst['tables']}개 중 {tst['read']}개 형식화 ({tst['rows']}행, 못 읽은 행 {tst['row_failed']}), "
           f"결함 {tst['faults']}" + (": " + ", ".join(f"{k} {v}" for k, v in sorted(tg.items())) if tg else ""))

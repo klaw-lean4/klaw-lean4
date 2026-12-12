@@ -11,6 +11,9 @@ sys.path.insert(0, os.path.join(HERE, "..", "scripts"))
 import klawc, compare_build
 
 SAMPLE = os.path.join(HERE, "samples", "sample")
+# 견본을 더해도 깨지지 않게 기대 법령 수는 견본 XML 수로 센다 (#195)
+N_SAMPLE = len(glob.glob(os.path.join(SAMPLE, "*.xml")))
+assert N_SAMPLE > 0
 names = [n for n, _ in klawc.STAGES]
 assert names == ["prepare", "fast_unchanged", "parse", "resolve", "incremental", "check", "emit",
                  "tables", "sem", "norm_checks", "shards", "state"], names
@@ -35,7 +38,7 @@ try:
     assert stopped is None, stopped
     st = json.load(open(os.path.join(out, "build_stages.json"), encoding="utf-8"))
     assert [s["name"] for s in st["stages"]] == names and st["completed"] and st["stopped_at"] is None
-    assert "[1 parse] 4개 법령" in log, log
+    assert f"[1 parse] {N_SAMPLE}개 법령" in log, log
 
     # 무변경: 원문 해시만 보고 멈춘다
     b2 = klawc.Build(klawc.make_parser().parse_args(args))
@@ -56,7 +59,7 @@ try:
     # 단계 골라 돌리기: parse·resolve 만
     b3 = klawc.Build(klawc.make_parser().parse_args(["all", "--raw", src, "--out", os.path.join(tmp, "C"), "--no-lean"]))
     stopped, _ = quiet(klawc.run_build, b3, [s for s in klawc.STAGES if s[0] in ("prepare", "parse", "resolve")])
-    assert stopped is None and len(b3.laws) == 4 and b3.refs is not None and b3.faults is None
+    assert stopped is None and len(b3.laws) == N_SAMPLE and b3.refs is not None and b3.faults is None
     assert not os.path.exists(os.path.join(tmp, "C", "state.json"))
     # sem 없이 norm_checks 를 고르면 AttributeError 가 아니라 이유를 밝힌 오류로 멈춘다 (#83 리뷰)
     try:
