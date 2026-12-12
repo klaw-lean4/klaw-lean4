@@ -17,7 +17,7 @@
 import importlib.machinery, importlib.util, os, re, subprocess, sys, sysconfig
 from collections import defaultdict, Counter
 from functools import lru_cache
-import karith
+import karith, knorm
 
 # ================================================================ 1. clean
 # 개정 표지. 행정규칙 원문은 글자 사이를 띄우기도 한다: "<삭 제 2019. 1. 1.>", "<개 정>" (#6)
@@ -1016,10 +1016,18 @@ def furthest(chart, n):
             return k
     return 0
 
-def _parse_words(words, start):
+@lru_cache(maxsize=4096)
+def _noun_too(w):
+    """표(knorm)의 명사 목록에 있는 어절: 원래 품사에 명사를 더한다 (#273)."""
+    tp = tuple(sorted(set(_compute_tags(w)) | {("N", w)}))
+    return tp, tuple((_SYM_ID[tag], stem) for tag, stem in tp)
+
+
+def _parse_words(words, start, nouns=frozenset()):
     """어절 목록 → (ok, vals_or_best_k, trunc). C 확장이 있고 길이 한도(63) 이내면 C 확장으로, 아니면 파이썬 Earley 로."""
+    tagged = (lambda w: _noun_too(w) if w in nouns else _tags_cached(w)) if nouns else _tags_cached
     if _C_FAST is not None and len(words) < 64:
-        lat_ids = [_tags_cached(w)[1] for w in words]
+        lat_ids = [tagged(w)[1] for w in words]
         if hasattr(_C_FAST, "parse_eval"):
             return _C_FAST.parse_eval(lat_ids, _SYM_ID[start])
         ok, k_or_n, sym_nodes, item_nodes = _C_FAST.parse_dag(lat_ids, _SYM_ID[start])
@@ -1027,7 +1035,7 @@ def _parse_words(words, start):
             return False, k_or_n, False
         vals, trunc = _evaluate_dag(sym_nodes, item_nodes)
         return True, vals, trunc
-    lattice = [_tags_cached(w)[0] for w in words]
+    lattice = [tagged(w)[0] for w in words]
     chart, n = earley(lattice, start)
     if not parsed(chart, start, n):
         return False, furthest(chart, n), False
@@ -1082,7 +1090,7 @@ def analyze_clause(clause, ctx):
     words = pre.split()
     if len(words) > 60:
         return False, {**base, "rule": rule, "reason": "tooLong", "words": len(words)}
-    ok_p, vals_or_best, trunc = _parse_words(words, "S")
+    ok_p, vals_or_best, trunc = _parse_words(words, "S", ctx.get("nouns", frozenset()))
     if not ok_p:
         best = vals_or_best  # 실패 위치: 가장 길게 파싱된 접두사 끝
         return False, {**base, "rule": rule, "mod": mod, "reason": "grammar",
@@ -1111,12 +1119,51 @@ def rank(irs):
     return sorted(irs, key=lambda r: (r.get("n", 0), r.get("subj") is None, repr(r)))
 
 def analyze_item(text):
-    """호·목: 보통 명사구나 조건. 문장이면 문장으로."""
+    """호·목. 읽지 못하면 표기 규칙 표(knorm)로 바로잡아 한 번 더 읽는다 (#273)."""
     s = clean(text)
+    ok, res = _analyze_item(s)
+    if ok:
+        return ok, res
+    t, used, ctx = _fixed(s)
+    if not used:
+        return ok, res
+    ok2, res2 = _analyze_item(t, ctx)
+    return (True, {**res2, "norm": used}) if ok2 else (ok, res)
+
+
+def _fixed(s):
+    """표를 적용한 글, 쓴 규칙, 다시 읽을 때의 문맥(명사로도 읽을 어절)."""
+    t, used = knorm.TABLE.apply(s)
+    hit = frozenset(w for w in t.replace(",", " ").split() if w in knorm.TABLE.nouns)
+    return t, used + sorted("N:" + w for w in hit), {"nouns": hit}
+
+
+def _retry(cl, si, role):
+    """읽지 못한 절을 표기 규칙 표로 바로잡아 다시 읽는다. 전부 읽혔을 때만 결과를 준다 (#273).
+    바로잡으면 문장이 나뉠 수 있다('…없다．다만, …'). 문장 번호는 그대로 두고 절 번호만 잇는다: 이미 읽힌 문장의 번호를 바꾸지 않는다."""
+    t, used, ctx = _fixed(cl)
+    if not used:
+        return None
+    out = []
+    for sent in sentences(t):
+        r, m = role, PROVISO.match(sent)
+        if m:
+            r, sent = "proviso", sent[m.end():]
+        for c in clauses(sent):
+            ok, res = analyze_clause(c, ctx)
+            if not ok:
+                return None
+            res.update({"sent": si, "role": r, "text": c, "ok": True, "norm": used})
+            out.append(res)
+    return out
+
+
+def _analyze_item(s, ctx={}):
+    """호·목: 보통 명사구나 조건. 문장이면 문장으로. s 는 clean 을 거친 글."""
     if not s:
         return True, {"rule": "empty", "readings": 1, "ir": []}
     if _ITEM_END_RX.search(s) and lex_pred(lex_refs(s)[0]) is not None:
-        return analyze_clause(s.rstrip("."), {})
+        return analyze_clause(s.rstrip("."), ctx)
     arith = []
     s2, refs, aliases, excl, incl, other = lex_refs(s.rstrip(".;, "), arith)
     ax = arith_of(s, s2, arith)
@@ -1125,7 +1172,7 @@ def analyze_item(text):
         return True, {"rule": "refOnly", "readings": 1, "ir": [{"mod": "ITEM", "np": "", "refs": refs}], "refs": refs}
     if len(words) > 60:
         return False, {"reason": "tooLong", "refs": refs, **ax}
-    ok_p, vals_or_best, trunc = _parse_words(words, "ITEM")
+    ok_p, vals_or_best, trunc = _parse_words(words, "ITEM", ctx.get("nouns", frozenset()))
     if not ok_p:
         best = vals_or_best
         return False, {"reason": "itemGrammar", "refs": refs, **ax, "at": words[best] if best < len(words) else ""}
@@ -1171,6 +1218,12 @@ def analyze_text(text, article=False):
             role = "proviso"; sent = sent[m.end():]
         for ci, cl in enumerate(clauses(sent)):
             ok, res = analyze_clause(cl, {})
+            again = None if ok else _retry(cl, si, role)
+            if again:
+                for k, x in enumerate(again):
+                    x["clause"] = ci if k == 0 else 1000 * (ci + 1) + k  # 원래 절 번호와 겹치지 않게
+                out += again
+                continue
             res.update({"sent": si, "clause": ci, "role": role, "text": cl, "ok": ok})
             out.append(res)
     return out

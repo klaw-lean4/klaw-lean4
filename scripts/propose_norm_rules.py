@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+"""읽지 못한 문장에서 표기 규칙 갱신안을 받아 게이트로 거른다 (#273). 빌드가 부르지 않는 개발 도구다.
+
+    python3 scripts/propose_norm_rules.py propose --build OUT/law --work DIR [--limit N]   # LLM 에 물어 DIR/proposals.jsonl
+    python3 scripts/propose_norm_rules.py propose ... --no-llm                             # 빈도표만으로 낸 안(비교 기준)
+    python3 scripts/propose_norm_rules.py gate    --build OUT/law --work DIR [--accept]    # 게이트. --accept 면 ksem/norm_rules.json 에 쓴다
+
+LLM 은 OpenAI 호환 서버다. 주소와 토큰은 환경변수 OPENAI_BASE_URL, OPENAI_API_KEY 로만 받고 어디에도 남기지 않는다.
+LLM 은 안을 낼 뿐이다. 받아들이는 것은 아래 게이트이고, 빌드는 받아들인 표(데이터)만 읽는다.
+
+게이트:
+  1. knorm.why_not: 띄어쓰기·마침표·따옴표 말고는 글자가 같다(낱말·숫자·괄호를 바꾸는 안은 떨어진다)
+     명사는 활용형·조건 꼴이 아니다
+  2. 읽히는 문장의 증거: 명사는 '낱말+조사'('역할을')가 --min-noun 번 이상 나온다.
+     표기 규칙의 find 는 새로 읽히는 문장보다 흔하면 안 된다(흔한 표기를 '틀린 표기' 로 보는 안을 막는다)
+  3. 그 규칙 하나로 새로 읽히는 문장이 --min-gain 개 이상이다
+  4. 양상이 원문과 맞는다: 새로 읽힌 IR 의 양상이 허용인데 원문에 부정이 있는 것 등은 세어 떨어뜨린다
+물을 문장은 읽히는 문장의 어절 빈도표로 먼저 추린다(suspects): 명사 품사가 없는데 조사를 달고 쓰이는 낱말, 나누거나 붙이면 흔한 어절이 되는 곳.
+이미 읽히던 문장의 IR 은 바뀔 수 없다: 문장층은 읽지 못한 문장에만 표를 적용한다(ksem._retry, 시험 tests/test_norm_rules.py).
+"""
+import argparse, glob, hashlib, json, os, re, sys, unicodedata, urllib.request
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from multiprocessing import Pool
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "ksem"))
+import knorm, ksem
+
+JOSA = ("을", "를", "의", "에서", "에는", "으로")  # 관형형·부사 뒤에 붙지 않는 조사: 앞말이 명사라는 증거
+SCHEMA = {"type": "object", "required": ["rules", "nouns"], "properties": {"nouns": {"type": "array", "maxItems": 12, "items": {"type": "string"}}, "rules": {"type": "array", "maxItems": 12, "items": {
+    "type": "object", "required": ["find", "to"], "properties": {"find": {"type": "string"}, "to": {"type": "string"}}}}}}
+PROMPT = """다음은 대한민국 법령 문장 가운데 파서가 읽지 못한 것입니다. 두 가지만 찾으세요.
+
+[nouns] 문장에서 명사로 쓰였는데 관형어·부사·동사 활용형처럼 보이는 어절. 문장에 조사 없이 그대로 있는 어절이어야 합니다.
+예: "주식의 분할 또는 병합"의 "분할", "대학 간 역할 및 기능"의 "역할", "상호 또는 대표자의 변경"의 "상호"
+
+[rules] 띄어쓰기나 마침표·따옴표가 표준 표기와 다른 곳.
+- find: 문장에 있는 그대로의 짧은 글(한 어절에서 세 어절, 한글 두 자 이상). to: 바로잡은 글.
+- 글자를 바꾸거나 더하거나 빼지 마세요. 띄어쓰기와 마침표·따옴표만 바꿀 수 있습니다.
+- 숫자, 괄호, 쉼표는 건드리지 마세요. 고칠 곳이 없으면 빈 목록을 주세요.
+예: "신고하여야한다" → "신고하여야 한다", "허가하 여" → "허가하여", "아니 하다" → "아니하다"
+찾은 것이 없으면 빈 목록을 주세요.
+
+문장:
+"""
+
+
+def rows(build, want_ok):
+    for f in sorted(glob.glob(os.path.join(build, "sem", "*.jsonl"))):
+        with open(f, encoding="utf-8") as fh:
+            for line in fh:
+                if ('"ok": false' in line) == want_ok:
+                    continue
+                r = json.loads(line)
+                if bool(r.get("ok")) == want_ok and r.get("text"):
+                    yield r
+
+
+def failures(build, work):
+    """읽지 못한 문장(되풀이는 한 번, 몇 번 나왔는지 셈). 한 번 모으면 work 에 둔다."""
+    p = os.path.join(work, "failures.jsonl")
+    if not os.path.exists(p):
+        n, first = Counter(), {}
+        for r in rows(build, False):
+            n[r["text"]] += 1
+            first.setdefault(r["text"], r)
+        with open(p + ".tmp", "w", encoding="utf-8") as f:
+            for t, k in sorted(n.items(), key=lambda x: (-x[1], x[0])):
+                r = first[t]
+                f.write(json.dumps({"text": t, "count": k, "reason": r.get("reason"), "law": r.get("law"), "art": r.get("art"),
+                                    "unit": r.get("unit")}, ensure_ascii=False) + "\n")
+        os.replace(p + ".tmp", p)
+    return [json.loads(x) for x in open(p, encoding="utf-8")]
+
+
+def holds(rule, text):
+    """규칙이 이 문장에 걸리는가."""
+    if "noun" in rule:
+        return rule["noun"] in text.replace(",", " ").split()
+    return isinstance(rule.get("find"), str) and bool(rule["find"]) and rule["find"] in text
+
+
+def name(rule):
+    return "N:" + rule["noun"] if "noun" in rule else rule["find"]
+
+
+def bad_form(rule):
+    return knorm.why_not_noun(rule["noun"]) if "noun" in rule else knorm.why_not(rule["find"], rule["to"])
+
+
+class BadAnswer(Exception):
+    pass
+
+
+def ask(texts, model, cache):
+    """문장 묶음 → 규칙 안. 답은 cache 에 남겨 같은 묶음을 다시 묻지 않는다."""
+    body = PROMPT + "\n".join(f"{i + 1}. {t}" for i, t in enumerate(texts))
+    key = hashlib.sha256((model + body).encode()).hexdigest()[:24]
+    p = os.path.join(cache, key + ".json")
+    if os.path.exists(p):
+        return json.load(open(p, encoding="utf-8"))
+    req = urllib.request.Request(os.environ["OPENAI_BASE_URL"].rstrip("/") + "/chat/completions", data=json.dumps({
+        "model": model, "temperature": 0, "seed": 42, "max_tokens": 4000, "messages": [{"role": "user", "content": body}],
+        "response_format": {"type": "json_schema", "json_schema": {"name": "rules", "schema": SCHEMA, "strict": True}},
+    }).encode(), headers={"Content-Type": "application/json", "Authorization": "Bearer " + os.environ.get("OPENAI_API_KEY", "")})
+    with urllib.request.urlopen(req, timeout=300) as res:
+        text = json.load(res)["choices"][0]["message"].get("content") or ""
+    try:
+        ans = json.loads(text)
+        got = [{"find": r["find"], "to": r["to"]} for r in ans["rules"]] + [{"noun": w} for w in ans["nouns"] if isinstance(w, str)]
+    except (ValueError, KeyError, TypeError):
+        raise BadAnswer  # 길이에서 잘린 답 등. '안이 없음' 과 섞이지 않게 실패로 세고 남기지 않는다
+    with open(p + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(got, f, ensure_ascii=False)
+    os.replace(p + ".tmp", p)
+    return got
+
+
+def _words(files):
+    c = Counter()
+    for f in files:
+        with open(f, encoding="utf-8") as fh:
+            for line in fh:
+                if '"ok": true' in line:
+                    c.update((json.loads(line).get("text") or "").split())
+    return c
+
+
+def vocab(build, work, jobs):
+    """읽히는 문장의 어절 빈도. 한 번 세면 work 에 둔다."""
+    p = os.path.join(work, "vocab.json")
+    if not os.path.exists(p):
+        files, c = sorted(glob.glob(os.path.join(build, "sem", "*.jsonl"))), Counter()
+        with Pool(jobs) as pool:
+            for x in pool.imap_unordered(_words, [files[i:i + 200] for i in range(0, len(files), 200)]):
+                c.update(x)
+        with open(p + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(c, f, ensure_ascii=False)
+        os.replace(p + ".tmp", p)
+    return Counter(json.load(open(p, encoding="utf-8")))
+
+
+def noun_uses(v, w):
+    return sum(v[w + j] for j in JOSA)
+
+
+def suspects(text, v, min_noun):
+    """이 문장에서 표기나 품사를 잘못 읽었을 만한 곳 → 규칙 모양. 빈도표만 본다."""
+    out, ws = [], text.replace(",", " ").split()
+    for w in ws:
+        if not knorm.why_not_noun(w) and all(t != "N" for t, _ in ksem._tags_cached(w)[0]) and noun_uses(v, w) >= min_noun:
+            out.append({"noun": w})
+    for w in ws:  # 붙은 어절: 말뭉치에 거의 없고, 나누면 둘 다 흔하다
+        if len(w) >= 4 and v[w] < 3 and re.fullmatch(r"[가-힣]+", w):
+            cut = max(range(2, len(w) - 1), key=lambda i: min(v[w[:i]], v[w[i:]]))
+            if min(v[w[:cut]], v[w[cut:]]) >= 300:
+                out.append({"find": w, "to": w[:cut] + " " + w[cut:]})
+    for x, y in zip(ws, ws[1:]):  # 끊긴 어절: 붙이면 흔하고, 한쪽은 홀로 거의 쓰이지 않는다
+        if re.fullmatch(r"[가-힣]+", x + y) and v[x + y] >= 100 and min(v[x], v[y]) < 5 and x + " " + y in text:
+            out.append({"find": x + " " + y, "to": x + y})
+    for ch in sorted(set(re.findall(r"(?<=[가-힣])[\uff01-\uff5e]", text))):
+        out.append({"find": ch, "to": ". " if ch == "．" else unicodedata.normalize("NFKC", ch)})
+    return out
+
+
+def propose(a):
+    cache = os.path.join(a.work, "answers")
+    os.makedirs(cache, exist_ok=True)
+    fs = [f for f in failures(a.build, a.work) if 8 <= len(f["text"]) <= 300 and not re.search(r"[─-╿]|\[수식\]", f["text"])]
+    v, picked, hints = vocab(a.build, a.work, a.jobs), [], {}
+    for f in fs:  # 같은 낱말·표기는 문장 둘까지만 묻는다
+        new = [x for x in suspects(f["text"], v, a.min_noun) if len(hints.get(name(x), ())) < 2]
+        for x in new:
+            hints.setdefault(name(x), []).append((x, f))
+        if new:
+            picked.append(f)
+    print(f"[propose] 읽지 못한 글 {len(fs)}개에서 의심되는 곳 {len(hints)}가지, 물을 문장 {len(picked)}개", flush=True)
+    if a.no_llm:
+        with open(os.path.join(a.work, "proposals.jsonl"), "w", encoding="utf-8") as f:
+            for k in sorted(hints):
+                x, src = hints[k][0]
+                f.write(json.dumps({**x, "by": "vocab", "src": {q: src[q] for q in ("law", "art", "text")}}, ensure_ascii=False) + "\n")
+        return 0
+    fs = picked[: a.limit] if a.limit else picked
+    batches = [fs[i:i + a.batch] for i in range(0, len(fs), a.batch)]
+    found, errors, done = defaultdict(list), 0, 0
+
+    def one(b):
+        try:
+            return b, ask([f["text"] for f in b], a.model, cache), None
+        except (OSError, BadAnswer) as e:
+            return b, [], type(e).__name__  # 주소가 든 메시지는 남기지 않는다
+    with ThreadPoolExecutor(a.parallel) as ex:
+        for b, got, err in ex.map(one, batches):
+            done += 1
+            errors += bool(err)
+            for r in got:
+                src = next((f for f in b if holds(r, f["text"])), None)
+                if src:  # 문장에 없는 글을 지어낸 안은 버린다
+                    found[json.dumps(r, ensure_ascii=False)].append(src)
+            if done % 50 == 0:
+                print(f"[propose] 묶음 {done}/{len(batches)}, 안 {len(found)}개, 실패 {errors}", flush=True)
+    with open(os.path.join(a.work, "proposals.jsonl"), "w", encoding="utf-8") as f:
+        for r, src in sorted(found.items(), key=lambda x: (-len(x[1]), x[0])):
+            f.write(json.dumps({**json.loads(r), "by": a.model, "src": {k: src[0][k] for k in ("law", "art", "text")}}, ensure_ascii=False) + "\n")
+    print(f"[propose] 문장 {len(fs)}, 묶음 {len(batches)}, 답을 못 받은 묶음 {errors}, 서로 다른 안 {len(found)}")
+    return 1 if errors else 0
+
+
+NEG_RX = re.compile(r"없|아니|않|못|금지")
+
+
+def _try(task):
+    """규칙 하나를 실패 문장들에 적용. 새로 읽힌 (문장, 건수, 양상들)."""
+    rule, texts = task
+    knorm.TABLE = knorm.Table([], [rule]) if "noun" in rule else knorm.Table([rule])
+    out = []
+    for text, unit, count in texts:
+        res = [ksem.analyze_item(text)[1]] if unit in ("item", "mok") and ksem.analyze_item(text)[0] else \
+            [] if unit in ("item", "mok") else ksem.analyze_text(text)
+        if res and all(r.get("ok", True) for r in res) and any(r.get("norm") for r in res):
+            out.append((text, count, sorted({i.get("mod") for r in res for i in r.get("ir", [])})))
+    return name(rule), out
+
+
+def judge(props, fails, seen_ok, min_gain, min_noun, jobs):
+    """안마다 (받음?, 까닭, 새로 읽힌 문장). 순서가 정해져 있어 같은 입력이면 같은 결과."""
+    verdict, todo, seen = [], [], {}
+    for p in props:
+        why = bad_form(p)
+        if not why and name(p) in seen:
+            why = "같은 규칙이 이미 있음"
+        if not why and "noun" in p and seen_ok[name(p)] < min_noun:
+            why = "읽히는 문장에서 명사로 쓰인 증거가 모자람"
+        if why:
+            verdict.append((p, why, []))
+            continue
+        seen[name(p)] = p
+        texts = [(f["text"], f["unit"], f["count"]) for f in fails if holds(p, f["text"])]
+        todo.append((p, texts))
+    with Pool(jobs) as pool:
+        got = dict(pool.imap_unordered(_try, todo, chunksize=4))
+    for p, _ in todo:
+        new = got[name(p)]
+        gain, why = sum(n for _, n, _ in new), None
+        bad = [t for t, _, mods in new if "PERM" in mods and len(mods) == 1 and NEG_RX.search(t[-12:])]
+        if gain < min_gain:
+            why = f"새로 읽히는 문장이 {gain}개"
+        elif bad:
+            why = "부정이 있는 문장이 허용으로 읽힘"
+        elif "find" in p and len(p["find"]) > 1 and seen_ok[name(p)] > gain:
+            why = f"이미 읽히는 문장에 더 흔한 표기({seen_ok[name(p)]}회)"
+        verdict.append((p, why, new))
+    return verdict
+
+
+def still_failing(f):
+    """지금 문법(표 없이)으로도 읽지 못하는가. 기준 빌드가 옛 문법이면 이미 고쳐진 문장이 섞여 있다."""
+    knorm.TABLE = knorm.Table([])
+    if f["unit"] in ("item", "mok"):
+        return not ksem.analyze_item(f["text"])[0]
+    return any(not r["ok"] for r in ksem.analyze_text(f["text"]))
+
+
+def evidence(build, props, v):
+    """읽히는 문장에서: 명사는 '낱말+조사' 어절 수(빈도표), 표기 규칙은 find 가 나온 문장 수."""
+    n = Counter({name(p): noun_uses(v, p["noun"]) for p in props if "noun" in p})
+    finds = [p["find"] for p in props if "find" in p]
+    one = [f for f in finds if " " not in f]      # 한 어절은 빈도표로 된다
+    n.update({f: v[f] for f in one})
+    # 여러 어절: 가장 드문 어절의 빈도가 위 한계다. 그것이 작으면 말뭉치를 다시 훑지 않는다
+    cap = {f: min(v[w] for w in f.split()) for f in finds if " " in f}
+    n.update({f: k for f, k in cap.items() if k < 5})
+    many = [f for f, k in cap.items() if k >= 5]
+    if many:
+        rx = re.compile("|".join(re.escape(f) for f in sorted(many, key=lambda x: (-len(x), x))))
+        for r in rows(build, True):
+            n.update(set(rx.findall(r["text"])))
+    return n
+
+
+def gate(a):
+    have, have_n = knorm.load()
+    known = {name(r) for r in have + have_n}
+    props = [json.loads(x) for x in open(a.proposals or os.path.join(a.work, "proposals.jsonl"), encoding="utf-8")]
+    props = [p for p in props if name(p) not in known]
+    fails = failures(a.build, a.work)
+    fails = [f for f in fails if any(holds(p, f["text"]) for p in props if not bad_form(p))]
+    with Pool(a.jobs) as pool:
+        fails = [f for f, bad in zip(fails, pool.map(still_failing, fails, chunksize=200)) if bad]
+    verdict = judge(props, fails, evidence(a.build, [p for p in props if not bad_form(p)], vocab(a.build, a.work, a.jobs)), a.min_gain, a.min_noun, a.jobs)
+    good = [p for p, why, _ in verdict if not why]
+    with open(os.path.join(a.work, "verdict.jsonl"), "w", encoding="utf-8") as f:
+        for p, why, new in verdict:
+            f.write(json.dumps({"rule": name(p), "to": p.get("to"), "ok": not why, "why": why, "gain": sum(n for _, n, _ in new),
+                                "examples": [t for t, _, _ in new[:3]]}, ensure_ascii=False) + "\n")
+    texts = {t: n for _, why, new in verdict if not why for t, n, _ in new}
+    print(f"[gate] 안 {len(props)}개, 받음 {len(good)}개, 새로 읽히는 문장 {sum(texts.values())}건(서로 다른 글 {len(texts)}). 떨어진 까닭:",
+          dict(Counter(re.sub(r"[\d]+", "N", w) for _, w, _ in verdict if w)))
+    if a.accept and good:
+        row = lambda p: {k: p[k] for k in ("find", "to", "noun", "by", "src") if k in p}
+        rules = sorted(have + [row(p) for p in good if "find" in p], key=lambda r: r["find"])
+        nouns = sorted(have_n + [row(p) for p in good if "noun" in p], key=lambda r: r["noun"])
+        dump = lambda xs: "".join("\n" + json.dumps(x, ensure_ascii=False) + ("," if i + 1 < len(xs) else "") for i, x in enumerate(xs))
+        with open(knorm.PATH, "w", encoding="utf-8") as f:
+            f.write('{"rules": [' + dump(rules) + '\n], "nouns": [' + dump(nouns) + "\n]}\n")
+        knorm.load()
+        print(f"[gate] {os.path.relpath(knorm.PATH, ROOT)} 에 {len(good)}개를 더함. scripts/check.sh 와 전체 빌드로 확인하세요")
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="읽지 못한 문장 → 표기 규칙 갱신안 → 게이트 (#273)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("propose", "gate"):
+        p = sub.add_parser(name)
+        p.add_argument("--build", required=True, help="klawc 빌드 출력(sem/ 이 있는 폴더)")
+        p.add_argument("--work", required=True, help="중간 결과 폴더(저장소 밖)")
+        p.add_argument("--jobs", type=int, default=2)
+        p.add_argument("--min-noun", type=int, default=20, help="읽히는 문장에서 '낱말+조사' 가 나와야 하는 수")
+        if name == "propose":
+            p.add_argument("--no-llm", action="store_true", help="LLM 없이 빈도표의 의심 목록을 그대로 안으로 낸다")
+            p.add_argument("--model", default="gemma-e4b")
+            p.add_argument("--limit", type=int, default=0, help="물어볼 문장 수, 자주 나온 것부터 (0 이면 전부)")
+            p.add_argument("--batch", type=int, default=8)
+            p.add_argument("--parallel", type=int, default=4)
+        else:
+            p.add_argument("--proposals", default="", help="proposals.jsonl 대신 쓸 파일(사람이 쓴 안도 같은 형식)")
+            p.add_argument("--min-gain", type=int, default=2, help="새로 읽혀야 하는 문장 수")
+            p.add_argument("--accept", action="store_true")
+    a = ap.parse_args(argv)
+    os.makedirs(a.work, exist_ok=True)
+    return (propose if a.cmd == "propose" else gate)(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

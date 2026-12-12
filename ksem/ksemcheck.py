@@ -49,7 +49,8 @@ import analysis
 SEM_FORMAT = b"sem-format-2"
 _C_FAST_SRC = os.path.join(HERE, "_ksem_fast.c")
 _C_FAST_BYTES = open(_C_FAST_SRC, "rb").read() if os.path.exists(_C_FAST_SRC) else b""
-VERSION = hashlib.sha256(open(os.path.join(HERE, "ksem.py"), "rb").read() + _C_FAST_BYTES + SEM_FORMAT).hexdigest()[:16]
+_NORM_BYTES = b"".join(open(os.path.join(HERE, f), "rb").read() for f in ("knorm.py", "norm_rules.json"))  # 표기 규칙 표도 문법이다 (#273)
+VERSION = hashlib.sha256(open(os.path.join(HERE, "ksem.py"), "rb").read() + _C_FAST_BYTES + _NORM_BYTES + SEM_FORMAT).hexdigest()[:16]
 REC_VERSION = hashlib.sha256(
     open(os.path.abspath(__file__), "rb").read() + open(os.path.join(HERE, "knp.py"), "rb").read()
 ).hexdigest()[:16]
