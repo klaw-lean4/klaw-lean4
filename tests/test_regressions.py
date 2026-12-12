@@ -24,6 +24,12 @@ assert _r["calc"][0]["expr"][1] == ["var", "한도금액"] and _r["paren_arith"]
 # '나'는 '또는', '와'는 '및'
 assert ksem.analyze_text("사업자나 근로자는 신고하여야 한다")[0]["ir"][0]["subj"] == "(사업자 또는 근로자)"
 assert ksem.analyze_text("사업자와 근로자는 신고하여야 한다")[0]["ir"][0]["subj"] == "(사업자 및 근로자)"
+# '…에도 또한 같다'의 '또한'은 부사다. 접속어로 읽으면 앞부분이 접속어로 끝나 늘 문법 실패였다 (#192). '또한'을 뺀 문장과 IR 이 같아야 한다
+for _t in ("이를 변경하려는 경우에도 또한 같다.", "공증담당영사의 이동이 있을 때에도 또한 같다."):
+    _a, _b = ksem.analyze_text(_t)[0], ksem.analyze_text(_t.replace(" 또한", ""))[0]
+    assert _a["ok"] and _a["ir"] == _b["ir"] and _a["rule"] == "same_also", (_t, _a)
+# '또한'이 문장 끝 '같다' 바로 앞이 아니면 그대로 접속어다: 이 규칙은 다른 문장을 바꾸지 않는다
+assert ksem.lex_pred("갑은 또한 을과 같다")[0] == "same"
 # 들여쓴 행정규칙 본문도 항을 잃지 않는다
 assert [(a["code"], len(a["paras"])) for a in klawc.articles_from_text("\n  제2조(보존) ① 가.\n② 나.")] == [(2000, 2)]
 # 「」 없이 쓴 행정규칙 이름('…운영지침 제6조')은 말뭉치의 이름과 완전히 같을 때 그 문서로 잇는다 (#53)
