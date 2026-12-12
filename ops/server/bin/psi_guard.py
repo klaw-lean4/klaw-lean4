@@ -54,6 +54,9 @@ class Thresholds:
     # 되돌림 문턱: 경보 문턱의 절반 아래, 가용은 경보 문턱 + 2GB 위
     calm_ratio: float = 0.5
     calm_avail_extra_mb: int = 2048
+    # 가용 메모리가 이보다 많으면 PSI 만으로는 올리지 않는다. 넉넉할 때의 PSI 는 페이지 캐시 회수·느린 디스크에서
+    # 잠깐 튀는 값이라, 이것으로 올렸다 내렸다 하면 경보가 깜빡인다(2026-12-12: 가용 40GB 에서 full 7%로 crit).
+    psi_gate_avail_mb: int = 16384
 
 
 def parse_pressure(text: str) -> tuple[float, float]:
@@ -79,9 +82,10 @@ def parse_meminfo(text: str) -> int:
 
 
 def raw_level(s: Sample, t: Thresholds) -> str:
-    if s.full_avg10 > t.crit_full or s.available_mb < t.crit_avail_mb:
+    psi = s.available_mb < t.psi_gate_avail_mb
+    if (psi and s.full_avg10 > t.crit_full) or s.available_mb < t.crit_avail_mb:
         return "crit"
-    if s.some_avg10 > t.warn_some or s.available_mb < t.warn_avail_mb:
+    if (psi and s.some_avg10 > t.warn_some) or s.available_mb < t.warn_avail_mb:
         return "warn"
     return "ok"
 
@@ -120,10 +124,12 @@ def user_cgroup_root() -> Path:
 
 
 def set_frozen(rel: str, frozen: bool, dry: bool, root: Path | None = None) -> tuple[bool, str]:
-    """(성공 여부, 기록 문장). 대상 cgroup이 없으면(유닛이 안 돌고 있음) 실패로 돌려준다."""
+    """(성공 여부, 기록 문장). 대상 cgroup이 없으면(지금 도는 일이 없음) 할 일이 없으므로 건너뛴다."""
     path = (root or user_cgroup_root()) / rel / "cgroup.freeze"
     if dry:
         return True, f"(dry) {path} <- {int(frozen)}"
+    if not path.parent.is_dir():
+        return False, f"{rel} 없음(도는 일 없음), 건너뜀"
     try:
         path.write_text("1" if frozen else "0")
         return True, f"{rel} {'멈춤' if frozen else '풀림'}"
