@@ -1,7 +1,7 @@
 //! ksem.py IR 단계: `arith_of`, `ir_from_elems`, `analyze_clause`, `analyze_item`, `rank`, `analyze_text`.
 //! 결과는 파이썬 dict 와 키·키 순서·값·형이 같은 `V` 입니다.
 use crate::dict;
-use crate::eval::{self, Kw, Parse, Store, Vid, CV};
+use crate::eval::{self, Kw, Parse, Pooled, Store, Vid, CV};
 use crate::grammar::compute_tags;
 use crate::karith;
 use crate::lexer::{self, clauses, clean, lex_pred, lex_refs, sentences, FORMULA_ONLY, PROVISO};
@@ -156,9 +156,10 @@ pub fn analyze_clause(clause: &str) -> (bool, V) {
         return (false, with(&base, vec![("rule", V::s(p.rule)), ("reason", V::s("tooLong")), ("words", V::i(words.len() as i64))]));
     }
     let lat = lattice(&words);
-    let mut st = Store::new();
-    let k = Kw::new(&mut st);
-    let (vals, trunc) = match eval::parse_eval(&mut st, &k, &lat, "S") {
+    let mut pool = eval::Pooled::take();
+    let Pooled { st, k } = &mut pool;
+    let (st, k): (&mut Store, &Kw) = (st, k);
+    let (vals, trunc) = match eval::parse_eval(st, k, &lat, "S") {
         Parse::No(best) => {
             let (at, tags) = if best < words.len() {
                 let mut t: Vec<&str> = lat[best].iter().map(|x| x.0).collect();
@@ -175,7 +176,7 @@ pub fn analyze_clause(clause: &str) -> (bool, V) {
     let mut irs: Vec<Ir> = Vec::new();
     let mut seen = HashSet::new();
     for CV { cost, vid } in vals {
-        let mut ir = ir_from_elems(&mut st, &k, vid, p.mode, &p.verb, &p.deleg);
+        let mut ir = ir_from_elems(st, k, vid, p.mode, &p.verb, &p.deleg);
         ir.cost = cost as i64;
         let key = (ir.mode.clone(), ir.subj.clone(), ir.obj.clone(), ir.verb.clone(), ir.conds.clone(), ir.excs.clone(),
             ir.args.clone(), ir.deleg.clone());
@@ -246,9 +247,10 @@ pub fn analyze_item(text: &str) -> (bool, V) {
         return (false, withax(vec![("reason", V::s("tooLong")), ("refs", refs)], vec![]));
     }
     let lat = lattice(&words);
-    let mut st = Store::new();
-    let k = Kw::new(&mut st);
-    let (vals, trunc) = match eval::parse_eval(&mut st, &k, &lat, "ITEM") {
+    let mut pool = eval::Pooled::take();
+    let Pooled { st, k } = &mut pool;
+    let (st, k): (&mut Store, &Kw) = (st, k);
+    let (vals, trunc) = match eval::parse_eval(st, k, &lat, "ITEM") {
         Parse::No(best) => {
             let at = if best < words.len() { words[best] } else { "" };
             return (false, withax(vec![("reason", V::s("itemGrammar")), ("refs", refs)], vec![("at", V::s(at))]));
@@ -266,11 +268,11 @@ pub fn analyze_item(text: &str) -> (bool, V) {
         let kx = st.elems(vid).expect("ITEM 값").to_vec();
         let (kind, x) = (kx[0], kx[1]);
         let (uk, ir) = if kind == item_np {
-            let np = np_string(&mut st, &k, x);
+            let np = np_string(st, k, x);
             (format!("np\u{0}{np}"), dict! {"mod" => V::s("ITEM"), "np" => V::s(&np)})
         } else if kind == item_cond {
             let x1 = st.elems(x).expect("Cond 값")[1];
-            let cd = np_string(&mut st, &k, x1);
+            let cd = np_string(st, k, x1);
             (format!("cond\u{0}{cd}"), dict! {"mod" => V::s("ITEM"), "cond" => V::s(&cd)})
         } else {
             let es = st.elems(x).expect("Elems 값").to_vec();
@@ -280,7 +282,7 @@ pub fn analyze_item(text: &str) -> (bool, V) {
                 let mut sb = String::new();
                 match two {
                     Some(e1) => {
-                        assert!(eval::arg_text(&mut st, &k, &mut sb, e1), "arg_text 실패");
+                        assert!(eval::arg_text(st, k, &mut sb, e1), "arg_text 실패");
                     }
                     None => {
                         st.put_str(&mut sb, e, false);

@@ -211,8 +211,30 @@ pub fn sub_fn<F: FnMut(&fancy_regex::Captures) -> String>(rx: &fancy_regex::Rege
     out
 }
 
+/// 고정 글로 바꾸는 `rx.sub(rep, s, count)`. 묶음이 필요 없으므로 `find_iter` 를 쓴다(일치 자리는 `captures` 와
+/// 같고, 뒤보기 없는 정규식은 더 빠른 DFA 로 찾는다).
 pub fn sub(rx: &fancy_regex::Regex, s: &str, rep: &str, count: usize) -> String {
-    sub_fn(rx, s, count, |_| rep.to_string())
+    sub_m(rx, s, count, |_| rep.to_string())
+}
+
+/// `sub_fn` 과 같되 바꿀 함수가 일치 전체만 본다.
+pub fn sub_m<F: FnMut(&fancy_regex::Match) -> String>(rx: &fancy_regex::Regex, s: &str, count: usize, mut f: F) -> String {
+    let mut out = String::new();
+    let mut last = 0;
+    let mut n = 0;
+    for m in rx.find_iter(s) {
+        let m = m.expect("정규식 실행");
+        debug_assert!(m.end() > m.start(), "빈 일치");
+        out.push_str(&s[last..m.start()]);
+        out.push_str(&f(&m));
+        last = m.end();
+        n += 1;
+        if count != 0 && n >= count {
+            break;
+        }
+    }
+    out.push_str(&s[last..]);
+    out
 }
 
 // ---------------------------------------------------------------- JSON 값 (삽입 순서 dict)

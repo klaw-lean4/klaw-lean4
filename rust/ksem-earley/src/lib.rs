@@ -55,6 +55,10 @@ pub struct Grammar {
     pub args_sym: Option<usize>,
     pub by_lhs: Vec<Vec<usize>>,
     pub limits: Limits,
+    /// 규칙마다 (규칙, 점) 칸의 시작 자리. 규칙 `ri` 의 점 `d` 는 `dot_off[ri] + d` 이고, 칸 수는 `dots` 다.
+    /// 우변 길이만큼만 칸을 두어 차트 표가 `max_rhs + 1` 배로 커지지 않게 한다.
+    dot_off: Vec<usize>,
+    dots: usize,
 }
 
 impl Grammar {
@@ -86,7 +90,13 @@ impl Grammar {
             }
             by_lhs[r.lhs].push(ri);
         }
-        Ok(Grammar { num_syms, nonterm, nullable, rules, elems_sym, args_sym, by_lhs, limits })
+        let mut dot_off = Vec::with_capacity(rules.len());
+        let mut dots = 0;
+        for r in &rules {
+            dot_off.push(dots);
+            dots += r.rhs.len() + 1;
+        }
+        Ok(Grammar { num_syms, nonterm, nullable, rules, elems_sym, args_sym, by_lhs, limits, dot_off, dots })
     }
 
     #[inline]
@@ -110,7 +120,70 @@ pub struct Item {
     pub ri: usize,
     pub dot: usize,
     pub org: usize,
-    pub bps: Vec<BackPtr>,
+    /// 역포인터 목록(차트의 판 `Chart::bps` 에 이은 목록의 처음과 끝, 없으면 `NIL`).
+    bp_head: u32,
+    bp_tail: u32,
+}
+
+const NIL: u32 = u32::MAX;
+
+/// 세대 번호를 붙인 칸 표. 문장마다 표 전체를 다시 채우지 않고, 세대가 지금과 다른 칸은 빈 칸으로 본다.
+/// 스레드마다 하나씩 두고 다시 쓴다(`take`/`give`).
+///
+/// 칸은 `u32` 하나에 (세대, 값)을 담는다. 값은 표 칸 수보다 작으므로(항목 번호 ≤ 칸 수) 아래 `id_bits` 비트에,
+/// 세대는 나머지 비트에 둔다. C판 상한(규칙 256, 우변 5, 어절 63)에서 칸 수는 2^24 아래라 늘 24비트다.
+/// 세대가 한 바퀴 돌거나 `id_bits` 가 바뀌면 표를 0으로 비운다.
+struct Stamped {
+    cells: Vec<u32>,
+    gen: u32,
+    id_bits: u32,
+}
+
+impl Stamped {
+    /// `size` 칸 이상인 빈 표(세대를 하나 올림). 넣을 값은 `size` 보다 작아야 한다.
+    fn take(pool: &'static std::thread::LocalKey<std::cell::RefCell<Option<Stamped>>>, size: usize) -> Stamped {
+        let mut t = pool.with(|p| p.borrow_mut().take()).unwrap_or(Stamped { cells: Vec::new(), gen: 0, id_bits: 24 });
+        let need = (usize::BITS - size.leading_zeros()).max(24);
+        assert!(need <= 31, "표가 너무 큼: {size}");
+        if need != t.id_bits {
+            t.cells.iter_mut().for_each(|c| *c = 0);
+            t.id_bits = need;
+            t.gen = 0;
+        }
+        t.gen += 1;
+        if t.gen >> (32 - t.id_bits) != 0 {
+            t.cells.iter_mut().for_each(|c| *c = 0);
+            t.gen = 1;
+        }
+        if t.cells.len() < size {
+            t.cells.resize(size, 0);
+        }
+        t
+    }
+    fn give(self, pool: &'static std::thread::LocalKey<std::cell::RefCell<Option<Stamped>>>) {
+        pool.with(|p| {
+            let mut p = p.borrow_mut();
+            if p.as_ref().map_or(true, |o| o.cells.len() <= self.cells.len()) {
+                *p = Some(self);
+            }
+        });
+    }
+    #[inline]
+    fn get(&self, i: usize) -> Option<u32> {
+        let v = self.cells[i];
+        if v >> self.id_bits == self.gen { Some(v & ((1 << self.id_bits) - 1)) } else { None }
+    }
+    #[inline]
+    fn set(&mut self, i: usize, x: u32) {
+        debug_assert!(x >> self.id_bits == 0);
+        self.cells[i] = (self.gen << self.id_bits) | x;
+    }
+}
+
+thread_local! {
+    static SLOT_POOL: std::cell::RefCell<Option<Stamped>> = const { std::cell::RefCell::new(None) };
+    static SYM_POOL: std::cell::RefCell<Option<Stamped>> = const { std::cell::RefCell::new(None) };
+    static ITEM_POOL: std::cell::RefCell<Option<Stamped>> = const { std::cell::RefCell::new(None) };
 }
 
 /// 인식이 끝난 차트. 항목 번호는 삽입 순서입니다.
@@ -118,21 +191,44 @@ pub struct Chart<'g> {
     pub g: &'g Grammar,
     pub n: usize,
     pub items: Vec<Item>,
-    slots: Vec<i32>,
+    slots: Option<Stamped>,
+    /// 모든 항목의 역포인터 판: (역포인터, 같은 항목의 다음 자리)
+    bp: Vec<(BackPtr, u32)>,
+}
+
+impl Drop for Chart<'_> {
+    fn drop(&mut self) {
+        if let Some(t) = self.slots.take() {
+            t.give(&SLOT_POOL);
+        }
+    }
 }
 
 impl<'g> Chart<'g> {
     #[inline]
     fn code(&self, k: usize, ri: usize, dot: usize, org: usize) -> usize {
-        let n1 = self.n + 1;
-        let r1 = self.g.limits.max_rhs + 1;
-        ((k * self.g.rules.len() + ri) * r1 + dot) * n1 + org
+        (k * (self.n + 1) + org) * self.g.dots + self.g.dot_off[ri] + dot
+    }
+
+    /// 항목 `id` 의 역포인터들(넣은 순서, 중복 없음).
+    pub fn bps(&self, id: usize) -> impl Iterator<Item = BackPtr> + '_ {
+        let mut at = self.items[id].bp_head;
+        std::iter::from_fn(move || {
+            if at == NIL {
+                return None;
+            }
+            let (b, nx) = self.bp[at as usize];
+            at = nx;
+            Some(b)
+        })
     }
 
     /// 항목 `(ri, dot, org)`가 위치 `k`에 있으면 그 번호.
     pub fn slot(&self, k: usize, ri: usize, dot: usize, org: usize) -> Option<usize> {
-        let v = self.slots[self.code(k, ri, dot, org)];
-        if v < 0 { None } else { Some(v as usize) }
+        if dot > self.g.rules[ri].rhs.len() {
+            return None;
+        }
+        self.slots.as_ref().unwrap().get(self.code(k, ri, dot, org)).map(|v| v as usize)
     }
 
     fn complete_at(&self, sym: usize, i: usize, j: usize) -> bool {
@@ -166,10 +262,13 @@ impl<'g> Builder<'g> {
     fn add(&mut self, k: usize, ri: usize, dot: usize, org: usize, bp: Option<BackPtr>,
            agenda: Option<&mut Vec<usize>>) -> usize {
         let code = self.chart.code(k, ri, dot, org);
-        let id = if self.chart.slots[code] < 0 {
+        let slots = self.chart.slots.as_mut().unwrap();
+        let id = if let Some(v) = slots.get(code) {
+            v as usize
+        } else {
             let id = self.chart.items.len();
-            self.chart.items.push(Item { k, ri, dot, org, bps: Vec::new() });
-            self.chart.slots[code] = id as i32;
+            slots.set(code, id as u32);
+            self.chart.items.push(Item { k, ri, dot, org, bp_head: NIL, bp_tail: NIL });
             let rhs = &self.chart.g.rules[ri].rhs;
             if dot < rhs.len() && self.chart.g.is_nonterm(rhs[dot]) {
                 self.waits[k][rhs[dot]].push(id);
@@ -178,13 +277,19 @@ impl<'g> Builder<'g> {
                 a.push(id);
             }
             id
-        } else {
-            self.chart.slots[code] as usize
         };
         if let Some(b) = bp {
-            let bps = &mut self.chart.items[id].bps;
-            if !bps.contains(&b) {
-                bps.push(b);
+            // 항목마다 따로 할당하지 않고 차트 하나의 판에 이은 목록으로 둔다(넣은 순서 그대로).
+            if !self.chart.bps(id).any(|x| x == b) {
+                let at = self.chart.bp.len() as u32;
+                self.chart.bp.push((b, NIL));
+                let it = &mut self.chart.items[id];
+                if it.bp_tail == NIL {
+                    it.bp_head = at;
+                } else {
+                    self.chart.bp[it.bp_tail as usize].1 = at;
+                }
+                it.bp_tail = at;
             }
         }
         id
@@ -221,9 +326,9 @@ pub fn recognize_with<'g>(g: &'g Grammar, lattice: &[Vec<usize>], start: usize, 
     if !prune {
         suffix = vec![u64::MAX; n + 1];
     }
-    let size = (n + 1) * g.rules.len() * (g.limits.max_rhs + 1) * (n + 1);
+    let size = (n + 1) * (n + 1) * g.dots;
     let mut b = Builder {
-        chart: Chart { g, n, items: Vec::new(), slots: vec![-1; size] },
+        chart: Chart { g, n, items: Vec::new(), slots: Some(Stamped::take(&SLOT_POOL, size)), bp: Vec::new() },
         waits: vec![vec![Vec::new(); g.num_syms]; n + 1],
     };
 
@@ -317,15 +422,28 @@ pub struct Dag {
 
 /// `py_parse_dag`와 같은 순서로 시작 기호에서 닿는 노드만 꺼냅니다.
 pub fn extract_dag(c: &Chart, start: usize) -> Dag {
-    use std::collections::HashMap;
     let g = c.g;
+    let n1 = c.n + 1;
+    // (기호, i, j) → 기호 노드 번호, 차트 항목 번호 → 항목 노드 번호. 세대 표라 비우는 비용이 없다.
+    let mut sym_map = Stamped::take(&SYM_POOL, g.num_syms * n1 * n1);
+    let mut item_map = Stamped::take(&ITEM_POOL, c.items.len());
+    let skey = |sym: usize, i: usize, j: usize| (sym * n1 + i) * n1 + j;
     let mut sym_q: Vec<(usize, usize, usize)> = vec![(start, 0, c.n)];
-    let mut sym_map: HashMap<(usize, usize, usize), usize> = HashMap::new();
-    sym_map.insert((start, 0, c.n), 0);
+    sym_map.set(skey(start, 0, c.n), 0);
     let mut item_q: Vec<usize> = Vec::new();
-    let mut item_map: HashMap<usize, usize> = HashMap::new();
     let mut dag = Dag::default();
     let (mut si, mut ii) = (0, 0);
+    let item_id = |slot: usize, item_map: &mut Stamped, item_q: &mut Vec<usize>| -> usize {
+        match item_map.get(slot) {
+            Some(v) => v as usize,
+            None => {
+                item_q.push(slot);
+                let id = item_q.len() - 1;
+                item_map.set(slot, id as u32);
+                id
+            }
+        }
+    };
     while si < sym_q.len() || ii < item_q.len() {
         while si < sym_q.len() {
             let (sym, i, j) = sym_q[si];
@@ -334,14 +452,7 @@ pub fn extract_dag(c: &Chart, start: usize) -> Dag {
             for &ri in &g.by_lhs[sym] {
                 let rlen = g.rules[ri].rhs.len();
                 let Some(slot) = c.slot(j, ri, rlen, i) else { continue };
-                let iid = if rlen > 0 {
-                    Some(*item_map.entry(slot).or_insert_with(|| {
-                        item_q.push(slot);
-                        item_q.len() - 1
-                    }))
-                } else {
-                    None
-                };
+                let iid = if rlen > 0 { Some(item_id(slot, &mut item_map, &mut item_q)) } else { None };
                 rl.push((ri, iid));
             }
             dag.sym_nodes.push(rl);
@@ -351,24 +462,27 @@ pub fn extract_dag(c: &Chart, start: usize) -> Dag {
             ii += 1;
             let it = &c.items[slot];
             let mut bl = Vec::new();
-            for e in &it.bps {
+            for e in c.bps(slot) {
+                let e = &e;
                 let prev = if it.dot >= 2 {
                     let Some(ps) = c.slot(e.m, it.ri, it.dot - 1, it.org) else { continue };
-                    Some(*item_map.entry(ps).or_insert_with(|| {
-                        item_q.push(ps);
-                        item_q.len() - 1
-                    }))
+                    Some(item_id(ps, &mut item_map, &mut item_q))
                 } else {
                     None
                 };
                 let child = match e.stem {
                     Some(j) => Child::Term { m: e.m, stem: j },
                     None => {
-                        let key = (e.sym, e.m, it.k);
-                        Child::Sym(*sym_map.entry(key).or_insert_with(|| {
-                            sym_q.push(key);
-                            sym_q.len() - 1
-                        }))
+                        let key = skey(e.sym, e.m, it.k);
+                        Child::Sym(match sym_map.get(key) {
+                            Some(v) => v as usize,
+                            None => {
+                                sym_q.push((e.sym, e.m, it.k));
+                                let id = sym_q.len() - 1;
+                                sym_map.set(key, id as u32);
+                                id
+                            }
+                        })
                     }
                 };
                 bl.push((prev, child));
@@ -376,6 +490,8 @@ pub fn extract_dag(c: &Chart, start: usize) -> Dag {
             dag.item_nodes.push(bl);
         }
     }
+    sym_map.give(&SYM_POOL);
+    item_map.give(&ITEM_POOL);
     dag
 }
 
@@ -413,7 +529,8 @@ pub fn certificate(c: &Chart) -> (Vec<(Item, Just)>, usize) {
                 Some(Just::Pred)
             } else {
                 let mut found = None;
-                for e in &it.bps {
+                for e in c.bps(id) {
+                    let e = &e;
                     let Some(p) = c.slot(e.m, it.ri, it.dot - 1, it.org) else { continue };
                     let Some(pp) = pos[p] else { continue };
                     match e.stem {
