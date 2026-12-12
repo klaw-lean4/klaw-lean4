@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 klaw-xml = { path = "../klaw-xml" }
+klaw-knp = { path = "../klaw-knp" }
 fancy-regex = "0.14"
 serde_json = { version = "1", features = ["preserve_order"] }
 indexmap = "2"

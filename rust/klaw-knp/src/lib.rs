@@ -1,0 +1,124 @@
+//! 명사구 층 (`ksem/knp.py`) 의 Rust 판 (#180).
+//!
+//! - [`kiwi`]: Kiwi C API(libkiwi 0.25.0)를 실행 중에 불러오는 얇은 감싸개. kiwipiepy 0.25.1 과 같은 설정.
+//! - [`np`]: 형태소 → 단위 → CYK → IR → `np_key`·`heads` (knp.py 의 문법 그대로).
+//! - [`Analyzer`]: 모델을 한 번 적재해 여러 스레드가 나눠 쓰고, 템플릿 결과를 메모한다(`_TEMPLATE_CACHE` 와 같은 열쇠).
+
+pub mod kiwi;
+pub mod np;
+
+use np::{Res, TKey};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+pub struct Analyzer {
+    pub kiwi: kiwi::Kiwi,
+    memo: Mutex<HashMap<TKey, Arc<Res>>>,
+}
+
+/// 한 글의 분석: 템플릿 열쇠, 템플릿 결과(`_analyze_body`), 최종 결과(`analyze`)
+pub struct Analysis {
+    pub key: TKey,
+    pub template: Arc<Res>,
+    pub res: Res,
+}
+
+impl Analyzer {
+    pub fn new(kiwi: kiwi::Kiwi) -> Analyzer {
+        Analyzer { kiwi, memo: Mutex::new(HashMap::new()) }
+    }
+
+    /// 인자나 환경변수(KLAW_KIWI_LIB, KLAW_KIWI_MODEL)로 libkiwi 와 모델을 찾아 적재한다.
+    pub fn load(lib: Option<&str>, model: Option<&str>) -> Result<Analyzer, String> {
+        let m = kiwi::model_path(model).ok_or("Kiwi 모델 폴더가 없습니다 (--kiwi-model 또는 KLAW_KIWI_MODEL)")?;
+        let l = kiwi::lib_path(lib);
+        Ok(Analyzer::new(kiwi::Kiwi::load(Path::new(&l), &m)?))
+    }
+
+    /// `knp.analyze(text)`
+    pub fn analyze(&self, text: &str) -> Result<Analysis, String> {
+        let (body, refs, pfx) = np::template_of(text);
+        let key = TKey { body, n_refs: refs.len(), pfx };
+        let hit = self.memo.lock().unwrap().get(&key).cloned();
+        let template = match hit {
+            Some(t) => t,
+            None => {
+                let t = Arc::new(np::analyze_body(&self.kiwi, &key.body, key.n_refs, &key.pfx)?);
+                self.memo.lock().unwrap().entry(key.clone()).or_insert(t).clone()
+            }
+        };
+        let res = np::finish(&template, &refs);
+        Ok(Analysis { key, template, res })
+    }
+}
+
+/// `_knp_rows` 의 한 줄: law_records 가 쓰는 것만 (ok, truncated, heads, keys)
+pub struct Row {
+    pub ok: bool,
+    pub truncated: bool,
+    pub heads: Vec<Vec<String>>,
+    pub keys: Vec<String>,
+}
+
+pub fn row_of(res: &Res) -> Row {
+    let keys = if res.ok {
+        let mut k: Vec<String> = res.readings.iter().map(np::np_key).collect();
+        k.sort();
+        k.dedup();
+        k
+    } else {
+        vec![]
+    };
+    Row { ok: res.ok, truncated: res.truncated, heads: res.heads.clone(), keys }
+}
+
+/// 파이썬 `json.dumps(s, ensure_ascii=False)` 의 문자열 부분
+pub fn py_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn py_str_list(out: &mut String, v: &[String]) {
+    out.push('[');
+    for (i, s) in v.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        py_json_str(out, s);
+    }
+    out.push(']');
+}
+
+/// 표 한 줄을 `json.dumps({"text", "ok", "truncated", "heads", "keys"}, ensure_ascii=False)` 와 같은 바이트로
+pub fn row_line(text: &str, r: &Row) -> String {
+    let mut o = String::with_capacity(64 + text.len() * 3);
+    o.push_str("{\"text\": ");
+    py_json_str(&mut o, text);
+    o.push_str(if r.ok { ", \"ok\": true" } else { ", \"ok\": false" });
+    o.push_str(if r.truncated { ", \"truncated\": true" } else { ", \"truncated\": false" });
+    o.push_str(", \"heads\": [");
+    for (i, h) in r.heads.iter().enumerate() {
+        if i > 0 {
+            o.push_str(", ");
+        }
+        py_str_list(&mut o, h);
+    }
+    o.push_str("], \"keys\": ");
+    py_str_list(&mut o, &r.keys);
+    o.push('}');
+    o
+}

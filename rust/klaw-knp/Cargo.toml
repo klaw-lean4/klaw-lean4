@@ -1,0 +1,22 @@
+[package]
+name = "klaw-knp"
+version = "0.1.0"
+edition = "2021"
+description = "명사구 층 (ksem/knp.py 포팅). Kiwi C API(libkiwi)를 실행 중에 불러와 형태소를 나눈다"
+license = "Apache-2.0"
+
+[lib]
+name = "klaw_knp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "klaw-knp"
+path = "src/main.rs"
+
+[dependencies]
+libloading = "0.8"
+serde_json = { version = "1", features = ["preserve_order"] }
+rayon = "1"
+
+[profile.release]
+opt-level = 3

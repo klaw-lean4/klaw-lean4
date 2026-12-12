@@ -118,7 +118,7 @@ pub fn shard_lines(r: &Records) -> R<Vec<(&'static str, u32, Vec<u8>)>> {
 /// knp 표 읽기: 줄마다 `{"text","ok","truncated","heads","keys"}`
 pub fn read_knp(path: &std::path::Path) -> R<KnpTable> {
     let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut t = KnpTable::new();
+    let mut t = std::collections::HashMap::new();
     for l in BufReader::new(f).lines() {
         let l = l.map_err(|e| e.to_string())?;
         if l.trim().is_empty() {
@@ -141,7 +141,23 @@ pub fn read_knp(path: &std::path::Path) -> R<KnpTable> {
             rec::Knp { ok: truthy(v.get("ok")), truncated: v.get("truncated").cloned().unwrap_or(Value::Bool(false)), heads, keys },
         );
     }
-    Ok(t)
+    Ok(KnpTable::from_table(t))
+}
+
+/// `--kiwi-model DIR` (와 `--kiwi-lib FILE`): 명사구 층을 표 없이 그 자리에서 klaw-knp(libkiwi)로 분석한다.
+/// `--knp-templates FILE` 은 분석한 글의 템플릿을, `--knp-keep IDS.json`(법령 id 목록)이 있으면 그 법령의 글만 쓴다.
+pub fn live_knp<S: std::hash::BuildHasher>(opt: &std::collections::HashMap<String, String, S>) -> Result<Option<KnpTable>, String> {
+    let Some(model) = opt.get("kiwi-model") else { return Ok(None) };
+    let an = klaw_knp::Analyzer::load(opt.get("kiwi-lib").map(|s| s.as_str()), Some(model))?;
+    let keep = match opt.get("knp-keep") {
+        Some(p) => {
+            let v: Vec<String> = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(p).map_err(|e| format!("knp-keep: {e}"))?))
+                .map_err(|e| format!("knp-keep: {e}"))?;
+            Some(v.into_iter().collect())
+        }
+        None => None,
+    };
+    Ok(Some(KnpTable::live(an, opt.contains_key("knp-templates"), keep)))
 }
 
 #[cfg(test)]
