@@ -666,6 +666,10 @@ def _resolve_one_law(l):
                 # 항공협정의 '이 협약 제90조' 는 시카고협약이다: 자기 이름의 종류와 같을 때만 자기를 가리킨다
                 if tm and tm.group(1) == own_treaty:
                     ref["explicit"] = True
+            if doc == "licbyl":
+                why = kdocs.annex_doubt(text, m_start, m_end, bool(rel))
+                if why:
+                    ref["doubt"] = why
             # 별표 본문의 이름 없는 '제6조' 는 표준계약서·부록 약정 자신의 조일 수 있다. 제목의 '(제8조 관련)' 은 딸린 법령의 조다
             if doc == "licbyl" and pno and (defaulted or (prev_ref and prev_ref.get("bare") and not (lawname or bare or rel_paren or rel))):
                 ref["bare"] = True

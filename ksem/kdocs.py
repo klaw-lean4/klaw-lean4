@@ -283,6 +283,22 @@ def parse(kind, root, path, sha, artnum):
 _SPLIT_BRANCH_RX = re.compile(r"(제\s?\d+조의)\s+(?=\d{1,2}(?:제\d|\s?(?:에|및|와|의|ㆍ|·|,|\)|제\d)))")
 
 
+_OLD_AFTER_RX = re.compile(r"[^.()]{0,20}\([^)]{0,80}(?:개정|폐지|삭제)(?:되|하)?기? ?전")
+
+
+def annex_doubt(text, start, end, rel):
+    """별표 본문의 인용 하나를 현행 조로 단정할 수 없는 까닭. 없으면 ""."""
+    if re.search(r"(?:종전|개정 ?전)(?:의|에)?\s*$", text[max(0, start - 12): start]) or _OLD_AFTER_RX.match(text[end: end + 110]):
+        return "oldVersion"          # '종전의 법 제32조(법률 제○호로 개정되기 전의 것)'
+    if re.match(r"항", text[end:]) and re.search(r"의\s?\d+$", text[start:end]):
+        return "garbled"             # '제11조의2항': 가지번호인지 항인지 원문으로 가를 수 없다
+    if rel and re.match(r"같은|동", text[start:end].lstrip()):
+        q = text.rfind("「", 0, start)
+        if q >= 0 and text[q:start].count(")") > text[q:start].count("("):
+            return "sameLaw"         # 「갑법」 제1조(「을법」 제2조에서 준용하는 경우를 포함한다), 같은 법 …: 갑법인지 을법인지
+    return ""
+
+
 def unverifiable(law, dst, ref):
     """이어지지 않는 인용을 '없는 조' 라고 말할 수 없는 까닭. 말할 수 있으면 None."""
     k = law.get("doc")
@@ -294,6 +310,8 @@ def unverifiable(law, dst, ref):
         eff = re.sub(r"\D", "", dst.get("effective") or "")
         if not law["doc_date"] or len(eff) != 8 or law["doc_date"] < eff:
             return "versionUnknown"  # 문서 날짜에 시행 중이던 판을 현행 원문으로 알 수 없다
+    if ref.get("doubt"):
+        return ref["doubt"]
     if k == "licbyl" and ref.get("bare"):
         return "bareArticle"         # 별표 안의 계약서·약정이 쓰는 자기 조 번호일 수 있다
     if k == "trty":
@@ -301,6 +319,9 @@ def unverifiable(law, dst, ref):
             return "versionUnknown"  # 조약이 적은 국내법은 체결 당시의 판이다
         if not ref.get("explicit"):
             return "otherTreaty"     # 개정의정서의 '제27조' 는 고치는 협약의 조일 수 있다. '이 협약 제27조' 만 자기 조로 단정한다
+        nums = sorted({a["code"] // 1000 for a in law["articles"]})
+        if nums != list(range(1, len(nums) + 1)):
+            return "gappedArticles"  # 조를 다 나누지 못한 조약(개정의정서가 옮겨 적은 조 제목 등): 없는 것과 못 읽은 것을 가를 수 없다
         if ref["dst_para"] or ref["dst_item"] or ref.get("dst_mok"):
             return "paraStyle"       # 조약의 항 번호는 적는 방식이 여럿이라, 읽지 못한 것과 없는 것을 가를 수 없다
     return None

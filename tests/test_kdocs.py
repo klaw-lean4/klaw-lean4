@@ -23,6 +23,17 @@ _v = kdocs.vocabulary(["신고한 과태료 금액을 정한다"])
 _b, _st = kdocs.annex_blocks("1. 일반기준\n\n 가. 시장은 과태료 금\n\n액을 줄일 수\n있다.\n┌──┐\n│ 표 │\n", _v)
 assert _b == ["시장은 과태료 금액을 줄일 수 있다."] and _st == {"notSentence": 1, "tableLines": 2}, (_b, _st)
 
+# 별표 인용을 단정하지 않는 꼴 (원문 표본 대조에서 나온 오탐)
+def _doubt(t, cite, rel=False):
+    i = t.index(cite)
+    return kdocs.annex_doubt(t, i, i + len(cite), rel)
+assert _doubt("종전의 법 제32조(법률 제20328호로 개정되기 전의 것을 말합니다)에 따라", "법 제32조", True) == "oldVersion"
+assert _doubt("「갑법」 제80조제4항(2013. 2. 15. 대통령령 제1호로 개정되기 전의 것)", "「갑법」 제80조제4항") == "oldVersion"
+assert _doubt("같은 법 시행령 제11조의2항(제11조제6항)", "같은 법 시행령 제11조의2", True) == "garbled"
+assert _doubt("「갑법」 제1조(「을법」 제17조에서 준용하는 경우를 포함합니다), 같은 법 시행령 제3조", "같은 법 시행령 제3조", True) == "sameLaw"
+assert _doubt("「갑법」 제1조 및 같은 법 시행령 제3조(신고)에 따라", "같은 법 시행령 제3조", True) == ""
+assert _doubt("「갑법」 제1조의2에 따라", "「갑법」 제1조의2") == ""
+
 # --- 유형별 전 단계
 LAW = """<법령><기본정보><법령ID>{id}</법령ID><법령명_한글>{name}</법령명_한글><법종구분>{kind}</법종구분><시행일자>{eff}</시행일자></기본정보>
 <조문>{arts}</조문><별표>{annex}</별표></법령>"""
