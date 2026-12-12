@@ -1226,15 +1226,22 @@ def check(laws, refs, deleg, junyong, annex=(), date=""):
                 g[(lid, art, 0)][(lid, art, p_)] = None
     def plabel(x):
         return f"{artlabel(x[1])}" + (f"제{x[2]}항" if x[2] else "")
-    for scc in tarjan(g):
+    for scc in sorted(tarjan(g), key=min):
         if len(scc) > 1 or (scc[0] in g.get(scc[0], ())):
-            # 대표 노드를 최소 튜플로 일관되게 고르고 순환 노드 순서를 정규화하여 PYTHONHASHSEED 비결정성 방지 (#206)
+            # 대표 노드를 최소 튜플로 고르고, SCC 안의 실제 준용 간선(정렬된 인접 노드)을 따라 결정적 순서로 출력 (#206)
             rep = min(scc)
-            idx = scc.index(rep)
-            rot_scc = scc[idx:] + scc[:idx]
+            scc_set = set(scc)
+            order, seen = [], {rep}
+            stack = [rep]
+            while stack:
+                u = stack.pop()
+                order.append(u)
+                for v in reversed(sorted(x for x in g.get(u, ()) if x in scc_set and x not in seen)):
+                    seen.add(v)
+                    stack.append(v)
             faults.append({"grade": "M", "kind": "junyongCycle", "law": rep[0], "art": rep[1],
                            "law_name": byid.get(rep[0], {}).get("name", ""),
-                           "msg": "준용 순환: " + " → ".join(f"{byid.get(x[0],{}).get('name','?')} {plabel(x)}" for x in rot_scc)})
+                           "msg": "준용 순환: " + " → ".join(f"{byid.get(x[0],{}).get('name','?')} {plabel(x)}" for x in order)})
     return faults, ok
 
 # ---------------------------------------------------------------- 헌재결정례 대조

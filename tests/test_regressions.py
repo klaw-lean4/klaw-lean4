@@ -1091,7 +1091,7 @@ assert not _c_ok and _c_wit["pos"] == "30일이내에" and _c_wit["neg"] == "10�
 _c_ok2, _c_wit2 = ksemcheck.covers_detail(["60일이내에", "30일이내에"], ["10일이내에"])
 assert not _c_ok2 and _c_wit2["pos"] == "60일이내에" and _c_wit2["neg"] == "10일이내에", _c_wit2
 
-# --- #206: junyongCycle 결함의 대표 조문과 순환 순서 결정성 ---
+# --- #206: junyongCycle 결함의 대표 조문과 순환 순서 결정성 (실제 준용 방향, 간선 순서 무관) ---
 _junyong_test = [
     {"src": "L1", "src_art": 2000, "src_para": 0, "dst": "L1", "dst_art": 3000, "dst_para": 0},
     {"src": "L1", "src_art": 3000, "src_para": 0, "dst": "L1", "dst_art": 1000, "dst_para": 0},
@@ -1103,15 +1103,27 @@ _laws_test = [{"id": "L1", "name": "순환시험법", "articles": [
 _f_res, _ = klawc.check(_laws_test, [], [], _junyong_test)
 _jc = [f for f in _f_res if f["kind"] == "junyongCycle"]
 assert len(_jc) == 1 and _jc[0]["art"] == 1000, _jc  # 최소 조문(1000)이 일관되게 대표가 됨
-assert "순환시험법 제1조 → 순환시험법 제3조 → 순환시험법 제2조" in _jc[0]["msg"], _jc[0]["msg"]
+assert "순환시험법 제1조 → 순환시험법 제2조 → 순환시험법 제3조" in _jc[0]["msg"], _jc[0]["msg"]
+# 겹친 두 순환(1↔2, 1↔3)에서도 간선 입력 순서와 무관하게 같은 메시지
+_j_a = [{"src": "L1", "src_art": a, "src_para": 0, "dst": "L1", "dst_art": b, "dst_para": 0}
+        for a, b in [(1000, 2000), (2000, 1000), (1000, 3000), (3000, 1000)]]
+_j_b = [{"src": "L1", "src_art": a, "src_para": 0, "dst": "L1", "dst_art": b, "dst_para": 0}
+        for a, b in [(1000, 3000), (3000, 1000), (1000, 2000), (2000, 1000)]]
+_ma = [f["msg"] for f in klawc.check(_laws_test, [], [], _j_a)[0] if f["kind"] == "junyongCycle"]
+_mb = [f["msg"] for f in klawc.check(_laws_test, [], [], _j_b)[0] if f["kind"] == "junyongCycle"]
+assert _ma == _mb == ["준용 순환: 순환시험법 제1조 → 순환시험법 제2조 → 순환시험법 제3조"], (_ma, _mb)
 
-# --- #235: source_audit 다중 바이트 인코딩 선언 XML 예외 처리 ---
+# --- #235: source_audit 다중 바이트·미지원 인코딩 선언 XML 예외 처리 ---
 import source_audit as _sa, tempfile as _tf_sa, pathlib as _pl_sa
 with _tf_sa.TemporaryDirectory() as _td_sa:
     _bad_xml = _pl_sa.Path(_td_sa) / "euckr.xml"
     _bad_xml.write_bytes(b'<?xml version="1.0" encoding="euc-kr"?>\n<root/>\n')
-    _rt, _el, _tc, _err = _sa._scan_xml(_bad_xml)
+    _rt, _el, _tc, _err = _sa._scan_xml(str(_bad_xml))
     assert _err != "" and "multi-byte" in _err.lower(), (_rt, _el, _tc, _err)
+    _unk_xml = _pl_sa.Path(_td_sa) / "unknown.xml"
+    _unk_xml.write_bytes(b'<?xml version="1.0" encoding="foo-bar"?>\n<root/>\n')
+    _rt2, _el2, _tc2, _err2 = _sa._scan_xml(str(_unk_xml))
+    assert _err2 != "", (_rt2, _el2, _tc2, _err2)
 
 print("ok22")
 print("ok21")
