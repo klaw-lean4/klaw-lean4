@@ -45,7 +45,11 @@ def main():
         fields.append(("마지막 OOM", ooms[-1][:19], False))
     emb = dcard.embed(title, color, fields, desc="사용자 서비스는 linger 로 다시 떴습니다. 끊긴 빌드는 각자 확인이 필요합니다.",
                       footer="boot-report · #150")
-    dcard.send("builds", [emb])
+    if hasattr(dcard, "alert"):     # 본문에는 한 줄, 세부는 "서버 경보" 스레드로
+        dcard.alert(title, color, emb.get("description"), [(f["name"], f["value"]) for f in emb.get("fields", [])],
+                    footer="boot-report · #150")
+    else:
+        dcard.send("builds", [emb])
 
 
 if __name__ == "__main__":
