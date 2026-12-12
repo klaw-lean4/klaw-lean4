@@ -425,7 +425,6 @@ def scan(laws):
                     continue
                 for j, (_, v, vt) in enumerate(vs):
                     _add(pairs, parent, dec, locstr(la, lp, li), art, para, item, j + 1 if len(vs) > 1 else 0, what, kind, bounds, ctext, v, vt)
-                pair(art, para, item, what, where, vtext, caps_for, None)
             # 따옴표 없이 '법 제X조제Y항에 따른 W은 V로 한다' 로 채운 꼴. 사유는 assign: 을 붙여 따로 센다.
             for what, where, vtext in assignments(text):
                 pair(art, para, item, what, where, vtext, caps_named, "assign")
