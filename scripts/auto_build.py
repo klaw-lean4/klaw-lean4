@@ -599,6 +599,7 @@ def update_readme_corpus_report(
         ("단서", "단서(다만)"),
         ("위임 범위 요건", "위임 범위 요건"),
         ("배타 조건", "조건이 서로 배타"),
+        ("효력 기한 지남", "효력 기한이 기준일 전에 지난"),
     )
     resolution_counts: dict[str, int] = {}
     resolved_file = resolved_dir / "resolved.jsonl"

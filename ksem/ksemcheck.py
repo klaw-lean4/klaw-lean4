@@ -488,6 +488,11 @@ def deadlines(law, fam, res):
 SCOPE_RX = re.compile(r"이\s*(법|영|규칙|조례|조|항|장|절)에서")
 LABEL_SUBJ = re.compile(r"^(제\d+조(?:의\d+)?제\d+호)에따른(?:자|것|사람)$")
 
+def expiry_of(rows, art, para, item):
+    """그 조·항·호를 덮는 효력 기한(klawc.mark_expired)이 모두 기준일 전에 지났으면 가장 늦은 기한 [연, 월, 일], 아니면 None (#214)."""
+    hit = [r for r in rows or () if r[0] == art and (not r[1] and not r[2] or r[1] == para) and r[2] in (0, item)]
+    return list(max(r[3] for r in hit)) if hit and all(r[4] for r in hit) else None
+
 def law_records(law, res, ctx, counts=None):
     """한 법령의 결과 → 검사 레코드 (규범·수치·정의·타입 후보). 작업자 프로세스 안에서 만든다.
     counts: 자치법규 의무·금지 문장의 받는 쪽·근거별 수 (coverage.json local_reserve 의 분모)."""
@@ -559,7 +564,8 @@ def law_records(law, res, ctx, counts=None):
                 sc = art_scope.get(r["art"], ("법", 0))
                 skey = "" if sc[0] in ("법", "영", "규칙", "조례") else f"{law['id']}:{r['art']}:{sc[1]}"
                 if body and not multi:
-                    defs.append({"fam": fam, "term": term, "scope": sc[0], "scope_key": skey, "body": body, "law": law["id"],
+                    xp = expiry_of(ctx.get("expired"), r["art"], r.get("para", 0), r.get("item", 0))
+                    defs.append({**({"expired": xp} if xp else {}), "fam": fam, "term": term, "scope": sc[0], "scope_key": skey, "body": body, "law": law["id"],
                                  "law_name": law["name"], "art": r["art"], "para": r.get("para", 0), "item": r.get("item", 0),
                                  "text": r["text"][:240]})
                 continue
@@ -591,6 +597,9 @@ def law_records(law, res, ctx, counts=None):
                     "para": r["para"], "item": r.get("item", 0), "sent": r["sent"], "role": r["role"], "subj": subj,
                     "act": act, "obj_raw": re.sub(r"\s+", "", ir.get("obj") or "") + (act[act.index("@"):] if "@" in act else ""), "qual": qual, "text": r["text"][:300], "reading": ri, "readings": max(r.get("readings", 1), len(variants)), "truncated": bool(r.get("readings_truncated")) or ntrunc, "anaph_res": bool(r.get("anaph_res")), "folded": bool(r.get("folded")),
                     "idx": k, "subj_heads": sheads}
+            xp = r.get("expired") or expiry_of(ctx.get("expired"), r["art"], r["para"], r.get("item", 0))
+            if xp:
+                base["expired"] = xp  # 부칙이 정한 효력 기한이 기준일 전에 지났다: 짝을 만들 때 뺀다 (#214)
             if ri == 0:
                 defin = bool(DEFIN_QTY.search(r["text"])) and not NONDEF_QTY.search(r["text"]) and not ir.get("conds") \
                     and r["role"] == "main"
@@ -645,7 +654,12 @@ def law_records(law, res, ctx, counts=None):
                     and not PUBLIC_SUBJ.search(subj) \
                     and not r.get("refs") and r["art"] not in ctx.get("skip_arts", ()):
                 typing.append({**base, "mod": mod, "rooted": bool(ctx.get("chain")), "chain": ctx.get("chain") or []})
-    return norms, qtys, defs, typing, deadlines(law, fam, res)
+    dls = deadlines(law, fam, res)
+    for d in dls:
+        xp = expiry_of(ctx.get("expired"), d["art"], d["para"], 0)
+        if xp:
+            d["expired"] = xp
+    return norms, qtys, defs, typing, dls
 
 # ---------------------------------------------------------------- 5. sem (작업자)
 def sem_law(law):
@@ -682,7 +696,7 @@ def sem_law(law):
 
 def new_stats():
     return {"unit": Counter(), "level": Counter(), "mod": Counter(), "rule": Counter(), "fail": Counter(),
-            "tail": Counter(), "at": Counter(), "tags": Counter(), "ambiguous": 0, "trunc": 0, "unused_defs": 0, "use_before_def": 0, "qty_drop": 0, "local_reserve": Counter(), "examples": defaultdict(list)}
+            "tail": Counter(), "at": Counter(), "tags": Counter(), "ambiguous": 0, "trunc": 0, "unused_defs": 0, "use_before_def": 0, "qty_drop": 0, "local_reserve": Counter(), "expired": Counter(), "examples": defaultdict(list)}
 
 _DEF_QT_RX = re.compile(r"^\s*(?:\d+\.\s*)?[\"“]([^\"”]{1,60})[\"”]")
 _SKIP_TITLE_RX = re.compile(r"목적|정의|시행일|적용\s*범위")
@@ -828,7 +842,7 @@ def shard_of(key):
 def law_ctx(l, chains=None):
     skip = {a["code"] for a in l["articles"] if _SKIP_TITLE_RX.search(a.get("title", "") or "")}
     return {"fam": family_key(l["name"]) + ("@" + l["org"] if l.get("org") else ""), "level": level_of(l["kind"], l["name"]), "skip_arts": skip,
-            "chain": (chains or {}).get(l["id"])}
+            "chain": (chains or {}).get(l["id"]), "expired": l.get("expired") or ()}
 
 def propagate_junyong(laws, junyong, out, chains=None):
     """준용 + '이 경우 "A"는 "B"로 본다': 피준용 조(항)의 규범을 호출 지점의 법령·조로 옮기며 A 를 B 로 바꿔 검사 샤드에 더한다.
@@ -886,7 +900,8 @@ def propagate_junyong(laws, junyong, out, chains=None):
         for r in res:
             if r.get("ok") and r["art"] == j["dst_art"] and r["unit"] in ("article", "para") and (not j["dst_para"] or r["para"] == j["dst_para"]):
                 irs = [{**ir, **{k: sub(ir.get(k), j["subs"], k) for k in ("subj", "obj", "verb", "conds", "args", "excs") if k in ir}} for ir in r.get("ir", [])]
-                subres.append({**r, "art": j["src_art"], "para": j["src_para"], "ir": irs, "text": sub(r.get("text", ""), j["subs"], "text")})
+                xp = expiry_of(byid[dst_id].get("expired"), r["art"], r["para"], 0)  # 효력 기한이 지난 조항을 준용한 규범
+                subres.append({**r, **({"expired": xp} if xp else {}), "art": j["src_art"], "para": j["src_para"], "ir": irs, "text": sub(r.get("text", ""), j["subs"], "text")})
         for e in audit[a0:]:
             e.update({"src": j["src"], "src_art": j["src_art"], "src_para": j["src_para"],
                       "dst": j["dst"], "dst_art": j["dst_art"], "dst_para": j["dst_para"]})
@@ -912,7 +927,8 @@ def propagate_junyong(laws, junyong, out, chains=None):
     return n_moved
 
 def _ctx_sig(ctx):
-    return (ctx["fam"], ctx["level"], tuple(sorted(ctx.get("skip_arts", ()))), tuple(ctx.get("chain") or ()))
+    return (ctx["fam"], ctx["level"], tuple(sorted(ctx.get("skip_arts", ()))), tuple(ctx.get("chain") or ()),
+            tuple(ctx.get("expired") or ()))
 
 def run_sem(laws, out, jobs=None, chains=None):
     """모든 법령을 병렬로 분석하고, 통계는 합치고, 레코드는 샤드 파일로 흘려 보낸다."""
@@ -970,6 +986,13 @@ def run_sem(laws, out, jobs=None, chains=None):
         for k, v in st["examples"].items():
             if len(total["examples"][k]) < 40:
                 total["examples"][k] += v
+        # 효력 기한이 지난 조항(#214): 규범은 표지를 단 채 보내 어느 짝이 빠졌는지 남기고(check_norm_shard),
+        # 수치·정의·기한은 대표값을 뽑아 견주므로 살아 있는 값을 가리지 않게 여기서 뺀다
+        for nm, rows in (("norm", norms), ("qty", qtys), ("def", defs), ("deadline", dls)):
+            nx = sum("expired" in x for x in rows)
+            if nx:
+                total["expired"][nm] += nx
+        qtys, defs, dls = ([x for x in rows if "expired" not in x] for rows in (qtys, defs, dls))
         for n in norms:
             shard("norm", f"{n['fam']}|{n['subj']}|{n['act']}").write(_dumps_bytes_line(n))
         for q in qtys:
@@ -1074,6 +1097,7 @@ def coverage(total, errors):
             "readings_truncated": total["trunc"], "unused_definitions": total["unused_defs"],
             "use_before_definition": total["use_before_def"], "qty_intervals_dropped": total["qty_drop"],
             "local_reserve": dict(sorted(total["local_reserve"].items())),
+            "expired_records": dict(sorted(total["expired"].items())),
             "np_layer": _knp.available(),
             "fail_reason": dict(total["fail"].most_common()),
             "next_grammar_work": {"unknown_predicate_tails": total["tail"].most_common(60),
@@ -1205,6 +1229,8 @@ def resolved(a, b):
     return None
 
 RESTRICT_WHY = "금지 쪽 한정어 가운데 의무·허용 쪽에 없는 것이 있다: 그 한정어를 만족하지 않는 방법으로 이행하면 둘 다 지킨다 (Lean Restrict.coexist, 한정어 원자를 해석하지 않을 때)"
+
+EXPIRED_WHY = "부칙이 정한 효력 기한이 기준일 전에 지난 조항의 규범이다 (faults.jsonl provisionExpired, 날짜 비교는 Lean Periods.lean)"
 
 RESTRICT_WIN_WHY = "의무·허용의 기간·금액 구간 안에 금지의 구간 밖인 값이 있다: 그 값으로 이행하면 둘 다 지킨다 (Lean Restrict.inW, 증인 값을 커널이 계산)"
 
@@ -1342,6 +1368,11 @@ def check_norm_shard(path, stats):
                                                    "why": RESTRICT_WIN_WHY if only_numeric else RESTRICT_WHY,
                                                    "qa": a.get("qual", []), "qb": b.get("qual", []),
                                                    **({"win": wit} if only_numeric else {})})
+                            continue
+                        if a.get("expired") or b.get("expired"):
+                            # 여기까지 온 짝은 기한 표지가 없으면 충돌 후보다: 이 사유의 수가 곧 기한 표지로 빠진 짝 수다 (#214)
+                            resolved_pairs.append({"a": brief(a), "b": brief(b), "why": EXPIRED_WHY,
+                                                   "a_expires": a.get("expired"), "b_expires": b.get("expired")})
                             continue
                         if emitted >= PAIR_CAP:
                             extra += 1

@@ -3,6 +3,10 @@
 새 기록은 맨 위에 씁니다. 형식: `- [장 id] 무엇을 왜 고쳤는지 (#이슈)`.
 Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
+## 2026-12-13
+
+- [구조 검사·규범 충돌 검사·Lean 커널·등급과 출력(한·영) / structure checks, norm checks, Lean kernel, grades and outputs] 부칙이 정한 조항별 효력 기한 신호 `provisionExpired`, 기한이 지난 조항을 충돌 짝에서 빼는 규칙, `expiry.jsonl`을 더했습니다. (#214)
+
 ## 2026-12-12
 
 - [파이프라인·Lean 커널·등급과 출력(한·영) / pipeline, Lean kernel, grades and outputs] 위임 근거 대조 단계 `[4c deleg]`(`kdeleg.py`, `deleg.jsonl`, `Core/Deleg.lean`)를 더했습니다. (#205)
