@@ -256,6 +256,13 @@ class Lease(unittest.TestCase):
         self.assertEqual(kq.cpu_lease(3, 9, True), 3)
         self.assertEqual(kq.cpu_lease(3, 0, True), 0.5)
 
+    def test_floor(self):
+        job = {"start_mem": 4 * G}
+        self.assertEqual([kq.floor_mem(job, t) for t in (10, 61)], [4 * G, 0])
+        self.assertEqual(kq.floor_mem(dict(job, known=True), 999), 4 * G)      # 기록이 있으면 곧 쓸 몫을 지킨다
+        me = dict(dy(1, 4, 16, 0.5, first=4), floor=0)
+        self.assertEqual(kq.lease(me, [], True, MEM)[0], int(2.5 * G))          # 0.5G 를 쓰면 2.5G 까지 줄인다
+
     def test_start_mem(self):
         h = [{"rc": 0, "anon": 4 * G}] * 3
         self.assertEqual(kq.start_mem({}, [], 16 * G), 4 * G)
