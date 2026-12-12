@@ -12,6 +12,7 @@ const NUMK: &str = r"\d[\d,.]*\s?(?:[조억천백십만]\s?(?:\d[\d,.]*\s?)?)*";
 
 static NUM_TOK_FULL: LazyLock<Regex> =
     LazyLock::new(|| re_full(&format!(r"(?:{RATE_TOK}|{NUMK}\s*원|\d+(?:\.\d+)?(?![\d,.]))")));
+#[allow(dead_code)] // 시험에서 손 구현(split_next)과 견주는 원래 정규식
 static SPLIT: LazyLock<Regex> = LazyLock::new(|| re(concat!(
     r"([＋+×Ｘ*÷/()（）\[\]{}]|(?<=\S)\s*[－−]\s*(?=\S)|(?<=\S)\s*-\s+(?=\S)|(?<=[A-Za-z)\]}])\s*-\s*(?=[A-Za-z(\[{])",
     r"|(?<=\S)\s+-\s*(?=\S)|^\s*[-－−]|\s[xX]\s)")));
@@ -52,6 +53,17 @@ static PHRASES: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
         ("mul", re(&format!(r"(?P<x>[^\s의]+?)의\s*(?P<n>{RATE_TOK})(?![\d.])(?!\s*(?:을|를)?\s*(?:곱|초과|넘|이상|이하|미만|범위|이내))"))),
     ]
 });
+
+/// `PHRASES` 의 식마다 일치에 꼭 들어가는 글(각 묶음에서 하나 이상). 식의 고정 글자에서 그대로 옮겼다.
+const PHRASE_NEED: [&[&[&str]]; 7] = [
+    &[&["에"], &["곱한"]],
+    &[&["에서"], &["뺀", "차감한", "공제한"]],
+    &[&["에"], &["더한", "가산한"]],
+    &[&["을", "를"], &["나눈"]],
+    &[&["와", "과", "또는"], &["중"], &["큰", "많은", "높은"]],
+    &[&["와", "과", "또는"], &["중"], &["적은", "작은", "낮은"]],
+    &[&["의"], &["분", "퍼센트", "%", "％"]],
+];
 
 // ---------------------------------------------------------------- 수 (Fraction)
 
@@ -208,13 +220,11 @@ fn tokens(s: &str) -> Option<Vec<Tok>> {
         true
     };
     let mut last = 0;
-    for c in SPLIT.captures_iter(s) {
-        let c = c.expect("정규식 실행");
-        let m = c.get(0).unwrap();
-        if !piece(&s[last..m.start()], &mut out) {
+    while let Some((ms, me)) = split_next(s, last) {
+        if !piece(&s[last..ms], &mut out) {
             return None;
         }
-        let t = strip(c.get(1).unwrap().as_str());
+        let t = strip(&s[ms..me]);
         let ch = t.chars().next().unwrap();
         debug_assert_eq!(t.chars().count(), 1);
         if "(（[{".contains(ch) {
@@ -231,12 +241,96 @@ fn tokens(s: &str) -> Option<Vec<Tok>> {
             };
             out.push(Tok::Op(op));
         }
-        last = m.end();
+        last = me;
     }
     if !piece(&s[last..], &mut out) {
         return None;
     }
     Some(out)
+}
+
+/// `SPLIT.search(s, pos)` 를 손으로 옮긴 것: `pos` 부터 처음 맞는 자리와 끝(바이트).
+///
+/// 정규식은 뒤보기가 있어 `fancy-regex` 의 역추적 기계로 돌면 느리다. 갈래마다 탐욕 `\s*` 뒤에 오는 글자가 공백이 아닌
+/// 것을 요구하므로 되짚기가 결과를 바꾸지 않는다(덜 먹으면 다음 글자가 공백이라 실패). 그래서 자리마다 갈래를 차례로
+/// 한 번씩 보면 왼쪽 우선 결과와 같다. 정규식과 같은지는 시험 `split_matches_regex` 가 무작위 글로 견준다.
+fn split_next(s: &str, pos: usize) -> Option<(usize, usize)> {
+    let b = s.as_bytes();
+    let ch = |i: usize| -> Option<char> { s[i..].chars().next() };
+    let skip_sp = |mut i: usize| -> usize {
+        while let Some(c) = ch(i) {
+            if !is_space(c) {
+                break;
+            }
+            i += c.len_utf8();
+        }
+        i
+    };
+    let mut prev: Option<char> = s[..pos].chars().next_back();
+    let mut q = pos;
+    while q <= b.len() {
+        let cur = ch(q);
+        // 1. 연산 기호·괄호 한 글자
+        if let Some(c) = cur {
+            if "＋+×Ｘ*÷/()（）[]{}".contains(c) {
+                return Some((q, q + c.len_utf8()));
+            }
+        }
+        let after_ns = prev.map_or(false, |p| !is_space(p));
+        let j = skip_sp(q);
+        let cj = ch(j);
+        // 2. (?<=\S)\s*[－−]\s*(?=\S)
+        if after_ns {
+            if let Some(c) = cj.filter(|c| *c == '－' || *c == '−') {
+                let k = skip_sp(j + c.len_utf8());
+                if k < b.len() {
+                    return Some((q, k));
+                }
+            }
+        }
+        if cj == Some('-') {
+            let k = skip_sp(j + 1);
+            let ck = ch(k);
+            // 3. (?<=\S)\s*-\s+(?=\S)
+            if after_ns && k > j + 1 && ck.is_some() {
+                return Some((q, k));
+            }
+            // 4. (?<=[A-Za-z)\]}])\s*-\s*(?=[A-Za-z(\[{])
+            let lb = prev.map_or(false, |p| p.is_ascii_alphabetic() || ")]}".contains(p));
+            let la = ck.map_or(false, |c| c.is_ascii_alphabetic() || "([{".contains(c));
+            if lb && la {
+                return Some((q, k));
+            }
+            // 5. (?<=\S)\s+-\s*(?=\S)
+            if after_ns && j > q && ck.is_some() {
+                return Some((q, k));
+            }
+        }
+        // 6. ^\s*[-－−]
+        if q == 0 {
+            if let Some(c) = cj.filter(|c| "-－−".contains(*c)) {
+                return Some((0, j + c.len_utf8()));
+            }
+        }
+        // 7. \s[xX]\s
+        if let Some(c) = cur.filter(|c| is_space(*c)) {
+            let q1 = q + c.len_utf8();
+            if let Some(x) = ch(q1).filter(|x| *x == 'x' || *x == 'X') {
+                if let Some(c2) = ch(q1 + 1).filter(|c2| is_space(*c2)) {
+                    let _ = x;
+                    return Some((q, q1 + 1 + c2.len_utf8()));
+                }
+            }
+        }
+        match cur {
+            Some(c) => {
+                prev = Some(c);
+                q += c.len_utf8();
+            }
+            None => break,
+        }
+    }
+    None
 }
 
 fn pair(c: char) -> u8 {
@@ -365,7 +459,8 @@ pub fn is_arith(body: &str) -> bool {
     if py::is_match(&ARITH_SYM, body) {
         return true;
     }
-    py::is_match(&ARITH_MINUS, body)
+    // ARITH_MINUS 는 빼기 글자 없이는 맞지 않는다(뒤보기라 느린 정규식을 건너뜀, 결과 같음).
+    body.contains(['－', '−', '-']) && py::is_match(&ARITH_MINUS, body)
 }
 
 // ---------------------------------------------------------------- 상자 계산식
@@ -545,7 +640,15 @@ pub fn variables(e: &V) -> Vec<String> {
 pub fn phrases(s: &str, exprs: &[Expr]) -> Vec<V> {
     let mut out: Vec<(usize, V)> = Vec::new();
     let mut taken: Vec<(usize, usize)> = Vec::new();
-    for (op, rx) in PHRASES.iter() {
+    // 어느 식이든 수(`\d` 로 시작)가 있어야 맞는다. 없으면 정규식을 돌리지 않는다(결과는 같음).
+    if !s.chars().any(|c| decimal_value(c).is_some()) {
+        return vec![];
+    }
+    for (pi, (op, rx)) in PHRASES.iter().enumerate() {
+        // 식마다 반드시 들어 있어야 하는 글자들(갈래마다 하나 이상). 하나라도 빠지면 맞을 수 없다.
+        if !PHRASE_NEED[pi].iter().all(|alts| alts.iter().any(|a| s.contains(a))) {
+            continue;
+        }
         for m in rx.captures_iter(s) {
             let m = m.expect("정규식 실행");
             let (ms, me) = (m.get(0).unwrap().start(), m.get(0).unwrap().end());
@@ -579,4 +682,37 @@ pub fn phrases(s: &str, exprs: &[Expr]) -> Vec<V> {
 #[allow(dead_code)]
 fn _unused(x: &BigInt) -> Option<i64> {
     x.to_i64()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `split_next` 가 원래 정규식 `SPLIT` 의 finditer 와 같은 자리를 내는지 무작위 글로 견준다.
+    #[test]
+    fn split_matches_regex() {
+        let alpha: Vec<char> = " \t\u{1c}\u{3000}aAxXz9가-－−+＋×Ｘ*÷/()（）[]{}.,:".chars().collect();
+        let mut seed: u64 = 0x1234_5678;
+        for _ in 0..200_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let len = (seed % 12) as usize;
+            let mut t = String::new();
+            let mut x = seed;
+            for _ in 0..len {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                t.push(alpha[((x >> 33) as usize) % alpha.len()]);
+            }
+            let want: Vec<(usize, usize)> =
+                SPLIT.captures_iter(&t).map(|c| { let m = c.unwrap().get(0).unwrap(); (m.start(), m.end()) }).collect();
+            let mut got = vec![];
+            let mut p = 0;
+            while let Some((a, b)) = split_next(&t, p) {
+                got.push((a, b));
+                p = b;
+            }
+            assert_eq!(got, want, "{t:?}");
+        }
+    }
 }

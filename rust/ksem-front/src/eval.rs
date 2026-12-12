@@ -7,7 +7,6 @@ use crate::grammar::*;
 use crate::py::repr_str;
 use ksem_earley::{extract_dag, recognize, Child, Dag};
 use hashbrown::HashTable;
-use rustc_hash::FxHashSet;
 
 pub type Vid = u32;
 
@@ -23,11 +22,16 @@ enum Ent {
 pub struct Store {
     ents: Vec<Ent>,
     arena: Vec<Vid>,
-    strs: Vec<Box<str>>,
+    /// 글마다 `text` 안의 (시작, 글 길이, repr 길이). repr 은 글 바로 뒤에 붙여 둔다.
+    strs: Vec<(u32, u32, u32)>,
+    text: String,
     /// 글마다 파이썬 repr (튜플 repr 은 만들지 않고 구조로 비교한다)
-    srepr: Vec<Box<str>>,
     ix: HashTable<Vid>,
     scratch: Vec<Vid>,
+    /// 튜플 두 개의 repr 비교 결과를 담는 직접 사상 캐시: (작은 vid, 큰 vid, 세대, 결과). 값은 바뀌지 않으므로
+    /// 같은 세대(= reset 사이) 안에서는 늘 맞다.
+    cmp_cache: Vec<std::cell::Cell<(Vid, Vid, u32, i8)>>,
+    cmp_gen: u32,
     pub empty: Vid,
 }
 
@@ -48,29 +52,61 @@ fn hash_tup(es: &[Vid]) -> u64 {
 }
 
 impl Store {
+    /// 들어 있는 값 수.
+    pub fn len(&self) -> usize {
+        self.ents.len()
+    }
     pub fn new() -> Self {
-        let mut s = Store { ents: vec![], arena: vec![], strs: vec![], srepr: vec![], ix: HashTable::new(), scratch: vec![], empty: 0 };
+        let mut s = Store::blank();
+        s.cmp_cache = (0..CMP_CACHE).map(|_| std::cell::Cell::new((0, 0, 0, 0))).collect();
         s.empty = s.tup(&[]);
         s
     }
+    fn blank() -> Self {
+        Store { ents: vec![], arena: vec![], strs: vec![], text: String::new(), ix: HashTable::new(), scratch: vec![], cmp_cache: vec![], cmp_gen: 1, empty: 0 }
+    }
+    /// 모두 비우고 빈 튜플만 남긴다(할당한 자리는 그대로 둔다).
+    pub fn reset(&mut self) {
+        self.ents.clear();
+        self.arena.clear();
+        self.strs.clear();
+        self.text.clear();
+        self.ix.clear();
+        self.cmp_gen = self.cmp_gen.wrapping_add(1);
+        if self.cmp_gen == 0 {
+            self.cmp_cache.iter().for_each(|c| c.set((0, 0, 0, 0)));
+            self.cmp_gen = 1;
+        }
+        self.empty = self.tup(&[]);
+    }
+    #[inline]
+    fn str_at(&self, k: u32) -> &str {
+        let (o, l, _) = self.strs[k as usize];
+        &self.text[o as usize..(o + l) as usize]
+    }
     fn ent_hash(&self, i: Vid) -> u64 {
         match self.ents[i as usize] {
-            Ent::Str(k) => hash_str(&self.strs[k as usize]),
+            Ent::Str(k) => hash_str(self.str_at(k)),
             Ent::Tup(o, l) => hash_tup(&self.arena[o as usize..(o + l) as usize]),
         }
     }
     pub fn s(&mut self, x: &str) -> Vid {
         let h = hash_str(x);
-        let (ents, strs) = (&self.ents, &self.strs);
-        if let Some(&i) = self.ix.find(h, |&i| matches!(ents[i as usize], Ent::Str(k) if &*strs[k as usize] == x)) {
+        let (ents, strs, text) = (&self.ents, &self.strs, &self.text);
+        let eq = |k: u32| {
+            let (o, l, _) = strs[k as usize];
+            &text[o as usize..(o + l) as usize] == x
+        };
+        if let Some(&i) = self.ix.find(h, |&i| matches!(ents[i as usize], Ent::Str(k) if eq(k))) {
             return i;
         }
         let i = self.ents.len() as Vid;
         self.ents.push(Ent::Str(self.strs.len() as u32));
-        self.strs.push(x.into());
-        let mut o = String::new();
-        repr_str(&mut o, x);
-        self.srepr.push(o.into_boxed_str());
+        let o = self.text.len();
+        self.text.push_str(x);
+        repr_str(&mut self.text, x);
+        let rl = self.text.len() - o - x.len();
+        self.strs.push((o as u32, x.len() as u32, rl as u32));
         self.insert(h, i);
         i
     }
@@ -99,13 +135,16 @@ impl Store {
     }
     pub fn str_of(&self, v: Vid) -> Option<&str> {
         match self.ents[v as usize] {
-            Ent::Str(k) => Some(&self.strs[k as usize]),
+            Ent::Str(k) => Some(self.str_at(k)),
             _ => None,
         }
     }
     fn srepr_of(&self, v: Vid) -> &[u8] {
         match self.ents[v as usize] {
-            Ent::Str(k) => self.srepr[k as usize].as_bytes(),
+            Ent::Str(k) => {
+                let (o, l, r) = self.strs[k as usize];
+                &self.text.as_bytes()[(o + l) as usize..(o + l + r) as usize]
+            }
             _ => b"(",
         }
     }
@@ -132,7 +171,27 @@ impl Store {
             (None, None) => self.srepr_of(a).cmp(self.srepr_of(b)),
             (None, Some(_)) => self.srepr_of(a)[0].cmp(&b'('),
             (Some(_), None) => b'('.cmp(&self.srepr_of(b)[0]),
-            (Some(x), Some(y)) => self.cmp_seq(x.len(), |i| x[i], y.len(), |i| y[i]),
+            (Some(x), Some(y)) => {
+                if self.cmp_cache.is_empty() {
+                    return self.cmp_seq(x.len(), |i| x[i], y.len(), |i| y[i]);
+                }
+                let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                let h = ((lo as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (hi as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)) >> 52;
+                let cell = &self.cmp_cache[h as usize & (CMP_CACHE - 1)];
+                let (ca, cb, cg, co) = cell.get();
+                let o = if ca == lo && cb == hi && cg == self.cmp_gen {
+                    co.cmp(&0)
+                } else {
+                    let o = if a < b {
+                        self.cmp_seq(x.len(), |i| x[i], y.len(), |i| y[i])
+                    } else {
+                        self.cmp_seq(y.len(), |i| y[i], x.len(), |i| x[i])
+                    };
+                    cell.set((lo, hi, self.cmp_gen, o as i8));
+                    o
+                };
+                if a < b { o } else { o.reverse() }
+            }
         }
     }
     /// 원소 열 두 개를 튜플로 보았을 때의 repr 비교.
@@ -182,7 +241,7 @@ impl Store {
         }
     }
     /// `str(v)` 를 붙인다. `require` 면 str 이 아닐 때 거짓(파이썬 TypeError).
-    pub fn put_str(&mut self, sb: &mut String, v: Vid, require: bool) -> bool {
+    pub fn put_str(&self, sb: &mut String, v: Vid, require: bool) -> bool {
         if let Some(s) = self.str_of(v) {
             sb.push_str(s);
             return true;
@@ -195,6 +254,9 @@ impl Store {
     }
 }
 
+const CMP_CACHE: usize = 4096;
+
+#[derive(Default)]
 pub struct Kw {
     pub leaf: Vid, pub of: Vid, pub md: Vid, pub gen: Vid, pub and: Vid, pub or: Vid,
     pub adv: Vid, pub cond: Vid, pub exc: Vid, pub obj: Vid, pub dat: Vid, pub ins: Vid, pub nom: Vid, pub top: Vid, pub com: Vid,
@@ -248,9 +310,8 @@ pub fn josa_for(k: &Kw, kind: Vid, t: &str) -> &'static str {
 }
 
 /// `np_str` (top_req: 결과가 str 이어야 하는 자리인가 — 'leaf' 는 v[1] 을 그대로 돌려주므로).
-pub fn np_str(st: &mut Store, k: &Kw, sb: &mut String, v: Vid, top_req: bool) -> bool {
+pub fn np_str(st: &Store, k: &Kw, sb: &mut String, v: Vid, top_req: bool) -> bool {
     if let Some(es) = st.elems(v) {
-        let es = es.to_vec();
         if es.is_empty() {
             return false;
         }
@@ -310,7 +371,7 @@ pub fn np_str(st: &mut Store, k: &Kw, sb: &mut String, v: Vid, top_req: bool) ->
 }
 
 /// `arg_text(a)`.
-pub fn arg_text(st: &mut Store, k: &Kw, sb: &mut String, a: Vid) -> bool {
+pub fn arg_text(st: &Store, k: &Kw, sb: &mut String, a: Vid) -> bool {
     if let Some(es) = st.elems(a) {
         if es.len() == 2 {
             let (kv, vv) = (es[0], es[1]);
@@ -364,6 +425,22 @@ impl Memo {
 /// `_select_top_k` (C판 `finalize_top_k`): 비용 순으로 놓인 서로 다른 값 중 K 개의 자리.
 /// 같은 비용 묶음은 필요할 때만 repr 순(같으면 원래 순서)으로 정렬한다.
 fn select(costs: &[i32], sort_ties: bool, trunc: &mut bool, cmp: impl Fn(usize, usize) -> std::cmp::Ordering) -> Vec<usize> {
+    select_by(costs, sort_ties, trunc, |idx, rem| top_by(idx, rem, |x, y| cmp(*x, *y)))
+}
+
+/// `idx` 를 (비교, 자리) 순으로 앞의 `rem` 개만 남긴다. (비교, 자리) 는 전순서라, 앞의 rem 개만 골라 정렬해도
+/// 전체를 안정 정렬한 앞부분과 같다.
+fn top_by(idx: &mut Vec<usize>, rem: usize, cmp: impl Fn(&usize, &usize) -> std::cmp::Ordering) {
+    let f = |x: &usize, y: &usize| cmp(x, y).then(x.cmp(y));
+    if rem < idx.len() {
+        idx.select_nth_unstable_by(rem - 1, f);
+        idx.truncate(rem);
+    }
+    idx.sort_unstable_by(f);
+}
+
+/// `select` 의 몸통. `order(idx, rem)` 은 같은 비용 묶음 `idx` 를 repr 순(같으면 자리 순)의 앞 `rem` 개로 줄인다.
+fn select_by(costs: &[i32], sort_ties: bool, trunc: &mut bool, mut order: impl FnMut(&mut Vec<usize>, usize)) -> Vec<usize> {
     let n = costs.len();
     if n <= 1 || (n <= K && !sort_ties) {
         return (0..n).collect();
@@ -385,12 +462,40 @@ fn select(costs: &[i32], sort_ties: bool, trunc: &mut bool, cmp: impl Fn(usize, 
             out.extend(b..e);
         } else {
             let mut idx: Vec<usize> = (b..e).collect();
-            idx.sort_by(|&x, &y| cmp(x, y).then(x.cmp(&y)));
-            out.extend(idx.into_iter().take(rem));
+            order(&mut idx, rem);
+            out.extend(idx);
         }
         b = e;
     }
     out
+}
+
+/// 넣은 순서로 쌓이는 목록의 중복 검사. 목록이 짧으면 훑고, 길어지면 해시 집합을 만들어 쓴다.
+#[derive(Default)]
+struct Seen {
+    n: usize,
+    set: Option<rustc_hash::FxHashSet<u64>>,
+}
+
+impl Seen {
+    /// `key` 가 처음이면 참. `at(i)` 는 이미 넣은 i 번째 키(목록에서 읽음).
+    fn insert(&mut self, key: u64, at: impl Fn(usize) -> u64) -> bool {
+        if self.set.is_none() {
+            if (0..self.n).any(|i| at(i) == key) {
+                return false;
+            }
+            self.n += 1;
+            if self.n > 16 {
+                self.set = Some((0..self.n - 1).map(&at).chain([key]).collect());
+            }
+            return true;
+        }
+        let fresh = self.set.as_mut().unwrap().insert(key);
+        if fresh {
+            self.n += 1;
+        }
+        fresh
+    }
 }
 
 struct Eval<'a> {
@@ -403,30 +508,53 @@ struct Eval<'a> {
     msym: Vec<Memo>,
     mitem: Vec<Memo>,
     trunc: bool,
+    /// args_tail 이 다시 쓰는 글 버퍼
+    sbuf: String,
 }
 
 impl Eval<'_> {
     fn args_tail(&mut self, args: Vid, tail: Vid) -> Option<Vid> {
-        let es = self.st.elems(args)?.to_vec();
-        let mut sb = String::new();
-        for (i, &a) in es.iter().enumerate() {
-            if i > 0 {
-                sb.push(' ');
+        let mut sb = std::mem::take(&mut self.sbuf);
+        sb.clear();
+        let ok = {
+            let st = &*self.st;
+            match st.elems(args) {
+                None => false,
+                Some(es) => {
+                    let mut ok = true;
+                    for (i, &a) in es.iter().enumerate() {
+                        if i > 0 {
+                            sb.push(' ');
+                        }
+                        if !arg_text(st, self.k, &mut sb, a) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    ok && {
+                        sb.push(' ');
+                        st.put_str(&mut sb, tail, true)
+                    }
+                }
             }
-            if !arg_text(self.st, self.k, &mut sb, a) {
-                return None;
-            }
-        }
-        sb.push(' ');
-        if !self.st.put_str(&mut sb, tail, true) {
-            return None;
-        }
-        Some(self.st.s(&sb))
+        };
+        let r = if ok { Some(self.st.s(&sb)) } else { None };
+        self.sbuf = sb;
+        r
     }
 
     fn apply(&mut self, ri: usize, kids: Vid) -> Option<Vid> {
-        let ks = self.st.elems(kids).map(|x| x.to_vec()).unwrap_or_default();
-        let n = ks.len();
+        // 우변은 짧다(규칙 우변 상한). 할당 없이 앞 3개만 옮겨 둔다(의미 함수는 그 이상을 보지 않음).
+        let mut ks = [0 as Vid; 3];
+        let n = match self.st.elems(kids) {
+            Some(x) => {
+                for (d, &v) in ks.iter_mut().zip(x) {
+                    *d = v;
+                }
+                x.len()
+            }
+            None => 0,
+        };
         let k = self.k;
         match self.t.op[ri] {
             OP_EMPTY => Some(self.st.empty),
@@ -514,15 +642,16 @@ impl Eval<'_> {
     }
 
     fn collect<F: FnMut(&mut Self, usize) -> Option<Vid>>(&mut self, costs: &[i32], mut f: F) -> Vec<CV> {
-        let mut seen = FxHashSet::default();
-        let mut uniq = Vec::new();
+        // 같은 값 걸러내기: 적을 때는 훑고, 많아지면 해시 집합으로(결과 같음).
+        let mut uniq: Vec<CV> = Vec::new();
+        let mut seen = Seen::default();
         let mut kth: Option<i32> = None;
         for (i, &c) in costs.iter().enumerate() {
             if kth.map_or(false, |k| c > k) {
                 break;
             }
             let Some(v) = f(self, i) else { continue };
-            if seen.insert(v) {
+            if seen.insert(v as u64, |i| uniq[i].vid as u64) {
                 uniq.push(CV { cost: c, vid: v });
                 if uniq.len() == K && kth.is_none() {
                     kth = Some(c);
@@ -613,27 +742,27 @@ impl Eval<'_> {
         for ei in 0..self.dag.item_nodes[iid].len() {
             let (prev, ch) = self.dag.item_nodes[iid][ei];
             let pvals = match prev {
-                None => vec![CV { cost: 0, vid: self.st.empty }],
+                None => Memo::of(&[CV { cost: 0, vid: self.st.empty }]),
                 Some(p) => {
                     let pv = self.eval_item(p);
                     if pv.n == 0 {
                         continue;
                     }
-                    pv.sl().to_vec()
+                    pv
                 }
             };
             let cvals = match ch {
-                Child::Term { m, stem: j } => vec![CV { cost: 0, vid: self.lat_vid[m][j] }],
+                Child::Term { m, stem: j } => Memo::of(&[CV { cost: 0, vid: self.lat_vid[m][j] }]),
                 Child::Sym(s) => {
                     let cv = self.eval_sym(s);
                     if cv.n == 0 {
                         continue;
                     }
-                    cv.sl().to_vec()
+                    cv
                 }
             };
-            for x in &pvals {
-                for y in &cvals {
+            for x in pvals.sl() {
+                for y in cvals.sl() {
                     cands.push((x.cost + y.cost, seq, x.vid, y.vid));
                     seq += 1;
                 }
@@ -642,10 +771,11 @@ impl Eval<'_> {
         if cands.is_empty() {
             return out;
         }
-        cands.sort_unstable_by_key(|c| (c.0, c.1));
+        // c.1 은 넣은 순번이므로 (비용, 순번) 정렬은 비용으로 하는 안정 정렬과 같다.
+        cands.sort_by_key(|c| c.0);
         // 값 pk + (cv,) 는 해시 콘싱이라 (pk, cv) 짝이 같을 때만 같다. 뽑힌 것만 튜플로 만든다.
-        let mut seen = FxHashSet::default();
         let mut uniq: Vec<(i32, Vid, Vid)> = Vec::new();
+        let mut seen = Seen::default();
         let mut kth: Option<i32> = None;
         for &(c, _, p, v) in &cands {
             if kth.map_or(false, |k| c > k) {
@@ -654,7 +784,7 @@ impl Eval<'_> {
             if self.st.elems(p).is_none() {
                 continue; // 파이썬 TypeError
             }
-            if seen.insert((p, v)) {
+            if seen.insert(((p as u64) << 32) | v as u64, |i| ((uniq[i].1 as u64) << 32) | uniq[i].2 as u64) {
                 uniq.push((c, p, v));
                 if uniq.len() == K && kth.is_none() {
                     kth = Some(c);
@@ -663,12 +793,45 @@ impl Eval<'_> {
         }
         let costs: Vec<i32> = uniq.iter().map(|u| u.0).collect();
         let st = &*self.st;
-        let pick = select(&costs, false, &mut self.trunc, |x, y| {
-            let (px, vx) = (st.elems(uniq[x].1).unwrap(), uniq[x].2);
-            let (py, vy) = (st.elems(uniq[y].1).unwrap(), uniq[y].2);
-            st.cmp_seq(px.len() + 1, |i| if i < px.len() { px[i] } else { vx },
-                       py.len() + 1, |i| if i < py.len() { py[i] } else { vy })
-        });
+        // 한 항목 노드의 앞 값은 모두 (점 위치 - 1) 원소 튜플이다. 길이가 같으면 `pk + (cv,)` 의 repr 비교는 처음
+        // 다른 원소에서 정해지므로 `(pk 의 repr 순위, cv 의 repr 순위)` 사전순과 같다. 그래서 정렬할 묶음마다 앞 값과
+        // 자식 값의 순위를 따로 매기고 정수 짝으로 고른다. 길이가 다르면(일어나지 않음) 구조 비교로 돌아간다.
+        let same_len = {
+            let l0 = uniq.first().and_then(|u| st.elems(u.1)).map(|e| e.len());
+            uniq.iter().all(|u| st.elems(u.1).map(|e| e.len()) == l0)
+        };
+        let pick = if same_len {
+            select_by(&costs, false, &mut self.trunc, |idx, rem| {
+                // 앞 값끼리 repr 순으로 묶고, 그 순서대로 묶음마다 필요한 만큼만 자식 값 repr 순으로 고른다.
+                // 묶음마다 적어도 하나는 들어가므로 앞 값은 많아야 rem 개까지만 순서를 정하면 된다.
+                let mut ps: Vec<Vid> = idx.iter().map(|&i| uniq[i].1).collect();
+                ps.sort_unstable();
+                ps.dedup();
+                let need = ps.len().min(rem);
+                if need < ps.len() {
+                    ps.select_nth_unstable_by(need - 1, |&a, &b| st.cmp_repr(a, b));
+                    ps.truncate(need);
+                }
+                ps.sort_unstable_by(|&a, &b| st.cmp_repr(a, b));
+                let mut out = Vec::with_capacity(rem);
+                for &p in &ps {
+                    if out.len() >= rem {
+                        break;
+                    }
+                    let mut grp: Vec<usize> = idx.iter().copied().filter(|&i| uniq[i].1 == p).collect();
+                    top_by(&mut grp, rem - out.len(), |x, y| st.cmp_repr(uniq[*x].2, uniq[*y].2));
+                    out.extend(grp);
+                }
+                *idx = out;
+            })
+        } else {
+            select(&costs, false, &mut self.trunc, |x, y| {
+                let (px, vx) = (st.elems(uniq[x].1).unwrap(), uniq[x].2);
+                let (py, vy) = (st.elems(uniq[y].1).unwrap(), uniq[y].2);
+                st.cmp_seq(px.len() + 1, |i| if i < px.len() { px[i] } else { vx },
+                           py.len() + 1, |i| if i < py.len() { py[i] } else { vy })
+            })
+        };
         pick.into_iter().map(|i| CV { cost: uniq[i].0, vid: self.st.append1(uniq[i].1, uniq[i].2).unwrap() }).collect()
     }
 
@@ -731,6 +894,45 @@ impl Eval<'_> {
     }
 }
 
+/// 스레드마다 하나씩 두고 문장마다 비워 다시 쓰는 값 표.
+///
+/// 문장마다 새로 만들면 해시 표와 판을 처음부터 키우는 비용(재해시)이 크다. 비울 때 할당한 자리는 남겨 둔다.
+/// vid 번호는 결과에 영향이 없다(같음 판정과 해시에만 쓰고, 순서는 repr 로 정함). 아주 긴 문장으로 자리가
+/// `STORE_KEEP` 를 넘게 커지면 버리고 새로 만들어 메모리를 묶어 둔다.
+pub struct Pooled {
+    pub st: Store,
+    pub k: Kw,
+}
+
+const STORE_KEEP: usize = 1 << 16;
+
+thread_local! {
+    static POOL: std::cell::RefCell<Option<(Store, Kw)>> = const { std::cell::RefCell::new(None) };
+}
+
+impl Pooled {
+    pub fn take() -> Pooled {
+        let got = POOL.with(|c| c.borrow_mut().take()).filter(|(s, _)| s.ents.capacity() <= STORE_KEEP);
+        let mut st = match got {
+            Some((mut st, _)) => {
+                st.reset();
+                st
+            }
+            None => Store::new(),
+        };
+        let k = Kw::new(&mut st);
+        Pooled { st, k }
+    }
+}
+
+impl Drop for Pooled {
+    fn drop(&mut self) {
+        let st = std::mem::replace(&mut self.st, Store::blank());
+        let k = std::mem::take(&mut self.k);
+        POOL.with(|c| *c.borrow_mut() = Some((st, k)));
+    }
+}
+
 /// 파싱 결과: 성공이면 (비용, 값) 목록과 잘림 여부, 실패면 가장 길게 읽힌 접두사 끝.
 pub enum Parse {
     Ok(Vec<CV>, bool),
@@ -754,6 +956,7 @@ pub fn parse_eval(st: &mut Store, k: &Kw, lattice: &[Vec<(&'static str, String)>
         msym: vec![Memo::default(); dag.sym_nodes.len()],
         mitem: vec![Memo::default(); dag.item_nodes.len()],
         trunc: false,
+        sbuf: String::new(),
     };
     let root = ev.eval_sym(0).sl().to_vec();
     Parse::Ok(root, ev.trunc)

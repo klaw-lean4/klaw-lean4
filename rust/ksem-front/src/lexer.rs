@@ -197,8 +197,8 @@ pub fn lex_refs(s: &str, mut arith: Option<&mut Vec<String>>) -> Lexed {
         }
     }
     let mut refs: Vec<String> = Vec::new();
-    s = py::sub_fn(&CITE_RX, &s, 0, |m| {
-        refs.push(strip(m.get(0).unwrap().as_str()).to_string());
+    s = py::sub_m(&CITE_RX, &s, 0, |m| {
+        refs.push(strip(m.as_str()).to_string());
         format!(" ⟦R{}⟧", refs.len() - 1)
     });
     if !refs.is_empty() {
