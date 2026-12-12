@@ -9,7 +9,7 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "usage: klaw-rec records --laws FILE --sem-dir DIR [--chains FILE] [--knp FILE] \
-[--knp-collect FILE] [--sem-version V] [--shards DIR] [--out FILE|-] [--jobs N] [--window N]";
+[--knp-collect FILE] [--kiwi-model DIR] [--kiwi-lib FILE] [--knp-templates FILE] [--knp-keep IDS.json] [--sem-version V] [--shards DIR] [--out FILE|-] [--jobs N] [--window N]";
 
 fn die(msg: &str) -> ! {
     eprintln!("{msg}");
@@ -48,6 +48,7 @@ fn main() {
         rec::KNP_COLLECT.set(Default::default()).unwrap();
     }
     let knp = opt.get("knp").map(|p| read_knp(Path::new(p)).unwrap_or_else(|e| die(&format!("knp: {e}"))));
+    let knp = knp.or_else(|| live_knp(&opt).unwrap_or_else(|e| die(&e)));
     if jobs > 0 {
         rayon::ThreadPoolBuilder::new().num_threads(jobs).build_global().unwrap();
     }
@@ -134,6 +135,9 @@ fn main() {
         f.flush().unwrap();
     }
     out.flush().unwrap();
+    if let (Some(p), Some(k)) = (opt.get("knp-templates"), knp.as_ref()) {
+        k.write_templates(Path::new(p)).unwrap_or_else(|e| die(&format!("knp-templates: {e}")));
+    }
     if let Some(p) = collect {
         // 모은 주어 글을 정렬해 한 줄에 하나(JSON 문자열)씩
         let mut v: Vec<String> = rec::KNP_COLLECT.get().unwrap().lock().unwrap().drain().collect();
@@ -146,3 +150,4 @@ fn main() {
     }
     eprintln!("klaw-rec: laws={n_laws} errors={n_err}");
 }
+

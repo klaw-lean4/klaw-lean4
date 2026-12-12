@@ -47,7 +47,61 @@ pub struct Knp {
     pub keys: Vec<String>,
 }
 
-pub type KnpTable = HashMap<String, Knp>;
+/// 명사구 층 결과를 주는 곳: 미리 만든 표(`--knp`) 또는 그 자리에서 libkiwi 로 분석(`--kiwi-model`, klaw-knp).
+pub struct KnpTable {
+    pub table: HashMap<String, Knp>,
+    pub live: Option<KnpLive>,
+}
+
+/// 그 자리 분석. 모델은 한 번 적재해 모든 스레드가 나눠 쓴다.
+/// templates 를 켜면 분석한 글의 템플릿(knp._analyze_body 의 열쇠와 결과)을 모은다(_knp_cache.pkl 용).
+/// keep 이 있으면 그 법령 id 에서 부른 글만 모은다(파이썬은 레코드 캐시를 쓰는 법령에서 analyze 를 부르지 않는다).
+pub struct KnpLive {
+    pub an: klaw_knp::Analyzer,
+    pub templates: bool,
+    pub keep: Option<HashSet<String>>,
+    pub seen: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+}
+
+impl KnpTable {
+    pub fn from_table(table: HashMap<String, Knp>) -> KnpTable {
+        KnpTable { table, live: None }
+    }
+
+    pub fn live(an: klaw_knp::Analyzer, templates: bool, keep: Option<HashSet<String>>) -> KnpTable {
+        KnpTable { table: HashMap::new(), live: Some(KnpLive { an, templates, keep, seen: Default::default() }) }
+    }
+
+    /// `knp.analyze(text)` 의 law_records 가 쓰는 부분. law 는 부르는 법령 id(템플릿 모으기에만 씀).
+    pub fn lookup(&self, text: &str, law: &str) -> R<Cow<'_, Knp>> {
+        let Some(lv) = &self.live else {
+            return self.table.get(text).map(Cow::Borrowed).ok_or_else(|| format!("knp table has no entry for {text:?}"));
+        };
+        let a = lv.an.analyze(text)?;
+        if lv.templates && lv.keep.as_ref().map(|k| k.contains(law)).unwrap_or(true) {
+            let mut seen = lv.seen.lock().unwrap();
+            if !seen.contains_key(text) {
+                let line = serde_json::to_string(&json!({"text": text, "key": a.key.to_json(), "res": a.template.to_json()})).unwrap();
+                seen.insert(text.to_string(), line);
+            }
+        }
+        let r = klaw_knp::row_of(&a.res);
+        Ok(Cow::Owned(Knp { ok: r.ok, truncated: Value::Bool(r.truncated), heads: r.heads, keys: r.keys }))
+    }
+
+    /// 모은 템플릿을 글 차례로 한 줄에 하나({"text","key","res"})
+    pub fn write_templates(&self, path: &std::path::Path) -> R<()> {
+        use std::io::Write;
+        let mut w = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| e.to_string())?);
+        if let Some(lv) = &self.live {
+            for l in lv.seen.lock().unwrap().values() {
+                w.write_all(l.as_bytes()).map_err(|e| e.to_string())?;
+                w.write_all(b"\n").map_err(|e| e.to_string())?;
+            }
+        }
+        w.flush().map_err(|e| e.to_string())
+    }
+}
 
 /// `--knp-collect` (통합용): 표를 보지 않고 law_records 가 `knp.analyze` 를 부를 주어 글을 모은다.
 /// 그 자리 뒤의 흐름(어느 IR 을 보는가)은 명사구 결과와 무관하므로, 모은 글이 파이썬이 부르는 글과 같다.
@@ -481,7 +535,7 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
             if let Some(c) = KNP_COLLECT.get() {
                 c.lock().unwrap().insert(ir_subj.to_string());
             } else if let Some(tab) = knp {
-                let na = tab.get(ir_subj).ok_or_else(|| format!("knp table has no entry for {ir_subj:?}"))?;
+                let na = tab.lookup(ir_subj, &py_str(&law_id))?;
                 if na.ok {
                     ntrunc = na.truncated.clone();
                     let hs: Vec<String> = na.heads.iter().map(|hs| hs.iter().map(|h| unref(h, &refs_r)).collect::<String>()).collect();

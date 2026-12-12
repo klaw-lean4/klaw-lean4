@@ -895,6 +895,61 @@ def _sem_only(job):
     except Exception as e:
         return law["id"], False, f"{type(e).__name__}: {e}"
 
+KIWI_LIB_VERSION = "0.25.0"  # kiwipiepy 0.25.1 이 묶은 Kiwi(C++) 판. libkiwi 는 이 판이어야 결과가 같다
+_RUST_KNP = None
+
+def rust_knp():
+    """klaw-rec·klaw-sem 이 명사구 층을 kiwipiepy 대신 libkiwi(rust/klaw-knp)로 그 자리에서 분석할 인자와, 못 쓰면 그 이유.
+    (인자 목록, None) 또는 (None, 이유). libkiwi 는 KLAW_KIWI_LIB 또는 시스템 탐색(libkiwi.so), 모델은 KLAW_KIWI_MODEL 또는
+    kiwipiepy_model 의 경로(모델 파일만 쓰고 kiwipiepy 는 적재하지 않는다). KLAW_KIWI=0 이면 끈다(kiwipiepy 로 표를 만든다)."""
+    global _RUST_KNP
+    if _RUST_KNP is None:
+        _RUST_KNP = _probe_rust_knp()
+    return _RUST_KNP
+
+def _probe_rust_knp():
+    import ctypes, ctypes.util
+    if os.environ.get("KLAW_KIWI", "").strip() == "0":
+        return None, "KLAW_KIWI=0"
+    lib = os.environ.get("KLAW_KIWI_LIB", "").strip() or ctypes.util.find_library("kiwi")
+    if not lib:
+        return None, "libkiwi 를 찾지 못함 (KLAW_KIWI_LIB 로 경로를 줄 수 있음)"
+    try:
+        h = ctypes.CDLL(lib)
+        h.kiwi_version.restype = ctypes.c_char_p
+        v = h.kiwi_version().decode()
+    except (OSError, AttributeError) as e:
+        return None, f"libkiwi 를 불러오지 못함: {e}"
+    if v != KIWI_LIB_VERSION:
+        return None, f"libkiwi {v} (필요한 판 {KIWI_LIB_VERSION})"
+    model = os.environ.get("KLAW_KIWI_MODEL", "").strip()
+    if not model:
+        try:
+            import kiwipiepy_model
+            model = kiwipiepy_model.get_model_path()
+        except Exception:
+            return None, "Kiwi 모델 폴더를 찾지 못함 (KLAW_KIWI_MODEL)"
+    if not os.path.isfile(os.path.join(model, "sj.morph")):
+        return None, f"Kiwi 모델 폴더가 아님 ({model})"
+    return ["--kiwi-model", model, "--kiwi-lib", lib], None
+
+def knp_note(live, why):
+    """명사구 층을 무엇이 맡는지 한 줄로 알린다(조용히 바꾸지 않는다)."""
+    if live:
+        print(f"[5 sem] Rust 명사구 층(klaw-knp, libkiwi {KIWI_LIB_VERSION})으로 분석 (kiwipiepy 를 띄우지 않음)")
+    else:
+        print(f"[5 sem] Rust 명사구 층을 쓸 수 없어 kiwipiepy 로 표를 만듭니다 ({why})")
+
+def _knp_templates(path, keep_new):
+    """klaw-rec·klaw-sem --knp-templates 의 줄({"text","key","res"})에서 디스크 캐시에 없는 템플릿을 keep_new 에 더한다
+    (파이썬 작업자가 _knp.pop_new_templates 로 넘기는 것과 같은 것)."""
+    with open(path, encoding="utf-8") as fh:
+        for ln in fh:
+            r = json.loads(ln)
+            k = tuple(r["key"])
+            if k not in _knp._TEMPLATE_CACHE and k not in keep_new:
+                keep_new[k] = r["res"]
+
 def _knp_rows(texts):
     """명사구 층 표(klaw-rec --knp) 줄과 새 템플릿. law_records 가 쓰는 것만: ok, truncated, heads, keys."""
     rows = []
@@ -920,13 +975,15 @@ def knp_table(texts, path, jobs=None):
             for r in rows:
                 fo.write(json.dumps(r, ensure_ascii=False) + "\n")
 
-def sem_caches_rust(laws, out, chains_path, sem_bin, rec_bin, base_args, all_texts, tmp, jobs=None):
+def sem_caches_rust(laws, out, chains_path, sem_bin, rec_bin, base_args, all_texts, tmp, jobs=None, live=None):
     """klaw-sem 모드(#180)에서 파이썬 run_sem 이 남기는 피클 캐시 둘(_rec_cache.pkl, _knp_cache.pkl)을 같은 내용으로 쓰고,
     klaw-sem 최종 실행에 넘길 명사구 표 파일 경로를 돌려준다. laws 는 문맥 전용이 아닌 법령, sem 캐시는 이미 채워져 있다.
     - 다시 분석할 법령(레코드 캐시가 맞지 않는 것)에서 law_records 가 부르는 주어 글 S1 을 모은다: 기준일에 따라 바뀌지 않는 법령은
       klaw-rec --knp-collect, 바뀌는(volatile, sem 캐시 없음) 법령은 준용 없이 klaw-sem --knp-collect(sem 폴더는 같은 곳).
     - S1 은 kiwipiepy 로 분석해 새 템플릿을 남기고(파이썬 작업자와 같음), 나머지 글(레코드 캐시 법령, 준용 치환 뒤)은 표에만 넣는다.
-    - 다시 분석한 법령 가운데 volatile 이 아닌 것은 klaw-rec 의 (st, recs) 를 파이썬 꼴로 되돌려 레코드 캐시에 넣는다."""
+    - 다시 분석한 법령 가운데 volatile 이 아닌 것은 klaw-rec 의 (st, recs) 를 파이썬 꼴로 되돌려 레코드 캐시에 넣는다.
+    live(rust_knp 의 인자)를 주면 명사구 층을 klaw-rec·klaw-sem 이 libkiwi 로 그 자리에서 분석한다: 글을 따로 모으지 않고
+    S1 의 템플릿은 --knp-templates 로 받는다. 표가 필요 없으므로 None 을 돌려준다(all_texts 는 보지 않는다)."""
     import subprocess, shutil
     def run(cmd):
         r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -969,6 +1026,25 @@ def sem_caches_rust(laws, out, chains_path, sem_bin, rec_bin, base_args, all_tex
         todo.append(l)
     rec_base = [rec_bin, "records", "--sem-dir", sem_dir, "--chains", chains_path, "--sem-version", VERSION,
                 "--jobs", str(jobs or os.cpu_count() or 1)]
+    if np_avail and live:
+        new_knp_all = {}
+        if todo:
+            recs_p, tp = os.path.join(tmp, "recs.jsonl"), os.path.join(tmp, "tpl.jsonl")
+            run(rec_base + ["--laws", dump(os.path.join(tmp, "todo.jsonl"), todo), "--out", recs_p, "--knp-templates", tp] + live)
+            _knp_templates(tp, new_knp_all)
+            _rec_cache_save(rec_cache_path, rec_ver_key, rec_cache, recs_p, todo, chains)
+        if vol:
+            vd = os.path.join(tmp, "vol")
+            os.makedirs(vd, exist_ok=True)
+            if not os.path.exists(os.path.join(vd, "sem")):
+                os.symlink(os.path.abspath(sem_dir), os.path.join(vd, "sem"))
+            tp = os.path.join(tmp, "tplv.jsonl")
+            run([sem_bin, "run", "--laws", dump(os.path.join(tmp, "vol.jsonl"), vol), "--out", vd, "--chains", chains_path,
+                 "--knp-templates", tp] + live + base_args)
+            _knp_templates(tp, new_knp_all)
+        if new_knp_all:
+            _knp.save_disk_cache(knp_cache_path, new_knp_all)
+        return None
     s1 = set()
     if np_avail and todo:
         cp = os.path.join(tmp, "s1.jsonl")
@@ -1013,23 +1089,27 @@ def sem_caches_rust(laws, out, chains_path, sem_bin, rec_bin, base_args, all_tex
         recs_p = os.path.join(tmp, "recs.jsonl")
         run(rec_base + ["--laws", os.path.join(tmp, "todo.jsonl") if os.path.exists(os.path.join(tmp, "todo.jsonl"))
                         else dump(os.path.join(tmp, "todo.jsonl"), todo), "--out", recs_p] + (["--knp", kp] if np_avail else []))
-        new_rec_cache = dict(rec_cache)
-        meta = {l["id"]: (l["sha256"], _ctx_sig(law_ctx(l, chains))) for l in todo}
-        with open(recs_p, encoding="utf-8") as fh:
-            for ln in fh:
-                row = json.loads(ln)
-                if row["err"] is None:
-                    new_rec_cache[row["id"]] = meta[row["id"]] + (_st_from_rec(row["st"]), _recs_from_rec(row["recs"]))
-        try:
-            tmp_rc = f"{rec_cache_path}.{os.getpid()}.tmp"
-            with open(tmp_rc, "wb") as rf:
-                pickle.dump((rec_ver_key, new_rec_cache), rf, protocol=pickle.HIGHEST_PROTOCOL)
-            os.replace(tmp_rc, rec_cache_path)
-        except Exception:
-            pass
+        _rec_cache_save(rec_cache_path, rec_ver_key, rec_cache, recs_p, todo, chains)
     if new_knp_all:
         _knp.save_disk_cache(knp_cache_path, new_knp_all)
     return kp if np_avail else None
+
+def _rec_cache_save(rec_cache_path, rec_ver_key, rec_cache, recs_p, todo, chains):
+    """klaw-rec 의 줄(recs_p)에서 다시 분석한 법령(todo)의 (st, recs) 를 파이썬 꼴로 레코드 캐시에 넣어 저장한다."""
+    new_rec_cache = dict(rec_cache)
+    meta = {l["id"]: (l["sha256"], _ctx_sig(law_ctx(l, chains))) for l in todo}
+    with open(recs_p, encoding="utf-8") as fh:
+        for ln in fh:
+            row = json.loads(ln)
+            if row["err"] is None:
+                new_rec_cache[row["id"]] = meta[row["id"]] + (_st_from_rec(row["st"]), _recs_from_rec(row["recs"]))
+    try:
+        tmp_rc = f"{rec_cache_path}.{os.getpid()}.tmp"
+        with open(tmp_rc, "wb") as rf:
+            pickle.dump((rec_ver_key, new_rec_cache), rf, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp_rc, rec_cache_path)
+    except Exception:
+        pass
 
 _COUNTER_STATS = ("unit", "level", "mod", "rule", "fail", "tail", "at", "tags")
 
@@ -1127,7 +1207,18 @@ def _run_sem_rec(laws, out, jobs, chains, rec_bin, front, tmp):
         if r.returncode != 0:
             raise RuntimeError(f"klaw-rec 실패 (rc {r.returncode}): {r.stderr[-3000:]}")
     knp_args, new_knp_all = [], {}
+    kiwi_args, why = rust_knp() if np_avail else (None, None)
     if np_avail:
+        knp_note(kiwi_args, why)
+    if kiwi_args:
+        # 3. 명사구 층을 klaw-rec 이 libkiwi(klaw-knp)로 그 자리에서 분석한다. 다시 분석할 법령(todo)에서 부른 글의 템플릿만
+        #    _knp_cache.pkl 에 더한다(파이썬도 레코드 캐시를 쓰는 법령에서는 analyze 를 부르지 않는다)
+        keep_p = os.path.join(tmp, "knp_keep.json")
+        with open(keep_p, "w", encoding="utf-8") as fo:
+            json.dump(sorted({str(l["id"]) for l, _, _ in todo}), fo, ensure_ascii=False)
+        tpl_p = os.path.join(tmp, "knp_tpl.jsonl")
+        knp_args = kiwi_args + ["--knp-templates", tpl_p, "--knp-keep", keep_p]
+    elif np_avail:
         # 3. 명사구 층: 다시 분석할 법령(파이썬도 law_records 를 부르는 것)의 주어 글은 새 템플릿을 남기고,
         #    레코드 캐시를 쓰는 법령의 주어 글은 표에만 넣는다(파이썬은 그 법령에서 analyze 를 부르지 않는다)
         todo_ids = {l["id"] for l, _, _ in todo}
@@ -1172,6 +1263,8 @@ def _run_sem_rec(laws, out, jobs, chains, rec_bin, front, tmp):
         knp_args = ["--knp", kp]
     recs_p = os.path.join(tmp, "recs.jsonl")
     run(base + ["--laws", laws_p, "--shards", sd, "--out", recs_p] + knp_args)
+    if kiwi_args:
+        _knp_templates(tpl_p, new_knp_all)
     print(f"[5 sem] Rust 레코드 추출(klaw-rec)로 법령 {len(live)}개")
     # 4. 통계 합치기와 레코드 캐시 (absorb 와 같은 차례)
     total = new_stats()

@@ -1511,7 +1511,7 @@ RUST_STAGES = {
     "norm_checks": [("klaw-norm", "klaw-norm"), ("klaw-emit", "klaw-emit")],  # 뒤의 것은 검사 Lean(emit_checks)
     "shards": [("klaw-emit", "klaw-emit")],
     "audit": [("klaw-audit", "klaw-audit")],  # kbuild.py full 의 all-source-xml-audit (source_audit.py)
-    "sem_rec": [("klaw-rec", "klaw-rec")],  # 문장층 레코드 추출(law_records·_stats·샤드). 명사구 층(kiwipiepy)은 파이썬
+    "sem_rec": [("klaw-rec", "klaw-rec")],  # 문장층 레코드 추출(law_records·_stats·샤드). 명사구 층은 libkiwi 가 있으면 klaw-knp, 없으면 kiwipiepy
     "sem_front": [("ksem-front", "ksem-front")],  # sem_law 의 문장 분석. 레코드 추출은 파이썬(또는 sem_rec)
     "sem": [("klaw-sem", "klaw-sem")],  # 문장층 단계 전체(sem_law·캐시·레코드·통계·준용 옮기기). 켜면 sem_front·sem_rec 대신
 }
@@ -2121,7 +2121,8 @@ def _tables_rust(b, kcap, wif):
           f"결함 {tst['faults']}" + (": " + ", ".join(f"{k} {v}" for k, v in tg) if tg else ""))
 
 def _sem_rust(b, S):
-    """stage_sem 전체를 klaw-sem 으로(#180, 켜려면 KLAW_RUST 에 sem). 명사구 층이 켜져 있으면 두 번 돈다:
+    """stage_sem 전체를 klaw-sem 으로(#180, 켜려면 KLAW_RUST 에 sem). libkiwi 를 쓸 수 있으면(ksemcheck.rust_knp) klaw-sem 이
+    명사구 층을 그 자리에서 분석해 한 번만 돌고, 피클 캐시 둘은 sem_caches_rust 가 쓴다. 그렇지 않고 명사구 층이 켜져 있으면 두 번 돈다:
     첫 번째(--knp-collect)는 law_records 가 knp.analyze 를 부를 주어 글(run_sem 과 준용 치환 뒤)을 모으고 sem 캐시를 채우며,
     파이썬(kiwipiepy)이 그 글만 분석해 표를 만든 뒤 두 번째가 표를 받아 최종 출력을 쓴다(sem 캐시를 읽으므로 빠름).
     레코드 캐시(_rec_cache.pkl)와 명사구 캐시(_knp_cache.pkl)는 쓰지 않는다(피클. 없거나 예전 것이어도 결과는 같다).
@@ -2133,19 +2134,39 @@ def _sem_rust(b, S):
     common = ["--version", S.VERSION, "--json", "orjson" if S._orjson is not None else "std", "--jobs", _rust_jobs(b)]
     base = [b.rust["sem"]["klaw-sem"], "run", "--laws", _rust_laws_jsonl(b), "--out", b.out, "--refs", refs_p, "--junyong", jun_p] + common
     cov, typ, r1, r2, chp = (os.path.join(d, n) for n in ("coverage.json", "typing.jsonl", "report1.json", "report2.json", "chains.json"))
+    rec_bin = os.path.join(_RUST_ROOT, "klaw-rec", "target", "release", "klaw-rec")
+    if not os.access(rec_bin, os.X_OK):
+        sys.exit(f"KLAW_RUST: sem 단계에는 klaw-rec 도 필요합니다 ({rec_bin})")
+    pen, pen_st = os.path.join(d, "penalty_targets.jsonl"), os.path.join(d, "penalty_stats.json")
+    import knp as _knp
+    kiwi_args, why = S.rust_knp() if _knp.available() else (None, None)
+    if _knp.available():
+        S.knp_note(kiwi_args, why)
+    if kiwi_args:
+        # 명사구 층을 klaw-sem 이 libkiwi(klaw-knp)로 그 자리에서 분석하므로 한 번만 돈다(글 모으기·표가 없다).
+        # 그 뒤 파이썬 run_sem 이 남기는 피클 캐시 둘을 klaw-rec·klaw-sem(템플릿)으로 같은 내용으로 쓴다.
+        _rust_run(base + kiwi_args + ["--report", r1, "--chains-out", chp, "--coverage", cov, "--typing", typ,
+                                      "--penalty", pen, "--penalty-stats", pen_st])
+        S.sem_caches_rust([l for l in b.laws if not l.get("context")], b.out, chp, b.rust["sem"]["klaw-sem"], rec_bin,
+                          common, None, os.path.join(d, "caches"), b.jobs, live=kiwi_args)
+        b.rust_penalty = (pen, pen_st)
+        with open(r1, encoding="utf-8") as fh:
+            rep1 = json.load(fh)
+        with open(cov, encoding="utf-8") as fh:
+            b.rep = json.load(fh)
+        with open(typ, encoding="utf-8") as fh:
+            b.typing = [json.loads(x) for x in fh]
+        print(f"[5 sem] Rust 문장층(klaw-sem)으로 법령 {rep1['laws']}개")
+        return b.rep, rep1["cached"], rep1["junyong_moved"], rep1["errors"]
     # 첫 번째: sem 캐시를 채우고(캐시 재사용 수는 이 실행의 것), 위임 사슬과 명사구 층이 부를 주어 글을 모은다
     cp = os.path.join(d, "knp.collect.jsonl")
     _rust_run(base + ["--knp-collect", cp, "--report", r1, "--chains-out", chp])
     with open(cp, encoding="utf-8") as fh:
         texts = [json.loads(x) for x in fh]
     # 파이썬 run_sem 이 남기는 피클 캐시 둘과 명사구 표 (klaw-rec 를 씀)
-    rec_bin = os.path.join(_RUST_ROOT, "klaw-rec", "target", "release", "klaw-rec")
-    if not os.access(rec_bin, os.X_OK):
-        sys.exit(f"KLAW_RUST: sem 단계에는 klaw-rec 도 필요합니다 ({rec_bin})")
     kp = S.sem_caches_rust([l for l in b.laws if not l.get("context")], b.out, chp, b.rust["sem"]["klaw-sem"], rec_bin,
                            common, texts, os.path.join(d, "caches"), b.jobs)
     # 두 번째: 표를 받아 최종 출력(sem 캐시를 읽으므로 문장 분석을 다시 하지 않음. volatile 법령만 다시)
-    pen, pen_st = os.path.join(d, "penalty_targets.jsonl"), os.path.join(d, "penalty_stats.json")
     _rust_run(base + (["--knp", kp] if kp else []) + ["--coverage", cov, "--typing", typ, "--report", r2,
                                                       "--penalty", pen, "--penalty-stats", pen_st])
     b.rust_penalty = (pen, pen_st)

@@ -13,6 +13,7 @@
 | `sem_rec` | `klaw-rec` | `run_sem` 의 `law_records`, `_stats`, 샤드 쓰기 |
 | `sem_front` | `ksem-front` | `sem_law` 의 문장 분석(`ksem.clean`, `analyze_text`, `analyze_item`) |
 | `sem` (`all` 에 들지 않음) | `klaw-sem` (+ `klaw-rec`) | `stage_sem` 전체(sem_law·sem 캐시·레코드·coverage·위임 사슬·준용 옮기기·penalty_targets). 켜면 `sem_front`·`sem_rec` 대신 |
+| (명사구 층, `sem_rec`·`sem` 안에서) | `klaw-knp` (libkiwi) | `knp.analyze` (kiwipiepy). libkiwi 가 없으면 파이썬으로 돌아감 |
 | `audit` | `klaw-audit` | `kbuild.py full` 의 `source_audit.py` |
 | `norm_checks` | `klaw-norm` + `klaw-emit checks` | `ksemcheck.run_checks`, `group_conflicts`, `emit_checks` |
 | `shards` | `klaw-emit shards` | `stage_shards` |
@@ -43,11 +44,13 @@ KLAW_RUST=resolve,norm_checks python3 ksem/klawc.py all …          # 고른 �
 (PYTHONHASHSEED)를 따르므로 실행마다 다를 수 있습니다(#206).
 
 `sem_rec` 은 문장 분석(sem 캐시)만 파이썬 작업자(또는 `ksem-front`)가 하고, `klaw-rec` 이 레코드·통계·샤드를 냅니다.
-명사구 층은 `klaw-rec --knp-collect` 로 law_records 가 `knp.analyze` 를 부를 주어 글을 먼저 모은 뒤, 파이썬이 그 글만
-kiwipiepy 로 분석해 `--knp` 표로 넘깁니다(파이썬과 같은 글을 분석하므로 `_knp_cache.pkl` 도 같음).
+명사구 층은 libkiwi 0.25.0 을 쓸 수 있으면(`KLAW_KIWI_LIB`, `klaw-knp/README.md`) klaw-rec 이 `klaw-knp` 로 그 자리에서
+분석합니다(kiwipiepy 를 띄우지 않음). 못 쓰면 로그에 이유를 적고 예전처럼 `klaw-rec --knp-collect` 로 주어 글을 모아 파이썬이
+kiwipiepy 로 분석한 `--knp` 표를 넘깁니다. 어느 쪽이든 `_knp_cache.pkl` 내용은 파이썬과 같습니다.
 `_rec_cache.pkl` 은 파이썬 꼴(Counter, 규범 conds 의 튜플)로 되돌려 저장하므로 파이썬 빌드와 서로 이어 쓸 수 있습니다.
 
-`sem` 은 klaw-sem 을 두 번 부릅니다. 첫 번째(`--knp-collect`)는 sem 캐시를 채우고 명사구 층이 부를 주어 글(run_sem 과
+`sem` 은 libkiwi 를 쓸 수 있으면 klaw-sem 을 한 번만 부르고(명사구 층을 klaw-knp 로 그 자리에서), 피클 캐시 둘은
+klaw-rec·klaw-sem `--knp-templates` 로 씁니다. 못 쓰면 klaw-sem 을 두 번 부릅니다. 첫 번째(`--knp-collect`)는 sem 캐시를 채우고 명사구 층이 부를 주어 글(run_sem 과
 준용 치환 뒤)을 모읍니다. 파이썬이 `_rec_cache.pkl`·`_knp_cache.pkl` 을 klaw-rec 로 파이썬과 같은 내용으로 쓰고 명사구 표를
 만든 뒤, 두 번째가 표를 받아 최종 출력을 씁니다(sem 캐시를 읽으므로 문장 분석은 다시 하지 않음). `penalty_targets` 행과
 집계도 klaw-sem 이 내고, norm_checks 가 그것을 씁니다. `--json` 은 돌고 있는 파이썬에서 orjson 을 불러올 수 있는지를 따릅니다.
