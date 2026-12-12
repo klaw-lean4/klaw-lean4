@@ -7,6 +7,8 @@ name: corpus-build
 # - 서버 경로·계정은 여기 쓰지 않는다. runner 쪽 환경변수로 받는다:
 #     KLAW_SNAP_ROOT  스냅샷들이 있는 폴더(아래에 YYYY-MM-DD 폴더)
 #     KLAW_QUEUE      klaw-queue 실행 파일 (없으면 PATH 의 klaw-queue)
+#     KLAW_OUT_ROOT   빌드 출력을 둘 폴더(한 번에 약 35G). 없으면 RUNNER_TEMP
+# - 로그와 올리는 파일에서 서버 경로를 가린다(공개 저장소라 Actions 기록도 공개, #256)
 on:
   push:
     branches: [develop]
@@ -39,8 +41,14 @@ jobs:
   corpus:
     if: vars.KLAW_CORPUS_RUNNER == 'true'
     runs-on: [self-hosted, linux, klaw-corpus]
-    timeout-minutes: 360
+    # 빌드 줄에서 기다리는 시간도 들어간다. 빌드만 약 4시간(#247), 줄은 몇 시간씩 밀린다 (#256)
+    timeout-minutes: 1440
     steps:
+      - name: 서버 경로 가리기
+        run: |
+          for v in "${KLAW_SNAP_ROOT:-}" "${KLAW_OUT_ROOT:-}" "${KLAW_QUEUE:-}" "$HOME"; do
+            if [ -n "$v" ]; then echo "::add-mask::$v"; fi
+          done
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -59,29 +67,35 @@ jobs:
           SNAP: ${{ steps.snap.outputs.dir }}
         run: |
           set -o pipefail
-          out="$RUNNER_TEMP/corpus-${{ steps.snap.outputs.name }}"
+          root="${KLAW_OUT_ROOT:-$RUNNER_TEMP}"
+          # 늘 처음부터 빌드한다. 지난 실행의 출력은 여기서 지운다(실패 원인을 볼 수 있게 다음 실행 때까지는 둔다)
+          rm -rf "${root:?}"/corpus-20??-??-??
+          out="$root/corpus-${{ steps.snap.outputs.name }}"
+          mkdir -p "$out"
           echo "OUT=$out" >> "$GITHUB_ENV"
+          free=$(df -BG --output=avail "$out" | tail -1 | tr -dc 0-9)
+          if [ "$free" -lt 50 ]; then echo "출력 디스크에 남은 자리가 ${free}G 뿐임(50G 필요)"; exit 1; fi
           # 메모리 상한은 서버의 공용 queue.env(QUEUE_MEM)를 따른다. 워크플로에 박지 않아 서버 설정만 바꾸면 된다
-          "${KLAW_QUEUE:-klaw-queue}" --name "actions corpus ${GITHUB_SHA::12}" -- \
-            python3 ksem/kbuild.py full --snap "$SNAP" --out "$out" --jobs 12 --lake --detc 2>&1 | tail -200
+          # --jobs 2, 모듈 3개씩: 상한 안에서 끝까지 간 값 (#180 측정, #247). 12 는 법령 단계에서만 57G 를 쓴다
+          "${KLAW_QUEUE:-klaw-queue}" --name "actions corpus ${GITHUB_SHA::12}" --cpu 3 -- \
+            python3 ksem/kbuild.py full --snap "$SNAP" --out "$out" --jobs 2 --lake --lake-batch 3 --detc 2>&1 \
+            | tee "$out/kbuild.log" | tail -200
       - name: 요약
         if: always()
         run: |
           {
             echo "### 전체 코퍼스 빌드"
             echo "- 코드: \`${GITHUB_SHA::12}\`, 스냅샷: \`${{ steps.snap.outputs.name }}\`"
-            for part in law ordin; do
-              f="$OUT/$part/summary.json"
-              [ -f "$f" ] && python3 -I -c "import json,sys; s=json.load(open(sys.argv[1])); print(f'- {sys.argv[2]}: 법령 {s[\"laws\"]}, 인용 {s[\"refs\"]}, 진단 ' + ', '.join(f'{k} {v}' for k, v in sorted(s['faults'].items())))" "$f" "$part"
-            done
+            if [ -n "${OUT:-}" ]; then python3 -I scripts/corpus_summary.py "$OUT"; fi
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: 올릴 파일 모으기 (서버 경로는 빼고)
+        if: always()
+        run: |
+          if [ -n "${OUT:-}" ]; then python3 -I scripts/corpus_summary.py "$OUT" --export "$RUNNER_TEMP/corpus-report"; fi
       - name: 결과 요약 파일 올리기
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: corpus-${{ steps.snap.outputs.name }}-${{ github.sha }}
-          path: |
-            ${{ env.OUT }}/build_status.json
-            ${{ env.OUT }}/law/summary.json
-            ${{ env.OUT }}/ordin/summary.json
+          path: ${{ runner.temp }}/corpus-report
           if-no-files-found: warn

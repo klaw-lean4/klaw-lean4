@@ -85,7 +85,7 @@ klaw-queue --exclusive -- ./bench.sh       # 시간을 재는 일: 혼자 돌림
 
 - 둘 다 무거운 일은 `klaw-queue` 를 거칩니다. runner 가 하나라 작업도 한 번에 하나만 돌고, 손 빌드·자동 빌드와는 같은 잠금으로 줄을 섭니다.
 - concurrency 무리는 워크플로마다 따로입니다. 한 무리로 묶으면 GitHub 가 기다리던 작업을 새 작업으로 바꿔 버려(무리마다 대기 하나), PR 검사가 코퍼스 빌드를 밀어낼 수 있습니다.
-- runner 쪽 환경변수는 runner 폴더의 `.env` 에 둡니다: `KLAW_SNAP_ROOT`(스냅샷 폴더), `KLAW_QUEUE`(`klaw-queue` 경로). 워크플로에는 서버 경로를 적지 않습니다.
+- runner 쪽 환경변수는 runner 폴더의 `.env` 에 둡니다: `KLAW_SNAP_ROOT`(스냅샷 폴더), `KLAW_QUEUE`(`klaw-queue` 경로), `KLAW_OUT_ROOT`(코퍼스 빌드 출력 폴더, runner 계정이 쓸 수 있고 50G 넘게 남은 디스크. 없으면 runner 홈의 임시 폴더를 쓰고, 자리가 모자라면 시작 전에 실패합니다). 바꾸면 runner 서비스를 다시 띄워야 읽습니다. 워크플로에는 서버 경로를 적지 않습니다.
 - Python 의존성은 `requirements.lock` 해시마다 runner 홈의 venv 하나를 만들어 다시 씁니다. Lean 은 runner 계정의 elan 을 씁니다.
 - 켜고 끄기: 저장소 변수 `KLAW_CORPUS_RUNNER=true` 가 있어야 둘 다 돌고, `KLAW_SERVER_CHECK=false` 로 `server-check` 만 끕니다.
 
@@ -100,6 +100,12 @@ GitHub 는 공개 저장소에 self-hosted runner 를 쓰면 포크 PR 이 runne
 - 서비스에는 `root/harden_runner.sh` 로 메모리 상한과 권한 제한을 겁니다.
 
 새로 등록할 때(관리자): 저장소나 조직 설정의 Actions → Runners → New self-hosted runner 에서 받은 등록 토큰으로 runner 계정에서 `config.sh --unattended --url <저장소 주소> --token <토큰> --name <이름> --labels klaw-corpus` 를 하고, root 로 `./svc.sh install <계정>` 과 `root/harden_runner.sh` 를 돌립니다.
+
+## 코퍼스 빌드가 돌지 않을 때
+
+1. `corpus-build` 실행이 `queued`로 오래 남으면 runner 에 배정되지 않은 것입니다. runner 서비스가 떠 있고 라벨이 맞으면 위의 runner group 설정(공개 저장소 허용)을 봅니다.
+2. `queued` 실행 하나가 concurrency 자리를 쥐면 뒤의 push 실행은 `pending`이 되고, 더 새 push 가 오면 `cancelled`가 됩니다. 취소된 실행이 이어지면 그 앞의 `queued` 실행부터 봅니다.
+3. 작업이 시작됐는데 로그가 없으면 빌드 줄에서 기다리는 중입니다. `klaw-queue --status`로 봅니다. 시간 제한(24시간)에는 기다리는 시간도 들어갑니다.
 
 ## 안전 규칙
 
