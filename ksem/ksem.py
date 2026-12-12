@@ -1062,7 +1062,8 @@ _DELETED_ONLY_RX = re.compile(r"삭제\s*")
 
 _PRED_NOUN_RX = re.compile(r"[가-힣ㆍ·]{2,}$")
 _PRED_STEM_RX = re.compile(r"[가-힣ㆍ·]{2,}(?:하|되)?$")
-_NOT_PRED_NOUN_RX = re.compile(r"(?:경우|때|것|자|등)$")
+# '자'로 끝나는 명사는 대체로 인칭('제출자·기증자')이지만, '투자·출자·융자·증자·감자'는 서술 명사다 (#308)
+_NOT_PRED_NOUN_RX = re.compile(r"^(?!(?:[가-힣ㆍ·]+[ㆍ·])?(?:투자|출자|융자|증자|감자)$).*(?:경우|때|것|등|자)$")
 
 
 def _pred_coord(words, verb):
