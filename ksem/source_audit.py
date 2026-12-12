@@ -6,13 +6,9 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
-import contextlib
 import json
 import os
 from pathlib import Path
-import shutil
-import subprocess
-import sys
 import xml.etree.ElementTree as ET
 
 
@@ -41,14 +37,11 @@ def _scan_xml(path: str) -> tuple[str, int, int, str]:
     return root_tag, elements, text_characters, ""
 
 
-def _scan_files(paths: list[Path], executor: ProcessPoolExecutor | None) -> dict:
+def _scan_files(paths: list[Path], executor: ProcessPoolExecutor) -> dict:
     roots: Counter[str] = Counter()
     valid = invalid = elements = text_characters = 0
     errors = []
-    if executor is None:
-        results = map(_scan_xml, (str(path) for path in paths))
-    else:
-        results = executor.map(_scan_xml, (str(path) for path in paths), chunksize=32)
+    results = executor.map(_scan_xml, (str(path) for path in paths), chunksize=32)
     for path, (root_tag, element_count, char_count, error) in zip(paths, results):
         elements += element_count
         text_characters += char_count
@@ -107,19 +100,11 @@ def scan_sources(
         key=lambda path: path.name,
     )
     max_workers = min(jobs, os.cpu_count() or 1)
-    cat_paths = [
-        (category, _xml_files(category / "body"), _xml_files(category / "list"))
-        for category in categories
-    ]
-    total_xmls = sum(len(body_files) + len(list_files) for _, body_files, list_files in cat_paths)
-    pool_ctx = (
-        ProcessPoolExecutor(max_workers=max_workers)
-        if max_workers > 1 and total_xmls >= 64
-        else contextlib.nullcontext(None)
-    )
-    with pool_ctx as executor:
+    with ProcessPoolExecutor(max_workers=max_workers) as executor:
         results = {}
-        for category, body_files, list_files in cat_paths:
+        for category in categories:
+            body_files = _xml_files(category / "body")
+            list_files = _xml_files(category / "list")
             body = _scan_files(body_files, executor)
             listing = _scan_files(list_files, executor)
             catalog_records = _line_count(category / "catalog.jsonl")
@@ -160,29 +145,7 @@ def scan_sources(
     }
 
 
-def _find_rust_bin() -> str:
-    env_bin = os.environ.get("KLAW_RUST_BIN", "").strip()
-    if env_bin:
-        if os.path.isfile(env_bin):
-            return env_bin
-        raise RuntimeError(f"KLAW_RUST_BIN 경로에 실행 파일이 없습니다: {env_bin}")
-    root = Path(__file__).resolve().parent.parent
-    exe = "klaw-pipeline.exe" if os.name == "nt" else "klaw-pipeline"
-    for sub in ("release", "debug"):
-        cand = root / "rust" / "target" / sub / exe
-        if cand.is_file():
-            return str(cand)
-    found = shutil.which("klaw-pipeline")
-    if found:
-        return found
-    raise RuntimeError("KLAW_RUST=1 이지만 klaw-pipeline 바이너리를 찾을 수 없습니다")
-
-
 def main(argv: list[str] | None = None) -> int:
-    if os.environ.get("KLAW_RUST", "").strip() == "1":
-        args_list = list(sys.argv[1:] if argv is None else argv)
-        bin_path = _find_rust_bin()
-        return subprocess.run([bin_path, "source-audit", *args_list], check=False).returncode
     parser = argparse.ArgumentParser(description="모든 원문 유형의 XML 입력 범위를 검사합니다.")
     parser.add_argument("--snap", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
