@@ -48,6 +48,11 @@ target/release/klaw-rec records --laws LAWS.jsonl --sem-dir OUT/sem [--chains CH
   `keys = sorted({knp.np_key(x) for x in analyze(text)["readings"]})`. 주면 `_knp.available()` 이 True 인 것과 같고,
   표에 없는 주어가 나오면 그 법령은 오류입니다. 주지 않으면 `available()` 이 False 인 것과 같습니다.
 
+- `--knp-collect FILE` (통합용): 표를 보지 않고, `law_records` 가 `knp.analyze` 를 부를 자리의 주어 글을 모아 정렬해
+  한 줄에 JSON 문자열 하나로 씁니다. 그 자리 뒤의 흐름(어느 IR 을 보는가)은 명사구 결과와 무관하므로, 모은 글이 파이썬이
+  부르는 글과 같습니다. 이때 `--out` 의 레코드는 명사구 층이 없는 것처럼 나오므로 쓰지 않습니다(`klawc` 의 `sem_rec` 단계가
+  이 글만 kiwipiepy 로 분석해 `--knp` 표를 만듭니다).
+
 출력:
 
 - `--out`: 법령마다 한 줄, 입력 순서대로 `{"id", "st", "recs": [norms, qtys, defs, typing, dls], "err"}`.

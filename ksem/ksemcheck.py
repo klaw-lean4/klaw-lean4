@@ -1008,10 +1008,13 @@ def _run_sem_rec(laws, out, jobs, chains, rec_bin, front, tmp):
         for part, keep in (([l for l in live if l["id"] in todo_ids], True), ([l for l in live if l["id"] not in todo_ids], False)):
             if not part:
                 continue
-            lp = os.path.join(tmp, "laws.part.jsonl")
-            with open(lp, "w", encoding="utf-8") as fo:
-                for l in part:
-                    fo.write(json.dumps(l, ensure_ascii=False) + "\n")
+            if len(part) == len(live):
+                lp = laws_p
+            else:
+                lp = os.path.join(tmp, "laws.part.jsonl")
+                with open(lp, "w", encoding="utf-8") as fo:
+                    for l in part:
+                        fo.write(json.dumps(l, ensure_ascii=False) + "\n")
             cp = os.path.join(tmp, "knp.collect.jsonl")
             run(base + ["--laws", lp, "--knp-collect", cp, "--out", os.devnull])
             with open(cp, encoding="utf-8") as fh:
