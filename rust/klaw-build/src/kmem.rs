@@ -1,0 +1,194 @@
+//! `ksem/kmem.py` 의 snapshot·Sampler·cgroup_limit (#178, #180): build_stages.json 의 단계별 메모리.
+//! 결과에는 영향이 없다(읽기만 한다). 읽을 수 없는 값은 None(null).
+
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+#[repr(C)]
+struct RUsage {
+    times: [i64; 4],
+    rest: [i64; 14],
+}
+
+extern "C" {
+    fn getrusage(who: i32, usage: *mut RUsage) -> i32;
+    fn sysconf(name: i32) -> i64;
+}
+
+fn maxrss(who: i32) -> Option<u64> {
+    let mut u = RUsage { times: [0; 4], rest: [0; 14] };
+    // SAFETY: getrusage 는 넘긴 구조체만 채운다
+    let r = unsafe { getrusage(who, &mut u) };
+    (r == 0).then(|| u.rest[0] as u64 * 1024) // 리눅스 ru_maxrss 는 KB
+}
+
+fn read_int(p: &Path) -> Option<u64> {
+    let s = std::fs::read_to_string(p).ok()?;
+    let s = s.trim();
+    if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) {
+        s.parse().ok()
+    } else {
+        None
+    }
+}
+
+pub fn cgroup_dir() -> Option<PathBuf> {
+    let s = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    for line in s.lines() {
+        if let Some(rest) = line.strip_prefix("0::") {
+            let d = PathBuf::from(format!("/sys/fs/cgroup{}", rest.trim()));
+            return d.is_dir().then_some(d);
+        }
+    }
+    None
+}
+
+/// 이 프로세스에 걸린 가장 작은 memory.max(바이트). 위쪽 cgroup 까지 본다
+pub fn cgroup_limit() -> Option<u64> {
+    let mut d = cgroup_dir()?;
+    let mut best: Option<u64> = None;
+    while d.starts_with("/sys/fs/cgroup") && d.as_os_str().len() > "/sys/fs/cgroup".len() {
+        if let Some(v) = read_int(&d.join("memory.max")) {
+            best = Some(best.map_or(v, |b| b.min(v)));
+        }
+        match d.parent() {
+            Some(p) => d = p.to_path_buf(),
+            None => break,
+        }
+    }
+    best
+}
+
+fn page_size() -> u64 {
+    // SAFETY: sysconf(_SC_PAGESIZE)
+    let v = unsafe { sysconf(30) };
+    if v > 0 {
+        v as u64
+    } else {
+        4096
+    }
+}
+
+fn rss_now() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let n: u64 = s.split_whitespace().nth(1)?.parse().ok()?;
+    Some(n * page_size())
+}
+
+/// `kmem.snapshot()`: rss, maxrss, children_maxrss, cgroup_current, cgroup_peak
+pub fn snapshot() -> serde_json::Map<String, Value> {
+    let d = cgroup_dir();
+    let cg = |n: &str| d.as_ref().and_then(|d| read_int(&d.join(n)));
+    let mut m = serde_json::Map::new();
+    m.insert("rss".into(), json!(rss_now()));
+    m.insert("maxrss".into(), json!(maxrss(0)));
+    m.insert("children_maxrss".into(), json!(maxrss(-1)));
+    m.insert("cgroup_current".into(), json!(cg("memory.current")));
+    m.insert("cgroup_peak".into(), json!(cg("memory.peak")));
+    m
+}
+
+fn children(pid: u32) -> Vec<u32> {
+    let mut out = vec![];
+    if let Ok(rd) = std::fs::read_dir(format!("/proc/{pid}/task")) {
+        for t in rd.flatten() {
+            if let Ok(s) = std::fs::read_to_string(t.path().join("children")) {
+                out.extend(s.split_whitespace().filter_map(|x| x.parse::<u32>().ok()));
+            }
+        }
+    }
+    out
+}
+
+/// (PSS, Private_Clean+Private_Dirty) 바이트
+fn rollup(pid: u32) -> Option<(u64, u64)> {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
+    let (mut pss, mut prv) = (0u64, 0u64);
+    for line in s.lines() {
+        let Some((k, v)) = line.split_once(':') else { continue };
+        let kb: u64 = match v.split_whitespace().next().and_then(|x| x.parse().ok()) {
+            Some(x) => x,
+            None => continue,
+        };
+        match k {
+            "Pss" => pss = kb * 1024,
+            "Private_Clean" | "Private_Dirty" => prv += kb * 1024,
+            _ => {}
+        }
+    }
+    Some((pss, prv))
+}
+
+#[derive(Default, Clone, Copy)]
+struct Peak {
+    pss_total: Option<u64>,
+    worker_private: Option<u64>,
+    workers: Option<u64>,
+}
+
+fn sample(pk: &Mutex<Peak>) {
+    let me = std::process::id();
+    let (mut seen, mut stack) = (vec![], children(me));
+    while let Some(p) = stack.pop() {
+        seen.push(p);
+        stack.extend(children(p));
+    }
+    let Some(r0) = rollup(me) else { return };
+    let (mut tot, mut wmax, mut n) = (r0.0, 0u64, 0u64);
+    for p in seen {
+        if let Some(r) = rollup(p) {
+            n += 1;
+            tot += r.0;
+            wmax = wmax.max(r.1);
+        }
+    }
+    let mut k = pk.lock().unwrap();
+    k.pss_total = Some(k.pss_total.unwrap_or(0).max(tot));
+    k.worker_private = Some(k.worker_private.unwrap_or(0).max(wmax));
+    k.workers = Some(k.workers.unwrap_or(0).max(n));
+}
+
+/// `kmem.Sampler(interval=2.0)`: 단계가 도는 동안 주 프로세스와 자손(단계 실행 파일·파이썬 조각)의 PSS 합과
+/// 자손 하나의 고유 메모리 최고치를 쥔다
+pub struct Sampler {
+    stop: Arc<AtomicBool>,
+    peak: Arc<Mutex<Peak>>,
+    t: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Sampler {
+    pub fn start() -> Sampler {
+        let stop = Arc::new(AtomicBool::new(false));
+        let peak = Arc::new(Mutex::new(Peak::default()));
+        let t = Path::new("/proc/self").is_dir().then(|| {
+            let (s, p) = (stop.clone(), peak.clone());
+            std::thread::spawn(move || loop {
+                sample(&p);
+                for _ in 0..20 {
+                    if s.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            })
+        });
+        Sampler { stop, peak, t }
+    }
+
+    pub fn finish(mut self) -> serde_json::Map<String, Value> {
+        if let Some(t) = self.t.take() {
+            self.stop.store(true, Ordering::Relaxed);
+            let _ = t.join();
+            sample(&self.peak);
+        }
+        let k = *self.peak.lock().unwrap();
+        let mut m = serde_json::Map::new();
+        m.insert("pss_total_peak".into(), json!(k.pss_total));
+        m.insert("worker_private_peak".into(), json!(k.worker_private));
+        m.insert("workers_peak".into(), json!(k.workers));
+        m
+    }
+}

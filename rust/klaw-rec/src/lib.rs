@@ -7,6 +7,7 @@
 pub mod pyre;
 pub mod qty;
 pub mod rec;
+pub mod recpkl;
 pub mod stats;
 pub mod text;
 pub mod util;

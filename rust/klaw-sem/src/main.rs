@@ -5,6 +5,7 @@
 //!                [--coverage FILE] [--typing FILE] [--report FILE] [--chains-out FILE] [--knp-collect FILE]
 //!                [--kiwi-model DIR] [--kiwi-lib FILE] [--knp-templates FILE] [--knp-keep IDS.json]
 //!                [--penalty FILE] [--penalty-stats FILE]
+//!                [--rec-ver JSON [--rec-todo IDS.json] [--rec-todo-out FILE]]
 //!   klaw-sem chains --laws LAWS.jsonl --refs REFS.jsonl [--out FILE]
 //!   klaw-sem penalty --laws LAWS.jsonl --sem-dir DIR [--out FILE] [--stats FILE] [--jobs N]
 //!   klaw-sem version --ksem-dir DIR
@@ -186,9 +187,70 @@ fn cmd_run(o: HashMap<String, String>) {
     if let Some(p) = o.get("chains-out") {
         write_file(p, pyjson::std_string(&Value::Object(chains.clone())).as_bytes());
     }
+    // 법령별 레코드 캐시(#180, 파이썬 run_sem 과 같은 sem/_rec/<법령>.pkl 과 색인 sem/_rec_index.pkl). --rec-ver 를 주면 켠다.
+    // 다시 분석할 법령(todo)은 실행 머리에서 정한다(색인이 맞고 레코드 파일과 sem 캐시가 있으면 재사용, volatile 은 늘 todo).
+    // --rec-todo 를 주면 그 목록을 쓴다(두 번 도는 경우 첫 실행이 --rec-todo-out 으로 남긴 것). --knp-collect 실행은 쓰지 않는다.
+    let sem_dir = out.join("sem");
+    let rec_dir = sem_dir.join("_rec");
+    let rec_index_path = sem_dir.join("_rec_index.pkl");
+    let rec_ver = o.get("rec-ver").map(|s| klaw_rec::recpkl::ver_of(s).unwrap_or_else(|e| die(&e)));
+    let mut rec_todo: HashSet<String> = HashSet::new();
+    let mut rec_meta: HashMap<String, (klaw_rec::recpkl::P, klaw_rec::recpkl::P)> = HashMap::new(); // volatile 이 아닌 todo → (sha, csig)
+    let mut rec_index = None;
+    if let Some(ver) = &rec_ver {
+        std::fs::create_dir_all(&rec_dir).expect("rec dir");
+        let old = sem_dir.join("_rec_cache.pkl"); // 옛 단일 파일은 옮기지 않고 지운다(#186)
+        if old.exists() && !o.contains_key("knp-collect") {
+            std::fs::remove_file(&old).unwrap_or_else(|e| die(&format!("{}: {e}", old.display())));
+        }
+        let idx = klaw_rec::recpkl::Index::load(&rec_index_path, ver);
+        let given: Option<HashSet<String>> = o.get("rec-todo").map(|p| {
+            serde_json::from_reader(BufReader::new(File::open(p).unwrap_or_else(|e| die(&format!("rec-todo: {e}"))))).expect("rec-todo json")
+        });
+        let mut order: Vec<String> = vec![];
+        for_each_law(&laws_path, |l| {
+            if is_ctx(&l) {
+                return true;
+            }
+            let lid = klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null));
+            let vol = sem::volatile(&l);
+            let sha = klaw_rec::recpkl::P::from_json(l.get("sha256").unwrap_or(&Value::Null));
+            let cs = klaw_rec::recpkl::ctx_sig(&l, Some(&chains)).unwrap_or_else(|e| die(&format!("law_ctx {lid}: {e}")));
+            let is_todo = match &given {
+                Some(g) => g.contains(&lid),
+                None => {
+                    let hit = !vol
+                        && idx.map.get(&lid) == Some(&klaw_rec::recpkl::P::Tuple(vec![sha.clone(), cs.clone()]))
+                        && klaw_rec::recpkl::rec_path(&rec_dir, &lid).exists()
+                        && sem_dir.join(format!("{lid}.jsonl")).exists();
+                    !hit
+                }
+            };
+            if is_todo {
+                if !vol {
+                    rec_meta.insert(lid.clone(), (sha, cs));
+                }
+                order.push(lid.clone());
+                rec_todo.insert(lid);
+            }
+            true
+        });
+        if let Some(p) = o.get("rec-todo-out") {
+            write_file(p, pyjson::std_string(&json!(order)).as_bytes());
+        }
+        rec_index = Some(idx);
+    }
     let knp = o.get("knp").map(|p| klaw_rec::read_knp(Path::new(p)).unwrap_or_else(|e| die(&format!("knp: {e}"))));
     // --kiwi-model (klaw-knp): 표 없이 명사구 층을 그 자리에서 분석. --knp-templates 는 분석한 글의 템플릿(_knp_cache.pkl 용)
-    let knp = knp.or_else(|| klaw_rec::live_knp(&o).unwrap_or_else(|e| die(&e)));
+    let mut knp = knp.or_else(|| klaw_rec::live_knp(&o).unwrap_or_else(|e| die(&e)));
+    // 템플릿은 다시 분석하는 법령에서 부른 글만(파이썬은 레코드 캐시를 쓰는 법령에서 analyze 를 부르지 않는다)
+    if rec_ver.is_some() {
+        if let Some(lv) = knp.as_mut().and_then(|k| k.live.as_mut()) {
+            if lv.keep.is_none() {
+                lv.keep = Some(rec_todo.clone());
+            }
+        }
+    }
     // --knp-collect (통합용): 명사구 표를 보지 않고 law_records 가 knp.analyze 를 부를 주어 글(run_sem 과 준용 치환 뒤)을 모은다.
     // 이때 레코드·coverage 의 명사구 칸은 층이 꺼진 것처럼 나오므로, 부르는 쪽은 표를 만든 뒤 --knp 로 다시 돌린다.
     if o.contains_key("knp-collect") {
@@ -196,7 +258,6 @@ fn cmd_run(o: HashMap<String, String>) {
     }
 
     // 2. run_sem: 법령마다 sem 캐시·분석·레코드, 부모는 법령 순서로 합친다
-    let sem_dir = out.join("sem");
     let sd = out.join("shards");
     std::fs::create_dir_all(&sem_dir).expect("sem dir");
     std::fs::create_dir_all(&sd).expect("shards dir");
@@ -205,7 +266,12 @@ fn cmd_run(o: HashMap<String, String>) {
             std::fs::remove_file(e.path()).unwrap();
         }
     }
-    let env = Env { sem_dir: &sem_dir, version: &version, style, chains: Some(&chains), knp: knp.as_ref() };
+    let rec_out = match &rec_ver {
+        Some(ver) if !o.contains_key("knp-collect") => Some(sem::RecOut { dir: &rec_dir, ver, todo: &rec_todo }),
+        _ => None,
+    };
+    let writing_rec = rec_out.is_some();
+    let env = Env { sem_dir: &sem_dir, version: &version, style, chains: Some(&chains), knp: knp.as_ref(), rec: rec_out };
     let mut files: HashMap<(&'static str, u32), BufWriter<File>> = HashMap::new();
     let mut total = Total::default();
     let mut errors: IndexMap<String, String> = IndexMap::new();
@@ -254,6 +320,23 @@ fn cmd_run(o: HashMap<String, String>) {
         f.flush().unwrap();
     }
     let t_sem = t0.elapsed().as_secs_f64();
+    // 레코드 캐시 색인: 다시 분석해 성공한 volatile 아닌 법령만 넣는다(run_sem 의 new_index)
+    if let (true, Some(mut idx)) = (writing_rec, rec_index.take()) {
+        let mut dirty = false;
+        for (lid, (sha, cs)) in rec_meta.drain() {
+            if !errors.contains_key(&lid) {
+                idx.map.insert(lid, klaw_rec::recpkl::P::Tuple(vec![sha, cs]));
+                dirty = true;
+            }
+        }
+        if dirty {
+            idx.save(&rec_index_path).unwrap_or_else(|e| die(&format!("rec index: {e}")));
+        }
+    }
+    // 템플릿은 run_sem 이 끝날 때까지 것만(파이썬은 준용 옮기기 전에 _knp_cache.pkl 을 쓴다)
+    if let (Some(p), Some(k)) = (o.get("knp-templates"), knp.as_ref()) {
+        k.write_templates(Path::new(p)).unwrap_or_else(|e| die(&format!("knp-templates: {e}")));
+    }
 
     // 3. propagate_junyong
     let mut n_moved = 0u64;
@@ -298,9 +381,6 @@ fn cmd_run(o: HashMap<String, String>) {
         v.sort();
         let body: String = v.iter().map(|t| pyjson::std_string(&Value::String(t.clone())) + "\n").collect();
         write_file(p, body.as_bytes());
-    }
-    if let (Some(p), Some(k)) = (o.get("knp-templates"), knp.as_ref()) {
-        k.write_templates(Path::new(p)).unwrap_or_else(|e| die(&format!("knp-templates: {e}")));
     }
     if let Some(p) = o.get("report") {
         write_file(p, pyjson::std_string(&report).as_bytes());

@@ -1,0 +1,523 @@
+//! 파이썬 피클의 작은 부분집합 (`_parse_cache.pkl` 용).
+//!
+//! `_parse_cache.pkl` 은 `(판, {sha256: (법령ID, 이름, 뼈대, 전체)})` 이다. 파이썬은 이것을 통째로 메모리에 올리지만,
+//! 여기서는 바깥 dict 의 항목을 SETITEMS 묶음(파이썬은 1000개씩)마다 콜백으로 넘기고 버린다.
+//! 메모(MEMOIZE·BINPUT)는 첫 번째 훑기에서 실제로 다시 불리는(BINGET) 번호만 골라 두 번째 훑기에서 그것만 들고 있는다
+//! (주로 dict 열쇠 글과 법령ID 글).
+//!
+//! 쓰기는 프로토콜 4 의 연산만(FRAME·메모 없이) 쓴다. 파이썬 `pickle.load` 가 읽으면 같은 값(`==`)이다.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{self, BufReader, BufWriter, Read, Write};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PV {
+    None,
+    Bool(bool),
+    Int(i64),
+    /// LONG1/LONG4 의 바이트(작은 끝, 2의 보수)
+    BigInt(Vec<u8>),
+    Float(f64),
+    Str(String),
+    Bytes(Vec<u8>),
+    List(Vec<PV>),
+    Tuple(Vec<PV>),
+    Dict(Vec<(PV, PV)>),
+}
+
+enum Slot {
+    V(PV),
+    Mark,
+    /// 바깥 dict (항목은 콜백으로 넘겼다)
+    Top,
+}
+
+fn bad<T>(m: &str) -> io::Result<T> {
+    Err(io::Error::new(io::ErrorKind::InvalidData, format!("pickle: {m}")))
+}
+
+struct Rd<R: Read> {
+    r: R,
+}
+
+impl<R: Read> Rd<R> {
+    fn u8(&mut self) -> io::Result<Option<u8>> {
+        let mut b = [0u8; 1];
+        match self.r.read(&mut b)? {
+            0 => Ok(None),
+            _ => Ok(Some(b[0])),
+        }
+    }
+    fn n(&mut self, n: usize) -> io::Result<Vec<u8>> {
+        let mut v = vec![0u8; n];
+        self.r.read_exact(&mut v)?;
+        Ok(v)
+    }
+    fn le(&mut self, n: usize) -> io::Result<u64> {
+        let b = self.n(n)?;
+        let mut x = 0u64;
+        for (i, c) in b.iter().enumerate() {
+            x |= (*c as u64) << (8 * i);
+        }
+        Ok(x)
+    }
+    fn line(&mut self) -> io::Result<Vec<u8>> {
+        let mut v = Vec::new();
+        loop {
+            match self.u8()? {
+                Some(b'\n') => return Ok(v),
+                Some(c) => v.push(c),
+                None => return bad("eof in line"),
+            }
+        }
+    }
+    fn skip(&mut self, n: u64) -> io::Result<()> {
+        let k = io::copy(&mut (&mut self.r).take(n), &mut io::sink())?;
+        if k != n {
+            return bad("eof");
+        }
+        Ok(())
+    }
+}
+
+/// 첫 훑기: 형식이 맞는지(STOP 까지), 그리고 BINGET 으로 다시 불리는 메모 번호.
+pub fn scan(path: &str) -> io::Result<HashSet<u64>> {
+    let mut rd = Rd { r: BufReader::with_capacity(1 << 20, File::open(path)?) };
+    let mut refs = HashSet::new();
+    loop {
+        let Some(op) = rd.u8()? else { return bad("no STOP") };
+        match op {
+            b'.' => return Ok(refs),
+            0x80 => rd.skip(1)?,
+            0x95 => rd.skip(8)?,
+            b'(' | b'0' | b'1' | b'2' | b'N' | b'R' | b'a' | b'b' | b'd' | b'}' | b'e' | b'l' | b']' | b'o' | b's' | b't' | b')'
+            | b'u' | 0x81 | 0x85 | 0x86 | 0x87 | 0x88 | 0x89 | 0x8f | 0x90 | 0x91 | 0x92 | 0x93 | 0x94 | b'Q' => {}
+            b'K' | b'q' | 0x82 => rd.skip(1)?,
+            b'M' | 0x83 => rd.skip(2)?,
+            b'J' | b'r' | 0x84 => rd.skip(4)?,
+            b'G' => rd.skip(8)?,
+            b'h' => {
+                refs.insert(rd.le(1)?);
+            }
+            b'j' => {
+                refs.insert(rd.le(4)?);
+            }
+            b'g' => {
+                let l = rd.line()?;
+                let s = String::from_utf8_lossy(&l);
+                refs.insert(s.trim().parse().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "GET"))?);
+            }
+            b'F' | b'I' | b'L' | b'P' | b'S' | b'V' | b'p' => {
+                rd.line()?;
+            }
+            b'c' | b'i' => {
+                rd.line()?;
+                rd.line()?;
+            }
+            b'X' | b'T' | b'B' => {
+                let n = rd.le(4)?;
+                rd.skip(n)?
+            }
+            b'U' | b'C' | 0x8c | 0x8a => {
+                let n = rd.le(1)?;
+                rd.skip(n)?
+            }
+            0x8b => {
+                let n = rd.le(4)?;
+                rd.skip(n)?
+            }
+            0x8d | 0x8e | 0x96 => {
+                let n = rd.le(8)?;
+                rd.skip(n)?
+            }
+            _ => return bad(&format!("op {op:#x}")),
+        }
+    }
+}
+
+fn pop_mark(st: &mut Vec<Slot>, marks: &mut Vec<usize>) -> io::Result<Vec<Slot>> {
+    let Some(m) = marks.pop() else { return bad("no mark") };
+    if m > st.len() {
+        return bad("mark");
+    }
+    let v = st.split_off(m);
+    // MARK 자리 자체
+    match st.pop() {
+        Some(Slot::Mark) => Ok(v),
+        _ => bad("mark slot"),
+    }
+}
+
+fn vals(v: Vec<Slot>) -> io::Result<Vec<PV>> {
+    v.into_iter().map(|s| match s {
+        Slot::V(x) => Ok(x),
+        Slot::Top => Ok(PV::Dict(Vec::new())), // 끝의 (판, dict) 튜플: 값은 쓰지 않는다
+        Slot::Mark => bad("value expected"),
+    }).collect()
+}
+
+fn pop_v(st: &mut Vec<Slot>) -> io::Result<PV> {
+    match st.pop() {
+        Some(Slot::V(x)) => Ok(x),
+        _ => bad("stack"),
+    }
+}
+
+/// 두 번째 훑기: `(판, dict)` 를 읽으며 dict 항목을 차례로 `f(열쇠, 값)` 에 넘긴다. 판 글을 돌려준다.
+/// `ver_ok(판)` 이 거짓이면 항목을 넘기지 않고 `Ok(None)`.
+pub fn stream_entries(path: &str, refs: &HashSet<u64>, ver_ok: &dyn Fn(&str) -> bool,
+                      f: &mut dyn FnMut(PV, PV) -> io::Result<()>) -> io::Result<Option<String>> {
+    let mut at = (0u64, 0u8);
+    stream_inner(path, refs, ver_ok, f, &mut at).map_err(|x| io::Error::new(io::ErrorKind::InvalidData, format!("{x} (연산 {} {:#x})", at.0, at.1)))
+}
+
+fn stream_inner(path: &str, refs: &HashSet<u64>, ver_ok: &dyn Fn(&str) -> bool,
+                f: &mut dyn FnMut(PV, PV) -> io::Result<()>, at: &mut (u64, u8)) -> io::Result<Option<String>> {
+    let mut rd = Rd { r: BufReader::with_capacity(1 << 20, File::open(path)?) };
+    let mut st: Vec<Slot> = Vec::new();
+    let mut marks: Vec<usize> = Vec::new();
+    let mut memo: HashMap<u64, PV> = HashMap::new();
+    let mut memo_len: u64 = 0;
+    let mut ver: Option<String> = None;
+    let put = |st: &Vec<Slot>, memo: &mut HashMap<u64, PV>, idx: u64| -> io::Result<()> {
+        if refs.contains(&idx) {
+            match st.last() {
+                Some(Slot::V(x)) => {
+                    memo.insert(idx, x.clone());
+                }
+                _ => return bad("memo of non-value"),
+            }
+        }
+        Ok(())
+    };
+    loop {
+        let Some(op) = rd.u8()? else { return bad("no STOP") };
+        at.0 += 1;
+        at.1 = op;
+        match op {
+            b'.' => break,
+            0x80 => {
+                rd.skip(1)?;
+            }
+            0x95 => {
+                rd.skip(8)?;
+            }
+            b'(' => {
+                st.push(Slot::Mark);
+                marks.push(st.len());
+            }
+            b'0' => {
+                st.pop();
+            }
+            b'N' => st.push(Slot::V(PV::None)),
+            0x88 => st.push(Slot::V(PV::Bool(true))),
+            0x89 => st.push(Slot::V(PV::Bool(false))),
+            b'K' => {
+                let x = rd.le(1)? as i64;
+                st.push(Slot::V(PV::Int(x)))
+            }
+            b'M' => {
+                let x = rd.le(2)? as i64;
+                st.push(Slot::V(PV::Int(x)))
+            }
+            b'J' => {
+                let x = rd.le(4)? as u32 as i32 as i64;
+                st.push(Slot::V(PV::Int(x)))
+            }
+            0x8a | 0x8b => {
+                let n = if op == 0x8a { rd.le(1)? } else { rd.le(4)? } as usize;
+                let b = rd.n(n)?;
+                st.push(Slot::V(long_from_bytes(b)))
+            }
+            b'G' => {
+                let b = rd.n(8)?;
+                st.push(Slot::V(PV::Float(f64::from_be_bytes(b.try_into().unwrap()))))
+            }
+            b'X' | 0x8c | 0x8d => {
+                let n = match op { b'X' => rd.le(4)?, 0x8c => rd.le(1)?, _ => rd.le(8)? } as usize;
+                let b = rd.n(n)?;
+                let s = String::from_utf8(b).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "utf8"))?;
+                st.push(Slot::V(PV::Str(s)))
+            }
+            b'B' | b'C' | 0x8e => {
+                let n = match op { b'B' => rd.le(4)?, b'C' => rd.le(1)?, _ => rd.le(8)? } as usize;
+                let b = rd.n(n)?;
+                st.push(Slot::V(PV::Bytes(b)))
+            }
+            b'}' => {
+                if st.len() == 1 && marks.is_empty() && ver.is_none() {
+                    // (판, dict) 의 dict
+                    let v = match st.first() {
+                        Some(Slot::V(PV::Str(s))) => s.clone(),
+                        _ => return bad("version"),
+                    };
+                    if !ver_ok(&v) {
+                        return Ok(None);
+                    }
+                    ver = Some(v);
+                    st.push(Slot::Top);
+                } else {
+                    st.push(Slot::V(PV::Dict(Vec::new())))
+                }
+            }
+            b']' => st.push(Slot::V(PV::List(Vec::new()))),
+            b')' => st.push(Slot::V(PV::Tuple(Vec::new()))),
+            0x85 | 0x86 | 0x87 => {
+                let n = (op - 0x84) as usize;
+                if st.len() < n {
+                    return bad("tuple");
+                }
+                let v = vals(st.split_off(st.len() - n))?;
+                st.push(Slot::V(PV::Tuple(v)))
+            }
+            b't' => {
+                let v = vals(pop_mark(&mut st, &mut marks)?)?;
+                st.push(Slot::V(PV::Tuple(v)))
+            }
+            b'l' => {
+                let v = vals(pop_mark(&mut st, &mut marks)?)?;
+                st.push(Slot::V(PV::List(v)))
+            }
+            b'd' => {
+                let v = vals(pop_mark(&mut st, &mut marks)?)?;
+                let mut d = Vec::new();
+                let mut it = v.into_iter();
+                while let (Some(k), Some(x)) = (it.next(), it.next()) {
+                    d.push((k, x));
+                }
+                st.push(Slot::V(PV::Dict(d)))
+            }
+            b'a' => {
+                let x = pop_v(&mut st)?;
+                match st.last_mut() {
+                    Some(Slot::V(PV::List(l))) => l.push(x),
+                    _ => return bad("append"),
+                }
+            }
+            b'e' => {
+                let v = vals(pop_mark(&mut st, &mut marks)?)?;
+                match st.last_mut() {
+                    Some(Slot::V(PV::List(l))) => l.extend(v),
+                    _ => return bad("appends"),
+                }
+            }
+            b's' | b'u' => {
+                let v = if op == b's' {
+                    let x = pop_v(&mut st)?;
+                    let k = pop_v(&mut st)?;
+                    vec![k, x]
+                } else {
+                    vals(pop_mark(&mut st, &mut marks)?)?
+                };
+                if v.len() % 2 != 0 {
+                    return bad("setitems");
+                }
+                match st.last_mut() {
+                    Some(Slot::Top) => {
+                        let mut it = v.into_iter();
+                        while let (Some(k), Some(x)) = (it.next(), it.next()) {
+                            f(k, x)?;
+                        }
+                    }
+                    Some(Slot::V(PV::Dict(d))) => {
+                        let mut it = v.into_iter();
+                        while let (Some(k), Some(x)) = (it.next(), it.next()) {
+                            if let Some(e) = d.iter_mut().find(|(a, _)| *a == k) {
+                                e.1 = x;
+                            } else {
+                                d.push((k, x));
+                            }
+                        }
+                    }
+                    _ => return bad("setitem target"),
+                }
+            }
+            0x94 => {
+                put(&st, &mut memo, memo_len)?;
+                memo_len += 1;
+            }
+            b'q' | b'r' => {
+                let idx = if op == b'q' { rd.le(1)? } else { rd.le(4)? };
+                put(&st, &mut memo, idx)?;
+                if idx >= memo_len {
+                    memo_len = idx + 1;
+                }
+            }
+            b'h' | b'j' => {
+                let idx = if op == b'h' { rd.le(1)? } else { rd.le(4)? };
+                match memo.get(&idx) {
+                    Some(x) => st.push(Slot::V(x.clone())),
+                    None => return bad("memo get"),
+                }
+            }
+            _ => return bad(&format!("unsupported op {op:#x}")),
+        }
+    }
+    match (st.len(), st.last()) {
+        (1, Some(Slot::V(PV::Tuple(t)))) if t.len() == 2 => {}
+        _ => {}
+    }
+    Ok(ver)
+}
+
+fn long_from_bytes(b: Vec<u8>) -> PV {
+    if b.is_empty() {
+        return PV::Int(0);
+    }
+    if b.len() <= 8 {
+        let neg = b[b.len() - 1] & 0x80 != 0;
+        let mut x: u64 = if neg { u64::MAX } else { 0 };
+        for (i, c) in b.iter().enumerate() {
+            x &= !(0xffu64 << (8 * i));
+            x |= (*c as u64) << (8 * i);
+        }
+        return PV::Int(x as i64);
+    }
+    PV::BigInt(b)
+}
+
+/// 피클 쓰기(프로토콜 4 연산, 메모 없음).
+pub struct Writer<W: Write> {
+    w: W,
+    batch: usize,
+}
+
+pub fn enc(out: &mut Vec<u8>, v: &PV) {
+    match v {
+        PV::None => out.push(b'N'),
+        PV::Bool(true) => out.push(0x88),
+        PV::Bool(false) => out.push(0x89),
+        PV::Int(x) => {
+            let x = *x;
+            if (0..256).contains(&x) {
+                out.push(b'K');
+                out.push(x as u8);
+            } else if (0..65536).contains(&x) {
+                out.push(b'M');
+                out.extend_from_slice(&(x as u16).to_le_bytes());
+            } else if x >= i32::MIN as i64 && x <= i32::MAX as i64 {
+                out.push(b'J');
+                out.extend_from_slice(&(x as i32).to_le_bytes());
+            } else {
+                let mut b = x.to_le_bytes().to_vec();
+                // 최소 길이 2의 보수
+                while b.len() > 1 {
+                    let l = b[b.len() - 1];
+                    let p = b[b.len() - 2];
+                    if (l == 0 && p & 0x80 == 0) || (l == 0xff && p & 0x80 != 0) {
+                        b.pop();
+                    } else {
+                        break;
+                    }
+                }
+                out.push(0x8a);
+                out.push(b.len() as u8);
+                out.extend_from_slice(&b);
+            }
+        }
+        PV::BigInt(b) => {
+            if b.len() < 256 {
+                out.push(0x8a);
+                out.push(b.len() as u8);
+            } else {
+                out.push(0x8b);
+                out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            }
+            out.extend_from_slice(b);
+        }
+        PV::Float(f) => {
+            out.push(b'G');
+            out.extend_from_slice(&f.to_be_bytes());
+        }
+        PV::Str(s) => {
+            let b = s.as_bytes();
+            if b.len() < 256 {
+                out.push(0x8c);
+                out.push(b.len() as u8);
+            } else {
+                out.push(b'X');
+                out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            }
+            out.extend_from_slice(b);
+        }
+        PV::Bytes(b) => {
+            out.push(b'B');
+            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            out.extend_from_slice(b);
+        }
+        PV::List(l) => {
+            out.push(b']');
+            for ch in l.chunks(1000) {
+                out.push(b'(');
+                for x in ch {
+                    enc(out, x);
+                }
+                out.push(b'e');
+            }
+        }
+        PV::Tuple(t) => match t.len() {
+            0 => out.push(b')'),
+            1..=3 => {
+                for x in t {
+                    enc(out, x);
+                }
+                out.push(0x84 + t.len() as u8);
+            }
+            _ => {
+                out.push(b'(');
+                for x in t {
+                    enc(out, x);
+                }
+                out.push(b't');
+            }
+        },
+        PV::Dict(d) => {
+            out.push(b'}');
+            for ch in d.chunks(1000) {
+                out.push(b'(');
+                for (k, x) in ch {
+                    enc(out, k);
+                    enc(out, x);
+                }
+                out.push(b'u');
+            }
+        }
+    }
+}
+
+impl Writer<BufWriter<File>> {
+    /// `(ver, {` 를 연다.
+    pub fn create(path: &str, ver: &str) -> io::Result<Self> {
+        let mut w = BufWriter::with_capacity(1 << 20, File::create(path)?);
+        let mut b = vec![0x80, 4];
+        enc(&mut b, &PV::Str(ver.to_string()));
+        b.push(b'}');
+        w.write_all(&b)?;
+        Ok(Writer { w, batch: 0 })
+    }
+}
+
+impl<W: Write> Writer<W> {
+    pub fn entry(&mut self, k: &PV, v: &PV) -> io::Result<()> {
+        let mut b = Vec::new();
+        if self.batch == 0 {
+            b.push(b'(');
+        }
+        enc(&mut b, k);
+        enc(&mut b, v);
+        self.batch += 1;
+        if self.batch == 1000 {
+            b.push(b'u');
+            self.batch = 0;
+        }
+        self.w.write_all(&b)
+    }
+    pub fn finish(mut self) -> io::Result<()> {
+        if self.batch > 0 {
+            self.w.write_all(b"u")?;
+        }
+        self.w.write_all(&[0x86, b'.'])?;
+        self.w.flush()
+    }
+}

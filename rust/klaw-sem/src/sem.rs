@@ -199,6 +199,14 @@ pub struct Env<'a> {
     pub style: Style,
     pub chains: Option<&'a Map<String, Value>>,
     pub knp: Option<&'a KnpTable>,
+    /// 법령별 레코드 캐시(#180): 다시 분석한 법령(todo)의 (st, recs) 를 sem/_rec/<법령>.pkl 로 쓴다
+    pub rec: Option<RecOut<'a>>,
+}
+
+pub struct RecOut<'a> {
+    pub dir: &'a Path,
+    pub ver: &'a klaw_rec::recpkl::P,
+    pub todo: &'a std::collections::HashSet<String>,
 }
 
 fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
@@ -239,6 +247,12 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
     };
     let (st, recs) = klaw_rec::process_rows(law, &res, env.chains, env.knp)?;
     drop(res);
+    if let Some(r) = &env.rec {
+        if r.todo.contains(&id) {
+            let cs = klaw_rec::recpkl::ctx_sig(law, env.chains)?;
+            klaw_rec::recpkl::write_rec(r.dir, r.ver, law, cs, &st, &recs)?;
+        }
+    }
     let lines = shard_lines(&recs, env.style)?;
     Ok(WorkOut { st: Some(st), shard_lines: lines, typing: recs.typing, cached, err: None })
 }

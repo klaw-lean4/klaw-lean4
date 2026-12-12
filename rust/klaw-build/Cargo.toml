@@ -1,0 +1,22 @@
+[package]
+name = "klaw-build"
+version = "0.1.0"
+edition = "2021"
+description = "klawc.py all 의 구동기(run_build·Build·단계 사이 이음)를 Rust 로: 단계 실행 파일을 파일 경계로 잇는다"
+license = "Apache-2.0"
+
+[[bin]]
+name = "klaw-build"
+path = "src/main.rs"
+
+[dependencies]
+klaw-xml = { path = "../klaw-xml" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+indexmap = { version = "2", features = ["serde"] }
+sha2 = "0.10"
+md-5 = "0.10"
+rayon = "1"
+
+[profile.release]
+opt-level = 3

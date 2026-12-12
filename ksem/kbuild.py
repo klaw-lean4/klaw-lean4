@@ -197,8 +197,30 @@ class Run:
         print(f"[kbuild] {result}", flush=True)
 
 
-def klawc_cmd(raw, out, a, context=(), extra=()):
-    cmd = [sys.executable, os.path.join(HERE, "klawc.py"), "all", "--raw", ",".join(raw), "--out", out]
+DRIVER_BIN = os.path.join(os.path.dirname(HERE), "rust", "klaw-build", "target", "release", "klaw-build")
+
+
+def rust_driver():
+    """klawc.py all 대신 Rust 구동기(rust/klaw-build)를 쓸지 (#180). 쓰면 실행 파일 경로, 아니면 None.
+    KLAW_DRIVER=rust 면 늘 쓰고(없으면 멈춤), python 이면 쓰지 않는다. 비어 있으면 KLAW_RUST 에 all 이 있고
+    실행 파일이 있을 때만 쓴다(구동기는 모든 단계를 Rust 로 돌리므로 KLAW_RUST=all 과 같은 출력)."""
+    mode = os.environ.get("KLAW_DRIVER", "").strip()
+    if mode not in ("", "rust", "python"):
+        raise SystemExit(f"KLAW_DRIVER={mode}: rust 또는 python 이어야 합니다")
+    if mode == "python":
+        return None
+    ok = os.access(DRIVER_BIN, os.X_OK)
+    if mode == "rust":
+        if not ok:
+            raise SystemExit(f"KLAW_DRIVER=rust: 실행 파일이 없습니다 ({DRIVER_BIN}). rust/klaw-build 에서 cargo build --release 를 먼저 하세요")
+        return DRIVER_BIN
+    names = [x.strip() for x in os.environ.get("KLAW_RUST", "").split(",")]
+    return DRIVER_BIN if "all" in names and ok else None
+
+
+def klawc_cmd(raw, out, a, context=(), extra=(), driver=None):
+    head = [driver, "all", "--python", sys.executable] if driver else [sys.executable, os.path.join(HERE, "klawc.py"), "all"]
+    cmd = head + ["--raw", ",".join(raw), "--out", out]
     if context:
         cmd += ["--context", ",".join(context)]
     if a.jobs:
@@ -265,9 +287,10 @@ def cmd_full(a):
         audit_command += ["--semantic-scope", "detc"]
     run.step("all-source-xml-audit", audit_command)
     law_out = os.path.join(a.out, "law")
-    run.step("law+admrul", klawc_cmd(law_dirs, law_out, a, extra=extra + (["--detc", detc] if detc else [])))
+    drv = rust_driver()
+    run.step("law+admrul", klawc_cmd(law_dirs, law_out, a, extra=extra + (["--detc", detc] if detc else []), driver=drv))
     if ordin and not a.law_only:
-        run.step("ordin", klawc_cmd([ordin], os.path.join(a.out, "ordin"), a, context=law_dirs[:1], extra=extra))
+        run.step("ordin", klawc_cmd([ordin], os.path.join(a.out, "ordin"), a, context=law_dirs[:1], extra=extra, driver=drv))
     if a.lake and not a.no_lean:
         lake_step(run, os.path.join(law_out, "lean"))
         if ordin and not a.law_only:

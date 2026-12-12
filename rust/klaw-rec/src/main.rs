@@ -9,7 +9,7 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "usage: klaw-rec records --laws FILE --sem-dir DIR [--chains FILE] [--knp FILE] \
-[--knp-collect FILE] [--kiwi-model DIR] [--kiwi-lib FILE] [--knp-templates FILE] [--knp-keep IDS.json] [--sem-version V] [--shards DIR] [--out FILE|-] [--jobs N] [--window N]";
+[--knp-collect FILE] [--kiwi-model DIR] [--kiwi-lib FILE] [--knp-templates FILE] [--knp-keep IDS.json] [--sem-version V] [--rec-dir DIR --rec-ver JSON [--rec-ids IDS.json]] [--shards DIR] [--out FILE|-] [--jobs N] [--window N]";
 
 fn die(msg: &str) -> ! {
     eprintln!("{msg}");
@@ -46,6 +46,16 @@ fn main() {
     let collect = opt.get("knp-collect").cloned();
     if collect.is_some() {
         rec::KNP_COLLECT.set(Default::default()).unwrap();
+    }
+    // 법령별 레코드 캐시(#180): --rec-dir 를 주면 성공한 법령(--rec-ids 가 있으면 그 법령만)의 (ver, sha, csig, st, recs) 를
+    // sem/_rec/<법령>.pkl 꼴로 쓴다. 색인은 부르는 쪽이 고친다.
+    let rec_dir = opt.get("rec-dir").map(PathBuf::from);
+    let rec_ver = rec_dir.as_ref().map(|_| recpkl::ver_of(opt.get("rec-ver").unwrap_or_else(|| die("--rec-ver"))).unwrap_or_else(|e| die(&e)));
+    let rec_ids: Option<std::collections::HashSet<String>> = opt.get("rec-ids").map(|p| {
+        serde_json::from_reader(BufReader::new(File::open(p).expect("rec-ids"))).expect("rec-ids json")
+    });
+    if let Some(d) = &rec_dir {
+        std::fs::create_dir_all(d).expect("rec dir");
     }
     let knp = opt.get("knp").map(|p| read_knp(Path::new(p)).unwrap_or_else(|e| die(&format!("knp: {e}"))));
     let knp = knp.or_else(|| live_knp(&opt).unwrap_or_else(|e| die(&e)));
@@ -99,6 +109,17 @@ fn main() {
             .par_iter()
             .map(|law| {
                 let mut o = process_law(law, &sem_dir, version.as_deref(), chains.as_ref(), knp.as_ref());
+                if let (Some(d), Some(ver), Some(st), Some(recs)) = (&rec_dir, &rec_ver, &o.st, &o.recs) {
+                    let lid = text::py_str(&o.id);
+                    if rec_ids.as_ref().map(|s| s.contains(&lid)).unwrap_or(true) {
+                        let w = recpkl::ctx_sig(law, chains.as_ref()).and_then(|cs| recpkl::write_rec(d, ver, law, cs, st, recs));
+                        if let Err(e) = w {
+                            o.err = Some(e);
+                            o.st = None;
+                            o.recs = None;
+                        }
+                    }
+                }
                 let sl = match &o.recs {
                     Some(r) if shard_dir.is_some() => shard_lines(r),
                     _ => Ok(vec![]),

@@ -1,0 +1,1753 @@
+//! klaw-build: `python3 ksem/klawc.py all …` 의 구동기(`run_build`·`Build`·단계 사이의 이음)를 Rust 로 (#180).
+//!
+//!   klaw-build all --raw D[,D…] --out OUT [--context D,…] [--jobs N] [--incremental] [--no-lean] [--no-sem]
+//!                  [--part N/K] [--detc D,…] [--date YYYYMMDD] [--python PY] [--ksem DIR]
+//!
+//! `KLAW_RUST=all` 의 파이썬 빌드와 같은 출력(scripts/compare_build.py 로 SAME)을 낸다. 단계마다 Rust 실행 파일
+//! (klaw-xml, klaw-resolve, klaw-check, klaw-emit, klaw-tables, klaw-num, klaw-sem, klaw-rec, klaw-norm)을 부르고,
+//! 단계 사이는 파일(JSONL)로만 잇는다. 이 프로세스는 법령을 한 번에 하나씩만 읽고, 법령마다 작은 요약
+//! (ID, 원문 해시, 조 수 등)과 인용 간선만 들고 있는다.
+//! 아직 파이썬에만 있는 조각(명사구 표 kiwipiepy, kamend_impact)은 `klaw_build_py.py` 를 작은 프로세스로 부른다.
+
+mod conv;
+mod kmem;
+mod pickle;
+mod pyjson;
+
+use conv::{law_to_pv, pv_to_json};
+use indexmap::IndexMap;
+use pickle::PV;
+use pyjson::{indent1, py_float, py_str, std_line, std_string};
+use rayon::prelude::*;
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Instant;
+
+type R<T> = Result<T, String>;
+
+fn e<E: std::fmt::Display>(ctx: &str) -> impl FnOnce(E) -> String + '_ {
+    move |x| format!("{ctx}: {x}")
+}
+
+// ───────────────────────────────────────────────────────── 인자 (klawc.make_parser 와 같은 것)
+
+#[derive(Default, Clone)]
+struct Args {
+    raw: String,
+    out: String,
+    no_lean: bool,
+    no_sem: bool,
+    jobs: i64,
+    context: String,
+    incremental: bool,
+    part: String,
+    detc: String,
+    date: String,
+    python: String,
+    ksem: Option<String>,
+}
+
+fn usage_exit(msg: &str) -> ! {
+    eprintln!("usage: klaw-build all --raw RAW --out OUT [--no-lean] [--no-sem] [--jobs JOBS] [--context CONTEXT] [--incremental] [--part PART] [--detc DETC] [--date DATE] [--python PY] [--ksem DIR]");
+    eprintln!("klaw-build: error: {msg}");
+    std::process::exit(2)
+}
+
+fn is_dec(c: char) -> bool {
+    klaw_xml::py::is_decimal(c)
+}
+
+/// klawc._ymd
+fn ymd(v: &str) -> String {
+    let d: String = v.chars().filter(|&c| is_dec(c)).collect();
+    if !v.is_empty() && d.chars().count() != 8 {
+        usage_exit(&format!("argument --date: 날짜는 YYYYMMDD 여덟 자리여야 합니다: '{v}'"));
+    }
+    d
+}
+
+fn parse_args(argv: &[String]) -> Args {
+    let mut a = Args { python: "python3".into(), ..Default::default() };
+    let mut cmd = None;
+    let mut raw = None;
+    let mut out = None;
+    let mut i = 0;
+    while i < argv.len() {
+        let x = &argv[i];
+        let (k, inline) = match x.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k.to_string(), Some(v.to_string())),
+            _ => (x.clone(), None),
+        };
+        let val = |i: &mut usize| -> String {
+            if let Some(v) = inline.clone() {
+                return v;
+            }
+            *i += 1;
+            argv.get(*i).cloned().unwrap_or_else(|| usage_exit(&format!("argument {k}: expected one argument")))
+        };
+        match k.as_str() {
+            "--raw" => raw = Some(val(&mut i)),
+            "--out" => out = Some(val(&mut i)),
+            "--no-lean" => a.no_lean = true,
+            "--no-sem" => a.no_sem = true,
+            "--incremental" => a.incremental = true,
+            "--jobs" => {
+                let v = val(&mut i);
+                a.jobs = v.trim().parse().unwrap_or_else(|_| usage_exit(&format!("argument --jobs: invalid int value: '{v}'")))
+            }
+            "--context" => a.context = val(&mut i),
+            "--part" => a.part = val(&mut i),
+            "--detc" => a.detc = val(&mut i),
+            "--date" => {
+                let v = val(&mut i);
+                a.date = ymd(&v)
+            }
+            "--python" => a.python = val(&mut i),
+            "--ksem" => a.ksem = Some(val(&mut i)),
+            s if !s.starts_with('-') && cmd.is_none() => cmd = Some(s.to_string()),
+            s => usage_exit(&format!("unrecognized arguments: {s}")),
+        }
+        i += 1;
+    }
+    if cmd.as_deref() != Some("all") {
+        usage_exit("argument cmd: invalid choice (choose from 'all')");
+    }
+    a.raw = raw.unwrap_or_else(|| usage_exit("the following arguments are required: --raw"));
+    a.out = out.unwrap_or_else(|| usage_exit("the following arguments are required: --out"));
+    a
+}
+
+// ───────────────────────────────────────────────────────── 경로·실행 파일
+
+struct Env {
+    rust_root: PathBuf,
+    helper: PathBuf,
+    ksem: String,
+    python: String,
+    bins: HashMap<&'static str, String>,
+    probe: Value,
+}
+
+const BINS: [(&str, &str); 9] = [
+    ("klaw-xml", "klaw-xml"),
+    ("klaw-resolve", "klaw-resolve"),
+    ("klaw-check", "klaw-check"),
+    ("klaw-emit", "klaw-emit"),
+    ("klaw-tables", "klaw-tables"),
+    ("klaw-num", "klaw-num"),
+    ("klaw-sem", "klaw-sem"),
+    ("klaw-rec", "klaw-rec"),
+    ("klaw-norm", "klaw-norm"),
+];
+
+fn env_setup(a: &Args) -> R<Env> {
+    let exe = std::env::current_exe().map_err(e("current_exe"))?;
+    let exe = fs::canonicalize(&exe).unwrap_or(exe);
+    // rust/klaw-build/target/release/klaw-build
+    let crate_dir = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()).ok_or("실행 파일 위치")?.to_path_buf();
+    let rust_root = std::env::var("KLAW_RUST_ROOT").map(PathBuf::from).unwrap_or_else(|_| crate_dir.parent().unwrap().to_path_buf());
+    let helper = rust_root.join("klaw-build").join("klaw_build_py.py");
+    let ksem = a.ksem.clone().unwrap_or_else(|| rust_root.parent().unwrap().join("ksem").to_string_lossy().into_owned());
+    let mut bins = HashMap::new();
+    for (crate_, exe) in BINS {
+        let p = rust_root.join(crate_).join("target").join("release").join(exe);
+        if !is_exec(&p) {
+            return Err(format!("klaw-build: 실행 파일이 없습니다 ({}). rust/{crate_} 에서 cargo build --release 를 먼저 하세요", p.display()));
+        }
+        bins.insert(exe, p.to_string_lossy().into_owned());
+    }
+    let mut env = Env { rust_root, helper, ksem, python: a.python.clone(), bins, probe: Value::Null };
+    let out = env.py(&["probe"], None)?;
+    env.probe = serde_json::from_str(out.trim()).map_err(e("probe"))?;
+    Ok(env)
+}
+
+fn is_exec(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(p).map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+}
+
+impl Env {
+    fn bin(&self, n: &str) -> &str {
+        &self.bins[n]
+    }
+    /// 파이썬 조각(klaw_build_py.py) 실행. stdout 을 돌려준다.
+    fn py(&self, args: &[&str], stdout_to: Option<&Path>) -> R<String> {
+        let mut cmd = Command::new(&self.python);
+        cmd.arg(&self.helper).args(args).arg("--ksem").arg(&self.ksem);
+        run_cmd(cmd, stdout_to)
+    }
+    fn pv(&self, k: &str) -> &Value {
+        &self.probe[k]
+    }
+}
+
+fn run_cmd(mut cmd: Command, stdout_to: Option<&Path>) -> R<String> {
+    let name = format!("{:?}", cmd.get_program());
+    let args: Vec<String> = cmd.get_args().map(|x| x.to_string_lossy().into_owned()).collect();
+    if let Some(p) = stdout_to {
+        cmd.stdout(File::create(p).map_err(e("stdout file"))?);
+    } else {
+        cmd.stdout(Stdio::piped());
+    }
+    cmd.stderr(Stdio::piped());
+    let o = cmd.output().map_err(|x| format!("{name} 실행 실패: {x}"))?;
+    if !o.status.success() {
+        let err = String::from_utf8_lossy(&o.stderr);
+        let tail: String = err.chars().rev().take(4000).collect::<Vec<_>>().into_iter().rev().collect();
+        return Err(format!("{name} 실패 ({}): {}\n{}", o.status, args.join(" "), tail));
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+fn run(args: &[&str]) -> R<String> {
+    let mut c = Command::new(args[0]);
+    c.args(&args[1..]);
+    run_cmd(c, None)
+}
+
+fn cpu_count() -> i64 {
+    std::thread::available_parallelism().map(|n| n.get() as i64).unwrap_or(1)
+}
+
+// ───────────────────────────────────────────────────────── 작은 도구
+
+fn xml_files(dirs: &str) -> Vec<String> {
+    // glob(os.path.join(d, "**", "*.xml"), recursive=True) 를 정렬. 숨은 이름(.)은 glob 처럼 건너뛴다
+    fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) {
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let p = ent.path();
+            let rel = format!("{prefix}{name}");
+            if p.is_dir() {
+                if name.ends_with(".xml") {
+                    out.push(rel.clone());
+                }
+                walk(&p, &format!("{rel}/"), out);
+            } else if name.ends_with(".xml") {
+                out.push(rel);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    for d in dirs.split(',') {
+        if d.is_empty() {
+            continue;
+        }
+        let mut v = Vec::new();
+        let prefix = if d.ends_with('/') { d.to_string() } else { format!("{d}/") };
+        walk(Path::new(d), &prefix, &mut v);
+        v.sort();
+        files.extend(v);
+    }
+    files
+}
+
+fn normpath(p: &str) -> Vec<String> {
+    let abs = p.starts_with('/');
+    let mut parts: Vec<String> = Vec::new();
+    for c in p.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                if parts.last().map_or(false, |x| x != "..") {
+                    parts.pop();
+                } else if !abs {
+                    parts.push("..".into());
+                }
+            }
+            x => parts.push(x.into()),
+        }
+    }
+    let mut out = Vec::new();
+    if abs {
+        out.push(String::new());
+    }
+    out.extend(parts);
+    if out.is_empty() {
+        out.push(".".into());
+    }
+    out
+}
+
+/// klawc.path_date: (\d{4})-?(\d{2})-?(\d{2}) 를 이름 안 어디서든 찾는다
+fn path_date(dirs: &str) -> String {
+    fn find(s: &str) -> Option<String> {
+        let cs: Vec<char> = s.chars().collect();
+        for st in 0..cs.len() {
+            let mut i = st;
+            let mut got = String::new();
+            let mut ok = true;
+            for (gi, n) in [4usize, 2, 2].iter().enumerate() {
+                if gi > 0 && i < cs.len() && cs[i] == '-' {
+                    i += 1;
+                }
+                for _ in 0..*n {
+                    if i < cs.len() && is_dec(cs[i]) {
+                        got.push(cs[i]);
+                        i += 1;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if ok {
+                return Some(got);
+            }
+        }
+        None
+    }
+    for d in dirs.split(',') {
+        if d.is_empty() {
+            continue;
+        }
+        for part in normpath(d).iter().rev() {
+            if let Some(x) = find(part) {
+                return x;
+            }
+        }
+    }
+    String::new()
+}
+
+fn sha256_file(p: &str) -> std::io::Result<String> {
+    let mut f = File::open(p)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex(&h.finalize()))
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn sha256_many(paths: &[String], jobs: i64) -> R<HashMap<String, String>> {
+    let n = if paths.len() >= 32 { (if jobs > 0 { jobs } else { cpu_count() }).min(16) as usize } else { 1 };
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(n.max(1)).build().map_err(e("pool"))?;
+    let v: Vec<std::io::Result<(String, String)>> =
+        pool.install(|| paths.par_iter().map(|p| sha256_file(p).map(|h| (p.clone(), h))).collect());
+    v.into_iter().map(|x| x.map_err(|x| x.to_string())).collect()
+}
+
+fn basename(p: &str) -> String {
+    p.rsplit('/').next().unwrap_or(p).to_string()
+}
+
+fn truthy(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
+        Some(Value::Number(n)) => n.as_f64().map_or(true, |f| f != 0.0),
+    }
+}
+
+fn id_str(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        x => std_string(x),
+    }
+}
+
+fn read_json(p: &Path) -> R<Value> {
+    let s = fs::read_to_string(p).map_err(|x| format!("{}: {x}", p.display()))?;
+    serde_json::from_str(&s).map_err(|x| format!("{}: {x}", p.display()))
+}
+
+fn write_bytes(p: &Path, b: &[u8]) -> R<()> {
+    fs::write(p, b).map_err(|x| format!("{}: {x}", p.display()))
+}
+
+fn lines(p: &Path) -> R<BufReader<File>> {
+    Ok(BufReader::with_capacity(1 << 20, File::open(p).map_err(|x| format!("{}: {x}", p.display()))?))
+}
+
+fn count_lines(p: &Path) -> R<usize> {
+    let mut n = 0;
+    for l in lines(p)?.split(b'\n') {
+        l.map_err(e("read"))?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+fn i64_of(v: Option<&Value>) -> i64 {
+    match v {
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
+        Some(Value::Bool(b)) => *b as i64,
+        _ => 0,
+    }
+}
+
+fn get_i(v: &Value, k: &str) -> i64 {
+    i64_of(v.get(k))
+}
+
+fn s(v: &Value, k: &str) -> String {
+    v.get(k).map(py_str).unwrap_or_else(|| "0".into())
+}
+
+/// skeleton(law): 문맥 전용 법령의 번호 구조만 (klawc.skeleton). paras 짝은 튜플(피클로 갈 때 law_to_pv 가 바꾼다).
+fn skeleton(mut law: Value) -> Value {
+    let o = law.as_object_mut().unwrap();
+    o.insert("context".into(), Value::Bool(true));
+    o.insert("addendum".into(), Value::String(String::new()));
+    let annexes: Vec<Value> = o.get("annexes").and_then(|x| x.as_array()).cloned().unwrap_or_default().into_iter().map(|mut x| {
+        if let Some(m) = x.as_object_mut() {
+            m.insert("text".into(), Value::String(String::new()));
+        }
+        x
+    }).collect();
+    o.insert("annexes".into(), Value::Array(annexes));
+    let txt = |v: &Value| v.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    if let Some(arts) = o.get_mut("articles").and_then(|x| x.as_array_mut()) {
+        for a in arts.iter_mut() {
+            let mut paras = Vec::new();
+            for p in a["paras"].as_array().cloned().unwrap_or_default() {
+                let mut parts = vec![txt(&p)];
+                let items = p["items"].as_array().cloned().unwrap_or_default();
+                for it in &items {
+                    parts.push(txt(it));
+                }
+                for it in &items {
+                    for sb in it.get("subs").and_then(|x| x.as_array()).cloned().unwrap_or_default() {
+                        parts.push(txt(&sb));
+                    }
+                }
+                paras.push(json!([p["no"].clone(), parts.join(" ")]));
+            }
+            let mut whole = vec![txt(a)];
+            whole.extend(paras.iter().map(|x| x[1].as_str().unwrap().to_string()));
+            let whole = whole.join(" ");
+            let am = a.as_object_mut().unwrap();
+            if whole.contains("과태료") {
+                am.insert("fine_text".into(), json!({"all": whole, "paras": paras}));
+            }
+            am.insert("text".into(), Value::String(String::new()));
+            if let Some(ps) = am.get_mut("paras").and_then(|x| x.as_array_mut()) {
+                for p in ps.iter_mut() {
+                    p["text"] = Value::String(String::new());
+                    if let Some(its) = p.get_mut("items").and_then(|x| x.as_array_mut()) {
+                        for it in its.iter_mut() {
+                            it["text"] = Value::String(String::new());
+                            let subs: Vec<Value> = it.get("subs").and_then(|x| x.as_array()).cloned().unwrap_or_default()
+                                .into_iter().map(|sb| json!({"no": sb["no"].clone(), "text": ""})).collect();
+                            it.as_object_mut().unwrap().insert("subs".into(), Value::Array(subs));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    law
+}
+
+/// 가족 해시로 --part 조각 밖인가 (klawc.stage_parse 의 want_skel)
+fn part_out(part: Option<(i64, i64)>, name: &str) -> bool {
+    let Some((n, k)) = part else { return false };
+    let mut fam = klaw_xml::py::norm(name);
+    for suf in ["시행규칙", "시행령"] {
+        if let Some(x) = fam.strip_suffix(suf) {
+            fam = x.to_string();
+            break;
+        }
+    }
+    use md5::{Digest as _, Md5};
+    let h = hex(&Md5::digest(fam.as_bytes()));
+    let v = i64::from_str_radix(&h[..8], 16).unwrap();
+    v % k != n
+}
+
+// ───────────────────────────────────────────────────────── 빌드
+
+struct LawMeta {
+    id: String,
+    sha: String,
+    ctx: bool,
+    n_articles: usize,
+}
+
+#[derive(Deserialize)]
+struct PrevState {
+    #[serde(default)]
+    sha256: IndexMap<String, String>,
+    #[serde(default)]
+    files_sha256: Option<HashMap<String, String>>,
+    #[serde(default)]
+    args_sig: Option<Value>,
+    #[serde(default)]
+    edges: Vec<(String, String)>,
+}
+
+struct Build {
+    a: Args,
+    env: Env,
+    out: PathBuf,
+    files: Vec<String>,
+    ctx_files: Vec<String>,
+    part: Option<(i64, i64)>,
+    detc_dirs: Vec<String>,
+    detc_files: Vec<String>,
+    eff_date: String,
+    np_layer: Option<bool>,
+    args_sig: Value,
+    outputs_ok: bool,
+    cur_fsha_pre: Option<HashMap<String, String>>,
+    laws: Vec<LawMeta>,
+    roundtrip_checked: i64,
+    roundtrip_ok: i64,
+    bad: Vec<String>,
+    dup: Vec<String>,
+    files_sha256: IndexMap<String, String>,
+    nfuture: i64,
+    laws_path: Option<PathBuf>,
+    resolve_dir: Option<PathBuf>,
+    junyong_idx: Vec<usize>,
+    nrefs: usize,
+    edges: Vec<(String, String)>,
+    refs_checked: Option<PathBuf>,
+    faults_n: usize,
+    rep: Option<Value>,
+    typing_path: Option<PathBuf>,
+    penalty: Option<(PathBuf, PathBuf)>,
+    mods: Vec<Value>,
+    timings: Vec<(String, f64)>,
+    tmp: Option<PathBuf>,
+}
+
+fn p(b: &Build, name: &str) -> PathBuf {
+    b.out.join(name)
+}
+
+impl Build {
+    fn new(a: Args, env: Env) -> R<Build> {
+        let files = xml_files(&a.raw);
+        let ctx_files = xml_files(&a.context);
+        let part = if a.part.is_empty() {
+            None
+        } else {
+            let v: Vec<i64> = a.part.split('/').map(|x| x.trim().parse::<i64>().map_err(|_| format!("--part {}", a.part))).collect::<R<_>>()?;
+            if v.len() != 2 {
+                return Err(format!("--part {}", a.part));
+            }
+            Some((v[0], v[1]))
+        };
+        let detc_dirs: Vec<String> = a.detc.split(',').filter(|x| !x.is_empty()).map(String::from).collect();
+        let detc_files = xml_files(&a.detc);
+        let mut eff_date = a.date.clone();
+        if !detc_dirs.is_empty() && eff_date.is_empty() {
+            eff_date = path_date(&a.raw);
+            if eff_date.is_empty() {
+                eprintln!("--detc 를 쓰려면 --date YYYYMMDD 가 필요합니다 (--raw 경로에서 스냅샷 날짜를 찾지 못함)");
+                std::process::exit(1);
+            }
+        }
+        let np_layer = if a.no_sem { None } else { Some(env.pv("np_avail").as_bool().unwrap_or(false)) };
+        let opt_s = |s: &str| Value::String(s.to_string());
+        let args_sig = json!([env.pv("pipeline_ver").clone(), opt_s(&a.raw), opt_s(&a.part), opt_s(&a.context), opt_s(&a.date),
+                              opt_s(&eff_date), opt_s(&a.detc), a.no_lean, a.no_sem,
+                              match np_layer { None => Value::Null, Some(x) => Value::Bool(x) }]);
+        Ok(Build {
+            out: PathBuf::from(&a.out),
+            files, ctx_files, part, detc_dirs, detc_files, eff_date, np_layer, args_sig,
+            outputs_ok: false, cur_fsha_pre: None, laws: Vec::new(), roundtrip_checked: 0, roundtrip_ok: 0,
+            bad: Vec::new(), dup: Vec::new(), files_sha256: IndexMap::new(), nfuture: 0, laws_path: None,
+            resolve_dir: None, junyong_idx: Vec::new(), nrefs: 0, edges: Vec::new(),
+            refs_checked: None, faults_n: 0, rep: None, typing_path: None, penalty: None, mods: Vec::new(),
+            timings: Vec::new(), tmp: None, a, env,
+        })
+    }
+
+    fn all_files(&self) -> Vec<String> {
+        let mut v = self.files.clone();
+        v.extend(self.ctx_files.iter().cloned());
+        v
+    }
+
+    fn tmp(&mut self) -> R<PathBuf> {
+        if self.tmp.is_none() {
+            fs::create_dir_all(&self.out).map_err(e("mkdir out"))?;
+            let d = self.out.join(format!(".rust-{}", std::process::id()));
+            fs::create_dir_all(&d).map_err(e("mkdir tmp"))?;
+            self.tmp = Some(fs::canonicalize(&d).unwrap_or(d));
+        }
+        Ok(self.tmp.clone().unwrap())
+    }
+
+    fn jobs_s(&self) -> String {
+        (if self.a.jobs > 0 { self.a.jobs } else { cpu_count() }).to_string()
+    }
+
+    fn laws_p(&self) -> String {
+        self.laws_path.as_ref().unwrap().to_string_lossy().into_owned()
+    }
+
+    fn state_path(&self) -> PathBuf {
+        p(self, "state.json")
+    }
+}
+
+fn outputs_ready(out: &Path, no_sem: bool, no_lean: bool) -> bool {
+    let ex = |n: &str| out.join(n).exists();
+    if !(ex("summary.json") && ex("faults.jsonl")) {
+        return false;
+    }
+    for f in ["brackets.jsonl", "equiv.jsonl", "caps.jsonl", "amend_impact.jsonl"] {
+        if !ex(f) {
+            return false;
+        }
+    }
+    if !no_sem {
+        for f in ["coverage.json", "conflicts.jsonl", "resolved.jsonl", "quantity_conflicts.jsonl", "definition_conflicts.jsonl",
+                  "typing.jsonl", "fines.jsonl", "farkas_conflicts.jsonl", "conflict_groups.jsonl"] {
+            if !ex(f) {
+                return false;
+            }
+        }
+    }
+    if !no_lean && !out.join("lean").join("KLawC.lean").exists() {
+        return false;
+    }
+    true
+}
+
+fn stage_prepare(b: &mut Build) -> R<bool> {
+    fs::create_dir_all(&b.out).map_err(e("mkdir out"))?;
+    b.outputs_ok = outputs_ready(&b.out, b.a.no_sem, b.a.no_lean);
+    if b.np_layer == Some(false) {
+        eprintln!("[주의] 명사구 층 꺼짐: kiwipiepy=={} 를 불러오지 못했습니다 (python3 -I 는 사용자 사이트 패키지를 보지 않습니다). 결과가 명사구 층이 켜진 빌드와 다릅니다.",
+                  py_str(b.env.pv("kiwi_version")));
+    }
+    Ok(false)
+}
+
+fn load_prev_state(p: &Path) -> R<PrevState> {
+    let f = File::open(p).map_err(e("state.json"))?;
+    serde_json::from_reader(BufReader::with_capacity(1 << 20, f)).map_err(e("state.json"))
+}
+
+fn stage_fast_unchanged(b: &mut Build) -> R<bool> {
+    if !(b.a.incremental && b.state_path().exists() && b.outputs_ok) {
+        return Ok(false);
+    }
+    let r: R<bool> = (|| {
+        let prev = load_prev_state(&b.state_path())?;
+        let Some(pf) = prev.files_sha256.as_ref().filter(|m| !m.is_empty()) else { return Ok(false) };
+        if prev.args_sig.as_ref() != Some(&b.args_sig) {
+            return Ok(false);
+        }
+        let mut hf = b.all_files();
+        hf.extend(b.detc_files.iter().cloned());
+        let cur = sha256_many(&hf, b.a.jobs)?;
+        let same = &cur == pf;
+        b.cur_fsha_pre = Some(cur);
+        if same {
+            write_bytes(&p(b, "incremental.json"), b"{\"changed\": [], \"dirty\": []}")?;
+            println!("[incremental] 바뀐 법령 0, 다시 볼 법령(그것을 인용하는 법령 포함) 0 / {}", prev.sha256.len());
+            println!("[incremental] 변경 없음: 이전 결과를 그대로 둔다");
+            return Ok(true);
+        }
+        Ok(false)
+    })();
+    match r {
+        Ok(x) => Ok(x),
+        Err(_) => {
+            b.cur_fsha_pre = None;
+            Ok(false)
+        }
+    }
+}
+
+/// 파일 하나의 parse 결과가 놓인 곳
+#[derive(Clone)]
+enum Got {
+    None,
+    /// hits/misses 파일 안의 (파일 번호, 자리, 길이). 0 = 캐시(hits), 1 = 새로 읽음(misses)
+    Law(u8, u64, usize),
+    Err(String),
+    NoLaw,
+}
+
+struct Spool {
+    w: BufWriter<File>,
+    pos: u64,
+    path: PathBuf,
+}
+
+impl Spool {
+    fn new(path: PathBuf) -> R<Spool> {
+        Ok(Spool { w: BufWriter::with_capacity(1 << 20, File::create(&path).map_err(e("spool"))?), pos: 0, path })
+    }
+    fn put(&mut self, b: &[u8]) -> R<(u64, usize)> {
+        self.w.write_all(b).map_err(e("spool write"))?;
+        let at = self.pos;
+        self.pos += b.len() as u64;
+        Ok((at, b.len()))
+    }
+}
+
+fn read_at(f: &mut File, at: u64, n: usize) -> R<Vec<u8>> {
+    f.seek(SeekFrom::Start(at)).map_err(e("seek"))?;
+    let mut v = vec![0u8; n];
+    f.read_exact(&mut v).map_err(e("read_at"))?;
+    Ok(v)
+}
+
+fn stage_parse(b: &mut Build) -> R<bool> {
+    let all_files = b.all_files();
+    let tmp = b.tmp()?;
+    let ctx_files = b.ctx_files.clone();
+    let ctx_set: HashSet<&String> = ctx_files.iter().collect();
+    let pc_path = p(b, "_parse_cache.pkl");
+    let pc_s = pc_path.to_string_lossy().into_owned();
+    let ver = py_str(b.env.pv("parse_cache_ver"));
+    let new_pc = format!("{}.{}.tmp", pc_s, std::process::id());
+    let mut got: Vec<Got> = vec![Got::None; all_files.len()];
+    let mut dirty = false;
+    let mut pending: HashMap<String, PV> = HashMap::new();
+    let mut hits = Spool::new(tmp.join("hits.jsonl"))?;
+
+    // 1. 이전 캐시를 한 항목씩 읽어, 지금 파일과 해시가 같은 것만 꺼낸다
+    let dbg = std::env::var("KLAW_BUILD_DEBUG").is_ok();
+    let refs = if pc_path.exists() {
+        match pickle::scan(&pc_s) {
+            Ok(r) => Some(r),
+            Err(x) => {
+                if dbg {
+                    eprintln!("[debug] parse cache scan: {x}");
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if refs.is_some() && b.cur_fsha_pre.is_none() {
+        b.cur_fsha_pre = sha256_many(&all_files, b.a.jobs).ok();
+    }
+    let mut writer = pickle::Writer::create(&new_pc, &ver).map_err(e("parse cache"))?;
+    if let (Some(refs), Some(fsha)) = (refs.as_ref(), b.cur_fsha_pre.as_ref()) {
+        let mut by_sha: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, f) in all_files.iter().enumerate() {
+            if let Some(h) = fsha.get(f) {
+                by_sha.entry(h.as_str()).or_default().push(i);
+            }
+        }
+        let part = b.part;
+        let r = pickle::stream_entries(&pc_s, refs, &|v| v == ver, &mut |k, v| {
+            let PV::Str(sha) = &k else { return Err(std::io::Error::other("key")) };
+            let PV::Tuple(mut t) = v else { return Err(std::io::Error::other("entry")) };
+            if t.len() != 4 {
+                return Err(std::io::Error::other("entry len"));
+            }
+            let mut any_miss = false;
+            if let Some(ids) = by_sha.get(sha.as_str()) {
+                for &i in ids {
+                    let f = &all_files[i];
+                    let lid_truthy = matches!(&t[0], PV::Str(s) if !s.is_empty()) || matches!(&t[0], PV::Int(x) if *x != 0);
+                    let lname = match &t[1] { PV::Str(s) => s.clone(), _ => String::new() };
+                    let want_skel = ctx_set.contains(f) || (part.is_some() && lid_truthy && part_out(part, &lname));
+                    let chosen = if want_skel {
+                        if t[2] != PV::None {
+                            Some(2)
+                        } else if t[3] != PV::None {
+                            let full = pv_to_json(&t[3])?;
+                            t[2] = law_to_pv(&skeleton(full))?;
+                            dirty = true;
+                            Some(2)
+                        } else {
+                            None
+                        }
+                    } else if t[3] != PV::None {
+                        Some(3)
+                    } else {
+                        None
+                    };
+                    match chosen {
+                        Some(j) => {
+                            let mut law = pv_to_json(&t[j])?;
+                            if let Some(o) = law.as_object_mut() {
+                                o.insert("file".into(), Value::String(basename(f)));
+                            }
+                            let (at, n) = hits.put(&std_line(&law)).map_err(std::io::Error::other)?;
+                            got[i] = Got::Law(0, at, n);
+                        }
+                        None => any_miss = true,
+                    }
+                }
+            }
+            let ent = PV::Tuple(t);
+            if any_miss {
+                pending.insert(sha.clone(), ent);
+            } else {
+                writer.entry(&k, &ent)?;
+            }
+            Ok(())
+        });
+        if dbg {
+            eprintln!("[debug] parse cache stream: {:?}", r.as_ref().map(|x| x.is_some()));
+        }
+        if !matches!(r, Ok(Some(_))) {
+            // 파이썬이 캐시를 읽지 못한 경우와 같게 빈 캐시로
+            got = vec![Got::None; all_files.len()];
+            pending.clear();
+            dirty = false;
+            hits = Spool::new(tmp.join("hits.jsonl"))?;
+            writer = pickle::Writer::create(&new_pc, &ver).map_err(e("parse cache"))?;
+        }
+    }
+    hits.w.flush().map_err(e("hits"))?;
+
+    // 2. 캐시에 없는 파일: klaw-xml (오류가 난 것은 파이썬 parse_law_xml 로 다시. 오류 문구가 그대로 남기 때문)
+    let mut groups: IndexMap<bool, Vec<usize>> = IndexMap::new();
+    for (i, f) in all_files.iter().enumerate() {
+        if matches!(got[i], Got::None) {
+            groups.entry(ctx_set.contains(f)).or_default().push(i);
+        }
+    }
+    let n_miss: usize = groups.values().map(|v| v.len()).sum();
+    let mut misses = Spool::new(tmp.join("misses.jsonl"))?;
+    for (is_ctx, idx) in &groups {
+        let lst = tmp.join("parse.lst");
+        let body: String = idx.iter().map(|&i| format!("{}\n", all_files[i])).collect();
+        write_bytes(&lst, body.as_bytes())?;
+        let mut cmd = Command::new(b.env.bin("klaw-xml"));
+        cmd.args(["parse", "--jobs", &b.jobs_s(), "--list"]).arg(&lst);
+        if *is_ctx {
+            cmd.arg("--ctx");
+        }
+        if let Some((n, k)) = b.part {
+            cmd.args(["--part", &format!("{n}/{k}")]);
+        }
+        let mut child = cmd.stdout(Stdio::piped()).spawn().map_err(e("klaw-xml"))?;
+        let rd = BufReader::with_capacity(1 << 20, child.stdout.take().unwrap());
+        let mut n = 0;
+        let mut errs = Vec::new();
+        for ln in rd.lines() {
+            let ln = ln.map_err(e("klaw-xml out"))?;
+            let mut row: Value = serde_json::from_str(&ln).map_err(e("klaw-xml json"))?;
+            let i = *idx.get(n).ok_or("klaw-xml 출력이 입력보다 많습니다")?;
+            if row["file"].as_str() != Some(all_files[i].as_str()) {
+                return Err(format!("klaw-xml 출력 순서가 입력과 다릅니다: {} != {}", row["file"], all_files[i]));
+            }
+            n += 1;
+            if !row["err"].is_null() || row["law"].is_null() {
+                errs.push(i);
+                continue;
+            }
+            let law = row["law"].take();
+            let (at, l) = misses.put(&std_line(&law))?;
+            got[i] = Got::Law(1, at, l);
+        }
+        let st = child.wait().map_err(e("klaw-xml wait"))?;
+        if !st.success() || n != idx.len() {
+            return Err(format!("klaw-xml 이 실패했습니다 ({st}, {n}/{}개)", idx.len()));
+        }
+        if !errs.is_empty() {
+            let body: String = errs.iter().map(|&i| format!("{}\n", all_files[i])).collect();
+            write_bytes(&lst, body.as_bytes())?;
+            let lst_s = lst.to_string_lossy().into_owned();
+            let mut args = vec!["parse-err", "--list", lst_s.as_str()];
+            if *is_ctx {
+                args.push("--ctx");
+            }
+            let ps = b.part.map(|(n, k)| format!("{n}/{k}"));
+            if let Some(x) = ps.as_ref() {
+                args.push("--part");
+                args.push(x);
+            }
+            let out = b.env.py(&args, None)?;
+            for (ln, &i) in out.lines().zip(errs.iter()) {
+                let mut row: Value = serde_json::from_str(ln).map_err(e("parse-err json"))?;
+                if let Some(er) = row["err"].as_str() {
+                    got[i] = Got::Err(er.to_string());
+                } else if row["law"].is_null() {
+                    got[i] = Got::NoLaw;
+                } else {
+                    let law = row["law"].take();
+                    let (at, l) = misses.put(&std_line(&law))?;
+                    got[i] = Got::Law(1, at, l);
+                }
+            }
+        }
+    }
+    misses.w.flush().map_err(e("misses"))?;
+    if n_miss > 0 {
+        println!("[1 parse] Rust 파서(klaw-xml)로 {n_miss}개 읽음");
+    }
+
+    // 3. 파일 차례로 법령을 모은다(중복 ID 는 먼저 읽은 것). 새로 읽은 것은 캐시에 넣는다(파이썬 두 번째 고리와 같은 차례)
+    let mut fh = [File::open(&hits.path).map_err(e("hits"))?, File::open(&misses.path).map_err(e("misses"))?];
+    // 같은 sha 를 여러 파일이 새로 읽었으면 마지막 것까지 캐시 항목을 들고 있는다
+    let mut remain: HashMap<String, usize> = HashMap::new();
+    let mut miss_laws: Vec<Option<(String, bool)>> = vec![None; all_files.len()];
+    for (i, g) in got.iter().enumerate() {
+        if let Got::Law(1, at, n) = g {
+            let law: Value = serde_json::from_slice(&read_at(&mut fh[1], *at, *n)?).map_err(e("law"))?;
+            if truthy(law.get("id")) {
+                let sha = id_str(&law["sha256"]);
+                *remain.entry(sha.clone()).or_default() += 1;
+                miss_laws[i] = Some((sha, truthy(law.get("context"))));
+            }
+        }
+    }
+    let laws_path = tmp.join("laws.jsonl");
+    let mut lw = Spool::new(laws_path.clone())?;
+    let mut seen: HashMap<String, String> = HashMap::new();
+    let date = b.a.date.clone();
+    for (i, f) in all_files.iter().enumerate() {
+        let (mut law, from_miss) = match &got[i] {
+            Got::Law(k, at, n) => (serde_json::from_slice::<Value>(&read_at(&mut fh[*k as usize], *at, *n)?).map_err(e("law"))?, *k == 1),
+            Got::Err(er) => {
+                b.bad.push(er.clone());
+                continue;
+            }
+            Got::NoLaw => {
+                b.bad.push(f.clone());
+                continue;
+            }
+            Got::None => return Err(format!("parse 결과 없음: {f}")),
+        };
+        if from_miss {
+            if let Some((sha, is_ctx)) = &miss_laws[i] {
+                let prev = pending.remove(sha);
+                let (ps, pf) = match prev {
+                    Some(PV::Tuple(mut t)) if t.len() == 4 => (std::mem::replace(&mut t[2], PV::None), std::mem::replace(&mut t[3], PV::None)),
+                    _ => (PV::None, PV::None),
+                };
+                let lp = law_to_pv(&law).map_err(e("pv"))?;
+                let idv = json_to_pv_s(&law["id"])?;
+                let nmv = json_to_pv_s(&law["name"])?;
+                let ent = if *is_ctx { PV::Tuple(vec![idv, nmv, lp, pf]) } else { PV::Tuple(vec![idv, nmv, ps, lp]) };
+                dirty = true;
+                let r = remain.get_mut(sha).unwrap();
+                *r -= 1;
+                if *r == 0 {
+                    writer.entry(&PV::Str(sha.clone()), &ent).map_err(e("parse cache"))?;
+                } else {
+                    pending.insert(sha.clone(), ent);
+                }
+            }
+        }
+        b.files_sha256.insert(f.clone(), id_str(&law["sha256"]));
+        let idv = law.get("id").cloned().unwrap_or(Value::Null);
+        if truthy(Some(&idv)) {
+            let id = id_str(&idv);
+            if let Some(first) = seen.get(&id) {
+                b.dup.push(format!("{f}: 법령ID {id} 중복 (먼저 읽은 {first} 를 쓴다)"));
+                continue;
+            }
+            seen.insert(id.clone(), f.clone());
+            if !date.is_empty() {
+                if let Some(arts) = law.get_mut("articles").and_then(|x| x.as_array_mut()) {
+                    for art in arts.iter_mut() {
+                        let eff: String = art.get("effective").and_then(|x| x.as_str()).unwrap_or("").chars().filter(|&c| is_dec(c)).collect();
+                        if eff.chars().count() == 8 && eff > date {
+                            art.as_object_mut().unwrap().insert("future".into(), Value::Bool(true));
+                            b.nfuture += 1;
+                        }
+                    }
+                }
+            }
+            let ctx = truthy(law.get("context"));
+            b.roundtrip_checked += i64_of(law.get("roundtrip_checked"));
+            b.roundtrip_ok += i64_of(law.get("roundtrip_ok"));
+            let n_articles = law.get("articles").and_then(|x| x.as_array()).map_or(0, |x| x.len());
+            lw.put(&std_line(&law))?;
+            b.laws.push(LawMeta { id, sha: id_str(&law["sha256"]), ctx, n_articles });
+        } else {
+            b.bad.push(f.clone());
+        }
+    }
+    lw.w.flush().map_err(e("laws.jsonl"))?;
+    for (sha, ent) in pending.drain() {
+        // 새로 읽다가 실패한 파일의 이전 항목은 그대로 남긴다
+        writer.entry(&PV::Str(sha), &ent).map_err(e("parse cache"))?;
+    }
+    drop(fh);
+    let _ = fs::remove_file(&hits.path);
+    let _ = fs::remove_file(&misses.path);
+    b.laws_path = Some(laws_path);
+    if dirty {
+        writer.finish().map_err(e("parse cache"))?;
+        fs::rename(&new_pc, &pc_path).map_err(e("parse cache rename"))?;
+    } else {
+        drop(writer);
+        let _ = fs::remove_file(&new_pc);
+    }
+    for df in b.detc_files.clone() {
+        if let Some(h) = b.cur_fsha_pre.as_ref().and_then(|m| m.get(&df)) {
+            b.files_sha256.insert(df.clone(), h.clone());
+        } else if Path::new(&df).exists() {
+            b.files_sha256.insert(df.clone(), sha256_file(&df).map_err(e("sha"))?);
+        }
+    }
+    let nctx = b.laws.iter().filter(|l| l.ctx).count();
+    println!("[1 parse] {}개 법령 + 문맥 전용 {nctx}개, 해석 실패 {}, 법령ID 중복으로 건너뜀 {}", b.laws.len() - nctx, b.bad.len(), b.dup.len());
+    Ok(false)
+}
+
+fn json_to_pv_s(v: &Value) -> R<PV> {
+    conv::json_to_pv(v).map_err(e("pv"))
+}
+
+#[derive(Deserialize)]
+struct RefSD {
+    src: Value,
+    dst: Value,
+}
+
+fn stage_resolve(b: &mut Build) -> R<bool> {
+    let d = b.tmp()?.join("resolve");
+    let ds = d.to_string_lossy().into_owned();
+    run(&[b.env.bin("klaw-resolve"), "--jobs", &b.jobs_s(), "--annex", "--out", &ds, &b.laws_p()])?;
+    let jlines: Vec<String> = lines(&d.join("junyong.jsonl"))?.lines().collect::<Result<_, _>>().map_err(e("junyong"))?;
+    let want: HashSet<&str> = jlines.iter().map(|s| s.as_str()).collect();
+    let mut by_line: HashMap<String, usize> = HashMap::new();
+    let mut nrefs = 0;
+    let mut n_out = 0;
+    let mut edges: BTreeSet<(String, String)> = BTreeSet::new();
+    for (i, ln) in lines(&d.join("refs.jsonl"))?.lines().enumerate() {
+        let ln = ln.map_err(e("refs"))?;
+        let r: RefSD = serde_json::from_str(&ln).map_err(e("refs json"))?;
+        nrefs += 1;
+        if r.dst.is_null() {
+            n_out += 1;
+        }
+        if want.contains(ln.as_str()) && !by_line.contains_key(&ln) {
+            by_line.insert(ln.clone(), i);
+        }
+        if truthy(Some(&r.dst)) && r.src != r.dst {
+            edges.insert((id_str(&r.src), id_str(&r.dst)));
+        }
+    }
+    let mut jidx = Vec::with_capacity(jlines.len());
+    for ln in &jlines {
+        match by_line.get(ln) {
+            Some(&i) => jidx.push(i),
+            None => {
+                let head: String = ln.chars().take(200).collect();
+                return Err(format!("klaw-resolve: refs 에 없는 준용: {head}"));
+            }
+        }
+    }
+    let ndeleg = count_lines(&d.join("deleg.jsonl"))?;
+    println!("[2 resolve] Rust 링커(klaw-resolve)로 법령 {}개 풀음", b.laws.len());
+    println!("[2 resolve] 인용 {nrefs}개 (코퍼스 밖 {n_out}), 위임 문구 {ndeleg}, 준용 {}", jidx.len());
+    b.junyong_idx = jidx;
+    b.nrefs = nrefs;
+    b.edges = edges.into_iter().collect();
+    b.resolve_dir = Some(d);
+    Ok(false)
+}
+
+fn cur_sha_map(b: &Build) -> IndexMap<String, String> {
+    let mut m = IndexMap::new();
+    for l in &b.laws {
+        m.insert(l.id.clone(), l.sha.clone());
+    }
+    m
+}
+
+fn files_sha_opt(b: &Build) -> Option<&IndexMap<String, String>> {
+    if b.bad.is_empty() && b.dup.is_empty() { Some(&b.files_sha256) } else { None }
+}
+
+fn stage_incremental(b: &mut Build) -> R<bool> {
+    if !(b.a.incremental && b.state_path().exists()) {
+        return Ok(false);
+    }
+    let prev = load_prev_state(&b.state_path())?;
+    let cur = cur_sha_map(b);
+    let mut changed: BTreeSet<String> = cur.iter().filter(|(k, h)| prev.sha256.get(*k) != Some(*h)).map(|(k, _)| k.clone()).collect();
+    for k in prev.sha256.keys() {
+        if !cur.contains_key(k) {
+            changed.insert(k.clone());
+        }
+    }
+    let mut rev: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (a, c) in prev.edges.iter().chain(b.edges.iter()) {
+        rev.entry(c.as_str()).or_default().push(a.as_str());
+    }
+    let mut seen: BTreeSet<String> = changed.clone();
+    let mut todo: Vec<String> = changed.iter().cloned().collect();
+    while let Some(x) = todo.pop() {
+        if let Some(ys) = rev.get(x.as_str()) {
+            for y in ys {
+                if !seen.contains(*y) {
+                    seen.insert(y.to_string());
+                    todo.push(y.to_string());
+                }
+            }
+        }
+    }
+    let v = json!({"changed": changed.iter().collect::<Vec<_>>(), "dirty": seen.iter().collect::<Vec<_>>()});
+    write_bytes(&p(b, "incremental.json"), std_string(&v).as_bytes())?;
+    println!("[incremental] 바뀐 법령 {}, 다시 볼 법령(그것을 인용하는 법령 포함) {} / {}", changed.len(), seen.len(), cur.len());
+    let cur_f = files_sha_opt(b);
+    let prev_f = prev.files_sha256.as_ref();
+    let same_f = match (prev_f, cur_f) {
+        (Some(p_), Some(c)) => p_.len() == c.len() && c.iter().all(|(k, v)| p_.get(k) == Some(v)),
+        _ => false,
+    };
+    if changed.is_empty() && prev.args_sig.as_ref() == Some(&b.args_sig) && b.outputs_ok && cur_f.is_some() && same_f {
+        println!("[incremental] 변경 없음: 이전 결과를 그대로 둔다");
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[derive(Deserialize)]
+struct FaultGK {
+    grade: Value,
+    kind: Value,
+}
+
+fn stage_check(b: &mut Build) -> R<bool> {
+    let d = b.tmp()?;
+    let rd = b.resolve_dir.clone().unwrap();
+    let jidx_p = d.join("junyong_idx.txt");
+    let body: String = b.junyong_idx.iter().map(|i| format!("{i}\n")).collect();
+    write_bytes(&jidx_p, body.as_bytes())?;
+    let refs2 = d.join("refs.checked.jsonl");
+    let stats_p = d.join("check_stats.json");
+    let faults_p = p(b, "faults.jsonl");
+    let ps = |x: &Path| x.to_string_lossy().into_owned();
+    let mut cmd: Vec<String> = vec![b.env.bin("klaw-check").into(), "check".into(), "--laws".into(), b.laws_p(), "--laws-plain".into(),
+        "--refs".into(), ps(&rd.join("refs.jsonl")), "--deleg".into(), ps(&rd.join("deleg.jsonl")), "--junyong-idx".into(), ps(&jidx_p),
+        "--annex".into(), ps(&rd.join("annex.jsonl")), "--faults-out".into(), ps(&faults_p), "--refs-out".into(), ps(&refs2),
+        "--stats-out".into(), ps(&stats_p), "--jobs".into(), b.jobs_s()];
+    if !b.a.date.is_empty() {
+        cmd.extend(["--date".into(), b.a.date.clone()]);
+    }
+    if !b.detc_dirs.is_empty() {
+        cmd.extend(["--detc".into(), b.detc_dirs.join(","), "--snapshot".into(), b.eff_date.clone()]);
+    }
+    run(&cmd.iter().map(|s| s.as_str()).collect::<Vec<_>>())?;
+    let st = read_json(&stats_p)?;
+    b.nrefs = count_lines(&refs2)?;
+    b.refs_checked = Some(refs2);
+    println!("[3 check] Rust(klaw-check)로 인용 {}개 검사", s(&st, "refs"));
+    if !b.detc_dirs.is_empty() {
+        println!("[3b detc] 헌재결정례 {}건 대조, 위헌·불합치 조문 현존 신호 {}", s(&st, "detc_seen"), s(&st, "detc_faults"));
+    }
+    let mut cnt: IndexMap<(String, String), i64> = IndexMap::new();
+    let mut nf = 0;
+    for ln in lines(&faults_p)?.lines() {
+        let ln = ln.map_err(e("faults"))?;
+        let f: FaultGK = serde_json::from_str(&ln).map_err(e("faults json"))?;
+        *cnt.entry((py_str(&f.grade), py_str(&f.kind))).or_default() += 1;
+        nf += 1;
+    }
+    b.faults_n = nf;
+    let mut sorted: Vec<_> = cnt.iter().collect();
+    sorted.sort();
+    println!("[3 check] 유효 인용 {}, 진단 {nf}: {}", s(&st, "refs_ok"),
+             sorted.iter().map(|((g, k), n)| format!("{g}/{k} {n}")).collect::<Vec<_>>().join(", "));
+    let mut la = Map::new();
+    for l in &b.laws {
+        if !l.ctx {
+            la.insert(l.id.clone(), json!(l.n_articles));
+        }
+    }
+    let mut fm = Map::new();
+    for ((g, k), n) in &cnt {
+        fm.insert(format!("{g}/{k}"), json!(n));
+    }
+    let summary = json!({
+        "laws": b.laws.len(), "parse_failed": b.bad.iter().take(200).collect::<Vec<_>>(), "parse_failed_count": b.bad.len(),
+        "duplicate_skipped": b.dup.iter().take(200).collect::<Vec<_>>(), "duplicate_skipped_count": b.dup.len(), "refs": b.nrefs,
+        "future_articles_skipped": b.nfuture, "law_articles": la, "roundtrip_checked": b.roundtrip_checked,
+        "roundtrip_ok": b.roundtrip_ok, "refs_ok": st.get("refs_ok").cloned().unwrap_or(Value::Null), "faults": fm,
+    });
+    write_bytes(&p(b, "summary.json"), &indent1(&summary))?;
+    Ok(false)
+}
+
+fn stage_emit(b: &mut Build) -> R<bool> {
+    if b.a.no_lean {
+        return Ok(false);
+    }
+    let refs = b.refs_checked.clone().unwrap().to_string_lossy().into_owned();
+    let faults = p(b, "faults.jsonl").to_string_lossy().into_owned();
+    let lean_src = py_str(b.env.pv("lean_src"));
+    let out = run(&[b.env.bin("klaw-emit"), "--laws", &b.laws_p(), "--refs", &refs, "--faults", &faults,
+                    "--out", &b.a.out, "--kernel", &lean_src, "--jobs", &b.jobs_s()])?;
+    let mods: Vec<Value> = serde_json::from_str(out.trim()).map_err(e("klaw-emit"))?;
+    b.mods = mods;
+    println!("[4 emit] Rust(klaw-emit)로 구조 Lean 을 씀");
+    println!("[4 emit] 구조 Lean 모듈 {}개", b.mods.len());
+    Ok(false)
+}
+
+fn extend_mods(b: &mut Build, v: &Value) {
+    if let Some(a) = v.as_array() {
+        b.mods.extend(a.iter().cloned());
+    }
+}
+
+/// kamend_impact.run (개정 영향): klaw-tables amend. amend_impact.jsonl·AmendImpact.lean 을 쓰고 {ais, ast, amods} 를 돌려준다.
+fn amend_impact(b: &mut Build) -> R<Value> {
+    let mut cmd = vec![b.env.bin("klaw-tables").to_string(), "amend".into(), "--laws".into(), b.laws_p(), "--out".into(), b.a.out.clone(),
+                       "--jobs".into(), b.jobs_s()];
+    if b.a.no_lean {
+        cmd.push("--no-lean".into());
+    }
+    let o = run(&cmd.iter().map(|x| x.as_str()).collect::<Vec<_>>())?;
+    let am: Value = serde_json::from_str(o.trim()).map_err(e("klaw-tables amend"))?;
+    Ok(json!({"n": am["ais"].clone(), "classifications": am["ast"]["classifications"].clone(), "mods": am["amods"].clone()}))
+}
+
+fn stage_tables(b: &mut Build) -> R<bool> {
+    let mut cmd = vec![b.env.bin("klaw-tables").to_string(), "run".into(), "--laws".into(), b.laws_p(), "--out".into(), b.a.out.clone(),
+                       "--jobs".into(), b.jobs_s()];
+    if b.a.no_lean {
+        cmd.push("--no-lean".into());
+    }
+    let sres: Value = serde_json::from_str(run(&cmd.iter().map(|x| x.as_str()).collect::<Vec<_>>())?.trim()).map_err(e("klaw-tables"))?;
+    println!("[4b tax] Rust(klaw-tables)로 누진 구간표·세율표 동치·국세 대응을 봄");
+    extend_mods(b, &sres["tmods"]);
+    extend_mods(b, &sres["emods"]);
+    let eq = &sres["equiv"];
+    println!("[4c equiv] 명시 세율표 {}쌍: 동치 {}, 반례 {}, 보류 {}", s(eq, "pairs"), s(eq, "ok"), s(eq, "counterexample"), s(eq, "hold"));
+    let mut ccmd = vec![b.env.bin("klaw-num").to_string(), "caps".into(), "--laws".into(), b.laws_p(), "--out".into(), b.a.out.clone(),
+                        "--jobs".into(), b.jobs_s()];
+    if b.a.no_lean {
+        ccmd.push("--no-lean".into());
+    }
+    let c: Value = serde_json::from_str(run(&ccmd.iter().map(|x| x.as_str()).collect::<Vec<_>>())?.trim()).map_err(e("klaw-num caps"))?;
+    let (mut ncap, mut nbad) = (0, 0);
+    for ln in lines(&p(b, "caps.jsonl"))?.lines() {
+        let ln = ln.map_err(e("caps"))?;
+        let r: Value = serde_json::from_str(&ln).map_err(e("caps json"))?;
+        ncap += 1;
+        if !truthy(r.get("ok")) {
+            nbad += 1;
+        }
+    }
+    extend_mods(b, &c["mods"]);
+    let mut why: Vec<(String, String)> = c["why"].as_object().map(|m| m.iter().map(|(k, v)| (k.clone(), py_str(v))).collect()).unwrap_or_default();
+    why.sort();
+    println!("[4c cap] 한도를 둔 위임 {ncap}쌍 대조, 한도 위반 {nbad}{}",
+             if why.is_empty() { String::new() } else { format!(" (짝짓지 못함: {})", why.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ")) });
+    extend_mods(b, &sres["mmods"]);
+    let m = &sres["mirror"];
+    println!("[4d mirror] 국세 대응 조문 {}개 · 값 {}개 대조, 어긋남 {} ({}개 조문, 일몰 지남 {}, 대응 없음 {})",
+             s(m, "paired"), s(m, "items"), s(m, "unmatched"), s(m, "articlesFlagged"), s(m, "sunsetPassed"), s(m, "noCounterpart"));
+    let am = amend_impact(b)?;
+    extend_mods(b, &am["mods"]);
+    let mut ac: Vec<(String, String)> = am["classifications"].as_object().map(|m| m.iter().map(|(k, v)| (k.clone(), py_str(v))).collect()).unwrap_or_default();
+    ac.sort();
+    println!("[4f amend] 숫자 개정 {}건: {}", s(&am, "n"), ac.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", "));
+    let tst = &sres["tax"];
+    let tg: Vec<String> = sres["tax_grades"].as_array().cloned().unwrap_or_default().iter().map(|x| format!("{} {}", py_str(&x[0]), py_str(&x[1]))).collect();
+    println!("[4b tax] 누진 구간표 {}개 중 {}개 형식화 ({}행, 못 읽은 행 {}), 결함 {}{}", s(tst, "tables"), s(tst, "read"), s(tst, "rows"),
+             s(tst, "row_failed"), s(tst, "faults"), if tg.is_empty() { String::new() } else { format!(": {}", tg.join(", ")) });
+    Ok(false)
+}
+
+/// 명사구 표(kiwipiepy)와 파이썬 피클 캐시 둘을 만드는 자리. Rust 판(klaw-knp)이 생기면 이 함수만 바꾼다.
+fn knp_table(b: &mut Build, chains: &Path, texts: &Path, todo: &Path, tmp: &Path, common: &[String]) -> R<Option<String>> {
+    let jobs = b.a.jobs.to_string();
+    let ps = |x: &Path| x.to_string_lossy().into_owned();
+    let (ch, tx, tm, td) = (ps(chains), ps(texts), ps(tmp), ps(todo));
+    let laws = b.laws_p();
+    let mut args: Vec<&str> = vec!["knp", "--laws", &laws, "--out", &b.a.out, "--chains", &ch, "--todo", &td, "--sem-bin", b.env.bin("klaw-sem"),
+                                   "--rec-bin", b.env.bin("klaw-rec"), "--texts", &tx, "--tmp", &tm, "--jobs", &jobs, "--"];
+    args.extend(common.iter().map(|x| x.as_str()));
+    let o = b.env.py(&args, None)?;
+    let kp = o.lines().last().unwrap_or("").trim().to_string();
+    Ok(if kp.is_empty() { None } else { Some(kp) })
+}
+
+fn stage_sem(b: &mut Build) -> R<bool> {
+    if b.a.no_sem {
+        return Ok(false);
+    }
+    let t0 = Instant::now();
+    let d = b.tmp()?.join("klaw-sem");
+    fs::create_dir_all(&d).map_err(e("mkdir"))?;
+    let refs_p = b.refs_checked.clone().unwrap();
+    // junyong = refs(검사 뒤)의 junyong_idx 자리 줄
+    let jun_p = d.join("junyong.jsonl");
+    {
+        let want: HashSet<usize> = b.junyong_idx.iter().cloned().collect();
+        let mut got: HashMap<usize, String> = HashMap::new();
+        for (i, ln) in lines(&refs_p)?.lines().enumerate() {
+            let ln = ln.map_err(e("refs"))?;
+            if want.contains(&i) {
+                got.insert(i, ln);
+            }
+        }
+        let mut w = BufWriter::new(File::create(&jun_p).map_err(e("junyong"))?);
+        for i in &b.junyong_idx {
+            let v: Value = serde_json::from_str(&got[i]).map_err(e("junyong json"))?;
+            w.write_all(&std_line(&v)).map_err(e("junyong"))?;
+        }
+        w.flush().map_err(e("junyong"))?;
+    }
+    let ps = |x: &Path| x.to_string_lossy().into_owned();
+    let json_style = if b.env.pv("orjson").as_bool() == Some(true) { "orjson" } else { "std" };
+    let common: Vec<String> = vec!["--version".into(), py_str(b.env.pv("sem_version")), "--json".into(), json_style.into(), "--jobs".into(), b.jobs_s()];
+    let base: Vec<String> = [b.env.bin("klaw-sem").to_string(), "run".into(), "--laws".into(), b.laws_p(), "--out".into(), b.a.out.clone(),
+                             "--refs".into(), ps(&refs_p), "--junyong".into(), ps(&jun_p)].into_iter().chain(common.iter().cloned()).collect();
+    let [cov, typ, r1, r2, chp, cp, todo_p, tp] = ["coverage.json", "typing.jsonl", "report1.json", "report2.json", "chains.json",
+        "knp.collect.jsonl", "rec_todo.json", "knp_tpl.jsonl"].map(|n| d.join(n));
+    let (pen, pen_st) = (d.join("penalty_targets.jsonl"), d.join("penalty_stats.json"));
+    // 법령별 레코드 캐시(sem/_rec/<법령>.pkl 과 색인 _rec_index.pkl, #180)는 klaw-sem 이 한 법령씩 쓴다(--rec-ver)
+    let rec_ver: Vec<String> = vec!["--rec-ver".into(), py_str(b.env.pv("rec_ver"))];
+    // 명사구 층: libkiwi 를 쓸 수 있으면(ksemcheck.rust_knp) klaw-sem 이 그 자리에서 분석해 한 번만 돈다. 못 쓰면 이유를 알리고
+    // 예전처럼 두 번 돌며 파이썬(kiwipiepy)이 표를 만든다 (ksemcheck.knp_note 와 같은 줄)
+    let np = b.env.pv("np_avail").as_bool() == Some(true);
+    let kiwi: Option<Vec<String>> = b.env.pv("kiwi_args").as_array().map(|a| a.iter().map(py_str).collect());
+    if np {
+        match &kiwi {
+            Some(_) => println!("[5 sem] Rust 명사구 층(klaw-knp, libkiwi {})으로 분석 (kiwipiepy 를 띄우지 않음)", py_str(b.env.pv("kiwi_lib_version"))),
+            None => println!("[5 sem] Rust 명사구 층을 쓸 수 없어 kiwipiepy 로 표를 만듭니다 ({})", py_str(b.env.pv("kiwi_why"))),
+        }
+    }
+    let tail = |c: &mut Vec<String>, rp: &Path| {
+        c.extend(["--coverage".into(), ps(&cov), "--typing".into(), ps(&typ), "--report".into(), ps(rp), "--penalty".into(), ps(&pen),
+                  "--penalty-stats".into(), ps(&pen_st)]);
+    };
+    let (rep1, rep2) = if let (true, Some(ka)) = (np, &kiwi) {
+        let mut c = base.clone();
+        c.extend(ka.iter().cloned());
+        c.extend(rec_ver.iter().cloned());
+        c.extend(["--knp-templates".into(), ps(&tp), "--chains-out".into(), ps(&chp)]);
+        tail(&mut c, &r1);
+        run(&c.iter().map(|x| x.as_str()).collect::<Vec<_>>())?;
+        // 다시 분석한 법령에서 부른 글의 템플릿을 _knp_cache.pkl 에 더한다(파이썬 피클이라 작은 파이썬 조각)
+        let tps = ps(&tp);
+        b.env.py(&["knp-save", "--out", &b.a.out, "--templates", &tps], None)?;
+        let rep1 = read_json(&r1)?;
+        println!("[5 sem] Rust 문장층(klaw-sem)으로 법령 {}개", s(&rep1, "laws"));
+        (rep1.clone(), rep1)
+    } else {
+        let mut c1 = base.clone();
+        c1.extend(rec_ver.iter().cloned());
+        c1.extend(["--rec-todo-out".into(), ps(&todo_p), "--knp-collect".into(), ps(&cp), "--report".into(), ps(&r1), "--chains-out".into(), ps(&chp)]);
+        run(&c1.iter().map(|x| x.as_str()).collect::<Vec<_>>())?;
+        let ntexts = count_lines(&cp)?;
+        let kp = knp_table(b, &chp, &cp, &todo_p, &d.join("caches"), &common)?;
+        let mut c2 = base.clone();
+        c2.extend(rec_ver.iter().cloned());
+        c2.extend(["--rec-todo".into(), ps(&todo_p)]);
+        if let Some(k) = &kp {
+            c2.extend(["--knp".into(), k.clone()]);
+        }
+        tail(&mut c2, &r2);
+        run(&c2.iter().map(|x| x.as_str()).collect::<Vec<_>>())?;
+        let rep1 = read_json(&r1)?;
+        println!("[5 sem] Rust 문장층(klaw-sem)으로 법령 {}개 (명사구 층이 부를 글 {ntexts})", s(&rep1, "laws"));
+        (rep1, read_json(&r2)?)
+    };
+    b.penalty = Some((pen, pen_st));
+    let rep = read_json(&cov)?;
+    b.typing_path = Some(typ);
+    println!("[5b junyong] 치환을 갖춘 준용 {}건의 규범을 호출 지점으로 옮김", s(&rep2, "junyong_moved"));
+    // _print_sem
+    let cov_f = rep["coverage"].as_f64().unwrap_or(0.0);
+    println!("[5 sem] 문장·항목 {}개 중 {}개를 IR 로 ({:.2}%), 모호 {}개, 캐시 재사용 법령 {}, 법령 오류 {}  ({:.0}초)",
+             s(&rep, "units"), s(&rep, "parsed"), cov_f * 100.0, s(&rep, "ambiguous"), s(&rep1, "cached"), s(&rep2, "errors"), t0.elapsed().as_secs_f64());
+    if b.np_layer == Some(false) {
+        println!("        명사구 층 꺼짐 (kiwipiepy 없음, coverage.json np_layer=false)");
+    }
+    if let Some(bu) = rep["by_unit"].as_object() {
+        for (u, c) in bu {
+            let ok = get_i(c, "ok");
+            let fail = get_i(c, "fail");
+            let rate = c["rate"].as_f64().unwrap_or(0.0);
+            println!("        {:<8} {:>9} / {:<9} {:>6.2}%", u, ok, ok + fail, rate * 100.0);
+        }
+    }
+    let fr: Vec<String> = rep["fail_reason"].as_object().map(|m| m.iter().map(|(k, v)| format!("{k} {}", py_str(v))).collect()).unwrap_or_default();
+    println!("        실패 사유: {}", fr.join(", "));
+    b.rep = Some(rep);
+    Ok(false)
+}
+
+fn pair_label(g: &Value) -> String {
+    let (x, y) = (&g["x"], &g["y"]);
+    let ps = py_str;
+    let mut s_ = if x["law_id"] != y["law_id"] {
+        let (nx, ny) = if x["law"] != y["law"] {
+            (ps(&x["law"]), ps(&y["law"]))
+        } else {
+            (format!("{}(ID {})", ps(&x["law"]), ps(&x["law_id"])), format!("{}(ID {})", ps(&y["law"]), ps(&y["law_id"])))
+        };
+        format!("{nx} {}·{ny} {}", ps(&x["art"]), ps(&y["art"]))
+    } else {
+        format!("{} {}", ps(&x["law"]), ps(&x["art"])) + &if x["art"] == y["art"] { String::new() } else { format!("·{}", ps(&y["art"])) }
+    };
+    let pp: Vec<&Value> = g.get("para_pairs").and_then(|v| v.as_array()).map(|a| a.iter().filter(|p| p.as_array().map_or(false, |q| q.iter().any(|z| truthy(Some(z))))).collect()).unwrap_or_default();
+    let side = |n: &Value| if truthy(Some(n)) { format!("제{}항", ps(n)) } else { "조".into() };
+    if pp.is_empty() {
+        s_ += &format!(" {}건", ps(&g["members"]));
+        return s_;
+    }
+    let tail = pp.iter().take(3).map(|p| format!("{}-{}", side(&p[0]), side(&p[1]))).collect::<Vec<_>>().join(", ") + if pp.len() > 3 { " …" } else { "" };
+    s_ + &format!(" {}건 [{tail}]", ps(&g["members"]))
+}
+
+fn num_gt(a: &Value, c: &Value) -> bool {
+    match (a.as_i64(), c.as_i64()) {
+        (Some(x), Some(y)) => x > y,
+        _ => a.as_f64().unwrap_or(0.0) > c.as_f64().unwrap_or(0.0),
+    }
+}
+
+/// 줄마다 고침(kv)을 넣어 파이썬 json.dumps 꼴로 다시 쓴다(고침이 없어도 다시 씀: 파이썬 dump_jsonl 과 같게)
+fn rewrite_jsonl(src: &Path, dst: &Path, muts: Option<&HashMap<usize, Map<String, Value>>>) -> R<usize> {
+    let mut w = BufWriter::with_capacity(1 << 20, File::create(dst).map_err(|x| format!("{}: {x}", dst.display()))?);
+    let mut n = 0;
+    for (i, ln) in lines(src)?.lines().enumerate() {
+        let ln = ln.map_err(e("read"))?;
+        let mut r: Value = serde_json::from_str(&ln).map_err(e("json"))?;
+        if let Some(kv) = muts.and_then(|m| m.get(&i)) {
+            if let Some(o) = r.as_object_mut() {
+                for (k, v) in kv {
+                    o.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        w.write_all(&std_line(&r)).map_err(e("write"))?;
+        n += 1;
+    }
+    w.flush().map_err(e("write"))?;
+    Ok(n)
+}
+
+fn stage_norm_checks(b: &mut Build) -> R<bool> {
+    if b.a.no_sem {
+        return Ok(false);
+    }
+    if b.rep.is_none() {
+        return Err("norm_checks 단계는 sem 단계 뒤에만 돌 수 있다 (같은 Build 에서 sem 을 먼저 돌리세요)".into());
+    }
+    let t0 = Instant::now();
+    let d = b.tmp()?;
+    let nd = d.join("norm");
+    let ps = |x: &Path| x.to_string_lossy().into_owned();
+    let mut cmd = vec![b.env.bin("klaw-norm").to_string(), "check".into(), "--shards".into(), ps(&p(b, "shards")), "--out".into(), ps(&nd),
+                       "--jobs".into(), b.jobs_s()];
+    if !b.a.no_lean {
+        cmd.push("--full".into());
+    }
+    run(&cmd.iter().map(|x| x.as_str()).collect::<Vec<_>>())?;
+    let st = read_json(&nd.join("check_stats.json"))?;
+    let typ = b.typing_path.clone().unwrap();
+    let ntyping = count_lines(&typ)?;
+    // fines: klaw-num fines 의 줄
+    let fines_raw = d.join("fines.raw.jsonl");
+    let mut fc = Command::new(b.env.bin("klaw-num"));
+    fc.args(["fines", "--laws", &b.laws_p(), "--jobs", &b.jobs_s()]);
+    run_cmd(fc, Some(&fines_raw))?;
+    println!("[7 fine] Rust(klaw-num)로 과태료 금액을 읽음");
+    let (mut nfines, mut nover) = (0, 0);
+    for ln in lines(&fines_raw)?.lines() {
+        let ln = ln.map_err(e("fines"))?;
+        if ln.trim().is_empty() {
+            continue;
+        }
+        let f: Value = serde_json::from_str(&ln).map_err(e("fines json"))?;
+        nfines += 1;
+        if num_gt(&f["amount"], &f["cap"]) {
+            nover += 1;
+        }
+    }
+    let (pen, pen_st) = b.penalty.clone().unwrap();
+    let pst = read_json(&pen_st)?;
+    let npens = rewrite_jsonl(&pen, &p(b, "penalty_targets.jsonl"), None)?;
+    let g0 = |k: &str| pst.get(k).map(py_str).unwrap_or_else(|| "0".into());
+    println!("[7 penalty] 벌칙이 인용한 같은 법 조·항 {}개, 의무·금지 양상 없음 {npens} (형식화 실패로 보류 {}, 다른 법령 등 범위 밖 {}, 대상 없음 {})",
+             g0("penalty_refs"), g0("held_failed"), g0("out_of_scope"), g0("no_target"));
+    println!("[7 fine] 과태료 금액 {nfines}개 대조, 상한 초과 {nover}");
+    println!("[7 check] 규범 충돌 후보 {} (상한 초과로 개수만 센 쌍 {}), 기본 논리·배타 조건으로 해소 {}, 수치 불일치 {}, 정의 불일치 {}, 법률유보 후보 {ntyping}, 기한 모순 {}  ({:.0}초)",
+             s(&st, "conflicts"), s(&st, "capped_pairs"), s(&st, "resolved"), s(&st, "quantity_conflicts"), s(&st, "definition_conflicts"),
+             s(&st, "farkas_conflicts"), t0.elapsed().as_secs_f64());
+    let mut cg: Vec<(Vec<String>, String)> = st["conflict_counts"].as_object().map(|m| m.iter().map(|(k, v)| (k.split('/').map(String::from).collect(), py_str(v))).collect()).unwrap_or_default();
+    cg.sort();
+    for (k, v) in &cg {
+        println!("        {}: {v}", k.join(" "));
+    }
+    let mut top: Vec<(i64, usize, Value)> = Vec::new();
+    for (i, ln) in lines(&nd.join("conflict_groups.jsonl"))?.lines().enumerate() {
+        let ln = ln.map_err(e("groups"))?;
+        let g: Value = serde_json::from_str(&ln).map_err(e("groups json"))?;
+        top.push((-get_i(&g, "members"), i, g));
+        top.sort_by(|a, c| (a.0, a.1).cmp(&(c.0, c.1)));
+        top.truncate(3);
+    }
+    let ngroups = get_i(&st, "conflict_groups");
+    println!("        조문 쌍 그룹 {ngroups}개{}", if ngroups != 0 {
+        format!(" (큰 순: {})", top.iter().map(|t| pair_label(&t.2)).collect::<Vec<_>>().join(", "))
+    } else { String::new() });
+    let mut gsz: Vec<(i64, String)> = st["group_size"].as_object().map(|m| m.iter().map(|(k, v)| (k.parse().unwrap_or(0), py_str(v))).collect()).unwrap_or_default();
+    gsz.sort();
+    println!("        그룹 크기 분포: {}", gsz.iter().map(|(k, v)| format!("≥{k}: {v}")).collect::<Vec<_>>().join(", "));
+    let mut muts: HashMap<String, HashMap<usize, Map<String, Value>>> = HashMap::new();
+    if !b.a.no_lean {
+        let o = run(&[b.env.bin("klaw-emit"), "penalty", "--rows", &ps(&p(b, "penalty_targets.jsonl")), "--out", &b.a.out])?;
+        let m: Value = serde_json::from_str(o.trim()).map_err(e("klaw-emit penalty"))?;
+        extend_mods(b, &m);
+        let ed = d.join("emit_checks_in");
+        fs::create_dir_all(&ed).map_err(e("mkdir"))?;
+        for (name, src) in [("conflicts", "conflicts.full.jsonl"), ("certs", "certs.jsonl"), ("qconf", "quantity_conflicts.jsonl"),
+                            ("res_pairs", "resolved.full.jsonl"), ("farkas", "farkas_conflicts.jsonl")] {
+            std::os::unix::fs::symlink(nd.join(src), ed.join(format!("{name}.jsonl"))).map_err(e("symlink"))?;
+        }
+        std::os::unix::fs::symlink(&typ, ed.join("typing.jsonl")).map_err(e("symlink"))?;
+        std::os::unix::fs::symlink(&fines_raw, ed.join("fines.jsonl")).map_err(e("symlink"))?;
+        let mut_p = d.join("mutations.jsonl");
+        let o = run(&[b.env.bin("klaw-emit"), "checks", "--in", &ps(&ed), "--out", &b.a.out, "--mutations", &ps(&mut_p), "--jobs", &b.jobs_s()])?;
+        let res: Value = serde_json::from_str(o.trim()).map_err(e("klaw-emit checks"))?;
+        extend_mods(b, &res["mods"]);
+        println!("        무모순 인증서 {}개 (원자가 많아 건너뜀 {})", s(&res, "certs_ok"), s(&res, "certs_skipped"));
+        println!("        [7 check] Rust(klaw-norm, klaw-emit checks)로 검사하고 검사 Lean 을 씀");
+        for ln in lines(&mut_p)?.lines() {
+            let ln = ln.map_err(e("mutations"))?;
+            let v: Value = serde_json::from_str(&ln).map_err(e("mutations json"))?;
+            let name = py_str(&v[0]);
+            let i = v[1].as_u64().ok_or("mutation idx")? as usize;
+            let ent = muts.entry(name).or_default().entry(i).or_default();
+            if let Some(kv) = v[2].as_object() {
+                for (k, x) in kv {
+                    ent.insert(k.clone(), x.clone());
+                }
+            }
+        }
+    } else {
+        println!("        [7 check] Rust(klaw-norm)로 검사");
+    }
+    for (name, fname) in [("conflicts", "conflicts.jsonl"), ("res_pairs", "resolved.jsonl"), ("qconf", "quantity_conflicts.jsonl"),
+                          ("farkas", "farkas_conflicts.jsonl"), ("", "definition_conflicts.jsonl"), ("", "conflict_groups.jsonl")] {
+        match muts.get(name).filter(|m| !m.is_empty()) {
+            None => {
+                fs::rename(nd.join(fname), p(b, fname)).map_err(e("rename"))?;
+            }
+            Some(m) => {
+                // 고친 줄만 다시 쓰고 나머지는 받은 줄 그대로 (파이썬과 같음)
+                let mut w = BufWriter::new(File::create(p(b, fname)).map_err(e("write"))?);
+                for (i, ln) in lines(&nd.join(fname))?.split(b'\n').enumerate() {
+                    let ln = ln.map_err(e("read"))?;
+                    if let Some(kv) = m.get(&i) {
+                        let mut r: Value = serde_json::from_slice(&ln).map_err(e("json"))?;
+                        for (k, v) in kv {
+                            r.as_object_mut().unwrap().insert(k.clone(), v.clone());
+                        }
+                        w.write_all(&std_line(&r)).map_err(e("write"))?;
+                    } else {
+                        w.write_all(&ln).map_err(e("write"))?;
+                        w.write_all(b"\n").map_err(e("write"))?;
+                    }
+                }
+                w.flush().map_err(e("write"))?;
+            }
+        }
+    }
+    rewrite_jsonl(&typ, &p(b, "typing.jsonl"), muts.get("typing"))?;
+    rewrite_jsonl(&fines_raw, &p(b, "fines.jsonl"), muts.get("fines"))?;
+    let mut rep = b.rep.take().unwrap();
+    {
+        let o = rep.as_object_mut().ok_or("coverage")?;
+        o.insert("conflicts".into(), st["conflict_counts"].clone());
+        o.insert("resolved".into(), st["resolved"].clone());
+        o.insert("quantity_conflicts".into(), st["quantity_conflicts"].clone());
+        o.insert("definition_conflicts".into(), st["definition_conflicts"].clone());
+        o.insert("typing_candidates".into(), json!(ntyping));
+        o.insert("penalty_targets".into(), pst.clone());
+        o.insert("group_size".into(), st["group_size"].clone());
+        o.insert("capped_pairs".into(), st["capped_pairs"].clone());
+        o.insert("conflict_group_schema".into(), b.env.pv("group_schema").clone());
+    }
+    write_bytes(&p(b, "coverage.json"), &indent1(&rep))?;
+    b.rep = Some(rep);
+    if truthy(st.get("qual_order_ambiguous")) {
+        println!("        [주의] 한정어 순서가 갈리는 해소 쌍 {}개 (Rust klaw-norm 은 처음 나온 순서, 파이썬은 집합 순서: #202)", s(&st, "qual_order_ambiguous"));
+    }
+    Ok(false)
+}
+
+fn stage_shards(b: &mut Build) -> R<bool> {
+    if b.a.no_lean {
+        return Ok(false);
+    }
+    let mp = b.tmp()?.join("mods.json");
+    write_bytes(&mp, &std_line(&Value::Array(b.mods.clone())))?;
+    let o = run(&[b.env.bin("klaw-emit"), "shards", "--mods", &mp.to_string_lossy(), "--out", &b.a.out])?;
+    let shards: Value = serde_json::from_str(o.trim()).map_err(e("klaw-emit shards"))?;
+    println!("[emit] Rust(klaw-emit shards)로 샤드를 씀");
+    println!("[emit] Lean 모듈 {}개, 샤드 {}개 → {}  (lake build 로 커널 검사, 바뀐 모듈만 다시 빌드)", b.mods.len(),
+             shards.as_array().map_or(0, |a| a.len()), Path::new(&b.a.out).join("lean").display());
+    Ok(false)
+}
+
+fn stage_state(b: &mut Build) -> R<bool> {
+    // json.dump(cur_state, ensure_ascii=False). 법령 수만큼의 글을 한 줄씩 흘려 쓴다
+    let f = File::create(b.state_path()).map_err(e("state.json"))?;
+    let mut w = BufWriter::with_capacity(1 << 20, f);
+    let q = |s: &str| std_string(&Value::String(s.to_string()));
+    let mut buf = String::from("{\"sha256\": {");
+    for (i, l) in b.laws.iter().enumerate() {
+        if i > 0 {
+            buf.push_str(", ");
+        }
+        buf.push_str(&q(&l.id));
+        buf.push_str(": ");
+        buf.push_str(&q(&l.sha));
+    }
+    buf.push_str("}, \"files_sha256\": ");
+    match files_sha_opt(b) {
+        None => buf.push_str("null"),
+        Some(m) => {
+            buf.push('{');
+            for (i, (k, v)) in m.iter().enumerate() {
+                if i > 0 {
+                    buf.push_str(", ");
+                }
+                buf.push_str(&q(k));
+                buf.push_str(": ");
+                buf.push_str(&q(v));
+            }
+            buf.push('}');
+        }
+    }
+    buf.push_str(", \"args_sig\": ");
+    buf.push_str(&std_string(&b.args_sig));
+    buf.push_str(", \"edges\": [");
+    for (i, (a, c)) in b.edges.iter().enumerate() {
+        if i > 0 {
+            buf.push_str(", ");
+        }
+        buf.push('[');
+        buf.push_str(&q(a));
+        buf.push_str(", ");
+        buf.push_str(&q(c));
+        buf.push(']');
+    }
+    buf.push_str("]}");
+    w.write_all(buf.as_bytes()).map_err(e("state.json"))?;
+    w.flush().map_err(e("state.json"))?;
+    Ok(false)
+}
+
+type Stage = fn(&mut Build) -> R<bool>;
+
+const STAGES: [(&str, Stage); 12] = [
+    ("prepare", stage_prepare),
+    ("fast_unchanged", stage_fast_unchanged),
+    ("parse", stage_parse),
+    ("resolve", stage_resolve),
+    ("incremental", stage_incremental),
+    ("check", stage_check),
+    ("emit", stage_emit),
+    ("tables", stage_tables),
+    ("sem", stage_sem),
+    ("norm_checks", stage_norm_checks),
+    ("shards", stage_shards),
+    ("state", stage_state),
+];
+
+/// `klawc.run_build`: 단계마다 걸린 시간과 메모리(kmem.snapshot + Sampler)를 적고, 단계가 시작하고 끝날 때마다
+/// OUT/build_stages.json 을 다시 쓴다. "running" 은 그때 돌던 단계(죽으면 그 단계가 남는다, #178·#180).
+fn run_build(b: &mut Build) -> R<Option<String>> {
+    let mut stopped: Option<String> = None;
+    let mut res = Ok(());
+    let mut mem: HashMap<String, Value> = HashMap::new();
+    let cg_limit = kmem::cgroup_limit();
+    let save = |b: &Build, stopped: &Option<String>, mem: &HashMap<String, Value>, running: Option<&str>| {
+        if !b.out.is_dir() {
+            return;
+        }
+        let st: Vec<Value> = b.timings.iter()
+            .map(|(n, s_)| json!({"name": n, "seconds": py_float(*s_), "mem": mem.get(n).cloned().unwrap_or(Value::Null)}))
+            .collect();
+        let v = json!({"stages": st, "stopped_at": stopped, "completed": stopped.is_some() || b.timings.len() == STAGES.len(),
+                       "running": running, "cgroup_limit": cg_limit});
+        let path = p(b, "build_stages.json");
+        let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+        if write_bytes(&tmp, &indent1(&v)).is_ok() {
+            let _ = fs::rename(&tmp, &path);
+        }
+    };
+    let mut current: Option<&str> = None;
+    for (name, f) in STAGES {
+        current = Some(name);
+        save(b, &stopped, &mem, Some(name));
+        let t0 = Instant::now();
+        let smp = kmem::Sampler::start();
+        let r = f(b);
+        let peak = smp.finish();
+        match r {
+            Ok(stop) => {
+                let secs = (t0.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
+                b.timings.push((name.to_string(), secs));
+                let mut m = kmem::snapshot();
+                m.extend(peak);
+                mem.insert(name.to_string(), Value::Object(m));
+                current = None;
+                if stop {
+                    stopped = Some(name.to_string());
+                    break;
+                }
+            }
+            Err(x) => {
+                res = Err(format!("[{name}] {x}"));
+                break;
+            }
+        }
+    }
+    if let Some(t) = b.tmp.take() {
+        let _ = fs::remove_dir_all(t);
+    }
+    save(b, &stopped, &mem, current);
+    res.map(|_| stopped)
+}
+
+fn main() {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let a = parse_args(&argv);
+    let env = match env_setup(&a) {
+        Ok(x) => x,
+        Err(m) => {
+            eprintln!("{m}");
+            std::process::exit(1)
+        }
+    };
+    let mut b = match Build::new(a, env) {
+        Ok(x) => x,
+        Err(m) => {
+            eprintln!("klaw-build: {m}");
+            std::process::exit(1)
+        }
+    };
+    let _ = &b.env.rust_root;
+    if let Err(m) = run_build(&mut b) {
+        eprintln!("klaw-build: {m}");
+        std::process::exit(1)
+    }
+}

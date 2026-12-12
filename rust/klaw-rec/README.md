@@ -16,7 +16,7 @@
 - `shard_of`, `_dumps_bytes_line`(orjson 출력), `run_sem.absorb` 의 샤드 줄 쓰기(법령 순서, norm → qty → def → dl)
 
 옮기지 않은 것: `sem_law`(문장 파서, ksem.py 포팅은 따로), `knp.analyze`(명사구 층, Kiwi 형태소 분석),
-`run_sem` 의 캐시 관리(`_rec_cache.pkl`/`sem/_rec/<lid>.pkl`, `_knp_cache.pkl`), 통계 합치기(`total`)와
+`run_sem` 의 캐시 판정(`_rec_index.pkl`, `_knp_cache.pkl`. 레코드 파일 `sem/_rec/<lid>.pkl` 쓰기는 `--rec-dir`·`src/recpkl.rs`), 통계 합치기(`total`)와
 `coverage`, `propagate_junyong`, `delegation_chains`, 7단계 검사.
 
 ## 빌드

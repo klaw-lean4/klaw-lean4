@@ -17,7 +17,6 @@
 """
 import argparse, copy, glob, json, os, pickle, re, sys, hashlib
 from concurrent.futures import ThreadPoolExecutor
-from multiprocessing import Pool
 try:
     from lxml import etree as ET
     _HAS_LXML = True
@@ -32,6 +31,8 @@ except ImportError:
     _loads = json.loads
 from collections import defaultdict, Counter
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from kmem import Pool  # fork 전 gc.freeze (#180)
+import kmem
 import analysis
 
 CIRCLED = {c: i + 1 for i, c in enumerate("①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳㉑㉒㉓㉔㉕㉖㉗㉘㉙㉚㉛㉜㉝㉞㉟㊱㊲㊳㊴㊵㊶㊷㊸㊹㊺㊻㊼㊽㊾㊿")}
@@ -2122,10 +2123,10 @@ def _tables_rust(b, kcap, wif):
 
 def _sem_rust(b, S):
     """stage_sem 전체를 klaw-sem 으로(#180, 켜려면 KLAW_RUST 에 sem). libkiwi 를 쓸 수 있으면(ksemcheck.rust_knp) klaw-sem 이
-    명사구 층을 그 자리에서 분석해 한 번만 돌고, 피클 캐시 둘은 sem_caches_rust 가 쓴다. 그렇지 않고 명사구 층이 켜져 있으면 두 번 돈다:
+    명사구 층을 그 자리에서 분석해 한 번만 돌고, 레코드 캐시는 klaw-sem 이, _knp_cache.pkl 은 knp_cache_add 가 쓴다. 그렇지 않고 명사구 층이 켜져 있으면 두 번 돈다:
     첫 번째(--knp-collect)는 law_records 가 knp.analyze 를 부를 주어 글(run_sem 과 준용 치환 뒤)을 모으고 sem 캐시를 채우며,
     파이썬(kiwipiepy)이 그 글만 분석해 표를 만든 뒤 두 번째가 표를 받아 최종 출력을 쓴다(sem 캐시를 읽으므로 빠름).
-    레코드 캐시(_rec_cache.pkl)와 명사구 캐시(_knp_cache.pkl)는 쓰지 않는다(피클. 없거나 예전 것이어도 결과는 같다).
+    법령별 레코드 캐시(sem/_rec)와 색인은 klaw-sem 이, 명사구 캐시(_knp_cache.pkl)는 파이썬이 파이썬 run_sem 과 같은 내용으로 쓴다.
     돌려줌: (coverage, 캐시 재사용 수, 준용 이동 수, 법령 오류 수)."""
     d = os.path.join(_rust_dir(b), "klaw-sem")
     os.makedirs(d, exist_ok=True)
@@ -2142,13 +2143,15 @@ def _sem_rust(b, S):
     kiwi_args, why = S.rust_knp() if _knp.available() else (None, None)
     if _knp.available():
         S.knp_note(kiwi_args, why)
+    # 법령별 레코드 캐시(sem/_rec/<법령>.pkl, 색인 _rec_index.pkl, #180)는 klaw-sem 이 파이썬 run_sem 과 같은 꼴로 쓴다(--rec-ver)
+    rec_ver = ["--rec-ver", S.rec_ver_json()]
     if kiwi_args:
         # 명사구 층을 klaw-sem 이 libkiwi(klaw-knp)로 그 자리에서 분석하므로 한 번만 돈다(글 모으기·표가 없다).
-        # 그 뒤 파이썬 run_sem 이 남기는 피클 캐시 둘을 klaw-rec·klaw-sem(템플릿)으로 같은 내용으로 쓴다.
-        _rust_run(base + kiwi_args + ["--report", r1, "--chains-out", chp, "--coverage", cov, "--typing", typ,
-                                      "--penalty", pen, "--penalty-stats", pen_st])
-        S.sem_caches_rust([l for l in b.laws if not l.get("context")], b.out, chp, b.rust["sem"]["klaw-sem"], rec_bin,
-                          common, None, os.path.join(d, "caches"), b.jobs, live=kiwi_args)
+        # 다시 분석한 법령에서 부른 글의 템플릿(--knp-templates)을 _knp_cache.pkl 에 더한다.
+        tp = os.path.join(d, "knp_tpl.jsonl")
+        _rust_run(base + kiwi_args + rec_ver + ["--knp-templates", tp, "--report", r1, "--chains-out", chp, "--coverage", cov,
+                                                "--typing", typ, "--penalty", pen, "--penalty-stats", pen_st])
+        S.knp_cache_add(b.out, tp)
         b.rust_penalty = (pen, pen_st)
         with open(r1, encoding="utf-8") as fh:
             rep1 = json.load(fh)
@@ -2159,15 +2162,15 @@ def _sem_rust(b, S):
         print(f"[5 sem] Rust 문장층(klaw-sem)으로 법령 {rep1['laws']}개")
         return b.rep, rep1["cached"], rep1["junyong_moved"], rep1["errors"]
     # 첫 번째: sem 캐시를 채우고(캐시 재사용 수는 이 실행의 것), 위임 사슬과 명사구 층이 부를 주어 글을 모은다
-    cp = os.path.join(d, "knp.collect.jsonl")
-    _rust_run(base + ["--knp-collect", cp, "--report", r1, "--chains-out", chp])
+    cp, todo_p = os.path.join(d, "knp.collect.jsonl"), os.path.join(d, "rec_todo.json")
+    _rust_run(base + rec_ver + ["--rec-todo-out", todo_p, "--knp-collect", cp, "--report", r1, "--chains-out", chp])
     with open(cp, encoding="utf-8") as fh:
         texts = [json.loads(x) for x in fh]
-    # 파이썬 run_sem 이 남기는 피클 캐시 둘과 명사구 표 (klaw-rec 를 씀)
+    # 명사구 캐시(_knp_cache.pkl)와 명사구 표 (klaw-rec 를 씀). 레코드 캐시는 두 번째 실행이 쓴다
     kp = S.sem_caches_rust([l for l in b.laws if not l.get("context")], b.out, chp, b.rust["sem"]["klaw-sem"], rec_bin,
-                           common, texts, os.path.join(d, "caches"), b.jobs)
+                           common, texts, os.path.join(d, "caches"), b.jobs, todo_path=todo_p)
     # 두 번째: 표를 받아 최종 출력(sem 캐시를 읽으므로 문장 분석을 다시 하지 않음. volatile 법령만 다시)
-    _rust_run(base + (["--knp", kp] if kp else []) + ["--coverage", cov, "--typing", typ, "--report", r2,
+    _rust_run(base + rec_ver + ["--rec-todo", todo_p] + (["--knp", kp] if kp else []) + ["--coverage", cov, "--typing", typ, "--report", r2,
                                                       "--penalty", pen, "--penalty-stats", pen_st])
     b.rust_penalty = (pen, pen_st)
     with open(r1, encoding="utf-8") as fh:
@@ -2499,15 +2502,36 @@ STAGES = [
 ]
 
 def run_build(b, stages=STAGES):
-    """단계를 차례로 돌린다. 단계마다 걸린 시간을 b.timings 에 적고 OUT/build_stages.json 에 남긴다.
+    """단계를 차례로 돌린다. 단계마다 걸린 시간과 메모리(kmem.snapshot)를 b.timings 에 적고 OUT/build_stages.json 에 남긴다.
+    파일은 단계가 끝날 때마다 다시 쓴다. OOM 으로 죽어도(SIGKILL 은 finally 를 거치지 않는다) 마지막으로 끝난 단계까지 남고,
+    "running" 이 죽기 직전에 돌던 단계다 (#178, #180).
     True 를 돌려준 단계에서 멈추고 그 단계 이름을 돌려준다(끝까지 돌면 None)."""
     import time
-    stopped = None
+    stopped = current = None
+    mem = {}  # 단계 이름 → 그 단계가 끝난 뒤 kmem.snapshot()
+
+    def save(running=None):
+        if not os.path.isdir(b.out):
+            return
+        p = b.path("build_stages.json")
+        rows = [{"name": n, "seconds": s, "mem": mem.get(n)} for n, s in b.timings]
+        st = {"stages": rows, "stopped_at": stopped,
+              "completed": stopped is not None or len(b.timings) == len(stages),
+              "running": running, "cgroup_limit": kmem.cgroup_limit()}
+        with open(p + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False, indent=1)
+        os.replace(p + ".tmp", p)
+
     try:
         for name, fn in stages:
+            current = name
+            save(running=name)
             t0 = time.time()
-            stop = fn(b)
+            with kmem.Sampler() as smp:
+                stop = fn(b)
             b.timings.append((name, round(time.time() - t0, 3)))
+            mem[name] = {**kmem.snapshot(), **smp.peak}
+            current = None
             if stop:
                 stopped = name
                 break
@@ -2516,10 +2540,7 @@ def run_build(b, stages=STAGES):
             import shutil
             shutil.rmtree(b.rust_tmp, ignore_errors=True)
             b.rust_tmp = b.rust_laws = None
-        if os.path.isdir(b.out):
-            json.dump({"stages": [{"name": n, "seconds": s} for n, s in b.timings], "stopped_at": stopped,
-                       "completed": stopped is not None or len(b.timings) == len(stages)},
-                      open(b.path("build_stages.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        save(running=current)  # 예외로 끝나면 그 단계 이름이 남는다
     return stopped
 
 def main(argv=None):

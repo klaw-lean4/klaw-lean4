@@ -17,6 +17,7 @@
 | `audit` | `klaw-audit` | `kbuild.py full` 의 `source_audit.py` |
 | `norm_checks` | `klaw-norm` + `klaw-emit checks` | `ksemcheck.run_checks`, `group_conflicts`, `emit_checks` |
 | `shards` | `klaw-emit shards` | `stage_shards` |
+| (구동기) | `klaw-build` | `klawc.py all` 의 `run_build`·`Build`·단계 사이 이음. `kbuild.py full` 이 `KLAW_RUST=all` 이면 씀(`KLAW_DRIVER=rust`·`python`) |
 
 ## 빌드에서 켜기
 
@@ -47,12 +48,15 @@ KLAW_RUST=resolve,norm_checks python3 ksem/klawc.py all …          # 고른 �
 명사구 층은 libkiwi 0.25.0 을 쓸 수 있으면(`KLAW_KIWI_LIB`, `klaw-knp/README.md`) klaw-rec 이 `klaw-knp` 로 그 자리에서
 분석합니다(kiwipiepy 를 띄우지 않음). 못 쓰면 로그에 이유를 적고 예전처럼 `klaw-rec --knp-collect` 로 주어 글을 모아 파이썬이
 kiwipiepy 로 분석한 `--knp` 표를 넘깁니다. 어느 쪽이든 `_knp_cache.pkl` 내용은 파이썬과 같습니다.
-`_rec_cache.pkl` 은 파이썬 꼴(Counter, 규범 conds 의 튜플)로 되돌려 저장하므로 파이썬 빌드와 서로 이어 쓸 수 있습니다.
+레코드 캐시는 파이썬 `run_sem`(#186)과 같은 법령별 파일 `sem/_rec/<법령>.pkl`(`(ver_key, sha, csig, st, recs)`)과 색인
+`sem/_rec_index.pkl` 입니다. klaw-rec `--rec-dir` 이 파이썬 꼴(Counter, 규범 conds 의 튜플)로 한 법령씩 쓰므로 파이썬 빌드와
+서로 이어 쓸 수 있고, 말뭉치 전체의 레코드를 쥐는 프로세스가 없습니다. 옛 단일 파일 `_rec_cache.pkl` 은 지웁니다.
 
-`sem` 은 libkiwi 를 쓸 수 있으면 klaw-sem 을 한 번만 부르고(명사구 층을 klaw-knp 로 그 자리에서), 피클 캐시 둘은
-klaw-rec·klaw-sem `--knp-templates` 로 씁니다. 못 쓰면 klaw-sem 을 두 번 부릅니다. 첫 번째(`--knp-collect`)는 sem 캐시를 채우고 명사구 층이 부를 주어 글(run_sem 과
-준용 치환 뒤)을 모읍니다. 파이썬이 `_rec_cache.pkl`·`_knp_cache.pkl` 을 klaw-rec 로 파이썬과 같은 내용으로 쓰고 명사구 표를
-만든 뒤, 두 번째가 표를 받아 최종 출력을 씁니다(sem 캐시를 읽으므로 문장 분석은 다시 하지 않음). `penalty_targets` 행과
+`sem` 은 libkiwi 를 쓸 수 있으면 klaw-sem 을 한 번만 부르고(명사구 층을 klaw-knp 로 그 자리에서), 레코드 캐시는 klaw-sem
+`--rec-ver` 가 쓰고(실행 머리에서 색인으로 다시 분석할 법령을 정함), `_knp_cache.pkl` 은 `--knp-templates` 로 받은 템플릿을
+파이썬이 더합니다. 못 쓰면 klaw-sem 을 두 번 부릅니다. 첫 번째(`--knp-collect`)는 sem 캐시를 채우고 명사구 층이 부를 주어 글(run_sem 과
+준용 치환 뒤)을 모읍니다. 파이썬이 `_knp_cache.pkl` 을 파이썬과 같은 내용으로 쓰고(첫 번째가 `--rec-todo-out` 으로 남긴 다시 분석할 법령 목록을 씀) 명사구 표를
+만든 뒤, 두 번째(`--rec-todo`)가 표를 받아 최종 출력과 레코드 캐시를 씁니다(sem 캐시를 읽으므로 문장 분석은 다시 하지 않음). `penalty_targets` 행과
 집계도 klaw-sem 이 내고, norm_checks 가 그것을 씁니다. `--json` 은 돌고 있는 파이썬에서 orjson 을 불러올 수 있는지를 따릅니다.
 
 견주기: `python3 tests/test_rust_pipeline.py` (견본마다 파이썬 빌드와 `KLAW_RUST=all` 빌드를 `scripts/compare_build.py` 로 견줌).

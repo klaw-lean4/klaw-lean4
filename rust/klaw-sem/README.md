@@ -52,7 +52,10 @@ norm_checks 가 덧붙이는 열쇠는 없음), `--typing`(`dump_jsonl` 꼴의 t
 
 법령 단위 병렬(rayon 스레드, `--jobs`)이고 `--window`(기본 jobs×4) 개씩 읽어 처리한 뒤 법령 순서대로 합칩니다. 스레드마다 한 번에
 법령 하나의 sem 줄만 듭니다. 준용 옮기기는 피준용 법령의 sem 줄 가운데 간선이 고를 수 있는 것(`ok` 인 해당 조의 조·항 줄)만 듭니다.
-캐시 파일 `_rec_cache.pkl`·`_knp_cache.pkl` 은 읽지도 쓰지도 않습니다(파이썬 피클. 결과는 그것이 없을 때와 같음).
+`--rec-ver JSON`(`[VERSION, REC_VERSION, np_avail]`)을 주면 파이썬 `run_sem`(#186)의 법령별 레코드 캐시를 맡습니다: 실행 머리에서
+`sem/_rec_index.pkl` 과 파일 유무로 다시 분석할 법령(todo, volatile 은 늘)을 정하고(`--rec-todo` 로 받거나 `--rec-todo-out` 으로 남김),
+그 법령의 `sem/_rec/<법령>.pkl` 을 작업 스레드가 한 법령씩 쓰며, 색인을 고치고 옛 `_rec_cache.pkl` 을 지웁니다(`--knp-collect` 실행은 쓰지 않음).
+libkiwi 로 그 자리에서 분석할 때 `--knp-templates` 는 todo 법령에서, 준용 옮기기 전까지 부른 글만 씁니다. `_knp_cache.pkl` 은 다루지 않습니다.
 
 ### 파이썬 쪽이 이 크레이트를 쓰려면 (stage_sem)
 
@@ -145,7 +148,7 @@ law·admrul 표본: 단위 66,244 (IR 64,188), 샤드 파일 200, 준용으로 �
 - **법령 오류 메시지**: 파이썬은 `f"{type(e).__name__}: {e}"` 입니다. 이 판의 오류 글은 klaw-rec·이 크레이트가 만든 것이라 다를 수
   있습니다(표본에서는 오류가 없었음). 64비트를 넘는 정수가 IR 에 나오면 orjson 꼴은 파이썬처럼 그 법령이 오류이지만, `json.dumps` 꼴
   (파이썬은 그대로 씀)은 이 판에서도 오류가 됩니다.
-- 레코드 캐시(`_rec_cache.pkl`)와 명사구 캐시(`_knp_cache.pkl`)는 다루지 않습니다.
+- 명사구 캐시(`_knp_cache.pkl`, 파이썬 피클)는 다루지 않습니다(템플릿 줄만 냄).
 - 명사구 층(knp.py) 자체는 옮기지 않았습니다(아래).
 - `stage_sem`·`stage_norm_checks` 가 이 이진을 부르도록 잇는 일(다른 에이전트 몫).
 
