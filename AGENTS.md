@@ -23,6 +23,7 @@
 | `ksem/granularity.py` | 검증 세분도와 규범 레코드 충실도 측정 |
 | `ksem/kamend.py` | 개정문을 이전 본문에 적용해 통합본과 대조 |
 | `ksem/fidelity.py` | 규범 레코드가 원문 절과 맞는지 검사(양상·부정·주체·수치) |
+| `ksem/kdocs.py` | 법령 아닌 원문(헌재결정례·판례·해석례·심판례·조약·별표)을 법령과 같은 파이프라인에 넣는 변환. 읽는 칸은 유형마다 고정 |
 | `ksem/kfine.py` | 과태료 금액과 상한 추출 |
 | `compiler/` | 맥 판 앞단과 링커. `ksem`과 N-버전 교차검증 |
 | `lean/KLawC/Core/` | Lean 커널 어휘: `Level`, `Refs`, `Deontic`, `Arith`, `Farkas`, `Fine`, `Readings`, `OpenTexture` |
@@ -70,7 +71,7 @@
 
 ### 커밋 작성자
 - 사람은 자기 이름과 GitHub noreply 이메일로 커밋합니다. 공용 서버의 저장소 설정(`.git/config`)에 이름을 박아 두지 말고 각자 `~/.gitconfig`에 둡니다.
-- AI 에이전트 커밋은 작성자를 `Claude (klaw agent)`처럼 에이전트 이름으로 쓰고, 아래 브랜치 규칙에 따라 만든 작업 브랜치에만 올립니다. 메시지 끝에 세션 줄(`Claude-Session: …`)을 붙입니다.
+- AI 에이전트 커밋은 작성자 이름을 `Claude (klaw agent)`처럼 에이전트 이름으로, 이메일은 그 에이전트를 부리는 사람의 GitHub noreply 이메일로 씁니다. 에이전트 공용 이메일(예: `noreply@anthropic.com`)을 쓰면 여러 사람의 에이전트 커밋이 한 계정으로 묶여 기여자 목록에서 누구 작업인지 갈리지 않습니다. 에이전트 커밋은 아래 브랜치 규칙에 따라 만든 작업 브랜치에만 올립니다. 메시지 끝에 세션 줄(`Claude-Session: …`)을 붙입니다.
 
 ### 브랜치 규칙
 - `develop`이 기본 개발 브랜치입니다. **모든 개발 브랜치는 `develop` 하위에서(`develop`을 기준으로 분기하여) 작업 성격에 알맞은 카테고리 이름으로 분류해 생성해야 합니다.**
