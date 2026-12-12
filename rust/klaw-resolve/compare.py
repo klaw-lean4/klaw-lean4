@@ -142,6 +142,30 @@ def fuzz(binp, n, seed):
     return bad
 
 
+def fold_stats(laws, jobs, new):
+    """#179 전후 비교: lookup_law 를 옛 동작(byname_id.get)으로 바꿔 다시 풀고, 목록마다 달라진 줄 수를 적는다."""
+    from collections import Counter
+    keep = klawc.lookup_law
+    klawc.lookup_law = lambda byname_id, fold_id, name: byname_id.get(name)
+    try:
+        old = klawc.resolve(laws, jobs)
+    finally:
+        klawc.lookup_law = keep
+    print(f"fold_index keys={len(klawc.fold_index({klawc.norm(l['name']): l['id'] for l in laws}))}")
+    for name, o, n in zip(("refs", "deleg", "junyong"), old, new):
+        co = Counter(json.dumps(x, ensure_ascii=False) for x in o)
+        cn = Counter(json.dumps(x, ensure_ascii=False) for x in n)
+        gone, added = sum((co - cn).values()), sum((cn - co).values())
+        line = f"fold-stats {name}: old={len(o)} new={len(n)} removed={gone} added={added}"
+        if name == "refs" and len(o) == len(n):
+            ch = [(x, y) for x, y in zip(o, n) if x != y]
+            filled = sum(1 for x, y in ch if x.get("dst") is None and y.get("dst") is not None)
+            line += f" changed_in_place={len(ch)} dst_None_to_id={filled}"
+            for x, y in ch[:3]:
+                print("  e.g.", {k: x[k] for k in x if x[k] != y.get(k)}, "->", {k: y[k] for k in y if y[k] != x.get(k)})
+        print(line)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--raw", action="append", default=[])
@@ -157,6 +181,8 @@ def main():
     ap.add_argument("--bench-py")
     ap.add_argument("--fuzz", type=int, default=0, help="무작위 문자열 N개로 손으로 옮긴 정규식만 견준다")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--fold-stats", action="store_true",
+                    help="가운뎃점 접기(#179) 전의 이름 찾기(byname_id.get)로도 파이썬 resolve 를 돌려 바뀐 줄 수를 센다")
     a = ap.parse_args()
     if a.fuzz:
         sys.exit(1 if fuzz(a.bin, a.fuzz, a.seed) else 0)
@@ -183,6 +209,8 @@ def main():
         tp = time.time() - t
         annex = klawc.annex_refs(b.laws)
         print(f"python resolve {tp:.2f} s")
+        if a.fold_stats:
+            fold_stats(b.laws, a.jobs, (refs, deleg, jun))
         bad = 0
         ways = [("laws", [lj])]
         if a.wrapped:

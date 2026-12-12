@@ -121,7 +121,8 @@ pub struct Wrapped<L> {
 
 // ------------------------------------------------------------ 문맥 (모든 법령이 함께 읽는다)
 
-/// `resolve` 의 `(byname_id, live_labels, dup_names)`.
+/// `resolve` 의 `(byname_id, live_labels, dup_names, fold_index(byname_id))`.
+/// `add` 로 모두 넣은 뒤 `finish` 를 불러야 `fold_id` 가 찬다.
 #[derive(Default)]
 pub struct Ctx {
     /// norm(이름) → id. 같은 이름이면 나중 것.
@@ -129,6 +130,8 @@ pub struct Ctx {
     /// id → 삭제되지 않은 조의 코드 (오름차순, 중복 없음). i64 를 넘는 코드는 범위 확장에 뽑힐 수 없으므로 뺀다.
     pub live_labels: HashMap<String, Vec<i64>>,
     pub dup_names: HashSet<String>,
+    /// `fold_index(byname_id)`: name_key → id. 서로 다른 id 가 같은 키를 쓰면 넣지 않는다 (#179)
+    pub fold_id: HashMap<String, String>,
     seen: HashMap<String, u32>,
 }
 
@@ -147,6 +150,41 @@ impl Ctx {
         codes.shrink_to_fit();
         self.live_labels.insert(l.id.clone(), codes);
     }
+
+    /// `fold_index(byname_id)`. 파이썬은 키마다 id 목록을 모아 `len(set(v)) == 1` 일 때만 남긴다.
+    /// 남는 키의 id 는 하나뿐이므로 byname_id 를 도는 순서와 상관없다.
+    pub fn finish(&mut self) {
+        let mut g: HashMap<String, Option<&String>> = HashMap::new();
+        for (n, i) in &self.byname_id {
+            g.entry(name_key(n))
+                .and_modify(|v| {
+                    if v.map_or(false, |x| x != i) {
+                        *v = None;
+                    }
+                })
+                .or_insert(Some(i));
+        }
+        self.fold_id = g.into_iter().filter_map(|(k, v)| v.map(|i| (k, i.clone()))).collect();
+    }
+
+    /// `lookup_law(byname_id, fold_id, name)`: 정확한 이름이 먼저, 없으면 가운뎃점을 맞춘 키. 빈 이름은 None.
+    pub fn lookup_law(&self, name: &str) -> Option<&String> {
+        if name.is_empty() {
+            return None;
+        }
+        self.byname_id.get(name).or_else(|| self.fold_id.get(&name_key(name)))
+    }
+}
+
+/// `name_key(s)`: `norm(s).translate(_DOTS_FOLD)`. 가운뎃점 · (U+00B7), ・ (U+30FB), ‧ (U+2027) 을 ㆍ (U+318D) 로 (#179)
+pub fn name_key(s: &str) -> String {
+    norm(s)
+        .chars()
+        .map(|c| match c {
+            '\u{00B7}' | '\u{30FB}' | '\u{2027}' => '\u{318D}',
+            c => c,
+        })
+        .collect()
 }
 
 // ------------------------------------------------------------ 정규식
@@ -743,7 +781,7 @@ impl<'a> Mk<'a> {
         if item / 1000 > 300 || para > 100 || art / 1000 > 2000 {
             return None;
         }
-        let dst = if target == self.own { Some(self.lid.to_string()) } else { self.ctx.byname_id.get(target).cloned() };
+        let dst = if target == self.own { Some(self.lid.to_string()) } else { self.ctx.lookup_law(target).cloned() };
         self.refs.push(Ref {
             src_art: code.clone(),
             src_para: pno.clone(),
@@ -843,7 +881,7 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                 let w = t.sl(m_start.saturating_sub(QUOTED_PAREN_WIN), m_start);
                 let pm = quoted_paren_rx().captures(w);
                 let pm_name = pm.as_ref().map(|c| norm(&c[1]));
-                if pm_name.as_ref().map_or(false, |n| ctx.byname_id.contains_key(n)) {
+                if pm_name.as_ref().map_or(false, |n| ctx.lookup_law(n).is_some()) {
                     bare = pm_name;
                     qparen_end = text[t.byte(m_end)..].find(')').map(|b| t.ci(t.byte(m_end) + b));
                 } else if bare.is_none() {
@@ -910,7 +948,7 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                 } else {
                     let mut tg = par.get(r.as_str()).cloned();
                     if let Some(x) = &tg {
-                        if !ctx.byname_id.contains_key(x) || (r == "법" && !ends_any(x, LAW_ONLY_SUF)) {
+                        if ctx.lookup_law(x).is_none() || (r == "법" && !ends_any(x, LAW_ONLY_SUF)) {
                             tg = None;
                         }
                     }
