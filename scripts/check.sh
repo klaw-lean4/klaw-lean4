@@ -180,10 +180,15 @@ bash scripts/lake_gate.sh "$tx/lean" "$tx/lake.txt" KLawC/Shards || record_failu
 python3 -I -c "
 import json, sys
 ts = [json.loads(l) for l in open(sys.argv[1], encoding='utf-8')]
-fs = [f for t in ts for f in t['faults']]
-assert len(ts) == 2 and all(t['rows'] and not t['failed'] for t in ts), ts
-assert [(f['kind'], f['grade'], f['at']) for f in fs] == [('bracketJump', 'M', 200000000)], fs
-" "$tx/brackets.jsonl" || record_failure "견본 구간표 (정상 1개 통과, 2억원 경계 불일치 1건 M)"
+assert all(t['rows'] and not t['failed'] for t in ts), ts
+box = [t for t in ts if t.get('form') != 'items']
+fs = [(f['kind'], f['grade'], f.get('at')) for t in box for f in t['faults']]
+assert len(box) == 2 and fs == [('bracketJump', 'M', 200000000)], fs
+items = sorted((t['para'], t['step'], [(f['kind'], f['grade'], f.get('at')) for f in t['faults']]) for t in ts if t.get('form') == 'items')
+assert items == [(1, False, []), (2, False, [('bracketJump', 'M', 10000000)]), (3, True, [('bracketGap', 'A', None)]), (4, True, [])], items
+" "$tx/brackets.jsonl" || record_failure "견본 구간표 (상자 표: 정상 1개, 2억원 경계 불일치 1건 M / 각 호 꼴: 정상 2개, 1천만원 경계 불일치 M, 1천만원 빈 점 A)"
+grep -q "theorem L000031_t0_ok" "$tx/lean/KLawC/Brackets/L000031.lean" && grep -q "theorem L000031_t2_gap_0" "$tx/lean/KLawC/Brackets/L000031.lean" \
+  || record_failure "각 호 꼴 구간표 정리 생성"
 python3 -I -c "
 import json, sys
 cs = [json.loads(l) for l in open(sys.argv[1], encoding='utf-8')]
