@@ -370,12 +370,12 @@
     "en": "docs/guide/en/07-structure-checks.md"
    },
    "updated": {
-    "ko": "2026-12-12",
-    "en": "2026-12-12"
+    "ko": "2026-12-11",
+    "en": "2026-12-11"
    },
    "basis_commit": {
-    "ko": "7e654a0ae39f",
-    "en": "7e654a0ae39f"
+    "ko": "b0c09f3a00a9",
+    "en": "b0c09f3a00a9"
    },
    "sources": [
     "compiler/resolve.py",
@@ -420,12 +420,12 @@
     "en": "docs/guide/en/08-sentence-layer.md"
    },
    "updated": {
-    "ko": "2026-12-12",
-    "en": "2026-12-12"
+    "ko": "2026-12-10",
+    "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "127fc289ec1b",
-    "en": "127fc289ec1b"
+    "ko": "2d5c41d4b3e9",
+    "en": "2d5c41d4b3e9"
    },
    "sources": [
     "ksem/_ksem_fast.c",
@@ -587,12 +587,12 @@
     "en": "docs/guide/en/11-lean-kernel.md"
    },
    "updated": {
-    "ko": "2026-12-12",
-    "en": "2026-12-12"
+    "ko": "2026-12-10",
+    "en": "2026-12-10"
    },
    "basis_commit": {
-    "ko": "7e654a0ae39f",
-    "en": "7e654a0ae39f"
+    "ko": "a43b421102dd",
+    "en": "a43b421102dd"
    },
    "sources": [
     "lean/KLawC.lean",
@@ -601,7 +601,6 @@
     "lean/KLawC/Core.lean",
     "lean/KLawC/Core/Arith.lean",
     "lean/KLawC/Core/Bracket.lean",
-    "lean/KLawC/Core/Calendar.lean",
     "lean/KLawC/Core/Cap.lean",
     "lean/KLawC/Core/Deontic.lean",
     "lean/KLawC/Core/Farkas.lean",
@@ -703,12 +702,12 @@
     "en": "docs/guide/en/13-grades-and-outputs.md"
    },
    "updated": {
-    "ko": "2026-12-12",
-    "en": "2026-12-12"
+    "ko": "2026-12-11",
+    "en": "2026-12-11"
    },
    "basis_commit": {
-    "ko": "7e654a0ae39f",
-    "en": "7e654a0ae39f"
+    "ko": "b0c09f3a00a9",
+    "en": "b0c09f3a00a9"
    },
    "sources": [
     "docs/REVIEW.md",
@@ -1245,9 +1244,6 @@
   "lean/KLawC/Core/Bracket.lean": [
    "lean-kernel",
    "numeric-checks"
-  ],
-  "lean/KLawC/Core/Calendar.lean": [
-   "lean-kernel"
   ],
   "lean/KLawC/Core/Cap.lean": [
    "lean-kernel",
