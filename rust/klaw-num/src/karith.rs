@@ -1,0 +1,710 @@
+//! `ksem/karith.py` (산술 IR) 와 그것이 쓰는 `ksem/ktax.py` 의 `krw`, `NUMK`.
+//! 식 트리는 JSON 리스트 그대로다: ["num", 분자, 분모, 단위], ["var", 이름], [op, a, b].
+
+use crate::frac::Frac;
+use crate::json::J;
+use crate::pyre::{rm_ws, split_ws, strip, Re};
+use crate::re;
+use klaw_xml::py::isdigit;
+use num_bigint::BigInt;
+use num_traits::{One, Zero};
+
+// ------------------------------------------------------------ ktax.krw
+pub const NUMK: &str = r"\d[\d,.]*\s?(?:[조억천백십만]\s?(?:\d[\d,.]*\s?)?)*";
+
+fn small_unit(c: char) -> Option<i64> {
+    match c {
+        '천' => Some(1000),
+        '백' => Some(100),
+        '십' => Some(10),
+        _ => None,
+    }
+}
+
+/// ktax._small: 실패는 Err (파이썬 ValueError)
+fn small(t: &str) -> Result<Frac, ()> {
+    let mut v = Frac::zero();
+    let mut num = String::new();
+    for ch in t.chars() {
+        if isdigit(ch.encode_utf8(&mut [0; 4])) || ch == '.' {
+            num.push(ch);
+        } else if let Some(u) = small_unit(ch) {
+            let f = if num.is_empty() { Frac::from_i64(1) } else { Frac::parse(&num).ok_or(())? };
+            v = v.add(&f.mul_i(u));
+            num.clear();
+        } else {
+            return Err(());
+        }
+    }
+    if !num.is_empty() {
+        v = v.add(&Frac::parse(&num).ok_or(())?);
+    }
+    Ok(v)
+}
+
+/// ktax.krw: 한국어 금액 → 원(정수). 정수가 아니거나 읽지 못하면 Err (ValueError)
+pub fn krw(s: &str) -> Result<BigInt, ()> {
+    let mut s: String = s.chars().filter(|&c| !(klaw_xml::py::is_space(c) || c == ',')).collect();
+    let mut total = Frac::zero();
+    for (unit, p) in [("조", 12usize), ("억", 8), ("만", 4)] {
+        if let Some(k) = s.find(unit) {
+            let head = s[..k].to_string();
+            let rest = s[k + unit.len()..].to_string();
+            let h = if head.is_empty() { Frac::from_i64(1) } else { small(&head)? };
+            total = total.add(&h.mul(&Frac::int(num_traits::pow(BigInt::from(10), p))));
+            s = rest;
+        }
+    }
+    if !s.is_empty() {
+        total = total.add(&small(&s)?);
+    }
+    if !total.d.is_one() {
+        return Err(());
+    }
+    Ok(total.n)
+}
+
+// ------------------------------------------------------------ 식 트리
+#[derive(Clone, Debug, PartialEq)]
+pub enum E {
+    Num(BigInt, BigInt, &'static str),
+    Var(String),
+    Bin(&'static str, Box<E>, Box<E>),
+}
+
+impl E {
+    pub fn to_j(&self) -> J {
+        match self {
+            E::Num(n, d, u) => J::Arr(vec![J::s("num"), J::Int(n.clone()), J::Int(d.clone()), J::s(u)]),
+            E::Var(v) => J::Arr(vec![J::s("var"), J::s(v)]),
+            E::Bin(op, a, b) => J::Arr(vec![J::s(op), a.to_j(), b.to_j()]),
+        }
+    }
+    pub fn from_j(j: &J) -> Option<E> {
+        let xs = match j {
+            J::Arr(xs) => xs,
+            _ => return None,
+        };
+        let tag = match xs.first() {
+            Some(J::Str(s)) => s.as_str(),
+            _ => return None,
+        };
+        Some(match tag {
+            "num" => {
+                let u = match &xs[3] {
+                    J::Str(s) if s == "won" => "won",
+                    J::Str(s) if s == "rate" => "rate",
+                    _ => "",
+                };
+                match (&xs[1], &xs[2]) {
+                    (J::Int(n), J::Int(d)) => E::Num(n.clone(), d.clone(), u),
+                    _ => return None,
+                }
+            }
+            "var" => match &xs[1] {
+                J::Str(s) => E::Var(s.clone()),
+                _ => return None,
+            },
+            op => {
+                let op = OPNAMES.iter().find(|o| **o == op)?;
+                E::Bin(op, Box::new(E::from_j(&xs[1])?), Box::new(E::from_j(&xs[2])?))
+            }
+        })
+    }
+}
+
+const OPNAMES: [&str; 6] = ["add", "sub", "mul", "div", "min", "max"];
+
+fn num(q: Frac, unit: &'static str) -> E {
+    E::Num(q.n, q.d, unit)
+}
+
+/// exprs 의 한 칸: (트리 또는 None, 이유 또는 None)
+pub type Parsed = (Option<E>, Option<String>);
+
+pub const RATE_TOK: &str = r"\d[\d,]*\s*[천만]?\s*분\s*의\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:퍼센트|%|％)";
+fn num_tok() -> String {
+    format!(r"(?:{}|{}\s*원|\d+(?:\.\d+)?(?![\d,.]))", RATE_TOK, NUMK)
+}
+
+re!(split_rx, r"([＋+×Ｘ*÷/()（）\[\]{}]|(?<=\S)\s*[－−]\s*(?=\S)|(?<=\S)\s*-\s+(?=\S)|(?<=[A-Za-z)\]}])\s*-\s*(?=[A-Za-z(\[{])|(?<=\S)\s+-\s*(?=\S)|^\s*[-－−]|\s[xX]\s)");
+re!(eref, r"⟦E(\d+)⟧");
+// tokens 는 NUM_TOK 를 fullmatch 로만 쓴다. 끝의 `(?![\d,.])` 는 문자열 끝에서 늘 참이므로 떼어 regex 크레이트(선형)로 돌린다
+// (NUMK 의 겹친 반복이 fancy-regex 역추적에서 지수 시간이 들지 않게)
+re!(num_tok_rx, num_tok().replace(r"(?![\d,.])", ""));
+re!(rate_full, r"(\d[\d,]*[천만]?)분의(\d+(?:\.\d+)?)");
+re!(pct_full, r"(\d+(?:\.\d+)?)(?:퍼센트|%|％)");
+re!(won_full, r"(.+)원");
+re!(eq_sign, r"[=＝]");
+re!(layout_rx, r"[┌┐└┘├┤│─]");
+re!(cap_letter, r"[A-Z]");
+re!(numish, r"[\d.,%]+");
+re!(dot_end, r"\d\.$");
+re!(unwrap1, r"(?<=[가-힣])│\s*│(?=[가-힣])");
+re!(unwrap2, r"\s*│\s*│\s*");
+re!(arith_sent, r"(?:한다|말한다|본다|같다|이다)\s*$");
+re!(arith_op, r"[＋+×÷Ｘ]");
+re!(arith_minus, r"(?<=\S)\s*[－−]\s*(?=\S)|(?<=\S)\s+-\s+(?=\S)");
+re!(legend_rx, r"^\s*([A-Za-z][A-Za-z0-9]{0,2})\s*[:：]\s*(.+?)\s*$");
+re!(eq_rx, r"^\s*([^=＝:：]{1,60}?)\s*[=＝]\s*(.+)$");
+re!(box_rx, r"(?s)┌.*?┘");
+re!(box_split, r"(?=[│├])");
+re!(corner_tail, r"[└┘]─.*$");
+re!(frac_line, r"[\s─]*─{3,}[\s─┤]*");
+
+pub fn name_of(t: &str) -> String {
+    strip(&eref().sub(t, "")).to_string()
+}
+
+/// karith.number
+pub fn number(s: &str) -> Option<E> {
+    let s = rm_ws(s);
+    if let Some(m) = rate_full().fullmatch(&s) {
+        let d = krw(m.gs(1)).ok()?; // 그룹 꼴상 늘 읽힌다
+        if d.is_zero() {
+            return None;
+        }
+        let q = Frac::parse(m.gs(2))?.div(&Frac::int(d));
+        return Some(num(q, "rate"));
+    }
+    if let Some(m) = pct_full().fullmatch(&s) {
+        let q = Frac::parse(m.gs(1))?.div(&Frac::from_i64(100));
+        return Some(num(q, "rate"));
+    }
+    if let Some(m) = won_full().fullmatch(&s) {
+        return krw(m.gs(1)).ok().map(|v| E::Num(v, BigInt::one(), "won"));
+    }
+    Frac::parse(&s).map(|q| num(q, ""))
+}
+
+#[derive(Clone, Debug)]
+pub enum Tok {
+    Lp(String),
+    Rp(String),
+    Op(&'static str),
+    Ref(BigInt),
+    Val(E),
+}
+
+fn op_of(t: &str) -> &'static str {
+    match t {
+        "＋" | "+" => "+",
+        "－" | "-" | "−" => "-",
+        "×" | "x" | "X" | "Ｘ" | "*" => "*",
+        "÷" | "/" => "/",
+        _ => panic!("KeyError: {}", t),
+    }
+}
+
+/// `re.split` (잡는 그룹 하나): [조각, 구분자, 조각, …]
+fn split_keep<'t>(r: &Re, s: &'t str) -> Vec<&'t str> {
+    let mut out = Vec::new();
+    let mut last = 0;
+    for c in r.finditer(s) {
+        out.push(&s[last..c.start()]);
+        out.push(c.gs(1));
+        last = c.end();
+    }
+    out.push(&s[last..]);
+    out
+}
+
+/// karith.tokens
+pub fn tokens(s: &str) -> Option<Vec<Tok>> {
+    let mut out = Vec::new();
+    for (i, part) in split_keep(split_rx(), s).into_iter().enumerate() {
+        if i % 2 == 1 {
+            let t = strip(part);
+            // 파이썬: t in "(（[{" 는 부분 문자열 검사다
+            if "(（[{".contains(t) {
+                out.push(Tok::Lp(t.to_string()));
+            } else if ")）]}".contains(t) {
+                out.push(Tok::Rp(t.to_string()));
+            } else {
+                out.push(Tok::Op(op_of(t)));
+            }
+            continue;
+        }
+        let t = strip(part);
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(r) = eref().fullmatch(t) {
+            out.push(Tok::Ref(crate::frac::dec_int(r.gs(1))));
+        } else if num_tok_rx().is_full(t) {
+            out.push(Tok::Val(number(t)?));
+        } else if eq_sign().is_search(t) {
+            return None;
+        } else {
+            let v = name_of(t);
+            if v.is_empty() {
+                return None;
+            }
+            out.push(Tok::Val(E::Var(v)));
+        }
+    }
+    Some(out)
+}
+
+pub fn tok_j(t: &Tok) -> J {
+    match t {
+        Tok::Lp(s) => J::Arr(vec![J::s("lp"), J::s(s)]),
+        Tok::Rp(s) => J::Arr(vec![J::s("rp"), J::s(s)]),
+        Tok::Op(s) => J::Arr(vec![J::s("op"), J::s(s)]),
+        Tok::Ref(v) => J::Arr(vec![J::s("ref"), J::Int(v.clone())]),
+        Tok::Val(e) => J::Arr(vec![J::s("val"), e.to_j()]),
+    }
+}
+
+fn pair(s: &str) -> u8 {
+    match s {
+        "(" | "（" | ")" | "）" => 0,
+        "[" | "]" => 1,
+        "{" | "}" => 2,
+        _ => panic!("KeyError: {}", s),
+    }
+}
+
+struct P<'a> {
+    ts: &'a [Tok],
+    pos: usize,
+    exprs: &'a [Parsed],
+}
+
+impl<'a> P<'a> {
+    fn peek(&self) -> Option<&'a Tok> {
+        self.ts.get(self.pos)
+    }
+    fn peek_op(&self) -> Option<&'static str> {
+        match self.peek() {
+            Some(Tok::Op(o)) => Some(*o),
+            _ => None,
+        }
+    }
+    fn atom(&mut self) -> Result<E, &'static str> {
+        match self.peek() {
+            Some(Tok::Lp(v)) => {
+                self.pos += 1;
+                let e = self.add()?;
+                match self.peek() {
+                    Some(Tok::Rp(v2)) if pair(v) == pair(v2) => {}
+                    _ => return Err("paren"),
+                }
+                self.pos += 1;
+                Ok(e)
+            }
+            Some(Tok::Val(v)) => {
+                self.pos += 1;
+                Ok(v.clone())
+            }
+            Some(Tok::Ref(v)) => {
+                self.pos += 1;
+                let k = num_traits::ToPrimitive::to_usize(v).unwrap_or(usize::MAX);
+                if k >= self.exprs.len() || self.exprs[k].0.is_none() {
+                    return Err("ref");
+                }
+                Ok(self.exprs[k].0.clone().unwrap())
+            }
+            Some(Tok::Op("-")) => {
+                self.pos += 1;
+                let a = self.atom()?;
+                Ok(E::Bin("sub", Box::new(E::Num(BigInt::zero(), BigInt::one(), "")), Box::new(a)))
+            }
+            _ => Err("operand"),
+        }
+    }
+    fn mul(&mut self) -> Result<E, &'static str> {
+        let mut e = self.atom()?;
+        while let Some(op @ ("*" | "/")) = self.peek_op() {
+            self.pos += 1;
+            let b = self.atom()?;
+            e = E::Bin(if op == "*" { "mul" } else { "div" }, Box::new(e), Box::new(b));
+        }
+        Ok(e)
+    }
+    fn add(&mut self) -> Result<E, &'static str> {
+        let mut e = self.mul()?;
+        while let Some(op @ ("+" | "-")) = self.peek_op() {
+            self.pos += 1;
+            let b = self.mul()?;
+            e = E::Bin(if op == "+" { "add" } else { "sub" }, Box::new(e), Box::new(b));
+        }
+        Ok(e)
+    }
+}
+
+/// karith.parse_expr
+pub fn parse_expr(s: &str, exprs: &[Parsed], wrap: bool) -> Parsed {
+    let s = if wrap { unwrap(s) } else { s.to_string() };
+    let fail = |w: &str| (None, Some(w.to_string()));
+    if layout_rx().is_search(&s) {
+        return fail("layout");
+    }
+    let ts = match tokens(&s) {
+        Some(t) => t,
+        None => return fail("token"),
+    };
+    if !ts.iter().any(|t| matches!(t, Tok::Op(_))) && !ts.iter().any(|t| matches!(t, Tok::Ref(_))) {
+        return fail("noOperator");
+    }
+    let mut p = P { ts: &ts, pos: 0, exprs };
+    let e = match p.add() {
+        Ok(e) => e,
+        Err(w) => return fail(w),
+    };
+    if p.pos != ts.len() {
+        return fail("trailing");
+    }
+    if variables(Some(&e)).iter().any(|v| !sane(v)) {
+        return fail("layout");
+    }
+    (Some(e), None)
+}
+
+pub fn sane(v: &str) -> bool {
+    let w = split_ws(v);
+    if "※○:：─".chars().any(|ch| v.contains(ch)) {
+        return false;
+    }
+    if w.len() > 1 && w.iter().any(|x| cap_letter().is_full(x)) {
+        return false;
+    }
+    if w.len() > 1 && w.iter().filter(|x| numish().is_full(x)).count() >= 1 {
+        return false;
+    }
+    !dot_end().is_search(v)
+}
+
+pub fn unwrap(s: &str) -> String {
+    let s = unwrap1().sub(s, "");
+    unwrap2().sub(&s, " ")
+}
+
+pub fn is_arith(body: &str) -> bool {
+    if arith_sent().is_search(body) {
+        return false;
+    }
+    if arith_op().is_search(body) {
+        return true;
+    }
+    arith_minus().is_search(body)
+}
+
+// ------------------------------------------------------------ 상자 계산식
+
+/// box_lines: None = 칸이 갈린 상자(표)
+pub fn box_lines(bx: &str) -> Option<Vec<String>> {
+    let mut lines = Vec::new();
+    let parts: Vec<&str> = if bx.contains('\n') {
+        bx.split('\n').collect()
+    } else {
+        // re.split(r"(?=[│├])", box): 폭 0 앞보기로 자른다 (0 에서 맞으면 첫 조각은 "")
+        let mut v = Vec::new();
+        let mut last = 0;
+        for (i, c) in bx.char_indices() {
+            if c == '│' || c == '├' {
+                v.push(&bx[last..i]);
+                last = i;
+            }
+        }
+        v.push(&bx[last..]);
+        v
+    };
+    let _ = box_split; // 문서용: 위 손 자르기가 이 패턴이다
+    for ln in parts {
+        let ln = strip(ln);
+        if ln.starts_with('├') {
+            lines.push("├".to_string());
+            continue;
+        }
+        if !ln.starts_with('│') {
+            continue;
+        }
+        let inner0 = corner_tail().sub(ln, "");
+        let inner = strip(&inner0).trim_matches('│');
+        if frac_line().is_full(inner) {
+            lines.push("─".to_string());
+            continue;
+        }
+        if inner.contains('│') {
+            return None;
+        }
+        lines.push(strip(inner).to_string());
+    }
+    Some(lines)
+}
+
+pub struct Formula {
+    pub name: String,
+    pub expr: Option<E>,
+    pub text: String,
+    pub legend: Vec<(String, String)>,
+    pub vars: Vec<String>,
+    pub reason: Option<String>,
+}
+
+impl Formula {
+    pub fn to_j(&self) -> J {
+        J::obj(vec![
+            ("name", J::s(&self.name)),
+            ("expr", self.expr.as_ref().map(|e| e.to_j()).unwrap_or(J::Null)),
+            ("text", J::s(&self.text)),
+            ("legend", J::Obj(self.legend.iter().map(|(k, v)| (k.clone(), J::s(v))).collect())),
+            ("vars", J::Arr(self.vars.iter().map(|v| J::s(v)).collect())),
+            ("reason", J::opt_s(self.reason.as_deref())),
+        ])
+    }
+}
+
+fn legend_set(lg: &mut Vec<(String, String)>, k: &str, v: String) {
+    if let Some(x) = lg.iter_mut().find(|(a, _)| a == k) {
+        x.1 = v;
+    } else {
+        lg.push((k.to_string(), v));
+    }
+}
+
+pub fn formulas(text: &str) -> Vec<Formula> {
+    let mut out = Vec::new();
+    for (a, b) in box_rx().spans(text) {
+        let bx = &text[a..b];
+        if bx.matches('┌').count() > 1 {
+            out.push(Formula {
+                name: String::new(),
+                expr: None,
+                text: crate::pyre::head(bx, 80).to_string(),
+                legend: vec![],
+                vars: vec![],
+                reason: Some("nested".into()),
+            });
+            continue;
+        }
+        let lines = match box_lines(bx) {
+            Some(l) => l,
+            None => continue,
+        };
+        let mut legend: Vec<(String, String)> = Vec::new();
+        let mut last: Option<String> = None;
+        let mut eqs: Vec<(String, String, bool)> = Vec::new();
+        let mut cur: Option<usize> = None;
+        for ln in &lines {
+            let m = legend_rx().match_at(ln, 0);
+            let q = eq_rx().match_at(ln, 0);
+            if ln.is_empty() {
+                continue;
+            }
+            if ln == "├" || ln.starts_with("비고") {
+                cur = None;
+                last = None;
+                continue;
+            }
+            if ln == "─" {
+                if let Some(c) = cur {
+                    eqs[c].2 = true;
+                }
+                continue;
+            }
+            if let (Some(m), None) = (&m, &q) {
+                let k = m.gs(1).to_string();
+                legend_set(&mut legend, &k, m.gs(2).to_string());
+                last = Some(k);
+                cur = None;
+            } else if let Some(q) = &q {
+                eqs.push((strip(q.gs(1)).to_string(), strip(q.gs(2)).to_string(), false));
+                cur = Some(eqs.len() - 1);
+                last = None;
+            } else if let Some(c) = cur {
+                eqs[c].1.push(' ');
+                eqs[c].1.push_str(ln);
+            } else if let Some(k) = &last {
+                let x = legend.iter_mut().find(|(a, _)| a == k).unwrap();
+                x.1.push(' ');
+                x.1.push_str(ln);
+            }
+        }
+        for (name, rhs, frac) in eqs {
+            let (mut e, mut why) = parse_expr(&rhs, &[], true);
+            if frac {
+                e = None;
+                why = Some("fraction".into());
+            }
+            let vars = match &e {
+                Some(e) => {
+                    let mut v = variables(Some(e));
+                    v.sort();
+                    v.dedup();
+                    v
+                }
+                None => vec![],
+            };
+            out.push(Formula { name, expr: e, text: rhs, legend: legend.clone(), vars, reason: why });
+        }
+    }
+    out
+}
+
+pub fn has_table(text: &str) -> bool {
+    box_rx().spans(text).into_iter().any(|(a, b)| box_lines(&text[a..b]).is_none())
+}
+
+pub fn variables(e: Option<&E>) -> Vec<String> {
+    let mut out = Vec::new();
+    fn go(e: &E, out: &mut Vec<String>) {
+        match e {
+            E::Var(v) => out.push(v.clone()),
+            E::Num(..) => {}
+            E::Bin(_, a, b) => {
+                go(a, out);
+                go(b, out);
+            }
+        }
+    }
+    if let Some(e) = e {
+        go(e, &mut out);
+    }
+    out
+}
+
+// ------------------------------------------------------------ 말로 된 식
+fn nump() -> String {
+    format!(r"(?P<n>{}|{}\s*원|\d+(?:\.\d+)?)(?![\d.])", RATE_TOK, NUMK)
+}
+
+fn phrase_rxs() -> &'static Vec<(&'static str, Re)> {
+    static R: std::sync::OnceLock<Vec<(&'static str, Re)>> = std::sync::OnceLock::new();
+    R.get_or_init(|| {
+        let n = nump();
+        vec![
+            ("mul", Re::new(&format!(r"(?P<x>\S+?)에\s*{}\s*(?:을|를)\s*곱한\s*(?P<w>금액|값|수)", n))),
+            ("sub", Re::new(&format!(r"(?P<x>\S+?)에서\s*{}\s*(?:을|를)\s*(?:뺀|차감한|공제한)\s*(?P<w>금액|값|수)", n))),
+            ("add", Re::new(&format!(r"(?P<x>\S+?)에\s*{}\s*(?:을|를)\s*(?:더한|가산한)\s*(?P<w>금액|값|수)", n))),
+            ("div", Re::new(&format!(r"(?P<x>\S+?)(?:을|를)\s*{}\s*(?:으로|로)\s*나눈\s*(?P<w>금액|값|수|비율)", n))),
+            ("max", Re::new(&format!(r"(?P<x>\S+?)(?:와|과|또는)\s*{}\s*중\s*(?:큰|많은|높은)\s*(?P<w>금액|값|수|것)", n))),
+            ("min", Re::new(&format!(r"(?P<x>\S+?)(?:와|과|또는)\s*{}\s*중\s*(?:적은|작은|낮은)\s*(?P<w>금액|값|수|것)", n))),
+            (
+                "mul",
+                Re::new(&format!(
+                    r"(?P<x>[^\s의]+?)의\s*(?P<n>{})(?![\d.])(?!\s*(?:을|를)?\s*(?:곱|초과|넘|이상|이하|미만|범위|이내))",
+                    RATE_TOK
+                )),
+            ),
+        ]
+    })
+}
+
+pub struct Calc {
+    pub op: &'static str,
+    pub expr: E,
+    pub text: String,
+}
+
+impl Calc {
+    pub fn to_j(&self) -> J {
+        J::obj(vec![("op", J::s(self.op)), ("expr", self.expr.to_j()), ("text", J::s(&self.text))])
+    }
+}
+
+pub fn phrases(s: &str, exprs: &[Parsed]) -> Vec<Calc> {
+    let mut out: Vec<(usize, Calc)> = Vec::new();
+    let mut taken: Vec<(usize, usize)> = Vec::new();
+    for (op, rx) in phrase_rxs() {
+        let (ni, xi) = (rx.idx("n"), rx.idx("x"));
+        for m in rx.finditer(s) {
+            let (ms, me) = (m.start(), m.end());
+            if taken.iter().any(|&(a, b)| a < me && ms < b) {
+                continue;
+            }
+            let n = match number(m.gs(ni)) {
+                Some(n) => n,
+                None => continue,
+            };
+            let x = m.gs(xi);
+            let mut left = None;
+            if let Some(r) = eref().fullmatch(x) {
+                let k = num_traits::ToPrimitive::to_usize(&crate::frac::dec_int(r.gs(1))).unwrap_or(usize::MAX);
+                if k < exprs.len() {
+                    if let Some(e) = &exprs[k].0 {
+                        left = Some(e.clone());
+                    }
+                }
+            }
+            let left = left.unwrap_or_else(|| E::Var(name_of(x)));
+            if left == E::Var(String::new()) {
+                continue;
+            }
+            out.push((ms, Calc { op, expr: E::Bin(op, Box::new(left), Box::new(n)), text: m.all().to_string() }));
+            taken.push((ms, me));
+        }
+    }
+    out.sort_by_key(|x| x.0); // 안정 정렬
+    out.into_iter().map(|x| x.1).collect()
+}
+
+pub fn show(e: Option<&E>) -> String {
+    let e = match e {
+        Some(e) => e,
+        None => return "?".into(),
+    };
+    match e {
+        E::Num(n, d, u) => {
+            let q = Frac::new(n.clone(), d.clone());
+            if *u != "rate" {
+                format!("{}{}", q.to_str(), if *u == "won" { "원" } else { "" })
+            } else {
+                format!("{}%", crate::frac::fmt_g(q.mul_i(100).to_f64()))
+            }
+        }
+        E::Var(v) => v.clone(),
+        E::Bin(op, a, b) => {
+            let sym = match *op {
+                "add" => Some("+"),
+                "sub" => Some("-"),
+                "mul" => Some("×"),
+                "div" => Some("÷"),
+                _ => None,
+            };
+            match sym {
+                Some(s) => format!("({} {} {})", show(Some(a)), s, show(Some(b))),
+                None => format!("{}({}, {})", op, show(Some(a)), show(Some(b))),
+            }
+        }
+    }
+}
+
+/// ksem.arith_of: 절의 산술 (괄호 식, 말로 된 식, 상자 계산식). 없으면 빈 dict.
+pub fn arith_of(raw: &str, lexed: &str, arith: &[String]) -> J {
+    let mut out = Vec::new();
+    let wrap = !has_table(raw);
+    let mut exprs: Vec<Parsed> = Vec::new();
+    for b in arith {
+        let p = parse_expr(b, &exprs, wrap);
+        exprs.push(p);
+    }
+    if !exprs.is_empty() {
+        out.push((
+            "paren_arith".to_string(),
+            J::Arr(
+                arith
+                    .iter()
+                    .zip(&exprs)
+                    .map(|(b, (e, why))| {
+                        J::obj(vec![
+                            ("text", J::s(b)),
+                            ("expr", e.as_ref().map(|e| e.to_j()).unwrap_or(J::Null)),
+                            ("reason", J::opt_s(why.as_deref())),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ));
+    }
+    let calc = phrases(lexed, &exprs);
+    if !calc.is_empty() {
+        out.push(("calc".to_string(), J::Arr(calc.iter().map(|c| c.to_j()).collect())));
+    }
+    let fs = if raw.contains('┌') { formulas(raw) } else { vec![] };
+    if !fs.is_empty() {
+        out.push(("formulas".to_string(), J::Arr(fs.iter().map(|f| f.to_j()).collect())));
+    }
+    J::Obj(out)
+}

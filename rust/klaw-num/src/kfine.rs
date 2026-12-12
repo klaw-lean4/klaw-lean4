@@ -1,0 +1,1035 @@
+//! `ksem/kfine.py`: 과태료 금액 읽기와 상한 대조 (`check_fines`).
+//! 위치는 안에서 바이트로 다루고, 파이썬이 글자 위치를 내는 함수(`amounts`, `table_fine_hits`)만 글자로 바꿔 낸다.
+
+use crate::frac::{dec_int, Frac};
+use crate::json::J;
+use crate::laws::{level_of, units, Article, Law};
+use crate::pyre::{back, fwd, int_sat, nchars, rm_ws, rstrip, sl, strip, tail};
+use crate::re;
+use num_bigint::BigInt;
+use num_traits::{Signed, Zero};
+use std::collections::{HashMap, HashSet};
+
+const SEG: &str = r"(?:\d[\d,]*(?:\.\d+)?\s*(?:억|천만|백만|십만|만|천|백|십)?)";
+fn amt() -> String {
+    format!(r"{}(?:\s*{})*", SEG, SEG)
+}
+
+pub fn money() -> &'static crate::pyre::LbRe {
+    static R: std::sync::OnceLock<crate::pyre::LbRe> = std::sync::OnceLock::new();
+    R.get_or_init(|| crate::pyre::LbRe::new(r"[\d,.]", true, &format!(r"({})\s?원", amt())))
+}
+re!(part_rx, r"(\d[\d,]*(?:\.\d+)?)\s*(억|천만|백만|십만|만|천|백|십)?");
+re!(cap_rx, format!(r"({})\s?원\s*이하의\s*과태료", amt()));
+re!(times_rx, r"(\d+)\s*배\s*(?:이내|이하|에\s*상당하는)");
+re!(upto_rx, format!(r"({})\s?원\s*이하", amt()));
+re!(thresh_after, r"^\s*(?:이상|미만|초과|이하인|인\s*경우|을\s*초과|를\s*초과|까지)");
+re!(thresh_before, r"(?:매출|자산|총액|금액|수입|이익|소득|자본|거래|규모|가액|보증금)[^│\n]{0,12}$");
+re!(fixed_rx, format!(r"({})\s?원의\s*과태료", amt()));
+re!(sent_split, r"(?<=다)\.\s*");
+re!(border, r"[│┃|]");
+re!(table_upto, r"^\s*이하(?!의\s*과태료)");
+re!(paren_thresh, r"^\s*\)\s*(?:이상|미만|초과|이하)");
+re!(range_start, r"원\s*(?:이상|초과)\s*$");
+re!(fine_label, r"과태료(?:\s*금액)?\s*[:：]?\s*$");
+re!(cont_rx, r"^(?:초과|미만|이상|이하인|인\s*경우)");
+re!(blankish, r"[\s│┃|]*");
+/// 칸 본문은 rstrip 했고 줄바꿈이 없으므로 `$` 는 `\z` 와 같다
+pub fn cell_amt_end() -> &'static crate::pyre::LbRe {
+    static R: std::sync::OnceLock<crate::pyre::LbRe> = std::sync::OnceLock::new();
+    R.get_or_init(|| crate::pyre::LbRe::new(r"[\d,.]", true, &format!(r"({})\s*\z", amt())))
+}
+re!(cell_won_head, r"^(억|천만|백만|십만|만|천|백|십)?원(?![가-힣])");
+re!(unit_manwon, r"단위\s*[:：]\s*만\s*원");
+re!(manwon_cell, r"[│|]\s*(\d[\d,]*)\s*(?=[│┃|])");
+re!(rule_rx, r"[─━┼┠┨├┤┌┐└┘]{3,}");
+re!(row_mark, r"\s*(?:[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]|\d{1,3})(?:\.|\))\s");
+re!(cited_law, r"「([^」]{1,80})」\s*제(\d+)조(?:의(\d+))?");
+re!(cited_parent, r"(?<![가-힣])법\s*제(\d+)조(?:의(\d+))?");
+const SUBPART: &str = r"(?:\s*제\d+항|\s*제\d+호(?:의\d+)?|\s*[가-하]목|\s*(?:본문|단서|전단|후단|각\s?호\s?외의\s?부분))*";
+re!(chain_next, format!(r"{}\s*(,|및|또는|와|과|부터)\s*제(\d+)조(?:의(\d+))?", SUBPART));
+re!(chain_until, format!(r"{}\s*까지", SUBPART));
+re!(paras_after, r"\s*제(\d+)항((?:\s*(?:,|[·ㆍ・]|및|또는|와|과)\s*제\d+항)*)");
+re!(paras_range, r"\s*(?:내지|부터|[~～∼-])\s*제\d+항");
+re!(paras_same, r"[^.。\n]{0,40}?같은\s?조\s*제\d+항");
+re!(para_no, r"제(\d+)항");
+re!(annex_ref, r"(?<![가-힣])별표\s*(\d+)(?:\s*의\s*(\d+))?");
+re!(alias_def, r#"「([^」]{1,80})」\s*(?:\([^)]{0,30}\)\s*)?\(\s*이하\s*["“]([^"”]{1,20})["”]\s*(?:이)?라\s?한다"#);
+re!(lawname, r"「([^」]{1,80})」");
+re!(art_no, r"제(\d+)조(?:의(\d+))?");
+re!(crim, r"벌금|징역|금고");
+re!(nonfine_title, r"포상|기금|재원|보상");
+re!(nonfine_clause, r"포상금|포상|재원|기금|보상금");
+re!(clause_end, r"과태료(?:(?:를|에|는|은)?\s*[,，]|와\s|\s*및\s)");
+re!(evasion, r"징수를\s*면한");
+re!(facility, r"공공시설");
+re!(facility_misuse, r"부정(?!(?:기|형|합))");
+
+pub const LOCAL_FACILITY: i64 = 500_000;
+pub const LOCAL_ORDINANCE: i64 = 10_000_000;
+pub const EVASION_TIMES: i64 = 5;
+
+fn unit_pow(u: &str) -> usize {
+    match u {
+        "억" => 8,
+        "천만" => 7,
+        "백만" => 6,
+        "십만" => 5,
+        "만" => 4,
+        "천" => 3,
+        "백" => 2,
+        "십" => 1,
+        _ => 0,
+    }
+}
+
+fn subwon(s: &str) -> Frac {
+    let mut total = Frac::zero();
+    for m in part_rx().finditer(s) {
+        let num: String = m.gs(1).chars().filter(|&c| c != ',').collect();
+        let v = Frac::parse(&num).expect("PART 숫자");
+        total = total.add(&v.mul(&Frac::int(num_traits::pow(BigInt::from(10), unit_pow(m.gs(2))))));
+    }
+    total
+}
+
+/// kfine.won
+pub fn won(s: &str) -> BigInt {
+    let mut s = strip(s).to_string();
+    if s.is_empty() {
+        return BigInt::zero();
+    }
+    let mut total = Frac::zero();
+    for (u, p) in [("억", 8usize), ("만", 4)] {
+        if let Some(k) = s.find(u) {
+            let hi = s[..k].to_string();
+            let rest = s[k + u.len()..].to_string();
+            let h = if strip(&hi).is_empty() { Frac::from_i64(1) } else { subwon(&hi) };
+            total = total.add(&h.mul(&Frac::int(num_traits::pow(BigInt::from(10), p))));
+            s = rest;
+        }
+    }
+    if !strip(&s).is_empty() {
+        total = total.add(&subwon(&s));
+    }
+    total.round()
+}
+
+fn pos(v: &BigInt) -> bool {
+    v.is_positive()
+}
+
+/// kfine.amounts: [(금액, 시작, 끝)] 위치는 글자
+pub fn amounts(text: &str) -> Vec<(BigInt, usize, usize)> {
+    money()
+        .finditer(text)
+        .into_iter()
+        .filter_map(|m| {
+            let v = won(m.gs(1));
+            if pos(&v) {
+                Some((v, crate::pyre::char_idx(text, m.start()), crate::pyre::char_idx(text, m.end())))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+pub fn law_caps(text: &str) -> Vec<BigInt> {
+    cap_rx().finditer(text).iter().map(|m| won(m.gs(1))).collect()
+}
+
+pub fn fine_caps(article_text: &str) -> Vec<BigInt> {
+    let mut caps = Vec::new();
+    for sent in sent_split().split(article_text) {
+        if sent.contains("과태료") {
+            caps.extend(upto_rx().finditer(sent).iter().map(|m| won(m.gs(1))));
+            caps.extend(fixed_rx().finditer(sent).iter().map(|m| won(m.gs(1))));
+        }
+    }
+    caps
+}
+
+// ------------------------------------------------------------ 표
+
+fn cell_text(line: &str, k: usize) -> String {
+    let parts = border().split(line);
+    if k < parts.len() {
+        strip(parts[k]).to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn next_cell(lines: &[&str], i: usize, k: usize) -> String {
+    for ln in lines.iter().skip(i + 1) {
+        if !blankish().is_full(ln) {
+            return if border().is_search(ln) { cell_text(ln, k) } else { String::new() };
+        }
+    }
+    String::new()
+}
+
+fn prev_cell(lines: &[&str], i: usize, k: usize) -> String {
+    for j in (0..i).rev() {
+        let ln = lines[j];
+        if !blankish().is_full(ln) {
+            return if border().is_search(ln) { cell_text(ln, k) } else { String::new() };
+        }
+    }
+    String::new()
+}
+
+/// 표를 줄로 나눈 것과 각 줄의 시작 바이트
+pub struct Lines<'t> {
+    pub lines: Vec<&'t str>,
+    pub starts: Vec<usize>,
+}
+
+impl<'t> Lines<'t> {
+    pub fn new(t: &'t str) -> Lines<'t> {
+        let lines: Vec<&str> = t.split('\n').collect();
+        let mut starts = Vec::with_capacity(lines.len());
+        let mut p = 0;
+        for l in &lines {
+            starts.push(p);
+            p += l.len() + 1;
+        }
+        Lines { lines, starts }
+    }
+    /// table.count("\n", 0, pos)
+    pub fn line_of(&self, pos: usize) -> usize {
+        self.starts.partition_point(|&s| s <= pos) - 1
+    }
+}
+
+/// kfine.table_context (start, end 는 바이트)
+pub fn table_context(table: &str, start: usize, end: usize, tl: &Lines) -> (String, String) {
+    let ls = table[..start].rfind('\n').map(|x| x + 1).unwrap_or(0);
+    let le = table[end..].find('\n').map(|x| x + end).unwrap_or(table.len());
+    let k = border().count(&table[ls..start]);
+    if k == 0 && !border().is_search(sl(table, end, le)) {
+        return (table[back(table, start, 20)..start].to_string(), table[end..fwd(table, end, 12)].to_string());
+    }
+    let bsplit = border().split(&table[ls..start]);
+    let mut before = bsplit.last().unwrap().to_string();
+    let seg = sl(table, end, le);
+    let first = match border().search(seg) {
+        Some(m) => &seg[..m.start()],
+        None => seg,
+    };
+    let mut after = strip(first).to_string();
+    let i = tl.line_of(start);
+    if nchars(&after) <= 1 {
+        let nxt = next_cell(&tl.lines, i, k);
+        let joined = format!("{}{}", after, nxt);
+        if cont_rx().is_match(&joined) {
+            after = joined;
+        }
+    }
+    if strip(&before).is_empty() && k > 0 {
+        let prev = prev_cell(&tl.lines, i, k);
+        if range_start().is_search(&prev) {
+            before = format!("{} ", prev);
+        } else if after == "이하" {
+            before = "\0".to_string();
+        }
+    }
+    (before, after)
+}
+
+fn split_won_hits(table: &str, tl: &Lines) -> Vec<(BigInt, usize)> {
+    let mut out = Vec::new();
+    for (i, ln) in tl.lines.iter().enumerate() {
+        let mut starts = vec![0usize];
+        starts.extend(border().spans(ln).into_iter().map(|(_, e)| e));
+        for (k, cell) in border().split(ln).into_iter().enumerate() {
+            if k == 0 || cell.contains('원') {
+                continue;
+            }
+            let rc = rstrip(cell);
+            let m = match cell_amt_end().search(rc) {
+                Some(m) => m,
+                None => continue,
+            };
+            let nxt = next_cell(&tl.lines, i, k);
+            let h = match cell_won_head().match_at(&nxt, 0) {
+                Some(h) => h,
+                None => continue,
+            };
+            let before = &cell[..m.start()];
+            let after = strip(&nxt[h.end()..]);
+            if thresh_after().is_match(after)
+                || paren_thresh().is_match(after)
+                || thresh_before().is_search(tail(before, 20))
+                || (table_upto().is_match(after) && !fine_label().is_search(before))
+            {
+                continue;
+            }
+            let v = won(&format!("{}{}", m.gs(1), h.gs(1)));
+            if pos(&v) {
+                out.push((v, tl.starts[i] + starts[k] + m.s(1)));
+            }
+        }
+    }
+    let _ = table;
+    out
+}
+
+/// kfine.table_fine_hits: (금액, 바이트 위치)
+pub fn table_fine_hits_b(table: &str, tl: &Lines) -> Vec<(BigInt, usize)> {
+    let mut out = Vec::new();
+    for m in money().finditer(table) {
+        let (before, after) = table_context(table, m.start(), m.end(), tl);
+        if thresh_after().is_match(&after)
+            || paren_thresh().is_match(&after)
+            || thresh_before().is_search(tail(&before, 20))
+            || (table_upto().is_match(&after)
+                && !range_start().is_search(&before)
+                && before != "\0"
+                && !fine_label().is_search(&before))
+        {
+            continue;
+        }
+        out.push((won(m.gs(1)), m.start()));
+    }
+    out.extend(split_won_hits(table, tl));
+    if unit_manwon().is_search(table) {
+        for m in manwon_cell().finditer(table) {
+            let d: String = m.gs(1).chars().filter(|&c| c != ',').collect();
+            out.push((dec_int(&d) * BigInt::from(10_000), m.s(1)));
+        }
+    }
+    out
+}
+
+/// 글자 위치로
+pub fn table_fine_hits(table: &str) -> Vec<(BigInt, usize)> {
+    let tl = Lines::new(table);
+    table_fine_hits_b(table, &tl).into_iter().map(|(v, p)| (v, crate::pyre::char_idx(table, p))).collect()
+}
+
+pub fn table_fines(table: &str) -> Vec<BigInt> {
+    let tl = Lines::new(table);
+    table_fine_hits_b(table, &tl).into_iter().map(|(v, _)| v).collect()
+}
+
+fn is_sep(ln: &str) -> bool {
+    rule_rx().is_search(ln) || (border().is_search(ln) && strip(&border().sub(ln, "")).is_empty())
+}
+fn joinable(ln: &str) -> bool {
+    !is_sep(ln) && (border().is_search(ln) || strip(ln).is_empty())
+}
+fn row_starts(ln: &str) -> bool {
+    let cells: Vec<&str> = border().split(ln).into_iter().filter(|c| !strip(c).is_empty()).collect();
+    !cells.is_empty() && row_mark().is_match(&format!(" {} ", strip(cells[0])))
+}
+
+/// kfine.row_span (pos 는 바이트)
+pub fn row_span(tl: &Lines, pos: usize) -> (usize, usize) {
+    let lines = &tl.lines;
+    let i = tl.line_of(pos);
+    if !border().is_search(lines[i]) {
+        return (i, i);
+    }
+    let mut lo = i;
+    while lo > 0 && !row_starts(lines[lo]) && joinable(lines[lo - 1]) {
+        lo -= 1;
+    }
+    let mut hi = i;
+    while hi + 1 < lines.len() && joinable(lines[hi + 1]) && !row_starts(lines[hi + 1]) {
+        hi += 1;
+    }
+    (lo, hi)
+}
+
+/// kfine.row_text (pos 는 바이트)
+pub fn row_text(tl: &Lines, pos: usize) -> String {
+    let (lo, hi) = row_span(tl, pos);
+    if lo == hi && !border().is_search(tl.lines[lo]) {
+        return tl.lines[lo].to_string();
+    }
+    let mut cells: Vec<String> = Vec::new();
+    for ln in &tl.lines[lo..=hi] {
+        if strip(ln).is_empty() {
+            continue;
+        }
+        for (k, c) in border().split(ln).into_iter().enumerate() {
+            if cells.len() <= k {
+                cells.resize(k + 1, String::new());
+            }
+            cells[k].push_str(strip(c));
+        }
+    }
+    cells.join(" │ ")
+}
+
+/// kfine.label
+pub fn label(w: &BigInt) -> String {
+    let e8 = BigInt::from(100_000_000);
+    let e4 = BigInt::from(10_000);
+    use num_integer::Integer;
+    if w.mod_floor(&e8).is_zero() {
+        return format!("{}억원", w.div_floor(&e8));
+    }
+    if w.mod_floor(&e4).is_zero() {
+        return format!("{}만원", commas(&w.div_floor(&e4)));
+    }
+    format!("{}원", commas(w))
+}
+
+/// 파이썬 `f"{n:,}"`
+pub fn commas(n: &BigInt) -> String {
+    let s = n.abs().to_string();
+    let b = s.as_bytes();
+    let mut out = String::new();
+    for (i, c) in b.iter().enumerate() {
+        if i > 0 && (b.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(*c as char);
+    }
+    if n.is_negative() {
+        format!("-{}", out)
+    } else {
+        out
+    }
+}
+
+// ------------------------------------------------------------ 인용
+
+pub type Paras = Option<Vec<i64>>; // frozenset: 정렬·중복 제거한 목록
+
+/// kfine._paras_at (pos 는 바이트)
+pub fn paras_at(text: &str, p: usize) -> Paras {
+    let m = paras_after().match_at(text, p)?;
+    if paras_range().match_at(text, m.end()).is_some() || paras_same().match_at(text, m.end()).is_some() {
+        return None;
+    }
+    let mut v = vec![int_sat(m.gs(1))];
+    v.extend(para_no().finditer(m.gs(2)).iter().map(|x| int_sat(x.gs(1))));
+    v.sort();
+    v.dedup();
+    Some(v)
+}
+
+fn code_of(a: &str, b: Option<&str>) -> i64 {
+    int_sat(a).saturating_mul(1000).saturating_add(b.map(int_sat).unwrap_or(0))
+}
+
+/// kfine.parent_cites(text, codes, with_paras=True)
+pub fn parent_cites(text: &str, codes: &[i64]) -> Vec<(i64, Paras)> {
+    let mut out = Vec::new();
+    for m in cited_parent().finditer(text) {
+        let mut cur = code_of(m.gs(1), m.g(2));
+        out.push((cur, paras_at(text, m.end())));
+        let mut p = m.end();
+        while let Some(n) = chain_next().match_at(text, p) {
+            let nxt = code_of(n.gs(2), n.g(3));
+            let mut end = n.end();
+            if n.gs(1) == "부터" {
+                if let Some(u) = chain_until().match_at(text, n.end()) {
+                    out.extend(codes.iter().filter(|&&c| cur < c && c < nxt).map(|&c| (c, None)));
+                    end = u.end();
+                }
+            }
+            out.push((nxt, if n.gs(1) != "부터" { paras_at(text, n.end()) } else { None }));
+            cur = nxt;
+            p = end;
+        }
+    }
+    out
+}
+
+pub fn parent_codes(text: &str, codes: &[i64]) -> Vec<i64> {
+    parent_cites(text, codes).into_iter().map(|x| x.0).collect()
+}
+
+// ------------------------------------------------------------ 문장
+
+pub fn sentence_fines(text: &str) -> Vec<BigInt> {
+    let mut out = Vec::new();
+    for sent in sent_split().split(text) {
+        if !sent.contains("과태료") || crim().is_search(sent) {
+            continue;
+        }
+        for m in money().finditer(sent) {
+            let v = won(m.gs(1));
+            if !pos(&v) {
+                continue;
+            }
+            let after = &sent[m.end()..fwd(sent, m.end(), 12)];
+            let before = &sent[back(sent, m.start(), 20)..m.start()];
+            if thresh_after().is_match(after) || thresh_before().is_search(before) {
+                continue;
+            }
+            out.push(v);
+        }
+    }
+    out
+}
+
+pub fn fine_clauses(sent: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut p = 0;
+    for (_, e) in clause_end().spans(sent) {
+        out.push(&sent[p..e]);
+        p = e;
+    }
+    out.push(&sent[p..]);
+    out.into_iter().filter(|c| !strip(c).is_empty()).collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Ordinance,
+    Facility,
+    Evasion,
+}
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Ordinance => "ordinance",
+            Kind::Facility => "facility",
+            Kind::Evasion => "evasion",
+        }
+    }
+}
+
+pub fn local_fines(text: &str, title: &str) -> Vec<(BigInt, Kind)> {
+    if nonfine_title().is_search(title) {
+        return vec![];
+    }
+    let mut out = Vec::new();
+    for sent in sent_split().split(text) {
+        if !sent.contains("과태료") || crim().is_search(sent) {
+            continue;
+        }
+        for cl in fine_clauses(sent) {
+            if !cl.contains("과태료") || nonfine_clause().is_search(cl) {
+                continue;
+            }
+            if evasion().is_search(cl) {
+                if let Some(t) = times_rx().search(cl) {
+                    out.push((dec_int(t.gs(1)), Kind::Evasion));
+                    continue;
+                }
+            }
+            let kind = if facility().is_search(cl) && facility_misuse().is_search(cl) { Kind::Facility } else { Kind::Ordinance };
+            for m in money().finditer(cl) {
+                let v = won(m.gs(1));
+                if !pos(&v) {
+                    continue;
+                }
+                let after = &cl[m.end()..fwd(cl, m.end(), 12)];
+                let before = &cl[back(cl, m.start(), 20)..m.start()];
+                if thresh_after().is_match(after) || thresh_before().is_search(before) {
+                    continue;
+                }
+                out.push((v, kind));
+            }
+        }
+    }
+    out
+}
+
+fn article_text(a: &Article) -> String {
+    let txt = a.text.as_deref().unwrap_or("");
+    if let Some((all, _)) = &a.fine_text {
+        if txt.is_empty() {
+            return all.clone();
+        }
+    }
+    let mut parts: Vec<&str> = vec![txt];
+    for p in &a.paras {
+        parts.push(&p.text);
+        for it in &p.items {
+            parts.push(&it.text);
+            parts.extend(it.subs.iter().map(|s| s.as_str()));
+        }
+    }
+    parts.join(" ")
+}
+
+fn paras_text(a: &Article, paras: &[i64]) -> String {
+    let txt = a.text.as_deref().unwrap_or("");
+    if let Some((_, ps)) = &a.fine_text {
+        if txt.is_empty() {
+            return ps.iter().filter(|(no, _)| paras.contains(no)).map(|(_, t)| t.as_str()).collect::<Vec<_>>().join(" ");
+        }
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for p in &a.paras {
+        if paras.contains(&p.no) {
+            parts.push(&p.text);
+            for it in &p.items {
+                parts.push(&it.text);
+                parts.extend(it.subs.iter().map(|s| s.as_str()));
+            }
+        }
+    }
+    parts.join(" ")
+}
+
+// ------------------------------------------------------------ check_fines
+
+pub struct Ctx<'a> {
+    pub laws: &'a [Law],
+    pub byname: HashMap<String, usize>,
+    pub levels: Vec<i64>,
+}
+
+impl<'a> Ctx<'a> {
+    pub fn new(laws: &'a [Law]) -> Ctx<'a> {
+        let mut byname = HashMap::new();
+        for (i, l) in laws.iter().enumerate() {
+            byname.insert(rm_ws(&l.name), i); // 같은 이름이면 뒤의 것
+        }
+        let levels = laws.iter().map(|l| level_of(l.kind.as_deref(), &l.name)).collect();
+        Ctx { laws, byname, levels }
+    }
+}
+
+/// 법령마다의 기억(파이썬 `arts`): 결과가 순수 함수라 스레드마다 따로 둔다
+#[derive(Default)]
+pub struct Memo {
+    arts: HashMap<(usize, i64, Paras), (Vec<BigInt>, bool)>,
+    fa: HashMap<usize, std::sync::Arc<Vec<(i64, Vec<BigInt>, HashSet<i64>)>>>,
+}
+
+struct W<'c, 'a> {
+    c: &'c Ctx<'a>,
+    m: &'c mut Memo,
+}
+
+impl<'c, 'a> W<'c, 'a> {
+    fn law(&self, i: usize) -> &'a Law {
+        &self.c.laws[i]
+    }
+    /// art_caps: (상한들, 항에서 조 전체로 돌아갔는가)
+    fn art_caps(&mut self, li: usize, code: i64, paras: &Paras) -> Vec<BigInt> {
+        self.art_caps_f(li, code, paras).0
+    }
+    fn art_caps_f(&mut self, li: usize, code: i64, paras: &Paras) -> (Vec<BigInt>, bool) {
+        let key = (li, code, paras.clone());
+        if let Some(v) = self.m.arts.get(&key) {
+            return v.clone();
+        }
+        let law = self.law(li);
+        let mut got = Vec::new();
+        for a in &law.articles {
+            if a.code == code && !a.deleted {
+                let t = match paras {
+                    None => article_text(a),
+                    Some(ps) => paras_text(a, ps),
+                };
+                got.extend(fine_caps(&t));
+            }
+        }
+        let whole = if !got.is_empty() || paras.is_none() { got.clone() } else { self.art_caps(li, code, &None) };
+        let fell = got.is_empty() && paras.is_some() && !whole.is_empty();
+        let r = (whole, fell);
+        self.m.arts.insert(key, r.clone());
+        r
+    }
+    fn lookup(&self, name: &str) -> Option<usize> {
+        self.c.byname.get(&rm_ws(name)).copied()
+    }
+    fn usable(&self, tl: Option<usize>, ctx_ok: bool) -> Option<usize> {
+        tl.filter(|&i| ctx_ok || !self.law(i).context)
+    }
+    fn unit_caps(&mut self, text: &str, parent: Option<usize>, why: Option<&mut bool>, ctx_ok: bool) -> Vec<BigInt> {
+        let mut caps = Vec::new();
+        let mut fb = false;
+        for m in cited_law().finditer(text) {
+            if let Some(tl) = self.usable(self.lookup(m.gs(1)), ctx_ok) {
+                let (c, f) = self.art_caps_f(tl, code_of(m.gs(2), m.g(3)), &paras_at(text, m.end()));
+                caps.extend(c);
+                fb |= f;
+            }
+        }
+        if let Some(p) = self.usable(parent, ctx_ok) {
+            let codes = &self.law(p).codes_sorted;
+            for (code, paras) in parent_cites(text, codes) {
+                let (c, f) = self.art_caps_f(p, code, &paras);
+                caps.extend(c);
+                fb |= f;
+            }
+        }
+        if let Some(w) = why {
+            *w |= fb;
+        }
+        caps
+    }
+    fn fine_codes(&mut self, text: &str, parent: Option<usize>) -> HashSet<(usize, i64)> {
+        let mut out = HashSet::new();
+        for m in cited_law().finditer(text) {
+            if let Some(tl) = self.lookup(m.gs(1)) {
+                let c = code_of(m.gs(2), m.g(3));
+                if !self.law(tl).context && !self.art_caps(tl, c, &None).is_empty() {
+                    out.insert((tl, c));
+                }
+            }
+        }
+        if let Some(p) = parent {
+            if !self.law(p).context {
+                for c in parent_codes(text, &[]) {
+                    if !self.art_caps(p, c, &None).is_empty() {
+                        out.insert((p, c));
+                    }
+                }
+            }
+        }
+        out
+    }
+    fn fine_articles(&mut self, li: usize) -> std::sync::Arc<Vec<(i64, Vec<BigInt>, HashSet<i64>)>> {
+        if let Some(v) = self.m.fa.get(&li) {
+            return v.clone();
+        }
+        let mut fa = Vec::new();
+        for a in &self.law(li).articles {
+            if a.deleted {
+                continue;
+            }
+            let txt = article_text(a);
+            let caps = fine_caps(&txt);
+            if !caps.is_empty() {
+                let mut refs: HashSet<i64> = art_no().finditer(&txt).iter().map(|m| code_of(m.gs(1), m.g(2))).collect();
+                refs.remove(&a.code);
+                fa.push((a.code, caps, refs));
+            }
+        }
+        let v = std::sync::Arc::new(fa);
+        self.m.fa.insert(li, v.clone());
+        v
+    }
+    fn offense_refs(&self, text: &str, alias: Option<usize>) -> HashSet<(usize, i64)> {
+        let mut out = HashSet::new();
+        for m in cited_law().finditer(text) {
+            if let Some(tl) = self.lookup(m.gs(1)) {
+                out.insert((tl, code_of(m.gs(2), m.g(3))));
+            }
+        }
+        if let Some(a) = alias {
+            for c in parent_codes(text, &[]) {
+                out.insert((a, c));
+            }
+        }
+        out
+    }
+}
+
+struct Local {
+    basis: Vec<usize>,
+    alias: Option<usize>,
+    titles: HashMap<i64, String>,
+}
+
+fn local_basis(w: &W, li: usize, ulist: &[(i64, i64, i64, String)]) -> Local {
+    let mut alias: Option<usize> = None;
+    let mut names: Vec<String> = Vec::new();
+    for (code, _, _, text) in ulist {
+        for am in alias_def().finditer(text) {
+            if rm_ws(am.gs(2)) == "법" && alias.is_none() {
+                alias = w.lookup(am.gs(1));
+            }
+        }
+        if *code == 1000 {
+            names.extend(lawname().finditer(text).iter().map(|m| rm_ws(m.gs(1))));
+        }
+    }
+    let mut basis = Vec::new();
+    let cands: Vec<Option<usize>> = names.iter().map(|n| w.c.byname.get(n).copied()).chain(std::iter::once(alias)).collect();
+    for tl in cands.into_iter().flatten() {
+        if tl != li && w.c.levels[tl] == 1 && !basis.contains(&tl) {
+            basis.push(tl);
+        }
+    }
+    let mut titles = HashMap::new();
+    for a in &w.law(li).articles {
+        titles.insert(a.code, a.title.clone());
+    }
+    Local { basis, alias, titles }
+}
+
+fn big(v: i64) -> BigInt {
+    BigInt::from(v)
+}
+
+fn sorted_unique_ints(v: &[BigInt]) -> J {
+    let mut v = v.to_vec();
+    v.sort();
+    v.dedup();
+    J::Arr(v.into_iter().map(J::Int).collect())
+}
+
+fn n_unique(v: &[BigInt]) -> usize {
+    let s: HashSet<&BigInt> = v.iter().collect();
+    s.len()
+}
+
+fn local_records(
+    w: &mut W,
+    li: usize,
+    local: &Local,
+    ulist: &[(i64, i64, i64, String)],
+    code: i64,
+    pno: i64,
+    ino: i64,
+    text: &str,
+) -> Vec<J> {
+    let l = w.law(li);
+    let title = local.titles.get(&code).map(|s| s.as_str()).unwrap_or("");
+    let fines = local_fines(text, title);
+    if fines.is_empty() {
+        return vec![];
+    }
+    let cited = w.unit_caps(text, local.alias, None, true);
+    let sub: Vec<&str> = ulist
+        .iter()
+        .filter(|(c, p, i, _)| *c == code && (if pno != 0 { *p == pno } else { true }) && (ino == 0 || *i == ino))
+        .map(|u| u.3.as_str())
+        .collect();
+    let sub = sub.join(" ");
+    let refs = w.offense_refs(&sub, local.alias);
+    let mut bcaps: Vec<BigInt> = Vec::new();
+    let mut fallback: Vec<BigInt> = Vec::new();
+    let any_basis = refs.iter().any(|(lid, _)| local.basis.contains(lid));
+    for &tl in &local.basis {
+        let mine: HashSet<i64> = refs.iter().filter(|(lid, _)| *lid == tl).map(|x| x.1).collect();
+        for (acode, caps, arefs) in w.fine_articles(tl).iter() {
+            if !mine.is_empty() && (mine.contains(acode) || !mine.is_disjoint(arefs)) {
+                bcaps.extend(caps.iter().cloned());
+            } else if !any_basis && title.contains("과태료") {
+                fallback.extend(caps.iter().cloned());
+            }
+        }
+    }
+    let mut recs = Vec::new();
+    for (v, kind) in fines {
+        let auths: Vec<(&str, BigInt)> = if kind == Kind::Evasion {
+            vec![("local-evasion", big(EVASION_TIMES))]
+        } else {
+            let base = if kind == Kind::Facility {
+                ("local-facility", big(LOCAL_FACILITY))
+            } else {
+                ("local-ordinance", big(LOCAL_ORDINANCE))
+            };
+            let mut a = vec![base];
+            a.extend(cited.iter().map(|c| ("cited", c.clone())));
+            a.extend(bcaps.iter().map(|c| ("basis-law", c.clone())));
+            if kind == Kind::Ordinance {
+                a.extend(fallback.iter().map(|c| ("basis-law", c.clone())));
+            }
+            a
+        };
+        // max: 같은 값이면 앞의 것
+        let mut best = 0;
+        for (k, a) in auths.iter().enumerate() {
+            if a.1 > auths[best].1 {
+                best = k;
+            }
+        }
+        let (src, cap) = auths[best].clone();
+        let caps_only: Vec<BigInt> = auths.iter().map(|a| a.1.clone()).collect();
+        let mut srcs: Vec<&str> = auths.iter().map(|a| a.0).collect();
+        srcs.sort();
+        srcs.dedup();
+        let mut rec = vec![
+            ("law", J::s(&l.id)),
+            ("law_name", J::s(&l.name)),
+            ("art", J::i(code)),
+            ("para", J::i(pno)),
+            ("item", J::i(ino)),
+            ("amount", J::Int(v)),
+            ("cap", J::Int(cap)),
+            ("src", J::s(src)),
+            ("ambiguous", J::Bool(n_unique(&cited) > 1)),
+            ("text", J::s(crate::pyre::head(text, 200))),
+            ("auths", sorted_unique_ints(&caps_only)),
+            ("auth_srcs", J::Arr(srcs.into_iter().map(J::s).collect())),
+        ];
+        if kind == Kind::Evasion {
+            rec.push(("unit", J::s("배")));
+        }
+        recs.push(J::obj(rec));
+    }
+    recs
+}
+
+fn pick(caps: &[BigInt], lv: i64, text: &str) -> Option<(BigInt, &'static str)> {
+    if !caps.is_empty() {
+        return Some((caps.iter().max().unwrap().clone(), "cited"));
+    }
+    if lv >= 5 {
+        let fac = text.contains("공공시설") && facility_misuse().is_search(text);
+        return Some(if fac {
+            (big(LOCAL_FACILITY), "local-facility")
+        } else {
+            (big(LOCAL_ORDINANCE), "local-ordinance")
+        });
+    }
+    None
+}
+
+/// check_fines 의 법령 하나 몫 (lv >= 2, 문맥 아님)
+pub fn law_fines(c: &Ctx, memo: &mut Memo, li: usize) -> Vec<J> {
+    let mut w = W { c, m: memo };
+    let l = w.law(li);
+    let mut out = Vec::new();
+    if l.context {
+        return out;
+    }
+    let lv = c.levels[li];
+    if lv < 2 {
+        return out;
+    }
+    let nm = rm_ws(&l.name);
+    let base = nm.strip_suffix("시행규칙").or_else(|| nm.strip_suffix("시행령"));
+    let parent = base.and_then(|b| c.byname.get(b).copied());
+    // 별표 번호 → (상한들, 조, 본문). 삽입 순서는 결과에 나가지 않는다
+    let mut annex_ctx: HashMap<i64, (Vec<BigInt>, i64, String)> = HashMap::new();
+    let ulist = units(l);
+    let local = if lv == 5 { Some(local_basis(&w, li, &ulist)) } else { None };
+    for (code, pno, ino, text) in &ulist {
+        for m in annex_ref().finditer(text) {
+            let k = code_of(m.gs(1), m.g(2));
+            let add = w.unit_caps(text, parent, None, false);
+            let e = annex_ctx.entry(k).or_insert_with(|| (Vec::new(), 0, String::new()));
+            e.0.extend(add);
+            if e.1 == 0 {
+                e.1 = *code;
+            }
+            if e.2.is_empty() {
+                e.2 = text.clone();
+            }
+        }
+        if let Some(local) = &local {
+            out.extend(local_records(&mut w, li, local, &ulist, *code, *pno, *ino, text));
+            continue;
+        }
+        let fines = sentence_fines(text);
+        if fines.is_empty() {
+            continue;
+        }
+        let caps = w.unit_caps(text, parent, None, false);
+        let (cap, src) = match pick(&caps, lv, text) {
+            Some(x) => x,
+            None => continue,
+        };
+        for v in fines {
+            out.push(J::obj(vec![
+                ("law", J::s(&l.id)),
+                ("law_name", J::s(&l.name)),
+                ("art", J::i(*code)),
+                ("para", J::i(*pno)),
+                ("item", J::i(*ino)),
+                ("amount", J::Int(v)),
+                ("cap", J::Int(cap.clone())),
+                ("src", J::s(src)),
+                ("ambiguous", J::Bool(n_unique(&caps) > 1)),
+                ("text", J::s(crate::pyre::head(text, 200))),
+            ]));
+        }
+    }
+    for ax in &l.annexes {
+        if ax.kind != 1 || ax.text.is_empty() {
+            continue;
+        }
+        let (caps, art0, txt0) = match annex_ctx.get(&ax.code) {
+            Some(x) => x.clone(),
+            None => continue,
+        };
+        let pk = pick(&caps, lv, &txt0);
+        let t = ax.text.as_str();
+        let tl = Lines::new(t);
+        for (v, p) in table_fine_hits_b(t, &tl) {
+            let mut row = row_text(&tl, p);
+            let mut why = false;
+            let mut rcaps = if cited_parent().is_search(&row) || cited_law().is_search(&row) {
+                w.unit_caps(&row, parent, Some(&mut why), false)
+            } else {
+                vec![]
+            };
+            let (lo, hi) = row_span(&tl, p);
+            let mut near = false;
+            let mut all: HashSet<(usize, i64)> = HashSet::new();
+            for ln in &tl.lines[lo..=hi] {
+                all.extend(w.fine_codes(ln, parent));
+            }
+            if all.len() > 1 {
+                let li_ = tl.line_of(p);
+                let mut lj = None;
+                let mut k = li_ as i64;
+                while k >= lo as i64 {
+                    if !w.fine_codes(tl.lines[k as usize], parent).is_empty() {
+                        lj = Some(k as usize);
+                        break;
+                    }
+                    k -= 1;
+                }
+                if let Some(lj) = lj {
+                    let mut why2 = false;
+                    let new = w.unit_caps(tl.lines[lj], parent, Some(&mut why2), false);
+                    if !new.is_empty() {
+                        rcaps = new;
+                        why = why2;
+                        row = tl.lines[lj].to_string();
+                        near = lj != li_;
+                    }
+                }
+            }
+            let (rcap, rsrc, ramb, fb, reasons): (BigInt, String, bool, bool, Vec<&str>);
+            if !rcaps.is_empty() {
+                let mut r = Vec::new();
+                if n_unique(&rcaps) > 1 {
+                    r.push("caps-differ");
+                }
+                if near {
+                    r.push("near-line");
+                }
+                rcap = rcaps.iter().max().unwrap().clone();
+                rsrc = "annex-row".into();
+                ramb = !r.is_empty();
+                fb = why;
+                reasons = r;
+            } else {
+                let (cap, src) = match &pk {
+                    Some(x) => x.clone(),
+                    None => continue,
+                };
+                let r = if n_unique(&caps) > 1 { vec!["caps-differ"] } else { vec![] };
+                rcap = cap;
+                rsrc = format!("annex-{}", src);
+                ramb = !r.is_empty();
+                fb = false;
+                reasons = r;
+            }
+            out.push(J::obj(vec![
+                ("law", J::s(&l.id)),
+                ("law_name", J::s(&l.name)),
+                ("art", J::i(art0)),
+                ("para", J::i(0)),
+                ("item", J::i(0)),
+                ("amount", J::Int(v)),
+                ("cap", J::Int(rcap)),
+                ("src", J::Str(rsrc)),
+                ("ambiguous", J::Bool(ramb)),
+                ("amb_reason", J::Arr(reasons.into_iter().map(J::s).collect())),
+                ("para_fallback", J::Bool(fb)),
+                ("row", J::s(crate::pyre::head(&row, 150))),
+                ("row_caps", sorted_unique_ints(&rcaps)),
+                (
+                    "text",
+                    J::Str(format!(
+                        "[별표 {}] {}: {}",
+                        num_integer::Integer::div_floor(&ax.code, &1000),
+                        ax.title,
+                        crate::pyre::head(&txt0, 150)
+                    )),
+                ),
+            ]));
+        }
+    }
+    out
+}
