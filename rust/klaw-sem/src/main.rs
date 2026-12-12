@@ -1,0 +1,322 @@
+//! klaw-sem: 문장층 단계 실행기.
+//!
+//!   klaw-sem run --laws LAWS.jsonl --out OUT (--version V | --ksem-dir DIR) [--refs REFS.jsonl | --chains CHAINS.json]
+//!                [--junyong JUNYONG.jsonl] [--knp KNP.jsonl] [--json orjson|std] [--jobs N] [--window N]
+//!                [--coverage FILE] [--typing FILE] [--report FILE] [--chains-out FILE]
+//!                [--penalty FILE] [--penalty-stats FILE]
+//!   klaw-sem chains --laws LAWS.jsonl --refs REFS.jsonl [--out FILE]
+//!   klaw-sem penalty --laws LAWS.jsonl --sem-dir DIR [--out FILE] [--stats FILE] [--jobs N]
+//!   klaw-sem version --ksem-dir DIR
+
+use indexmap::IndexMap;
+use klaw_sem::chains::{delegation_chains, LawBrief};
+use klaw_sem::pyjson::{self, Style};
+use klaw_sem::sem::{self, Env, WorkOut};
+use klaw_sem::total::{coverage, Counter, Total};
+use klaw_sem::{junyong, penalty};
+use rayon::prelude::*;
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+const USAGE: &str = "usage: klaw-sem run|chains|penalty|version ... (src/main.rs 머리말 참고)";
+
+fn die(msg: &str) -> ! {
+    eprintln!("klaw-sem: {msg}");
+    std::process::exit(2)
+}
+
+fn opts(args: &[String]) -> HashMap<String, String> {
+    let mut o = HashMap::new();
+    let mut i = 0;
+    while i < args.len() {
+        let k = args[i].strip_prefix("--").unwrap_or_else(|| die(USAGE)).to_string();
+        let v = args.get(i + 1).cloned().unwrap_or_else(|| die(USAGE));
+        o.insert(k, v);
+        i += 2;
+    }
+    o
+}
+
+/// 법령 JSONL 의 줄을 하나씩: `klaw-xml parse` 의 `{"file","law","err"}` 줄이면 law 를 꺼낸다(law 가 없으면 건너뜀).
+fn for_each_law(path: &str, mut f: impl FnMut(Value) -> bool) {
+    let rd = BufReader::new(File::open(path).unwrap_or_else(|e| die(&format!("laws {path}: {e}"))));
+    for l in rd.lines() {
+        let l = l.expect("read laws");
+        if l.trim().is_empty() {
+            continue;
+        }
+        let v: Value = serde_json::from_str(&l).unwrap_or_else(|e| die(&format!("law json: {e}")));
+        let law = if v.get("file").is_some() && v.get("law").is_some() && v.get("articles").is_none() {
+            match v.get("law") {
+                Some(Value::Null) | None => continue,
+                Some(x) => x.clone(),
+            }
+        } else {
+            v
+        };
+        if !f(law) {
+            break;
+        }
+    }
+}
+
+fn is_ctx(l: &Value) -> bool {
+    klaw_rec::util::truthy(l.get("context"))
+}
+
+fn brief(l: &Value) -> LawBrief {
+    let os = |k: &str| l.get(k).and_then(|v| v.as_str()).map(|s| s.to_string());
+    LawBrief { id: klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null)), name: os("name"), kind: os("kind"), context: is_ctx(l) }
+}
+
+fn read_briefs(path: &str) -> Vec<LawBrief> {
+    let mut v = vec![];
+    for_each_law(path, |l| {
+        v.push(brief(&l));
+        true
+    });
+    v
+}
+
+fn ref_pairs(path: &str) -> impl Iterator<Item = (Option<String>, Option<String>)> {
+    let rd = BufReader::new(File::open(path).unwrap_or_else(|e| die(&format!("refs {path}: {e}"))));
+    rd.lines().filter_map(|l| {
+        let l = l.expect("read refs");
+        if l.trim().is_empty() {
+            return None;
+        }
+        let v: Value = serde_json::from_str(&l).expect("ref json");
+        let g = |k: &str| match v.get(k) {
+            Some(Value::String(s)) => Some(s.clone()),
+            _ => None,
+        };
+        Some((g("src"), g("dst")))
+    })
+}
+
+fn read_jsonl(path: &str) -> Vec<Value> {
+    let rd = BufReader::new(File::open(path).unwrap_or_else(|e| die(&format!("{path}: {e}"))));
+    rd.lines().filter_map(|l| {
+        let l = l.expect("read");
+        if l.trim().is_empty() { None } else { Some(serde_json::from_str(&l).expect("json")) }
+    }).collect()
+}
+
+fn write_file(path: &str, b: &[u8]) {
+    std::fs::write(path, b).unwrap_or_else(|e| die(&format!("{path}: {e}")));
+}
+
+fn threads(o: &HashMap<String, String>) -> usize {
+    let jobs: usize = o.get("jobs").map(|x| x.parse().unwrap_or_else(|_| die("--jobs N"))).unwrap_or(0);
+    if jobs > 0 { jobs } else { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) }
+}
+
+/// 법령 순서대로 penalty_targets 를 돌려 (행, 집계) 를 쓴다
+fn run_penalty(briefs: &[LawBrief], sem_dir: &Path, window: usize, rows_out: Option<&str>, stats_out: Option<&str>) -> (usize, Value) {
+    let mut out: Option<BufWriter<File>> = rows_out.map(|p| BufWriter::new(File::create(p).unwrap_or_else(|e| die(&format!("{p}: {e}")))));
+    let mut st = Counter::default();
+    let mut n = 0;
+    let todo: Vec<&LawBrief> = briefs.iter().filter(|l| !l.context).collect();
+    for chunk in todo.chunks(window.max(1)) {
+        let res: Vec<_> = chunk
+            .par_iter()
+            .map(|l| {
+                let id = json!(l.id);
+                let name = l.name.as_ref().map(|s| json!(s)).unwrap_or(Value::Null);
+                penalty::law_targets(&sem_dir.join(format!("{}.jsonl", l.id)), &id, &name)
+            })
+            .collect();
+        for r in res {
+            let (rows, c) = r.unwrap_or_else(|e| die(&format!("penalty_targets: {e}")));
+            for (k, v) in c.m.values() {
+                st.add(k, *v);
+            }
+            for row in rows {
+                n += 1;
+                if let Some(f) = out.as_mut() {
+                    f.write_all(&pyjson::line(&row, Style::Std)).unwrap();
+                }
+            }
+        }
+    }
+    if let Some(mut f) = out {
+        f.flush().unwrap();
+    }
+    let stats = Value::Object(st.m.values().map(|(k, v)| (klaw_sem::total::key_str(k), json!(v))).collect());
+    if let Some(p) = stats_out {
+        write_file(p, pyjson::std_string(&stats).as_bytes());
+    }
+    (n, stats)
+}
+
+fn cmd_run(o: HashMap<String, String>) {
+    let laws_path = o.get("laws").unwrap_or_else(|| die("--laws")).clone();
+    let out = PathBuf::from(o.get("out").unwrap_or_else(|| die("--out")));
+    let version = match (o.get("version"), o.get("ksem-dir")) {
+        (Some(v), _) => v.clone(),
+        (None, Some(d)) => klaw_sem::version_from_dir(Path::new(d)).unwrap_or_else(|e| die(&format!("ksem-dir: {e}"))),
+        _ => die("--version 이나 --ksem-dir 이 필요합니다"),
+    };
+    let style = match o.get("json").map(|s| s.as_str()) {
+        None | Some("orjson") => Style::Orjson,
+        Some("std") => Style::Std,
+        _ => die("--json orjson|std"),
+    };
+    let nthreads = threads(&o);
+    rayon::ThreadPoolBuilder::new().num_threads(nthreads).build_global().ok();
+    let window: usize = o.get("window").map(|x| x.parse().unwrap()).unwrap_or(nthreads * 4);
+    let t0 = std::time::Instant::now();
+
+    // 1. 법령 요약과 위임 사슬 (문맥 전용 법령 포함)
+    let briefs = read_briefs(&laws_path);
+    let chains: Map<String, Value> = if let Some(p) = o.get("chains") {
+        match serde_json::from_reader(BufReader::new(File::open(p).expect("chains"))).expect("chains json") {
+            Value::Object(m) => m,
+            _ => die("chains must be a JSON object"),
+        }
+    } else if let Some(p) = o.get("refs") {
+        delegation_chains(&briefs, ref_pairs(p))
+    } else {
+        Map::new()
+    };
+    if let Some(p) = o.get("chains-out") {
+        write_file(p, pyjson::std_string(&Value::Object(chains.clone())).as_bytes());
+    }
+    let knp = o.get("knp").map(|p| klaw_rec::read_knp(Path::new(p)).unwrap_or_else(|e| die(&format!("knp: {e}"))));
+
+    // 2. run_sem: 법령마다 sem 캐시·분석·레코드, 부모는 법령 순서로 합친다
+    let sem_dir = out.join("sem");
+    let sd = out.join("shards");
+    std::fs::create_dir_all(&sem_dir).expect("sem dir");
+    std::fs::create_dir_all(&sd).expect("shards dir");
+    for e in std::fs::read_dir(&sd).unwrap().flatten() {
+        if e.path().extension().map(|x| x == "jsonl").unwrap_or(false) {
+            std::fs::remove_file(e.path()).unwrap();
+        }
+    }
+    let env = Env { sem_dir: &sem_dir, version: &version, style, chains: Some(&chains), knp: knp.as_ref() };
+    let mut files: HashMap<(&'static str, u32), BufWriter<File>> = HashMap::new();
+    let mut total = Total::default();
+    let mut errors: IndexMap<String, String> = IndexMap::new();
+    let (mut cached_n, mut n_laws, mut n_typing) = (0u64, 0u64, 0u64);
+    let mut typing_out: Option<BufWriter<File>> = o.get("typing").map(|p| BufWriter::new(File::create(p).expect("typing")));
+    let mut batch: Vec<Value> = Vec::with_capacity(window);
+    let mut flush = |batch: &mut Vec<Value>| {
+        let res: Vec<WorkOut> = batch.par_iter().map(|l| sem::worker(l, &env)).collect();
+        for (l, w) in batch.iter().zip(res) {
+            n_laws += 1;
+            let lid = klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null));
+            if let Some(e) = w.err {
+                errors.insert(lid, e);
+                continue;
+            }
+            cached_n += w.cached as u64;
+            total.absorb(w.st.as_ref().unwrap()).unwrap_or_else(|e| die(&e));
+            for (kind, n, b) in w.shard_lines {
+                let f = files.entry((kind, n)).or_insert_with(|| BufWriter::new(File::create(sd.join(format!("{kind}-{n:02}.jsonl"))).expect("shard")));
+                f.write_all(&b).unwrap();
+            }
+            for t in w.typing {
+                n_typing += 1;
+                if let Some(f) = typing_out.as_mut() {
+                    f.write_all(&pyjson::line(&t, Style::Std)).unwrap();
+                }
+            }
+        }
+        batch.clear();
+    };
+    for_each_law(&laws_path, |l| {
+        if !is_ctx(&l) {
+            batch.push(l);
+            if batch.len() >= window {
+                flush(&mut batch);
+            }
+        }
+        true
+    });
+    flush(&mut batch);
+    drop(flush);
+    for (_, mut f) in files {
+        f.flush().unwrap();
+    }
+    if let Some(mut f) = typing_out {
+        f.flush().unwrap();
+    }
+    let t_sem = t0.elapsed().as_secs_f64();
+
+    // 3. propagate_junyong
+    let mut n_moved = 0u64;
+    if let Some(jp) = o.get("junyong") {
+        let jy = read_jsonl(jp);
+        let byid: HashSet<String> = briefs.iter().filter(|l| !l.context).map(|l| l.id.clone()).collect();
+        let edges = junyong::edges(&jy, &byid).unwrap_or_else(|e| die(&format!("junyong: {e}")));
+        drop(jy);
+        let need: HashSet<String> = edges.iter().filter_map(|j| j.get("src").and_then(|v| v.as_str()).map(|s| s.to_string())).collect();
+        let mut src_laws: HashMap<String, Value> = HashMap::new();
+        if !need.is_empty() {
+            for_each_law(&laws_path, |l| {
+                if !is_ctx(&l) {
+                    let id = klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null));
+                    if need.contains(&id) {
+                        src_laws.insert(id, l);
+                    }
+                }
+                true
+            });
+        }
+        let jenv = junyong::JunyongEnv { out: &out, style, chains: Some(&chains), knp: knp.as_ref() };
+        n_moved = junyong::propagate(&edges, &src_laws, &jenv).unwrap_or_else(|e| die(&format!("propagate_junyong: {e}")));
+    }
+
+    // 4. coverage
+    let rep = coverage(&total, &errors, &version, knp.is_some()).unwrap_or_else(|e| die(&e));
+    if let Some(p) = o.get("coverage") {
+        write_file(p, &pyjson::indent1(&rep));
+    }
+
+    // 5. penalty_targets (norm_checks 단계가 쓰는 것)
+    let mut pen = Value::Null;
+    if o.contains_key("penalty") || o.contains_key("penalty-stats") {
+        let (n, st) = run_penalty(&briefs, &sem_dir, window, o.get("penalty").map(|s| s.as_str()), o.get("penalty-stats").map(|s| s.as_str()));
+        pen = json!({"rows": n, "stats": st});
+    }
+    let report = json!({"laws": n_laws, "cached": cached_n, "errors": errors.len(), "typing": n_typing, "junyong_moved": n_moved,
+                        "units": rep["units"], "parsed": rep["parsed"], "penalty": pen, "sem_seconds": (t_sem * 1000.0).round() / 1000.0});
+    if let Some(p) = o.get("report") {
+        write_file(p, pyjson::std_string(&report).as_bytes());
+    }
+    eprintln!("klaw-sem: {}", pyjson::std_string(&report));
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = args.first().cloned().unwrap_or_else(|| die(USAGE));
+    let o = opts(&args[1..]);
+    match cmd.as_str() {
+        "run" => cmd_run(o),
+        "chains" => {
+            let briefs = read_briefs(o.get("laws").unwrap_or_else(|| die("--laws")));
+            let ch = delegation_chains(&briefs, ref_pairs(o.get("refs").unwrap_or_else(|| die("--refs"))));
+            let s = pyjson::std_string(&Value::Object(ch));
+            match o.get("out") {
+                Some(p) => write_file(p, s.as_bytes()),
+                None => println!("{s}"),
+            }
+        }
+        "penalty" => {
+            let nthreads = threads(&o);
+            rayon::ThreadPoolBuilder::new().num_threads(nthreads).build_global().ok();
+            let briefs = read_briefs(o.get("laws").unwrap_or_else(|| die("--laws")));
+            let sem_dir = PathBuf::from(o.get("sem-dir").unwrap_or_else(|| die("--sem-dir")));
+            let (n, st) = run_penalty(&briefs, &sem_dir, nthreads * 8, o.get("out").map(|s| s.as_str()), o.get("stats").map(|s| s.as_str()));
+            eprintln!("klaw-sem penalty: rows={n} stats={}", pyjson::std_string(&st));
+        }
+        "version" => {
+            println!("{}", klaw_sem::version_from_dir(Path::new(o.get("ksem-dir").unwrap_or_else(|| die("--ksem-dir")))).expect("version"));
+        }
+        _ => die(USAGE),
+    }
+}
