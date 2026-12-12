@@ -23,7 +23,7 @@ from multiprocessing.connection import wait
 G = 2 ** 30
 WORKER_MEM = 2 * G    # 작업자 하나의 고유 메모리 예상치(문장 단계 실측 최고 1.8G, #180). 더 쓰면 실측으로 올린다
 CHECK_SEC = 1.0
-GROW_STEP = 2         # 한 번 볼 때 새로 띄우는 수. 새 작업자의 메모리가 자라는 것을 보면서 늘린다
+GROW_STEP = 4         # 한 번 볼 때 새로 띄우는 수. 새 작업자의 메모리가 자라는 것을 보면서 늘린다
 
 
 def grant():
