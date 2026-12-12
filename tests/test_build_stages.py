@@ -13,6 +13,9 @@ sys.path.insert(0, os.path.join(HERE, "..", "scripts"))
 import klawc, compare_build, kmem
 
 SAMPLE = os.path.join(HERE, "samples", "sample")
+# 견본을 더해도 깨지지 않게 기대 법령 수는 견본 XML 수로 센다 (#195)
+N_SAMPLE = len(glob.glob(os.path.join(SAMPLE, "*.xml")))
+assert N_SAMPLE > 0
 names = [n for n, _ in klawc.STAGES]
 assert names == ["prepare", "fast_unchanged", "parse", "resolve", "incremental", "check", "emit",
                  "tables", "sem", "norm_checks", "shards", "state"], names
@@ -30,7 +33,6 @@ try:
     for f in glob.glob(os.path.join(SAMPLE, "*.xml")):
         shutil.copy(f, src)
     out = os.path.join(tmp, "out")
-    N = len(glob.glob(os.path.join(src, "*.xml")))  # 견본 수는 세어서 쓴다 (#195: 견본을 더하면 깨졌다)
     args = ["all", "--raw", src, "--out", out, "--incremental", "--no-lean"]
 
     b = klawc.Build(klawc.make_parser().parse_args(args))
@@ -38,20 +40,20 @@ try:
     assert stopped is None, stopped
     st = json.load(open(os.path.join(out, "build_stages.json"), encoding="utf-8"))
     assert [s["name"] for s in st["stages"]] == names and st["completed"] and st["stopped_at"] is None
-    assert f"[1 parse] {N}개 법령" in log, log
+    assert f"[1 parse] {N_SAMPLE}개 법령" in log, log
 
     # 레코드 캐시는 법령별 파일 + 색인 (#180). 옛 단일 파일은 남지 않는다
     import pickle
     assert not os.path.exists(os.path.join(out, "sem", "_rec_cache.pkl"))
     _, rec_idx = pickle.load(open(os.path.join(out, "sem", "_rec_index.pkl"), "rb"))
-    assert len(rec_idx) == N and len(glob.glob(os.path.join(out, "sem", "_rec", "*.pkl"))) == N, rec_idx
+    assert len(rec_idx) == N_SAMPLE and len(glob.glob(os.path.join(out, "sem", "_rec", "*.pkl"))) == N_SAMPLE, rec_idx
     # 옛 _rec_cache.pkl 이 있으면 지우고, 레코드 캐시 없이도 같은 출력이 나온다
     pickle.dump(("old", {}), open(os.path.join(out, "sem", "_rec_cache.pkl"), "wb"))
     sem_args = ["all", "--raw", src, "--out", os.path.join(tmp, "R"), "--no-lean"]
     quiet(klawc.run_build, klawc.Build(klawc.make_parser().parse_args(sem_args)))
     shutil.copy(os.path.join(out, "sem", "_rec_cache.pkl"), os.path.join(tmp, "R", "sem", "_rec_cache.pkl"))
     _, log = quiet(klawc.run_build, klawc.Build(klawc.make_parser().parse_args(sem_args)))  # 두 번째: 레코드 캐시 재사용
-    assert f"캐시 재사용 법령 {N}" in log, log
+    assert f"캐시 재사용 법령 {N_SAMPLE}" in log, log
     assert not os.path.exists(os.path.join(tmp, "R", "sem", "_rec_cache.pkl"))
 
     # 무변경: 원문 해시만 보고 멈춘다
@@ -73,7 +75,7 @@ try:
     # 단계 골라 돌리기: parse·resolve 만
     b3 = klawc.Build(klawc.make_parser().parse_args(["all", "--raw", src, "--out", os.path.join(tmp, "C"), "--no-lean"]))
     stopped, _ = quiet(klawc.run_build, b3, [s for s in klawc.STAGES if s[0] in ("prepare", "parse", "resolve")])
-    assert stopped is None and len(b3.laws) == N and b3.refs is not None and b3.faults is None
+    assert stopped is None and len(b3.laws) == N_SAMPLE and b3.refs is not None and b3.faults is None
     assert not os.path.exists(os.path.join(tmp, "C", "state.json"))
     # sem 없이 norm_checks 를 고르면 AttributeError 가 아니라 이유를 밝힌 오류로 멈춘다 (#83 리뷰)
     try:
