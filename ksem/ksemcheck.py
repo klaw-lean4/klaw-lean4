@@ -1235,16 +1235,17 @@ def covers_detail(pos_qual, neg_qual):
     """금지의 한정어가 모두 의무·허용 쪽에서 따라 나오는가.
     문자열이 같으면 따라 나온다. 수치 한정어는 틀이 같은 의무 쪽 한정어의 구간이 금지 구간에 포함될 때 따라 나온다
     ('30일 이내' ⊆ '60일 이내'). 틀이 같은데 포함되지 않으면 증인 값과 함께 (False, 증인)을 돌려준다."""
-    pos = set(pos_qual)
+    pos_set = set(pos_qual)
+    pos_order = list(dict.fromkeys(pos_qual))
     witness = None
     covered = True
     for x in neg_qual:
-        if x in pos:
+        if x in pos_set:
             continue
         wx = qual_window(x)
         hit = False
         if wx:
-            for y in pos:
+            for y in pos_order:
                 wy = qual_window(y)
                 if wy and qual_template(y) == qual_template(x) and wy.keys() == wx.keys():
                     bad = [(k, window_witness(wy[k], wx[k])) for k in wx]

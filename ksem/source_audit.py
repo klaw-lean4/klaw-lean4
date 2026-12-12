@@ -32,7 +32,7 @@ def _scan_xml(path: str) -> tuple[str, int, int, str]:
                 if child.tail and child.tail.strip():
                     text_characters += len(child.tail)
             del element[:]
-    except (OSError, ET.ParseError) as exc:
+    except (OSError, ET.ParseError, ValueError) as exc:
         return root_tag, elements, text_characters, str(exc)
     return root_tag, elements, text_characters, ""
 

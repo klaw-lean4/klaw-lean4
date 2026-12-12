@@ -1084,4 +1084,34 @@ for _s, _subj in [("영업을 하려는 자는 시장에게 신고하여야 한�
     _ok, _r = _K245.analyze_clause(_s, {})
     assert _ok and _r["ir"][0]["subj"] == _subj, (_s, _r["ir"])
 assert _K245.analyze_clause("고려는 시장이 하여야 한다.", {})[1]["ir"][0]["subj"] == "고려"   # '려는'으로 끝나는 명사는 그대로
+
+# --- #202: covers_detail 증인의 결정성 (PYTHONHASHSEED 무관) ---
+_c_ok, _c_wit = ksemcheck.covers_detail(["30일이내에", "60일이내에"], ["10일이내에"])
+assert not _c_ok and _c_wit["pos"] == "30일이내에" and _c_wit["neg"] == "10일이내에", _c_wit
+_c_ok2, _c_wit2 = ksemcheck.covers_detail(["60일이내에", "30일이내에"], ["10일이내에"])
+assert not _c_ok2 and _c_wit2["pos"] == "60일이내에" and _c_wit2["neg"] == "10일이내에", _c_wit2
+
+# --- #206: junyongCycle 결함의 대표 조문과 순환 순서 결정성 ---
+_junyong_test = [
+    {"src": "L1", "src_art": 2000, "src_para": 0, "dst": "L1", "dst_art": 3000, "dst_para": 0},
+    {"src": "L1", "src_art": 3000, "src_para": 0, "dst": "L1", "dst_art": 1000, "dst_para": 0},
+    {"src": "L1", "src_art": 1000, "src_para": 0, "dst": "L1", "dst_art": 2000, "dst_para": 0},
+]
+_laws_test = [{"id": "L1", "name": "순환시험법", "articles": [
+    {"code": 1000, "text": "", "paras": []}, {"code": 2000, "text": "", "paras": []}, {"code": 3000, "text": "", "paras": []}
+]}]
+_f_res, _ = klawc.check(_laws_test, [], [], _junyong_test)
+_jc = [f for f in _f_res if f["kind"] == "junyongCycle"]
+assert len(_jc) == 1 and _jc[0]["art"] == 1000, _jc  # 최소 조문(1000)이 일관되게 대표가 됨
+assert "순환시험법 제1조 → 순환시험법 제3조 → 순환시험법 제2조" in _jc[0]["msg"], _jc[0]["msg"]
+
+# --- #235: source_audit 다중 바이트 인코딩 선언 XML 예외 처리 ---
+import source_audit as _sa, tempfile as _tf_sa, pathlib as _pl_sa
+with _tf_sa.TemporaryDirectory() as _td_sa:
+    _bad_xml = _pl_sa.Path(_td_sa) / "euckr.xml"
+    _bad_xml.write_bytes(b'<?xml version="1.0" encoding="euc-kr"?>\n<root/>\n')
+    _rt, _el, _tc, _err = _sa._scan_xml(_bad_xml)
+    assert _err != "" and "multi-byte" in _err.lower(), (_rt, _el, _tc, _err)
+
+print("ok22")
 print("ok21")
