@@ -1733,6 +1733,7 @@ class Build:
         self.rust_resolve = None  # klaw-resolve 의 출력 디렉터리(refs·deleg·annex 를 check 가 그대로 읽는다)
         self.junyong_idx = None   # junyong[i] 가 refs 의 몇 번째 dict 인가
         self.rust_refs_checked = None  # klaw-check 가 고친 뒤의 refs 파일
+        self.rust_penalty = None  # klaw-sem 이 낸 (penalty_targets 행 파일, 집계 파일)
 
     def path(self, name):
         return os.path.join(self.out, name)
@@ -2070,7 +2071,8 @@ def stage_tables(b):
           f"결함 {tst['faults']}" + (": " + ", ".join(f"{k} {v}" for k, v in sorted(tg.items())) if tg else ""))
 
 def _tables_rust(b, kcap, wif):
-    """stage_tables 를 klaw-tables(ktax·kequiv·kmirror)로. kcap 은 파이썬. b.mods 차례(tmods, emods, cmods, mmods)와 출력 줄이 같다."""
+    """stage_tables 를 klaw-tables(ktax·kequiv·kmirror)로. kcap·kamend_impact 는 파이썬. b.mods 차례(tmods, emods, cmods, mmods,
+    amods)와 출력 줄이 같다."""
     cmd = [b.rust["tables"]["klaw-tables"], "run", "--laws", _rust_laws_jsonl(b), "--out", b.out, "--jobs", _rust_jobs(b)]
     if b.a.no_lean:
         cmd.append("--no-lean")
@@ -2088,6 +2090,11 @@ def _tables_rust(b, kcap, wif):
     mst = Counter(s["mirror"])
     print(f"[4d mirror] 국세 대응 조문 {mst['paired']}개 · 값 {mst['items']}개 대조, 어긋남 {mst['unmatched']}"
           f" ({mst['articlesFlagged']}개 조문, 일몰 지남 {mst['sunsetPassed']}, 대응 없음 {mst['noCounterpart']})")
+    import kamend_impact  # 개정 영향은 아직 파이썬
+    ais, ast, amods = kamend_impact.run(b.laws, b.out, wif)
+    b.mods += amods
+    ac = ast["classifications"]
+    print(f"[4f amend] 숫자 개정 {len(ais)}건: " + ", ".join(f"{k} {ac[k]}" for k in sorted(ac)))
     tst, tg = s["tax"], s["tax_grades"]
     print(f"[4b tax] 누진 구간표 {tst['tables']}개 중 {tst['read']}개 형식화 ({tst['rows']}행, 못 읽은 행 {tst['row_failed']}), "
           f"결함 {tst['faults']}" + (": " + ", ".join(f"{k} {v}" for k, v in tg) if tg else ""))
@@ -2117,7 +2124,10 @@ def _sem_rust(b, S):
     kp = S.sem_caches_rust([l for l in b.laws if not l.get("context")], b.out, chp, b.rust["sem"]["klaw-sem"], rec_bin,
                            common, texts, os.path.join(d, "caches"), b.jobs)
     # 두 번째: 표를 받아 최종 출력(sem 캐시를 읽으므로 문장 분석을 다시 하지 않음. volatile 법령만 다시)
-    _rust_run(base + (["--knp", kp] if kp else []) + ["--coverage", cov, "--typing", typ, "--report", r2])
+    pen, pen_st = os.path.join(d, "penalty_targets.jsonl"), os.path.join(d, "penalty_stats.json")
+    _rust_run(base + (["--knp", kp] if kp else []) + ["--coverage", cov, "--typing", typ, "--report", r2,
+                                                      "--penalty", pen, "--penalty-stats", pen_st])
+    b.rust_penalty = (pen, pen_st)
     with open(r1, encoding="utf-8") as fh:
         rep1 = json.load(fh)
     with open(r2, encoding="utf-8") as fh:
@@ -2323,7 +2333,17 @@ def _norm_checks_rust(b):
         st = json.load(fh)
     typing = b.typing
     fines = kfine.check_fines(b.laws, S.level_of, units)
+    if b.rust_penalty:  # klaw-sem 이 sem 단계에서 낸 penalty_targets (sem 폴더는 그 뒤 바뀌지 않는다)
+        with open(b.rust_penalty[0], encoding="utf-8") as fh:
+            pens = [json.loads(x) for x in fh]
+        with open(b.rust_penalty[1], encoding="utf-8") as fh:
+            pst = json.load(fh)
+    else:
+        pens, pst = penalty_targets(os.path.join(b.out, "sem"), b.laws)
+    print(f"[7 penalty] 벌칙이 인용한 같은 법 조·항 {pst.get('penalty_refs', 0)}개, 의무·금지 양상 없음 {len(pens)}"
+          f" (형식화 실패로 보류 {pst.get('held_failed', 0)}, 다른 법령 등 범위 밖 {pst.get('out_of_scope', 0)}, 대상 없음 {pst.get('no_target', 0)})")
     print(f"[7 fine] 과태료 금액 {len(fines)}개 대조, 상한 초과 {sum(1 for f in fines if f['amount'] > f['cap'])}")
+    dump_jsonl(b.path("penalty_targets.jsonl"), pens)  # 파이썬은 끝에 쓰지만 내용은 같다. klaw-emit penalty 가 이 파일을 읽는다
     cg = {tuple(k.split("/")): v for k, v in st["conflict_counts"].items()}
     print(f"[7 check] 규범 충돌 후보 {st['conflicts']} (상한 초과로 개수만 센 쌍 {st['capped_pairs']}), "
           f"기본 논리·배타 조건으로 해소 {st['resolved']}, 수치 불일치 {st['quantity_conflicts']}, 정의 불일치 {st['definition_conflicts']}, "
@@ -2341,6 +2361,8 @@ def _norm_checks_rust(b):
     print("        그룹 크기 분포: " + ", ".join(f"≥{k}: {v}" for k, v in sorted(gsz.items())))
     muts = {}
     if not b.a.no_lean:
+        b.mods += json.loads(_rust_run([b.rust["norm_checks"]["klaw-emit"], "penalty", "--rows", b.path("penalty_targets.jsonl"),
+                                        "--out", b.out]))
         ed = os.path.join(d, "emit_checks_in")
         os.makedirs(ed, exist_ok=True)
         for name, src in (("conflicts", "conflicts.full.jsonl"), ("certs", "certs.jsonl"), ("qconf", "quantity_conflicts.jsonl"),
@@ -2382,7 +2404,7 @@ def _norm_checks_rust(b):
     rep = b.rep
     rep.update({"conflicts": st["conflict_counts"], "resolved": st["resolved"],
                 "quantity_conflicts": st["quantity_conflicts"], "definition_conflicts": st["definition_conflicts"],
-                "typing_candidates": len(typing), "group_size": st["group_size"], "capped_pairs": st["capped_pairs"],
+                "typing_candidates": len(typing), "penalty_targets": pst, "group_size": st["group_size"], "capped_pairs": st["capped_pairs"],
                 "conflict_group_schema": S.GROUP_SCHEMA})
     json.dump(rep, open(b.path("coverage.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1, default=list)
     if st.get("qual_order_ambiguous"):

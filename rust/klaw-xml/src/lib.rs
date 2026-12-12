@@ -188,6 +188,8 @@ pub struct Law {
     pub effective: String,
     pub org: String,
     pub articles: Vec<Art>,
+    /// 마지막 비지 않은 `<개정문내용>` 글(strip). 없으면 "" (kamend_impact, #196)
+    pub amendment: String,
     pub roundtrip_checked: i64,
     pub roundtrip_ok: i64,
     pub structure: &'static str,
@@ -550,6 +552,9 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
         effective: or_root(EFF_TAGS),
         org,
         articles: vec![],
+        // amendments = [(x.text or "").strip() for x in root.iter("개정문내용") if …]; 마지막 것
+        amendment: iter_tag(root, "개정문내용").filter_map(|x| text(x).map(strip)).filter(|t| !t.is_empty()).last()
+            .unwrap_or("").to_string(),
         roundtrip_checked: 0,
         roundtrip_ok: 0,
         structure: "",
@@ -875,6 +880,7 @@ pub fn write_law(out: &mut String, l: &Law) {
     o.s("effective", &l.effective);
     o.s("org", &l.org);
     list(o.key("articles"), &l.articles, write_art);
+    o.s("amendment", &l.amendment);
     o.n("roundtrip_checked", l.roundtrip_checked);
     o.n("roundtrip_ok", l.roundtrip_ok);
     o.s("structure", l.structure);

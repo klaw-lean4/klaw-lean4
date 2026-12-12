@@ -16,7 +16,7 @@ if missing:
     sys.exit(0)
 
 S = os.path.join(HERE, "samples")
-CASES = [(s, ["--raw", os.path.join(S, s)]) for s in ("sample", "sample_ext", "sample_checks", "sample_tax", "equiv", "sample_admrul")]
+CASES = [(s, ["--raw", os.path.join(S, s)]) for s in ("sample", "sample_ext", "sample_checks", "sample_tax", "equiv", "sample_admrul", "amend")]
 CASES.append(("sample_detc", ["--raw", os.path.join(S, "sample"), "--detc", os.path.join(S, "sample_detc"), "--date", "20261209"]))
 OFF = {"KLAW_RUST": "", "KLAW_RUST_XML": ""}
 
