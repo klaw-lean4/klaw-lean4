@@ -28,6 +28,9 @@ if [ -z "$LOCK" ]; then
 fi
 INFO="$LOCK.holder"
 
+usage() { echo "쓰기: klaw-queue [--mem 36G] [--name 설명] [--no-wait] -- 명령 [인자...] | --status | --help" >&2; }
+case "${1:-}" in -h|--help) usage; exit 0 ;; esac
+
 if [ "${1:-}" = "--status" ]; then
   if flock -n "$LOCK" true 2>/dev/null; then
     echo "비어 있음"
@@ -43,6 +46,7 @@ while [ $# -gt 0 ]; do
     --name) NAME="$2"; shift 2 ;;
     --no-wait) WAIT=0; shift ;;
     --) shift; break ;;
+    -*) echo "klaw-queue: 모르는 옵션: $1 (명령은 -- 뒤에 씁니다)" >&2; usage; exit 2 ;;
     *) break ;;
   esac
 done
@@ -61,11 +65,17 @@ if ! flock -n 9; then
     exit 75
   fi
   echo "klaw-queue: 앞의 일이 끝나길 기다림: $(cat "$INFO" 2>/dev/null)" >&2
-  flock 9
+  # 기다리던 flock 이 신호로 끊기면 잠금 없이 다음 줄로 가지 않는다: 그대로 두면 앞의 일과 함께 돌고,
+  # 잠금 정보 파일도 덮어써 --status 가 틀린 일을 보여 준다 (#183)
+  flock 9 || { echo "klaw-queue: 잠금을 기다리다 끊김, 돌리지 않음" >&2; exit 75; }
 fi
 ( umask 002; printf '%s %s (%s, 시작 %s)\n' "$(id -un)" "$NAME" "pid $$" "$(date '+%F %T')" > "$INFO" ) 2>/dev/null
 trap ': > "$INFO" 2>/dev/null' EXIT
 
+# 로그인 세션 밖(에이전트 셸, cron)에서는 사용자 버스 주소가 비어 systemd-run --user 가 실패한다 (#176)
+: "${XDG_RUNTIME_DIR:=/run/user/$(id -u)}"
+: "${DBUS_SESSION_BUS_ADDRESS:=unix:path=$XDG_RUNTIME_DIR/bus}"
+export XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
 systemd-run --user --scope --quiet --collect \
   -p MemoryMax="$MEM" -p MemorySwapMax=0 \
   --description="klaw-queue: $NAME" -- "$@"
