@@ -1,0 +1,7 @@
+[Unit]
+Description=klaw: 디스크·메모리·swap 경고 (수준이 바뀔 때만 Discord)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %h/.local/bin/klaw-status --check
+MemoryMax=64M
