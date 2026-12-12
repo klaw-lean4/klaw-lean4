@@ -113,8 +113,43 @@ def find_targets(spec, meta):
 
 
 # ---------------------------------------------------------------- 기준 빌드 읽기
+def shard_bases(base):
+    """자치법규 조각 빌드(#247)면 조각 폴더 모두, 아니면 [base]. 조각 하나(OUT/ordin/pNN)를 줘도 조각 모두로 넓힌다:
+    조각은 자기 문서의 인용 간선만 가지므로, 하나만 읽으면 다른 조각을 거치는 묶음이 빠진다 (#261)."""
+    base = os.path.abspath(base)
+    top = os.path.dirname(base) if _SHARD_DIR_RX.match(os.path.basename(base)) and os.path.basename(os.path.dirname(base)) == CORPUS_ORDIN else base
+    if os.path.exists(os.path.join(top, "state.json")):
+        return [base]
+    have = sorted(n for n in (os.listdir(top) if os.path.isdir(top) else ()) if _SHARD_DIR_RX.match(n))
+    if not have:
+        return [base]
+    sp = os.path.join(os.path.dirname(top), "build_status.json")
+    want = json.load(open(sp, encoding="utf-8")).get("ordin_shards", []) if os.path.exists(sp) else []
+    lack = [n for n in sorted(set(have) | set(want)) if not os.path.exists(os.path.join(top, n, "state.json"))]
+    if lack:
+        raise SystemExit(f"{top} 의 조각 {', '.join(lack)} 이 끝나지 않았습니다. full 을 끝까지 돌리세요")
+    if top != base:
+        print(f"[kbuild] {os.path.basename(base)} 는 자치법규 조각 하나입니다. 조각 {len(have)}개를 모두 기준으로 씁니다", flush=True)
+    return [os.path.join(top, n) for n in have]
+
+
+def load_bases(base):
+    """load_base 와 같되, 조각 빌드면 조각들을 합친다. 합친 간선·문서는 나누지 않은 빌드와 같다."""
+    edges, meta, own, args = set(), {}, set(), None
+    for b in shard_bases(base):
+        e, m, o, g = load_base(b)
+        if args is not None and g != args:
+            raise SystemExit(f"{b} 의 기준일·헌재결정례 인자가 다른 조각과 다릅니다. full 을 다시 돌리세요")
+        args = g
+        edges.update(map(tuple, e))
+        own |= o
+        for i, x in m.items():
+            meta.setdefault(i, x)
+    return sorted(edges), meta, own, args
+
+
 def load_base(base):
-    """전체 빌드 출력(state.json, _parse_cache.pkl)에서 간선, 문서 메타, ID→파일, 그 빌드의 인자를 읽는다.
+    """전체 빌드 출력(state.json, _parse_cache.pkl)에서 간선, 문서 메타(파일 포함), 검사 대상이던 ID, 그 빌드의 인자를 읽는다.
     인자는 klawc args_sig: [판, raw, part, context, date, eff_date, detc, no_lean, no_sem, np_layer]."""
     import klawc, ksemcheck
     sp = os.path.join(base, "state.json")
@@ -161,7 +196,10 @@ def load_base(base):
             name, kind = l["name"], l["kind"]
         meta[i] = {"name": name, "kind": kind, "level": ksemcheck.level_of(kind, name), "file": f}
     base_args = {"date": sig[4] if len(sig) > 4 else "", "detc": sig[6] if len(sig) > 6 else ""}
-    return st["edges"], meta, base_args
+    # 문맥으로만 들어온 문서는 인용 간선이 없다 (#261)
+    ctx_dirs = tuple(os.path.join(d, "") for d in (sig[3] if len(sig) > 3 else "").split(",") if d)
+    own = {i for i, f in id_file.items() if not (ctx_dirs and f.startswith(ctx_dirs))}
+    return st["edges"], meta, own, base_args
 
 
 # ---------------------------------------------------------------- 실행
@@ -425,7 +463,7 @@ def cmd_full(a):
 
 
 def cmd_slice(a):
-    edges, meta, base_args = load_base(a.base)
+    edges, meta, own, base_args = load_bases(a.base)
     # 기준일과 헌재결정례는 기준 빌드의 것을 이어받는다. 다르면 시행 전 조문 집합이 달라 기준과 견줄 수 없다 (#79 리뷰).
     # --date 를 주면 그 날짜로 덮어쓰되 기준과 다르다고 알린다
     date = a.date or base_args["date"]
@@ -433,7 +471,10 @@ def cmd_slice(a):
         print(f"[kbuild] 주의: --date {a.date} 가 기준 빌드의 기준일 {base_args['date']} 와 다릅니다. 결과를 기준과 그대로 견줄 수 없습니다", flush=True)
     detc = base_args["detc"]
     targets = find_targets(a.target, meta)
-    sl, ctx = upward_slice(targets, [tuple(e) for e in edges], meta, down=a.down)
+    only_ctx = [meta[t]["name"] for t in targets if t not in own]
+    if only_ctx:
+        raise SystemExit(f"기준 빌드에 문맥으로만 있는 대상: {', '.join(only_ctx)}. 인용 간선이 없어 묶음이 빠집니다. 이 문서를 검사한 빌드(법률·행정규칙은 OUT/law)를 --base 로 주세요")
+    sl, ctx = upward_slice(targets, edges, meta, down=a.down)
     rows = sorted(sl, key=lambda i: (meta[i]["level"], meta[i]["name"], i))
     plan = {"base": os.path.abspath(a.base), "target": a.target, "target_ids": targets, "down": a.down,
             "slice": [{"id": i, "name": meta[i]["name"], "level": meta[i]["level"]} for i in rows],
