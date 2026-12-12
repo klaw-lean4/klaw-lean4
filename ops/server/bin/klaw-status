@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+# 서버 상태: 디스크·메모리·swap 경고(--check, 10분마다)와 하루 한 줄 요약(--daily).
+# 경고는 수준이 바뀔 때만 Discord 에 알린다(ok → 경고 → 위험 → ok). 아무것도 멈추거나 지우지 않는다.
+#
+# 설정: ~/.config/klaw/status.env (없어도 됨)
+#   DISKS=/,/data             볼 마운트(쉼표)
+#   DISK_WARN=85, DISK_CRIT=95     사용률 %
+#   MEM_WARN=15, MEM_CRIT=7        남은 메모리(MemAvailable) %
+#   SWAP_WARN=80, SWAP_CRIT=95     swap 사용률 %
+#   DCARD_DIR=, CHANNEL=builds     (health.env 값을 함께 읽음)
+# 상태: ~/.local/state/klaw/status.json
+#   RELIEF=1                       메모리·swap 위험일 때 우리 것만 덜어 냄(아래), 0 이면 알리기만
+#   QUEUE_LOCK=                    빌드 줄 잠금(멈춤 표시 파일을 그 옆에 둠). 없으면 klaw-queue 의 queue.env 를 읽음
+# 위험(crit)일 때 하는 일 (우리 계정 것만, 아무것도 죽이지 않음)
+#   1. 빌드 줄이 새 일을 받지 않게 멈춤 표시를 둔다(돌고 있는 일은 그대로)
+#   2. 메모리 위험이면 빌드 줄로 돌고 있는 우리 일(klaw-queue scope)을 얼린다(cgroup freeze). 정상으로 돌아오면 녹인다
+#   3. swap 위험이고 남은 메모리가 쓰인 swap + 4G 보다 크면 swap 을 비운다(swapoff/swapon, 페이지를 메모리로 되돌릴 뿐)
+#   4. 다른 계정의 큰 메모리·swap 사용은 이름만 알린다(사람이 판단)
+# 쓰기: klaw-status --check | --daily | --print
+import json, os, shutil, subprocess, sys
+from pathlib import Path
+
+HOME = Path.home()
+STATE = HOME / ".local/state/klaw/status.json"
+
+
+def conf(p):
+    out = {}
+    try:
+        for line in p.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                out[k.strip()] = v.strip().strip("'\"")
+    except OSError:
+        pass
+    return out
+
+
+def meminfo():
+    m = {}
+    for line in open("/proc/meminfo"):
+        k, v = line.split(":", 1)
+        m[k] = int(v.split()[0]) * 1024
+    return m
+
+
+def queue_status():
+    try:
+        r = subprocess.run(["klaw-queue", "--status"], capture_output=True, text=True, timeout=10)
+        head = r.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        head = "?"
+    waiting = 0
+    for pid in os.listdir("/proc"):
+        if pid.isdigit():
+            try:
+                cmd = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+            except OSError:
+                continue
+            if len(cmd) > 1 and cmd[0].endswith(b"flock") and cmd[1] == b"9":
+                waiting += 1
+    return head, waiting
+
+
+def failed_units():
+    r = subprocess.run(["systemctl", "--user", "list-units", "--failed", "--plain", "--no-legend", "klaw-*"],
+                       capture_output=True, text=True)
+    return [l.split()[0] for l in r.stdout.splitlines() if l.strip()]
+
+
+def level(v, warn, crit, low=False):
+    if low:
+        return "crit" if v <= crit else "warn" if v <= warn else "ok"
+    return "crit" if v >= crit else "warn" if v >= warn else "ok"
+
+
+def measure(cfg):
+    out = {}
+    for d in [x for x in cfg.get("DISKS", "/,/data").split(",") if x]:
+        try:
+            u = shutil.disk_usage(d)
+            out[f"disk {d}"] = (round(100 * u.used / u.total), level(100 * u.used / u.total,
+                                float(cfg.get("DISK_WARN", 85)), float(cfg.get("DISK_CRIT", 95))))
+        except OSError:
+            pass
+    m = meminfo()
+    avail = 100 * m["MemAvailable"] / m["MemTotal"]
+    out["mem avail"] = (round(avail), level(avail, float(cfg.get("MEM_WARN", 15)), float(cfg.get("MEM_CRIT", 7)), low=True))
+    if m.get("SwapTotal"):
+        sw = 100 * (m["SwapTotal"] - m["SwapFree"]) / m["SwapTotal"]
+        out["swap"] = (round(sw), level(sw, float(cfg.get("SWAP_WARN", 80)), float(cfg.get("SWAP_CRIT", 95))))
+    return out, m
+
+
+def notify(cfg, title, color, lines):
+    d = cfg.get("DCARD_DIR")
+    if not d:
+        return False
+    sys.path.insert(0, d)
+    try:
+        import dcard
+        dcard.send(cfg.get("CHANNEL", "builds"), [dcard.embed(title, getattr(dcard, color), desc="\n".join(lines)[:3500])])
+        return True
+    except Exception as e:
+        print(f"klaw-status: Discord 보고 실패: {e}", file=sys.stderr)
+        return False
+
+
+def sh(*a):
+    return subprocess.run(list(a), capture_output=True, text=True)
+
+
+def queue_lock(cfg):
+    if cfg.get("QUEUE_LOCK"):
+        return cfg["QUEUE_LOCK"]
+    for p in (Path(os.path.realpath(shutil.which("klaw-queue") or "")).parent / "queue.env", HOME / ".config/klaw/queue.env"):
+        v = conf(p).get("QUEUE_LOCK")
+        if v:
+            return v
+    return ""
+
+
+def our_queue_scopes():
+    r = sh("systemctl", "--user", "list-units", "--type=scope", "--state=running", "--plain", "--no-legend")
+    out = []
+    for line in r.stdout.splitlines():
+        parts = line.split(None, 4)
+        if len(parts) == 5 and parts[4].startswith("klaw-queue:"):
+            out.append(parts[0])
+    return out
+
+
+def top_users(n=5):
+    """계정별 메모리(RSS)·swap 상위. 다른 계정 것은 알리기만 한다."""
+    import pwd
+    rss, swp, top = {}, {}, {}
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            st = {l.split(":")[0]: l.split()[1] for l in open(f"/proc/{pid}/status") if l.startswith(("Uid", "VmRSS", "VmSwap", "Name"))}
+        except (OSError, IndexError):
+            continue
+        uid = int(st.get("Uid", "0"))
+        r, w = int(st.get("VmRSS", 0)), int(st.get("VmSwap", 0))
+        rss[uid] = rss.get(uid, 0) + r
+        swp[uid] = swp.get(uid, 0) + w
+        if r > top.get(uid, (0, ""))[0]:
+            top[uid] = (r, st.get("Name", "?"))
+    # 사용자 slice 의 swap 은 tmpfs(/dev/shm) 페이지도 담는다: 프로세스 합보다 크면 그 차이를 따로 적는다
+    sl = {}
+    for d in Path("/sys/fs/cgroup/user.slice").glob("user-*.slice"):
+        try:
+            sl[int(d.name[5:-6])] = int((d / "memory.swap.current").read_text()) // 1024
+        except (OSError, ValueError):
+            pass
+    lines = []
+    for uid in sorted(set(rss) | set(sl), key=lambda u: -(rss.get(u, 0) + max(swp.get(u, 0), sl.get(u, 0))))[:n]:
+        try:
+            name = pwd.getpwuid(uid).pw_name
+        except KeyError:
+            name = str(uid)
+        g = lambda kb: f"{kb / 1048576:.1f}G"
+        extra = sl.get(uid, 0) - swp.get(uid, 0)
+        lines.append(f"{name}: 메모리 {g(rss.get(uid, 0))}, swap {g(max(swp.get(uid, 0), sl.get(uid, 0)))}"
+                     + (f"(프로세스 밖 {g(extra)}: tmpfs 등)" if extra > 1048576 else "")
+                     + (f", 가장 큰 프로세스 {top[uid][1]} {g(top[uid][0])}" if uid in top else ""))
+    return lines
+
+
+def relieve(cfg, vals, m, st):
+    """crit 일 때 우리 것만 덜어 낸다. 하고 한 일을 줄로 돌려준다. 상태(st)에 얼린 scope 를 적어 둔다."""
+    did = []
+    if cfg.get("RELIEF", "1") != "1":
+        return did
+    mem_crit = vals.get("mem avail", (0, "ok"))[1] == "crit"
+    swap_crit = vals.get("swap", (0, "ok"))[1] == "crit"
+    if swap_crit:
+        used = m["SwapTotal"] - m["SwapFree"]
+        if m["MemAvailable"] > used + 4 * 1024 ** 3:
+            r = sh("sudo", "-n", "sh", "-c", "swapoff -a && swapon -a")
+            swap_crit = r.returncode != 0
+            did.append("swap 비움" if r.returncode == 0 else f"swap 비우기 실패: {(r.stderr or '').strip()[:80]}")
+        else:
+            did.append("swap 을 비울 메모리가 모자람")
+    lock = queue_lock(cfg)
+    pause = Path(lock + ".pause") if lock else None
+    if (mem_crit or swap_crit) and pause and not pause.exists():
+        try:
+            pause.write_text("klaw-status: " + ", ".join(k for k, (v, lv) in vals.items() if lv == "crit") + " 위험\n")
+            os.chmod(pause, 0o664)
+            did.append("빌드 줄: 새 일 받지 않음")
+        except OSError:
+            pass
+    if not (mem_crit or swap_crit) and pause and pause.exists() and pause.read_text().startswith("klaw-status"):
+        pause.unlink(missing_ok=True)
+        did.append("빌드 줄: 다시 받음")
+    frozen = st.get("frozen", [])
+    if mem_crit:
+        for u in our_queue_scopes():
+            if u not in frozen and sh("systemctl", "--user", "freeze", u).returncode == 0:
+                frozen.append(u)
+                did.append(f"얼림: {u}")
+    elif frozen:
+        for u in frozen:
+            sh("systemctl", "--user", "thaw", u)
+        did.append(f"녹임: {len(frozen)}개")
+        frozen = []
+    st["frozen"] = frozen
+    return did
+
+
+def label(k, v):
+    names = {"mem avail": "남은 메모리", "swap": "swap 사용"}
+    name = names.get(k, k.replace("disk ", "디스크 "))
+    return f"{name} {v}%"
+
+
+def main():
+    cfg = {**conf(HOME / ".config/klaw/health.env"), **conf(HOME / ".config/klaw/status.env")}
+    vals, m = measure(cfg)
+    try:
+        st = json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        st = {}
+    mode = sys.argv[1] if len(sys.argv) > 1 else "--print"
+    if mode == "--check":
+        changed = [(k, v, lv, st.get(k, "ok")) for k, (v, lv) in vals.items() if lv != st.get(k, "ok")]
+        did = relieve(cfg, vals, m, st)
+        if did and not changed:
+            notify(cfg, "🛠️ 서버 자원 덜어 냄", "YELLOW", did)
+        if changed:
+            worst = max((lv for _, _, lv, _ in changed), key=["ok", "warn", "crit"].index)
+            title = {"ok": "🟢 서버 자원 정상으로 돌아옴", "warn": "🟡 서버 자원 경고", "crit": "🔴 서버 자원 위험"}[worst]
+            lines = [f"{label(k, v)}: {prev} → {lv}" for k, v, lv, prev in changed]
+            if did:
+                lines += ["한 일: " + "; ".join(did)]
+            if worst != "ok":
+                lines += ["메모리·swap 상위(다른 계정 것은 알리기만 함):"] + top_users()
+            color = {"ok": "GREEN", "warn": "YELLOW", "crit": "RED"}[worst]
+            if notify(cfg, title, color, lines) or not cfg.get("DCARD_DIR"):
+                for k, v, lv, _ in changed:
+                    st[k] = lv
+        for k in list(st):
+            if k.startswith(("disk ", "mem ", "swap")) and k not in vals:
+                del st[k]
+    head, waiting = queue_status()
+    fails = failed_units()
+    line = " · ".join(label(k, v) for k, (v, _) in vals.items())
+    line += f" · 빌드 줄: {head}" + (f", 기다림 {waiting}" if waiting else "")
+    line += f" · 실패한 klaw 유닛: {', '.join(fails) if fails else '없음'}"
+    if mode == "--daily":
+        bad = any(lv != "ok" for _, lv in vals.values()) or fails
+        notify(cfg, "📋 서버 하루 요약", "YELLOW" if bad else "GREEN", [line])
+    print(line)
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    STATE.write_text(json.dumps(st, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -17,7 +17,6 @@
 """
 import argparse, copy, glob, json, os, pickle, re, sys, hashlib
 from concurrent.futures import ThreadPoolExecutor
-from multiprocessing import Pool
 try:
     from lxml import etree as ET
     _HAS_LXML = True
@@ -32,6 +31,8 @@ except ImportError:
     _loads = json.loads
 from collections import defaultdict, Counter
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from kmem import Pool  # fork 전 gc.freeze (#180)
+import kmem
 import analysis
 
 CIRCLED = {c: i + 1 for i, c in enumerate("①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳㉑㉒㉓㉔㉕㉖㉗㉘㉙㉚㉛㉜㉝㉞㉟㊱㊲㊳㊴㊵㊶㊷㊸㊹㊺㊻㊼㊽㊾㊿")}
@@ -226,7 +227,11 @@ def parse_law_xml(path, is_ctx=False, part=None):
         "effective": first(info, EFF_TAGS) or (first(root, EFF_TAGS) if not has_info else ""),
         "org": org or "",
         "articles": [],
+        "amendment": "",
     }
+    amendments = [(x.text or "").strip() for x in root.iter("개정문내용") if (x.text or "").strip()]
+    if amendments:
+        law["amendment"] = amendments[-1]
     jm = root.find("조문")
     units_ = (jm.findall("조문단위") if jm is not None else None) or list(root.iter("조문단위")) or (list(jm.iter("조")) if jm is not None else list(root.iter("조")))  # 부칙 안의 조는 본문이 아니다
     structured = [u for u in units_ if u.find("조문번호") is not None]
@@ -453,10 +458,13 @@ def parent_names(name):
         out["법"] = n[: -4]
     return out
 
-REL_TOK = re.compile(r"제\d+(?:항|호)(?:의\d+)?|[가나다라마바사아자차카타파하]목|\s*\([^)]{0,80}\)|\(|전단|후단|본문|단서|각\s?호\s?외의\s?부분|각\s?(?:호|목|항)|의\s?규정")
+# '같은 조 제7항'·'이 항' 은 나열 사이에 와도 앞 인용의 법령을 바꾸지 않는다 (#193)
+REL_TOK = re.compile(r"(?:같은|이|동)\s?(?:조|항|호)(?![가-힣])|제\d+(?:항|호)(?:의\d+)?|[가나다라마바사아자차카타파하]목|\s*\([^)]{0,80}\)|\(|전단|후단|본문|단서|각\s?호\s?외의\s?부분|각\s?(?:호|목|항)|의\s?규정")
 ALIAS_DEF = re.compile(r"「([^」]{1,80})」\s*(?:\([^)]{0,30}\)\s*)?\(\s*이하\s*[\"“]([^\"”]{1,20})[\"”]\s*(?:이)?라\s?한다")
 ADDENDA_BEFORE = re.compile(r"부칙\s*(?:\([^)]{0,40}\)\s*)?$")
-LIST_GAP = re.compile(r"^\s*(?:(?:및|또는|·|ㆍ|,|부터|까지|에서|내지|와|과|이나|나|그리고)\s*){0,3}$")
+# 나열 사이 글: 접속어만 있으면 앞 인용의 법령을 잇는다. '제10조제1항부터 제3항까지, 같은 조 제7항, 제26조' 처럼
+# 항 범위와 '같은 조' 를 지우고 나면 접속어가 넷 이상 남을 수 있다 (#193)
+LIST_GAP = re.compile(r"^\s*(?:(?:및|또는|·|ㆍ|,|부터|까지|에서|내지|와|과|이나|나|그리고)\s*){0,6}$")
 REL_PI = re.compile(r"(?P<same>(?:같은|이|동)\s?(?:조|항)\s*)?(?:제(?P<p>\d+)항(?:\s*제(?P<i>\d+)호(?:의(?P<ib>\d+))?(?:\s*(?P<m1>[가나다라마바사아자차카타파하])목)?)?|(?<![\d항])제(?P<i2>\d+)호(?:의(?P<ib2>\d+))?(?:\s*(?P<m2>[가나다라마바사아자차카타파하])목)?)(?!\s*(?:의\s*\d+\s*)?(?:서식|증|표))")
 # '별지 제3호서식', '법률 제12345호', '고시 제2020-1호' 같은 문서 번호는 조문 인용이 아니다
 NOT_REL_BEFORE = re.compile(r"(?:같은\s?표|비고|전조|전항|전호|별표\s*\d+(?:의\d+)?|부칙|별지|별표|서식|법률|령|규칙|고시|훈령|예규|조례|공고|지침|규정|결정|사건|등록|허가|면허|번호)\s*$")
@@ -1641,7 +1649,7 @@ _KSEM_HERE = os.path.dirname(os.path.abspath(__file__))
 def _compute_pipeline_versions():
     p_hash = hashlib.sha256(b"parse-cache-v1\0" + open(os.path.abspath(__file__), "rb").read()).hexdigest()[:16]
     h = hashlib.sha256(b"pipeline-v1\0")
-    for fn in ("klawc.py", "ksem.py", "_ksem_fast.c", "ksemcheck.py", "knp.py", "kfine.py", "analysis.py", "karith.py", "ktax.py", "kequiv.py", "kcap.py", "kmirror.py"):
+    for fn in ("klawc.py", "ksem.py", "_ksem_fast.c", "ksemcheck.py", "knp.py", "kfine.py", "analysis.py", "karith.py", "ktax.py", "kequiv.py", "kcap.py", "kmirror.py", "kamend.py", "kamend_impact.py", "kquorum.py"):
         fp = os.path.join(_KSEM_HERE, fn)
         if os.path.exists(fp):
             h.update(fn.encode("utf-8") + b"\0" + open(fp, "rb").read() + b"\0")
@@ -1654,7 +1662,7 @@ _PARSE_CACHE_VER, _PIPELINE_VER = _compute_pipeline_versions()
 def _outputs_ready(out_dir, no_sem, no_lean):
     if not (os.path.exists(os.path.join(out_dir, "summary.json")) and os.path.exists(os.path.join(out_dir, "faults.jsonl"))):
         return False
-    for fn in ("brackets.jsonl", "equiv.jsonl", "caps.jsonl"):  # [4b tax]·[4c cap] 는 --no-sem 이어도 돈다
+    for fn in ("brackets.jsonl", "equiv.jsonl", "caps.jsonl", "amend_impact.jsonl", "quorum.jsonl"):  # [4b tax]·[4c cap]·[4f amend]·[4e quorum] 는 --no-sem 이어도 돈다
         if not os.path.exists(os.path.join(out_dir, fn)):
             return False
     if not no_sem:
@@ -1708,6 +1716,10 @@ def make_parser():
     ap.add_argument("--incremental", action="store_true", help="이전 실행의 state.json 과 견줘 바뀐 법령과 그것을 인용하는 법령을 알리고, 바뀐 것이 없으면 건너뛴다")
     ap.add_argument("--part", default="", help="N/K: 법령 가족 해시로 K 조각 중 N 번째만 검사 (자치법규처럼 큰 코퍼스용)")
     ap.add_argument("--detc", default="", help="헌재결정례 XML 디렉터리들 (쉼표)")
+    ap.add_argument("--trty", default="", help="조약 XML 디렉터리들 (쉼표). 코퍼스 밖 조약 인용을 조약 원문의 조에 잇는다 (#188)")
+    ap.add_argument("--trty-norms", action="store_true",
+                    help="--trty 의 조약 조문을 문장 문법으로 형식화만 한다(검사 없음, #190). treaty_norms.jsonl")
+    ap.add_argument("--cases", default="", help="판례·법령해석례·행정심판례 XML 디렉터리들 (쉼표). 인용 대조층 (#188)")
     ap.add_argument("--date", default="", type=_ymd, help="스냅샷 날짜 YYYYMMDD (헌법불합치 시한 비교용, 기본: --raw 경로의 날짜 폴더)")
     return ap
 
@@ -1763,6 +1775,10 @@ class Build:
         self.ctx_files = _xml_files(a.context) if ctx_files is None else list(ctx_files)
         self.detc_dirs = [d for d in a.detc.split(",") if d]
         self.detc_files = _xml_files(a.detc)
+        self.case_dirs = [d for d in getattr(a, "cases", "").split(",") if d]
+        self.case_files = _xml_files(a.cases) if self.case_dirs else []
+        self.trty_dirs = [d for d in getattr(a, "trty", "").split(",") if d]
+        self.trty_files = _xml_files(a.trty) if self.trty_dirs else []
         self.eff_date = a.date
         if self.detc_dirs and not self.eff_date:
             # 실행한 날이 아니라 스냅샷 경로의 날짜를 쓴다. 같은 입력이면 다른 날 돌려도 같은 결과가 나와야 한다 (#138)
@@ -1772,12 +1788,12 @@ class Build:
         self.state_path = os.path.join(a.out, "state.json")
         self.parse_cache_path = os.path.join(a.out, "_parse_cache.pkl")
         self.all_files = self.files + self.ctx_files
-        self.hash_files = self.all_files + self.detc_files
+        self.hash_files = self.all_files + self.detc_files + self.case_files + self.trty_files
         # 마지막 칸은 명사구 층(kiwipiepy)이 켜졌는지. 환경만 바뀌어도 결과가 달라지므로 증분 판정에 넣는다 (#84).
         import knp as _knp
         self.np_layer = None if a.no_sem else bool(_knp.available())
         self.args_sig = [_PIPELINE_VER, a.raw, a.part, a.context, a.date, self.eff_date, a.detc, bool(a.no_lean), bool(a.no_sem),
-                         self.np_layer]
+                         self.np_layer] + ([a.cases] if self.case_dirs else []) + (["trty:" + a.trty + (":norms" if getattr(a, "trty_norms", False) else "")] if self.trty_dirs else [])  # 끝에만 붙여 kbuild 의 sig 칸 번호를 지킨다
         self.outputs_ok = None   # stage_prepare 에서 채운다
         self.cur_fsha_pre = None  # 원문 파일 → sha256 (미리 계산한 것)
         self.laws, self.bad, self.dup, self.files_sha256, self.nfuture = [], [], [], {}, 0
@@ -1926,7 +1942,7 @@ def stage_parse(b):
     if pcache_dirty:
         _save_parse_cache(b.parse_cache_path, pcache)
 
-    for df in b.detc_files:
+    for df in b.detc_files + b.case_files + b.trty_files:
         if b.cur_fsha_pre and df in b.cur_fsha_pre:
             b.files_sha256[df] = b.cur_fsha_pre[df]
         elif os.path.exists(df):
@@ -1978,6 +1994,39 @@ def stage_check(b):
         dfs, nd = detc_check(b.detc_dirs, laws, b.eff_date)
         faults += dfs
         print(f"[3b detc] 헌재결정례 {nd}건 대조, 위헌·불합치 조문 현존 신호 {len(dfs)}")
+    trty_stats = None
+    if b.trty_dirs:
+        import ktrty
+        treaties = ktrty.load_treaties(b.trty_dirs)
+        trows, tfs, trty_stats = ktrty.treaty_check(treaties, b.refs, laws)
+        faults += tfs
+        os.makedirs(b.out, exist_ok=True)
+        with open(b.path("treaty_cites.jsonl"), "w", encoding="utf-8") as fo:
+            for r in trows:
+                fo.write(json.dumps(r, ensure_ascii=False) + "\n")
+        print(f"[3e trty] 조약 {trty_stats.get('treaties', 0)}건(조 구조 {trty_stats.get('treaties_with_articles', 0)}), "
+              f"조약 인용 {trty_stats.get('cites', 0)}, 조까지 이음 {trty_stats.get('live', 0)}, 신호 {len(tfs)}")
+        if getattr(b.a, "trty_norms", False):
+            nrows, trty_stats["norms"] = ktrty.treaty_norms(treaties)
+            with open(b.path("treaty_norms.jsonl"), "w", encoding="utf-8") as fo:
+                for r in nrows:
+                    fo.write(json.dumps(r, ensure_ascii=False, default=list) + "\n")
+            ns = trty_stats["norms"]
+            print(f"[3e trty] 조약 {ns['treaties']}건의 문장·항목 {ns['units']}개 중 {ns['parsed']}개를 IR 로 "
+                  f"({ns['coverage'] * 100:.2f}%), 검사는 하지 않음(#190)")
+    case_stats = None
+    if b.case_dirs:
+        import kcase
+        crows, cfs, case_stats = kcase.case_check(b.case_dirs, laws)
+        faults += cfs
+        os.makedirs(b.out, exist_ok=True)
+        with open(b.path("case_cites.jsonl"), "w", encoding="utf-8") as fo:
+            for r in crows:
+                fo.write(json.dumps(r, ensure_ascii=False) + "\n")
+        name = {"prec": "판례", "expc": "법령해석례", "decc": "행정심판례"}
+        print("[3d cases] " + ", ".join(
+            f"{name[k]} {v.get('docs', 0)}건(인용 {v.get('cites', 0)}, 이음 {v.get('linked', 0)}, 신호 {v.get('signal', 0)})"
+            for k, v in case_stats.items()))
     cnt = defaultdict(int)
     for f in faults:
         cnt[(f["grade"], f["kind"])] += 1
@@ -1993,7 +2042,9 @@ def stage_check(b):
                "law_articles": {l["id"]: len(l["articles"]) for l in laws if not l.get("context")},
                "roundtrip_checked": sum(l.get("roundtrip_checked", 0) for l in laws),
                "roundtrip_ok": sum(l.get("roundtrip_ok", 0) for l in laws),
-               "refs_ok": len(b.ok), "faults": {f"{g}/{k}": n for (g, k), n in cnt.items()}},
+               "refs_ok": len(b.ok), "faults": {f"{g}/{k}": n for (g, k), n in cnt.items()},
+               **({"cases": case_stats} if case_stats is not None else {}),
+               **({"treaties": trty_stats} if trty_stats is not None else {})},
               open(b.path("summary.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 
 def stage_emit(b):
@@ -2004,8 +2055,9 @@ def stage_emit(b):
     print(f"[4 emit] 구조 Lean 모듈 {len(b.mods)}개")
 
 def stage_tables(b):
-    """[4b tax] 누진 구간표, [4c equiv] 세율표 함수 동치, [4d cap] 위임 한도, [4e mirror] 국세↔지방 대응. --no-sem 이어도 돈다."""
-    import ktax, kequiv, kcap, kmirror
+    """[4b tax] 누진 구간표, [4c equiv] 세율표 함수 동치, [4d cap] 위임 한도, [4e mirror] 대응, [4f amend] 개정 영향,
+    [4e quorum] 특칙·원칙 비율 요건."""
+    import ktax, kequiv, kcap, kmirror, kamend_impact, kquorum
     laws, wif = b.laws, (None if b.a.no_lean else write_if_changed)
     tabs, tmods, tst = ktax.run(laws, b.out, wif)
     b.mods += tmods
@@ -2021,6 +2073,15 @@ def stage_tables(b):
     b.mods += mmods
     print(f"[4d mirror] 국세 대응 조문 {mst['paired']}개 · 값 {mst['items']}개 대조, 어긋남 {mst['unmatched']}"
           f" ({mst['articlesFlagged']}개 조문, 일몰 지남 {mst['sunsetPassed']}, 대응 없음 {mst['noCounterpart']})")
+    ais, ast, amods = kamend_impact.run(laws, b.out, wif)
+    b.mods += amods
+    ac = ast["classifications"]
+    print(f"[4f amend] 숫자 개정 {len(ais)}건: " + ", ".join(f"{k} {ac[k]}" for k in sorted(ac)))
+    qps, qwhy, qmods = kquorum.run(laws, b.out, wif)
+    b.mods += qmods
+    qrel = Counter(p["relation"] for p in qps)
+    print(f"[4e quorum] 특칙·원칙 비율 요건 {len(qps)}짝 대조: " + ", ".join(f"{k} {qrel[k]}" for k in ("same", "wider", "narrower", "apart"))
+          + (" (읽지 못함: " + ", ".join(f"{k} {v}" for k, v in sorted(qwhy.items()) if k != "outOfScope") + f"; 범위 밖 {qwhy['outOfScope']})" if qwhy else ""))
     tg = Counter(f"{f['grade']}/{f['kind']}" for t in tabs for f in t["faults"])
     print(f"[4b tax] 누진 구간표 {tst['tables']}개 중 {tst['read']}개 형식화 ({tst['rows']}행, 못 읽은 행 {tst['row_failed']}), "
           f"결함 {tst['faults']}" + (": " + ", ".join(f"{k} {v}" for k, v in sorted(tg.items())) if tg else ""))
@@ -2228,23 +2289,41 @@ STAGES = [
 ]
 
 def run_build(b, stages=STAGES):
-    """단계를 차례로 돌린다. 단계마다 걸린 시간을 b.timings 에 적고 OUT/build_stages.json 에 남긴다.
+    """단계를 차례로 돌린다. 단계마다 걸린 시간과 메모리(kmem.snapshot)를 b.timings 에 적고 OUT/build_stages.json 에 남긴다.
+    파일은 단계가 끝날 때마다 다시 쓴다. OOM 으로 죽어도(SIGKILL 은 finally 를 거치지 않는다) 마지막으로 끝난 단계까지 남고,
+    "running" 이 죽기 직전에 돌던 단계다 (#178, #180).
     True 를 돌려준 단계에서 멈추고 그 단계 이름을 돌려준다(끝까지 돌면 None)."""
     import time
-    stopped = None
+    stopped = current = None
+    mem = {}  # 단계 이름 → 그 단계가 끝난 뒤 kmem.snapshot()
+
+    def save(running=None):
+        if not os.path.isdir(b.out):
+            return
+        p = b.path("build_stages.json")
+        rows = [{"name": n, "seconds": s, "mem": mem.get(n)} for n, s in b.timings]
+        st = {"stages": rows, "stopped_at": stopped,
+              "completed": stopped is not None or len(b.timings) == len(stages),
+              "running": running, "cgroup_limit": kmem.cgroup_limit()}
+        with open(p + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False, indent=1)
+        os.replace(p + ".tmp", p)
+
     try:
         for name, fn in stages:
+            current = name
+            save(running=name)
             t0 = time.time()
-            stop = fn(b)
+            with kmem.Sampler() as smp:
+                stop = fn(b)
             b.timings.append((name, round(time.time() - t0, 3)))
+            mem[name] = {**kmem.snapshot(), **smp.peak}
+            current = None
             if stop:
                 stopped = name
                 break
     finally:
-        if os.path.isdir(b.out):
-            json.dump({"stages": [{"name": n, "seconds": s} for n, s in b.timings], "stopped_at": stopped,
-                       "completed": stopped is not None or len(b.timings) == len(stages)},
-                      open(b.path("build_stages.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        save(running=current)  # 예외로 끝나면 그 단계 이름이 남는다
     return stopped
 
 def main(argv=None):
