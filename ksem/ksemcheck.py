@@ -687,9 +687,10 @@ def _worker(job):
         st = _stats(law, res, ctx["level"])
         st["qty_drop"] = QTY_DROPPED - q0
         st["examples"] = dict(st["examples"])
-        return law["id"], st, recs, cached, None, _knp.pop_new_templates()
+        _knp.flush()  # 이 법령에서 새로 계산한 명사구를 공유 캐시에 한 트랜잭션으로 (#244)
+        return law["id"], st, recs, cached, None
     except Exception as e:  # 한 법령의 실패가 전체를 멈추지 않게. 실패도 결과다.
-        return law["id"], None, ([], [], [], [], []), False, f"{type(e).__name__}: {e}", None
+        return law["id"], None, ([], [], [], [], []), False, f"{type(e).__name__}: {e}"
 
 _REC_NAME_RX = re.compile(r"[0-9A-Za-z_.-]{1,120}")
 
@@ -702,13 +703,13 @@ def _worker_disk(job):
     """_worker 를 돌리고 (통계, 레코드)를 법령별 캐시 파일에 직접 쓴다. 주 프로세스에는 작은 값만 돌려준다 (#180).
     기준일에 따라 달라지는 법령(volatile)도 파일에 쓰지만, 색인에 넣지 않으므로 다음 실행이 캐시로 쓰지 않는다."""
     law, out, ctx, rec_path, ver_key = job
-    lid, st, recs, cached, err, new_knp = _worker((law, out, ctx))
+    lid, st, recs, cached, err = _worker((law, out, ctx))
     if err is None:
         tmp = f"{rec_path}.{os.getpid()}.tmp"
         with open(tmp, "wb") as f:
             pickle.dump((ver_key, law["sha256"], _ctx_sig(ctx), st, recs), f, protocol=pickle.HIGHEST_PROTOCOL)
         os.replace(tmp, rec_path)
-    return lid, cached, err, new_knp
+    return lid, cached, err
 
 def _load_rec(rec_path, ver_key):
     with open(rec_path, "rb") as f:
@@ -817,7 +818,10 @@ def run_sem(laws, out, jobs=None, chains=None):
     os.makedirs(sd, exist_ok=True)
     for f in glob.glob(os.path.join(sd, "*.jsonl")):
         os.remove(f)
-    knp_cache_path = os.path.join(sem_dir, "_knp_cache.pkl")
+    # 명사구 캐시는 출력 디렉터리 밖의 공유 저장소 하나에 둔다 (#244). 예전 출력별 pickle 은 옮기지 않고 지운다.
+    old_knp_cache = os.path.join(sem_dir, "_knp_cache.pkl")
+    if os.path.exists(old_knp_cache):
+        os.remove(old_knp_cache)
     # 레코드 캐시 (#180): 법령마다 sem/_rec/<법령>.pkl 하나, 주 프로세스는 색인(법령 → 원문 해시, 문맥 서명)만 쥔다.
     # 예전에는 모든 법령의 레코드를 담은 _rec_cache.pkl 하나를 통째로 읽고 다시 써서, 주 프로세스가 말뭉치 전체의
     # 레코드를 쥐었다(#178 측정: sem 단계에서 주 프로세스 +7.3GB). 옛 파일은 옮기지 않고 지운다. 무거운 문장 분석은
@@ -830,7 +834,7 @@ def run_sem(laws, out, jobs=None, chains=None):
     rec_index_path = os.path.join(sem_dir, "_rec_index.pkl")
     np_avail = _knp.available()
     if np_avail:
-        _knp.load_disk_cache(knp_cache_path)
+        _knp.open_store()
     rec_ver_key = (VERSION, REC_VERSION, np_avail)
     rec_index = {}
     try:
@@ -889,13 +893,10 @@ def run_sem(laws, out, jobs=None, chains=None):
             continue
         todo.append((l, out, ctx, volatile))
 
-    new_knp_all = {}
     todo_arts = sum(len(l["articles"]) for l, *_ in todo)
     if todo and (len(todo) == 1 or jobs == 1 or (len(todo) <= 8 and todo_arts < 80)):
         for l, out_d, ctx, volatile in todo:
-            lid, cached, err, new_knp = _worker_disk((l, out_d, ctx, _rec_path(rec_dir, l["id"]), rec_ver_key))
-            if new_knp:
-                new_knp_all.update(new_knp)
+            lid, cached, err = _worker_disk((l, out_d, ctx, _rec_path(rec_dir, l["id"]), rec_ver_key))
             if err:
                 errors[lid] = err
                 continue
@@ -917,9 +918,7 @@ def run_sem(laws, out, jobs=None, chains=None):
         jobs_iter = ((l, out_d, ctx, _rec_path(rec_dir, l["id"]), rec_ver_key) for l, out_d, ctx, _ in todo_sorted)
         chunk = 1 if len(todo_sorted) <= n_workers * 8 else max(1, min(4, len(todo_sorted) // (n_workers * 4) or 1))
         with Pool(n_workers) as pool:
-            for lid, cached, err, new_knp in pool.imap_unordered(_worker_disk, jobs_iter, chunksize=chunk):
-                if new_knp:
-                    new_knp_all.update(new_knp)
+            for lid, cached, err in pool.imap_unordered(_worker_disk, jobs_iter, chunksize=chunk):
                 if err:
                     errors[lid] = err
                     continue
@@ -939,8 +938,8 @@ def run_sem(laws, out, jobs=None, chains=None):
 
     for f in files.values():
         f.close()
-    if new_knp_all:
-        _knp.save_disk_cache(knp_cache_path, new_knp_all)
+    if np_avail:
+        _knp.close_store()
     if rec_dirty:
         try:
             tmp_rc = f"{rec_index_path}.{os.getpid()}.tmp"
