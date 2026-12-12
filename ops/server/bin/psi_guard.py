@@ -242,9 +242,6 @@ def main(argv: list[str] | None = None) -> int:
                 done: list[str] = []
                 if new in ("warn", "crit"):
                     for rel in a.freeze:
-                        # 유닛이 안 돌고 있으면 cgroup 이 없다. 멈출 것이 없으니 건너뛴다(ENOENT 를 기록하지 않음)
-                        if not a.dry_run and not (user_cgroup_root() / rel).exists():
-                            continue
                         if rel not in frozen:
                             ok, line = set_frozen(rel, True, a.dry_run)
                             done.append(line)
