@@ -307,7 +307,7 @@ pub fn number_role_line(law_id: &J, n: &Num, out: &mut String) {
     out.push('\n');
 }
 
-fn corr(a: &Q, b: &Q) -> bool {
+pub fn corr(a: &Q, b: &Q) -> bool {
     a == b || &(q_int(int(10)) * a) == b
 }
 
@@ -369,7 +369,7 @@ fn matches_at_position<'a>(row: &Num, cands: &[&'a Num], pair_how: &str) -> Opti
     None
 }
 
-fn comparison_candidates<'a>(row: &Num, cands: &[&'a Num], pair_how: &str) -> (Vec<&'a Num>, &'static str) {
+pub fn comparison_candidates<'a>(row: &Num, cands: &[&'a Num], pair_how: &str) -> (Vec<&'a Num>, &'static str) {
     if let Some(c) = matches_at_position(row, cands, pair_how) {
         return (c, "position");
     }

@@ -1506,7 +1506,7 @@ RUST_STAGES = {
     "resolve": [("klaw-resolve", "klaw-resolve")],
     "check": [("klaw-check", "klaw-check")],
     "emit": [("klaw-emit", "klaw-emit")],
-    "tables": [("klaw-tables", "klaw-tables"), ("klaw-num", "klaw-num")],  # ktax·kequiv·kmirror, kcap(klaw-num caps). kamend_impact 는 파이썬
+    "tables": [("klaw-tables", "klaw-tables"), ("klaw-num", "klaw-num")],  # ktax·kequiv·kmirror, kcap(klaw-num caps), kamend_impact(klaw-tables amend)
     "fines": [("klaw-num", "klaw-num")],  # norm_checks 의 kfine.check_fines (klaw-num fines)
     "norm_checks": [("klaw-norm", "klaw-norm"), ("klaw-emit", "klaw-emit")],  # 뒤의 것은 검사 Lean(emit_checks)
     "shards": [("klaw-emit", "klaw-emit")],
@@ -2082,7 +2082,7 @@ def _fines(b, S, kfine):
     return [json.loads(x) for x in out.splitlines() if x.strip()]
 
 def _tables_rust(b, kcap, wif):
-    """stage_tables 를 klaw-tables(ktax·kequiv·kmirror)와 klaw-num caps(kcap)로. kamend_impact 는 파이썬. b.mods 차례(tmods, emods, cmods, mmods,
+    """stage_tables 를 klaw-tables(ktax·kequiv·kmirror, amend 로 kamend_impact)와 klaw-num caps(kcap)로. b.mods 차례(tmods, emods, cmods, mmods,
     amods)와 출력 줄이 같다."""
     cmd = [b.rust["tables"]["klaw-tables"], "run", "--laws", _rust_laws_jsonl(b), "--out", b.out, "--jobs", _rust_jobs(b)]
     if b.a.no_lean:
@@ -2107,11 +2107,15 @@ def _tables_rust(b, kcap, wif):
     mst = Counter(s["mirror"])
     print(f"[4d mirror] 국세 대응 조문 {mst['paired']}개 · 값 {mst['items']}개 대조, 어긋남 {mst['unmatched']}"
           f" ({mst['articlesFlagged']}개 조문, 일몰 지남 {mst['sunsetPassed']}, 대응 없음 {mst['noCounterpart']})")
-    import kamend_impact  # 개정 영향은 아직 파이썬
-    ais, ast, amods = kamend_impact.run(b.laws, b.out, wif)
+    # 개정 영향(kamend_impact.run): amend_impact.jsonl·AmendImpact.lean 을 쓰고 항목 수(ais)·통계(ast)·amods 를 돌려준다
+    acmd = [b.rust["tables"]["klaw-tables"], "amend", "--laws", _rust_laws_jsonl(b), "--out", b.out, "--jobs", _rust_jobs(b)]
+    if wif is None:
+        acmd.append("--no-lean")
+    am = json.loads(_rust_run(acmd))
+    ast, amods = am["ast"], am["amods"]
     b.mods += amods
     ac = ast["classifications"]
-    print(f"[4f amend] 숫자 개정 {len(ais)}건: " + ", ".join(f"{k} {ac[k]}" for k in sorted(ac)))
+    print(f"[4f amend] 숫자 개정 {am['ais']}건: " + ", ".join(f"{k} {ac[k]}" for k in sorted(ac)))
     tst, tg = s["tax"], s["tax_grades"]
     print(f"[4b tax] 누진 구간표 {tst['tables']}개 중 {tst['read']}개 형식화 ({tst['rows']}행, 못 읽은 행 {tst['row_failed']}), "
           f"결함 {tst['faults']}" + (": " + ", ".join(f"{k} {v}" for k, v in tg) if tg else ""))

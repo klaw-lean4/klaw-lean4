@@ -49,6 +49,9 @@ pub struct Law {
     pub context: Value,
     #[serde(default)]
     pub effective: Value,
+    /// 마지막 개정문 (kamend_impact 만 읽는다)
+    #[serde(default)]
+    pub amendment: String,
     pub articles: Vec<Article>,
 }
 

@@ -1,8 +1,9 @@
 # klaw-tables
 
-빌드 `tables` 단계(`ksem/klawc.py` `stage_tables`, 출력 `[4c equiv]`·`[4c cap]`·`[4d mirror]`·`[4b tax]`) 가운데
-`[4b tax]`·`[4c equiv]`·`[4d mirror]` 를 Rust 로 옮긴 것입니다. 출력은 파이썬과 바이트까지 같습니다.
-`[4c cap]`(`ksem/kcap.py`)은 `rust/klaw-num` 몫이라 옮기지 않았고, 아래 glue 에서 파이썬이 그대로 돌립니다.
+빌드 `tables` 단계(`ksem/klawc.py` `stage_tables`, 출력 `[4c equiv]`·`[4c cap]`·`[4d mirror]`·`[4f amend]`·`[4b tax]`) 가운데
+`[4b tax]`·`[4c equiv]`·`[4d mirror]`(`run`)와 `[4f amend]`(`amend`, kamend_impact)를 Rust 로 옮긴 것입니다. 출력은 파이썬과 바이트까지 같습니다.
+`[4c cap]`(`ksem/kcap.py`)은 `rust/klaw-num` 몫이다. `klawc._tables_rust` 가 셋(`klaw-tables run`, `klaw-num caps`,
+`klaw-tables amend`)을 불러 tables 단계 전체를 파이썬 없이 돌린다.
 
 ## 옮긴 것
 
@@ -10,6 +11,7 @@
 |---|---|
 | `ktax.py`: `krw`, `_small`, `rate`, `parse_range`, `norm_formula`, `parse_formula`, `boxes`, `rows_of`, `_join`, `_closed`, `_opens`, `read_table`, `scaled`, `value`, `check`, `fmt`, `lead`, `scan`, `lean_row`, `emit`, `run` | `src/ktax.rs` |
 | `kequiv.py`: `table_key`, `normalize_form`, `classify_relation`, `row_contains`, `table_value`, `_row_corresponds`, `_candidates`, `compare_tables`, `scan`, `emit`, `run` (`PAIR_SPECS` 는 `gen_specs.py` 가 `src/specs.rs` 로 옮김) | `src/kequiv.rs` |
+| `kamend_impact.py`: `lname`, `is_national`, `_article`, `_article_text`, `_local_articles`, `_frac`, `_base_item`, `scan`, `_lean_pos`, `emit`, `run`. `kamend.py`: `artnum`, `_location`, `parse_amendments_detailed`, `_number`, `numeric_replacements` | `src/kamend.rs` (`klaw-tables amend`) |
 | `kmirror.py`: `title_key`, `_citation`, `_role`, `extract_numbers`, `law_numbers`, `corr`, `raw_text`, `article_text`, `cited`, `_context_key`, `_matches_at_position`, `comparison_candidates`, `scan`, `fmt`, `lean_item`, `emit`, `run` (`number_roles.jsonl` 포함) | `src/kmirror.rs` |
 | `klawc.py`: `units`, `HEADING`, `artlabel`, `lean_ident`, `lean_doc`, `write_if_changed`, `_prune_stale_lean` | `src/law.rs`, `src/lean.rs` |
 | `stage_tables` 의 통계(출력 줄에 쓰는 수) | `src/main.rs` (표준 출력 JSON) |
@@ -42,6 +44,19 @@ target/release/klaw-tables run --laws LAWS.jsonl --out OUT [--no-lean] [--jobs N
 2. 파이썬 `b.laws` 를 `json.dumps(l, ensure_ascii=False)` 로 한 줄씩 쓴다. 비용은 54 MB 에 0.39 초
    (법률+행정규칙 전체 약 0.7 GB 면 5 초 안팎)라 여기서 아끼는 시간보다 훨씬 작다.
 
+### 개정 영향 (`[4f amend]`, kamend_impact)
+
+```bash
+target/release/klaw-tables amend --laws LAWS.jsonl --out OUT [--no-lean] [--jobs N]
+```
+
+- 같은 LAWS.jsonl 을 받는다. 국세(소득세법·법인세법·조세특례제한법·상속세및증여세법·부가가치세법과 그 시행령)와 지방세법·
+  지방세특례제한법만 끝까지 읽고(먼저 `name`·`context` 만 본다), 나머지는 버린다. 읽는 칸에 `amendment` 가 더해진다.
+- `OUT/amend_impact.jsonl` 을 늘 쓰고, `--no-lean` 이 아니면 `lean/KLawC/AmendImpact.lean` 을 쓴다(내용이 같으면 그대로, 항목이 없어도 씀).
+- 표준 출력 한 줄: `{"ais": 항목 수, "ast": {"classifications", "reasons", "laws", "numeric_replacements"}, "amods": [...]}`.
+  `ast` 는 파이썬 `kamend_impact.run` 이 돌려주는 stats 와 `json.dumps` 바이트까지 같다(Counter 의 키 순서 포함).
+  `ais` 는 목록 대신 수만 준다(항목은 `amend_impact.jsonl` 에 있다). `klawc._tables_rust` 가 이것을 부른다.
+
 ## 대조
 
 ```bash
@@ -72,6 +87,31 @@ normalize_form) 견준다. 합성 문자열에는 전각·아랍 숫자, `²`·`
 말뭉치는 2026-12-09 스냅샷에서 정렬한 파일 목록의 N번째마다 골랐다(저장소에 넣지 않음). 법률+행정규칙 전체
 (30007 파일)는 Rust 만 돌려 멈추거나 오류가 없는지 봤다(파이썬 대조는 메모리 상한 3 GB 를 넘어 하지 않음).
 
+개정 영향은 `compare_amend.py` 로 견준다 (`amend_impact.jsonl` 줄마다 값·바이트, `AmendImpact.lean` 바이트, `len(ais)`, `json.dumps(ast)`, `amods`).
+
+```bash
+python3 compare_amend.py WORK --raw ../../tests/samples/amend   # 디렉터리 (--files LIST, --laws LAWS.jsonl 도)
+python3 compare_amend.py WORK --synth 2000 --seed 3             # 합성 법령 묶음 (짝수 번째는 lean, 홀수는 --no-lean)
+```
+
+| 표본 | 대조 건수 | 어긋남 |
+|---|---|---|
+| `tests/samples/` 의 amend, sample, sample_tax, equiv, sample_ext, sample_admrul, sample_checks, sample_detc | 7·4·4·4·4·4·4·4 | 0 |
+| 말뭉치 세법 일가(국세 5법과 시행령·소득세법 시행규칙·지방세법·지방세특례제한법과 시행령, 15개): 숫자 치환 13건 | 17 | 0 |
+| 말뭉치 법률 10번째마다 (564개) | 5 | 0 |
+| 말뭉치 법률 2번째마다 + 세법 일가 (2825개) | 17 | 0 |
+| 합성 (seed 1·2·3·4, 300·500·2000·2000 묶음) | 1509·3450·13627·13730 | 0 |
+
+통합 확인: `tests/test_rust_pipeline.py` 가 모든 견본(amend 포함, lean·--no-lean)에서 SAME. 말뭉치 법률 30번째마다 +
+세법 일가 15개 + 행정규칙 60번째마다(609 파일)를 파이썬 빌드와 `KLAW_RUST=all` 빌드로 돌려 `scripts/compare_build.py` 가
+939 파일 SAME(`[4f amend] 숫자 개정 13건: hold 12, no_pair 1`, 두 빌드 115.7 s·1.34 GB / 110.1 s·1.10 GB).
+
+합성 입력은 모든 갈래를 지난다(seed 3: follows 53, stale 34, mismatch_other 33, numeric_value_not_scalar 2296,
+national_value_not_unique 3121, local_article_missing 474, local_article_not_unique 456, local_position_missing 71,
+local_value_not_unique 89, unparsed missing_context 902·missing_location 1017·unsupported_location_syntax 2057).
+같은 조·같은 항·같은 호, 목, 전단·후단, 삭제·신설, 붙은 `같은조`, 곧은·굽은 따옴표, 전각 숫자, 0분의 1, 1.5원,
+제목 없음·빈 제목, 지운 조·항, 같은 조코드 둘, 같은 id 를 쓰는 법령(정수 id 포함), 이름 가운데 빈칸, context 법령을 섞었다.
+
 ## 맞춘 함정
 
 - 정규식 `\s`·`\d`: 파이썬 표(`gen_tables.py` → `src/pytables.rs`, Python 3.12.3 / Unicode 15.0)로 만든 클래스로 바꿔 넣는다
@@ -95,6 +135,12 @@ normalize_form) 견준다. 합성 문자열에는 전각·아랍 숫자, `²`·`
   쓸 수 있다. 그 경우는 결과를 흉내 내지 않고 오류로 멈춘다(실제 말뭉치에는 없음).
 - 집합 순서가 출력에 닿는 곳은 없다(`_candidates` 는 정렬, `used` 는 포함 검사만).
 - `write_if_changed` 는 파이썬처럼 보편 줄바꿈으로 읽은 내용과 견준다.
+
+- 개정 영향: `_OP` 의 이름 붙은 갈래, `MONEY.fullmatch`·`RATE.fullmatch` 는 `\A(?:…)\z`(뒤보기는 0 위치라 늘 통과),
+  `unparsed` 의 안정 정렬(키 순서가 `laws` 통계에 닿는다), `text.rfind(".", 0, start) + 1`, `re.match(r"같은\s*항")` 은 맨 앞만,
+  위치 번호는 BigInt(`art // 1000`, `art % 1000` 은 바닥 나눗셈), `number_rows` 는 같은 id 면 뒤 법령이 이긴다(가려진 법령도
+  계산해 ValueError 자리를 맞춤), `_article_text` 는 같은 조코드의 units 글을 모두 잇는다, 국세 이름이 같으면 `laws` 통계는
+  처음 자리에 마지막 값.
 
 ## 잰 값
 
@@ -120,6 +166,17 @@ normalize_form) 견준다. 합성 문자열에는 전각·아랍 숫자, `²`·`
   쓰지 않게 되면(kcap 까지 옮기면) 그만큼 일찍 놓을 수 있다.
 - 전체 빌드 추정: 법률+행정규칙 94 s → Rust 약 6~8 s + kcap(파이썬, 약 5~10 s) + JSONL 쓰기(약 5 s, parse 가 Rust 면 0).
   자치법규 131 s → 1/50 표본 비율로 약 15~20 s(Rust).
+
+### 개정 영향 (`[4f amend]`)
+
+| 표본 (laws.jsonl) | 파이썬 `kamend_impact.run` | Rust j1 | Rust j2 |
+|---|---|---|---|
+| 법률 2번째마다 + 세법 일가 15개 (153 MB, 2825개) | 1.57 s, `b.laws` 위로 +4 MB (`b.laws` 자체 약 320 MB) | 0.46 s, 44 MB | 0.38 s, 44 MB |
+| 세법 일가 15개 (10 MB) | 1.54 s | 0.14 s, 26 MB | 0.10 s, 26 MB |
+
+- 파이썬 시간은 거의 모두 세법 일가 몫이다: `_local_articles` 가 인용 차선에서 지방 조문마다 `klawc.units(law)` 를 새로 돌고,
+  `number_rows` 가 국세·지방세 법령 전부의 `law_numbers` 를 계산한다. Rust 는 지방 법령의 조문 본문을 한 번 모아 두고,
+  나머지 시간은 대부분 JSONL 을 읽는 몫이다(국세·지방세가 아닌 법령은 `name`·`context` 만 본다).
 
 ## 아직 안 한 것
 

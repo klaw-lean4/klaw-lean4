@@ -1,0 +1,649 @@
+//! ksem/kamend_impact.py 와 그것이 쓰는 ksem/kamend.py 일부(parse_amendments_detailed, _location, _number,
+//! numeric_replacements) 포팅: 최근 국세 개정문의 숫자 치환이 대응 지방세 값에 반영됐는지 검사한다.
+//! 짝·값 관계는 kmirror(src/kmirror.rs)의 title_key, CITE, law_numbers, comparison_candidates, corr 를 그대로 쓴다.
+//!
+//! klaw-tables amend --laws LAWS.jsonl --out OUT [--no-lean] [--jobs N]
+//!   OUT 에 amend_impact.jsonl 과 (--no-lean 이 아니면) lean/KLawC/AmendImpact.lean 을 쓰고,
+//!   표준 출력에 {"ais": 항목 수, "ast": stats, "amods": [...]} 한 줄.
+
+use crate::frac::{dec_int, ValueError, Q};
+use crate::json::J;
+use crate::kmirror::{comparison_candidates, corr, law_numbers, title_key, Num};
+use crate::ktax::{rate, NUMK};
+use crate::law::{truthy, units, Law};
+use crate::lean::write_if_changed;
+use crate::py::{is_decimal, is_space, strip};
+use crate::re::rx;
+use num_bigint::BigInt;
+use num_integer::Integer;
+use num_traits::Zero;
+use rayon::prelude::*;
+use regex::Regex;
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::Path;
+use std::sync::OnceLock;
+
+const NATIONAL_BASE: [&str; 5] = ["소득세법", "법인세법", "조세특례제한법", "상속세및증여세법", "부가가치세법"];
+const LOCAL: [&str; 2] = ["지방세법", "지방세특례제한법"];
+const MOK: &str = "가나다라마바사아자차카타파하";
+const WINDOW: usize = 256;
+
+pub fn is_national(name: &str) -> bool {
+    NATIONAL_BASE.iter().any(|b| name == *b || name == format!("{b}시행령"))
+}
+
+struct Rx {
+    op: Regex,
+    quoted: Regex,
+    abs_head: Regex,
+    same_jo: Regex,
+    same_hang: Regex,
+    same_ho: Regex,
+    p: Regex,
+    i: Regex,
+    mk: Regex,
+    prefix: Regex,
+    money_full: Regex,
+    rate_full: Regex,
+    cite: Regex,
+}
+
+fn rxs() -> &'static Rx {
+    static R: OnceLock<Rx> = OnceLock::new();
+    R.get_or_init(|| {
+        let part = r"(?:전단|후단|본문|단서)";
+        let mok_loc = format!("[{MOK}]목");
+        let abs_loc = format!(r"제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?(?:\s*{mok_loc})?");
+        let rel_loc = format!(
+            r"같은\s*조(?:\s*같은\s*항)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?(?:\s*{mok_loc})?|같은\s*항(?:\s*제\d+호(?:의\d+)?)?(?:\s*{mok_loc})?|같은\s*호(?:\s*{mok_loc})?"
+        );
+        let loc = format!(r"(?P<loc>{abs_loc}|{rel_loc})(?:\s*(?P<part>{part}))?");
+        let op = format!(
+            r#"{loc}\s*(?:중\s*)?(?:["“](?P<old>[^"”]+)["”](?:을|를)\s*["“](?P<new>[^"”]+)["”](?:으로|로)\s*(?P<replace_end>하고|하며|한다)|(?:을|를)\s*(?P<delete>삭제)(?:하고|하며|한다)|(?:을|를)\s*다음과\s*같이\s*(?P<insert>신설)(?:하고|하며|한다))"#
+        );
+        Rx {
+            op: rx(&op),
+            quoted: rx(r#"["“](?P<old>[^"”]+)["”](?:을|를)\s*["“](?P<new>[^"”]+)["”](?:으로|로)\s*(?:하고|하며|한다)"#),
+            abs_head: rx(r"\A제(\d+)조(?:의(\d+))?"),
+            same_jo: rx(r"\A같은\s*조"),
+            same_hang: rx(r"같은\s*항"),
+            same_ho: rx(r"\A같은\s*호"),
+            p: rx(r"제(\d+)항"),
+            i: rx(r"제(\d+)호(?:의(\d+))?"),
+            mk: rx(&format!("([{MOK}])목")),
+            prefix: rx(r"제\d+조|같은\s*(?:조|항|호)"),
+            // MONEY.fullmatch / RATE.fullmatch: 뒤보기는 0 위치라 늘 통과한다
+            money_full: rx(&format!(r"\A(?:({NUMK})원)\z")),
+            rate_full: rx(r"\A(?:(\d[\d,]*\s*[천만]?)\s*분\s*의\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:퍼센트|%|％))\z"),
+            cite: rx(r"「(소득세법|조세특례제한법)」\s*제(\d+)조(?:의(\d+))?"),
+        }
+    })
+}
+
+/// (조, 항, 호, 목, 문장부분). 파이썬 int 는 크기 제한이 없어 BigInt.
+#[derive(Clone, Debug)]
+struct Pos {
+    art: BigInt,
+    para: BigInt,
+    item: BigInt,
+    mok: BigInt,
+    part: String,
+}
+
+fn artnum(n: &str, branch: Option<&str>) -> Result<BigInt, ValueError> {
+    Ok(dec_int(n)? * 1000 + branch.map_or(Ok(BigInt::zero()), dec_int)?)
+}
+
+fn location(loc: &str, part: &str, previous: Option<&Pos>) -> Result<Option<Pos>, ValueError> {
+    let r = rxs();
+    let (art, mut para, mut item, mut mok);
+    if loc.starts_with('제') {
+        let Some(m) = r.abs_head.captures(loc) else { return Ok(None) };
+        art = artnum(&m[1], m.get(2).map(|x| x.as_str()))?;
+        para = BigInt::zero();
+        item = BigInt::zero();
+        mok = BigInt::zero();
+    } else if let Some(pv) = previous {
+        if r.same_jo.is_match(loc) {
+            art = pv.art.clone();
+            para = BigInt::zero();
+            if r.same_hang.is_match(loc) {
+                para = pv.para.clone();
+            }
+            item = BigInt::zero();
+            mok = BigInt::zero();
+        } else if r.same_hang.find(loc).map_or(false, |m| m.start() == 0) {
+            // re.match(r"같은\s*항", loc): 맨 앞에서만
+            art = pv.art.clone();
+            para = pv.para.clone();
+            item = BigInt::zero();
+            mok = BigInt::zero();
+        } else if r.same_ho.is_match(loc) {
+            art = pv.art.clone();
+            para = pv.para.clone();
+            item = pv.item.clone();
+            mok = BigInt::zero();
+        } else {
+            return Ok(None);
+        }
+    } else {
+        return Ok(None);
+    }
+    if let Some(p) = r.p.captures(loc) {
+        para = dec_int(&p[1])?;
+        item = BigInt::zero();
+        mok = BigInt::zero();
+    }
+    if let Some(i) = r.i.captures(loc) {
+        item = artnum(&i[1], i.get(2).map(|x| x.as_str()))?;
+        mok = BigInt::zero();
+    }
+    if let Some(mk) = r.mk.captures(loc) {
+        let ch = mk[1].chars().next().unwrap();
+        mok = BigInt::from(MOK.chars().position(|c| c == ch).unwrap() + 1);
+    }
+    Ok(Some(Pos { art, para, item, mok, part: part.to_string() }))
+}
+
+struct Op {
+    position: Pos,
+    kind: &'static str,
+    old: String,
+    new: String,
+}
+
+struct Detail {
+    ops: Vec<Op>,
+    /// (start 바이트, reason)
+    unparsed: Vec<(usize, &'static str)>,
+}
+
+fn parse_amendments_detailed(text: &str) -> Result<Detail, ValueError> {
+    let r = rxs();
+    let (mut ops, mut unparsed, mut spans) = (Vec::new(), Vec::new(), Vec::new());
+    let mut previous: Option<Pos> = None;
+    for m in r.op.captures_iter(text) {
+        let m0 = m.get(0).unwrap();
+        let part = m.name("part").map_or("", |x| x.as_str());
+        let Some(position) = location(&m["loc"], part, previous.as_ref())? else {
+            unparsed.push((m0.start(), "missing_context"));
+            continue;
+        };
+        previous = Some(position.clone());
+        let (kind, old, new) = if let Some(o) = m.name("old") {
+            ("replace", o.as_str().to_string(), m["new"].to_string())
+        } else if m.name("delete").is_some() {
+            ("delete", String::new(), String::new())
+        } else {
+            ("insert", String::new(), String::new())
+        };
+        ops.push(Op { position, kind, old, new });
+        spans.push((m0.start(), m0.end()));
+    }
+    for m in r.quoted.find_iter(text) {
+        if !spans.iter().any(|&(a, b)| a <= m.start() && m.end() <= b) {
+            // text.rfind(".", 0, start) + 1 (없으면 -1 + 1 = 0)
+            let from = text[..m.start()].rfind('.').map_or(0, |i| i + 1);
+            let prefix = &text[from..m.start()];
+            let reason = if r.prefix.is_match(prefix) { "unsupported_location_syntax" } else { "missing_location" };
+            unparsed.push((m.start(), reason));
+        }
+    }
+    // ops 는 이미 start 순서. unparsed 는 안정 정렬
+    unparsed.sort_by_key(|x| x.0);
+    Ok(Detail { ops, unparsed })
+}
+
+/// kamend._number: 문자열 전체가 나타내는 금액·비율 하나
+fn number(text: &str) -> Result<Option<(&'static str, Q)>, ValueError> {
+    let r = rxs();
+    let s = strip(text);
+    if let Some(m) = r.money_full.captures(s) {
+        return Ok(crate::ktax::krw(&m[1]).ok().map(|v| ("won", Q::from_integer(v))));
+    }
+    if let Some(m) = r.rate_full.captures(s) {
+        return Ok(rate(&m)?.map(|(n, d)| ("rate", Q::new(n, d))));
+    }
+    Ok(None)
+}
+
+struct Change<'a> {
+    op: &'a Op,
+    unit: Option<&'static str>,
+    old_value: Option<Q>,
+    new_value: Option<Q>,
+    numeric_reason: Option<&'static str>,
+}
+
+fn numeric_replacements(d: &Detail) -> Result<Vec<Change<'_>>, ValueError> {
+    let mut out = Vec::new();
+    for op in &d.ops {
+        if op.kind != "replace" {
+            continue;
+        }
+        let (old, new) = (number(&op.old)?, number(&op.new)?);
+        match (old, new) {
+            (Some(o), Some(n)) if o.0 == n.0 => {
+                out.push(Change { op, unit: Some(o.0), old_value: Some(o.1), new_value: Some(n.1), numeric_reason: None })
+            }
+            _ => {
+                if op.old.chars().any(is_decimal) && op.new.chars().any(is_decimal) {
+                    out.push(Change { op, unit: None, old_value: None, new_value: None, numeric_reason: Some("numeric_value_not_scalar") });
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ---- 입력 ----
+
+#[derive(Deserialize)]
+struct Head {
+    name: String,
+    #[serde(default)]
+    context: Value,
+}
+
+#[derive(Deserialize)]
+struct WrappedHead {
+    law: Option<Head>,
+}
+
+/// 법령 이름과 context 만 먼저 읽어 국세·지방세 법령만 다 읽는다.
+fn read_kept(line: &str) -> Option<Law> {
+    let head = match serde_json::from_str::<Head>(line) {
+        Ok(h) => Some(h),
+        Err(_) => serde_json::from_str::<WrappedHead>(line).ok().and_then(|w| w.law),
+    };
+    let head = head?;
+    if truthy(&head.context) {
+        return None;
+    }
+    let ln: String = head.name.chars().filter(|&c| !is_space(c)).collect();
+    if !(is_national(&ln) || LOCAL.contains(&ln.as_str())) {
+        return None;
+    }
+    Law::from_line(line).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2)
+    })
+}
+
+fn id_json(l: &Law) -> J {
+    match &l.id {
+        Value::String(s) => J::Str(s.clone()),
+        Value::Number(n) => J::I(n.as_i64().expect("법령 id")),
+        v => panic!("법령 id: {v}"),
+    }
+}
+
+/// 파이썬 dict 열쇠로서의 id (1 과 "1" 은 다르다)
+fn id_key(l: &Law) -> String {
+    l.id.to_string()
+}
+
+fn frac_j(q: &Option<Q>) -> J {
+    match q {
+        None => J::Null,
+        Some(q) => J::Arr(vec![J::Int(q.numer().clone()), J::Int(q.denom().clone())]),
+    }
+}
+
+fn pos_j(p: &Pos) -> J {
+    J::Arr(vec![J::Int(p.art.clone()), J::Int(p.para.clone()), J::Int(p.item.clone()), J::Int(p.mok.clone()), J::s(&p.part)])
+}
+
+/// 순서를 지키는 Counter
+#[derive(Default)]
+struct Counter(Vec<(String, i64)>);
+impl Counter {
+    fn add(&mut self, k: &str, n: i64) {
+        match self.0.iter_mut().find(|x| x.0 == k) {
+            Some(x) => x.1 += n,
+            None => self.0.push((k.to_string(), n)),
+        }
+    }
+    fn json(&self) -> J {
+        J::Obj(self.0.iter().map(|(k, v)| (leak(k), J::I(*v))).collect())
+    }
+}
+
+fn leak(s: &str) -> &'static str {
+    Box::leak(s.to_string().into_boxed_str())
+}
+
+struct LeanBad {
+    local_value: Q,
+    new_value: Q,
+    role: &'static str,
+    local_position: [BigInt; 4],
+    national_position: [BigInt; 4],
+}
+
+pub fn main(args: &[String]) {
+    let (mut laws_path, mut out, mut no_lean, mut jobs) = (None, None, false, 0usize);
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--laws" => {
+                laws_path = Some(args[i + 1].clone());
+                i += 1
+            }
+            "--out" => {
+                out = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 1
+            }
+            "--jobs" => {
+                jobs = args[i + 1].parse().unwrap();
+                i += 1
+            }
+            "--no-lean" => no_lean = true,
+            a => {
+                eprintln!("모르는 인자 {a}");
+                std::process::exit(2)
+            }
+        }
+        i += 1;
+    }
+    let out = out.expect("--out");
+    let laws_path = laws_path.expect("--laws");
+    if jobs > 0 {
+        rayon::ThreadPoolBuilder::new().num_threads(jobs).build_global().unwrap();
+    }
+    std::fs::create_dir_all(&out).unwrap();
+    let input: Box<dyn BufRead> = if laws_path == "-" {
+        Box::new(BufReader::new(std::io::stdin()))
+    } else {
+        Box::new(BufReader::with_capacity(1 << 20, File::open(&laws_path).expect("법령 JSONL 을 열지 못함")))
+    };
+    // 국세·지방세 법령만 입력 순서대로 남긴다
+    let mut kept: Vec<Law> = Vec::new();
+    let mut lines = input.lines();
+    loop {
+        let mut win = Vec::with_capacity(WINDOW);
+        for l in lines.by_ref() {
+            let l = l.expect("입력을 읽지 못함");
+            if l.trim().is_empty() {
+                continue;
+            }
+            win.push(l);
+            if win.len() == WINDOW {
+                break;
+            }
+        }
+        if win.is_empty() {
+            break;
+        }
+        let res: Vec<Option<Law>> = win.par_iter().map(|l| read_kept(l)).collect();
+        kept.extend(res.into_iter().flatten());
+    }
+    let (items, bad, stats) = scan(&kept).unwrap_or_else(|e| {
+        eprintln!("ValueError: {}", e.0);
+        std::process::exit(2)
+    });
+    {
+        let mut f = BufWriter::new(File::create(out.join("amend_impact.jsonl")).unwrap());
+        for it in &items {
+            f.write_all((it.dumps() + "\n").as_bytes()).unwrap();
+        }
+        f.flush().unwrap();
+    }
+    let mods = if no_lean { vec![] } else { emit(&bad, &out) };
+    let summary = J::Obj(vec![
+        ("ais", J::I(items.len() as i64)),
+        ("ast", stats),
+        ("amods", J::Arr(mods.iter().map(|s| J::s(s)).collect())),
+    ]);
+    println!("{}", summary.dumps());
+}
+
+fn scan(laws: &[Law]) -> Result<(Vec<J>, Vec<LeanBad>, J), ValueError> {
+    let national: Vec<&Law> = laws.iter().filter(|l| is_national(&l.lname())).collect();
+    let local_laws: Vec<&Law> = laws.iter().filter(|l| LOCAL.contains(&l.lname().as_str())).collect();
+    // number_rows = {l["id"]: law_numbers(l) for l in national + local_laws}: 같은 id 면 뒤의 것
+    let all: Vec<&Law> = national.iter().chain(local_laws.iter()).copied().collect();
+    let mut owner: HashMap<String, usize> = HashMap::new();
+    for (k, l) in all.iter().enumerate() {
+        owner.insert(id_key(l), k);
+    }
+    // 파이썬은 가려지는 법령의 숫자도 계산하므로(오류가 나면 멈춤) 모두 계산한다
+    let numbers: Vec<Vec<Num>> = all.par_iter().map(|l| law_numbers(l, true)).collect::<Result<_, _>>()?;
+    let rows_of = |l: &Law| &numbers[owner[&id_key(l)]];
+    // 지방 법령의 조문 본문 (_article_text: units 에서 같은 조코드 글을 이어 붙임)
+    let local_text: Vec<HashMap<i64, String>> = local_laws
+        .iter()
+        .map(|l| {
+            let mut m: HashMap<i64, Vec<String>> = HashMap::new();
+            for (c, _, _, t) in units(l) {
+                m.entry(c).or_default().push(t);
+            }
+            m.into_iter().map(|(k, v)| (k, v.join(" "))).collect()
+        })
+        .collect();
+    let details: Vec<Detail> = national.par_iter().map(|l| parse_amendments_detailed(&l.amendment)).collect::<Result<_, _>>()?;
+
+    let mut items: Vec<J> = Vec::new();
+    let mut bad: Vec<LeanBad> = Vec::new();
+    let mut statuses: Vec<&'static str> = Vec::new();
+    let mut reasons = Counter::default();
+    let mut per_law: Vec<(String, J)> = Vec::new();
+    let r = rxs();
+    for (law, detail) in national.iter().zip(details.iter()) {
+        let ln = law.lname();
+        let changes = numeric_replacements(detail)?;
+        let mut lst = Counter::default();
+        lst.add("numeric_replacements", changes.len() as i64);
+        lst.add("parsed_ops", detail.ops.len() as i64);
+        for (_, why) in &detail.unparsed {
+            lst.add(&format!("unparsed_{why}"), 1);
+        }
+        match per_law.iter_mut().find(|x| x.0 == ln) {
+            Some(x) => x.1 = lst.json(),
+            None => per_law.push((ln.clone(), lst.json())),
+        }
+        for ch in &changes {
+            let p = &ch.op.position;
+            let mut base: Vec<(&'static str, J)> = vec![
+                ("national_law", J::s(&ln)),
+                ("national_law_id", id_json(law)),
+                ("national_position", pos_j(p)),
+                ("old_text", J::s(&ch.op.old)),
+                ("new_text", J::s(&ch.op.new)),
+                ("unit", ch.unit.map_or(J::Null, J::s)),
+                ("old_value", frac_j(&ch.old_value)),
+                ("new_value", frac_j(&ch.new_value)),
+            ];
+            let mut push = |status: &'static str, reason: &str, extra: Vec<(&'static str, J)>, base: &mut Vec<(&'static str, J)>| {
+                let mut kv = std::mem::take(base);
+                kv.push(("status", J::s(status)));
+                kv.push(("reason", J::s(reason)));
+                kv.extend(extra);
+                items.push(J::Obj(kv));
+                statuses.push(status);
+            };
+            if let Some(reason) = ch.numeric_reason {
+                push("hold", reason, vec![("local_value", J::Null)], &mut base);
+                reasons.add(reason, 1);
+                continue;
+            }
+            let (unit, new_value) = (ch.unit.unwrap(), ch.new_value.as_ref().unwrap());
+            let current: Vec<&Num> = rows_of(law)
+                .iter()
+                .filter(|x| {
+                    BigInt::from(x.art) == p.art
+                        && (if p.para.is_zero() { x.para == 0 || x.para == 1 } else { BigInt::from(x.para) == p.para })
+                        && BigInt::from(x.item) == p.item
+                        && BigInt::from(x.mok) == p.mok
+                        && x.unit == unit
+                        && &x.val == new_value
+                })
+                .collect();
+            if current.len() != 1 {
+                let reason = "national_value_not_unique";
+                push("hold", reason, vec![("local_value", J::Null)], &mut base);
+                reasons.add(reason, 1);
+                continue;
+            }
+            let natrow = current[0];
+            // _local_articles
+            let mut pairs: Vec<(usize, usize)> = Vec::new(); // (지방 법령 순번, 조문 순번)
+            if let Some(nat) = law.articles.iter().find(|a| BigInt::from(a.code) == p.art && !truthy(&a.deleted)) {
+                let key = title_key(&nat.title);
+                if !key.is_empty() {
+                    for (li, l) in local_laws.iter().enumerate() {
+                        for (ai, a) in l.articles.iter().enumerate() {
+                            if !truthy(&a.deleted) && title_key(&a.title) == key {
+                                pairs.push((li, ai));
+                            }
+                        }
+                    }
+                }
+                if pairs.is_empty() {
+                    let (tq, tr) = p.art.div_mod_floor(&BigInt::from(1000));
+                    for (li, l) in local_laws.iter().enumerate() {
+                        for (ai, a) in l.articles.iter().enumerate() {
+                            if truthy(&a.deleted) {
+                                continue;
+                            }
+                            let t = local_text[li].get(&a.code).map_or("", |s| s.as_str());
+                            for m in r.cite.captures_iter(t) {
+                                if m[1] != *ln {
+                                    continue;
+                                }
+                                let g2 = dec_int(&m[2])?;
+                                let g3 = m.get(3).map_or(Ok(BigInt::zero()), |g| dec_int(g.as_str()))?;
+                                if g2 == tq && g3 == tr {
+                                    pairs.push((li, ai));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if pairs.is_empty() {
+                push("no_pair", "local_article_missing", vec![("local_value", J::Null)], &mut base);
+                reasons.add("local_article_missing", 1);
+                continue;
+            }
+            if pairs.len() != 1 {
+                let reason = "local_article_not_unique";
+                push("hold", reason, vec![("local_value", J::Null)], &mut base);
+                reasons.add(reason, 1);
+                continue;
+            }
+            let (li, ai) = pairs[0];
+            let (local_law, local_art) = (local_laws[li], &local_laws[li].articles[ai]);
+            let candidates: Vec<&Num> = rows_of(local_law).iter().filter(|x| x.art == local_art.code).collect();
+            let (peers, how) = comparison_candidates(natrow, &candidates, "title");
+            let lln = local_law.lname();
+            if peers.is_empty() {
+                push(
+                    "no_pair",
+                    "local_position_missing",
+                    vec![("local_law", J::s(&lln)), ("local_position", J::Null), ("local_value", J::Null), ("pair_how", J::s(how))],
+                    &mut base,
+                );
+                reasons.add("local_position_missing", 1);
+                continue;
+            }
+            if peers.len() != 1 {
+                let reason = "local_value_not_unique";
+                push(
+                    "hold",
+                    reason,
+                    vec![("local_law", J::s(&lln)), ("local_position", J::Null), ("local_value", J::Null), ("pair_how", J::s(how))],
+                    &mut base,
+                );
+                reasons.add(reason, 1);
+                continue;
+            }
+            let peer = peers[0];
+            let old_ok = corr(&peer.val, ch.old_value.as_ref().unwrap());
+            let new_ok = corr(&peer.val, new_value);
+            let status = if new_ok {
+                "follows"
+            } else if old_ok {
+                "stale"
+            } else {
+                "mismatch_other"
+            };
+            let lpos = [BigInt::from(local_art.code), BigInt::from(peer.para), BigInt::from(peer.item), BigInt::from(peer.mok)];
+            push(
+                status,
+                "",
+                vec![
+                    ("role", J::s(natrow.role)),
+                    ("local_law", J::s(&lln)),
+                    ("local_position", J::Arr(lpos.iter().map(|v| J::Int(v.clone())).collect())),
+                    ("local_value", frac_j(&Some(peer.val.clone()))),
+                    ("pair_how", J::s(how)),
+                ],
+                &mut base,
+            );
+            if status != "follows" {
+                bad.push(LeanBad {
+                    local_value: peer.val.clone(),
+                    new_value: new_value.clone(),
+                    role: natrow.role,
+                    local_position: lpos,
+                    national_position: [p.art.clone(), p.para.clone(), p.item.clone(), p.mok.clone()],
+                });
+            }
+        }
+    }
+    let mut classes = Counter::default();
+    for s in &statuses {
+        classes.add(s, 1);
+    }
+    let stats = J::Obj(vec![
+        ("classifications", classes.json()),
+        ("reasons", reasons.json()),
+        ("laws", J::Obj(per_law.into_iter().map(|(k, v)| (leak(&k), v)).collect())),
+        ("numeric_replacements", J::I(items.len() as i64)),
+    ]);
+    Ok((items, bad, stats))
+}
+
+fn lean_pos(p: &[BigInt; 4]) -> String {
+    format!("⟨{}, {}, {}, {}⟩", p[0], p[1], p[2], p[3])
+}
+
+fn emit(bad: &[LeanBad], out: &Path) -> Vec<String> {
+    let mut lines: Vec<String> = vec![
+        "import KLawC.Core".into(),
+        "".into(),
+        "/-! 국세 개정의 지방세 반영 검사. 생성됨: 손으로 고치지 말 것. -/".into(),
+        "namespace KLawC.AmendImpact".into(),
+        "open KLawC.Mirror".into(),
+        "".into(),
+    ];
+    for (k, x) in bad.iter().enumerate() {
+        let (lv, nv) = (&x.local_value, &x.new_value);
+        lines.push(format!(
+            "def impact_{k} : Item := ⟨{}, {}, [({}, {})], .{}, {}, [{}], true⟩",
+            lv.numer(),
+            lv.denom(),
+            nv.numer(),
+            nv.denom(),
+            x.role,
+            lean_pos(&x.local_position),
+            lean_pos(&x.national_position)
+        ));
+        lines.push(format!(
+            "theorem new_relation_unmatched_{k} : ∀ y ∈ impact_{k}.xs, impact_{k}.vn * y.2 ≠ y.1 * impact_{k}.vd ∧ 10 * impact_{k}.vn * y.2 ≠ y.1 * impact_{k}.vd := by"
+        ));
+        lines.push(format!("  exact local_unmatched impact_{k} (by decide +kernel) (by decide +kernel) (by decide +kernel)\n"));
+    }
+    let names: Vec<String> = (0..bad.len()).map(|k| format!("impact_{k}")).collect();
+    lines.push(format!("def mismatches : List Item := [{}]", names.join(", ")));
+    lines.push("theorem mismatches_wf : mismatches.all Item.wf = true := by decide +kernel".into());
+    lines.push("\nend KLawC.AmendImpact\n".into());
+    write_if_changed(&out.join("lean").join("KLawC").join("AmendImpact.lean"), &lines.join("\n"));
+    vec!["KLawC.AmendImpact".into()]
+}

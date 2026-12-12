@@ -5,9 +5,12 @@
 //!   LAWS.jsonl: 한 줄에 법령 dict 하나(b.laws 순서) 또는 klaw-xml 의 {"file","law","err"}
 //!   OUT 에 brackets.jsonl, equiv.jsonl, number_roles.jsonl, mirrors.jsonl 과 (--no-lean 이 아니면)
 //!   lean/KLawC/{Brackets/*.lean, Equivs/P*.lean, Mirrors.lean} 을 쓰고, 표준 출력에 통계 JSON 한 줄.
+//! klaw-tables amend --laws LAWS.jsonl --out OUT [--no-lean] [--jobs N]
+//!   kamend_impact.run (src/kamend.rs): amend_impact.jsonl, lean/KLawC/AmendImpact.lean
 
 mod frac;
 mod json;
+mod kamend;
 mod kequiv;
 mod kmirror;
 mod ktax;
@@ -80,8 +83,12 @@ fn main() {
         probe::run();
         return;
     }
+    if args.len() >= 2 && args[1] == "amend" {
+        kamend::main(&args[2..]);
+        return;
+    }
     if args.len() < 2 || args[1] != "run" {
-        eprintln!("쓰임: klaw-tables run --laws LAWS.jsonl --out OUT [--no-lean] [--jobs N]");
+        eprintln!("쓰임: klaw-tables run|amend --laws LAWS.jsonl --out OUT [--no-lean] [--jobs N]");
         std::process::exit(2);
     }
     let (mut laws_path, mut out, mut no_lean, mut jobs) = (None, None, false, 0usize);
