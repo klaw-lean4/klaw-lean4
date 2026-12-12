@@ -74,6 +74,9 @@ ALL_OF = re.compile(r"(" + "|".join(HEADS) + r")\s*전원\s*의\s*(출석|찬성
 NEW_SH = re.compile(r"신주\s*(?:및\s*이전하는\s*자기주식)?\s*의\s*총수\s*가\s*[^.]{0,30}$")
 
 
+UNANIMOUS = re.compile(r"총주주의\s*동의가\s*있거나")
+
+
 class Unread(Exception):
     pass
 
@@ -108,12 +111,17 @@ def atoms(text):
     sents = [s for s in re.split(r"(?<=다)\.\s|(?<=다)\.$", t) if FRAC.search(s)]
     if len(sents) > 1:
         raise Unread("multiSentence")
-    span = t[max(0, fr[0].start() - 20):fr[-1].end() + 30]
-    if re.search(r"또는|거나", span) and not re.search(r"총주주의\s*동의가\s*있거나", t):
+    # 총주주 동의 갈래는 따로 읽으므로 그 구절만 지운 문장에서 남은 요건의 '또는|거나'를 찾는다 (#237).
+    # 구간은 지운 문장 위치로 다시 잡는다. 원래 위치로 자르면 '있거나' 일부가 구간에 걸린다.
+    unanimous = UNANIMOUS.search(t) is not None
+    t_or = UNANIMOUS.sub(" ", t)
+    fr_or = list(FRAC.finditer(t_or))
+    span = t_or[max(0, fr_or[0].start() - 20):fr_or[-1].end() + 30] if fr_or else ""
+    if re.search(r"또는|거나", span):
         raise Unread("or")
     branches = [[]]
     heads = set()
-    if re.search(r"총주주의\s*동의가\s*있거나", t):
+    if unanimous:
         branches = [[_atom(C, S, 1, 1, "ge")], []]
     conj = branches[-1]
     # 비율 없이 '전원의 출석', '전원의 찬성·동의' (재적 전원)
