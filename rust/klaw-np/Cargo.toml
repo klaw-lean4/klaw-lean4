@@ -1,0 +1,18 @@
+[package]
+name = "klaw-np"
+version = "0.1.0"
+edition = "2021"
+description = "명사구 층: 형태소 단위 CYK 파서와 IR (ksem/knp.py 포팅)"
+license = "Apache-2.0"
+
+[lib]
+name = "klaw_np"
+path = "src/lib.rs"
+
+[[bin]]
+name = "klaw-np"
+path = "src/main.rs"
+
+[dependencies]
+regex = "1"
+serde_json = { version = "1", features = ["preserve_order"] }

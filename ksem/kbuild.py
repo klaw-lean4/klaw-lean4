@@ -20,8 +20,13 @@ up(대상) 의 정의:
 결과는 klawc.py all 과 같은 파일이고, 실행 기록은 OUT/build_status.json 에 남는다.
 같은 OUT 을 두 실행이 동시에 쓰지 않도록 OUT/.kbuild.lock 을 잡는다(다른 OUT 은 동시에 돌아도 된다).
 """
-import argparse, glob, hashlib, itertools, shutil, fcntl, json, os, pickle, re, subprocess, sys, tempfile, time
+import argparse, glob, hashlib, itertools, shutil, json, os, pickle, re, subprocess, sys, tempfile, time
 from collections import defaultdict
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+    import msvcrt
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -121,7 +126,8 @@ def load_base(base):
     sp = os.path.join(base, "state.json")
     if not os.path.exists(sp):
         raise SystemExit(f"{sp} 이 없습니다. 먼저 full 로 전체 빌드를 돌리세요")
-    st = json.load(open(sp, encoding="utf-8"))
+    with open(sp, encoding="utf-8") as fh:
+        st = json.load(fh)
     sha_to_id = {h: i for i, h in st["sha256"].items()}
     sig = st.get("args_sig") or []
     fsha = st.get("files_sha256")
@@ -147,7 +153,8 @@ def load_base(base):
     pdata = {}
     if os.path.exists(pc):
         try:
-            ver, pdata = pickle.load(open(pc, "rb"))
+            with open(pc, "rb") as fh:
+                ver, pdata = pickle.load(fh)
             if ver != klawc._PARSE_CACHE_VER:
                 pdata = {}
         except Exception:
@@ -165,24 +172,87 @@ def load_base(base):
     return st["edges"], meta, base_args
 
 
+def _acquire_lock(lock_path):
+    fh = open(lock_path, "a+b")
+    try:
+        if fcntl is not None:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+    except (BlockingIOError, OSError):
+        fh.close()
+        raise SystemExit(f"{os.path.dirname(lock_path)} 에서 다른 빌드가 돌고 있습니다(.kbuild.lock). 다른 --out 을 쓰거나 끝나기를 기다리세요")
+    return fh
+
+
+def _release_lock(fh):
+    if fh is None:
+        return
+    try:
+        if fcntl is not None:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+        else:
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass
+    finally:
+        fh.close()
+
+
+def _link_or_copy(src, dst):
+    try:
+        os.symlink(src, dst)
+        return
+    except OSError:
+        pass
+    try:
+        os.link(src, dst)
+        return
+    except OSError:
+        pass
+    shutil.copy2(src, dst)
+
+
+def _find_rust_bin():
+    env_bin = os.environ.get("KLAW_RUST_BIN", "").strip()
+    if env_bin:
+        if os.path.isfile(env_bin):
+            return env_bin
+        raise RuntimeError(f"KLAW_RUST_BIN 경로에 실행 파일이 없습니다: {env_bin}")
+    root = os.path.dirname(HERE)
+    exe = "klaw-pipeline.exe" if os.name == "nt" else "klaw-pipeline"
+    for sub in ("release", "debug"):
+        cand = os.path.join(root, "rust", "target", sub, exe)
+        if os.path.isfile(cand):
+            return cand
+    found = shutil.which("klaw-pipeline")
+    if found:
+        return found
+    raise RuntimeError("KLAW_RUST=1 이지만 klaw-pipeline 바이너리를 찾을 수 없습니다")
+
+
 # ---------------------------------------------------------------- 실행
 class Run:
     """한 OUT 에 대한 실행 기록과 잠금."""
     def __init__(self, out, mode, info):
         os.makedirs(out, exist_ok=True)
         self.out = out
-        self.lock = open(os.path.join(out, ".kbuild.lock"), "w")
-        try:
-            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise SystemExit(f"{out} 에서 다른 빌드가 돌고 있습니다(.kbuild.lock). 다른 --out 을 쓰거나 끝나기를 기다리세요")
+        self.lock = _acquire_lock(os.path.join(out, ".kbuild.lock"))
         self.status = {"mode": mode, **info, "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "steps": [], "result": "running"}
-        self.save()
+        try:
+            self.save()
+        except BaseException:
+            _release_lock(self.lock)
+            self.lock = None
+            raise
 
     def save(self):
         p = os.path.join(self.out, "build_status.json")
         tmp = p + ".tmp"
-        json.dump(self.status, open(tmp, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(self.status, fh, ensure_ascii=False, indent=1)
         os.replace(tmp, p)
 
     def step(self, name, cmd, cwd=None, before=()):
@@ -205,10 +275,14 @@ class Run:
             raise SystemExit(rc)
 
     def finish(self, result="ok"):
-        self.status["result"] = result
-        self.status["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-        self.save()
-        print(f"[kbuild] {result}", flush=True)
+        try:
+            self.status["result"] = result
+            self.status["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+            self.save()
+            print(f"[kbuild] {result}", flush=True)
+        finally:
+            _release_lock(self.lock)
+            self.lock = None
 
 
 def klawc_cmd(raw, out, a, context=(), extra=()):
@@ -445,7 +519,7 @@ def cmd_slice(a):
             os.makedirs(d)
             for k, i in enumerate(sorted(ids)):
                 f = os.path.abspath(meta[i]["file"])
-                os.symlink(f, os.path.join(d, f"{k:06d}_{os.path.basename(f)}"))
+                _link_or_copy(f, os.path.join(d, f"{k:06d}_{os.path.basename(f)}"))
         extra = (["--date", date] if date else []) + (["--detc", detc] if detc else [])
         run.step("slice", klawc_cmd([raw_d], os.path.join(a.out, "build"), a, context=[ctx_d] if ctx else (), extra=extra))
     finally:
@@ -456,6 +530,15 @@ def cmd_slice(a):
 
 
 def main(argv=None):
+    if os.environ.get("KLAW_RUST", "").strip() == "1":
+        args_list = list(sys.argv[1:] if argv is None else argv)
+        bin_path = _find_rust_bin()
+        env = os.environ.copy()
+        env.setdefault("KLAW_KIWI_PY", sys.executable)
+        rc = subprocess.run([bin_path, *args_list], env=env, check=False).returncode
+        if rc != 0:
+            raise SystemExit(rc)
+        return
     ap = argparse.ArgumentParser(description="전체·부분 빌드 (#78)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("full", "slice"):

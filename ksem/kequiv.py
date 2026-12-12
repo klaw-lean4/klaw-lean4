@@ -175,7 +175,7 @@ def scan(tables, pair_specs=PAIR_SPECS):
 
 def run(tables, out, write_if_changed=None):
     results = scan(tables)
-    with open(os.path.join(out, "equiv.jsonl"), "w", encoding="utf-8") as fo:
+    with open(os.path.join(out, "equiv.jsonl"), "w", encoding="utf-8", newline="\n") as fo:
         for result in results:
             fo.write(json.dumps(result, ensure_ascii=False) + "\n")
     mods = emit(results, tables, out, write_if_changed) if write_if_changed else []

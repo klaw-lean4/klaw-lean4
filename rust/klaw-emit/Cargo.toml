@@ -1,0 +1,24 @@
+[package]
+name = "klaw-emit"
+version = "0.1.0"
+edition = "2021"
+description = "구조 Lean 모듈 생성 (ksem/klawc.py emit 포팅)"
+license = "Apache-2.0"
+
+[lib]
+name = "klaw_emit"
+path = "src/lib.rs"
+
+[[bin]]
+name = "klaw-emit"
+path = "src/main.rs"
+
+[dependencies]
+klaw-xml = { path = "../klaw-xml" }
+rayon = "1"
+sha2 = "0.10"
+md-5 = "0.10"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl"] }
+
+[profile.release]
+opt-level = 3
