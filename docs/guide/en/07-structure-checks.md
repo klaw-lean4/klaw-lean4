@@ -5,7 +5,7 @@ lang: en
 title: Structural Checks
 summary: Missing or deleted citations, duplicate articles, unreceived delegations, junyong cycles, addenda signals, Constitutional Court cross-checks, and how Ref.ok / Ref.ok_sound verify linker output in Lean.
 updated: 2026-12-12
-basis_commit: 7e654a0ae39f
+basis_commit: eca5ec68aff8
 sources:
   - ksem/klawc.py
   - ksem/kcase.py
@@ -43,6 +43,8 @@ Structural checks inspect only article numbers and citation links—no sentence 
 | `addendumDateClash` | M | Recent addendum assigns two different effective dates to the same article |
 | `citeOrder` | M | A citation whose units do not descend Article > Paragraph > Subparagraph > Item ("Para. 9 Para. 3"); annex structure and document numbers excluded |
 | `invalidDate` | M | A date not on the calendar ("June 31, 2008"), also in every addendum; closed by `decide` on `Calendar.Date.valid` in `Dates.lean` |
+| `effectiveDate` | M | The date set by this version's own addendum ("from the day six months have elapsed since promulgation", "from the day of promulgation", an explicit date) differs from the effective date in the statute metadata. Elapsed periods follow Civil Act Articles 157, 159 and 160; `Periods.lean` closes `elapsedDay … ≠ …` by `decide`. Amendments by another act are skipped; provisos (`proviso`), metadata equal to the promulgation date (`meta_is_prom`) and matches when the first day is counted (`first_day_counted`) are marked, not judged. Explicit-date mismatches get no theorem (nothing is computed); effective date 9999-12-31 (unknown) is skipped |
+| `validityExpired` | M | "Effective for two years from promulgation" ended before the basis date (`--date`) under both readings of whether the first day counts (`∀ z : Bool`) |
 | `repeatedWord` | M | A function word repeated ("이 이", "및 및"); quotes, table lines and spacing questions excluded |
 | `paraJump` / `itemJump` | M | Paragraph or subparagraph numbers in the source XML do not run 1, 2, … (branch numbers ignored); stated as a fact about the XML |
 | `junyongCycle` | M | Cycle in paragraph-level *junyong* (mutatis mutandis) graph |

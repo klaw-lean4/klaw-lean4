@@ -284,6 +284,8 @@ else
       grep -q '^theorem ' "$f" || record_failure "$(basename "$f") 에 정리가 없음"
     done
   done
+  # 시행일 계산(민법 제157조·제160조): law_K_eff.xml 의 어긋남이 Periods.lean 정리로 나와 빌드에 들어갔는지
+  grep -q '^theorem p_000091_' "$outc/lean/KLawC/Periods.lean" 2>/dev/null || record_failure "견본에서 Periods.lean 정리가 생성되지 않음"
 fi
 phase_end
 

@@ -5,6 +5,7 @@ Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
 ## 2026-12-12
 
+- [구조 검사·Lean 커널(한·영) / structure checks, Lean kernel] 부칙 시행일·유효기간 신호(`effectiveDate`, `validityExpired`)와 민법 제157조~제160조 기간 계산 `Core/Period.lean`을 더했습니다. (#221)
 - [수치 검사(한·영) / numeric checks] 구간표 검사가 각 호 꼴 구간(「민사소송 등 인지법」 제2조제1항 등)과 계단표를 읽는다는 것을 더했습니다. (#218)
 - [numeric checks] Documented item-list brackets (Article 2(1) of the civil-litigation stamp Act and others) and step tables. (#218)
 - [수치 검사(한·영) / numeric checks] 특칙·원칙 결의·보유 비율 요건 대조(`kquorum.py`, `Core/Quorum.lean`)를 더했습니다. (#219)
