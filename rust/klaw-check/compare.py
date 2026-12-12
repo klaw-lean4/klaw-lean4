@@ -130,9 +130,24 @@ def make_inputs(a, work):
 
 
 # ---------------------------------------------------------------- 합성 입력 (가장자리 경우를 고루 밟게)
+# 문언 신호(#142)를 밟는 조각: 인용 계층 순서(건너뛰는 앞말 포함), 달력에 없는 날짜(뒤보기·앞보기 경계, 유니코드 숫자),
+# 같은 어절(앞 글자 조건, 인용·표 줄 가리기, 파이썬만의 공백 \x1c)
+SIG_FRAGS = ["제3조제2항제1호", "제2항제3조", "가목제1호", "제1호가목", "제1호제2호", "별표 2 가목제8호", "군정법령제120호제2조",
+             "법률 제2항제1조", "제3조의2제1항의3제4항", "다목나목", "제5항제5항", "2023년 2월 29일", "2024년 2월 29일",
+             "1900년 2월 29일", "2000. 2. 30.", "12023년 2월 30일", "2023. 13. 1.", "2023. 4. 31.1", "1.2023. 4. 31.",
+             "2023년 6월 00일", "2017. 5. 0.", "20٢٣년 2월 30일", "2023년\u3000２월 31일", "2023.4.31.", "2023년 11월 31일",
+             "및 및 ", "(그 그 것", "또는  또는\t", "이 이것", "「및 및」 ", "\"의 의\" ", "등 등\n", "│ 및 및 │ ", "┃ 을 을 x",
+             "은 은", "갑 및 및", "갑및 및 ", "\x1c및 및\x1c", "‘을 을’ x", "를 를", "에 에\u3000", "는 는 는 ", "'그 '그 그 ",
+             "①", "평문", "𠮷│", "“이 이” 이 이 "]
+
+
+def sig_text(rnd):
+    return "".join(rnd.choice(SIG_FRAGS) + rnd.choice([" ", "", "\n", "\u3000"]) for _ in range(rnd.randint(0, 6)))
+
+
 def make_synthetic(seed, work):
     """결정적 난수로 법령·인용·위임·준용·별표 인용을 만든다. 같은 seed 면 같은 입력."""
-    import random
+    import random, klawc
     rnd = random.Random(seed)
     ch = rnd.choice
     names = ["갑법", "갑법시행령", "갑법 시행령", "을법", "을법시행령", "병규칙", "정조례", "갑법"]
@@ -150,12 +165,16 @@ def make_synthetic(seed, work):
                 for _ in range(rnd.randint(0, 3)):
                     subs = [{"no": rnd.randint(1, 4), "text": ch(["", "〈개정 2021. 3. 4.〉", "[본조신설 2015. 1. 28.]"])}
                             for _ in range(rnd.randint(0, 2))]
-                    items.append({"no": ch([1000, 2000, 2001, 3000]), "text": ch(["가", "<개정 2019. 8. 27., 2022. 1. 4.>"]), "subs": subs})
-                p = {"no": rnd.randint(0, 3), "text": ch(["", "x <개정 2020. 12. 1.>", None]), "items": items}
+                    for sb in subs:
+                        if rnd.random() < 0.3:
+                            sb["text"] += sig_text(rnd)
+                    items.append({"no": ch([1000, 2000, 2001, 3000, 5000, 0]), "text": ch(["가", "<개정 2019. 8. 27., 2022. 1. 4.>"]) + sig_text(rnd), "subs": subs})
+                p = {"no": ch([0, 1, 2, 3, 2, 5]), "text": ch(["", "x <개정 2020. 12. 1.>", sig_text(rnd)]), "items": items}
                 if rnd.random() < 0.3:
                     p["deleted"] = rnd.random() < 0.6
                 paras.append(p)
-            arts.append({"code": ch(codes), "title": "", "text": ch(["", "제1조 [전문개정 2011. 4. 7.]", "【제목개정 2030. 1. 1.】"]),
+            arts.append({"code": ch(codes), "title": "", "text": ch(["", "제1조 [전문개정 2011. 4. 7.]", "【제목개정 2030. 1. 1.】",
+                                                                     " 제3조(목적) 제1조제2항제3조", "제2조의3(정의)①"]) + sig_text(rnd),
                          "deleted": rnd.random() < 0.2, "paras": paras, "effective": ch(dates)})
         add = ""
         if rnd.random() < 0.7:
@@ -167,6 +186,9 @@ def make_synthetic(seed, work):
         law = {"file": "x", "id": lid, "name": ch(names), "kind": "법률", "effective": ch(dates), "articles": arts,
                "addendum": add, "addendum_date": ch(["20240101", ""]),
                "annexes": [{"kind": ch([1, 2]), "code": ch([1000, 2000, 2001])} for _ in range(rnd.randint(0, 2))]}
+        if rnd.random() < 0.5:  # parse_law_xml 처럼 모든 부칙 본문의 문언 신호
+            law["add_signals"] = [(d, k, info, q) for d in rnd.sample(["20240101", "", "20230301"], rnd.randint(0, 2))
+                                  for k, info, q in klawc.text_signals(sig_text(rnd))]
         if rnd.random() < 0.2:
             law["context"] = True
         if rnd.random() < 0.1:

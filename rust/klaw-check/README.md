@@ -14,11 +14,17 @@
 | `check` 안의 `_after`, `_art_after`, `plabel` | `after`(법령을 읽을 때 미리 계산), `Checker::art_after`, `junyong_faults` 안 |
 | `tarjan` (= `analysis.sccs`) | `sccs` |
 | `ymd`, `last_amend_date`, `detc_check(dirs, laws, snapshot)` | `ymd`, `last_amend_date`(법령을 읽을 때 조마다 계산), `detc_file` + `glob_xml` |
+| `days_in`, `text_signals`, `_SIG_*` 정규식, `_SIG_MSG`, `_CIRC_NO`, `_first_gap`, `signal_faults(laws)` (#142) | `src/signals.rs` 의 같은 이름(법령을 읽을 때, 본문을 버리기 전에 법령마다 계산) |
 
 `check` 가 인용 dict 를 고치는 것도 그대로 합니다: `status`(`external`/`ok`/`fault`)를 끝에 붙이고,
 `alts` 로 다른 법령에서 찾으면 `dst`·`dst_name` 을 제자리에서 바꾸고 `status_note: "ok_ambig"` 를 붙입니다.
 파이썬에서 준용 목록(`junyong`)의 항목은 `refs` 의 dict 와 **같은 객체**라서 이 변경이 준용 그래프에도 들어갑니다.
 그래서 준용은 refs 안의 위치(`--junyong-idx`)로 받습니다.
+
+문언 신호(`signal_faults`, M: `citeOrder`, `invalidDate`, `repeatedWord`, `paraJump`, `itemJump`)는 `check` 처럼
+중복 조문 결함 바로 뒤, 인용 결함 앞에 씁니다. 부칙 신호는 `parse_law_xml` 이 모든 부칙 본문에서 미리 뽑아 둔
+`law["add_signals"]`(`[d, 종류, 내용, 원문 조각]` 목록)를 그대로 받습니다. **`klaw-xml parse` 출력에는 아직
+`add_signals` 가 없습니다**(그 크레이트가 이 키를 옮기기 전까지는 그 출력으로 돌리면 부칙 신호가 빠진다. 파이썬 `b.laws` 를 쓰면 같다).
 
 ## 빌드
 
@@ -102,6 +108,16 @@ python3 rust/klaw-check/compare.py --synthetic 300 [--date 20261209]
 - **정규식**: `\s` 는 `str.isspace()`(U+001C~U+001F 포함), `\d` 는 isdecimal — klaw-xml 의 파이썬 표로 클래스를 만듭니다.
   `CITE` 는 뒤보기 `(?<![가-힣])` 가 있어 fancy-regex(되짚기, 파이썬과 같은 왼쪽 우선)로, 나머지는 regex 크레이트로 돌립니다.
   `ymd` 의 `(?<!\d)(\d{8})(?!\d)` 는 "10진 글자 연속이 정확히 8자인 첫 자리"로 손으로 찾습니다.
+- **문언 신호 정규식** (`src/signals.rs`): 뒤보기 `(?<!\d)`, `(?<![\d.])`, `(?<![^\s(])`, 앞보기 `(?!\d)`, `(?=\s)`,
+  역참조 `\1` 을 뺀 정규식으로 찾고 조건을 손으로 본 뒤, 어긋나면 그 자리 **한 글자 뒤**에서 다시 찾습니다(파이썬
+  finditer 가 그 자리에서 실패하고 다음 자리로 가는 것과 같다). 뺀 정규식이 한 자리에서 낼 수 있는 일치가 하나뿐이라
+  (기능어들은 첫 글자가 모두 다르고 `\1` 은 공백이 아닌 글자로 시작, 날짜의 `\d{1,2}` 는 뒤가 `.` 이어야 함) 범위도 같습니다.
+  `_SIG_SEQ_SKIP_RX` 의 `$` 는 MULTILINE 이 아니라 "끝 또는 끝 줄바꿈 앞"이라 참거짓만 보는 `\n?\z` 로, `\S` 는 파이썬
+  공백표의 여집합으로 씁니다. `text[max(0, s-30):e+30]`, `text[max(0, s-12):s]` 는 글자 단위.
+  같은 어절 찾기에서 파이썬은 인용 자리를 `"Q"*len`, 표 줄(│ ┃)을 `" "*len` 으로 바꿔 **글자 수**를 지킵니다. 여기서는
+  **바이트 수**까지 지키도록 같은 UTF-8 길이의 대체 글자(인용: Q/Ω/丂/𐀀, 표 줄: 공백/U+00A0/U+3000, 4바이트는 U+00A0 둘)를
+  넣어 찾은 위치를 그대로 원문에 씁니다. 찾기에는 공백인지, `(` 인지, 기능어 글자인지만 쓰이므로 결과가 같습니다.
+  `int()` 는 유니코드 10진 글자도 읽습니다(`20٢٣년`). 항·호 번호 건너뜀의 `n // 1000`, `n % 1000` 은 큰 수도 문자열로.
 - **json.dumps**: 구분자 `", "`·`": "`, `\b`·`\f` 는 짧은 꼴, 나머지 제어 문자는 `\u00XX`, 비ASCII 는 그대로.
 - **detc_check**: lxml `root.iter()` 의 요소마다 `.text`(첫 자식 노드 앞의 글, 주석이 첫 자식이면 없음)를
   `strip()` 해서 태그별로 `"\n"` 과 함께 잇습니다. 이름공간이 있는 태그는 `{ns}이름` 이라 어떤 필드와도 같지 않습니다.
@@ -121,6 +137,22 @@ python3 rust/klaw-check/compare.py --synthetic 300 [--date 20261209]
 | 같은 입력, detc 없이 | 20261209 | 799+88247+78499 | 5.8 s, 470 MB | 2.7 s, 91 MB | 1.9 s, 92 MB |
 | law 5640 + admrul 24367 전부, `--part 0/8` (법령 29512, 인용 157332, 준용 4957) | 20261209 | 2293+157332+154332 | 21.2 s, 1485 MB | 6.1 s, 373 MB | 2.9 s, 374 MB |
 | 같은 입력 | 없음 | 2293+157332+154332 | 14.4 s, 1485 MB | 3.8 s, 373 MB | 2.7 s, 374 MB |
+
+문언 신호(#142)를 옮긴 뒤 다시 견준 값 (develop 병합 뒤, 2026-12-12):
+
+| 입력 | 기준일 | cases | 파이썬 | Rust jobs 1 | Rust jobs 2 | 신호 결함 |
+|---|---|---|---|---|---|---|
+| `tests/samples/*` 합쳐서 | 없음 | 17+27+18 | 0.10 s, 28 MB | 0.00 s, 6 MB | 0.01 s, 7 MB | citeOrder 1, invalidDate 1, paraJump 3, repeatedWord 1 |
+| 합성 300개 | 없음 / 20261209 | 44218 | | | | citeOrder 4181, invalidDate 7073, repeatedWord 6741, paraJump 1383, itemJump 1445 |
+| law + admrul 전부, `--part 0/8` | 없음 | 2546+157356+154436 | 22.1 s, 1486 MB | 5.3 s, 375 MB | | citeOrder 14, invalidDate 1, repeatedWord 2, paraJump 152, itemJump 82 |
+| 같은 입력 | 20261209 | 2546+157356+154436 | 24.1 s, 1486 MB | 5.4 s, 375 MB | 3.8 s, 377 MB | 같음 |
+| law 이름순 2번째마다 2820개, `--part 0/4` + detc 39148개 전부 | 없음 | 814+88247+78499 | 13.7 s, 472 MB | 8.1 s, 99 MB | 4.6 s, 107 MB | citeOrder 9, invalidDate 2, paraJump 3, itemJump 1 |
+
+합성 입력은 신호마다 경계를 밟는 조각(`SIG_FRAGS`)을 조문·항·호·목 본문에 섞고, 법령 절반에 `klawc.text_signals` 로 만든
+`add_signals`(날짜 문자열 셋)를 붙입니다: 건너뛰는 앞말(`별표 2 가목…`, `…법령제120호…`), 뒤보기 경계(`12023년…`, `1.2023. 4. 31.`),
+앞보기 경계(`2023. 4. 31.1`), 유니코드 숫자(`20٢٣년`, 전각 `２`), 자리 표시자(`00일`, `0.`), 같은 어절의 앞 글자(`갑및 및`, `(그 그`,
+파이썬만의 공백 `\x1c`), 인용 가리기(`「및 및」`, `“이 이” 이 이`), 표 줄(`│`, `┃`, 4바이트 글자가 든 표 줄), 항 번호 ①
+보정, 호 번호 0·가지 호.
 
 - 코퍼스 표본의 결함 종류: danglingArticle/Para/Item/Mok, deletedArticle/Para, danglingAnnex, duplicateArticle,
   addendumDangling, delegationUnreceived, junyongCycle(1건, 모음으로 견줌), 기준일로 내린 M.

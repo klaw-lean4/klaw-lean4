@@ -7,6 +7,7 @@
 
 pub mod nonprint;
 pub mod py;
+pub mod signals;
 
 use indexmap::{IndexMap, IndexSet};
 use py::*;
@@ -175,6 +176,9 @@ pub struct LawIn {
     addendum: Value,
     #[serde(default = "empty_str")]
     addendum_date: Value,
+    /// parse_law_xml 이 모든 부칙에서 뽑은 문언 신호 (d, 종류, 내용, 원문 조각) (#142)
+    #[serde(default = "null")]
+    add_signals: Value,
 }
 
 /// klaw-xml parse 출력 한 줄 `{"file", "law", "err"}`
@@ -222,6 +226,8 @@ pub struct Law {
     /// `index(laws)[id]`: 조 번호 → 같은 번호의 사본들 (처음 나온 차례)
     arts: IndexMap<Code, Vec<Art>>,
     add: Option<Addendum>,
+    /// `signal_faults` 가 이 법령에서 내는 결함 (#142)
+    pub signals: Vec<Obj>,
 }
 
 /// `_after(v)`: 기준일보다 뒤인 시행일(9999년 자리 표시자 제외)이면 그 값, 아니면 "".
@@ -327,7 +333,38 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
         }
         Some(ad)
     };
+    let signals = if truthy(&l.context) {
+        Vec::new()
+    } else {
+        let mut sarts = Vec::with_capacity(l.articles.len());
+        for a in &l.articles {
+            let mut paras = Vec::with_capacity(a.paras.len());
+            for p in &a.paras {
+                let mut items = Vec::with_capacity(p.items.len());
+                for it in &p.items {
+                    let mut t = text_of(&it.text)?.to_string();
+                    t.push(' ');
+                    for (k, sb) in it.subs.iter().enumerate() {
+                        if k > 0 {
+                            t.push(' ');
+                        }
+                        t.push_str(text_of(&sb.text)?);
+                    }
+                    items.push((Code::from_value(&it.no)?, t));
+                }
+                paras.push(signals::SPara {
+                    no: Code::from_value(&p.no)?,
+                    deleted: truthy(&p.deleted),
+                    text: text_of(&p.text)?,
+                    items,
+                });
+            }
+            sarts.push(signals::SArt { code: Code::from_value(&a.code)?, deleted: truthy(&a.deleted), text: text_of(&a.text)?, paras });
+        }
+        signals::signal_faults(&l.id, &l.name, &sarts, &l.add_signals)?
+    };
     Ok(Law {
+        signals,
         id: l.id,
         name: l.name,
         context: truthy(&l.context),
