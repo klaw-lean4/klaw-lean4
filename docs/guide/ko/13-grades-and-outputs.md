@@ -50,6 +50,9 @@ keywords:
 |---|---|
 | `summary.json` | 전체 통계: 법령 수, 인용 수, 진단 건수, `roundtrip_checked` / `roundtrip_ok`, 실행 시간 등 |
 | `faults.jsonl` | 구조 검사(`klawc.py`)가 찾은 진단 목록: A(없는·삭제된 인용 등)와 M(준용 순환, 위임 미이행 등) |
+| `case_cites.jsonl` | 판례·법령해석례·행정심판례가 인용한 조문과 이음 상태(#188). 신호 `caseCiteMissing`(M)은 `faults.jsonl`에 |
+| `treaty_cites.jsonl` | 법령이 인용한 조약의 조와 조약 원문에 이은 상태(#188). 신호 `treatyCiteMissing`(M)은 `faults.jsonl`에 |
+| `treaty_norms.jsonl` | 조약 조문을 문장 문법으로 형식화한 결과(#190). 검사에는 쓰지 않음 |
 | `coverage.json` | 문장층 통계: 단위·위계·문형별 IR 비율, 실패 이유별 개수, 정의어 앞선 사용·미사용 정의 수 등 |
 | `conflicts.jsonl` | 규범 충돌 후보 (B·C 등급). 각각 `lean` 정리 이름, `cover` 판정, `pair_group` 번호 포함 |
 | `conflict_groups.jsonl` | `conflicts.jsonl`을 조문 쌍 단위로 묶은 표. n번째 줄이 `pair_group` n |
@@ -63,7 +66,7 @@ keywords:
 | `brackets.jsonl` | 누진 구간표 형식화 결과와 `bracketGap`(A)·`bracketJump`(M) |
 | `caps.jsonl` | 위임 한도 짝짓기 결과와 위반 여부 |
 | `incremental.json` | `--incremental` 실행 시 바뀐 법령과 다시 볼 법령 목록 |
-| `build_stages.json` | `klawc.py` 단계별 실행 시간과 중단·완료 상태 |
+| `build_stages.json` | `klawc.py` 단계별 실행 시간, 중단·완료 상태, 단계가 끝난 뒤의 메모리(`mem`: 주 프로세스 RSS·최고 RSS, 작업자 최고 RSS, cgroup 현재·최고치)와 cgroup 상한. 단계마다 다시 쓰므로 메모리 부족으로 죽어도 `running`이 죽은 단계를 가리킵니다 |
 | `build_status.json` | `kbuild.py` 전체·부분 빌드의 계획, 명령, 종료 코드, 실행 결과 |
 | `source_audit.json` | 전체 빌드에서 발견한 원문 유형별 카탈로그·본문·목록 수, XML 유효성·루트 태그·텍스트 규모·본문 누락 및 규범 분석 범위 |
 | `check_symbols.json` | `Checks/`의 원자 번호·행위 번호 ↔ 원문 문구 대응표 |
