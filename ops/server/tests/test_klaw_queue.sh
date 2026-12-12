@@ -1,36 +1,71 @@
 #!/usr/bin/env bash
-# klaw-queue 옵션 해석과 런타임 환경 시험 (#176). 실제 일은 돌리지 않는다: systemd-run 을 가짜로 바꾼다.
+# klaw-queue 시험: 옵션·환경(#176), 끊김(#183), 겹쳐 돌리기와 옛 klaw-queue 와의 공존(#241).
+# 실제 무거운 일은 돌리지 않는다: systemd-run 을 가짜로 바꾸고 sleep 만 돌린다.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 Q="$HERE/../bin/klaw-queue"
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/bin"
-cat > "$T/bin/systemd-run" <<'SH'
+cat > "$T/bin/systemd-run" <<'SH2'
 #!/usr/bin/env bash
-echo "XDG=$XDG_RUNTIME_DIR BUS=$DBUS_SESSION_BUS_ADDRESS" > "$FAKE_OUT"
+echo "XDG=$XDG_RUNTIME_DIR BUS=$DBUS_SESSION_BUS_ADDRESS ARGS=$*" > "$FAKE_OUT"
 while [ "$1" != "--" ]; do shift; done; shift; exec "$@"
-SH
-chmod +x "$T/bin/systemd-run"
+SH2
+printf '#!/bin/sh\nexit 0\n' > "$T/bin/systemctl"
+chmod +x "$T/bin/"*
 export PATH="$T/bin:$PATH" QUEUE_LOCK="$T/lock" KLAW_QUEUE_ENV=/dev/null FAKE_OUT="$T/env.txt"
+export QUEUE_BUDGET_MEM=1G QUEUE_MEM=1G QUEUE_CPUS=8
 fail=0
-# --help: 사용법, 0, 잠금 정보를 남기지 않음
-bash "$Q" --help 2>/dev/null; [ $? -eq 0 ] || { echo "FAIL --help 종료 코드"; fail=1; }
-[ ! -s "$T/lock.holder" ] || { echo "FAIL --help 가 줄에 섬"; fail=1; }
-# 모르는 옵션: 2
-bash "$Q" --bogus true 2>/dev/null; [ $? -eq 2 ] || { echo "FAIL 모르는 옵션"; fail=1; }
-# 런타임 환경이 비어도 채워서 부름
-env -u XDG_RUNTIME_DIR -u DBUS_SESSION_BUS_ADDRESS bash "$Q" --name t -- true 2>/dev/null || { echo "FAIL 실행"; fail=1; }
-grep -q "XDG=/run/user/$(id -u) BUS=unix:path=/run/user/$(id -u)/bus" "$T/env.txt" || { echo "FAIL 환경: $(cat "$T/env.txt")"; fail=1; }
-# 이미 있는 값은 그대로
-XDG_RUNTIME_DIR=/x DBUS_SESSION_BUS_ADDRESS=unix:path=/y bash "$Q" -- true 2>/dev/null
-grep -q "XDG=/x BUS=unix:path=/y" "$T/env.txt" || { echo "FAIL 기존 환경 유지"; fail=1; }
-# 기다리던 flock 이 끊기면(#183): 75 로 끝나고, 일을 돌리지 않고, 잠금 정보를 덮어쓰지 않음
-mkdir -p "$T/bin2"; cp "$T/bin/systemd-run" "$T/bin2/"
-printf '#!/usr/bin/env bash\nexit 1\n' > "$T/bin2/flock"; chmod +x "$T/bin2/flock"   # -n 은 바쁨, 기다림은 끊김
-echo "앞의 일" > "$T/lock.holder"; rm -f "$T/env.txt"
-PATH="$T/bin2:$PATH" bash "$Q" --name 끊김 -- true 2>/dev/null; rc=$?
-[ $rc -eq 75 ] || { echo "FAIL 끊긴 flock 종료 코드 $rc"; fail=1; }
-[ ! -e "$T/env.txt" ] || { echo "FAIL 끊긴 flock 뒤에 일을 돌림"; fail=1; }
-grep -qx "앞의 일" "$T/lock.holder" || { echo "FAIL 잠금 정보를 덮어씀: $(cat "$T/lock.holder")"; fail=1; }
+bad() { echo "FAIL $*"; fail=1; }
+reset() { rm -rf "$T"/lock* "$T"/ev; : > "$T/ev"; }
+job() { echo "echo s$1 >> $T/ev; sleep $2; echo e$1 >> $T/ev"; }
+events() { tr '\n' ' ' < "$T/ev"; }
+
+"$Q" --help 2>/dev/null || bad "--help 종료 코드"
+[ ! -e "$T/lock.wait" ] || bad "--help 가 줄에 섬"
+"$Q" --bogus true 2>/dev/null; [ $? -eq 2 ] || bad "모르는 옵션"
+"$Q" --mem 많이 -- true 2>/dev/null; [ $? -eq 2 ] || bad "잘못된 크기"
+env -u XDG_RUNTIME_DIR -u DBUS_SESSION_BUS_ADDRESS "$Q" --name t -- true 2>/dev/null || bad "실행"
+grep -q "XDG=/run/user/$(id -u) BUS=unix:path=/run/user/$(id -u)/bus" "$T/env.txt" || bad "환경: $(cat "$T/env.txt")"
+XDG_RUNTIME_DIR=/x DBUS_SESSION_BUS_ADDRESS=unix:path=/y "$Q" --mem 64M -- true 2>/dev/null
+grep -q "XDG=/x BUS=unix:path=/y" "$T/env.txt" || bad "기존 환경 유지"
+grep -q "MemoryMax=67108864 -p MemorySwapMax=0" "$T/env.txt" || bad "메모리 상한"
+"$Q" -- sh -c 'exit 7' 2>/dev/null; [ $? -eq 7 ] || bad "종료 코드 전달"
+[ "$("$Q" --status)" = "비어 있음" ] || bad "끝난 뒤 상태: $("$Q" --status)"
+
+# 자리가 있으면 겹친다
+reset
+"$Q" --mem 64M --cpu 1 --name a -- sh -c "$(job a 4)" & "$Q" --mem 64M --cpu 1 --name b -- sh -c "$(job b 4)" 2>/dev/null & wait
+case "$(events)" in "sa sb "*|"sb sa "*) ;; *) bad "겹치지 않음: $(events)" ;; esac
+# 합이 예산을 넘거나(메모리), 무거운 일끼리거나, 측정이면 겹치지 않는다
+for o in "--mem 600M --name a|--mem 600M --name b" "--mem 64M --name 코퍼스1|--mem 64M --name 코퍼스2" "--mem 64M --name 측정|--mem 64M --name b"; do
+  reset
+  # shellcheck disable=SC2086
+  "$Q" --cpu 1 ${o%|*} -- sh -c "$(job a 2)" 2>/dev/null & sleep 1
+  # shellcheck disable=SC2086
+  "$Q" --no-wait --cpu 1 ${o#*|} -- true 2>/dev/null; [ $? -eq 75 ] || bad "--no-wait 가 75 가 아님: $o"
+  # shellcheck disable=SC2086
+  "$Q" --cpu 1 ${o#*|} -- sh -c "$(job b 0)" 2>/dev/null; wait
+  [ "$(events)" = "sa ea sb eb " ] || bad "겹침($o): $(events)"
+done
+# 감싼 프로세스가 죽어도 일이 끝날 때까지 자리를 차지한다
+reset
+"$Q" --mem 600M --name a -- sh -c "$(job a 4)" 2>/dev/null & P=$!; sleep 1.5; kill -9 $P; wait 2>/dev/null
+"$Q" --mem 600M --name b -- sh -c "$(job b 0)" 2>/dev/null
+[ "$(events)" = "sa ea sb eb " ] || bad "주인이 죽은 일과 겹침: $(events)"
+# 기다리다 끊기면 일을 돌리지 않고 표를 지운다 (#183)
+reset
+"$Q" --mem 600M --name a -- sh -c "$(job a 4)" 2>/dev/null & sleep 1
+"$Q" --mem 600M --name b -- sh -c "$(job b 0)" 2>/dev/null & P=$!; sleep 1; kill $P; wait $P; [ $? -eq 143 ] || bad "끊김 종료 코드"
+[ -z "$(ls "$T/lock.wait")" ] || bad "끊긴 일의 표가 남음"
+wait; [ "$(events)" = "sa ea " ] || bad "끊긴 일을 돌림: $(events)"
+# 멈춤 표시
+echo 시험 > "$T/lock.pause"; "$Q" --no-wait -- true 2>/dev/null; [ $? -eq 75 ] || bad "멈춤 표시를 무시함"; rm "$T/lock.pause"
+# 배타 잠금을 쓰는 도구(옛 klaw-queue, 자동 빌드)와 겹치지 않는다
+reset
+flock "$T/lock" sh -c "$(job x 3)" & sleep 1
+"$Q" --mem 64M --name b -- sh -c "$(job b 2)" 2>/dev/null & sleep 4
+flock "$T/lock" sh -c "$(job y 0)"; wait
+[ "$(events)" = "sx ex sb eb sy ey " ] || bad "배타 잠금과 겹침: $(events)"
 [ $fail -eq 0 ] && echo "klaw-queue 시험 ok"
 exit $fail

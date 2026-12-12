@@ -10,3 +10,7 @@ import KLawC.Core.Bracket
 import KLawC.Core.Equiv
 import KLawC.Core.Cap
 import KLawC.Core.Mirror
+import KLawC.Core.Calendar
+import KLawC.Core.Quorum
+import KLawC.Core.Deleg
+import KLawC.Core.Period

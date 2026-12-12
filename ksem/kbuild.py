@@ -28,6 +28,8 @@ sys.path.insert(0, HERE)
 
 CORPORA_LAW = ("law", "admrul")   # 법률·시행령·시행규칙, 행정규칙: 한 빌드로 함께 본다(위계 사이 검사)
 CORPUS_ORDIN = "ordin"            # 자치법규: 법률 빌드를 문맥으로 따로 본다
+CORPORA_CASES = ("prec", "expc", "decc")  # 판례·법령해석례·행정심판례: 법률 빌드의 인용 대조층 (#188)
+CORPUS_TRTY = "trty"                      # 조약: 법률·자치법규 빌드의 코퍼스 밖 조약 인용을 조약 원문에 잇는다 (#188)
 _SUFFIX_PARENTS = ((" 시행규칙", (" 시행령", "")), (" 시행령", ("",)))
 
 
@@ -249,6 +251,25 @@ def ordin_shards(files_by_region, limit):
     return [sorted(sh[1]) for sh in shards]
 
 
+_SHARD_DIR_RX = re.compile(r"^p\d{2}$")
+
+def clear_stale_ordin(ordin_out, shards):
+    """자치법규 출력 폴더에서 이번 실행 방식과 맞지 않는 옛 산출물을 지운다 (#247 리뷰).
+    조각으로 돌면 위에 남은 나누지 않은 실행의 파일(summary.json 등)을, 나누지 않으면 pNN 조각 폴더를 지운다.
+    auto_build._corpus_metrics 는 ordin/summary.json 이 있으면 조각을 보지 않으므로 둘이 함께 남으면 옛 숫자를 읽는다."""
+    if not os.path.isdir(ordin_out):
+        return
+    for name in os.listdir(ordin_out):
+        p = os.path.join(ordin_out, name)
+        if _SHARD_DIR_RX.match(name) and os.path.isdir(p):
+            if name not in shards:
+                shutil.rmtree(p)
+        elif shards:
+            if os.path.isdir(p) and not os.path.islink(p):
+                shutil.rmtree(p)
+            else:
+                os.remove(p)
+
 def stage_ordin_shards(ordin, out, limit):
     """자치법규를 시·도 묶음 조각으로 나눠 OUT/ordin-stage/pNN 에 심볼릭 링크로 모은다. 조각이 하나면 [] (나누지 않음).
     같은 파일은 실행마다 같은 경로에 놓여 klawc --incremental 의 파일 해시 비교가 그대로 맞는다."""
@@ -280,6 +301,9 @@ def cmd_full(a):
     date = a.date or snap_date(snap)
     extra = ["--incremental"] + (["--date", date] if date else [])
     detc = corpus_dir(snap, "detc") if a.detc else None
+    # 판례·법령해석례·행정심판례: 인용 대조층 (#188). 스냅샷에 있는 것만
+    cases = [d for d in (corpus_dir(snap, c) for c in CORPORA_CASES) if d] if getattr(a, "cases", True) else []
+    trty = corpus_dir(snap, CORPUS_TRTY) if getattr(a, "trty", True) else None
     source_types = sorted(
         name for name in os.listdir(snap)
         if os.path.isdir(os.path.join(snap, name))
@@ -295,6 +319,8 @@ def cmd_full(a):
         "law": law_dirs,
         "ordin": ordin,
         "detc": detc,
+        "cases": cases,
+        "trty": trty,
         "source_types": source_types,
     }
     if a.dry_run:
@@ -317,24 +343,34 @@ def cmd_full(a):
         audit_command += ["--semantic-scope", "ordin"]
     if detc:
         audit_command += ["--semantic-scope", "detc"]
+    for c in CORPORA_CASES:
+        if cases and corpus_dir(snap, c):
+            audit_command += ["--semantic-scope", c]
+    if trty:
+        audit_command += ["--semantic-scope", CORPUS_TRTY]
+    textra = ["--trty", trty] if trty else []
     run.step("all-source-xml-audit", audit_command)
     law_out = os.path.join(a.out, "law")
-    run.step("law+admrul", klawc_cmd(law_dirs, law_out, a, extra=extra + (["--detc", detc] if detc else [])))
+    run.step("law+admrul", klawc_cmd(law_dirs, law_out, a, extra=extra + (["--detc", detc] if detc else [])
+                                                  + (["--cases", ",".join(cases)] if cases else []) + textra
+                                                  + (["--trty-norms"] if trty else [])))  # 조약 형식화는 법률 빌드에서 한 번만
     ordin_outs = []
     if ordin and not a.law_only:
         # 자치법규가 많으면 시·도 묶음 조각마다 따로 돈다. 다른 조각은 문맥(--context)으로 주어 조각 사이 인용도 풀린다.
         # 표본에서 조각 결과를 합치면 나누지 않은 실행과 줄 단위로 같았다(#178, equiv.jsonl 은 조각마다 같은 줄이 반복)
         shard_dirs = stage_ordin_shards(ordin, a.out, getattr(a, "ordin_shard_max", ORDIN_SHARD_MAX))
+        if not getattr(a, "dry_run", False):
+            clear_stale_ordin(os.path.join(a.out, "ordin"), [os.path.basename(d) for d in shard_dirs])
         if shard_dirs:
             run.status["ordin_shards"] = [os.path.basename(d) for d in shard_dirs]
             for d in shard_dirs:
                 o = os.path.join(a.out, "ordin", os.path.basename(d))
                 ctx = law_dirs[:1] + [x for x in shard_dirs if x != d]
-                run.step(f"ordin {os.path.basename(d)}", klawc_cmd([d], o, a, context=ctx, extra=extra))
+                run.step(f"ordin {os.path.basename(d)}", klawc_cmd([d], o, a, context=ctx, extra=extra + textra))
                 ordin_outs.append(o)
         else:
             o = os.path.join(a.out, "ordin")
-            run.step("ordin", klawc_cmd([ordin], o, a, context=law_dirs[:1], extra=extra))
+            run.step("ordin", klawc_cmd([ordin], o, a, context=law_dirs[:1], extra=extra + textra))
             ordin_outs.append(o)
     if a.lake and not a.no_lean:
         lake_step(run, os.path.join(law_out, "lean"))
@@ -404,6 +440,18 @@ def main(argv=None):
                 action=argparse.BooleanOptionalAction,
                 default=True,
                 help="헌재결정례(detc)를 규범과 대조 (기본: 스냅샷에 있으면 실행)",
+            )
+            p.add_argument(
+                "--trty",
+                action=argparse.BooleanOptionalAction,
+                default=True,
+                help="조약 원문 대조 (#188, 기본: 스냅샷에 있으면 실행)",
+            )
+            p.add_argument(
+                "--cases",
+                action=argparse.BooleanOptionalAction,
+                default=True,
+                help="판례·법령해석례·행정심판례 인용 대조 (#188, 기본: 스냅샷에 있으면 실행)",
             )
         else:
             p.add_argument("--base", required=True, help="기준 전체 빌드 출력(OUT/law 또는 OUT/ordin)")

@@ -4,10 +4,12 @@ order: 7
 lang: en
 title: Structural Checks
 summary: Missing or deleted citations, duplicate articles, unreceived delegations, junyong cycles, addenda signals, Constitutional Court cross-checks, and how Ref.ok / Ref.ok_sound verify linker output in Lean.
-updated: 2026-12-11
-basis_commit: 4501abe3d28b
+updated: 2026-12-12
+basis_commit: eca5ec68aff8
 sources:
   - ksem/klawc.py
+  - ksem/kcase.py
+  - ksem/ktrty.py
   - lean/KLawC/Core/Refs.lean
   - compiler/resolve.py
   - ksem/merge_report.py
@@ -39,6 +41,12 @@ Structural checks inspect only article numbers and citation links—no sentence 
 | `copySplit` | M | Multiple copies of an article split para/item/mok conditions across copies |
 | `delegationUnreceived` | M | Act delegates to Presidential Decree, which never cites "Act Art. N" |
 | `addendumDateClash` | M | Recent addendum assigns two different effective dates to the same article |
+| `citeOrder` | M | A citation whose units do not descend Article > Paragraph > Subparagraph > Item ("Para. 9 Para. 3"); annex structure and document numbers excluded |
+| `invalidDate` | M | A date not on the calendar ("June 31, 2008"), also in every addendum; closed by `decide` on `Calendar.Date.valid` in `Dates.lean` |
+| `effectiveDate` | M | The date set by this version's own addendum ("from the day six months have elapsed since promulgation", "from the day of promulgation", an explicit date) differs from the effective date in the statute metadata. Elapsed periods follow Civil Act Articles 157, 159 and 160; `Periods.lean` closes `elapsedDay … ≠ …` by `decide`. Amendments by another act are skipped; provisos (`proviso`), metadata equal to the promulgation date (`meta_is_prom`) and matches when the first day is counted (`first_day_counted`) are marked, not judged. Explicit-date mismatches get no theorem (nothing is computed); effective date 9999-12-31 (unknown) is skipped |
+| `validityExpired` | M | "Effective for two years from promulgation" ended before the basis date (`--date`) under both readings of whether the first day counts (`∀ z : Bool`) |
+| `repeatedWord` | M | A function word repeated ("이 이", "및 및"); quotes, table lines and spacing questions excluded |
+| `paraJump` / `itemJump` | M | Paragraph or subparagraph numbers in the source XML do not run 1, 2, … (branch numbers ignored); stated as a fact about the XML |
 | `junyongCycle` | M | Cycle in paragraph-level *junyong* (mutatis mutandis) graph |
 
 Grade A means the Lean kernel checked the structural table; Grade M means a mechanical signal, not a proved defect.
@@ -66,3 +74,5 @@ A Grade A finding proves that **given the parsed article table and resolved addr
 - **`delegationUnreceived` (M)**: An Act says "prescribed by Presidential Decree", but the Decree never cites `Act Art. N`. Grade M because the Decree might implement the matter without an explicit citation. Delegation chains are also analyzed via dominator trees (`analysis.dominators`).
 - **`junyongCycle` (M)**: Iterative Tarjan SCC (`klawc.tarjan`) on the **paragraph-level** *junyong* graph (avoiding false 2-node self-cycles when Art. 6(2) cites "Art. 6"). Example verified against source text: Anti-Corruption & Civil Rights Commission directive Art. 25(5) ↔ Art. 31.
 - **`detc_check` (`--detc`)**: Cross-checks Constitutional Court decisions against current XMLs to flag still-present unconstitutional/nonconforming provisions (`unconstitutionalAmendedAfter` tracked separately if amended after decision).
+- **`kcase.case_check` (`--cases`, #188)**: Links the articles cited by court precedents (`참조조문`, law names written without 「」), legal interpretations (`안건명`, `질의요지`) and administrative appeal decisions (`재결요지`, `이유`) to the statute corpus; on by default in `kbuild full`. These documents apply or interpret law, so no norm IR is built and their outcomes are not used. Output: `case_cites.jsonl` (link state `live`/`deleted`/`absent`/`unlinked`/`ambiguous`) and `summary.json` → `cases`. The only signal, `caseCiteMissing` (M), fires when the document date is on or after the current version's effective date and the cited article is absent or deleted in that version; earlier documents count as `missing_version_unknown`, citations of a former version ("구 …법") as `missing_old_version`.
+- **`ktrty.treaty_check` (`--trty`, #188)**: Treaties have the force of domestic law (Constitution Art. 6(1)) but are not in the statute corpus, so a statute's citation of 「…협약」 제N조 stays an out-of-corpus citation. This layer splits each treaty's `[본문]` (or the whole text minus the proclamation and treaty-number blocks) into articles at line-initial "제N조" headings, skipping in-text references ("제3조의 규정은", "제2조 내지 제5조") and stopping where numbering restarts at 제1조 (annexes, protocols). Out-of-corpus citations whose name has a treaty form and matches a treaty title exactly (spaces and middle dots normalized) are linked to that treaty's article. Output: `treaty_cites.jsonl` and `summary.json` → `treaties`. The signal `treatyCiteMissing` (M) fires only when the treaty body has at least three articles numbered continuously from 제1조 and the cited article is not among them; treaties whose text is only in an attachment count as `unverifiable`. With `--trty-norms` (on in the statute build of `kbuild full`), clauses of treaties with continuous articles go through the same sentence grammar as statutes; line-initial "1.", "가." and "(1)"/"1)" become paragraphs, items and sub-items when numbered in order. Output: `treaty_norms.jsonl` and `summary.json` → `treaties.norms`. Treaties have no hierarchy level yet (#190), so these records are not fed to the conflict or quantity checks.

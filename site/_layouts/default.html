@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+{%- assign lang = page.lang | default: "ko" | slice: 0, 2 -%}
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  {% seo %}
+  {%- if page.alternate %}
+  <link rel="alternate" hreflang="{% if lang == 'en' %}ko{% else %}en{% endif %}" href="{{ page.alternate | absolute_url }}">
+  <link rel="alternate" hreflang="{{ lang }}" href="{{ page.url | absolute_url }}">
+  {%- endif %}
+  <meta name="theme-color" content="#1f2a44">
+  <link rel="icon" href="{{ '/assets/img/logo.svg' | relative_url }}" type="image/svg+xml">
+  <link rel="stylesheet" href="{{ '/assets/css/site.css' | relative_url }}">
+  <link rel="sitemap" type="application/xml" href="{{ '/sitemap.xml' | relative_url }}">
+</head>
+<body>
+  <a class="skip" href="#main">{% if lang == 'en' %}Skip to content{% else %}본문으로 건너뛰기{% endif %}</a>
+  <header class="top">
+    <div class="wrap top-row">
+      <a class="brand" href="{{ '/' | relative_url }}">
+        <img src="{{ '/assets/img/logo.svg' | relative_url }}" alt="" width="28" height="28">
+        <span>klaw-lean4</span>
+      </a>
+      <nav aria-label="{% if lang == 'en' %}Site{% else %}사이트{% endif %}">
+        <ul>
+          {%- for item in site.nav %}
+          {%- assign here = false -%}
+          {%- if page.url == item.url -%}{%- assign here = true -%}{%- endif %}
+          <li><a href="{{ item.url | relative_url }}"{% if here %} aria-current="page"{% endif %}>{{ item.title }}</a></li>
+          {%- endfor %}
+          <li><a href="{{ site.repo_url }}">GitHub</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="wrap">
+    {{ content }}
+  </main>
+
+  <footer class="bottom">
+    <div class="wrap">
+      {%- assign g = site.data.generated.meta %}
+      <p>
+        {% if lang == 'en' %}Code{% else %}코드{% endif %} <code>v{{ g.version | default: "?" }}</code>
+        · {% if lang == 'en' %}data snapshot{% else %}데이터 스냅샷{% endif %} <code>{{ g.snapshot | default: "?" }}</code>
+        · {% if lang == 'en' %}site built from{% else %}사이트 빌드 커밋{% endif %} <a href="{{ site.repo_url }}/commit/{{ g.commit }}"><code>{{ g.commit | slice: 0, 7 }}</code></a>
+      </p>
+      <p>
+        <a href="{{ site.repo_url }}/blob/main/LICENSE">Apache License 2.0</a>
+        · {% if lang == 'en' %}Statute texts are not in the repository; they are fetched from the law.go.kr Open API.{% else %}법령 원문은 저장소에 없고 law.go.kr Open API로 받습니다.{% endif %}
+      </p>
+    </div>
+  </footer>
+  {%- if page.mermaid %}
+  <script type="module">
+    import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+    mermaid.initialize({ startOnLoad: true, theme: matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "neutral" });
+  </script>
+  {%- endif %}
+</body>
+</html>

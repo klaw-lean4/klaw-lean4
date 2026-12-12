@@ -106,14 +106,18 @@ queue_check "컴파일러 단위 시험" bash -c 'cd compiler && exec python3 te
 queue_check "과태료 추출 시험" python3 ksem/kfine.py
 queue_check "수치 산술 시험" python3 -I ksem/karith.py
 queue_check "개정문 병합 시험" python3 -I ksem/kamend.py
+queue_check "개정 영향 자체 시험" python3 -I ksem/kamend_impact.py
+queue_check "개정 영향 회귀 시험" python3 -I tests/test_kamend_impact.py
 queue_check "규범 충실도 시험" python3 -I ksem/fidelity.py
 queue_check "합성 견본 벤치마크" python3 -I tests/test_benchmark.py
+queue_check "빌드 단계 분리 시험" python3 -I tests/test_build_stages.py
 queue_check "성능 동치 시험" python3 -I tests/test_perf_equiv.py
 queue_check "세율 구간 시험" python3 -I ksem/ktax.py
 queue_check "세율표 함수 동치 자체 시험" python3 -I ksem/kequiv.py
 queue_check "세율표 함수 동치 회귀 시험" python3 -I tests/test_kequiv.py
 queue_check "과태료 상한 시험" python3 ksem/kcap.py
 queue_check "국세·지방세 위치 대응 시험" python3 ksem/kmirror.py
+queue_check "특칙·원칙 비율 요건 대조 시험" python3 -I tests/test_kquorum.py
 queue_check "실법령 변이 시험 도구" python3 -I tests/test_mutation_survey.py
 wait_checks
 phase_end
@@ -168,7 +172,7 @@ python3 scripts/render_review.py --diff "$out" "$out" --out "$out/DIFF.md" > "$o
   || { cat "$out/diff.log"; record_failure "스냅샷 차이 보고서"; }
 phase_end
 
-phase_start "6b. 세법 견본: 누진 구간표, 위임 한도, 국세↔지방 위치 대응"
+phase_start "6b. 세법 견본: 누진 구간표, 위임 한도, 위임 근거 대조, 국세↔지방 위치 대응"
 tx="$tmp_root/tax"
 mkdir -p "$tx"
 python3 ksem/klawc.py all --raw tests/samples/sample_tax --out "$tx" --no-sem > "$tx/log.txt" 2>&1 \
@@ -177,15 +181,39 @@ bash scripts/lake_gate.sh "$tx/lean" "$tx/lake.txt" KLawC/Shards || record_failu
 python3 -I -c "
 import json, sys
 ts = [json.loads(l) for l in open(sys.argv[1], encoding='utf-8')]
-fs = [f for t in ts for f in t['faults']]
-assert len(ts) == 2 and all(t['rows'] and not t['failed'] for t in ts), ts
-assert [(f['kind'], f['grade'], f['at']) for f in fs] == [('bracketJump', 'M', 200000000)], fs
-" "$tx/brackets.jsonl" || record_failure "견본 구간표 (정상 1개 통과, 2억원 경계 불일치 1건 M)"
+assert all(t['rows'] and not t['failed'] for t in ts), ts
+box = [t for t in ts if t.get('form') != 'items']
+fs = [(f['kind'], f['grade'], f.get('at')) for t in box for f in t['faults']]
+assert len(box) == 2 and fs == [('bracketJump', 'M', 200000000)], fs
+items = sorted((t['para'], t['step'], [(f['kind'], f['grade'], f.get('at')) for f in t['faults']]) for t in ts if t.get('form') == 'items')
+assert items == [(1, False, []), (2, False, [('bracketJump', 'M', 10000000)]), (3, True, [('bracketGap', 'A', None)]), (4, True, [])], items
+" "$tx/brackets.jsonl" || record_failure "견본 구간표 (상자 표: 정상 1개, 2억원 경계 불일치 1건 M / 각 호 꼴: 정상 2개, 1천만원 경계 불일치 M, 1천만원 빈 점 A)"
+grep -q "theorem L000031_t0_ok" "$tx/lean/KLawC/Brackets/L000031.lean" && grep -q "theorem L000031_t2_gap_0" "$tx/lean/KLawC/Brackets/L000031.lean" \
+  || record_failure "각 호 꼴 구간표 정리 생성"
 python3 -I -c "
 import json, sys
 cs = [json.loads(l) for l in open(sys.argv[1], encoding='utf-8')]
-assert [(c['what'], c['ok']) for c in cs] == [('비율', False), ('금액', True)], cs
+assert [(c['what'], c['ok']) for c in cs if c.get('form') != 'assign'] == [('비율', False), ('금액', True)], cs
 " "$tx/caps.jsonl" || record_failure "견본 위임 한도 (비율 40% > 한도 30% 1건만 위반)"
+python3 -I -c "
+import json, sys
+ds = [json.loads(l) for l in open(sys.argv[1], encoding='utf-8')]
+got = [(d['dec_name'], d['loc'], d['verdict'], d['grade'], d['spelling'], d['wit_loc']) for d in ds]
+assert got == [('시험세법 시행령', '제3조제1항', 'exact', '', False, ''), ('시험세법 시행령', '제3조제2항', 'exact', '', False, ''),
+               ('시험위임법 시행령', '제2조제1항', 'exact', '', False, ''),
+               ('시험위임법 시행령', '제2조제2항제1호', 'misplaced', 'M', False, '제2조제2항제2호'),
+               ('시험위임법 시행령', '제3조', 'noDeleg', 'A', False, ''),
+               ('시험위임법 시행령', '제4조제1항', 'drift', '', True, ''), ('시험위임법 시행령', '제4조제1항', 'drift', 'M', False, ''),
+               ('시험위임법 시행규칙', '제4조제1항', 'exact', '', False, ''), ('시험위임법 시행규칙', '제4조제2항', 'noDeleg', 'A', False, '')], got
+" "$tx/deleg.jsonl" || record_failure "견본 위임 근거 대조 (일치 4, 다른 위치 1, 문언 차이 1, 표기 차이 1, 위임 문언 없음 2)"
+[ "$(grep -c "by decide +kernel" "$tx/lean/KLawC/Delegs.lean")" = 4 ] && grep -q "noDeleg_sound d3 v3" "$tx/lean/KLawC/Delegs.lean" \
+  || record_failure "위임 근거 대조 정리 생성"
+python3 -I -c "
+import json, sys
+cs = [json.loads(l) for l in open(sys.argv[1], encoding='utf-8') if json.loads(l).get('form') == 'assign']
+assert [(c['what'], c['upper'], c['ok']) for c in cs] == [('직장가입자의 보험료율', True, True), ('지역가입자의 보험료율', True, False),
+    ('재해부담금의 금액', False, True), ('재해부담금의 금액', True, True)], cs
+" "$tx/caps.jsonl" || record_failure "견본 따옴표 없는 위임 한도 ('법 …에 따른 W은 V로 한다', 지역 보험료율 7.19% > 5% 1건만 위반)"
 grep -q "theorem over_0" "$tx/lean/KLawC/Caps.lean" && grep -q "theorem kept_ok" "$tx/lean/KLawC/Caps.lean" \
   || record_failure "위임 한도 정리 생성"
 python3 -I -c "
@@ -202,6 +230,36 @@ grep -q "theorem kept_ok" "$tx/lean/KLawC/Mirrors.lean" && [ "$(grep -c "theorem
   || record_failure "국세 대응 정리 생성"
 grep -q "theorem L000009_t0_ok" "$tx/lean/KLawC/Brackets/L000009.lean" && grep -q "theorem L000009_t1_jump_0" "$tx/lean/KLawC/Brackets/L000009.lean" \
   || record_failure "구간표 정리 생성"
+phase_end
+
+phase_start "6ba. 국세 개정의 지방세 반영 견본"
+am="$tmp_root/amend"
+mkdir -p "$am"
+python3 ksem/klawc.py all --raw tests/samples/amend --out "$am" --no-sem > "$am/log.txt" 2>&1 \
+  || { cat "$am/log.txt"; record_failure "개정 영향 견본 생성"; }
+bash scripts/lake_gate.sh "$am/lean" "$am/lake.txt" KLawC/Shards || record_failure "개정 영향 생성 프로젝트"
+python3 -I -c "
+import json, sys
+xs = [json.loads(l) for l in open(sys.argv[1], encoding='utf-8')]
+assert [x['status'] for x in xs] == ['follows', 'stale', 'no_pair'], xs
+" "$am/amend_impact.jsonl" || record_failure "개정 영향의 정확한 분류 집합"
+grep -q "theorem new_relation_unmatched_0" "$am/lean/KLawC/AmendImpact.lean" \
+  && grep -q "theorem mismatches_wf" "$am/lean/KLawC/AmendImpact.lean" \
+  || record_failure "개정 영향 불대응 정리 생성"
+phase_end
+
+phase_start "6bc. 특칙·원칙 결의·보유 비율 요건 견본"
+qu="$tmp_root/quorum"
+mkdir -p "$qu"
+python3 ksem/klawc.py all --raw tests/samples/sample_quorum --out "$qu" --no-sem > "$qu/log.txt" 2>&1 \
+  || { cat "$qu/log.txt"; record_failure "비율 요건 견본 생성"; }
+bash scripts/lake_gate.sh "$qu/lean" "$qu/lake.txt" KLawC/Shards || record_failure "비율 요건 생성 프로젝트"
+python3 -I -c "
+import json, sys
+ps = [json.loads(l) for l in open(sys.argv[1], encoding='utf-8')]
+assert [p['relation'] for p in ps] == ['narrower', 'same', 'wider', 'wider', 'apart'], ps
+" "$qu/quorum.jsonl" || record_failure "견본 비율 요건 관계 (좁음·같음·넓음 2·비교 불가)"
+[ "$(grep -c '^theorem' "$qu/lean/KLawC/Quorums.lean")" = 10 ] || record_failure "비율 요건 정리 생성"
 phase_end
 
 phase_start "6bb. 국세·지방세 세율표 함수 동치 견본"
@@ -245,6 +303,8 @@ else
       grep -q '^theorem ' "$f" || record_failure "$(basename "$f") 에 정리가 없음"
     done
   done
+  # 시행일 계산(민법 제157조·제160조): law_K_eff.xml 의 어긋남이 Periods.lean 정리로 나와 빌드에 들어갔는지
+  grep -q '^theorem p_000091_' "$outc/lean/KLawC/Periods.lean" 2>/dev/null || record_failure "견본에서 Periods.lean 정리가 생성되지 않음"
 fi
 phase_end
 

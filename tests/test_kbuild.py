@@ -1,4 +1,5 @@
 """전체·부분 빌드 시험 (#78). 실행: python3 -I tests/test_kbuild.py"""
+from pathlib import Path
 import json, os, shutil, subprocess, sys, tempfile
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, os.path.join(ROOT, "ksem"))
@@ -80,7 +81,7 @@ with tempfile.TemporaryDirectory() as d:
                    check=True, capture_output=True)
     assert json.load(open(os.path.join(base, "state.json"), encoding="utf-8"))["files_sha256"] is None
     edges, meta, _ = K.load_base(base)
-    assert sorted(meta) == ["000001", "000002", "000003", "000004"], sorted(meta)
+    assert sorted(meta) == ["000001", "000002", "000003", "000004", "000007"]  # law_G.xml(000007)은 d4b813b 에서 더해진 견본, sorted(meta)
     assert os.path.basename(meta["000001"]["file"]) == "law_A.xml", meta["000001"]
 # 자치법규 조각 (#178): 시·도로 묶고, 시·도 하나는 쪼개지 않으며, 같은 입력이면 같은 조각
 by = {"가도": ["g3", "g1", "g2"], "나도": ["n1"], "다도": ["d1", "d2"]}
@@ -124,5 +125,14 @@ with tempfile.TemporaryDirectory() as d:
         assert ws[k] == sum(x[k] for x in ss), (k, ws[k], [x[k] for x in ss])
     for k in ("laws", "roundtrip_checked", "roundtrip_ok"):  # 문맥을 포함한 값이라 조각마다 전체와 같다
         assert all(x[k] == ws[k] for x in ss), (k, ws[k], [x[k] for x in ss])
+    # 같은 출력 폴더에서 나누지 않은 실행 뒤 조각 실행: 위에 남은 옛 요약을 지워 자동 보고가 조각 합을 읽는다 (#247 리뷰)
+    subprocess.run(py + ["full", "--snap", snap, "--out", whole, "--no-lean", "--ordin-shard-max", "3"], check=True, capture_output=True)
+    assert sorted(os.listdir(os.path.join(whole, "ordin"))) == ["p00", "p01"], os.listdir(os.path.join(whole, "ordin"))
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    import auto_build
+    assert auto_build._corpus_metrics(Path(whole), "ordin")["refs"] == ws["refs"]
+    # 거꾸로 조각 실행 뒤 나누지 않은 실행: 조각 폴더를 지운다
+    subprocess.run(py + ["full", "--snap", snap, "--out", whole, "--no-lean", "--ordin-shard-max", "0"], check=True, capture_output=True)
+    assert not any(n.startswith("p0") for n in os.listdir(os.path.join(whole, "ordin")))
 
 print("ok")

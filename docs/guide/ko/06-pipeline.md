@@ -4,10 +4,11 @@ order: 6
 lang: ko
 title: 파이프라인 한 바퀴
 summary: 원문 XML이 Lean 정리가 되기까지의 파이프라인, 모든 원문 유형의 XML 감사, 전체 스냅샷 빌드·부분 슬라이스 실행을 설명합니다.
-updated: 2026-12-11
-basis_commit: 08aab403ff3c
+updated: 2026-12-12
+basis_commit: eca5ec68aff8
 sources:
   - ksem/klawc.py
+  - ksem/kdeleg.py
   - ksem/kbuild.py
   - ksem/source_audit.py
   - ksem/ksem.py
@@ -137,6 +138,7 @@ klaw는 프로그래밍 언어의 컴파일러와 같은 모양을 하고 있습
 
 - `[4b tax]`: 조문 본문 속 누진 구간표(세율표 등)를 읽어 구간이 이어지는지, 경계에서 값이 같은지 확인 (`ksem/ktax.py`, 출력 `brackets.jsonl`, Lean `Brackets/`)
 - `[4c cap]`: "100분의 30의 범위에서 대통령령으로 정하는 비율" 같은 위임 한도와 시행령 값을 짝지어 비교 (`ksem/kcap.py`, 출력 `caps.jsonl`, Lean `Caps.lean`)
+- `[4c deleg]`: 시행령·시행규칙이 `법 제X조제Y항에서 "대통령령으로 정하는 W"`처럼 위치와 함께 옮긴 위임 문구가 그 상위 조항 원문에 있는지 대조. 판정은 일치·다른 위치·문언 차이·위임 문언 없음 넷이고, 발견마다 원문을 코드포인트 목록으로 실어 커널이 판정을 확인한다 (`ksem/kdeleg.py`, 출력 `deleg.jsonl`, Lean `Delegs.lean`, 정리 `Core/Deleg.lean`) (#205)
 
 10장에서 다룹니다.
 
@@ -290,6 +292,7 @@ python3 ksem/kbuild.py slice --base <출력>/law --target "개인정보 보호�
 [4 emit]    구조 Lean (Laws/, Refs/, Shards/)
 [4b tax]    누진 구간표                                       brackets.jsonl, Brackets/
 [4c cap]    위임 한도                                         caps.jsonl, Caps.lean
+[4c deleg]  위임 근거 대조                                    deleg.jsonl, Delegs.lean
 [5b junyong] 준용 치환
 [5 sem]     모든 문장 → IR (형식화 실패는 따로 셈)            sem/*.jsonl, coverage.json
 [7 fine]    과태료 상한                                       fines.jsonl
