@@ -11,6 +11,7 @@ Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 - [구조 검사·등급과 출력(한·영) / structure checks, grades and outputs] 판례·법령해석례·행정심판례 인용 대조(`--cases`, `case_cites.jsonl`, `caseCiteMissing`)와 조약 원문 대조(`--trty`, `treaty_cites.jsonl`, `treatyCiteMissing`)와 조약 조문 형식화(`--trty-norms`, `treaty_norms.jsonl`)를 더했습니다. (#188, #190)
 - [수치 검사(한·영) / numeric checks] 구간표 검사가 각 호 꼴 구간(「민사소송 등 인지법」 제2조제1항 등)과 계단표를 읽는다는 것을 더했습니다. (#218)
 - [numeric checks] Documented item-list brackets (Article 2(1) of the civil-litigation stamp Act and others) and step tables. (#218)
+- [수치 검사(한·영) / numeric checks] 특칙·원칙 결의·보유 비율 요건 대조(`kquorum.py`, `Core/Quorum.lean`)를 더했습니다. (#219)
 - [구조 검사·Lean 커널·등급과 출력(한·영) / structure checks, Lean kernel, grades and outputs] 문언 신호 다섯 종류, `Core/Calendar.lean`, `penalty_targets.jsonl`을 더했습니다. (#141, #142)
 
 ## 2026-12-11

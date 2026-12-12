@@ -370,18 +370,16 @@
     "en": "docs/guide/en/07-structure-checks.md"
    },
    "updated": {
-    "ko": "2026-12-11",
-    "en": "2026-12-11"
+    "ko": "2026-12-12",
+    "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "b0c09f3a00a9",
-    "en": "b0c09f3a00a9"
+    "ko": "7e654a0ae39f",
+    "en": "7e654a0ae39f"
    },
    "sources": [
     "compiler/resolve.py",
-    "ksem/kcase.py",
     "ksem/klawc.py",
-    "ksem/ktrty.py",
     "ksem/merge_report.py",
     "lean/KLawC/Core/Refs.lean"
    ],
@@ -524,7 +522,7 @@
     "en": "Numeric Checks"
    },
    "summary": {
-    "ko": "수치 구간 불일치, 과태료 상한, 기한 모순(Farkas 인증서), 누진 구간표, 위임 한도 다섯 가지 수치 검사와 별표 과태료의 행별 근거 추적을 설명합니다.",
+    "ko": "수치 구간 불일치, 과태료 상한, 기한 모순(Farkas 인증서), 누진 구간표, 위임 한도, 특칙·원칙 비율 요건 여섯 가지 수치 검사와 별표 과태료의 행별 근거 추적을 설명합니다.",
     "en": "How klaw verifies numeric intervals, fine ceilings, deadline contradictions, progressive brackets, delegation caps, and traces fine-table ceilings to individual rows."
    },
    "files": {
@@ -536,21 +534,23 @@
     "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "4ea343707b55",
-    "en": "4ea343707b55"
+    "ko": "eca5ec6",
+    "en": "eca5ec6"
    },
    "sources": [
     "ksem/analysis.py",
     "ksem/karith.py",
     "ksem/kcap.py",
     "ksem/kfine.py",
+    "ksem/kquorum.py",
     "ksem/ksemcheck.py",
     "ksem/ktax.py",
     "lean/KLawC/Core/Arith.lean",
     "lean/KLawC/Core/Bracket.lean",
     "lean/KLawC/Core/Cap.lean",
     "lean/KLawC/Core/Farkas.lean",
-    "lean/KLawC/Core/Fine.lean"
+    "lean/KLawC/Core/Fine.lean",
+    "lean/KLawC/Core/Quorum.lean"
    ],
    "keywords": {
     "ko": [
@@ -589,12 +589,12 @@
     "en": "docs/guide/en/11-lean-kernel.md"
    },
    "updated": {
-    "ko": "2026-12-10",
-    "en": "2026-12-10"
+    "ko": "2026-12-12",
+    "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "a43b421102dd",
-    "en": "a43b421102dd"
+    "ko": "7e654a0ae39f",
+    "en": "7e654a0ae39f"
    },
    "sources": [
     "lean/KLawC.lean",
@@ -603,6 +603,7 @@
     "lean/KLawC/Core.lean",
     "lean/KLawC/Core/Arith.lean",
     "lean/KLawC/Core/Bracket.lean",
+    "lean/KLawC/Core/Calendar.lean",
     "lean/KLawC/Core/Cap.lean",
     "lean/KLawC/Core/Deontic.lean",
     "lean/KLawC/Core/Farkas.lean",
@@ -704,12 +705,12 @@
     "en": "docs/guide/en/13-grades-and-outputs.md"
    },
    "updated": {
-    "ko": "2026-12-11",
-    "en": "2026-12-11"
+    "ko": "2026-12-12",
+    "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "b0c09f3a00a9",
-    "en": "b0c09f3a00a9"
+    "ko": "7e654a0ae39f",
+    "en": "7e654a0ae39f"
    },
    "sources": [
     "docs/REVIEW.md",
@@ -1169,9 +1170,6 @@
    "generated-lean",
    "numeric-checks"
   ],
-  "ksem/kcase.py": [
-   "structure-checks"
-  ],
   "ksem/kfine.py": [
    "law-basics",
    "numeric-checks"
@@ -1186,6 +1184,9 @@
   ],
   "ksem/knp.py": [
    "sentence-layer"
+  ],
+  "ksem/kquorum.py": [
+   "numeric-checks"
   ],
   "ksem/ksem.py": [
    "pipeline",
@@ -1204,9 +1205,6 @@
   "ksem/ktax.py": [
    "generated-lean",
    "numeric-checks"
-  ],
-  "ksem/ktrty.py": [
-   "structure-checks"
   ],
   "ksem/merge_report.py": [
    "grades-and-outputs",
@@ -1253,6 +1251,9 @@
    "lean-kernel",
    "numeric-checks"
   ],
+  "lean/KLawC/Core/Calendar.lean": [
+   "lean-kernel"
+  ],
   "lean/KLawC/Core/Cap.lean": [
    "lean-kernel",
    "numeric-checks"
@@ -1279,6 +1280,9 @@
   "lean/KLawC/Core/OpenTexture.lean": [
    "lean-kernel",
    "legal-reasoning"
+  ],
+  "lean/KLawC/Core/Quorum.lean": [
+   "numeric-checks"
   ],
   "lean/KLawC/Core/Readings.lean": [
    "lean-kernel"
