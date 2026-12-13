@@ -808,7 +808,7 @@ def _resolve_one_law(l):
                     anchors.append((m_start, m_end, tgt, art, 0, "i"))
                     continue
             if tgt is None:
-                anchors.append((m_start, m_end, None, 0, para)); continue
+                anchors.append((m_start, m_end, None, 0, para, "i")); continue
             mk = m.group("m1") or m.group("m2")
             r = mkref(code, pno, ino, text, m_start, m_end, tgt, art, para, item, GANADA.index(mk) + 1 if mk else 0)
             if r:
