@@ -18,6 +18,7 @@
 |---|---|
 | `ksem/klawc.py` | XML 파싱, 인용 링커(`resolve`), 구조 검사(`check`), Lean 생성(`emit`) |
 | `ksem/ksem.py` | 문장 문법: 렉서, 격자 태거, CFG + Earley, SPPF, 읽기(reading) 열거 |
+| `ksem/knorm.py`, `ksem/norm_rules.json` | 읽지 못한 문장에만 쓰는 표기 규칙 표. 갱신안은 `scripts/propose_norm_rules.py`가 모으고 게이트로 거름 |
 | `ksem/ksemcheck.py` | 규범 IR 검사(충돌, 수치, 정의, 법률유보), 해소 규칙, 검사용 Lean 생성 |
 | `ksem/analysis.py` | 분석 기법 모음(문법 린트, SCC, 지배자, 도달 정의, Datalog, Farkas 인증서 등) |
 | `ksem/granularity.py` | 검증 세분도와 규범 레코드 충실도 측정 |

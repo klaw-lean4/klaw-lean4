@@ -323,7 +323,7 @@ python3 ksem/merge_report.py --fe /tmp/fe --sem /tmp/kx --out /tmp/kx/REPORT.md
 
 전체 검사는 독립 시험을 기본 2개씩 병렬 실행합니다(`CHECK_JOBS=1`~`4`). Python 시험별 종료 상태·시간과 검사 단계별 시간을 출력하고, 실패를 모아 마지막에 비정상 종료합니다. 실패한 실행의 임시 로그와 산출물을 보존하려면 `CHECK_KEEP_TMP=1 bash scripts/check.sh`를 실행합니다. `CHECK OK`는 스크립트에 명시된 검사 통과를 뜻하며, 모든 가능한 결함이 없음을 보증하지는 않습니다.
 
-실데이터는 `--raw <법령 body 디렉터리>`로 넣습니다. 자치법규는 `--context <법률 body>`로 상위법을 문맥으로 줍니다. 문장층 결과는 `ksem.py`와 `_ksem_fast.c` 해시를 키로 캐시되므로, 검사 단계만 고치면 캐시를 그대로 다시 씁니다.
+실데이터는 `--raw <법령 body 디렉터리>`로 넣습니다. 자치법규는 `--context <법률 body>`로 상위법을 문맥으로 줍니다. 문장층 결과는 `ksem.py`, `_ksem_fast.c`, 표기 규칙 표(`knorm.py`, `norm_rules.json`)의 해시를 키로 캐시되므로, 검사 단계만 고치면 캐시를 그대로 다시 씁니다.
 
 ### 최근 전체 빌드 결과
 
