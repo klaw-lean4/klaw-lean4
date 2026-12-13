@@ -128,10 +128,10 @@ def build_userdict(
 
 
 def write_userdict(terms: Iterable[str], out_path: str) -> int:
+    # nori 사용자 사전은 '#' 주석 줄을 거부하므로 주석 없이 용어만 쓴다
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     sorted_terms = sorted(set(terms))
     with open(out_path, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write("# klaw-lean4 nori user dictionary (auto-generated deterministically)\n")
         for t in sorted_terms:
             fh.write(t + "\n")
     return len(sorted_terms)

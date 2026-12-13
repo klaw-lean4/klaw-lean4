@@ -41,9 +41,21 @@ SELECT
 FROM article a
 JOIN law_version v ON v.mst = a.mst
 JOIN law l ON l.law_id = a.law_id
+WHERE (a.mst, a.part, a.jo, a.jo_br, a.ord) > ({mst}, {part}, {jo}, {jo_br}, {ord})
 ORDER BY a.mst, a.part, a.jo, a.jo_br, a.ord
-LIMIT {limit} OFFSET {offset}
+LIMIT {limit}
 """
+
+
+def _keyset_cursor(mst: str, part: str, jo: int, jo_br: int, ord_idx: int) -> str:
+    """keyset 페이지네이션 커서를 SQL 튜플 리터럴로 만든다."""
+    return f"({sql_quote(mst)}, {sql_quote(part)}, {int(jo)}, {int(jo_br)}, {int(ord_idx)})"
+
+
+def _next_cursor(rows: Sequence[dict[str, Any]]) -> tuple[str, str, int, int, int]:
+    """마지막 행을 다음 페이지 커서 튜플로 바꾼다."""
+    last = rows[-1]
+    return (str(last["mst"]), str(last["part"]), int(last["jo"]), int(last["jo_br"]), int(last.get("ord", 0)))
 
 
 def get_last_seq(pg: PgClient, consumer: str) -> int:
@@ -94,6 +106,8 @@ def sync_outbox(
             if op == "delete":
                 docs_deleted += es.delete_by_mst(target_index, mst)
             else:
+                # upsert 전에 같은 mst의 옛 문서를 지워 키 변경·조문 감소로 남은 고아 문서를 막는다
+                es.delete_by_mst(target_index, mst)
                 art_rows = pg.query_json(_ARTICLES_BY_MST_SQL.format(mst=sql_quote(mst)))
                 docs = [article_row_to_es_doc(r, sync_seq=seq) for r in art_rows]
                 for i in range(0, len(docs), bulk_chunk):
@@ -128,15 +142,25 @@ def full_reindex(
     if not es.index_exists(new_index):
         es.create_index(new_index, user_dictionary=user_dictionary, refresh_interval="-1")
 
-    offset = 0
+    # keyset 페이지네이션: 첫 페이지는 모든 행보다 앞선 sentinel 커서로 시작한다
+    cursor = ("", "", -1, -1, -1)
     total_docs = 0
     while True:
-        rows = pg.query_json(_ALL_ARTICLES_PAGE_SQL.format(limit=int(page_size), offset=offset))
+        rows = pg.query_json(
+            _ALL_ARTICLES_PAGE_SQL.format(
+                mst=sql_quote(cursor[0]),
+                part=sql_quote(cursor[1]),
+                jo=cursor[2],
+                jo_br=cursor[3],
+                ord=cursor[4],
+                limit=int(page_size),
+            )
+        )
         if not rows:
             break
         docs = [article_row_to_es_doc(r, sync_seq=start_seq) for r in rows]
         total_docs += es.bulk_upsert(new_index, docs)
-        offset += len(rows)
+        cursor = _next_cursor(rows)
         if len(rows) < page_size:
             break
 

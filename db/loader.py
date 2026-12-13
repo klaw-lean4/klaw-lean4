@@ -226,7 +226,9 @@ def assign_valid_ranges(records: list[VersionRecord]) -> list[VersionRecord]:
 
     resolved: list[VersionRecord] = []
     for law_id in sorted(by_law):
-        vers = sorted(by_law[law_id], key=lambda r: (r.effective, r.mst))
+        # 같은 시행일 판본이 둘 이상이면 공포일이 늦은 판을 이긴다(공포일 NULL 은 가장 앞으로).
+        # mst 문자열 대결은 결정적이지 않으므로 최후 수단으로만 둔다.
+        vers = sorted(by_law[law_id], key=lambda r: (r.effective, r.promulgated or dt.date.min, r.mst))
         # 같은 시행일 판본이 둘 이상이면 마지막 mst만 남긴다(EXCLUDE 위반 방지)
         deduped: list[VersionRecord] = []
         for v in vers:
@@ -264,6 +266,24 @@ def discover_xml_files(raw_dir: str, kind: str) -> list[str]:
             if xmls:
                 return xmls
     return []
+
+
+def _valid_range_sql(valid: str, law_id: str, mst: str) -> str:
+    """daterange 리터럴을 INSERT 표현식으로 바꾼다.
+
+    열린 구간([시행일,))은 그대로 넣으면 더 최신 판과 겹쳐 EXCLUDE 위반이 나므로,
+    DB 안의 다음 판 시행일로 상한을 닫는 서브쿼리를 붙인다.
+    다음 판이 없으면 서브쿼리는 NULL 이고 daterange(x, NULL) = [x,) 로 열린 구간이 유지된다.
+    """
+    v = (valid or "").strip()
+    if v.startswith("[") and v.endswith(",)"):
+        lower = v[1:-2].strip()
+        return (
+            f"daterange({sql_quote(lower)}::date, (SELECT effective FROM law_version "
+            f"WHERE law_id = {sql_quote(law_id)} AND mst <> {sql_quote(mst)} "
+            f"AND effective > {sql_quote(lower)}::date ORDER BY effective ASC LIMIT 1))"
+        )
+    return f"{sql_quote(v)}::daterange"
 
 
 def build_load_sql(
@@ -336,7 +356,7 @@ def build_load_sql(
             "INSERT INTO law_version (mst, law_id, name, promulgated, promul_no, effective, valid, raw_hash) VALUES ("
             f"{sql_quote(r.mst)}, {sql_quote(r.law_id)}, {sql_quote(r.name)}, "
             f"{prom_sql}, {sql_quote(r.promul_no)}, {eff_sql}, "
-            f"{sql_quote(r.valid)}::daterange, {sql_quote(r.raw_hash)}) "
+            f"{_valid_range_sql(r.valid, r.law_id, r.mst)}, {sql_quote(r.raw_hash)}) "
             "ON CONFLICT (mst) DO UPDATE SET "
             "name = EXCLUDED.name, promulgated = EXCLUDED.promulgated, "
             "promul_no = EXCLUDED.promul_no, effective = EXCLUDED.effective, "
@@ -351,7 +371,7 @@ def build_load_sql(
             lines.append(
                 "INSERT INTO article (mst, law_id, part, jo, jo_br, ord, valid, title, body, text) VALUES ("
                 f"{sql_quote(a.mst)}, {sql_quote(a.law_id)}, {sql_quote(a.part)}, "
-                f"{a.jo}, {a.jo_br}, {a.ord}, {sql_quote(a.valid)}::daterange, "
+                f"{a.jo}, {a.jo_br}, {a.ord}, {_valid_range_sql(a.valid, a.law_id, a.mst)}, "
                 f"{sql_quote(a.title)}, {sql_quote(body_json)}::jsonb, {sql_quote(a.text)});"
             )
 

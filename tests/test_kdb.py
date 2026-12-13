@@ -6,6 +6,7 @@ import datetime as dt
 import http.server
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -37,6 +38,8 @@ def test_schema_sql() -> None:
         "CREATE TABLE IF NOT EXISTS es_outbox",
         "CREATE TABLE IF NOT EXISTS sync_state",
         "EXCLUDE USING gist (law_id WITH =, valid WITH &&)",
+        "UNIQUE (mst, law_id)",
+        "FOREIGN KEY (mst, law_id) REFERENCES law_version (mst, law_id)",
         "ord      int  NOT NULL DEFAULT 0",
         "PRIMARY KEY (mst, part, jo, jo_br, ord)",
     ):
@@ -321,8 +324,20 @@ class _FakePg:
             mst = sql.split("WHERE a.mst = '")[1].split("'")[0]
             return [a for a in self.articles if a["mst"] == mst]
         if "FROM article a" in sql:
-            offset = int(sql.split("OFFSET ")[1].split()[0])
-            return self.articles[offset:]
+            # keyset 페이지네이션: WHERE (a.mst, a.part, a.jo, a.jo_br, a.ord) > ('...', '...', n, n, n)
+            m = re.search(r"\('([^']*)', '([^']*)', (-?\d+), (-?\d+), (-?\d+)\)", sql)
+            if m:
+                cursor = (m.group(1), m.group(2), int(m.group(3)), int(m.group(4)), int(m.group(5)))
+                rows = [
+                    a for a in self.articles
+                    if (a["mst"], a["part"], int(a["jo"]), int(a["jo_br"]), int(a["ord"])) > cursor
+                ]
+            else:
+                offset = int(sql.split("OFFSET ")[1].split()[0])
+                rows = list(self.articles[offset:])
+            rows.sort(key=lambda a: (a["mst"], a["part"], int(a["jo"]), int(a["jo_br"]), int(a["ord"])))
+            limit = int(sql.split("LIMIT ")[1].split()[0])
+            return rows[:limit]
         return []
 
     def execute_script(self, sql: str) -> None:
@@ -426,10 +441,180 @@ def test_backup_verify() -> None:
     assert r3["ok"] is False and r3["pit_ok"] is False
 
 
+def _sample_art(mst: str = "law:1001") -> dict[str, Any]:
+    return {
+        "mst": mst,
+        "law_id": "law:000001",
+        "kind": "law",
+        "level": "법률",
+        "law_name": "시험법",
+        "part": "본칙",
+        "jo": 1,
+        "jo_br": 0,
+        "ord": 0,
+        "promulgated": "2026-01-01",
+        "effective": "2026-01-01",
+        "valid": "[2026-01-01,)",
+        "title": "목적",
+        "body": {"paras": []},
+        "text": "제1조 목적",
+    }
+
+
+def test_loader_older_reload_closes_upper_bound() -> None:
+    """더 오래된 판을 다시 적재할 때 새 판의 구간은 DB의 다음 판 시행일로 닫아야 한다(EXCLUDE 위반 방지)."""
+    v_old = loader.VersionRecord(
+        mst="law:1001",
+        law_id="law:000001",
+        kind="law",
+        level="법률",
+        name="구법",
+        promulgated=dt.date(2024, 1, 1),
+        promul_no="1",
+        effective=dt.date(2025, 1, 1),
+        valid="[2025-01-01,)",
+        raw_hash="c" * 64,
+        fetched_on=dt.date(2026, 12, 9),
+        raw_xml=b"<law/>",
+        articles=[
+            loader.ArticleRow("law:1001", "law:000001", "본칙", 1, 0, 0, None, "[2025-01-01,)", "목적", {}, "제1조 목적"),
+        ],
+    )
+    sql = loader.build_load_sql([v_old], dt.date(2026, 12, 9), ["law"])
+    # 다음 판 시행일 서브쿼리로 상한을 닫아야 한다(law_version INSERT + article INSERT 둘 다)
+    assert "ORDER BY effective ASC LIMIT 1)" in sql
+    assert sql.count("ORDER BY effective ASC LIMIT 1)") >= 2
+    assert "daterange('2025-01-01'::date, (SELECT effective FROM law_version" in sql
+    # 열린 구간 리터럴을 그대로 INSERT 하면 안 된다
+    assert "'[2025-01-01,)::daterange" not in sql
+
+
+def test_loader_same_effective_prefers_later_promulgated() -> None:
+    """같은 시행일 판본은 mst 문자열이 아니라 공포일(뒤에 공포된 판)로 결정적으로 고른다."""
+    def mk(mst: str, prom: dt.date | None) -> loader.VersionRecord:
+        return loader.VersionRecord(
+            mst=mst,
+            law_id="law:000002",
+            kind="law",
+            level="법률",
+            name="시험법2",
+            promulgated=prom,
+            promul_no="1",
+            effective=dt.date(2025, 3, 1),
+            valid="",
+            raw_hash="b" * 64,
+            fetched_on=dt.date(2026, 12, 9),
+            raw_xml=b"<law/>",
+            articles=[],
+        )
+
+    # mst는 law:1002 가 크지만 공포일이 더 이르다 -> 공포일이 늦은 law:1001 이겨야 함
+    a = mk("law:1002", dt.date(2024, 1, 1))
+    b = mk("law:1001", dt.date(2025, 6, 1))
+    resolved = loader.assign_valid_ranges([a, b])
+    assert len(resolved) == 1
+    assert resolved[0].mst == "law:1001", "공포일이 늦은 판이 남아야 함"
+
+    # 공포일 NULL은 가장 앞으로 정렬(날짜 있는 판이 이김)
+    c = mk("law:1000", None)
+    d = mk("law:1003", dt.date(2020, 1, 1))
+    resolved2 = loader.assign_valid_ranges([c, d])
+    assert len(resolved2) == 1
+    assert resolved2[0].mst == "law:1003"
+
+
+def test_es_index_ganada_numeric_fallback() -> None:
+    """14(가나다...)를 넘는 목 번호도 유실 없이 숫자 경로로 남긴다."""
+    body = {
+        "paras": [
+            {
+                "no": 1,
+                "text": "① 본문",
+                "items": [
+                    {
+                        "no": 1000,
+                        "text": "1. 호",
+                        "subs": [
+                            {"no": 1, "text": "가. 목"},
+                            {"no": 15, "text": "15. 목"},
+                            {"no": 0, "text": "번호 없음"},
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+    paras, items = es_index.extract_paras_and_items(body)
+    assert paras == [1]
+    # no=1000 은 1의 호로 분해되어 "1.1" 경로가 된다(test_es_doc_conversion 의 기존 계약과 동일)
+    assert "1.1" in items
+    assert "1.1.가" in items
+    assert "1.1.15" in items, "14번째 넘는 목이 유실되면 안 됨"
+    assert not any(x.endswith(".0") for x in items)
+
+
+def test_es_userdict_no_comment_lines() -> None:
+    """nori 사용자 사전 출력에 '#' 주석 줄이 있으면 안 된다(nori 가 주석 줄을 거부함)."""
+    with tempfile.TemporaryDirectory() as td:
+        out = os.path.join(td, "sub", "userdict.txt")
+        n = es_userdict.write_userdict(["나라이", "가나다"], out)
+        assert n == 2
+        with open(out, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+        assert lines == ["가나다", "나라이"]
+        assert not any(ln.startswith("#") for ln in lines)
+
+
+def test_es_sync_upsert_removes_stale_docs() -> None:
+    """upsert 전에 같은 mst의 옛 문서를 지워 고아 문서(키 변경·조문 감소)가 남지 않게 한다."""
+    state = _MockEsState()
+    srv, url = _start_mock_es(state)
+    try:
+        es = es_index.EsClient(url)
+        # 옛 키로 남은 고아 문서 시뮬레이션
+        state.docs["articles_v1"]["law:1001:본칙:9:0:0"] = {"mst": "law:1001", "stale": True}
+        pg = _FakePg(
+            outbox=[{"seq": 1, "mst": "law:1001", "op": "upsert"}],
+            articles=[_sample_art()],
+        )
+        res = es_sync.sync_outbox(pg, es, "articles_v1")  # type: ignore[arg-type]
+        assert res["upserted"] == 1
+        stale = [k for k, v in state.docs["articles_v1"].items() if v.get("stale")]
+        assert not stale, f"고아 문서가 남아 있으면 안 됨: {stale}"
+        assert "law:1001:본칙:1:0:0" in state.docs["articles_v1"]
+    finally:
+        srv.shutdown()
+
+
+def test_full_reindex_uses_keyset_pagination() -> None:
+    """전체 재색인은 OFFSET 대신 (mst, part, jo, jo_br, ord) keyset 페이지네이션을 쓴다."""
+    assert "OFFSET" not in es_sync._ALL_ARTICLES_PAGE_SQL
+    assert ") > (" in es_sync._ALL_ARTICLES_PAGE_SQL
+
+    state = _MockEsState()
+    srv, url = _start_mock_es(state)
+    try:
+        es = es_index.EsClient(url)
+        arts = [_sample_art(mst=f"law:200{i}") for i in range(5)]
+        pg = _FakePg(outbox=[], articles=arts)
+        res = es_sync.full_reindex(pg, es, "articles_v2", page_size=2)  # type: ignore[arg-type]
+        assert res["reindexed_docs"] == 5
+        assert len(state.docs.get("articles_v2", {})) == 5
+        assert state.docs["articles_v2"]["law:2004:본칙:1:0:0"]["mst"] == "law:2004"
+    finally:
+        srv.shutdown()
+
+
 if __name__ == "__main__":
     test_schema_sql()
     test_loader_samples_and_ranges()
     test_loader_duplicate_articles_preserved()
+    test_loader_older_reload_closes_upper_bound()
+    test_loader_same_effective_prefers_later_promulgated()
+    test_es_index_ganada_numeric_fallback()
+    test_es_userdict_no_comment_lines()
+    test_es_sync_upsert_removes_stale_docs()
+    test_full_reindex_uses_keyset_pagination()
     test_es_userdict_deterministic()
     test_es_doc_conversion()
     test_es_sync_and_alias_switch()

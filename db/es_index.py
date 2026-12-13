@@ -73,8 +73,13 @@ def extract_paras_and_items(body: dict[str, Any]) -> tuple[list[int], list[str]]
             items.append(path)
             for sub in it.get("subs", []):
                 sno = int(sub.get("no", 0))
-                if 1 <= sno <= len(GANADA):
+                if sno <= 0:
+                    continue
+                if sno <= len(GANADA):
                     items.append(f"{path}.{GANADA[sno - 1]}")
+                else:
+                    # GANADA(14개)를 넘는 목 번호는 숫자 경로로 남긴다
+                    items.append(f"{path}.{sno}")
     return paras, items
 
 

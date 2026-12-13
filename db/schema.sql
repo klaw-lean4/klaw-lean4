@@ -47,6 +47,8 @@ CREATE TABLE IF NOT EXISTS law_version (
   effective    date NOT NULL,            -- 시행일자
   valid        daterange NOT NULL,       -- [시행일, 다음 판 시행일)
   raw_hash     text NOT NULL REFERENCES raw_doc(hash),
+  -- article 의 (mst, law_id) 복합 FK 가 참조하는 유니크 키
+  UNIQUE (mst, law_id),
   EXCLUDE USING gist (law_id WITH =, valid WITH &&)
 );
 CREATE INDEX IF NOT EXISTS idx_law_version_law_valid ON law_version USING gist (law_id, valid);
@@ -67,6 +69,8 @@ CREATE TABLE IF NOT EXISTS article (
   body     jsonb NOT NULL,               -- 항·호·목 트리(klawc 파싱 결과 그대로)
   text     text NOT NULL,                -- 검색용 평문
   PRIMARY KEY (mst, part, jo, jo_br, ord),
+  -- 조문의 law_id 가 소속 판의 law_id 와 어긋나지 않게 막는다
+  FOREIGN KEY (mst, law_id) REFERENCES law_version (mst, law_id),
   EXCLUDE USING gist (
     law_id WITH =,
     part   WITH =,
