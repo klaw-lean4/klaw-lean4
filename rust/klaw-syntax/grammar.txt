@@ -37,12 +37,17 @@ CT → T ; 주제 있는 절
 CT → SWL T ; 바꿔 읽기
 SWL → SW / SWL SW ; 바꿔 읽기
 SW → TOPIC NP JB:로 CM:,|; ; 바꿔 읽기
-CT → TL T / TL C ; 절 나란히
-TL → T EC / T EC CM:,|; / TL T EC / TL T EC CM:,|; ; 앞 절
+# `받아야 한다`·`받고 있다` 의 뒤 동사는 절이 아니다(CF). `어야·게·도록·지` 와 쉼표 없는 `어` 는 절을 나란히 잇지 않는다.
+CT → TL T / TL CF ; 절 나란히
+CF → VG / C00 / C10 / C01 / C11 ; 절
+TL → TA / TA CM:,|; / TL TA / TL TA CM:,|; / TB CM:,|; / TL TB CM:,|; ; 앞 절
+TA → T EC:!어|어야|게|도록|지 ; 앞 절
+TB → T EC:어 ; 앞 절
 T → TOPIC C ; 주제
 T → TOPIC T ; 주제
 T → ADJ T / GRO T ; 꾸밈
 TOPIC → NP JX:는|란|이란 / NP JX:는|란|이란 CM:,|; ; 주제
+TOPIC → NP JQ V:하 EN JX:는 / NP JQ V:하 EN JX:는 CM:,|; ; 이라 함은
 
 # C00 은 빈 절, 첫 숫자는 `를`, 둘째는 `가` 를 이미 썼다는 표시. 그래서 한 용언에 하나씩만 붙는다.
 C → VA ; 절
@@ -83,11 +88,11 @@ SUB → SUBA ; 이음절
 SUB → SUBB ; 이음절
 SUB → SUBC ; 이음절
 SUBA → C EC:어|고 ; 이음절
-SUBB → C EC:게|도록|어야 ; 이음절
+SUBB → C EC:게|도록|어야|어도 ; 이음절
 SUBC → C ECS / C EC CM:,|; / C ECS JX2 / C EC:어|고|어야 JX2 / C EC:어|고|면서 JX:는 / C EC:어|고|면서 JX:는 CM:,|; ; 이음절
 SUBC → CE JB / CE JB CM:,|; / CE_ ; 명사형
 SUBC → C ECQ ; 는지
-ECS → EC:ㄴ다고|거나|고자|나|는데|다가|다고|더라도|되|든지|라|라고|라도|려고|려면|며|면|면서|어도|어서|자 ; 어미
+ECS → EC:ㄴ다고|거나|고자|나|는데|다가|다고|더라도|되|든지|라|라고|라도|려고|려면|며|면|면서|어서|자 ; 어미
 ECQ → EC:는지|ㄴ지|지 ; 는지
 PP → NP JB:에 V:있 EC:어서 JX:는 ; 에 있어서는
 
@@ -114,7 +119,7 @@ VS → NACT V:하|받 ; 명사+하다
 VG → V:없|크|높|낮|많|쉽|어렵 ; 동사
 VG → VG EP ; 선어말
 VS → NP JS VE / NP JS VG / NP JS V:통하 ; 이 있다
-VS → V:!있|없|크|높|낮|많|쉽|어렵|하|되|지|주|두|오|보|놓|나가|버리|나|아니|따르|관하|대하|의하|처하|준하|위하|통하|인하|불구하 ; 동사
+VS → V:!있|없|크|높|낮|많|쉽|어렵|하|되|지|주|두|오|보|놓|나가|버리|나|아니|따르|관하|대하|의하|처하|준하|위하|통하|인하|불구하|아니하|않|못하|말 ; 동사
 # 앞말이 바로 붙어 다니는 동사. 앞말과 한 덩이로 읽는다.
 VS → NP JB:에 V:따르|관하|대하|의하|처하|준하 ; 에 따르다
 VS → NP JO V:위하|통하|따르 ; 를 위하다
@@ -129,7 +134,7 @@ VS → NACT XV ; 명사+하다
 NACT → NA ; 동작 이름
 NACT → NA PAR / NA PARX ; 괄호
 NACT → ND ; 가운뎃점
-NACT → NX CJ NX / NX JC NX / NACT2 CJ NX / NACT2 ; 동작 나란히
+NACT → NX CJ NX / NX JC:나 NX / NACT2 CJ NX / NACT2 ; 동작 나란히
 NACT2 → NX CM:,|; NX / NACT2 CM:,|; NX ; 동작 나란히
 VS → NP CP ; 이다
 VX → VA ; 용언
@@ -140,6 +145,7 @@ VS → VX EC:지 AD:아니|못 V:하 ; 부정
 VS → VX EC:어야 V:하|되 ; 의무
 VS → VX ET:ㄹ|을 N:수 V:있|없 ; 가능
 VS → VX EC:어서 JX:는 AD:아니|안 V:되 ; 금지
+VS → VX EC:어도 V:되 ; 허용
 VS → VX EC:고|어 V:있 ; 이어짐
 VS → VX EC:어 V:지|주|두|오|놓|나가|버리|나|보 ; 보조 용언
 VS → VX EC:게 V:하|되 ; 하게 하다
@@ -226,10 +232,11 @@ MOD → RC ; 관형절
 MOD → MOD PAR / MOD PARX ; 괄호
 RC → C ET ; 관형절
 # 조사 없이 때를 나타내는 이름
-TH → N:경우|때|시|후|전|동안|이내|즉시|다음|이상|이후|이전|당시|중|간|매년|매월|업무상|직무상|사실상 ; 때
+TH → N:경우|때|시|후|뒤|전|동안|이내|즉시|이상|이후|이전|당시|중|간|매년|매월|업무상|직무상|사실상 ; 때
 TN → TS ; 때
 TS → TH / NN_ TH / NR TH / NR NN_ TH / NN N:상|중 ; 때
-TN → MOD TN ; 꾸민 때
+TN → MOD TN / MOD N:다음 ; 꾸민 때
+TS → NN_ N:다음 ; 때
 TN → NC DOT TS / ND DOT TS ; 때
 TN → CE_ N:전|이전|직전 ; 하기 전
 

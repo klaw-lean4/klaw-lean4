@@ -1,0 +1,21 @@
+[package]
+name = "klaw-bind"
+version = "0.1.0"
+edition = "2021"
+description = "의미 분석 시범판: 포리스트의 뜻을 합치고, 인용·약칭·정의어를 가리키는 곳에 이음"
+license = "Apache-2.0"
+
+[lib]
+name = "klaw_bind"
+path = "src/lib.rs"
+
+[[bin]]
+name = "klaw-bind"
+path = "src/main.rs"
+
+[dependencies]
+regex = "1"
+klaw-syntax = { path = "../klaw-syntax" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rayon = "1"

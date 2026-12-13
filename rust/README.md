@@ -15,6 +15,7 @@
 | `sem` (`all` 에 들지 않음) | `klaw-sem` (+ `klaw-rec`) | `stage_sem` 전체(sem_law·sem 캐시·레코드·coverage·위임 사슬·준용 옮기기·penalty_targets). 켜면 `sem_front`·`sem_rec` 대신 |
 | (명사구 층, `sem_rec`·`sem` 안에서) | `klaw-knp` (libkiwi) | `knp.analyze` (kiwipiepy). libkiwi 가 없으면 파이썬으로 돌아감 |
 | (아직 잇지 않음) | `klaw-syntax` | 없음. 형태소 그래프를 받는 새 구문 분석기([6단계 제안서](../docs/proposals/compiler-phases.md)의 2단계) |
+| (아직 잇지 않음) | `klaw-bind` | 없음. 포리스트에서 이름·인용을 잇고 문장의 뼈대를 내는 의미 분석기(같은 제안서의 3단계) |
 | `audit` | `klaw-audit` | `kbuild.py full` 의 `source_audit.py` |
 | `norm_checks` | `klaw-norm` + `klaw-emit checks` | `ksemcheck.run_checks`, `group_conflicts`, `emit_checks` |
 | `shards` | `klaw-emit shards` | `stage_shards` |
