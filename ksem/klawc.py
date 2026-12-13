@@ -1763,7 +1763,7 @@ def last_amend_date(art):
 
 def _detc_sub_gone(arts, para, item):
     """주문이 집은 항·호가 지금 조에 없거나 삭제됐는가. 항 번호가 없는 조(호만 있음)는 항을 따지지 않는다."""
-    if not para:
+    if not para and not item:
         return False
     for a in arts:
         ps = [p for p in a.get("paras", []) if p.get("no") == para]
