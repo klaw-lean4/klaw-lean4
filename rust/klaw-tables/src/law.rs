@@ -51,6 +51,8 @@ pub struct Law {
     pub id: Value,
     pub name: String,
     #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
     pub context: Value,
     #[serde(default)]
     pub effective: Value,
