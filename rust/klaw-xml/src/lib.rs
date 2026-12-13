@@ -763,8 +763,9 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
             law.annexes.push(Annex { kind: kd, code, title: String::new(), text: String::new() });
         } else {
             let body = txt(u, "별표내용");
-            let text = if body.contains("과태료") { body } else { String::new() };
-            law.annexes.push(Annex { kind: kd, code, title: txt(u, "별표제목"), text });
+            let title = txt(u, "별표제목");
+            let text = if body.contains("과태료") || title.contains("과징금") { body } else { String::new() };
+            law.annexes.push(Annex { kind: kd, code, title, text });
         }
     }
     law.expiry = if make_skel {

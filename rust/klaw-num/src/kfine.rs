@@ -933,7 +933,8 @@ pub fn law_fines(c: &Ctx, memo: &mut Memo, li: usize) -> Vec<J> {
         }
     }
     for ax in &l.annexes {
-        if ax.kind != 1 || ax.text.is_empty() {
+        // 과징금 부과기준 표도 본문을 남기지만(#224) 과태료 없는 과징금 표는 건너뛴다
+        if ax.kind != 1 || ax.text.is_empty() || (!ax.text.contains("과태료") && ax.title.contains("과징금")) {
             continue;
         }
         let (caps, art0, txt0) = match annex_ctx.get(&ax.code) {
