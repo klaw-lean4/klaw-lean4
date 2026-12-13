@@ -14,3 +14,4 @@ import KLawC.Core.Calendar
 import KLawC.Core.Quorum
 import KLawC.Core.Deleg
 import KLawC.Core.Period
+import KLawC.Core.Hours
