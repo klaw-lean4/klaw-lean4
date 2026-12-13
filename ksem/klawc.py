@@ -2688,15 +2688,15 @@ def stage_emit(b):
 
 def stage_tables(b):
     """[4b tax] 누진 구간표, [4c equiv] 세율표 함수 동치, [4d cap] 위임 한도, [4e mirror] 대응, [4f amend] 개정 영향,
-    [4e quorum] 특칙·원칙 비율 요건, 위임 근거 대조(#205)."""
+    [4e quorum] 특칙·원칙 비율 요건, 위임 근거 대조(#205), [4f limit] 공소시효 표와 법정형(#210)."""
     if b.doc:  # 법률 ↔ 시행령 표 대조는 법령 빌드의 일이다. 출력 파일만 비워 둔다(증분 판정 _outputs_ready)
-        for fn in ("brackets.jsonl", "equiv.jsonl", "caps.jsonl", "amend_impact.jsonl", "quorum.jsonl"):
+        for fn in ("brackets.jsonl", "equiv.jsonl", "caps.jsonl", "amend_impact.jsonl", "quorum.jsonl", "limitation.jsonl"):
             dump_jsonl(b.path(fn), [])
         return
-    import ktax, kequiv, kcap, kmirror, kamend_impact, kquorum, kdeleg
+    import ktax, kequiv, kcap, kmirror, kamend_impact, kquorum, kdeleg, klimit
     laws, wif = b.laws, (None if b.a.no_lean else write_if_changed)
     if "tables" in b.rust:
-        return _tables_rust(b, kcap, kdeleg, kquorum, wif)
+        return _tables_rust(b, kcap, kdeleg, kquorum, klimit, wif)
     tabs, tmods, tst = ktax.run(laws, b.out, wif)
     b.mods += tmods
     eqs, emods = kequiv.run(tabs, b.out, wif)
@@ -2710,6 +2710,9 @@ def stage_tables(b):
     drs, dwhy, dmods = kdeleg.run(laws, b.out, wif, b.a.date)
     b.mods += dmods
     print(kdeleg.summary(drs, dwhy))
+    lst, lmods = klimit.run(laws, b.out, wif)
+    b.mods += lmods
+    print(klimit.summary(lst))
     mis, mst, mmods = kmirror.run(laws, b.out, wif)
     b.mods += mmods
     print(f"[4d mirror] 국세 대응 조문 {mst['paired']}개 · 값 {mst['items']}개 대조, 어긋남 {mst['unmatched']}"
@@ -2735,8 +2738,8 @@ def _fines(b, S, kfine):
     print(f"[7 fine] Rust(klaw-num)로 과태료 금액을 읽음")
     return [json.loads(x) for x in out.splitlines() if x.strip()]
 
-def _tables_rust(b, kcap, kdeleg, kquorum, wif):
-    """stage_tables 를 klaw-tables(ktax·kequiv·kmirror, amend 로 kamend_impact)와 klaw-num caps(kcap), kdeleg·kquorum 으로. b.mods 차례(tmods, emods, cmods, dmods, mmods,
+def _tables_rust(b, kcap, kdeleg, kquorum, klimit, wif):
+    """stage_tables 를 klaw-tables(ktax·kequiv·kmirror, amend 로 kamend_impact)와 klaw-num caps(kcap), kdeleg·klimit·kquorum 으로. b.mods 차례(tmods, emods, cmods, dmods, lmods, mmods,
     amods, qmods)와 출력 줄이 같다."""
     cmd = [b.rust["tables"]["klaw-tables"], "run", "--laws", _rust_laws_jsonl(b), "--out", b.out, "--jobs", _rust_jobs(b)]
     if b.a.no_lean:
@@ -2760,6 +2763,9 @@ def _tables_rust(b, kcap, kdeleg, kquorum, wif):
     drs, dwhy, dmods = kdeleg.run(b.laws, b.out, wif, b.a.date)
     b.mods += dmods
     print(kdeleg.summary(drs, dwhy))
+    lst, lmods = klimit.run(b.laws, b.out, wif)
+    b.mods += lmods
+    print(klimit.summary(lst))
     b.mods += s["mmods"]
     mst = Counter(s["mirror"])
     print(f"[4d mirror] 국세 대응 조문 {mst['paired']}개 · 값 {mst['items']}개 대조, 어긋남 {mst['unmatched']}"
