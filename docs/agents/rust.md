@@ -13,7 +13,8 @@
 | Lean 생성(법령·벌칙·검사) | `klaw-emit` | `klawc.py`, `ksemcheck.py` |
 | 표·비율·개정·위임 근거 분석 | `klaw-tables` (`run`, `caps`, `deleg`, `mirror`, `amend`, `quorum`, `tax`) | `kequiv.py`, `kcap.py`, `kdeleg.py`, `kmirror.py`, `kamend.py`, `kquorum.py`, `ktax.py` |
 | 수치·과태료 | `klaw-num` | `karith.py`, `kcap.py`, `kfine.py` |
-| 문장층 앞단·정규화·Earley | `ksem-front`, `ksem-earley` | `ksem.py`, `knorm.py` |
+| 문장층 앞단·정규화·Earley | `ksem-front` (`kterm.rs` 지식베이스 실패 재시도 포함), `ksem-earley` | `ksem.py`, `knorm.py` |
+| 법령정보 지식베이스 용어·게이트 | `klaw-kb` (수집·색인·게이트·단건 추적, Rust 전용) | (없음, #368) |
 | 규범 레코드·문장층 실행 | `klaw-rec`, `klaw-sem` | `ksemcheck.py` |
 | 규범 IR 충돌·법률유보 | `klaw-norm` | `ksemcheck.py` |
 | 명사구 층 | `klaw-knp` | `knp.py` |

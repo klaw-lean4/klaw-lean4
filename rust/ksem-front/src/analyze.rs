@@ -5,6 +5,7 @@ use crate::eval::{self, Kw, Parse, Pooled, Store, Vid, CV};
 use crate::grammar::compute_tags;
 use crate::karith;
 use crate::knorm;
+use crate::kterm;
 use crate::lexer::{self, clauses, clean, lex_pred, lex_refs, sentences, FORMULA_ONLY, PROVISO};
 use crate::py::{self, re, split_ws, strip, V};
 use fancy_regex::Regex;
@@ -294,7 +295,7 @@ fn fixed(s: &str) -> (String, Vec<String>, HashSet<String>) {
     (t, used, hit)
 }
 
-fn retry(cl: &str, si: usize, role: &str) -> Option<Vec<V>> {
+fn retry_knorm(cl: &str, si: usize, role: &str) -> Option<Vec<V>> {
     let (t, used, nouns) = fixed(cl);
     if used.is_empty() {
         return None;
@@ -323,25 +324,98 @@ fn retry(cl: &str, si: usize, role: &str) -> Option<Vec<V>> {
     Some(out)
 }
 
+fn retry_kterm(cl: &str, si: usize, role: &str, table: &kterm::TermTable) -> Option<Vec<V>> {
+    if table.is_empty() {
+        return None;
+    }
+    let (base_text, knorm_used, mut merged_nouns) = fixed(cl);
+    let (t2, mut kb_used) = table.apply(&base_text);
+    let kb_nouns = table.match_nouns(&t2);
+    if !kb_nouns.is_empty() {
+        let mut n_used: Vec<String> = kb_nouns.iter().map(|w| format!("N:{w}")).collect();
+        n_used.sort();
+        kb_used.extend(n_used);
+        merged_nouns.extend(kb_nouns);
+    }
+    if kb_used.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for sent in sentences(&t2) {
+        let mut r = role;
+        let mut s = sent.as_str();
+        if let Some(m) = lexer::PROVISO.find(s).expect("정규식 실행") {
+            r = "proviso";
+            s = &s[m.end()..];
+        }
+        for c in clauses(s) {
+            let (ok, mut res) = analyze_clause_with(&c, &merged_nouns);
+            if !ok {
+                return None;
+            }
+            res.set("sent", V::i(si as i64));
+            res.set("role", V::s(r));
+            res.set("text", V::s(&c));
+            res.set("ok", V::Bool(true));
+            if !knorm_used.is_empty() {
+                res.set("norm", V::strs(&knorm_used));
+            }
+            res.set("kb_term", V::strs(&kb_used));
+            out.push(res);
+        }
+    }
+    Some(out)
+}
+
+fn retry_with_table(cl: &str, si: usize, role: &str, table: &kterm::TermTable) -> Option<Vec<V>> {
+    if let Some(out) = retry_knorm(cl, si, role) {
+        return Some(out);
+    }
+    retry_kterm(cl, si, role, table)
+}
+
 /// `ksem.analyze_item(text)` → (ok, 결과).
 pub fn analyze_item(text: &str) -> (bool, V) {
+    analyze_item_with_table(text, &kterm::TABLE)
+}
+
+/// 지정한 `kterm::TermTable`로 호·목을 분석한다(게이트 및 단위 테스트용).
+pub fn analyze_item_with_table(text: &str, table: &kterm::TermTable) -> (bool, V) {
     static EMPTY: LazyLock<HashSet<String>> = LazyLock::new(HashSet::new);
     let s = clean(text, false);
     let (ok, res) = analyze_item_inner(&s, &EMPTY);
     if ok {
         return (ok, res);
     }
-    let (t, used, nouns) = fixed(&s);
-    if used.is_empty() {
-        return (ok, res);
+    let (t, used, mut merged_nouns) = fixed(&s);
+    if !used.is_empty() {
+        let (ok2, mut res2) = analyze_item_inner(&t, &merged_nouns);
+        if ok2 {
+            res2.set("norm", V::strs(&used));
+            return (true, res2);
+        }
     }
-    let (ok2, mut res2) = analyze_item_inner(&t, &nouns);
-    if ok2 {
-        res2.set("norm", V::strs(&used));
-        (true, res2)
-    } else {
-        (ok, res)
+    if !table.is_empty() {
+        let (t2, mut kb_used) = table.apply(&t);
+        let kb_nouns = table.match_nouns(&t2);
+        if !kb_nouns.is_empty() {
+            let mut n_used: Vec<String> = kb_nouns.iter().map(|w| format!("N:{w}")).collect();
+            n_used.sort();
+            kb_used.extend(n_used);
+            merged_nouns.extend(kb_nouns);
+        }
+        if !kb_used.is_empty() {
+            let (ok3, mut res3) = analyze_item_inner(&t2, &merged_nouns);
+            if ok3 {
+                if !used.is_empty() {
+                    res3.set("norm", V::strs(&used));
+                }
+                res3.set("kb_term", V::strs(&kb_used));
+                return (true, res3);
+            }
+        }
     }
+    (ok, res)
 }
 
 fn analyze_item_inner(s: &str, nouns: &HashSet<String>) -> (bool, V) {
@@ -440,6 +514,11 @@ fn analyze_item_inner(s: &str, nouns: &HashSet<String>) -> (bool, V) {
 
 /// `ksem.analyze_text(text, article)` → 절 결과 목록.
 pub fn analyze_text(text: &str, article: bool) -> Vec<V> {
+    analyze_text_with_table(text, article, &kterm::TABLE)
+}
+
+/// 지정한 `kterm::TermTable`로 문장 목록을 분석한다(게이트 및 단위 테스트용).
+pub fn analyze_text_with_table(text: &str, article: bool, table: &kterm::TermTable) -> Vec<V> {
     let mut out = Vec::new();
     let t = clean(text, article);
     if t.is_empty() || py::is_match(&DELETED_ONLY_RX, &t) {
@@ -458,7 +537,7 @@ pub fn analyze_text(text: &str, article: bool) -> Vec<V> {
         for (ci, cl) in clauses(sent).into_iter().enumerate() {
             let (ok, mut res) = analyze_clause(&cl);
             if !ok {
-                if let Some(mut again) = retry(&cl, si, role) {
+                if let Some(mut again) = retry_with_table(&cl, si, role, table) {
                     for (k, x) in again.iter_mut().enumerate() {
                         let cnum = if k == 0 { ci } else { 1000 * (ci + 1) + k };
                         x.set("clause", V::i(cnum as i64));
