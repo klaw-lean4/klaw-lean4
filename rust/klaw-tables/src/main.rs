@@ -16,6 +16,7 @@ mod kequiv;
 mod klimit;
 mod kmirror;
 mod kquorum;
+mod ksurch;
 mod ktax;
 mod law;
 mod probe;
@@ -98,12 +99,16 @@ fn main() {
         kquorum::main(&args[2..]);
         return;
     }
+    if args.len() >= 2 && args[1] == "surch" {
+        ksurch::main(&args[2..]);
+        return;
+    }
     if args.len() >= 2 && args[1] == "limit" {
         klimit::main(&args[2..]);
         return;
     }
     if args.len() < 2 || args[1] != "run" {
-        eprintln!("쓰임: klaw-tables run|amend|deleg|quorum|limit --laws LAWS.jsonl --out OUT [--no-lean] [--jobs N]");
+        eprintln!("쓰임: klaw-tables run|amend|deleg|quorum|surch|limit --laws LAWS.jsonl --out OUT [--no-lean] [--jobs N]");
         std::process::exit(2);
     }
     let (mut laws_path, mut out, mut no_lean, mut jobs) = (None, None, false, 0usize);

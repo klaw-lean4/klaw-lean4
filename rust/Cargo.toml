@@ -16,6 +16,7 @@ members = [
     "ksem-front",
     "klaw-build",
     "klaw-tools",
+    "klaw-fetch",
     "klaw-kb",
 ]
 exclude = ["ksem-fast-py"]
