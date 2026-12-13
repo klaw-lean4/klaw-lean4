@@ -551,7 +551,8 @@ def check_fines(laws, level_of, units):
                 out.append({"law": l["id"], "law_name": l["name"], "art": code, "para": pno, "item": ino, "amount": v,
                             "cap": cap, "src": src, "ambiguous": len(set(caps)) > 1, "text": text[:200]})
         for ax in l.get("annexes", []):  # 별표(부과기준) 표의 금액
-            if ax["kind"] != 1 or not ax.get("text") or ax["code"] not in annex_ctx:
+            # 과징금 부과기준 표도 본문을 남기지만(#224) 과태료 없는 과징금 표는 건너뛴다
+            if ax["kind"] != 1 or not ax.get("text") or ("과태료" not in ax["text"] and "과징금" in ax.get("title", "")) or ax["code"] not in annex_ctx:
                 continue
             caps, art0, txt0 = annex_ctx[ax["code"]]
             cap, src = pick(caps, lv, txt0)

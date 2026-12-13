@@ -55,6 +55,23 @@ snap/<날짜>/
 
 `ksem/kbuild.py full --snap snap/<날짜>`가 이 구조를 그대로 읽습니다.
 
+## Rust 전체 OpenAPI 수집기 (`klaw-fetch`)
+
+국가법령정보 공동활용 OPEN API 활용가이드(`guideList.do`, 195개 API) 중 열거 가능한 **93개 타깃**(기존 9 + 핵심 누락 78 + 대용량 연혁·지식베이스 6)을 수집하는 Rust 워크스페이스 크레이트가 있습니다. 자세한 타깃 목록·제외 사유는 [`rust/klaw-fetch/README.md`](../../rust/klaw-fetch/README.md)를 참고하세요.
+
+```bash
+# 전체 93개 타깃 (기본 속도: 초당 4건, 동시 작업자 4개)
+KLAW_OC=<인증키> bash scripts/fetch/fetch_all_rs.sh snap/$(date +%F)
+
+# 이전 스냅샷의 무변경 본문을 하드링크로 재사용
+KLAW_OC=<인증키> bash scripts/fetch/fetch_all_rs.sh --reuse-from snap/2026-12-09 snap/$(date +%F)
+
+# 단계별 선택 (existing | core | bulk | all)
+KLAW_OC=<인증키> bash scripts/fetch/fetch_all_rs.sh --tier core snap/$(date +%F) 4 4
+```
+
+기존 스냅샷 디렉터리 구조(`status.json`, `list/`, `body/`, `catalog.jsonl`, `manifest.jsonl`, `unavailable.jsonl`, `failed.jsonl`)를 그대로 유지합니다.
+
 ## 릴리스의 입력과 맞춰 보기
 
 릴리스마다 그 결과를 만든 스냅샷의 목록이 있습니다. 요약은 저장소 `data/snapshots/<날짜>.json`과 릴리스 자산 `snapshot-<날짜>.json`, 파일별 목록은 릴리스 자산 `snapshot-files-<날짜>.jsonl.gz`입니다.

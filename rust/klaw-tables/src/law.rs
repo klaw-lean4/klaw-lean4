@@ -47,11 +47,25 @@ pub struct Article {
 }
 
 #[derive(Deserialize, Debug, Clone)]
+pub struct Annex {
+    pub kind: i64,
+    pub code: i64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub text: String,
+}
+
+#[derive(Deserialize, Debug, Clone)]
 pub struct Law {
     pub id: Value,
     pub name: String,
     #[serde(default)]
     pub kind: String,
+    #[serde(default)]
+    pub plain_text: Option<String>,
+    #[serde(default)]
+    pub annexes: Vec<Annex>,
     #[serde(default)]
     pub context: Value,
     #[serde(default)]

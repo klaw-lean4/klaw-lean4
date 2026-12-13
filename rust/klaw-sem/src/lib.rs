@@ -22,6 +22,11 @@ pub fn version_from_dir(ksem_dir: &std::path::Path) -> std::io::Result<String> {
         h.update(b);
     }
     h.update(SEM_FORMAT);
+    // 지식베이스 용어 표가 비어 있으면 해시를 바꾸지 않아 Python↔Rust 캐시 동치를 유지한다(#368).
+    if let Some(kb) = ksem_front::kterm::active_rules_bytes() {
+        h.update(b":kb-term:");
+        h.update(kb);
+    }
     let d = h.finalize();
     Ok(d.iter().map(|b| format!("{b:02x}")).collect::<String>()[..16].to_string())
 }
