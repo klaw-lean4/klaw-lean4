@@ -19,17 +19,20 @@ bash scripts/check.sh
 
 관련 테스트·빌드 결과를 적습니다 (해당하는 것만):
 
+- Rust 워크스페이스 빌드·시험: `cargo build --manifest-path rust/Cargo.toml --release -j 2 && cargo test --manifest-path rust/Cargo.toml -j 2`
+- Rust↔Python 바이트 동치: `python3 -I tests/test_rust_pipeline.py && python3 rust/klaw-build/compare.py kbuild incremental --jobs 2`
 - 회귀 테스트: `python3 -I tests/test_regressions.py`
 - 분석 기법: `python3 -I tests/test_analysis.py`
 - 벤치마크: `python3 -I tests/test_benchmark.py`
 - 맥 컴파일러: `(cd compiler && python3 tests.py)`
 - Lean 빌드·공리 감사: `(cd lean && lake build)`
-- 끝에서 끝까지: `python3 ksem/klawc.py all --raw tests/samples/sample --out /tmp/kx && (cd /tmp/kx/lean && lake build)`
+- 끝에서 끝까지 (Rust 기본): `python3 ksem/klawc.py all --raw tests/samples/sample --out /tmp/kx && (cd /tmp/kx/lean && lake build)`
 
 ## 체크리스트
 
 ### AGENTS.md 규칙 준수
 
+- [ ] 파이프라인 기능 추가·수정 시 기본 경로인 `rust/`에 반영하고 Python↔Rust 바이트 동치를 확인했다
 - [ ] 실행 파이프라인에 LLM을 넣지 않았다 (원문 → 파서 → IR → Lean은 결정적 코드만 사용)
 - [ ] 발견 사항을 가치중립적 사실로 적었다 ("부당", "허점", "입법 의도" 같은 판단 없음)
 - [ ] 등급을 부풀리지 않았다 (증명되지 않은 것을 "오류"로 쓰지 않음)
