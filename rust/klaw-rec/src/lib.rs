@@ -83,7 +83,7 @@ pub fn read_sem(path: &std::path::Path, law: &Value, version: Option<&str>) -> R
 pub fn process_rows(law: &Value, res: &[Value], chains: Option<&serde_json::Map<String, Value>>, knp: Option<&KnpTable>) -> R<(Value, Records)> {
     let ctx = law_ctx(law, chains)?;
     let recs = law_records(law, res, &ctx, knp)?;
-    let st = stats::stats(law, res, ctx.level, recs.qty_dropped)?;
+    let st = stats::stats(law, res, ctx.level, recs.qty_dropped, &recs.local_reserve)?;
     Ok((st, recs))
 }
 

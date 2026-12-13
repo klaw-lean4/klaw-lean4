@@ -220,6 +220,13 @@ fn main() {
             nfaults += 1;
         }
     }
+    // 3c. 시행일·유효기간 (period_faults, #221)
+    for l in &ck.laws {
+        for f in &l.periods {
+            write_obj(&mut fo, f);
+            nfaults += 1;
+        }
+    }
     // 4. 인용
     let jidx: Option<Vec<usize>> = a.junyong_idx.as_ref().map(|p| {
         let mut v = vec![];

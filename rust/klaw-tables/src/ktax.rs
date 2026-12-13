@@ -2,7 +2,7 @@
 
 use crate::frac::{commas, f64_commas_2f, fraction_str, int, q_f64, q_int, q_str, ValueError, Q};
 use crate::json::J;
-use crate::law::{units, Law};
+use crate::law::{truthy, units, Item, Law};
 use crate::lean::{artlabel, lean_doc, lean_ident, prune_stale_lean, write_if_changed};
 use crate::py::{is_decimal, is_space, is_word, strip};
 use crate::re::{rx, sub, Lb};
@@ -44,6 +44,27 @@ pub struct Rx {
     pub join_fix: Lb,
     pub lead_strip: Regex,
     pub lead_head: Regex,
+    pub item_label: Regex,
+    pub item_del: Regex,
+    pub case_rx: Regex,
+    pub tail_range: Regex,
+    pub other_cmp: Regex,
+    pub multi_cond: Regex,
+    pub mul_rx: Regex,
+    pub norm_over1: Regex,
+    pub norm_over2: Regex,
+    pub norm_il: Regex,
+    pub paren_pair: Regex,
+    pub subj_alias: Regex,
+    pub subj_josa: Regex,
+    pub f_trail_dot: Regex,
+    pub f_proviso: Regex,
+    pub f_hi_prefix: Regex,
+    pub f_lo_prefix: Lb,
+    pub f_slash: Regex,
+    pub f_over_x: Regex,
+    pub f_over_amt: Regex,
+    pub f_mid_jung: Regex,
 }
 
 pub fn rxs() -> &'static Rx {
@@ -69,6 +90,27 @@ pub fn rxs() -> &'static Rx {
         join_fix: Lb::new(r"원\s*(이|초|미)\s+(하|과|상|만)").not_followed(hangul),
         lead_strip: rx(r"(?s)<[^>]*>|┌.*"),
         lead_head: rx(r"^\s*(?:[①-㊿]|\d+\.|[가-하]\.)\s*"),
+        item_label: rx(r"^\s*\d+(?:의\d+)?\.\s*"),
+        item_del: rx(r"^\s*\d+(?:의\d+)?\.\s*삭제"),
+        case_rx: rx(r"인\s*경우(?:에는|에|\s*[:：])\s*"),
+        tail_range: rx(&format!(r"((?:(?:{NUMK})원\s*(?:이상|초과)\s*)?(?:(?:{NUMK})원\s*(?:이하|미만))?)\s*$")),
+        other_cmp: rx(r"\d[\d,.]*\s*[^\s\d]{0,8}\s*(?:이하|이상|미만|초과)"),
+        multi_cond: rx(r"\.\s|다만|이 경우|대해서는|경우로서|경우에는"),
+        mul_rx: rx(&format!(r"\A(.+?)에\s*(.+?)\s*[을를]\s*곱한\s*금액(?:에\s*({NUMK})원\s*을\s*더한\s*금액)?\z")),
+        norm_over1: rx(&format!(r"({NUMK})원\s*[을를]\s*넘는\s*경우")),
+        norm_over2: rx(&format!(r"({NUMK})원\s*[을를]\s*초과하는\s*경우")),
+        norm_il: rx(r"(이상|이하|미만|초과)일\s*경우"),
+        paren_pair: rx(r"\([^()]*\)"),
+        subj_alias: rx(r#"\(이하[^)]*?["“]([^"”]+)["”]\s*(?:이)?라\s*한다\)\s*[이가은는]?\s*$"#),
+        subj_josa: rx(r"\s*[이가은는]\s*$"),
+        f_trail_dot: rx(r"\s*\.\s*$"),
+        f_proviso: rx(r"다만|그러하지|초과할\s*수\s*없"),
+        f_hi_prefix: rx(&format!(r"\A({NUMK})원\s*(?:미만|이하)\s*")),
+        f_lo_prefix: Lb::new(&format!(r"\A({NUMK})원\s*(?:이상|초과)")).not_followed(hangul),
+        f_slash: rx(r"(\d+)\s*/\s*(\d+)"),
+        f_over_x: rx(&format!(r"({NUMK})원\s*초과\s*[가-힣\s]*?x\s*")),
+        f_over_amt: rx(&format!(r"({NUMK})원\s*초과[가-힣]*?액\s*의")),
+        f_mid_jung: rx(&format!(r"[가-힣]+\s*중\s*({NUMK}원\s*을\s*초과하는)")),
     })
 }
 
@@ -363,8 +405,10 @@ pub struct Row {
     pub thr: BigInt,
     pub num: BigInt,
     pub den: BigInt,
+    pub item: Option<i64>,
     pub range_text: String,
     pub formula_text: String,
+    pub rate: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -388,13 +432,15 @@ pub struct Table {
     pub header: String,
     pub rows: Vec<Row>,
     pub failed: Vec<Failed>,
+    pub form: Option<&'static str>,
+    pub step: bool,
     pub law: J,
     pub law_id: String,
     pub law_name: String,
     pub art: i64,
     pub para: i64,
     pub item: i64,
-    pub bx: usize,
+    pub bx: i64,
     pub lead: String,
     pub faults: Vec<Fault>,
 }
@@ -453,8 +499,10 @@ pub fn read_table(bx: &str) -> Result<Option<(String, Vec<Row>, Vec<Failed>)>, V
                 thr,
                 num,
                 den,
+                item: None,
                 range_text: row[row.len() - 2].clone(),
                 formula_text: last(row),
+                rate: None,
             }),
         }
     }
@@ -486,7 +534,7 @@ pub fn fmt(q: &Q) -> String {
     }
 }
 
-pub fn check(rows: &[Row]) -> Vec<Fault> {
+pub fn check(rows: &[Row], step: bool) -> Vec<Fault> {
     let mut faults = Vec::new();
     for k in 0..rows.len().saturating_sub(1) {
         let (a, c) = (&rows[k], &rows[k + 1]);
@@ -516,6 +564,9 @@ pub fn check(rows: &[Row]) -> Vec<Fault> {
                 ),
                 grade: None,
             });
+            continue;
+        }
+        if step {
             continue;
         }
         let b = &c.rg.lo;
@@ -554,6 +605,297 @@ pub fn lead(text: &str) -> String {
     strip(crate::py::prefix_chars(&t, 90)).to_string()
 }
 
+fn norm_item(text: &str) -> String {
+    let r = rxs();
+    let t = r.item_label.replace(text, "");
+    let t = sub(&r.ws, &t, |_| " ".into());
+    let t = strip(&t);
+    let t = r.norm_over1.replace_all(t, "${1}원 초과인 경우");
+    let t = r.norm_over2.replace_all(&t, "${1}원 초과인 경우");
+    r.norm_il.replace_all(&t, "${1}인 경우").into_owned()
+}
+
+fn mask_parens(t: &str) -> String {
+    let mut out = String::with_capacity(t.len());
+    let mut depth: usize = 0;
+    for ch in t.chars() {
+        if ch == '(' || ch == '（' {
+            depth += 1;
+            out.push(ch);
+        } else if (ch == ')' || ch == '）') && depth > 0 {
+            depth -= 1;
+            out.push(ch);
+        } else if depth > 0 {
+            out.push('□');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// TAIL_RANGE: 각 NUMK 앞에 `(?<![\d,.])` 를 보장하면서 끝의 구간 문자열을 찾는다.
+fn find_tail_range(before: &str) -> Option<(usize, &str)> {
+    let r = rxs();
+    let m = r.tail_range.find(before)?;
+    let s = m.as_str();
+    if strip(s).is_empty() {
+        return None;
+    }
+    let start = m.start();
+    if start > 0 {
+        if let Some(prev) = before[..start].chars().next_back() {
+            if deny_num(prev) {
+                return None;
+            }
+        }
+    }
+    Some((start, s))
+}
+
+/// `mask_parens(t)` 의 바이트 오프셋은 `□` 가 3바이트이므로 원본 `t` 와 다를 수 있다.
+/// 문자 인덱스 기준으로 `t` 의 바이트 오프셋을 구한다.
+fn char_pos_to_byte(s: &str, char_idx: usize) -> usize {
+    s.char_indices().nth(char_idx).map_or(s.len(), |(b, _)| b)
+}
+
+fn item_case(text: &str) -> Result<(Option<Range>, String), ValueError> {
+    let r = rxs();
+    let t = norm_item(text);
+    let masked = mask_parens(&t);
+    let Some(m) = r.case_rx.find(&masked) else {
+        return Ok((None, "noCase".into()));
+    };
+    let c_start = masked[..m.start()].chars().count();
+    let c_end = c_start + masked[m.start()..m.end()].chars().count();
+    let b_start = char_pos_to_byte(&t, c_start);
+    let b_end = char_pos_to_byte(&t, c_end);
+    let before = &t[..b_start];
+    let after = strip(&t[b_end..]).to_string();
+    let Some((rm_start, rm_s)) = find_tail_range(before) else {
+        return Ok((None, "noMoneyRange".into()));
+    };
+    let Some(rg) = parse_range(rm_s)? else {
+        return Ok((None, "noMoneyRange".into()));
+    };
+    let mut head = before[..rm_start].to_string();
+    for _ in 0..3 {
+        head = r.paren_pair.replace_all(&head, "").into_owned();
+    }
+    if r.other_cmp.is_match(&head) || r.multi_cond.is_match(&head) {
+        return Ok((None, "multiCondition".into()));
+    }
+    Ok((Some(rg), after))
+}
+
+fn item_subject(text: &str) -> String {
+    let r = rxs();
+    let t = norm_item(text);
+    let masked = mask_parens(&t);
+    let slice = if let Some(m) = r.case_rx.find(&masked) {
+        let c_start = masked[..m.start()].chars().count();
+        &t[..char_pos_to_byte(&t, c_start)]
+    } else {
+        &t[..]
+    };
+    let head = match find_tail_range(slice) {
+        Some((rm_start, _)) => &slice[..rm_start],
+        None => slice,
+    };
+    if let Some(al) = r.subj_alias.captures(head) {
+        return al
+            .get(1)
+            .unwrap()
+            .as_str()
+            .split(is_space)
+            .filter(|x| !x.is_empty())
+            .last()
+            .unwrap_or("")
+            .to_string();
+    }
+    let head = r.paren_pair.replace_all(head, "");
+    let head = r.subj_josa.replace(&head, "");
+    head.split(is_space)
+        .filter(|x| !x.is_empty())
+        .last()
+        .unwrap_or("")
+        .to_string()
+}
+
+fn rate_fullmatch(s: &str) -> Option<Captures<'_>> {
+    let r = rxs();
+    let c = r.rate.finditer(s).into_iter().next()?;
+    let m = c.get(0)?;
+    if m.start() == 0 && m.end() == s.len() {
+        Some(c)
+    } else {
+        None
+    }
+}
+
+fn item_formula(f_in: &str, rg: &Range) -> Result<(Option<(BigInt, BigInt, BigInt, BigInt)>, &'static str), ValueError> {
+    let r = rxs();
+    let f0 = f_in.replace('＋', "+");
+    let mut f = strip(&r.f_trail_dot.replace(&f0, "")).to_string();
+    if f.is_empty() {
+        return Ok((None, "noFormula"));
+    }
+    if r.f_proviso.is_match(&f) {
+        return Ok((None, "proviso"));
+    }
+    if let Some(hi) = &rg.hi {
+        if let Some(c) = r.f_hi_prefix.captures(&f) {
+            if krw(c.get(1).unwrap().as_str())? == *hi {
+                f = f[c.get(0).unwrap().end()..].to_string();
+            }
+        }
+    } else if rg.lo > BigInt::zero() {
+        if let Some(c) = r.f_lo_prefix.finditer(&f).into_iter().next() {
+            if c.get(0).unwrap().start() == 0 && krw(c.get(1).unwrap().as_str())? == rg.lo {
+                let mut rest = &f[c.get(0).unwrap().end()..];
+                while let Some(ch) = rest.chars().next() {
+                    if is_space(ch) {
+                        rest = &rest[ch.len_utf8()..];
+                    } else {
+                        break;
+                    }
+                }
+                f = rest.to_string();
+            }
+        }
+    }
+    if let Some(rc) = rate_fullmatch(&f) {
+        let Some(_) = rate(&rc)? else {
+            return Ok((None, "zeroDenominator"));
+        };
+        return Ok((Some((BigInt::zero(), rg.lo.clone(), BigInt::zero(), BigInt::one())), "rate"));
+    }
+    if let Some(mc) = r.mul_rx.captures(&f) {
+        let rhs = strip(mc.get(2).unwrap().as_str());
+        let Some(rc) = rate_fullmatch(rhs) else {
+            return Ok((None, "rate"));
+        };
+        let Some((num, den)) = rate(&rc)? else {
+            return Ok((None, "zeroDenominator"));
+        };
+        let base = match mc.get(3) {
+            Some(m3) => krw(m3.as_str())?,
+            None => BigInt::zero(),
+        };
+        return Ok((Some((base, BigInt::zero(), num, den)), "linear"));
+    }
+    let f = f.replace('×', "x");
+    let f = r.f_slash.replace_all(&f, "${2}분의 ${1}");
+    let f = r.f_over_x.replace_all(&f, "${1}원을 초과하는 금액의 ");
+    let f = r.f_over_amt.replace_all(&f, "${1}원을 초과하는 금액의");
+    let f = r.f_mid_jung.replace_all(&f, "$1");
+    let v = match parse_formula(&f, "", &rg.lo)? {
+        Ok(v) => v,
+        Err(why) => return Ok((None, why)),
+    };
+    let kind = if v.2.is_zero() { "const" } else { "linear" };
+    Ok((Some(v), kind))
+}
+
+pub fn read_items(items: &[Item]) -> Result<Option<(Vec<Row>, Vec<Failed>, bool)>, ValueError> {
+    let r = rxs();
+    let active: Vec<&Item> = items.iter().filter(|it| !r.item_del.is_match(&it.text)).collect();
+    let mut cases: Vec<(&Item, Option<Range>, String)> = Vec::with_capacity(active.len());
+    for it in active {
+        let (rg, after) = item_case(&it.text)?;
+        cases.push((it, rg, after));
+    }
+    let money: Vec<&(&Item, Option<Range>, String)> =
+        cases.iter().filter(|c| c.1.is_some() && !c.2.is_empty()).collect();
+    if money.len() < 2 {
+        return Ok(None);
+    }
+    let subjs: HashSet<String> = money.iter().map(|c| item_subject(&c.0.text)).collect();
+    if subjs.len() > 1 {
+        return Ok(None);
+    }
+    let priced = cases.iter().any(|(_, rg, f)| {
+        if rg.is_none() || f.is_empty() {
+            return false;
+        }
+        if r.rate.finditer(f).is_empty() {
+            return false;
+        }
+        let cleaned = r.f_trail_dot.replace(f, "");
+        rate_fullmatch(strip(&cleaned)).is_none()
+    });
+    let mut rows: Vec<Row> = Vec::new();
+    let mut failed: Vec<Failed> = Vec::new();
+    let mut kinds: HashSet<&'static str> = HashSet::new();
+    for (k, (it, rg, f)) in cases.into_iter().enumerate() {
+        let Some(rg) = rg else {
+            failed.push(Failed { row: k as i64, reason: f, text: crate::py::prefix_chars(&it.text, 200).to_string() });
+            continue;
+        };
+        if f.is_empty() {
+            failed.push(Failed {
+                row: k as i64,
+                reason: "noFormula".into(),
+                text: crate::py::prefix_chars(&it.text, 200).to_string(),
+            });
+            continue;
+        }
+        let (mut v, mut why) = item_formula(&f, &rg)?;
+        if v.is_none() && !priced {
+            v = Some((BigInt::zero(), rg.lo.clone(), BigInt::zero(), BigInt::one()));
+            why = "opaque";
+        }
+        let Some((base, thr, num, den)) = v else {
+            failed.push(Failed {
+                row: k as i64,
+                reason: why.into(),
+                text: crate::py::prefix_chars(&it.text, 200).to_string(),
+            });
+            continue;
+        };
+        kinds.insert(why);
+        let rate_str = if why == "rate" {
+            let cleaned = r.f_trail_dot.replace(&f, "");
+            let rc = rate_fullmatch(strip(&cleaned)).unwrap();
+            let (rn, rd) = rate(&rc)?.unwrap();
+            Some(format!("{rn}/{rd}"))
+        } else {
+            None
+        };
+        let lo_in = rg.lo_kind != "초과";
+        let hi_in = rg.hi_kind == "이하";
+        rows.push(Row {
+            rg,
+            lo_in,
+            hi_in,
+            base,
+            thr,
+            num,
+            den,
+            item: Some(it.no),
+            range_text: String::new(),
+            formula_text: f,
+            rate: rate_str,
+        });
+    }
+    let only_step = kinds.iter().all(|&k| k == "const" || k == "rate" || k == "opaque");
+    if failed.is_empty() && (kinds.contains("rate") || kinds.contains("opaque")) && !only_step {
+        failed.push(Failed { row: -1, reason: "mixedRate".into(), text: String::new() });
+    }
+    if rows.len() > 1 {
+        let is_desc = rows.windows(2).all(|w| w[0].rg.lo >= w[1].rg.lo);
+        if is_desc {
+            rows.reverse();
+        }
+    }
+    if rows.len() > 1 && rows.iter().all(|row| row.rg.hi.is_none()) {
+        failed.push(Failed { row: -1, reason: "cumulativeThreshold".into(), text: String::new() });
+    } else if !rows.windows(2).all(|w| w[0].rg.lo <= w[1].rg.lo) {
+        failed.push(Failed { row: -1, reason: "order".into(), text: String::new() });
+    }
+    Ok(Some((rows, failed, only_step)))
+}
+
 /// 법령 하나 → 표 목록 (문맥 전용 법령은 호출하지 않는다)
 pub fn scan_law(l: &Law) -> Result<Vec<Table>, ValueError> {
     let mut out = Vec::new();
@@ -573,18 +915,55 @@ pub fn scan_law(l: &Law) -> Result<Vec<Table>, ValueError> {
                 header,
                 rows,
                 failed,
+                form: None,
+                step: false,
                 law: law_j.clone(),
                 law_id: l.id_str(),
                 law_name: l.name.clone(),
                 art,
                 para,
                 item,
-                bx: k,
+                bx: k as i64,
                 lead: ld.get_or_insert_with(|| lead(&text)).clone(),
                 faults: vec![],
             };
             if !t.rows.is_empty() && t.failed.is_empty() {
-                t.faults = check(&t.rows);
+                t.faults = check(&t.rows, false);
+                for f in &mut t.faults {
+                    f.grade = Some(grade(f.kind));
+                }
+            }
+            out.push(t);
+        }
+    }
+    for a in &l.articles {
+        if truthy(&a.deleted) {
+            continue;
+        }
+        for p in &a.paras {
+            if truthy(&p.deleted) || p.items.len() < 2 {
+                continue;
+            }
+            let Some((rows, failed, step)) = read_items(&p.items)? else { continue };
+            let src = if !p.text.is_empty() { &p.text } else { &a.text };
+            let mut t = Table {
+                header: String::new(),
+                rows,
+                failed,
+                form: Some("items"),
+                step,
+                law: law_j.clone(),
+                law_id: l.id_str(),
+                law_name: l.name.clone(),
+                art: a.code,
+                para: p.no,
+                item: 0,
+                bx: -1,
+                lead: lead(src),
+                faults: vec![],
+            };
+            if !t.rows.is_empty() && t.failed.is_empty() {
+                t.faults = check(&t.rows, t.step);
                 for f in &mut t.faults {
                     f.grade = Some(grade(f.kind));
                 }
@@ -600,7 +979,7 @@ fn bi(v: &BigInt) -> J {
 }
 
 pub fn row_json(r: &Row) -> J {
-    J::Obj(vec![
+    let mut kv = vec![
         ("lo", bi(&r.rg.lo)),
         ("lo_kind", J::s(&r.rg.lo_kind)),
         ("hi", r.rg.hi.as_ref().map_or(J::Null, bi)),
@@ -611,9 +990,16 @@ pub fn row_json(r: &Row) -> J {
         ("thr", bi(&r.thr)),
         ("num", bi(&r.num)),
         ("den", bi(&r.den)),
-        ("range_text", J::s(&r.range_text)),
-        ("formula_text", J::s(&r.formula_text)),
-    ])
+    ];
+    if let Some(it) = r.item {
+        kv.push(("item", J::I(it)));
+    }
+    kv.push(("range_text", J::s(&r.range_text)));
+    kv.push(("formula_text", J::s(&r.formula_text)));
+    if let Some(rate) = &r.rate {
+        kv.push(("rate", J::s(rate)));
+    }
+    J::Obj(kv)
 }
 
 pub fn table_json(t: &Table) -> J {
@@ -634,7 +1020,7 @@ pub fn table_json(t: &Table) -> J {
             J::Obj(kv)
         })
         .collect();
-    J::Obj(vec![
+    let mut kv = vec![
         ("header", J::s(&t.header)),
         ("rows", J::Arr(t.rows.iter().map(row_json).collect())),
         (
@@ -646,15 +1032,22 @@ pub fn table_json(t: &Table) -> J {
                     .collect(),
             ),
         ),
+    ];
+    if let Some(form) = t.form {
+        kv.push(("form", J::s(form)));
+        kv.push(("step", J::Bool(t.step)));
+    }
+    kv.extend([
         ("law", t.law.clone()),
         ("law_name", J::s(&t.law_name)),
         ("art", J::I(t.art)),
         ("para", J::I(t.para)),
         ("item", J::I(t.item)),
-        ("box", J::I(t.bx as i64)),
+        ("box", J::I(t.bx)),
         ("lead", J::s(&t.lead)),
         ("faults", J::Arr(faults)),
-    ])
+    ]);
+    J::Obj(kv)
 }
 
 pub fn lean_row(r: &Row) -> String {
@@ -693,8 +1086,20 @@ pub fn emit(tables: &[Table], out: &Path) -> Vec<String> {
             if t.item != 0 {
                 wh += &format!(" 제{}호", t.item.div_euclid(1000));
             }
-            l.push(format!("/-- {} 표 {}: {} -/", wh, t.bx + 1, lean_doc(&t.lead)));
+            let what = if t.form == Some("items") {
+                if t.step { "각 호 (계단표: 구간만)".to_string() } else { "각 호".to_string() }
+            } else {
+                format!("표 {}", t.bx + 1)
+            };
+            l.push(format!("/-- {wh} {what}: {} -/", lean_doc(&t.lead)));
             l.push(format!("def {n} : List Row := [{}]", t.rows.iter().map(lean_row).collect::<Vec<_>>().join(", ")));
+            if t.faults.is_empty() && t.step {
+                l.push("/-- 구간이 빈틈없이 이어진다 (값은 구간마다 정해진 정액 또는 비율). -/".into());
+                l.push(format!(
+                    "theorem {n}_ok : ({n}.all Row.wf && (pairs {n}).all (fun p => adjacent p.1 p.2)) = true := by decide +kernel\n"
+                ));
+                continue;
+            }
             if t.faults.is_empty() {
                 l.push("/-- 구간이 빈틈없이 이어지고 모든 경계에서 이웃한 두 행의 식이 같은 값을 준다. -/".into());
                 l.push(format!("theorem {n}_ok : Table.ok {n} = true := by decide +kernel\n"));

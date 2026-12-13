@@ -249,6 +249,7 @@ pub static PRED_RX: LazyLock<Vec<PredRule>> = LazyLock::new(|| {
         ("expire", r"(?P<v>)효력을\s*(?:잃는다|가진다|상실한다)$".into(), "EFFECT"),
         ("neg", format!(r"{VG}(?:하지|되지|지)\s*아니한다$"), "NEG"),
         ("same", r"(?P<v>)(?:와|과)\s*같다$".into(), "DECL"),
+        ("same_also", r"또한\s+(?P<v>같)다$".into(), "DECL"),
         ("decl", format!(r"{VG}(?:한다|된다|진다|있다|없다|이다|본다|둔다|따른다|갖는다|가진다|받는다|잃는다|든다|된다|른다|친다|낸다|다)$"), "DECL"),
     ];
     rules.into_iter().map(|(n, rx, m)| PredRule { name: n, rx: re(&format!(r"\s*{rx}")), mode: m }).collect()

@@ -36,9 +36,10 @@ fn phrase_alt() -> String {
 const DELEG: &str = r"대통령령(?:으로|이)\s*정하는";
 re!(quote, format!(r#"["“]\s*{}\s*([^"”]+?)\s*["”]"#, DELEG));
 re!(tail_rx, r#"\s*(?:이란|란|은|는)\s*([^"“]*?)\s*(?:[을를]\s*말(?:한다|하며|하고)|(?:으로|로)\s*한다)"#);
-re!(lawref, r"(?<![가-힣」])법\s*(제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호)?)");
+re!(lawref, r"(?<![가-힣」])법\s*(제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호)?)((?:\s*(?:및|,)\s*제\d+항)*)");
 re!(same_rx, r"같은\s*(조|항|호)(?:\s*제(\d+)항)?(?:\s*제(\d+)호)?");
 re!(other_rx, r"「|(?<![가-힣])영\s*제\d+조");
+re!(more_para_rx, r"제(\d+)항");
 re!(loc_rx, r"제(\d+)조(?:의(\d+))?(?:\s*제(\d+)항)?(?:\s*제(\d+)호)?");
 re!(v_rate, r"(\d[\d,]*\s*[천만]?)\s*분\s*의\s*(\d+(?:\.\d+)?)");
 re!(v_pct, r"(\d+(?:\.\d+)?)\s*(?:퍼센트|%|％)");
@@ -46,8 +47,30 @@ re!(v_won, format!("({})원", NUMK));
 re!(lo_rx, format!(r"({})\s*(이상|초과)\s*$", val()));
 re!(rate_of, format!(r"(.+?)의\s*({})(?:\s*(?:에\s*(?:해당|상당)하는|인)\s*[가-힣]+(?:\s*수)?)?", RATE));
 re!(each_rx, r"다음\s*각\s*호의\s*구분에\s*따른\s*[가-힣 ]+");
-re!(lead_rx, r"^(?:연|각각)\s*");
+re!(malhaedoe_rx, r"(.+?)\s*[을를]\s*말하되\s*,?.*?다음\s*각\s*호의\s*[가-힣 ]+");
+re!(mok_head_rx, r"다음\s*각\s*목의\s*구분에\s*따른\s*[가-힣 ]+?\s+(?=[가-하]\.\s)");
+re!(mok_split_rx, r"\s(?=[가-하]\.\s)");
+re!(lead_rx, r"^(?:연\s*이율|연|각각)\s*");
 re!(tag_rx, r"<[^>]*>");
+re!(item_no_rx, r"^\d+(?:의\d+)?\.\s*");
+re!(proviso_rx, r"[.,]?\s*다만\s*,");
+re!(paren_rx, r"\([^()]*\)");
+re!(item_range_rx, format!(r"(?:(.+?)\s*의\s*)?({})\s*(?:부터|에서)\s*({})\s*까지\s*\.?", val(), val()));
+re!(final_rx, format!(r"({})\s*({})([^.]{{0,60}}?)대통령령(?:으로|이)\s*정한다", val(), phrase_alt()));
+re!(obj_rx, format!(r"({})\s*({})([^.]{{0,60}}?)대통령령(?:으로|이)\s*정하는\s*바에\s*따라\s*([^.]{{0,40}}?)\s*(?:을|를)\s*(?:부과|징수|받|지급|납부)", val(), phrase_alt()));
+re!(subj_rx, r"^\s*(?:[①-⑳]|\d+\.|[가-하]\.)?\s*(.+?)(?:은|는)\s");
+re!(art_head_rx, r"^제\d+조(?:의\d+)?\([^)]*\)\s*");
+re!(rate_noun_end_rx, r"(?:요율|비율|금액)$");
+re!(of_split_rx, r"의\s*");
+re!(assign_rx, r#"(?<![가-힣」])법\s*(제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호)?)(?:\s*(?:본문|전단))?\s*에\s*따른\s*([^"“”.,:]{1,80}?)\s*(?<!같)(?:은|는)\s+((?:각각\s*)?[^.]{1,120}?)\s*(?:으로|로)\s*한다"#);
+re!(same_part_rx, r"\s*및\s*같은\s*조\s*(제\d+항)\s*에\s*따른\s*");
+
+fn upto() -> String {
+    format!(r"(?:({})원\s*의\s*({})\s*에\s*(?:해당|상당)하는\s*금액|({}))", NUMK, RATE, val())
+}
+fn each_cap_prefix() -> String {
+    format!(r"다음\s*각\s*호의\s*어느\s*하나에서\s*정한\s*범위{}\s*{}\s*", IN, DELEG)
+}
 
 pub type Kind = &'static str; // "rate" | "won"
 
@@ -74,12 +97,23 @@ pub type Bound = (bool, bool, Frac);
 pub type Cap = (Kind, Vec<Bound>, String, String);
 
 fn caps_rx(what: &str) -> Re {
-    let w: Vec<String> = rm_ws(what).chars().map(|c| fancy_regex::escape(&c.to_string()).into_owned()).collect();
-    let w = w.join(r"\s*");
+    let w = w_pat(what);
     Re::new(&format!(
-        r"({})\s*({})[^.]{{0,40}}?{}\s*{}(?=[을를이가은는의과와로에도및\s,.)」]|$)",
+        r"({})\s*({})[^.]{{0,40}}?{}\s*{}(?=[을를이가은는의과와으로에도및\s,.)」]|$)",
         val(),
         phrase_alt(),
+        DELEG,
+        w
+    ))
+}
+
+fn caps_rr_rx(what: &str) -> Re {
+    let w = w_pat(what);
+    Re::new(&format!(
+        r"({})\s*(?:부터|에서)\s*{}\s*까지의\s*범위{}[^.]{{0,40}}?{}\s*{}(?=[을를이가은는의과와로에도및\s,.)」]|$)",
+        val(),
+        upto(),
+        IN,
         DELEG,
         w
     ))
@@ -89,13 +123,14 @@ fn caps_rx(what: &str) -> Re {
 #[derive(Default)]
 pub struct CapsCache;
 
-fn caps_rx_cached(what: &str) -> std::sync::Arc<Re> {
-    static M: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::sync::Arc<Re>>>> = std::sync::OnceLock::new();
+fn caps_rx_cached(what: &str) -> (std::sync::Arc<Re>, std::sync::Arc<Re>) {
+    static M: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (std::sync::Arc<Re>, std::sync::Arc<Re>)>>> =
+        std::sync::OnceLock::new();
     let m = M.get_or_init(Default::default);
     if let Some(r) = m.lock().unwrap().get(what) {
         return r.clone();
     }
-    let r = std::sync::Arc::new(caps_rx(what));
+    let r = (std::sync::Arc::new(caps_rr_rx(what)), std::sync::Arc::new(caps_rx(what)));
     m.lock().unwrap().entry(what.to_string()).or_insert(r).clone()
 }
 
@@ -110,24 +145,51 @@ fn gate_cached(what: &str) -> std::sync::Arc<Re> {
     if let Some(r) = m.lock().unwrap().get(what) {
         return r.clone();
     }
-    let r = std::sync::Arc::new(Re::new(&format!(r"(?:{})[^.]{{0,40}}?{}\s*{}", phrase_alt(), DELEG, w_pat(what))));
+    let r = std::sync::Arc::new(Re::new(&format!(
+        r"(?:{}|까지의\s*범위{})[^.]{{0,40}}?{}\s*{}",
+        phrase_alt(),
+        IN,
+        DELEG,
+        w_pat(what)
+    )));
     m.lock().unwrap().entry(what.to_string()).or_insert(r).clone()
 }
 
 /// kcap.caps_for
 pub fn caps_for(text: &str, what: &str, _cache: &mut CapsCache) -> Vec<Cap> {
-    // 일치하려면 공백을 지운 본문에 '대통령령' 과 공백을 지운 W 가 있어야 한다(W 의 글자 사이는 \s* 다).
-    // 없으면 정규식을 만들지 않는다: 결과는 같고, W 마다 큰 유니코드 클래스를 컴파일하는 비용을 던다
     if !text.contains("대통령령") || !rm_ws(text).contains(&rm_ws(what)) {
         return Vec::new();
     }
-    // 전체 패턴의 뒷부분 `(PHRASE)[^.]{0,40}?DELEG\s*W` 가 본문에 없으면 전체도 맞지 않는다. 이 패턴은 \d 클래스가 없어
-    // 싸게 만든다(전체 패턴은 W 마다 컴파일에 수 ms 가 든다)
     if !gate_cached(what).is_search(text) {
         return Vec::new();
     }
-    let rx = caps_rx_cached(what);
+    let (rr, rx) = caps_rx_cached(what);
     let mut out = Vec::new();
+    for m in rr.finditer(text) {
+        let g = m.all();
+        let b = g.rfind("대통령령").unwrap();
+        if sl(g, 0, b).contains("대통령령") {
+            continue;
+        }
+        let lo = match value(m.gs(1)) {
+            Some(v) => v,
+            None => continue,
+        };
+        let hi = if let Some(g4) = m.g(4) {
+            value(g4)
+        } else {
+            match value(m.gs(3)) {
+                Some(("rate", r)) => krw(m.gs(2)).ok().map(|k| ("won", Frac::int(k).mul(&r))),
+                _ => None,
+            }
+        };
+        let hi = match hi {
+            Some(v) if v.0 == lo.0 => v,
+            _ => continue,
+        };
+        let pre = rm_ws(&text[back(text, m.start(), 40)..m.start()]);
+        out.push((lo.0, vec![(false, false, lo.1), (true, false, hi.1)], ws1(g), pre));
+    }
     for m in rx.finditer(text) {
         let g = m.all();
         let a = m.e(2) - m.start();
@@ -160,22 +222,169 @@ pub fn caps_for(text: &str, what: &str, _cache: &mut CapsCache) -> Vec<Cap> {
     out
 }
 
+fn item_value(t: &str) -> Option<(String, String, bool)> {
+    let t = strip(&tag_rx().sub(&ws1(t), "")).to_string();
+    let idx = t.find(':')?;
+    let head = strip(&item_no_rx().sub1(&t[..idx], "")).to_string();
+    let mut body = &t[idx + 1..];
+    let has_proviso = if let Some(pm) = proviso_rx().search(body) {
+        body = &body[..pm.start()];
+        true
+    } else {
+        false
+    };
+    let body = strip(body).trim_end_matches('.').to_string();
+    Some((head, body, has_proviso))
+}
+
+fn noparen(s: &str) -> String {
+    let mut cur = s.to_string();
+    while paren_rx().is_search(&cur) {
+        cur = paren_rx().sub(&cur, "");
+    }
+    cur
+}
+
+fn subject_at(text: &str, pos: usize) -> Option<String> {
+    let sub = &text[..pos];
+    let p1 = sub.rfind(". ").map(|i| i as isize).unwrap_or(-1);
+    let p2 = sub.rfind(".\n").map(|i| i as isize).unwrap_or(-1);
+    let st = (p1.max(p2) + 1).max(0) as usize;
+    let slice = art_head_rx().sub1(&text[st..pos], "");
+    let m = subj_rx().match_at(&slice, 0)?;
+    Some(rm_ws(&noparen(m.gs(1))))
+}
+
+fn split_by_re<'a>(rx: &Re, s: &'a str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut last = 0;
+    for (a, b) in rx.spans(s) {
+        out.push(&s[last..a]);
+        last = b;
+    }
+    out.push(&s[last..]);
+    out
+}
+
+pub fn caps_named(text: &str, name: &str, cache: &mut CapsCache) -> Vec<Cap> {
+    let key = rm_ws(name);
+    let mut out = Vec::new();
+    for m in final_rx().finditer(text) {
+        if m.gs(3).contains("대통령령") || subject_at(text, m.start()).as_deref() != Some(key.as_str()) {
+            continue;
+        }
+        let v = match value(m.gs(1)) {
+            Some(v) => v,
+            None => continue,
+        };
+        let g2 = m.gs(2);
+        let (upper, strict) = phrase_res().iter().find(|(p, _, _)| p.is_full(g2)).map(|(_, u, s)| (*u, *s)).unwrap();
+        let mut bounds: Vec<Bound> = vec![(upper, strict, v.1.clone())];
+        let mut start = m.start();
+        let w0 = back(text, start, 40);
+        if let Some(lo) = lo_rx().search(&text[w0..start]) {
+            if upper {
+                if let Some(lv) = value(lo.gs(1)) {
+                    if lv.0 == v.0 {
+                        bounds.insert(0, (false, lo.gs(2) == "초과", lv.1));
+                        start = w0 + lo.start();
+                    }
+                }
+            }
+        }
+        let pre = rm_ws(&text[back(text, start, 40)..start]);
+        out.push((v.0, bounds, ws1(&text[start..m.end()]), pre));
+    }
+    for m in obj_rx().finditer(text) {
+        if m.gs(3).contains("대통령령") {
+            continue;
+        }
+        let x = rm_ws(&noparen(m.gs(4)));
+        if x.is_empty() || !(key.ends_with(&x) || (key.contains(&x) && rate_noun_end_rx().is_search(&key))) {
+            continue;
+        }
+        let v = match value(m.gs(1)) {
+            Some(v) => v,
+            None => continue,
+        };
+        let g2 = m.gs(2);
+        let (upper, strict) = phrase_res().iter().find(|(p, _, _)| p.is_full(g2)).map(|(_, u, s)| (*u, *s)).unwrap();
+        let pre = rm_ws(&text[back(text, m.start(), 40)..m.start()]);
+        out.push((v.0, vec![(upper, strict, v.1)], ws1(m.all()), pre));
+    }
+    let parts = split_by_re(of_split_rx(), name);
+    for k in 0..parts.len() {
+        let what = parts[k..].join("의 ");
+        for c in caps_for(text, &what, cache) {
+            let first_tok = c.2.split(' ').next().unwrap_or("");
+            let pos = text.find(first_tok).unwrap_or(0);
+            let subj = subject_at(text, pos);
+            if k == 0 || subj.as_deref() == Some(rm_ws(&parts[..k].join("의")).as_str()) {
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+pub fn assignments(text: &str) -> Vec<(String, Loc, String)> {
+    let mut out = Vec::new();
+    for m in assign_rx().finditer(text) {
+        let (a, p, i) = loc(m.gs(1));
+        let g2 = m.gs(2);
+        let g3 = m.gs(3).to_string();
+        let mut pieces: Vec<&str> = Vec::new();
+        let mut caps: Vec<&str> = Vec::new();
+        let mut last = 0;
+        for sm in same_part_rx().finditer(g2) {
+            pieces.push(&g2[last..sm.start()]);
+            caps.push(sm.gs(1));
+            last = sm.end();
+        }
+        pieces.push(&g2[last..]);
+        out.push((strip(pieces[0]).to_string(), (a, p, i), g3.clone()));
+        for (idx, para_s) in caps.into_iter().enumerate() {
+            let pn = int_sat(&para_s["제".len()..para_s.len() - "항".len()]);
+            out.push((strip(pieces[idx + 1]).to_string(), (a, pn, 0), g3.clone()));
+        }
+    }
+    out
+}
+
 pub type Vals = Result<Vec<(Kind, Frac, String)>, &'static str>;
 
 /// kcap.values. 바깥 Err 는 파이썬이 예외(TypeError)를 내는 경우
-pub fn values(s: &str, law_pre: &str, kids: &[String]) -> Result<Vals, String> {
+pub fn values(s: &str, law_pre: &str, kids: &[String], mut notes: Option<&mut Vec<&'static str>>) -> Result<Vals, String> {
     let s = strip(&ws1(s)).to_string();
     let core = lead_rx().sub1(&s, "");
     if let Some(v) = value(&core) {
         return Ok(Ok(vec![(v.0, v.1, s)]));
     }
     if let Some(m) = rate_of().fullmatch(&core) {
-        let base = rm_ws(m.gs(1));
+        let base = rm_ws(&noparen(m.gs(1)));
         if !law_pre.ends_with(&format!("{}의", base)) && !law_pre.ends_with(&base) {
             return Ok(Err("baseMismatch"));
         }
         let v = value(m.gs(2)).ok_or_else(|| "TypeError: 'NoneType' object is not subscriptable".to_string())?;
         return Ok(Ok(vec![(v.0, v.1, s)]));
+    }
+    if let Some(m) = malhaedoe_rx().fullmatch(&s) {
+        let head = match values(m.gs(1), law_pre, &[], None)? {
+            Ok(v) if v.len() == 1 => v,
+            _ => return Ok(Err("notSingleValue")),
+        };
+        if kids.is_empty() {
+            return Ok(Err("noItems"));
+        }
+        let rest = values("다음 각 호의 구분에 따른 값", law_pre, kids, notes)?;
+        return Ok(match rest {
+            Ok(mut r) => {
+                let mut all = head;
+                all.append(&mut r);
+                Ok(all)
+            }
+            Err(e) => Err(e),
+        });
     }
     if each_rx().is_full(&s) {
         if kids.is_empty() {
@@ -183,18 +392,43 @@ pub fn values(s: &str, law_pre: &str, kids: &[String]) -> Result<Vals, String> {
         }
         let mut out = Vec::new();
         for t in kids {
-            let t = strip(&tag_rx().sub(&ws1(t), "")).to_string();
-            if !t.contains(':') {
+            let Some(iv) = item_value(t) else {
                 return Ok(Err("itemNotValue"));
-            }
-            let last = &t[t.rfind(':').unwrap() + 1..];
-            let r = values(last, law_pre, &[])?;
-            match r {
-                Ok(v) if v.len() == 1 => {
-                    let (k, q, _) = v.into_iter().next().unwrap();
-                    out.push((k, q, t.clone()));
+            };
+            let tt = strip(&tag_rx().sub(&ws1(t), "")).to_string();
+            let segs: Vec<Option<String>> = if let Some(mk) = mok_head_rx().match_at(&iv.1, 0) {
+                let rest = format!(" {}", &iv.1[mk.end()..]);
+                split_by_re(mok_split_rx(), &rest)
+                    .into_iter()
+                    .filter(|g| !strip(g).is_empty())
+                    .map(|g| Some(g.to_string()))
+                    .collect()
+            } else {
+                vec![None]
+            };
+            for g in segs {
+                let val_s: String = match g {
+                    Some(gs) => {
+                        let Some(ci) = gs.find(':') else {
+                            return Ok(Err("itemNotValue"));
+                        };
+                        strip(&gs[ci + 1..]).trim_end_matches('.').to_string()
+                    }
+                    None => iv.1.clone(),
+                };
+                let r = values(&val_s, law_pre, &[], None)?;
+                match r {
+                    Ok(v) if v.len() == 1 => {
+                        let (k, q, _) = v.into_iter().next().unwrap();
+                        out.push((k, q, tt.clone()));
+                    }
+                    _ => return Ok(Err("itemNotValue")),
                 }
-                _ => return Ok(Err("itemNotValue")),
+            }
+            if iv.2 {
+                if let Some(n) = notes.as_deref_mut() {
+                    n.push("proviso");
+                }
             }
         }
         return Ok(Ok(out));
@@ -251,6 +485,7 @@ pub fn definitions(text: &str) -> Vec<Def> {
         let other = other_rx().spans(before).into_iter().map(|x| x.1).max();
         let mut where_: Option<Loc> = None;
         let mut why: Option<&'static str> = None;
+        let mut more: Vec<Loc> = Vec::new();
         match best {
             None => why = Some("noLawRef"),
             Some((end, law, r)) => {
@@ -259,7 +494,14 @@ pub fn definitions(text: &str) -> Vec<Def> {
                 } else if nchars(&before[end..]) > 60 {
                     why = Some("farRef");
                 } else if law {
-                    where_ = Some(loc(r.gs(1)));
+                    let w = loc(r.gs(1));
+                    where_ = Some(w);
+                    if w.1 != 0 {
+                        let g2 = r.gs(2);
+                        for pm in more_para_rx().finditer(g2) {
+                            more.push((w.0, int_sat(pm.gs(1)), 0));
+                        }
+                    }
                 } else if prev.is_none() {
                     why = Some("noLawRef");
                 } else {
@@ -285,7 +527,13 @@ pub fn definitions(text: &str) -> Vec<Def> {
                 seg = q.end();
             }
             Some(t) => {
-                out.push((what, where_, Some(t.gs(1).to_string()), why));
+                let v = t.gs(1).to_string();
+                out.push((what.clone(), where_, Some(v.clone()), why));
+                if why.is_none() {
+                    for w2 in more {
+                        out.push((what.clone(), Some(w2), Some(v.clone()), None));
+                    }
+                }
                 seg = t.end();
             }
         }
@@ -309,17 +557,199 @@ pub struct Pair {
     pub strict: bool,
     pub cap: Frac,
     pub val: Frac,
+    pub form: Option<&'static str>,
 }
 
 fn frac_j(q: &Frac) -> J {
     J::Arr(vec![J::Int(q.n.clone()), J::Int(q.d.clone())])
 }
 
+type ItemCap = (i64, String, Kind, Vec<Bound>, String, String);
+
+enum ItemCapsResult {
+    NotForm,
+    Bad(&'static str),
+    Ok(Vec<ItemCap>),
+}
+
+fn each_cap_rx_cached(what: &str) -> std::sync::Arc<Re> {
+    static M: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::sync::Arc<Re>>>> = std::sync::OnceLock::new();
+    let m = M.get_or_init(Default::default);
+    if let Some(r) = m.lock().unwrap().get(what) {
+        return r.clone();
+    }
+    let r = std::sync::Arc::new(Re::new(&format!(
+        r"{}{}(?=[을를이가은는의과와로에도및\s,.)」]|$)",
+        each_cap_prefix(),
+        w_pat(what)
+    )));
+    m.lock().unwrap().entry(what.to_string()).or_insert(r).clone()
+}
+
+fn item_caps(head_text: &str, items: &[(i64, &str)], what: &str) -> ItemCapsResult {
+    if !head_text.contains("다음") || !each_cap_rx_cached(what).is_search(head_text) {
+        return ItemCapsResult::NotForm;
+    }
+    let mut out = Vec::new();
+    for &(code, t) in items {
+        let Some(iv) = item_value(t) else {
+            return ItemCapsResult::Bad("itemCapShape");
+        };
+        let Some(m) = item_range_rx().fullmatch(&iv.1) else {
+            return ItemCapsResult::Bad("itemCapShape");
+        };
+        let (Some(lo), Some(hi)) = (value(m.gs(2)), value(m.gs(3))) else {
+            return ItemCapsResult::Bad("itemCapShape");
+        };
+        if lo.0 != hi.0 {
+            return ItemCapsResult::Bad("itemCapShape");
+        }
+        let base = rm_ws(m.gs(1));
+        let pre = if base.is_empty() { String::new() } else { format!("{}의", base) };
+        out.push((code, iv.0, lo.0, vec![(false, false, lo.1), (true, false, hi.1)], iv.1, pre));
+    }
+    if out.is_empty() {
+        ItemCapsResult::Bad("itemCapShape")
+    } else {
+        ItemCapsResult::Ok(out)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_pairs(
+    pairs: &mut Vec<Pair>,
+    parent: &Law,
+    dec: &Law,
+    law_loc: &str,
+    art: i64,
+    para: i64,
+    item: i64,
+    sub: i64,
+    what: &str,
+    kind: Kind,
+    bounds: &[Bound],
+    ctext: &str,
+    v: &Frac,
+    vt: &str,
+    form: Option<&'static str>,
+) {
+    for (upper, strict, cap) in bounds {
+        let ok = if *upper {
+            if *strict { v < cap } else { v <= cap }
+        } else if *strict {
+            v > cap
+        } else {
+            v >= cap
+        };
+        let mut kv = vec![
+            ("law", J::s(&parent.id)),
+            ("law_name", J::s(&parent.name)),
+            ("law_loc", J::s(law_loc)),
+            ("dec", J::s(&dec.id)),
+            ("dec_name", J::s(&dec.name)),
+            ("art", J::i(art)),
+            ("para", J::i(para)),
+            ("item", J::i(item)),
+            ("sub", J::i(sub)),
+            ("what", J::s(what)),
+            ("kind", J::s(kind)),
+            ("upper", J::Bool(*upper)),
+            ("strict", J::Bool(*strict)),
+            ("cap", frac_j(cap)),
+            ("val", frac_j(v)),
+            ("cap_text", J::s(ctext)),
+            ("val_text", J::s(vt)),
+            ("ok", J::Bool(ok)),
+        ];
+        if let Some(fm) = form {
+            kv.push(("form", J::s(fm)));
+        }
+        pairs.push(Pair {
+            j: J::obj(kv),
+            ok,
+            dec_name: dec.name.clone(),
+            art,
+            what: what.to_string(),
+            val_text: vt.to_string(),
+            law_name: parent.name.clone(),
+            law_loc: law_loc.to_string(),
+            cap_text: ctext.to_string(),
+            kind,
+            upper: *upper,
+            strict: *strict,
+            cap: cap.clone(),
+            val: v.clone(),
+            form,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pair_items(
+    ic: ItemCapsResult,
+    dec: &Law,
+    parent: &Law,
+    art: i64,
+    para: i64,
+    item: i64,
+    what: &str,
+    vtext: &str,
+    dunits: &[(i64, i64, i64, String)],
+    la: i64,
+    lp: i64,
+    pairs: &mut Vec<Pair>,
+    why: &mut Vec<String>,
+) -> Result<(), String> {
+    let ic = match ic {
+        ItemCapsResult::Bad(r) => {
+            why.push(r.to_string());
+            return Ok(());
+        }
+        ItemCapsResult::Ok(v) => v,
+        ItemCapsResult::NotForm => return Ok(()),
+    };
+    if item != 0 || !each_rx().is_full(strip(&ws1(vtext))) {
+        why.push("itemMismatch".into());
+        return Ok(());
+    }
+    let kids: Vec<&(i64, i64, i64, String)> = dunits
+        .iter()
+        .filter(|u| u.0 == art && u.1 == para && u.2 != 0 && u.2.rem_euclid(1000) == 0)
+        .collect();
+    let ivs: Vec<Option<(String, String, bool)>> = kids.iter().map(|u| item_value(&u.3)).collect();
+    if kids.len() != ic.len()
+        || ivs
+            .iter()
+            .zip(ic.iter())
+            .any(|(iv, c)| iv.as_ref().map(|x| rm_ws(&x.0) != rm_ws(&c.1)).unwrap_or(true))
+    {
+        why.push("itemMismatch".into());
+        return Ok(());
+    }
+    for ((code, _, kind, bounds, ctext, pre), (iv, u)) in ic.into_iter().zip(ivs.into_iter().zip(kids.into_iter())) {
+        let iv = iv.unwrap();
+        let vs = values(&iv.1, &pre, &[], None)?;
+        match vs {
+            Ok(v) if v.len() == 1 && v[0].0 == kind => {
+                if iv.2 {
+                    why.push("proviso".into());
+                }
+                let vt = strip(&tag_rx().sub(&ws1(&u.3), "")).to_string();
+                let ll = locstr(la, lp, code);
+                add_pairs(pairs, parent, dec, &ll, art, para, u.2, 0, what, kind, &bounds, &ctext, &v[0].1, &vt, None);
+            }
+            Err(_) => why.push("itemNotValue".into()),
+            _ => why.push("kindMismatch".into()),
+        }
+    }
+    Ok(())
+}
+
 /// 시행령 하나의 짝과 실패 사유 (순서대로)
-pub fn scan_dec(laws: &[Law], by_name: &HashMap<&str, usize>, di: usize, cache: &mut CapsCache) -> Result<(Vec<Pair>, Vec<&'static str>), String> {
+pub fn scan_dec(laws: &[Law], by_name: &HashMap<&str, usize>, di: usize, cache: &mut CapsCache) -> Result<(Vec<Pair>, Vec<String>), String> {
     let dec = &laws[di];
     let mut pairs = Vec::new();
-    let mut why = Vec::new();
+    let mut why: Vec<String> = Vec::new();
     if dec.context || !dec.name.ends_with("시행령") {
         return Ok((pairs, why));
     }
@@ -334,92 +764,171 @@ pub fn scan_dec(laws: &[Law], by_name: &HashMap<&str, usize>, di: usize, cache: 
     for (art, para, item, text) in &dunits {
         for (what, where_, vtext, bad) in definitions(text) {
             if let Some(b) = bad {
-                why.push(b);
+                why.push(b.to_string());
                 continue;
             }
             let (la, lp, li) = where_.unwrap();
+            let scope: Vec<&(i64, i64, i64, String)> = punits
+                .iter()
+                .filter(|u| u.0 == la && (lp == 0 || u.1 == lp) && (li == 0 || u.2 == li))
+                .collect();
             let mut cs = Vec::new();
-            for u in &punits {
-                if u.0 == la && (lp == 0 || u.1 == lp) && (li == 0 || u.2 == li) {
-                    cs.extend(caps_for(&u.3, &what, cache));
-                }
+            for u in &scope {
+                cs.extend(caps_for(&u.3, &what, cache));
             }
             if cs.is_empty() {
-                why.push("noCap");
+                let mut ic: Vec<ItemCapsResult> = Vec::new();
+                for u in &scope {
+                    if u.2 == 0 {
+                        let pitems: Vec<(i64, &str)> = punits
+                            .iter()
+                            .filter(|v| v.0 == u.0 && v.1 == u.1 && v.2 != 0 && v.2.rem_euclid(1000) == 0)
+                            .map(|v| (v.2, v.3.as_str()))
+                            .collect();
+                        let r = item_caps(&u.3, &pitems, &what);
+                        if !matches!(r, ItemCapsResult::NotForm) {
+                            ic.push(r);
+                        }
+                    }
+                }
+                if ic.len() == 1 {
+                    pair_items(
+                        ic.pop().unwrap(),
+                        dec,
+                        parent,
+                        *art,
+                        *para,
+                        *item,
+                        &what,
+                        vtext.as_deref().unwrap_or(""),
+                        &dunits,
+                        la,
+                        lp,
+                        &mut pairs,
+                        &mut why,
+                    )?;
+                    continue;
+                }
+                why.push(if ic.is_empty() { "noCap" } else { "ambiguousCap" }.into());
                 continue;
             }
             if cs.len() > 1 {
-                why.push("ambiguousCap");
+                why.push("ambiguousCap".into());
                 continue;
             }
             let (kind, bounds, ctext, pre) = cs.pop().unwrap();
             let mut kids: Vec<String> = if *item == 0 {
-                dunits.iter().filter(|u| u.0 == *art && u.1 == *para && u.2 != 0 && u.2.rem_euclid(1000) == 0).map(|u| u.3.clone()).collect()
+                dunits
+                    .iter()
+                    .filter(|u| u.0 == *art && u.1 == *para && u.2 != 0 && u.2.rem_euclid(1000) == 0)
+                    .map(|u| u.3.clone())
+                    .collect()
             } else {
                 vec![]
             };
             if *item == 0 && dunits.iter().any(|u| u.0 == *art && u.1 == *para && u.2.rem_euclid(1000) != 0) {
                 kids = vec![];
             }
-            let vs = match values(vtext.as_deref().unwrap_or(""), &pre, &kids)? {
+            let mut notes = Vec::new();
+            let vs = values(vtext.as_deref().unwrap_or(""), &pre, &kids, Some(&mut notes))?;
+            for n in notes {
+                why.push(n.to_string());
+            }
+            let vs = match vs {
                 Ok(v) => v,
                 Err(w) => {
-                    why.push(w);
+                    why.push(w.to_string());
                     continue;
                 }
             };
             if vs.iter().any(|v| v.0 != kind) {
-                why.push("kindMismatch");
+                why.push("kindMismatch".into());
                 continue;
             }
             let multi = vs.len() > 1;
+            let ll = locstr(la, lp, li);
             for (j, (_, v, vt)) in vs.iter().enumerate() {
-                for (upper, strict, cap) in &bounds {
-                    let ok = if *upper {
-                        if *strict { v < cap } else { v <= cap }
-                    } else if *strict {
-                        v > cap
-                    } else {
-                        v >= cap
-                    };
-                    let law_loc = locstr(la, lp, li);
-                    let jv = J::obj(vec![
-                        ("law", J::s(&parent.id)),
-                        ("law_name", J::s(&parent.name)),
-                        ("law_loc", J::s(&law_loc)),
-                        ("dec", J::s(&dec.id)),
-                        ("dec_name", J::s(&dec.name)),
-                        ("art", J::i(*art)),
-                        ("para", J::i(*para)),
-                        ("item", J::i(*item)),
-                        ("sub", J::i(if multi { j as i64 + 1 } else { 0 })),
-                        ("what", J::s(&what)),
-                        ("kind", J::s(kind)),
-                        ("upper", J::Bool(*upper)),
-                        ("strict", J::Bool(*strict)),
-                        ("cap", frac_j(cap)),
-                        ("val", frac_j(v)),
-                        ("cap_text", J::s(&ctext)),
-                        ("val_text", J::s(vt)),
-                        ("ok", J::Bool(ok)),
-                    ]);
-                    pairs.push(Pair {
-                        j: jv,
-                        ok,
-                        dec_name: dec.name.clone(),
-                        art: *art,
-                        what: what.clone(),
-                        val_text: vt.clone(),
-                        law_name: parent.name.clone(),
-                        law_loc,
-                        cap_text: ctext.clone(),
-                        kind,
-                        upper: *upper,
-                        strict: *strict,
-                        cap: cap.clone(),
-                        val: v.clone(),
-                    });
+                add_pairs(
+                    &mut pairs,
+                    parent,
+                    dec,
+                    &ll,
+                    *art,
+                    *para,
+                    *item,
+                    if multi { j as i64 + 1 } else { 0 },
+                    &what,
+                    kind,
+                    &bounds,
+                    &ctext,
+                    v,
+                    vt,
+                    None,
+                );
+            }
+        }
+        // 따옴표 없이 '법 제X조제Y항에 따른 W은 V로 한다' 로 채운 꼴. 사유는 assign: 을 붙여 따로 센다.
+        for (what, (la, lp, li), vtext) in assignments(text) {
+            let scope: Vec<&(i64, i64, i64, String)> = punits
+                .iter()
+                .filter(|u| u.0 == la && (lp == 0 || u.1 == lp) && (li == 0 || u.2 == li))
+                .collect();
+            let mut cs = Vec::new();
+            for u in &scope {
+                cs.extend(caps_named(&u.3, &what, cache));
+            }
+            if cs.is_empty() {
+                why.push("assign:noCap".into());
+                continue;
+            }
+            if cs.len() > 1 {
+                why.push("assign:ambiguousCap".into());
+                continue;
+            }
+            let (kind, bounds, ctext, pre) = cs.pop().unwrap();
+            let mut kids: Vec<String> = if *item == 0 {
+                dunits
+                    .iter()
+                    .filter(|u| u.0 == *art && u.1 == *para && u.2 != 0 && u.2.rem_euclid(1000) == 0)
+                    .map(|u| u.3.clone())
+                    .collect()
+            } else {
+                vec![]
+            };
+            if *item == 0 && dunits.iter().any(|u| u.0 == *art && u.1 == *para && u.2.rem_euclid(1000) != 0) {
+                kids = vec![];
+            }
+            let vs = match values(&vtext, &pre, &kids, None)? {
+                Ok(v) => v,
+                Err(w) => {
+                    why.push(format!("assign:{w}"));
+                    continue;
                 }
+            };
+            if vs.iter().any(|v| v.0 != kind) {
+                why.push("assign:kindMismatch".into());
+                continue;
+            }
+            let multi = vs.len() > 1;
+            let ll = locstr(la, lp, li);
+            for (j, (_, v, vt)) in vs.iter().enumerate() {
+                add_pairs(
+                    &mut pairs,
+                    parent,
+                    dec,
+                    &ll,
+                    *art,
+                    *para,
+                    *item,
+                    if multi { j as i64 + 1 } else { 0 },
+                    &what,
+                    kind,
+                    &bounds,
+                    &ctext,
+                    v,
+                    vt,
+                    Some("assign"),
+                );
             }
         }
     }
@@ -427,7 +936,7 @@ pub fn scan_dec(laws: &[Law], by_name: &HashMap<&str, usize>, di: usize, cache: 
 }
 
 /// kcap.scan: (짝들, 실패 사유 집계 — Counter 의 삽입 순서)
-pub fn scan(laws: &[Law], jobs: usize) -> Result<(Vec<Pair>, Vec<(&'static str, i64)>), String> {
+pub fn scan(laws: &[Law], jobs: usize) -> Result<(Vec<Pair>, Vec<(String, i64)>), String> {
     use rayon::prelude::*;
     let mut by_name: HashMap<&str, usize> = HashMap::new();
     for (i, l) in laws.iter().enumerate() {
@@ -435,10 +944,10 @@ pub fn scan(laws: &[Law], jobs: usize) -> Result<(Vec<Pair>, Vec<(&'static str, 
     }
     let pool = rayon::ThreadPoolBuilder::new().num_threads(jobs).build().unwrap();
     let idx: Vec<usize> = (0..laws.len()).filter(|&i| !laws[i].context && laws[i].name.ends_with("시행령")).collect();
-    let res: Vec<Result<(Vec<Pair>, Vec<&'static str>), String>> =
+    let res: Vec<Result<(Vec<Pair>, Vec<String>), String>> =
         pool.install(|| idx.par_iter().map_init(CapsCache::default, |c, &i| scan_dec(laws, &by_name, i, c)).collect());
     let mut pairs = Vec::new();
-    let mut why: Vec<(&'static str, i64)> = Vec::new();
+    let mut why: Vec<(String, i64)> = Vec::new();
     for r in res {
         let (p, w) = r?;
         pairs.extend(p);
@@ -490,11 +999,16 @@ pub fn lean_text(pairs: &[Pair]) -> Option<String> {
         "".into(),
     ];
     for (k, p) in pairs.iter().enumerate() {
+        let lhs = if p.form == Some("assign") {
+            format!("법 {}에 따른 {}", p.law_loc, p.what)
+        } else {
+            format!("대통령령으로 정하는 {}", p.what)
+        };
         l.push(format!(
-            "/-- {} {}: \"대통령령으로 정하는 {}\" = {} → {} {} {} -/",
+            "/-- {} {}: \"{}\" = {} → {} {} {} -/",
             lean_doc(&p.dec_name),
             artlabel(p.art),
-            lean_doc(&p.what),
+            lean_doc(&lhs),
             lean_doc(crate::pyre::head(&p.val_text, 60)),
             lean_doc(&p.law_name),
             p.law_loc,
@@ -526,11 +1040,16 @@ pub fn lean_text(pairs: &[Pair]) -> Option<String> {
         } else {
             "≥"
         };
+        let label = if p.form == Some("assign") {
+            p.what.clone()
+        } else {
+            format!("대통령령으로 정하는 {}", p.what)
+        };
         l.push(format!(
-            "/-- [delegationCapExceeded] {} {}: \"대통령령으로 정하는 {}\" = {}, 법률 {} 한도 {} {} -/",
+            "/-- [delegationCapExceeded] {} {}: \"{}\" = {}, 법률 {} 한도 {} {} -/",
             lean_doc(&p.dec_name),
             artlabel(p.art),
-            lean_doc(&p.what),
+            lean_doc(&label),
             fmt(p.kind, &p.val),
             p.law_loc,
             rel,

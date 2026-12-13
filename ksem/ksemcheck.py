@@ -834,7 +834,8 @@ def _sem_cached(law, path):
     try:
         with open(path, "rb") as f:
             meta = _loads(f.readline())
-        return bool(meta.get("_meta") and meta.get("sha256") == law["sha256"] and meta.get("version") == VERSION)
+        return bool(meta.get("_meta") and meta.get("sha256") == law["sha256"] and meta.get("version") == VERSION
+                    and not meta.get("volatile"))
     except (FileNotFoundError, ValueError):
         return False
 
@@ -1049,23 +1050,24 @@ def import_norms(dirs, out):
     return n
 
 def _sem_only(job):
-    """_worker 의 sem 부분만: sem 캐시를 쓰거나 만든다. 기준일에 따라 달라지는(volatile) 법령은 캐시 대신 vol_path 에 쓴다.
-    (lid, 캐시 재사용 여부, 오류)"""
-    law, out, pre, vol_path = job
+    """_worker 의 sem 부분만: sem 캐시를 쓰거나 만든다. 기준일에 따라 달라지는(volatile) 법령도 sem/<id>.jsonl 에 쓰되
+    _meta.volatile=True 로 표시해 다음 실행이 캐시로 쓰지 않게 한다(#299). (lid, 캐시 재사용 여부, 오류)"""
+    law, out, pre, _vol_path = job
     path = os.path.join(out, "sem", f"{law['id']}.jsonl")
+    volatile = any(x.get("future") for x in law["articles"])
     try:
-        if _sem_cached(law, path):
+        if not volatile and _sem_cached(law, path):
             return law["id"], True, None
         if pre:
             with open(pre, "rb") as f:
                 res = [_loads(l) for l in f]
         else:
             res = sem_law(law)
-        dst = vol_path if any(x.get("future") for x in law["articles"]) else path
-        with open(dst + ".tmp", "wb") as f:
-            f.write(_dumps_bytes_line({"_meta": True, "sha256": law["sha256"], "version": VERSION}))
+        with open(path + ".tmp", "wb") as f:
+            f.write(_dumps_bytes_line({"_meta": True, "sha256": law["sha256"], "version": VERSION,
+                                       **({"volatile": True} if volatile else {})}))
             f.writelines(_dumps_bytes_line(r) for r in res)
-        os.replace(dst + ".tmp", dst)
+        os.replace(path + ".tmp", path)
         return law["id"], False, None
     except Exception as e:
         return law["id"], False, f"{type(e).__name__}: {e}"
@@ -1310,7 +1312,7 @@ def _run_sem_rec(laws, out, jobs, chains, rec_bin, front, tmp):
     os.makedirs(vol_dir, exist_ok=True)
     pre = {}
     if front and todo:
-        need = [l for l, _, _ in todo if not _sem_cached(l, os.path.join(sem_dir, f"{l['id']}.jsonl"))]
+        need = [l for l, _, volatile in todo if volatile or not _sem_cached(l, os.path.join(sem_dir, f"{l['id']}.jsonl"))]
         if need:
             _front_run(front, need, os.path.join(tmp, "front"), jobs)
             pre = {l["id"]: os.path.join(tmp, "front", f"{l['id']}.jsonl") for l in need}
@@ -1435,9 +1437,13 @@ def _run_sem_rec(laws, out, jobs, chains, rec_bin, front, tmp):
                 if len(total["examples"][k]) < 40:
                     total["examples"][k] += v
             typing_all += recs[3]
-            if lid in todo_meta and not todo_meta[lid][2]:
-                new_index[lid] = (todo_meta[lid][0], todo_meta[lid][1])
-                rec_dirty = True
+            if lid in todo_meta:
+                if not todo_meta[lid][2]:
+                    new_index[lid] = (todo_meta[lid][0], todo_meta[lid][1])
+                    rec_dirty = True
+                elif lid in new_index:
+                    new_index.pop(lid, None)
+                    rec_dirty = True
     if new_knp_all:
         _knp.save_disk_cache(knp_cache_path, new_knp_all)
     if rec_dirty:

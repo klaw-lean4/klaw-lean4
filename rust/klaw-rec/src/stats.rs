@@ -112,7 +112,7 @@ fn key_str(v: &Value) -> String {
 }
 
 /// `_stats(law, res, lv)` (qty_drop 은 부르는 쪽이 넣는다)
-pub fn stats(law: &Value, res: &[Value], lv: i64, qty_drop: i64) -> R<Value> {
+pub fn stats(law: &Value, res: &[Value], lv: i64, qty_drop: i64, local_reserve: &indexmap::IndexMap<String, i64>) -> R<Value> {
     let mut unit = Counter::default();
     let mut level = Counter::default();
     let mut md = Counter::default();
@@ -182,6 +182,7 @@ pub fn stats(law: &Value, res: &[Value], lv: i64, qty_drop: i64) -> R<Value> {
     o.insert("unused_defs".into(), json!(unused));
     o.insert("use_before_def".into(), json!(early));
     o.insert("qty_drop".into(), json!(qty_drop));
+    o.insert("local_reserve".into(), Value::Object(local_reserve.iter().map(|(k, &v)| (k.clone(), json!(v))).collect()));
     o.insert("examples".into(), Value::Object(examples.into_iter().map(|(k, v)| (k, Value::Array(v))).collect()));
     Ok(Value::Object(o))
 }

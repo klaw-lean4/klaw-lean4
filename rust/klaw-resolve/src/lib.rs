@@ -247,10 +247,37 @@ rx!(amend_tail_rx, r"일부개정법률\s*\z|개정법률\s*\z");
 rx!(ext_law_rx, r"(?:^|[^가-힣])[가-힣ㆍ·]{2,}(?:법|법률|령|규칙|규정)\s*\z");
 rx!(sent_da_split_rx, r"다\.\s");
 rx!(heading_rx, r"^\s*제\d+조(?:의\d+)?(?:\([^)]*\))?");
-rx!(rel_tok_rx, r"제\d+(?:항|호)(?:의\d+)?|[가나다라마바사아자차카타파하]목|\s*\([^)]{0,80}\)|\(|전단|후단|본문|단서|각\s?호\s?외의\s?부분|각\s?(?:호|목|항)|의\s?규정");
+rx!(rel_tok_rx, r"(?:같은|이|동)\s?(?:조|항|호)|제\d+(?:항|호)(?:의\d+)?|[가나다라마바사아자차카타파하]목|\s*\([^)]{0,80}\)|\(|전단|후단|본문|단서|각\s?호\s?외의\s?부분|각\s?(?:호|목|항)|의\s?규정");
+
+/// `REL_TOK.sub("", s)`: `(?:같은|이|동)\s?(?:조|항|호)(?![가-힣])` 의 부정 앞보기를 손으로 확인한다 (#193).
+fn strip_rel_toks(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut pos = 0;
+    while pos < s.len() {
+        let Some(m) = rel_tok_rx().find(&s[pos..]) else {
+            out.push_str(&s[pos..]);
+            break;
+        };
+        let ms = pos + m.start();
+        let me = pos + m.end();
+        let txt = &s[ms..me];
+        let is_same = (txt.starts_with("같은") || txt.starts_with('이') || txt.starts_with('동'))
+            && (txt.ends_with('조') || txt.ends_with('항') || txt.ends_with('호'));
+        if is_same && s[me..].chars().next().is_some_and(|c| ('가'..='힣').contains(&c)) {
+            let next_c = s[ms..].chars().next().unwrap().len_utf8();
+            out.push_str(&s[pos..ms + next_c]);
+            pos = ms + next_c;
+        } else {
+            out.push_str(&s[pos..ms]);
+            pos = me;
+        }
+    }
+    out
+}
+
 rx!(alias_def_rx, r#"「([^」]{1,80})」\s*(?:\([^)]{0,30}\)\s*)?\(\s*이하\s*["“]([^"”]{1,20})["”]\s*(?:이)?라\s?한다"#);
 rx!(addenda_before_rx, r"부칙\s*(?:\([^)]{0,40}\)\s*)?\z");
-rx!(list_gap_rx, r"^\s*(?:(?:및|또는|·|ㆍ|,|부터|까지|에서|내지|와|과|이나|나|그리고)\s*){0,3}\z");
+rx!(list_gap_rx, r"^\s*(?:(?:및|또는|·|ㆍ|,|부터|까지|에서|내지|와|과|이나|나|그리고)\s*){0,6}\z");
 rx!(not_rel_before_rx, r"(?:같은\s?표|비고|전조|전항|전호|별표\s*\d+(?:의\d+)?|부칙|별지|별표|서식|법률|령|규칙|고시|훈령|예규|조례|공고|지침|규정|결정|사건|등록|허가|면허|번호)\s*\z");
 // ANNEX_A/B 의 앞 `(?<![가-힣])` 도 cite 와 같은 방법으로 옮긴다
 rx!(annex_a_rx, r"별표\s*(\d+)(?:\s*의\s*(\d+))?");
@@ -966,13 +993,13 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                 prev_end = Some(m_end);
                 prev_target = None;
                 continue;
-            } else if prev_end.is_some() && list_gap_rx().is_match(&rel_tok_rx().replace_all(t.sl(prev_end.unwrap(), m_start), "")) {
+            } else if prev_end.is_some() && list_gap_rx().is_match(&strip_rel_toks(t.sl(prev_end.unwrap(), m_start))) {
                 target = prev_target.clone();
                 if in_qparen && target.is_some() && target.as_deref() != Some(own.as_str()) {
                     qparen_end = text[t.byte(m_end)..].find(')').map(|b| t.ci(t.byte(m_end) + b));
                     paren_amb = true;
                 }
-                let gap_clean = rel_tok_rx().replace_all(t.sl(prev_end.unwrap(), m_start), "");
+                let gap_clean = strip_rel_toks(t.sl(prev_end.unwrap(), m_start));
                 chained_range = gap_clean.contains("부터") || gap_clean.contains("내지");
                 if target.is_none() {
                     spans.push(none_span(m_start, m_end));

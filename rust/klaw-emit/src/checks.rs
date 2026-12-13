@@ -525,6 +525,36 @@ fn r_qty(ctx: &mut Ctx, k: usize, c: &V, md: &str, i: usize) -> R<Vec<String>> {
 
 fn r_typing(ctx: &mut Ctx, k: usize, t: &V, md: &str, i: usize) -> R<Vec<String>> {
     let lv = s(t.at("level")?);
+    if let Some(loc) = t.get("local").filter(|v| v.truthy()) {
+        let b = |v: &V| if v.truthy() { "true" } else { "false" };
+        let addr = s(loc.at("addr")?);
+        let all_r = loc.at("all_readings")?.truthy();
+        let purp = loc.at("purpose_basis")?.truthy();
+        let hort = loc.at("hortatory")?.truthy();
+        let cl = format!("⟨{}, .{}, {}, {}, {}⟩", mod_lit(t)?, addr, b(loc.at("art_basis")?), b(loc.at("purpose_basis")?), b(loc.at("hortatory")?));
+        let head = format!(
+            "/-- [M·조례 법률유보 후보·{}] 「{}」 {} (위계 {}): 받는 쪽 {}, 조 안 위임 근거 인용 없음{}{}\n  {} -/",
+            if all_r { "모든 읽기" } else { "어떤 읽기" },
+            doc(t, "law_name")?, ksem_label(t)?, lv, addr,
+            if purp { ", 제1조 위임 선언 있음" } else { "" },
+            if hort { ", 훈시 꼴" } else { "" },
+            doc_cut(t, "text", 200)?
+        );
+        let mut l = vec![head, format!("def t{} : KLawC.LocalReserve.Clause := {}", k, cl)];
+        if all_r {
+            ctx.mutate("typing", i, &[("lean", &format!("KLawC.Checks.{}.t{}_unreserved", md, k))])?;
+            l.push(format!(
+                "theorem t{k}_unreserved : ∀ r, KLawC.LocalReserve.reserved r t{k} = false :=\n  KLawC.LocalReserve.all_unreserved _ (by decide)\n"
+            ));
+        } else {
+            ctx.mutate("typing", i, &[("lean", &format!("KLawC.Checks.{}.t{}_strict", md, k))])?;
+            l.push(format!("theorem t{k}_strict : KLawC.LocalReserve.reserved KLawC.LocalReserve.strict t{k} = false := by decide"));
+            l.push(format!(
+                "theorem t{k}_some : ∃ r ∈ KLawC.LocalReserve.readings, KLawC.LocalReserve.reserved r t{k} = true :=\n  KLawC.exists_reading _ _ (by decide)\n"
+            ));
+        }
+        return Ok(l);
+    }
     ctx.mutate("typing", i, &[("lean", &format!("KLawC.Checks.{}.t{}_illtyped", md, k))])?;
     Ok(vec![
         format!(

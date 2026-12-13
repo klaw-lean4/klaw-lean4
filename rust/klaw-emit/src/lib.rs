@@ -660,19 +660,30 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
     let mut fault_by_src: HashMap<String, Vec<V>> = HashMap::new();
     // 달력에 없는 날짜(#142): {tuple(f["date"]) for f in faults if f["kind"] == "invalidDate"}
     let mut dates: Vec<V> = Vec::new();
+    // 시행일·유효기간(#221)
+    let mut pfs: Vec<V> = Vec::new();
     for_lines(faults, |line| {
         let f = pyval::parse_json(&line)?;
-        if matches!(f.at("kind")?, V::Str(k) if k == "invalidDate") {
+        let kind_s = match f.at("kind")? {
+            V::Str(k) => k.as_str(),
+            _ => "",
+        };
+        if kind_s == "invalidDate" {
             let d = f.at("date")?;
             d.as_list()?;
             dates.push(d.clone());
+        }
+        if kind_s == "validityExpired"
+            || (kind_s == "effectiveDate" && matches!(f.get("form"), Some(V::Str(fm)) if fm == "elapsed"))
+        {
+            pfs.push(f.clone());
         }
         if let Some(d) = f.get("dst") {
             if d.truthy() {
                 needed.insert(d.key()?);
             }
         }
-        if matches!(f.at("grade")?, V::Str(s) if s == "A") {
+        if matches!(f.at("grade")?, V::Str(s) if s == "A") || f.get("kernel").map_or(false, |v| v.truthy()) {
             fault_by_src.entry(f.at("law")?.key()?).or_default().push(f);
         }
         Ok(())
@@ -853,6 +864,68 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         mods.push("KLawC.Dates".into());
     } else if dpath.exists() {
         fs::remove_file(&dpath).map_err(|e| format!("{}: {}", dpath.display(), e))?;
+    }
+    // KLawC/Periods.lean (#221)
+    let ppath = lean.join("KLawC").join("Periods.lean");
+    if !pfs.is_empty() {
+        let day = |v: &V| -> R<String> {
+            let a = v.as_list()?;
+            if a.len() != 3 {
+                return Err(format!("ValueError: 날짜가 세 수가 아니다: {}", v.to_py_str()));
+            }
+            Ok(format!("⟨{}, {}, {}⟩", a[0].to_py_str(), a[1].to_py_str(), a[2].to_py_str()))
+        };
+        let mut s = String::from(
+            "import KLawC.Core.Period\nset_option linter.all false\n\n/-! 부칙 시행일 조항·유효기간 조항의 날짜 계산(민법 제157조·제159조·제160조). 생성됨: 손으로 고치지 말 것.\n    어느 법령인지는 faults.jsonl 의 effectiveDate·validityExpired. -/\nnamespace KLawC.Periods\nopen KLawC.Period\n",
+        );
+        let mut seen: HashMap<String, u32> = HashMap::new();
+        for f in &pfs {
+            let lname = f.at("law_name")?.to_py_str().replace("-/", "");
+            let msg = f.at("msg")?.to_py_str().replace("-/", "");
+            s.push_str(&format!("\n/-- {}: {} -/", lname, msg));
+            let kind_s = match f.at("kind")? {
+                V::Str(k) => k.as_str(),
+                _ => "",
+            };
+            let prop = if kind_s == "effectiveDate" {
+                let mut p = format!(
+                    "elapsedDay {} {} .{} ≠ {}",
+                    day(f.at("prom")?)?,
+                    f.at("n")?.to_py_str(),
+                    f.at("unit")?.to_py_str(),
+                    day(f.at("eff")?)?
+                );
+                if f.get("first_day_counted").map_or(false, |v| v.truthy()) {
+                    p.push_str(&format!(
+                        " ∧ succ (expiry {} {} .{}) = {}",
+                        day(f.at("prom")?)?,
+                        f.at("n")?.to_py_str(),
+                        f.at("unit")?.to_py_str(),
+                        day(f.at("eff")?)?
+                    ));
+                }
+                p
+            } else {
+                format!(
+                    "∀ z : Bool, before (lastDay {} {} .{} z) {} = true",
+                    day(f.at("start")?)?,
+                    f.at("n")?.to_py_str(),
+                    f.at("unit")?.to_py_str(),
+                    day(f.at("basis")?)?
+                )
+            };
+            s.push_str(&format!(
+                "\ntheorem p_{}_{} : {} := by decide +kernel\n",
+                f.at("law")?.to_py_str(),
+                fault_key(f, &mut seen),
+                prop
+            ));
+        }
+        s.push_str("\nend KLawC.Periods\n");
+        count(write_if_changed(&ppath, &s)?);
+        mods.push("KLawC.Periods".into());
+    } else if ppath.exists() {
+        fs::remove_file(&ppath).map_err(|e| format!("{}: {}", ppath.display(), e))?;
     }
     Ok(Stats { mods, written, unchanged, laws: n_laws })
 }

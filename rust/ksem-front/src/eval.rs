@@ -422,10 +422,17 @@ impl Memo {
     }
 }
 
+/// 노드에서 버린 후보의 비용 최솟값을 기록한다 (`_note_drop`, #245).
+fn note_drop(dn: &mut Option<i32>, c: i32) {
+    if dn.map_or(true, |cur| c < cur) {
+        *dn = Some(c);
+    }
+}
+
 /// `_select_top_k` (C판 `finalize_top_k`): 비용 순으로 놓인 서로 다른 값 중 K 개의 자리.
 /// 같은 비용 묶음은 필요할 때만 repr 순(같으면 원래 순서)으로 정렬한다.
-fn select(costs: &[i32], sort_ties: bool, trunc: &mut bool, cmp: impl Fn(usize, usize) -> std::cmp::Ordering) -> Vec<usize> {
-    select_by(costs, sort_ties, trunc, |idx, rem| top_by(idx, rem, |x, y| cmp(*x, *y)))
+fn select(costs: &[i32], sort_ties: bool, dn: &mut Option<i32>, cmp: impl Fn(usize, usize) -> std::cmp::Ordering) -> Vec<usize> {
+    select_by(costs, sort_ties, dn, |idx, rem| top_by(idx, rem, |x, y| cmp(*x, *y)))
 }
 
 /// `idx` 를 (비교, 자리) 순으로 앞의 `rem` 개만 남긴다. (비교, 자리) 는 전순서라, 앞의 rem 개만 골라 정렬해도
@@ -440,13 +447,14 @@ fn top_by(idx: &mut Vec<usize>, rem: usize, cmp: impl Fn(&usize, &usize) -> std:
 }
 
 /// `select` 의 몸통. `order(idx, rem)` 은 같은 비용 묶음 `idx` 를 repr 순(같으면 자리 순)의 앞 `rem` 개로 줄인다.
-fn select_by(costs: &[i32], sort_ties: bool, trunc: &mut bool, mut order: impl FnMut(&mut Vec<usize>, usize)) -> Vec<usize> {
+fn select_by(costs: &[i32], sort_ties: bool, dn: &mut Option<i32>, mut order: impl FnMut(&mut Vec<usize>, usize)) -> Vec<usize> {
     let n = costs.len();
     if n <= 1 || (n <= K && !sort_ties) {
         return (0..n).collect();
     }
     if n > K {
-        *trunc = true;
+        // costs 는 이미 비용 오름차순이므로 K 번째 값이 버린 값 중 최솟값
+        note_drop(dn, costs[K]);
     }
     let mut out = Vec::new();
     let mut b = 0;
@@ -507,7 +515,8 @@ struct Eval<'a> {
     lat_vid: Vec<Vec<Vid>>,
     msym: Vec<Memo>,
     mitem: Vec<Memo>,
-    trunc: bool,
+    sym_drop: Vec<Option<i32>>,
+    item_drop: Vec<Option<i32>>,
     /// args_tail 이 다시 쓰는 글 버퍼
     sbuf: String,
 }
@@ -634,20 +643,21 @@ impl Eval<'_> {
         }
     }
 
-    fn finalize(&mut self, uniq: Vec<CV>, sort_ties: bool) -> Vec<CV> {
+    fn finalize(&mut self, uniq: Vec<CV>, sort_ties: bool, dn: &mut Option<i32>) -> Vec<CV> {
         let costs: Vec<i32> = uniq.iter().map(|u| u.cost).collect();
         let st = &*self.st;
-        let pick = select(&costs, sort_ties, &mut self.trunc, |x, y| st.cmp_repr(uniq[x].vid, uniq[y].vid));
+        let pick = select(&costs, sort_ties, dn, |x, y| st.cmp_repr(uniq[x].vid, uniq[y].vid));
         pick.into_iter().map(|i| uniq[i]).collect()
     }
 
-    fn collect<F: FnMut(&mut Self, usize) -> Option<Vid>>(&mut self, costs: &[i32], mut f: F) -> Vec<CV> {
+    fn collect<F: FnMut(&mut Self, usize) -> Option<Vid>>(&mut self, costs: &[i32], dn: &mut Option<i32>, mut f: F) -> Vec<CV> {
         // 같은 값 걸러내기: 적을 때는 훑고, 많아지면 해시 집합으로(결과 같음).
         let mut uniq: Vec<CV> = Vec::new();
         let mut seen = Seen::default();
         let mut kth: Option<i32> = None;
         for (i, &c) in costs.iter().enumerate() {
             if kth.map_or(false, |k| c > k) {
+                note_drop(dn, c);
                 break;
             }
             let Some(v) = f(self, i) else { continue };
@@ -777,8 +787,10 @@ impl Eval<'_> {
         let mut uniq: Vec<(i32, Vid, Vid)> = Vec::new();
         let mut seen = Seen::default();
         let mut kth: Option<i32> = None;
+        let mut dn: Option<i32> = None;
         for &(c, _, p, v) in &cands {
             if kth.map_or(false, |k| c > k) {
+                note_drop(&mut dn, c);
                 break;
             }
             if self.st.elems(p).is_none() {
@@ -801,7 +813,7 @@ impl Eval<'_> {
             uniq.iter().all(|u| st.elems(u.1).map(|e| e.len()) == l0)
         };
         let pick = if same_len {
-            select_by(&costs, false, &mut self.trunc, |idx, rem| {
+            select_by(&costs, false, &mut dn, |idx, rem| {
                 // 앞 값끼리 repr 순으로 묶고, 그 순서대로 묶음마다 필요한 만큼만 자식 값 repr 순으로 고른다.
                 // 묶음마다 적어도 하나는 들어가므로 앞 값은 많아야 rem 개까지만 순서를 정하면 된다.
                 let mut ps: Vec<Vid> = idx.iter().map(|&i| uniq[i].1).collect();
@@ -825,13 +837,16 @@ impl Eval<'_> {
                 *idx = out;
             })
         } else {
-            select(&costs, false, &mut self.trunc, |x, y| {
+            select(&costs, false, &mut dn, |x, y| {
                 let (px, vx) = (st.elems(uniq[x].1).unwrap(), uniq[x].2);
                 let (py, vy) = (st.elems(uniq[y].1).unwrap(), uniq[y].2);
                 st.cmp_seq(px.len() + 1, |i| if i < px.len() { px[i] } else { vx },
                            py.len() + 1, |i| if i < py.len() { py[i] } else { vy })
             })
         };
+        if let Some(d) = dn {
+            note_drop(&mut self.item_drop[iid], d);
+        }
         pick.into_iter().map(|i| CV { cost: uniq[i].0, vid: self.st.append1(uniq[i].1, uniq[i].2).unwrap() }).collect()
     }
 
@@ -889,8 +904,74 @@ impl Eval<'_> {
         }
         cands.sort_unstable_by_key(|c| (c.0, c.1, c.2));
         let costs: Vec<i32> = cands.iter().map(|c| c.0).collect();
-        let uniq = self.collect(&costs, |me, i| me.apply(cands[i].1, cands[i].3));
-        self.finalize(uniq, sid == 0)
+        let mut dn: Option<i32> = None;
+        let uniq = self.collect(&costs, &mut dn, |me, i| me.apply(cands[i].1, cands[i].3));
+        let res = self.finalize(uniq, sid == 0, &mut dn);
+        if let Some(d) = dn {
+            note_drop(&mut self.sym_drop[sid], d);
+        }
+        res
+    }
+
+    /// `_best_truncated` (#245): 어느 노드에서 버린 값이 루트 최소 비용 읽기를 바꿀 수 있는가.
+    fn best_truncated(&self, root: &[CV]) -> bool {
+        if root.is_empty() || (self.sym_drop.iter().all(|d| d.is_none()) && self.item_drop.iter().all(|d| d.is_none())) {
+            return false;
+        }
+        let m = root[0].cost;
+        let ns = self.dag.sym_nodes.len();
+        let ni = self.dag.item_nodes.len();
+        let in_sym: Vec<Option<i32>> = self.msym.iter().map(|me| me.sl().iter().map(|x| x.cost).min()).collect();
+        let in_item: Vec<Option<i32>> = self.mitem.iter().map(|me| me.sl().iter().map(|x| x.cost).min()).collect();
+        let mut out_sym: Vec<Option<i32>> = vec![None; ns];
+        let mut out_item: Vec<Option<i32>> = vec![None; ni];
+        out_sym[0] = Some(0);
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (s, edges) in self.dag.sym_nodes.iter().enumerate() {
+                let Some(os) = out_sym[s] else { continue };
+                for &(ri, iid) in edges {
+                    if let Some(i) = iid {
+                        let v = os + self.t.cost[ri];
+                        if out_item[i].map_or(true, |cur| v < cur) {
+                            out_item[i] = Some(v);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            for (i, edges) in self.dag.item_nodes.iter().enumerate() {
+                let Some(base) = out_item[i] else { continue };
+                for &(prev, ch) in edges {
+                    let ci = match ch {
+                        Child::Term { .. } => Some(0),
+                        Child::Sym(s) => in_sym[s],
+                    };
+                    let pi = match prev {
+                        None => Some(0),
+                        Some(p) => in_item[p],
+                    };
+                    let (Some(ci), Some(pi)) = (ci, pi) else { continue };
+                    if let Some(p) = prev {
+                        let v = base + ci;
+                        if out_item[p].map_or(true, |cur| v < cur) {
+                            out_item[p] = Some(v);
+                            changed = true;
+                        }
+                    }
+                    if let Child::Sym(s) = ch {
+                        let v = base + pi;
+                        if out_sym[s].map_or(true, |cur| v < cur) {
+                            out_sym[s] = Some(v);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        self.sym_drop.iter().enumerate().any(|(s, d)| d.zip(out_sym[s]).is_some_and(|(d, o)| d + o <= m))
+            || self.item_drop.iter().enumerate().any(|(i, d)| d.zip(out_item[i]).is_some_and(|(d, o)| d + o <= m))
     }
 }
 
@@ -955,11 +1036,13 @@ pub fn parse_eval(st: &mut Store, k: &Kw, lattice: &[Vec<(&'static str, String)>
         st, k, t, dag: &dag, lat_vid,
         msym: vec![Memo::default(); dag.sym_nodes.len()],
         mitem: vec![Memo::default(); dag.item_nodes.len()],
-        trunc: false,
+        sym_drop: vec![None; dag.sym_nodes.len()],
+        item_drop: vec![None; dag.item_nodes.len()],
         sbuf: String::new(),
     };
     let root = ev.eval_sym(0).sl().to_vec();
-    Parse::Ok(root, ev.trunc)
+    let trunc = ev.best_truncated(&root);
+    Parse::Ok(root, trunc)
 }
 
 #[cfg(test)]

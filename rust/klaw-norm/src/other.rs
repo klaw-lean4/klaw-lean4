@@ -62,6 +62,8 @@ struct Q {
     hi: Option<BigRational>,
     lo_o: bool,
     hi_o: bool,
+    ext: bool,
+    art_num: i128,
 }
 
 impl Q {
@@ -71,6 +73,7 @@ impl Q {
             full: dumps(&v),
             law: dumps(field(&v, "law")),
             art: dumps(field(&v, "art")),
+            art_num: i(&v, "art"),
             para: dumps(field(&v, "para")),
             conds: dumps_get(&v, "conds", "[]"),
             modal: v.get("mod").and_then(|m| m.as_str()).map(|x| x.to_string()),
@@ -85,6 +88,7 @@ impl Q {
             hi: frac(field(&v, "hi")),
             lo_o: get_truthy(&v, "lo_open"),
             hi_o: get_truthy(&v, "hi_open"),
+            ext: get_truthy(&v, "ext"),
             v,
         }
     }
@@ -118,6 +122,9 @@ pub fn check_qty_shard<W: Write>(path: &str, out: &mut W) -> u64 {
         for i in 0..reps.len() {
             for j in i + 1..reps.len() {
                 let (a, b) = (&reps[i], &reps[j]);
+                if a.ext && b.ext {
+                    continue;
+                }
                 if a.law == b.law && a.art == b.art && a.para == b.para {
                     continue;
                 }
@@ -137,7 +144,7 @@ pub fn check_qty_shard<W: Write>(path: &str, out: &mut W) -> u64 {
                 if hangul_count(last_seg(&a.subj)) < 2 {
                     continue;
                 }
-                let same_art = a.law == b.law && a.art == b.art;
+                let same_art = a.law == b.law && a.art == b.art && a.art_num < 600_000_000;
                 if !same_art && (a.anaph || b.anaph || a.subj.starts_with("?/")) {
                     continue;
                 }
@@ -232,7 +239,7 @@ pub fn check_def_shard<W: Write>(path: &str, out: &mut W) -> u64 {
                 }
             }
         }
-        if keys.len() > 1 {
+        if keys.len() > 1 && !keys.iter().all(|(_, _, v)| v.iter().any(|&di| get_truthy(&ds[di], "ext"))) {
             let variants = arr(keys.iter().take(6).map(|(_, _, v)| {
                 let d0 = &ds[v[0]];
                 Obj::new()

@@ -139,7 +139,27 @@ pub struct Norm {
     para_refs: Vec<String>,
     deleg: Option<String>,
     fit: bool,
+    ext: bool,
+    doc: String,
     sig: String,
+}
+
+fn is_case_doc(doc: &str) -> bool {
+    matches!(doc, "detc" | "prec" | "expc" | "decc")
+}
+
+fn doc_scope(a: &Norm, b: &Norm) -> Option<&'static str> {
+    let (ca, cb) = (is_case_doc(&a.doc), is_case_doc(&b.doc));
+    if !(ca || cb) {
+        return None;
+    }
+    Some(if a.law == b.law {
+        "같은 문서"
+    } else if ca && cb {
+        "문서 사이"
+    } else {
+        "문서와 법령"
+    })
 }
 
 fn is_pos(m: &str) -> bool {
@@ -219,6 +239,8 @@ impl Norm {
             para_refs: str_list(&v, "para_refs"),
             deleg,
             fit,
+            ext: get_truthy(&v, "ext"),
+            doc: v.get("doc").and_then(|x| x.as_str()).unwrap_or("").to_string(),
             sig,
         }
     }
@@ -502,8 +524,12 @@ fn check_group<W: Write>(ns: &[Norm], st: &mut Stats, out: &mut NormOut<W>) {
     }
     for aa in &pos {
         for bb in &neg {
+            if aa.iter().chain(bb.iter()).all(|&k| ns[k].ext) {
+                continue;
+            }
             st.sig_pairs += 1;
-            let (a0, b0) = (&ns[aa[0]], &ns[bb[0]]);
+            let a0 = aa.iter().map(|&k| &ns[k]).find(|x| !x.ext).unwrap_or(&ns[aa[0]]);
+            let b0 = bb.iter().map(|&k| &ns[k]).find(|x| !x.ext).unwrap_or(&ns[bb[0]]);
             if !compatible_sig(a0, b0) {
                 let d = Dual::new()
                     .both("a", &a0.brief)
@@ -522,6 +548,9 @@ fn check_group<W: Write>(ns: &[Norm], st: &mut Stats, out: &mut NormOut<W>) {
                 for &bi in bb {
                     let (a, b) = (&ns[ai], &ns[bi]);
                     if a.law == b.law && a.idx == b.idx {
+                        continue;
+                    }
+                    if a.ext && b.ext {
                         continue;
                     }
                     if let Some(why) = resolved(a, b) {
@@ -586,7 +615,7 @@ fn check_group<W: Write>(ns: &[Norm], st: &mut Stats, out: &mut NormOut<W>) {
                     } else {
                         "권한 충돌"
                     };
-                    let scope = if a.level != b.level { "상위법 충돌" } else { "같은 위계" };
+                    let scope = doc_scope(a, b).unwrap_or_else(|| if a.level != b.level { "상위법 충돌" } else { "같은 위계" });
                     let head = Obj::new().s("grade", grade).s("kind", kind).s("scope", scope).raw("subj", &a.subj).raw("act", &a.act)
                         .raw("a", &a.brief).raw("b", &b.brief);
                     let tail = |o: Obj| o.b("reading_dependent", ambig).b("same_act", same_act).b("readings_truncated", trunc).b("anaphoric", anaph).end();

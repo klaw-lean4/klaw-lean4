@@ -33,7 +33,7 @@ static CONDW_RX: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:\S*?)(?:경우|때)
 static CONDW_STRIP_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:에는|에도|에만|에|는|에서도)$"));
 static TAG_CONDV_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:하면|되면|있으면|없으면|으면|이면|거든|려면|아니하면|않으면)$"));
 static TAG_CONVW_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:하여|되어|하여서|하고서|하며|하면서|되며|도록|하게|되게|함으로써|하거나|되거나|이거나|하지\s*아니하고)$"));
-static TAG_ADNW_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:하는|되는|있는|없는|받는|않는|아니하는|하던|되던|된|될|할|하였던|아니한|않은)$"));
+static TAG_ADNW_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:하려는|되려는|으려는|하는|되는|있는|없는|받는|않는|아니하는|하던|되던|된|될|할|하였던|아니한|않은)$"));
 static TAG_HAN_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:한|인|던)$"));
 static TAG_CONV_SHORT_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:여|어|아|게|고|며)$"));
 

@@ -60,7 +60,7 @@ try:
         rs = os.path.join(tmp, "one")
         shutil.rmtree(rs, ignore_errors=True)
         log_rs = build(rs, CASES[3][1] + extra, {**OFF, "KLAW_RUST": "tables"})
-        assert "[4c cap] 한도를 둔 위임 2쌍 대조, 한도 위반 1" in log_rs, log_rs
+        assert "[4c cap] 한도를 둔 위임 6쌍 대조, 한도 위반 2" in log_rs, log_rs
         with contextlib.redirect_stdout(io.StringIO()) as log:
             rc = compare_build.main(os.path.join(tmp, "py-" + tag), rs)
         assert rc == 0, (tag, log.getvalue())

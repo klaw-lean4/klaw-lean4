@@ -60,6 +60,7 @@ pub struct Total {
     pub unused_defs: i64,
     pub use_before_def: i64,
     pub qty_drop: i64,
+    pub local_reserve: std::collections::BTreeMap<String, i64>,
     pub examples: IndexMap<String, Vec<Value>>,
 }
 
@@ -78,6 +79,13 @@ impl Total {
         self.unused_defs += gi("unused_defs");
         self.use_before_def += gi("use_before_def");
         self.qty_drop += gi("qty_drop");
+        if let Some(Value::Object(lr)) = st.get("local_reserve") {
+            for (k, v) in lr {
+                if let Some(n) = v.as_i64() {
+                    *self.local_reserve.entry(k.clone()).or_insert(0) += n;
+                }
+            }
+        }
         if let Some(Value::Object(ex)) = st.get("examples") {
             for (k, v) in ex {
                 let e = self.examples.entry(k.clone()).or_default();
@@ -173,6 +181,7 @@ pub fn coverage(t: &Total, errors: &IndexMap<String, String>, version: &str, np_
     o.insert("unused_definitions".into(), json!(t.unused_defs));
     o.insert("use_before_definition".into(), json!(t.use_before_def));
     o.insert("qty_intervals_dropped".into(), json!(t.qty_drop));
+    o.insert("local_reserve".into(), Value::Object(t.local_reserve.iter().map(|(k, &v)| (k.clone(), json!(v))).collect()));
     o.insert("np_layer".into(), json!(np_layer));
     o.insert("fail_reason".into(), mc_dict(t.ci("fail")));
     o.insert(

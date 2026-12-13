@@ -141,7 +141,16 @@ pub fn ctx_sig(law: &Value, chains: Option<&serde_json::Map<String, Value>>) -> 
         Some(Value::Array(a)) => P::Tuple(a.iter().map(P::from_json).collect()),
         _ => P::Tuple(vec![]),
     };
-    Ok(P::Tuple(vec![P::Str(c.fam), P::Int(c.level), P::Tuple(skip.into_iter().map(P::Int).collect()), chain]))
+    let mut items = vec![P::Str(c.fam), P::Int(c.level), P::Tuple(skip.into_iter().map(P::Int).collect()), chain];
+    if !c.doc.is_empty() {
+        items.push(P::Str(c.doc));
+        items.push(match c.case_atom {
+            Some(a) => P::Str(a),
+            None => P::None,
+        });
+        items.push(P::Tuple(c.fams.unwrap_or_default().into_iter().map(P::Str).collect()));
+    }
+    Ok(P::Tuple(items))
 }
 
 // ---------------------------------------------------------------- 쓰기 (protocol 4, memo 없음)

@@ -15,12 +15,12 @@ use std::path::Path;
 use std::sync::OnceLock;
 use unicode_normalization::UnicodeNormalization;
 
-fn table_key(t: &Table) -> (String, i64, i64, i64, usize) {
+fn table_key(t: &Table) -> (String, i64, i64, i64, i64) {
     (t.law_name.clone(), t.art, t.para, t.item, t.bx)
 }
 
-fn key_owned(k: &Key) -> (String, i64, i64, i64, usize) {
-    (k.0.to_string(), k.1, k.2, k.3, k.4)
+fn key_owned(k: &Key) -> (String, i64, i64, i64, i64) {
+    (k.0.to_string(), k.1, k.2, k.3, k.4 as i64)
 }
 
 pub fn normalize_form(text: &str) -> String {
@@ -164,7 +164,7 @@ fn label(k: &Key) -> String {
 }
 
 pub fn scan(tables: &[Table]) -> Vec<Result1> {
-    let mut by: HashMap<(String, i64, i64, i64, usize), Vec<&Table>> = HashMap::new();
+    let mut by: HashMap<(String, i64, i64, i64, i64), Vec<&Table>> = HashMap::new();
     for t in tables {
         by.entry(table_key(t)).or_default().push(t);
     }
@@ -203,7 +203,7 @@ pub fn scan(tables: &[Table]) -> Vec<Result1> {
 }
 
 pub fn emit(results: &[Result1], tables: &[Table], out: &Path) -> Vec<String> {
-    let mut by_key: HashMap<(String, i64, i64, i64, usize), &Table> = HashMap::new();
+    let mut by_key: HashMap<(String, i64, i64, i64, i64), &Table> = HashMap::new();
     for t in tables {
         by_key.insert(table_key(t), t);
     }

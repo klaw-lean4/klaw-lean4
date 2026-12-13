@@ -42,8 +42,25 @@ def parse_err(argv):
     with open(_arg(argv, "--list"), encoding="utf-8") as fh:
         files = [x.rstrip("\n") for x in fh if x.strip()]
     for f in files:
-        f2, l, err = klawc._parse_xml_task((f, is_ctx, part))
+        f2, l, err = klawc._parse_xml_task((f, is_ctx, part, None))
         sys.stdout.write(json.dumps({"file": f2, "law": l, "err": err}, ensure_ascii=False) + "\n")
+
+
+def tables_extra(argv):
+    from collections import Counter
+    import klawc, kdeleg, kquorum
+    laws_p, out = _arg(argv, "--laws"), _arg(argv, "--out")
+    date = _arg(argv, "--date", "") or ""
+    wif = None if "--no-lean" in argv else klawc.write_if_changed
+    with open(laws_p, encoding="utf-8") as fh:
+        laws = [json.loads(x) for x in fh if x.strip()]
+    drs, dwhy, dmods = kdeleg.run(laws, out, wif, date)
+    dline = kdeleg.summary(drs, dwhy)
+    qps, qwhy, qmods = kquorum.run(laws, out, wif)
+    qrel = Counter(p["relation"] for p in qps)
+    qline = (f"[4e quorum] 특칙·원칙 비율 요건 {len(qps)}짝 대조: " + ", ".join(f"{k} {qrel[k]}" for k in ("same", "wider", "narrower", "apart"))
+             + (" (읽지 못함: " + ", ".join(f"{k} {v}" for k, v in sorted(qwhy.items()) if k != "outOfScope") + f"; 범위 밖 {qwhy['outOfScope']})" if qwhy else ""))
+    print(json.dumps({"dmods": dmods, "dline": dline, "qmods": qmods, "qline": qline}, ensure_ascii=False))
 
 
 def knp(argv):
@@ -146,4 +163,4 @@ def knp_save(argv):
 if __name__ == "__main__":
     _setup(_arg(sys.argv, "--ksem", os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "ksem")))
     cmd, rest = sys.argv[1], [x for x in sys.argv[2:]]
-    {"probe": probe, "parse-err": parse_err, "knp": knp, "knp-save": knp_save}[cmd](rest)
+    {"probe": probe, "parse-err": parse_err, "tables-extra": tables_extra, "knp": knp, "knp-save": knp_save}[cmd](rest)

@@ -179,6 +179,25 @@ pub struct Annex {
     pub title: String,
     pub text: String,
 }
+pub struct EffValid {
+    pub from: String,
+    pub n: i64,
+    pub unit: &'static str,
+    pub text: String,
+}
+
+pub struct EffClause {
+    pub prom: [i64; 3],
+    pub eff: [i64; 3],
+    pub form: Option<&'static str>,
+    pub n: Option<i64>,
+    pub unit: Option<&'static str>,
+    pub date: Option<[i64; 3]>,
+    pub proviso: Option<bool>,
+    pub text: Option<String>,
+    pub valid: Option<EffValid>,
+}
+
 pub struct Law {
     pub file: String,
     pub sha256: String,
@@ -193,6 +212,7 @@ pub struct Law {
     pub roundtrip_checked: i64,
     pub roundtrip_ok: i64,
     pub structure: &'static str,
+    pub eff_clause: Option<EffClause>,
     pub addendum: String,
     pub addendum_date: String,
     /// 모든 부칙의 문언 신호 (부칙공포일자, 신호). 문맥 전용이면 키가 없다 (#142)
@@ -558,6 +578,7 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
         roundtrip_checked: 0,
         roundtrip_ok: 0,
         structure: "",
+        eff_clause: None,
         addendum: String::new(),
         addendum_date: String::new(),
         add_signals: None,
@@ -693,6 +714,10 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
                 make_skel = r != k;
             }
         }
+    }
+    // 시행일·유효기간 조항(민법 제157조·제160조, #221)
+    if !make_skel {
+        law.eff_clause = own_eff_clause(root, info, &law.effective);
     }
     // 부칙: 가장 최근 것만
     if !make_skel {
@@ -871,6 +896,195 @@ fn write_art(out: &mut String, a: &Art) {
     o.end();
 }
 
+fn d8(s: &str) -> Option<[i64; 3]> {
+    let digits: String = s.chars().filter(|&c| is_decimal(c)).collect();
+    if digits.len() == 8 {
+        let y: i64 = digits[0..4].parse().ok()?;
+        let m: i64 = digits[4..6].parse().ok()?;
+        let d: i64 = digits[6..8].parse().ok()?;
+        Some([y, m, d])
+    } else {
+        None
+    }
+}
+
+fn eff_unit(u: &str) -> &'static str {
+    match u {
+        "일" => "days",
+        "개월" | "월" => "months",
+        _ => "years",
+    }
+}
+
+struct EffRx {
+    eff_n: Regex,
+    eff_p: Regex,
+    eff_d: Regex,
+    valid: Regex,
+    add_head: Regex,
+    add_other: Regex,
+    add_seg: Regex,
+    ws: Regex,
+}
+
+fn eff_rx() -> &'static EffRx {
+    static R: OnceLock<EffRx> = OnceLock::new();
+    R.get_or_init(|| {
+        let subj = r"이\s*(?:법률|법|영|규칙|조례|훈령|예규|고시|규정|지침|령|공고|지시|요령|기준)(?:은|는)";
+        EffRx {
+            eff_n: Regex::new(&format!(r"{subj}\s*(?:공포|발령)(?:한\s*날|일)?\s*(?:후|로부터|부터)\s*(\d+)\s*(일|개월|월|년)\s*(?:이|가)?\s*(?:경과한|지난)\s*날\s*(?:부터|로부터)\s*시행한다")).unwrap(),
+            eff_p: Regex::new(&format!(r"{subj}\s*(?:공포|발령)한\s*날\s*(?:부터|로부터)\s*시행한다")).unwrap(),
+            eff_d: Regex::new(&format!(r"{subj}\s*(\d{{4}})\s*[년.]\s*(\d{{1,2}})\s*[월.]\s*(\d{{1,2}})\s*일?\.?\s*(?:부터|로부터)\s*시행한다")).unwrap(),
+            valid: Regex::new(&format!(r"{subj}\s*(공포|발령|시행)한\s*날\s*(?:부터|로부터)\s*(\d+)\s*(일|개월|월|년)\s*간?\s*(?:효력을\s*가진다|유효하다)")).unwrap(),
+            add_head: Regex::new(r"^\s*부\s*칙\s*(?:<[^>]*>|\((?:제\s*\d|개정)[^)]*\))?\s*").unwrap(),
+            add_other: Regex::new(r"^\s*부\s*칙\s*\((.*)").unwrap(),
+            add_seg: Regex::new(r"부\s*칙\s*[<(（]").unwrap(),
+            ws: Regex::new(r"\s+").unwrap(),
+        }
+    })
+}
+
+fn is_add_other(body: &str) -> bool {
+    let x = eff_rx();
+    if let Some(c) = x.add_other.captures(body) {
+        let rest = c.get(1).map_or("", |g| g.as_str());
+        if rest.starts_with("개정") {
+            return false;
+        }
+        if let Some(r) = rest.strip_prefix('제') {
+            let r = r.trim_start();
+            if r.chars().next().map_or(false, |ch| ch.is_ascii_digit()) {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn own_eff_clause(root: El, info: Option<El>, effective: &str) -> Option<EffClause> {
+    let prom = d8(&first(info, &["공포일자", "발령일자"], true))?;
+    let pno_raw: String = first(info, &["공포번호", "발령번호"], true).chars().filter(|&c| is_decimal(c)).collect();
+    let pno = pno_raw.trim_start_matches('0');
+    let eff = d8(effective)?;
+    if eff[0] == 9999 {
+        return None;
+    }
+    let x = eff_rx();
+    let has_ordin_info = iter_tag(root, "자치법규기본정보").next().is_some();
+    let mut body: Option<String> = None;
+    for u in root.descendants() {
+        let is_unit = is_tag(&u, "부칙단위");
+        let is_add = is_tag(&u, "부칙");
+        if !is_unit && !is_add {
+            continue;
+        }
+        if find(u, "부칙공포일자").is_none() {
+            continue;
+        }
+        if d8(&txt(u, "부칙공포일자")) != Some(prom) {
+            continue;
+        }
+        let parts: Vec<String> = iter_tag(u, "부칙내용").filter_map(|n| text(n).map(|s| s.to_string())).collect();
+        let c = parts.join("\n");
+        if is_add && find(u, "부칙단위").is_none() && has_ordin_info {
+            let mut starts: Vec<usize> = x.add_seg.find_iter(&c).map(|m| m.start()).collect();
+            if starts.first().copied() != Some(0) {
+                starts.insert(0, 0);
+            }
+            let mut segs: Vec<&str> = Vec::new();
+            for w in starts.windows(2) {
+                let s = &c[w[0]..w[1]];
+                if !s.trim().is_empty() {
+                    segs.push(s);
+                }
+            }
+            if let Some(&last_s) = starts.last() {
+                let s = &c[last_s..];
+                if !s.trim().is_empty() {
+                    segs.push(s);
+                }
+            }
+            body = Some(segs.last().map_or(c.as_str(), |s| *s).to_string());
+        } else {
+            let bno_raw: String = txt(u, "부칙공포번호").chars().filter(|&ch| is_decimal(ch)).collect();
+            if bno_raw.trim_start_matches('0') == pno {
+                body = Some(c);
+            }
+        }
+    }
+    let body = body?;
+    if is_add_other(&body) {
+        return None;
+    }
+    let stripped = x.add_head.replace(body.trim(), "");
+    let flat = x.ws.replace_all(&stripped, " ").into_owned();
+    let mut out = EffClause {
+        prom,
+        eff,
+        form: None,
+        n: None,
+        unit: None,
+        date: None,
+        proviso: None,
+        text: None,
+        valid: None,
+    };
+    let mut matched: Option<(usize, usize)> = None;
+    if let Some(m) = x.eff_n.captures(&flat) {
+        let g0 = m.get(0).unwrap();
+        if flat[..g0.start()].chars().count() < 40 {
+            out.form = Some("elapsed");
+            out.n = m.get(1).and_then(|g| g.as_str().parse().ok());
+            out.unit = Some(eff_unit(m.get(2).unwrap().as_str()));
+            matched = Some((g0.start(), g0.end()));
+        }
+    }
+    if out.form.is_none() {
+        let mut try_p = true;
+        if let Some(m) = x.eff_d.captures(&flat) {
+            let g0 = m.get(0).unwrap();
+            if flat[..g0.start()].chars().count() < 40 {
+                let y: i64 = m.get(1).unwrap().as_str().parse().unwrap_or(0);
+                let mo: i64 = m.get(2).unwrap().as_str().parse().unwrap_or(0);
+                let d: i64 = m.get(3).unwrap().as_str().parse().unwrap_or(0);
+                try_p = false;
+                if 1 <= d && d <= signals::days_in(y, mo) {
+                    out.form = Some("date");
+                    out.date = Some([y, mo, d]);
+                    matched = Some((g0.start(), g0.end()));
+                }
+            }
+        }
+        if try_p {
+            if let Some(m) = x.eff_p.find(&flat) {
+                if flat[..m.start()].chars().count() < 40 {
+                    out.form = Some("prom");
+                    matched = Some((m.start(), m.end()));
+                }
+            }
+        }
+    }
+    if let Some((ms, me)) = matched {
+        let tail: String = flat[me..].chars().take(8).collect();
+        out.proviso = Some(tail.contains("다만"));
+        out.text = Some(flat[ms..me].to_string());
+    }
+    if let Some(v) = x.valid.captures(&flat) {
+        out.valid = Some(EffValid {
+            from: v.get(1).unwrap().as_str().to_string(),
+            n: v.get(2).unwrap().as_str().parse().unwrap_or(0),
+            unit: eff_unit(v.get(3).unwrap().as_str()),
+            text: v.get(0).unwrap().as_str().to_string(),
+        });
+    }
+    if out.form.is_some() || out.valid.is_some() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
 /// 법령 dict 를 JSON 으로. 키 순서는 파이썬과 같다.
 pub fn write_law(out: &mut String, l: &Law) {
     let mut o = Obj::new(out);
@@ -886,6 +1100,41 @@ pub fn write_law(out: &mut String, l: &Law) {
     o.n("roundtrip_checked", l.roundtrip_checked);
     o.n("roundtrip_ok", l.roundtrip_ok);
     o.s("structure", l.structure);
+    match &l.eff_clause {
+        None => o.key("eff_clause").push_str("null"),
+        Some(ec) => {
+            let mut eo = Obj::new(o.key("eff_clause"));
+            eo.key("prom").push_str(&format!("[{}, {}, {}]", ec.prom[0], ec.prom[1], ec.prom[2]));
+            eo.key("eff").push_str(&format!("[{}, {}, {}]", ec.eff[0], ec.eff[1], ec.eff[2]));
+            if let Some(f) = ec.form {
+                eo.s("form", f);
+            }
+            if let Some(n) = ec.n {
+                eo.n("n", n);
+            }
+            if let Some(u) = ec.unit {
+                eo.s("unit", u);
+            }
+            if let Some(d) = ec.date {
+                eo.key("date").push_str(&format!("[{}, {}, {}]", d[0], d[1], d[2]));
+            }
+            if let Some(p) = ec.proviso {
+                eo.b("proviso", p);
+            }
+            if let Some(t) = &ec.text {
+                eo.s("text", t);
+            }
+            if let Some(v) = &ec.valid {
+                let mut vo = Obj::new(eo.key("valid"));
+                vo.s("from", &v.from);
+                vo.n("n", v.n);
+                vo.s("unit", v.unit);
+                vo.s("text", &v.text);
+                vo.end();
+            }
+            eo.end();
+        }
+    }
     o.s("addendum", &l.addendum);
     o.s("addendum_date", &l.addendum_date);
     if let Some(sg) = &l.add_signals {

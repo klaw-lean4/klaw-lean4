@@ -209,7 +209,7 @@ pub fn call(name: &str, a: &[J]) -> Result<J, String> {
                     _ => Err("kids 는 문자열 목록".to_string()),
                 })
                 .collect::<Result<_, _>>()?;
-            match kcap::values(s(a, 0)?, s(a, 1)?, &kids)? {
+            match kcap::values(s(a, 0)?, s(a, 1)?, &kids, None)? {
                 Ok(v) => J::Arr(v.iter().map(|(k, q, t)| J::Arr(vec![J::s(k), frac(q), J::s(t)])).collect()),
                 Err(w) => J::Arr(vec![J::Null, J::s(w)]),
             }

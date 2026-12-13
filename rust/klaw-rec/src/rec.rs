@@ -15,9 +15,36 @@ pub struct Ctx {
     pub skip_arts: HashSet<i64>,
     /// `ctx.get("chain")`: None 이거나 이름 목록
     pub chain: Option<Value>,
+    pub doc: String,
+    pub case_atom: Option<String>,
+    pub fams: Option<Vec<String>>,
 }
 
 pub fn law_ctx(l: &Value, chains: Option<&serde_json::Map<String, Value>>) -> R<Ctx> {
+    if truthy(l.get("doc")) {
+        let doc = as_s(req(l, "doc")?)?.to_string();
+        let fam = if truthy(l.get("fam")) {
+            py_str(req(l, "fam")?)
+        } else {
+            py_str(req(l, "id")?)
+        };
+        let level = gi(l, "level")?;
+        let case_atom = match l.get("case_atom") {
+            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+            _ => None,
+        };
+        let fams = match l.get("fams") {
+            Some(Value::Array(a)) if !a.is_empty() => {
+                let mut v = Vec::with_capacity(a.len());
+                for x in a {
+                    v.push(as_s(x)?.to_string());
+                }
+                Some(v)
+            }
+            _ => None,
+        };
+        return Ok(Ctx { fam, level, skip_arts: HashSet::new(), chain: None, doc, case_atom, fams });
+    }
     let mut skip = HashSet::new();
     let arts = req(l, "articles")?.as_array().ok_or("articles is not a list")?;
     for a in arts {
@@ -35,7 +62,7 @@ pub fn law_ctx(l: &Value, chains: Option<&serde_json::Map<String, Value>>) -> R<
     let level = level_of(kind.as_str(), Some(name));
     let id = py_str(req(l, "id")?);
     let chain = chains.and_then(|c| c.get(&id)).cloned().filter(|v| !v.is_null());
-    Ok(Ctx { fam, level, skip_arts: skip, chain })
+    Ok(Ctx { fam, level, skip_arts: skip, chain, doc: String::new(), case_atom: None, fams: None })
 }
 
 /// 명사구 층(`knp.analyze`)의 결과 가운데 law_records 가 쓰는 것. keys 는 `sorted({np_key(x) for x in readings})`.
@@ -365,6 +392,81 @@ pub struct Records {
     pub dls: Vec<Value>,
     /// `QTY_DROPPED` 의 증가분
     pub qty_dropped: i64,
+    /// 자치법규 법률유보 분모 (`local_reserve`, #212)
+    pub local_reserve: indexmap::IndexMap<String, i64>,
+}
+
+fn local_addr(subj: &str) -> &'static str {
+    let x = rx();
+    let s: String = subj.chars().filter(|&c| !c.is_whitespace() && c != '⟨' && c != '⟩').collect();
+    if x.local_addr_thing.is_match(&s) {
+        return "thing";
+    }
+    if s.starts_with("누구") {
+        return "resident";
+    }
+    if x.local_addr_sanctioned.is_match(&s) && x.local_addr_resident.is_match(&s) {
+        return "resident";
+    }
+    if x.local_addr_ambig.is_match(&s) {
+        return "other";
+    }
+    if x.local_addr_official.is_match(&s) || x.local_addr_official_in.is_match(&s) {
+        return "official";
+    }
+    if x.local_addr_benef.is_match(&s) || x.local_addr_benef_in.is_match(&s) {
+        return "benef";
+    }
+    if x.local_addr_resident.is_match(&s) {
+        return "resident";
+    }
+    "other"
+}
+
+fn local_law_name(n: &str, org: &str) -> bool {
+    if n.contains("조례") {
+        return true;
+    }
+    let k: String = n.split_whitespace().collect();
+    org.split_whitespace().any(|t| t.chars().count() >= 2 && k.starts_with(t))
+}
+
+fn local_basis(ref_texts: &[String], lv: i64, org: &str) -> bool {
+    let x = rx();
+    for t in ref_texts {
+        if let Some(m) = x.local_ref_law.captures(t) {
+            let n = m.name("n").map_or("", |g| strip(g.as_str()));
+            let local = !n.is_empty() && local_law_name(n, org);
+            if !local || (lv >= 6 && n.contains("조례")) {
+                return true;
+            }
+        }
+        if lv >= 6 && x.local_ref_ord.is_match(t) {
+            return true;
+        }
+    }
+    false
+}
+
+fn local_purpose_basis(res: &[Cow<'_, Value>], lv: i64, org: &str) -> R<bool> {
+    for r in res {
+        if gi_or(r, "art", 0)? == 1000 {
+            let mut refs: Vec<String> = vec![];
+            let txt = gs_or(r, "text")?;
+            for part in txt.split('「').skip(1) {
+                if let Some(end) = part.find('」') {
+                    refs.push(format!("「{}」", &part[..end]));
+                }
+            }
+            for t in gl(r, "refs")? {
+                refs.push(t.to_string());
+            }
+            if local_basis(&refs, lv, org) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn lits_json(ls: &[(String, bool)]) -> Value {
@@ -382,6 +484,7 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
     let mut art_basis: HashSet<i64> = HashSet::new();
     let mut art_refs: HashMap<i64, Vec<String>> = HashMap::new();
     let mut para_refs: HashMap<(i64, i64), Vec<String>> = HashMap::new();
+    let mut all_refs: HashMap<i64, Vec<String>> = HashMap::new();
     for r in res0 {
         if truthy(r.get("ok")) && r.get("role").and_then(|v| v.as_str()) == Some("proviso") && truthy(r.get("ir")) && mod_of(&ir_list(r)[0]) == Some("EXEMPT") {
             let ir0 = &ir_list(r)[0];
@@ -397,10 +500,11 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
                 exempt.entry((gi(r, "art")?, gi(r, "para")?, gi(r, "item")?, gi(r, "sent")? - 1)).or_default().push(ex_v);
             }
         }
+        let art = gi(r, "art")?;
         for t in gl(r, "refs")? {
+            all_refs.entry(art).or_default().push(t.to_string());
             let ts = strip(t);
             if x.basis_ref.is_match(ts) {
-                let art = gi(r, "art")?;
                 art_basis.insert(art);
                 art_refs.entry(art).or_default().push(ts.to_string());
                 para_refs.entry((art, gi(r, "para")?)).or_default().push(ts.to_string());
@@ -450,6 +554,9 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
         }
     }
     let (mut norms, mut qtys, mut defs, mut typing) = (vec![], vec![], vec![], vec![]);
+    let mut local_reserve: indexmap::IndexMap<String, i64> = indexmap::IndexMap::new();
+    let mut purpose: Option<bool> = None;
+    let org = gs_or(law, "org")?;
     let mut dropped = 0i64;
     for (k, r) in res.iter().map(|c| c.as_ref()).enumerate() {
         if !truthy(r.get("ok")) {
@@ -461,13 +568,17 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
             let md = ir.get("mod");
             let mds = md.and_then(|v| v.as_str());
             if mds == Some("DEF") && ri == 0 {
+                if ctx.case_atom.is_some() {
+                    continue;
+                }
                 let body_src = match ir.get("body") {
                     None => "",
                     Some(v) => as_s(v)?,
                 };
                 let body = x.def_body_strip.sub(&unref(body_src, &refs_r), "");
                 let multi = x.def_multi.count(text) > 1;
-                let term0 = match x.def_qt.captures(text) {
+                let qt = x.def_qt.captures(text);
+                let term0 = match &qt {
                     Some(qt) => norm(qt.get(1).unwrap().as_str()),
                     None => strip(gs(ir, "term")?).to_string(),
                 };
@@ -484,6 +595,14 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
                 } else {
                     format!("{}:{}:{}", py_str(&law_id), art, sc.1)
                 };
+                if !ctx.doc.is_empty() && qt.is_none() {
+                    let needle = format!("{term}란");
+                    if let Some(pos) = text.find(&needle) {
+                        if text[pos + needle.len()..].chars().next().is_some_and(|c| ('가'..='힣').contains(&c)) {
+                            continue;
+                        }
+                    }
+                }
                 if !body.is_empty() && !multi {
                     let mut o = Obj::new();
                     o.insert("fam".into(), s(fam));
@@ -570,6 +689,10 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
             base.insert("folded".into(), Value::Bool(truthy(r.get("folded"))));
             base.insert("idx".into(), json!(k));
             base.insert("subj_heads".into(), sheads);
+            if !ctx.doc.is_empty() {
+                base.insert("doc".into(), s(&ctx.doc));
+            }
+            let case_conds: Vec<(String, bool)> = ctx.case_atom.iter().map(|a| (a.clone(), false)).collect();
             let role = as_s(req(r, "role")?)?;
             let conds_raw = gl(ir, "conds")?;
             if ri == 0 {
@@ -590,6 +713,7 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
                     dropped += dr;
                     if !ivs.is_empty() {
                         let mut cl: Vec<(String, bool)> = conds_raw.iter().map(|c| cond_atom(&unref(c, &refs_r))).collect();
+                        cl.extend(case_conds.iter().cloned());
                         cl.sort();
                         for (kind, iv) in ivs {
                             let mut o = base.clone();
@@ -632,7 +756,7 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
                 }
             }
             let over_all: Vec<String> = excs.iter().filter(|e| !x.inline_exc.is_match(strip(e))).map(|e| unref(e, &refs_r)).collect();
-            let mut conds: Vec<(String, bool)> = vec![];
+            let mut conds: Vec<(String, bool)> = case_conds.clone();
             for c in &conds_raw {
                 conds.extend(cond_lits(&unref(c, &refs_r))?);
             }
@@ -650,9 +774,51 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
                 o.insert("refs".into(), gv_list(r, "refs"));
                 o.insert("art_refs".into(), str_arr(&ar));
                 o.insert("para_refs".into(), str_arr(&pr));
+                if art != 100_000_000 {
+                    if let Some(fams) = &ctx.fams {
+                        for fx in fams {
+                            let mut o2 = o.clone();
+                            o2.insert("fam".into(), s(fx));
+                            norms.push(Value::Object(o2));
+                        }
+                        continue;
+                    }
+                }
                 norms.push(Value::Object(o));
             }
-            if ri == 0 && lv >= 2 && ["OBL", "PROH", "NOPOWER"].contains(&mds) && !art_basis.contains(&art)
+            let doc = matches!(lv, 8..=12) || !ctx.doc.is_empty();
+            if ri == 0 && !doc && lv >= 5 && ["OBL", "PROH", "NOPOWER"].contains(&mds) && !ctx.skip_arts.contains(&art) {
+                let addr = local_addr(&subj);
+                let abasis = all_refs.get(&art).map_or(false, |rs| local_basis(rs, lv, org));
+                let purp = match purpose {
+                    Some(b) => b,
+                    None => {
+                        let b = local_purpose_basis(&res, lv, org)?;
+                        purpose = Some(b);
+                        b
+                    }
+                };
+                let hort = x.local_hortatory.is_match(text);
+                let btag = if abasis { "basis" } else if purp { "purpose" } else { "none" };
+                *local_reserve.entry(format!("{addr}|{btag}")).or_insert(0) += 1;
+                if matches!(addr, "resident" | "benef" | "other") && !abasis {
+                    let mut o = base.clone();
+                    o.insert("mod".into(), s(mds));
+                    o.insert("rooted".into(), Value::Bool(truthy(ctx.chain.as_ref())));
+                    o.insert("chain".into(), match &ctx.chain {
+                        Some(c) if truthy(Some(c)) => c.clone(),
+                        _ => json!([]),
+                    });
+                    o.insert("local".into(), json!({
+                        "addr": addr,
+                        "art_basis": false,
+                        "purpose_basis": purp,
+                        "hortatory": hort,
+                        "all_readings": addr == "resident" && !purp && !hort,
+                    }));
+                    typing.push(Value::Object(o));
+                }
+            } else if ri == 0 && !doc && lv >= 2 && ["OBL", "PROH", "NOPOWER"].contains(&mds) && !art_basis.contains(&art)
                 && !x.public_subj.is_match(&subj) && !truthy(r.get("refs")) && !ctx.skip_arts.contains(&art)
             {
                 let mut o = base.clone();
@@ -666,6 +832,6 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
             }
         }
     }
-    let dls = deadlines(law, fam, &res)?;
-    Ok(Records { norms, qtys, defs, typing, dls, qty_dropped: dropped })
+    let dls = if ctx.case_atom.is_some() { vec![] } else { deadlines(law, fam, &res)? };
+    Ok(Records { norms, qtys, defs, typing, dls, qty_dropped: dropped, local_reserve })
 }

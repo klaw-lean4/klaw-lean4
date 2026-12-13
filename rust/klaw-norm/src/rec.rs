@@ -48,6 +48,33 @@ pub fn get_truthy(v: &Value, k: &str) -> bool {
 /// ksem_label(r): r['art'], r.get('para'), r.get('item')
 pub fn ksem_label(v: &Value) -> String {
     let art = i(v, "art");
+    if art >= 100_000_000 {
+        let k = art / 100_000_000;
+        let sec = match k {
+            1 => "주문",
+            2 => "판결요지",
+            3 => "결정요지",
+            4 => "재결요지",
+            5 => "회답",
+            6 => "별표",
+            7 => "서식",
+            8 => "부록",
+            _ => "",
+        };
+        if !sec.is_empty() {
+            let n = art % 100_000_000;
+            let mut out = if n != 0 {
+                let (q, r) = n.div_mod_floor(&1000);
+                if r != 0 { format!("{sec} {q}의{r}") } else { format!("{sec} {q}") }
+            } else {
+                sec.to_string()
+            };
+            if truthy(v.get("para")) {
+                out.push_str(&format!(" 문단 {}", int_of(&v["para"], "para")));
+            }
+            return out;
+        }
+    }
     let (q, r) = art.div_mod_floor(&1000);
     let mut out = format!("제{q}조");
     if r != 0 {

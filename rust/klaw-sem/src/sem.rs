@@ -74,7 +74,7 @@ pub fn sem_law(law: &Value) -> R<Vec<Value>> {
         }
         let a = key(art, "code")?;
         let at = text_of(art)?;
-        if !ksem_front::clean(at, true).is_empty() {
+        if !truthy(art.get("no_sem")) && !ksem_front::clean(at, true).is_empty() {
             for r in ksem_front::analyze_text(at, true) {
                 put(&mut out, r, id, a, &zero, &zero, &zero, "article")?;
             }
@@ -143,7 +143,7 @@ fn read_cache(path: &Path, law: &Value, version: &str) -> R<Option<Vec<Value>>> 
         Value::Object(o) => o,
         _ => return Err("AttributeError: 'list' object has no attribute 'get'".into()),
     };
-    if !truthy(mo.get("_meta")) {
+    if !truthy(mo.get("_meta")) || truthy(mo.get("volatile")) {
         return Ok(None);
     }
     let sha = key(law, "sha256")?;
@@ -223,25 +223,26 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
         Some(r) => r,
         None => {
             let res = sem_law(law)?;
-            if !vol {
-                let mut meta = Map::new();
-                meta.insert("_meta".into(), Value::Bool(true));
-                meta.insert("sha256".into(), key(law, "sha256")?.clone());
-                meta.insert("version".into(), Value::String(env.version.into()));
-                let mut tmp = path.clone().into_os_string();
-                tmp.push(".tmp");
-                let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp).map_err(|e| format!("OSError: {e}"))?);
-                f.write_all(&pyjson::line(&Value::Object(meta), env.style)).map_err(|e| e.to_string())?;
-                let mut buf = Vec::with_capacity(512);
-                for r in &res {
-                    buf.clear();
-                    pyjson::write(&mut buf, r, env.style);
-                    buf.push(b'\n');
-                    f.write_all(&buf).map_err(|e| e.to_string())?;
-                }
-                f.into_inner().map_err(|e| e.to_string())?;
-                std::fs::rename(&tmp, &path).map_err(|e| format!("OSError: {e}"))?;
+            let mut meta = Map::new();
+            meta.insert("_meta".into(), Value::Bool(true));
+            meta.insert("sha256".into(), key(law, "sha256")?.clone());
+            meta.insert("version".into(), Value::String(env.version.into()));
+            if vol {
+                meta.insert("volatile".into(), Value::Bool(true));
             }
+            let mut tmp = path.clone().into_os_string();
+            tmp.push(".tmp");
+            let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp).map_err(|e| format!("OSError: {e}"))?);
+            f.write_all(&pyjson::line(&Value::Object(meta), env.style)).map_err(|e| e.to_string())?;
+            let mut buf = Vec::with_capacity(512);
+            for r in &res {
+                buf.clear();
+                pyjson::write(&mut buf, r, env.style);
+                buf.push(b'\n');
+                f.write_all(&buf).map_err(|e| e.to_string())?;
+            }
+            f.into_inner().map_err(|e| e.to_string())?;
+            std::fs::rename(&tmp, &path).map_err(|e| format!("OSError: {e}"))?;
             res
         }
     };

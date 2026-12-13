@@ -179,6 +179,10 @@ pub struct LawIn {
     /// parse_law_xml 이 모든 부칙에서 뽑은 문언 신호 (d, 종류, 내용, 원문 조각) (#142)
     #[serde(default = "null")]
     add_signals: Value,
+    #[serde(default = "null")]
+    eff_clause: Value,
+    #[serde(default = "null")]
+    doc: Value,
 }
 
 /// klaw-xml parse 출력 한 줄 `{"file", "law", "err"}`
@@ -228,6 +232,9 @@ pub struct Law {
     add: Option<Addendum>,
     /// `signal_faults` 가 이 법령에서 내는 결함 (#142)
     pub signals: Vec<Obj>,
+    /// `period_faults` 가 이 법령에서 내는 결함 (#221)
+    pub periods: Vec<Obj>,
+    doc: Option<String>,
 }
 
 /// `_after(v)`: 기준일보다 뒤인 시행일(9999년 자리 표시자 제외)이면 그 값, 아니면 "".
@@ -363,8 +370,16 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
         }
         signals::signal_faults(&l.id, &l.name, &sarts, &l.add_signals)?
     };
+    let doc = l.doc.as_str().map(|s| s.to_string());
+    let periods = if truthy(&l.context) || !truthy(&l.eff_clause) {
+        vec![]
+    } else {
+        period_faults_for_law(&l.id, &l.name, &l.eff_clause, date)?
+    };
     Ok(Law {
         signals,
+        periods,
+        doc,
         id: l.id,
         name: l.name,
         context: truthy(&l.context),
@@ -373,6 +388,188 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
         arts,
         add,
     })
+}
+
+fn p_days_in(y: i64, m: i64) -> i64 {
+    const D: [i64; 12] = [31, 0, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if m == 2 {
+        let leap = y.rem_euclid(4) == 0 && (y.rem_euclid(100) != 0 || y.rem_euclid(400) == 0);
+        return if leap { 29 } else { 28 };
+    }
+    if (1..=12).contains(&m) { D[(m - 1) as usize] } else { 0 }
+}
+
+fn p_succ((y, m, d): (i64, i64, i64)) -> (i64, i64, i64) {
+    if d < p_days_in(y, m) {
+        (y, m, d + 1)
+    } else if m < 12 {
+        (y, m + 1, 1)
+    } else {
+        (y + 1, 1, 1)
+    }
+}
+
+fn p_pred((y, m, d): (i64, i64, i64)) -> (i64, i64, i64) {
+    if 1 < d {
+        (y, m, d - 1)
+    } else if 1 < m {
+        (y, m - 1, p_days_in(y, m - 1))
+    } else {
+        (y - 1, 12, 31)
+    }
+}
+
+fn p_add_days(n: i64, mut x: (i64, i64, i64)) -> (i64, i64, i64) {
+    for _ in 0..n {
+        x = p_succ(x);
+    }
+    x
+}
+
+fn p_month_end((y, m, d): (i64, i64, i64), k: i64) -> (i64, i64, i64) {
+    let t = m - 1 + k;
+    let cy = y + t.div_euclid(12);
+    let cm = t.rem_euclid(12) + 1;
+    let dm = p_days_in(cy, cm);
+    if d <= dm { p_pred((cy, cm, d)) } else { (cy, cm, dm) }
+}
+
+fn p_expiry(s: (i64, i64, i64), n: i64, unit: &str) -> (i64, i64, i64) {
+    if unit == "days" {
+        p_add_days((n - 1).max(0), s)
+    } else {
+        p_month_end(s, if unit == "months" { n } else { 12 * n })
+    }
+}
+
+fn p_elapsed_day(p: (i64, i64, i64), n: i64, unit: &str) -> (i64, i64, i64) {
+    p_succ(p_expiry(p_succ(p), n, unit))
+}
+
+fn p_last_day(p: (i64, i64, i64), n: i64, unit: &str, zero_hour: bool) -> (i64, i64, i64) {
+    p_expiry(if zero_hour { p } else { p_succ(p) }, n, unit)
+}
+
+fn d8_tuple(date: &str) -> Option<(i64, i64, i64)> {
+    let d = digits_only(date);
+    if d.len() == 8 {
+        Some((d[0..4].parse().ok()?, d[4..6].parse().ok()?, d[6..8].parse().ok()?))
+    } else {
+        None
+    }
+}
+
+fn ymd_from_val(v: &Value) -> R<(i64, i64, i64)> {
+    let a = v.as_array().ok_or("eff_clause date is not array")?;
+    if a.len() != 3 {
+        return Err("eff_clause date len != 3".into());
+    }
+    Ok((
+        a[0].as_i64().ok_or("y")?,
+        a[1].as_i64().ok_or("m")?,
+        a[2].as_i64().ok_or("d")?,
+    ))
+}
+
+fn ymd_val((y, m, d): (i64, i64, i64)) -> Value {
+    serde_json::json!([y, m, d])
+}
+
+fn fmt_ymd((y, m, d): (i64, i64, i64)) -> String {
+    format!("{y}.{m}.{d}.")
+}
+
+fn period_faults_for_law(law_id: &str, law_name: &str, c: &Value, date: &str) -> R<Vec<Obj>> {
+    let mut out = Vec::new();
+    let basis = d8_tuple(date);
+    let prom = ymd_from_val(c.get("prom").ok_or("eff_clause.prom")?)?;
+    let eff = ymd_from_val(c.get("eff").ok_or("eff_clause.eff")?)?;
+    if let Some(form) = c.get("form").and_then(|v| v.as_str()) {
+        let (exp, how) = if form == "elapsed" {
+            let n = c.get("n").and_then(|v| v.as_i64()).ok_or("eff_clause.n")?;
+            let unit = c.get("unit").and_then(|v| v.as_str()).ok_or("eff_clause.unit")?;
+            (p_elapsed_day(prom, n, unit), "elapsed")
+        } else if form == "date" {
+            (ymd_from_val(c.get("date").ok_or("eff_clause.date")?)?, "date")
+        } else {
+            (prom, "prom")
+        };
+        if exp != eff {
+            let txt = c.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let mut msg = format!(
+                "부칙 '{}'에 따른 시행일은 {}{}인데 법령정보 시행일자는 {}이다",
+                txt,
+                fmt_ymd(exp),
+                if how == "elapsed" { "(민법 제157조·제160조로 계산)" } else { "" },
+                fmt_ymd(eff)
+            );
+            let mut fields = vec![
+                ("grade", s("M")),
+                ("law", s(law_id)),
+                ("law_name", s(law_name)),
+                ("art", Value::from(0)),
+                ("para", Value::from(0)),
+                ("item", Value::from(0)),
+                ("kind", s("effectiveDate")),
+                ("form", s(how)),
+                ("prom", ymd_val(prom)),
+                ("eff", ymd_val(eff)),
+                ("expect", ymd_val(exp)),
+                ("proviso", Value::from(c.get("proviso").and_then(|v| v.as_bool()).unwrap_or(false))),
+                ("quote", s(txt)),
+                ("msg", s("")),
+                ("meta_is_prom", Value::from(eff == prom)),
+            ];
+            if how == "elapsed" {
+                let n = c.get("n").and_then(|v| v.as_i64()).unwrap_or(0);
+                let unit = c.get("unit").and_then(|v| v.as_str()).unwrap_or("days");
+                let fdc = p_succ(p_expiry(prom, n, unit)) == eff;
+                if fdc {
+                    msg.push_str(". 초일을 산입해 세면 시행일자와 같다");
+                }
+                fields.push(("n", Value::from(n)));
+                fields.push(("unit", s(unit)));
+                fields.push(("first_day_counted", Value::from(fdc)));
+            }
+            for (k, v) in fields.iter_mut() {
+                if *k == "msg" {
+                    *v = s(&msg);
+                }
+            }
+            out.push(obj(fields));
+        }
+    }
+    if let (Some(v), Some(b)) = (c.get("valid").filter(|v| v.is_object()), basis) {
+        let from = v.get("from").and_then(|x| x.as_str()).unwrap_or("");
+        let n = v.get("n").and_then(|x| x.as_i64()).unwrap_or(0);
+        let unit = v.get("unit").and_then(|x| x.as_str()).unwrap_or("days");
+        let txt = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
+        let start = if from == "시행" { eff } else { prom };
+        let e0 = p_last_day(start, n, unit, false);
+        let e1 = p_last_day(start, n, unit, true);
+        if e0 < b && e1 < b {
+            out.push(obj(vec![
+                ("grade", s("M")),
+                ("law", s(law_id)),
+                ("law_name", s(law_name)),
+                ("art", Value::from(0)),
+                ("para", Value::from(0)),
+                ("item", Value::from(0)),
+                ("kind", s("validityExpired")),
+                ("start", ymd_val(start)),
+                ("n", Value::from(n)),
+                ("unit", s(unit)),
+                ("basis", ymd_val(b)),
+                ("ends", serde_json::json!([[e0.0, e0.1, e0.2], [e1.0, e1.1, e1.2]])),
+                ("quote", s(txt)),
+                ("msg", s(&format!(
+                    "부칙 '{}'의 기간이 기준일 {} 전에 끝났다(초일 불산입 {}, 산입 {})",
+                    txt, fmt_ymd(b), fmt_ymd(e0), fmt_ymd(e1)
+                ))),
+            ]));
+        }
+    }
+    Ok(out)
 }
 
 // ------------------------------------------------------------ 검사
@@ -593,7 +790,7 @@ impl Checker {
     pub fn duplicate_faults(&self) -> R<Vec<Obj>> {
         let mut out = Vec::new();
         for l in &self.laws {
-            if l.context {
+            if l.context || l.doc.as_deref() == Some("licbyl") {
                 continue;
             }
             for (code, arr) in self.idx(&l.id).unwrap() {
@@ -868,10 +1065,29 @@ impl Checker {
             }
         }
         let mut out = Vec::new();
-        for scc in sccs(&g) {
-            let n0 = &scc[0];
-            if scc.len() > 1 || g.get(n0).is_some_and(|vs| vs.contains(n0)) {
-                let parts: Vec<String> = scc
+        let mut scc_list = sccs(&g);
+        scc_list.sort_by(|a, b| a.iter().min().cmp(&b.iter().min()));
+        for scc in scc_list {
+            if scc.len() > 1 || g.get(&scc[0]).is_some_and(|vs| vs.contains(&scc[0])) {
+                // 대표 노드를 최소 튜플로 고르고, SCC 안의 실제 준용 간선(정렬된 인접 노드)을 따라 결정적 순서로 출력 (#206)
+                let rep = scc.iter().min().unwrap().clone();
+                let scc_set: HashSet<&Node> = scc.iter().collect();
+                let mut order: Vec<Node> = Vec::with_capacity(scc.len());
+                let mut seen: HashSet<Node> = HashSet::new();
+                seen.insert(rep.clone());
+                let mut stack: Vec<Node> = vec![rep.clone()];
+                while let Some(u) = stack.pop() {
+                    order.push(u.clone());
+                    if let Some(vs) = g.get(&u) {
+                        let mut nbrs: Vec<&Node> = vs.iter().filter(|x| scc_set.contains(*x) && !seen.contains(*x)).collect();
+                        nbrs.sort();
+                        for v in nbrs.into_iter().rev() {
+                            seen.insert(v.clone());
+                            stack.push(v.clone());
+                        }
+                    }
+                }
+                let parts: Vec<String> = order
                     .iter()
                     .map(|x| {
                         let pl = artlabel(&x.1) + &(if x.2.nz() { format!("제{}항", x.2) } else { String::new() });
@@ -881,9 +1097,9 @@ impl Checker {
                 out.push(obj(vec![
                     ("grade", s("M")),
                     ("kind", s("junyongCycle")),
-                    ("law", n0.0.as_ref().map_or(Value::Null, |x| s(x))),
-                    ("art", n0.1.to_value()),
-                    ("law_name", s(&self.name_or(&n0.0, ""))),
+                    ("law", rep.0.as_ref().map_or(Value::Null, |x| s(x))),
+                    ("art", rep.1.to_value()),
+                    ("law_name", s(&self.name_or(&rep.0, ""))),
                     ("msg", s(&format!("준용 순환: {}", parts.join(" → ")))),
                 ]));
             }

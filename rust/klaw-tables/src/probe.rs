@@ -43,7 +43,7 @@ fn one(f: &str, a: &[Value]) -> J {
             Ok(None) => J::Null,
             Ok(Some((h, rows, failed))) => {
                 let faults = if !rows.is_empty() && failed.is_empty() {
-                    ktax::check(&rows).iter().map(|f| J::Arr(vec![J::s(f.kind), J::I(f.row as i64), J::s(&f.msg)])).collect()
+                    ktax::check(&rows, false).iter().map(|f| J::Arr(vec![J::s(f.kind), J::I(f.row as i64), J::s(&f.msg)])).collect()
                 } else {
                     vec![]
                 };

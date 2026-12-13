@@ -645,7 +645,7 @@ fn outputs_ready(out: &Path, no_sem: bool, no_lean: bool) -> bool {
     if !(ex("summary.json") && ex("faults.jsonl")) {
         return false;
     }
-    for f in ["brackets.jsonl", "equiv.jsonl", "caps.jsonl", "amend_impact.jsonl"] {
+    for f in ["brackets.jsonl", "equiv.jsonl", "caps.jsonl", "amend_impact.jsonl", "quorum.jsonl"] {
         if !ex(f) {
             return false;
         }
@@ -1283,6 +1283,14 @@ fn stage_tables(b: &mut Build) -> R<bool> {
     why.sort();
     println!("[4c cap] 한도를 둔 위임 {ncap}쌍 대조, 한도 위반 {nbad}{}",
              if why.is_empty() { String::new() } else { format!(" (짝짓지 못함: {})", why.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ")) });
+    let laws_p = b.laws_p();
+    let mut te_args: Vec<&str> = vec!["tables-extra", "--laws", &laws_p, "--out", &b.a.out, "--date", &b.a.date];
+    if b.a.no_lean {
+        te_args.push("--no-lean");
+    }
+    let te: Value = serde_json::from_str(b.env.py(&te_args, None)?.trim()).map_err(e("tables-extra"))?;
+    extend_mods(b, &te["dmods"]);
+    println!("{}", s(&te, "dline"));
     extend_mods(b, &sres["mmods"]);
     let m = &sres["mirror"];
     println!("[4d mirror] 국세 대응 조문 {}개 · 값 {}개 대조, 어긋남 {} ({}개 조문, 일몰 지남 {}, 대응 없음 {})",
@@ -1292,6 +1300,8 @@ fn stage_tables(b: &mut Build) -> R<bool> {
     let mut ac: Vec<(String, String)> = am["classifications"].as_object().map(|m| m.iter().map(|(k, v)| (k.clone(), py_str(v))).collect()).unwrap_or_default();
     ac.sort();
     println!("[4f amend] 숫자 개정 {}건: {}", s(&am, "n"), ac.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", "));
+    extend_mods(b, &te["qmods"]);
+    println!("{}", s(&te, "qline"));
     let tst = &sres["tax"];
     let tg: Vec<String> = sres["tax_grades"].as_array().cloned().unwrap_or_default().iter().map(|x| format!("{} {}", py_str(&x[0]), py_str(&x[1]))).collect();
     println!("[4b tax] 누진 구간표 {}개 중 {}개 형식화 ({}행, 못 읽은 행 {}), 결함 {}{}", s(tst, "tables"), s(tst, "read"), s(tst, "rows"),
