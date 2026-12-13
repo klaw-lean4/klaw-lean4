@@ -1334,17 +1334,43 @@ fn stage_check(b: &mut Build) -> R<bool> {
     }
     let mut trty_stats: Option<Value> = None;
     let mut case_stats: Option<Value> = None;
-    if !b.trty_dirs.is_empty() || !b.case_dirs.is_empty() {
+    if !b.trty_dirs.is_empty() && !b.a.trty_norms {
+        let trty_joined = b.trty_dirs.join(",");
+        let laws_s = b.laws_p();
+        let refs_s = ps(&rd.join("refs.jsonl"));
+        let out_s = ps(&b.out);
+        let xraw = run(&[b.env.bin("klaw-tables"), "trty", "--trty", &trty_joined, "--laws", &laws_s, "--refs", &refs_s, "--out", &out_s])?;
+        let xout: Value = serde_json::from_str(&xraw).map_err(e("klaw-tables trty json"))?;
+        if let Some(logs) = xout.get("logs").and_then(|x| x.as_array()) {
+            for ln in logs {
+                if let Some(s) = ln.as_str() {
+                    println!("{s}");
+                }
+            }
+        }
+        if let Some(efs) = xout.get("faults").and_then(|x| x.as_array()) {
+            if !efs.is_empty() {
+                let mut fh = fs::OpenOptions::new().create(true).append(true).open(&faults_p).map_err(e("append faults"))?;
+                for ef in efs {
+                    fh.write_all(&std_line(ef)).map_err(e("append faults"))?;
+                }
+            }
+        }
+        if let Some(v) = xout.get("treaties") {
+            if !v.is_null() {
+                trty_stats = Some(v.clone());
+            }
+        }
+    }
+    if (!b.trty_dirs.is_empty() && b.a.trty_norms) || !b.case_dirs.is_empty() {
         let mut xargs: Vec<String> = vec![
             "check-extra".into(),
             "--laws".into(), b.laws_p(),
             "--refs".into(), ps(&rd.join("refs.jsonl")),
             "--out".into(), ps(&b.out),
         ];
-        if !b.trty_dirs.is_empty() {
+        if !b.trty_dirs.is_empty() && b.a.trty_norms {
             xargs.extend(["--trty".into(), b.trty_dirs.join(",")]);
-        }
-        if b.a.trty_norms {
             xargs.push("--trty-norms".into());
         }
         if !b.case_dirs.is_empty() {
