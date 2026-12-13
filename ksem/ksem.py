@@ -199,6 +199,8 @@ PRED_RULES = [
     ("fine",       r"(?P<v>)과태료를\s*부과(?:한다|·징수한다)$", "SANCTION", "과태료"),
     ("proh",       V + r"(?:여서는|어서는|아서는|해서는|서는)\s*아니\s*된다$", "PROH", "금지: 하여서는 아니 된다"),
     ("proh2",      V + r"(?:하지|되지|받지|두지|지)\s*못한다$", "PROH", "금지: 하지 못한다"),
+    # 의존명사 '것' + 지정사 '이어야 한다' (#199): '것'을 술어 동사 어간으로 먹지 않고 앞 명사구 핵으로 남긴다
+    ("obl_thing",  r"(?<=것)(?P<v>이)어야\s*한다$", "OBL", "의무(지정사 것): …것이어야 한다"),
     ("obl",        V + r"(?:여야|어야|아야|해야|야)\s*한다$", "OBL", "의무: 하여야 한다"),
     ("obl2",       V + r"(?:여야|어야|아야|해야|야)\s*(?:하는\s*것으로\s*)?본다$", "OBL", "의무(간주형)"),
     ("noperm",     V + r"(?:ㄹ|을|할|될|볼|줄|를|를)?\s*수\s*없다$", "NOPOWER", "불허: 할 수 없다"),
@@ -260,6 +262,10 @@ CONV_TAIL = re.compile(r"(?:하여|되어|하여서|하고서|되고|하고|여|
 ADN_TAIL = re.compile(r"(?:하는|되는|있는|없는|받는|않는|하지\s*않은|아니한|아니하는|한|된|할|될|인|던|었던|였던|았던)$")
 
 VERB_END = set("하되있없받않같많높낮좋넓좁얻잃맞갖")
+# 받침 있는 동사·형용사 어간 + '은' = 관형형 (#191). 법령 명사의 끝 글자로 거의 오지 않는 어간 끝 글자
+VERB_END |= set("찾넣놓읽붙맡끊쌓앉늦짧얕낡젊늙깊굵붉맑밝옳싫씻닦맺찍밟잦얇묶넘")
+# 명사 끝 글자와 겹치는 어간은 어절 전체가 이 꼴일 때만 관형형으로 본다 (#191)
+ADN_EUN_EXACT = frozenset(("적은", "입은", "남은", "작은", "심은", "잡은", "묻은", "검은", "닫은", "믿은", "얹은", "갚은", "업은", "담은", "젖은", "죽은"))
 PARTICLES = (("에서는", "DAT"), ("에게는", "DAT"), ("으로는", "INS"), ("에서도", "DAT"), ("으로부터", "DAT"),
              ("로부터", "DAT"), ("에게서", "DAT"), ("으로서", "INS"), ("으로써", "INS"), ("든지", "TOP"), ("이든지", "TOP"),
              ("에게", "DAT"), ("에서", "DAT"), ("까지", "DAT"), ("부터", "DAT"), ("에는", "DAT"), ("에도", "DAT"),
@@ -280,6 +286,8 @@ _TAG_CONVW_RX = re.compile(r"(?:하여|되어|하여서|하고서|하며|하면�
                            # 어미 '-거나'. '근거나·제거나·자전거나' 는 명사 + '나'. '주거나·수거나' 는 실데이터에서 '주다·부수다' 의 활용이라 어미로 본다 (#303)
                            r"|(?<![선증근퇴제철전검논관구탈과동])거나)$")
 _TAG_ADNW_RX = re.compile(r"(?:하려는|되려는|으려는|하는|되는|있는|없는|받는|않는|아니하는|하던|되던|된|될|할|하였던|아니한|않은)$")
+# 닫는 따옴표·인용 자리표시 뒤의 '이라는·라는'은 관형형 (#304): '"어린이용"이라는 표시', '「위험」이라는 문구'
+_TAG_QUOTE_ADNW_RX = re.compile(r"[\"\u201d\u2019'」』⟩〉》»⟧](?:이라는|라는)$")
 _TAG_HAN_RX = re.compile(r"(?:한|인|던)$")
 _TAG_CONV_SHORT_RX = re.compile(r"(?:여|어|아|게|고|며)$")
 
@@ -292,7 +300,7 @@ def _compute_tags(w):
         return (("CONVW", w),)
     if w in ADVW:
         return (("ADVW", w),)
-    if w in _ADNW_EXACT:
+    if w in _ADNW_EXACT or w in ADN_EUN_EXACT:
         return (("ADNW", w),)
     if w in DETW:
         return (("DET", w),)
@@ -306,7 +314,7 @@ def _compute_tags(w):
         return (("CONDV", w),)
     if _TAG_CONVW_RX.search(w):
         return (("CONVW", w),)
-    if _TAG_ADNW_RX.search(w):
+    if _TAG_ADNW_RX.search(w) or _TAG_QUOTE_ADNW_RX.search(w):
         return (("ADNW", w),)
     out = set()
     for suf, tag in PARTICLES:
@@ -314,6 +322,8 @@ def _compute_tags(w):
             stem = w[: -len(suf)]
             if suf in ("은", "는") and stem[-1] in VERB_END and not stem.endswith("⟧"):
                 return (("ADNW", w),)  # 받은, 인정하는 …
+            if suf == "은" and batchim(stem[-1]) == 0:
+                return (("ADNW", w),)  # 받침 없는 음절 뒤 '은'은 관형형뿐: 모은·지은·나은 (#191)
             out.add((tag, stem))
             if suf in AMBIG_SUF:
                 out.add(("N", w))

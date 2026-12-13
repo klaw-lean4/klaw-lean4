@@ -410,6 +410,28 @@ for _s in ("연대채무자의 책임없는 사유로 이행할 수 없게 된 �
 _r71 = ksem.analyze_text("한국자유총연맹 또는 이와 유사한 명칭을 사용하여서는 아니 된다.")[0]["ir"]
 assert [x["obj"] for x in _r71] == ["(한국자유총연맹 또는 이와 유사한 명칭)"], [x["obj"] for x in _r71]
 assert ksem.tags("이와") == {("N", "이와")}
+# #191: 받침 있는 동사 어간 + '은', 받침 없는 음절 뒤 '은', '-려는'은 관형형
+_a191 = lambda s: ksem.analyze_text(s)[0]["ir"][0]
+assert _a191("공증인은 인증문에 적은 방법으로 인증하여야 한다.")["args"] == ["INS:인증문에 적은 방법"]
+assert _a191("신고인은 자필로 적은 신고서에 서명하여야 한다.")["args"] == ["DAT:자필로 적은 신고서"]
+assert _a191("등록을 하려는 재외국민은 출장소에 등록하여야 한다.")["subj"] == "등록을 하려는 재외국민"
+assert ksem.tags("찾은") == {("ADNW", "찾은")} and ksem.tags("적은") == {("ADNW", "적은")}
+assert ksem.tags("지은") == {("ADNW", "지은")} and ksem.tags("모은") == {("ADNW", "모은")} and ksem.tags("1은") == {("TOP", "1")}
+for _w, _s in (("목적은", "목적"), ("수입은", "수입"), ("관심은", "관심"), ("고려는", "고려"), ("우려는", "우려")):
+    assert ksem.tags(_w) == {("TOP", _s)}, (_w, ksem.tags(_w))
+# #199: 관형절 + '것이어야 한다'는 의존명사 '것'을 앞 명사구 핵으로 남겨 파싱한다
+_r199a = ksem.analyze_text("위원증 및 직원증과 발급대장에 첨부한 사진은 동일한 것으로서 발급일전 6월 이내에 찍은 것이어야 한다.")[0]
+assert _r199a["ok"] and _r199a["mod"] == "OBL" and all("SUBJ:찍" not in x["args"] for x in _r199a["ir"]), _r199a
+_r199b = ksem.analyze_text("분전반은 배선하는데 충분한 공간을 가진 금속제상자 또는 난연처리를 한 상자에 넣은 것이어야 한다.")[0]
+assert _r199b["ok"] and _r199b["mod"] == "OBL" and all("SUBJ:넣" not in x["args"] for x in _r199b["ir"]), _r199b
+# #304: 닫는 따옴표·인용 뒤 '이라는·라는'은 주어가 아니라 관형형이다
+_r304 = ksem.analyze_text('구명조끼에는 "어린이용"이라는 표시를 해야 한다.')[0]["ir"][0]
+assert _r304["subj"] is None and '"어린이용"이라는 표시' in _r304["obj"], _r304
+_r304b = ksem.analyze_text("표지판에는 「위험」이라는 문구를 기재하여야 한다.")[0]["ir"][0]
+assert _r304b["subj"] is None and "⟦R0⟧이라는 문구" in _r304b["obj"], _r304b
+assert ksem.tags('"어린이용"이라는') == {("ADNW", '"어린이용"이라는')}
+assert ksem.tags("⟦R0⟧이라는") == {("ADNW", "⟦R0⟧이라는")}
+assert ksem.tags("신라는") == {("TOP", "신라")}
 print("ok4")
 
 # 수치 추출: 날짜·주기·괄호 보충·목록은 범위가 아니다 (수치 불일치 오탐 원인)
