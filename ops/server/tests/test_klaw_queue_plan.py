@@ -76,6 +76,21 @@ class Plan(unittest.TestCase):
         # 돌고 있는 일이 끝나기 전에 끝나는 새 일은 사이에 낀다
         self.assertEqual(kq.plan([old, new], [J("r", 300, 8 * G, 2)], MEM, CPU, fixed=True), {"old": 300.0, "new": 0.0})
 
+    def test_serial_on_heavy(self):
+        """--serial-on-heavy: 큐에 heavy 가 없으면 병렬, 실행 중·대기 중이면 순차(최대 1개) (#322)."""
+        a = J("a", 120, 8 * G, 2, serial_on_heavy=True, cls=5, seq=1)
+        b = J("b", 120, 8 * G, 2, serial_on_heavy=True, cls=5, seq=2)
+        # heavy 가 없으면 자원이 남는 한 동시에 시작한다
+        self.assertEqual(kq.plan([a, b], [], MEM, CPU), {"a": 0.0, "b": 0.0})
+        # heavy 가 실행 중이면 serial_on_heavy 끼리는 겹치지 않고 1개씩 순차 배치된다
+        heavy_run = J("c", 1000, 16 * G, 2, heavy=True)
+        st = kq.plan([a, b], [heavy_run], MEM, CPU)
+        self.assertEqual(sorted(st.values()), [0.0, 120.0])
+        # heavy 가 대기 중일 때도 이미 도는 serial_on_heavy 와 새 serial_on_heavy 가 겹치지 않는다
+        heavy_wait = J("cw", 1000, 16 * G, 2, heavy=True, cls=5, seq=0)
+        st_wait = kq.plan([heavy_wait, b], [a], MEM, CPU)
+        self.assertGreaterEqual(st_wait["b"], 120.0)
+
 
 class Estimate(unittest.TestCase):
     def test_key(self):

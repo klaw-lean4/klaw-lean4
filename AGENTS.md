@@ -72,7 +72,7 @@
 
 ### 커밋 작성자
 - 사람은 자기 이름과 본인의 GitHub noreply 이메일(`<숫자 ID>+<GitHub 사용자명>@users.noreply.github.com`, GitHub Settings → Emails에서 확인)로 커밋합니다. `noreply@users.noreply.github.com`은 실제 GitHub 계정 `noreply`에 귀속되므로 쓰지 않습니다. 공용 서버의 저장소 설정(`.git/config`)에 이름을 박아 두지 말고 각자 `~/.gitconfig`에 둡니다.
-- AI 에이전트 커밋은 작성자 이름을 `Claude (klaw agent)`처럼 에이전트 이름으로, 이메일은 그 에이전트를 부리는 사람의 GitHub noreply 이메일(`<숫자 ID>+<GitHub 사용자명>@users.noreply.github.com`)로 씁니다. 에이전트 공용 이메일(예: `noreply@anthropic.com`)이나 `noreply@users.noreply.github.com`을 쓰면 여러 사람의 에이전트 커밋이 한 계정이나 무관한 외부 계정으로 묶입니다. 에이전트 커밋은 아래 브랜치 규칙에 따라 만든 작업 브랜치에만 올립니다. 메시지 끝에 세션 줄(`Claude-Session: …`)을 붙입니다.
+- AI 에이전트 커밋은 작성자 이름을 `Claude (klaw agent)`처럼 에이전트 이름으로, 이메일은 그 에이전트를 부리는 사람의 GitHub noreply 이메일(`<숫자 ID>+<GitHub 사용자명>@users.noreply.github.com`)로 씁니다. 에이전트 공용 이메일(예: `noreply@anthropic.com`)이나 `noreply@users.noreply.github.com`을 쓰면 여러 사람의 에이전트 커밋이 한 계정이나 무관한 외부 계정으로 묶입니다. `Co-authored-by:` 트레일러에도 공용 에이전트 이메일을 넣지 않습니다(GitHub가 Co-author도 Contributors로 집계하며, CI `commit-authors` 검사가 이를 차단합니다). 에이전트 커밋은 아래 브랜치 규칙에 따라 만든 작업 브랜치에만 올립니다. 메시지 끝에 세션 줄(`Claude-Session: …`)을 붙입니다.
 
 ### 브랜치 규칙
 - `develop`이 기본 개발 브랜치입니다. **모든 개발 브랜치는 `develop` 하위에서(`develop`을 기준으로 분기하여) 작업 성격에 알맞은 카테고리 이름으로 분류해 생성해야 합니다.**

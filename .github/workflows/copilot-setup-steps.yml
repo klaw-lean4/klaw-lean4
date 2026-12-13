@@ -11,7 +11,8 @@ jobs:
   copilot-setup-steps:
     # 공개 저장소: 포크에서 온 PR 은 이 러너에서 돌리지 않는다
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, klaw-copilot]
+    # 전용 러너는 --no-default-labels 로 self-hosted 기본 라벨 없이 klaw-copilot 만 갖는다 (#325)
+    runs-on: klaw-copilot
     timeout-minutes: 30
     permissions:
       contents: read
@@ -24,4 +25,5 @@ jobs:
           for f in lean/lean-toolchain pilot/lean-toolchain; do
             elan toolchain install "$(cut -d: -f2 "$f")"
           done
+          elan default "$(cut -d: -f2 lean/lean-toolchain)"
           lean --version

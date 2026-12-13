@@ -328,6 +328,8 @@ def parse_law_xml(path, is_ctx=False, part=None, doc=""):
                 body = txt(u, "별표내용")
                 law["annexes"].append({"kind": kd, "code": artnum(txt(u, "별표번호"), txt(u, "별표가지번호")), "title": txt(u, "별표제목"),
                                        "text": body if "과태료" in body else ""})
+    # 부칙이 조항별로 정한 효력 기한(#214). 기준일과 무관한 값만 만든다: 지났는지는 mark_expired 가 기준일로 정한다
+    law["expiry"] = {"targets": [], "skipped": []} if make_skel else expiry_clauses(root, info, law["articles"], units_)
     if make_skel and law["id"]:
         skeleton(law)
     return law
@@ -1023,6 +1025,229 @@ def period_faults(laws, date=""):
     return out
 
 
+# ---------------------------------------------------------------- 조항별 효력 기한 (#214, M)
+# 부칙의 "제53조제3항 및 제6항의 개정규정은 2022년 12월 31일까지 효력을 가진다"를 같은 법령의 조항에 잇는다.
+# 법령 전체의 "공포한 날부터 N년간"(validityExpired)과 다르다: 날짜가 적혀 있고 조항 일부만 가리킨다.
+# 문장 전체가 아래 꼴에 맞을 때만 잇고, 나머지는 이유와 함께 skipped 로 센다(추측하지 않는다).
+_EXP_CAND_RX = re.compile(r"개정\s*규정.*?일까지(?:만)?\s*(?:그\s*)?(?:효력|유효)")
+_EXP_SENT_SPLIT_RX = re.compile(r"(?<=다)\.\s*")
+_EXP_HEAD_RX = re.compile(r"^\s*(?:제\d+조(?:의\d+)?\s*\((?P<title>(?:[^()]|\([^()]*\))*)\)\s*)?(?:[①-⑳㉑-㉟㊱-㊿]\s*)?(?:다만\s*,?\s*)?")
+_EXP_RX = re.compile(r"(?:이\s*(?:법률|법|영|규칙|조례|훈령|예규|고시|규정|지침|령)\s*(?:의\s*)?)?(?P<list>제\d+조.*?)\s*의\s*개정\s*규정은\s*"
+                     r"(?P<y>\d{4})년\s*(?P<m>\d{1,2})월\s*(?P<d>\d{1,2})일까지(?:만)?\s*(?:그\s*)?(?:효력을\s*(?:가진다|갖는다)|유효하다)\s*\.?\s*")
+_EXP_REF_RX = re.compile(r"(?:제(\d+)조(?:의(\d+))?)?(?:제(\d+)항)?(?:제(\d+)호(?:의(\d+))?)?")
+_EXP_SEP_RX = re.compile(r"및|또는|와|과|,|·|ㆍ")
+_EXP_MOVE_RX = re.compile(r"\[[^\[\]]*(?:에서|로)\s*이동[^\[\]]*\]")
+_EXP_SEG_DATE_RX = re.compile(r"^\s*부\s*칙\s*[<(（][^>)）]*?(\d{4})\s*\.\s*(\d{1,2})\s*\.\s*(\d{1,2})")
+
+
+def _exp_ref(s, i, prev):
+    """s[i:] 의 조·항·호 인용 하나: ((조, 항, 호), 끝 위치). 생략된 조·항은 앞 인용에서 잇는다. 못 읽으면 None.
+    앞 인용과 단위가 맞지 않는 생략("제3조 및 제2항")은 어느 조의 항인지 모르므로 읽지 않는다."""
+    m = _EXP_REF_RX.match(s, i)
+    if m.end() == i:
+        return None
+    a, p, it = m.group(1), m.group(3), m.group(4)
+    item = artnum(it, m.group(5) or "") if it else 0
+    if a:
+        return (artnum(a, m.group(2) or ""), int(p or 0), item), m.end()
+    if prev is None or (p and not prev[1]) or (not p and not prev[2]):
+        return None
+    return (prev[0], int(p) if p else prev[1], item), m.end()
+
+
+def expiry_list(s):
+    """"제3조제1항 및 제3항, 제5조부터 제7조까지" → [(인용, 범위 끝 또는 None), …]. 단서·각 호·별표처럼 다른 말이 섞이면 None."""
+    s, i, out, prev = re.sub(r"\s+", "", s), 0, [], None
+    while True:
+        r = _exp_ref(s, i, prev)
+        if r is None:
+            return None
+        (lo, i), hi = r, None
+        prev = lo
+        if s.startswith("부터", i):
+            r = _exp_ref(s, i + 2, lo)
+            if r is None or not s.startswith("까지", r[1]):
+                return None
+            hi, i = r[0], r[1] + 2
+            depth = lambda x: 3 if x[2] else 2 if x[1] else 1
+            if depth(lo) != depth(hi) or lo[:depth(lo) - 1] != hi[:depth(hi) - 1] or not lo < hi:
+                return None
+            prev = hi
+        out.append((lo, hi))
+        if i == len(s):
+            return out
+        m = _EXP_SEP_RX.match(s, i)
+        if not m:
+            return None
+        i = m.end()
+
+
+def _exp_expand(lo, hi, arts):
+    """본문에 살아 있는 조·항·호 가운데 인용(또는 범위)에 드는 것들. 호만 인용한 조(제5조제1호)는 항 0."""
+    hi = hi or lo
+    if not lo[1] and not lo[2]:
+        return sorted({(a["code"], 0, 0) for a in arts if lo[0] <= a["code"] <= hi[0]})
+    ps = [(a["code"], p) for a in arts if a["code"] == lo[0] for p in a["paras"] if not p.get("deleted")]
+    if not lo[2]:
+        return sorted({(c, p["no"], 0) for c, p in ps if lo[1] <= p["no"] <= hi[1]})
+    return sorted({(c, p["no"], it["no"]) for c, p in ps if p["no"] == lo[1] for it in p["items"]
+                   if lo[2] <= it["no"] <= hi[2] and not DELETED.search(_PARA_ITEM_HEAD_RX.sub("", it["text"], count=1))})
+
+
+def _exp_marks(text, kinds=""):
+    """개정 표지의 날짜들 'YYYYMMDD'. 제목개정은 내용을 고친 것이 아니라 뺀다. kinds 를 주면 그 종류만."""
+    out = []
+    for m in _AMEND_MARK_RX.finditer(text or ""):
+        k = re.sub(r"\s+", "", m.group(0))[1:]
+        if k.startswith("제목개정") or (kinds and not re.match(kinds, k)):
+            continue
+        out += [f"{d.group(1)}{int(d.group(2)):02d}{int(d.group(3)):02d}" for d in _YMD_RX.finditer(m.group(1))]
+    return out
+
+
+def _exp_last_mark(tgt, arts, notes):
+    """(그 조항을 마지막으로 고친 개정 표지 날짜, 조 번호 이동 표지 날짜). 없으면 ''.
+    항의 기한은 그 항의 표지로 본다: 같은 조의 다른 항만 뒤에 고친 것은 이 항의 재개정이 아니다.
+    조 전체에 걸리는 표지([전문개정 …], [본조신설 …], 조문 머리의 <개정 …>, 조문참고자료)는 항·호에도 건다."""
+    code, para, item = tgt
+    marks, moves = [], []
+    for a in arts:
+        if a["code"] != code:
+            continue
+        body = [a["text"]] + [t for p in a["paras"] for t in [p["text"]] + [x["text"] for it in p["items"] for x in [it] + it.get("subs", [])]]
+        whole = " ".join(body) + " " + notes.get(code, "")
+        marks += _exp_marks(whole, "" if not para and not item else "전문개정|본조신설") + _exp_marks(a["text"]) + _exp_marks(notes.get(code, ""))
+        for p in a["paras"]:
+            if (para or item) and p["no"] == para:
+                marks += _exp_marks(p["text"])
+                for it in p["items"]:
+                    if not item or it["no"] == item:
+                        for x in [it] + it.get("subs", []):
+                            marks += _exp_marks(x["text"])
+        for m in _EXP_MOVE_RX.finditer(whole):
+            ds = [f"{d.group(1)}{int(d.group(2)):02d}{int(d.group(3)):02d}" for d in _YMD_RX.finditer(m.group(0))]
+            moves.append(max(ds) if ds else "99999999")  # 날짜 없는 이동 표지: 부칙보다 앞인지 모르므로 뒤로 본다
+    return max(marks, default=""), max(moves, default="")
+
+
+def addenda(root):
+    """부칙마다 (공포일 (연, 월, 일) 또는 None, 본문). 자치법규는 한 칸에 이어 붙은 부칙을 조각으로 나누고
+    조각 머리의 날짜를 쓴다(조각이 여럿인데 머리에 날짜가 없으면 None)."""
+    ordin = root.find(".//자치법규기본정보") is not None
+    for u in root.iter():
+        if u.tag not in ("부칙단위", "부칙"):
+            continue
+        groups, d = [], None
+        for c in u:
+            if c.tag == "부칙공포일자":
+                d = _d8(c.text)
+                groups.append((d, []))
+            elif c.tag == "부칙내용" and c.text:
+                if not groups:
+                    groups.append((None, []))
+                groups[-1][1].append(c.text)
+        for d, ts in groups:
+            body = "\n".join(ts)
+            segs = [x for x in _ADD_SEG_RX.split(body) if x.strip()] if ordin else [body]
+            if len(segs) == 1:
+                yield d, segs[0]
+                continue
+            for x in segs:
+                m = _EXP_SEG_DATE_RX.match(x)
+                yield (tuple(int(g) for g in m.groups()) if m else None), x
+
+
+def expiry_clauses(root, info, articles, units_=()):
+    """부칙이 정한 조항별 효력 기한: {"targets": [...], "skipped": [...]}.
+
+    targets: {art, para, item, expires, prom, mark, quote}. 같은 조항에 기한이 둘 이상이면 가장 늦은 것.
+    skipped 의 why: otherLaw(「」·다른 법령의 부칙), unread(꼴이 다름), proviso(바로 뒤에 "다만"), noDate(부칙 공포일 모름·
+    달력에 없는 날짜), noTarget(본문에 그 조항이 없음), reamended(부칙 뒤에 다시 고침), moved(부칙 뒤에 조 번호 이동),
+    rewritten(부칙 뒤 전부개정 판본)."""
+    arts = [a for a in articles if not a.get("deleted")]
+    notes = defaultdict(str)
+    for u in units_:
+        t = " ".join((x.text or "") for x in u.iter("조문참고자료"))
+        if t.strip():
+            notes[artnum(txt(u, "조문번호"), txt(u, "조문가지번호"))] += " " + t
+    rewritten = _d8(first(info, ("공포일자", "발령일자"))) if "전부개정" in first(info, ("제개정구분", "제개정구분명")) else None
+    best, skipped = {}, []
+    for prom, body in addenda(root):
+        if "개정" not in body:
+            continue
+        flat = re.sub(r"\s+", " ", body.strip())
+        other = bool(_ADD_OTHER_RX.match(flat))
+        sents = _EXP_SENT_SPLIT_RX.split(_ADD_HEAD_RX.sub("", flat, count=1))
+        for k, sent in enumerate(sents):
+            if not _EXP_CAND_RX.search(sent):
+                continue
+            def skip(why, tgt=None):
+                skipped.append({"why": why, "prom": list(prom) if prom else None, "quote": sent.strip()[:240],
+                                **(dict(zip(("art", "para", "item"), tgt)) if tgt else {})})
+            hm = _EXP_HEAD_RX.match(sent)
+            m = _EXP_RX.fullmatch(sent, hm.end())
+            if other or "「" in sent:
+                skip("otherLaw"); continue
+            refs = expiry_list(m.group("list")) if m else None
+            if refs is None:
+                skip("unread"); continue
+            if k + 1 < len(sents) and re.match(r"\s*(?:다만|단)\s*,", sents[k + 1]):
+                skip("proviso"); continue  # 기한에 예외가 붙는다: 무엇이 남는지 정하지 않는다
+            until = (int(m.group("y")), int(m.group("m")), int(m.group("d")))
+            if prom is None or not 1 <= until[2] <= days_in(until[0], until[1]):
+                skip("noDate"); continue
+            if rewritten and prom < rewritten:
+                skip("rewritten"); continue
+            p8 = "%04d%02d%02d" % prom
+            for lo, hi in refs:
+                tgts = _exp_expand(lo, hi, arts)
+                if not tgts:
+                    skip("noTarget", lo)
+                for t in tgts:
+                    mark, move = _exp_last_mark(t, arts, notes)
+                    if move > p8 or mark > p8:
+                        skip("moved" if move > p8 else "reamended", t); continue
+                    row = {"art": t[0], "para": t[1], "item": t[2], "expires": list(until), "prom": list(prom),
+                           "mark": list(_d8(mark)) if mark else None, "quote": sent[hm.end():].strip()[:240]}
+                    if t not in best or (best[t]["expires"], best[t]["prom"]) < (row["expires"], row["prom"]):
+                        best[t] = row
+    return {"targets": [best[t] for t in sorted(best)], "skipped": skipped}
+
+
+def mark_expired(laws, date):
+    """기한이 있는 법령에 l["expired"] = ((조, 항, 호, 기한, 기준일 전에 지났는가), …) 를 단다. 지난 것이 없거나 기준일이 없으면 달지 않는다.
+    문장층 캐시는 이 값과 무관하고, 레코드 캐시는 문맥 서명(ksemcheck._ctx_sig)으로 갈린다."""
+    basis = _d8(date)
+    for l in laws:
+        rows = tuple((t["art"], t["para"], t["item"], tuple(t["expires"]), tuple(t["expires"]) < basis)
+                     for t in l.get("expiry", {}).get("targets", ())) if basis else ()
+        if any(r[4] for r in rows):
+            l["expired"] = rows
+
+
+def expiry_faults(laws, date=""):
+    """부칙이 정한 효력 기한이 기준일 전에 지난 조항이 본문에 있다(provisionExpired). 신호 M. 기한 당일은 아직 효력이 있다."""
+    out, basis = [], _d8(date)
+    for l in laws:
+        if not basis or l.get("context"):
+            continue
+        for t in l.get("expiry", {}).get("targets", ()):
+            if not tuple(t["expires"]) < basis:
+                continue
+            lab = artlabel(t["art"]) + (f"제{t['para']}항" if t["para"] else "") + (itemlabel(t["item"]) if t["item"] else "")
+            dot = lambda d: ".".join(map(str, d)) + "."
+            out.append({"grade": "M", "kind": "provisionExpired", "law": l["id"], "law_name": l["name"], **t, "basis": list(basis),
+                        "msg": f"부칙({dot(t['prom'])})이 정한 {lab}의 효력 기한 {dot(t['expires'])}이 기준일 {dot(basis)} 전에 지났고, 그 조항이 본문에 있다"})
+    return out
+
+
+def expiry_summary(laws):
+    """summary.json 의 expiry: 기한 문장을 이은 조항 수와, 잇지 않은 것의 이유별 수(분모)."""
+    xs = [l["expiry"] for l in laws if not l.get("context") and l.get("expiry")]
+    return {"targets": sum(len(x["targets"]) for x in xs), "unmarked": sum(t["mark"] is None for x in xs for t in x["targets"]),
+            "skipped": dict(sorted(Counter(k["why"] for x in xs for k in x["skipped"]).items()))}
+
+
 # ---------------------------------------------------------------- 문언 신호 (#142, M)
 # 원문 문자열만으로 결정되는 신호. 띄어쓰기·낱말 선택처럼 판단이 드는 것은 다루지 않는다.
 _SIG_RANK = {"조": 0, "항": 1, "호": 2, "목": 3}
@@ -1144,6 +1369,7 @@ def check(laws, refs, deleg, junyong, annex=(), date="", doc_stats=None):
                                "art": code, "msg": f"{artlabel(code)}가 {len(arr)}번 나온다"})
     faults += signal_faults(laws)
     faults += period_faults(laws, date)
+    faults += expiry_faults(laws, date)
     byname_chk = {norm(l["name"]): l for l in laws}
     # 인용 검사
     for r in refs:
@@ -1686,13 +1912,14 @@ def emit(laws, refs, faults, out):
         os.remove(dpath)
     # 시행일·유효기간(#221): 어긋난다는 주장을 Period.lean 의 정의로 커널이 계산해 닫는다
     # 날짜를 그대로 적은 조항("2025년 1월 1일부터", "공포한 날부터")의 어긋남은 계산이 없어 정리를 만들지 않는다
-    pfs = [f for f in faults if f["kind"] == "validityExpired" or (f["kind"] == "effectiveDate" and f["form"] == "elapsed")]
+    # 조항별 효력 기한(#214): 기한이 달력에 있고 기준일보다 앞선다는 것, 개정 표지가 부칙 공포일보다 늦지 않다는 것을 닫는다
+    pfs = [f for f in faults if f["kind"] in ("validityExpired", "provisionExpired") or (f["kind"] == "effectiveDate" and f["form"] == "elapsed")]
     ppath = os.path.join(lean, "KLawC", "Periods.lean")
     if pfs:
         day = lambda t: f"⟨{t[0]}, {t[1]}, {t[2]}⟩"
         lines = ["import KLawC.Core.Period\nset_option linter.all false\n",
                  "/-! 부칙 시행일 조항·유효기간 조항의 날짜 계산(민법 제157조·제159조·제160조). 생성됨: 손으로 고치지 말 것.",
-                 "    어느 법령인지는 faults.jsonl 의 effectiveDate·validityExpired. -/",
+                 "    어느 법령인지는 faults.jsonl 의 effectiveDate·validityExpired·provisionExpired. -/",
                  "namespace KLawC.Periods\nopen KLawC.Period\n"]
         seen = Counter()
         for f in pfs:
@@ -1701,6 +1928,10 @@ def emit(laws, refs, faults, out):
                 prop = f"elapsedDay {day(f['prom'])} {f['n']} .{f['unit']} ≠ {day(f['eff'])}"
                 if f.get("first_day_counted"):
                     prop += f" ∧ succ (expiry {day(f['prom'])} {f['n']} .{f['unit']}) = {day(f['eff'])}"
+            elif f["kind"] == "provisionExpired":
+                prop = f"Day.valid {day(f['expires'])} = true ∧ before {day(f['expires'])} {day(f['basis'])} = true"
+                if f["mark"]:
+                    prop += f" ∧ before {day(f['prom'])} {day(f['mark'])} = false"
             else:
                 prop = (f"∀ z : Bool, before (lastDay {day(f['start'])} {f['n']} .{f['unit']} z) {day(f['basis'])} = true")
             lines.append(f"theorem p_{f['law']}_{fault_key(f, seen)} : {prop} := by decide +kernel\n")
@@ -1719,10 +1950,10 @@ def _compute_pipeline_versions():
     p_hash = hashlib.sha256(b"parse-cache-v1\0" + b"".join(
         open(os.path.join(_KSEM_HERE, fn), "rb").read() for fn in ("klawc.py", "kdocs.py", "ktrty.py", "kcase.py"))).hexdigest()[:16]
     h = hashlib.sha256(b"pipeline-v1\0")
-    for fn in ("klawc.py", "ksem.py", "knorm.py", "norm_rules.json", "_ksem_fast.c", "ksemcheck.py", "knp.py", "kfine.py", "analysis.py", "karith.py", "ktax.py", "kequiv.py", "kcap.py", "kmirror.py", "kamend.py", "kamend_impact.py", "kquorum.py", "kdeleg.py", "kdocs.py", "ktrty.py", "kcase.py"):
-        fp = os.path.join(_KSEM_HERE, fn)
-        if os.path.exists(fp):
-            h.update(fn.encode("utf-8") + b"\0" + open(fp, "rb").read() + b"\0")
+    # 목록을 손으로 두면 빠진 파일(kcase·ktrty)만 고쳤을 때 증분이 "변경 없음"으로 멈춘다(#300). ksem/ 의 소스를 모두 넣는다.
+    for fn in sorted(f for f in os.listdir(_KSEM_HERE) if f.endswith((".py", ".c"))):
+        with open(os.path.join(_KSEM_HERE, fn), "rb") as f:
+            h.update(fn.encode("utf-8") + b"\0" + f.read() + b"\0")
     for rel, txt_k in sorted(kernel_tree().items()):
         h.update(rel.encode("utf-8") + b"\0" + txt_k.encode("utf-8") + b"\0")
     return p_hash, h.hexdigest()[:16]
@@ -2024,7 +2255,11 @@ def stage_parse(b):
         else:
             bad.append(f)
 
-    if pcache_dirty:
+    live = set(b.files_sha256.values()) | used_fshas  # 이번 원문에 없는 판은 지운다: 안 지우면 재빌드마다 커진다(#300)
+    stale = [k for k in pcache if k not in live]
+    for k in stale:
+        del pcache[k]
+    if pcache_dirty or stale:
         _save_parse_cache(b.parse_cache_path, pcache)
 
     for df in b.detc_files + b.case_files + b.trty_files:
@@ -2039,6 +2274,7 @@ def stage_parse(b):
                 eff = _NON_DIGIT_RX.sub("", art.get("effective", "") or "")
                 if len(eff) == 8 and eff > a.date:
                     art["future"] = True; b.nfuture += 1
+        mark_expired(laws, a.date)  # 부칙이 정한 효력 기한이 지난 조항: 규범 레코드에 표지를 달아 충돌 짝에서 뺀다 (#214)
     for l in laws:
         if l.get("doc"):
             b.doc_stats.update({"docs": 1, "docs_read": bool(l["articles"]), **l["doc_stats"]})
@@ -2060,8 +2296,13 @@ def stage_incremental(b):
     법령·원문 파일·인자·출력이 모두 그대로면 멈춘다."""
     if not (b.a.incremental and os.path.exists(b.state_path)):
         return
-    with open(b.state_path, "rb") as sf:
-        prev = _loads(sf.read())
+    try:
+        with open(b.state_path, "rb") as sf:
+            prev = _loads(sf.read())
+        prev["sha256"], prev["edges"]
+    except Exception as e:  # 깨진 state.json 은 없는 것으로 보고 전체를 다시 본다(#300)
+        print(f"[incremental] state.json 을 읽지 못해 전체를 다시 본다: {type(e).__name__}")
+        return
     cur = b.cur_state
     changed = {lid for lid, h in cur["sha256"].items() if prev["sha256"].get(lid) != h} | (set(prev["sha256"]) - set(cur["sha256"]))
     dirty = analysis.remembered_set({tuple(e) for e in prev["edges"]} | {tuple(e) for e in cur["edges"]})(changed)
@@ -2125,10 +2366,14 @@ def stage_check(b):
     with open(b.path("faults.jsonl"), "w", encoding="utf-8") as fo:
         for f in faults:
             fo.write(json.dumps(f, ensure_ascii=False) + "\n")
+    dump_jsonl(b.path("expiry.jsonl"), [{"law": l["id"], "law_name": l["name"], "linked": ok, **x}
+                                        for l in laws if not l.get("context") and l.get("expiry")
+                                        for ok, xs in ((True, l["expiry"]["targets"]), (False, l["expiry"]["skipped"])) for x in xs])
     bad, dup = b.bad, b.dup
     json.dump({"laws": len(laws), "parse_failed": bad[:200], "parse_failed_count": len(bad),
                "duplicate_skipped": dup[:200], "duplicate_skipped_count": len(dup), "refs": len(b.refs),
                "future_articles_skipped": b.nfuture,
+               **({} if b.doc else {"expiry": expiry_summary(laws)}),  # 법령 아닌 원문은 부칙을 읽지 않는다: 0 으로 적으면 본 것처럼 읽힌다
                "law_articles": {l["id"]: len(l["articles"]) for l in laws if not l.get("context")},
                "roundtrip_checked": sum(l.get("roundtrip_checked", 0) for l in laws),
                "roundtrip_ok": sum(l.get("roundtrip_ok", 0) for l in laws),
@@ -2378,7 +2623,10 @@ def stage_state(b):
     """다음 증분 실행이 견줄 state.json 을 쓴다. 모든 단계가 끝난 뒤에만 쓴다."""
     if getattr(b, "sem_errors", None):  # 실패한 법령이 있으면 다음 증분이 "변경 없음"으로 건너뛰지 않게 남기지 않는다(#299)
         return
-    json.dump(b.cur_state, open(b.state_path, "w", encoding="utf-8"), ensure_ascii=False)
+    tmp_st = f"{b.state_path}.{os.getpid()}.tmp"  # 쓰다 죽어도 반쪽 state.json 이 남지 않게(#300)
+    with open(tmp_st, "w", encoding="utf-8") as sf:
+        json.dump(b.cur_state, sf, ensure_ascii=False)
+    os.replace(tmp_st, b.state_path)
 
 STAGES = [
     ("prepare", stage_prepare),

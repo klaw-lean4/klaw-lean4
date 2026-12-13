@@ -112,6 +112,7 @@ queue_check "규범 충실도 시험" python3 -I ksem/fidelity.py
 queue_check "합성 견본 벤치마크" python3 -I tests/test_benchmark.py
 queue_check "빌드 단계 분리 시험" python3 -I tests/test_build_stages.py
 queue_check "문장층 결과 누락 시험" python3 -I tests/test_sem_silent_drop.py
+queue_check "증분 빌드 옛 결과 시험" python3 -I tests/test_incremental_stale.py
 queue_check "탄력 작업자 풀 시험" python3 tests/test_kpool.py
 queue_check "성능 동치 시험" python3 -I tests/test_perf_equiv.py
 queue_check "세율 구간 시험" python3 -I ksem/ktax.py
@@ -309,6 +310,17 @@ else
   done
   # 시행일 계산(민법 제157조·제160조): law_K_eff.xml 의 어긋남이 Periods.lean 정리로 나와 빌드에 들어갔는지
   grep -q '^theorem p_000091_' "$outc/lean/KLawC/Periods.lean" 2>/dev/null || record_failure "견본에서 Periods.lean 정리가 생성되지 않음"
+fi
+# 부칙이 정한 조항별 효력 기한(#214): 기한이 지난 조항 둘의 날짜 비교가 커널에서 닫히는지
+oute="$tmp_root/expiry"
+mkdir -p "$oute"
+if ! python3 ksem/klawc.py all --raw tests/samples/sample_expiry --out "$oute" --date 20261209 > "$oute/log.txt" 2>&1; then
+  tail -20 "$oute/log.txt"; record_failure "효력 기한 견본 생성(klawc)"
+elif ! bash scripts/lake_gate.sh "$oute/lean" "$oute/lake.txt" KLawC/Shards; then
+  record_failure "효력 기한 견본의 생성 프로젝트 (빌드·샤드별 감사)"
+else
+  [ "$(grep -c '^theorem p_000214_.*before ⟨2020, 12, 31⟩ ⟨2026, 12, 9⟩ = true' "$oute/lean/KLawC/Periods.lean")" = 2 ] \
+    || record_failure "효력 기한이 지난 조항의 날짜 정리 2개가 생성되지 않음"
 fi
 phase_end
 

@@ -4,6 +4,7 @@
 - 읽는 칸과 읽지 않는 칸, 주문 떼기, 높임말 종결, 별표의 줄 잇기
 - 유형마다 klawc 한 번으로 충돌 검사와 Lean 생성까지 가고, 판례 ↔ 법령의 반대 양상을 실제로 찾는다(양성 대조)
 - 판례류의 충돌은 B 가 되지 않는다. 옛 판·모르는 법의 인용은 결함이 아니다
+- 법령 빌드가 효력 기한이 지났다고 표시한 규범은 이 빌드들의 짝에서도 빠지고, 문서 자신의 규범에는 그 표지가 붙지 않는다 (#214)
 """
 import contextlib, io, json, os, sys, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -145,4 +146,54 @@ with tempfile.TemporaryDirectory() as td:
     if "--keep" in sys.argv:  # lake build 를 손으로 돌려 볼 때
         import shutil
         shutil.copytree(td, sys.argv[sys.argv.index("--keep") + 1], symlinks=True)
+
+# --- 부칙이 정한 효력 기한이 지난 조항 (#214): 표지는 법령 빌드에서 들여온 규범에만 있다.
+# 문서마다 의무(문단 1)와 금지(문단 2)를 두어, 기한이 지난 제3조 제2항(금지)과의 짝만 빠지고 제3조 제1항(의무)과의 짝은 남는지 본다.
+# 문서에 적힌 '제3조제2항의 개정규정은 …까지 효력을 가진다' 는 그 문서의 부칙이 아니다.
+_xsrc = open(os.path.join(HERE, "samples", "sample_expiry", "law_T.xml"), encoding="utf-8").read()
+_two = "1. 사업자는 보고서를 제출하여야 한다.\n2. 사업자는 보고서를 제출하여서는 아니 된다.\n"
+_says = _two + "3. 제3조제2항의 개정규정은 2020년 12월 31일까지 효력을 가진다."
+_xlaw = _xsrc.replace("</법령>", "<별표>" + ANX.format(n="0001", k="별표", title="보고 기준(제3조 관련)", t=_two + "3. 시험심의위원회 위원의 임기는 5년으로 한다.") + "</별표></법령>") \
+    .replace("③ 「다른시험법」", "③ 별표 1의 개정규정은 2020년 12월 31일까지 효력을 가진다.\n④ 「다른시험법」")
+assert _xlaw.count("별표 1의 개정규정") == 1
+_cite = "효력기한시험법 제3조"
+xdocs = {
+    "prec": f"<PrecService><판례정보일련번호>1</판례정보일련번호><사건번호>2021다1</사건번호><선고일자>20210301</선고일자><판결요지>{_says}</판결요지><참조조문>{_cite}</참조조문></PrecService>",
+    "expc": f"<ExpcService><법령해석례일련번호>1</법령해석례일련번호><안건번호>21-1</안건번호><해석일자>20210301</해석일자><안건명>「효력기한시험법」 제3조 관련</안건명><회답>{_says}</회답></ExpcService>",
+    "decc": f"<PrecService><행정심판례일련번호>1</행정심판례일련번호><사건번호>2021-1</사건번호><의결일자>20210301</의결일자><재결요지>{_says} 이는 「효력기한시험법」 제3조에 따른다.</재결요지><주문>처분을 취소한다.</주문></PrecService>",
+    "detc": f"<DetcService><헌재결정례일련번호>1</헌재결정례일련번호><사건번호>2021헌마1</사건번호><종국일자>20210301</종국일자><결정요지>{_says}</결정요지><참조조문>{_cite}</참조조문></DetcService>",
+    "trty": "<BothTrtyService><조약일련번호>1</조약일련번호><조약명_한글>갑 협정</조약명_한글><조약번호>1</조약번호><발효일자>20000101</발효일자><조약내용><조약내용>[본문]\n제1조\n사업자는 보고서를 제출하여야 한다.\n"
+            "제2조\n사업자는 보고서를 제출하여서는 아니 된다.\n제3조\n제2조의 개정규정은 2020년 12월 31일까지 효력을 가진다.\n[/본문]</조약내용></조약내용></BothTrtyService>",
+}
+with tempfile.TemporaryDirectory() as td:
+    law, lo = os.path.join(td, "law"), os.path.join(td, "out-law")
+    os.makedirs(law)
+    open(os.path.join(law, "1.xml"), "w", encoding="utf-8").write(_xlaw)
+    # 같은 OUT 에 기준일만 바꿔 이어 돌린다(--incremental): 앞 기준일의 표지가 남지 않는다. 기한 당일(20201231)은 아직 효력이 있다
+    for date, gone in (("20190101", False), ("20261209", True), ("20201231", False)):
+        build("--raw", law, "--out", lo, "--date", date, "--no-lean")
+        ls = json.load(open(os.path.join(lo, "summary.json"), encoding="utf-8"))["expiry"]
+        assert ls["targets"] == 2 and ls["skipped"]["unread"] == 1, ls   # 별표를 가리키는 기한 문장은 잇지 않고 센다
+        for kind in kdocs.KINDS:
+            raw, o = os.path.join(td, kind), os.path.join(td, "out-" + kind)
+            if kind == "licbyl":
+                os.path.lexists(raw) or os.symlink(law, raw)
+            else:
+                os.makedirs(raw, exist_ok=True)
+                open(os.path.join(raw, "1.xml"), "w", encoding="utf-8").write(xdocs[kind])
+            build("--raw", raw, "--out", o, "--context", law, "--doc", kind, "--norms-from", lo, "--incremental", "--date", date, "--no-lean")
+            pairs = {(c["a"]["art"], c["b"]["art"]) for c in load(os.path.join(o, "conflicts.jsonl"))}
+            rs = [(r["b"]["art"], r["a_expires"], r["b_expires"]) for r in load(os.path.join(o, "resolved.jsonl")) if r["why"] == ksemcheck.EXPIRED_WHY]
+            recs = [r for n in os.listdir(os.path.join(o, "shards")) for r in load(os.path.join(o, "shards", n))]
+            assert not any("expired" in r and not r.get("ext") for r in recs), (kind, date)
+            assert not any(f["kind"] == "provisionExpired" for f in load(os.path.join(o, "faults.jsonl"))), kind   # 신호는 법령 빌드가 한 번만 낸다
+            assert load(os.path.join(o, "expiry.jsonl")) == [] and "expiry" not in json.load(open(os.path.join(o, "summary.json"), encoding="utf-8")), kind
+            if kind == "trty":   # 조약은 법령과 맞대지 않는다
+                assert pairs == {("제1조", "제2조")} and rs == [], (date, pairs, rs)
+                continue
+            assert len(pairs) == (2 if gone else 3) and sum(b == "제3조 제2항" for _a, b in pairs) == (not gone) \
+                and sum(a == "제3조 제1항" for a, _b in pairs) == 1, (kind, date, pairs)
+            assert rs == ([("제3조 제2항", None, [2020, 12, 31])] if gone else []), (kind, date, rs)
+            if kind == "licbyl":   # 별표의 임기 5년은 제6조 제1항(2년)과는 늘, 제2항(3년)과는 기한 전에만 맞댄다
+                assert len(load(os.path.join(o, "quantity_conflicts.jsonl"))) == (1 if gone else 2), date
 print("test_kdocs ok")

@@ -38,6 +38,7 @@ Every resolved pair is saved in `resolved.jsonl` and backed by a Lean theorem:
 3. **"Conforms to this Act" & delegation scope (`Checks/F*.lean`)**: Obligation/permission conditioned on `fit` or delegation scope + same-family prohibition → `fit_resolves`.
 4. **Implicit *lex specialis* (`Checks/S*.lean`)**: Same tier where one condition set strictly subsumes the other → `Specialis.subsumes` + `resolves`.
 5. **Act restrictors & numeric windows (`Checks/R*.lean`, `I*.lean`)**: Extra restrictor on prohibition → `Restrict.coexist`; non-included numeric window → concrete value witness checked via `Restrict.inW`.
+6. **Expired provisions (`Periods.lean`)**: a pair that would otherwise be a candidate is left out when either norm comes from a provision whose addendum deadline passed before the basis date (`provisionExpired`, Chapter 7, #214). It is checked last, so the number of pairs with this reason is the number of candidates removed by the mark; both deadlines are kept as `a_expires`, `b_expires`. Quantity, definition and deadline records of such provisions are dropped before grouping (they would otherwise hide a live value) and counted in `coverage.json` → `expired_records`.
 
 In the 29,512-statute corpus (2026-12-09), 2,070 pairs were resolved (`Restrict.coexist` 973, implicit specialis 817, same-article special rule 203, `fit_resolves` 57, proviso 18, etc.) plus 1 consistency certificate.
 
