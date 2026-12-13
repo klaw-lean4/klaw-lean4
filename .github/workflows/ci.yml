@@ -46,6 +46,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: psi_guard
         run: python3 -I ops/server/tests/test_psi_guard.py
+      - name: IR 보고서 (#289)
+        run: |
+          python3 -I tests/test_ir_report.py
+          python3 -I scripts/ir_findings.py check
+          python3 -I ops/server/tests/test_klaw_ir_report.py
       - name: klaw-queue
         run: |
           python3 -I ops/server/tests/test_klaw_queue_plan.py

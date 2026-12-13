@@ -5,11 +5,12 @@ lang: en
 title: A Tour of the Pipeline
 summary: The pipeline from raw law.go.kr XML through Lean verification, including all-source XML audits, full snapshot builds, and targeted slices.
 updated: 2026-12-12
-basis_commit: eca5ec68aff8
+basis_commit: c39784ce8bf4
 sources:
   - ksem/klawc.py
   - ksem/kdeleg.py
   - ksem/kbuild.py
+  - ksem/kdocs.py
   - ksem/source_audit.py
   - ksem/ksem.py
   - ksem/ksemcheck.py
@@ -56,12 +57,30 @@ This chapter walks through every stage printed in the console log.
 ## Incremental Runs and Common Flags
 
 - `--incremental` compares `state.json` via `analysis.remembered_set` to identify changed statutes and statutes citing them, skipping work if nothing changed. `write_if_changed` avoids touching unchanged `.lean` files so `lake build` only rebuilds modified modules.
-- Common flags: `--raw`, `--out`, `--context` (parent statutes for ordinances), `--no-sem`, `--no-lean`, `--jobs`, `--part N/K`, `--detc`, `--date`.
+- Common flags: `--raw`, `--out`, `--context` (parent statutes for ordinances), `--no-sem`, `--no-lean`, `--jobs`, `--part N/K`, `--detc`, `--date`, `--doc KIND` (source type other than statutes), `--norms-from OUT` (reuse the norms of a finished statute build).
 
 ## Full Snapshot Builds and Slices
 
-`ksem/kbuild.py full --snap <snapshot> --out <out>` first checks every discovered source category's `body/` and `list/` XML in parallel. It writes catalog counts, XML validity, root tags, and body availability by category to `source_audit.json`; invalid XML makes the build fail. This is an XML structure/availability inventory, not legal analysis of every source type.
+`ksem/kbuild.py full --snap <snapshot> --out <out>` first checks every discovered source category's `body/` and `list/` XML in parallel. It writes catalog counts, XML validity, root tags, and body availability by category to `source_audit.json`; invalid XML makes the build fail. This is an XML structure/availability inventory, not legal analysis.
 
-Normative analysis applies to statutes, administrative rules, and ordinances; Constitutional Court decisions are cross-checked against statutes by default (`--no-detc` disables that step). Case law, administrative appeals, statutory interpretations, and treaties receive the XML audit only. `licbyl` has list data but no body XML. The build uses incremental runs and can optionally build generated Lean projects with `--lake`.
+Normative analysis applies to every source type (#258). Statutes, administrative rules and ordinances are built first; the other six types then go through the same stages (citation linking → sentence grammar → contradiction checks → Lean) with statutes as context (`--no-docs` skips them). The separate check of provisions held unconstitutional remains (`--no-detc` disables it).
+
+`ksem/kdocs.py` converts each type and fixes which sections are read as norms:
+
+| Type | Sections read as norms | Compared with |
+|---|---|---|
+| Constitutional Court decisions `detc` | holding summary, disposition | norms of the cited statutes; dispositions only within the document |
+| Court precedents `prec` | holding summary, disposition | same |
+| Legal interpretations `expc` | answer | same |
+| Administrative appeal decisions `decc` | holding summary, disposition | same |
+| Treaties `trty` | articles of the main text | only within that treaty (treaty rank: #190) |
+| Annexes and forms `licbyl` | annex text inside the statute XML; table lines and non-sentences are only counted | norms of the parent statute's family |
+
+- Reasons and full texts mix in party arguments and findings of fact, so they are not read as norms.
+- A summary or disposition concerns one case, so each norm carries the condition "사안: case number". Because of it, a contradiction involving these documents never reaches B (all situations), only C (with a witness).
+- Statute norms come from `--norms-from <statute build>`. Statute-to-statute pairs were already checked there and are not counted again.
+- Results land in `<out>/<type>/` with the same files as a statute build.
+
+ The build uses incremental runs and can optionally build generated Lean projects with `--lake`.
 
 `ksem/kbuild.py slice --base <out>/law --target "<statute name or ID>" --out <slice-out>` selects the target and its upward closure through cited same-or-higher-tier documents, named parent statutes, and the Constitution. Documents cited by the slice but outside it are context only. `--down` also adds documents that directly cite the target; `--dry-run` prints the plan without building.
