@@ -1,0 +1,900 @@
+//! `law_records(law, res, ctx)` 와 그 도우미: resolve_anaphora, fold_items, deadlines.
+
+use crate::qty::{quantities_ex, Q};
+use crate::text::*;
+use crate::util::*;
+use serde_json::{json, Value};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+
+/// `(art, para, item, [y, m, d], passed)` — `klawc.mark_expired` (#214)
+pub type ExpRow = (i64, i64, i64, [i64; 3], bool);
+
+pub fn parse_expired(v: Option<&Value>) -> Vec<ExpRow> {
+    let mut out = Vec::new();
+    let Some(Value::Array(arr)) = v else { return out };
+    for r in arr {
+        let Some(a) = r.as_array() else { continue };
+        if a.len() < 5 {
+            continue;
+        }
+        let Some(art) = a[0].as_i64() else { continue };
+        let Some(para) = a[1].as_i64() else { continue };
+        let Some(item) = a[2].as_i64() else { continue };
+        let Some(da) = a[3].as_array() else { continue };
+        if da.len() != 3 {
+            continue;
+        }
+        let (Some(y), Some(m), Some(d)) = (da[0].as_i64(), da[1].as_i64(), da[2].as_i64()) else { continue };
+        let passed = a[4].as_bool().unwrap_or(false);
+        out.push((art, para, item, [y, m, d], passed));
+    }
+    out
+}
+
+/// 그 조·항·호를 덮는 효력 기한(`mark_expired`)이 모두 기준일 전에 지났으면 가장 늦은 기한 `[연, 월, 일]`, 아니면 `None` (#214).
+pub fn expiry_of(rows: &[ExpRow], art: i64, para: i64, item: i64) -> Option<[i64; 3]> {
+    let mut max_d: Option<[i64; 3]> = None;
+    for &(a, p, it, d, passed) in rows {
+        if a == art && ((p == 0 && it == 0) || p == para) && (it == 0 || it == item) {
+            if !passed {
+                return None;
+            }
+            max_d = Some(match max_d {
+                Some(cur) if cur >= d => cur,
+                _ => d,
+            });
+        }
+    }
+    max_d
+}
+
+/// `law_ctx(l, chains)`
+#[derive(Clone, Debug)]
+pub struct Ctx {
+    pub fam: String,
+    pub level: i64,
+    pub skip_arts: HashSet<i64>,
+    /// `ctx.get("chain")`: None 이거나 이름 목록
+    pub chain: Option<Value>,
+    pub expired: Vec<ExpRow>,
+    pub doc: String,
+    pub case_atom: Option<String>,
+    pub fams: Option<Vec<String>>,
+}
+
+pub fn law_ctx(l: &Value, chains: Option<&serde_json::Map<String, Value>>) -> R<Ctx> {
+    if truthy(l.get("doc")) {
+        let doc = as_s(req(l, "doc")?)?.to_string();
+        let fam = if truthy(l.get("fam")) {
+            py_str(req(l, "fam")?)
+        } else {
+            py_str(req(l, "id")?)
+        };
+        let level = gi(l, "level")?;
+        let case_atom = match l.get("case_atom") {
+            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+            _ => None,
+        };
+        let fams = match l.get("fams") {
+            Some(Value::Array(a)) if !a.is_empty() => {
+                let mut v = Vec::with_capacity(a.len());
+                for x in a {
+                    v.push(as_s(x)?.to_string());
+                }
+                Some(v)
+            }
+            _ => None,
+        };
+        return Ok(Ctx { fam, level, skip_arts: HashSet::new(), chain: None, expired: vec![], doc, case_atom, fams });
+    }
+    let mut skip = HashSet::new();
+    let arts = req(l, "articles")?.as_array().ok_or("articles is not a list")?;
+    for a in arts {
+        let title = gs_or(a, "title")?;
+        if rx().skip_title.is_match(title) {
+            skip.insert(gi(a, "code")?);
+        }
+    }
+    let name = as_s(req(l, "name")?)?;
+    let mut fam = family_key(name);
+    if truthy(l.get("org")) {
+        fam = format!("{fam}@{}", as_s(req(l, "org")?)?);
+    }
+    let kind = req(l, "kind")?;
+    let level = level_of(kind.as_str(), Some(name));
+    let id = py_str(req(l, "id")?);
+    let chain = chains.and_then(|c| c.get(&id)).cloned().filter(|v| !v.is_null());
+    let expired = parse_expired(l.get("expired"));
+    Ok(Ctx { fam, level, skip_arts: skip, chain, expired, doc: String::new(), case_atom: None, fams: None })
+}
+
+/// 명사구 층(`knp.analyze`)의 결과 가운데 law_records 가 쓰는 것. keys 는 `sorted({np_key(x) for x in readings})`.
+#[derive(Clone, Debug)]
+pub struct Knp {
+    pub ok: bool,
+    pub truncated: Value,
+    pub heads: Vec<Vec<String>>,
+    pub keys: Vec<String>,
+}
+
+/// 명사구 층 결과를 주는 곳: 미리 만든 표(`--knp`) 또는 그 자리에서 libkiwi 로 분석(`--kiwi-model`, klaw-knp).
+pub struct KnpTable {
+    pub table: HashMap<String, Knp>,
+    pub live: Option<KnpLive>,
+}
+
+/// 그 자리 분석. 모델은 한 번 적재해 모든 스레드가 나눠 쓴다.
+/// templates 를 켜면 분석한 글의 템플릿(knp._analyze_body 의 열쇠와 결과)을 모은다(_knp_cache.pkl 용).
+/// keep 이 있으면 그 법령 id 에서 부른 글만 모은다(파이썬은 레코드 캐시를 쓰는 법령에서 analyze 를 부르지 않는다).
+pub struct KnpLive {
+    pub an: klaw_knp::Analyzer,
+    pub templates: bool,
+    pub keep: Option<HashSet<String>>,
+    pub seen: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+}
+
+impl KnpTable {
+    pub fn from_table(table: HashMap<String, Knp>) -> KnpTable {
+        KnpTable { table, live: None }
+    }
+
+    pub fn live(an: klaw_knp::Analyzer, templates: bool, keep: Option<HashSet<String>>) -> KnpTable {
+        KnpTable { table: HashMap::new(), live: Some(KnpLive { an, templates, keep, seen: Default::default() }) }
+    }
+
+    /// `knp.analyze(text)` 의 law_records 가 쓰는 부분. law 는 부르는 법령 id(템플릿 모으기에만 씀).
+    pub fn lookup(&self, text: &str, law: &str) -> R<Cow<'_, Knp>> {
+        let Some(lv) = &self.live else {
+            return self.table.get(text).map(Cow::Borrowed).ok_or_else(|| format!("knp table has no entry for {text:?}"));
+        };
+        let a = lv.an.analyze(text)?;
+        if lv.templates && lv.keep.as_ref().map(|k| k.contains(law)).unwrap_or(true) {
+            let mut seen = lv.seen.lock().unwrap();
+            if !seen.contains_key(text) {
+                let line = serde_json::to_string(&json!({"text": text, "key": a.key.to_json(), "res": a.template.to_json()})).unwrap();
+                seen.insert(text.to_string(), line);
+            }
+        }
+        let r = klaw_knp::row_of(&a.res);
+        Ok(Cow::Owned(Knp { ok: r.ok, truncated: Value::Bool(r.truncated), heads: r.heads, keys: r.keys }))
+    }
+
+    /// 모은 템플릿을 글 차례로 한 줄에 하나({"text","key","res"})
+    pub fn write_templates(&self, path: &std::path::Path) -> R<()> {
+        use std::io::Write;
+        let mut w = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| e.to_string())?);
+        if let Some(lv) = &self.live {
+            for l in lv.seen.lock().unwrap().values() {
+                w.write_all(l.as_bytes()).map_err(|e| e.to_string())?;
+                w.write_all(b"\n").map_err(|e| e.to_string())?;
+            }
+        }
+        w.flush().map_err(|e| e.to_string())
+    }
+}
+
+/// `--knp-collect` (통합용): 표를 보지 않고 law_records 가 `knp.analyze` 를 부를 주어 글을 모은다.
+/// 그 자리 뒤의 흐름(어느 IR 을 보는가)은 명사구 결과와 무관하므로, 모은 글이 파이썬이 부르는 글과 같다.
+/// 결과 레코드는 쓰지 않는다(명사구 결과 자리에 ok=false 를 넣고 계속한다).
+pub static KNP_COLLECT: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+
+const DEONTIC: &[&str] = &["OBL", "PERM", "PROH", "NOPOWER"];
+const POS: &[&str] = &["OBL", "PERM"];
+const MAX_FOLD: usize = 25;
+
+fn mod_of(ir: &Value) -> Option<&str> {
+    ir.get("mod").and_then(|v| v.as_str())
+}
+
+fn in_deontic(m: Option<&str>) -> bool {
+    m.map(|m| DEONTIC.contains(&m)).unwrap_or(false)
+}
+
+fn ir_list(r: &Value) -> &[Value] {
+    match r.get("ir") {
+        Some(Value::Array(a)) => a,
+        _ => &[],
+    }
+}
+
+/// `resolve_anaphora(res)`
+fn resolve_anaphora(res: &[Value]) -> R<Vec<Cow<'_, Value>>> {
+    let x = rx();
+    let mut out: Vec<Cow<Value>> = res.iter().map(Cow::Borrowed).collect();
+    let mut para_cond: HashMap<(i64, i64), String> = HashMap::new();
+    let mut last_subj: HashMap<i64, String> = HashMap::new();
+    for (k, r) in res.iter().enumerate() {
+        if !truthy(r.get("ok")) {
+            continue;
+        }
+        let unit = as_s(req(r, "unit")?)?;
+        if !(unit == "article" || unit == "para") || !truthy(r.get("ir")) {
+            continue;
+        }
+        let art = gi(r, "art")?;
+        let para = gi(r, "para")?;
+        let mut changed = false;
+        let mut new_irs = vec![];
+        for ir in ir_list(r) {
+            let mut ir2 = ir.as_object().ok_or("ir is not a dict")?.clone();
+            let mut conds = vec![];
+            for c in gl(ir, "conds")? {
+                let c0 = strip(c);
+                let pm = x.para_cond.captures(c0);
+                let mut rf: Option<&String> = None;
+                if x.anaph_cond.is_match(c0) {
+                    rf = para_cond.get(&(art, para));
+                } else if let Some(pm) = pm {
+                    let p = if pm.get(1).is_some() { Some(para - 1) } else { py_int_small(pm.get(2).unwrap().as_str()) };
+                    rf = p.and_then(|p| para_cond.get(&(art, p)));
+                }
+                match rf {
+                    Some(v) if !v.is_empty() => {
+                        conds.push(s(v));
+                        changed = true;
+                    }
+                    _ => conds.push(s(c)),
+                }
+            }
+            ir2.insert("conds".into(), Value::Array(conds));
+            let sj = strip(gs_or(ir, "subj")?);
+            if let Some(ms) = x.anaph.captures(sj) {
+                let e = ms.get(0).unwrap().end();
+                let rest = strip(&sj[e..]);
+                if let Some(ls) = last_subj.get(&art) {
+                    if x.imgi.is_match(rest) {
+                        ir2.insert("subj".into(), s(&format!("{ls}의 {rest}")));
+                        changed = true;
+                    }
+                }
+            }
+            new_irs.push(Value::Object(ir2));
+        }
+        if changed {
+            let mut o = r.as_object().unwrap().clone();
+            o.insert("ir".into(), Value::Array(new_irs));
+            o.insert("anaph_res".into(), Value::Bool(true));
+            out[k] = Cow::Owned(Value::Object(o));
+        }
+        let ir0 = &ir_list(r)[0];
+        if as_s(req(r, "role")?)? == "main" {
+            let mut keep = None;
+            for c in gl(ir0, "conds")? {
+                let cs = strip(c);
+                if x.kyungu_tail.is_match(cs) && !x.anaph_cond.is_match(cs) {
+                    keep = Some(c);
+                    break;
+                }
+            }
+            if let Some(c) = keep {
+                para_cond.insert((art, para), c.to_string());
+            }
+            let sj = strip(gs_or(ir0, "subj")?);
+            if !sj.is_empty() && !x.anaph.is_match(sj) {
+                last_subj.insert(art, sj.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `fold_items(res)`
+fn fold_items(res: Vec<Cow<'_, Value>>) -> R<Vec<Cow<'_, Value>>> {
+    let x = rx();
+    let mut items: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    for (i, r) in res.iter().enumerate() {
+        if truthy(r.get("ok")) && as_s(req(r, "unit")?)? == "item" && truthy(r.get("ir")) && mod_of(&ir_list(r)[0]) == Some("ITEM") {
+            items.entry((gi(r, "art")?, gi(r, "para")?)).or_default().push(i);
+        }
+    }
+    let mut extra = vec![];
+    for r in res.iter().map(|c| c.as_ref()) {
+        if !truthy(r.get("ok")) {
+            continue;
+        }
+        let unit = as_s(req(r, "unit")?)?;
+        if !(unit == "article" || unit == "para") || !truthy(r.get("ir")) || !in_deontic(mod_of(&ir_list(r)[0])) {
+            continue;
+        }
+        let its = match items.get(&(gi(r, "art")?, gi(r, "para")?)) {
+            Some(v) if !v.is_empty() && v.len() <= MAX_FOLD => v,
+            _ => continue,
+        };
+        let ir0 = &ir_list(r)[0];
+        let conds0 = gl(ir0, "conds")?;
+        let in_cond: Vec<usize> = conds0.iter().enumerate().filter(|(_, c)| x.each_item.is_match(c)).map(|(i, _)| i).collect();
+        let in_obj = x.each_item.is_match(gs_or(ir0, "obj")?);
+        let in_subj = x.each_item.is_match(gs_or(ir0, "subj")?);
+        if !(!in_cond.is_empty() || in_obj || in_subj) {
+            continue;
+        }
+        for &ii in its {
+            let it = &res[ii];
+            let xi = &ir_list(it)[0];
+            let irefs = gl(it, "refs")?;
+            let mut ir2 = ir0.as_object().ok_or("ir is not a dict")?.clone();
+            if truthy(xi.get("cond")) && !in_cond.is_empty() {
+                let cv = unref(as_s(req(xi, "cond")?)?, &irefs);
+                let conds: Vec<Value> = conds0.iter().enumerate().map(|(i, c)| if in_cond.contains(&i) { s(&cv) } else { s(c) }).collect();
+                ir2.insert("conds".into(), Value::Array(conds));
+            } else if truthy(xi.get("np")) && (in_obj || in_subj) {
+                let nv = unref(as_s(req(xi, "np")?)?, &irefs);
+                if in_obj {
+                    ir2.insert("obj".into(), s(&nv));
+                }
+                if in_subj {
+                    ir2.insert("subj".into(), s(&nv));
+                }
+            } else {
+                continue;
+            }
+            let mut o = r.as_object().unwrap().clone();
+            o.insert("ir".into(), Value::Array(vec![Value::Object(ir2)]));
+            o.insert("orig_item".into(), r.get("item").cloned().unwrap_or(json!(0)));
+            o.insert("item".into(), req(it, "item")?.clone());
+            o.insert("folded".into(), Value::Bool(true));
+            let ra = gi_or(r, "readings", 1)?;
+            let rb = gi_or(it, "readings", 1)?;
+            o.insert("readings".into(), json!(ra.max(rb)));
+            o.insert("readings_truncated".into(), Value::Bool(truthy(r.get("readings_truncated")) || truthy(it.get("readings_truncated"))));
+            let t = format!("{} ⟨{}⟩", as_s(req(r, "text")?)?, as_s(req(it, "text")?)?);
+            o.insert("text".into(), s(prefix(&t, 300)));
+            extra.push(Cow::Owned(Value::Object(o)));
+        }
+    }
+    let mut res = res;
+    res.extend(extra);
+    Ok(res)
+}
+
+/// `deadlines(law, fam, res)`
+fn deadlines(law: &Value, fam: &str, res: &[Cow<Value>]) -> R<Vec<Value>> {
+    let x = rx();
+    let mut out = vec![];
+    for r in res.iter().map(|c| c.as_ref()) {
+        if !truthy(r.get("ok")) {
+            continue;
+        }
+        let unit = as_s(req(r, "unit")?)?;
+        if !(unit == "article" || unit == "para") || truthy(r.get("folded")) {
+            continue;
+        }
+        let t = gs(r, "text")?;
+        for (which, re_) in [(0, &x.dl_before), (1, &x.dl_within), (2, &x.dl_after)] {
+            for m in re_.captures_all(t) {
+                let e1 = m.name("e1").unwrap().as_str();
+                let e2 = m.name("e2").unwrap().as_str();
+                let d = py_int_small(m.name("d").unwrap().as_str()).ok_or("integer exceeds 64-bit range")?;
+                let (a, b, w) = match which {
+                    0 => (e1, e2, -d),
+                    1 => (e2, e1, d),
+                    _ => (e2, e1, -d),
+                };
+                let mut o = Obj::new();
+                o.insert("fam".into(), s(fam));
+                o.insert("law".into(), req(law, "id")?.clone());
+                o.insert("law_name".into(), req(law, "name")?.clone());
+                o.insert("art".into(), req(r, "art")?.clone());
+                o.insert("para".into(), req(r, "para")?.clone());
+                o.insert("item".into(), json!(0));
+                o.insert("e_from".into(), s(a));
+                o.insert("e_to".into(), s(b));
+                o.insert("w".into(), json!(w));
+                o.insert("text".into(), s(prefix(t, 240)));
+                out.push(Value::Object(o));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 단순 union-find (같은 묶음인지만 묻는다)
+#[derive(Default)]
+struct Uf {
+    p: HashMap<String, String>,
+}
+impl Uf {
+    fn find(&mut self, x: &str) -> String {
+        let mut root = x.to_string();
+        loop {
+            match self.p.get(&root) {
+                Some(p) if *p != root => root = p.clone(),
+                Some(_) => break,
+                None => {
+                    self.p.insert(root.clone(), root.clone());
+                    break;
+                }
+            }
+        }
+        root
+    }
+    fn union(&mut self, a: &str, b: &str) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra != rb {
+            self.p.insert(rb, ra);
+        }
+    }
+    fn same(&mut self, a: &str, b: &str) -> bool {
+        self.find(a) == self.find(b)
+    }
+}
+
+fn frac_json(q: &Q) -> R<Value> {
+    use num_traits::ToPrimitive;
+    let n = q.numer().to_i64().ok_or("Integer exceeds 64-bit range")?;
+    let d = q.denom().to_i64().ok_or("Integer exceeds 64-bit range")?;
+    Ok(json!([n, d]))
+}
+
+pub struct Records {
+    pub norms: Vec<Value>,
+    pub qtys: Vec<Value>,
+    pub defs: Vec<Value>,
+    pub typing: Vec<Value>,
+    pub dls: Vec<Value>,
+    /// `QTY_DROPPED` 의 증가분
+    pub qty_dropped: i64,
+    /// 자치법규 법률유보 분모 (`local_reserve`, #212)
+    pub local_reserve: indexmap::IndexMap<String, i64>,
+}
+
+fn local_addr(subj: &str) -> &'static str {
+    let x = rx();
+    let s: String = subj.chars().filter(|&c| !c.is_whitespace() && c != '⟨' && c != '⟩').collect();
+    if x.local_addr_thing.is_match(&s) {
+        return "thing";
+    }
+    if s.starts_with("누구") {
+        return "resident";
+    }
+    if x.local_addr_sanctioned.is_match(&s) && x.local_addr_resident.is_match(&s) {
+        return "resident";
+    }
+    if x.local_addr_ambig.is_match(&s) {
+        return "other";
+    }
+    if x.local_addr_official.is_match(&s) || x.local_addr_official_in.is_match(&s) {
+        return "official";
+    }
+    if x.local_addr_benef.is_match(&s) || x.local_addr_benef_in.is_match(&s) {
+        return "benef";
+    }
+    if x.local_addr_resident.is_match(&s) {
+        return "resident";
+    }
+    "other"
+}
+
+fn local_law_name(n: &str, org: &str) -> bool {
+    if n.contains("조례") {
+        return true;
+    }
+    let k: String = n.split_whitespace().collect();
+    org.split_whitespace().any(|t| t.chars().count() >= 2 && k.starts_with(t))
+}
+
+fn local_basis(ref_texts: &[String], lv: i64, org: &str) -> bool {
+    let x = rx();
+    for t in ref_texts {
+        if let Some(m) = x.local_ref_law.captures(t) {
+            let n = m.name("n").map_or("", |g| strip(g.as_str()));
+            let local = !n.is_empty() && local_law_name(n, org);
+            if !local || (lv >= 6 && n.contains("조례")) {
+                return true;
+            }
+        }
+        if lv >= 6 && x.local_ref_ord.is_match(t) {
+            return true;
+        }
+    }
+    false
+}
+
+fn local_purpose_basis(res: &[Cow<'_, Value>], lv: i64, org: &str) -> R<bool> {
+    for r in res {
+        if gi_or(r, "art", 0)? == 1000 {
+            let mut refs: Vec<String> = vec![];
+            let txt = gs_or(r, "text")?;
+            for part in txt.split('「').skip(1) {
+                if let Some(end) = part.find('」') {
+                    refs.push(format!("「{}」", &part[..end]));
+                }
+            }
+            for t in gl(r, "refs")? {
+                refs.push(t.to_string());
+            }
+            if local_basis(&refs, lv, org) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn lits_json(ls: &[(String, bool)]) -> Value {
+    Value::Array(ls.iter().map(|(a, b)| json!([a, b])).collect())
+}
+
+/// `law_records(law, res, ctx)`. knp 가 None 이면 `_knp.available()` 이 False 인 경우와 같다.
+pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable>) -> R<Records> {
+    let x = rx();
+    let fam = ctx.fam.as_str();
+    let lv = ctx.level;
+    let law_id = req(law, "id")?.clone();
+    let law_name = req(law, "name")?.clone();
+    let mut exempt: HashMap<(i64, i64, i64, i64), Vec<String>> = HashMap::new();
+    let mut art_basis: HashSet<i64> = HashSet::new();
+    let mut art_refs: HashMap<i64, Vec<String>> = HashMap::new();
+    let mut para_refs: HashMap<(i64, i64), Vec<String>> = HashMap::new();
+    let mut all_refs: HashMap<i64, Vec<String>> = HashMap::new();
+    for r in res0 {
+        if truthy(r.get("ok")) && r.get("role").and_then(|v| v.as_str()) == Some("proviso") && truthy(r.get("ir")) && mod_of(&ir_list(r)[0]) == Some("EXEMPT") {
+            let ir0 = &ir_list(r)[0];
+            let mut parts: Vec<&str> = gl(ir0, "conds")?;
+            parts.extend(gl(ir0, "args")?);
+            if truthy(ir0.get("subj")) {
+                parts.push(as_s(req(ir0, "subj")?)?);
+            }
+            let atom_txt = parts.join(" ");
+            let src = if atom_txt.is_empty() { as_s(req(r, "text")?)?.to_string() } else { atom_txt };
+            let ex_v = exc_atom(&src, &gl(r, "refs")?);
+            if !ex_v.is_empty() {
+                exempt.entry((gi(r, "art")?, gi(r, "para")?, gi(r, "item")?, gi(r, "sent")? - 1)).or_default().push(ex_v);
+            }
+        }
+        let art = gi(r, "art")?;
+        for t in gl(r, "refs")? {
+            all_refs.entry(art).or_default().push(t.to_string());
+            let ts = strip(t);
+            if x.basis_ref.is_match(ts) {
+                art_basis.insert(art);
+                art_refs.entry(art).or_default().push(ts.to_string());
+                para_refs.entry((art, gi(r, "para")?)).or_default().push(ts.to_string());
+            }
+        }
+    }
+    let mut art_body: HashMap<i64, Option<String>> = HashMap::new();
+    for r in res0 {
+        let art = gi(r, "art")?;
+        let e = art_body.entry(art).or_insert(None);
+        if e.is_none() {
+            if let Some(mb) = x.body.captures(gs(r, "text")?) {
+                *e = Some(mb.get(1).unwrap().as_str().to_string());
+            }
+        }
+    }
+    let res = fold_items(resolve_anaphora(res0)?)?;
+    let mut art_scope: HashMap<i64, (String, i64)> = HashMap::new();
+    for r in res.iter().map(|c| c.as_ref()) {
+        let unit = as_s(req(r, "unit")?)?;
+        let art = gi(r, "art")?;
+        let text = gs(r, "text")?;
+        if (unit == "article" || unit == "para") && !art_scope.contains_key(&art) && x.term_word.is_match(text) {
+            if let Some(ms) = x.scope.captures(text) {
+                let g = ms.get(1).unwrap().as_str().to_string();
+                let p = if g == "항" { gi(r, "para")? } else { 0 };
+                art_scope.insert(art, (g, p));
+            }
+        }
+    }
+    let mut uf = Uf::default();
+    let mut lab2term: HashMap<String, String> = HashMap::new();
+    for r in res.iter().map(|c| c.as_ref()) {
+        if truthy(r.get("ok")) && truthy(r.get("item")) && truthy(r.get("ir")) && mod_of(&ir_list(r)[0]) == Some("DEF") {
+            if let Some(qt) = x.def_qt.captures(as_s(req(r, "text")?)?) {
+                let art = gi(r, "art")?;
+                let item = gi(r, "item")?;
+                let mut lab = format!("제{}조", art.div_euclid(1000));
+                if art.rem_euclid(1000) != 0 {
+                    lab += &format!("의{}", art.rem_euclid(1000));
+                }
+                lab += &format!("제{}호", item.div_euclid(1000));
+                let term = norm(qt.get(1).unwrap().as_str());
+                uf.union(&lab, &term);
+                lab2term.insert(lab, term);
+            }
+        }
+    }
+    let (mut norms, mut qtys, mut defs, mut typing) = (vec![], vec![], vec![], vec![]);
+    let mut local_reserve: indexmap::IndexMap<String, i64> = indexmap::IndexMap::new();
+    let mut purpose: Option<bool> = None;
+    let org = gs_or(law, "org")?;
+    let mut dropped = 0i64;
+    for (k, r) in res.iter().map(|c| c.as_ref()).enumerate() {
+        if !truthy(r.get("ok")) {
+            continue;
+        }
+        let refs_r = gl(r, "refs")?;
+        let text = as_s(req(r, "text")?)?;
+        for (ri, ir) in ir_list(r).iter().enumerate() {
+            let md = ir.get("mod");
+            let mds = md.and_then(|v| v.as_str());
+            if mds == Some("DEF") && ri == 0 {
+                if ctx.case_atom.is_some() {
+                    continue;
+                }
+                let body_src = match ir.get("body") {
+                    None => "",
+                    Some(v) => as_s(v)?,
+                };
+                let body = x.def_body_strip.sub(&unref(body_src, &refs_r), "");
+                let multi = x.def_multi.count(text) > 1;
+                let qt = x.def_qt.captures(text);
+                let term0 = match &qt {
+                    Some(qt) => norm(qt.get(1).unwrap().as_str()),
+                    None => strip(gs(ir, "term")?).to_string(),
+                };
+                let term = unref(&term0, &refs_r).trim_matches(|c| c == '「' || c == '」').to_string();
+                if let Some(m) = x.def_recite.captures(&body) {
+                    if m.name("t").unwrap().as_str() == term {
+                        continue;
+                    }
+                }
+                let art = gi(r, "art")?;
+                let sc = art_scope.get(&art).cloned().unwrap_or(("법".into(), 0));
+                let skey = if ["법", "영", "규칙", "조례"].contains(&sc.0.as_str()) {
+                    String::new()
+                } else {
+                    format!("{}:{}:{}", py_str(&law_id), art, sc.1)
+                };
+                if !ctx.doc.is_empty() && qt.is_none() {
+                    let needle = format!("{term}란");
+                    if let Some(pos) = text.find(&needle) {
+                        if text[pos + needle.len()..].chars().next().is_some_and(|c| ('가'..='힣').contains(&c)) {
+                            continue;
+                        }
+                    }
+                }
+                if !body.is_empty() && !multi {
+                    let mut o = Obj::new();
+                    let p_no = gi_or(r, "para", 0)?;
+                    let i_no = gi_or(r, "item", 0)?;
+                    if let Some(xp) = expiry_of(&ctx.expired, art, p_no, i_no) {
+                        o.insert("expired".into(), json!(xp));
+                    }
+                    o.insert("fam".into(), s(fam));
+                    o.insert("term".into(), s(&term));
+                    o.insert("scope".into(), s(&sc.0));
+                    o.insert("scope_key".into(), s(&skey));
+                    o.insert("body".into(), s(&body));
+                    o.insert("law".into(), law_id.clone());
+                    o.insert("law_name".into(), law_name.clone());
+                    o.insert("art".into(), req(r, "art")?.clone());
+                    o.insert("para".into(), r.get("para").cloned().unwrap_or(json!(0)));
+                    o.insert("item".into(), r.get("item").cloned().unwrap_or(json!(0)));
+                    o.insert("text".into(), s(prefix(text, 240)));
+                    defs.push(Value::Object(o));
+                }
+                continue;
+            }
+            let unit = as_s(req(r, "unit")?)?;
+            if unit == "item" || unit == "mok" || !truthy(ir.get("subj")) {
+                continue;
+            }
+            let ir_subj = as_s(req(ir, "subj")?)?;
+            let mut subj = unref(&norm_np(ir_subj), &refs_r);
+            if let Some(ml) = x.label_subj.captures(&subj) {
+                let g = ml.get(1).unwrap().as_str().to_string();
+                if let Some(t) = lab2term.get(&g).cloned() {
+                    if uf.same(&g, &t) {
+                        subj = t;
+                    }
+                }
+            }
+            if x.bad_subj.is_match(&subj) {
+                continue;
+            }
+            let obj = gs_or(ir, "obj")?;
+            let verb = gs_or(ir, "verb")?;
+            let args = gl(ir, "args")?;
+            let art = gi(r, "art")?;
+            let para_v = req(r, "para")?;
+            let mut act = unref(&format!("{}|{}", norm_np(obj), lemma(verb)), &refs_r);
+            if x.next_items.is_match(&format!("{} {}", obj, args.join(" "))) {
+                act += &format!("@{}.{}", art, py_str(para_v));
+            }
+            let mut qual: Vec<String> = args.iter().filter(|a| !a.is_empty()).map(|a| canon(&unref(a, &refs_r))).collect();
+            qual.sort();
+            let mut variants = vec![subj.clone()];
+            let mut sheads = Value::Null;
+            let mut ntrunc = Value::Bool(false);
+            if let Some(c) = KNP_COLLECT.get() {
+                c.lock().unwrap().insert(ir_subj.to_string());
+            } else if let Some(tab) = knp {
+                let na = tab.lookup(ir_subj, &py_str(&law_id))?;
+                if na.ok {
+                    ntrunc = na.truncated.clone();
+                    let hs: Vec<String> = na.heads.iter().map(|hs| hs.iter().map(|h| unref(h, &refs_r)).collect::<String>()).collect();
+                    sheads = str_arr(&sorted_set(hs));
+                    if na.keys.len() > 1 {
+                        variants = na.keys.iter().map(|k| format!("{subj}⟨{}⟩", unref(k, &refs_r))).collect();
+                    }
+                }
+            }
+            let obj_raw = norm(obj) + act.find('@').map(|i| &act[i..]).unwrap_or("");
+            let readings = gi_or(r, "readings", 1)?.max(variants.len() as i64);
+            let truncated = if truthy(r.get("readings_truncated")) { Value::Bool(true) } else { ntrunc };
+            let mut base = Obj::new();
+            base.insert("law".into(), law_id.clone());
+            base.insert("law_name".into(), law_name.clone());
+            base.insert("level".into(), json!(lv));
+            base.insert("fam".into(), s(fam));
+            base.insert("art".into(), req(r, "art")?.clone());
+            base.insert("para".into(), para_v.clone());
+            base.insert("item".into(), r.get("item").cloned().unwrap_or(json!(0)));
+            base.insert("sent".into(), req(r, "sent")?.clone());
+            base.insert("role".into(), req(r, "role")?.clone());
+            base.insert("subj".into(), s(&subj));
+            base.insert("act".into(), s(&act));
+            base.insert("obj_raw".into(), s(&obj_raw));
+            base.insert("qual".into(), str_arr(&qual));
+            base.insert("text".into(), s(prefix(text, 300)));
+            base.insert("reading".into(), json!(ri));
+            base.insert("readings".into(), json!(readings));
+            base.insert("truncated".into(), truncated);
+            base.insert("anaph_res".into(), Value::Bool(truthy(r.get("anaph_res"))));
+            base.insert("folded".into(), Value::Bool(truthy(r.get("folded"))));
+            base.insert("idx".into(), json!(k));
+            base.insert("subj_heads".into(), sheads);
+            if !ctx.doc.is_empty() {
+                base.insert("doc".into(), s(&ctx.doc));
+            }
+            if let Some(xp) = r.get("expired").filter(|v| truthy(Some(v))).cloned().or_else(|| {
+                expiry_of(&ctx.expired, art, as_i(para_v).unwrap_or(0), gi_or(r, "item", 0).unwrap_or(0)).map(|d| json!(d))
+            }) {
+                base.insert("expired".into(), xp);
+            }
+            let case_conds: Vec<(String, bool)> = ctx.case_atom.iter().map(|a| (a.clone(), false)).collect();
+            let role = as_s(req(r, "role")?)?;
+            let conds_raw = gl(ir, "conds")?;
+            if ri == 0 {
+                let defin = x.defin_qty.is_match(text) && !x.nondef_qty.is_match(text) && !truthy(ir.get("conds")) && role == "main";
+                let mut qsubj = subj.clone();
+                if !x.body.is_match(&subj) && x.qsubj_word.is_match(&subj) {
+                    let b = art_body.get(&art).cloned().flatten().unwrap_or_else(|| "?".into());
+                    qsubj = format!("{b}/{subj}");
+                }
+                let anaph = x.anaph.is_match(gs_or(ir, "subj")?) || x.anaph.is_match(obj) || ["이", "그", "이를", "그것"].contains(&strip(obj));
+                let qqual = if text.matches('(').count() != text.matches(')').count() {
+                    None
+                } else {
+                    Some(sorted_set(args.iter().filter(|a| !a.is_empty()).map(|a| x.qqual_num.sub(&unref(a, &refs_r), "#")).collect()))
+                };
+                if let Some(qq) = &qqual {
+                    let (ivs, dr) = quantities_ex(text)?;
+                    dropped += dr;
+                    if !ivs.is_empty() {
+                        let mut cl: Vec<(String, bool)> = conds_raw.iter().map(|c| cond_atom(&unref(c, &refs_r))).collect();
+                        cl.extend(case_conds.iter().cloned());
+                        cl.sort();
+                        for (kind, iv) in ivs {
+                            let mut o = base.clone();
+                            o.insert("subj".into(), s(&qsubj));
+                            o.insert("mod".into(), md.cloned().unwrap_or(Value::Null));
+                            o.insert("kind".into(), s(kind));
+                            o.insert("defin".into(), Value::Bool(defin));
+                            o.insert("anaph".into(), Value::Bool(anaph));
+                            o.insert("qqual".into(), str_arr(qq));
+                            o.insert("conds".into(), lits_json(&cl));
+                            o.insert("lo".into(), frac_json(&iv.lo)?);
+                            o.insert("hi".into(), match &iv.hi { None => Value::Null, Some(h) => frac_json(h)? });
+                            o.insert("lo_open".into(), Value::Bool(iv.lo_o));
+                            o.insert("hi_open".into(), Value::Bool(iv.hi_o));
+                            qtys.push(Value::Object(o));
+                        }
+                    }
+                }
+            }
+            if !in_deontic(mds) || act == "|" {
+                continue;
+            }
+            let mds = mds.unwrap();
+            let excs = gl(ir, "excs")?;
+            let ex_inline: Vec<String> = excs.iter().filter(|e| x.inline_exc.is_match(strip(e))).map(|e| exc_atom(e, &refs_r)).collect();
+            let ex_paren: Vec<String> = gl(r, "paren_excl")?.iter().map(|e| exc_atom(e, &refs_r)).collect();
+            let ex_prov: Vec<String> = if role == "main" {
+                let oi = match r.get("orig_item") {
+                    Some(v) => as_i(v)?,
+                    None => gi_or(r, "item", 0)?,
+                };
+                exempt.get(&(art, as_i(para_v)?, oi, gi(r, "sent")?)).cloned().unwrap_or_default()
+            } else {
+                vec![]
+            };
+            let mut ex_all: Vec<String> = vec![];
+            for e in ex_prov.into_iter().chain(ex_inline).chain(ex_paren) {
+                if !e.is_empty() && !ex_all.contains(&e) {
+                    ex_all.push(e);
+                }
+            }
+            let over_all: Vec<String> = excs.iter().filter(|e| !x.inline_exc.is_match(strip(e))).map(|e| unref(e, &refs_r)).collect();
+            let mut conds: Vec<(String, bool)> = case_conds.clone();
+            for c in &conds_raw {
+                conds.extend(cond_lits(&unref(c, &refs_r))?);
+            }
+            let deleg = if POS.contains(&mds) { deleg_atoms(&args, &refs_r) } else { vec![] };
+            let ar = sorted_set(art_refs.get(&art).cloned().unwrap_or_default());
+            let pr = sorted_set(para_refs.get(&(art, as_i(para_v)?)).cloned().unwrap_or_default());
+            for sv in &variants {
+                let mut o = base.clone();
+                o.insert("subj".into(), s(sv));
+                o.insert("mod".into(), s(mds));
+                o.insert("conds".into(), lits_json(&conds));
+                o.insert("deleg".into(), str_arr(&deleg));
+                o.insert("overrides".into(), str_arr(&over_all));
+                o.insert("excs".into(), str_arr(&ex_all));
+                o.insert("refs".into(), gv_list(r, "refs"));
+                o.insert("art_refs".into(), str_arr(&ar));
+                o.insert("para_refs".into(), str_arr(&pr));
+                if art != 100_000_000 {
+                    if let Some(fams) = &ctx.fams {
+                        for fx in fams {
+                            let mut o2 = o.clone();
+                            o2.insert("fam".into(), s(fx));
+                            norms.push(Value::Object(o2));
+                        }
+                        continue;
+                    }
+                }
+                norms.push(Value::Object(o));
+            }
+            let doc = matches!(lv, 8..=12) || !ctx.doc.is_empty();
+            if ri == 0 && !doc && lv >= 5 && ["OBL", "PROH", "NOPOWER"].contains(&mds) && !ctx.skip_arts.contains(&art) {
+                let addr = local_addr(&subj);
+                let abasis = all_refs.get(&art).map_or(false, |rs| local_basis(rs, lv, org));
+                let purp = match purpose {
+                    Some(b) => b,
+                    None => {
+                        let b = local_purpose_basis(&res, lv, org)?;
+                        purpose = Some(b);
+                        b
+                    }
+                };
+                let hort = x.local_hortatory.is_match(text);
+                let btag = if abasis { "basis" } else if purp { "purpose" } else { "none" };
+                *local_reserve.entry(format!("{addr}|{btag}")).or_insert(0) += 1;
+                if matches!(addr, "resident" | "benef" | "other") && !abasis {
+                    let mut o = base.clone();
+                    o.insert("mod".into(), s(mds));
+                    o.insert("rooted".into(), Value::Bool(truthy(ctx.chain.as_ref())));
+                    o.insert("chain".into(), match &ctx.chain {
+                        Some(c) if truthy(Some(c)) => c.clone(),
+                        _ => json!([]),
+                    });
+                    o.insert("local".into(), json!({
+                        "addr": addr,
+                        "art_basis": false,
+                        "purpose_basis": purp,
+                        "hortatory": hort,
+                        "all_readings": addr == "resident" && !purp && !hort,
+                    }));
+                    typing.push(Value::Object(o));
+                }
+            } else if ri == 0 && !doc && lv >= 2 && ["OBL", "PROH", "NOPOWER"].contains(&mds) && !art_basis.contains(&art)
+                && !x.public_subj.is_match(&subj) && !truthy(r.get("refs")) && !ctx.skip_arts.contains(&art)
+            {
+                let mut o = base.clone();
+                o.insert("mod".into(), s(mds));
+                o.insert("rooted".into(), Value::Bool(truthy(ctx.chain.as_ref())));
+                o.insert("chain".into(), match &ctx.chain {
+                    Some(c) if truthy(Some(c)) => c.clone(),
+                    _ => json!([]),
+                });
+                typing.push(Value::Object(o));
+            }
+        }
+    }
+    let mut dls = if ctx.case_atom.is_some() { vec![] } else { deadlines(law, fam, &res)? };
+    for d in &mut dls {
+        let a = gi_or(d, "art", 0)?;
+        let p = gi_or(d, "para", 0)?;
+        if let Some(xp) = expiry_of(&ctx.expired, a, p, 0) {
+            if let Some(o) = d.as_object_mut() {
+                o.insert("expired".into(), json!(xp));
+            }
+        }
+    }
+    Ok(Records { norms, qtys, defs, typing, dls, qty_dropped: dropped, local_reserve })
+}

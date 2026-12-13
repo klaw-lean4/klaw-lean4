@@ -16,7 +16,8 @@
 
 | 경로 | 내용 |
 |---|---|
-| `ksem/klawc.py` | XML 파싱, 인용 링커(`resolve`), 구조 검사(`check`), Lean 생성(`emit`) |
+| `rust/` | 기본 실행 파이프라인·구동기(Rust 워크스페이스: `klaw-build`, `klaw-xml`, `klaw-resolve`, `klaw-check`, `klaw-emit`, `klaw-tables`, `klaw-num`, `ksem-front`, `klaw-rec`, `klaw-sem`, `klaw-norm`, `klaw-knp`, `klaw-audit`). **앞으로의 파이프라인 개발은 `rust/`를 기준으로 합니다.** |
+| `ksem/klawc.py` | 파이썬 기준 명세·동치 비교 대상 및 래퍼(`KLAW_DRIVER=python` / `KLAW_RUST=0`으로 강제 실행 가능) |
 | `ksem/ksem.py` | 문장 문법: 렉서, 격자 태거, CFG + Earley, SPPF, 읽기(reading) 열거 |
 | `ksem/knorm.py`, `ksem/norm_rules.json` | 읽지 못한 문장에만 쓰는 표기 규칙 표. 갱신안은 `scripts/propose_norm_rules.py`가 모으고 게이트로 거름 |
 | `ksem/ksemcheck.py` | 규범 IR 검사(충돌, 수치, 정의, 법률유보), 해소 규칙, 검사용 Lean 생성 |
@@ -228,15 +229,22 @@ scripts/check.sh    # 모두 한 번에. 마지막 줄이 CHECK OK 여야 함
 `check.sh`가 하는 일은 다음과 같습니다. 하나씩 돌릴 때 참고하세요.
 
 ```bash
-python3 -I tests/test_regressions.py          # 회귀 테스트 (ok, ok2, ok3)
-python3 -I tests/test_analysis.py             # 분석 기법 시험
-python3 -I tests/test_benchmark.py            # 합성 견본으로 결함 종류별 재현율·정밀도, 증분 실행의 동치
-(cd compiler && python3 tests.py)             # 맥 컴파일러 단위 테스트
-(cd lean && lake build)                       # Lean 커널·예시와 공리 감사 (Lean 4.35)
-python3 ksem/klawc.py all --raw tests/samples/sample --out /tmp/kx && (cd /tmp/kx/lean && lake build)  # 끝에서 끝까지
+cargo build --manifest-path rust/Cargo.toml --release -j 2           # Rust 워크스페이스 릴리스 빌드
+cargo test --manifest-path rust/Cargo.toml -j 2                      # Rust 단위·통합 시험
+python3 -I tests/test_rust_pipeline.py                               # Rust vs Python 전 단계 바이트 동치 시험
+python3 rust/klaw-build/compare.py kbuild incremental --jobs 2       # klaw-build 구동기·증분 동치 시험
+python3 -I tests/test_regressions.py                                 # 회귀 테스트 (ok, ok2, ok3)
+python3 -I tests/test_analysis.py                                    # 분석 기법 시험
+python3 -I tests/test_benchmark.py                                   # 합성 견본으로 결함 종류별 재현율·정밀도, 증분 실행의 동치
+(cd compiler && python3 tests.py)                                    # 맥 컴파일러 단위 테스트
+(cd lean && lake build)                                              # Lean 커널·예시와 공리 감사 (Lean 4.35)
+python3 ksem/klawc.py all --raw tests/samples/sample --out /tmp/kx && (cd /tmp/kx/lean && lake build)  # 끝에서 끝까지 (Rust 기본)
 ```
 
-PR을 올리기 전에 `scripts/check.sh`가 통과해야 합니다. `ksem.py`(문법)를 바꾸면 문장층 캐시 버전이 바뀌어, 실데이터를 다시 분석하는 데 시간이 걸립니다.
+- `rust/target/release/`에 Rust 바이너리가 빌드되어 있으면 `ksem/kbuild.py`(구동기 `klaw-build`)와 `ksem/klawc.py` 모두 **기본으로 Rust**를 씁니다. 순수 파이썬 비교·디버깅이 필요할 때만 `KLAW_DRIVER=python` 또는 `KLAW_RUST=0`을 씁니다.
+- 앞으로의 파이프라인 기능 추가·수정은 **Rust(`rust/`)**를 중심으로 개발합니다. 파이썬(`ksem/`)을 함께 고칠 때는 `tests/test_rust_pipeline.py`와 `rust/klaw-build/compare.py`로 바이트 단위 동치를 확인합니다.
+
+PR을 올리기 전에 `scripts/check.sh`가 통과해야 합니다. `ksem.py`·`ksem-front`(문법)를 바꾸면 문장층 캐시 버전이 바뀌어, 실데이터를 다시 분석하는 데 시간이 걸립니다.
 
 ### 해설서(`docs/guide/`) 유지와 PDF 빌드
 
