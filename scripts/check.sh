@@ -3,7 +3,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 [ -d "$PWD/.venv/bin" ] && export PATH="$PWD/.venv/bin:$PATH"
-export PATH="$HOME/.elan/bin:$PATH"
+export PATH="$HOME/.elan/bin:$HOME/.cargo/bin:$PATH"
 fail=0
 failures=()
 script_started=$SECONDS
@@ -126,6 +126,17 @@ queue_check "법령 아닌 원문 시험" python3 -I tests/test_kdocs.py
 queue_check "법령 DB 스키마·적재·동기화 시험" python3 -I tests/test_kdb.py
 queue_check "실법령 변이 시험 도구" python3 -I tests/test_mutation_survey.py
 wait_checks
+phase_end
+
+phase_start "4b. Rust 워크스페이스 빌드·시험·동치 (CHECK_JOBS=$check_jobs)"
+if command -v cargo >/dev/null 2>&1; then
+  cargo build --manifest-path rust/Cargo.toml --release -j "$check_jobs" || record_failure "Rust 릴리스 빌드"
+  cargo test --manifest-path rust/Cargo.toml -j "$check_jobs" || record_failure "Rust 단위 시험"
+  python3 -I tests/test_rust_pipeline.py || record_failure "Rust 파이프라인 동치 시험"
+  python3 rust/klaw-build/compare.py kbuild incremental --jobs "$check_jobs" || record_failure "Rust 구동기(klaw-build) 동치 시험"
+else
+  record_failure "cargo 가 설치되어 있지 않음 (Rust 빌드·시험 필수)"
+fi
 phase_end
 
 phase_start "5. Lean 커널 빌드 + 공리 감사"

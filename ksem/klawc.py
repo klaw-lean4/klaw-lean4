@@ -157,6 +157,19 @@ def articles_from_text(full):
                      "paras": paras})
     return arts
 
+def context_view(full):
+    """전체 AST → 문맥 전용 AST. parse_law_xml(is_ctx=True) 가 만드는 값과 같게 맞춘다.
+    파스 캐시가 다른 조각의 전체 AST 를 문맥으로 재사용할 때, 다시 읽지 않고 이 모양으로 바꾼다."""
+    law = skeleton(copy.deepcopy(full))
+    # 문맥 전용 파싱은 이 셋을 만들지 않는다 (skeleton() 만으로는 전체 AST 의 값이 남는다)
+    law["eff_clause"] = None
+    law["addendum_date"] = ""
+    law.pop("add_signals", None)
+    law["expiry"] = {"targets": [], "skipped": []}
+    for x in law.get("annexes", []):
+        x["title"] = ""
+    return law
+
 def skeleton(law):
     """문맥 전용 법령: 인용 대상 확인에 필요한 번호 구조만 남긴다."""
     law["context"] = True
@@ -1664,7 +1677,7 @@ def write_if_changed(path, text):
     except FileNotFoundError:
         pass
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path + ".tmp", "w", encoding="utf-8") as f:
+    with open(path + ".tmp", "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
     os.replace(path + ".tmp", path)
     return True
@@ -1987,9 +2000,173 @@ def _parse_xml_task(task):
     except Exception as e:
         return f, None, f"{f}: {e}"
 
+# ── Rust 단계 (#180) ─────────────────────────────────────────────────────────
+# KLAW_RUST=단계,단계,… (또는 all) 로 고른 단계를 rust/ 의 릴리스 빌드가 맡는다. 비어 있으면 모두 파이썬(기본).
+# KLAW_RUST_XML=1 은 parse 의 옛 이름이고, 1 이 아닌 값은 klaw-xml 실행 파일 경로다.
+# 켠 단계의 실행 파일이 없으면 조용히 파이썬으로 돌아가지 않고 멈춘다(어느 쪽으로 만든 결과인지 늘 분명하게).
+# 새 단계를 옮기면 이 표에 (크레이트, 실행 파일) 을 더하고 그 단계 함수에서 b.rust 를 보면 된다.
+_RUST_ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "rust")
+RUST_STAGES = {
+    "parse": [("klaw-xml", "klaw-xml")],
+    "resolve": [("klaw-resolve", "klaw-resolve")],
+    "check": [("klaw-check", "klaw-check")],
+    "emit": [("klaw-emit", "klaw-emit")],
+    "tables": [("klaw-tables", "klaw-tables"), ("klaw-num", "klaw-num")],  # ktax·kequiv·kmirror, kcap(klaw-num caps), kamend_impact(klaw-tables amend)
+    "fines": [("klaw-num", "klaw-num")],  # norm_checks 의 kfine.check_fines (klaw-num fines)
+    "norm_checks": [("klaw-norm", "klaw-norm"), ("klaw-emit", "klaw-emit")],  # 뒤의 것은 검사 Lean(emit_checks)
+    "shards": [("klaw-emit", "klaw-emit")],
+    "audit": [("klaw-audit", "klaw-audit")],  # kbuild.py full 의 all-source-xml-audit (source_audit.py)
+    "sem_rec": [("klaw-rec", "klaw-rec")],  # 문장층 레코드 추출(law_records·_stats·샤드). 명사구 층은 libkiwi 가 있으면 klaw-knp, 없으면 kiwipiepy
+    "sem_front": [("ksem-front", "ksem-front")],  # sem_law 의 문장 분석. 레코드 추출은 파이썬(또는 sem_rec)
+    "sem": [("klaw-sem", "klaw-sem")],  # 문장층 단계 전체(sem_law·캐시·레코드·통계·준용 옮기기). 켜면 sem_front·sem_rec 대신
+}
+# all 에 들지 않는 단계. sem 은 klaw-sem 을 두 번 부르고 명사구 표(kiwipiepy)를 그 사이에 따로 만들어,
+# law+admrul 표본(jobs 2)에서 파이썬과 비슷하다(sem_front 를 쓴 all 이 더 빠름)
+RUST_OPT_IN = {"sem"}
+
+def _find_rust_bin(crate, exe):
+    """워크스페이스(rust/target/release)와 크레이트별(rust/<crate>/target/release)에서 실행 파일을 찾는다."""
+    name = exe + (".exe" if os.name == "nt" else "")
+    for path in (
+        os.path.join(_RUST_ROOT, "target", "release", name),
+        os.path.join(_RUST_ROOT, crate, "target", "release", name),
+    ):
+        if os.path.isfile(path) and (os.name == "nt" or os.access(path, os.X_OK)):
+            return path
+    return None
+
+def rust_stages():
+    """{단계: {실행 파일 이름: 경로}}. 환경변수 KLAW_RUST, KLAW_RUST_XML 을 읽는다.
+    KLAW_RUST 가 환경변수에 없으면(기본) rust/target/release 에 all 단계 실행 파일이 모두 있을 때 Rust(all)를 쓴다.
+    KLAW_RUST="" / "0" / "none" 이면 순수 파이썬을 쓴다. 명시적으로 켠 단계의 실행 파일이 없으면 멈춘다."""
+    x = os.environ.get("KLAW_RUST_XML", "").strip()
+    if "KLAW_RUST" not in os.environ:
+        if x in ("", "0"):
+            auto = {}
+            ok = True
+            for st in (k for k in RUST_STAGES if k not in RUST_OPT_IN):
+                auto[st] = {}
+                for crate, exe in RUST_STAGES[st]:
+                    p = _find_rust_bin(crate, exe)
+                    if not p:
+                        ok = False
+                        break
+                    auto[st][exe] = p
+                if not ok:
+                    break
+            if ok:
+                return auto
+        v = ""
+    else:
+        v = os.environ.get("KLAW_RUST", "").strip()
+    if v.lower() in ("0", "none"):
+        v = ""
+    names = [t.strip() for t in v.split(",") if t.strip()]
+    if "all" in names:
+        names = [t for t in RUST_STAGES if t not in RUST_OPT_IN] + [t for t in names if t in RUST_OPT_IN]
+    bad = [t for t in names if t not in RUST_STAGES]
+    if bad:
+        sys.exit(f"KLAW_RUST={v}: 모르는 단계 {', '.join(bad)} (쓸 수 있는 것: {', '.join(RUST_STAGES)}, all, 0)")
+    out = {}
+    for st in names:
+        out[st] = {}
+        for crate, exe in RUST_STAGES[st]:
+            path = _find_rust_bin(crate, exe)
+            if not path:
+                expected = os.path.join(_RUST_ROOT, "target", "release", exe + (".exe" if os.name == "nt" else ""))
+                sys.exit(f"KLAW_RUST={v}: {st} 단계의 실행 파일이 없습니다 ({expected}). rust/ 에서 cargo build --release 를 먼저 하세요")
+            out[st][exe] = path
+    if x not in ("", "0"):
+        path = _find_rust_bin("klaw-xml", "klaw-xml") if x == "1" else x
+        if not path or not (os.path.isfile(path) and (os.name == "nt" or os.access(path, os.X_OK))):
+            sys.exit(f"KLAW_RUST_XML={x}: 실행 파일이 없습니다 ({path or x}). rust/ 에서 cargo build --release 를 먼저 하세요")
+        out["parse"] = {"klaw-xml": path}
+    return out
+
+def _rust_xml_bin():
+    """parse 단계를 Rust 가 맡으면 klaw-xml 경로, 아니면 None (옛 이름, rust_stages 를 본다)."""
+    return rust_stages().get("parse", {}).get("klaw-xml")
+
+def _rust_dir(b):
+    """Rust 단계 사이에 주고받는 파일을 둘 임시 디렉터리(OUT 안, 빌드가 끝나면 지운다)."""
+    if b.rust_tmp is None:
+        import tempfile
+        os.makedirs(b.out, exist_ok=True)
+        b.rust_tmp = tempfile.mkdtemp(prefix=".rust-", dir=b.out)
+    return b.rust_tmp
+
+def _rust_run(cmd, **kw):
+    """실행 파일을 돌리고 표준 출력을 돌려준다. 실패하면 표준 오류를 붙여 멈춘다(파이썬으로 돌아가지 않음)."""
+    import subprocess
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kw)
+    if r.returncode != 0:
+        raise RuntimeError(f"{os.path.basename(cmd[0])} 실패 (rc {r.returncode}): {' '.join(cmd[1:])}\n{r.stderr[-4000:]}")
+    return r.stdout
+
+def _rust_jobs(b):
+    return str(b.jobs or os.cpu_count() or 1)
+
+def _write_jsonl(path, rows):
+    with open(path, "w", encoding="utf-8", newline="\n") as fo:
+        for r in rows:
+            fo.write(json.dumps(r, ensure_ascii=False) + "\n")
+    return path
+
+def _rust_laws_jsonl(b):
+    """b.laws 를 한 줄에 법령 하나로 쓴다(한 번만). parse 뒤로 b.laws 는 바뀌지 않으므로 resolve 와 emit 이 함께 쓴다."""
+    if b.rust_laws is None:
+        b.rust_laws = _write_jsonl(os.path.join(_rust_dir(b), "laws.jsonl"), b.laws)
+    return b.rust_laws
+
+
+def _parse_xml_rust(bin_path, tasks, jobs, tmp_dir):
+    """tasks(_parse_xml_task 와 같은 (파일, 문맥 여부, part))를 Rust 파서로 읽어 (파일, 법령, 오류)를 차례로 낸다.
+    출력은 파이썬 parse_law_xml 과 같은 dict 다(rust/klaw-xml/compare.py 로 대조). 두 가지만 파이썬 쪽에서 맞춘다:
+    - Rust 가 오류를 낸 파일은 파이썬으로 다시 읽는다. 오류 문구가 bad 목록에 그대로 남기 때문이다.
+    - JSON 에는 튜플이 없으므로 fine_text.paras 의 (번호, 본문) 짝을 튜플로 되돌린다."""
+    import subprocess, tempfile
+    groups = {}
+    for f, is_ctx, part, doc in tasks:
+        if doc and not is_ctx:
+            yield _parse_xml_task((f, is_ctx, part, doc))
+        else:
+            groups.setdefault((bool(is_ctx), part, doc), []).append(f)
+    for (is_ctx, part, doc), files in groups.items():
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".lst", dir=tmp_dir, delete=False) as lf:
+            lf.write("".join(f + "\n" for f in files))
+        try:
+            cmd = [bin_path, "parse", "--jobs", str(jobs or os.cpu_count() or 1), "--list", lf.name]
+            if is_ctx:
+                cmd.append("--ctx")
+            if part:
+                cmd += ["--part", f"{part[0]}/{part[1]}"]
+            with subprocess.Popen(cmd, stdout=subprocess.PIPE) as pr:
+                n = 0
+                for line in pr.stdout:
+                    row = json.loads(line)
+                    f, l, err = row["file"], row["law"], row["err"]
+                    if f != files[n]:
+                        raise RuntimeError(f"klaw-xml 출력 순서가 입력과 다릅니다: {f} != {files[n]}")
+                    n += 1
+                    if err is not None or l is None:
+                        yield _parse_xml_task((f, is_ctx, part, doc))
+                        continue
+                    for a in l["articles"]:
+                        ft = a.get("fine_text")
+                        if ft:
+                            ft["paras"] = [tuple(x) for x in ft["paras"]]
+                    if "add_signals" in l:  # 파이썬 파서는 튜플로 둔다(#142)
+                        l["add_signals"] = [tuple(x) for x in l["add_signals"]]
+                    yield f, l, None
+            if pr.returncode != 0 or n != len(files):
+                raise RuntimeError(f"klaw-xml 이 실패했습니다 (rc {pr.returncode}, {n}/{len(files)}개)")
+        finally:
+            os.unlink(lf.name)
+
+
 def dump_jsonl(path, rows, strip=()):
     """rows 를 받은 순서 그대로 한 줄에 하나씩 쓴다. 정렬하지 않는다: conflict_groups.jsonl 의 n번째 줄 = pair_group n (#55)."""
-    with open(path, "w", encoding="utf-8") as fo:
+    with open(path, "w", encoding="utf-8", newline="\n") as fo:
         for r in rows:
             fo.write(json.dumps({k: v for k, v in r.items() if k not in strip}, ensure_ascii=False) + "\n")
 
@@ -2010,6 +2187,10 @@ def make_parser():
     ap.add_argument("cmd", choices=["all"])
     ap.add_argument("--raw", required=True, help="body/*.xml 이 있는 디렉터리들 (쉼표로 여러 개)")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--parse-cache", metavar="PATH",
+                    help="AST 파싱 캐시 파일 (기본: OUT/_parse_cache.pkl). 조각 빌드들이 한 파일을 함께 쓰면 앞 조각이 읽은 법령을 다시 파싱하지 않는다")
+    ap.add_argument("--files-sha", metavar="PATH",
+                    help="원문 파일 → sha256 대조표(state.json 또는 JSON 사전). 같은 빌드의 앞 조각이 방금 계산한 해시를 다시 읽지 않고 쓴다")
     ap.add_argument("--no-lean", action="store_true")
     ap.add_argument("--no-sem", action="store_true", help="문장층(5~7단계) 생략")
     ap.add_argument("--jobs", type=int, default=0)
@@ -2073,6 +2254,11 @@ class Build:
     def __init__(self, a, files=None, ctx_files=None):
         self.a = a
         self.out = a.out
+        self.parse_cache_path = (os.path.abspath(a.parse_cache) if getattr(a, "parse_cache", None)
+                                 else os.path.join(a.out, "_parse_cache.pkl"))
+        pc_dir = os.path.dirname(self.parse_cache_path)
+        if pc_dir:
+            os.makedirs(pc_dir, exist_ok=True)
         self.jobs = a.jobs or None
         self.files = _xml_files(a.raw) if files is None else list(files)
         self.part = tuple(int(x) for x in a.part.split("/")) if a.part else None
@@ -2098,7 +2284,6 @@ class Build:
             if not self.eff_date:
                 sys.exit("--detc 를 쓰려면 --date YYYYMMDD 가 필요합니다 (--raw 경로에서 스냅샷 날짜를 찾지 못함)")
         self.state_path = os.path.join(a.out, "state.json")
-        self.parse_cache_path = os.path.join(a.out, "_parse_cache.pkl")
         self.all_files = self.files + self.ctx_files
         self.hash_files = self.all_files + self.detc_files + self.case_files + self.trty_files
         # 마지막 칸은 명사구 층(kiwipiepy)이 켜졌는지. 환경만 바뀌어도 결과가 달라지므로 증분 판정에 넣는다 (#84).
@@ -2116,6 +2301,12 @@ class Build:
         self.rep = self.typing = None  # stage_sem 이 채운다
         self.mods = []
         self.timings = []  # [(단계 이름, 초)]
+        self.rust = rust_stages()  # Rust 가 맡을 단계 (#180, 기본은 비어 있음 = 모두 파이썬)
+        self.rust_tmp = self.rust_laws = None
+        self.rust_resolve = None  # klaw-resolve 의 출력 디렉터리(refs·deleg·annex 를 check 가 그대로 읽는다)
+        self.junyong_idx = None   # junyong[i] 가 refs 의 몇 번째 dict 인가
+        self.rust_refs_checked = None  # klaw-check 가 고친 뒤의 refs 파일
+        self.rust_penalty = None  # klaw-sem 이 낸 (penalty_targets 행 파일, 집계 파일)
 
     def path(self, name):
         return os.path.join(self.out, name)
@@ -2141,12 +2332,26 @@ def stage_fast_unchanged(b):
         if prev_fsha and prev_fast.get("args_sig") == b.args_sig:
             b.cur_fsha_pre = _sha256_many(b.hash_files, b.a.jobs)
             if b.cur_fsha_pre == prev_fsha:
-                json.dump({"changed": [], "dirty": []}, open(b.path("incremental.json"), "w", encoding="utf-8"), ensure_ascii=False)
+                json.dump({"changed": [], "dirty": []}, open(b.path("incremental.json"), "w", encoding="utf-8", newline="\n"), ensure_ascii=False)
                 print(f"[incremental] 바뀐 법령 0, 다시 볼 법령(그것을 인용하는 법령 포함) 0 / {len(prev_fast.get('sha256', {}))}")
                 print("[incremental] 변경 없음: 이전 결과를 그대로 둔다")
                 return True
     except Exception:
         b.cur_fsha_pre = None
+
+def _load_files_sha(path, wanted):
+    """--files-sha 대조표에서 이번 빌드의 원문 파일 해시만 고른다. state.json(files_sha256) 과 {경로: sha256} 을 모두 받는다."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("files_sha256"), dict):
+            data = data["files_sha256"]
+        if not isinstance(data, dict):
+            return None
+        out = {f: h for f, h in data.items() if f in wanted and isinstance(h, str) and len(h) == 64}
+        return out or None
+    except Exception:
+        return None
 
 def _load_parse_cache(path):
     try:
@@ -2173,6 +2378,10 @@ def stage_parse(b):
     XML 재파싱을 건너뛴다 (mtime 충돌 위험 0)."""
     a, part = b.a, b.part
     pcache = _load_parse_cache(b.parse_cache_path)
+    if pcache and b.cur_fsha_pre is None and getattr(a, "files_sha", None):
+        b.cur_fsha_pre = _load_files_sha(a.files_sha, set(b.all_files))
+        if b.cur_fsha_pre:
+            print(f"[1 parse] 원문 해시 재사용 {len(b.cur_fsha_pre)}/{len(b.all_files)} (--files-sha)", flush=True)
     if pcache and b.cur_fsha_pre is None:
         try:
             b.cur_fsha_pre = _sha256_many(b.all_files, a.jobs)
@@ -2180,34 +2389,22 @@ def stage_parse(b):
             b.cur_fsha_pre = None
 
     ctx_set = set(b.ctx_files)
-    # 별표 빌드는 같은 법령 XML 을 별표 레코드와 문맥(번호 구조) 두 가지로 읽는다: 캐시 열쇠를 나눈다 (#258)
-    ckey = lambda sha, is_ctx: sha if is_ctx or not b.doc else f"{b.doc}:{sha}"
     cached_by_file = {}
     used_fshas = set()
     miss_tasks = []
+    n_hit = 0
     pcache_dirty = False
     for f in b.all_files:
         is_ctx = f in ctx_set
         f_sha = b.cur_fsha_pre.get(f) if b.cur_fsha_pre else None
         hit_law = None
-        f_key = ckey(f_sha, is_ctx) if f_sha else None
-        if f_key and f_key in pcache:
-            lid_c, lname_c, skel_c, full_c = pcache[f_key]
-            want_skel = bool(is_ctx)
-            if not want_skel and part and lid_c:
-                fam_c = _FAM_SUF_RX.sub("", norm(lname_c))
-                want_skel = (int(hashlib.md5(fam_c.encode()).hexdigest()[:8], 16) % part[1] != part[0])
-            if want_skel:
-                if skel_c is not None:
-                    hit_law = {**skel_c, "file": os.path.basename(f)}
-                elif full_c is not None:
-                    skel_c = skeleton(copy.deepcopy(full_c))
-                    pcache[f_key] = (lid_c, lname_c, skel_c, full_c)
-                    pcache_dirty = True
-                    hit_law = {**skel_c, "file": os.path.basename(f)}
-            elif full_c is not None:
-                hit_law = {**full_c, "file": os.path.basename(f)}
+        # 골격 전용 캐시 (#328): 문맥 요청만 골격을 재사용하고, 전체 요청은 항상 새로 읽는다.
+        # 골격은 보기(view)에 상관없이 같은 값이라 열쇠는 원문 sha 하나면 충분하다.
+        if is_ctx and f_sha and f_sha in pcache:
+            _lid_c, _lname_c, skel_c = pcache[f_sha]
+            hit_law = {**skel_c, "file": os.path.basename(f)}
         if hit_law is not None:
+            n_hit += 1
             if f_sha in used_fshas:
                 hit_law = copy.deepcopy(hit_law)
             used_fshas.add(f_sha)
@@ -2216,7 +2413,13 @@ def stage_parse(b):
             miss_tasks.append((f, is_ctx, part, b.doc))
 
     miss_results = {}
-    if len(miss_tasks) >= 32 and (a.jobs == 0 or a.jobs > 1):
+    rust_bin = b.rust.get("parse", {}).get("klaw-xml") if miss_tasks else None
+    if rust_bin:
+        os.makedirs(b.out, exist_ok=True)
+        for f, l, err in _parse_xml_rust(rust_bin, miss_tasks, a.jobs, b.out):
+            miss_results[f] = (l, err)
+        print(f"[1 parse] Rust 파서(klaw-xml)로 {len(miss_tasks)}개 읽음")
+    elif len(miss_tasks) >= 32 and (a.jobs == 0 or a.jobs > 1):
         n_workers = min(a.jobs or (os.cpu_count() or 4), len(miss_tasks))
         with Pool(n_workers) as pool:
             for f, l, err in pool.imap(_parse_xml_task, miss_tasks, chunksize=32):
@@ -2233,15 +2436,15 @@ def stage_parse(b):
         else:
             l, err = miss_results[f]
             if err is None and l is not None and l.get("id"):
-                sha_l = ckey(l["sha256"], f in ctx_set)
-                prev_entry = pcache.get(sha_l)
-                prev_skel = prev_entry[2] if prev_entry else None
-                prev_full = prev_entry[3] if prev_entry else None
-                if l.get("context"):
-                    pcache[sha_l] = (l["id"], l["name"], l, prev_full)
-                else:
-                    pcache[sha_l] = (l["id"], l["name"], prev_skel, l)
-                pcache_dirty = True
+                # 골격 전용 저장 (#328): 문맥 파싱은 이미 골격이고, 전체 파싱은 context_view 로 골격을
+                # 만들어 낸다 (문맥을 다시 파싱하는 것보다 싸다). 전체 AST 는 저장하지 않는다:
+                # 조각들이 함께 쓰는 캐시가 1/7 크기로 머물고 로드 시간도 비례해 줄어든다.
+                # --doc(별표) 빌드의 전체 레코드는 저장하지 않는다 — 골격 열쇠로 다시 불러 쓰는 곳이 없다.
+                if l.get("context") or not b.doc:
+                    sha_l = l["sha256"]
+                    if sha_l not in pcache:  # 앞 조각이 같은 원문의 골격을 이미 넣었으면 값이 같다
+                        pcache[sha_l] = (l["id"], l["name"], l if l.get("context") else context_view(l))
+                        pcache_dirty = True
         if err is not None:
             bad.append(err)
             continue
@@ -2261,6 +2464,8 @@ def stage_parse(b):
         del pcache[k]
     if pcache_dirty or stale:
         _save_parse_cache(b.parse_cache_path, pcache)
+    if getattr(a, "parse_cache", None):
+        print(f"[1 parse] 파싱 캐시 적중 {n_hit}/{len(b.all_files)} (새로 파싱 {len(miss_tasks)})", flush=True)
 
     for df in b.detc_files + b.case_files + b.trty_files:
         if b.cur_fsha_pre and df in b.cur_fsha_pre:
@@ -2281,9 +2486,39 @@ def stage_parse(b):
     nctx = sum(1 for l in laws if l.get("context"))
     print(f"[1 parse] {len(laws) - nctx}개 {kdocs.NAME.get(b.doc, '법령')} + 문맥 전용 {nctx}개, 해석 실패 {len(bad)}, 법령ID 중복으로 건너뜀 {len(dup)}")
 
+def _resolve_rust(b):
+    """klaw-resolve 로 resolve(b.laws) 와 같은 (refs, deleg, junyong) 을 얻는다.
+    파이썬에서 junyong 의 원소는 refs 의 원소와 같은 dict 객체라서 check 가 refs 를 고치면 junyong 에도 보인다.
+    그래서 junyong 줄은 내용이 같은 refs 의 (처음) 객체로 바꿔 넣는다. 내용이 같은 두 인용은 check 가 똑같이 고친다."""
+    d = os.path.join(_rust_dir(b), "resolve")
+    _rust_run([b.rust["resolve"]["klaw-resolve"], "--jobs", _rust_jobs(b), "--annex", "--out", d, _rust_laws_jsonl(b)])
+    with open(os.path.join(d, "junyong.jsonl"), encoding="utf-8") as fh:
+        jlines = fh.read().splitlines()
+    want, by_line, refs = set(jlines), {}, []
+    with open(os.path.join(d, "refs.jsonl"), encoding="utf-8") as fh:
+        for i, ln in enumerate(fh):
+            r = json.loads(ln)
+            refs.append(r)
+            ln = ln.rstrip("\n")
+            if ln in want and ln not in by_line:
+                by_line[ln] = i
+    missing = [ln for ln in jlines if ln not in by_line]
+    if missing:
+        raise RuntimeError(f"klaw-resolve: refs 에 없는 준용 {len(missing)}개: {missing[0][:200]}")
+    b.junyong_idx = [by_line[ln] for ln in jlines]
+    junyong = [refs[i] for i in b.junyong_idx]
+    b.rust_resolve = d
+    with open(os.path.join(d, "deleg.jsonl"), encoding="utf-8") as fh:
+        deleg = [json.loads(ln) for ln in fh]
+    print(f"[2 resolve] Rust 링커(klaw-resolve)로 법령 {len(b.laws)}개 풀음")
+    return refs, deleg, junyong
+
 def stage_resolve(b):
     """[2 resolve] 인용 링커. 다음 실행이 증분 판정에 쓸 state(원문 해시, 인용 간선)도 여기서 만든다."""
-    b.refs, b.deleg, b.junyong = resolve(b.laws, b.jobs)
+    if "resolve" in b.rust and not b.doc:
+        b.refs, b.deleg, b.junyong = _resolve_rust(b)
+    else:
+        b.refs, b.deleg, b.junyong = resolve(b.laws, b.jobs)
     refs = b.refs
     print(f"[2 resolve] 인용 {len(refs)}개 (코퍼스 밖 {sum(1 for r in refs if r['dst'] is None)}), 위임 문구 {len(b.deleg)}, 준용 {len(b.junyong)}")
     b.cur_state = {"sha256": {l["id"]: l["sha256"] for l in b.laws},
@@ -2306,7 +2541,7 @@ def stage_incremental(b):
     cur = b.cur_state
     changed = {lid for lid, h in cur["sha256"].items() if prev["sha256"].get(lid) != h} | (set(prev["sha256"]) - set(cur["sha256"]))
     dirty = analysis.remembered_set({tuple(e) for e in prev["edges"]} | {tuple(e) for e in cur["edges"]})(changed)
-    json.dump({"changed": sorted(changed), "dirty": sorted(dirty)}, open(b.path("incremental.json"), "w", encoding="utf-8"), ensure_ascii=False)
+    json.dump({"changed": sorted(changed), "dirty": sorted(dirty)}, open(b.path("incremental.json"), "w", encoding="utf-8", newline="\n"), ensure_ascii=False)
     print(f"[incremental] 바뀐 법령 {len(changed)}, 다시 볼 법령(그것을 인용하는 법령 포함) {len(dirty)} / {len(cur['sha256'])}")
     if (not changed and prev.get("args_sig") == b.args_sig and b.outputs_ok
             and cur["files_sha256"] is not None
@@ -2314,32 +2549,81 @@ def stage_incremental(b):
         print("[incremental] 변경 없음: 이전 결과를 그대로 둔다")
         return True
 
+def _check_rust(b):
+    """klaw-check 로 check(+ detc_check). 결함은 OUT/faults.jsonl 에 바로 쓰고, check 가 고친 인용을 다시 읽어
+    b.refs 로 삼는다(junyong 은 같은 dict 객체가 되게 refs 안의 자리로 다시 잇는다). b.ok 는 만들지 않고 건수만 돌려준다.
+    알려진 차이: 준용 순환(junyongCycle)의 차례와 law·art 는 파이썬이 set 차례(PYTHONHASHSEED)를 따르므로 실행마다 다르다(#206)."""
+    d = _rust_dir(b)
+    if b.rust_resolve and os.path.isdir(b.rust_resolve):
+        refs_p, deleg_p, annex_p = (os.path.join(b.rust_resolve, n) for n in ("refs.jsonl", "deleg.jsonl", "annex.jsonl"))
+        jidx = b.junyong_idx
+    else:
+        refs_p = _write_jsonl(os.path.join(d, "refs.jsonl"), b.refs)
+        deleg_p = _write_jsonl(os.path.join(d, "deleg.jsonl"), b.deleg)
+        annex_p = _write_jsonl(os.path.join(d, "annex.jsonl"), annex_refs(b.laws))
+        pos = {id(r): i for i, r in enumerate(b.refs)}
+        jidx = [pos[id(j)] for j in b.junyong]
+    jidx_p = os.path.join(d, "junyong_idx.txt")
+    with open(jidx_p, "w") as fo:
+        fo.write("".join(f"{i}\n" for i in jidx))
+    refs2_p, stats_p = os.path.join(d, "refs.checked.jsonl"), os.path.join(d, "check_stats.json")
+    cmd = [b.rust["check"]["klaw-check"], "check", "--laws", _rust_laws_jsonl(b), "--laws-plain", "--refs", refs_p, "--deleg", deleg_p,
+           "--junyong-idx", jidx_p, "--annex", annex_p, "--faults-out", b.path("faults.jsonl"), "--refs-out", refs2_p,
+           "--stats-out", stats_p, "--jobs", _rust_jobs(b)]
+    if b.a.date:
+        cmd += ["--date", b.a.date]
+    if b.detc_dirs:
+        cmd += ["--detc", ",".join(b.detc_dirs), "--snapshot", b.eff_date]
+    _rust_run(cmd)
+    with open(stats_p, encoding="utf-8") as fh:
+        st = json.load(fh)
+    b.refs = []
+    with open(refs2_p, encoding="utf-8") as fh:
+        for ln in fh:
+            b.refs.append(json.loads(ln))
+    b.junyong = [b.refs[i] for i in jidx]
+    b.rust_refs_checked = refs2_p  # emit 이 그대로 읽는다
+    with open(b.path("faults.jsonl"), encoding="utf-8") as fh:
+        b.faults = [json.loads(ln) for ln in fh]
+    print(f"[3 check] Rust(klaw-check)로 인용 {st['refs']}개 검사")
+    if b.detc_dirs:
+        print(f"[3b detc] 헌재결정례 {st['detc_seen']}건 대조, 위헌·불합치 조문 현존 신호 {st['detc_faults']}")
+    return st["refs_ok"]
+
 def stage_check(b):
     """[3 check] 구조 검사(+ [3b detc] 헌재결정례 대조). faults.jsonl, summary.json 을 쓴다."""
     laws = b.laws
-    b.faults, b.ok = check(laws, b.refs, b.deleg, b.junyong, annex_refs(laws), b.a.date, b.doc_stats)
-    faults = b.faults
-    if b.doc:
-        print(f"[3 check] {kdocs.NAME[b.doc]}: " + ", ".join(f"{k} {v}" for k, v in sorted(b.doc_stats.items())))
-    if b.detc_dirs:
-        dfs, nd = detc_check(b.detc_dirs, laws, b.eff_date)
-        faults += dfs
-        print(f"[3b detc] 헌재결정례 {nd}건 대조, 위헌·불합치 조문 현존 신호 {len(dfs)}")
+    if "check" in b.rust and not b.doc:
+        n_ok = _check_rust(b)
+        faults = b.faults
+    else:
+        b.faults, b.ok = check(laws, b.refs, b.deleg, b.junyong, annex_refs(laws), b.a.date, b.doc_stats)
+        faults = b.faults
+        if b.doc:
+            print(f"[3 check] {kdocs.NAME[b.doc]}: " + ", ".join(f"{k} {v}" for k, v in sorted(b.doc_stats.items())))
+        if b.detc_dirs:
+            dfs, nd = detc_check(b.detc_dirs, laws, b.eff_date)
+            faults += dfs
+            print(f"[3b detc] 헌재결정례 {nd}건 대조, 위헌·불합치 조문 현존 신호 {len(dfs)}")
+        n_ok = len(b.ok)
+    extra_faults = False
     trty_stats = None
     if b.trty_dirs:
         import ktrty
         treaties = ktrty.load_treaties(b.trty_dirs)
         trows, tfs, trty_stats = ktrty.treaty_check(treaties, b.refs, laws)
         faults += tfs
+        if tfs:
+            extra_faults = True
         os.makedirs(b.out, exist_ok=True)
-        with open(b.path("treaty_cites.jsonl"), "w", encoding="utf-8") as fo:
+        with open(b.path("treaty_cites.jsonl"), "w", encoding="utf-8", newline="\n") as fo:
             for r in trows:
                 fo.write(json.dumps(r, ensure_ascii=False) + "\n")
         print(f"[3e trty] 조약 {trty_stats.get('treaties', 0)}건(조 구조 {trty_stats.get('treaties_with_articles', 0)}), "
               f"조약 인용 {trty_stats.get('cites', 0)}, 조까지 이음 {trty_stats.get('live', 0)}, 신호 {len(tfs)}")
         if getattr(b.a, "trty_norms", False):
             nrows, trty_stats["norms"] = ktrty.treaty_norms(treaties)
-            with open(b.path("treaty_norms.jsonl"), "w", encoding="utf-8") as fo:
+            with open(b.path("treaty_norms.jsonl"), "w", encoding="utf-8", newline="\n") as fo:
                 for r in nrows:
                     fo.write(json.dumps(r, ensure_ascii=False, default=list) + "\n")
             ns = trty_stats["norms"]
@@ -2350,8 +2634,10 @@ def stage_check(b):
         import kcase
         crows, cfs, case_stats = kcase.case_check(b.case_dirs, laws)
         faults += cfs
+        if cfs:
+            extra_faults = True
         os.makedirs(b.out, exist_ok=True)
-        with open(b.path("case_cites.jsonl"), "w", encoding="utf-8") as fo:
+        with open(b.path("case_cites.jsonl"), "w", encoding="utf-8", newline="\n") as fo:
             for r in crows:
                 fo.write(json.dumps(r, ensure_ascii=False) + "\n")
         name = {"prec": "판례", "expc": "법령해석례", "decc": "행정심판례"}
@@ -2361,11 +2647,12 @@ def stage_check(b):
     cnt = defaultdict(int)
     for f in faults:
         cnt[(f["grade"], f["kind"])] += 1
-    print(f"[3 check] 유효 인용 {len(b.ok)}, 진단 {len(faults)}: " + ", ".join(f"{g}/{k} {n}" for (g, k), n in sorted(cnt.items())))
+    print(f"[3 check] 유효 인용 {n_ok}, 진단 {len(faults)}: " + ", ".join(f"{g}/{k} {n}" for (g, k), n in sorted(cnt.items())))
     os.makedirs(b.out, exist_ok=True)
-    with open(b.path("faults.jsonl"), "w", encoding="utf-8") as fo:
-        for f in faults:
-            fo.write(json.dumps(f, ensure_ascii=False) + "\n")
+    if "check" not in b.rust or b.doc or extra_faults:  # Rust 가 이미 썼더라도 추가 신호가 있으면 다시 쓴다
+        with open(b.path("faults.jsonl"), "w", encoding="utf-8", newline="\n") as fo:
+            for f in faults:
+                fo.write(json.dumps(f, ensure_ascii=False) + "\n")
     dump_jsonl(b.path("expiry.jsonl"), [{"law": l["id"], "law_name": l["name"], "linked": ok, **x}
                                         for l in laws if not l.get("context") and l.get("expiry")
                                         for ok, xs in ((True, l["expiry"]["targets"]), (False, l["expiry"]["skipped"])) for x in xs])
@@ -2378,16 +2665,25 @@ def stage_check(b):
                "roundtrip_checked": sum(l.get("roundtrip_checked", 0) for l in laws),
                "roundtrip_ok": sum(l.get("roundtrip_ok", 0) for l in laws),
                **({"doc": b.doc, "doc_stats": dict(b.doc_stats)} if b.doc else {}),
-               "refs_ok": len(b.ok), "faults": {f"{g}/{k}": n for (g, k), n in cnt.items()},
+               "refs_ok": n_ok, "faults": {f"{g}/{k}": n for (g, k), n in cnt.items()},
                **({"cases": case_stats} if case_stats is not None else {}),
                **({"treaties": trty_stats} if trty_stats is not None else {})},
-              open(b.path("summary.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+              open(b.path("summary.json"), "w", encoding="utf-8", newline="\n"), ensure_ascii=False, indent=1)
 
 def stage_emit(b):
     """[4 emit] 구조 Lean 모듈 (Laws/, Refs/)."""
     if b.a.no_lean:
         return
-    b.mods = emit(b.laws, b.refs, b.faults, b.out)
+    if "emit" in b.rust:
+        # 입력: parse 뒤의 법령(resolve 와 같은 파일), check 가 고친 뒤의 인용, stage_check 가 쓴 faults.jsonl
+        d = _rust_dir(b)
+        refs_p = b.rust_refs_checked or _write_jsonl(os.path.join(d, "refs.emit.jsonl"), b.refs)
+        b.mods = json.loads(_rust_run([b.rust["emit"]["klaw-emit"], "--laws", _rust_laws_jsonl(b), "--refs", refs_p,
+                                       "--faults", b.path("faults.jsonl"), "--out", b.out, "--kernel", LEAN_SRC,
+                                       "--jobs", _rust_jobs(b)]))
+        print("[4 emit] Rust(klaw-emit)로 구조 Lean 을 씀")
+    else:
+        b.mods = emit(b.laws, b.refs, b.faults, b.out)
     print(f"[4 emit] 구조 Lean 모듈 {len(b.mods)}개")
 
 def stage_tables(b):
@@ -2399,6 +2695,8 @@ def stage_tables(b):
         return
     import ktax, kequiv, kcap, kmirror, kamend_impact, kquorum, kdeleg
     laws, wif = b.laws, (None if b.a.no_lean else write_if_changed)
+    if "tables" in b.rust:
+        return _tables_rust(b, kcap, kdeleg, kquorum, wif)
     tabs, tmods, tst = ktax.run(laws, b.out, wif)
     b.mods += tmods
     eqs, emods = kequiv.run(tabs, b.out, wif)
@@ -2429,6 +2727,124 @@ def stage_tables(b):
     print(f"[4b tax] 누진 구간표 {tst['tables']}개 중 {tst['read']}개 형식화 ({tst['rows']}행, 못 읽은 행 {tst['row_failed']}), "
           f"결함 {tst['faults']}" + (": " + ", ".join(f"{k} {v}" for k, v in sorted(tg.items())) if tg else ""))
 
+def _fines(b, S, kfine):
+    """kfine.check_fines(b.laws, S.level_of, units) 또는 KLAW_RUST 에 fines 가 있으면 klaw-num fines 의 줄(키 순서까지 같음)."""
+    if "fines" not in b.rust:
+        return kfine.check_fines(b.laws, S.level_of, units)
+    out = _rust_run([b.rust["fines"]["klaw-num"], "fines", "--laws", _rust_laws_jsonl(b), "--jobs", _rust_jobs(b)])
+    print(f"[7 fine] Rust(klaw-num)로 과태료 금액을 읽음")
+    return [json.loads(x) for x in out.splitlines() if x.strip()]
+
+def _tables_rust(b, kcap, kdeleg, kquorum, wif):
+    """stage_tables 를 klaw-tables(ktax·kequiv·kmirror, amend 로 kamend_impact)와 klaw-num caps(kcap), kdeleg·kquorum 으로. b.mods 차례(tmods, emods, cmods, dmods, mmods,
+    amods, qmods)와 출력 줄이 같다."""
+    cmd = [b.rust["tables"]["klaw-tables"], "run", "--laws", _rust_laws_jsonl(b), "--out", b.out, "--jobs", _rust_jobs(b)]
+    if b.a.no_lean:
+        cmd.append("--no-lean")
+    s = json.loads(_rust_run(cmd))
+    print("[4b tax] Rust(klaw-tables)로 누진 구간표·세율표 동치·국세 대응을 봄")
+    b.mods += s["tmods"]
+    b.mods += s["emods"]
+    e = s["equiv"]
+    print(f"[4c equiv] 명시 세율표 {e['pairs']}쌍: 동치 {e['ok']}, 반례 {e['counterexample']}, 보류 {e['hold']}")
+    ccmd = [b.rust["tables"]["klaw-num"], "caps", "--laws", _rust_laws_jsonl(b), "--out", b.out, "--jobs", _rust_jobs(b)]
+    if wif is None:
+        ccmd.append("--no-lean")
+    c = json.loads(_rust_run(ccmd))
+    with open(os.path.join(b.out, "caps.jsonl"), encoding="utf-8") as fh:
+        cps = [json.loads(x) for x in fh]
+    cwhy, cmods = c["why"], c["mods"]
+    b.mods += cmods
+    print(f"[4c cap] 한도를 둔 위임 {len(cps)}쌍 대조, 한도 위반 {sum(not c['ok'] for c in cps)}"
+          + (" (짝짓지 못함: " + ", ".join(f"{k} {v}" for k, v in sorted(cwhy.items())) + ")" if cwhy else ""))
+    drs, dwhy, dmods = kdeleg.run(b.laws, b.out, wif, b.a.date)
+    b.mods += dmods
+    print(kdeleg.summary(drs, dwhy))
+    b.mods += s["mmods"]
+    mst = Counter(s["mirror"])
+    print(f"[4d mirror] 국세 대응 조문 {mst['paired']}개 · 값 {mst['items']}개 대조, 어긋남 {mst['unmatched']}"
+          f" ({mst['articlesFlagged']}개 조문, 일몰 지남 {mst['sunsetPassed']}, 대응 없음 {mst['noCounterpart']})")
+    # 개정 영향(kamend_impact.run): amend_impact.jsonl·AmendImpact.lean 을 쓰고 항목 수(ais)·통계(ast)·amods 를 돌려준다
+    acmd = [b.rust["tables"]["klaw-tables"], "amend", "--laws", _rust_laws_jsonl(b), "--out", b.out, "--jobs", _rust_jobs(b)]
+    if wif is None:
+        acmd.append("--no-lean")
+    am = json.loads(_rust_run(acmd))
+    ast, amods = am["ast"], am["amods"]
+    b.mods += amods
+    ac = ast["classifications"]
+    print(f"[4f amend] 숫자 개정 {am['ais']}건: " + ", ".join(f"{k} {ac[k]}" for k in sorted(ac)))
+    qps, qwhy, qmods = kquorum.run(b.laws, b.out, wif)
+    b.mods += qmods
+    qrel = Counter(p["relation"] for p in qps)
+    print(f"[4e quorum] 특칙·원칙 비율 요건 {len(qps)}짝 대조: " + ", ".join(f"{k} {qrel[k]}" for k in ("same", "wider", "narrower", "apart"))
+          + (" (읽지 못함: " + ", ".join(f"{k} {v}" for k, v in sorted(qwhy.items()) if k != "outOfScope") + f"; 범위 밖 {qwhy['outOfScope']})" if qwhy else ""))
+    tst, tg = s["tax"], s["tax_grades"]
+    print(f"[4b tax] 누진 구간표 {tst['tables']}개 중 {tst['read']}개 형식화 ({tst['rows']}행, 못 읽은 행 {tst['row_failed']}), "
+          f"결함 {tst['faults']}" + (": " + ", ".join(f"{k} {v}" for k, v in tg) if tg else ""))
+
+def _sem_rust(b, S):
+    """stage_sem 전체를 klaw-sem 으로(#180, 켜려면 KLAW_RUST 에 sem). libkiwi 를 쓸 수 있으면(ksemcheck.rust_knp) klaw-sem 이
+    명사구 층을 그 자리에서 분석해 한 번만 돌고, 레코드 캐시는 klaw-sem 이, _knp_cache.pkl 은 knp_cache_add 가 쓴다. 그렇지 않고 명사구 층이 켜져 있으면 두 번 돈다:
+    첫 번째(--knp-collect)는 law_records 가 knp.analyze 를 부를 주어 글(run_sem 과 준용 치환 뒤)을 모으고 sem 캐시를 채우며,
+    파이썬(kiwipiepy)이 그 글만 분석해 표를 만든 뒤 두 번째가 표를 받아 최종 출력을 쓴다(sem 캐시를 읽으므로 빠름).
+    법령별 레코드 캐시(sem/_rec)와 색인은 klaw-sem 이, 명사구 캐시(_knp_cache.pkl)는 파이썬이 파이썬 run_sem 과 같은 내용으로 쓴다.
+    돌려줌: (coverage, 캐시 재사용 수, 준용 이동 수, 법령 오류 수)."""
+    d = os.path.join(_rust_dir(b), "klaw-sem")
+    os.makedirs(d, exist_ok=True)
+    refs_p = b.rust_refs_checked or _write_jsonl(os.path.join(d, "refs.jsonl"), b.refs)
+    jun_p = _write_jsonl(os.path.join(d, "junyong.jsonl"), b.junyong)
+    common = ["--version", S.VERSION, "--json", "orjson" if S._orjson is not None else "std", "--jobs", _rust_jobs(b)]
+    base = [b.rust["sem"]["klaw-sem"], "run", "--laws", _rust_laws_jsonl(b), "--out", b.out, "--refs", refs_p, "--junyong", jun_p] + common
+    cov, typ, r1, r2, chp = (os.path.join(d, n) for n in ("coverage.json", "typing.jsonl", "report1.json", "report2.json", "chains.json"))
+    rec_bin = _find_rust_bin("klaw-rec", "klaw-rec")
+    if not rec_bin:
+        sys.exit("KLAW_RUST: sem 단계에는 klaw-rec 도 필요합니다. rust/ 에서 cargo build --release 를 먼저 하세요")
+    pen, pen_st = os.path.join(d, "penalty_targets.jsonl"), os.path.join(d, "penalty_stats.json")
+    import knp as _knp
+    kiwi_args, why = S.rust_knp() if _knp.available() else (None, None)
+    if _knp.available():
+        S.knp_note(kiwi_args, why)
+    # 법령별 레코드 캐시(sem/_rec/<법령>.pkl, 색인 _rec_index.pkl, #180)는 klaw-sem 이 파이썬 run_sem 과 같은 꼴로 쓴다(--rec-ver)
+    rec_ver = ["--rec-ver", S.rec_ver_json()]
+    if kiwi_args:
+        # 명사구 층을 klaw-sem 이 libkiwi(klaw-knp)로 그 자리에서 분석하므로 한 번만 돈다(글 모으기·표가 없다).
+        # 다시 분석한 법령에서 부른 글의 템플릿(--knp-templates)을 _knp_cache.pkl 에 더한다.
+        tp = os.path.join(d, "knp_tpl.jsonl")
+        _rust_run(base + kiwi_args + rec_ver + ["--knp-templates", tp, "--report", r1, "--chains-out", chp, "--coverage", cov,
+                                                "--typing", typ, "--penalty", pen, "--penalty-stats", pen_st])
+        S.knp_cache_add(b.out, tp)
+        b.rust_penalty = (pen, pen_st)
+        with open(r1, encoding="utf-8") as fh:
+            rep1 = json.load(fh)
+        with open(cov, encoding="utf-8") as fh:
+            b.rep = json.load(fh)
+        with open(typ, encoding="utf-8") as fh:
+            b.typing = [json.loads(x) for x in fh]
+        print(f"[5 sem] Rust 문장층(klaw-sem)으로 법령 {rep1['laws']}개")
+        return b.rep, rep1["cached"], rep1["junyong_moved"], rep1["errors"]
+    # 첫 번째: sem 캐시를 채우고(캐시 재사용 수는 이 실행의 것), 위임 사슬과 명사구 층이 부를 주어 글을 모은다
+    cp, todo_p = os.path.join(d, "knp.collect.jsonl"), os.path.join(d, "rec_todo.json")
+    _rust_run(base + rec_ver + ["--rec-todo-out", todo_p, "--knp-collect", cp, "--report", r1, "--chains-out", chp])
+    with open(cp, encoding="utf-8") as fh:
+        texts = [json.loads(x) for x in fh]
+    # 명사구 캐시(_knp_cache.pkl)와 명사구 표 (klaw-rec 를 씀). 레코드 캐시는 두 번째 실행이 쓴다
+    kp = S.sem_caches_rust([l for l in b.laws if not l.get("context")], b.out, chp, b.rust["sem"]["klaw-sem"], rec_bin,
+                           common, texts, os.path.join(d, "caches"), b.jobs, todo_path=todo_p)
+    # 두 번째: 표를 받아 최종 출력(sem 캐시를 읽으므로 문장 분석을 다시 하지 않음. volatile 법령만 다시)
+    _rust_run(base + rec_ver + ["--rec-todo", todo_p] + (["--knp", kp] if kp else []) + ["--coverage", cov, "--typing", typ, "--report", r2,
+                                                      "--penalty", pen, "--penalty-stats", pen_st])
+    b.rust_penalty = (pen, pen_st)
+    with open(r1, encoding="utf-8") as fh:
+        rep1 = json.load(fh)
+    with open(r2, encoding="utf-8") as fh:
+        rep2 = json.load(fh)
+    with open(cov, encoding="utf-8") as fh:
+        b.rep = json.load(fh)
+    with open(typ, encoding="utf-8") as fh:
+        b.typing = [json.loads(x) for x in fh]
+    print(f"[5 sem] Rust 문장층(klaw-sem)으로 법령 {rep1['laws']}개 (명사구 층이 부를 글 {len(texts)})")
+    return b.rep, rep1["cached"], rep2["junyong_moved"], rep2["errors"]
+
 def stage_sem(b):
     """[5 sem] 문장층 IR (+ [5b junyong] 준용 규범을 호출 지점으로). 결과는 b.rep 와 OUT/sem/ 캐시."""
     if b.a.no_sem:
@@ -2436,17 +2852,33 @@ def stage_sem(b):
     import ksemcheck as S, time
     t0 = time.time()
     laws = b.laws
+    if "sem" in b.rust:
+        rep, cached, npj, nerr = _sem_rust(b, S)
+        print(f"[5b junyong] 치환을 갖춘 준용 {npj}건의 규범을 호출 지점으로 옮김")
+        if b.norms_from:
+            next_ = S.import_norms(b.norms_from, b.out)
+            print(f"[5c norms] 법령 빌드에서 같은 비교 열쇠의 규범 {next_['norm']}개, 수치 {next_['qty']}개, 정의 {next_['def']}개를 함께 봄")
+        _print_sem(b, rep, cached, nerr, t0)
+        return
     chains = S.delegation_chains(laws, b.refs)
-    total, errs, cached, b.typing = S.run_sem([l for l in laws if not l.get("context")], b.out, b.jobs, chains)
+    front = b.rust.get("sem_front", {}).get("ksem-front")
+    rec = b.rust.get("sem_rec", {}).get("klaw-rec")
+    total, errs, cached, b.typing = S.run_sem([l for l in laws if not l.get("context")], b.out, b.jobs, chains,
+                                              front=front, front_dir=os.path.join(_rust_dir(b), "sem") if (front or rec) else None,
+                                              rec=rec)
     npj = S.propagate_junyong(laws, b.junyong, b.out, chains)
     print(f"[5b junyong] 치환을 갖춘 준용 {npj}건의 규범을 호출 지점으로 옮김")
     if b.norms_from:
         next_ = S.import_norms(b.norms_from, b.out)
         print(f"[5c norms] 법령 빌드에서 같은 비교 열쇠의 규범 {next_['norm']}개, 수치 {next_['qty']}개, 정의 {next_['def']}개를 함께 봄")
-    rep = b.rep = S.coverage(total, errs)
+    b.rep = S.coverage(total, errs)
     b.sem_errors = errs
+    _print_sem(b, b.rep, cached, len(errs), t0)
+
+def _print_sem(b, rep, cached, nerr, t0):
+    import time
     print(f"[5 sem] 문장·항목 {rep['units']}개 중 {rep['parsed']}개를 IR 로 ({rep['coverage']*100:.2f}%), "
-          f"모호 {rep['ambiguous']}개, 캐시 재사용 법령 {cached}, 법령 오류 {len(errs)}  ({time.time()-t0:.0f}초)")
+          f"모호 {rep['ambiguous']}개, 캐시 재사용 법령 {cached}, 법령 오류 {nerr}  ({time.time()-t0:.0f}초)")
     if b.np_layer is False:
         print("        명사구 층 꺼짐 (kiwipiepy 없음, coverage.json np_layer=false)")
     for u, c in rep["by_unit"].items():
@@ -2552,6 +2984,8 @@ def stage_norm_checks(b):
         return
     if b.rep is None:
         raise RuntimeError("norm_checks 단계는 sem 단계 뒤에만 돌 수 있다 (같은 Build 에서 sem 을 먼저 돌리세요)")
+    if "norm_checks" in b.rust:
+        return _norm_checks_rust(b)
     import ksemcheck as S, time, kfine
     t0 = time.time()
     conflicts, res_pairs, certs, qconf, dconf, fconf, st = S.run_checks(b.out, b.jobs)
@@ -2559,7 +2993,7 @@ def stage_norm_checks(b):
         conflicts, res_pairs = S.drop_repeats(conflicts), S.drop_repeats(res_pairs)
     typing = b.typing
     # 과태료 상한과 벌칙 대상은 법령 본문·별표에서 이미 본다(법령 빌드). 판례에 적힌 금액은 옛 판의 것이다 (#258)
-    fines = [] if b.doc else kfine.check_fines(b.laws, S.level_of, units)
+    fines = [] if b.doc else _fines(b, S, kfine)
     pens, pst = ([], Counter()) if b.doc else penalty_targets(os.path.join(b.out, "sem"), b.laws)
     print(f"[7 penalty] 벌칙이 인용한 같은 법 조·항 {pst.get('penalty_refs', 0)}개, 의무·금지 양상 없음 {len(pens)}"
           f" (형식화 실패로 보류 {pst.get('held_failed', 0)}, 다른 법령 등 범위 밖 {pst.get('out_of_scope', 0)}, 대상 없음 {pst.get('no_target', 0)})")
@@ -2596,7 +3030,101 @@ def stage_norm_checks(b):
                 "group_size": {str(k): v for k, v in st["group_size"].items()}, "capped_pairs": st["capped_pairs"],
                 # conflicts.jsonl 의 pair_group 과 conflict_groups.jsonl 이 같은 판인지 실행 단위로 남긴다 (#55 리뷰)
                 "conflict_group_schema": S.GROUP_SCHEMA})
-    json.dump(rep, open(b.path("coverage.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1, default=list)
+    json.dump(rep, open(b.path("coverage.json"), "w", encoding="utf-8", newline="\n"), ensure_ascii=False, indent=1, default=list)
+
+def _norm_checks_rust(b):
+    """stage_norm_checks 를 klaw-norm(run_checks + group_conflicts)과 klaw-emit checks(emit_checks)로.
+    충돌·해소 쌍 목록은 파이썬 메모리에 올리지 않는다: 건수와 집계는 check_stats.json, 큰 그룹 셋은 conflict_groups.jsonl
+    에서 읽는다. 파이썬 emit_checks 는 받은 dict 에 lean·cover 를 넣고, 그 뒤에 *.jsonl 을 쓰므로 그 키가 파일에 남는다.
+    그래서 klaw-emit 이 낸 고침(--mutations)을 같은 순서로 파일 줄에 넣는다. typing 은 문장층, fines 는 _fines(kfine 또는 klaw-num)가 만든다."""
+    import ksemcheck as S, time, kfine
+    t0 = time.time()
+    d = _rust_dir(b)
+    nd = os.path.join(d, "norm")
+    cmd = [b.rust["norm_checks"]["klaw-norm"], "check", "--shards", b.path("shards"), "--out", nd, "--jobs", _rust_jobs(b)]
+    if not b.a.no_lean:
+        cmd.append("--full")
+    _rust_run(cmd)
+    with open(os.path.join(nd, "check_stats.json"), encoding="utf-8") as fh:
+        st = json.load(fh)
+    typing = b.typing
+    fines = _fines(b, S, kfine)
+    if b.rust_penalty:  # klaw-sem 이 sem 단계에서 낸 penalty_targets (sem 폴더는 그 뒤 바뀌지 않는다)
+        with open(b.rust_penalty[0], encoding="utf-8") as fh:
+            pens = [json.loads(x) for x in fh]
+        with open(b.rust_penalty[1], encoding="utf-8") as fh:
+            pst = json.load(fh)
+    else:
+        pens, pst = penalty_targets(os.path.join(b.out, "sem"), b.laws)
+    print(f"[7 penalty] 벌칙이 인용한 같은 법 조·항 {pst.get('penalty_refs', 0)}개, 의무·금지 양상 없음 {len(pens)}"
+          f" (형식화 실패로 보류 {pst.get('held_failed', 0)}, 다른 법령 등 범위 밖 {pst.get('out_of_scope', 0)}, 대상 없음 {pst.get('no_target', 0)})")
+    print(f"[7 fine] 과태료 금액 {len(fines)}개 대조, 상한 초과 {sum(1 for f in fines if f['amount'] > f['cap'])}")
+    dump_jsonl(b.path("penalty_targets.jsonl"), pens)  # 파이썬은 끝에 쓰지만 내용은 같다. klaw-emit penalty 가 이 파일을 읽는다
+    cg = {tuple(k.split("/")): v for k, v in st["conflict_counts"].items()}
+    print(f"[7 check] 규범 충돌 후보 {st['conflicts']} (상한 초과로 개수만 센 쌍 {st['capped_pairs']}), "
+          f"기본 논리·배타 조건으로 해소 {st['resolved']}, 수치 불일치 {st['quantity_conflicts']}, 정의 불일치 {st['definition_conflicts']}, "
+          f"법률유보 후보 {len(typing)}, 기한 모순 {st['farkas_conflicts']}  ({time.time()-t0:.0f}초)")
+    for (g, k, sc), v in sorted(cg.items()):
+        print(f"        {g} {k} {sc}: {v}")
+    top = []  # sorted(cgroups, key=-members)[:3] 과 같다(안정 정렬: 같은 건수면 앞의 것)
+    with open(os.path.join(nd, "conflict_groups.jsonl"), encoding="utf-8") as fh:
+        for i, ln in enumerate(fh):
+            G = json.loads(ln)
+            top = sorted(top + [(-G["members"], i, G)], key=lambda t: t[:2])[:3]
+    print(f"        조문 쌍 그룹 {st['conflict_groups']}개" + (" (큰 순: " + ", ".join(
+        S.pair_label(G) for _, _, G in top) + ")" if st["conflict_groups"] else ""))
+    gsz = {int(k): v for k, v in st["group_size"].items()}
+    print("        그룹 크기 분포: " + ", ".join(f"≥{k}: {v}" for k, v in sorted(gsz.items())))
+    muts = {}
+    if not b.a.no_lean:
+        b.mods += json.loads(_rust_run([b.rust["norm_checks"]["klaw-emit"], "penalty", "--rows", b.path("penalty_targets.jsonl"),
+                                        "--out", b.out]))
+        ed = os.path.join(d, "emit_checks_in")
+        os.makedirs(ed, exist_ok=True)
+        for name, src in (("conflicts", "conflicts.full.jsonl"), ("certs", "certs.jsonl"), ("qconf", "quantity_conflicts.jsonl"),
+                          ("res_pairs", "resolved.full.jsonl"), ("farkas", "farkas_conflicts.jsonl")):
+            os.symlink(os.path.join(nd, src), os.path.join(ed, name + ".jsonl"))
+        _write_jsonl(os.path.join(ed, "typing.jsonl"), typing)
+        _write_jsonl(os.path.join(ed, "fines.jsonl"), fines)
+        mut = os.path.join(d, "mutations.jsonl")
+        res = json.loads(_rust_run([b.rust["norm_checks"]["klaw-emit"], "checks", "--in", ed, "--out", b.out, "--mutations", mut,
+                                    "--jobs", _rust_jobs(b)]))
+        b.mods += res["mods"]
+        print(f"        무모순 인증서 {res['certs_ok']}개 (원자가 많아 건너뜀 {res['certs_skipped']})")
+        print("        [7 check] Rust(klaw-norm, klaw-emit checks)로 검사하고 검사 Lean 을 씀")
+        with open(mut, encoding="utf-8") as fh:
+            for ln in fh:
+                name, i, kv = json.loads(ln)
+                muts.setdefault(name, {}).setdefault(i, {}).update(kv)  # 차례로 update 한 것과 키 자리·값이 같다
+    else:
+        print("        [7 check] Rust(klaw-norm)로 검사")
+    for name, rows in (("typing", typing), ("fines", fines)):
+        for i, kv in muts.get(name, {}).items():
+            rows[i].update(kv)
+    for name, fn in (("conflicts", "conflicts.jsonl"), ("res_pairs", "resolved.jsonl"), ("qconf", "quantity_conflicts.jsonl"),
+                     ("farkas", "farkas_conflicts.jsonl"), (None, "definition_conflicts.jsonl"), (None, "conflict_groups.jsonl")):
+        m = muts.get(name)
+        if not m:
+            os.replace(os.path.join(nd, fn), b.path(fn))
+            continue
+        with open(os.path.join(nd, fn), encoding="utf-8") as fi, open(b.path(fn), "w", encoding="utf-8") as fo:
+            for i, ln in enumerate(fi):
+                kv = m.get(i)
+                if kv:
+                    r = json.loads(ln)
+                    r.update(kv)
+                    ln = json.dumps(r, ensure_ascii=False) + "\n"
+                fo.write(ln)
+    dump_jsonl(b.path("typing.jsonl"), typing)
+    dump_jsonl(b.path("fines.jsonl"), fines)
+    rep = b.rep
+    rep.update({"conflicts": st["conflict_counts"], "resolved": st["resolved"],
+                "quantity_conflicts": st["quantity_conflicts"], "definition_conflicts": st["definition_conflicts"],
+                "typing_candidates": len(typing), "penalty_targets": pst, "group_size": st["group_size"], "capped_pairs": st["capped_pairs"],
+                "conflict_group_schema": S.GROUP_SCHEMA})
+    json.dump(rep, open(b.path("coverage.json"), "w", encoding="utf-8", newline="\n"), ensure_ascii=False, indent=1, default=list)
+    if st.get("qual_order_ambiguous"):
+        print(f"        [주의] 한정어 순서가 갈리는 해소 쌍 {st['qual_order_ambiguous']}개 (Rust klaw-norm 은 처음 나온 순서, 파이썬은 집합 순서: #202)")
 
 def stage_shards(b):
     """[emit] 샤드: 생성 모듈을 SHARD_MODS 개씩 묶는다. 샤드마다 공리 감사를 따로 돌리므로 한 모듈이 환경 전체를
@@ -2604,6 +3132,12 @@ def stage_shards(b):
     if b.a.no_lean:
         return
     mods = b.mods
+    if "shards" in b.rust:
+        mp = _write_jsonl(os.path.join(_rust_dir(b), "mods.json"), [mods])
+        shards = json.loads(_rust_run([b.rust["shards"]["klaw-emit"], "shards", "--mods", mp, "--out", b.out]))
+        print("[emit] Rust(klaw-emit shards)로 샤드를 씀")
+        print(f"[emit] Lean 모듈 {len(mods)}개, 샤드 {len(shards)}개 → {os.path.join(b.out, 'lean')}  (lake build 로 커널 검사, 바뀐 모듈만 다시 빌드)")
+        return
     core = [m for m in mods if m in ("KLawC.Core", "KLawC.Theories")]
     rest = [m for m in mods if m not in core]
     shards = []
@@ -2624,7 +3158,7 @@ def stage_state(b):
     if getattr(b, "sem_errors", None):  # 실패한 법령이 있으면 다음 증분이 "변경 없음"으로 건너뛰지 않게 남기지 않는다(#299)
         return
     tmp_st = f"{b.state_path}.{os.getpid()}.tmp"  # 쓰다 죽어도 반쪽 state.json 이 남지 않게(#300)
-    with open(tmp_st, "w", encoding="utf-8") as sf:
+    with open(tmp_st, "w", encoding="utf-8", newline="\n") as sf:
         json.dump(b.cur_state, sf, ensure_ascii=False)
     os.replace(tmp_st, b.state_path)
 
@@ -2660,7 +3194,7 @@ def run_build(b, stages=STAGES):
         st = {"stages": rows, "stopped_at": stopped,
               "completed": stopped is not None or len(b.timings) == len(stages),
               "running": running, "cgroup_limit": kmem.cgroup_limit()}
-        with open(p + ".tmp", "w", encoding="utf-8") as f:
+        with open(p + ".tmp", "w", encoding="utf-8", newline="\n") as f:
             json.dump(st, f, ensure_ascii=False, indent=1)
         os.replace(p + ".tmp", p)
 
@@ -2678,6 +3212,10 @@ def run_build(b, stages=STAGES):
                 stopped = name
                 break
     finally:
+        if getattr(b, "rust_tmp", None):
+            import shutil
+            shutil.rmtree(b.rust_tmp, ignore_errors=True)
+            b.rust_tmp = b.rust_laws = None
         save(running=current)  # 예외로 끝나면 그 단계 이름이 남는다
     return stopped
 

@@ -539,7 +539,7 @@ def emit(tables, out, write_if_changed):
 
 def run(laws, out, write_if_changed=None):
     tables = scan(laws)
-    with open(os.path.join(out, "brackets.jsonl"), "w", encoding="utf-8") as fo:
+    with open(os.path.join(out, "brackets.jsonl"), "w", encoding="utf-8", newline="\n") as fo:
         for t in tables:
             fo.write(json.dumps(t, ensure_ascii=False) + "\n")
     mods = emit(tables, out, write_if_changed) if write_if_changed else []

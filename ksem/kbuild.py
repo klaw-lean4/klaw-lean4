@@ -20,8 +20,14 @@ up(대상) 의 정의:
 결과는 klawc.py all 과 같은 파일이고, 실행 기록은 OUT/build_status.json 에 남는다.
 같은 OUT 을 두 실행이 동시에 쓰지 않도록 OUT/.kbuild.lock 을 잡는다(다른 OUT 은 동시에 돌아도 된다).
 """
-import argparse, glob, hashlib, itertools, shutil, fcntl, json, os, pickle, re, subprocess, sys, tempfile, time
+import argparse, glob, hashlib, itertools, shutil, json, os, pickle, re, subprocess, sys, tempfile, time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+    import msvcrt
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -150,6 +156,15 @@ def load_bases(base):
     return sorted(edges), meta, own, args
 
 
+def _state_files_sha_ok(path):
+    """state.json 의 files_sha256 이 쓸 만한가 (해석 실패·법령ID 중복이 있던 빌드는 비운다)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return bool(json.load(f).get("files_sha256"))
+    except Exception:
+        return False
+
+
 def load_base(base):
     """전체 빌드 출력(state.json, _parse_cache.pkl)에서 간선, 문서 메타(파일 포함), 검사 대상이던 ID, 그 빌드의 인자를 읽는다.
     인자는 klawc args_sig: [판, raw, part, context, date, eff_date, detc, no_lean, no_sem, np_layer]."""
@@ -157,7 +172,8 @@ def load_base(base):
     sp = os.path.join(base, "state.json")
     if not os.path.exists(sp):
         raise SystemExit(f"{sp} 이 없습니다. 먼저 full 로 전체 빌드를 돌리세요")
-    st = json.load(open(sp, encoding="utf-8"))
+    with open(sp, encoding="utf-8") as fh:
+        st = json.load(fh)
     sha_to_id = {h: i for i, h in st["sha256"].items()}
     sig = st.get("args_sig") or []
     fsha = st.get("files_sha256")
@@ -170,20 +186,30 @@ def load_base(base):
         if not files:
             raise SystemExit(f"{sp} 에 files_sha256 이 없고 원문 디렉터리도 찾지 못했습니다 ({dirs})")
         print(f"[kbuild] 기준 빌드에 files_sha256 이 없어(해석 실패나 법령ID 중복) 원문 {len(files)}개의 해시를 다시 셉니다", flush=True)
-        fsha = {}
-        for f in files:
-            with open(f, "rb") as fh:
-                fsha[f] = hashlib.sha256(fh.read()).hexdigest()
+        def _hash_one(path):
+            with open(path, "rb") as fh:
+                return hashlib.sha256(fh.read()).hexdigest()
+        io_w = min(16, (os.cpu_count() or 4) * 2)
+        if len(files) >= 32 and io_w > 1:
+            with ThreadPoolExecutor(max_workers=io_w) as ex:
+                fsha = dict(zip(files, ex.map(_hash_one, files)))
+        else:
+            fsha = {f: _hash_one(f) for f in files}
     id_file = {}
     for f, h in fsha.items():
         if h in sha_to_id and sha_to_id[h] not in id_file:
             id_file[sha_to_id[h]] = f
     meta = {}
     pc = os.path.join(base, "_parse_cache.pkl")
+    if not os.path.exists(pc):  # 조각 빌드는 OUT/ordin/_parse_cache.pkl 하나를 함께 쓴다
+        shared_pc = os.path.join(os.path.dirname(os.path.abspath(base)), "_parse_cache.pkl")
+        if os.path.exists(shared_pc):
+            pc = shared_pc
     pdata = {}
     if os.path.exists(pc):
         try:
-            ver, pdata = pickle.load(open(pc, "rb"))
+            with open(pc, "rb") as fh:
+                ver, pdata = pickle.load(fh)
             if ver != klawc._PARSE_CACHE_VER:
                 pdata = {}
         except Exception:
@@ -191,8 +217,8 @@ def load_base(base):
     for i, f in id_file.items():
         h = fsha[f]
         if h in pdata:
-            _, name, skel, full = pdata[h]
-            kind = (skel or full or {}).get("kind", "")
+            _, name, skel = pdata[h]
+            kind = (skel or {}).get("kind", "")
         else:  # 캐시 판이 다르면 머리만 다시 읽는다
             l = klawc.parse_law_xml(f, is_ctx=True)
             name, kind = l["name"], l["kind"]
@@ -204,24 +230,69 @@ def load_base(base):
     return st["edges"], meta, own, base_args
 
 
+def _acquire_lock(lock_path):
+    fh = open(lock_path, "a+b")
+    try:
+        if fcntl is not None:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+    except (BlockingIOError, OSError):
+        fh.close()
+        raise SystemExit(f"{os.path.dirname(lock_path)} 에서 다른 빌드가 돌고 있습니다(.kbuild.lock). 다른 --out 을 쓰거나 끝나기를 기다리세요")
+    return fh
+
+
+def _release_lock(fh):
+    if fh is None:
+        return
+    try:
+        if fcntl is not None:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+        else:
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass
+    finally:
+        fh.close()
+
+
+def _link_or_copy(src, dst):
+    try:
+        os.symlink(src, dst)
+        return
+    except OSError:
+        pass
+    try:
+        os.link(src, dst)
+        return
+    except OSError:
+        pass
+    shutil.copy2(src, dst)
+
+
 # ---------------------------------------------------------------- 실행
 class Run:
     """한 OUT 에 대한 실행 기록과 잠금."""
     def __init__(self, out, mode, info):
         os.makedirs(out, exist_ok=True)
         self.out = out
-        self.lock = open(os.path.join(out, ".kbuild.lock"), "w")
-        try:
-            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise SystemExit(f"{out} 에서 다른 빌드가 돌고 있습니다(.kbuild.lock). 다른 --out 을 쓰거나 끝나기를 기다리세요")
+        self.lock = _acquire_lock(os.path.join(out, ".kbuild.lock"))
         self.status = {"mode": mode, **info, "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "steps": [], "result": "running"}
-        self.save()
+        try:
+            self.save()
+        except BaseException:
+            _release_lock(self.lock)
+            self.lock = None
+            raise
 
     def save(self):
         p = os.path.join(self.out, "build_status.json")
         tmp = p + ".tmp"
-        json.dump(self.status, open(tmp, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(self.status, fh, ensure_ascii=False, indent=1)
         os.replace(tmp, p)
 
     def step(self, name, cmd, cwd=None, before=()):
@@ -243,15 +314,79 @@ class Run:
             self.finish(f"failed: {name} (rc {rc})")
             raise SystemExit(rc)
 
-    def finish(self, result="ok"):
-        self.status["result"] = result
-        self.status["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    def steps_parallel(self, specs, max_workers=2):
+        """독립된 단계 [(name, cmd, cwd), ...] 을 동시에 돌린다.
+        build_status.json 의 steps 기록은 입력 순서대로 결정적으로 남긴다.
+        max_workers <= 1 이거나 KLAW_DAG=0 이면 기존 순차 step 과 똑같이 돈다."""
+        if max_workers <= 1 or len(specs) <= 1 or os.environ.get("KLAW_DAG", "").strip() == "0":
+            for name, cmd, cwd in specs:
+                self.step(name, cmd, cwd=cwd)
+            return
+        w = min(max_workers, len(specs))
+        for name, cmd, _ in specs:
+            print(f"[kbuild] {name} (병렬 {w}): {' '.join(cmd)}", flush=True)
+        def _run_one(spec):
+            name, cmd, cwd = spec
+            t0 = time.time()
+            rc = subprocess.call(cmd, cwd=cwd)
+            return {"name": name, "cmd": cmd, "rc": rc, "seconds": round(time.time() - t0, 1)}
+        with ThreadPoolExecutor(max_workers=w) as ex:
+            recs = list(ex.map(_run_one, specs))
+        failed = None
+        for rec in recs:
+            self.status["steps"].append(rec)
+            if rec["rc"] != 0 and failed is None:
+                failed = rec
         self.save()
-        print(f"[kbuild] {result}", flush=True)
+        if failed is not None:
+            self.finish(f"failed: {failed['name']} (rc {failed['rc']})")
+            raise SystemExit(failed["rc"])
+
+    def finish(self, result="ok"):
+        try:
+            self.status["result"] = result
+            self.status["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+            self.save()
+            print(f"[kbuild] {result}", flush=True)
+        finally:
+            _release_lock(self.lock)
+            self.lock = None
 
 
-def klawc_cmd(raw, out, a, context=(), extra=()):
-    cmd = [sys.executable, os.path.join(HERE, "klawc.py"), "all", "--raw", ",".join(raw), "--out", out]
+def _find_driver_bin():
+    root = os.path.dirname(HERE)
+    exe = "klaw-build.exe" if os.name == "nt" else "klaw-build"
+    for cand in (
+        os.path.join(root, "rust", "target", "release", exe),
+        os.path.join(root, "rust", "klaw-build", "target", "release", exe),
+    ):
+        if os.path.isfile(cand) and (os.name == "nt" or os.access(cand, os.X_OK)):
+            return cand
+    return None
+
+
+def rust_driver():
+    """klawc.py all 대신 Rust 구동기(rust/klaw-build)를 쓸지 (#180). 쓰면 실행 파일 경로, 아니면 None.
+    기본은 Rust 구동기가 빌드되어 있으면 쓴다. KLAW_DRIVER=rust 면 늘 쓰고(없으면 멈춤),
+    KLAW_DRIVER=python 이거나 KLAW_RUST 가 명시적으로 꺼져 있으면(빈 값·0·none) 파이썬을 쓴다."""
+    mode = os.environ.get("KLAW_DRIVER", "").strip()
+    if mode not in ("", "rust", "python"):
+        raise SystemExit(f"KLAW_DRIVER={mode}: rust 또는 python 이어야 합니다")
+    if mode == "python":
+        return None
+    drv = _find_driver_bin()
+    if mode == "rust":
+        if not drv:
+            raise SystemExit("KLAW_DRIVER=rust: 실행 파일이 없습니다. rust/ 에서 cargo build --release 를 먼저 하세요")
+        return drv
+    if "KLAW_RUST" in os.environ and os.environ.get("KLAW_RUST", "").strip().lower() in ("", "0", "none"):
+        return None
+    return drv
+
+
+def klawc_cmd(raw, out, a, context=(), extra=(), driver=None):
+    head = [driver, "all", "--python", sys.executable] if driver else [sys.executable, os.path.join(HERE, "klawc.py"), "all"]
+    cmd = head + ["--raw", ",".join(raw), "--out", out]
     if context:
         cmd += ["--context", ",".join(context)]
     if a.jobs:
@@ -340,6 +475,8 @@ def clear_stale_ordin(ordin_out, shards):
             if name not in shards:
                 shutil.rmtree(p)
         elif shards:
+            if name == "_parse_cache.pkl":  # 조각들이 함께 쓰는 파스 캐시는 남긴다
+                continue
             if os.path.isdir(p) and not os.path.islink(p):
                 shutil.rmtree(p)
             else:
@@ -352,8 +489,14 @@ def stage_ordin_shards(ordin, out, limit):
     if limit <= 0 or len(files) <= limit:
         return []
     by_region = defaultdict(list)
-    for f in files:
-        by_region[ordin_region(f)].append(f)
+    io_w = min(16, (os.cpu_count() or 4) * 2)
+    if len(files) >= 64 and io_w > 1:
+        with ThreadPoolExecutor(max_workers=io_w) as ex:
+            regs = list(ex.map(ordin_region, files))
+    else:
+        regs = [ordin_region(f) for f in files]
+    for f, reg in zip(files, regs):
+        by_region[reg].append(f)
     parts = ordin_shards(by_region, limit)
     stage = os.path.join(out, "ordin-stage")
     shutil.rmtree(stage, ignore_errors=True)
@@ -367,11 +510,20 @@ def stage_ordin_shards(ordin, out, limit):
     return dirs
 
 
+def _run_steps(run, specs, max_workers=2):
+    fn = getattr(run, "steps_parallel", None)
+    if fn is not None:
+        fn(specs, max_workers=max_workers)
+    else:
+        for name, cmd, cwd in specs:
+            run.step(name, cmd, cwd=cwd)
+
+
 def doc_steps(run, a, snap, law_dirs, law_out, extra):
     """법령 아닌 원문(헌재·판례·해석례·심판례·조약·별표)을 같은 파이프라인으로 (#258). 법령을 문맥으로 주고 법령 빌드의 규범과 맞댄다.
     별표·서식의 본문은 법령 XML 안에 있으므로 licbyl 은 법령 원문을 읽는다. 문맥과 경로가 겹치지 않게 심볼릭 링크로 준다."""
     import kdocs
-    outs = []
+    specs, outs = [], []
     for kind in kdocs.KINDS:
         if kind == "licbyl":
             if not os.path.isdir(os.path.join(snap, kind)):
@@ -386,8 +538,12 @@ def doc_steps(run, a, snap, law_dirs, law_out, extra):
         if not raw:
             continue
         o = os.path.join(a.out, kind)
-        run.step(f"doc {kind}", klawc_cmd([raw], o, a, context=law_dirs, extra=extra + ["--doc", kind, "--norms-from", law_out]))
+        specs.append((f"doc {kind}", klawc_cmd([raw], o, a, context=law_dirs, extra=extra + ["--doc", kind, "--norms-from", law_out]), None))
         outs.append(o)
+    if specs:
+        jobs = a.jobs or os.cpu_count() or 1
+        doc_w = 1 if a.jobs == 1 else min(len(specs), max(1, jobs // 2))
+        _run_steps(run, specs, max_workers=doc_w)
     return outs
 
 
@@ -426,9 +582,11 @@ def cmd_full(a):
         print(json.dumps(plan, ensure_ascii=False, indent=1))
         return
     run = Run(a.out, "full", plan)
-    audit_command = [
+    from klawc import rust_stages
+    audit_bin = rust_stages().get("audit", {}).get("klaw-audit")  # KLAW_RUST 에 audit 가 있으면 Rust 판 (#180)
+    audit_command = ([audit_bin, "--python", sys.executable, "--ksem", HERE] if audit_bin else [
         sys.executable,
-        os.path.join(HERE, "source_audit.py"),
+        os.path.join(HERE, "source_audit.py")]) + [
         "--snap",
         snap,
         "--out",
@@ -448,11 +606,17 @@ def cmd_full(a):
     if trty:
         audit_command += ["--semantic-scope", CORPUS_TRTY]
     textra = ["--trty", trty] if trty else []
-    run.step("all-source-xml-audit", audit_command)
     law_out = os.path.join(a.out, "law")
-    run.step("law+admrul", klawc_cmd(law_dirs, law_out, a, extra=extra + (["--detc", detc] if detc else [])
-                                                  + (["--cases", ",".join(cases)] if cases else []) + textra
-                                                  + (["--trty-norms"] if trty else [])))  # 조약 형식화는 법률 빌드에서 한 번만
+    drv = rust_driver()
+    law_extra = (extra + (["--detc", detc] if detc else [])
+                 + (["--cases", ",".join(cases)] if cases else []) + textra
+                 + (["--trty-norms"] if trty else []))  # 조약 형식화는 법률 빌드에서 한 번만
+    # all-source-xml-audit 과 law+admrul 은 서로 다른 출력 파일을 쓰므로 독립 병렬 실행 가능
+    top_w = 1 if a.jobs == 1 else 2
+    _run_steps(run, [
+        ("all-source-xml-audit", audit_command, None),
+        ("law+admrul", klawc_cmd(law_dirs, law_out, a, extra=law_extra, driver=drv), None),
+    ], max_workers=top_w)
     ordin_outs = []
     if ordin and not a.law_only:
         # 자치법규가 많으면 시·도 묶음 조각마다 따로 돈다. 다른 조각은 문맥(--context)으로 주어 조각 사이 인용도 풀린다.
@@ -462,14 +626,25 @@ def cmd_full(a):
             clear_stale_ordin(os.path.join(a.out, "ordin"), [os.path.basename(d) for d in shard_dirs])
         if shard_dirs:
             run.status["ordin_shards"] = [os.path.basename(d) for d in shard_dirs]
+            # 조각들은 같은 원문 집합을 서로 문맥으로 준다. 파스 캐시 하나를 함께 쓰고, 앞 조각이 방금 계산한
+            # 원문 해시(state.json)를 다음 조각에 넘겨 문맥 법령을 다시 읽지도 않게 한다 (#328).
+            shared_pcache = os.path.join(a.out, "ordin", "_parse_cache.pkl")
+            os.makedirs(os.path.dirname(shared_pcache), exist_ok=True)
+            prev_state = None
             for d in shard_dirs:
                 o = os.path.join(a.out, "ordin", os.path.basename(d))
                 ctx = law_dirs[:1] + [x for x in shard_dirs if x != d]
-                run.step(f"ordin {os.path.basename(d)}", klawc_cmd([d], o, a, context=ctx, extra=extra + textra))
+                shard_extra = extra + textra + ["--parse-cache", shared_pcache]
+                if prev_state:
+                    shard_extra += ["--files-sha", prev_state]
+                run.step(f"ordin {os.path.basename(d)}", klawc_cmd([d], o, a, context=ctx, extra=shard_extra, driver=drv))
                 ordin_outs.append(o)
+                st = os.path.join(o, "state.json")
+                if os.path.exists(st) and _state_files_sha_ok(st):
+                    prev_state = st
         else:
             o = os.path.join(a.out, "ordin")
-            run.step("ordin", klawc_cmd([ordin], o, a, context=law_dirs[:1], extra=extra + textra))
+            run.step("ordin", klawc_cmd([ordin], o, a, context=law_dirs[:1], extra=extra + textra, driver=drv))
             ordin_outs.append(o)
     doc_outs = doc_steps(run, a, snap, law_dirs, law_out, extra) if getattr(a, "docs", True) else []
     if a.lake and not a.no_lean:
@@ -512,9 +687,9 @@ def cmd_slice(a):
             os.makedirs(d)
             for k, i in enumerate(sorted(ids)):
                 f = os.path.abspath(meta[i]["file"])
-                os.symlink(f, os.path.join(d, f"{k:06d}_{os.path.basename(f)}"))
+                _link_or_copy(f, os.path.join(d, f"{k:06d}_{os.path.basename(f)}"))
         extra = (["--date", date] if date else []) + (["--detc", detc] if detc else [])
-        run.step("slice", klawc_cmd([raw_d], os.path.join(a.out, "build"), a, context=[ctx_d] if ctx else (), extra=extra))
+        run.step("slice", klawc_cmd([raw_d], os.path.join(a.out, "build"), a, context=[ctx_d] if ctx else (), extra=extra, driver=rust_driver()))
     finally:
         shutil.rmtree(stage, ignore_errors=True)
     if a.lake and not a.no_lean:
