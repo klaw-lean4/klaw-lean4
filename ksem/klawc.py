@@ -56,10 +56,14 @@ def fold_index(byname_id):
         groups.setdefault(name_key(n), []).append(i)
     return {k: v[0] for k, v in groups.items() if len(set(v)) == 1}
 
-def lookup_law(byname_id, fold_id, name):
-    """정확한 이름이 먼저, 없으면 가운뎃점을 맞춘 키(겹치지 않을 때만). 이미 이어지던 인용의 dst 는 그대로다."""
+def lookup_law(byname_id, fold_id, name, src_org="", byname_orgs=None):
+    """정확한 이름이 먼저, 없으면 가운뎃점을 맞춘 키(겹치지 않을 때만). 이미 이어지던 인용의 dst 는 그대로다.
+    같은 이름의 문서가 여럿이고 기관/지자체(org)가 있으면 같은 org의 유일한 문서로만 푼다(#239)."""
     if not name:
         return None
+    if byname_orgs and name in byname_orgs:
+        same = [i for i, o in byname_orgs[name] if src_org and o == src_org]
+        return same[0] if len(same) == 1 else None
     i = byname_id.get(name)
     return i if i is not None else fold_id.get(name_key(name))
 
@@ -408,9 +412,22 @@ _LAW_SUF_RX = re.compile(r"(?:법|법률|령|규칙|규정|조례)$")
 _LAW_ONLY_SUF_RX = re.compile(r"(?:법|법률)$")
 _AMEND_TEXT_RX = re.compile(r"다음과\s*같이\s*개정한다|일부개정|전부개정")
 _AMEND_TAIL_RX = re.compile(r"일부개정법률\s*$|개정법률\s*$")
-_EXT_LAW_RX = re.compile(r"(?:^|[^가-힣])(?!이법$)[가-힣ㆍ·]{2,}(?:법|법률|령|규칙|규정)\s*$")
+_EXT_LAW_RX = re.compile(
+    r"(?:(?:^|[^가-힣])[가-힣ㆍ·]{2,}(?:법|법률|령|규칙|규정|의정서|협약|협정|헌장|정관|세칙|지침|요령)"
+    r"|(?:^|[^가-힣])(?:학칙|강령))\s*$"
+)
+_SELF_DOC_TAIL_RX = re.compile(r"(?:^|[^가-힣])이\s*(?:법|영|규칙|조례|요령|지침|규정|세칙|강령|학칙)\s*$")
+_ALIAS_PAREN_TAIL_RX = re.compile(r"\s*\(\s*이하[^)]{0,40}\)\s*(?:중\s*)?$")
 _RANGE_GAP_RX = re.compile(r"부터|내지")
 _SENT_DA_SPLIT_RX = re.compile(r"다\.\s")
+
+def is_ext_law_before(text, pos):
+    """조문 인용 바로 앞이 카탈로그 밖 외부 법령·문서 이름인지 판정 (#265)."""
+    win = text[max(0, pos - 60): pos]
+    win = _ALIAS_PAREN_TAIL_RX.sub("", win)
+    if _SELF_DOC_TAIL_RX.search(win):
+        return False
+    return bool(_EXT_LAW_RX.search(win))
 
 def alt_laws(text, pos, named, own):
     """「」 없이 쓴 조문 인용의 다른 읽기: 같은 문장 앞쪽에 이름이 나온 다른 법령들 (가까운 것부터).
@@ -430,24 +447,30 @@ def alt_laws(text, pos, named, own):
 # 조사가 붙은 꼴('…기준의 제1조', '…지침에 따른 제1조')은 일부러 받지 않는다: 오탐을 막는 쪽이다 (#59 리뷰)
 _ADM_SUF_RX = re.compile(r"(?:지침|기준|고시|요령|지시|세칙|훈령|예규)$")
 
-def bare_law_before(byname, text, pos, alias=None, dup=()):
+def bare_law_before(byname, text, pos, alias=None, dup=(), fold_id=None):
     """「」 없이 쓴 법령명: '민사소송법 제122조'. 앞쪽 단어들의 가장 긴 접미사가 알려진 법령명이면 그 법.
+    이름 뒤 '(이하 …)' 괄호는 건너뛰고, 가운뎃점 정규화(fold_id)도 함께 본다 (#265).
     dup: 말뭉치에서 둘 이상의 문서가 쓰는 이름. 행정규칙 이름 분기는 이 이름을 고르지 않는다(어느 문서인지 모름, #59 리뷰)."""
+    scan_pos = pos
+    am = _ALIAS_PAREN_TAIL_RX.search(text, max(0, pos - 55), pos)
+    if am:
+        scan_pos = am.start()
     # 가운뎃점만 있는 낱말은 빈 낱말이 되므로 뺀다. 남기면 '…지침 ㆍ 제12조'가 이웃으로 판정된다 (#89 리뷰)
-    spans = [(mm.start(), mm.end(), w) for mm in _KOR_WORD_RX.finditer(text, max(0, pos - 60), pos)
+    spans = [(mm.start(), mm.end(), w) for mm in _KOR_WORD_RX.finditer(text, max(0, scan_pos - 60), scan_pos)
              if (w := mm.group(0).strip("ㆍ·"))]
     if spans and spans[-1][2] == "중":
         spans = spans[:-1]
     words = [w for _, _, w in spans]
-    adjacent = bool(spans) and not text[spans[-1][1]: pos].strip()  # 마지막 낱말 끝과 조문 사이가 공백뿐
+    adjacent = bool(spans) and not text[spans[-1][1]: scan_pos].strip()  # 마지막 낱말 끝과 조문(또는 괄호) 사이가 공백뿐
     for k in range(min(8, len(words)), 0, -1):
         cand = "".join(words[-k:])
-        if cand in byname and _LAW_SUF_RX.search(cand):
+        in_cat = cand in byname or (fold_id is not None and name_key(cand) in fold_id)
+        if in_cat and _LAW_SUF_RX.search(cand):
             return cand
         if alias and cand in alias:
             return alias[cand]
         # 별칭 뒤에 둔다: 별칭과 겹치면 예전처럼 별칭이 이긴다 (#59 리뷰)
-        if adjacent and cand in byname and _ADM_SUF_RX.search(cand):
+        if adjacent and in_cat and _ADM_SUF_RX.search(cand):
             return None if cand in dup else cand
     return None
 HEADING = re.compile(r"^\s*제\d+조(?:의\d+)?(?:\([^)]*\))?")
@@ -487,6 +510,7 @@ ADDENDA_BEFORE = re.compile(r"부칙\s*(?:\([^)]{0,40}\)\s*)?$")
 LIST_GAP = re.compile(r"^\s*(?:(?:및|또는|·|ㆍ|,|부터|까지|에서|내지|와|과|이나|나|그리고)\s*){0,6}$")
 REL_PI = re.compile(r"(?P<same>(?:같은|이|동)\s?(?:조|항)\s*)?(?:제(?P<p>\d+)항(?:\s*제(?P<i>\d+)호(?:의(?P<ib>\d+))?(?:\s*(?P<m1>[가나다라마바사아자차카타파하])목)?)?|(?<![\d항])제(?P<i2>\d+)호(?:의(?P<ib2>\d+))?(?:\s*(?P<m2>[가나다라마바사아자차카타파하])목)?)(?!\s*(?:의\s*\d+\s*)?(?:서식|증|표))")
 # '별지 제3호서식', '법률 제12345호', '고시 제2020-1호' 같은 문서 번호는 조문 인용이 아니다
+_FRAG_TOK_RX = re.compile(r"본문|단서|전단|후단|각\s?호\s?외의\s?부분|\s*\([^)]{0,80}\)")
 NOT_REL_BEFORE = re.compile(r"(?:같은\s?표|비고|전조|전항|전호|별표\s*\d+(?:의\d+)?|부칙|별지|별표|서식|법률|령|규칙|고시|훈령|예규|조례|공고|지침|규정|결정|사건|등록|허가|면허|번호)\s*$")
 
 # 조약 본문에서 다른 조약의 조: '헌장 제3조', '빈 협약 제5조'. '이 협약 제5조'·'본 협정 제5조' 는 자기 조다 (#258)
@@ -504,15 +528,16 @@ def _init_resolve_worker(ctx):
     _RESOLVE_CTX = ctx
 
 def _resolve_one_law(l):
-    byname_id, live_labels, dup_names, fold_id = _RESOLVE_CTX
+    byname_id, live_labels, dup_names, fold_id, byname_orgs = _RESOLVE_CTX
     refs, deleg, junyong = [], [], []
     lid = l["id"]
     lname = l["name"]
+    src_org = l.get("org", "")
     # 법령 아닌 원문 (#258): 별표의 '제8조'·'이 영' 은 딸린 법령의 것이고(own_name), 판례의 '제3조'·'이 법' 은 어느 법인지 모른다('').
     doc = l.get("doc", "")
     own_name = l.get("own_name", lname)
     own = norm(own_name)
-    own_id = lookup_law(byname_id, fold_id, own) if "own_name" in l else lid
+    own_id = lookup_law(byname_id, fold_id, own, src_org, byname_orgs) if "own_name" in l else lid
 
     def mkref(code, pno, ino, text, m0, m1, target, art, para, item, mok=0):
         if item // 1000 > 300 or para > 100 or art // 1000 > 2000:
@@ -520,7 +545,7 @@ def _resolve_one_law(l):
         ref = {"src": lid, "src_name": lname, "src_art": code, "src_para": pno, "src_item": ino,
                "dst_name": target, "dst_art": art, "dst_para": para, "dst_item": item, "dst_mok": mok,
                "quote": text[max(0, m0 - 30): m1 + 30],
-               "dst": own_id if target == own else lookup_law(byname_id, fold_id, target)}
+               "dst": own_id if target == own else lookup_law(byname_id, fold_id, target, src_org, byname_orgs)}
         if doc == "trty" and mok and not item:
             ref["dst_item"], ref["dst_mok"] = mok * 1000, 0  # 조약의 '가.' 는 항 바로 아래의 호 자리다
         refs.append(ref)
@@ -567,7 +592,7 @@ def _resolve_one_law(l):
             if ADDENDA_BEFORE.search(text[max(0, m_start - 50): m_start]) or _AMEND_TAIL_RX.search(text[max(0, m_start - 20): m_start]):
                 spans.append((m_start, m_end, None, 0, 0)); prev_end = None
                 continue
-            bare = None if (lawname or rel) else bare_law_before(byname_id, text, m_start, alias, dup_names)
+            bare = None if (lawname or rel) else bare_law_before(byname_id, text, m_start, alias, dup_names, fold_id)
             rel_paren = None
             in_qparen = qparen_end is not None and m_start < qparen_end
             qparen_end = None
@@ -581,7 +606,7 @@ def _resolve_one_law(l):
                 # 한계: 괄호 안에 관계어 없이 X 가 아닌 조가 섞이면 그 조도 X 로 간다(원문만으로 가를 수 없음, 시험 _qm 에 고정)
                 # 이 경로가 bare_law_before 결과보다 우선한다(시험 _qr2)
                 pm = _QUOTED_PAREN_RX.search(text, max(0, m_start - _QUOTED_PAREN_WIN), m_start)
-                if pm and lookup_law(byname_id, fold_id, norm(pm.group(1))) is not None:
+                if pm and lookup_law(byname_id, fold_id, norm(pm.group(1)), src_org, byname_orgs) is not None:
                     bare = norm(pm.group(1))
                     qparen_end = text.find(")", m_end)
                     qparen_end = None if qparen_end < 0 else qparen_end
@@ -636,14 +661,14 @@ def _resolve_one_law(l):
                     target = last_explicit
                 else:
                     target = par.get(r)
-                    if target is not None and (lookup_law(byname_id, fold_id, target) is None or (r == "법" and not _LAW_ONLY_SUF_RX.search(target))):
+                    if target is not None and (lookup_law(byname_id, fold_id, target, src_org, byname_orgs) is None or (r == "법" and not _LAW_ONLY_SUF_RX.search(target))):
                         target = None
                     if target is None:
                         prev_end, prev_target = m_end, None
                         spans.append((m_start, m_end, None, 0, 0))
                         continue
                     last_explicit = target
-            elif _EXT_LAW_RX.search(text[max(0, m_start - 30): m_start]):
+            elif is_ext_law_before(text, m_start):
                 spans.append((m_start, m_end, None, 0, 0)); prev_end, prev_target = m_end, None
                 continue
             elif prev_end is not None and LIST_GAP.match(REL_TOK.sub("", text[prev_end: m_start])):
@@ -695,7 +720,8 @@ def _resolve_one_law(l):
                 ref["alts"] = alt_laws(text, m_start, named, own)
             elif paren_amb:
                 ref["alts"], ref["amb"] = [own], "paren_list"
-            spans.append((m_start, m_end, target, ref["dst_art"], ref["dst_para"]))
+            spans.append((m_start, m_end, target, ref["dst_art"], ref["dst_para"],
+                          "i" if m.group("i") else ("p" if m.group("p") else "a")))
             tail_jun = text[m_end: m_end + 300]
             is_jun = bool(doc not in kdocs.CASE and ref["dst"] and "준용" in tail_jun and not in_paren(text, m_start)
                           and JUNYONG_OBJ.match(tail_jun))
@@ -749,7 +775,10 @@ def _resolve_one_law(l):
             for an in anchors:
                 if an[1] <= m_start and (prev is None or an[1] > prev[1]):
                     prev = an
-            chained = prev is not None and LIST_GAP.match(masked[prev[1]: m_start])
+            gap = masked[prev[1]: m_start] if prev is not None else ""
+            chained = prev is not None and (bool(LIST_GAP.match(gap)) or (
+                bool(LIST_GAP.match(_FRAG_TOK_RX.sub("", gap)))
+                and len(prev) > 5 and prev[5] == ("p" if m.group("p") else "i")))
             tgt, art = own, code
             own_para0 = False
             same = (m.group("same") or "").replace(" ", "")
@@ -776,7 +805,7 @@ def _resolve_one_law(l):
                     para = pno if own_items.get((code, pno)) else 0
                     own_para0 = pno == 0 and bool(own_items.get((code, 0)))
                 if not para and not own_para0:
-                    anchors.append((m_start, m_end, tgt, art, 0))
+                    anchors.append((m_start, m_end, tgt, art, 0, "i"))
                     continue
             if tgt is None:
                 anchors.append((m_start, m_end, None, 0, para)); continue
@@ -786,7 +815,7 @@ def _resolve_one_law(l):
                 r["relative"] = True
                 if prev is not None and (prev[0], prev[1]) in bare_spans:
                     r["bare"] = True
-            anchors.append((m_start, m_end, tgt, art, para))
+            anchors.append((m_start, m_end, tgt, art, para, "p" if m.group("p") and not m.group("i") else "i"))
         for m in () if doc in kdocs.CASE else DELEG.finditer(text0):
             deleg.append({"law": lid, "law_name": lname, "art": code, "para": pno, "to": m.group(1),
                           "quote": text[max(0, m.start() - 40): m.end() + 10]})
@@ -794,11 +823,18 @@ def _resolve_one_law(l):
 
 def resolve(laws, jobs=None):
     byname_id = {norm(l["name"]): l["id"] for l in laws}
+    byname_all = {}
+    for l in laws:
+        byname_all.setdefault(norm(l["name"]), []).append((l["id"], l.get("org", "")))
+    byname_orgs = {n: v for n, v in byname_all.items() if len(v) > 1 and any(o for _, o in v)}
     seen = Counter(norm(l["name"]) for l in laws)
     dup_names = frozenset(n for n, k in seen.items() if k > 1)  # 이름이 같은 문서가 둘 이상 (#59 리뷰)
     live_labels = {l["id"]: {artlabel(a["code"]): a["code"] for a in l["articles"] if not a["deleted"]} for l in laws}
     active = [l for l in laws if not l.get("context")]
-    ctx = (byname_id, live_labels, dup_names, fold_index(byname_id))
+    fold_id = fold_index(byname_id)
+    for n in byname_orgs:
+        fold_id.pop(name_key(n), None)
+    ctx = (byname_id, live_labels, dup_names, fold_id, byname_orgs)
     refs, deleg, junyong = [], [], []
     if len(active) >= 64 and (jobs is None or jobs > 1):
         n_workers = min(jobs or (os.cpu_count() or 4), len(active))
