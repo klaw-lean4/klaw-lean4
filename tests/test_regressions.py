@@ -1239,3 +1239,45 @@ for _s in ["시장은 직권으로 또는 정지할 수 있다", "신고한 경�
     assert not _K245.analyze_clause(_s, {})[0], _s
 assert _K245.analyze_clause("국가 또는 지방자치단체는 비용을 지원하여야 한다", {})[1]["ir"][0]["verb"] == "지원하"
 print("ok23")
+
+# --- #190: 조약 국회비준동의여부 추출 및 조약 문장 문법·규범 레코드 검사 ---
+import ktrty as _ktrty, kdocs as _kdocs
+_TRTY_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<TrtyService>
+  <조약일련번호>99001</조약일련번호>
+  <조약명_한글>갑을 협력 협정</조약명_한글>
+  <조약번호>9999</조약번호>
+  <발효일자>20250101</발효일자>
+  <국회비준동의여부>{rat}</국회비준동의여부>
+  <조약내용>[본문]
+제1조
+(목적)
+체약당사자는 정보를 교환하여야 한다.
+제2조
+1. 체약당사자는 다음 각 호의 사항을 준수하여야 한다.
+가. 비밀을 누설하여서는 아니 된다.
+나. 자료를 보관하여야 한다.
+제3조
+체약당사자는 정보를 교환하여서는 아니 된다.
+[/본문]</조약내용>
+</TrtyService>"""
+with _tf.TemporaryDirectory() as _td190:
+    _p_y = os.path.join(_td190, "t_y.xml")
+    _p_n = os.path.join(_td190, "t_n.xml")
+    _p_u = os.path.join(_td190, "t_u.xml")
+    open(_p_y, "w", encoding="utf-8").write(_TRTY_XML.format(rat="Y"))
+    open(_p_n, "w", encoding="utf-8").write(_TRTY_XML.format(rat="N"))
+    open(_p_u, "w", encoding="utf-8").write(_TRTY_XML.format(rat=""))
+    _ty_y, _ty_n, _ty_u = _ktrty.parse_treaty(_p_y), _ktrty.parse_treaty(_p_n), _ktrty.parse_treaty(_p_u)
+    assert (_ty_y["ratified"], _ty_n["ratified"], _ty_u["ratified"]) == ("Y", "N", "")
+    assert _ty_y["contiguous"] and len(_ty_y["arts"]) == 3
+    _doc_y = _kdocs.parse_trty(_p_y, "sha_y")
+    assert _doc_y["ratified"] == "Y" and _doc_y["doc_stats"].get("ratified:Y") == 1
+    _doc_u = _kdocs.parse_trty(_p_u, "sha_u")
+    assert _doc_u["ratified"] == "" and _doc_u["doc_stats"].get("ratified:unknown") == 1
+    _t_res = ksemcheck.sem_law(_doc_y)
+    _t_norms = ksemcheck.law_records(_doc_y, _t_res, ksemcheck.law_ctx(_doc_y))[0]
+    _t_mods = sorted({(n["art"], n["mod"]) for n in _t_norms})
+    assert (1000, "OBL") in _t_mods and (3000, "PROH") in _t_mods, _t_mods
+print("ok24")
+

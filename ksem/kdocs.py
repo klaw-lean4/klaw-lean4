@@ -176,8 +176,11 @@ def parse_trty(path, sha):
                     it["subs"] = [{"no": j, "text": s["text"]} for j, s in enumerate(it["subs"], 1)]
             arts.append({"title": "", "effective": "", **a})
     st = {} if t["contiguous"] else {"noArticles": 1}  # 본문이 첨부파일에만 있거나 조 번호가 이어지지 않는다
+    rat = t.get("ratified") or ""
+    st["ratified:" + (rat or "unknown")] = 1
     return _record(path, sha, id="TRTY" + t["id"], name=t["name"] or f"조약 {t['no']}", kind="조약", effective=t["eff"],
-                   articles=arts, doc="trty", doc_date=t["eff"], old_version=False, level=1, fam="조약" + t["id"], doc_stats=st)
+                   articles=arts, doc="trty", doc_date=t["eff"], old_version=False, level=1, fam="조약" + t["id"],
+                   ratified=rat, doc_stats=st)
 
 
 # ---------------------------------------------------------------- 별표·서식

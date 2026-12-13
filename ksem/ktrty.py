@@ -71,8 +71,12 @@ def parse_treaty(path):
             order.append(code)
     mains = [c // 1000 for c in order if c % 1000 == 0]
     contiguous = bool(mains) and mains == list(range(1, len(mains) + 1))
+    rat = _text(root, "국회비준동의여부").strip().upper()
+    if rat not in ("Y", "N"):
+        rat = ""
     return {"id": _text(root, "조약일련번호").strip(), "name": _text(root, "조약명_한글").strip(),
             "no": _text(root, "조약번호").strip(), "eff": klawc.ymd(_text(root, "발효일자")),
+            "ratified": rat,
             "arts": arts, "contiguous": contiguous and len(mains) >= 3, "n": len(mains)}
 
 
