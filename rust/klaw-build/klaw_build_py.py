@@ -46,21 +46,52 @@ def parse_err(argv):
         sys.stdout.write(json.dumps({"file": f2, "law": l, "err": err}, ensure_ascii=False) + "\n")
 
 
-def tables_extra(argv):
-    from collections import Counter
-    import klawc, kdeleg, kquorum
-    laws_p, out = _arg(argv, "--laws"), _arg(argv, "--out")
-    date = _arg(argv, "--date", "") or ""
-    wif = None if "--no-lean" in argv else klawc.write_if_changed
+def check_extra(argv):
+    """조약(ktrty)과 판례·해석례·심판례(kcase) 인용 대조 (#188). --trty / --cases 가 있을 때만 부른다."""
+    laws_p, refs_p, out = _arg(argv, "--laws"), _arg(argv, "--refs"), _arg(argv, "--out")
+    trty = [d for d in (_arg(argv, "--trty", "") or "").split(",") if d]
+    cases = [d for d in (_arg(argv, "--cases", "") or "").split(",") if d]
+    trty_norms = "--trty-norms" in argv
     with open(laws_p, encoding="utf-8") as fh:
         laws = [json.loads(x) for x in fh if x.strip()]
-    drs, dwhy, dmods = kdeleg.run(laws, out, wif, date)
-    dline = kdeleg.summary(drs, dwhy)
-    qps, qwhy, qmods = kquorum.run(laws, out, wif)
-    qrel = Counter(p["relation"] for p in qps)
-    qline = (f"[4e quorum] 특칙·원칙 비율 요건 {len(qps)}짝 대조: " + ", ".join(f"{k} {qrel[k]}" for k in ("same", "wider", "narrower", "apart"))
-             + (" (읽지 못함: " + ", ".join(f"{k} {v}" for k, v in sorted(qwhy.items()) if k != "outOfScope") + f"; 범위 밖 {qwhy['outOfScope']})" if qwhy else ""))
-    print(json.dumps({"dmods": dmods, "dline": dline, "qmods": qmods, "qline": qline}, ensure_ascii=False))
+    extra_faults = []
+    logs = []
+    trty_stats = None
+    if trty:
+        import ktrty
+        with open(refs_p, encoding="utf-8") as fh:
+            refs = [json.loads(x) for x in fh if x.strip()]
+        treaties = ktrty.load_treaties(trty)
+        trows, tfs, trty_stats = ktrty.treaty_check(treaties, refs, laws)
+        extra_faults += tfs
+        os.makedirs(out, exist_ok=True)
+        with open(os.path.join(out, "treaty_cites.jsonl"), "w", encoding="utf-8", newline="\n") as fo:
+            for r in trows:
+                fo.write(json.dumps(r, ensure_ascii=False) + "\n")
+        logs.append(f"[3e trty] 조약 {trty_stats.get('treaties', 0)}건(조 구조 {trty_stats.get('treaties_with_articles', 0)}), "
+                    f"조약 인용 {trty_stats.get('cites', 0)}, 조까지 이음 {trty_stats.get('live', 0)}, 신호 {len(tfs)}")
+        if trty_norms:
+            nrows, trty_stats["norms"] = ktrty.treaty_norms(treaties)
+            with open(os.path.join(out, "treaty_norms.jsonl"), "w", encoding="utf-8", newline="\n") as fo:
+                for r in nrows:
+                    fo.write(json.dumps(r, ensure_ascii=False, default=list) + "\n")
+            ns = trty_stats["norms"]
+            logs.append(f"[3e trty] 조약 {ns['treaties']}건의 문장·항목 {ns['units']}개 중 {ns['parsed']}개를 IR 로 "
+                        f"({ns['coverage'] * 100:.2f}%), 검사는 하지 않음(#190)")
+    case_stats = None
+    if cases:
+        import kcase
+        crows, cfs, case_stats = kcase.case_check(cases, laws)
+        extra_faults += cfs
+        os.makedirs(out, exist_ok=True)
+        with open(os.path.join(out, "case_cites.jsonl"), "w", encoding="utf-8", newline="\n") as fo:
+            for r in crows:
+                fo.write(json.dumps(r, ensure_ascii=False) + "\n")
+        name = {"prec": "판례", "expc": "법령해석례", "decc": "행정심판례"}
+        logs.append("[3d cases] " + ", ".join(
+            f"{name[k]} {v.get('docs', 0)}건(인용 {v.get('cites', 0)}, 이음 {v.get('linked', 0)}, 신호 {v.get('signal', 0)})"
+            for k, v in case_stats.items()))
+    print(json.dumps({"faults": extra_faults, "logs": logs, "treaties": trty_stats, "cases": case_stats}, ensure_ascii=False))
 
 
 def knp(argv):
@@ -168,4 +199,4 @@ def knp_save(argv):
 if __name__ == "__main__":
     _setup(_arg(sys.argv, "--ksem", os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "ksem")))
     cmd, rest = sys.argv[1], [x for x in sys.argv[2:]]
-    {"probe": probe, "parse-err": parse_err, "tables-extra": tables_extra, "knp": knp, "knp-save": knp_save}[cmd](rest)
+    {"probe": probe, "parse-err": parse_err, "check-extra": check_extra, "knp": knp, "knp-save": knp_save}[cmd](rest)
