@@ -21,7 +21,7 @@ use crate::sysfs::{
     self, cgroup_set_freeze, cgroup_usage, clear_cloexec, cpu_count, current_pid, current_uid,
     current_user, flock_blocking, meminfo, now_nanos, now_secs, proc_alive, read_disk,
     read_loadavg, read_mem_telemetry, read_psi, received_signal, set_cpu_io_weight,
-    set_memory_high, systemctl_set_property, try_flock, LOCK_EX, LOCK_SH,
+    set_memory_high, systemctl_set_property, try_flock, InotifyWatcher, LOCK_EX, LOCK_SH,
 };
 
 pub const SLICE: &str = "klawqueue.slice";
@@ -131,9 +131,11 @@ pub struct Queue {
     pub lock: String,
     pub waitd: PathBuf,
     pub rund: PathBuf,
+    pub doned: PathBuf,
     pub pause: PathBuf,
     pub histf: PathBuf,
     pub age: i64,
+    pub key_ttl: f64,
     pub cap_cpu: f64,
     pub dynamic: bool,
     pub cap_mem: u64,
@@ -163,14 +165,21 @@ impl Queue {
             Some(s) if !s.is_empty() => parse_size(s)?,
             _ => default_budget.max(1) * G,
         };
+        let key_ttl = conf
+            .get("QUEUE_KEY_TTL")
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|&v| v >= 0.0)
+            .unwrap_or(3600.0);
         Ok(Self {
             conf,
             waitd: PathBuf::from(format!("{}.wait", lock)),
             rund: PathBuf::from(format!("{}.run", lock)),
+            doned: PathBuf::from(format!("{}.done", lock)),
             pause: PathBuf::from(format!("{}.pause", lock)),
             histf: PathBuf::from(format!("{}.hist", lock)),
             lock,
             age,
+            key_ttl,
             cap_cpu,
             dynamic,
             cap_mem,
@@ -180,6 +189,7 @@ impl Queue {
     pub fn setup(&self) {
         let _ = fs::create_dir_all(&self.waitd);
         let _ = fs::create_dir_all(&self.rund);
+        let _ = fs::create_dir_all(&self.doned);
     }
 
     pub fn mutex(&self) -> MutexGuard {
@@ -1160,15 +1170,266 @@ pub fn acquire_bypass(q: &Queue, me: &Value) -> Result<(Option<File>, File, Valu
     Ok((lockf, runf, info, preempt))
 }
 
+// ---------- 결과 저장 · 키 합치기 · 끝 대기 · 알림 (#243) ----------
+
+impl Queue {
+    pub fn dedup_key_file(&self, key: &str) -> PathBuf {
+        self.doned
+            .join(format!("key-{}.json", fnv1a_hex(key.as_bytes())))
+    }
+
+    pub fn job_done_file(&self, id: &str) -> PathBuf {
+        self.doned
+            .join(format!("id-{}.json", fnv1a_hex(id.as_bytes())))
+    }
+
+    pub fn read_cached_key(&self, key: &str, ttl: f64) -> Option<Value> {
+        let text = fs::read_to_string(self.dedup_key_file(key)).ok()?;
+        let v = json::parse(&text).ok()?;
+        if v.get("key").and_then(|x| x.as_str()) != Some(key) {
+            return None;
+        }
+        let fin = v.get("finished").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        if ttl <= 0.0 || now_secs() - fin <= ttl {
+            Some(v)
+        } else {
+            None
+        }
+    }
+
+    pub fn read_done_target(&self, target: &str) -> Option<Value> {
+        for p in [self.dedup_key_file(target), self.job_done_file(target)] {
+            if let Ok(text) = fs::read_to_string(&p) {
+                if let Ok(v) = json::parse(&text) {
+                    let k_match = v.get("key").and_then(|x| x.as_str()) == Some(target);
+                    let id_match = v.get("id").and_then(|x| x.as_str()) == Some(target);
+                    if k_match || id_match {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn find_active_by_key(&self, key: &str) -> Option<(String, String)> {
+        for r in self.running() {
+            if r.get("dedup_key").and_then(|x| x.as_str()) == Some(key) {
+                let id = r.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                return Some(("running".into(), id));
+            }
+        }
+        for t in self.tickets() {
+            if t.get("dedup_key").and_then(|x| x.as_str()) == Some(key) {
+                let id = t.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                return Some(("waiting".into(), id));
+            }
+        }
+        None
+    }
+
+    pub fn find_active_by_target(&self, target: &str) -> bool {
+        self.running().iter().any(|r| {
+            r.get("dedup_key").and_then(|x| x.as_str()) == Some(target)
+                || r.get("id").and_then(|x| x.as_str()) == Some(target)
+        }) || self.tickets().iter().any(|t| {
+            t.get("dedup_key").and_then(|x| x.as_str()) == Some(target)
+                || t.get("id").and_then(|x| x.as_str()) == Some(target)
+        })
+    }
+
+    pub fn write_done(&self, info: &Value, rc: i32, dur: f64) {
+        let id = info.get("id").and_then(|x| x.as_str()).unwrap_or("");
+        let name = info.get("name").and_then(|x| x.as_str()).unwrap_or("");
+        let user = info.get("user").and_then(|x| x.as_str()).unwrap_or("");
+        let start = info.get("start").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        let fin = now_secs();
+        let pid = info.get("pid").and_then(|x| x.as_i64()).unwrap_or(0);
+        let dedup_key = info.get("dedup_key").and_then(|x| x.as_str());
+        let log_path = info
+            .get("log")
+            .and_then(|x| x.as_str())
+            .map(String::from)
+            .or_else(|| std::env::var("KLAW_QUEUE_LOG").ok().filter(|s| !s.is_empty()));
+
+        let mut pairs = vec![
+            ("id", Value::Str(id.into())),
+            ("name", Value::Str(name.into())),
+            ("user", Value::Str(user.into())),
+            ("pid", Value::Int(pid)),
+            ("rc", Value::Int(rc as i64)),
+            ("dur", Value::Num((dur * 10.0).round() / 10.0)),
+            ("started", Value::Num(start)),
+            ("finished", Value::Num(fin)),
+        ];
+        if let Some(k) = dedup_key {
+            pairs.push(("key", Value::Str(k.into())));
+        }
+        if let Some(lp) = log_path {
+            pairs.push(("log", Value::Str(lp)));
+        }
+        let body = obj(pairs).to_json_string();
+        let write_atomic = |dst: PathBuf| {
+            let tmp = dst.with_extension(format!("{}.tmp", current_pid()));
+            if fs::write(&tmp, &body).is_ok() {
+                let _ = fs::rename(&tmp, &dst);
+            }
+        };
+        if !id.is_empty() {
+            write_atomic(self.job_done_file(id));
+        }
+        if let Some(k) = dedup_key {
+            write_atomic(self.dedup_key_file(k));
+        }
+    }
+}
+
+pub fn send_notify(q: &Queue, info: &Value, rc: i32, dur: f64, notify_url: Option<&str>) {
+    let name = info.get("name").and_then(|x| x.as_str()).unwrap_or("job");
+    let key = info.get("dedup_key").and_then(|x| x.as_str()).unwrap_or("");
+    let key_part = if key.is_empty() {
+        String::new()
+    } else {
+        format!(" (key={})", key)
+    };
+    let msg = format!(
+        "[klaw-queue] {} 종료: rc={}, 소요 {:.1}s{}",
+        name, rc, dur, key_part
+    );
+
+    if let Some(cmd) = q
+        .conf
+        .get("QUEUE_NOTIFY_CMD")
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .or_else(|| std::env::var("QUEUE_NOTIFY_CMD").ok().filter(|s| !s.is_empty()))
+    {
+        let _ = Command::new("sh")
+            .args(["-c", &cmd])
+            .env("KLAW_NOTIFY_MSG", &msg)
+            .env("KLAW_NOTIFY_NAME", name)
+            .env("KLAW_NOTIFY_RC", rc.to_string())
+            .env("KLAW_NOTIFY_DUR", format!("{:.1}", dur))
+            .env("KLAW_NOTIFY_KEY", key)
+            .status();
+        return;
+    }
+
+    let url = notify_url
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            q.conf
+                .get("QUEUE_NOTIFY_WEBHOOK")
+                .filter(|s| !s.is_empty())
+                .cloned()
+        })
+        .or_else(|| {
+            std::env::var("KLAW_NOTIFY_WEBHOOK")
+                .ok()
+                .filter(|s| !s.is_empty())
+        });
+
+    if let Some(u) = url {
+        let payload = obj(vec![("content", Value::Str(msg.clone()))]).to_json_string();
+        let _ = Command::new("curl")
+            .args([
+                "-sS",
+                "--max-time",
+                "10",
+                "-X",
+                "POST",
+                "-H",
+                "Content-Type: application/json",
+                "-d",
+                &payload,
+                &u,
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    } else {
+        eprintln!("{}", msg);
+    }
+}
+
+pub fn wait_for_target(
+    q: &Queue,
+    target: &str,
+    timeout_sec: Option<f64>,
+    print_json: bool,
+) -> i32 {
+    q.setup();
+    let start_wait = now_secs();
+    // 결과 파일 생성을 놓치지 않도록 감시기를 먼저 등록한다
+    let watcher = InotifyWatcher::new(&q.doned);
+
+    loop {
+        if let Some(sig) = received_signal() {
+            return 128 + sig;
+        }
+        let done = {
+            let _g = q.mutex();
+            q.read_done_target(target)
+        };
+        if let Some(v) = done {
+            let rc = v.get("rc").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+            if print_json {
+                println!("{}", v.to_json_string());
+            } else {
+                let log_part = v
+                    .get("log")
+                    .and_then(|x| x.as_str())
+                    .map(|l| format!(", log={}", l))
+                    .unwrap_or_default();
+                eprintln!(
+                    "klaw-queue: 대상 '{}' 완료 (rc={}{})",
+                    target, rc, log_part
+                );
+            }
+            return rc;
+        }
+        if let Some(limit) = timeout_sec {
+            if now_secs() - start_wait >= limit {
+                eprintln!("klaw-queue: 대상 '{}' 대기 시간 초과({:.0}s)", target, limit);
+                return 124;
+            }
+        }
+        let active = {
+            let _g = q.mutex();
+            q.find_active_by_target(target)
+        };
+        if !active {
+            // 방금 끝났을 수 있으므로 한 번 더 확인
+            if let Some(v) = q.read_done_target(target) {
+                let rc = v.get("rc").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+                if print_json {
+                    println!("{}", v.to_json_string());
+                }
+                return rc;
+            }
+            eprintln!("klaw-queue: 대상 '{}' 을(를) 찾을 수 없음", target);
+            return 2;
+        }
+        if let Some(ref w) = watcher {
+            w.wait_ms(500);
+        } else {
+            thread::sleep(Duration::from_millis(500));
+        }
+    }
+}
+
 // ---------- 일반 대기열 acquire ----------
 
 pub enum AcquireResult {
     Acquired(File, File, Value),
+    DedupHit(Value),
+    DedupJoin(String),
     NoRoom,
     Signaled(i32),
 }
 
-pub fn acquire(q: &Queue, me: &Value, wait: bool) -> AcquireResult {
+pub fn acquire(q: &Queue, me: &Value, wait: bool, key_ttl: f64) -> AcquireResult {
     let mut said = false;
     let mut boosted = false;
     let head = format!(
@@ -1182,8 +1443,29 @@ pub fn acquire(q: &Queue, me: &Value, wait: bool) -> AcquireResult {
     let tname = format!("{}.{}.{}", prio, ns, current_pid());
     let tpath = q.waitd.join(&tname);
 
+    let dedup_key = me
+        .get("dedup_key")
+        .and_then(|x| x.as_str())
+        .map(String::from);
+
     let mut ticket = {
         let _g = q.mutex();
+        if let Some(ref dk) = dedup_key {
+            if let Some(cached) = q.read_cached_key(dk, key_ttl) {
+                return AcquireResult::DedupHit(cached);
+            }
+            if let Some((state, existing_id)) = q.find_active_by_key(dk) {
+                eprintln!(
+                    "klaw-queue: 같은 키 '{}' 가 이미 {} 상태({})여서 합류함",
+                    dk, state, existing_id
+                );
+                return if wait {
+                    AcquireResult::DedupJoin(dk.clone())
+                } else {
+                    AcquireResult::NoRoom
+                };
+            }
+        }
         write_locked(&tpath, &head, me).expect("대기표 쓰기 실패")
     };
 
@@ -1396,6 +1678,8 @@ pub fn execute(
     mut info: Value,
     cmd: &[String],
     mut preempt: PreemptGuard,
+    notify: bool,
+    notify_url: Option<&str>,
 ) -> i32 {
     if std::env::var("XDG_RUNTIME_DIR").map(|s| s.is_empty()).unwrap_or(true) {
         std::env::set_var("XDG_RUNTIME_DIR", format!("/run/user/{}", current_uid()));
@@ -1633,12 +1917,12 @@ pub fn execute(
         .code()
         .unwrap_or_else(|| status.signal().map(|s| 128 + s).unwrap_or(1));
 
+    let dur_wall = ((now_secs() - start_ts).max(0.0) * 10.0).round() / 10.0;
     if cpu_total > 0.0 {
-        let dur = ((now_secs() - start_ts) * 10.0).round() / 10.0;
         let h = obj(vec![
             ("key", Value::Str(job_key(&name))),
             ("name", Value::Str(name)),
-            ("dur", Value::Num(dur)),
+            ("dur", Value::Num(dur_wall)),
             ("cpu", Value::Num((cpu_total * 10.0).round() / 10.0)),
             ("anon", Value::Int(peak as i64)),
             ("rc", Value::Int(rc as i64)),
@@ -1651,12 +1935,21 @@ pub fn execute(
         }
     }
 
-    let _ = fs::remove_file(q.rund.join(format!("{}.json", id)));
+    // 결과 파일 원자적 기록 (대기자·키 캐시 깨우기) 후 실행 파일 제거 (#243)
+    {
+        let _g = q.mutex();
+        q.write_done(&info, rc, dur_wall);
+        let _ = fs::remove_file(q.rund.join(format!("{}.json", id)));
+    }
     if let Some(ref gp) = grant_path {
         let _ = fs::remove_file(gp);
     }
     drop(runf);
     drop(lockf);
+
+    if notify {
+        send_notify(q, &info, rc, dur_wall, notify_url);
+    }
     rc
 }
 
@@ -1681,6 +1974,8 @@ pub fn build_job_spec(
     explicit_lane: Option<Lane>,
     deadline_sec: Option<f64>,
     io_weight: Option<u32>,
+    dedup_key: Option<String>,
+    log_path: Option<String>,
     cmd: &[String],
 ) -> Value {
     let excl = min_mem.is_none() && !bypass && (excl || is_exclusive_name(&name));
@@ -1707,6 +2002,12 @@ pub fn build_job_spec(
     }
     if let Some(iw) = io_weight {
         pairs.push(("io_weight", Value::Int(iw as i64)));
+    }
+    if let Some(dk) = dedup_key {
+        pairs.push(("dedup_key", Value::Str(dk)));
+    }
+    if let Some(lp) = log_path {
+        pairs.push(("log", Value::Str(lp)));
     }
     obj(pairs)
 }

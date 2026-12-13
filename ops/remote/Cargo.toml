@@ -1,0 +1,25 @@
+[package]
+name = "klaw-remote"
+version = "0.1.0"
+edition = "2021"
+description = "원격 빌드 워커 코디네이터·CAS·입력 고정·조각 위임·워커 에이전트 (#276-#281)"
+license = "Apache-2.0"
+
+[lib]
+name = "klaw_remote"
+path = "src/lib.rs"
+
+[[bin]]
+name = "klaw-remote"
+path = "src/main.rs"
+
+[dependencies]
+flate2 = "1"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
+
+[profile.release]
+opt-level = 3
