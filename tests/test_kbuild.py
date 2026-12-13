@@ -153,7 +153,8 @@ with tempfile.TemporaryDirectory() as d:
     assert d not in open(os.path.join(rep, "build_status.json"), encoding="utf-8").read()
     # 같은 출력 폴더에서 나누지 않은 실행 뒤 조각 실행: 위에 남은 옛 요약을 지워 자동 보고가 조각 합을 읽는다 (#247 리뷰)
     subprocess.run(py + ["full", "--snap", snap, "--out", whole, "--no-lean", "--ordin-shard-max", "3"], check=True, capture_output=True)
-    assert sorted(os.listdir(os.path.join(whole, "ordin"))) == ["p00", "p01"], os.listdir(os.path.join(whole, "ordin"))
+    # 조각들이 함께 쓰는 파스 캐시(ordin/_parse_cache.pkl)는 조각 폴더가 아니므로 빼고 본다 (#328)
+    assert sorted(n for n in os.listdir(os.path.join(whole, "ordin")) if n != "_parse_cache.pkl") == ["p00", "p01"], os.listdir(os.path.join(whole, "ordin"))
     sys.path.insert(0, os.path.join(ROOT, "scripts"))
     import auto_build
     assert auto_build._corpus_metrics(Path(whole), "ordin")["refs"] == ws["refs"]

@@ -157,6 +157,19 @@ def articles_from_text(full):
                      "paras": paras})
     return arts
 
+def context_view(full):
+    """전체 AST → 문맥 전용 AST. parse_law_xml(is_ctx=True) 가 만드는 값과 같게 맞춘다.
+    파스 캐시가 다른 조각의 전체 AST 를 문맥으로 재사용할 때, 다시 읽지 않고 이 모양으로 바꾼다."""
+    law = skeleton(copy.deepcopy(full))
+    # 문맥 전용 파싱은 이 셋을 만들지 않는다 (skeleton() 만으로는 전체 AST 의 값이 남는다)
+    law["eff_clause"] = None
+    law["addendum_date"] = ""
+    law.pop("add_signals", None)
+    law["expiry"] = {"targets": [], "skipped": []}
+    for x in law.get("annexes", []):
+        x["title"] = ""
+    return law
+
 def skeleton(law):
     """문맥 전용 법령: 인용 대상 확인에 필요한 번호 구조만 남긴다."""
     law["context"] = True
@@ -2174,6 +2187,10 @@ def make_parser():
     ap.add_argument("cmd", choices=["all"])
     ap.add_argument("--raw", required=True, help="body/*.xml 이 있는 디렉터리들 (쉼표로 여러 개)")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--parse-cache", metavar="PATH",
+                    help="AST 파싱 캐시 파일 (기본: OUT/_parse_cache.pkl). 조각 빌드들이 한 파일을 함께 쓰면 앞 조각이 읽은 법령을 다시 파싱하지 않는다")
+    ap.add_argument("--files-sha", metavar="PATH",
+                    help="원문 파일 → sha256 대조표(state.json 또는 JSON 사전). 같은 빌드의 앞 조각이 방금 계산한 해시를 다시 읽지 않고 쓴다")
     ap.add_argument("--no-lean", action="store_true")
     ap.add_argument("--no-sem", action="store_true", help="문장층(5~7단계) 생략")
     ap.add_argument("--jobs", type=int, default=0)
@@ -2237,6 +2254,11 @@ class Build:
     def __init__(self, a, files=None, ctx_files=None):
         self.a = a
         self.out = a.out
+        self.parse_cache_path = (os.path.abspath(a.parse_cache) if getattr(a, "parse_cache", None)
+                                 else os.path.join(a.out, "_parse_cache.pkl"))
+        pc_dir = os.path.dirname(self.parse_cache_path)
+        if pc_dir:
+            os.makedirs(pc_dir, exist_ok=True)
         self.jobs = a.jobs or None
         self.files = _xml_files(a.raw) if files is None else list(files)
         self.part = tuple(int(x) for x in a.part.split("/")) if a.part else None
@@ -2262,7 +2284,6 @@ class Build:
             if not self.eff_date:
                 sys.exit("--detc 를 쓰려면 --date YYYYMMDD 가 필요합니다 (--raw 경로에서 스냅샷 날짜를 찾지 못함)")
         self.state_path = os.path.join(a.out, "state.json")
-        self.parse_cache_path = os.path.join(a.out, "_parse_cache.pkl")
         self.all_files = self.files + self.ctx_files
         self.hash_files = self.all_files + self.detc_files + self.case_files + self.trty_files
         # 마지막 칸은 명사구 층(kiwipiepy)이 켜졌는지. 환경만 바뀌어도 결과가 달라지므로 증분 판정에 넣는다 (#84).
@@ -2318,6 +2339,20 @@ def stage_fast_unchanged(b):
     except Exception:
         b.cur_fsha_pre = None
 
+def _load_files_sha(path, wanted):
+    """--files-sha 대조표에서 이번 빌드의 원문 파일 해시만 고른다. state.json(files_sha256) 과 {경로: sha256} 을 모두 받는다."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("files_sha256"), dict):
+            data = data["files_sha256"]
+        if not isinstance(data, dict):
+            return None
+        out = {f: h for f, h in data.items() if f in wanted and isinstance(h, str) and len(h) == 64}
+        return out or None
+    except Exception:
+        return None
+
 def _load_parse_cache(path):
     try:
         if os.path.exists(path):
@@ -2343,6 +2378,10 @@ def stage_parse(b):
     XML 재파싱을 건너뛴다 (mtime 충돌 위험 0)."""
     a, part = b.a, b.part
     pcache = _load_parse_cache(b.parse_cache_path)
+    if pcache and b.cur_fsha_pre is None and getattr(a, "files_sha", None):
+        b.cur_fsha_pre = _load_files_sha(a.files_sha, set(b.all_files))
+        if b.cur_fsha_pre:
+            print(f"[1 parse] 원문 해시 재사용 {len(b.cur_fsha_pre)}/{len(b.all_files)} (--files-sha)", flush=True)
     if pcache and b.cur_fsha_pre is None:
         try:
             b.cur_fsha_pre = _sha256_many(b.all_files, a.jobs)
@@ -2350,34 +2389,22 @@ def stage_parse(b):
             b.cur_fsha_pre = None
 
     ctx_set = set(b.ctx_files)
-    # 별표 빌드는 같은 법령 XML 을 별표 레코드와 문맥(번호 구조) 두 가지로 읽는다: 캐시 열쇠를 나눈다 (#258)
-    ckey = lambda sha, is_ctx: sha if is_ctx or not b.doc else f"{b.doc}:{sha}"
     cached_by_file = {}
     used_fshas = set()
     miss_tasks = []
+    n_hit = 0
     pcache_dirty = False
     for f in b.all_files:
         is_ctx = f in ctx_set
         f_sha = b.cur_fsha_pre.get(f) if b.cur_fsha_pre else None
         hit_law = None
-        f_key = ckey(f_sha, is_ctx) if f_sha else None
-        if f_key and f_key in pcache:
-            lid_c, lname_c, skel_c, full_c = pcache[f_key]
-            want_skel = bool(is_ctx)
-            if not want_skel and part and lid_c:
-                fam_c = _FAM_SUF_RX.sub("", norm(lname_c))
-                want_skel = (int(hashlib.md5(fam_c.encode()).hexdigest()[:8], 16) % part[1] != part[0])
-            if want_skel:
-                if skel_c is not None:
-                    hit_law = {**skel_c, "file": os.path.basename(f)}
-                elif full_c is not None:
-                    skel_c = skeleton(copy.deepcopy(full_c))
-                    pcache[f_key] = (lid_c, lname_c, skel_c, full_c)
-                    pcache_dirty = True
-                    hit_law = {**skel_c, "file": os.path.basename(f)}
-            elif full_c is not None:
-                hit_law = {**full_c, "file": os.path.basename(f)}
+        # 골격 전용 캐시 (#328): 문맥 요청만 골격을 재사용하고, 전체 요청은 항상 새로 읽는다.
+        # 골격은 보기(view)에 상관없이 같은 값이라 열쇠는 원문 sha 하나면 충분하다.
+        if is_ctx and f_sha and f_sha in pcache:
+            _lid_c, _lname_c, skel_c = pcache[f_sha]
+            hit_law = {**skel_c, "file": os.path.basename(f)}
         if hit_law is not None:
+            n_hit += 1
             if f_sha in used_fshas:
                 hit_law = copy.deepcopy(hit_law)
             used_fshas.add(f_sha)
@@ -2409,15 +2436,15 @@ def stage_parse(b):
         else:
             l, err = miss_results[f]
             if err is None and l is not None and l.get("id"):
-                sha_l = ckey(l["sha256"], f in ctx_set)
-                prev_entry = pcache.get(sha_l)
-                prev_skel = prev_entry[2] if prev_entry else None
-                prev_full = prev_entry[3] if prev_entry else None
-                if l.get("context"):
-                    pcache[sha_l] = (l["id"], l["name"], l, prev_full)
-                else:
-                    pcache[sha_l] = (l["id"], l["name"], prev_skel, l)
-                pcache_dirty = True
+                # 골격 전용 저장 (#328): 문맥 파싱은 이미 골격이고, 전체 파싱은 context_view 로 골격을
+                # 만들어 낸다 (문맥을 다시 파싱하는 것보다 싸다). 전체 AST 는 저장하지 않는다:
+                # 조각들이 함께 쓰는 캐시가 1/7 크기로 머물고 로드 시간도 비례해 줄어든다.
+                # --doc(별표) 빌드의 전체 레코드는 저장하지 않는다 — 골격 열쇠로 다시 불러 쓰는 곳이 없다.
+                if l.get("context") or not b.doc:
+                    sha_l = l["sha256"]
+                    if sha_l not in pcache:  # 앞 조각이 같은 원문의 골격을 이미 넣었으면 값이 같다
+                        pcache[sha_l] = (l["id"], l["name"], l if l.get("context") else context_view(l))
+                        pcache_dirty = True
         if err is not None:
             bad.append(err)
             continue
@@ -2437,6 +2464,8 @@ def stage_parse(b):
         del pcache[k]
     if pcache_dirty or stale:
         _save_parse_cache(b.parse_cache_path, pcache)
+    if getattr(a, "parse_cache", None):
+        print(f"[1 parse] 파싱 캐시 적중 {n_hit}/{len(b.all_files)} (새로 파싱 {len(miss_tasks)})", flush=True)
 
     for df in b.detc_files + b.case_files + b.trty_files:
         if b.cur_fsha_pre and df in b.cur_fsha_pre:
