@@ -14,12 +14,12 @@ ADV(부사, 연결형 용언), DET(관형사). 이진화한 규칙 위에서 CYK
 
 실행 중에 LLM을 쓰지 않는다. Kiwi는 사전·규칙 기반 분석기이고 버전이 같으면 결과가 같다.
 """
-import hashlib, os, pickle, re, warnings
+import hashlib, inspect, json, os, re, sqlite3, sys, warnings
+from collections import OrderedDict
 from functools import lru_cache
 
 KIWI_VERSION = "0.25.1"
 MAX_READINGS = 8
-_KNP_HASH = hashlib.sha256(open(os.path.abspath(__file__), "rb").read()).hexdigest()[:16]
 
 _kiwi = None
 def kiwi():
@@ -289,8 +289,6 @@ def heads(ir):
     return [ir["head"]] if isinstance(ir, dict) and "head" in ir else []
 
 
-_TEMPLATE_CACHE = {}
-_NEW_TEMPLATES = {}
 _PH_RX = re.compile(r"\x01(\d+)\x01")
 
 
@@ -304,68 +302,197 @@ def _sub_refs(obj, refs):
     return obj
 
 
+def _gram(us):
+    """문법 층: 단위 열 → 읽기. 단위 열이 같으면 결과가 같다."""
+    trees, trunc = parse(us)
+    if not trees:
+        return {"ok": False, "why": "grammar", "readings": [], "heads": [], "truncated": False}
+    irs = []
+    for t in trees:
+        x = flat(to_ir(t))
+        if x not in irs:
+            irs.append(x)
+    return {"ok": True, "readings": irs, "heads": [heads(x) for x in irs], "truncated": trunc}
+
+
+# 캐시 (#244). 출력 디렉터리 밖의 내용 주소 저장소(SQLite) 하나를 모든 빌드·조각·작업자가 함께 쓴다.
+# 두 층으로 나눈다.
+#   형태소 층: 템플릿 (body, 인용 수, 접두어) → 단위 열. 이름공간은 Kiwi·모델 버전과 단위 변환 코드.
+#   문법 층: 단위 열 → 읽기. 이름공간은 문법 표와 파서 코드.
+# 문법만 바뀌면 Kiwi 결과는 그대로 쓰고 문법 층만 다시 계산한다. 이름공간은 결과에 영향을 주는 코드의 소스로만
+# 정해서, 이 파일의 주석이나 다른 함수를 고쳐도 캐시가 깨지지 않는다. 값은 JSON 이라 저장소를 읽어도 코드가 돌지 않는다.
+# 작업자는 저장소를 직접 읽고 법령 하나마다 한 트랜잭션으로 쓴다. 주 프로세스는 캐시를 쥐지 않고,
+# 프로세스 안에는 크기를 정한 LRU 만 둔다.
+def _src_hash(*parts):
+    h = hashlib.sha256()
+    for x in parts:
+        h.update((x if isinstance(x, str) else inspect.getsource(x)).encode())
+        h.update(b"\0")
+    return h.hexdigest()[:16]
+
+
+_NS = None
+def _namespaces():
+    global _NS
+    if _NS is None:
+        try:
+            import kiwipiepy_model
+            model = kiwipiepy_model.__version__
+        except Exception:
+            model = "?"
+        morph = _src_hash("morph", KIWI_VERSION, model, CONTEXT, repr(sorted(NOUN)), repr(sorted(CASE)), repr(sorted(VERB)),
+                          repr(sorted(CONJ_WORDS)), _units_from_body)
+        gram = _src_hash("gram", repr(BIN), repr(sorted(UNARY.items())), str(MAX_READINGS), _close, parse, to_ir, flat, heads, _gram)
+        _NS = ("m" + morph, "g" + gram)
+    return _NS
+
+
+def default_store_path():
+    """공유 캐시 경로. KLAW_KNP_CACHE 가 있으면 그것(off 면 끔), 없으면 사용자 캐시 디렉터리."""
+    p = os.environ.get("KLAW_KNP_CACHE")
+    if p is not None:
+        return None if p.strip().lower() in ("", "off", "0", "none") else p
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(base, "klaw", "knp.sqlite")
+
+
+class _Store:
+    """명사구 캐시 저장소. fork 된 작업자는 자기 연결을 새로 연다(부모 연결은 쓰지도 닫지도 않는다)."""
+
+    def __init__(self, path):
+        self.path = path
+        self.pid = None
+        self.db = None
+        self.pending = []
+        self.inherited = []  # fork 로 물려받은 연결: 닫으면 부모의 잠금을 건드릴 수 있어 쥐고만 있는다
+
+    def _conn(self):
+        if self.pid != os.getpid():
+            if self.db is not None:
+                self.inherited.append(self.db)
+            d = os.path.dirname(self.path)
+            if d:
+                os.makedirs(d, exist_ok=True)
+            db = sqlite3.connect(self.path, timeout=300, isolation_level=None, check_same_thread=False)
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=NORMAL")
+            db.execute("CREATE TABLE IF NOT EXISTS kv (ns TEXT NOT NULL, k TEXT NOT NULL, v TEXT NOT NULL, PRIMARY KEY (ns, k)) WITHOUT ROWID")
+            self.db, self.pid, self.pending = db, os.getpid(), []
+        return self.db
+
+    def get(self, ns, k):
+        r = self._conn().execute("SELECT v FROM kv WHERE ns=? AND k=?", (ns, k)).fetchone()
+        return None if r is None else json.loads(r[0])
+
+    def put(self, ns, k, v):
+        if self.pid != os.getpid():
+            self._conn()
+        self.pending.append((ns, k, json.dumps(v, ensure_ascii=False, separators=(",", ":"))))
+
+    def flush(self):
+        if not self.pending or self.pid != os.getpid():
+            return 0
+        db, rows = self.db, self.pending
+        self.pending = []
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            db.executemany("INSERT OR IGNORE INTO kv (ns, k, v) VALUES (?, ?, ?)", rows)
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+        return len(rows)
+
+
+_STORE = None
+STATS = {"lru": 0, "store_morph": 0, "store_gram": 0, "kiwi": 0, "gram": 0}
+
+
+def open_store(path=None):
+    """공유 캐시를 연다. path 가 없으면 default_store_path(). 열 수 없으면 경고하고 캐시 없이 계산한다(결과는 같다).
+    fork 전에 불러도 된다: 연결은 처음 쓸 때 프로세스마다 연다."""
+    global _STORE
+    path = path or default_store_path()
+    if not path:
+        _STORE = None
+        return None
+    st = _Store(path)
+    try:
+        st._conn()
+    except Exception as e:
+        print(f"[주의] 명사구 캐시를 열 수 없어 캐시 없이 계산합니다: {type(e).__name__}: {e}", file=sys.stderr)
+        _STORE = None
+        return None
+    _STORE = st
+    return path
+
+
+def close_store():
+    global _STORE
+    if _STORE is not None:
+        _STORE.flush()
+    _STORE = None
+
+
+def flush():
+    """작업자가 법령 하나를 끝낼 때 부른다: 새로 계산한 명사구를 한 트랜잭션으로 저장소에 쓴다."""
+    return _STORE.flush() if _STORE is not None else 0
+
+
+def _morph(body, n_refs, pfx):
+    st = _STORE
+    if st is not None:
+        ns, k = _namespaces()[0], json.dumps([body, n_refs, pfx], ensure_ascii=False)
+        hit = st.get(ns, k)
+        if hit is not None:
+            STATS["store_morph"] += 1
+            u = hit["u"]
+            return None if u is None else [tuple(x) for x in u]
+    STATS["kiwi"] += 1
+    us = _units_from_body(body, tuple(f"\x01{i}\x01" for i in range(n_refs)), pfx)
+    if st is not None:
+        st.put(ns, k, {"u": us})
+    return us
+
+
+def _gram_cached(us):
+    st = _STORE
+    if st is not None:
+        ns, k = _namespaces()[1], json.dumps(us, ensure_ascii=False)
+        hit = st.get(ns, k)
+        if hit is not None:
+            STATS["store_gram"] += 1
+            return hit
+    STATS["gram"] += 1
+    res = _gram(us)
+    if st is not None:
+        st.put(ns, k, res)
+    return res
+
+
+_TEMPLATE_CACHE = OrderedDict()
+_TEMPLATE_CACHE_MAX = 50000
+
+
 def _analyze_body(body, n_refs, pfx="Qref"):
     key = (body, n_refs) if pfx == "Qref" else (body, n_refs, pfx)
     hit = _TEMPLATE_CACHE.get(key)
     if hit is not None:
+        _TEMPLATE_CACHE.move_to_end(key)
+        STATS["lru"] += 1
         return hit
-    phs = tuple(f"\x01{i}\x01" for i in range(n_refs))
-    us = _units_from_body(body, phs, pfx)
+    us = _morph(body, n_refs, pfx)
     if us is None:
         res = {"ok": False, "why": "morph", "readings": [], "heads": [], "truncated": False}
     else:
-        trees, trunc = parse(us)
-        if not trees:
-            res = {"ok": False, "why": "grammar", "readings": [], "heads": [], "truncated": False}
-        else:
-            irs = []
-            for t in trees:
-                x = flat(to_ir(t))
-                if x not in irs:
-                    irs.append(x)
-            res = {"ok": True, "readings": irs, "heads": [heads(x) for x in irs], "truncated": trunc}
+        res = _gram_cached(us)
     _TEMPLATE_CACHE[key] = res
-    _NEW_TEMPLATES[key] = res
+    if len(_TEMPLATE_CACHE) > _TEMPLATE_CACHE_MAX:
+        _TEMPLATE_CACHE.popitem(last=False)
     return res
 
 
-def load_disk_cache(path):
-    """디스크에 저장된 형태소·명사구 템플릿 캐시를 부모 프로세스 메모리에 적재한다 (fork CoW 공유)."""
-    try:
-        with open(path, "rb") as f:
-            ver, data = pickle.load(f)
-        if ver == (KIWI_VERSION, _KNP_HASH) and isinstance(data, dict):
-            _TEMPLATE_CACHE.update(data)
-    except Exception:
-        pass
-
-
-def save_disk_cache(path, extra=None):
-    if extra:
-        _TEMPLATE_CACHE.update(extra)
-    if not _TEMPLATE_CACHE:
-        return
-    try:
-        d = os.path.dirname(path)
-        if d:
-            os.makedirs(d, exist_ok=True)
-        tmp = f"{path}.{os.getpid()}.tmp"
-        with open(tmp, "wb") as f:
-            pickle.dump(((KIWI_VERSION, _KNP_HASH), _TEMPLATE_CACHE), f, protocol=pickle.HIGHEST_PROTOCOL)
-        os.replace(tmp, path)
-    except Exception:
-        pass
-
-
-def pop_new_templates():
-    if not _NEW_TEMPLATES:
-        return None
-    out = dict(_NEW_TEMPLATES)
-    _NEW_TEMPLATES.clear()
-    return out
-
-
-@lru_cache(maxsize=200000)
+@lru_cache(maxsize=20000)
 def analyze(text):
     """명사구 문자열 → {'ok', 'readings': [IR], 'heads': [[...]], 'truncated'}"""
     body, refs, pfx = _template_of(text)

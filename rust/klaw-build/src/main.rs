@@ -1666,9 +1666,11 @@ fn stage_sem_inner(b: &Build, tmp_root: &Path) -> R<(Option<SemOut>, Vec<String>
         c.extend(["--knp-templates".into(), ps(&tp), "--chains-out".into(), ps(&chp)]);
         tail(&mut c, &r1);
         run(&c.iter().map(|x| x.as_str()).collect::<Vec<_>>())?;
-        // 다시 분석한 법령에서 부른 글의 템플릿을 _knp_cache.pkl 에 더한다: 옛 피클은 흘려 옮기고 열쇠만 쥔다(knpcache.rs)
-        let ver = vec![py_str(b.env.pv("kiwi_version")), py_str(b.env.pv("knp_hash"))];
-        knpcache::add(&Path::new(&b.a.out).join("sem").join("_knp_cache.pkl"), &tp, &ver).map_err(e("_knp_cache.pkl"))?;
+        // 예전 출력별 _knp_cache.pkl 이 남아 있으면 지운다(#244 공유 저장소로 옮김).
+        let old_knp = Path::new(&b.a.out).join("sem").join("_knp_cache.pkl");
+        if old_knp.exists() {
+            let _ = fs::remove_file(&old_knp);
+        }
         let rep1 = read_json(&r1)?;
         logs.push(format!("[5 sem] Rust 문장층(klaw-sem)으로 법령 {}개", s(&rep1, "laws")));
         (rep1.clone(), rep1)
