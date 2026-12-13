@@ -22,6 +22,7 @@ up(대상) 의 정의:
 """
 import argparse, glob, hashlib, itertools, shutil, json, os, pickle, re, subprocess, sys, tempfile, time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 try:
     import fcntl
 except ImportError:
@@ -185,10 +186,15 @@ def load_base(base):
         if not files:
             raise SystemExit(f"{sp} 에 files_sha256 이 없고 원문 디렉터리도 찾지 못했습니다 ({dirs})")
         print(f"[kbuild] 기준 빌드에 files_sha256 이 없어(해석 실패나 법령ID 중복) 원문 {len(files)}개의 해시를 다시 셉니다", flush=True)
-        fsha = {}
-        for f in files:
-            with open(f, "rb") as fh:
-                fsha[f] = hashlib.sha256(fh.read()).hexdigest()
+        def _hash_one(path):
+            with open(path, "rb") as fh:
+                return hashlib.sha256(fh.read()).hexdigest()
+        io_w = min(16, (os.cpu_count() or 4) * 2)
+        if len(files) >= 32 and io_w > 1:
+            with ThreadPoolExecutor(max_workers=io_w) as ex:
+                fsha = dict(zip(files, ex.map(_hash_one, files)))
+        else:
+            fsha = {f: _hash_one(f) for f in files}
     id_file = {}
     for f, h in fsha.items():
         if h in sha_to_id and sha_to_id[h] not in id_file:
@@ -307,6 +313,34 @@ class Run:
         if rc != 0:
             self.finish(f"failed: {name} (rc {rc})")
             raise SystemExit(rc)
+
+    def steps_parallel(self, specs, max_workers=2):
+        """독립된 단계 [(name, cmd, cwd), ...] 을 동시에 돌린다.
+        build_status.json 의 steps 기록은 입력 순서대로 결정적으로 남긴다.
+        max_workers <= 1 이거나 KLAW_DAG=0 이면 기존 순차 step 과 똑같이 돈다."""
+        if max_workers <= 1 or len(specs) <= 1 or os.environ.get("KLAW_DAG", "").strip() == "0":
+            for name, cmd, cwd in specs:
+                self.step(name, cmd, cwd=cwd)
+            return
+        w = min(max_workers, len(specs))
+        for name, cmd, _ in specs:
+            print(f"[kbuild] {name} (병렬 {w}): {' '.join(cmd)}", flush=True)
+        def _run_one(spec):
+            name, cmd, cwd = spec
+            t0 = time.time()
+            rc = subprocess.call(cmd, cwd=cwd)
+            return {"name": name, "cmd": cmd, "rc": rc, "seconds": round(time.time() - t0, 1)}
+        with ThreadPoolExecutor(max_workers=w) as ex:
+            recs = list(ex.map(_run_one, specs))
+        failed = None
+        for rec in recs:
+            self.status["steps"].append(rec)
+            if rec["rc"] != 0 and failed is None:
+                failed = rec
+        self.save()
+        if failed is not None:
+            self.finish(f"failed: {failed['name']} (rc {failed['rc']})")
+            raise SystemExit(failed["rc"])
 
     def finish(self, result="ok"):
         try:
@@ -455,8 +489,14 @@ def stage_ordin_shards(ordin, out, limit):
     if limit <= 0 or len(files) <= limit:
         return []
     by_region = defaultdict(list)
-    for f in files:
-        by_region[ordin_region(f)].append(f)
+    io_w = min(16, (os.cpu_count() or 4) * 2)
+    if len(files) >= 64 and io_w > 1:
+        with ThreadPoolExecutor(max_workers=io_w) as ex:
+            regs = list(ex.map(ordin_region, files))
+    else:
+        regs = [ordin_region(f) for f in files]
+    for f, reg in zip(files, regs):
+        by_region[reg].append(f)
     parts = ordin_shards(by_region, limit)
     stage = os.path.join(out, "ordin-stage")
     shutil.rmtree(stage, ignore_errors=True)
@@ -470,11 +510,20 @@ def stage_ordin_shards(ordin, out, limit):
     return dirs
 
 
+def _run_steps(run, specs, max_workers=2):
+    fn = getattr(run, "steps_parallel", None)
+    if fn is not None:
+        fn(specs, max_workers=max_workers)
+    else:
+        for name, cmd, cwd in specs:
+            run.step(name, cmd, cwd=cwd)
+
+
 def doc_steps(run, a, snap, law_dirs, law_out, extra):
     """법령 아닌 원문(헌재·판례·해석례·심판례·조약·별표)을 같은 파이프라인으로 (#258). 법령을 문맥으로 주고 법령 빌드의 규범과 맞댄다.
     별표·서식의 본문은 법령 XML 안에 있으므로 licbyl 은 법령 원문을 읽는다. 문맥과 경로가 겹치지 않게 심볼릭 링크로 준다."""
     import kdocs
-    outs = []
+    specs, outs = [], []
     for kind in kdocs.KINDS:
         if kind == "licbyl":
             if not os.path.isdir(os.path.join(snap, kind)):
@@ -489,8 +538,12 @@ def doc_steps(run, a, snap, law_dirs, law_out, extra):
         if not raw:
             continue
         o = os.path.join(a.out, kind)
-        run.step(f"doc {kind}", klawc_cmd([raw], o, a, context=law_dirs, extra=extra + ["--doc", kind, "--norms-from", law_out]))
+        specs.append((f"doc {kind}", klawc_cmd([raw], o, a, context=law_dirs, extra=extra + ["--doc", kind, "--norms-from", law_out]), None))
         outs.append(o)
+    if specs:
+        jobs = a.jobs or os.cpu_count() or 1
+        doc_w = 1 if a.jobs == 1 else min(len(specs), max(1, jobs // 2))
+        _run_steps(run, specs, max_workers=doc_w)
     return outs
 
 
@@ -553,13 +606,17 @@ def cmd_full(a):
     if trty:
         audit_command += ["--semantic-scope", CORPUS_TRTY]
     textra = ["--trty", trty] if trty else []
-    run.step("all-source-xml-audit", audit_command)
     law_out = os.path.join(a.out, "law")
     drv = rust_driver()
     law_extra = (extra + (["--detc", detc] if detc else [])
                  + (["--cases", ",".join(cases)] if cases else []) + textra
                  + (["--trty-norms"] if trty else []))  # 조약 형식화는 법률 빌드에서 한 번만
-    run.step("law+admrul", klawc_cmd(law_dirs, law_out, a, extra=law_extra, driver=drv))
+    # all-source-xml-audit 과 law+admrul 은 서로 다른 출력 파일을 쓰므로 독립 병렬 실행 가능
+    top_w = 1 if a.jobs == 1 else 2
+    _run_steps(run, [
+        ("all-source-xml-audit", audit_command, None),
+        ("law+admrul", klawc_cmd(law_dirs, law_out, a, extra=law_extra, driver=drv), None),
+    ], max_workers=top_w)
     ordin_outs = []
     if ordin and not a.law_only:
         # 자치법규가 많으면 시·도 묶음 조각마다 따로 돈다. 다른 조각은 문맥(--context)으로 주어 조각 사이 인용도 풀린다.

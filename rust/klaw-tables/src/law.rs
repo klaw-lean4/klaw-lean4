@@ -35,9 +35,14 @@ pub struct Article {
     pub code: i64,
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default)]
     pub text: String,
     #[serde(default)]
     pub deleted: Value,
+    #[serde(default)]
+    pub effective: Value,
+    #[serde(default)]
+    pub future: Value,
     pub paras: Vec<Para>,
 }
 

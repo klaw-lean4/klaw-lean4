@@ -49,6 +49,9 @@ struct Args {
     incremental: bool,
     part: String,
     detc: String,
+    cases: String,
+    trty: String,
+    trty_norms: bool,
     date: String,
     python: String,
     ksem: Option<String>,
@@ -57,7 +60,7 @@ struct Args {
 }
 
 fn usage_exit(msg: &str) -> ! {
-    eprintln!("usage: klaw-build all --raw RAW --out OUT [--no-lean] [--no-sem] [--jobs JOBS] [--context CONTEXT] [--incremental] [--part PART] [--detc DETC] [--date DATE] [--python PY] [--ksem DIR] [--parse-cache FILE] [--files-sha FILE]");
+    eprintln!("usage: klaw-build all --raw RAW --out OUT [--no-lean] [--no-sem] [--jobs JOBS] [--context CONTEXT] [--incremental] [--part PART] [--detc DETC] [--cases CASES] [--trty TRTY] [--trty-norms] [--date DATE] [--python PY] [--ksem DIR] [--parse-cache FILE] [--files-sha FILE]");
     eprintln!("klaw-build: error: {msg}");
     std::process::exit(2)
 }
@@ -107,6 +110,9 @@ fn parse_args(argv: &[String]) -> Args {
             "--context" => a.context = val(&mut i),
             "--part" => a.part = val(&mut i),
             "--detc" => a.detc = val(&mut i),
+            "--cases" => a.cases = val(&mut i),
+            "--trty" => a.trty = val(&mut i),
+            "--trty-norms" => a.trty_norms = true,
             "--date" => {
                 let v = val(&mut i);
                 a.date = ymd(&v)
@@ -570,6 +576,10 @@ struct Build {
     part: Option<(i64, i64)>,
     detc_dirs: Vec<String>,
     detc_files: Vec<String>,
+    case_dirs: Vec<String>,
+    case_files: Vec<String>,
+    trty_dirs: Vec<String>,
+    trty_files: Vec<String>,
     eff_date: String,
     np_layer: Option<bool>,
     args_sig: Value,
@@ -620,6 +630,10 @@ impl Build {
         };
         let detc_dirs: Vec<String> = a.detc.split(',').filter(|x| !x.is_empty()).map(String::from).collect();
         let detc_files = xml_files(&a.detc);
+        let case_dirs: Vec<String> = a.cases.split(',').filter(|x| !x.is_empty()).map(String::from).collect();
+        let case_files = if case_dirs.is_empty() { Vec::new() } else { xml_files(&a.cases) };
+        let trty_dirs: Vec<String> = a.trty.split(',').filter(|x| !x.is_empty()).map(String::from).collect();
+        let trty_files = if trty_dirs.is_empty() { Vec::new() } else { xml_files(&a.trty) };
         let mut eff_date = a.date.clone();
         if !detc_dirs.is_empty() && eff_date.is_empty() {
             eff_date = path_date(&a.raw);
@@ -630,12 +644,25 @@ impl Build {
         }
         let np_layer = if a.no_sem { None } else { Some(env.pv("np_avail").as_bool().unwrap_or(false)) };
         let opt_s = |s: &str| Value::String(s.to_string());
-        let args_sig = json!([env.pv("pipeline_ver").clone(), opt_s(&a.raw), opt_s(&a.part), opt_s(&a.context), opt_s(&a.date),
-                              opt_s(&eff_date), opt_s(&a.detc), a.no_lean, a.no_sem,
-                              match np_layer { None => Value::Null, Some(x) => Value::Bool(x) }]);
+        let mut sig_v = vec![
+            env.pv("pipeline_ver").clone(), opt_s(&a.raw), opt_s(&a.part), opt_s(&a.context), opt_s(&a.date),
+            opt_s(&eff_date), opt_s(&a.detc), Value::Bool(a.no_lean), Value::Bool(a.no_sem),
+            match np_layer { None => Value::Null, Some(x) => Value::Bool(x) },
+        ];
+        if !case_dirs.is_empty() {
+            sig_v.push(opt_s(&a.cases));
+        }
+        if !trty_dirs.is_empty() {
+            let mut ts = format!("trty:{}", a.trty);
+            if a.trty_norms {
+                ts.push_str(":norms");
+            }
+            sig_v.push(Value::String(ts));
+        }
+        let args_sig = Value::Array(sig_v);
         Ok(Build {
             out: PathBuf::from(&a.out),
-            files, ctx_files, part, detc_dirs, detc_files, eff_date, np_layer, args_sig,
+            files, ctx_files, part, detc_dirs, detc_files, case_dirs, case_files, trty_dirs, trty_files, eff_date, np_layer, args_sig,
             outputs_ok: false, cur_fsha_pre: None, laws: Vec::new(), roundtrip_checked: 0, roundtrip_ok: 0,
             bad: Vec::new(), dup: Vec::new(), files_sha256: IndexMap::new(), nfuture: 0,
             expiry_targets: 0, expiry_unmarked: 0, expiry_skipped: std::collections::BTreeMap::new(), expiry_rows: Vec::new(),
@@ -726,6 +753,8 @@ fn stage_fast_unchanged(b: &mut Build) -> R<bool> {
         }
         let mut hf = b.all_files();
         hf.extend(b.detc_files.iter().cloned());
+        hf.extend(b.case_files.iter().cloned());
+        hf.extend(b.trty_files.iter().cloned());
         let cur = sha256_many(&hf, b.a.jobs)?;
         let same = &cur == pf;
         b.cur_fsha_pre = Some(cur);
@@ -1140,7 +1169,8 @@ fn stage_parse(b: &mut Build) -> R<bool> {
     if b.a.parse_cache.is_some() {
         println!("[1 parse] 파싱 캐시 적중 {n_hit}/{} (새로 파싱 {n_miss})", all_files.len());
     }
-    for df in b.detc_files.clone() {
+    let extra_hash_files: Vec<String> = b.detc_files.iter().chain(b.case_files.iter()).chain(b.trty_files.iter()).cloned().collect();
+    for df in extra_hash_files {
         if let Some(h) = b.cur_fsha_pre.as_ref().and_then(|m| m.get(&df)) {
             b.files_sha256.insert(df.clone(), h.clone());
         } else if Path::new(&df).exists() {
@@ -1302,6 +1332,53 @@ fn stage_check(b: &mut Build) -> R<bool> {
     if !b.detc_dirs.is_empty() {
         println!("[3b detc] 헌재결정례 {}건 대조, 위헌·불합치 조문 현존 신호 {}", s(&st, "detc_seen"), s(&st, "detc_faults"));
     }
+    let mut trty_stats: Option<Value> = None;
+    let mut case_stats: Option<Value> = None;
+    if !b.trty_dirs.is_empty() || !b.case_dirs.is_empty() {
+        let mut xargs: Vec<String> = vec![
+            "check-extra".into(),
+            "--laws".into(), b.laws_p(),
+            "--refs".into(), ps(&rd.join("refs.jsonl")),
+            "--out".into(), ps(&b.out),
+        ];
+        if !b.trty_dirs.is_empty() {
+            xargs.extend(["--trty".into(), b.trty_dirs.join(",")]);
+        }
+        if b.a.trty_norms {
+            xargs.push("--trty-norms".into());
+        }
+        if !b.case_dirs.is_empty() {
+            xargs.extend(["--cases".into(), b.case_dirs.join(",")]);
+        }
+        let xrefs: Vec<&str> = xargs.iter().map(|s| s.as_str()).collect();
+        let xraw = b.env.py(&xrefs, None)?;
+        let xout: Value = serde_json::from_str(&xraw).map_err(e("check-extra json"))?;
+        if let Some(logs) = xout.get("logs").and_then(|x| x.as_array()) {
+            for ln in logs {
+                if let Some(s) = ln.as_str() {
+                    println!("{s}");
+                }
+            }
+        }
+        if let Some(efs) = xout.get("faults").and_then(|x| x.as_array()) {
+            if !efs.is_empty() {
+                let mut fh = fs::OpenOptions::new().create(true).append(true).open(&faults_p).map_err(e("append faults"))?;
+                for ef in efs {
+                    fh.write_all(&std_line(ef)).map_err(e("append faults"))?;
+                }
+            }
+        }
+        if let Some(v) = xout.get("treaties") {
+            if !v.is_null() {
+                trty_stats = Some(v.clone());
+            }
+        }
+        if let Some(v) = xout.get("cases") {
+            if !v.is_null() {
+                case_stats = Some(v.clone());
+            }
+        }
+    }
     let mut cnt: IndexMap<(String, String), i64> = IndexMap::new();
     let mut nf = 0;
     for ln in lines(&faults_p)?.lines() {
@@ -1352,13 +1429,19 @@ fn stage_check(b: &mut Build) -> R<bool> {
     summary.insert("roundtrip_ok".into(), json!(b.roundtrip_ok));
     summary.insert("refs_ok".into(), st.get("refs_ok").cloned().unwrap_or(Value::Null));
     summary.insert("faults".into(), Value::Object(fm));
+    if let Some(ts) = trty_stats {
+        summary.insert("treaties".into(), ts);
+    }
+    if let Some(cs) = case_stats {
+        summary.insert("cases".into(), cs);
+    }
     write_bytes(&p(b, "summary.json"), &indent1(&Value::Object(summary)))?;
     Ok(false)
 }
 
-fn stage_emit(b: &mut Build) -> R<bool> {
+fn stage_emit_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
     if b.a.no_lean {
-        return Ok(false);
+        return Ok((Vec::new(), Vec::new()));
     }
     let refs = b.refs_checked.clone().unwrap().to_string_lossy().into_owned();
     let faults = p(b, "faults.jsonl").to_string_lossy().into_owned();
@@ -1366,9 +1449,19 @@ fn stage_emit(b: &mut Build) -> R<bool> {
     let out = run(&[b.env.bin("klaw-emit"), "--laws", &b.laws_p(), "--refs", &refs, "--faults", &faults,
                     "--out", &b.a.out, "--kernel", &lean_src, "--jobs", &b.jobs_s()])?;
     let mods: Vec<Value> = serde_json::from_str(out.trim()).map_err(e("klaw-emit"))?;
+    let logs = vec![
+        "[4 emit] Rust(klaw-emit)로 구조 Lean 을 씀".to_string(),
+        format!("[4 emit] 구조 Lean 모듈 {}개", mods.len()),
+    ];
+    Ok((mods, logs))
+}
+
+fn stage_emit(b: &mut Build) -> R<bool> {
+    let (mods, logs) = stage_emit_inner(b)?;
     b.mods = mods;
-    println!("[4 emit] Rust(klaw-emit)로 구조 Lean 을 씀");
-    println!("[4 emit] 구조 Lean 모듈 {}개", b.mods.len());
+    for ln in logs {
+        println!("{ln}");
+    }
     Ok(false)
 }
 
@@ -1378,36 +1471,76 @@ fn extend_mods(b: &mut Build, v: &Value) {
     }
 }
 
-/// kamend_impact.run (개정 영향): klaw-tables amend. amend_impact.jsonl·AmendImpact.lean 을 쓰고 {ais, ast, amods} 를 돌려준다.
-fn amend_impact(b: &mut Build) -> R<Value> {
-    let mut cmd = vec![b.env.bin("klaw-tables").to_string(), "amend".into(), "--laws".into(), b.laws_p(), "--out".into(), b.a.out.clone(),
-                       "--jobs".into(), b.jobs_s()];
-    if b.a.no_lean {
-        cmd.push("--no-lean".into());
+fn push_mods(dst: &mut Vec<Value>, v: &Value) {
+    if let Some(a) = v.as_array() {
+        dst.extend(a.iter().cloned());
     }
-    let o = run(&cmd.iter().map(|x| x.as_str()).collect::<Vec<_>>())?;
-    let am: Value = serde_json::from_str(o.trim()).map_err(e("klaw-tables amend"))?;
-    Ok(json!({"n": am["ais"].clone(), "classifications": am["ast"]["classifications"].clone(), "mods": am["amods"].clone()}))
 }
 
-fn stage_tables(b: &mut Build) -> R<bool> {
-    let mut cmd = vec![b.env.bin("klaw-tables").to_string(), "run".into(), "--laws".into(), b.laws_p(), "--out".into(), b.a.out.clone(),
-                       "--jobs".into(), b.jobs_s()];
-    if b.a.no_lean {
-        cmd.push("--no-lean".into());
+fn stage_tables_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
+    if !b.a.no_lean {
+        fs::create_dir_all(Path::new(&b.a.out).join("lean").join("KLawC")).map_err(e("mkdir KLawC"))?;
     }
-    let sres: Value = serde_json::from_str(run(&cmd.iter().map(|x| x.as_str()).collect::<Vec<_>>())?.trim()).map_err(e("klaw-tables"))?;
-    println!("[4b tax] Rust(klaw-tables)로 누진 구간표·세율표 동치·국세 대응을 봄");
-    extend_mods(b, &sres["tmods"]);
-    extend_mods(b, &sres["emods"]);
+    let laws_p = b.laws_p();
+    let out_s = b.a.out.clone();
+    let date_s = b.a.date.clone();
+    let no_lean = b.a.no_lean;
+    let jobs_s = b.jobs_s();
+    let tables_bin = b.env.bin("klaw-tables").to_string();
+    let num_bin = b.env.bin("klaw-num").to_string();
+
+    // 5개 독립 Rust 테이블 분석(run, caps, deleg, amend, quorum)을 동시에 실행한다.
+    let (r_run, r_caps, r_deleg, r_amend, r_quorum): (R<Value>, R<Value>, R<Value>, R<Value>, R<Value>) =
+        std::thread::scope(|sc| {
+            let h_run = sc.spawn(|| {
+                let mut cmd = vec![tables_bin.as_str(), "run", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
+                if no_lean { cmd.push("--no-lean"); }
+                serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables"))
+            });
+            let h_caps = sc.spawn(|| {
+                let mut cmd = vec![num_bin.as_str(), "caps", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
+                if no_lean { cmd.push("--no-lean"); }
+                serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-num caps"))
+            });
+            let h_deleg = sc.spawn(|| {
+                let mut cmd = vec![tables_bin.as_str(), "deleg", "--laws", &laws_p, "--out", &out_s, "--date", &date_s, "--jobs", &jobs_s];
+                if no_lean { cmd.push("--no-lean"); }
+                serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables deleg"))
+            });
+            let h_amend = sc.spawn(|| {
+                let mut cmd = vec![tables_bin.as_str(), "amend", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
+                if no_lean { cmd.push("--no-lean"); }
+                let am: Value = serde_json::from_str(run(&cmd)?.trim()).map_err(e("klaw-tables amend"))?;
+                Ok(json!({"n": am["ais"].clone(), "classifications": am["ast"]["classifications"].clone(), "mods": am["amods"].clone()}))
+            });
+            let h_quorum = sc.spawn(|| {
+                let mut cmd = vec![tables_bin.as_str(), "quorum", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
+                if no_lean { cmd.push("--no-lean"); }
+                serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables quorum"))
+            });
+            (
+                h_run.join().unwrap_or_else(|_| Err("klaw-tables run thread panicked".into())),
+                h_caps.join().unwrap_or_else(|_| Err("klaw-num caps thread panicked".into())),
+                h_deleg.join().unwrap_or_else(|_| Err("klaw-tables deleg thread panicked".into())),
+                h_amend.join().unwrap_or_else(|_| Err("klaw-tables amend thread panicked".into())),
+                h_quorum.join().unwrap_or_else(|_| Err("klaw-tables quorum thread panicked".into())),
+            )
+        });
+
+    let sres = r_run?;
+    let c = r_caps?;
+    let deleg = r_deleg?;
+    let am = r_amend?;
+    let quorum = r_quorum?;
+
+    let mut mods = Vec::new();
+    let mut logs = Vec::new();
+    logs.push("[4b tax] Rust(klaw-tables)로 누진 구간표·세율표 동치·국세 대응을 봄".to_string());
+    push_mods(&mut mods, &sres["tmods"]);
+    push_mods(&mut mods, &sres["emods"]);
     let eq = &sres["equiv"];
-    println!("[4c equiv] 명시 세율표 {}쌍: 동치 {}, 반례 {}, 보류 {}", s(eq, "pairs"), s(eq, "ok"), s(eq, "counterexample"), s(eq, "hold"));
-    let mut ccmd = vec![b.env.bin("klaw-num").to_string(), "caps".into(), "--laws".into(), b.laws_p(), "--out".into(), b.a.out.clone(),
-                        "--jobs".into(), b.jobs_s()];
-    if b.a.no_lean {
-        ccmd.push("--no-lean".into());
-    }
-    let c: Value = serde_json::from_str(run(&ccmd.iter().map(|x| x.as_str()).collect::<Vec<_>>())?.trim()).map_err(e("klaw-num caps"))?;
+    logs.push(format!("[4c equiv] 명시 세율표 {}쌍: 동치 {}, 반례 {}, 보류 {}", s(eq, "pairs"), s(eq, "ok"), s(eq, "counterexample"), s(eq, "hold")));
+
     let (mut ncap, mut nbad) = (0, 0);
     for ln in lines(&p(b, "caps.jsonl"))?.lines() {
         let ln = ln.map_err(e("caps"))?;
@@ -1417,39 +1550,46 @@ fn stage_tables(b: &mut Build) -> R<bool> {
             nbad += 1;
         }
     }
-    extend_mods(b, &c["mods"]);
+    push_mods(&mut mods, &c["mods"]);
     let mut why: Vec<(String, String)> = c["why"].as_object().map(|m| m.iter().map(|(k, v)| (k.clone(), py_str(v))).collect()).unwrap_or_default();
     why.sort();
-    println!("[4c cap] 한도를 둔 위임 {ncap}쌍 대조, 한도 위반 {nbad}{}",
-             if why.is_empty() { String::new() } else { format!(" (짝짓지 못함: {})", why.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ")) });
-    let laws_p = b.laws_p();
-    let mut te_args: Vec<&str> = vec!["tables-extra", "--laws", &laws_p, "--out", &b.a.out, "--date", &b.a.date];
-    if b.a.no_lean {
-        te_args.push("--no-lean");
-    }
-    let te: Value = serde_json::from_str(b.env.py(&te_args, None)?.trim()).map_err(e("tables-extra"))?;
-    extend_mods(b, &te["dmods"]);
-    println!("{}", s(&te, "dline"));
-    extend_mods(b, &sres["mmods"]);
+    logs.push(format!("[4c cap] 한도를 둔 위임 {ncap}쌍 대조, 한도 위반 {nbad}{}",
+             if why.is_empty() { String::new() } else { format!(" (짝짓지 못함: {})", why.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ")) }));
+
+    push_mods(&mut mods, &deleg["mods"]);
+    logs.push(s(&deleg, "line"));
+
+    push_mods(&mut mods, &sres["mmods"]);
     let m = &sres["mirror"];
-    println!("[4d mirror] 국세 대응 조문 {}개 · 값 {}개 대조, 어긋남 {} ({}개 조문, 일몰 지남 {}, 대응 없음 {})",
-             s(m, "paired"), s(m, "items"), s(m, "unmatched"), s(m, "articlesFlagged"), s(m, "sunsetPassed"), s(m, "noCounterpart"));
-    let am = amend_impact(b)?;
-    extend_mods(b, &am["mods"]);
+    logs.push(format!("[4d mirror] 국세 대응 조문 {}개 · 값 {}개 대조, 어긋남 {} ({}개 조문, 일몰 지남 {}, 대응 없음 {})",
+             s(m, "paired"), s(m, "items"), s(m, "unmatched"), s(m, "articlesFlagged"), s(m, "sunsetPassed"), s(m, "noCounterpart")));
+
+    push_mods(&mut mods, &am["mods"]);
     let mut ac: Vec<(String, String)> = am["classifications"].as_object().map(|m| m.iter().map(|(k, v)| (k.clone(), py_str(v))).collect()).unwrap_or_default();
     ac.sort();
-    println!("[4f amend] 숫자 개정 {}건: {}", s(&am, "n"), ac.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", "));
-    extend_mods(b, &te["qmods"]);
-    println!("{}", s(&te, "qline"));
+    logs.push(format!("[4f amend] 숫자 개정 {}건: {}", s(&am, "n"), ac.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ")));
+
+    push_mods(&mut mods, &quorum["mods"]);
+    logs.push(s(&quorum, "line"));
+
     let tst = &sres["tax"];
     let tg: Vec<String> = sres["tax_grades"].as_array().cloned().unwrap_or_default().iter().map(|x| format!("{} {}", py_str(&x[0]), py_str(&x[1]))).collect();
-    println!("[4b tax] 누진 구간표 {}개 중 {}개 형식화 ({}행, 못 읽은 행 {}), 결함 {}{}", s(tst, "tables"), s(tst, "read"), s(tst, "rows"),
-             s(tst, "row_failed"), s(tst, "faults"), if tg.is_empty() { String::new() } else { format!(": {}", tg.join(", ")) });
+    logs.push(format!("[4b tax] 누진 구간표 {}개 중 {}개 형식화 ({}행, 못 읽은 행 {}), 결함 {}{}", s(tst, "tables"), s(tst, "read"), s(tst, "rows"),
+             s(tst, "row_failed"), s(tst, "faults"), if tg.is_empty() { String::new() } else { format!(": {}", tg.join(", ")) }));
+    Ok((mods, logs))
+}
+
+fn stage_tables(b: &mut Build) -> R<bool> {
+    let (mods, logs) = stage_tables_inner(b)?;
+    b.mods.extend(mods);
+    for ln in logs {
+        println!("{ln}");
+    }
     Ok(false)
 }
 
 /// 명사구 표(kiwipiepy)와 파이썬 피클 캐시 둘을 만드는 자리. Rust 판(klaw-knp)이 생기면 이 함수만 바꾼다.
-fn knp_table(b: &mut Build, chains: &Path, texts: &Path, todo: &Path, tmp: &Path, common: &[String]) -> R<Option<String>> {
+fn knp_table(b: &Build, chains: &Path, texts: &Path, todo: &Path, tmp: &Path, common: &[String]) -> R<Option<String>> {
     let jobs = b.a.jobs.to_string();
     let ps = |x: &Path| x.to_string_lossy().into_owned();
     let (ch, tx, tm, td) = (ps(chains), ps(texts), ps(tmp), ps(todo));
@@ -1462,12 +1602,19 @@ fn knp_table(b: &mut Build, chains: &Path, texts: &Path, todo: &Path, tmp: &Path
     Ok(if kp.is_empty() { None } else { Some(kp) })
 }
 
-fn stage_sem(b: &mut Build) -> R<bool> {
+struct SemOut {
+    penalty: (PathBuf, PathBuf),
+    typing_path: PathBuf,
+    rep: Value,
+}
+
+fn stage_sem_inner(b: &Build, tmp_root: &Path) -> R<(Option<SemOut>, Vec<String>)> {
     if b.a.no_sem {
-        return Ok(false);
+        return Ok((None, Vec::new()));
     }
     let t0 = Instant::now();
-    let d = b.tmp()?.join("klaw-sem");
+    let mut logs = Vec::new();
+    let d = tmp_root.join("klaw-sem");
     fs::create_dir_all(&d).map_err(e("mkdir"))?;
     let refs_p = b.refs_checked.clone().unwrap();
     // junyong = refs(검사 뒤)의 junyong_idx 자리 줄
@@ -1504,8 +1651,8 @@ fn stage_sem(b: &mut Build) -> R<bool> {
     let kiwi: Option<Vec<String>> = b.env.pv("kiwi_args").as_array().map(|a| a.iter().map(py_str).collect());
     if np {
         match &kiwi {
-            Some(_) => println!("[5 sem] Rust 명사구 층(klaw-knp, libkiwi {})으로 분석 (kiwipiepy 를 띄우지 않음)", py_str(b.env.pv("kiwi_lib_version"))),
-            None => println!("[5 sem] Rust 명사구 층을 쓸 수 없어 kiwipiepy 로 표를 만듭니다 ({})", py_str(b.env.pv("kiwi_why"))),
+            Some(_) => logs.push(format!("[5 sem] Rust 명사구 층(klaw-knp, libkiwi {})으로 분석 (kiwipiepy 를 띄우지 않음)", py_str(b.env.pv("kiwi_lib_version")))),
+            None => logs.push(format!("[5 sem] Rust 명사구 층을 쓸 수 없어 kiwipiepy 로 표를 만듭니다 ({})", py_str(b.env.pv("kiwi_why")))),
         }
     }
     let tail = |c: &mut Vec<String>, rp: &Path| {
@@ -1523,7 +1670,7 @@ fn stage_sem(b: &mut Build) -> R<bool> {
         let ver = vec![py_str(b.env.pv("kiwi_version")), py_str(b.env.pv("knp_hash"))];
         knpcache::add(&Path::new(&b.a.out).join("sem").join("_knp_cache.pkl"), &tp, &ver).map_err(e("_knp_cache.pkl"))?;
         let rep1 = read_json(&r1)?;
-        println!("[5 sem] Rust 문장층(klaw-sem)으로 법령 {}개", s(&rep1, "laws"));
+        logs.push(format!("[5 sem] Rust 문장층(klaw-sem)으로 법령 {}개", s(&rep1, "laws")));
         (rep1.clone(), rep1)
     } else {
         let mut c1 = base.clone();
@@ -1541,31 +1688,42 @@ fn stage_sem(b: &mut Build) -> R<bool> {
         tail(&mut c2, &r2);
         run(&c2.iter().map(|x| x.as_str()).collect::<Vec<_>>())?;
         let rep1 = read_json(&r1)?;
-        println!("[5 sem] Rust 문장층(klaw-sem)으로 법령 {}개 (명사구 층이 부를 글 {ntexts})", s(&rep1, "laws"));
+        logs.push(format!("[5 sem] Rust 문장층(klaw-sem)으로 법령 {}개 (명사구 층이 부를 글 {ntexts})", s(&rep1, "laws")));
         (rep1, read_json(&r2)?)
     };
-    b.penalty = Some((pen, pen_st));
     let rep = read_json(&cov)?;
-    b.typing_path = Some(typ);
-    println!("[5b junyong] 치환을 갖춘 준용 {}건의 규범을 호출 지점으로 옮김", s(&rep2, "junyong_moved"));
+    logs.push(format!("[5b junyong] 치환을 갖춘 준용 {}건의 규범을 호출 지점으로 옮김", s(&rep2, "junyong_moved")));
     // _print_sem
     let cov_f = rep["coverage"].as_f64().unwrap_or(0.0);
-    println!("[5 sem] 문장·항목 {}개 중 {}개를 IR 로 ({:.2}%), 모호 {}개, 캐시 재사용 법령 {}, 법령 오류 {}  ({:.0}초)",
-             s(&rep, "units"), s(&rep, "parsed"), cov_f * 100.0, s(&rep, "ambiguous"), s(&rep1, "cached"), s(&rep2, "errors"), t0.elapsed().as_secs_f64());
+    logs.push(format!("[5 sem] 문장·항목 {}개 중 {}개를 IR 로 ({:.2}%), 모호 {}개, 캐시 재사용 법령 {}, 법령 오류 {}  ({:.0}초)",
+             s(&rep, "units"), s(&rep, "parsed"), cov_f * 100.0, s(&rep, "ambiguous"), s(&rep1, "cached"), s(&rep2, "errors"), t0.elapsed().as_secs_f64()));
     if b.np_layer == Some(false) {
-        println!("        명사구 층 꺼짐 (kiwipiepy 없음, coverage.json np_layer=false)");
+        logs.push("        명사구 층 꺼짐 (kiwipiepy 없음, coverage.json np_layer=false)".to_string());
     }
     if let Some(bu) = rep["by_unit"].as_object() {
         for (u, c) in bu {
             let ok = get_i(c, "ok");
             let fail = get_i(c, "fail");
             let rate = c["rate"].as_f64().unwrap_or(0.0);
-            println!("        {:<8} {:>9} / {:<9} {:>6.2}%", u, ok, ok + fail, rate * 100.0);
+            logs.push(format!("        {:<8} {:>9} / {:<9} {:>6.2}%", u, ok, ok + fail, rate * 100.0));
         }
     }
     let fr: Vec<String> = rep["fail_reason"].as_object().map(|m| m.iter().map(|(k, v)| format!("{k} {}", py_str(v))).collect()).unwrap_or_default();
-    println!("        실패 사유: {}", fr.join(", "));
-    b.rep = Some(rep);
+    logs.push(format!("        실패 사유: {}", fr.join(", ")));
+    Ok((Some(SemOut { penalty: (pen, pen_st), typing_path: typ, rep }), logs))
+}
+
+fn stage_sem(b: &mut Build) -> R<bool> {
+    let tmp_root = b.tmp()?;
+    let (out, logs) = stage_sem_inner(b, &tmp_root)?;
+    if let Some(s) = out {
+        b.penalty = Some(s.penalty);
+        b.typing_path = Some(s.typing_path);
+        b.rep = Some(s.rep);
+    }
+    for ln in logs {
+        println!("{ln}");
+    }
     Ok(false)
 }
 
@@ -1631,20 +1789,37 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
     let d = b.tmp()?;
     let nd = d.join("norm");
     let ps = |x: &Path| x.to_string_lossy().into_owned();
-    let mut cmd = vec![b.env.bin("klaw-norm").to_string(), "check".into(), "--shards".into(), ps(&p(b, "shards")), "--out".into(), ps(&nd),
-                       "--jobs".into(), b.jobs_s()];
-    if !b.a.no_lean {
-        cmd.push("--full".into());
-    }
-    run(&cmd.iter().map(|x| x.as_str()).collect::<Vec<_>>())?;
+    let shards_s = ps(&p(b, "shards"));
+    let nd_s = ps(&nd);
+    let jobs_s = b.jobs_s();
+    let laws_p = b.laws_p();
+    let norm_bin = b.env.bin("klaw-norm").to_string();
+    let num_bin = b.env.bin("klaw-num").to_string();
+    let no_lean = b.a.no_lean;
+    let fines_raw = d.join("fines.raw.jsonl");
+
+    // klaw-norm check 와 klaw-num fines 는 입력·출력이 독립이므로 동시에 실행한다.
+    let (r_norm, r_fines): (R<String>, R<String>) = std::thread::scope(|sc| {
+        let h_norm = sc.spawn(|| {
+            let mut cmd = vec![norm_bin.as_str(), "check", "--shards", &shards_s, "--out", &nd_s, "--jobs", &jobs_s];
+            if !no_lean { cmd.push("--full"); }
+            run(&cmd)
+        });
+        let h_fines = sc.spawn(|| {
+            let mut fc = Command::new(&num_bin);
+            fc.args(["fines", "--laws", &laws_p, "--jobs", &jobs_s]);
+            run_cmd(fc, Some(&fines_raw))
+        });
+        (
+            h_norm.join().unwrap_or_else(|_| Err("klaw-norm thread panicked".into())),
+            h_fines.join().unwrap_or_else(|_| Err("klaw-num fines thread panicked".into())),
+        )
+    });
+    r_norm?;
+    r_fines?;
     let st = read_json(&nd.join("check_stats.json"))?;
     let typ = b.typing_path.clone().unwrap();
     let ntyping = count_lines(&typ)?;
-    // fines: klaw-num fines 의 줄
-    let fines_raw = d.join("fines.raw.jsonl");
-    let mut fc = Command::new(b.env.bin("klaw-num"));
-    fc.args(["fines", "--laws", &b.laws_p(), "--jobs", &b.jobs_s()]);
-    run_cmd(fc, Some(&fines_raw))?;
     println!("[7 fine] Rust(klaw-num)로 과태료 금액을 읽음");
     let (mut nfines, mut nover) = (0, 0);
     for ln in lines(&fines_raw)?.lines() {
@@ -1690,9 +1865,6 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
     println!("        그룹 크기 분포: {}", gsz.iter().map(|(k, v)| format!("≥{k}: {v}")).collect::<Vec<_>>().join(", "));
     let mut muts: HashMap<String, HashMap<usize, Map<String, Value>>> = HashMap::new();
     if !b.a.no_lean {
-        let o = run(&[b.env.bin("klaw-emit"), "penalty", "--rows", &ps(&p(b, "penalty_targets.jsonl")), "--out", &b.a.out])?;
-        let m: Value = serde_json::from_str(o.trim()).map_err(e("klaw-emit penalty"))?;
-        extend_mods(b, &m);
         let ed = d.join("emit_checks_in");
         fs::create_dir_all(&ed).map_err(e("mkdir"))?;
         for (name, src) in [("conflicts", "conflicts.full.jsonl"), ("certs", "certs.jsonl"), ("qconf", "quantity_conflicts.jsonl"),
@@ -1702,8 +1874,29 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
         link_or_copy(&typ, &ed.join("typing.jsonl"))?;
         link_or_copy(&fines_raw, &ed.join("fines.jsonl"))?;
         let mut_p = d.join("mutations.jsonl");
-        let o = run(&[b.env.bin("klaw-emit"), "checks", "--in", &ps(&ed), "--out", &b.a.out, "--mutations", &ps(&mut_p), "--jobs", &b.jobs_s()])?;
-        let res: Value = serde_json::from_str(o.trim()).map_err(e("klaw-emit checks"))?;
+        let emit_bin = b.env.bin("klaw-emit").to_string();
+        let pen_rows_s = ps(&p(b, "penalty_targets.jsonl"));
+        let ed_s = ps(&ed);
+        let mut_s = ps(&mut_p);
+        let out_s = b.a.out.clone();
+        // klaw-emit penalty 와 klaw-emit checks 는 출력 파일이 분리되어 있으므로 동시에 실행한다.
+        let (r_pen, r_chk): (R<Value>, R<Value>) = std::thread::scope(|sc| {
+            let h_pen = sc.spawn(|| {
+                let o = run(&[emit_bin.as_str(), "penalty", "--rows", &pen_rows_s, "--out", &out_s])?;
+                serde_json::from_str::<Value>(o.trim()).map_err(e("klaw-emit penalty"))
+            });
+            let h_chk = sc.spawn(|| {
+                let o = run(&[emit_bin.as_str(), "checks", "--in", &ed_s, "--out", &out_s, "--mutations", &mut_s, "--jobs", &jobs_s])?;
+                serde_json::from_str::<Value>(o.trim()).map_err(e("klaw-emit checks"))
+            });
+            (
+                h_pen.join().unwrap_or_else(|_| Err("klaw-emit penalty thread panicked".into())),
+                h_chk.join().unwrap_or_else(|_| Err("klaw-emit checks thread panicked".into())),
+            )
+        });
+        let m = r_pen?;
+        let res = r_chk?;
+        extend_mods(b, &m);
         extend_mods(b, &res["mods"]);
         println!("        무모순 인증서 {}개 (원자가 많아 건너뜀 {})", s(&res, "certs_ok"), s(&res, "certs_skipped"));
         println!("        [7 check] Rust(klaw-norm, klaw-emit checks)로 검사하고 검사 Lean 을 씀");
@@ -1861,6 +2054,35 @@ const STAGES: [(&str, Stage); 12] = [
     ("state", stage_state),
 ];
 
+fn mem_available_mb() -> Option<u64> {
+    let txt = fs::read_to_string("/proc/meminfo").ok()?;
+    for ln in txt.lines() {
+        if let Some(rest) = ln.strip_prefix("MemAvailable:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb / 1024);
+        }
+    }
+    None
+}
+
+fn can_dag_parallel(b: &Build) -> bool {
+    if std::env::var("KLAW_DAG").as_deref() == Ok("0") {
+        return false;
+    }
+    let eff_jobs = if b.a.jobs > 0 { b.a.jobs } else { cpu_count() };
+    if eff_jobs < 2 {
+        return false;
+    }
+    if b.laws.len() > 500 {
+        if let Some(avail) = mem_available_mb() {
+            if avail < 1536 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// `klawc.run_build`: 단계마다 걸린 시간과 메모리(kmem.snapshot + Sampler)를 적고, 단계가 시작하고 끝날 때마다
 /// OUT/build_stages.json 을 다시 쓴다. "running" 은 그때 돌던 단계(죽으면 그 단계가 남는다, #178·#180).
 fn run_build(b: &mut Build) -> R<Option<String>> {
@@ -1884,7 +2106,77 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
         }
     };
     let mut current: Option<&str> = None;
-    for (name, f) in STAGES {
+    let mut idx = 0usize;
+    while idx < STAGES.len() {
+        let (name, f) = STAGES[idx];
+        // emit(6), tables(7), sem(8) 은 입력·출력이 분리되어 있으므로 조건이 맞으면 3-way DAG 병렬 실행한다.
+        if name == "emit" && can_dag_parallel(b) {
+            current = Some("emit+tables+sem");
+            save(b, &stopped, &mem, current);
+            let tmp_root = match b.tmp() {
+                Ok(t) => t,
+                Err(x) => { res = Err(format!("[sem] {x}")); break; }
+            };
+            if !b.a.no_lean {
+                if let Err(x) = fs::create_dir_all(Path::new(&b.a.out).join("lean").join("KLawC")) {
+                    res = Err(format!("[emit] mkdir KLawC: {x}"));
+                    break;
+                }
+            }
+            let smp = kmem::Sampler::start();
+            let b_ref: &Build = b;
+            let (r_emit, r_tables, r_sem) = std::thread::scope(|sc| {
+                let h_emit = sc.spawn(|| {
+                    let t0 = Instant::now();
+                    let r = stage_emit_inner(b_ref);
+                    (r, (t0.elapsed().as_secs_f64() * 1000.0).round() / 1000.0)
+                });
+                let h_tables = sc.spawn(|| {
+                    let t0 = Instant::now();
+                    let r = stage_tables_inner(b_ref);
+                    (r, (t0.elapsed().as_secs_f64() * 1000.0).round() / 1000.0)
+                });
+                let t0_sem = Instant::now();
+                let rs = stage_sem_inner(b_ref, &tmp_root);
+                let s_sem = (t0_sem.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
+                (
+                    h_emit.join().unwrap_or_else(|_| (Err("emit thread panicked".into()), 0.0)),
+                    h_tables.join().unwrap_or_else(|_| (Err("tables thread panicked".into()), 0.0)),
+                    (rs, s_sem),
+                )
+            });
+            let peak = smp.finish();
+            let snap = kmem::snapshot();
+            let mut m = snap;
+            m.extend(peak);
+            let m_val = Value::Object(m);
+
+            let ((e_res, e_sec), (t_res, t_sec), (s_res, s_sec)) = (r_emit, r_tables, r_sem);
+            match (e_res, t_res, s_res) {
+                (Ok((emods, elogs)), Ok((tmods, tlogs)), Ok((sout, slogs))) => {
+                    b.mods = emods;
+                    b.mods.extend(tmods);
+                    if let Some(so) = sout {
+                        b.penalty = Some(so.penalty);
+                        b.typing_path = Some(so.typing_path);
+                        b.rep = Some(so.rep);
+                    }
+                    for ln in elogs.into_iter().chain(tlogs).chain(slogs) {
+                        println!("{ln}");
+                    }
+                    for (sn, ss) in [("emit", e_sec), ("tables", t_sec), ("sem", s_sec)] {
+                        b.timings.push((sn.to_string(), ss));
+                        mem.insert(sn.to_string(), m_val.clone());
+                    }
+                    current = None;
+                    idx += 3;
+                    continue;
+                }
+                (Err(x), _, _) => { res = Err(format!("[emit] {x}")); break; }
+                (_, Err(x), _) => { res = Err(format!("[tables] {x}")); break; }
+                (_, _, Err(x)) => { res = Err(format!("[sem] {x}")); break; }
+            }
+        }
         current = Some(name);
         save(b, &stopped, &mem, Some(name));
         let t0 = Instant::now();
@@ -1909,6 +2201,7 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
                 break;
             }
         }
+        idx += 1;
     }
     if let Some(t) = b.tmp.take() {
         let _ = fs::remove_dir_all(t);
