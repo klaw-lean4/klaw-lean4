@@ -25,4 +25,5 @@ jobs:
           for f in lean/lean-toolchain pilot/lean-toolchain; do
             elan toolchain install "$(cut -d: -f2 "$f")"
           done
+          elan default "$(cut -d: -f2 lean/lean-toolchain)"
           lean --version
