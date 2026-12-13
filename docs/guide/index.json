@@ -426,12 +426,12 @@
     "en": "docs/guide/en/08-sentence-layer.md"
    },
    "updated": {
-    "ko": "2026-12-12",
-    "en": "2026-12-12"
+    "ko": "2026-12-13",
+    "en": "2026-12-13"
    },
    "basis_commit": {
-    "ko": "eb501c0d9409",
-    "en": "eb501c0d9409"
+    "ko": "db4559ade540",
+    "en": "db4559ade540"
    },
    "sources": [
     "ksem/_ksem_fast.c",
