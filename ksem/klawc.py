@@ -122,6 +122,10 @@ def first(el, tags, deep=True):
 _PARA_ITEM_HEAD_RX = re.compile(r"\s*(\d+)(?:의(\d+))?\.")
 _PARA_CIRCLED_LEAD_RX = re.compile(r"^[①-㊿]\s*")
 _ART_TEXT_HEAD_RX = re.compile(r"제\s*(\d+)\s*조(?:\s*의\s*(\d+))?\s*(?:\(([^)]*)\))?")
+# #318: 장·절 표제 행('제2장 조직' 등)은 조가 아니다. Python \s 는 U+3000/U+00A0 를 이미 포함한다
+_HEADING_LINE_RX = re.compile(r"^\s*제\s*\d+\s*(편|장|절)(\s|\u3000|\u00a0|$|<)", re.M)
+# '제2장 내지 제5장' 인용 구간은 표제가 아닌 본문이다(측정: admrul 표제류 4만여 줄 중 본문 4줄)
+_HEADING_REF_RANGE_RX = re.compile(r"제\s*\d+\s*(편|장|절)\s*내지\s*제\s*\d+\s*(편|장|절)")
 
 def para_from_text(no, text):
     parts = ITEM_SPLIT.split(text)
@@ -133,6 +137,11 @@ def para_from_text(no, text):
 
 def articles_from_text(full):
     """구조 태그가 없는 본문(행정규칙 등): 원문 텍스트에서 조·항·호를 다시 세운다."""
+    # #318: 장·절 표제 행을 줄 단위 제거. 제거하지 않으면 표제 행이 앞 조문 본문에 섞여 들어온다.
+    # 중간 인용('제2장의', '제2편제1장')은 장·절 뒤에 공백이 없어 _HEADING_LINE_RX 가 거부한다.
+    if _HEADING_LINE_RX.search(full):
+        full = "\n".join(ln for ln in full.split("\n")
+                         if not (_HEADING_LINE_RX.match(ln) and not _HEADING_REF_RANGE_RX.search(ln)))
     arts = []
     for chunk in ART_SPLIT.split(full):
         body = chunk.strip()
