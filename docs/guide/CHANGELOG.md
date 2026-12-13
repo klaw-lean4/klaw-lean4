@@ -5,6 +5,8 @@ Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
 ## 2026-12-13
 
+- [구조 검사(한·영) / structure checks] 헌재 대조가 주문만 문장별로 읽고, 「」 없는 법령명·구판·일부 위헌·항호 삭제·조문참고자료 표지를 다루도록 바뀐 것을 적었습니다. (#208, #209)
+- [structure checks] Documented that the Constitutional Court cross-check reads only the operative part, sentence by sentence, and handles bare law names, old versions, partial holdings, deleted paragraphs and article reference notes. (#208, #209)
 - [구조 검사·규범 충돌 검사·Lean 커널·등급과 출력(한·영) / structure checks, norm checks, Lean kernel, grades and outputs] 부칙이 정한 조항별 효력 기한 신호 `provisionExpired`, 기한이 지난 조항을 충돌 짝에서 빼는 규칙(유형별 빌드 포함), `expiry.jsonl`을 더했습니다. (#214)
 
 ## 2026-12-12
