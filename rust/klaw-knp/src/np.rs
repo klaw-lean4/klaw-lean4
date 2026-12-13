@@ -70,6 +70,26 @@ impl Ir {
             Ir::D(m) => serde_json::Value::Object(m.iter().map(|(k, v)| (k.clone(), v.to_json())).collect()),
         }
     }
+    pub fn from_json(v: &serde_json::Value) -> Option<Ir> {
+        match v {
+            serde_json::Value::String(s) => Some(Ir::S(s.clone())),
+            serde_json::Value::Array(a) => {
+                let mut out = Vec::with_capacity(a.len());
+                for x in a {
+                    out.push(Ir::from_json(x)?);
+                }
+                Some(Ir::L(out))
+            }
+            serde_json::Value::Object(m) => {
+                let mut out = Vec::with_capacity(m.len());
+                for (k, x) in m {
+                    out.push((k.clone(), Ir::from_json(x)?));
+                }
+                Some(Ir::D(out))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// `np_key`
@@ -212,6 +232,37 @@ pub enum K {
     Case,
     Adv,
     Det,
+}
+
+impl K {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            K::N => "N",
+            K::Gen => "GEN",
+            K::Cj => "CJ",
+            K::V => "V",
+            K::Vetm => "VETM",
+            K::Cv => "CV",
+            K::Case => "CASE",
+            K::Adv => "ADV",
+            K::Det => "DET",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<K> {
+        match s {
+            "N" => Some(K::N),
+            "GEN" => Some(K::Gen),
+            "CJ" => Some(K::Cj),
+            "V" => Some(K::V),
+            "VETM" => Some(K::Vetm),
+            "CV" => Some(K::Cv),
+            "CASE" => Some(K::Case),
+            "ADV" => Some(K::Adv),
+            "DET" => Some(K::Det),
+            _ => None,
+        }
+    }
 }
 
 /// `_units_from_body(body, refs, pfx)`. 읽을 수 없는 형태소가 있으면 None.
@@ -620,21 +671,40 @@ impl Res {
         m.insert("truncated".into(), self.truncated.into());
         serde_json::Value::Object(m)
     }
+
+    pub fn from_json(v: &serde_json::Value) -> Option<Res> {
+        let ok = v.get("ok")?.as_bool()?;
+        let why = match v.get("why").and_then(|x| x.as_str()) {
+            Some("morph") => Some("morph"),
+            Some("grammar") => Some("grammar"),
+            _ => None,
+        };
+        let readings_a = v.get("readings")?.as_array()?;
+        let mut readings = Vec::with_capacity(readings_a.len());
+        for x in readings_a {
+            readings.push(Ir::from_json(x)?);
+        }
+        let heads_a = v.get("heads")?.as_array()?;
+        let mut heads = Vec::with_capacity(heads_a.len());
+        for h in heads_a {
+            let ha = h.as_array()?;
+            let mut row = Vec::with_capacity(ha.len());
+            for s in ha {
+                row.push(s.as_str()?.to_string());
+            }
+            heads.push(row);
+        }
+        let truncated = v.get("truncated")?.as_bool()?;
+        Some(Res { ok, why, readings, heads, truncated })
+    }
 }
 
-/// `_analyze_body(body, n_refs, pfx)` (캐시 없이)
-pub fn analyze_body(kiwi: &Kiwi, body: &str, n_refs: usize, pfx: &str) -> Result<Res, String> {
-    let phs: Vec<String> = (0..n_refs).map(|i| format!("\x01{i}\x01")).collect();
-    let us = units_from_body(kiwi, body, &phs, pfx)?;
-    let fail = |why| Res { ok: false, why: Some(why), readings: vec![], heads: vec![], truncated: false };
-    let us = match us {
-        None => return Ok(fail("morph")),
-        Some(u) => u,
-    };
+/// 문법 층: 단위 열 → 읽기. 단위 열이 같으면 결과가 같다.
+pub fn gram_only(us: &[(K, String)]) -> Res {
     let mut ar = Arena::default();
-    let (trees, trunc) = parse(&us, &mut ar);
+    let (trees, trunc) = parse(us, &mut ar);
     if trees.is_empty() {
-        return Ok(fail("grammar"));
+        return Res { ok: false, why: Some("grammar"), readings: vec![], heads: vec![], truncated: false };
     }
     let mut irs: Vec<Ir> = vec![];
     for t in trees {
@@ -644,7 +714,18 @@ pub fn analyze_body(kiwi: &Kiwi, body: &str, n_refs: usize, pfx: &str) -> Result
         }
     }
     let hs = irs.iter().map(heads).collect();
-    Ok(Res { ok: true, why: None, readings: irs, heads: hs, truncated: trunc })
+    Res { ok: true, why: None, readings: irs, heads: hs, truncated: trunc }
+}
+
+/// `_analyze_body(body, n_refs, pfx)` (캐시 없이)
+pub fn analyze_body(kiwi: &Kiwi, body: &str, n_refs: usize, pfx: &str) -> Result<Res, String> {
+    let phs: Vec<String> = (0..n_refs).map(|i| format!("\x01{i}\x01")).collect();
+    let us = units_from_body(kiwi, body, &phs, pfx)?;
+    let us = match us {
+        None => return Ok(Res { ok: false, why: Some("morph"), readings: vec![], heads: vec![], truncated: false }),
+        Some(u) => u,
+    };
+    Ok(gram_only(&us))
 }
 
 /// `_sub_refs`: 문자열 안의 \x01(\d+)\x01 을 refs[i] 로

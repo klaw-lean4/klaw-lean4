@@ -1663,10 +1663,10 @@ fn stage_sem_inner(b: &Build, tmp_root: &Path) -> R<(Option<SemOut>, Vec<String>
         let mut c = base.clone();
         c.extend(ka.iter().cloned());
         c.extend(rec_ver.iter().cloned());
-        c.extend(["--knp-templates".into(), ps(&tp), "--chains-out".into(), ps(&chp)]);
+        c.extend(["--chains-out".into(), ps(&chp)]);
         tail(&mut c, &r1);
         run(&c.iter().map(|x| x.as_str()).collect::<Vec<_>>())?;
-        // 예전 출력별 _knp_cache.pkl 이 남아 있으면 지운다(#244 공유 저장소로 옮김).
+        // 예전 출력별 _knp_cache.pkl 이 남아 있으면 지운다(#244 공유 SQLite 저장소로 옮김).
         let old_knp = Path::new(&b.a.out).join("sem").join("_knp_cache.pkl");
         if old_knp.exists() {
             let _ = fs::remove_file(&old_knp);

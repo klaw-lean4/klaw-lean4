@@ -17,3 +17,5 @@ path = "src/main.rs"
 libloading = "0.8"
 serde_json = { version = "1", features = ["preserve_order"] }
 rayon = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+sha2 = "0.10"
