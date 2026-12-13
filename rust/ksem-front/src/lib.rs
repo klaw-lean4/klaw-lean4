@@ -8,12 +8,13 @@ pub mod eval;
 pub mod grammar;
 pub mod karith;
 pub mod knorm;
+pub mod kterm;
 pub mod lexer;
 #[macro_use]
 pub mod py;
 mod pytables;
 
-pub use analyze::{analyze_clause, analyze_item, analyze_text};
+pub use analyze::{analyze_clause, analyze_item, analyze_item_with_table, analyze_text, analyze_text_with_table};
 pub use lexer::clean;
 pub use py::V;
 
