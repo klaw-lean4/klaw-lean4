@@ -1,0 +1,449 @@
+use crate::targets::{SerialSpec, TargetSpec};
+use anyhow::{anyhow, Result};
+use quick_xml::events::Event;
+use quick_xml::Reader;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use url::Url;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CatalogItem {
+    pub serial: String,
+    pub law_id: String,
+    pub name: String,
+    pub kind: String,
+    pub eff: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum XmlVerdict {
+    Valid,
+    HtmlError(String),
+    Unavailable(String),
+    Invalid(String),
+}
+
+fn trim_xml_prefix(bytes: &[u8]) -> &[u8] {
+    let mut s = bytes;
+    if s.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        s = &s[3..];
+    }
+    while let Some(&b) = s.first() {
+        if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+/// Validates that `bytes` is well-formed XML, not an HTML error page, and checks
+/// for explicit law.go.kr "unavailable" payloads.
+pub fn validate_xml(bytes: &[u8]) -> XmlVerdict {
+    if bytes.len() < 40 {
+        return XmlVerdict::Invalid(format!("empty/short response ({} bytes)", bytes.len()));
+    }
+    let trimmed = trim_xml_prefix(bytes);
+    let head_len = trimmed.len().min(128);
+    let head_lower = String::from_utf8_lossy(&trimmed[..head_len]).to_ascii_lowercase();
+    if head_lower.starts_with("<!doctype html") || head_lower.starts_with("<html") {
+        return XmlVerdict::HtmlError("received HTML instead of API XML".to_string());
+    }
+
+    let mut reader = Reader::from_reader(trimmed);
+    reader.config_mut().trim_text(false);
+
+    let mut buf = Vec::new();
+    let mut root_tag: Option<String> = None;
+    let mut depth: usize = 0;
+    let mut root_child_elements: usize = 0;
+    let mut root_text = String::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                if depth == 0 {
+                    if name.eq_ignore_ascii_case("html") {
+                        return XmlVerdict::HtmlError("received <html> root instead of API XML".to_string());
+                    }
+                    root_tag = Some(name);
+                } else if depth == 1 {
+                    root_child_elements += 1;
+                }
+                depth += 1;
+            }
+            Ok(Event::Empty(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                if depth == 0 {
+                    if name.eq_ignore_ascii_case("html") {
+                        return XmlVerdict::HtmlError("received <html> root instead of API XML".to_string());
+                    }
+                    root_tag = Some(name);
+                } else if depth == 1 {
+                    root_child_elements += 1;
+                }
+            }
+            Ok(Event::End(_)) => {
+                if depth == 0 {
+                    return XmlVerdict::Invalid("unexpected closing tag".to_string());
+                }
+                depth -= 1;
+            }
+            Ok(Event::Text(e)) => {
+                if depth == 1 && root_child_elements == 0 {
+                    if let Ok(t) = e.unescape() {
+                        root_text.push_str(&t);
+                    }
+                }
+            }
+            Ok(Event::CData(e)) => {
+                if depth == 1 && root_child_elements == 0 {
+                    root_text.push_str(&String::from_utf8_lossy(e.as_ref()));
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => {
+                return XmlVerdict::Invalid(format!("XML parse error: {e}"));
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    if depth != 0 {
+        return XmlVerdict::Invalid("unclosed XML tag".to_string());
+    }
+    let Some(root) = root_tag else {
+        return XmlVerdict::Invalid("no XML root element".to_string());
+    };
+
+    if root_child_elements == 0 {
+        let msg = root_text.trim();
+        if (root == "Law" || root == "Error" || root == "error" || root.ends_with("Service"))
+            && (msg.contains("없습니다")
+                || msg.contains("존재하지 않")
+                || msg.contains("데이터가 없"))
+        {
+            return XmlVerdict::Unavailable(msg.to_string());
+        }
+    }
+
+    XmlVerdict::Valid
+}
+
+/// Extracts a query parameter value from a relative or absolute URL string.
+pub fn extract_url_param(raw_url: &str, key: &str) -> Option<String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        Url::parse(trimmed).ok()?
+    } else if trimmed.starts_with('/') {
+        Url::parse(&format!("http://www.law.go.kr{trimmed}")).ok()?
+    } else {
+        Url::parse(&format!("http://www.law.go.kr/?{trimmed}")).ok()?
+    };
+    parsed
+        .query_pairs()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn first_nonempty(fields: &HashMap<String, String>, tags: &[&str]) -> String {
+    for &t in tags {
+        if let Some(v) = fields.get(t) {
+            let tv = v.trim();
+            if !tv.is_empty() {
+                return tv.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn compute_serial(fields: &HashMap<String, String>, spec: SerialSpec) -> String {
+    match spec {
+        SerialSpec::Tag(t) => fields.get(t).map(|s| s.trim().to_string()).unwrap_or_default(),
+        SerialSpec::Composite(tags) => {
+            let mut parts = Vec::with_capacity(tags.len());
+            for &t in tags {
+                let v = fields.get(t).map(|s| s.trim()).unwrap_or("");
+                if v.is_empty() {
+                    return String::new();
+                }
+                parts.push(v);
+            }
+            parts.join("_")
+        }
+        SerialSpec::UrlParam { tag, param } => fields
+            .get(tag)
+            .and_then(|u| extract_url_param(u, param))
+            .unwrap_or_default(),
+    }
+}
+
+/// Parses a single `lawSearch.do` list page XML into `(total_count, items)`.
+/// Uses streaming `quick-xml` events so raw XML bytes can be dropped immediately.
+pub fn parse_list_page(bytes: &[u8], spec: &TargetSpec) -> Result<(Option<usize>, Vec<CatalogItem>)> {
+    let trimmed = trim_xml_prefix(bytes);
+    let mut reader = Reader::from_reader(trimmed);
+    reader.config_mut().trim_text(false);
+
+    let mut buf = Vec::new();
+    let mut total_cnt: Option<usize> = None;
+    let mut items = Vec::new();
+
+    let mut depth: usize = 0;
+    let mut in_total_tag = false;
+    let mut total_text = String::new();
+
+    let mut in_item = false;
+    let mut item_depth: usize = 0;
+    let mut current_fields: HashMap<String, String> = HashMap::new();
+    let mut active_field: Option<String> = None;
+    let mut active_text = String::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                if depth == 1 && !in_item {
+                    if tag == "totalCnt" || tag == "검색결과개수" {
+                        in_total_tag = true;
+                        total_text.clear();
+                    } else if tag == spec.item_tag {
+                        in_item = true;
+                        item_depth = depth;
+                        current_fields.clear();
+                    }
+                } else if in_item && depth == item_depth + 1 {
+                    active_field = Some(tag);
+                    active_text.clear();
+                }
+                depth += 1;
+            }
+            Ok(Event::Empty(e)) => {
+                let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                if in_item && depth == item_depth + 1 {
+                    current_fields.entry(tag).or_default();
+                }
+            }
+            Ok(Event::Text(e)) => {
+                let text = e.unescape().map_err(|err| anyhow!("XML unescape error: {err}"))?;
+                if in_total_tag && depth == 2 {
+                    total_text.push_str(&text);
+                } else if in_item && active_field.is_some() && depth == item_depth + 2 {
+                    active_text.push_str(&text);
+                }
+            }
+            Ok(Event::CData(e)) => {
+                let text = String::from_utf8_lossy(e.as_ref());
+                if in_total_tag && depth == 2 {
+                    total_text.push_str(&text);
+                } else if in_item && active_field.is_some() && depth == item_depth + 2 {
+                    active_text.push_str(&text);
+                }
+            }
+            Ok(Event::End(e)) => {
+                if depth == 0 {
+                    return Err(anyhow!("unexpected closing tag in list XML"));
+                }
+                depth -= 1;
+                let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                if in_total_tag && depth == 1 {
+                    let s = total_text.trim();
+                    if let Ok(n) = s.parse::<usize>() {
+                        if total_cnt.is_none() || tag == "totalCnt" {
+                            total_cnt = Some(n);
+                        }
+                    }
+                    in_total_tag = false;
+                } else if in_item && depth == item_depth + 1 {
+                    if let Some(f) = active_field.take() {
+                        current_fields.insert(f, active_text.trim().to_string());
+                    }
+                } else if in_item && depth == item_depth {
+                    let serial = compute_serial(&current_fields, spec.serial_spec);
+                    if !serial.is_empty() {
+                        let raw_id = first_nonempty(&current_fields, spec.id_tags);
+                        let law_id = if raw_id.is_empty() { serial.clone() } else { raw_id };
+                        let name = first_nonempty(&current_fields, spec.name_tags);
+                        let kind = first_nonempty(&current_fields, spec.kind_tags);
+                        let eff = first_nonempty(&current_fields, spec.eff_tags);
+                        let source = spec.source_tag.map(|st| {
+                            current_fields
+                                .get(st)
+                                .map(|s| s.trim().to_string())
+                                .unwrap_or_default()
+                        });
+                        items.push(CatalogItem {
+                            serial,
+                            law_id,
+                            name,
+                            kind,
+                            eff,
+                            source,
+                        });
+                    }
+                    in_item = false;
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(anyhow!("XML list parse error: {e}")),
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    Ok((total_cnt, items))
+}
+
+/// Filters duplicate serials preserving first-seen order.
+#[allow(dead_code)]
+pub fn dedup_items(items: Vec<CatalogItem>) -> Vec<CatalogItem> {
+    let mut seen = HashSet::with_capacity(items.len());
+    let mut out = Vec::with_capacity(items.len());
+    for it in items {
+        if seen.insert(it.serial.clone()) {
+            out.push(it);
+        }
+    }
+    out
+}
+
+/// Redacts `OC=<value>` (case-insensitive) from URLs or error strings so API keys never leak to logs.
+pub fn redact_oc(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let is_oc = i + 3 <= bytes.len()
+            && bytes[i].eq_ignore_ascii_case(&b'o')
+            && bytes[i + 1].eq_ignore_ascii_case(&b'c')
+            && bytes[i + 2] == b'='
+            && (i == 0 || matches!(bytes[i - 1], b'?' | b'&' | b' ' | b'\t' | b'"' | b'\'' | b'('));
+        if is_oc {
+            out.push_str(&s[i..i + 3]);
+            out.push_str("***");
+            i += 3;
+            while i < bytes.len()
+                && !matches!(bytes[i], b'&' | b' ' | b'"' | b'\'' | b')' | b'\n' | b'\r')
+            {
+                i += 1;
+            }
+        } else {
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::targets::find_target;
+
+    #[test]
+    fn validates_xml_verdicts() {
+        let valid = br#"<?xml version="1.0" encoding="UTF-8"?><LawSearch><totalCnt>1</totalCnt><law><id>1</id></law></LawSearch>"#;
+        assert_eq!(validate_xml(valid), XmlVerdict::Valid);
+
+        let short = b"<Law/>";
+        assert!(matches!(validate_xml(short), XmlVerdict::Invalid(_)));
+
+        let html = br#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0"><html><body>Error</body></html>"#;
+        assert!(matches!(validate_xml(html), XmlVerdict::HtmlError(_)));
+
+        let unavail = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Law>일치하는 법령이 없습니다.</Law>".as_bytes();
+        assert!(matches!(validate_xml(unavail), XmlVerdict::Unavailable(_)));
+
+        let unclosed = br#"<?xml version="1.0"?><LawSearch><totalCnt>123456789012345678901234567890</totalCnt>"#;
+        assert!(matches!(validate_xml(unclosed), XmlVerdict::Invalid(_)));
+    }
+
+    #[test]
+    fn parses_standard_and_cdata_list_page() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PrecSearch>
+  <target>prec</target>
+  <totalCnt>176472</totalCnt>
+  <prec id="1">
+    <판례일련번호>613735</판례일련번호>
+    <사건명><![CDATA[증여와 의제배당]]></사건명>
+    <사건번호>대법원-2025-두-34754</사건번호>
+    <선고일자>2026.12.11</선고일자>
+    <데이터출처명>국세법령정보시스템</데이터출처명>
+  </prec>
+</PrecSearch>"#;
+        let spec = find_target("prec").unwrap();
+        let (total, items) = parse_list_page(xml.as_bytes(), spec).unwrap();
+        assert_eq!(total, Some(176472));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].serial, "613735");
+        assert_eq!(items[0].name, "증여와 의제배당");
+        assert_eq!(items[0].source.as_deref(), Some("국세법령정보시스템"));
+    }
+
+    #[test]
+    fn parses_lstrm_ai_and_url_param_mst() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<lstrmAISearch>
+  <target>lstrmAI</target>
+  <검색결과개수>146378</검색결과개수>
+  <법령용어 id="1">
+    <법령용어명>양성훈련과정</법령용어명>
+    <동음이의어존재여부>N</동음이의어존재여부>
+    <용어간관계링크><![CDATA[/DRF/lawService.do?OC=secret&target=lstrmRlt&type=XML&MST=1418803]]></용어간관계링크>
+  </법령용어>
+</lstrmAISearch>"#;
+        let spec = find_target("lstrmAI").unwrap();
+        let (total, items) = parse_list_page(xml.as_bytes(), spec).unwrap();
+        assert_eq!(total, Some(146378));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].serial, "1418803");
+        assert_eq!(items[0].law_id, "1418803");
+        assert_eq!(items[0].name, "양성훈련과정");
+    }
+
+    #[test]
+    fn parses_composite_serials() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<LawSearch>
+  <totalCnt>984</totalCnt>
+  <law>
+    <법령일련번호>100</법령일련번호>
+    <조문일련번호>200</조문일련번호>
+    <법령ID>001234</법령ID>
+    <법령명한글>테스트법</법령명한글>
+    <조문제목>목적</조문제목>
+    <법령시행일자>20260101</법령시행일자>
+  </law>
+</LawSearch>"#;
+        let spec = find_target("drlaw").unwrap();
+        let (total, items) = parse_list_page(xml.as_bytes(), spec).unwrap();
+        assert_eq!(total, Some(984));
+        assert_eq!(items[0].serial, "100_200");
+        assert_eq!(items[0].law_id, "001234");
+    }
+
+    #[test]
+    fn redacts_oc_in_strings() {
+        let raw = "https://www.law.go.kr/DRF/lawService.do?OC=my_secret_key&target=law&MST=1";
+        let red = redact_oc(raw);
+        assert!(!red.contains("my_secret_key"));
+        assert!(red.contains("OC=***&target=law"));
+
+        let lower = "https://www.law.go.kr/DRF/lawService.do?oc=another_secret&target=law";
+        let red_lower = redact_oc(lower);
+        assert!(!red_lower.contains("another_secret"));
+        assert!(red_lower.contains("oc=***&target=law"));
+    }
+}
