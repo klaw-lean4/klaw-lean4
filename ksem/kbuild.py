@@ -401,6 +401,16 @@ def klawc_cmd(raw, out, a, context=(), extra=(), driver=None):
 LAKE_MODULE_MEM = 12 * 2 ** 30  # 모듈 하나에 잡아 두는 메모리. 36G 상한에서 3개씩이 끝까지 간 값이다 (#247)
 
 
+def lake_exe():
+    """lake 실행 파일 경로. PATH 에 없으면 elan 설치 위치로 돌린다 (#353).
+    러너 systemd 유닛은 로그인 셸이 아니라 elan 이 PATH 에 없을 수 있다."""
+    p = shutil.which("lake")
+    if p:
+        return p
+    fb = os.path.expanduser("~/.elan/bin/lake")
+    return fb if os.path.exists(fb) else "lake"
+
+
 def lake_batch_now(n):
     """이번 묶음의 모듈 수. 빌드 줄의 몫(KLAW_GRANT)이 줄어 있으면 n 보다 적게, 최소 1 (#259)."""
     g = kpool.grant()
@@ -417,7 +427,7 @@ def lake_batches(lean_dir, n):
     i = 0
     while i < len(mods):
         k = lake_batch_now(n)
-        yield ["lake", "build"] + [f"+{m}" for m in mods[i:i + k]]
+        yield [lake_exe(), "build"] + [f"+{m}" for m in mods[i:i + k]]
         i += k
 
 
@@ -425,7 +435,7 @@ def lake_step(run, lean_dir, batch=0):
     """lake build. batch 를 주면 모듈을 그 수만큼씩 먼저 빌드한 뒤 전체를 한 번 더 돌린다.
     lake 는 준비된 모듈을 코어 수만큼 한꺼번에 올려, 전체 코퍼스에서는 메모리 상한을 넘긴다 (#256)."""
     if os.path.isdir(lean_dir):
-        run.step(f"lake build {os.path.basename(os.path.dirname(lean_dir))}", ["lake", "build"], cwd=lean_dir,
+        run.step(f"lake build {os.path.basename(os.path.dirname(lean_dir))}", [lake_exe(), "build"], cwd=lean_dir,
                  before=lake_batches(lean_dir, batch) if batch > 0 else ())
 
 
@@ -517,74 +527,6 @@ def _run_steps(run, specs, max_workers=2):
     else:
         for name, cmd, cwd in specs:
             run.step(name, cmd, cwd=cwd)
-
-
-def dispatch_sem_shards(
-    shards,
-    run_local_fn,
-    *,
-    remote_fetch_fn=None,
-    expected_sec=60.0,
-    deadline_factor=2.0,
-    poll_sec=0.05,
-    clock=time.monotonic,
-    sleep_fn=time.sleep,
-):
-    """문장층(sem) 조각을 독립 작업으로 실행·합치기 조율 (#278).
-
-    - shards: [{"shard_id": str, "out_dir": str, ...}, ...]
-    - remote_fetch_fn: (shard_id) -> (bytes, sha256) | None. None이면 원격 워커 없이 본 서버에서 바로 실행한다.
-    - 합치기 시한(expected_sec * deadline_factor)이 지나도 도착하지 않은 조각은 본 서버가 run_local_fn으로 직접 실행한다.
-    - 본 서버 실행 뒤 늦게 도착한 원격 결과는 reconcile_late_shard_result 로 해시를 대조한다.
-    """
-    results = {}
-    if remote_fetch_fn is None:
-        for sh in shards:
-            sid = sh["shard_id"]
-            sha = run_local_fn(sh)
-            results[sid] = {"source": "local", "sha256": sha, "status": "ok"}
-        return results
-
-    deadline = clock() + max(0.0, float(expected_sec) * float(deadline_factor))
-    pending = {sh["shard_id"]: sh for sh in shards}
-
-    while pending:
-        for sid in list(pending):
-            fetched = remote_fetch_fn(sid)
-            if fetched is not None:
-                _, sha = fetched
-                results[sid] = {"source": "remote", "sha256": sha, "status": "ok"}
-                del pending[sid]
-        if not pending:
-            break
-        if clock() >= deadline:
-            break
-        sleep_fn(poll_sec)
-
-    for sid in sorted(pending):
-        sh = pending[sid]
-        sha = run_local_fn(sh)
-        results[sid] = {"source": "local_fallback", "sha256": sha, "status": "ok"}
-    return results
-
-
-def reconcile_late_shard_result(results, shard_id, late_sha256):
-    """본 서버가 이미 완료한 조각에 원격 결과가 늦게 도착했을 때 해시를 대조한다 (#278).
-
-    - 해시가 같으면 기존 결과를 유지한다(status='ok', reconciled='matched').
-    - 해시가 다르면 결정성 깨짐 신호로 실패 표시한다(status='determinism_failed').
-    """
-    rec = results.get(shard_id)
-    if rec is None:
-        results[shard_id] = {"source": "remote_late", "sha256": late_sha256, "status": "ok"}
-        return results[shard_id]
-    if rec.get("sha256") == late_sha256:
-        rec["reconciled"] = "matched"
-    else:
-        rec["status"] = "determinism_failed"
-        rec["reconciled"] = "mismatch"
-        rec["late_sha256"] = late_sha256
-    return rec
 
 
 def doc_steps(run, a, snap, law_dirs, law_out, extra):
