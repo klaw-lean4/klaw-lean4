@@ -1,0 +1,56 @@
+# klaw-fetch — law.go.kr OpenAPI 전체 스냅샷 수집기 (Rust)
+
+국가법령정보 공동활용 OPEN API 활용가이드(`https://open.law.go.kr/LSO/openApi/guideList.do`, 전체 195개 가이드) 기준 열거 가능한 **93개 타깃**을 수집하는 Rust 도구입니다. 기존 `scripts/fetch/fetch_law.py`와 동일한 스냅샷 디렉터리 구조를 생성합니다.
+
+## 특징
+
+- **전역 속도 제한**: 비동기 `RateLimiter`(`--rps`, `[1.0, 20.0]` 범위 클램프, 기본 `4.0`)가 모든 작업자(목록·본문)의 요청 간격을 전역으로 제어합니다.
+- **스트리밍 XML 검증·파싱**: `quick-xml`로 응답의 균형·HTML 오류·미제공 메시지(`없습니다` 등)를 판별하고, 페이지 단위 파싱 후 원본 바이트를 즉시 해제해 메모리를 절약합니다.
+- **원자적 저장·이어받기**: 모든 파일은 `.part` → `rename`으로 원자적으로 쓰며, 이미 받은 목록 페이지와 본문 XML은 자동으로 건너뜁니다.
+- **증분 재사용(`--reuse-from`)**: 이전 스냅샷에서 `serial`과 `eff`가 동일한 본문 XML을 수정하지 않고 하드링크(실패 시 복사)로 재사용합니다.
+- **인증키 보호**: `--oc`, `--oc-file`, `KLAW_OC`, `LAW_OC` 순으로 읽고, 로그·오류·`failed.jsonl`에서 `OC=`/`oc=` 값을 `***`로 가립니다.
+
+## 사용법
+
+```bash
+# 빌드 및 단위 시험
+cargo build --manifest-path rust/Cargo.toml --release -p klaw-fetch
+cargo test --manifest-path rust/Cargo.toml -p klaw-fetch
+
+# 타깃 목록 확인
+rust/target/release/klaw-fetch --dry-run --snapshot snap/test
+
+# 래퍼 스크립트로 실행 (환경변수 KLAW_OC 권장)
+KLAW_OC=<인증키> bash scripts/fetch/fetch_all_rs.sh --reuse-from snap/prev snap/$(date +%F) 4 4
+
+# 일부 타깃 스모크 시험
+KLAW_OC=<인증키> rust/target/release/klaw-fetch \
+  --snapshot snap/smoke --targets law,ppc,moelCgmExpc --limit 2 --rps 4 --workers 4
+```
+
+주요 옵션:
+- `--base-url` (기본 `https://www.law.go.kr/DRF`): API 기본 주소
+- `--tier` (`existing` | `core` | `bulk` | `all`, 기본 `all`): 수집 계층 선택
+- `--targets <a,b,...>`: 특정 타깃만 실행 (`--tier` 무시)
+- `--reuse-from <dir>`: 이전 스냅샷에서 무변경 본문 하드링크 재사용
+- `--oc-file <path>`: 인증키 파일 경로 (`KLAW_OC`/`LAW_OC` 환경변수도 지원)
+- `--limit <n>`: 타깃별 최대 건수(목록 페이지 수도 비례 제한, `0`=전체)
+- `--list-only`: 본문 타깃도 목록만 수집
+
+## 타깃 구성 (93개)
+
+| 계층 | 수 | 구성 |
+|---|---:|---|
+| `existing` | 9 | `law`, `admrul`, `ordin`, `prec`(국세법령정보시스템 본문 건너뜀), `detc`, `expc`, `decc`, `trty`, `licbyl`(목록 전용) |
+| `core` | 78 | 위원회 결정문 12, 중앙부처 1차 해석 39(`moefCgmExpc`·`ntsCgmExpc`는 목록 전용), 특별행정심판 4, 감사원 사전컨설팅 1, 학칙·공단·공공기관 3, 행정규칙·자치법규 별표 목록 2, 법령 확장·연계·영문·시행예정·부가서비스 16(`eflaw_current`, `eflaw_upcoming`, `elaw`, `lsStmd`, `oldAndNew`, `thdCmp_cite`, `thdCmp_deleg`, `admrulOldAndNew`, `lsDelegated`, `lsRlt`, `lnkLs`, `drlaw`, `lnkOrd`, `lsAbrv`, `delHst`, `oneview`), 법령용어 `lstrm` |
+| `bulk` | 6 | `lstrmAI`(목록), `dlytrm`(목록), `eflaw_history`(`nw=1`), `lstrmRlt`, `lstrmRltJo`, `dlytrmRlt` |
+
+## 제외된 API (`guideList.do` 기준)
+
+- **모바일 (`mobileYn=Y`, 20)**: 데스크톱 API의 모바일 미러
+- **맞춤형 (`couse*`, 6)**: 사용자별 `vcode` 필요, 본체 법령/행정규칙/자치법규의 부분집합
+- **조항호목 단건 (`eflawjosub`, `lawjosub`, 2)**: 전체 법령 XML 본문에 포함
+- **지능형 검색 (`aiSearch`, `aiRltLs`, 2)**: 자유 텍스트 질의 검색(전수 열거 불가)
+- **일자·조문 변경 피드 (`lsHstInf`, `lsJoHstInf`, 3)**: `regDt` 또는 `ID+JO` 필수(전체 연혁은 `eflaw_history` + `delHst`로 확보)
+- **HTML 전용 연혁 (`lsHistory`, 2)**: XML 연혁 `eflaw_history`(`nw=1`)로 대체
+- **역방향 조문→법령용어 (`joRltLstrm`, 1)**: `(ID, JO)` 건별 조회 필수(이분 그래프는 `lstrmRltJo`로 확보)
