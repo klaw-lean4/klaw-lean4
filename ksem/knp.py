@@ -393,7 +393,6 @@ class _Store:
         if not self.pending or self.pid != os.getpid():
             return 0
         db, rows = self.db, self.pending
-        self.pending = []
         db.execute("BEGIN IMMEDIATE")
         try:
             db.executemany("INSERT OR IGNORE INTO kv (ns, k, v) VALUES (?, ?, ?)", rows)
@@ -401,6 +400,7 @@ class _Store:
         except BaseException:
             db.execute("ROLLBACK")
             raise
+        self.pending = []
         return len(rows)
 
 

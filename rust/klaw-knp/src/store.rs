@@ -31,17 +31,20 @@ fn sha16(parts: &[&str]) -> String {
 }
 
 /// 형태소 층·문법 층 이름공간.
-/// np.rs 의 `// ── CYK` 구분선을 기준으로 앞(단위 변환)과 뒤(CYK·IR)를 분리해 해시한다.
-pub fn namespaces(model_path: &str) -> (String, String) {
-    let np_src = include_str!("np.rs");
-    let (morph_src, gram_src) = match np_src.split_once("// ── CYK") {
-        Some((a, b)) => (a, b),
-        None => (np_src, np_src),
+/// 형태소 층(`rm`)은 `// ── CYK` 앞쪽(단위 변환)과 `kiwi.rs`를 해시해 문법만 바뀌면 재사용한다.
+/// 문법 층(`rg`)은 앞쪽의 `MAX_READINGS`·`Ir`·`K`·`np_key` 변경도 놓치지 않도록 `np.rs` 전체를 해시한다.
+fn namespaces_for_src(model_path: &str, kiwi_src: &str, np_src: &str) -> (String, String) {
+    let morph_src = match np_src.split_once("// ── CYK") {
+        Some((a, _)) => a,
+        None => np_src,
     };
-    let kiwi_src = include_str!("kiwi.rs");
     let morph = sha16(&["rmorph", KIWI_LIB_VERSION, model_path, kiwi_src, morph_src]);
-    let gram = sha16(&["rgram", gram_src]);
+    let gram = sha16(&["rgram", np_src]);
     (format!("rm{morph}"), format!("rg{gram}"))
+}
+
+pub fn namespaces(model_path: &str) -> (String, String) {
+    namespaces_for_src(model_path, include_str!("kiwi.rs"), include_str!("np.rs"))
 }
 
 /// 공유 캐시 경로. `KLAW_KNP_CACHE` 가 있으면 그것(빈값/off/0/none 이면 끔),
@@ -176,19 +179,22 @@ impl Store {
         if self.pending.is_empty() {
             return Ok(0);
         }
-        let rows = std::mem::take(&mut self.pending);
-        let n = rows.len();
+        let n = self.pending.len();
         self.conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| e.to_string())?;
         let res = (|| -> Result<(), rusqlite::Error> {
             let mut stmt = self.conn.prepare_cached("INSERT OR IGNORE INTO kv (ns, k, v) VALUES (?1, ?2, ?3)")?;
-            for (ns, k, v) in &rows {
+            for (ns, k, v) in &self.pending {
                 stmt.execute(params![ns, k, v])?;
             }
             Ok(())
         })();
         match res {
             Ok(()) => {
-                self.conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+                self.conn.execute_batch("COMMIT").map_err(|e| {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                    e.to_string()
+                })?;
+                self.pending.clear();
                 Ok(n)
             }
             Err(e) => {
@@ -237,5 +243,24 @@ mod tests {
             ]));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn namespaces_cover_front_constants_and_keep_morph_on_cyk_change() {
+        let np_src = include_str!("np.rs");
+        let kiwi_src = include_str!("kiwi.rs");
+        assert!(np_src.contains("MAX_READINGS: usize = 8"));
+        assert!(np_src.contains("// ── CYK"));
+
+        let (m0, g0) = namespaces_for_src("m", kiwi_src, np_src);
+        let np_max_changed = np_src.replacen("MAX_READINGS: usize = 8", "MAX_READINGS: usize = 16", 1);
+        let (m1, g1) = namespaces_for_src("m", kiwi_src, &np_max_changed);
+        assert_ne!(g0, g1, "MAX_READINGS 변경은 문법 층 이름공간을 바꿔야 함");
+        assert_ne!(m0, m1);
+
+        let np_cyk_changed = format!("{np_src}\n// cyk-only change\n");
+        let (m2, g2) = namespaces_for_src("m", kiwi_src, &np_cyk_changed);
+        assert_eq!(m0, m2, "CYK 뒤쪽 변경은 형태소 층 이름공간을 유지해야 함");
+        assert_ne!(g0, g2, "CYK 뒤쪽 변경은 문법 층 이름공간을 바꿔야 함");
     }
 }
