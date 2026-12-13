@@ -1492,29 +1492,40 @@ def check(laws, refs, deleg, junyong, annex=(), date="", doc_stats=None):
                                "msg": f"최근 부칙이 {artlabel(code)}{'제'+pn+'항' if pn else ''}의 개정규정에 시행일을 둘 이상 준다: {sorted(ds)}"})
     # 준용 순환
     # 항 단위 그래프: (법, 조, 항). 항 없이 조 전체를 준용하면 (법, 조, 0) → 그 조의 모든 항
-    g = defaultdict(set)
-    paras_of = defaultdict(set)
+    g = defaultdict(dict)
+    paras_of = defaultdict(dict)
     # 자기 자신을 가리키는 준용(같은 조·같은 항)은 간선으로 넣지 않는다. 순환이 아니라 문장 분석의 잔여물이다 (#5)
     for r in junyong:
         a = (r["src"], r["src_art"], r["src_para"])
         b = (r["dst"], r["dst_art"], r["dst_para"])
         if a == b:
             continue
-        g[a].add(b)
-        paras_of[(r["src"], r["src_art"])].add(r["src_para"])
+        g[a][b] = None
+        paras_of[(r["src"], r["src_art"])][r["src_para"]] = None
     # 보조 간선 (법, 조, 0) → (법, 조, 항). 다만 그 항이 자기 조 전체를 준용하면 그 항으로는 잇지 않는다.
     # 제6조제2항이 "제6조를 준용"하면 자기 아닌 나머지 항을 가리키므로, 2-노드 자기 순환은 허위다 (#5)
     for (lid, art), ps in paras_of.items():
         for p_ in ps:
             if p_ and (lid, art, 0) not in g[(lid, art, p_)]:
-                g[(lid, art, 0)].add((lid, art, p_))
+                g[(lid, art, 0)][(lid, art, p_)] = None
     def plabel(x):
         return f"{artlabel(x[1])}" + (f"제{x[2]}항" if x[2] else "")
-    for scc in tarjan(g):
+    for scc in sorted(tarjan(g), key=min):
         if len(scc) > 1 or (scc[0] in g.get(scc[0], ())):
-            faults.append({"grade": "M", "kind": "junyongCycle", "law": scc[0][0], "art": scc[0][1],
-                           "law_name": byid.get(scc[0][0], {}).get("name", ""),
-                           "msg": "준용 순환: " + " → ".join(f"{byid.get(x[0],{}).get('name','?')} {plabel(x)}" for x in scc)})
+            # 대표 노드를 최소 튜플로 고르고, SCC 안의 실제 준용 간선(정렬된 인접 노드)을 따라 결정적 순서로 출력 (#206)
+            rep = min(scc)
+            scc_set = set(scc)
+            order, seen = [], {rep}
+            stack = [rep]
+            while stack:
+                u = stack.pop()
+                order.append(u)
+                for v in reversed(sorted(x for x in g.get(u, ()) if x in scc_set and x not in seen)):
+                    seen.add(v)
+                    stack.append(v)
+            faults.append({"grade": "M", "kind": "junyongCycle", "law": rep[0], "art": rep[1],
+                           "law_name": byid.get(rep[0], {}).get("name", ""),
+                           "msg": "준용 순환: " + " → ".join(f"{byid.get(x[0],{}).get('name','?')} {plabel(x)}" for x in order)})
     return faults, ok
 
 # ---------------------------------------------------------------- 헌재결정례 대조
@@ -2424,6 +2435,7 @@ def stage_sem(b):
         next_ = S.import_norms(b.norms_from, b.out)
         print(f"[5c norms] 법령 빌드에서 같은 비교 열쇠의 규범 {next_['norm']}개, 수치 {next_['qty']}개, 정의 {next_['def']}개를 함께 봄")
     rep = b.rep = S.coverage(total, errs)
+    b.sem_errors = errs
     print(f"[5 sem] 문장·항목 {rep['units']}개 중 {rep['parsed']}개를 IR 로 ({rep['coverage']*100:.2f}%), "
           f"모호 {rep['ambiguous']}개, 캐시 재사용 법령 {cached}, 법령 오류 {len(errs)}  ({time.time()-t0:.0f}초)")
     if b.np_layer is False:
@@ -2600,6 +2612,8 @@ def stage_shards(b):
 
 def stage_state(b):
     """다음 증분 실행이 견줄 state.json 을 쓴다. 모든 단계가 끝난 뒤에만 쓴다."""
+    if getattr(b, "sem_errors", None):  # 실패한 법령이 있으면 다음 증분이 "변경 없음"으로 건너뛰지 않게 남기지 않는다(#299)
+        return
     json.dump(b.cur_state, open(b.state_path, "w", encoding="utf-8"), ensure_ascii=False)
 
 STAGES = [
@@ -2656,7 +2670,13 @@ def run_build(b, stages=STAGES):
     return stopped
 
 def main(argv=None):
-    run_build(Build(make_parser().parse_args(argv)))
+    b = Build(make_parser().parse_args(argv))
+    run_build(b)
+    errs = getattr(b, "sem_errors", None)
+    if errs:  # 법령 하나의 문장층 실패는 분모에서 빠져 커버리지가 그대로 보이므로, 끝까지 돌린 뒤 실패로 끝낸다(#299)
+        print(f"[5 sem] 문장층에서 실패한 법령 {len(errs)}개 (coverage.json law_errors): "
+              + ", ".join(f"{k} {v}" for k, v in sorted(errs.items())[:5]), file=sys.stderr)
+        sys.exit(3)
 
 if __name__ == "__main__":
     main()

@@ -794,24 +794,28 @@ def _worker(job):
     path = os.path.join(out, "sem", f"{law['id']}.jsonl")
     try:
         res, cached = None, False
-        volatile = any(x.get("future") for x in law["articles"])  # 기준일에 따라 결과가 달라지는 법령은 캐시를 읽고 쓰지 않는다
-        try:  # 캐시: 원문 해시와 문법 버전이 같으면 이전 결과를 그대로 쓴다
+        # 기준일에 따라 결과가 달라지는 법령(volatile)은 캐시로 읽지 않는다. 그래도 이번 결과는 써 둔다:
+        # 벌칙 대상(penalty_targets)·준용 옮김(propagate_junyong)이 이 파일을 읽으므로, 안 쓰면 그 법령이 조용히 빠지거나
+        # 다른 기준일에 쓴 옛 파일이 읽힌다(#299). _meta.volatile 이 참인 파일은 다음 실행도 캐시로 쓰지 않는다.
+        volatile = any(x.get("future") for x in law["articles"])
+        try:  # 캐시: 원문 해시와 문법 버전이 같고 기준일에 매이지 않은 결과면 그대로 쓴다
             if volatile:
                 raise FileNotFoundError
             with open(path, "rb") as f:
                 meta = _loads(f.readline())
-                if meta.get("_meta") and meta.get("sha256") == law["sha256"] and meta.get("version") == VERSION:
+                if meta.get("_meta") and meta.get("sha256") == law["sha256"] and meta.get("version") == VERSION \
+                        and not meta.get("volatile"):
                     res = [_loads(l) for l in f]
                     cached = True
         except (FileNotFoundError, ValueError):
             pass
         if res is None:
             res = sem_law(law)
-            if not volatile:
-                with open(path + ".tmp", "wb") as f:
-                    f.write(_dumps_bytes_line({"_meta": True, "sha256": law["sha256"], "version": VERSION}))
-                    f.writelines(_dumps_bytes_line(r) for r in res)
-                os.replace(path + ".tmp", path)
+            with open(path + ".tmp", "wb") as f:
+                f.write(_dumps_bytes_line({"_meta": True, "sha256": law["sha256"], "version": VERSION,
+                                           **({"volatile": True} if volatile else {})}))
+                f.writelines(_dumps_bytes_line(r) for r in res)
+            os.replace(path + ".tmp", path)
         q0 = QTY_DROPPED  # 모듈 카운터 delta: 이 법령의 law_records(→quantities_ex)가 버린 구간 수
         lr = Counter()
         recs = law_records(law, res, ctx, lr)
@@ -1055,6 +1059,9 @@ def run_sem(laws, out, jobs=None, chains=None):
                 and os.path.exists(os.path.join(sem_dir, f"{lid}.jsonl")):
             done[lid] = (rp, True)
             continue
+        if volatile and lid in new_index:  # volatile 작업자가 레코드 파일을 덮어쓰므로 옛 색인을 남기면 다음 실행이 그 파일을 캐시로 쓴다(#299)
+            del new_index[lid]
+            rec_dirty = True
         todo.append((l, out, ctx, volatile))
 
     new_knp_all = {}
@@ -1300,16 +1307,17 @@ def covers_detail(pos_qual, neg_qual):
     """금지의 한정어가 모두 의무·허용 쪽에서 따라 나오는가.
     문자열이 같으면 따라 나온다. 수치 한정어는 틀이 같은 의무 쪽 한정어의 구간이 금지 구간에 포함될 때 따라 나온다
     ('30일 이내' ⊆ '60일 이내'). 틀이 같은데 포함되지 않으면 증인 값과 함께 (False, 증인)을 돌려준다."""
-    pos = set(pos_qual)
+    pos_set = set(pos_qual)
+    pos_order = list(dict.fromkeys(pos_qual))
     witness = None
     covered = True
     for x in neg_qual:
-        if x in pos:
+        if x in pos_set:
             continue
         wx = qual_window(x)
         hit = False
         if wx:
-            for y in pos:
+            for y in pos_order:
                 wy = qual_window(y)
                 if wy and qual_template(y) == qual_template(x) and wy.keys() == wx.keys():
                     bad = [(k, window_witness(wy[k], wx[k])) for k in wx]
