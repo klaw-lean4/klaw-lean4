@@ -142,16 +142,17 @@ corpus-build(runner) ── 지표 파일 ──▶ INBOX ──▶ klaw-ir-repo
 4. `~/.config/klaw/ir-report.env` 에 `INBOX`, `REPORT_REPO`, `SSH_KEY`, `VAULT` 를 적습니다. 항목의 뜻은 `bin/klaw-ir-report` 머리말에 있습니다. `REPORT_REPO` 를 비우면 vault 에만 두고, 나중에 채우면 그동안 쌓인 지표가 함께 올라갑니다.
 5. `ops/server/install.sh` 를 돌립니다.
 
-## GitHub Actions self-hosted runner (#161)
+## GitHub Actions self-hosted runner (#161, #322)
 
-서버에 runner 하나가 전용 계정(관리자·docker 무리 밖)의 시스템 서비스로 돕니다. 라벨은 `klaw-corpus` 입니다.
+서버에 전용 계정(관리자·docker 무리 밖)의 시스템 서비스로 runner 를 둡니다. 라벨은 `klaw-corpus` 입니다. 같은 라벨로 runner 인스턴스를 여럿(별도 폴더에 `klaw-corpus-1`, `klaw-corpus-2`, …) 등록하면 여러 PR 의 `server-check` 를 병렬로 받을 수 있습니다.
 
 | 워크플로 | 계기 | 하는 일 |
 |---|---|---|
 | `corpus-build` | develop 에 결과에 닿는 파일이 바뀐 push, 새 스냅샷(`repository_dispatch: snapshot`), 수동 | 전체 코퍼스 빌드 |
 | `server-check` | develop·main push, 같은 저장소 브랜치의 PR(초안 제외), 수동 | `scripts/check.sh` |
 
-- 둘 다 무거운 일은 `klaw-queue` 를 거칩니다. runner 가 하나라 작업도 한 번에 하나만 돌고, 손 빌드·자동 빌드와는 같은 잠금으로 줄을 섭니다.
+- 둘 다 무거운 일은 `klaw-queue` 를 거칩니다. `corpus-build` 는 `concurrency: group: corpus-build` 로 러너가 여럿이어도 한 번에 하나만 돌고, `server-check` 는 `--serial-on-heavy` 로 큐에 대규모 빌드(`heavy`)가 없고 자원이 남으면 병렬로, 대규모 빌드가 있으면 순차(최대 1개)로 돕니다(#322). 손 빌드·자동 빌드와도 같은 잠금으로 줄을 섭니다.
+- 복수 runner 가 같은 계정의 `$HOME/.cache/klaw-venv` 와 `$HOME/.elan` 을 함께 쓰므로 `server-check.yml` 에서 `flock` 으로 준비 단계를 직렬화합니다. `root/harden_runner.sh` 는 `/etc/systemd/system/actions.runner.*.service` 전체에 일괄 적용됩니다.
 - concurrency 무리는 워크플로마다 따로입니다. 한 무리로 묶으면 GitHub 가 기다리던 작업을 새 작업으로 바꿔 버려(무리마다 대기 하나), PR 검사가 코퍼스 빌드를 밀어낼 수 있습니다.
 - runner 쪽 환경변수는 runner 폴더의 `.env` 에 둡니다: `KLAW_SNAP_ROOT`(스냅샷 폴더), `KLAW_QUEUE`(`klaw-queue` 경로), `KLAW_IR_INBOX`(IR 보고서에 넣을 지표 파일을 둘 폴더. 없으면 넘기지 않음), `KLAW_OUT_ROOT`(코퍼스 빌드 출력 폴더, runner 계정이 쓸 수 있고 50G 넘게 남은 디스크. 없으면 runner 홈의 임시 폴더를 쓰고, 자리가 모자라면 시작 전에 실패합니다). 바꾸면 runner 서비스를 다시 띄워야 읽습니다. 워크플로에는 서버 경로를 적지 않습니다.
 - Python 의존성은 `requirements.lock` 해시마다 runner 홈의 venv 하나를 만들어 다시 씁니다. Lean 은 runner 계정의 elan 을 씁니다.
