@@ -4,6 +4,7 @@
 2. 증분 판(_PIPELINE_VER)은 ksem/ 의 모든 소스(kcase·ktrty 포함)를 본다.
 3. 파스 캐시는 이번 원문에 없는 판을 지운다.
 4. 깨진 state.json 은 증분 빌드를 죽이지 않는다.
+5. 조각들이 파스 캐시 하나를 공유해도 출력이 같고, 전체 AST 를 문맥 전용으로 바꾼 값이 다시 파싱한 값과 같다.
 """
 import contextlib, copy, io, os, pickle, shutil, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -90,6 +91,33 @@ try:
     log = build(src, o, "--incremental")
     assert "state.json 을 읽지 못해" in log, log[-800:]
     build(src, o, "--incremental")  # 다시 쓴 state.json 은 온전하다
+
+    # 5) 조각들이 하나의 파스 캐시를 쓴다: 뒤 조각은 앞 조각의 전체 AST 를 문맥 전용으로 다시 읽지 않는다
+    sa, sb = os.path.join(tmp, "sa"), os.path.join(tmp, "sb")
+    os.makedirs(sa); os.makedirs(sb)
+    for i, f in enumerate(sorted(f for f in os.listdir(SAMPLE) if f.endswith(".xml"))):
+        shutil.copy(os.path.join(SAMPLE, f), sa if i % 2 == 0 else sb)
+    n_a, n_b = len(os.listdir(sa)), len(os.listdir(sb))
+    shared = os.path.join(tmp, "shared_parse.pkl")
+    oa, ob, oc = os.path.join(tmp, "oa"), os.path.join(tmp, "ob"), os.path.join(tmp, "oc")
+    build(sa, oa, "--parse-cache", shared)
+    log = build(sb, ob, "--context", sa, "--parse-cache", shared, "--files-sha", os.path.join(oa, "state.json"))
+    assert f"파싱 캐시 적중 {n_a}/{n_a + n_b}" in log, log[-1200:]
+    assert "원문 해시 재사용" in log, log[-1200:]
+    build(sb, oc, "--context", sa)  # 공유 캐시 없이 같은 입력
+    for d, _, fs in os.walk(oc):
+        for f in fs:
+            if f in ("build_stages.json", "_parse_cache.pkl"):
+                continue
+            p, q = os.path.join(ob, os.path.relpath(d, oc), f), os.path.join(d, f)
+            assert os.path.exists(p) and open(p, "rb").read() == open(q, "rb").read(), p
+
+    # 6) 공유 캐시가 기대는 변환: 전체 AST → 문맥 전용 AST 는 문맥으로 다시 파싱한 것과 같다
+    for src_dir in (SAMPLE, os.path.join(HERE, "samples", "sample_ordin")):
+        for f in sorted(os.listdir(src_dir)):
+            if f.endswith(".xml"):
+                p = os.path.join(src_dir, f)
+                assert klawc.context_view(klawc.parse_law_xml(p)) == klawc.parse_law_xml(p, is_ctx=True), p
     print("ok", again["units"], fresh["units"])
 finally:
     shutil.rmtree(tmp, ignore_errors=True)

@@ -155,6 +155,15 @@ def load_bases(base):
     return sorted(edges), meta, own, args
 
 
+def _state_files_sha_ok(path):
+    """state.json 의 files_sha256 이 쓸 만한가 (해석 실패·법령ID 중복이 있던 빌드는 비운다)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return bool(json.load(f).get("files_sha256"))
+    except Exception:
+        return False
+
+
 def load_base(base):
     """전체 빌드 출력(state.json, _parse_cache.pkl)에서 간선, 문서 메타(파일 포함), 검사 대상이던 ID, 그 빌드의 인자를 읽는다.
     인자는 klawc args_sig: [판, raw, part, context, date, eff_date, detc, no_lean, no_sem, np_layer]."""
@@ -186,6 +195,10 @@ def load_base(base):
             id_file[sha_to_id[h]] = f
     meta = {}
     pc = os.path.join(base, "_parse_cache.pkl")
+    if not os.path.exists(pc):  # 조각 빌드는 OUT/ordin/_parse_cache.pkl 하나를 함께 쓴다
+        shared_pc = os.path.join(os.path.dirname(os.path.abspath(base)), "_parse_cache.pkl")
+        if os.path.exists(shared_pc):
+            pc = shared_pc
     pdata = {}
     if os.path.exists(pc):
         try:
@@ -198,8 +211,8 @@ def load_base(base):
     for i, f in id_file.items():
         h = fsha[f]
         if h in pdata:
-            _, name, skel, full = pdata[h]
-            kind = (skel or full or {}).get("kind", "")
+            _, name, skel = pdata[h]
+            kind = (skel or {}).get("kind", "")
         else:  # 캐시 판이 다르면 머리만 다시 읽는다
             l = klawc.parse_law_xml(f, is_ctx=True)
             name, kind = l["name"], l["kind"]
@@ -428,6 +441,8 @@ def clear_stale_ordin(ordin_out, shards):
             if name not in shards:
                 shutil.rmtree(p)
         elif shards:
+            if name == "_parse_cache.pkl":  # 조각들이 함께 쓰는 파스 캐시는 남긴다
+                continue
             if os.path.isdir(p) and not os.path.islink(p):
                 shutil.rmtree(p)
             else:
@@ -554,11 +569,22 @@ def cmd_full(a):
             clear_stale_ordin(os.path.join(a.out, "ordin"), [os.path.basename(d) for d in shard_dirs])
         if shard_dirs:
             run.status["ordin_shards"] = [os.path.basename(d) for d in shard_dirs]
+            # 조각들은 같은 원문 집합을 서로 문맥으로 준다. 파스 캐시 하나를 함께 쓰고, 앞 조각이 방금 계산한
+            # 원문 해시(state.json)를 다음 조각에 넘겨 문맥 법령을 다시 읽지도 않게 한다 (#328).
+            shared_pcache = os.path.join(a.out, "ordin", "_parse_cache.pkl")
+            os.makedirs(os.path.dirname(shared_pcache), exist_ok=True)
+            prev_state = None
             for d in shard_dirs:
                 o = os.path.join(a.out, "ordin", os.path.basename(d))
                 ctx = law_dirs[:1] + [x for x in shard_dirs if x != d]
-                run.step(f"ordin {os.path.basename(d)}", klawc_cmd([d], o, a, context=ctx, extra=extra + textra, driver=drv))
+                shard_extra = extra + textra + ["--parse-cache", shared_pcache]
+                if prev_state:
+                    shard_extra += ["--files-sha", prev_state]
+                run.step(f"ordin {os.path.basename(d)}", klawc_cmd([d], o, a, context=ctx, extra=shard_extra, driver=drv))
                 ordin_outs.append(o)
+                st = os.path.join(o, "state.json")
+                if os.path.exists(st) and _state_files_sha_ok(st):
+                    prev_state = st
         else:
             o = os.path.join(a.out, "ordin")
             run.step("ordin", klawc_cmd([ordin], o, a, context=law_dirs[:1], extra=extra + textra, driver=drv))
