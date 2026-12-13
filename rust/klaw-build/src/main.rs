@@ -1488,8 +1488,6 @@ fn stage_tables_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
     let jobs_s = b.jobs_s();
     let tables_bin = b.env.bin("klaw-tables").to_string();
     let num_bin = b.env.bin("klaw-num").to_string();
-    let py_bin = b.env.python.clone();
-    let klimit_py = Path::new(&b.env.ksem).join("klimit.py").to_string_lossy().into_owned();
 
     // 6개 독립 테이블 분석(run, caps, deleg, limit, amend, quorum)을 동시에 실행한다.
     let (r_run, r_caps, r_deleg, r_limit, r_amend, r_quorum): (R<Value>, R<Value>, R<Value>, R<Value>, R<Value>, R<Value>) =
@@ -1510,9 +1508,9 @@ fn stage_tables_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
                 serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables deleg"))
             });
             let h_limit = sc.spawn(|| {
-                let mut cmd = vec![py_bin.as_str(), "-I", klimit_py.as_str(), "run", "--laws", &laws_p, "--out", &out_s];
+                let mut cmd = vec![tables_bin.as_str(), "limit", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
                 if no_lean { cmd.push("--no-lean"); }
-                serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klimit"))
+                serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables limit"))
             });
             let h_amend = sc.spawn(|| {
                 let mut cmd = vec![tables_bin.as_str(), "amend", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
@@ -1529,7 +1527,7 @@ fn stage_tables_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
                 h_run.join().unwrap_or_else(|_| Err("klaw-tables run thread panicked".into())),
                 h_caps.join().unwrap_or_else(|_| Err("klaw-num caps thread panicked".into())),
                 h_deleg.join().unwrap_or_else(|_| Err("klaw-tables deleg thread panicked".into())),
-                h_limit.join().unwrap_or_else(|_| Err("klimit thread panicked".into())),
+                h_limit.join().unwrap_or_else(|_| Err("klaw-tables limit thread panicked".into())),
                 h_amend.join().unwrap_or_else(|_| Err("klaw-tables amend thread panicked".into())),
                 h_quorum.join().unwrap_or_else(|_| Err("klaw-tables quorum thread panicked".into())),
             )
