@@ -1,0 +1,385 @@
+//! Linux OS-Wide 리소스 텔레메트리, cgroup v2 제어, 파일 잠금(flock) 및 시그널 FFI.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const LOCK_SH: i32 = 1;
+pub const LOCK_EX: i32 = 2;
+pub const LOCK_NB: i32 = 4;
+
+const F_GETFD: i32 = 1;
+const F_SETFD: i32 = 2;
+const FD_CLOEXEC: i32 = 1;
+
+pub const SIGHUP: i32 = 1;
+pub const SIGINT: i32 = 2;
+pub const SIGTERM: i32 = 15;
+
+extern "C" {
+    fn flock(fd: i32, operation: i32) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn umask(mask: u32) -> u32;
+    fn getuid() -> u32;
+    fn getpid() -> i32;
+    fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+}
+
+static RECEIVED_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn handle_term_signal(sig: i32) {
+    RECEIVED_SIGNAL.store(sig, Ordering::SeqCst);
+}
+
+pub fn install_signal_handlers() {
+    unsafe {
+        signal(SIGTERM, handle_term_signal);
+        signal(SIGHUP, handle_term_signal);
+        signal(SIGINT, handle_term_signal);
+    }
+}
+
+pub fn received_signal() -> Option<i32> {
+    let s = RECEIVED_SIGNAL.load(Ordering::SeqCst);
+    if s != 0 {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+pub fn set_umask(mask: u32) {
+    unsafe {
+        umask(mask);
+    }
+}
+
+pub fn current_uid() -> u32 {
+    unsafe { getuid() }
+}
+
+pub fn current_pid() -> u32 {
+    unsafe { getpid() as u32 }
+}
+
+pub fn current_user() -> String {
+    if let Ok(u) = std::env::var("USER") {
+        if !u.is_empty() {
+            return u;
+        }
+    }
+    let uid_str = current_uid().to_string();
+    if let Ok(passwd) = fs::read_to_string("/etc/passwd") {
+        for line in passwd.lines() {
+            let mut parts = line.split(':');
+            let name = parts.next().unwrap_or("");
+            let _pw = parts.next();
+            let uid = parts.next().unwrap_or("");
+            if uid == uid_str && !name.is_empty() {
+                return name.to_string();
+            }
+        }
+    }
+    uid_str
+}
+
+pub fn flock_blocking(file: &File, how: i32) -> std::io::Result<()> {
+    let rc = unsafe { flock(file.as_raw_fd(), how) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+pub fn try_flock(file: &File, how: i32) -> bool {
+    let rc = unsafe { flock(file.as_raw_fd(), how | LOCK_NB) };
+    rc == 0
+}
+
+pub fn clear_cloexec(file: &File) {
+    let fd = file.as_raw_fd();
+    unsafe {
+        let flags = fcntl(fd, F_GETFD);
+        if flags >= 0 {
+            fcntl(fd, F_SETFD, flags & !FD_CLOEXEC);
+        }
+    }
+}
+
+pub fn now_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+pub fn now_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+pub fn proc_alive(pid: u32) -> bool {
+    Path::new(&format!("/proc/{}", pid)).is_dir()
+}
+
+pub fn cpu_count() -> f64 {
+    std::thread::available_parallelism()
+        .map(|n| n.get() as f64)
+        .unwrap_or(4.0)
+}
+
+pub fn meminfo(key: &str) -> u64 {
+    let Ok(text) = fs::read_to_string("/proc/meminfo") else {
+        return 0;
+    };
+    let prefix = format!("{}:", key);
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix(&prefix) {
+            if let Some(num) = rest.split_whitespace().next() {
+                if let Ok(kb) = num.parse::<u64>() {
+                    return kb.saturating_mul(1024);
+                }
+            }
+        }
+    }
+    0
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MemTelemetry {
+    pub total: u64,
+    pub available: u64,
+    pub used: u64,
+    pub swap_total: u64,
+    pub swap_used: u64,
+    pub cached: u64,
+}
+
+pub fn read_mem_telemetry() -> MemTelemetry {
+    let total = meminfo("MemTotal");
+    let available = meminfo("MemAvailable");
+    let swap_total = meminfo("SwapTotal");
+    let swap_free = meminfo("SwapFree");
+    let cached = meminfo("Cached");
+    MemTelemetry {
+        total,
+        available,
+        used: total.saturating_sub(available),
+        swap_total,
+        swap_used: swap_total.saturating_sub(swap_free),
+        cached,
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PsiTelemetry {
+    pub cpu_some10: f64,
+    pub cpu_some60: f64,
+    pub mem_some10: f64,
+    pub mem_full10: f64,
+    pub io_some10: f64,
+    pub io_full10: f64,
+}
+
+fn parse_psi_line(text: &str, kind: &str, field: &str) -> f64 {
+    for line in text.lines() {
+        if line.starts_with(kind) {
+            for tok in line.split_whitespace().skip(1) {
+                if let Some(val) = tok.strip_prefix(&format!("{}=", field)) {
+                    if let Ok(v) = val.parse::<f64>() {
+                        return v;
+                    }
+                }
+            }
+        }
+    }
+    0.0
+}
+
+pub fn read_psi() -> PsiTelemetry {
+    let mut out = PsiTelemetry::default();
+    if let Ok(t) = fs::read_to_string("/proc/pressure/cpu") {
+        out.cpu_some10 = parse_psi_line(&t, "some", "avg10");
+        out.cpu_some60 = parse_psi_line(&t, "some", "avg60");
+    }
+    if let Ok(t) = fs::read_to_string("/proc/pressure/memory") {
+        out.mem_some10 = parse_psi_line(&t, "some", "avg10");
+        out.mem_full10 = parse_psi_line(&t, "full", "avg10");
+    }
+    if let Ok(t) = fs::read_to_string("/proc/pressure/io") {
+        out.io_some10 = parse_psi_line(&t, "some", "avg10");
+        out.io_full10 = parse_psi_line(&t, "full", "avg10");
+    }
+    out
+}
+
+pub fn read_loadavg() -> (f64, f64, f64) {
+    let Ok(t) = fs::read_to_string("/proc/loadavg") else {
+        return (0.0, 0.0, 0.0);
+    };
+    let mut it = t.split_whitespace();
+    let l1 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    let l5 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    let l15 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    (l1, l5, l15)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DiskTelemetry {
+    pub mount: String,
+    pub total: u64,
+    pub used: u64,
+    pub avail: u64,
+    pub pct: f64,
+}
+
+pub fn read_disk(path: &str) -> Option<DiskTelemetry> {
+    let out = Command::new("df")
+        .args(["-B1", "--output=size,used,avail,target", path])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().nth(1)?;
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let total: u64 = parts[0].parse().ok()?;
+    let used: u64 = parts[1].parse().ok()?;
+    let avail: u64 = parts[2].parse().ok()?;
+    let mount = parts[3..].join(" ");
+    let pct = if total > 0 {
+        (used as f64) * 100.0 / (total as f64)
+    } else {
+        0.0
+    };
+    Some(DiskTelemetry {
+        mount,
+        total,
+        used,
+        avail,
+        pct,
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CgroupUsage {
+    pub anon_mem: u64,
+    pub cpu_sec: f64,
+    pub file_mapped: u64,
+    pub high_events: u64,
+    pub frozen: bool,
+}
+
+pub fn find_scope_cgroup_dir(pid: u32, scope: &str) -> Option<PathBuf> {
+    if let Ok(cg) = fs::read_to_string(format!("/proc/{}/cgroup", pid)) {
+        let rel = cg.trim().rsplit("::").next().unwrap_or("");
+        if rel.ends_with(scope) {
+            let p = PathBuf::from(format!("/sys/fs/cgroup{}", rel));
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+    }
+    let root = Path::new("/sys/fs/cgroup/user.slice");
+    let entries = fs::read_dir(root).ok()?;
+    for e in entries.flatten() {
+        let user_dir = e.path();
+        if let Ok(sub) = fs::read_dir(&user_dir) {
+            for se in sub.flatten() {
+                let candidate = se.path().join("klawqueue.slice").join(scope);
+                if candidate.is_dir() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_kv_file(path: &Path) -> BTreeMap<String, u64> {
+    let mut map = BTreeMap::new();
+    if let Ok(text) = fs::read_to_string(path) {
+        for line in text.lines() {
+            let mut it = line.split_whitespace();
+            if let (Some(k), Some(v)) = (it.next(), it.next()) {
+                if let Ok(n) = v.parse::<u64>() {
+                    map.insert(k.to_string(), n);
+                }
+            }
+        }
+    }
+    map
+}
+
+pub fn cgroup_usage(pid: u32, scope: &str) -> Option<CgroupUsage> {
+    let dir = find_scope_cgroup_dir(pid, scope)?;
+    let mem = parse_kv_file(&dir.join("memory.stat"));
+    let cpu = parse_kv_file(&dir.join("cpu.stat"));
+    let events = parse_kv_file(&dir.join("memory.events"));
+    let frozen = fs::read_to_string(dir.join("cgroup.freeze"))
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false);
+    let anon_mem = mem.get("anon").copied().unwrap_or(0)
+        + mem.get("shmem").copied().unwrap_or(0)
+        + mem.get("kernel").copied().unwrap_or(0);
+    let cpu_sec = cpu.get("usage_usec").copied().unwrap_or(0) as f64 / 1e6;
+    let file_mapped = mem.get("file_mapped").copied().unwrap_or(0);
+    let high_events = events.get("high").copied().unwrap_or(0);
+    Some(CgroupUsage {
+        anon_mem,
+        cpu_sec,
+        file_mapped,
+        high_events,
+        frozen,
+    })
+}
+
+pub fn cgroup_set_freeze(pid: u32, scope: &str, freeze: bool) -> bool {
+    let Some(dir) = find_scope_cgroup_dir(pid, scope) else {
+        return false;
+    };
+    fs::write(dir.join("cgroup.freeze"), if freeze { "1" } else { "0" }).is_ok()
+}
+
+pub fn systemctl_set_property(unit: &str, props: &[String]) {
+    let mut cmd = Command::new("systemctl");
+    cmd.args(["--user", "set-property", "--runtime", unit]);
+    for p in props {
+        cmd.arg(p);
+    }
+    let _ = cmd
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+pub fn set_memory_high(scope: &str, high: Option<u64>) {
+    let val = match high {
+        Some(v) => format!("MemoryHigh={}", v),
+        None => "MemoryHigh=infinity".to_string(),
+    };
+    systemctl_set_property(scope, &[val]);
+}
+
+pub fn set_cpu_io_weight(scope: &str, cpu_weight: u32, io_weight: u32) {
+    systemctl_set_property(
+        scope,
+        &[
+            format!("CPUWeight={}", cpu_weight.clamp(1, 10000)),
+            format!("IOWeight={}", io_weight.clamp(1, 10000)),
+        ],
+    );
+}

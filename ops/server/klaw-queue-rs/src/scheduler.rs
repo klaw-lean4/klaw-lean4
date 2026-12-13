@@ -1,0 +1,1060 @@
+//! OS 전반 동적 리소스 스케줄러 엔진.
+//!
+//! - 다중 레인(bypass / interactive / build / heavy / background)
+//! - EDF-SRPT + DRF + Simulated Annealing / Iterated Local Search 백필링 배치
+//! - 무유휴(Work-Conserving) 동적 예약 회수 + EWMA 트렌드 헤드룸
+//! - 다차원 은행원 안전성 검사 + PSI 기반 Safe Soft-Overcommit
+//! - Gradient-AIMD 적응형 동시성(슬롯) 제어
+//! - 탄력 작업 몫(share) + 히스테리시스(GrantState)
+
+use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, Instant};
+
+use crate::sysfs::PsiTelemetry;
+
+pub const G: u64 = 1 << 30;
+pub const M: u64 = 1 << 20;
+pub const DEFAULT_DUR: f64 = 600.0;
+pub const DEFAULT_HEAVY_DUR: f64 = 4.0 * 3600.0;
+pub const DEFAULT_CPU: f64 = 3.0;
+pub const MIN_SAMPLES: usize = 3;
+pub const KEEP_FREE: u64 = 2 * G;
+pub const GRANT_SEC: f64 = 3.0;
+pub const RAISE_SEC: f64 = 15.0;
+pub const MIN_CPU: f64 = 1.0;
+pub const START_MEM: u64 = 4 * G;
+pub const WARM_SEC: f64 = 60.0;
+pub const HIGH_SLACK: u64 = G;
+pub const SLOT_START: usize = 4;
+pub const SLOT_SEC: f64 = 10.0;
+pub const BLOCK_SEC: f64 = 600.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Lane {
+    Bypass = 0,
+    Interactive = 1,
+    Build = 2,
+    Heavy = 3,
+    Background = 4,
+}
+
+impl Lane {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Lane::Bypass => "bypass",
+            Lane::Interactive => "interactive",
+            Lane::Build => "build",
+            Lane::Heavy => "heavy",
+            Lane::Background => "background",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bypass" | "urgent" | "emergency" => Some(Lane::Bypass),
+            "interactive" | "fast" | "rt" => Some(Lane::Interactive),
+            "build" | "default" | "normal" => Some(Lane::Build),
+            "heavy" | "corpus" | "batch" => Some(Lane::Heavy),
+            "background" | "bg" | "idle" => Some(Lane::Background),
+            _ => None,
+        }
+    }
+
+    pub fn infer(bypass: bool, heavy: bool, prio: i64) -> Self {
+        if bypass {
+            Lane::Bypass
+        } else if heavy {
+            Lane::Heavy
+        } else if prio <= 2 {
+            Lane::Interactive
+        } else if prio >= 8 {
+            Lane::Background
+        } else {
+            Lane::Build
+        }
+    }
+
+    pub fn base_cpu_weight(&self) -> u32 {
+        match self {
+            Lane::Bypass => 1000,
+            Lane::Interactive => 400,
+            Lane::Build => 100,
+            Lane::Heavy => 80,
+            Lane::Background => 20,
+        }
+    }
+
+    pub fn base_io_weight(&self) -> u32 {
+        match self {
+            Lane::Bypass => 1000,
+            Lane::Interactive => 400,
+            Lane::Build => 100,
+            Lane::Heavy => 60,
+            Lane::Background => 15,
+        }
+    }
+
+    /// 바이패스/긴급 작업이 메모리를 확보할 때 선점(cgroup.freeze) 후보로 삼을 수 있는가.
+    pub fn preemptible(&self) -> bool {
+        matches!(self, Lane::Background | Lane::Build)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Job {
+    pub id: String,
+    pub dur: f64,
+    pub mem: u64,
+    pub cpu: f64,
+    pub heavy: bool,
+    pub cls: i64,
+    pub seq: u128,
+    pub serial_on_heavy: bool,
+    pub deadline: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HistEntry {
+    pub dur: f64,
+    pub cpu: f64,
+    pub anon: u64,
+    pub rc: i32,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct RunInfo {
+    pub id: String,
+    pub pid: u32,
+    pub start: f64,
+    pub mem: u64,
+    pub res_mem: u64,
+    pub res_cpu: f64,
+    pub used: u64,
+    pub claim: Option<u64>,
+    pub min_mem: Option<u64>,
+    pub start_mem: u64,
+    pub start_cpu: f64,
+    pub known: bool,
+    pub ask: u64,
+    pub cpu_limit: Option<f64>,
+    pub rate: Option<f64>,
+    pub growth_rate: f64,
+    pub high_throttled: bool,
+    pub lane: Lane,
+    pub prio: i64,
+    pub heavy: bool,
+    pub serial_on_heavy: bool,
+    pub exclusive: bool,
+}
+
+impl RunInfo {
+    pub fn held(&self) -> u64 {
+        if self.min_mem.is_some() || self.claim.is_some() {
+            self.res_mem.max(self.used)
+        } else {
+            self.res_mem
+        }
+    }
+}
+
+// ---------- 배치(EDF-SRPT + DRF + Simulated Annealing / ILS) ----------
+
+type ClassScore = (f64, f64, f64); // (마감 초과 패널티, 완료 시각 합, 묶음 끝 시각)
+
+fn score_less(a: &[ClassScore], b: &[ClassScore]) -> bool {
+    for (x, y) in a.iter().zip(b.iter()) {
+        if (x.0 - y.0).abs() > 1e-6 {
+            return x.0 < y.0;
+        }
+        if (x.1 - y.1).abs() > 1e-6 {
+            return x.1 < y.1;
+        }
+        if (x.2 - y.2).abs() > 1e-6 {
+            return x.2 < y.2;
+        }
+    }
+    a.len() < b.len()
+}
+
+pub fn place(
+    order: &[Job],
+    running: &[Job],
+    cap_mem: u64,
+    cap_cpu: f64,
+) -> (HashMap<String, f64>, Vec<ClassScore>) {
+    // (start, end, mem, cpu, heavy, serial_on_heavy)
+    let mut placed: Vec<(f64, f64, u64, f64, bool, bool)> = running
+        .iter()
+        .map(|j| {
+            (
+                0.0,
+                j.dur,
+                j.mem.min(cap_mem),
+                j.cpu.min(cap_cpu),
+                j.heavy,
+                j.serial_on_heavy,
+            )
+        })
+        .collect();
+    let has_heavy = running.iter().any(|j| j.heavy) || order.iter().any(|j| j.heavy);
+    let mut starts = HashMap::with_capacity(order.len());
+    let mut ends: BTreeMap<i64, f64> = BTreeMap::new();
+    let mut sums: BTreeMap<i64, f64> = BTreeMap::new();
+    let mut late: BTreeMap<i64, f64> = BTreeMap::new();
+    let mut cand_times: Vec<f64> = Vec::with_capacity(placed.len() + order.len() + 2);
+
+    for j in order {
+        let mem = j.mem.min(cap_mem);
+        let cpu = j.cpu.min(cap_cpu);
+        cand_times.clear();
+        cand_times.push(0.0);
+        for p in &placed {
+            cand_times.push(p.1);
+        }
+        cand_times.sort_by(|a, b| a.total_cmp(b));
+        cand_times.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+
+        let mut chosen_t = 0.0;
+        for &t in &cand_times {
+            let t_end = t + j.dur;
+            let mut ok = true;
+            // 창 안의 시작 시각들과 t에서 자원 제약을 검사한다
+            let mut check_points: Vec<f64> = Vec::with_capacity(16);
+            check_points.push(t);
+            for p in &placed {
+                if p.0 < t_end && p.1 > t && p.0 > t {
+                    check_points.push(p.0);
+                }
+            }
+            for x in check_points {
+                let mut sum_m: u64 = 0;
+                let mut sum_c: f64 = 0.0;
+                let mut any_heavy = false;
+                let mut any_serial = false;
+                for p in &placed {
+                    if p.0 <= x && x < p.1 {
+                        sum_m = sum_m.saturating_add(p.2);
+                        sum_c += p.3;
+                        if p.4 {
+                            any_heavy = true;
+                        }
+                        if p.5 {
+                            any_serial = true;
+                        }
+                    }
+                }
+                if sum_m.saturating_add(mem) > cap_mem
+                    || sum_c + cpu > cap_cpu + 1e-9
+                    || (j.heavy && any_heavy)
+                    || (has_heavy && j.serial_on_heavy && any_serial)
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                chosen_t = t;
+                break;
+            }
+        }
+        let end_t = chosen_t + j.dur;
+        starts.insert(j.id.clone(), chosen_t);
+        placed.push((chosen_t, end_t, mem, cpu, j.heavy, j.serial_on_heavy));
+        let e = ends.entry(j.cls).or_insert(0.0);
+        if end_t > *e {
+            *e = end_t;
+        }
+        *sums.entry(j.cls).or_insert(0.0) += end_t;
+        let lateness = j
+            .deadline
+            .map(|dl| (end_t - dl).max(0.0))
+            .unwrap_or(0.0);
+        *late.entry(j.cls).or_insert(0.0) += lateness;
+    }
+
+    let scores = ends
+        .keys()
+        .map(|c| (late[c], sums[c], ends[c]))
+        .collect();
+    (starts, scores)
+}
+
+struct XorShift64(u64);
+
+impl XorShift64 {
+    fn new(seed: u64) -> Self {
+        Self(if seed == 0 { 0x9e3779b97f4a7c15 } else { seed })
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn next_usize(&mut self, n: usize) -> usize {
+        (self.next_u64() as usize) % n
+    }
+    fn next_f64(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / ((1u64 << 53) as f64)
+    }
+}
+
+pub fn plan(
+    waiting: &[Job],
+    running: &[Job],
+    cap_mem: u64,
+    cap_cpu: f64,
+    fixed: bool,
+    budget_s: f64,
+    seed: u64,
+) -> HashMap<String, f64> {
+    if waiting.is_empty() {
+        return HashMap::new();
+    }
+    if fixed {
+        return place(waiting, running, cap_mem, cap_cpu).0;
+    }
+
+    let dom_share = |j: &Job| -> f64 {
+        let ms = (j.mem as f64 / cap_mem.max(1) as f64).min(1.0);
+        let cs = (j.cpu / cap_cpu.max(0.1)).min(1.0);
+        ms.max(cs).max(if j.heavy { 1.0 } else { 0.0 })
+    };
+    let area = |j: &Job| -> f64 { j.dur * dom_share(j) };
+
+    // 7가지 휴리스틱 초기해: SRPT/SJF, DRF, Area, EDF, LPT, Reverse-Area, FIFO
+    let mut best_order: Vec<Job> = Vec::new();
+    let mut best_res: Option<(HashMap<String, f64>, Vec<ClassScore>)> = None;
+
+    for mode in 0..7 {
+        let mut order = waiting.to_vec();
+        order.sort_by(|a, b| {
+            a.cls
+                .cmp(&b.cls)
+                .then_with(|| {
+                    let ka = match mode {
+                        0 => a.dur,
+                        1 => dom_share(a),
+                        2 => area(a),
+                        3 => a.deadline.unwrap_or(a.dur + 1e9),
+                        4 => -a.dur,
+                        5 => -area(a),
+                        _ => 0.0,
+                    };
+                    let kb = match mode {
+                        0 => b.dur,
+                        1 => dom_share(b),
+                        2 => area(b),
+                        3 => b.deadline.unwrap_or(b.dur + 1e9),
+                        4 => -b.dur,
+                        5 => -area(b),
+                        _ => 0.0,
+                    };
+                    ka.total_cmp(&kb)
+                })
+                .then_with(|| a.seq.cmp(&b.seq))
+        });
+        let r = place(&order, running, cap_mem, cap_cpu);
+        if best_res
+            .as_ref()
+            .map(|b| score_less(&r.1, &b.1))
+            .unwrap_or(true)
+        {
+            best_order = order;
+            best_res = Some(r);
+        }
+    }
+
+    // 같은 우선순위 묶음 목록
+    let mut cls_groups: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+    for (i, j) in best_order.iter().enumerate() {
+        cls_groups.entry(j.cls).or_default().push(i);
+    }
+    let groups: Vec<Vec<usize>> = cls_groups
+        .into_values()
+        .filter(|g| g.len() > 1)
+        .collect();
+
+    if groups.is_empty() {
+        return best_res.unwrap().0;
+    }
+
+    let mut rng = XorShift64::new(seed);
+    let stop = Instant::now() + Duration::from_secs_f64(budget_s.max(0.005));
+    let mut cur_order = best_order.clone();
+    let mut cur_res = best_res.as_ref().unwrap().clone();
+    let mut stuck = 0usize;
+    let max_iters = 4000usize;
+
+    let apply_move = |order: &mut Vec<Job>, rng: &mut XorShift64| {
+        let g = &groups[rng.next_usize(groups.len())];
+        let mut ia = rng.next_usize(g.len());
+        let mut ib = rng.next_usize(g.len());
+        if ia == ib {
+            ib = (ia + 1) % g.len();
+        }
+        let a = g[ia];
+        let b = g[ib];
+        let op = rng.next_usize(3);
+        if op == 0 {
+            order.swap(a, b);
+        } else if op == 1 {
+            let item = order.remove(a);
+            order.insert(b, item);
+        } else {
+            if ia > ib {
+                std::mem::swap(&mut ia, &mut ib);
+            }
+            let lo = g[ia];
+            let hi = g[ib];
+            order[lo..=hi].reverse();
+        }
+    };
+
+    for iter in 0..max_iters {
+        if iter % 32 == 0 && Instant::now() >= stop {
+            break;
+        }
+        let mut cand = cur_order.clone();
+        apply_move(&mut cand, &mut rng);
+        let r = place(&cand, running, cap_mem, cap_cpu);
+        let improved = score_less(&r.1, &cur_res.1);
+        // Simulated Annealing 수락 확률 (초반 지역 최적 탈출)
+        let temp = (1.0 - (iter as f64 / max_iters as f64)) * 0.05;
+        let accept = if improved {
+            true
+        } else if temp > 1e-4 && r.1.len() == cur_res.1.len() {
+            let cur_sum: f64 = cur_res.1.iter().map(|s| s.1).sum();
+            let new_sum: f64 = r.1.iter().map(|s| s.1).sum();
+            let same_late = r
+                .1
+                .iter()
+                .zip(cur_res.1.iter())
+                .all(|(x, y)| x.0 <= y.0 + 1e-6);
+            if same_late && cur_sum > 1.0 && new_sum > cur_sum {
+                let rel_delta = (new_sum - cur_sum) / cur_sum;
+                rng.next_f64() < (-rel_delta / temp).exp()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if accept {
+            cur_order = cand;
+            cur_res = r;
+            if improved {
+                stuck = 0;
+                if score_less(&cur_res.1, &best_res.as_ref().unwrap().1) {
+                    best_order = cur_order.clone();
+                    best_res = Some(cur_res.clone());
+                }
+            } else {
+                stuck += 1;
+            }
+        } else {
+            stuck += 1;
+        }
+
+        if stuck > 80 {
+            // Iterated Local Search perturbation
+            cur_order = best_order.clone();
+            for _ in 0..3 {
+                apply_move(&mut cur_order, &mut rng);
+            }
+            cur_res = place(&cur_order, running, cap_mem, cap_cpu);
+            stuck = 0;
+        }
+    }
+
+    best_res.unwrap().0
+}
+
+// ---------- 예상치·동적 헤드룸·은행원 알고리즘·Gradient-AIMD ----------
+
+pub fn is_heavy_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    name.contains("코퍼스")
+        || low.contains("corpus")
+        || name.contains("릴리스 빌드")
+        || name.contains("릴리즈 빌드")
+        || name.contains("전체 빌드")
+        || name.contains("측정")
+}
+
+pub fn is_build_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    name.contains("코퍼스")
+        || low.contains("corpus")
+        || name.contains("릴리스 빌드")
+        || name.contains("릴리즈 빌드")
+        || name.contains("전체 빌드")
+}
+
+pub fn is_exclusive_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    name.contains("벤치") || low.contains("bench")
+}
+
+pub fn is_heavy_cmd(cmd: &[String]) -> bool {
+    for a in cmd {
+        if a == "kbuild"
+            || a == "kbuild.py"
+            || a.ends_with("/kbuild")
+            || a.ends_with("/kbuild.py")
+            || a.contains("kbuild.py")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn job_key(name: &str) -> String {
+    if name.contains("check.sh") || name.starts_with("actions check") {
+        return "check.sh".to_string();
+    }
+    let mut out = Vec::new();
+    for tok in name.split_whitespace() {
+        let stripped = tok.trim_start_matches('#');
+        if tok.starts_with('#') && !stripped.is_empty() && stripped.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if (7..=40).contains(&tok.len())
+            && tok.chars().all(|c| c.is_ascii_hexdigit())
+            && tok.chars().any(|c| c.is_ascii_digit())
+        {
+            continue;
+        }
+        let cleaned: String = tok
+            .chars()
+            .map(|c| if c.is_ascii_digit() { ' ' } else { c })
+            .collect();
+        for w in cleaned.split_whitespace() {
+            out.push(w.to_string());
+        }
+    }
+    let joined = out.join(" ");
+    if joined.is_empty() {
+        name.to_string()
+    } else {
+        joined
+    }
+}
+
+pub fn estimate(
+    name: &str,
+    req_mem: u64,
+    req_cpu: Option<f64>,
+    heavy: bool,
+    build: bool,
+    min_mem: Option<u64>,
+    hist: &[HistEntry],
+) -> (f64, u64, f64) {
+    let ok: Vec<&HistEntry> = hist
+        .iter()
+        .filter(|h| h.rc == 0)
+        .rev()
+        .take(10)
+        .collect();
+    let mut durs: Vec<f64> = ok.iter().map(|h| h.dur).collect();
+    durs.sort_by(|a, b| a.total_cmp(b));
+    let long_build = heavy && (is_build_name(name) || build);
+    let d = if !durs.is_empty() {
+        durs[(durs.len() * 3 / 4).min(durs.len() - 1)]
+    } else if long_build {
+        DEFAULT_HEAVY_DUR
+    } else {
+        DEFAULT_DUR
+    };
+
+    let mut cpus: Vec<f64> = ok
+        .iter()
+        .map(|h| h.cpu / h.dur.max(1.0))
+        .collect();
+    cpus.sort_by(|a, b| a.total_cmp(b));
+    let cpu = req_cpu.unwrap_or_else(|| {
+        if !cpus.is_empty() {
+            cpus[cpus.len() / 2].max(0.5)
+        } else {
+            DEFAULT_CPU
+        }
+    });
+
+    if let Some(el) = min_mem {
+        return (d.max(5.0), el.min(req_mem), MIN_CPU);
+    }
+
+    let mut mem = req_mem;
+    if ok.len() >= MIN_SAMPLES && !heavy {
+        let max_anon = hist
+            .iter()
+            .rev()
+            .take(10)
+            .map(|h| h.anon)
+            .max()
+            .unwrap_or(0);
+        let est = ((max_anon as f64) * 1.5) as u64 + G;
+        mem = mem.min(est);
+    }
+    (d.max(5.0), mem, cpu)
+}
+
+pub fn start_mem(
+    min_mem: Option<u64>,
+    exclusive: bool,
+    hist: &[HistEntry],
+    claim: u64,
+) -> u64 {
+    if min_mem.is_some() || exclusive {
+        return claim;
+    }
+    let ok: Vec<u64> = hist
+        .iter()
+        .filter(|h| h.rc == 0)
+        .rev()
+        .take(10)
+        .map(|h| h.anon)
+        .collect();
+    if ok.len() >= MIN_SAMPLES {
+        let max_ok = ok.into_iter().max().unwrap_or(0);
+        claim.min(((max_ok as f64) * 1.1) as u64 + G / 2)
+    } else {
+        claim.min(START_MEM)
+    }
+}
+
+pub fn floor_mem(start_mem: u64, known: bool, elapsed: f64) -> u64 {
+    if known || elapsed < WARM_SEC {
+        start_mem
+    } else {
+        0
+    }
+}
+
+/// 동적 헤드룸: 메모리가 안정적이면 유휴 예약을 더 공격적으로 회수하고,
+/// 증가 중이거나 memory.high 쓰로틀링이 감지되면 즉시 헤드룸을 확장한다.
+pub fn dynamic_headroom(used: u64, growth_rate: f64, high_throttled: bool, contended: bool) -> u64 {
+    let base = if contended && !high_throttled && growth_rate <= (16 * M) as f64 {
+        // 경합 중이고 안정적이면 타이트하게 회수해 유휴 자원을 최소화
+        (512 * M).max(used / 8)
+    } else {
+        (2 * G).max(used / 4)
+    };
+    let trend_pad = if growth_rate > 0.0 {
+        (growth_rate * 5.0) as u64
+    } else {
+        0
+    };
+    let throttle_pad = if high_throttled { G } else { 0 };
+    base.saturating_add(trend_pad).saturating_add(throttle_pad)
+}
+
+/// 은행원 안전성 검사.
+pub fn safe_banker(run: &[RunInfo], cap_mem: u64) -> bool {
+    let mut jobs: Vec<(u64, u64)> = run
+        .iter()
+        .map(|r| {
+            if let Some(m) = r.min_mem {
+                (m, m)
+            } else {
+                let a = r.held();
+                let c = r.claim.unwrap_or(0).max(a);
+                (a, c)
+            }
+        })
+        .collect();
+    let total_alloc: u64 = jobs.iter().map(|(a, _)| *a).sum();
+    if total_alloc > cap_mem {
+        return false;
+    }
+    let mut free = cap_mem - total_alloc;
+    jobs.sort_by_key(|(a, c)| c.saturating_sub(*a));
+    for (alloc, claim) in jobs {
+        let need = claim.saturating_sub(alloc);
+        if need > free {
+            return false;
+        }
+        free = free.saturating_add(alloc);
+    }
+    true
+}
+
+/// Safe Soft-Overcommit:
+/// 정적 claim 합이 크더라도, PSI 압력이 매우 낮고 실제 메모리 사용량이 예산의 65% 미만이면
+/// 유휴 예약분을 활용해 작업이 놀지 않고 즉시 돌 수 있도록 허용한다.
+pub fn safe_or_soft_overcommit(run: &[RunInfo], cap_mem: u64, psi: &PsiTelemetry) -> bool {
+    if safe_banker(run, cap_mem) {
+        return true;
+    }
+    if psi.mem_some10 >= 2.0 || psi.mem_full10 >= 0.5 || psi.io_full10 >= 10.0 {
+        return false;
+    }
+    let sum_held: u64 = run.iter().map(|r| r.held()).sum();
+    let sum_used: u64 = run.iter().map(|r| r.used).sum();
+    sum_held <= cap_mem && sum_used <= (cap_mem as f64 * 0.65) as u64
+}
+
+/// Gradient-AIMD 적응형 슬롯 제어기.
+pub fn next_slots_gradient(
+    n: usize,
+    running: usize,
+    waiting: usize,
+    psi: &PsiTelemetry,
+    prev_mem_psi: f64,
+    top: usize,
+) -> usize {
+    let mem_grad = psi.mem_some10 - prev_mem_psi;
+    if psi.mem_some10 > 10.0
+        || psi.mem_full10 > 2.0
+        || psi.io_full10 > 40.0
+        || (mem_grad > 5.0 && psi.mem_some10 > 4.0)
+    {
+        return (n.min(running) / 2).max(1);
+    }
+    if waiting > 0 && running >= n && psi.cpu_some10 < 80.0 {
+        // 자원이 매우 여유롭고 대기열이 길면 +2 빠르게 확장
+        let step = if waiting >= 2
+            && psi.mem_some10 < 2.0
+            && psi.io_full10 < 10.0
+            && psi.cpu_some10 < 50.0
+        {
+            2
+        } else {
+            1
+        };
+        return (n + step).min(top);
+    }
+    n.min(top).max(1)
+}
+
+pub fn cpu_lease(first: f64, rate: Option<f64>, contended: bool) -> f64 {
+    match (rate, contended) {
+        (Some(r), true) => first.min((r * 1.2).max(0.5)),
+        _ => first,
+    }
+}
+
+/// 동적 메모리 몫(lease) 계산.
+/// 반환: (새 res_mem, 새 claim, 바라는 need).
+pub fn lease(
+    me: &RunInfo,
+    others: &[RunInfo],
+    contended: bool,
+    cap_mem: u64,
+    psi: &PsiTelemetry,
+) -> (u64, u64, u64) {
+    let used = me.used;
+    let mut now = me.res_mem;
+    let mut claim = me.claim.unwrap_or(me.mem);
+    let top = me.mem.min(cap_mem);
+    if used.saturating_add(G / 2) > claim {
+        claim = top;
+    }
+    let fl = floor_mem(me.start_mem, me.known, 0.0).min(me.start_mem);
+    let head = dynamic_headroom(used, me.growth_rate, me.high_throttled, contended);
+    let need = claim.min(fl.max(used.saturating_add(head)));
+    let others_held: u64 = others.iter().map(|r| r.held()).sum();
+    let room = cap_mem.saturating_sub(others_held);
+
+    let goals: Vec<u64> = if contended {
+        vec![need]
+    } else {
+        vec![claim, need]
+    };
+    for goal in goals {
+        let new_mem = goal.min(room).max(goal.min(now));
+        if new_mem <= now {
+            return (new_mem, claim, need);
+        }
+        let mut sim = others.to_vec();
+        let mut me2 = me.clone();
+        me2.res_mem = new_mem;
+        me2.claim = Some(claim);
+        sim.push(me2);
+        if safe_or_soft_overcommit(&sim, cap_mem, psi) {
+            return (new_mem, claim, need);
+        }
+    }
+
+    let mut sim_all = others.to_vec();
+    let mut me2 = me.clone();
+    me2.claim = Some(claim);
+    sim_all.push(me2);
+    if !safe_banker(&sim_all, cap_mem)
+        && others
+            .iter()
+            .filter(|r| r.min_mem.is_none())
+            .all(|r| me.start <= r.start)
+    {
+        now = now.max(need.min(room));
+    }
+    (now, claim, need)
+}
+
+pub fn fits_budget(run: &[RunInfo], mem: u64, cpu: f64, cap_mem: u64, cap_cpu: f64) -> bool {
+    if !run.iter().any(|r| r.min_mem.is_some() || r.claim.is_some()) {
+        return true;
+    }
+    let sum_m: u64 = run.iter().map(|r| r.held()).sum();
+    let sum_c: f64 = run.iter().map(|r| r.res_cpu).sum();
+    sum_m.saturating_add(mem) <= cap_mem && sum_c + cpu <= cap_cpu + 1e-9
+}
+
+/// 탄력 작업 몫 계산. 바이패스 작업이 돌고 있으면 즉시 최소 몫으로 양보한다.
+pub fn share(
+    me: &RunInfo,
+    others: &[RunInfo],
+    wants: &[(u64, f64)],
+    cap_mem: u64,
+    cap_cpu: f64,
+    free: u64,
+) -> (u64, f64) {
+    let min_m = me.min_mem.unwrap_or(me.mem);
+    if others.iter().any(|r| r.lane == Lane::Bypass) {
+        return (min_m, MIN_CPU);
+    }
+    let el: Vec<&RunInfo> = others.iter().filter(|r| r.min_mem.is_some()).collect();
+    let want_m: u64 = wants.iter().map(|w| w.0).sum();
+    let want_c: f64 = wants.iter().map(|w| w.1).sum();
+    let fixed_m: u64 = others
+        .iter()
+        .filter(|r| r.min_mem.is_none())
+        .map(|r| r.res_mem.max(r.ask))
+        .sum();
+    let fixed_c: f64 = others
+        .iter()
+        .filter(|r| r.min_mem.is_none())
+        .map(|r| r.res_cpu)
+        .sum();
+    let el_min_sum: u64 = el.iter().filter_map(|r| r.min_mem).sum();
+
+    let denom = (1 + el.len()) as f64;
+    let spare_m = (cap_mem as f64
+        - fixed_m as f64
+        - want_m as f64
+        - min_m as f64
+        - el_min_sum as f64)
+        / denom;
+    let spare_c = (cap_cpu - fixed_c - want_c - MIN_CPU * denom) / denom;
+
+    let others_held: u64 = others.iter().map(|r| r.held()).sum();
+    let mut mem = (min_m as f64 + spare_m)
+        .min((cap_mem as f64) - (others_held as f64) - (want_m as f64));
+    let owed: u64 = others
+        .iter()
+        .map(|r| r.res_mem.saturating_sub(r.used))
+        .sum();
+    let free_cap = (me.used as f64) + (free as f64)
+        - (owed as f64)
+        - (want_m as f64)
+        - (KEEP_FREE as f64);
+    mem = mem.min(free_cap).min(me.mem as f64).min(cap_mem as f64);
+
+    let others_cpu: f64 = others.iter().map(|r| r.res_cpu).sum();
+    let cpu = (MIN_CPU + spare_c)
+        .min(cap_cpu - others_cpu - want_c)
+        .min(me.cpu_limit.unwrap_or(cap_cpu));
+
+    (mem.max(min_m as f64) as u64, cpu.max(MIN_CPU))
+}
+
+#[derive(Debug, Clone)]
+pub struct GrantState {
+    pub res_mem: u64,
+    pub res_cpu: f64,
+    pub since: Option<f64>,
+    pub level: Option<(u64, f64)>,
+    pub raise_sec: f64,
+}
+
+impl GrantState {
+    pub fn new(res_mem: u64, res_cpu: f64, raise_sec: f64) -> Self {
+        Self {
+            res_mem,
+            res_cpu,
+            since: None,
+            level: None,
+            raise_sec,
+        }
+    }
+
+    pub fn step(&mut self, now: f64, want: (u64, f64)) -> Option<(u64, f64)> {
+        let have = (self.res_mem, self.res_cpu);
+        if want.0 <= have.0 && want.1 <= have.1 {
+            self.since = None;
+            return if want != have { Some(want) } else { None };
+        }
+        let lvl = match self.level {
+            Some(l) if self.since.is_some() => (l.0.min(want.0), l.1.min(want.1)),
+            _ => want,
+        };
+        self.level = Some(lvl);
+        let start = *self.since.get_or_insert(now);
+        let ripe = now - start >= self.raise_sec;
+        let new_m = if ripe && want.0 > have.0 {
+            have.0.max(lvl.0)
+        } else {
+            have.0.min(want.0)
+        };
+        let new_c = if ripe && want.1 > have.1 {
+            have.1.max(lvl.1)
+        } else {
+            have.1.min(want.1)
+        };
+        if ripe {
+            self.since = None;
+        }
+        let next = (new_m, new_c);
+        if next != have {
+            Some(next)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn parse_size(s: &str) -> Result<u64, String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err(format!("크기를 읽을 수 없음: {}", s));
+    }
+    let trimmed_no_b = trimmed
+        .strip_suffix('B')
+        .or_else(|| trimmed.strip_suffix('b'))
+        .unwrap_or(trimmed);
+    let trimmed_no_i = trimmed_no_b
+        .strip_suffix('i')
+        .or_else(|| trimmed_no_b.strip_suffix('I'))
+        .unwrap_or(trimmed_no_b);
+    let (num_str, mult): (&str, f64) = match trimmed_no_i.chars().last() {
+        Some('K') | Some('k') => (&trimmed_no_i[..trimmed_no_i.len() - 1], 1024.0),
+        Some('M') | Some('m') => (&trimmed_no_i[..trimmed_no_i.len() - 1], 1024.0_f64.powi(2)),
+        Some('G') | Some('g') => (&trimmed_no_i[..trimmed_no_i.len() - 1], 1024.0_f64.powi(3)),
+        Some('T') | Some('t') => (&trimmed_no_i[..trimmed_no_i.len() - 1], 1024.0_f64.powi(4)),
+        _ => (trimmed_no_i, 1.0),
+    };
+    let val: f64 = num_str
+        .parse()
+        .map_err(|_| format!("크기를 읽을 수 없음: {}", s))?;
+    if val < 0.0 || !val.is_finite() {
+        return Err(format!("크기를 읽을 수 없음: {}", s));
+    }
+    Ok((val * mult) as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_size() {
+        assert_eq!(parse_size("36G").unwrap(), 36 * G);
+        assert_eq!(parse_size("1.5G").unwrap(), 3 * G / 2);
+        assert_eq!(parse_size("512M").unwrap(), G / 2);
+        assert_eq!(parse_size("44GiB").unwrap(), 44 * G);
+        assert!(parse_size("많이").is_err());
+    }
+
+    #[test]
+    fn test_plan_serial_on_heavy_and_edf() {
+        let a = Job {
+            id: "a".into(),
+            dur: 120.0,
+            mem: 8 * G,
+            cpu: 2.0,
+            heavy: false,
+            cls: 5,
+            seq: 1,
+            serial_on_heavy: true,
+            deadline: None,
+        };
+        let b = Job {
+            id: "b".into(),
+            dur: 120.0,
+            mem: 8 * G,
+            cpu: 2.0,
+            heavy: false,
+            cls: 5,
+            seq: 2,
+            serial_on_heavy: true,
+            deadline: None,
+        };
+        let st = plan(&[a.clone(), b.clone()], &[], 36 * G, 12.0, false, 0.02, 0);
+        assert_eq!(st["a"], 0.0);
+        assert_eq!(st["b"], 0.0);
+
+        let heavy_run = Job {
+            id: "c".into(),
+            dur: 1000.0,
+            mem: 16 * G,
+            cpu: 2.0,
+            heavy: true,
+            cls: 5,
+            seq: 0,
+            serial_on_heavy: false,
+            deadline: None,
+        };
+        let st2 = plan(&[a, b], &[heavy_run], 36 * G, 12.0, false, 0.02, 0);
+        let mut vals: Vec<f64> = st2.values().copied().collect();
+        vals.sort_by(|x, y| x.total_cmp(y));
+        assert_eq!(vals, vec![0.0, 120.0]);
+    }
+
+    #[test]
+    fn test_dynamic_headroom_reclaims_idle_slack() {
+        let tight = dynamic_headroom(2 * G, 0.0, false, true);
+        let growing = dynamic_headroom(2 * G, (100 * M) as f64, true, true);
+        assert!(tight < G);
+        assert!(growing > 2 * G);
+    }
+
+    #[test]
+    fn test_gradient_aimd_slots() {
+        let calm = PsiTelemetry::default();
+        assert_eq!(next_slots_gradient(4, 4, 3, &calm, 0.0, 12), 6);
+        let spike = PsiTelemetry {
+            mem_some10: 6.0,
+            ..Default::default()
+        };
+        assert_eq!(next_slots_gradient(6, 6, 2, &spike, 0.0, 12), 3);
+    }
+
+    #[test]
+    fn test_bypass_yields_elastic_share() {
+        let me = RunInfo {
+            id: "e".into(),
+            pid: 1,
+            start: 0.0,
+            mem: 44 * G,
+            res_mem: 36 * G,
+            res_cpu: 12.0,
+            used: 16 * G,
+            claim: None,
+            min_mem: Some(16 * G),
+            start_mem: 16 * G,
+            start_cpu: 1.0,
+            known: false,
+            ask: 0,
+            cpu_limit: Some(12.0),
+            rate: None,
+            growth_rate: 0.0,
+            high_throttled: false,
+            lane: Lane::Heavy,
+            prio: 5,
+            heavy: true,
+            serial_on_heavy: false,
+            exclusive: false,
+        };
+        let mut bp = me.clone();
+        bp.id = "bp".into();
+        bp.lane = Lane::Bypass;
+        bp.min_mem = None;
+        let (m, c) = share(&me, &[bp], &[], 36 * G, 12.0, 20 * G);
+        assert_eq!((m, c), (16 * G, MIN_CPU));
+    }
+}

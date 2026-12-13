@@ -884,4 +884,12 @@ def main(argv):
 
 
 if __name__ == "__main__":
+    if os.environ.get("KLAW_QUEUE_PY") != "1":
+        _here = Path(os.path.realpath(__file__)).parent
+        for _cand in (
+            _here / "klaw-queue-rs",
+            _here.parent / "klaw-queue-rs" / "target" / "release" / "klaw-queue",
+        ):
+            if _cand.is_file() and os.access(_cand, os.X_OK):
+                os.execv(str(_cand), [str(_cand), *sys.argv[1:]])
     sys.exit(main(sys.argv[1:]))

@@ -163,5 +163,33 @@ class Compact(unittest.TestCase):
         busy = snap(cores=[1.0] * 12, mem={"total": 46 * G, "used": 40 * G, "swap": 8 * G, "swap_used": 0})
         self.assertEqual(qb.compact(snap(), now=2000), qb.compact(busy, now=2600))
 
+
+class OsWideDashboard(unittest.TestCase):
+    def test_psi_load_disk_slots_reclaimable_and_bypass(self):
+        s = snap(
+            load=[1.25, 2.50, 3.00],
+            psi={"cpu_some10": 12.3, "mem_some10": 1.5, "mem_full10": 0.0, "io_full10": 4.2},
+            disk={"mount": "/", "total": 500 * G, "used": 250 * G, "avail": 250 * G, "pct": 50.0},
+            slots={"n": 6, "auto": True, "top": 12},
+            reclaimable_mem=4 * G,
+            running=[
+                {"id": "bg", "name": "야간 정리", "start": 900, "lane": "background", "res_mem": 8 * G, "res_cpu": 2, "used": 2 * G, "cpu_used": 0.5, "frozen": True, "claim": 12 * G},
+                {"id": "bp", "name": "긴급 패치", "start": 1100, "lane": "bypass", "res_mem": 4 * G, "res_cpu": 4, "used": 1 * G, "cpu_used": 2.0},
+            ],
+        )
+        v = qb.view(s, now=2000)
+        self.assertIn("⚡BYPASS", v[0][0])
+        self.assertEqual(v[0][1], qb.PURPLE)
+        d = body(v)
+        self.assertIn("Load `1.25 / 2.50 / 3.00`", d)
+        self.assertIn("슬롯 `6/12 (자동 AIMD)`", d)
+        self.assertIn("회수가능 4.0 GB", d)
+        self.assertIn("PSI(10s)", d)
+        self.assertIn("디스크(`/`) `50%`", d)
+        self.assertIn("🧊 일시선점", d)
+        self.assertIn("(상한 12.0 GB)", d)
+        # 바이패스 작업이 일반 작업보다 위에 배치된다
+        self.assertLess(d.index("[BYPASS]"), d.index("야간 정리"))
+
 if __name__ == "__main__":
     unittest.main()

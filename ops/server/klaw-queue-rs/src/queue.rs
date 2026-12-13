@@ -1,0 +1,1757 @@
+//! 상태 파일 관리, 대기·실행·바이패스·선점·동적 재조정·상태 보고(텍스트/JSON).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::thread;
+use std::time::Duration;
+
+use crate::json::{self, obj, Value};
+use crate::scheduler::{
+    cpu_lease, estimate, fits_budget, floor_mem, is_exclusive_name, is_heavy_cmd,
+    is_heavy_name, job_key, lease, next_slots_gradient, parse_size, plan, safe_or_soft_overcommit,
+    share, start_mem, GrantState, HistEntry, Job, Lane, RunInfo, BLOCK_SEC, G, GRANT_SEC,
+    HIGH_SLACK, KEEP_FREE, MIN_CPU, MIN_SAMPLES, RAISE_SEC, SLOT_SEC, SLOT_START,
+};
+use crate::sysfs::{
+    self, cgroup_set_freeze, cgroup_usage, clear_cloexec, cpu_count, current_pid, current_uid,
+    current_user, flock_blocking, meminfo, now_nanos, now_secs, proc_alive, read_disk,
+    read_loadavg, read_mem_telemetry, read_psi, received_signal, set_cpu_io_weight,
+    set_memory_high, systemctl_set_property, try_flock, LOCK_EX, LOCK_SH,
+};
+
+pub const SLICE: &str = "klawqueue.slice";
+
+pub fn load_conf() -> BTreeMap<String, String> {
+    let mut conf = BTreeMap::new();
+    for (k, v) in std::env::vars() {
+        if k.starts_with("QUEUE_") || k == "KLAW_BUILD_LOCK" {
+            conf.insert(k, v);
+        }
+    }
+    let mut paths = Vec::new();
+    if let Ok(exe) = std::env::current_exe().and_then(fs::canonicalize) {
+        if let Some(dir) = exe.parent() {
+            paths.push(dir.join("queue.env"));
+        }
+    }
+    let user_env = std::env::var("KLAW_QUEUE_ENV").unwrap_or_else(|_| {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+        format!("{}/.config/klaw/queue.env", home)
+    });
+    paths.push(PathBuf::from(user_env));
+
+    for p in paths {
+        let Ok(text) = fs::read_to_string(&p) else {
+            continue;
+        };
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            // 주석(#) 이전까지 분리
+            let body = trimmed.split('#').next().unwrap_or("").trim();
+            for token in split_env_tokens(body) {
+                if let Some((k, v)) = token.split_once('=') {
+                    let clean_v = expand_env_vars(v.trim_matches(|c| c == '\'' || c == '"'));
+                    conf.insert(k.trim().to_string(), clean_v);
+                }
+            }
+        }
+    }
+    conf
+}
+
+fn split_env_tokens(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in line.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn expand_env_vars(s: &str) -> String {
+    let mut out = String::new();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            i += 1;
+            let braced = i < bytes.len() && bytes[i] == b'{';
+            if braced {
+                i += 1;
+            }
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let name = &s[start..i];
+            if braced && i < bytes.len() && bytes[i] == b'}' {
+                i += 1;
+            }
+            if let Ok(val) = std::env::var(name) {
+                out.push_str(&val);
+            }
+        } else {
+            let rest = &s[i..];
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+pub struct MutexGuard {
+    _file: File,
+}
+
+pub struct Queue {
+    pub conf: BTreeMap<String, String>,
+    pub lock: String,
+    pub waitd: PathBuf,
+    pub rund: PathBuf,
+    pub pause: PathBuf,
+    pub histf: PathBuf,
+    pub age: i64,
+    pub cap_cpu: f64,
+    pub dynamic: bool,
+    pub cap_mem: u64,
+}
+
+impl Queue {
+    pub fn new(conf: BTreeMap<String, String>) -> Result<Self, String> {
+        let lock = conf
+            .get("QUEUE_LOCK")
+            .or_else(|| conf.get("KLAW_BUILD_LOCK"))
+            .cloned()
+            .unwrap_or_default();
+        if lock.is_empty() {
+            return Err("klaw-queue: 잠금 파일이 정해지지 않음 (QUEUE_LOCK 또는 KLAW_BUILD_LOCK)".into());
+        }
+        let age = conf
+            .get("QUEUE_AGE_SEC")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(3600);
+        let cap_cpu = conf
+            .get("QUEUE_CPUS")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(cpu_count);
+        let dynamic = conf.get("QUEUE_DYNAMIC").map(|s| s != "0").unwrap_or(true);
+        let default_budget = ((meminfo("MemTotal") as f64) * 0.78 / (G as f64)) as u64;
+        let cap_mem = match conf.get("QUEUE_BUDGET_MEM") {
+            Some(s) if !s.is_empty() => parse_size(s)?,
+            _ => default_budget.max(1) * G,
+        };
+        Ok(Self {
+            conf,
+            waitd: PathBuf::from(format!("{}.wait", lock)),
+            rund: PathBuf::from(format!("{}.run", lock)),
+            pause: PathBuf::from(format!("{}.pause", lock)),
+            histf: PathBuf::from(format!("{}.hist", lock)),
+            lock,
+            age,
+            cap_cpu,
+            dynamic,
+            cap_mem,
+        })
+    }
+
+    pub fn setup(&self) {
+        let _ = fs::create_dir_all(&self.waitd);
+        let _ = fs::create_dir_all(&self.rund);
+    }
+
+    pub fn mutex(&self) -> MutexGuard {
+        let path = format!("{}.mutex", self.lock);
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .expect("mutex 파일 열기 실패");
+        let _ = flock_blocking(&file, LOCK_EX);
+        MutexGuard { _file: file }
+    }
+
+    fn read_locked_json(&self, path: &Path) -> Option<Value> {
+        let mut f = File::open(path).ok()?;
+        if try_flock(&f, LOCK_SH) {
+            let _ = fs::remove_file(path);
+            if path.extension().and_then(|s| s.to_str()) == Some("json") {
+                let _ = fs::remove_file(path.with_extension("grant"));
+            }
+            return None;
+        }
+        let mut content = String::new();
+        f.read_to_string(&mut content).ok()?;
+        let (_, json_part) = content.split_once('\n')?;
+        json::parse(json_part).ok()
+    }
+
+    pub fn running(&self) -> Vec<Value> {
+        let mut out = Vec::new();
+        let Ok(rd) = fs::read_dir(&self.rund) else {
+            return out;
+        };
+        let mut paths: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+            .collect();
+        paths.sort();
+        let me_user = current_user();
+        for p in paths {
+            if let Some(mut v) = self.read_locked_json(&p) {
+                let claim = v.get("claim").and_then(|x| x.as_u64()).unwrap_or(0);
+                let res_mem = v.get("res_mem").and_then(|x| x.as_u64()).unwrap_or(0);
+                let pid = v.get("pid").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                if claim > res_mem && pid > 0 && !proc_alive(pid) {
+                    if let Some(m) = v.as_obj_mut() {
+                        m.insert("res_mem".into(), Value::Int(claim as i64));
+                    }
+                    let user = v.get("user").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    if user == me_user {
+                        set_memory_high(&format!("klaw-queue-{}.scope", pid), None);
+                        if let Ok(mut f) = OpenOptions::new().read(true).write(true).open(&p) {
+                            let _ = rewrite_file(&mut f, &format!("{} {}", user, name), &v);
+                        }
+                    }
+                }
+                out.push(v);
+            }
+        }
+        out
+    }
+
+    pub fn outsider(&self) -> Option<String> {
+        let f = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&self.lock)
+            .ok()?;
+        if try_flock(&f, LOCK_SH) {
+            return None;
+        }
+        if let Ok(t) = fs::read_to_string(format!("{}.holder", self.lock)) {
+            let s = t.trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+        Some("(정보 없음: 이 도구 밖에서 잡음)".into())
+    }
+
+    pub fn tickets(&self) -> Vec<Value> {
+        let mut out = Vec::new();
+        let now = now_secs();
+        let Ok(rd) = fs::read_dir(&self.waitd) else {
+            return out;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Some((prio, ns, pid)) = parse_ticket_name(fname) else {
+                continue;
+            };
+            let Ok(text) = fs::read_to_string(&p) else {
+                continue;
+            };
+            let mut t = if text.contains("\n{") {
+                match self.read_locked_json(&p) {
+                    Some(v) => v,
+                    None => continue,
+                }
+            } else {
+                if !proc_alive(pid) {
+                    let _ = fs::remove_file(&p);
+                    continue;
+                }
+                let trimmed = text.trim();
+                let (user, name) = trimmed.split_once(' ').unwrap_or((trimmed, ""));
+                obj(vec![
+                    ("user", Value::Str(user.into())),
+                    ("name", Value::Str(name.into())),
+                    ("old", Value::Bool(true)),
+                    ("mem", Value::Int(self.cap_mem as i64)),
+                    ("cpu", Value::Num(self.cap_cpu)),
+                    ("heavy", Value::Bool(true)),
+                ])
+            };
+            let waited = (now - (ns as f64 / 1e9)).max(0.0);
+            let cls = prio - (waited / (3.0 * self.age as f64)) as i64;
+            let rank_primary = prio * self.age - ((now as i64) - (ns / 1_000_000_000) as i64);
+            if let Some(m) = t.as_obj_mut() {
+                m.insert("id".into(), Value::Str(fname.into()));
+                m.insert("prio".into(), Value::Int(prio));
+                m.insert("ns".into(), Value::Str(ns.to_string()));
+                m.insert("cls".into(), Value::Int(cls));
+                m.insert("rank0".into(), Value::Int(rank_primary));
+            }
+            out.push(t);
+        }
+        out.sort_by(|a, b| {
+            let ra = a.get("rank0").and_then(|x| x.as_i64()).unwrap_or(0);
+            let rb = b.get("rank0").and_then(|x| x.as_i64()).unwrap_or(0);
+            let na = get_ns(a);
+            let nb = get_ns(b);
+            ra.cmp(&rb).then_with(|| na.cmp(&nb))
+        });
+        out
+    }
+
+    pub fn tickets_with_self(&self, name: &str, me: &Value, ns: u128) -> Vec<Value> {
+        let mut ts = self.tickets();
+        if !ts.iter().any(|t| t.get("id").and_then(|x| x.as_str()) == Some(name)) {
+            let mut copy = me.clone();
+            let prio = me.get("prio").and_then(|x| x.as_i64()).unwrap_or(5);
+            if let Some(m) = copy.as_obj_mut() {
+                m.insert("id".into(), Value::Str(name.into()));
+                m.insert("ns".into(), Value::Str(ns.to_string()));
+                m.insert("cls".into(), Value::Int(prio));
+                m.insert("rank0".into(), Value::Int(prio * self.age));
+            }
+            ts.push(copy);
+        }
+        ts
+    }
+
+    pub fn history(&self) -> HashMap<String, Vec<HistEntry>> {
+        let mut out: HashMap<String, Vec<HistEntry>> = HashMap::new();
+        let Ok(text) = fs::read_to_string(&self.histf) else {
+            return out;
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        let start = lines.len().saturating_sub(2000);
+        for line in &lines[start..] {
+            if let Ok(v) = json::parse(line) {
+                let Some(key) = v.get("key").and_then(|x| x.as_str()) else {
+                    continue;
+                };
+                let entry = HistEntry {
+                    dur: v.get("dur").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                    cpu: v.get("cpu").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                    anon: v.get("anon").and_then(|x| x.as_u64()).unwrap_or(0),
+                    rc: v.get("rc").and_then(|x| x.as_i64()).unwrap_or(1) as i32,
+                };
+                out.entry(key.to_string()).or_default().push(entry);
+            }
+        }
+        out
+    }
+
+    pub fn recent_done(&self, max_n: usize) -> Vec<Value> {
+        let Ok(text) = fs::read_to_string(&self.histf) else {
+            return Vec::new();
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        let start = lines.len().saturating_sub(max_n);
+        let mut out = Vec::new();
+        for line in lines[start..].iter().rev() {
+            if let Ok(v) = json::parse(line) {
+                out.push(v);
+            }
+        }
+        out
+    }
+
+    pub fn ask(&self, t: &Value, hist: &HashMap<String, Vec<HistEntry>>) -> (f64, u64, f64) {
+        let name = t.get("name").and_then(|x| x.as_str()).unwrap_or("");
+        let req_mem = t.get("mem").and_then(|x| x.as_u64()).unwrap_or(self.cap_mem);
+        let req_cpu = t.get("cpu").and_then(|x| x.as_f64());
+        let heavy = t.get("heavy").and_then(|x| x.as_bool()).unwrap_or(false);
+        let build = t.get("build").and_then(|x| x.as_bool()).unwrap_or(false);
+        let min_mem = t.get("min_mem").and_then(|x| x.as_u64());
+        let exclusive = t.get("exclusive").and_then(|x| x.as_bool()).unwrap_or(false);
+        let key = job_key(name);
+        let h = hist.get(&key).map(|v| v.as_slice()).unwrap_or(&[]);
+        let (d, mem, cpu) = estimate(name, req_mem, req_cpu, heavy, build, min_mem, h);
+        let sm = if self.dynamic {
+            start_mem(min_mem, exclusive, h, mem.min(self.cap_mem))
+        } else {
+            mem
+        };
+        (d, sm, cpu)
+    }
+
+    pub fn schedule(&self, run: &[Value], waiting: &[Value]) -> HashMap<String, f64> {
+        let now = now_secs();
+        let mut sig_buf = format!(
+            "rs334|{}|{}|{}|{}|",
+            self.dynamic,
+            (now as u64) / 20,
+            self.cap_mem,
+            self.cap_cpu
+        );
+        for r in run {
+            sig_buf.push_str(&format!(
+                "R:{}:{}:{}:{};",
+                r.get("id").and_then(|x| x.as_str()).unwrap_or(""),
+                r.get("res_mem").and_then(|x| x.as_u64()).unwrap_or(0) / G,
+                r.get("heavy").and_then(|x| x.as_bool()).unwrap_or(false),
+                r.get("serial_on_heavy").and_then(|x| x.as_bool()).unwrap_or(false),
+            ));
+        }
+        for t in waiting {
+            sig_buf.push_str(&format!(
+                "W:{}:{}:{}:{};",
+                t.get("id").and_then(|x| x.as_str()).unwrap_or(""),
+                t.get("cls").and_then(|x| x.as_i64()).unwrap_or(0),
+                t.get("heavy").and_then(|x| x.as_bool()).unwrap_or(false),
+                t.get("serial_on_heavy").and_then(|x| x.as_bool()).unwrap_or(false),
+            ));
+        }
+        let sig = fnv1a_hex(sig_buf.as_bytes());
+        let cache = PathBuf::from(format!("{}.plan", self.lock));
+        if let Ok(text) = fs::read_to_string(&cache) {
+            if let Ok(v) = json::parse(&text) {
+                if v.get("sig").and_then(|x| x.as_str()) == Some(sig.as_str()) {
+                    if let Some(m) = v.get("starts").and_then(|x| x.as_obj()) {
+                        let mut res = HashMap::new();
+                        for (k, val) in m {
+                            if let Some(f) = val.as_f64() {
+                                res.insert(k.clone(), f);
+                            }
+                        }
+                        return res;
+                    }
+                }
+            }
+        }
+
+        let hist = self.history();
+        let make_job = |t: &Value, elapsed: Option<f64>| -> Job {
+            let (mut dur, mut mem, mut cpu) = self.ask(t, &hist);
+            if let Some(el) = elapsed {
+                dur = (dur - el).max(el * 0.25).max(5.0);
+                if t.get("min_mem").and_then(|x| x.as_u64()).is_none() {
+                    mem = t.get("res_mem").and_then(|x| x.as_u64()).unwrap_or(mem);
+                    cpu = t.get("res_cpu").and_then(|x| x.as_f64()).unwrap_or(cpu);
+                }
+            }
+            if t.get("exclusive").and_then(|x| x.as_bool()).unwrap_or(false) {
+                mem = self.cap_mem;
+                cpu = self.cap_cpu;
+            }
+            let deadline = t
+                .get("deadline")
+                .and_then(|x| x.as_f64())
+                .map(|abs| (abs - now).max(1.0));
+            Job {
+                id: t.get("id").and_then(|x| x.as_str()).unwrap_or("").into(),
+                dur,
+                mem,
+                cpu,
+                heavy: t.get("heavy").and_then(|x| x.as_bool()).unwrap_or(false),
+                cls: t.get("cls").and_then(|x| x.as_i64()).unwrap_or(0),
+                seq: get_ns(t),
+                serial_on_heavy: t
+                    .get("serial_on_heavy")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false),
+                deadline,
+            }
+        };
+
+        let w_jobs: Vec<Job> = waiting.iter().map(|t| make_job(t, None)).collect();
+        let r_jobs: Vec<Job> = run
+            .iter()
+            .map(|r| {
+                let st = r.get("start").and_then(|x| x.as_f64()).unwrap_or(now);
+                make_job(r, Some((now - st).max(0.0)))
+            })
+            .collect();
+        let fixed = waiting
+            .iter()
+            .any(|t| t.get("old").and_then(|x| x.as_bool()).unwrap_or(false));
+        let starts = plan(&w_jobs, &r_jobs, self.cap_mem, self.cap_cpu, fixed, 0.15, 0);
+
+        let mut starts_obj = BTreeMap::new();
+        for (k, v) in &starts {
+            starts_obj.insert(k.clone(), Value::Num(*v));
+        }
+        let payload = obj(vec![
+            ("sig", Value::Str(sig)),
+            ("starts", Value::Obj(starts_obj)),
+        ]);
+        let tmp = PathBuf::from(format!("{}.{}", cache.display(), current_pid()));
+        if fs::write(&tmp, payload.to_json_string()).is_ok() {
+            let _ = fs::rename(&tmp, &cache);
+        }
+        starts
+    }
+
+    pub fn slots(&self, running: Option<usize>, waiting: usize) -> (usize, bool, usize) {
+        let top = self
+            .conf
+            .get("QUEUE_MAX_JOBS")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(self.cap_cpu.max(1.0) as usize);
+        let f = PathBuf::from(format!("{}.slots", self.lock));
+        let st = fs::read_to_string(&f)
+            .ok()
+            .and_then(|s| json::parse(&s).ok());
+        if let Some(fixed) = st
+            .as_ref()
+            .and_then(|v| v.get("fixed"))
+            .and_then(|x| x.as_u64())
+        {
+            return (fixed as usize, false, top);
+        }
+        if !self.dynamic {
+            return (1_000_000, false, top);
+        }
+        let mut n = st
+            .as_ref()
+            .and_then(|v| v.get("n"))
+            .and_then(|x| x.as_u64())
+            .map(|x| x as usize)
+            .unwrap_or_else(|| SLOT_START.min(top).max(1));
+        let at = st
+            .as_ref()
+            .and_then(|v| v.get("at"))
+            .and_then(|x| x.as_f64())
+            .unwrap_or(0.0);
+        let prev_psi = st
+            .as_ref()
+            .and_then(|v| v.get("prev_psi"))
+            .and_then(|x| x.as_f64())
+            .unwrap_or(0.0);
+        let now = now_secs();
+        if let Some(run_n) = running {
+            if now - at >= SLOT_SEC {
+                let psi = read_psi();
+                n = next_slots_gradient(n, run_n, waiting, &psi, prev_psi, top);
+                self.put_slots(&obj(vec![
+                    ("n", Value::Int(n as i64)),
+                    ("at", Value::Num(now)),
+                    ("prev_psi", Value::Num(psi.mem_some10)),
+                ]));
+            }
+        }
+        (n, true, top)
+    }
+
+    pub fn put_slots(&self, st: &Value) {
+        let tmp = format!("{}.slots.{}", self.lock, current_pid());
+        if fs::write(&tmp, st.to_json_string()).is_ok() {
+            let _ = fs::rename(&tmp, format!("{}.slots", self.lock));
+        }
+    }
+
+    pub fn fits_now(&self, run: &[Value], mem: u64) -> bool {
+        if run.is_empty() {
+            return true;
+        }
+        let owed: u64 = run
+            .iter()
+            .map(|r| {
+                let res = r.get("res_mem").and_then(|x| x.as_u64()).unwrap_or(0);
+                let used = r.get("used").and_then(|x| x.as_u64()).unwrap_or(0);
+                res.saturating_sub(used)
+            })
+            .sum();
+        let avail = meminfo("MemAvailable");
+        avail >= owed.saturating_add(mem).saturating_add(KEEP_FREE)
+    }
+
+    pub fn lease_of(&self, info: &mut Value, growth_rate: f64, high_throttled: bool) -> bool {
+        let my_id = info.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let others_val: Vec<Value> = self
+            .running()
+            .into_iter()
+            .filter(|r| r.get("id").and_then(|x| x.as_str()) != Some(my_id.as_str()))
+            .collect();
+        let others: Vec<RunInfo> = others_val.iter().map(val_to_runinfo).collect();
+        let has_elastic = others.iter().any(|r| r.min_mem.is_some());
+        let has_bypass = others.iter().any(|r| r.lane == Lane::Bypass);
+        let contended = self.pause.exists() || has_elastic || has_bypass || !self.tickets().is_empty();
+
+        let start = info.get("start").and_then(|x| x.as_f64()).unwrap_or(now_secs());
+        let start_mem_v = info.get("start_mem").and_then(|x| x.as_u64()).unwrap_or(0);
+        let known = info.get("known").and_then(|x| x.as_bool()).unwrap_or(false);
+        let fl = floor_mem(start_mem_v, known, (now_secs() - start).max(0.0));
+        if let Some(m) = info.as_obj_mut() {
+            m.insert("floor".into(), Value::Int(fl as i64));
+        }
+
+        let mut me_ri = val_to_runinfo(info);
+        me_ri.growth_rate = growth_rate;
+        me_ri.high_throttled = high_throttled;
+        let psi = read_psi();
+        let (new_res, new_claim, want) = lease(&me_ri, &others, contended, self.cap_mem, &psi);
+        let start_cpu = info.get("start_cpu").and_then(|x| x.as_f64()).unwrap_or(1.0);
+        let rate = info.get("rate").and_then(|x| x.as_f64());
+        let new_cpu = cpu_lease(start_cpu, rate, contended);
+        if let Some(m) = info.as_obj_mut() {
+            m.insert("res_mem".into(), Value::Int(new_res as i64));
+            m.insert("claim".into(), Value::Int(new_claim as i64));
+            m.insert(
+                "ask".into(),
+                Value::Int(if want > new_res { want as i64 } else { 0 }),
+            );
+            m.insert("res_cpu".into(), Value::Num(new_cpu));
+        }
+        others.is_empty()
+    }
+
+    pub fn share_of(&self, info: &Value) -> (u64, f64) {
+        let min_mem = info.get("min_mem").and_then(|x| x.as_u64()).unwrap_or(self.cap_mem);
+        if self.pause.exists() {
+            return (min_mem, MIN_CPU);
+        }
+        let run = self.running();
+        let waiting = self.tickets();
+        let hist = self.history();
+        let starts = if waiting.is_empty() {
+            HashMap::new()
+        } else {
+            self.schedule(&run, &waiting)
+        };
+        let mut wants = Vec::new();
+        for t in &waiting {
+            let tid = t.get("id").and_then(|x| x.as_str()).unwrap_or("");
+            let excl = t.get("exclusive").and_then(|x| x.as_bool()).unwrap_or(false);
+            let old = t.get("old").and_then(|x| x.as_bool()).unwrap_or(false);
+            if starts.get(tid).copied() == Some(0.0) && !excl && !old {
+                let (_, mem, cpu) = self.ask(t, &hist);
+                wants.push((mem.min(self.cap_mem), cpu.min(self.cap_cpu)));
+            }
+        }
+        let my_id = info.get("id").and_then(|x| x.as_str()).unwrap_or("");
+        let others: Vec<RunInfo> = run
+            .iter()
+            .filter(|r| r.get("id").and_then(|x| x.as_str()) != Some(my_id))
+            .map(val_to_runinfo)
+            .collect();
+        let me_ri = val_to_runinfo(info);
+        share(
+            &me_ri,
+            &others,
+            &wants,
+            self.cap_mem,
+            self.cap_cpu,
+            meminfo("MemAvailable"),
+        )
+    }
+}
+
+pub fn val_to_runinfo(v: &Value) -> RunInfo {
+    let prio = v.get("prio").and_then(|x| x.as_i64()).unwrap_or(5);
+    let heavy = v.get("heavy").and_then(|x| x.as_bool()).unwrap_or(false);
+    let lane = v
+        .get("lane")
+        .and_then(|x| x.as_str())
+        .and_then(Lane::from_str)
+        .unwrap_or_else(|| Lane::infer(false, heavy, prio));
+    let mem = v.get("mem").and_then(|x| x.as_u64()).unwrap_or(0);
+    let res_mem = v.get("res_mem").and_then(|x| x.as_u64()).unwrap_or(mem);
+    RunInfo {
+        id: v.get("id").and_then(|x| x.as_str()).unwrap_or("").into(),
+        pid: v.get("pid").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+        start: v.get("start").and_then(|x| x.as_f64()).unwrap_or(0.0),
+        mem,
+        res_mem,
+        res_cpu: v.get("res_cpu").and_then(|x| x.as_f64()).unwrap_or(1.0),
+        used: v.get("used").and_then(|x| x.as_u64()).unwrap_or(0),
+        claim: v.get("claim").and_then(|x| x.as_u64()),
+        min_mem: v.get("min_mem").and_then(|x| x.as_u64()),
+        start_mem: v.get("start_mem").and_then(|x| x.as_u64()).unwrap_or(res_mem),
+        start_cpu: v.get("start_cpu").and_then(|x| x.as_f64()).unwrap_or(1.0),
+        known: v.get("known").and_then(|x| x.as_bool()).unwrap_or(false),
+        ask: v.get("ask").and_then(|x| x.as_u64()).unwrap_or(0),
+        cpu_limit: v.get("cpu").and_then(|x| x.as_f64()),
+        rate: v.get("rate").and_then(|x| x.as_f64()),
+        growth_rate: 0.0,
+        high_throttled: false,
+        lane,
+        prio,
+        heavy,
+        serial_on_heavy: v
+            .get("serial_on_heavy")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+        exclusive: v.get("exclusive").and_then(|x| x.as_bool()).unwrap_or(false),
+    }
+}
+
+fn parse_ticket_name(s: &str) -> Option<(i64, u128, u32)> {
+    let mut parts = s.split('.');
+    let p1 = parts.next()?.parse::<i64>().ok()?;
+    let p2 = parts.next()?.parse::<u128>().ok()?;
+    let p3 = parts.next()?.parse::<u32>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((p1, p2, p3))
+}
+
+fn get_ns(v: &Value) -> u128 {
+    match v.get("ns") {
+        Some(Value::Str(s)) => s.parse().unwrap_or(0),
+        Some(Value::Int(i)) if *i >= 0 => *i as u128,
+        Some(Value::Num(f)) if *f >= 0.0 => *f as u128,
+        _ => 0,
+    }
+}
+
+fn fnv1a_hex(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", h)
+}
+
+fn write_locked(path: &Path, head: &str, data: &Value) -> std::io::Result<File> {
+    let mut f = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(true)
+        .open(path)?;
+    flock_blocking(&f, LOCK_EX)?;
+    rewrite_file(&mut f, head, data)?;
+    Ok(f)
+}
+
+fn rewrite_file(f: &mut File, head: &str, data: &Value) -> std::io::Result<()> {
+    f.seek(SeekFrom::Start(0))?;
+    let payload = format!("{}\n{}", head, data.to_json_string());
+    f.write_all(payload.as_bytes())?;
+    f.set_len(payload.len() as u64)?;
+    f.flush()
+}
+
+// ---------- 상태 출력 (--status / --status --json) ----------
+
+fn fmt_dur(s: f64) -> String {
+    if s >= 3600.0 {
+        format!("{}시간 {}분", (s / 3600.0) as u64, ((s % 3600.0) / 60.0) as u64)
+    } else {
+        format!("{}분", ((s / 60.0).round() as u64).max(1))
+    }
+}
+
+fn strays(q: &Queue, known: &HashSet<u32>) -> Vec<(u32, String)> {
+    let me = current_pid();
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir("/proc") else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        if pid == me || known.contains(&pid) {
+            continue;
+        }
+        let Ok(cmd) = fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let argv: Vec<&[u8]> = cmd.split(|&b| b == 0).collect();
+        let idx = argv
+            .iter()
+            .take(3)
+            .position(|a| a.ends_with(b"klaw-queue") || a.ends_with(b"klaw-queue-rs"));
+        let Some(i) = idx else { continue };
+        let Ok(fds) = fs::read_dir(entry.path().join("fd")) else {
+            continue;
+        };
+        let holds = fds.flatten().any(|f| {
+            fs::read_link(f.path())
+                .ok()
+                .and_then(|p| p.to_str().map(|s| s.starts_with(&q.lock)))
+                .unwrap_or(false)
+        });
+        if !holds {
+            continue;
+        }
+        let mut label = if argv.len() > 1 {
+            String::from_utf8_lossy(argv[argv.len() - 2]).to_string()
+        } else {
+            String::new()
+        };
+        for j in (i + 1)..argv.len().saturating_sub(1) {
+            if argv[j] == b"--name" {
+                label = String::from_utf8_lossy(argv[j + 1]).to_string();
+                break;
+            }
+        }
+        let truncated: String = label.chars().take(80).collect();
+        out.push((pid, truncated));
+    }
+    out
+}
+
+pub fn print_status(q: &Queue, as_json: bool) -> i32 {
+    q.setup();
+    let (out, run, wait, starts, (slot_n, slot_auto, slot_top), paused) = {
+        let _g = q.mutex();
+        let out = q.outsider();
+        let run = q.running();
+        let wait = q.tickets();
+        let starts = if out.is_none() {
+            q.schedule(&run, &wait)
+        } else {
+            HashMap::new()
+        };
+        let slots = q.slots(None, wait.len());
+        let paused = fs::read_to_string(&q.pause)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        (out, run, wait, starts, slots, paused)
+    };
+
+    if as_json {
+        let mem = read_mem_telemetry();
+        let psi = read_psi();
+        let (l1, l5, l15) = read_loadavg();
+        let disk = read_disk("/");
+        let hist = q.history();
+        let now = now_secs();
+        let mut reclaimable_mem: u64 = 0;
+
+        let running_arr: Vec<Value> = run
+            .iter()
+            .map(|r| {
+                let pid = r.get("pid").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                let scope = format!("klaw-queue-{}.scope", pid);
+                let cg = cgroup_usage(pid, &scope);
+                let used = cg
+                    .as_ref()
+                    .map(|u| u.anon_mem)
+                    .unwrap_or_else(|| r.get("used").and_then(|x| x.as_u64()).unwrap_or(0));
+                let res_mem = r.get("res_mem").and_then(|x| x.as_u64()).unwrap_or(0);
+                let slack = res_mem.saturating_sub(used.saturating_add(512 * 1024 * 1024));
+                reclaimable_mem = reclaimable_mem.saturating_add(slack);
+                let frozen = cg.as_ref().map(|u| u.frozen).unwrap_or(false);
+                obj(vec![
+                    ("id", r.get("id").cloned().unwrap_or(Value::Null)),
+                    ("name", r.get("name").cloned().unwrap_or(Value::Str("?".into()))),
+                    ("user", r.get("user").cloned().unwrap_or(Value::Str("".into()))),
+                    ("pid", Value::Int(pid as i64)),
+                    ("start", r.get("start").cloned().unwrap_or(Value::Num(0.0))),
+                    ("prio", r.get("prio").cloned().unwrap_or(Value::Int(5))),
+                    ("lane", r.get("lane").cloned().unwrap_or(Value::Str("build".into()))),
+                    ("res_mem", Value::Int(res_mem as i64)),
+                    ("res_cpu", r.get("res_cpu").cloned().unwrap_or(Value::Num(1.0))),
+                    ("used", Value::Int(used as i64)),
+                    ("claim", r.get("claim").cloned().unwrap_or(Value::Null)),
+                    ("min_mem", r.get("min_mem").cloned().unwrap_or(Value::Null)),
+                    ("frozen", Value::Bool(frozen)),
+                ])
+            })
+            .collect();
+
+        let waiting_arr: Vec<Value> = wait
+            .iter()
+            .map(|t| {
+                let tid = t.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                let alone = t.get("old").and_then(|x| x.as_bool()).unwrap_or(false)
+                    || t.get("exclusive").and_then(|x| x.as_bool()).unwrap_or(false);
+                let (m, c) = if alone {
+                    (q.cap_mem, q.cap_cpu)
+                } else {
+                    let (_, em, ec) = q.ask(t, &hist);
+                    (em.min(q.cap_mem), ec.min(q.cap_cpu))
+                };
+                let eta = starts
+                    .get(tid)
+                    .copied()
+                    .filter(|&s| s > 0.0)
+                    .map(|s| Value::Num(now + s))
+                    .unwrap_or(Value::Null);
+                obj(vec![
+                    ("id", Value::Str(tid.into())),
+                    ("name", t.get("name").cloned().unwrap_or(Value::Str("?".into()))),
+                    ("user", t.get("user").cloned().unwrap_or(Value::Str("".into()))),
+                    ("prio", t.get("prio").cloned().unwrap_or(Value::Int(5))),
+                    ("lane", t.get("lane").cloned().unwrap_or(Value::Str("build".into()))),
+                    ("mem", Value::Int(m as i64)),
+                    ("cpu", Value::Num(c)),
+                    ("alone", Value::Bool(alone)),
+                    ("eta", eta),
+                ])
+            })
+            .collect();
+
+        let disk_val = match disk {
+            Some(d) => obj(vec![
+                ("mount", Value::Str(d.mount)),
+                ("total", Value::Int(d.total as i64)),
+                ("used", Value::Int(d.used as i64)),
+                ("avail", Value::Int(d.avail as i64)),
+                ("pct", Value::Num((d.pct * 10.0).round() / 10.0)),
+            ]),
+            None => Value::Null,
+        };
+
+        let snap = obj(vec![
+            ("engine", Value::Str("klaw-queue-rs".into())),
+            (
+                "mem",
+                obj(vec![
+                    ("total", Value::Int(mem.total as i64)),
+                    ("used", Value::Int(mem.used as i64)),
+                    ("available", Value::Int(mem.available as i64)),
+                    ("swap", Value::Int(mem.swap_total as i64)),
+                    ("swap_used", Value::Int(mem.swap_used as i64)),
+                    ("cached", Value::Int(mem.cached as i64)),
+                ]),
+            ),
+            (
+                "psi",
+                obj(vec![
+                    ("cpu_some10", Value::Num(psi.cpu_some10)),
+                    ("cpu_some60", Value::Num(psi.cpu_some60)),
+                    ("mem_some10", Value::Num(psi.mem_some10)),
+                    ("mem_full10", Value::Num(psi.mem_full10)),
+                    ("io_some10", Value::Num(psi.io_some10)),
+                    ("io_full10", Value::Num(psi.io_full10)),
+                ]),
+            ),
+            (
+                "load",
+                Value::Arr(vec![Value::Num(l1), Value::Num(l5), Value::Num(l15)]),
+            ),
+            ("disk", disk_val),
+            ("budget", Value::Int(q.cap_mem as i64)),
+            ("cap_cpu", Value::Num(q.cap_cpu)),
+            ("reclaimable_mem", Value::Int(reclaimable_mem as i64)),
+            (
+                "slots",
+                obj(vec![
+                    ("n", Value::Int(slot_n as i64)),
+                    ("auto", Value::Bool(slot_auto)),
+                    ("top", Value::Int(slot_top as i64)),
+                ]),
+            ),
+            (
+                "outsider",
+                out.map(Value::Str).unwrap_or(Value::Null),
+            ),
+            ("paused", Value::Str(paused)),
+            ("running", Value::Arr(running_arr)),
+            ("waiting", Value::Arr(waiting_arr)),
+            ("done", Value::Arr(q.recent_done(6))),
+        ]);
+        println!("{}", snap.to_json_string());
+        return 0;
+    }
+
+    if let Some(ref o) = out {
+        println!("사용 중: {}", o);
+    } else if run.is_empty() {
+        println!("비어 있음");
+    }
+    for r in &run {
+        let user = r.get("user").and_then(|x| x.as_str()).unwrap_or("");
+        let name = r.get("name").and_then(|x| x.as_str()).unwrap_or("");
+        let pid = r.get("pid").and_then(|x| x.as_u64()).unwrap_or(0);
+        let lane = r.get("lane").and_then(|x| x.as_str()).unwrap_or("build");
+        let res_mem = r.get("res_mem").and_then(|x| x.as_u64()).unwrap_or(0) as f64 / G as f64;
+        let res_cpu = r.get("res_cpu").and_then(|x| x.as_f64()).unwrap_or(1.0);
+        let used = r.get("used").and_then(|x| x.as_u64()).unwrap_or(0) as f64 / G as f64;
+        let min_str = r
+            .get("min_mem")
+            .and_then(|x| x.as_u64())
+            .map(|m| format!(" (최소 {:.0}G)", m as f64 / G as f64))
+            .unwrap_or_default();
+        let claim_str = r
+            .get("claim")
+            .and_then(|x| x.as_u64())
+            .map(|c| format!(", 최대 {:.0}G", c as f64 / G as f64))
+            .unwrap_or_default();
+        let kind = if r.get("min_mem").is_some() || r.get("claim").is_some() {
+            "몫"
+        } else {
+            "예약"
+        };
+        let badge = if lane == "bypass" { "[BYPASS] " } else { "" };
+        println!(
+            "사용 중: {}{} {} (pid {}, 레인 {}, {} {:.0}G·{:.1}코어{}, 사용 {:.1}G{})",
+            badge, user, name, pid, lane, kind, res_mem, res_cpu, min_str, used, claim_str
+        );
+    }
+    if !run.is_empty() && (slot_auto || slot_n < 1_000_000) {
+        println!(
+            "  동시에 {}개까지({}), 지금 {}개",
+            slot_n,
+            if slot_auto { "자동" } else { "고정" },
+            run.len()
+        );
+    }
+    if !paused.is_empty() {
+        println!("  새 일 받지 않음: {}", paused);
+    }
+    let mut sorted_wait = wait.clone();
+    sorted_wait.sort_by(|a, b| {
+        let sa = starts
+            .get(a.get("id").and_then(|x| x.as_str()).unwrap_or(""))
+            .copied()
+            .unwrap_or(0.0);
+        let sb = starts
+            .get(b.get("id").and_then(|x| x.as_str()).unwrap_or(""))
+            .copied()
+            .unwrap_or(0.0);
+        sa.total_cmp(&sb).then_with(|| {
+            let ra = a.get("rank0").and_then(|x| x.as_i64()).unwrap_or(0);
+            let rb = b.get("rank0").and_then(|x| x.as_i64()).unwrap_or(0);
+            ra.cmp(&rb)
+        })
+    });
+    for t in &sorted_wait {
+        let tid = t.get("id").and_then(|x| x.as_str()).unwrap_or("");
+        let prio = t.get("prio").and_then(|x| x.as_i64()).unwrap_or(5);
+        let user = t.get("user").and_then(|x| x.as_str()).unwrap_or("");
+        let name = t.get("name").and_then(|x| x.as_str()).unwrap_or("");
+        let eta = starts
+            .get(tid)
+            .copied()
+            .filter(|&s| s > 0.0)
+            .map(|s| format!(" (약 {} 뒤)", fmt_dur(s)))
+            .unwrap_or_default();
+        println!("  기다림 p{}: {} {}{}", prio, user, name, eta);
+    }
+
+    let mut known = HashSet::new();
+    for t in &wait {
+        if let Some(id) = t.get("id").and_then(|x| x.as_str()) {
+            if let Some((_, _, pid)) = parse_ticket_name(id) {
+                known.insert(pid);
+            }
+        }
+    }
+    for r in &run {
+        if let Some(pid) = r.get("pid").and_then(|x| x.as_u64()) {
+            known.insert(pid as u32);
+        }
+    }
+    for (pid, args) in strays(q, &known) {
+        println!(
+            "  줄에 없음: pid {} {} (대기표도 실행 기록도 없음, #250)",
+            pid, args
+        );
+    }
+    0
+}
+
+// ---------- 긴급 바이패스 및 저우선순위 선점 ----------
+
+pub struct PreemptGuard {
+    frozen: Vec<(u32, String)>,
+}
+
+impl PreemptGuard {
+    pub fn none() -> Self {
+        Self { frozen: Vec::new() }
+    }
+
+    pub fn thaw_all(&mut self) {
+        for (pid, scope) in self.frozen.drain(..) {
+            cgroup_set_freeze(pid, &scope, false);
+        }
+    }
+}
+
+impl Drop for PreemptGuard {
+    fn drop(&mut self) {
+        self.thaw_all();
+    }
+}
+
+fn preempt_for_bypass(q: &Queue, need_mem: u64) -> PreemptGuard {
+    let mut guard = PreemptGuard::none();
+    let avail = meminfo("MemAvailable");
+    if avail >= need_mem.saturating_add(KEEP_FREE) {
+        return guard;
+    }
+    let me_user = current_user();
+    let mut candidates: Vec<RunInfo> = {
+        let _g = q.mutex();
+        q.running()
+            .into_iter()
+            .filter(|r| r.get("user").and_then(|x| x.as_str()) == Some(me_user.as_str()))
+            .map(|v| val_to_runinfo(&v))
+            .filter(|r| r.lane.preemptible() && r.pid != current_pid())
+            .collect()
+    };
+    // Background 먼저, 그다음 prio가 낮은(숫자 큰) 순으로 선점
+    candidates.sort_by(|a, b| b.lane.cmp(&a.lane).then_with(|| b.prio.cmp(&a.prio)));
+    let mut deficit = need_mem.saturating_add(KEEP_FREE).saturating_sub(avail);
+    for c in candidates {
+        if deficit == 0 {
+            break;
+        }
+        let scope = format!("klaw-queue-{}.scope", c.pid);
+        if cgroup_set_freeze(c.pid, &scope, true) {
+            eprintln!(
+                "klaw-queue: [BYPASS] 메모리 확보를 위해 저우선순위 작업(pid {}, 레인 {})을 일시 선점함",
+                c.pid,
+                c.lane.as_str()
+            );
+            guard.frozen.push((c.pid, scope));
+            deficit = deficit.saturating_sub(c.used.max(c.res_mem));
+        }
+    }
+    guard
+}
+
+pub fn acquire_bypass(q: &Queue, me: &Value) -> Result<(Option<File>, File, Value, PreemptGuard), i32> {
+    q.setup();
+    let ns = now_nanos();
+    let id = format!("bypass.{}.{}", ns, current_pid());
+    let head = format!(
+        "{} {}",
+        me.get("user").and_then(|x| x.as_str()).unwrap_or(""),
+        me.get("name").and_then(|x| x.as_str()).unwrap_or("")
+    );
+    let req_mem = me.get("mem").and_then(|x| x.as_u64()).unwrap_or(4 * G);
+    let req_cpu = me.get("cpu").and_then(|x| x.as_f64()).unwrap_or(2.0);
+    let preempt = preempt_for_bypass(q, req_mem);
+
+    let _g = q.mutex();
+    let lockf = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&q.lock)
+        .ok()
+        .filter(|f| try_flock(f, LOCK_SH));
+
+    let mut info = me.clone();
+    if let Some(m) = info.as_obj_mut() {
+        m.insert("id".into(), Value::Str(id.clone()));
+        m.insert("start".into(), Value::Num(now_secs()));
+        m.insert("res_mem".into(), Value::Int(req_mem.min(q.cap_mem) as i64));
+        m.insert("res_cpu".into(), Value::Num(req_cpu.min(q.cap_cpu)));
+        m.insert("used".into(), Value::Int(0));
+        m.insert("lane".into(), Value::Str("bypass".into()));
+    }
+    let runf = write_locked(&q.rund.join(format!("{}.json", id)), &head, &info).map_err(|_| 1)?;
+    Ok((lockf, runf, info, preempt))
+}
+
+// ---------- 일반 대기열 acquire ----------
+
+pub enum AcquireResult {
+    Acquired(File, File, Value),
+    NoRoom,
+    Signaled(i32),
+}
+
+pub fn acquire(q: &Queue, me: &Value, wait: bool) -> AcquireResult {
+    let mut said = false;
+    let mut boosted = false;
+    let head = format!(
+        "{} {}",
+        me.get("user").and_then(|x| x.as_str()).unwrap_or(""),
+        me.get("name").and_then(|x| x.as_str()).unwrap_or("")
+    );
+    let prio = me.get("prio").and_then(|x| x.as_i64()).unwrap_or(5);
+    q.setup();
+    let ns = now_nanos();
+    let tname = format!("{}.{}.{}", prio, ns, current_pid());
+    let tpath = q.waitd.join(&tname);
+
+    let mut ticket = {
+        let _g = q.mutex();
+        write_locked(&tpath, &head, me).expect("대기표 쓰기 실패")
+    };
+
+    let cleanup = |tp: &Path| {
+        let _ = fs::remove_file(tp);
+    };
+
+    loop {
+        if let Some(sig) = received_signal() {
+            cleanup(&tpath);
+            return AcquireResult::Signaled(sig);
+        }
+
+        // 대기표 유실 복구 (#250)
+        {
+            let _g = q.mutex();
+            let lost = match (fs::metadata(&tpath), ticket.metadata()) {
+                (Ok(m1), Ok(m2)) => m1.ino() != m2.ino(),
+                _ => true,
+            };
+            if lost {
+                drop(ticket);
+                ticket = write_locked(&tpath, &head, me).expect("대기표 재작성 실패");
+                eprintln!("klaw-queue: 대기표가 사라져 다시 씀");
+            }
+        }
+
+        let paused = q.pause.exists();
+        if !paused {
+            let _g = q.mutex();
+            let run = q.running();
+            if let Ok(lockf) = OpenOptions::new().create(true).read(true).write(true).open(&q.lock) {
+                if try_flock(&lockf, LOCK_SH) {
+                    let waiting = q.tickets_with_self(&tname, me, ns);
+                    if let Some(mine) = waiting
+                        .iter()
+                        .find(|t| t.get("id").and_then(|x| x.as_str()) == Some(tname.as_str()))
+                    {
+                        let starts = q.schedule(&run, &waiting);
+                        let hist = q.history();
+                        let name = me.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                        let req_mem = me.get("mem").and_then(|x| x.as_u64()).unwrap_or(q.cap_mem);
+                        let req_cpu = me.get("cpu").and_then(|x| x.as_f64());
+                        let heavy = me.get("heavy").and_then(|x| x.as_bool()).unwrap_or(false);
+                        let build = me.get("build").and_then(|x| x.as_bool()).unwrap_or(false);
+                        let min_mem = me.get("min_mem").and_then(|x| x.as_u64());
+                        let exclusive = me.get("exclusive").and_then(|x| x.as_bool()).unwrap_or(false);
+                        let key = job_key(name);
+                        let h = hist.get(&key).map(|v| v.as_slice()).unwrap_or(&[]);
+
+                        let mut claim = estimate(name, req_mem, req_cpu, heavy, build, min_mem, h)
+                            .1
+                            .min(q.cap_mem);
+                        let (_, mut mem, mut cpu) = q.ask(mine, &hist);
+                        if exclusive {
+                            mem = q.cap_mem;
+                            cpu = q.cap_cpu;
+                            claim = q.cap_mem;
+                        }
+                        mem = mem.min(q.cap_mem);
+                        cpu = cpu.min(q.cap_cpu);
+
+                        let mut info = me.clone();
+                        if let Some(m) = info.as_obj_mut() {
+                            m.insert("id".into(), Value::Str(tname.clone()));
+                            m.insert("start".into(), Value::Num(now_secs()));
+                            m.insert("res_mem".into(), Value::Int(mem as i64));
+                            m.insert("res_cpu".into(), Value::Num(cpu));
+                            m.insert("used".into(), Value::Int(0));
+                            if q.dynamic && min_mem.is_none() && !exclusive {
+                                let ok_cnt = h.iter().filter(|x| x.rc == 0).count();
+                                m.insert("claim".into(), Value::Int(claim as i64));
+                                m.insert("start_mem".into(), Value::Int(mem as i64));
+                                m.insert("start_cpu".into(), Value::Num(cpu));
+                                m.insert("known".into(), Value::Bool(ok_cnt >= MIN_SAMPLES));
+                            }
+                        }
+
+                        let mine_cls = mine.get("cls").and_then(|x| x.as_i64()).unwrap_or(prio);
+                        let now = now_secs();
+                        let ahead = waiting.iter().any(|t| {
+                            let tid = t.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                            let t_old = t.get("old").and_then(|x| x.as_bool()).unwrap_or(false);
+                            let t_cls = t.get("cls").and_then(|x| x.as_i64()).unwrap_or(5);
+                            let t_ns = get_ns(t);
+                            starts.get(tid).copied() == Some(0.0)
+                                && !t_old
+                                && (t_cls, t_ns) < (mine_cls, ns)
+                                && (now - (t_ns as f64 / 1e9)) > BLOCK_SEC
+                        });
+
+                        let has_heavy = run
+                            .iter()
+                            .any(|r| r.get("heavy").and_then(|x| x.as_bool()).unwrap_or(false))
+                            || waiting
+                                .iter()
+                                .any(|t| t.get("heavy").and_then(|x| x.as_bool()).unwrap_or(false));
+                        let serial_on_heavy = me
+                            .get("serial_on_heavy")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(false);
+                        let serial_blocked = serial_on_heavy
+                            && has_heavy
+                            && run.iter().any(|r| {
+                                r.get("serial_on_heavy")
+                                    .and_then(|x| x.as_bool())
+                                    .unwrap_or(false)
+                            });
+
+                        let (slot_n, _, _) = q.slots(Some(run.len()), waiting.len());
+                        let room = run.is_empty() || run.len() < slot_n;
+
+                        let run_ri: Vec<RunInfo> = run.iter().map(val_to_runinfo).collect();
+                        let mut sim_ri = run_ri.clone();
+                        sim_ri.push(val_to_runinfo(&info));
+                        let psi = read_psi();
+
+                        if room
+                            && starts.get(&tname).copied() == Some(0.0)
+                            && !serial_blocked
+                            && fits_budget(&run_ri, mem, cpu, q.cap_mem, q.cap_cpu)
+                            && !( !run.is_empty() && ahead )
+                            && (!q.dynamic
+                                || run.is_empty()
+                                || safe_or_soft_overcommit(&sim_ri, q.cap_mem, &psi))
+                            && q.fits_now(&run, mem)
+                        {
+                            let runf = write_locked(
+                                &q.rund.join(format!("{}.json", tname)),
+                                &head,
+                                &info,
+                            )
+                            .expect("실행 파일 쓰기 실패");
+                            cleanup(&tpath);
+                            return AcquireResult::Acquired(lockf, runf, info);
+                        }
+                    }
+                }
+            }
+            // 우선순위 상속
+            if wait
+                && !boosted
+                && !run.is_empty()
+                && run
+                    .iter()
+                    .all(|r| r.get("prio").and_then(|x| x.as_i64()).unwrap_or(5) > prio)
+            {
+                boosted = true;
+                slice_props(q, Some(100));
+            }
+        }
+
+        if !wait {
+            cleanup(&tpath);
+            return AcquireResult::NoRoom;
+        }
+        if !said {
+            said = true;
+            let why = if paused {
+                "서버 자원 위험으로 새 일을 잠시 받지 않음"
+            } else {
+                "자리가 나길 기다림"
+            };
+            eprintln!(
+                "klaw-queue: {}(우선순위 {}). 순서는 klaw-queue --status",
+                why, prio
+            );
+        }
+        // 시그널에 빠르게 반응하도록 100ms 단위로 3초 대기
+        for _ in 0..30 {
+            if let Some(sig) = received_signal() {
+                cleanup(&tpath);
+                return AcquireResult::Signaled(sig);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+pub fn slice_props(q: &Queue, weight: Option<u32>) {
+    let qmem = q
+        .conf
+        .get("QUEUE_MEM")
+        .and_then(|s| parse_size(s).ok())
+        .unwrap_or(36 * G);
+    let cap = q.cap_mem.max(qmem);
+    let cw = weight
+        .or_else(|| q.conf.get("QUEUE_CPU_WEIGHT").and_then(|s| s.parse().ok()))
+        .unwrap_or(20);
+    let iw = weight
+        .or_else(|| q.conf.get("QUEUE_IO_WEIGHT").and_then(|s| s.parse().ok()))
+        .unwrap_or(20);
+    systemctl_set_property(
+        SLICE,
+        &[
+            format!("MemoryMax={}", cap),
+            "MemorySwapMax=0".into(),
+            format!("CPUWeight={}", cw),
+            format!("IOWeight={}", iw),
+        ],
+    );
+}
+
+// ---------- 실행 루프 (cgroup v2 실시간 모니터링 + MLFQ + 동적 재분배) ----------
+
+pub fn execute(
+    q: &Queue,
+    lockf: Option<File>,
+    mut runf: File,
+    mut info: Value,
+    cmd: &[String],
+    mut preempt: PreemptGuard,
+) -> i32 {
+    if std::env::var("XDG_RUNTIME_DIR").map(|s| s.is_empty()).unwrap_or(true) {
+        std::env::set_var("XDG_RUNTIME_DIR", format!("/run/user/{}", current_uid()));
+    }
+    if std::env::var("DBUS_SESSION_BUS_ADDRESS")
+        .map(|s| s.is_empty())
+        .unwrap_or(true)
+    {
+        let xdg = std::env::var("XDG_RUNTIME_DIR").unwrap();
+        std::env::set_var("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}/bus", xdg));
+    }
+
+    slice_props(q, None);
+    let scope = format!("klaw-queue-{}.scope", current_pid());
+    let id = info.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let name = info.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let user = info.get("user").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let mem_max = info.get("mem").and_then(|x| x.as_u64()).unwrap_or(q.cap_mem);
+    let prio = info.get("prio").and_then(|x| x.as_i64()).unwrap_or(5);
+    let lane = info
+        .get("lane")
+        .and_then(|x| x.as_str())
+        .and_then(Lane::from_str)
+        .unwrap_or_else(|| Lane::infer(false, false, prio));
+    let base_cw = lane.base_cpu_weight();
+    let base_iw = info
+        .get("io_weight")
+        .and_then(|x| x.as_u64())
+        .map(|v| v as u32)
+        .unwrap_or_else(|| lane.base_io_weight());
+
+    // 탄력 작업 몫 파일
+    let grant_path = info
+        .get("min_mem")
+        .and_then(|x| x.as_u64())
+        .map(|_| q.rund.join(format!("{}.grant", id)));
+    let raise_sec = q
+        .conf
+        .get("QUEUE_RAISE_SEC")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(RAISE_SEC);
+    let mut grant_state = grant_path.as_ref().map(|gp| {
+        let rm = info.get("res_mem").and_then(|x| x.as_u64()).unwrap_or(0);
+        let rc = info.get("res_cpu").and_then(|x| x.as_f64()).unwrap_or(1.0);
+        write_grant(gp, rm, rc);
+        GrantState::new(rm, rc, raise_sec)
+    });
+
+    // 자식 프로세스가 잠금 FD를 물려받도록 CLOEXEC 해제
+    if let Some(ref lf) = lockf {
+        clear_cloexec(lf);
+    }
+    clear_cloexec(&runf);
+
+    let mut child_cmd = Command::new("systemd-run");
+    child_cmd.args([
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        &format!("--unit={}", scope),
+        &format!("--slice={}", SLICE),
+        "-p",
+        &format!("MemoryMax={}", mem_max),
+        "-p",
+        "MemorySwapMax=0",
+        "-p",
+        &format!("CPUWeight={}", base_cw),
+        "-p",
+        &format!("IOWeight={}", base_iw),
+        &format!("--description=klaw-queue: {}", name),
+        "--",
+    ]);
+    child_cmd.args(cmd);
+    if let Some(ref gp) = grant_path {
+        child_cmd.env("KLAW_GRANT", gp);
+    }
+
+    let mut child = match child_cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("klaw-queue: 실행 실패: {}", e);
+            preempt.thaw_all();
+            let _ = fs::remove_file(q.rund.join(format!("{}.json", id)));
+            if let Some(ref gp) = grant_path {
+                let _ = fs::remove_file(gp);
+            }
+            return 127;
+        }
+    };
+
+    let child_pid = child.id();
+    let head = format!("{} {}", user, name);
+    let start_ts = info.get("start").and_then(|x| x.as_f64()).unwrap_or_else(now_secs);
+    let has_claim = info.get("claim").is_some();
+    let every = if has_claim {
+        0.9
+    } else if grant_state.is_some() {
+        GRANT_SEC
+    } else {
+        5.0
+    };
+    let quantum: f64 = q
+        .conf
+        .get("QUEUE_QUANTUM")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(900.0);
+
+    let mut peak: u64 = 0;
+    let mut cpu_total: f64 = 0.0;
+    let mut mapped: u64 = 0;
+    let mut high: Option<u64> = None;
+    let mut level: u32 = 0;
+    let mut wrote = 0.0;
+    let mut marks: Vec<(f64, f64)> = vec![(start_ts, 0.0)];
+    let mut prev_used: u64 = 0;
+    let mut prev_sample_t = start_ts;
+    let mut ewma_growth: f64 = 0.0;
+    let mut prev_high_events: u64 = 0;
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {}
+            Err(_) => {
+                if let Ok(st) = child.wait() {
+                    break st;
+                }
+                break std::process::ExitStatus::from_raw(1 << 8);
+            }
+        }
+
+        if let Some(sig) = received_signal() {
+            if sig != sysfs::SIGINT {
+                if high.is_some() {
+                    set_memory_high(&scope, None);
+                }
+                preempt.thaw_all();
+                let _ = fs::remove_file(q.rund.join(format!("{}.json", id)));
+                if let Some(ref gp) = grant_path {
+                    let _ = fs::remove_file(gp);
+                }
+                return 128 + sig;
+            }
+        }
+
+        thread::sleep(Duration::from_millis(500));
+        let now = now_secs();
+
+        // MLFQ: Bypass 레인은 CPU/IO 가중치 하향 면제
+        if lane != Lane::Bypass {
+            let lv = (((now - start_ts).max(0.0) / quantum) as u32).min(2);
+            if lv != level {
+                level = lv;
+                set_cpu_io_weight(&scope, (base_cw >> lv).max(10), (base_iw >> lv).max(10));
+            }
+        }
+
+        let mut high_throttled = false;
+        if let Some(u) = cgroup_usage(child_pid, &scope) {
+            peak = peak.max(u.anon_mem);
+            cpu_total = u.cpu_sec;
+            mapped = u.file_mapped;
+            let dt = (now - prev_sample_t).max(0.5);
+            let inst_growth = if u.anon_mem > prev_used {
+                (u.anon_mem - prev_used) as f64 / dt
+            } else {
+                0.0
+            };
+            ewma_growth = 0.3 * inst_growth + 0.7 * ewma_growth;
+            high_throttled = u.high_events > prev_high_events;
+            prev_high_events = u.high_events;
+            prev_used = u.anon_mem;
+            prev_sample_t = now;
+
+            if let Some(m) = info.as_obj_mut() {
+                m.insert("used".into(), Value::Int(u.anon_mem as i64));
+            }
+            marks.retain(|m| now - m.0 < 20.0);
+            if marks.is_empty() {
+                marks.push((now, cpu_total));
+            }
+            if now - start_ts > 20.0 {
+                let dt_c = (now - marks[0].0).max(1.0);
+                let rate = ((cpu_total - marks[0].1) / dt_c * 100.0).round() / 100.0;
+                if let Some(m) = info.as_obj_mut() {
+                    m.insert("rate".into(), Value::Num(rate.max(0.0)));
+                }
+            }
+            marks.push((now, cpu_total));
+        }
+
+        if now - wrote >= every {
+            wrote = now;
+            let alone = {
+                let _g = q.mutex();
+                if let (Some(ref mut gs), Some(ref gp)) = (&mut grant_state, &grant_path) {
+                    let want = q.share_of(&info);
+                    if let Some((nm, nc)) = gs.step(now, want) {
+                        gs.res_mem = nm;
+                        gs.res_cpu = nc;
+                        if let Some(m) = info.as_obj_mut() {
+                            m.insert("res_mem".into(), Value::Int(nm as i64));
+                            m.insert("res_cpu".into(), Value::Num(nc));
+                        }
+                        write_grant(gp, nm, nc);
+                    }
+                }
+                let is_alone = if has_claim {
+                    q.lease_of(&mut info, ewma_growth, high_throttled)
+                } else {
+                    true
+                };
+                let _ = rewrite_file(&mut runf, &head, &info);
+                is_alone
+            };
+
+            let res_mem = info.get("res_mem").and_then(|x| x.as_u64()).unwrap_or(mem_max);
+            let new_high = if alone || lane == Lane::Bypass || res_mem >= mem_max.min(q.cap_mem) {
+                None
+            } else {
+                let unit = G / 4;
+                Some(((res_mem.saturating_add(HIGH_SLACK).saturating_add(mapped)) / unit + 1) * unit)
+            };
+            if new_high != high {
+                high = new_high;
+                set_memory_high(&scope, high);
+            }
+        }
+    };
+
+    preempt.thaw_all();
+
+    let rc = status
+        .code()
+        .unwrap_or_else(|| status.signal().map(|s| 128 + s).unwrap_or(1));
+
+    if cpu_total > 0.0 {
+        let dur = ((now_secs() - start_ts) * 10.0).round() / 10.0;
+        let h = obj(vec![
+            ("key", Value::Str(job_key(&name))),
+            ("name", Value::Str(name)),
+            ("dur", Value::Num(dur)),
+            ("cpu", Value::Num((cpu_total * 10.0).round() / 10.0)),
+            ("anon", Value::Int(peak as i64)),
+            ("rc", Value::Int(rc as i64)),
+            ("at", Value::Int(now_secs() as i64)),
+            ("lane", Value::Str(lane.as_str().into())),
+        ]);
+        let _g = q.mutex();
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&q.histf) {
+            let _ = writeln!(f, "{}", h.to_json_string());
+        }
+    }
+
+    let _ = fs::remove_file(q.rund.join(format!("{}.json", id)));
+    if let Some(ref gp) = grant_path {
+        let _ = fs::remove_file(gp);
+    }
+    drop(runf);
+    drop(lockf);
+    rc
+}
+
+fn write_grant(path: &Path, mem: u64, cpu: f64) {
+    let tmp = path.with_extension(format!("{}.tmp", current_pid()));
+    let body = obj(vec![("mem", Value::Int(mem as i64)), ("cpu", Value::Num(cpu))]);
+    if fs::write(&tmp, body.to_json_string()).is_ok() {
+        let _ = fs::rename(&tmp, path);
+    }
+}
+
+pub fn build_job_spec(
+    q: &Queue,
+    name: String,
+    mem: u64,
+    cpu: Option<f64>,
+    prio: i64,
+    min_mem: Option<u64>,
+    excl: bool,
+    serial_on_heavy: bool,
+    bypass: bool,
+    explicit_lane: Option<Lane>,
+    deadline_sec: Option<f64>,
+    io_weight: Option<u32>,
+    cmd: &[String],
+) -> Value {
+    let excl = min_mem.is_none() && !bypass && (excl || is_exclusive_name(&name));
+    let heavy = !bypass && (excl || is_heavy_name(&name) || is_heavy_cmd(cmd));
+    let lane = explicit_lane.unwrap_or_else(|| Lane::infer(bypass, heavy, prio));
+    let mut pairs = vec![
+        ("user", Value::Str(current_user())),
+        ("name", Value::Str(name)),
+        ("pid", Value::Int(current_pid() as i64)),
+        ("prio", Value::Int(if bypass { 0 } else { prio })),
+        ("mem", Value::Int(mem as i64)),
+        ("cpu", cpu.map(Value::Num).unwrap_or(Value::Null)),
+        ("exclusive", Value::Bool(excl)),
+        ("serial_on_heavy", Value::Bool(serial_on_heavy)),
+        ("heavy", Value::Bool(heavy)),
+        ("build", Value::Bool(is_heavy_cmd(cmd))),
+        ("lane", Value::Str(lane.as_str().into())),
+    ];
+    if let Some(low) = min_mem {
+        pairs.push(("min_mem", Value::Int(low.min(q.cap_mem) as i64)));
+    }
+    if let Some(dl) = deadline_sec {
+        pairs.push(("deadline", Value::Num(now_secs() + dl)));
+    }
+    if let Some(iw) = io_weight {
+        pairs.push(("io_weight", Value::Int(iw as i64)));
+    }
+    obj(pairs)
+}
+
+pub fn run_rebalance(q: &Queue) -> i32 {
+    q.setup();
+    let _g = q.mutex();
+    let run = q.running();
+    let mut adjusted = 0usize;
+    let me_user = current_user();
+    for mut info in run {
+        if info.get("claim").is_none() {
+            continue;
+        }
+        let old_res = info.get("res_mem").and_then(|x| x.as_u64()).unwrap_or(0);
+        let pid = info.get("pid").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+        let scope = format!("klaw-queue-{}.scope", pid);
+        if let Some(u) = cgroup_usage(pid, &scope) {
+            if let Some(m) = info.as_obj_mut() {
+                m.insert("used".into(), Value::Int(u.anon_mem as i64));
+            }
+        }
+        let alone = q.lease_of(&mut info, 0.0, false);
+        let new_res = info.get("res_mem").and_then(|x| x.as_u64()).unwrap_or(0);
+        if new_res != old_res {
+            adjusted += 1;
+            let id = info.get("id").and_then(|x| x.as_str()).unwrap_or("");
+            let user = info.get("user").and_then(|x| x.as_str()).unwrap_or("");
+            let name = info.get("name").and_then(|x| x.as_str()).unwrap_or("");
+            if user == me_user {
+                let p = q.rund.join(format!("{}.json", id));
+                if let Ok(mut f) = OpenOptions::new().read(true).write(true).open(&p) {
+                    let _ = rewrite_file(&mut f, &format!("{} {}", user, name), &info);
+                }
+                let mem_max = info.get("mem").and_then(|x| x.as_u64()).unwrap_or(q.cap_mem);
+                let high = if alone || new_res >= mem_max.min(q.cap_mem) {
+                    None
+                } else {
+                    let unit = G / 4;
+                    Some(((new_res.saturating_add(HIGH_SLACK)) / unit + 1) * unit)
+                };
+                set_memory_high(&scope, high);
+            }
+        }
+    }
+    println!("동적 재조정 완료: {}개 작업 몫 갱신", adjusted);
+    0
+}

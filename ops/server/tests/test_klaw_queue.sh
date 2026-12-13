@@ -118,5 +118,24 @@ reset
 "$Q" --mem 64M --cpu 1 --serial-on-heavy --name "actions check 2" -- sh -c "$(job b 0)" 2>/dev/null
 wait
 case "$(events)" in *"sa "*"ea "*"sb "*"eb "*) ;; *) bad "heavy 중 --serial-on-heavy 가 순차로 돌지 않음: $(events)" ;; esac
+# Rust OS-Wide 기능: --bypass (일시정지·예산 초과 무시 즉시 실행), --lane, --status --json, --rebalance, --pause/--resume (#334)
+if "$Q" --help 2>&1 | grep -q -- --bypass; then
+  reset
+  "$Q" --pause "긴급 테스트" >/dev/null
+  "$Q" --no-wait -- true 2>/dev/null; [ $? -eq 75 ] || bad "--pause 후 일반 작업이 75 가 아님"
+  "$Q" --bypass --mem 64M --name "긴급 핫픽스" -- sh -c "$(job bp 0)" 2>/dev/null || bad "--bypass 가 --pause 에서 실패"
+  [ "$(events)" = "sbp ebp " ] || bad "--bypass 실행 이벤트 이상: $(events)"
+  "$Q" --resume >/dev/null
+  # 예산 가득 찬 상태에서도 --bypass 는 즉시 실행된다
+  reset
+  "$Q" --mem 900M --cpu 1 --lane background --name "백그라운드" -- sh -c "$(job bg 4)" 2>/dev/null & sleep 1
+  "$Q" --bypass --mem 512M --cpu 1 --name "긴급복구" -- sh -c "$(job em 0)" 2>/dev/null || bad "예산 가득 시 --bypass 실패"
+  wait
+  case "$(events)" in "sbg sem eem ebg "*) ;; *) bad "--bypass 가 대기 없이 먼저 실행되지 않음: $(events)" ;; esac
+  # --status --json 및 --rebalance
+  reset
+  "$Q" --status --json | python3 -I -c 'import json,sys; d=json.load(sys.stdin); assert d["engine"]=="klaw-queue-rs" and "psi" in d and "load" in d and "slots" in d' || bad "--status --json 형식 오류"
+  "$Q" --rebalance >/dev/null || bad "--rebalance 실패"
+fi
 [ $fail -eq 0 ] && echo "klaw-queue 시험 ok"
 exit $fail
