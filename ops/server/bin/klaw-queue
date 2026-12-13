@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """무거운 일(코퍼스 빌드, check.sh, lake build)의 공용 줄. 메모리·CPU 가 남으면 겹쳐 돌린다 (#241).
 
-  klaw-queue [--mem 36G] [--cpu N] [--name 설명] [--prio N] [--elastic 16G] [--exclusive] [--no-wait] -- 명령 [인자...]
+  klaw-queue [--mem 36G] [--cpu N] [--name 설명] [--prio N] [--elastic 16G] [--serial-on-heavy] [--exclusive] [--no-wait] -- 명령 [인자...]
   klaw-queue --status      돌고 있는 일과 기다리는 일(예상 시작 시각)
   klaw-queue --slots N|auto  동시에 돌릴 일의 수를 정한다. auto(기본)는 서버 압력을 보고 스스로 늘리고 줄인다 (#262)
   --mem        이 일의 메모리 상한(MemoryMax). 넘으면 이 일만 거둬진다.
@@ -10,6 +10,8 @@
   --elastic M  줄 상태에 따라 커졌다 작아지는 일. M 은 최소 메모리이고 --mem 과 --cpu 는 최대다 (#259).
                작은 일이 기다리면 몫을 M 까지 줄여 자리를 내주고, 줄이 비면 다시 최대까지 준다.
                KLAW_GRANT 파일의 몫을 보고 스스로 줄일 줄 아는 명령에만 쓴다(ksem/kbuild.py). M 은 작업자 하나일 때의 최고치보다 크게.
+  --serial-on-heavy  줄(돌고 있는 일·기다리는 일)에 대규모 빌드(heavy)가 없으면 자원 여유 안에서 병렬로 돌고,
+               하나라도 있으면 이 옵션이 붙은 일끼리는 동시에 1개씩 순차로 돈다 (#322).
   --exclusive  혼자 돌린다(옆에 남이 있으면 시간이 흔들리는 벤치마크). 이름에 '벤치'가 있으면 저절로 켜진다.
                '측정'이라는 이름만으로는 혼자 돌지 않는다. 1코어로 오래 도는 측정이 줄 전체를 막았다(호송 효과).
 
@@ -76,18 +78,19 @@ BLOCK_SEC = 600      # 앞선 일이 자리를 못 얻고 이만큼 기다렸으
 
 class Job:
     """dur 초 동안 mem 바이트와 cpu 코어를 쓰는 일. key 는 (낮을수록 먼저인) 우선순위 묶음."""
-    __slots__ = ("id", "dur", "mem", "cpu", "heavy", "cls", "seq")
+    __slots__ = ("id", "dur", "mem", "cpu", "heavy", "cls", "seq", "serial_on_heavy")
 
-    def __init__(self, id, dur, mem, cpu, heavy=False, cls=0, seq=0):
+    def __init__(self, id, dur, mem, cpu, heavy=False, cls=0, seq=0, serial_on_heavy=False):
         self.id, self.dur, self.mem, self.cpu = id, dur, mem, cpu
-        self.heavy, self.cls, self.seq = heavy, cls, seq
+        self.heavy, self.cls, self.seq, self.serial_on_heavy = heavy, cls, seq, serial_on_heavy
 
 
 def place(order, running, cap_mem, cap_cpu):
     """order 순서대로, 이미 놓은 일과 자원이 겹치지 않는 가장 이른 시각에 놓는다.
     ({id: 시작}, 점수). 점수는 우선순위 묶음마다 (끝 시각의 합, 묶음의 끝 시각)이고 작을수록 낫다.
     끝 시각의 합이 작으면 평균 대기가 짧다(짧은 일 먼저). 앞 묶음부터 비교하므로 뒤 묶음이 앞 묶음을 늦추지 않는다."""
-    placed = [(0.0, j.dur, min(j.mem, cap_mem), min(j.cpu, cap_cpu), j.heavy) for j in running]
+    placed = [(0.0, j.dur, min(j.mem, cap_mem), min(j.cpu, cap_cpu), j.heavy, j.serial_on_heavy) for j in running]
+    has_heavy = any(j.heavy for j in running) or any(j.heavy for j in order)
     starts, ends, sums = {}, {}, {}
     for j in order:
         mem, cpu = min(j.mem, cap_mem), min(j.cpu, cap_cpu)
@@ -97,12 +100,13 @@ def place(order, running, cap_mem, cap_cpu):
             for x in {t} | {p[0] for p in win if p[0] > t}:
                 on = [p for p in win if p[0] <= x < p[1]]
                 if (sum(p[2] for p in on) + mem > cap_mem or sum(p[3] for p in on) + cpu > cap_cpu + 1e-9
-                        or (j.heavy and any(p[4] for p in on))):
+                        or (j.heavy and any(p[4] for p in on))
+                        or (has_heavy and j.serial_on_heavy and any(p[5] for p in on))):
                     break
             else:
                 break
         starts[j.id] = t
-        placed.append((t, t + j.dur, mem, cpu, j.heavy))
+        placed.append((t, t + j.dur, mem, cpu, j.heavy, j.serial_on_heavy))
         ends[j.cls] = max(ends.get(j.cls, 0.0), t + j.dur)
         sums[j.cls] = sums.get(j.cls, 0.0) + t + j.dur
     return starts, [(sums[c], ends[c]) for c in sorted(ends)]
@@ -435,8 +439,12 @@ class Queue:
     def schedule(self, run, waiting):
         """{표 이름: 지금부터 몇 초 뒤 시작}. 같은 상태에서는 저장해 둔 계획을 쓴다."""
         now = time.time()
-        sig = hashlib.sha1(json.dumps(["262", self.dynamic, [(r["id"], r["res_mem"] // G) for r in run], [(t["id"], t["cls"]) for t in waiting],
-                                       int(now // 20), self.cap_mem, self.cap_cpu]).encode()).hexdigest()
+        sig = hashlib.sha1(json.dumps([
+            "322", self.dynamic,
+            [(r["id"], r["res_mem"] // G, bool(r.get("heavy")), bool(r.get("serial_on_heavy"))) for r in run],
+            [(t["id"], t["cls"], bool(t.get("heavy")), bool(t.get("serial_on_heavy"))) for t in waiting],
+            int(now // 20), self.cap_mem, self.cap_cpu,
+        ]).encode()).hexdigest()
         cache = Path(self.lock + ".plan")
         with contextlib.suppress(OSError, ValueError, KeyError):
             c = json.loads(cache.read_text())
@@ -452,7 +460,7 @@ class Queue:
                     mem, cpu = t["res_mem"], t["res_cpu"]
             if t.get("exclusive"):
                 mem, cpu = self.cap_mem, self.cap_cpu
-            return Job(t["id"], dur, mem, cpu, t["heavy"], t.get("cls", 0), t.get("ns", 0))
+            return Job(t["id"], dur, mem, cpu, t["heavy"], t.get("cls", 0), t.get("ns", 0), bool(t.get("serial_on_heavy")))
         starts = plan([job(t) for t in waiting], [job(r, now - r["start"]) for r in run],
                       self.cap_mem, self.cap_cpu, fixed=any(t.get("old") for t in waiting))
         with contextlib.suppress(OSError):
@@ -632,8 +640,11 @@ def acquire(q, me, wait):
                         # 작은 일이 잇따라 새치기해서, 최대치가 큰 앞선 일이 안전 검사를 끝내 통과하지 못하는 일을 막는다
                         ahead = any(starts.get(t["id"]) == 0 and not t.get("old") and (t["cls"], t["ns"]) < (mine["cls"], ns)
                                     and time.time() - t["ns"] / 1e9 > BLOCK_SEC for t in waiting)
+                        has_heavy = any(r.get("heavy") for r in run) or any(t.get("heavy") for t in waiting)
+                        serial_blocked = bool(me.get("serial_on_heavy")) and has_heavy and any(r.get("serial_on_heavy") for r in run)
                         room = not run or len(run) < q.slots(len(run), len(waiting))[0]
-                        if (room and starts.get(tpath.name) == 0 and fits_budget(run, mem, cpu, q.cap_mem, q.cap_cpu)
+                        if (room and starts.get(tpath.name) == 0 and not serial_blocked
+                                and fits_budget(run, mem, cpu, q.cap_mem, q.cap_cpu)
                                 and not (run and ahead) and (not q.dynamic or not run or safe([*run, info], q.cap_mem))
                                 and q.fits_now(run, mem)):
                             runf = write_locked(q.rund / f"{tpath.name}.json", head, info)
@@ -798,7 +809,7 @@ def execute(q, lockf, runf, info, cmd):
     return rc if rc >= 0 else 128 - rc
 
 
-USAGE = ("쓰기: klaw-queue [--mem 36G] [--cpu N] [--name 설명] [--prio N] [--elastic 최소메모리] [--exclusive] [--no-wait] -- 명령 [인자...]"
+USAGE = ("쓰기: klaw-queue [--mem 36G] [--cpu N] [--name 설명] [--prio N] [--elastic 최소메모리] [--serial-on-heavy] [--exclusive] [--no-wait] -- 명령 [인자...]"
          " | --status | --slots N|auto | --help")
 
 
@@ -821,7 +832,7 @@ def main(argv):
         return 0
     opt = {"--mem": conf.get("QUEUE_MEM") or "36G", "--cpu": None, "--name": "", "--prio": conf.get("QUEUE_PRIO") or "5",
            "--elastic": None}
-    wait, excl = True, False
+    wait, excl, serial_on_heavy = True, False, False
     while argv and argv[0].startswith("-"):
         a = argv.pop(0)
         if a == "--":
@@ -832,6 +843,8 @@ def main(argv):
             wait = False
         elif a == "--exclusive":
             excl = True
+        elif a == "--serial-on-heavy":
+            serial_on_heavy = True
         else:
             print(f"klaw-queue: 모르는 옵션이거나 값이 없음: {a} (명령은 -- 뒤에 씁니다)\n{USAGE}", file=sys.stderr)
             return 2
@@ -852,7 +865,8 @@ def main(argv):
     name = " ".join(opt["--name"].split()) or os.path.basename(argv[0])
     excl = not low and (excl or bool(EXCL_RE.search(name)))
     me = {"user": getpass.getuser(), "name": name, "pid": os.getpid(), "prio": prio, "mem": mem, "cpu": cpu,
-          "exclusive": excl, "heavy": excl or bool(HEAVY_RE.search(name) or HEAVY_CMD_RE.search(" ".join(argv))),
+          "exclusive": excl, "serial_on_heavy": serial_on_heavy,
+          "heavy": excl or bool(HEAVY_RE.search(name) or HEAVY_CMD_RE.search(" ".join(argv))),
           "build": bool(HEAVY_CMD_RE.search(" ".join(argv)))}
     if low:
         me["min_mem"] = min(low, q.cap_mem)

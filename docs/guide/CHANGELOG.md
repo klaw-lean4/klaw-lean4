@@ -9,6 +9,7 @@ Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
 ## 2026-12-12
 
+- [기록만 / log only] 어미 '-거나'를 앞말과 관계없이 연결 어미로 태깅하게 고쳤습니다. '근거나·제거나'처럼 명사에 조사가 붙은 말은 그대로입니다. 장 본문에는 바뀐 내용이 없습니다. (#303)
 - [파이프라인·구조 검사·등급과 출력·빠른 시작(한·영) / pipeline, structure checks, grades and outputs, quickstart] 헌재결정례·판례·해석례·심판례·조약·별표도 규범 분석, 충돌 검사, Lean 검증을 거친다는 것과 유형별로 읽는 칸, 단정하지 않는 인용을 적었습니다. (#258)
 - [pipeline, structure checks, grades and outputs, quickstart] Documented that the six other source types go through norm analysis, contradiction checks and Lean verification, which sections are read, and which citations are not judged. (#258)
 - [파이프라인·Lean 커널·등급과 출력(한·영) / pipeline, Lean kernel, grades and outputs] 위임 근거 대조 단계 `[4c deleg]`(`kdeleg.py`, `deleg.jsonl`, `Core/Deleg.lean`)를 더했습니다. (#205)
