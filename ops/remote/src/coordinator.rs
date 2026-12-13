@@ -1,0 +1,482 @@
+//! 원격 빌드 워커 코디네이터: 임대·하트비트·재큐(#276), 자원 매칭·현황판 요약(#280).
+
+use crate::cas::{ContentStore, PutResponse, now_secs, sha256_hex};
+use crate::pinning::{InputPin, verify_pin};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub const DEFAULT_LEASE_TTL: f64 = 300.0;
+pub const DEFAULT_HEARTBEAT_SEC: f64 = 60.0;
+pub const DEFAULT_OFFLINE_SEC: f64 = 300.0;
+
+static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn gen_token(job_id: &str, alias: &str, now: f64) -> String {
+    let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    sha256_hex(format!("{job_id}:{alias}:{now}:{pid}:{seq}").as_bytes())[..24].to_string()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Lease {
+    pub worker: String,
+    pub token: String,
+    pub leased_at: f64,
+    pub last_heartbeat: f64,
+    pub expires_at: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Job {
+    pub job_id: String,
+    pub shard_id: String,
+    pub pin: InputPin,
+    pub req_cpu: f64,
+    pub req_mem_mb: u64,
+    pub req_gpu: bool,
+    pub coordinator_only: bool,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+    pub state: String,
+    pub lease: Option<Lease>,
+    pub result_sha: Option<String>,
+    #[serde(default)]
+    pub alt_shas: Vec<String>,
+    pub attempts: u64,
+    pub created_at: f64,
+    pub updated_at: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkerInfo {
+    pub alias: String,
+    pub cpu: f64,
+    pub mem_mb: u64,
+    pub gpu: bool,
+    pub pin: Option<InputPin>,
+    pub idle_reason: String,
+    pub buffered: usize,
+    pub last_seen: f64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CoordState {
+    jobs: BTreeMap<String, Job>,
+    workers: BTreeMap<String, WorkerInfo>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkerSummaryRow {
+    pub alias: String,
+    pub online: bool,
+    pub last_seen: f64,
+    pub leases: usize,
+    pub buffered: usize,
+    pub idle_reason: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Rejection {
+    pub job_id: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diffs: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LeaseResponse {
+    pub ok: bool,
+    pub job: Option<Job>,
+    pub lease: Option<Lease>,
+    #[serde(default)]
+    pub rejections: Vec<Rejection>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HeartbeatResponse {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct JobSpec {
+    pub req_cpu: f64,
+    pub req_mem_mb: u64,
+    pub req_gpu: bool,
+    pub coordinator_only: bool,
+    pub payload: serde_json::Value,
+}
+
+impl Default for JobSpec {
+    fn default() -> Self {
+        Self {
+            req_cpu: 1.0,
+            req_mem_mb: 1024,
+            req_gpu: false,
+            coordinator_only: false,
+            payload: serde_json::json!({}),
+        }
+    }
+}
+
+pub struct Coordinator {
+    pub root: PathBuf,
+    pub state_path: PathBuf,
+    pub workers_summary_path: PathBuf,
+    pub lock_path: PathBuf,
+    pub store: ContentStore,
+    pub lease_ttl: f64,
+    pub offline_sec: f64,
+}
+
+impl Coordinator {
+    pub fn new(root: impl AsRef<Path>, lease_ttl: f64, offline_sec: f64) -> Result<Self, String> {
+        let root = root.as_ref().to_path_buf();
+        fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        let state_path = root.join("state.json");
+        let workers_summary_path = root.join("workers.json");
+        let lock_path = root.join(".lock");
+        let store = ContentStore::new(root.join("cas"))?;
+        Ok(Self { root, state_path, workers_summary_path, lock_path, store, lease_ttl, offline_sec })
+    }
+
+    fn with_locked_state<T, F>(&self, f: F) -> Result<T, String>
+    where
+        F: FnOnce(&mut CoordState) -> T,
+    {
+        let lf = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&self.lock_path)
+            .map_err(|e| e.to_string())?;
+        let rc = unsafe { libc::flock(lf.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err("flock LOCK_EX failed".into());
+        }
+        let result = (|| -> Result<T, String> {
+            let mut st: CoordState = if self.state_path.is_file() {
+                let txt = fs::read_to_string(&self.state_path).map_err(|e| e.to_string())?;
+                serde_json::from_str(&txt).map_err(|e| e.to_string())?
+            } else {
+                CoordState::default()
+            };
+            let out = f(&mut st);
+            let tmp = self.state_path.with_extension("tmp");
+            let txt = serde_json::to_string(&st).map_err(|e| e.to_string())?;
+            fs::write(&tmp, txt).map_err(|e| e.to_string())?;
+            fs::rename(&tmp, &self.state_path).map_err(|e| e.to_string())?;
+            Ok(out)
+        })();
+        unsafe {
+            libc::flock(lf.as_raw_fd(), libc::LOCK_UN);
+        }
+        result
+    }
+
+    fn write_worker_summary_unlocked(&self, st: &CoordState, now: f64) -> Vec<WorkerSummaryRow> {
+        let mut leased_by: BTreeMap<&str, usize> = BTreeMap::new();
+        for j in st.jobs.values() {
+            if j.state == "leased" {
+                if let Some(l) = &j.lease {
+                    *leased_by.entry(l.worker.as_str()).or_insert(0) += 1;
+                }
+            }
+        }
+        let rows: Vec<WorkerSummaryRow> = st
+            .workers
+            .values()
+            .map(|w| WorkerSummaryRow {
+                alias: w.alias.clone(),
+                online: (now - w.last_seen) < self.offline_sec,
+                last_seen: w.last_seen,
+                leases: leased_by.get(w.alias.as_str()).copied().unwrap_or(0),
+                buffered: w.buffered,
+                idle_reason: w.idle_reason.clone(),
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "updated_at": now,
+            "workers": rows,
+        });
+        let tmp = self.workers_summary_path.with_extension("tmp");
+        if let Ok(txt) = serde_json::to_string(&payload) {
+            let _ = fs::write(&tmp, txt).and_then(|_| fs::rename(&tmp, &self.workers_summary_path));
+        }
+        rows
+    }
+
+    fn reap_expired_unlocked(st: &mut CoordState, now: f64) -> Vec<String> {
+        let mut requeued = Vec::new();
+        for (jid, job) in st.jobs.iter_mut() {
+            if job.state == "leased" {
+                if let Some(l) = &job.lease {
+                    if l.expires_at <= now {
+                        job.state = "queued".into();
+                        job.lease = None;
+                        job.updated_at = now;
+                        requeued.push(jid.clone());
+                    }
+                }
+            }
+        }
+        requeued
+    }
+
+    pub fn enqueue_job(
+        &self,
+        job_id: &str,
+        shard_id: &str,
+        pin: InputPin,
+        spec: JobSpec,
+        now: Option<f64>,
+    ) -> Result<Job, String> {
+        let t = now.unwrap_or_else(now_secs);
+        self.with_locked_state(|st| {
+            let job = Job {
+                job_id: job_id.to_string(),
+                shard_id: shard_id.to_string(),
+                pin,
+                req_cpu: spec.req_cpu,
+                req_mem_mb: spec.req_mem_mb,
+                req_gpu: spec.req_gpu,
+                coordinator_only: spec.coordinator_only,
+                payload: spec.payload,
+                state: "queued".into(),
+                lease: None,
+                result_sha: None,
+                alt_shas: vec![],
+                attempts: 0,
+                created_at: t,
+                updated_at: t,
+            };
+            st.jobs.insert(job_id.to_string(), job.clone());
+            job
+        })
+    }
+
+    pub fn reap_expired(&self, now: Option<f64>) -> Result<Vec<String>, String> {
+        let t = now.unwrap_or_else(now_secs);
+        self.with_locked_state(|st| {
+            let r = Self::reap_expired_unlocked(st, t);
+            self.write_worker_summary_unlocked(st, t);
+            r
+        })
+    }
+
+    pub fn report_worker(
+        &self,
+        alias: &str,
+        cpu: f64,
+        mem_mb: u64,
+        gpu: bool,
+        pin: Option<InputPin>,
+        idle_reason: &str,
+        buffered: usize,
+        now: Option<f64>,
+    ) -> Result<(), String> {
+        let t = now.unwrap_or_else(now_secs);
+        self.with_locked_state(|st| {
+            st.workers.insert(
+                alias.to_string(),
+                WorkerInfo {
+                    alias: alias.to_string(),
+                    cpu,
+                    mem_mb,
+                    gpu,
+                    pin,
+                    idle_reason: idle_reason.to_string(),
+                    buffered,
+                    last_seen: t,
+                },
+            );
+            self.write_worker_summary_unlocked(st, t);
+        })
+    }
+
+    pub fn request_lease(
+        &self,
+        alias: &str,
+        worker_pin: &InputPin,
+        cpu: f64,
+        mem_mb: u64,
+        gpu: bool,
+        buffered: usize,
+        now: Option<f64>,
+    ) -> Result<LeaseResponse, String> {
+        let t = now.unwrap_or_else(now_secs);
+        self.with_locked_state(|st| {
+            Self::reap_expired_unlocked(st, t);
+            st.workers.insert(
+                alias.to_string(),
+                WorkerInfo {
+                    alias: alias.to_string(),
+                    cpu,
+                    mem_mb,
+                    gpu,
+                    pin: Some(worker_pin.clone()),
+                    idle_reason: String::new(),
+                    buffered,
+                    last_seen: t,
+                },
+            );
+
+            let mut rejections = Vec::new();
+            let job_ids: Vec<String> = st.jobs.keys().cloned().collect();
+            for jid in job_ids {
+                let job = st.jobs.get_mut(&jid).unwrap();
+                if job.state != "queued" {
+                    continue;
+                }
+                if job.coordinator_only {
+                    rejections.push(Rejection { job_id: jid, reason: "coordinator_only".into(), diffs: vec![] });
+                    continue;
+                }
+                let (ok_pin, diffs) = verify_pin(worker_pin, &job.pin);
+                if !ok_pin {
+                    rejections.push(Rejection {
+                        job_id: jid,
+                        reason: "pin_mismatch".into(),
+                        diffs: diffs.into_iter().map(String::from).collect(),
+                    });
+                    continue;
+                }
+                if cpu < job.req_cpu || mem_mb < job.req_mem_mb || (job.req_gpu && !gpu) {
+                    rejections.push(Rejection { job_id: jid, reason: "insufficient_resources".into(), diffs: vec![] });
+                    continue;
+                }
+
+                let lease = Lease {
+                    worker: alias.to_string(),
+                    token: gen_token(&jid, alias, t),
+                    leased_at: t,
+                    last_heartbeat: t,
+                    expires_at: t + self.lease_ttl,
+                };
+                job.state = "leased".into();
+                job.lease = Some(lease.clone());
+                job.attempts += 1;
+                job.updated_at = t;
+                let job_cloned = job.clone();
+                self.write_worker_summary_unlocked(st, t);
+                return LeaseResponse { ok: true, job: Some(job_cloned), lease: Some(lease), rejections: vec![] };
+            }
+
+            self.write_worker_summary_unlocked(st, t);
+            LeaseResponse { ok: false, job: None, lease: None, rejections }
+        })
+    }
+
+    pub fn heartbeat(
+        &self,
+        job_id: &str,
+        token: &str,
+        buffered: usize,
+        now: Option<f64>,
+    ) -> Result<HeartbeatResponse, String> {
+        let t = now.unwrap_or_else(now_secs);
+        self.with_locked_state(|st| {
+            let Some(job) = st.jobs.get_mut(job_id) else {
+                return HeartbeatResponse { ok: false, expires_at: None, reason: Some("not_leased".into()) };
+            };
+            if job.state != "leased" {
+                return HeartbeatResponse { ok: false, expires_at: None, reason: Some("not_leased".into()) };
+            }
+            let Some(lease) = job.lease.as_mut() else {
+                return HeartbeatResponse { ok: false, expires_at: None, reason: Some("not_leased".into()) };
+            };
+            if lease.token != token {
+                return HeartbeatResponse { ok: false, expires_at: None, reason: Some("invalid_token".into()) };
+            }
+            if lease.expires_at <= t {
+                job.state = "queued".into();
+                job.lease = None;
+                job.updated_at = t;
+                self.write_worker_summary_unlocked(st, t);
+                return HeartbeatResponse { ok: false, expires_at: None, reason: Some("expired".into()) };
+            }
+            lease.last_heartbeat = t;
+            lease.expires_at = t + self.lease_ttl;
+            let exp = lease.expires_at;
+            let alias = lease.worker.clone();
+            job.updated_at = t;
+            if let Some(w) = st.workers.get_mut(&alias) {
+                w.last_seen = t;
+                w.buffered = buffered;
+            }
+            self.write_worker_summary_unlocked(st, t);
+            HeartbeatResponse { ok: true, expires_at: Some(exp), reason: None }
+        })
+    }
+
+    pub fn submit_result(
+        &self,
+        job_id: &str,
+        worker_alias: &str,
+        worker_pin: &InputPin,
+        data: &[u8],
+        expected_sha256: &str,
+        now: Option<f64>,
+    ) -> Result<PutResponse, String> {
+        let t = now.unwrap_or_else(now_secs);
+        self.with_locked_state(|st| {
+            let Some(job) = st.jobs.get_mut(job_id) else {
+                return PutResponse {
+                    ok: false,
+                    status: "rejected".into(),
+                    sha256: None,
+                    shas: vec![],
+                    reason: Some("unknown_job".into()),
+                };
+            };
+            let (ok_pin, diffs) = verify_pin(worker_pin, &job.pin);
+            if !ok_pin {
+                return PutResponse {
+                    ok: false,
+                    status: "rejected".into(),
+                    sha256: None,
+                    shas: vec![],
+                    reason: Some(format!("pin_mismatch: {}", diffs.join(","))),
+                };
+            }
+            let res = self.store.put_result(&job.shard_id, data, expected_sha256, worker_alias);
+            if res.status == "rejected" {
+                return res;
+            }
+            if res.status == "determinism_failed" {
+                job.state = "determinism_failed".into();
+                job.alt_shas = res.shas.clone();
+            } else {
+                job.state = "done".into();
+                job.result_sha = Some(expected_sha256.to_string());
+                job.alt_shas = res.shas.clone();
+            }
+            job.lease = None;
+            job.updated_at = t;
+            if let Some(w) = st.workers.get_mut(worker_alias) {
+                w.last_seen = t;
+            }
+            self.write_worker_summary_unlocked(st, t);
+            res
+        })
+    }
+
+    pub fn get_job(&self, job_id: &str) -> Result<Option<Job>, String> {
+        self.with_locked_state(|st| st.jobs.get(job_id).cloned())
+    }
+
+    pub fn worker_summary(&self, now: Option<f64>) -> Result<Vec<WorkerSummaryRow>, String> {
+        let t = now.unwrap_or_else(now_secs);
+        self.with_locked_state(|st| {
+            Self::reap_expired_unlocked(st, t);
+            self.write_worker_summary_unlocked(st, t)
+        })
+    }
+}

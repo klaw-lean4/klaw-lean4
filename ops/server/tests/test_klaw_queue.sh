@@ -136,6 +136,33 @@ if "$Q" --help 2>&1 | grep -q -- --bypass; then
   reset
   "$Q" --status --json | python3 -I -c 'import json,sys; d=json.load(sys.stdin); assert d["engine"]=="klaw-queue-rs" and "psi" in d and "load" in d and "slots" in d' || bad "--status --json 형식 오류"
   "$Q" --rebalance >/dev/null || bad "--rebalance 실패"
+  # #243: --key 중복 합치기 + 결과 캐시 + --wait (inotify) + --notify
+  reset
+  "$Q" --mem 64M --cpu 1 --key "check@abc123" --name "check1" -- sh -c "echo run >> $T/ev; sleep 2; exit 3" 2>/dev/null &
+  P1=$!
+  sleep 0.4
+  "$Q" --mem 64M --cpu 1 --no-wait --key "check@abc123" --name "check-nw" -- sh -c "echo nw >> $T/ev" 2>/dev/null
+  [ $? -eq 75 ] || bad "--key 진행 중 --no-wait 가 75 가 아님"
+  "$Q" --mem 64M --cpu 1 --key "check@abc123" --name "check2" -- sh -c "echo dup >> $T/ev; exit 0" 2>/dev/null &
+  P2=$!
+  "$Q" --wait "check@abc123" > "$T/wait_out.json" 2>/dev/null &
+  PW=$!
+  wait $P1; RC1=$?
+  wait $P2; RC2=$?
+  wait $PW; RCW=$?
+  [ "$RC1" -eq 3 ] && [ "$RC2" -eq 3 ] && [ "$RCW" -eq 3 ] || bad "--key/--wait 종료 코드 불일치: $RC1 $RC2 $RCW"
+  [ "$(events)" = "run " ] || bad "--key 가 중복 실행을 막지 못함: $(events)"
+  python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["key"]=="check@abc123" and d["rc"]==3' "$T/wait_out.json" || bad "--wait JSON 출력 이상"
+  # 캐시 히트: 같은 키 재호출 시 실행하지 않고 저장된 rc 반환
+  "$Q" --mem 64M --cpu 1 --key "check@abc123" --name "check3" -- sh -c "echo rerun >> $T/ev; exit 0" 2>/dev/null
+  [ $? -eq 3 ] || bad "--key 캐시 히트 종료 코드 이상"
+  [ "$(events)" = "run " ] || bad "--key 캐시 히트인데 명령을 다시 돌림: $(events)"
+  # --notify: QUEUE_NOTIFY_CMD 로 종료 알림 전달
+  reset
+  QUEUE_NOTIFY_CMD="printf '%s|%s|%s' \"\$KLAW_NOTIFY_NAME\" \"\$KLAW_NOTIFY_RC\" \"\$KLAW_NOTIFY_KEY\" > $T/notify.txt" \
+    "$Q" --mem 64M --cpu 1 --key "notify@1" --name "알림시험" --notify -- sh -c "exit 5" 2>/dev/null
+  [ $? -eq 5 ] || bad "--notify 가 작업 종료 코드를 바꿈"
+  [ "$(cat "$T/notify.txt")" = "알림시험|5|notify@1" ] || bad "--notify 내용 이상: $(cat "$T/notify.txt" 2>/dev/null)"
 fi
 [ $fail -eq 0 ] && echo "klaw-queue 시험 ok"
 exit $fail

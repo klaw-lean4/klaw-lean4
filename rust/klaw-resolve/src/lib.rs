@@ -88,6 +88,8 @@ pub struct Law {
     pub id: String,
     pub name: String,
     #[serde(default)]
+    pub org: String,
+    #[serde(default)]
     pub context: bool,
     #[serde(default)]
     pub annex_known: bool,
@@ -106,6 +108,8 @@ pub struct ArtHead {
 pub struct LawHead {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub org: String,
     #[serde(default)]
     pub context: bool,
     pub articles: Vec<ArtHead>,
@@ -132,6 +136,9 @@ pub struct Ctx {
     pub dup_names: HashSet<String>,
     /// `fold_index(byname_id)`: name_key → id. 서로 다른 id 가 같은 키를 쓰면 넣지 않는다 (#179)
     pub fold_id: HashMap<String, String>,
+    /// 이름이 같은 문서가 여럿이고 기관/지자체(org)가 있는 경우 (#239)
+    pub byname_orgs: HashMap<String, Vec<(String, String)>>,
+    byname_all: HashMap<String, Vec<(String, String)>>,
     seen: HashMap<String, u32>,
 }
 
@@ -143,6 +150,7 @@ impl Ctx {
         if *c > 1 {
             self.dup_names.insert(n.clone());
         }
+        self.byname_all.entry(n.clone()).or_default().push((l.id.clone(), l.org.clone()));
         self.byname_id.insert(n, l.id.clone());
         let mut codes: Vec<i64> = l.articles.iter().filter(|a| !a.deleted && a.code.big.is_none()).map(|a| a.code.v).collect();
         codes.sort_unstable();
@@ -154,6 +162,12 @@ impl Ctx {
     /// `fold_index(byname_id)`. 파이썬은 키마다 id 목록을 모아 `len(set(v)) == 1` 일 때만 남긴다.
     /// 남는 키의 id 는 하나뿐이므로 byname_id 를 도는 순서와 상관없다.
     pub fn finish(&mut self) {
+        self.byname_orgs = self
+            .byname_all
+            .iter()
+            .filter(|(_, v)| v.len() > 1 && v.iter().any(|(_, o)| !o.is_empty()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         let mut g: HashMap<String, Option<&String>> = HashMap::new();
         for (n, i) in &self.byname_id {
             g.entry(name_key(n))
@@ -165,12 +179,31 @@ impl Ctx {
                 .or_insert(Some(i));
         }
         self.fold_id = g.into_iter().filter_map(|(k, v)| v.map(|i| (k, i.clone()))).collect();
+        for n in self.byname_orgs.keys() {
+            self.fold_id.remove(&name_key(n));
+        }
     }
 
-    /// `lookup_law(byname_id, fold_id, name)`: 정확한 이름이 먼저, 없으면 가운뎃점을 맞춘 키. 빈 이름은 None.
+    /// `lookup_law(byname_id, fold_id, name, src_org, byname_orgs)`: 정확한 이름이 먼저, 없으면 가운뎃점을 맞춘 키. 빈 이름은 None.
     pub fn lookup_law(&self, name: &str) -> Option<&String> {
+        self.lookup_law_for(name, "")
+    }
+
+    pub fn lookup_law_for(&self, name: &str, src_org: &str) -> Option<&String> {
         if name.is_empty() {
             return None;
+        }
+        if let Some(cands) = self.byname_orgs.get(name) {
+            let mut found: Option<&String> = None;
+            for (i, o) in cands {
+                if !src_org.is_empty() && o == src_org {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(i);
+                }
+            }
+            return found;
         }
         self.byname_id.get(name).or_else(|| self.fold_id.get(&name_key(name)))
     }
@@ -243,8 +276,10 @@ rx!(alt_bare_rx, r"([가-힣ㆍ·]{2,}(?:법|법률|령|규칙))\s*제\d+조");
 rx!(kor_word_rx, r"[가-힣ㆍ·]+");
 rx!(amend_text_rx, r"다음과\s*같이\s*개정한다|일부개정|전부개정");
 rx!(amend_tail_rx, r"일부개정법률\s*\z|개정법률\s*\z");
-// 파이썬의 `(?!이법$)` 는 뺐다: 그 자리에서 본 나머지가 "이법"(2자)이면 본 패턴(3자 이상)도 맞지 않으므로 늘 참이다
-rx!(ext_law_rx, r"(?:^|[^가-힣])[가-힣ㆍ·]{2,}(?:법|법률|령|규칙|규정)\s*\z");
+rx!(ext_law_rx, r"(?:(?:^|[^가-힣])[가-힣ㆍ·]{2,}(?:법|법률|령|규칙|규정|의정서|협약|협정|헌장|정관|세칙|지침|요령)|(?:^|[^가-힣])(?:학칙|강령))\s*\z");
+rx!(self_doc_tail_rx, r"(?:^|[^가-힣])이\s*(?:법|영|규칙|조례|요령|지침|규정|세칙|강령|학칙)\s*\z");
+rx!(alias_paren_tail_rx, r"\s*\(\s*이하[^)]{0,40}\)\s*(?:중\s*)?\z");
+rx!(frag_tok_rx, r"본문|단서|전단|후단|각\s?호\s?외의\s?부분|\s*\([^)]{0,80}\)");
 rx!(sent_da_split_rx, r"다\.\s");
 rx!(heading_rx, r"^\s*제\d+조(?:의\d+)?(?:\([^)]*\))?");
 rx!(rel_tok_rx, r"(?:같은|이|동)\s?(?:조|항|호)|제\d+(?:항|호)(?:의\d+)?|[가나다라마바사아자차카타파하]목|\s*\([^)]{0,80}\)|\(|전단|후단|본문|단서|각\s?호\s?외의\s?부분|각\s?(?:호|목|항)|의\s?규정");
@@ -491,10 +526,26 @@ const LAW_SUF: &[&str] = &["법", "법률", "령", "규칙", "규정", "조례"]
 const ADM_SUF: &[&str] = &["지침", "기준", "고시", "요령", "지시", "세칙", "훈령", "예규"];
 const LAW_ONLY_SUF: &[&str] = &["법", "법률"];
 
-/// `bare_law_before(byname, text, pos, alias, dup)`
+/// `is_ext_law_before(text, pos)` (#265)
+fn is_ext_law_before(t: &T, pos: usize) -> bool {
+    let win = t.sl(pos.saturating_sub(60), pos);
+    let win = alias_paren_tail_rx().replace(win, "");
+    if self_doc_tail_rx().is_match(&win) {
+        return false;
+    }
+    ext_law_rx().is_match(&win)
+}
+
+/// `bare_law_before(byname, text, pos, alias, dup, fold_id)`
 fn bare_law_before(ctx: &Ctx, t: &T, pos: usize, alias: &HashMap<String, String>) -> Option<String> {
-    let lo = pos.saturating_sub(60);
-    let win = t.sl(lo, pos);
+    let mut scan_pos = pos;
+    let alo = pos.saturating_sub(55);
+    let awin = t.sl(alo, pos);
+    if let Some(am) = alias_paren_tail_rx().find(awin) {
+        scan_pos = t.ci(t.byte(alo) + am.start());
+    }
+    let lo = scan_pos.saturating_sub(60);
+    let win = t.sl(lo, scan_pos);
     let base = t.byte(lo);
     let mut spans: Vec<(usize, usize, &str)> = Vec::new();
     for mm in kor_word_rx().find_iter(win) {
@@ -507,13 +558,13 @@ fn bare_law_before(ctx: &Ctx, t: &T, pos: usize, alias: &HashMap<String, String>
         spans.pop();
     }
     let adjacent = match spans.last() {
-        Some(s) => strip(t.sl(s.1, pos)).is_empty(),
+        Some(s) => strip(t.sl(s.1, scan_pos)).is_empty(),
         None => false,
     };
     let words: Vec<&str> = spans.iter().map(|s| s.2).collect();
     for k in (1..=words.len().min(8)).rev() {
         let cand: String = words[words.len() - k..].concat();
-        let inb = ctx.byname_id.contains_key(&cand);
+        let inb = ctx.byname_id.contains_key(&cand) || ctx.fold_id.contains_key(&name_key(&cand));
         if inb && ends_any(&cand, LAW_SUF) {
             return Some(cand);
         }
@@ -781,7 +832,7 @@ pub fn write_annex(out: &mut String, lid: &str, lname: &str, a: &Annex) {
 
 // ------------------------------------------------------------ _resolve_one_law
 
-/// spans·anchors 의 한 칸: (시작, 끝, 대상, 조, 항). 위치는 글자 단위.
+/// spans·anchors 의 한 칸: (시작, 끝, 대상, 조, 항, 단위). 위치는 글자 단위.
 #[derive(Clone)]
 struct Anchor {
     s: usize,
@@ -789,6 +840,7 @@ struct Anchor {
     tgt: Option<String>,
     art: i64,
     para: i64,
+    unit: u8,
 }
 
 fn truthy(s: &Option<String>) -> bool {
@@ -799,6 +851,7 @@ struct Mk<'a> {
     ctx: &'a Ctx,
     lid: &'a str,
     own: &'a str,
+    src_org: &'a str,
     refs: Vec<Ref>,
 }
 
@@ -808,7 +861,7 @@ impl<'a> Mk<'a> {
         if item / 1000 > 300 || para > 100 || art / 1000 > 2000 {
             return None;
         }
-        let dst = if target == self.own { Some(self.lid.to_string()) } else { self.ctx.lookup_law(target).cloned() };
+        let dst = if target == self.own { Some(self.lid.to_string()) } else { self.ctx.lookup_law_for(target, self.src_org).cloned() };
         self.refs.push(Ref {
             src_art: code.clone(),
             src_para: pno.clone(),
@@ -829,7 +882,7 @@ impl<'a> Mk<'a> {
 /// `_resolve_one_law(l)`
 pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
     let own = norm(&l.name);
-    let mut mk = Mk { ctx, lid: &l.id, own: &own, refs: Vec::new() };
+    let mut mk = Mk { ctx, lid: &l.id, own: &own, src_org: &l.org, refs: Vec::new() };
     let mut deleg = Vec::new();
     let mut junyong: Vec<usize> = Vec::new();
 
@@ -880,7 +933,7 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
         } else {
             vec![]
         };
-        let none_span = |s, e| Anchor { s, e, tgt: None, art: 0, para: 0 };
+        let none_span = |s, e| Anchor { s, e, tgt: None, art: 0, para: 0, unit: 0 };
         for m in cite_iter(text) {
             let mut defaulted = false;
             let mut chained_range = false;
@@ -908,7 +961,7 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                 let w = t.sl(m_start.saturating_sub(QUOTED_PAREN_WIN), m_start);
                 let pm = quoted_paren_rx().captures(w);
                 let pm_name = pm.as_ref().map(|c| norm(&c[1]));
-                if pm_name.as_ref().map_or(false, |n| ctx.lookup_law(n).is_some()) {
+                if pm_name.as_ref().map_or(false, |n| ctx.lookup_law_for(n, &l.org).is_some()) {
                     bare = pm_name;
                     qparen_end = text[t.byte(m_end)..].find(')').map(|b| t.ci(t.byte(m_end) + b));
                 } else if bare.is_none() {
@@ -975,7 +1028,7 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                 } else {
                     let mut tg = par.get(r.as_str()).cloned();
                     if let Some(x) = &tg {
-                        if ctx.lookup_law(x).is_none() || (r == "법" && !ends_any(x, LAW_ONLY_SUF)) {
+                        if ctx.lookup_law_for(x, &l.org).is_none() || (r == "법" && !ends_any(x, LAW_ONLY_SUF)) {
                             tg = None;
                         }
                     }
@@ -988,7 +1041,7 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                     last_explicit = tg.clone();
                     target = tg;
                 }
-            } else if ext_law_rx().is_match(t.sl(m_start.saturating_sub(30), m_start)) {
+            } else if is_ext_law_before(&t, m_start) {
                 spans.push(none_span(m_start, m_end));
                 prev_end = Some(m_end);
                 prev_target = None;
@@ -1028,7 +1081,14 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                 mk.refs[ri].extra.push(Extra::Alts(vec![own.clone()]));
                 mk.refs[ri].extra.push(Extra::Amb("paren_list"));
             }
-            spans.push(Anchor { s: m_start, e: m_end, tgt: Some(target.clone()), art: mk.refs[ri].dst_art, para: mk.refs[ri].dst_para });
+            spans.push(Anchor {
+                s: m_start,
+                e: m_end,
+                tgt: Some(target.clone()),
+                art: mk.refs[ri].dst_art,
+                para: mk.refs[ri].dst_para,
+                unit: if g("i").is_some() { b'i' } else if g("p").is_some() { b'p' } else { b'a' },
+            });
             let tail_jun = t.sl(m_end, m_end + 300);
             let in_paren = {
                 let h = &text[..t.byte(m_start)];
@@ -1099,7 +1159,12 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                     prev = Some(k);
                 }
             }
-            let mut chained = prev.map_or(false, |p| list_gap_rx().is_match(&mstr(anchors[p].e, m_start)));
+            let want_unit = if m.p.is_some() { b'p' } else { b'i' };
+            let mut chained = prev.map_or(false, |p| {
+                let gap = mstr(anchors[p].e, m_start);
+                list_gap_rx().is_match(&gap)
+                    || (list_gap_rx().is_match(&frag_tok_rx().replace_all(&gap, "")) && anchors[p].unit == want_unit)
+            });
             let mut tgt: Option<String> = Some(own.clone());
             let mut art = code.v;
             let mut own_para0 = false;
@@ -1143,12 +1208,12 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                     own_para0 = *pno == ZERO && own_items.get(&(code, &ZERO)).copied().unwrap_or(false);
                 }
                 if para == 0 && !own_para0 {
-                    anchors.push(Anchor { s: m_start, e: m_end, tgt, art, para: 0 });
+                    anchors.push(Anchor { s: m_start, e: m_end, tgt, art, para: 0, unit: b'i' });
                     continue;
                 }
             }
             let Some(tg) = tgt.clone() else {
-                anchors.push(Anchor { s: m_start, e: m_end, tgt: None, art: 0, para });
+                anchors.push(Anchor { s: m_start, e: m_end, tgt: None, art: 0, para, unit: 0 });
                 continue;
             };
             let mkc = m.m1.or(m.m2);
@@ -1156,7 +1221,14 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
             if let Some(r) = mk.mkref(code, pno, ino, &t, m_start, m_end, &tg, art, para, item, mok) {
                 mk.refs[r].extra.push(Extra::Relative);
             }
-            anchors.push(Anchor { s: m_start, e: m_end, tgt, art, para });
+            anchors.push(Anchor {
+                s: m_start,
+                e: m_end,
+                tgt,
+                art,
+                para,
+                unit: if m.p.is_some() && m.i.is_none() { b'p' } else { b'i' },
+            });
         }
         // 앞거르기: DELEG 는 '정' 과 (령|조례|규칙) 이 있어야 맞는다
         let may_deleg = text0.contains('정') && (text0.contains('령') || text0.contains("조례") || text0.contains("규칙"));

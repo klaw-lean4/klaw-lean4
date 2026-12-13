@@ -239,6 +239,7 @@ pub static PRED_RX: LazyLock<Vec<PredRule>> = LazyLock::new(|| {
         ("fine", r"(?P<v>)과태료를\s*부과(?:한다|·징수한다)$".into(), "SANCTION"),
         ("proh", format!(r"{VG}(?:여서는|어서는|아서는|해서는|서는)\s*아니\s*된다$"), "PROH"),
         ("proh2", format!(r"{VG}(?:하지|되지|받지|두지|지)\s*못한다$"), "PROH"),
+        ("obl_thing", r"(?<=것)(?P<v>이)어야\s*한다$".into(), "OBL"),
         ("obl", format!(r"{VG}(?:여야|어야|아야|해야|야)\s*한다$"), "OBL"),
         ("obl2", format!(r"{VG}(?:여야|어야|아야|해야|야)\s*(?:하는\s*것으로\s*)?본다$"), "OBL"),
         ("noperm", format!(r"{VG}(?:ㄹ|을|할|될|볼|줄|를|를)?\s*수\s*없다$"), "NOPOWER"),
