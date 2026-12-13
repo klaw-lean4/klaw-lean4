@@ -52,10 +52,12 @@ struct Args {
     date: String,
     python: String,
     ksem: Option<String>,
+    parse_cache: Option<String>,
+    files_sha: Option<String>,
 }
 
 fn usage_exit(msg: &str) -> ! {
-    eprintln!("usage: klaw-build all --raw RAW --out OUT [--no-lean] [--no-sem] [--jobs JOBS] [--context CONTEXT] [--incremental] [--part PART] [--detc DETC] [--date DATE] [--python PY] [--ksem DIR]");
+    eprintln!("usage: klaw-build all --raw RAW --out OUT [--no-lean] [--no-sem] [--jobs JOBS] [--context CONTEXT] [--incremental] [--part PART] [--detc DETC] [--date DATE] [--python PY] [--ksem DIR] [--parse-cache FILE] [--files-sha FILE]");
     eprintln!("klaw-build: error: {msg}");
     std::process::exit(2)
 }
@@ -111,6 +113,8 @@ fn parse_args(argv: &[String]) -> Args {
             }
             "--python" => a.python = val(&mut i),
             "--ksem" => a.ksem = Some(val(&mut i)),
+            "--parse-cache" => a.parse_cache = Some(val(&mut i)),
+            "--files-sha" => a.files_sha = Some(val(&mut i)),
             s if !s.starts_with('-') && cmd.is_none() => cmd = Some(s.to_string()),
             s => usage_exit(&format!("unrecognized arguments: {s}")),
         }
@@ -495,20 +499,45 @@ fn skeleton(mut law: Value) -> Value {
     law
 }
 
-/// 가족 해시로 --part 조각 밖인가 (klawc.stage_parse 의 want_skel)
-fn part_out(part: Option<(i64, i64)>, name: &str) -> bool {
-    let Some((n, k)) = part else { return false };
-    let mut fam = klaw_xml::py::norm(name);
-    for suf in ["시행규칙", "시행령"] {
-        if let Some(x) = fam.strip_suffix(suf) {
-            fam = x.to_string();
-            break;
+/// context_view(law): 전체 AST → 문맥 전용 AST (klawc.context_view). 전체 파싱의 결과를 골격으로 저장할 때
+/// 다시 읽지 않고 parse_law_xml(is_ctx=True) 가 만드는 모양으로 바꾼다.
+fn context_view(law: Value) -> Value {
+    let mut law = skeleton(law);
+    let o = law.as_object_mut().unwrap();
+    // 문맥 전용 파싱은 이 셋을 만들지 않는다 (skeleton() 만으로는 전체 AST 의 값이 남는다)
+    o.insert("eff_clause".into(), Value::Null);
+    o.insert("addendum_date".into(), Value::String(String::new()));
+    o.remove("add_signals");
+    o.insert("expiry".into(), json!({"targets": [], "skipped": []}));
+    if let Some(ann) = o.get_mut("annexes").and_then(|x| x.as_array_mut()) {
+        for x in ann.iter_mut() {
+            if let Some(m) = x.as_object_mut() {
+                m.insert("title".into(), Value::String(String::new()));
+            }
         }
     }
-    use md5::{Digest as _, Md5};
-    let h = hex(&Md5::digest(fam.as_bytes()));
-    let v = i64::from_str_radix(&h[..8], 16).unwrap();
-    v % k != n
+    law
+}
+
+/// --files-sha 대조표에서 이번 빌드의 원문 파일 해시만 고른다 (klawc._load_files_sha).
+/// state.json(files_sha256)과 {경로: sha256} 을 모두 받는다.
+fn load_files_sha(path: &str, wanted: &[String]) -> Option<HashMap<String, String>> {
+    let raw = fs::read_to_string(path).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let data = match v.get("files_sha256") {
+        Some(Value::Object(m)) => m.clone(),
+        _ => v.as_object()?.clone(),
+    };
+    let want: HashSet<&str> = wanted.iter().map(|x| x.as_str()).collect();
+    let mut out = HashMap::new();
+    for (k, val) in data {
+        if let (true, Some(h)) = (want.contains(k.as_str()), val.as_str()) {
+            if h.len() == 64 {
+                out.insert(k, h.to_string());
+            }
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
 }
 
 // ───────────────────────────────────────────────────────── 빌드
@@ -757,13 +786,23 @@ fn stage_parse(b: &mut Build) -> R<bool> {
     let tmp = b.tmp()?;
     let ctx_files = b.ctx_files.clone();
     let ctx_set: HashSet<&String> = ctx_files.iter().collect();
-    let pc_path = p(b, "_parse_cache.pkl");
+    let pc_path = match &b.a.parse_cache {
+        Some(x) => PathBuf::from(x),
+        None => p(b, "_parse_cache.pkl"),
+    };
+    if let Some(dir) = pc_path.parent() {
+        if !dir.as_os_str().is_empty() {
+            fs::create_dir_all(dir).map_err(e("parse cache dir"))?;
+        }
+    }
     let pc_s = pc_path.to_string_lossy().into_owned();
     let ver = py_str(b.env.pv("parse_cache_ver"));
     let new_pc = format!("{}.{}.tmp", pc_s, std::process::id());
     let mut got: Vec<Got> = vec![Got::None; all_files.len()];
     let mut dirty = false;
     let mut pending: HashMap<String, PV> = HashMap::new();
+    let mut n_hit = 0usize;
+    let mut used_fshas: HashSet<String> = HashSet::new();
     let mut hits = Spool::new(tmp.join("hits.jsonl"))?;
 
     // 1. 이전 캐시를 한 항목씩 읽어, 지금 파일과 해시가 같은 것만 꺼낸다
@@ -782,7 +821,16 @@ fn stage_parse(b: &mut Build) -> R<bool> {
         None
     };
     if refs.is_some() && b.cur_fsha_pre.is_none() {
-        b.cur_fsha_pre = sha256_many(&all_files, b.a.jobs).ok();
+        // 앞 조각이 계산해 둔 원문 해시를 그대로 쓴다 (#328): 다시 재지 않아도 캐시 열쇠를 맞출 수 있다
+        if let Some(fp) = &b.a.files_sha {
+            if let Some(m) = load_files_sha(fp, &all_files) {
+                println!("[1 parse] 원문 해시 재사용 {}/{} (--files-sha)", m.len(), all_files.len());
+                b.cur_fsha_pre = Some(m);
+            }
+        }
+        if b.cur_fsha_pre.is_none() {
+            b.cur_fsha_pre = sha256_many(&all_files, b.a.jobs).ok();
+        }
     }
     let mut writer = pickle::Writer::create(&new_pc, &ver).map_err(e("parse cache"))?;
     if let (Some(refs), Some(fsha)) = (refs.as_ref(), b.cur_fsha_pre.as_ref()) {
@@ -792,47 +840,29 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                 by_sha.entry(h.as_str()).or_default().push(i);
             }
         }
-        let part = b.part;
         let r = pickle::stream_entries(&pc_s, refs, &|v| v == ver, &mut |k, v| {
             let PV::Str(sha) = &k else { return Err(std::io::Error::other("key")) };
-            let PV::Tuple(mut t) = v else { return Err(std::io::Error::other("entry")) };
-            if t.len() != 4 {
+            let PV::Tuple(t) = v else { return Err(std::io::Error::other("entry")) };
+            if t.len() != 3 {
                 return Err(std::io::Error::other("entry len"));
             }
             let mut any_miss = false;
             if let Some(ids) = by_sha.get(sha.as_str()) {
                 for &i in ids {
                     let f = &all_files[i];
-                    let lid_truthy = matches!(&t[0], PV::Str(s) if !s.is_empty()) || matches!(&t[0], PV::Int(x) if *x != 0);
-                    let lname = match &t[1] { PV::Str(s) => s.clone(), _ => String::new() };
-                    let want_skel = ctx_set.contains(f) || (part.is_some() && lid_truthy && part_out(part, &lname));
-                    let chosen = if want_skel {
-                        if t[2] != PV::None {
-                            Some(2)
-                        } else if t[3] != PV::None {
-                            let full = pv_to_json(&t[3])?;
-                            t[2] = law_to_pv(&skeleton(full))?;
-                            dirty = true;
-                            Some(2)
-                        } else {
-                            None
-                        }
-                    } else if t[3] != PV::None {
-                        Some(3)
-                    } else {
-                        None
-                    };
-                    match chosen {
-                        Some(j) => {
-                            let mut law = pv_to_json(&t[j])?;
-                            if let Some(o) = law.as_object_mut() {
-                                o.insert("file".into(), Value::String(basename(f)));
-                            }
-                            let (at, n) = hits.put(&std_line(&law)).map_err(std::io::Error::other)?;
-                            got[i] = Got::Law(0, at, n);
-                        }
-                        None => any_miss = true,
+                    // 골격 전용 캐시 (#328): 문맥 요청만 골격을 재사용하고, 전체 요청은 항상 새로 읽는다.
+                    if !ctx_set.contains(f) || t[2] == PV::None {
+                        any_miss = true;
+                        continue;
                     }
+                    let mut law = pv_to_json(&t[2])?;
+                    if let Some(o) = law.as_object_mut() {
+                        o.insert("file".into(), Value::String(basename(f)));
+                    }
+                    let (at, n) = hits.put(&std_line(&law)).map_err(std::io::Error::other)?;
+                    got[i] = Got::Law(0, at, n);
+                    n_hit += 1;
+                    used_fshas.insert(sha.clone());
                 }
                 let ent = PV::Tuple(t);
                 if any_miss {
@@ -854,6 +884,8 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             got = vec![Got::None; all_files.len()];
             pending.clear();
             dirty = false;
+            n_hit = 0;
+            used_fshas.clear();
             hits = Spool::new(tmp.join("hits.jsonl"))?;
             writer = pickle::Writer::create(&new_pc, &ver).map_err(e("parse cache"))?;
         }
@@ -972,22 +1004,18 @@ fn stage_parse(b: &mut Build) -> R<bool> {
         };
         if from_miss {
             if let Some((sha, is_ctx)) = &miss_laws[i] {
-                let prev = pending.remove(sha);
-                let (ps, pf) = match prev {
-                    Some(PV::Tuple(mut t)) if t.len() == 4 => (std::mem::replace(&mut t[2], PV::None), std::mem::replace(&mut t[3], PV::None)),
-                    _ => (PV::None, PV::None),
-                };
-                let lp = law_to_pv(&law).map_err(e("pv"))?;
-                let idv = json_to_pv_s(&law["id"])?;
-                let nmv = json_to_pv_s(&law["name"])?;
-                let ent = if *is_ctx { PV::Tuple(vec![idv, nmv, lp, pf]) } else { PV::Tuple(vec![idv, nmv, ps, lp]) };
-                dirty = true;
                 let r = remain.get_mut(sha).unwrap();
                 *r -= 1;
-                if *r == 0 {
-                    writer.entry(&PV::Str(sha.clone()), &ent).map_err(e("parse cache"))?;
-                } else {
-                    pending.insert(sha.clone(), ent);
+                // 골격 전용 저장 (#328): 문맥 파싱은 이미 골격이고, 전체 파싱은 context_view 로 골격을
+                // 만들어 낸다. 전체 AST 는 저장하지 않는다. 앞 조각이 같은 원문의 골격을 이미 넣었으면
+                // 값이 같으니 옛 항목을 그대로 둔다 (파이썬: sha_l not in pcache).
+                if *r == 0 && !pending.contains_key(sha) {
+                    let skel = if *is_ctx { law.clone() } else { context_view(law.clone()) };
+                    let lp = law_to_pv(&skel).map_err(e("pv"))?;
+                    let idv = json_to_pv_s(&law["id"])?;
+                    let nmv = json_to_pv_s(&law["name"])?;
+                    dirty = true;
+                    writer.entry(&PV::Str(sha.clone()), &PV::Tuple(vec![idv, nmv, lp])).map_err(e("parse cache"))?;
                 }
             }
         }
@@ -1089,9 +1117,14 @@ fn stage_parse(b: &mut Build) -> R<bool> {
         }
     }
     lw.w.flush().map_err(e("laws.jsonl"))?;
+    // 새로 읽다가 실패한 파일의 이전 항목은 그대로 남기되, 이번 원문에 없는 판은 지운다 (#328,#300 stale 정리)
+    let live: HashSet<&str> = b.files_sha256.values().map(|x| x.as_str())
+        .chain(used_fshas.iter().map(|x| x.as_str())).collect();
     for (sha, ent) in pending.drain() {
-        // 새로 읽다가 실패한 파일의 이전 항목은 그대로 남긴다
-        writer.entry(&PV::Str(sha), &ent).map_err(e("parse cache"))?;
+        if live.contains(sha.as_str()) {
+            dirty = true;
+            writer.entry(&PV::Str(sha), &ent).map_err(e("parse cache"))?;
+        }
     }
     drop(fh);
     let _ = fs::remove_file(&hits.path);
@@ -1103,6 +1136,9 @@ fn stage_parse(b: &mut Build) -> R<bool> {
     } else {
         drop(writer);
         let _ = fs::remove_file(&new_pc);
+    }
+    if b.a.parse_cache.is_some() {
+        println!("[1 parse] 파싱 캐시 적중 {n_hit}/{} (새로 파싱 {n_miss})", all_files.len());
     }
     for df in b.detc_files.clone() {
         if let Some(h) = b.cur_fsha_pre.as_ref().and_then(|m| m.get(&df)) {
