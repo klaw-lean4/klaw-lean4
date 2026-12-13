@@ -6,8 +6,8 @@
 |---|---|
 | `bin/klaw-rc-start` | Remote Control 호스트(`claude remote-control`)가 없으면 tmux 안에 띄웁니다. 이미 떠 있으면 아무것도 하지 않습니다. 끝나면 30초 뒤 다시 띄웁니다. |
 | `bin/klaw-health` | 5분마다 이 계정의 상주 서비스(`klaw-*`, enable 되고 oneshot 이 아닌 것)와 Remote Control 을 보고, 내려간 것만 다시 띄웁니다. 부팅 뒤 첫 점검은 Discord 에 한 번 알리고, 그 뒤에는 고친 것이 있을 때만 알립니다. |
-| `bin/klaw-queue` | 무거운 일(코퍼스 빌드, `check.sh`, `lake build`)의 공용 줄입니다. 메모리·CPU 예산 안에서 겹쳐 돌리고, 일마다 메모리 상한을 겁니다(#241). |
-| `bin/klaw-queue-board`, `systemd/klaw-queue-board.service` | 빌드 줄 현황판. Discord 채널(`build-queue`, 없으면 봇만 쓰게 만듦)에 메시지 하나를 두고, 서버 메모리와 코어별 CPU 사용률, 도는 일마다 예약한 메모리·코어와 실제 사용, 기다리는 일 전부, 최근 끝난 일을 5초마다 확인해 바뀌면 그 메시지를 고칩니다(#263, #266). 할당 코어는 배치에 쓰는 예약일 뿐이라 일을 코어에 고정하거나 제한하지 않습니다. 55분마다 알림 없이 새 메시지로 바꿉니다(Discord 가 1시간 넘은 메시지의 수정 횟수를 따로 제한). 줄은 읽기만 합니다. `--print`로 보낼 내용을 미리 봅니다. 설정은 `~/.config/klaw/queue-board.env`(`CHANNEL`, `REPO`)(#254). |
+| `bin/klaw-queue`, `klaw-queue-rs/` | 운영체제 전반의 동적 리소스 큐입니다(Rust 엔진 + Python 호환 래퍼, #241, #334). 다중 레인(`bypass`·`interactive`·`build`·`heavy`·`background`), DRF·EDF-SRPT·ILS/SA 백필링, EWMA 유휴 예약 회수, Gradient-AIMD 슬롯, 긴급 바이패스(`--bypass`, 저우선순위 cgroup 선점)를 지원하며 GitHub Actions(`server-check`, `corpus-build`)와 100% 호환됩니다. |
+| `bin/klaw-queue-board`, `systemd/klaw-queue-board.service` | OS·빌드 줄 관제 현황판. Discord 채널(`build-queue`)에 메시지 하나를 두고, `klaw-queue --status --json`의 OS 전반 텔레메트리(메모리·유휴 회수가능·코어 히트맵·Load Avg·PSI CPU/Mem/IO·디스크·자동 슬롯)와 레인별/바이패스(`⚡BYPASS`)/선점(`🧊`)·탄력(`🔄`) 실행 작업, 대기열, 최근 완료를 5초마다 실시간 갱신합니다(#254, #263, #266, #334). |
 | `systemd/klaw-rc.service` | 부팅 때 `klaw-rc-start` 를 부릅니다. 멈춰도 tmux 는 끄지 않습니다(`KillMode=none`). |
 | `systemd/klaw-health.{service,timer}` | 부팅 2분 뒤와 5분마다 `klaw-health` 를 부릅니다. |
 | `bin/psi_guard.py` | 메모리 압력(PSI `/proc/pressure/memory`)과 가용 메모리로 ok/warn/crit 를 정합니다. warn 에서 지정한 이 계정의 빌드 cgroup 을 `cgroup.freeze` 로 멈추고, crit 에서 지정한 사용자 유닛(검색엔진 등)을 내립니다. 조용해지면 되돌립니다. 끝나거나 죽어도 멈춘 것을 풉니다. |
@@ -48,6 +48,11 @@ klaw-queue --name "check.sh #123" --mem 12G -- scripts/check.sh
 klaw-queue --no-wait -- scripts/check.sh   # 지금 자리가 없으면 기다리지 않고 75 로 끝냄
 klaw-queue --exclusive -- ./bench.sh       # 시간을 재는 일: 혼자 돌림
 klaw-queue --name "corpus develop" --elastic 16G -- python3 ksem/kbuild.py full ... --jobs 12   # 줄 상태에 따라 16G~상한
+klaw-queue --bypass --mem 4G --name "긴급 핫픽스" -- ./hotfix.sh     # 긴급 바이패스: 대기·슬롯·.pause 우회 즉시 실행(필요 시 저우선순위 선점)
+klaw-queue --lane background --prio 9 -- ./backup.sh                 # 백그라운드 레인: 유휴 자원 활용, 긴급 작업 시 선점 가능
+klaw-queue --status --json                                           # OS 전반 텔레메트리(PSI·Load·디스크·슬롯·회수가능 메모리) JSON 출력
+klaw-queue --rebalance                                               # 실행 중인 작업들의 예약/몫을 즉시 동적 재조정
+klaw-queue --pause "점검 중" / klaw-queue --resume                    # 일반 큐 일시정지/재개 (바이패스는 통과)
 ```
 
 ### 무엇을 겹쳐 돌리나 (#241)

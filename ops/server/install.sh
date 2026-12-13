@@ -15,7 +15,7 @@ if [ "${1:-}" = "--uninstall" ]; then
         "$BIN/klaw-janitor" "$BIN/klaw-status"
   systemctl --user disable klaw-rc.service 2>/dev/null || true
   rm -f "$UNITS/klaw-health.timer" "$UNITS/klaw-health.service" "$UNITS/klaw-rc.service" \
-        "$BIN/klaw-health" "$BIN/klaw-rc-start" "$BIN/klaw-queue"
+        "$BIN/klaw-health" "$BIN/klaw-rc-start" "$BIN/klaw-queue" "$BIN/klaw-queue-rs"
   systemctl --user disable --now klaw-psi-guard.service 2>/dev/null || true
   systemctl --user disable --now klaw-queue-board.service 2>/dev/null || true
   rm -f "$UNITS/klaw-queue-board.service" "$BIN/klaw-queue-board"
@@ -38,6 +38,11 @@ install -m 644 "$HERE/systemd/klaw-rc.service" "$HERE/systemd/klaw-health.servic
 # klaw-queue 는 모든 계정이 같은 잠금을 쓰도록 팀 공용 폴더의 사본(옆에 queue.env)을 가리키는 링크일 수 있다.
 # 링크면 덮어쓰지 않는다(덮어쓰면 queue.env 를 못 찾아 잠금 없이 끝난다).
 [ -L "$BIN/klaw-queue" ] || install -m 755 "$HERE/bin/klaw-queue" "$BIN/"
+if command -v cargo >/dev/null 2>&1 && [ -f "$HERE/klaw-queue-rs/Cargo.toml" ]; then
+  (cd "$HERE/klaw-queue-rs" && cargo build --release --quiet) && \
+    install -m 755 "$HERE/klaw-queue-rs/target/release/klaw-queue" "$BIN/klaw-queue-rs" || \
+    echo "경고: klaw-queue-rs 빌드에 실패해 Python klaw-queue 를 사용합니다"
+fi
 if [ ! -e "$CFG/rc.env" ]; then
   printf 'RC_DIR=%s\nRC_TMUX=klaw-rc\nRC_ARGS=\n' "${RC_DIR:-$PWD}" > "$CFG/rc.env"
   echo "만듦: $CFG/rc.env (RC_DIR 을 확인하세요)"

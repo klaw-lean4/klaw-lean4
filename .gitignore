@@ -15,3 +15,4 @@ site/_site/
 site/.jekyll-cache/
 site/assets/img/logo.svg
 site/assets/img/banner-*.svg
+ops/server/klaw-queue-rs/target/
