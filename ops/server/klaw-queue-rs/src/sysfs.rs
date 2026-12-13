@@ -27,6 +27,83 @@ extern "C" {
     fn getuid() -> u32;
     fn getpid() -> i32;
     fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    fn inotify_init1(flags: i32) -> i32;
+    fn inotify_add_watch(fd: i32, pathname: *const i8, mask: u32) -> i32;
+    fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+    fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
+    fn close(fd: i32) -> i32;
+}
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+const IN_NONBLOCK: i32 = 0o4000;
+const IN_CLOEXEC: i32 = 0o2000000;
+const IN_CLOSE_WRITE: u32 = 0x0000_0008;
+const IN_MOVED_TO: u32 = 0x0000_0080;
+const IN_CREATE: u32 = 0x0000_0100;
+const POLLIN: i16 = 0x0001;
+
+/// Linux inotify 기반 디렉터리 이벤트 감시기 (#243).
+pub struct InotifyWatcher {
+    fd: i32,
+}
+
+impl InotifyWatcher {
+    pub fn new(dir: &Path) -> Option<Self> {
+        let cstr = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
+        let fd = unsafe { inotify_init1(IN_NONBLOCK | IN_CLOEXEC) };
+        if fd < 0 {
+            return None;
+        }
+        let wd = unsafe {
+            inotify_add_watch(
+                fd,
+                cstr.as_ptr(),
+                IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE,
+            )
+        };
+        if wd < 0 {
+            unsafe {
+                close(fd);
+            }
+            return None;
+        }
+        Some(Self { fd })
+    }
+
+    pub fn wait_ms(&self, timeout_ms: i32) -> bool {
+        let mut pfd = PollFd {
+            fd: self.fd,
+            events: POLLIN,
+            revents: 0,
+        };
+        let n = unsafe { poll(&mut pfd as *mut PollFd, 1, timeout_ms) };
+        if n > 0 && (pfd.revents & POLLIN) != 0 {
+            let mut buf = [0u8; 4096];
+            loop {
+                let r = unsafe { read(self.fd, buf.as_mut_ptr() as *mut std::ffi::c_void, buf.len()) };
+                if r <= 0 {
+                    break;
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for InotifyWatcher {
+    fn drop(&mut self) {
+        unsafe {
+            close(self.fd);
+        }
+    }
 }
 
 static RECEIVED_SIGNAL: AtomicI32 = AtomicI32::new(0);
