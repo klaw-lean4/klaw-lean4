@@ -3,11 +3,14 @@
 import contextlib, io, os, subprocess, sys, tempfile, shutil
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-BIN = os.path.join(ROOT, "rust", "klaw-xml", "target", "release", "klaw-xml")
+BIN = next((p for p in (
+    os.path.join(ROOT, "rust", "target", "release", "klaw-xml"),
+    os.path.join(ROOT, "rust", "klaw-xml", "target", "release", "klaw-xml"),
+) if os.access(p, os.X_OK)), "")
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import compare_build
 
-if not os.access(BIN, os.X_OK):
+if not BIN:
     print("skip: rust/klaw-xml 이 빌드되지 않음")
     sys.exit(0)
 tmp = tempfile.mkdtemp(prefix="krxml-")
@@ -15,7 +18,7 @@ try:
     for s in ("sample", "sample_ext"):
         src = os.path.join(HERE, "samples", s)
         outs = {}
-        for tag, env in (("py", {"KLAW_RUST_XML": ""}), ("rs", {"KLAW_RUST_XML": "1"})):
+        for tag, env in (("py", {"KLAW_RUST": "", "KLAW_RUST_XML": ""}), ("rs", {"KLAW_RUST": "", "KLAW_RUST_XML": "1"})):
             outs[tag] = os.path.join(tmp, f"{tag}-{s}")
             r = subprocess.run([sys.executable, os.path.join(ROOT, "ksem", "klawc.py"), "all", "--raw", src, "--out", outs[tag], "--jobs", "2"],
                                env={**os.environ, **env}, capture_output=True, text=True)

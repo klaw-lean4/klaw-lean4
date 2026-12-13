@@ -1792,14 +1792,37 @@ def _find_rust_bin(crate, exe):
     return None
 
 def rust_stages():
-    """{단계: {실행 파일 이름: 경로}}. 환경변수 KLAW_RUST, KLAW_RUST_XML 을 읽는다. 잘못된 이름이나 없는 실행 파일은 멈춘다."""
-    v = os.environ.get("KLAW_RUST", "").strip()
-    names = [x.strip() for x in v.split(",") if x.strip()]
+    """{단계: {실행 파일 이름: 경로}}. 환경변수 KLAW_RUST, KLAW_RUST_XML 을 읽는다.
+    KLAW_RUST 가 환경변수에 없으면(기본) rust/target/release 에 all 단계 실행 파일이 모두 있을 때 Rust(all)를 쓴다.
+    KLAW_RUST="" / "0" / "none" 이면 순수 파이썬을 쓴다. 명시적으로 켠 단계의 실행 파일이 없으면 멈춘다."""
+    x = os.environ.get("KLAW_RUST_XML", "").strip()
+    if "KLAW_RUST" not in os.environ:
+        if x in ("", "0"):
+            auto = {}
+            ok = True
+            for st in (k for k in RUST_STAGES if k not in RUST_OPT_IN):
+                auto[st] = {}
+                for crate, exe in RUST_STAGES[st]:
+                    p = _find_rust_bin(crate, exe)
+                    if not p:
+                        ok = False
+                        break
+                    auto[st][exe] = p
+                if not ok:
+                    break
+            if ok:
+                return auto
+        v = ""
+    else:
+        v = os.environ.get("KLAW_RUST", "").strip()
+    if v.lower() in ("0", "none"):
+        v = ""
+    names = [t.strip() for t in v.split(",") if t.strip()]
     if "all" in names:
-        names = [x for x in RUST_STAGES if x not in RUST_OPT_IN] + [x for x in names if x in RUST_OPT_IN]
-    bad = [x for x in names if x not in RUST_STAGES]
+        names = [t for t in RUST_STAGES if t not in RUST_OPT_IN] + [t for t in names if t in RUST_OPT_IN]
+    bad = [t for t in names if t not in RUST_STAGES]
     if bad:
-        sys.exit(f"KLAW_RUST={v}: 모르는 단계 {', '.join(bad)} (쓸 수 있는 것: {', '.join(RUST_STAGES)}, all)")
+        sys.exit(f"KLAW_RUST={v}: 모르는 단계 {', '.join(bad)} (쓸 수 있는 것: {', '.join(RUST_STAGES)}, all, 0)")
     out = {}
     for st in names:
         out[st] = {}
@@ -1809,7 +1832,6 @@ def rust_stages():
                 expected = os.path.join(_RUST_ROOT, "target", "release", exe + (".exe" if os.name == "nt" else ""))
                 sys.exit(f"KLAW_RUST={v}: {st} 단계의 실행 파일이 없습니다 ({expected}). rust/ 에서 cargo build --release 를 먼저 하세요")
             out[st][exe] = path
-    x = os.environ.get("KLAW_RUST_XML", "").strip()
     if x not in ("", "0"):
         path = _find_rust_bin("klaw-xml", "klaw-xml") if x == "1" else x
         if not path or not (os.path.isfile(path) and (os.name == "nt" or os.access(path, os.X_OK))):
@@ -1860,9 +1882,12 @@ def _parse_xml_rust(bin_path, tasks, jobs, tmp_dir):
     - JSON 에는 튜플이 없으므로 fine_text.paras 의 (번호, 본문) 짝을 튜플로 되돌린다."""
     import subprocess, tempfile
     groups = {}
-    for f, is_ctx, part in tasks:
-        groups.setdefault((bool(is_ctx), part), []).append(f)
-    for (is_ctx, part), files in groups.items():
+    for f, is_ctx, part, doc in tasks:
+        if doc and not is_ctx:
+            yield _parse_xml_task((f, is_ctx, part, doc))
+        else:
+            groups.setdefault((bool(is_ctx), part, doc), []).append(f)
+    for (is_ctx, part, doc), files in groups.items():
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".lst", dir=tmp_dir, delete=False) as lf:
             lf.write("".join(f + "\n" for f in files))
         try:
@@ -1880,7 +1905,7 @@ def _parse_xml_rust(bin_path, tasks, jobs, tmp_dir):
                         raise RuntimeError(f"klaw-xml 출력 순서가 입력과 다릅니다: {f} != {files[n]}")
                     n += 1
                     if err is not None or l is None:
-                        yield _parse_xml_task((f, is_ctx, part))
+                        yield _parse_xml_task((f, is_ctx, part, doc))
                         continue
                     for a in l["articles"]:
                         ft = a.get("fine_text")
@@ -2225,7 +2250,7 @@ def _resolve_rust(b):
 
 def stage_resolve(b):
     """[2 resolve] 인용 링커. 다음 실행이 증분 판정에 쓸 state(원문 해시, 인용 간선)도 여기서 만든다."""
-    if "resolve" in b.rust:
+    if "resolve" in b.rust and not b.doc:
         b.refs, b.deleg, b.junyong = _resolve_rust(b)
     else:
         b.refs, b.deleg, b.junyong = resolve(b.laws, b.jobs)
@@ -2259,7 +2284,7 @@ def _check_rust(b):
     b.refs 로 삼는다(junyong 은 같은 dict 객체가 되게 refs 안의 자리로 다시 잇는다). b.ok 는 만들지 않고 건수만 돌려준다.
     알려진 차이: 준용 순환(junyongCycle)의 차례와 law·art 는 파이썬이 set 차례(PYTHONHASHSEED)를 따르므로 실행마다 다르다(#206)."""
     d = _rust_dir(b)
-    if b.rust_resolve:
+    if b.rust_resolve and os.path.isdir(b.rust_resolve):
         refs_p, deleg_p, annex_p = (os.path.join(b.rust_resolve, n) for n in ("refs.jsonl", "deleg.jsonl", "annex.jsonl"))
         jidx = b.junyong_idx
     else:
@@ -2397,7 +2422,7 @@ def stage_tables(b):
     import ktax, kequiv, kcap, kmirror, kamend_impact, kquorum, kdeleg
     laws, wif = b.laws, (None if b.a.no_lean else write_if_changed)
     if "tables" in b.rust:
-        return _tables_rust(b, kcap, wif)
+        return _tables_rust(b, kcap, kdeleg, kquorum, wif)
     tabs, tmods, tst = ktax.run(laws, b.out, wif)
     b.mods += tmods
     eqs, emods = kequiv.run(tabs, b.out, wif)
@@ -2436,9 +2461,9 @@ def _fines(b, S, kfine):
     print(f"[7 fine] Rust(klaw-num)로 과태료 금액을 읽음")
     return [json.loads(x) for x in out.splitlines() if x.strip()]
 
-def _tables_rust(b, kcap, wif):
-    """stage_tables 를 klaw-tables(ktax·kequiv·kmirror, amend 로 kamend_impact)와 klaw-num caps(kcap)로. b.mods 차례(tmods, emods, cmods, mmods,
-    amods)와 출력 줄이 같다."""
+def _tables_rust(b, kcap, kdeleg, kquorum, wif):
+    """stage_tables 를 klaw-tables(ktax·kequiv·kmirror, amend 로 kamend_impact)와 klaw-num caps(kcap), kdeleg·kquorum 으로. b.mods 차례(tmods, emods, cmods, dmods, mmods,
+    amods, qmods)와 출력 줄이 같다."""
     cmd = [b.rust["tables"]["klaw-tables"], "run", "--laws", _rust_laws_jsonl(b), "--out", b.out, "--jobs", _rust_jobs(b)]
     if b.a.no_lean:
         cmd.append("--no-lean")
@@ -2458,6 +2483,9 @@ def _tables_rust(b, kcap, wif):
     b.mods += cmods
     print(f"[4c cap] 한도를 둔 위임 {len(cps)}쌍 대조, 한도 위반 {sum(not c['ok'] for c in cps)}"
           + (" (짝짓지 못함: " + ", ".join(f"{k} {v}" for k, v in sorted(cwhy.items())) + ")" if cwhy else ""))
+    drs, dwhy, dmods = kdeleg.run(b.laws, b.out, wif, b.a.date)
+    b.mods += dmods
+    print(kdeleg.summary(drs, dwhy))
     b.mods += s["mmods"]
     mst = Counter(s["mirror"])
     print(f"[4d mirror] 국세 대응 조문 {mst['paired']}개 · 값 {mst['items']}개 대조, 어긋남 {mst['unmatched']}"
@@ -2471,6 +2499,11 @@ def _tables_rust(b, kcap, wif):
     b.mods += amods
     ac = ast["classifications"]
     print(f"[4f amend] 숫자 개정 {am['ais']}건: " + ", ".join(f"{k} {ac[k]}" for k in sorted(ac)))
+    qps, qwhy, qmods = kquorum.run(b.laws, b.out, wif)
+    b.mods += qmods
+    qrel = Counter(p["relation"] for p in qps)
+    print(f"[4e quorum] 특칙·원칙 비율 요건 {len(qps)}짝 대조: " + ", ".join(f"{k} {qrel[k]}" for k in ("same", "wider", "narrower", "apart"))
+          + (" (읽지 못함: " + ", ".join(f"{k} {v}" for k, v in sorted(qwhy.items()) if k != "outOfScope") + f"; 범위 밖 {qwhy['outOfScope']})" if qwhy else ""))
     tst, tg = s["tax"], s["tax_grades"]
     print(f"[4b tax] 누진 구간표 {tst['tables']}개 중 {tst['read']}개 형식화 ({tst['rows']}행, 못 읽은 행 {tst['row_failed']}), "
           f"결함 {tst['faults']}" + (": " + ", ".join(f"{k} {v}" for k, v in tg) if tg else ""))
@@ -2548,6 +2581,9 @@ def stage_sem(b):
     if "sem" in b.rust:
         rep, cached, npj, nerr = _sem_rust(b, S)
         print(f"[5b junyong] 치환을 갖춘 준용 {npj}건의 규범을 호출 지점으로 옮김")
+        if b.norms_from:
+            next_ = S.import_norms(b.norms_from, b.out)
+            print(f"[5c norms] 법령 빌드에서 같은 비교 열쇠의 규범 {next_['norm']}개, 수치 {next_['qty']}개, 정의 {next_['def']}개를 함께 봄")
         _print_sem(b, rep, cached, nerr, t0)
         return
     chains = S.delegation_chains(laws, b.refs)

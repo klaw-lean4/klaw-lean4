@@ -320,8 +320,8 @@ def _find_driver_bin():
 
 def rust_driver():
     """klawc.py all 대신 Rust 구동기(rust/klaw-build)를 쓸지 (#180). 쓰면 실행 파일 경로, 아니면 None.
-    KLAW_DRIVER=rust 면 늘 쓰고(없으면 멈춤), python 이면 쓰지 않는다. 비어 있으면 KLAW_RUST 에 all 이 있고
-    실행 파일이 있을 때만 쓴다(구동기는 모든 단계를 Rust 로 돌리므로 KLAW_RUST=all 과 같은 출력)."""
+    기본은 Rust 구동기가 빌드되어 있으면 쓴다. KLAW_DRIVER=rust 면 늘 쓰고(없으면 멈춤),
+    KLAW_DRIVER=python 이거나 KLAW_RUST 가 명시적으로 꺼져 있으면(빈 값·0·none) 파이썬을 쓴다."""
     mode = os.environ.get("KLAW_DRIVER", "").strip()
     if mode not in ("", "rust", "python"):
         raise SystemExit(f"KLAW_DRIVER={mode}: rust 또는 python 이어야 합니다")
@@ -332,8 +332,9 @@ def rust_driver():
         if not drv:
             raise SystemExit("KLAW_DRIVER=rust: 실행 파일이 없습니다. rust/ 에서 cargo build --release 를 먼저 하세요")
         return drv
-    names = [x.strip() for x in os.environ.get("KLAW_RUST", "").split(",")]
-    return drv if "all" in names and drv else None
+    if "KLAW_RUST" in os.environ and os.environ.get("KLAW_RUST", "").strip().lower() in ("", "0", "none"):
+        return None
+    return drv
 
 
 def klawc_cmd(raw, out, a, context=(), extra=(), driver=None):

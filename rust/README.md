@@ -19,17 +19,19 @@
 | `shards` | `klaw-emit shards` | `stage_shards` |
 | (구동기) | `klaw-build` | `klawc.py all` 의 `run_build`·`Build`·단계 사이 이음. `kbuild.py full`·`slice` 가 `KLAW_RUST=all` 이면 씀(`KLAW_DRIVER=rust`·`python`) |
 
-## 빌드에서 켜기
+## 빌드에서 쓰기 (기본값: Rust)
 
 ```bash
-(cd rust && cargo build --release -j 2)                             # 워크스페이스 전체 빌드 (rust/target/release/)
-KLAW_RUST=all python3 ksem/klawc.py all --raw … --out OUT          # 모든 Rust 단계
-KLAW_RUST=resolve,norm_checks python3 ksem/klawc.py all …          # 고른 단계만
+cargo build --manifest-path rust/Cargo.toml --release -j 2           # 워크스페이스 전체 빌드 (rust/target/release/)
+python3 ksem/klawc.py all --raw … --out OUT                          # 기본으로 모든 Rust 단계 사용
+python3 ksem/kbuild.py full --snap … --out OUT                       # 기본으로 klaw-build Rust 구동기 사용
+KLAW_RUST=0 KLAW_DRIVER=python python3 ksem/kbuild.py full …         # 순수 파이썬으로 강제 실행
+KLAW_RUST=resolve,norm_checks python3 ksem/klawc.py all …            # 고른 단계만 Rust
 ```
 
-- `KLAW_RUST` 는 쉼표로 가른 단계 이름 또는 `all` 입니다. 비어 있으면 모두 파이썬입니다(기본).
-  `all` 에는 `sem` 이 들지 않습니다(klaw-sem 을 두 번 부르고 그 사이에 명사구 표를 kiwipiepy 로 따로 만들어,
-  law+admrul 표본에서 파이썬과 비슷하고 `sem_front` 를 쓴 `all` 보다 느림). 함께 쓰려면 `all,sem`.
+- `rust/target/release/`에 실행 파일이 빌드되어 있으면 `KLAW_RUST`·`KLAW_DRIVER`를 따로 주지 않아도 **기본으로 Rust**를 씁니다.
+  `KLAW_RUST=0`(또는 `none`·빈 값 `""`)과 `KLAW_DRIVER=python`으로 순수 파이썬 실행으로 전환할 수 있습니다.
+  `all` 에는 `sem` 이 들지 않습니다(`klaw-build` 구동기는 `klaw-sem`을 직접 씀). `klawc.py`에서 `klaw-sem`까지 켜려면 `KLAW_RUST=all,sem`.
 - `KLAW_RUST_XML=1` 은 `parse` 의 옛 이름입니다. `1` 이 아닌 값은 `klaw-xml` 실행 파일 경로입니다.
 - 실행 파일은 워크스페이스 `rust/target/release/<이름>` 을 먼저 찾고, 없으면 `rust/<크레이트>/target/release/<이름>` 에서 찾습니다. 켠 단계의 실행 파일이 없거나 이름을 모르면
   파이썬으로 돌아가지 않고 멈춥니다.
