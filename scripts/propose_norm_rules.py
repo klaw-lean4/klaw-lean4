@@ -111,7 +111,10 @@ def ask(texts, model, cache):
     p = os.path.join(cache, key + ".json")
     if os.path.exists(p):
         return json.load(open(p, encoding="utf-8"))
-    req = urllib.request.Request(os.environ["OPENAI_BASE_URL"].rstrip("/") + "/chat/completions", data=json.dumps({
+    base_url = os.environ.get("OPENAI_BASE_URL", "").strip()
+    if not base_url:
+        raise SystemExit("[propose] OPENAI_BASE_URL 환경변수가 설정되지 않았습니다")
+    req = urllib.request.Request(base_url.rstrip("/") + "/chat/completions", data=json.dumps({
         "model": model, "temperature": 0, "seed": 42, "max_tokens": 4000, "messages": [{"role": "user", "content": body}],
         "response_format": {"type": "json_schema", "json_schema": {"name": "rules", "schema": SCHEMA, "strict": True}},
     }).encode(), headers={"Content-Type": "application/json", "Authorization": "Bearer " + os.environ.get("OPENAI_API_KEY", "")})
@@ -204,6 +207,8 @@ def propose(a):
                 x, src = hints[k][0]
                 f.write(json.dumps({**x, "by": "vocab", "src": {q: src[q] for q in ("law", "art", "text")}}, ensure_ascii=False) + "\n")
         return 0
+    if not os.environ.get("OPENAI_BASE_URL", "").strip():
+        raise SystemExit("[propose] OPENAI_BASE_URL 환경변수가 설정되지 않았습니다")
     ask_from = fs if a.all else picked
     fs = ask_from[: a.limit] if a.limit else ask_from
     batches = [fs[i:i + a.batch] for i in range(0, len(fs), a.batch)]
@@ -240,8 +245,11 @@ def _try(task):
     knorm.TABLE = knorm.Table([], [rule]) if "noun" in rule else knorm.Table([rule])
     out = []
     for text, unit, count in texts:
-        res = [ksem.analyze_item(text)[1]] if unit in ("item", "mok") and ksem.analyze_item(text)[0] else \
-            [] if unit in ("item", "mok") else ksem.analyze_text(text)
+        if unit in ("item", "mok"):
+            ok_i, r_i = ksem.analyze_item(text)
+            res = [r_i] if ok_i else []
+        else:
+            res = ksem.analyze_text(text)
         if res and all(r.get("ok", True) for r in res) and any(r.get("norm") for r in res):
             out.append((text, count, sorted({i.get("mod") for r in res for i in r.get("ir", [])})))
     return name(rule), out

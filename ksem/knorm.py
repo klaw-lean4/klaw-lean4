@@ -61,7 +61,7 @@ _AMBIG_RX = re.compile(r"(?:안|지|데|바|대로|만큼|뿐|간|시|듯|차|�
 
 def edits(find, to):
     """띄어쓰기가 달라진 곳: ('띔'|'붙임', 왼쪽 어절, 오른쪽 어절)."""
-    out, a, b = [], find.split(" "), to.split(" ")
+    a, b = find.split(" "), to.split(" ")
     cuts = lambda ws: {len(fold("".join(ws[:i]))): (ws[i - 1], ws[i]) for i in range(1, len(ws))}
     ca, cb = cuts(a), cuts(b)
     return [("띔", *cb[k]) for k in sorted(cb.keys() - ca.keys())] + [("붙임", *ca[k]) for k in sorted(ca.keys() - cb.keys())]
@@ -89,7 +89,7 @@ def _article(kind, x, y):
         if _AMBIG_RX.match(y) or _ONLY_JOSA_RX.match(y) or _VERB_RX.match(y):
             return None
         return "맞춤법 제2항", (x, y)                                   # 낱말은 띄어 쓴다
-    if len(x) > 1 and _ONLY_JOSA_RX.match(y):
+    if x and _ONLY_JOSA_RX.match(y):
         return "맞춤법 제41항", (x,)
     if x == "아니" and re.match(r"[하한할함]", y):
         return "정비기준 아니하다", ()

@@ -19,7 +19,7 @@ for f, t in (("할 수 없다", "할 수 있다"), ("아니한다", "한다"), (
     assert knorm.why_not(f, t), (f, t)
 # 띄어쓰기 규칙은 어문 규범의 조항으로 설명돼야 한다
 for f, t, b in (("신고하여야한다", "신고하여야 한다", "맞춤법 제47항"), ("하지아니한다", "하지 아니한다", "맞춤법 제47항"), ("할수 있다", "할 수 있다", "맞춤법 제42항"),
-                ("신청한자는", "신청한 자는", "맞춤법 제42항"), ("법인또는", "법인 또는", "맞춤법 제45항"), ("사업자 는", "사업자는", "맞춤법 제41항"),
+                ("신청한자는", "신청한 자는", "맞춤법 제42항"), ("법인또는", "법인 또는", "맞춤법 제45항"), ("사업자 는", "사업자는", "맞춤법 제41항"), ("법 은", "법은", "맞춤법 제41항"),
                 ("기간내에", "기간 내에", "정비기준 중·내·외·전·후"), ("물품이외에는", "물품 이외에는", "정비기준 중·내·외·전·후"), ("아니된다", "아니 된다", "정비기준 아니 된다"), ("아니 하다", "아니하다", "정비기준 아니하다"),
                 ("허가하 여", "허가하여", "맞춤법 제2항 한 낱말")):
     assert knorm.basis(f, t) == [b] and knorm.why_not(f, t) is None, (f, t, knorm.basis(f, t), knorm.why_not(f, t))
@@ -94,6 +94,17 @@ with tempfile.TemporaryDirectory() as td:
                           + [row("주식의 분할 또는 병합", False, "item"), row("회사의 분할 또는 합병", False, "item"),
                              row("회사의 즉시 또는 합병", False, "item"), row("회사의 즉시 또는 병합", False, "item")]) + "\n")
     a = ("--build", build, "--work", work)
+    # OPENAI_BASE_URL 누락 시 KeyError 대신 SystemExit 으로 명확히 종료
+    saved_url = os.environ.pop("OPENAI_BASE_URL", None)
+    try:
+        try:
+            run("propose", *a, "--batch", "8", "--parallel", "1")
+            assert False, "expected SystemExit when OPENAI_BASE_URL is missing"
+        except SystemExit as e:
+            assert "OPENAI_BASE_URL" in str(e), e
+    finally:
+        if saved_url is not None:
+            os.environ["OPENAI_BASE_URL"] = saved_url
     Fake.answers[:] = ['{"nouns": ["분할", "지어낸말"], "rules": [{"find": "분할 또는", "to": "분할없는"', ""]
     rc, out = run("propose", *a, "--batch", "8", "--parallel", "1")
     assert rc == 1 and "답을 못 받은 묶음 1" in out and not os.listdir(os.path.join(work, "answers")), out   # 잘린 답
