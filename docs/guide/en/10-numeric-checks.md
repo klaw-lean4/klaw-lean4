@@ -4,8 +4,8 @@ order: 10
 lang: en
 title: Numeric Checks
 summary: How klaw verifies numeric intervals, fine ceilings, deadline contradictions, progressive brackets, delegation caps, and traces fine-table ceilings to individual rows.
-updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+updated: 2026-12-12
+basis_commit: eca5ec6
 sources:
   - ksem/ksemcheck.py
   - ksem/kfine.py
@@ -18,6 +18,8 @@ sources:
   - lean/KLawC/Core/Farkas.lean
   - lean/KLawC/Core/Bracket.lean
   - lean/KLawC/Core/Cap.lean
+  - ksem/kquorum.py
+  - lean/KLawC/Core/Quorum.lean
 keywords:
   - numeric mismatch
   - interval
@@ -60,6 +62,12 @@ Phrases like "d days before e1, do e2" (`e2 - e1 ≤ -d`), "within d days from e
 
 For boxed tax/rate tables in article bodies, `ktax.py` checks: (1) `adjacent` (previous upper = next lower, boundary belongs to exactly one row; failure = `bracketGap`, Grade A), and (2) `agreeAt` (both formulas give the same scaled value at the boundary; failure = `bracketJump`, Grade M). Cross-multiplication via `Row.scaled` avoids division.
 
+The same structure written as numbered items is read too, e.g. Article 2(1) of 「민사소송 등 인지법」, the stamp-duty Act for civil litigation ("1. if the value of the claim is less than 10 million won, the value multiplied by 50/10,000; 2. if it is 10 million won or more and less than 100 million won, the value multiplied by 45/10,000 plus 5,000 won; …"). A paragraph qualifies when every item reads "the ⟨subject⟩ is A won or more and less than B won: ⟨value⟩" with the same subject (an alias defined in the first item counts as the same). Items with another comparison or a proviso before the range are not brackets. If any item multiplies the subject amount by a rate, every item must parse as a row and both checks apply; otherwise the table is a step table (flat amounts, rates, sentences, instalment counts, periods) and only `adjacent` is checked. Item tables carry `form: "items"` and step tables `step: true` in `brackets.jsonl`.
+
 ## 5. Delegation Caps (`kcap.py`, `Core/Cap.lean`)
 
 Pairs `"prescribed by Presidential Decree within cap W"` in an Act with `"prescribed by Presidential Decree means V"` in the Decree (same kind: ratio or KRW). Lean cross-multiplies `(vn/vd)` vs `(cn/cd)` via `Item.within`, proving `kept_ok` (`all_ok`) or `over_k` (`over_upper` / `under_lower`).
+
+## 6. Special-rule vs. general-rule vote and holding ratios (`kquorum.py`, `Core/Quorum.lean`)
+
+When a provision says "notwithstanding Article N" and sets a different ratio (e.g. two-thirds of members present instead of a majority), both requirements are read as integer linear inequalities over member, attendance, vote and share counts, with disjunctions for "or with the consent of all shareholders". Lean proves one of same / wider / narrower / apart: implications via Farkas multipliers (`covers_sound`), non-implications via a concrete witness checked by `decide`. Only the numeric requirement is compared; a unit with an attendance or vote condition that cannot be read is skipped and counted.

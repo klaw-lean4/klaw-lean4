@@ -1,0 +1,18 @@
+# 결과 표 머리와 코퍼스 이름의 영어 이름 (#216). 한국어 머리가 바뀌면 여기에 없는 열은 한국어로 보인다.
+headers:
+  "코퍼스": Corpus
+  "법령": Laws
+  "유효 인용 / 전체": Valid citations / all
+  "원문 왕복": Round-trip
+  "IR 파싱": Sentence IR
+  "구조 신호(A)": Structural signals (A)
+  "충돌 후보": Conflict candidates
+  "해소 쌍": Resolved pairs
+  "수치 충돌": Numeric conflicts
+  "정의 충돌": Definition conflicts
+  "위임 미이행 후보(M)": Unfulfilled delegation (M)
+  "법률유보 후보": Statutory reservation candidates
+  "Lean 감사 선언(실행 합계)": Lean declarations audited (sum over runs)
+corpora:
+  "법령·행정규칙": Statutes and administrative rules
+  "자치법규": Local ordinances and rules

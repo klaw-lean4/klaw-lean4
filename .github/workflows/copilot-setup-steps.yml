@@ -1,0 +1,27 @@
+# Copilot cloud agent 가 작업 전에 돌리는 준비 단계 (#292).
+# 팀 서버의 Copilot 전용 러너(작업마다 새 컨테이너, 메모리·CPU 상한)에서 돈다. 이미지에 Lean 툴체인이 들어 있다.
+name: "Copilot Setup Steps"
+on:
+  workflow_dispatch:
+  push:
+    paths: [.github/workflows/copilot-setup-steps.yml]
+  pull_request:
+    paths: [.github/workflows/copilot-setup-steps.yml]
+jobs:
+  copilot-setup-steps:
+    # 공개 저장소: 포크에서 온 PR 은 이 러너에서 돌리지 않는다
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, klaw-copilot]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: python deps (형태소 분석기, 버전 고정)
+        run: python3 -m pip install --user --break-system-packages -r requirements.txt
+      - name: Lean 툴체인 확인
+        run: |
+          for f in lean/lean-toolchain pilot/lean-toolchain; do
+            elan toolchain install "$(cut -d: -f2 "$f")"
+          done
+          lean --version

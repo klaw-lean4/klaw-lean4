@@ -210,12 +210,12 @@
     "en": "docs/guide/en/04-legal-reasoning.md"
    },
    "updated": {
-    "ko": "2026-12-10",
-    "en": "2026-12-10"
+    "ko": "2026-12-12",
+    "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "2d5c41d4b3e9",
-    "en": "2d5c41d4b3e9"
+    "ko": "dc4eb7039b1b",
+    "en": "dc4eb7039b1b"
    },
    "sources": [
     "docs/RIGOR.md",
@@ -226,6 +226,7 @@
     "lean/KLawC/Theories/Cover.lean",
     "lean/KLawC/Theories/DutyClash.lean",
     "lean/KLawC/Theories/Fit.lean",
+    "lean/KLawC/Theories/LocalReserve.lean",
     "lean/KLawC/Theories/Restrict.lean",
     "lean/KLawC/Theories/Specialis.lean"
    ],
@@ -320,16 +321,18 @@
     "en": "docs/guide/en/06-pipeline.md"
    },
    "updated": {
-    "ko": "2026-12-11",
-    "en": "2026-12-11"
+    "ko": "2026-12-12",
+    "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "08aab403ff3c",
-    "en": "08aab403ff3c"
+    "ko": "c39784ce8bf4",
+    "en": "c39784ce8bf4"
    },
    "sources": [
     "compiler/README.md",
     "ksem/kbuild.py",
+    "ksem/kdeleg.py",
+    "ksem/kdocs.py",
     "ksem/klawc.py",
     "ksem/ksem.py",
     "ksem/ksemcheck.py",
@@ -374,12 +377,15 @@
     "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "7e654a0ae39f",
-    "en": "7e654a0ae39f"
+    "ko": "c39784ce8bf4",
+    "en": "c39784ce8bf4"
    },
    "sources": [
     "compiler/resolve.py",
+    "ksem/kcase.py",
+    "ksem/kdocs.py",
     "ksem/klawc.py",
+    "ksem/ktrty.py",
     "ksem/merge_report.py",
     "lean/KLawC/Core/Refs.lean"
    ],
@@ -477,12 +483,12 @@
     "en": "docs/guide/en/09-norm-checks.md"
    },
    "updated": {
-    "ko": "2026-12-10",
-    "en": "2026-12-10"
+    "ko": "2026-12-12",
+    "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "2d5c41d4b3e9",
-    "en": "2d5c41d4b3e9"
+    "ko": "dc4eb7039b1b",
+    "en": "dc4eb7039b1b"
    },
    "sources": [
     "ksem/ksemcheck.py",
@@ -490,6 +496,7 @@
     "lean/KLawC/Core/Deontic.lean",
     "lean/KLawC/Theories/Cover.lean",
     "lean/KLawC/Theories/Fit.lean",
+    "lean/KLawC/Theories/LocalReserve.lean",
     "lean/KLawC/Theories/Restrict.lean",
     "lean/KLawC/Theories/Specialis.lean"
    ],
@@ -522,7 +529,7 @@
     "en": "Numeric Checks"
    },
    "summary": {
-    "ko": "수치 구간 불일치, 과태료 상한, 기한 모순(Farkas 인증서), 누진 구간표, 위임 한도 다섯 가지 수치 검사와 별표 과태료의 행별 근거 추적을 설명합니다.",
+    "ko": "수치 구간 불일치, 과태료 상한, 기한 모순(Farkas 인증서), 누진 구간표, 위임 한도, 특칙·원칙 비율 요건 여섯 가지 수치 검사와 별표 과태료의 행별 근거 추적을 설명합니다.",
     "en": "How klaw verifies numeric intervals, fine ceilings, deadline contradictions, progressive brackets, delegation caps, and traces fine-table ceilings to individual rows."
    },
    "files": {
@@ -530,25 +537,27 @@
     "en": "docs/guide/en/10-numeric-checks.md"
    },
    "updated": {
-    "ko": "2026-12-10",
-    "en": "2026-12-10"
+    "ko": "2026-12-12",
+    "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "2d5c41d4b3e9",
-    "en": "2d5c41d4b3e9"
+    "ko": "eca5ec6",
+    "en": "eca5ec6"
    },
    "sources": [
     "ksem/analysis.py",
     "ksem/karith.py",
     "ksem/kcap.py",
     "ksem/kfine.py",
+    "ksem/kquorum.py",
     "ksem/ksemcheck.py",
     "ksem/ktax.py",
     "lean/KLawC/Core/Arith.lean",
     "lean/KLawC/Core/Bracket.lean",
     "lean/KLawC/Core/Cap.lean",
     "lean/KLawC/Core/Farkas.lean",
-    "lean/KLawC/Core/Fine.lean"
+    "lean/KLawC/Core/Fine.lean",
+    "lean/KLawC/Core/Quorum.lean"
    ],
    "keywords": {
     "ko": [
@@ -591,8 +600,8 @@
     "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "7e654a0ae39f",
-    "en": "7e654a0ae39f"
+    "ko": "eca5ec68aff8",
+    "en": "eca5ec68aff8"
    },
    "sources": [
     "lean/KLawC.lean",
@@ -603,11 +612,13 @@
     "lean/KLawC/Core/Bracket.lean",
     "lean/KLawC/Core/Calendar.lean",
     "lean/KLawC/Core/Cap.lean",
+    "lean/KLawC/Core/Deleg.lean",
     "lean/KLawC/Core/Deontic.lean",
     "lean/KLawC/Core/Farkas.lean",
     "lean/KLawC/Core/Fine.lean",
     "lean/KLawC/Core/Level.lean",
     "lean/KLawC/Core/OpenTexture.lean",
+    "lean/KLawC/Core/Period.lean",
     "lean/KLawC/Core/Readings.lean",
     "lean/KLawC/Core/Refs.lean",
     "lean/KLawC/Examples/Yaksa.lean",
@@ -707,12 +718,13 @@
     "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "7e654a0ae39f",
-    "en": "7e654a0ae39f"
+    "ko": "c39784ce8bf4",
+    "en": "c39784ce8bf4"
    },
    "sources": [
     "docs/REVIEW.md",
     "ksem/kbuild.py",
+    "ksem/kdeleg.py",
     "ksem/klawc.py",
     "ksem/ksemcheck.py",
     "ksem/merge_report.py",
@@ -905,12 +917,12 @@
     "en": "docs/guide/en/17-quickstart-and-ops.md"
    },
    "updated": {
-    "ko": "2026-12-11",
-    "en": "2026-12-11"
+    "ko": "2026-12-12",
+    "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "08aab403ff3c",
-    "en": "08aab403ff3c"
+    "ko": "c39784ce8bf4",
+    "en": "c39784ce8bf4"
    },
    "sources": [
     "README.md",
@@ -1168,6 +1180,17 @@
    "generated-lean",
    "numeric-checks"
   ],
+  "ksem/kcase.py": [
+   "structure-checks"
+  ],
+  "ksem/kdeleg.py": [
+   "grades-and-outputs",
+   "pipeline"
+  ],
+  "ksem/kdocs.py": [
+   "pipeline",
+   "structure-checks"
+  ],
   "ksem/kfine.py": [
    "law-basics",
    "numeric-checks"
@@ -1182,6 +1205,9 @@
   ],
   "ksem/knp.py": [
    "sentence-layer"
+  ],
+  "ksem/kquorum.py": [
+   "numeric-checks"
   ],
   "ksem/ksem.py": [
    "pipeline",
@@ -1200,6 +1226,9 @@
   "ksem/ktax.py": [
    "generated-lean",
    "numeric-checks"
+  ],
+  "ksem/ktrty.py": [
+   "structure-checks"
   ],
   "ksem/merge_report.py": [
    "grades-and-outputs",
@@ -1253,6 +1282,9 @@
    "lean-kernel",
    "numeric-checks"
   ],
+  "lean/KLawC/Core/Deleg.lean": [
+   "lean-kernel"
+  ],
   "lean/KLawC/Core/Deontic.lean": [
    "glossary",
    "lean-kernel",
@@ -1275,6 +1307,12 @@
   "lean/KLawC/Core/OpenTexture.lean": [
    "lean-kernel",
    "legal-reasoning"
+  ],
+  "lean/KLawC/Core/Period.lean": [
+   "lean-kernel"
+  ],
+  "lean/KLawC/Core/Quorum.lean": [
+   "numeric-checks"
   ],
   "lean/KLawC/Core/Readings.lean": [
    "lean-kernel"
@@ -1313,6 +1351,10 @@
   "lean/KLawC/Theories/GraphCheck.lean": [
    "compiler-techniques",
    "lean-kernel"
+  ],
+  "lean/KLawC/Theories/LocalReserve.lean": [
+   "legal-reasoning",
+   "norm-checks"
   ],
   "lean/KLawC/Theories/Restrict.lean": [
    "lean-kernel",

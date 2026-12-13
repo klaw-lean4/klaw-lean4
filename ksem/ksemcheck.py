@@ -14,6 +14,7 @@ import difflib
                  단서·특칙은 기본 논리로 해소. 조건이 배타면 무모순 인증서(모든 진리값 배정 검사)를 Lean 으로.
      quantity  : 같은 (가족, 주체, 행위, 단위) 의 수치 구간이 서로소면 수치 모순 (Lean: 구간 교집합이 빔)
      typing    : 법률 아래 위계가 위임 근거 인용 없이 의무·금지를 지우면 법률유보 타입 오류 후보 (M)
+                 자치법규(조례·규칙)는 지방자치법 제28조제1항 단서·제29조대로 받는 쪽과 근거를 나누고 읽기로 남김 (#212)
      definition: 같은 가족 안에서 같은 용어를 다르게 정의 (M)
 """
 import json, os, pickle, re, sys, hashlib, glob
@@ -42,6 +43,7 @@ from kmem import Pool  # fork 전 gc.freeze (#180)
 import ksem
 import knp as _knp
 import analysis
+import kdocs
 
 # 캐시 열쇠: 문장 파서(ksem.py) 전체 + 법령 단위 분석 결과의 형식 번호. 검사 단계(7)만 고치면 캐시는 그대로 쓴다.
 # sem_law / _worker 가 내놓는 레코드 모양을 바꾸면 SEM_FORMAT 을 올릴 것.
@@ -87,6 +89,8 @@ def family_key(name):
     return n
 
 def ksem_label(r):
+    if r["art"] >= kdocs.SEC:  # 판결요지, 별표 1 같은 칸 (#258)
+        return kdocs.section_label(r["art"]) + (f" 문단 {r['para']}" if r.get("para") else "")
     s = f"제{r['art']//1000}조" + (f"의{r['art']%1000}" if r['art'] % 1000 else "")
     if r.get("para"):
         s += f" 제{r['para']}항"
@@ -290,6 +294,91 @@ BAD_SUBJ = re.compile(r"(?:해서|대해서|대하여|하려|끝나|있는|하�
 PUBLIC_SUBJ = re.compile(r"(?:장관|청장|처장|국장|과장|실장|기관의?장|기관|위원회|위원장|위원|의장|공무원|법관|판사|검사|장|대통령|국무총리|"
                          r"정부|국가|지방자치단체|시ㆍ도지사|시·도지사|시장|군수|구청장|도지사|교육감|감사원|법원|사무처|사무국|본부|센터|공단|공사)$")
 
+# 자치법규의 법률유보 (지방자치법 제28조제1항 단서, 제29조; #212). 받는 쪽 어휘 표: 행정 내부 → 수익·계약 상대방 → 주민·사인 차례로 본다.
+# 사물 주어(계획·장부·기금)는 thing 으로 빼고, 어느 표에도 없는 주어는 other: 주민으로 볼지는 읽기(otherIsResident)로 남긴다.
+# 표는 데이터다. 판정(읽기마다 단서를 지키는가)은 Lean KLawC.LocalReserve 가 한다.
+LOCAL_ADDR_OFFICIAL = re.compile(
+    r"(?:장관|청장|처장|국장|과장|실장|기관의?장|기관|위원회|위원장|위원|의장|공무원|법관|판사|검사|장|대통령|국무총리|정부|국가|"
+    r"지방자치단체|시ㆍ도지사|시·도지사|시장|군수|구청장|도지사|교육감|감사원|법원|사무처|사무국|본부|센터|공단|공사|"
+    r"의원|간사|서기|출납원|출납공무원|관리관|운용관|보호관|감사관|징수관|분임관|담당자|근무자|당직사령|사령|공무관|운전원|지출원|"
+    r"분과|협의회|협의체|자문단|심의회|회의|의회|재단|소송수행자|소송대리인|직원|인계자|인수자|권자|이사|감사|평가단|조사반|"
+    r"[시군구도읍면동리])(?:등)?$")
+LOCAL_ADDR_BENEF = re.compile(
+    r"(?:수탁자|수탁관리자|수탁기관|수탁법인|위탁받은자|대상자|보조사업자|받은자|받으려는자|받고자하는자|받는자|신청인|신청자|선정된자|합격한사람|"
+    r"합격한자|대행업자|대행자|대행기관|금고|가맹점|대행점|입주자|입주기업|임차인|회원|참여자|수상자|장학생|수혜자|입소자|운영자|운영주체|"
+    r"운영기관|계약상대자|사업시행자|허가를받은자|되려는자|되고자하는자)(?:등)?$")
+LOCAL_ADDR_RESIDENT = re.compile(
+    r"(?:주민|시민|도민|군민|구민|누구든지|누구|국민|사람|소유자|점유자|사업자|사업주|영업자|이용자|사용자|운전자|관람자|방청인|보호자|"
+    r"입장자|방문자|거주자|세대주|납세자|납세의무자|건축주|관리주체|배출자|흡연자|보행자|자)(?:등)?$")
+# 공무원도 사인도 될 수 있는 말: 어느 쪽으로도 세지 않는다 (지방공기업 '관리자', 시설 '책임자', 단체 '대표자')
+LOCAL_ADDR_AMBIG = re.compile(r"(?<!건축물)(?:관리자|책임자|대표자)(?:등)?$")
+# 사람이 아닌 주어: 단서의 대상이 아님을 확실히 아는 경우만 (thing). 모르는 주어는 other 로 두고 읽기로 남긴다 (PR #248 리뷰)
+# 꼬리에 고정: 주어의 머리 명사가 사물일 때만. "사용료를 체납한 자"는 사람이다 (PR #248 재리뷰)
+LOCAL_ADDR_THING = re.compile(r"(?:잔액|이자|기금|계획|장부|대책|회의록|사용료|수수료|의안|예산|재산|물품)(?:등)?$")
+# 불이익 처분의 상대방은 수익 상대방이 아니다 ("시정명령을 받은 자", "과태료 처분을 받은 자")
+LOCAL_ADDR_SANCTIONED = re.compile(r"(?:처분|명령|통지|고지|부과)을받은")
+
+# 주어 안 어디에 있든 쪽을 정하는 말 (꼬리만 보면 '위원 및 사무보조자'가 '…자'로, '지원받고자 하는 보호자'가 '보호자'로 간다)
+LOCAL_ADDR_OFFICIAL_IN = re.compile(r"위원|공무원|공무직|직원|위촉된|사무보조|인계|대리하는자|대리자|담당자|결재자|감사반|공용차량|소속")
+LOCAL_ADDR_BENEF_IN = re.compile(r"받고자|받으려|받은|받는|신청|응시|위탁|수탁|하고자하는|하려는")
+# 훈시 문장: 노력·협조·참여를 바라는 꼴 (구속력 있는 의무로 볼지는 읽기로 남긴다)
+LOCAL_HORTATORY = re.compile(r"노력하여야|노력해야|힘써야|협조하여야|협조해야|협력하여야|협력해야|이바지하여야|참여하여야|"
+                             r"적극(?:적으로|적인)?\s|최대한")
+_LOCAL_REF_LAW = re.compile(r"^\s*(?:「(?P<n>[^」]+)」|(?:법|영|같은\s?법|시행령|시행규칙)\s*(?:제|에))")
+_LOCAL_REF_ORD = re.compile(r"^\s*(?:조례|이\s?조례|같은\s?조례)\s*제")
+
+def local_addr(subj):
+    """자치법규 의무·금지 문장의 받는 쪽: resident · benef · official · thing · other(모름)."""
+    s = re.sub(r"[\s⟨⟩]", "", subj or "")
+    if LOCAL_ADDR_THING.search(s):
+        return "thing"
+    if s.startswith("누구"):
+        return "resident"  # "누구도"가 꼬리 '도'로 행정 내부에 가지 않게
+    if LOCAL_ADDR_SANCTIONED.search(s) and LOCAL_ADDR_RESIDENT.search(s):
+        return "resident"
+    if LOCAL_ADDR_AMBIG.search(s):
+        return "other"
+    if LOCAL_ADDR_OFFICIAL.search(s) or LOCAL_ADDR_OFFICIAL_IN.search(s):
+        return "official"
+    if LOCAL_ADDR_BENEF.search(s) or LOCAL_ADDR_BENEF_IN.search(s):
+        return "benef"
+    if LOCAL_ADDR_RESIDENT.search(s):
+        return "resident"
+    return "other"
+
+def local_law_name(n, org=""):
+    """「…」 이름이 자치법규인가: '조례'가 들었거나, 이 자치법규의 지자체 이름(원문 지자체기관명의 낱말)으로 시작한다.
+    국가 부령(「주차장법 시행규칙」, 「도로와 다른 시설의 연결에 관한 규칙」)은 법령이다 (PR #248 리뷰).
+    지자체 이름을 접두 패턴으로 추측하지 않는다: '도시 …', '군 …' 으로 시작하는 국가 법령이 있다."""
+    if "조례" in n:
+        return True
+    k = "".join(n.split())
+    return any(k.startswith(t) for t in (org or "").split() if len(t) >= 2)
+
+def local_basis(ref_texts, lv, org=""):
+    """인용 문구가 위임 근거인가. 조례(5)는 법령만(자치법규 「…조례」·「○○시 …규칙」은 아님, 국가 부령은 법령),
+    규칙(6)은 법령 또는 조례."""
+    for t in ref_texts:
+        m = _LOCAL_REF_LAW.match(t or "")
+        if m:
+            n = (m.group("n") or "").strip()
+            local = bool(n) and local_law_name(n, org)
+            if not local or lv >= 6 and "조례" in n:
+                return True
+        if lv >= 6 and _LOCAL_REF_ORD.match(t or ""):
+            return True
+    return False
+
+def local_purpose_basis(res, lv, org=""):
+    """제1조(목적)가 상위 법령을 드는가 ("「갑법」에서 위임된 사항", "「갑법」에 따라 필요한 사항").
+    이것을 조마다의 위임 근거로 볼지는 읽기(KLawC.LocalReserve.Reading.purposeDelegates)로 남긴다."""
+    for r in res:
+        if r.get("art") == 1000:
+            names = re.findall(r"「([^」]+)」", r.get("text") or "")
+            if local_basis([f"「{n}」" for n in names] + list(r.get("refs") or []), lv, org):
+                return True
+    return False
+
 ANAPH_COND = re.compile(r"^(?:이|그)\s*(?:경우|때)$")
 PARA_COND = re.compile(r"^(?:(전)항|제(\d+)항)(?:의|에\s*따른)?\s*(?:경우|때)$")
 EACH_ITEM = re.compile(r"다음\s*각\s*호")
@@ -402,13 +491,16 @@ def deadlines(law, fam, res):
 SCOPE_RX = re.compile(r"이\s*(법|영|규칙|조례|조|항|장|절)에서")
 LABEL_SUBJ = re.compile(r"^(제\d+조(?:의\d+)?제\d+호)에따른(?:자|것|사람)$")
 
-def law_records(law, res, ctx):
-    """한 법령의 결과 → 검사 레코드 (규범·수치·정의·타입 후보). 작업자 프로세스 안에서 만든다."""
+def law_records(law, res, ctx, counts=None):
+    """한 법령의 결과 → 검사 레코드 (규범·수치·정의·타입 후보). 작업자 프로세스 안에서 만든다.
+    counts: 자치법규 의무·금지 문장의 받는 쪽·근거별 수 (coverage.json local_reserve 의 분모)."""
     fam, lv = ctx["fam"], ctx["level"]
+    doc, case_atom = ctx.get("doc", ""), ctx.get("case_atom")
     exempt = defaultdict(list)
     art_basis = defaultdict(bool)
     art_refs = defaultdict(list)  # 조 안 어느 문장이든 상위·다른 법령을 인용한 문구: 위임 근거 확인용 (#45 리뷰)
     para_refs = defaultdict(list)  # 같은 것을 항 단위로: 항 자신의 인용을 먼저 본다 (#45 리뷰 2)
+    all_refs = defaultdict(list)  # 조 안의 모든 인용 문구: 자치법규 위임 근거(local_basis)용
     for r in res:
         if r.get("ok") and r.get("role") == "proviso" and r.get("ir") and r["ir"][0].get("mod") == "EXEMPT":
             ir0 = r["ir"][0]
@@ -417,6 +509,7 @@ def law_records(law, res, ctx):
             if ex_v:
                 exempt[(r["art"], r["para"], r["item"], r["sent"] - 1)].append(ex_v)
         for t in r.get("refs", []):
+            all_refs[r["art"]].append(t)
             if re.match(r"^(?:「|법\s*제|영\s*제|같은\s?법)", t.strip()):
                 art_basis[r["art"]] = True
                 art_refs[r["art"]].append(t.strip())
@@ -449,12 +542,15 @@ def law_records(law, res, ctx):
                 term = re.sub(r"\s+", "", qt.group(1))
                 uf.union(lab, term); lab2term[lab] = term
     norms, qtys, defs, typing = [], [], [], []
+    purpose = None  # 제1조 위임 선언: 자치법규 후보가 처음 나올 때 한 번 계산
     for k, r in enumerate(res):
         if not r.get("ok"):
             continue
         for ri, ir in enumerate(r.get("ir", [])):
             mod = ir.get("mod")
             if mod == "DEF" and ri == 0:
+                if case_atom:
+                    continue  # 판례의 "'갑'이란 …"은 법령의 정의 조항이 아니다 (#258)
                 # 인용 자리표시 ⟦Rn⟧ 는 원문으로 되돌린다: 「관외 승진전출자」·「관외 감찰전출자」가 같은 ⟦R0⟧ 로 묶이면 안 된다 (#3)
                 body = re.sub(r"[\s\"'“”]", "", unref(ir.get("body", ""), r.get("refs", [])))
                 # 한 단위에 정의가 둘 이상 붙은 경우(본문만 있는 조문을 통째로 읽은 것)는 건너뛴다
@@ -468,6 +564,9 @@ def law_records(law, res, ctx):
                     continue
                 sc = art_scope.get(r["art"], ("법", 0))
                 skey = "" if sc[0] in ("법", "영", "규칙", "조례") else f"{law['id']}:{r['art']}:{sc[1]}"
+                # 조약의 '네덜란드에 있어서는' 은 '네덜' 의 정의가 아니다: 낱말 가운데의 '란' 을 정의 표지로 읽은 것 (#258)
+                if law.get("doc") and not qt and re.search(re.escape(term) + r"란[가-힣]", r["text"]):
+                    continue
                 if body and not multi:
                     defs.append({"fam": fam, "term": term, "scope": sc[0], "scope_key": skey, "body": body, "law": law["id"],
                                  "law_name": law["name"], "art": r["art"], "para": r.get("para", 0), "item": r.get("item", 0),
@@ -500,7 +599,9 @@ def law_records(law, res, ctx):
             base = {"law": law["id"], "law_name": law["name"], "level": lv, "fam": fam, "art": r["art"],
                     "para": r["para"], "item": r.get("item", 0), "sent": r["sent"], "role": r["role"], "subj": subj,
                     "act": act, "obj_raw": re.sub(r"\s+", "", ir.get("obj") or "") + (act[act.index("@"):] if "@" in act else ""), "qual": qual, "text": r["text"][:300], "reading": ri, "readings": max(r.get("readings", 1), len(variants)), "truncated": bool(r.get("readings_truncated")) or ntrunc, "anaph_res": bool(r.get("anaph_res")), "folded": bool(r.get("folded")),
-                    "idx": k, "subj_heads": sheads}
+                    "idx": k, "subj_heads": sheads, **({"doc": doc} if doc else {})}
+            # 판례류의 규범은 그 문서의 사안을 전제로 한다. 사안은 형식화하지 않았으므로 원자 하나로 남긴다 (#258)
+            case_conds = [(case_atom, False)] if case_atom else []
             if ri == 0:
                 defin = bool(DEFIN_QTY.search(r["text"])) and not NONDEF_QTY.search(r["text"]) and not ir.get("conds") \
                     and r["role"] == "main"
@@ -516,7 +617,7 @@ def law_records(law, res, ctx):
                 for kind, (lo, hi, lo_o, hi_o) in (quantities_ex(r["text"]).items() if qqual is not None else ()):
                     qtys.append({**base, "subj": qsubj, "mod": mod, "kind": kind, "defin": defin,
                                  "anaph": anaph, "qqual": qqual,
-                                 "conds": sorted([list(cond_atom(unref(c, refs_r))) for c in ir.get("conds", [])]),
+                                 "conds": sorted([list(cond_atom(unref(c, refs_r))) for c in ir.get("conds", [])] + [list(c) for c in case_conds]),
                                  "lo": [lo.numerator, lo.denominator],
                                  "hi": None if hi is None else [hi.numerator, hi.denominator],
                                  "lo_open": lo_o, "hi_open": hi_o})
@@ -527,7 +628,7 @@ def law_records(law, res, ctx):
             ex_prov = exempt.get((r["art"], r["para"], r.get("orig_item", r.get("item", 0)), r["sent"]), []) if r["role"] == "main" else []
             ex_all = list(dict.fromkeys(e for e in (ex_prov + ex_inline + ex_paren) if e))
             over_all = [unref(e, refs_r) for e in ir.get("excs", []) if not INLINE_EXC_RX.search(e.strip())]
-            conds = [l for c in ir.get("conds", []) for l in cond_lits(unref(c, refs_r))]
+            conds = case_conds + [l for c in ir.get("conds", []) for l in cond_lits(unref(c, refs_r))]
             # 위임 범위 원자는 conds 에 넣지 않고 따로 둔다. 다른 비교(특별규정 등)에 끼어들지 않게 하고,
             # 위임 해소의 Lean 증명을 만들 때만 조건에 붙인다 (#44, 산림문화휴양법 제11조의4 ①/⑤)
             deleg = deleg_atoms(ir.get("args", []), refs_r) if mod in POS else []
@@ -537,12 +638,27 @@ def law_records(law, res, ctx):
                      "excs": ex_all,
                      "refs": refs_r, "art_refs": sorted(set(art_refs.get(r["art"], []))),
                      "para_refs": sorted(set(para_refs.get((r["art"], r["para"]), [])))}
-                norms.append(n)
-            if ri == 0 and lv >= 2 and mod in ("OBL", "PROH", "NOPOWER") and not art_basis[r["art"]] \
+                # 요지·회답은 문서가 인용한 법령 가족마다 넣는다(없으면 문서 안에서만). 주문은 당사자에게만 미친다 (#258)
+                fams = ctx.get("fams") if r["art"] != kdocs.ORDER else None
+                norms += [{**n, "fam": x} for x in fams] if fams else [n]
+            if ri == 0 and not doc and lv >= 5 and mod in ("OBL", "PROH", "NOPOWER") and r["art"] not in ctx.get("skip_arts", ()):
+                # 자치법규: 받는 쪽과 위임 근거를 나눠 적고, 어떤 읽기에서 단서에 걸리는 것만 후보로 낸다 (KLawC.LocalReserve)
+                addr = local_addr(subj)
+                abasis = local_basis(all_refs.get(r["art"], []), lv, law.get("org", ""))
+                if purpose is None:
+                    purpose = local_purpose_basis(res, lv, law.get("org", ""))
+                hort = bool(LOCAL_HORTATORY.search(r["text"]))
+                if counts is not None:
+                    counts[f"{addr}|{'basis' if abasis else 'purpose' if purpose else 'none'}"] += 1
+                if addr in ("resident", "benef", "other") and not abasis:
+                    typing.append({**base, "mod": mod, "rooted": bool(ctx.get("chain")), "chain": ctx.get("chain") or [],
+                                   "local": {"addr": addr, "art_basis": False, "purpose_basis": purpose, "hortatory": hort,
+                                             "all_readings": addr == "resident" and not purpose and not hort}})
+            elif ri == 0 and not doc and lv >= 2 and mod in ("OBL", "PROH", "NOPOWER") and not art_basis[r["art"]] \
                     and not PUBLIC_SUBJ.search(subj) \
                     and not r.get("refs") and r["art"] not in ctx.get("skip_arts", ()):
                 typing.append({**base, "mod": mod, "rooted": bool(ctx.get("chain")), "chain": ctx.get("chain") or []})
-    return norms, qtys, defs, typing, deadlines(law, fam, res)
+    return norms, qtys, defs, typing, [] if case_atom else deadlines(law, fam, res)
 
 # ---------------------------------------------------------------- 5. sem (작업자)
 def sem_law(law):
@@ -554,7 +670,7 @@ def sem_law(law):
         if art.get("deleted") or art.get("future"):
             continue
         a = art["code"]
-        if ksem.clean(art["text"], article=True):
+        if not art.get("no_sem") and ksem.clean(art["text"], article=True):
             for r in ksem.analyze_text(art["text"], article=True):
                 put(r, a, 0, 0, 0, "article")
         for para in art["paras"]:
@@ -579,7 +695,7 @@ def sem_law(law):
 
 def new_stats():
     return {"unit": Counter(), "level": Counter(), "mod": Counter(), "rule": Counter(), "fail": Counter(),
-            "tail": Counter(), "at": Counter(), "tags": Counter(), "ambiguous": 0, "trunc": 0, "unused_defs": 0, "use_before_def": 0, "qty_drop": 0, "examples": defaultdict(list)}
+            "tail": Counter(), "at": Counter(), "tags": Counter(), "ambiguous": 0, "trunc": 0, "unused_defs": 0, "use_before_def": 0, "qty_drop": 0, "local_reserve": Counter(), "examples": defaultdict(list)}
 
 _DEF_QT_RX = re.compile(r"^\s*(?:\d+\.\s*)?[\"“]([^\"”]{1,60})[\"”]")
 _SKIP_TITLE_RX = re.compile(r"목적|정의|시행일|적용\s*범위")
@@ -750,13 +866,17 @@ def _worker(job):
     path = os.path.join(out, "sem", f"{law['id']}.jsonl")
     try:
         res, cached = None, False
-        volatile = any(x.get("future") for x in law["articles"])  # 기준일에 따라 결과가 달라지는 법령은 캐시를 읽고 쓰지 않는다
-        try:  # 캐시: 원문 해시와 문법 버전이 같으면 이전 결과를 그대로 쓴다
+        # 기준일에 따라 결과가 달라지는 법령(volatile)은 캐시로 읽지 않는다. 그래도 이번 결과는 써 둔다:
+        # 벌칙 대상(penalty_targets)·준용 옮김(propagate_junyong)이 이 파일을 읽으므로, 안 쓰면 그 법령이 조용히 빠지거나
+        # 다른 기준일에 쓴 옛 파일이 읽힌다(#299). _meta.volatile 이 참인 파일은 다음 실행도 캐시로 쓰지 않는다.
+        volatile = any(x.get("future") for x in law["articles"])
+        try:  # 캐시: 원문 해시와 문법 버전이 같고 기준일에 매이지 않은 결과면 그대로 쓴다
             if volatile:
                 raise FileNotFoundError
             with open(path, "rb") as f:
                 meta = _loads(f.readline())
-                if meta.get("_meta") and meta.get("sha256") == law["sha256"] and meta.get("version") == VERSION:
+                if meta.get("_meta") and meta.get("sha256") == law["sha256"] and meta.get("version") == VERSION \
+                        and not meta.get("volatile"):
                     res = [_loads(l) for l in f]
                     cached = True
         except (FileNotFoundError, ValueError):
@@ -767,14 +887,16 @@ def _worker(job):
                     res = [_loads(l) for l in f]
             else:
                 res = sem_law(law)
-            if not volatile:
-                with open(path + ".tmp", "wb") as f:
-                    f.write(_dumps_bytes_line({"_meta": True, "sha256": law["sha256"], "version": VERSION}))
-                    f.writelines(_dumps_bytes_line(r) for r in res)
-                os.replace(path + ".tmp", path)
+            with open(path + ".tmp", "wb") as f:
+                f.write(_dumps_bytes_line({"_meta": True, "sha256": law["sha256"], "version": VERSION,
+                                           **({"volatile": True} if volatile else {})}))
+                f.writelines(_dumps_bytes_line(r) for r in res)
+            os.replace(path + ".tmp", path)
         q0 = QTY_DROPPED  # 모듈 카운터 delta: 이 법령의 law_records(→quantities_ex)가 버린 구간 수
-        recs = law_records(law, res, ctx)
+        lr = Counter()
+        recs = law_records(law, res, ctx, lr)
         st = _stats(law, res, ctx["level"])
+        st["local_reserve"] = dict(lr)
         st["qty_drop"] = QTY_DROPPED - q0
         st["examples"] = dict(st["examples"])
         return law["id"], st, recs, cached, None, _knp.pop_new_templates()
@@ -812,6 +934,9 @@ def shard_of(key):
     return int(hashlib.md5(key.encode()).hexdigest()[:8], 16) % NSHARD
 
 def law_ctx(l, chains=None):
+    if l.get("doc"):
+        return {"fam": l.get("fam") or l["id"], "level": l["level"], "skip_arts": set(), "chain": None,
+                "doc": l["doc"], "case_atom": l.get("case_atom"), "fams": l.get("fams")}
     skip = {a["code"] for a in l["articles"] if _SKIP_TITLE_RX.search(a.get("title", "") or "")}
     return {"fam": family_key(l["name"]) + ("@" + l["org"] if l.get("org") else ""), "level": level_of(l["kind"], l["name"]), "skip_arts": skip,
             "chain": (chains or {}).get(l["id"])}
@@ -898,7 +1023,30 @@ def propagate_junyong(laws, junyong, out, chains=None):
     return n_moved
 
 def _ctx_sig(ctx):
-    return (ctx["fam"], ctx["level"], tuple(sorted(ctx.get("skip_arts", ()))), tuple(ctx.get("chain") or ()))
+    return (ctx["fam"], ctx["level"], tuple(sorted(ctx.get("skip_arts", ()))), tuple(ctx.get("chain") or ())) + (
+        (ctx["doc"], ctx["case_atom"], tuple(ctx["fams"] or ())) if ctx.get("doc") else ())
+
+_IMPORT_KEY = {"norm": ("fam", "subj", "act"), "qty": ("fam", "subj", "act", "kind"), "def": ("fam", "term", "scope_key")}
+
+def import_norms(dirs, out):
+    """법령 빌드(dirs)의 검사 레코드 가운데 이 빌드의 레코드와 비교 열쇠가 같은 것만 샤드에 더한다 (#258).
+    샤드 번호는 열쇠의 해시라 두 빌드에서 같다. 더한 레코드에는 ext 를 달고, 둘 다 ext 인 쌍은 법령 빌드가 이미 봤으므로 내지 않는다."""
+    n = Counter()
+    for kind, ks in _IMPORT_KEY.items():
+        for p in sorted(glob.glob(os.path.join(out, "shards", f"{kind}-*.jsonl"))):
+            with open(p, "rb") as f:
+                have = {tuple(r.get(k, "") for k in ks) for r in map(_loads, f)}
+            with open(p, "ab") as fo:
+                for d in dirs:
+                    src = os.path.join(d, "shards", os.path.basename(p))
+                    if not os.path.exists(src):
+                        continue
+                    with open(src, "rb") as f:
+                        for r in map(_loads, f):
+                            if tuple(r.get(k, "") for k in ks) in have:
+                                fo.write(_dumps_bytes_line({**r, "ext": True}))
+                                n[kind] += 1
+    return n
 
 def _sem_only(job):
     """_worker 의 sem 부분만: sem 캐시를 쓰거나 만든다. 기준일에 따라 달라지는(volatile) 법령은 캐시 대신 vol_path 에 쓴다.
@@ -1360,6 +1508,7 @@ def run_sem(laws, out, jobs=None, chains=None, front=None, front_dir=None, rec=N
         total["trunc"] += st["trunc"]
         total["unused_defs"] += st["unused_defs"]; total["use_before_def"] += st["use_before_def"]
         total["qty_drop"] += st.get("qty_drop", 0)  # 구버전 rec_cache 통계에는 이 키가 없다
+        total["local_reserve"].update(st.get("local_reserve", {}))
         for k, v in st["examples"].items():
             if len(total["examples"][k]) < 40:
                 total["examples"][k] += v
@@ -1386,6 +1535,9 @@ def run_sem(laws, out, jobs=None, chains=None, front=None, front_dir=None, rec=N
                 and os.path.exists(os.path.join(sem_dir, f"{lid}.jsonl")):
             done[lid] = (rp, True)
             continue
+        if volatile and lid in new_index:  # volatile 작업자가 레코드 파일을 덮어쓰므로 옛 색인을 남기면 다음 실행이 그 파일을 캐시로 쓴다(#299)
+            del new_index[lid]
+            rec_dirty = True
         todo.append((l, out, ctx, volatile))
 
     pre = {}
@@ -1473,6 +1625,7 @@ def coverage(total, errors):
             "by_rule": dict(total["rule"].most_common()), "ambiguous": total["ambiguous"],
             "readings_truncated": total["trunc"], "unused_definitions": total["unused_defs"],
             "use_before_definition": total["use_before_def"], "qty_intervals_dropped": total["qty_drop"],
+            "local_reserve": dict(sorted(total["local_reserve"].items())),
             "np_layer": _knp.available(),
             "fail_reason": dict(total["fail"].most_common()),
             "next_grammar_work": {"unknown_predicate_tails": total["tail"].most_common(60),
@@ -1634,16 +1787,17 @@ def covers_detail(pos_qual, neg_qual):
     """금지의 한정어가 모두 의무·허용 쪽에서 따라 나오는가.
     문자열이 같으면 따라 나온다. 수치 한정어는 틀이 같은 의무 쪽 한정어의 구간이 금지 구간에 포함될 때 따라 나온다
     ('30일 이내' ⊆ '60일 이내'). 틀이 같은데 포함되지 않으면 증인 값과 함께 (False, 증인)을 돌려준다."""
-    pos = set(pos_qual)
+    pos_set = set(pos_qual)
+    pos_order = list(dict.fromkeys(pos_qual))
     witness = None
     covered = True
     for x in neg_qual:
-        if x in pos:
+        if x in pos_set:
             continue
         wx = qual_window(x)
         hit = False
         if wx:
-            for y in pos:
+            for y in pos_order:
                 wy = qual_window(y)
                 if wy and qual_template(y) == qual_template(x) and wy.keys() == wx.keys():
                     bad = [(k, window_witness(wy[k], wx[k])) for k in wx]
@@ -1684,6 +1838,13 @@ def size_bucket(n):
         b *= 10
     return b
 
+def doc_scope(a, b):
+    """판례류가 낀 쌍의 자리. 위계 관계가 아니므로 '상위법'·'같은 위계' 로 부르지 않는다 (#258). 법령·조약·별표끼리면 None."""
+    ca, cb = a.get("doc") in kdocs.CASE, b.get("doc") in kdocs.CASE
+    if not (ca or cb):
+        return None
+    return "같은 문서" if a["law"] == b["law"] else "문서 사이" if ca and cb else "문서와 법령"
+
 def check_norm_shard(path, stats):
     groups = defaultdict(list)
     with open(path, "rb") as f:
@@ -1700,9 +1861,12 @@ def check_norm_shard(path, stats):
             continue
         for sa, A in pos.items():
             for sb, B in neg.items():
+                if all(x.get("ext") for x in A + B):
+                    continue  # 법령 빌드가 이미 본 쌍 (#258)
                 stats["sig_pairs"] += 1
                 if not compatible_sig(sa, sb):
-                    a, b = A[0], B[0]
+                    a = next((x for x in A if not x.get("ext")), A[0])
+                    b = next((x for x in B if not x.get("ext")), B[0])
                     resolved_pairs.append({"a": brief(a), "b": brief(b), "why": "조건이 서로 배타", "pairs": len(A) * len(B)})
                     certs.append((a, b))
                     continue
@@ -1711,6 +1875,8 @@ def check_norm_shard(path, stats):
                     for b in B:
                         if a["law"] == b["law"] and a["idx"] == b["idx"]:
                             continue  # 같은 문장의 다른 해석끼리
+                        if a.get("ext") and b.get("ext"):
+                            continue
                         why = resolved(a, b)
                         if why:
                             rp = {"a": brief(a), "b": brief(b), "why": why}
@@ -1758,7 +1924,7 @@ def check_norm_shard(path, stats):
                             "grade": "B" if strict_b else "C",
                             "kind": "의무-금지" if {"OBL", "PROH"} == {a["mod"], b["mod"]} else
                                     "허용-금지" if {"PERM", "PROH"} == {a["mod"], b["mod"]} else "권한 충돌",
-                            "scope": "상위법 충돌" if a["level"] != b["level"] else "같은 위계",
+                            "scope": doc_scope(a, b) or ("상위법 충돌" if a["level"] != b["level"] else "같은 위계"),
                             "subj": a["subj"], "act": a["act"], "a": brief(a), "b": brief(b), "a_full": a, "b_full": b,
                             "reading_dependent": ambig, "same_act": same_act,
                             "readings_truncated": trunc,
@@ -1886,6 +2052,8 @@ def check_qty_shard(path):
         for i in range(len(reps)):
             for j in range(i + 1, len(reps)):
                 a, b = reps[i], reps[j]
+                if a.get("ext") and b.get("ext"):
+                    continue
                 if a["law"] == b["law"] and a["art"] == b["art"] and a["para"] == b["para"]:
                     continue  # 같은 항 안 (본문과 단서 등)
                 if a.get("conds", []) != b.get("conds", []):
@@ -1898,7 +2066,8 @@ def check_qty_shard(path):
                     continue  # "이 경우", "…에도 불구하고", "준용되는": 값이 그 문맥 안에서만 정해진다 (우선순위·문맥 문제)
                 if len(re.sub(r"[^가-힣]", "", a["subj"].split("/")[-1])) < 2:
                     continue  # 주어 분석 실패 ("두")
-                same_art = a["law"] == b["law"] and a["art"] == b["art"]
+                # 별표 하나는 여러 항목을 담는다: 문단마다 '그 경사도' 의 대상이 다르므로 같은 조로 보지 않는다 (#258)
+                same_art = a["law"] == b["law"] and a["art"] == b["art"] and a["art"] < kdocs.ANNEX_MIN
                 if not same_art and (a.get("anaph") or b.get("anaph") or a["subj"].startswith("?/")):
                     continue  # 지시어("그 임기")나 어느 위원회인지 모르는 주어: 다른 조의 값과는 대상이 같은지 모른다
                 if a.get("qqual") != b.get("qqual"):
@@ -1928,7 +2097,7 @@ def check_qty_shard(path):
                     # 같은 조 안에 있거나 주어가 특정 기관을 이름으로 가리킬 때. 나머지는 대상이 같은지 불확실 → C
                     strict = a.get("defin") and b.get("defin") and a["readings"] == 1 and b["readings"] == 1 and \
                         a["subj"] == b["subj"] and "의" in a["subj"].split("/")[-1] and (
-                            (a["law"] == b["law"] and a["art"] == b["art"]) or
+                            same_art or
                             (not a["subj"].startswith("?/") and BODY_RX.search(a["subj"]) and "⟦" not in a["subj"]))
                     out.append({"grade": "B" if strict else "C", "kind": "수치 불일치",
                                 "unit": key[3], "subj": key[1], "act": key[2], "a": a, "b": b})
@@ -1965,7 +2134,7 @@ def check_def_shard(path):
                     hit = k
                     break
             bodies[hit if hit is not None else nb].append(d)
-        if len(bodies) > 1:
+        if len(bodies) > 1 and not all(any(d.get("ext") for d in v) for v in bodies.values()):
             vs = list(bodies.values())
             out.append({"grade": "M", "kind": "정의 불일치", "term": key[1], "family": key[0],
                         "variants": [{"law": v[0]["law_name"], "art": ksem_label(v[0]), "text": v[0]["text"], "count": len(v)}
@@ -2027,6 +2196,15 @@ def _check_shard_task(task):
     if kind == "def":
         return kind, check_def_shard(p)
     return kind, check_dl_shard(p)
+
+def drop_repeats(rows):
+    """판례류 규범은 인용한 법령 가족마다 들어가 같은 쌍이 여러 번 나온다: 처음 것만 남긴다 (#258)."""
+    seen, res = set(), []
+    for r in rows:
+        k = json.dumps([r["a"], r["b"], r.get("why"), r.get("act")], ensure_ascii=False, sort_keys=True, default=list)
+        if k not in seen:
+            seen.add(k); res.append(r)
+    return res
 
 def run_checks(out, jobs=None):
     sd = os.path.join(out, "shards")
@@ -2207,6 +2385,25 @@ def emit_checks(conflicts, certs, qconf, typing, out, write, res_pairs=(), fines
 
     def r_typing(k, t, mod):
         lv = t["level"]
+        loc = t.get("local")
+        if loc:  # 자치법규: 지방자치법 제28조제1항 단서·제29조, 읽기는 KLawC.LocalReserve.readings (#212)
+            b = lambda x: "true" if x else "false"
+            cl = f"⟨{M[t['mod']]}, .{loc['addr']}, {b(loc['art_basis'])}, {b(loc['purpose_basis'])}, {b(loc['hortatory'])}⟩"
+            head = (f"/-- [M·조례 법률유보 후보·{'모든 읽기' if loc['all_readings'] else '어떤 읽기'}] 「{lean_doc(t['law_name'])}」 "
+                    f"{ksem_label(t)} (위계 {lv}): 받는 쪽 {loc['addr']}, 조 안 위임 근거 인용 없음"
+                    f"{', 제1조 위임 선언 있음' if loc['purpose_basis'] else ''}{', 훈시 꼴' if loc['hortatory'] else ''}\n"
+                    f"  {lean_doc(t['text'][:200])} -/")
+            L = [head, f"def t{k} : KLawC.LocalReserve.Clause := {cl}"]
+            if loc["all_readings"]:
+                t["lean"] = f"KLawC.Checks.{mod}.t{k}_unreserved"
+                L.append(f"theorem t{k}_unreserved : ∀ r, KLawC.LocalReserve.reserved r t{k} = false :=\n"
+                         f"  KLawC.LocalReserve.all_unreserved _ (by decide)\n")
+            else:
+                t["lean"] = f"KLawC.Checks.{mod}.t{k}_strict"
+                L.append(f"theorem t{k}_strict : KLawC.LocalReserve.reserved KLawC.LocalReserve.strict t{k} = false := by decide")
+                L.append(f"theorem t{k}_some : ∃ r ∈ KLawC.LocalReserve.readings, KLawC.LocalReserve.reserved r t{k} = true :=\n"
+                         f"  KLawC.exists_reading _ _ (by decide)\n")
+            return L
         t["lean"] = f"KLawC.Checks.{mod}.t{k}_illtyped"
         return [f"/-- [M·법률유보 타입 오류 후보] 「{lean_doc(t['law_name'])}」 {ksem_label(t)} (위계 {lv}): 상위법 인용 없이 {t['mod']}\n"
                 f"  {lean_doc(t['text'][:200])} -/",

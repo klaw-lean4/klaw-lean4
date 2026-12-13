@@ -1,5 +1,6 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -976,8 +977,17 @@ typedef struct {
 typedef struct {
     uint8_t state; /* 0 = unvisited, 1 = visiting, 2 = done */
     uint8_t cnt;
+    uint8_t dropped;  /* 이 노드에서 K-최선 절단으로 버린 후보가 있는가 (#245) */
+    int drop_cost;    /* 버린 후보 비용의 최솟값 */
     CostVid vals[MAX_K];
 } MemoNode;
+
+static inline void note_drop(MemoNode *m, int c) {
+    if (!m->dropped || c < m->drop_cost) {
+        m->drop_cost = c;
+        m->dropped = 1;
+    }
+}
 
 typedef struct {
     int cost;
@@ -1062,7 +1072,6 @@ typedef struct {
     uint32_t vid_or_words[5];
     uint32_t rule_tag_vid[MAX_RULES];
 
-    int trunc;
     int err;
 } EvalCtx;
 
@@ -1803,7 +1812,7 @@ static void finalize_top_k(EvalCtx *ctx, CostVid *uniq, int uniq_len, int sort_t
         return;
     }
     if (uniq_len > g_top_k) {
-        ctx->trunc = 1;
+        note_drop(dst, uniq[g_top_k].cost);  /* uniq 는 비용 오름차순: 남는 K 개 다음 값이 버린 값 가운데 가장 싸다 */
     }
 
     int out_cnt = 0;
@@ -2060,7 +2069,7 @@ static MemoNode *eval_item_c(EvalCtx *ctx, int32_t iid) {
 
     for (int i = 0; i < cands_len; i++) {
         int c = cands[i].cost;
-        if (kth_set && c > kth) break;
+        if (kth_set && c > kth) { note_drop(m, c); break; }
         uint32_t t = vt_tuple_append1(ctx, cands[i].pk_vid, cands[i].cv_vid);
         if (t == VID_INVALID) break;
         if (t == VID_SKIP) continue;
@@ -2195,7 +2204,7 @@ static MemoNode *eval_sym_c(EvalCtx *ctx, int32_t sid) {
 
     for (int i = 0; i < cands_len; i++) {
         int c = cands[i].cost;
-        if (kth_set && c > kth) break;
+        if (kth_set && c > kth) { note_drop(m, c); break; }
         uint32_t v = apply_sem_vid(ctx, cands[i].ri, cands[i].kids_vid);
         if (v == VID_INVALID) break;
         if (v == VID_SKIP) continue;
@@ -2232,6 +2241,66 @@ cleanup_sym_cands:
     if (cands != stack_cands) free(cands);
     m->state = 2;
     return m;
+}
+
+#define COST_INF INT_MAX
+/* 루트의 최소 비용 읽기 집합이 K-최선 절단 때문에 빠졌을 수 있는가 (ksem._best_truncated 와 같은 규칙, #245).
+ * 규칙 비용이 0 이상이므로 노드 X 에서 비용 d 로 버린 값은 루트에서 d + out(X) 이상인 읽기만 만든다.
+ * out(X) = X 를 품는 바깥 문맥의 최소 비용. 버린 값마다 d + out(X) > 루트 최소 비용이면 거짓. */
+static int best_truncated_c(const EvalCtx *ctx, int sym_len, int item_len, int root_min) {
+    int any = 0;
+    for (int i = 0; i < sym_len && !any; i++) any = ctx->memo_sym[i].dropped;
+    for (int i = 0; i < item_len && !any; i++) any = ctx->memo_item[i].dropped;
+    if (!any) return 0;
+    int *out_s = (int *)malloc((size_t)(sym_len > 0 ? sym_len : 1) * sizeof(int));
+    int *out_i = (int *)malloc((size_t)(item_len > 0 ? item_len : 1) * sizeof(int));
+    if (!out_s || !out_i) { free(out_s); free(out_i); return 1; } /* 메모리가 없으면 보수적으로 잘림 */
+    for (int i = 0; i < sym_len; i++) out_s[i] = COST_INF;
+    for (int i = 0; i < item_len; i++) out_i[i] = COST_INF;
+    out_s[0] = 0;
+    int changed = 1;
+    while (changed) {
+        changed = 0;
+        for (int sid = 0; sid < sym_len; sid++) {
+            if (out_s[sid] == COST_INF || ctx->memo_sym[sid].state != 2) continue;
+            DagSpan sp = ctx->sym_dag[sid];
+            for (int ei = 0; ei < sp.edge_cnt; ei++) {
+                SymEdgeC e = ctx->sym_edges[sp.edge_start + ei];
+                if (e.iid < 0) continue;
+                int v = out_s[sid] + g_rule_cost[e.ri];
+                if (v < out_i[e.iid]) { out_i[e.iid] = v; changed = 1; }
+            }
+        }
+        for (int iid = 0; iid < item_len; iid++) {
+            if (out_i[iid] == COST_INF || ctx->memo_item[iid].state != 2) continue;
+            int base = out_i[iid];
+            DagSpan sp = ctx->item_dag[iid];
+            for (int ei = 0; ei < sp.edge_cnt; ei++) {
+                ItemEdgeC e = ctx->item_edges[sp.edge_start + ei];
+                int ci = 0, pi = 0;
+                if (!e.is_term) {
+                    const MemoNode *ch = &ctx->memo_sym[e.csid];
+                    if (ch->state != 2 || ch->cnt == 0) continue;
+                    ci = ch->vals[0].cost;
+                }
+                if (e.prev_iid >= 0) {
+                    const MemoNode *pv = &ctx->memo_item[e.prev_iid];
+                    if (pv->state != 2 || pv->cnt == 0) continue;
+                    pi = pv->vals[0].cost;
+                }
+                if (e.prev_iid >= 0 && base + ci < out_i[e.prev_iid]) { out_i[e.prev_iid] = base + ci; changed = 1; }
+                if (!e.is_term && base + pi < out_s[e.csid]) { out_s[e.csid] = base + pi; changed = 1; }
+            }
+        }
+    }
+    int res = 0;
+    for (int i = 0; i < sym_len && !res; i++)
+        if (ctx->memo_sym[i].dropped && out_s[i] != COST_INF && ctx->memo_sym[i].drop_cost + out_s[i] <= root_min) res = 1;
+    for (int i = 0; i < item_len && !res; i++)
+        if (ctx->memo_item[i].dropped && out_i[i] != COST_INF && ctx->memo_item[i].drop_cost + out_i[i] <= root_min) res = 1;
+    free(out_s);
+    free(out_i);
+    return res;
 }
 
 static int init_eval_ctx(EvalCtx *ctx) {
@@ -2348,6 +2417,7 @@ static PyObject *py_parse_eval(PyObject *self, PyObject *args) {
     MemoNode *memo_sym = NULL;
     MemoNode *memo_item = NULL;
     PyObject *out_list = NULL;
+    int best_trunc = 0;
 
     if (!sym_q || !sym_dag || !sym_edges || !item_q || !item_dag || !item_edges || !item_map) {
         goto oom_eval;
@@ -2498,6 +2568,7 @@ static PyObject *py_parse_eval(PyObject *self, PyObject *args) {
         goto cleanup_all;
     }
 
+    best_trunc = (root->cnt > 0) ? best_truncated_c(&ctx, sym_len, item_len, root->vals[0].cost) : 0;
     out_list = PyList_New(root->cnt);
     if (!out_list) goto cleanup_all;
     for (int i = 0; i < root->cnt; i++) {
@@ -2530,7 +2601,7 @@ cleanup_all:
     free(item_map);
 
     if (!out_list) return NULL;
-    return Py_BuildValue("(ONO)", Py_True, out_list, ctx.trunc ? Py_True : Py_False);
+    return Py_BuildValue("(ONO)", Py_True, out_list, best_trunc ? Py_True : Py_False);
 
 oom_eval:
     PyErr_NoMemory();

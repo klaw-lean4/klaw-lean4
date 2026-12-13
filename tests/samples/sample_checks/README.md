@@ -12,4 +12,6 @@
 | P | `r_over` (과태료 상한 초과) | `law_K_dec.xml` 제1조(300만원) ↔ `law_K.xml` 제7조(100만원 이하) |
 | T | `r_typing` (법률유보 후보) | `law_K_dec.xml` 제2조(상위법 인용 없는 시행령 의무) |
 
+`law_K_eff.xml`은 `Checks/` 밖의 `Periods.lean`을 냅니다: 2025.1.1. 공포, "공포 후 6개월이 경과한 날부터 시행"이면 민법 제157조·제160조로 2025.7.2.인데 시행일자는 2025.7.1.입니다(effectiveDate).
+
 C·K·Q는 `tests/samples/sample`(6단계), W·Z는 `tests/samples/sample_ext`(`test_benchmark.py`)가 냅니다.

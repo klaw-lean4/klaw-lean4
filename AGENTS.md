@@ -23,6 +23,7 @@
 | `ksem/granularity.py` | 검증 세분도와 규범 레코드 충실도 측정 |
 | `ksem/kamend.py` | 개정문을 이전 본문에 적용해 통합본과 대조 |
 | `ksem/fidelity.py` | 규범 레코드가 원문 절과 맞는지 검사(양상·부정·주체·수치) |
+| `ksem/kdocs.py` | 법령 아닌 원문(헌재결정례·판례·해석례·심판례·조약·별표)을 법령과 같은 파이프라인에 넣는 변환. 읽는 칸은 유형마다 고정 |
 | `ksem/kfine.py` | 과태료 금액과 상한 추출 |
 | `compiler/` | 맥 판 앞단과 링커. `ksem`과 N-버전 교차검증 |
 | `lean/KLawC/Core/` | Lean 커널 어휘: `Level`, `Refs`, `Deontic`, `Arith`, `Farkas`, `Fine`, `Readings`, `OpenTexture` |
@@ -69,8 +70,8 @@
 "인용 대상 조문이 없다", "상황 W에서 두 규범이 같은 행위에 반대 양상을 준다", "수치가 상위법 구간 밖에 있다"처럼 사실만 적습니다. "부당", "허점", "입법 의도" 같은 판단은 쓰지 않습니다.
 
 ### 커밋 작성자
-- 사람은 자기 이름과 GitHub noreply 이메일로 커밋합니다. 공용 서버의 저장소 설정(`.git/config`)에 이름을 박아 두지 말고 각자 `~/.gitconfig`에 둡니다.
-- AI 에이전트 커밋은 작성자를 `Claude (klaw agent)`처럼 에이전트 이름으로 쓰고, 아래 브랜치 규칙에 따라 만든 작업 브랜치에만 올립니다. 메시지 끝에 세션 줄(`Claude-Session: …`)을 붙입니다.
+- 사람은 자기 이름과 본인의 GitHub noreply 이메일(`<숫자 ID>+<GitHub 사용자명>@users.noreply.github.com`, GitHub Settings → Emails에서 확인)로 커밋합니다. `noreply@users.noreply.github.com`은 실제 GitHub 계정 `noreply`에 귀속되므로 쓰지 않습니다. 공용 서버의 저장소 설정(`.git/config`)에 이름을 박아 두지 말고 각자 `~/.gitconfig`에 둡니다.
+- AI 에이전트 커밋은 작성자 이름을 `Claude (klaw agent)`처럼 에이전트 이름으로, 이메일은 그 에이전트를 부리는 사람의 GitHub noreply 이메일(`<숫자 ID>+<GitHub 사용자명>@users.noreply.github.com`)로 씁니다. 에이전트 공용 이메일(예: `noreply@anthropic.com`)이나 `noreply@users.noreply.github.com`을 쓰면 여러 사람의 에이전트 커밋이 한 계정이나 무관한 외부 계정으로 묶입니다. 에이전트 커밋은 아래 브랜치 규칙에 따라 만든 작업 브랜치에만 올립니다. 메시지 끝에 세션 줄(`Claude-Session: …`)을 붙입니다.
 
 ### 브랜치 규칙
 - `develop`이 기본 개발 브랜치입니다. **모든 개발 브랜치는 `develop` 하위에서(`develop`을 기준으로 분기하여) 작업 성격에 알맞은 카테고리 이름으로 분류해 생성해야 합니다.**

@@ -2,7 +2,9 @@
 """전체 빌드와 부분 빌드 (#78). 스냅샷 디렉터리 하나를 받아 klawc.py all 을 정해진 순서로 돌린다.
 
     # 전체: 법률·행정규칙 → 자치법규(법률을 문맥으로). 두 번째부터는 바뀐 법령만 다시 본다(--incremental)
-    python3 ksem/kbuild.py full  --snap SNAP_DIR --out OUT [--jobs N] [--lake]
+    # 자치법규가 --ordin-shard-max(기본 45000)건보다 많으면 시·도 묶음 조각마다 따로 돌고, 다른 조각은 문맥으로 준다(#178).
+    # 결과는 OUT/ordin/pNN/ 에 조각별로 남는다. 합치면 나누지 않은 실행과 같다(equiv.jsonl 은 조각마다 같은 줄이 반복).
+    python3 ksem/kbuild.py full  --snap SNAP_DIR --out OUT [--jobs N] [--lake [--lake-batch N]]
     # 부분: 대상 법령과 그 위로 닫힌 묶음 up(대상)만 검사한다(#50). 전체 빌드 결과(OUT/law 또는 OUT/ordin)를 기준으로 쓴다
     python3 ksem/kbuild.py slice --base OUT/law --target "개인정보 보호법 시행령" --out OUT2 [--down] [--lake]
     # 무엇을 할지만 보기
@@ -18,7 +20,7 @@ up(대상) 의 정의:
 결과는 klawc.py all 과 같은 파일이고, 실행 기록은 OUT/build_status.json 에 남는다.
 같은 OUT 을 두 실행이 동시에 쓰지 않도록 OUT/.kbuild.lock 을 잡는다(다른 OUT 은 동시에 돌아도 된다).
 """
-import argparse, glob, hashlib, shutil, json, os, pickle, re, subprocess, sys, tempfile, time
+import argparse, glob, hashlib, itertools, shutil, json, os, pickle, re, subprocess, sys, tempfile, time
 from collections import defaultdict
 try:
     import fcntl
@@ -28,9 +30,12 @@ except ImportError:
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import kpool
 
 CORPORA_LAW = ("law", "admrul")   # 법률·시행령·시행규칙, 행정규칙: 한 빌드로 함께 본다(위계 사이 검사)
 CORPUS_ORDIN = "ordin"            # 자치법규: 법률 빌드를 문맥으로 따로 본다
+CORPORA_CASES = ("prec", "expc", "decc")  # 판례·법령해석례·행정심판례: 법률 빌드의 인용 대조층 (#188)
+CORPUS_TRTY = "trty"                      # 조약: 법률·자치법규 빌드의 코퍼스 밖 조약 인용을 조약 원문에 잇는다 (#188)
 _SUFFIX_PARENTS = ((" 시행규칙", (" 시행령", "")), (" 시행령", ("",)))
 
 
@@ -114,8 +119,44 @@ def find_targets(spec, meta):
 
 
 # ---------------------------------------------------------------- 기준 빌드 읽기
+def shard_bases(base):
+    """자치법규 조각 빌드(#247)면 조각 폴더 모두, 아니면 [base]. 조각 하나(OUT/ordin/pNN)를 줘도 조각 모두로 넓힌다:
+    조각은 자기 문서의 인용 간선만 가지므로, 하나만 읽으면 다른 조각을 거치는 묶음이 빠진다 (#261)."""
+    base = os.path.abspath(base)
+    top = os.path.dirname(base) if _SHARD_DIR_RX.match(os.path.basename(base)) and os.path.basename(os.path.dirname(base)) == CORPUS_ORDIN else base
+    if os.path.exists(os.path.join(top, "state.json")):
+        return [base]
+    have = sorted(n for n in (os.listdir(top) if os.path.isdir(top) else ()) if _SHARD_DIR_RX.match(n))
+    if not have:
+        return [base]
+    sp = os.path.join(os.path.dirname(top), "build_status.json")
+    want = json.load(open(sp, encoding="utf-8")).get("ordin_shards", []) if os.path.exists(sp) else []
+    lack = [n for n in sorted(set(have) | set(want)) if not os.path.exists(os.path.join(top, n, "state.json"))]
+    if lack:
+        raise SystemExit(f"{top} 의 조각 {', '.join(lack)} 이 끝나지 않았습니다. full 을 끝까지 돌리세요")
+    if top != base:
+        print(f"[kbuild] {os.path.basename(base)} 는 자치법규 조각 하나입니다. 조각 {len(have)}개를 모두 기준으로 씁니다", flush=True)
+    return [os.path.join(top, n) for n in have]
+
+
+def load_bases(base):
+    """load_base 와 같되, 조각 빌드면 조각들을 합친다. 합친 간선·문서는 나누지 않은 빌드와 같다."""
+    edges, meta, own, args = set(), {}, set(), None
+    for b in shard_bases(base):
+        e, m, o, g = load_base(b)
+        if args is not None and g != args:
+            raise SystemExit(f"{b} 의 기준일·헌재결정례 인자가 다른 조각과 다릅니다. full 을 다시 돌리세요")
+        args = g
+        edges.update(map(tuple, e))
+        own |= o
+        for i, x in m.items():
+            if i in o or i not in meta:
+                meta[i] = x
+    return sorted(edges), meta, own, args
+
+
 def load_base(base):
-    """전체 빌드 출력(state.json, _parse_cache.pkl)에서 간선, 문서 메타, ID→파일, 그 빌드의 인자를 읽는다.
+    """전체 빌드 출력(state.json, _parse_cache.pkl)에서 간선, 문서 메타(파일 포함), 검사 대상이던 ID, 그 빌드의 인자를 읽는다.
     인자는 klawc args_sig: [판, raw, part, context, date, eff_date, detc, no_lean, no_sem, np_layer]."""
     import klawc, ksemcheck
     sp = os.path.join(base, "state.json")
@@ -164,7 +205,10 @@ def load_base(base):
             name, kind = l["name"], l["kind"]
         meta[i] = {"name": name, "kind": kind, "level": ksemcheck.level_of(kind, name), "file": f}
     base_args = {"date": sig[4] if len(sig) > 4 else "", "detc": sig[6] if len(sig) > 6 else ""}
-    return st["edges"], meta, base_args
+    # 문맥으로만 들어온 문서는 인용 간선이 없다 (#261)
+    ctx_dirs = tuple(os.path.join(d, "") for d in (sig[3] if len(sig) > 3 else "").split(",") if d)
+    own = {i for i, f in id_file.items() if not (ctx_dirs and f.startswith(ctx_dirs))}
+    return st["edges"], meta, own, base_args
 
 
 def _acquire_lock(lock_path):
@@ -232,11 +276,20 @@ class Run:
             json.dump(self.status, fh, ensure_ascii=False, indent=1)
         os.replace(tmp, p)
 
-    def step(self, name, cmd, cwd=None):
+    def step(self, name, cmd, cwd=None, before=()):
+        """cmd 를 돌린다. before 의 명령들을 먼저 차례로 돌리고, 하나라도 실패하면 거기서 멈춘다(기록은 한 단계)."""
         t0 = time.time()
-        print(f"[kbuild] {name}: {' '.join(cmd)}", flush=True)
-        rc = subprocess.call(cmd, cwd=cwd)
-        self.status["steps"].append({"name": name, "cmd": cmd, "rc": rc, "seconds": round(time.time() - t0, 1)})
+        print(f"[kbuild] {name}: {' '.join(cmd)}" + (" (나눠 돌린 뒤)" if before else ""), flush=True)
+        ran = 0
+        for c in itertools.chain(before, [cmd]):
+            rc = subprocess.call(c, cwd=cwd)
+            ran += 1
+            if rc != 0:
+                break
+        rec = {"name": name, "cmd": c, "rc": rc, "seconds": round(time.time() - t0, 1)}
+        if before:
+            rec["batches"] = ran - (c is cmd)
+        self.status["steps"].append(rec)
         self.save()
         if rc != 0:
             self.finish(f"failed: {name} (rc {rc})")
@@ -297,9 +350,132 @@ def klawc_cmd(raw, out, a, context=(), extra=(), driver=None):
     return cmd + list(extra)
 
 
-def lake_step(run, lean_dir):
+LAKE_MODULE_MEM = 12 * 2 ** 30  # 모듈 하나에 잡아 두는 메모리. 36G 상한에서 3개씩이 끝까지 간 값이다 (#247)
+
+
+def lake_batch_now(n):
+    """이번 묶음의 모듈 수. 빌드 줄의 몫(KLAW_GRANT)이 줄어 있으면 n 보다 적게, 최소 1 (#259)."""
+    g = kpool.grant()
+    return max(1, min(n, g[0] // LAKE_MODULE_MEM)) if g else n
+
+
+def lake_batches(lean_dir, n):
+    """생성 프로젝트의 모듈을 이름순으로 많아야 n 개씩 묶은 lake build 명령들. n <= 0 이면 없음.
+    묶음 크기는 그 묶음을 돌리기 직전에 정한다(하나씩 내놓는다)."""
+    if n <= 0:
+        return
+    mods = sorted(os.path.relpath(f, lean_dir)[:-len(".lean")].replace(os.sep, ".")
+                  for f in glob.glob(os.path.join(lean_dir, "KLawC", "**", "*.lean"), recursive=True))
+    i = 0
+    while i < len(mods):
+        k = lake_batch_now(n)
+        yield ["lake", "build"] + [f"+{m}" for m in mods[i:i + k]]
+        i += k
+
+
+def lake_step(run, lean_dir, batch=0):
+    """lake build. batch 를 주면 모듈을 그 수만큼씩 먼저 빌드한 뒤 전체를 한 번 더 돌린다.
+    lake 는 준비된 모듈을 코어 수만큼 한꺼번에 올려, 전체 코퍼스에서는 메모리 상한을 넘긴다 (#256)."""
     if os.path.isdir(lean_dir):
-        run.step(f"lake build {os.path.basename(os.path.dirname(lean_dir))}", ["lake", "build"], cwd=lean_dir)
+        run.step(f"lake build {os.path.basename(os.path.dirname(lean_dir))}", ["lake", "build"], cwd=lean_dir,
+                 before=lake_batches(lean_dir, batch) if batch > 0 else ())
+
+
+_REGION_RX = re.compile(r"<지자체기관명>(?:<!\[CDATA\[)?\s*([^<\]]*)")
+ORDIN_SHARD_MAX = 45000  # 자치법규 조각 하나의 최대 건수 (#178: 16만 건을 한 번에 올리면 38~40GB 상한을 넘는다)
+
+
+def ordin_region(path):
+    """자치법규 XML 의 지자체기관명 첫 낱말(시·도). 머리 4KB 에 없으면 파일 전체를 본다. 없으면 '?'."""
+    with open(path, "rb") as f:
+        head = f.read(4096).decode("utf-8", "replace")
+    m = _REGION_RX.search(head)
+    if not m:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            m = _REGION_RX.search(f.read())
+    words = m.group(1).split() if m else []
+    return words[0] if words else "?"
+
+
+def ordin_shards(files_by_region, limit):
+    """{시·도: [파일...]} → [[파일...], ...]. 시·도 하나는 쪼개지 않는다(조례와 그 시행규칙, 광역과 기초가 함께).
+    큰 시·도부터 들어갈 수 있는 첫 조각에 넣는다(first-fit decreasing). 같은 입력이면 늘 같은 결과."""
+    shards = []  # [[건수, [파일...]]]
+    for region in sorted(files_by_region, key=lambda r: (-len(files_by_region[r]), r)):
+        files = sorted(files_by_region[region])
+        for sh in shards:
+            if sh[0] + len(files) <= limit:
+                sh[0] += len(files)
+                sh[1] += files
+                break
+        else:
+            shards.append([len(files), list(files)])
+    return [sorted(sh[1]) for sh in shards]
+
+
+_SHARD_DIR_RX = re.compile(r"^p\d{2}$")
+
+def clear_stale_ordin(ordin_out, shards):
+    """자치법규 출력 폴더에서 이번 실행 방식과 맞지 않는 옛 산출물을 지운다 (#247 리뷰).
+    조각으로 돌면 위에 남은 나누지 않은 실행의 파일(summary.json 등)을, 나누지 않으면 pNN 조각 폴더를 지운다.
+    auto_build._corpus_metrics 는 ordin/summary.json 이 있으면 조각을 보지 않으므로 둘이 함께 남으면 옛 숫자를 읽는다."""
+    if not os.path.isdir(ordin_out):
+        return
+    for name in os.listdir(ordin_out):
+        p = os.path.join(ordin_out, name)
+        if _SHARD_DIR_RX.match(name) and os.path.isdir(p):
+            if name not in shards:
+                shutil.rmtree(p)
+        elif shards:
+            if os.path.isdir(p) and not os.path.islink(p):
+                shutil.rmtree(p)
+            else:
+                os.remove(p)
+
+def stage_ordin_shards(ordin, out, limit):
+    """자치법규를 시·도 묶음 조각으로 나눠 OUT/ordin-stage/pNN 에 심볼릭 링크로 모은다. 조각이 하나면 [] (나누지 않음).
+    같은 파일은 실행마다 같은 경로에 놓여 klawc --incremental 의 파일 해시 비교가 그대로 맞는다."""
+    files = sorted(glob.glob(os.path.join(ordin, "**", "*.xml"), recursive=True))
+    if limit <= 0 or len(files) <= limit:
+        return []
+    by_region = defaultdict(list)
+    for f in files:
+        by_region[ordin_region(f)].append(f)
+    parts = ordin_shards(by_region, limit)
+    stage = os.path.join(out, "ordin-stage")
+    shutil.rmtree(stage, ignore_errors=True)
+    dirs = []
+    for k, part in enumerate(parts):
+        d = os.path.join(stage, f"p{k:02d}")
+        os.makedirs(d)
+        for f in part:
+            os.symlink(os.path.abspath(f), os.path.join(d, os.path.relpath(f, ordin).replace(os.sep, "__")))
+        dirs.append(d)
+    return dirs
+
+
+def doc_steps(run, a, snap, law_dirs, law_out, extra):
+    """법령 아닌 원문(헌재·판례·해석례·심판례·조약·별표)을 같은 파이프라인으로 (#258). 법령을 문맥으로 주고 법령 빌드의 규범과 맞댄다.
+    별표·서식의 본문은 법령 XML 안에 있으므로 licbyl 은 법령 원문을 읽는다. 문맥과 경로가 겹치지 않게 심볼릭 링크로 준다."""
+    import kdocs
+    outs = []
+    for kind in kdocs.KINDS:
+        if kind == "licbyl":
+            if not os.path.isdir(os.path.join(snap, kind)):
+                continue
+            raw = os.path.join(os.path.abspath(a.out), "licbyl-src")
+            if os.path.islink(raw):
+                os.remove(raw)
+            os.makedirs(os.path.dirname(raw), exist_ok=True)
+            os.symlink(law_dirs[0], raw)
+        else:
+            raw = corpus_dir(snap, kind)
+        if not raw:
+            continue
+        o = os.path.join(a.out, kind)
+        run.step(f"doc {kind}", klawc_cmd([raw], o, a, context=law_dirs, extra=extra + ["--doc", kind, "--norms-from", law_out]))
+        outs.append(o)
+    return outs
 
 
 def cmd_full(a):
@@ -311,6 +487,9 @@ def cmd_full(a):
     date = a.date or snap_date(snap)
     extra = ["--incremental"] + (["--date", date] if date else [])
     detc = corpus_dir(snap, "detc") if a.detc else None
+    # 판례·법령해석례·행정심판례: 인용 대조층 (#188). 스냅샷에 있는 것만
+    cases = [d for d in (corpus_dir(snap, c) for c in CORPORA_CASES) if d] if getattr(a, "cases", True) else []
+    trty = corpus_dir(snap, CORPUS_TRTY) if getattr(a, "trty", True) else None
     source_types = sorted(
         name for name in os.listdir(snap)
         if os.path.isdir(os.path.join(snap, name))
@@ -326,6 +505,8 @@ def cmd_full(a):
         "law": law_dirs,
         "ordin": ordin,
         "detc": detc,
+        "cases": cases,
+        "trty": trty,
         "source_types": source_types,
     }
     if a.dry_run:
@@ -350,21 +531,48 @@ def cmd_full(a):
         audit_command += ["--semantic-scope", "ordin"]
     if detc:
         audit_command += ["--semantic-scope", "detc"]
+    for c in CORPORA_CASES:
+        if cases and corpus_dir(snap, c):
+            audit_command += ["--semantic-scope", c]
+    if trty:
+        audit_command += ["--semantic-scope", CORPUS_TRTY]
+    textra = ["--trty", trty] if trty else []
     run.step("all-source-xml-audit", audit_command)
     law_out = os.path.join(a.out, "law")
     drv = rust_driver()
-    run.step("law+admrul", klawc_cmd(law_dirs, law_out, a, extra=extra + (["--detc", detc] if detc else []), driver=drv))
+    law_extra = (extra + (["--detc", detc] if detc else [])
+                 + (["--cases", ",".join(cases)] if cases else []) + textra
+                 + (["--trty-norms"] if trty else []))  # 조약 형식화는 법률 빌드에서 한 번만
+    run.step("law+admrul", klawc_cmd(law_dirs, law_out, a, extra=law_extra, driver=drv))
+    ordin_outs = []
     if ordin and not a.law_only:
-        run.step("ordin", klawc_cmd([ordin], os.path.join(a.out, "ordin"), a, context=law_dirs[:1], extra=extra, driver=drv))
+        # 자치법규가 많으면 시·도 묶음 조각마다 따로 돈다. 다른 조각은 문맥(--context)으로 주어 조각 사이 인용도 풀린다.
+        # 표본에서 조각 결과를 합치면 나누지 않은 실행과 줄 단위로 같았다(#178, equiv.jsonl 은 조각마다 같은 줄이 반복)
+        shard_dirs = stage_ordin_shards(ordin, a.out, getattr(a, "ordin_shard_max", ORDIN_SHARD_MAX))
+        if not getattr(a, "dry_run", False):
+            clear_stale_ordin(os.path.join(a.out, "ordin"), [os.path.basename(d) for d in shard_dirs])
+        if shard_dirs:
+            run.status["ordin_shards"] = [os.path.basename(d) for d in shard_dirs]
+            for d in shard_dirs:
+                o = os.path.join(a.out, "ordin", os.path.basename(d))
+                ctx = law_dirs[:1] + [x for x in shard_dirs if x != d]
+                run.step(f"ordin {os.path.basename(d)}", klawc_cmd([d], o, a, context=ctx, extra=extra + textra, driver=drv))
+                ordin_outs.append(o)
+        else:
+            o = os.path.join(a.out, "ordin")
+            run.step("ordin", klawc_cmd([ordin], o, a, context=law_dirs[:1], extra=extra + textra, driver=drv))
+            ordin_outs.append(o)
+    doc_outs = doc_steps(run, a, snap, law_dirs, law_out, extra) if getattr(a, "docs", True) else []
     if a.lake and not a.no_lean:
-        lake_step(run, os.path.join(law_out, "lean"))
-        if ordin and not a.law_only:
-            lake_step(run, os.path.join(a.out, "ordin", "lean"))
+        batch = getattr(a, "lake_batch", 0)
+        lake_step(run, os.path.join(law_out, "lean"), batch)
+        for o in ordin_outs + doc_outs:
+            lake_step(run, os.path.join(o, "lean"), batch)
     run.finish()
 
 
 def cmd_slice(a):
-    edges, meta, base_args = load_base(a.base)
+    edges, meta, own, base_args = load_bases(a.base)
     # 기준일과 헌재결정례는 기준 빌드의 것을 이어받는다. 다르면 시행 전 조문 집합이 달라 기준과 견줄 수 없다 (#79 리뷰).
     # --date 를 주면 그 날짜로 덮어쓰되 기준과 다르다고 알린다
     date = a.date or base_args["date"]
@@ -372,7 +580,10 @@ def cmd_slice(a):
         print(f"[kbuild] 주의: --date {a.date} 가 기준 빌드의 기준일 {base_args['date']} 와 다릅니다. 결과를 기준과 그대로 견줄 수 없습니다", flush=True)
     detc = base_args["detc"]
     targets = find_targets(a.target, meta)
-    sl, ctx = upward_slice(targets, [tuple(e) for e in edges], meta, down=a.down)
+    only_ctx = [meta[t]["name"] for t in targets if t not in own]
+    if only_ctx:
+        raise SystemExit(f"기준 빌드에 문맥으로만 있는 대상: {', '.join(only_ctx)}. 인용 간선이 없어 묶음이 빠집니다. 이 문서를 검사한 빌드(법률·행정규칙은 OUT/law)를 --base 로 주세요")
+    sl, ctx = upward_slice(targets, edges, meta, down=a.down)
     rows = sorted(sl, key=lambda i: (meta[i]["level"], meta[i]["name"], i))
     plan = {"base": os.path.abspath(a.base), "target": a.target, "target_ids": targets, "down": a.down,
             "slice": [{"id": i, "name": meta[i]["name"], "level": meta[i]["level"]} for i in rows],
@@ -398,7 +609,7 @@ def cmd_slice(a):
     finally:
         shutil.rmtree(stage, ignore_errors=True)
     if a.lake and not a.no_lean:
-        lake_step(run, os.path.join(a.out, "build", "lean"))
+        lake_step(run, os.path.join(a.out, "build", "lean"), getattr(a, "lake_batch", 0))
     run.finish()
 
 
@@ -413,15 +624,37 @@ def main(argv=None):
         p.add_argument("--no-lean", action="store_true")
         p.add_argument("--no-sem", action="store_true")
         p.add_argument("--lake", action="store_true", help="생성한 Lean 프로젝트를 lake build 까지")
+        p.add_argument("--lake-batch", type=int, default=0,
+                       help="--lake 때 모듈을 이 수만큼씩 나눠 빌드해 메모리를 아낌, 0 이면 나누지 않음 (#256)")
         p.add_argument("--dry-run", action="store_true", help="계획만 출력")
         if name == "full":
             p.add_argument("--snap", required=True, help="스냅샷 디렉터리 (law/ admrul/ ordin/ … 아래 body/)")
             p.add_argument("--law-only", action="store_true", help="자치법규 빌드 생략")
+            p.add_argument("--ordin-shard-max", type=int, default=ORDIN_SHARD_MAX,
+                           help=f"자치법규 조각 하나의 최대 건수, 0 이면 나누지 않음 (기본 {ORDIN_SHARD_MAX}, #178)")
             p.add_argument(
                 "--detc",
                 action=argparse.BooleanOptionalAction,
                 default=True,
                 help="헌재결정례(detc)를 규범과 대조 (기본: 스냅샷에 있으면 실행)",
+            )
+            p.add_argument(
+                "--docs",
+                action=argparse.BooleanOptionalAction,
+                default=True,
+                help="헌재·판례·해석례·심판례·조약·별표도 문장층·충돌 검사·Lean 까지 (#258, 기본: 스냅샷에 있으면 실행)",
+            )
+            p.add_argument(
+                "--trty",
+                action=argparse.BooleanOptionalAction,
+                default=True,
+                help="조약 원문 대조 (#188, 기본: 스냅샷에 있으면 실행)",
+            )
+            p.add_argument(
+                "--cases",
+                action=argparse.BooleanOptionalAction,
+                default=True,
+                help="판례·법령해석례·행정심판례 인용 대조 (#188, 기본: 스냅샷에 있으면 실행)",
             )
         else:
             p.add_argument("--base", required=True, help="기준 전체 빌드 출력(OUT/law 또는 OUT/ordin)")

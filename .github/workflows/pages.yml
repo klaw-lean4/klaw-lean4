@@ -1,0 +1,81 @@
+name: pages
+# 프로젝트 사이트(site/)를 Jekyll 로 빌드해 GitHub Pages 에 올린다 (#216).
+# - 배포는 main 에 push 될 때만(릴리스된 상태를 보여 줌). PR 과 develop 에서는 빌드만 해서 깨지지 않는지 본다.
+# - 결과 표·변경 기록은 빌드할 때 scripts/site_data.py 가 README·CHANGELOG 에서 뽑는다. 자동 빌드(#135)가
+#   README 결과 블록을 고치면 다음 배포에 그대로 반영된다.
+# - GitHub-hosted runner 만 쓴다. 저장소 설정 → Pages → Source 가 "GitHub Actions" 여야 배포된다.
+on:
+  push:
+    branches: [main, develop]
+    paths:
+      - "site/**"
+      - "README.md"
+      - "CHANGELOG.md"
+      - "VERSION"
+      - "assets/**"
+      - "scripts/site_data.py"
+      - ".github/workflows/pages.yml"
+  pull_request:
+    paths:
+      - "site/**"
+      - "README.md"
+      - "CHANGELOG.md"
+      - "VERSION"
+      - "assets/**"
+      - "scripts/site_data.py"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 생성 파일 (README 결과 블록, CHANGELOG, VERSION)
+        run: python3 -I scripts/site_data.py --commit "$GITHUB_SHA"
+      - name: Pages 설정 읽기
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/configure-pages@v6
+      - name: Jekyll 빌드
+        uses: actions/jekyll-build-pages@v1
+        with:
+          source: ./site
+          destination: ./_site
+      - name: 빌드 결과 확인
+        run: |
+          set -eu
+          for f in index.html en/index.html how-it-works/index.html results/index.html cases/index.html \
+                   releases/index.html install/index.html 404.html sitemap.xml robots.txt assets/img/og.png; do
+            test -s "_site/$f" || { echo "없음: $f"; exit 1; }
+          done
+          grep -q 'property="og:title"' _site/index.html
+          grep -q 'hreflang="en"' _site/index.html
+          # 결과 표가 비지 않았는지(README 블록에서 뽑은 숫자가 들어갔는지)
+          grep -q '<table' _site/results/index.html
+          ! grep -rl '{% raw %}\|{{ ' _site --include='*.html'
+      - name: 산출물 올리기
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: ./_site
+  deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

@@ -6,14 +6,20 @@
 |---|---|
 | `bin/klaw-rc-start` | Remote Control 호스트(`claude remote-control`)가 없으면 tmux 안에 띄웁니다. 이미 떠 있으면 아무것도 하지 않습니다. 끝나면 30초 뒤 다시 띄웁니다. |
 | `bin/klaw-health` | 5분마다 이 계정의 상주 서비스(`klaw-*`, enable 되고 oneshot 이 아닌 것)와 Remote Control 을 보고, 내려간 것만 다시 띄웁니다. 부팅 뒤 첫 점검은 Discord 에 한 번 알리고, 그 뒤에는 고친 것이 있을 때만 알립니다. |
-| `bin/klaw-queue` | 무거운 일(코퍼스 빌드, `check.sh`, `lake build`)을 한 번에 하나만 돌리는 줄입니다. 앞의 일을 기다렸다가 메모리 상한을 걸고 돌립니다. |
+| `bin/klaw-queue` | 무거운 일(코퍼스 빌드, `check.sh`, `lake build`)의 공용 줄입니다. 메모리·CPU 예산 안에서 겹쳐 돌리고, 일마다 메모리 상한을 겁니다(#241). |
+| `bin/klaw-queue-board`, `systemd/klaw-queue-board.service` | 빌드 줄 현황판. Discord 채널(`build-queue`, 없으면 봇만 쓰게 만듦)에 메시지 하나를 두고, 서버 메모리와 코어별 CPU 사용률, 도는 일마다 예약한 메모리·코어와 실제 사용, 기다리는 일 전부, 최근 끝난 일을 5초마다 확인해 바뀌면 그 메시지를 고칩니다(#263, #266). 할당 코어는 배치에 쓰는 예약일 뿐이라 일을 코어에 고정하거나 제한하지 않습니다. 55분마다 알림 없이 새 메시지로 바꿉니다(Discord 가 1시간 넘은 메시지의 수정 횟수를 따로 제한). 줄은 읽기만 합니다. `--print`로 보낼 내용을 미리 봅니다. 설정은 `~/.config/klaw/queue-board.env`(`CHANNEL`, `REPO`)(#254). |
 | `systemd/klaw-rc.service` | 부팅 때 `klaw-rc-start` 를 부릅니다. 멈춰도 tmux 는 끄지 않습니다(`KillMode=none`). |
 | `systemd/klaw-health.{service,timer}` | 부팅 2분 뒤와 5분마다 `klaw-health` 를 부릅니다. |
 | `bin/psi_guard.py` | 메모리 압력(PSI `/proc/pressure/memory`)과 가용 메모리로 ok/warn/crit 를 정합니다. warn 에서 지정한 이 계정의 빌드 cgroup 을 `cgroup.freeze` 로 멈추고, crit 에서 지정한 사용자 유닛(검색엔진 등)을 내립니다. 조용해지면 되돌립니다. 끝나거나 죽어도 멈춘 것을 풉니다. |
 | `bin/klaw-psi-notify` | `psi_guard` 상태를 Discord 에 고정한 메시지 하나로 계속 고칩니다. crit 에 들어갈 때만 새 메시지로 멘션하고 ok 로 돌아오면 그 메시지를 지웁니다. |
 | `bin/klaw-boot-report` | 부팅 때 한 번, 이전 부팅이 정상 종료였는지와 전역 OOM kill 수를 Discord 에 알립니다. |
 | `systemd/klaw-psi-guard.service`, `systemd/klaw-boot-report.service` | 위 두 가지를 사용자 유닛으로 띄웁니다. 설정은 `~/.config/klaw/psi-guard.env`(`PSI_ARGS`, `MENTION`, `DCARD_DIR`, `CHANNEL`). |
+| `root/harden_runner.sh` | GitHub Actions self-hosted runner 서비스(`actions.runner.*.service`)에 메모리 상한(기본 8G, swap 0)과 권한 제한(`NoNewPrivileges`, `ProtectSystem=full` 등)을 drop-in 으로 덧붙입니다. runner 가 작업 중이면 다시 띄우지 않습니다. runner 계정이 관리자·docker 무리에 있으면 경고합니다(#161). |
 | `root/apply_oom_server.sh` | 서버 전역(root): 사용자별 `MemoryHigh` 36G·`MemoryMax` 40G, oomd 가 SSH 세션을 포함한 사용자 slice 와 swap 을 봄, softdog + `RuntimeWatchdogSec=60s`, 패닉·소프트 락업 10초 뒤 재부팅. 빌드가 돌거나 36G 넘게 쓰는 사용자가 있으면 멈춥니다. |
+| `bin/klaw-status` + `klaw-status-check.timer` | 2분마다 디스크·메모리·swap 을 보고, 수준이 바뀔 때만 Discord 에 알립니다. 메모리는 커널 워터마크처럼 세 단계(주의: 새 일 멈춤, 위험: 우리 빌드 얼림, 치명: 사람 알림)로, 남은 메모리와 PSI 중 나쁜 쪽을 씁니다(#271). swap 은 쓰인 양이 아니라 다시 읽는 속도로 보고, 진입·해제 기준을 달리하고 10분 머문 뒤에만 내려갑니다(#275). |
+| `klaw-status-daily.timer` | 매일 아침 9시(한국 시각) 한 줄 요약: 디스크, 메모리, swap, 빌드 줄(잡은 일과 기다리는 수), 실패한 `klaw-*` 유닛. |
+| `bin/klaw-janitor` + `klaw-janitor.timer` | 매일 새벽 4시 30분, 보관 기간(기본 7일) 동안 안 바뀐 이 계정의 빌드 출력 폴더를 찾아 알립니다. 기본은 보고만 하고, 설정에서 `DELETE=1` 로 켜야 지웁니다. git 저장소·워크트리, 프로세스가 쓰는 폴더, `KEEP` 이름은 건드리지 않습니다. |
+| `bin/klaw-ir-report` + `klaw-ir-report.timer` | 사람이 읽는 현황 보고서를 만들어 보고서 레포와 vault `Reports/`에 올립니다(#289). 새 빌드 기록이 들어왔을 때와 하루 한 번 돕니다. 설정은 아래 "IR 보고서" 절에 있습니다. |
 | `install.sh` | 위 파일을 이 계정에 설치하고 켭니다. `--uninstall` 로 되돌립니다. |
 
 ## 설치
@@ -27,7 +33,9 @@ klaw-health --dry-run        # 무엇을 다시 띄울지 미리 보기
 
 - `rc.env`: `RC_DIR`(필수), `RC_TMUX`(tmux 세션 이름), `RC_ARGS`
 - `health.env`: `SKIP`(뺄 유닛), `DCARD_DIR`(Discord 보고 모듈 폴더, 비우면 로그만), `CHANNEL`
-- `queue.env`: `QUEUE_LOCK`, `QUEUE_MEM`
+- `queue.env`: `QUEUE_LOCK`, `QUEUE_MEM`, `QUEUE_BUDGET_MEM`, `QUEUE_CPUS`
+- `status.env`: `DISKS`, `DISK_WARN`/`DISK_CRIT`(%), `MEM_WARN`/`MEM_CRIT`(남은 %), `SWAP_WARN`/`SWAP_CRIT`(%)
+- `janitor.env`: `ROOTS`(쉼표), `KEEP_DAYS`, `KEEP`(fnmatch, 쉼표), `DELETE`
 
 로그인하지 않아도 부팅 때 사용자 유닛이 뜨려면 그 계정의 linger 가 켜져 있어야 합니다(`loginctl show-user <계정> -p Linger`). 꺼져 있으면 관리자가 한 번 `loginctl enable-linger` 를 합니다.
 
@@ -36,17 +44,148 @@ klaw-health --dry-run        # 무엇을 다시 띄울지 미리 보기
 ```bash
 klaw-queue --status
 klaw-queue --name "corpus develop" --mem 36G -- python3 ksem/kbuild.py full ...
-klaw-queue --no-wait -- scripts/check.sh   # 돌고 있는 일이 있으면 기다리지 않고 75 로 끝냄
+klaw-queue --name "check.sh #123" --mem 12G -- scripts/check.sh
+klaw-queue --no-wait -- scripts/check.sh   # 지금 자리가 없으면 기다리지 않고 75 로 끝냄
+klaw-queue --exclusive -- ./bench.sh       # 시간을 재는 일: 혼자 돌림
+klaw-queue --name "corpus develop" --elastic 16G -- python3 ksem/kbuild.py full ... --jobs 12   # 줄 상태에 따라 16G~상한
 ```
+
+### 무엇을 겹쳐 돌리나 (#241)
+
+일을 (메모리, CPU, 예상 시간) 상자로 보고, 전체가 가장 일찍 끝나는 배치를 찾습니다.
+
+1. 예상치는 같은 이름 꼴의 지난 성공 실행에서 얻습니다(번호·커밋·날짜는 빼고 비교). 성공 기록이 3번 모이기 전에는 `--mem`을 그대로 예약합니다. 그 뒤에는 실제로 쓴 메모리(페이지 캐시 제외)의 최댓값 × 1.5 + 1G를 예약합니다. `--mem`은 그대로 그 일의 상한입니다.
+2. 우선순위 순으로, 앞에 놓은 일을 미루지 않는 가장 이른 자리에 놓습니다. 큰 일이 자리를 기다리는 동안, 그 전에 끝날 작은 일이 사이에 낍니다.
+3. 같은 우선순위 안에서는 여러 정렬(긴 일 먼저, 자원을 많이 쓰는 일 먼저 등)과 지역 탐색으로 순서를 바꿔 보고 가장 일찍 끝나는 것을 씁니다. 시험에서는 일 6개의 모든 순서를 다 해 본 최적과 2% 안에서 같았습니다.
+
+겹치지 않는 것:
+
+- 이름에 `코퍼스`·`릴리스 빌드`·`전체 빌드`·`측정`이 있거나 `kbuild`를 부르는 일끼리(AGENTS.md "무거운 작업"). `check.sh` 같은 작은 일은 예산이 남으면 그 옆에서 돕니다.
+- 이름에 `측정`·`벤치`가 있거나 `--exclusive`를 준 일은 혼자 돕니다.
+- 잠금 파일을 배타로 잡는 도구(`KLAW_BUILD_LOCK`)와는 서로 기다립니다.
+
+### 메모리 몫과 동시에 도는 수 (#262)
+
+`--mem`은 최대치이고, 지금 쥔 몫은 따로 바뀝니다.
+
+- 줄에 다른 일이 없으면 몫은 최대치까지 갑니다. 기다리는 일이 있으면 "지금 사용량 + 여유(2G나 사용량의 1/4 가운데 큰 값)"로 줄여 나머지를 내줍니다. 기록이 없는 일은 4G로 시작하고, 1분이 지나면 실제 사용량만 봅니다. 기록이 있는 일은 곧 쓸 양을 아니까 지난 최고치만큼은 지켜 줍니다.
+- 새 일을 받거나 몫을 늘리는 것은, 그 뒤에도 모든 일이 최대치까지 커져 끝날 수 있는 순서가 남을 때만 합니다(은행원 알고리즘). 예산이 남아 보여도 기다리는 일이 있으면 이 검사에 걸린 것입니다.
+- 그래서 `--mem`을 꼭 필요한 만큼만 주는 것이 여전히 중요합니다. 최대치가 크면 안전한 순서가 잘 나오지 않습니다.
+- 몫은 `memory.high`로 겁니다. 넘는 일은 죽지 않고 느려집니다. 최대치는 전처럼 `memory.max`입니다.
+- 코어 예약은 최근 20초 동안 실제로 쓴 양의 1.2배까지 낮춥니다.
+
+조절되지 않는 것:
+
+- 줄을 거치지 않은 프로세스. 남은 메모리를 볼 때 셈에는 넣지만, 줄이거나 막지는 않습니다.
+- 스크립트를 바꾸기 전부터 기다리던 일. 시작할 때 읽은 코드로 끝까지 돕니다.
+- 프로세스가 실제로 쓰는 메모리. 줄은 예약(몫)만 바꾸고, 일반 프로세스가 이미 쥔 메모리는 돌려받지 못합니다. 실제로 줄어드는 것은 `--elastic` 빌드뿐입니다.
+
+동시에 도는 일의 수(슬롯)도 바뀝니다.
+
+```bash
+klaw-queue --slots 6       # 6개까지로 고정
+klaw-queue --slots auto    # 자동(기본): 4개에서 시작해 1 ~ 코어 수(QUEUE_MAX_JOBS)
+```
+
+자동일 때는 자리가 다 찼고 기다리는 일이 있으면 10초마다 하나씩 늘립니다. 메모리나 IO 압력(PSI)이 높으면 도는 수의 절반으로 줄입니다. CPU가 붐비면 늘리지 않습니다. 줄여도 돌고 있는 일은 멈추지 않습니다.
+
+`queue.env`에 `QUEUE_DYNAMIC=0`을 두면 몫과 자동 슬롯을 끄고 시작할 때의 예약을 끝까지 지킵니다.
+
+### 큰 빌드가 자리를 내주고 되찾기 (`--elastic`, #259)
+
+전체 빌드가 예산을 다 쥐면 작은 일이 몇 시간씩 기다립니다. `--elastic 최소메모리`로 넣은 일은 도는 동안 몫이 바뀝니다.
+
+| 줄 상태 | 탄력 일의 몫 |
+|---|---|
+| 비어 있음 | 최대(`--mem`, `--cpu`. 안 주면 예산 전부) |
+| 작은 일이 기다림 | 예산에서 다른 일의 예약과, 들어올 일의 몫을 뺀 나머지. 최소까지만 줄임 |
+| 작은 일이 끝남 | 여유가 15초(`QUEUE_RAISE_SEC`) 이어지면 다시 늘림 |
+| 메모리 위험(`<lock>.pause`) | 최소 |
+
+- 줄은 몫을 `KLAW_GRANT` 환경변수가 가리키는 파일에 `{"mem": 바이트, "cpu": 코어}`로 씁니다. `ksem/kpool.py`의 풀이 작업 묶음이 끝날 때마다 읽고 작업자를 끝내거나 새로 띄웁니다. 결과는 작업자 수와 상관없이 같습니다(`tests/test_kpool.py`).
+- 작은 일은 빌드가 메모리를 실제로 내놓은 뒤에 시작합니다. 몫만 줄고 아직 쥐고 있으면 기다립니다.
+- 최소는 작업자가 하나일 때의 최고치보다 크게 잡습니다. 전체 코퍼스 빌드는 16G입니다(주 프로세스 12.3G + 작업자 1.8G, #180 측정).
+- 몫을 읽지 않는 명령에는 쓰지 않습니다. 줄어들지 않으므로 작은 일이 끼지 못하고, 예약이 최소로 잡혀 예산을 넘길 수 있습니다.
+- Lean 단계는 `--lake-batch`의 묶음 크기를 줄이는 것까지만 합니다. 한 묶음이 도는 동안에는 바꾸지 않습니다.
+
+메모리를 지키는 장치는 세 겹입니다: 일마다 `MemoryMax`, 계정의 줄 전체(`klawqueue.slice`)에 거는 상한, 시작하기 전에 보는 실제 가용 메모리.
+
+빨리 끝나게 하려면 `--mem`을 꼭 필요한 만큼만 줍니다. 안 주면 `QUEUE_MEM` 전체라서, 기록이 모이기 전에는 혼자 돕니다. 이름은 같은 종류끼리 같은 꼴로 씁니다.
+
 
 - 모든 계정이 같은 잠금 파일을 씁니다. 팀 공용 폴더에 둔 스크립트 옆의 `queue.env` 가 기본값을 정하고, 개인 `~/.config/klaw/queue.env` 가 덮어씁니다.
 - 잠금 파일은 `scripts/auto_build.py` 의 코퍼스 잠금(`KLAW_BUILD_LOCK`)과 같은 파일로 둡니다. 자동 빌드와 손으로 돌린 빌드가 서로를 기다립니다.
+- 겹칠 때 예약 합의 한도는 `queue.env`의 `QUEUE_BUDGET_MEM`(기본: 전체 메모리의 78%)과 `QUEUE_CPUS`(기본: 코어 수)입니다.
+- 스크립트를 바꿀 때는 새 파일을 옆에 쓰고 `mv`로 바꿉니다. 제자리에서 덮어쓰면 기다리던 프로세스가 깨집니다.
 - 상한은 `systemd-run --user --scope -p MemoryMax=… -p MemorySwapMax=0` 입니다. 넘으면 그 일만 거둬지고 다른 사람의 일은 남습니다.
 - 공용 `queue.env`의 기본 상한(`QUEUE_MEM`)은 46G입니다. 자치법규 전체 빌드가 36G 안에서 끝나지 않아 올렸습니다(#178). `corpus-build` 워크플로는 `--mem`을 주지 않고 이 기본값을 씁니다.
 - 줄을 거치지 않은 일은 막지 못합니다. 그래서 GitHub Actions self-hosted runner 로 옮기는 안(#161)에서도 runner 의 작업이 같은 잠금을 잡게 합니다.
+
+## IR 보고서 (#289)
+
+```
+corpus-build(runner) ── 지표 파일 ──▶ INBOX ──▶ klaw-ir-report(서버 계정) ──▶ 보고서 레포 ──▶ Pages
+                                                                        └──▶ vault Reports/ (같은 내용)
+```
+
+- runner 는 숫자만 든 파일을 INBOX 에 쓰고 끝납니다. 보고서 레포의 배포 키는 runner 에 두지 않습니다.
+- 타이머가 10분마다 봅니다. 새 파일이 있거나, 그날 보고서를 아직 만들지 않았고 아침 7시가 지났으면 만듭니다.
+- 올리지 못하면 파일을 INBOX 에 그대로 두고 한 시간 뒤 다시 합니다. 그동안 유닛이 실패로 남아 `klaw-status` 요약에 나옵니다. 이유는 상태 폴더의 `status.json`에 있습니다.
+- 민감 정보 훅과 같은 패턴으로 검사하고, 하나라도 걸리면 올리지 않습니다.
+- 손으로 돌린 전체 빌드는 이렇게 넘깁니다: `python3 scripts/ir_metrics.py pack <출력> --commit <40자 해시> --snap <스냅샷> --to <INBOX>`
+
+켜는 순서:
+
+1. INBOX 폴더를 만듭니다. runner 계정과 서버 계정이 함께 쓸 수 있는 무리 쓰기 권한이 필요합니다.
+2. runner 의 `.env` 에 `KLAW_IR_INBOX` 를 더하고 runner 서비스를 다시 띄웁니다.
+3. 보고서 레포를 만들고 그 레포에만 쓰기 배포 키를 등록합니다.
+4. `~/.config/klaw/ir-report.env` 에 `INBOX`, `REPORT_REPO`, `SSH_KEY`, `VAULT` 를 적습니다. 항목의 뜻은 `bin/klaw-ir-report` 머리말에 있습니다. `REPORT_REPO` 를 비우면 vault 에만 두고, 나중에 채우면 그동안 쌓인 지표가 함께 올라갑니다.
+5. `ops/server/install.sh` 를 돌립니다.
+
+## GitHub Actions self-hosted runner (#161)
+
+서버에 runner 하나가 전용 계정(관리자·docker 무리 밖)의 시스템 서비스로 돕니다. 라벨은 `klaw-corpus` 입니다.
+
+| 워크플로 | 계기 | 하는 일 |
+|---|---|---|
+| `corpus-build` | develop 에 결과에 닿는 파일이 바뀐 push, 새 스냅샷(`repository_dispatch: snapshot`), 수동 | 전체 코퍼스 빌드 |
+| `server-check` | develop·main push, 같은 저장소 브랜치의 PR(초안 제외), 수동 | `scripts/check.sh` |
+
+- 둘 다 무거운 일은 `klaw-queue` 를 거칩니다. runner 가 하나라 작업도 한 번에 하나만 돌고, 손 빌드·자동 빌드와는 같은 잠금으로 줄을 섭니다.
+- concurrency 무리는 워크플로마다 따로입니다. 한 무리로 묶으면 GitHub 가 기다리던 작업을 새 작업으로 바꿔 버려(무리마다 대기 하나), PR 검사가 코퍼스 빌드를 밀어낼 수 있습니다.
+- runner 쪽 환경변수는 runner 폴더의 `.env` 에 둡니다: `KLAW_SNAP_ROOT`(스냅샷 폴더), `KLAW_QUEUE`(`klaw-queue` 경로), `KLAW_IR_INBOX`(IR 보고서에 넣을 지표 파일을 둘 폴더. 없으면 넘기지 않음), `KLAW_OUT_ROOT`(코퍼스 빌드 출력 폴더, runner 계정이 쓸 수 있고 50G 넘게 남은 디스크. 없으면 runner 홈의 임시 폴더를 쓰고, 자리가 모자라면 시작 전에 실패합니다). 바꾸면 runner 서비스를 다시 띄워야 읽습니다. 워크플로에는 서버 경로를 적지 않습니다.
+- Python 의존성은 `requirements.lock` 해시마다 runner 홈의 venv 하나를 만들어 다시 씁니다. Lean 은 runner 계정의 elan 을 씁니다.
+- 켜고 끄기: 저장소 변수 `KLAW_CORPUS_RUNNER=true` 가 있어야 둘 다 돌고, `KLAW_SERVER_CHECK=false` 로 `server-check` 만 끕니다.
+
+### 공개 저장소에서 지키는 것
+
+GitHub 는 공개 저장소에 self-hosted runner 를 쓰면 포크 PR 이 runner 에서 코드를 돌릴 수 있다고 경고합니다. 그래서:
+
+- self-hosted 작업의 계기는 push(develop·main), `workflow_dispatch`, `repository_dispatch`, 같은 저장소 브랜치의 `pull_request` 뿐입니다. 포크 PR 은 `if` 에서 걸러 작업을 만들지 않습니다. `pull_request_target` 은 쓰지 않습니다.
+- 작업 토큰은 `contents: read`, checkout 은 `persist-credentials: false` 입니다.
+- 저장소 설정의 Actions → General → "Approval for running fork pull request workflows from contributors" 는 "Require approval for all external contributors" 로 둡니다(포크 PR 은 GitHub-hosted 의 `check` 만 돌지만, 그것도 승인 뒤에).
+- 조직 단위 runner 는 runner group 에 묶입니다. 그 group 의 저장소 접근은 이 저장소 하나로 좁히고, "Allow public repositories" 를 켭니다. 꺼져 있으면 작업이 runner 에 닿지 않고 queued 로 남습니다.
+- 서비스에는 `root/harden_runner.sh` 로 메모리 상한과 권한 제한을 겁니다.
+
+새로 등록할 때(관리자): 저장소나 조직 설정의 Actions → Runners → New self-hosted runner 에서 받은 등록 토큰으로 runner 계정에서 `config.sh --unattended --url <저장소 주소> --token <토큰> --name <이름> --labels klaw-corpus` 를 하고, root 로 `./svc.sh install <계정>` 과 `root/harden_runner.sh` 를 돌립니다.
+
+## 코퍼스 빌드가 돌지 않을 때
+
+1. `corpus-build` 실행이 `queued`로 오래 남으면 runner 에 배정되지 않은 것입니다. runner 서비스가 떠 있고 라벨이 맞으면 위의 runner group 설정(공개 저장소 허용)을 봅니다.
+2. `queued` 실행 하나가 concurrency 자리를 쥐면 뒤의 push 실행은 `pending`이 되고, 더 새 push 가 오면 `cancelled`가 됩니다. 취소된 실행이 이어지면 그 앞의 `queued` 실행부터 봅니다.
+3. 작업이 시작됐는데 로그가 없으면 빌드 줄에서 기다리는 중입니다. `klaw-queue --status`로 봅니다. 시간 제한(24시간)에는 기다리는 시간도 들어갑니다.
 
 ## 안전 규칙
 
 - 이 도구들은 자기 계정의 사용자 유닛과 tmux 세션만 건드립니다. 다른 사람의 프로세스와 빌드는 멈추거나 죽이지 않습니다.
 - 떠 있는 Remote Control 은 다시 띄우지 않습니다. 없을 때만 새로 띄웁니다.
 - 빌드처럼 한 번 도는 유닛은 `klaw-health` 대상이 아닙니다. 끊긴 빌드를 자동으로 다시 돌리면 여러 개가 한꺼번에 떠 메모리가 다시 모자랄 수 있습니다.
+
+## Copilot 전용 러너 (#292)
+
+Copilot cloud agent 가 쓰는 조직 러너입니다(라벨 `klaw-copilot`). 작업마다 새 컨테이너를 띄우고, 작업 하나가 끝나면 컨테이너를 버립니다.
+
+- 상한: 메모리 8G(swap 없음), CPU 3, 낮은 CPU 몫, 프로세스 수 제한, 권한 모두 뺌. 호스트 경로·도커 소켓·비밀값은 붙이지 않고, 러너 등록 정보만 읽기 전용으로 붙입니다.
+- 빌드 줄이 새 일을 멈춘 동안(메모리 주의 이상)에는 다음 작업을 받지 않습니다.
+- 준비: `copilot-runner/runner.sh build`, 조직 러너 등록 토큰으로 `runner.sh register <토큰>`, 그다음 `klaw-copilot-runner.service`를 켭니다.
+- Copilot 을 self-hosted 에서 돌리려면 저장소 설정에서 Copilot 의 내장 방화벽을 꺼야 합니다(GitHub 문서). 그래서 격리는 이 컨테이너가 맡습니다.

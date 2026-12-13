@@ -4,11 +4,13 @@ order: 6
 lang: ko
 title: 파이프라인 한 바퀴
 summary: 원문 XML이 Lean 정리가 되기까지의 파이프라인, 모든 원문 유형의 XML 감사, 전체 스냅샷 빌드·부분 슬라이스 실행을 설명합니다.
-updated: 2026-12-11
-basis_commit: 08aab403ff3c
+updated: 2026-12-12
+basis_commit: c39784ce8bf4
 sources:
   - ksem/klawc.py
+  - ksem/kdeleg.py
   - ksem/kbuild.py
+  - ksem/kdocs.py
   - ksem/source_audit.py
   - ksem/ksem.py
   - ksem/ksemcheck.py
@@ -137,6 +139,7 @@ klaw는 프로그래밍 언어의 컴파일러와 같은 모양을 하고 있습
 
 - `[4b tax]`: 조문 본문 속 누진 구간표(세율표 등)를 읽어 구간이 이어지는지, 경계에서 값이 같은지 확인 (`ksem/ktax.py`, 출력 `brackets.jsonl`, Lean `Brackets/`)
 - `[4c cap]`: "100분의 30의 범위에서 대통령령으로 정하는 비율" 같은 위임 한도와 시행령 값을 짝지어 비교 (`ksem/kcap.py`, 출력 `caps.jsonl`, Lean `Caps.lean`)
+- `[4c deleg]`: 시행령·시행규칙이 `법 제X조제Y항에서 "대통령령으로 정하는 W"`처럼 위치와 함께 옮긴 위임 문구가 그 상위 조항 원문에 있는지 대조. 판정은 일치·다른 위치·문언 차이·위임 문언 없음 넷이고, 발견마다 원문을 코드포인트 목록으로 실어 커널이 판정을 확인한다 (`ksem/kdeleg.py`, 출력 `deleg.jsonl`, Lean `Delegs.lean`, 정리 `Core/Deleg.lean`) (#205)
 
 10장에서 다룹니다.
 
@@ -252,9 +255,25 @@ Lean이 모든 생성 정리를 커널에서 확인하고, 샤드마다 공리 �
 
 ## 11. 전체 스냅샷과 부분 빌드
 
-`ksem/kbuild.py full`은 먼저 스냅샷 안에서 발견한 모든 원문 유형의 `body/`·`list/` XML을 병렬로 점검하고, 유형별 카탈로그 수·XML 유효성·루트 태그·본문 가용성을 `source_audit.json`에 기록합니다. 잘못된 XML이 있으면 빌드를 실패시킵니다. 이 감사는 XML 입력의 구조·가용성 집계이지, 모든 유형에 대한 법적 분석은 아닙니다.
+`ksem/kbuild.py full`은 먼저 스냅샷 안에서 발견한 모든 원문 유형의 `body/`·`list/` XML을 병렬로 점검하고, 유형별 카탈로그 수·XML 유효성·루트 태그·본문 가용성을 `source_audit.json`에 기록합니다. 잘못된 XML이 있으면 빌드를 실패시킵니다. 이 감사는 XML 입력의 구조·가용성 집계이지 법적 분석은 아닙니다.
 
-규범 분석은 법령·행정규칙·자치법규에 적용하고, 헌재결정례는 기본으로 법령과 대조합니다(`--no-detc`로 생략 가능). 판례·행정심판례·법령해석례·조약은 XML 감사만 하며, `licbyl`은 본문 없이 목록 자료만 점검합니다.
+규범 분석은 모든 원문 유형에 적용합니다(#258). 법령·행정규칙·자치법규를 먼저 빌드하고, 나머지 여섯 유형은 법령을 문맥으로 놓고 같은 단계(인용 해석 → 문장 문법 → 충돌 검사 → Lean)를 탑니다(`--no-docs`로 생략). 헌재결정례의 위헌 조문 대조(`--no-detc`로 생략)는 따로 합니다.
+
+변환은 `ksem/kdocs.py`가 합니다. 유형마다 읽는 칸이 정해져 있습니다.
+
+| 유형 | 규범으로 읽는 칸 | 비교 상대 |
+|---|---|---|
+| 헌재결정례 `detc` | 결정요지, 주문 | 인용한 법령의 규범. 주문은 그 문서 안에서만 |
+| 판례 `prec` | 판결요지, 주문 | 위와 같음 |
+| 법령해석례 `expc` | 회답 | 위와 같음 |
+| 행정심판례 `decc` | 재결요지, 주문 | 위와 같음 |
+| 조약 `trty` | 본칙의 조 | 그 조약 안에서만 (조약의 위계는 #190) |
+| 별표·서식 `licbyl` | 법령 XML 안의 별표 본문. 표 줄과 문장이 아닌 줄은 세기만 함 | 딸린 법령 가족의 규범 |
+
+- 판결이유와 전문은 당사자 주장과 인정 사실이 섞여 있어 규범으로 읽지 않습니다.
+- 요지와 주문은 그 사건에 관한 글입니다. 그래서 규범마다 "사안: 사건번호" 조건을 붙입니다. 이 조건 때문에 판례류가 낀 충돌은 B(모든 상황)가 되지 않고 C(증인 있음)까지만 갑니다.
+- 법령 쪽 규범은 `--norms-from <법령 빌드>`로 받습니다. 법령끼리의 쌍은 법령 빌드가 이미 보았으므로 다시 세지 않습니다.
+- 결과는 `<출력>/<유형>/`에 법령과 같은 파일로 나옵니다.
 
 ```bash
 python3 ksem/kbuild.py full --snap <스냅샷> --out <출력>
@@ -275,6 +294,8 @@ python3 ksem/kbuild.py slice --base <출력>/law --target "개인정보 보호�
 | `--jobs N` | 병렬 작업 수 |
 | `--part N/K` | 법령 가족 해시로 K 조각 가운데 N번째만 검사 (큰 코퍼스용) |
 | `--detc DIR` | 헌재결정례 XML 디렉터리 |
+| `--doc KIND` | 법령이 아닌 원문의 유형(`detc`·`prec`·`expc`·`decc`·`trty`·`licbyl`). `--context`로 법령을 함께 줌 |
+| `--norms-from OUT` | 이미 끝난 법령 빌드의 규범을 비교 상대로 씀 |
 | `--date YYYYMMDD` | 스냅샷 날짜 (헌법불합치 시한 비교용) |
 | `--incremental` | 바뀐 것만 다시 |
 
@@ -290,6 +311,7 @@ python3 ksem/kbuild.py slice --base <출력>/law --target "개인정보 보호�
 [4 emit]    구조 Lean (Laws/, Refs/, Shards/)
 [4b tax]    누진 구간표                                       brackets.jsonl, Brackets/
 [4c cap]    위임 한도                                         caps.jsonl, Caps.lean
+[4c deleg]  위임 근거 대조                                    deleg.jsonl, Delegs.lean
 [5b junyong] 준용 치환
 [5 sem]     모든 문장 → IR (형식화 실패는 따로 셈)            sem/*.jsonl, coverage.json
 [7 fine]    과태료 상한                                       fines.jsonl

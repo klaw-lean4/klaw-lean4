@@ -34,6 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from kmem import Pool  # fork 전 gc.freeze (#180)
 import kmem
 import analysis
+import kdocs
 
 CIRCLED = {c: i + 1 for i, c in enumerate("①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳㉑㉒㉓㉔㉕㉖㉗㉘㉙㉚㉛㉜㉝㉞㉟㊱㊲㊳㊴㊵㊶㊷㊸㊹㊺㊻㊼㊽㊾㊿")}
 GANADA = "가나다라마바사아자차카타파하"
@@ -87,6 +88,8 @@ def item_no(ho):
     return artnum(m.group(1), br if br != "0" else "")
 
 def artlabel(code):
+    if code >= kdocs.SEC:
+        return kdocs.section_label(code)  # 판결요지, 별표 1 같은 법령 아닌 원문의 칸 (#258)
     n, b = divmod(code, 1000)
     return f"제{n}조" + (f"의{b}" if b else "")
 
@@ -196,10 +199,12 @@ def roundtrip(unit, art):
     want = "".join((x.text or "") for x in unit.iter() if x.tag in BODY_TAGS)
     return norm(want) == norm(ast_text(art))
 
-def parse_law_xml(path, is_ctx=False, part=None):
+def parse_law_xml(path, is_ctx=False, part=None, doc=""):
     with open(path, "rb") as fh:
         raw = fh.read()
     root = ET.fromstring(raw)
+    if doc and not is_ctx:  # 법령 아닌 원문을 같은 꼴의 레코드로 (#258)
+        return kdocs.parse(doc, root, path, hashlib.sha256(raw).hexdigest(), artnum)
     info = None
     for t in INFO_TAGS:
         info = root.find(t)
@@ -293,6 +298,8 @@ def parse_law_xml(path, is_ctx=False, part=None):
     if not make_skel and part and law["id"]:
         fam = _FAM_SUF_RX.sub("", norm(law["name"]))
         make_skel = (int(hashlib.md5(fam.encode()).hexdigest()[:8], 16) % part[1] != part[0])
+    # 시행일·유효기간 조항(민법 제157조·제160조, #221): 이 판본의 공포(발령)일자·번호와 같은 부칙만 본다
+    law["eff_clause"] = None if make_skel else own_eff_clause(root, info, law["effective"])
     # 부칙: 가장 최근 것만 (옛 부칙은 옛 조문 번호를 가리킨다). 문맥 전용(skeleton) 법령은 부칙을 쓰지 않는다.
     law["addendum"] = ""
     law["addendum_date"] = ""
@@ -456,13 +463,24 @@ def parent_names(name):
         out["법"] = n[: -4]
     return out
 
-REL_TOK = re.compile(r"제\d+(?:항|호)(?:의\d+)?|[가나다라마바사아자차카타파하]목|\s*\([^)]{0,80}\)|\(|전단|후단|본문|단서|각\s?호\s?외의\s?부분|각\s?(?:호|목|항)|의\s?규정")
+# '같은 조 제7항'·'이 항' 은 나열 사이에 와도 앞 인용의 법령을 바꾸지 않는다 (#193)
+REL_TOK = re.compile(r"(?:같은|이|동)\s?(?:조|항|호)(?![가-힣])|제\d+(?:항|호)(?:의\d+)?|[가나다라마바사아자차카타파하]목|\s*\([^)]{0,80}\)|\(|전단|후단|본문|단서|각\s?호\s?외의\s?부분|각\s?(?:호|목|항)|의\s?규정")
 ALIAS_DEF = re.compile(r"「([^」]{1,80})」\s*(?:\([^)]{0,30}\)\s*)?\(\s*이하\s*[\"“]([^\"”]{1,20})[\"”]\s*(?:이)?라\s?한다")
 ADDENDA_BEFORE = re.compile(r"부칙\s*(?:\([^)]{0,40}\)\s*)?$")
-LIST_GAP = re.compile(r"^\s*(?:(?:및|또는|·|ㆍ|,|부터|까지|에서|내지|와|과|이나|나|그리고)\s*){0,3}$")
+# 나열 사이 글: 접속어만 있으면 앞 인용의 법령을 잇는다. '제10조제1항부터 제3항까지, 같은 조 제7항, 제26조' 처럼
+# 항 범위와 '같은 조' 를 지우고 나면 접속어가 넷 이상 남을 수 있다 (#193)
+LIST_GAP = re.compile(r"^\s*(?:(?:및|또는|·|ㆍ|,|부터|까지|에서|내지|와|과|이나|나|그리고)\s*){0,6}$")
 REL_PI = re.compile(r"(?P<same>(?:같은|이|동)\s?(?:조|항)\s*)?(?:제(?P<p>\d+)항(?:\s*제(?P<i>\d+)호(?:의(?P<ib>\d+))?(?:\s*(?P<m1>[가나다라마바사아자차카타파하])목)?)?|(?<![\d항])제(?P<i2>\d+)호(?:의(?P<ib2>\d+))?(?:\s*(?P<m2>[가나다라마바사아자차카타파하])목)?)(?!\s*(?:의\s*\d+\s*)?(?:서식|증|표))")
 # '별지 제3호서식', '법률 제12345호', '고시 제2020-1호' 같은 문서 번호는 조문 인용이 아니다
 NOT_REL_BEFORE = re.compile(r"(?:같은\s?표|비고|전조|전항|전호|별표\s*\d+(?:의\d+)?|부칙|별지|별표|서식|법률|령|규칙|고시|훈령|예규|조례|공고|지침|규정|결정|사건|등록|허가|면허|번호)\s*$")
+
+# 조약 본문에서 다른 조약의 조: '헌장 제3조', '빈 협약 제5조'. '이 협약 제5조'·'본 협정 제5조' 는 자기 조다 (#258)
+_OTHER_TREATY_RX = re.compile(r"(?<!이 )(?<!이)(?<!본 )(?<!본)(?:협약|협정|조약|의정서|규약|헌장|규정|규칙|부속서|결의|선언)(?:\s*[0-9가-힣A-Z]{1,3})?(?:의)?\s*$")
+
+# 서식 원문에서 닫는 낫표가 깨진 이름: '특별법? 제10조'. 이름을 다 읽지 못했으므로 자기 법령의 조로 보지 않는다 (#258)
+_BROKEN_NAME_RX = re.compile(r"(?:법|법률|령|규칙|규정|조례)\s*[?？」｣』\ufffd]+\s*$")
+_THIS_TREATY_RX = re.compile(r"(?<![가-힣])(?:이|본)\s?(협약|협정|조약|의정서|규약|헌장|약정)(?:의)?\s*$")
+_TREATY_KIND_RX = re.compile(r"협약|협정|조약|의정서|규약|헌장|약정")
 
 _RESOLVE_CTX = None
 
@@ -473,9 +491,13 @@ def _init_resolve_worker(ctx):
 def _resolve_one_law(l):
     byname_id, live_labels, dup_names, fold_id = _RESOLVE_CTX
     refs, deleg, junyong = [], [], []
-    own = norm(l["name"])
     lid = l["id"]
     lname = l["name"]
+    # 법령 아닌 원문 (#258): 별표의 '제8조'·'이 영' 은 딸린 법령의 것이고(own_name), 판례의 '제3조'·'이 법' 은 어느 법인지 모른다('').
+    doc = l.get("doc", "")
+    own_name = l.get("own_name", lname)
+    own = norm(own_name)
+    own_id = lookup_law(byname_id, fold_id, own) if "own_name" in l else lid
 
     def mkref(code, pno, ino, text, m0, m1, target, art, para, item, mok=0):
         if item // 1000 > 300 or para > 100 or art // 1000 > 2000:
@@ -483,11 +505,13 @@ def _resolve_one_law(l):
         ref = {"src": lid, "src_name": lname, "src_art": code, "src_para": pno, "src_item": ino,
                "dst_name": target, "dst_art": art, "dst_para": para, "dst_item": item, "dst_mok": mok,
                "quote": text[max(0, m0 - 30): m1 + 30],
-               "dst": lid if target == own else lookup_law(byname_id, fold_id, target)}
+               "dst": own_id if target == own else lookup_law(byname_id, fold_id, target)}
+        if doc == "trty" and mok and not item:
+            ref["dst_item"], ref["dst_mok"] = mok * 1000, 0  # 조약의 '가.' 는 항 바로 아래의 호 자리다
         refs.append(ref)
         return ref
 
-    par = parent_names(lname)
+    par = parent_names(own_name)
     law_units = list(units(l))
     alias = {}
     for _c, _p, _i, _t in law_units:
@@ -495,6 +519,7 @@ def _resolve_one_law(l):
             for am in ALIAS_DEF.finditer(_t):
                 alias[norm(am.group(2))] = norm(am.group(1))
     own_items = {(a["code"], p["no"]): bool(p["items"]) for a in l["articles"] for p in a["paras"]}
+    own_treaty = (_TREATY_KIND_RX.findall(l["name"]) or [""])[-1] if doc == "trty" else ""
     last_explicit = None
     last_code = None
     # '같은 영'·'같은 규칙'의 대상: 이 조에서 마지막으로 인용한 '…령'·'…규칙' 문서 (#119 리뷰)
@@ -511,6 +536,7 @@ def _resolve_one_law(l):
             text = " " * len(text)
         spans = []
         prev_end, prev_target, prev_ref = None, None, None
+        bare_spans = set()
         qparen_end = None  # 「X」( 괄호 경로로 정한 첫 조의 괄호 닫는 자리 (#74)
         named = [(mm.start(), norm(mm.group(1))) for mm in LAWNAME_RX.finditer(text)] if "「" in text else []
         for m in CITE.finditer(text):
@@ -619,6 +645,12 @@ def _resolve_one_law(l):
                 if target is None:
                     spans.append((m_start, m_end, None, 0, 0)); prev_end = m_end
                     continue
+            elif doc and _BROKEN_NAME_RX.search(text[max(0, m_start - 12): m_start]):
+                spans.append((m_start, m_end, None, 0, 0)); prev_end, prev_target = m_end, None
+                continue
+            elif doc == "trty" and _OTHER_TREATY_RX.search(text[max(0, m_start - 30): m_start]):
+                spans.append((m_start, m_end, None, 0, 0)); prev_end, prev_target = m_end, None
+                continue
             else:
                 target = own
                 defaulted = True
@@ -629,13 +661,28 @@ def _resolve_one_law(l):
             if not ref:
                 spans.append((m_start, m_end, None, 0, 0)); prev_end = None
                 continue
+            if doc == "trty" and own_treaty:
+                tm = _THIS_TREATY_RX.search(text[max(0, m_start - 12): m_start])
+                # 항공협정의 '이 협약 제90조' 는 시카고협약이다: 자기 이름의 종류와 같을 때만 자기를 가리킨다
+                if tm and tm.group(1) == own_treaty:
+                    ref["explicit"] = True
+            if doc == "licbyl":
+                why = kdocs.annex_doubt(text, m_start, m_end, bool(rel))
+                if why:
+                    ref["doubt"] = why
+            # 별표 본문의 이름 없는 '제6조' 는 표준계약서·부록 약정 자신의 조일 수 있다. 제목의 '(제8조 관련)' 은 딸린 법령의 조다
+            if doc == "licbyl" and pno and (defaulted or (prev_ref and prev_ref.get("bare") and not (lawname or bare or rel_paren or rel))):
+                ref["bare"] = True
+                bare_spans.add((m_start, m_end))
+            if doc and rel and norm(rel).startswith("같은"):
+                ref["same_law"] = True
             if defaulted:
                 ref["alts"] = alt_laws(text, m_start, named, own)
             elif paren_amb:
                 ref["alts"], ref["amb"] = [own], "paren_list"
             spans.append((m_start, m_end, target, ref["dst_art"], ref["dst_para"]))
             tail_jun = text[m_end: m_end + 300]
-            is_jun = bool(ref["dst"] and "준용" in tail_jun and not in_paren(text, m_start)
+            is_jun = bool(doc not in kdocs.CASE and ref["dst"] and "준용" in tail_jun and not in_paren(text, m_start)
                           and JUNYONG_OBJ.match(tail_jun))
             subs = parse_subs(text0[m_end: m_end + 400]) if is_jun else []
             if is_jun:
@@ -722,8 +769,10 @@ def _resolve_one_law(l):
             r = mkref(code, pno, ino, text, m_start, m_end, tgt, art, para, item, GANADA.index(mk) + 1 if mk else 0)
             if r:
                 r["relative"] = True
+                if prev is not None and (prev[0], prev[1]) in bare_spans:
+                    r["bare"] = True
             anchors.append((m_start, m_end, tgt, art, para))
-        for m in DELEG.finditer(text0):
+        for m in () if doc in kdocs.CASE else DELEG.finditer(text0):
             deleg.append({"law": lid, "law_name": lname, "art": code, "para": pno, "to": m.group(1),
                           "quote": text[max(0, m.start() - 40): m.end() + 10]})
     return refs, deleg, junyong
@@ -815,6 +864,165 @@ ADD_EFF = re.compile(r"(\d{4}년\s*\d{1,2}월\s*\d{1,2}일|공포\s*후\s*\d+\s*
 _ADD_SENT_SPLIT_RX = re.compile(r"(?<=다)\.\s*|시행하고,|시행하며,")
 _ADD_ART_RX = re.compile(r"제(\d+)조(?:의(\d+))?(?:제(\d+)항)?")
 
+# ---------------------------------------------------------------- 시행일·유효기간 (민법 제157조·제160조, #221)
+# 부칙의 "이 법은 공포 후 6개월이 경과한 날부터 시행한다"를 민법의 기간 계산으로 날짜로 바꿔 법령정보의 시행일자와
+# 견준다. 계산은 lean/KLawC/Core/Period.lean 과 같은 정의이고, 어긋난다는 주장은 커널 decide 로 닫는다(Periods.lean).
+_EFF_SUBJ = r"이\s*(?:법률|법|영|규칙|조례|훈령|예규|고시|규정|지침|령|공고|지시|요령|기준)(?:은|는)"
+_EFF_N_RX = re.compile(_EFF_SUBJ + r"\s*(?:공포|발령)(?:한\s*날|일)?\s*(?:후|로부터|부터)\s*(\d+)\s*(일|개월|월|년)\s*(?:이|가)?\s*(?:경과한|지난)\s*날\s*(?:부터|로부터)\s*시행한다")
+_EFF_P_RX = re.compile(_EFF_SUBJ + r"\s*(?:공포|발령)한\s*날\s*(?:부터|로부터)\s*시행한다")
+_EFF_D_RX = re.compile(_EFF_SUBJ + r"\s*(\d{4})\s*[년.]\s*(\d{1,2})\s*[월.]\s*(\d{1,2})\s*일?\.?\s*(?:부터|로부터)\s*시행한다")
+_VALID_RX = re.compile(_EFF_SUBJ + r"\s*(공포|발령|시행)한\s*날\s*(?:부터|로부터)\s*(\d+)\s*(일|개월|월|년)\s*간?\s*(?:효력을\s*가진다|유효하다)")
+_ADD_HEAD_RX = re.compile(r"^\s*부\s*칙\s*(?:<[^>]*>|\((?:제\s*\d|개정)[^)]*\))?\s*")
+_ADD_OTHER_RX = re.compile(r"^\s*부\s*칙\s*\((?!제\s*\d|개정)")  # 부칙(정부조직법): 다른 법률의 부칙(타법개정)
+_ADD_SEG_RX = re.compile(r"(?=부\s*칙\s*[<(（])")
+_EFF_UNIT = {"일": "days", "개월": "months", "월": "months", "년": "years"}
+
+
+def _d8(s):
+    s = _NON_DIGIT_RX.sub("", s or "")
+    return (int(s[:4]), int(s[4:6]), int(s[6:8])) if len(s) == 8 else None
+
+
+def own_eff_clause(root, info, effective):
+    """이 판본 자신의 부칙(공포일자·번호가 기본정보와 같은 것)의 시행일 조항과 유효기간 조항. 없으면 None.
+
+    타법개정 판본의 부칙(부칙(정부조직법) <…>)은 다른 법률의 시행일이므로 보지 않는다.
+    자치법규는 부칙 하나에 모든 부칙이 이어 붙어 있어, 부칙공포일자가 공포일자와 같을 때 마지막 조각만 본다."""
+    prom = _d8(first(info, ("공포일자", "발령일자")))
+    pno = _NON_DIGIT_RX.sub("", first(info, ("공포번호", "발령번호"))).lstrip("0")
+    eff = _d8(effective)
+    if not prom or not eff or eff[0] == 9999:  # 자치법규 시행일자 9999.12.31. 은 모름 표시
+        return None
+    body = None
+    for u in root.iter():
+        if u.tag not in ("부칙단위", "부칙") or u.find("부칙공포일자") is None:
+            continue
+        if _d8(txt(u, "부칙공포일자")) != prom:
+            continue
+        c = "\n".join((x.text or "") for x in u.iter("부칙내용") if x.text)
+        if u.tag == "부칙" and u.find("부칙단위") is None and root.find(".//자치법규기본정보") is not None:
+            segs = [x for x in _ADD_SEG_RX.split(c) if x.strip()]
+            body = segs[-1] if segs else c
+        elif _NON_DIGIT_RX.sub("", txt(u, "부칙공포번호")).lstrip("0") == pno:
+            body = c
+    if not body or _ADD_OTHER_RX.match(body):
+        return None
+    flat = re.sub(r"\s+", " ", _ADD_HEAD_RX.sub("", body.strip(), count=1))
+    out = {"prom": list(prom), "eff": list(eff)}
+    m = _EFF_N_RX.search(flat)
+    if m and m.start() < 40:
+        out.update(form="elapsed", n=int(m.group(1)), unit=_EFF_UNIT[m.group(2)])
+    else:
+        m = _EFF_D_RX.search(flat)
+        dt = [int(m.group(1)), int(m.group(2)), int(m.group(3))] if m and m.start() < 40 else None
+        if dt and 1 <= dt[2] <= days_in(dt[0], dt[1]):  # "2015년 00월 00일" 자리 표시자, 달력에 없는 날(invalidDate)은 빼고
+            out.update(form="date", date=dt)
+        elif dt:
+            m = None
+        else:
+            m = _EFF_P_RX.search(flat)
+            if m and m.start() < 40:
+                out["form"] = "prom"
+    if "form" in out:
+        out["proviso"] = "다만" in flat[m.end():m.end() + 8]
+        out["text"] = flat[m.start():m.end()]
+    v = _VALID_RX.search(flat)
+    if v:
+        out["valid"] = {"from": v.group(1), "n": int(v.group(2)), "unit": _EFF_UNIT[v.group(3)], "text": v.group(0)}
+    return out if ("form" in out or "valid" in out) else None
+
+
+# lean/KLawC/Core/Period.lean 과 같은 정의. 날짜는 (연, 월, 일).
+def p_succ(x):
+    y, m, d = x
+    if d < days_in(y, m):
+        return (y, m, d + 1)
+    return (y, m + 1, 1) if m < 12 else (y + 1, 1, 1)
+
+
+def p_pred(x):
+    y, m, d = x
+    if 1 < d:
+        return (y, m, d - 1)
+    return (y, m - 1, days_in(y, m - 1)) if 1 < m else (y - 1, 12, 31)
+
+
+def p_add_days(n, x):
+    for _ in range(n):
+        x = p_succ(x)
+    return x
+
+
+def p_shift_months(x, k):
+    y, m, d = x
+    t = m - 1 + k
+    return (y + t // 12, t % 12 + 1, d)
+
+
+def p_month_end(s, k):
+    c = p_shift_months(s, k)
+    return p_pred(c) if c[2] <= days_in(c[0], c[1]) else (c[0], c[1], days_in(c[0], c[1]))
+
+
+def p_expiry(s, n, unit):
+    if unit == "days":
+        return p_add_days(max(n - 1, 0), s)
+    return p_month_end(s, n if unit == "months" else 12 * n)
+
+
+def p_elapsed_day(p, n, unit):
+    """"p 후 n 단위가 경과한 날" (제157조 초일 불산입, 제159조 말일 종료, 제160조 역 계산)."""
+    return p_succ(p_expiry(p_succ(p), n, unit))
+
+
+def p_last_day(p, n, unit, zero_hour):
+    return p_expiry(p if zero_hour else p_succ(p), n, unit)
+
+
+def period_faults(laws, date=""):
+    """시행일 조항과 시행일자의 어긋남(effectiveDate), 기준일 전에 끝난 유효기간(validityExpired). 신호 M.
+
+    effectiveDate: 부칙 시행일 조항을 민법 제157조·제159조·제160조로 계산한 날이 기본정보 시행일자와 다르다.
+    validityExpired: "공포한 날부터 N년간 효력을 가진다"의 말일이 초일 산입·불산입 두 읽기 모두에서 기준일보다 앞선다."""
+    out, basis = [], _d8(date)
+    for l in laws:
+        c = l.get("eff_clause")
+        if l.get("context") or not c:
+            continue
+        base = {"grade": "M", "law": l["id"], "law_name": l["name"], "art": 0, "para": 0, "item": 0}
+        prom, eff = tuple(c["prom"]), tuple(c["eff"])
+        if "form" in c:
+            if c["form"] == "elapsed":
+                exp, how = p_elapsed_day(prom, c["n"], c["unit"]), "elapsed"
+            elif c["form"] == "date":
+                exp, how = tuple(c["date"]), "date"
+            else:
+                exp, how = prom, "prom"
+            if exp != eff:
+                f = {**base, "kind": "effectiveDate", "form": how, "prom": list(prom), "eff": list(eff), "expect": list(exp),
+                     "proviso": c["proviso"], "quote": c["text"],
+                     "msg": f"부칙 '{c['text']}'에 따른 시행일은 {'.'.join(map(str, exp))}." +
+                            ("(민법 제157조·제160조로 계산)" if how == "elapsed" else "") +
+                            f"인데 법령정보 시행일자는 {'.'.join(map(str, eff))}.이다"}
+                f["meta_is_prom"] = eff == prom  # 시행일자가 공포일과 같다: 자치법규 메타데이터에 흔한 기본값
+                if how == "elapsed":
+                    # 초일을 산입하면(제157조 본문과 다른 셈) 시행일자와 맞는가
+                    f.update(n=c["n"], unit=c["unit"], first_day_counted=p_succ(p_expiry(prom, c["n"], c["unit"])) == eff)
+                    if f["first_day_counted"]:
+                        f["msg"] += ". 초일을 산입해 세면 시행일자와 같다"
+                out.append(f)
+        v = c.get("valid")
+        if v and basis:
+            start = eff if v["from"] == "시행" else prom
+            ends = [p_last_day(start, v["n"], v["unit"], z) for z in (False, True)]
+            if all(e < basis for e in ends):
+                out.append({**base, "kind": "validityExpired", "start": list(start), "n": v["n"], "unit": v["unit"],
+                            "basis": list(basis), "ends": [list(e) for e in ends], "quote": v["text"],
+                            "msg": f"부칙 '{v['text']}'의 기간이 기준일 {'.'.join(map(str, basis))}. 전에 끝났다"
+                                   f"(초일 불산입 {'.'.join(map(str, ends[0]))}., 산입 {'.'.join(map(str, ends[1]))}.)"})
+    return out
+
+
 # ---------------------------------------------------------------- 문언 신호 (#142, M)
 # 원문 문자열만으로 결정되는 신호. 띄어쓰기·낱말 선택처럼 판단이 드는 것은 다루지 않는다.
 _SIG_RANK = {"조": 0, "항": 1, "호": 2, "목": 3}
@@ -886,6 +1094,8 @@ def signal_faults(laws):
         for d, k, info, q in l.get("add_signals", ()):
             out.append({**base, "kind": k, "art": 0, "para": 0, "item": 0, "addendum_date": d, **info, "quote": q,
                         "msg": f"부칙({d}): " + _SIG_MSG[k](info)})
+        if l.get("doc"):
+            continue  # 법령 아닌 원문의 문단 번호는 우리가 붙인 순서다 (#258)
         seen = Counter(a["code"] for a in l["articles"])
         for a in l["articles"]:
             if a.get("deleted") or seen[a["code"]] > 1:
@@ -913,7 +1123,7 @@ def signal_faults(laws):
     return out
 
 
-def check(laws, refs, deleg, junyong, annex=(), date=""):
+def check(laws, refs, deleg, junyong, annex=(), date="", doc_stats=None):
     idx = index(laws)
     byid = {l["id"]: l for l in laws}
     faults, ok = [], []
@@ -926,13 +1136,14 @@ def check(laws, refs, deleg, junyong, annex=(), date=""):
                            "annex_code": x["annex"], "quote": x["quote"], "msg": f"이 법령의 별표 목록에 없는 인용: {nm}"})
     # 중복 조문번호
     for l in laws:
-        if l.get("context"):
+        if l.get("context") or l.get("doc") == "licbyl":
             continue
         for code, arr in idx[l["id"]].items():
             if len(arr) > 1 and code:
                 faults.append({"grade": "A", "kind": "duplicateArticle", "law": l["id"], "law_name": l["name"],
                                "art": code, "msg": f"{artlabel(code)}가 {len(arr)}번 나온다"})
     faults += signal_faults(laws)
+    faults += period_faults(laws, date)
     byname_chk = {norm(l["name"]): l for l in laws}
     # 인용 검사
     for r in refs:
@@ -944,6 +1155,14 @@ def check(laws, refs, deleg, junyong, annex=(), date=""):
                 if al and ref_resolves(idx, al["id"], r):
                     r["dst"], r["dst_name"], r["status_note"] = al["id"], nm, "ok_ambig"
                     break
+        src_doc = byid[r["src"]].get("doc")
+        if src_doc and not ref_resolves(idx, r["dst"], r):  # 법령 아닌 원문: 옛 판을 인용했을 수 있으면 결함이라 하지 않는다 (#258)
+            why = kdocs.unverifiable(byid[r["src"]], byid[r["dst"]], r)
+            if why:
+                r["status"] = "unverifiable"
+                if doc_stats is not None:
+                    doc_stats["ref:" + why] += 1
+                continue
         arts = idx[r["dst"]].get(r["dst_art"])
         base = {"law": r["src"], "law_name": r["src_name"], "art": r["src_art"], "para": r["src_para"],
                 "item": r["src_item"], "dst": r["dst"], "dst_name": byid[r["dst"]]["name"], "dst_art": r["dst_art"],
@@ -978,6 +1197,10 @@ def check(laws, refs, deleg, junyong, annex=(), date=""):
         # 조문 사본이 여럿이고 조건이 사본마다 나뉜 드문 경우: 커널 명세(사본 하나가 모두 만족)와 어긋난다. 결함이라 단정하지 않는다.
         r["status"] = "fault"; faults.append({"grade": "M", "kind": "copySplit", **base,
             "msg": f"{al}의 같은 번호 사본이 여럿이고 항·호·목 조건을 한 사본이 모두 만족하지 않는다"}); continue
+    # 판례류·조약의 없는 조 인용: 커널이 닫는 사실은 같지만, 이름이 「」 없이 쓰이고 문서마다 판이 달라 신호(M)로만 낸다 (#258)
+    for f in faults:
+        if f["grade"] == "A" and byid[f["law"]].get("doc") in kdocs.CASE + ("trty",):
+            f["grade"], f["kernel"] = "M", True
     # 기준일에 시행 중이 아닌 문안에서 나온 A 결함은 기준일 결함으로 말할 수 없다(스냅샷에는 법령마다 판본이 하나뿐이라
     # 시행 전 개정 판본이 들어온다). 출처·대상 판본의 시행일, 출처·대상 조의 조문시행일자 가운데 하나라도 기준일보다
     # 뒤이면 A 를 M 으로 내리고 그 사실을 붙인다. 커널 정리(_fault_)는 A 만 내므로 이 결함은 커널 진술에서 빠진다. (#136)
@@ -1043,29 +1266,40 @@ def check(laws, refs, deleg, junyong, annex=(), date=""):
                                "msg": f"최근 부칙이 {artlabel(code)}{'제'+pn+'항' if pn else ''}의 개정규정에 시행일을 둘 이상 준다: {sorted(ds)}"})
     # 준용 순환
     # 항 단위 그래프: (법, 조, 항). 항 없이 조 전체를 준용하면 (법, 조, 0) → 그 조의 모든 항
-    g = defaultdict(set)
-    paras_of = defaultdict(set)
+    g = defaultdict(dict)
+    paras_of = defaultdict(dict)
     # 자기 자신을 가리키는 준용(같은 조·같은 항)은 간선으로 넣지 않는다. 순환이 아니라 문장 분석의 잔여물이다 (#5)
     for r in junyong:
         a = (r["src"], r["src_art"], r["src_para"])
         b = (r["dst"], r["dst_art"], r["dst_para"])
         if a == b:
             continue
-        g[a].add(b)
-        paras_of[(r["src"], r["src_art"])].add(r["src_para"])
+        g[a][b] = None
+        paras_of[(r["src"], r["src_art"])][r["src_para"]] = None
     # 보조 간선 (법, 조, 0) → (법, 조, 항). 다만 그 항이 자기 조 전체를 준용하면 그 항으로는 잇지 않는다.
     # 제6조제2항이 "제6조를 준용"하면 자기 아닌 나머지 항을 가리키므로, 2-노드 자기 순환은 허위다 (#5)
     for (lid, art), ps in paras_of.items():
         for p_ in ps:
             if p_ and (lid, art, 0) not in g[(lid, art, p_)]:
-                g[(lid, art, 0)].add((lid, art, p_))
+                g[(lid, art, 0)][(lid, art, p_)] = None
     def plabel(x):
         return f"{artlabel(x[1])}" + (f"제{x[2]}항" if x[2] else "")
-    for scc in tarjan(g):
+    for scc in sorted(tarjan(g), key=min):
         if len(scc) > 1 or (scc[0] in g.get(scc[0], ())):
-            faults.append({"grade": "M", "kind": "junyongCycle", "law": scc[0][0], "art": scc[0][1],
-                           "law_name": byid.get(scc[0][0], {}).get("name", ""),
-                           "msg": "준용 순환: " + " → ".join(f"{byid.get(x[0],{}).get('name','?')} {plabel(x)}" for x in scc)})
+            # 대표 노드를 최소 튜플로 고르고, SCC 안의 실제 준용 간선(정렬된 인접 노드)을 따라 결정적 순서로 출력 (#206)
+            rep = min(scc)
+            scc_set = set(scc)
+            order, seen = [], {rep}
+            stack = [rep]
+            while stack:
+                u = stack.pop()
+                order.append(u)
+                for v in reversed(sorted(x for x in g.get(u, ()) if x in scc_set and x not in seen)):
+                    seen.add(v)
+                    stack.append(v)
+            faults.append({"grade": "M", "kind": "junyongCycle", "law": rep[0], "art": rep[1],
+                           "law_name": byid.get(rep[0], {}).get("name", ""),
+                           "msg": "준용 순환: " + " → ".join(f"{byid.get(x[0],{}).get('name','?')} {plabel(x)}" for x in order)})
     return faults, ok
 
 # ---------------------------------------------------------------- 헌재결정례 대조
@@ -1357,7 +1591,7 @@ def emit(laws, refs, faults, out):
             by_src[r["src"]].append(r)
     fault_by_src = defaultdict(list)
     for f in faults:
-        if f["grade"] == "A":
+        if f["grade"] == "A" or f.get("kernel"):
             fault_by_src[f["law"]].append(f)
 
     ref_buckets = defaultdict(list)
@@ -1450,6 +1684,31 @@ def emit(laws, refs, faults, out):
         mods.append("KLawC.Dates")
     elif os.path.exists(dpath):
         os.remove(dpath)
+    # 시행일·유효기간(#221): 어긋난다는 주장을 Period.lean 의 정의로 커널이 계산해 닫는다
+    # 날짜를 그대로 적은 조항("2025년 1월 1일부터", "공포한 날부터")의 어긋남은 계산이 없어 정리를 만들지 않는다
+    pfs = [f for f in faults if f["kind"] == "validityExpired" or (f["kind"] == "effectiveDate" and f["form"] == "elapsed")]
+    ppath = os.path.join(lean, "KLawC", "Periods.lean")
+    if pfs:
+        day = lambda t: f"⟨{t[0]}, {t[1]}, {t[2]}⟩"
+        lines = ["import KLawC.Core.Period\nset_option linter.all false\n",
+                 "/-! 부칙 시행일 조항·유효기간 조항의 날짜 계산(민법 제157조·제159조·제160조). 생성됨: 손으로 고치지 말 것.",
+                 "    어느 법령인지는 faults.jsonl 의 effectiveDate·validityExpired. -/",
+                 "namespace KLawC.Periods\nopen KLawC.Period\n"]
+        seen = Counter()
+        for f in pfs:
+            lines.append("/-- " + f["law_name"].replace("-/", "") + ": " + f["msg"].replace("-/", "") + " -/")
+            if f["kind"] == "effectiveDate":
+                prop = f"elapsedDay {day(f['prom'])} {f['n']} .{f['unit']} ≠ {day(f['eff'])}"
+                if f.get("first_day_counted"):
+                    prop += f" ∧ succ (expiry {day(f['prom'])} {f['n']} .{f['unit']}) = {day(f['eff'])}"
+            else:
+                prop = (f"∀ z : Bool, before (lastDay {day(f['start'])} {f['n']} .{f['unit']} z) {day(f['basis'])} = true")
+            lines.append(f"theorem p_{f['law']}_{fault_key(f, seen)} : {prop} := by decide +kernel\n")
+        lines.append("end KLawC.Periods\n")
+        write_if_changed(ppath, "\n".join(lines))
+        mods.append("KLawC.Periods")
+    elif os.path.exists(ppath):
+        os.remove(ppath)
     return mods
 
 # ---------------------------------------------------------------- main
@@ -1457,9 +1716,10 @@ SHARD_MODS = 400  # 샤드 하나가 묶는 생성 모듈 수
 _KSEM_HERE = os.path.dirname(os.path.abspath(__file__))
 
 def _compute_pipeline_versions():
-    p_hash = hashlib.sha256(b"parse-cache-v1\0" + open(os.path.abspath(__file__), "rb").read()).hexdigest()[:16]
+    p_hash = hashlib.sha256(b"parse-cache-v1\0" + b"".join(
+        open(os.path.join(_KSEM_HERE, fn), "rb").read() for fn in ("klawc.py", "kdocs.py", "ktrty.py", "kcase.py"))).hexdigest()[:16]
     h = hashlib.sha256(b"pipeline-v1\0")
-    for fn in ("klawc.py", "ksem.py", "_ksem_fast.c", "ksemcheck.py", "knp.py", "kfine.py", "analysis.py", "karith.py", "ktax.py", "kequiv.py", "kcap.py", "kmirror.py", "kamend.py", "kamend_impact.py"):
+    for fn in ("klawc.py", "ksem.py", "_ksem_fast.c", "ksemcheck.py", "knp.py", "kfine.py", "analysis.py", "karith.py", "ktax.py", "kequiv.py", "kcap.py", "kmirror.py", "kamend.py", "kamend_impact.py", "kquorum.py", "kdeleg.py", "kdocs.py", "ktrty.py", "kcase.py"):
         fp = os.path.join(_KSEM_HERE, fn)
         if os.path.exists(fp):
             h.update(fn.encode("utf-8") + b"\0" + open(fp, "rb").read() + b"\0")
@@ -1472,7 +1732,7 @@ _PARSE_CACHE_VER, _PIPELINE_VER = _compute_pipeline_versions()
 def _outputs_ready(out_dir, no_sem, no_lean):
     if not (os.path.exists(os.path.join(out_dir, "summary.json")) and os.path.exists(os.path.join(out_dir, "faults.jsonl"))):
         return False
-    for fn in ("brackets.jsonl", "equiv.jsonl", "caps.jsonl", "amend_impact.jsonl"):  # [4b tax]·[4c cap]·[4f amend] 는 --no-sem 이어도 돈다
+    for fn in ("brackets.jsonl", "equiv.jsonl", "caps.jsonl", "amend_impact.jsonl", "quorum.jsonl"):  # [4b tax]·[4c cap]·[4f amend]·[4e quorum] 는 --no-sem 이어도 돈다
         if not os.path.exists(os.path.join(out_dir, fn)):
             return False
     if not no_sem:
@@ -1490,9 +1750,9 @@ def _sha256_file(path):
         return path, hashlib.sha256(fh.read()).hexdigest()
 
 def _parse_xml_task(task):
-    f, is_ctx, part = task
+    f, is_ctx, part, doc = task
     try:
-        return f, parse_law_xml(f, is_ctx=is_ctx, part=part), None
+        return f, parse_law_xml(f, is_ctx=is_ctx, part=part, doc=doc), None
     except Exception as e:
         return f, None, f"{f}: {e}"
 
@@ -1665,6 +1925,13 @@ def make_parser():
     ap.add_argument("--incremental", action="store_true", help="이전 실행의 state.json 과 견줘 바뀐 법령과 그것을 인용하는 법령을 알리고, 바뀐 것이 없으면 건너뛴다")
     ap.add_argument("--part", default="", help="N/K: 법령 가족 해시로 K 조각 중 N 번째만 검사 (자치법규처럼 큰 코퍼스용)")
     ap.add_argument("--detc", default="", help="헌재결정례 XML 디렉터리들 (쉼표)")
+    ap.add_argument("--trty", default="", help="조약 XML 디렉터리들 (쉼표). 코퍼스 밖 조약 인용을 조약 원문의 조에 잇는다 (#188)")
+    ap.add_argument("--trty-norms", action="store_true",
+                    help="--trty 의 조약 조문을 문장 문법으로 형식화만 한다(검사 없음, #190). treaty_norms.jsonl")
+    ap.add_argument("--cases", default="", help="판례·법령해석례·행정심판례 XML 디렉터리들 (쉼표). 인용 대조층 (#188)")
+    ap.add_argument("--doc", default="", choices=("",) + kdocs.KINDS,
+                    help="--raw 가 법령이 아닌 원문일 때 그 유형 (#258). licbyl 은 --raw 에 법령 XML 을 준다(별표 본문이 거기 있다)")
+    ap.add_argument("--norms-from", default="", help="--doc 과 함께: 법령 빌드의 출력 디렉터리들 (쉼표). 그 규범과도 맞댄다")
     ap.add_argument("--date", default="", type=_ymd, help="스냅샷 날짜 YYYYMMDD (헌법불합치 시한 비교용, 기본: --raw 경로의 날짜 폴더)")
     return ap
 
@@ -1720,6 +1987,18 @@ class Build:
         self.ctx_files = _xml_files(a.context) if ctx_files is None else list(ctx_files)
         self.detc_dirs = [d for d in a.detc.split(",") if d]
         self.detc_files = _xml_files(a.detc)
+        self.case_dirs = [d for d in getattr(a, "cases", "").split(",") if d]
+        self.case_files = _xml_files(a.cases) if self.case_dirs else []
+        self.trty_dirs = [d for d in getattr(a, "trty", "").split(",") if d]
+        self.trty_files = _xml_files(a.trty) if self.trty_dirs else []
+        self.doc = getattr(a, "doc", "")
+        self.doc_stats = Counter()
+        self.norms_from = [d for d in getattr(a, "norms_from", "").split(",") if d]
+        if self.doc and set(self.files) & set(self.ctx_files):
+            sys.exit("--doc 에서는 --raw 와 --context 가 같은 경로일 수 없습니다 (심볼릭 링크로 다른 경로를 주세요)")
+        for d in self.norms_from:
+            if not os.path.exists(os.path.join(d, "state.json")):
+                sys.exit(f"--norms-from {d}: 끝난 빌드가 아닙니다 (state.json 없음)")
         self.eff_date = a.date
         if self.detc_dirs and not self.eff_date:
             # 실행한 날이 아니라 스냅샷 경로의 날짜를 쓴다. 같은 입력이면 다른 날 돌려도 같은 결과가 나와야 한다 (#138)
@@ -1729,12 +2008,13 @@ class Build:
         self.state_path = os.path.join(a.out, "state.json")
         self.parse_cache_path = os.path.join(a.out, "_parse_cache.pkl")
         self.all_files = self.files + self.ctx_files
-        self.hash_files = self.all_files + self.detc_files
+        self.hash_files = self.all_files + self.detc_files + self.case_files + self.trty_files
         # 마지막 칸은 명사구 층(kiwipiepy)이 켜졌는지. 환경만 바뀌어도 결과가 달라지므로 증분 판정에 넣는다 (#84).
         import knp as _knp
         self.np_layer = None if a.no_sem else bool(_knp.available())
         self.args_sig = [_PIPELINE_VER, a.raw, a.part, a.context, a.date, self.eff_date, a.detc, bool(a.no_lean), bool(a.no_sem),
-                         self.np_layer]
+                         self.np_layer] + ([a.cases] if self.case_dirs else []) + (["trty:" + a.trty + (":norms" if getattr(a, "trty_norms", False) else "")] if self.trty_dirs else []) + (
+            ["doc:" + self.doc] + [_sha256_file(os.path.join(d, "state.json"))[1] for d in self.norms_from] if self.doc else [])  # 끝에만 붙여 kbuild 의 sig 칸 번호를 지킨다
         self.outputs_ok = None   # stage_prepare 에서 채운다
         self.cur_fsha_pre = None  # 원문 파일 → sha256 (미리 계산한 것)
         self.laws, self.bad, self.dup, self.files_sha256, self.nfuture = [], [], [], {}, 0
@@ -1814,6 +2094,8 @@ def stage_parse(b):
             b.cur_fsha_pre = None
 
     ctx_set = set(b.ctx_files)
+    # 별표 빌드는 같은 법령 XML 을 별표 레코드와 문맥(번호 구조) 두 가지로 읽는다: 캐시 열쇠를 나눈다 (#258)
+    ckey = lambda sha, is_ctx: sha if is_ctx or not b.doc else f"{b.doc}:{sha}"
     cached_by_file = {}
     used_fshas = set()
     miss_tasks = []
@@ -1822,8 +2104,9 @@ def stage_parse(b):
         is_ctx = f in ctx_set
         f_sha = b.cur_fsha_pre.get(f) if b.cur_fsha_pre else None
         hit_law = None
-        if f_sha and f_sha in pcache:
-            lid_c, lname_c, skel_c, full_c = pcache[f_sha]
+        f_key = ckey(f_sha, is_ctx) if f_sha else None
+        if f_key and f_key in pcache:
+            lid_c, lname_c, skel_c, full_c = pcache[f_key]
             want_skel = bool(is_ctx)
             if not want_skel and part and lid_c:
                 fam_c = _FAM_SUF_RX.sub("", norm(lname_c))
@@ -1833,7 +2116,7 @@ def stage_parse(b):
                     hit_law = {**skel_c, "file": os.path.basename(f)}
                 elif full_c is not None:
                     skel_c = skeleton(copy.deepcopy(full_c))
-                    pcache[f_sha] = (lid_c, lname_c, skel_c, full_c)
+                    pcache[f_key] = (lid_c, lname_c, skel_c, full_c)
                     pcache_dirty = True
                     hit_law = {**skel_c, "file": os.path.basename(f)}
             elif full_c is not None:
@@ -1844,7 +2127,7 @@ def stage_parse(b):
             used_fshas.add(f_sha)
             cached_by_file[f] = hit_law
         else:
-            miss_tasks.append((f, is_ctx, part))
+            miss_tasks.append((f, is_ctx, part, b.doc))
 
     miss_results = {}
     rust_bin = b.rust.get("parse", {}).get("klaw-xml") if miss_tasks else None
@@ -1870,7 +2153,7 @@ def stage_parse(b):
         else:
             l, err = miss_results[f]
             if err is None and l is not None and l.get("id"):
-                sha_l = l["sha256"]
+                sha_l = ckey(l["sha256"], f in ctx_set)
                 prev_entry = pcache.get(sha_l)
                 prev_skel = prev_entry[2] if prev_entry else None
                 prev_full = prev_entry[3] if prev_entry else None
@@ -1895,7 +2178,7 @@ def stage_parse(b):
     if pcache_dirty:
         _save_parse_cache(b.parse_cache_path, pcache)
 
-    for df in b.detc_files:
+    for df in b.detc_files + b.case_files + b.trty_files:
         if b.cur_fsha_pre and df in b.cur_fsha_pre:
             b.files_sha256[df] = b.cur_fsha_pre[df]
         elif os.path.exists(df):
@@ -1907,8 +2190,11 @@ def stage_parse(b):
                 eff = _NON_DIGIT_RX.sub("", art.get("effective", "") or "")
                 if len(eff) == 8 and eff > a.date:
                     art["future"] = True; b.nfuture += 1
+    for l in laws:
+        if l.get("doc"):
+            b.doc_stats.update({"docs": 1, "docs_read": bool(l["articles"]), **l["doc_stats"]})
     nctx = sum(1 for l in laws if l.get("context"))
-    print(f"[1 parse] {len(laws) - nctx}개 법령 + 문맥 전용 {nctx}개, 해석 실패 {len(bad)}, 법령ID 중복으로 건너뜀 {len(dup)}")
+    print(f"[1 parse] {len(laws) - nctx}개 {kdocs.NAME.get(b.doc, '법령')} + 문맥 전용 {nctx}개, 해석 실패 {len(bad)}, 법령ID 중복으로 건너뜀 {len(dup)}")
 
 def _resolve_rust(b):
     """klaw-resolve 로 resolve(b.laws) 와 같은 (refs, deleg, junyong) 을 얻는다.
@@ -2012,23 +2298,63 @@ def _check_rust(b):
 def stage_check(b):
     """[3 check] 구조 검사(+ [3b detc] 헌재결정례 대조). faults.jsonl, summary.json 을 쓴다."""
     laws = b.laws
-    if "check" in b.rust:
+    if "check" in b.rust and not b.doc:
         n_ok = _check_rust(b)
         faults = b.faults
     else:
-        b.faults, b.ok = check(laws, b.refs, b.deleg, b.junyong, annex_refs(laws), b.a.date)
+        b.faults, b.ok = check(laws, b.refs, b.deleg, b.junyong, annex_refs(laws), b.a.date, b.doc_stats)
         faults = b.faults
+        if b.doc:
+            print(f"[3 check] {kdocs.NAME[b.doc]}: " + ", ".join(f"{k} {v}" for k, v in sorted(b.doc_stats.items())))
         if b.detc_dirs:
             dfs, nd = detc_check(b.detc_dirs, laws, b.eff_date)
             faults += dfs
             print(f"[3b detc] 헌재결정례 {nd}건 대조, 위헌·불합치 조문 현존 신호 {len(dfs)}")
         n_ok = len(b.ok)
+    extra_faults = False
+    trty_stats = None
+    if b.trty_dirs:
+        import ktrty
+        treaties = ktrty.load_treaties(b.trty_dirs)
+        trows, tfs, trty_stats = ktrty.treaty_check(treaties, b.refs, laws)
+        faults += tfs
+        if tfs:
+            extra_faults = True
+        os.makedirs(b.out, exist_ok=True)
+        with open(b.path("treaty_cites.jsonl"), "w", encoding="utf-8", newline="\n") as fo:
+            for r in trows:
+                fo.write(json.dumps(r, ensure_ascii=False) + "\n")
+        print(f"[3e trty] 조약 {trty_stats.get('treaties', 0)}건(조 구조 {trty_stats.get('treaties_with_articles', 0)}), "
+              f"조약 인용 {trty_stats.get('cites', 0)}, 조까지 이음 {trty_stats.get('live', 0)}, 신호 {len(tfs)}")
+        if getattr(b.a, "trty_norms", False):
+            nrows, trty_stats["norms"] = ktrty.treaty_norms(treaties)
+            with open(b.path("treaty_norms.jsonl"), "w", encoding="utf-8", newline="\n") as fo:
+                for r in nrows:
+                    fo.write(json.dumps(r, ensure_ascii=False, default=list) + "\n")
+            ns = trty_stats["norms"]
+            print(f"[3e trty] 조약 {ns['treaties']}건의 문장·항목 {ns['units']}개 중 {ns['parsed']}개를 IR 로 "
+                  f"({ns['coverage'] * 100:.2f}%), 검사는 하지 않음(#190)")
+    case_stats = None
+    if b.case_dirs:
+        import kcase
+        crows, cfs, case_stats = kcase.case_check(b.case_dirs, laws)
+        faults += cfs
+        if cfs:
+            extra_faults = True
+        os.makedirs(b.out, exist_ok=True)
+        with open(b.path("case_cites.jsonl"), "w", encoding="utf-8", newline="\n") as fo:
+            for r in crows:
+                fo.write(json.dumps(r, ensure_ascii=False) + "\n")
+        name = {"prec": "판례", "expc": "법령해석례", "decc": "행정심판례"}
+        print("[3d cases] " + ", ".join(
+            f"{name[k]} {v.get('docs', 0)}건(인용 {v.get('cites', 0)}, 이음 {v.get('linked', 0)}, 신호 {v.get('signal', 0)})"
+            for k, v in case_stats.items()))
     cnt = defaultdict(int)
     for f in faults:
         cnt[(f["grade"], f["kind"])] += 1
     print(f"[3 check] 유효 인용 {n_ok}, 진단 {len(faults)}: " + ", ".join(f"{g}/{k} {n}" for (g, k), n in sorted(cnt.items())))
     os.makedirs(b.out, exist_ok=True)
-    if "check" not in b.rust:  # Rust 는 faults.jsonl 을 이미 썼다
+    if "check" not in b.rust or b.doc or extra_faults:  # Rust 가 이미 썼더라도 추가 신호가 있으면 다시 쓴다
         with open(b.path("faults.jsonl"), "w", encoding="utf-8", newline="\n") as fo:
             for f in faults:
                 fo.write(json.dumps(f, ensure_ascii=False) + "\n")
@@ -2039,7 +2365,10 @@ def stage_check(b):
                "law_articles": {l["id"]: len(l["articles"]) for l in laws if not l.get("context")},
                "roundtrip_checked": sum(l.get("roundtrip_checked", 0) for l in laws),
                "roundtrip_ok": sum(l.get("roundtrip_ok", 0) for l in laws),
-               "refs_ok": n_ok, "faults": {f"{g}/{k}": n for (g, k), n in cnt.items()}},
+               **({"doc": b.doc, "doc_stats": dict(b.doc_stats)} if b.doc else {}),
+               "refs_ok": n_ok, "faults": {f"{g}/{k}": n for (g, k), n in cnt.items()},
+               **({"cases": case_stats} if case_stats is not None else {}),
+               **({"treaties": trty_stats} if trty_stats is not None else {})},
               open(b.path("summary.json"), "w", encoding="utf-8", newline="\n"), ensure_ascii=False, indent=1)
 
 def stage_emit(b):
@@ -2059,8 +2388,13 @@ def stage_emit(b):
     print(f"[4 emit] 구조 Lean 모듈 {len(b.mods)}개")
 
 def stage_tables(b):
-    """[4b tax] 누진 구간표, [4c equiv] 세율표 함수 동치, [4d cap] 위임 한도, [4e mirror] 대응, [4f amend] 개정 영향."""
-    import ktax, kequiv, kcap, kmirror, kamend_impact
+    """[4b tax] 누진 구간표, [4c equiv] 세율표 함수 동치, [4d cap] 위임 한도, [4e mirror] 대응, [4f amend] 개정 영향,
+    [4e quorum] 특칙·원칙 비율 요건, 위임 근거 대조(#205)."""
+    if b.doc:  # 법률 ↔ 시행령 표 대조는 법령 빌드의 일이다. 출력 파일만 비워 둔다(증분 판정 _outputs_ready)
+        for fn in ("brackets.jsonl", "equiv.jsonl", "caps.jsonl", "amend_impact.jsonl", "quorum.jsonl"):
+            dump_jsonl(b.path(fn), [])
+        return
+    import ktax, kequiv, kcap, kmirror, kamend_impact, kquorum, kdeleg
     laws, wif = b.laws, (None if b.a.no_lean else write_if_changed)
     if "tables" in b.rust:
         return _tables_rust(b, kcap, wif)
@@ -2074,6 +2408,9 @@ def stage_tables(b):
     b.mods += cmods
     print(f"[4c cap] 한도를 둔 위임 {len(cps)}쌍 대조, 한도 위반 {sum(not c['ok'] for c in cps)}"
           + (" (짝짓지 못함: " + ", ".join(f"{k} {v}" for k, v in sorted(cwhy.items())) + ")" if cwhy else ""))
+    drs, dwhy, dmods = kdeleg.run(laws, b.out, wif, b.a.date)
+    b.mods += dmods
+    print(kdeleg.summary(drs, dwhy))
     mis, mst, mmods = kmirror.run(laws, b.out, wif)
     b.mods += mmods
     print(f"[4d mirror] 국세 대응 조문 {mst['paired']}개 · 값 {mst['items']}개 대조, 어긋남 {mst['unmatched']}"
@@ -2082,6 +2419,11 @@ def stage_tables(b):
     b.mods += amods
     ac = ast["classifications"]
     print(f"[4f amend] 숫자 개정 {len(ais)}건: " + ", ".join(f"{k} {ac[k]}" for k in sorted(ac)))
+    qps, qwhy, qmods = kquorum.run(laws, b.out, wif)
+    b.mods += qmods
+    qrel = Counter(p["relation"] for p in qps)
+    print(f"[4e quorum] 특칙·원칙 비율 요건 {len(qps)}짝 대조: " + ", ".join(f"{k} {qrel[k]}" for k in ("same", "wider", "narrower", "apart"))
+          + (" (읽지 못함: " + ", ".join(f"{k} {v}" for k, v in sorted(qwhy.items()) if k != "outOfScope") + f"; 범위 밖 {qwhy['outOfScope']})" if qwhy else ""))
     tg = Counter(f"{f['grade']}/{f['kind']}" for t in tabs for f in t["faults"])
     print(f"[4b tax] 누진 구간표 {tst['tables']}개 중 {tst['read']}개 형식화 ({tst['rows']}행, 못 읽은 행 {tst['row_failed']}), "
           f"결함 {tst['faults']}" + (": " + ", ".join(f"{k} {v}" for k, v in sorted(tg.items())) if tg else ""))
@@ -2216,7 +2558,11 @@ def stage_sem(b):
                                               rec=rec)
     npj = S.propagate_junyong(laws, b.junyong, b.out, chains)
     print(f"[5b junyong] 치환을 갖춘 준용 {npj}건의 규범을 호출 지점으로 옮김")
+    if b.norms_from:
+        next_ = S.import_norms(b.norms_from, b.out)
+        print(f"[5c norms] 법령 빌드에서 같은 비교 열쇠의 규범 {next_['norm']}개, 수치 {next_['qty']}개, 정의 {next_['def']}개를 함께 봄")
     b.rep = S.coverage(total, errs)
+    b.sem_errors = errs
     _print_sem(b, b.rep, cached, len(errs), t0)
 
 def _print_sem(b, rep, cached, nerr, t0):
@@ -2333,9 +2679,12 @@ def stage_norm_checks(b):
     import ksemcheck as S, time, kfine
     t0 = time.time()
     conflicts, res_pairs, certs, qconf, dconf, fconf, st = S.run_checks(b.out, b.jobs)
+    if b.doc:
+        conflicts, res_pairs = S.drop_repeats(conflicts), S.drop_repeats(res_pairs)
     typing = b.typing
-    fines = _fines(b, S, kfine)
-    pens, pst = penalty_targets(os.path.join(b.out, "sem"), b.laws)
+    # 과태료 상한과 벌칙 대상은 법령 본문·별표에서 이미 본다(법령 빌드). 판례에 적힌 금액은 옛 판의 것이다 (#258)
+    fines = [] if b.doc else _fines(b, S, kfine)
+    pens, pst = ([], Counter()) if b.doc else penalty_targets(os.path.join(b.out, "sem"), b.laws)
     print(f"[7 penalty] 벌칙이 인용한 같은 법 조·항 {pst.get('penalty_refs', 0)}개, 의무·금지 양상 없음 {len(pens)}"
           f" (형식화 실패로 보류 {pst.get('held_failed', 0)}, 다른 법령 등 범위 밖 {pst.get('out_of_scope', 0)}, 대상 없음 {pst.get('no_target', 0)})")
     print(f"[7 fine] 과태료 금액 {len(fines)}개 대조, 상한 초과 {sum(1 for f in fines if f['amount'] > f['cap'])}")
@@ -2496,6 +2845,8 @@ def stage_shards(b):
 
 def stage_state(b):
     """다음 증분 실행이 견줄 state.json 을 쓴다. 모든 단계가 끝난 뒤에만 쓴다."""
+    if getattr(b, "sem_errors", None):  # 실패한 법령이 있으면 다음 증분이 "변경 없음"으로 건너뛰지 않게 남기지 않는다(#299)
+        return
     json.dump(b.cur_state, open(b.state_path, "w", encoding="utf-8", newline="\n"), ensure_ascii=False)
 
 STAGES = [
@@ -2556,7 +2907,13 @@ def run_build(b, stages=STAGES):
     return stopped
 
 def main(argv=None):
-    run_build(Build(make_parser().parse_args(argv)))
+    b = Build(make_parser().parse_args(argv))
+    run_build(b)
+    errs = getattr(b, "sem_errors", None)
+    if errs:  # 법령 하나의 문장층 실패는 분모에서 빠져 커버리지가 그대로 보이므로, 끝까지 돌린 뒤 실패로 끝낸다(#299)
+        print(f"[5 sem] 문장층에서 실패한 법령 {len(errs)}개 (coverage.json law_errors): "
+              + ", ".join(f"{k} {v}" for k, v in sorted(errs.items())[:5]), file=sys.stderr)
+        sys.exit(3)
 
 if __name__ == "__main__":
     main()
