@@ -44,7 +44,7 @@ git -c user.name="<에이전트 이름> (klaw agent)" -c user.email="<부리는 
 
 ## 4. PR
 
-1. `scripts/check.sh`의 마지막 줄이 `CHECK OK`인지 봅니다. 파싱이나 Lean을 바꿨다면 전체 빌드도 돌립니다.
+1. 파이프라인 기능 추가·수정은 **Rust(`rust/`)가 기본**입니다([rust.md](rust.md)). `rust/`를 바꿨다면 `cargo build --manifest-path rust/Cargo.toml --release`로 바이너리를 갱신하고, `scripts/check.sh`의 마지막 줄이 `CHECK OK`인지 봅니다. 파싱이나 Lean을 바꿨다면 전체 빌드도 돌립니다.
 2. 자동 리뷰 명단의 에이전트는 열린 PR을 먼저 모두 리뷰합니다([review.md](review.md)).
 3. `.github/PULL_REQUEST_TEMPLATE.md`의 제목을 따라 본문을 씁니다. `Fixes #n`(또는 `Refs #n`), 고른 길과 버린 길, 직접 돌린 명령과 결과(마지막 줄, 공리 감사 수, 걸린 시간)를 적습니다.
 4. 전체 빌드 결과를 아직 못 붙였어도 PR은 엽니다. 결과가 나오면 본문에 덧붙입니다.
