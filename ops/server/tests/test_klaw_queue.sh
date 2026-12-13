@@ -104,5 +104,19 @@ reset
 "$Q" --slots auto > /dev/null
 "$Q" --no-wait --mem 64M --cpu 1 --name b -- true 2>/dev/null || bad "auto 로 되돌린 뒤에도 막힘"
 wait
+# --serial-on-heavy: heavy 가 없으면 병렬, 있으면 순차(최대 1개) (#322)
+reset
+"$Q" --mem 64M --cpu 1 --serial-on-heavy --name "actions check 1" -- sh -c "$(job a 4)" 2>/dev/null &
+"$Q" --mem 64M --cpu 1 --serial-on-heavy --name "actions check 2" -- sh -c "$(job b 4)" 2>/dev/null &
+wait
+case "$(events)" in "sa sb "*|"sb sa "*) ;; *) bad "--serial-on-heavy 가 heavy 없는데 겹치지 않음: $(events)" ;; esac
+reset
+"$Q" --mem 64M --cpu 1 --name 코퍼스 -- sh -c "$(job c 6)" 2>/dev/null & sleep 1
+"$Q" --mem 64M --cpu 1 --serial-on-heavy --name "actions check 1" -- sh -c "$(job a 3)" 2>/dev/null & sleep 1
+"$Q" --no-wait --mem 64M --cpu 1 --serial-on-heavy --name "actions check 2" -- true 2>/dev/null
+[ $? -eq 75 ] || bad "heavy 중 --serial-on-heavy 두 번째가 75 가 아님"
+"$Q" --mem 64M --cpu 1 --serial-on-heavy --name "actions check 2" -- sh -c "$(job b 0)" 2>/dev/null
+wait
+case "$(events)" in *"sa "*"ea "*"sb "*"eb "*) ;; *) bad "heavy 중 --serial-on-heavy 가 순차로 돌지 않음: $(events)" ;; esac
 [ $fail -eq 0 ] && echo "klaw-queue 시험 ok"
 exit $fail

@@ -1,0 +1,8 @@
+[Unit]
+Description=klaw: IR 보고서 만들기와 게시 (새 빌드 기록이 있거나 하루 한 번)
+
+[Service]
+Type=oneshot
+Nice=10
+ExecStart=/usr/bin/python3 -I %h/.local/bin/klaw-ir-report --tick
+MemoryMax=512M

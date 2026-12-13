@@ -12,6 +12,10 @@ HEARTBEAT 초 동안 바뀐 것이 없어도 한 번 고쳐 시각을 새로 찍
 
 설정 ~/.config/klaw/queue-board.env (health.env 값을 함께 읽음)
   DCARD_DIR=<Discord 보고 모듈 폴더>(필수)  CHANNEL=build-queue  CATEGORY=자동 알림  REPO=<owner/repo, 번호를 이슈 링크로>
+  VIEW=compact   짧은 판: 도는 중·기다리는 중·최근 끝남 세 줄 (코어 표·추이 그래프 없음)
+  LIVING=1       Discord 보고 모듈에 upsert 가 있으면 채널의 "빌드 줄 현황" 카테고리 메시지 하나를 고친다.
+                 새 메시지로 바꾸지 않아 채널의 메시지 순서가 그대로 남는다. 1시간 넘은 메시지는 고치기 한도가 따로 있어
+                 LIVING_MIN_SEC(기본 60)초에 한 번까지만 고친다.
 """
 import collections, datetime as dt, glob, importlib.machinery, importlib.util, json, os, re, shutil, signal, sys, time
 from pathlib import Path
@@ -229,6 +233,24 @@ def done_part(snap, repo, n):
     return "\n".join(L + ["-# ✅ 는 종료 코드 0 이라는 뜻입니다. 검사 통과 여부는 로그에서 확인합니다"])
 
 
+def compact(snap, repo="", now=None):
+    """짧은 판: 제목과 세 줄. 메모리·CPU 수치처럼 늘 흔들리는 값은 넣지 않아 고칠 일이 적다."""
+    now = now or time.time()
+    run, wait, done = snap["running"], sorted(snap["waiting"], key=lambda t: t["eta"] or 0), snap["done"]
+    n = len(run) + bool(snap["outsider"])
+    names = ([f"🔒 {text(snap['outsider'], repo, 40)}"] if snap["outsider"] else []) + \
+            [f"{text(r['name'], repo, 40)} (<t:{int(r['start'])}:R>)" for r in run]
+    L = [f"▶️ **도는 중 {n}** · " + (" · ".join(names) if names else "없음"),
+         f"⏳ **기다리는 중 {len(wait)}** · " + (" · ".join(text(t["name"], repo, 30) for t in wait[:3]) + (f" 외 {len(wait) - 3}" if len(wait) > 3 else "") if wait else "없음")]
+    if done:
+        h = done[0]
+        L.append(f"🏁 **최근 끝남** · {'✅' if h.get('rc') == 0 else '❌'} {text(h.get('name', '?'), repo, 40)} · {span(h.get('dur', 0))} · <t:{int(h.get('at', 0))}:R>")
+    if snap["paused"]:
+        L.insert(0, f"⏸️ **새 일을 받지 않는 중**: {text(snap['paused'], '')}")
+    color = YELLOW if snap["paused"] else BLUE if n else GREEN
+    return [(f"🏗️ 빌드 줄 · 도는 중 {n} · 기다리는 중 {len(wait)}", color, "\n".join(L)[:EMBED_MAX])]
+
+
 def view(snap, repo="", now=None, trend=()):
     """보낼 embed 들 [(제목, 색, 본문)]. 상대 시각은 <t:…:R> 로만 쓴다: 시간이 흐르는 것만으로는 바뀌지 않아야 한다.
     일을 빠뜨리지 않으려고, 상한을 넘으면 링크를 빼고 이름을 줄여 다시 만든다. 그래도 넘칠 때만 뒤를 자르고 수를 적는다."""
@@ -284,6 +306,9 @@ class Board:
     def publish(self, parts, foot="5초마다 확인하고, 바뀌면 이 메시지를 고칩니다"):
         embeds = [{"title": t, "color": c, "description": d} for t, c, d in parts]
         embeds[-1].update(footer={"text": foot}, timestamp=dt.datetime.now(dt.timezone.utc).isoformat())
+        if self.conf.get("LIVING") == "1" and hasattr(self.d, "upsert"):
+            self.d.upsert("빌드 줄 현황", embeds, chan=self.conf.get("CHANNEL") or "build-queue")
+            return
         body = {"content": "", "embeds": embeds, "allowed_mentions": {"parse": []}}
         old = self.st.get("mid")
         if old and time.time() - sent_at(old) < ROTATE:
@@ -323,7 +348,8 @@ def main():
         cpu = Cpu()
         snapshot(kq, cpu)
         time.sleep(2)
-        for t, _, d in view(snapshot(kq, cpu), repo):
+        snap = snapshot(kq, cpu)
+        for t, _, d in (compact(snap, repo) if "--compact" in sys.argv else view(snap, repo)):
             print(f"== {t}\n{d}\n")
         return
     board, shown, last, sent, wait = Board(conf), {}, None, 0.0, POLL
@@ -339,8 +365,9 @@ def main():
                 if time.time() - sampled >= TREND_SEC:
                     trend.append(snap["mem"]["used"])
                     sampled = time.time()
-                v = view(snap, repo, trend=trend)
-                if v != last or time.time() - sent >= HEARTBEAT:
+                v = compact(snap, repo) if conf.get("VIEW") == "compact" else view(snap, repo, trend=trend)
+                gap = float(conf.get("LIVING_MIN_SEC", 60)) if conf.get("LIVING") == "1" else 0
+                if (v != last and time.time() - sent >= gap) or time.time() - sent >= HEARTBEAT:
                     board.publish(v)
                     last, sent = v, time.time()
                 wait = POLL

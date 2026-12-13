@@ -3,9 +3,17 @@
 새 기록은 맨 위에 씁니다. 형식: `- [장 id] 무엇을 왜 고쳤는지 (#이슈)`.
 Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
+## 2026-12-13
+
+- [구조 검사·규범 충돌 검사·Lean 커널·등급과 출력(한·영) / structure checks, norm checks, Lean kernel, grades and outputs] 부칙이 정한 조항별 효력 기한 신호 `provisionExpired`, 기한이 지난 조항을 충돌 짝에서 빼는 규칙(유형별 빌드 포함), `expiry.jsonl`을 더했습니다. (#214)
+
 ## 2026-12-12
 
 - [문장을 읽는 법(한·영) / sentence layer] 서술 명사가 또는·및으로 이어진 술어('취소 또는 정지할 수 있다')를 하나의 술어로 읽는다는 것을 더했습니다. (#308)
+- [문장을 읽는 법(한·영) / sentence layer] 읽지 못한 문장에만 쓰는 표기 규칙 표(`knorm.py`, `norm_rules.json`)와 갱신안 도구(`scripts/propose_norm_rules.py`)를 더했습니다. (#273)
+- [기록만 / log only] 어미 '-거나'를 앞말과 관계없이 연결 어미로 태깅하게 고쳤습니다. '근거나·제거나'처럼 명사에 조사가 붙은 말은 그대로입니다. 장 본문에는 바뀐 내용이 없습니다. (#303)
+- [파이프라인·구조 검사·등급과 출력·빠른 시작(한·영) / pipeline, structure checks, grades and outputs, quickstart] 헌재결정례·판례·해석례·심판례·조약·별표도 규범 분석, 충돌 검사, Lean 검증을 거친다는 것과 유형별로 읽는 칸, 단정하지 않는 인용을 적었습니다. (#258)
+- [pipeline, structure checks, grades and outputs, quickstart] Documented that the six other source types go through norm analysis, contradiction checks and Lean verification, which sections are read, and which citations are not judged. (#258)
 - [파이프라인·Lean 커널·등급과 출력(한·영) / pipeline, Lean kernel, grades and outputs] 위임 근거 대조 단계 `[4c deleg]`(`kdeleg.py`, `deleg.jsonl`, `Core/Deleg.lean`)를 더했습니다. (#205)
 - [구조 검사·Lean 커널(한·영) / structure checks, Lean kernel] 부칙 시행일·유효기간 신호(`effectiveDate`, `validityExpired`)와 민법 제157조~제160조 기간 계산 `Core/Period.lean`을 더했습니다. (#221)
 - [수치 검사(한·영) / numeric checks] 구간표 검사가 각 호 꼴 구간(「민사소송 등 인지법」 제2조제1항 등)과 계단표를 읽는다는 것을 더했습니다. (#218)

@@ -211,7 +211,7 @@ klaw 의미 검사의 중심입니다(3장, 9장).
 
 ## Core/Period.lean — 기간 계산 (민법 제157조~제160조)
 
-7장의 `effectiveDate`·`validityExpired`에 씁니다. `Day`(연, 월, 일), `succ`(다음 날), `pred`(전날), `addDays`, `shiftMonths`(n개월 뒤 해당한 날, 그 달에 없을 수 있음), `monthEnd`(제160조②③), `expiry`(기간의 말일), `elapsedDay`("공포 후 n 단위가 경과한 날" = 초일을 빼고 센 기간의 말일 다음 날), `lastDay`(초일 산입 여부 `zeroHour`를 읽기로 받음), `before`(날짜 순서).
+7장의 `effectiveDate`·`validityExpired`·`provisionExpired`에 씁니다. `Day`(연, 월, 일), `succ`(다음 날), `pred`(전날), `addDays`, `shiftMonths`(n개월 뒤 해당한 날, 그 달에 없을 수 있음), `monthEnd`(제160조②③), `expiry`(기간의 말일), `elapsedDay`("공포 후 n 단위가 경과한 날" = 초일을 빼고 센 기간의 말일 다음 날), `lastDay`(초일 산입 여부 `zeroHour`를 읽기로 받음), `before`(날짜 순서).
 
 | 정리 | 뜻 |
 |---|---|
@@ -222,7 +222,7 @@ klaw 의미 검사의 중심입니다(3장, 9장).
 | `elapsed_months_of_missing` | 해당일이 없으면 그 달 말일의 다음 날(제160조③) |
 | `elapsed_years` | 연은 12n개월 |
 
-제161조(말일이 공휴일이면 다음 날)는 행위 기한의 규정이라 시행일 계산에 넣지 않습니다. 생성 모듈 `Periods.lean`은 어긋난 법령마다 정리 하나를 `decide`로 닫습니다.
+제161조(말일이 공휴일이면 다음 날)는 행위 기한의 규정이라 시행일 계산에 넣지 않습니다. 생성 모듈 `Periods.lean`은 어긋난 법령마다, 그리고 효력 기한이 지난 조항마다 정리 하나를 `decide`로 닫습니다.
 
 ## Core/Readings.lean — 읽기는 매개변수
 

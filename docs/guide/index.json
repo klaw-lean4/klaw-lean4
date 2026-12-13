@@ -325,13 +325,14 @@
     "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "eca5ec68aff8",
-    "en": "eca5ec68aff8"
+    "ko": "c39784ce8bf4",
+    "en": "c39784ce8bf4"
    },
    "sources": [
     "compiler/README.md",
     "ksem/kbuild.py",
     "ksem/kdeleg.py",
+    "ksem/kdocs.py",
     "ksem/klawc.py",
     "ksem/ksem.py",
     "ksem/ksemcheck.py",
@@ -376,12 +377,13 @@
     "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "eca5ec68aff8",
-    "en": "eca5ec68aff8"
+    "ko": "c39784ce8bf4",
+    "en": "c39784ce8bf4"
    },
    "sources": [
     "compiler/resolve.py",
     "ksem/kcase.py",
+    "ksem/kdocs.py",
     "ksem/klawc.py",
     "ksem/ktrty.py",
     "ksem/merge_report.py",
@@ -424,21 +426,24 @@
     "en": "docs/guide/en/08-sentence-layer.md"
    },
    "updated": {
-    "ko": "2026-12-12",
-    "en": "2026-12-12"
+    "ko": "2026-12-13",
+    "en": "2026-12-13"
    },
    "basis_commit": {
-    "ko": "a0f582cff643",
-    "en": "a0f582cff643"
+    "ko": "db4559ade540",
+    "en": "db4559ade540"
    },
    "sources": [
     "ksem/_ksem_fast.c",
     "ksem/fidelity.py",
     "ksem/granularity.py",
+    "ksem/knorm.py",
     "ksem/knp.py",
     "ksem/ksem.py",
     "ksem/ksemcheck.py",
+    "ksem/norm_rules.json",
     "ksem/roundtrip.py",
+    "scripts/propose_norm_rules.py",
     "tests/sentences.txt",
     "tests/test_perf_equiv.py"
    ],
@@ -716,8 +721,8 @@
     "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "eca5ec68aff8",
-    "en": "eca5ec68aff8"
+    "ko": "c39784ce8bf4",
+    "en": "c39784ce8bf4"
    },
    "sources": [
     "docs/REVIEW.md",
@@ -915,12 +920,12 @@
     "en": "docs/guide/en/17-quickstart-and-ops.md"
    },
    "updated": {
-    "ko": "2026-12-11",
-    "en": "2026-12-11"
+    "ko": "2026-12-12",
+    "en": "2026-12-12"
    },
    "basis_commit": {
-    "ko": "08aab403ff3c",
-    "en": "08aab403ff3c"
+    "ko": "c39784ce8bf4",
+    "en": "c39784ce8bf4"
    },
    "sources": [
     "README.md",
@@ -1185,6 +1190,10 @@
    "grades-and-outputs",
    "pipeline"
   ],
+  "ksem/kdocs.py": [
+   "pipeline",
+   "structure-checks"
+  ],
   "ksem/kfine.py": [
    "law-basics",
    "numeric-checks"
@@ -1196,6 +1205,9 @@
    "pipeline",
    "quickstart-and-ops",
    "structure-checks"
+  ],
+  "ksem/knorm.py": [
+   "sentence-layer"
   ],
   "ksem/knp.py": [
    "sentence-layer"
@@ -1228,6 +1240,9 @@
    "grades-and-outputs",
    "quickstart-and-ops",
    "structure-checks"
+  ],
+  "ksem/norm_rules.json": [
+   "sentence-layer"
   ],
   "ksem/roundtrip.py": [
    "sentence-layer"
@@ -1408,6 +1423,9 @@
   "scripts/lake_gate.sh": [
    "lean-basics",
    "trust-and-limits"
+  ],
+  "scripts/propose_norm_rules.py": [
+   "sentence-layer"
   ],
   "scripts/render_review.py": [
    "grades-and-outputs",

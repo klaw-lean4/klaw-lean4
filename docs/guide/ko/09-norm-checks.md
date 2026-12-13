@@ -153,6 +153,12 @@ theorem w0_window : KLawC.Restrict.inW 0 (some 30) 20 = true ∧ KLawC.Restrict.
 
 한정어 해소는 **한정어 원자를 해석하지 않을 때의 결과**입니다. 실제 뜻으로 한 한정어가 다른 한정어를 함의하면 공존 증인을 쓸 수 없습니다(4장 6절).
 
+### 효력 기한이 지난 조항
+
+여기까지 남은 쌍이라도 한쪽이 **부칙이 정한 효력 기한이 기준일 전에 지난 조항**이면 충돌 후보로 내지 않습니다(#214, [7장](07-structure-checks.md) 7절 `provisionExpired`). 이미 효력이 끝난 조항과 지금 효력이 있는 조항은 함께 지킬 일이 없기 때문입니다. 이 쌍은 버리지 않고 `resolved.jsonl`에 두 기한(`a_expires`, `b_expires`)과 함께 남깁니다. 다른 해소 규칙을 모두 본 뒤에 확인하므로, 이 사유의 개수가 곧 기한 표지로 빠진 충돌 후보 수입니다. 날짜 비교는 `Periods.lean`의 정리가 닫습니다.
+
+수치·정의·기한 검사는 값이 같은 문장 가운데 대표 하나를 뽑아 견줍니다. 기한이 지난 값이 대표가 되어 살아 있는 값을 가리지 않도록 이 검사들에서는 처음부터 빼고, 뺀 수를 `coverage.json`의 `expired_records`에 남깁니다.
+
 ## 6. 남은 후보: B 등급과 C 등급
 
 여기까지 걸러지지 않은 쌍이 **충돌 후보**입니다. 등급은 다음 조건으로 정합니다(`check_norm_shard`).
@@ -286,6 +292,7 @@ Lean이 여기서 맡는 몫은 작습니다. 분류가 주어졌을 때 읽기�
 | 단서·특칙 | 원문 표지가 우선순위 결정 | `Specialis.resolves` (`V*`) | `resolved.jsonl` |
 | 적합·위임 범위 | 제약 아래 충돌 없음 | `fit_resolves` (`F*`) | `resolved.jsonl` |
 | 묵시적 특별규정 | 요건 포함, 같은 위계 | `subsumes`, `resolves` (`S*`) | `resolved.jsonl` |
+| 효력 기한 지남 | 부칙이 정한 기한이 기준일 전 | `Period.before` (`Periods.lean`) | `resolved.jsonl` |
 | 한정어 | 공존 이행 존재 | `Restrict.coexist` (`R*`), `inW` (`I*`) | `resolved.jsonl` |
 | 남은 후보 | B: 모든 상황 / C: 증인 | `clash_all` / `clash` + `decide` (`C*`) | `conflicts.jsonl` |
 | 정의 | 같은 낱말, 다른 정의 | — | `definition_conflicts.jsonl` |

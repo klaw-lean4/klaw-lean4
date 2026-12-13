@@ -1084,7 +1084,148 @@ for _s, _subj in [("영업을 하려는 자는 시장에게 신고하여야 한�
     _ok, _r = _K245.analyze_clause(_s, {})
     assert _ok and _r["ir"][0]["subj"] == _subj, (_s, _r["ir"])
 assert _K245.analyze_clause("고려는 시장이 하여야 한다.", {})[1]["ir"][0]["subj"] == "고려"   # '려는'으로 끝나는 명사는 그대로
+
+# --- #202: covers_detail 증인의 결정성 (PYTHONHASHSEED 무관) ---
+_c_ok, _c_wit = ksemcheck.covers_detail(["30일이내에", "60일이내에"], ["10일이내에"])
+assert not _c_ok and _c_wit["pos"] == "30일이내에" and _c_wit["neg"] == "10일이내에", _c_wit
+_c_ok2, _c_wit2 = ksemcheck.covers_detail(["60일이내에", "30일이내에"], ["10일이내에"])
+assert not _c_ok2 and _c_wit2["pos"] == "60일이내에" and _c_wit2["neg"] == "10일이내에", _c_wit2
+
+# --- #206: junyongCycle 결함의 대표 조문과 순환 순서 결정성 (실제 준용 방향, 간선 순서 무관) ---
+_junyong_test = [
+    {"src": "L1", "src_art": 2000, "src_para": 0, "dst": "L1", "dst_art": 3000, "dst_para": 0},
+    {"src": "L1", "src_art": 3000, "src_para": 0, "dst": "L1", "dst_art": 1000, "dst_para": 0},
+    {"src": "L1", "src_art": 1000, "src_para": 0, "dst": "L1", "dst_art": 2000, "dst_para": 0},
+]
+_laws_test = [{"id": "L1", "name": "순환시험법", "articles": [
+    {"code": 1000, "text": "", "paras": []}, {"code": 2000, "text": "", "paras": []}, {"code": 3000, "text": "", "paras": []}
+]}]
+_f_res, _ = klawc.check(_laws_test, [], [], _junyong_test)
+_jc = [f for f in _f_res if f["kind"] == "junyongCycle"]
+assert len(_jc) == 1 and _jc[0]["art"] == 1000, _jc  # 최소 조문(1000)이 일관되게 대표가 됨
+assert "순환시험법 제1조 → 순환시험법 제2조 → 순환시험법 제3조" in _jc[0]["msg"], _jc[0]["msg"]
+# 겹친 두 순환(1↔2, 1↔3)에서도 간선 입력 순서와 무관하게 같은 메시지
+_j_a = [{"src": "L1", "src_art": a, "src_para": 0, "dst": "L1", "dst_art": b, "dst_para": 0}
+        for a, b in [(1000, 2000), (2000, 1000), (1000, 3000), (3000, 1000)]]
+_j_b = [{"src": "L1", "src_art": a, "src_para": 0, "dst": "L1", "dst_art": b, "dst_para": 0}
+        for a, b in [(1000, 3000), (3000, 1000), (1000, 2000), (2000, 1000)]]
+_ma = [f["msg"] for f in klawc.check(_laws_test, [], [], _j_a)[0] if f["kind"] == "junyongCycle"]
+_mb = [f["msg"] for f in klawc.check(_laws_test, [], [], _j_b)[0] if f["kind"] == "junyongCycle"]
+assert _ma == _mb == ["준용 순환: 순환시험법 제1조 → 순환시험법 제2조 → 순환시험법 제3조"], (_ma, _mb)
+
+# --- #235: source_audit 다중 바이트·미지원 인코딩 선언 XML 예외 처리 ---
+import source_audit as _sa, tempfile as _tf_sa, pathlib as _pl_sa
+with _tf_sa.TemporaryDirectory() as _td_sa:
+    _bad_xml = _pl_sa.Path(_td_sa) / "euckr.xml"
+    _bad_xml.write_bytes(b'<?xml version="1.0" encoding="euc-kr"?>\n<root/>\n')
+    _rt, _el, _tc, _err = _sa._scan_xml(str(_bad_xml))
+    assert _err != "" and "multi-byte" in _err.lower(), (_rt, _el, _tc, _err)
+    _unk_xml = _pl_sa.Path(_td_sa) / "unknown.xml"
+    _unk_xml.write_bytes(b'<?xml version="1.0" encoding="foo-bar"?>\n<root/>\n')
+    _rt2, _el2, _tc2, _err2 = _sa._scan_xml(str(_unk_xml))
+    assert _err2 != "", (_rt2, _el2, _tc2, _err2)
+
+print("ok22")
 print("ok21")
+
+# 어미 '-거나' 는 앞말이 하·되·이 가 아니어도 연결 어미다 (#303). '거치거 또는 근로자대표' 같은 명사구가 생기지 않는다
+def _ir303(s):
+    ok, r = _K245.analyze_item(s)
+    assert ok, s
+    return __import__("json").dumps(r["ir"], ensure_ascii=False)
+for _s in ["사업주는 위원회의 의결을 거치거나 근로자대표의 동의를 받아야 한다", "허가를 받거나 신고를 한 자", "이의가 있거나 새로운 증거를 발견한 경우",
+           "서류를 잃어버렸거나 서류가 훼손된 경우", "물건을 주거나 이익을 제공한 자", "사업을 계속할 수 없거나 공익을 해칠 우려가 있는 경우", "시설을 부수거나 자재를 훔친 자"]:
+    assert "거 또는" not in _ir303(_s) and "거나" in _ir303(_s), (_s, _ir303(_s))
+assert _K245.analyze_clause("사업주는 위원회의 의결을 거치거나 근로자대표의 동의를 받아야 한다", {})[1]["ir"][0]["obj"] == "근로자대표의 동의"
+# 명사 + '나' 는 그대로 나열이다
+for _s, _n in [("시설물의 철거나 이전을 명할 수 있다", "철거"), ("새로운 근거나 자료를 제출하여야 한다", "근거"), ("자전거나 손수레의 통행", "자전거"), ("선거나 투표의 관리", "선거")]:
+    assert f"{_n} 또는" in _ir303(_s), (_s, _ir303(_s))
+
+# --- #214: 부칙이 정한 조항별 효력 기한("제3조제2항의 개정규정은 2020년 12월 31일까지 효력을 가진다") ---
+_XL = klawc.expiry_list
+assert _XL("제53조제3항 및 제6항") == [((53000, 3, 0), None), ((53000, 6, 0), None)]   # 생략된 조는 앞 인용에서 잇는다 (근로기준법 부칙 제15513호 제2조)
+assert _XL("제3조의2제1항제2호ㆍ제3호, 제5조") == [((3002, 1, 2000), None), ((3002, 1, 3000), None), ((5000, 0, 0), None)]
+assert _XL("제3조부터 제5조까지 및 제7조제1항부터 제3항까지") == [((3000, 0, 0), (5000, 0, 0)), ((7000, 1, 0), (7000, 3, 0))]
+# 단서·각 호·별표만 가리키거나 생략된 단위를 정할 수 없으면 읽지 않는다
+for _s in ("제3조제1항 단서", "제3조제1항 각 호 외의 부분", "제3조 및 별표 2", "제3조 및 제2항", "제3조제1항 및 제2호", "제5조부터 제3조까지", "제3조제1호가목"):
+    assert _XL(_s) is None, _s
+def _exp(adds, arts, info="<공포일자>20210105</공포일자><공포번호>20</공포번호>", tag="기본정보"):
+    r = _xml(tag, info, adds)
+    return klawc.expiry_clauses(r, r.find(tag), arts)
+def _xa(text3="", text1="", art="제3조(보고)", items=()):
+    return [A(3000, art, [P(1, "① 가. " + text1), P(2, "② 나. " + text3, items)])]
+_why = lambda x: [k["why"] for k in x["skipped"]]
+_tg = lambda x: [(t["art"], t["para"], t["item"], t["expires"]) for t in x["targets"]]
+_E = "의 개정규정은 2020년 12월 31일까지 효력을 가진다."
+_a1 = lambda body, d="20180320": _u(d, "10", "부칙 &lt;제10호,2018.3.20&gt;\n제1조(시행일) 이 법은 공포한 날부터 시행한다.\n" + body)
+_e1 = _exp(_a1("제2조(유효기간) 제3조제2항" + _E), _xa())   # 이슈 #214 재현 입력: 개정 표지가 없는 항
+assert _tg(_e1) == [(3000, 2, 0, [2020, 12, 31])] and _e1["targets"][0]["mark"] is None and _why(_e1) == [], _e1
+for _body in ("제2조(유효기간) ① 이 법의 제3조제2항" + _E, "다만, 제3조제2항의 개정규정은 2020년 12월 31일까지 유효하다.",
+              "제2조(유효기간 등) 이 법 제3조제2항의 개정규정은 2020년 12월 31일까지 그 효력을 가진다."):
+    assert _tg(_exp(_a1(_body), _xa("&lt;신설 2018. 3. 20.&gt;"))) == [(3000, 2, 0, [2020, 12, 31])], _body
+# 잇지 않는 것과 그 이유
+assert _why(_exp(_a1("제2조(유효기간) 「다른법」 제3조제2항" + _E), _xa())) == ["otherLaw"]
+assert _why(_exp(_u("20180320", "10", "부칙(정부조직법) &lt;제10호,2018.3.20&gt;\n제2조(유효기간) 제3조제2항" + _E), _xa())) == ["otherLaw"]   # 타법개정 부칙의 조는 그 법률의 조
+assert _why(_exp(_a1("제2조(유효기간) 법률 제9호 시험법 일부개정법률 제3조제2항" + _E), _xa())) == ["unread"]
+assert _why(_exp(_a1("제2조(유효기간) 제3조제2항 단서" + _E), _xa())) == ["unread"]
+assert _why(_exp(_a1("제2조(유효기간) 제3조제2항" + _E + " 다만, 이미 신고한 자는 2022년 12월 31일까지로 한다."), _xa())) == ["proviso"]
+assert _why(_exp(_a1("제2조(유효기간) 제9조" + _E), _xa())) == ["noTarget"]
+assert _why(_exp(_a1("제2조(유효기간) 제3조제2항의 개정규정은 2020년 12월 32일까지 효력을 가진다."), _xa())) == ["noDate"]
+assert _why(_exp(_a1("제2조(유효기간) 제3조제2항" + _E, ""), _xa())) == ["noDate"]
+assert _why(_exp(_a1("제2조(유효기간) 제3조제2항" + _E), _xa(), "<공포일자>20210105</공포일자><공포번호>20</공포번호><제개정구분>전부개정</제개정구분>")) == ["rewritten"]
+# 다시 고친 조항: 그 항의 표지로 본다. 같은 조의 다른 항만 고친 것(근로기준법 제53조제7항 <신설 2021. 1. 5.>)과 제목개정은 아니다
+_b2 = _a1("제2조(유효기간) 제3조제2항" + _E)
+assert _why(_exp(_b2, _xa("<신설 2018. 3. 20., 개정 2021. 1. 5.>"))) == ["reamended"]
+assert _why(_exp(_b2, _xa("<신설 2018. 3. 20.> [전문개정 2021. 1. 5.]"))) == ["reamended"]
+assert _why(_exp(_b2, _xa("<신설 2018. 3. 20.>", items=[{"no": 1000, "text": "1. 다 <개정 2021. 1. 5.>", "subs": []}]))) == ["reamended"]
+assert _why(_exp(_b2, _xa("<신설 2018. 3. 20.> [종전 제3조는 제4조로 이동 <2021. 1. 5.>]"))) == ["moved"]
+for _t3, _t1 in (("<신설 2018. 3. 20.>", "<신설 2021. 1. 5.>"), ("<신설 2018. 3. 20.> [제목개정 2021. 1. 5.]", "")):
+    _x = _exp(_b2, _xa(_t3, _t1))
+    assert _tg(_x) == [(3000, 2, 0, [2020, 12, 31])] and _x["targets"][0]["mark"] == [2018, 3, 20], _x
+assert _why(_exp(_a1("제2조(유효기간) 제3조" + _E), _xa("", "<신설 2021. 1. 5.>"))) == ["reamended"]   # 조 전체를 가리키면 조 안의 모든 표지
+# 같은 조항에 기한이 둘이면 늦은 것
+assert _tg(_exp(_b2 + _u("20190101", "11", "부칙 &lt;제11호&gt; 제3조제2항의 개정규정은 2030년 12월 31일까지 효력을 가진다."), _xa())) == [(3000, 2, 0, [2030, 12, 31])]
+# 자치법규: 한 칸에 이어 붙은 부칙은 조각 머리의 날짜로 가른다. 머리에 날짜가 없으면 잇지 않는다
+_oa = lambda h: ("<부칙><부칙공포일자>20210105</부칙공포일자><부칙공포번호>20</부칙공포번호><부칙내용>" + h + " 제3조제2항" + _E +
+                 "\n부칙 &lt;개정 2021.1.5 조례제20호&gt; 이 조례는 공포한 날부터 시행한다.</부칙내용></부칙>")
+assert _exp(_oa("부칙 &lt;개정 2018.3.20 조례제10호&gt;"), _xa(), tag="자치법규기본정보")["targets"][0]["prom"] == [2018, 3, 20]
+assert _why(_exp(_oa("부칙"), _xa(), tag="자치법규기본정보")) == ["noDate"]
+# 덮는 기한: 조 전체 < 항. 항의 기한이 남아 있으면 그 항은 지난 것이 아니다
+_rows = ((3000, 0, 0, (2020, 12, 31), True), (3000, 2, 0, (2030, 12, 31), False), (5000, 1, 2000, (2020, 12, 31), True))
+assert [ksemcheck.expiry_of(_rows, *x) for x in ((3000, 1, 0), (3000, 2, 0), (5000, 1, 0), (5000, 1, 2000), (5000, 2, 2000), (4000, 1, 0))] == \
+    [[2020, 12, 31], None, None, [2020, 12, 31], None, None]
+# 견본을 끝까지: 기준일만 바꿔 같은 OUT 에 이어 돌려도(문장·레코드 캐시 재사용) 처음부터 돌린 것과 같다
+import contextlib as _cl, io as _io
+_SX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "samples", "sample_expiry")
+def _run_x(out, date):
+    with _cl.redirect_stdout(_io.StringIO()), _cl.redirect_stderr(_io.StringIO()):
+        klawc.run_build(klawc.Build(klawc.make_parser().parse_args(["all", "--raw", _SX, "--out", out, "--no-lean", "--jobs", "1"] + (["--date", date] if date else []))))
+    rd = lambda n: [json.loads(l) for l in open(os.path.join(out, n), encoding="utf-8")]
+    return ([(f["art"], f["para"], f["expires"], f["grade"]) for f in rd("faults.jsonl") if f["kind"] == "provisionExpired"],
+            sorted(c["b"]["art"] for c in rd("conflicts.jsonl")), len(rd("quantity_conflicts.jsonl")),
+            [(c["a"]["art"], c["b"]["art"], c["a_expires"], c["b_expires"]) for c in rd("resolved.jsonl") if c["why"] == ksemcheck.EXPIRED_WHY],
+            json.load(open(os.path.join(out, "summary.json"), encoding="utf-8"))["expiry"])
+_xs = {"targets": 2, "unmarked": 0, "skipped": {"otherLaw": 1, "reamended": 1}}
+_live = ([], ["제3조 제2항", "제4조 제2항", "제5조 제2항"], 1, [], _xs)
+_gone = ([(3000, 2, [2020, 12, 31], "M"), (6000, 2, [2020, 12, 31], "M")], ["제4조 제2항", "제5조 제2항"], 0,
+         [("제3조 제1항", "제3조 제2항", None, [2020, 12, 31])], _xs)
+with _tf.TemporaryDirectory() as _td:
+    # 기한 당일(2020-12-31)까지는 효력이 있다. 기준일을 주지 않으면 예전처럼 아무것도 빼지 않는다
+    for _d, _want in (("20190101", _live), ("20261209", _gone), ("20201231", _live), ("20210101", _gone), ("", _live)):
+        _got = _run_x(_td, _d)
+        assert _got == _want, (_d, _got)
+# 기한이 지난 조항을 준용해 옮긴 규범도 짝에서 뺀다
+with _tf.TemporaryDirectory() as _td:
+    os.makedirs(os.path.join(_td, "sem")); os.makedirs(os.path.join(_td, "shards"))
+    _jr = {"ok": True, "role": "main", "unit": "para", "art": 3000, "para": 2, "item": 0, "sent": 0, "text": "갑은 장부를 보관하여야 한다", "refs": [],
+           "readings": 1, "ir": [{"mod": "OBL", "subj": "갑", "obj": "장부", "verb": "보관하", "conds": [], "excs": [], "args": []}]}
+    with open(os.path.join(_td, "sem", "J2.jsonl"), "w", encoding="utf-8") as _fh:
+        _fh.write('{"_meta": true}\n' + json.dumps(_jr, ensure_ascii=False) + "\n")
+    _jl = [L("J1", "준용하는법", [A(9000, "제9조")]), {**L("J2", "준용받는법", [A(3000, "제3조", [P(2)])]), "expired": ((3000, 2, 0, (2020, 12, 31), True),)}]
+    assert ksemcheck.propagate_junyong(_jl, [{"src": "J1", "src_art": 9000, "src_para": 0, "dst": "J2", "dst_art": 3000, "dst_para": 2, "subs": [["갑", "을"]]}], _td) == 1
+    _jn = [json.loads(l) for f in os.listdir(os.path.join(_td, "shards")) for l in open(os.path.join(_td, "shards", f), encoding="utf-8")]
+    assert [(n["subj"], n["art"], n["expired"]) for n in _jn] == [("을", 9000, [2020, 12, 31])], _jn
+print("ok22")
 
 # 서술 명사가 또는·및으로 이어진 술어 (#308). 하나의 술어로 두고 둘로 나누지 않는다
 for _s, _v, _o in [("시장은 허가를 취소 또는 정지할 수 있다", "취소 또는 정지", "허가"), ("결재권자는 비밀분류사항을 검토 및 조정하여야 한다", "검토 및 조정하", "비밀분류사항"),

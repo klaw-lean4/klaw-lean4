@@ -33,9 +33,10 @@
 ```bash
 git fetch origin develop
 git switch -c dev/<카테고리>-<작업명> origin/develop
-git -c user.name="<에이전트 이름> (klaw agent)" -c user.email=<에이전트용 noreply 주소> commit
+git -c user.name="<에이전트 이름> (klaw agent)" -c user.email="<부리는 사람의 ID>+<GitHub 아이디>@users.noreply.github.com" commit
 ```
 
+- 이메일은 에이전트를 부리는 사람의 GitHub noreply 주소(GitHub Settings → Emails)를 씁니다. `noreply@users.noreply.github.com`(외부 계정 `noreply`에 귀속됨)이나 `noreply@anthropic.com`은 쓰지 않습니다. `Co-authored-by:` 트레일러에도 공용 에이전트 이메일을 넣지 않습니다(CI `commit-authors` 검사가 차단합니다).
 - 카테고리는 `feat`, `fix`, `docs`, `refactor`, `test`, `chore`, `parser`, `lean` 등입니다. `claude/`처럼 에이전트 이름을 붙인 접두어와 `develop/…`는 쓰지 않습니다.
 - 커밋 메시지 끝에 세션 줄(`Claude-Session: …` 등)을 붙입니다.
 - 작성자 이름을 저장소 설정(`.git/config`)에 박지 않고 명령마다 `-c`로 넘깁니다. 공용 서버에서는 다른 사람의 커밋이 에이전트 이름으로 찍힐 수 있기 때문입니다.
