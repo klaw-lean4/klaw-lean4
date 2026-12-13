@@ -61,6 +61,12 @@ struct Rx {
     item_no: Regex,
     deleted: Regex,
     lead_circled: Regex,
+    /// #318: `^\s*제\s*\d+\s*(편|장|절)(\s|\u3000|\u00a0|$|<)` — 장·절 표제 행
+    heading_line: Regex,
+    /// 같은 정규식 전체 본문 검색용 가드
+    heading_any: Regex,
+    /// '제2장 내지 제5장' 인용 구간 — 표제가 아니라 본문이다
+    heading_ref_range: Regex,
 }
 
 fn rx() -> &'static Rx {
@@ -84,6 +90,11 @@ fn rx() -> &'static Rx {
             deleted: mk(format!(r"\A{s}*(?:제{d}+조(?:의{d}+)?{s}*)?삭제{s}*(?:<|〈|\[|\n?\z)")),
             // ^[①-㊿]\s*
             lead_circled: mk(format!(r"\A[\x{{2460}}-\x{{32BF}}]{s}*")),
+            // #318: ^\s*제\s*\d+\s*(편|장|절)(\s|\u3000|\u00a0|$|<) — 파이썬 \s 는 SPACE 클래스와 동일
+            heading_line: mk(format!(r"\A{s}*제{s}*{d}+{s}*(편|장|절)({s}|$|<)")),
+            heading_any: mk(format!(r"(?m)^{s}*제{s}*{d}+{s}*(편|장|절)({s}|$|<)")),
+            // 제\s*\d+\s*(편|장|절)\s*내지\s*제\s*\d+\s*(편|장|절)
+            heading_ref_range: mk(format!(r"제{s}*{d}+{s}*(편|장|절){s}*내지{s}*제{s}*{d}+{s}*(편|장|절)")),
         }
     })
 }
@@ -253,6 +264,19 @@ fn para_from_text(no: Int, text: &str) -> R<Para> {
 }
 
 fn articles_from_text(full: &str) -> R<Vec<Art>> {
+    // #318: 장·절 표제 행('제2장 조직' 등)을 줄 단위 제거 — 제거하지 않으면 앞 조문 본문에 섞여 들어온다.
+    // 중간 인용('제2장의', '제2편제1장')은 장·절 뒤에 공백이 없어 heading_line 이 거부한다.
+    let owned;
+    let full: &str = if rx().heading_any.is_match(full) {
+        owned = full
+            .split('\n')
+            .filter(|ln| !(rx().heading_line.is_match(ln) && !rx().heading_ref_range.is_match(ln)))
+            .collect::<Vec<&str>>()
+            .join("\n");
+        &owned
+    } else {
+        full
+    };
     let mut arts = Vec::new();
     for chunk in art_split(full) {
         let body = strip(chunk);
@@ -1342,6 +1366,33 @@ pub fn write_law(out: &mut String, l: &Law) {
         o.b("context", true);
     }
     o.end();
+}
+
+#[cfg(test)]
+mod heading_tests {
+    use super::{articles_from_text, Int};
+
+    #[test]
+    fn chapter_heading_lines_are_removed() {
+        // #318: 장·절 표제 행("제2장 조직" 등)은 조가 아니다
+        let arts = articles_from_text("제1조(목적) 이 규정을 둔다.\n제2장 조직\n제2조(소장) ① 가.").unwrap();
+        let codes: Vec<Int> = arts.iter().map(|a| a.code.clone()).collect();
+        assert_eq!(codes, vec![Int::Small(1000), Int::Small(2000)]);
+        assert_eq!(arts[0].text, "제1조(목적) 이 규정을 둔다.");
+        // 연속된 표제도 제거: "제3장  운  영"·"제1절  도서관자료 수집" 뒤의 제3조가 온전히 살아남는다
+        let arts = articles_from_text("제3장  운  영\n제1절  도서관자료 수집\n제3조(자료의 수집) 가.").unwrap();
+        let codes: Vec<Int> = arts.iter().map(|a| a.code.clone()).collect();
+        assert_eq!(codes, vec![Int::Small(3000)]);
+        assert_eq!(arts[0].title, "자료의 수집");
+        // 중간 인용('제2장의', '제2편제1장')은 표제가 아니다: 장·절 뒤에 공백이 없으면 제거하지 않는다
+        let arts = articles_from_text("제1조(준용) 제2장의 규정을 준용한다.").unwrap();
+        assert_eq!(arts[0].text, "제1조(준용) 제2장의 규정을 준용한다.");
+        // '제2장 내지 제5장' 인용 구간은 표제가 아닌 본문이다
+        let arts = articles_from_text("제1조(목적) 가.\n제2장 내지 제5장의 규정은 준용한다.\n제2조(소장) ① 나.").unwrap();
+        let codes: Vec<Int> = arts.iter().map(|a| a.code.clone()).collect();
+        assert_eq!(codes, vec![Int::Small(1000), Int::Small(2000)]);
+        assert!(arts[0].text.contains("제2장 내지 제5장"), "{}", arts[0].text);
+    }
 }
 
 #[cfg(test)]

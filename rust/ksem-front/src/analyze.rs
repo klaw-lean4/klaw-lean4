@@ -115,13 +115,25 @@ fn ir_from_elems(st: &mut Store, k: &Kw, elems: Vid, mode: &str, verb: &str, del
     ir
 }
 
-fn lattice(words: &[&str], nouns: &HashSet<String>) -> Vec<Vec<(&'static str, String)>> {
-    if nouns.is_empty() {
-        return words.iter().map(|w| compute_tags(w)).collect();
+/// `ksem._is_jugeo_noun(words, i)`: '주거나' 가 명사 '주거' + '나' 인가를 앞말로 가른다 (#343).
+fn is_jugeo_noun(words: &[&str], i: usize) -> bool {
+    if i == 0 || words[i] != "주거나" {
+        return false;
     }
+    if words[i - 1] == "또는" {
+        return i >= 2 && compute_tags(words[i - 2].trim_end_matches(',')).iter().all(|(t, _)| *t != "CONVW");
+    }
+    compute_tags(words[i - 1]).iter().any(|(t, _)| matches!(*t, "GEN" | "DET"))
+}
+
+fn lattice(words: &[&str], nouns: &HashSet<String>) -> Vec<Vec<(&'static str, String)>> {
     words
         .iter()
-        .map(|w| {
+        .enumerate()
+        .map(|(i, w)| {
+            if is_jugeo_noun(words, i) {
+                return vec![("CONJNO", "주거".to_string())];
+            }
             let mut tags = compute_tags(w);
             if nouns.contains(*w) {
                 let mut set: BTreeSet<(&'static str, String)> = tags.into_iter().collect();
