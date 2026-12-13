@@ -11,7 +11,17 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "ksem"))
 import ksem  # noqa: E402
 
-BIN = Path(__file__).resolve().parent / "target/release/ksem-earley"
+def _ws_bin(name):
+    import os
+    exe = name + (".exe" if os.name == "nt" else "")
+    here = Path(__file__).resolve().parent
+    ws = here.parent / "target" / "release" / exe
+    if ws.is_file():
+        return ws
+    cr = here / "target" / "release" / exe
+    return cr if cr.is_file() else ws
+
+BIN = _ws_bin("ksem-earley")
 TEXT_TAGS = re.compile(r"<(조문내용|항내용|호내용|목내용)>(.*?)</\1>", re.S)
 
 

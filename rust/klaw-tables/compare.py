@@ -14,12 +14,22 @@ cases=N mismatches=M 을 찍고, 어긋나면 첫 JSON 경로를 보이고 1 로
 import argparse, contextlib, io, json, os, subprocess, sys, time
 from collections import Counter
 
+def _ws_bin(name, crate_dir=None):
+    exe = name + (".exe" if os.name == "nt" else "")
+    ws = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "target", "release", exe)
+    if os.path.isfile(ws):
+        return ws
+    cd = crate_dir or os.path.dirname(os.path.abspath(__file__))
+    cr = os.path.join(cd, "target", "release", exe)
+    return cr if os.path.isfile(cr) else ws
+
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 WT = os.path.abspath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, os.path.join(WT, "ksem"))
 import klawc  # noqa: E402
 
-BIN = os.path.join(HERE, "target", "release", "klaw-tables")
+BIN = _ws_bin("klaw-tables")
 
 
 def stage_tables_rust(b, laws_jsonl, binary=BIN, jobs=None):

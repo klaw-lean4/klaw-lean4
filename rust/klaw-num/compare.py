@@ -12,13 +12,23 @@ cases=N mismatches=M 을 찍고, 불일치가 있으면 첫 차이 자리(JSON �
 import argparse, contextlib, signal, glob, io, json, os, re, shutil, subprocess, sys, tempfile, time
 from fractions import Fraction
 
+def _ws_bin(name, crate_dir=None):
+    exe = name + (".exe" if os.name == "nt" else "")
+    ws = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "target", "release", exe)
+    if os.path.isfile(ws):
+        return ws
+    cd = crate_dir or os.path.dirname(os.path.abspath(__file__))
+    cr = os.path.join(cd, "target", "release", exe)
+    return cr if os.path.isfile(cr) else ws
+
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, os.path.join(ROOT, "ksem"))
 import karith, kfine, kcap, ktax, ksem, klawc  # noqa: E402
 import ksemcheck  # noqa: E402
 
-BIN = os.path.join(HERE, "target", "release", "klaw-num")
+BIN = _ws_bin("klaw-num")
 
 
 def frac(q):

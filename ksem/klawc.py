@@ -1204,7 +1204,7 @@ def write_if_changed(path, text):
     except FileNotFoundError:
         pass
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path + ".tmp", "w", encoding="utf-8") as f:
+    with open(path + ".tmp", "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
     os.replace(path + ".tmp", path)
     return True
@@ -1520,6 +1520,17 @@ RUST_STAGES = {
 # law+admrul 표본(jobs 2)에서 파이썬과 비슷하다(sem_front 를 쓴 all 이 더 빠름)
 RUST_OPT_IN = {"sem"}
 
+def _find_rust_bin(crate, exe):
+    """워크스페이스(rust/target/release)와 크레이트별(rust/<crate>/target/release)에서 실행 파일을 찾는다."""
+    name = exe + (".exe" if os.name == "nt" else "")
+    for path in (
+        os.path.join(_RUST_ROOT, "target", "release", name),
+        os.path.join(_RUST_ROOT, crate, "target", "release", name),
+    ):
+        if os.path.isfile(path) and (os.name == "nt" or os.access(path, os.X_OK)):
+            return path
+    return None
+
 def rust_stages():
     """{단계: {실행 파일 이름: 경로}}. 환경변수 KLAW_RUST, KLAW_RUST_XML 을 읽는다. 잘못된 이름이나 없는 실행 파일은 멈춘다."""
     v = os.environ.get("KLAW_RUST", "").strip()
@@ -1533,15 +1544,16 @@ def rust_stages():
     for st in names:
         out[st] = {}
         for crate, exe in RUST_STAGES[st]:
-            path = os.path.join(_RUST_ROOT, crate, "target", "release", exe)
-            if not os.access(path, os.X_OK):
-                sys.exit(f"KLAW_RUST={v}: {st} 단계의 실행 파일이 없습니다 ({path}). rust/{crate} 에서 cargo build --release 를 먼저 하세요")
+            path = _find_rust_bin(crate, exe)
+            if not path:
+                expected = os.path.join(_RUST_ROOT, "target", "release", exe + (".exe" if os.name == "nt" else ""))
+                sys.exit(f"KLAW_RUST={v}: {st} 단계의 실행 파일이 없습니다 ({expected}). rust/ 에서 cargo build --release 를 먼저 하세요")
             out[st][exe] = path
     x = os.environ.get("KLAW_RUST_XML", "").strip()
     if x not in ("", "0"):
-        path = os.path.join(_RUST_ROOT, "klaw-xml", "target", "release", "klaw-xml") if x == "1" else x
-        if not os.access(path, os.X_OK):
-            sys.exit(f"KLAW_RUST_XML={x}: 실행 파일이 없습니다 ({path}). rust/klaw-xml 에서 cargo build --release 를 먼저 하세요")
+        path = _find_rust_bin("klaw-xml", "klaw-xml") if x == "1" else x
+        if not path or not (os.path.isfile(path) and (os.name == "nt" or os.access(path, os.X_OK))):
+            sys.exit(f"KLAW_RUST_XML={x}: 실행 파일이 없습니다 ({path or x}). rust/ 에서 cargo build --release 를 먼저 하세요")
         out["parse"] = {"klaw-xml": path}
     return out
 
@@ -1625,7 +1637,7 @@ def _parse_xml_rust(bin_path, tasks, jobs, tmp_dir):
 
 def dump_jsonl(path, rows, strip=()):
     """rows 를 받은 순서 그대로 한 줄에 하나씩 쓴다. 정렬하지 않는다: conflict_groups.jsonl 의 n번째 줄 = pair_group n (#55)."""
-    with open(path, "w", encoding="utf-8") as fo:
+    with open(path, "w", encoding="utf-8", newline="\n") as fo:
         for r in rows:
             fo.write(json.dumps({k: v for k, v in r.items() if k not in strip}, ensure_ascii=False) + "\n")
 
@@ -1763,7 +1775,7 @@ def stage_fast_unchanged(b):
         if prev_fsha and prev_fast.get("args_sig") == b.args_sig:
             b.cur_fsha_pre = _sha256_many(b.hash_files, b.a.jobs)
             if b.cur_fsha_pre == prev_fsha:
-                json.dump({"changed": [], "dirty": []}, open(b.path("incremental.json"), "w", encoding="utf-8"), ensure_ascii=False)
+                json.dump({"changed": [], "dirty": []}, open(b.path("incremental.json"), "w", encoding="utf-8", newline="\n"), ensure_ascii=False)
                 print(f"[incremental] 바뀐 법령 0, 다시 볼 법령(그것을 인용하는 법령 포함) 0 / {len(prev_fast.get('sha256', {}))}")
                 print("[incremental] 변경 없음: 이전 결과를 그대로 둔다")
                 return True
@@ -1948,7 +1960,7 @@ def stage_incremental(b):
     cur = b.cur_state
     changed = {lid for lid, h in cur["sha256"].items() if prev["sha256"].get(lid) != h} | (set(prev["sha256"]) - set(cur["sha256"]))
     dirty = analysis.remembered_set({tuple(e) for e in prev["edges"]} | {tuple(e) for e in cur["edges"]})(changed)
-    json.dump({"changed": sorted(changed), "dirty": sorted(dirty)}, open(b.path("incremental.json"), "w", encoding="utf-8"), ensure_ascii=False)
+    json.dump({"changed": sorted(changed), "dirty": sorted(dirty)}, open(b.path("incremental.json"), "w", encoding="utf-8", newline="\n"), ensure_ascii=False)
     print(f"[incremental] 바뀐 법령 {len(changed)}, 다시 볼 법령(그것을 인용하는 법령 포함) {len(dirty)} / {len(cur['sha256'])}")
     if (not changed and prev.get("args_sig") == b.args_sig and b.outputs_ok
             and cur["files_sha256"] is not None
@@ -2017,7 +2029,7 @@ def stage_check(b):
     print(f"[3 check] 유효 인용 {n_ok}, 진단 {len(faults)}: " + ", ".join(f"{g}/{k} {n}" for (g, k), n in sorted(cnt.items())))
     os.makedirs(b.out, exist_ok=True)
     if "check" not in b.rust:  # Rust 는 faults.jsonl 을 이미 썼다
-        with open(b.path("faults.jsonl"), "w", encoding="utf-8") as fo:
+        with open(b.path("faults.jsonl"), "w", encoding="utf-8", newline="\n") as fo:
             for f in faults:
                 fo.write(json.dumps(f, ensure_ascii=False) + "\n")
     bad, dup = b.bad, b.dup
@@ -2028,7 +2040,7 @@ def stage_check(b):
                "roundtrip_checked": sum(l.get("roundtrip_checked", 0) for l in laws),
                "roundtrip_ok": sum(l.get("roundtrip_ok", 0) for l in laws),
                "refs_ok": n_ok, "faults": {f"{g}/{k}": n for (g, k), n in cnt.items()}},
-              open(b.path("summary.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+              open(b.path("summary.json"), "w", encoding="utf-8", newline="\n"), ensure_ascii=False, indent=1)
 
 def stage_emit(b):
     """[4 emit] 구조 Lean 모듈 (Laws/, Refs/)."""
@@ -2135,9 +2147,9 @@ def _sem_rust(b, S):
     common = ["--version", S.VERSION, "--json", "orjson" if S._orjson is not None else "std", "--jobs", _rust_jobs(b)]
     base = [b.rust["sem"]["klaw-sem"], "run", "--laws", _rust_laws_jsonl(b), "--out", b.out, "--refs", refs_p, "--junyong", jun_p] + common
     cov, typ, r1, r2, chp = (os.path.join(d, n) for n in ("coverage.json", "typing.jsonl", "report1.json", "report2.json", "chains.json"))
-    rec_bin = os.path.join(_RUST_ROOT, "klaw-rec", "target", "release", "klaw-rec")
-    if not os.access(rec_bin, os.X_OK):
-        sys.exit(f"KLAW_RUST: sem 단계에는 klaw-rec 도 필요합니다 ({rec_bin})")
+    rec_bin = _find_rust_bin("klaw-rec", "klaw-rec")
+    if not rec_bin:
+        sys.exit("KLAW_RUST: sem 단계에는 klaw-rec 도 필요합니다. rust/ 에서 cargo build --release 를 먼저 하세요")
     pen, pen_st = os.path.join(d, "penalty_targets.jsonl"), os.path.join(d, "penalty_stats.json")
     import knp as _knp
     kiwi_args, why = S.rust_knp() if _knp.available() else (None, None)
@@ -2359,7 +2371,7 @@ def stage_norm_checks(b):
                 "group_size": {str(k): v for k, v in st["group_size"].items()}, "capped_pairs": st["capped_pairs"],
                 # conflicts.jsonl 의 pair_group 과 conflict_groups.jsonl 이 같은 판인지 실행 단위로 남긴다 (#55 리뷰)
                 "conflict_group_schema": S.GROUP_SCHEMA})
-    json.dump(rep, open(b.path("coverage.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1, default=list)
+    json.dump(rep, open(b.path("coverage.json"), "w", encoding="utf-8", newline="\n"), ensure_ascii=False, indent=1, default=list)
 
 def _norm_checks_rust(b):
     """stage_norm_checks 를 klaw-norm(run_checks + group_conflicts)과 klaw-emit checks(emit_checks)로.
@@ -2451,7 +2463,7 @@ def _norm_checks_rust(b):
                 "quantity_conflicts": st["quantity_conflicts"], "definition_conflicts": st["definition_conflicts"],
                 "typing_candidates": len(typing), "penalty_targets": pst, "group_size": st["group_size"], "capped_pairs": st["capped_pairs"],
                 "conflict_group_schema": S.GROUP_SCHEMA})
-    json.dump(rep, open(b.path("coverage.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1, default=list)
+    json.dump(rep, open(b.path("coverage.json"), "w", encoding="utf-8", newline="\n"), ensure_ascii=False, indent=1, default=list)
     if st.get("qual_order_ambiguous"):
         print(f"        [주의] 한정어 순서가 갈리는 해소 쌍 {st['qual_order_ambiguous']}개 (Rust klaw-norm 은 처음 나온 순서, 파이썬은 집합 순서: #202)")
 
@@ -2484,7 +2496,7 @@ def stage_shards(b):
 
 def stage_state(b):
     """다음 증분 실행이 견줄 state.json 을 쓴다. 모든 단계가 끝난 뒤에만 쓴다."""
-    json.dump(b.cur_state, open(b.state_path, "w", encoding="utf-8"), ensure_ascii=False)
+    json.dump(b.cur_state, open(b.state_path, "w", encoding="utf-8", newline="\n"), ensure_ascii=False)
 
 STAGES = [
     ("prepare", stage_prepare),
@@ -2518,7 +2530,7 @@ def run_build(b, stages=STAGES):
         st = {"stages": rows, "stopped_at": stopped,
               "completed": stopped is not None or len(b.timings) == len(stages),
               "running": running, "cgroup_limit": kmem.cgroup_limit()}
-        with open(p + ".tmp", "w", encoding="utf-8") as f:
+        with open(p + ".tmp", "w", encoding="utf-8", newline="\n") as f:
             json.dump(st, f, ensure_ascii=False, indent=1)
         os.replace(p + ".tmp", p)
 

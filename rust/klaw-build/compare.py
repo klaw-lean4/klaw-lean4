@@ -20,7 +20,17 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import compare_build
 
-DRIVER = os.path.join(HERE, "target", "release", "klaw-build")
+def _default_driver():
+    exe = "klaw-build" + (".exe" if os.name == "nt" else "")
+    for cand in (
+        os.path.join(ROOT, "rust", "target", "release", exe),
+        os.path.join(HERE, "target", "release", exe),
+    ):
+        if os.path.isfile(cand):
+            return cand
+    return os.path.join(ROOT, "rust", "target", "release", exe)
+
+DRIVER = _default_driver()
 SNAP = os.environ.get("KLAW_SNAP", "")  # corpus-* 에 쓰는 스냅샷 폴더(law/, admrul/, ordin/ 아래 body/)
 S = os.path.join(ROOT, "tests", "samples")
 OFF = {"KLAW_RUST": "", "KLAW_RUST_XML": "", "KLAW_DRIVER": ""}
@@ -240,6 +250,28 @@ def kbuild_full(T, tmp, jobs):
     kb("rust")
     st = json.load(open(os.path.join(outs["rust"], "law", "build_stages.json")))
     T.check("kbuild rust 두 번째 fast_unchanged", st["stopped_at"] == "fast_unchanged", str(st))
+    # kbuild.py slice 도 KLAW_DRIVER=rust 로 klaw-build 를 부르고 python 과 같은 출력을 내는가
+    sl_outs = {}
+    for drv in ("python", "rust"):
+        so = os.path.join(tmp, "kb-slice-" + drv)
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "ksem", "kbuild.py"), "slice",
+                            "--base", os.path.join(outs[drv], "law"), "--target", "정보공개시험법 시행령",
+                            "--out", so, "--jobs", str(jobs)],
+                           env={**os.environ, **OFF, "KLAW_DRIVER": drv}, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise SystemExit(f"kbuild slice {drv} 실패: {r.stderr[-3000:]}")
+        sst = json.load(open(os.path.join(so, "build_status.json")))
+        scmd = [s["cmd"][0] for s in sst["steps"] if s["name"] == "slice"]
+        T.check(f"kbuild slice {drv} 구동기", len(scmd) == 1 and ((scmd[0] == DRIVER) == (drv == "rust")), str(scmd))
+        sl_outs[drv] = so
+    # slice 는 매 실행마다 OUT 아래 stage-<임시> 디렉터리를 만들어 state.json 의 원문 경로만 다르므로 그 경로만 맞춰 견준다
+    import re as _re
+    for drv in ("python", "rust"):
+        sp = os.path.join(sl_outs[drv], "build", "state.json")
+        s = open(sp, encoding="utf-8").read()
+        s = _re.sub(r"[^\"']*stage-[^/\"'\\]+", "STAGE", s)
+        open(sp, "w", encoding="utf-8", newline="\n").write(s)
+    T.check("kbuild slice python=rust", *same_dirs(os.path.join(sl_outs["python"], "build"), os.path.join(sl_outs["rust"], "build")))
 
 
 def _linkdir(d, files):

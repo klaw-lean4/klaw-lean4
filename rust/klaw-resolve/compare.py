@@ -19,6 +19,16 @@ python3 rust/klaw-resolve/compare.py --bench-py LAWS.jsonl [--jobs N]
 """
 import argparse, glob, json, os, resource, shutil, subprocess, sys, tempfile, time
 
+def _ws_bin(name, crate_dir=None):
+    exe = name + (".exe" if os.name == "nt" else "")
+    ws = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "target", "release", exe)
+    if os.path.isfile(ws):
+        return ws
+    cd = crate_dir or os.path.dirname(os.path.abspath(__file__))
+    cr = os.path.join(cd, "target", "release", exe)
+    return cr if os.path.isfile(cr) else ws
+
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(ROOT, "ksem"))
@@ -175,8 +185,8 @@ def main():
     ap.add_argument("--work", default="")
     ap.add_argument("--keep", action="store_true", help="작업 디렉터리를 지우지 않는다")
     ap.add_argument("--wrapped", action="store_true", help="klaw-xml parse 출력을 그대로 넣는 길도 견준다")
-    ap.add_argument("--bin", default=os.path.join(HERE, "target", "release", "klaw-resolve"))
-    ap.add_argument("--xml-bin", default=os.path.join(ROOT, "rust", "klaw-xml", "target", "release", "klaw-xml"))
+    ap.add_argument("--bin", default=_ws_bin("klaw-resolve"))
+    ap.add_argument("--xml-bin", default=_ws_bin("klaw-xml", os.path.join(ROOT, "rust", "klaw-xml")))
     ap.add_argument("--show", type=int, default=10)
     ap.add_argument("--bench-py")
     ap.add_argument("--fuzz", type=int, default=0, help="무작위 문자열 N개로 손으로 옮긴 정규식만 견준다")

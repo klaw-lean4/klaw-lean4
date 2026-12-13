@@ -21,10 +21,20 @@ libkiwi 와 모델: KLAW_KIWI_LIB(없으면 시스템의 libkiwi.so), KLAW_KIWI_
 import argparse, glob, json, os, subprocess, sys, time
 from multiprocessing import Pool
 
+def _ws_bin(name, crate_dir=None):
+    exe = name + (".exe" if os.name == "nt" else "")
+    ws = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "target", "release", exe)
+    if os.path.isfile(ws):
+        return ws
+    cd = crate_dir or os.path.dirname(os.path.abspath(__file__))
+    cr = os.path.join(cd, "target", "release", exe)
+    return cr if os.path.isfile(cr) else ws
+
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, os.path.join(ROOT, "ksem"))
-BIN = os.path.join(HERE, "target", "release", "klaw-knp")
+BIN = _ws_bin("klaw-knp")
 
 
 def files_of(paths, every):

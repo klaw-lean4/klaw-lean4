@@ -7,22 +7,30 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(unix)]
 #[repr(C)]
 struct RUsage {
     times: [i64; 4],
     rest: [i64; 14],
 }
 
+#[cfg(unix)]
 extern "C" {
     fn getrusage(who: i32, usage: *mut RUsage) -> i32;
     fn sysconf(name: i32) -> i64;
 }
 
+#[cfg(unix)]
 fn maxrss(who: i32) -> Option<u64> {
     let mut u = RUsage { times: [0; 4], rest: [0; 14] };
     // SAFETY: getrusage 는 넘긴 구조체만 채운다
     let r = unsafe { getrusage(who, &mut u) };
     (r == 0).then(|| u.rest[0] as u64 * 1024) // 리눅스 ru_maxrss 는 KB
+}
+
+#[cfg(not(unix))]
+fn maxrss(_who: i32) -> Option<u64> {
+    None
 }
 
 fn read_int(p: &Path) -> Option<u64> {
@@ -62,6 +70,7 @@ pub fn cgroup_limit() -> Option<u64> {
     best
 }
 
+#[cfg(unix)]
 fn page_size() -> u64 {
     // SAFETY: sysconf(_SC_PAGESIZE)
     let v = unsafe { sysconf(30) };
@@ -70,6 +79,11 @@ fn page_size() -> u64 {
     } else {
         4096
     }
+}
+
+#[cfg(not(unix))]
+fn page_size() -> u64 {
+    4096
 }
 
 fn rss_now() -> Option<u64> {

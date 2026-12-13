@@ -8,6 +8,16 @@ python3 rust/klaw-xml/compare.py [--ctx] [--strict] [--part K/N] [--jobs N] [--l
 """
 import argparse, glob, json, os, subprocess, sys
 
+def _ws_bin(name, crate_dir=None):
+    exe = name + (".exe" if os.name == "nt" else "")
+    ws = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "target", "release", exe)
+    if os.path.isfile(ws):
+        return ws
+    cd = crate_dir or os.path.dirname(os.path.abspath(__file__))
+    cr = os.path.join(cd, "target", "release", exe)
+    return cr if os.path.isfile(cr) else ws
+
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(ROOT, "ksem"))
@@ -69,7 +79,7 @@ def main():
     ap.add_argument("--strict", action="store_true", help="Rust 쪽 XML 을 roxmltree 로 읽는다")
     ap.add_argument("--jobs", type=int, default=2)
     ap.add_argument("--limit", type=int, default=0)
-    ap.add_argument("--bin", default=os.path.join(HERE, "target", "release", "klaw-xml"))
+    ap.add_argument("--bin", default=_ws_bin("klaw-xml"))
     ap.add_argument("--show", type=int, default=10, help="불일치를 몇 개까지 보일지")
     a = ap.parse_args()
     paths = list(a.paths)

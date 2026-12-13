@@ -17,12 +17,12 @@
 | `audit` | `klaw-audit` | `kbuild.py full` 의 `source_audit.py` |
 | `norm_checks` | `klaw-norm` + `klaw-emit checks` | `ksemcheck.run_checks`, `group_conflicts`, `emit_checks` |
 | `shards` | `klaw-emit shards` | `stage_shards` |
-| (구동기) | `klaw-build` | `klawc.py all` 의 `run_build`·`Build`·단계 사이 이음. `kbuild.py full` 이 `KLAW_RUST=all` 이면 씀(`KLAW_DRIVER=rust`·`python`) |
+| (구동기) | `klaw-build` | `klawc.py all` 의 `run_build`·`Build`·단계 사이 이음. `kbuild.py full`·`slice` 가 `KLAW_RUST=all` 이면 씀(`KLAW_DRIVER=rust`·`python`) |
 
 ## 빌드에서 켜기
 
 ```bash
-for c in klaw-xml klaw-resolve klaw-check klaw-emit klaw-tables klaw-num klaw-rec klaw-norm ksem-front klaw-sem klaw-audit; do (cd rust/$c && cargo build --release -j 2); done
+(cd rust && cargo build --release -j 2)                             # 워크스페이스 전체 빌드 (rust/target/release/)
 KLAW_RUST=all python3 ksem/klawc.py all --raw … --out OUT          # 모든 Rust 단계
 KLAW_RUST=resolve,norm_checks python3 ksem/klawc.py all …          # 고른 단계만
 ```
@@ -31,7 +31,7 @@ KLAW_RUST=resolve,norm_checks python3 ksem/klawc.py all …          # 고른 �
   `all` 에는 `sem` 이 들지 않습니다(klaw-sem 을 두 번 부르고 그 사이에 명사구 표를 kiwipiepy 로 따로 만들어,
   law+admrul 표본에서 파이썬과 비슷하고 `sem_front` 를 쓴 `all` 보다 느림). 함께 쓰려면 `all,sem`.
 - `KLAW_RUST_XML=1` 은 `parse` 의 옛 이름입니다. `1` 이 아닌 값은 `klaw-xml` 실행 파일 경로입니다.
-- 실행 파일은 `rust/<크레이트>/target/release/<이름>` 에서 찾습니다. 켠 단계의 실행 파일이 없거나 이름을 모르면
+- 실행 파일은 워크스페이스 `rust/target/release/<이름>` 을 먼저 찾고, 없으면 `rust/<크레이트>/target/release/<이름>` 에서 찾습니다. 켠 단계의 실행 파일이 없거나 이름을 모르면
   파이썬으로 돌아가지 않고 멈춥니다.
 - 단계 사이에 주고받는 파일은 `OUT/.rust-*/` 에 두고 빌드가 끝나면 지웁니다.
 - 새 단계를 옮기면 `klawc.RUST_STAGES` 에 (크레이트, 실행 파일)을 더하고 그 단계 함수에서 `b.rust` 를 봅니다.

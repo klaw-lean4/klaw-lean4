@@ -28,7 +28,17 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 KSEM = ROOT / "ksem"
-BIN = HERE / "target" / "release" / "klaw-audit"
+def _ws_bin(name):
+    import os
+    exe = name + (".exe" if os.name == "nt" else "")
+    here = Path(__file__).resolve().parent
+    ws = here.parent / "target" / "release" / exe
+    if ws.is_file():
+        return ws
+    cr = here / "target" / "release" / exe
+    return cr if cr.is_file() else ws
+
+BIN = _ws_bin("klaw-audit")
 sys.path.insert(0, str(KSEM))
 
 import source_audit  # noqa: E402

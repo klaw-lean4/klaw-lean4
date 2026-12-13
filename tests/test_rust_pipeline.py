@@ -7,12 +7,11 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 sys.path.insert(0, os.path.join(ROOT, "ksem"))
 import compare_build
-from klawc import RUST_STAGES
+from klawc import RUST_STAGES, _find_rust_bin
 
-BINS = sorted({os.path.join(ROOT, "rust", c, "target", "release", e) for v in RUST_STAGES.values() for c, e in v})
-missing = [p for p in BINS if not os.access(p, os.X_OK)]
+missing = sorted({f"{c}/{e}" for v in RUST_STAGES.values() for c, e in v if not _find_rust_bin(c, e)})
 if missing:
-    print("skip: 빌드되지 않은 실행 파일 " + ", ".join(os.path.relpath(p, ROOT) for p in missing))
+    print("skip: 빌드되지 않은 실행 파일 " + ", ".join(missing))
     sys.exit(0)
 
 S = os.path.join(HERE, "samples")
@@ -102,7 +101,7 @@ try:
     scope = ["--semantic-scope", "law+admrul", "--semantic-scope", "ordin", "--semantic-scope", "detc"]
     outs = {}
     for tag, cmd in (("py", [sys.executable, os.path.join(ROOT, "ksem", "source_audit.py")]),
-                     ("rs", [os.path.join(ROOT, "rust", "klaw-audit", "target", "release", "klaw-audit"), "--python", sys.executable,
+                     ("rs", [_find_rust_bin("klaw-audit", "klaw-audit"), "--python", sys.executable,
                              "--ksem", os.path.join(ROOT, "ksem")])):
         o = os.path.join(tmp, "audit-" + tag)
         r = subprocess.run(cmd + ["--snap", snap, "--out", o, "--jobs", "2"] + scope, capture_output=True, text=True)

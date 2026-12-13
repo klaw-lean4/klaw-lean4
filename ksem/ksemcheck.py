@@ -892,7 +892,7 @@ def propagate_junyong(laws, junyong, out, chains=None):
     for f in files.values():
         f.close()
     if audit:
-        with open(os.path.join(out, "junyong_audit.jsonl"), "w", encoding="utf-8") as f:
+        with open(os.path.join(out, "junyong_audit.jsonl"), "w", encoding="utf-8", newline="\n") as f:
             for e in audit:
                 f.write(_dumps_line(e))
     return n_moved
@@ -2324,6 +2324,6 @@ def emit_checks(conflicts, certs, qconf, typing, out, write, res_pairs=(), fines
                     os.unlink(os.path.join(checks_dir, fn))
                 except OSError:
                     pass
-    json.dump({"atoms": {v: k for k, v in atoms.items()}, "acts": {v: k for k, v in acts.items()}},
-              open(os.path.join(out, "check_symbols.json"), "w", encoding="utf-8"), ensure_ascii=False)
+    with open(os.path.join(out, "check_symbols.json"), "w", encoding="utf-8", newline="\n") as fh:
+        json.dump({"atoms": {v: k for k, v in atoms.items()}, "acts": {v: k for k, v in acts.items()}}, fh, ensure_ascii=False)
     return mods, len(certs_ok), len(certs) - len(certs_ok)

@@ -11,6 +11,16 @@
 """
 import argparse, contextlib, io, json, os, random, subprocess, sys, time
 
+def _ws_bin(name, crate_dir=None):
+    exe = name + (".exe" if os.name == "nt" else "")
+    ws = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "target", "release", exe)
+    if os.path.isfile(ws):
+        return ws
+    cd = crate_dir or os.path.dirname(os.path.abspath(__file__))
+    cr = os.path.join(cd, "target", "release", exe)
+    return cr if os.path.isfile(cr) else ws
+
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 WT = os.path.abspath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, os.path.join(WT, "ksem"))
@@ -19,7 +29,7 @@ import klawc  # noqa: E402
 import kamend_impact  # noqa: E402
 from compare import build_laws, compare_dirs, first_diff  # noqa: E402
 
-BIN = os.path.join(HERE, "target", "release", "klaw-tables")
+BIN = _ws_bin("klaw-tables")
 
 
 def run_py(laws, out, lean):

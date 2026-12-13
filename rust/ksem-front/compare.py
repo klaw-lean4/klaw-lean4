@@ -10,6 +10,16 @@ XML 은 klawc.parse_law_xml 로 읽고 ksemcheck.sem_law 와 같은 순서로 �
 """
 import argparse, glob, json, os, subprocess, sys, tempfile, time
 
+def _ws_bin(name, crate_dir=None):
+    exe = name + (".exe" if os.name == "nt" else "")
+    ws = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "target", "release", exe)
+    if os.path.isfile(ws):
+        return ws
+    cd = crate_dir or os.path.dirname(os.path.abspath(__file__))
+    cr = os.path.join(cd, "target", "release", exe)
+    return cr if os.path.isfile(cr) else ws
+
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(ROOT, "ksem"))
@@ -137,7 +147,7 @@ def main():
     ap.add_argument("--every", type=int, default=1)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--jobs", type=int, default=1)
-    ap.add_argument("--bin", default=os.path.join(HERE, "target", "release", "ksem-front"))
+    ap.add_argument("--bin", default=_ws_bin("ksem-front"))
     ap.add_argument("--keep", help="요청·기대값 JSONL 을 남길 디렉터리")
     ap.add_argument("--show", type=int, default=5)
     a = ap.parse_args()

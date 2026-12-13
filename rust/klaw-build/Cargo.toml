@@ -17,6 +17,3 @@ indexmap = { version = "2", features = ["serde"] }
 sha2 = "0.10"
 md-5 = "0.10"
 rayon = "1"
-
-[profile.release]
-opt-level = 3

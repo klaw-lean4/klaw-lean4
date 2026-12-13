@@ -60,12 +60,13 @@ with tempfile.TemporaryDirectory() as d:
     assert "기준일 20261209 와 다릅니다" in r3.stdout, r3.stdout
     assert json.load(open(os.path.join(out3, "build", "state.json"), encoding="utf-8"))["args_sig"][4] == "20300101"
     # 같은 OUT 에 두 번째 실행이 겹치면 잠금으로 막는다
-    import fcntl
-    with open(os.path.join(out2, ".kbuild.lock"), "w") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
+    lk = K._acquire_lock(os.path.join(out2, ".kbuild.lock"))
+    try:
         r = subprocess.run(py + ["slice", "--base", os.path.join(out, "law"), "--target", "000004", "--out", out2, "--no-lean"],
                            capture_output=True, text=True)
         assert r.returncode != 0 and "kbuild.lock" in r.stderr, r
+    finally:
+        K._release_lock(lk)
 # 기준 빌드에 법령ID 중복이 있으면 files_sha256 이 없다: 원문 디렉터리를 다시 훑어 짝짓는다 (서버 admrul 중복 495개)
 with tempfile.TemporaryDirectory() as d:
     src = os.path.join(d, "src"); os.makedirs(src)

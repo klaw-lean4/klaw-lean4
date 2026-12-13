@@ -16,6 +16,16 @@ python3 rust/klaw-emit/compare_checks.py --bench-py DUMPDIR OUT   # 덤프에서
 """
 import argparse, copy, hashlib, json, os, shutil, subprocess, sys, tempfile, time, types
 
+def _ws_bin(name, crate_dir=None):
+    exe = name + (".exe" if os.name == "nt" else "")
+    ws = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "target", "release", exe)
+    if os.path.isfile(ws):
+        return ws
+    cd = crate_dir or os.path.dirname(os.path.abspath(__file__))
+    cr = os.path.join(cd, "target", "release", exe)
+    return cr if os.path.isfile(cr) else ws
+
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(ROOT, "ksem"))
@@ -337,7 +347,7 @@ def amplify(args, want=850):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--jobs", type=int, default=2)
-    ap.add_argument("--bin", default=os.path.join(ROOT, "rust", "klaw-emit", "target", "release", "klaw-emit"))
+    ap.add_argument("--bin", default=_ws_bin("klaw-emit"))
     ap.add_argument("--work")
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--bench-py", nargs=2)

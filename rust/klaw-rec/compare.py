@@ -16,6 +16,16 @@
 import argparse, glob, json, os, shutil, subprocess, sys, time
 from collections import Counter
 
+def _ws_bin(name, crate_dir=None):
+    exe = name + (".exe" if os.name == "nt" else "")
+    ws = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "target", "release", exe)
+    if os.path.isfile(ws):
+        return ws
+    cd = crate_dir or os.path.dirname(os.path.abspath(__file__))
+    cr = os.path.join(cd, "target", "release", exe)
+    return cr if os.path.isfile(cr) else ws
+
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, os.path.join(ROOT, "ksem"))
@@ -202,7 +212,7 @@ def main():
     ap.add_argument("--every", type=int, default=1)
     ap.add_argument("--jobs", type=int, default=2)
     ap.add_argument("--rust-jobs", type=int, default=2)
-    ap.add_argument("--bin", default=os.path.join(HERE, "target", "release", "klaw-rec"))
+    ap.add_argument("--bin", default=_ws_bin("klaw-rec"))
     ap.add_argument("--no-knp", action="store_true", help="명사구 층 없이 견준다 (knp.available() 이 False 인 환경)")
     ap.add_argument("--build-only", action="store_true")
     ap.add_argument("--mutate", default="", help="이 작업폴더의 입력을 바꿔 합성 입력을 만든다 (--work 에)")

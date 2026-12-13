@@ -6,6 +6,3 @@ description = "ksem 문장 문법의 Earley 인식기와 공유 포리스트(_ks
 license = "Apache-2.0"
 
 [dependencies]
-
-[profile.release]
-opt-level = 3

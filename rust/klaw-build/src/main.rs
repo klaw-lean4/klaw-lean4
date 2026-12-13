@@ -150,17 +150,29 @@ const BINS: [(&str, &str); 9] = [
 fn env_setup(a: &Args) -> R<Env> {
     let exe = std::env::current_exe().map_err(e("current_exe"))?;
     let exe = fs::canonicalize(&exe).unwrap_or(exe);
-    // rust/klaw-build/target/release/klaw-build
-    let crate_dir = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()).ok_or("실행 파일 위치")?.to_path_buf();
-    let rust_root = std::env::var("KLAW_RUST_ROOT").map(PathBuf::from).unwrap_or_else(|_| crate_dir.parent().unwrap().to_path_buf());
+    // 워크스페이스(rust/target/release/klaw-build) 또는 개별 크레이트(rust/klaw-build/target/release/klaw-build)
+    let up3 = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()).ok_or("실행 파일 위치")?.to_path_buf();
+    let rust_root = std::env::var("KLAW_RUST_ROOT").map(PathBuf::from).unwrap_or_else(|_| {
+        if up3.join("klaw-build").join("klaw_build_py.py").is_file() {
+            up3
+        } else {
+            up3.parent().map(PathBuf::from).unwrap_or(up3)
+        }
+    });
     let helper = rust_root.join("klaw-build").join("klaw_build_py.py");
     let ksem = a.ksem.clone().unwrap_or_else(|| rust_root.parent().unwrap().join("ksem").to_string_lossy().into_owned());
     let mut bins = HashMap::new();
     for (crate_, exe) in BINS {
-        let p = rust_root.join(crate_).join("target").join("release").join(exe);
-        if !is_exec(&p) {
-            return Err(format!("klaw-build: 실행 파일이 없습니다 ({}). rust/{crate_} 에서 cargo build --release 를 먼저 하세요", p.display()));
-        }
+        let exe_name = format!("{exe}{}", std::env::consts::EXE_SUFFIX);
+        let ws = rust_root.join("target").join("release").join(&exe_name);
+        let cr = rust_root.join(crate_).join("target").join("release").join(&exe_name);
+        let p = if is_exec(&ws) {
+            ws
+        } else if is_exec(&cr) {
+            cr
+        } else {
+            return Err(format!("klaw-build: 실행 파일이 없습니다 ({}). rust/ 에서 cargo build --release 를 먼저 하세요", ws.display()));
+        };
         bins.insert(exe, p.to_string_lossy().into_owned());
     }
     let mut env = Env { rust_root, helper, ksem, python: a.python.clone(), bins, probe: Value::Null };
@@ -169,9 +181,26 @@ fn env_setup(a: &Args) -> R<Env> {
     Ok(env)
 }
 
+#[cfg(unix)]
 fn is_exec(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     fs::metadata(p).map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_exec(p: &Path) -> bool {
+    fs::metadata(p).map(|m| m.is_file()).unwrap_or(false)
+}
+
+fn link_or_copy(src: &Path, dst: &Path) -> R<()> {
+    #[cfg(unix)]
+    if std::os::unix::fs::symlink(src, dst).is_ok() {
+        return Ok(());
+    }
+    if fs::hard_link(src, dst).is_ok() {
+        return Ok(());
+    }
+    fs::copy(src, dst).map(|_| ()).map_err(e("copy"))
 }
 
 impl Env {
@@ -1519,10 +1548,10 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
         fs::create_dir_all(&ed).map_err(e("mkdir"))?;
         for (name, src) in [("conflicts", "conflicts.full.jsonl"), ("certs", "certs.jsonl"), ("qconf", "quantity_conflicts.jsonl"),
                             ("res_pairs", "resolved.full.jsonl"), ("farkas", "farkas_conflicts.jsonl")] {
-            std::os::unix::fs::symlink(nd.join(src), ed.join(format!("{name}.jsonl"))).map_err(e("symlink"))?;
+            link_or_copy(&nd.join(src), &ed.join(format!("{name}.jsonl")))?;
         }
-        std::os::unix::fs::symlink(&typ, ed.join("typing.jsonl")).map_err(e("symlink"))?;
-        std::os::unix::fs::symlink(&fines_raw, ed.join("fines.jsonl")).map_err(e("symlink"))?;
+        link_or_copy(&typ, &ed.join("typing.jsonl"))?;
+        link_or_copy(&fines_raw, &ed.join("fines.jsonl"))?;
         let mut_p = d.join("mutations.jsonl");
         let o = run(&[b.env.bin("klaw-emit"), "checks", "--in", &ps(&ed), "--out", &b.a.out, "--mutations", &ps(&mut_p), "--jobs", &b.jobs_s()])?;
         let res: Value = serde_json::from_str(o.trim()).map_err(e("klaw-emit checks"))?;

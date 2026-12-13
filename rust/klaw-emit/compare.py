@@ -14,6 +14,16 @@ python3 rust/klaw-emit/compare.py --bench-py DUMPDIR OUT
 """
 import argparse, hashlib, json, os, shutil, subprocess, sys, tempfile, time
 
+def _ws_bin(name, crate_dir=None):
+    exe = name + (".exe" if os.name == "nt" else "")
+    ws = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "target", "release", exe)
+    if os.path.isfile(ws):
+        return ws
+    cd = crate_dir or os.path.dirname(os.path.abspath(__file__))
+    cr = os.path.join(cd, "target", "release", exe)
+    return cr if os.path.isfile(cr) else ws
+
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(ROOT, "ksem"))
@@ -170,7 +180,7 @@ def main():
     ap.add_argument("--every", type=int, default=1)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--jobs", type=int, default=2)
-    ap.add_argument("--bin", default=os.path.join(ROOT, "rust", "klaw-emit", "target", "release", "klaw-emit"))
+    ap.add_argument("--bin", default=_ws_bin("klaw-emit"))
     ap.add_argument("--work")
     ap.add_argument("--bench-py", nargs=2)
     ap.add_argument("--synthetic", action="store_true", help="손으로 만든 극단 입력으로 견준다")

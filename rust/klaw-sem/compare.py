@@ -18,10 +18,20 @@ penalty_targets 는 develop 의 klawc.py 에만 있어 `git show origin/develop:
 """
 import argparse, glob, json, os, re, shutil, subprocess, sys, time
 
+def _ws_bin(name, crate_dir=None):
+    exe = name + (".exe" if os.name == "nt" else "")
+    ws = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "target", "release", exe)
+    if os.path.isfile(ws):
+        return ws
+    cd = crate_dir or os.path.dirname(os.path.abspath(__file__))
+    cr = os.path.join(cd, "target", "release", exe)
+    return cr if os.path.isfile(cr) else ws
+
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 KSEM = os.path.join(ROOT, "ksem")
-BIN = os.path.join(HERE, "target", "release", "klaw-sem")
+BIN = _ws_bin("klaw-sem")
 sys.path.insert(0, KSEM)
 
 

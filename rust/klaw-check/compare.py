@@ -17,6 +17,16 @@ python3 rust/klaw-check/compare.py --raw DIR[,DIR] [--every N] [--limit N] [--pa
 """
 import argparse, copy, glob, json, os, shutil, subprocess, sys, tempfile, time
 
+def _ws_bin(name, crate_dir=None):
+    exe = name + (".exe" if os.name == "nt" else "")
+    ws = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "target", "release", exe)
+    if os.path.isfile(ws):
+        return ws
+    cd = crate_dir or os.path.dirname(os.path.abspath(__file__))
+    cr = os.path.join(cd, "target", "release", exe)
+    return cr if os.path.isfile(cr) else ws
+
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(ROOT, "ksem"))
@@ -390,7 +400,7 @@ def main():
     ap.add_argument("--reuse", action="store_true", help="--work 의 입력 JSONL 을 다시 쓴다")
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--show", type=int, default=10)
-    ap.add_argument("--bin", default=os.path.join(HERE, "target", "release", "klaw-check"))
+    ap.add_argument("--bin", default=_ws_bin("klaw-check"))
     ap.add_argument("--py-run", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--synthetic", type=int, default=0, help="합성 입력 N 개(seed 0..N-1)를 견준다 (--raw 대신)")
     a = ap.parse_args()
