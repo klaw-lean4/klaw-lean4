@@ -9,6 +9,7 @@ members = [
     "klaw-num",
     "klaw-audit",
     "klaw-knp",
+    "klaw-syntax",
     "klaw-rec",
     "klaw-sem",
     "klaw-norm",

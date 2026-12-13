@@ -1,0 +1,242 @@
+# klaw-syntax 문법. 한 줄에 `왼쪽 → 오른쪽 ; 이름`, ` / ` 는 "또는".
+# 단말은 1단계의 종류(JO)이거나 `종류:기본형|기본형`(그것만), `종류:!기본형|기본형`(그것 빼고).
+# `X_` 는 X 뒤를 띄어 써야 한다는 뜻(낱말 가운데서 구를 끊지 않게 한다).
+%start S
+%one NN
+%skip PAR PARX PO PC
+%skip QUO QUOX QO QC
+
+# ── 글 ──────────────────────────────────────────
+S → TOP ; 글
+S → TOP PE ; 글
+TOP → ST ; 문장
+TOP → NP ; 명사구
+TOP → NP CM:: TOP ; 이름표
+TOP → PP CM:: TOP / SUB CM:: TOP ; 이름표
+TOP → PP ; 꾸밈으로 끝남
+TOP → SUB ; 꾸밈으로 끝남
+TOP → COND NP ; 조건 붙은 이름
+COND → NP JB JX:는 / NP JB JX:는 CM:,|; / TN_ / TOPIC ; 조건
+TOP → NP JB:로서 NG / NP JB:로서 CM:,|; NG ; 로서
+NG → NX / DT NX / NG JG NX ; 이름
+TOP → CN ; 하다가 빠진 절
+NV → NE / ND / NE PAR / NE PARX / NP JB JG NE / NP JB JG ND ; 동작 이름
+CN → ADJ_ NV / SUBJ_ NV / OBJ_ NV / ADJ CN / SUBJ CN / OBJ CN ; 하다가 빠진 절
+ST → CL EF ; 종결
+ST → CT ET N:것 ; 할 것
+ST → INTRO ST ; 이끎
+ST → N:이하 V:같 EF / C EC CM:,|; N:이하 V:같 EF ; 이하 같다
+INTRO → AD:다만|그러나 CM:,|; ; 단서
+INTRO → DT:이 N:경우 / DT:이 N:경우 CM:,|; ; 이 경우
+
+# ── 절 ──────────────────────────────────────────
+# 주제(`는`)는 여기서만 붙는다. 그래서 관형절과 이음절 안에는 들어가지 못한다.
+CL → C ; 주제 없는 절
+CL → CT ; 주제 있는 절
+CT → T ; 주제 있는 절
+CT → SWL T ; 바꿔 읽기
+SWL → SW / SWL SW ; 바꿔 읽기
+SW → TOPIC NP JB:로 CM:,|; ; 바꿔 읽기
+CT → TL T / TL C ; 절 나란히
+TL → T EC / T EC CM:,|; / TL T EC / TL T EC CM:,|; ; 앞 절
+T → TOPIC C ; 주제
+T → TOPIC T ; 주제
+T → ADJ T / GRO T ; 꾸밈
+TOPIC → NP JX:는|란|이란 / NP JX:는|란|이란 CM:,|; ; 주제
+
+# C00 은 빈 절, 첫 숫자는 `를`, 둘째는 `가` 를 이미 썼다는 표시. 그래서 한 용언에 하나씩만 붙는다.
+C → VA ; 절
+C → VG ; 절
+C → C00 ; 절
+C → C10 ; 절
+C → C01 ; 절
+C → C11 ; 절
+C00 → VS ; 용언
+C00 → ADJ C00 / PP VA / ADJ VG / GRO C00 / GRO VD / GRO VI / SUBA VH / SUBA VD / SUBC VA ; 꾸밈
+C10 → OBJ C00 / OBJ VA / OBJ VG ; 목적어
+C10 → ADJ C10 / GRO C10 ; 꾸밈
+C01 → SUBJ C00 / SUBJ VH / SUBJ VI ; 주어
+C01 → ADJ C01 / GRO C01 ; 꾸밈
+C11 → OBJ C01 ; 목적어
+C11 → SUBJ C10 ; 주어
+C11 → ADJ C11 / GRO C11 ; 꾸밈
+# `영리를 목적으로` 의 `를` 은 뒤 용언의 목적어가 아니다.
+GRO → NP JO N:목적|기준|대상|조건|토대|중심|원칙|근거|내용|이유|단위|전제|바탕|계기|매개 JB:로 ; 를 목적으로
+OBJ → NP JO / NP JO CM:,|; / NP JX2 JO ; 목적어
+SUBJ → NP JS / NP JS CM:,|; / NP JX2 JS ; 주어
+ADJ → PP ; 꾸밈
+ADJ → SUB ; 이음절
+ADJ → TMP ; 때
+ADJ → ADJ2 CJ:또는 PP / ADJ2 CJ:또는 SUB ; 꾸밈 나란히
+ADJ2 → PP ; 꾸밈
+ADJ2 → SUB ; 꾸밈
+PP → NP JB / NP JB CM:,|; / NP JB JX / NP JB JX CM:,|; ; 부사어
+PP → NP JX2 / NP JX2 CM:,|; / NP JX2 JB / NP JX2 JX / NP JX2 JB JX ; 보조사
+JX2 → JX:까지|나|대로|도|든지|마다|만|부터 ; 보조사
+PP → NP JQ ; 인용
+PP → NP AD:없이 / NP AD:없이 CM:,|; ; 없이
+PP → AD_ / AD CM:,|; / AD JX ; 부사
+TMP → TN_ / TN CM:,|; ; 때
+PP → PP PAR / PP PARX ; 괄호
+# 이음절은 뒤에 오는 기댈 수 있는 동사(VA)와의 관계에 따라 셋으로 나눈다.
+SUB → SUBA ; 이음절
+SUB → SUBB ; 이음절
+SUB → SUBC ; 이음절
+SUBA → C EC:어|고 ; 이음절
+SUBB → C EC:게|도록|어야 ; 이음절
+SUBC → C ECS / C EC CM:,|; / C ECS JX2 / C EC:어|고|어야 JX2 / C EC:어|고|면서 JX:는 / C EC:어|고|면서 JX:는 CM:,|; ; 이음절
+SUBC → CE JB / CE JB CM:,|; / CE_ ; 명사형
+SUBC → C ECQ ; 는지
+ECS → EC:ㄴ다고|거나|고자|나|는데|다가|다고|더라도|되|든지|라|라고|라도|려고|려면|며|면|면서|어도|어서|자 ; 어미
+ECQ → EC:는지|ㄴ지|지 ; 는지
+PP → NP JB:에 V:있 EC:어서 JX:는 ; 에 있어서는
+
+# ── 용언 ─────────────────────────────────────────
+# VA 는 앞 용언에 기대어 쓰일 수 있는 동사. 이음절 바로 뒤에서는 보조 용언으로만 읽는다.
+VA → VH ; 동사
+VA → VI ; 동사
+VA → VD ; 동사
+VA → VE ; 동사
+VE → V:있 ; 동사
+VE → VE EP ; 선어말
+VH → V:하 ; 동사
+VH → VH EP ; 선어말
+VI → V:지|주|두|오|보|놓|나가|버리|나 ; 동사
+VI → VI EP ; 선어말
+# `되` 앞의 `가` 는 주어 자리를 쓰지 않는다(`위원이 된다`).
+VD → V:되 ; 동사
+VD → VD EP ; 선어말
+VS → NP JS VD / NP JS V:아니 ; 이 되다·아니다
+VS → NX_ V:아니|있|없 ; 조사 없는 이름+있다
+VS → AD:부득이|같이|게을리 XV / AD:부득이|같이|게을리 V:하 ; 부사+하다
+VS → NACT V:하|받 ; 명사+하다
+# `있다·없다·크다` 바로 앞의 `가` 도 주어 자리를 쓰지 않는다(`시장이 권한이 있다`).
+VG → V:없|크|높|낮|많|쉽|어렵 ; 동사
+VG → VG EP ; 선어말
+VS → NP JS VE / NP JS VG / NP JS V:통하 ; 이 있다
+VS → V:!있|없|크|높|낮|많|쉽|어렵|하|되|지|주|두|오|보|놓|나가|버리|나|아니|따르|관하|대하|의하|처하|준하|위하|통하|인하|불구하 ; 동사
+# 앞말이 바로 붙어 다니는 동사. 앞말과 한 덩이로 읽는다.
+VS → NP JB:에 V:따르|관하|대하|의하|처하|준하 ; 에 따르다
+VS → NP JO V:위하|통하|따르 ; 를 위하다
+VS → CE V:위하 ; 하기 위하다
+VS → CE JO V:위하 ; 하기 위하다
+VS → NP JB:로 V:인하 ; 로 인하다
+VS → NP JB:에 JX:도 V:불구하 / CE JB:에 JX:도 V:불구하 / NP JB:에 V:불구하 ; 에도 불구하다
+VS → HD N:해당 XV / HD AD_ N:해당 XV ; 에 해당하다
+HD → NP JB:에 / NP JB:에 JX / NP JX2 / NP JX:는 ; 에
+VS → VS EP ; 선어말
+VS → NACT XV ; 명사+하다
+NACT → NA ; 동작 이름
+NACT → NA PAR / NA PARX ; 괄호
+NACT → ND ; 가운뎃점
+NACT → NX CJ NX / NX JC NX / NACT2 CJ NX / NACT2 ; 동작 나란히
+NACT2 → NX CM:,|; NX / NACT2 CM:,|; NX ; 동작 나란히
+VS → NP CP ; 이다
+VX → VA ; 용언
+VX → VS ; 용언
+VX → VG ; 용언
+VS → VX EC:지 V:아니하|않|못하|말 / VX EC:지 JX V:아니하|않|못하|말 ; 부정
+VS → VX EC:지 AD:아니|못 V:하 ; 부정
+VS → VX EC:어야 V:하|되 ; 의무
+VS → VX ET:ㄹ|을 N:수 V:있|없 ; 가능
+VS → VX EC:어서 JX:는 AD:아니|안 V:되 ; 금지
+VS → VX EC:고|어 V:있 ; 이어짐
+VS → VX EC:어 V:지|주|두|오|놓|나가|버리|나|보 ; 보조 용언
+VS → VX EC:게 V:하|되 ; 하게 하다
+VS → VX EC:도록 V:하|되 ; 하도록 하다
+
+# ── 이름 ─────────────────────────────────────────
+# NN 은 이어 쓴 명사. 속을 어떻게 나누는지는 풀지 않는다.
+NN → N:!해당|그|이|밖 ; 명사
+NN → NN N ; 이어 쓴 명사
+NH → N:해당 ; 해당
+NG0 → N:그|이 ; 그
+NN → XP NN1 / NN XP NN1 ; 접두사
+NN1 → N ; 명사
+# NC 는 띄어 이어진 이름 덩이(`별지 제7호서식`, `7명 이상`). 끝이 명사면 NE, 아니면 NR.
+NC → NE ; 이름
+NC → NR ; 이름
+NE → NA ; 명사
+NE → NH / NR NH ; 해당
+NE → NG0 ; 그
+NN → N:그|이 N:들 ; 이들
+NA → NN ; 명사
+NA → NRN NN / NRQ_ NN ; 이어진 이름
+NR → NRN ; 이어진 이름
+NR → NRQ ; 이어진 이름
+NRN → AT / NE AT / NR AT ; 이어진 이름
+NRQ → QUO / NE QUO / NR QUO / QUOX / NE QUOX / NR QUOX ; 따옴표
+NRN → NE_ DT:각|총|전 NN / NR_ DT:각|총|전 NN / NE_ DT:각|총|전 NUM / NR_ DT:각|총|전 NUM ; 각 호
+AT → NUM ; 수
+AT → REF ; 인용
+AT → DATE ; 날짜
+AT → PAR ; 괄호
+AT → PARX ; 못 읽은 괄호
+# 가운뎃점은 쉼표·및·또는보다 먼저 묶는다.
+NX → NC ; 이름
+NX → ND ; 가운뎃점
+ND → NC DOT NC / ND DOT NC ; 가운뎃점
+NM → NX ; 이름
+NM → ML ; 꾸민 이름
+ML → MOD NL ; 꾸민 이름
+NM → CE ; 명사형
+CE → C EN ; 명사형
+NM → C ECQ / C ECQ_ NN ; 는지
+NM → CE_ N:전|이전|직전 ; 하기 전
+NM → NC DOT MOD NX / ND DOT MOD NX ; 가운뎃점
+QN → NUM NN ; 수
+NM → EI ; 그 밖에
+EI → ETC NX / ETC ML ; 그 밖에
+NM → MOD N:밖 ; 밖
+# `농촌산업화 및 소득화 지원` 의 `지원` 은 목록 전체에 걸릴 수도, 마지막 항목에만 걸릴 수도 있다. 둘 다 남긴다.
+# `재현성 평가 및 검증` 의 `재현성` 도 첫 항목에만 걸릴 수도, 목록 전체에 걸릴 수도 있다.
+NM → NX_ LA / NX_ LO / NX_ LC ; 이름이 꾸민 목록
+NM → LA_ NN / LO_ NN / LC_ NN ; 목록이 꾸민 이름
+NM → NP N:등 MOD NL / RC N:등 MOD NL ; 등 다른
+ETC → DT:그|이 N:밖 JB:에 ; 그 밖에
+# 같은 접속어로 이어진 것은 목록 하나. `및` 과 `또는` 이 섞이면 어느 쪽이 안쪽인지 모두 남긴다.
+NP → NL ; 이름
+NP → RNG ; 범위
+NL → NM ; 이름
+NL → LC ; 목록
+NL → LA ; 및 목록
+NL → LO ; 또는 목록
+RNG → NM JX:부터 NM JX:까지 ; 부터 까지
+RNG → NM JX:부터 QN ; 날부터 며칠
+IT → NM ; 항목
+IT → RNG ; 항목
+LC → IT CM:,|; IT / LC CM:,|; IT / IT EI / LC EI / LA EI / LO EI ; 쉼표 목록
+AND → CJ:및 ; 및
+AND → JC:와 ; 와
+AND → CM:,|; CJ:및 ; 및
+OR → CJ:또는 ; 또는
+OR → JC:나 ; 나
+OR → CM:,|; CJ:또는 ; 또는
+IA → IT ; 항목
+IA → LO ; 항목
+LA → IA AND IA / LC AND IA / LA AND IA / LA CM:,|; IA ; 및 목록
+IO → IT ; 항목
+IO → LA ; 항목
+LO → IO OR IO / LC OR IO / LO OR IO / LO CM:,|; IO ; 또는 목록
+MOD → NP JG / NP JB JG / NP JX2 JG ; 의
+MOD → DT ; 관형사
+MOD → NH_ ; 해당
+MOD → DT:그|이 N:밖 JG ; 그 밖의
+MOD → RC ; 관형절
+MOD → MOD PAR / MOD PARX ; 괄호
+RC → C ET ; 관형절
+# 조사 없이 때를 나타내는 이름
+TH → N:경우|때|시|후|전|동안|이내|즉시|다음|이상|이후|이전|당시|중|간|매년|매월|업무상|직무상|사실상 ; 때
+TN → TS ; 때
+TS → TH / NN_ TH / NR TH / NR NN_ TH / NN N:상|중 ; 때
+TN → MOD TN ; 꾸민 때
+TN → NC DOT TS / ND DOT TS ; 때
+TN → CE_ N:전|이전|직전 ; 하기 전
+
+# ── 괄호와 따옴표 ──────────────────────────────────
+PAR → PO IN PC ; 괄호
+QUO → QO IN QC ; 따옴표
+IN → TOP ; 안
+IN → TOP PE ; 안
+IN → TOP PE IN ; 안
+IN → CJ TOP ; 안
