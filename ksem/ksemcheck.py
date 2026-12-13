@@ -467,7 +467,7 @@ def ord_deleg_sig(names):
         return None
     return hashlib.sha256("\n".join(sorted(names)).encode("utf-8")).hexdigest()[:16]
 
-def local_law_names(ref_texts, lv, org=""):
+def local_law_names(ref_texts, org=""):
     """인용 문구에서 상위 법령 이름(공백 제거) 집합을 뽑는다 (#249)."""
     out = set()
     for t in ref_texts:
@@ -477,19 +477,19 @@ def local_law_names(ref_texts, lv, org=""):
                 out.add(_norm_law_name(n))
     return out
 
-def local_purpose_names(res, lv, org=""):
+def local_purpose_names(res, org=""):
     """제1조(목적)에서 인용한 상위 법령 이름 집합 (#249)."""
     out = set()
     for r in res:
         if r.get("art") == 1000:
-            out |= local_law_names([r.get("text") or ""] + list(r.get("refs") or []), lv, org)
+            out |= local_law_names([r.get("text") or ""] + list(r.get("refs") or []), org)
     return out
 
-def local_law_delegates(art_refs, purpose_names, lv, org, ord_deleg_names):
+def local_law_delegates(art_refs, purpose_names, org, ord_deleg_names):
     """조 안 또는 제1조에서 인용한 상위 법령에 조례 위임 조가 있는가 (#249)."""
     if not ord_deleg_names:
         return False
-    names = local_law_names(art_refs, lv, org) | purpose_names
+    names = local_law_names(art_refs, org) | purpose_names
     return any(n in ord_deleg_names for n in names)
 
 ANAPH_COND = re.compile(r"^(?:이|그)\s*(?:경우|때)$")
@@ -769,8 +769,8 @@ def law_records(law, res, ctx, counts=None):
                 abasis = local_basis(all_refs.get(r["art"], []), lv, law.get("org", ""))
                 if purpose is None:
                     purpose = local_purpose_basis(res, lv, law.get("org", ""))
-                    pnames = local_purpose_names(res, lv, law.get("org", ""))
-                ld = local_law_delegates(all_refs.get(r["art"], []), pnames, lv, law.get("org", ""), ctx.get("ord_deleg"))
+                    pnames = local_purpose_names(res, law.get("org", ""))
+                ld = local_law_delegates(all_refs.get(r["art"], []), pnames, law.get("org", ""), ctx.get("ord_deleg"))
                 hort = bool(LOCAL_HORTATORY.search(r["text"]))
                 if counts is not None:
                     counts[f"{addr}|{'basis' if abasis else 'law_deleg' if ld else 'purpose' if purpose else 'none'}"] += 1
