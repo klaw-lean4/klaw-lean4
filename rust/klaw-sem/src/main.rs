@@ -197,6 +197,29 @@ fn cmd_run(o: HashMap<String, String>) {
     let mut rec_todo: HashSet<String> = HashSet::new();
     let mut rec_meta: HashMap<String, (klaw_rec::recpkl::P, klaw_rec::recpkl::P, klaw_rec::recpkl::P)> = HashMap::new(); // volatile 이 아닌 todo → (sha, csig, sig)
     let mut rec_drop: Vec<String> = Vec::new();
+    let mut ord_rows: Vec<(String, i64, i64, Value)> = Vec::new();
+    for_each_law(&laws_path, |l| {
+        if let Ok(mut rs) = klaw_rec::rec::extract_ord_deleg_law(&l) {
+            ord_rows.append(&mut rs);
+        }
+        true
+    });
+    ord_rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let ord_out = out.join("ordinance_delegations.jsonl");
+    {
+        let mut ow = BufWriter::new(File::create(&ord_out).unwrap_or_else(|e| die(&format!("{}: {e}", ord_out.display()))));
+        for (_, _, _, v) in &ord_rows {
+            ow.write_all(&pyjson::line(v, Style::Std)).expect("ord_deleg write");
+        }
+        ow.flush().expect("ord_deleg flush");
+    }
+    let ord_csv = match o.get("ord-deleg") {
+        Some(extra) if !extra.is_empty() => format!("{},{}", ord_out.display(), extra),
+        _ => ord_out.display().to_string(),
+    };
+    let ord_deleg: Option<std::sync::Arc<klaw_rec::rec::OrdDeleg>> =
+        klaw_rec::rec::load_ord_deleg(&ord_csv).unwrap_or_else(|e| die(&e)).map(std::sync::Arc::new);
+
     let mut rec_index = None;
     if let Some(ver) = &rec_ver {
         std::fs::create_dir_all(&rec_dir).expect("rec dir");
@@ -216,7 +239,7 @@ fn cmd_run(o: HashMap<String, String>) {
             let lid = klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null));
             let vol = sem::volatile(&l);
             let sha = klaw_rec::recpkl::P::from_json(l.get("sha256").unwrap_or(&Value::Null));
-            let cs = klaw_rec::recpkl::ctx_sig(&l, Some(&chains)).unwrap_or_else(|e| die(&format!("law_ctx {lid}: {e}")));
+            let cs = klaw_rec::recpkl::ctx_sig(&l, Some(&chains), ord_deleg.as_ref()).unwrap_or_else(|e| die(&format!("law_ctx {lid}: {e}")));
             let sig = klaw_rec::recpkl::P::Str(sem::law_input_sig(&l));
             let is_todo = match &given {
                 Some(g) => g.contains(&lid),
@@ -275,7 +298,7 @@ fn cmd_run(o: HashMap<String, String>) {
         _ => None,
     };
     let writing_rec = rec_out.is_some();
-    let env = Env { sem_dir: &sem_dir, version: &version, style, chains: Some(&chains), knp: knp.as_ref(), rec: rec_out };
+    let env = Env { sem_dir: &sem_dir, version: &version, style, chains: Some(&chains), knp: knp.as_ref(), ord_deleg: ord_deleg.as_ref(), rec: rec_out };
     let mut files: HashMap<(&'static str, u32), BufWriter<File>> = HashMap::new();
     let mut total = Total::default();
     let mut errors: IndexMap<String, String> = IndexMap::new();

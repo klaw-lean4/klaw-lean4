@@ -324,7 +324,7 @@ pub fn propagate(
             continue;
         }
         let src = src_laws.get(&gs(j, "src")?).ok_or("src law missing")?;
-        let ctx = law_ctx(src, env.chains)?;
+        let ctx = law_ctx(src, env.chains, None)?;
         let norms = law_records(src, &subres, &ctx, env.knp)?.norms;
         let mut jf = Map::new();
         jf.insert("law".into(), j["dst"].clone());

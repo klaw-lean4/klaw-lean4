@@ -43,6 +43,10 @@ fn main() {
             _ => die("chains must be a JSON object"),
         }
     });
+    let ord_deleg: Option<std::sync::Arc<klaw_rec::rec::OrdDeleg>> = opt
+        .get("ord-deleg")
+        .and_then(|p| klaw_rec::rec::load_ord_deleg(p).unwrap_or_else(|e| die(&e)))
+        .map(std::sync::Arc::new);
     let collect = opt.get("knp-collect").cloned();
     if collect.is_some() {
         rec::KNP_COLLECT.set(Default::default()).unwrap();
@@ -108,11 +112,11 @@ fn main() {
         let res: Vec<(LawOut, Result<Vec<(&'static str, u32, Vec<u8>)>, String>)> = batch
             .par_iter()
             .map(|law| {
-                let mut o = process_law(law, &sem_dir, version.as_deref(), chains.as_ref(), knp.as_ref());
+                let mut o = process_law(law, &sem_dir, version.as_deref(), chains.as_ref(), knp.as_ref(), ord_deleg.as_ref());
                 if let (Some(d), Some(ver), Some(st), Some(recs)) = (&rec_dir, &rec_ver, &o.st, &o.recs) {
                     let lid = text::py_str(&o.id);
                     if rec_ids.as_ref().map(|s| s.contains(&lid)).unwrap_or(true) {
-                        let w = recpkl::ctx_sig(law, chains.as_ref()).and_then(|cs| recpkl::write_rec(d, ver, law, cs, st, recs));
+                        let w = recpkl::ctx_sig(law, chains.as_ref(), ord_deleg.as_ref()).and_then(|cs| recpkl::write_rec(d, ver, law, cs, st, recs));
                         if let Err(e) = w {
                             o.err = Some(e);
                             o.st = None;

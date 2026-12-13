@@ -531,7 +531,15 @@ fn r_typing(ctx: &mut Ctx, k: usize, t: &V, md: &str, i: usize) -> R<Vec<String>
         let all_r = loc.at("all_readings")?.truthy();
         let purp = loc.at("purpose_basis")?.truthy();
         let hort = loc.at("hortatory")?.truthy();
-        let cl = format!("⟨{}, .{}, {}, {}, {}⟩", mod_lit(t)?, addr, b(loc.at("art_basis")?), b(loc.at("purpose_basis")?), b(loc.at("hortatory")?));
+        let cl = format!(
+            "⟨{}, .{}, {}, {}, {}, {}⟩",
+            mod_lit(t)?,
+            addr,
+            b(loc.at("art_basis")?),
+            b(loc.at("purpose_basis")?),
+            b(loc.at("hortatory")?),
+            loc.get("law_delegates").map(b).unwrap_or("false")
+        );
         let head = format!(
             "/-- [M·조례 법률유보 후보·{}] 「{}」 {} (위계 {}): 받는 쪽 {}, 조 안 위임 근거 인용 없음{}{}\n  {} -/",
             if all_r { "모든 읽기" } else { "어떤 읽기" },

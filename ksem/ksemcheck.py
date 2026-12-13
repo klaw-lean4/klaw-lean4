@@ -391,6 +391,107 @@ def local_purpose_basis(res, lv, org=""):
                 return True
     return False
 
+ORD_DELEG_RX = re.compile(r"조례(?:로|가)\s*정하(?:는|ㄴ|여|도록|ㄹ|고)|조례로\s*정한다")
+_ORD_WS_RX = re.compile(r"\s+")
+
+def _norm_law_name(name):
+    return "".join((name or "").split())
+
+def extract_ordinance_delegations(laws):
+    """법령(헌법·법률·대통령령·총리령/부령, lv <= 3)에서 '조례로 정한다/정하는' 위임 조 표를 결정적으로 추출한다 (#249)."""
+    rows = []
+    for l in laws:
+        if l.get("context") or l.get("doc"):
+            continue
+        lv = level_of(l["kind"], l["name"])
+        if lv > 3:
+            continue
+        lid, lname = str(l["id"]), l["name"]
+        for art in l.get("articles") or ():
+            if art.get("deleted") or art.get("future"):
+                continue
+            code = art["code"]
+            t0 = art.get("text") or ""
+            if ORD_DELEG_RX.search(t0):
+                rows.append({"law": lid, "law_name": lname, "level": lv, "art": code, "para": 0,
+                             "snippet": _ORD_WS_RX.sub(" ", t0).strip()[:120]})
+            for p in art.get("paras") or ():
+                if p.get("deleted"):
+                    continue
+                hit = None
+                pt = p.get("text") or ""
+                if ORD_DELEG_RX.search(pt):
+                    hit = pt
+                else:
+                    for it in p.get("items") or ():
+                        itt = it.get("text") or ""
+                        if ORD_DELEG_RX.search(itt):
+                            hit = itt; break
+                        for sub in it.get("subs") or ():
+                            st = sub.get("text") or ""
+                            if ORD_DELEG_RX.search(st):
+                                hit = st; break
+                        if hit is not None:
+                            break
+                if hit is not None:
+                    rows.append({"law": lid, "law_name": lname, "level": lv, "art": code, "para": p["no"],
+                                 "snippet": _ORD_WS_RX.sub(" ", hit).strip()[:120]})
+    rows.sort(key=lambda r: (r["law"], r["art"], r["para"]))
+    return rows
+
+def write_ordinance_delegations(laws, path):
+    rows = extract_ordinance_delegations(laws)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        for r in rows:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    return rows
+
+def load_ordinance_delegation_names(paths):
+    names = set()
+    for p in paths or ():
+        if not p or not os.path.exists(p):
+            continue
+        with open(p, encoding="utf-8") as f:
+            for ln in f:
+                ln = ln.strip()
+                if not ln:
+                    continue
+                r = json.loads(ln)
+                nm = _norm_law_name(r.get("law_name") or "")
+                if nm:
+                    names.add(nm)
+    return frozenset(names)
+
+def ord_deleg_sig(names):
+    if not names:
+        return None
+    return hashlib.sha256("\n".join(sorted(names)).encode("utf-8")).hexdigest()[:16]
+
+def local_law_names(ref_texts, lv, org=""):
+    """인용 문구에서 상위 법령 이름(공백 제거) 집합을 뽑는다 (#249)."""
+    out = set()
+    for t in ref_texts:
+        for n in re.findall(r"「([^」]+)」", t or ""):
+            n = n.strip()
+            if n and not local_law_name(n, org):
+                out.add(_norm_law_name(n))
+    return out
+
+def local_purpose_names(res, lv, org=""):
+    """제1조(목적)에서 인용한 상위 법령 이름 집합 (#249)."""
+    out = set()
+    for r in res:
+        if r.get("art") == 1000:
+            out |= local_law_names([r.get("text") or ""] + list(r.get("refs") or []), lv, org)
+    return out
+
+def local_law_delegates(art_refs, purpose_names, lv, org, ord_deleg_names):
+    """조 안 또는 제1조에서 인용한 상위 법령에 조례 위임 조가 있는가 (#249)."""
+    if not ord_deleg_names:
+        return False
+    names = local_law_names(art_refs, lv, org) | purpose_names
+    return any(n in ord_deleg_names for n in names)
+
 ANAPH_COND = re.compile(r"^(?:이|그)\s*(?:경우|때)$")
 PARA_COND = re.compile(r"^(?:(전)항|제(\d+)항)(?:의|에\s*따른)?\s*(?:경우|때)$")
 EACH_ITEM = re.compile(r"다음\s*각\s*호")
@@ -668,12 +769,15 @@ def law_records(law, res, ctx, counts=None):
                 abasis = local_basis(all_refs.get(r["art"], []), lv, law.get("org", ""))
                 if purpose is None:
                     purpose = local_purpose_basis(res, lv, law.get("org", ""))
+                    pnames = local_purpose_names(res, lv, law.get("org", ""))
+                ld = local_law_delegates(all_refs.get(r["art"], []), pnames, lv, law.get("org", ""), ctx.get("ord_deleg"))
                 hort = bool(LOCAL_HORTATORY.search(r["text"]))
                 if counts is not None:
-                    counts[f"{addr}|{'basis' if abasis else 'purpose' if purpose else 'none'}"] += 1
-                if addr in ("resident", "benef", "other") and not abasis:
+                    counts[f"{addr}|{'basis' if abasis else 'law_deleg' if ld else 'purpose' if purpose else 'none'}"] += 1
+                if addr in ("resident", "benef", "other") and not abasis and not ld:
                     typing.append({**base, "mod": mod, "rooted": bool(ctx.get("chain")), "chain": ctx.get("chain") or [],
                                    "local": {"addr": addr, "art_basis": False, "purpose_basis": purpose, "hortatory": hort,
+                                             "law_delegates": False,
                                              "all_readings": addr == "resident" and not purpose and not hort}})
             elif ri == 0 and not doc and lv >= 2 and mod in ("OBL", "PROH", "NOPOWER") and not art_basis[r["art"]] \
                     and not PUBLIC_SUBJ.search(subj) \
@@ -966,13 +1070,18 @@ def _load_rec(rec_path, ver_key):
 def shard_of(key):
     return int(hashlib.md5(key.encode()).hexdigest()[:8], 16) % NSHARD
 
-def law_ctx(l, chains=None):
+def law_ctx(l, chains=None, ord_deleg=None):
     if l.get("doc"):
         return {"fam": l.get("fam") or l["id"], "level": l["level"], "skip_arts": set(), "chain": None,
                 "doc": l["doc"], "case_atom": l.get("case_atom"), "fams": l.get("fams")}
     skip = {a["code"] for a in l["articles"] if _SKIP_TITLE_RX.search(a.get("title", "") or "")}
-    return {"fam": family_key(l["name"]) + ("@" + l["org"] if l.get("org") else ""), "level": level_of(l["kind"], l["name"]), "skip_arts": skip,
-            "chain": (chains or {}).get(l["id"]), "expired": l.get("expired") or ()}
+    lv = level_of(l["kind"], l["name"])
+    c = {"fam": family_key(l["name"]) + ("@" + l["org"] if l.get("org") else ""), "level": lv, "skip_arts": skip,
+         "chain": (chains or {}).get(l["id"]), "expired": l.get("expired") or ()}
+    if lv >= 5 and ord_deleg:
+        c["ord_deleg"] = ord_deleg
+        c["ord_deleg_sig"] = ord_deleg_sig(ord_deleg)
+    return c
 
 def propagate_junyong(laws, junyong, out, chains=None):
     """준용 + '이 경우 "A"는 "B"로 본다': 피준용 조(항)의 규범을 호출 지점의 법령·조로 옮기며 A 를 B 로 바꿔 검사 샤드에 더한다.
@@ -1059,7 +1168,8 @@ def propagate_junyong(laws, junyong, out, chains=None):
 def _ctx_sig(ctx):
     return (ctx["fam"], ctx["level"], tuple(sorted(ctx.get("skip_arts", ()))), tuple(ctx.get("chain") or ()),
             tuple(ctx.get("expired") or ())) + (
-        (ctx["doc"], ctx["case_atom"], tuple(ctx["fams"] or ())) if ctx.get("doc") else ())
+        (ctx["doc"], ctx["case_atom"], tuple(ctx["fams"] or ())) if ctx.get("doc") else ()) + (
+        (ctx["ord_deleg_sig"],) if ctx.get("ord_deleg_sig") else ())
 
 _IMPORT_KEY = {"norm": ("fam", "subj", "act"), "qty": ("fam", "subj", "act", "kind"), "def": ("fam", "term", "scope_key")}
 
@@ -1215,7 +1325,7 @@ def knp_cache_add(out, tpl_path):
     if new_knp_all:
         _knp.save_disk_cache(knp_cache_path, new_knp_all)
 
-def sem_caches_rust(laws, out, chains_path, sem_bin, rec_bin, base_args, all_texts, tmp, jobs=None, todo_path=None):
+def sem_caches_rust(laws, out, chains_path, sem_bin, rec_bin, base_args, all_texts, tmp, jobs=None, todo_path=None, ord_deleg_paths=None):
     """klaw-sem 모드(#180)에서 명사구 층을 kiwipiepy 로 돌릴 때(libkiwi 를 못 씀): 파이썬 run_sem 이 남기는 _knp_cache.pkl 을
     같은 내용으로 쓰고, klaw-sem 최종 실행에 넘길 명사구 표 파일 경로를 돌려준다. laws 는 문맥 전용이 아닌 법령, sem 캐시는 이미 채워져 있다.
     - todo_path: klaw-sem 첫 실행(--rec-todo-out)이 남긴, 다시 분석할 법령(레코드 캐시가 맞지 않는 것과 volatile) 목록.
@@ -1247,8 +1357,9 @@ def sem_caches_rust(laws, out, chains_path, sem_bin, rec_bin, base_args, all_tex
         if l["id"] not in todo_ids:
             continue
         (vol if any(x.get("future") for x in l["articles"]) else todo).append(l)
+    od_arg = ["--ord-deleg", ",".join(ord_deleg_paths)] if ord_deleg_paths else []
     rec_base = [rec_bin, "records", "--sem-dir", sem_dir, "--chains", chains_path, "--sem-version", VERSION,
-                "--jobs", str(jobs or os.cpu_count() or 1)]
+                "--jobs", str(jobs or os.cpu_count() or 1)] + od_arg
     s1 = set()
     if todo:
         cp = os.path.join(tmp, "s1.jsonl")
@@ -1313,7 +1424,7 @@ def _recs_from_rec(recs):
             r["conds"] = [tuple(c) for c in r["conds"]]
     return tuple(recs)
 
-def _run_sem_rec(laws, out, jobs, chains, rec_bin, front, tmp):
+def _run_sem_rec(laws, out, jobs, chains, rec_bin, front, tmp, ord_deleg=None, ord_deleg_paths=None):
     """run_sem 을 klaw-rec 로(#180): 문장 분석(sem_law 또는 ksem-front)만 파이썬 작업자가 하고, 레코드 추출·통계·샤드 쓰기는
     klaw-rec 이 한다. 명사구 층(kiwipiepy)은 파이썬이 돌린다: klaw-rec --knp-collect 로 law_records 가 부를 주어 글을 먼저
     모으고, 그 글만 분석해 표로 넘긴다(파이썬이 부르는 글과 같으므로 _knp_cache.pkl 도 같다).
@@ -1341,7 +1452,7 @@ def _run_sem_rec(laws, out, jobs, chains, rec_bin, front, tmp):
     rec_index = _rec_index_load(rec_index_path, rec_ver_key)
     cached_flag, todo, errors = {}, [], {}
     for l in laws:
-        ctx = law_ctx(l, chains)
+        ctx = law_ctx(l, chains, ord_deleg)
         lid = l["id"]
         volatile = any(x.get("future") for x in l["articles"])
         sig = law_input_sig(l)
@@ -1391,7 +1502,8 @@ def _run_sem_rec(laws, out, jobs, chains, rec_bin, front, tmp):
     with open(chains_p, "w", encoding="utf-8") as fo:
         json.dump(chains or {}, fo, ensure_ascii=False)
     nj = str(jobs or os.cpu_count() or 1)
-    base = [rec_bin, "records", "--sem-dir", rd, "--chains", chains_p, "--sem-version", VERSION, "--jobs", nj]
+    od_arg = ["--ord-deleg", ",".join(ord_deleg_paths)] if ord_deleg_paths else []
+    base = [rec_bin, "records", "--sem-dir", rd, "--chains", chains_p, "--sem-version", VERSION, "--jobs", nj] + od_arg
     def run(cmd):
         r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         if r.returncode != 0:
@@ -1511,12 +1623,12 @@ def _run_sem_rec(laws, out, jobs, chains, rec_bin, front, tmp):
     errors = {l["id"]: errors[l["id"]] for l in laws if l["id"] in errors}
     return total, errors, cached_n, typing_all
 
-def run_sem(laws, out, jobs=None, chains=None, front=None, front_dir=None, rec=None):
+def run_sem(laws, out, jobs=None, chains=None, front=None, front_dir=None, rec=None, ord_deleg=None, ord_deleg_paths=None):
     """모든 법령을 병렬로 분석하고, 통계는 합치고, 레코드는 샤드 파일로 흘려 보낸다.
     front: ksem-front 실행 파일(#180). 주면 sem 캐시가 없는 법령의 문장 분석(sem_law)을 그것이 front_dir 에서 미리 한다.
     rec: klaw-rec 실행 파일(#180). 주면 레코드 추출·통계·샤드 쓰기를 그것이 한다(_run_sem_rec)."""
     if rec:
-        return _run_sem_rec(laws, out, jobs, chains, rec, front, front_dir)
+        return _run_sem_rec(laws, out, jobs, chains, rec, front, front_dir, ord_deleg=ord_deleg, ord_deleg_paths=ord_deleg_paths)
     sem_dir = os.path.join(out, "sem")
     os.makedirs(sem_dir, exist_ok=True)
     sd = os.path.join(out, "shards")
@@ -1593,7 +1705,7 @@ def run_sem(laws, out, jobs=None, chains=None, front=None, front_dir=None, rec=N
     new_index = dict(rec_index)
     rec_dirty = False
     for l in laws:
-        ctx = law_ctx(l, chains)
+        ctx = law_ctx(l, chains, ord_deleg)
         volatile = any(x.get("future") for x in l["articles"])
         lid = l["id"]
         rp = _rec_path(rec_dir, lid)
@@ -2461,9 +2573,10 @@ def emit_checks(conflicts, certs, qconf, typing, out, write, res_pairs=(), fines
     def r_typing(k, t, mod):
         lv = t["level"]
         loc = t.get("local")
-        if loc:  # 자치법규: 지방자치법 제28조제1항 단서·제29조, 읽기는 KLawC.LocalReserve.readings (#212)
+        if loc:  # 자치법규: 지방자치법 제28조제1항 단서·제29조, 읽기는 KLawC.LocalReserve.readings (#212, #249)
             b = lambda x: "true" if x else "false"
-            cl = f"⟨{M[t['mod']]}, .{loc['addr']}, {b(loc['art_basis'])}, {b(loc['purpose_basis'])}, {b(loc['hortatory'])}⟩"
+            cl = (f"⟨{M[t['mod']]}, .{loc['addr']}, {b(loc['art_basis'])}, {b(loc['purpose_basis'])}, "
+                  f"{b(loc['hortatory'])}, {b(loc.get('law_delegates', False))}⟩")
             head = (f"/-- [M·조례 법률유보 후보·{'모든 읽기' if loc['all_readings'] else '어떤 읽기'}] 「{lean_doc(t['law_name'])}」 "
                     f"{ksem_label(t)} (위계 {lv}): 받는 쪽 {loc['addr']}, 조 안 위임 근거 인용 없음"
                     f"{', 제1조 위임 선언 있음' if loc['purpose_basis'] else ''}{', 훈시 꼴' if loc['hortatory'] else ''}\n"

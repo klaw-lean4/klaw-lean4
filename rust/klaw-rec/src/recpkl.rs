@@ -132,9 +132,13 @@ pub fn recs_pickle(r: &Records) -> P {
     P::Tuple(vec![P::List(norms), list(&r.qtys), list(&r.defs), list(&r.typing), list(&r.dls)])
 }
 
-/// `_ctx_sig(law_ctx(l, chains))`
-pub fn ctx_sig(law: &Value, chains: Option<&serde_json::Map<String, Value>>) -> R<P> {
-    let c = law_ctx(law, chains)?;
+/// `_ctx_sig(law_ctx(l, chains, ord_deleg))`
+pub fn ctx_sig(
+    law: &Value,
+    chains: Option<&serde_json::Map<String, Value>>,
+    ord_deleg: Option<&std::sync::Arc<crate::rec::OrdDeleg>>,
+) -> R<P> {
+    let c = law_ctx(law, chains, ord_deleg)?;
     let mut skip: Vec<i64> = c.skip_arts.iter().copied().collect();
     skip.sort();
     let chain = match &c.chain {
@@ -169,6 +173,9 @@ pub fn ctx_sig(law: &Value, chains: Option<&serde_json::Map<String, Value>>) -> 
             None => P::None,
         });
         items.push(P::Tuple(c.fams.unwrap_or_default().into_iter().map(P::Str).collect()));
+    }
+    if let Some(od) = c.ord_deleg {
+        items.push(P::Str(od.sig.clone()));
     }
     Ok(P::Tuple(items))
 }
