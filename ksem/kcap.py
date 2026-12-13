@@ -509,7 +509,7 @@ def emit(pairs, out, write_if_changed):
 
 def run(laws, out, write_if_changed=None):
     pairs, why = scan(laws)
-    with open(os.path.join(out, "caps.jsonl"), "w", encoding="utf-8") as fo:
+    with open(os.path.join(out, "caps.jsonl"), "w", encoding="utf-8", newline="\n") as fo:
         for p in pairs:
             fo.write(json.dumps(p, ensure_ascii=False) + "\n")
     mods = emit(pairs, out, write_if_changed) if write_if_changed else []

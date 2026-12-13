@@ -104,15 +104,19 @@ try:
     def args(name, jobs):
         return ["all", "--raw", src, "--out", os.path.join(tmp, name), "--no-lean", "--jobs", str(jobs)]
     # 기준은 다른 프로세스에서 돌린다. 한 프로세스에서 이어 돌리면 앞 빌드의 명사구 캐시가 남아 조건이 달라진다
+    # 파이썬 ElasticPool 의 작업자 수 변화를 검증하므로 KLAW_RUST="" 로 파이썬 풀을 밟는다
     env = {k: v for k, v in os.environ.items() if k != "KLAW_GRANT"}
+    env["KLAW_RUST"] = ""
     iso = ["-I"] if sys.flags.isolated else []
     subprocess.run([sys.executable, *iso, klawc.__file__, *args("one", 1)], check=True, env=env, stdout=subprocess.DEVNULL)
+    prev_rust = os.environ.get("KLAW_RUST")
+    os.environ["KLAW_RUST"] = ""
     os.environ["KLAW_GRANT"] = path
     give(10 ** 15, 6)
     stop, sizes = threading.Event(), []
     def flap():
         k = 0
-        while not stop.wait(0.05):
+        while not stop.wait(0.02):
             k += 1
             give(10 ** 15, (6, 1, 4, 2)[k % 4])
     old_exit = kpool.ElasticPool.__exit__
@@ -126,6 +130,10 @@ try:
             klawc.run_build(klawc.Build(klawc.make_parser().parse_args(args("many", 8))))
     finally:
         stop.set(); th.join()
+        if prev_rust is None:
+            os.environ.pop("KLAW_RUST", None)
+        else:
+            os.environ["KLAW_RUST"] = prev_rust
     assert len(sizes) >= 2 and any(len(set(s)) > 1 for s in sizes), sizes   # 실제로 풀을 썼고 도중에 수가 바뀌었다
     print("견본 빌드의 작업자 수 기록:", sizes)
     assert compare_build.main(os.path.join(tmp, "one"), os.path.join(tmp, "many")) == 0, "출력이 다름"

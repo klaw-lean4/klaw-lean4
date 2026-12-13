@@ -67,8 +67,11 @@ try:
     assert '"art": 3000' in open(os.path.join(o2, "sem", f"{gid}.jsonl"), encoding="utf-8").read().replace('"art":3000', '"art": 3000')
 
     # 4) 문장층 실패: 끝까지 돌되 0 이 아닌 코드로 끝나고 state.json 을 남기지 않는다
+    # (파이썬 인프로세스 몽키패치로 예외를 주입하므로 KLAW_RUST="" 로 파이썬 경로를 밟는다)
     o3 = os.path.join(tmp, "o3")
     orig = ksem.analyze_text
+    prev_rust = os.environ.get("KLAW_RUST")
+    os.environ["KLAW_RUST"] = ""
     def boom(t, *a, **k):
         if "신고하여야" in t:
             raise MemoryError("TEST")
@@ -83,6 +86,10 @@ try:
                 code = e.code
     finally:
         ksem.analyze_text = orig
+        if prev_rust is None:
+            os.environ.pop("KLAW_RUST", None)
+        else:
+            os.environ["KLAW_RUST"] = prev_rust
     cov = json.load(open(os.path.join(o3, "coverage.json"), encoding="utf-8"))
     assert cov["law_errors"], "재현 입력이 실패를 만들지 못함"
     assert code == 3, code
