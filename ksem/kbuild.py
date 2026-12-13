@@ -519,6 +519,74 @@ def _run_steps(run, specs, max_workers=2):
             run.step(name, cmd, cwd=cwd)
 
 
+def dispatch_sem_shards(
+    shards,
+    run_local_fn,
+    *,
+    remote_fetch_fn=None,
+    expected_sec=60.0,
+    deadline_factor=2.0,
+    poll_sec=0.05,
+    clock=time.monotonic,
+    sleep_fn=time.sleep,
+):
+    """문장층(sem) 조각을 독립 작업으로 실행·합치기 조율 (#278).
+
+    - shards: [{"shard_id": str, "out_dir": str, ...}, ...]
+    - remote_fetch_fn: (shard_id) -> (bytes, sha256) | None. None이면 원격 워커 없이 본 서버에서 바로 실행한다.
+    - 합치기 시한(expected_sec * deadline_factor)이 지나도 도착하지 않은 조각은 본 서버가 run_local_fn으로 직접 실행한다.
+    - 본 서버 실행 뒤 늦게 도착한 원격 결과는 reconcile_late_shard_result 로 해시를 대조한다.
+    """
+    results = {}
+    if remote_fetch_fn is None:
+        for sh in shards:
+            sid = sh["shard_id"]
+            sha = run_local_fn(sh)
+            results[sid] = {"source": "local", "sha256": sha, "status": "ok"}
+        return results
+
+    deadline = clock() + max(0.0, float(expected_sec) * float(deadline_factor))
+    pending = {sh["shard_id"]: sh for sh in shards}
+
+    while pending:
+        for sid in list(pending):
+            fetched = remote_fetch_fn(sid)
+            if fetched is not None:
+                _, sha = fetched
+                results[sid] = {"source": "remote", "sha256": sha, "status": "ok"}
+                del pending[sid]
+        if not pending:
+            break
+        if clock() >= deadline:
+            break
+        sleep_fn(poll_sec)
+
+    for sid in sorted(pending):
+        sh = pending[sid]
+        sha = run_local_fn(sh)
+        results[sid] = {"source": "local_fallback", "sha256": sha, "status": "ok"}
+    return results
+
+
+def reconcile_late_shard_result(results, shard_id, late_sha256):
+    """본 서버가 이미 완료한 조각에 원격 결과가 늦게 도착했을 때 해시를 대조한다 (#278).
+
+    - 해시가 같으면 기존 결과를 유지한다(status='ok', reconciled='matched').
+    - 해시가 다르면 결정성 깨짐 신호로 실패 표시한다(status='determinism_failed').
+    """
+    rec = results.get(shard_id)
+    if rec is None:
+        results[shard_id] = {"source": "remote_late", "sha256": late_sha256, "status": "ok"}
+        return results[shard_id]
+    if rec.get("sha256") == late_sha256:
+        rec["reconciled"] = "matched"
+    else:
+        rec["status"] = "determinism_failed"
+        rec["reconciled"] = "mismatch"
+        rec["late_sha256"] = late_sha256
+    return rec
+
+
 def doc_steps(run, a, snap, law_dirs, law_out, extra):
     """법령 아닌 원문(헌재·판례·해석례·심판례·조약·별표)을 같은 파이프라인으로 (#258). 법령을 문맥으로 주고 법령 빌드의 규범과 맞댄다.
     별표·서식의 본문은 법령 XML 안에 있으므로 licbyl 은 법령 원문을 읽는다. 문맥과 경로가 겹치지 않게 심볼릭 링크로 준다."""
