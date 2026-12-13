@@ -1494,8 +1494,8 @@ fn stage_tables_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
     let files_body: String = b.all_files().into_iter().map(|f| format!("{f}\n")).collect();
     fs::write(&hours_files_p, files_body).map_err(e("write .hours_files.tmp"))?;
 
-    // 독립 테이블 분석(run, caps, deleg, amend, quorum, hours)을 동시에 실행한다.
-    let (r_run, r_caps, r_deleg, r_amend, r_quorum, r_hours): (R<Value>, R<Value>, R<Value>, R<Value>, R<Value>, R<Value>) =
+    // 7개 독립 테이블 분석(run, caps, deleg, limit, amend, quorum, hours)을 동시에 실행한다.
+    let (r_run, r_caps, r_deleg, r_limit, r_amend, r_quorum, r_hours): (R<Value>, R<Value>, R<Value>, R<Value>, R<Value>, R<Value>, R<Value>) =
         std::thread::scope(|sc| {
             let h_run = sc.spawn(|| {
                 let mut cmd = vec![tables_bin.as_str(), "run", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
@@ -1511,6 +1511,11 @@ fn stage_tables_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
                 let mut cmd = vec![tables_bin.as_str(), "deleg", "--laws", &laws_p, "--out", &out_s, "--date", &date_s, "--jobs", &jobs_s];
                 if no_lean { cmd.push("--no-lean"); }
                 serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables deleg"))
+            });
+            let h_limit = sc.spawn(|| {
+                let mut cmd = vec![tables_bin.as_str(), "limit", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
+                if no_lean { cmd.push("--no-lean"); }
+                serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables limit"))
             });
             let h_amend = sc.spawn(|| {
                 let mut cmd = vec![tables_bin.as_str(), "amend", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
@@ -1533,6 +1538,7 @@ fn stage_tables_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
                 h_run.join().unwrap_or_else(|_| Err("klaw-tables run thread panicked".into())),
                 h_caps.join().unwrap_or_else(|_| Err("klaw-num caps thread panicked".into())),
                 h_deleg.join().unwrap_or_else(|_| Err("klaw-tables deleg thread panicked".into())),
+                h_limit.join().unwrap_or_else(|_| Err("klaw-tables limit thread panicked".into())),
                 h_amend.join().unwrap_or_else(|_| Err("klaw-tables amend thread panicked".into())),
                 h_quorum.join().unwrap_or_else(|_| Err("klaw-tables quorum thread panicked".into())),
                 h_hours.join().unwrap_or_else(|_| Err("klaw-tables hours thread panicked".into())),
@@ -1543,6 +1549,7 @@ fn stage_tables_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
     let sres = r_run?;
     let c = r_caps?;
     let deleg = r_deleg?;
+    let limit = r_limit?;
     let am = r_amend?;
     let quorum = r_quorum?;
     let hours = r_hours?;
@@ -1572,6 +1579,9 @@ fn stage_tables_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
 
     push_mods(&mut mods, &deleg["mods"]);
     logs.push(s(&deleg, "line"));
+
+    push_mods(&mut mods, &limit["mods"]);
+    logs.push(s(&limit, "line"));
 
     push_mods(&mut mods, &sres["mmods"]);
     let m = &sres["mirror"];

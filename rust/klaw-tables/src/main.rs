@@ -14,6 +14,7 @@ mod kamend;
 mod kdeleg;
 mod kequiv;
 mod khours;
+mod klimit;
 mod kmirror;
 mod kquorum;
 mod ktax;
@@ -102,8 +103,12 @@ fn main() {
         khours::main(&args[2..]);
         return;
     }
+    if args.len() >= 2 && args[1] == "limit" {
+        klimit::main(&args[2..]);
+        return;
+    }
     if args.len() < 2 || args[1] != "run" {
-        eprintln!("쓰임: klaw-tables run|amend|deleg|quorum|hours --laws LAWS.jsonl --out OUT [--no-lean] [--jobs N]");
+        eprintln!("쓰임: klaw-tables run|amend|deleg|quorum|hours|limit --laws LAWS.jsonl --out OUT [--no-lean] [--jobs N]");
         std::process::exit(2);
     }
     let (mut laws_path, mut out, mut no_lean, mut jobs) = (None, None, false, 0usize);
