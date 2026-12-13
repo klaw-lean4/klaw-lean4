@@ -151,6 +151,7 @@ def snapshot(kq, cpu):
     conf = kq.load_conf()
     rs = _snapshot_from_rust_json(conf, cpu)
     if rs is not None:
+        rs["workers"] = read_remote_workers()
         return rs
     q = kq.Queue(conf)
     q.setup()
@@ -180,6 +181,7 @@ def snapshot(kq, cpu):
             "waiting": [{"id": t["id"], "name": t["name"], "prio": t["prio"],
                          **dict(zip(("mem", "cpu"), reserve(kq, q, t, hist))), "alone": bool(t.get("old") or t.get("exclusive")),
                          "eta": base + starts[t["id"]] if starts.get(t["id"]) else None} for t in wait],
+            "workers": read_remote_workers(),
             "done": done[::-1]}
 
 
@@ -307,6 +309,45 @@ def wait_part(snap, repo, n, now, limit=None):
     return "\n".join(L) or "-# 없음"
 
 
+def read_remote_workers(path=None):
+    """코디네이터가 쓴 원격 워커 요약(workers.json)을 안전하게 읽는다 (#280).
+
+    파일이 없거나 손상되어도 빈 목록을 돌려주어 현황판과 빌드 줄에 영향을 주지 않는다.
+    """
+    p = path or os.environ.get("KLAW_REMOTE_WORKERS_JSON")
+    if not p:
+        lock = os.environ.get("QUEUE_LOCK") or os.environ.get("KLAW_BUILD_LOCK") or ""
+        if lock:
+            p = f"{lock}.remote/workers.json"
+    if not p or not os.path.isfile(p):
+        return []
+    try:
+        data = json.loads(Path(p).read_text(encoding="utf-8"))
+        rows = data.get("workers", [])
+        return rows if isinstance(rows, list) else []
+    except Exception:
+        return []
+
+
+def workers_part(snap):
+    """원격 워커 상태 섹션: 별칭·온라인/오프라인·마지막 하트비트·임대·버퍼·쉬는 사유만 표시 (#280)."""
+    workers = snap.get("workers") or []
+    if not workers:
+        return ""
+    L = []
+    for w in workers:
+        alias = text(str(w.get("alias", "?")), "", 32)
+        dot = "🟢 온라인" if w.get("online") else "⚫ 오프라인"
+        seen = int(w.get("last_seen") or 0)
+        seen_txt = f"<t:{seen}:R>" if seen > 0 else "기록 없음"
+        leases = int(w.get("leases") or 0)
+        buf = int(w.get("buffered") or 0)
+        idle = str(w.get("idle_reason") or "").strip()
+        idle_txt = f" · 휴식({text(idle, '', 40)})" if idle else ""
+        L.append(f"{dot} **{alias}** · 하트비트 {seen_txt} · 임대 `{leases}` · 버퍼 `{buf}`{idle_txt}")
+    return "\n".join(L)
+
+
 def done_part(snap, repo, n):
     L = []
     for h in snap["done"]:
@@ -348,6 +389,8 @@ def view(snap, repo="", now=None, trend=()):
     for link, size, limit in tries:
         out = [(title, color, head_part(snap, link, trend, size)),
                (f"⏳ 기다리는 중 {w} · 예상 시작 순", color, wait_part(snap, link, size, now, limit))]
+        if snap.get("workers"):
+            out.append((f"🌐 원격 워커 {len(snap['workers'])}", color, workers_part(snap)))
         if snap["done"]:
             out.append(("🏁 최근 끝남", color, done_part(snap, link, size)))
         if all(len(d) <= EMBED_MAX for _, _, d in out) and sum(len(t) + len(d) for t, _, d in out) <= TOTAL_MAX:

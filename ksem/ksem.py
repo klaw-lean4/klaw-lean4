@@ -283,7 +283,7 @@ _ADNW_EXACT = frozenset(("한", "할", "된", "될", "인", "하는", "되는", 
 _CONDW_STRIP_RX = re.compile(r"(?:에는|에도|에만|에|는|에서도)$")
 _TAG_CONDV_RX = re.compile(r"(?:하면|되면|있으면|없으면|으면|이면|거든|려면|아니하면|않으면)$")
 _TAG_CONVW_RX = re.compile(r"(?:하여|되어|하여서|하고서|하며|하면서|되며|도록|하게|되게|함으로써|하지\s*아니하고"
-                           # 어미 '-거나'. '근거나·제거나·자전거나' 는 명사 + '나'. '주거나·수거나' 는 실데이터에서 '주다·부수다' 의 활용이라 어미로 본다 (#303)
+                           # 어미 '-거나'. '근거나·제거나·자전거나' 는 명사 + '나'. '주거나·수거나' 는 실데이터에서 '주다·부수다' 의 활용이라 어미로 본다 (#303). 명사 '주거' 는 앞말을 보고 _tagged_words 가 가른다 (#343)
                            r"|(?<![선증근퇴제철전검논관구탈과동])거나)$")
 _TAG_ADNW_RX = re.compile(r"(?:하려는|되려는|으려는|하는|되는|있는|없는|받는|않는|아니하는|하던|되던|된|될|할|하였던|아니한|않은)$")
 # 닫는 따옴표·인용 자리표시 뒤의 '이라는·라는'은 관형형 (#304): '"어린이용"이라는 표시', '「위험」이라는 문구'
@@ -1035,11 +1035,30 @@ def _noun_too(w):
     return tp, tuple((_SYM_ID[tag], stem) for tag, stem in tp)
 
 
+_JUGEO = ((("CONJNO", "주거"),), ((_SYM_ID["CONJNO"], "주거"),))
+
+
+def _is_jugeo_noun(words: list[str], i: int) -> bool:
+    """i 번째 어절 '주거나' 가 명사 '주거' + '나' 인가 (#343). 어절만 보면 '주다' 의 활용과 같아 앞말로 가른다.
+    관형격 '의'나 관형사 바로 뒤('타인의 주거나', '그 주거나')이거나, 용언이 아닌 말에 이어진 '또는' 뒤('물건 또는 주거나 그 밖의 장소')이면 명사다.
+    '받거나 또는 주거나' 처럼 용언끼리 이어지면 '주다' 로 둔다."""
+    if i == 0 or words[i] != "주거나":
+        return False
+    if words[i - 1] == "또는":
+        return i >= 2 and all(t != "CONVW" for t, _ in _tags_cached(words[i - 2].rstrip(","))[0])
+    return any(t in ("GEN", "DET") for t, _ in _tags_cached(words[i - 1])[0])
+
+
+def _tagged_words(words, nouns=frozenset()):
+    """어절 목록 → 어절마다 (품사 후보, 기호 번호로 바꾼 후보)."""
+    return [_JUGEO if _is_jugeo_noun(words, i) else _noun_too(w) if w in nouns else _tags_cached(w) for i, w in enumerate(words)]
+
+
 def _parse_words(words, start, nouns=frozenset()):
     """어절 목록 → (ok, vals_or_best_k, trunc). C 확장이 있고 길이 한도(63) 이내면 C 확장으로, 아니면 파이썬 Earley 로."""
-    tagged = (lambda w: _noun_too(w) if w in nouns else _tags_cached(w)) if nouns else _tags_cached
+    tagged = _tagged_words(words, nouns)
     if _C_FAST is not None and len(words) < 64:
-        lat_ids = [tagged(w)[1] for w in words]
+        lat_ids = [ids for _, ids in tagged]
         if hasattr(_C_FAST, "parse_eval"):
             return _C_FAST.parse_eval(lat_ids, _SYM_ID[start])
         ok, k_or_n, sym_nodes, item_nodes = _C_FAST.parse_dag(lat_ids, _SYM_ID[start])
@@ -1047,7 +1066,7 @@ def _parse_words(words, start, nouns=frozenset()):
             return False, k_or_n, False
         vals, trunc = _evaluate_dag(sym_nodes, item_nodes)
         return True, vals, trunc
-    lattice = [tagged(w)[0] for w in words]
+    lattice = [tp for tp, _ in tagged]
     chart, n = earley(lattice, start)
     if not parsed(chart, start, n):
         return False, furthest(chart, n), False
@@ -1129,9 +1148,10 @@ def analyze_clause(clause, ctx):
     ok_p, vals_or_best, trunc = _parse_words(words, "S", ctx.get("nouns", frozenset()))
     if not ok_p:
         best = vals_or_best  # 실패 위치: 가장 길게 파싱된 접두사 끝
+        at = () if best >= len(words) else _JUGEO[0] if _is_jugeo_noun(words, best) else _tags_cached(words[best])[0]
         return False, {**base, "rule": rule, "mod": mod, "reason": "grammar",
                        "at": words[best] if best < len(words) else "",
-                       "tags": sorted(t for t, _ in _tags_cached(words[best])[0]) if best < len(words) else []}
+                       "tags": sorted(t for t, _ in at)}
     irs, seen = [], set()
     for cost, elems in vals_or_best:
         ir = ir_from_elems(elems, mod, verb, deleg)

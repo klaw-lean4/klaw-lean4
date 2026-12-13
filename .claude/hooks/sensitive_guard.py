@@ -186,9 +186,12 @@ def self_test():
     if check("Bash", {"command": f"gh pr create --body-file {clean}"}):
         bad += 1
         print("FAIL: 본문 파일 경로 자체에 걸림")
-    if not check("mcp__github__create_issue", {"body": "IP 192.168.0.10"}):
+    if not check("mcp__github__create_issue", {"body": "IP 203.0.113.10"}):
         bad += 1
-        print("FAIL: MCP github 도구")
+        print("FAIL: MCP github 도구 (공인 IPv4)")
+    if check("mcp__github__create_issue", {"body": "IP 192.168.0.10"}):
+        bad += 1
+        print("FAIL: MCP github 도구 (사설 IPv4 제외)")
     print("self-test", "OK" if not bad else f"{bad} FAIL")
     return 1 if bad else 0
 
