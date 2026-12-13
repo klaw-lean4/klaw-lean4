@@ -105,11 +105,16 @@ def scope_of(s):
     return {"age": [lo, hi], "atoms": sorted(set(atoms)), "exAges": [], "exAtoms": []}
 
 
+def _age_key(iv):
+    return (iv[0], float("inf") if iv[1] is None else iv[1])
+
+
 def meet(a, b):
     lo = max(a["age"][0], b["age"][0])
     his = [h for h in (a["age"][1], b["age"][1]) if h is not None]
     return {"age": [lo, min(his) if his else None], "atoms": sorted(set(a["atoms"]) | set(b["atoms"])),
-            "exAges": sorted({tuple(e) for e in a["exAges"] + b["exAges"]}), "exAtoms": sorted(set(a["exAtoms"]) | set(b["exAtoms"]))}
+            "exAges": sorted({tuple(e) for e in a["exAges"] + b["exAges"]}, key=_age_key),
+            "exAtoms": sorted(set(a["exAtoms"]) | set(b["exAtoms"]))}
 
 
 def _age_mem(iv, x):
@@ -187,7 +192,18 @@ def refs_in(s, art):
     return out
 
 
-OVERRIDE = re.compile(r"((?:제\d+(?:조(?:의\d+)?)?(?:제\d+)?항?\s*(?:ㆍ|및|과|와)?\s*)+)(?:에도\s*불구하고|의\s*근로시간을\s*초과하여|의\s*근로시간을,)")
+_REF_UNIT = r"제\d+(?:조(?:의\d+)?(?:제\d+항)?|항)"
+_ART_UNIT = r"제\d+조(?:의\d+)?(?:제\d+항)?"
+_RATE_UNIT_DW = r"1\s*(?:일|주\s*간|주일|주)\s*에?\s*\d+\s*시간"
+_RATE_UNIT_DWY = r"1\s*(?:일|주\s*간|주일|주|년)\s*에?\s*\d+\s*시간"
+_RATE_UNIT_CAP = r"1\s*(?:일|주\s*간|주일|주|년)\s*에?\s*(?:총\s*)?\d+\s*시간(?:\s*[을를])?"
+_RATE_UNIT_PROV = r"1\s*(?:일|주\s*간|주일|주)\s*에?\s*(?:총\s*)?\d+\s*시간(?:\s*이내)?"
+_SEP_RATE = r"(?:,\s*|\s+)"
+
+OVERRIDE = re.compile(
+    rf"({_REF_UNIT}(?:(?:\s*(?:ㆍ|및|과|와)\s*|\s+){_REF_UNIT})*)\s*"
+    r"(?:에도\s*불구하고|의\s*근로시간을\s*초과하여|의\s*근로시간을,)"
+)
 
 
 def rule_records(text, art, para):
@@ -266,7 +282,7 @@ def _rule_records(text, art, para):
                     "per": {"week": None, "day": None}, "targets": refs_in(m.group(1), art)})
         return out
     # R-add: "제1항 또는 제2항에 따라 연장된 근로시간에 더하여 1주 간에 8시간을 초과하지 아니하는 범위에서 근로시간을 연장할 수 있다"
-    m = re.search(r"((?:제\d+항\s*(?:또는|및|과|와)?\s*)+)에\s*따라\s*연장된\s*근로시간에\s*더하여\s*(.+?)[을를]\s*초과하지\s*아니하는\s*범위에서\s*근로시간을\s*연장할\s*수\s*있다", main)
+    m = re.search(r"(제\d+항(?:(?:\s*(?:또는|및|과|와)\s*|\s+)제\d+항)*)\s*에\s*따라\s*연장된\s*근로시간에\s*더하여\s*(.+?)[을를]\s*초과하지\s*아니하는\s*범위에서\s*근로시간을\s*연장할\s*수\s*있다", main)
     if m and rates(m.group(2)):
         subj = re.match(r"(.*?)(?:는|은)\s", main)
         out.append({"rule": "R-add", "kind": "ext", "qty": "total", "act": "근로시간", "scope": scope_of(subj.group(1) if subj else ""),
@@ -274,8 +290,11 @@ def _rule_records(text, art, para):
         return out
     # R-ext-target: "1주 간에 12시간을 한도로 제50조의 근로시간을 연장할 수 있다" (문장 안 여러 번)
     found = False
-    for m in re.finditer(r"((?:1\s*(?:일|주\s*간|주일|주)\s*(?:에|간에)?\s*\d+\s*시간[,\s]*)+)[을를]\s*(?:한도로|초과하지\s*아니하는\s*범위에서)\s*"
-                         r"((?:제\d+조(?:의\d+)?(?:제\d+항)?\s*(?:및|과|와|또는)?\s*)+)의\s*근로시간을\s*연장할\s*수\s*있", main):
+    for m in re.finditer(
+        rf"({_RATE_UNIT_DW}(?:{_SEP_RATE}{_RATE_UNIT_DW})*)\s*[을를]\s*(?:한도로|초과하지\s*아니하는\s*범위에서)\s*"
+        rf"({_ART_UNIT}(?:(?:\s*(?:및|과|와|또는)\s*|\s+){_ART_UNIT})*)\s*의\s*근로시간을\s*연장할\s*수\s*있",
+        main,
+    ):
         r = rates(m.group(1))
         if r:
             for p in PERIODS[:2]:
@@ -286,7 +305,7 @@ def _rule_records(text, art, para):
     if found:
         return out
     # R-ext-open: "특별한 사정이 있으면 … 제1항과 제2항의 근로시간을 연장할 수 있다" (한도 없음)
-    m = re.search(r"((?:제\d+(?:조(?:의\d+)?)?(?:제\d+)?항?\s*(?:및|과|와|또는)?\s*)+)의\s*근로시간을\s*연장할\s*수\s*있다", main)
+    m = re.search(rf"({_REF_UNIT}(?:(?:\s*(?:및|과|와|또는)\s*|\s+){_REF_UNIT})*)\s*의\s*근로시간을\s*연장할\s*수\s*있다", main)
     if m and not RATE.search(main):
         out.append({"rule": "R-ext-open", "kind": "ext", "qty": "total", "act": "근로시간", "scope": scope_of(""),
                     "per": {"week": None, "day": None}, "targets": refs_in(m.group(1), art)})
@@ -306,8 +325,8 @@ def _rule_records(text, art, para):
     # R-cap (+ R-ext-self 단서): "(대상)의 근로시간은 1일에 7시간, 1주에 35시간을 초과하지 못한다. 다만, … 1일에 1시간, 1주에 5시간을 한도로 연장할 수 있다"
     #       "(대상)에게는 1일 6시간, 1주 34시간을 초과하여 근로하게 해서는 아니 된다", "근로시간은 1일 8시간, 1주간 40시간으로 한다"
     #       "(대상)에 대하여는 … 1일에 2시간, 1주에 6시간, 1년에 150시간을 초과하는 시간외근로를 시키지 못한다"
-    m = re.search(r"((?:1\s*(?:일|주\s*간|주일|주|년)\s*(?:에|간에)?\s*(?:총\s*)?\d+\s*시간\s*(?:을|를)?[,\s]*)+)" + CAP_TAIL, main)
-    ot = re.search(r"((?:1\s*(?:일|주\s*간|주일|주|년)\s*(?:에|간에)?\s*\d+\s*시간[,\s]*)+)[을를]\s*초과하는\s*시간외근로를\s*시키지\s*못한다", main)
+    m = re.search(rf"({_RATE_UNIT_CAP}(?:{_SEP_RATE}{_RATE_UNIT_CAP})*)\s*" + CAP_TAIL, main)
+    ot = re.search(rf"({_RATE_UNIT_DWY}(?:{_SEP_RATE}{_RATE_UNIT_DWY})*)\s*[을를]\s*초과하는\s*시간외근로를\s*시키지\s*못한다", main)
     if ot or m:
         mm = ot or m
         r = rates(mm.group(1))
@@ -331,8 +350,8 @@ def _rule_records(text, art, para):
                 out.append({"rule": "R-ot-cap" if ot else "R-cap", "kind": "cap", "qty": qty, "act": act_of(pre + mm.group(0)),
                             "scope": scope_of(s0), "per": r})
             # 단서의 자기 연장
-            pm = re.search(r"((?:1\s*(?:일|주\s*간|주일|주)\s*(?:에|간에)?\s*(?:총\s*)?\d+\s*시간\s*(?:이내)?[,\s]*(?:에서)?\s*)+)(?:[을를]\s*한도로|이내에서)\s*(?:근로시간을\s*)?연장", prov)
-            pm = pm or re.search(r"((?:1\s*(?:일|주\s*간|주일|주)\s*(?:에|간에)?\s*(?:총\s*)?\d+\s*시간\s*(?:이내)?[,\s]*)+)[을를]\s*한도로\s*근로시간을\s*연장", prov)
+            pm = re.search(rf"({_RATE_UNIT_PROV}(?:{_SEP_RATE}{_RATE_UNIT_PROV})*)(?:\s*에서)?\s*(?:[을를]\s*한도로|이내에서)\s*(?:근로시간을\s*)?연장", prov)
+            pm = pm or re.search(rf"({_RATE_UNIT_PROV}(?:{_SEP_RATE}{_RATE_UNIT_PROV})*)\s*[을를]\s*한도로\s*근로시간을\s*연장", prov)
             if pm:
                 rr = {}
                 for x in RATE.finditer(pm.group(1)):
@@ -349,7 +368,7 @@ def _rule_records(text, art, para):
 
 
 # ---------------------------------------------------------------- 효력 기한 (#214)
-EXPIRY = re.compile(r"((?:제\d+조(?:의\d+)?(?:제\d+항)?(?:\s*(?:및|ㆍ|,)\s*(?:제\d+조(?:의\d+)?)?(?:제\d+항)?)*))의?\s*개정규정은\s*"
+EXPIRY = re.compile(rf"({_ART_UNIT}(?:\s*(?:및|ㆍ|,)\s*{_REF_UNIT})*)의?\s*개정규정은\s*"
                     r"(\d{4})년\s*(\d{1,2})월\s*(\d{1,2})일까지\s*(?:효력을\s*가진다|유효하다)")
 AMEND_DATE = re.compile(r"<(?:개정|신설|전문개정)\s*([^>]*)>")
 
@@ -363,7 +382,7 @@ def expiries(law, paths=None):
     except (OSError, ET.ParseError, KeyError):
         return out
     for b in root.iter("부칙단위"):
-        prom = (b.findtext("부칙공포일") or "").strip()
+        prom = re.sub(r"\D", "", (b.findtext("부칙공포일") or "").strip())
         txt = re.sub(r"\s+", " ", " ".join(x.text for x in b.iter() if x.text))
         for m in EXPIRY.finditer(txt):
             if "」" in txt[max(0, m.start() - 40):m.start()]:
@@ -481,7 +500,7 @@ def compose(recs, levels):
         s = json.loads(json.dumps(scope))
         for x in excl:
             if x["law"] == rec["law"] and any(c == rec["art"] and (p == 0 or p == rec["para"]) for c, p in x["targets"]):
-                s["exAges"] = sorted({tuple(e) for e in [tuple(y) for y in s["exAges"]] + [tuple(e) for e in x["exAges"]]})
+                s["exAges"] = sorted({tuple(e) for e in [tuple(y) for y in s["exAges"]] + [tuple(e) for e in x["exAges"]]}, key=_age_key)
                 s["exAtoms"] = sorted(set(s["exAtoms"]) | set(x["exAtoms"]))
         s["exAges"] = [list(e) for e in s["exAges"]]
         return s
