@@ -2781,9 +2781,21 @@ def _tables_rust(b, kcap, kdeleg, kquorum, khours, wif):
     qrel = Counter(p["relation"] for p in qps)
     print(f"[4e quorum] 특칙·원칙 비율 요건 {len(qps)}짝 대조: " + ", ".join(f"{k} {qrel[k]}" for k in ("same", "wider", "narrower", "apart"))
           + (" (읽지 못함: " + ", ".join(f"{k} {v}" for k, v in sorted(qwhy.items()) if k != "outOfScope") + f"; 범위 밖 {qwhy['outOfScope']})" if qwhy else ""))
-    _, hps, hmods, hst = khours.run(b.laws, b.out, wif, b.a.date or path_date(b.a.raw), b.all_files)
-    b.mods += hmods
-    print(khours.summary_line(hst))
+    hf_p = os.path.join(b.out, ".hours_files.tmp")
+    with open(hf_p, "w", encoding="utf-8") as hfo:
+        for f in b.all_files:
+            hfo.write(f + "\n")
+    try:
+        hcmd = [b.rust["tables"]["klaw-tables"], "hours", "--laws", _rust_laws_jsonl(b), "--out", b.out,
+                "--date", b.a.date or path_date(b.a.raw), "--files-list", hf_p, "--jobs", _rust_jobs(b)]
+        if wif is None:
+            hcmd.append("--no-lean")
+        hm = json.loads(_rust_run(hcmd))
+    finally:
+        if os.path.exists(hf_p):
+            os.remove(hf_p)
+    b.mods += hm["mods"]
+    print(hm["line"])
     tst, tg = s["tax"], s["tax_grades"]
     print(f"[4b tax] 누진 구간표 {tst['tables']}개 중 {tst['read']}개 형식화 ({tst['rows']}행, 못 읽은 행 {tst['row_failed']}), "
           f"결함 {tst['faults']}" + (": " + ", ".join(f"{k} {v}" for k, v in tg) if tg else ""))
