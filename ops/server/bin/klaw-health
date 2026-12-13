@@ -84,8 +84,11 @@ def notify(cfg, title, ok, lines):
     try:
         import dcard
         color = dcard.GREEN if ok else dcard.YELLOW
-        emb = dcard.embed(title, color, desc="\n".join(lines)[:3500])
-        dcard.send(cfg.get("CHANNEL", "builds"), [emb])
+        desc, chan = "\n".join(lines)[:3500], cfg.get("CHANNEL", "builds")
+        if hasattr(dcard, "alert"):     # 정상 보고는 스레드에만, 문제가 있을 때만 본문에 한 줄
+            dcard.alert(title, color, desc, main=not ok, chan=chan)
+        else:
+            dcard.send(chan, [dcard.embed(title, color, desc=desc)])
         return True
     except Exception as e:  # 알림 실패는 점검 실패가 아니다
         print(f"klaw-health: Discord 보고 실패: {e}", file=sys.stderr)

@@ -4,8 +4,8 @@ order: 17
 lang: ko
 title: 직접 실행해 보기
 summary: Python과 Lean 4 환경, 모든 원문 유형의 XML 감사가 포함된 전체 빌드·부분 빌드, 검사(check.sh), 견본 실행, 세분도·충실도·왕복 측정, 두 구현 교차 검증, 검토 카드와 해설서 PDF 갱신을 안내합니다.
-updated: 2026-12-11
-basis_commit: 08aab403ff3c
+updated: 2026-12-12
+basis_commit: c39784ce8bf4
 sources:
   - README.md
   - scripts/check.sh
@@ -124,7 +124,7 @@ python3 ksem/kbuild.py full --snap /path/to/snapshot --out /tmp/full
 python3 ksem/kbuild.py slice --base /tmp/full/law --target "개인정보 보호법 시행령" --out /tmp/part --dry-run
 ```
 
-`full`은 발견된 모든 원문 유형의 `body/`·`list/` XML을 병렬 점검해 유형별 카탈로그 수, XML 유효성, 루트 태그, 본문 가용성을 `source_audit.json`에 기록합니다. 잘못된 XML은 빌드를 실패시킵니다. 규범 분석은 법령·행정규칙·자치법규에 적용하고 헌재결정례는 기본 대조합니다(`--no-detc`로 생략 가능). 판례·행정심판례·법령해석례·조약은 XML 구조와 가용성만 집계하며, `licbyl`은 목록 자료만 점검합니다. `slice`는 대상을 포함해 인용하는 같은 위계·상위 위계 문서와 이름상 부모 법령을 따라가며, `--down`은 대상을 직접 인용하는 문서도 추가합니다. 계획은 `--dry-run`으로 확인할 수 있습니다.
+`full`은 발견된 모든 원문 유형의 `body/`·`list/` XML을 병렬 점검해 유형별 카탈로그 수, XML 유효성, 루트 태그, 본문 가용성을 `source_audit.json`에 기록합니다. 잘못된 XML은 빌드를 실패시킵니다. 규범 분석은 모든 원문 유형에 적용합니다(#258). 법령·행정규칙·자치법규를 먼저 빌드하고, 나머지 여섯 유형은 법령을 문맥으로 놓고 같은 단계(인용 해석 → 문장 문법 → 충돌 검사 → Lean)를 탑니다(`--no-docs`로 생략). 유형별로 읽는 칸은 6장 11절에 있습니다. `slice`는 대상을 포함해 인용하는 같은 위계·상위 위계 문서와 이름상 부모 법령을 따라가며, `--down`은 대상을 직접 인용하는 문서도 추가합니다. 계획은 `--dry-run`으로 확인할 수 있습니다.
 
 ## 7. 이 해설서를 갱신하고 PDF로 만들기
 
