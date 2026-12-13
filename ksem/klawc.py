@@ -2767,9 +2767,12 @@ def _tables_rust(b, kcap, kdeleg, ksurch, kquorum, wif):
     drs, dwhy, dmods = kdeleg.run(b.laws, b.out, wif, b.a.date)
     b.mods += dmods
     print(kdeleg.summary(drs, dwhy))
-    sch, sst, smods = ksurch.run(b.laws, b.out, wif)
-    b.mods += smods
-    print(ksurch.summary_line(sch, sst))
+    scmd = [b.rust["tables"]["klaw-tables"], "surch", "--laws", _rust_laws_jsonl(b), "--out", b.out, "--jobs", _rust_jobs(b)]
+    if wif is None:
+        scmd.append("--no-lean")
+    sm = json.loads(_rust_run(scmd))
+    b.mods += sm["mods"]
+    print(sm["line"])
     b.mods += s["mmods"]
     mst = Counter(s["mirror"])
     print(f"[4d mirror] 국세 대응 조문 {mst['paired']}개 · 값 {mst['items']}개 대조, 어긋남 {mst['unmatched']}"
