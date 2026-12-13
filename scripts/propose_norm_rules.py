@@ -247,9 +247,41 @@ def _try(task):
     return name(rule), out
 
 
+def _prep_match(rules):
+    """규칙 목록을 문장 매칭용 색인(명사 집합, 1글자 find, 2글자 접두사 버킷)으로 묶는다."""
+    nouns = {p["noun"] for p in rules if "noun" in p}
+    finds_1 = [p["find"] for p in rules if isinstance(p.get("find"), str) and len(p["find"]) == 1]
+    by_pre = defaultdict(list)
+    for p in rules:
+        f = p.get("find")
+        if isinstance(f, str) and len(f) >= 2:
+            by_pre[f[:2]].append(f)
+    return nouns, finds_1, by_pre
+
+
+def _matched_names(text, nouns, finds_1, by_pre):
+    """holds(rule, text) 가 참인 규칙 이름 집합."""
+    hit = set()
+    if nouns:
+        for w in text.replace(",", " ").split():
+            if w in nouns:
+                hit.add("N:" + w)
+    for c in finds_1:
+        if c in text:
+            hit.add(c)
+    if by_pre:
+        for i in range(len(text) - 1):
+            cand = by_pre.get(text[i:i + 2])
+            if cand:
+                for c in cand:
+                    if c in text:
+                        hit.add(c)
+    return hit
+
+
 def judge(props, fails, seen_ok, vocab_, min_gain, min_noun, jobs):
     """안마다 (받음?, 까닭, 새로 읽힌 문장). 순서가 정해져 있어 같은 입력이면 같은 결과."""
-    verdict, todo, seen = [], [], {}
+    verdict, kept, seen = [], [], {}
     for p in props:
         why = bad_form(p)
         if not why and name(p) in seen:
@@ -264,8 +296,15 @@ def judge(props, fails, seen_ok, vocab_, min_gain, min_noun, jobs):
             verdict.append((p, why, []))
             continue
         seen[name(p)] = p
-        texts = [(f["text"], f["unit"], f["count"]) for f in fails if holds(p, f["text"])]
-        todo.append((p, texts))
+        kept.append(p)
+    by_rule = defaultdict(list)
+    if kept:
+        nouns, finds_1, by_pre = _prep_match(kept)
+        for f in fails:
+            rec = (f["text"], f["unit"], f["count"])
+            for k in _matched_names(f["text"], nouns, finds_1, by_pre):
+                by_rule[k].append(rec)
+    todo = [(p, by_rule[name(p)]) for p in kept]
     with Pool(jobs) as pool:
         got = dict(pool.imap_unordered(_try, todo, chunksize=4))
     for p, _ in todo:
@@ -350,22 +389,34 @@ def evidence(build, props, v):
     return n
 
 
+def _needs_dict(p):
+    """우리말샘(품사·낱말 경계) 확인이 필요한 규칙인가."""
+    if "noun" in p:
+        return True
+    return any(kind == "띔" and knorm._article(kind, x, y)[0] == "맞춤법 제2항" and x != "수"
+               for kind, x, y in knorm.edits(p["find"], p["to"]))
+
+
 def gate(a):
     have, have_n = knorm.load()
     known = {name(r) for r in have + have_n}
     props = [json.loads(x) for x in open(a.proposals or os.path.join(a.work, "proposals.jsonl"), encoding="utf-8")]
     props = [p for p in props if name(p) not in known]
+    valid = [p for p in props if not bad_form(p)]
+    nouns, finds_1, by_pre = _prep_match(valid)
     fails = failures(a.build, a.work)
-    fails = [f for f in fails if any(holds(p, f["text"]) for p in props if not bad_form(p))]
+    fails = [f for f in fails if _matched_names(f["text"], nouns, finds_1, by_pre)]
     with Pool(a.jobs) as pool:
         fails = [f for f, bad in zip(fails, pool.map(still_failing, fails, chunksize=200)) if bad]
     v = vocab(a.build, a.work, a.jobs)
-    verdict = judge(props, fails, evidence(a.build, [p for p in props if not bad_form(p)], v), v, a.min_gain, a.min_noun, a.jobs)
+    verdict = judge(props, fails, evidence(a.build, valid, v), v, a.min_gain, a.min_noun, a.jobs)
     d = Dict(a.work)
     if d.key:
         verdict = [(p, why or d.why_not(p), new) for p, why, new in verdict]
     else:
-        print("[gate] OPENDICT_API_KEY 가 없어 우리말샘 확인을 건너뜀")
+        print("[gate] OPENDICT_API_KEY 가 없어 우리말샘 확인이 필요한 안(명사·맞춤법 제2항 띄어쓰기)은 보류함")
+        verdict = [(p, why or ("우리말샘 확인 필요(OPENDICT_API_KEY 미설정)" if _needs_dict(p) else None), new)
+                   for p, why, new in verdict]
     good = [p for p, why, _ in verdict if not why]
     with open(os.path.join(a.work, "verdict.jsonl"), "w", encoding="utf-8") as f:
         for p, why, new in verdict:
@@ -376,7 +427,7 @@ def gate(a):
           dict(Counter(re.sub(r"[\d]+", "N", w) for _, w, _ in verdict if w)))
     if a.accept and good:
         for p in good:
-            if d.key and ("noun" in p or "맞춤법 제2항" in knorm.basis(p["find"], p["to"])):
+            if d.key and _needs_dict(p):
                 p["dict"] = "우리말샘"
             if len(p.get("find", "")) > 1:
                 p["basis"] = knorm.basis(p["find"], p["to"])

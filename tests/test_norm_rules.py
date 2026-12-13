@@ -76,7 +76,7 @@ class Fake(http.server.BaseHTTPRequestHandler):
 
 srv = http.server.HTTPServer(("127.0.0.1", 0), Fake)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
-os.environ.update(OPENDICT_URL=f"http://127.0.0.1:{srv.server_port}/d", OPENDICT_API_KEY="x", OPENAI_BASE_URL=f"http://127.0.0.1:{srv.server_port}/v1", OPENAI_API_KEY="시험용-아님".encode("ascii", "ignore").decode() or "x")
+os.environ.update(NO_PROXY="127.0.0.1,localhost", no_proxy="127.0.0.1,localhost", OPENDICT_URL=f"http://127.0.0.1:{srv.server_port}/d", OPENDICT_API_KEY="x", OPENAI_BASE_URL=f"http://127.0.0.1:{srv.server_port}/v1", OPENAI_API_KEY="시험용-아님".encode("ascii", "ignore").decode() or "x")
 
 
 def run(*args):
@@ -120,5 +120,7 @@ with tempfile.TemporaryDirectory() as td:
     assert d.why_not({"noun": "분할"}) is None and d.why_not({"noun": "각각"}) == "사전에 부사로도 있음" and d.why_not({"noun": "즉시"}) == "사전에 명사로 없음"
     assert sp("발간요령을", "발간 요령을") is None and sp("영업정지", "영업 정지") is None and sp("과태료", "과태 료") == "사전에 한 낱말로 있음"
     assert sp("발간가나", "발간 가나") == "나눈 말이 사전에 없음" and sp("신고하여야한다", "신고하여야 한다") is None
+    assert P._needs_dict({"noun": "각각"}) and P._needs_dict({"find": "발간요령을", "to": "발간 요령을"})
+    assert not P._needs_dict({"find": "사항외에", "to": "사항 외에"}) and not P._needs_dict({"find": "신고하여야한다", "to": "신고하여야 한다"})
 srv.shutdown()
 print("test_norm_rules ok")
