@@ -48,6 +48,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+      - name: sensitive_guard
+        run: python3 -I .claude/hooks/sensitive_guard.py --self-test
       - name: psi_guard
         run: python3 -I ops/server/tests/test_psi_guard.py
       - name: IR 보고서 (#289)
