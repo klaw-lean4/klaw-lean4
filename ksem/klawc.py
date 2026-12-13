@@ -1581,7 +1581,7 @@ _DETC_MASK_RXS = (re.compile(r"‘[^’]*’"), re.compile(r"“[^”]*”"), re
 _DETC_PHRASE_RX = re.compile(r"[‘“\"']([^’”\"'\n]{2,200})[’”\"']")
 _DETC_OLD_RX = re.compile(r"^\s*\([^()]*전의\s*것")
 _DETC_GU_RX = re.compile(r"(?<![가-힣])구\s*$")
-_DETC_SUBUNIT_RX = re.compile(r"\s*제(\d+)항(?:\s*(?:전문|후문|본문|단서|전단|후단))?(?:\s*제(\d+)호(?:의(\d+))?)?")
+_DETC_SUBUNIT_RX = re.compile(r"\s*(?:제(\d+)항(?:\s*(?:전문|후문|본문|단서|전단|후단))?)?(?:\s*제(\d+)호(?:의(\d+))?)?")
 _DETC_PARTIAL_RX = re.compile(r"중|가운데|부분|전단|후단|본문|단서")
 _DETC_QUAL_RX = re.compile(r"(?<![가-힣])(?:중|가운데)(?![가-힣])")
 _DETC_UNIT_RX = re.compile(r",|(?<![가-힣])및(?![가-힣])|(?<=부분)(?:과|와)(?=\s)")  # "… 부분과 제3조 …"도 단위 경계
