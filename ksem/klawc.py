@@ -1719,10 +1719,10 @@ def _compute_pipeline_versions():
     p_hash = hashlib.sha256(b"parse-cache-v1\0" + b"".join(
         open(os.path.join(_KSEM_HERE, fn), "rb").read() for fn in ("klawc.py", "kdocs.py", "ktrty.py", "kcase.py"))).hexdigest()[:16]
     h = hashlib.sha256(b"pipeline-v1\0")
-    for fn in ("klawc.py", "ksem.py", "_ksem_fast.c", "ksemcheck.py", "knp.py", "kfine.py", "analysis.py", "karith.py", "ktax.py", "kequiv.py", "kcap.py", "kmirror.py", "kamend.py", "kamend_impact.py", "kquorum.py", "kdeleg.py", "kdocs.py", "ktrty.py", "kcase.py"):
-        fp = os.path.join(_KSEM_HERE, fn)
-        if os.path.exists(fp):
-            h.update(fn.encode("utf-8") + b"\0" + open(fp, "rb").read() + b"\0")
+    # 목록을 손으로 두면 빠진 파일(kcase·ktrty)만 고쳤을 때 증분이 "변경 없음"으로 멈춘다(#300). ksem/ 의 소스를 모두 넣는다.
+    for fn in sorted(f for f in os.listdir(_KSEM_HERE) if f.endswith((".py", ".c"))):
+        with open(os.path.join(_KSEM_HERE, fn), "rb") as f:
+            h.update(fn.encode("utf-8") + b"\0" + f.read() + b"\0")
     for rel, txt_k in sorted(kernel_tree().items()):
         h.update(rel.encode("utf-8") + b"\0" + txt_k.encode("utf-8") + b"\0")
     return p_hash, h.hexdigest()[:16]
@@ -2024,7 +2024,11 @@ def stage_parse(b):
         else:
             bad.append(f)
 
-    if pcache_dirty:
+    live = set(b.files_sha256.values()) | used_fshas  # 이번 원문에 없는 판은 지운다: 안 지우면 재빌드마다 커진다(#300)
+    stale = [k for k in pcache if k not in live]
+    for k in stale:
+        del pcache[k]
+    if pcache_dirty or stale:
         _save_parse_cache(b.parse_cache_path, pcache)
 
     for df in b.detc_files + b.case_files + b.trty_files:
@@ -2060,8 +2064,13 @@ def stage_incremental(b):
     법령·원문 파일·인자·출력이 모두 그대로면 멈춘다."""
     if not (b.a.incremental and os.path.exists(b.state_path)):
         return
-    with open(b.state_path, "rb") as sf:
-        prev = _loads(sf.read())
+    try:
+        with open(b.state_path, "rb") as sf:
+            prev = _loads(sf.read())
+        prev["sha256"], prev["edges"]
+    except Exception as e:  # 깨진 state.json 은 없는 것으로 보고 전체를 다시 본다(#300)
+        print(f"[incremental] state.json 을 읽지 못해 전체를 다시 본다: {type(e).__name__}")
+        return
     cur = b.cur_state
     changed = {lid for lid, h in cur["sha256"].items() if prev["sha256"].get(lid) != h} | (set(prev["sha256"]) - set(cur["sha256"]))
     dirty = analysis.remembered_set({tuple(e) for e in prev["edges"]} | {tuple(e) for e in cur["edges"]})(changed)
@@ -2378,7 +2387,10 @@ def stage_state(b):
     """다음 증분 실행이 견줄 state.json 을 쓴다. 모든 단계가 끝난 뒤에만 쓴다."""
     if getattr(b, "sem_errors", None):  # 실패한 법령이 있으면 다음 증분이 "변경 없음"으로 건너뛰지 않게 남기지 않는다(#299)
         return
-    json.dump(b.cur_state, open(b.state_path, "w", encoding="utf-8"), ensure_ascii=False)
+    tmp_st = f"{b.state_path}.{os.getpid()}.tmp"  # 쓰다 죽어도 반쪽 state.json 이 남지 않게(#300)
+    with open(tmp_st, "w", encoding="utf-8") as sf:
+        json.dump(b.cur_state, sf, ensure_ascii=False)
+    os.replace(tmp_st, b.state_path)
 
 STAGES = [
     ("prepare", stage_prepare),
