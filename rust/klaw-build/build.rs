@@ -113,6 +113,7 @@ fn main() {
         "klaw-num",
         "klaw-norm",
         "klaw-sem",
+        "klaw-audit",
         "klaw-build",
     ] {
         collect_crate(rust_root, c, &mut pipe_files);
@@ -121,6 +122,23 @@ fn main() {
     let pipe_ver = hash_files(repo_root, &mut pipe_files);
     println!("cargo:rustc-env=KLAW_PIPELINE_BASE_VER={pipe_ver}");
 
+    if let Ok(o) = Command::new("git")
+        .args(["rev-parse", "--git-path", "HEAD"])
+        .current_dir(repo_root)
+        .output()
+    {
+        if o.status.success() {
+            let head_path = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
+            let abs = if head_path.is_absolute() {
+                head_path
+            } else {
+                repo_root.join(head_path)
+            };
+            if abs.is_file() {
+                println!("cargo:rerun-if-changed={}", abs.display());
+            }
+        }
+    }
     let git_head = Command::new("git")
         .args(["rev-parse", "--short=12", "HEAD"])
         .current_dir(root)
