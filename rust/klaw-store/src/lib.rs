@@ -2,9 +2,13 @@
 //!
 //! - 13-축 정규 주소 키 및 128-bit `NormKey` (`key`)
 //! - 12B 프로비넌스 레코드 (`key::Provenance12`)
+//! - 2-모드 내용주소 Unit IR 압축 Packfile 및 12B 프로비넌스 바이너리 (`pack`)
 //! - 2-해상도 `klaw.graph` CSR/CSC 바이너리 + Tarjan SCC + Dominators (`graph`)
 //! - 불변 세대 `manifest.v{N}.json` → `fsync` → `CURRENT` 원자 교체 및 `verify` (`manifest`)
+//! - `klaw-build` 산출물 → Plane 1 세대 적재기 (`ingest`)
 
 pub mod graph;
+pub mod ingest;
 pub mod key;
 pub mod manifest;
+pub mod pack;

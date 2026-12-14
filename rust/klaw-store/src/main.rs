@@ -1,27 +1,108 @@
-//! `klaw-store` CLI: `klaw-store verify <STORE_DIR>` (#388 Part 2).
+//! `klaw-store` CLI (`#388` Part 2):
+//! - `klaw-store verify [--store] <STORE_DIR>`
+//! - `klaw-store ingest --build-out <OUT_DIR> --store <STORE_DIR> [--snap-date YYYY-MM-DD]`
 
+use klaw_store::ingest::ingest_build_dir;
 use klaw_store::manifest::verify_store;
 use std::path::Path;
 use std::process::ExitCode;
 
+fn usage() {
+    eprintln!(
+        "usage:\n  klaw-store verify [--store] <STORE_DIR>\n  klaw-store ingest --build-out <OUT_DIR> --store <STORE_DIR> [--snap-date YYYY-MM-DD]"
+    );
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("verify") if args.len() == 2 => match verify_store(Path::new(&args[1])) {
-            Ok((m, _)) => {
-                println!(
-                    "klaw-store verify OK (v{}, snap={}, laws={}, edges={}, ext={})",
-                    m.version, m.snap_date, m.laws_count, m.edges_count, m.ext_sentinels_count
-                );
-                ExitCode::SUCCESS
+        Some("verify") => {
+            let store_opt = if args.len() == 2 && !args[1].starts_with('-') {
+                Some(args[1].as_str())
+            } else if args.len() == 3 && args[1] == "--store" {
+                Some(args[2].as_str())
+            } else {
+                None
+            };
+            let Some(sdir) = store_opt else {
+                usage();
+                return ExitCode::from(2);
+            };
+            match verify_store(Path::new(sdir)) {
+                Ok((m, _)) => {
+                    println!(
+                        "klaw-store verify OK (v{}, snap={}, laws={}, arts={}, edges={}, ext={}, units_uniq={}, norms={}, conflicts={})",
+                        m.version,
+                        m.snap_date,
+                        m.laws_count,
+                        m.arts_count,
+                        m.edges_count,
+                        m.ext_sentinels_count,
+                        m.unique_units_count,
+                        m.norms_count,
+                        m.conflicts_count
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("klaw-store verify FAIL: {e}");
+                    ExitCode::from(1)
+                }
             }
-            Err(e) => {
-                eprintln!("klaw-store verify FAIL: {e}");
-                ExitCode::from(1)
+        }
+        Some("ingest") => {
+            let mut build_out: Option<String> = None;
+            let mut store_dir: Option<String> = None;
+            let mut snap_date: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--build-out" if i + 1 < args.len() => {
+                        build_out = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--store" if i + 1 < args.len() => {
+                        store_dir = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--snap-date" if i + 1 < args.len() => {
+                        snap_date = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("알 수 없는 인자: {other}");
+                        usage();
+                        return ExitCode::from(2);
+                    }
+                }
             }
-        },
+            let (Some(bout), Some(sdir)) = (build_out, store_dir) else {
+                usage();
+                return ExitCode::from(2);
+            };
+            match ingest_build_dir(Path::new(&bout), Path::new(&sdir), snap_date.as_deref()) {
+                Ok(m) => {
+                    println!(
+                        "klaw-store ingest OK (v{}, laws={}, arts={}, edges={}, units={}/{}, norms={}, conflicts={})",
+                        m.version,
+                        m.laws_count,
+                        m.arts_count,
+                        m.edges_count,
+                        m.unique_units_count,
+                        m.total_units_count,
+                        m.norms_count,
+                        m.conflicts_count
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("klaw-store ingest FAIL: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         _ => {
-            eprintln!("usage: klaw-store verify <STORE_DIR>");
+            usage();
             ExitCode::from(2)
         }
     }
