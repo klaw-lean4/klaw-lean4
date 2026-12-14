@@ -12,10 +12,12 @@ pub mod kterm;
 pub mod lexer;
 #[macro_use]
 pub mod py;
+pub mod prov;
 mod pytables;
 
 pub use analyze::{analyze_clause, analyze_item, analyze_item_with_table, analyze_text, analyze_text_with_table};
 pub use lexer::clean;
+pub use prov::{analyze_item_with_prov, analyze_item_with_prov_table, analyze_text_with_prov, analyze_text_with_prov_table, Provenance12};
 pub use py::V;
 
 /// 한 줄 요청을 처리해 결과 JSON 한 줄을 돌려준다.
@@ -35,6 +37,20 @@ pub fn handle(line: &str) -> String {
         "item" => {
             let (ok, r) = analyze_item(text);
             dict! {"ok" => V::Bool(ok), "res" => r}
+        }
+        "prov_text" => {
+            let pairs = analyze_text_with_prov(text, article);
+            let mut outs = Vec::with_capacity(pairs.len());
+            let mut provs = Vec::with_capacity(pairs.len());
+            for (r, p) in pairs {
+                outs.push(r);
+                provs.push(p.to_v());
+            }
+            dict! {"out" => V::List(outs), "prov" => V::List(provs)}
+        }
+        "prov_item" => {
+            let (ok, r, p) = analyze_item_with_prov(text);
+            dict! {"ok" => V::Bool(ok), "res" => r, "prov" => p.to_v()}
         }
         "clean" => dict! {"out" => V::s(&clean(text, article))},
         "karith" => {
