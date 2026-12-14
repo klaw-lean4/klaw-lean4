@@ -494,3 +494,72 @@ pub fn expiry_clauses(root: El, info: Option<El>, articles: &[Art], units: &[El]
     }
     Expiry { targets: best.into_values().collect(), skipped }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::parse_law_bytes;
+
+    #[test]
+    fn expiry_extracts_multi_para_and_filters_reamended_other_law_proviso() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<법령>
+  <기본정보>
+    <법령ID>999214</법령ID>
+    <법령명_한글>효력기한시험법</법령명_한글>
+    <법종구분>법률</법종구분>
+    <시행일자>20260101</시행일자>
+  </기본정보>
+  <조문>
+    <조문단위>
+      <조문여부>조문</조문여부>
+      <조문번호>53</조문번호>
+      <조문내용>제53조(연장 근로의 제한)</조문내용>
+      <항>
+        <항번호>③</항번호>
+        <항내용>③ 상시 30명 미만 근로자를 사용하는 사용자는 1주간에 8시간을 초과하지 아니하는 범위에서 근로시간을 추가로 연장할 수 있다. &lt;개정 2018. 3. 20.&gt;</항내용>
+      </항>
+      <항>
+        <항번호>⑥</항번호>
+        <항내용>⑥ 제3항에 따른 합의는 서면으로 하여야 한다. &lt;개정 2018. 3. 20.&gt;</항내용>
+      </항>
+    </조문단위>
+    <조문단위>
+      <조문여부>조문</조문여부>
+      <조문번호>54</조문번호>
+      <조문내용>제54조(재개정 조항) 사용자는 휴게시간을 주어야 한다. &lt;개정 2023. 5. 1.&gt;</조문내용>
+    </조문단위>
+    <조문단위>
+      <조문여부>조문</조문여부>
+      <조문번호>55</조문번호>
+      <조문내용>제55조(단서 부칙 조항) 사용자는 유급휴일을 보장하여야 한다. &lt;개정 2018. 3. 20.&gt;</조문내용>
+    </조문단위>
+  </조문>
+  <부칙>
+    <부칙단위>
+      <부칙공포일자>20180320</부칙공포일자>
+      <부칙내용>부칙 &lt;제15513호, 2018. 3. 20.&gt;
+제2조(유효기간) 제53조제3항 및 제6항의 개정규정은 2022년 12월 31일까지 효력을 가진다.
+제3조(재개정 대상) 제54조의 개정규정은 2022년 12월 31일까지 효력을 가진다.
+제4조(다른 법률) 「다른시험법」 제53조제3항의 개정규정은 2022년 12월 31일까지 효력을 가진다.
+제5조(단서) 제55조의 개정규정은 2022년 12월 31일까지 효력을 가진다. 다만, 예외를 둔다.</부칙내용>
+    </부칙단위>
+  </부칙>
+</법령>"#;
+        let law = parse_law_bytes("test_214.xml", xml.as_bytes(), false, None, false).expect("law parsed");
+        assert_eq!(law.expiry.targets.len(), 2);
+        let paras: Vec<(&crate::py::Int, [i64; 3])> = law
+            .expiry
+            .targets
+            .iter()
+            .map(|t| (&t.para, t.expires))
+            .collect();
+        assert_eq!(paras, vec![(&crate::py::Int::Small(3), [2022, 12, 31]), (&crate::py::Int::Small(6), [2022, 12, 31])]);
+        assert!(law.expiry.targets.iter().all(|t| t.mark == Some([2018, 3, 20])));
+
+        let reasons: Vec<&str> = law.expiry.skipped.iter().map(|s| s.why).collect();
+        assert!(reasons.contains(&"reamended"), "expected reamended in {reasons:?}");
+        assert!(reasons.contains(&"otherLaw"), "expected otherLaw in {reasons:?}");
+        assert!(reasons.contains(&"proviso"), "expected proviso in {reasons:?}");
+    }
+}
+
