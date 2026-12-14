@@ -11,14 +11,11 @@ sources:
   - scripts/check.sh
   - scripts/check_runner.sh
   - tests/test_check_runner.sh
-  - ksem/klawc.py
-  - ksem/kbuild.py
-  - ksem/source_audit.py
-  - compiler/build.py
-  - ksem/merge_report.py
+  - rust/klaw-build/src/main.rs
+  - rust/klaw-audit/src/main.rs
   - scripts/render_review.py
-  - scripts/guide_check.py
-  - scripts/guide_build.py
+  - rust/klaw-tools/src/guide_check.rs
+  - rust/klaw-tools/src/guide_build.rs
 keywords:
   - 빠른 시작
   - 실행 명령

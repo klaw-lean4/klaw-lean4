@@ -1,0 +1,517 @@
+//! 해설 문서(docs/guide) 언어별 PDF 빌더 (`scripts/guide_build.py` Rust 포팅, #366).
+//!
+//! - `klaw-tools guide-build [--root DIR] [--lang ko|en] [--out DIR] [--md-only] [--main-font ...]`
+
+use crate::guide_check::{git, load_chapters, source_hash, Chapter, LANGS};
+use regex::{Captures, Regex};
+use serde_json::{json, Map, Value};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+
+const REPO_URL: &str = "https://github.com/klaw-lean4/klaw-lean4/blob/develop/";
+
+struct LangText {
+    title: &'static str,
+    subtitle: &'static str,
+    toc: &'static str,
+    updated: &'static str,
+    basis: &'static str,
+    sources: &'static str,
+    appendix: &'static str,
+    chap_pre: &'static str,
+    chap_suf: &'static str,
+    built: &'static str,
+}
+
+fn lang_text(lang: &str) -> LangText {
+    if lang == "ko" {
+        LangText {
+            title: "klaw-lean4 해설서",
+            subtitle: "법·논리·Lean을 처음 보는 사람을 위한 대한민국 법령 컴파일러 안내",
+            toc: "차례",
+            updated: "갱신",
+            basis: "기준 커밋",
+            sources: "설명하는 소스",
+            appendix: "부록: 문서 갱신 기록",
+            chap_pre: "제",
+            chap_suf: "장",
+            built: "만든 날",
+        }
+    } else {
+        LangText {
+            title: "The klaw-lean4 Guide",
+            subtitle: "A deterministic compiler for Korean statutes, explained for readers new to law, logic, and Lean",
+            toc: "Contents",
+            updated: "Updated",
+            basis: "Basis commit",
+            sources: "Sources described",
+            appendix: "Appendix: Document Change Log",
+            chap_pre: "Chapter ",
+            chap_suf: "",
+            built: "Built",
+        }
+    }
+}
+
+struct Fonts {
+    main: String,
+    bold: String,
+    mono: String,
+    hanmono: String,
+    hanscale: String,
+    sym: String,
+}
+
+fn default_fonts() -> Fonts {
+    let (main, bold, mono, hanmono, hanscale, sym) = if cfg!(target_os = "windows") {
+        (
+            "Malgun Gothic",
+            "Malgun Gothic Bold",
+            "Consolas",
+            "GulimChe",
+            "0.968",
+            "Segoe UI Symbol",
+        )
+    } else if cfg!(target_os = "macos") {
+        (
+            "Apple SD Gothic Neo",
+            "Apple SD Gothic Neo Bold",
+            "Menlo",
+            "Apple SD Gothic Neo",
+            "0.88",
+            "Apple Symbols",
+        )
+    } else {
+        (
+            "Noto Sans CJK KR",
+            "Noto Sans CJK KR Bold",
+            "DejaVu Sans Mono",
+            "Noto Sans Mono CJK KR",
+            "0.88",
+            "DejaVu Sans",
+        )
+    };
+    let env_or = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
+    Fonts {
+        main: env_or("GUIDE_MAIN_FONT", main),
+        bold: env_or("GUIDE_BOLD_FONT", bold),
+        mono: env_or("GUIDE_MONO_FONT", mono),
+        hanmono: env_or("GUIDE_HANMONO_FONT", hanmono),
+        hanscale: env_or("GUIDE_HANMONO_SCALE", hanscale),
+        sym: env_or("GUIDE_SYM_FONT", sym),
+    }
+}
+
+fn which_exists(bin: &str) -> bool {
+    Command::new("which")
+        .arg(bin)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn normalize_rel(base: &str, target: &str) -> String {
+    let joined = Path::new(base).join(target);
+    let mut stack: Vec<String> = Vec::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if stack.last().map(|s| s != "..").unwrap_or(false) {
+                    stack.pop();
+                } else {
+                    stack.push("..".into());
+                }
+            }
+            Component::Normal(s) => stack.push(s.to_string_lossy().into_owned()),
+            _ => {}
+        }
+    }
+    stack.join("/")
+}
+
+fn rewrite_links(body: &str, ids: &HashSet<String>, lang: &str) -> String {
+    let re = Regex::new(r"(!?)\[([^\]]+)\]\(([^)\s]+)\)").unwrap();
+    let scheme_re = Regex::new(r"^[a-z]+://|^#|^mailto:").unwrap();
+    let file_re = Regex::new(r"^(\d{2})-([a-z0-9-]+)\.md$").unwrap();
+    let base = format!("docs/guide/{lang}");
+
+    re.replace_all(body, |caps: &Captures| {
+        if &caps[1] == "!" {
+            return caps[0].to_string();
+        }
+        let text = &caps[2];
+        let target = &caps[3];
+        if scheme_re.is_match(target) {
+            return caps[0].to_string();
+        }
+        let (path, frag) = match target.split_once('#') {
+            Some((p, f)) => (p, Some(f)),
+            None => (target, None),
+        };
+        let basename = Path::new(path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if let Some(fc) = file_re.captures(basename) {
+            if ids.contains(&fc[2]) && (!path.contains('/') || path.starts_with("../")) {
+                return format!("[{text}](#chap-{})", &fc[2]);
+            }
+        }
+        let norm = normalize_rel(&base, path);
+        if norm.starts_with("..") {
+            return caps[0].to_string();
+        }
+        let frag_part = frag.map(|f| format!("#{f}")).unwrap_or_default();
+        format!("[{text}]({REPO_URL}{norm}{frag_part})")
+    })
+    .into_owned()
+}
+
+fn chapter_md(c: &Chapter, lang: &str, ids: &HashSet<String>) -> String {
+    let t = lang_text(lang);
+    let body = rewrite_links(&c.body, ids, lang);
+    let mut lines: Vec<String> = body.lines().map(String::from).collect();
+    for i in 0..lines.len() {
+        if lines[i].starts_with("# ") {
+            let unnum = if c.order == 0 || c.order >= 90 {
+                " .unnumbered"
+            } else {
+                ""
+            };
+            lines[i] = format!("{} {{#chap-{}{unnum}}}", lines[i], c.id);
+            let srcs = c
+                .sources
+                .iter()
+                .map(|s| format!("`{s}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let stamp = format!(
+                "> {} {} · {} `{}`  \n> {}: {srcs}",
+                t.updated, c.updated, t.basis, c.basis_commit, t.sources
+            );
+            lines.insert(i + 1, String::new());
+            lines.insert(i + 2, stamp);
+            lines.insert(i + 3, String::new());
+            break;
+        }
+    }
+    lines.join("\n")
+}
+
+fn changelog_md(root: &Path, lang: &str) -> String {
+    let p = root.join("docs/guide/CHANGELOG.md");
+    let Ok(text) = fs::read_to_string(&p) else {
+        return String::new();
+    };
+    let mut out = Vec::new();
+    for ln in text.lines() {
+        if ln.starts_with("# ") {
+            continue;
+        }
+        if ln.starts_with('#') {
+            out.push(format!("#{ln}"));
+        } else {
+            out.push(ln.to_string());
+        }
+    }
+    format!(
+        "# {} {{#chap-changelog .unnumbered}}\n\n{}\n",
+        lang_text(lang).appendix,
+        out.join("\n").trim()
+    )
+}
+
+fn assemble(root: &Path, lang: &str, chapters: &[Chapter]) -> String {
+    let ids: HashSet<String> = chapters.iter().map(|c| c.id.clone()).collect();
+    let mut sorted: Vec<&Chapter> = chapters.iter().collect();
+    sorted.sort_by_key(|c| c.order);
+    let mut parts: Vec<String> = sorted
+        .into_iter()
+        .map(|c| chapter_md(c, lang, &ids))
+        .collect();
+    parts.push(changelog_md(root, lang));
+    parts.join("\n\n")
+}
+
+fn today_iso() -> String {
+    Command::new("date")
+        .arg("+%Y-%m-%d")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "1970-01-01".into())
+}
+
+fn write_stubs(td: &Path) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    let found = Command::new("kpsewhich")
+        .arg("caption.sty")
+        .output()
+        .ok()
+        .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+        .unwrap_or(false);
+    if !found {
+        let _ = fs::write(
+            td.join("caption.sty"),
+            "\\ProvidesPackage{caption}[2000/01/01 guide stub]\n\\newcommand{\\captionsetup}[2][]{}\n",
+        );
+        out.push("caption");
+    }
+    out
+}
+
+fn build_one(root: &Path, lang: &str, fonts: &Fonts, out_dir: &Path, md_only: bool) -> i32 {
+    let (chapters, errors) = load_chapters(root);
+    let lang_errors: Vec<&String> = errors
+        .iter()
+        .filter(|e| e.starts_with(&format!("docs/guide/{lang}/")) || e.starts_with(&format!("{lang}/")))
+        .collect();
+    if !lang_errors.is_empty() {
+        for e in lang_errors {
+            eprintln!("FAIL: {e}");
+        }
+        return 1;
+    }
+    let chs = chapters.get(lang).cloned().unwrap_or_default();
+    let basis = git(root, &["rev-parse", "--short=12", "HEAD"]).unwrap_or_else(|| "unknown".into());
+    let built = today_iso();
+    let md = assemble(root, lang, &chs);
+    if let Err(e) = fs::create_dir_all(out_dir) {
+        eprintln!("출력 디렉터리 생성 실패: {e}");
+        return 1;
+    }
+    if md_only {
+        let p = out_dir.join(format!("klaw-guide-{lang}.md"));
+        if let Err(e) = fs::write(&p, &md) {
+            eprintln!("마크다운 쓰기 실패: {e}");
+            return 1;
+        }
+        println!("wrote {}", p.display());
+        return 0;
+    }
+    if !which_exists("pandoc") {
+        eprintln!("pandoc 을 찾을 수 없습니다.");
+        return 1;
+    }
+    if !which_exists("xelatex") {
+        eprintln!("xelatex 을 찾을 수 없습니다 (TeX Live, MiKTeX 또는 TinyTeX 필요).");
+        return 1;
+    }
+
+    let t = lang_text(lang);
+    let hyphen = if lang == "ko" {
+        "\\lefthyphenmin=62\\relax\\sloppy"
+    } else {
+        "\\relax"
+    };
+    let pre_tex = format!(
+        "\\newcommand{{\\guidemain}}{{{}}}\n\
+         \\newcommand{{\\guidebold}}{{{}}}\n\
+         \\newcommand{{\\guidemono}}{{{}}}\n\
+         \\newcommand{{\\guidehanmonofont}}{{{}}}\n\
+         \\newcommand{{\\guidehanscale}}{{{}}}\n\
+         \\newcommand{{\\guidesym}}{{{}}}\n\
+         \\newcommand{{\\guidechapprefix}}{{{}}}\n\
+         \\newcommand{{\\guidechapsuffix}}{{{}}}\n\
+         \\newcommand{{\\guidehyphenation}}{{{hyphen}}}\n",
+        fonts.main,
+        fonts.bold,
+        fonts.mono,
+        fonts.hanmono,
+        fonts.hanscale,
+        fonts.sym,
+        t.chap_pre,
+        t.chap_suf
+    );
+    let meta = json!({
+        "title": t.title,
+        "subtitle": t.subtitle,
+        "date": format!("{} {built} · {} {basis}", t.built, t.basis),
+        "toc-title": t.toc,
+        "documentclass": "report",
+        "papersize": "a4",
+        "fontsize": "10.5pt",
+        "geometry": ["margin=22mm", "headheight=14pt"],
+        "colorlinks": true,
+        "linkcolor": "blue!50!black",
+        "urlcolor": "blue!50!black",
+    });
+
+    let td = std::env::temp_dir().join(format!("klaw_guide_{}_{lang}", std::process::id()));
+    let _ = fs::remove_dir_all(&td);
+    if let Err(e) = fs::create_dir_all(&td) {
+        eprintln!("임시 디렉터리 생성 실패: {e}");
+        return 1;
+    }
+
+    let src = td.join("book.md");
+    let pre = td.join("pre.tex");
+    let metafile = td.join("meta.json");
+    let _ = fs::write(&src, &md);
+    let _ = fs::write(&pre, &pre_tex);
+    let _ = fs::write(&metafile, serde_json::to_string(&meta).unwrap());
+
+    let pdf = out_dir.join(format!("klaw-guide-{lang}.pdf"));
+    let guide_tools = root.join("docs/guide/tools");
+    let stubs = write_stubs(&td);
+    let mut cmd = Command::new("pandoc");
+    cmd.current_dir(&td)
+        .arg(&src)
+        .arg("-o")
+        .arg(&pdf)
+        .args(["-f", "markdown-tex_math_dollars-raw_tex-implicit_figures-smart"])
+        .arg("--metadata-file")
+        .arg(&metafile)
+        .args([
+            "--pdf-engine=xelatex",
+            "--toc",
+            "--toc-depth=2",
+            "--number-sections",
+            "--top-level-division=chapter",
+            "-V",
+            "secnumdepth=0",
+        ])
+        .arg("-H")
+        .arg(&pre)
+        .arg("-H")
+        .arg(guide_tools.join("header.tex"))
+        .arg("--lua-filter")
+        .arg(guide_tools.join("codeblock.lua"));
+    if !stubs.is_empty() {
+        let cur = std::env::var("TEXINPUTS").unwrap_or_default();
+        cmd.env("TEXINPUTS", format!("{}:{cur}", td.display()));
+        println!("대신 쓰는 최소 패키지: {}", stubs.join(", "));
+    }
+    println!("pandoc → {}", pdf.display());
+    let status = cmd.status();
+    let _ = fs::remove_dir_all(&td);
+    match status {
+        Ok(s) if s.success() => {}
+        Ok(s) => return s.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("pandoc 실행 실패: {e}");
+            return 1;
+        }
+    }
+
+    let man_path = out_dir.join("manifest.json");
+    let mut man: Map<String, Value> = fs::read_to_string(&man_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    man.insert(
+        lang.to_string(),
+        json!({
+            "pdf": format!("klaw-guide-{lang}.pdf"),
+            "source_sha256": source_hash(root, lang),
+            "chapters": chs.len(),
+            "built": built,
+            "head": basis,
+        }),
+    );
+    let text = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&Value::Object(man)).unwrap()
+    );
+    if let Err(e) = fs::write(&man_path, text) {
+        eprintln!("manifest.json 쓰기 실패: {e}");
+        return 1;
+    }
+    0
+}
+
+pub fn run(args: &[String]) -> i32 {
+    let mut root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut langs: Vec<String> = Vec::new();
+    let mut out_dir: Option<PathBuf> = None;
+    let mut md_only = false;
+    let mut fonts = default_fonts();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" => {
+                i += 1;
+                if let Some(s) = args.get(i) {
+                    root = PathBuf::from(s);
+                }
+            }
+            "--lang" => {
+                i += 1;
+                if let Some(s) = args.get(i) {
+                    langs.push(s.clone());
+                }
+            }
+            "--out" => {
+                i += 1;
+                if let Some(s) = args.get(i) {
+                    out_dir = Some(PathBuf::from(s));
+                }
+            }
+            "--md-only" => md_only = true,
+            "--main-font" => {
+                i += 1;
+                if let Some(s) = args.get(i) {
+                    fonts.main = s.clone();
+                }
+            }
+            "--bold-font" => {
+                i += 1;
+                if let Some(s) = args.get(i) {
+                    fonts.bold = s.clone();
+                }
+            }
+            "--mono-font" => {
+                i += 1;
+                if let Some(s) = args.get(i) {
+                    fonts.mono = s.clone();
+                }
+            }
+            "--hanmono-font" => {
+                i += 1;
+                if let Some(s) = args.get(i) {
+                    fonts.hanmono = s.clone();
+                }
+            }
+            "--sym-font" => {
+                i += 1;
+                if let Some(s) = args.get(i) {
+                    fonts.sym = s.clone();
+                }
+            }
+            "-h" | "--help" => {
+                eprintln!(
+                    "usage: klaw-tools guide-build [--root DIR] [--lang ko|en] [--out DIR] [--md-only] [--*-font NAME]"
+                );
+                return 0;
+            }
+            other => {
+                eprintln!("알 수 없는 인자: {other}");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+
+    let out = out_dir.unwrap_or_else(|| root.join("docs/guide/pdf"));
+    let target_langs: Vec<&str> = if langs.is_empty() {
+        LANGS.to_vec()
+    } else {
+        langs.iter().map(String::as_str).collect()
+    };
+    let mut rc = 0;
+    for lang in target_langs {
+        if lang != "ko" && lang != "en" {
+            eprintln!("지원하지 않는 언어: {lang}");
+            return 2;
+        }
+        rc |= build_one(&root, lang, &fonts, &out, md_only);
+    }
+    rc
+}

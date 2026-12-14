@@ -7,10 +7,10 @@ summary: Layout of the generated <out>/lean/KLawC/ project—24 Laws buckets, 12
 updated: 2026-12-10
 basis_commit: 2d5c41d4b3e9
 sources:
-  - ksem/klawc.py
-  - ksem/ksemcheck.py
-  - ksem/ktax.py
-  - ksem/kcap.py
+  - rust/klaw-build/src/main.rs
+  - rust/klaw-norm/src/main.rs
+  - rust/klaw-tables/src/ktax.rs
+  - rust/klaw-num/src/kcap.rs
   - lean/KLawC/AuditCmd.lean
   - tests/samples/sample_checks/README.md
 keywords:

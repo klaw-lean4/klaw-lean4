@@ -7,7 +7,7 @@ summary: Grouping norms by (family, subject, act), filtering via mutual-exclusio
 updated: 2026-12-12
 basis_commit: dc4eb7039b1b
 sources:
-  - ksem/ksemcheck.py
+  - rust/klaw-norm/src/main.rs
   - lean/KLawC/Core/Deontic.lean
   - lean/KLawC/Theories/Fit.lean
   - lean/KLawC/Theories/Restrict.lean

@@ -5,7 +5,7 @@ use fancy_regex::Regex;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
-const NORM_RULES_JSON: &str = include_str!("../../../ksem/norm_rules.json");
+const NORM_RULES_JSON: &str = include_str!("../norm_rules.json");
 
 pub struct Table {
     pub nouns: HashSet<String>,

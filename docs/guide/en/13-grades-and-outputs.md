@@ -8,13 +8,11 @@ updated: 2026-12-12
 basis_commit: c39784ce8bf4
 sources:
   - docs/REVIEW.md
-  - ksem/klawc.py
-  - ksem/kdeleg.py
-  - ksem/kbuild.py
-  - ksem/source_audit.py
-  - ksem/ksemcheck.py
+  - rust/klaw-build/src/main.rs
+  - rust/klaw-tables/src/kdeleg.rs
+  - rust/klaw-audit/src/main.rs
+  - rust/klaw-norm/src/main.rs
   - scripts/render_review.py
-  - ksem/merge_report.py
 keywords:
   - grades
   - output files

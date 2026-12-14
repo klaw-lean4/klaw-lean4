@@ -12,8 +12,8 @@ sources:
   - AGENTS.md
   - docs/REVIEW.md
   - docs/guide/MAINTAINING.md
-  - scripts/guide_check.py
-  - scripts/guide_build.py
+  - rust/klaw-tools/src/guide_check.rs
+  - rust/klaw-tools/src/guide_build.rs
 keywords:
   - FAQ
   - 질문

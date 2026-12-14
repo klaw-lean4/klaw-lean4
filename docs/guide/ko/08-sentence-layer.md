@@ -7,18 +7,16 @@ summary: 법령 문장을 규범 IR로 바꾸는 문장층(렉서, 술어 규칙
 updated: 2026-12-13
 basis_commit: db4559ade540
 sources:
-  - ksem/ksem.py
-  - ksem/_ksem_fast.c
-  - ksem/knp.py
-  - ksem/knorm.py
-  - ksem/norm_rules.json
+  - rust/ksem-front/src/lib.rs
+  - rust/ksem-earley/src/lib.rs
+  - rust/klaw-knp/src/lib.rs
+  - rust/ksem-front/src/knorm.rs
+  - rust/ksem-front/norm_rules.json
   - scripts/propose_norm_rules.py
-  - ksem/ksemcheck.py
-  - ksem/fidelity.py
-  - ksem/roundtrip.py
-  - ksem/granularity.py
+  - rust/klaw-norm/src/main.rs
+  - rust/klaw-rec/src/lib.rs
+  - rust/klaw-xml/src/lib.rs
   - tests/sentences.txt
-  - tests/test_perf_equiv.py
 keywords:
   - 문장층
   - 렉서

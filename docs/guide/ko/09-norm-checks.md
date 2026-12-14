@@ -7,7 +7,7 @@ summary: 같은 주체·행위에 반대 양상을 주는 규범 쌍을 찾고, 
 updated: 2026-12-12
 basis_commit: dc4eb7039b1b
 sources:
-  - ksem/ksemcheck.py
+  - rust/klaw-norm/src/main.rs
   - lean/KLawC/Core/Deontic.lean
   - lean/KLawC/Theories/Fit.lean
   - lean/KLawC/Theories/Restrict.lean

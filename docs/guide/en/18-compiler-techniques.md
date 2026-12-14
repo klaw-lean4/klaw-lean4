@@ -7,10 +7,9 @@ summary: Plain-language guide to the static analysis algorithms in ksem/analysis
 updated: 2026-12-10
 basis_commit: a43b421102dd
 sources:
-  - ksem/analysis.py
+  - rust/klaw-check/src/lib.rs
   - docs/RIGOR.md
   - docs/reading/compilers.md
-  - tests/test_analysis.py
   - lean/KLawC/Theories/GraphCheck.lean
 keywords:
   - compiler techniques

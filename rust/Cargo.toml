@@ -19,7 +19,6 @@ members = [
     "klaw-fetch",
     "klaw-kb",
 ]
-exclude = ["ksem-fast-py"]
 
 [profile.release]
 opt-level = 3

@@ -8,9 +8,9 @@ updated: 2026-12-10
 basis_commit: 2d5c41d4b3e9
 sources:
   - lean/KLawC/Core/Level.lean
-  - ksem/klawc.py
-  - ksem/ksemcheck.py
-  - ksem/kfine.py
+  - rust/klaw-build/src/main.rs
+  - rust/klaw-norm/src/main.rs
+  - rust/klaw-num/src/kfine.rs
 keywords:
   - 위계
   - 조항호목

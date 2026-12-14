@@ -15,7 +15,7 @@ sources:
   - lean/KLawC/Theories/Cover.lean
   - lean/KLawC/Core/OpenTexture.lean
   - lean/KLawC/Core/Arith.lean
-  - ksem/ksemcheck.py
+  - rust/klaw-norm/src/main.rs
   - docs/RIGOR.md
   - lean/KLawC/Theories/LocalReserve.lean
 keywords:
