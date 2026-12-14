@@ -3,7 +3,7 @@ Description=klaw: 빌드 줄 현황판 (바뀔 때마다 Discord 메시지 하�
 
 [Service]
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=/usr/bin/python3 %h/.local/bin/klaw-queue-board
+ExecStart=%h/.local/bin/klaw-queue-board
 Restart=always
 RestartSec=15
 TimeoutStopSec=30

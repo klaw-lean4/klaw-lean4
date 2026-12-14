@@ -5,5 +5,5 @@ Description=klaw: 오래된 빌드 출력 정리 (기본은 보고만)
 Type=oneshot
 Nice=19
 IOSchedulingClass=idle
-ExecStart=/usr/bin/python3 -I %h/.local/bin/klaw-janitor
+ExecStart=%h/.local/bin/klaw-janitor
 MemoryMax=256M
