@@ -31,8 +31,49 @@ fn usage() {
            diff --from <vA> --to <vB>\n\
            impact --mode kterm|knorm|tag|pred|cfg [--term STR] [--req-mask N] [--target-id N]\n\
            reverify --mode kterm|knorm|tag|pred|cfg [--term STR] [--req-mask N] [--target-id N]\n\
-           search <query> [--scope laws|norms|all] [--limit N]"
+           search <query> [--scope laws|norms|all] [--limit N]\n\
+           serve [--bind HOST:PORT] [--plane2-snapshot FILE] [--pg-psql CMD] [--openapi FILE]"
     );
+}
+
+fn find_klaw_serve_bin_with_override(override_bin: Option<&str>) -> Option<std::path::PathBuf> {
+    if let Some(ov) = override_bin.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = std::path::PathBuf::from(ov);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let exe_name = format!("klaw-serve{}", std::env::consts::EXE_SUFFIX);
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(dir) = cur.parent() {
+            let sib = dir.join(&exe_name);
+            if sib.is_file() {
+                return Some(sib);
+            }
+        }
+        for anc in cur.ancestors().take(6) {
+            for profile in ["release", "debug"] {
+                let cand = anc
+                    .join("db")
+                    .join("klaw-serve")
+                    .join("target")
+                    .join(profile)
+                    .join(&exe_name);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    if let Some(path_os) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_os) {
+            let cand = dir.join(&exe_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
 }
 
 fn parse_ver_num(s: &str) -> Option<u64> {
@@ -46,6 +87,25 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let cmd = args[0].as_str();
+    if cmd == "serve" {
+        let env_ov = std::env::var("KLAW_SERVE_BIN").ok();
+        let Some(bin) = find_klaw_serve_bin_with_override(env_ov.as_deref()) else {
+            eprintln!(
+                "klaw-serve 바이너리를 찾을 수 없습니다 (cargo build --manifest-path db/klaw-serve/Cargo.toml --release 실행 또는 KLAW_SERVE_BIN 환경변수 지정)"
+            );
+            return ExitCode::from(1);
+        };
+        match std::process::Command::new(&bin).args(&args[1..]).status() {
+            Ok(st) => {
+                let code = st.code().unwrap_or(1).clamp(0, 255) as u8;
+                return ExitCode::from(code);
+            }
+            Err(e) => {
+                eprintln!("klaw-serve 실행 실패 ({}): {e}", bin.display());
+                return ExitCode::from(1);
+            }
+        }
+    }
     let mut store_dir: Option<String> = None;
     let mut as_json = false;
     let mut mode = String::from("cfg");
@@ -579,4 +639,25 @@ fn main() -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn parse_ver_num_accepts_v_prefix_and_plain_digits() {
+        assert_eq!(parse_ver_num("v12"), Some(12));
+        assert_eq!(parse_ver_num("3"), Some(3));
+        assert_eq!(parse_ver_num("invalid"), None);
+    }
+
+    #[test]
+    fn find_klaw_serve_bin_honors_explicit_file_override() {
+        let tmp = std::env::temp_dir().join(format!("kq_serve_stub_{}", std::process::id()));
+        std::fs::write(&tmp, b"stub").unwrap();
+        let resolved = find_klaw_serve_bin_with_override(tmp.to_str());
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(resolved, Some(tmp));
+    }
 }
