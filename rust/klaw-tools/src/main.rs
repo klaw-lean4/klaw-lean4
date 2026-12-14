@@ -3,8 +3,10 @@
 //! - `commit-authors --range <base..head> [--cwd <dir>]`
 //! - `skill-check [--root <dir>]`
 //! - `sensitive-guard [--self-test]`
+//! - `readme-sync <corpus|build|check> [options]`
 
 mod commit_authors;
+mod readme_sync;
 mod sensitive_guard;
 mod skill_check;
 
@@ -17,7 +19,8 @@ fn usage() {
          commands:\n\
            commit-authors --range <rev-range> [--cwd <dir>]\n\
            skill-check [--root <dir>]\n\
-           sensitive-guard [--self-test]"
+           sensitive-guard [--self-test]\n\
+           readme-sync <corpus|build|check> [options]"
     );
 }
 
@@ -32,6 +35,7 @@ fn main() -> ExitCode {
         "commit-authors" => commit_authors::run(rest),
         "skill-check" => skill_check::run(rest),
         "sensitive-guard" => sensitive_guard::run(rest),
+        "readme-sync" => readme_sync::run(rest),
         "-h" | "--help" => {
             usage();
             0
