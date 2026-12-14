@@ -14,16 +14,12 @@ on:
   push:
     branches: [develop]
     paths:
-      - "ksem/**.py"
-      - "ksem/**.c"
-      - "compiler/**"
+      - "rust/**"
       - "lean/KLawC/Core.lean"
       - "lean/KLawC/Core/**"
       - "lean/KLawC/Theories.lean"
       - "lean/KLawC/Theories/**"
       - "lean/KLawC/AuditCmd.lean"
-      - "requirements.txt"
-      - "requirements.lock"
       - "lean-toolchain"
   repository_dispatch:
     types: [snapshot]
@@ -63,52 +59,50 @@ jobs:
           test -d "$snap/law" || { echo "스냅샷이 없음: $(basename "$snap")"; exit 1; }
           echo "dir=$snap" >> "$GITHUB_OUTPUT"
           echo "name=$(basename "$snap")" >> "$GITHUB_OUTPUT"
-      - name: 전체 코퍼스 빌드 (공용 빌드 줄, 메모리 상한)
+      - name: Rust 구동기 릴리스 빌드
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --manifest-path rust/Cargo.toml --release -j 4
+          rust/target/release/klaw-build --build-info
+      - name: 전체 코퍼스 빌드 (공용 빌드 줄, 메모리 상한, Rust 단일 실행)
         id: build
         env:
           SNAP: ${{ steps.snap.outputs.dir }}
         run: |
           set -o pipefail
           root="${KLAW_OUT_ROOT:-$RUNNER_TEMP}"
-          # 늘 처음부터 빌드한다. 지난 실행의 출력은 여기서 지운다(실패 원인을 볼 수 있게 다음 실행 때까지는 둔다)
           rm -rf "${root:?}"/corpus-20??-??-??
           out="$root/corpus-${{ steps.snap.outputs.name }}"
           mkdir -p "$out"
           echo "OUT=$out" >> "$GITHUB_ENV"
           free=$(df -BG --output=avail "$out" | tail -1 | tr -dc 0-9)
           if [ "$free" -lt 50 ]; then echo "출력 디스크에 남은 자리가 ${free}G 뿐임(50G 필요)"; exit 1; fi
-          # 메모리 상한은 서버의 공용 queue.env(QUEUE_MEM)를 따른다. 워크플로에 박지 않아 서버 설정만 바꾸면 된다
-          # --elastic: 줄이 비면 상한까지 작업자를 늘리고, 작은 일이 기다리면 16G 까지 줄여 자리를 내준다 (#259).
-          # --jobs 12 는 최대치다. 몫(KLAW_GRANT) 없이 12 로 돌리면 법령 단계에서만 57G 를 쓴다 (#180)
           "${KLAW_QUEUE:-klaw-queue}" --name "actions corpus ${GITHUB_SHA::12}" --elastic 16G -- \
             sh -c 'test -s "${KLAW_GRANT:?}" && exec "$@"' sh \
-            python3 ksem/kbuild.py full --snap "$SNAP" --out "$out" --jobs 12 --lake --lake-batch 3 --detc 2>&1 \
+            ./rust/target/release/klaw-build full --snap "$SNAP" --out "$out" --jobs 12 --lake --lake-batch 3 --detc 2>&1 \
             | tee "$out/kbuild.log" | tail -200
       - name: 요약
         if: always()
         run: |
           {
-            echo "### 전체 코퍼스 빌드"
+            echo "### 전체 코퍼스 빌드 (Rust)"
             echo "- 코드: \`${GITHUB_SHA::12}\`, 스냅샷: \`${{ steps.snap.outputs.name }}\`"
-            if [ -n "${OUT:-}" ]; then python3 -I scripts/corpus_summary.py "$OUT"; fi
+            if [ -n "${OUT:-}" ] && [ -x ./rust/target/release/klaw-build ]; then
+              ./rust/target/release/klaw-build summary "$OUT"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: IR 보고서에 지표 넘기기 (숫자만, #288)
-        # 보고서는 빌드의 성패와 관계없다. 여기서 실패해도 빌드는 성공으로 둔다
-        if: always() && (steps.build.outcome == 'success' || steps.build.outcome == 'failure')
-        continue-on-error: true
-        env:
-          SNAP: ${{ steps.snap.outputs.dir }}
-        run: |
-          if [ -z "${KLAW_IR_INBOX:-}" ]; then echo "KLAW_IR_INBOX 가 없어 넘기지 않음"; exit 0; fi
-          if [ "${{ steps.build.outcome }}" = success ]; then
-            python3 -I scripts/ir_metrics.py pack "$OUT" --commit "$GITHUB_SHA" --snap "$SNAP" --to "$KLAW_IR_INBOX"
-          else
-            python3 -I scripts/ir_metrics.py fail --commit "$GITHUB_SHA" --snap-date "$(basename "$SNAP")" --to "$KLAW_IR_INBOX"
-          fi
       - name: 올릴 파일 모으기 (서버 경로는 빼고)
         if: always()
         run: |
-          if [ -n "${OUT:-}" ]; then python3 -I scripts/corpus_summary.py "$OUT" --export "$RUNNER_TEMP/corpus-report"; fi
+          mkdir -p "$RUNNER_TEMP/corpus-report"
+          if [ -n "${OUT:-}" ]; then
+            for f in build_status.json law/summary.json law/coverage.json ordin/summary.json ordin/coverage.json; do
+              if [ -f "$OUT/$f" ]; then
+                mkdir -p "$RUNNER_TEMP/corpus-report/$(dirname "$f")"
+                cp "$OUT/$f" "$RUNNER_TEMP/corpus-report/$f"
+              fi
+            done
+          fi
       - name: 결과 요약 파일 올리기
         if: always()
         uses: actions/upload-artifact@v4

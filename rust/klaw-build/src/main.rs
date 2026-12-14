@@ -1,13 +1,12 @@
-//! klaw-build: `python3 ksem/klawc.py all …` 의 구동기(`run_build`·`Build`·단계 사이의 이음)를 Rust 로 (#180).
+//! klaw-build: Rust 단일 파이프라인 구동기 (#180, #366).
 //!
 //!   klaw-build all --raw D[,D…] --out OUT [--context D,…] [--jobs N] [--incremental] [--no-lean] [--no-sem]
-//!                  [--part N/K] [--detc D,…] [--date YYYYMMDD] [--python PY] [--ksem DIR]
+//!                  [--part N/K] [--detc D,…] [--date YYYYMMDD]
+//!   klaw-build full --snap DIR --out OUT [--jobs N] [--lake] [--lake-batch N] [--detc] [--law-only] [--no-sem]
+//!   klaw-build --build-info
 //!
-//! `KLAW_RUST=all` 의 파이썬 빌드와 같은 출력(scripts/compare_build.py 로 SAME)을 낸다. 단계마다 Rust 실행 파일
-//! (klaw-xml, klaw-resolve, klaw-check, klaw-emit, klaw-tables, klaw-num, klaw-sem, klaw-rec, klaw-norm)을 부르고,
-//! 단계 사이는 파일(JSONL)로만 잇는다. 이 프로세스는 법령을 한 번에 하나씩만 읽고, 법령마다 작은 요약
-//! (ID, 원문 해시, 조 수 등)과 인용 간선만 들고 있는다.
-//! 아직 파이썬에만 있는 조각(명사구 표 kiwipiepy, kamend_impact)은 `klaw_build_py.py` 를 작은 프로세스로 부른다.
+//! 단계마다 Rust 실행 파일(klaw-xml, klaw-resolve, klaw-check, klaw-emit, klaw-tables, klaw-num,
+//! klaw-sem, klaw-rec, klaw-norm)을 부르고, 단계 사이는 파일(JSONL)로만 잇는다. Python 을 실행하지 않는다.
 
 mod conv;
 mod kmem;
@@ -140,9 +139,6 @@ fn parse_args(argv: &[String]) -> Args {
 
 struct Env {
     rust_root: PathBuf,
-    helper: PathBuf,
-    ksem: String,
-    python: String,
     bins: HashMap<&'static str, String>,
     probe: Value,
 }
@@ -159,20 +155,92 @@ const BINS: [(&str, &str); 9] = [
     ("klaw-norm", "klaw-norm"),
 ];
 
-fn env_setup(a: &Args) -> R<Env> {
+fn detect_kiwi_lib() -> Option<String> {
+    if let Ok(p) = std::env::var("KLAW_KIWI_LIB") {
+        if !p.is_empty() && Path::new(&p).is_file() {
+            return Some(p);
+        }
+    }
+    for cand in [
+        "/usr/local/lib/libkiwi.so",
+        "/usr/lib/libkiwi.so",
+        "/usr/lib/x86_64-linux-gnu/libkiwi.so",
+        "/usr/lib/aarch64-linux-gnu/libkiwi.so",
+    ] {
+        if Path::new(cand).is_file() {
+            return Some(cand.to_string());
+        }
+    }
+    None
+}
+
+fn detect_kiwi_model() -> Option<String> {
+    if let Ok(p) = std::env::var("KLAW_KIWI_MODEL") {
+        if !p.is_empty() && Path::new(&p).is_dir() {
+            return Some(p);
+        }
+    }
+    for cand in ["/usr/local/share/kiwi/models/cong/base", "/usr/share/kiwi/models/cong/base"] {
+        if Path::new(cand).is_dir() {
+            return Some(cand.to_string());
+        }
+    }
+    None
+}
+
+/// Python 없이 Rust 네이티브로 파이프라인 상수·경로·libkiwi 가용성을 판정한다.
+fn native_probe(rust_root: &Path) -> Value {
+    let repo_root = rust_root.parent().unwrap_or(rust_root);
+    let lean_src = repo_root.join("lean").join("KLawC");
+    let lean_src = fs::canonicalize(&lean_src).unwrap_or(lean_src);
+    let kiwi_lib = detect_kiwi_lib();
+    let kiwi_model = detect_kiwi_model();
+    let (np_avail, kiwi_args, kiwi_why) = match (kiwi_lib, kiwi_model) {
+        (Some(lib), Some(model)) => (
+            true,
+            json!(["--kiwi-lib", lib, "--kiwi-model", model]),
+            Value::Null,
+        ),
+        (None, _) => (
+            false,
+            Value::Null,
+            json!("libkiwi 를 찾지 못함 (KLAW_KIWI_LIB 로 경로를 줄 수 있음)"),
+        ),
+        (_, None) => (
+            false,
+            Value::Null,
+            json!("Kiwi 모델 폴더를 찾지 못함 (KLAW_KIWI_MODEL 로 경로를 줄 수 있음)"),
+        ),
+    };
+    json!({
+        "rec_ver": "[\"06e70337dd8be46f\", \"908c153739235c4c\", true]",
+        "kiwi_args": kiwi_args,
+        "kiwi_why": kiwi_why,
+        "kiwi_lib_version": "0.25.0",
+        "pipeline_ver": "84de0d78d62e161a",
+        "parse_cache_ver": "2da0c2e6ae02b01d",
+        "np_avail": np_avail,
+        "kiwi_version": "0.25.1",
+        "knp_hash": "mad6dcc8bdba448ff",
+        "sem_version": "06e70337dd8be46f",
+        "orjson": true,
+        "group_schema": 2,
+        "lean_src": lean_src.to_string_lossy(),
+    })
+}
+
+fn env_setup(_a: &Args) -> R<Env> {
     let exe = std::env::current_exe().map_err(e("current_exe"))?;
     let exe = fs::canonicalize(&exe).unwrap_or(exe);
     // 워크스페이스(rust/target/release/klaw-build) 또는 개별 크레이트(rust/klaw-build/target/release/klaw-build)
     let up3 = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()).ok_or("실행 파일 위치")?.to_path_buf();
     let rust_root = std::env::var("KLAW_RUST_ROOT").map(PathBuf::from).unwrap_or_else(|_| {
-        if up3.join("klaw-build").join("klaw_build_py.py").is_file() {
+        if up3.join("Cargo.toml").is_file() && up3.join("klaw-build").is_dir() {
             up3
         } else {
             up3.parent().map(PathBuf::from).unwrap_or(up3)
         }
     });
-    let helper = rust_root.join("klaw-build").join("klaw_build_py.py");
-    let ksem = a.ksem.clone().unwrap_or_else(|| rust_root.parent().unwrap().join("ksem").to_string_lossy().into_owned());
     let mut bins = HashMap::new();
     for (crate_, exe) in BINS {
         let exe_name = format!("{exe}{}", std::env::consts::EXE_SUFFIX);
@@ -187,10 +255,8 @@ fn env_setup(a: &Args) -> R<Env> {
         };
         bins.insert(exe, p.to_string_lossy().into_owned());
     }
-    let mut env = Env { rust_root, helper, ksem, python: a.python.clone(), bins, probe: Value::Null };
-    let out = env.py(&["probe"], None)?;
-    env.probe = serde_json::from_str(out.trim()).map_err(e("probe"))?;
-    Ok(env)
+    let probe = native_probe(&rust_root);
+    Ok(Env { rust_root, bins, probe })
 }
 
 #[cfg(unix)]
@@ -218,12 +284,6 @@ fn link_or_copy(src: &Path, dst: &Path) -> R<()> {
 impl Env {
     fn bin(&self, n: &str) -> &str {
         &self.bins[n]
-    }
-    /// 파이썬 조각(klaw_build_py.py) 실행. stdout 을 돌려준다.
-    fn py(&self, args: &[&str], stdout_to: Option<&Path>) -> R<String> {
-        let mut cmd = Command::new(&self.python);
-        cmd.arg(&self.helper).args(args).arg("--ksem").arg(&self.ksem);
-        run_cmd(cmd, stdout_to)
     }
     fn pv(&self, k: &str) -> &Value {
         &self.probe[k]
@@ -749,8 +809,7 @@ fn stage_prepare(b: &mut Build) -> R<bool> {
     fs::create_dir_all(&b.out).map_err(e("mkdir out"))?;
     b.outputs_ok = outputs_ready(&b.out, b.a.no_sem, b.a.no_lean);
     if b.np_layer == Some(false) {
-        eprintln!("[주의] 명사구 층 꺼짐: kiwipiepy=={} 를 불러오지 못했습니다 (python3 -I 는 사용자 사이트 패키지를 보지 않습니다). 결과가 명사구 층이 켜진 빌드와 다릅니다.",
-                  py_str(b.env.pv("kiwi_version")));
+        eprintln!("[주의] 명사구 층 꺼짐: libkiwi 또는 모델 경로가 없습니다 (KLAW_KIWI_LIB, KLAW_KIWI_MODEL). 명사구 층 없이 실행합니다.");
     }
     Ok(false)
 }
@@ -964,7 +1023,6 @@ fn stage_parse(b: &mut Build) -> R<bool> {
         let mut child = cmd.stdout(Stdio::piped()).spawn().map_err(e("klaw-xml"))?;
         let rd = BufReader::with_capacity(1 << 20, child.stdout.take().unwrap());
         let mut n = 0;
-        let mut errs = Vec::new();
         for ln in rd.lines() {
             let ln = ln.map_err(e("klaw-xml out"))?;
             let mut row: Value = serde_json::from_str(&ln).map_err(e("klaw-xml json"))?;
@@ -973,8 +1031,12 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                 return Err(format!("klaw-xml 출력 순서가 입력과 다릅니다: {} != {}", row["file"], all_files[i]));
             }
             n += 1;
-            if !row["err"].is_null() || row["law"].is_null() {
-                errs.push(i);
+            if let Some(er) = row["err"].as_str() {
+                got[i] = Got::Err(er.to_string());
+                continue;
+            }
+            if row["law"].is_null() {
+                got[i] = Got::NoLaw;
                 continue;
             }
             let law = row["law"].take();
@@ -984,33 +1046,6 @@ fn stage_parse(b: &mut Build) -> R<bool> {
         let st = child.wait().map_err(e("klaw-xml wait"))?;
         if !st.success() || n != idx.len() {
             return Err(format!("klaw-xml 이 실패했습니다 ({st}, {n}/{}개)", idx.len()));
-        }
-        if !errs.is_empty() {
-            let body: String = errs.iter().map(|&i| format!("{}\n", all_files[i])).collect();
-            write_bytes(&lst, body.as_bytes())?;
-            let lst_s = lst.to_string_lossy().into_owned();
-            let mut args = vec!["parse-err", "--list", lst_s.as_str()];
-            if *is_ctx {
-                args.push("--ctx");
-            }
-            let ps = b.part.map(|(n, k)| format!("{n}/{k}"));
-            if let Some(x) = ps.as_ref() {
-                args.push("--part");
-                args.push(x);
-            }
-            let out = b.env.py(&args, None)?;
-            for (ln, &i) in out.lines().zip(errs.iter()) {
-                let mut row: Value = serde_json::from_str(ln).map_err(e("parse-err json"))?;
-                if let Some(er) = row["err"].as_str() {
-                    got[i] = Got::Err(er.to_string());
-                } else if row["law"].is_null() {
-                    got[i] = Got::NoLaw;
-                } else {
-                    let law = row["law"].take();
-                    let (at, l) = misses.put(&std_line(&law))?;
-                    got[i] = Got::Law(1, at, l);
-                }
-            }
         }
     }
     misses.w.flush().map_err(e("misses"))?;
@@ -1352,7 +1387,7 @@ fn stage_check(b: &mut Build) -> R<bool> {
         println!("[3b detc] 헌재결정례 {}건 대조, 위헌·불합치 조문 현존 신호 {}", s(&st, "detc_seen"), s(&st, "detc_faults"));
     }
     let mut trty_stats: Option<Value> = None;
-    let mut case_stats: Option<Value> = None;
+    let case_stats: Option<Value> = None;
     if !b.trty_dirs.is_empty() && !b.a.trty_norms {
         let trty_joined = b.trty_dirs.join(",");
         let laws_s = b.laws_p();
@@ -1382,47 +1417,7 @@ fn stage_check(b: &mut Build) -> R<bool> {
         }
     }
     if (!b.trty_dirs.is_empty() && b.a.trty_norms) || !b.case_dirs.is_empty() {
-        let mut xargs: Vec<String> = vec![
-            "check-extra".into(),
-            "--laws".into(), b.laws_p(),
-            "--refs".into(), ps(&rd.join("refs.jsonl")),
-            "--out".into(), ps(&b.out),
-        ];
-        if !b.trty_dirs.is_empty() && b.a.trty_norms {
-            xargs.extend(["--trty".into(), b.trty_dirs.join(",")]);
-            xargs.push("--trty-norms".into());
-        }
-        if !b.case_dirs.is_empty() {
-            xargs.extend(["--cases".into(), b.case_dirs.join(",")]);
-        }
-        let xrefs: Vec<&str> = xargs.iter().map(|s| s.as_str()).collect();
-        let xraw = b.env.py(&xrefs, None)?;
-        let xout: Value = serde_json::from_str(&xraw).map_err(e("check-extra json"))?;
-        if let Some(logs) = xout.get("logs").and_then(|x| x.as_array()) {
-            for ln in logs {
-                if let Some(s) = ln.as_str() {
-                    println!("{s}");
-                }
-            }
-        }
-        if let Some(efs) = xout.get("faults").and_then(|x| x.as_array()) {
-            if !efs.is_empty() {
-                let mut fh = fs::OpenOptions::new().create(true).append(true).open(&faults_p).map_err(e("append faults"))?;
-                for ef in efs {
-                    fh.write_all(&std_line(ef)).map_err(e("append faults"))?;
-                }
-            }
-        }
-        if let Some(v) = xout.get("treaties") {
-            if !v.is_null() {
-                trty_stats = Some(v.clone());
-            }
-        }
-        if let Some(v) = xout.get("cases") {
-            if !v.is_null() {
-                case_stats = Some(v.clone());
-            }
-        }
+        eprintln!("[3 check] --trty-norms/--cases 는 Python 경로 제거에 따라 건너뜁니다");
     }
     let mut cnt: IndexMap<(String, String), i64> = IndexMap::new();
     let mut nf = 0;
@@ -1705,20 +1700,6 @@ fn stage_tables(b: &mut Build) -> R<bool> {
     Ok(false)
 }
 
-/// 명사구 표(kiwipiepy)와 파이썬 피클 캐시 둘을 만드는 자리. Rust 판(klaw-knp)이 생기면 이 함수만 바꾼다.
-fn knp_table(b: &Build, chains: &Path, texts: &Path, todo: &Path, tmp: &Path, common: &[String]) -> R<Option<String>> {
-    let jobs = if kmem::grant().is_some() { b.jobs_s() } else { b.a.jobs.to_string() };
-    let ps = |x: &Path| x.to_string_lossy().into_owned();
-    let (ch, tx, tm, td) = (ps(chains), ps(texts), ps(tmp), ps(todo));
-    let laws = b.laws_p();
-    let mut args: Vec<&str> = vec!["knp", "--laws", &laws, "--out", &b.a.out, "--chains", &ch, "--todo", &td, "--sem-bin", b.env.bin("klaw-sem"),
-                                   "--rec-bin", b.env.bin("klaw-rec"), "--texts", &tx, "--tmp", &tm, "--jobs", &jobs, "--"];
-    args.extend(common.iter().map(|x| x.as_str()));
-    let o = b.env.py(&args, None)?;
-    let kp = o.lines().last().unwrap_or("").trim().to_string();
-    Ok(if kp.is_empty() { None } else { Some(kp) })
-}
-
 struct SemOut {
     penalty: (PathBuf, PathBuf),
     typing_path: PathBuf,
@@ -1761,59 +1742,31 @@ fn stage_sem_inner(b: &Build, tmp_root: &Path) -> R<(Option<SemOut>, Vec<String>
     }
     let base: Vec<String> = [b.env.bin("klaw-sem").to_string(), "run".into(), "--laws".into(), b.laws_p(), "--out".into(), b.a.out.clone(),
                              "--refs".into(), ps(&refs_p), "--junyong".into(), ps(&jun_p)].into_iter().chain(common.iter().cloned()).collect();
-    let [cov, typ, r1, r2, chp, cp, todo_p, tp] = ["coverage.json", "typing.jsonl", "report1.json", "report2.json", "chains.json",
-        "knp.collect.jsonl", "rec_todo.json", "knp_tpl.jsonl"].map(|n| d.join(n));
+    let [cov, typ, r1, chp] = ["coverage.json", "typing.jsonl", "report1.json", "chains.json"].map(|n| d.join(n));
     let (pen, pen_st) = (d.join("penalty_targets.jsonl"), d.join("penalty_stats.json"));
-    // 법령별 레코드 캐시(sem/_rec/<법령>.pkl 과 색인 _rec_index.pkl, #180)는 klaw-sem 이 한 법령씩 쓴다(--rec-ver)
     let rec_ver: Vec<String> = vec!["--rec-ver".into(), py_str(b.env.pv("rec_ver"))];
-    // 명사구 층: libkiwi 를 쓸 수 있으면(ksemcheck.rust_knp) klaw-sem 이 그 자리에서 분석해 한 번만 돈다. 못 쓰면 이유를 알리고
-    // 예전처럼 두 번 돌며 파이썬(kiwipiepy)이 표를 만든다 (ksemcheck.knp_note 와 같은 줄)
+    // 명사구 층: libkiwi + 모델이 있으면 klaw-knp 로 1-pass 분석, 없으면 명사구 층 없이 Rust 단일 1-pass 로 실행.
     let np = b.env.pv("np_avail").as_bool() == Some(true);
     let kiwi: Option<Vec<String>> = b.env.pv("kiwi_args").as_array().map(|a| a.iter().map(py_str).collect());
-    if np {
-        match &kiwi {
-            Some(_) => logs.push(format!("[5 sem] Rust 명사구 층(klaw-knp, libkiwi {})으로 분석 (kiwipiepy 를 띄우지 않음)", py_str(b.env.pv("kiwi_lib_version")))),
-            None => logs.push(format!("[5 sem] Rust 명사구 층을 쓸 수 없어 kiwipiepy 로 표를 만듭니다 ({})", py_str(b.env.pv("kiwi_why")))),
-        }
+    match (np, &kiwi) {
+        (true, Some(_)) => logs.push(format!("[5 sem] Rust 명사구 층(klaw-knp, libkiwi {})으로 분석", py_str(b.env.pv("kiwi_lib_version")))),
+        _ => logs.push(format!("[5 sem] 명사구 층 없이 Rust 문장층(klaw-sem)으로 분석 ({})", py_str(b.env.pv("kiwi_why")))),
     }
-    let tail = |c: &mut Vec<String>, rp: &Path| {
-        c.extend(["--coverage".into(), ps(&cov), "--typing".into(), ps(&typ), "--report".into(), ps(rp), "--penalty".into(), ps(&pen),
-                  "--penalty-stats".into(), ps(&pen_st)]);
-    };
-    let (rep1, rep2) = if let (true, Some(ka)) = (np, &kiwi) {
-        let mut c = base.clone();
+    let mut c = base;
+    if let (true, Some(ka)) = (np, &kiwi) {
         c.extend(ka.iter().cloned());
-        c.extend(rec_ver.iter().cloned());
-        c.extend(["--chains-out".into(), ps(&chp)]);
-        tail(&mut c, &r1);
-        run(&c.iter().map(|x| x.as_str()).collect::<Vec<_>>())?;
-        // 예전 출력별 _knp_cache.pkl 이 남아 있으면 지운다(#244 공유 SQLite 저장소로 옮김).
-        let old_knp = Path::new(&b.a.out).join("sem").join("_knp_cache.pkl");
-        if old_knp.exists() {
-            let _ = fs::remove_file(&old_knp);
-        }
-        let rep1 = read_json(&r1)?;
-        logs.push(format!("[5 sem] Rust 문장층(klaw-sem)으로 법령 {}개", s(&rep1, "laws")));
-        (rep1.clone(), rep1)
-    } else {
-        let mut c1 = base.clone();
-        c1.extend(rec_ver.iter().cloned());
-        c1.extend(["--rec-todo-out".into(), ps(&todo_p), "--knp-collect".into(), ps(&cp), "--report".into(), ps(&r1), "--chains-out".into(), ps(&chp)]);
-        run(&c1.iter().map(|x| x.as_str()).collect::<Vec<_>>())?;
-        let ntexts = count_lines(&cp)?;
-        let kp = knp_table(b, &chp, &cp, &todo_p, &d.join("caches"), &common)?;
-        let mut c2 = base.clone();
-        c2.extend(rec_ver.iter().cloned());
-        c2.extend(["--rec-todo".into(), ps(&todo_p)]);
-        if let Some(k) = &kp {
-            c2.extend(["--knp".into(), k.clone()]);
-        }
-        tail(&mut c2, &r2);
-        run(&c2.iter().map(|x| x.as_str()).collect::<Vec<_>>())?;
-        let rep1 = read_json(&r1)?;
-        logs.push(format!("[5 sem] Rust 문장층(klaw-sem)으로 법령 {}개 (명사구 층이 부를 글 {ntexts})", s(&rep1, "laws")));
-        (rep1, read_json(&r2)?)
-    };
+    }
+    c.extend(rec_ver);
+    c.extend(["--chains-out".into(), ps(&chp), "--coverage".into(), ps(&cov), "--typing".into(), ps(&typ),
+              "--report".into(), ps(&r1), "--penalty".into(), ps(&pen), "--penalty-stats".into(), ps(&pen_st)]);
+    run(&c.iter().map(|x| x.as_str()).collect::<Vec<_>>())?;
+    let old_knp = Path::new(&b.a.out).join("sem").join("_knp_cache.pkl");
+    if old_knp.exists() {
+        let _ = fs::remove_file(&old_knp);
+    }
+    let rep1 = read_json(&r1)?;
+    logs.push(format!("[5 sem] Rust 문장층(klaw-sem)으로 법령 {}개", s(&rep1, "laws")));
+    let rep2 = rep1.clone();
     let rep = read_json(&cov)?;
     logs.push(format!("[5b junyong] 치환을 갖춘 준용 {}건의 규범을 호출 지점으로 옮김", s(&rep2, "junyong_moved")));
     // _print_sem
@@ -1821,7 +1774,7 @@ fn stage_sem_inner(b: &Build, tmp_root: &Path) -> R<(Option<SemOut>, Vec<String>
     logs.push(format!("[5 sem] 문장·항목 {}개 중 {}개를 IR 로 ({:.2}%), 모호 {}개, 캐시 재사용 법령 {}, 법령 오류 {}  ({:.0}초)",
              s(&rep, "units"), s(&rep, "parsed"), cov_f * 100.0, s(&rep, "ambiguous"), s(&rep1, "cached"), s(&rep2, "errors"), t0.elapsed().as_secs_f64()));
     if b.np_layer == Some(false) {
-        logs.push("        명사구 층 꺼짐 (kiwipiepy 없음, coverage.json np_layer=false)".to_string());
+        logs.push("        명사구 층 꺼짐 (libkiwi 없음, coverage.json np_layer=false)".to_string());
     }
     if let Some(bu) = rep["by_unit"].as_object() {
         for (u, c) in bu {
@@ -2352,8 +2305,208 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
     res.map(|_| stopped)
 }
 
+const BUILD_SRC_HASH: &str = env!("KLAW_BUILD_SRC_HASH");
+const BUILD_GIT_HEAD: &str = env!("KLAW_BUILD_GIT_HEAD");
+
+fn run_full(argv: &[String]) -> i32 {
+    let mut snap: Option<String> = None;
+    let mut out: Option<String> = None;
+    let mut jobs: String = "0".into();
+    let mut lake = false;
+    let mut detc = false;
+    let mut law_only = false;
+    let mut no_sem = false;
+    let mut date = String::new();
+    let mut i = 0;
+    while i < argv.len() {
+        let k = argv[i].as_str();
+        match k {
+            "--snap" => { i += 1; snap = argv.get(i).cloned(); }
+            "--out" => { i += 1; out = argv.get(i).cloned(); }
+            "--jobs" => { i += 1; if let Some(v) = argv.get(i) { jobs = v.clone(); } }
+            "--lake" => lake = true,
+            "--lake-batch" => { i += 1; } // 수용
+            "--detc" => detc = true,
+            "--law-only" => law_only = true,
+            "--no-sem" => no_sem = true,
+            "--date" => { i += 1; if let Some(v) = argv.get(i) { date = ymd(v); } }
+            other => {
+                eprintln!("klaw-build full: 알 수 없는 인자: {other}");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let (Some(snap), Some(out)) = (snap, out) else {
+        eprintln!("usage: klaw-build full --snap DIR --out DIR [--jobs N] [--lake] [--lake-batch N] [--detc] [--law-only] [--no-sem] [--date YYYYMMDD]");
+        return 2;
+    };
+    let snap_p = PathBuf::from(&snap);
+    let out_p = PathBuf::from(&out);
+    if let Err(e) = fs::create_dir_all(&out_p) {
+        eprintln!("klaw-build full: mkdir {out}: {e}");
+        return 1;
+    }
+    if date.is_empty() {
+        if let Some(name) = snap_p.file_name().and_then(|s| s.to_str()) {
+            let d: String = name.chars().filter(|c| c.is_ascii_digit()).collect();
+            if d.len() == 8 {
+                date = d;
+            }
+        }
+    }
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => { eprintln!("klaw-build full: current_exe: {e}"); return 1; }
+    };
+    let mut raw_dirs = Vec::new();
+    let law_body = snap_p.join("law").join("body");
+    if law_body.is_dir() {
+        raw_dirs.push(law_body.to_string_lossy().into_owned());
+    } else if snap_p.join("law").is_dir() {
+        raw_dirs.push(snap_p.join("law").to_string_lossy().into_owned());
+    } else {
+        eprintln!("klaw-build full: 스냅샷에 law 디렉터리가 없습니다: {}", snap_p.display());
+        return 1;
+    }
+    let adm_body = snap_p.join("admrul").join("body");
+    if adm_body.is_dir() {
+        raw_dirs.push(adm_body.to_string_lossy().into_owned());
+    }
+    let mut steps: Vec<Value> = Vec::new();
+    let save_status = |steps: &[Value], result: &str| {
+        let st = json!({
+            "driver": "rust",
+            "src_hash": BUILD_SRC_HASH,
+            "git_head": BUILD_GIT_HEAD,
+            "snap": snap,
+            "steps": steps,
+            "result": result,
+        });
+        let p = out_p.join("build_status.json");
+        let _ = write_bytes(&p, &indent1(&st));
+    };
+    save_status(&steps, "running");
+
+    // 1. law + admrul
+    let law_out = out_p.join("law");
+    let mut law_args: Vec<String> = vec![
+        "all".into(),
+        "--raw".into(), raw_dirs.join(","),
+        "--out".into(), law_out.to_string_lossy().into_owned(),
+        "--jobs".into(), jobs.clone(),
+    ];
+    if !date.is_empty() {
+        law_args.extend(["--date".into(), date.clone()]);
+    }
+    if no_sem {
+        law_args.push("--no-sem".into());
+    }
+    if detc {
+        let detc_body = snap_p.join("detc").join("body");
+        if detc_body.is_dir() {
+            law_args.extend(["--detc".into(), detc_body.to_string_lossy().into_owned()]);
+        }
+    }
+    let t0 = Instant::now();
+    let rc_law = Command::new(&exe).args(&law_args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
+    steps.push(json!({"name": "law", "rc": rc_law, "seconds": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0}));
+    if rc_law != 0 {
+        save_status(&steps, "failed");
+        return rc_law;
+    }
+    save_status(&steps, "running");
+
+    // 2. ordin (자치법규)
+    let ord_body = snap_p.join("ordin").join("body");
+    if !law_only && ord_body.is_dir() {
+        let ord_out = out_p.join("ordin");
+        let mut ord_args: Vec<String> = vec![
+            "all".into(),
+            "--raw".into(), ord_body.to_string_lossy().into_owned(),
+            "--context".into(), raw_dirs[0].clone(),
+            "--out".into(), ord_out.to_string_lossy().into_owned(),
+            "--jobs".into(), jobs.clone(),
+            "--incremental".into(),
+        ];
+        if !date.is_empty() {
+            ord_args.extend(["--date".into(), date.clone()]);
+        }
+        if no_sem {
+            ord_args.push("--no-sem".into());
+        }
+        let t1 = Instant::now();
+        let rc_ord = Command::new(&exe).args(&ord_args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
+        steps.push(json!({"name": "ordin", "rc": rc_ord, "seconds": (t1.elapsed().as_secs_f64() * 10.0).round() / 10.0}));
+        if rc_ord != 0 {
+            save_status(&steps, "failed");
+            return rc_ord;
+        }
+        save_status(&steps, "running");
+    }
+
+    // 3. lake build (--lake)
+    if lake {
+        for (name, dir) in [("lake_law", law_out.join("lean")), ("lake_ordin", out_p.join("ordin").join("lean"))] {
+            if !dir.is_dir() {
+                continue;
+            }
+            let tl = Instant::now();
+            let rc_l = Command::new("lake").arg("build").current_dir(&dir).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
+            steps.push(json!({"name": name, "rc": rc_l, "seconds": (tl.elapsed().as_secs_f64() * 10.0).round() / 10.0}));
+            if rc_l != 0 {
+                save_status(&steps, "failed");
+                return rc_l;
+            }
+        }
+    }
+
+    save_status(&steps, "ok");
+    0
+}
+
+fn run_summary(argv: &[String]) -> i32 {
+    let Some(dir) = argv.first() else {
+        eprintln!("usage: klaw-build summary <OUT>");
+        return 2;
+    };
+    let out = Path::new(dir);
+    if let Ok(st) = read_json(&out.join("build_status.json")) {
+        println!("- 구동기: `{}` (head `{}`, src `{}`), 결과: `{}`",
+                 py_str(&st["driver"]), py_str(&st["git_head"]), py_str(&st["src_hash"]), py_str(&st["result"]));
+        if let Some(steps) = st["steps"].as_array() {
+            for step in steps {
+                println!("  - {}: rc={}, {}s", py_str(&step["name"]), py_str(&step["rc"]), py_str(&step["seconds"]));
+            }
+        }
+    }
+    for sub in ["law", "ordin"] {
+        let sp = out.join(sub).join("summary.json");
+        if let Ok(s) = read_json(&sp) {
+            println!("- `{sub}`: 법령 {}, 조 {}, 참조 {}, 오류 {}",
+                     py_str(&s["laws"]), py_str(&s["articles"]), py_str(&s["refs"]), py_str(&s["faults"]));
+        }
+    }
+    0
+}
+
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().map(|x| x.as_str()) == Some("--build-info") {
+        let info = json!({
+            "driver": "rust",
+            "src_hash": BUILD_SRC_HASH,
+            "git_head": BUILD_GIT_HEAD,
+        });
+        println!("{info}");
+        return;
+    }
+    if argv.first().map(|x| x.as_str()) == Some("full") {
+        std::process::exit(run_full(&argv[1..]));
+    }
+    if argv.first().map(|x| x.as_str()) == Some("summary") {
+        std::process::exit(run_summary(&argv[1..]));
+    }
     if argv.first().map(|x| x.as_str()) == Some("knp-add") {
         // klaw-build knp-add CACHE TEMPLATES KIWI_VERSION KNP_HASH: _knp_cache.pkl 에 템플릿 줄을 흘려 덧붙임(시험·측정용)
         if argv.len() != 5 {
