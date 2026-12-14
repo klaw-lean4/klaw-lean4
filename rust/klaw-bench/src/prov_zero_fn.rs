@@ -147,10 +147,12 @@ impl DispatchIndex {
     }
 
     fn posting_intersection(&self, needle: &str) -> BTreeSet<u32> {
-        let bgs = char_bigrams(needle);
-        if bgs.is_empty() {
+        let non_ws_chars = needle.chars().filter(|c| !c.is_whitespace()).count();
+        // 2-gram 색인은 공백 제외 2글자 이상부터 생성되므로, 0~1음절 변이는 0-FN 보장을 위해 전체 인덱스에서 출발한다.
+        if non_ws_chars < 2 {
             return (0..self.units.len() as u32).collect();
         }
+        let bgs = char_bigrams(needle);
         let mut lists: Vec<&[u32]> = Vec::with_capacity(bgs.len());
         for bg in &bgs {
             match self.bigram_postings.get(bg) {
@@ -159,12 +161,27 @@ impl DispatchIndex {
             }
         }
         lists.sort_by_key(|l| l.len());
-        let mut acc: BTreeSet<u32> = lists[0].iter().copied().collect();
+        let mut acc: Vec<u32> = lists[0].to_vec();
         for other in &lists[1..] {
-            let oset: BTreeSet<u32> = other.iter().copied().collect();
-            acc.retain(|x| oset.contains(x));
+            let mut merged = Vec::with_capacity(acc.len().min(other.len()));
+            let (mut i, mut j) = (0usize, 0usize);
+            while i < acc.len() && j < other.len() {
+                match acc[i].cmp(&other[j]) {
+                    std::cmp::Ordering::Equal => {
+                        merged.push(acc[i]);
+                        i += 1;
+                        j += 1;
+                    }
+                    std::cmp::Ordering::Less => i += 1,
+                    std::cmp::Ordering::Greater => j += 1,
+                }
+            }
+            acc = merged;
+            if acc.is_empty() {
+                break;
+            }
         }
-        acc
+        acc.into_iter().collect()
     }
 
     /// 0-FN 보수적 후보 집합을 디스패치한다.
@@ -289,7 +306,9 @@ pub fn run_zero_fn_suite(n_units: usize) -> Result<ZeroFnSuiteReport, String> {
     let index = DispatchIndex::build(units);
     let mutations = vec![
         ("kterm:농어촌정비사업", RuleMutation::KtermEdit { term: "농어촌정비사업".into() }),
+        ("kterm:장", RuleMutation::KtermEdit { term: "장".into() }),
         ("knorm:사항이외에는", RuleMutation::KnormEdit { pattern: "사항이외에는".into() }),
+        ("knorm:제", RuleMutation::KnormEdit { pattern: "제".into() }),
         ("tag:mask_0b1000", RuleMutation::TagEdit { req_mask: 0b1000 }),
         ("pred:rule_42", RuleMutation::PredEdit { rule_id: 42 }),
         ("cfg:full_fallback", RuleMutation::CfgEdit),

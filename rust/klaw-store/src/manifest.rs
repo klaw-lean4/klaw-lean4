@@ -160,12 +160,16 @@ pub fn verify_store(store_dir: &Path) -> Result<(StoreManifest, KlawGraph), Stri
         ));
     }
 
-    if let (Some(pf), Some(psha_exp)) = (&m.provenance_file, &m.provenance_sha256) {
-        let pbytes = fs::read(store_dir.join(pf)).map_err(|e| format!("{pf} 읽기 실패: {e}"))?;
-        let psha = sha256_bytes(&pbytes);
-        if &psha != psha_exp {
-            return Err(format!("provenance SHA-256 불일치: expected {psha_exp}, got {psha}"));
+    match (&m.provenance_file, &m.provenance_sha256) {
+        (Some(pf), Some(psha_exp)) => {
+            let pbytes = fs::read(store_dir.join(pf)).map_err(|e| format!("{pf} 읽기 실패: {e}"))?;
+            let psha = sha256_bytes(&pbytes);
+            if &psha != psha_exp {
+                return Err(format!("provenance SHA-256 불일치: expected {psha_exp}, got {psha}"));
+            }
         }
+        (None, None) => {}
+        _ => return Err("매니페스트 provenance_file 과 provenance_sha256 비대칭".into()),
     }
     Ok((m, graph))
 }

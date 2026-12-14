@@ -84,7 +84,9 @@ pub struct KlawGraph {
 
 impl KlawGraph {
     /// 입력 노드·간선을 결정적으로 정렬해 CSR/CSC 그래프를 구축한다.
-    pub fn build(snap_date: &str, mut laws: Vec<LawNode>, mut arts: Vec<ArtNode>, mut edges: Vec<EdgeInput>) -> Self {
+    /// `laws` 재정렬·중복 제거 시 `arts` 의 `law_idx`(입력 `laws` 기준 인덱스)를 정렬 뒤 인덱스로 안전하게 재매핑한다.
+    pub fn build(snap_date: &str, mut laws: Vec<LawNode>, arts: Vec<ArtNode>, mut edges: Vec<EdgeInput>) -> Self {
+        let old_law_ids: Vec<String> = laws.iter().map(|l| l.law_id.clone()).collect();
         laws.sort_by(|a, b| a.law_id.cmp(&b.law_id));
         laws.dedup_by(|a, b| a.law_id == b.law_id);
         let law_idx: HashMap<String, u32> = laws
@@ -160,11 +162,23 @@ impl KlawGraph {
         }
         rev_offsets.push(rev_sources.len() as u32);
 
-        arts.sort_by_key(|a| (a.law_idx, a.jo, a.jo_br, a.ord));
+        let mut remapped_arts = Vec::with_capacity(arts.len());
+        for mut a in arts {
+            if let Some(new_idx) = old_law_ids
+                .get(a.law_idx as usize)
+                .and_then(|lid| law_idx.get(lid))
+                .copied()
+            {
+                a.law_idx = new_idx;
+                remapped_arts.push(a);
+            }
+        }
+        remapped_arts.sort_by_key(|a| (a.law_idx, a.jo, a.jo_br, a.ord));
+        remapped_arts.dedup_by_key(|a| (a.law_idx, a.jo, a.jo_br, a.ord));
         Self {
             snap_date: snap_date.to_string(),
             laws,
-            arts,
+            arts: remapped_arts,
             ext_sentinels,
             fwd_offsets,
             fwd_targets,
@@ -460,7 +474,7 @@ impl KlawGraph {
         if cur != data.len() {
             return Err(format!("klaw.graph 트레일링 바이트: {cur} != {}", data.len()));
         }
-        Ok(Self {
+        let g = Self {
             snap_date,
             laws,
             arts,
@@ -471,7 +485,65 @@ impl KlawGraph {
             rev_offsets,
             rev_sources,
             rev_edge_ids,
-        })
+        };
+        g.validate_invariants()?;
+        Ok(g)
+    }
+
+    /// 역직렬화된 CSR/CSC 그래프의 모든 인덱스·오프셋 불변식을 검증해 손상 파일에서의 슬라이스 패닉을 차단한다.
+    pub fn validate_invariants(&self) -> Result<(), String> {
+        let total_nodes = self
+            .laws
+            .len()
+            .checked_add(self.ext_sentinels.len())
+            .ok_or_else(|| String::from("klaw.graph 노드 수 오버플로"))?;
+        let want_offsets = total_nodes
+            .checked_add(1)
+            .ok_or_else(|| String::from("klaw.graph 오프셋 길이 오버플로"))?;
+        if self.fwd_offsets.len() != want_offsets {
+            return Err(format!(
+                "fwd_offsets 길이 불일치: {} != {}",
+                self.fwd_offsets.len(),
+                want_offsets
+            ));
+        }
+        if self.rev_offsets.len() != want_offsets {
+            return Err(format!(
+                "rev_offsets 길이 불일치: {} != {}",
+                self.rev_offsets.len(),
+                want_offsets
+            ));
+        }
+        if self.fwd_offsets.first().copied() != Some(0) || self.rev_offsets.first().copied() != Some(0) {
+            return Err("CSR/CSC 시작 오프셋이 0이 아닙니다".into());
+        }
+        if self.fwd_offsets.windows(2).any(|w| w[0] > w[1]) {
+            return Err("fwd_offsets 가 단조 비감소가 아닙니다".into());
+        }
+        if self.rev_offsets.windows(2).any(|w| w[0] > w[1]) {
+            return Err("rev_offsets 가 단조 비감소가 아닙니다".into());
+        }
+        let n_edges = self.fwd_targets.len();
+        if *self.fwd_offsets.last().unwrap() as usize != n_edges || self.fwd_meta.len() != n_edges {
+            return Err("fwd_offsets 끝값 또는 fwd_meta 길이가 간선 수와 불일치".into());
+        }
+        let n_rev = self.rev_sources.len();
+        if *self.rev_offsets.last().unwrap() as usize != n_rev || self.rev_edge_ids.len() != n_rev {
+            return Err("rev_offsets 끝값 또는 rev_edge_ids 길이가 역간선 수와 불일치".into());
+        }
+        if self.fwd_targets.iter().any(|&v| v as usize >= total_nodes) {
+            return Err("fwd_targets 에 범위를 벗어난 노드 인덱스가 있습니다".into());
+        }
+        if self.rev_sources.iter().any(|&u| u as usize >= total_nodes) {
+            return Err("rev_sources 에 범위를 벗어난 노드 인덱스가 있습니다".into());
+        }
+        if self.rev_edge_ids.iter().any(|&eid| eid as usize >= n_edges) {
+            return Err("rev_edge_ids 에 범위를 벗어난 간선 인덱스가 있습니다".into());
+        }
+        if self.arts.iter().any(|a| a.law_idx as usize >= self.laws.len()) {
+            return Err("arts 에 범위를 벗어난 law_idx 가 있습니다".into());
+        }
+        Ok(())
     }
 
     pub fn sha256_hex(&self) -> String {
@@ -598,5 +670,46 @@ mod tests {
 
         let doms = dec.dominators(a);
         assert_eq!(doms.get(&c), Some(&a));
+    }
+
+    #[test]
+    fn build_remaps_art_law_idx_across_unsorted_and_duplicate_laws() {
+        let laws = vec![
+            LawNode { law_id: "법률:900".into(), name: "후순위법".into(), kind: "법률".into(), mst: "1".into(), effective: "20260101".into() },
+            LawNode { law_id: "법률:100".into(), name: "선순위법".into(), kind: "법률".into(), mst: "2".into(), effective: "20260101".into() },
+            LawNode { law_id: "법률:900".into(), name: "후순위법중복".into(), kind: "법률".into(), mst: "1".into(), effective: "20260101".into() },
+        ];
+        // 입력 시점 인덱스: 0 -> 법률:900 (제9조), 1 -> 법률:100 (제1조), 2 -> 법률:900 중복 (제9조의2)
+        let arts = vec![
+            ArtNode { law_idx: 0, jo: 9, jo_br: 0, ord: 0 },
+            ArtNode { law_idx: 1, jo: 1, jo_br: 0, ord: 0 },
+            ArtNode { law_idx: 2, jo: 9, jo_br: 2, ord: 0 },
+        ];
+        let g = KlawGraph::build("2026-12-14", laws, arts, vec![]);
+        assert_eq!(g.laws.len(), 2);
+        let idx_100 = g.find_law_idx("법률:100").unwrap();
+        let idx_900 = g.find_law_idx("법률:900").unwrap();
+        assert_eq!(idx_100, 0);
+        assert_eq!(idx_900, 1);
+        assert_eq!(
+            g.arts,
+            vec![
+                ArtNode { law_idx: idx_100, jo: 1, jo_br: 0, ord: 0 },
+                ArtNode { law_idx: idx_900, jo: 9, jo_br: 0, ord: 0 },
+                ArtNode { law_idx: idx_900, jo: 9, jo_br: 2, ord: 0 },
+            ]
+        );
+    }
+
+    #[test]
+    fn from_bytes_rejects_corrupted_csr_invariants() {
+        let mut bad = sample_graph();
+        bad.fwd_targets[0] = 9999;
+        let bytes = bad.to_bytes();
+        assert!(KlawGraph::from_bytes(&bytes).is_err());
+
+        let mut bad_off = sample_graph();
+        bad_off.fwd_offsets.pop();
+        assert!(KlawGraph::from_bytes(&bad_off.to_bytes()).is_err());
     }
 }

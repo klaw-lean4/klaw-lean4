@@ -5,7 +5,8 @@
 -- norm_ir: 13축 정규 키 기반 규범·수치·정의·기한 레코드
 -- ============================================================
 CREATE TABLE IF NOT EXISTS norm_ir (
-  norm_key   bytea NOT NULL,            -- 16바이트 128-bit NormKey
+  norm_key   bytea NOT NULL            -- 16바이트 128-bit NormKey
+             CHECK (octet_length(norm_key) = 16),
   mst        text NOT NULL REFERENCES law_version(mst) ON DELETE CASCADE,
   law_id     text NOT NULL REFERENCES law(law_id),
   part       text NOT NULL DEFAULT '본칙',
