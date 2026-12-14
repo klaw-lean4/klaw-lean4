@@ -10,8 +10,12 @@
 //! - `guide-check [--root <dir>] [--write] [--check-pdf] [--strict] [--affected [BASE]]`
 //! - `guide-build [--root <dir>] [--lang ko|en] [--out <dir>] [--md-only]`
 //! - `mention-audit --repo <owner/repo> [--since <iso>] [--format table|json]`
+//! - `corpus-summary OUT [--export DIR]`
+//! - `compare-build OLD_OUT NEW_OUT`
 
 mod commit_authors;
+mod compare_build;
+mod corpus_summary;
 mod guide_build;
 mod guide_check;
 mod mention_audit;
@@ -38,7 +42,9 @@ fn usage() {
            site-data [--root <dir>] [--commit <sha>] [--check]\n\
            guide-check [--root <dir>] [--write] [--check-pdf] [--strict] [--affected [BASE]]\n\
            guide-build [--root <dir>] [--lang ko|en] [--out <dir>] [--md-only]\n\
-           mention-audit --repo <owner/repo> [--since <iso>] [--format table|json]"
+           mention-audit --repo <owner/repo> [--since <iso>] [--format table|json]\n\
+           corpus-summary OUT [--export DIR]\n\
+           compare-build OLD_OUT NEW_OUT"
     );
 }
 
@@ -60,6 +66,8 @@ fn main() -> ExitCode {
         "guide-check" => guide_check::run(rest),
         "guide-build" => guide_build::run(rest),
         "mention-audit" => mention_audit::run(rest),
+        "corpus-summary" => corpus_summary::run(rest),
+        "compare-build" => compare_build::run(rest),
         "-h" | "--help" => {
             usage();
             0

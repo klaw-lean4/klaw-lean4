@@ -20,7 +20,7 @@
 
 - [ ] 스킬 폴더의 파일 <N>개를 모두 끝까지 읽었다
 - [ ] 명령 실행, 외부로 보내기, 비밀 읽기, 권한 넓히기, 숨은 지시, 실행 파일이 없다 (`vet-skill` "찾을 것")
-- [ ] `python3 -I scripts/skill_check.py` → `SKILL CHECK OK`
+- [ ] `./rust/target/release/klaw-tools skill-check` → `SKILL CHECK OK`
 - [ ] `.claude/skills/README.md` 목록 표에 한 줄을 더했다
 - [ ] 가져온 스킬이면 `THIRD_PARTY_NOTICES.md`에 한 줄을 더했다
 
