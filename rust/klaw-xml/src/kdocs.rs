@@ -158,7 +158,7 @@ fn rx() -> &'static Rx {
         split_branch: Regex::new(r"(제\s?\d+조의)\s+(\d{1,2}(?:제\d|\s?(?:에|및|와|의|ㆍ|·|,|\))))").unwrap(),
         trty_art: Regex::new(r"(?m)^[ \t]*제\s*(\d{1,3})\s*조(?:의\s*(\d{1,2}))?(?:\s*\[[^\]]*\]|\s*\([^)]*\))?[ \t]*").unwrap(),
         trty_para: Regex::new(r"(?m)^[ \t]*(\d{1,2})\.\s+").unwrap(),
-        trty_item: Regex::new(r"(?m)^[ \t]*(?:[가-하]\.|\([a-z가-하]\)|\(\d{1,2}\)|[a-z]\))\s+").unwrap(),
+        trty_item: Regex::new(r"(?m)^[ \t]*(?:[가-하]\.|\([a-zA-Z가-하]\)|\(\d{1,2}\)|[a-zA-Z]\))\s+").unwrap(),
         trty_sub: Regex::new(r"(?m)^[ \t]*\((\d{1,2}|[ivxIVX]{1,4})\)\s+").unwrap(),
         fam_tail: Regex::new(r"(?:시행령|시행규칙)$").unwrap(),
         fam_space: Regex::new(r"\s+").unwrap(),
