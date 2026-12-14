@@ -1035,9 +1035,10 @@ def _worker(job):
         st["local_reserve"] = dict(lr)
         st["qty_drop"] = QTY_DROPPED - q0
         st["examples"] = dict(st["examples"])
-        return law["id"], st, recs, cached, None, _knp.pop_new_templates()
+        _knp.flush()  # 이 법령에서 새로 계산한 명사구를 공유 캐시에 한 트랜잭션으로 (#244)
+        return law["id"], st, recs, cached, None
     except Exception as e:  # 한 법령의 실패가 전체를 멈추지 않게. 실패도 결과다.
-        return law["id"], None, ([], [], [], [], []), False, f"{type(e).__name__}: {e}", None
+        return law["id"], None, ([], [], [], [], []), False, f"{type(e).__name__}: {e}"
 
 _REC_NAME_RX = re.compile(r"[0-9A-Za-z_.-]{1,120}")
 
@@ -1052,13 +1053,13 @@ def _worker_disk(job):
     law, out, ctx, rec_path, ver_key = job[:5]
     sig = job[5] if len(job) > 5 else None
     pre = job[6] if len(job) > 6 else None  # ksem-front 가 미리 분석한 파일
-    lid, st, recs, cached, err, new_knp = _worker((law, out, ctx, sig, pre))
+    lid, st, recs, cached, err = _worker((law, out, ctx, sig, pre))
     if err is None:
         tmp = f"{rec_path}.{os.getpid()}.tmp"
         with open(tmp, "wb") as f:
             pickle.dump((ver_key, law["sha256"], _ctx_sig(ctx), st, recs), f, protocol=pickle.HIGHEST_PROTOCOL)
         os.replace(tmp, rec_path)
-    return lid, cached, err, new_knp
+    return lid, cached, err
 
 def _load_rec(rec_path, ver_key):
     with open(rec_path, "rb") as f:
@@ -1275,25 +1276,28 @@ def _knp_templates(path, keep_new):
                 keep_new[k] = r["res"]
 
 def _knp_rows(texts):
-    """명사구 층 표(klaw-rec --knp) 줄과 새 템플릿. law_records 가 쓰는 것만: ok, truncated, heads, keys."""
+    """명사구 층 표(klaw-rec --knp) 줄. law_records 가 쓰는 것만: ok, truncated, heads, keys."""
     rows = []
     for t in texts:
         na = _knp.analyze(t)
         rows.append({"text": t, "ok": na["ok"], "truncated": na["truncated"], "heads": na["heads"],
                      "keys": sorted({_knp.np_key(x) for x in na["readings"]}) if na["ok"] else []})
-    return rows, _knp.pop_new_templates()
+    _knp.flush()
+    return rows, {}
 
 def knp_table(texts, path, jobs=None):
-    """명사구 층 표(klaw-rec·klaw-sem 의 --knp)를 path 에 쓴다. texts 마다 knp.analyze 를 kiwipiepy 로 돌린다(새 템플릿은 버림).
-    결과는 템플릿 캐시와 무관하므로 디스크 캐시를 먼저 읽어 빠르게 한다."""
-    _knp.load_disk_cache(os.path.join(os.path.dirname(path), "_knp_cache.pkl"))
-    chunks = [texts[i: i + 64] for i in range(0, len(texts), 64)]
-    if len(chunks) > 1 and jobs != 1:
-        _knp.kiwi()
-        with Pool(min(jobs or (os.cpu_count() or 4), len(chunks))) as pool:
-            outs = list(pool.imap(_knp_rows, chunks))
-    else:
-        outs = [_knp_rows(c) for c in chunks]
+    """명사구 층 표(klaw-rec·klaw-sem 의 --knp)를 path 에 쓴다. texts 마다 knp.analyze 를 kiwipiepy 로 돌린다."""
+    _knp.open_store()
+    try:
+        chunks = [texts[i: i + 64] for i in range(0, len(texts), 64)]
+        if len(chunks) > 1 and jobs != 1:
+            _knp.kiwi()
+            with Pool(min(jobs or (os.cpu_count() or 4), len(chunks))) as pool:
+                outs = list(pool.imap(_knp_rows, chunks))
+        else:
+            outs = [_knp_rows(c) for c in chunks]
+    finally:
+        _knp.close_store()
     with open(path, "w", encoding="utf-8") as fo:
         for rows, _ in outs:
             for r in rows:
@@ -1314,16 +1318,10 @@ def _rec_index_load(rec_index_path, rec_ver_key):
     return {}
 
 def knp_cache_add(out, tpl_path):
-    """klaw-rec·klaw-sem --knp-templates 의 줄을 _knp_cache.pkl 에 더한다(run_sem 끝의 save_disk_cache 와 같음)."""
-    if not _knp.available():
-        return
-    knp_cache_path = os.path.join(out, "sem", "_knp_cache.pkl")
-    _knp.load_disk_cache(knp_cache_path)
-    new_knp_all = {}
-    if os.path.exists(tpl_path):
-        _knp_templates(tpl_path, new_knp_all)
-    if new_knp_all:
-        _knp.save_disk_cache(knp_cache_path, new_knp_all)
+    """예전 출력별 _knp_cache.pkl 이 남아 있으면 지운다(#244 공유 저장소로 옮김)."""
+    old_knp_cache = os.path.join(out, "sem", "_knp_cache.pkl")
+    if os.path.exists(old_knp_cache):
+        os.remove(old_knp_cache)
 
 def sem_caches_rust(laws, out, chains_path, sem_bin, rec_bin, base_args, all_texts, tmp, jobs=None, todo_path=None, ord_deleg_paths=None):
     """klaw-sem 모드(#180)에서 명사구 층을 kiwipiepy 로 돌릴 때(libkiwi 를 못 씀): 파이썬 run_sem 이 남기는 _knp_cache.pkl 을
@@ -1334,10 +1332,6 @@ def sem_caches_rust(laws, out, chains_path, sem_bin, rec_bin, base_args, all_tex
     - S1 은 kiwipiepy 로 분석해 새 템플릿을 남기고(파이썬 작업자와 같음), 나머지 글(레코드 캐시 법령, 준용 치환 뒤)은 표에만 넣는다.
     법령별 레코드 캐시(sem/_rec)는 klaw-sem 최종 실행(--rec-ver --rec-todo)이 쓴다."""
     import subprocess
-    def run(cmd):
-        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        if r.returncode != 0:
-            raise RuntimeError(f"{os.path.basename(cmd[0])} 실패 (rc {r.returncode}): {r.stderr[-3000:]}")
     def dump(path, rows):
         with open(path, "w", encoding="utf-8") as fo:
             for l in rows:
@@ -1382,30 +1376,23 @@ def sem_caches_rust(laws, out, chains_path, sem_bin, rec_bin, base_args, all_tex
         with open(cp, encoding="utf-8") as fh:
             s1.update(json.loads(x) for x in fh)
     kp = os.path.join(tmp, "knp.jsonl")
-    new_knp_all = {}
-    rest = sorted(set(all_texts) - s1)
+    texts = sorted(set(all_texts))
     rows_all = []
-    for texts, keep in ((sorted(s1), True), (rest, False)):
+    _knp.open_store()
+    try:
         chunks = [texts[i: i + 64] for i in range(0, len(texts), 64)]
-        if not chunks:
-            continue
-        if len(chunks) > 1 and jobs != 1:
-            _knp.kiwi()
-            with Pool(min(jobs or (os.cpu_count() or 4), len(chunks))) as pool:
-                outs = list(pool.imap(_knp_rows, chunks))
-        else:
-            n0 = set(_knp._TEMPLATE_CACHE)
-            outs = [_knp_rows(c) for c in chunks]
-            if not keep:  # 이 프로세스 캐시에 새로 든 템플릿은 저장 대상이 아니다
-                for k in set(_knp._TEMPLATE_CACHE) - n0:
-                    del _knp._TEMPLATE_CACHE[k]
-        for rows, nt in outs:
-            rows_all += rows
-            if keep and nt:
-                new_knp_all.update(nt)
+        if chunks:
+            if len(chunks) > 1 and jobs != 1:
+                _knp.kiwi()
+                with Pool(min(jobs or (os.cpu_count() or 4), len(chunks))) as pool:
+                    outs = list(pool.imap(_knp_rows, chunks))
+            else:
+                outs = [_knp_rows(c) for c in chunks]
+            for rows, _ in outs:
+                rows_all += rows
+    finally:
+        _knp.close_store()
     dump(kp, rows_all)
-    if new_knp_all:
-        _knp.save_disk_cache(knp_cache_path, new_knp_all)
     return kp
 
 _COUNTER_STATS = ("unit", "level", "mod", "rule", "fail", "tail", "at", "tags", "expired")
@@ -1438,7 +1425,9 @@ def _run_sem_rec(laws, out, jobs, chains, rec_bin, front, tmp, ord_deleg=None, o
     for f in glob.glob(os.path.join(sd, "*.jsonl")):
         os.remove(f)
     os.makedirs(tmp, exist_ok=True)
-    knp_cache_path = os.path.join(sem_dir, "_knp_cache.pkl")
+    old_knp_cache = os.path.join(sem_dir, "_knp_cache.pkl")
+    if os.path.exists(old_knp_cache):
+        os.remove(old_knp_cache)
     old_rec_cache = os.path.join(sem_dir, "_rec_cache.pkl")  # 옛 단일 파일은 지운다(run_sem 과 같음)
     if os.path.exists(old_rec_cache):
         os.remove(old_rec_cache)
@@ -1447,7 +1436,7 @@ def _run_sem_rec(laws, out, jobs, chains, rec_bin, front, tmp, ord_deleg=None, o
     rec_index_path = os.path.join(sem_dir, "_rec_index.pkl")
     np_avail = _knp.available()
     if np_avail:
-        _knp.load_disk_cache(knp_cache_path)
+        _knp.open_store()
     rec_ver_key = (VERSION, REC_VERSION, np_avail)
     rec_index = _rec_index_load(rec_index_path, rec_ver_key)
     cached_flag, todo, errors = {}, [], {}
@@ -1546,18 +1535,8 @@ def _run_sem_rec(laws, out, jobs, chains, rec_bin, front, tmp, ord_deleg=None, o
                     outs = list(pool.imap(_knp_rows, chunks))
             else:
                 outs = [_knp_rows(c) for c in chunks]
-                if not keep:  # 이 프로세스의 캐시에 남은 템플릿은 저장하지 않는다
-                    for k in list(_knp._NEW_TEMPLATES):
-                        _knp._TEMPLATE_CACHE.pop(k, None)
-            for rows, nt in outs:
+            for rows, _ in outs:
                 rows_all += rows
-                if keep and nt:
-                    new_knp_all.update(nt)
-            if keep and not (len(chunks) > 1 and jobs != 1):
-                nt = _knp.pop_new_templates()
-                if nt:
-                    new_knp_all.update(nt)
-            _knp.pop_new_templates()
         kp = os.path.join(tmp, "knp.jsonl")
         with open(kp, "w", encoding="utf-8") as fo:
             for r in rows_all:
@@ -1569,8 +1548,6 @@ def _run_sem_rec(laws, out, jobs, chains, rec_bin, front, tmp, ord_deleg=None, o
         json.dump(sorted({str(l["id"]) for l, _, _, _ in todo}), fo, ensure_ascii=False)
     rec_args = ["--rec-dir", rec_dir, "--rec-ver", rec_ver_json(), "--rec-ids", ids_p]
     run(base + ["--laws", laws_p, "--shards", sd, "--out", recs_p] + knp_args + rec_args)
-    if kiwi_args:
-        _knp_templates(tpl_p, new_knp_all)
     print(f"[5 sem] Rust 레코드 추출(klaw-rec)로 법령 {len(live)}개")
     # 4. 통계 합치기와 레코드 캐시 (absorb 와 같은 차례)
     total = new_stats()
@@ -1609,8 +1586,8 @@ def _run_sem_rec(laws, out, jobs, chains, rec_bin, front, tmp, ord_deleg=None, o
                 elif lid in new_index:
                     new_index.pop(lid, None)
                     rec_dirty = True
-    if new_knp_all:
-        _knp.save_disk_cache(knp_cache_path, new_knp_all)
+    if np_avail:
+        _knp.close_store()
     if rec_dirty:
         try:
             tmp_rc = f"{rec_index_path}.{os.getpid()}.tmp"
@@ -1635,7 +1612,10 @@ def run_sem(laws, out, jobs=None, chains=None, front=None, front_dir=None, rec=N
     os.makedirs(sd, exist_ok=True)
     for f in glob.glob(os.path.join(sd, "*.jsonl")):
         os.remove(f)
-    knp_cache_path = os.path.join(sem_dir, "_knp_cache.pkl")
+    # 명사구 캐시는 출력 디렉터리 밖의 공유 저장소 하나에 둔다 (#244). 예전 출력별 pickle 은 옮기지 않고 지운다.
+    old_knp_cache = os.path.join(sem_dir, "_knp_cache.pkl")
+    if os.path.exists(old_knp_cache):
+        os.remove(old_knp_cache)
     # 레코드 캐시 (#180): 법령마다 sem/_rec/<법령>.pkl 하나, 주 프로세스는 색인(법령 → 원문 해시, 문맥 서명)만 쥔다.
     # 예전에는 모든 법령의 레코드를 담은 _rec_cache.pkl 하나를 통째로 읽고 다시 써서, 주 프로세스가 말뭉치 전체의
     # 레코드를 쥐었다(#178 측정: sem 단계에서 주 프로세스 +7.3GB). 옛 파일은 옮기지 않고 지운다. 무거운 문장 분석은
@@ -1648,7 +1628,7 @@ def run_sem(laws, out, jobs=None, chains=None, front=None, front_dir=None, rec=N
     rec_index_path = os.path.join(sem_dir, "_rec_index.pkl")
     np_avail = _knp.available()
     if np_avail:
-        _knp.load_disk_cache(knp_cache_path)
+        _knp.open_store()
     rec_ver_key = (VERSION, REC_VERSION, np_avail)
     rec_index = {}
     try:
@@ -1726,13 +1706,10 @@ def run_sem(laws, out, jobs=None, chains=None, front=None, front_dir=None, rec=N
             _front_run(front, need, front_dir, jobs)
             pre = {l["id"]: os.path.join(front_dir, f"{l['id']}.jsonl") for l in need}
         print(f"[5 sem] Rust 문장 앞단(ksem-front)으로 법령 {len(need)}개 분석")
-    new_knp_all = {}
     todo_arts = sum(len(l["articles"]) for l, *_ in todo)
     if todo and (len(todo) == 1 or jobs == 1 or (len(todo) <= 8 and todo_arts < 80)):
         for l, out_d, ctx, volatile, sig in todo:
-            lid, cached, err, new_knp = _worker_disk((l, out_d, ctx, _rec_path(rec_dir, l["id"]), rec_ver_key, sig, pre.get(l["id"])))
-            if new_knp:
-                new_knp_all.update(new_knp)
+            lid, cached, err = _worker_disk((l, out_d, ctx, _rec_path(rec_dir, l["id"]), rec_ver_key, sig, pre.get(l["id"])))
             if err:
                 errors[lid] = err
                 continue
@@ -1754,9 +1731,7 @@ def run_sem(laws, out, jobs=None, chains=None, front=None, front_dir=None, rec=N
         jobs_iter = ((l, out_d, ctx, _rec_path(rec_dir, l["id"]), rec_ver_key, sig, pre.get(l["id"])) for l, out_d, ctx, _, sig in todo_sorted)
         chunk = 1 if len(todo_sorted) <= n_workers * 8 else max(1, min(4, len(todo_sorted) // (n_workers * 4) or 1))
         with Pool(n_workers) as pool:
-            for lid, cached, err, new_knp in pool.imap_unordered(_worker_disk, jobs_iter, chunksize=chunk):
-                if new_knp:
-                    new_knp_all.update(new_knp)
+            for lid, cached, err in pool.imap_unordered(_worker_disk, jobs_iter, chunksize=chunk):
                 if err:
                     errors[lid] = err
                     continue
@@ -1776,8 +1751,8 @@ def run_sem(laws, out, jobs=None, chains=None, front=None, front_dir=None, rec=N
 
     for f in files.values():
         f.close()
-    if new_knp_all:
-        _knp.save_disk_cache(knp_cache_path, new_knp_all)
+    if np_avail:
+        _knp.close_store()
     if rec_dirty:
         try:
             tmp_rc = f"{rec_index_path}.{os.getpid()}.tmp"

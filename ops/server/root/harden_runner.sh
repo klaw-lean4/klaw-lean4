@@ -4,11 +4,13 @@
 #   harden_runner.sh [--mem 8G] [--dry-run] [--uninstall] [--no-restart]
 #
 # - 대상: /etc/systemd/system/actions.runner.*.service (runner 의 svc.sh 가 만든 유닛). 이름과 계정은 유닛에서 읽는다.
-# - 덧붙이는 것(drop-in 50-klaw-runner.conf):
+# - 덧붙이는 것(drop-in 50-klaw-runner.conf, 60-elan-path.conf):
 #     MemoryMax/MemorySwapMax  runner 와 그 작업 단계 전체의 상한. 무거운 일은 작업 안에서 klaw-queue 가
 #                              따로 상한을 건다(사용자 scope 로 옮겨 가므로 이 상한에 들지 않음).
 #     NoNewPrivileges, PrivateTmp, ProtectSystem=full, ProtectKernel*, ProtectControlGroups=no(klaw-queue 가
 #     사용자 scope 를 만들어야 함)
+#     60-elan-path.conf  runner 유닛 PATH 에 elan 을 넣는다. 유닛은 로그인 셸이 아니라 elan 이
+#                        PATH 에 없을 수 있고, 그러면 lake 를 못 찾아 코퍼스 빌드가 깨진다 (#353).
 # - runner 가 작업을 돌리는 중이면(Runner.Worker) 다시 띄우지 않고 멈춘다. 돌고 있는 일은 죽이지 않는다.
 # - runner 계정이 관리자·docker·adm 무리에 들어 있으면 경고한다(공개 저장소의 작업이 root 와 같은 힘을 갖게 됨).
 set -euo pipefail
@@ -48,8 +50,8 @@ for path in "${units[@]}"; do
   fi
 
   if [ "$UNINSTALL" = 1 ]; then
-    [ "$DRY" = 1 ] && { echo "(dry-run) $conf 지움"; continue; }
-    rm -f "$conf"
+    [ "$DRY" = 1 ] && { echo "(dry-run) $conf, 60-elan-path.conf 지움"; continue; }
+    rm -f "$conf" "$dropdir/60-elan-path.conf"
   else
     body="# #161 runner 상한과 권한 제한 (ops/server/root/harden_runner.sh 가 만듦)
 [Service]
@@ -66,9 +68,19 @@ ProtectKernelLogs=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 "
-    if [ "$DRY" = 1 ]; then echo "(dry-run) $conf:"; echo "$body"; continue; fi
+    if [ "$DRY" = 1 ]; then echo "(dry-run) $conf:"; echo "$body"; [ -n "$user" ] && echo "(dry-run) $dropdir/60-elan-path.conf (PATH + elan)"; continue; fi
     install -d "$dropdir"
     printf '%s' "$body" > "$conf"
+    # #353 runner 유닛은 로그인 셸이 아니라 elan 이 PATH 에 없을 수 있다. 상시로 넣어 둔다.
+    if [ -n "$user" ]; then
+      home=$(getent passwd "$user" | cut -d: -f6 || true)
+      if [ -n "$home" ]; then
+        {
+          echo "[Service]"
+          echo "Environment=PATH=$home/.elan/bin:$home/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
+        } > "$dropdir/60-elan-path.conf"
+      fi
+    fi
   fi
 
   systemctl daemon-reload

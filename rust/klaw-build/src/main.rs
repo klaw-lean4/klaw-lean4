@@ -718,7 +718,7 @@ fn outputs_ready(out: &Path, no_sem: bool, no_lean: bool) -> bool {
     if !(ex("summary.json") && ex("faults.jsonl")) {
         return false;
     }
-    for f in ["brackets.jsonl", "equiv.jsonl", "caps.jsonl", "amend_impact.jsonl", "quorum.jsonl"] {
+    for f in ["brackets.jsonl", "equiv.jsonl", "caps.jsonl", "surcharges.jsonl", "amend_impact.jsonl", "quorum.jsonl"] {
         if !ex(f) {
             return false;
         }
@@ -1495,13 +1495,18 @@ fn stage_tables_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
     let laws_p = b.laws_p();
     let out_s = b.a.out.clone();
     let date_s = b.a.date.clone();
+    let eff_date = if date_s.is_empty() { path_date(&b.a.raw) } else { date_s.clone() };
     let no_lean = b.a.no_lean;
     let jobs_s = b.jobs_s();
     let tables_bin = b.env.bin("klaw-tables").to_string();
     let num_bin = b.env.bin("klaw-num").to_string();
+    let hours_files_p = b.out.join(".hours_files.tmp");
+    let hours_files_s = hours_files_p.to_string_lossy().into_owned();
+    let files_body: String = b.all_files().into_iter().map(|f| format!("{f}\n")).collect();
+    fs::write(&hours_files_p, files_body).map_err(e("write .hours_files.tmp"))?;
 
-    // 5개 독립 Rust 테이블 분석(run, caps, deleg, amend, quorum)을 동시에 실행한다.
-    let (r_run, r_caps, r_deleg, r_amend, r_quorum): (R<Value>, R<Value>, R<Value>, R<Value>, R<Value>) =
+    // 8개 독립 테이블 분석(run, caps, deleg, surch, limit, amend, quorum, hours)을 동시에 실행한다.
+    let (r_run, r_caps, r_deleg, r_surch, r_limit, r_amend, r_quorum, r_hours): (R<Value>, R<Value>, R<Value>, R<Value>, R<Value>, R<Value>, R<Value>, R<Value>) =
         std::thread::scope(|sc| {
             let h_run = sc.spawn(|| {
                 let mut cmd = vec![tables_bin.as_str(), "run", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
@@ -1518,6 +1523,16 @@ fn stage_tables_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
                 if no_lean { cmd.push("--no-lean"); }
                 serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables deleg"))
             });
+            let h_surch = sc.spawn(|| {
+                let mut cmd = vec![tables_bin.as_str(), "surch", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
+                if no_lean { cmd.push("--no-lean"); }
+                serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables surch"))
+            });
+            let h_limit = sc.spawn(|| {
+                let mut cmd = vec![tables_bin.as_str(), "limit", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
+                if no_lean { cmd.push("--no-lean"); }
+                serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables limit"))
+            });
             let h_amend = sc.spawn(|| {
                 let mut cmd = vec![tables_bin.as_str(), "amend", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
                 if no_lean { cmd.push("--no-lean"); }
@@ -1529,20 +1544,33 @@ fn stage_tables_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
                 if no_lean { cmd.push("--no-lean"); }
                 serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables quorum"))
             });
+            let h_hours = sc.spawn(|| {
+                let mut cmd = vec![tables_bin.as_str(), "hours", "--laws", &laws_p, "--out", &out_s,
+                                   "--date", &eff_date, "--files-list", &hours_files_s, "--jobs", &jobs_s];
+                if no_lean { cmd.push("--no-lean"); }
+                serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables hours"))
+            });
             (
                 h_run.join().unwrap_or_else(|_| Err("klaw-tables run thread panicked".into())),
                 h_caps.join().unwrap_or_else(|_| Err("klaw-num caps thread panicked".into())),
                 h_deleg.join().unwrap_or_else(|_| Err("klaw-tables deleg thread panicked".into())),
+                h_surch.join().unwrap_or_else(|_| Err("klaw-tables surch thread panicked".into())),
+                h_limit.join().unwrap_or_else(|_| Err("klaw-tables limit thread panicked".into())),
                 h_amend.join().unwrap_or_else(|_| Err("klaw-tables amend thread panicked".into())),
                 h_quorum.join().unwrap_or_else(|_| Err("klaw-tables quorum thread panicked".into())),
+                h_hours.join().unwrap_or_else(|_| Err("klaw-tables hours thread panicked".into())),
             )
         });
+    let _ = fs::remove_file(&hours_files_p);
 
     let sres = r_run?;
     let c = r_caps?;
     let deleg = r_deleg?;
+    let surch = r_surch?;
+    let limit = r_limit?;
     let am = r_amend?;
     let quorum = r_quorum?;
+    let hours = r_hours?;
 
     let mut mods = Vec::new();
     let mut logs = Vec::new();
@@ -1570,6 +1598,12 @@ fn stage_tables_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
     push_mods(&mut mods, &deleg["mods"]);
     logs.push(s(&deleg, "line"));
 
+    push_mods(&mut mods, &surch["mods"]);
+    logs.push(s(&surch, "line"));
+
+    push_mods(&mut mods, &limit["mods"]);
+    logs.push(s(&limit, "line"));
+
     push_mods(&mut mods, &sres["mmods"]);
     let m = &sres["mirror"];
     logs.push(format!("[4d mirror] 국세 대응 조문 {}개 · 값 {}개 대조, 어긋남 {} ({}개 조문, 일몰 지남 {}, 대응 없음 {})",
@@ -1582,6 +1616,9 @@ fn stage_tables_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
 
     push_mods(&mut mods, &quorum["mods"]);
     logs.push(s(&quorum, "line"));
+
+    push_mods(&mut mods, &hours["mods"]);
+    logs.push(s(&hours, "line"));
 
     let tst = &sres["tax"];
     let tg: Vec<String> = sres["tax_grades"].as_array().cloned().unwrap_or_default().iter().map(|x| format!("{} {}", py_str(&x[0]), py_str(&x[1]))).collect();
@@ -1678,12 +1715,14 @@ fn stage_sem_inner(b: &Build, tmp_root: &Path) -> R<(Option<SemOut>, Vec<String>
         let mut c = base.clone();
         c.extend(ka.iter().cloned());
         c.extend(rec_ver.iter().cloned());
-        c.extend(["--knp-templates".into(), ps(&tp), "--chains-out".into(), ps(&chp)]);
+        c.extend(["--chains-out".into(), ps(&chp)]);
         tail(&mut c, &r1);
         run(&c.iter().map(|x| x.as_str()).collect::<Vec<_>>())?;
-        // 다시 분석한 법령에서 부른 글의 템플릿을 _knp_cache.pkl 에 더한다: 옛 피클은 흘려 옮기고 열쇠만 쥔다(knpcache.rs)
-        let ver = vec![py_str(b.env.pv("kiwi_version")), py_str(b.env.pv("knp_hash"))];
-        knpcache::add(&Path::new(&b.a.out).join("sem").join("_knp_cache.pkl"), &tp, &ver).map_err(e("_knp_cache.pkl"))?;
+        // 예전 출력별 _knp_cache.pkl 이 남아 있으면 지운다(#244 공유 SQLite 저장소로 옮김).
+        let old_knp = Path::new(&b.a.out).join("sem").join("_knp_cache.pkl");
+        if old_knp.exists() {
+            let _ = fs::remove_file(&old_knp);
+        }
         let rep1 = read_json(&r1)?;
         logs.push(format!("[5 sem] Rust 문장층(klaw-sem)으로 법령 {}개", s(&rep1, "laws")));
         (rep1.clone(), rep1)

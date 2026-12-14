@@ -1,0 +1,675 @@
+//! 국가법령정보센터(open.law.go.kr) 법령정보 지식베이스 Open API 클라이언트 (#368).
+//!
+//! - 인증키(`OC`)는 환경변수 또는 CLI 인자로만 받으며 모든 오류/로그 문자열에서 `<REDACTED>`로 마스킹한다.
+//! - 기본 속도 제한(`rps`)과 429/5xx 지수 백오프 재시도를 지원한다.
+//! - JSON 응답의 단일 객체/배열 혼재 특성 및 XML 응답 폴백을 모두 처리한다.
+use crate::model::{ArticleRelation, DailyTerm, LegalTerm, TermRelation};
+use quick_xml::events::Event;
+use quick_xml::Reader;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+pub const DEFAULT_BASE_URL: &str = "https://www.law.go.kr/DRF";
+
+/// RFC 3986 percent-encoding (UTF-8 한글 질의어 안전 인코딩).
+pub fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => {
+                out.push('%');
+                out.push_str(&format!("{b:02X}"));
+            }
+        }
+    }
+    out
+}
+
+/// 법령정보 지식베이스 동기 HTTP 클라이언트.
+pub struct KbClient {
+    base_url: String,
+    oc: String,
+    min_interval: Duration,
+    last_req: Option<Instant>,
+    max_retries: u32,
+    agent: ureq::Agent,
+}
+
+impl KbClient {
+    pub fn new(base_url: &str, oc: String, rps: f64, timeout_sec: u64) -> Self {
+        let clamped_rps = if rps.is_finite() && rps > 0.0 {
+            rps
+        } else {
+            4.0
+        };
+        let min_interval = Duration::from_secs_f64(1.0 / clamped_rps);
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(timeout_sec.max(5)))
+            .user_agent("klaw-kb/0.1 (+https://github.com/klaw-lean4/klaw-lean4)")
+            .build();
+        Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            oc,
+            min_interval,
+            last_req: None,
+            max_retries: 3,
+            agent,
+        }
+    }
+
+    /// 오류/로그 문자열에서 인증키(`OC`)를 `<REDACTED>`로 가린다.
+    pub fn redact(&self, s: &str) -> String {
+        if self.oc.is_empty() {
+            return s.to_string();
+        }
+        let encoded = url_encode(&self.oc);
+        s.replace(&self.oc, "<REDACTED>")
+            .replace(&encoded, "<REDACTED>")
+    }
+
+    fn wait_rate_limit(&mut self) {
+        if let Some(last) = self.last_req {
+            let elapsed = last.elapsed();
+            if elapsed < self.min_interval {
+                std::thread::sleep(self.min_interval - elapsed);
+            }
+        }
+        self.last_req = Some(Instant::now());
+    }
+
+    fn get_text(&mut self, url: &str) -> Result<String, String> {
+        let mut last_err = String::new();
+        for attempt in 0..=self.max_retries {
+            self.wait_rate_limit();
+            match self.agent.get(url).call() {
+                Ok(resp) => {
+                    return resp
+                        .into_string()
+                        .map_err(|e| self.redact(&format!("응답 본문 읽기 실패: {e}")));
+                }
+                Err(ureq::Error::Status(code, resp)) => {
+                    let body = resp.into_string().unwrap_or_default();
+                    let snippet: String = body.chars().take(160).collect();
+                    last_err = self.redact(&format!("HTTP {code}: {snippet}"));
+                    if (code == 429 || (500..=599).contains(&code)) && attempt < self.max_retries {
+                        let backoff_ms = 300u64 * (1u64 << attempt);
+                        std::thread::sleep(Duration::from_millis(backoff_ms));
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+                Err(ureq::Error::Transport(t)) => {
+                    last_err = self.redact(&format!("네트워크 오류: {t}"));
+                    if attempt < self.max_retries {
+                        let backoff_ms = 300u64 * (1u64 << attempt);
+                        std::thread::sleep(Duration::from_millis(backoff_ms));
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    fn build_url(&self, endpoint: &str, params: &[(&str, &str)]) -> String {
+        let mut q = format!("OC={}", url_encode(&self.oc));
+        for (k, v) in params {
+            q.push('&');
+            q.push_str(k);
+            q.push('=');
+            q.push_str(&url_encode(v));
+        }
+        format!("{}/{endpoint}?{q}", self.base_url)
+    }
+
+    /// `target=lstrmAI` (법령용어 조회) 호출.
+    pub fn fetch_lstrm_ai(
+        &mut self,
+        query: &str,
+        page: u32,
+        display: u32,
+    ) -> Result<(Vec<LegalTerm>, u64), String> {
+        let p = page.to_string();
+        let d = display.to_string();
+        let url = self.build_url(
+            "lawSearch.do",
+            &[
+                ("target", "lstrmAI"),
+                ("type", "JSON"),
+                ("query", query),
+                ("page", &p),
+                ("display", &d),
+            ],
+        );
+        let body = self.get_text(&url)?;
+        parse_lstrm_ai(&body).map_err(|e| self.redact(&e))
+    }
+
+    /// `target=dlytrm` (일상용어 조회) 호출.
+    pub fn fetch_dlytrm(
+        &mut self,
+        query: &str,
+        page: u32,
+        display: u32,
+    ) -> Result<(Vec<DailyTerm>, u64), String> {
+        let p = page.to_string();
+        let d = display.to_string();
+        let url = self.build_url(
+            "lawSearch.do",
+            &[
+                ("target", "dlytrm"),
+                ("type", "JSON"),
+                ("query", query),
+                ("page", &p),
+                ("display", &d),
+            ],
+        );
+        let body = self.get_text(&url)?;
+        parse_dlytrm(&body).map_err(|e| self.redact(&e))
+    }
+
+    /// `target=dlytrmRlt` (일상용어→법령용어 연계 조회) 호출.
+    pub fn fetch_dlytrm_rlt(&mut self, query: &str) -> Result<Vec<TermRelation>, String> {
+        let url = self.build_url(
+            "lawService.do",
+            &[("target", "dlytrmRlt"), ("type", "JSON"), ("query", query)],
+        );
+        let body = self.get_text(&url)?;
+        parse_term_relations(&body, "dlytrmRlt", query).map_err(|e| self.redact(&e))
+    }
+
+    /// `target=lstrmRlt` (법령용어→일상용어 연계 조회) 호출.
+    pub fn fetch_lstrm_rlt(&mut self, query: &str) -> Result<Vec<TermRelation>, String> {
+        let url = self.build_url(
+            "lawService.do",
+            &[("target", "lstrmRlt"), ("type", "JSON"), ("query", query)],
+        );
+        let body = self.get_text(&url)?;
+        parse_term_relations(&body, "lstrmRlt", query).map_err(|e| self.redact(&e))
+    }
+
+    /// `target=lstrmRltJo` (법령용어→조문 연계 조회) 호출.
+    pub fn fetch_lstrm_rlt_jo(&mut self, query: &str) -> Result<Vec<ArticleRelation>, String> {
+        let url = self.build_url(
+            "lawService.do",
+            &[("target", "lstrmRltJo"), ("type", "JSON"), ("query", query)],
+        );
+        let body = self.get_text(&url)?;
+        parse_article_relations(&body, "lstrmRltJo", query).map_err(|e| self.redact(&e))
+    }
+
+    /// `target=joRltLstrm` (조문→법령용어 연계 조회) 호출.
+    pub fn fetch_jo_rlt_lstrm(&mut self, query: &str) -> Result<Vec<ArticleRelation>, String> {
+        let url = self.build_url(
+            "lawService.do",
+            &[("target", "joRltLstrm"), ("type", "JSON"), ("query", query)],
+        );
+        let body = self.get_text(&url)?;
+        parse_article_relations(&body, "joRltLstrm", query).map_err(|e| self.redact(&e))
+    }
+}
+
+/// law.go.kr JSON 응답에서 단일 객체 `{...}` 또는 배열 `[...]`을 모두 리스트로 평탄화한다.
+fn as_object_list(v: &Value) -> Vec<&serde_json::Map<String, Value>> {
+    match v {
+        Value::Array(arr) => arr.iter().filter_map(|x| x.as_object()).collect(),
+        Value::Object(map) => vec![map],
+        _ => Vec::new(),
+    }
+}
+
+fn get_str_any(map: &serde_json::Map<String, Value>, keys: &[&str]) -> String {
+    for k in keys {
+        if let Some(v) = map.get(*k) {
+            match v {
+                Value::String(s) => {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        return t.to_string();
+                    }
+                }
+                Value::Number(n) => return n.to_string(),
+                _ => {}
+            }
+        }
+    }
+    String::new()
+}
+
+fn parse_total_cnt(root: &Value) -> u64 {
+    for key in ["검색결과개수", "totalCnt", "totalCount"] {
+        if let Some(v) = find_first_value(root, key) {
+            match v {
+                Value::Number(n) => {
+                    if let Some(u) = n.as_u64() {
+                        return u;
+                    }
+                }
+                Value::String(s) => {
+                    if let Ok(u) = s.trim().parse::<u64>() {
+                        return u;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    0
+}
+
+fn find_first_value<'a>(v: &'a Value, target_key: &str) -> Option<&'a Value> {
+    match v {
+        Value::Object(map) => {
+            if let Some(found) = map.get(target_key) {
+                return Some(found);
+            }
+            for child in map.values() {
+                if let Some(found) = find_first_value(child, target_key) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn is_homonym_flag(val: &str) -> bool {
+    let t = val.trim();
+    t.eq_ignore_ascii_case("Y") || t == "true" || t == "있음" || t == "예"
+}
+
+/// XML 응답의 반복 엔트리 태그를 `BTreeMap<String, String>` 목록으로 추출한다.
+fn parse_xml_records(xml: &str, item_tags: &[&str]) -> (Vec<BTreeMap<String, String>>, u64) {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    let mut total = 0u64;
+    let mut records = Vec::new();
+    let mut cur_record: Option<BTreeMap<String, String>> = None;
+    let mut cur_tag = String::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                if item_tags.contains(&name.as_str()) {
+                    cur_record = Some(BTreeMap::new());
+                } else {
+                    cur_tag = name;
+                }
+            }
+            Ok(Event::Text(e)) => {
+                let text = e.unescape().unwrap_or_default().trim().to_string();
+                if text.is_empty() {
+                    continue;
+                }
+                if let Some(rec) = &mut cur_record {
+                    if !cur_tag.is_empty() {
+                        rec.insert(cur_tag.clone(), text);
+                    }
+                } else if matches!(cur_tag.as_str(), "검색결과개수" | "totalCnt" | "totalCount")
+                {
+                    if let Ok(n) = text.parse::<u64>() {
+                        total = n;
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                if item_tags.contains(&name.as_str()) {
+                    if let Some(rec) = cur_record.take() {
+                        if !rec.is_empty() {
+                            records.push(rec);
+                        }
+                    }
+                }
+                cur_tag.clear();
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    (records, total)
+}
+
+fn map_str(map: &BTreeMap<String, String>, keys: &[&str]) -> String {
+    for k in keys {
+        if let Some(v) = map.get(*k) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn extract_mst_id(link: &str) -> String {
+    if let Some(pos) = link.find("MST=") {
+        let rest = &link[pos + 4..];
+        let id: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !id.is_empty() {
+            return id;
+        }
+    }
+    String::new()
+}
+
+/// 반환 URL 문자열 내의 `OC=...` 파라미터를 `<REDACTED>`로 가린다.
+fn redact_oc_param(s: &str) -> String {
+    let Some(start) = s.find("OC=") else {
+        return s.to_string();
+    };
+    let after = &s[start + 3..];
+    let end = after.find('&').map(|i| start + 3 + i).unwrap_or(s.len());
+    format!("{}<REDACTED>{}", &s[..start + 3], &s[end..])
+}
+
+pub fn parse_lstrm_ai(body: &str) -> Result<(Vec<LegalTerm>, u64), String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    if trimmed.starts_with('<') {
+        let (recs, total) = parse_xml_records(trimmed, &["법령용어", "lstrm", "item"]);
+        let mut out = Vec::new();
+        for r in recs {
+            let name = map_str(&r, &["법령용어명", "lstrmNm"]);
+            if name.is_empty() {
+                continue;
+            }
+            let raw_rel_link = map_str(&r, &["용어간관계링크", "용어간관계상세링크"]);
+            let raw_art_link = map_str(&r, &["조문간관계링크", "조문간관계상세링크"]);
+            let mst = extract_mst_id(&raw_rel_link);
+            let term_id = if !mst.is_empty() {
+                mst
+            } else {
+                map_str(&r, &["법령용어id", "법령용어ID", "법령용어일련번호", "lstrmId", "id"])
+            };
+            out.push(LegalTerm {
+                term_id,
+                name,
+                homonym: is_homonym_flag(&map_str(&r, &["동음이의어존재여부", "동음이의어여부"])),
+                note: map_str(&r, &["비고", "note"]),
+                term_rel_link: redact_oc_param(&raw_rel_link),
+                article_rel_link: redact_oc_param(&raw_art_link),
+            });
+        }
+        let cnt = if total > 0 { total } else { out.len() as u64 };
+        return Ok((out, cnt));
+    }
+
+    let root: Value =
+        serde_json::from_str(trimmed).map_err(|e| format!("lstrmAI JSON 파싱 실패: {e}"))?;
+    let total = parse_total_cnt(&root);
+    let mut out = Vec::new();
+    for key in ["법령용어", "lstrm", "lstrmAI", "item"] {
+        if let Some(items_v) = find_first_value(&root, key) {
+            for map in as_object_list(items_v) {
+                let name = get_str_any(map, &["법령용어명", "lstrmNm"]);
+                if name.is_empty() {
+                    continue;
+                }
+                let raw_rel_link = get_str_any(map, &["용어간관계 링크", "용어간관계링크"]);
+                let raw_art_link = get_str_any(map, &["조문간관계 링크", "조문간관계링크"]);
+                let mst = extract_mst_id(&raw_rel_link);
+                let term_id = if !mst.is_empty() {
+                    mst
+                } else {
+                    get_str_any(
+                        map,
+                        &["법령용어 id", "법령용어ID", "법령용어id", "법령용어일련번호", "lstrmId", "id"],
+                    )
+                };
+                out.push(LegalTerm {
+                    term_id,
+                    name,
+                    homonym: is_homonym_flag(&get_str_any(
+                        map,
+                        &["동음이의어 존재여부", "동음이의어존재여부", "동음이의어여부"],
+                    )),
+                    note: get_str_any(map, &["비고", "note"]),
+                    term_rel_link: redact_oc_param(&raw_rel_link),
+                    article_rel_link: redact_oc_param(&raw_art_link),
+                });
+            }
+            if !out.is_empty() {
+                break;
+            }
+        }
+    }
+    let cnt = if total > 0 { total } else { out.len() as u64 };
+    Ok((out, cnt))
+}
+
+pub fn parse_dlytrm(body: &str) -> Result<(Vec<DailyTerm>, u64), String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    if trimmed.starts_with('<') {
+        let (recs, total) = parse_xml_records(trimmed, &["일상용어", "dlytrm", "item"]);
+        let mut out = Vec::new();
+        for r in recs {
+            let name = map_str(&r, &["일상용어명", "dlytrmNm"]);
+            if name.is_empty() {
+                continue;
+            }
+            out.push(DailyTerm {
+                name,
+                source: map_str(&r, &["출처", "source"]),
+                term_rel_link: redact_oc_param(&map_str(&r, &["용어간관계링크", "용어간관계상세링크"])),
+            });
+        }
+        let cnt = if total > 0 { total } else { out.len() as u64 };
+        return Ok((out, cnt));
+    }
+
+    let root: Value =
+        serde_json::from_str(trimmed).map_err(|e| format!("dlytrm JSON 파싱 실패: {e}"))?;
+    let total = parse_total_cnt(&root);
+    let mut out = Vec::new();
+    for key in ["일상용어", "dlytrm", "item"] {
+        if let Some(items_v) = find_first_value(&root, key) {
+            for map in as_object_list(items_v) {
+                let name = get_str_any(map, &["일상용어명", "dlytrmNm"]);
+                if name.is_empty() {
+                    continue;
+                }
+                out.push(DailyTerm {
+                    name,
+                    source: get_str_any(map, &["출처", "source"]),
+                    term_rel_link: redact_oc_param(&get_str_any(map, &["용어간관계 링크", "용어간관계링크"])),
+                });
+            }
+            if !out.is_empty() {
+                break;
+            }
+        }
+    }
+    let cnt = if total > 0 { total } else { out.len() as u64 };
+    Ok((out, cnt))
+}
+
+pub fn parse_term_relations(
+    body: &str,
+    source: &str,
+    query: &str,
+) -> Result<Vec<TermRelation>, String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.starts_with('<') {
+        let (recs, _) = parse_xml_records(
+            trimmed,
+            &["연계용어", "일상용어", "법령용어", "dlytrmRlt", "lstrmRlt", "item"],
+        );
+        let mut out = Vec::new();
+        for r in recs {
+            let daily = map_str(&r, &["일상용어명", "dlytrmNm"]);
+            let legal = map_str(&r, &["법령용어명", "lstrmNm"]);
+            let (daily_term, legal_term) = match source {
+                "dlytrmRlt" => (if daily.is_empty() { query.to_string() } else { daily }, legal),
+                _ => (daily, if legal.is_empty() { query.to_string() } else { legal }),
+            };
+            if daily_term.is_empty() || legal_term.is_empty() {
+                continue;
+            }
+            let note = map_str(&r, &["비고", "note"]);
+            let homonym =
+                is_homonym_flag(&map_str(&r, &["동음이의어존재여부", "동음이의어여부"]))
+                    || note.contains("동음이의");
+            let rel_mst = extract_mst_id(&map_str(&r, &["용어간관계링크", "용어간관계상세링크"]));
+            let rel_id = if !rel_mst.is_empty() {
+                rel_mst
+            } else {
+                map_str(&r, &["연계용어id", "연계용어ID", "relId", "id"])
+            };
+            out.push(TermRelation {
+                source: source.to_string(),
+                daily_term,
+                legal_term,
+                rel_id,
+                rel_cd: map_str(&r, &["용어관계코드", "trmRltCd"]),
+                rel_name: map_str(&r, &["용어관계", "용어관계명", "trmRltNm"]),
+                homonym,
+                note,
+            });
+        }
+        return Ok(out);
+    }
+
+    let root: Value =
+        serde_json::from_str(trimmed).map_err(|e| format!("{source} JSON 파싱 실패: {e}"))?;
+    let mut out = Vec::new();
+    let default_daily = find_first_value(&root, "일상용어명")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| if source == "dlytrmRlt" { query.to_string() } else { String::new() });
+    let default_legal = find_first_value(&root, "법령용어명")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| if source == "lstrmRlt" { query.to_string() } else { String::new() });
+
+    for key in ["연계용어", "연계용어정보", "dlytrmRlt", "lstrmRlt", "item"] {
+        if let Some(items_v) = find_first_value(&root, key) {
+            for map in as_object_list(items_v) {
+                let d_raw = get_str_any(map, &["일상용어명", "dlytrmNm"]);
+                let l_raw = get_str_any(map, &["법령용어명", "lstrmNm"]);
+                let daily_term = if !d_raw.is_empty() {
+                    d_raw
+                } else {
+                    default_daily.clone()
+                };
+                let legal_term = if !l_raw.is_empty() {
+                    l_raw
+                } else {
+                    default_legal.clone()
+                };
+                if daily_term.is_empty() || legal_term.is_empty() {
+                    continue;
+                }
+                let note = get_str_any(map, &["비고", "note"]);
+                let homonym = is_homonym_flag(&get_str_any(
+                    map,
+                    &["동음이의어 존재여부", "동음이의어존재여부", "동음이의어여부"],
+                )) || note.contains("동음이의");
+                let rel_mst = extract_mst_id(&get_str_any(map, &["용어간관계 링크", "용어간관계링크"]));
+                let rel_id = if !rel_mst.is_empty() {
+                    rel_mst
+                } else {
+                    get_str_any(map, &["연계용어 id", "연계용어ID", "연계용어id", "relId", "id"])
+                };
+                out.push(TermRelation {
+                    source: source.to_string(),
+                    daily_term,
+                    legal_term,
+                    rel_id,
+                    rel_cd: get_str_any(map, &["용어관계코드", "trmRltCd"]),
+                    rel_name: get_str_any(map, &["용어관계", "용어관계명", "trmRltNm"]),
+                    homonym,
+                    note,
+                });
+            }
+            if !out.is_empty() {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn parse_article_relations(
+    body: &str,
+    source: &str,
+    query: &str,
+) -> Result<Vec<ArticleRelation>, String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.starts_with('<') {
+        let (recs, _) = parse_xml_records(trimmed, &["조문", "법령용어", "lstrmRltJo", "joRltLstrm", "item"]);
+        let mut out = Vec::new();
+        for r in recs {
+            let term = {
+                let t = map_str(&r, &["법령용어명", "lstrmNm"]);
+                if t.is_empty() { query.to_string() } else { t }
+            };
+            let law_name = map_str(&r, &["법령명", "lawNm"]);
+            let article_no = map_str(&r, &["조문번호", "조번호", "joNo"]);
+            if law_name.is_empty() && article_no.is_empty() {
+                continue;
+            }
+            out.push(ArticleRelation {
+                source: source.to_string(),
+                term,
+                law_name,
+                law_id: map_str(&r, &["법령ID", "lawId"]),
+                article_no,
+                content: map_str(&r, &["조문내용", "joCts"]),
+            });
+        }
+        return Ok(out);
+    }
+
+    let root: Value =
+        serde_json::from_str(trimmed).map_err(|e| format!("{source} JSON 파싱 실패: {e}"))?;
+    let mut out = Vec::new();
+    for key in ["조문", "연계조문", "lstrmRltJo", "joRltLstrm", "item"] {
+        if let Some(items_v) = find_first_value(&root, key) {
+            for map in as_object_list(items_v) {
+                let law_name = get_str_any(map, &["법령명", "lawNm"]);
+                let article_no = get_str_any(map, &["조문번호", "조번호", "joNo"]);
+                if law_name.is_empty() && article_no.is_empty() {
+                    continue;
+                }
+                let term = {
+                    let t = get_str_any(map, &["법령용어명", "lstrmNm"]);
+                    if t.is_empty() { query.to_string() } else { t }
+                };
+                out.push(ArticleRelation {
+                    source: source.to_string(),
+                    term,
+                    law_name,
+                    law_id: get_str_any(map, &["법령ID", "lawId"]),
+                    article_no,
+                    content: get_str_any(map, &["조문내용", "joCts"]),
+                });
+            }
+            if !out.is_empty() {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}

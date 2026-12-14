@@ -373,12 +373,12 @@
     "en": "docs/guide/en/07-structure-checks.md"
    },
    "updated": {
-    "ko": "2026-12-12",
-    "en": "2026-12-12"
+    "ko": "2026-12-13",
+    "en": "2026-12-13"
    },
    "basis_commit": {
-    "ko": "c39784ce8bf4",
-    "en": "c39784ce8bf4"
+    "ko": "14ca48d5a1ad",
+    "en": "14ca48d5a1ad"
    },
    "sources": [
     "compiler/resolve.py",

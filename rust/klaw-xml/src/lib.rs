@@ -61,6 +61,12 @@ struct Rx {
     item_no: Regex,
     deleted: Regex,
     lead_circled: Regex,
+    /// #318: `^\s*제\s*\d+\s*(편|장|절)(\s|\u3000|\u00a0|$|<)` — 장·절 표제 행
+    heading_line: Regex,
+    /// 같은 정규식 전체 본문 검색용 가드
+    heading_any: Regex,
+    /// '제2장 내지 제5장' 인용 구간 — 표제가 아니라 본문이다
+    heading_ref_range: Regex,
 }
 
 fn rx() -> &'static Rx {
@@ -84,6 +90,11 @@ fn rx() -> &'static Rx {
             deleted: mk(format!(r"\A{s}*(?:제{d}+조(?:의{d}+)?{s}*)?삭제{s}*(?:<|〈|\[|\n?\z)")),
             // ^[①-㊿]\s*
             lead_circled: mk(format!(r"\A[\x{{2460}}-\x{{32BF}}]{s}*")),
+            // #318: ^\s*제\s*\d+\s*(편|장|절)(\s|\u3000|\u00a0|$|<) — 파이썬 \s 는 SPACE 클래스와 동일
+            heading_line: mk(format!(r"\A{s}*제{s}*{d}+{s}*(편|장|절)({s}|$|<)")),
+            heading_any: mk(format!(r"(?m)^{s}*제{s}*{d}+{s}*(편|장|절)({s}|$|<)")),
+            // 제\s*\d+\s*(편|장|절)\s*내지\s*제\s*\d+\s*(편|장|절)
+            heading_ref_range: mk(format!(r"제{s}*{d}+{s}*(편|장|절){s}*내지{s}*제{s}*{d}+{s}*(편|장|절)")),
         }
     })
 }
@@ -164,7 +175,7 @@ pub struct FineText {
     pub all: String,
     pub paras: Vec<(Int, String)>,
 }
-/// 키 순서: code, title, text, deleted, paras, [effective], [fine_text] — 파이썬 dict 삽입 순서와 같다.
+/// 키 순서: code, title, text, deleted, paras, [effective], [note_date], [note_detc], [fine_text] — 파이썬 dict 삽입 순서와 같다.
 pub struct Art {
     pub code: Int,
     pub title: String,
@@ -172,6 +183,8 @@ pub struct Art {
     pub deleted: bool,
     pub paras: Vec<Para>,
     pub effective: Option<String>,
+    pub note_date: Option<String>,
+    pub note_detc: Vec<(String, Vec<String>, String)>,
     pub fine_text: Option<FineText>,
 }
 pub struct Annex {
@@ -216,6 +229,8 @@ pub struct Law {
     pub eff_clause: Option<EffClause>,
     pub addendum: String,
     pub addendum_date: String,
+    /// 마지막 제정·전부개정 뒤 가장 이른 부칙 공포일 (#208)
+    pub base_date: String,
     /// 모든 부칙의 문언 신호 (부칙공포일자, 신호). 문맥 전용이면 키가 없다 (#142)
     pub add_signals: Option<Vec<(String, signals::Signal)>>,
     pub annex_known: bool,
@@ -249,6 +264,19 @@ fn para_from_text(no: Int, text: &str) -> R<Para> {
 }
 
 fn articles_from_text(full: &str) -> R<Vec<Art>> {
+    // #318: 장·절 표제 행('제2장 조직' 등)을 줄 단위 제거 — 제거하지 않으면 앞 조문 본문에 섞여 들어온다.
+    // 중간 인용('제2장의', '제2편제1장')은 장·절 뒤에 공백이 없어 heading_line 이 거부한다.
+    let owned;
+    let full: &str = if rx().heading_any.is_match(full) {
+        owned = full
+            .split('\n')
+            .filter(|ln| !(rx().heading_line.is_match(ln) && !rx().heading_ref_range.is_match(ln)))
+            .collect::<Vec<&str>>()
+            .join("\n");
+        &owned
+    } else {
+        full
+    };
     let mut arts = Vec::new();
     for chunk in art_split(full) {
         let body = strip(chunk);
@@ -293,10 +321,96 @@ fn articles_from_text(full: &str) -> R<Vec<Art>> {
             deleted: deleted(body),
             paras,
             effective: None,
+            note_date: None,
+            note_detc: vec![],
             fine_text: None,
         });
     }
     Ok(arts)
+}
+
+struct NoteRx {
+    mark: Regex,
+    detc: Regex,
+    case_no: Regex,
+    ymd: Regex,
+    amend_act: Regex,
+}
+
+fn note_rx() -> &'static NoteRx {
+    static R: OnceLock<NoteRx> = OnceLock::new();
+    R.get_or_init(|| NoteRx {
+        mark: Regex::new(r"[\[〔【]([^\]〕】]*(?:개\s*정|신\s*설|이\s*동)[^\]〕】]*)[\]〕】]").unwrap(),
+        detc: Regex::new(r"\[\s*(단순위헌|헌법불합치|한정위헌|한정합헌)\s*[,，]\s*((?:\d{2,4}헌[가-힣]{1,2}\d+\s*[,，·ㆍ]?\s*)+)[,，]?\s*(\d{4}\.\s*\d{1,2}\.\s*\d{1,2})").unwrap(),
+        case_no: Regex::new(r"\d{2,4}헌[가-힣]{1,2}\d+").unwrap(),
+        ymd: Regex::new(r"(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})").unwrap(),
+        amend_act: Regex::new(r"개정함|삭제함").unwrap(),
+    })
+}
+
+fn note_ymd(s: &str) -> String {
+    let cs: Vec<(usize, char)> = s.char_indices().collect();
+    let mut i = 0;
+    while i < cs.len() {
+        if is_decimal(cs[i].1) {
+            let mut j = i;
+            while j < cs.len() && is_decimal(cs[j].1) {
+                j += 1;
+            }
+            if j - i == 8 {
+                let end = if j < cs.len() { cs[j].0 } else { s.len() };
+                return s[cs[i].0..end].to_string();
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    if let Some(d) = note_rx().ymd.captures(s) {
+        let m: u32 = d[2].parse().unwrap_or(0);
+        let dd: u32 = d[3].parse().unwrap_or(0);
+        return format!("{}{:02}{:02}", &d[1], m, dd);
+    }
+    String::new()
+}
+
+/// `<조문참고자료>` 의 헌재 결정 주석 (#208).
+pub fn note_detc(note: &str) -> Vec<(String, Vec<String>, String)> {
+    let rx = note_rx();
+    let mut out = Vec::new();
+    for m in rx.detc.captures_iter(note) {
+        let ruling = match &m[1] {
+            "단순위헌" => "위헌",
+            other => other,
+        };
+        let cases: Vec<String> = rx.case_no.find_iter(&m[2]).map(|c| c.as_str().to_string()).collect();
+        out.push((ruling.to_string(), cases, note_ymd(&m[3])));
+    }
+    out
+}
+
+/// `<조문참고자료>` 의 개정·신설·이동 표지 중 가장 늦은 날짜 'YYYYMMDD' (#209).
+pub fn note_date(note: &str) -> String {
+    let rx = note_rx();
+    let mut best = String::new();
+    for m in rx.mark.captures_iter(note) {
+        let g1 = &m[1];
+        if g1.contains("유효") {
+            continue;
+        }
+        if rx.case_no.is_match(g1) && !rx.amend_act.is_match(g1) {
+            continue;
+        }
+        for d in rx.ymd.captures_iter(g1) {
+            let mm: u32 = d[2].parse().unwrap_or(0);
+            let dd: u32 = d[3].parse().unwrap_or(0);
+            let s = format!("{}{:02}{:02}", &d[1], mm, dd);
+            if s > best {
+                best = s;
+            }
+        }
+    }
+    best
 }
 
 fn skeleton(law: &mut Law) {
@@ -584,6 +698,7 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
         eff_clause: None,
         addendum: String::new(),
         addendum_date: String::new(),
+        base_date: String::new(),
         add_signals: None,
         annex_known: false,
         annexes: vec![],
@@ -627,6 +742,9 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
             if strip(&body).is_empty() && !has_hang && !has_ho {
                 continue;
             }
+            let note = txt(u, "조문참고자료");
+            let nd = note_date(&note);
+            let nds = if note.contains('헌') { note_detc(&note) } else { vec![] };
             if !has_hang && !has_ho && !body.is_empty() {
                 let mut fa = articles_from_text(&body)?;
                 if fa.len() == 1 && fa[0].code == code {
@@ -642,6 +760,8 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
                         deleted: f.deleted,
                         paras: f.paras,
                         effective: Some(txt(u, "조문시행일자")),
+                        note_date: if nd.is_empty() { None } else { Some(nd.clone()) },
+                        note_detc: nds.clone(),
                         fine_text: None,
                     };
                     if roundtrip(u, &art) {
@@ -663,6 +783,8 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
                 text: body,
                 paras: vec![],
                 effective: Some(txt(u, "조문시행일자")),
+                note_date: if nd.is_empty() { None } else { Some(nd) },
+                note_detc: nds,
                 fine_text: None,
             };
             for h in findall(u, "항") {
@@ -723,6 +845,15 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
     if !make_skel {
         law.eff_clause = own_eff_clause(root, info, &law.effective);
     }
+    // 원문 XML 은 마지막 제정·전부개정 뒤의 부칙만 싣는다: 가장 이른 부칙 공포일이 지금 조 번호 체계의 시작일 (#208)
+    let mut base_date: Option<String> = None;
+    for u in iter_tag(root, "부칙단위") {
+        let d: String = txt(u, "부칙공포일자").chars().filter(|&c| is_decimal(c)).collect();
+        if d.chars().count() == 8 && base_date.as_ref().map_or(true, |b| d < *b) {
+            base_date = Some(d);
+        }
+    }
+    law.base_date = base_date.unwrap_or_default();
     // 부칙: 가장 최근 것만
     if !make_skel {
         let mut best: Option<(String, String)> = None;
@@ -763,8 +894,9 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
             law.annexes.push(Annex { kind: kd, code, title: String::new(), text: String::new() });
         } else {
             let body = txt(u, "별표내용");
-            let text = if body.contains("과태료") { body } else { String::new() };
-            law.annexes.push(Annex { kind: kd, code, title: txt(u, "별표제목"), text });
+            let title = txt(u, "별표제목");
+            let text = if body.contains("과태료") || title.contains("과징금") { body } else { String::new() };
+            law.annexes.push(Annex { kind: kd, code, title, text });
         }
     }
     law.expiry = if make_skel {
@@ -888,6 +1020,25 @@ fn write_art(out: &mut String, a: &Art) {
     list(o.key("paras"), &a.paras, write_para);
     if let Some(e) = &a.effective {
         o.s("effective", e);
+    }
+    if let Some(nd) = &a.note_date {
+        o.s("note_date", nd);
+    }
+    if !a.note_detc.is_empty() {
+        list(o.key("note_detc"), &a.note_detc, |out, (ruling, cases, dt)| {
+            out.push('[');
+            json_str(out, ruling);
+            out.push_str(", [");
+            for (k, c) in cases.iter().enumerate() {
+                if k > 0 {
+                    out.push_str(", ");
+                }
+                json_str(out, c);
+            }
+            out.push_str("], ");
+            json_str(out, dt);
+            out.push(']');
+        });
     }
     if let Some(f) = &a.fine_text {
         let out = o.key("fine_text");
@@ -1146,6 +1297,7 @@ pub fn write_law(out: &mut String, l: &Law) {
     }
     o.s("addendum", &l.addendum);
     o.s("addendum_date", &l.addendum_date);
+    o.s("base_date", &l.base_date);
     if let Some(sg) = &l.add_signals {
         list(o.key("add_signals"), sg, |out, (d, g)| {
             out.push('[');
@@ -1215,6 +1367,33 @@ pub fn write_law(out: &mut String, l: &Law) {
         o.b("context", true);
     }
     o.end();
+}
+
+#[cfg(test)]
+mod heading_tests {
+    use super::{articles_from_text, Int};
+
+    #[test]
+    fn chapter_heading_lines_are_removed() {
+        // #318: 장·절 표제 행("제2장 조직" 등)은 조가 아니다
+        let arts = articles_from_text("제1조(목적) 이 규정을 둔다.\n제2장 조직\n제2조(소장) ① 가.").unwrap();
+        let codes: Vec<Int> = arts.iter().map(|a| a.code.clone()).collect();
+        assert_eq!(codes, vec![Int::Small(1000), Int::Small(2000)]);
+        assert_eq!(arts[0].text, "제1조(목적) 이 규정을 둔다.");
+        // 연속된 표제도 제거: "제3장  운  영"·"제1절  도서관자료 수집" 뒤의 제3조가 온전히 살아남는다
+        let arts = articles_from_text("제3장  운  영\n제1절  도서관자료 수집\n제3조(자료의 수집) 가.").unwrap();
+        let codes: Vec<Int> = arts.iter().map(|a| a.code.clone()).collect();
+        assert_eq!(codes, vec![Int::Small(3000)]);
+        assert_eq!(arts[0].title, "자료의 수집");
+        // 중간 인용('제2장의', '제2편제1장')은 표제가 아니다: 장·절 뒤에 공백이 없으면 제거하지 않는다
+        let arts = articles_from_text("제1조(준용) 제2장의 규정을 준용한다.").unwrap();
+        assert_eq!(arts[0].text, "제1조(준용) 제2장의 규정을 준용한다.");
+        // '제2장 내지 제5장' 인용 구간은 표제가 아닌 본문이다
+        let arts = articles_from_text("제1조(목적) 가.\n제2장 내지 제5장의 규정은 준용한다.\n제2조(소장) ① 나.").unwrap();
+        let codes: Vec<Int> = arts.iter().map(|a| a.code.clone()).collect();
+        assert_eq!(codes, vec![Int::Small(1000), Int::Small(2000)]);
+        assert!(arts[0].text.contains("제2장 내지 제5장"), "{}", arts[0].text);
+    }
 }
 
 #[cfg(test)]

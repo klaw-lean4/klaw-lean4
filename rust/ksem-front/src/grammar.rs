@@ -18,7 +18,8 @@ const ADVW: &[&str] = &["즉시", "미리", "지체", "함께", "별도로", "�
 const DETW: &[&str] = &["그", "이", "각", "해당", "모든", "어느", "다음", "당해", "동", "본", "매", "전", "위", "아래", "같은", "다른", "기타"];
 const ADNW: &[&str] = &["따른", "의한", "관한", "대한", "위한", "해당하는", "규정된", "정하는", "정한", "새로운", "필요한", "일정한", "적합한", "정당한", "상당한", "현저한", "중대한"];
 const ADNW_EXACT: &[&str] = &["한", "할", "된", "될", "인", "하는", "되는", "받은", "있는", "없는"];
-const VERB_END: &str = "하되있없받않같많높낮좋넓좁얻잃맞갖";
+const ADN_EUN_EXACT: &[&str] = &["적은", "입은", "남은", "작은", "심은", "잡은", "묻은", "검은", "닫은", "믿은", "얹은", "갚은", "업은", "담은", "젖은", "죽은"];
+const VERB_END: &str = "하되있없받않같많높낮좋넓좁얻잃맞갖찾넣놓읽붙맡끊쌓앉늦짧얕낡젊늙깊굵붉맑밝옳싫씻닦맺찍밟잦얇묶넘";
 pub const PARTICLES: &[(&str, &str)] = &[("에서는", "DAT"), ("에게는", "DAT"), ("으로는", "INS"), ("에서도", "DAT"), ("으로부터", "DAT"),
     ("로부터", "DAT"), ("에게서", "DAT"), ("으로서", "INS"), ("으로써", "INS"), ("든지", "TOP"), ("이든지", "TOP"),
     ("에게", "DAT"), ("에서", "DAT"), ("까지", "DAT"), ("부터", "DAT"), ("에는", "DAT"), ("에도", "DAT"),
@@ -34,6 +35,7 @@ static CONDW_STRIP_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:에는|에도|
 static TAG_CONDV_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:하면|되면|있으면|없으면|으면|이면|거든|려면|아니하면|않으면)$"));
 static TAG_CONVW_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:하여|되어|하여서|하고서|하며|하면서|되며|도록|하게|되게|함으로써|하지\s*아니하고|(?<![선증근퇴제철전검논관구탈과동])거나)$"));
 static TAG_ADNW_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:하려는|되려는|으려는|하는|되는|있는|없는|받는|않는|아니하는|하던|되던|된|될|할|하였던|아니한|않은)$"));
+static TAG_QUOTE_ADNW_RX: LazyLock<Regex> = LazyLock::new(|| re("[\"\u{201d}\u{2019}'」』⟩〉》»⟧](?:이라는|라는)$"));
 static TAG_HAN_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:한|인|던)$"));
 static TAG_CONV_SHORT_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:여|어|아|게|고|며)$"));
 
@@ -60,7 +62,7 @@ pub fn compute_tags(w: &str) -> Vec<(&'static str, String)> {
     if ADVW.contains(&w) {
         return one("ADVW", w);
     }
-    if ADNW_EXACT.contains(&w) {
+    if ADNW_EXACT.contains(&w) || ADN_EUN_EXACT.contains(&w) {
         return one("ADNW", w);
     }
     if DETW.contains(&w) {
@@ -81,7 +83,7 @@ pub fn compute_tags(w: &str) -> Vec<(&'static str, String)> {
     if py::is_match(&TAG_CONVW_RX, w) {
         return one("CONVW", w);
     }
-    if py::is_match(&TAG_ADNW_RX, w) {
+    if py::is_match(&TAG_ADNW_RX, w) || py::is_match(&TAG_QUOTE_ADNW_RX, w) {
         return one("ADNW", w);
     }
     let mut out: BTreeSet<(&'static str, String)> = BTreeSet::new();
@@ -90,7 +92,11 @@ pub fn compute_tags(w: &str) -> Vec<(&'static str, String)> {
     for &(suf, tag) in PARTICLES {
         if wl > py::clen(suf) && w.ends_with(suf) {
             let stem = &w[..w.len() - suf.len()];
-            if (suf == "은" || suf == "는") && VERB_END.contains(stem.chars().last().unwrap()) && !stem.ends_with('⟧') {
+            let stem_last = stem.chars().last().unwrap();
+            if (suf == "은" || suf == "는") && VERB_END.contains(stem_last) && !stem.ends_with('⟧') {
+                return one("ADNW", w);
+            }
+            if suf == "은" && batchim(stem_last) == 0 {
                 return one("ADNW", w);
             }
             out.insert((tag, stem.to_string()));

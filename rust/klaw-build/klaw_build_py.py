@@ -29,7 +29,7 @@ def probe(argv):
     kiwi_args, why = S.rust_knp() if knp.available() else (None, None)
     print(json.dumps({"rec_ver": S.rec_ver_json(), "kiwi_args": kiwi_args, "kiwi_why": why, "kiwi_lib_version": S.KIWI_LIB_VERSION,
                       "pipeline_ver": klawc._PIPELINE_VER, "parse_cache_ver": klawc._PARSE_CACHE_VER,
-                      "np_avail": bool(knp.available()), "kiwi_version": knp.KIWI_VERSION, "knp_hash": knp._KNP_HASH, "sem_version": S.VERSION,
+                      "np_avail": bool(knp.available()), "kiwi_version": knp.KIWI_VERSION, "knp_hash": knp._namespaces()[0], "sem_version": S.VERSION,
                       "orjson": S._orjson is not None, "group_schema": S.GROUP_SCHEMA,
                       "lean_src": klawc.LEAN_SRC}, ensure_ascii=False))
 
@@ -121,73 +121,31 @@ def knp(argv):
         return path
     os.makedirs(tmp, exist_ok=True)
     sem_dir = os.path.join(out, "sem")
-    knp_cache_path = os.path.join(sem_dir, "_knp_cache.pkl")
+    old_knp_cache = os.path.join(sem_dir, "_knp_cache.pkl")
+    if os.path.exists(old_knp_cache):
+        os.remove(old_knp_cache)
     np_avail = _knp.available()
     if not np_avail:
         print("")
         return
-    _knp.load_disk_cache(knp_cache_path)
-    with open(_arg(argv, "--todo"), encoding="utf-8") as fh:
-        todo_ids = set(json.load(fh))
-    todo_p, vol_p = os.path.join(tmp, "todo.jsonl"), os.path.join(tmp, "vol.jsonl")
-    n_todo, n_vol = 0, 0
-    with open(laws_p, encoding="utf-8") as fh, open(todo_p, "w", encoding="utf-8") as ft, open(vol_p, "w", encoding="utf-8") as fv:
-        for ln in fh:
-            l = json.loads(ln)
-            if l.get("context") or str(l["id"]) not in todo_ids:
-                continue
-            if any(x.get("future") for x in l["articles"]):
-                fv.write(ln); n_vol += 1
-            else:
-                ft.write(ln); n_todo += 1
-            del l
-    rec_base = [rec_bin, "records", "--sem-dir", sem_dir, "--chains", chains_path, "--sem-version", S.VERSION,
-                "--jobs", str(jobs or os.cpu_count() or 1)]
-    s1 = set()
-    if n_todo:
-        cp = os.path.join(tmp, "s1.jsonl")
-        run(rec_base + ["--laws", todo_p, "--knp-collect", cp, "--out", os.devnull])
-        with open(cp, encoding="utf-8") as fh:
-            s1.update(json.loads(x) for x in fh)
-    if n_vol:
-        vd = os.path.join(tmp, "vol")
-        os.makedirs(vd, exist_ok=True)
-        if not os.path.exists(os.path.join(vd, "sem")):
-            src_sem, dst_sem = os.path.abspath(sem_dir), os.path.join(vd, "sem")
-            try:
-                os.symlink(src_sem, dst_sem)
-            except OSError:
-                import shutil
-                shutil.copytree(src_sem, dst_sem)
-        cp = os.path.join(tmp, "s1v.jsonl")
-        run([sem_bin, "run", "--laws", vol_p, "--out", vd, "--chains", chains_path, "--knp-collect", cp] + base_args)
-        with open(cp, encoding="utf-8") as fh:
-            s1.update(json.loads(x) for x in fh)
     kp = os.path.join(tmp, "knp.jsonl")
-    new_knp_all = {}
-    rest = sorted(set(all_texts) - s1)
+    texts = sorted(set(all_texts))
     rows_all = []
-    for texts, keep in ((sorted(s1), True), (rest, False)):
+    _knp.open_store()
+    try:
         chunks = [texts[i: i + 64] for i in range(0, len(texts), 64)]
-        if not chunks:
-            continue
-        if len(chunks) > 1 and jobs != 1:
-            _knp.kiwi()
-            with Pool(min(jobs or (os.cpu_count() or 4), len(chunks))) as pool:
-                outs = list(pool.imap(S._knp_rows, chunks))
-        else:
-            n0 = set(_knp._TEMPLATE_CACHE)
-            outs = [S._knp_rows(c) for c in chunks]
-            if not keep:
-                for k in set(_knp._TEMPLATE_CACHE) - n0:
-                    del _knp._TEMPLATE_CACHE[k]
-        for rows, nt in outs:
-            rows_all += rows
-            if keep and nt:
-                new_knp_all.update(nt)
+        if chunks:
+            if len(chunks) > 1 and jobs != 1:
+                _knp.kiwi()
+                with Pool(min(jobs or (os.cpu_count() or 4), len(chunks))) as pool:
+                    outs = list(pool.imap(S._knp_rows, chunks))
+            else:
+                outs = [S._knp_rows(c) for c in chunks]
+            for rows, _ in outs:
+                rows_all += rows
+    finally:
+        _knp.close_store()
     dump(kp, rows_all)
-    if new_knp_all:
-        _knp.save_disk_cache(knp_cache_path, new_knp_all)
     print(kp)
 
 

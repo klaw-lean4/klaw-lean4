@@ -401,6 +401,16 @@ def klawc_cmd(raw, out, a, context=(), extra=(), driver=None):
 LAKE_MODULE_MEM = 12 * 2 ** 30  # 모듈 하나에 잡아 두는 메모리. 36G 상한에서 3개씩이 끝까지 간 값이다 (#247)
 
 
+def lake_exe():
+    """lake 실행 파일 경로. PATH 에 없으면 elan 설치 위치로 돌린다 (#353).
+    러너 systemd 유닛은 로그인 셸이 아니라 elan 이 PATH 에 없을 수 있다."""
+    p = shutil.which("lake")
+    if p:
+        return p
+    fb = os.path.expanduser("~/.elan/bin/lake")
+    return fb if os.path.exists(fb) else "lake"
+
+
 def lake_batch_now(n):
     """이번 묶음의 모듈 수. 빌드 줄의 몫(KLAW_GRANT)이 줄어 있으면 n 보다 적게, 최소 1 (#259)."""
     g = kpool.grant()
@@ -417,7 +427,7 @@ def lake_batches(lean_dir, n):
     i = 0
     while i < len(mods):
         k = lake_batch_now(n)
-        yield ["lake", "build"] + [f"+{m}" for m in mods[i:i + k]]
+        yield [lake_exe(), "build"] + [f"+{m}" for m in mods[i:i + k]]
         i += k
 
 
@@ -425,7 +435,7 @@ def lake_step(run, lean_dir, batch=0):
     """lake build. batch 를 주면 모듈을 그 수만큼씩 먼저 빌드한 뒤 전체를 한 번 더 돌린다.
     lake 는 준비된 모듈을 코어 수만큼 한꺼번에 올려, 전체 코퍼스에서는 메모리 상한을 넘긴다 (#256)."""
     if os.path.isdir(lean_dir):
-        run.step(f"lake build {os.path.basename(os.path.dirname(lean_dir))}", ["lake", "build"], cwd=lean_dir,
+        run.step(f"lake build {os.path.basename(os.path.dirname(lean_dir))}", [lake_exe(), "build"], cwd=lean_dir,
                  before=lake_batches(lean_dir, batch) if batch > 0 else ())
 
 

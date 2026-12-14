@@ -119,11 +119,14 @@ queue_check "세율 구간 시험" python3 -I ksem/ktax.py
 queue_check "세율표 함수 동치 자체 시험" python3 -I ksem/kequiv.py
 queue_check "세율표 함수 동치 회귀 시험" python3 -I tests/test_kequiv.py
 queue_check "과태료 상한 시험" python3 ksem/kcap.py
+queue_check "과징금 산정 사슬 시험" python3 ksem/ksurch.py
 queue_check "국세·지방세 위치 대응 시험" python3 ksem/kmirror.py
 queue_check "표기 규칙 표와 갱신안 게이트 시험" python3 -I tests/test_norm_rules.py
 queue_check "특칙·원칙 비율 요건 대조 시험" python3 -I tests/test_kquorum.py
+queue_check "공소시효 표·법정형 자체 시험" python3 -I ksem/klimit.py
 queue_check "법령 아닌 원문 시험" python3 -I tests/test_kdocs.py
 queue_check "법령 DB 스키마·적재·동기화 시험" python3 -I tests/test_kdb.py
+queue_check "근로시간 상한 시험" python3 -I ksem/khours.py
 queue_check "실법령 변이 시험 도구" python3 -I tests/test_mutation_survey.py
 wait_checks
 phase_end
@@ -235,6 +238,15 @@ grep -q "theorem over_0" "$tx/lean/KLawC/Caps.lean" && grep -q "theorem kept_ok"
   || record_failure "위임 한도 정리 생성"
 python3 -I -c "
 import json, sys
+cs = [json.loads(l) for l in open(sys.argv[1], encoding='utf-8')]
+got = sorted((c['law_name'], c['which'], c['status']) for c in cs)
+assert got == [('시험가맹법', 'fallback', 'open@all'), ('시험가맹법', 'main', 'open@all'),
+               ('시험공정법', 'fallback', 'closed@decree'), ('시험공정법', 'main', 'closed@decree')], got
+" "$tx/surcharges.jsonl" || record_failure "견본 과징금 사슬 (가중 50·30 닫힘, 100·30 은 증인으로 열림)"
+grep -q "_within : ∀ b v₀ vs" "$tx/lean/KLawC/Surcharges.lean" && grep -q "_open : w" "$tx/lean/KLawC/Surcharges.lean" \
+  || record_failure "과징금 사슬 정리 생성"
+python3 -I -c "
+import json, sys
 ms = [json.loads(l) for l in open(sys.argv[1], encoding='utf-8')]
 bad = sorted({(m['label'], m['check']) for m in ms if not m['ok']})
 assert bad == [('제137조의2', 'local'), ('제137조의2', 'share'), ('제153조', 'local'), ('제97조의2', 'local'), ('제97조의2', 'national')], bad
@@ -299,6 +311,37 @@ grep -q "theorem pair_0_all" "$eq/lean/KLawC/Equivs/P00.lean" \
   && grep -q "theorem pair_1_counterexample" "$eq/lean/KLawC/Equivs/P01.lean" \
   && grep -q "theorem pair_1_not_all" "$eq/lean/KLawC/Equivs/P01.lean" \
   || record_failure "동치·반례 정리 생성"
+phase_end
+
+phase_start "6bc. 근로시간 상한 견본 (#213)"
+hr="$tmp_root/hours"
+mkdir -p "$hr"
+python3 ksem/klawc.py all --raw tests/samples/sample_hours --out "$hr" --no-sem --date 20261209 > "$hr/log.txt" 2>&1 \
+  || { cat "$hr/log.txt"; record_failure "근로시간 견본 생성"; }
+bash scripts/lake_gate.sh "$hr/lean" "$hr/lake.txt" KLawC/Shards || record_failure "근로시간 견본 생성 프로젝트"
+python3 -I -c "
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1], encoding='utf-8')]
+recs = {r['rec']['id']: r['rec'] for r in rows if 'rec' in r}
+pairs = [r['pair'] for r in rows if 'pair' in r]
+got = sorted((recs[p['cap']]['law_name'], p['verdict']) for p in pairs if p['verdict'] not in ('le',))
+# 정상(근로시험법): 특칙이 연소자를 적용에서 빼므로 서로소. 결함(근로시험이법): 제외가 없어 특칙과 연소자 상한이 겹친다(inherit, C)
+assert got == [('근로시험법', 'disj'), ('근로시험법', 'specialis'), ('근로시험이법', 'inherit'), ('근로시험이법', 'specialis')], got
+assert [r['expired'] for r in recs.values() if r['art'] == 2000 and r['para'] == 4] == ['20201231', '20201231'], recs
+assert not [r for r in rows if 'fail' in r], rows
+" "$hr/hours.jsonl" || record_failure "근로시간 견본의 정확한 짝 판정"
+grep -q "_disj : Scope.disj" "$hr/lean/KLawC/HoursChecks.lean" && grep -q "_psub : Scope.psub" "$hr/lean/KLawC/HoursChecks.lean" \
+  && grep -q "_clash : clashAt" "$hr/lean/KLawC/HoursChecks.lean" || record_failure "근로시간 정리 생성"
+phase_end
+
+phase_start "6bc. 공소시효 표·법정형 견본 (#210)"
+# 형사절차법·군사절차법 표가 모든 형에서 같다는 정리, 겹침·읽기 갈림 증인, 벌칙 기간. 깨진 사본(제4호 6년)은 반례를 낸다
+lm="$tmp_root/limit"
+mkdir -p "$lm"
+python3 -I tests/test_klimit.py "$lm" > "$lm/log.txt" 2>&1 || { cat "$lm/log.txt"; record_failure "공소시효 표 견본"; }
+for v in good bad; do
+  bash scripts/lake_gate.sh "$lm/$v/lean" "$lm/$v-lake.txt" KLawC/Shards || record_failure "공소시효 표 생성 프로젝트 ($v)"
+done
 phase_end
 
 phase_start "6c. 검사 모듈 견본 생성·빌드"
