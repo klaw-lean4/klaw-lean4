@@ -334,9 +334,9 @@ else
   if ! "$KLAW_BUILD" all --raw tests/samples/sample_ext --out "$ext_inc" --incremental --jobs "$check_jobs" > "$ext_inc/log_inc.txt" 2>&1; then
     tail -20 "$ext_inc/log_inc.txt"; record_failure "확장 견본 증분 재실행"
   else
-    diff -u <(jq -S . "$ext/summary.json") <(jq -S . "$ext_inc/summary.json") >/dev/null \
+    diff -u <(jq -S . "$ext/summary.json") <(jq -S . "$ext_inc/summary.json") \
       || record_failure "확장 견본 전체 vs 증분 summary.json 동치"
-    diff -u <(sort "$ext/faults.jsonl") <(sort "$ext_inc/faults.jsonl") >/dev/null \
+    diff -u <(sort "$ext/faults.jsonl") <(sort "$ext_inc/faults.jsonl") \
       || record_failure "확장 견본 전체 vs 증분 faults.jsonl 동치"
   fi
 fi
