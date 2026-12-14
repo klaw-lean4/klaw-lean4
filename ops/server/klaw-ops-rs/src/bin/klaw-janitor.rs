@@ -28,6 +28,16 @@ fn dir_size(p: &Path) -> u64 {
     total
 }
 
+fn expand_tilde(raw: &str) -> std::path::PathBuf {
+    if raw == "~" {
+        home_dir()
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        home_dir().join(rest)
+    } else {
+        std::path::PathBuf::from(raw)
+    }
+}
+
 fn main() {
     let dry = env::args().any(|a| a == "--dry-run");
     let mut cfg = read_env_file(&home_dir().join(".config/klaw/health.env"));
@@ -49,8 +59,9 @@ fn main() {
     let cutoff = now_unix() - keep_days * 86400.0;
 
     let mut found: Vec<(String, u64)> = Vec::new();
-    for root in &roots {
-        let Ok(entries) = fs::read_dir(root) else { continue };
+    for root_str in &roots {
+        let root = expand_tilde(root_str);
+        let Ok(entries) = fs::read_dir(&root) else { continue };
         for e in entries.flatten() {
             let path = e.path();
             let name = e.file_name().to_string_lossy().to_string();
@@ -95,5 +106,18 @@ fn main() {
     }
     if !dry {
         notify_discord(&cfg, &title, if do_delete { GREEN } else { YELLOW }, &mut lines);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_expand_tilde() {
+        let home = home_dir();
+        assert_eq!(expand_tilde("~"), home);
+        assert_eq!(expand_tilde("~/builds/out"), home.join("builds/out"));
+        assert_eq!(expand_tilde("/var/tmp/out"), std::path::PathBuf::from("/var/tmp/out"));
     }
 }

@@ -236,6 +236,119 @@ fn failed_units() -> Vec<String> {
         .collect()
 }
 
+fn uid_to_name_map() -> BTreeMap<u32, String> {
+    let mut map = BTreeMap::new();
+    if let Ok(text) = fs::read_to_string("/etc/passwd") {
+        for line in text.lines() {
+            let mut parts = line.split(':');
+            let Some(name) = parts.next() else { continue };
+            let _ = parts.next(); // password
+            if let Some(uid) = parts.next().and_then(|s| s.parse::<u32>().ok()) {
+                map.insert(uid, name.to_string());
+            }
+        }
+    }
+    map
+}
+
+/// 계정별 메모리(RSS)·swap 상위. 다른 계정 것은 알리기만 한다.
+fn top_users(n: usize) -> Vec<String> {
+    let mut rss: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut swp: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut top: BTreeMap<u32, (u64, String)> = BTreeMap::new();
+
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let pid = fname.to_string_lossy();
+            if !pid.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+                continue;
+            };
+            let (mut uid, mut vm_rss, mut vm_swap) = (None, 0u64, 0u64);
+            let mut proc_name = String::from("?");
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("Uid:") {
+                    uid = rest.split_whitespace().next().and_then(|s| s.parse::<u32>().ok());
+                } else if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    vm_rss = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                } else if let Some(rest) = line.strip_prefix("VmSwap:") {
+                    vm_swap = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                } else if let Some(rest) = line.strip_prefix("Name:") {
+                    proc_name = rest.trim().to_string();
+                }
+            }
+            let Some(uid) = uid else { continue };
+            *rss.entry(uid).or_insert(0) += vm_rss;
+            *swp.entry(uid).or_insert(0) += vm_swap;
+            let cur_top = top.get(&uid).map(|x| x.0).unwrap_or(0);
+            if vm_rss > cur_top {
+                top.insert(uid, (vm_rss, proc_name));
+            }
+        }
+    }
+
+    let mut sl: BTreeMap<u32, u64> = BTreeMap::new();
+    if let Ok(entries) = fs::read_dir("/sys/fs/cgroup/user.slice") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if let Some(uid_str) = name.strip_prefix("user-").and_then(|s| s.strip_suffix(".slice")) {
+                if let Ok(uid) = uid_str.parse::<u32>() {
+                    if let Ok(val) = fs::read_to_string(entry.path().join("memory.swap.current")) {
+                        if let Ok(bytes) = val.trim().parse::<u64>() {
+                            sl.insert(uid, bytes / 1024);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut uids: Vec<u32> = rss.keys().chain(sl.keys()).copied().collect::<BTreeSet<_>>().into_iter().collect();
+    uids.sort_by_key(|&u| {
+        let r = rss.get(&u).copied().unwrap_or(0);
+        let s = swp.get(&u).copied().unwrap_or(0).max(sl.get(&u).copied().unwrap_or(0));
+        std::cmp::Reverse(r + s)
+    });
+    let names = uid_to_name_map();
+    let fmt_g = |kb: u64| format!("{:.1}G", kb as f64 / 1048576.0);
+    uids.into_iter()
+        .take(n)
+        .map(|uid| {
+            let uname = names.get(&uid).cloned().unwrap_or_else(|| uid.to_string());
+            let r = rss.get(&uid).copied().unwrap_or(0);
+            let s_proc = swp.get(&uid).copied().unwrap_or(0);
+            let s_sl = sl.get(&uid).copied().unwrap_or(0);
+            let extra = s_sl.saturating_sub(s_proc);
+            let mut line = format!("{uname}: 메모리 {}, swap {}", fmt_g(r), fmt_g(s_proc.max(s_sl)));
+            if extra > 1048576 {
+                line.push_str(&format!("(프로세스 밖 {}: tmpfs 등)", fmt_g(extra)));
+            }
+            if let Some((tr, tn)) = top.get(&uid) {
+                line.push_str(&format!(", 가장 큰 프로세스 {tn} {}", fmt_g(*tr)));
+            }
+            line
+        })
+        .collect()
+}
+
+fn prune_stale_keys(st: &mut BTreeMap<String, JVal>, vals: &BTreeMap<String, (f64, &'static str)>) {
+    let stale: Vec<String> = st
+        .keys()
+        .filter(|k| {
+            k.as_str() != "_vm"
+                && (k.starts_with("disk ") || k.starts_with("mem ") || k.starts_with("swap"))
+                && !vals.contains_key(k.trim_end_matches(|c| c == '@' || c == '?'))
+        })
+        .cloned()
+        .collect();
+    for k in stale {
+        st.remove(&k);
+    }
+}
+
 fn our_queue_scopes() -> Vec<String> {
     let out = run_cmd_stdout(
         "systemctl",
@@ -373,6 +486,10 @@ fn main() {
             if !did.is_empty() {
                 lines.push(format!("한 일: {}", did.join("; ")));
             }
+            if worst != "ok" {
+                lines.push("메모리·swap 상위(다른 계정 것은 알리기만 함):".to_string());
+                lines.extend(top_users(5));
+            }
             if notify_discord(&cfg, title, color, &lines) || !cfg.contains_key("DCARD_DIR") {
                 for (k, _, lv, _) in &changed {
                     st.insert(k.clone(), JVal::Str((*lv).to_string()));
@@ -380,6 +497,7 @@ fn main() {
                 }
             }
         }
+        prune_stale_keys(&mut st, &vals);
     }
 
     let head = queue_status();
@@ -396,4 +514,33 @@ fn main() {
     }
     println!("{line}");
     let _ = write_atomic(&state_path, &JVal::Obj(st).to_json());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_prune_stale_keys() {
+        let mut st = BTreeMap::new();
+        st.insert("disk /".to_string(), JVal::Str("ok".to_string()));
+        st.insert("disk /old".to_string(), JVal::Str("warn".to_string()));
+        st.insert("disk /old@".to_string(), JVal::Num(100.0));
+        st.insert("disk /old?".to_string(), JVal::Null);
+        st.insert("swap in".to_string(), JVal::Str("ok".to_string()));
+        st.insert("_vm".to_string(), JVal::Obj(BTreeMap::new()));
+        st.insert("frozen".to_string(), JVal::Arr(vec![]));
+
+        let mut vals = BTreeMap::new();
+        vals.insert("disk /".to_string(), (50.0, "ok"));
+
+        prune_stale_keys(&mut st, &vals);
+        assert!(st.contains_key("disk /"));
+        assert!(st.contains_key("_vm"));
+        assert!(st.contains_key("frozen"));
+        assert!(!st.contains_key("disk /old"));
+        assert!(!st.contains_key("disk /old@"));
+        assert!(!st.contains_key("disk /old?"));
+        assert!(!st.contains_key("swap in"));
+    }
 }
