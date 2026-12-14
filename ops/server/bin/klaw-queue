@@ -72,6 +72,8 @@ WARM_SEC = 60        # 기록이 없는 일은 이 시간이 지나면 첫 몫�
 HIGH_SLACK = G       # memory.high 는 페이지 캐시도 세므로 몫보다 이만큼 위에 건다(여기에 매핑한 파일을 더한다)
 SLOT_START, SLOT_SEC = 4, 10.0      # 자동 슬롯의 처음 값과 다시 보는 간격
 BLOCK_SEC = 600      # 앞선 일이 자리를 못 얻고 이만큼 기다렸으면 뒤의 일이 새치기하지 않는다
+PSI_GATE_AVAIL_BYTES = 16 * G
+PSI_GATE_AVAIL_RATIO = 0.35
 
 
 # ---------- 계획(순수 함수, tests/test_klaw_queue_plan.py) ----------
@@ -223,9 +225,19 @@ def safe(run, cap_mem):
     return free >= 0
 
 
-def next_slots(n, running, waiting, psi, top):
+def mem_pressure_active(avail, total):
+    """가용 메모리가 문턱 이상이면 페이지 캐시 회수·순수 디스크 IO PSI를 메모리 압박으로 보지 않는다."""
+    if total is None or total <= 0 or avail is None:
+        return True
+    return avail < min(PSI_GATE_AVAIL_BYTES, int(total * PSI_GATE_AVAIL_RATIO))
+
+
+def next_slots(n, running, waiting, psi, top, mem_avail=None, mem_total=None):
     """자동 슬롯의 다음 값(1 ~ top). psi: {"memory": some avg10, "io": full avg10, "cpu": some avg10} (%)."""
-    if psi.get("memory", 0) > 10 or psi.get("io", 0) > 40:
+    active = mem_pressure_active(mem_avail, mem_total)
+    mem_psi = psi.get("memory", 0) if active else 0
+    io_thrashing = active and psi.get("io", 0) > 40 and psi.get("memory", 0) > 3
+    if mem_psi > 10 or io_thrashing:
         return max(1, min(n, running) // 2)
     if waiting and running >= n and psi.get("cpu", 0) < 80:
         return min(top, n + 1)
@@ -481,7 +493,7 @@ class Queue:
             return 10 ** 6, False
         n, now = int(st.get("n") or min(SLOT_START, top)), time.time()
         if running is not None and now - st.get("at", 0) >= SLOT_SEC:
-            n = next_slots(n, running, waiting, pressure(), top)
+            n = next_slots(n, running, waiting, pressure(), top, meminfo("MemAvailable"), meminfo("MemTotal"))
             self.put_slots({"n": n, "at": now})
         return n, True
 
@@ -685,14 +697,17 @@ def slice_props(q, weight=None):
 
 
 def cgroup_use(pid, scope):
-    """(실제 메모리, CPU 초, 매핑한 파일). 페이지 캐시는 뺀다: 모자라면 커널이 거둬 가므로 예약할 필요가 없다."""
+    """(실제 메모리, CPU 초, 매핑한 파일, 페이지 캐시). 페이지 캐시는 뺀다: 모자라면 커널이 거둬 가므로 예약할 필요가 없다."""
     rel = open(f"/proc/{pid}/cgroup").read().strip().rpartition("::")[2]
     if not rel.endswith(scope):
         return None
     d = Path("/sys/fs/cgroup" + rel)
     st = dict(x.split() for x in (d / "memory.stat").read_text().splitlines())
     cpu = dict(x.split() for x in (d / "cpu.stat").read_text().splitlines())
-    return sum(int(st.get(k, 0)) for k in ("anon", "shmem", "kernel")), int(cpu["usage_usec"]) / 1e6, int(st.get("file_mapped", 0))
+    return (sum(int(st.get(k, 0)) for k in ("anon", "shmem", "kernel")),
+            int(cpu["usage_usec"]) / 1e6,
+            int(st.get("file_mapped", 0)),
+            int(st.get("file", 0)))
 
 
 class Grant:
@@ -753,7 +768,7 @@ def execute(q, lockf, runf, info, cmd):
     peak = cpu = 0
     head, wrote = f"{info['user']} {info['name']}", 0.0
     base, every = 400 if info["prio"] <= 2 else 100, 0.9 if "claim" in info else GRANT_SEC if grant else 5
-    high, mapped, marks = None, 0, [(info["start"], 0.0)]
+    high, mapped, file_cache, marks = None, 0, 0, [(info["start"], 0.0)]
     quantum, level = float(q.conf.get("QUEUE_QUANTUM") or 900), 0
     while True:
         try:
@@ -776,7 +791,7 @@ def execute(q, lockf, runf, info, cmd):
         with contextlib.suppress(OSError, ValueError, KeyError):
             u = cgroup_use(p.pid, scope)
             if u:
-                peak, cpu, mapped = max(peak, u[0]), u[1], u[2]
+                peak, cpu, mapped, file_cache = max(peak, u[0]), u[1], u[2], u[3]
                 info["used"] = u[0]
                 # 최근 20초 동안 쓴 코어 수. 막 시작한 일은 아직 모르는 것으로 둔다
                 marks = [m for m in marks if time.time() - m[0] < 20] or marks[-1:]
@@ -792,8 +807,14 @@ def execute(q, lockf, runf, info, cmd):
                     alone = q.lease_of(info) if "claim" in info else True
                     rewrite(runf, head, info)
                 # 옆에 남이 없거나 몫이 상한이면 걸지 않는다. 256M 단위로 올려 자잘한 변화에 다시 걸지 않게 한다
-                new = None if alone or info["res_mem"] >= min(info["mem"], q.cap_mem) else (
-                    (info["res_mem"] + HIGH_SLACK + mapped) // (G // 4) + 1) * (G // 4)
+                top = min(info["mem"], q.cap_mem)
+                if alone or info["res_mem"] >= top:
+                    new = None
+                else:
+                    active = mem_pressure_active(meminfo("MemAvailable"), meminfo("MemTotal"))
+                    cache_slack = mapped if active else max(file_cache, mapped)
+                    cand = ((info["res_mem"] + HIGH_SLACK + cache_slack) // (G // 4) + 1) * (G // 4)
+                    new = None if cand >= top else cand
                 if new != high:
                     high = new
                     set_high(scope, high)

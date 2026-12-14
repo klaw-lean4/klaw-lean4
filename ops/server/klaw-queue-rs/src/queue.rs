@@ -12,16 +12,18 @@ use std::time::Duration;
 
 use crate::json::{self, obj, Value};
 use crate::scheduler::{
-    cpu_lease, estimate, fits_budget, floor_mem, is_exclusive_name, is_heavy_cmd,
-    is_heavy_name, job_key, lease, next_slots_gradient, parse_size, plan, safe_or_soft_overcommit,
-    share, start_mem, GrantState, HistEntry, Job, Lane, RunInfo, BLOCK_SEC, G, GRANT_SEC,
-    HIGH_SLACK, KEEP_FREE, MIN_CPU, MIN_SAMPLES, RAISE_SEC, SLOT_SEC, SLOT_START,
+    compute_memory_high, cpu_lease, estimate, evaluate_psi, fits_budget, floor_mem,
+    is_exclusive_name, is_heavy_cmd, is_heavy_name, job_key, lease, next_slots_gradient,
+    parse_size, plan, safe_or_soft_overcommit, share, start_mem, GrantState, HistEntry, Job, Lane,
+    RunInfo, BLOCK_SEC, G, GRANT_SEC, KEEP_FREE, MIN_CPU, MIN_SAMPLES, RAISE_SEC, SLOT_SEC,
+    SLOT_START,
 };
 use crate::sysfs::{
     self, cgroup_set_freeze, cgroup_usage, clear_cloexec, cpu_count, current_pid, current_uid,
-    current_user, flock_blocking, meminfo, now_nanos, now_secs, proc_alive, read_disk,
-    read_loadavg, read_mem_telemetry, read_psi, received_signal, set_cpu_io_weight,
-    set_memory_high, systemctl_set_property, try_flock, InotifyWatcher, LOCK_EX, LOCK_SH,
+    current_user, flock_blocking, meminfo, now_nanos, now_secs, page_size_bytes, proc_alive,
+    read_disk, read_loadavg, read_mem_telemetry, read_psi, read_vmstat_pswpin, received_signal,
+    set_cpu_io_weight, set_memory_high, systemctl_set_property, try_flock, InotifyWatcher, LOCK_EX,
+    LOCK_SH,
 };
 
 pub const SLICE: &str = "klawqueue.slice";
@@ -550,15 +552,32 @@ impl Queue {
             .and_then(|v| v.get("prev_psi"))
             .and_then(|x| x.as_f64())
             .unwrap_or(0.0);
+        let prev_pswpin = st
+            .as_ref()
+            .and_then(|v| v.get("prev_pswpin"))
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
         let now = now_secs();
         if let Some(run_n) = running {
             if now - at >= SLOT_SEC {
                 let psi = read_psi();
-                n = next_slots_gradient(n, run_n, waiting, &psi, prev_psi, top);
+                let mem = read_mem_telemetry();
+                let cur_pswpin = read_vmstat_pswpin();
+                let dt = now - at;
+                let swap_in_mb_s = if at > 0.0 && dt > 0.0 && cur_pswpin >= prev_pswpin {
+                    ((cur_pswpin - prev_pswpin) as f64) * (page_size_bytes() as f64)
+                        / 1_048_576.0
+                        / dt
+                } else {
+                    0.0
+                };
+                let eff = evaluate_psi(&psi, &mem, swap_in_mb_s);
+                n = next_slots_gradient(n, run_n, waiting, &eff, prev_psi, top);
                 self.put_slots(&obj(vec![
                     ("n", Value::Int(n as i64)),
                     ("at", Value::Num(now)),
-                    ("prev_psi", Value::Num(psi.mem_some10)),
+                    ("prev_psi", Value::Num(eff.mem_some10)),
+                    ("prev_pswpin", Value::Int(cur_pswpin as i64)),
                 ]));
             }
         }
@@ -612,7 +631,9 @@ impl Queue {
         me_ri.growth_rate = growth_rate;
         me_ri.high_throttled = high_throttled;
         let psi = read_psi();
-        let (new_res, new_claim, want) = lease(&me_ri, &others, contended, self.cap_mem, &psi);
+        let mem = read_mem_telemetry();
+        let eff = evaluate_psi(&psi, &mem, 0.0);
+        let (new_res, new_claim, want) = lease(&me_ri, &others, contended, self.cap_mem, &eff);
         let start_cpu = info.get("start_cpu").and_then(|x| x.as_f64()).unwrap_or(1.0);
         let rate = info.get("rate").and_then(|x| x.as_f64());
         let new_cpu = cpu_lease(start_cpu, rate, contended);
@@ -843,6 +864,7 @@ pub fn print_status(q: &Queue, as_json: bool) -> i32 {
     if as_json {
         let mem = read_mem_telemetry();
         let psi = read_psi();
+        let eff_psi = evaluate_psi(&psi, &mem, 0.0);
         let (l1, l5, l15) = read_loadavg();
         let disk = read_disk("/");
         let hist = q.history();
@@ -946,6 +968,12 @@ pub fn print_status(q: &Queue, as_json: bool) -> i32 {
                     ("mem_full10", Value::Num(psi.mem_full10)),
                     ("io_some10", Value::Num(psi.io_some10)),
                     ("io_full10", Value::Num(psi.io_full10)),
+                    ("eff_mem_some10", Value::Num(eff_psi.mem_some10)),
+                    ("eff_mem_full10", Value::Num(eff_psi.mem_full10)),
+                    ("mem_pressure_active", Value::Bool(eff_psi.mem_pressure_active)),
+                    ("io_thrashing", Value::Bool(eff_psi.io_thrashing)),
+                    ("disk_io_busy", Value::Bool(eff_psi.disk_io_busy)),
+                    ("level", Value::Str(eff_psi.level().into())),
                 ]),
             ),
             (
@@ -1581,7 +1609,7 @@ pub fn acquire(q: &Queue, me: &Value, wait: bool, key_ttl: f64) -> AcquireResult
                         let run_ri: Vec<RunInfo> = run.iter().map(val_to_runinfo).collect();
                         let mut sim_ri = run_ri.clone();
                         sim_ri.push(val_to_runinfo(&info));
-                        let psi = read_psi();
+                        let eff_psi = evaluate_psi(&read_psi(), &read_mem_telemetry(), 0.0);
 
                         if room
                             && starts.get(&tname).copied() == Some(0.0)
@@ -1590,7 +1618,7 @@ pub fn acquire(q: &Queue, me: &Value, wait: bool, key_ttl: f64) -> AcquireResult
                             && !( !run.is_empty() && ahead )
                             && (!q.dynamic
                                 || run.is_empty()
-                                || safe_or_soft_overcommit(&sim_ri, q.cap_mem, &psi))
+                                || safe_or_soft_overcommit(&sim_ri, q.cap_mem, &eff_psi))
                             && q.fits_now(&run, mem)
                         {
                             let runf = write_locked(
@@ -1791,6 +1819,7 @@ pub fn execute(
     let mut peak: u64 = 0;
     let mut cpu_total: f64 = 0.0;
     let mut mapped: u64 = 0;
+    let mut file_cache: u64 = 0;
     let mut high: Option<u64> = None;
     let mut level: u32 = 0;
     let mut wrote = 0.0;
@@ -1843,6 +1872,7 @@ pub fn execute(
             peak = peak.max(u.anon_mem);
             cpu_total = u.cpu_sec;
             mapped = u.file_mapped;
+            file_cache = u.file_cache;
             let dt = (now - prev_sample_t).max(0.5);
             let inst_growth = if u.anon_mem > prev_used {
                 (u.anon_mem - prev_used) as f64 / dt
@@ -1898,12 +1928,17 @@ pub fn execute(
             };
 
             let res_mem = info.get("res_mem").and_then(|x| x.as_u64()).unwrap_or(mem_max);
-            let new_high = if alone || lane == Lane::Bypass || res_mem >= mem_max.min(q.cap_mem) {
-                None
-            } else {
-                let unit = G / 4;
-                Some(((res_mem.saturating_add(HIGH_SLACK).saturating_add(mapped)) / unit + 1) * unit)
-            };
+            let eff_psi = evaluate_psi(&read_psi(), &read_mem_telemetry(), 0.0);
+            let new_high = compute_memory_high(
+                alone,
+                lane,
+                res_mem,
+                mem_max,
+                q.cap_mem,
+                mapped,
+                file_cache,
+                eff_psi.mem_pressure_active,
+            );
             if new_high != high {
                 high = new_high;
                 set_memory_high(&scope, high);
@@ -2025,7 +2060,10 @@ pub fn run_rebalance(q: &Queue) -> i32 {
         let old_res = info.get("res_mem").and_then(|x| x.as_u64()).unwrap_or(0);
         let pid = info.get("pid").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
         let scope = format!("klaw-queue-{}.scope", pid);
+        let (mut mapped, mut file_cache) = (0u64, 0u64);
         if let Some(u) = cgroup_usage(pid, &scope) {
+            mapped = u.file_mapped;
+            file_cache = u.file_cache;
             if let Some(m) = info.as_obj_mut() {
                 m.insert("used".into(), Value::Int(u.anon_mem as i64));
             }
@@ -2043,12 +2081,22 @@ pub fn run_rebalance(q: &Queue) -> i32 {
                     let _ = rewrite_file(&mut f, &format!("{} {}", user, name), &info);
                 }
                 let mem_max = info.get("mem").and_then(|x| x.as_u64()).unwrap_or(q.cap_mem);
-                let high = if alone || new_res >= mem_max.min(q.cap_mem) {
-                    None
-                } else {
-                    let unit = G / 4;
-                    Some(((new_res.saturating_add(HIGH_SLACK)) / unit + 1) * unit)
-                };
+                let lane = info
+                    .get("lane")
+                    .and_then(|x| x.as_str())
+                    .and_then(Lane::from_str)
+                    .unwrap_or(Lane::Build);
+                let eff_psi = evaluate_psi(&read_psi(), &read_mem_telemetry(), 0.0);
+                let high = compute_memory_high(
+                    alone,
+                    lane,
+                    new_res,
+                    mem_max,
+                    q.cap_mem,
+                    mapped,
+                    file_cache,
+                    eff_psi.mem_pressure_active,
+                );
                 set_memory_high(&scope, high);
             }
         }

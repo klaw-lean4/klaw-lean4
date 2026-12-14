@@ -106,15 +106,18 @@ def psi(kind):
 
 
 def mem_level(cfg, m, relax=False):
-    """relax 면 풀어 줄 때의 기준: 남은 메모리는 3%p 더, PSI 는 0.6배 아래로 내려와야 한 단계 낮다."""
+    """relax 면 풀어 줄 때의 기준: 남은 메모리는 3%p 더, PSI 는 0.6배 아래로 내려와야 한 단계 낮다.
+    가용 메모리가 넉넉할 때(>= min(16G, 35%))는 페이지 캐시 회수·디스크 IO PSI만으로 경보를 올리지 않는다."""
     pct = 100 * m["MemAvailable"] / m["MemTotal"] - (3 if relax else 0)
     some, full = [x / 0.6 if relax else x for x in (psi("some"), psi("full"))]
     f = lambda k, d: float(cfg.get(k, d))
-    if pct <= f("MEM_FATAL", 3) or m["MemAvailable"] <= 4 * watermark_min() or full >= f("PSI_FATAL", 40):
+    gate = min(int(f("PSI_GATE_AVAIL_GB", 16) * 1024 ** 3), int(m["MemTotal"] * f("PSI_GATE_PCT", 35) / 100.0))
+    use_psi = m["MemAvailable"] < gate
+    if pct <= f("MEM_FATAL", 3) or m["MemAvailable"] <= 4 * watermark_min() or (use_psi and full >= f("PSI_FATAL", 40)):
         return "fatal"
-    if pct <= f("MEM_CRIT", 7) or full >= f("PSI_CRIT", 15):
+    if pct <= f("MEM_CRIT", 7) or (use_psi and full >= f("PSI_CRIT", 15)):
         return "crit"
-    if pct <= f("MEM_WARN", 15) or some >= f("PSI_WARN", 25):
+    if pct <= f("MEM_WARN", 15) or (use_psi and some >= f("PSI_WARN", 25)):
         return "warn"
     return "ok"
 
