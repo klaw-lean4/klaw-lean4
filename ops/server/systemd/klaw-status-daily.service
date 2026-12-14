@@ -3,5 +3,5 @@ Description=klaw: 서버 하루 한 줄 요약
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 -I %h/.local/bin/klaw-status --daily
+ExecStart=%h/.local/bin/klaw-status --daily
 MemoryMax=64M
