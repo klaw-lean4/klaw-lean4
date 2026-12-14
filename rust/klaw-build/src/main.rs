@@ -2989,6 +2989,26 @@ fn run_lake_batched(lean_dir: &Path, lake_batch: usize) -> i32 {
             .map(|s| s.code().unwrap_or(1))
             .unwrap_or(1)
     };
+    let run_lake_logged = |args: &[String], log_path: Option<&Path>| -> i32 {
+        match Command::new(&lake_exe)
+            .args(args)
+            .current_dir(lean_dir)
+            .output()
+        {
+            Ok(out) => {
+                let _ = std::io::stdout().write_all(&out.stdout);
+                let _ = std::io::stderr().write_all(&out.stderr);
+                if let Some(lp) = log_path {
+                    let mut combined = Vec::with_capacity(out.stdout.len() + out.stderr.len());
+                    combined.extend_from_slice(&out.stdout);
+                    combined.extend_from_slice(&out.stderr);
+                    let _ = write_bytes(lp, &combined);
+                }
+                out.status.code().unwrap_or(1)
+            }
+            Err(_) => 1,
+        }
+    };
     let (kernel_mods, gen_mods) = collect_lake_modules(lean_dir);
     if !kernel_mods.is_empty() {
         let mut args = vec!["build".to_string()];
@@ -3012,7 +3032,8 @@ fn run_lake_batched(lean_dir: &Path, lake_batch: usize) -> i32 {
             idx = end;
         }
     }
-    run_lake(&["build".to_string()])
+    let log_path = lean_dir.parent().map(|p| p.join("lake.log"));
+    run_lake_logged(&["build".to_string()], log_path.as_deref())
 }
 
 struct DagTask {
