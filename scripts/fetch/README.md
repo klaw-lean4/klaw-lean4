@@ -54,8 +54,8 @@ python3 scripts/fetch/nts_prec_batch.py \
 python3 scripts/fetch/nts_prec_batch.py --catalog ... --staging ... --limit 20
 ```
 
-- 전역 속도 제한: 모든 스레드가 `RateLimiter`(`--rps`, 기본 3.0)를 공유합니다. taxlaw.nts.go.kr은 동시 요청이 쌓이면 502가 쏟아져(50 동시 벤치에서 502 46%) 성공 처리량 상한이 약 3 req/s입니다. 올리지 마세요.
-- 재개 안전: 이미 받은 <일련번호>.xml은 건너뛰므로 끊겨도 다시 돌리면 이어받습니다. 502·타임아웃·연결 오류는 최대 2회 재시도(2초/5초 백오프).
+- 전역 속도 제한: 모든 스레드가 `RateLimiter`(`--rps`, 기본 3.0)를 공유합니다. taxlaw.nts.go.kr은 동시 요청이 쌓이면 502가 쏟아져(50 동시 벤치에서 502 46%) 성공 처리량 상한이 약 3 req/s입니다. 올리지 마세요. `law.go.kr`의 `302 Location` 헤더에서 `ntstDcmId`만 추출하고 `taxlaw.nts.go.kr` 본문 API만 호출하므로 건당 `taxlaw.nts.go.kr` 요청은 1회입니다.
+- 재개 안전: 이미 받은 `<일련번호>.xml`은 건너뛰므로 끊겨도 다시 돌리면 이어받습니다. 502·타임아웃·연결 오류는 최대 2회 재시도(2초/5초 백오프)하며, 연속 실패가 `--max-consecutive-fails`(기본 30)에 도달하면 서버 부하를 막기 위해 조기 중단합니다(`nts_batch.DONE` 미생성, 종료 코드 2).
 - 출력은 klaw와 같은 PrecService XML이며, 진행·실패 기록(`nts_progress.jsonl`, `nts_failed.jsonl`, 완료 시 `nts_batch.DONE`)은 스테이징 디렉터리에 남습니다.
 - 사건종류명·코드를 채우려면 `--evt-map`에 일련번호별 사건종류 jsonl을 줄 수 있습니다.
 

@@ -5,8 +5,8 @@ fetch_law.py가 DRF XML이 없는 출처('국세법령정보시스템') 판례 �
 건너뛰는데, 그 본문을 이 수집기가 받는다. 일련번호 1건당 요청은 두 번이고,
 두 요청 모두 전역 속도 제한(RateLimiter)에 차감된다.
 
-  1. GET  http://www.law.go.kr/LSW/precInfoP.do?precSeq=<serial>&mode=0 (리다이렉트 추적)
-     -> taxlaw.nts.go.kr 최종 URL에 ntstDcmId가 실려 온다
+  1. GET  https://www.law.go.kr/LSW/precInfoP.do?precSeq=<serial>&mode=0 (리다이렉트 중단)
+     -> Location 헤더의 ntstDcmId만 추출하고 taxlaw.nts.go.kr JSP 페이지는 받지 않는다
   2. POST https://taxlaw.nts.go.kr/action.do  actionId=ASIQTB002PR01
      paramData={"dcmDVO":{"ntstDcmId":"<id>","mode":"0"}} (form-urlencoded)
      -> JSON: 메타데이터(dcmDVO) + HTML 본문(dcmHwpEditorDVOList[].dcmFleByte)
@@ -18,16 +18,25 @@ fetch_law.py가 DRF XML이 없는 출처('국세법령정보시스템') 판례 �
 """
 import html as htmllib
 import json
+import os
 import re
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
-PREC_URL = "http://www.law.go.kr/LSW/precInfoP.do?precSeq={serial}&mode=0"
+PREC_URL = "https://www.law.go.kr/LSW/precInfoP.do?precSeq={serial}&mode=0"
 ACTION_URL = "https://taxlaw.nts.go.kr/action.do"
 ACTION_ID = "ASIQTB002PR01"
+
+STATUS_OK = "OK"
+STATUS_EMPTY = "EMPTY_CONTENT"
+STATUS_NO_DCM_ID = "NO_DCM_ID"
+STATUS_API_FAIL = "API_FAIL"
+
+_XML_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 # ntstDcmClCd (문서구분, 코드 그룹 19378)
 # ntstDcmDcsClCd (결정구분, 코드 그룹 19375)
@@ -52,7 +61,7 @@ class RateLimiter:
     """Strict global token pacing so outbound requests never exceed `rps`."""
 
     def __init__(self, rps: float):
-        self.interval = 1.0 / max(1.0, min(rps, 20.0))
+        self.interval = 1.0 / max(0.1, min(rps, 20.0))
         self.lock = threading.Lock()
         self.next_slot = time.monotonic()
 
@@ -69,6 +78,15 @@ class RateLimiter:
             time.sleep(wait)
 
 
+class _StopAtNtsRedirect(urllib.request.HTTPRedirectHandler):
+    """www.law.go.kr -> taxlaw.nts.go.kr 리다이렉트는 따라가지 않고 Location만 읽는다."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if "ntstDcmId=" in newurl or "taxlaw.nts.go.kr" in newurl:
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def http_get(url, limiter=None, timeout=30):
     if limiter is not None:
         limiter.acquire()
@@ -77,10 +95,26 @@ def http_get(url, limiter=None, timeout=30):
         return r.geturl(), r.read()
 
 
-def resolve_dcm_id(serial, limiter=None):
-    url, _ = http_get(PREC_URL.format(serial=serial), limiter)
-    m = re.search(r"ntstDcmId=(\d+)", url)
-    return m.group(1) if m else None
+def resolve_dcm_id(serial, limiter=None, timeout=30):
+    if limiter is not None:
+        limiter.acquire()
+    req = urllib.request.Request(PREC_URL.format(serial=serial), headers={"User-Agent": UA})
+    opener = urllib.request.build_opener(_StopAtNtsRedirect())
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            final_url = r.geturl()
+            m = re.search(r"ntstDcmId=(\d+)", final_url)
+            if m:
+                return m.group(1)
+            body = r.read().decode("utf-8", "replace")
+            m = re.search(r"ntstDcmId=(\d+)", body)
+            return m.group(1) if m else None
+    except urllib.error.HTTPError as exc:
+        if 300 <= exc.code < 400:
+            loc = exc.headers.get("Location", "") if exc.headers else ""
+            m = re.search(r"ntstDcmId=(\d+)", loc)
+            return m.group(1) if m else None
+        raise
 
 
 def fetch_detail(ntst_dcm_id, limiter=None, timeout=30):
@@ -106,8 +140,19 @@ def html_to_text(h):
     return "\n".join(ln for ln in lines if ln)
 
 
+def _clean_xml_text(v):
+    return _XML_CTRL_RE.sub("", v or "")
+
+
 def cdata(v):
-    return (v or "").replace("]]>", "")
+    return _clean_xml_text(v).replace("]]>", "]]]]><![CDATA[>")
+
+
+def write_xml_atomic(out_path, xml_text):
+    tmp = out_path + ".part"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(xml_text)
+    os.replace(tmp, out_path)
 
 
 def build_xml(rec):
@@ -119,7 +164,7 @@ def build_xml(rec):
         if is_cdata:
             parts.append("<%s><![CDATA[%s]]></%s>" % (name, cdata(val), name))
         else:
-            parts.append("<%s>%s</%s>" % (name, htmllib.escape(val), name))
+            parts.append("<%s>%s</%s>" % (name, htmllib.escape(_clean_xml_text(val)), name))
 
     tag("판례정보일련번호", rec["serial"])
     tag("사건명", rec["title"], True)
@@ -144,10 +189,10 @@ def build_xml(rec):
 def scrape(serial, evt=None, limiter=None):
     dcm_id = resolve_dcm_id(serial, limiter)
     if not dcm_id:
-        return {"serial": serial, "status": "NO_DCM_ID", "content": ""}
+        return {"serial": serial, "status": STATUS_NO_DCM_ID, "content": ""}
     data = fetch_detail(dcm_id, limiter)
     if data.get("status") != "SUCCESS":
-        return {"serial": serial, "status": "API_FAIL", "msg": str(data.get("message"))[:80], "content": ""}
+        return {"serial": serial, "status": STATUS_API_FAIL, "msg": str(data.get("message"))[:80], "content": ""}
     a = (data.get("data") or {}).get(ACTION_ID) or {}
     dvo = a.get("dcmDVO") or {}
     body_html = ""
@@ -170,7 +215,7 @@ def scrape(serial, evt=None, limiter=None):
     )
     rec = {
         "serial": serial,
-        "status": "OK" if content else "EMPTY_CONTENT",
+        "status": STATUS_OK if content else STATUS_EMPTY,
         "ntstDcmId": dcm_id,
         "title": (dvo.get("ntstDcmTtl") or "").strip(),
         "case_no": case_no,
