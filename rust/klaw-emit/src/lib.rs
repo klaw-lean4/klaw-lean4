@@ -77,9 +77,10 @@ pub(crate) fn prune_stale_lean(dir: &Path, keep: &HashSet<String>) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let name = e.file_name();
-        use std::os::unix::ffi::OsStrExt;
-        let b = name.as_bytes();
-        if b.ends_with(b".lean") && !name.to_str().map_or(false, |s| keep.contains(s)) {
+        if name
+            .to_str()
+            .is_some_and(|s| s.ends_with(".lean") && !keep.contains(s))
+        {
             let _ = fs::remove_file(e.path());
         }
     }
