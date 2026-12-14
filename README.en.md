@@ -2,266 +2,412 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg" />
-  <img src="assets/banner-light.svg" alt="klaw-lean4 — Korean Law Compiler &amp; Lean 4 Formal Verifier" width="100%" />
+  <img src="assets/banner-light.svg" alt="klaw-lean4: Korean Law Compiler and Lean 4 Formal Verifier" width="100%" />
 </picture>
 
 # klaw-lean4
 
-**Korean Law Compiler · Lean 4 Formal Verifier**
+**Compile South Korean Statutes, Regulations, and Ordinances and Verify Citations and Normative Conflicts in Lean 4**
 
-*Deterministic Compiler &amp; Lean 4 Formal Verifier for Korean Statutes, Regulations &amp; Ordinances — Zero LLM at Runtime*
+*Deterministic Compiler and Lean 4 Formal Verifier for Korean Statutes, Regulations, and Ordinances — Zero LLM at Runtime*
 
 [![CI](https://github.com/klaw-lean4/klaw-lean4/actions/workflows/ci.yml/badge.svg)](https://github.com/klaw-lean4/klaw-lean4/actions/workflows/ci.yml)
 [![Lean 4](https://img.shields.io/badge/Lean_4-v4.35.0-blue.svg)](lean/lean-toolchain)
-[![Python](https://img.shields.io/badge/Python-3.12+-3776AB.svg)](requirements.txt)
-[![Proofs](https://img.shields.io/badge/sorry_%26_native__decide-0-brightgreen.svg)](scripts/check.sh)
-[![Runtime LLM](https://img.shields.io/badge/Runtime_LLM-None_(Deterministic)-10B981.svg)](docs/RIGOR.md)
-[![Axioms Audited](https://img.shields.io/badge/Axioms_Audited-345%2C878-blueviolet.svg)](lean/KLawC/Audit.lean)
+[![Rust](https://img.shields.io/badge/Engine-Rust-CE422B.svg)](rust/Cargo.toml)
+[![Axioms Audited](https://img.shields.io/badge/Axioms_Audited-350%2C952-blueviolet.svg)](lean/KLawC/Audit.lean)
 [![License](https://img.shields.io/badge/License-Apache_2.0-orange.svg)](LICENSE)
 
-[한국어](README.md) | **English**
+[한국어](README.md) · **English** · [Project Website](https://klaw-lean4.github.io/klaw-lean4/en/) · [Reader Guide](docs/guide/README.md)
 
-[Verified Results](#-verified-results-at-a-glance-2026-12-09-snapshot) · [Real-World Findings](#-real-world-verified-findings) · [Design Principles](#-design-principles--grade-system) · [Architecture](#-architecture) · [Quick Start](#-quick-start) · [Contributing](#-documentation--limitations--contributing--acknowledgments)
+[What It Checks](#what-it-checks) · [Verified Results at a Glance](#verified-results-at-a-glance) · [Real-World Verified Findings](#real-world-verified-findings) · [Full Corpus Breakdown](#full-corpus-breakdown) · [Design Principles and Grade System](#design-principles-and-grade-system) · [Architecture](#architecture) · [Quick Start](#quick-start) · [FAQ](#faq)
 
 </div>
 
 ---
 
-`klaw-lean4` is a deterministic compiler and formal verifier for South Korean statutory law. It ingests raw XML from the Ministry of Government Legislation (`law.go.kr`), parses it into a structured article/clause/item tree, resolves cross-references, and emits **Lean 4 theorems** checked by the Lean kernel — verifying citation structure, normative conflicts, numerical contradictions, and delegation scope. **No LLM is used at runtime**: the same input always produces the exact same output.
+`klaw-lean4` is a deterministic computational law compiler and formal verifier (Rules as Code) for South Korean statutory law. It parses raw XML from the Ministry of Government Legislation (`law.go.kr`) using a deterministic **Rust** pipeline, resolves cross-references, and emits **Lean 4 theorems** checked by the Lean kernel for **missing/dangling citations, normative conflicts, numeric/fine/deadline contradictions, and delegation scope**. No LLM is used at verification runtime, so the same input always produces the exact same byte-for-byte output.
 
-> **TL;DR (한국어):** `klaw-lean4`는 대한민국 법령(`law.go.kr` XML → Earley+SPPF CFG → Norm IR → Lean 4 커널)을 대상으로 하는 결정적 컴파일러·형식 검증기입니다. 통합 29,512건에서 유효 인용 1,094,334건을 검증하고, 345,878개 Lean 4 선언을 `sorry`·`native_decide`·런타임 LLM 없이 감사했습니다. 한국어 전체 문서는 [README.md](README.md)를 참고하세요.
+**한국어 요약:** `klaw-lean4`는 법제처(`law.go.kr`) 법령 원문 XML을 결정적 Rust 컴파일러로 읽어 Lean 4 정리로 옮기고, 인용 구조·규범 충돌·수치 모순·위임 범위를 Lean 커널로 검사합니다. 통합 코퍼스 **197,500건**에서 유효 인용 **2,716,338건**과 Lean 선언 **1,697,751건**(실행 합계)을 `sorry`·`native_decide`·런타임 LLM 없이 검증했습니다. 한국어 전체 문서는 [README.md](README.md)를 참고하세요.
 
 > [!NOTE]
-> Raw statute XML is **not** included in this repository. Fetch it directly via the `law.go.kr` Open API (`tests/samples/` contains only hand-written fictitious XML for testing).
+> Raw statute XML is **not** included in this repository. Users fetch their own snapshots via the `law.go.kr` Open API; [`tests/samples/`](tests/samples/) contains only hand-written fictitious XML for testing. All findings reported by this repository are mechanical and formal facts derived from statutory text and logic, not legal rulings or assessments of legislative intent.
 
 ---
 
-## 📊 Verified Results at a Glance (2026-12-09 Snapshot)
+## What It Checks
 
-Before reading a single line of code, you can see what `klaw-lean4` has verified across South Korean legislation.
+South Korean law forms a hierarchy: `Constitution → Acts → Presidential Decrees → Ministerial Orders → Administrative Rules → Local Ordinances & Rules`. `klaw-lean4` reads this entire hierarchy like a compiler and checks four categories.
 
-| Corpus | Scale | Key Metrics | Lean 4 Kernel Verification |
-|---|---|---|---|
-| **Integrated statutes &amp; administrative rules (`law` + `admrul`)**<br>*(cross-checked against 38,760 Constitutional Court decisions)* | **29,512** | Round-trip fidelity **99.997%** (`206,505 / 206,511`)<br>Valid cross-refs **97.65%** (`1,094,334 / 1,120,712`; `11,275` outside corpus)<br>Sentence/clause IR **96.63%** (`2,595,472 / 2,686,015`)<br>*(Acts 97.44% · Presidential Decrees 98.80% · Ministerial Orders 98.95% · Admin. Rules 95.35%)* | Statute errors **0** · Generated modules **311** (1 shard)<br>`lake build` **329** jobs passed<br>Axiom audit **345,878** declarations passed (`sorry`·`native_decide` **0**)<br>Default-logic &amp; exclusivity resolutions **2,070** · Consistency certificate **1** |
-| **Acts &amp; statutes** | **5,637** | Skeleton recognition **99.86%** · Citation resolution **97.9%**<br>Sentence IR **98.4%** (`1,167,585` units) | Lean **11,225** modules built (`sorry` **0**)<br>Conflict candidates 435 (147 article pairs) → `fit_resolves` **46** resolved<br>After act-restrictor comparison: **27** (15 article pairs, all grade C) · `Restrict.coexist` **138** pairs proved |
-| **Local ordinances (batch 1)** | **17,242** | Sentence IR **96.95%** | **2** definition discrepancies between ordinances and enforcement rules confirmed by source-text comparison |
-| **Constitution &amp; National Assembly Act pilot ([`pilot/`](pilot/README.md))** | Quorum rules | **5** real impeachment votes as unit tests | `sorry`·`native_decide` **0**; `#guard` source-text back-translation checks passed |
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>1. Citation Structure (Missing &amp; Circular References)</strong><br />
+      Verifies whether citations such as <code>Article 3 of the Civil Act</code>, <code>item 3, paragraph 2 of the same Act</code>, or <code>Schedule 1</code> point to existing articles, paragraphs, items, sub-items, or schedules, and detects references to deleted provisions or cyclic <em>mutatis mutandis</em> chains.
+    </td>
+    <td width="50%" valign="top">
+      <strong>2. Normative Conflicts &amp; Definition Mismatches</strong><br />
+      Detects whether one provision mandates an act (<code>shall</code>) while another prohibits the same act (<code>shall not</code>) in overlapping conditions, and flags terms defined inconsistently in two places within the same statute or ordinance.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>3. Numeric, Fine &amp; Deadline Contradictions</strong><br />
+      Uses interval arithmetic and Farkas certificates to verify whether amounts, ratios, or deadlines in lower regulations fall outside parent statutory bounds, and checks fine ceilings and progressive tax bracket boundaries across main text and schedules.
+    </td>
+    <td width="50%" valign="top">
+      <strong>4. Delegation Scope &amp; Statutory Reservation Candidates</strong><br />
+      Tracks whether statutory delegations (such as <code>as prescribed by Presidential Decree</code>) are fulfilled using a dominator tree, and flags ordinances imposing duties without an apparent statutory basis as mechanical candidates.
+    </td>
+  </tr>
+</table>
+
+---
+
+## Verified Results at a Glance
+
+Without reading a single line of code, you can see what `klaw-lean4` has verified across the entire South Korean legislative corpus.
+
+<!-- AUTO_KPI_START -->
+<table width="100%">
+  <tr>
+    <td align="center" width="25%">
+      <h3>197,500</h3>
+      <strong>Norm-Analyzed Laws</strong><br />
+      <sub>Statutes &amp; Rules 29,512 + Ordinances 167,988</sub>
+    </td>
+    <td align="center" width="25%">
+      <h3>2,716,338</h3>
+      <strong>Valid Citations (97.07%)</strong><br />
+      <sub>Resolved to existing clauses out of 2,798,337</sub>
+    </td>
+    <td align="center" width="25%">
+      <h3>10,856,700</h3>
+      <strong>Norm IR Parsed (96.97%)</strong><br />
+      <sub>Round-trip fidelity 2,673,838 / 2,673,838 (100.000%)</sub>
+    </td>
+    <td align="center" width="25%">
+      <h3>1,697,751</h3>
+      <strong>Lean 4 Axiom Audits Passed</strong><br />
+      <sub>Sum across runs · sorry 0 · native_decide 0 · LLM 0</sub>
+    </td>
+  </tr>
+</table>
+
+> **Input Snapshot:** 2026-12-09 · **Corpus Reanalysis Completed:** 2026-12-12  
+> **Full 9-Category Source Audit:** **494,915** catalog items, totaling **2,837,325,029** XML text characters (~2.84B chars).
+<!-- AUTO_KPI_END -->
+
+> Full code verification (`scripts/check.sh`) run: **<!-- AUTO_BUILD_DATE -->2026-12-11<!-- /AUTO_BUILD_DATE -->** *(tracked separately from corpus reanalysis)*.
+
+| Corpus | Scale | Round-Trip, Citations &amp; IR | Structural &amp; Conflict Metrics | Lean 4 Kernel Verification |
+|---|---|---|---|---|
+| **Statutes &amp; Administrative Rules (`law` + `admrul`)** | **29,512** | Round-trip **206,511 / 206,511** (100.000%)<br>Valid citations **1,094,422 / 1,120,717** (97.65%)<br>Sentence/item IR **2,595,333 / 2,681,591** (96.78%) | Structural signals (A) **16,854**<br>Conflict candidates **65** · Resolved **2,071**<br>Numeric conflicts **0** · Definition conflicts **27**<br>Unfulfilled delegation (M) **1,621** · Reservation candidates **87,220** | Axiom audit **350,952 declarations** passed |
+| **Local Ordinances (`ordin`)** | **167,988** | Round-trip **2,467,327 / 2,467,327** (100.000%)<br>Valid citations **1,621,916 / 1,677,620** (96.68%)<br>Sentence/item IR **8,261,367 / 8,513,861** (97.03%) | Structural signals (A) **145,307**<br>Conflict candidates **179** · Resolved **2,088**<br>Numeric conflicts **11** · Definition conflicts **60**<br>Unfulfilled delegation (M) **0** · Reservation candidates **261,103** | Axiom audit **1,346,799 declarations** passed (sum across runs) |
+| **Constitution &amp; National Assembly Act Pilot ([`pilot/`](pilot/README.md))** | Quorum rules | **5** real impeachment votes as unit tests | — | `sorry`·`native_decide` **0**, `#guard` back-translation checks passed |
 
 <details>
-<summary><b>Integrated corpus (29,512) — Default-logic &amp; exclusivity resolution breakdown (2,070 total)</b></summary>
+<summary><b>Logical &amp; Exclusivity Resolution Breakdown for Statutes &amp; Rules (2,071 resolved pairs)</b></summary>
 
+- `Implicit lex specialis` (`묵시적 특별규정`): **817**
 - `Restrict.coexist`: **973**
-- Implicit *lex specialis*: **817**
-- Same-article special provisions: **203**
-- `fit_resolves`: **57**
-- Provisos: **18**, etc. (total **2,070** resolved, consistency certificate **1**)
+- `Same-article special provisions` (`같은 조 특칙`): **198**
+- `Fitness constraint` (`적합 조건` / `fit_resolves`): **57**
+- `Provisos` (`단서`): **18**
+- `Delegation scope requirements` (`위임 범위 요건`): **5**
+- `Mutually exclusive conditions` (`배타 조건`): **2**
+- `Other`: **1**
 
 </details>
 
 ---
 
-## 🔍 Real-World Verified Findings
+## Real-World Verified Findings
 
-Every finding recorded by `klaw-lean4` is a **formally verifiable fact from the source text** — not a value judgment about legislative intent or policy. The cases below were surfaced by the pipeline and confirmed directly against the official statute text.
+The cases below were surfaced from the **2026-12-09** snapshot XML and manually verified against the official statutory text ([`docs/ir-report/findings.jsonl`](docs/ir-report/findings.jsonl)). Verification is strictly limited to what the text states: **A** denotes a structural defect signal, **C** denotes a conflict candidate with a Lean witness situation, and **M** denotes a mechanical signal such as a definition mismatch. None of these are legal conclusions.
 
-### 1. Confirmed Findings from the Integrated Corpus (29,512 statutes)
+### 1. Citations to Non-Existent Articles, Paragraphs, or Sub-Items (Grade A · Verified)
 
-| Type | Target statute / rule | Article | Fact confirmed by source-text comparison |
+| Target Statute / Rule | Source Clause | Cited Target | Fact Confirmed Against Source Text |
 |---|---|---|---|
-| **Mutual *mutatis mutandis* cycle** | 국민권익위원회 부패행위 신고사무 운영지침 *(ACRC Guidelines for Handling Corruption Reports)* | `제25조 제5항` ↔ `제31조` | Art. 25(5) applies Arts. 26–31 *mutatis mutandis*; Art. 31 applies Arts. 25 and 26 *mutatis mutandis* without paragraph limitation, forming a formal `Art. 25(5) → Art. 31 → Art. 25(5)` cycle |
-| **Duplicate / divergent definitions within one rule** | 국토교통부 부패신고 처리 및 신고자 보호 등에 관한 규정 *(MOLIT Regulations on Corruption Report Handling &amp; Whistleblower Protection)* | `제2조 제4호 · 제7호` (`"공직자"` — public official) | Subpara. 4 defines it as all MOLIT internal staff; Subpara. 7 defines it via Art. 2(3) of the Anti-Corruption Act (which includes affiliated public-institution personnel) |
-| **Duplicate / divergent definitions within one rule** | 강원지방우정청 CS강사 운영에 관한 지침 *(Gangwon Regional Postal Office — CS Instructor Guidelines)* | `제2조 제1항 · 제2항` (`"CS강사"` — CS instructor) | Para. 1 defines it as all on-site CS training staff (HQ CS instructors + POOL personnel) while also assigning the abbreviation to the narrower sub-concept; Para. 2 narrows it to HQ CS routine-training instructors only |
-| **Duplicate / divergent definitions within one rule** | 국립나주병원 의무기록관리규정 *(Naju National Hospital — Medical Records Regulations)* | `제2조 제1항 · 제11조 제1항` (`"의무기록"` — medical records) | Art. 2(1) defines it as documents/information recording diagnosis, treatment, and results; Art. 11(1) defines `"의무기록"` itself as records completed without omission from admission to discharge |
-| **Duplicate / divergent definitions within one rule** | (새만금개발청)·행정중심복합도시건설청 기술자문위원회 운영규정 *(Technical Advisory Committee Operating Regulations)* | `제11조 제2항 제3호 · 제39조 제2항 제3호` (`"재심의"` — re-deliberation) | Committee (`Art. 11`) uses it for re-deliberation after rewriting due to major defects; Sub-committee (`Art. 39`) uses it for deferral when adopting the original proposal is inappropriate |
+| **주류제조관리사에 관한 규칙** *(Rules on Liquor Manufacturing Managers)* | `제5조` (Art. 5) | 「주세법」 `제19조 제6항` 단서 *(Liquor Tax Act Art. 19(6) proviso)* | Art. 5 cites 「주세법」 Art. 19(6) proviso, while 「주세법」 Art. 19 ends at paragraph 5. |
+| **국제상표등록출원 심사사무취급규정** *(International Trademark Examination Guidelines)* | `제20조의4 제1항` (Art. 20-4(1)) | 「상표법 시행규칙」 `제34조 제3항` *(Trademark Act Enforcement Rules Art. 34(3))* | Art. 20-4 cites Art. 34(3) of the Enforcement Rules, while Art. 34 ends at paragraph 2. |
+| **과학기술기본법 시행규칙** *(Framework Act on Science and Technology Enforcement Rules)* | `제9조 제1항` (Art. 9(1)) | 시행령 `제49조 제3호 라목` *(Enforcement Decree Art. 49(3)(d))* | Art. 9 cites Enforcement Decree Art. 49(3)(d), while Art. 49(3) has no sub-items. |
+
+### 2. Divergent Definitions of the Same Term (Grade M · Verified)
+
+| Scope | Target Statute / Rule / Ordinance | Clauses (Defined Term) | Fact Confirmed Against Source Text |
+|---|---|---|---|
+| Statutes &amp; Rules | **국토교통부 부패신고 처리 및 신고자 보호 등에 관한 규정** *(MOLIT Corruption Report &amp; Whistleblower Protection Regulations)* | `제2조 제4호 · 제7호` (`공직자` / public official) | Subpara. 4 defines it as all MOLIT staff; Subpara. 7 defines it via Art. 2(3) of the Anti-Corruption and Civil Rights Commission Act. |
+| Statutes &amp; Rules | **강원지방우정청 CS강사 운영에 관한 지침** *(Gangwon Regional Post Office CS Instructor Guidelines)* | `제2조 제1항 · 제2항` (`CS강사` / CS instructor) | Para. 1 defines it as on-site CS training staff (also assigning the abbreviation to head-office instructors); Para. 2 narrows it to routine-training instructors. |
+| Statutes &amp; Rules | **국립나주병원 의무기록관리규정** *(Naju National Hospital Medical Records Regulations)* | `제2조 제1항 · 제11조 제1항` (`의무기록` / medical records) | Art. 2 defines it as documents/information recording diagnosis and treatment; Art. 11 defines it as a state where all records from admission to discharge are complete without omission. |
+| Statutes &amp; Rules | **(새만금개발청) 기술자문위원회 운영규정** *(Saemangeum Development Authority Technical Advisory Committee Regulations)* | `제11조 제2항 제3호 · 제39조 제2항 제3호` (`재심의` / re-deliberation) | Art. 11 defines it as re-deliberating a bill rewritten after major defects; Art. 39 defines it as deferring an inappropriate original proposal. |
+| Local Ordinances | **고흥군 100원 택시 운행 및 이용주민 지원에 관한 조례·시행규칙** *(Goheung County 100-Won Taxi Ordinance &amp; Rule)* | Ordinance `제2조 제3호`, Rule `제8조` (`마을 대표자` / village representative) | The ordinance defines it as the 100-Won Taxi Operations Committee chair; the rule defines it as village/block leaders or persons selected by the county governor. |
+| Local Ordinances | **계룡시 상수도 급수 조례·시행규칙** *(Gyeryong City Water Supply Ordinance &amp; Rule)* | Ordinance `제2조 제2호`, Rule `제2조 제2항` (`급수공사` / water supply work) | The ordinance defines it as installation, modification, repair, and removal of water supply facilities; the rule defines it as the entire installation from branch pipe to meter and tap. |
+
+### 3. Overlapping Obligation and Prohibition Candidate (Grade C · Verified)
+
+- **[문화유산 및 미술품 물납 심의에 관한 규정](https://www.law.go.kr/법령/%EB%AC%B8%ED%99%94%EC%9C%A0%EC%82%B0%EB%B0%8F%EB%AF%B8%EC%88%A0%ED%92%88%EB%AC%BC%EB%82%A9%EC%8B%AC%EC%9D%98%EC%97%90%EA%B4%80%ED%95%9C%EA%B7%9C%EC%A0%95)** *(Regulations on Deliberation of Payment in Kind with Cultural Heritage and Artworks, `제5조 제1항 · 제2항`)*: Paragraph 1 requires the Minister to request payment in kind from the tax office chief when deemed necessary under Art. 4; Paragraph 2 prohibits requesting payment in kind in enumerated cases. In a witness situation where both conditions hold, the same act receives both an obligation and a prohibition (no authority), flagged as a grade **C** candidate. No legal ruling is made on how the conditions apply in practice.
 
 <details>
-<summary><b>Detailed source-text comparison notes (5 cases)</b></summary>
+<summary><b>Source-Text Quote Notes (10 Verified Cases)</b></summary>
 
-- **국민권익위원회 부패행위 신고사무 운영지침 (`제25조 제5항` ↔ `제31조`)**: Art. 25(5) applies Arts. 26–31 *mutatis mutandis* to the objection procedure for investigation-result notifications. Art. 31 applies Arts. 25 and 26 *mutatis mutandis* to re-investigation-result notifications without paragraph limitation. Because Art. 31 pulls in all of Art. 25 (including para. 5, which in turn applies Art. 31), a formal cycle `Art. 25(5) → Art. 31 → Art. 25(5)` arises. Excluding the cyclic paragraph (e.g., limiting to Arts. 25(1)–(4)) would break the cycle.
-- **국토교통부 부패신고 처리 및 신고자 보호 등에 관한 규정 — `"공직자"`**: Within the same Art. 2 (Definitions), `"공직자"` is defined twice. Subpara. 4 covers all MOLIT civil servants and contract employees; Subpara. 7 covers persons under Art. 2(3) of the Act on the Prevention of Corruption and the Establishment and Management of the Anti-Corruption and Civil Rights Commission (including employees of affiliated public-interest organizations). The text alone cannot determine whether `"공직자"` in operative provisions refers to MOLIT staff only or extends to affiliated-institution personnel.
-- **강원지방우정청 CS강사 운영에 관한 지침 — `"CS강사"`**: Art. 2(1) defines `"CS강사"` as all on-site CS training staff at post offices (HQ CS instructors + CS instructor POOL personnel) while simultaneously assigning the abbreviation `(이하 'CS강사'라 칭한다)` to the narrower sub-concept `총괄국 CS강사`. Art. 2(2) then narrows `"CS강사"` to only `총괄국 CS 일상교육 수행 강사` (HQ CS routine-training instructors), creating ambiguity about whether POOL personnel are included in subsequent provisions.
-- **국립나주병원 의무기록관리규정 — `"의무기록"`**: Art. 2(1) defines `"의무기록"` as documents or information recording diagnosis, treatment, and results. Art. 11(1) (completeness management), instead of introducing a separate term such as `"완결된 의무기록"` (completed medical records), defines `"의무기록"` itself as records in which all clinical entries from admission to discharge are recorded without omission. Read literally, incomplete records would not qualify as `"의무기록"`.
-- **(새만금개발청)·행정중심복합도시건설청 기술자문위원회 운영규정 — `"재심의"`**: Within a single regulation, `"재심의"` (re-deliberation) carries different requirements depending on the committee section. Art. 11(2)(3) (committee) uses it for re-deliberation after partial or full rewriting due to major defects; Art. 39(2)(3) (new-technology sub-committee) uses it for deferral when adopting the original proposal is deemed inappropriate.
+1. **주류제조관리사에 관한 규칙 (`제5조`)**: Quotes `"제19조제6항 단서에 따라 학과시험을 면제받으려는 사람은"`, while 「주세법」 `제19조` ends at `⑤ 이미 납부하였거나 납부하여야 할 가산세는`.
+2. **국제상표등록출원 심사사무취급규정 (`제20조의4 제1항`)**: Quotes `"상표법시행규칙 제34조제3항의 규정에 따라 추첨에 참여할 3인의 심사관을"`, while 「상표법 시행규칙」 `제34조` ends at `② 심사관은 제1항에 따른 결정을 하려는 경우에는 지식재산처장에게 보고하고`.
+3. **과학기술기본법 시행규칙 (`제9조 제1항`)**: Quotes `"영 제49조제3호 라목의 규정에 따라 육성대상으로 지정하는 법인 또는 단체는"`, while Enforcement Decree `제49조 제3호` contains no sub-items.
+4. **국토교통부 규정 (`제2조 제4호 · 제7호`)**: Defines `"공직자"` in Subpara. 4 as all MOLIT employees and in Subpara. 7 as persons under Art. 2(3) of the Anti-Corruption and Civil Rights Commission Act.
+5. **강원지방우정청 지침 (`제2조 제1항 · 제2항`)**: Para. 1 defines `"CS강사"` as on-site CS training staff and assigns the abbreviation to head-office CS instructors; Para. 2 redefines it as head-office routine-training instructors.
+6. **국립나주병원 규정 (`제2조 제1항 · 제11조 제1항`)**: Art. 2 defines `"의무기록"` as documents or information recording diagnosis and treatment; Art. 11 defines it as a state of complete clinical records from admission to discharge.
+7. **새만금개발청 규정 (`제11조 제2항 제3호 · 제39조 제2항 제3호`)**: Art. 11 defines `"재심의"` as re-deliberating a rewritten bill; Art. 39 defines it as deferring an inappropriate original proposal.
+8. **고흥군 100원 택시 조례·시행규칙 (`제2조 제3호` · `제8조`)**: Ordinance defines `"마을 대표자"` as the committee chair; enforcement rule defines it as village/block leaders and governor-selected persons.
+9. **계룡시 상수도 급수 조례·시행규칙 (`제2조 제2호` · `제2조 제2항`)**: Ordinance defines `"급수공사"` as construction work on water facilities; enforcement rule defines it as the complete installation from branch pipe to meter and tap.
+10. **문화유산 및 미술품 물납 심의에 관한 규정 (`제5조 제1항 · 제2항`)**: Combines a mandatory request under Para. 1 with a prohibition under Para. 2, yielding a grade C witness conflict.
 
 </details>
 
-### 2. Confirmed Findings from Local Ordinances (batch 1: 17,242)
+### 4. Lean 4 Formal Proof Examples
 
-- **고흥군 100원 택시 조례 vs its enforcement rule**: `"마을 대표자"` (village representative) is defined as **운영위원장** (operations committee chair) in the ordinance, but as **이·반장** (village/block leader) in the enforcement rule.
-- **계룡시 상수도 급수 조례 vs its enforcement rule**: `"급수공사"` (water supply construction) is defined as **공사** (construction work) in the ordinance, but as **설비** (equipment/facilities) in the enforcement rule.
-
-### 3. Lean 4 Proof Example — Pharmaceutical Affairs Act Art. 21-2(2) ([`lean/KLawC/Examples/Yaksa.lean`](lean/KLawC/Examples/Yaksa.lean))
-
-When the grammar yields multiple readings (`R1`, `R2`), `klaw-lean4` does not arbitrarily pick one. Treating atoms as independent, a conflict witness exists for each reading (`witness_R1`, `witness_R2`); once the constraint "fit for this Act" (`fitClause`) is added — which is incompatible with the Act's prohibition conditions — the general theorem `fit_resolves_all` proves that **no conflict arises under any reading, in any situation**.
+- **Constitution &amp; National Assembly Act Quorum Pilot ([`pilot/README.md`](pilot/README.md))**:
+  - `records_pick_readings`: Out of 12 retained interpretations, proves that exactly 2 match the outcomes of all five historical impeachment votes (2004, 2016, 2024 ×2, and 2024 Han Duck-soo).
+  - `acting_zone` / `han2024_depends`: Proves that with 300 members on the register, the two acting-president quorum readings (simple majority vs. two-thirds) diverge in the exact range of **151–199 votes**.
+  - `tie_already_fails`: Proves that "in case of a tie, the motion is deemed defeated" is a confirmatory rule implied by "majority of members present."
+  - `minority_chooses` / `two_step_literal`: Formalizes National Assembly Act Art. 92 and the two-step amendment bypass in Constitution Art. 128(2) ([`pilot/KLaw/Findings/Amend.lean`](pilot/KLaw/Findings/Amend.lean)).
+- **Pharmaceutical Affairs Act Art. 21-2(2) ([`lean/KLawC/Examples/Yaksa.lean`](lean/KLawC/Examples/Yaksa.lean))**: When the grammar yields multiple readings (`R1`, `R2`), the verifier keeps all of them. Treating atoms as independent reveals conflict witnesses (`witness_R1`, `witness_R2`), whereas adding the constraint `"fit for this Act"` (`fitClause`) enables the general theorem `fit_resolves_all` to prove **zero conflicts across every reading, every situation, and every prohibition**.
 
 ```lean
-/-- 1. With atoms treated as independent: both readings have a conflict witness
-    (report received, fit, non-pharmacist/non-herbalist). -/
+/-- 1. With atoms treated as independent: both readings have a conflict witness. -/
 theorem witness_R1 : ∃ b ∈ R1, clash A b (ofList [0, 1]) = true := ⟨B11, by simp [R1], by decide +kernel⟩
 theorem witness_R2 : ∃ b ∈ R2, clash A b (ofList [0, 1]) = true := ⟨B22, by simp [R2], by decide +kernel⟩
 
-/-- 2. Under the fit constraint: for all readings, all situations, and all prohibition norms,
-    no conflict arises. -/
+/-- 2. Under the fit constraint: no conflict arises for any reading, situation, or prohibition norm. -/
 theorem no_conflict_all_readings :
     ∀ bs ∈ readings, ∀ v : Val, sat (bs.map (fitClause 1)) v = true → ∀ b ∈ bs, clash A b v = false :=
   fun bs _ v hs => fit_resolves_all A bs 1 (by decide) v hs
 ```
 
-### 4. Constitution &amp; National Assembly Act Pilot ([`pilot/README.md`](pilot/README.md))
+---
 
-- **`records_pick_readings`**: Among 12 retained readings, exactly 2 match the actual outcomes of all five impeachment votes (2004, 2016, 2024 ×2, and the 2024 Han Duck-soo vote).
-- **`acting_zone` / `han2024_depends`**: With 300 members on the register, the two readings of the acting-president impeachment quorum (simple majority vs. two-thirds) diverge in exactly the **151–199 vote** range.
-- **`tie_already_fails`**: Proves that "in case of a tie, the motion is deemed defeated" is a confirmatory provision implied by "majority of members present."
-- **`minority_chooses` / `two_step_literal`**: Formalizes National Assembly Act Art. 92 (prohibition on re-introducing a rejected bill in the same session) and the two-step bypass under Constitution Art. 128(2) (`Findings/Amend.lean`).
+## Full Corpus Breakdown
+
+The tables below summarize the latest full corpus build (`2026-12-09` snapshot, reanalyzed `2026-12-12`), synchronized with the [online results page](https://klaw-lean4.github.io/klaw-lean4/results/).
+
+<!-- AUTO_CORPUS_REPORT_START -->
+### Latest Full Corpus Build
+
+Input snapshot: **2026-12-09** · Corpus reanalysis completed: **2026-12-12**
+
+| Corpus | Laws | Valid Citations / Total | Round-Trip | IR Parsing | Structural Signals (A) | Conflict Candidates | Resolved Pairs | Numeric Conflicts | Definition Conflicts | Unfulfilled Delegation (M) | Reservation Candidates | Lean Audited Declarations (Sum) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Statutes &amp; Admin. Rules | 29,512 | 1,094,422/1,120,717 (97.65%) | 206,511/206,511 (100.000%) | 2,595,333/2,681,591 (96.78%) | 16,854 | 65 | 2,071 | 0 | 27 | 1,621 | 87,220 | 350,952 |
+| Local Ordinances | 167,988 | 1,621,916/1,677,620 (96.68%) | 2,467,327/2,467,327 (100.000%) | 8,261,367/8,513,861 (97.03%) | 145,307 | 179 | 2,088 | 11 | 60 | 0 | 261,103 | 1,346,799 |
+
+### Full Source Category Audit
+
+| Source Category | Catalog Items | Body XML Valid / Total | List XML Valid / Total | Estimated Missing Body | XML Text Characters | Processing Scope |
+|---|---:|---:|---:|---:|---:|---|
+| Administrative Rules | 24,367 | 24,367/24,367 | 244/244 | 0 | 656,880,840 | Normative analysis |
+| Admin. Adjudication Decisions | 35,352 | 35,352/35,352 | 354/354 | 0 | 194,098,716 | XML structure &amp; body check |
+| Constitutional Court Decisions | 38,760 | 38,760/38,760 | 388/388 | 0 | 119,093,380 | Const. Court cross-check |
+| Legal Interpretations | 8,979 | 8,979/8,979 | 90/90 | 0 | 34,898,680 | XML structure &amp; body check |
+| Statutes (Acts &amp; Decrees) | 5,640 | 5,640/5,640 | 57/57 | 0 | 385,911,914 | Normative analysis |
+| `licbyl` Lists | 40,085 | 0/0 | 401/401 | — | 9,636,211 | List XML check (no body) |
+| Local Ordinances | 162,349 | 162,348/162,348 | 1,624/1,624 | 0 | 779,521,388 | XML structure &amp; body check |
+| Court Precedents | 175,765 | 125,115/125,115 | 1,758/1,758 | 50,650 | 630,722,495 | XML structure &amp; body check |
+| Treaties | 3,618 | 3,618/3,618 | 37/37 | 0 | 26,561,405 | XML structure &amp; body check |
+
+Unfulfilled delegation and statutory-reservation counts are mechanical candidates, not legal defects. Lean audit declarations are summed across build executions. Full code verification (`scripts/check.sh`) does not reanalyze the corpus and is recorded separately.
+<!-- AUTO_CORPUS_REPORT_END -->
+
+> [!WARNING]
+> **Structural signal (A) counts include linker and parser false positives.** Grade A means the Lean kernel verified that the cited target is absent from the article table extracted by the front end; whether that table and citation link were extracted faithfully lies outside the kernel (see [Grade System](#design-principles-and-grade-system)). Manual spot-checks on the 2026-12-09 build found (#145):
+> - Out of 30 randomly sampled statute/rule A citation candidates (from 13,419), 8 matched the source text, 12 mislinked an external citation to the current law, 4 misread items inside tables/schedules, 1 had an empty source article, and 5 were unclear (#265, #220).
+> - Out of 145,307 ordinance A signals, 120,515 were missing-schedule citations caused by parsing schedule numbers as attachment sequence indices (#252).
+>
+> Updated numbers will replace the tables above after these parser fixes are rebuilt.
 
 ---
 
-## 🎯 Design Principles &amp; Grade System
+## Design Principles and Grade System
 
 | Principle | Description |
 |---|---|
-| **1. Zero LLM at runtime · Deterministic compilation** | The entire pipeline — raw XML → lexer/Earley parser → Norm IR → Lean 4 code generation — is deterministic code. The same input always produces the same output. |
-| **2. Interpretive ambiguity preservation** | When the grammar yields multiple readings, `klaw-lean4` never guesses one. All possible readings are kept as parameters, and proofs are stated as **"for all readings"** or **"there exists a reading."** Unparsed sentences are counted separately as **formalization failures** rather than guessed. |
-| **3. Lean 4 kernel proofs &amp; axiom audit** | All proofs close via kernel `decide` or general theorems — no `sorry`, no `native_decide`, no `admit`, no new `axiom`. `AuditCmd.lean` and `leanchecker --fresh` verify that only standard axioms (`propext`, `Classical.choice`, `Quot.sound`) are used. |
-| **4. Official sources &amp; value-neutral facts** | Evidence comes exclusively from statute text, case law, Constitutional Court decisions, and official legal interpretations — never academic commentary. Findings are stated purely as verifiable facts (e.g., `"the cited article does not exist"`, `"in situation W, two norms assign opposite modalities to the same act"`). |
+| **1. Zero LLM at Runtime · Deterministic Compilation** | Every stage from XML parsing and Earley/SPPF sentence parsing to Norm IR checking and Lean 4 emission is deterministic code. Identical inputs always yield identical outputs. |
+| **2. Interpretive Ambiguity Preservation** | When grammar allows multiple readings, all `Reading` candidates are retained as parameters and proved **"for all readings"** or **"for some reading."** Unparsed sentences are counted as **formalization failures**, never guessed. |
+| **3. Lean 4 Kernel Proofs &amp; Axiom Audit** | Proofs close using kernel `decide` and general theorems without `sorry`, `native_decide`, `admit`, or new `axiom` declarations. `AuditCmd.lean` and `leanchecker --fresh` verify that only standard axioms (`propext`, `Classical.choice`, `Quot.sound`) are used. |
+| **4. Official Sources &amp; Value-Neutral Facts** | Evidence is restricted to statutes, court precedents, Constitutional Court decisions, and official legal interpretations (no academic commentary). Findings record objective facts without value judgments. |
 
-- **Legal hierarchy**: `Constitution → Act → Presidential Decree → Ministerial Order → Administrative Rule → Ordinance/Regulation`
-- **Finding grades**:
-  - **A**: Structural defect (citation to a non-existent article, paragraph, sub-paragraph, item, or schedule). The Lean kernel confirms, by computation, that the target is absent or marked deleted **in the article table the generator extracted from the source**. Whether that table and the citation links were extracted correctly is outside the kernel (the Python front end) and is measured by regression tests and N-version cross-checking ([trusted base](docs/RIGOR.md#9-신뢰-기반-tcb-정리)).
-  - **B**: Conflict in all situations (`clash_all`).
-  - **C**: Conflict in a witness situation, or conflict depending on the reading.
-  - **M**: Mechanical signal only. Not asserted to be a defect.
+| Grade | Meaning | Verification Boundary |
+|---|---|---|
+| **A** | **Structural Defect** (missing or deleted citation targets) | Lean kernel confirms the target is absent or deleted in the extracted article table. Front-end extraction fidelity is measured via regression tests and N-version cross-checks ([trusted base](docs/RIGOR.md#9-신뢰-기반-tcb-정리)). |
+| **B** | **Unconditional Conflict** (`clash_all`) | Two norms assign opposite modalities to the same act in every possible situation. |
+| **C** | **Conditional Conflict Candidate** | Conflict occurs in a witness situation or under specific grammar readings (`Reading`). |
+| **M** | **Mechanical Signal** | Definition mismatches, unfulfilled delegation candidates, and statutory reservation candidates; not asserted as defects. |
 
 ---
 
-## ⚙️ Architecture
+## Architecture
+
+The default execution and development pipeline is the [`rust/`](rust/README.md) workspace (17 crates), paired with the `lean/` (Lean 4 `v4.35.0`) kernel for independent axiom-audited verification.
 
 ```mermaid
 flowchart LR
-    XML["Raw Statute XML<br/>(law.go.kr)"] --> P["1. Parse<br/>Article/clause/item tree + round-trip"]
-    P --> R["2. Resolve (Linker)<br/>Abbreviations, scopes, cross-refs"]
-    R --> C["3. Check (Structural)<br/>Missing refs, cycles, Const. Ct. check"]
+    XML["Raw Statute XML<br/>(law.go.kr)"] --> P["1. Parse (klaw-xml)<br/>Article tree + round-trip"]
+    P --> R["2. Resolve (klaw-resolve)<br/>Abbreviations, scopes, cross-refs"]
+    R --> C["3. Check (klaw-check)<br/>Missing refs, cycles, Const. Ct. check"]
     C --> L1["Lean: Refs/R*.lean<br/>Laws/B*.lean"]
-    P --> LX["5. Lex<br/>Citations, predicates, particles"]
-    LX --> EP["6. Earley + SPPF<br/>Reading-preserving parser + C accel"]
-    EP --> IR["7. IR Checks<br/>Subjects, modalities, ranges, fines, Farkas, reservation"]
+    P --> LX["4. Sentence (ksem-front / klaw-sem)<br/>Lexing + Earley/SPPF reading preservation"]
+    LX --> IR["5. IR Checks (klaw-norm · klaw-num)<br/>Conflicts, ranges, fines, Farkas, reservation"]
     IR --> L2["Lean: Checks/C,F,R,K,Q,P,W,Z,T*.lean"]
-    L1 --> SH["Shards/S*.lean (400-module shards)<br/>#audit_axioms · leanchecker --fresh"]
+    L1 --> SH["6. Shards/S*.lean (400-module shards)<br/>#audit_axioms · leanchecker --fresh"]
     L2 --> SH
 ```
 
 ### Repository Structure
 
-| Directory | Contents |
+| Directory | Role |
 |---|---|
-| `ksem/` | Main pipeline (cloud edition): preprocessing, linker, sentence grammar, IR checks, Lean emission |
-| `ksem/_ksem_fast.c` | C extension accelerating Earley, SPPF, and semantic evaluation. Equivalent to the pure-Python path; falls back automatically if no C toolchain is available |
-| `ksem/knp.py`, `ksem/kfine.py` | Kiwi 0.25.1 morphological noun-phrase layer (template + disk cache); body/schedule fine-amount extraction and cap comparison |
-| `ksem/kamend.py`, `ksem/fidelity.py` | Apply amendment text to prior body text and compare against the consolidated version; check norm-record fidelity against source clauses |
-| `ksem/analysis.py` | Compiler analysis suite (grammar lint, SCC, dominator tree, reaching definitions, Datalog, Farkas certificates, etc.). Per-technique status in [docs/RIGOR.md](docs/RIGOR.md) §11 |
-| [`compiler/`](compiler/README.md) | Front-end and linker for the edge edition. Supports `--jobs` parallel execution; 99.86% skeleton recognition. `ksem/merge_report.py` cross-validates citation errors, article counts, delegation, and definition conflicts |
-| `lean/` | Hand-written Lean kernel and proof examples (`lake build`) |
-| [`pilot/`](pilot/README.md) | v0.1 pilot: hand-formalized Constitution &amp; National Assembly Act quorum rules tested against 5 real impeachment votes |
-| `tests/` | Regression tests, per-technique tests, hand-written sample XML (`test_benchmark.py`, `test_audit_counterexamples.py`, `test_perf_equiv.py`) |
-| `scripts/check.sh` | Full verification suite (also run by CI) |
-| `scripts/render_review.py` | Generates human review cards from findings and diffs two snapshots |
-| `docs/` | [ROADMAP.md](docs/ROADMAP.md), [RIGOR.md](docs/RIGOR.md), [REVIEW.md](docs/REVIEW.md), and `reading/` (compiler and Lean technique notes) |
+| [`rust/`](rust/README.md) | Default pipeline, driver, and tooling (`klaw-build`, `klaw-xml`, `klaw-resolve`, `klaw-check`, `klaw-emit`, `klaw-tables`, `klaw-num`, `klaw-audit`, `klaw-knp`, `klaw-rec`, `klaw-sem`, `klaw-norm`, `ksem-earley`, `ksem-front`, `klaw-tools`, `klaw-fetch`, `klaw-kb`) |
+| `lean/` | Hand-written Lean 4 kernel (`KLawC/Core/`, `KLawC/Theories/`, `Audit.lean`) and proof examples (`Examples/Yaksa.lean`) |
+| [`pilot/`](pilot/README.md) | v0.1 pilot formalizing Constitution &amp; National Assembly Act quorums against 5 real impeachment votes |
+| [`compiler/`](compiler/README.md) | Independent front-end and linker supporting `--jobs` parallelism and 4-way N-version cross-validation |
+| [`db/`](db/README.md) | PostgreSQL 17+ schema and Elasticsearch (`nori`) sync for lookup, search, and amendment history |
+| `tests/` | Regression tests (`test_regressions.py`), synthetic benchmarks (`test_benchmark.py`), and sample XML (`samples/`) |
+| `docs/` | [Reader Guide](docs/guide/README.md), [RIGOR.md](docs/RIGOR.md), [ROADMAP.md](docs/ROADMAP.md), [REVIEW.md](docs/REVIEW.md), [RELEASING.md](docs/RELEASING.md) |
+| `site/` | GitHub Pages Jekyll site source ([klaw-lean4.github.io/klaw-lean4](https://klaw-lean4.github.io/klaw-lean4/)) |
+| `ksem/` · `scripts/` | Legacy Python reference/CI scripts being phased out into the unified Rust stack (`#366`) |
 
 <details>
-<summary><b>Compiler logic in detail (<code>ksem/</code>)</b></summary>
+<summary><b>Pipeline Stage Details (<code>rust/</code> · <code>ksem/</code>)</b></summary>
 
-| Stage | What it does | Code |
+| Stage | Purpose | Rust / Python Implementation |
 |---|---|---|
-| 1 parse | Reads statute/ordinance/administrative-rule XML and schedules into article/clause/item/sub-item trees. Handles sub-numbered items (`제1호의2`), 6-digit ordinance article numbers, body-only articles, and per-article effective-date filtering (`--date`), and verifies Text-layer round-trip fidelity | `klawc.py: parse_law_xml`, `articles_from_text`, `parse_annex` |
-| 2 resolve (linker) | Resolves `"「민법」 제3조"`, `"같은 법"`, `"이 영"`, `"「X」 중 제N조"`, `"제2항제3호"`, item/schedule references from articles without clauses, and range/list expressions (`art_range`). Retains candidates when the target law is ambiguous | `klawc.py: resolve`, `CITE`, `REL_PI`, `LIST_GAP`, `bare_law_before` |
-| 3 check (structural) | Detects citations to missing articles/clauses/items/sub-items/schedules (grade A), deleted article/clause citations, duplicate articles, dominator-tree delegation chains and unfulfilled-delegation candidates, *mutatis mutandis* cycles (clause-level, object of `"~를 준용한다"`), and supplementary-provision effective-date conflicts | `klawc.py: check`, `tarjan` |
-| Const. Ct. cross-check | Checks whether provisions struck down or declared constitutionally incompatible still appear in the source text, and whether legislative-improvement deadlines have passed | `klawc.py: detc_check` |
-| 5 lex | Tokenizes citations, parentheticals, and predicate patterns via regex; analyzes predicate table (`PRED_RULES`) and particles | `ksem.py: lex_refs`, `lex_pred`, `tags` |
-| 6 parse | Lattice-word tagging → CFG + Earley → binarized SPPF → set-valued attribute evaluation (lazy K-best). Accelerated by `_ksem_fast.c` (pure-Python equivalent, auto-fallback). Equal-cost solutions with distinct IR are kept as **readings**; pruning is logged via `readings_truncated` | `ksem.py: R`, `earley`, `evaluate`, `rank`, `_ksem_fast.c` |
-| 7 IR checks | Includes `knp.py` noun-phrase layer (preserving scope-ambiguity readings). Checks Norm IR (subject, modality, act, condition, exception) in LPT-scheduled parallel shards: `"다음 각 호"` enumeration, anaphora, *mutatis mutandis* substitution (`"A"는 "B"로 본다`), scope reaching definitions, item-label equivalence, numeric intervals, fine ceilings (`kfine.py`), deadline-difference Farkas certificates (`Checks/Z*`), and legal reservation | `ksemcheck.py: check_norm_shard`, `resolved`, `check_qty_shard`, `check_def_shard`, `deadlines` |
-| emit | Groups statutes and citations into buckets (`Laws/B*`, `Refs/R*`) and audits each 400-module shard (`Shards/S*`). `--incremental` skips unchanged inputs and detects `--detc` and argument changes | `klawc.py: emit`, `ksemcheck.py: emit_checks` |
+| 1 parse | Reads statute, ordinance, and administrative rule XML and schedules into article/paragraph/item/sub-item trees with round-trip verification | `klaw-xml` · `klawc.py: parse_law_xml` |
+| 2 resolve | Links cross-references (`"「민법」 제3조"`, `"같은 법"`, `"이 영"`, `"제1조부터 제3조까지"` ranges, schedules), keeping candidates on ambiguity | `klaw-resolve` · `klawc.py: resolve` |
+| 3 check | Detects missing/deleted citations (grade A), dominator-tree delegation chains, paragraph-level *mutatis mutandis* cycles, effective-date conflicts, and Constitutional Court ruling operative-part matching | `klaw-check` · `klawc.py: check`, `detc_check` |
+| 4 sentence | Tokenizes citations, parentheticals, and predicates (`PRED_RULES`), then runs lattice tagging, CFG, Earley, and SPPF to preserve all readings | `ksem-front`, `klaw-sem` · `ksem.py`, `_ksem_fast.c` |
+| 5 IR checks | Runs noun-phrase analysis (`klaw-knp` / `knp.py`), modality conflicts, reaching definitions, numeric intervals, fine ceilings (`klaw-num` / `kfine.py`), Farkas deadline certificates, and statutory reservation | `klaw-norm`, `klaw-num` · `ksemcheck.py` |
+| 6 emit | Groups outputs into buckets (`Laws/B*`, `Refs/R*`) and 400-module shards (`Shards/S*`) audited by `#audit_axioms` | `klaw-emit` · `klawc.py: emit` |
 
 </details>
 
 <details>
-<summary><b>Lean logic in detail (<code>lean/KLawC/</code>)</b></summary>
+<summary><b>Lean 4 Kernel Modules (<code>lean/KLawC/</code>)</b></summary>
 
 | File | Contents |
 |---|---|
-| `Core/Level.lean` | Legal hierarchy (`Level`) and ordering relation `above`; proves irreflexivity and transitivity |
-| `Core/Refs.lean` | Article tree (balanced BST `ATree`), citation `Ref`, `Ref.ok` (checks sub-items, items in clause-less articles, deleted clauses, schedule existence, and source-article survival), and shorthand constructors (`mkP2`, `cA`, `appA`, etc.). The kernel checks the entire linker output via this decision procedure |
-| `Core/Deontic.lean` | Norm = modality, act, condition atoms, exception atoms. `clash`, `clash_all`, `consistent_of_check` (2^n assignment enumeration), and `clash_false_of_contra` / `clash_false_of_cond_exc` / `clash_false_of_exc_cond` / `clash_false_of_self_contra` (proving consistency regardless of atom count when contradictory literals exist) |
-| `Core/Arith.lean` | Numeric intervals `Iv`, `disjoint_sound`, rational open/closed intervals `memQ` / `disjointQ_sound`, and per-hierarchy legal-reservation types |
-| `Core/Farkas.lean` | Linear-constraint Farkas certificate checker `check` and soundness theorem `check_sound` |
+| `Core/Level.lean` | Legal hierarchy (`Level`) and ordering relation `above` (irreflexivity and transitivity) |
+| `Core/Refs.lean` | Balanced BST article tree (`ATree`), citation `Ref`, and decidable checker `Ref.ok` |
+| `Core/Deontic.lean` | Norm representation (modality, act, condition/exception atoms), `clash`, `clash_all`, `consistent_of_check`, and contradiction-based consistency lemmas |
+| `Core/Arith.lean` | Numeric intervals `Iv`, rational intervals `memQ` / `disjointQ_sound`, and legal-reservation types |
+| `Core/Farkas.lean` | Farkas certificate checker `check` and soundness theorem `check_sound` |
 | `Core/Fine.lean` | Fine amounts and statutory ceilings `Fine`, `Fine.all_within` |
 | `Core/Readings.lean` | Quantification over readings ("for all readings", "for some reading") |
-| `Core/OpenTexture.lean` | Place for uninterpreted open-textured legal concepts (`opaque` is permitted only in this file) |
-| `Theories/Fit.lean` | **General theorem `fit_resolves`**: under the constraint that "fit for this Act" is incompatible with prohibition conditions, an obligation conditioned on fitness never conflicts with the same Act's prohibitions in any situation. Proved once; generated `Checks/F*.lean` files simply apply it |
-| `Theories/Restrict.lean` | Act-restrictor theorems: `coexist` when the prohibition has an extra restrictor, `unavoidable` when all prohibition restrictors appear in the obligation |
-| `Theories/DutyClash.lean` | Simultaneous-performance impossibility when two obligations apply and their acts cannot both be performed |
-| `Theories/GraphCheck.lean` | Decidable reachability/isolation functions cross-checked against Python Datalog in `check.sh` 7c |
-| `Theories/Consistency.lean` | Proves `conflicting_pair_exists`: conflicts are `Bool` values (`clash a b v = true`), so conflicting norms never introduce `False` into Lean's logic |
-| `Examples/Yaksa.lean` | Real-world example: Pharmaceutical Affairs Act Art. 21-2(2) — conflict witnesses when atoms are independent, zero conflict across all readings under the fitness constraint |
-| `AuditCmd.lean`, `Audit.lean` | Axiom audit: verifies during build that every declaration in `KLawC` (including `private` declarations) uses only `propext`, `Classical.choice`, and `Quot.sound` |
-
-All proofs close with kernel `decide` or general theorems — zero `sorry` and zero `native_decide`.
+| `Core/OpenTexture.lean` | Uninterpreted open-textured legal concepts (`opaque` is permitted only here) |
+| `Theories/Fit.lean` | General theorem `fit_resolves` eliminating conflicts under `"fit for this Act"` constraints |
+| `Theories/Restrict.lean` | Act-restrictor theorems (`coexist` and `unavoidable`) |
+| `Theories/DutyClash.lean` | Simultaneous-performance impossibility theorem for two obligations |
+| `Theories/GraphCheck.lean` | Decidable reachability/isolation checks cross-validated against Python Datalog |
+| `Theories/Consistency.lean` | `conflicting_pair_exists`: proves conflicts are `Bool` values and never introduce `False` into Lean logic |
+| `Examples/Yaksa.lean` | Real-world Pharmaceutical Affairs Act Art. 21-2(2) proof example |
+| `AuditCmd.lean`, `Audit.lean` | Build-time axiom audit ensuring every declaration uses only `propext`, `Classical.choice`, and `Quot.sound` |
 
 </details>
 
 ---
 
-## 🚀 Quick Start
+## Quick Start
 
-### Prerequisites
+### Prerequisites &amp; Practical Setup
 
-- **Python 3.12+** (`pip install -r requirements.txt`)
-- **Lean 4 `v4.35.0`** (installed via `elan` — see [lean/lean-toolchain](lean/lean-toolchain), [pilot/lean-toolchain](pilot/lean-toolchain))
+- **Supported OS**: Official builds and installer target **Linux (x86_64)**.
+- **Toolchain**: **Rust stable** (`cargo`) and **Lean 4 `v4.35.0`** via `elan` ([lean/lean-toolchain](lean/lean-toolchain), [pilot/lean-toolchain](pilot/lean-toolchain)).
+- **No Credentials Needed for Verification**: Running the synthetic sample in [`tests/samples/sample`](tests/samples/sample), `cargo test`, and `scripts/check.sh` works completely offline with no API keys or databases.
+- **Full Real-Law Snapshots**: Fetch XML snapshots using your own `law.go.kr` Open API key (`OC`) via [`rust/klaw-fetch/`](rust/klaw-fetch/README.md). Full ordinance semantic runs require ~6 GB RAM per `--jobs` worker.
 
-### Commands
+### 1. Run with Docker
 
 ```bash
-# Full check suite (tests, Lean build, axiom audit, end-to-end sample)
-bash scripts/check.sh
-
-# Run Python tests serially for diagnosis
-CHECK_JOBS=1 bash scripts/check.sh
-
-# End-to-end run on the sample XML corpus
-python3 ksem/klawc.py all --raw tests/samples/sample --out /tmp/kx
-cd /tmp/kx/lean && lake build
-
-# Build Lean kernel & examples only
-cd lean && lake build
-
-# Measure verification granularity and norm-record fidelity
-python3 ksem/granularity.py /tmp/kx
-
-# Incremental run (re-checks only changed statutes and their dependents)
-python3 ksem/klawc.py all --raw tests/samples/sample --out /tmp/kx --incremental
-
-# Generate human review cards or diff two build snapshots
-python3 scripts/render_review.py --build /tmp/kx --out /tmp/kx/REVIEW_CARDS.md
-python3 scripts/render_review.py --diff /tmp/old /tmp/kx --out /tmp/diff.md
-
-# Parallel front-end (compiler/) + cross-validation report with ksem
-python3 compiler/build.py --snapshot /tmp/snap --out /tmp/fe --jobs 4
-python3 ksem/merge_report.py --fe /tmp/fe --sem /tmp/kx --out /tmp/kx/REPORT.md
+docker pull ghcr.io/klaw-lean4/klaw-lean4:<version>
+docker run --rm ghcr.io/klaw-lean4/klaw-lean4:<version>
 ```
 
-The full check runs independent tests two at a time by default (`CHECK_JOBS=1`–`4`). It reports each Python suite's exit status and duration, phase timings, and an aggregate failure list before exiting nonzero. To keep temporary logs and artifacts after a failed run, use `CHECK_KEEP_TMP=1 bash scripts/check.sh`. `CHECK OK` means the checks explicitly listed in the script passed; it cannot guarantee that every possible defect is absent.
+### 2. Rust Build &amp; Verification
 
-Pass real statute data via `--raw <law body directory>`. For local ordinances, provide parent statutes as context with `--context <law body directory>`. Sentence-layer results are cached by the hashes of `ksem.py` and `_ksem_fast.c`, so editing only the checking stage reuses the cache.
+```bash
+git clone https://github.com/klaw-lean4/klaw-lean4.git
+cd klaw-lean4
+
+# 1) Build Rust workspace and run unit/integration tests
+cargo build --manifest-path rust/Cargo.toml --release -j 2
+cargo test --manifest-path rust/Cargo.toml -j 2
+
+# 2) Build Lean 4 kernel and run axiom audit
+(cd lean && lake build)
+
+# 3) Verify README auto-sync markers, links, and sensitive-info guard (Rust klaw-tools)
+./rust/target/release/klaw-tools readme-sync check --root .
+
+# 4) Run full repository verification suite
+bash scripts/check.sh
+```
+
+<details>
+<summary><b>Advanced Commands (Full Corpus Build · Rust README Sync · Law Snapshot Fetch)</b></summary>
+
+```bash
+# Fetch law.go.kr snapshots with Rust klaw-fetch
+./rust/target/release/klaw-fetch --help
+
+# Run full real-corpus build with Rust klaw-build
+./rust/target/release/klaw-build --help
+
+# Sync corpus/build results into README.md and README.en.md via Rust klaw-tools
+./rust/target/release/klaw-tools readme-sync corpus --snapshot /path/to/snapshot --out build/corpus --readme README.md --readme-en README.en.md
+./rust/target/release/klaw-tools readme-sync build --log check.log --elapsed 140 --readme README.md --readme-en README.en.md
+
+# Linux one-step install + full check
+bash scripts/install.sh --check
+```
+
+</details>
+
+<!-- AUTO_BUILD_REPORT_START -->
+### Latest Full Code Verification (`scripts/check.sh`)
+
+- **Run Date:** 2026-12-11 (`CHECK OK`, total **140s**)
+- **Python / Analysis Suites:** 15 independent `PASS:` suites
+- **Lean Axiom Audit:** 837 declarations passed (3 Lean warnings)
+<!-- AUTO_BUILD_REPORT_END -->
 
 ---
 
-## 📚 Documentation · Limitations · Contributing &amp; Acknowledgments
+## FAQ
+
+**Q. Why does `klaw-lean4` avoid LLMs during verification?**  
+Legal verification must be reproducible: the same statutory input must always produce the same proof and evidence. Every stage from XML parsing to Lean 4 generation is deterministic code. LLMs may only be used offline to propose rule-table updates from failed parses, and any proposed update must pass the full `scripts/check.sh` regression and equivalence gate.
+
+**Q. Does a grade C or M finding mean a statute is unlawful or invalid?**  
+No. **M** is a mechanical signal (such as a term defined differently in two articles), and **C** indicates a formal conflict candidate in a witness situation or under a specific grammatical reading. `klaw-lean4` does not make legal judgments about priority or validity in practice.
+
+**Q. Can I contribute without knowing law or Lean 4?**  
+Yes. Following [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/REVIEW.md](docs/REVIEW.md), anyone can compare flagged candidates against the official statutory text with a simple "Yes / No" verdict or report false positives, which are then locked into `tests/test_regressions.py`.
+
+**Q. Why combine Rust and Lean 4?**  
+`rust/` provides fast, memory-predictable single-stack execution (`#366`) across 197,500+ statutes and ordinances, while `lean/` provides independent mathematical kernel checking and axiom auditing with zero `sorry`.
+
+**Q. Are real Korean law XML files stored in this repository?**  
+No. Only hand-written synthetic XML files in `tests/samples/` are stored here. Users fetch real snapshots via the `law.go.kr` Open API.
+
+---
+
+## Documentation, Limitations, Contributing, and License
 
 | Document | Description |
 |---|---|
-| [docs/guide/README.md](docs/guide/README.md) | Human-oriented guide for readers new to law, logic, and Lean (Korean & English; PDFs built by CI `guide-pdf`) |
+| [Project Website](https://klaw-lean4.github.io/klaw-lean4/en/) | Verified results summary, case cards, and installation guide (GitHub Pages) |
+| [docs/guide/README.md](docs/guide/README.md) | Human-oriented guide for readers new to law, logic, and Lean (Korean &amp; English; PDFs built by CI `guide-pdf`) |
 | [docs/RIGOR.md](docs/RIGOR.md) | Compiler-theory mapping, invariants, and trust boundaries |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Phase 1–4 implementation summary and known limitations |
-| [docs/RELEASING.md](docs/RELEASING.md) · [CHANGELOG.md](CHANGELOG.md) | Versioning, release criteria and cadence, Linux install (container, `install.sh`), changelog (Korean) |
+| [docs/RELEASING.md](docs/RELEASING.md) · [CHANGELOG.md](CHANGELOG.md) | Versioning, release criteria and cadence, Linux install, changelog (Korean) |
 | [docs/REVIEW.md](docs/REVIEW.md) | Source-text review workflow (no Lean knowledge required) |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Guide for reviewers, false-positive reporters, and code/Lean contributors |
 | [AGENTS.md](AGENTS.md) | Rules followed by both AI coding agents and human contributors |
@@ -270,7 +416,7 @@ Pass real statute data via `--raw <law body directory>`. For local ordinances, p
 
 Fidelity of the source-to-logic translation is measured rather than formally proved: court precedents and official legal interpretations serve as tests, and unparsed sentences are counted separately as formalization failures. Findings that cannot be decided from citation numbers alone (such as unfulfilled delegation) are emitted only as grade **M** candidates.
 
-### Contributing &amp; Acknowledgments
+### Contributing and Acknowledgments
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for how to contribute — you can review findings against the official statute text with simple "Yes / No" verdicts without knowing Lean.
 

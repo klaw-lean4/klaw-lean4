@@ -2,7 +2,7 @@
 name = "klaw-tools"
 version = "0.1.0"
 edition = "2021"
-description = "klaw-lean4 CI·거버넌스·보안 훅 인프라 도구 Rust 구현 (commit-authors, skill-check, sensitive-guard)"
+description = "klaw-lean4 CI·거버넌스·보안 훅 인프라 도구 Rust 구현 (commit-authors, skill-check, sensitive-guard, readme-sync)"
 license = "Apache-2.0"
 
 [[bin]]
