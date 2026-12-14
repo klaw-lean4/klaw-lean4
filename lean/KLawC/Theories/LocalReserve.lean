@@ -46,6 +46,8 @@ structure Clause where
   purposeBasis : Bool
   /-- 훈시 문장 ("노력하여야", "협조하여야", "적극 …하여야") -/
   hortatory : Bool
+  /-- 조례가 인용한(조 안 또는 제1조) 법령에 "조례로 정한다/정하는" 위임 조가 있다 (#249) -/
+  lawDelegates : Bool := false
   deriving DecidableEq, Repr
 
 structure Reading where
@@ -69,7 +71,8 @@ def onResident (r : Reading) (c : Clause) : Bool :=
 
 def binds (r : Reading) (c : Clause) : Bool := !c.hortatory || r.hortatoryBinds
 
-def delegated (r : Reading) (c : Clause) : Bool := c.artBasis || (r.purposeDelegates && c.purposeBasis)
+def delegated (r : Reading) (c : Clause) : Bool :=
+  c.artBasis || c.lawDelegates || (r.purposeDelegates && c.purposeBasis)
 
 /-- 단서를 지킨다: 주민에게 구속력 있는 의무·금지를 지우지 않거나, 위임 근거가 있다. -/
 def reserved (r : Reading) (c : Clause) : Bool :=
@@ -85,6 +88,10 @@ theorem official_reserved (c : Clause) (h : c.addr = .official) (r : Reading) : 
 theorem basis_reserved (c : Clause) (h : c.artBasis = true) (r : Reading) : reserved r c = true := by
   simp [reserved, delegated, h]
 
+/-- 인용한 법령에 조례 위임 조가 있으면 어떤 읽기에서도 단서를 지킨다 (#249). -/
+theorem law_delegates_reserved (c : Clause) (h : c.lawDelegates = true) (r : Reading) : reserved r c = true := by
+  simp [reserved, delegated, h]
+
 /-- 사람이 아닌 주어는 어떤 읽기에서도 단서에 걸리지 않는다. -/
 theorem thing_reserved (c : Clause) (h : c.addr = .thing) (r : Reading) : reserved r c = true := by
   simp [reserved, onResident, h]
@@ -95,18 +102,21 @@ theorem perm_reserved (c : Clause) (h : c.mod = .perm) (r : Reading) : reserved 
 
 /-- 가장 엄한 읽기에서 지키면 모든 읽기에서 지킨다. 그래서 "어떤 읽기에서 어긋남"은 엄한 읽기 하나로 판정된다. -/
 theorem strict_least (c : Clause) (h : reserved strict c = true) (r : Reading) : reserved r c = true := by
-  rcases c with ⟨m, a, ab, pb, ho⟩
+  rcases c with ⟨m, a, ab, pb, ho, ld⟩
   rcases r with ⟨b, p, o, u⟩
-  cases ab
+  cases ab <;> cases ld
   · cases a <;> cases m <;> cases ho <;>
       simp_all [reserved, strict, burdens, onResident, binds, delegated]
   · simp [reserved, delegated]
+  · simp [reserved, delegated]
+  · simp [reserved, delegated]
 
-/-- 주민에게 지우는 구속력 있는 의무·금지에 근거 인용도 제1조 선언도 없으면, 모든 읽기에서 어긋난다. -/
+/-- 주민에게 지우는 구속력 있는 의무·금지에 근거 인용·법령 위임 조·제1조 선언이 모두 없으면, 모든 읽기에서 어긋난다. -/
 theorem resident_unbased (c : Clause) (hb : burdens c = true) (ha : c.addr = .resident)
-    (h0 : c.artBasis = false) (h1 : c.purposeBasis = false) (h2 : c.hortatory = false) (r : Reading) :
+    (h0 : c.artBasis = false) (h1 : c.purposeBasis = false) (h2 : c.hortatory = false)
+    (h3 : c.lawDelegates = false) (r : Reading) :
     reserved r c = false := by
-  simp [reserved, onResident, binds, delegated, ha, h0, h1, h2, hb]
+  simp [reserved, onResident, binds, delegated, ha, h0, h1, h2, h3, hb]
 
 /-- 읽기 목록이 네 매개변수의 모든 조합이다 (목록에 대한 판정이 곧 모든 읽기에 대한 판정). -/
 theorem readings_complete (r : Reading) : r ∈ readings := by

@@ -13,6 +13,7 @@ mod json;
 mod kamend;
 mod kdeleg;
 mod kequiv;
+mod khours;
 mod klimit;
 mod kmirror;
 mod kquorum;
@@ -98,6 +99,10 @@ fn main() {
     }
     if args.len() >= 2 && args[1] == "quorum" {
         kquorum::main(&args[2..]);
+        return;
+    }
+    if args.len() >= 2 && args[1] == "hours" {
+        khours::main(&args[2..]);
         return;
     }
     if args.len() >= 2 && args[1] == "surch" {

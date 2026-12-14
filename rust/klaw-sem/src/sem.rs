@@ -238,6 +238,7 @@ pub struct Env<'a> {
     pub style: Style,
     pub chains: Option<&'a Map<String, Value>>,
     pub knp: Option<&'a KnpTable>,
+    pub ord_deleg: Option<&'a std::sync::Arc<klaw_rec::rec::OrdDeleg>>,
     /// 법령별 레코드 캐시(#180): 다시 분석한 법령(todo)의 (st, recs) 를 sem/_rec/<법령>.pkl 로 쓴다
     pub rec: Option<RecOut<'a>>,
 }
@@ -287,11 +288,11 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
             res
         }
     };
-    let (st, recs) = klaw_rec::process_rows(law, &res, env.chains, env.knp)?;
+    let (st, recs) = klaw_rec::process_rows(law, &res, env.chains, env.knp, env.ord_deleg)?;
     drop(res);
     if let Some(r) = &env.rec {
         if r.todo.contains(&id) {
-            let cs = klaw_rec::recpkl::ctx_sig(law, env.chains)?;
+            let cs = klaw_rec::recpkl::ctx_sig(law, env.chains, env.ord_deleg)?;
             klaw_rec::recpkl::write_rec(r.dir, r.ver, law, cs, &st, &recs)?;
         }
     }

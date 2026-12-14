@@ -49,6 +49,160 @@ pub fn expiry_of(rows: &[ExpRow], art: i64, para: i64, item: i64) -> Option<[i64
     max_d
 }
 
+/// `ordinance_delegations.jsonl` 에서 읽은 조례 위임 법령 이름(공백 제거) 집합과 서명 (#249).
+#[derive(Clone, Debug)]
+pub struct OrdDeleg {
+    pub names: HashSet<String>,
+    pub sig: String,
+}
+
+fn norm_law_name(name: &str) -> String {
+    name.split_whitespace().collect::<Vec<_>>().concat()
+}
+
+pub fn ord_deleg_from_names(names: HashSet<String>) -> Option<OrdDeleg> {
+    if names.is_empty() {
+        return None;
+    }
+    use sha2::{Digest, Sha256};
+    let mut sorted: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+    sorted.sort_unstable();
+    let joined = sorted.join("\n");
+    let dig = Sha256::digest(joined.as_bytes());
+    let mut sig = String::with_capacity(16);
+    for b in &dig[..8] {
+        use std::fmt::Write;
+        let _ = write!(&mut sig, "{:02x}", b);
+    }
+    Some(OrdDeleg { names, sig })
+}
+
+/// 쉼표로 구분된 `ordinance_delegations.jsonl` 경로들에서 위임 법령 이름을 읽는다.
+pub fn load_ord_deleg(paths_csv: &str) -> R<Option<OrdDeleg>> {
+    use std::io::{BufRead, BufReader};
+    let mut names = HashSet::new();
+    for raw in paths_csv.split(',') {
+        let p = raw.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let path = std::path::Path::new(p);
+        if !path.exists() {
+            continue;
+        }
+        let f = std::fs::File::open(path).map_err(|e| format!("ord-deleg {}: {e}", path.display()))?;
+        for ln in BufReader::new(f).lines() {
+            let ln = ln.map_err(|e| e.to_string())?;
+            let t = ln.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let v: Value = serde_json::from_str(t).map_err(|e| format!("ord-deleg json: {e}"))?;
+            if let Some(nm) = v.get("law_name").and_then(|x| x.as_str()) {
+                let k = norm_law_name(nm);
+                if !k.is_empty() {
+                    names.insert(k);
+                }
+            }
+        }
+    }
+    Ok(ord_deleg_from_names(names))
+}
+
+static ORD_DELEG_RX: std::sync::OnceLock<fancy_regex::Regex> = std::sync::OnceLock::new();
+
+fn ord_deleg_rx() -> &'static fancy_regex::Regex {
+    ORD_DELEG_RX.get_or_init(|| {
+        fancy_regex::Regex::new(r"조례(?:로|가)\s*정하(?:는|ㄴ|여|도록|ㄹ|고)|조례로\s*정한다").unwrap()
+    })
+}
+
+fn ord_snippet(t: &str) -> String {
+    let mut out = String::new();
+    let mut first = true;
+    for w in t.split_whitespace() {
+        if !first {
+            out.push(' ');
+        }
+        first = false;
+        out.push_str(w);
+    }
+    out.chars().take(120).collect()
+}
+
+/// 법령 하나에서 `ordinance_delegations.jsonl` 행들을 뽑는다 (lv <= 3, !context && !doc).
+pub fn extract_ord_deleg_law(l: &Value) -> R<Vec<(String, i64, i64, Value)>> {
+    if truthy(l.get("context")) || truthy(l.get("doc")) {
+        return Ok(vec![]);
+    }
+    let name = as_s(req(l, "name")?)?;
+    let kind = req(l, "kind")?;
+    let lv = level_of(kind.as_str(), Some(name));
+    if lv > 3 {
+        return Ok(vec![]);
+    }
+    let rx = ord_deleg_rx();
+    let lid = py_str(req(l, "id")?);
+    let mut out = Vec::new();
+    let Some(arts) = l.get("articles").and_then(|v| v.as_array()) else {
+        return Ok(out);
+    };
+    for art in arts {
+        if truthy(art.get("deleted")) || truthy(art.get("future")) {
+            continue;
+        }
+        let code = gi(art, "code")?;
+        let t0 = gs_or(art, "text")?;
+        if rx.is_match(t0).unwrap_or(false) {
+            out.push((
+                lid.clone(),
+                code,
+                0,
+                json!({"law": lid, "law_name": name, "level": lv, "art": code, "para": 0, "snippet": ord_snippet(t0)}),
+            ));
+        }
+        if let Some(paras) = art.get("paras").and_then(|v| v.as_array()) {
+            for p in paras {
+                if truthy(p.get("deleted")) {
+                    continue;
+                }
+                let mut hit: Option<&str> = None;
+                let pt = gs_or(p, "text")?;
+                if rx.is_match(pt).unwrap_or(false) {
+                    hit = Some(pt);
+                } else if let Some(items) = p.get("items").and_then(|v| v.as_array()) {
+                    'outer: for it in items {
+                        let itt = gs_or(it, "text")?;
+                        if rx.is_match(itt).unwrap_or(false) {
+                            hit = Some(itt);
+                            break 'outer;
+                        }
+                        if let Some(subs) = it.get("subs").and_then(|v| v.as_array()) {
+                            for sub in subs {
+                                let st = gs_or(sub, "text")?;
+                                if rx.is_match(st).unwrap_or(false) {
+                                    hit = Some(st);
+                                    break 'outer;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(h) = hit {
+                    let pno = gi(p, "no")?;
+                    out.push((
+                        lid.clone(),
+                        code,
+                        pno,
+                        json!({"law": lid, "law_name": name, "level": lv, "art": code, "para": pno, "snippet": ord_snippet(h)}),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// `law_ctx(l, chains)`
 #[derive(Clone, Debug)]
 pub struct Ctx {
@@ -61,9 +215,10 @@ pub struct Ctx {
     pub doc: String,
     pub case_atom: Option<String>,
     pub fams: Option<Vec<String>>,
+    pub ord_deleg: Option<std::sync::Arc<OrdDeleg>>,
 }
 
-pub fn law_ctx(l: &Value, chains: Option<&serde_json::Map<String, Value>>) -> R<Ctx> {
+pub fn law_ctx(l: &Value, chains: Option<&serde_json::Map<String, Value>>, ord_deleg: Option<&std::sync::Arc<OrdDeleg>>) -> R<Ctx> {
     if truthy(l.get("doc")) {
         let doc = as_s(req(l, "doc")?)?.to_string();
         let fam = if truthy(l.get("fam")) {
@@ -86,7 +241,7 @@ pub fn law_ctx(l: &Value, chains: Option<&serde_json::Map<String, Value>>) -> R<
             }
             _ => None,
         };
-        return Ok(Ctx { fam, level, skip_arts: HashSet::new(), chain: None, expired: vec![], doc, case_atom, fams });
+        return Ok(Ctx { fam, level, skip_arts: HashSet::new(), chain: None, expired: vec![], doc, case_atom, fams, ord_deleg: None });
     }
     let mut skip = HashSet::new();
     let arts = req(l, "articles")?.as_array().ok_or("articles is not a list")?;
@@ -106,7 +261,8 @@ pub fn law_ctx(l: &Value, chains: Option<&serde_json::Map<String, Value>>) -> R<
     let id = py_str(req(l, "id")?);
     let chain = chains.and_then(|c| c.get(&id)).cloned().filter(|v| !v.is_null());
     let expired = parse_expired(l.get("expired"));
-    Ok(Ctx { fam, level, skip_arts: skip, chain, expired, doc: String::new(), case_atom: None, fams: None })
+    let od = if level >= 5 { ord_deleg.cloned() } else { None };
+    Ok(Ctx { fam, level, skip_arts: skip, chain, expired, doc: String::new(), case_atom: None, fams: None, ord_deleg: od })
 }
 
 /// 명사구 층(`knp.analyze`)의 결과 가운데 law_records 가 쓰는 것. keys 는 `sorted({np_key(x) for x in readings})`.
@@ -513,6 +669,43 @@ fn local_purpose_basis(res: &[Cow<'_, Value>], lv: i64, org: &str) -> R<bool> {
     Ok(false)
 }
 
+fn local_law_names(ref_texts: &[String], org: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for t in ref_texts {
+        for part in t.split('「').skip(1) {
+            if let Some(end) = part.find('」') {
+                let n = part[..end].trim();
+                if !n.is_empty() && !local_law_name(n, org) {
+                    out.insert(norm_law_name(n));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn local_purpose_names(res: &[Cow<'_, Value>], org: &str) -> R<HashSet<String>> {
+    let mut out = HashSet::new();
+    for r in res {
+        if gi_or(r, "art", 0)? == 1000 {
+            let mut texts: Vec<String> = vec![gs_or(r, "text")?.to_string()];
+            for t in gl(r, "refs")? {
+                texts.push(t.to_string());
+            }
+            out.extend(local_law_names(&texts, org));
+        }
+    }
+    Ok(out)
+}
+
+fn local_law_delegates(art_refs: &[String], pnames: &HashSet<String>, org: &str, ord_deleg: Option<&OrdDeleg>) -> bool {
+    let Some(od) = ord_deleg else { return false };
+    if pnames.iter().any(|n| od.names.contains(n)) {
+        return true;
+    }
+    local_law_names(art_refs, org).iter().any(|n| od.names.contains(n))
+}
+
 fn lits_json(ls: &[(String, bool)]) -> Value {
     Value::Array(ls.iter().map(|(a, b)| json!([a, b])).collect())
 }
@@ -600,6 +793,7 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
     let (mut norms, mut qtys, mut defs, mut typing) = (vec![], vec![], vec![], vec![]);
     let mut local_reserve: indexmap::IndexMap<String, i64> = indexmap::IndexMap::new();
     let mut purpose: Option<bool> = None;
+    let mut pnames: HashSet<String> = HashSet::new();
     let org = gs_or(law, "org")?;
     let mut dropped = 0i64;
     for (k, r) in res.iter().map(|c| c.as_ref()).enumerate() {
@@ -848,14 +1042,21 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
                     Some(b) => b,
                     None => {
                         let b = local_purpose_basis(&res, lv, org)?;
+                        pnames = local_purpose_names(&res, org)?;
                         purpose = Some(b);
                         b
                     }
                 };
+                let ld = local_law_delegates(
+                    all_refs.get(&art).map(|v| v.as_slice()).unwrap_or(&[]),
+                    &pnames,
+                    org,
+                    ctx.ord_deleg.as_deref(),
+                );
                 let hort = x.local_hortatory.is_match(text);
-                let btag = if abasis { "basis" } else if purp { "purpose" } else { "none" };
+                let btag = if abasis { "basis" } else if ld { "law_deleg" } else if purp { "purpose" } else { "none" };
                 *local_reserve.entry(format!("{addr}|{btag}")).or_insert(0) += 1;
-                if matches!(addr, "resident" | "benef" | "other") && !abasis {
+                if matches!(addr, "resident" | "benef" | "other") && !abasis && !ld {
                     let mut o = base.clone();
                     o.insert("mod".into(), s(mds));
                     o.insert("rooted".into(), Value::Bool(truthy(ctx.chain.as_ref())));
@@ -868,6 +1069,7 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
                         "art_basis": false,
                         "purpose_basis": purp,
                         "hortatory": hort,
+                        "law_delegates": false,
                         "all_readings": addr == "resident" && !purp && !hort,
                     }));
                     typing.push(Value::Object(o));

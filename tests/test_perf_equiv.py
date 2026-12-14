@@ -135,13 +135,28 @@ if knp.available():
     ]:
         assert knp.analyze(np_sample) == _ref_knp_analyze(np_sample), f"knp 불일치: {np_sample}"
 
+    # 공유 캐시 저장소 왕복 (#244): 저장소에서 읽은 결과가 계산한 결과와 같고, 문법 층만 바뀌면 형태소 층은 그대로 적중한다
+    _np_samples = ["관계 행정기관의 장", "⟦R0⟧에 따른 사업자 및 ⟦R1⟧의 대표자", "다음 각 호의 어느 하나에 해당하는 자", "시장·군수·구청장", "그"]
     with tempfile.TemporaryDirectory() as td:
-        cp = os.path.join(td, "_knp_cache.pkl")
-        knp.save_disk_cache(cp)
-        saved = copy.deepcopy(dict(knp._TEMPLATE_CACHE))
-        knp._TEMPLATE_CACHE.clear()
-        knp.load_disk_cache(cp)
-        assert knp._TEMPLATE_CACHE == saved
+        def _fresh():
+            knp.analyze.cache_clear(); knp._TEMPLATE_CACHE.clear()
+            for k_ in knp.STATS: knp.STATS[k_] = 0
+        _fresh()
+        assert knp.open_store(os.path.join(td, "sub", "knp.sqlite"))
+        want = {x: copy.deepcopy(_ref_knp_analyze(x)) for x in _np_samples}
+        assert all(knp.analyze(x) == want[x] for x in _np_samples)
+        assert knp.flush() > 0
+        _fresh()
+        assert all(knp.analyze(x) == want[x] for x in _np_samples), "저장소에서 읽은 결과가 계산한 결과와 다름"
+        assert knp.STATS["kiwi"] == 0 and knp.STATS["gram"] == 0, knp.STATS
+        ns_saved = knp._NS
+        knp._NS = (ns_saved[0], ns_saved[1] + "-changed")  # 문법 코드가 바뀐 것과 같다
+        _fresh()
+        assert all(knp.analyze(x) == want[x] for x in _np_samples)
+        assert knp.STATS["kiwi"] == 0 and knp.STATS["gram"] > 0, knp.STATS
+        knp._NS = ns_saved
+        knp.close_store()
+        _fresh()
 
 # 4. analysis.mfp 역방향(다이아몬드·순환) 및 ksemcheck.def_flow 동치 검증
 cyc_nodes = [0, 1, 2, 3]
@@ -369,12 +384,13 @@ if knp.available():
         old_cwd = os.getcwd()
         try:
             os.chdir(td16)
-            knp._TEMPLATE_CACHE[("_probe_bare", 0)] = {"ok": False, "why": "morph", "readings": [], "heads": [], "truncated": False}
-            knp.save_disk_cache("_knp_cache.pkl")
-            assert os.path.exists("_knp_cache.pkl"), "상대경로 _knp_cache.pkl 저장 실패"
+            knp.analyze.cache_clear(); knp._TEMPLATE_CACHE.clear()
+            assert knp.open_store("knp.sqlite")
+            knp.analyze("관계 행정기관의 장")
+            assert knp.flush() > 0 and os.path.exists("knp.sqlite"), "상대경로 명사구 캐시 저장 실패"
         finally:
+            knp.close_store()
             os.chdir(old_cwd)
-            knp._TEMPLATE_CACHE.pop(("_probe_bare", 0), None)
 
 with tempfile.TemporaryDirectory() as td16d:
     raw_d = Path(td16d) / "raw"
