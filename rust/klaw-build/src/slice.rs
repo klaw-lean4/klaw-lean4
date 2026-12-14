@@ -2,7 +2,7 @@
 //! 6절 계약 1 (`--store <DIR>` opt-in `laws_manifest.jsonl` 결정적 출력).
 
 use crate::pickle::{self, PV};
-use crate::pyjson::{indent1, py_str, std_line};
+use crate::pyjson::indent1;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -118,8 +118,7 @@ pub fn write_laws_manifest(store_dir: &Path, mut rows: Vec<LawManifestRow>) -> R
         let f = File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
         let mut w = BufWriter::new(f);
         for r in &rows {
-            let line = serde_json::to_string(r).map_err(|e| e.to_string())?;
-            w.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
+            serde_json::to_writer(&mut w, r).map_err(|e| e.to_string())?;
             w.write_all(b"\n").map_err(|e| e.to_string())?;
         }
         w.flush().map_err(|e| e.to_string())?;
@@ -838,12 +837,13 @@ pub fn run_slice(argv: &[String]) -> i32 {
     for (dir_p, ids) in [(&raw_d, &sl), (&ctx_d, &ctx)] {
         for (k, id) in ids.iter().enumerate() {
             let src = Path::new(&meta[id].file);
+            let src_abs = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
             let base_nm = src
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("law.xml");
             let dst = dir_p.join(format!("{k:06}_{base_nm}"));
-            if let Err(e) = crate::link_or_copy(src, &dst) {
+            if let Err(e) = crate::link_or_copy(&src_abs, &dst) {
                 eprintln!("klaw-build slice: stage link {e}");
                 let _ = fs::remove_dir_all(&stage);
                 return 1;
@@ -920,7 +920,5 @@ pub fn run_slice(argv: &[String]) -> i32 {
         "result": if final_rc == 0 { "ok" } else { "failed" },
     });
     let _ = crate::write_bytes(&out_p.join("build_status.json"), &indent1(&status));
-    let _ = std_line;
-    let _ = py_str;
     final_rc
 }
