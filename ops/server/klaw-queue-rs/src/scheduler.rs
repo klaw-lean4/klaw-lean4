@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
-use crate::sysfs::PsiTelemetry;
+use crate::sysfs::{MemTelemetry, PsiTelemetry};
 
 pub const G: u64 = 1 << 30;
 pub const M: u64 = 1 << 20;
@@ -28,6 +28,9 @@ pub const HIGH_SLACK: u64 = G;
 pub const SLOT_START: usize = 4;
 pub const SLOT_SEC: f64 = 10.0;
 pub const BLOCK_SEC: f64 = 600.0;
+pub const PSI_GATE_AVAIL_BYTES: u64 = 16 * G;
+pub const PSI_GATE_AVAIL_RATIO: f64 = 0.35;
+pub const SWAP_THRASH_MB_S: f64 = 2.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Lane {
@@ -684,14 +687,76 @@ pub fn safe_banker(run: &[RunInfo], cap_mem: u64) -> bool {
     true
 }
 
+/// 가용 메모리가 이 문턱 이상이면 페이지 캐시 회수·순수 디스크 IO로 튄 PSI를 메모리 압박으로 보지 않는다.
+pub fn mem_psi_gate_bytes(total: u64) -> u64 {
+    if total == 0 {
+        0
+    } else {
+        PSI_GATE_AVAIL_BYTES.min(((total as f64) * PSI_GATE_AVAIL_RATIO) as u64)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
+pub struct EffectivePsi {
+    pub raw: PsiTelemetry,
+    pub mem_pressure_active: bool,
+    pub mem_some10: f64,
+    pub mem_full10: f64,
+    pub io_thrashing: bool,
+    pub disk_io_busy: bool,
+    pub cpu_some10: f64,
+    pub swap_in_mb_s: f64,
+}
+
+impl EffectivePsi {
+    pub fn level(&self) -> &'static str {
+        if self.mem_some10 > 10.0 || self.mem_full10 > 2.0 || self.io_thrashing {
+            "pressure"
+        } else if self.mem_some10 > 3.0 || self.cpu_some10 > 70.0 {
+            "warn"
+        } else if self.disk_io_busy {
+            "io_busy"
+        } else {
+            "ok"
+        }
+    }
+}
+
+/// 순수 디스크 IO 대기와 실제 메모리 부족/스왑 스래싱을 구분한다.
+pub fn evaluate_psi(psi: &PsiTelemetry, mem: &MemTelemetry, swap_in_mb_s: f64) -> EffectivePsi {
+    let swap_thrash = swap_in_mb_s >= SWAP_THRASH_MB_S;
+    let mem_pressure_active = if mem.total == 0 {
+        true
+    } else {
+        mem.available < mem_psi_gate_bytes(mem.total) || swap_thrash
+    };
+    let mem_some10 = if mem_pressure_active { psi.mem_some10 } else { 0.0 };
+    let mem_full10 = if mem_pressure_active { psi.mem_full10 } else { 0.0 };
+    let io_thrashing = mem_pressure_active
+        && psi.io_full10 > 40.0
+        && (psi.mem_some10 > 3.0 || psi.mem_full10 > 0.5 || swap_thrash);
+    let disk_io_busy = !io_thrashing && psi.io_full10 > 40.0;
+    EffectivePsi {
+        raw: psi.clone(),
+        mem_pressure_active,
+        mem_some10,
+        mem_full10,
+        io_thrashing,
+        disk_io_busy,
+        cpu_some10: psi.cpu_some10,
+        swap_in_mb_s,
+    }
+}
+
 /// Safe Soft-Overcommit:
-/// 정적 claim 합이 크더라도, PSI 압력이 매우 낮고 실제 메모리 사용량이 예산의 65% 미만이면
+/// 정적 claim 합이 크더라도, 실질 메모리/스왑 압력이 매우 낮고 실제 메모리 사용량이 예산의 65% 미만이면
 /// 유휴 예약분을 활용해 작업이 놀지 않고 즉시 돌 수 있도록 허용한다.
-pub fn safe_or_soft_overcommit(run: &[RunInfo], cap_mem: u64, psi: &PsiTelemetry) -> bool {
+pub fn safe_or_soft_overcommit(run: &[RunInfo], cap_mem: u64, eff: &EffectivePsi) -> bool {
     if safe_banker(run, cap_mem) {
         return true;
     }
-    if psi.mem_some10 >= 2.0 || psi.mem_full10 >= 0.5 || psi.io_full10 >= 10.0 {
+    if eff.mem_some10 >= 2.0 || eff.mem_full10 >= 0.5 || eff.io_thrashing {
         return false;
     }
     let sum_held: u64 = run.iter().map(|r| r.held()).sum();
@@ -700,28 +765,30 @@ pub fn safe_or_soft_overcommit(run: &[RunInfo], cap_mem: u64, psi: &PsiTelemetry
 }
 
 /// Gradient-AIMD 적응형 슬롯 제어기.
+/// 순수 디스크 IO(disk_io_busy)만으로는 슬롯을 반토막 내지 않고, 실질 메모리/스왑 압박일 때만 축소한다.
 pub fn next_slots_gradient(
     n: usize,
     running: usize,
     waiting: usize,
-    psi: &PsiTelemetry,
+    eff: &EffectivePsi,
     prev_mem_psi: f64,
     top: usize,
 ) -> usize {
-    let mem_grad = psi.mem_some10 - prev_mem_psi;
-    if psi.mem_some10 > 10.0
-        || psi.mem_full10 > 2.0
-        || psi.io_full10 > 40.0
-        || (mem_grad > 5.0 && psi.mem_some10 > 4.0)
+    let mem_grad = eff.mem_some10 - prev_mem_psi;
+    if eff.mem_some10 > 10.0
+        || eff.mem_full10 > 2.0
+        || eff.io_thrashing
+        || (mem_grad > 5.0 && eff.mem_some10 > 4.0)
     {
         return (n.min(running) / 2).max(1);
     }
-    if waiting > 0 && running >= n && psi.cpu_some10 < 80.0 {
+    if waiting > 0 && running >= n && eff.cpu_some10 < 80.0 {
         // 자원이 매우 여유롭고 대기열이 길면 +2 빠르게 확장
         let step = if waiting >= 2
-            && psi.mem_some10 < 2.0
-            && psi.io_full10 < 10.0
-            && psi.cpu_some10 < 50.0
+            && eff.mem_some10 < 2.0
+            && !eff.io_thrashing
+            && !eff.disk_io_busy
+            && eff.cpu_some10 < 50.0
         {
             2
         } else {
@@ -739,6 +806,37 @@ pub fn cpu_lease(first: f64, rate: Option<f64>, contended: bool) -> f64 {
     }
 }
 
+/// cgroup v2 memory.high 계산: 메모리가 넉넉할 때는 unmapped 페이지 캐시(file_cache)를 포함해
+/// 디스크 읽기 중 인공적인 cgroup 회수 및 메모리 PSI 급등을 막는다.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_memory_high(
+    alone: bool,
+    lane: Lane,
+    res_mem: u64,
+    mem_max: u64,
+    cap_mem: u64,
+    mapped: u64,
+    file_cache: u64,
+    mem_pressure_active: bool,
+) -> Option<u64> {
+    let top = mem_max.min(cap_mem);
+    if alone || lane == Lane::Bypass || res_mem >= top {
+        return None;
+    }
+    let cache_slack = if mem_pressure_active {
+        mapped
+    } else {
+        file_cache.max(mapped)
+    };
+    let unit = G / 4;
+    let high = ((res_mem.saturating_add(HIGH_SLACK).saturating_add(cache_slack)) / unit + 1) * unit;
+    if high >= top {
+        None
+    } else {
+        Some(high)
+    }
+}
+
 /// 동적 메모리 몫(lease) 계산.
 /// 반환: (새 res_mem, 새 claim, 바라는 need).
 pub fn lease(
@@ -746,7 +844,7 @@ pub fn lease(
     others: &[RunInfo],
     contended: bool,
     cap_mem: u64,
-    psi: &PsiTelemetry,
+    eff: &EffectivePsi,
 ) -> (u64, u64, u64) {
     let used = me.used;
     let mut now = me.res_mem;
@@ -776,7 +874,7 @@ pub fn lease(
         me2.res_mem = new_mem;
         me2.claim = Some(claim);
         sim.push(me2);
-        if safe_or_soft_overcommit(&sim, cap_mem, psi) {
+        if safe_or_soft_overcommit(&sim, cap_mem, eff) {
             return (new_mem, claim, need);
         }
     }
@@ -1015,13 +1113,114 @@ mod tests {
 
     #[test]
     fn test_gradient_aimd_slots() {
-        let calm = PsiTelemetry::default();
-        assert_eq!(next_slots_gradient(4, 4, 3, &calm, 0.0, 12), 6);
-        let spike = PsiTelemetry {
-            mem_some10: 6.0,
+        let calm_mem = MemTelemetry {
+            total: 46 * G,
+            available: 41 * G,
             ..Default::default()
         };
-        assert_eq!(next_slots_gradient(6, 6, 2, &spike, 0.0, 12), 3);
+        let calm = evaluate_psi(&PsiTelemetry::default(), &calm_mem, 0.0);
+        assert_eq!(next_slots_gradient(4, 4, 3, &calm, 0.0, 12), 6);
+
+        // 순수 HDD 디스크 IO(94%) + 페이지 캐시 refault(17%)라도 가용 메모리가 넉넉하면(41G/46G) 슬롯을 줄이지 않는다
+        let hdd_io_raw = PsiTelemetry {
+            io_some10: 96.4,
+            io_full10: 94.1,
+            mem_some10: 17.0,
+            mem_full10: 17.0,
+            ..Default::default()
+        };
+        let hdd_io = evaluate_psi(&hdd_io_raw, &calm_mem, 0.0);
+        assert!(!hdd_io.mem_pressure_active);
+        assert!(!hdd_io.io_thrashing);
+        assert!(hdd_io.disk_io_busy);
+        assert_eq!(hdd_io.level(), "io_busy");
+        assert_eq!(next_slots_gradient(4, 4, 3, &hdd_io, 0.0, 12), 5);
+
+        // 실제 메모리 부족(가용 10G/46G)에서의 메모리 PSI 급등은 절반으로 축소한다
+        let low_mem = MemTelemetry {
+            total: 46 * G,
+            available: 10 * G,
+            ..Default::default()
+        };
+        let real_spike = evaluate_psi(
+            &PsiTelemetry {
+                mem_some10: 15.0,
+                ..Default::default()
+            },
+            &low_mem,
+            0.0,
+        );
+        assert_eq!(real_spike.level(), "pressure");
+        assert_eq!(next_slots_gradient(6, 6, 2, &real_spike, 0.0, 12), 3);
+
+        // 스왑 스래싱(swap-in >= 2MB/s + io_full10 > 40%)은 가용 메모리가 남아도 압박으로 본다
+        let swap_thrash = evaluate_psi(
+            &PsiTelemetry {
+                io_full10: 65.0,
+                mem_some10: 1.0,
+                ..Default::default()
+            },
+            &calm_mem,
+            5.0,
+        );
+        assert!(swap_thrash.mem_pressure_active);
+        assert!(swap_thrash.io_thrashing);
+        assert_eq!(swap_thrash.level(), "pressure");
+        assert_eq!(next_slots_gradient(6, 6, 2, &swap_thrash, 0.0, 12), 3);
+    }
+
+    #[test]
+    fn test_soft_overcommit_and_memory_high_with_disk_io() {
+        let calm_mem = MemTelemetry {
+            total: 46 * G,
+            available: 41 * G,
+            ..Default::default()
+        };
+        let hdd_io = evaluate_psi(
+            &PsiTelemetry {
+                io_full10: 94.1,
+                mem_some10: 17.0,
+                mem_full10: 17.0,
+                ..Default::default()
+            },
+            &calm_mem,
+            0.0,
+        );
+        let r1 = RunInfo {
+            id: "r1".into(),
+            pid: 1,
+            start: 0.0,
+            mem: 30 * G,
+            res_mem: 10 * G,
+            res_cpu: 2.0,
+            used: 8 * G,
+            claim: Some(30 * G),
+            min_mem: None,
+            start_mem: 10 * G,
+            start_cpu: 2.0,
+            known: true,
+            ask: 0,
+            cpu_limit: None,
+            rate: None,
+            growth_rate: 0.0,
+            high_throttled: false,
+            lane: Lane::Build,
+            prio: 5,
+            heavy: false,
+            serial_on_heavy: false,
+            exclusive: false,
+        };
+        let mut r2 = r1.clone();
+        r2.id = "r2".into();
+        // 합계 used=16G <= 36G*0.65, held=20G <= 36G -> 순수 디스크 IO 중에는 soft-overcommit 허용
+        assert!(safe_or_soft_overcommit(&[r1, r2], 36 * G, &hdd_io));
+
+        // 메모리가 넉넉할 때(!mem_pressure_active)는 file_cache를 포함해 memory.high를 넉넉히 잡는다
+        let hi_idle = compute_memory_high(false, Lane::Build, 8 * G, 36 * G, 36 * G, 0, 12 * G, false);
+        assert!(hi_idle.unwrap() >= 21 * G);
+        // 실질 메모리 압박 시에는 file_mapped만 더해 적극 회수한다
+        let hi_press = compute_memory_high(false, Lane::Build, 8 * G, 36 * G, 36 * G, 0, 12 * G, true);
+        assert!(hi_press.unwrap() < 10 * G);
     }
 
     #[test]

@@ -32,6 +32,7 @@ extern "C" {
     fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
     fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
     fn close(fd: i32) -> i32;
+    fn sysconf(name: i32) -> i64;
 }
 
 #[repr(C)]
@@ -212,6 +213,30 @@ pub fn cpu_count() -> f64 {
         .unwrap_or(4.0)
 }
 
+pub fn page_size_bytes() -> u64 {
+    // _SC_PAGESIZE == 30 (Linux)
+    let v = unsafe { sysconf(30) };
+    if v > 0 {
+        v as u64
+    } else {
+        4096
+    }
+}
+
+pub fn read_vmstat_pswpin() -> u64 {
+    let Ok(text) = fs::read_to_string("/proc/vmstat") else {
+        return 0;
+    };
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("pswpin ") {
+            if let Ok(n) = rest.trim().parse::<u64>() {
+                return n;
+            }
+        }
+    }
+    0
+}
+
 pub fn meminfo(key: &str) -> u64 {
     let Ok(text) = fs::read_to_string("/proc/meminfo") else {
         return 0;
@@ -356,6 +381,7 @@ pub struct CgroupUsage {
     pub anon_mem: u64,
     pub cpu_sec: f64,
     pub file_mapped: u64,
+    pub file_cache: u64,
     pub high_events: u64,
     pub frozen: bool,
 }
@@ -414,11 +440,13 @@ pub fn cgroup_usage(pid: u32, scope: &str) -> Option<CgroupUsage> {
         + mem.get("kernel").copied().unwrap_or(0);
     let cpu_sec = cpu.get("usage_usec").copied().unwrap_or(0) as f64 / 1e6;
     let file_mapped = mem.get("file_mapped").copied().unwrap_or(0);
+    let file_cache = mem.get("file").copied().unwrap_or(0);
     let high_events = events.get("high").copied().unwrap_or(0);
     Some(CgroupUsage {
         anon_mem,
         cpu_sec,
         file_mapped,
+        file_cache,
         high_events,
         frozen,
     })

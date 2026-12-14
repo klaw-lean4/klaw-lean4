@@ -261,8 +261,12 @@ class Lease(unittest.TestCase):
         self.assertEqual(S(4, 4, 0, {}, 12), 4)
         self.assertEqual(S(12, 12, 5, {}, 12), 12)
         self.assertEqual(S(8, 6, 5, {"memory": 25}, 12), 3)            # 압력이 높으면 도는 수의 절반
-        self.assertEqual(S(1, 1, 5, {"io": 90}, 12), 1)
+        self.assertEqual(S(1, 1, 5, {"io": 90, "memory": 5}, 12), 1)
         self.assertEqual(S(4, 4, 3, {"cpu": 95}, 12), 4)               # CPU 가 붐비면 늘리지 않는다
+        # 가용 메모리가 넉넉하면(41G/46G) 순수 디스크 IO(94%)와 페이지 캐시 PSI(17%)만으로는 슬롯을 줄이지 않는다
+        self.assertEqual(S(6, 6, 3, {"io": 94, "memory": 17}, 12, mem_avail=41 * G, mem_total=46 * G), 7)
+        # 반면 가용 메모리가 부족할 때(10G/46G)의 메모리/스래싱 PSI는 절반으로 줄인다
+        self.assertEqual(S(6, 6, 3, {"io": 94, "memory": 5}, 12, mem_avail=10 * G, mem_total=46 * G), 3)
 
     def test_cpu_lease(self):
         self.assertEqual(kq.cpu_lease(3, None, True), 3)

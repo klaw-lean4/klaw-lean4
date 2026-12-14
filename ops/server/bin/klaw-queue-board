@@ -228,13 +228,38 @@ def core_grid(cores, cols=3):
     return "```\n" + "\n".join(" ".join(cells[i:i + cols]) for i in range(0, len(cells), cols)) + "\n```"
 
 
-def psi_badge(psi):
+def psi_state(psi, mem=None):
+    """(수준, mem_pressure_active, io_thrashing, disk_io_busy) 를 계산한다."""
+    if not psi:
+        return "ok", False, False, False
+    ms, mf, iof, cs = psi.get("mem_some10", 0), psi.get("mem_full10", 0), psi.get("io_full10", 0), psi.get("cpu_some10", 0)
+    if "mem_pressure_active" in psi:
+        mem_active = bool(psi["mem_pressure_active"])
+    elif mem and mem.get("total"):
+        avail = mem.get("available") if "available" in mem else mem["total"] - mem.get("used", 0)
+        gate = min(16 * G, int(mem["total"] * 0.35))
+        mem_active = avail < gate
+    else:
+        mem_active = True
+    eff_ms = psi.get("eff_mem_some10", ms if mem_active else 0.0)
+    eff_mf = psi.get("eff_mem_full10", mf if mem_active else 0.0)
+    io_thrash = bool(psi["io_thrashing"]) if "io_thrashing" in psi else (mem_active and iof > 40 and (ms > 3 or mf > 0.5))
+    disk_busy = bool(psi["disk_io_busy"]) if "disk_io_busy" in psi else (not io_thrash and iof > 40)
+    lv = psi.get("level")
+    if lv not in ("ok", "io_busy", "warn", "pressure"):
+        lv = "pressure" if eff_ms > 10 or eff_mf > 2 or io_thrash else "warn" if eff_ms > 3 or cs > 70 else "io_busy" if disk_busy else "ok"
+    return lv, mem_active, io_thrash, disk_busy
+
+
+def psi_badge(psi, mem=None):
     """PSI(10s) 압력 수준 배지."""
     if not psi:
         return ""
     ms, mf, iof, cs = psi.get("mem_some10", 0), psi.get("mem_full10", 0), psi.get("io_full10", 0), psi.get("cpu_some10", 0)
-    lv = "🔴 압력" if ms > 10 or mf > 2 or iof > 40 else "🟡 주의" if ms > 3 or iof > 15 or cs > 70 else "🟢 쾌적"
-    return f"{lv} · PSI(10s) CPU `{cs:.1f}%` · Mem `{ms:.1f}%` · IO `{iof:.1f}%`"
+    lv, mem_active, _, _ = psi_state(psi, mem)
+    badge = {"pressure": "🔴 압력", "warn": "🟡 주의", "io_busy": "🟢 쾌적 (디스크 IO)", "ok": "🟢 쾌적"}[lv]
+    mem_note = "(캐시)" if not mem_active and (ms > 3 or mf > 0.5) else ""
+    return f"{badge} · PSI(10s) CPU `{cs:.1f}%` · Mem `{ms:.1f}%`{mem_note} · IO `{iof:.1f}%`"
 
 
 def head_part(snap, repo, trend, n):
@@ -265,7 +290,7 @@ def head_part(snap, repo, trend, n):
     if sys_bits:
         L.append("🖥️ **시스템** · " + " · ".join(sys_bits))
     if snap.get("psi"):
-        L.append(f"-# {psi_badge(snap['psi'])}")
+        L.append(f"-# {psi_badge(snap['psi'], m)}")
     L.append(f"**도는 중 {len(run) + bool(snap['outsider'])}**")
     if snap["paused"]:
         L[:0] = [f"⏸️ **새 일을 받지 않는 중**: {text(snap['paused'], '')}", ""]
@@ -381,7 +406,7 @@ def view(snap, repo="", now=None, trend=()):
     n, w, u = len(snap["running"]) + bool(snap["outsider"]), len(snap["waiting"]), snap["mem"]
     has_bypass = any(r.get("lane") == "bypass" for r in snap["running"])
     psi = snap.get("psi") or {}
-    psi_high = psi.get("mem_some10", 0) > 10 or psi.get("mem_full10", 0) > 2 or psi.get("io_full10", 0) > 40
+    psi_high = psi_state(psi, u)[0] == "pressure"
     bp_suffix = " · ⚡BYPASS" if has_bypass else ""
     title = f"🏗️ 빌드 줄 · 도는 중 {n} · 기다리는 중 {w} · 메모리 {100 * u['used'] // max(1, u['total'])}% · CPU {100 * sum(snap['cores']) / max(1, len(snap['cores'])):.0f}%{bp_suffix}"
     color = RED if psi_high else PURPLE if has_bypass else YELLOW if snap["paused"] or u["used"] > 0.9 * u["total"] else BLUE if n else GREEN

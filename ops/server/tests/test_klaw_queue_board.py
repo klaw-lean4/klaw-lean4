@@ -191,5 +191,25 @@ class OsWideDashboard(unittest.TestCase):
         # 바이패스 작업이 일반 작업보다 위에 배치된다
         self.assertLess(d.index("[BYPASS]"), d.index("야간 정리"))
 
+    def test_pure_disk_io_is_not_red_pressure(self):
+        s = snap(
+            psi={"cpu_some10": 0.0, "mem_some10": 17.0, "mem_full10": 17.0, "io_full10": 94.1},
+            mem={"total": 46 * G, "used": 5 * G, "available": 41 * G, "swap": 8 * G, "swap_used": G},
+        )
+        v = qb.view(s, now=2000)
+        self.assertNotEqual(v[0][1], qb.RED)
+        d = body(v)
+        self.assertIn("🟢 쾌적 (디스크 IO)", d)
+        self.assertIn("Mem `17.0%`(캐시)", d)
+
+        # 실제 메모리 부족 시에는 빨간색 압력 경보
+        s_low = snap(
+            psi={"cpu_some10": 0.0, "mem_some10": 15.0, "mem_full10": 3.0, "io_full10": 60.0},
+            mem={"total": 46 * G, "used": 36 * G, "available": 10 * G, "swap": 8 * G, "swap_used": G},
+        )
+        v_low = qb.view(s_low, now=2000)
+        self.assertEqual(v_low[0][1], qb.RED)
+        self.assertIn("🔴 압력", body(v_low))
+
 if __name__ == "__main__":
     unittest.main()

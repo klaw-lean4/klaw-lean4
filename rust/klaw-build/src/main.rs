@@ -22,11 +22,12 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 type R<T> = Result<T, String>;
@@ -56,11 +57,12 @@ struct Args {
     python: String,
     ksem: Option<String>,
     parse_cache: Option<String>,
+    parse_cache_readonly: bool,
     files_sha: Option<String>,
 }
 
 fn usage_exit(msg: &str) -> ! {
-    eprintln!("usage: klaw-build all --raw RAW --out OUT [--no-lean] [--no-sem] [--jobs JOBS] [--context CONTEXT] [--incremental] [--part PART] [--detc DETC] [--cases CASES] [--trty TRTY] [--trty-norms] [--date DATE] [--python PY] [--ksem DIR] [--parse-cache FILE] [--files-sha FILE]");
+    eprintln!("usage: klaw-build all --raw RAW --out OUT [--no-lean] [--no-sem] [--jobs JOBS] [--context CONTEXT] [--incremental] [--part PART] [--detc DETC] [--cases CASES] [--trty TRTY] [--trty-norms] [--date DATE] [--python PY] [--ksem DIR] [--parse-cache FILE] [--parse-cache-readonly] [--files-sha FILE]");
     eprintln!("klaw-build: error: {msg}");
     std::process::exit(2)
 }
@@ -121,6 +123,7 @@ fn parse_args(argv: &[String]) -> Args {
             "--python" => a.python = val(&mut i),
             "--ksem" => a.ksem = Some(val(&mut i)),
             "--parse-cache" => a.parse_cache = Some(val(&mut i)),
+            "--parse-cache-readonly" => a.parse_cache_readonly = true,
             "--files-sha" => a.files_sha = Some(val(&mut i)),
             s if !s.starts_with('-') && cmd.is_none() => cmd = Some(s.to_string()),
             s => usage_exit(&format!("unrecognized arguments: {s}")),
@@ -897,9 +900,11 @@ fn stage_parse(b: &mut Build) -> R<bool> {
         Some(x) => PathBuf::from(x),
         None => p(b, "_parse_cache.pkl"),
     };
-    if let Some(dir) = pc_path.parent() {
-        if !dir.as_os_str().is_empty() {
-            fs::create_dir_all(dir).map_err(e("parse cache dir"))?;
+    if !b.a.parse_cache_readonly {
+        if let Some(dir) = pc_path.parent() {
+            if !dir.as_os_str().is_empty() {
+                fs::create_dir_all(dir).map_err(e("parse cache dir"))?;
+            }
         }
     }
     let pc_s = pc_path.to_string_lossy().into_owned();
@@ -939,7 +944,11 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             b.cur_fsha_pre = sha256_many(&all_files, b.effective_jobs()).ok();
         }
     }
-    let mut writer = pickle::Writer::create(&new_pc, &ver).map_err(e("parse cache"))?;
+    let mut writer = if b.a.parse_cache_readonly {
+        None
+    } else {
+        Some(pickle::Writer::create(&new_pc, &ver).map_err(e("parse cache"))?)
+    };
     if let (Some(refs), Some(fsha)) = (refs.as_ref(), b.cur_fsha_pre.as_ref()) {
         let mut by_sha: HashMap<&str, Vec<usize>> = HashMap::new();
         for (i, f) in all_files.iter().enumerate() {
@@ -974,10 +983,10 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                 let ent = PV::Tuple(t);
                 if any_miss {
                     pending.insert(sha.clone(), ent);
-                } else {
-                    writer.entry(&k, &ent)?;
+                } else if let Some(w) = writer.as_mut() {
+                    w.entry(&k, &ent)?;
                 }
-            } else {
+            } else if !b.a.parse_cache_readonly {
                 // 이번 빌드에 쓰이지 않는 옛 캐시 항목 제거 (#300 stale 정리와 동치)
                 dirty = true;
             }
@@ -994,7 +1003,11 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             n_hit = 0;
             used_fshas.clear();
             hits = Spool::new(tmp.join("hits.jsonl"))?;
-            writer = pickle::Writer::create(&new_pc, &ver).map_err(e("parse cache"))?;
+            writer = if b.a.parse_cache_readonly {
+                None
+            } else {
+                Some(pickle::Writer::create(&new_pc, &ver).map_err(e("parse cache"))?)
+            };
         }
     }
     hits.w.flush().map_err(e("hits"))?;
@@ -1093,12 +1106,14 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                 // 만들어 낸다. 전체 AST 는 저장하지 않는다. 앞 조각이 같은 원문의 골격을 이미 넣었으면
                 // 값이 같으니 옛 항목을 그대로 둔다 (파이썬: sha_l not in pcache).
                 if *r == 0 && !pending.contains_key(sha) {
-                    let skel = if *is_ctx { law.clone() } else { context_view(law.clone()) };
-                    let lp = law_to_pv(&skel).map_err(e("pv"))?;
-                    let idv = json_to_pv_s(&law["id"])?;
-                    let nmv = json_to_pv_s(&law["name"])?;
-                    dirty = true;
-                    writer.entry(&PV::Str(sha.clone()), &PV::Tuple(vec![idv, nmv, lp])).map_err(e("parse cache"))?;
+                    if let Some(w) = writer.as_mut() {
+                        let skel = if *is_ctx { law.clone() } else { context_view(law.clone()) };
+                        let lp = law_to_pv(&skel).map_err(e("pv"))?;
+                        let idv = json_to_pv_s(&law["id"])?;
+                        let nmv = json_to_pv_s(&law["name"])?;
+                        dirty = true;
+                        w.entry(&PV::Str(sha.clone()), &PV::Tuple(vec![idv, nmv, lp])).map_err(e("parse cache"))?;
+                    }
                 }
             }
         }
@@ -1205,20 +1220,27 @@ fn stage_parse(b: &mut Build) -> R<bool> {
         .chain(used_fshas.iter().map(|x| x.as_str())).collect();
     for (sha, ent) in pending.drain() {
         if live.contains(sha.as_str()) {
+            if let Some(w) = writer.as_mut() {
+                w.entry(&PV::Str(sha), &ent).map_err(e("parse cache"))?;
+            }
+        } else if !b.a.parse_cache_readonly {
             dirty = true;
-            writer.entry(&PV::Str(sha), &ent).map_err(e("parse cache"))?;
         }
     }
     drop(fh);
     let _ = fs::remove_file(&hits.path);
     let _ = fs::remove_file(&misses.path);
     b.laws_path = Some(laws_path);
-    if dirty {
-        writer.finish().map_err(e("parse cache"))?;
-        fs::rename(&new_pc, &pc_path).map_err(e("parse cache rename"))?;
+    if dirty && !b.a.parse_cache_readonly {
+        if let Some(w) = writer {
+            w.finish().map_err(e("parse cache"))?;
+            fs::rename(&new_pc, &pc_path).map_err(e("parse cache rename"))?;
+        }
     } else {
         drop(writer);
-        let _ = fs::remove_file(&new_pc);
+        if !b.a.parse_cache_readonly {
+            let _ = fs::remove_file(&new_pc);
+        }
     }
     if b.a.parse_cache.is_some() {
         println!("[1 parse] 파싱 캐시 적중 {n_hit}/{} (새로 파싱 {n_miss})", all_files.len());
@@ -2308,14 +2330,466 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
 const BUILD_SRC_HASH: &str = env!("KLAW_BUILD_SRC_HASH");
 const BUILD_GIT_HEAD: &str = env!("KLAW_BUILD_GIT_HEAD");
 
+const DEFAULT_ORDIN_SHARD_MAX: usize = 45_000;
+
+fn extract_region(path: &str) -> String {
+    let Ok(mut f) = File::open(path) else { return "_other".into() };
+    let mut buf = vec![0u8; 4096];
+    let n = f.read(&mut buf).unwrap_or(0);
+    buf.truncate(n);
+    let text = String::from_utf8_lossy(&buf);
+    let Some(s) = text.find("<지자체기관명>") else { return "_other".into() };
+    let after = &text[s + "<지자체기관명>".len()..];
+    let Some(e_idx) = after.find("</지자체기관명>") else { return "_other".into() };
+    let mut inner = after[..e_idx].trim();
+    if let Some(rest) = inner.strip_prefix("<![CDATA[") {
+        inner = rest.strip_suffix("]]>").unwrap_or(rest).trim();
+    }
+    if inner.is_empty() { "_other".into() } else { inner.to_string() }
+}
+
+/// 자치법규 XML 목록을 지자체(<지자체기관명>) 단위로 묶어 크기가 고른 샤드 묶음들로 나눈다.
+/// 단일 지자체(또는 `_other`)가 `max_files` 를 초과하면 `max_files` 크기의 청크로 분할해 균형 배치한다.
+fn pack_region_shards(files_with_region: Vec<(String, String)>, max_files: usize) -> Vec<Vec<String>> {
+    if files_with_region.is_empty() {
+        return Vec::new();
+    }
+    if max_files == 0 || files_with_region.len() <= max_files {
+        let mut only: Vec<String> = files_with_region.into_iter().map(|(f, _)| f).collect();
+        only.sort();
+        return vec![only];
+    }
+    let total = files_with_region.len();
+    let k = (total + max_files - 1) / max_files;
+    let mut by_reg: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (f, reg) in files_with_region {
+        by_reg.entry(reg).or_default().push(f);
+    }
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for (reg, mut files) in by_reg {
+        files.sort();
+        if files.len() > max_files {
+            for (ci, chunk) in files.chunks(max_files).enumerate() {
+                groups.push((format!("{reg}#{ci:02}"), chunk.to_vec()));
+            }
+        } else {
+            groups.push((reg, files));
+        }
+    }
+    groups.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+
+    let mut bins: Vec<Vec<String>> = vec![Vec::new(); k];
+    for (_reg, files) in groups {
+        let mut best = 0usize;
+        for idx in 1..bins.len() {
+            if bins[idx].len() < bins[best].len() {
+                best = idx;
+            }
+        }
+        bins[best].extend(files);
+    }
+    for b in &mut bins {
+        b.sort();
+    }
+    bins.retain(|b| !b.is_empty());
+    bins
+}
+
+fn link_shard_xml(src: &Path, dst: &Path) -> R<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(src, dst).map_err(e("symlink shard xml"))
+    }
+    #[cfg(not(unix))]
+    {
+        fs::hard_link(src, dst).or_else(|_| fs::copy(src, dst).map(|_| ())).map_err(e("link shard xml"))
+    }
+}
+
+fn materialize_shard_dirs(bins: &[Vec<String>], shards_root: &Path) -> R<Vec<PathBuf>> {
+    if shards_root.exists() {
+        fs::remove_dir_all(shards_root).map_err(e("clean shards root"))?;
+    }
+    fs::create_dir_all(shards_root).map_err(e("mkdir shards root"))?;
+    let mut dirs = Vec::with_capacity(bins.len());
+    for (idx, files) in bins.iter().enumerate() {
+        let d = shards_root.join(format!("p{idx:02}"));
+        fs::create_dir_all(&d).map_err(e("mkdir shard"))?;
+        let mut used: HashSet<String> = HashSet::new();
+        for (fi, f) in files.iter().enumerate() {
+            let src = Path::new(f);
+            let base = src.file_name().and_then(|s| s.to_str()).unwrap_or("doc.xml");
+            let dst_name = if used.insert(base.to_string()) {
+                base.to_string()
+            } else {
+                let unique = format!("{fi}_{base}");
+                used.insert(unique.clone());
+                unique
+            };
+            link_shard_xml(src, &d.join(dst_name))?;
+        }
+        dirs.push(d);
+    }
+    Ok(dirs)
+}
+
+fn sum_json_numbers(dst: &mut Map<String, Value>, src: &Map<String, Value>) {
+    for (k, v) in src {
+        match (dst.get_mut(k), v) {
+            (Some(Value::Number(dn)), Value::Number(sn)) => {
+                if let (Some(a), Some(b)) = (dn.as_i64(), sn.as_i64()) {
+                    *dn = serde_json::Number::from(a + b);
+                } else if let (Some(a), Some(b)) = (dn.as_f64(), sn.as_f64()) {
+                    if let Some(n) = serde_json::Number::from_f64(a + b) {
+                        *dn = n;
+                    }
+                }
+            }
+            (Some(Value::Object(do_map)), Value::Object(so_map)) => {
+                sum_json_numbers(do_map, so_map);
+            }
+            (None, _) => {
+                dst.insert(k.clone(), v.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn merge_summary_object(dst: &mut Map<String, Value>, src: &Map<String, Value>) {
+    for (k, v) in src {
+        match k.as_str() {
+            // 샤드마다 문맥 법령을 함께 세므로 laws 는 최대값을 유지해 N배 중복 집계를 막는다.
+            "laws" => {
+                if let (Some(Value::Number(dn)), Value::Number(sn)) = (dst.get_mut(k), v) {
+                    if let (Some(a), Some(b)) = (dn.as_i64(), sn.as_i64()) {
+                        *dn = serde_json::Number::from(a.max(b));
+                    }
+                } else if !dst.contains_key(k) {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+            // law_articles 는 샤드 고유 비문맥 법령 맵이므로 합집합으로 병합한다.
+            "law_articles" => {
+                if let (Some(Value::Object(dm)), Value::Object(sm)) = (dst.get_mut(k), v) {
+                    for (lk, lv) in sm {
+                        dm.insert(lk.clone(), lv.clone());
+                    }
+                } else if !dst.contains_key(k) {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+            "parse_failed" | "duplicate_skipped" => {
+                if let (Some(Value::Array(da)), Value::Array(sa)) = (dst.get_mut(k), v) {
+                    for item in sa {
+                        if da.len() >= 200 {
+                            break;
+                        }
+                        da.push(item.clone());
+                    }
+                } else if !dst.contains_key(k) {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+            _ => match (dst.get_mut(k), v) {
+                (Some(Value::Number(dn)), Value::Number(sn)) => {
+                    if let (Some(a), Some(b)) = (dn.as_i64(), sn.as_i64()) {
+                        *dn = serde_json::Number::from(a + b);
+                    } else if let (Some(a), Some(b)) = (dn.as_f64(), sn.as_f64()) {
+                        if let Some(n) = serde_json::Number::from_f64(a + b) {
+                            *dn = n;
+                        }
+                    }
+                }
+                (Some(Value::Object(dm)), Value::Object(sm)) => {
+                    sum_json_numbers(dm, sm);
+                }
+                (None, _) => {
+                    dst.insert(k.clone(), v.clone());
+                }
+                _ => {}
+            },
+        }
+    }
+}
+
+fn merge_ordin_summaries(ordin_out: &Path, shard_names: &[String]) -> R<()> {
+    let mut sum_merged: Option<Map<String, Value>> = None;
+    for sh in shard_names {
+        let p = ordin_out.join(sh).join("summary.json");
+        let Ok(Value::Object(obj)) = read_json(&p) else { continue };
+        match &mut sum_merged {
+            None => sum_merged = Some(obj),
+            Some(acc) => merge_summary_object(acc, &obj),
+        }
+    }
+    if let Some(mut acc) = sum_merged {
+        acc.insert("shards".into(), json!(shard_names));
+        write_bytes(&ordin_out.join("summary.json"), &indent1(&Value::Object(acc)))?;
+    }
+
+    let mut cov_merged: Option<Map<String, Value>> = None;
+    for sh in shard_names {
+        let p = ordin_out.join(sh).join("coverage.json");
+        let Ok(Value::Object(obj)) = read_json(&p) else { continue };
+        match &mut cov_merged {
+            None => cov_merged = Some(obj),
+            Some(acc) => sum_json_numbers(acc, &obj),
+        }
+    }
+    if let Some(acc) = cov_merged {
+        write_bytes(&ordin_out.join("coverage.json"), &indent1(&Value::Object(acc)))?;
+    }
+    Ok(())
+}
+
+/// Lean 생성 프로젝트의 커널 모듈과 생성 모듈을 분리해 반환한다.
+fn collect_lake_modules(lean_dir: &Path) -> (Vec<String>, Vec<String>) {
+    let mut kernel_mods = Vec::new();
+    for (rel, mod_name) in [
+        ("KLawC/Core.lean", "KLawC.Core"),
+        ("KLawC/Theories.lean", "KLawC.Theories"),
+        ("KLawC/AuditCmd.lean", "KLawC.AuditCmd"),
+    ] {
+        if lean_dir.join(rel).is_file() {
+            kernel_mods.push(mod_name.to_string());
+        }
+    }
+    let mut gen_mods = Vec::new();
+    let klawc_dir = lean_dir.join("KLawC");
+    if klawc_dir.is_dir() {
+        let mut stack = vec![klawc_dir.clone()];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&dir) else { continue };
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().and_then(|s| s.to_str()) == Some("lean") {
+                    if let Ok(rel) = p.strip_prefix(lean_dir) {
+                        let s = rel.to_string_lossy().replace('\\', "/");
+                        if let Some(stem) = s.strip_suffix(".lean") {
+                            let mod_name = stem.replace('/', ".");
+                            let is_kernel = mod_name == "KLawC.Core"
+                                || mod_name.starts_with("KLawC.Core.")
+                                || mod_name == "KLawC.Theories"
+                                || mod_name.starts_with("KLawC.Theories.")
+                                || mod_name == "KLawC.AuditCmd"
+                                || mod_name == "KLawC.Audit";
+                            if !is_kernel {
+                                gen_mods.push(mod_name);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    gen_mods.sort();
+    (kernel_mods, gen_mods)
+}
+
+fn run_lake_batched(lean_dir: &Path, lake_batch: usize) -> i32 {
+    if !lean_dir.is_dir() {
+        return 0;
+    }
+    let lake_exe = std::env::var("LAKE").unwrap_or_else(|_| "lake".into());
+    let run_lake = |args: &[String]| -> i32 {
+        Command::new(&lake_exe)
+            .args(args)
+            .current_dir(lean_dir)
+            .status()
+            .map(|s| s.code().unwrap_or(1))
+            .unwrap_or(1)
+    };
+    let (kernel_mods, gen_mods) = collect_lake_modules(lean_dir);
+    if !kernel_mods.is_empty() {
+        let mut args = vec!["build".to_string()];
+        args.extend(kernel_mods);
+        let rc = run_lake(&args);
+        if rc != 0 {
+            return rc;
+        }
+    }
+    if lake_batch > 0 && !gen_mods.is_empty() {
+        let mut idx = 0usize;
+        while idx < gen_mods.len() {
+            let take = kmem::grant_jobs(lake_batch as i64).max(1) as usize;
+            let end = (idx + take).min(gen_mods.len());
+            let mut args = vec!["build".to_string()];
+            args.extend(gen_mods[idx..end].iter().cloned());
+            let rc = run_lake(&args);
+            if rc != 0 {
+                return rc;
+            }
+            idx = end;
+        }
+    }
+    run_lake(&["build".to_string()])
+}
+
+struct DagTask {
+    name: String,
+    deps: Vec<String>,
+    heavy: bool,
+    run: Box<dyn FnOnce(i64) -> i32 + Send>,
+}
+
+struct DagState {
+    done: HashMap<String, (usize, Value)>,
+    running: HashSet<String>,
+    running_heavy: usize,
+    failed: bool,
+    first_err: i32,
+}
+
+fn effective_total_jobs(base_jobs: i64) -> i64 {
+    let limit = if base_jobs > 0 { base_jobs } else { cpu_count() }.max(1);
+    kmem::grant_jobs(limit).max(1)
+}
+
+fn run_dag<F>(tasks: Vec<DagTask>, base_jobs: i64, max_parallel: usize, on_step_done: F) -> (Vec<Value>, i32)
+where
+    F: Fn(&[Value]) + Send + Sync + 'static,
+{
+    if tasks.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let total_init = effective_total_jobs(base_jobs);
+    let dag_off = std::env::var("KLAW_DAG").ok().as_deref() == Some("0");
+    let conc_cap = if base_jobs == 1 || max_parallel == 1 || dag_off {
+        1usize
+    } else if max_parallel > 0 {
+        max_parallel.min(total_init as usize).max(1)
+    } else {
+        (total_init as usize).max(1)
+    };
+
+    let mut pending: Vec<(usize, DagTask)> = tasks.into_iter().enumerate().collect();
+    let shared = Arc::new((
+        Mutex::new(DagState {
+            done: HashMap::new(),
+            running: HashSet::new(),
+            running_heavy: 0,
+            failed: false,
+            first_err: 0,
+        }),
+        Condvar::new(),
+    ));
+    let on_done = Arc::new(on_step_done);
+    let mut handles = Vec::new();
+
+    loop {
+        let mut to_spawn: Vec<(usize, DagTask, i64)> = Vec::new();
+        {
+            let (lock, cvar) = &*shared;
+            let mut st = lock.lock().unwrap();
+            loop {
+                if st.failed {
+                    if st.running.is_empty() {
+                        break;
+                    }
+                    st = cvar.wait(st).unwrap();
+                    continue;
+                }
+                if pending.is_empty() && st.running.is_empty() {
+                    break;
+                }
+                let mut ready_heavy = 0usize;
+                for (_, t) in &pending {
+                    if t.heavy && t.deps.iter().all(|d| st.done.get(d).is_some_and(|(_, v)| v["rc"] == 0)) {
+                        ready_heavy += 1;
+                    }
+                }
+                let cur_total = effective_total_jobs(base_jobs);
+                let planned = (st.running_heavy + ready_heavy).min(conc_cap).max(1);
+                let per_jobs = (cur_total / planned as i64).max(1);
+
+                let mut next_pending = Vec::with_capacity(pending.len());
+                for (idx, t) in pending.drain(..) {
+                    let deps_ok = t.deps.iter().all(|d| st.done.get(d).is_some_and(|(_, v)| v["rc"] == 0));
+                    if deps_ok && (!t.heavy || st.running_heavy < conc_cap) {
+                        st.running.insert(t.name.clone());
+                        if t.heavy {
+                            st.running_heavy += 1;
+                        }
+                        to_spawn.push((idx, t, per_jobs));
+                    } else {
+                        next_pending.push((idx, t));
+                    }
+                }
+                pending = next_pending;
+                if !to_spawn.is_empty() {
+                    break;
+                }
+                if st.running.is_empty() {
+                    if !pending.is_empty() && !st.failed {
+                        st.failed = true;
+                        st.first_err = 1;
+                    }
+                    break;
+                }
+                st = cvar.wait(st).unwrap();
+            }
+            if to_spawn.is_empty() {
+                break;
+            }
+        }
+
+        for (idx, task, per_jobs) in to_spawn {
+            let shared_c = Arc::clone(&shared);
+            let on_done_c = Arc::clone(&on_done);
+            let h = std::thread::spawn(move || {
+                let t0 = Instant::now();
+                let rc = (task.run)(per_jobs);
+                let secs = (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+                let step_val = json!({"name": task.name, "rc": rc, "seconds": secs});
+
+                let (lock, cvar) = &*shared_c;
+                let snapshot: Vec<Value> = {
+                    let mut st = lock.lock().unwrap();
+                    st.running.remove(&task.name);
+                    if task.heavy && st.running_heavy > 0 {
+                        st.running_heavy -= 1;
+                    }
+                    if rc != 0 && !st.failed {
+                        st.failed = true;
+                        st.first_err = rc;
+                    }
+                    st.done.insert(task.name, (idx, step_val));
+                    let mut ordered: Vec<(usize, Value)> = st.done.values().cloned().collect();
+                    ordered.sort_by_key(|(i, _)| *i);
+                    ordered.into_iter().map(|(_, v)| v).collect()
+                };
+                on_done_c(&snapshot);
+                cvar.notify_all();
+            });
+            handles.push(h);
+        }
+    }
+
+    for h in handles {
+        let _ = h.join();
+    }
+    let (lock, _) = &*shared;
+    let st = lock.lock().unwrap();
+    let mut ordered: Vec<(usize, Value)> = st.done.values().cloned().collect();
+    ordered.sort_by_key(|(i, _)| *i);
+    (ordered.into_iter().map(|(_, v)| v).collect(), st.first_err)
+}
+
 fn run_full(argv: &[String]) -> i32 {
     let mut snap: Option<String> = None;
     let mut out: Option<String> = None;
-    let mut jobs: String = "0".into();
+    let mut jobs_n: i64 = 0;
     let mut lake = false;
+    let mut lake_batch: usize = 0;
+    let mut ordin_shard_max: usize = DEFAULT_ORDIN_SHARD_MAX;
+    let mut max_parallel: usize = 0;
     let mut detc = false;
     let mut law_only = false;
     let mut no_sem = false;
+    let mut no_lean = false;
     let mut date = String::new();
     let mut i = 0;
     while i < argv.len() {
@@ -2323,12 +2797,35 @@ fn run_full(argv: &[String]) -> i32 {
         match k {
             "--snap" => { i += 1; snap = argv.get(i).cloned(); }
             "--out" => { i += 1; out = argv.get(i).cloned(); }
-            "--jobs" => { i += 1; if let Some(v) = argv.get(i) { jobs = v.clone(); } }
+            "--jobs" => {
+                i += 1;
+                if let Some(v) = argv.get(i) {
+                    jobs_n = v.trim().parse().unwrap_or(0);
+                }
+            }
             "--lake" => lake = true,
-            "--lake-batch" => { i += 1; } // 수용
+            "--lake-batch" => {
+                i += 1;
+                if let Some(v) = argv.get(i) {
+                    lake_batch = v.trim().parse().unwrap_or(0);
+                }
+            }
+            "--ordin-shard-max" => {
+                i += 1;
+                if let Some(v) = argv.get(i) {
+                    ordin_shard_max = v.trim().parse().unwrap_or(DEFAULT_ORDIN_SHARD_MAX);
+                }
+            }
+            "--max-parallel" => {
+                i += 1;
+                if let Some(v) = argv.get(i) {
+                    max_parallel = v.trim().parse().unwrap_or(0);
+                }
+            }
             "--detc" => detc = true,
             "--law-only" => law_only = true,
             "--no-sem" => no_sem = true,
+            "--no-lean" => no_lean = true,
             "--date" => { i += 1; if let Some(v) = argv.get(i) { date = ymd(v); } }
             other => {
                 eprintln!("klaw-build full: 알 수 없는 인자: {other}");
@@ -2338,7 +2835,7 @@ fn run_full(argv: &[String]) -> i32 {
         i += 1;
     }
     let (Some(snap), Some(out)) = (snap, out) else {
-        eprintln!("usage: klaw-build full --snap DIR --out DIR [--jobs N] [--lake] [--lake-batch N] [--detc] [--law-only] [--no-sem] [--date YYYYMMDD]");
+        eprintln!("usage: klaw-build full --snap DIR --out DIR [--jobs N] [--lake] [--lake-batch N] [--ordin-shard-max N] [--max-parallel N] [--detc] [--law-only] [--no-sem] [--no-lean] [--date YYYYMMDD]");
         return 2;
     };
     let snap_p = PathBuf::from(&snap);
@@ -2373,96 +2870,226 @@ fn run_full(argv: &[String]) -> i32 {
     if adm_body.is_dir() {
         raw_dirs.push(adm_body.to_string_lossy().into_owned());
     }
-    let mut steps: Vec<Value> = Vec::new();
-    let save_status = |steps: &[Value], result: &str| {
-        let st = json!({
+
+    let mut shard_names: Vec<String> = Vec::new();
+    let mut shard_dirs: Vec<PathBuf> = Vec::new();
+    let ord_body = snap_p.join("ordin").join("body");
+    let has_ordin = !law_only && ord_body.is_dir();
+    if has_ordin && ordin_shard_max > 0 {
+        let ord_files = xml_files(&ord_body.to_string_lossy());
+        if ord_files.len() > ordin_shard_max {
+            let with_reg: Vec<(String, String)> = ord_files
+                .into_par_iter()
+                .map(|f| {
+                    let reg = extract_region(&f);
+                    (f, reg)
+                })
+                .collect();
+            let bins = pack_region_shards(with_reg, ordin_shard_max);
+            if bins.len() > 1 {
+                let shards_root = out_p.join("ordin").join("_shards");
+                match materialize_shard_dirs(&bins, &shards_root) {
+                    Ok(dirs) => {
+                        shard_names = (0..dirs.len()).map(|idx| format!("p{idx:02}")).collect();
+                        shard_dirs = dirs;
+                    }
+                    Err(msg) => {
+                        eprintln!("klaw-build full: 자치법규 샤드 생성 실패: {msg}");
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let status_lock = Arc::new(Mutex::new(()));
+    let out_status = out_p.clone();
+    let snap_status = snap.clone();
+    let shard_names_status = shard_names.clone();
+    let save_status: Arc<dyn Fn(&[Value], &str) + Send + Sync> = Arc::new(move |steps: &[Value], result: &str| {
+        let _g = status_lock.lock().unwrap();
+        let mut st = json!({
             "driver": "rust",
             "src_hash": BUILD_SRC_HASH,
             "git_head": BUILD_GIT_HEAD,
-            "snap": snap,
+            "snap": snap_status,
             "steps": steps,
             "result": result,
         });
-        let p = out_p.join("build_status.json");
+        if !shard_names_status.is_empty() {
+            st.as_object_mut().unwrap().insert("ordin_shards".into(), json!(shard_names_status));
+        }
+        let p = out_status.join("build_status.json");
         let _ = write_bytes(&p, &indent1(&st));
-    };
-    save_status(&steps, "running");
+    });
+    save_status(&[], "running");
 
-    // 1. law + admrul
+    let mut tasks: Vec<DagTask> = Vec::new();
+
+    // 1. law + admrul (독립 루트 작업)
     let law_out = out_p.join("law");
-    let mut law_args: Vec<String> = vec![
-        "all".into(),
-        "--raw".into(), raw_dirs.join(","),
-        "--out".into(), law_out.to_string_lossy().into_owned(),
-        "--jobs".into(), jobs.clone(),
-    ];
-    if !date.is_empty() {
-        law_args.extend(["--date".into(), date.clone()]);
-    }
-    if no_sem {
-        law_args.push("--no-sem".into());
-    }
-    if detc {
-        let detc_body = snap_p.join("detc").join("body");
-        if detc_body.is_dir() {
-            law_args.extend(["--detc".into(), detc_body.to_string_lossy().into_owned()]);
-        }
-    }
-    let t0 = Instant::now();
-    let rc_law = Command::new(&exe).args(&law_args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
-    steps.push(json!({"name": "law", "rc": rc_law, "seconds": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0}));
-    if rc_law != 0 {
-        save_status(&steps, "failed");
-        return rc_law;
-    }
-    save_status(&steps, "running");
-
-    // 2. ordin (자치법규)
-    let ord_body = snap_p.join("ordin").join("body");
-    if !law_only && ord_body.is_dir() {
-        let ord_out = out_p.join("ordin");
-        let mut ord_args: Vec<String> = vec![
-            "all".into(),
-            "--raw".into(), ord_body.to_string_lossy().into_owned(),
-            "--context".into(), raw_dirs[0].clone(),
-            "--out".into(), ord_out.to_string_lossy().into_owned(),
-            "--jobs".into(), jobs.clone(),
-            "--incremental".into(),
-        ];
-        if !date.is_empty() {
-            ord_args.extend(["--date".into(), date.clone()]);
-        }
-        if no_sem {
-            ord_args.push("--no-sem".into());
-        }
-        let t1 = Instant::now();
-        let rc_ord = Command::new(&exe).args(&ord_args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
-        steps.push(json!({"name": "ordin", "rc": rc_ord, "seconds": (t1.elapsed().as_secs_f64() * 10.0).round() / 10.0}));
-        if rc_ord != 0 {
-            save_status(&steps, "failed");
-            return rc_ord;
-        }
-        save_status(&steps, "running");
-    }
-
-    // 3. lake build (--lake)
+    let exe_c = exe.clone();
+    let raw_joined = raw_dirs.join(",");
+    let law_out_s = law_out.to_string_lossy().into_owned();
+    let date_c = date.clone();
+    let detc_dir_opt = if detc {
+        let p = snap_p.join("detc").join("body");
+        p.is_dir().then(|| p.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+    tasks.push(DagTask {
+        name: "law".into(),
+        deps: vec![],
+        heavy: true,
+        run: Box::new(move |per_jobs| {
+            let mut args: Vec<String> = vec![
+                "all".into(),
+                "--raw".into(), raw_joined,
+                "--out".into(), law_out_s,
+                "--jobs".into(), per_jobs.to_string(),
+            ];
+            if !date_c.is_empty() {
+                args.extend(["--date".into(), date_c]);
+            }
+            if no_sem { args.push("--no-sem".into()); }
+            if no_lean { args.push("--no-lean".into()); }
+            if let Some(d) = detc_dir_opt {
+                args.extend(["--detc".into(), d]);
+            }
+            Command::new(&exe_c).args(&args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1)
+        }),
+    });
     if lake {
-        for (name, dir) in [("lake_law", law_out.join("lean")), ("lake_ordin", out_p.join("ordin").join("lean"))] {
-            if !dir.is_dir() {
-                continue;
+        let lean_dir = law_out.join("lean");
+        tasks.push(DagTask {
+            name: "lake_law".into(),
+            deps: vec!["law".into()],
+            heavy: true,
+            run: Box::new(move |_| run_lake_batched(&lean_dir, lake_batch)),
+        });
+    }
+
+    // 2. ordin (자치법규: 단일 또는 지역 샤드 병렬)
+    if has_ordin {
+        let ord_out = out_p.join("ordin");
+        if shard_dirs.is_empty() {
+            let exe_o = exe.clone();
+            let ord_raw = ord_body.to_string_lossy().into_owned();
+            let ctx0 = raw_dirs[0].clone();
+            let ord_out_s = ord_out.to_string_lossy().into_owned();
+            let date_o = date.clone();
+            tasks.push(DagTask {
+                name: "ordin".into(),
+                deps: vec![],
+                heavy: true,
+                run: Box::new(move |per_jobs| {
+                    let mut args: Vec<String> = vec![
+                        "all".into(),
+                        "--raw".into(), ord_raw,
+                        "--context".into(), ctx0,
+                        "--out".into(), ord_out_s,
+                        "--jobs".into(), per_jobs.to_string(),
+                        "--incremental".into(),
+                    ];
+                    if !date_o.is_empty() {
+                        args.extend(["--date".into(), date_o]);
+                    }
+                    if no_sem { args.push("--no-sem".into()); }
+                    if no_lean { args.push("--no-lean".into()); }
+                    Command::new(&exe_o).args(&args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1)
+                }),
+            });
+            if lake {
+                let lean_dir = ord_out.join("lean");
+                tasks.push(DagTask {
+                    name: "lake_ordin".into(),
+                    deps: vec!["ordin".into()],
+                    heavy: true,
+                    run: Box::new(move |_| run_lake_batched(&lean_dir, lake_batch)),
+                });
             }
-            let tl = Instant::now();
-            let rc_l = Command::new("lake").arg("build").current_dir(&dir).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
-            steps.push(json!({"name": name, "rc": rc_l, "seconds": (tl.elapsed().as_secs_f64() * 10.0).round() / 10.0}));
-            if rc_l != 0 {
-                save_status(&steps, "failed");
-                return rc_l;
+        } else {
+            let pc_path = ord_out.join("_parse_cache.pkl").to_string_lossy().into_owned();
+            let p00_state = ord_out.join("p00").join("state.json").to_string_lossy().into_owned();
+            let mut shard_task_names = Vec::with_capacity(shard_dirs.len());
+            for (idx, sdir) in shard_dirs.iter().enumerate() {
+                let sname = format!("p{idx:02}");
+                let tname = format!("ordin_{sname}");
+                shard_task_names.push(tname.clone());
+                let mut ctx_list = vec![raw_dirs[0].clone()];
+                for (oi, odir) in shard_dirs.iter().enumerate() {
+                    if oi != idx {
+                        ctx_list.push(odir.to_string_lossy().into_owned());
+                    }
+                }
+                let exe_s = exe.clone();
+                let sraw = sdir.to_string_lossy().into_owned();
+                let sctx = ctx_list.join(",");
+                let sout = ord_out.join(&sname).to_string_lossy().into_owned();
+                let pc_c = pc_path.clone();
+                let p00_c = p00_state.clone();
+                let date_s = date.clone();
+                let is_p00 = idx == 0;
+                tasks.push(DagTask {
+                    name: tname.clone(),
+                    deps: if is_p00 { vec![] } else { vec!["ordin_p00".into()] },
+                    heavy: true,
+                    run: Box::new(move |per_jobs| {
+                        let mut args: Vec<String> = vec![
+                            "all".into(),
+                            "--raw".into(), sraw,
+                            "--context".into(), sctx,
+                            "--out".into(), sout,
+                            "--jobs".into(), per_jobs.to_string(),
+                            "--incremental".into(),
+                            "--parse-cache".into(), pc_c,
+                        ];
+                        if !is_p00 {
+                            args.push("--parse-cache-readonly".into());
+                            args.extend(["--files-sha".into(), p00_c]);
+                        }
+                        if !date_s.is_empty() {
+                            args.extend(["--date".into(), date_s]);
+                        }
+                        if no_sem { args.push("--no-sem".into()); }
+                        if no_lean { args.push("--no-lean".into()); }
+                        Command::new(&exe_s).args(&args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1)
+                    }),
+                });
+                if lake {
+                    let lean_dir = ord_out.join(&sname).join("lean");
+                    tasks.push(DagTask {
+                        name: format!("lake_ordin_{sname}"),
+                        deps: vec![tname],
+                        heavy: true,
+                        run: Box::new(move |_| run_lake_batched(&lean_dir, lake_batch)),
+                    });
+                }
             }
+            let ord_out_m = ord_out.clone();
+            let snames_m = shard_names.clone();
+            tasks.push(DagTask {
+                name: "ordin_merge".into(),
+                deps: shard_task_names,
+                heavy: false,
+                run: Box::new(move |_| match merge_ordin_summaries(&ord_out_m, &snames_m) {
+                    Ok(()) => 0,
+                    Err(msg) => {
+                        eprintln!("klaw-build full: ordin_merge 실패: {msg}");
+                        1
+                    }
+                }),
+            });
         }
     }
 
-    save_status(&steps, "ok");
-    0
+    let save_cb = Arc::clone(&save_status);
+    let (steps, rc) = run_dag(tasks, jobs_n, max_parallel, move |snap_steps| {
+        save_cb(snap_steps, "running");
+    });
+    save_status(&steps, if rc == 0 { "ok" } else { "failed" });
+    rc
 }
 
 fn run_summary(argv: &[String]) -> i32 {
@@ -2541,5 +3168,213 @@ fn main() {
     if let Err(m) = run_build(&mut b) {
         eprintln!("klaw-build: {m}");
         std::process::exit(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    fn mk_temp_dir(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("klaw_build_test_{}_{}", tag, std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn dag_runs_independent_tasks_concurrently() {
+        let bar = Arc::new(Barrier::new(2));
+        let b1 = Arc::clone(&bar);
+        let b2 = Arc::clone(&bar);
+        let tasks = vec![
+            DagTask {
+                name: "first".into(),
+                deps: vec![],
+                heavy: true,
+                run: Box::new(move |_| {
+                    b1.wait();
+                    0
+                }),
+            },
+            DagTask {
+                name: "second".into(),
+                deps: vec![],
+                heavy: true,
+                run: Box::new(move |_| {
+                    b2.wait();
+                    0
+                }),
+            },
+        ];
+        let (steps, rc) = run_dag(tasks, 4, 2, |_| {});
+        assert_eq!(rc, 0);
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0]["name"], "first");
+        assert_eq!(steps[1]["name"], "second");
+    }
+
+    #[test]
+    fn dag_respects_deps_and_fail_fast() {
+        let ran_c = Arc::new(Mutex::new(false));
+        let ran_c2 = Arc::clone(&ran_c);
+        let tasks = vec![
+            DagTask {
+                name: "a".into(),
+                deps: vec![],
+                heavy: true,
+                run: Box::new(|_| 7),
+            },
+            DagTask {
+                name: "b".into(),
+                deps: vec!["a".into()],
+                heavy: true,
+                run: Box::new(move |_| {
+                    *ran_c2.lock().unwrap() = true;
+                    0
+                }),
+            },
+        ];
+        let (steps, rc) = run_dag(tasks, 4, 2, |_| {});
+        assert_eq!(rc, 7);
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0]["name"], "a");
+        assert!(!*ran_c.lock().unwrap());
+    }
+
+    #[test]
+    fn dag_sequential_when_max_parallel_one() {
+        let active = Arc::new(Mutex::new(0usize));
+        let max_seen = Arc::new(Mutex::new(0usize));
+        let make = |name: &str| {
+            let a = Arc::clone(&active);
+            let m = Arc::clone(&max_seen);
+            DagTask {
+                name: name.into(),
+                deps: vec![],
+                heavy: true,
+                run: Box::new(move |_| {
+                    {
+                        let mut g = a.lock().unwrap();
+                        *g += 1;
+                        let mut mg = m.lock().unwrap();
+                        *mg = (*mg).max(*g);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    *a.lock().unwrap() -= 1;
+                    0
+                }),
+            }
+        };
+        let (steps, rc) = run_dag(vec![make("t1"), make("t2")], 4, 1, |_| {});
+        assert_eq!(rc, 0);
+        assert_eq!(steps.len(), 2);
+        assert_eq!(*max_seen.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn pack_region_shards_keeps_regions_together_and_balances() {
+        let items = vec![
+            ("s1.xml".into(), "서울".into()),
+            ("s2.xml".into(), "서울".into()),
+            ("s3.xml".into(), "서울".into()),
+            ("b1.xml".into(), "부산".into()),
+            ("b2.xml".into(), "부산".into()),
+            ("d1.xml".into(), "대구".into()),
+        ];
+        let bins = pack_region_shards(items, 3);
+        assert_eq!(bins.len(), 2);
+        let in_b0 = bins[0].iter().filter(|x| x.starts_with('s')).count();
+        let in_b1 = bins[1].iter().filter(|x| x.starts_with('s')).count();
+        assert!(in_b0 == 3 || in_b1 == 3);
+    }
+
+    #[test]
+    fn collect_lake_modules_splits_kernel_and_generated() {
+        let dir = mk_temp_dir("lake_mods");
+        fs::create_dir_all(dir.join("KLawC/Core")).unwrap();
+        fs::create_dir_all(dir.join("KLawC/Theories")).unwrap();
+        fs::create_dir_all(dir.join("KLawC/Shards")).unwrap();
+        for f in [
+            "KLawC/Core.lean",
+            "KLawC/Core/Level.lean",
+            "KLawC/Theories.lean",
+            "KLawC/AuditCmd.lean",
+            "KLawC/Audit.lean",
+            "KLawC/Shards/S01.lean",
+            "KLawC/Shards/S00.lean",
+        ] {
+            fs::write(dir.join(f), "-- stub\n").unwrap();
+        }
+        let (kern, gen) = collect_lake_modules(&dir);
+        assert_eq!(kern, vec!["KLawC.Core", "KLawC.Theories", "KLawC.AuditCmd"]);
+        assert_eq!(gen, vec!["KLawC.Shards.S00", "KLawC.Shards.S01"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_args_accepts_parse_cache_readonly_without_changing_sig() {
+        let a1 = parse_args(&[
+            "all".into(),
+            "--raw".into(), "tests/samples/sample".into(),
+            "--out".into(), "/tmp/o1".into(),
+        ]);
+        let a2 = parse_args(&[
+            "all".into(),
+            "--raw".into(), "tests/samples/sample".into(),
+            "--out".into(), "/tmp/o1".into(),
+            "--parse-cache-readonly".into(),
+        ]);
+        assert!(!a1.parse_cache_readonly);
+        assert!(a2.parse_cache_readonly);
+        assert_eq!(a1.raw, a2.raw);
+        assert_eq!(a1.out, a2.out);
+    }
+
+    #[test]
+    fn pack_region_shards_splits_oversized_single_region() {
+        let items = vec![
+            ("a.xml".into(), "_other".into()),
+            ("b.xml".into(), "_other".into()),
+            ("c.xml".into(), "_other".into()),
+            ("d.xml".into(), "_other".into()),
+            ("e.xml".into(), "_other".into()),
+        ];
+        let bins = pack_region_shards(items, 2);
+        assert_eq!(bins.len(), 3);
+        assert!(bins.iter().all(|b| !b.is_empty() && b.len() <= 2));
+        let total: usize = bins.iter().map(|b| b.len()).sum();
+        assert_eq!(total, 5);
+    }
+
+    #[test]
+    fn merge_ordin_summaries_sums_counts() {
+        let dir = mk_temp_dir("merge_sum");
+        for (sh, lid, arts, refs, ok) in [("p00", "L1", 10, 5, 4), ("p01", "L2", 20, 7, 6)] {
+            let sd = dir.join(sh);
+            fs::create_dir_all(&sd).unwrap();
+            fs::write(
+                sd.join("summary.json"),
+                format!(
+                    "{{\"laws\": 10, \"law_articles\": {{\"{lid}\": {arts}}}, \"refs\": {refs}, \"refs_ok\": {ok}, \"faults\": {{\"A/x\": 1}}}}"
+                ),
+            )
+            .unwrap();
+            fs::write(sd.join("coverage.json"), format!("{{\"total\": {arts}, \"parsed\": 1}}")).unwrap();
+        }
+        merge_ordin_summaries(&dir, &["p00".into(), "p01".into()]).unwrap();
+        let s = read_json(&dir.join("summary.json")).unwrap();
+        assert_eq!(s["laws"], 10);
+        assert_eq!(s["law_articles"]["L1"], 10);
+        assert_eq!(s["law_articles"]["L2"], 20);
+        assert_eq!(s["refs"], 12);
+        assert_eq!(s["refs_ok"], 10);
+        assert_eq!(s["faults"]["A/x"], 2);
+        assert_eq!(s["shards"], json!(["p00", "p01"]));
+        let c = read_json(&dir.join("coverage.json")).unwrap();
+        assert_eq!(c["total"], 30);
+        assert_eq!(c["parsed"], 2);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

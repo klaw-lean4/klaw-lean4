@@ -62,7 +62,13 @@ jobs:
       - name: Rust 구동기 릴리스 빌드
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
-          cargo build --manifest-path rust/Cargo.toml --release -j 4
+          mkdir -p "$HOME/.cache"
+          (
+            flock 9
+            CARGO_TARGET_DIR="$HOME/.cache/klaw-cargo-target" cargo build --manifest-path rust/Cargo.toml --release -j 4
+            mkdir -p rust/target/release
+            cp -pf "$HOME/.cache/klaw-cargo-target/release/klaw-"* "$HOME/.cache/klaw-cargo-target/release/ksem-front" rust/target/release/ 2>/dev/null || true
+          ) 9>"$HOME/.cache/klaw-cargo.lock"
           rust/target/release/klaw-build --build-info
       - name: 전체 코퍼스 빌드 (공용 빌드 줄, 메모리 상한, Rust 단일 실행)
         id: build
@@ -70,6 +76,7 @@ jobs:
           SNAP: ${{ steps.snap.outputs.dir }}
         run: |
           set -o pipefail
+          export PATH="$HOME/.elan/bin:$HOME/.cargo/bin:$PATH"
           root="${KLAW_OUT_ROOT:-$RUNNER_TEMP}"
           rm -rf "${root:?}"/corpus-20??-??-??
           out="$root/corpus-${{ steps.snap.outputs.name }}"
