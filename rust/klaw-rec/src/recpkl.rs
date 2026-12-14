@@ -81,6 +81,82 @@ impl P {
             x => P::from_json(x),
         }
     }
+
+    pub fn to_json(&self) -> Value {
+        match self {
+            P::None => Value::Null,
+            P::Bool(b) => Value::Bool(*b),
+            P::Int(i) => Value::Number((*i).into()),
+            P::UInt(u) => Value::Number((*u).into()),
+            P::Float(f) => serde_json::Number::from_f64(*f).map(Value::Number).unwrap_or(Value::Null),
+            P::Str(s) => Value::String(s.clone()),
+            P::List(items) | P::Tuple(items) => Value::Array(items.iter().map(P::to_json).collect()),
+            P::Dict(items) => {
+                let mut m = serde_json::Map::with_capacity(items.len());
+                for (k, v) in items {
+                    let ks = match k {
+                        P::Str(s) => s.clone(),
+                        other => other.to_json().to_string(),
+                    };
+                    m.insert(ks, v.to_json());
+                }
+                Value::Object(m)
+            }
+            P::Counter(items) => Value::Array(
+                items.iter().map(|(k, v)| Value::Array(vec![k.to_json(), v.to_json()])).collect(),
+            ),
+        }
+    }
+}
+
+/// `st_pickle` 의 역변환: `collections.Counter` 를 `[[k, v], ...]` 배열로 복원한다.
+pub fn st_from_pickle(p: &P) -> R<Value> {
+    let P::Dict(items) = p else {
+        return Err("recpkl: st is not a dict".into());
+    };
+    let mut m = serde_json::Map::with_capacity(items.len());
+    for (k, v) in items {
+        let P::Str(ks) = k else {
+            return Err("recpkl: st key is not a str".into());
+        };
+        let jv = if COUNTER_STATS.contains(&ks.as_str()) {
+            match v {
+                P::Counter(entries) | P::Dict(entries) => Value::Array(
+                    entries.iter().map(|(ek, ev)| Value::Array(vec![ek.to_json(), ev.to_json()])).collect(),
+                ),
+                other => other.to_json(),
+            }
+        } else {
+            v.to_json()
+        };
+        m.insert(ks.clone(), jv);
+    }
+    Ok(Value::Object(m))
+}
+
+/// `recs_pickle` 의 역변환: 5-원소 튜플을 `Records` 로 복원한다.
+pub fn recs_from_pickle(p: &P) -> R<Records> {
+    let P::Tuple(items) = p else {
+        return Err("recpkl: recs is not a tuple".into());
+    };
+    if items.len() != 5 {
+        return Err(format!("recpkl: recs len {} != 5", items.len()));
+    }
+    let to_vec = |p: &P| -> R<Vec<Value>> {
+        match p {
+            P::List(xs) | P::Tuple(xs) => Ok(xs.iter().map(P::to_json).collect()),
+            _ => Err("recpkl: recs slot is not a list".into()),
+        }
+    };
+    Ok(Records {
+        norms: to_vec(&items[0])?,
+        qtys: to_vec(&items[1])?,
+        defs: to_vec(&items[2])?,
+        typing: to_vec(&items[3])?,
+        dls: to_vec(&items[4])?,
+        qty_dropped: 0,
+        local_reserve: indexmap::IndexMap::new(),
+    })
 }
 
 /// `_st_from_rec(st)`
@@ -326,6 +402,33 @@ pub fn write_rec(dir: &Path, ver: &P, law: &Value, csig: P, st: &Value, recs: &R
     write_atomic(&rec_path(dir, &lid), &dumps(&v))
 }
 
+/// 법령 하나의 레코드 캐시 파일(`sem/_rec/<법령>.pkl`)을 읽어 `(st, recs)` 를 복원한다 (#383).
+/// 파일이 없거나 손상되었거나 `(ver, sha, csig)` 가 맞지 않으면 `Ok(None)` 을 돌려주어 재계산으로 폴백한다.
+pub fn read_rec(dir: &Path, ver: &P, law: &Value, csig: &P) -> R<Option<(Value, Records)>> {
+    let lid = crate::text::py_str(law.get("id").unwrap_or(&Value::Null));
+    let path = rec_path(dir, &lid);
+    let Ok(data) = std::fs::read(&path) else {
+        return Ok(None);
+    };
+    let Ok(P::Tuple(t)) = loads(&data) else {
+        return Ok(None);
+    };
+    if t.len() != 5 {
+        return Ok(None);
+    }
+    let sha = P::from_json(law.get("sha256").unwrap_or(&Value::Null));
+    if &t[0] != ver || t[1] != sha || &t[2] != csig {
+        return Ok(None);
+    }
+    let Ok(st) = st_from_pickle(&t[3]) else {
+        return Ok(None);
+    };
+    let Ok(recs) = recs_from_pickle(&t[4]) else {
+        return Ok(None);
+    };
+    Ok(Some((st, recs)))
+}
+
 // ---------------------------------------------------------------- 색인 읽기
 
 /// 파이썬 pickle 의 부분집합을 읽는다(색인처럼 None·bool·int·float·str·tuple·list·dict 만 든 것).
@@ -500,6 +603,32 @@ pub fn loads(data: &[u8]) -> R<P> {
                 let k = u32::from_le_bytes(take(&mut i, 4)?.try_into().unwrap());
                 st.push(S::V(memo.get(&k).cloned().ok_or("pickle: memo")?))
             }
+            0x93 => {
+                // STACK_GLOBAL: module, name
+                let name = pop_v(&mut st)?;
+                let module = pop_v(&mut st)?;
+                st.push(S::V(P::Tuple(vec![P::Str("__global__".into()), module, name])));
+            }
+            b'R' => {
+                // REDUCE: callable, args_tuple
+                let args = pop_v(&mut st)?;
+                let func = pop_v(&mut st)?;
+                match (&func, args) {
+                    (P::Tuple(g), P::Tuple(mut a))
+                        if g.len() == 3
+                            && g[0] == P::Str("__global__".into())
+                            && g[1] == P::Str("collections".into())
+                            && g[2] == P::Str("Counter".into())
+                            && a.len() == 1 =>
+                    {
+                        match a.pop().unwrap() {
+                            P::Dict(items) => st.push(S::V(P::Counter(items))),
+                            _ => return Err("pickle: Counter arg is not dict".into()),
+                        }
+                    }
+                    _ => return Err("pickle: unsupported REDUCE".into()),
+                }
+            }
             _ => return Err(format!("pickle: unsupported op 0x{op:02x}")),
         }
     }
@@ -562,5 +691,61 @@ mod tests {
         assert_eq!(rec_path(Path::new("d"), "001234"), PathBuf::from("d/001234.pkl"));
         assert!(rec_path(Path::new("d"), ".x").to_str().unwrap().starts_with("d/h"));
         assert!(rec_path(Path::new("d"), "법").to_str().unwrap().starts_with("d/h"));
+    }
+
+    #[test]
+    fn write_and_read_rec_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("klaw_recpkl_rt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ver = ver_of(r#"["v1","v2",true]"#).unwrap();
+        let law = serde_json::json!({"id": "001234", "sha256": "deadbeef"});
+        let csig = P::Tuple(vec![P::Str("fam".into()), P::Int(2)]);
+        let st = serde_json::json!({
+            "unit": [["text", 3], ["item", 1]],
+            "level": [[2, 4]],
+            "mod": [["must", 2]],
+            "rule": [["R1", 2]],
+            "fail": [],
+            "tail": [[["a", "b"], 1]],
+            "at": [],
+            "tags": [],
+            "expired": [["norm", 1]],
+            "total": 4
+        });
+        let recs = Records {
+            norms: vec![serde_json::json!({
+                "fam": "시험법",
+                "act": "신고",
+                "conds": [["if", "x"], ["unless", "y"]],
+                "expired": "20201231"
+            })],
+            qtys: vec![serde_json::json!({"fam": "시험법", "val": 10})],
+            defs: vec![serde_json::json!({"fam": "시험법", "term": "갑"})],
+            typing: vec![serde_json::json!({"fam": "시험법", "law_delegates": true})],
+            dls: vec![serde_json::json!({"fam": "시험법", "days": 30})],
+            qty_dropped: 0,
+            local_reserve: indexmap::IndexMap::new(),
+        };
+
+        write_rec(&dir, &ver, &law, csig.clone(), &st, &recs).unwrap();
+        let got = read_rec(&dir, &ver, &law, &csig).unwrap().expect("cache hit");
+        assert_eq!(got.0, st);
+        assert_eq!(got.1.norms, recs.norms);
+        assert_eq!(got.1.qtys, recs.qtys);
+        assert_eq!(got.1.defs, recs.defs);
+        assert_eq!(got.1.typing, recs.typing);
+        assert_eq!(got.1.dls, recs.dls);
+
+        // 버전·sha·csig 중 하나라도 다르면 None 반환
+        let wrong_ver = ver_of(r#"["v1","v2",false]"#).unwrap();
+        assert!(read_rec(&dir, &wrong_ver, &law, &csig).unwrap().is_none());
+        let wrong_law = serde_json::json!({"id": "001234", "sha256": "cafebabe"});
+        assert!(read_rec(&dir, &ver, &wrong_law, &csig).unwrap().is_none());
+        let wrong_csig = P::Tuple(vec![P::Str("fam".into()), P::Int(3)]);
+        assert!(read_rec(&dir, &ver, &law, &wrong_csig).unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
