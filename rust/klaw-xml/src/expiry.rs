@@ -547,13 +547,13 @@ mod tests {
 </법령>"#;
         let law = parse_law_bytes("test_214.xml", xml.as_bytes(), false, None, false).expect("law parsed");
         assert_eq!(law.expiry.targets.len(), 2);
-        let paras: Vec<(&crate::py::Int, [i64; 3])> = law
+        let paras: Vec<(crate::py::Int, [i64; 3])> = law
             .expiry
             .targets
             .iter()
-            .map(|t| (&t.para, t.expires))
+            .map(|t| (t.para.clone(), t.expires))
             .collect();
-        assert_eq!(paras, vec![(&crate::py::Int::Small(3), [2022, 12, 31]), (&crate::py::Int::Small(6), [2022, 12, 31])]);
+        assert_eq!(paras, vec![(crate::py::Int::Small(3), [2022, 12, 31]), (crate::py::Int::Small(6), [2022, 12, 31])]);
         assert!(law.expiry.targets.iter().all(|t| t.mark == Some([2018, 3, 20])));
 
         let reasons: Vec<&str> = law.expiry.skipped.iter().map(|s| s.why).collect();
