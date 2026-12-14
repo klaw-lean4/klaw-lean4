@@ -9,8 +9,9 @@ pub mod relpi;
 use klaw_xml::py::{decimal_class, is_space, norm, space_class, strip, Int};
 use regex::{Captures, Regex};
 use serde::de::{Deserializer, Error as _};
-use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 
 // ------------------------------------------------------------ 입력 (parse_law_xml 의 dict 에서 쓰는 칸만)
@@ -97,14 +98,14 @@ pub struct Law {
 }
 
 /// 문맥(1차 읽기)에 필요한 칸만.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct ArtHead {
     pub code: PInt,
     #[serde(default)]
     pub deleted: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct LawHead {
     pub id: String,
     pub name: String,
@@ -206,6 +207,145 @@ impl Ctx {
             return found;
         }
         self.byname_id.get(name).or_else(|| self.fold_id.get(&name_key(name)))
+    }
+
+    pub fn has_bare_name(&self, cand: &str) -> bool {
+        self.byname_id.contains_key(cand) || self.fold_id.contains_key(&name_key(cand))
+    }
+
+    pub fn is_dup_name(&self, cand: &str) -> bool {
+        self.dup_names.contains(cand)
+    }
+
+    pub fn range_labels(&self, dst_id: &str, lo: i64, hi: i64) -> Vec<i64> {
+        if lo > hi {
+            return Vec::new();
+        }
+        match self.live_labels.get(dst_id) {
+            Some(labels) => labels.iter().copied().filter(|&c| lo <= c && c <= hi).collect(),
+            None => Vec::new(),
+        }
+    }
+}
+
+/// `resolve_one` 이 전역 `Ctx` 에 던지는 4종 비국소 질의 추상화 (`#388` Part 3 비국소 계약 3).
+pub trait CtxAccess {
+    fn has_bare_name(&self, cand: &str) -> bool;
+    fn is_dup_name(&self, cand: &str) -> bool;
+    fn lookup_law_for(&self, name: &str, src_org: &str) -> Option<String>;
+    fn range_labels(&self, dst_id: &str, lo: i64, hi: i64) -> Vec<i64>;
+}
+
+impl CtxAccess for Ctx {
+    fn has_bare_name(&self, cand: &str) -> bool {
+        Ctx::has_bare_name(self, cand)
+    }
+    fn is_dup_name(&self, cand: &str) -> bool {
+        Ctx::is_dup_name(self, cand)
+    }
+    fn lookup_law_for(&self, name: &str, src_org: &str) -> Option<String> {
+        Ctx::lookup_law_for(self, name, src_org).cloned()
+    }
+    fn range_labels(&self, dst_id: &str, lo: i64, hi: i64) -> Vec<i64> {
+        Ctx::range_labels(self, dst_id, lo, hi)
+    }
+}
+
+/// 법령 1건의 인용 해석 과정에서 실제 조회된 모든 비국소 `Ctx` 질의·응답 증인 (`#388` Part 3).
+/// 새 코퍼스 `Ctx` 에 대해 `is_valid(&ctx)` 가 참이면 `resolve_one` 의 모든 분기 결과가 100% 동일함(0-FN, 0-Diff)이 보장된다.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ResolveWitness {
+    pub bare_probes: Vec<(String, bool)>,
+    pub dup_probes: Vec<(String, bool)>,
+    pub lookups: Vec<(String, String, Option<String>)>,
+    pub ranges: Vec<(String, i64, i64, Vec<i64>)>,
+}
+
+impl ResolveWitness {
+    pub fn is_valid(&self, ctx: &Ctx) -> bool {
+        self.bare_probes.iter().all(|(cand, exp)| ctx.has_bare_name(cand) == *exp)
+            && self.dup_probes.iter().all(|(cand, exp)| ctx.is_dup_name(cand) == *exp)
+            && self
+                .lookups
+                .iter()
+                .all(|(nm, org, exp)| ctx.lookup_law_for(nm, org) == exp.as_ref())
+            && self
+                .ranges
+                .iter()
+                .all(|(dst, lo, hi, exp)| &ctx.range_labels(dst, *lo, *hi) == exp)
+    }
+}
+
+#[derive(Default)]
+struct WitnessAcc {
+    bare_probes: BTreeMap<String, bool>,
+    dup_probes: BTreeMap<String, bool>,
+    lookups: BTreeMap<(String, String), Option<String>>,
+    ranges: BTreeMap<(String, i64, i64), Vec<i64>>,
+}
+
+struct TrackedCtx<'a> {
+    inner: &'a Ctx,
+    acc: RefCell<WitnessAcc>,
+}
+
+impl<'a> TrackedCtx<'a> {
+    fn new(inner: &'a Ctx) -> Self {
+        Self {
+            inner,
+            acc: RefCell::new(WitnessAcc::default()),
+        }
+    }
+
+    fn into_witness(self) -> ResolveWitness {
+        let acc = self.acc.into_inner();
+        ResolveWitness {
+            bare_probes: acc.bare_probes.into_iter().collect(),
+            dup_probes: acc.dup_probes.into_iter().collect(),
+            lookups: acc
+                .lookups
+                .into_iter()
+                .map(|((nm, org), res)| (nm, org, res))
+                .collect(),
+            ranges: acc
+                .ranges
+                .into_iter()
+                .map(|((dst, lo, hi), mids)| (dst, lo, hi, mids))
+                .collect(),
+        }
+    }
+}
+
+impl CtxAccess for TrackedCtx<'_> {
+    fn has_bare_name(&self, cand: &str) -> bool {
+        let v = self.inner.has_bare_name(cand);
+        let mut acc = self.acc.borrow_mut();
+        if !acc.bare_probes.contains_key(cand) {
+            acc.bare_probes.insert(cand.to_string(), v);
+        }
+        v
+    }
+    fn is_dup_name(&self, cand: &str) -> bool {
+        let v = self.inner.is_dup_name(cand);
+        let mut acc = self.acc.borrow_mut();
+        if !acc.dup_probes.contains_key(cand) {
+            acc.dup_probes.insert(cand.to_string(), v);
+        }
+        v
+    }
+    fn lookup_law_for(&self, name: &str, src_org: &str) -> Option<String> {
+        let v = self.inner.lookup_law_for(name, src_org).cloned();
+        let mut acc = self.acc.borrow_mut();
+        let key = (name.to_string(), src_org.to_string());
+        acc.lookups.entry(key).or_insert_with(|| v.clone());
+        v
+    }
+    fn range_labels(&self, dst_id: &str, lo: i64, hi: i64) -> Vec<i64> {
+        let v = self.inner.range_labels(dst_id, lo, hi);
+        let mut acc = self.acc.borrow_mut();
+        let key = (dst_id.to_string(), lo, hi);
+        acc.ranges.entry(key).or_insert_with(|| v.clone());
+        v
     }
 }
 
@@ -537,7 +677,7 @@ fn is_ext_law_before(t: &T, pos: usize) -> bool {
 }
 
 /// `bare_law_before(byname, text, pos, alias, dup, fold_id)`
-fn bare_law_before(ctx: &Ctx, t: &T, pos: usize, alias: &HashMap<String, String>) -> Option<String> {
+fn bare_law_before<C: CtxAccess>(ctx: &C, t: &T, pos: usize, alias: &HashMap<String, String>) -> Option<String> {
     let mut scan_pos = pos;
     let alo = pos.saturating_sub(55);
     let awin = t.sl(alo, pos);
@@ -564,7 +704,7 @@ fn bare_law_before(ctx: &Ctx, t: &T, pos: usize, alias: &HashMap<String, String>
     let words: Vec<&str> = spans.iter().map(|s| s.2).collect();
     for k in (1..=words.len().min(8)).rev() {
         let cand: String = words[words.len() - k..].concat();
-        let inb = ctx.byname_id.contains_key(&cand) || ctx.fold_id.contains_key(&name_key(&cand));
+        let inb = ctx.has_bare_name(&cand);
         if inb && ends_any(&cand, LAW_SUF) {
             return Some(cand);
         }
@@ -572,7 +712,7 @@ fn bare_law_before(ctx: &Ctx, t: &T, pos: usize, alias: &HashMap<String, String>
             return Some(a.clone());
         }
         if adjacent && inb && ends_any(&cand, ADM_SUF) {
-            return if ctx.dup_names.contains(&cand) { None } else { Some(cand) };
+            return if ctx.is_dup_name(&cand) { None } else { Some(cand) };
         }
     }
     None
@@ -847,21 +987,21 @@ fn truthy(s: &Option<String>) -> bool {
     s.as_ref().map_or(false, |x| !x.is_empty())
 }
 
-struct Mk<'a> {
-    ctx: &'a Ctx,
+struct Mk<'a, C: CtxAccess> {
+    ctx: &'a C,
     lid: &'a str,
     own: &'a str,
     src_org: &'a str,
     refs: Vec<Ref>,
 }
 
-impl<'a> Mk<'a> {
+impl<'a, C: CtxAccess> Mk<'a, C> {
     #[allow(clippy::too_many_arguments)]
     fn mkref(&mut self, code: &PInt, pno: &PInt, ino: &PInt, t: &T, m0: usize, m1: usize, target: &str, art: i64, para: i64, item: i64, mok: i64) -> Option<usize> {
         if item / 1000 > 300 || para > 100 || art / 1000 > 2000 {
             return None;
         }
-        let dst = if target == self.own { Some(self.lid.to_string()) } else { self.ctx.lookup_law_for(target, self.src_org).cloned() };
+        let dst = if target == self.own { Some(self.lid.to_string()) } else { self.ctx.lookup_law_for(target, self.src_org) };
         self.refs.push(Ref {
             src_art: code.clone(),
             src_para: pno.clone(),
@@ -881,6 +1021,17 @@ impl<'a> Mk<'a> {
 
 /// `_resolve_one_law(l)`
 pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
+    resolve_one_inner(l, ctx)
+}
+
+/// `_resolve_one_law(l)` + 비국소 `Ctx` 의존성 증인(`ResolveWitness`) 동시 기록 (`#388` Part 3).
+pub fn resolve_one_tracked(l: &Law, ctx: &Ctx) -> (LawOut, ResolveWitness) {
+    let tracked = TrackedCtx::new(ctx);
+    let out = resolve_one_inner(l, &tracked);
+    (out, tracked.into_witness())
+}
+
+fn resolve_one_inner<C: CtxAccess>(l: &Law, ctx: &C) -> LawOut {
     let own = norm(&l.name);
     let mut mk = Mk { ctx, lid: &l.id, own: &own, src_org: &l.org, refs: Vec::new() };
     let mut deleg = Vec::new();
@@ -1105,10 +1256,12 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                     let (p, r) = (&mk.refs[pr], &mk.refs[ri]);
                     if truthy(&r.dst) && p.dst == r.dst && !(p.dst_para != 0 || p.dst_item != 0 || r.dst_para != 0 || r.dst_item != 0) {
                         let (lo, hi) = (p.dst_art, r.dst_art);
-                        let empty = Vec::new();
-                        let labels = ctx.live_labels.get(r.dst.as_ref().unwrap()).unwrap_or(&empty);
                         // analysis.art_range: lo > hi 면 ValueError → 빈 목록. 조 라벨의 순서는 코드 순서와 같다
-                        let mids: Vec<i64> = if lo > hi { vec![] } else { labels.iter().copied().filter(|&c| lo <= c && c <= hi).collect() };
+                        let mids: Vec<i64> = if lo > hi {
+                            vec![]
+                        } else {
+                            ctx.range_labels(r.dst.as_ref().unwrap(), lo, hi)
+                        };
                         for c in mids {
                             if c == lo || c == hi {
                                 continue;
@@ -1362,5 +1515,93 @@ mod tests {
         // 뒤보기: 숫자·'항' 바로 뒤의 '제N호' 는 아니다
         assert_eq!(t("같은항제2호"), vec![]);
         assert_eq!(t("같은 항 제2호 가목"), vec![(0, 11)]);
+    }
+
+    fn mk_head(id: &str, name: &str, org: &str, codes: &[i64]) -> LawHead {
+        LawHead {
+            id: id.into(),
+            name: name.into(),
+            org: org.into(),
+            context: false,
+            articles: codes
+                .iter()
+                .map(|&c| ArtHead {
+                    code: PInt::small(c),
+                    deleted: false,
+                })
+                .collect(),
+        }
+    }
+
+    fn build_ctx(heads: &[LawHead]) -> Ctx {
+        let mut c = Ctx::default();
+        for h in heads {
+            c.add(h);
+        }
+        c.finish();
+        c
+    }
+
+    #[test]
+    fn resolve_witness_detects_external_to_ok_range_edit_dot_fold_and_org_overwrite() {
+        let caller: Law = serde_json::from_str(
+            r#"{
+                "id": "001001",
+                "name": "시험시행령",
+                "org": "서울특별시",
+                "articles": [
+                    {
+                        "code": 1000,
+                        "text": "제1조 「미래법」 제2조, 「범위법」 제1조부터 제4조까지, 「초·중등규정」 제1조 및 「공통조례」 제3조를 준용한다.",
+                        "deleted": false,
+                        "paras": []
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let base_heads = vec![
+            mk_head("001001", "시험시행령", "서울특별시", &[1000]),
+            mk_head("002000", "범위법", "", &[1000, 2000, 4000]),
+            mk_head("003000", "초ㆍ중등규정", "", &[1000]),
+            mk_head("004001", "공통조례", "서울특별시", &[3000]),
+            mk_head("004002", "공통조례", "부산광역시", &[3000]),
+        ];
+        let ctx1 = build_ctx(&base_heads);
+        let (out1, wit1) = resolve_one_tracked(&caller, &ctx1);
+        assert!(wit1.is_valid(&ctx1));
+        assert_eq!(out1.refs[0].dst, None); // 미래법 external
+
+        // 무관한 제3의 법령이 추가되어도 증인은 그대로 유효해야 한다.
+        let mut heads_unrel = base_heads.clone();
+        heads_unrel.push(mk_head("009999", "전혀무관한법", "", &[1000]));
+        let ctx_unrel = build_ctx(&heads_unrel);
+        assert!(wit1.is_valid(&ctx_unrel));
+
+        // 1) external -> ok: 미래법 신규 추가 시 증인 무효화
+        let mut heads_ext_ok = base_heads.clone();
+        heads_ext_ok.push(mk_head("005000", "미래법", "", &[2000]));
+        assert!(!wit1.is_valid(&build_ctx(&heads_ext_ok)));
+
+        // 2) live_labels 범위 내 조문(제3조=3000) 신설 시 증인 무효화, 범위 밖(제9조=9000) 신설 시 유효 유지
+        let mut heads_range_in = base_heads.clone();
+        heads_range_in[1] = mk_head("002000", "범위법", "", &[1000, 2000, 3000, 4000]);
+        assert!(!wit1.is_valid(&build_ctx(&heads_range_in)));
+
+        let mut heads_range_out = base_heads.clone();
+        heads_range_out[1] = mk_head("002000", "범위법", "", &[1000, 2000, 4000, 9000]);
+        assert!(wit1.is_valid(&build_ctx(&heads_range_out)));
+
+        // 3) 가운뎃점 fold_id 충돌 발생(다른 ID 의 '초·중등규정' 또는 '초・중등규정' 추가) 시 증인 무효화
+        let mut heads_fold_clash = base_heads.clone();
+        heads_fold_clash.push(mk_head("003099", "초・중등규정", "", &[1000]));
+        assert!(!wit1.is_valid(&build_ctx(&heads_fold_clash)));
+
+        // 4) byname_orgs -> 빈 org 덮어쓰기 전환 시 증인 무효화
+        let mut heads_empty_org = base_heads.clone();
+        heads_empty_org[3] = mk_head("004001", "공통조례", "", &[3000]);
+        heads_empty_org[4] = mk_head("004002", "공통조례", "", &[3000]);
+        assert!(!wit1.is_valid(&build_ctx(&heads_empty_org)));
     }
 }

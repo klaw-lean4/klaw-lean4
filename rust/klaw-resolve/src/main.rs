@@ -10,16 +10,26 @@
 //! 출력: DIR/refs.jsonl, DIR/deleg.jsonl, DIR/junyong.jsonl (--annex 면 DIR/annex.jsonl).
 //! 각 파일의 줄 순서는 파이썬 resolve 가 돌려주는 목록의 순서와 같다(법령 순서대로 이어 붙임).
 
-use klaw_resolve::{annex_one, resolve_one, write_annex, write_deleg, write_ref, Ctx, Law, LawHead, Wrapped};
+use klaw_resolve::{
+    annex_one, resolve_one, resolve_one_tracked, write_annex, write_deleg, write_ref, Ctx, Law,
+    LawHead, ResolveWitness, Wrapped,
+};
 use rayon::prelude::*;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 const WINDOW: usize = 256;
+const RESOLVE_SRC_HASH: &str = env!("KLAW_RESOLVE_SRC_HASH");
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn usage() -> ! {
-    eprintln!("usage: klaw-resolve [--jobs N] [--annex] --out DIR INPUT.jsonl...");
+    eprintln!("usage: klaw-resolve [--jobs N] [--annex] [--cache-dir DIR] --out DIR INPUT.jsonl...");
     std::process::exit(2);
 }
 
@@ -99,18 +109,92 @@ fn probe() {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct CachedResolveLaw {
+    witness: ResolveWitness,
+    r: String,
+    d: String,
+    j: String,
+    a: String,
+    counts: [usize; 4],
+}
+
+fn cache_key_hex(wrapped: bool, annex: bool, line: &str) -> String {
+    let mut h = Sha256::new();
+    h.update([wrapped as u8, annex as u8]);
+    h.update(line.as_bytes());
+    let d = h.finalize();
+    let mut s = String::with_capacity(64);
+    for b in d {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+fn gc_resolve_cache_versions(cache_root: &Path, current_name: &str, keep: usize) {
+    let Ok(rd) = fs::read_dir(cache_root) else { return };
+    let mut entries: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("resolve_v_") {
+            continue;
+        }
+        if !ent.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let mtime = ent
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        entries.push((mtime, name, ent.path()));
+    }
+    entries.sort_by(|a, b| {
+        let a_cur = a.1 == current_name;
+        let b_cur = b.1 == current_name;
+        b_cur.cmp(&a_cur).then_with(|| b.0.cmp(&a.0)).then_with(|| b.1.cmp(&a.1))
+    });
+    for (_, _, path) in entries.into_iter().skip(keep) {
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
+fn write_cache_entry(dst: &Path, entry: &CachedResolveLaw) {
+    let Some(parent) = dst.parent() else { return };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(entry) else { return };
+    let seq = TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let mut tmp_os = dst.as_os_str().to_os_string();
+    tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
+    let tmp = PathBuf::from(tmp_os);
+    if fs::write(&tmp, &bytes).is_ok() && fs::rename(&tmp, dst).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("probe") {
         probe();
         return;
     }
     let mut args = std::env::args().skip(1);
-    let (mut jobs, mut annex, mut out, mut inputs) = (0usize, false, None::<String>, Vec::<String>::new());
+    let (mut jobs, mut annex, mut out, mut cache_dir, mut inputs) = (
+        0usize,
+        false,
+        None::<String>,
+        std::env::var("KLAW_RESOLVE_CACHE_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty()),
+        Vec::<String>::new(),
+    );
     while let Some(a) = args.next() {
         match a.as_str() {
             "--jobs" => jobs = args.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
             "--annex" => annex = true,
             "--out" => out = Some(args.next().unwrap_or_else(|| usage())),
+            "--cache-dir" => cache_dir = args.next().filter(|s| !s.trim().is_empty()),
             "--" => inputs.extend(args.by_ref()),
             _ if a.starts_with("--") => usage(),
             _ => inputs.push(a),
@@ -120,8 +204,29 @@ fn main() {
     if inputs.is_empty() {
         usage();
     }
-    std::fs::create_dir_all(&out).unwrap_or_else(|e| die(format!("{}: {}", out, e)));
+    run_resolve(&inputs, Path::new(&out), jobs, annex, cache_dir.as_deref().map(Path::new));
+}
+
+/// 2-패스 인용 해석 실행기. `cache_dir` 지정 시 법령별 비국소 증인(`ResolveWitness`)을 검증해
+/// 유효한 법령은 즉시 복원하고 무효화된 법령만 재해석한다 (`#388` Part 3: 0-FN, 바이트 0-Diff).
+/// 반환값: `(캐시 적중 법령 수, 새로 해석한 법령 수)`.
+pub fn run_resolve(
+    inputs: &[String],
+    out: &Path,
+    jobs: usize,
+    annex: bool,
+    cache_dir: Option<&Path>,
+) -> (usize, usize) {
+    fs::create_dir_all(out).unwrap_or_else(|e| die(format!("{}: {}", out.display(), e)));
     let pool = rayon::ThreadPoolBuilder::new().num_threads(jobs).build().unwrap();
+
+    let bucket_dir = cache_dir.and_then(|root| {
+        let vname = format!("resolve_v_{RESOLVE_SRC_HASH}");
+        let bdir = root.join(&vname);
+        fs::create_dir_all(&bdir).ok()?;
+        gc_resolve_cache_versions(root, &vname, 2);
+        Some(bdir)
+    });
 
     // 꼴 가리기: 첫 줄이 {"law": …, "err": …} 이면 klaw-xml parse 출력
     let mut wrapped = None;
@@ -140,7 +245,7 @@ fn main() {
     let mut active: Vec<bool> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut base = 0usize;
-    for_windows(&inputs, |w| {
+    for_windows(inputs, |w| {
         let heads: Vec<Result<Option<LawHead>, String>> = pool.install(|| w.par_iter().map(|l| decode::<LawHead>(l, wrapped)).collect());
         for (k, h) in heads.into_iter().enumerate() {
             let h = h.unwrap_or_else(|e| die(format!("{}번째 줄: {}", base + k + 1, e)));
@@ -160,22 +265,76 @@ fn main() {
     ctx.finish();
 
     let t_ctx = t_start.elapsed().as_secs_f64();
-    // 2차: 법령마다 풀기
-    let open = |n: &str| BufWriter::with_capacity(1 << 20, std::fs::File::create(format!("{}/{}", out, n)).unwrap_or_else(|e| die(format!("{}: {}", n, e))));
+    // 2차: 법령마다 풀기 (입력 줄 순서 그대로 병합해 junyong_idx 등 모든 줄 번호 0-Diff 유지)
+    let open = |n: &str| {
+        let p = out.join(n);
+        BufWriter::with_capacity(1 << 20, File::create(&p).unwrap_or_else(|e| die(format!("{}: {}", p.display(), e))))
+    };
     let (mut fr, mut fd, mut fj) = (open("refs.jsonl"), open("deleg.jsonl"), open("junyong.jsonl"));
     let mut fa = if annex { Some(open("annex.jsonl")) } else { None };
     let (mut nr, mut nd, mut nj, mut na) = (0usize, 0usize, 0usize, 0usize);
+    let (mut n_hits, mut n_misses) = (0usize, 0usize);
     let mut base = 0usize;
     let ctx = &ctx;
-    for_windows(&inputs, |w| {
-        let res: Vec<Option<(String, String, String, String, [usize; 4])>> = pool.install(|| {
+    let bdir_ref = bucket_dir.as_deref();
+    for_windows(inputs, |w| {
+        let res: Vec<Option<(String, String, String, String, [usize; 4], bool)>> = pool.install(|| {
             w.par_iter()
                 .enumerate()
                 .map(|(k, line)| {
                     if !active[base + k] {
                         return None;
                     }
-                    let l: Law = decode::<Law>(line, wrapped).unwrap_or_else(|e| die(format!("{}번째 줄: {}", base + k + 1, e))).unwrap();
+                    if let Some(bdir) = bdir_ref {
+                        let ckey = cache_key_hex(wrapped, annex, line);
+                        let cpath = bdir.join(&ckey[0..2]).join(format!("{ckey}.json"));
+                        if let Ok(cbytes) = fs::read(&cpath) {
+                            if let Ok(entry) = serde_json::from_slice::<CachedResolveLaw>(&cbytes) {
+                                if entry.witness.is_valid(ctx) {
+                                    return Some((entry.r, entry.d, entry.j, entry.a, entry.counts, true));
+                                }
+                            }
+                        }
+                        let l: Law = decode::<Law>(line, wrapped)
+                            .unwrap_or_else(|e| die(format!("{}번째 줄: {}", base + k + 1, e)))
+                            .unwrap();
+                        let (o, witness) = resolve_one_tracked(&l, ctx);
+                        let (mut r, mut d, mut j, mut a) = (String::new(), String::new(), String::new(), String::new());
+                        for x in &o.refs {
+                            write_ref(&mut r, &l.id, &l.name, x);
+                        }
+                        for x in &o.deleg {
+                            write_deleg(&mut d, &l.id, &l.name, x);
+                        }
+                        for &x in &o.junyong {
+                            write_ref(&mut j, &l.id, &l.name, &o.refs[x]);
+                        }
+                        let mut nan = 0;
+                        if annex {
+                            let an = annex_one(&l).unwrap_or_else(|e| die(format!("{}번째 줄 annex: {}", base + k + 1, e)));
+                            nan = an.len();
+                            for x in &an {
+                                write_annex(&mut a, &l.id, &l.name, x);
+                            }
+                        }
+                        let counts = [o.refs.len(), o.deleg.len(), o.junyong.len(), nan];
+                        write_cache_entry(
+                            &cpath,
+                            &CachedResolveLaw {
+                                witness,
+                                r: r.clone(),
+                                d: d.clone(),
+                                j: j.clone(),
+                                a: a.clone(),
+                                counts,
+                            },
+                        );
+                        return Some((r, d, j, a, counts, false));
+                    }
+
+                    let l: Law = decode::<Law>(line, wrapped)
+                        .unwrap_or_else(|e| die(format!("{}번째 줄: {}", base + k + 1, e)))
+                        .unwrap();
                     let o = resolve_one(&l, ctx);
                     let (mut r, mut d, mut j, mut a) = (String::new(), String::new(), String::new(), String::new());
                     for x in &o.refs {
@@ -195,11 +354,16 @@ fn main() {
                             write_annex(&mut a, &l.id, &l.name, x);
                         }
                     }
-                    Some((r, d, j, a, [o.refs.len(), o.deleg.len(), o.junyong.len(), nan]))
+                    Some((r, d, j, a, [o.refs.len(), o.deleg.len(), o.junyong.len(), nan], false))
                 })
                 .collect()
         });
-        for (r, d, j, a, n) in res.into_iter().flatten() {
+        for (r, d, j, a, n, hit) in res.into_iter().flatten() {
+            if hit {
+                n_hits += 1;
+            } else {
+                n_misses += 1;
+            }
             fr.write_all(r.as_bytes()).unwrap();
             fd.write_all(d.as_bytes()).unwrap();
             fj.write_all(j.as_bytes()).unwrap();
@@ -223,9 +387,14 @@ fn main() {
     let nlaw = keep.iter().filter(|&&x| x).count();
     let nact = active.iter().filter(|&&x| x).count();
     eprintln!(
-        "[klaw-resolve] 법령 {} (풀 대상 {}), 인용 {}, 위임 문구 {}, 준용 {}{} (문맥 {:.2} s, 풀기 {:.2} s)",
+        "[klaw-resolve] 법령 {} (풀 대상 {}{}), 인용 {}, 위임 문구 {}, 준용 {}{} (문맥 {:.2} s, 풀기 {:.2} s)",
         nlaw,
         nact,
+        if bucket_dir.is_some() {
+            format!(", 캐시 적중 {}/{}", n_hits, nact)
+        } else {
+            String::new()
+        },
         nr,
         nd,
         nj,
@@ -233,4 +402,72 @@ fn main() {
         t_ctx,
         t_start.elapsed().as_secs_f64() - t_ctx
     );
+    (n_hits, n_misses)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incremental_resolve_cache_preserves_zero_diff_and_re_resolves_only_impacted_laws() {
+        let root = std::env::temp_dir().join(format!("klaw_resolve_incr_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let cache_dir = root.join("cache");
+        let laws_v1 = root.join("laws_v1.jsonl");
+        let laws_v2 = root.join("laws_v2.jsonl");
+
+        let l_a = r#"{"id":"000100","name":"기본법","org":"","annex_known":true,"articles":[{"code":1000,"text":"제1조 목적이다.","deleted":false,"paras":[]},{"code":3000,"text":"제3조 별표 1과 같다.","deleted":false,"paras":[]}]}"#;
+        let l_b = r#"{"id":"000200","name":"기본법 시행령","org":"","annex_known":false,"articles":[{"code":1000,"text":"제1조 「기본법」 제1조부터 제3조까지 및 「신설예정법」 제2조를 준용한다.","deleted":false,"paras":[]}]}"#;
+        let l_c = r#"{"id":"000300","name":"독립절차법","org":"","annex_known":false,"articles":[{"code":1000,"text":"제1조 대통령령으로 정한다.","deleted":false,"paras":[]}]}"#;
+
+        fs::write(&laws_v1, format!("{l_a}\n{l_b}\n{l_c}\n")).unwrap();
+
+        let out_clean1 = root.join("out_clean1");
+        let out_cache1 = root.join("out_cache1");
+        let out_cache1_hit = root.join("out_cache1_hit");
+        let inputs1 = vec![laws_v1.to_string_lossy().into_owned()];
+
+        run_resolve(&inputs1, &out_clean1, 2, true, None);
+        let (h1, m1) = run_resolve(&inputs1, &out_cache1, 2, true, Some(&cache_dir));
+        assert_eq!((h1, m1), (0, 3));
+
+        // 무변경 재실행: 3개 법령 전원 캐시 적중
+        let (h2, m2) = run_resolve(&inputs1, &out_cache1_hit, 2, true, Some(&cache_dir));
+        assert_eq!((h2, m2), (3, 0));
+        for f in ["refs.jsonl", "deleg.jsonl", "junyong.jsonl", "annex.jsonl"] {
+            assert_eq!(
+                fs::read(out_clean1.join(f)).unwrap(),
+                fs::read(out_cache1_hit.join(f)).unwrap(),
+                "mismatch on unchanged cached run: {f}"
+            );
+        }
+
+        // 변이: 신설예정법 추가(external -> ok) + 기본법 제2조(2000) 신설(범위 확장 영향)
+        // -> 기본법(원문 변경)과 기본법 시행령(증인 무효화)은 재해석, 독립절차법(증인 유효)은 캐시 적중!
+        let l_a_v2 = r#"{"id":"000100","name":"기본법","org":"","annex_known":true,"articles":[{"code":1000,"text":"제1조 목적이다.","deleted":false,"paras":[]},{"code":2000,"text":"제2조 정의다.","deleted":false,"paras":[]},{"code":3000,"text":"제3조 별표 1과 같다.","deleted":false,"paras":[]}]}"#;
+        let l_d_new = r#"{"id":"000400","name":"신설예정법","org":"","annex_known":false,"articles":[{"code":2000,"text":"제2조 의무다.","deleted":false,"paras":[]}]}"#;
+        fs::write(&laws_v2, format!("{l_a_v2}\n{l_b}\n{l_c}\n{l_d_new}\n")).unwrap();
+
+        let out_clean2 = root.join("out_clean2");
+        let out_cache2 = root.join("out_cache2");
+        let inputs2 = vec![laws_v2.to_string_lossy().into_owned()];
+
+        run_resolve(&inputs2, &out_clean2, 2, true, None);
+        let (hm, mm) = run_resolve(&inputs2, &out_cache2, 2, true, Some(&cache_dir));
+        assert_eq!(hm, 1, "독립절차법 1개는 캐시 적중해야 함");
+        assert_eq!(mm, 3, "기본법·기본법 시행령·신설예정법 3개는 재해석되어야 함");
+
+        for f in ["refs.jsonl", "deleg.jsonl", "junyong.jsonl", "annex.jsonl"] {
+            assert_eq!(
+                fs::read(out_clean2.join(f)).unwrap(),
+                fs::read(out_cache2.join(f)).unwrap(),
+                "0-Diff violated after non-local mutation on {f}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
