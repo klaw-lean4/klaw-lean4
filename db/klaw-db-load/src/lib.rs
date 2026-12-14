@@ -189,11 +189,11 @@ fn extract_xml_info_fields(raw_xml: &[u8]) -> (String, Option<PgDate>, String) {
     let root = doc.root_element();
     let info = INFO_TAGS
         .iter()
-        .find_map(|tag| root.children().find(|n| n.is_element() && n.has_tag_name(*tag)))
+        .find_map(|tag| root.children().find(|n| n.is_element() && n.tag_name().name() == *tag))
         .unwrap_or(root);
     let first_tag = |tags: &[&str]| -> String {
         for &t in tags {
-            if let Some(el) = info.children().find(|n| n.is_element() && n.has_tag_name(t)) {
+            if let Some(el) = info.children().find(|n| n.is_element() && n.tag_name().name() == t) {
                 if let Some(txt) = el.text() {
                     let trimmed = txt.trim();
                     if !trimmed.is_empty() {
@@ -520,9 +520,14 @@ pub fn write_copy_binary_bundle(
     let laws_loaded = seen_laws.len();
     let files_loaded = records.len();
     let kinds_arr = sql_text_array(kinds);
+    let abs_out = fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
+    let norm_out = abs_out.to_string_lossy().replace('\\', "/");
+    let clean_out = norm_out.strip_prefix("//?/").unwrap_or(&norm_out);
+    let cd_escaped = clean_out.replace('\'', "''");
     let sql_path = out_dir.join("load_bundle.sql");
     let script = format!(
         "-- klaw-db-load COPY BINARY 트랜잭션 적재 스크립트\n\
+         \\cd '{cd_escaped}'\n\
          BEGIN;\n\
          INSERT INTO load_log (snap_date, kinds, status, note) VALUES ({}::date, {}, 'running', {});\n\
          CREATE TEMP TABLE _stg_raw_doc (LIKE raw_doc) ON COMMIT DROP;\n\
@@ -535,22 +540,64 @@ pub fn write_copy_binary_bundle(
          \\copy _stg_article (mst, law_id, part, jo, jo_br, ord, valid, title, body, text) FROM 'article.pgbin' WITH (FORMAT binary)\n\
          INSERT INTO raw_doc SELECT * FROM _stg_raw_doc ON CONFLICT (hash) DO NOTHING;\n\
          INSERT INTO law SELECT * FROM _stg_law ON CONFLICT (law_id) DO UPDATE SET level = EXCLUDED.level;\n\
-         UPDATE article a SET valid = daterange(lower(a.valid), s.min_eff, '[)')\n\
-           FROM (SELECT law_id, min(effective) AS min_eff FROM _stg_law_version GROUP BY law_id) s\n\
-           WHERE a.law_id = s.law_id AND upper_inf(a.valid) AND lower(a.valid) < s.min_eff\n\
-             AND a.mst NOT IN (SELECT mst FROM _stg_law_version);\n\
-         UPDATE law_version lv SET valid = daterange(lower(lv.valid), s.min_eff, '[)')\n\
-           FROM (SELECT law_id, min(effective) AS min_eff FROM _stg_law_version GROUP BY law_id) s\n\
-           WHERE lv.law_id = s.law_id AND upper_inf(lv.valid) AND lv.effective < s.min_eff\n\
-             AND lv.mst NOT IN (SELECT mst FROM _stg_law_version);\n\
+         DELETE FROM law_version lv\n\
+           USING _stg_law_version s\n\
+           WHERE lv.law_id = s.law_id AND lv.effective = s.effective AND lv.mst <> s.mst;\n\
+         DELETE FROM article WHERE mst IN (SELECT mst FROM _stg_law_version);\n\
+         UPDATE article a SET valid = daterange(lower(a.valid), ns.next_eff, '[)')\n\
+           FROM (\n\
+             SELECT a2.mst, a2.part, a2.jo, a2.jo_br, a2.ord, min(s.effective) AS next_eff\n\
+             FROM article a2\n\
+             JOIN _stg_law_version s ON s.law_id = a2.law_id AND s.effective > lower(a2.valid)\n\
+             WHERE a2.mst NOT IN (SELECT mst FROM _stg_law_version)\n\
+             GROUP BY a2.mst, a2.part, a2.jo, a2.jo_br, a2.ord\n\
+           ) ns\n\
+           WHERE a.mst = ns.mst AND a.part = ns.part AND a.jo = ns.jo AND a.jo_br = ns.jo_br AND a.ord = ns.ord\n\
+             AND a.valid @> ns.next_eff;\n\
+         UPDATE law_version lv SET valid = daterange(lower(lv.valid), ns.next_eff, '[)')\n\
+           FROM (\n\
+             SELECT lv2.mst, min(s.effective) AS next_eff\n\
+             FROM law_version lv2\n\
+             JOIN _stg_law_version s ON s.law_id = lv2.law_id AND s.effective > lv2.effective\n\
+             WHERE lv2.mst NOT IN (SELECT mst FROM _stg_law_version)\n\
+             GROUP BY lv2.mst\n\
+           ) ns\n\
+           WHERE lv.mst = ns.mst AND lv.valid @> ns.next_eff;\n\
          INSERT INTO law_version (mst, law_id, name, promulgated, promul_no, effective, valid, raw_hash)\n\
-           SELECT mst, law_id, name, promulgated, promul_no, effective, valid, raw_hash FROM _stg_law_version\n\
+           SELECT s.mst, s.law_id, s.name, s.promulgated, s.promul_no, s.effective,\n\
+             daterange(\n\
+               lower(s.valid),\n\
+               LEAST(\n\
+                 CASE WHEN upper_inf(s.valid) THEN NULL ELSE upper(s.valid) END,\n\
+                 (SELECT min(lv2.effective) FROM law_version lv2\n\
+                  WHERE lv2.law_id = s.law_id AND lv2.mst NOT IN (SELECT mst FROM _stg_law_version)\n\
+                    AND lv2.effective > s.effective)\n\
+               ),\n\
+               '[)'\n\
+             ),\n\
+             s.raw_hash\n\
+           FROM _stg_law_version s\n\
            ON CONFLICT (mst) DO UPDATE SET\n\
              name = EXCLUDED.name, promulgated = EXCLUDED.promulgated, promul_no = EXCLUDED.promul_no,\n\
              effective = EXCLUDED.effective, valid = EXCLUDED.valid, raw_hash = EXCLUDED.raw_hash;\n\
-         DELETE FROM article WHERE mst IN (SELECT mst FROM _stg_law_version);\n\
          INSERT INTO article (mst, law_id, part, jo, jo_br, ord, valid, title, body, text)\n\
-           SELECT mst, law_id, part, jo, jo_br, ord, valid, title, body, text FROM _stg_article;\n\
+           SELECT s.mst, s.law_id, s.part, s.jo, s.jo_br, s.ord,\n\
+             daterange(\n\
+               CASE WHEN nb.next_ub IS NOT NULL AND lower(s.valid) >= nb.next_ub THEN sv.effective ELSE lower(s.valid) END,\n\
+               nb.next_ub,\n\
+               '[)'\n\
+             ),\n\
+             s.title, s.body, s.text\n\
+           FROM _stg_article s\n\
+           JOIN _stg_law_version sv ON sv.mst = s.mst\n\
+           CROSS JOIN LATERAL (\n\
+             SELECT LEAST(\n\
+               CASE WHEN upper_inf(s.valid) THEN NULL ELSE upper(s.valid) END,\n\
+               (SELECT min(lv2.effective) FROM law_version lv2\n\
+                WHERE lv2.law_id = s.law_id AND lv2.mst NOT IN (SELECT mst FROM _stg_law_version)\n\
+                  AND lv2.effective > sv.effective)\n\
+             ) AS next_ub\n\
+           ) nb;\n\
          \\copy es_outbox (mst, op) FROM 'es_outbox.pgbin' WITH (FORMAT binary)\n\
          UPDATE load_log SET finished_at = now(), files_loaded = {files_loaded}, laws_loaded = {laws_loaded},\n\
            articles_loaded = {articles_loaded}, dup_articles = {dup_articles}, status = 'ok'\n\
@@ -659,17 +706,25 @@ pub fn write_idempotent_sql(
             Some(d) => format!("{}::date", sql_quote_str(&d.iso())),
             None => "NULL".into(),
         };
-        let valid_sql = valid_range_expr(r.valid_start, r.valid_end, &r.law_id, &r.mst);
+        let valid_sql = valid_range_expr(r.valid_start, r.valid_end, r.effective, &r.law_id, &r.mst);
         writeln!(
             w,
-            "UPDATE article SET valid = daterange(lower(valid), {eff_sql}, '[)') WHERE law_id = {} AND mst <> {} AND upper_inf(valid) AND lower(valid) < {eff_sql};",
+            "DELETE FROM law_version WHERE law_id = {} AND effective = {eff_sql} AND mst <> {};",
+            sql_quote_str(&r.law_id),
+            sql_quote_str(&r.mst),
+        )
+        .map_err(e)?;
+        writeln!(w, "DELETE FROM article WHERE mst = {};", sql_quote_str(&r.mst)).map_err(e)?;
+        writeln!(
+            w,
+            "UPDATE article SET valid = daterange(lower(valid), {eff_sql}, '[)') WHERE law_id = {} AND mst <> {} AND valid @> {eff_sql} AND lower(valid) < {eff_sql};",
             sql_quote_str(&r.law_id),
             sql_quote_str(&r.mst),
         )
         .map_err(e)?;
         writeln!(
             w,
-            "UPDATE law_version SET valid = daterange(lower(valid), {eff_sql}, '[)') WHERE law_id = {} AND mst <> {} AND upper_inf(valid) AND effective < {eff_sql};",
+            "UPDATE law_version SET valid = daterange(lower(valid), {eff_sql}, '[)') WHERE law_id = {} AND mst <> {} AND valid @> {eff_sql} AND effective < {eff_sql};",
             sql_quote_str(&r.law_id),
             sql_quote_str(&r.mst),
         )
@@ -684,9 +739,8 @@ pub fn write_idempotent_sql(
             sql_quote_str(&r.raw_hash),
         )
         .map_err(e)?;
-        writeln!(w, "DELETE FROM article WHERE mst = {};", sql_quote_str(&r.mst)).map_err(e)?;
         for a in &r.articles {
-            let av_sql = valid_range_expr(a.valid_start, a.valid_end, &a.law_id, &a.mst);
+            let av_sql = valid_range_expr(a.valid_start, a.valid_end, r.effective, &a.law_id, &a.mst);
             writeln!(
                 w,
                 "INSERT INTO article (mst, law_id, part, jo, jo_br, ord, valid, title, body, text) VALUES ({}, {}, {}, {}, {}, {}, {av_sql}, {}, {}::jsonb, {});",
@@ -723,16 +777,25 @@ pub fn write_idempotent_sql(
     Ok(())
 }
 
-fn valid_range_expr(start: PgDate, end: Option<PgDate>, law_id: &str, mst: &str) -> String {
-    match end {
-        Some(ub) => format!("{}::daterange", sql_quote_str(&format_daterange(start, Some(ub)))),
-        None => format!(
-            "daterange({}::date, (SELECT effective FROM law_version WHERE law_id = {} AND mst <> {} AND effective > {}::date ORDER BY effective ASC LIMIT 1))",
-            sql_quote_str(&start.iso()),
-            sql_quote_str(law_id),
-            sql_quote_str(mst),
-            sql_quote_str(&start.iso()),
-        ),
+fn valid_range_expr(start: PgDate, end: Option<PgDate>, ver_eff: PgDate, law_id: &str, mst: &str) -> String {
+    let start_sql = format!("{}::date", sql_quote_str(&start.iso()));
+    let ver_sql = format!("{}::date", sql_quote_str(&ver_eff.iso()));
+    let batch_ub = match end {
+        Some(ub) => format!("{}::date", sql_quote_str(&ub.iso())),
+        None => "NULL::date".into(),
+    };
+    let next_db = format!(
+        "(SELECT min(effective) FROM law_version WHERE law_id = {} AND mst <> {} AND effective > {ver_sql})",
+        sql_quote_str(law_id),
+        sql_quote_str(mst),
+    );
+    let ub_expr = format!("LEAST({batch_ub}, {next_db})");
+    if start == ver_eff {
+        format!("daterange({start_sql}, {ub_expr}, '[)')")
+    } else {
+        format!(
+            "(SELECT daterange(CASE WHEN ub IS NOT NULL AND {start_sql} >= ub THEN {ver_sql} ELSE {start_sql} END, ub, '[)') FROM (SELECT {ub_expr} AS ub) _u)"
+        )
     }
 }
 
@@ -839,6 +902,23 @@ mod tests {
             let b = fs::read(dir.join(f)).unwrap();
             assert_eq!(&b[0..11], PGCOPY_SIGNATURE);
         }
+
+        let bundle_sql = fs::read_to_string(dir.join(&summary.sql_script)).unwrap();
+        assert!(bundle_sql.contains("\\cd '"), "load_bundle.sql must bind working directory via \\cd");
+        assert!(bundle_sql.contains("a.valid @> ns.next_eff"), "backfill overlap truncation must use @>");
+        assert!(!bundle_sql.contains("AND upper_inf("), "must not assume chronological-only upper_inf");
+
+        let mut idem_buf = Vec::new();
+        write_idempotent_sql(&mut idem_buf, &resolved, fetched, &["law".into()], "unit-test").unwrap();
+        let idem_sql = String::from_utf8(idem_buf).unwrap();
+        assert!(idem_sql.contains("valid @> '2025-01-01'::date"));
+        assert!(idem_sql.contains("LEAST('2026-01-01'::date"));
+
+        // 기본 XML 네임스페이스가 포함된 원문도 일련번호·공포일을 정상 추출해야 한다
+        let xml_ns = r#"<법령 xmlns="https://law.go.kr/ns"><기본정보><법령ID>008888</법령ID><법령일련번호>300003</법령일련번호><법령명_한글>네임스페이스법</법령명_한글><법종구분>법률</법종구분><공포일자>20260201</공포일자><시행일자>20260301</시행일자></기본정보><조문><조문단위 조문키="0001000"><조문번호>1</조문번호><조문내용>제1조 본문이다.</조문내용></조문단위></조문></법령>"#.as_bytes();
+        let r_ns = extract_version_record_bytes(Path::new("fallback.xml"), xml_ns.to_vec(), "law", fetched).unwrap();
+        assert_eq!(r_ns.mst, "law:300003");
+        assert_eq!(r_ns.promulgated, Some(PgDate::new(2026, 2, 1).unwrap()));
 
         let sync_sql = build_es_repeatable_read_sync_sql("es_articles", 500);
         assert!(sync_sql.contains("ISOLATION LEVEL REPEATABLE READ READ ONLY"));

@@ -126,11 +126,18 @@ fn percentile_us(samples_us: &mut [f64], p: f64) -> f64 {
     samples_us[idx.min(samples_us.len() - 1)]
 }
 
+fn sqlite_sidecar_path(db_path: &Path, suf: &str) -> std::path::PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(suf);
+    std::path::PathBuf::from(os)
+}
+
 fn sqlite_file_bytes(db_path: &Path) -> u64 {
     let mut total = fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
     for suf in ["-wal", "-shm"] {
-        let p = db_path.with_extension(format!("db{suf}"));
-        total += fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        total += fs::metadata(sqlite_sidecar_path(db_path, suf))
+            .map(|m| m.len())
+            .unwrap_or(0);
     }
     total
 }
@@ -142,6 +149,9 @@ fn bench_sqlite_variant(
     query_keys: &[[u8; 16]],
 ) -> Result<(EngineMetrics, Vec<Option<Vec<u8>>>), String> {
     let _ = fs::remove_file(db_path);
+    for suf in ["-wal", "-shm"] {
+        let _ = fs::remove_file(sqlite_sidecar_path(db_path, suf));
+    }
     let t0 = Instant::now();
     let mut conn = Connection::open(db_path).map_err(|e| e.to_string())?;
     conn.execute_batch(

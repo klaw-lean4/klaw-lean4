@@ -109,7 +109,10 @@ pub struct ImpactReport {
 /// - `req_mask == 0` 이거나 `Cfg` 모드에서는 안전하게 전수 폴백(`full_fallback = true`)한다.
 pub fn analyze_impact(prov: &[Provenance12], mode: ImpactMode, req_mask: u32, target_id: Option<u32>) -> ImpactReport {
     let mode_s = format!("{mode:?}").to_lowercase();
-    if matches!(mode, ImpactMode::Cfg) || (matches!(mode, ImpactMode::Tag) && req_mask == 0) {
+    if matches!(mode, ImpactMode::Cfg)
+        || (matches!(mode, ImpactMode::Tag) && req_mask == 0)
+        || (matches!(mode, ImpactMode::Pred) && target_id.is_none())
+    {
         return ImpactReport {
             mode: mode_s,
             total_units: prov.len(),
@@ -126,7 +129,7 @@ pub fn analyze_impact(prov: &[Provenance12], mode: ImpactMode, req_mask: u32, ta
             // tag 변경: lattice_term_mask 가 req_mask 와 겹치거나 실패 단위
             ImpactMode::Tag => !p.is_ok() || (p.lattice_term_mask & req_mask) != 0,
             // pred 변경: 해당 pred_rule_id 또는 미파싱 실패 단위
-            ImpactMode::Pred => !p.is_ok() || target_id.map_or(true, |id| p.pred_rule_id() as u32 == id || p.tail_id == id),
+            ImpactMode::Pred => !p.is_ok() || target_id.is_none_or(|id| p.pred_rule_id() as u32 == id),
             ImpactMode::Cfg => true,
         };
         if hit {
