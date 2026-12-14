@@ -1,0 +1,507 @@
+//! 법령 XML 스냅샷 → PostgreSQL 적재기 (`db/loader.py` Rust 포팅, #147, #366).
+
+use anyhow::Result;
+use chrono::{NaiveDate, Utc};
+use klaw_xml::{parse_law_xml, Art};
+use regex::Regex;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use crate::pg_client::{sql_array_text, sql_quote_bytes, sql_quote_str, PgClient};
+
+pub fn parse_date(raw: &str) -> Option<NaiveDate> {
+    static RX: OnceLock<Regex> = OnceLock::new();
+    let rx = RX.get_or_init(|| Regex::new(r"(\d{4})\D?(\d{2})\D?(\d{2})").unwrap());
+    let c = rx.captures(raw.trim())?;
+    let y: i32 = c[1].parse().ok()?;
+    let m: u32 = c[2].parse().ok()?;
+    let d: u32 = c[3].parse().ok()?;
+    if !(1900..=2200).contains(&y) {
+        return None;
+    }
+    NaiveDate::from_ymd_opt(y, m, d)
+}
+
+pub fn normalize_level(kind: &str, raw_kind: &str) -> String {
+    let rk = raw_kind.trim();
+    if kind == "admrul" {
+        return "행정규칙".into();
+    }
+    if kind == "ordin" {
+        return if rk.contains("규칙") { "규칙" } else { "조례" }.into();
+    }
+    if rk.contains("헌법") {
+        "헌법".into()
+    } else if rk.contains("법률") {
+        "법률".into()
+    } else if rk.contains("대통령령") || rk.contains("긴급명령") || rk.contains("긴급재정") {
+        "대통령령".into()
+    } else if rk.contains("총리령") || rk.contains("부령") || rk.contains("규칙") {
+        "총리령·부령".into()
+    } else if !rk.is_empty() {
+        rk.into()
+    } else {
+        "법률".into()
+    }
+}
+
+fn int_to_i64(n: &klaw_xml::py::Int) -> i64 {
+    match n {
+        klaw_xml::py::Int::Small(v) => *v,
+        klaw_xml::py::Int::Big(s) => s.parse().unwrap_or(0),
+    }
+}
+
+pub fn article_plain_text(art: &Art) -> String {
+    let mut parts = Vec::new();
+    if !art.text.trim().is_empty() {
+        parts.push(art.text.trim().to_string());
+    }
+    for p in &art.paras {
+        if !p.text.trim().is_empty() {
+            parts.push(p.text.trim().to_string());
+        }
+        for it in &p.items {
+            if !it.text.trim().is_empty() {
+                parts.push(it.text.trim().to_string());
+            }
+            for sub in &it.subs {
+                if !sub.text.trim().is_empty() {
+                    parts.push(sub.text.trim().to_string());
+                }
+            }
+        }
+    }
+    parts.join("\n")
+}
+
+pub fn format_daterange(start: NaiveDate, end: Option<NaiveDate>) -> String {
+    match end {
+        None => format!("[{},)", start.format("%Y-%m-%d")),
+        Some(e) => format!("[{},{})", start.format("%Y-%m-%d"), e.format("%Y-%m-%d")),
+    }
+}
+
+fn xml_first_tag(xml: &str, tags: &[&str]) -> String {
+    for t in tags {
+        let open = format!("<{t}>");
+        let close = format!("</{t}>");
+        if let Some(s) = xml.find(&open) {
+            let rest = &xml[s + open.len()..];
+            if let Some(e) = rest.find(&close) {
+                let val = rest[..e].trim();
+                if !val.is_empty() {
+                    return val.to_string();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+pub struct ArticleRow {
+    pub mst: String,
+    pub law_id: String,
+    pub part: String,
+    pub jo: i64,
+    pub jo_br: i64,
+    pub ord: i64,
+    pub effective: Option<NaiveDate>,
+    pub valid: String,
+    pub title: String,
+    pub body: Value,
+    pub text: String,
+}
+
+pub struct VersionRecord {
+    pub mst: String,
+    pub law_id: String,
+    pub kind: String,
+    pub level: String,
+    pub name: String,
+    pub promulgated: Option<NaiveDate>,
+    pub promul_no: String,
+    pub effective: NaiveDate,
+    pub valid: String,
+    pub raw_hash: String,
+    pub fetched_on: NaiveDate,
+    pub raw_xml: Vec<u8>,
+    pub articles: Vec<ArticleRow>,
+    pub dup_articles: usize,
+}
+
+pub fn extract_version_record(xml_path: &Path, kind: &str, fetched_on: NaiveDate) -> Result<VersionRecord> {
+    let raw_xml = fs::read(xml_path)?;
+    let raw_hash = hex::encode(Sha256::digest(&raw_xml));
+    let raw_str = String::from_utf8_lossy(&raw_xml);
+
+    let parsed = parse_law_xml(&xml_path.to_string_lossy(), false, None, false)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let stem = xml_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let serial = {
+        let s = xml_first_tag(&raw_str, &["법령일련번호", "행정규칙일련번호", "자치법규일련번호"]);
+        if s.is_empty() { stem.clone() } else { s }
+    };
+    let law_id = format!("{kind}:{}", parsed.id);
+    let mst = format!("{kind}:{serial}");
+    let promulgated = parse_date(&xml_first_tag(&raw_str, &["공포일자", "발령일자"]));
+    let promul_no = xml_first_tag(&raw_str, &["공포번호", "발령번호"]);
+    let effective = parse_date(&parsed.effective)
+        .or(promulgated)
+        .unwrap_or(fetched_on);
+    let level = normalize_level(kind, &parsed.kind);
+    let name = if parsed.name.is_empty() { stem } else { parsed.name.clone() };
+
+    let mut seen_counts: HashMap<(&str, i64, i64), i64> = HashMap::new();
+    let mut articles = Vec::new();
+    let mut dup_count = 0usize;
+
+    for art in &parsed.articles {
+        let code = int_to_i64(&art.code);
+        let (jo, jo_br) = (code / 1000, code % 1000);
+        let part = "본칙";
+        let ord_idx = *seen_counts.entry((part, jo, jo_br)).or_insert(0);
+        seen_counts.insert((part, jo, jo_br), ord_idx + 1);
+        if ord_idx > 0 {
+            dup_count += 1;
+        }
+        let art_eff = art.effective.as_deref().and_then(parse_date);
+        let paras_json: Vec<Value> = art
+            .paras
+            .iter()
+            .map(|p| {
+                let items: Vec<Value> = p
+                    .items
+                    .iter()
+                    .map(|it| {
+                        let subs: Vec<Value> = it
+                            .subs
+                            .iter()
+                            .map(|s| json!({"no": int_to_i64(&s.no), "text": s.text}))
+                            .collect();
+                        json!({"no": int_to_i64(&it.no), "text": it.text, "subs": subs})
+                    })
+                    .collect();
+                json!({"no": int_to_i64(&p.no), "text": p.text, "deleted": p.deleted, "items": items})
+            })
+            .collect();
+        let body = json!({
+            "code": code,
+            "title": art.title,
+            "text": art.text,
+            "deleted": art.deleted,
+            "paras": paras_json,
+        });
+        articles.push(ArticleRow {
+            mst: mst.clone(),
+            law_id: law_id.clone(),
+            part: part.to_string(),
+            jo,
+            jo_br,
+            ord: ord_idx,
+            effective: art_eff,
+            valid: format_daterange(art_eff.unwrap_or(effective), None),
+            title: art.title.clone(),
+            body,
+            text: article_plain_text(art),
+        });
+    }
+
+    Ok(VersionRecord {
+        mst,
+        law_id,
+        kind: kind.to_string(),
+        level,
+        name,
+        promulgated,
+        promul_no,
+        effective,
+        valid: format_daterange(effective, None),
+        raw_hash,
+        fetched_on,
+        raw_xml,
+        articles,
+        dup_articles: dup_count,
+    })
+}
+
+pub fn assign_valid_ranges(records: Vec<VersionRecord>) -> Vec<VersionRecord> {
+    let mut by_law: BTreeMap<String, Vec<VersionRecord>> = BTreeMap::new();
+    for r in records {
+        by_law.entry(r.law_id.clone()).or_default().push(r);
+    }
+    let mut resolved = Vec::new();
+    for (_law_id, mut vers) in by_law {
+        vers.sort_by(|a, b| {
+            a.effective
+                .cmp(&b.effective)
+                .then_with(|| a.promulgated.cmp(&b.promulgated))
+                .then_with(|| a.mst.cmp(&b.mst))
+        });
+        let mut deduped: Vec<VersionRecord> = Vec::new();
+        for v in vers {
+            if let Some(last) = deduped.last_mut() {
+                if last.effective == v.effective {
+                    *last = v;
+                    continue;
+                }
+            }
+            deduped.push(v);
+        }
+        let n = deduped.len();
+        let next_effs: Vec<Option<NaiveDate>> = (0..n)
+            .map(|i| if i + 1 < n { Some(deduped[i + 1].effective) } else { None })
+            .collect();
+        for (idx, mut v) in deduped.into_iter().enumerate() {
+            let next_eff = next_effs[idx];
+            v.valid = format_daterange(v.effective, next_eff);
+            for a in &mut v.articles {
+                let mut a_start = match a.effective {
+                    Some(ae) if ae >= v.effective => ae,
+                    _ => v.effective,
+                };
+                if let Some(ne) = next_eff {
+                    if a_start >= ne {
+                        a_start = v.effective;
+                    }
+                }
+                a.valid = format_daterange(a_start, next_eff);
+            }
+            resolved.push(v);
+        }
+    }
+    resolved
+}
+
+pub fn discover_xml_files(raw_dir: &Path, kind: &str) -> Vec<PathBuf> {
+    let candidates = [
+        raw_dir.join(kind).join("body"),
+        raw_dir.join(kind),
+        raw_dir.to_path_buf(),
+    ];
+    for d in candidates {
+        if d.is_dir() {
+            if let Ok(rd) = fs::read_dir(&d) {
+                let mut xmls: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("xml"))
+                    .collect();
+                xmls.sort();
+                if !xmls.is_empty() {
+                    return xmls;
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn valid_range_sql(valid: &str, law_id: &str, mst: &str) -> String {
+    let v = valid.trim();
+    if v.starts_with('[') && v.ends_with(",)") {
+        let lower = v[1..v.len() - 2].trim();
+        format!(
+            "daterange({}::date, (SELECT effective FROM law_version WHERE law_id = {} AND mst <> {} AND effective > {}::date ORDER BY effective ASC LIMIT 1))",
+            sql_quote_str(lower),
+            sql_quote_str(law_id),
+            sql_quote_str(mst),
+            sql_quote_str(lower)
+        )
+    } else {
+        format!("{}::daterange", sql_quote_str(v))
+    }
+}
+
+pub fn build_load_sql(
+    records: &[VersionRecord],
+    fetched_on: NaiveDate,
+    kinds: &[String],
+    note: &str,
+) -> String {
+    let mut lines = vec!["BEGIN;".to_string()];
+    let total_files = records.len();
+    let total_laws: HashSet<&str> = records.iter().map(|r| r.law_id.as_str()).collect();
+    let total_articles: usize = records.iter().map(|r| r.articles.len()).sum();
+    let total_dups: usize = records.iter().map(|r| r.dup_articles).sum();
+
+    lines.push(format!(
+        "WITH _log AS (INSERT INTO load_log (snap_date, kinds, status, note) VALUES ({}::date, {}, 'running', {}) RETURNING id) SELECT id FROM _log;",
+        sql_quote_str(&fetched_on.format("%Y-%m-%d").to_string()),
+        sql_array_text(kinds),
+        sql_quote_str(note)
+    ));
+
+    let mut seen_hashes = HashSet::new();
+    for r in records {
+        if !seen_hashes.insert(&r.raw_hash) {
+            continue;
+        }
+        lines.push(format!(
+            "INSERT INTO raw_doc (hash, kind, fetched_on, xml) VALUES ({}, {}, {}::date, {}) ON CONFLICT (hash) DO NOTHING;",
+            sql_quote_str(&r.raw_hash),
+            sql_quote_str(&r.kind),
+            sql_quote_str(&r.fetched_on.format("%Y-%m-%d").to_string()),
+            sql_quote_bytes(&r.raw_xml)
+        ));
+    }
+
+    let mut seen_laws = HashSet::new();
+    for r in records {
+        if !seen_laws.insert(&r.law_id) {
+            continue;
+        }
+        lines.push(format!(
+            "INSERT INTO law (law_id, kind, level) VALUES ({}, {}, {}) ON CONFLICT (law_id) DO UPDATE SET level = EXCLUDED.level;",
+            sql_quote_str(&r.law_id),
+            sql_quote_str(&r.kind),
+            sql_quote_str(&r.level)
+        ));
+    }
+
+    for r in records {
+        let eff_sql = format!("{}::date", sql_quote_str(&r.effective.format("%Y-%m-%d").to_string()));
+        let prom_sql = match r.promulgated {
+            Some(d) => format!("{}::date", sql_quote_str(&d.format("%Y-%m-%d").to_string())),
+            None => "NULL".into(),
+        };
+        lines.push(format!(
+            "UPDATE article SET valid = daterange(lower(valid), {eff_sql}, '[)') WHERE law_id = {} AND mst <> {} AND upper_inf(valid) AND lower(valid) < {eff_sql};",
+            sql_quote_str(&r.law_id),
+            sql_quote_str(&r.mst)
+        ));
+        lines.push(format!(
+            "UPDATE law_version SET valid = daterange(lower(valid), {eff_sql}, '[)') WHERE law_id = {} AND mst <> {} AND upper_inf(valid) AND effective < {eff_sql};",
+            sql_quote_str(&r.law_id),
+            sql_quote_str(&r.mst)
+        ));
+        lines.push(format!(
+            "INSERT INTO law_version (mst, law_id, name, promulgated, promul_no, effective, valid, raw_hash) VALUES ({}, {}, {}, {prom_sql}, {}, {eff_sql}, {}, {}) ON CONFLICT (mst) DO UPDATE SET name = EXCLUDED.name, promulgated = EXCLUDED.promulgated, promul_no = EXCLUDED.promul_no, effective = EXCLUDED.effective, valid = EXCLUDED.valid, raw_hash = EXCLUDED.raw_hash;",
+            sql_quote_str(&r.mst),
+            sql_quote_str(&r.law_id),
+            sql_quote_str(&r.name),
+            sql_quote_str(&r.promul_no),
+            valid_range_sql(&r.valid, &r.law_id, &r.mst),
+            sql_quote_str(&r.raw_hash)
+        ));
+        lines.push(format!("DELETE FROM article WHERE mst = {};", sql_quote_str(&r.mst)));
+        for a in &r.articles {
+            let body_json = serde_json::to_string(&a.body).unwrap_or_else(|_| "{}".into());
+            lines.push(format!(
+                "INSERT INTO article (mst, law_id, part, jo, jo_br, ord, valid, title, body, text) VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}::jsonb, {});",
+                sql_quote_str(&a.mst),
+                sql_quote_str(&a.law_id),
+                sql_quote_str(&a.part),
+                a.jo,
+                a.jo_br,
+                a.ord,
+                valid_range_sql(&a.valid, &a.law_id, &a.mst),
+                sql_quote_str(&a.title),
+                sql_quote_str(&body_json),
+                sql_quote_str(&a.text)
+            ));
+        }
+        lines.push(format!(
+            "INSERT INTO es_outbox (mst, op) VALUES ({}, 'upsert');",
+            sql_quote_str(&r.mst)
+        ));
+    }
+
+    lines.push(format!(
+        "UPDATE load_log SET finished_at = now(), files_loaded = {total_files}, laws_loaded = {}, articles_loaded = {total_articles}, dup_articles = {total_dups}, status = 'ok' WHERE id = (SELECT max(id) FROM load_log);",
+        total_laws.len()
+    ));
+    lines.push("COMMIT;".into());
+    lines.join("\n") + "\n"
+}
+
+pub fn run(args: &[String]) -> i32 {
+    let mut raw: Option<PathBuf> = None;
+    let mut kinds = "law".to_string();
+    let mut date_str = String::new();
+    let mut limit: usize = 0;
+    let mut dsn = String::new();
+    let mut psql_cmd = String::new();
+    let mut sql_out = String::new();
+    let mut note = String::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--raw" if i + 1 < args.len() => { raw = Some(PathBuf::from(&args[i + 1])); i += 2; }
+            "--kinds" if i + 1 < args.len() => { kinds = args[i + 1].clone(); i += 2; }
+            "--date" if i + 1 < args.len() => { date_str = args[i + 1].clone(); i += 2; }
+            "--limit" if i + 1 < args.len() => { limit = args[i + 1].parse().unwrap_or(0); i += 2; }
+            "--dsn" if i + 1 < args.len() => { dsn = args[i + 1].clone(); i += 2; }
+            "--psql-cmd" if i + 1 < args.len() => { psql_cmd = args[i + 1].clone(); i += 2; }
+            "--sql-out" if i + 1 < args.len() => { sql_out = args[i + 1].clone(); i += 2; }
+            "--note" if i + 1 < args.len() => { note = args[i + 1].clone(); i += 2; }
+            "-h" | "--help" => {
+                eprintln!("usage: klaw-db load --raw DIR [--kinds law] [--date YYYY-MM-DD] [--limit N] [--dsn DSN] [--psql-cmd CMD] [--sql-out FILE] [--note TEXT]");
+                return 0;
+            }
+            other => { eprintln!("load: 알 수 없는 인자: {other}"); return 2; }
+        }
+    }
+    let Some(raw) = raw else { eprintln!("--raw 필요"); return 2; };
+    let kind_list: Vec<String> = kinds.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    let fetched_on = parse_date(&date_str)
+        .or_else(|| raw.file_name().and_then(|s| s.to_str()).and_then(parse_date))
+        .unwrap_or_else(|| Utc::now().date_naive());
+    let mut records = Vec::new();
+    for k in &kind_list {
+        let mut files = discover_xml_files(&raw, k);
+        if limit > 0 {
+            files.truncate(limit);
+        }
+        for f in files {
+            match extract_version_record(&f, k, fetched_on) {
+                Ok(r) => records.push(r),
+                Err(e) => { eprintln!("파싱 실패 {}: {e}", f.display()); return 1; }
+            }
+        }
+    }
+    let records = assign_valid_ranges(records);
+    let sql = build_load_sql(&records, fetched_on, &kind_list, &note);
+    let total_articles: usize = records.iter().map(|r| r.articles.len()).sum();
+    let total_dups: usize = records.iter().map(|r| r.dup_articles).sum();
+    if !sql_out.is_empty() {
+        if let Err(e) = fs::write(&sql_out, &sql) {
+            eprintln!("SQL 쓰기 실패: {e}");
+            return 1;
+        }
+        println!("SQL 작성 완료: {sql_out} (files={}, articles={total_articles}, dups={total_dups})", records.len());
+        return 0;
+    }
+    let pg = PgClient::new(&dsn, &psql_cmd);
+    if let Err(e) = pg.execute_script(&sql) {
+        eprintln!("적재 실패: {e}");
+        return 1;
+    }
+    let laws: HashSet<&str> = records.iter().map(|r| r.law_id.as_str()).collect();
+    println!("적재 완료: files={}, laws={}, articles={total_articles}, dups={total_dups}", records.len(), laws.len());
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_level_and_daterange() {
+        assert_eq!(normalize_level("law", "대통령령"), "대통령령");
+        assert_eq!(normalize_level("ordin", "규칙"), "규칙");
+        assert_eq!(normalize_level("admrul", "고시"), "행정규칙");
+        let d1 = parse_date("20250101").unwrap();
+        let d2 = parse_date("2026-01-01").unwrap();
+        assert_eq!(format_daterange(d1, Some(d2)), "[2025-01-01,2026-01-01)");
+        assert_eq!(format_daterange(d1, None), "[2025-01-01,)");
+    }
+}
