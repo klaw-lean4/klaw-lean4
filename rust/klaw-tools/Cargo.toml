@@ -10,7 +10,10 @@ name = "klaw-tools"
 path = "src/main.rs"
 
 [dependencies]
+chrono = "0.4"
 flate2 = "1"
+klaw-xml = { path = "../klaw-xml" }
+ksem-front = { path = "../ksem-front" }
 rayon = "1"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl", "unicode-case"] }
 serde_json = "1"
