@@ -13,6 +13,7 @@ mod kmem;
 mod knpcache;
 mod pickle;
 mod pyjson;
+mod slice;
 
 use conv::{law_to_pv, pv_to_json};
 use indexmap::IndexMap;
@@ -61,6 +62,8 @@ struct Args {
     files_sha: Option<String>,
     latest_mst: bool,
     cache_dir: Option<String>,
+    store: Option<String>,
+    ordin_shard: Option<String>,
 }
 
 fn usage_exit(msg: &str) -> ! {
@@ -129,6 +132,8 @@ fn parse_args(argv: &[String]) -> Args {
             "--files-sha" => a.files_sha = Some(val(&mut i)),
             "--latest-mst" => a.latest_mst = true,
             "--cache-dir" => a.cache_dir = Some(val(&mut i)),
+            "--store" => a.store = Some(val(&mut i)),
+            "--ordin-shard" => a.ordin_shard = Some(val(&mut i)),
             s if !s.starts_with('-') && cmd.is_none() => cmd = Some(s.to_string()),
             s => usage_exit(&format!("unrecognized arguments: {s}")),
         }
@@ -800,6 +805,7 @@ struct Build {
     bad: Vec<String>,
     dup: Vec<String>,
     superseded: Vec<String>,
+    manifest_rows: Vec<slice::LawManifestRow>,
     files_sha256: IndexMap<String, String>,
     nfuture: i64,
     expiry_targets: i64,
@@ -894,12 +900,15 @@ impl Build {
             }
             sig_v.push(Value::String(format!("ord_deleg:{}", hs.join(","))));
         }
+        if a.latest_mst {
+            sig_v.push(Value::String("latest_mst".into()));
+        }
         let args_sig = Value::Array(sig_v);
         Ok(Build {
             out: PathBuf::from(&a.out),
             files, ctx_files, part, detc_dirs, detc_files, case_dirs, case_files, trty_dirs, trty_files, eff_date, np_layer, args_sig,
             outputs_ok: false, cur_fsha_pre: None, laws: Vec::new(), roundtrip_checked: 0, roundtrip_ok: 0,
-            bad: Vec::new(), dup: Vec::new(), superseded: Vec::new(), files_sha256: IndexMap::new(), nfuture: 0,
+            bad: Vec::new(), dup: Vec::new(), superseded: Vec::new(), manifest_rows: Vec::new(), files_sha256: IndexMap::new(), nfuture: 0,
             expiry_targets: 0, expiry_unmarked: 0, expiry_skipped: std::collections::BTreeMap::new(), expiry_rows: Vec::new(),
             laws_path: None,
             resolve_dir: None, junyong_idx: Vec::new(), nrefs: 0, edges: Vec::new(),
@@ -1337,6 +1346,11 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                     let my_rank = edition_rank(&law, f);
                     if b.a.latest_mst && (&my_rank.0, &my_rank.1, my_rank.2) != (&best_rank.0, &best_rank.1, best_rank.2) {
                         b.superseded.push(format!("{f}: {dkey} 구판 제외 (최신 판본 {chosen} 채택)"));
+                        if b.a.store.is_some() {
+                            if let Some(mr) = slice::manifest_row_from_law(&law, f, b.a.ordin_shard.as_deref(), true) {
+                                b.manifest_rows.push(mr);
+                            }
+                        }
                     } else {
                         b.dup.push(format!("{f}: 법령ID {dkey} 중복 ({chosen} 를 쓴다)"));
                     }
@@ -1430,6 +1444,11 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             b.roundtrip_checked += i64_of(law.get("roundtrip_checked"));
             b.roundtrip_ok += i64_of(law.get("roundtrip_ok"));
             let n_articles = law.get("articles").and_then(|x| x.as_array()).map_or(0, |x| x.len());
+            if b.a.store.is_some() && !ctx {
+                if let Some(mr) = slice::manifest_row_from_law(&law, f, b.a.ordin_shard.as_deref(), false) {
+                    b.manifest_rows.push(mr);
+                }
+            }
             lw.put(&std_line(&law))?;
             b.laws.push(LawMeta { id, sha: id_str(&law["sha256"]), ctx, n_articles });
         } else {
@@ -1476,6 +1495,9 @@ fn stage_parse(b: &mut Build) -> R<bool> {
         }
     }
     let nctx = b.laws.iter().filter(|l| l.ctx).count();
+    if let Some(sd) = &b.a.store {
+        slice::write_laws_manifest(Path::new(sd), b.manifest_rows.clone())?;
+    }
     println!("[1 parse] {}개 법령 + 문맥 전용 {nctx}개, 해석 실패 {}, 법령ID 중복으로 건너뜀 {}", b.laws.len() - nctx, b.bad.len(), b.dup.len());
     Ok(false)
 }
@@ -3133,6 +3155,7 @@ fn run_full(argv: &[String]) -> i32 {
     let mut cache_dir: Option<String> = std::env::var("KLAW_CACHE_DIR")
         .ok()
         .filter(|s| !s.trim().is_empty());
+    let mut store_dir: Option<String> = None;
     let mut jobs_n: i64 = 0;
     let mut lake = false;
     let mut lake_batch: usize = 0;
@@ -3180,6 +3203,7 @@ fn run_full(argv: &[String]) -> i32 {
             "--no-lean" => no_lean = true,
             "--date" => { i += 1; if let Some(v) = argv.get(i) { date = ymd(v); } }
             "--cache-dir" => { i += 1; if let Some(v) = argv.get(i) { cache_dir = Some(v.clone()); } }
+            "--store" => { i += 1; if let Some(v) = argv.get(i) { store_dir = Some(v.clone()); } }
             other => {
                 eprintln!("klaw-build full: 알 수 없는 인자: {other}");
                 return 2;
@@ -3288,6 +3312,9 @@ fn run_full(argv: &[String]) -> i32 {
     let law_cache_dir = cache_dir
         .as_ref()
         .map(|d| PathBuf::from(d).join("law").to_string_lossy().into_owned());
+    let law_store_dir = store_dir
+        .as_ref()
+        .map(|d| PathBuf::from(d).join("law").to_string_lossy().into_owned());
     let detc_dir_opt = if detc {
         let p = snap_p.join("detc").join("body");
         p.is_dir().then(|| p.to_string_lossy().into_owned())
@@ -3312,6 +3339,9 @@ fn run_full(argv: &[String]) -> i32 {
             }
             if let Some(cd) = law_cache_dir {
                 args.extend(["--cache-dir".into(), cd]);
+            }
+            if let Some(sd) = law_store_dir {
+                args.extend(["--store".into(), sd]);
             }
             if no_sem { args.push("--no-sem".into()); }
             if no_lean { args.push("--no-lean".into()); }
@@ -3359,6 +3389,9 @@ fn run_full(argv: &[String]) -> i32 {
             let ord_cache_dir = cache_dir
                 .as_ref()
                 .map(|d| PathBuf::from(d).join("ordin").to_string_lossy().into_owned());
+            let ord_store_dir = store_dir
+                .as_ref()
+                .map(|d| PathBuf::from(d).join("ordin").to_string_lossy().into_owned());
             tasks.push(DagTask {
                 name: "ordin".into(),
                 deps: if ord_deleg_o.is_some() { vec!["ord_deleg".into()] } else { vec![] },
@@ -3381,6 +3414,9 @@ fn run_full(argv: &[String]) -> i32 {
                     }
                     if let Some(cd) = ord_cache_dir {
                         args.extend(["--cache-dir".into(), cd]);
+                    }
+                    if let Some(sd) = ord_store_dir {
+                        args.extend(["--store".into(), sd]);
                     }
                     if no_sem { args.push("--no-sem".into()); }
                     if no_lean { args.push("--no-lean".into()); }
@@ -3433,6 +3469,14 @@ fn run_full(argv: &[String]) -> i32 {
                         .to_string_lossy()
                         .into_owned()
                 });
+                let shard_store_dir = store_dir.as_ref().map(|d| {
+                    PathBuf::from(d)
+                        .join("ordin")
+                        .join(&sname)
+                        .to_string_lossy()
+                        .into_owned()
+                });
+                let sname_tag = sname.clone();
                 let is_p00 = idx == 0;
                 let mut deps = Vec::new();
                 if !is_p00 { deps.push("ordin_p00".into()); }
@@ -3457,6 +3501,9 @@ fn run_full(argv: &[String]) -> i32 {
                         }
                         if let Some(cd) = shard_cache_dir {
                             args.extend(["--cache-dir".into(), cd]);
+                        }
+                        if let Some(sd) = shard_store_dir {
+                            args.extend(["--store".into(), sd, "--ordin-shard".into(), sname_tag]);
                         }
                         if !is_p00 {
                             args.push("--parse-cache-readonly".into());
@@ -3501,6 +3548,26 @@ fn run_full(argv: &[String]) -> i32 {
     let (steps, rc) = run_dag(tasks, jobs_n, max_parallel, move |snap_steps| {
         save_cb(snap_steps, "running");
     });
+    if rc == 0 {
+        if let Some(sd) = &store_dir {
+            let sroot = PathBuf::from(sd);
+            let mut sub_dirs = vec![sroot.join("law")];
+            if has_ordin {
+                if shard_names.is_empty() {
+                    sub_dirs.push(sroot.join("ordin"));
+                } else {
+                    for sh in &shard_names {
+                        sub_dirs.push(sroot.join("ordin").join(sh));
+                    }
+                }
+            }
+            if let Err(msg) = slice::merge_store_manifests(&sroot, &sub_dirs) {
+                eprintln!("klaw-build full: store laws_manifest 병합 실패: {msg}");
+                save_status(&steps, "failed");
+                return 1;
+            }
+        }
+    }
     save_status(&steps, if rc == 0 { "ok" } else { "failed" });
     rc
 }
@@ -3628,6 +3695,9 @@ fn main() {
     }
     if argv.first().map(|x| x.as_str()) == Some("full") {
         std::process::exit(run_full(&argv[1..]));
+    }
+    if argv.first().map(|x| x.as_str()) == Some("slice") {
+        std::process::exit(slice::run_slice(&argv[1..]));
     }
     if argv.first().map(|x| x.as_str()) == Some("summary") {
         std::process::exit(run_summary(&argv[1..]));
@@ -4019,6 +4089,98 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with("sem_v_"))
             .collect();
         assert_eq!(sem_dirs.len(), 2, "최신 2개 버전만 유지되어야 함");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upward_slice_includes_hierarchy_name_parents_constitution_and_down() {
+        let mut meta = BTreeMap::new();
+        let ins = |m: &mut BTreeMap<String, slice::SliceLawMeta>, id: &str, name: &str, kind: &str| {
+            m.insert(
+                id.to_string(),
+                slice::SliceLawMeta {
+                    name: name.to_string(),
+                    kind: kind.to_string(),
+                    level: slice::level_of(kind, name),
+                    file: format!("/snap/{id}.xml"),
+                },
+            );
+        };
+        ins(&mut meta, "000001", "대한민국헌법", "헌법");
+        ins(&mut meta, "001000", "개인정보 보호법", "법률");
+        ins(&mut meta, "001001", "개인정보 보호법 시행령", "대통령령");
+        ins(&mut meta, "001002", "개인정보 보호법 시행규칙", "부령");
+        ins(&mut meta, "002000", "행정절차법", "법률");
+        ins(&mut meta, "003000", "하위고시", "고시");
+        ins(&mut meta, "004000", "피인용조례", "조례");
+
+        let edges = vec![
+            // 시행령이 다른 상위 법률(행정절차법)을 인용 -> upward_slice 포함 대상
+            ("001001".to_string(), "002000".to_string()),
+            // 시행령이 더 낮은 위계(조례)를 인용 -> 묶음에는 빠지고 ctx 로만 분류
+            ("001001".to_string(), "004000".to_string()),
+            // 하위고시가 시행규칙을 인용 -> --down 일 때만 포함
+            ("003000".to_string(), "001002".to_string()),
+        ];
+
+        let targets = slice::find_targets("개인정보보호법시행규칙", &meta).unwrap();
+        assert_eq!(targets, vec!["001002".to_string()]);
+
+        let (sl_up, ctx_up) = slice::upward_slice(&targets, &edges, &meta, false);
+        let want_up: BTreeSet<String> = ["000001", "001000", "001001", "001002", "002000"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let want_ctx: BTreeSet<String> = ["004000"].into_iter().map(String::from).collect();
+        assert_eq!(sl_up, want_up);
+        assert_eq!(ctx_up, want_ctx);
+
+        let (sl_down, _) = slice::upward_slice(&targets, &edges, &meta, true);
+        assert!(sl_down.contains("003000"));
+    }
+
+    #[test]
+    fn manifest_row_from_law_and_write_laws_manifest_is_deterministic() {
+        let dir = mk_temp_dir("laws_manifest");
+        let active = json!({
+            "id": "001234",
+            "kind": "법률",
+            "effective": "2026-01-01",
+            "eff_clause": {"prom": [2025, 12, 1]},
+            "sha256": "sha_new"
+        });
+        let old = json!({
+            "id": "001234",
+            "kind": "법률",
+            "effective": "20240101",
+            "eff_clause": {"prom": [2023, 12, 1]},
+            "sha256": "sha_old"
+        });
+        let ord = json!({
+            "id": "900001",
+            "kind": "조례",
+            "effective": "20260201",
+            "sha256": "sha_ord"
+        });
+        let r_new = slice::manifest_row_from_law(&active, "/snap/law/200002.xml", None, false).unwrap();
+        let r_old = slice::manifest_row_from_law(&old, "/snap/law/100001.xml", None, true).unwrap();
+        let r_ord = slice::manifest_row_from_law(&ord, "/snap/ordin/300003.xml", Some("p01"), false).unwrap();
+
+        let p = slice::write_laws_manifest(&dir, vec![r_ord, r_new, r_old]).unwrap();
+        let lines: Vec<slice::LawManifestRow> = fs::read_to_string(&p)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].law_id, "법률:001234");
+        assert_eq!(lines[0].mst, "법률:100001");
+        assert!(lines[0].superseded);
+        assert_eq!(lines[1].mst, "법률:200002");
+        assert!(!lines[1].superseded);
+        assert_eq!(lines[1].promulgated, "20251201");
+        assert_eq!(lines[2].law_id, "조례:900001");
+        assert_eq!(lines[2].ordin_shard.as_deref(), Some("p01"));
         let _ = fs::remove_dir_all(&dir);
     }
 }
