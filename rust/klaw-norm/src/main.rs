@@ -87,8 +87,10 @@ fn task_tag(t: T, full: bool) -> &'static str {
 }
 
 fn sha256_file_hex(path: &Path) -> Option<String> {
-    let bytes = fs::read(path).ok()?;
-    let d = Sha256::digest(&bytes);
+    let mut file = File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher).ok()?;
+    let d = hasher.finalize();
     let mut s = String::with_capacity(64);
     for b in d {
         use std::fmt::Write as _;
@@ -97,20 +99,42 @@ fn sha256_file_hex(path: &Path) -> Option<String> {
     Some(s)
 }
 
+/// 내용주소 캐시 파일 원자적 기록: 같은 경로는 항상 같은 바이트이므로 이미 존재하면 덮어쓰거나 삭제하지 않는다.
 fn write_atomic_file(dst: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if dst.exists() {
+        return Ok(());
+    }
     let seq = TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
     let mut tmp_os = dst.as_os_str().to_os_string();
     tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
     let tmp = PathBuf::from(tmp_os);
     fs::write(&tmp, bytes)?;
-    if fs::rename(&tmp, dst).is_err() {
-        let _ = fs::remove_file(dst);
-        if let Err(e) = fs::rename(&tmp, dst) {
+    match fs::rename(&tmp, dst) {
+        Ok(()) => Ok(()),
+        Err(e) => {
             let _ = fs::remove_file(&tmp);
-            return Err(e);
+            if dst.exists() { Ok(()) } else { Err(e) }
         }
     }
-    Ok(())
+}
+
+/// 대용량 샤드 산출물을 메모리 전체 적재 없이 내용주소 캐시로 원자적 복사한다.
+fn copy_atomic_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if dst.exists() {
+        return Ok(());
+    }
+    let seq = TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let mut tmp_os = dst.as_os_str().to_os_string();
+    tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
+    let tmp = PathBuf::from(tmp_os);
+    fs::copy(src, &tmp)?;
+    match fs::rename(&tmp, dst) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            if dst.exists() { Ok(()) } else { Err(e) }
+        }
+    }
 }
 
 fn gc_norm_cache_versions(cache_root: &Path, current_name: &str, keep: usize) {
@@ -240,12 +264,9 @@ fn run_task_cached(
     for &ext in exts {
         let src = tmp.join(format!("{k:05}.{ext}"));
         let dst = bdir.join(format!("{tag}_{sha}.{ext}"));
-        match fs::read(&src).and_then(|b| write_atomic_file(&dst, &b)) {
-            Ok(()) => {}
-            Err(_) => {
-                stored_all = false;
-                break;
-            }
+        if copy_atomic_file(&src, &dst).is_err() {
+            stored_all = false;
+            break;
         }
     }
     if stored_all {
