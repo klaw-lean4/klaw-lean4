@@ -416,7 +416,7 @@ pub fn build_load_sql(
     }
 
     lines.push(format!(
-        "UPDATE load_log SET finished_at = now(), files_loaded = {total_files}, laws_loaded = {}, articles_loaded = {total_articles}, dup_articles = {total_dups}, status = 'ok' WHERE id = (SELECT max(id) FROM load_log);",
+        "UPDATE load_log SET finished_at = now(), files_loaded = {total_files}, laws_loaded = {}, articles_loaded = {total_articles}, dup_articles = {total_dups}, status = 'ok' WHERE id = currval(pg_get_serial_sequence('load_log', 'id'));",
         total_laws.len()
     ));
     lines.push("COMMIT;".into());
@@ -503,5 +503,12 @@ mod tests {
         let d2 = parse_date("2026-01-01").unwrap();
         assert_eq!(format_daterange(d1, Some(d2)), "[2025-01-01,2026-01-01)");
         assert_eq!(format_daterange(d1, None), "[2025-01-01,)");
+    }
+
+    #[test]
+    fn build_load_sql_updates_load_log_by_currval() {
+        let sql = build_load_sql(&[], NaiveDate::from_ymd_opt(2026, 12, 14).unwrap(), &["law".into()], "test");
+        assert!(sql.contains("WHERE id = currval(pg_get_serial_sequence('load_log', 'id'));"));
+        assert!(!sql.contains("SELECT max(id) FROM load_log"));
     }
 }

@@ -117,8 +117,17 @@ pub fn report(out: &Path) -> Result<String, String> {
         }
         let laws_n = rows[0].get("laws").and_then(|v| v.as_i64()).unwrap_or(0);
         let note = if part == "ordin" && shards > 0 {
-            let partial = if rows.len() < shards { ", 일부만" } else { "" };
-            format!(" (조각 {}/{shards}개{partial}, 법령 수는 문맥 포함)", rows.len())
+            let completed_shards = if rows.len() == 1 {
+                rows[0]
+                    .get("shards")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(1)
+            } else {
+                rows.len()
+            };
+            let partial = if completed_shards < shards { ", 일부만" } else { "" };
+            format!(" (조각 {completed_shards}/{shards}개{partial}, 법령 수는 문맥 포함)")
         } else {
             String::new()
         };
@@ -236,6 +245,15 @@ mod tests {
         assert!(txt.contains("- 결과: ok"));
         assert!(txt.contains("- law: 법령 10, 인용 5, 진단 A 1"));
         assert!(txt.contains("- ordin (조각 2/2개, 법령 수는 문맥 포함): 법령 20, 인용 7, 진단 B 3, C 3"));
+
+        // 병합된 ordin/summary.json 이 있어도 완료 조각 수를 오판하지 않는다.
+        fs::write(
+            dir.join("ordin/summary.json"),
+            r#"{"laws":20,"refs":7,"faults":{"B":3,"C":3},"shards":["p00","p01"]}"#,
+        ).unwrap();
+        let merged_txt = report(&dir).unwrap();
+        assert!(merged_txt.contains("- ordin (조각 2/2개, 법령 수는 문맥 포함): 법령 20, 인용 7, 진단 B 3, C 3"));
+        assert!(!merged_txt.contains("일부만"));
         let _ = fs::remove_dir_all(&dir);
     }
 }
