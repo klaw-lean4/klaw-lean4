@@ -73,10 +73,16 @@ fn is_dec(c: char) -> bool {
     klaw_xml::py::is_decimal(c)
 }
 
+fn ascii_digits(s: &str) -> String {
+    s.chars()
+        .filter_map(|c| klaw_xml::py::decimal_value(c).map(|d| char::from(b'0' + d as u8)))
+        .collect()
+}
+
 /// klawc._ymd
 fn ymd(v: &str) -> String {
-    let d: String = v.chars().filter(|&c| is_dec(c)).collect();
-    if !v.is_empty() && d.chars().count() != 8 {
+    let d = ascii_digits(v);
+    if !v.is_empty() && d.len() != 8 {
         usage_exit(&format!("argument --date: 날짜는 YYYYMMDD 여덟 자리여야 합니다: '{v}'"));
     }
     d
@@ -894,6 +900,9 @@ impl Build {
             }
             sig_v.push(Value::String(format!("ord_deleg:{}", hs.join(","))));
         }
+        if a.latest_mst {
+            sig_v.push(opt_s("latest_mst"));
+        }
         let args_sig = Value::Array(sig_v);
         Ok(Build {
             out: PathBuf::from(&a.out),
@@ -1246,9 +1255,10 @@ fn stage_parse(b: &mut Build) -> R<bool> {
     let mut lw = Spool::new(laws_path.clone())?;
     let mut seen: HashMap<String, String> = HashMap::new();
     let date = b.a.date.clone();
-    // 1차 스캔 (#386): --latest-mst 모드에서만 경량 메타 구조체로 역직렬화해
-    // 동일 kind:id 중 최신 판본(effective DESC, prom DESC, mst DESC)을 결정적으로 선택한다.
-    let mut best_by_key: HashMap<String, (usize, (String, String, u64, String))> = HashMap::new();
+    let raw_len = b.files.len();
+    // 1차 스캔 (#386, #411): --latest-mst 모드에서만 경량 메타 구조체로 역직렬화해
+    // 동일 kind:id 중 raw 우선, 기준일 이하 시행 판본 우선, 최신 판본(effective DESC, prom DESC, mst DESC)을 결정적으로 선택한다.
+    let mut best_by_key: HashMap<String, (usize, EditionRank)> = HashMap::new();
     if b.a.latest_mst {
         #[derive(serde::Deserialize)]
         struct EffClauseMeta {
@@ -1275,17 +1285,14 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             let id = id_str(&meta.id);
             let kind = meta.kind.as_deref().unwrap_or("").trim();
             let dkey = if kind.is_empty() { id } else { format!("{kind}:{id}") };
-            let eff: String = meta.effective.as_deref().unwrap_or("")
-                .chars().filter(|&c| is_dec(c)).collect();
-            let prom = meta.eff_clause
-                .and_then(|ec| ec.prom)
-                .and_then(|a| if a.len() == 3 { Some(format!("{:04}{:02}{:02}", a[0], a[1], a[2])) } else { None })
-                .unwrap_or_default();
-            let mst = Path::new(f).file_stem()
-                .and_then(|s| s.to_str())
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            let rank = (eff, prom, mst, f.clone());
+            let prom = meta.eff_clause.and_then(|ec| ec.prom);
+            let rank = edition_rank_parts(
+                i < raw_len,
+                meta.effective.as_deref().unwrap_or(""),
+                prom.as_deref(),
+                f,
+                &date,
+            );
             match best_by_key.get(&dkey) {
                 Some((_, prev_rank)) if prev_rank >= &rank => {}
                 _ => {
@@ -1334,8 +1341,8 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             if let Some((best_i, best_rank)) = best_by_key.get(&dkey) {
                 if *best_i != i {
                     let chosen = &all_files[*best_i];
-                    let my_rank = edition_rank(&law, f);
-                    if b.a.latest_mst && (&my_rank.0, &my_rank.1, my_rank.2) != (&best_rank.0, &best_rank.1, best_rank.2) {
+                    let my_rank = edition_rank(&law, f, i < raw_len, &date);
+                    if b.a.latest_mst && (&my_rank.2, &my_rank.3, my_rank.4) != (&best_rank.2, &best_rank.3, best_rank.4) {
                         b.superseded.push(format!("{f}: {dkey} 구판 제외 (최신 판본 {chosen} 채택)"));
                     } else {
                         b.dup.push(format!("{f}: 법령ID {dkey} 중복 ({chosen} 를 쓴다)"));
@@ -2682,31 +2689,48 @@ fn sum_json_numbers(dst: &mut Map<String, Value>, src: &Map<String, Value>) {
     }
 }
 
+type EditionRank = (bool, bool, String, String, u64, String);
+
 fn dedup_key(law: &Value) -> String {
     let id = id_str(&law["id"]);
     let kind = law.get("kind").and_then(|x| x.as_str()).unwrap_or("").trim();
     if kind.is_empty() { id } else { format!("{kind}:{id}") }
 }
 
-fn edition_rank(law: &Value, file: &str) -> (String, String, u64, String) {
-    let eff: String = law.get("effective").and_then(|x| x.as_str()).unwrap_or("")
-        .chars().filter(|&c| is_dec(c)).collect();
-    let prom = law.get("eff_clause")
-        .and_then(|ec| ec.get("prom"))
-        .and_then(|p| p.as_array())
+fn edition_rank_parts(
+    is_raw: bool,
+    eff_raw: &str,
+    prom: Option<&[i64]>,
+    file: &str,
+    basis_date: &str,
+) -> EditionRank {
+    let eff = ascii_digits(eff_raw);
+    let in_effect = basis_date.is_empty() || eff.len() != 8 || eff.as_str() <= basis_date;
+    let prom_s = prom
         .and_then(|a| {
             if a.len() == 3 {
-                Some(format!("{:04}{:02}{:02}", a[0].as_i64()?, a[1].as_i64()?, a[2].as_i64()?))
+                Some(format!("{:04}{:02}{:02}", a[0], a[1], a[2]))
             } else {
                 None
             }
         })
         .unwrap_or_default();
-    let mst = Path::new(file).file_stem()
+    let mst = Path::new(file)
+        .file_stem()
         .and_then(|s| s.to_str())
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
-    (eff, prom, mst, file.to_string())
+    (is_raw, in_effect, eff, prom_s, mst, file.to_string())
+}
+
+fn edition_rank(law: &Value, file: &str, is_raw: bool, basis_date: &str) -> EditionRank {
+    let eff_raw = law.get("effective").and_then(|x| x.as_str()).unwrap_or("");
+    let prom: Option<Vec<i64>> = law
+        .get("eff_clause")
+        .and_then(|ec| ec.get("prom"))
+        .and_then(|p| p.as_array())
+        .and_then(|a| a.iter().map(|v| v.as_i64()).collect());
+    edition_rank_parts(is_raw, eff_raw, prom.as_deref(), file, basis_date)
 }
 
 fn round4_val(x: f64) -> Value {
@@ -2717,7 +2741,7 @@ fn round4_val(x: f64) -> Value {
 
 fn sum_json_integers(dst: &mut Map<String, Value>, src: &Map<String, Value>) {
     for (k, v) in src {
-        if matches!(k.as_str(), "coverage" | "rate") {
+        if matches!(k.as_str(), "coverage" | "rate" | "conflict_group_schema") {
             continue;
         }
         match (dst.get_mut(k), v) {
@@ -2807,7 +2831,7 @@ fn merge_summary_object(dst: &mut Map<String, Value>, src: &Map<String, Value>) 
                     dst.insert(k.clone(), v.clone());
                 }
             }
-            "duplicate_skipped_count" | "superseded_skipped_count" => {
+            "parse_failed_count" | "duplicate_skipped_count" | "superseded_skipped_count" => {
                 // 아래 merge_ordin_summaries 에서 중복 제거된 집합 크기로 최종 보정한다.
                 if !dst.contains_key(k) {
                     dst.insert(k.clone(), v.clone());
@@ -2837,13 +2861,23 @@ fn merge_summary_object(dst: &mut Map<String, Value>, src: &Map<String, Value>) 
 
 fn merge_ordin_summaries(ordin_out: &Path, shard_names: &[String]) -> R<()> {
     let mut sum_merged: Option<Map<String, Value>> = None;
+    let mut pf_unique: HashSet<String> = HashSet::new();
     let mut dup_unique: HashSet<String> = HashSet::new();
     let mut sup_unique: HashSet<String> = HashSet::new();
+    let mut pf_max_count: i64 = 0;
     let mut dup_max_count: i64 = 0;
     let mut sup_max_count: i64 = 0;
     for sh in shard_names {
         let p = ordin_out.join(sh).join("summary.json");
         let Ok(Value::Object(obj)) = read_json(&p) else { continue };
+        if let Some(Value::Array(arr)) = obj.get("parse_failed") {
+            for s in arr.iter().filter_map(|x| x.as_str()) {
+                pf_unique.insert(s.to_string());
+            }
+        }
+        if let Some(n) = obj.get("parse_failed_count").and_then(|v| v.as_i64()) {
+            pf_max_count = pf_max_count.max(n);
+        }
         if let Some(Value::Array(arr)) = obj.get("duplicate_skipped") {
             for s in arr.iter().filter_map(|x| x.as_str()) {
                 dup_unique.insert(s.to_string());
@@ -2866,6 +2900,10 @@ fn merge_ordin_summaries(ordin_out: &Path, shard_names: &[String]) -> R<()> {
         }
     }
     if let Some(mut acc) = sum_merged {
+        if acc.contains_key("parse_failed_count") || !pf_unique.is_empty() || pf_max_count > 0 {
+            let pf_cnt = (pf_unique.len() as i64).max(pf_max_count);
+            acc.insert("parse_failed_count".into(), json!(pf_cnt));
+        }
         let dup_cnt = (dup_unique.len() as i64).max(dup_max_count);
         acc.insert("duplicate_skipped_count".into(), json!(dup_cnt));
         if !sup_unique.is_empty() || sup_max_count > 0 {
@@ -3127,6 +3165,53 @@ where
     (ordered.into_iter().map(|(_, v)| v).collect(), st.first_err)
 }
 
+struct DirLock {
+    _file: fs::File,
+}
+
+impl DirLock {
+    fn try_acquire(dir: &Path) -> R<Self> {
+        let lock_p = dir.join(".kbuild.lock");
+        let f = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_p)
+            .map_err(e("kbuild.lock open"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            extern "C" {
+                fn flock(fd: i32, operation: i32) -> i32;
+            }
+            const LOCK_EX: i32 = 2;
+            const LOCK_NB: i32 = 4;
+            let rc = unsafe { flock(f.as_raw_fd(), LOCK_EX | LOCK_NB) };
+            if rc != 0 {
+                return Err(format!(
+                    "다른 빌드가 이미 실행 중입니다 ({}): .kbuild.lock 획득 실패",
+                    dir.display()
+                ));
+            }
+        }
+        Ok(Self { _file: f })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for DirLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn flock(fd: i32, operation: i32) -> i32;
+        }
+        const LOCK_UN: i32 = 8;
+        unsafe {
+            let _ = flock(self._file.as_raw_fd(), LOCK_UN);
+        }
+    }
+}
+
 fn run_full(argv: &[String]) -> i32 {
     let mut snap: Option<String> = None;
     let mut out: Option<String> = None;
@@ -3197,6 +3282,13 @@ fn run_full(argv: &[String]) -> i32 {
         eprintln!("klaw-build full: mkdir {out}: {e}");
         return 1;
     }
+    let _out_lock = match DirLock::try_acquire(&out_p) {
+        Ok(l) => l,
+        Err(msg) => {
+            eprintln!("klaw-build full: {msg}");
+            return 1;
+        }
+    };
     if date.is_empty() {
         if let Some(name) = snap_p.file_name().and_then(|s| s.to_str()) {
             let d: String = name.chars().filter(|c| c.is_ascii_digit()).collect();
@@ -3339,11 +3431,14 @@ fn run_full(argv: &[String]) -> i32 {
             let law_dir_d = raw_dirs[0].clone();
             let p_c = p.clone();
             let exe_d = exe.clone();
+            let date_d = date.clone();
             tasks.push(DagTask {
                 name: "ord_deleg".into(),
                 deps: vec![],
                 heavy: false,
-                run: Box::new(move |per_jobs| prepare_ordinance_delegations(&exe_d, &law_dir_d, &p_c, per_jobs.max(1) as usize)),
+                run: Box::new(move |per_jobs| {
+                    prepare_ordinance_delegations(&exe_d, &law_dir_d, &p_c, &date_d, per_jobs.max(1) as usize)
+                }),
             });
             Some(p.to_string_lossy().into_owned())
         } else {
@@ -3505,7 +3600,7 @@ fn run_full(argv: &[String]) -> i32 {
     rc
 }
 
-fn prepare_ordinance_delegations(exe: &Path, law_dir: &str, out_jsonl: &Path, jobs: usize) -> i32 {
+fn prepare_ordinance_delegations(exe: &Path, law_dir: &str, out_jsonl: &Path, basis_date: &str, jobs: usize) -> i32 {
     let files = xml_files(law_dir);
     if files.is_empty() {
         let _ = write_bytes(out_jsonl, b"");
@@ -3521,8 +3616,10 @@ fn prepare_ordinance_delegations(exe: &Path, law_dir: &str, out_jsonl: &Path, jo
     let list_body: String = files.iter().map(|f| format!("{f}\n")).collect();
     if let Err(e) = write_bytes(&list_p, list_body.as_bytes()) {
         eprintln!("ord_deleg: list write: {e}");
+        let _ = fs::remove_dir_all(&tmp);
         return 1;
     }
+    let raw_laws_p = tmp.join("raw_laws.jsonl");
     let laws_p = tmp.join("laws.jsonl");
     let bdir = exe.parent().unwrap_or_else(|| Path::new("."));
     let xml_bin = bdir.join("klaw-xml");
@@ -3535,30 +3632,92 @@ fn prepare_ordinance_delegations(exe: &Path, law_dir: &str, out_jsonl: &Path, jo
         Ok(c) => c,
         Err(e) => {
             eprintln!("ord_deleg: klaw-xml spawn: {e}");
+            let _ = fs::remove_dir_all(&tmp);
             return 1;
         }
     };
-    let Some(stdout) = child.stdout.take() else { return 1 };
-    let mut lw = match fs::File::create(&laws_p).map(BufWriter::new) {
+    let Some(stdout) = child.stdout.take() else {
+        let _ = fs::remove_dir_all(&tmp);
+        return 1;
+    };
+    let mut rlw = match fs::File::create(&raw_laws_p).map(BufWriter::new) {
         Ok(w) => w,
         Err(e) => {
-            eprintln!("ord_deleg: laws.jsonl create: {e}");
+            eprintln!("ord_deleg: raw_laws.jsonl create: {e}");
+            let _ = fs::remove_dir_all(&tmp);
             return 1;
         }
     };
+    // 동일 kind:id 중 최신 판본만 남기기 위해 raw_laws.jsonl 에 흘려 기록하고 오프셋만 보관한다 (#411).
+    let mut offset: u64 = 0;
+    let mut best_by_key: IndexMap<String, (EditionRank, u64, usize)> = IndexMap::new();
+    let mut no_id_spans: Vec<(u64, usize)> = Vec::new();
     for line in BufReader::new(stdout).lines().map_while(Result::ok) {
         let Ok(row) = serde_json::from_str::<Value>(&line) else { continue };
         let Some(law) = row.get("law") else { continue };
         if law.is_null() { continue; }
-        let _ = writeln!(lw, "{law}");
+        let file = row.get("file").and_then(|x| x.as_str()).unwrap_or("");
+        let law_str = law.to_string();
+        let bytes = law_str.as_bytes();
+        if rlw.write_all(bytes).is_err() || rlw.write_all(b"\n").is_err() {
+            let _ = fs::remove_dir_all(&tmp);
+            return 1;
+        }
+        let span = (offset, bytes.len());
+        offset += bytes.len() as u64 + 1;
+        let idv = law.get("id");
+        if truthy(idv) {
+            let dkey = dedup_key(law);
+            let rank = edition_rank(law, file, true, basis_date);
+            match best_by_key.get(&dkey) {
+                Some((prev_rank, _, _)) if prev_rank >= &rank => {}
+                _ => {
+                    best_by_key.insert(dkey, (rank, span.0, span.1));
+                }
+            }
+        } else {
+            no_id_spans.push(span);
+        }
     }
-    let _ = lw.flush();
+    let _ = rlw.flush();
+    drop(rlw);
     let st_xml = child.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
     if st_xml != 0 {
         eprintln!("ord_deleg: klaw-xml exit {st_xml}");
         let _ = fs::remove_dir_all(&tmp);
         return st_xml;
     }
+    let mut rf = match fs::File::open(&raw_laws_p) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("ord_deleg: raw_laws.jsonl open: {e}");
+            let _ = fs::remove_dir_all(&tmp);
+            return 1;
+        }
+    };
+    let mut lw = match fs::File::create(&laws_p).map(BufWriter::new) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("ord_deleg: laws.jsonl create: {e}");
+            let _ = fs::remove_dir_all(&tmp);
+            return 1;
+        }
+    };
+    let mut spans: Vec<(u64, usize)> = best_by_key.values().map(|(_, off, len)| (*off, *len)).collect();
+    spans.extend(no_id_spans);
+    spans.sort_unstable_by_key(|(off, _)| *off);
+    for (off, len) in spans {
+        let Ok(buf) = read_at(&mut rf, off, len) else {
+            let _ = fs::remove_dir_all(&tmp);
+            return 1;
+        };
+        if lw.write_all(&buf).is_err() || lw.write_all(b"\n").is_err() {
+            let _ = fs::remove_dir_all(&tmp);
+            return 1;
+        }
+    }
+    let _ = lw.flush();
+    drop(lw);
     let st_sem = Command::new(&sem_bin)
         .args([
             "ord-deleg",
@@ -3868,9 +4027,15 @@ mod tests {
         assert_eq!(dedup_key(&old_law), "법률:001234");
         assert_eq!(dedup_key(&admrul), "훈령:001234");
         assert_ne!(dedup_key(&old_law), dedup_key(&admrul));
-        assert!(edition_rank(&new_law, "/a/200001.xml") > edition_rank(&old_law, "/a/200002.xml"));
+        assert!(
+            edition_rank(&new_law, "/a/200001.xml", true, "")
+                > edition_rank(&old_law, "/a/200002.xml", true, "")
+        );
         // 동일 시행일·공포일이면 MST 번호가 큰 쪽이 최신
-        assert!(edition_rank(&old_law, "/a/200002.xml") > edition_rank(&old_law, "/a/200001.xml"));
+        assert!(
+            edition_rank(&old_law, "/a/200002.xml", true, "")
+                > edition_rank(&old_law, "/a/200001.xml", true, "")
+        );
     }
 
     #[test]
@@ -4020,5 +4185,77 @@ mod tests {
             .collect();
         assert_eq!(sem_dirs.len(), 2, "최신 2개 버전만 유지되어야 함");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edition_rank_prefers_raw_and_in_effect_edition() {
+        // raw 가 context 보다 우선해야 함
+        let r_raw = edition_rank_parts(true, "20250101", None, "100.xml", "20261214");
+        let r_ctx = edition_rank_parts(false, "20260101", None, "200.xml", "20261214");
+        assert!(r_raw > r_ctx);
+
+        // 기준일(20261214) 이하 현행 판본이 기준일 이후 미래 시행 예정본보다 우선해야 함
+        let r_cur = edition_rank_parts(true, "20260101", None, "100.xml", "20261214");
+        let r_fut = edition_rank_parts(true, "20270601", None, "999.xml", "20261214");
+        assert!(r_cur > r_fut);
+
+        // 모두 기준일 이하이면 시행일·공포일·mst 최신본 우선
+        let r_old = edition_rank_parts(true, "20240101", None, "100.xml", "20261214");
+        assert!(r_cur > r_old);
+    }
+
+    #[test]
+    fn merge_ordin_preserves_schema_version_and_dedups_parse_failed_count() {
+        let dir = mk_temp_dir("merge_ordin_schema");
+        fs::create_dir_all(dir.join("p00")).unwrap();
+        fs::create_dir_all(dir.join("p01")).unwrap();
+        let s0 = json!({
+            "laws": 10,
+            "law_articles": {"L1": 5},
+            "parse_failed": ["ctx_bad.xml"],
+            "parse_failed_count": 1,
+            "duplicate_skipped": [],
+            "duplicate_skipped_count": 0
+        });
+        let s1 = json!({
+            "laws": 10,
+            "law_articles": {"L2": 7},
+            "parse_failed": ["ctx_bad.xml", "ord_bad.xml"],
+            "parse_failed_count": 2,
+            "duplicate_skipped": [],
+            "duplicate_skipped_count": 0
+        });
+        fs::write(dir.join("p00/summary.json"), s0.to_string()).unwrap();
+        fs::write(dir.join("p01/summary.json"), s1.to_string()).unwrap();
+        let c0 = json!({"units": 10, "parsed": 8, "coverage": 0.8, "conflict_group_schema": 2});
+        let c1 = json!({"units": 10, "parsed": 6, "coverage": 0.6, "conflict_group_schema": 2});
+        fs::write(dir.join("p00/coverage.json"), c0.to_string()).unwrap();
+        fs::write(dir.join("p01/coverage.json"), c1.to_string()).unwrap();
+
+        merge_ordin_summaries(&dir, &["p00".into(), "p01".into()]).unwrap();
+        let s = read_json(&dir.join("summary.json")).unwrap();
+        assert_eq!(s["parse_failed_count"], 2);
+        let c = read_json(&dir.join("coverage.json")).unwrap();
+        assert_eq!(c["conflict_group_schema"], 2);
+        assert_eq!(c["units"], 20);
+        assert_eq!(c["parsed"], 14);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dir_lock_blocks_concurrent_acquire() {
+        let dir = mk_temp_dir("dir_lock");
+        let l1 = DirLock::try_acquire(&dir).unwrap();
+        #[cfg(unix)]
+        assert!(DirLock::try_acquire(&dir).is_err());
+        drop(l1);
+        let _l2 = DirLock::try_acquire(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ymd_normalizes_fullwidth_digits_to_ascii() {
+        assert_eq!(ymd("２０２６-１２-１４"), "20261214");
+        assert_eq!(ymd("20261214").len(), 8);
     }
 }
