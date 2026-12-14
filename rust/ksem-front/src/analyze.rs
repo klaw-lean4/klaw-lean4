@@ -18,8 +18,18 @@ static DEF_RX: LazyLock<Regex> = LazyLock::new(|| {
 static ITEM_END_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:다|것)\.?$"));
 static DELETED_ONLY_RX: LazyLock<Regex> =
     LazyLock::new(|| py::re_full(r"(?:\(\s*)?삭\s*제(?:\s*[,<〈＜\[][^\n]*)?\s*\)?\.?\s*"));
-static HEADING_RX: LazyLock<Regex> =
-    LazyLock::new(|| py::re_full(r"제\s*\d+\s*(?:편|장|절|관)(?:\s*의\s*\d+)?(?:\s+[^.。]+)?"));
+static HEADING_RX: LazyLock<Regex> = LazyLock::new(|| {
+    py::re_full(concat!(
+        r"(?:제\s*\d+\s*(?:편|장|절|관)(?:\s*의\s*\d+)?(?:\s+[^.。]+)?",
+        r"|일반규정|최종규정|총칙|보칙|벌칙|부칙|전문|서문|정의",
+        r"|재판관[^.。]*(?:반대의견|별개의견|보충의견|별도의견|소수의견)(?:\([^)]*\))?)"
+    ))
+});
+static ITEM_TRAIL_CONJ_RX: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?:[,;]\s*|\s+)(?:또는|및|혹은|그리고)\s*$"));
+static INLINE_ITEM_MARK_RX: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?:^|\s+)(?:(?:\d{1,2}|[가-하])\.\s*(?=\S)|\((?:[a-z가-하]|\d{1,2})\)\s+|[a-z]\)\s+)")
+});
 static PRED_NOUN_RX: LazyLock<Regex> = LazyLock::new(|| re(r"^[가-힣ㆍ·]{2,}$"));
 static PRED_STEM_RX: LazyLock<Regex> = LazyLock::new(|| re(r"^[가-힣ㆍ·]{2,}(?:하|되)?$"));
 static NOT_PRED_NOUN_RX: LazyLock<Regex> = LazyLock::new(|| {
@@ -219,6 +229,47 @@ fn analyze_clause_with(clause: &str, nouns: &HashSet<String>) -> (bool, V) {
             let ir = dict! {"mod" => V::s("HEADING"), "text" => V::s(clause)};
             return (true, with(&base, vec![("rule", V::s("heading")), ("mod", V::s("HEADING")), ("readings", V::i(1)), ("ir", V::List(vec![ir]))]));
         }
+        // 인라인 번호 목록(예: "1. ... 2. ...", "가. ... 나. ...", "(a) ... (b) ...")은 각 항목을 ITEM 문법으로 검증한다.
+        // clean()이 맨 앞 "1."/"가."을 이미 떼어냈을 수 있으므로 marks[0].0 > 0이면 앞 조각도 첫 항목으로 포함한다.
+        let marks: Vec<(usize, usize)> = INLINE_ITEM_MARK_RX
+            .find_iter(clause)
+            .filter_map(|m| m.ok().map(|m| (m.start(), m.end())))
+            .collect();
+        if !marks.is_empty() {
+            let mut spans: Vec<(usize, usize)> = Vec::with_capacity(marks.len() + 1);
+            if marks[0].0 > 0 {
+                spans.push((0, marks[0].0));
+            }
+            for idx in 0..marks.len() {
+                let start = marks[idx].1;
+                let end = if idx + 1 < marks.len() { marks[idx + 1].0 } else { clause.len() };
+                spans.push((start, end));
+            }
+            if spans.len() >= 2 || (spans.len() == 1 && marks[0].0 == 0) {
+                let mut item_irs = Vec::new();
+                let mut all_ok = true;
+                for (start, end) in spans {
+                    let part = strip(&clause[start..end]);
+                    if part.is_empty() {
+                        continue;
+                    }
+                    let (ok, mut v) = analyze_item_inner(part, nouns);
+                    if !ok {
+                        all_ok = false;
+                        break;
+                    }
+                    if let V::Dict(ref mut kvs) = v {
+                        if let Some((_, ir_v)) = kvs.iter().find(|(k, _)| k == "ir") {
+                            item_irs.push(ir_v.clone());
+                        }
+                    }
+                }
+                if all_ok && !item_irs.is_empty() {
+                    let ir = dict! {"mod" => V::s("ITEMS"), "items" => V::List(item_irs)};
+                    return (true, with(&base, vec![("rule", V::s("inline_items")), ("mod", V::s("ITEMS")), ("readings", V::i(1)), ("ir", V::List(vec![ir]))]));
+                }
+            }
+        }
         let tail = sp.last().copied().unwrap_or("");
         return (false, with(&base, vec![("reason", V::s("unknownPredicate")), ("tail", V::s(tail))]));
     };
@@ -236,7 +287,7 @@ fn analyze_clause_with(clause: &str, nouns: &HashSet<String>) -> (bool, V) {
         return (true, with(&base, vec![("rule", V::s(p.rule)), ("readings", V::i(1)), ("ir", V::List(vec![ir]))]));
     }
     let (words, verb) = pred_coord(split_ws(&p.pre), &p.verb);
-    if words.len() > 60 {
+    if words.len() > 90 {
         return (false, with(&base, vec![("rule", V::s(p.rule)), ("reason", V::s("tooLong")), ("words", V::i(words.len() as i64))]));
     }
     let lat = lattice(&words, nouns);
@@ -445,8 +496,9 @@ fn analyze_item_inner(s: &str, nouns: &HashSet<String>) -> (bool, V) {
     if py::is_match(&ITEM_END_RX, s) && lex_pred(&lex_refs(s, None).s).is_some() {
         return analyze_clause_with(s.trim_end_matches('.'), nouns);
     }
+    let s_clean = py::sub(&ITEM_TRAIL_CONJ_RX, s.trim_end_matches(['.', ';', ',', ' ']), "", 1);
     let mut arith = Vec::new();
-    let lx = lex_refs(s.trim_end_matches(['.', ';', ',', ' ']), Some(&mut arith));
+    let lx = lex_refs(&s_clean, Some(&mut arith));
     let ax = arith_of(s, &lx.s, &arith);
     let refs = V::strs(&lx.refs);
     let words = split_ws(&lx.s);
@@ -465,7 +517,7 @@ fn analyze_item_inner(s: &str, nouns: &HashSet<String>) -> (bool, V) {
         let ir = dict! {"mod" => V::s("ITEM"), "np" => V::s(""), "refs" => refs.clone()};
         return (true, dict! {"rule" => V::s("refOnly"), "readings" => V::i(1), "ir" => V::List(vec![ir]), "refs" => refs});
     }
-    if words.len() > 60 {
+    if words.len() > 90 {
         return (false, withax(vec![("reason", V::s("tooLong")), ("refs", refs)], vec![]));
     }
     let lat = lattice(&words, nouns);
@@ -607,6 +659,18 @@ mod tests {
             "대통령의 국민투표부의행위는 자유재량행위이지만, 헌법의 한계를 준수하여야 한다.",
             "청구인이 행정심판을 청구하였으나, 위원회는 이를 기각하였다.",
             "이 사건 처분은 위법·부당함.",
+            "피고인들은 각 무죄.",
+            "법령의 규정에 따라 처분을 취소한 사례.",
+            "청구인은 기한 내에 자료를 제출할 것.",
+            "그리고 이 규정은 당사국에 적용한다.",
+            "및 제12조부터 제14조까지에서 규정한 사항 외에 필요한 사항은 경찰청장이 정한다.",
+            "직권으로 또는 협회의 제안을 검토한 결과 필요성이 인정되는 경우에는 정비를 요청할 수 있다.",
+            "야간이나 또는 가시도가 감소된 때에는 식별표장은 조명될 수 있다.",
+            "제19조제1항제1호 및 같은 조 제2항부터 제4항까지 및 제8항을 준용한다.",
+            "1. 근무방법 등을 표준화하여 수행 2. 교육훈련의 강화 및 비번활동의 최소화",
+            "<단서조항 삭제 2015.9.30.>",
+            "재판관 김○○의 반대의견",
+            "최종규정",
         ];
         for s in clauses {
             let out = analyze_text(s, false);
@@ -618,6 +682,7 @@ mod tests {
             "주식의 분할 또는 병합",
             "제11조제1항에 따라 주파수할당을 받은 자가 그 대가를 내지 아니한 경우",
             "세부품명 기준으로 거래정지를 2회 이상 받았거나 또는 최근 2년간 거래정지를 4회 이상 받은 경우",
+            "체약국의 영역 내에 있는 선박, 또는",
         ];
         for it in items {
             let (ok, res) = analyze_item(it);
