@@ -2973,15 +2973,15 @@ def stage_emit(b):
 
 def stage_tables(b):
     """[4b tax] 누진 구간표, [4c equiv] 세율표 함수 동치, [4d cap] 위임 한도, [4f surch] 과징금 산정 사슬(#224),
-    [4e mirror] 대응, [4f amend] 개정 영향, [4e quorum] 특칙·원칙 비율 요건, 위임 근거 대조(#205), [4f limit] 공소시효 표와 법정형(#210)."""
+    [4e mirror] 대응, [4f amend] 개정 영향, [4e quorum] 특칙·원칙 비율 요건, [4f hours] 근로시간 상한·연장 허용, 위임 근거 대조(#205), [4f limit] 공소시효 표와 법정형(#210)."""
     if b.doc:  # 법률 ↔ 시행령 표 대조는 법령 빌드의 일이다. 출력 파일만 비워 둔다(증분 판정 _outputs_ready)
-        for fn in ("brackets.jsonl", "equiv.jsonl", "caps.jsonl", "surcharges.jsonl", "amend_impact.jsonl", "quorum.jsonl", "limitation.jsonl"):
+        for fn in ("brackets.jsonl", "equiv.jsonl", "caps.jsonl", "surcharges.jsonl", "amend_impact.jsonl", "quorum.jsonl", "hours.jsonl", "limitation.jsonl"):
             dump_jsonl(b.path(fn), [])
         return
-    import ktax, kequiv, kcap, kmirror, kamend_impact, kquorum, kdeleg, ksurch, klimit
+    import ktax, kequiv, kcap, kmirror, kamend_impact, kquorum, kdeleg, ksurch, khours, klimit
     laws, wif = b.laws, (None if b.a.no_lean else write_if_changed)
     if "tables" in b.rust:
-        return _tables_rust(b, kcap, kdeleg, ksurch, kquorum, klimit, wif)
+        return _tables_rust(b, kcap, kdeleg, ksurch, kquorum, khours, klimit, wif)
     tabs, tmods, tst = ktax.run(laws, b.out, wif)
     b.mods += tmods
     eqs, emods = kequiv.run(tabs, b.out, wif)
@@ -3014,6 +3014,9 @@ def stage_tables(b):
     qrel = Counter(p["relation"] for p in qps)
     print(f"[4e quorum] 특칙·원칙 비율 요건 {len(qps)}짝 대조: " + ", ".join(f"{k} {qrel[k]}" for k in ("same", "wider", "narrower", "apart"))
           + (" (읽지 못함: " + ", ".join(f"{k} {v}" for k, v in sorted(qwhy.items()) if k != "outOfScope") + f"; 범위 밖 {qwhy['outOfScope']})" if qwhy else ""))
+    _, hps, hmods, hst = khours.run(laws, b.out, wif, b.a.date or path_date(b.a.raw), b.all_files)
+    b.mods += hmods
+    print(khours.summary_line(hst))
     tg = Counter(f"{f['grade']}/{f['kind']}" for t in tabs for f in t["faults"])
     print(f"[4b tax] 누진 구간표 {tst['tables']}개 중 {tst['read']}개 형식화 ({tst['rows']}행, 못 읽은 행 {tst['row_failed']}), "
           f"결함 {tst['faults']}" + (": " + ", ".join(f"{k} {v}" for k, v in sorted(tg.items())) if tg else ""))
@@ -3026,8 +3029,8 @@ def _fines(b, S, kfine):
     print(f"[7 fine] Rust(klaw-num)로 과태료 금액을 읽음")
     return [json.loads(x) for x in out.splitlines() if x.strip()]
 
-def _tables_rust(b, kcap, kdeleg, ksurch, kquorum, klimit, wif):
-    """stage_tables 를 klaw-tables(ktax·kequiv·kmirror, amend 로 kamend_impact)와 klaw-num caps(kcap), kdeleg·ksurch·klimit·kquorum 으로. b.mods 차례(tmods, emods, cmods, dmods, smods, lmods, mmods,
+def _tables_rust(b, kcap, kdeleg, ksurch, kquorum, khours, klimit, wif):
+    """stage_tables 를 klaw-tables(ktax·kequiv·kmirror, amend 로 kamend_impact)와 klaw-num caps(kcap), kdeleg·ksurch·klimit·kquorum·khours 으로. b.mods 차례(tmods, emods, cmods, dmods, smods, lmods, mmods,
     amods, qmods)와 출력 줄이 같다."""
     cmd = [b.rust["tables"]["klaw-tables"], "run", "--laws", _rust_laws_jsonl(b), "--out", b.out, "--jobs", _rust_jobs(b)]
     if b.a.no_lean:
@@ -3081,6 +3084,21 @@ def _tables_rust(b, kcap, kdeleg, ksurch, kquorum, klimit, wif):
     qrel = Counter(p["relation"] for p in qps)
     print(f"[4e quorum] 특칙·원칙 비율 요건 {len(qps)}짝 대조: " + ", ".join(f"{k} {qrel[k]}" for k in ("same", "wider", "narrower", "apart"))
           + (" (읽지 못함: " + ", ".join(f"{k} {v}" for k, v in sorted(qwhy.items()) if k != "outOfScope") + f"; 범위 밖 {qwhy['outOfScope']})" if qwhy else ""))
+    hf_p = os.path.join(b.out, ".hours_files.tmp")
+    with open(hf_p, "w", encoding="utf-8") as hfo:
+        for f in b.all_files:
+            hfo.write(f + "\n")
+    try:
+        hcmd = [b.rust["tables"]["klaw-tables"], "hours", "--laws", _rust_laws_jsonl(b), "--out", b.out,
+                "--date", b.a.date or path_date(b.a.raw), "--files-list", hf_p, "--jobs", _rust_jobs(b)]
+        if wif is None:
+            hcmd.append("--no-lean")
+        hm = json.loads(_rust_run(hcmd))
+    finally:
+        if os.path.exists(hf_p):
+            os.remove(hf_p)
+    b.mods += hm["mods"]
+    print(hm["line"])
     tst, tg = s["tax"], s["tax_grades"]
     print(f"[4b tax] 누진 구간표 {tst['tables']}개 중 {tst['read']}개 형식화 ({tst['rows']}행, 못 읽은 행 {tst['row_failed']}), "
           f"결함 {tst['faults']}" + (": " + ", ".join(f"{k} {v}" for k, v in tg) if tg else ""))

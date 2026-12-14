@@ -1,0 +1,1935 @@
+//! 근로시간 상한과 연장 허용 검사 (ksem/khours.py 포팅, #213).
+
+use crate::json::J;
+use crate::law::{units, Law};
+use crate::lean::{artlabel, lean_doc, write_if_changed};
+use crate::py::is_space;
+use crate::re::rx;
+use quick_xml::events::Event;
+use quick_xml::Reader;
+use regex::Regex;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::Path;
+use std::sync::OnceLock;
+
+const PERIODS_DW: [&str; 2] = ["day", "week"];
+
+fn lean_per(p: &str) -> &'static str {
+    match p {
+        "day" => ".day",
+        "week" => ".week",
+        "year" => ".year",
+        _ => ".day",
+    }
+}
+
+fn r_rate() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| rx(r"(1\s*일|1\s*주\s*간|1\s*주일|1\s*주|1\s*년|하루)\s*(?:에는|에|간에|동안)?\s*(?:총\s*)?(\d+)\s*시간"))
+}
+fn r_hours_unit() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| rx(r"(?:1\s*일|1\s*주(?:\s*간|일)?|1\s*개월|1\s*년|연간)\s*(?:에|간에|동안|당)?\s*(?:총\s*)?\d+\s*시간"))
+}
+fn r_hours_topic() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| rx(r"근로|근무|실습|작업|당직|훈련"))
+}
+fn r_tags() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| rx(r"<(?:개정|신설|전문개정|본조신설|제목개정)[^>]*>"))
+}
+fn r_hanja_paren() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| rx(r"\([^()가-힣]*\)"))
+}
+fn r_lead() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| rx(r"^\s*(?:제\d+조(?:의\d+)?(?:\([^)]*\))?\s*)?(?:[①-⑳]\s*)?(?:\d+\.\s*)?"))
+}
+fn r_ws() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| rx(r"\s+"))
+}
+fn r_prefilter() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| rx(r"시간|적용하지\s*아니한다|제외한다"))
+}
+fn r_ref() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| rx(r"제(\d+)조(?:의(\d+))?(?:제(\d+)항)?|제(\d+)항"))
+}
+
+fn per_of(raw: &str) -> Option<&'static str> {
+    let s: String = raw.chars().filter(|&c| !is_space(c)).collect();
+    match s.as_str() {
+        "1일" | "하루" => Some("day"),
+        "1주간" | "1주" | "1주일" => Some("week"),
+        "1년" => Some("year"),
+        _ => None,
+    }
+}
+
+fn clean(t: &str) -> String {
+    let t = r_tags().replace_all(t, " ");
+    let t = r_hanja_paren().replace_all(&t, "");
+    let t = r_lead().replace(&t, "");
+    r_ws().replace_all(&t, " ").trim().to_string()
+}
+
+fn rates(s: &str) -> Option<Vec<(String, Option<i64>)>> {
+    let mut out: Vec<(String, Option<i64>)> = Vec::new();
+    for m in r_rate().captures_iter(s) {
+        let p = per_of(&m[1])?;
+        if out.iter().any(|(k, _)| k == p) {
+            return None;
+        }
+        let v: i64 = m[2].parse().ok()?;
+        out.push((p.to_string(), Some(v * 60)));
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn per_setdefault(per: &mut Vec<(String, Option<i64>)>, key: &str, val: Option<i64>) {
+    if !per.iter().any(|(k, _)| k == key) {
+        per.push((key.to_string(), val));
+    }
+}
+
+fn per_get(per: &[(String, Option<i64>)], key: &str) -> Option<Option<i64>> {
+    per.iter().find(|(k, _)| k == key).map(|(_, v)| *v)
+}
+
+// ---------------------------------------------------------------- 적용 대상
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Scope {
+    age: (i64, Option<i64>),
+    atoms: Vec<String>,
+    ex_ages: Vec<(i64, Option<i64>)>,
+    ex_atoms: Vec<String>,
+}
+
+fn age_key(iv: &(i64, Option<i64>)) -> (i64, u8, i64) {
+    match iv.1 {
+        Some(h) => (iv.0, 0, h),
+        None => (iv.0, 1, 0),
+    }
+}
+
+fn atom_rules() -> &'static [(Regex, &'static str)] {
+    static R: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+    R.get_or_init(|| {
+        vec![
+            (rx(r"산후\s*1년이\s*지나지\s*아니한\s*여성"), "산후 1년 미경과 여성"),
+            (rx(r"임신\s*중(?:인|의)\s*여성"), "임신 중인 여성"),
+            (rx(r"유해하거나\s*위험한\s*작업"), "유해·위험 작업(산업안전보건법 제139조제1항)"),
+            (rx(r"상시\s*(\d+)\s*명\s*미만의\s*근로자를\s*사용하는"), "상시 {0}명 미만 사업장"),
+            (rx(r"항해당직근무를\s*하는\s*선원"), "항해당직 선원"),
+            (rx(r"단시간근로자"), "단시간근로자"),
+            (rx(r"직업교육훈련생"), "직업교육훈련생"),
+            (rx(r"수형자"), "수형자"),
+        ]
+    })
+}
+
+fn r_age2() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| rx(r"(\d+)\s*세\s*이상\s*(\d+)\s*세\s*미만"))
+}
+fn r_age_lt() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| rx(r"(\d+)\s*세\s*미만"))
+}
+fn r_age_ge() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| rx(r"(\d+)\s*세\s*이상"))
+}
+
+fn scope_of(s: &str) -> Scope {
+    let (mut lo, mut hi) = (0i64, None);
+    if let Some(m) = r_age2().captures(s) {
+        lo = m[1].parse().unwrap_or(0);
+        hi = m[2].parse().ok();
+    } else if let Some(m) = r_age_lt().captures(s) {
+        hi = m[1].parse().ok();
+    } else if let Some(m) = r_age_ge().captures(s) {
+        lo = m[1].parse().unwrap_or(0);
+    }
+    if s.contains("미성년자") && hi.is_none() {
+        hi = Some(19);
+    }
+    let mut atoms = BTreeSet::new();
+    for (r, name) in atom_rules() {
+        if let Some(m) = r.captures(s) {
+            if let Some(g1) = m.get(1) {
+                atoms.insert(name.replace("{0}", g1.as_str()));
+            } else {
+                atoms.insert((*name).to_string());
+            }
+        }
+    }
+    Scope {
+        age: (lo, hi),
+        atoms: atoms.into_iter().collect(),
+        ex_ages: Vec::new(),
+        ex_atoms: Vec::new(),
+    }
+}
+
+fn meet(a: &Scope, b: &Scope) -> Scope {
+    let lo = a.age.0.max(b.age.0);
+    let hi = match (a.age.1, b.age.1) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    };
+    let atoms: BTreeSet<String> = a.atoms.iter().chain(b.atoms.iter()).cloned().collect();
+    let mut ex_ages: Vec<(i64, Option<i64>)> = a.ex_ages.iter().chain(b.ex_ages.iter()).copied().collect();
+    ex_ages.sort_by_key(age_key);
+    ex_ages.dedup();
+    let ex_atoms: BTreeSet<String> = a.ex_atoms.iter().chain(b.ex_atoms.iter()).cloned().collect();
+    Scope {
+        age: (lo, hi),
+        atoms: atoms.into_iter().collect(),
+        ex_ages,
+        ex_atoms: ex_atoms.into_iter().collect(),
+    }
+}
+
+fn age_mem(iv: (i64, Option<i64>), x: i64) -> bool {
+    iv.0 <= x && iv.1.map_or(true, |h| x < h)
+}
+
+fn scope_mem(s: &Scope, age: i64, atoms: &[String]) -> bool {
+    age_mem(s.age, age)
+        && s.atoms.iter().all(|x| atoms.contains(x))
+        && !s.ex_ages.iter().any(|&e| age_mem(e, age))
+        && !s.ex_atoms.iter().any(|x| atoms.contains(x))
+}
+
+fn iv_sub(i: (i64, Option<i64>), j: (i64, Option<i64>)) -> bool {
+    j.0 <= i.0
+        && match j.1 {
+            None => true,
+            Some(jh) => i.1.map_or(false, |ih| ih <= jh),
+        }
+}
+
+fn iv_disj(i: (i64, Option<i64>), j: (i64, Option<i64>)) -> bool {
+    i.1.map_or(false, |ih| ih <= j.0) || j.1.map_or(false, |jh| jh <= i.0)
+}
+
+fn scope_psub(s: &Scope, g: &Scope) -> bool {
+    iv_sub(s.age, g.age) && g.atoms.iter().all(|x| s.atoms.contains(x))
+}
+
+fn scope_disj(a: &Scope, b: &Scope) -> bool {
+    iv_disj(a.age, b.age)
+        || b.ex_ages.iter().any(|&e| iv_sub(a.age, e))
+        || a.ex_ages.iter().any(|&e| iv_sub(b.age, e))
+        || b.ex_atoms.iter().any(|x| a.atoms.contains(x))
+        || a.ex_atoms.iter().any(|x| b.atoms.contains(x))
+}
+
+#[derive(Clone, Debug)]
+struct Witness {
+    age: i64,
+    atoms: Vec<String>,
+}
+
+fn witness(a: &Scope, b: &Scope) -> Option<Witness> {
+    let atoms: Vec<String> = a
+        .atoms
+        .iter()
+        .chain(b.atoms.iter())
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let lo = a.age.0.max(b.age.0);
+    let top = match (a.age.1, b.age.1) {
+        (Some(x), Some(y)) => x.min(y),
+        (Some(x), None) | (None, Some(x)) => x,
+        (None, None) => lo + 120,
+    };
+    for age in (lo..top).filter(|&x| x >= 15).chain((lo..top).filter(|&x| x < 15)) {
+        if scope_mem(a, age, &atoms) && scope_mem(b, age, &atoms) {
+            return Some(Witness { age, atoms });
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------- 문형
+fn act_of(s: &str) -> &'static str {
+    static R: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
+    let acts = R.get_or_init(|| {
+        vec![
+            ("현장실습 시간", rx(r"현장실습\s*시간")),
+            ("실습시간", rx(r"실습\s*시간")),
+            ("작업시간", rx(r"작업\s*시간")),
+            ("근로시간", rx(r"근로\s*시간")),
+        ]
+    });
+    for (name, r) in acts {
+        if r.is_match(s) {
+            return name;
+        }
+    }
+    "근로시간"
+}
+
+fn refs_in(s: &str, art: i64) -> Vec<(i64, i64)> {
+    let mut out = Vec::new();
+    for m in r_ref().captures_iter(s) {
+        if let Some(p) = m.get(4) {
+            out.push((art, p.as_str().parse().unwrap_or(0)));
+        } else {
+            let a1: i64 = m[1].parse().unwrap_or(0);
+            let a2: i64 = m.get(2).and_then(|x| x.as_str().parse().ok()).unwrap_or(0);
+            let p: i64 = m.get(3).and_then(|x| x.as_str().parse().ok()).unwrap_or(0);
+            out.push((a1 * 1000 + a2, p));
+        }
+    }
+    out
+}
+
+const REF_UNIT: &str = r"제\d+(?:조(?:의\d+)?(?:제\d+항)?|항)";
+const ART_UNIT: &str = r"제\d+조(?:의\d+)?(?:제\d+항)?";
+const RATE_UNIT_DW: &str = r"1\s*(?:일|주\s*간|주일|주)\s*(?:(?:에|간에)\s*)?\d+\s*시간";
+const RATE_UNIT_DWY: &str = r"1\s*(?:일|주\s*간|주일|주|년)\s*(?:(?:에|간에)\s*)?\d+\s*시간";
+const RATE_UNIT_CAP: &str = r"1\s*(?:일|주\s*간|주일|주|년)\s*(?:(?:에|간에)\s*)?(?:총\s*)?\d+\s*시간(?:\s*[을를])?";
+const RATE_UNIT_PROV: &str = r"1\s*(?:일|주\s*간|주일|주)\s*(?:(?:에|간에)\s*)?(?:총\s*)?\d+\s*시간(?:\s*이내)?";
+const SEP_RATE: &str = r"(?:,\s*|\s+)";
+const CAP_TAIL: &str = r"(?:[을를]\s*)?(?:초과하지\s*못한다|초과할\s*수\s*없다|초과하여\s*근로하게\s*해서는\s*아니\s*된다|초과하여\s*근로하게\s*할\s*수\s*없다|초과하지\s*아니할\s*것|이내로\s*한다|(?:으로|로)\s*한다)";
+
+fn r_override() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        rx(&format!(
+            r"({REF_UNIT}(?:(?:\s*(?:ㆍ|및|과|와)\s*|\s+){REF_UNIT})*)\s*(?:에도\s*불구하고|의\s*근로시간을\s*초과하여|의\s*근로시간을,)"
+        ))
+    })
+}
+
+#[derive(Clone, Debug)]
+struct RuleRec {
+    rule: String,
+    kind: String, // "excl" | "cap" | "allow" | "ext"
+    qty: Option<String>,
+    act: Option<String>,
+    scope: Option<Scope>,
+    per: Option<Vec<(String, Option<i64>)>>,
+    targets: Option<Vec<(i64, i64)>>,
+    ex_ages: Option<Vec<(i64, Option<i64>)>>,
+    ex_atoms: Option<Vec<String>>,
+    replace: Option<bool>,
+    cond: Option<String>,
+    overrides: Option<Vec<(i64, i64)>>,
+}
+
+impl RuleRec {
+    fn base(rule: &str, kind: &str) -> Self {
+        Self {
+            rule: rule.to_string(),
+            kind: kind.to_string(),
+            qty: None,
+            act: None,
+            scope: None,
+            per: None,
+            targets: None,
+            ex_ages: None,
+            ex_atoms: None,
+            replace: None,
+            cond: None,
+            overrides: None,
+        }
+    }
+}
+
+/// re.split(r"\s*(?:와|과)\s+(?=\d+세|임신|산후)", s)
+fn split_excl_parts(s: &str) -> Vec<&str> {
+    static R_SEP: OnceLock<Regex> = OnceLock::new();
+    static R_AHEAD: OnceLock<Regex> = OnceLock::new();
+    let r_sep = R_SEP.get_or_init(|| rx(r"\s*(?:와|과)\s+"));
+    let r_ahead = R_AHEAD.get_or_init(|| rx(r"^(?:\d+세|임신|산후)"));
+    let mut parts = Vec::new();
+    let mut last = 0;
+    for m in r_sep.find_iter(s) {
+        if r_ahead.is_match(&s[m.end()..]) {
+            parts.push(&s[last..m.start()]);
+            last = m.end();
+        }
+    }
+    parts.push(&s[last..]);
+    parts
+}
+
+fn rule_records(text: &str, art: i64, para: i64) -> Vec<RuleRec> {
+    let mut out = rule_records_inner(text, art, para);
+    let t = clean(text);
+    let mut ov = BTreeSet::new();
+    for m in r_override().captures_iter(&t) {
+        for r in refs_in(&m[1], art) {
+            ov.insert(r);
+        }
+    }
+    if !ov.is_empty() {
+        let ov_v: Vec<(i64, i64)> = ov.into_iter().collect();
+        for r in &mut out {
+            if r.kind == "allow" || r.kind == "ext" {
+                r.overrides = Some(ov_v.clone());
+            }
+        }
+    }
+    out
+}
+
+fn rule_records_inner(text: &str, art: i64, para: i64) -> Vec<RuleRec> {
+    static R_EXCL: OnceLock<Regex> = OnceLock::new();
+    static R_EXCL_RNG: OnceLock<Regex> = OnceLock::new();
+    static R_INLINE_EXCL: OnceLock<Regex> = OnceLock::new();
+    static R_OT_ZERO: OnceLock<Regex> = OnceLock::new();
+    static R_SINGLE: OnceLock<Regex> = OnceLock::new();
+    static R_REGIME: OnceLock<Regex> = OnceLock::new();
+    static R_REGIME_AVG1: OnceLock<Regex> = OnceLock::new();
+    static R_REGIME_AVG2: OnceLock<Regex> = OnceLock::new();
+    static R_59: OnceLock<Regex> = OnceLock::new();
+    static R_59_BIZ: OnceLock<Regex> = OnceLock::new();
+    static R_ADD: OnceLock<Regex> = OnceLock::new();
+    static R_ADD_SUBJ: OnceLock<Regex> = OnceLock::new();
+    static R_EXT_TARGET: OnceLock<Regex> = OnceLock::new();
+    static R_EXT_OPEN: OnceLock<Regex> = OnceLock::new();
+    static R_OT_SPLIT: OnceLock<Regex> = OnceLock::new();
+    static R_CAP: OnceLock<Regex> = OnceLock::new();
+    static R_OT_CAP: OnceLock<Regex> = OnceLock::new();
+    static R_PRE_TIME: OnceLock<Regex> = OnceLock::new();
+    static R_SUBJ: OnceLock<Regex> = OnceLock::new();
+    static R_SUBJ_LEAD: OnceLock<Regex> = OnceLock::new();
+    static R_OVER_CONTRACT: OnceLock<Regex> = OnceLock::new();
+    static R_OR_SPLIT: OnceLock<Regex> = OnceLock::new();
+    static R_PROV1: OnceLock<Regex> = OnceLock::new();
+    static R_PROV2: OnceLock<Regex> = OnceLock::new();
+
+    let t = clean(text);
+    let mut out = Vec::new();
+    let (main, prov) = match t.find("다만,") {
+        Some(i) => (&t[..i], &t[i + "다만,".len()..]),
+        None => (t.as_str(), ""),
+    };
+
+    // R-excl
+    let r_excl = R_EXCL.get_or_init(|| rx(r"^(.+?)(?:은|는)\s*(.+?)에\s*대(?:하여|해서)는\s*적용하지\s*아니한다"));
+    if let Some(m) = r_excl.captures(main) {
+        if r_ref().is_match(&m[1]) && !m[1].contains("근로시간") {
+            let mut ex_ages = Vec::new();
+            let mut ex_atoms = BTreeSet::new();
+            for ptxt in split_excl_parts(&m[2]) {
+                let s1 = scope_of(ptxt);
+                if s1.age != (0, None) {
+                    ex_ages.push(s1.age);
+                }
+                for a in s1.atoms {
+                    ex_atoms.insert(a);
+                }
+            }
+            if !ex_ages.is_empty() || !ex_atoms.is_empty() {
+                let r_rng = R_EXCL_RNG.get_or_init(|| rx(r"^제(\d+)항부터\s*제(\d+)항까지"));
+                let tg = if let Some(rng) = r_rng.captures(&m[1]) {
+                    let a: i64 = rng[1].parse().unwrap_or(0);
+                    let b: i64 = rng[2].parse().unwrap_or(0);
+                    (a..=b).map(|k| (art, k)).collect()
+                } else {
+                    refs_in(&m[1], art)
+                };
+                let mut rec = RuleRec::base("R-excl", "excl");
+                rec.targets = Some(tg);
+                rec.ex_ages = Some(ex_ages);
+                rec.ex_atoms = Some(ex_atoms.into_iter().collect());
+                out.push(rec);
+            }
+            return out;
+        }
+    }
+
+    // R-inline-excl
+    let r_inline = R_INLINE_EXCL.get_or_init(|| rx(r"대상\s*근로자의\s*범위\s*\(([^()]*?)는\s*제외한다\)"));
+    if let Some(m) = r_inline.captures(text) {
+        let s1 = scope_of(&m[1]);
+        let mut rec = RuleRec::base("R-inline-excl", "excl");
+        rec.targets = Some(vec![(art, para)]);
+        rec.ex_ages = Some(if s1.age != (0, None) { vec![s1.age] } else { vec![] });
+        rec.ex_atoms = Some(s1.atoms);
+        out.push(rec);
+        return out;
+    }
+
+    // R-ot-zero
+    let r_ot_zero = R_OT_ZERO.get_or_init(|| rx(r"([^.,]*?)에게\s*시간외근로를\s*하게\s*하여서는\s*아니\s*되"));
+    if let Some(m) = r_ot_zero.captures(main) {
+        let mut rec = RuleRec::base("R-ot-zero", "cap");
+        rec.qty = Some("over".into());
+        rec.act = Some("근로시간".into());
+        rec.scope = Some(scope_of(&m[1]));
+        rec.per = Some(vec![("day".into(), Some(0)), ("week".into(), Some(0))]);
+        out.push(rec);
+        return out;
+    }
+
+    // R-single
+    let r_single = R_SINGLE.get_or_init(|| {
+        rx(r"^(1\s*주\s*간|1\s*일)의\s*근로시간은\s*휴게시간을\s*제외하고\s*(\d+)\s*시간을\s*초과할\s*수\s*없다")
+    });
+    if let Some(m) = r_single.captures(main) {
+        let mut rec = RuleRec::base("R-single", "cap");
+        rec.qty = Some("total".into());
+        rec.act = Some("근로시간".into());
+        rec.scope = Some(scope_of(""));
+        let p = per_of(&m[1]).unwrap_or("week").to_string();
+        let v: i64 = m[2].parse().unwrap_or(0) * 60;
+        rec.per = Some(vec![(p, Some(v))]);
+        out.push(rec);
+        return out;
+    }
+
+    // R-regime
+    let r_regime = R_REGIME.get_or_init(|| {
+        rx(r"특정한\s*주의\s*근로시간은\s*(\d+)\s*시간을(?:,\s*특정한\s*날의\s*근로시간은\s*(\d+)\s*시간을)?\s*초과할\s*수\s*없다")
+    });
+    if let Some(m) = r_regime.captures(prov) {
+        if main.contains("초과하여 근로하게 할 수 있다") {
+            let mut per = vec![("week".into(), Some(m[1].parse::<i64>().unwrap_or(0) * 60))];
+            if let Some(d) = m.get(2) {
+                per.push(("day".into(), Some(d.as_str().parse::<i64>().unwrap_or(0) * 60)));
+            } else {
+                per.push(("day".into(), None));
+            }
+            let mut rec = RuleRec::base("R-regime", "allow");
+            rec.qty = Some("total".into());
+            rec.act = Some("근로시간".into());
+            rec.scope = Some(scope_of(""));
+            rec.per = Some(per);
+            out.push(rec);
+            return out;
+        }
+    }
+
+    // R-regime-avg
+    let r_avg1 = R_REGIME_AVG1.get_or_init(|| rx(r"정산기간을\s*평균하여"));
+    let r_avg2 = R_REGIME_AVG2
+        .get_or_init(|| rx(r"1\s*주\s*간에\s*제50조제1항의\s*근로시간을.*초과하여\s*근로하게\s*할\s*수\s*있다"));
+    if r_avg1.is_match(main) && r_avg2.is_match(main) {
+        let mut rec = RuleRec::base("R-regime-avg", "allow");
+        rec.qty = Some("total".into());
+        rec.act = Some("근로시간".into());
+        rec.scope = Some(scope_of(""));
+        rec.per = Some(vec![("week".into(), None), ("day".into(), None)]);
+        out.push(rec);
+        return out;
+    }
+
+    // R-59
+    let r_59 = R_59.get_or_init(|| {
+        rx(r"(제\d+조(?:의\d+)?제\d+항)에\s*따른\s*주\s*\d+\s*시간을\s*초과하여\s*연장근로를\s*하게\s*(?:하|할)")
+    });
+    if let Some(m) = r_59.captures(main) {
+        let mut sc = scope_of("");
+        let r_biz = R_59_BIZ.get_or_init(|| rx(r"다음\s*각\s*호의\s*어느\s*하나에\s*해당하는\s*사업"));
+        if r_biz.is_match(main) {
+            sc.atoms = vec![format!("제{}조제{}항 각 호 사업", art / 1000, para)];
+        }
+        let mut rec = RuleRec::base("R-59", "ext");
+        rec.qty = Some("total".into());
+        rec.act = Some("근로시간".into());
+        rec.scope = Some(sc);
+        rec.per = Some(vec![("week".into(), None), ("day".into(), None)]);
+        rec.targets = Some(refs_in(&m[1], art));
+        out.push(rec);
+        return out;
+    }
+
+    // R-add
+    let r_add = R_ADD.get_or_init(|| {
+        rx(r"(제\d+항(?:(?:\s*(?:또는|및|과|와)\s*|\s+)제\d+항)*)\s*에\s*따라\s*연장된\s*근로시간에\s*더하여\s*(.+?)[을를]\s*초과하지\s*아니하는\s*범위에서\s*근로시간을\s*연장할\s*수\s*있다")
+    });
+    if let Some(m) = r_add.captures(main) {
+        if let Some(r) = rates(&m[2]) {
+            let r_subj = R_ADD_SUBJ.get_or_init(|| rx(r"^(.*?)(?:는|은)\s"));
+            let subj = r_subj.captures(main).map(|c| c[1].to_string()).unwrap_or_default();
+            let mut rec = RuleRec::base("R-add", "ext");
+            rec.qty = Some("total".into());
+            rec.act = Some("근로시간".into());
+            rec.scope = Some(scope_of(&subj));
+            rec.per = Some(r);
+            rec.targets = Some(refs_in(&m[1], art));
+            out.push(rec);
+            return out;
+        }
+    }
+
+    // R-ext-target
+    let r_ext_target = R_EXT_TARGET.get_or_init(|| {
+        rx(&format!(
+            r"({RATE_UNIT_DW}(?:{SEP_RATE}{RATE_UNIT_DW})*)\s*[을를]\s*(?:한도로|초과하지\s*아니하는\s*범위에서)\s*({ART_UNIT}(?:(?:\s*(?:및|과|와|또는)\s*|\s+){ART_UNIT})*)\s*의\s*근로시간을\s*연장할\s*수\s*있"
+        ))
+    });
+    let mut found = false;
+    for m in r_ext_target.captures_iter(main) {
+        if let Some(mut r) = rates(&m[1]) {
+            for p in PERIODS_DW {
+                per_setdefault(&mut r, p, None);
+            }
+            let mut rec = RuleRec::base("R-ext-target", "ext");
+            rec.qty = Some("total".into());
+            rec.act = Some("근로시간".into());
+            rec.scope = Some(scope_of(""));
+            rec.per = Some(r);
+            rec.targets = Some(refs_in(&m[2], art));
+            out.push(rec);
+            found = true;
+        }
+    }
+    if found {
+        return out;
+    }
+
+    // R-ext-open
+    let r_ext_open = R_EXT_OPEN.get_or_init(|| {
+        rx(&format!(
+            r"({REF_UNIT}(?:(?:\s*(?:및|과|와|또는)\s*|\s+){REF_UNIT})*)\s*의\s*근로시간을\s*연장할\s*수\s*있다"
+        ))
+    });
+    if let Some(m) = r_ext_open.captures(main) {
+        if !r_rate().is_match(main) {
+            let mut rec = RuleRec::base("R-ext-open", "ext");
+            rec.qty = Some("total".into());
+            rec.act = Some("근로시간".into());
+            rec.scope = Some(scope_of(""));
+            rec.per = Some(vec![("week".into(), None), ("day".into(), None)]);
+            rec.targets = Some(refs_in(&m[1], art));
+            out.push(rec);
+            return out;
+        }
+    }
+
+    // R-ot-split
+    let r_ot_split = R_OT_SPLIT.get_or_init(|| {
+        rx(r"(제\d+항)에도\s*불구하고\s*(.+?)에게\s*(.+?)의\s*범위에서,\s*그\s*밖의\s*선원에게는\s*(.+?)의\s*범위에서\s*시간외근로를\s*명할\s*수\s*있다")
+    });
+    if let Some(m) = r_ot_split.captures(main) {
+        if let (Some(mut r1), Some(mut r2)) = (rates(&m[3]), rates(&m[4])) {
+            let s1 = scope_of(&m[2]);
+            let mut s2 = scope_of("");
+            s2.ex_atoms = s1.atoms.clone();
+            let tgs = refs_in(&m[1], art);
+            for (sc, rr) in [(s1, &mut r1), (s2, &mut r2)] {
+                for p in PERIODS_DW {
+                    per_setdefault(rr, p, None);
+                }
+                let mut rec = RuleRec::base("R-ot-split", "ext");
+                rec.qty = Some("total".into());
+                rec.act = Some("근로시간".into());
+                rec.scope = Some(sc);
+                rec.per = Some(rr.clone());
+                rec.targets = Some(tgs.clone());
+                rec.replace = Some(true);
+                out.push(rec);
+            }
+            return out;
+        }
+    }
+
+    // R-cap / R-ot-cap (+ R-ext-self)
+    let r_cap = R_CAP.get_or_init(|| rx(&format!(r"({RATE_UNIT_CAP}(?:{SEP_RATE}{RATE_UNIT_CAP})*)\s*{CAP_TAIL}")));
+    let r_ot_cap = R_OT_CAP.get_or_init(|| {
+        rx(&format!(
+            r"({RATE_UNIT_DWY}(?:{SEP_RATE}{RATE_UNIT_DWY})*)\s*[을를]\s*초과하는\s*시간외근로를\s*시키지\s*못한다"
+        ))
+    });
+    let ot = r_ot_cap.captures(main);
+    let m = r_cap.captures(main);
+    let is_ot = ot.is_some();
+    if let Some(mm) = ot.or(m) {
+        let mut r = rates(&mm[1]);
+        let m0 = mm.get(0).unwrap();
+        let pre = &main[..m0.start()];
+        let r_pre_time = R_PRE_TIME.get_or_init(|| rx(r"(?:근로|실습|작업)\s*시간은"));
+        if r.is_some() && !(is_ot || r_pre_time.is_match(pre) || m0.as_str().contains("근로하게")) {
+            r = None;
+        }
+        if let Some(r) = r {
+            let r_subj = R_SUBJ.get_or_init(|| rx(r"(.*?)(?:의\s*(?:근로|실습|현장실습\s*|작업)?시간은|에게는|에\s*대하여는)\s"));
+            let r_lead_subj = R_SUBJ_LEAD.get_or_init(|| rx(r"^\s*(?:사용자|사업주|선박소유자)는\s*"));
+            let subj0 = r_subj.captures(pre).map(|c| c[1].to_string()).unwrap_or_else(|| pre.to_string());
+            let subj = r_lead_subj.replace(&subj0, "").into_owned();
+            let r_over_c = R_OVER_CONTRACT.get_or_init(|| rx(r"소정근로시간을\s*초과하여"));
+            let qty = if r_over_c.is_match(&t) {
+                "over_contract"
+            } else if is_ot {
+                "over"
+            } else {
+                "total"
+            };
+            let mut subjs: Vec<String> = vec![subj.clone()];
+            if subj.contains(" 또는 ") {
+                let r_or = R_OR_SPLIT.get_or_init(|| rx(r"\s+또는\s+"));
+                let parts: Vec<String> = r_or.split(&subj).map(|x| x.to_string()).collect();
+                let uniq: HashSet<String> = parts.iter().map(|x| scope_json(&scope_of(x)).dumps()).collect();
+                if uniq.len() == parts.len() {
+                    subjs = parts;
+                }
+            }
+            let act_src = format!("{pre}{}", m0.as_str());
+            let act = act_of(&act_src);
+            for s0 in &subjs {
+                let mut rec = RuleRec::base(if is_ot { "R-ot-cap" } else { "R-cap" }, "cap");
+                rec.qty = Some(qty.into());
+                rec.act = Some(act.into());
+                rec.scope = Some(scope_of(s0));
+                rec.per = Some(r.clone());
+                out.push(rec);
+            }
+            let r_p1 = R_PROV1.get_or_init(|| {
+                rx(&format!(
+                    r"({RATE_UNIT_PROV}(?:{SEP_RATE}{RATE_UNIT_PROV})*)(?:\s*에서)?\s*(?:[을를]\s*한도로|이내에서)\s*(?:근로시간을\s*)?연장"
+                ))
+            });
+            let r_p2 = R_PROV2.get_or_init(|| {
+                rx(&format!(
+                    r"({RATE_UNIT_PROV}(?:{SEP_RATE}{RATE_UNIT_PROV})*)\s*[을를]\s*한도로\s*근로시간을\s*연장"
+                ))
+            });
+            if let Some(pm) = r_p1.captures(prov).or_else(|| r_p2.captures(prov)) {
+                let mut rr: Vec<(String, Option<i64>)> = Vec::new();
+                for x in r_rate().captures_iter(&pm[1]) {
+                    if let Some(p) = per_of(&x[1]) {
+                        let v = x[2].parse::<i64>().unwrap_or(0) * 60;
+                        if let Some(slot) = rr.iter_mut().find(|(k, _)| k == p) {
+                            slot.1 = Some(v);
+                        } else {
+                            rr.push((p.to_string(), Some(v)));
+                        }
+                    }
+                }
+                if !rr.is_empty() {
+                    for p in PERIODS_DW {
+                        per_setdefault(&mut rr, p, None);
+                    }
+                    for s0 in &subjs {
+                        let mut rec = RuleRec::base("R-ext-self", "ext");
+                        rec.qty = Some("total".into());
+                        rec.act = Some(act.into());
+                        rec.scope = Some(scope_of(s0));
+                        rec.per = Some(rr.clone());
+                        rec.targets = Some(vec![(art, para)]);
+                        rec.cond = Some("합의".into());
+                        out.push(rec);
+                    }
+                }
+            }
+            return out;
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- 효력 기한 (#214)
+fn r_expiry() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        rx(&format!(
+            r"({ART_UNIT}(?:\s*(?:및|ㆍ|,)\s*{REF_UNIT})*)의?\s*개정규정은\s*(\d{{4}})년\s*(\d{{1,2}})월\s*(\d{{1,2}})일까지\s*(?:효력을\s*가진다|유효하다)"
+        ))
+    })
+}
+fn r_amend_date() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| rx(r"<(?:개정|신설|전문개정)\s*([^>]*)>"))
+}
+fn r_ymd_dot() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| rx(r"(\d{4})\s*\.\s*(\d{1,2})\s*\.\s*(\d{1,2})"))
+}
+fn r_exp_ref() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| rx(r"제(\d+)조(?:의(\d+))?(?:제(\d+)항)?|제(\d+)항"))
+}
+
+fn expiries(law: &Law, paths: &HashMap<String, String>) -> HashMap<(i64, i64), (String, String)> {
+    let mut out = HashMap::new();
+    let path = paths.get(&law.file).map(|s| s.as_str()).unwrap_or(&law.file);
+    let Ok(bytes) = fs::read(path) else {
+        return out;
+    };
+    let mut reader = Reader::from_reader(bytes.as_slice());
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::new();
+    let mut in_buchik = 0usize;
+    let mut in_prom = false;
+    let mut prom = String::new();
+    let mut texts: Vec<String> = Vec::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let name = e.name();
+                if name.as_ref() == "부칙단위".as_bytes() {
+                    in_buchik += 1;
+                    if in_buchik == 1 {
+                        prom.clear();
+                        texts.clear();
+                    }
+                } else if in_buchik > 0 && name.as_ref() == "부칙공포일".as_bytes() {
+                    in_prom = true;
+                }
+            }
+            Ok(Event::End(e)) => {
+                let name = e.name();
+                if name.as_ref() == "부칙공포일".as_bytes() {
+                    in_prom = false;
+                } else if name.as_ref() == "부칙단위".as_bytes() && in_buchik > 0 {
+                    in_buchik -= 1;
+                    if in_buchik == 0 {
+                        let prom_d: String = prom.chars().filter(|c| c.is_ascii_digit()).collect();
+                        let joined = texts.join(" ");
+                        let txt = r_ws().replace_all(&joined, " ");
+                        for m in r_expiry().captures_iter(&txt) {
+                            let start = m.get(0).unwrap().start();
+                            let pre_40: String = txt[..start]
+                                .chars()
+                                .rev()
+                                .take(40)
+                                .collect::<Vec<_>>()
+                                .into_iter()
+                                .rev()
+                                .collect();
+                            if pre_40.contains('」') {
+                                continue;
+                            }
+                            let y = &m[2];
+                            let mo: u32 = m[3].parse().unwrap_or(0);
+                            let d: u32 = m[4].parse().unwrap_or(0);
+                            let date = format!("{y}{mo:02}{d:02}");
+                            let g1 = &m[1];
+                            let mut cur_art: Option<i64> = None;
+                            for r in r_exp_ref().captures_iter(g1) {
+                                let r0 = r.get(0).unwrap();
+                                if let Some(a1) = r.get(1) {
+                                    let a: i64 = a1.as_str().parse().unwrap_or(0) * 1000
+                                        + r.get(2).and_then(|x| x.as_str().parse::<i64>().ok()).unwrap_or(0);
+                                    let p: i64 = r.get(3).and_then(|x| x.as_str().parse().ok()).unwrap_or(0);
+                                    cur_art = Some(a);
+                                    out.insert((a, p), (date.clone(), prom_d.clone()));
+                                } else if let (Some(ca), Some(p)) = (cur_art, r.get(4)) {
+                                    if g1[..r0.start()].ends_with("및 ") {
+                                        let pv: i64 = p.as_str().parse().unwrap_or(0);
+                                        out.insert((ca, pv), (date.clone(), prom_d.clone()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Text(e)) if in_buchik > 0 => {
+                if let Ok(t) = e.unescape() {
+                    let s = t.into_owned();
+                    if in_prom {
+                        prom.push_str(&s);
+                    }
+                    if !s.is_empty() {
+                        texts.push(s);
+                    }
+                }
+            }
+            Ok(Event::CData(e)) if in_buchik > 0 => {
+                if let Ok(s) = std::str::from_utf8(e.as_ref()) {
+                    if in_prom {
+                        prom.push_str(s);
+                    }
+                    if !s.is_empty() {
+                        texts.push(s.to_string());
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    out
+}
+
+fn para_text(law: &Law, code: i64, para: i64) -> String {
+    for a in &law.articles {
+        if a.code == code {
+            if para == 0 {
+                return a.text.clone();
+            }
+            for p in &a.paras {
+                if p.no == para {
+                    return p.text.clone();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn reamended_after(text: &str, prom: &str) -> bool {
+    if prom.is_empty() {
+        return false;
+    }
+    for m in r_amend_date().captures_iter(text) {
+        for d in r_ymd_dot().captures_iter(&m[1]) {
+            let y = &d[1];
+            let mo: u32 = d[2].parse().unwrap_or(0);
+            let dd: u32 = d[3].parse().unwrap_or(0);
+            let ds = format!("{y}{mo:02}{dd:02}");
+            if ds.as_str() > prom {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------- 스캔 · 체계 · 합성 · 분류
+#[derive(Clone, Debug)]
+struct Rec {
+    id: usize,
+    rule_rec: RuleRec,
+    law: Value,
+    law_key: String,
+    law_name: String,
+    kind_law: String,
+    art: i64,
+    para: i64,
+    item: i64,
+    expired: Option<String>,
+    seq: usize,
+}
+
+#[derive(Clone, Debug)]
+struct FailRec {
+    law: Value,
+    law_name: String,
+    art: i64,
+    para: i64,
+    item: i64,
+    text: String,
+}
+
+#[derive(Clone, Debug)]
+struct Allow {
+    aid: usize,
+    src: usize,
+    chain: Vec<usize>,
+    law: Value,
+    law_key: String,
+    level: i64,
+    act: String,
+    period: String,
+    qty: String,
+    base: i64,
+    exts: Vec<Option<i64>>,
+    scope: Scope,
+}
+
+#[derive(Clone, Debug)]
+struct Pair {
+    cap: usize,
+    aid: usize,
+    period: String,
+    cap_limit: i64,
+    allow_limit: Option<i64>,
+    verdict: String,
+    witness: Option<Witness>,
+    hours: Option<i64>,
+    grade: Option<String>,
+}
+
+fn norm(s: &str) -> String {
+    s.split_whitespace().collect()
+}
+
+fn parent_names(name: &str) -> Vec<String> {
+    let n = norm(name);
+    let mut out = Vec::new();
+    if let Some(stem) = n.strip_suffix("시행령") {
+        out.push(stem.to_string());
+    }
+    if let Some(stem) = n.strip_suffix("조례시행규칙") {
+        out.push(format!("{stem}조례"));
+    }
+    if let Some(stem) = n.strip_suffix("시행규칙") {
+        out.push(format!("{stem}시행령"));
+        out.push(stem.to_string());
+    }
+    out
+}
+
+fn level_of(kind: &str, name: &str) -> i64 {
+    static R_CODE: OnceLock<Regex> = OnceLock::new();
+    let r_code = R_CODE.get_or_init(|| rx(r"^C\d{4}$"));
+    if r_code.is_match(kind) {
+        return if kind == "C0001" { 5 } else { 6 };
+    }
+    const LEVELS: &[(&str, i64)] = &[
+        ("중앙선거관리위원회규칙", 3),
+        ("헌법재판소규칙", 3),
+        ("대법원규칙", 3),
+        ("감사원규칙", 3),
+        ("국회규칙", 3),
+        ("대통령령", 2),
+        ("총리령", 3),
+        ("헌법", 0),
+        ("법률", 1),
+        ("부령", 3),
+        ("훈령", 4),
+        ("예규", 4),
+        ("고시", 4),
+        ("공고", 4),
+        ("지침", 4),
+        ("조례", 5),
+        ("규칙", 6),
+    ];
+    for &(k, v) in LEVELS {
+        if kind == k {
+            return v;
+        }
+    }
+    for &(k, v) in LEVELS {
+        if kind.contains(k) {
+            return v;
+        }
+    }
+    if name.ends_with("시행령") {
+        return 2;
+    }
+    if name.ends_with("시행규칙") {
+        return 3;
+    }
+    if name.ends_with("조례") {
+        return 5;
+    }
+    1
+}
+
+fn scan(laws: &[Law], date: &str, paths: &HashMap<String, String>) -> (Vec<Rec>, usize, Vec<FailRec>) {
+    let mut recs = Vec::new();
+    let mut units_n = 0usize;
+    let mut fails = Vec::new();
+    for l in laws {
+        if l.is_context() {
+            continue;
+        }
+        let mut mine: Vec<(i64, i64, i64, usize, RuleRec)> = Vec::new();
+        for (art, para, item, text) in units(l) {
+            if !r_prefilter().is_match(&text) {
+                continue;
+            }
+            if item == 0 && para == 0 && l.articles.iter().any(|a| a.code == art && !a.paras.is_empty()) {
+                continue;
+            }
+            let body = clean(&text);
+            let is_unit = r_hours_unit().is_match(&body) && r_hours_topic().is_match(&body);
+            let rs = rule_records(&text, art, para);
+            if is_unit {
+                units_n += 1;
+                if rs.is_empty() {
+                    fails.push(FailRec {
+                        law: l.id.clone(),
+                        law_name: l.name.clone(),
+                        art,
+                        para,
+                        item,
+                        text: body.chars().take(200).collect(),
+                    });
+                }
+            }
+            for (k, r) in rs.into_iter().enumerate() {
+                mine.push((art, para, item, k, r));
+            }
+        }
+        if !mine.iter().any(|(_, _, _, _, r)| r.kind != "excl") {
+            continue;
+        }
+        let exp = expiries(l, paths);
+        let lk = l.id_str();
+        for (art, para, item, k, r) in mine {
+            let ex = if r.kind == "excl" {
+                None
+            } else {
+                exp.get(&(art, para)).or_else(|| exp.get(&(art, 0)))
+            };
+            let expired = if let Some((edate, prom)) = ex {
+                if !date.is_empty() && edate.as_str() < date && !reamended_after(&para_text(l, art, para), prom) {
+                    Some(edate.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            recs.push(Rec {
+                id: 0,
+                rule_rec: r,
+                law: l.id.clone(),
+                law_key: lk.clone(),
+                law_name: l.name.clone(),
+                kind_law: l.kind.clone(),
+                art,
+                para,
+                item,
+                expired,
+                seq: k,
+            });
+        }
+    }
+    for (i, r) in recs.iter_mut().enumerate() {
+        r.id = i;
+    }
+    (recs, units_n, fails)
+}
+
+fn families(laws: &[Law], recs: &[Rec]) -> HashMap<String, String> {
+    static R_QUOTE: OnceLock<Regex> = OnceLock::new();
+    let r_quote = R_QUOTE.get_or_init(|| rx(r"「([^」]+)」"));
+    let mut by_name: HashMap<String, String> = HashMap::new();
+    let mut parent: HashMap<String, String> = HashMap::new();
+    for l in laws {
+        let id = l.id_str();
+        by_name.insert(norm(&l.name), id.clone());
+        parent.insert(id.clone(), id);
+    }
+    fn find(parent: &mut HashMap<String, String>, mut x: String) -> String {
+        while parent[&x] != x {
+            let gp = parent[&parent[&x]].clone();
+            parent.insert(x.clone(), gp.clone());
+            x = gp;
+        }
+        x
+    }
+    let has: HashSet<String> = recs.iter().map(|r| r.law_key.clone()).collect();
+    for l in laws {
+        let lid = l.id_str();
+        for pn in parent_names(&l.name) {
+            if let Some(pid) = by_name.get(&pn).cloned() {
+                let ra = find(&mut parent, lid.clone());
+                let rb = find(&mut parent, pid);
+                parent.insert(ra, rb);
+            }
+        }
+        if !has.contains(&lid) {
+            continue;
+        }
+        let rec_arts: HashSet<i64> = recs.iter().filter(|r| r.law_key == lid).map(|r| r.art).collect();
+        for (a, _p, _i, t) in units(l) {
+            if a == 2000 || rec_arts.contains(&a) {
+                for m in r_quote.captures_iter(&t) {
+                    let n = norm(&m[1]);
+                    if let Some(tid) = by_name.get(&n).cloned() {
+                        if has.contains(&tid) {
+                            let ra = find(&mut parent, lid.clone());
+                            let rb = find(&mut parent, tid);
+                            parent.insert(ra, rb);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    for l in laws {
+        let id = l.id_str();
+        let root = find(&mut parent, id.clone());
+        out.insert(id, root);
+    }
+    out
+}
+
+fn compose(recs: &[Rec], levels: &HashMap<String, i64>) -> (Vec<Allow>, Vec<usize>) {
+    let caps: Vec<usize> = recs.iter().filter(|r| r.rule_rec.kind == "cap").map(|r| r.id).collect();
+    let excl: Vec<&Rec> = recs.iter().filter(|r| r.rule_rec.kind == "excl").collect();
+    let mut allows: Vec<Allow> = Vec::new();
+
+    let excluded_scope = |rec: &Rec, scope: &Scope| -> Scope {
+        let mut s = scope.clone();
+        for x in &excl {
+            if x.law_key == rec.law_key {
+                let hit = x
+                    .rule_rec
+                    .targets
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .any(|&(c, p)| c == rec.art && (p == 0 || p == rec.para));
+                if hit {
+                    if let Some(ea) = &x.rule_rec.ex_ages {
+                        s.ex_ages.extend(ea.iter().copied());
+                        s.ex_ages.sort_by_key(age_key);
+                        s.ex_ages.dedup();
+                    }
+                    if let Some(eat) = &x.rule_rec.ex_atoms {
+                        let set: BTreeSet<String> = s.ex_atoms.iter().chain(eat.iter()).cloned().collect();
+                        s.ex_atoms = set.into_iter().collect();
+                    }
+                }
+            }
+        }
+        s
+    };
+
+    // 1) 제도 허용
+    for r in recs {
+        if r.rule_rec.kind == "allow" {
+            if let Some(per_list) = &r.rule_rec.per {
+                for (per, v) in per_list {
+                    let sc = r.rule_rec.scope.as_ref().unwrap();
+                    allows.push(Allow {
+                        aid: 0,
+                        src: r.id,
+                        chain: vec![r.id],
+                        law: r.law.clone(),
+                        law_key: r.law_key.clone(),
+                        level: levels[&r.law_key],
+                        act: r.rule_rec.act.clone().unwrap_or_default(),
+                        period: per.clone(),
+                        qty: "total".into(),
+                        base: v.unwrap_or(0),
+                        exts: if v.is_some() { vec![] } else { vec![None] },
+                        scope: excluded_scope(r, sc),
+                    });
+                }
+            }
+        }
+    }
+
+    // 2) 연장
+    let ext: Vec<&Rec> = recs.iter().filter(|r| r.rule_rec.kind == "ext").collect();
+    let mut done: HashSet<(usize, Vec<usize>, String)> = HashSet::new();
+    for _ in 0..4 {
+        let mut new_a: Vec<Allow> = Vec::new();
+        for e in &ext {
+            let e_per = e.rule_rec.per.as_deref().unwrap_or(&[]);
+            let e_scope = e.rule_rec.scope.as_ref().unwrap();
+            for &(code, para) in e.rule_rec.targets.as_deref().unwrap_or(&[]) {
+                for t in recs
+                    .iter()
+                    .filter(|r| r.law_key == e.law_key && r.art == code && (para == 0 || r.para == para))
+                {
+                    if t.id == e.id {
+                        continue;
+                    }
+                    struct Base {
+                        chain: Vec<usize>,
+                        period: String,
+                        base: i64,
+                        exts: Vec<Option<i64>>,
+                        scope: Scope,
+                        act: String,
+                    }
+                    let mut bases: Vec<Base> = Vec::new();
+                    if t.rule_rec.kind == "cap" && t.rule_rec.qty.as_deref() == Some("total") {
+                        for (per, v) in t.rule_rec.per.as_deref().unwrap_or(&[]) {
+                            bases.push(Base {
+                                chain: vec![t.id],
+                                period: per.clone(),
+                                base: v.unwrap_or(0),
+                                exts: vec![],
+                                scope: t.rule_rec.scope.clone().unwrap(),
+                                act: t.rule_rec.act.clone().unwrap_or_default(),
+                            });
+                        }
+                    } else if t.rule_rec.kind == "allow" || t.rule_rec.kind == "ext" {
+                        for a in &allows {
+                            if a.src == t.id {
+                                bases.push(Base {
+                                    chain: a.chain.clone(),
+                                    period: a.period.clone(),
+                                    base: a.base,
+                                    exts: a.exts.clone(),
+                                    scope: a.scope.clone(),
+                                    act: a.act.clone(),
+                                });
+                            }
+                        }
+                    }
+                    for b in bases {
+                        let Some(v) = per_get(e_per, &b.period) else {
+                            continue;
+                        };
+                        let key = (e.id, b.chain.clone(), b.period.clone());
+                        if !done.insert(key) {
+                            continue;
+                        }
+                        let mut scope = excluded_scope(e, &meet(&b.scope, e_scope));
+                        let b_ex = Scope {
+                            age: (0, None),
+                            atoms: vec![],
+                            ex_ages: b.scope.ex_ages.clone(),
+                            ex_atoms: b.scope.ex_atoms.clone(),
+                        };
+                        scope = meet(&scope, &b_ex);
+                        let mut exts = b.exts;
+                        exts.push(v);
+                        let mut chain = b.chain;
+                        chain.push(e.id);
+                        new_a.push(Allow {
+                            aid: 0,
+                            src: e.id,
+                            chain,
+                            law: e.law.clone(),
+                            law_key: e.law_key.clone(),
+                            level: levels[&e.law_key],
+                            act: b.act,
+                            period: b.period,
+                            qty: "total".into(),
+                            base: b.base,
+                            exts,
+                            scope,
+                        });
+                    }
+                }
+            }
+        }
+        if new_a.is_empty() {
+            break;
+        }
+        allows.extend(new_a);
+    }
+
+    // 시간외 양
+    let n_orig = allows.len();
+    for i in 0..n_orig {
+        if recs[allows[i].chain[0]].rule_rec.kind == "cap" && allows[i].chain.len() > 1 {
+            let mut oa = allows[i].clone();
+            oa.qty = "over".into();
+            oa.base = 0;
+            allows.push(oa);
+        }
+    }
+    for (i, a) in allows.iter_mut().enumerate() {
+        a.aid = i;
+    }
+    (allows, caps)
+}
+
+fn allow_limit(a: &Allow) -> Option<i64> {
+    if a.exts.iter().any(|x| x.is_none()) {
+        return None;
+    }
+    Some(a.base + a.exts.iter().filter_map(|&x| x).sum::<i64>())
+}
+
+fn delegates(cap_rec: &Rec, laws_by_id: &HashMap<String, &Law>, allow_law: &str) -> bool {
+    static R_DEL: OnceLock<Regex> = OnceLock::new();
+    let r_del = R_DEL.get_or_init(|| {
+        rx(r#"법\s*제(\d+)조(?:의(\d+))?에서\s*["“]([^"”]*(?:으로|로)\s*정하는[^"”]*)["”]"#)
+    });
+    let l = laws_by_id[&cap_rec.law_key];
+    let mut t = para_text(l, cap_rec.art, cap_rec.para);
+    if t.is_empty() {
+        if let Some(a) = l.articles.iter().find(|a| a.code == cap_rec.art) {
+            t = a.text.clone();
+        }
+    }
+    let Some(m) = r_del.captures(&t) else {
+        return false;
+    };
+    let Some(up) = laws_by_id.get(allow_law) else {
+        return false;
+    };
+    let code = m[1].parse::<i64>().unwrap_or(0) * 1000
+        + m.get(2).and_then(|x| x.as_str().parse::<i64>().ok()).unwrap_or(0);
+    let Some(src) = up.articles.iter().find(|a| a.code == code) else {
+        return false;
+    };
+    let p_joined: String = src.paras.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join(" ");
+    let whole: String = format!("{}{p_joined}", src.text).chars().filter(|&c| !is_space(c)).collect();
+    let key: String = m[3].chars().filter(|&c| !is_space(c)).collect();
+    whole.contains(&key)
+}
+
+fn classify(
+    recs: &[Rec],
+    allows: &[Allow],
+    caps: &[usize],
+    fam: &HashMap<String, String>,
+    levels: &HashMap<String, i64>,
+    laws_by_id: &HashMap<String, &Law>,
+) -> Vec<Pair> {
+    let mut pairs = Vec::new();
+    for &cid in caps {
+        let c = &recs[cid];
+        if c.expired.is_some() {
+            continue;
+        }
+        let c_scope = c.rule_rec.scope.as_ref().unwrap();
+        let c_act = c.rule_rec.act.as_deref().unwrap_or("");
+        let c_qty = c.rule_rec.qty.as_deref().unwrap_or("");
+        for (per, cl_opt) in c.rule_rec.per.as_deref().unwrap_or(&[]) {
+            let cl = cl_opt.unwrap_or(0);
+            for a in allows {
+                if a.chain.iter().any(|&x| recs[x].expired.is_some()) {
+                    continue;
+                }
+                if fam[&a.law_key] != fam[&c.law_key] || a.act != c_act || &a.period != per || a.qty != c_qty {
+                    continue;
+                }
+                if a.chain.contains(&c.id) {
+                    continue;
+                }
+                if a.chain
+                    .iter()
+                    .any(|&x| recs[x].law_key == c.law_key && recs[x].art == c.art && recs[x].para == c.para)
+                {
+                    continue;
+                }
+                if a.chain.iter().any(|&x| {
+                    recs[x]
+                        .rule_rec
+                        .overrides
+                        .as_deref()
+                        .unwrap_or(&[])
+                        .iter()
+                        .any(|&(oa, op)| oa == c.art && (op == c.para || op == 0))
+                }) {
+                    continue;
+                }
+                let l_lim = allow_limit(a);
+                if scope_disj(&a.scope, c_scope) {
+                    pairs.push(Pair {
+                        cap: c.id,
+                        aid: a.aid,
+                        period: per.clone(),
+                        cap_limit: cl,
+                        allow_limit: l_lim,
+                        verdict: "disj".into(),
+                        witness: None,
+                        hours: None,
+                        grade: None,
+                    });
+                    continue;
+                }
+                if let Some(lv) = l_lim {
+                    if lv <= cl {
+                        pairs.push(Pair {
+                            cap: c.id,
+                            aid: a.aid,
+                            period: per.clone(),
+                            cap_limit: cl,
+                            allow_limit: l_lim,
+                            verdict: "le".into(),
+                            witness: None,
+                            hours: None,
+                            grade: None,
+                        });
+                        continue;
+                    }
+                }
+                let Some(w) = witness(&a.scope, c_scope) else {
+                    pairs.push(Pair {
+                        cap: c.id,
+                        aid: a.aid,
+                        period: per.clone(),
+                        cap_limit: cl,
+                        allow_limit: l_lim,
+                        verdict: "nowit".into(),
+                        witness: None,
+                        hours: None,
+                        grade: None,
+                    });
+                    continue;
+                };
+                let (la, lc) = (a.level, levels[&c.law_key]);
+                let v = if lc < la {
+                    "superior"
+                } else if lc > la {
+                    if delegates(c, laws_by_id, &a.law_key) {
+                        "delegated"
+                    } else {
+                        "open"
+                    }
+                } else if scope_psub(c_scope, &a.scope) {
+                    "specialis"
+                } else {
+                    let has_anc = allows.iter().any(|x| {
+                        x.aid != a.aid
+                            && &x.period == per
+                            && x.qty == a.qty
+                            && x.chain.len() < a.chain.len()
+                            && a.chain.starts_with(&x.chain)
+                            && scope_psub(c_scope, &x.scope)
+                            && allow_limit(x).map_or(true, |xl| xl > cl)
+                    });
+                    if has_anc {
+                        "inherit"
+                    } else {
+                        "open"
+                    }
+                };
+                let grade = match v {
+                    "open" | "inherit" => Some("C".into()),
+                    _ => None,
+                };
+                pairs.push(Pair {
+                    cap: c.id,
+                    aid: a.aid,
+                    period: per.clone(),
+                    cap_limit: cl,
+                    allow_limit: l_lim,
+                    verdict: v.into(),
+                    witness: Some(w),
+                    hours: Some(cl + 1),
+                    grade,
+                });
+            }
+        }
+    }
+    pairs
+}
+
+// ---------------------------------------------------------------- JSON (sort_keys=True)
+fn val_to_j(v: &Value) -> J {
+    match v {
+        Value::Null => J::Null,
+        Value::Bool(b) => J::Bool(*b),
+        Value::Number(n) => J::I(n.as_i64().unwrap_or(0)),
+        Value::String(s) => J::Str(s.clone()),
+        Value::Array(a) => J::Arr(a.iter().map(val_to_j).collect()),
+        Value::Object(_) => J::Str(v.to_string()),
+    }
+}
+
+fn opt_i64_j(v: Option<i64>) -> J {
+    match v {
+        Some(x) => J::I(x),
+        None => J::Null,
+    }
+}
+
+fn age_iv_j(iv: (i64, Option<i64>)) -> J {
+    J::Arr(vec![J::I(iv.0), opt_i64_j(iv.1)])
+}
+
+fn scope_json(s: &Scope) -> J {
+    J::Obj(vec![
+        ("age", age_iv_j(s.age)),
+        ("atoms", J::Arr(s.atoms.iter().map(|x| J::Str(x.clone())).collect())),
+        ("exAges", J::Arr(s.ex_ages.iter().map(|&e| age_iv_j(e)).collect())),
+        ("exAtoms", J::Arr(s.ex_atoms.iter().map(|x| J::Str(x.clone())).collect())),
+    ])
+}
+
+fn sorted_obj(mut pairs: Vec<(&'static str, J)>) -> J {
+    pairs.sort_by(|a, b| a.0.cmp(b.0));
+    J::Obj(pairs)
+}
+
+fn per_key_static(k: &str) -> &'static str {
+    match k {
+        "day" => "day",
+        "week" => "week",
+        "year" => "year",
+        _ => "day",
+    }
+}
+
+fn rec_json(r: &Rec) -> J {
+    let rr = &r.rule_rec;
+    let mut fs: Vec<(&'static str, J)> = vec![
+        ("art", J::I(r.art)),
+        ("expired", match &r.expired { Some(s) => J::Str(s.clone()), None => J::Null }),
+        ("id", J::I(r.id as i64)),
+        ("item", J::I(r.item)),
+        ("kind", J::Str(rr.kind.clone())),
+        ("kind_law", J::Str(r.kind_law.clone())),
+        ("law", val_to_j(&r.law)),
+        ("law_name", J::Str(r.law_name.clone())),
+        ("para", J::I(r.para)),
+        ("rule", J::Str(rr.rule.clone())),
+        ("seq", J::I(r.seq as i64)),
+    ];
+    if let Some(v) = &rr.act {
+        fs.push(("act", J::Str(v.clone())));
+    }
+    if let Some(v) = &rr.cond {
+        fs.push(("cond", J::Str(v.clone())));
+    }
+    if let Some(v) = &rr.ex_ages {
+        fs.push(("exAges", J::Arr(v.iter().map(|&e| age_iv_j(e)).collect())));
+    }
+    if let Some(v) = &rr.ex_atoms {
+        fs.push(("exAtoms", J::Arr(v.iter().map(|x| J::Str(x.clone())).collect())));
+    }
+    if let Some(v) = &rr.overrides {
+        fs.push((
+            "overrides",
+            J::Arr(v.iter().map(|&(a, p)| J::Arr(vec![J::I(a), J::I(p)])).collect()),
+        ));
+    }
+    if let Some(v) = &rr.per {
+        let pv: Vec<(&'static str, J)> = v.iter().map(|(k, x)| (per_key_static(k), opt_i64_j(*x))).collect();
+        fs.push(("per", sorted_obj(pv)));
+    }
+    if let Some(v) = &rr.qty {
+        fs.push(("qty", J::Str(v.clone())));
+    }
+    if let Some(v) = rr.replace {
+        fs.push(("replace", J::Bool(v)));
+    }
+    if let Some(v) = &rr.scope {
+        fs.push(("scope", scope_json(v)));
+    }
+    if let Some(v) = &rr.targets {
+        fs.push((
+            "targets",
+            J::Arr(v.iter().map(|&(a, p)| J::Arr(vec![J::I(a), J::I(p)])).collect()),
+        ));
+    }
+    sorted_obj(fs)
+}
+
+fn allow_json(a: &Allow) -> J {
+    sorted_obj(vec![
+        ("act", J::Str(a.act.clone())),
+        ("aid", J::I(a.aid as i64)),
+        ("base", J::I(a.base)),
+        ("chain", J::Arr(a.chain.iter().map(|&x| J::I(x as i64)).collect())),
+        ("exts", J::Arr(a.exts.iter().map(|&x| opt_i64_j(x)).collect())),
+        ("law", val_to_j(&a.law)),
+        ("level", J::I(a.level)),
+        ("period", J::Str(a.period.clone())),
+        ("qty", J::Str(a.qty.clone())),
+        ("scope", scope_json(&a.scope)),
+        ("src", J::I(a.src as i64)),
+    ])
+}
+
+fn pair_json(p: &Pair) -> J {
+    let mut fs = vec![
+        ("aid", J::I(p.aid as i64)),
+        ("allow_limit", opt_i64_j(p.allow_limit)),
+        ("cap", J::I(p.cap as i64)),
+        ("cap_limit", J::I(p.cap_limit)),
+        ("period", J::Str(p.period.clone())),
+        ("verdict", J::Str(p.verdict.clone())),
+    ];
+    if let Some(g) = &p.grade {
+        fs.push(("grade", J::Str(g.clone())));
+    }
+    if let Some(h) = p.hours {
+        fs.push(("hours", J::I(h)));
+    }
+    if let Some(w) = &p.witness {
+        fs.push((
+            "witness",
+            sorted_obj(vec![
+                ("age", J::I(w.age)),
+                ("atoms", J::Arr(w.atoms.iter().map(|x| J::Str(x.clone())).collect())),
+            ]),
+        ));
+    }
+    sorted_obj(fs)
+}
+
+fn fail_json(f: &FailRec) -> J {
+    sorted_obj(vec![
+        ("art", J::I(f.art)),
+        ("item", J::I(f.item)),
+        ("law", val_to_j(&f.law)),
+        ("law_name", J::Str(f.law_name.clone())),
+        ("para", J::I(f.para)),
+        ("text", J::Str(f.text.clone())),
+    ])
+}
+
+// ---------------------------------------------------------------- Lean
+fn scope_lean(s: &Scope, atom_id: &BTreeMap<String, usize>) -> String {
+    let hi = match s.age.1 {
+        Some(h) => format!("some {h}"),
+        None => "none".to_string(),
+    };
+    let ex: Vec<String> = s
+        .ex_ages
+        .iter()
+        .map(|&(lo, h)| match h {
+            Some(v) => format!("⟨{lo}, some {v}⟩"),
+            None => format!("⟨{lo}, none⟩"),
+        })
+        .collect();
+    let atoms: Vec<String> = s.atoms.iter().map(|x| atom_id[x].to_string()).collect();
+    let ex_atoms: Vec<String> = s.ex_atoms.iter().map(|x| atom_id[x].to_string()).collect();
+    format!(
+        "⟨⟨{}, {hi}⟩, [{}], [{}], [{}]⟩",
+        s.age.0,
+        atoms.join(", "),
+        ex.join(", "),
+        ex_atoms.join(", ")
+    )
+}
+
+fn emit(recs: &[Rec], allows: &[Allow], caps: &[usize], pairs: &[Pair], out: &Path) -> Result<Vec<String>, String> {
+    if pairs.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut atom_set = BTreeSet::new();
+    for a in allows {
+        for x in a.scope.atoms.iter().chain(a.scope.ex_atoms.iter()) {
+            atom_set.insert(x.clone());
+        }
+    }
+    for &cid in caps {
+        if let Some(sc) = &recs[cid].rule_rec.scope {
+            for x in sc.atoms.iter().chain(sc.ex_atoms.iter()) {
+                atom_set.insert(x.clone());
+            }
+        }
+    }
+    for p in pairs {
+        if let Some(w) = &p.witness {
+            for x in &w.atoms {
+                atom_set.insert(x.clone());
+            }
+        }
+    }
+    let atom_id: BTreeMap<String, usize> = atom_set.into_iter().enumerate().map(|(i, x)| (x, i)).collect();
+    let where_of = |r: &Rec| -> String {
+        let base = format!("{} {}", lean_doc(&r.law_name), artlabel(r.art));
+        if r.para != 0 {
+            format!("{base} 제{}항", r.para)
+        } else {
+            base
+        }
+    };
+
+    let mut lines: Vec<String> = vec![
+        "import KLawC.Core".into(),
+        "".into(),
+        "/-! 근로시간 상한과 연장 허용의 짝 (#213). 생성됨: 손으로 고치지 말 것.".into(),
+        "".into(),
+    ];
+    for (x, i) in &atom_id {
+        lines.push(format!("원자 {i}: {}", lean_doc(x)));
+    }
+    lines.push("-/".into());
+    lines.push("namespace KLawC.HoursChecks".into());
+    lines.push("open KLawC.Hours".into());
+    lines.push("".into());
+
+    let used_a: BTreeSet<usize> = pairs.iter().map(|p| p.aid).collect();
+    let used_c: BTreeSet<(usize, String)> = pairs.iter().map(|p| (p.cap, p.period.clone())).collect();
+    let ab: HashMap<usize, &Allow> = allows.iter().map(|a| (a.aid, a)).collect();
+
+    for k in used_a {
+        let a = ab[&k];
+        let exts: Vec<String> = a
+            .exts
+            .iter()
+            .map(|x| match x {
+                Some(v) => format!("some {v}"),
+                None => "none".to_string(),
+            })
+            .collect();
+        let chain_s: Vec<String> = a.chain.iter().map(|&x| where_of(&recs[x])).collect();
+        lines.push(format!("/-- 허용: {} -/", chain_s.join(" → ")));
+        lines.push(format!(
+            "def a{k} : Allow := ⟨{}, {}, .{}, {}, [{}]⟩",
+            scope_lean(&a.scope, &atom_id),
+            lean_per(&a.period),
+            a.qty,
+            a.base,
+            exts.join(", ")
+        ));
+    }
+    for (cid, per) in used_c {
+        let c = &recs[cid];
+        let c_sc = c.rule_rec.scope.as_ref().unwrap();
+        let cl = per_get(c.rule_rec.per.as_deref().unwrap_or(&[]), &per)
+            .flatten()
+            .unwrap_or(0);
+        lines.push(format!("/-- 금지: {} -/", where_of(c)));
+        lines.push(format!(
+            "def c{cid}_{per} : Cap := ⟨{}, {}, .{}, {cl}⟩",
+            scope_lean(c_sc, &atom_id),
+            lean_per(&per),
+            c.rule_rec.qty.as_deref().unwrap_or("total")
+        ));
+    }
+    lines.push("".into());
+
+    for (k, p) in pairs.iter().enumerate() {
+        let a = format!("a{}", p.aid);
+        let c = format!("c{}_{}", p.cap, p.period);
+        let v = p.verdict.as_str();
+        lines.push(format!(
+            "/-- [{v}] {} ↔ 허용 a{} ({}) -/",
+            lean_doc(&where_of(&recs[p.cap])),
+            p.aid,
+            p.period
+        ));
+        if v == "disj" {
+            lines.push(format!("theorem p{k}_disj : Scope.disj {a}.scope {c}.scope = true := by decide"));
+            lines.push(format!(
+                "theorem p{k}_free : ∀ q n, clashAt {a} {c} q n = false := no_clash_of_disj _ _ p{k}_disj\n"
+            ));
+        } else if v == "le" {
+            let al = p.allow_limit.unwrap_or(0);
+            lines.push(format!(
+                "theorem p{k}_le : {a}.limit = some {al} ∧ {al} ≤ {c}.limit := by decide"
+            ));
+            lines.push(format!(
+                "theorem p{k}_free : ∀ q n, clashAt {a} {c} q n = false := no_clash_of_le _ _ _ p{k}_le.1 p{k}_le.2\n"
+            ));
+        } else if let Some(w) = &p.witness {
+            let wa: Vec<String> = w.atoms.iter().map(|x| atom_id[x].to_string()).collect();
+            let wl = format!("⟨{}, [{}]⟩", w.age, wa.join(", "));
+            let h = p.hours.unwrap_or(0);
+            lines.push(format!("theorem p{k}_clash : clashAt {a} {c} {wl} {h} = true := by decide"));
+            if v == "specialis" {
+                lines.push(format!("theorem p{k}_psub : Scope.psub {c}.scope {a}.scope = true := by decide"));
+            }
+            lines.push("".into());
+        }
+    }
+    lines.push("end KLawC.HoursChecks\n".into());
+    write_if_changed(&out.join("lean").join("KLawC").join("HoursChecks.lean"), &lines.join("\n"));
+    Ok(vec!["KLawC.HoursChecks".into()])
+}
+
+pub fn run(laws: &[Law], out: &Path, no_lean: bool, date: &str, files: &[String]) -> Result<J, String> {
+    let mut paths: HashMap<String, String> = HashMap::new();
+    for f in files {
+        if let Some(bn) = Path::new(f).file_name().and_then(|s| s.to_str()) {
+            paths.insert(bn.to_string(), f.clone());
+        }
+    }
+    let (recs, units_n, fails) = scan(laws, date, &paths);
+    let levels: HashMap<String, i64> = laws.iter().map(|l| (l.id_str(), level_of(&l.kind, &l.name))).collect();
+    let fam = families(laws, &recs);
+    let (allows, caps) = compose(&recs, &levels);
+    let by_id: HashMap<String, &Law> = laws.iter().map(|l| (l.id_str(), l)).collect();
+    let pairs = classify(&recs, &allows, &caps, &fam, &levels, &by_id);
+
+    let fh = File::create(out.join("hours.jsonl")).map_err(|e| format!("hours.jsonl 쓰기 실패: {e}"))?;
+    let mut w = BufWriter::new(fh);
+    for r in &recs {
+        writeln!(w, "{}", J::Obj(vec![("rec", rec_json(r))]).dumps())
+            .map_err(|e| format!("hours.jsonl 쓰기 실패: {e}"))?;
+    }
+    for a in &allows {
+        writeln!(w, "{}", J::Obj(vec![("allow", allow_json(a))]).dumps())
+            .map_err(|e| format!("hours.jsonl 쓰기 실패: {e}"))?;
+    }
+    for p in &pairs {
+        writeln!(w, "{}", J::Obj(vec![("pair", pair_json(p))]).dumps())
+            .map_err(|e| format!("hours.jsonl 쓰기 실패: {e}"))?;
+    }
+    for f in &fails {
+        writeln!(w, "{}", J::Obj(vec![("fail", fail_json(f))]).dumps())
+            .map_err(|e| format!("hours.jsonl 쓰기 실패: {e}"))?;
+    }
+    w.flush().map_err(|e| format!("hours.jsonl flush 실패: {e}"))?;
+
+    let mods = if no_lean {
+        vec![]
+    } else {
+        emit(&recs, &allows, &caps, &pairs, out)?
+    };
+    let expired_n = recs.iter().filter(|r| r.expired.is_some()).count();
+    let mut pair_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for p in &pairs {
+        *pair_counts.entry(p.verdict.clone()).or_insert(0) += 1;
+    }
+    let pairs_s: Vec<String> = pair_counts.iter().map(|(k, v)| format!("{k} {v}")).collect();
+    let line = format!(
+        "[4f hours] 근로시간 단위 {units_n}개 중 못 읽음 {}, 레코드 {} (부칙 효력 기한 지남 {expired_n}), 허용 {}, 짝 {}",
+        fails.len(),
+        recs.len(),
+        allows.len(),
+        pairs_s.join(", ")
+    );
+    Ok(J::Obj(vec![
+        ("mods", J::Arr(mods.into_iter().map(J::Str).collect())),
+        ("line", J::Str(line)),
+    ]))
+}
+
+pub fn main(args: &[String]) {
+    let (mut laws_path, mut out, mut date, mut files_list, mut no_lean) =
+        (None::<String>, None::<std::path::PathBuf>, String::new(), String::new(), false);
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--laws" => {
+                laws_path = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--out" => {
+                out = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--date" => {
+                date = args[i + 1].clone();
+                i += 1;
+            }
+            "--files-list" => {
+                files_list = args[i + 1].clone();
+                i += 1;
+            }
+            "--jobs" => {
+                i += 1;
+            }
+            "--no-lean" => no_lean = true,
+            x => {
+                eprintln!("알 수 없는 인자: {x}");
+                std::process::exit(2);
+            }
+        }
+        i += 1;
+    }
+    let laws_path = laws_path.expect("--laws 필요");
+    let out = out.expect("--out 필요");
+    let raw = fs::read_to_string(&laws_path).unwrap_or_else(|e| {
+        eprintln!("--laws 읽기 실패: {e}");
+        std::process::exit(2);
+    });
+    let mut laws = Vec::new();
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(l) = Law::from_line(line).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }) {
+            laws.push(l);
+        }
+    }
+    let mut files = Vec::new();
+    if !files_list.is_empty() && Path::new(&files_list).exists() {
+        if let Ok(s) = fs::read_to_string(&files_list) {
+            for ln in s.lines() {
+                if !ln.is_empty() {
+                    files.push(ln.to_string());
+                }
+            }
+        }
+    }
+    match run(&laws, &out, no_lean, &date, &files) {
+        Ok(res) => println!("{}", res.dumps()),
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    }
+}
