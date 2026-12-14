@@ -1433,3 +1433,44 @@ _r265 = [(r["dst"], r["dst_name"], r["dst_art"]) for r in klawc.resolve([_l265_a
 assert _r265 == [("265A", "낙농진흥법", 12000), ("265B", "철도차량형식승인·제작자승인·완성검사시행지침", 44000), ("265S", "시험규정", 1000)], _r265
 assert klawc.check([_l265_a, _l265_b, _l265_s], *klawc.resolve([_l265_a, _l265_b, _l265_s]))[0] == []
 print("ok24")
+
+# --- #190: 조약 국회비준동의여부 추출 및 조약 문장 문법·규범 레코드 검사 ---
+import ktrty as _ktrty, kdocs as _kdocs
+_TRTY_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<TrtyService>
+  <조약일련번호>99001</조약일련번호>
+  <조약명_한글>갑을 협력 협정</조약명_한글>
+  <조약번호>9999</조약번호>
+  <발효일자>20250101</발효일자>
+  <국회비준동의여부>{rat}</국회비준동의여부>
+  <조약내용>[본문]
+제1조
+(목적)
+체약당사자는 정보를 교환하여야 한다.
+제2조
+1. 체약당사자는 다음 각 호의 사항을 준수하여야 한다.
+가. 비밀을 누설하여서는 아니 된다.
+나. 자료를 보관하여야 한다.
+제3조
+체약당사자는 정보를 교환하여서는 아니 된다.
+[/본문]</조약내용>
+</TrtyService>"""
+with _tf.TemporaryDirectory() as _td190:
+    _p_y = os.path.join(_td190, "t_y.xml")
+    _p_n = os.path.join(_td190, "t_n.xml")
+    _p_u = os.path.join(_td190, "t_u.xml")
+    for _p, _rat in ((_p_y, "Y"), (_p_n, "N"), (_p_u, "")):
+        with open(_p, "w", encoding="utf-8") as _f:
+            _f.write(_TRTY_XML.format(rat=_rat))
+    _ty_y, _ty_n, _ty_u = _ktrty.parse_treaty(_p_y), _ktrty.parse_treaty(_p_n), _ktrty.parse_treaty(_p_u)
+    assert (_ty_y["ratified"], _ty_n["ratified"], _ty_u["ratified"]) == ("Y", "N", "")
+    assert _ty_y["contiguous"] and len(_ty_y["arts"]) == 3
+    _doc_y = _kdocs.parse_trty(_p_y, "sha_y")
+    assert _doc_y["ratified"] == "Y" and _doc_y["doc_stats"].get("ratified:Y") == 1
+    _doc_u = _kdocs.parse_trty(_p_u, "sha_u")
+    assert _doc_u["ratified"] == "" and _doc_u["doc_stats"].get("ratified:unknown") == 1
+    _t_res = ksemcheck.sem_law(_doc_y)
+    _t_norms = ksemcheck.law_records(_doc_y, _t_res, ksemcheck.law_ctx(_doc_y))[0]
+    _t_mods = sorted({(n["art"], n["mod"]) for n in _t_norms})
+    assert (1000, "OBL") in _t_mods and (3000, "PROH") in _t_mods, _t_mods
+print("ok25")
