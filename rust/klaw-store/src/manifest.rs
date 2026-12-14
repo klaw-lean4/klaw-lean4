@@ -3,6 +3,7 @@
 use crate::graph::KlawGraph;
 use crate::key::Provenance12;
 use crate::pack::{decode_provenance_auto, encode_provenance_bin, PackBuildStats, UnitPackReader};
+use crate::search_idx::NormSearchIndexReader;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -57,6 +58,10 @@ pub struct StoreManifest {
     #[serde(default)]
     pub norms_count: usize,
     #[serde(default)]
+    pub norms_search_idx_file: Option<String>,
+    #[serde(default)]
+    pub norms_search_idx_sha256: Option<String>,
+    #[serde(default)]
     pub conflicts_file: Option<String>,
     #[serde(default)]
     pub conflicts_sha256: Option<String>,
@@ -68,12 +73,23 @@ pub struct StoreManifest {
     pub unit_surfaces_sha256: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct PrewrittenArtifact {
+    pub file_name: String,
+    pub sha256: String,
+    pub count: usize,
+}
+
 #[derive(Default)]
 pub struct ExtraStoreFiles<'a> {
     pub pack: Option<PackBuildStats>,
     pub norms_bytes: Option<(usize, &'a [u8])>,
+    pub norms_prewritten: Option<PrewrittenArtifact>,
+    pub norms_search_idx_prewritten: Option<(String, String)>,
     pub conflicts_bytes: Option<(usize, &'a [u8])>,
+    pub conflicts_prewritten: Option<PrewrittenArtifact>,
     pub unit_surfaces_bytes: Option<&'a [u8]>,
+    pub unit_surfaces_prewritten: Option<(String, String)>,
 }
 
 fn sha256_bytes(data: &[u8]) -> String {
@@ -204,35 +220,45 @@ pub fn commit_generation_full(
         None => (None, None, None, None, 0, 0),
     };
 
-    let (norms_file, norms_sha256, norms_count) = match extra.norms_bytes {
-        Some((cnt, bytes)) => {
-            let nf = format!("norms.{gen_prefix}.jsonl");
-            let nsha = sha256_bytes(bytes);
-            write_fsync(&store_dir.join(&nf), bytes)?;
-            (Some(nf), Some(nsha), cnt)
-        }
-        None => (None, None, 0),
+    let (norms_file, norms_sha256, norms_count) = if let Some(pw) = extra.norms_prewritten {
+        (Some(pw.file_name), Some(pw.sha256), pw.count)
+    } else if let Some((cnt, bytes)) = extra.norms_bytes {
+        let nf = format!("norms.{gen_prefix}.jsonl");
+        let nsha = sha256_bytes(bytes);
+        write_fsync(&store_dir.join(&nf), bytes)?;
+        (Some(nf), Some(nsha), cnt)
+    } else {
+        (None, None, 0)
     };
 
-    let (conflicts_file, conflicts_sha256, conflicts_count) = match extra.conflicts_bytes {
-        Some((cnt, bytes)) => {
+    let (norms_search_idx_file, norms_search_idx_sha256) = match extra.norms_search_idx_prewritten {
+        Some((f, sha)) => (Some(f), Some(sha)),
+        None => (None, None),
+    };
+
+    let (conflicts_file, conflicts_sha256, conflicts_count) =
+        if let Some(pw) = extra.conflicts_prewritten {
+            (Some(pw.file_name), Some(pw.sha256), pw.count)
+        } else if let Some((cnt, bytes)) = extra.conflicts_bytes {
             let cf = format!("conflicts.{gen_prefix}.jsonl");
             let csha = sha256_bytes(bytes);
             write_fsync(&store_dir.join(&cf), bytes)?;
             (Some(cf), Some(csha), cnt)
-        }
-        None => (None, None, 0),
-    };
+        } else {
+            (None, None, 0)
+        };
 
-    let (unit_surfaces_file, unit_surfaces_sha256) = match extra.unit_surfaces_bytes {
-        Some(bytes) => {
+    let (unit_surfaces_file, unit_surfaces_sha256) =
+        if let Some((uf, usha)) = extra.unit_surfaces_prewritten {
+            (Some(uf), Some(usha))
+        } else if let Some(bytes) = extra.unit_surfaces_bytes {
             let uf = format!("unit_surfaces.{gen_prefix}.jsonl");
             let usha = sha256_bytes(bytes);
             write_fsync(&store_dir.join(&uf), bytes)?;
             (Some(uf), Some(usha))
-        }
-        None => (None, None),
-    };
+        } else {
+            (None, None)
+        };
 
     let manifest = StoreManifest {
         version,
@@ -256,6 +282,8 @@ pub fn commit_generation_full(
         norms_file,
         norms_sha256,
         norms_count,
+        norms_search_idx_file,
+        norms_search_idx_sha256,
         conflicts_file,
         conflicts_sha256,
         conflicts_count,
@@ -325,7 +353,47 @@ fn check_optional_pair(
     }
 }
 
-/// 현재 세대의 모든 아티팩트(그래프·법령 매니페스트·프로비넌스·Unit Packfile·규범·충돌) SHA-256 및 역직렬화 무결성을 검증한다.
+/// 단발 질의 CLI(`kq`)용 빠른 스토어 열기: `CURRENT` 매니페스트·파일 존재성·`klaw.graph` 구조 불변식을
+/// `< 5 ms` 안에 검증하고, 수백 MiB 보조 파일의 전체 스트리밍 SHA-256 해싱은 건너뛴다.
+pub fn open_store_fast(store_dir: &Path) -> Result<(StoreManifest, KlawGraph), String> {
+    let m = load_current_manifest(store_dir)?;
+    validate_rel_filename(&m.graph_file)?;
+    validate_rel_filename(&m.laws_manifest_file)?;
+    if !store_dir.join(&m.laws_manifest_file).is_file() {
+        return Err(format!("법령 매니페스트 파일 누락: {}", m.laws_manifest_file));
+    }
+    for opt_f in [
+        &m.provenance_file,
+        &m.units_pack_file,
+        &m.units_idx_file,
+        &m.norms_file,
+        &m.norms_search_idx_file,
+        &m.conflicts_file,
+        &m.unit_surfaces_file,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        validate_rel_filename(opt_f)?;
+        if !store_dir.join(opt_f).is_file() {
+            return Err(format!("스토어 아티팩트 파일 누락: {opt_f}"));
+        }
+    }
+
+    let gbytes = fs::read(store_dir.join(&m.graph_file))
+        .map_err(|e| format!("{} 읽기 실패: {e}", m.graph_file))?;
+    let graph = KlawGraph::from_bytes(&gbytes)?;
+    if graph.laws.len() != m.laws_count
+        || graph.edge_count() != m.edges_count
+        || graph.ext_sentinels.len() != m.ext_sentinels_count
+        || (m.arts_count != 0 && graph.arts.len() != m.arts_count)
+    {
+        return Err("graph 노드/조문/간선/센티넬 수가 매니페스트와 불일치".into());
+    }
+    Ok((m, graph))
+}
+
+/// 현재 세대의 모든 아티팩트(그래프·법령 매니페스트·프로비넌스·Unit Packfile·규범·역색인·충돌) SHA-256 및 역직렬화 무결성을 검증한다.
 pub fn verify_store(store_dir: &Path) -> Result<(StoreManifest, KlawGraph), String> {
     let m = load_current_manifest(store_dir)?;
 
@@ -379,7 +447,30 @@ pub fn verify_store(store_dir: &Path) -> Result<(StoreManifest, KlawGraph), Stri
         _ => return Err("units_pack 과 units_idx 파일 비대칭".into()),
     }
 
-    check_optional_pair(store_dir, "norms", &m.norms_file, &m.norms_sha256)?;
+    let norms_f = check_optional_pair(store_dir, "norms", &m.norms_file, &m.norms_sha256)?;
+    let norms_sidx_f = check_optional_pair(
+        store_dir,
+        "norms_search_idx",
+        &m.norms_search_idx_file,
+        &m.norms_search_idx_sha256,
+    )?;
+    if let Some(sidx) = norms_sidx_f {
+        let Some(nf) = norms_f else {
+            return Err("norms_search_idx 파일은 있으나 norms 파일이 없음".into());
+        };
+        let norms_len = fs::metadata(store_dir.join(&nf))
+            .map_err(|e| format!("{nf}: {e}"))?
+            .len();
+        let mut s_rd = NormSearchIndexReader::open(&store_dir.join(&sidx), norms_len)?;
+        if s_rd.doc_count() as usize != m.norms_count {
+            return Err(format!(
+                "norms_search.idx doc_count({}) != norms_count({})",
+                s_rd.doc_count(),
+                m.norms_count
+            ));
+        }
+        s_rd.verify_full()?;
+    }
     check_optional_pair(store_dir, "conflicts", &m.conflicts_file, &m.conflicts_sha256)?;
     check_optional_pair(
         store_dir,

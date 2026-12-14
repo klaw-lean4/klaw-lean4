@@ -5,6 +5,7 @@ use klaw_store::ingest::{StoredConflict, StoredNorm, StoredUnitSurface};
 use klaw_store::key::Provenance12;
 use klaw_store::manifest::{load_generation_manifest, LawManifestRow, StoreManifest};
 use klaw_store::pack::UnitPackReader;
+use klaw_store::search_idx::{score_one_norm, NormSearchIndexReader};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -534,14 +535,224 @@ pub fn load_jsonl_vec<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Vec<T
         return Ok(Vec::new());
     }
     let fh = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut out = Vec::new();
-    for ln in BufReader::new(fh).lines() {
+    let mut out = Vec::with_capacity(64);
+    for ln in BufReader::with_capacity(256 * 1024, fh).lines() {
         let ln = ln.map_err(|e| e.to_string())?;
         let t = ln.trim();
         if t.is_empty() {
             continue;
         }
         out.push(serde_json::from_str::<T>(t).map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
+/// `KLWS` 역색인이 존재하면 `O(log V)` 포스팅 조회로 검색하고, 없거나 1음절 질의이면 스트리밍 선형 스캔으로 폴백한다.
+pub fn search_norms_indexed_or_streaming(
+    store_dir: &Path,
+    manifest: &StoreManifest,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SearchHit>, String> {
+    let Some(nf) = &manifest.norms_file else {
+        return Ok(Vec::new());
+    };
+    let norms_path = store_dir.join(nf);
+    if !norms_path.is_file() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    if let Some(ixf) = &manifest.norms_search_idx_file {
+        let idx_path = store_dir.join(ixf);
+        if idx_path.is_file() {
+            let mut nfh = File::open(&norms_path).map_err(|e| e.to_string())?;
+            let nlen = nfh.metadata().map_err(|e| e.to_string())?.len();
+            let mut rd = NormSearchIndexReader::open(&idx_path, nlen)?;
+            if let Some(indexed_hits) = rd.search_norms(&mut nfh, query, limit)? {
+                return Ok(indexed_hits
+                    .into_iter()
+                    .map(|h| SearchHit {
+                        kind: h.kind,
+                        law_id: h.law_id,
+                        name: h.name,
+                        loc: h.loc,
+                        snippet: h.snippet,
+                        score: h.score,
+                    })
+                    .collect());
+            }
+        }
+    }
+    search_norms_streaming(&norms_path, query, limit)
+}
+
+pub fn search_norms_streaming(
+    norms_path: &Path,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SearchHit>, String> {
+    let q_fold = dot_fold(query);
+    if q_fold.is_empty() || !norms_path.is_file() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let q_toks = legal_tokens(query);
+    let fh = File::open(norms_path).map_err(|e| format!("{}: {e}", norms_path.display()))?;
+    let mut hits = Vec::new();
+    for ln in BufReader::with_capacity(512 * 1024, fh).lines() {
+        let ln = ln.map_err(|e| e.to_string())?;
+        let t = ln.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let n: StoredNorm = serde_json::from_str(t).map_err(|e| e.to_string())?;
+        if let Some(h) = score_one_norm(&n, &q_fold, &q_toks) {
+            hits.push(SearchHit {
+                kind: h.kind,
+                law_id: h.law_id,
+                name: h.name,
+                loc: h.loc,
+                snippet: h.snippet,
+                score: h.score,
+            });
+        }
+    }
+    hits.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.law_id.cmp(&b.law_id))
+            .then_with(|| a.loc.cmp(&b.loc))
+    });
+    hits.truncate(limit);
+    Ok(hits)
+}
+
+pub fn query_articles_indexed_or_streaming(
+    store_dir: &Path,
+    manifest: &StoreManifest,
+    graph: &KlawGraph,
+    law_id: &str,
+    jo: Option<u32>,
+    jo_br: Option<u16>,
+) -> Result<Vec<ArticleSummary>, String> {
+    if graph.find_law_idx(law_id).is_none() {
+        return Err(format!("법령 없음: {law_id}"));
+    }
+    let Some(nf) = &manifest.norms_file else {
+        return query_articles(graph, &[], law_id, jo, jo_br);
+    };
+    let norms_path = store_dir.join(nf);
+    if !norms_path.is_file() {
+        return query_articles(graph, &[], law_id, jo, jo_br);
+    }
+    if let Some(ixf) = &manifest.norms_search_idx_file {
+        let idx_path = store_dir.join(ixf);
+        if idx_path.is_file() {
+            let mut nfh = File::open(&norms_path).map_err(|e| e.to_string())?;
+            let nlen = nfh.metadata().map_err(|e| e.to_string())?.len();
+            let mut rd = NormSearchIndexReader::open(&idx_path, nlen)?;
+            let law_norms = rd.load_norms_for_law(&mut nfh, law_id)?;
+            return query_articles(graph, &law_norms, law_id, jo, jo_br);
+        }
+    }
+    let law_norms = filter_norms_streaming(&norms_path, Some(law_id), None, None, None, usize::MAX)?;
+    query_articles(graph, &law_norms, law_id, jo, jo_br)
+}
+
+pub fn filter_norms_indexed_or_streaming(
+    store_dir: &Path,
+    manifest: &StoreManifest,
+    law_id: Option<&str>,
+    jo: Option<u32>,
+    rec_kind: Option<&str>,
+    modality: Option<&str>,
+    limit: usize,
+) -> Result<Vec<StoredNorm>, String> {
+    let Some(nf) = &manifest.norms_file else {
+        return Ok(Vec::new());
+    };
+    let norms_path = store_dir.join(nf);
+    if !norms_path.is_file() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    if let (Some(lid), Some(ixf)) = (law_id, &manifest.norms_search_idx_file) {
+        let idx_path = store_dir.join(ixf);
+        if idx_path.is_file() {
+            let mut nfh = File::open(&norms_path).map_err(|e| e.to_string())?;
+            let nlen = nfh.metadata().map_err(|e| e.to_string())?.len();
+            let mut rd = NormSearchIndexReader::open(&idx_path, nlen)?;
+            let law_norms = rd.load_norms_for_law(&mut nfh, lid)?;
+            return Ok(filter_norms(&law_norms, Some(lid), jo, rec_kind, modality, limit));
+        }
+    }
+    filter_norms_streaming(&norms_path, law_id, jo, rec_kind, modality, limit)
+}
+
+pub fn filter_norms_streaming(
+    norms_path: &Path,
+    law_id: Option<&str>,
+    jo: Option<u32>,
+    rec_kind: Option<&str>,
+    modality: Option<&str>,
+    limit: usize,
+) -> Result<Vec<StoredNorm>, String> {
+    if !norms_path.is_file() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let fh = File::open(norms_path).map_err(|e| format!("{}: {e}", norms_path.display()))?;
+    let mut out = Vec::with_capacity(limit.min(256));
+    for ln in BufReader::with_capacity(256 * 1024, fh).lines() {
+        let ln = ln.map_err(|e| e.to_string())?;
+        let t = ln.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(lid) = law_id {
+            if !t.contains(lid) {
+                continue;
+            }
+        }
+        let n: StoredNorm = serde_json::from_str(t).map_err(|e| e.to_string())?;
+        if law_id.is_none_or(|l| n.law_id == l)
+            && jo.is_none_or(|j| n.jo == j)
+            && rec_kind.is_none_or(|k| n.rec_kind == k)
+            && modality.is_none_or(|m| n.modality == m)
+        {
+            out.push(n);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn filter_conflicts_streaming(
+    conflicts_path: &Path,
+    law_query: Option<&str>,
+    grade: Option<&str>,
+    kind: Option<&str>,
+    limit: usize,
+) -> Result<Vec<StoredConflict>, String> {
+    if !conflicts_path.is_file() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let fh = File::open(conflicts_path).map_err(|e| format!("{}: {e}", conflicts_path.display()))?;
+    let mut out = Vec::with_capacity(limit.min(256));
+    for ln in BufReader::with_capacity(256 * 1024, fh).lines() {
+        let ln = ln.map_err(|e| e.to_string())?;
+        let t = ln.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let c: StoredConflict = serde_json::from_str(t).map_err(|e| e.to_string())?;
+        if law_query.is_none_or(|l| c.law_a.contains(l) || c.law_b.contains(l))
+            && grade.is_none_or(|g| c.grade == g)
+            && kind.is_none_or(|k| c.conflict_kind == k)
+        {
+            out.push(c);
+            if out.len() >= limit {
+                break;
+            }
+        }
     }
     Ok(out)
 }
@@ -744,9 +955,62 @@ mod tests {
         oob_imp.impacted_indices.push(surfaces.len() + 10);
         assert!(build_reverify_plan(&oob_imp, &surfaces, Some(&mut pack_rd)).is_err());
 
-        // Q25: 가운뎃점 폴딩 법령 검색 + 규범 본문 전문 검색
+        // Q25: 가운뎃점 폴딩 법령 검색 + 규범 본문 전문 검색 + KLWS 역색인 일치 검증
         assert_eq!(search_laws(&graph, "초중등교육법시행령", 5)[0].law_id, "대통령령:002");
         assert_eq!(search_norms(&norms, "안전점검 기록을 3년간 보존", 5)[0].law_id, "법률:001"); // Q25
+        let (m2_manifest, fast_g) = klaw_store::manifest::open_store_fast(&sdir).unwrap();
+        assert_eq!(fast_g.laws.len(), 4);
+        let idx_hits = search_norms_indexed_or_streaming(&sdir, &m2_manifest, "안전점검 기록을 3년간 보존", 5).unwrap();
+        assert_eq!(idx_hits[0].law_id, "법률:001");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merge_sub_stores_promotes_cross_shard_edges_and_builds_unified_index() {
+        let root = std::env::temp_dir().join(format!("klaw_merge_sub_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let b_law = root.join("b_law");
+        let b_ord = root.join("b_ord");
+        let s_law = root.join("s_law");
+        let s_ord = root.join("s_ord");
+        let s_all = root.join("s_all");
+        fs::create_dir_all(b_law.join("shards")).unwrap();
+        fs::create_dir_all(b_ord.join("shards")).unwrap();
+
+        fs::write(
+            b_law.join("laws_manifest.jsonl"),
+            r#"{"kind":"법률","bare_id":"001","law_id":"법률:001","mst":"법률:101","effective":"20260101","promulgated":"20251201","sha256":"s1","ordin_shard":null,"superseded":false}"#.to_string() + "\n",
+        ).unwrap();
+        fs::write(
+            b_law.join("shards/norm-00.jsonl"),
+            r#"{"law":"001","law_name":"안전기본법","art":1000,"para":1,"item":0,"sent":0,"idx":0,"mod":"OBL","subj":"장관","act":"고시","text":"장관은 안전기준을 고시하여야 한다."}"#.to_string() + "\n",
+        ).unwrap();
+        ingest_build_dir(&b_law, &s_law, Some("2026-12-14")).unwrap();
+
+        fs::write(
+            b_ord.join("laws_manifest.jsonl"),
+            r#"{"kind":"조례","bare_id":"901","law_id":"조례:901","mst":"조례:901","effective":"20260201","promulgated":"20260115","sha256":"s9","ordin_shard":"p00","superseded":false}"#.to_string() + "\n",
+        ).unwrap();
+        fs::write(
+            b_ord.join("refs.jsonl"),
+            r#"{"src":"901","src_name":"서울시 안전조례","src_art":1000,"dst":null,"dst_name":"안전기본법","dst_art":1000}"#.to_string() + "\n",
+        ).unwrap();
+        fs::write(
+            b_ord.join("shards/norm-00.jsonl"),
+            r#"{"law":"901","law_name":"서울시 안전조례","art":1000,"para":1,"item":0,"sent":0,"idx":0,"mod":"OBL","subj":"시장","act":"수립","text":"시장은 과태료 부과계획을 수립하여야 한다."}"#.to_string() + "\n",
+        ).unwrap();
+        ingest_build_dir(&b_ord, &s_ord, Some("2026-12-14")).unwrap();
+
+        let merged = klaw_store::ingest::merge_sub_stores(&[s_law, s_ord], &s_all, Some("2026-12-14")).unwrap();
+        assert_eq!(merged.laws_count, 2);
+        assert_eq!(merged.ext_sentinels_count, 0, "cross-shard external sentinel must promote to resolved law");
+        assert_eq!(merged.edges_count, 1);
+        assert_eq!(merged.norms_count, 2);
+        let (_, g) = verify_store(&s_all).unwrap();
+        let hits = search_norms_indexed_or_streaming(&s_all, &merged, "과태료 부과계획", 5).unwrap();
+        assert_eq!(hits[0].law_id, "조례:901");
+        assert_eq!(g.cited_by(g.find_law_idx("법률:001").unwrap()).len(), 1);
 
         let _ = fs::remove_dir_all(&root);
     }

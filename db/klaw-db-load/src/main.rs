@@ -2,7 +2,8 @@
 
 use klaw_db_load::copy_bin::PgDate;
 use klaw_db_load::{
-    build_es_repeatable_read_sync_sql, load_directory, write_copy_binary_bundle, write_idempotent_sql,
+    build_es_repeatable_read_sync_sql, load_directory, stream_copy_binary_bundle_with_store,
+    write_copy_binary_bundle, write_idempotent_sql,
 };
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -18,7 +19,9 @@ fn usage() {
            --kinds <CSV>            적재 대상 (기본: law; 예: law,admrul,ordin)\n\
            --date <YYYY-MM-DD>      스냅샷 수집 기준일 (기본: 경로명 추출 또는 2026-12-14)\n\
            --limit <N>              종류별 최대 파일 수 (0=전체)\n\
+           --jobs <N>               스트리밍 COPY BINARY 병렬 워커 수 (기본: 가용 코어 최대 8)\n\
            --copy-dir <DIR>         PostgreSQL COPY BINARY (.pgbin + load_bundle.sql) 출력 경로\n\
+           --store <DIR>            Plane 1 klaw-store 연동 (002_deps·003_ir_verify .pgbin 3종 함께 출력)\n\
            --sql-out <FILE>         단일 트랜잭션 멱등 SQL 파일 출력\n\
            --psql-cmd <CMD>         생성된 SQL 을 지정한 psql 명령의 stdin 으로 즉시 파이프\n\
            --es-sync-sql <CONSUMER> REPEATABLE READ ES 증분 동기화 스냅샷 SQL 출력\n\
@@ -49,7 +52,11 @@ fn main() -> ExitCode {
     let mut kinds_csv = String::from("law");
     let mut date_str = String::new();
     let mut limit: usize = 0;
+    let mut jobs: usize = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 8))
+        .unwrap_or(4);
     let mut copy_dir: Option<PathBuf> = None;
+    let mut store_dir: Option<PathBuf> = None;
     let mut sql_out: Option<PathBuf> = None;
     let mut psql_cmd: Option<String> = None;
     let mut es_consumer: Option<String> = None;
@@ -75,8 +82,16 @@ fn main() -> ExitCode {
                 limit = args[i + 1].parse().unwrap_or(0);
                 i += 2;
             }
+            "--jobs" if i + 1 < args.len() => {
+                jobs = args[i + 1].parse::<usize>().unwrap_or(4).max(1);
+                i += 2;
+            }
             "--copy-dir" if i + 1 < args.len() => {
                 copy_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--store" if i + 1 < args.len() => {
+                store_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--sql-out" if i + 1 < args.len() => {
@@ -128,6 +143,28 @@ fn main() -> ExitCode {
     let fetched_on = PgDate::parse_flexible(&date_str)
         .or_else(|| infer_date_from_path(&raw))
         .unwrap_or_else(|| PgDate::new(2026, 12, 14).unwrap());
+
+    if let (Some(cdir), None, None) = (&copy_dir, &sql_out, &psql_cmd) {
+        match stream_copy_binary_bundle_with_store(
+            &raw,
+            &kinds,
+            fetched_on,
+            limit,
+            jobs,
+            cdir,
+            &note,
+            store_dir.as_deref(),
+        ) {
+            Ok(sum) => {
+                println!("{}", serde_json::to_string_pretty(&sum).unwrap());
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("COPY BINARY 스트리밍 번들 생성 실패: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
 
     let records = match load_directory(&raw, &kinds, fetched_on, limit) {
         Ok(r) => r,

@@ -6,7 +6,7 @@ use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
 use flate2::Compression;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -216,6 +216,42 @@ impl UnitPackReader {
         self.pack_len
     }
 
+    pub fn entries(&self) -> &[PackIndexEntry] {
+        &self.entries
+    }
+
+    pub fn contains_raw(&self, mode_bit: u8, digest: &[u8; 16]) -> bool {
+        let target = (mode_bit, *digest);
+        self.entries
+            .binary_search_by(|e| (e.mode_bit, e.digest).cmp(&target))
+            .is_ok()
+    }
+
+    pub fn read_entry_compressed(&mut self, ent: &PackIndexEntry) -> Result<Vec<u8>, String> {
+        self.pack_file
+            .seek(SeekFrom::Start(ent.offset))
+            .map_err(|e| e.to_string())?;
+        let mut comp = vec![0u8; ent.comp_len as usize];
+        self.pack_file.read_exact(&mut comp).map_err(|e| e.to_string())?;
+        Ok(comp)
+    }
+
+    pub fn get_compressed_raw(
+        &mut self,
+        mode_bit: u8,
+        digest: &[u8; 16],
+    ) -> Result<Option<Vec<u8>>, String> {
+        let target = (mode_bit, *digest);
+        let Ok(pos) = self
+            .entries
+            .binary_search_by(|e| (e.mode_bit, e.digest).cmp(&target))
+        else {
+            return Ok(None);
+        };
+        let ent = self.entries[pos];
+        self.read_entry_compressed(&ent).map(Some)
+    }
+
     pub fn get_raw(&mut self, mode_bit: u8, digest: &[u8; 16]) -> Result<Option<Vec<u8>>, String> {
         let target = (mode_bit, *digest);
         let Ok(pos) = self
@@ -239,6 +275,151 @@ impl UnitPackReader {
     pub fn get_by_key(&mut self, key: &UnitIrKey) -> Result<Option<Vec<u8>>, String> {
         self.get_raw(key.mode_bit, &key.digest)
     }
+}
+
+fn finish_pack_and_index(
+    store_dir: &Path,
+    pack_file: String,
+    idx_file: String,
+    total_submitted: usize,
+    mut pf: std::io::BufWriter<File>,
+    entries: Vec<PackIndexEntry>,
+) -> Result<PackBuildStats, String> {
+    let pack_path = store_dir.join(&pack_file);
+    let idx_path = store_dir.join(&idx_file);
+    pf.flush().map_err(|e| e.to_string())?;
+    let pf_inner = pf.into_inner().map_err(|e| e.error().to_string())?;
+    pf_inner.sync_all().map_err(|e| e.to_string())?;
+
+    let n_entries =
+        u32::try_from(entries.len()).map_err(|_| "Unit IR 개수 > u32::MAX".to_string())?;
+    let mut idx_buf = Vec::with_capacity(12 + entries.len() * IDX_ENTRY_BYTES);
+    idx_buf.extend_from_slice(IDX_MAGIC);
+    idx_buf.extend_from_slice(&IDX_VERSION.to_le_bytes());
+    idx_buf.extend_from_slice(&n_entries.to_le_bytes());
+    for e in &entries {
+        idx_buf.push(e.mode_bit);
+        idx_buf.extend_from_slice(&e.digest);
+        idx_buf.extend_from_slice(&e.offset.to_le_bytes());
+        idx_buf.extend_from_slice(&e.comp_len.to_le_bytes());
+    }
+    {
+        let mut idx_f =
+            File::create(&idx_path).map_err(|e| format!("{}: {e}", idx_path.display()))?;
+        idx_f.write_all(&idx_buf).map_err(|e| e.to_string())?;
+        idx_f.sync_all().map_err(|e| e.to_string())?;
+    }
+
+    let pack_sha256 = sha256_file_streaming(&pack_path)?;
+    let idx_sha256 = sha256_file_streaming(&idx_path)?;
+    Ok(PackBuildStats {
+        total_submitted,
+        unique_stored: entries.len(),
+        pack_file,
+        pack_sha256,
+        idx_file,
+        idx_sha256,
+    })
+}
+
+/// 이전 세대(`prev_reader`)에 이미 존재하는 `(mode_bit, digest)` 블록은 재압축 없이 원시 Deflate 바이트를 그대로 복사하고,
+/// 신규 키(`new_payloads`)만 압축하여 결정적 정렬 순서로 새 세대 Packfile 을 기록한다.
+pub fn write_unit_packfile_incremental(
+    store_dir: &Path,
+    gen_prefix: &str,
+    total_submitted: usize,
+    new_payloads: &BTreeMap<(u8, [u8; 16]), Vec<u8>>,
+    mut prev_reader: Option<&mut UnitPackReader>,
+    reused_keys: &BTreeSet<(u8, [u8; 16])>,
+) -> Result<PackBuildStats, String> {
+    fs::create_dir_all(store_dir).map_err(|e| e.to_string())?;
+    let pack_file = format!("units.{gen_prefix}.pack");
+    let idx_file = format!("units.{gen_prefix}.idx");
+    let pack_path = store_dir.join(&pack_file);
+
+    let mut all_keys: BTreeSet<(u8, [u8; 16])> = reused_keys.clone();
+    for &k in new_payloads.keys() {
+        all_keys.insert(k);
+    }
+
+    let raw_pf = File::create(&pack_path).map_err(|e| format!("{}: {e}", pack_path.display()))?;
+    let mut pf = std::io::BufWriter::with_capacity(1 << 20, raw_pf);
+    pf.write_all(PACK_MAGIC).map_err(|e| e.to_string())?;
+    let mut offset = PACK_MAGIC.len() as u64;
+    let mut entries = Vec::with_capacity(all_keys.len());
+
+    for (mode_bit, digest) in all_keys {
+        let comp = if let Some(payload) = new_payloads.get(&(mode_bit, digest)) {
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(payload).map_err(|e| e.to_string())?;
+            enc.finish().map_err(|e| e.to_string())?
+        } else {
+            let rd = prev_reader
+                .as_deref_mut()
+                .ok_or_else(|| "이전 세대 Packfile 리더가 없습니다".to_string())?;
+            rd.get_compressed_raw(mode_bit, &digest)?
+                .ok_or_else(|| "이전 세대 Packfile 에서 재사용 키를 찾지 못함".to_string())?
+        };
+        let comp_len =
+            u32::try_from(comp.len()).map_err(|_| "Unit IR 압축 블록 > 4GiB".to_string())?;
+        pf.write_all(&comp).map_err(|e| e.to_string())?;
+        entries.push(PackIndexEntry {
+            mode_bit,
+            digest,
+            offset,
+            comp_len,
+        });
+        offset = offset
+            .checked_add(comp_len as u64)
+            .ok_or_else(|| String::from("packfile 오프셋 오버플로"))?;
+    }
+
+    finish_pack_and_index(store_dir, pack_file, idx_file, total_submitted, pf, entries)
+}
+
+/// 여러 하위 스토어(`readers`)의 Packfile 들을 압축 해제/재압축 없이 원시 블록 복사로 통합 병합한다.
+pub fn merge_unit_packfiles(
+    store_dir: &Path,
+    gen_prefix: &str,
+    total_submitted: usize,
+    readers: &mut [UnitPackReader],
+) -> Result<PackBuildStats, String> {
+    fs::create_dir_all(store_dir).map_err(|e| e.to_string())?;
+    let mut index_map: BTreeMap<(u8, [u8; 16]), (usize, PackIndexEntry)> = BTreeMap::new();
+    for (r_idx, rd) in readers.iter().enumerate() {
+        for &ent in rd.entries() {
+            index_map
+                .entry((ent.mode_bit, ent.digest))
+                .or_insert((r_idx, ent));
+        }
+    }
+
+    let pack_file = format!("units.{gen_prefix}.pack");
+    let idx_file = format!("units.{gen_prefix}.idx");
+    let pack_path = store_dir.join(&pack_file);
+    let raw_pf = File::create(&pack_path).map_err(|e| format!("{}: {e}", pack_path.display()))?;
+    let mut pf = std::io::BufWriter::with_capacity(1 << 20, raw_pf);
+    pf.write_all(PACK_MAGIC).map_err(|e| e.to_string())?;
+    let mut offset = PACK_MAGIC.len() as u64;
+    let mut entries = Vec::with_capacity(index_map.len());
+
+    for ((mode_bit, digest), (r_idx, src_ent)) in index_map {
+        let comp = readers[r_idx].read_entry_compressed(&src_ent)?;
+        let comp_len =
+            u32::try_from(comp.len()).map_err(|_| "Unit IR 압축 블록 > 4GiB".to_string())?;
+        pf.write_all(&comp).map_err(|e| e.to_string())?;
+        entries.push(PackIndexEntry {
+            mode_bit,
+            digest,
+            offset,
+            comp_len,
+        });
+        offset = offset
+            .checked_add(comp_len as u64)
+            .ok_or_else(|| String::from("packfile 오프셋 오버플로"))?;
+    }
+
+    finish_pack_and_index(store_dir, pack_file, idx_file, total_submitted, pf, entries)
 }
 
 /// 12B 고정 `Provenance12` 슬라이스를 `KLWPROV1` 리틀엔디언 바이너리(레코드당 정확히 12바이트)로 직렬화한다.

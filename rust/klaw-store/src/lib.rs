@@ -12,3 +12,4 @@ pub mod ingest;
 pub mod key;
 pub mod manifest;
 pub mod pack;
+pub mod search_idx;

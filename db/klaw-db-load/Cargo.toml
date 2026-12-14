@@ -12,6 +12,7 @@ name = "klaw-db-load"
 path = "src/main.rs"
 
 [dependencies]
+klaw-store = { path = "../../rust/klaw-store" }
 klaw-xml = { path = "../../rust/klaw-xml" }
 roxmltree = "0.20"
 serde = { version = "1.0", features = ["derive"] }

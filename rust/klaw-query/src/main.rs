@@ -1,13 +1,14 @@
 //! `kq` CLI: Klaw Plane 1 그래프·규범·충돌·세대차이·0-FN 영향분석·재검증·검색 도구 (`#388` Part 4).
 
 use klaw_query::{
-    analyze_impact_with_surfaces, build_reverify_plan, diff_generations, filter_conflicts,
-    filter_norms, load_jsonl_vec, query_articles, search_laws, search_norms, traverse_khop,
-    ImpactMode,
+    analyze_impact_with_surfaces, build_reverify_plan, diff_generations,
+    filter_conflicts_streaming, filter_norms_indexed_or_streaming, load_jsonl_vec,
+    query_articles_indexed_or_streaming, search_laws, search_norms_indexed_or_streaming,
+    traverse_khop, ImpactMode,
 };
-use klaw_store::ingest::{StoredConflict, StoredNorm, StoredUnitSurface};
+use klaw_store::ingest::StoredUnitSurface;
 use klaw_store::key::Provenance12;
-use klaw_store::manifest::verify_store;
+use klaw_store::manifest::{open_store_fast, verify_store};
 use klaw_store::pack::{decode_provenance_auto, UnitPackReader};
 use serde_json::json;
 use std::fs;
@@ -16,10 +17,11 @@ use std::process::ExitCode;
 
 fn usage() {
     eprintln!(
-        "usage: kq <subcommand> [args...] --store <DIR> [--json]\n\
+        "usage: kq <subcommand> [args...] --store <DIR> [--verify] [--json]\n\
          \n\
          subcommands:\n\
            stats\n\
+           verify\n\
            law <law_id>\n\
            article <law_id> [--jo N] [--jo-br N]\n\
            cites <law_id> [--hops N]\n\
@@ -108,6 +110,7 @@ fn main() -> ExitCode {
     }
     let mut store_dir: Option<String> = None;
     let mut as_json = false;
+    let mut full_verify = false;
     let mut mode = String::from("cfg");
     let mut term_filter: Option<String> = None;
     let mut req_mask: u32 = 0;
@@ -134,6 +137,10 @@ fn main() -> ExitCode {
             }
             "--json" => {
                 as_json = true;
+                i += 1;
+            }
+            "--verify" => {
+                full_verify = true;
                 i += 1;
             }
             "--mode" if i + 1 < args.len() => {
@@ -245,26 +252,47 @@ fn main() -> ExitCode {
         }
     }
 
-    let (manifest, graph) = match verify_store(sdir_p) {
-        Ok(x) => x,
-        Err(e) => {
-            eprintln!("store 검증 실패: {e}");
-            return ExitCode::from(1);
+    let (manifest, graph) = if full_verify || cmd == "verify" {
+        match verify_store(sdir_p) {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("store 검증 실패: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        match open_store_fast(sdir_p) {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("store 열기 실패: {e}");
+                return ExitCode::from(1);
+            }
         }
     };
 
-    let load_norms = || -> Result<Vec<StoredNorm>, String> {
-        match &manifest.norms_file {
-            Some(nf) => load_jsonl_vec(&sdir_p.join(nf)),
-            None => Ok(Vec::new()),
+    if cmd == "verify" {
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({"verified": true, "manifest": manifest}))
+                    .unwrap()
+            );
+        } else {
+            println!(
+                "verify OK: v{} ({}) laws={} arts={} edges={} units_uniq={} norms={} conflicts={}",
+                manifest.version,
+                manifest.snap_date,
+                manifest.laws_count,
+                manifest.arts_count,
+                manifest.edges_count,
+                manifest.unique_units_count,
+                manifest.norms_count,
+                manifest.conflicts_count
+            );
         }
-    };
-    let load_conflicts = || -> Result<Vec<StoredConflict>, String> {
-        match &manifest.conflicts_file {
-            Some(cf) => load_jsonl_vec(&sdir_p.join(cf)),
-            None => Ok(Vec::new()),
-        }
-    };
+        return ExitCode::SUCCESS;
+    }
+
     let load_surfaces = || -> Result<Vec<StoredUnitSurface>, String> {
         match &manifest.unit_surfaces_file {
             Some(uf) => load_jsonl_vec(&sdir_p.join(uf)),
@@ -322,14 +350,14 @@ fn main() -> ExitCode {
                 eprintln!("law_id 필요");
                 return ExitCode::from(2);
             };
-            let norms = match load_norms() {
-                Ok(n) => n,
-                Err(e) => {
-                    eprintln!("norms 로드 실패: {e}");
-                    return ExitCode::from(1);
-                }
-            };
-            match query_articles(&graph, &norms, lid, jo_filter, jo_br_filter) {
+            match query_articles_indexed_or_streaming(
+                sdir_p,
+                &manifest,
+                &graph,
+                lid,
+                jo_filter,
+                jo_br_filter,
+            ) {
                 Ok(rows) => {
                     if as_json {
                         println!("{}", serde_json::to_string_pretty(&rows).unwrap());
@@ -462,21 +490,21 @@ fn main() -> ExitCode {
             }
         }
         "norms" => {
-            let norms = match load_norms() {
-                Ok(n) => n,
-                Err(e) => {
-                    eprintln!("norms 로드 실패: {e}");
-                    return ExitCode::from(1);
-                }
-            };
-            let rows = filter_norms(
-                &norms,
+            let rows = match filter_norms_indexed_or_streaming(
+                sdir_p,
+                &manifest,
                 law_filter.as_deref(),
                 jo_filter,
                 kind_filter.as_deref(),
                 mod_filter.as_deref(),
                 limit,
-            );
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("norms 조회 실패: {e}");
+                    return ExitCode::from(1);
+                }
+            };
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&rows).unwrap());
             } else {
@@ -489,20 +517,22 @@ fn main() -> ExitCode {
             }
         }
         "conflicts" => {
-            let conflicts = match load_conflicts() {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!("conflicts 로드 실패: {e}");
-                    return ExitCode::from(1);
-                }
+            let rows = match &manifest.conflicts_file {
+                Some(cf) => match filter_conflicts_streaming(
+                    &sdir_p.join(cf),
+                    law_filter.as_deref(),
+                    grade_filter.as_deref(),
+                    kind_filter.as_deref(),
+                    limit,
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("conflicts 조회 실패: {e}");
+                        return ExitCode::from(1);
+                    }
+                },
+                None => Vec::new(),
             };
-            let rows = filter_conflicts(
-                &conflicts,
-                law_filter.as_deref(),
-                grade_filter.as_deref(),
-                kind_filter.as_deref(),
-                limit,
-            );
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&rows).unwrap());
             } else {
@@ -536,12 +566,17 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            let surfaces = match load_surfaces() {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("unit_surfaces 로드 실패: {e}");
-                    return ExitCode::from(1);
+            let need_surfaces = cmd == "reverify" || term_filter.is_some();
+            let surfaces = if need_surfaces {
+                match load_surfaces() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("unit_surfaces 로드 실패: {e}");
+                        return ExitCode::from(1);
+                    }
                 }
+            } else {
+                Vec::new()
             };
             let sf_opt = if surfaces.len() == prov.len() {
                 Some(surfaces.as_slice())
@@ -610,14 +645,15 @@ fn main() -> ExitCode {
                 hits.extend(search_laws(&graph, q, limit));
             }
             if scope == "norms" || scope == "all" {
-                let norms = match load_norms() {
-                    Ok(n) => n,
+                let norm_hits = match search_norms_indexed_or_streaming(sdir_p, &manifest, q, limit)
+                {
+                    Ok(h) => h,
                     Err(e) => {
-                        eprintln!("norms 로드 실패: {e}");
+                        eprintln!("norms 검색 실패: {e}");
                         return ExitCode::from(1);
                     }
                 };
-                hits.extend(search_norms(&norms, q, limit));
+                hits.extend(norm_hits);
             }
             hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.law_id.cmp(&b.law_id)));
             hits.truncate(limit);

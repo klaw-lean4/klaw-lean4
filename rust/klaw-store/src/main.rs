@@ -2,14 +2,14 @@
 //! - `klaw-store verify [--store] <STORE_DIR>`
 //! - `klaw-store ingest --build-out <OUT_DIR> --store <STORE_DIR> [--snap-date YYYY-MM-DD]`
 
-use klaw_store::ingest::ingest_build_dir;
+use klaw_store::ingest::{ingest_build_dir, merge_sub_stores};
 use klaw_store::manifest::verify_store;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 fn usage() {
     eprintln!(
-        "usage:\n  klaw-store verify [--store] <STORE_DIR>\n  klaw-store ingest --build-out <OUT_DIR> --store <STORE_DIR> [--snap-date YYYY-MM-DD]"
+        "usage:\n  klaw-store verify [--store] <STORE_DIR>\n  klaw-store ingest --build-out <OUT_DIR> --store <STORE_DIR> [--snap-date YYYY-MM-DD]\n  klaw-store merge --sub-stores <DIR1,DIR2,...> --store <STORE_DIR> [--snap-date YYYY-MM-DD]"
     );
 }
 
@@ -97,6 +97,64 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("klaw-store ingest FAIL: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Some("merge") => {
+            let mut sub_stores_csv: Option<String> = None;
+            let mut store_dir: Option<String> = None;
+            let mut snap_date: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--sub-stores" if i + 1 < args.len() => {
+                        sub_stores_csv = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--store" if i + 1 < args.len() => {
+                        store_dir = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--snap-date" if i + 1 < args.len() => {
+                        snap_date = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    other => {
+                        eprintln!("알 수 없는 인자: {other}");
+                        usage();
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let (Some(subs_raw), Some(sdir)) = (sub_stores_csv, store_dir) else {
+                usage();
+                return ExitCode::from(2);
+            };
+            let subs: Vec<PathBuf> = subs_raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .collect();
+            match merge_sub_stores(&subs, Path::new(&sdir), snap_date.as_deref()) {
+                Ok(m) => {
+                    println!(
+                        "klaw-store merge OK (v{}, laws={}, arts={}, edges={}, ext={}, units={}/{}, norms={}, conflicts={})",
+                        m.version,
+                        m.laws_count,
+                        m.arts_count,
+                        m.edges_count,
+                        m.ext_sentinels_count,
+                        m.unique_units_count,
+                        m.total_units_count,
+                        m.norms_count,
+                        m.conflicts_count
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("klaw-store merge FAIL: {e}");
                     ExitCode::from(1)
                 }
             }

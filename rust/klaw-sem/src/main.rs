@@ -14,7 +14,7 @@
 use indexmap::IndexMap;
 use klaw_sem::chains::{delegation_chains, LawBrief};
 use klaw_sem::pyjson::{self, Style};
-use klaw_sem::sem::{self, Env, WorkOut};
+use klaw_sem::sem::{self, Env};
 use klaw_sem::total::{coverage, Counter, Total};
 use klaw_sem::{junyong, penalty};
 use rayon::prelude::*;
@@ -48,25 +48,72 @@ fn opts(args: &[String]) -> HashMap<String, String> {
     o
 }
 
+fn unwrap_law_json_line(l: &str) -> Option<Value> {
+    let t = l.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let v: Value = serde_json::from_str(t).unwrap_or_else(|e| die(&format!("law json: {e}")));
+    if v.get("file").is_some() && v.get("law").is_some() && v.get("articles").is_none() {
+        match v.get("law") {
+            Some(Value::Null) | None => None,
+            Some(x) => Some(x.clone()),
+        }
+    } else {
+        Some(v)
+    }
+}
+
 /// 법령 JSONL 의 줄을 하나씩: `klaw-xml parse` 의 `{"file","law","err"}` 줄이면 law 를 꺼낸다(law 가 없으면 건너뜀).
 fn for_each_law(path: &str, mut f: impl FnMut(Value) -> bool) {
-    let rd = BufReader::new(File::open(path).unwrap_or_else(|e| die(&format!("laws {path}: {e}"))));
+    let rd = BufReader::with_capacity(1 << 20, File::open(path).unwrap_or_else(|e| die(&format!("laws {path}: {e}"))));
     for l in rd.lines() {
         let l = l.expect("read laws");
-        if l.trim().is_empty() {
+        if let Some(law) = unwrap_law_json_line(&l) {
+            if !f(law) {
+                break;
+            }
+        }
+    }
+}
+
+/// 대용량 `laws.jsonl` 원문 줄을 `chunk_size` 단위로 읽어 `rayon` 워커에서 병렬 JSON 역직렬화·매핑한 뒤 입력 순서대로 소비한다.
+fn for_each_law_par_map<T: Send>(
+    path: &str,
+    chunk_size: usize,
+    map_fn: impl Fn(Value) -> Option<T> + Sync,
+    mut consume_fn: impl FnMut(T),
+) {
+    let rd = BufReader::with_capacity(
+        1 << 20,
+        File::open(path).unwrap_or_else(|e| die(&format!("laws {path}: {e}"))),
+    );
+    let cap = chunk_size.max(32);
+    let mut raw_lines: Vec<String> = Vec::with_capacity(cap);
+    for ln in rd.lines() {
+        let ln = ln.expect("read laws");
+        if ln.trim().is_empty() {
             continue;
         }
-        let v: Value = serde_json::from_str(&l).unwrap_or_else(|e| die(&format!("law json: {e}")));
-        let law = if v.get("file").is_some() && v.get("law").is_some() && v.get("articles").is_none() {
-            match v.get("law") {
-                Some(Value::Null) | None => continue,
-                Some(x) => x.clone(),
+        raw_lines.push(ln);
+        if raw_lines.len() >= cap {
+            let mapped: Vec<Option<T>> = raw_lines
+                .par_iter()
+                .map(|s| unwrap_law_json_line(s).and_then(&map_fn))
+                .collect();
+            raw_lines.clear();
+            for item in mapped.into_iter().flatten() {
+                consume_fn(item);
             }
-        } else {
-            v
-        };
-        if !f(law) {
-            break;
+        }
+    }
+    if !raw_lines.is_empty() {
+        let mapped: Vec<Option<T>> = raw_lines
+            .par_iter()
+            .map(|s| unwrap_law_json_line(s).and_then(&map_fn))
+            .collect();
+        for item in mapped.into_iter().flatten() {
+            consume_fn(item);
         }
     }
 }
@@ -161,24 +208,44 @@ fn run_penalty(briefs: &[LawBrief], sem_dir: &Path, window: usize, rows_out: Opt
 }
 
 fn write_ord_deleg(laws_path: &str, out: &Path) -> PathBuf {
+    let (_, ord_out) = read_briefs_and_write_ord_deleg_par(laws_path, out, 128);
+    ord_out
+}
+
+/// 단일 병렬 스캔으로 `LawBrief` 배열과 `ordinance_delegations.jsonl` 을 동시에 추출한다 (기존 단일스레드 2회 스캔 통합).
+fn read_briefs_and_write_ord_deleg_par(
+    laws_path: &str,
+    out: &Path,
+    chunk_size: usize,
+) -> (Vec<LawBrief>, PathBuf) {
     std::fs::create_dir_all(out).unwrap_or_else(|e| die(&format!("{}: {e}", out.display())));
+    let mut briefs = Vec::new();
     let mut ord_rows: Vec<(String, i64, i64, Value)> = Vec::new();
-    for_each_law(laws_path, |l| {
-        if let Ok(mut rs) = klaw_rec::rec::extract_ord_deleg_law(&l) {
+    for_each_law_par_map(
+        laws_path,
+        chunk_size,
+        |l| {
+            let b = brief(&l);
+            let rs = klaw_rec::rec::extract_ord_deleg_law(&l).unwrap_or_default();
+            Some((b, rs))
+        },
+        |(b, mut rs)| {
+            briefs.push(b);
             ord_rows.append(&mut rs);
-        }
-        true
-    });
+        },
+    );
     ord_rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     let ord_out = out.join("ordinance_delegations.jsonl");
     {
-        let mut ow = BufWriter::new(File::create(&ord_out).unwrap_or_else(|e| die(&format!("{}: {e}", ord_out.display()))));
+        let mut ow = BufWriter::new(
+            File::create(&ord_out).unwrap_or_else(|e| die(&format!("{}: {e}", ord_out.display()))),
+        );
         for (_, _, _, v) in &ord_rows {
             ow.write_all(&pyjson::line(v, Style::Std)).expect("ord_deleg write");
         }
         ow.flush().expect("ord_deleg flush");
     }
-    ord_out
+    (briefs, ord_out)
 }
 
 fn cmd_run(o: HashMap<String, String>) {
@@ -203,8 +270,8 @@ fn cmd_run(o: HashMap<String, String>) {
     let window: usize = o.get("window").map(|x| x.parse().unwrap()).unwrap_or(nthreads * 4);
     let t0 = std::time::Instant::now();
 
-    // 1. 법령 요약과 위임 사슬 (문맥 전용 법령 포함)
-    let briefs = read_briefs(&laws_path);
+    // 1. 법령 요약 + 조례 위임 문구 단일 병렬 추출, 위임 사슬 구축
+    let (briefs, ord_out) = read_briefs_and_write_ord_deleg_par(&laws_path, &out, window * 4);
     let chains: Map<String, Value> = if let Some(p) = o.get("chains") {
         match serde_json::from_reader(BufReader::new(File::open(p).expect("chains"))).expect("chains json") {
             Value::Object(m) => m,
@@ -219,16 +286,13 @@ fn cmd_run(o: HashMap<String, String>) {
         write_file(p, pyjson::std_string(&Value::Object(chains.clone())).as_bytes());
     }
     // 법령별 레코드 캐시(#180, 파이썬 run_sem 과 같은 sem/_rec/<법령>.pkl 과 색인 sem/_rec_index.pkl). --rec-ver 를 주면 켠다.
-    // 다시 분석할 법령(todo)은 실행 머리에서 정한다(색인이 맞고 레코드 파일과 sem 캐시가 있으면 재사용, volatile 은 늘 todo).
-    // --rec-todo 를 주면 그 목록을 쓴다(두 번 도는 경우 첫 실행이 --rec-todo-out 으로 남긴 것). --knp-collect 실행은 쓰지 않는다.
     let sem_dir = out.join("sem");
     let rec_dir = sem_dir.join("_rec");
     let rec_index_path = sem_dir.join("_rec_index.pkl");
     let rec_ver = o.get("rec-ver").map(|s| klaw_rec::recpkl::ver_of(s).unwrap_or_else(|e| die(&e)));
     let mut rec_todo: HashSet<String> = HashSet::new();
-    let mut rec_meta: HashMap<String, (klaw_rec::recpkl::P, klaw_rec::recpkl::P, klaw_rec::recpkl::P)> = HashMap::new(); // volatile 이 아닌 todo → (sha, csig, sig)
+    let mut rec_meta: HashMap<String, (klaw_rec::recpkl::P, klaw_rec::recpkl::P, klaw_rec::recpkl::P)> = HashMap::new();
     let mut rec_drop: Vec<String> = Vec::new();
-    let ord_out = write_ord_deleg(&laws_path, &out);
     let ord_csv = match o.get("ord-deleg") {
         Some(extra) if !extra.is_empty() => format!("{},{}", ord_out.display(), extra),
         _ => ord_out.display().to_string(),
@@ -239,7 +303,7 @@ fn cmd_run(o: HashMap<String, String>) {
     let mut rec_index = None;
     if let Some(ver) = &rec_ver {
         std::fs::create_dir_all(&rec_dir).expect("rec dir");
-        let old = sem_dir.join("_rec_cache.pkl"); // 옛 단일 파일은 옮기지 않고 지운다(#186)
+        let old = sem_dir.join("_rec_cache.pkl");
         if old.exists() && !o.contains_key("knp-collect") {
             std::fs::remove_file(&old).unwrap_or_else(|e| die(&format!("{}: {e}", old.display())));
         }
@@ -248,36 +312,60 @@ fn cmd_run(o: HashMap<String, String>) {
             serde_json::from_reader(BufReader::new(File::open(p).unwrap_or_else(|e| die(&format!("rec-todo: {e}"))))).expect("rec-todo json")
         });
         let mut order: Vec<String> = vec![];
-        for_each_law(&laws_path, |l| {
-            if is_ctx(&l) {
-                return true;
-            }
-            let lid = klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null));
-            let vol = sem::volatile(&l);
-            let sha = klaw_rec::recpkl::P::from_json(l.get("sha256").unwrap_or(&Value::Null));
-            let cs = klaw_rec::recpkl::ctx_sig(&l, Some(&chains), ord_deleg.as_ref()).unwrap_or_else(|e| die(&format!("law_ctx {lid}: {e}")));
-            let sig = klaw_rec::recpkl::P::Str(sem::law_input_sig(&l));
-            let is_todo = match &given {
-                Some(g) => g.contains(&lid),
-                None => {
-                    let hit = !vol
-                        && idx.map.get(&lid) == Some(&klaw_rec::recpkl::P::Tuple(vec![sha.clone(), cs.clone(), sig.clone()]))
-                        && klaw_rec::recpkl::rec_path(&rec_dir, &lid).exists()
-                        && sem_dir.join(format!("{lid}.jsonl")).exists();
-                    !hit
+        for_each_law_par_map(
+            &laws_path,
+            window * 4,
+            |l| {
+                if is_ctx(&l) {
+                    return None;
                 }
-            };
-            if is_todo {
-                if !vol {
-                    rec_meta.insert(lid.clone(), (sha, cs, sig));
-                } else if idx.map.contains_key(&lid) {
+                let lid = klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null));
+                let vol = sem::volatile(&l);
+                let sha = klaw_rec::recpkl::P::from_json(l.get("sha256").unwrap_or(&Value::Null));
+                let cs = klaw_rec::recpkl::ctx_sig(&l, Some(&chains), ord_deleg.as_ref())
+                    .unwrap_or_else(|e| die(&format!("law_ctx {lid}: {e}")));
+                let is_todo = match &given {
+                    Some(g) => g.contains(&lid),
+                    None => {
+                        if vol
+                            || !klaw_rec::recpkl::rec_path(&rec_dir, &lid).exists()
+                            || !sem_dir.join(format!("{lid}.jsonl")).exists()
+                        {
+                            true
+                        } else if let Some(klaw_rec::recpkl::P::Tuple(prev)) = idx.map.get(&lid) {
+                            if prev.len() == 3 && prev[0] == sha && prev[1] == cs {
+                                let sig = klaw_rec::recpkl::P::Str(sem::law_input_sig(&l));
+                                prev[2] != sig
+                            } else {
+                                true
+                            }
+                        } else {
+                            true
+                        }
+                    }
+                };
+                if is_todo {
+                    let meta = if !vol {
+                        let sig = klaw_rec::recpkl::P::Str(sem::law_input_sig(&l));
+                        Some((sha, cs, sig))
+                    } else {
+                        None
+                    };
+                    Some((lid, vol, meta))
+                } else {
+                    None
+                }
+            },
+            |(lid, vol, meta)| {
+                if let Some(m) = meta {
+                    rec_meta.insert(lid.clone(), m);
+                } else if vol && idx.map.contains_key(&lid) {
                     rec_drop.push(lid.clone());
                 }
                 order.push(lid.clone());
                 rec_todo.insert(lid);
-            }
-            true
-        });
+            },
+        );
         if let Some(p) = o.get("rec-todo-out") {
             write_file(p, pyjson::std_string(&json!(order)).as_bytes());
         }
@@ -300,7 +388,36 @@ fn cmd_run(o: HashMap<String, String>) {
         klaw_rec::rec::KNP_COLLECT.set(Default::default()).unwrap();
     }
 
-    // 2. run_sem: 법령마다 sem 캐시·분석·레코드, 부모는 법령 순서로 합친다
+    // 준용 전파 대상 법령 집합을 미리 계산해 run_sem 단일 패스 중에 함께 수집한다 (별도 5번째 파일 재스캔 제거).
+    let jy_edges_opt: Option<Vec<Value>> = o.get("junyong").map(|jp| {
+        let jy = read_jsonl(jp);
+        let byid: HashSet<String> = briefs
+            .iter()
+            .filter(|l| !l.context)
+            .map(|l| l.id.clone())
+            .collect();
+        junyong::edges(&jy, &byid).unwrap_or_else(|e| die(&format!("junyong: {e}")))
+    });
+    let need_src: HashSet<String> = jy_edges_opt
+        .as_ref()
+        .map(|es| {
+            es.iter()
+                .filter_map(|j| j.get("src").and_then(|v| v.as_str()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let need_dst: HashSet<String> = jy_edges_opt
+        .as_ref()
+        .map(|es| {
+            es.iter()
+                .filter_map(|j| j.get("dst").and_then(|v| v.as_str()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut src_laws: HashMap<String, Value> = HashMap::new();
+    let mut dst_expired: HashMap<String, Vec<klaw_rec::rec::ExpRow>> = HashMap::new();
+
+    // 2. run_sem: 원문 JSONL 줄 역직렬화부터 sem::worker 실행까지 rayon 병렬로 수행하고 법령 순서대로 합친다
     let sd = out.join("shards");
     std::fs::create_dir_all(&sem_dir).expect("sem dir");
     std::fs::create_dir_all(&sd).expect("shards dir");
@@ -320,15 +437,36 @@ fn cmd_run(o: HashMap<String, String>) {
     let mut errors: IndexMap<String, String> = IndexMap::new();
     let (mut cached_n, mut n_laws, mut n_typing) = (0u64, 0u64, 0u64);
     let mut typing_out: Option<BufWriter<File>> = o.get("typing").map(|p| BufWriter::new(File::create(p).expect("typing")));
-    let mut batch: Vec<Value> = Vec::with_capacity(window);
-    let mut flush = |batch: &mut Vec<Value>| {
-        let res: Vec<WorkOut> = batch.par_iter().map(|l| sem::worker(l, &env)).collect();
-        for (l, w) in batch.iter().zip(res) {
-            n_laws += 1;
+
+    for_each_law_par_map(
+        &laws_path,
+        window,
+        |l| {
+            if is_ctx(&l) {
+                return None;
+            }
             let lid = klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null));
+            let w = sem::worker(&l, &env);
+            let exp_opt = if need_dst.contains(&lid) {
+                let exp = klaw_rec::rec::parse_expired(l.get("expired"));
+                if exp.is_empty() { None } else { Some(exp) }
+            } else {
+                None
+            };
+            let src_opt = if need_src.contains(&lid) { Some(l) } else { None };
+            Some((lid, w, exp_opt, src_opt))
+        },
+        |(lid, w, exp_opt, src_opt)| {
+            if let Some(exp) = exp_opt {
+                dst_expired.insert(lid.clone(), exp);
+            }
+            if let Some(sl) = src_opt {
+                src_laws.insert(lid.clone(), sl);
+            }
+            n_laws += 1;
             if let Some(e) = w.err {
                 errors.insert(lid, e);
-                continue;
+                return;
             }
             cached_n += w.cached as u64;
             total.absorb(w.st.as_ref().unwrap()).unwrap_or_else(|e| die(&e));
@@ -338,7 +476,9 @@ fn cmd_run(o: HashMap<String, String>) {
                 }
             }
             for (kind, n, b) in w.shard_lines {
-                let f = files.entry((kind, n)).or_insert_with(|| BufWriter::new(File::create(sd.join(format!("{kind}-{n:02}.jsonl"))).expect("shard")));
+                let f = files.entry((kind, n)).or_insert_with(|| {
+                    BufWriter::new(File::create(sd.join(format!("{kind}-{n:02}.jsonl"))).expect("shard"))
+                });
                 f.write_all(&b).unwrap();
             }
             for t in w.typing {
@@ -347,20 +487,8 @@ fn cmd_run(o: HashMap<String, String>) {
                     f.write_all(&pyjson::line(&t, Style::Std)).unwrap();
                 }
             }
-        }
-        batch.clear();
-    };
-    for_each_law(&laws_path, |l| {
-        if !is_ctx(&l) {
-            batch.push(l);
-            if batch.len() >= window {
-                flush(&mut batch);
-            }
-        }
-        true
-    });
-    flush(&mut batch);
-    drop(flush);
+        },
+    );
     for (_, mut f) in files {
         f.flush().unwrap();
     }
@@ -368,7 +496,6 @@ fn cmd_run(o: HashMap<String, String>) {
         f.flush().unwrap();
     }
     let t_sem = t0.elapsed().as_secs_f64();
-    // 레코드 캐시 색인: 다시 분석해 성공한 volatile 아닌 법령만 넣는다(run_sem 의 new_index)
     if let (true, Some(mut idx)) = (writing_rec, rec_index.take()) {
         let mut dirty = false;
         for lid in rec_drop.drain(..) {
@@ -386,39 +513,13 @@ fn cmd_run(o: HashMap<String, String>) {
             idx.save(&rec_index_path).unwrap_or_else(|e| die(&format!("rec index: {e}")));
         }
     }
-    // 템플릿은 run_sem 이 끝날 때까지 것만(파이썬은 준용 옮기기 전에 _knp_cache.pkl 을 쓴다)
     if let (Some(p), Some(k)) = (o.get("knp-templates"), knp.as_ref()) {
         k.write_templates(Path::new(p)).unwrap_or_else(|e| die(&format!("knp-templates: {e}")));
     }
 
     // 3. propagate_junyong
     let mut n_moved = 0u64;
-    if let Some(jp) = o.get("junyong") {
-        let jy = read_jsonl(jp);
-        let byid: HashSet<String> = briefs.iter().filter(|l| !l.context).map(|l| l.id.clone()).collect();
-        let edges = junyong::edges(&jy, &byid).unwrap_or_else(|e| die(&format!("junyong: {e}")));
-        drop(jy);
-        let need_src: HashSet<String> = edges.iter().filter_map(|j| j.get("src").and_then(|v| v.as_str()).map(|s| s.to_string())).collect();
-        let need_dst: HashSet<String> = edges.iter().filter_map(|j| j.get("dst").and_then(|v| v.as_str()).map(|s| s.to_string())).collect();
-        let mut src_laws: HashMap<String, Value> = HashMap::new();
-        let mut dst_expired: HashMap<String, Vec<klaw_rec::rec::ExpRow>> = HashMap::new();
-        if !need_src.is_empty() || !need_dst.is_empty() {
-            for_each_law(&laws_path, |l| {
-                if !is_ctx(&l) {
-                    let id = klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null));
-                    if need_dst.contains(&id) {
-                        let exp = klaw_rec::rec::parse_expired(l.get("expired"));
-                        if !exp.is_empty() {
-                            dst_expired.insert(id.clone(), exp);
-                        }
-                    }
-                    if need_src.contains(&id) {
-                        src_laws.insert(id, l);
-                    }
-                }
-                true
-            });
-        }
+    if let Some(edges) = jy_edges_opt {
         let knp_sig = if let Some(kp) = o.get("knp") {
             let mut h = sha2::Sha256::new();
             use sha2::Digest as _;
