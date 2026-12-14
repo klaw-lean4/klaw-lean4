@@ -1269,10 +1269,13 @@ fn stage_parse(b: &mut Build) -> R<bool> {
     let mut lw = Spool::new(laws_path.clone())?;
     let mut seen: HashMap<String, String> = HashMap::new();
     let date = b.a.date.clone();
-    // 1차 스캔 (#386, #411): --latest-mst 모드에서만 경량 메타 구조체로 역직렬화해
-    // 동일 kind:id 중 raw 우선, 기준일 이하 시행 판본 우선, 최신 판본(effective DESC, prom DESC, mst DESC)을 결정적으로 선택한다.
+    // 1차 스캔 (#386, #410, #411): 경량 메타 구조체로 역직렬화해
+    // (1) 동일 raw_id 에서 2종 이상 kind 가 충돌하는 경우를 파악하고,
+    // (2) --latest-mst 모드에서는 동일 kind:id 중 raw 우선, 기준일 이하 시행 판본 우선,
+    //     최신 판본(effective DESC, prom DESC, mst DESC)을 결정적으로 선택한다.
     let mut best_by_key: HashMap<String, (usize, EditionRank)> = HashMap::new();
-    if b.a.latest_mst {
+    let mut surviving_kinds: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    {
         #[derive(serde::Deserialize)]
         struct EffClauseMeta {
             #[serde(default)]
@@ -1295,25 +1298,30 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             if !truthy(Some(&meta.id)) {
                 continue;
             }
-            let id = id_str(&meta.id);
-            let kind = meta.kind.as_deref().unwrap_or("").trim();
-            let dkey = if kind.is_empty() { id } else { format!("{kind}:{id}") };
-            let prom = meta.eff_clause.and_then(|ec| ec.prom);
-            let rank = edition_rank_parts(
-                i < raw_len,
-                meta.effective.as_deref().unwrap_or(""),
-                prom.as_deref(),
-                f,
-                &date,
-            );
-            match best_by_key.get(&dkey) {
-                Some((_, prev_rank)) if prev_rank >= &rank => {}
-                _ => {
-                    best_by_key.insert(dkey, (i, rank));
+            let raw_id = id_str(&meta.id);
+            let kind = meta.kind.as_deref().unwrap_or("").trim().to_string();
+            let dkey = dedup_key_parts(&raw_id, &kind);
+            surviving_kinds.entry(raw_id).or_default().insert(kind);
+            if b.a.latest_mst {
+                let prom = meta.eff_clause.and_then(|ec| ec.prom);
+                let rank = edition_rank_parts(
+                    i < raw_len,
+                    meta.effective.as_deref().unwrap_or(""),
+                    prom.as_deref(),
+                    f,
+                    &date,
+                );
+                match best_by_key.get(&dkey) {
+                    Some((_, prev_rank)) if prev_rank >= &rank => {}
+                    _ => {
+                        best_by_key.insert(dkey, (i, rank));
+                    }
                 }
             }
         }
     }
+    let id_remap = canonical_id_map(&surviving_kinds);
+    let mut n_disambiguated: usize = 0;
     for (i, f) in all_files.iter().enumerate() {
         let (mut law, from_miss) = match &got[i] {
             Got::Law(k, at, n) => (serde_json::from_slice::<Value>(&read_at(&mut fh[*k as usize], *at, *n)?).map_err(e("law"))?, *k == 1),
@@ -1351,7 +1359,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
         b.files_sha256.insert(f.clone(), id_str(&law["sha256"]));
         let idv = law.get("id").cloned().unwrap_or(Value::Null);
         if truthy(Some(&idv)) {
-            let id = id_str(&idv);
+            let raw_id = id_str(&idv);
             let dkey = dedup_key(&law);
             if let Some((best_i, best_rank)) = best_by_key.get(&dkey) {
                 if *best_i != i {
@@ -1370,6 +1378,14 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                 continue;
             }
             seen.insert(dkey.clone(), f.clone());
+            let id = id_remap.get(&dkey).cloned().unwrap_or_else(|| raw_id.clone());
+            if id != raw_id {
+                if let Some(obj) = law.as_object_mut() {
+                    obj.insert("id".into(), Value::String(id.clone()));
+                    obj.insert("raw_id".into(), Value::String(raw_id));
+                }
+                n_disambiguated += 1;
+            }
             if !date.is_empty() {
                 if let Some(arts) = law.get_mut("articles").and_then(|x| x.as_array_mut()) {
                     for art in arts.iter_mut() {
@@ -1466,6 +1482,9 @@ fn stage_parse(b: &mut Build) -> R<bool> {
         }
     }
     lw.w.flush().map_err(e("laws.jsonl"))?;
+    if n_disambiguated > 0 {
+        println!("[1 parse] kind 충돌로 ID 분리 {n_disambiguated}건");
+    }
     // 새로 읽다가 실패한 파일의 이전 항목은 그대로 남기되, 이번 원문에 없는 판은 지운다 (#328,#300 stale 정리)
     let live: HashSet<&str> = b.files_sha256.values().map(|x| x.as_str())
         .chain(used_fshas.iter().map(|x| x.as_str())).collect();
@@ -2721,10 +2740,99 @@ fn sum_json_numbers(dst: &mut Map<String, Value>, src: &Map<String, Value>) {
 
 type EditionRank = (bool, bool, String, String, u64, String);
 
+fn dedup_key_parts(id: &str, kind: &str) -> String {
+    let kind = kind.trim();
+    if kind.is_empty() {
+        id.to_string()
+    } else {
+        format!("{kind}:{id}")
+    }
+}
+
 fn dedup_key(law: &Value) -> String {
     let id = id_str(&law["id"]);
-    let kind = law.get("kind").and_then(|x| x.as_str()).unwrap_or("").trim();
-    if kind.is_empty() { id } else { format!("{kind}:{id}") }
+    let kind = law.get("kind").and_then(|x| x.as_str()).unwrap_or("");
+    dedup_key_parts(&id, kind)
+}
+
+/// 동일 `raw_id` 에 서로 다른 `kind` 가 충돌할 때 기본 `id` 유지 우선순위 (#410).
+/// 0: 헌법·법률, 1: 대통령령·총리령·부령·헌법기관 규칙, 2: 행정규칙·자치법규·기타.
+fn kind_priority(kind: &str) -> u8 {
+    let k = kind.trim();
+    if matches!(k, "헌법" | "법률") {
+        0
+    } else if k == "대통령령"
+        || k.ends_with("총리령")
+        || k.ends_with("부령")
+        || matches!(
+            k,
+            "국회규칙" | "대법원규칙" | "헌법재판소규칙" | "중앙선거관리위원회규칙" | "감사원규칙"
+        )
+    {
+        1
+    } else {
+        2
+    }
+}
+
+fn disambiguated_id_with_len(raw_id: &str, kind: &str, hex_len: usize) -> String {
+    let k = kind.trim();
+    if k.is_empty() {
+        return format!("{raw_id}_kempty");
+    }
+    let digest = Sha256::digest(k.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let take = hex_len.min(hex.len());
+    format!("{raw_id}_k{}", &hex[..take])
+}
+
+/// `raw_id` 별 공존 `kind` 집합으로부터 충돌 해결 맵(`dedup_key -> canonical_id`)을 결정적으로 생성한다 (#410).
+/// 단일 `kind` 만 존재하면 비워 두어 기존 ID·캐시 호환성을 100% 유지한다.
+fn canonical_id_map(kinds_by_raw_id: &BTreeMap<String, BTreeSet<String>>) -> HashMap<String, String> {
+    let mut used_ids: HashSet<String> = kinds_by_raw_id.keys().cloned().collect();
+    let mut remap: HashMap<String, String> = HashMap::new();
+    for (raw_id, kinds) in kinds_by_raw_id {
+        if kinds.len() <= 1 {
+            continue;
+        }
+        let min_prio = kinds.iter().map(|k| kind_priority(k)).min().unwrap_or(2);
+        let min_count = kinds.iter().filter(|k| kind_priority(k) == min_prio).count();
+        let winner = if min_prio < 2 && min_count == 1 {
+            kinds.iter().find(|k| kind_priority(k) == min_prio).map(|k| k.as_str())
+        } else {
+            None
+        };
+        for kind in kinds {
+            if winner == Some(kind.as_str()) {
+                continue;
+            }
+            let dkey = dedup_key_parts(raw_id, kind);
+            let mut assigned = None;
+            for hlen in [8usize, 12, 16, 64] {
+                let cand = disambiguated_id_with_len(raw_id, kind, hlen);
+                if used_ids.insert(cand.clone()) {
+                    assigned = Some(cand);
+                    break;
+                }
+                if kind.trim().is_empty() {
+                    break;
+                }
+            }
+            let final_id = assigned.unwrap_or_else(|| {
+                let base = disambiguated_id_with_len(raw_id, kind, 8);
+                let mut n = 2usize;
+                loop {
+                    let cand = format!("{base}_{n}");
+                    if used_ids.insert(cand.clone()) {
+                        return cand;
+                    }
+                    n += 1;
+                }
+            });
+            remap.insert(dkey, final_id);
+        }
+    }
+    remap
 }
 
 fn edition_rank_parts(
@@ -3770,6 +3878,7 @@ fn prepare_ordinance_delegations(exe: &Path, law_dir: &str, out_jsonl: &Path, ba
     // 동일 kind:id 중 최신 판본만 남기기 위해 raw_laws.jsonl 에 흘려 기록하고 오프셋만 보관한다 (#411).
     let mut offset: u64 = 0;
     let mut best_by_key: IndexMap<String, (EditionRank, u64, usize)> = IndexMap::new();
+    let mut surviving_kinds: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut no_id_spans: Vec<(u64, usize)> = Vec::new();
     for line in BufReader::new(stdout).lines().map_while(Result::ok) {
         let Ok(row) = serde_json::from_str::<Value>(&line) else { continue };
@@ -3786,7 +3895,10 @@ fn prepare_ordinance_delegations(exe: &Path, law_dir: &str, out_jsonl: &Path, ba
         offset += bytes.len() as u64 + 1;
         let idv = law.get("id");
         if truthy(idv) {
-            let dkey = dedup_key(law);
+            let raw_id = id_str(idv.unwrap());
+            let kind = law.get("kind").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            let dkey = dedup_key_parts(&raw_id, &kind);
+            surviving_kinds.entry(raw_id).or_default().insert(kind);
             let rank = edition_rank(law, file, true, basis_date);
             match best_by_key.get(&dkey) {
                 Some((prev_rank, _, _)) if prev_rank >= &rank => {}
@@ -3798,6 +3910,7 @@ fn prepare_ordinance_delegations(exe: &Path, law_dir: &str, out_jsonl: &Path, ba
             no_id_spans.push(span);
         }
     }
+    let id_remap = canonical_id_map(&surviving_kinds);
     let _ = rlw.flush();
     drop(rlw);
     let st_xml = child.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
@@ -3822,15 +3935,33 @@ fn prepare_ordinance_delegations(exe: &Path, law_dir: &str, out_jsonl: &Path, ba
             return 1;
         }
     };
-    let mut spans: Vec<(u64, usize)> = best_by_key.values().map(|(_, off, len)| (*off, *len)).collect();
-    spans.extend(no_id_spans);
-    spans.sort_unstable_by_key(|(off, _)| *off);
-    for (off, len) in spans {
+    let mut spans: Vec<(u64, usize, Option<String>)> = best_by_key
+        .into_iter()
+        .map(|(dkey, (_, off, len))| (off, len, id_remap.get(&dkey).cloned()))
+        .collect();
+    spans.extend(no_id_spans.into_iter().map(|(off, len)| (off, len, None)));
+    spans.sort_unstable_by_key(|(off, _, _)| *off);
+    for (off, len, remap_id) in spans {
         let Ok(buf) = read_at(&mut rf, off, len) else {
             let _ = fs::remove_dir_all(&tmp);
             return 1;
         };
-        if lw.write_all(&buf).is_err() || lw.write_all(b"\n").is_err() {
+        if let Some(canon_id) = remap_id {
+            let Ok(mut law) = serde_json::from_slice::<Value>(&buf) else {
+                let _ = fs::remove_dir_all(&tmp);
+                return 1;
+            };
+            let raw_id = id_str(&law["id"]);
+            if let Some(obj) = law.as_object_mut() {
+                obj.insert("id".into(), Value::String(canon_id));
+                obj.insert("raw_id".into(), Value::String(raw_id));
+            }
+            let out_line = std_line(&law);
+            if lw.write_all(&out_line).is_err() {
+                let _ = fs::remove_dir_all(&tmp);
+                return 1;
+            }
+        } else if lw.write_all(&buf).is_err() || lw.write_all(b"\n").is_err() {
             let _ = fs::remove_dir_all(&tmp);
             return 1;
         }
@@ -4376,5 +4507,66 @@ mod tests {
     fn ymd_normalizes_fullwidth_digits_to_ascii() {
         assert_eq!(ymd("２０２６-１２-１４"), "20261214");
         assert_eq!(ymd("20261214").len(), 8);
+    }
+
+    #[test]
+    fn canonical_id_map_no_collision_is_empty() {
+        let mut m = BTreeMap::new();
+        m.insert("001234".to_string(), BTreeSet::from(["법률".to_string()]));
+        m.insert("2100000118372".to_string(), BTreeSet::from(["고시".to_string()]));
+        assert!(canonical_id_map(&m).is_empty());
+    }
+
+    #[test]
+    fn canonical_id_map_statute_keeps_bare_id_admrul_gets_suffix() {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "001234".to_string(),
+            BTreeSet::from(["법률".to_string(), "훈령".to_string(), "고시".to_string()]),
+        );
+        let remap = canonical_id_map(&m);
+        assert!(!remap.contains_key("법률:001234"));
+        let h_id = remap.get("훈령:001234").expect("훈령 disambiguated");
+        let g_id = remap.get("고시:001234").expect("고시 disambiguated");
+        assert_ne!(h_id, g_id);
+        assert!(h_id.starts_with("001234_k"));
+        assert!(g_id.starts_with("001234_k"));
+        assert!(h_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+    }
+
+    #[test]
+    fn canonical_id_map_equal_priority_both_get_suffix_order_independent() {
+        let mut m1 = BTreeMap::new();
+        m1.insert(
+            "001234".to_string(),
+            BTreeSet::from(["훈령".to_string(), "고시".to_string()]),
+        );
+        let mut m2 = BTreeMap::new();
+        m2.insert(
+            "001234".to_string(),
+            BTreeSet::from(["고시".to_string(), "훈령".to_string()]),
+        );
+        let r1 = canonical_id_map(&m1);
+        let r2 = canonical_id_map(&m2);
+        assert_eq!(r1, r2);
+        assert_eq!(r1.len(), 2);
+        assert_ne!(r1["훈령:001234"], r1["고시:001234"]);
+    }
+
+    #[test]
+    fn canonical_id_map_handles_empty_kind_and_candidate_collision() {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "001234".to_string(),
+            BTreeSet::from(["".to_string(), "훈령".to_string()]),
+        );
+        let clash = disambiguated_id_with_len("001234", "훈령", 8);
+        m.insert(clash.clone(), BTreeSet::from(["고시".to_string()]));
+
+        let remap = canonical_id_map(&m);
+        assert_eq!(remap.get("001234").map(String::as_str), Some("001234_kempty"));
+        let h_id = &remap["훈령:001234"];
+        assert_ne!(h_id, &clash);
+        assert!(h_id.starts_with("001234_k"));
     }
 }

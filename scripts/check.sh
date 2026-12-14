@@ -269,6 +269,82 @@ grep -q "_disj : Scope.disj" "$hr/lean/KLawC/HoursChecks.lean" && grep -q "_psub
   && grep -q "_clash : clashAt" "$hr/lean/KLawC/HoursChecks.lean" || record_failure "근로시간 정리 생성"
 phase_end
 
+phase_start "6bd. kind:id 충돌 법령 분리 (#410)"
+kid_raw="$tmp_root/kind_id_raw"
+kid_out="$tmp_root/kind_id_out"
+mkdir -p "$kid_raw" "$kid_out"
+cat > "$kid_raw/a_law.xml" <<'XML'
+<?xml version="1.0" encoding="UTF-8"?>
+<법령>
+  <기본정보>
+    <법령ID>001234</법령ID>
+    <법령명_한글>시험기본법</법령명_한글>
+    <법종구분>법률</법종구분>
+    <시행일자>20260101</시행일자>
+  </기본정보>
+  <조문>
+    <조문단위>
+      <조문번호>1</조문번호>
+      <조문내용>제1조(목적) 이 법은 시험을 목적으로 한다.</조문내용>
+    </조문단위>
+  </조문>
+</법령>
+XML
+cat > "$kid_raw/b_admrul.xml" <<'XML'
+<?xml version="1.0" encoding="UTF-8"?>
+<법령>
+  <기본정보>
+    <법령ID>001234</법령ID>
+    <법령명_한글>시험훈령</법령명_한글>
+    <법종구분>훈령</법종구분>
+    <시행일자>20260101</시행일자>
+  </기본정보>
+  <조문>
+    <조문단위>
+      <조문번호>1</조문번호>
+      <조문내용>제1조(기준) 「시험기본법」 제1조에 따라 세부 기준을 정한다.</조문내용>
+    </조문단위>
+  </조문>
+</법령>
+XML
+cat > "$kid_raw/c_notice.xml" <<'XML'
+<?xml version="1.0" encoding="UTF-8"?>
+<법령>
+  <기본정보>
+    <법령ID>001234</법령ID>
+    <법령명_한글>시험고시</법령명_한글>
+    <법종구분>고시</법종구분>
+    <시행일자>20260101</시행일자>
+  </기본정보>
+  <조문>
+    <조문단위>
+      <조문번호>1</조문번호>
+      <조문내용>제1조(적용) 「시험훈령」 제1조에 따라 적용한다.</조문내용>
+    </조문단위>
+  </조문>
+</법령>
+XML
+if ! "$KLAW_BUILD" all --raw "$kid_raw" --out "$kid_out" --incremental --jobs "$check_jobs" > "$kid_out/log.txt" 2>&1; then
+  tail -30 "$kid_out/log.txt"; record_failure "kind:id 충돌 견본 생성(klaw-build)"
+elif ! bash scripts/lake_gate.sh "$kid_out/lean" "$kid_out/lake.txt" KLawC/Shards; then
+  record_failure "kind:id 충돌 견본 Lean 빌드"
+else
+  jq -e '
+    .laws == 3 and
+    .duplicate_skipped_count == 0 and
+    (.law_articles | keys | length) == 3 and
+    (.law_articles | has("001234")) and
+    (.refs_ok // 0) >= 2
+  ' "$kid_out/summary.json" >/dev/null || record_failure "kind:id 충돌 summary.json 검증"
+  jq -e '(.sha256 | keys | length) == 3' "$kid_out/state.json" >/dev/null \
+    || record_failure "kind:id 충돌 state.json sha256 키 3개 유지"
+  [ "$(find "$kid_out/sem" -maxdepth 1 -name '*.jsonl' | wc -l)" -eq 3 ] \
+    || record_failure "kind:id 충돌 sem/*.jsonl 캐시 파일 3개 분리"
+  "$KLAW_BUILD" all --raw "$kid_raw" --out "$kid_out" --incremental --jobs "$check_jobs" > "$kid_out/log2.txt" 2>&1 \
+    || { tail -20 "$kid_out/log2.txt"; record_failure "kind:id 충돌 증분 재실행"; }
+fi
+phase_end
+
 phase_start "6c. 검사 모듈 견본 생성·빌드"
 outc="$tmp_root/checks"
 mkdir -p "$outc"
