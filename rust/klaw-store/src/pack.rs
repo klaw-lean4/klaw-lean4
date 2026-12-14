@@ -70,7 +70,8 @@ where
     let pack_path = store_dir.join(&pack_file);
     let idx_path = store_dir.join(&idx_file);
 
-    let mut pf = File::create(&pack_path).map_err(|e| format!("{}: {e}", pack_path.display()))?;
+    let raw_pf = File::create(&pack_path).map_err(|e| format!("{}: {e}", pack_path.display()))?;
+    let mut pf = std::io::BufWriter::with_capacity(1 << 20, raw_pf);
     pf.write_all(PACK_MAGIC).map_err(|e| e.to_string())?;
     let mut offset = PACK_MAGIC.len() as u64;
     let mut entries = Vec::with_capacity(deduped.len());
@@ -91,7 +92,9 @@ where
             .checked_add(comp_len as u64)
             .ok_or_else(|| String::from("packfile 오프셋 오버플로"))?;
     }
-    pf.sync_all().map_err(|e| e.to_string())?;
+    pf.flush().map_err(|e| e.to_string())?;
+    let pf_inner = pf.into_inner().map_err(|e| e.error().to_string())?;
+    pf_inner.sync_all().map_err(|e| e.to_string())?;
 
     let n_entries = u32::try_from(entries.len()).map_err(|_| "Unit IR 개수 > u32::MAX".to_string())?;
     let mut idx_buf = Vec::with_capacity(12 + entries.len() * IDX_ENTRY_BYTES);

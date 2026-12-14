@@ -136,7 +136,7 @@ fn quick_term_mask(text: &str) -> u32 {
     for tok in text.split_whitespace() {
         let t = tok.trim_end_matches(['.', ',', ';']);
         for (bit, suf) in SUFS.iter().enumerate() {
-            if t == *suf || (t.chars().count() > suf.chars().count() && t.ends_with(suf)) {
+            if t.ends_with(suf) {
                 mask |= 1u32 << bit;
             }
         }
@@ -552,15 +552,16 @@ pub fn ingest_build_dir(
         let mut sem_files: Vec<PathBuf> = fs::read_dir(&sem_dir)
             .map_err(|e| e.to_string())?
             .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_file()
-                    && p.extension().and_then(|s| s.to_str()) == Some("jsonl")
-                    && !p
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("")
-                        .starts_with('_')
+            .filter_map(|e| {
+                let p = e.path();
+                let is_file = e.file_type().map(|t| t.is_file()).unwrap_or(false);
+                let is_jsonl = p.extension().and_then(|s| s.to_str()) == Some("jsonl");
+                let not_underscore = !e.file_name().to_str().unwrap_or("").starts_with('_');
+                if is_file && is_jsonl && not_underscore {
+                    Some(p)
+                } else {
+                    None
+                }
             })
             .collect();
         sem_files.sort();

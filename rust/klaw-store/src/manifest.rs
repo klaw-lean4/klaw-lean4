@@ -272,11 +272,8 @@ pub fn commit_generation_full(
     let cur_dst = store_dir.join("CURRENT");
     write_fsync(&cur_tmp, format!("{manifest_name}\n").as_bytes())?;
     if let Err(e) = fs::rename(&cur_tmp, &cur_dst) {
-        let _ = fs::remove_file(&cur_dst);
-        if let Err(e2) = fs::rename(&cur_tmp, &cur_dst) {
-            let _ = fs::remove_file(&cur_tmp);
-            return Err(format!("CURRENT 교체 실패: {e} / {e2}"));
-        }
+        let _ = fs::remove_file(&cur_tmp);
+        return Err(format!("CURRENT 교체 실패: {e}"));
     }
     #[cfg(unix)]
     if let Ok(dir_fh) = fs::File::open(store_dir) {

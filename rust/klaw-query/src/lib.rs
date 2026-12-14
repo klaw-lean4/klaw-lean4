@@ -493,12 +493,16 @@ pub fn build_reverify_plan(
 ) -> Result<ReverifyPlan, String> {
     let mut grouped: BTreeMap<(u8, String), (String, BTreeSet<String>)> = BTreeMap::new();
     for &idx in &impact.impacted_indices {
-        if let Some(sf) = surfaces.get(idx) {
-            let entry = grouped
-                .entry((sf.mode_bit, sf.digest_hex.clone()))
-                .or_insert_with(|| (sf.text.clone(), BTreeSet::new()));
-            entry.1.insert(sf.law_id.clone());
-        }
+        let sf = surfaces.get(idx).ok_or_else(|| {
+            format!(
+                "인덱스 {idx}가 surfaces 범위를 벗어났습니다 (len: {})",
+                surfaces.len()
+            )
+        })?;
+        let entry = grouped
+            .entry((sf.mode_bit, sf.digest_hex.clone()))
+            .or_insert_with(|| (sf.text.clone(), BTreeSet::new()));
+        entry.1.insert(sf.law_id.clone());
     }
 
     let mut tasks = Vec::with_capacity(grouped.len());
@@ -734,6 +738,11 @@ mod tests {
         let plan = build_reverify_plan(&imp_knorm_exact, &surfaces, Some(&mut pack_rd)).unwrap();
         assert_eq!(plan.unique_units_to_reverify, 2);
         assert!(plan.tasks.iter().all(|t| t.cached_ir_found)); // Q24
+
+        // 범위 초과 인덱스는 0-FN 보장을 위해 조용히 무시하지 않고 오류를 반환해야 한다
+        let mut oob_imp = imp_knorm_exact.clone();
+        oob_imp.impacted_indices.push(surfaces.len() + 10);
+        assert!(build_reverify_plan(&oob_imp, &surfaces, Some(&mut pack_rd)).is_err());
 
         // Q25: 가운뎃점 폴딩 법령 검색 + 규범 본문 전문 검색
         assert_eq!(search_laws(&graph, "초중등교육법시행령", 5)[0].law_id, "대통령령:002");
