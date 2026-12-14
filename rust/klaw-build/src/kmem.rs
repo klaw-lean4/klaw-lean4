@@ -206,3 +206,108 @@ impl Sampler {
         m
     }
 }
+
+/// 작업자 하나의 고유 메모리 예상치 (`ksem/kpool.py:WORKER_MEM` 과 같은 2 GiB, #259, #362).
+pub const WORKER_MEM: u64 = 2 * (1 << 30);
+
+/// 빌드 줄(`klaw-queue --elastic`)이 `KLAW_GRANT` 파일에 적어 주는 현재 몫 (#259, #362).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Grant {
+    pub mem: u64,
+    pub cpu: f64,
+}
+
+/// `ksem/kpool.py:grant()` 와 같은 규칙으로 `KLAW_GRANT` JSON(`{"mem": bytes, "cpu": cores}`)을 읽는다.
+pub fn grant() -> Option<Grant> {
+    let p = std::env::var("KLAW_GRANT").ok()?;
+    if p.trim().is_empty() {
+        return None;
+    }
+    let s = std::fs::read_to_string(p).ok()?;
+    let v: Value = serde_json::from_str(&s).ok()?;
+    let mem = v.get("mem")?.as_u64()?;
+    let cpu = v.get("cpu")?.as_f64()?;
+    Some(Grant { mem, cpu })
+}
+
+/// 이 일(cgroup) 전체가 쓰는 익명·공유·커널 메모리 (`ksem/kpool.py:_used()` 와 같은 식).
+pub fn cgroup_used() -> u64 {
+    if let Some(d) = cgroup_dir() {
+        if let Ok(s) = std::fs::read_to_string(d.join("memory.stat")) {
+            let mut sum = 0u64;
+            for line in s.lines() {
+                let mut it = line.split_whitespace();
+                let (Some(k), Some(v)) = (it.next(), it.next()) else { continue };
+                if matches!(k, "anon" | "shmem" | "kernel") {
+                    if let Ok(n) = v.parse::<u64>() {
+                        sum = sum.saturating_add(n);
+                    }
+                }
+            }
+            return sum;
+        }
+    }
+    rss_now().unwrap_or(0)
+}
+
+/// `ksem/kpool.py:worker_target()` 와 같은 작업자 수 계산(1 ~ limit).
+pub fn worker_target(mem: u64, cpu: f64, base: u64, per: u64, limit: i64) -> i64 {
+    let limit = limit.max(1);
+    let by_cpu = if cpu.is_finite() && cpu > 0.0 {
+        ((cpu + 0.5).floor() as i64).max(1)
+    } else {
+        1
+    };
+    let avail = mem.saturating_sub(base);
+    let by_mem = if per == 0 { limit } else { (avail / per) as i64 };
+    limit.min(by_cpu).min(by_mem).max(1)
+}
+
+/// `KLAW_GRANT` 가 있으면 현재 몫 안에서 쓸 수 있는 작업자 수(1 ~ limit), 없으면 `limit.max(1)`.
+pub fn grant_jobs(limit: i64) -> i64 {
+    let limit = limit.max(1);
+    match grant() {
+        Some(g) => worker_target(g.mem, g.cpu, cgroup_used(), WORKER_MEM, limit),
+        None => limit,
+    }
+}
+
+/// 병렬 서브프로세스 묶음의 (동시 실행 수, 프로세스당 `--jobs`) 예산 분배.
+/// `has_grant` 가 false 이면 기존 동작(`max_conc`, `eff_jobs`)을 그대로 유지한다.
+pub fn sub_parallel_budget(eff_jobs: i64, max_conc: usize, has_grant: bool) -> (usize, i64) {
+    let eff = eff_jobs.max(1);
+    let mc = max_conc.max(1);
+    if !has_grant {
+        return (mc, eff);
+    }
+    let conc = (eff as usize).min(mc).max(1);
+    let per = (eff / conc as i64).max(1);
+    (conc, per)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const G: u64 = 1 << 30;
+
+    #[test]
+    fn worker_target_matches_kpool() {
+        assert_eq!(worker_target(36 * G, 12.0, 12 * G, 2 * G, 12), 12);
+        assert_eq!(worker_target(36 * G, 12.0, 20 * G, 2 * G, 12), 8);
+        assert_eq!(worker_target(16 * G, 12.0, 12 * G, 2 * G, 12), 2);
+        assert_eq!(worker_target(16 * G, 12.0, 30 * G, 2 * G, 12), 1);
+        assert_eq!(worker_target(36 * G, 3.0, 0, 2 * G, 12), 3);
+        assert_eq!(worker_target(36 * G, 12.0, 0, 2 * G, 4), 4);
+    }
+
+    #[test]
+    fn sub_parallel_budget_respects_grant() {
+        assert_eq!(sub_parallel_budget(12, 8, false), (8, 12));
+        assert_eq!(sub_parallel_budget(1, 8, true), (1, 1));
+        assert_eq!(sub_parallel_budget(2, 8, true), (2, 1));
+        assert_eq!(sub_parallel_budget(4, 8, true), (4, 1));
+        assert_eq!(sub_parallel_budget(12, 8, true), (8, 1));
+        assert_eq!(sub_parallel_budget(12, 2, true), (2, 6));
+    }
+}

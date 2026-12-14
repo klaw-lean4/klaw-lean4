@@ -700,8 +700,16 @@ impl Build {
         Ok(self.tmp.clone().unwrap())
     }
 
+    fn base_jobs(&self) -> i64 {
+        if self.a.jobs > 0 { self.a.jobs } else { cpu_count() }
+    }
+
+    fn effective_jobs(&self) -> i64 {
+        kmem::grant_jobs(self.base_jobs())
+    }
+
     fn jobs_s(&self) -> String {
-        (if self.a.jobs > 0 { self.a.jobs } else { cpu_count() }).to_string()
+        self.effective_jobs().to_string()
     }
 
     fn laws_p(&self) -> String {
@@ -766,7 +774,7 @@ fn stage_fast_unchanged(b: &mut Build) -> R<bool> {
         hf.extend(b.detc_files.iter().cloned());
         hf.extend(b.case_files.iter().cloned());
         hf.extend(b.trty_files.iter().cloned());
-        let cur = sha256_many(&hf, b.a.jobs)?;
+        let cur = sha256_many(&hf, b.effective_jobs())?;
         let same = &cur == pf;
         b.cur_fsha_pre = Some(cur);
         if same {
@@ -869,7 +877,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             }
         }
         if b.cur_fsha_pre.is_none() {
-            b.cur_fsha_pre = sha256_many(&all_files, b.a.jobs).ok();
+            b.cur_fsha_pre = sha256_many(&all_files, b.effective_jobs()).ok();
         }
     }
     let mut writer = pickle::Writer::create(&new_pc, &ver).map_err(e("parse cache"))?;
@@ -1523,7 +1531,9 @@ fn stage_tables_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
     let date_s = b.a.date.clone();
     let eff_date = if date_s.is_empty() { path_date(&b.a.raw) } else { date_s.clone() };
     let no_lean = b.a.no_lean;
-    let jobs_s = b.jobs_s();
+    let has_grant = kmem::grant().is_some();
+    let (conc, per_jobs) = kmem::sub_parallel_budget(b.effective_jobs(), 8, has_grant);
+    let jobs_s = per_jobs.to_string();
     let tables_bin = b.env.bin("klaw-tables").to_string();
     let num_bin = b.env.bin("klaw-num").to_string();
     let hours_files_p = b.out.join(".hours_files.tmp");
@@ -1531,62 +1541,95 @@ fn stage_tables_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
     let files_body: String = b.all_files().into_iter().map(|f| format!("{f}\n")).collect();
     fs::write(&hours_files_p, files_body).map_err(e("write .hours_files.tmp"))?;
 
-    // 8개 독립 테이블 분석(run, caps, deleg, surch, limit, amend, quorum, hours)을 동시에 실행한다.
-    let (r_run, r_caps, r_deleg, r_surch, r_limit, r_amend, r_quorum, r_hours): (R<Value>, R<Value>, R<Value>, R<Value>, R<Value>, R<Value>, R<Value>, R<Value>) =
-        std::thread::scope(|sc| {
-            let h_run = sc.spawn(|| {
+    // 8개 독립 테이블 분석(run, caps, deleg, surch, limit, amend, quorum, hours).
+    // KLAW_GRANT 가 있으면 몫 예산(conc, per_jobs) 안에서 동시 실행 수와 작업자 수를 제한한다 (#362).
+    let run_task = |idx: usize| -> R<Value> {
+        match idx {
+            0 => {
                 let mut cmd = vec![tables_bin.as_str(), "run", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
                 if no_lean { cmd.push("--no-lean"); }
                 serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables"))
-            });
-            let h_caps = sc.spawn(|| {
+            }
+            1 => {
                 let mut cmd = vec![num_bin.as_str(), "caps", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
                 if no_lean { cmd.push("--no-lean"); }
                 serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-num caps"))
-            });
-            let h_deleg = sc.spawn(|| {
+            }
+            2 => {
                 let mut cmd = vec![tables_bin.as_str(), "deleg", "--laws", &laws_p, "--out", &out_s, "--date", &date_s, "--jobs", &jobs_s];
                 if no_lean { cmd.push("--no-lean"); }
                 serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables deleg"))
-            });
-            let h_surch = sc.spawn(|| {
+            }
+            3 => {
                 let mut cmd = vec![tables_bin.as_str(), "surch", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
                 if no_lean { cmd.push("--no-lean"); }
                 serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables surch"))
-            });
-            let h_limit = sc.spawn(|| {
+            }
+            4 => {
                 let mut cmd = vec![tables_bin.as_str(), "limit", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
                 if no_lean { cmd.push("--no-lean"); }
                 serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables limit"))
-            });
-            let h_amend = sc.spawn(|| {
+            }
+            5 => {
                 let mut cmd = vec![tables_bin.as_str(), "amend", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
                 if no_lean { cmd.push("--no-lean"); }
                 let am: Value = serde_json::from_str(run(&cmd)?.trim()).map_err(e("klaw-tables amend"))?;
                 Ok(json!({"n": am["ais"].clone(), "classifications": am["ast"]["classifications"].clone(), "mods": am["amods"].clone()}))
-            });
-            let h_quorum = sc.spawn(|| {
+            }
+            6 => {
                 let mut cmd = vec![tables_bin.as_str(), "quorum", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
                 if no_lean { cmd.push("--no-lean"); }
                 serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables quorum"))
-            });
-            let h_hours = sc.spawn(|| {
+            }
+            7 => {
                 let mut cmd = vec![tables_bin.as_str(), "hours", "--laws", &laws_p, "--out", &out_s,
                                    "--date", &eff_date, "--files-list", &hours_files_s, "--jobs", &jobs_s];
                 if no_lean { cmd.push("--no-lean"); }
                 serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables hours"))
-            });
-            (
-                h_run.join().unwrap_or_else(|_| Err("klaw-tables run thread panicked".into())),
-                h_caps.join().unwrap_or_else(|_| Err("klaw-num caps thread panicked".into())),
-                h_deleg.join().unwrap_or_else(|_| Err("klaw-tables deleg thread panicked".into())),
-                h_surch.join().unwrap_or_else(|_| Err("klaw-tables surch thread panicked".into())),
-                h_limit.join().unwrap_or_else(|_| Err("klaw-tables limit thread panicked".into())),
-                h_amend.join().unwrap_or_else(|_| Err("klaw-tables amend thread panicked".into())),
-                h_quorum.join().unwrap_or_else(|_| Err("klaw-tables quorum thread panicked".into())),
-                h_hours.join().unwrap_or_else(|_| Err("klaw-tables hours thread panicked".into())),
-            )
+            }
+            _ => unreachable!(),
+        }
+    };
+    let mut results: Vec<Option<R<Value>>> = (0..8).map(|_| None).collect();
+    if conc <= 1 {
+        for i in 0..8 {
+            results[i] = Some(run_task(i));
+        }
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let out_m = std::sync::Mutex::new(results);
+        std::thread::scope(|sc| {
+            let mut hs = Vec::with_capacity(conc);
+            for _ in 0..conc {
+                let next_r = &next;
+                let out_r = &out_m;
+                let run_r = &run_task;
+                hs.push(sc.spawn(move || loop {
+                    let i = next_r.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= 8 {
+                        break;
+                    }
+                    let r = run_r(i);
+                    out_r.lock().unwrap()[i] = Some(r);
+                }));
+            }
+            for h in hs {
+                let _ = h.join();
+            }
         });
+        results = out_m.into_inner().unwrap();
+    }
+    let mut it = results.into_iter().enumerate().map(|(i, o)| o.unwrap_or_else(|| Err(format!("klaw-tables task {i} panicked"))));
+    let (r_run, r_caps, r_deleg, r_surch, r_limit, r_amend, r_quorum, r_hours) = (
+        it.next().unwrap(),
+        it.next().unwrap(),
+        it.next().unwrap(),
+        it.next().unwrap(),
+        it.next().unwrap(),
+        it.next().unwrap(),
+        it.next().unwrap(),
+        it.next().unwrap(),
+    );
     let _ = fs::remove_file(&hours_files_p);
 
     let sres = r_run?;
@@ -1664,7 +1707,7 @@ fn stage_tables(b: &mut Build) -> R<bool> {
 
 /// 명사구 표(kiwipiepy)와 파이썬 피클 캐시 둘을 만드는 자리. Rust 판(klaw-knp)이 생기면 이 함수만 바꾼다.
 fn knp_table(b: &Build, chains: &Path, texts: &Path, todo: &Path, tmp: &Path, common: &[String]) -> R<Option<String>> {
-    let jobs = b.a.jobs.to_string();
+    let jobs = if kmem::grant().is_some() { b.jobs_s() } else { b.a.jobs.to_string() };
     let ps = |x: &Path| x.to_string_lossy().into_owned();
     let (ch, tx, tm, td) = (ps(chains), ps(texts), ps(tmp), ps(todo));
     let laws = b.laws_p();
@@ -1871,30 +1914,42 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
     let ps = |x: &Path| x.to_string_lossy().into_owned();
     let shards_s = ps(&p(b, "shards"));
     let nd_s = ps(&nd);
-    let jobs_s = b.jobs_s();
+    let has_grant = kmem::grant().is_some();
+    let (conc, per_jobs) = kmem::sub_parallel_budget(b.effective_jobs(), 2, has_grant);
+    let jobs_s = per_jobs.to_string();
     let laws_p = b.laws_p();
     let norm_bin = b.env.bin("klaw-norm").to_string();
     let num_bin = b.env.bin("klaw-num").to_string();
     let no_lean = b.a.no_lean;
     let fines_raw = d.join("fines.raw.jsonl");
 
-    // klaw-norm check 와 klaw-num fines 는 입력·출력이 독립이므로 동시에 실행한다.
-    let (r_norm, r_fines): (R<String>, R<String>) = std::thread::scope(|sc| {
-        let h_norm = sc.spawn(|| {
-            let mut cmd = vec![norm_bin.as_str(), "check", "--shards", &shards_s, "--out", &nd_s, "--jobs", &jobs_s];
-            if !no_lean { cmd.push("--full"); }
-            run(&cmd)
-        });
-        let h_fines = sc.spawn(|| {
-            let mut fc = Command::new(&num_bin);
-            fc.args(["fines", "--laws", &laws_p, "--jobs", &jobs_s]);
-            run_cmd(fc, Some(&fines_raw))
-        });
-        (
-            h_norm.join().unwrap_or_else(|_| Err("klaw-norm thread panicked".into())),
-            h_fines.join().unwrap_or_else(|_| Err("klaw-num fines thread panicked".into())),
-        )
-    });
+    // klaw-norm check 와 klaw-num fines 는 입력·출력이 독립이므로 예산(conc)이 2 이상이면 동시에 실행한다 (#362).
+    let (r_norm, r_fines): (R<String>, R<String>) = if conc <= 1 {
+        let mut cmd = vec![norm_bin.as_str(), "check", "--shards", &shards_s, "--out", &nd_s, "--jobs", &jobs_s];
+        if !no_lean { cmd.push("--full"); }
+        let rn = run(&cmd);
+        let mut fc = Command::new(&num_bin);
+        fc.args(["fines", "--laws", &laws_p, "--jobs", &jobs_s]);
+        let rf = run_cmd(fc, Some(&fines_raw));
+        (rn, rf)
+    } else {
+        std::thread::scope(|sc| {
+            let h_norm = sc.spawn(|| {
+                let mut cmd = vec![norm_bin.as_str(), "check", "--shards", &shards_s, "--out", &nd_s, "--jobs", &jobs_s];
+                if !no_lean { cmd.push("--full"); }
+                run(&cmd)
+            });
+            let h_fines = sc.spawn(|| {
+                let mut fc = Command::new(&num_bin);
+                fc.args(["fines", "--laws", &laws_p, "--jobs", &jobs_s]);
+                run_cmd(fc, Some(&fines_raw))
+            });
+            (
+                h_norm.join().unwrap_or_else(|_| Err("klaw-norm thread panicked".into())),
+                h_fines.join().unwrap_or_else(|_| Err("klaw-num fines thread panicked".into())),
+            )
+        })
+    };
     r_norm?;
     r_fines?;
     let st = read_json(&nd.join("check_stats.json"))?;
@@ -1959,6 +2014,7 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
         let ed_s = ps(&ed);
         let mut_s = ps(&mut_p);
         let out_s = b.a.out.clone();
+        let emit_jobs_s = b.jobs_s();
         // klaw-emit penalty 와 klaw-emit checks 는 출력 파일이 분리되어 있으므로 동시에 실행한다.
         let (r_pen, r_chk): (R<Value>, R<Value>) = std::thread::scope(|sc| {
             let h_pen = sc.spawn(|| {
@@ -1966,7 +2022,7 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
                 serde_json::from_str::<Value>(o.trim()).map_err(e("klaw-emit penalty"))
             });
             let h_chk = sc.spawn(|| {
-                let o = run(&[emit_bin.as_str(), "checks", "--in", &ed_s, "--out", &out_s, "--mutations", &mut_s, "--jobs", &jobs_s])?;
+                let o = run(&[emit_bin.as_str(), "checks", "--in", &ed_s, "--out", &out_s, "--mutations", &mut_s, "--jobs", &emit_jobs_s])?;
                 serde_json::from_str::<Value>(o.trim()).map_err(e("klaw-emit checks"))
             });
             (
@@ -2149,9 +2205,15 @@ fn can_dag_parallel(b: &Build) -> bool {
     if std::env::var("KLAW_DAG").as_deref() == Ok("0") {
         return false;
     }
-    let eff_jobs = if b.a.jobs > 0 { b.a.jobs } else { cpu_count() };
+    let eff_jobs = b.effective_jobs();
     if eff_jobs < 2 {
         return false;
+    }
+    if let Some(g) = kmem::grant() {
+        // 3-way DAG 병렬(emit+tables+sem)은 동시 메모리 피크가 크므로 몫이 충분할 때만 켠다 (#362).
+        if eff_jobs < 3 || g.mem < 24 * (1 << 30) {
+            return false;
+        }
     }
     if b.laws.len() > 500 {
         if let Some(avail) = mem_available_mb() {
