@@ -253,6 +253,25 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
     let id = klaw_rec::text::py_str(key(law, "id")?);
     let path = env.sem_dir.join(format!("{id}.jsonl"));
     let vol = volatile(law);
+    // 레코드 캐시 히트(#383): !vol 이고 todo 에 없으면 sem/<id>.jsonl 역직렬화와 process_rows 를 건너뛰고 즉시 복원한다.
+    if !vol {
+        if let Some(r) = &env.rec {
+            if !r.todo.contains(&id) {
+                let cs = klaw_rec::recpkl::ctx_sig(law, env.chains, env.ord_deleg)?;
+                if let Some((st, recs)) = klaw_rec::recpkl::read_rec(r.dir, r.ver, law, &cs)? {
+                    let (lines, exp) = shard_lines(&recs, env.style)?;
+                    return Ok(WorkOut {
+                        st: Some(st),
+                        shard_lines: lines,
+                        typing: recs.typing,
+                        expired: exp,
+                        cached: true,
+                        err: None,
+                    });
+                }
+            }
+        }
+    }
     let sig = law_input_sig(law);
     let mut cached = false;
     let mut res = None;

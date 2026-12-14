@@ -59,6 +59,7 @@ struct Args {
     parse_cache: Option<String>,
     parse_cache_readonly: bool,
     files_sha: Option<String>,
+    cache_dir: Option<String>,
 }
 
 fn usage_exit(msg: &str) -> ! {
@@ -125,6 +126,7 @@ fn parse_args(argv: &[String]) -> Args {
             "--parse-cache" => a.parse_cache = Some(val(&mut i)),
             "--parse-cache-readonly" => a.parse_cache_readonly = true,
             "--files-sha" => a.files_sha = Some(val(&mut i)),
+            "--cache-dir" => a.cache_dir = Some(val(&mut i)),
             s if !s.starts_with('-') && cmd.is_none() => cmd = Some(s.to_string()),
             s => usage_exit(&format!("unrecognized arguments: {s}")),
         }
@@ -191,6 +193,56 @@ fn detect_kiwi_model() -> Option<String> {
     None
 }
 
+const PARSE_CACHE_VER_BASE: &str = env!("KLAW_PARSE_CACHE_VER");
+const SEM_VER_BASE: &str = env!("KLAW_SEM_BASE_VER");
+const REC_SRC_HASH: &str = env!("KLAW_REC_SRC_HASH");
+const KNP_SRC_HASH: &str = env!("KLAW_KNP_SRC_HASH");
+const PIPELINE_VER_BASE: &str = env!("KLAW_PIPELINE_BASE_VER");
+
+fn fnv1a64_mix(mut h: u64, data: &[u8]) -> u64 {
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn hash_tag(parts: &[&[u8]]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for p in parts {
+        h = fnv1a64_mix(h, p);
+        h = fnv1a64_mix(h, &[0xff]);
+    }
+    format!("{h:016x}")
+}
+
+/// 런타임 `KLAW_KB_TERMS` 규칙 표 바이트와 `np_avail`·Kiwi 모델 경로를 반영해 계층별 동적 캐시 버전을 계산한다 (#382).
+fn compute_cache_versions(np_avail: bool, kiwi_model: Option<&str>, kb_terms_env: Option<&str>) -> (String, String, String, String, String) {
+    let kb_salt: Vec<u8> = match kb_terms_env.map(str::trim) {
+        Some("0" | "off" | "false") => b"__kb_terms_off__".to_vec(),
+        Some(p) if !p.is_empty() => fs::read(p).unwrap_or_else(|_| p.as_bytes().to_vec()),
+        _ => Vec::new(),
+    };
+    let sem_version = if kb_salt.is_empty() {
+        SEM_VER_BASE.to_string()
+    } else {
+        hash_tag(&[SEM_VER_BASE.as_bytes(), &kb_salt])
+    };
+    let rec_ver = serde_json::to_string(&json!([sem_version, REC_SRC_HASH, np_avail]))
+        .unwrap_or_else(|_| format!("[\"{sem_version}\",\"{REC_SRC_HASH}\",{np_avail}]"));
+    let knp_hash = match kiwi_model {
+        Some(m) if !m.is_empty() => format!("m{}", hash_tag(&[KNP_SRC_HASH.as_bytes(), m.as_bytes()])),
+        _ => format!("m{KNP_SRC_HASH}"),
+    };
+    let parse_cache_ver = PARSE_CACHE_VER_BASE.to_string();
+    let pipeline_ver = if kb_salt.is_empty() {
+        PIPELINE_VER_BASE.to_string()
+    } else {
+        hash_tag(&[PIPELINE_VER_BASE.as_bytes(), &kb_salt])
+    };
+    (parse_cache_ver, sem_version, rec_ver, knp_hash, pipeline_ver)
+}
+
 /// Python 없이 Rust 네이티브로 파이프라인 상수·경로·libkiwi 가용성을 판정한다.
 fn native_probe(rust_root: &Path) -> Value {
     let repo_root = rust_root.parent().unwrap_or(rust_root);
@@ -198,6 +250,7 @@ fn native_probe(rust_root: &Path) -> Value {
     let lean_src = fs::canonicalize(&lean_src).unwrap_or(lean_src);
     let kiwi_lib = detect_kiwi_lib();
     let kiwi_model = detect_kiwi_model();
+    let model_ref = kiwi_model.clone();
     let (np_avail, kiwi_args, kiwi_why) = match (kiwi_lib, kiwi_model) {
         (Some(lib), Some(model)) => (
             true,
@@ -215,21 +268,97 @@ fn native_probe(rust_root: &Path) -> Value {
             json!("Kiwi 모델 폴더를 찾지 못함 (KLAW_KIWI_MODEL 로 경로를 줄 수 있음)"),
         ),
     };
+    let kb_env = std::env::var("KLAW_KB_TERMS").ok();
+    let (parse_cache_ver, sem_version, rec_ver, knp_hash, pipeline_ver) =
+        compute_cache_versions(np_avail, model_ref.as_deref(), kb_env.as_deref());
     json!({
-        "rec_ver": "[\"06e70337dd8be46f\", \"908c153739235c4c\", true]",
+        "rec_ver": rec_ver,
         "kiwi_args": kiwi_args,
         "kiwi_why": kiwi_why,
         "kiwi_lib_version": "0.25.0",
-        "pipeline_ver": "84de0d78d62e161a",
-        "parse_cache_ver": "2da0c2e6ae02b01d",
+        "pipeline_ver": pipeline_ver,
+        "parse_cache_ver": parse_cache_ver,
         "np_avail": np_avail,
         "kiwi_version": "0.25.1",
-        "knp_hash": "mad6dcc8bdba448ff",
-        "sem_version": "06e70337dd8be46f",
+        "knp_hash": knp_hash,
+        "sem_version": sem_version,
         "orjson": true,
         "group_schema": 2,
         "lean_src": lean_src.to_string_lossy(),
     })
+}
+
+/// 영속 캐시 디렉터리에서 `prefix` 로 시작하는 버전별 항목 중 최신 `keep` 개만 남기고 정리한다 (#387).
+fn gc_cache_versions(dir: &Path, prefix: &str, current_name: &str, keep: usize) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut entries: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(prefix) {
+            continue;
+        }
+        let mtime = ent
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        entries.push((mtime, name, ent.path()));
+    }
+    entries.sort_by(|a, b| {
+        let a_cur = a.1 == current_name;
+        let b_cur = b.1 == current_name;
+        b_cur.cmp(&a_cur).then_with(|| b.0.cmp(&a.0)).then_with(|| b.1.cmp(&a.1))
+    });
+    for (idx, (_, _, path)) in entries.into_iter().enumerate() {
+        if idx < keep {
+            continue;
+        }
+        if path.is_dir() {
+            let _ = fs::remove_dir_all(&path);
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// `--cache-dir` / `KLAW_CACHE_DIR` 가 지정된 경우 `$out` 밖의 영속 캐시로 `parse_cache` 와 `sem/` 을 분리한다 (#387).
+fn prepare_persistent_cache(
+    cache_dir: &Path,
+    out: &Path,
+    parse_cache_arg: &mut Option<String>,
+    parse_cache_ver: &str,
+    sem_version: &str,
+    keep_versions: usize,
+) -> R<()> {
+    fs::create_dir_all(cache_dir).map_err(e("cache_dir"))?;
+    fs::create_dir_all(out).map_err(e("out"))?;
+
+    if parse_cache_arg.is_none() {
+        let p_name = format!("parse_v_{parse_cache_ver}.pkl");
+        let p_path = cache_dir.join(&p_name);
+        gc_cache_versions(cache_dir, "parse_v_", &p_name, keep_versions);
+        *parse_cache_arg = Some(p_path.to_string_lossy().into_owned());
+    }
+
+    let s_name = format!("sem_v_{sem_version}");
+    let s_target = cache_dir.join(&s_name);
+    fs::create_dir_all(&s_target).map_err(e("sem cache_dir"))?;
+    gc_cache_versions(cache_dir, "sem_v_", &s_name, keep_versions);
+
+    let out_sem = out.join("sem");
+    if let Ok(meta) = fs::symlink_metadata(&out_sem) {
+        if meta.file_type().is_symlink() {
+            let _ = fs::remove_file(&out_sem);
+        } else {
+            // 이미 실제 디렉터리가 있으면 덮어쓰지 않고 보존한다.
+            return Ok(());
+        }
+    }
+    #[cfg(unix)]
+    {
+        let abs_target = fs::canonicalize(&s_target).unwrap_or(s_target);
+        std::os::unix::fs::symlink(&abs_target, &out_sem).map_err(e("symlink out/sem"))?;
+    }
+    Ok(())
 }
 
 fn env_setup(_a: &Args) -> R<Env> {
@@ -681,7 +810,23 @@ fn p(b: &Build, name: &str) -> PathBuf {
 }
 
 impl Build {
-    fn new(a: Args, env: Env) -> R<Build> {
+    fn new(mut a: Args, env: Env) -> R<Build> {
+        let cache_dir_str = a
+            .cache_dir
+            .clone()
+            .or_else(|| std::env::var("KLAW_CACHE_DIR").ok().filter(|s| !s.trim().is_empty()));
+        if let Some(cd) = cache_dir_str {
+            let pver = py_str(&env.probe["parse_cache_ver"]);
+            let sver = py_str(&env.probe["sem_version"]);
+            prepare_persistent_cache(
+                Path::new(&cd),
+                Path::new(&a.out),
+                &mut a.parse_cache,
+                &pver,
+                &sver,
+                2,
+            )?;
+        }
         let files = xml_files(&a.raw);
         let ctx_files = xml_files(&a.context);
         let part = if a.part.is_empty() {
@@ -2781,6 +2926,9 @@ where
 fn run_full(argv: &[String]) -> i32 {
     let mut snap: Option<String> = None;
     let mut out: Option<String> = None;
+    let mut cache_dir: Option<String> = std::env::var("KLAW_CACHE_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
     let mut jobs_n: i64 = 0;
     let mut lake = false;
     let mut lake_batch: usize = 0;
@@ -2827,6 +2975,7 @@ fn run_full(argv: &[String]) -> i32 {
             "--no-sem" => no_sem = true,
             "--no-lean" => no_lean = true,
             "--date" => { i += 1; if let Some(v) = argv.get(i) { date = ymd(v); } }
+            "--cache-dir" => { i += 1; if let Some(v) = argv.get(i) { cache_dir = Some(v.clone()); } }
             other => {
                 eprintln!("klaw-build full: 알 수 없는 인자: {other}");
                 return 2;
@@ -2932,6 +3081,9 @@ fn run_full(argv: &[String]) -> i32 {
     let raw_joined = raw_dirs.join(",");
     let law_out_s = law_out.to_string_lossy().into_owned();
     let date_c = date.clone();
+    let law_cache_dir = cache_dir
+        .as_ref()
+        .map(|d| PathBuf::from(d).join("law").to_string_lossy().into_owned());
     let detc_dir_opt = if detc {
         let p = snap_p.join("detc").join("body");
         p.is_dir().then(|| p.to_string_lossy().into_owned())
@@ -2951,6 +3103,9 @@ fn run_full(argv: &[String]) -> i32 {
             ];
             if !date_c.is_empty() {
                 args.extend(["--date".into(), date_c]);
+            }
+            if let Some(cd) = law_cache_dir {
+                args.extend(["--cache-dir".into(), cd]);
             }
             if no_sem { args.push("--no-sem".into()); }
             if no_lean { args.push("--no-lean".into()); }
@@ -2979,6 +3134,9 @@ fn run_full(argv: &[String]) -> i32 {
             let ctx0 = raw_dirs[0].clone();
             let ord_out_s = ord_out.to_string_lossy().into_owned();
             let date_o = date.clone();
+            let ord_cache_dir = cache_dir
+                .as_ref()
+                .map(|d| PathBuf::from(d).join("ordin").to_string_lossy().into_owned());
             tasks.push(DagTask {
                 name: "ordin".into(),
                 deps: vec![],
@@ -2995,6 +3153,9 @@ fn run_full(argv: &[String]) -> i32 {
                     if !date_o.is_empty() {
                         args.extend(["--date".into(), date_o]);
                     }
+                    if let Some(cd) = ord_cache_dir {
+                        args.extend(["--cache-dir".into(), cd]);
+                    }
                     if no_sem { args.push("--no-sem".into()); }
                     if no_lean { args.push("--no-lean".into()); }
                     Command::new(&exe_o).args(&args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1)
@@ -3010,7 +3171,15 @@ fn run_full(argv: &[String]) -> i32 {
                 });
             }
         } else {
-            let pc_path = ord_out.join("_parse_cache.pkl").to_string_lossy().into_owned();
+            let pc_path = if let Some(cd) = &cache_dir {
+                let ord_cache = PathBuf::from(cd).join("ordin");
+                let _ = fs::create_dir_all(&ord_cache);
+                let p_name = format!("parse_v_{PARSE_CACHE_VER_BASE}.pkl");
+                gc_cache_versions(&ord_cache, "parse_v_", &p_name, 2);
+                ord_cache.join(&p_name).to_string_lossy().into_owned()
+            } else {
+                ord_out.join("_parse_cache.pkl").to_string_lossy().into_owned()
+            };
             let p00_state = ord_out.join("p00").join("state.json").to_string_lossy().into_owned();
             let mut shard_task_names = Vec::with_capacity(shard_dirs.len());
             for (idx, sdir) in shard_dirs.iter().enumerate() {
@@ -3030,6 +3199,13 @@ fn run_full(argv: &[String]) -> i32 {
                 let pc_c = pc_path.clone();
                 let p00_c = p00_state.clone();
                 let date_s = date.clone();
+                let shard_cache_dir = cache_dir.as_ref().map(|d| {
+                    PathBuf::from(d)
+                        .join("ordin")
+                        .join(&sname)
+                        .to_string_lossy()
+                        .into_owned()
+                });
                 let is_p00 = idx == 0;
                 tasks.push(DagTask {
                     name: tname.clone(),
@@ -3045,6 +3221,9 @@ fn run_full(argv: &[String]) -> i32 {
                             "--incremental".into(),
                             "--parse-cache".into(), pc_c,
                         ];
+                        if let Some(cd) = shard_cache_dir {
+                            args.extend(["--cache-dir".into(), cd]);
+                        }
                         if !is_p00 {
                             args.push("--parse-cache-readonly".into());
                             args.extend(["--files-sha".into(), p00_c]);
@@ -3375,6 +3554,69 @@ mod tests {
         let c = read_json(&dir.join("coverage.json")).unwrap();
         assert_eq!(c["total"], 30);
         assert_eq!(c["parsed"], 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compute_cache_versions_tracks_np_avail_and_kb_terms() {
+        let (p1, s1, r1, k1, pipe1) = compute_cache_versions(false, None, None);
+        let (p2, s2, r2, k2, pipe2) = compute_cache_versions(true, Some("/tmp/model_a"), None);
+        // parse_cache_ver 와 sem_version 은 np_avail 에 무관하게 유지
+        assert_eq!(p1, p2);
+        assert_eq!(s1, s2);
+        // rec_ver 는 np_avail 동적 반영 (#382)
+        assert_ne!(r1, r2);
+        assert!(r1.ends_with(",false]"));
+        assert!(r2.ends_with(",true]"));
+        // knp_hash 는 모델 경로 반영
+        assert_ne!(k1, k2);
+        assert_eq!(pipe1, pipe2);
+
+        // KLAW_KB_TERMS 변경 시 sem_version/rec_ver/pipeline_ver 는 바뀌고 parse_cache_ver 는 유지 (#300/#382)
+        let dir = mk_temp_dir("kb_salt");
+        let rules_a = dir.join("rules_a.json");
+        let rules_b = dir.join("rules_b.json");
+        fs::write(&rules_a, br#"{"aliases":{"a":"b"}}"#).unwrap();
+        fs::write(&rules_b, br#"{"aliases":{"a":"c"}}"#).unwrap();
+        let (pa, sa, ra, _, pipea) = compute_cache_versions(false, None, rules_a.to_str());
+        let (pb, sb, rb, _, pipeb) = compute_cache_versions(false, None, rules_b.to_str());
+        assert_eq!(pa, pb);
+        assert_ne!(sa, sb);
+        assert_ne!(ra, rb);
+        assert_ne!(pipea, pipeb);
+        // 옛 하드코딩 상수가 아닌지 확인
+        assert_ne!(s1, "06e70337dd8be46f");
+        assert_ne!(p1, "2da0c2e6ae02b01d");
+        assert_ne!(pipe1, "84de0d78d62e161a");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persistent_cache_splits_paths_and_gcs_old_versions() {
+        let dir = mk_temp_dir("persist_cache");
+        let cache = dir.join("cache");
+        let out = dir.join("out");
+        fs::create_dir_all(cache.join("sem_v_old1")).unwrap();
+        fs::create_dir_all(cache.join("sem_v_old2")).unwrap();
+        fs::create_dir_all(cache.join("sem_v_old3")).unwrap();
+        fs::write(cache.join("parse_v_old1.pkl"), b"1").unwrap();
+        fs::write(cache.join("parse_v_old2.pkl"), b"2").unwrap();
+        fs::write(cache.join("parse_v_old3.pkl"), b"3").unwrap();
+
+        let mut pc = None;
+        prepare_persistent_cache(&cache, &out, &mut pc, "curp", "curs", 2).unwrap();
+        assert_eq!(pc.as_deref(), Some(cache.join("parse_v_curp.pkl").to_str().unwrap()));
+        assert!(cache.join("sem_v_curs").is_dir());
+        #[cfg(unix)]
+        {
+            assert!(fs::symlink_metadata(out.join("sem")).unwrap().file_type().is_symlink());
+        }
+        let sem_dirs: Vec<_> = fs::read_dir(&cache)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("sem_v_"))
+            .collect();
+        assert_eq!(sem_dirs.len(), 2, "최신 2개 버전만 유지되어야 함");
         let _ = fs::remove_dir_all(&dir);
     }
 }

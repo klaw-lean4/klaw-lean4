@@ -78,6 +78,8 @@ jobs:
           set -o pipefail
           export PATH="$HOME/.elan/bin:$HOME/.cargo/bin:$PATH"
           root="${KLAW_OUT_ROOT:-$RUNNER_TEMP}"
+          cache_dir="${KLAW_CACHE_DIR:-$HOME/.cache/klaw/store}"
+          mkdir -p "$cache_dir"
           rm -rf "${root:?}"/corpus-20??-??-??
           out="$root/corpus-${{ steps.snap.outputs.name }}"
           mkdir -p "$out"
@@ -86,7 +88,7 @@ jobs:
           if [ "$free" -lt 50 ]; then echo "출력 디스크에 남은 자리가 ${free}G 뿐임(50G 필요)"; exit 1; fi
           "${KLAW_QUEUE:-klaw-queue}" --name "actions corpus ${GITHUB_SHA::12}" --elastic 16G -- \
             sh -c 'test -s "${KLAW_GRANT:?}" && exec "$@"' sh \
-            ./rust/target/release/klaw-build full --snap "$SNAP" --out "$out" --jobs 12 --lake --lake-batch 3 --detc 2>&1 \
+            ./rust/target/release/klaw-build full --snap "$SNAP" --out "$out" --cache-dir "$cache_dir" --jobs 12 --lake --lake-batch 3 --detc 2>&1 \
             | tee "$out/kbuild.log" | tail -200
       - name: 요약
         if: always()

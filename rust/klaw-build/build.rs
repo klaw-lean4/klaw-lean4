@@ -1,6 +1,8 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+const FNV_OFFSET: u64 = 0xcbf29ce484222325;
 
 fn fnv1a64(data: &[u8], mut h: u64) -> u64 {
     for &b in data {
@@ -10,30 +12,36 @@ fn fnv1a64(data: &[u8], mut h: u64) -> u64 {
     h
 }
 
-fn collect_rs(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+fn collect_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
     if let Ok(rd) = fs::read_dir(dir) {
         let mut ents: Vec<_> = rd.flatten().map(|e| e.path()).collect();
         ents.sort();
         for p in ents {
             if p.is_dir() {
-                collect_rs(&p, out);
-            } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+                collect_ext(&p, ext, out);
+            } else if p.extension().and_then(|s| s.to_str()) == Some(ext) {
                 out.push(p);
             }
         }
     }
 }
 
-fn main() {
-    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-    let root = Path::new(&manifest_dir);
-    let mut files = vec![root.join("Cargo.toml")];
-    collect_rs(&root.join("src"), &mut files);
+fn collect_crate(rust_root: &Path, name: &str, out: &mut Vec<PathBuf>) {
+    let dir = rust_root.join(name);
+    let toml = dir.join("Cargo.toml");
+    if toml.is_file() {
+        out.push(toml);
+    }
+    collect_ext(&dir.join("src"), "rs", out);
+}
+
+fn hash_files(base: &Path, files: &mut Vec<PathBuf>) -> String {
     files.sort();
-    let mut h: u64 = 0xcbf29ce484222325;
-    for f in &files {
+    files.dedup();
+    let mut h = FNV_OFFSET;
+    for f in files.iter() {
         println!("cargo:rerun-if-changed={}", f.display());
-        if let Ok(rel) = f.strip_prefix(root) {
+        if let Ok(rel) = f.strip_prefix(base) {
             h = fnv1a64(rel.to_string_lossy().as_bytes(), h);
             h = fnv1a64(&[0], h);
         }
@@ -42,7 +50,76 @@ fn main() {
             h = fnv1a64(&[0xff], h);
         }
     }
-    println!("cargo:rustc-env=KLAW_BUILD_SRC_HASH={h:016x}");
+    format!("{h:016x}")
+}
+
+fn main() {
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    let root = Path::new(&manifest_dir);
+    let rust_root = root.parent().unwrap_or(root);
+    let repo_root = rust_root.parent().unwrap_or(rust_root);
+
+    // 0. klaw-build 자체 해시 (기존 KLAW_BUILD_SRC_HASH 호환)
+    let mut build_files = vec![root.join("Cargo.toml")];
+    collect_ext(&root.join("src"), "rs", &mut build_files);
+    let build_hash = hash_files(root, &mut build_files);
+    println!("cargo:rustc-env=KLAW_BUILD_SRC_HASH={build_hash}");
+
+    // 1. parse_cache_ver: klaw-xml
+    let mut parse_files = Vec::new();
+    collect_crate(rust_root, "klaw-xml", &mut parse_files);
+    let parse_ver = hash_files(repo_root, &mut parse_files);
+    println!("cargo:rustc-env=KLAW_PARSE_CACHE_VER={parse_ver}");
+
+    // 2. sem_base_ver: ksem-front + ksem-earley + 규칙 표(kb_term_rules.json, norm_rules.json)
+    let mut sem_files = Vec::new();
+    collect_crate(rust_root, "ksem-front", &mut sem_files);
+    collect_crate(rust_root, "ksem-earley", &mut sem_files);
+    for extra in [
+        rust_root.join("ksem-front/data/kb_term_rules.json"),
+        rust_root.join("ksem-front/norm_rules.json"),
+    ] {
+        if extra.is_file() {
+            sem_files.push(extra);
+        }
+    }
+    let sem_base_ver = hash_files(repo_root, &mut sem_files);
+    println!("cargo:rustc-env=KLAW_SEM_BASE_VER={sem_base_ver}");
+
+    // 3. rec_src_hash: klaw-rec
+    let mut rec_files = Vec::new();
+    collect_crate(rust_root, "klaw-rec", &mut rec_files);
+    let rec_hash = hash_files(repo_root, &mut rec_files);
+    println!("cargo:rustc-env=KLAW_REC_SRC_HASH={rec_hash}");
+
+    // 4. knp_src_hash: klaw-knp
+    let mut knp_files = Vec::new();
+    collect_crate(rust_root, "klaw-knp", &mut knp_files);
+    let knp_hash = hash_files(repo_root, &mut knp_files);
+    println!("cargo:rustc-env=KLAW_KNP_SRC_HASH={knp_hash}");
+
+    // 5. pipeline_base_ver: 전 파이프라인 크레이트 + 규칙 표 + lean/KLawC/**
+    let mut pipe_files = Vec::new();
+    pipe_files.extend(parse_files);
+    pipe_files.extend(sem_files);
+    pipe_files.extend(rec_files);
+    pipe_files.extend(knp_files);
+    for c in [
+        "klaw-resolve",
+        "klaw-check",
+        "klaw-emit",
+        "klaw-tables",
+        "klaw-num",
+        "klaw-norm",
+        "klaw-sem",
+        "klaw-build",
+    ] {
+        collect_crate(rust_root, c, &mut pipe_files);
+    }
+    collect_ext(&repo_root.join("lean/KLawC"), "lean", &mut pipe_files);
+    let pipe_ver = hash_files(repo_root, &mut pipe_files);
+    println!("cargo:rustc-env=KLAW_PIPELINE_BASE_VER={pipe_ver}");
+
     let git_head = Command::new("git")
         .args(["rev-parse", "--short=12", "HEAD"])
         .current_dir(root)
