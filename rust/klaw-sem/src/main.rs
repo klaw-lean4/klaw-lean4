@@ -213,6 +213,9 @@ fn cmd_run(o: HashMap<String, String>) {
         }
         ow.flush().expect("ord_deleg flush");
     }
+    if o.contains_key("ord-deleg-only") {
+        return;
+    }
     let ord_csv = match o.get("ord-deleg") {
         Some(extra) if !extra.is_empty() => format!("{},{}", ord_out.display(), extra),
         _ => ord_out.display().to_string(),
