@@ -4,8 +4,9 @@
 //!                [--junyong JUNYONG.jsonl] [--knp KNP.jsonl] [--json orjson|std] [--jobs N] [--window N]
 //!                [--coverage FILE] [--typing FILE] [--report FILE] [--chains-out FILE] [--knp-collect FILE]
 //!                [--kiwi-model DIR] [--kiwi-lib FILE] [--knp-templates FILE] [--knp-keep IDS.json]
-//!                [--penalty FILE] [--penalty-stats FILE]
+//!                [--penalty FILE] [--penalty-stats FILE] [--ord-deleg-only]
 //!                [--rec-ver JSON [--rec-todo IDS.json] [--rec-todo-out FILE]]
+//!   klaw-sem ord-deleg --laws LAWS.jsonl --out OUT
 //!   klaw-sem chains --laws LAWS.jsonl --refs REFS.jsonl [--out FILE]
 //!   klaw-sem penalty --laws LAWS.jsonl --sem-dir DIR [--out FILE] [--stats FILE] [--jobs N]
 //!   klaw-sem version --ksem-dir DIR
@@ -23,7 +24,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: klaw-sem run|chains|penalty|version ... (src/main.rs 머리말 참고)";
+const USAGE: &str = "usage: klaw-sem run|ord-deleg|chains|penalty|version ... (src/main.rs 머리말 참고)";
 
 fn die(msg: &str) -> ! {
     eprintln!("klaw-sem: {msg}");
@@ -35,6 +36,11 @@ fn opts(args: &[String]) -> HashMap<String, String> {
     let mut i = 0;
     while i < args.len() {
         let k = args[i].strip_prefix("--").unwrap_or_else(|| die(USAGE)).to_string();
+        if k == "ord-deleg-only" {
+            o.insert(k, String::new());
+            i += 1;
+            continue;
+        }
         let v = args.get(i + 1).cloned().unwrap_or_else(|| die(USAGE));
         o.insert(k, v);
         i += 2;
@@ -154,9 +160,34 @@ fn run_penalty(briefs: &[LawBrief], sem_dir: &Path, window: usize, rows_out: Opt
     (n, stats)
 }
 
+fn write_ord_deleg(laws_path: &str, out: &Path) -> PathBuf {
+    std::fs::create_dir_all(out).unwrap_or_else(|e| die(&format!("{}: {e}", out.display())));
+    let mut ord_rows: Vec<(String, i64, i64, Value)> = Vec::new();
+    for_each_law(laws_path, |l| {
+        if let Ok(mut rs) = klaw_rec::rec::extract_ord_deleg_law(&l) {
+            ord_rows.append(&mut rs);
+        }
+        true
+    });
+    ord_rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let ord_out = out.join("ordinance_delegations.jsonl");
+    {
+        let mut ow = BufWriter::new(File::create(&ord_out).unwrap_or_else(|e| die(&format!("{}: {e}", ord_out.display()))));
+        for (_, _, _, v) in &ord_rows {
+            ow.write_all(&pyjson::line(v, Style::Std)).expect("ord_deleg write");
+        }
+        ow.flush().expect("ord_deleg flush");
+    }
+    ord_out
+}
+
 fn cmd_run(o: HashMap<String, String>) {
     let laws_path = o.get("laws").unwrap_or_else(|| die("--laws")).clone();
     let out = PathBuf::from(o.get("out").unwrap_or_else(|| die("--out")));
+    if o.contains_key("ord-deleg-only") {
+        let _ = write_ord_deleg(&laws_path, &out);
+        return;
+    }
     let version = match (o.get("version"), o.get("ksem-dir")) {
         (Some(v), _) => v.clone(),
         (None, Some(d)) => klaw_sem::version_from_dir(Path::new(d)).unwrap_or_else(|e| die(&format!("ksem-dir: {e}"))),
@@ -197,25 +228,7 @@ fn cmd_run(o: HashMap<String, String>) {
     let mut rec_todo: HashSet<String> = HashSet::new();
     let mut rec_meta: HashMap<String, (klaw_rec::recpkl::P, klaw_rec::recpkl::P, klaw_rec::recpkl::P)> = HashMap::new(); // volatile 이 아닌 todo → (sha, csig, sig)
     let mut rec_drop: Vec<String> = Vec::new();
-    let mut ord_rows: Vec<(String, i64, i64, Value)> = Vec::new();
-    for_each_law(&laws_path, |l| {
-        if let Ok(mut rs) = klaw_rec::rec::extract_ord_deleg_law(&l) {
-            ord_rows.append(&mut rs);
-        }
-        true
-    });
-    ord_rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-    let ord_out = out.join("ordinance_delegations.jsonl");
-    {
-        let mut ow = BufWriter::new(File::create(&ord_out).unwrap_or_else(|e| die(&format!("{}: {e}", ord_out.display()))));
-        for (_, _, _, v) in &ord_rows {
-            ow.write_all(&pyjson::line(v, Style::Std)).expect("ord_deleg write");
-        }
-        ow.flush().expect("ord_deleg flush");
-    }
-    if o.contains_key("ord-deleg-only") {
-        return;
-    }
+    let ord_out = write_ord_deleg(&laws_path, &out);
     let ord_csv = match o.get("ord-deleg") {
         Some(extra) if !extra.is_empty() => format!("{},{}", ord_out.display(), extra),
         _ => ord_out.display().to_string(),
@@ -442,6 +455,11 @@ fn main() {
     let o = opts(&args[1..]);
     match cmd.as_str() {
         "run" => cmd_run(o),
+        "ord-deleg" => {
+            let laws_path = o.get("laws").unwrap_or_else(|| die("--laws"));
+            let out = PathBuf::from(o.get("out").unwrap_or_else(|| die("--out")));
+            let _ = write_ord_deleg(laws_path, &out);
+        }
         "chains" => {
             let briefs = read_briefs(o.get("laws").unwrap_or_else(|| die("--laws")));
             let ch = delegation_chains(&briefs, ref_pairs(o.get("refs").unwrap_or_else(|| die("--refs"))));
@@ -463,5 +481,57 @@ fn main() {
             println!("{}", klaw_sem::version_from_dir(Path::new(o.get("ksem-dir").unwrap_or_else(|| die("--ksem-dir")))).expect("version"));
         }
         _ => die(USAGE),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_opts_ord_deleg_only_flag() {
+        let args: Vec<String> = vec![
+            "--laws", "a.jsonl", "--out", "out_dir", "--ord-deleg-only", "--jobs", "4",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let o = opts(&args);
+        assert_eq!(o.get("laws").map(String::as_str), Some("a.jsonl"));
+        assert_eq!(o.get("out").map(String::as_str), Some("out_dir"));
+        assert!(o.contains_key("ord-deleg-only"));
+        assert_eq!(o.get("jobs").map(String::as_str), Some("4"));
+
+        let trailing: Vec<String> = vec!["--laws", "a.jsonl", "--out", "out_dir", "--ord-deleg-only"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let o2 = opts(&trailing);
+        assert!(o2.contains_key("ord-deleg-only"));
+    }
+
+    #[test]
+    fn test_write_ord_deleg_empty_and_match() {
+        let dir = std::env::temp_dir().join(format!("klaw_sem_ord_deleg_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let laws_p = dir.join("laws.jsonl");
+        let law = json!({
+            "id": "000001",
+            "name": "시험법",
+            "kind": "법률",
+            "articles": [{
+                "code": 100,
+                "text": "필요한 사항은 조례로 정한다.",
+                "paras": []
+            }]
+        });
+        std::fs::write(&laws_p, format!("{}\n", law)).unwrap();
+        let out_dir = dir.join("out");
+        let out_file = write_ord_deleg(&laws_p.to_string_lossy(), &out_dir);
+        assert!(out_file.exists());
+        let body = std::fs::read_to_string(&out_file).unwrap();
+        assert!(body.contains("시험법"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
