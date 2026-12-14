@@ -831,12 +831,35 @@ fn p(b: &Build, name: &str) -> PathBuf {
     b.out.join(name)
 }
 
+fn sub_cache_dir(base_cache: Option<&str>, stage: &str) -> Option<String> {
+    let cd = base_cache?.trim();
+    if cd.is_empty() {
+        return None;
+    }
+    Some(Path::new(cd).join(stage).to_string_lossy().into_owned())
+}
+
+fn find_klaw_store_bin(rust_root: &Path) -> Option<PathBuf> {
+    let exe_name = format!("klaw-store{}", std::env::consts::EXE_SUFFIX);
+    for cand in [
+        rust_root.join("klaw-store").join("target").join("release").join(&exe_name),
+        rust_root.join("target").join("release").join(&exe_name),
+        rust_root.join("klaw-store").join("target").join("debug").join(&exe_name),
+    ] {
+        if is_exec(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
 impl Build {
     fn new(mut a: Args, env: Env) -> R<Build> {
         let cache_dir_str = a
             .cache_dir
             .clone()
             .or_else(|| std::env::var("KLAW_CACHE_DIR").ok().filter(|s| !s.trim().is_empty()));
+        a.cache_dir = cache_dir_str.clone();
         if let Some(cd) = cache_dir_str {
             let pver = py_str(&env.probe["parse_cache_ver"]);
             let sver = py_str(&env.probe["sem_version"]);
@@ -1515,7 +1538,15 @@ struct RefSD {
 fn stage_resolve(b: &mut Build) -> R<bool> {
     let d = b.tmp()?.join("resolve");
     let ds = d.to_string_lossy().into_owned();
-    run(&[b.env.bin("klaw-resolve"), "--jobs", &b.jobs_s(), "--annex", "--out", &ds, &b.laws_p()])?;
+    let jobs_s = b.jobs_s();
+    let laws_s = b.laws_p();
+    let res_cache = sub_cache_dir(b.a.cache_dir.as_deref(), "resolve");
+    let mut rcmd: Vec<&str> = vec![b.env.bin("klaw-resolve"), "--jobs", &jobs_s, "--annex", "--out", &ds];
+    if let Some(rc) = res_cache.as_deref() {
+        rcmd.extend(["--cache-dir", rc]);
+    }
+    rcmd.push(&laws_s);
+    run(&rcmd)?;
     let jlines: Vec<String> = lines(&d.join("junyong.jsonl"))?.lines().collect::<Result<_, _>>().map_err(e("junyong"))?;
     let want: HashSet<&str> = jlines.iter().map(|s| s.as_str()).collect();
     let mut by_line: HashMap<String, usize> = HashMap::new();
@@ -1643,6 +1674,9 @@ fn stage_check(b: &mut Build) -> R<bool> {
     }
     if !b.detc_dirs.is_empty() {
         cmd.extend(["--detc".into(), b.detc_dirs.join(","), "--snapshot".into(), b.eff_date.clone()]);
+    }
+    if let Some(cc) = sub_cache_dir(b.a.cache_dir.as_deref(), "check") {
+        cmd.extend(["--cache-dir".into(), cc]);
     }
     run(&cmd.iter().map(|s| s.as_str()).collect::<Vec<_>>())?;
     let st = read_json(&stats_p)?;
@@ -2027,6 +2061,9 @@ fn stage_sem_inner(b: &Build, tmp_root: &Path) -> R<(Option<SemOut>, Vec<String>
         c.extend(ka.iter().cloned());
     }
     c.extend(rec_ver);
+    if let Some(jc) = sub_cache_dir(b.a.cache_dir.as_deref(), "junyong") {
+        c.extend(["--junyong-cache".into(), jc]);
+    }
     c.extend(["--chains-out".into(), ps(&chp), "--coverage".into(), ps(&cov), "--typing".into(), ps(&typ),
               "--report".into(), ps(&r1), "--penalty".into(), ps(&pen), "--penalty-stats".into(), ps(&pen_st)]);
     run(&c.iter().map(|x| x.as_str()).collect::<Vec<_>>())?;
@@ -2146,20 +2183,29 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
     let no_lean = b.a.no_lean;
     let fines_raw = d.join("fines.raw.jsonl");
 
+    let norm_cache = sub_cache_dir(b.a.cache_dir.as_deref(), "norm");
+
     // klaw-norm check 와 klaw-num fines 는 입력·출력이 독립이므로 예산(conc)이 2 이상이면 동시에 실행한다 (#362).
     let (r_norm, r_fines): (R<String>, R<String>) = if conc <= 1 {
         let mut cmd = vec![norm_bin.as_str(), "check", "--shards", &shards_s, "--out", &nd_s, "--jobs", &jobs_s];
         if !no_lean { cmd.push("--full"); }
+        if let Some(nc) = norm_cache.as_deref() {
+            cmd.extend(["--cache-dir", nc]);
+        }
         let rn = run(&cmd);
         let mut fc = Command::new(&num_bin);
         fc.args(["fines", "--laws", &laws_p, "--jobs", &jobs_s]);
         let rf = run_cmd(fc, Some(&fines_raw));
         (rn, rf)
     } else {
+        let nc_ref = norm_cache.as_deref();
         std::thread::scope(|sc| {
             let h_norm = sc.spawn(|| {
                 let mut cmd = vec![norm_bin.as_str(), "check", "--shards", &shards_s, "--out", &nd_s, "--jobs", &jobs_s];
                 if !no_lean { cmd.push("--full"); }
+                if let Some(nc) = nc_ref {
+                    cmd.extend(["--cache-dir", nc]);
+                }
                 run(&cmd)
             });
             let h_fines = sc.spawn(|| {
@@ -2393,6 +2439,40 @@ fn stage_state(b: &mut Build) -> R<bool> {
         w.flush().map_err(e("state.json.tmp"))?;
     }
     fs::rename(&tmp, &dst).map_err(e("state.json"))?;
+    if let Some(sd) = &b.a.store {
+        let sdir = Path::new(sd);
+        fs::create_dir_all(sdir).map_err(e("mkdir store"))?;
+        if let Some(rp) = &b.refs_checked {
+            if rp.is_file() {
+                let _ = fs::copy(rp, sdir.join("_refs_checked.jsonl"));
+            }
+        }
+        if let Some(rd) = &b.resolve_dir {
+            let jp = rd.join("junyong.jsonl");
+            if jp.is_file() {
+                let _ = fs::copy(&jp, sdir.join("_junyong.jsonl"));
+            }
+        }
+        if let Some(sbin) = find_klaw_store_bin(&b.env.rust_root) {
+            let sbin_s = sbin.to_string_lossy().into_owned();
+            let mut scmd: Vec<String> = vec![
+                sbin_s,
+                "ingest".into(),
+                "--build-out".into(),
+                b.a.out.clone(),
+                "--store".into(),
+                sd.clone(),
+            ];
+            if !b.eff_date.is_empty() && b.eff_date.len() == 8 {
+                let iso = format!("{}-{}-{}", &b.eff_date[0..4], &b.eff_date[4..6], &b.eff_date[6..8]);
+                scmd.extend(["--snap-date".into(), iso]);
+            }
+            let out_msg = run(&scmd.iter().map(|s| s.as_str()).collect::<Vec<_>>())?;
+            if !out_msg.trim().is_empty() {
+                println!("[store] {}", out_msg.trim());
+            }
+        }
+    }
     Ok(false)
 }
 
@@ -4182,5 +4262,16 @@ mod tests {
         assert_eq!(lines[2].law_id, "조례:900001");
         assert_eq!(lines[2].ordin_shard.as_deref(), Some("p01"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sub_cache_dir_partitions_stage_paths_only_when_configured() {
+        assert_eq!(sub_cache_dir(None, "resolve"), None);
+        assert_eq!(sub_cache_dir(Some("   "), "check"), None);
+        let p = sub_cache_dir(Some("/var/cache/klaw"), "norm").unwrap();
+        assert!(p.ends_with("norm"));
+        let p_jy = sub_cache_dir(Some("/var/cache/klaw"), "junyong").unwrap();
+        assert!(p_jy.ends_with("junyong"));
+        assert_ne!(p, p_jy);
     }
 }
