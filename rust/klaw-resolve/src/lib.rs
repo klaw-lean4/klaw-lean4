@@ -108,6 +108,8 @@ pub struct ArtHead {
 #[derive(Clone, Deserialize)]
 pub struct LawHead {
     pub id: String,
+    #[serde(default)]
+    pub kind: String,
     pub name: String,
     #[serde(default)]
     pub org: String,
