@@ -1,8 +1,14 @@
-//! `kq` CLI: Klaw Plane 1 그래프·영향분석·검색 도구 (`#388` Part 4).
+//! `kq` CLI: Klaw Plane 1 그래프·규범·충돌·세대차이·0-FN 영향분석·재검증·검색 도구 (`#388` Part 4).
 
-use klaw_query::{analyze_impact, search_laws, ImpactMode};
+use klaw_query::{
+    analyze_impact_with_surfaces, build_reverify_plan, diff_generations, filter_conflicts,
+    filter_norms, load_jsonl_vec, query_articles, search_laws, search_norms, traverse_khop,
+    ImpactMode,
+};
+use klaw_store::ingest::{StoredConflict, StoredNorm, StoredUnitSurface};
 use klaw_store::key::Provenance12;
 use klaw_store::manifest::verify_store;
+use klaw_store::pack::{decode_provenance_auto, UnitPackReader};
 use serde_json::json;
 use std::fs;
 use std::path::Path;
@@ -13,15 +19,24 @@ fn usage() {
         "usage: kq <subcommand> [args...] --store <DIR> [--json]\n\
          \n\
          subcommands:\n\
+           stats\n\
            law <law_id>\n\
-           cites <law_id>\n\
-           cited-by <law_id>\n\
+           article <law_id> [--jo N] [--jo-br N]\n\
+           cites <law_id> [--hops N]\n\
+           cited-by <law_id> [--hops N]\n\
            scc\n\
            dominators <root_law_id>\n\
-           stats\n\
-           impact --mode kterm|knorm|tag|pred|cfg [--req-mask N] [--target-id N]\n\
-           search <query> [--limit N]"
+           norms [--law ID] [--jo N] [--kind norm|qty|def|dl|typing] [--mod OBL|PROH|...] [--limit N]\n\
+           conflicts [--law ID_OR_NAME] [--grade A|B|C|M] [--kind KIND] [--limit N]\n\
+           diff --from <vA> --to <vB>\n\
+           impact --mode kterm|knorm|tag|pred|cfg [--term STR] [--req-mask N] [--target-id N]\n\
+           reverify --mode kterm|knorm|tag|pred|cfg [--term STR] [--req-mask N] [--target-id N]\n\
+           search <query> [--scope laws|norms|all] [--limit N]"
     );
+}
+
+fn parse_ver_num(s: &str) -> Option<u64> {
+    s.trim().trim_start_matches('v').parse::<u64>().ok()
 }
 
 fn main() -> ExitCode {
@@ -34,32 +49,142 @@ fn main() -> ExitCode {
     let mut store_dir: Option<String> = None;
     let mut as_json = false;
     let mut mode = String::from("cfg");
+    let mut term_filter: Option<String> = None;
     let mut req_mask: u32 = 0;
     let mut target_id: Option<u32> = None;
     let mut limit: usize = 20;
+    let mut hops: usize = 1;
+    let mut jo_filter: Option<u32> = None;
+    let mut jo_br_filter: Option<u16> = None;
+    let mut law_filter: Option<String> = None;
+    let mut kind_filter: Option<String> = None;
+    let mut mod_filter: Option<String> = None;
+    let mut grade_filter: Option<String> = None;
+    let mut scope = String::from("all");
+    let mut from_ver: Option<u64> = None;
+    let mut to_ver: Option<u64> = None;
     let mut pos: Vec<String> = Vec::new();
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--store" if i + 1 < args.len() => { store_dir = Some(args[i + 1].clone()); i += 2; }
-            "--json" => { as_json = true; i += 1; }
-            "--mode" if i + 1 < args.len() => { mode = args[i + 1].clone(); i += 2; }
-            "--req-mask" if i + 1 < args.len() => { req_mask = args[i + 1].parse().unwrap_or(0); i += 2; }
-            "--target-id" if i + 1 < args.len() => { target_id = args[i + 1].parse().ok(); i += 2; }
-            "--limit" if i + 1 < args.len() => { limit = args[i + 1].parse().unwrap_or(20); i += 2; }
-            s if !s.starts_with('-') => { pos.push(s.to_string()); i += 1; }
+            "--store" if i + 1 < args.len() => {
+                store_dir = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            "--mode" if i + 1 < args.len() => {
+                mode = args[i + 1].clone();
+                i += 2;
+            }
+            "--term" if i + 1 < args.len() => {
+                term_filter = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--req-mask" if i + 1 < args.len() => {
+                req_mask = args[i + 1].parse().unwrap_or(0);
+                i += 2;
+            }
+            "--target-id" if i + 1 < args.len() => {
+                target_id = args[i + 1].parse().ok();
+                i += 2;
+            }
+            "--limit" if i + 1 < args.len() => {
+                limit = args[i + 1].parse().unwrap_or(20);
+                i += 2;
+            }
+            "--hops" if i + 1 < args.len() => {
+                hops = args[i + 1].parse::<usize>().unwrap_or(1).clamp(1, 12);
+                i += 2;
+            }
+            "--jo" if i + 1 < args.len() => {
+                jo_filter = args[i + 1].parse().ok();
+                i += 2;
+            }
+            "--jo-br" if i + 1 < args.len() => {
+                jo_br_filter = args[i + 1].parse().ok();
+                i += 2;
+            }
+            "--law" if i + 1 < args.len() => {
+                law_filter = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--kind" if i + 1 < args.len() => {
+                kind_filter = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--mod" if i + 1 < args.len() => {
+                mod_filter = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--grade" if i + 1 < args.len() => {
+                grade_filter = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--scope" if i + 1 < args.len() => {
+                scope = args[i + 1].clone();
+                i += 2;
+            }
+            "--from" if i + 1 < args.len() => {
+                from_ver = parse_ver_num(&args[i + 1]);
+                i += 2;
+            }
+            "--to" if i + 1 < args.len() => {
+                to_ver = parse_ver_num(&args[i + 1]);
+                i += 2;
+            }
+            s if !s.starts_with('-') => {
+                pos.push(s.to_string());
+                i += 1;
+            }
             other => {
                 eprintln!("알 수 없는 인자: {other}");
                 return ExitCode::from(2);
             }
         }
     }
+
     let Some(sdir) = store_dir else {
         eprintln!("--store <DIR> 가 필요합니다");
         return ExitCode::from(2);
     };
     let sdir_p = Path::new(&sdir);
+
+    if cmd == "diff" {
+        let (Some(fv), Some(tv)) = (from_ver, to_ver) else {
+            eprintln!("kq diff 에는 --from <vA> --to <vB> 가 필요합니다");
+            return ExitCode::from(2);
+        };
+        match diff_generations(sdir_p, fv, tv) {
+            Ok(d) => {
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&d).unwrap());
+                } else {
+                    println!(
+                        "diff v{} -> v{}: +{} -{} ~{} laws | edges {:+} | units {:+} | norms {:+} | conflicts {:+}",
+                        d.from_version,
+                        d.to_version,
+                        d.added_laws.len(),
+                        d.removed_laws.len(),
+                        d.modified_laws.len(),
+                        d.edges_delta,
+                        d.unique_units_delta,
+                        d.norms_delta,
+                        d.conflicts_delta
+                    );
+                }
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("세대 diff 실패: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
     let (manifest, graph) = match verify_store(sdir_p) {
         Ok(x) => x,
         Err(e) => {
@@ -68,18 +193,63 @@ fn main() -> ExitCode {
         }
     };
 
+    let load_norms = || -> Result<Vec<StoredNorm>, String> {
+        match &manifest.norms_file {
+            Some(nf) => load_jsonl_vec(&sdir_p.join(nf)),
+            None => Ok(Vec::new()),
+        }
+    };
+    let load_conflicts = || -> Result<Vec<StoredConflict>, String> {
+        match &manifest.conflicts_file {
+            Some(cf) => load_jsonl_vec(&sdir_p.join(cf)),
+            None => Ok(Vec::new()),
+        }
+    };
+    let load_surfaces = || -> Result<Vec<StoredUnitSurface>, String> {
+        match &manifest.unit_surfaces_file {
+            Some(uf) => load_jsonl_vec(&sdir_p.join(uf)),
+            None => Ok(Vec::new()),
+        }
+    };
+    let load_prov = || -> Result<Vec<Provenance12>, String> {
+        match &manifest.provenance_file {
+            Some(pf) => {
+                let bytes = fs::read(sdir_p.join(pf)).map_err(|e| e.to_string())?;
+                decode_provenance_auto(&bytes)
+            }
+            None => Ok(Vec::new()),
+        }
+    };
+
     match cmd {
         "stats" => {
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&manifest).unwrap());
             } else {
-                println!("v{} ({}) laws={} edges={} ext_sentinels={}",
-                    manifest.version, manifest.snap_date, manifest.laws_count, manifest.edges_count, manifest.ext_sentinels_count);
+                println!(
+                    "v{} ({}) laws={} arts={} edges={} ext_sentinels={} units_uniq={}/{} norms={} conflicts={}",
+                    manifest.version,
+                    manifest.snap_date,
+                    manifest.laws_count,
+                    manifest.arts_count,
+                    manifest.edges_count,
+                    manifest.ext_sentinels_count,
+                    manifest.unique_units_count,
+                    manifest.total_units_count,
+                    manifest.norms_count,
+                    manifest.conflicts_count
+                );
             }
         }
         "law" => {
-            let Some(lid) = pos.first() else { eprintln!("law_id 필요"); return ExitCode::from(2); };
-            let Some(idx) = graph.find_law_idx(lid) else { eprintln!("법령 없음: {lid}"); return ExitCode::from(1); };
+            let Some(lid) = pos.first() else {
+                eprintln!("law_id 필요");
+                return ExitCode::from(2);
+            };
+            let Some(idx) = graph.find_law_idx(lid) else {
+                eprintln!("법령 없음: {lid}");
+                return ExitCode::from(1);
+            };
             let l = &graph.laws[idx as usize];
             if as_json {
                 println!("{}", serde_json::to_string_pretty(l).unwrap());
@@ -87,28 +257,112 @@ fn main() -> ExitCode {
                 println!("{} | {} ({}) eff={}", l.law_id, l.name, l.kind, l.effective);
             }
         }
+        "article" => {
+            let Some(lid) = pos.first().or(law_filter.as_ref()) else {
+                eprintln!("law_id 필요");
+                return ExitCode::from(2);
+            };
+            let norms = match load_norms() {
+                Ok(n) => n,
+                Err(e) => {
+                    eprintln!("norms 로드 실패: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            match query_articles(&graph, &norms, lid, jo_filter, jo_br_filter) {
+                Ok(rows) => {
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&rows).unwrap());
+                    } else {
+                        for r in rows {
+                            println!("{} {} (ord={}, norms={})", r.law_id, r.label, r.ord, r.norm_count);
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
         "cites" => {
-            let Some(lid) = pos.first() else { eprintln!("law_id 필요"); return ExitCode::from(2); };
-            let Some(idx) = graph.find_law_idx(lid) else { eprintln!("법령 없음: {lid}"); return ExitCode::from(1); };
-            let rows: Vec<_> = graph.cites(idx).into_iter().map(|(dst, m)| {
-                json!({"dst": graph.node_label(dst), "kind": m.kind, "src_jo": m.src_art_jo, "dst_jo": m.dst_art_jo})
-            }).collect();
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&rows).unwrap());
+            let Some(lid) = pos.first() else {
+                eprintln!("law_id 필요");
+                return ExitCode::from(2);
+            };
+            let Some(idx) = graph.find_law_idx(lid) else {
+                eprintln!("법령 없음: {lid}");
+                return ExitCode::from(1);
+            };
+            if hops == 1 {
+                let rows: Vec<_> = graph
+                    .cites(idx)
+                    .into_iter()
+                    .map(|(dst, m)| {
+                        json!({
+                            "dst": graph.node_label(dst),
+                            "kind": m.kind,
+                            "src_jo": m.src_art_jo,
+                            "dst_jo": m.dst_art_jo
+                        })
+                    })
+                    .collect();
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&rows).unwrap());
+                } else {
+                    for r in rows {
+                        println!("{r}");
+                    }
+                }
             } else {
-                for r in rows { println!("{}", r); }
+                let rows = traverse_khop(&graph, idx, hops, true);
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&rows).unwrap());
+                } else {
+                    for r in rows {
+                        println!("hop={} dst={}", r.hop, r.node);
+                    }
+                }
             }
         }
         "cited-by" => {
-            let Some(lid) = pos.first() else { eprintln!("law_id 필요"); return ExitCode::from(2); };
-            let Some(idx) = graph.find_law_idx(lid) else { eprintln!("법령 없음: {lid}"); return ExitCode::from(1); };
-            let rows: Vec<_> = graph.cited_by(idx).into_iter().map(|(src, m)| {
-                json!({"src": graph.node_label(src), "kind": m.kind, "src_jo": m.src_art_jo, "dst_jo": m.dst_art_jo})
-            }).collect();
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&rows).unwrap());
+            let Some(lid) = pos.first() else {
+                eprintln!("law_id 필요");
+                return ExitCode::from(2);
+            };
+            let Some(idx) = graph.find_law_idx(lid) else {
+                eprintln!("법령 없음: {lid}");
+                return ExitCode::from(1);
+            };
+            if hops == 1 {
+                let rows: Vec<_> = graph
+                    .cited_by(idx)
+                    .into_iter()
+                    .map(|(src, m)| {
+                        json!({
+                            "src": graph.node_label(src),
+                            "kind": m.kind,
+                            "src_jo": m.src_art_jo,
+                            "dst_jo": m.dst_art_jo
+                        })
+                    })
+                    .collect();
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&rows).unwrap());
+                } else {
+                    for r in rows {
+                        println!("{r}");
+                    }
+                }
             } else {
-                for r in rows { println!("{}", r); }
+                let rows = traverse_khop(&graph, idx, hops, false);
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&rows).unwrap());
+                } else {
+                    for r in rows {
+                        println!("hop={} src={}", r.hop, r.node);
+                    }
+                }
             }
         }
         "scc" => {
@@ -120,50 +374,202 @@ fn main() -> ExitCode {
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&sccs).unwrap());
             } else {
-                for c in sccs { println!("{}", c.join(" <-> ")); }
+                for c in sccs {
+                    println!("{}", c.join(" <-> "));
+                }
             }
         }
         "dominators" => {
-            let Some(lid) = pos.first() else { eprintln!("root_law_id 필요"); return ExitCode::from(2); };
-            let Some(idx) = graph.find_law_idx(lid) else { eprintln!("법령 없음: {lid}"); return ExitCode::from(1); };
-            let doms: Vec<_> = graph.dominators(idx).into_iter().map(|(u, d)| {
-                json!({"node": graph.node_label(u), "idom": graph.node_label(d)})
-            }).collect();
+            let Some(lid) = pos.first() else {
+                eprintln!("root_law_id 필요");
+                return ExitCode::from(2);
+            };
+            let Some(idx) = graph.find_law_idx(lid) else {
+                eprintln!("법령 없음: {lid}");
+                return ExitCode::from(1);
+            };
+            let doms: Vec<_> = graph
+                .dominators(idx)
+                .into_iter()
+                .map(|(u, d)| json!({"node": graph.node_label(u), "idom": graph.node_label(d)}))
+                .collect();
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&doms).unwrap());
             } else {
-                for r in doms { println!("{}", r); }
+                for r in doms {
+                    println!("{r}");
+                }
             }
         }
-        "impact" => {
+        "norms" => {
+            let norms = match load_norms() {
+                Ok(n) => n,
+                Err(e) => {
+                    eprintln!("norms 로드 실패: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let rows = filter_norms(
+                &norms,
+                law_filter.as_deref(),
+                jo_filter,
+                kind_filter.as_deref(),
+                mod_filter.as_deref(),
+                limit,
+            );
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&rows).unwrap());
+            } else {
+                for n in rows {
+                    println!(
+                        "[{}·{}] {} 제{}조 | subj={} act={} | {}",
+                        n.rec_kind, n.modality, n.law_id, n.jo, n.subj, n.act, n.text
+                    );
+                }
+            }
+        }
+        "conflicts" => {
+            let conflicts = match load_conflicts() {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("conflicts 로드 실패: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let rows = filter_conflicts(
+                &conflicts,
+                law_filter.as_deref(),
+                grade_filter.as_deref(),
+                kind_filter.as_deref(),
+                limit,
+            );
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&rows).unwrap());
+            } else {
+                for c in rows {
+                    println!(
+                        "[{}·{}] {} {} <-> {} {} | {} ({})",
+                        c.grade,
+                        c.conflict_kind,
+                        c.law_a,
+                        c.art_a,
+                        c.law_b,
+                        c.art_b,
+                        c.summary,
+                        c.lean_theorem
+                    );
+                }
+            }
+        }
+        "impact" | "reverify" => {
             let m = match ImpactMode::parse(&mode) {
                 Ok(x) => x,
-                Err(e) => { eprintln!("{e}"); return ExitCode::from(2); }
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(2);
+                }
             };
-            let prov: Vec<Provenance12> = match &manifest.provenance_file {
-                Some(pf) => match fs::read(sdir_p.join(pf)).and_then(|b| {
-                    serde_json::from_slice(&b).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-                }) {
-                    Ok(v) => v,
-                    Err(e) => { eprintln!("provenance 로드 실패: {e}"); return ExitCode::from(1); }
-                },
-                None => Vec::new(),
+            let prov = match load_prov() {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("provenance 로드 실패: {e}");
+                    return ExitCode::from(1);
+                }
             };
-            let rep = analyze_impact(&prov, m, req_mask, target_id);
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+            let surfaces = match load_surfaces() {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("unit_surfaces 로드 실패: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            let sf_opt = if surfaces.len() == prov.len() {
+                Some(surfaces.as_slice())
             } else {
-                println!("mode={} total={} impacted={} full_fallback={}",
-                    rep.mode, rep.total_units, rep.impacted_indices.len(), rep.full_fallback);
+                None
+            };
+            let rep = analyze_impact_with_surfaces(
+                &prov,
+                sf_opt,
+                m,
+                term_filter.as_deref(),
+                req_mask,
+                target_id,
+            );
+            if cmd == "impact" {
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                } else {
+                    println!(
+                        "mode={} total={} impacted={} full_fallback={}",
+                        rep.mode,
+                        rep.total_units,
+                        rep.impacted_indices.len(),
+                        rep.full_fallback
+                    );
+                }
+            } else {
+                let mut pack_rd = match (&manifest.units_pack_file, &manifest.units_idx_file) {
+                    (Some(pf), Some(ixf)) => match UnitPackReader::open(&sdir_p.join(pf), &sdir_p.join(ixf)) {
+                        Ok(r) => Some(r),
+                        Err(e) => {
+                            eprintln!("units packfile 열기 실패: {e}");
+                            return ExitCode::from(1);
+                        }
+                    },
+                    _ => None,
+                };
+                match build_reverify_plan(&rep, &surfaces, pack_rd.as_mut()) {
+                    Ok(plan) => {
+                        if as_json {
+                            println!("{}", serde_json::to_string_pretty(&plan).unwrap());
+                        } else {
+                            println!(
+                                "reverify mode={} full_fallback={} impacted_occurrences={} unique_units={}",
+                                plan.mode,
+                                plan.full_fallback,
+                                plan.impacted_occurrences,
+                                plan.unique_units_to_reverify
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("reverify 계획 생성 실패: {e}");
+                        return ExitCode::from(1);
+                    }
+                }
             }
         }
         "search" => {
-            let Some(q) = pos.first() else { eprintln!("검색어 필요"); return ExitCode::from(2); };
-            let hits = search_laws(&graph, q, limit);
+            let Some(q) = pos.first() else {
+                eprintln!("검색어 필요");
+                return ExitCode::from(2);
+            };
+            let mut hits = Vec::new();
+            if scope == "laws" || scope == "all" {
+                hits.extend(search_laws(&graph, q, limit));
+            }
+            if scope == "norms" || scope == "all" {
+                let norms = match load_norms() {
+                    Ok(n) => n,
+                    Err(e) => {
+                        eprintln!("norms 로드 실패: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                hits.extend(search_norms(&norms, q, limit));
+            }
+            hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.law_id.cmp(&b.law_id)));
+            hits.truncate(limit);
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&hits).unwrap());
             } else {
-                for h in hits { println!("{} | {} (score={})", h.law_id, h.name, h.score); }
+                for h in hits {
+                    println!(
+                        "[{}] {} {} | {} | {} (score={})",
+                        h.kind, h.law_id, h.loc, h.name, h.snippet, h.score
+                    );
+                }
             }
         }
         other => {

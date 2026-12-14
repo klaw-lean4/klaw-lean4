@@ -1,7 +1,8 @@
-//! 불변 세대 `manifest.v{N}.json` → `fsync` → `CURRENT.tmp` → `rename` 원자 교체 및 `verify` (`#388` 6절 계약 1, 4).
+//! 불변 세대 `manifest.v{N}.json` → `fsync` → `CURRENT.{pid}.tmp` → `rename(CURRENT)` 원자 교체 및 `verify` (`#388` 6절 계약 1, 4).
 
 use crate::graph::KlawGraph;
 use crate::key::Provenance12;
+use crate::pack::{decode_provenance_auto, encode_provenance_bin, PackBuildStats, UnitPackReader};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -27,6 +28,8 @@ pub struct StoreManifest {
     pub version: u64,
     pub snap_date: String,
     pub laws_count: usize,
+    #[serde(default)]
+    pub arts_count: usize,
     pub edges_count: usize,
     pub ext_sentinels_count: usize,
     pub graph_file: String,
@@ -35,6 +38,42 @@ pub struct StoreManifest {
     pub laws_manifest_sha256: String,
     pub provenance_file: Option<String>,
     pub provenance_sha256: Option<String>,
+    #[serde(default)]
+    pub units_pack_file: Option<String>,
+    #[serde(default)]
+    pub units_pack_sha256: Option<String>,
+    #[serde(default)]
+    pub units_idx_file: Option<String>,
+    #[serde(default)]
+    pub units_idx_sha256: Option<String>,
+    #[serde(default)]
+    pub total_units_count: usize,
+    #[serde(default)]
+    pub unique_units_count: usize,
+    #[serde(default)]
+    pub norms_file: Option<String>,
+    #[serde(default)]
+    pub norms_sha256: Option<String>,
+    #[serde(default)]
+    pub norms_count: usize,
+    #[serde(default)]
+    pub conflicts_file: Option<String>,
+    #[serde(default)]
+    pub conflicts_sha256: Option<String>,
+    #[serde(default)]
+    pub conflicts_count: usize,
+    #[serde(default)]
+    pub unit_surfaces_file: Option<String>,
+    #[serde(default)]
+    pub unit_surfaces_sha256: Option<String>,
+}
+
+#[derive(Default)]
+pub struct ExtraStoreFiles<'a> {
+    pub pack: Option<PackBuildStats>,
+    pub norms_bytes: Option<(usize, &'a [u8])>,
+    pub conflicts_bytes: Option<(usize, &'a [u8])>,
+    pub unit_surfaces_bytes: Option<&'a [u8]>,
 }
 
 fn sha256_bytes(data: &[u8]) -> String {
@@ -49,14 +88,47 @@ fn sha256_bytes(data: &[u8]) -> String {
     s
 }
 
+fn sha256_file_streaming(path: &Path) -> Result<String, String> {
+    let mut f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut h = Sha256::new();
+    std::io::copy(&mut f, &mut h).map_err(|e| format!("{}: {e}", path.display()))?;
+    let d = h.finalize();
+    let mut s = String::with_capacity(64);
+    for b in d {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    Ok(s)
+}
+
 fn write_fsync(path: &Path, data: &[u8]) -> Result<(), String> {
     if let Some(p) = path.parent() {
         fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
     }
     let mut f = File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    f.write_all(data).map_err(|e| format!("{}: {e}", path.display()))?;
-    f.sync_all().map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Err(e) = f.write_all(data).and_then(|_| f.sync_all()) {
+        let _ = fs::remove_file(path);
+        return Err(format!("{}: {e}", path.display()));
+    }
     Ok(())
+}
+
+pub fn next_generation_version(store_dir: &Path) -> u64 {
+    if let Ok(m) = load_current_manifest(store_dir) {
+        return m.version.saturating_add(1);
+    }
+    let mut max_v = 0u64;
+    if let Ok(rd) = fs::read_dir(store_dir) {
+        for ent in rd.flatten() {
+            let nm = ent.file_name().to_string_lossy().into_owned();
+            if let Some(rest) = nm.strip_prefix("manifest.v").and_then(|s| s.strip_suffix(".json")) {
+                if let Ok(v) = rest.parse::<u64>() {
+                    max_v = max_v.max(v);
+                }
+            }
+        }
+    }
+    max_v + 1
 }
 
 /// 새 세대(`v{N}`)를 불변 파일로 기록한 뒤 `CURRENT`를 원자적으로 교체한다.
@@ -67,6 +139,25 @@ pub fn commit_generation(
     laws_manifest: &[LawManifestRow],
     provenance: Option<&[Provenance12]>,
 ) -> Result<StoreManifest, String> {
+    commit_generation_full(
+        store_dir,
+        version,
+        graph,
+        laws_manifest,
+        provenance,
+        ExtraStoreFiles::default(),
+    )
+}
+
+/// Unit IR Packfile·규범·충돌·표면어절 보조 파일을 포함한 전체 세대(`v{N}`) 원자 커밋.
+pub fn commit_generation_full(
+    store_dir: &Path,
+    version: u64,
+    graph: &KlawGraph,
+    laws_manifest: &[LawManifestRow],
+    provenance: Option<&[Provenance12]>,
+    extra: ExtraStoreFiles<'_>,
+) -> Result<StoreManifest, String> {
     fs::create_dir_all(store_dir).map_err(|e| e.to_string())?;
     let gen_prefix = format!("v{version}");
 
@@ -76,17 +167,17 @@ pub fn commit_generation(
     write_fsync(&store_dir.join(&graph_file), &graph_bytes)?;
 
     let laws_manifest_file = format!("laws_manifest.{gen_prefix}.jsonl");
-    let mut lm_buf = String::new();
+    let mut lm_buf = Vec::new();
     for row in laws_manifest {
-        lm_buf.push_str(&serde_json::to_string(row).map_err(|e| e.to_string())?);
-        lm_buf.push('\n');
+        serde_json::to_writer(&mut lm_buf, row).map_err(|e| e.to_string())?;
+        lm_buf.push(b'\n');
     }
-    let laws_manifest_sha256 = sha256_bytes(lm_buf.as_bytes());
-    write_fsync(&store_dir.join(&laws_manifest_file), lm_buf.as_bytes())?;
+    let laws_manifest_sha256 = sha256_bytes(&lm_buf);
+    write_fsync(&store_dir.join(&laws_manifest_file), &lm_buf)?;
 
     let (provenance_file, provenance_sha256) = if let Some(prov) = provenance {
-        let pf = format!("provenance.{gen_prefix}.json");
-        let pbytes = serde_json::to_vec(prov).map_err(|e| e.to_string())?;
+        let pf = format!("provenance.{gen_prefix}.bin");
+        let pbytes = encode_provenance_bin(prov)?;
         let psha = sha256_bytes(&pbytes);
         write_fsync(&store_dir.join(&pf), &pbytes)?;
         (Some(pf), Some(psha))
@@ -94,10 +185,60 @@ pub fn commit_generation(
         (None, None)
     };
 
+    let (
+        units_pack_file,
+        units_pack_sha256,
+        units_idx_file,
+        units_idx_sha256,
+        total_units_count,
+        unique_units_count,
+    ) = match extra.pack {
+        Some(ps) => (
+            Some(ps.pack_file),
+            Some(ps.pack_sha256),
+            Some(ps.idx_file),
+            Some(ps.idx_sha256),
+            ps.total_submitted,
+            ps.unique_stored,
+        ),
+        None => (None, None, None, None, 0, 0),
+    };
+
+    let (norms_file, norms_sha256, norms_count) = match extra.norms_bytes {
+        Some((cnt, bytes)) => {
+            let nf = format!("norms.{gen_prefix}.jsonl");
+            let nsha = sha256_bytes(bytes);
+            write_fsync(&store_dir.join(&nf), bytes)?;
+            (Some(nf), Some(nsha), cnt)
+        }
+        None => (None, None, 0),
+    };
+
+    let (conflicts_file, conflicts_sha256, conflicts_count) = match extra.conflicts_bytes {
+        Some((cnt, bytes)) => {
+            let cf = format!("conflicts.{gen_prefix}.jsonl");
+            let csha = sha256_bytes(bytes);
+            write_fsync(&store_dir.join(&cf), bytes)?;
+            (Some(cf), Some(csha), cnt)
+        }
+        None => (None, None, 0),
+    };
+
+    let (unit_surfaces_file, unit_surfaces_sha256) = match extra.unit_surfaces_bytes {
+        Some(bytes) => {
+            let uf = format!("unit_surfaces.{gen_prefix}.jsonl");
+            let usha = sha256_bytes(bytes);
+            write_fsync(&store_dir.join(&uf), bytes)?;
+            (Some(uf), Some(usha))
+        }
+        None => (None, None),
+    };
+
     let manifest = StoreManifest {
         version,
         snap_date: graph.snap_date.clone(),
         laws_count: graph.laws.len(),
+        arts_count: graph.arts.len(),
         edges_count: graph.edge_count(),
         ext_sentinels_count: graph.ext_sentinels.len(),
         graph_file,
@@ -106,16 +247,37 @@ pub fn commit_generation(
         laws_manifest_sha256,
         provenance_file,
         provenance_sha256,
+        units_pack_file,
+        units_pack_sha256,
+        units_idx_file,
+        units_idx_sha256,
+        total_units_count,
+        unique_units_count,
+        norms_file,
+        norms_sha256,
+        norms_count,
+        conflicts_file,
+        conflicts_sha256,
+        conflicts_count,
+        unit_surfaces_file,
+        unit_surfaces_sha256,
     };
 
     let manifest_name = format!("manifest.{gen_prefix}.json");
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
     write_fsync(&store_dir.join(&manifest_name), &manifest_bytes)?;
 
-    // CURRENT.tmp -> fsync -> rename(CURRENT) -> 부모 디렉터리 fsync 원자 교체
-    let cur_tmp = store_dir.join("CURRENT.tmp");
+    // CURRENT.{pid}.tmp -> fsync -> rename(CURRENT) -> 부모 디렉터리 fsync 원자 교체
+    let cur_tmp = store_dir.join(format!("CURRENT.{}.tmp", std::process::id()));
+    let cur_dst = store_dir.join("CURRENT");
     write_fsync(&cur_tmp, format!("{manifest_name}\n").as_bytes())?;
-    fs::rename(&cur_tmp, store_dir.join("CURRENT")).map_err(|e| e.to_string())?;
+    if let Err(e) = fs::rename(&cur_tmp, &cur_dst) {
+        let _ = fs::remove_file(&cur_dst);
+        if let Err(e2) = fs::rename(&cur_tmp, &cur_dst) {
+            let _ = fs::remove_file(&cur_tmp);
+            return Err(format!("CURRENT 교체 실패: {e} / {e2}"));
+        }
+    }
     #[cfg(unix)]
     if let Ok(dir_fh) = fs::File::open(store_dir) {
         let _ = dir_fh.sync_all();
@@ -123,36 +285,74 @@ pub fn commit_generation(
     Ok(manifest)
 }
 
+fn validate_rel_filename(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        return Err(format!("허용되지 않는 매니페스트 상대 파일명: {name}"));
+    }
+    Ok(())
+}
+
 pub fn load_current_manifest(store_dir: &Path) -> Result<StoreManifest, String> {
     let cur_name = fs::read_to_string(store_dir.join("CURRENT"))
         .map_err(|e| format!("CURRENT 읽기 실패: {e}"))?;
     let cur_name = cur_name.trim();
+    validate_rel_filename(cur_name)?;
     let bytes = fs::read(store_dir.join(cur_name))
         .map_err(|e| format!("{cur_name} 읽기 실패: {e}"))?;
     serde_json::from_slice(&bytes).map_err(|e| format!("{cur_name} 파싱 실패: {e}"))
 }
 
-/// 현재 세대의 매니페스트·그래프·법령 매니페스트·프로비넌스 SHA-256 및 역직렬화 무결성을 검증한다.
+pub fn load_generation_manifest(store_dir: &Path, version: u64) -> Result<StoreManifest, String> {
+    let name = format!("manifest.v{version}.json");
+    let bytes = fs::read(store_dir.join(&name)).map_err(|e| format!("{name} 읽기 실패: {e}"))?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("{name} 파싱 실패: {e}"))
+}
+
+fn check_optional_pair(
+    store_dir: &Path,
+    label: &str,
+    file_opt: &Option<String>,
+    sha_opt: &Option<String>,
+) -> Result<Option<String>, String> {
+    match (file_opt, sha_opt) {
+        (Some(f), Some(exp)) => {
+            validate_rel_filename(f)?;
+            let got = sha256_file_streaming(&store_dir.join(f))?;
+            if &got != exp {
+                return Err(format!("{label} SHA-256 불일치: expected {exp}, got {got}"));
+            }
+            Ok(Some(f.clone()))
+        }
+        (None, None) => Ok(None),
+        _ => Err(format!("매니페스트 {label} 파일명·해시 비대칭")),
+    }
+}
+
+/// 현재 세대의 모든 아티팩트(그래프·법령 매니페스트·프로비넌스·Unit Packfile·규범·충돌) SHA-256 및 역직렬화 무결성을 검증한다.
 pub fn verify_store(store_dir: &Path) -> Result<(StoreManifest, KlawGraph), String> {
     let m = load_current_manifest(store_dir)?;
 
+    validate_rel_filename(&m.graph_file)?;
     let gbytes = fs::read(store_dir.join(&m.graph_file))
         .map_err(|e| format!("{} 읽기 실패: {e}", m.graph_file))?;
     let gsha = sha256_bytes(&gbytes);
     if gsha != m.graph_sha256 {
-        return Err(format!("graph SHA-256 불일치: expected {}, got {}", m.graph_sha256, gsha));
+        return Err(format!(
+            "graph SHA-256 불일치: expected {}, got {}",
+            m.graph_sha256, gsha
+        ));
     }
     let graph = KlawGraph::from_bytes(&gbytes)?;
     if graph.laws.len() != m.laws_count
         || graph.edge_count() != m.edges_count
         || graph.ext_sentinels.len() != m.ext_sentinels_count
+        || (m.arts_count != 0 && graph.arts.len() != m.arts_count)
     {
-        return Err("graph 노드/간선/센티넬 수가 매니페스트와 불일치".into());
+        return Err("graph 노드/조문/간선/센티넬 수가 매니페스트와 불일치".into());
     }
 
-    let lmbytes = fs::read(store_dir.join(&m.laws_manifest_file))
-        .map_err(|e| format!("{} 읽기 실패: {e}", m.laws_manifest_file))?;
-    let lmsha = sha256_bytes(&lmbytes);
+    validate_rel_filename(&m.laws_manifest_file)?;
+    let lmsha = sha256_file_streaming(&store_dir.join(&m.laws_manifest_file))?;
     if lmsha != m.laws_manifest_sha256 {
         return Err(format!(
             "laws_manifest SHA-256 불일치: expected {}, got {}",
@@ -160,17 +360,37 @@ pub fn verify_store(store_dir: &Path) -> Result<(StoreManifest, KlawGraph), Stri
         ));
     }
 
-    match (&m.provenance_file, &m.provenance_sha256) {
-        (Some(pf), Some(psha_exp)) => {
-            let pbytes = fs::read(store_dir.join(pf)).map_err(|e| format!("{pf} 읽기 실패: {e}"))?;
-            let psha = sha256_bytes(&pbytes);
-            if &psha != psha_exp {
-                return Err(format!("provenance SHA-256 불일치: expected {psha_exp}, got {psha}"));
+    if let Some(pf) = check_optional_pair(store_dir, "provenance", &m.provenance_file, &m.provenance_sha256)? {
+        let pbytes = fs::read(store_dir.join(&pf)).map_err(|e| format!("{pf}: {e}"))?;
+        let _ = decode_provenance_auto(&pbytes)?;
+    }
+
+    let pack_f = check_optional_pair(store_dir, "units_pack", &m.units_pack_file, &m.units_pack_sha256)?;
+    let idx_f = check_optional_pair(store_dir, "units_idx", &m.units_idx_file, &m.units_idx_sha256)?;
+    match (pack_f, idx_f) {
+        (Some(pf), Some(ixf)) => {
+            let rd = UnitPackReader::open(&store_dir.join(pf), &store_dir.join(ixf))?;
+            if rd.len() != m.unique_units_count {
+                return Err(format!(
+                    "units.idx 엔트리 수 불일치: {} != {}",
+                    rd.len(),
+                    m.unique_units_count
+                ));
             }
         }
         (None, None) => {}
-        _ => return Err("매니페스트 provenance_file 과 provenance_sha256 비대칭".into()),
+        _ => return Err("units_pack 과 units_idx 파일 비대칭".into()),
     }
+
+    check_optional_pair(store_dir, "norms", &m.norms_file, &m.norms_sha256)?;
+    check_optional_pair(store_dir, "conflicts", &m.conflicts_file, &m.conflicts_sha256)?;
+    check_optional_pair(
+        store_dir,
+        "unit_surfaces",
+        &m.unit_surfaces_file,
+        &m.unit_surfaces_sha256,
+    )?;
+
     Ok((m, graph))
 }
 
@@ -213,6 +433,7 @@ mod tests {
         let prov = vec![Provenance12::pack(0x3, true, false, false, false, 0, 1, 1, 0)];
 
         let m = commit_generation(&dir, 1, &g, &rows, Some(&prov)).unwrap();
+        assert_eq!(m.provenance_file.as_deref(), Some("provenance.v1.bin"));
         let (vm, vg) = verify_store(&dir).unwrap();
         assert_eq!(vm, m);
         assert_eq!(vg, g);
