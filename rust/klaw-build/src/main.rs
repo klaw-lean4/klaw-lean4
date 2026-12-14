@@ -1088,22 +1088,51 @@ fn stage_parse(b: &mut Build) -> R<bool> {
     let mut lw = Spool::new(laws_path.clone())?;
     let mut seen: HashMap<String, String> = HashMap::new();
     let date = b.a.date.clone();
-    // 1차 스캔 (#386): kind:id 네임스페이스로 분리하고, 동일 kind:id 중 최신 판본
-    // (effective DESC, prom DESC, mst DESC)을 결정적으로 선택한다.
+    // 1차 스캔 (#386): --latest-mst 모드에서만 경량 메타 구조체로 역직렬화해
+    // 동일 kind:id 중 최신 판본(effective DESC, prom DESC, mst DESC)을 결정적으로 선택한다.
     let mut best_by_key: HashMap<String, (usize, (String, String, u64, String))> = HashMap::new();
-    for (i, f) in all_files.iter().enumerate() {
-        let Got::Law(k, at, n) = &got[i] else { continue };
-        let Ok(law) = serde_json::from_slice::<Value>(&read_at(&mut fh[*k as usize], *at, *n)?) else { continue };
-        let idv = law.get("id").cloned().unwrap_or(Value::Null);
-        if !truthy(Some(&idv)) {
-            continue;
+    if b.a.latest_mst {
+        #[derive(serde::Deserialize)]
+        struct EffClauseMeta {
+            #[serde(default)]
+            prom: Option<Vec<i64>>,
         }
-        let dkey = dedup_key(&law);
-        let rank = edition_rank(&law, f);
-        match best_by_key.get(&dkey) {
-            Some((_, prev_rank)) if !b.a.latest_mst || prev_rank >= &rank => {}
-            _ => {
-                best_by_key.insert(dkey, (i, rank));
+        #[derive(serde::Deserialize)]
+        struct LawDedupMeta {
+            #[serde(default)]
+            id: Value,
+            #[serde(default)]
+            kind: Option<String>,
+            #[serde(default)]
+            effective: Option<String>,
+            #[serde(default)]
+            eff_clause: Option<EffClauseMeta>,
+        }
+        for (i, f) in all_files.iter().enumerate() {
+            let Got::Law(k, at, n) = &got[i] else { continue };
+            let Ok(meta) = serde_json::from_slice::<LawDedupMeta>(&read_at(&mut fh[*k as usize], *at, *n)?) else { continue };
+            if !truthy(Some(&meta.id)) {
+                continue;
+            }
+            let id = id_str(&meta.id);
+            let kind = meta.kind.as_deref().unwrap_or("").trim();
+            let dkey = if kind.is_empty() { id } else { format!("{kind}:{id}") };
+            let eff: String = meta.effective.as_deref().unwrap_or("")
+                .chars().filter(|&c| is_dec(c)).collect();
+            let prom = meta.eff_clause
+                .and_then(|ec| ec.prom)
+                .and_then(|a| if a.len() == 3 { Some(format!("{:04}{:02}{:02}", a[0], a[1], a[2])) } else { None })
+                .unwrap_or_default();
+            let mst = Path::new(f).file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let rank = (eff, prom, mst, f.clone());
+            match best_by_key.get(&dkey) {
+                Some((_, prev_rank)) if prev_rank >= &rank => {}
+                _ => {
+                    best_by_key.insert(dkey, (i, rank));
+                }
             }
         }
     }
@@ -3349,6 +3378,7 @@ fn prepare_ordinance_delegations(exe: &Path, law_dir: &str, out_jsonl: &Path, jo
         .unwrap_or(1);
     if st_sem != 0 {
         eprintln!("ord_deleg: klaw-sem exit {st_sem}");
+        let _ = fs::remove_dir_all(&tmp);
         return st_sem;
     }
     let produced = tmp.join("ordinance_delegations.jsonl");
@@ -3356,6 +3386,7 @@ fn prepare_ordinance_delegations(exe: &Path, law_dir: &str, out_jsonl: &Path, jo
         if let Err(e) = fs::rename(&produced, out_jsonl) {
             if let Err(e2) = fs::copy(&produced, out_jsonl) {
                 eprintln!("ord_deleg: move/copy failed: {e} / {e2}");
+                let _ = fs::remove_dir_all(&tmp);
                 return 1;
             }
         }
