@@ -1,7 +1,9 @@
 //! Klaw Plane 1 질의·영향분석·재검증·검색 라이브러리 (`#388` Part 4).
 
 use klaw_store::graph::{ArtNode, KlawGraph};
-use klaw_store::ingest::{StoredConflict, StoredNorm, StoredUnitSurface};
+use klaw_store::ingest::{
+    load_store_abbreviations, StoredAbbreviation, StoredConflict, StoredNorm, StoredUnitSurface,
+};
 use klaw_store::key::Provenance12;
 use klaw_store::manifest::{load_generation_manifest, LawManifestRow, StoreManifest};
 use klaw_store::pack::UnitPackReader;
@@ -75,25 +77,57 @@ pub struct SearchHit {
 
 /// `dot_fold` 부분 문자열 일치 + 법령사전/2-gram 겹침 점수로 법령명을 검색한다.
 pub fn search_laws(graph: &KlawGraph, query: &str, limit: usize) -> Vec<SearchHit> {
+    search_laws_with_abrv(graph, &[], query, limit)
+}
+
+/// 공식 약칭(`lsAbrv`, 예: `10ㆍ27법난법`)을 함께 대조해 법령명을 검색한다.
+pub fn search_laws_with_abrv(
+    graph: &KlawGraph,
+    abrvs: &[StoredAbbreviation],
+    query: &str,
+    limit: usize,
+) -> Vec<SearchHit> {
     let q_fold = dot_fold(query);
     if q_fold.is_empty() {
         return Vec::new();
     }
     let q_toks = legal_tokens(query);
+    let mut abrv_by_law: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for a in abrvs {
+        abrv_by_law
+            .entry(a.law_id.as_str())
+            .or_default()
+            .push(a.abrv.as_str());
+    }
     let mut hits = Vec::new();
     for l in &graph.laws {
         let n_fold = dot_fold(&l.name);
-        let exact_bonus = if n_fold.contains(&q_fold) { 1000 } else { 0 };
+        let mut exact_bonus = if n_fold.contains(&q_fold) { 1000 } else { 0 };
+        let mut matched_abrv: Option<&str> = None;
+        if let Some(ab_list) = abrv_by_law.get(l.law_id.as_str()) {
+            for &ab in ab_list {
+                let af = dot_fold(ab);
+                if !af.is_empty() && (af == q_fold || af.contains(&q_fold)) {
+                    exact_bonus = exact_bonus.max(if af == q_fold { 1500 } else { 1200 });
+                    matched_abrv = Some(ab);
+                    break;
+                }
+            }
+        }
         let l_toks = legal_tokens(&l.name);
         let overlap = q_toks.intersection(&l_toks).count();
         let score = exact_bonus + overlap;
         if score > 0 {
+            let snippet = match matched_abrv {
+                Some(ab) => format!("{} (약칭: {ab})", l.name),
+                None => l.name.clone(),
+            };
             hits.push(SearchHit {
                 kind: "law".into(),
                 law_id: l.law_id.clone(),
                 name: l.name.clone(),
                 loc: String::new(),
-                snippet: l.name.clone(),
+                snippet,
                 score,
             });
         }
@@ -101,6 +135,34 @@ pub fn search_laws(graph: &KlawGraph, query: &str, limit: usize) -> Vec<SearchHi
     hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.law_id.cmp(&b.law_id)));
     hits.truncate(limit);
     hits
+}
+
+pub fn resolve_law_id_or_abrv(
+    graph: &KlawGraph,
+    abrvs: &[StoredAbbreviation],
+    raw: &str,
+) -> Option<u32> {
+    if let Some(i) = graph.find_law_idx(raw) {
+        return Some(i);
+    }
+    let qf = dot_fold(raw);
+    if !qf.is_empty() {
+        for a in abrvs {
+            if dot_fold(&a.abrv) == qf || a.bare_id == raw {
+                if let Some(i) = graph.find_law_idx(&a.law_id) {
+                    return Some(i);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn load_abbreviations_if_present(
+    store_dir: &Path,
+    manifest: &StoreManifest,
+) -> Vec<StoredAbbreviation> {
+    load_store_abbreviations(store_dir, manifest).unwrap_or_default()
 }
 
 /// 규범 본문·주체·행위를 `dot_fold` + 법령사전/2-gram 점수로 전문 검색한다.

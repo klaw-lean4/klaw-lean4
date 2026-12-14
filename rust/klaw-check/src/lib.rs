@@ -1078,7 +1078,7 @@ impl Checker {
         let src = &self.laws[si];
         let k = src.doc.as_deref()?;
         let dst = &self.laws[di];
-        if matches!(k, "detc" | "prec" | "expc" | "decc") {
+        if !matches!(k, "trty" | "licbyl") {
             if src.old_version {
                 return Some("oldVersion".into());
             }

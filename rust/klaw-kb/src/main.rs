@@ -2,6 +2,7 @@
 use klaw_kb::client::{KbClient, DEFAULT_BASE_URL};
 use klaw_kb::extract::{extract_query_terms, load_or_extract_failures};
 use klaw_kb::gate::run_gate;
+use klaw_kb::import_snap::import_snapshot_to_cache;
 use klaw_kb::store::KbStore;
 use ksem_front::kterm::TermTable;
 use ksem_front::{analyze_item_with_table, analyze_text_with_table};
@@ -16,10 +17,11 @@ fn usage() {
         "사용법: klaw-kb <명령> [인자...]\n\
          \n\
          명령:\n\
-           fetch   --cache <DIR> [--from-build <OUT>] [--queries <FILE>] [--targets lstrmAI,dlytrm,dlytrmRlt,lstrmRlt]\n\
-                   [--max-queries N] [--rps 4] [--oc <KEY>] [--base-url <URL>] [--refresh]\n\
-           gate    --cache <DIR> --build <OUT> --work <DIR> [--min-gain 2] [--accept <OUT_JSON>]\n\
-           inspect --rules <JSON> --text <문장> [--item]"
+           fetch        --cache <DIR> [--from-build <OUT>] [--queries <FILE>] [--targets lstrmAI,dlytrm,dlytrmRlt,lstrmRlt]\n\
+                        [--max-queries N] [--rps 4] [--oc <KEY>] [--base-url <URL>] [--refresh]\n\
+           import-snap  --snap <SNAP_DIR> --cache <DIR> [--jobs N] [--limit N]\n\
+           gate         --cache <DIR> --build <OUT> --work <DIR> [--min-gain 2] [--accept <OUT_JSON>]\n\
+           inspect      --rules <JSON> --text <문장> [--item]"
     );
 }
 
@@ -285,6 +287,30 @@ fn cmd_inspect(opts: &BTreeMap<String, String>, flags: &[String]) -> Result<(), 
     Ok(())
 }
 
+fn cmd_import_snap(opts: &BTreeMap<String, String>) -> Result<(), String> {
+    let snap_dir = opts
+        .get("snap")
+        .ok_or_else(|| "--snap <SNAP_DIR>가 필요합니다.".to_string())?;
+    let cache_dir = opts
+        .get("cache")
+        .ok_or_else(|| "--cache <DIR>가 필요합니다.".to_string())?;
+    let jobs: usize = opts
+        .get("jobs")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get().clamp(1, 8))
+                .unwrap_or(4)
+        });
+    let limit: usize = opts
+        .get("limit")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let rep = import_snapshot_to_cache(Path::new(snap_dir), Path::new(cache_dir), jobs, limit)?;
+    println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first().map(String::as_str) else {
@@ -298,6 +324,7 @@ fn main() -> ExitCode {
     }
     let res = match cmd {
         "fetch" => cmd_fetch(&opts, &flags),
+        "import-snap" => cmd_import_snap(&opts),
         "gate" => cmd_gate(&opts),
         "inspect" => cmd_inspect(&opts, &flags),
         other => Err(format!("알 수 없는 명령: {other}")),

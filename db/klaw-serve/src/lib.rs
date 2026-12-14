@@ -4,7 +4,7 @@
 //! - 기준일(`as_of=YYYY-MM-DD`) 지정 시 Plane 2 시점 백엔드(`Plane2Snapshot` 또는 PostgreSQL 17 `psql` 어댑터)로만
 //!   라우팅하여 시점 불일치(temporal skew)를 원천 차단한다.
 
-use klaw_query::load_jsonl_vec;
+use klaw_query::{dot_fold, load_abbreviations_if_present, load_jsonl_vec};
 use klaw_store::graph::{EdgeKind, KlawGraph};
 use klaw_store::ingest::{StoredConflict, StoredNorm};
 use klaw_store::manifest::{verify_store, LawManifestRow, StoreManifest};
@@ -624,6 +624,7 @@ pub struct ServeState {
     pub graph: KlawGraph,
     pub manifest_by_id: BTreeMap<String, LawManifestRow>,
     pub bare_to_law_id: BTreeMap<String, String>,
+    pub abrv_to_law_id: BTreeMap<String, String>,
     pub norms_by_law: BTreeMap<String, Vec<StoredNorm>>,
     pub findings: Vec<VerifyFinding>,
     pub plane2: Option<Plane2Backend>,
@@ -692,6 +693,15 @@ impl ServeState {
             }
         }
 
+        let mut abrv_to_law_id = BTreeMap::new();
+        for a in load_abbreviations_if_present(store_dir, &manifest) {
+            let folded = dot_fold(&a.abrv);
+            if !folded.is_empty() {
+                abrv_to_law_id.entry(folded).or_insert_with(|| a.law_id.clone());
+            }
+            abrv_to_law_id.entry(a.abrv).or_insert(a.law_id);
+        }
+
         let openapi_yaml = match openapi_path {
             Some(p) if p.is_file() => Some(fs::read_to_string(p).map_err(|e| e.to_string())?),
             _ => None,
@@ -702,6 +712,7 @@ impl ServeState {
             graph,
             manifest_by_id,
             bare_to_law_id,
+            abrv_to_law_id,
             norms_by_law,
             findings,
             plane2,
@@ -718,6 +729,15 @@ impl ServeState {
         }
         if let Some((_, bare)) = raw_id.split_once(':') {
             if let Some(mapped) = self.bare_to_law_id.get(bare) {
+                return mapped.clone();
+            }
+        }
+        if let Some(mapped) = self.abrv_to_law_id.get(raw_id) {
+            return mapped.clone();
+        }
+        let folded = dot_fold(raw_id);
+        if !folded.is_empty() {
+            if let Some(mapped) = self.abrv_to_law_id.get(&folded) {
                 return mapped.clone();
             }
         }
