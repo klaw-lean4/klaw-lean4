@@ -1324,14 +1324,8 @@ def knp_cache_add(out, tpl_path):
         os.remove(old_knp_cache)
 
 def sem_caches_rust(laws, out, chains_path, sem_bin, rec_bin, base_args, all_texts, tmp, jobs=None, todo_path=None, ord_deleg_paths=None):
-    """klaw-sem 모드(#180)에서 명사구 층을 kiwipiepy 로 돌릴 때(libkiwi 를 못 씀): 파이썬 run_sem 이 남기는 _knp_cache.pkl 을
-    같은 내용으로 쓰고, klaw-sem 최종 실행에 넘길 명사구 표 파일 경로를 돌려준다. laws 는 문맥 전용이 아닌 법령, sem 캐시는 이미 채워져 있다.
-    - todo_path: klaw-sem 첫 실행(--rec-todo-out)이 남긴, 다시 분석할 법령(레코드 캐시가 맞지 않는 것과 volatile) 목록.
-    - 그 법령에서 law_records 가 부르는 주어 글 S1 을 모은다: volatile 이 아닌 법령은 klaw-rec --knp-collect,
-      volatile(sem 캐시 없음) 법령은 준용 없이 klaw-sem --knp-collect(sem 폴더는 같은 곳).
-    - S1 은 kiwipiepy 로 분석해 새 템플릿을 남기고(파이썬 작업자와 같음), 나머지 글(레코드 캐시 법령, 준용 치환 뒤)은 표에만 넣는다.
-    법령별 레코드 캐시(sem/_rec)는 klaw-sem 최종 실행(--rec-ver --rec-todo)이 쓴다."""
-    import subprocess
+    """klaw-sem 모드(#180)에서 명사구 층을 kiwipiepy 로 돌릴 때(libkiwi 를 못 씀): 공유 명사구 캐시(#244)를 써서
+    klaw-sem 최종 실행에 넘길 명사구 표 파일 경로를 돌려준다."""
     def dump(path, rows):
         with open(path, "w", encoding="utf-8") as fo:
             for l in rows:
@@ -1341,40 +1335,6 @@ def sem_caches_rust(laws, out, chains_path, sem_bin, rec_bin, base_args, all_tex
     if not np_avail:
         return None
     os.makedirs(tmp, exist_ok=True)
-    sem_dir = os.path.join(out, "sem")
-    knp_cache_path = os.path.join(sem_dir, "_knp_cache.pkl")
-    _knp.load_disk_cache(knp_cache_path)
-    with open(todo_path, encoding="utf-8") as fh:
-        todo_ids = set(json.load(fh))
-    todo, vol = [], []
-    for l in laws:
-        if l["id"] not in todo_ids:
-            continue
-        (vol if any(x.get("future") for x in l["articles"]) else todo).append(l)
-    od_arg = ["--ord-deleg", ",".join(ord_deleg_paths)] if ord_deleg_paths else []
-    rec_base = [rec_bin, "records", "--sem-dir", sem_dir, "--chains", chains_path, "--sem-version", VERSION,
-                "--jobs", str(jobs or os.cpu_count() or 1)] + od_arg
-    s1 = set()
-    if todo:
-        cp = os.path.join(tmp, "s1.jsonl")
-        run(rec_base + ["--laws", dump(os.path.join(tmp, "todo.jsonl"), todo), "--knp-collect", cp, "--out", os.devnull])
-        with open(cp, encoding="utf-8") as fh:
-            s1.update(json.loads(x) for x in fh)
-    if vol:
-        vd = os.path.join(tmp, "vol")
-        os.makedirs(vd, exist_ok=True)
-        if not os.path.exists(os.path.join(vd, "sem")):
-            src_sem, dst_sem = os.path.abspath(sem_dir), os.path.join(vd, "sem")
-            try:
-                os.symlink(src_sem, dst_sem)
-            except OSError:
-                import shutil
-                shutil.copytree(src_sem, dst_sem)
-        cp = os.path.join(tmp, "s1v.jsonl")
-        run([sem_bin, "run", "--laws", dump(os.path.join(tmp, "vol.jsonl"), vol), "--out", vd, "--chains", chains_path,
-             "--knp-collect", cp] + base_args)
-        with open(cp, encoding="utf-8") as fh:
-            s1.update(json.loads(x) for x in fh)
     kp = os.path.join(tmp, "knp.jsonl")
     texts = sorted(set(all_texts))
     rows_all = []
