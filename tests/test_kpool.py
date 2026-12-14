@@ -92,6 +92,11 @@ try:
     for mem, k in ((36, 3), (24, 2), (16, 1), (8, 1), (200, 3)):
         give(mem * G, 4)
         assert kbuild.lake_batch_now(3) == k, (mem, k)
+    # kbuild.grant_jobs: 몫(mem, cpu)에 따라 병렬 작업자 수 제한 (#362)
+    give(1, 12)
+    assert kbuild.grant_jobs(12) == 1
+    give(10 ** 15, 2)
+    assert kbuild.grant_jobs(12) == 2
 
     # 견본 빌드: 작업자 수가 0.05초마다 바뀌어도 작업자 1명인 실행과 출력이 같다
     src = os.path.join(tmp, "src"); os.makedirs(src)
@@ -137,6 +142,15 @@ try:
     assert len(sizes) >= 2 and any(len(set(s)) > 1 for s in sizes), sizes   # 실제로 풀을 썼고 도중에 수가 바뀌었다
     print("견본 빌드의 작업자 수 기록:", sizes)
     assert compare_build.main(os.path.join(tmp, "one"), os.path.join(tmp, "many")) == 0, "출력이 다름"
+    # Rust 구동기(klaw-build)도 KLAW_GRANT 몫(좁은 mem·cpu)에서 끝까지 돌고 --jobs 1 과 출력이 같다 (#362)
+    drv = kbuild.rust_driver()
+    if drv:
+        r_no_grant = {k: v for k, v in os.environ.items() if k != "KLAW_GRANT"}
+        subprocess.run([drv, *args("rust_one", 1), "--python", sys.executable], check=True, env=r_no_grant, stdout=subprocess.DEVNULL)
+        give(1, 1)
+        renv = {**os.environ, "KLAW_GRANT": path}
+        subprocess.run([drv, *args("rust_grant", 8), "--python", sys.executable], check=True, env=renv, stdout=subprocess.DEVNULL)
+        assert compare_build.main(os.path.join(tmp, "rust_one"), os.path.join(tmp, "rust_grant")) == 0, "Rust KLAW_GRANT 출력이 다름"
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 print("ok")

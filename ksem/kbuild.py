@@ -417,6 +417,15 @@ def lake_batch_now(n):
     return max(1, min(n, g[0] // LAKE_MODULE_MEM)) if g else n
 
 
+def grant_jobs(limit):
+    """KLAW_GRANT 가 있으면 현재 몫 안에서 둘 수 있는 작업자 수(1 ~ limit), 없으면 limit (#362)."""
+    limit = max(1, limit)
+    g = kpool.grant()
+    if g is None:
+        return limit
+    return kpool.worker_target(g[0], g[1], kpool._used(), kpool.WORKER_MEM, limit)
+
+
 def lake_batches(lean_dir, n):
     """생성 프로젝트의 모듈을 이름순으로 많아야 n 개씩 묶은 lake build 명령들. n <= 0 이면 없음.
     묶음 크기는 그 묶음을 돌리기 직전에 정한다(하나씩 내놓는다)."""
@@ -551,8 +560,8 @@ def doc_steps(run, a, snap, law_dirs, law_out, extra):
         specs.append((f"doc {kind}", klawc_cmd([raw], o, a, context=law_dirs, extra=extra + ["--doc", kind, "--norms-from", law_out]), None))
         outs.append(o)
     if specs:
-        jobs = a.jobs or os.cpu_count() or 1
-        doc_w = 1 if a.jobs == 1 else min(len(specs), max(1, jobs // 2))
+        jobs = grant_jobs(a.jobs or os.cpu_count() or 1)
+        doc_w = 1 if (a.jobs == 1 or jobs < 2) else min(len(specs), max(1, jobs // 2))
         _run_steps(run, specs, max_workers=doc_w)
     return outs
 
@@ -622,7 +631,8 @@ def cmd_full(a):
                  + (["--cases", ",".join(cases)] if cases else []) + textra
                  + (["--trty-norms"] if trty else []))  # 조약 형식화는 법률 빌드에서 한 번만
     # all-source-xml-audit 과 law+admrul 은 서로 다른 출력 파일을 쓰므로 독립 병렬 실행 가능
-    top_w = 1 if a.jobs == 1 else 2
+    top_jobs = grant_jobs(a.jobs or os.cpu_count() or 1)
+    top_w = 1 if (a.jobs == 1 or top_jobs < 2) else 2
     _run_steps(run, [
         ("all-source-xml-audit", audit_command, None),
         ("law+admrul", klawc_cmd(law_dirs, law_out, a, extra=law_extra, driver=drv), None),
