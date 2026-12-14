@@ -11,6 +11,7 @@
 use crate::pyval::{divmod1000, json_str, py_cmp, py_eq, V, R};
 use crate::{for_lines, lean_doc, prune_stale_lean, write_if_changed};
 use regex::Regex;
+use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -20,6 +21,8 @@ use std::path::{Path, PathBuf};
 const CHUNK: usize = 400;
 const ATOM_CAP: usize = 12;
 pub const SHARD_MODS: usize = 400;
+/// `Checks/T*.lean` 법령 해시 버킷 수 (`#388` Part 5-M4: 단일 법령 수정 시 재컴파일 `.olean` < 5%).
+pub const TYPING_BUCKETS: usize = 64;
 
 const SPECIALIS_WHY: &str = "묵시적 특별규정 (요건이 더 구체적인 쪽이 우선, Lean Specialis.subsumes·resolves)";
 const RESTRICT_WHY: &str = "금지 쪽 한정어 가운데 의무·허용 쪽에 없는 것이 있다: 그 한정어를 만족하지 않는 방법으로 이행하면 둘 다 지킨다 (Lean Restrict.coexist, 한정어 원자를 해석하지 않을 때)";
@@ -523,7 +526,32 @@ fn r_qty(ctx: &mut Ctx, k: usize, c: &V, md: &str, i: usize) -> R<Vec<String>> {
     ])
 }
 
-fn r_typing(ctx: &mut Ctx, k: usize, t: &V, md: &str, i: usize) -> R<Vec<String>> {
+/// `law_id` 문자열을 `0..TYPING_BUCKETS` 범위의 결정적 해시 버킷으로 매핑한다 (`#388` Part 5-M4).
+pub fn typing_bucket(law_key: &str) -> usize {
+    let d = Sha256::digest(law_key.as_bytes());
+    let h = u64::from_le_bytes(d[..8].try_into().unwrap());
+    (h as usize) % TYPING_BUCKETS
+}
+
+/// 법령 식별자에서 충돌 없는 Lean 식별자 접두 태그를 생성한다.
+/// - 순수 ASCII 영숫자이면 `l<id>` (밑줄 미포함)
+/// - 그 외(`kind:id`, 한글, 밑줄 포함 등)이면 `h<sha256 앞 20자>` (80-bit, `'l'` 과 첫 글자 분리)
+pub fn typing_law_tag(law_key: &str) -> String {
+    if !law_key.is_empty() && law_key.chars().all(|c| c.is_ascii_alphanumeric()) {
+        format!("l{law_key}")
+    } else {
+        let d = Sha256::digest(law_key.as_bytes());
+        let mut hex = String::with_capacity(21);
+        hex.push('h');
+        for b in &d[..10] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        hex
+    }
+}
+
+fn r_typing_named(ctx: &mut Ctx, ident: &str, t: &V, md: &str, i: usize) -> R<Vec<String>> {
     let lv = s(t.at("level")?);
     if let Some(loc) = t.get("local").filter(|v| v.truthy()) {
         let b = |v: &V| if v.truthy() { "true" } else { "false" };
@@ -548,30 +576,119 @@ fn r_typing(ctx: &mut Ctx, k: usize, t: &V, md: &str, i: usize) -> R<Vec<String>
             if hort { ", 훈시 꼴" } else { "" },
             doc_cut(t, "text", 200)?
         );
-        let mut l = vec![head, format!("def t{} : KLawC.LocalReserve.Clause := {}", k, cl)];
+        let mut l = vec![head, format!("def {ident} : KLawC.LocalReserve.Clause := {cl}")];
         if all_r {
-            ctx.mutate("typing", i, &[("lean", &format!("KLawC.Checks.{}.t{}_unreserved", md, k))])?;
+            ctx.mutate("typing", i, &[("lean", &format!("KLawC.Checks.{md}.{ident}_unreserved"))])?;
             l.push(format!(
-                "theorem t{k}_unreserved : ∀ r, KLawC.LocalReserve.reserved r t{k} = false :=\n  KLawC.LocalReserve.all_unreserved _ (by decide)\n"
+                "theorem {ident}_unreserved : ∀ r, KLawC.LocalReserve.reserved r {ident} = false :=\n  KLawC.LocalReserve.all_unreserved _ (by decide)\n"
             ));
         } else {
-            ctx.mutate("typing", i, &[("lean", &format!("KLawC.Checks.{}.t{}_strict", md, k))])?;
-            l.push(format!("theorem t{k}_strict : KLawC.LocalReserve.reserved KLawC.LocalReserve.strict t{k} = false := by decide"));
+            ctx.mutate("typing", i, &[("lean", &format!("KLawC.Checks.{md}.{ident}_strict"))])?;
+            l.push(format!("theorem {ident}_strict : KLawC.LocalReserve.reserved KLawC.LocalReserve.strict {ident} = false := by decide"));
             l.push(format!(
-                "theorem t{k}_some : ∃ r ∈ KLawC.LocalReserve.readings, KLawC.LocalReserve.reserved r t{k} = true :=\n  KLawC.exists_reading _ _ (by decide)\n"
+                "theorem {ident}_some : ∃ r ∈ KLawC.LocalReserve.readings, KLawC.LocalReserve.reserved r {ident} = true :=\n  KLawC.exists_reading _ _ (by decide)\n"
             ));
         }
         return Ok(l);
     }
-    ctx.mutate("typing", i, &[("lean", &format!("KLawC.Checks.{}.t{}_illtyped", md, k))])?;
+    ctx.mutate("typing", i, &[("lean", &format!("KLawC.Checks.{md}.{ident}_illtyped"))])?;
     Ok(vec![
         format!(
             "/-- [M·법률유보 타입 오류 후보] 「{}」 {} (위계 {}): 상위법 인용 없이 {}\n  {} -/",
             doc(t, "law_name")?, ksem_label(t)?, lv, s(t.at("mod")?), doc_cut(t, "text", 200)?
         ),
-        format!("def t{} : Clause := ⟨{}, {}, false⟩", k, lv, mod_lit(t)?),
-        format!("theorem t{k}_illtyped : wellTyped t{k} = false := by decide\n"),
+        format!("def {ident} : Clause := ⟨{lv}, {}, false⟩", mod_lit(t)?),
+        format!("theorem {ident}_illtyped : wellTyped {ident} = false := by decide\n"),
     ])
+}
+
+struct TypingBucketChunker {
+    bucket: usize,
+    k: usize,
+    cur: Option<(String, Vec<String>)>,
+    mods: Vec<String>,
+}
+
+impl TypingBucketChunker {
+    fn new(bucket: usize) -> Self {
+        Self {
+            bucket,
+            k: 0,
+            cur: None,
+            mods: Vec::new(),
+        }
+    }
+
+    fn name_of(&self, k: usize) -> String {
+        let ch = k / CHUNK;
+        if ch < 100 {
+            format!("T{:02}{:02}", self.bucket, ch)
+        } else {
+            format!("T{:02}{:03}", self.bucket, ch)
+        }
+    }
+
+    fn next(&mut self, ctx: &mut Ctx) -> R<String> {
+        if self.k % CHUNK == 0 {
+            self.close(ctx)?;
+            let name = self.name_of(self.k);
+            ctx.keep.insert(format!("{name}.lean"));
+            let l = vec![
+                HEAD.to_string(),
+                GEN.to_string(),
+                format!("namespace KLawC.Checks.{name}"),
+                "open KLawC.Deontic KLawC.Arith KLawC.Typing\n".to_string(),
+            ];
+            self.cur = Some((name, l));
+        }
+        self.k += 1;
+        Ok(self.cur.as_ref().unwrap().0.clone())
+    }
+
+    fn add(&mut self, lines: Vec<String>) {
+        self.cur.as_mut().unwrap().1.extend(lines);
+    }
+
+    fn close(&mut self, ctx: &mut Ctx) -> R<()> {
+        if let Some((name, mut l)) = self.cur.take() {
+            l.push(format!("end KLawC.Checks.{name}\n"));
+            ctx.write(&name, &l.join("\n"))?;
+            self.mods.push(format!("KLawC.Checks.{name}"));
+        }
+        Ok(())
+    }
+}
+
+/// `typing.jsonl` 을 `hash(law_id) % TYPING_BUCKETS` 버킷과 법령별 결정적 정리명(`t_<law_tag>_<seq>`)으로 분할 출력한다.
+fn flush_typing_buckets(ctx: &mut Ctx, path: &Path) -> R<()> {
+    let mut buckets: Vec<TypingBucketChunker> = (0..TYPING_BUCKETS).map(TypingBucketChunker::new).collect();
+    let mut law_seq: HashMap<String, usize> = HashMap::new();
+
+    each_where(
+        path,
+        |_| true,
+        |i, v| {
+            let law_key = v.get("law").map(s).unwrap_or_default();
+            let b = typing_bucket(&law_key);
+            let seq = {
+                let entry = law_seq.entry(law_key.clone()).or_insert(0);
+                let cur = *entry;
+                *entry += 1;
+                cur
+            };
+            let ident = format!("t_{}_{}", typing_law_tag(&law_key), seq);
+            let md = buckets[b].next(ctx)?;
+            let lines = r_typing_named(ctx, &ident, &v, &md, i)?;
+            buckets[b].add(lines);
+            Ok(())
+        },
+    )?;
+
+    for mut bch in buckets {
+        bch.close(ctx)?;
+        ctx.mods.extend(bch.mods);
+    }
+    Ok(())
 }
 
 fn fit_atom<'a>(ctx: &Ctx, n: &'a V) -> R<Option<&'a V>> {
@@ -926,7 +1043,7 @@ pub fn emit_checks(input: &Path, out: &Path, mutations: Option<&Path>) -> R<Chec
     }
     lap("K");
     flush_file(&mut ctx, "Q", &p("qconf"), |_| Ok(true), r_qty)?;
-    flush_file(&mut ctx, "T", &p("typing"), |_| Ok(true), r_typing)?;
+    flush_typing_buckets(&mut ctx, &p("typing"))?;
     lap("Q,T");
     prune_stale_lean(&checks_dir, &ctx.keep);
     let sym = format!("{{\"atoms\": {}, \"acts\": {}}}", ctx.atoms.json(), ctx.acts.json());
@@ -985,5 +1102,57 @@ mod tests {
         assert_eq!(scale1(1, 3, 6).unwrap(), 2);
         assert_eq!(scale1(-1, 2, 2).unwrap(), -1);
         assert_eq!(scale1(1, -2, 4).unwrap(), -2);
+    }
+    #[test]
+    fn typing_buckets_isolate_single_law_edit_and_preserve_filename_pattern() {
+        let dir = std::env::temp_dir().join(format!("klaw_emit_tbuckets_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let in_dir = dir.join("in");
+        let out_dir = dir.join("out");
+        fs::create_dir_all(&in_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        for empty_name in ["conflicts", "certs", "qconf", "res_pairs", "fines", "farkas"] {
+            fs::write(in_dir.join(format!("{empty_name}.jsonl")), b"").unwrap();
+        }
+
+        let mut lines = Vec::new();
+        for idx in 1..=20 {
+            let lid = format!("{idx:06}");
+            lines.push(format!(
+                "{{\"law\":\"{lid}\",\"law_name\":\"시험시행령{idx}\",\"level\":2,\"art\":1000,\"para\":1,\"item\":0,\"mod\":\"OBL\",\"text\":\"의무를 부과한다.\"}}"
+            ));
+        }
+        lines.push(
+            "{\"law\":\"조례:9001\",\"law_name\":\"시험시 조례\",\"level\":5,\"art\":2000,\"para\":1,\"item\":0,\"mod\":\"OBL\",\"text\":\"주민은 신고하여야 한다.\",\"local\":{\"addr\":\"resident\",\"art_basis\":false,\"purpose_basis\":false,\"hortatory\":false,\"law_delegates\":false,\"all_readings\":true}}".to_string()
+        );
+        fs::write(in_dir.join("typing.jsonl"), lines.join("\n") + "\n").unwrap();
+
+        let mut_p = dir.join("mut1.jsonl");
+        let r1 = emit_checks(&in_dir, &out_dir, Some(&mut_p)).unwrap();
+        let checks_dir = out_dir.join("lean/KLawC/Checks");
+        let name_rx = Regex::new(r"^T[0-9]+\.lean$").unwrap();
+        let mut t_files = Vec::new();
+        for ent in fs::read_dir(&checks_dir).unwrap().flatten() {
+            let fname = ent.file_name().to_string_lossy().into_owned();
+            assert!(name_rx.is_match(&fname), "unexpected filename: {fname}");
+            let body = fs::read_to_string(ent.path()).unwrap();
+            assert!(body.lines().any(|l| l.starts_with("theorem t_")), "missing theorem in {fname}");
+            t_files.push(fname);
+        }
+        assert!(t_files.len() >= 10, "expected items distributed across >=10 buckets, got {}", t_files.len());
+        assert_eq!(r1.written, t_files.len());
+
+        // 단일 법령("000001")에 항목 1개를 추가해 재실행할 때 해당 법령의 버킷 파일 1개만 다시 쓰여야 한다.
+        lines.insert(
+            1,
+            "{\"law\":\"000001\",\"law_name\":\"시험시행령1\",\"level\":2,\"art\":2000,\"para\":1,\"item\":0,\"mod\":\"PROH\",\"text\":\"금지한다.\"}".to_string(),
+        );
+        fs::write(in_dir.join("typing.jsonl"), lines.join("\n") + "\n").unwrap();
+        let r2 = emit_checks(&in_dir, &out_dir, None).unwrap();
+        assert_eq!(r2.written, 1, "only 1 bucket file should be rewritten, got {}", r2.written);
+        assert_eq!(r2.unchanged, t_files.len() - 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
