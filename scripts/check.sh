@@ -53,7 +53,7 @@ else
   [ "$rc" -eq 1 ] || record_failure "Lean 금지 토큰 검사 명령 오류 (exit $rc)"
 fi
 
-if grep -rnP --include='*.rs' 'native_decide|\bsorry\b|\baxiom\b|\bopaque\b' rust/klaw-emit/src rust/klaw-tables/src \
+if grep -rnP --include='*.rs' 'native_decide|\+native|\bsorry\b|\bsorryAx\b|\badmit\b|\baxiom\b|\bopaque\b|\bunsafe\b|implemented_by|@\[extern|debug\.skipKernelTC|ofReduceBool|\bLean\.trustCompiler\b' rust/klaw-emit/src rust/klaw-tables/src \
   | grep -vP '^\S+:\d+:\s*//' \
   | grep -P 'format!|writeln!|push_str'; then
   record_failure "Rust Lean 생성기가 금지 토큰을 낼 수 있음"
@@ -140,8 +140,8 @@ bash scripts/lake_gate.sh "$tx/lean" "$tx/lake.txt" KLawC/Shards || record_failu
 jq -s -e '
   all(.[]; (.rows | length) > 0 and ((.failed // []) | length) == 0) and
   ([.[] | select(.form != "items")] | length == 2) and
-  ([.[] | select(.form != "items") | .faults[] | [.kind, .grade, .at]] == [["bracketJump", "M", 200000000]]) and
-  ([.[] | select(.form == "items") | [.para, .step, [.faults[] | [.kind, .grade, .at]]]] | sort_by(.[0]) ==
+  ([.[] | select(.form != "items") | (.faults // [])[] | [.kind, .grade, .at]] == [["bracketJump", "M", 200000000]]) and
+  ([.[] | select(.form == "items") | [.para, .step, [(.faults // [])[] | [.kind, .grade, .at]]]] | sort_by(.[0]) ==
     [[1, false, []], [2, false, [["bracketJump", "M", 10000000]]], [3, true, [["bracketGap", "A", null]]], [4, true, []]])
 ' "$tx/brackets.jsonl" >/dev/null \
   || record_failure "견본 구간표 (상자 표: 정상 1개, 2억원 경계 불일치 1건 M / 각 호 꼴: 정상 2개, 1천만원 경계 불일치 M, 1천만원 빈 점 A)"
@@ -241,7 +241,7 @@ jq -s -e '
   (.[0].relation == "R1" and .[0].rows == 2) and
   (.[1].relation == "R1" and .[1].counterexample.x == 10000001)
 ' "$eq/equiv.jsonl" >/dev/null \
-  && jq -s -e '[.[] | .faults[] | [.kind, .at]] == [["bracketJump", 10000000]]' "$eq/brackets.jsonl" >/dev/null \
+  && jq -s -e '[.[] | (.faults // [])[] | [.kind, .at]] == [["bracketJump", 10000000]]' "$eq/brackets.jsonl" >/dev/null \
   || record_failure "동치 견본의 정확한 결과 집합"
 grep -q "theorem pair_0_all" "$eq/lean/KLawC/Equivs/P00.lean" \
   && grep -q "theorem pair_1_counterexample" "$eq/lean/KLawC/Equivs/P01.lean" \
