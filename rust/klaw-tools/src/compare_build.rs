@@ -1,0 +1,161 @@
+//! 두 빌드 출력 디렉터리 비교 (`scripts/compare_build.py` 포팅, #366).
+//!
+//! 사용법: `klaw-tools compare-build OLD_OUT NEW_OUT`
+
+use serde_json::Value;
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const SKIP_FILES: &[&str] = &["build_stages.json"];
+const SKIP_DIRS: &[&str] = &[".lake", "build"];
+
+fn walk(root: &Path) -> BTreeSet<PathBuf> {
+    let mut out = BTreeSet::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if p.is_dir() {
+                if !SKIP_DIRS.contains(&s.as_ref()) {
+                    stack.push(p);
+                }
+            } else if p.is_file() && !SKIP_FILES.contains(&s.as_ref()) {
+                if let Ok(rel) = p.strip_prefix(root) {
+                    out.insert(rel.to_path_buf());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn same_jsonl_ignoring_meta_version(p: &Path, q: &Path) -> bool {
+    let parse_rows = |path: &Path| -> Option<Vec<Value>> {
+        let text = fs::read_to_string(path).ok()?;
+        let mut rows = Vec::new();
+        for ln in text.lines() {
+            if ln.trim().is_empty() {
+                continue;
+            }
+            let mut r: Value = serde_json::from_str(ln).ok()?;
+            if r.get("_meta").is_some() {
+                if let Some(m) = r.as_object_mut() {
+                    m.remove("version");
+                }
+            }
+            rows.push(r);
+        }
+        Some(rows)
+    };
+    match (parse_rows(p), parse_rows(q)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn same_state_json(p: &Path, q: &Path) -> bool {
+    let load_norm = |path: &Path| -> Option<Value> {
+        let text = fs::read_to_string(path).ok()?;
+        let mut v: Value = serde_json::from_str(&text).ok()?;
+        if let Some(sig) = v.get_mut("args_sig").and_then(|x| x.as_array_mut()) {
+            if !sig.is_empty() {
+                sig[0] = Value::Null;
+            }
+        }
+        Some(v)
+    };
+    match (load_norm(p), load_norm(q)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn same_file(old: &Path, new: &Path, rel: &Path) -> bool {
+    let p = old.join(rel);
+    let q = new.join(rel);
+    let name = rel.file_name().and_then(|x| x.to_str()).unwrap_or("");
+    let first_comp = rel.components().next().and_then(|c| c.as_os_str().to_str()).unwrap_or("");
+    if first_comp == "sem" && name.ends_with(".jsonl") {
+        return same_jsonl_ignoring_meta_version(&p, &q);
+    }
+    if name == "state.json" {
+        return same_state_json(&p, &q);
+    }
+    match (fs::read(&p), fs::read(&q)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+pub fn compare(old: &Path, new: &Path) -> (usize, Vec<String>) {
+    let fo = walk(old);
+    let fn_ = walk(new);
+    let mut bad = Vec::new();
+    for r in fo.difference(&fn_) {
+        bad.push(format!("only in old: {}", r.display()));
+    }
+    for r in fn_.difference(&fo) {
+        bad.push(format!("only in new: {}", r.display()));
+    }
+    let mut common = 0usize;
+    for r in fo.intersection(&fn_) {
+        common += 1;
+        if !same_file(old, new, r) {
+            bad.push(format!("differs: {}", r.display()));
+        }
+    }
+    (common, bad)
+}
+
+pub fn run(args: &[String]) -> i32 {
+    if args.len() != 2 || args[0] == "-h" || args[0] == "--help" {
+        eprintln!("usage: klaw-tools compare-build OLD_OUT NEW_OUT");
+        return if args.first().map(String::as_str) == Some("-h") || args.first().map(String::as_str) == Some("--help") {
+            0
+        } else {
+            2
+        };
+    }
+    let (common, bad) = compare(Path::new(&args[0]), Path::new(&args[1]));
+    for b in &bad {
+        println!("{b}");
+    }
+    println!("{common} files compared, {} differences", bad.len());
+    if bad.is_empty() {
+        println!("SAME");
+        0
+    } else {
+        println!("DIFFERENT");
+        1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compare_ignores_state_version_and_sem_meta_version() {
+        let root = std::env::temp_dir().join(format!("klaw_cb_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let a = root.join("old");
+        let b = root.join("new");
+        fs::create_dir_all(a.join("sem")).unwrap();
+        fs::create_dir_all(b.join("sem")).unwrap();
+        fs::write(a.join("state.json"), r#"{"args_sig":["v1","x"],"ok":1}"#).unwrap();
+        fs::write(b.join("state.json"), r#"{"args_sig":["v2","x"],"ok":1}"#).unwrap();
+        fs::write(a.join("sem/001.jsonl"), "{\"_meta\":true,\"version\":\"1\"}\n{\"k\":1}\n").unwrap();
+        fs::write(b.join("sem/001.jsonl"), "{\"_meta\":true,\"version\":\"2\"}\n{\"k\":1}\n").unwrap();
+        fs::write(a.join("build_stages.json"), "{\"t\":1}").unwrap();
+        fs::write(b.join("build_stages.json"), "{\"t\":99}").unwrap();
+
+        let (common, bad) = compare(&a, &b);
+        assert_eq!(common, 2);
+        assert!(bad.is_empty(), "unexpected diffs: {bad:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+}
