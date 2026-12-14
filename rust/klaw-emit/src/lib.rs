@@ -112,12 +112,24 @@ pub fn kernel_tree(src: &Path) -> R<Vec<(String, String)>> {
 // ------------------------------------------------------------ 이름과 문서 주석
 
 /// `lean_ident(law_id)`: "L" + str(id), [0-9A-Za-z_] 밖의 글자(코드포인트)는 "_".
+/// 비-ASCII·구분자 문자가 치환된 경우에만 `_h{sha256[:8]}` 를 붙여 충돌을 막는다 (#410).
 pub fn lean_ident(v: &V) -> String {
     let s = v.to_py_str();
-    let mut o = String::with_capacity(s.len() + 1);
+    let mut o = String::with_capacity(s.len() + 12);
+    let mut sanitized = false;
     o.push('L');
     for c in s.chars() {
-        o.push(if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' });
+        if c.is_ascii_alphanumeric() || c == '_' {
+            o.push(c);
+        } else {
+            o.push('_');
+            sanitized = true;
+        }
+    }
+    if sanitized {
+        let h = hex(&Sha256::digest(s.as_bytes()));
+        o.push_str("_h");
+        o.push_str(&h[..8]);
     }
     o
 }
@@ -1022,4 +1034,24 @@ pub fn emit_penalty_targets(rows: &Path, out: &Path) -> R<PenaltyStats> {
     s.push_str("\nend KLawC.PenaltyTargets\n");
     let written = write_if_changed(&path, &s)?;
     Ok(PenaltyStats { mods: vec!["KLawC.PenaltyTargets".into()], rows: n, written })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lean_ident_keeps_ascii_and_separates_non_ascii_collisions() {
+        assert_eq!(lean_ident(&V::Str("001234".into())), "L001234");
+        assert_eq!(lean_ident(&V::Str("001234_k1a2b3c4d".into())), "L001234_k1a2b3c4d");
+        assert_eq!(lean_ident(&V::Str("DETC123".into())), "LDETC123");
+
+        let a = lean_ident(&V::Str("법률:001234".into()));
+        let b = lean_ident(&V::Str("훈령:001234".into()));
+        let c = lean_ident(&V::Str("고시:001234".into()));
+        assert_ne!(a, b);
+        assert_ne!(b, c);
+        assert_ne!(a, c);
+        assert!(a.starts_with("L___001234_h"));
+    }
 }
