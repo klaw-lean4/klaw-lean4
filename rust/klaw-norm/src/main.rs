@@ -408,10 +408,9 @@ pub fn run_checks_dir(
 
     // 충돌 묶기 (group_conflicts): 옆 기록만 읽는다
     let mut g = group::Grouper::default();
-    let mut side_files: Vec<Option<File>> = Vec::new();
+    let mut side_files: Vec<File> = Vec::new();
     for &k in &norm_ks {
-        let f = File::open(tf(k, "side")).ok();
-        if let Some(f) = &f {
+        if let Ok(f) = File::open(tf(k, "side")) {
             let fi = side_files.len() as u32;
             let mut rd = BufReader::with_capacity(1 << 20, f.try_clone().unwrap());
             let (mut buf, mut off) = (Vec::new(), 0u64);
@@ -425,10 +424,9 @@ pub fn run_checks_dir(
                 g.add(line, (fi, off, line.len() as u32));
                 off += n as u64;
             }
+            side_files.push(f);
         }
-        side_files.push(f);
     }
-    let side_files: Vec<File> = side_files.into_iter().flatten().collect();
     let read = |(fi, off, len): group::Loc| {
         let mut b = vec![0u8; len as usize];
         shard::read_exact_at_file(&side_files[fi as usize], &mut b, off).unwrap();
