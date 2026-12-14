@@ -3623,14 +3623,14 @@ fn prepare_ordinance_delegations(exe: &Path, law_dir: &str, out_jsonl: &Path, jo
     let st_xml = child.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
     if st_xml != 0 {
         eprintln!("ord_deleg: klaw-xml exit {st_xml}");
+        let _ = fs::remove_dir_all(&tmp);
         return st_xml;
     }
     let st_sem = Command::new(&sem_bin)
         .args([
+            "ord-deleg",
             "--laws", &laws_p.to_string_lossy(),
             "--out", &tmp.to_string_lossy(),
-            "--ord-deleg-only",
-            "--jobs", &jobs.max(1).to_string(),
         ])
         .status()
         .map(|s| s.code().unwrap_or(1))
