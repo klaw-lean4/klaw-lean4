@@ -16,7 +16,10 @@ static DEF_RX: LazyLock<Regex> = LazyLock::new(|| {
     re(r#"^"?(?P<term>[^"]{1,40}?)"?(?:이란|란|이라 함은|라 함은)\s*(?P<body>.*?)(?:을|를)?\s*말한다$"#)
 });
 static ITEM_END_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:다|것)\.?$"));
-static DELETED_ONLY_RX: LazyLock<Regex> = LazyLock::new(|| py::re_full(r"삭제\s*"));
+static DELETED_ONLY_RX: LazyLock<Regex> =
+    LazyLock::new(|| py::re_full(r"(?:\(\s*)?삭\s*제(?:\s*[,<〈＜\[][^\n]*)?\s*\)?\.?\s*"));
+static HEADING_RX: LazyLock<Regex> =
+    LazyLock::new(|| py::re_full(r"제\s*\d+\s*(?:편|장|절|관)(?:\s*의\s*\d+)?(?:\s+[^.。]+)?"));
 static PRED_NOUN_RX: LazyLock<Regex> = LazyLock::new(|| re(r"^[가-힣ㆍ·]{2,}$"));
 static PRED_STEM_RX: LazyLock<Regex> = LazyLock::new(|| re(r"^[가-힣ㆍ·]{2,}(?:하|되)?$"));
 static NOT_PRED_NOUN_RX: LazyLock<Regex> = LazyLock::new(|| {
@@ -127,6 +130,16 @@ fn is_jugeo_noun(words: &[&str], i: usize) -> bool {
     compute_tags(words[i - 1]).iter().any(|(t, _)| matches!(*t, "GEN" | "DET"))
 }
 
+fn is_neg_naeda(words: &[&str], i: usize) -> bool {
+    words[i] == "내지"
+        && i + 1 < words.len()
+        && (words[i + 1].starts_with("아니")
+            || words[i + 1].starts_with("않")
+            || words[i + 1].starts_with("못하")
+            || words[i + 1].starts_with("못한")
+            || words[i + 1].starts_with("못할"))
+}
+
 fn lattice(words: &[&str], nouns: &HashSet<String>) -> Vec<Vec<(&'static str, String)>> {
     words
         .iter()
@@ -134,6 +147,9 @@ fn lattice(words: &[&str], nouns: &HashSet<String>) -> Vec<Vec<(&'static str, St
         .map(|(i, w)| {
             if is_jugeo_noun(words, i) {
                 return vec![("CONJNO", "주거".to_string())];
+            }
+            if is_neg_naeda(words, i) {
+                return vec![("CONVW", "내지".to_string())];
             }
             let mut tags = compute_tags(w);
             if nouns.contains(*w) {
@@ -199,6 +215,10 @@ fn analyze_clause_with(clause: &str, nouns: &HashSet<String>) -> (bool, V) {
     base.extend(arith_of(clause, s, &arith));
     let Some(p) = lex_pred(s) else {
         let sp = split_ws(s);
+        if !sp.is_empty() && sp.len() <= 15 && py::is_match(&HEADING_RX, clause) {
+            let ir = dict! {"mod" => V::s("HEADING"), "text" => V::s(clause)};
+            return (true, with(&base, vec![("rule", V::s("heading")), ("mod", V::s("HEADING")), ("readings", V::i(1)), ("ir", V::List(vec![ir]))]));
+        }
         let tail = sp.last().copied().unwrap_or("");
         return (false, with(&base, vec![("reason", V::s("unknownPredicate")), ("tail", V::s(tail))]));
     };
@@ -557,3 +577,41 @@ pub fn analyze_text_with_table(text: &str, article: bool, table: &kterm::TermTab
     let _ = &PROVISO;
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coverage_improvements_parse_cleanly() {
+        let clauses = [
+            "위원회는 필요하다고 인정하는 경우 수시로 또는 서면으로 개최할 수 있다.",
+            "그 행위자를 벌하는 외에 그 법인에게도 벌금형을 과한다.",
+            "관계 기관의 장은 지도·점검을 한 후에 그 결과를 보고하여야 한다.",
+            "사업자는 또한 필요한 조치를 하여야 한다.",
+            "제1항에 따라 주파수할당을 받은 자가 그 대가를 내지 아니한 경우에는 할당을 취소할 수 있다.",
+            "시장은 지장을 주지 아니하는 범위에서 이를 허가할 수 있다.",
+            "회사는 주식의 분할 또는 병합을 결의할 수 있다.",
+            "제3장 보칙",
+            "(삭 제, 2009. 12. 24)",
+            "(2026.7.21. 개정)",
+            "&lt;개정 2013.7.25&gt;",
+        ];
+        for s in clauses {
+            let out = analyze_text(s, false);
+            for c in &out {
+                assert_eq!(c.get("ok"), Some(&V::Bool(true)), "파싱 실패: {s} -> {:?}", c);
+            }
+        }
+        let items = [
+            "주식의 분할 또는 병합",
+            "제11조제1항에 따라 주파수할당을 받은 자가 그 대가를 내지 아니한 경우",
+            "세부품명 기준으로 거래정지를 2회 이상 받았거나 또는 최근 2년간 거래정지를 4회 이상 받은 경우",
+        ];
+        for it in items {
+            let (ok, res) = analyze_item(it);
+            assert!(ok, "호/목 파싱 실패: {it} -> {:?}", res);
+        }
+    }
+}
+
