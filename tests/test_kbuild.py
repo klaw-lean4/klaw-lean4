@@ -42,6 +42,9 @@ with tempfile.TemporaryDirectory() as d:
     subprocess.run(py + ["full", "--snap", snap, "--out", out, "--no-lean"], check=True, capture_output=True)
     st = json.load(open(os.path.join(out, "build_status.json"), encoding="utf-8"))
     assert st["result"] == "ok" and [x["name"] for x in st["steps"]] == ["all-source-xml-audit", "law+admrul"] and st["date"] == "20261209", st
+    assert st["driver"] in ("rust", "python") and st.get("head_commit"), st
+    if st["driver"] == "rust":
+        assert (st.get("driver_build") or {}).get("rust_tree_sha256") == K.rust_tree_sha256(), st
     out2 = os.path.join(d, "out2")
     r = subprocess.run(py + ["slice", "--base", os.path.join(out, "law"), "--target", "정보공개시험법 시행령", "--out", out2, "--no-lean"],
                        check=True, capture_output=True, text=True)
@@ -196,5 +199,29 @@ with tempfile.TemporaryDirectory() as d:
     finally:
         os.environ["PATH"] = old
         del os.environ["LAKE_FAIL"]
+
+# 오래된 Rust 구동기 감지 및 KLAW_STALE_RUST 정책 (#363)
+with tempfile.TemporaryDirectory() as d:
+    fake = os.path.join(d, "klaw-build")
+    with open(fake, "w", encoding="utf-8") as fh:
+        fh.write('#!/bin/sh\necho \'{"bin":"klaw-build","git_commit":"deadbeef","rust_tree_sha256":"0000000000000000"}\'\n')
+    os.chmod(fake, 0o755)
+    prev_stale = os.environ.get("KLAW_STALE_RUST")
+    try:
+        os.environ.pop("KLAW_STALE_RUST", None)
+        try:
+            K._check_driver_fresh(fake, force_rust=False)
+            assert False, "오래된 바이너리에서 멈춰야 함"
+        except SystemExit as e:
+            assert "cargo build" in str(e), str(e)
+        os.environ["KLAW_STALE_RUST"] = "python"
+        assert K._check_driver_fresh(fake, force_rust=False) is None
+        os.environ["KLAW_STALE_RUST"] = "warn"
+        assert K._check_driver_fresh(fake, force_rust=False) == fake
+    finally:
+        if prev_stale is None:
+            os.environ.pop("KLAW_STALE_RUST", None)
+        else:
+            os.environ["KLAW_STALE_RUST"] = prev_stale
 
 print("ok")

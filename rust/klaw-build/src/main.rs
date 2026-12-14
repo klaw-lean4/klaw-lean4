@@ -2292,6 +2292,15 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().map(|x| x.as_str()) == Some("--build-info") {
+        let info = json!({
+            "bin": "klaw-build",
+            "git_commit": env!("KLAW_GIT_COMMIT"),
+            "rust_tree_sha256": env!("KLAW_RUST_TREE_SHA256"),
+        });
+        println!("{info}");
+        return;
+    }
     if argv.first().map(|x| x.as_str()) == Some("knp-add") {
         // klaw-build knp-add CACHE TEMPLATES KIWI_VERSION KNP_HASH: _knp_cache.pkl 에 템플릿 줄을 흘려 덧붙임(시험·측정용)
         if argv.len() != 5 {

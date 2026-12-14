@@ -365,10 +365,115 @@ def _find_driver_bin():
     return None
 
 
+def rust_tree_sha256(root=None):
+    """rust/ 워크스페이스 소스 트리 SHA-256 (#363). `rust/klaw-build/build.rs` 와 같은 파일 목록·형식으로 잰다."""
+    root = root or os.path.dirname(HERE)
+    rust_root = os.path.join(root, "rust")
+    if not os.path.isdir(rust_root):
+        return None
+    files = []
+    for top in ("Cargo.toml", "Cargo.lock"):
+        p = os.path.join(rust_root, top)
+        if os.path.isfile(p):
+            files.append((top, p))
+    for name in sorted(os.listdir(rust_root)):
+        if name.startswith(".") or name in ("target", "ksem-fast-py"):
+            continue
+        d = os.path.join(rust_root, name)
+        manifest = os.path.join(d, "Cargo.toml")
+        if not (os.path.isdir(d) and os.path.isfile(manifest)):
+            continue
+        files.append((f"{name}/Cargo.toml", manifest))
+        build_rs = os.path.join(d, "build.rs")
+        if os.path.isfile(build_rs):
+            files.append((f"{name}/build.rs", build_rs))
+        src_dir = os.path.join(d, "src")
+        if os.path.isdir(src_dir):
+            for dirpath, dirnames, filenames in os.walk(src_dir):
+                dirnames.sort()
+                for fn in sorted(filenames):
+                    if fn.endswith(".rs"):
+                        fp = os.path.join(dirpath, fn)
+                        rel = os.path.relpath(fp, rust_root).replace(os.sep, "/")
+                        files.append((rel, fp))
+    files.sort(key=lambda x: x[0].encode("utf-8"))
+    h = hashlib.sha256()
+    for rel, fp in files:
+        with open(fp, "rb") as fh:
+            data = fh.read()
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update(data)
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def git_head_commit(root=None):
+    """현재 저장소의 HEAD 커밋 해시. git 이 없거나 저장소 밖이면 None."""
+    root = root or os.path.dirname(HERE)
+    try:
+        r = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, timeout=5)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def driver_build_info(drv):
+    """klaw-build --build-info JSON 을 읽는다. 구버전 바이너리 등으로 실패하면 None (#363)."""
+    if not drv:
+        return None
+    try:
+        r = subprocess.run([drv, "--build-info"], capture_output=True, text=True, timeout=5)
+        if r.returncode == 0 and r.stdout.strip():
+            return json.loads(r.stdout.strip())
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return None
+
+
+def _check_driver_fresh(drv, force_rust=False):
+    """Rust 실행 파일의 내장 소스 해시가 지금 rust/ 소스와 같은지 확인한다 (#363).
+    다르면 KLAW_STALE_RUST 정책(기본 error: 중단, warn: 경고 후 진행, python: 파이썬 경로로 전환)을 따른다."""
+    policy = os.environ.get("KLAW_STALE_RUST", "error").strip().lower() or "error"
+    if policy not in ("error", "warn", "python"):
+        raise SystemExit(f"KLAW_STALE_RUST={policy}: error, warn, python 가운데 하나여야 합니다")
+    want = rust_tree_sha256()
+    if not want:
+        return drv
+    info = driver_build_info(drv)
+    got = (info or {}).get("rust_tree_sha256")
+    if got == want:
+        return drv
+    got_s = got[:12] if isinstance(got, str) and got else "없음(구버전)"
+    msg = (f"Rust 구동기(klaw-build)가 현재 rust/ 소스와 다릅니다 "
+           f"(실행 파일={got_s}, 현재 소스={want[:12]}). "
+           f"'cargo build --manifest-path rust/Cargo.toml --release' 로 다시 빌드하세요")
+    if policy == "warn":
+        print(f"[kbuild] 주의: {msg}", file=sys.stderr, flush=True)
+        return drv
+    if policy == "python" and not force_rust:
+        print(f"[kbuild] 주의: {msg} → 파이썬 구동기로 전환합니다 (KLAW_STALE_RUST=python)", file=sys.stderr, flush=True)
+        return None
+    raise SystemExit(msg)
+
+
+def driver_meta(drv):
+    """build_status.json 에 남길 구동기·소스 판 정보 (#363)."""
+    return {
+        "driver": "rust" if drv else "python",
+        "driver_bin": os.path.basename(drv) if drv else None,
+        "driver_build": driver_build_info(drv) if drv else None,
+        "head_commit": git_head_commit(),
+    }
+
+
 def rust_driver():
     """klawc.py all 대신 Rust 구동기(rust/klaw-build)를 쓸지 (#180). 쓰면 실행 파일 경로, 아니면 None.
     기본은 Rust 구동기가 빌드되어 있으면 쓴다. KLAW_DRIVER=rust 면 늘 쓰고(없으면 멈춤),
-    KLAW_DRIVER=python 이거나 KLAW_RUST 가 명시적으로 꺼져 있으면(빈 값·0·none) 파이썬을 쓴다."""
+    KLAW_DRIVER=python 이거나 KLAW_RUST 가 명시적으로 꺼져 있으면(빈 값·0·none) 파이썬을 쓴다.
+    실행 파일이 현재 rust/ 소스와 다르면 멈춘다(KLAW_STALE_RUST=warn|python 으로 완화 가능, #363)."""
     mode = os.environ.get("KLAW_DRIVER", "").strip()
     if mode not in ("", "rust", "python"):
         raise SystemExit(f"KLAW_DRIVER={mode}: rust 또는 python 이어야 합니다")
@@ -378,10 +483,10 @@ def rust_driver():
     if mode == "rust":
         if not drv:
             raise SystemExit("KLAW_DRIVER=rust: 실행 파일이 없습니다. rust/ 에서 cargo build --release 를 먼저 하세요")
-        return drv
+        return _check_driver_fresh(drv, force_rust=True)
     if "KLAW_RUST" in os.environ and os.environ.get("KLAW_RUST", "").strip().lower() in ("", "0", "none"):
         return None
-    return drv
+    return _check_driver_fresh(drv, force_rust=False) if drv else None
 
 
 def klawc_cmd(raw, out, a, context=(), extra=(), driver=None):
@@ -578,6 +683,7 @@ def cmd_full(a):
             or os.path.isdir(os.path.join(snap, name, "list"))
         )
     )
+    drv = rust_driver()
     plan = {
         "snap": snap,
         "date": date,
@@ -587,6 +693,7 @@ def cmd_full(a):
         "cases": cases,
         "trty": trty,
         "source_types": source_types,
+        **driver_meta(drv),
     }
     if a.dry_run:
         print(json.dumps(plan, ensure_ascii=False, indent=1))
@@ -617,7 +724,6 @@ def cmd_full(a):
         audit_command += ["--semantic-scope", CORPUS_TRTY]
     textra = ["--trty", trty] if trty else []
     law_out = os.path.join(a.out, "law")
-    drv = rust_driver()
     law_extra = (extra + (["--detc", detc] if detc else [])
                  + (["--cases", ",".join(cases)] if cases else []) + textra
                  + (["--trty-norms"] if trty else []))  # 조약 형식화는 법률 빌드에서 한 번만
@@ -681,9 +787,10 @@ def cmd_slice(a):
         raise SystemExit(f"기준 빌드에 문맥으로만 있는 대상: {', '.join(only_ctx)}. 인용 간선이 없어 묶음이 빠집니다. 이 문서를 검사한 빌드(법률·행정규칙은 OUT/law)를 --base 로 주세요")
     sl, ctx = upward_slice(targets, edges, meta, down=a.down)
     rows = sorted(sl, key=lambda i: (meta[i]["level"], meta[i]["name"], i))
+    drv = None if a.dry_run else rust_driver()
     plan = {"base": os.path.abspath(a.base), "target": a.target, "target_ids": targets, "down": a.down,
             "slice": [{"id": i, "name": meta[i]["name"], "level": meta[i]["level"]} for i in rows],
-            "context_count": len(ctx), "date": date, "detc": detc}
+            "context_count": len(ctx), "date": date, "detc": detc, **driver_meta(drv)}
     print(f"[kbuild] 대상 {', '.join(meta[t]['name'] for t in targets)} → 묶음 {len(sl)}개, 문맥 {len(ctx)}개")
     for r in plan["slice"]:
         print(f"         L{r['level']} {r['name']} ({r['id']})")
@@ -701,7 +808,7 @@ def cmd_slice(a):
                 f = os.path.abspath(meta[i]["file"])
                 _link_or_copy(f, os.path.join(d, f"{k:06d}_{os.path.basename(f)}"))
         extra = (["--date", date] if date else []) + (["--detc", detc] if detc else [])
-        run.step("slice", klawc_cmd([raw_d], os.path.join(a.out, "build"), a, context=[ctx_d] if ctx else (), extra=extra, driver=rust_driver()))
+        run.step("slice", klawc_cmd([raw_d], os.path.join(a.out, "build"), a, context=[ctx_d] if ctx else (), extra=extra, driver=drv))
     finally:
         shutil.rmtree(stage, ignore_errors=True)
     if a.lake and not a.no_lean:

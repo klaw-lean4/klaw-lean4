@@ -17,3 +17,6 @@ indexmap = { version = "2", features = ["serde"] }
 sha2 = "0.10"
 md-5 = "0.10"
 rayon = "1"
+
+[build-dependencies]
+sha2 = "0.10"

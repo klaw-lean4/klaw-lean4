@@ -40,6 +40,10 @@ def report(out):
     if st.is_file():
         s = load(st)
         lines.append(f"- 결과: {scrub(s.get('result', '?'))}")
+        if s.get("driver"):
+            db = s.get("driver_build") or {}
+            extra_drv = f" (build {db['git_commit'][:12]})" if isinstance(db.get("git_commit"), str) else ""
+            lines.append(f"- 구동기: {s['driver']}{extra_drv}")
         for x in s.get("steps", []):
             lines.append(f"  - {x['name']}: {x['seconds'] / 60:.0f}분" + (f", 종료 코드 {x['rc']}" if x["rc"] else ""))
     shards = len(s.get("ordin_shards", [])) if st.is_file() else 0
