@@ -12,9 +12,10 @@ pub mod signals;
 use indexmap::{IndexMap, IndexSet};
 use py::*;
 use regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub use serde_json;
 use std::sync::OnceLock;
@@ -259,16 +260,19 @@ pub struct Wrapped {
 
 // ------------------------------------------------------------ 압축한 법령
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
     no: Code,
     subs: Vec<Code>,
     deleted: bool,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Para {
     no: Code,
     deleted: bool,
     items: Vec<Item>,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Art {
     deleted: bool,
     /// `_after(a.get("effective"))` (기준일이 없으면 "")
@@ -282,6 +286,7 @@ pub struct Art {
     note_detc_cases: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Addendum {
     /// `l.get('addendum_date', '')` 의 str()
     date_str: String,
@@ -289,6 +294,31 @@ struct Addendum {
     refs: Vec<(Code, u32)>,
     quotes: Vec<String>,
     dates: IndexMap<(Code, String), BTreeSet<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedAddendum {
+    date_str: String,
+    refs: Vec<(Code, u32)>,
+    quotes: Vec<String>,
+    dates: Vec<((Code, String), Vec<String>)>,
+}
+
+/// JSON 직렬화 안전 `Law` 스냅샷 (비문자열 맵 키 충돌 없이 `IndexMap` 삽입 순서를 보존, `#388` Part 3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedLaw {
+    id: String,
+    name: String,
+    context: bool,
+    leff: String,
+    have: Vec<(Code, Code)>,
+    arts: Vec<(Code, Vec<Art>)>,
+    add: Option<CachedAddendum>,
+    pub signals: Vec<Obj>,
+    pub periods: Vec<Obj>,
+    pub expiries: Vec<Obj>,
+    base_date: String,
+    doc: Option<String>,
 }
 
 pub struct Law {
@@ -309,6 +339,67 @@ pub struct Law {
     pub expiries: Vec<Obj>,
     base_date: String,
     doc: Option<String>,
+}
+
+impl Law {
+    pub fn to_cached(&self) -> CachedLaw {
+        let mut have: Vec<(Code, Code)> = self.have.iter().cloned().collect();
+        have.sort();
+        let arts: Vec<(Code, Vec<Art>)> = self.arts.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let add = self.add.as_ref().map(|a| CachedAddendum {
+            date_str: a.date_str.clone(),
+            refs: a.refs.clone(),
+            quotes: a.quotes.clone(),
+            dates: a
+                .dates
+                .iter()
+                .map(|(k, v)| (k.clone(), v.iter().cloned().collect()))
+                .collect(),
+        });
+        CachedLaw {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            context: self.context,
+            leff: self.leff.clone(),
+            have,
+            arts,
+            add,
+            signals: self.signals.clone(),
+            periods: self.periods.clone(),
+            expiries: self.expiries.clone(),
+            base_date: self.base_date.clone(),
+            doc: self.doc.clone(),
+        }
+    }
+
+    pub fn from_cached(c: CachedLaw) -> Self {
+        let have: HashSet<(Code, Code)> = c.have.into_iter().collect();
+        let arts: IndexMap<Code, Vec<Art>> = c.arts.into_iter().collect();
+        let add = c.add.map(|a| Addendum {
+            date_str: a.date_str,
+            refs: a.refs,
+            quotes: a.quotes,
+            dates: a
+                .dates
+                .into_iter()
+                .map(|(k, v)| (k, v.into_iter().collect()))
+                .collect(),
+        });
+        Self {
+            id: c.id,
+            name: c.name,
+            context: c.context,
+            leff: c.leff,
+            have,
+            arts,
+            add,
+            signals: c.signals,
+            periods: c.periods,
+            expiries: c.expiries,
+            base_date: c.base_date,
+            doc: c.doc,
+        }
+    }
 }
 
 /// `_after(v)`: 기준일보다 뒤인 시행일(9999년 자리 표시자 제외)이면 그 값, 아니면 "".
@@ -1491,7 +1582,100 @@ fn detc_split_sents(jumun: &str) -> Vec<&str> {
     out
 }
 
-fn detc_law_before(ck: &Checker, ms: &str, mb: &[usize], pos_c: usize) -> (Option<usize>, bool, usize) {
+/// 헌재결정례(`detc_file`) 1건이 전역 `Checker` 에서 조회한 비국소 증인 (`#388` Part 3).
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DetcWitness {
+    /// `norm_name -> Option<(law_id, law_name, base_date)>`
+    pub byname_probes: Vec<(String, Option<(String, String, String)>)>,
+    /// `(law_id, code, Option<Vec<Art>>)`
+    pub art_probes: Vec<(String, Code, Option<Vec<Art>>)>,
+}
+
+impl DetcWitness {
+    pub fn is_valid(&self, ck: &Checker) -> bool {
+        for (nm, exp) in &self.byname_probes {
+            let cur = ck.byname.get(nm).and_then(|&li| {
+                let l = &ck.laws[li];
+                if ck.byid.get(&l.id) != Some(&li) {
+                    return None;
+                }
+                Some((l.id.clone(), l.name.clone(), l.base_date.clone()))
+            });
+            if ck.byname.contains_key(nm) && cur.is_none() {
+                return false;
+            }
+            if &cur != exp {
+                return false;
+            }
+        }
+        for (lid, code, exp_arts) in &self.art_probes {
+            let cur_arts = ck.idx(lid).and_then(|m| m.get(code));
+            if cur_arts != exp_arts.as_ref() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Default)]
+struct DetcWitnessAcc {
+    byname_probes: BTreeMap<String, Option<(String, String, String)>>,
+    art_probes: BTreeMap<(String, Code), Option<Vec<Art>>>,
+    ambiguous_dup_id: bool,
+}
+
+impl DetcWitnessAcc {
+    fn probe_byname(&mut self, ck: &Checker, nm: &str) -> Option<usize> {
+        let res = ck.byname.get(nm).copied();
+        if !self.byname_probes.contains_key(nm) {
+            let val = res.map(|li| {
+                let l = &ck.laws[li];
+                if ck.byid.get(&l.id) != Some(&li) {
+                    self.ambiguous_dup_id = true;
+                }
+                (l.id.clone(), l.name.clone(), l.base_date.clone())
+            });
+            self.byname_probes.insert(nm.to_string(), val);
+        }
+        res
+    }
+
+    fn probe_arts<'a>(&mut self, ck: &'a Checker, lid: &str, code: &Code) -> Option<&'a Vec<Art>> {
+        let res = ck.idx(lid).and_then(|m| m.get(code));
+        let key = (lid.to_string(), code.clone());
+        self.art_probes.entry(key).or_insert_with(|| res.cloned());
+        res
+    }
+
+    fn finish(self) -> Option<DetcWitness> {
+        if self.ambiguous_dup_id {
+            return None;
+        }
+        Some(DetcWitness {
+            byname_probes: self.byname_probes.into_iter().collect(),
+            art_probes: self
+                .art_probes
+                .into_iter()
+                .map(|((lid, c), a)| (lid, c, a))
+                .collect(),
+        })
+    }
+}
+
+fn detc_law_before(
+    ck: &Checker,
+    ms: &str,
+    mb: &[usize],
+    pos_c: usize,
+    mut acc: Option<&mut DetcWitnessAcc>,
+) -> (Option<usize>, bool, usize) {
+    let mut lookup = |nm: &str| -> Option<usize> {
+        match acc.as_deref_mut() {
+            Some(a) => a.probe_byname(ck, nm),
+            None => ck.byname.get(nm).copied(),
+        }
+    };
     let base_c = pos_c.saturating_sub(90);
     let slice = &ms[mb[base_c]..mb[pos_c]];
     let head = slice.trim_end();
@@ -1500,7 +1684,7 @@ fn detc_law_before(ck: &Checker, ms: &str, mb: &[usize], pos_c: usize) -> (Optio
     if head.ends_with('」') {
         if let Some(i) = head.rfind('「') {
             let inner = &head[i + '「'.len_utf8()..head.len() - '」'.len_utf8()];
-            if let Some(&li) = ck.byname.get(&norm(inner)) {
+            if let Some(li) = lookup(&norm(inner)) {
                 let gu = detc_gu_rx().is_match(&head[..i]).unwrap_or(false);
                 return (Some(li), gu, name_end_c);
             }
@@ -1520,13 +1704,13 @@ fn detc_law_before(ck: &Checker, ms: &str, mb: &[usize], pos_c: usize) -> (Optio
     for st in starts {
         let nm = norm(&head[st..]);
         if let Some(rest) = nm.strip_prefix('구') {
-            if !ck.byname.contains_key(&nm) {
-                if let Some(&li) = ck.byname.get(rest) {
+            if lookup(&nm).is_none() {
+                if let Some(li) = lookup(rest) {
                     return (Some(li), true, name_end_c);
                 }
             }
         }
-        if let Some(&li) = ck.byname.get(&nm) {
+        if let Some(li) = lookup(&nm) {
             let gu = detc_gu_rx().is_match(&head[..st]).unwrap_or(false);
             return (Some(li), gu, name_end_c);
         }
@@ -1554,7 +1738,11 @@ fn detc_phrases(sent: &str, sb: &[usize], ms: &str, mb: &[usize], start_c: usize
     out
 }
 
-fn detc_targets(jumun: &str, ck: &Checker) -> R<Vec<(&'static str, Vec<DetcTarget>)>> {
+fn detc_targets(
+    jumun: &str,
+    ck: &Checker,
+    mut acc: Option<&mut DetcWitnessAcc>,
+) -> R<Vec<(&'static str, Vec<DetcTarget>)>> {
     let mut out: Vec<(&'static str, Vec<DetcTarget>)> = Vec::new();
     let mut last_hbh: Option<usize> = None;
     for sent in detc_split_sents(jumun) {
@@ -1649,7 +1837,8 @@ fn detc_targets(jumun: &str, ck: &Checker) -> R<Vec<(&'static str, Vec<DetcTarge
                     let am_s_c = ci_of(&mb, mb[u0] + am0.start());
                     let am_e_c = ci_of(&mb, mb[u0] + am0.end());
                     if am_s_c < qpos_c {
-                        let (li_opt, old, name_end_c) = detc_law_before(ck, &ms, &mb, am_s_c);
+                        let (li_opt, old, name_end_c) =
+                            detc_law_before(ck, &ms, &mb, am_s_c, acc.as_deref_mut());
                         if let Some(li) = li_opt {
                             let between = &sent[sb[name_end_c]..sb[am_s_c]];
                             cur = Some(li);
@@ -1738,9 +1927,33 @@ fn detc_sub_gone(arts: &[&Art], para: i64, item: &Code) -> bool {
 
 /// 결정례 파일 하나: (읽었는가, 결함들)
 pub fn detc_file(ck: &Checker, f: &str, snapshot: &str) -> R<(bool, Vec<Obj>)> {
-    const WANT: &[&str] = &["주문", "전문", "사건번호", "종국일자", "선고일자"];
     let Ok(raw) = std::fs::read(f) else { return Ok((false, vec![])) };
-    let raw = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
+    detc_bytes_inner(ck, f, &raw, snapshot, None)
+}
+
+/// 결정례 바이트 + 비국소 `DetcWitness` 동시 추출 (`#388` Part 3).
+pub fn detc_bytes_tracked(
+    ck: &Checker,
+    f: &str,
+    raw: &[u8],
+    snapshot: &str,
+) -> R<(bool, Vec<Obj>, Option<DetcWitness>)> {
+    let acc_cell = RefCell::new(DetcWitnessAcc::default());
+    let mut acc_guard = acc_cell.borrow_mut();
+    let (read, out) = detc_bytes_inner(ck, f, raw, snapshot, Some(&mut *acc_guard))?;
+    drop(acc_guard);
+    Ok((read, out, acc_cell.into_inner().finish()))
+}
+
+fn detc_bytes_inner(
+    ck: &Checker,
+    f: &str,
+    raw: &[u8],
+    snapshot: &str,
+    mut acc: Option<&mut DetcWitnessAcc>,
+) -> R<(bool, Vec<Obj>)> {
+    const WANT: &[&str] = &["주문", "전문", "사건번호", "종국일자", "선고일자"];
+    let raw = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw);
     let Ok(text) = std::str::from_utf8(raw) else { return Ok((false, vec![])) };
     let opt = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
     let Ok(doc) = roxmltree::Document::parse_with_options(text, opt) else { return Ok((false, vec![])) };
@@ -1771,7 +1984,7 @@ pub fn detc_file(ck: &Checker, f: &str, snapshot: &str) -> R<(bool, Vec<Obj>)> {
     let mut done: HashSet<(usize, Code, i64, Code)> = HashSet::new();
     let mut emitted: HashSet<(usize, Code)> = HashSet::new();
     let mut out = vec![];
-    for (ruling, targets) in detc_targets(&jumun, ck)? {
+    for (ruling, targets) in detc_targets(&jumun, ck, acc.as_deref_mut())? {
         for t in targets {
             let l = &ck.laws[t.law_idx];
             let key = (t.law_idx, t.code.clone(), t.para, t.item.clone());
@@ -1779,9 +1992,11 @@ pub fn detc_file(ck: &Checker, f: &str, snapshot: &str) -> R<(bool, Vec<Obj>)> {
                 continue;
             }
             done.insert(key);
-            let arts: Vec<&Art> = ck
-                .idx(&l.id)
-                .and_then(|m| m.get(&t.code))
+            let arts_vec = match acc.as_deref_mut() {
+                Some(a) => a.probe_arts(ck, &l.id, &t.code),
+                None => ck.idx(&l.id).and_then(|m| m.get(&t.code)),
+            };
+            let arts: Vec<&Art> = arts_vec
                 .map(|v| v.iter().filter(|a| !a.deleted).collect())
                 .unwrap_or_default();
             if arts.is_empty() || detc_sub_gone(&arts, t.para, &t.item) {

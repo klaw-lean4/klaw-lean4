@@ -318,34 +318,38 @@ impl<'a> TrackedCtx<'a> {
 
 impl CtxAccess for TrackedCtx<'_> {
     fn has_bare_name(&self, cand: &str) -> bool {
-        let v = self.inner.has_bare_name(cand);
         let mut acc = self.acc.borrow_mut();
-        if !acc.bare_probes.contains_key(cand) {
-            acc.bare_probes.insert(cand.to_string(), v);
+        if let Some(&v) = acc.bare_probes.get(cand) {
+            return v;
         }
+        let v = self.inner.has_bare_name(cand);
+        acc.bare_probes.insert(cand.to_string(), v);
         v
     }
     fn is_dup_name(&self, cand: &str) -> bool {
-        let v = self.inner.is_dup_name(cand);
         let mut acc = self.acc.borrow_mut();
-        if !acc.dup_probes.contains_key(cand) {
-            acc.dup_probes.insert(cand.to_string(), v);
+        if let Some(&v) = acc.dup_probes.get(cand) {
+            return v;
         }
+        let v = self.inner.is_dup_name(cand);
+        acc.dup_probes.insert(cand.to_string(), v);
         v
     }
     fn lookup_law_for(&self, name: &str, src_org: &str) -> Option<String> {
-        let v = self.inner.lookup_law_for(name, src_org).cloned();
         let mut acc = self.acc.borrow_mut();
         let key = (name.to_string(), src_org.to_string());
-        acc.lookups.entry(key).or_insert_with(|| v.clone());
-        v
+        acc.lookups
+            .entry(key)
+            .or_insert_with(|| self.inner.lookup_law_for(name, src_org).cloned())
+            .clone()
     }
     fn range_labels(&self, dst_id: &str, lo: i64, hi: i64) -> Vec<i64> {
-        let v = self.inner.range_labels(dst_id, lo, hi);
         let mut acc = self.acc.borrow_mut();
         let key = (dst_id.to_string(), lo, hi);
-        acc.ranges.entry(key).or_insert_with(|| v.clone());
-        v
+        acc.ranges
+            .entry(key)
+            .or_insert_with(|| self.inner.range_labels(dst_id, lo, hi))
+            .clone()
     }
 }
 
