@@ -65,8 +65,14 @@ pub fn compute_tags(w: &str) -> Vec<(&'static str, String)> {
     if ADVW.contains(&w) {
         return one("ADVW", w);
     }
+    if w == "한" {
+        return vec![("ADNW", w.to_string()), ("N", w.to_string())];
+    }
     if ADNW_EXACT.contains(&w) || ADN_EUN_EXACT.contains(&w) {
         return one("ADNW", w);
+    }
+    if w == "각" {
+        return vec![("ADVW", w.to_string()), ("DET", w.to_string())];
     }
     if matches!(w, "전" | "기타") {
         return vec![("DET", w.to_string()), ("N", w.to_string())];
@@ -183,6 +189,8 @@ fn rules() -> Vec<Rl> {
     r("Adv", &["NP_INS_H", "CONJW", "Adv"], "adv_ins_l");
     r("Adv", &["NP_INS_H", "CONJW", "ADVW"], "adv_ins_l");
     r("Adv", &["Adv0", "CONJW", "NP_INS"], "adv_ins_r");
+    r("Adv", &["NP_B", "CONJW", "ADVW"], "adv_np_l");
+    r("Adv", &["NP_B", "CONJW", "Adv"], "adv_np_l");
     r("Elems", &[], "empty");
     r("Elems", &["Elems", "Elem"], "cons");
     r("Elem", &["NP_TOP"], "subj");
@@ -196,6 +204,7 @@ fn rules() -> Vec<Rl> {
     r("Elem", &["Exc"], "id_elem");
     r("Elem", &["Adv"], "adv_elem");
     r("Elem", &["ADVW"], "advw_elem");
+    r("Elem", &["RelCl"], "relcl_elem");
     r("Cond0", &["NP_CONDW"], "cond");
     r("Cond0", &["Args", "CONDV"], "condv");
     r("Cond", &["NP_CONDW"], "cond");
@@ -230,13 +239,14 @@ pub const OP_ADV_CONJ: u8 = 14;
 pub const OP_ADV_INS_L: u8 = 15;
 pub const OP_ADV_INS_R: u8 = 16;
 pub const OP_COND_CONJ: u8 = 17;
+pub const OP_ADV_NP_L: u8 = 18;
 
 fn sem_op_and_tag(name: &str) -> (u8, Option<String>) {
     match name {
         "empty" => (OP_EMPTY, None),
         "seq" | "id" | "id_elem" | "adv_elem" | "sentence" => (OP_ID1, None),
         _ if name.starts_with("arg_") => (OP_TAG1, Some(name[4..].to_string())),
-        "advw" | "advw_elem" => (OP_TAG1, Some("ADV".into())),
+        "advw" | "advw_elem" | "relcl_elem" => (OP_TAG1, Some("ADV".into())),
         "subj" | "nom" | "obj" | "dat" | "ins" | "bare" | "com" | "cond" => (OP_TAG1, Some(name.to_uppercase())),
         _ if name.starts_with("item_") => (OP_TAG1, Some(name.to_string())),
         "np_conj2" => (OP_TAG2, Some("and".into())),
@@ -257,14 +267,15 @@ fn sem_op_and_tag(name: &str) -> (u8, Option<String>) {
         "adv_ins_l" => (OP_ADV_INS_L, None),
         "adv_ins_r" => (OP_ADV_INS_R, None),
         "cond_conj" => (OP_COND_CONJ, None),
+        "adv_np_l" => (OP_ADV_NP_L, None),
         _ => panic!("의미 함수 없음: {name}"),
     }
 }
 
 fn rule_cost(sem: &str) -> i32 {
     match sem {
-        "bare" => 2,
-        "advw_elem" | "subj" | "nom" | "obj" | "dat" | "ins" | "com" | "adv_elem" | "id_elem" | "arg_B" | "cond_conj" => 1,
+        "bare" | "relcl_elem" => 2,
+        "advw_elem" | "subj" | "nom" | "obj" | "dat" | "ins" | "com" | "adv_elem" | "id_elem" | "arg_B" | "cond_conj" | "adv_np_l" => 1,
         _ => 0,
     }
 }

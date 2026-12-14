@@ -676,7 +676,7 @@ impl Eval<'_> {
                     Some(self.st.tup(&[k.adv, s?]))
                 }
             }
-            OP_ADV_INS_L => {
+            OP_ADV_INS_L | OP_ADV_NP_L => {
                 if n < 3 {
                     None
                 } else {
@@ -684,8 +684,10 @@ impl Eval<'_> {
                     let mut sb = std::mem::take(&mut self.sbuf);
                     sb.clear();
                     let ok = np_str(self.st, k, &mut sb, ks[0], true) && {
-                        let j = josa_for(k, k.ins, &sb);
-                        sb.push_str(j);
+                        if self.t.op[ri] == OP_ADV_INS_L {
+                            let j = josa_for(k, k.ins, &sb);
+                            sb.push_str(j);
+                        }
                         sb.push(' ');
                         self.st.put_str(&mut sb, ks[1], true)
                     } && {
