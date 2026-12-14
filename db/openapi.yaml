@@ -1,0 +1,250 @@
+openapi: 3.1.0
+info:
+  title: Klaw Plane 2 Read-Only Query API
+  version: 0.1.0
+  description: >
+    Klaw 2-Plane 아키텍처(#388 Part 5)의 읽기 전용 서빙 계약.
+    기준일(`as_of`) 미지정 시 Plane 1 로컬 CSR 그래프(`klaw.graph`)로, 과거 기준일 지정 시
+    Plane 2 PostgreSQL 17 `daterange`(`valid @> as_of`)로 라우팅하여 시점 불일치(temporal skew)를 차단한다.
+  license:
+    name: Apache-2.0
+paths:
+  /v1/health:
+    get:
+      operationId: getHealth
+      summary: 스토리지 세대 및 DB 연결 상태 조회
+      responses:
+        "200":
+          description: 정상
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthStatus"
+  /v1/laws/{law_id}:
+    get:
+      operationId: getLawVersion
+      summary: 법령 메타데이터 및 지정 기준일 유효 판본 조회
+      parameters:
+        - $ref: "#/components/parameters/LawIdParam"
+        - $ref: "#/components/parameters/AsOfParam"
+      responses:
+        "200":
+          description: 법령 판본 정보
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LawVersion"
+        "404":
+          description: 해당 기준일에 유효한 법령 없음
+  /v1/laws/{law_id}/articles:
+    get:
+      operationId: listLawArticles
+      summary: 법령 소속 조문 목록 조회 (중복 조문 ord 포함)
+      parameters:
+        - $ref: "#/components/parameters/LawIdParam"
+        - $ref: "#/components/parameters/AsOfParam"
+      responses:
+        "200":
+          description: 조문 배열
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ArticleItem"
+  /v1/laws/{law_id}/impact:
+    get:
+      operationId: getImpactClosure
+      summary: 역방향 피인용 영향 폐포 조회 (Plane 1 CSR / Plane 2 impact_law_closure)
+      parameters:
+        - $ref: "#/components/parameters/LawIdParam"
+        - $ref: "#/components/parameters/AsOfParam"
+      responses:
+        "200":
+          description: 영향받는 법령 ID 집합
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImpactClosureResponse"
+  /v1/laws/{law_id}/shortest-path:
+    get:
+      operationId: getShortestImpactPath
+      summary: 목표 법령에서 특정 하위/참조 법령까지의 최단 역영향 경로 조회
+      parameters:
+        - $ref: "#/components/parameters/LawIdParam"
+        - name: from_law_id
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: max_hops
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 12
+            default: 6
+        - $ref: "#/components/parameters/AsOfParam"
+      responses:
+        "200":
+          description: 홉 순서 경로
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ImpactHop"
+  /v1/findings:
+    get:
+      operationId: listVerifyFindings
+      summary: Lean 4 검증 발견(등급 A/B/C/M) 필터 조회
+      parameters:
+        - name: law_id
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: grade
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [A, B, C, M]
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+      responses:
+        "200":
+          description: 검증 발견 목록
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/VerifyFinding"
+components:
+  parameters:
+    LawIdParam:
+      name: law_id
+      in: path
+      required: true
+      description: 정규 법령 식별자 (`kind:id`, 예 `law:001872`)
+      schema:
+        type: string
+    AsOfParam:
+      name: as_of
+      in: query
+      required: false
+      description: 시점 질의 기준일 (`YYYY-MM-DD`). 생략 시 최신 Plane 1 스냅샷 사용.
+      schema:
+        type: string
+        format: date
+  schemas:
+    HealthStatus:
+      type: object
+      required: [ok, plane1_generation, snap_date]
+      properties:
+        ok:
+          type: boolean
+        plane1_generation:
+          type: integer
+        snap_date:
+          type: string
+        plane2_pg_enabled:
+          type: boolean
+    LawVersion:
+      type: object
+      required: [mst, law_id, kind, level, name, effective, valid]
+      properties:
+        mst:
+          type: string
+        law_id:
+          type: string
+        kind:
+          type: string
+        level:
+          type: string
+        name:
+          type: string
+        promulgated:
+          type: [string, "null"]
+          format: date
+        effective:
+          type: string
+          format: date
+        valid:
+          type: string
+    ArticleItem:
+      type: object
+      required: [mst, law_id, part, jo, jo_br, ord, title, text]
+      properties:
+        mst:
+          type: string
+        law_id:
+          type: string
+        part:
+          type: string
+        jo:
+          type: integer
+        jo_br:
+          type: integer
+        ord:
+          type: integer
+        title:
+          type: string
+        text:
+          type: string
+    ImpactClosureResponse:
+      type: object
+      required: [target_law_id, plane, impacted_law_ids]
+      properties:
+        target_law_id:
+          type: string
+        as_of:
+          type: [string, "null"]
+        plane:
+          type: string
+          enum: [plane1_csr, plane2_pg]
+        impacted_law_ids:
+          type: array
+          items:
+            type: string
+    ImpactHop:
+      type: object
+      required: [hop, law_id, via_kind]
+      properties:
+        hop:
+          type: integer
+        law_id:
+          type: string
+        via_kind:
+          type: string
+          enum: [cite, delegate, junyong, amend]
+    VerifyFinding:
+      type: object
+      required: [id, snap_date, law_id, finding_kind, grade, lean_theorem, summary]
+      properties:
+        id:
+          type: integer
+        snap_date:
+          type: string
+          format: date
+        law_id:
+          type: string
+        peer_law_id:
+          type: [string, "null"]
+        finding_kind:
+          type: string
+        grade:
+          type: string
+          enum: [A, B, C, M]
+        lean_theorem:
+          type: string
+        summary:
+          type: string
