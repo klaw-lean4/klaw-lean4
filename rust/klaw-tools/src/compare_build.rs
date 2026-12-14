@@ -16,14 +16,15 @@ fn walk(root: &Path) -> BTreeSet<PathBuf> {
     while let Some(dir) = stack.pop() {
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
             let p = entry.path();
             let name = entry.file_name();
             let s = name.to_string_lossy();
-            if p.is_dir() {
+            if ft.is_dir() {
                 if !SKIP_DIRS.contains(&s.as_ref()) {
                     stack.push(p);
                 }
-            } else if p.is_file() && !SKIP_FILES.contains(&s.as_ref()) {
+            } else if ft.is_file() && !SKIP_FILES.contains(&s.as_ref()) {
                 if let Ok(rel) = p.strip_prefix(root) {
                     out.insert(rel.to_path_buf());
                 }
@@ -84,6 +85,11 @@ fn same_file(old: &Path, new: &Path, rel: &Path) -> bool {
     }
     if name == "state.json" {
         return same_state_json(&p, &q);
+    }
+    let Ok(meta_p) = fs::metadata(&p) else { return false };
+    let Ok(meta_q) = fs::metadata(&q) else { return false };
+    if meta_p.len() != meta_q.len() {
+        return false;
     }
     match (fs::read(&p), fs::read(&q)) {
         (Ok(a), Ok(b)) => a == b,

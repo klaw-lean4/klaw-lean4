@@ -36,7 +36,8 @@ fn summaries(out: &Path, part: &str) -> Vec<PathBuf> {
     for entry in rd.flatten() {
         let name = entry.file_name();
         let s = name.to_string_lossy();
-        if s.len() == 3 && s.starts_with('p') && s.as_bytes()[1].is_ascii_digit() && s.as_bytes()[2].is_ascii_digit() {
+        let bytes = s.as_bytes();
+        if bytes.len() == 3 && bytes[0] == b'p' && bytes[1].is_ascii_digit() && bytes[2].is_ascii_digit() {
             let p = entry.path().join("summary.json");
             if p.is_file() {
                 found.push(p);
@@ -157,9 +158,14 @@ pub fn run(args: &[String]) -> i32 {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--export" if i + 1 < args.len() => {
-                export_dir = Some(args[i + 1].clone());
-                i += 2;
+            "--export" => {
+                if i + 1 < args.len() {
+                    export_dir = Some(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    eprintln!("--export 옵션 뒤에 디렉터리 경로가 필요합니다.");
+                    return 2;
+                }
             }
             "-h" | "--help" => {
                 eprintln!("usage: klaw-tools corpus-summary OUT [--export DIR]");
