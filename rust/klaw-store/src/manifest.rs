@@ -112,10 +112,14 @@ pub fn commit_generation(
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
     write_fsync(&store_dir.join(&manifest_name), &manifest_bytes)?;
 
-    // CURRENT.tmp -> fsync -> rename(CURRENT) 원자 교체
+    // CURRENT.tmp -> fsync -> rename(CURRENT) -> 부모 디렉터리 fsync 원자 교체
     let cur_tmp = store_dir.join("CURRENT.tmp");
     write_fsync(&cur_tmp, format!("{manifest_name}\n").as_bytes())?;
     fs::rename(&cur_tmp, store_dir.join("CURRENT")).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    if let Ok(dir_fh) = fs::File::open(store_dir) {
+        let _ = dir_fh.sync_all();
+    }
     Ok(manifest)
 }
 
@@ -139,8 +143,11 @@ pub fn verify_store(store_dir: &Path) -> Result<(StoreManifest, KlawGraph), Stri
         return Err(format!("graph SHA-256 불일치: expected {}, got {}", m.graph_sha256, gsha));
     }
     let graph = KlawGraph::from_bytes(&gbytes)?;
-    if graph.laws.len() != m.laws_count || graph.edge_count() != m.edges_count {
-        return Err("graph 노드/간선 수가 매니페스트와 불일치".into());
+    if graph.laws.len() != m.laws_count
+        || graph.edge_count() != m.edges_count
+        || graph.ext_sentinels.len() != m.ext_sentinels_count
+    {
+        return Err("graph 노드/간선/센티넬 수가 매니페스트와 불일치".into());
     }
 
     let lmbytes = fs::read(store_dir.join(&m.laws_manifest_file))

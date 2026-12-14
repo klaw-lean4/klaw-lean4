@@ -308,14 +308,24 @@ impl KlawGraph {
                 dom.insert(u, all.clone());
             }
         }
+        let mut preds_by_node: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        for &u in &order {
+            if u == root { continue; }
+            let s = self.rev_offsets[u as usize] as usize;
+            let e = self.rev_offsets[u as usize + 1] as usize;
+            let preds: Vec<u32> = self.rev_sources[s..e]
+                .iter()
+                .copied()
+                .filter(|p| reachable[*p as usize])
+                .collect();
+            preds_by_node.insert(u, preds);
+        }
         let mut changed = true;
         while changed {
             changed = false;
             for &u in &order {
                 if u == root { continue; }
-                let s = self.rev_offsets[u as usize] as usize;
-                let e = self.rev_offsets[u as usize + 1] as usize;
-                let preds: Vec<u32> = self.rev_sources[s..e].iter().copied().filter(|p| reachable[*p as usize]).collect();
+                let Some(preds) = preds_by_node.get(&u) else { continue; };
                 if preds.is_empty() { continue; }
                 let mut inter = dom[&preds[0]].clone();
                 for p in &preds[1..] {
@@ -397,6 +407,7 @@ impl KlawGraph {
         let snap_date = read_str(data, &mut cur)?;
 
         let n_laws = read_u32(data, &mut cur)? as usize;
+        check_remaining(data, cur, n_laws, 20, "laws table")?;
         let mut laws = Vec::with_capacity(n_laws);
         for _ in 0..n_laws {
             laws.push(LawNode {
@@ -409,6 +420,7 @@ impl KlawGraph {
         }
 
         let n_arts = read_u32(data, &mut cur)? as usize;
+        check_remaining(data, cur, n_arts, 12, "arts table")?;
         let mut arts = Vec::with_capacity(n_arts);
         for _ in 0..n_arts {
             arts.push(ArtNode {
@@ -420,6 +432,7 @@ impl KlawGraph {
         }
 
         let n_ext = read_u32(data, &mut cur)? as usize;
+        check_remaining(data, cur, n_ext, 4, "ext_sentinels table")?;
         let mut ext_sentinels = Vec::with_capacity(n_ext);
         for _ in 0..n_ext {
             ext_sentinels.push(read_str(data, &mut cur)?);
@@ -428,6 +441,7 @@ impl KlawGraph {
         let fwd_offsets = read_u32_vec(data, &mut cur)?;
         let fwd_targets = read_u32_vec(data, &mut cur)?;
         let n_meta = read_u32(data, &mut cur)? as usize;
+        check_remaining(data, cur, n_meta, 9, "fwd_meta table")?;
         let mut fwd_meta = Vec::with_capacity(n_meta);
         for _ in 0..n_meta {
             let k = read_u8(data, &mut cur)?;
@@ -522,8 +536,20 @@ fn read_str(data: &[u8], cur: &mut usize) -> Result<String, String> {
     Ok(s)
 }
 
+fn check_remaining(data: &[u8], cur: usize, count: usize, min_elem_bytes: usize, what: &str) -> Result<(), String> {
+    let need = count
+        .checked_mul(min_elem_bytes)
+        .and_then(|b| cur.checked_add(b))
+        .ok_or_else(|| format!("size overflow reading {what}"))?;
+    if need > data.len() {
+        return Err(format!("EOF reading {what}"));
+    }
+    Ok(())
+}
+
 fn read_u32_vec(data: &[u8], cur: &mut usize) -> Result<Vec<u32>, String> {
     let n = read_u32(data, cur)? as usize;
+    check_remaining(data, *cur, n, 4, "u32 vec")?;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         out.push(read_u32(data, cur)?);

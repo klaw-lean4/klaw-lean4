@@ -10,21 +10,19 @@ pub fn dot_fold(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
-            '·' | 'ㆍ' | '・' | '•' | ' ' | '\t' | '\n' => {}
+            '·' | 'ㆍ' | '・' | '•' | ' ' | '\t' | '\n' | '\r' => {}
             _ => out.push(ch),
         }
     }
     out
 }
 
-/// 2-gram 토큰 집합 생성 (`libkiwi` 미설치 환경 폴백).
-pub fn bigrams(s: &str) -> BTreeSet<String> {
-    let folded = dot_fold(s);
+fn bigrams_folded(folded: &str) -> BTreeSet<String> {
     let chars: Vec<char> = folded.chars().collect();
     let mut out = BTreeSet::new();
     if chars.len() < 2 {
         if !folded.is_empty() {
-            out.insert(folded);
+            out.insert(folded.to_string());
         }
         return out;
     }
@@ -35,6 +33,11 @@ pub fn bigrams(s: &str) -> BTreeSet<String> {
         out.insert(bg);
     }
     out
+}
+
+/// 2-gram 토큰 집합 생성 (`libkiwi` 미설치 환경 폴백).
+pub fn bigrams(s: &str) -> BTreeSet<String> {
+    bigrams_folded(&dot_fold(s))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,12 +53,12 @@ pub fn search_laws(graph: &KlawGraph, query: &str, limit: usize) -> Vec<SearchHi
     if q_fold.is_empty() {
         return Vec::new();
     }
-    let q_bg = bigrams(&q_fold);
+    let q_bg = bigrams_folded(&q_fold);
     let mut hits = Vec::new();
     for l in &graph.laws {
         let n_fold = dot_fold(&l.name);
         let exact_bonus = if n_fold.contains(&q_fold) { 1000 } else { 0 };
-        let l_bg = bigrams(&n_fold);
+        let l_bg = bigrams_folded(&n_fold);
         let overlap = q_bg.intersection(&l_bg).count();
         let score = exact_bonus + overlap;
         if score > 0 {
