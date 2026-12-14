@@ -310,7 +310,7 @@ pub static PRED_RX: LazyLock<Vec<PredRule>> = LazyLock::new(|| {
         ("perm_nom", format!(r"{VG}(?:ㄹ|을|할|될|볼|줄)?\s*수\s*있음$"), "PERM"),
         ("neg_nom", format!(r"{VG}(?:하지|되지|지)\s*(?:아니함|않음)$"), "NEG"),
         ("decl_nom", format!(r"{VG}(?:함|됨|임|있음|없음|같음|다름|않음|받음|따름|았음|었음|였음|음)$"), "DECL"),
-        ("case_example", format!(r"{VG}(?:고\s*한|한|인|된|본|인정한|판단한|부정한|취소한|기각한|각하한)\s*사례$"), "DECL"),
+        ("case_example", format!(r"{VG}(?:고\s*한|한|인|된|본|인정한|판단한|부정한|취소한|기각한|각하한|선고한|결정한|의결한)\s*사례$"), "DECL"),
         ("judg_nom", r"(?P<v>)(?:무죄|유죄|공소기각|면소)$".into(), "DECL"),
         ("obl_thing_nom", format!(r"{VG}(?:할|될|볼|줄|둘|있을|없을|받을|않을|말|을|를)\s*것$"), "OBL"),
     ];
