@@ -27,6 +27,7 @@ fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
 fn main() {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     let root = Path::new(&manifest_dir);
+    println!("cargo:rerun-if-changed=src");
     let mut files = vec![root.join("Cargo.toml"), root.join("build.rs")];
     collect_rs(&root.join("src"), &mut files);
     files.sort();
