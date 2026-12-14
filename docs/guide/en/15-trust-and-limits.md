@@ -12,8 +12,8 @@ sources:
   - scripts/check.sh
   - scripts/lake_gate.sh
   - scripts/check_runner.sh
-  - tests/test_audit_counterexamples.py
-  - tests/test_benchmark.py
+  - rust/klaw-audit/src/main.rs
+  - rust/klaw-check/src/lib.rs
   - tests/test_check_gate.sh
   - tests/test_check_runner.sh
 keywords:

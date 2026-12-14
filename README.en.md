@@ -268,12 +268,11 @@ flowchart LR
 | [`rust/`](rust/README.md) | Default pipeline, driver, and tooling (`klaw-build`, `klaw-xml`, `klaw-resolve`, `klaw-check`, `klaw-emit`, `klaw-tables`, `klaw-num`, `klaw-audit`, `klaw-knp`, `klaw-rec`, `klaw-sem`, `klaw-norm`, `ksem-earley`, `ksem-front`, `klaw-tools`, `klaw-fetch`, `klaw-kb`) |
 | `lean/` | Hand-written Lean 4 kernel (`KLawC/Core/`, `KLawC/Theories/`, `Audit.lean`) and proof examples (`Examples/Yaksa.lean`) |
 | [`pilot/`](pilot/README.md) | v0.1 pilot formalizing Constitution &amp; National Assembly Act quorums against 5 real impeachment votes |
-| [`compiler/`](compiler/README.md) | Independent front-end and linker supporting `--jobs` parallelism and 4-way N-version cross-validation |
 | [`db/`](db/README.md) | PostgreSQL 17+ schema and Elasticsearch (`nori`) sync for lookup, search, and amendment history |
-| `tests/` | Regression tests (`test_regressions.py`), synthetic benchmarks (`test_benchmark.py`), and sample XML (`samples/`) |
+| `tests/` | Synthetic law XML fixtures (`samples/`) and regression inputs |
 | `docs/` | [Reader Guide](docs/guide/README.md), [RIGOR.md](docs/RIGOR.md), [ROADMAP.md](docs/ROADMAP.md), [REVIEW.md](docs/REVIEW.md), [RELEASING.md](docs/RELEASING.md) |
 | `site/` | GitHub Pages Jekyll site source ([klaw-lean4.github.io/klaw-lean4](https://klaw-lean4.github.io/klaw-lean4/)) |
-| `ksem/` · `scripts/` | Legacy Python reference/CI scripts being phased out into the unified Rust stack (`#366`) |
+| `scripts/` | Full check runner (`check.sh`), installer (`install.sh`), and auxiliary reporting/fetch scripts |
 
 <details>
 <summary><b>Pipeline Stage Details (<code>rust/</code> · <code>ksem/</code>)</b></summary>

@@ -10,7 +10,7 @@ sources:
   - docs/RIGOR.md
   - README.md
   - AGENTS.md
-  - ksem/kbuild.py
+  - rust/klaw-build/src/main.rs
   - lean/KLawC/Core/Deontic.lean
   - lean/KLawC/Core/Refs.lean
 keywords:

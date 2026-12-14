@@ -7,16 +7,14 @@ summary: The pipeline from raw law.go.kr XML through Lean verification, includin
 updated: 2026-12-12
 basis_commit: c39784ce8bf4
 sources:
-  - ksem/klawc.py
-  - ksem/kdeleg.py
-  - ksem/kbuild.py
-  - ksem/kdocs.py
-  - ksem/source_audit.py
-  - ksem/ksem.py
-  - ksem/ksemcheck.py
-  - ksem/run_all.sh
-  - ksem/semfill.py
-  - compiler/README.md
+  - rust/klaw-build/src/main.rs
+  - rust/klaw-tables/src/kdeleg.rs
+  - rust/klaw-build/src/conv.rs
+  - rust/klaw-audit/src/main.rs
+  - rust/ksem-front/src/lib.rs
+  - rust/klaw-norm/src/main.rs
+  - rust/klaw-sem/src/main.rs
+  - rust/klaw-build/README.md
 keywords:
   - pipeline
   - stages

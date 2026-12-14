@@ -32,12 +32,14 @@ jobs:
           if [ "$HEAD_REF" != develop ]; then
             echo "main 에는 develop 에서만 PR 로 반영합니다 (지금: $HEAD_REF)"; exit 1
           fi
-      - name: release_check.py 시험
-        run: python3 -I tests/test_release_check.py && python3 -I tests/test_snapshot_manifest.py
-      - name: release_check.py check
+      - name: klaw-tools 빌드 및 시험
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --release -p klaw-tools
+          cargo test --manifest-path rust/Cargo.toml -p klaw-tools
+      - name: release-check check
         run: |
           git fetch --tags --force origin
-          python3 scripts/release_check.py check --head HEAD
+          rust/target/release/klaw-tools release-check check --head HEAD
       - name: 열린 release-blocker 이슈 없음
         env:
           GH_TOKEN: ${{ github.token }}
@@ -76,7 +78,7 @@ jobs:
           docker run --rm -v /tmp/src.tar.gz:/src.tar.gz:ro ubuntu:24.04 bash -euo pipefail -c '
             apt-get update -qq
             DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-              ca-certificates curl gcc libc6-dev python3 python3-dev python3-venv >/dev/null
+              ca-certificates curl git gcc libc6-dev jq >/dev/null
             useradd -m klaw
             su klaw -c "cd ~ && tar xzf /src.tar.gz && cd klaw-lean4 && bash scripts/install.sh --check" 2>&1 | tee /tmp/install.log
             tail -2 /tmp/install.log | grep -q "CHECK OK"
@@ -105,14 +107,16 @@ jobs:
           fi
       - name: 릴리스 기준 다시 확인
         if: steps.v.outputs.new == 'true'
-        run: python3 scripts/release_check.py check --head HEAD
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --release -p klaw-tools
+          rust/target/release/klaw-tools release-check check --head HEAD
       - name: 태그와 GitHub Release
         if: steps.v.outputs.new == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           VER: ${{ steps.v.outputs.version }}
         run: |
-          python3 scripts/release_check.py notes "$VER" > notes.md
+          rust/target/release/klaw-tools release-check notes "$VER" > notes.md
           data=$(sed -n "s/^## \[$VER\] - .* · 데이터 \([0-9-]*\)$/\1/p" CHANGELOG.md)
           mkdir dist
           git archive --format=tar.gz --prefix="klaw-lean4-$VER/" -o "dist/klaw-lean4-$VER.tar.gz" HEAD
@@ -130,12 +134,12 @@ jobs:
             echo
             echo "### 법령 데이터"
             echo
-            echo "릴리스에는 법령 원문이 없습니다. \`scripts/fetch/\`로 직접 받고(law.go.kr Open API 인증키 필요),"
+            echo "릴리스에는 법령 원문이 없습니다. \`klaw-fetch\`로 직접 받고(law.go.kr Open API 인증키 필요),"
             echo "\`snapshot-$data.json\`(과 파일별 목록 \`snapshot-files-$data.jsonl.gz\`)으로 같은 입력인지 확인합니다."
             echo
             echo '```bash'
             echo "bash scripts/fetch/fetch_all.sh --oc <인증키> snap/$data"
-            echo "python3 scripts/snapshot_manifest.py verify snap/$data snapshot-$data.json --files snapshot-files-$data.jsonl.gz"
+            echo "rust/target/release/klaw-tools snapshot-manifest verify snap/$data snapshot-$data.json --files snapshot-files-$data.jsonl.gz"
             echo '```'
           } >> notes.md
           git config user.name "github-actions[bot]"

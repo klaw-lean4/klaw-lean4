@@ -7,10 +7,9 @@ summary: docs/RIGOR.md 11절과 ksem/analysis.py에 들어 있는 컴파일러·
 updated: 2026-12-10
 basis_commit: a43b421102dd
 sources:
-  - ksem/analysis.py
+  - rust/klaw-check/src/lib.rs
   - docs/RIGOR.md
   - docs/reading/compilers.md
-  - tests/test_analysis.py
   - lean/KLawC/Theories/GraphCheck.lean
 keywords:
   - 컴파일러 기법

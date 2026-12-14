@@ -7,13 +7,11 @@ summary: 없는 조문·삭제된 조문 인용, 중복 조문, 위임 미이행
 updated: 2026-12-13
 basis_commit: 14ca48d5a1ad
 sources:
-  - ksem/klawc.py
-  - ksem/kcase.py
-  - ksem/ktrty.py
-  - ksem/kdocs.py
+  - rust/klaw-build/src/main.rs
+  - rust/klaw-build/src/conv.rs
+  - rust/klaw-tables/src/ktrty.rs
   - lean/KLawC/Core/Refs.lean
-  - compiler/resolve.py
-  - ksem/merge_report.py
+  - rust/klaw-resolve/src/lib.rs
 keywords:
   - 구조 결함
   - 없는 조문

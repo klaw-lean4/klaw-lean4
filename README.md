@@ -270,12 +270,11 @@ flowchart LR
 | [`rust/`](rust/README.md) | 기본 실행 파이프라인·구동기·도구(`klaw-build`, `klaw-xml`, `klaw-resolve`, `klaw-check`, `klaw-emit`, `klaw-tables`, `klaw-num`, `klaw-audit`, `klaw-knp`, `klaw-rec`, `klaw-sem`, `klaw-norm`, `ksem-earley`, `ksem-front`, `klaw-tools`, `klaw-fetch`, `klaw-kb`) |
 | `lean/` | 손으로 작성한 Lean 4 커널(`KLawC/Core/`, `KLawC/Theories/`, `Audit.lean`)과 증명 예시(`Examples/Yaksa.lean`) |
 | [`pilot/`](pilot/README.md) | v0.1 시범판. 헌법·국회법 의결 정족수를 형식화하고 실제 탄핵 표결 5건으로 검증 |
-| [`compiler/`](compiler/README.md) | 독립 앞단과 링커. `--jobs` 병렬 실행과 4종 N-버전 교차검증 제공 |
 | [`db/`](db/README.md) | 조회·검색·개정 이력 보관용 PostgreSQL 17+ 원본 스키마 및 Elasticsearch(`nori`) 동기화 |
-| `tests/` | 회귀 테스트(`test_regressions.py`), 동치·합성 벤치마크, 가상 법령 견본(`samples/`) |
+| `tests/` | 가상 법령 견본(`samples/`)과 문장·세법·근로시간 회귀 입력 |
 | `docs/` | [해설서](docs/guide/README.md), [RIGOR.md](docs/RIGOR.md), [ROADMAP.md](docs/ROADMAP.md), [REVIEW.md](docs/REVIEW.md), [RELEASING.md](docs/RELEASING.md) |
 | `site/` | GitHub Pages Jekyll 정적 사이트 소스([klaw-lean4.github.io/klaw-lean4](https://klaw-lean4.github.io/klaw-lean4/)) |
-| `ksem/` · `scripts/` | Rust 단일 스택 전환(`#366`) 진행 중인 레거시 기준 명세 및 CI 보조 스크립트 |
+| `scripts/` | 전체 검사(`check.sh`), 설치(`install.sh`), 보고서·수집 보조 스크립트 |
 
 <details>
 <summary><b>파이프라인 단계별 상세 (<code>rust/</code> · <code>ksem/</code>)</b></summary>

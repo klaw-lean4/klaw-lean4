@@ -7,18 +7,18 @@ summary: How klaw verifies numeric intervals, fine ceilings, deadline contradict
 updated: 2026-12-12
 basis_commit: eca5ec6
 sources:
-  - ksem/ksemcheck.py
-  - ksem/kfine.py
-  - ksem/kcap.py
-  - ksem/ktax.py
-  - ksem/karith.py
-  - ksem/analysis.py
+  - rust/klaw-norm/src/main.rs
+  - rust/klaw-num/src/kfine.rs
+  - rust/klaw-num/src/kcap.rs
+  - rust/klaw-tables/src/ktax.rs
+  - rust/klaw-num/src/karith.rs
+  - rust/klaw-check/src/lib.rs
   - lean/KLawC/Core/Arith.lean
   - lean/KLawC/Core/Fine.lean
   - lean/KLawC/Core/Farkas.lean
   - lean/KLawC/Core/Bracket.lean
   - lean/KLawC/Core/Cap.lean
-  - ksem/kquorum.py
+  - rust/klaw-tables/src/kquorum.rs
   - lean/KLawC/Core/Quorum.lean
 keywords:
   - numeric mismatch
