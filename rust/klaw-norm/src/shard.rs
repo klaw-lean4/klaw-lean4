@@ -8,6 +8,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 
 /// 플랫폼 독립 위치 지정 읽기 (Unix `pread`, Windows `OVERLAPPED seek_read`).
+#[cfg_attr(not(windows), allow(unused_mut))]
 pub fn read_exact_at_file(file: &File, mut buf: &mut [u8], mut off: u64) -> std::io::Result<()> {
     #[cfg(unix)]
     {

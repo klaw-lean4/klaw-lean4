@@ -3,14 +3,18 @@
 use crate::graph::{ArtNode, EdgeInput, EdgeKind, KlawGraph, LawNode};
 use crate::key::{CanonKey, Provenance12, UnitIrKey};
 use crate::manifest::{
-    commit_generation_full, next_generation_version, ExtraStoreFiles, LawManifestRow, StoreManifest,
+    commit_generation_full, load_current_manifest, next_generation_version, open_store_fast,
+    ExtraStoreFiles, LawManifestRow, PrewrittenArtifact, StoreManifest,
 };
-use crate::pack::write_unit_packfile;
+use crate::pack::{
+    decode_provenance_auto, merge_unit_packfiles, write_unit_packfile_incremental, UnitPackReader,
+};
+use crate::search_idx::{HashingWriter, NormSearchIndexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -352,8 +356,40 @@ pub fn ingest_build_dir(
         }
     }
 
-    // 3. 규범 샤드(shards/{norm,qty,def,dl}-*.jsonl) 및 typing.jsonl 수집
-    let mut stored_norms: Vec<StoredNorm> = Vec::new();
+    // 3. 규범 샤드(shards/{norm,qty,def,dl}-*.jsonl) 및 typing.jsonl 스트리밍 직렬화 + KLWS 역색인 구축
+    fs::create_dir_all(store_dir).map_err(|e| e.to_string())?;
+    let prev_manifest = load_current_manifest(store_dir).ok();
+    let version = match &prev_manifest {
+        Some(pm) => pm.version.saturating_add(1),
+        None => next_generation_version(store_dir),
+    };
+    let gen_prefix = format!("v{version}");
+
+    let norms_fname = format!("norms.{gen_prefix}.jsonl");
+    let norms_raw_f = File::create(store_dir.join(&norms_fname)).map_err(|e| e.to_string())?;
+    let mut norms_hw = HashingWriter::new(BufWriter::with_capacity(1 << 20, norms_raw_f));
+    let mut sidx_builder = NormSearchIndexBuilder::new();
+    let mut norms_count = 0usize;
+    let mut line_buf: Vec<u8> = Vec::with_capacity(1024);
+
+    fn emit_norm_record(
+        sn: &StoredNorm,
+        line_buf: &mut Vec<u8>,
+        norms_hw: &mut HashingWriter<BufWriter<File>>,
+        sidx_builder: &mut NormSearchIndexBuilder,
+        norms_count: &mut usize,
+    ) -> Result<(), String> {
+        line_buf.clear();
+        serde_json::to_writer(&mut *line_buf, sn).map_err(|e| e.to_string())?;
+        line_buf.push(b'\n');
+        let off = norms_hw.bytes_written();
+        let len = u32::try_from(line_buf.len()).map_err(|_| "규범 JSON 줄 > 4GiB".to_string())?;
+        norms_hw.write_all(line_buf).map_err(|e| e.to_string())?;
+        sidx_builder.add_norm(off, len, sn)?;
+        *norms_count += 1;
+        Ok(())
+    }
+
     let shards_dir = build_out.join("shards");
     if shards_dir.is_dir() {
         let mut sfiles: Vec<PathBuf> = fs::read_dir(&shards_dir)
@@ -406,11 +442,7 @@ pub fn ingest_build_dir(
                     sent,
                     clause: val_i64(v.get("idx")).max(0) as u16,
                 };
-                let modality = val_str(v.get("mod"));
-                let subj = val_str(v.get("subj").or_else(|| v.get("term")));
-                let act = val_str(v.get("act").or_else(|| v.get("kind")));
-                let text = val_str(v.get("text").or_else(|| v.get("body")));
-                stored_norms.push(StoredNorm {
+                let sn = StoredNorm {
                     norm_key: ckey.norm_key().hex(),
                     law_id,
                     law_name,
@@ -419,12 +451,18 @@ pub fn ingest_build_dir(
                     para,
                     item,
                     rec_kind: rec_kind.into(),
-                    modality,
-                    subj,
-                    act,
-                    text,
-                });
-                Ok(())
+                    modality: val_str(v.get("mod")),
+                    subj: val_str(v.get("subj").or_else(|| v.get("term"))),
+                    act: val_str(v.get("act").or_else(|| v.get("kind"))),
+                    text: val_str(v.get("text").or_else(|| v.get("body"))),
+                };
+                emit_norm_record(
+                    &sn,
+                    &mut line_buf,
+                    &mut norms_hw,
+                    &mut sidx_builder,
+                    &mut norms_count,
+                )
             })?;
         }
     }
@@ -453,9 +491,9 @@ pub fn ingest_build_dir(
                 mok: 0,
                 unit: 0,
                 sent: 0,
-                clause: stored_norms.len() as u16,
+                clause: norms_count as u16,
             };
-            stored_norms.push(StoredNorm {
+            let sn = StoredNorm {
                 norm_key: ckey.norm_key().hex(),
                 law_id,
                 law_name,
@@ -468,13 +506,30 @@ pub fn ingest_build_dir(
                 subj: val_str(v.get("subj")),
                 act: val_str(v.get("act")),
                 text: val_str(v.get("text")),
-            });
-            Ok(())
+            };
+            emit_norm_record(
+                &sn,
+                &mut line_buf,
+                &mut norms_hw,
+                &mut sidx_builder,
+                &mut norms_count,
+            )
         })?;
     }
+    let (mut norms_bw, norms_sha256) = norms_hw.finish();
+    norms_bw.flush().map_err(|e| e.to_string())?;
+    norms_bw
+        .into_inner()
+        .map_err(|e| e.error().to_string())?
+        .sync_all()
+        .map_err(|e| e.to_string())?;
+    let sidx_prewritten = sidx_builder.write_to_store(store_dir, &gen_prefix)?;
 
-    // 4. 충돌·결함 수집 (conflicts / quantity_conflicts / definition_conflicts / faults)
-    let mut stored_conflicts: Vec<StoredConflict> = Vec::new();
+    // 4. 충돌·결함 스트리밍 기록 (conflicts / quantity_conflicts / definition_conflicts / faults)
+    let conflicts_fname = format!("conflicts.{gen_prefix}.jsonl");
+    let conflicts_raw_f = File::create(store_dir.join(&conflicts_fname)).map_err(|e| e.to_string())?;
+    let mut conflicts_hw = HashingWriter::new(BufWriter::with_capacity(256 * 1024, conflicts_raw_f));
+    let mut conflicts_count = 0usize;
     for (ckind, fname) in [
         ("conflict", "conflicts.jsonl"),
         ("qty_conflict", "quantity_conflicts.jsonl"),
@@ -488,11 +543,11 @@ pub fn ingest_build_dir(
         read_jsonl_for_each(&fp, |v| {
             let grade = val_str(v.get("grade"));
             let lean_theorem = val_str(v.get("lean"));
-            if ckind == "fault" {
+            let sc = if ckind == "fault" {
                 let lid = resolve_id(&val_str(v.get("law")), &bare_to_law_id);
                 let dst = resolve_id(&val_str(v.get("dst")), &bare_to_law_id);
                 let (jo, _) = decode_art_code(val_i64(v.get("art")));
-                stored_conflicts.push(StoredConflict {
+                StoredConflict {
                     conflict_kind: val_str(v.get("kind")),
                     grade: if grade.is_empty() { "M".into() } else { grade },
                     law_a: lid,
@@ -501,7 +556,7 @@ pub fn ingest_build_dir(
                     art_b: String::new(),
                     summary: val_str(v.get("msg")),
                     lean_theorem,
-                });
+                }
             } else {
                 let law_a = v
                     .get("a")
@@ -528,7 +583,7 @@ pub fn ingest_build_dir(
                     .unwrap_or("")
                     .to_string();
                 let summary = val_str(v.get("kind").or_else(|| v.get("subj")));
-                stored_conflicts.push(StoredConflict {
+                StoredConflict {
                     conflict_kind: ckind.into(),
                     grade: if grade.is_empty() { "C".into() } else { grade },
                     law_a,
@@ -537,16 +592,42 @@ pub fn ingest_build_dir(
                     art_b,
                     summary,
                     lean_theorem,
-                });
-            }
+                }
+            };
+            line_buf.clear();
+            serde_json::to_writer(&mut line_buf, &sc).map_err(|e| e.to_string())?;
+            line_buf.push(b'\n');
+            conflicts_hw.write_all(&line_buf).map_err(|e| e.to_string())?;
+            conflicts_count += 1;
             Ok(())
         })?;
     }
+    let (mut conf_bw, conflicts_sha256) = conflicts_hw.finish();
+    conf_bw.flush().map_err(|e| e.to_string())?;
+    conf_bw
+        .into_inner()
+        .map_err(|e| e.error().to_string())?
+        .sync_all()
+        .map_err(|e| e.to_string())?;
 
-    // 5. sem/*.jsonl 에서 2-모드 Unit IR Packfile 및 12B 프로비넌스 수집
-    let mut unit_payloads: Vec<(u8, [u8; 16], Vec<u8>)> = Vec::new();
+    // 5. sem/*.jsonl 에서 2-모드 Unit IR Packfile(이전 세대 압축 블록 재사용) 및 12B 프로비넌스 스트리밍 수집
+    let mut prev_pack_rd = prev_manifest.as_ref().and_then(|pm| {
+        match (&pm.units_pack_file, &pm.units_idx_file) {
+            (Some(pf), Some(ixf)) => {
+                UnitPackReader::open(&store_dir.join(pf), &store_dir.join(ixf)).ok()
+            }
+            _ => None,
+        }
+    });
+    let mut reused_unit_keys: BTreeSet<(u8, [u8; 16])> = BTreeSet::new();
+    let mut new_unit_payloads: BTreeMap<(u8, [u8; 16]), Vec<u8>> = BTreeMap::new();
+    let mut total_units_submitted = 0usize;
     let mut prov_list: Vec<Provenance12> = Vec::new();
-    let mut unit_surfaces: Vec<StoredUnitSurface> = Vec::new();
+
+    let surfaces_fname = format!("unit_surfaces.{gen_prefix}.jsonl");
+    let surfaces_raw_f = File::create(store_dir.join(&surfaces_fname)).map_err(|e| e.to_string())?;
+    let mut surfaces_hw = HashingWriter::new(BufWriter::with_capacity(1 << 20, surfaces_raw_f));
+
     let sem_dir = build_out.join("sem");
     if sem_dir.is_dir() {
         let mut sem_files: Vec<PathBuf> = fs::read_dir(&sem_dir)
@@ -649,17 +730,42 @@ pub fn ingest_build_dir(
                 );
                 let idx = prov_list.len() as u32;
                 prov_list.push(prov);
-                unit_surfaces.push(StoredUnitSurface {
+
+                let sf_row = StoredUnitSurface {
                     idx,
                     law_id,
                     mode_bit,
                     digest_hex: ukey.hex(),
                     text,
-                });
-                unit_payloads.push((ukey.mode_bit, ukey.digest, t.as_bytes().to_vec()));
+                };
+                line_buf.clear();
+                serde_json::to_writer(&mut line_buf, &sf_row).map_err(|e| e.to_string())?;
+                line_buf.push(b'\n');
+                surfaces_hw.write_all(&line_buf).map_err(|e| e.to_string())?;
+
+                total_units_submitted += 1;
+                let pair_key = (ukey.mode_bit, ukey.digest);
+                if !reused_unit_keys.contains(&pair_key) && !new_unit_payloads.contains_key(&pair_key)
+                {
+                    if prev_pack_rd
+                        .as_ref()
+                        .is_some_and(|rd| rd.contains_raw(ukey.mode_bit, &ukey.digest))
+                    {
+                        reused_unit_keys.insert(pair_key);
+                    } else {
+                        new_unit_payloads.insert(pair_key, t.as_bytes().to_vec());
+                    }
+                }
             }
         }
     }
+    let (mut surf_bw, surfaces_sha256) = surfaces_hw.finish();
+    surf_bw.flush().map_err(|e| e.to_string())?;
+    surf_bw
+        .into_inner()
+        .map_err(|e| e.error().to_string())?
+        .sync_all()
+        .map_err(|e| e.to_string())?;
 
     // 수집된 법령명 보강 및 미등록 법령 노드 보충
     for (lid, nm) in &law_names {
@@ -713,31 +819,14 @@ pub fn ingest_build_dir(
     }
 
     let graph = KlawGraph::build(&snap_date, laws_vec, arts_vec, edges);
-    let version = next_generation_version(store_dir);
-    let gen_prefix = format!("v{version}");
-    let pack_stats = write_unit_packfile(
+    let pack_stats = write_unit_packfile_incremental(
         store_dir,
         &gen_prefix,
-        unit_payloads
-            .iter()
-            .map(|(m, d, p)| (*m, *d, p.as_slice())),
+        total_units_submitted,
+        &new_unit_payloads,
+        prev_pack_rd.as_mut(),
+        &reused_unit_keys,
     )?;
-
-    let mut norms_jsonl = Vec::new();
-    for n in &stored_norms {
-        serde_json::to_writer(&mut norms_jsonl, n).map_err(|e| e.to_string())?;
-        norms_jsonl.push(b'\n');
-    }
-    let mut conflicts_jsonl = Vec::new();
-    for c in &stored_conflicts {
-        serde_json::to_writer(&mut conflicts_jsonl, c).map_err(|e| e.to_string())?;
-        conflicts_jsonl.push(b'\n');
-    }
-    let mut surfaces_jsonl = Vec::new();
-    for u in &unit_surfaces {
-        serde_json::to_writer(&mut surfaces_jsonl, u).map_err(|e| e.to_string())?;
-        surfaces_jsonl.push(b'\n');
-    }
 
     commit_generation_full(
         store_dir,
@@ -747,9 +836,304 @@ pub fn ingest_build_dir(
         Some(&prov_list),
         ExtraStoreFiles {
             pack: Some(pack_stats),
-            norms_bytes: Some((stored_norms.len(), &norms_jsonl)),
-            conflicts_bytes: Some((stored_conflicts.len(), &conflicts_jsonl)),
-            unit_surfaces_bytes: Some(&surfaces_jsonl),
+            norms_prewritten: Some(PrewrittenArtifact {
+                file_name: norms_fname,
+                sha256: norms_sha256,
+                count: norms_count,
+            }),
+            norms_search_idx_prewritten: Some(sidx_prewritten),
+            conflicts_prewritten: Some(PrewrittenArtifact {
+                file_name: conflicts_fname,
+                sha256: conflicts_sha256,
+                count: conflicts_count,
+            }),
+            unit_surfaces_prewritten: Some((surfaces_fname, surfaces_sha256)),
+            ..Default::default()
+        },
+    )
+}
+
+/// 여러 하위 스토어(`law`, `ordin/p00..pNN` 등)를 무재압축·스트리밍 방식으로 단일 전역 스토어 세대(`v{N}`)로 병합한다.
+/// 하위 샤드에서 외부 미해석(`ext:...`)으로 남았던 인용 대상이 타 샤드 실법령에 유일하게 존재하면 내부 간선으로 자동 승격한다.
+pub fn merge_sub_stores(
+    sub_stores: &[PathBuf],
+    out_store: &Path,
+    snap_date_override: Option<&str>,
+) -> Result<StoreManifest, String> {
+    let valid_subs: Vec<PathBuf> = sub_stores
+        .iter()
+        .filter(|d| d.join("CURRENT").is_file())
+        .cloned()
+        .collect();
+    if valid_subs.is_empty() {
+        return Err("병합할 유효한 하위 스토어(CURRENT 파일 포함)가 없습니다".into());
+    }
+    fs::create_dir_all(out_store).map_err(|e| e.to_string())?;
+
+    let mut snap_date = snap_date_override
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from)
+        .unwrap_or_default();
+
+    let mut manifest_map: BTreeMap<(String, String, bool), LawManifestRow> = BTreeMap::new();
+    let mut law_map: BTreeMap<String, LawNode> = BTreeMap::new();
+    let mut art_tuples: BTreeSet<(String, u32, u16, u16)> = BTreeSet::new();
+    let mut raw_edges: Vec<EdgeInput> = Vec::new();
+    let mut sub_loaded: Vec<(PathBuf, StoreManifest)> = Vec::with_capacity(valid_subs.len());
+
+    for sd in valid_subs {
+        let (sm, sg) = open_store_fast(&sd)?;
+        if snap_date.is_empty() && !sm.snap_date.is_empty() {
+            snap_date = sm.snap_date.clone();
+        }
+        read_jsonl_for_each(&sd.join(&sm.laws_manifest_file), |v| {
+            let row: LawManifestRow = serde_json::from_value(v).map_err(|e| e.to_string())?;
+            manifest_map.insert((row.law_id.clone(), row.mst.clone(), row.superseded), row);
+            Ok(())
+        })?;
+
+        for l in &sg.laws {
+            law_map
+                .entry(l.law_id.clone())
+                .and_modify(|cur| {
+                    if cur.name == cur.law_id && l.name != l.law_id {
+                        cur.name = l.name.clone();
+                    }
+                    if cur.kind.is_empty() && !l.kind.is_empty() {
+                        cur.kind = l.kind.clone();
+                    }
+                    if cur.effective.is_empty() && !l.effective.is_empty() {
+                        cur.effective = l.effective.clone();
+                    }
+                })
+                .or_insert_with(|| l.clone());
+        }
+        for a in &sg.arts {
+            if let Some(l) = sg.laws.get(a.law_idx as usize) {
+                art_tuples.insert((l.law_id.clone(), a.jo, a.jo_br, a.ord));
+            }
+        }
+        for (u_idx, src_law) in sg.laws.iter().enumerate() {
+            for (v_idx, meta) in sg.cites(u_idx as u32) {
+                let vi = v_idx as usize;
+                if vi < sg.laws.len() {
+                    raw_edges.push(EdgeInput {
+                        src_law: src_law.law_id.clone(),
+                        dst_law: sg.laws[vi].law_id.clone(),
+                        kind: meta.kind,
+                        src_art_jo: meta.src_art_jo,
+                        dst_art_jo: meta.dst_art_jo,
+                        is_external: false,
+                    });
+                } else {
+                    let ext_nm = sg.ext_sentinels[vi - sg.laws.len()].clone();
+                    raw_edges.push(EdgeInput {
+                        src_law: src_law.law_id.clone(),
+                        dst_law: ext_nm,
+                        kind: meta.kind,
+                        src_art_jo: meta.src_art_jo,
+                        dst_art_jo: meta.dst_art_jo,
+                        is_external: true,
+                    });
+                }
+            }
+        }
+        sub_loaded.push((sd, sm));
+    }
+
+    if snap_date.is_empty() {
+        snap_date = "2026-12-14".into();
+    }
+
+    // 샤드 간 외부 미해석 법령명이 전역 법령 테이블에서 유일한 이름으로 존재하면 내부 법령 ID 로 승격
+    let mut name_to_unique_id: HashMap<String, Option<String>> = HashMap::new();
+    for l in law_map.values() {
+        name_to_unique_id
+            .entry(l.name.clone())
+            .and_modify(|slot| *slot = None)
+            .or_insert_with(|| Some(l.law_id.clone()));
+    }
+    for e in &mut raw_edges {
+        if e.is_external {
+            if law_map.contains_key(&e.dst_law) {
+                e.is_external = false;
+            } else if let Some(Some(resolved_id)) = name_to_unique_id.get(&e.dst_law) {
+                if resolved_id != &e.src_law {
+                    e.dst_law = resolved_id.clone();
+                    e.is_external = false;
+                }
+            }
+        }
+    }
+
+    let version = next_generation_version(out_store);
+    let gen_prefix = format!("v{version}");
+
+    // 규범·충돌·프로비넌스·표면 어절 스트리밍 병합 (중복 제거 포함) + 통합 KLWS 역색인 생성
+    let norms_fname = format!("norms.{gen_prefix}.jsonl");
+    let mut norms_hw = HashingWriter::new(BufWriter::with_capacity(
+        1 << 20,
+        File::create(out_store.join(&norms_fname)).map_err(|e| e.to_string())?,
+    ));
+    let mut sidx_builder = NormSearchIndexBuilder::new();
+    let mut seen_norms: HashSet<(String, String)> = HashSet::new();
+    let mut norms_count = 0usize;
+    let mut line_buf = Vec::with_capacity(1024);
+
+    let conflicts_fname = format!("conflicts.{gen_prefix}.jsonl");
+    let mut conflicts_hw = HashingWriter::new(BufWriter::with_capacity(
+        256 * 1024,
+        File::create(out_store.join(&conflicts_fname)).map_err(|e| e.to_string())?,
+    ));
+    let mut seen_conflicts: HashSet<String> = HashSet::new();
+    let mut conflicts_count = 0usize;
+
+    let surfaces_fname = format!("unit_surfaces.{gen_prefix}.jsonl");
+    let mut surfaces_hw = HashingWriter::new(BufWriter::with_capacity(
+        1 << 20,
+        File::create(out_store.join(&surfaces_fname)).map_err(|e| e.to_string())?,
+    ));
+    let mut merged_prov: Vec<Provenance12> = Vec::new();
+    let mut total_units_submitted = 0usize;
+    let mut pack_readers: Vec<UnitPackReader> = Vec::new();
+
+    for (sd, sm) in &sub_loaded {
+        total_units_submitted += sm.total_units_count;
+        if let Some(nf) = &sm.norms_file {
+            let fh = File::open(sd.join(nf)).map_err(|e| e.to_string())?;
+            for ln in BufReader::new(fh).lines() {
+                let ln = ln.map_err(|e| e.to_string())?;
+                let t = ln.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                let sn: StoredNorm = serde_json::from_str(t).map_err(|e| e.to_string())?;
+                if seen_norms.insert((sn.norm_key.clone(), sn.rec_kind.clone())) {
+                    line_buf.clear();
+                    serde_json::to_writer(&mut line_buf, &sn).map_err(|e| e.to_string())?;
+                    line_buf.push(b'\n');
+                    let off = norms_hw.bytes_written();
+                    let len = u32::try_from(line_buf.len()).map_err(|_| "norm > 4GiB")?;
+                    norms_hw.write_all(&line_buf).map_err(|e| e.to_string())?;
+                    sidx_builder.add_norm(off, len, &sn)?;
+                    norms_count += 1;
+                }
+            }
+        }
+        if let Some(cf) = &sm.conflicts_file {
+            let fh = File::open(sd.join(cf)).map_err(|e| e.to_string())?;
+            for ln in BufReader::new(fh).lines() {
+                let ln = ln.map_err(|e| e.to_string())?;
+                let t = ln.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if seen_conflicts.insert(t.to_string()) {
+                    conflicts_hw.write_all(t.as_bytes()).map_err(|e| e.to_string())?;
+                    conflicts_hw.write_all(b"\n").map_err(|e| e.to_string())?;
+                    conflicts_count += 1;
+                }
+            }
+        }
+        if let (Some(pf), Some(uf)) = (&sm.provenance_file, &sm.unit_surfaces_file) {
+            let pbytes = fs::read(sd.join(pf)).map_err(|e| e.to_string())?;
+            let sub_prov = decode_provenance_auto(&pbytes)?;
+            let base_idx = merged_prov.len() as u32;
+            let mut surf_cnt = 0usize;
+            let fh = File::open(sd.join(uf)).map_err(|e| e.to_string())?;
+            for ln in BufReader::new(fh).lines() {
+                let ln = ln.map_err(|e| e.to_string())?;
+                let t = ln.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                let mut sf: StoredUnitSurface =
+                    serde_json::from_str(t).map_err(|e| e.to_string())?;
+                sf.idx = base_idx + (surf_cnt as u32);
+                surf_cnt += 1;
+                line_buf.clear();
+                serde_json::to_writer(&mut line_buf, &sf).map_err(|e| e.to_string())?;
+                line_buf.push(b'\n');
+                surfaces_hw.write_all(&line_buf).map_err(|e| e.to_string())?;
+            }
+            if surf_cnt == sub_prov.len() {
+                merged_prov.extend(sub_prov);
+            }
+        }
+        if let (Some(pk), Some(ix)) = (&sm.units_pack_file, &sm.units_idx_file) {
+            pack_readers.push(UnitPackReader::open(&sd.join(pk), &sd.join(ix))?);
+        }
+    }
+
+    let (mut nbw, norms_sha256) = norms_hw.finish();
+    nbw.flush().map_err(|e| e.to_string())?;
+    nbw.into_inner()
+        .map_err(|e| e.error().to_string())?
+        .sync_all()
+        .map_err(|e| e.to_string())?;
+    let sidx_prewritten = sidx_builder.write_to_store(out_store, &gen_prefix)?;
+
+    let (mut cbw, conflicts_sha256) = conflicts_hw.finish();
+    cbw.flush().map_err(|e| e.to_string())?;
+    cbw.into_inner()
+        .map_err(|e| e.error().to_string())?
+        .sync_all()
+        .map_err(|e| e.to_string())?;
+
+    let (mut sbw, surfaces_sha256) = surfaces_hw.finish();
+    sbw.flush().map_err(|e| e.to_string())?;
+    sbw.into_inner()
+        .map_err(|e| e.error().to_string())?
+        .sync_all()
+        .map_err(|e| e.to_string())?;
+
+    let laws_vec: Vec<LawNode> = law_map.into_values().collect();
+    let temp_idx: HashMap<&str, u32> = laws_vec
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (l.law_id.as_str(), i as u32))
+        .collect();
+    let mut arts_vec = Vec::with_capacity(art_tuples.len());
+    for (lid, jo, jo_br, ord) in art_tuples {
+        if let Some(&lidx) = temp_idx.get(lid.as_str()) {
+            arts_vec.push(ArtNode {
+                law_idx: lidx,
+                jo,
+                jo_br,
+                ord,
+            });
+        }
+    }
+    let graph = KlawGraph::build(&snap_date, laws_vec, arts_vec, raw_edges);
+    let manifest_rows: Vec<LawManifestRow> = manifest_map.into_values().collect();
+    let pack_stats = merge_unit_packfiles(
+        out_store,
+        &gen_prefix,
+        total_units_submitted,
+        &mut pack_readers,
+    )?;
+
+    commit_generation_full(
+        out_store,
+        version,
+        &graph,
+        &manifest_rows,
+        Some(&merged_prov),
+        ExtraStoreFiles {
+            pack: Some(pack_stats),
+            norms_prewritten: Some(PrewrittenArtifact {
+                file_name: norms_fname,
+                sha256: norms_sha256,
+                count: norms_count,
+            }),
+            norms_search_idx_prewritten: Some(sidx_prewritten),
+            conflicts_prewritten: Some(PrewrittenArtifact {
+                file_name: conflicts_fname,
+                sha256: conflicts_sha256,
+                count: conflicts_count,
+            }),
+            unit_surfaces_prewritten: Some((surfaces_fname, surfaces_sha256)),
+            ..Default::default()
         },
     )
 }

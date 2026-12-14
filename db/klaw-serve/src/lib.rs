@@ -91,7 +91,7 @@ pub struct VerifyFinding {
 /// `YYYY-MM-DD` 형식 및 달력 유효성 검증 후 `(year, month, day)` 정수를 반환한다.
 pub fn parse_iso_date(s: &str) -> Result<(i32, u32, u32), String> {
     let b = s.as_bytes();
-    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+    if !s.is_ascii() || b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
         return Err(format!("유효하지 않은 YYYY-MM-DD 날짜 형식: {s}"));
     }
     let y: i32 = s[0..4]
@@ -1528,6 +1528,11 @@ mod tests {
         );
         assert_eq!(
             handle_request(&st, "GET", "/v1/laws/law%3A001?as_of=2026-02-30").status,
+            400
+        );
+        // 멀티바이트 UTF-8 문자가 10바이트 길이를 맞추더라도 패닉 없이 400 을 반환해야 한다
+        assert_eq!(
+            handle_request(&st, "GET", "/v1/laws/law%3A001?as_of=01%EA%B0%8001-01").status,
             400
         );
     }

@@ -3973,6 +3973,43 @@ fn run_full(argv: &[String]) -> i32 {
                 save_status(&steps, "failed");
                 return 1;
             }
+            let active_subs: Vec<String> = sub_dirs
+                .iter()
+                .filter(|d| d.join("CURRENT").is_file())
+                .map(|d| d.to_string_lossy().into_owned())
+                .collect();
+            if !active_subs.is_empty() {
+                let rust_root = Path::new(&exe)
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.parent())
+                    .unwrap_or_else(|| Path::new("rust"));
+                if let Some(sbin) = find_klaw_store_bin(rust_root) {
+                    let mut mcmd: Vec<String> = vec![
+                        "merge".into(),
+                        "--sub-stores".into(),
+                        active_subs.join(","),
+                        "--store".into(),
+                        sd.clone(),
+                    ];
+                    if date.len() == 8 {
+                        mcmd.extend([
+                            "--snap-date".into(),
+                            format!("{}-{}-{}", &date[0..4], &date[4..6], &date[6..8]),
+                        ]);
+                    }
+                    let rc_m = Command::new(&sbin)
+                        .args(&mcmd)
+                        .status()
+                        .map(|s| s.code().unwrap_or(1))
+                        .unwrap_or(1);
+                    if rc_m != 0 {
+                        eprintln!("klaw-build full: klaw-store merge 실패 (exit {rc_m})");
+                        save_status(&steps, "failed");
+                        return 1;
+                    }
+                }
+            }
         }
     }
     save_status(&steps, if rc == 0 { "ok" } else { "failed" });
