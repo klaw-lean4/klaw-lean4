@@ -13,7 +13,7 @@ pub mod total;
 use sha2::{Digest, Sha256};
 
 /// `ksemcheck.VERSION`: sha256(ksem.py + _ksem_fast.c(있으면) + SEM_FORMAT) 앞 16자리
-pub const SEM_FORMAT: &[u8] = b"sem-format-2";
+pub const SEM_FORMAT: &[u8] = b"sem-format-3";
 
 pub fn version_from_dir(ksem_dir: &std::path::Path) -> std::io::Result<String> {
     let mut h = Sha256::new();
