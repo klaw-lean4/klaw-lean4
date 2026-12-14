@@ -2519,7 +2519,7 @@ fn stage_state(b: &mut Build) -> R<bool> {
                 "--store".into(),
                 sd.clone(),
             ];
-            if !b.eff_date.is_empty() && b.eff_date.len() == 8 {
+            if b.eff_date.len() == 8 && b.eff_date.is_ascii() {
                 let iso = format!("{}-{}-{}", &b.eff_date[0..4], &b.eff_date[4..6], &b.eff_date[6..8]);
                 scmd.extend(["--snap-date".into(), iso]);
             }
@@ -4031,7 +4031,7 @@ fn run_full(argv: &[String]) -> i32 {
                         "--store".into(),
                         sd.clone(),
                     ];
-                    if date.len() == 8 {
+                    if date.len() == 8 && date.is_ascii() {
                         mcmd.extend([
                             "--snap-date".into(),
                             format!("{}-{}-{}", &date[0..4], &date[4..6], &date[6..8]),

@@ -255,7 +255,9 @@ fn slice_info_xml_fragment(xml_str: &str) -> Option<&str> {
         let Some(open_pos) = xml_str.find(&open_pat) else {
             continue;
         };
-        let after_name = xml_str.as_bytes().get(open_pos + open_pat.len()).copied()?;
+        let Some(&after_name) = xml_str.as_bytes().get(open_pos + open_pat.len()) else {
+            continue;
+        };
         if !matches!(after_name, b'>' | b' ' | b'\t' | b'\r' | b'\n') {
             continue;
         }
@@ -264,7 +266,9 @@ fn slice_info_xml_fragment(xml_str: &str) -> Option<&str> {
             return None;
         }
         let close_pat = format!("</{tag}>");
-        let rel_close = xml_str[open_pos..].find(&close_pat)?;
+        let Some(rel_close) = xml_str[open_pos..].find(&close_pat) else {
+            continue;
+        };
         let end_pos = open_pos + rel_close + close_pat.len();
         return Some(&xml_str[open_pos..end_pos]);
     }
@@ -538,7 +542,8 @@ pub fn load_directory(
     fetched_on: PgDate,
     limit: usize,
 ) -> Result<Vec<VersionRecord>, String> {
-    let expanded = expand_requested_kinds(kinds);
+    let mut expanded = expand_requested_kinds(kinds);
+    expanded.sort_by_key(|k| canonical_db_kind_and_priority(k).1);
     let mut records = Vec::new();
     for kind in &expanded {
         let mut files = discover_xml_files(raw_dir, kind);

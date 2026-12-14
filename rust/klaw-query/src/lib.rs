@@ -658,7 +658,14 @@ pub fn search_norms_streaming(
     }
     let q_toks = legal_tokens(query);
     let fh = File::open(norms_path).map_err(|e| format!("{}: {e}", norms_path.display()))?;
-    let mut hits = Vec::new();
+    let compact_cap = limit.saturating_mul(8).max(256);
+    let cmp_hit = |a: &SearchHit, b: &SearchHit| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.law_id.cmp(&b.law_id))
+            .then_with(|| a.loc.cmp(&b.loc))
+    };
+    let mut hits = Vec::with_capacity(compact_cap);
     for ln in BufReader::with_capacity(512 * 1024, fh).lines() {
         let ln = ln.map_err(|e| e.to_string())?;
         let t = ln.trim();
@@ -675,14 +682,13 @@ pub fn search_norms_streaming(
                 snippet: h.snippet,
                 score: h.score,
             });
+            if hits.len() >= compact_cap {
+                hits.sort_by(cmp_hit);
+                hits.truncate(limit);
+            }
         }
     }
-    hits.sort_by(|a, b| {
-        b.score
-            .cmp(&a.score)
-            .then_with(|| a.law_id.cmp(&b.law_id))
-            .then_with(|| a.loc.cmp(&b.loc))
-    });
+    hits.sort_by(cmp_hit);
     hits.truncate(limit);
     Ok(hits)
 }

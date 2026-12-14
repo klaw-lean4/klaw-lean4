@@ -99,6 +99,8 @@ fn collect_abbreviations_from_sources(
                 raw_lid.clone()
             } else if let Some(mapped) = bare_to_law_id.get(&bare_id) {
                 mapped.clone()
+            } else if raw_lid.contains(':') {
+                raw_lid.clone()
             } else {
                 format!("법률:{bare_id}")
             };
@@ -1138,9 +1140,15 @@ pub fn merge_sub_stores(
                 line_buf.push(b'\n');
                 surfaces_hw.write_all(&line_buf).map_err(|e| e.to_string())?;
             }
-            if surf_cnt == sub_prov.len() {
-                merged_prov.extend(sub_prov);
+            if surf_cnt != sub_prov.len() {
+                return Err(format!(
+                    "하위 스토어 {}: unit_surfaces 개수({})와 provenance 개수({})가 일치하지 않습니다",
+                    sd.display(),
+                    surf_cnt,
+                    sub_prov.len()
+                ));
             }
+            merged_prov.extend(sub_prov);
         }
         if let (Some(pk), Some(ix)) = (&sm.units_pack_file, &sm.units_idx_file) {
             pack_readers.push(UnitPackReader::open(&sd.join(pk), &sd.join(ix))?);

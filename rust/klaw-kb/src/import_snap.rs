@@ -189,7 +189,7 @@ pub fn import_snapshot_to_cache(
             parse_term_relations(xml, "dlytrmRlt", "").unwrap_or_default()
         });
 
-    let mut article_relations: BTreeSet<ArticleRelation> =
+    let article_relations: BTreeSet<ArticleRelation> =
         par_parse_files(&lstrm_rlt_jo_files, jobs, |_, xml| {
             let mut rels = parse_article_relations(xml, "lstrmRltJo", "").unwrap_or_default();
             for ar in &mut rels {
@@ -199,9 +199,6 @@ pub fn import_snapshot_to_cache(
             }
             rels
         });
-    if article_relations.is_empty() {
-        let _ = &mut article_relations;
-    }
 
     write_sorted_jsonl_atomic(&store.path("lstrm_ai.jsonl"), &legal_terms)?;
     write_sorted_jsonl_atomic(&store.path("dlytrm.jsonl"), &daily_terms)?;
