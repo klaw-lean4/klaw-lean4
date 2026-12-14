@@ -120,7 +120,7 @@ fn gate_accepts_safe_rules_and_rejects_unsafe_relations() {
     let legal_terms = vec![
         LegalTerm {
             term_id: "1".into(),
-            name: "분할".into(),
+            name: "적극".into(),
             homonym: false,
             note: String::new(),
             term_rel_link: String::new(),
@@ -225,10 +225,10 @@ fn gate_accepts_safe_rules_and_rejects_unsafe_relations() {
 
     let failures = vec![
         FailureRecord {
-            text: "주식의 분할 또는 병합".into(),
+            text: "적극 또는 소극의 요건".into(),
             count: 3,
             reason: "itemGrammar".into(),
-            at: "분할".into(),
+            at: "적극".into(),
             tail: String::new(),
             law: "000001".into(),
             art: 1000,
@@ -319,7 +319,7 @@ fn gate_accepts_safe_rules_and_rejects_unsafe_relations() {
     let (table, verdicts) = run_gate(&legal_terms, &relations, &failures, 2);
 
     assert_eq!(table.nouns.len(), 1);
-    assert_eq!(table.nouns[0].noun, "분할");
+    assert_eq!(table.nouns[0].noun, "적극");
     assert_eq!(table.substitutions.len(), 1, "verdicts: {verdicts:?}");
     assert_eq!(table.substitutions[0].find, "쪼개거나");
     assert_eq!(table.substitutions[0].to, "분할");

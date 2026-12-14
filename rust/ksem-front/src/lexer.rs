@@ -7,7 +7,12 @@ use std::sync::LazyLock;
 // ================================================================ 1. clean
 static AMEND: LazyLock<Regex> = LazyLock::new(|| re(concat!(
     r"[<〈＜][ \t]*(?:개[ \t]*정|신[ \t]*설|삭[ \t]*제|전[ \t]*문[ \t]*개[ \t]*정|전[ \t]*부[ \t]*개[ \t]*정|일[ \t]*부[ \t]*개[ \t]*정|타[ \t]*법[ \t]*개[ \t]*정",
-    r"|본[ \t]*조[ \t]*신[ \t]*설|제[ \t]*목[ \t]*개[ \t]*정|종[ \t]*전)[^>〉＞<〈＜]*[>〉＞]")));
+    r"|본[ \t]*조[ \t]*신[ \t]*설|제[ \t]*목[ \t]*개[ \t]*정|종[ \t]*전)[^>〉＞<〈＜]*[>〉＞]",
+    r"|[<〈＜][^>〉＞<〈＜]*\d{4}\.\s*\d{1,2}\.\s*\d{1,2}\.?\s*삭[ \t]*제[ \t]*[>〉＞]",
+    r"|&lt;[ \t]*(?:개[ \t]*정|신[ \t]*설|삭[ \t]*제|전[ \t]*문[ \t]*개[ \t]*정|전[ \t]*부[ \t]*개[ \t]*정|일[ \t]*부[ \t]*개[ \t]*정|타[ \t]*법[ \t]*개[ \t]*정",
+    r"|본[ \t]*조[ \t]*신[ \t]*설|제[ \t]*목[ \t]*개[ \t]*정|종[ \t]*전)[^&]*&gt;",
+    r"|\([ \t]*(?:\d{4}\.\s*\d{1,2}\.\s*\d{1,2}\.?\s*(?:개[ \t]*정|신[ \t]*설|삭[ \t]*제|전[ \t]*문[ \t]*개[ \t]*정|전[ \t]*부[ \t]*개[ \t]*정|일[ \t]*부[ \t]*개[ \t]*정|본[ \t]*조[ \t]*신[ \t]*설)",
+    r"|(?:개[ \t]*정|신[ \t]*설|전[ \t]*문[ \t]*개[ \t]*정|전[ \t]*부[ \t]*개[ \t]*정|일[ \t]*부[ \t]*개[ \t]*정|본[ \t]*조[ \t]*신[ \t]*설)\s+\d{4}\.\s*\d{1,2}\.\s*\d{1,2}\.?)[ \t]*\)")));
 static IMG_TAG: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)<img\b[^>]*>(?:\s*</img>)?|</img\s*>"));
 static HTML_TAG: LazyLock<Regex> = LazyLock::new(|| re(concat!(
     r"(?i)</?(?:br|p|div|span|table|thead|tbody|tr|td|th|sup|sub|font|b|i|u|a|strong|em|center|hr|col|colgroup|caption",
@@ -18,7 +23,7 @@ static FORMULA_PAREN: LazyLock<Regex> = LazyLock::new(|| re(r"\[수식\]\s+\((?!
 static STYLE_TAG: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?is)<style\b[^>]*>.*?</style\s*>|<script\b[^>]*>.*?</script\s*>"));
 pub static FORMULA_ONLY: LazyLock<Regex> = LazyLock::new(|| py::re_full(r"\s*(?:\[수식\]\s*)+[.。,、]?\s*"));
-static BRACKET: LazyLock<Regex> = LazyLock::new(|| re(r"\[(?:본조신설|전문개정|전부개정|일부개정|타법개정|제목개정|종전|시행일|법률|대통령령|헌법불합치|단순위헌|한정위헌)[^\]]*\]"));
+static BRACKET: LazyLock<Regex> = LazyLock::new(|| re(r"\[(?:개정|신설|삭제|본조신설|전문개정|전부개정|일부개정|타법개정|제목개정|종전|시행일|법률|대통령령|헌법불합치|단순위헌|한정위헌)[^\]]*\]"));
 static HEAD: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s*(?:\([^)]*\)\s*|(?=[①-㊿])|$)"));
 static HEAD_BARE: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s+"));
 static PARA_NO: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*[①-⑳㉑-㉟㊱-㊿]\s*"));
@@ -47,6 +52,9 @@ pub fn clean(s: &str, article: bool) -> String {
         s = py::sub(&IMG_TAG, &s, " [수식] ", 0);
         s = py::sub(&HTML_TAG, &s, " ", 0);
         s = py::sub(&FORMULA_PAREN, &s, "[수식](", 0);
+    }
+    if s.contains('&') {
+        s = s.replace("&quot;", "\"").replace("&nbsp;", " ");
     }
     s = py::sub(&AMEND, &s, "", 0);
     s = py::sub(&BRACKET, &s, "", 0);
@@ -90,10 +98,12 @@ static CLAUSE_SPLIT: LazyLock<Regex> =
 /// CLAUSE_END_FIX: 연결 어미를 종결형으로. 모두 `…$` 꼴이라 끝 글자 비교로 옮긴다.
 /// 마지막 `(\S)며$` → `\1다` 는 '며' 앞에 공백 아닌 글자가 있을 때.
 fn clause_end_fix(p: &str) -> String {
-    const FIX: [(&str, &str); 14] = [
+    const FIX: [(&str, &str); 28] = [
         ("하며", "한다"), ("되며", "된다"), ("있으며", "있다"), ("없으며", "없다"), ("이며", "이다"), ("하고", "한다"),
         ("되고", "된다"), ("하되", "한다"), ("되되", "된다"), ("있으나", "있다"), ("없으나", "없다"), ("하나", "한다"),
-        ("되나", "된다"), ("하지만", "한다"),
+        ("되나", "된다"), ("하지만", "한다"), ("이지만", "이다"), ("되지만", "된다"), ("있지만", "있다"), ("없지만", "없다"),
+        ("았지만", "았다"), ("었지만", "었다"), ("였지만", "였다"), ("이었으나", "이었다"), ("였으나", "였다"),
+        ("되었으나", "되었다"), ("하였으나", "하였다"), ("했으나", "했다"), ("았으나", "았다"), ("었으나", "었다"),
     ];
     for (suf, rep) in FIX {
         if let Some(head) = p.strip_suffix(suf) {
@@ -208,8 +218,8 @@ pub fn lex_refs(s: &str, mut arith: Option<&mut Vec<String>>) -> Lexed {
 }
 
 // ================================================================ 4. lex-pred
-const DELEG7: &str = r"(?P<deleg>대통령령|총리령|[가-힣]*부령|부령|[가-힣]*규칙|조례|정관|[가-힣]*고시|[가-힣]*훈령)";
-const DELEG4: &str = r"(?P<deleg>대통령령|총리령|[가-힣]*부령|부령|[가-힣]*규칙|조례|정관)";
+const DELEG7: &str = r"(?:(?:이|같은)\s+)?(?P<deleg>대통령령|총리령|[가-힣]*부령|부령|[가-힣]*규칙|조례|정관|[가-힣]*고시|[가-힣]*훈령)";
+const DELEG4: &str = r"(?:(?:이|같은)\s+)?(?P<deleg>대통령령|총리령|[가-힣]*부령|부령|[가-힣]*규칙|조례|정관)";
 const VG: &str = r"(?P<v>\S*?)";
 
 pub struct PredRule {
@@ -252,6 +262,14 @@ pub static PRED_RX: LazyLock<Vec<PredRule>> = LazyLock::new(|| {
         ("same", r"(?P<v>)(?:와|과)\s*같다$".into(), "DECL"),
         ("same_also", r"또한\s+(?P<v>같)다$".into(), "DECL"),
         ("decl", format!(r"{VG}(?:한다|된다|진다|있다|없다|이다|본다|둔다|따른다|갖는다|가진다|받는다|잃는다|든다|된다|른다|친다|낸다|다)$"), "DECL"),
+        ("order", format!(r"{VG}(?:하라|여라|어라|아라)$"), "OBL"),
+        ("proh_nom", format!(r"{VG}(?:여서는|어서는|아서는|해서는|서는)\s*아니\s*됨$"), "PROH"),
+        ("proh2_nom", format!(r"{VG}(?:하지|되지|받지|두지|지)\s*못함$"), "PROH"),
+        ("obl_nom", format!(r"{VG}(?:여야|어야|아야|해야|야)\s*함$"), "OBL"),
+        ("noperm_nom", format!(r"{VG}(?:ㄹ|을|할|될|볼|줄|를)?\s*수\s*없음$"), "NOPOWER"),
+        ("perm_nom", format!(r"{VG}(?:ㄹ|을|할|될|볼|줄)?\s*수\s*있음$"), "PERM"),
+        ("neg_nom", format!(r"{VG}(?:하지|되지|지)\s*아니함$"), "NEG"),
+        ("decl_nom", format!(r"{VG}(?:위법·부당함|위법함|부당함|적법함|타당함|해당함|인정됨|적용함|준용함|제한됨|금지됨|허용됨|취소함|기각함|각하함|인용함|구함)$"), "DECL"),
     ];
     rules.into_iter().map(|(n, rx, m)| PredRule { name: n, rx: re(&format!(r"\s*{rx}")), mode: m }).collect()
 });
@@ -281,7 +299,7 @@ fn josa_restore(c: &str, pos: usize) -> Option<&str> {
 /// `ksem.lex_pred(clause)`.
 pub fn lex_pred(clause: &str) -> Option<Pred> {
     let c = clause.trim_end_matches([' ', '.']);
-    if c.is_empty() || !c.ends_with('다') {
+    if c.is_empty() || !(c.ends_with('다') || c.ends_with('라') || c.ends_with('함') || c.ends_with('됨') || c.ends_with('음')) {
         return None;
     }
     for r in PRED_RX.iter() {
