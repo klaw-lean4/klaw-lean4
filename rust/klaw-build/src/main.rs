@@ -59,6 +59,7 @@ struct Args {
     parse_cache: Option<String>,
     parse_cache_readonly: bool,
     files_sha: Option<String>,
+    latest_mst: bool,
     cache_dir: Option<String>,
 }
 
@@ -126,6 +127,7 @@ fn parse_args(argv: &[String]) -> Args {
             "--parse-cache" => a.parse_cache = Some(val(&mut i)),
             "--parse-cache-readonly" => a.parse_cache_readonly = true,
             "--files-sha" => a.files_sha = Some(val(&mut i)),
+            "--latest-mst" => a.latest_mst = true,
             "--cache-dir" => a.cache_dir = Some(val(&mut i)),
             s if !s.starts_with('-') && cmd.is_none() => cmd = Some(s.to_string()),
             s => usage_exit(&format!("unrecognized arguments: {s}")),
@@ -797,6 +799,7 @@ struct Build {
     roundtrip_ok: i64,
     bad: Vec<String>,
     dup: Vec<String>,
+    superseded: Vec<String>,
     files_sha256: IndexMap<String, String>,
     nfuture: i64,
     expiry_targets: i64,
@@ -896,7 +899,7 @@ impl Build {
             out: PathBuf::from(&a.out),
             files, ctx_files, part, detc_dirs, detc_files, case_dirs, case_files, trty_dirs, trty_files, eff_date, np_layer, args_sig,
             outputs_ok: false, cur_fsha_pre: None, laws: Vec::new(), roundtrip_checked: 0, roundtrip_ok: 0,
-            bad: Vec::new(), dup: Vec::new(), files_sha256: IndexMap::new(), nfuture: 0,
+            bad: Vec::new(), dup: Vec::new(), superseded: Vec::new(), files_sha256: IndexMap::new(), nfuture: 0,
             expiry_targets: 0, expiry_unmarked: 0, expiry_skipped: std::collections::BTreeMap::new(), expiry_rows: Vec::new(),
             laws_path: None,
             resolve_dir: None, junyong_idx: Vec::new(), nrefs: 0, edges: Vec::new(),
@@ -1243,6 +1246,54 @@ fn stage_parse(b: &mut Build) -> R<bool> {
     let mut lw = Spool::new(laws_path.clone())?;
     let mut seen: HashMap<String, String> = HashMap::new();
     let date = b.a.date.clone();
+    // 1차 스캔 (#386): --latest-mst 모드에서만 경량 메타 구조체로 역직렬화해
+    // 동일 kind:id 중 최신 판본(effective DESC, prom DESC, mst DESC)을 결정적으로 선택한다.
+    let mut best_by_key: HashMap<String, (usize, (String, String, u64, String))> = HashMap::new();
+    if b.a.latest_mst {
+        #[derive(serde::Deserialize)]
+        struct EffClauseMeta {
+            #[serde(default)]
+            prom: Option<Vec<i64>>,
+        }
+        #[derive(serde::Deserialize)]
+        struct LawDedupMeta {
+            #[serde(default)]
+            id: Value,
+            #[serde(default)]
+            kind: Option<String>,
+            #[serde(default)]
+            effective: Option<String>,
+            #[serde(default)]
+            eff_clause: Option<EffClauseMeta>,
+        }
+        for (i, f) in all_files.iter().enumerate() {
+            let Got::Law(k, at, n) = &got[i] else { continue };
+            let Ok(meta) = serde_json::from_slice::<LawDedupMeta>(&read_at(&mut fh[*k as usize], *at, *n)?) else { continue };
+            if !truthy(Some(&meta.id)) {
+                continue;
+            }
+            let id = id_str(&meta.id);
+            let kind = meta.kind.as_deref().unwrap_or("").trim();
+            let dkey = if kind.is_empty() { id } else { format!("{kind}:{id}") };
+            let eff: String = meta.effective.as_deref().unwrap_or("")
+                .chars().filter(|&c| is_dec(c)).collect();
+            let prom = meta.eff_clause
+                .and_then(|ec| ec.prom)
+                .and_then(|a| if a.len() == 3 { Some(format!("{:04}{:02}{:02}", a[0], a[1], a[2])) } else { None })
+                .unwrap_or_default();
+            let mst = Path::new(f).file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let rank = (eff, prom, mst, f.clone());
+            match best_by_key.get(&dkey) {
+                Some((_, prev_rank)) if prev_rank >= &rank => {}
+                _ => {
+                    best_by_key.insert(dkey, (i, rank));
+                }
+            }
+        }
+    }
     for (i, f) in all_files.iter().enumerate() {
         let (mut law, from_miss) = match &got[i] {
             Got::Law(k, at, n) => (serde_json::from_slice::<Value>(&read_at(&mut fh[*k as usize], *at, *n)?).map_err(e("law"))?, *k == 1),
@@ -1279,11 +1330,24 @@ fn stage_parse(b: &mut Build) -> R<bool> {
         let idv = law.get("id").cloned().unwrap_or(Value::Null);
         if truthy(Some(&idv)) {
             let id = id_str(&idv);
-            if let Some(first) = seen.get(&id) {
-                b.dup.push(format!("{f}: 법령ID {id} 중복 (먼저 읽은 {first} 를 쓴다)"));
+            let dkey = dedup_key(&law);
+            if let Some((best_i, best_rank)) = best_by_key.get(&dkey) {
+                if *best_i != i {
+                    let chosen = &all_files[*best_i];
+                    let my_rank = edition_rank(&law, f);
+                    if b.a.latest_mst && (&my_rank.0, &my_rank.1, my_rank.2) != (&best_rank.0, &best_rank.1, best_rank.2) {
+                        b.superseded.push(format!("{f}: {dkey} 구판 제외 (최신 판본 {chosen} 채택)"));
+                    } else {
+                        b.dup.push(format!("{f}: 법령ID {dkey} 중복 ({chosen} 를 쓴다)"));
+                    }
+                    continue;
+                }
+            }
+            if let Some(first) = seen.get(&dkey) {
+                b.dup.push(format!("{f}: 법령ID {dkey} 중복 (먼저 읽은 {first} 를 쓴다)"));
                 continue;
             }
-            seen.insert(id.clone(), f.clone());
+            seen.insert(dkey.clone(), f.clone());
             if !date.is_empty() {
                 if let Some(arts) = law.get_mut("articles").and_then(|x| x.as_array_mut()) {
                     for art in arts.iter_mut() {
@@ -1633,6 +1697,10 @@ fn stage_check(b: &mut Build) -> R<bool> {
     summary.insert("parse_failed_count".into(), json!(b.bad.len()));
     summary.insert("duplicate_skipped".into(), json!(b.dup.iter().take(200).collect::<Vec<_>>()));
     summary.insert("duplicate_skipped_count".into(), json!(b.dup.len()));
+    if !b.superseded.is_empty() {
+        summary.insert("superseded_skipped".into(), json!(b.superseded.iter().take(200).collect::<Vec<_>>()));
+        summary.insert("superseded_skipped_count".into(), json!(b.superseded.len()));
+    }
     summary.insert("refs".into(), json!(b.nrefs));
     summary.insert("future_articles_skipped".into(), json!(b.nfuture));
     let mut skip_m = Map::new();
@@ -2614,6 +2682,89 @@ fn sum_json_numbers(dst: &mut Map<String, Value>, src: &Map<String, Value>) {
     }
 }
 
+fn dedup_key(law: &Value) -> String {
+    let id = id_str(&law["id"]);
+    let kind = law.get("kind").and_then(|x| x.as_str()).unwrap_or("").trim();
+    if kind.is_empty() { id } else { format!("{kind}:{id}") }
+}
+
+fn edition_rank(law: &Value, file: &str) -> (String, String, u64, String) {
+    let eff: String = law.get("effective").and_then(|x| x.as_str()).unwrap_or("")
+        .chars().filter(|&c| is_dec(c)).collect();
+    let prom = law.get("eff_clause")
+        .and_then(|ec| ec.get("prom"))
+        .and_then(|p| p.as_array())
+        .and_then(|a| {
+            if a.len() == 3 {
+                Some(format!("{:04}{:02}{:02}", a[0].as_i64()?, a[1].as_i64()?, a[2].as_i64()?))
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default();
+    let mst = Path::new(file).file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    (eff, prom, mst, file.to_string())
+}
+
+fn round4_val(x: f64) -> Value {
+    let s = format!("{x:.4}");
+    let y: f64 = s.parse().unwrap_or(0.0);
+    serde_json::Number::from_f64(y).map(Value::Number).unwrap_or_else(|| json!(0))
+}
+
+fn sum_json_integers(dst: &mut Map<String, Value>, src: &Map<String, Value>) {
+    for (k, v) in src {
+        if matches!(k.as_str(), "coverage" | "rate") {
+            continue;
+        }
+        match (dst.get_mut(k), v) {
+            (Some(Value::Number(dn)), Value::Number(sn)) => {
+                if let (Some(a), Some(b)) = (dn.as_i64(), sn.as_i64()) {
+                    *dn = serde_json::Number::from(a + b);
+                }
+            }
+            (Some(Value::Object(dm)), Value::Object(sm)) => {
+                sum_json_integers(dm, sm);
+            }
+            (None, _) => {
+                dst.insert(k.clone(), v.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn recompute_coverage_rates(cov: &mut Map<String, Value>) {
+    let units = cov.get("units").and_then(|v| v.as_i64()).unwrap_or(0);
+    let parsed = cov.get("parsed").and_then(|v| v.as_i64()).unwrap_or(0);
+    cov.insert("coverage".into(), if units > 0 { round4_val(parsed as f64 / units as f64) } else { json!(0) });
+    for group_key in ["by_unit", "by_level"] {
+        if let Some(Value::Object(gm)) = cov.get_mut(group_key) {
+            for entry in gm.values_mut() {
+                if let Value::Object(em) = entry {
+                    let ok = em.get("ok").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let fail = em.get("fail").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let tot = ok + fail;
+                    em.insert("rate".into(), if tot > 0 { round4_val(ok as f64 / tot as f64) } else { json!(0) });
+                }
+            }
+        }
+    }
+}
+
+fn summary_articles_total(s: &Value) -> i64 {
+    if let Some(n) = s.get("articles").and_then(|v| v.as_i64()) {
+        return n;
+    }
+    s.get("law_articles")
+        .and_then(|v| v.as_object())
+        .map(|m| m.values().filter_map(|v| v.as_i64()).sum())
+        .unwrap_or(0)
+}
+
 fn merge_summary_object(dst: &mut Map<String, Value>, src: &Map<String, Value>) {
     for (k, v) in src {
         match k.as_str() {
@@ -2637,15 +2788,28 @@ fn merge_summary_object(dst: &mut Map<String, Value>, src: &Map<String, Value>) 
                     dst.insert(k.clone(), v.clone());
                 }
             }
-            "parse_failed" | "duplicate_skipped" => {
+            "parse_failed" | "duplicate_skipped" | "superseded_skipped" => {
                 if let (Some(Value::Array(da)), Value::Array(sa)) = (dst.get_mut(k), v) {
+                    let mut seen: HashSet<String> = da.iter().filter_map(|x| x.as_str().map(String::from)).collect();
                     for item in sa {
                         if da.len() >= 200 {
                             break;
                         }
-                        da.push(item.clone());
+                        if let Some(s) = item.as_str() {
+                            if seen.insert(s.to_string()) {
+                                da.push(item.clone());
+                            }
+                        } else {
+                            da.push(item.clone());
+                        }
                     }
                 } else if !dst.contains_key(k) {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+            "duplicate_skipped_count" | "superseded_skipped_count" => {
+                // 아래 merge_ordin_summaries 에서 중복 제거된 집합 크기로 최종 보정한다.
+                if !dst.contains_key(k) {
                     dst.insert(k.clone(), v.clone());
                 }
             }
@@ -2673,15 +2837,41 @@ fn merge_summary_object(dst: &mut Map<String, Value>, src: &Map<String, Value>) 
 
 fn merge_ordin_summaries(ordin_out: &Path, shard_names: &[String]) -> R<()> {
     let mut sum_merged: Option<Map<String, Value>> = None;
+    let mut dup_unique: HashSet<String> = HashSet::new();
+    let mut sup_unique: HashSet<String> = HashSet::new();
+    let mut dup_max_count: i64 = 0;
+    let mut sup_max_count: i64 = 0;
     for sh in shard_names {
         let p = ordin_out.join(sh).join("summary.json");
         let Ok(Value::Object(obj)) = read_json(&p) else { continue };
+        if let Some(Value::Array(arr)) = obj.get("duplicate_skipped") {
+            for s in arr.iter().filter_map(|x| x.as_str()) {
+                dup_unique.insert(s.to_string());
+            }
+        }
+        if let Some(n) = obj.get("duplicate_skipped_count").and_then(|v| v.as_i64()) {
+            dup_max_count = dup_max_count.max(n);
+        }
+        if let Some(Value::Array(arr)) = obj.get("superseded_skipped") {
+            for s in arr.iter().filter_map(|x| x.as_str()) {
+                sup_unique.insert(s.to_string());
+            }
+        }
+        if let Some(n) = obj.get("superseded_skipped_count").and_then(|v| v.as_i64()) {
+            sup_max_count = sup_max_count.max(n);
+        }
         match &mut sum_merged {
             None => sum_merged = Some(obj),
             Some(acc) => merge_summary_object(acc, &obj),
         }
     }
     if let Some(mut acc) = sum_merged {
+        let dup_cnt = (dup_unique.len() as i64).max(dup_max_count);
+        acc.insert("duplicate_skipped_count".into(), json!(dup_cnt));
+        if !sup_unique.is_empty() || sup_max_count > 0 {
+            let sup_cnt = (sup_unique.len() as i64).max(sup_max_count);
+            acc.insert("superseded_skipped_count".into(), json!(sup_cnt));
+        }
         acc.insert("shards".into(), json!(shard_names));
         write_bytes(&ordin_out.join("summary.json"), &indent1(&Value::Object(acc)))?;
     }
@@ -2692,10 +2882,11 @@ fn merge_ordin_summaries(ordin_out: &Path, shard_names: &[String]) -> R<()> {
         let Ok(Value::Object(obj)) = read_json(&p) else { continue };
         match &mut cov_merged {
             None => cov_merged = Some(obj),
-            Some(acc) => sum_json_numbers(acc, &obj),
+            Some(acc) => sum_json_integers(acc, &obj),
         }
     }
-    if let Some(acc) = cov_merged {
+    if let Some(mut acc) = cov_merged {
+        recompute_coverage_rates(&mut acc);
         write_bytes(&ordin_out.join("coverage.json"), &indent1(&Value::Object(acc)))?;
     }
     Ok(())
@@ -3113,6 +3304,8 @@ fn run_full(argv: &[String]) -> i32 {
                 "--raw".into(), raw_joined,
                 "--out".into(), law_out_s,
                 "--jobs".into(), per_jobs.to_string(),
+                "--incremental".into(),
+                "--latest-mst".into(),
             ];
             if !date_c.is_empty() {
                 args.extend(["--date".into(), date_c]);
@@ -3141,18 +3334,34 @@ fn run_full(argv: &[String]) -> i32 {
     // 2. ordin (자치법규: 단일 또는 지역 샤드 병렬)
     if has_ordin {
         let ord_out = out_p.join("ordin");
+        let ord_deleg_path = if !no_sem {
+            let p = ord_out.join("_law_ordinance_delegations.jsonl");
+            let law_dir_d = raw_dirs[0].clone();
+            let p_c = p.clone();
+            let exe_d = exe.clone();
+            tasks.push(DagTask {
+                name: "ord_deleg".into(),
+                deps: vec![],
+                heavy: false,
+                run: Box::new(move |per_jobs| prepare_ordinance_delegations(&exe_d, &law_dir_d, &p_c, per_jobs.max(1) as usize)),
+            });
+            Some(p.to_string_lossy().into_owned())
+        } else {
+            None
+        };
         if shard_dirs.is_empty() {
             let exe_o = exe.clone();
             let ord_raw = ord_body.to_string_lossy().into_owned();
             let ctx0 = raw_dirs[0].clone();
             let ord_out_s = ord_out.to_string_lossy().into_owned();
             let date_o = date.clone();
+            let ord_deleg_o = ord_deleg_path.clone();
             let ord_cache_dir = cache_dir
                 .as_ref()
                 .map(|d| PathBuf::from(d).join("ordin").to_string_lossy().into_owned());
             tasks.push(DagTask {
                 name: "ordin".into(),
-                deps: vec![],
+                deps: if ord_deleg_o.is_some() { vec!["ord_deleg".into()] } else { vec![] },
                 heavy: true,
                 run: Box::new(move |per_jobs| {
                     let mut args: Vec<String> = vec![
@@ -3162,7 +3371,11 @@ fn run_full(argv: &[String]) -> i32 {
                         "--out".into(), ord_out_s,
                         "--jobs".into(), per_jobs.to_string(),
                         "--incremental".into(),
+                        "--latest-mst".into(),
                     ];
+                    if let Some(od) = ord_deleg_o {
+                        args.extend(["--ordinance-delegations".into(), od]);
+                    }
                     if !date_o.is_empty() {
                         args.extend(["--date".into(), date_o]);
                     }
@@ -3212,6 +3425,7 @@ fn run_full(argv: &[String]) -> i32 {
                 let pc_c = pc_path.clone();
                 let p00_c = p00_state.clone();
                 let date_s = date.clone();
+                let ord_deleg_s = ord_deleg_path.clone();
                 let shard_cache_dir = cache_dir.as_ref().map(|d| {
                     PathBuf::from(d)
                         .join("ordin")
@@ -3220,9 +3434,12 @@ fn run_full(argv: &[String]) -> i32 {
                         .into_owned()
                 });
                 let is_p00 = idx == 0;
+                let mut deps = Vec::new();
+                if !is_p00 { deps.push("ordin_p00".into()); }
+                if ord_deleg_s.is_some() { deps.push("ord_deleg".into()); }
                 tasks.push(DagTask {
                     name: tname.clone(),
-                    deps: if is_p00 { vec![] } else { vec!["ordin_p00".into()] },
+                    deps,
                     heavy: true,
                     run: Box::new(move |per_jobs| {
                         let mut args: Vec<String> = vec![
@@ -3232,8 +3449,12 @@ fn run_full(argv: &[String]) -> i32 {
                             "--out".into(), sout,
                             "--jobs".into(), per_jobs.to_string(),
                             "--incremental".into(),
+                            "--latest-mst".into(),
                             "--parse-cache".into(), pc_c,
                         ];
+                        if let Some(od) = ord_deleg_s {
+                            args.extend(["--ordinance-delegations".into(), od]);
+                        }
                         if let Some(cd) = shard_cache_dir {
                             args.extend(["--cache-dir".into(), cd]);
                         }
@@ -3284,6 +3505,90 @@ fn run_full(argv: &[String]) -> i32 {
     rc
 }
 
+fn prepare_ordinance_delegations(exe: &Path, law_dir: &str, out_jsonl: &Path, jobs: usize) -> i32 {
+    let files = xml_files(law_dir);
+    if files.is_empty() {
+        let _ = write_bytes(out_jsonl, b"");
+        return 0;
+    }
+    let Some(parent) = out_jsonl.parent() else { return 1 };
+    let tmp = parent.join("_ord_deleg_tmp");
+    if let Err(e) = fs::create_dir_all(&tmp) {
+        eprintln!("ord_deleg: create_dir_all: {e}");
+        return 1;
+    }
+    let list_p = tmp.join("list.txt");
+    let list_body: String = files.iter().map(|f| format!("{f}\n")).collect();
+    if let Err(e) = write_bytes(&list_p, list_body.as_bytes()) {
+        eprintln!("ord_deleg: list write: {e}");
+        return 1;
+    }
+    let laws_p = tmp.join("laws.jsonl");
+    let bdir = exe.parent().unwrap_or_else(|| Path::new("."));
+    let xml_bin = bdir.join("klaw-xml");
+    let sem_bin = bdir.join("klaw-sem");
+    let mut child = match Command::new(&xml_bin)
+        .args(["parse", "--list", &list_p.to_string_lossy(), "--jobs", &jobs.max(1).to_string()])
+        .stdout(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("ord_deleg: klaw-xml spawn: {e}");
+            return 1;
+        }
+    };
+    let Some(stdout) = child.stdout.take() else { return 1 };
+    let mut lw = match fs::File::create(&laws_p).map(BufWriter::new) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("ord_deleg: laws.jsonl create: {e}");
+            return 1;
+        }
+    };
+    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        let Ok(row) = serde_json::from_str::<Value>(&line) else { continue };
+        let Some(law) = row.get("law") else { continue };
+        if law.is_null() { continue; }
+        let _ = writeln!(lw, "{law}");
+    }
+    let _ = lw.flush();
+    let st_xml = child.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
+    if st_xml != 0 {
+        eprintln!("ord_deleg: klaw-xml exit {st_xml}");
+        return st_xml;
+    }
+    let st_sem = Command::new(&sem_bin)
+        .args([
+            "--laws", &laws_p.to_string_lossy(),
+            "--out", &tmp.to_string_lossy(),
+            "--ord-deleg-only",
+            "--jobs", &jobs.max(1).to_string(),
+        ])
+        .status()
+        .map(|s| s.code().unwrap_or(1))
+        .unwrap_or(1);
+    if st_sem != 0 {
+        eprintln!("ord_deleg: klaw-sem exit {st_sem}");
+        let _ = fs::remove_dir_all(&tmp);
+        return st_sem;
+    }
+    let produced = tmp.join("ordinance_delegations.jsonl");
+    if produced.exists() {
+        if let Err(e) = fs::rename(&produced, out_jsonl) {
+            if let Err(e2) = fs::copy(&produced, out_jsonl) {
+                eprintln!("ord_deleg: move/copy failed: {e} / {e2}");
+                let _ = fs::remove_dir_all(&tmp);
+                return 1;
+            }
+        }
+    } else {
+        let _ = write_bytes(out_jsonl, b"");
+    }
+    let _ = fs::remove_dir_all(&tmp);
+    0
+}
+
 fn run_summary(argv: &[String]) -> i32 {
     let Some(dir) = argv.first() else {
         eprintln!("usage: klaw-build summary <OUT>");
@@ -3302,8 +3607,9 @@ fn run_summary(argv: &[String]) -> i32 {
     for sub in ["law", "ordin"] {
         let sp = out.join(sub).join("summary.json");
         if let Ok(s) = read_json(&sp) {
-            println!("- `{sub}`: 법령 {}, 조 {}, 참조 {}, 오류 {}",
-                     py_str(&s["laws"]), py_str(&s["articles"]), py_str(&s["refs"]), py_str(&s["faults"]));
+            let articles = summary_articles_total(&s);
+            println!("- `{sub}`: 법령 {}, 조 {articles}, 참조 {}, 오류 {}",
+                     py_str(&s["laws"]), py_str(&s["refs"]), py_str(&s["faults"]));
         }
     }
     0
@@ -3538,6 +3844,89 @@ mod tests {
         assert!(bins.iter().all(|b| !b.is_empty() && b.len() <= 2));
         let total: usize = bins.iter().map(|b| b.len()).sum();
         assert_eq!(total, 5);
+    }
+
+    #[test]
+    fn dedup_key_and_edition_rank_separate_kind_and_pick_latest() {
+        let old_law = json!({
+            "id": "001234",
+            "kind": "법률",
+            "effective": "20240101",
+            "eff_clause": {"prom": [2023, 12, 1]}
+        });
+        let new_law = json!({
+            "id": "001234",
+            "kind": "법률",
+            "effective": "20250101",
+            "eff_clause": {"prom": [2024, 12, 1]}
+        });
+        let admrul = json!({
+            "id": "001234",
+            "kind": "훈령",
+            "effective": "20240101"
+        });
+        assert_eq!(dedup_key(&old_law), "법률:001234");
+        assert_eq!(dedup_key(&admrul), "훈령:001234");
+        assert_ne!(dedup_key(&old_law), dedup_key(&admrul));
+        assert!(edition_rank(&new_law, "/a/200001.xml") > edition_rank(&old_law, "/a/200002.xml"));
+        // 동일 시행일·공포일이면 MST 번호가 큰 쪽이 최신
+        assert!(edition_rank(&old_law, "/a/200002.xml") > edition_rank(&old_law, "/a/200001.xml"));
+    }
+
+    #[test]
+    fn merge_ordin_summaries_recomputes_rates_and_dedups_skipped() {
+        let dir = mk_temp_dir("merge_ordin_rates");
+        fs::create_dir_all(dir.join("p00")).unwrap();
+        fs::create_dir_all(dir.join("p01")).unwrap();
+        let s0 = json!({
+            "laws": 10,
+            "law_articles": {"A": 5, "B": 3},
+            "refs": 4,
+            "faults": 1,
+            "duplicate_skipped": ["dup1", "dup2"],
+            "duplicate_skipped_count": 2
+        });
+        let s1 = json!({
+            "laws": 10,
+            "law_articles": {"C": 7},
+            "refs": 6,
+            "faults": 2,
+            "duplicate_skipped": ["dup1", "dup3"],
+            "duplicate_skipped_count": 2
+        });
+        write_bytes(&dir.join("p00/summary.json"), &indent1(&s0)).unwrap();
+        write_bytes(&dir.join("p01/summary.json"), &indent1(&s1)).unwrap();
+
+        let c0 = json!({
+            "units": 100,
+            "parsed": 90,
+            "coverage": 0.9,
+            "by_unit": {"clause": {"ok": 90, "fail": 10, "rate": 0.9}}
+        });
+        let c1 = json!({
+            "units": 100,
+            "parsed": 80,
+            "coverage": 0.8,
+            "by_unit": {"clause": {"ok": 80, "fail": 20, "rate": 0.8}}
+        });
+        write_bytes(&dir.join("p00/coverage.json"), &indent1(&c0)).unwrap();
+        write_bytes(&dir.join("p01/coverage.json"), &indent1(&c1)).unwrap();
+
+        merge_ordin_summaries(&dir, &["p00".into(), "p01".into()]).unwrap();
+
+        let ms = read_json(&dir.join("summary.json")).unwrap();
+        assert_eq!(ms["duplicate_skipped_count"].as_i64(), Some(3));
+        assert_eq!(ms["duplicate_skipped"].as_array().unwrap().len(), 3);
+        assert_eq!(summary_articles_total(&ms), 15);
+
+        let mc = read_json(&dir.join("coverage.json")).unwrap();
+        assert_eq!(mc["units"].as_i64(), Some(200));
+        assert_eq!(mc["parsed"].as_i64(), Some(170));
+        let cov = mc["coverage"].as_f64().unwrap();
+        assert!((cov - 0.85).abs() < 1e-6 && cov <= 1.0);
+        let rate = mc["by_unit"]["clause"]["rate"].as_f64().unwrap();
+        assert!((rate - 0.85).abs() < 1e-6 && rate <= 1.0);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
