@@ -845,6 +845,7 @@ fn find_klaw_store_bin(rust_root: &Path) -> Option<PathBuf> {
         rust_root.join("klaw-store").join("target").join("release").join(&exe_name),
         rust_root.join("target").join("release").join(&exe_name),
         rust_root.join("klaw-store").join("target").join("debug").join(&exe_name),
+        rust_root.join("target").join("debug").join(&exe_name),
     ] {
         if is_exec(&cand) {
             return Some(cand);
@@ -2444,13 +2445,15 @@ fn stage_state(b: &mut Build) -> R<bool> {
         fs::create_dir_all(sdir).map_err(e("mkdir store"))?;
         if let Some(rp) = &b.refs_checked {
             if rp.is_file() {
-                let _ = fs::copy(rp, sdir.join("_refs_checked.jsonl"));
+                fs::copy(rp, sdir.join("_refs_checked.jsonl"))
+                    .map_err(e("copy _refs_checked.jsonl"))?;
             }
         }
         if let Some(rd) = &b.resolve_dir {
             let jp = rd.join("junyong.jsonl");
             if jp.is_file() {
-                let _ = fs::copy(&jp, sdir.join("_junyong.jsonl"));
+                fs::copy(&jp, sdir.join("_junyong.jsonl"))
+                    .map_err(e("copy _junyong.jsonl"))?;
             }
         }
         if let Some(sbin) = find_klaw_store_bin(&b.env.rust_root) {
@@ -2471,6 +2474,11 @@ fn stage_state(b: &mut Build) -> R<bool> {
             if !out_msg.trim().is_empty() {
                 println!("[store] {}", out_msg.trim());
             }
+        } else {
+            eprintln!(
+                "[store] WARN: klaw-store binary not found under {}; skipping ingest",
+                b.env.rust_root.display()
+            );
         }
     }
     Ok(false)

@@ -443,4 +443,116 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn deterministic_double_commit_identical_sha256() {
+        let base = std::env::temp_dir().join(format!("klaw_store_det_{}", std::process::id()));
+        let d1 = base.join("s1");
+        let d2 = base.join("s2");
+        let _ = fs::remove_dir_all(&base);
+
+        let laws = vec![LawNode {
+            law_id: "법률:001".into(),
+            name: "결정성법".into(),
+            kind: "법률".into(),
+            mst: "100".into(),
+            effective: "20260101".into(),
+        }];
+        let edges = vec![EdgeInput {
+            src_law: "법률:001".into(),
+            dst_law: "외부법".into(),
+            kind: EdgeKind::Cite,
+            src_art_jo: 1,
+            dst_art_jo: 0,
+            is_external: true,
+        }];
+        let g = KlawGraph::build("2026-12-14", laws, vec![], edges);
+        let rows = vec![LawManifestRow {
+            kind: "법률".into(),
+            bare_id: "001".into(),
+            law_id: "법률:001".into(),
+            mst: "법률:100".into(),
+            effective: "20260101".into(),
+            promulgated: "20251201".into(),
+            sha256: "abc".into(),
+            ordin_shard: None,
+            superseded: false,
+        }];
+        let prov = vec![Provenance12::pack(0x3, true, false, false, false, 0, 1, 1, 0)];
+
+        let m1 = commit_generation(&d1, 1, &g, &rows, Some(&prov)).unwrap();
+        let m2 = commit_generation(&d2, 1, &g, &rows, Some(&prov)).unwrap();
+        assert_eq!(m1.graph_sha256, m2.graph_sha256);
+        assert_eq!(m1.provenance_sha256, m2.provenance_sha256);
+        assert_eq!(
+            sha256_file_streaming(&d1.join(&m1.graph_file)).unwrap(),
+            sha256_file_streaming(&d2.join(&m2.graph_file)).unwrap()
+        );
+        assert_eq!(
+            sha256_file_streaming(&d1.join(m1.provenance_file.as_deref().unwrap())).unwrap(),
+            sha256_file_streaming(&d2.join(m2.provenance_file.as_deref().unwrap())).unwrap()
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn concurrent_32_readers_during_atomic_generation_commit() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let dir = std::env::temp_dir().join(format!("klaw_store_conc32_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let make_graph = |ver: u32| {
+            let laws = vec![LawNode {
+                law_id: format!("법률:{ver:03}"),
+                name: format!("동시성법v{ver}"),
+                kind: "법률".into(),
+                mst: format!("{ver}00"),
+                effective: "20260101".into(),
+            }];
+            KlawGraph::build("2026-12-14", laws, vec![], vec![])
+        };
+        let make_rows = |ver: u32| {
+            vec![LawManifestRow {
+                kind: "법률".into(),
+                bare_id: format!("{ver:03}"),
+                law_id: format!("법률:{ver:03}"),
+                mst: format!("법률:{ver}00"),
+                effective: "20260101".into(),
+                promulgated: "20251201".into(),
+                sha256: format!("sha_{ver}"),
+                ordin_shard: None,
+                superseded: false,
+            }]
+        };
+
+        commit_generation(&dir, 1, &make_graph(1), &make_rows(1), None).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut handles = Vec::with_capacity(32);
+        for _ in 0..32 {
+            let d = dir.clone();
+            let s = Arc::clone(&stop);
+            handles.push(std::thread::spawn(move || {
+                while !s.load(Ordering::Relaxed) {
+                    let (m, _) = verify_store(&d).expect("verify_store must succeed under concurrent commit");
+                    assert!(m.version == 1 || m.version == 2);
+                }
+            }));
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        commit_generation(&dir, 2, &make_graph(2), &make_rows(2), None).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        stop.store(true, Ordering::Relaxed);
+
+        for h in handles {
+            h.join().expect("reader thread panicked");
+        }
+        let (final_m, _) = verify_store(&dir).unwrap();
+        assert_eq!(final_m.version, 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
