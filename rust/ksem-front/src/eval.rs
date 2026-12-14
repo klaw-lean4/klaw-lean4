@@ -568,6 +568,7 @@ impl Eval<'_> {
         match self.t.op[ri] {
             OP_EMPTY => Some(self.st.empty),
             OP_ID1 => Some(if n == 1 { ks[0] } else { kids }),
+            OP_ID2 => Some(ks[1]),
             OP_TAG1 => {
                 if n < 1 { None } else { let t = k.rule_tag[ri].unwrap(); Some(self.st.tup(&[t, ks[0]])) }
             }
@@ -676,7 +677,7 @@ impl Eval<'_> {
                     Some(self.st.tup(&[k.adv, s?]))
                 }
             }
-            OP_ADV_INS_L | OP_ADV_NP_L => {
+            OP_ADV_INS_L | OP_ADV_NP_L | OP_ADV_DAT_L => {
                 if n < 3 {
                     None
                 } else {
@@ -686,6 +687,9 @@ impl Eval<'_> {
                     let ok = np_str(self.st, k, &mut sb, ks[0], true) && {
                         if self.t.op[ri] == OP_ADV_INS_L {
                             let j = josa_for(k, k.ins, &sb);
+                            sb.push_str(j);
+                        } else if self.t.op[ri] == OP_ADV_DAT_L {
+                            let j = josa_for(k, k.dat, &sb);
                             sb.push_str(j);
                         }
                         sb.push(' ');
@@ -699,10 +703,39 @@ impl Eval<'_> {
                     Some(self.st.tup(&[k.adv, s?]))
                 }
             }
-            OP_ADV_INS_R => {
+            OP_ADV_DAT_INS | OP_ADV_INS_DAT => {
                 if n < 3 {
                     None
                 } else {
+                    let (j1, j2) = if self.t.op[ri] == OP_ADV_DAT_INS { (k.dat, k.ins) } else { (k.ins, k.dat) };
+                    let mut sb = std::mem::take(&mut self.sbuf);
+                    sb.clear();
+                    let ok = np_str(self.st, k, &mut sb, ks[0], true) && {
+                        let j = josa_for(k, j1, &sb);
+                        sb.push_str(j);
+                        sb.push(' ');
+                        self.st.put_str(&mut sb, ks[1], true)
+                    } && {
+                        sb.push(' ');
+                        let s0 = sb.len();
+                        if np_str(self.st, k, &mut sb, ks[2], true) {
+                            let j = josa_for(k, j2, &sb[s0..]);
+                            sb.push_str(j);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    let s = if ok { Some(self.st.s(&sb)) } else { None };
+                    self.sbuf = sb;
+                    Some(self.st.tup(&[k.adv, s?]))
+                }
+            }
+            OP_ADV_INS_R | OP_ADV_DAT_R => {
+                if n < 3 {
+                    None
+                } else {
+                    let jkind = if self.t.op[ri] == OP_ADV_INS_R { k.ins } else { k.dat };
                     let a = self.st.elems(ks[0]).and_then(|e| e.get(1).copied())?;
                     let mut sb = std::mem::take(&mut self.sbuf);
                     sb.clear();
@@ -713,7 +746,7 @@ impl Eval<'_> {
                         sb.push(' ');
                         let s0 = sb.len();
                         if np_str(self.st, k, &mut sb, ks[2], true) {
-                            let j = josa_for(k, k.ins, &sb[s0..]);
+                            let j = josa_for(k, jkind, &sb[s0..]);
                             sb.push_str(j);
                             true
                         } else {

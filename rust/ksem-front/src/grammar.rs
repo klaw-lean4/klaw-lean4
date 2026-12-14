@@ -11,10 +11,11 @@ const NOUN_NA: &[&str] = &["하나", "어느하나", "이와"];
 const CONVW: &[&str] = &["따라", "의하여", "관하여", "대하여", "위하여", "통하여", "거쳐", "갈음하여", "포함하여", "따라서", "없이",
     "이내에", "협의하여", "받아", "얻어", "의거하여", "기초하여", "근거하여", "이외에", "외에", "내에", "후에", "전에",
     "전까지", "이후에", "동안", "동안에", "사이에", "범위에서", "범위에서는", "한하여", "한정하여", "비추어", "불과하고",
-    "대해서는", "대하여는", "관하여는", "관해서는", "의하여는", "따라서는", "있어서는", "있어서"];
+    "대해서는", "대하여는", "관하여는", "관해서는", "의하여는", "따라서는", "있어서는", "있어서", "벗어나", "지나"];
 const ADVW: &[&str] = &["즉시", "미리", "지체", "함께", "별도로", "따로", "직접", "다시", "각각", "모두", "같이", "매년", "매월", "매일",
     "지체없이", "지체 없이", "반드시", "우선", "우선적으로", "최대한", "성실히", "공정하게", "신속히", "신속하게", "또한",
-    "다만", "다시", "이미", "계속", "계속하여", "특히", "항상", "수시로", "정기적으로", "적극", "적극적으로", "서로", "상호"];
+    "다만", "다시", "이미", "계속", "계속하여", "특히", "항상", "수시로", "정기적으로", "적극", "적극적으로", "서로", "상호",
+    "언제나", "그러나", "그러므로"];
 const DETW: &[&str] = &["그", "이", "각", "해당", "모든", "어느", "다음", "당해", "동", "본", "매", "전", "위", "아래", "같은", "다른", "기타"];
 const ADNW: &[&str] = &["따른", "의한", "관한", "대한", "위한", "해당하는", "규정된", "정하는", "정한", "새로운", "필요한", "일정한", "적합한", "정당한", "상당한", "현저한", "중대한"];
 const ADNW_EXACT: &[&str] = &["한", "할", "된", "될", "인", "하는", "되는", "받은", "있는", "없는"];
@@ -50,7 +51,7 @@ fn one(tag: &'static str, w: &str) -> Vec<(&'static str, String)> {
 
 /// `ksem._compute_tags(w)`: (품사, 어간) 후보를 (품사, 어간) 순으로 정렬해 돌려준다.
 pub fn compute_tags(w: &str) -> Vec<(&'static str, String)> {
-    if w == "또한" {
+    if w == "또한" || w == "그리고" {
         return vec![("ADVW", w.to_string()), ("CONJW", w.to_string())];
     }
     if CONJW.contains(&w) {
@@ -74,7 +75,7 @@ pub fn compute_tags(w: &str) -> Vec<(&'static str, String)> {
     if w == "각" {
         return vec![("ADVW", w.to_string()), ("DET", w.to_string())];
     }
-    if matches!(w, "전" | "기타") {
+    if matches!(w, "전" | "기타" | "아래" | "위" | "이" | "그" | "본") {
         return vec![("DET", w.to_string()), ("N", w.to_string())];
     }
     if DETW.contains(&w) {
@@ -163,7 +164,11 @@ fn rules() -> Vec<Rl> {
         }
         r(&np, &["NP_CONJN", &np], "np_conj2");
         r(&np, &["NP_CONJNO", &np], "np_conj2o");
+        r(&np, &["NP_CONJNO", "CONJW", &np], "np_conj");
     }
+    r("NP_GEN", &["NP_DAT_H", "CONJW", "NP_GEN"], "np_conj");
+    r("NP_OBJ", &["NP_DAT_H", "CONJW", "NP_OBJ"], "np_conj");
+    r("NP_B", &["NP_DAT_H", "CONJW", "NP_B"], "np_conj");
     r("Pre", &[], "empty");
     r("Pre", &["Pre", "NP_GEN"], "pre_gen");
     r("Pre", &["Pre", "RelCl"], "pre_rel");
@@ -186,9 +191,15 @@ fn rules() -> Vec<Rl> {
     r("Adv", &["RelCl", "CONVW"], "adv_rel");
     r("Adv", &["Adv0", "CONJW", "Adv"], "adv_conj");
     r("Adv", &["Adv0", "CONJW", "ADVW"], "adv_conj");
+    r("Adv", &["Adv0", "CONJW", "RelCl"], "adv_conj");
     r("Adv", &["NP_INS_H", "CONJW", "Adv"], "adv_ins_l");
     r("Adv", &["NP_INS_H", "CONJW", "ADVW"], "adv_ins_l");
+    r("Adv", &["NP_DAT_H", "CONJW", "Adv"], "adv_dat_l");
+    r("Adv", &["NP_DAT_H", "CONJW", "ADVW"], "adv_dat_l");
+    r("Adv", &["NP_DAT_H", "CONJW", "NP_INS"], "adv_dat_ins");
+    r("Adv", &["NP_INS_H", "CONJW", "NP_DAT"], "adv_ins_dat");
     r("Adv", &["Adv0", "CONJW", "NP_INS"], "adv_ins_r");
+    r("Adv", &["Adv0", "CONJW", "NP_DAT"], "adv_dat_r");
     r("Adv", &["NP_B", "CONJW", "ADVW"], "adv_np_l");
     r("Adv", &["NP_B", "CONJW", "Adv"], "adv_np_l");
     r("Elems", &[], "empty");
@@ -211,9 +222,12 @@ fn rules() -> Vec<Rl> {
     r("Cond", &["Args", "CONDV"], "condv");
     r("Cond", &["Cond0", "CONJW", "Cond"], "cond_conj");
     r("Cond", &["Adv0", "CONJW", "Cond"], "cond_conj");
+    r("Cond", &["NP_B", "CONJW", "Cond"], "cond_conj");
+    r("Cond", &["NP_INS_H", "CONJW", "Cond"], "cond_conj");
     r("Exc", &["Args", "EXCW"], "exc");
     r("Exc", &["RelCl", "EXCW"], "exc_rel");
     r("S", &["Elems"], "sentence");
+    r("S", &["CONJW", "Elems"], "sentence_conjw");
     r("ITEM", &["NP_B"], "item_np");
     r("ITEM", &["Cond"], "item_cond");
     r("ITEM", &["Elems"], "item_elems");
@@ -240,11 +254,17 @@ pub const OP_ADV_INS_L: u8 = 15;
 pub const OP_ADV_INS_R: u8 = 16;
 pub const OP_COND_CONJ: u8 = 17;
 pub const OP_ADV_NP_L: u8 = 18;
+pub const OP_ADV_DAT_L: u8 = 19;
+pub const OP_ADV_DAT_R: u8 = 20;
+pub const OP_ADV_DAT_INS: u8 = 21;
+pub const OP_ADV_INS_DAT: u8 = 22;
+pub const OP_ID2: u8 = 23;
 
 fn sem_op_and_tag(name: &str) -> (u8, Option<String>) {
     match name {
         "empty" => (OP_EMPTY, None),
         "seq" | "id" | "id_elem" | "adv_elem" | "sentence" => (OP_ID1, None),
+        "sentence_conjw" => (OP_ID2, None),
         _ if name.starts_with("arg_") => (OP_TAG1, Some(name[4..].to_string())),
         "advw" | "advw_elem" | "relcl_elem" => (OP_TAG1, Some("ADV".into())),
         "subj" | "nom" | "obj" | "dat" | "ins" | "bare" | "com" | "cond" => (OP_TAG1, Some(name.to_uppercase())),
@@ -266,6 +286,10 @@ fn sem_op_and_tag(name: &str) -> (u8, Option<String>) {
         "adv_conj" => (OP_ADV_CONJ, None),
         "adv_ins_l" => (OP_ADV_INS_L, None),
         "adv_ins_r" => (OP_ADV_INS_R, None),
+        "adv_dat_l" => (OP_ADV_DAT_L, None),
+        "adv_dat_r" => (OP_ADV_DAT_R, None),
+        "adv_dat_ins" => (OP_ADV_DAT_INS, None),
+        "adv_ins_dat" => (OP_ADV_INS_DAT, None),
         "cond_conj" => (OP_COND_CONJ, None),
         "adv_np_l" => (OP_ADV_NP_L, None),
         _ => panic!("의미 함수 없음: {name}"),
@@ -275,7 +299,8 @@ fn sem_op_and_tag(name: &str) -> (u8, Option<String>) {
 fn rule_cost(sem: &str) -> i32 {
     match sem {
         "bare" | "relcl_elem" => 2,
-        "advw_elem" | "subj" | "nom" | "obj" | "dat" | "ins" | "com" | "adv_elem" | "id_elem" | "arg_B" | "cond_conj" | "adv_np_l" => 1,
+        "advw_elem" | "subj" | "nom" | "obj" | "dat" | "ins" | "com" | "adv_elem" | "id_elem" | "arg_B" | "cond_conj"
+        | "adv_np_l" | "adv_dat_l" | "adv_dat_r" | "adv_dat_ins" | "adv_ins_dat" => 1,
         _ => 0,
     }
 }
@@ -326,10 +351,11 @@ fn build() -> Tables {
     };
     let els = Some(sym_id["Elems"]);
     let args = Some(sym_id["Args"]);
-    let tmp = Grammar::new(all.len(), nt_mask, null_mask, mk(&|_| 0), els, args, Limits::default()).expect("문법");
+    let limits = Limits { max_len: 128, ..Limits::default() };
+    let tmp = Grammar::new(all.len(), nt_mask, null_mask, mk(&|_| 0), els, args, limits).expect("문법");
     let sr = ksem_earley::sym_req(&tmp);
     let grammar = Grammar::new(all.len(), nt_mask, null_mask,
-        mk(&|r| r.rhs.iter().fold(0u64, |a, x| a | sr[sym_id[x]])), els, args, Limits::default()).expect("문법");
+        mk(&|r| r.rhs.iter().fold(0u64, |a, x| a | sr[sym_id[x]])), els, args, limits).expect("문법");
     let mut cost = vec![];
     let mut op = vec![];
     let mut tag = vec![];
