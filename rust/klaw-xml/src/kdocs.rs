@@ -125,6 +125,13 @@ struct Rx {
     trty_sub: Regex,
     fam_tail: Regex,
     fam_space: Regex,
+    decc_head_start: Regex,
+    decc_result: Regex,
+    decc_upper_org: Regex,
+    decc_date_end: Regex,
+    case_party_head: Regex,
+    detc_party_tail: Regex,
+    case_addr_line: Regex,
 }
 
 fn rx() -> &'static Rx {
@@ -151,10 +158,17 @@ fn rx() -> &'static Rx {
         split_branch: Regex::new(r"(제\s?\d+조의)\s+(\d{1,2}(?:제\d|\s?(?:에|및|와|의|ㆍ|·|,|\))))").unwrap(),
         trty_art: Regex::new(r"(?m)^[ \t]*제\s*(\d{1,3})\s*조(?:의\s*(\d{1,2}))?(?:\s*\[[^\]]*\]|\s*\([^)]*\))?[ \t]*").unwrap(),
         trty_para: Regex::new(r"(?m)^[ \t]*(\d{1,2})\.\s+").unwrap(),
-        trty_item: Regex::new(r"(?m)^[ \t]*([가-하])\.\s+").unwrap(),
-        trty_sub: Regex::new(r"(?m)^[ \t]*\((\d{1,2})\)\s+").unwrap(),
+        trty_item: Regex::new(r"(?m)^[ \t]*(?:[가-하]\.|\([a-z가-하]\)|\(\d{1,2}\)|[a-z]\))\s+").unwrap(),
+        trty_sub: Regex::new(r"(?m)^[ \t]*\((\d{1,2}|[ivx]{1,4})\)\s+").unwrap(),
         fam_tail: Regex::new(r"(?:시행령|시행규칙)$").unwrap(),
         fam_space: Regex::new(r"\s+").unwrap(),
+        decc_head_start: Regex::new(r"^(?:사\s*건\s*명|사\s*건\s*번\s*호|사\s*건)\s+").unwrap(),
+        decc_result: Regex::new(r"재결결과\s+(?:일부\s*인용|각하[·ㆍ/]기각|기각|인용|각하|취하|기타|각하·인용)(?:\s+|$)").unwrap(),
+        decc_upper_org: Regex::new(r"(?:직근상급기관|처분청|피청구인)\s+\S+\s+").unwrap(),
+        decc_date_end: Regex::new(r"재결일자\s+\d{4}[-.]\s*\d{1,2}[-.]\s*\d{1,2}\.?(?:\s+|$)").unwrap(),
+        case_party_head: Regex::new(r"^(?:청\s*구\s*인|피\s*청\s*구\s*인|대\s*리\s*인|선정대표자|제청법원|제청신청인|참\s*가\s*인|재결일자)(?:\s|:|$)").unwrap(),
+        detc_party_tail: Regex::new(r"(?:\.\s+|\n)\s*(?:청\s*구\s*인|제청법원|제청신청인)(?:\s|:)").unwrap(),
+        case_addr_line: Regex::new(r"(?:서울특별시|부산광역시|대구광역시|인천광역시|광주광역시|대전광역시|울산광역시|세종특별자치시|경기도|강원도|강원특별자치도|충청북도|충청남도|전라북도|전북특별자치도|전라남도|경상북도|경상남도|제주특별자치도)\s+\S+").unwrap(),
     })
 }
 
@@ -411,6 +425,116 @@ fn base_doc_law(path: &str, sha256: String, doc: &str) -> Law {
     }
 }
 
+/// 판결·결정·재결 블록에서 비규범 사건표/당사자 인적사항 헤더를 제거한다.
+fn has_pred_end(s: &str) -> bool {
+    let t = s.trim_end_matches([' ', '.', '"', '\'', '”', '’', '」', '』']);
+    t.ends_with('다') || t.ends_with('라') || t.ends_with('함') || t.ends_with('됨') || t.ends_with('음') || t.ends_with('임') || t.ends_with("사례")
+}
+
+fn clean_case_blocks(kind: &str, raw_blocks: Vec<String>) -> Vec<String> {
+    let r = rx();
+    let mut out = Vec::with_capacity(raw_blocks.len());
+    for blk in raw_blocks {
+        let mut s = blk.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if kind == "decc" && r.decc_head_start.is_match(s) {
+            if let Some(m) = r.decc_result.find(s) {
+                s = s[m.end()..].trim();
+                if r.decc_head_start.is_match(s) {
+                    if let Some(m2) = r.decc_upper_org.find_iter(s).last() {
+                        s = s[m2.end()..].trim();
+                    }
+                }
+            } else if let Some(m) = r.decc_date_end.find(s) {
+                s = s[m.end()..].trim();
+            } else if !has_pred_end(s) {
+                continue;
+            }
+        }
+        if s.is_empty() {
+            continue;
+        }
+        if kind == "detc" {
+            if let Some(m) = r.detc_party_tail.find(s) {
+                let tail = s[m.start() + 1..].trim();
+                if !has_pred_end(tail) {
+                    s = s[..m.start() + 1].trim();
+                }
+            }
+        }
+        if s.is_empty() {
+            continue;
+        }
+        if (kind == "decc" || kind == "detc") && !has_pred_end(s) {
+            if r.case_party_head.is_match(s) || (r.case_addr_line.is_match(s) && s.split_whitespace().count() <= 20) {
+                continue;
+            }
+        }
+        out.push(s.to_string());
+    }
+    out
+}
+
+fn is_trty_heading(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t.split_whitespace().count() > 12 {
+        return false;
+    }
+    if t.ends_with('.') || t.ends_with('。') || has_pred_end(t) || t.ends_with(" 것") {
+        return false;
+    }
+    true
+}
+
+fn parse_trty_items(pchunk: &str, it_matches: &[regex::Captures<'_>], r: &Rx) -> (String, Vec<Item>) {
+    let head = pchunk[..it_matches[0].get(0).unwrap().start()]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut its = Vec::new();
+    for k in 0..it_matches.len() {
+        let im = it_matches[k].get(0).unwrap();
+        let i_end = if k + 1 < it_matches.len() {
+            it_matches[k + 1].get(0).unwrap().start()
+        } else {
+            pchunk.len()
+        };
+        let ichunk = pchunk[im.end()..i_end].trim();
+        let sub_matches: Vec<_> = r.trty_sub.captures_iter(ichunk).collect();
+        let (itext, subs) = if sub_matches.is_empty() {
+            (ichunk.split_whitespace().collect::<Vec<_>>().join(" "), vec![])
+        } else {
+            let ihead = ichunk[..sub_matches[0].get(0).unwrap().start()]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut sbs = Vec::new();
+            for l in 0..sub_matches.len() {
+                let sm = sub_matches[l].get(0).unwrap();
+                let s_end = if l + 1 < sub_matches.len() {
+                    sub_matches[l + 1].get(0).unwrap().start()
+                } else {
+                    ichunk.len()
+                };
+                let stext = ichunk[sm.end()..s_end]
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                sbs.push(Sub { no: Int::Small((l + 1) as i64), text: stext });
+            }
+            (ihead, sbs)
+        };
+        its.push(Item {
+            no: Int::Small(((k + 1) as i64) * 1000),
+            text: itext,
+            subs,
+        });
+    }
+    (head, its)
+}
+
 fn parse_case(kind: &str, root: Node, path: &str, sha: String) -> Option<Law> {
     let spec = case_spec(kind)?;
     let did = tag_text_joined(root, spec.id_tag).trim().to_string();
@@ -424,14 +548,20 @@ fn parse_case(kind: &str, root: Node, path: &str, sha: String) -> Option<Law> {
     for &(tag, sec_name) in spec.secs {
         let t = plain_style(&plain(&tag_text_joined(root, tag)));
         if !t.trim().is_empty() {
-            arts.push(make_section(sec_name, blocks(&t), 0, String::new(), false));
+            let blks = clean_case_blocks(kind, blocks(&t));
+            if !blks.is_empty() {
+                arts.push(make_section(sec_name, blks, 0, String::new(), false));
+            }
         }
     }
     if let Some(whole_tag) = spec.whole {
         let full = plain(&tag_text_joined(root, whole_tag));
         let j = jumun(&full);
         if !j.is_empty() {
-            arts.push(make_section("주문", blocks(&j), 0, String::new(), false));
+            let jblks = clean_case_blocks(kind, blocks(&j));
+            if !jblks.is_empty() {
+                arts.push(make_section("주문", jblks, 0, String::new(), false));
+            }
         } else if !full.trim().is_empty() {
             *st.entry("noOrder".to_string()).or_insert(0) += 1;
         }
@@ -528,13 +658,29 @@ fn parse_trty_articles(raw_body: &str) -> (Vec<Art>, bool) {
         let mut paras = Vec::new();
         let p_matches: Vec<_> = r.trty_para.captures_iter(chunk).collect();
         if p_matches.is_empty() {
-            let flat = chunk.split_whitespace().collect::<Vec<_>>().join(" ");
+            let mut lines = chunk.lines().map(str::trim).filter(|l| !l.is_empty());
+            let first = lines.next().unwrap_or("");
+            let rest_str = lines.collect::<Vec<_>>().join("\n");
+            let (title, body_part) = if !rest_str.is_empty() && is_trty_heading(first) {
+                (first.to_string(), rest_str)
+            } else if rest_str.is_empty() && is_trty_heading(first) {
+                (first.to_string(), String::new())
+            } else {
+                (String::new(), chunk.to_string())
+            };
+            let it_matches: Vec<_> = r.trty_item.captures_iter(&body_part).collect();
+            let (art_text, art_paras) = if it_matches.is_empty() {
+                (body_part.split_whitespace().collect::<Vec<_>>().join(" "), vec![])
+            } else {
+                let (head, its) = parse_trty_items(&body_part, &it_matches, r);
+                (String::new(), vec![Para { no: Int::Small(1), text: head, items: its, deleted: false }])
+            };
             arts.push(Art {
                 code: Int::Small(code),
-                title: String::new(),
-                text: flat,
+                title,
+                text: art_text,
                 deleted: false,
-                paras: vec![],
+                paras: art_paras,
                 effective: Some(String::new()),
                 note_date: None,
                 note_detc: vec![],
@@ -546,6 +692,11 @@ fn parse_trty_articles(raw_body: &str) -> (Vec<Art>, bool) {
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ");
+            let (art_title, art_text) = if is_trty_heading(&lead) {
+                (lead, String::new())
+            } else {
+                (String::new(), lead)
+            };
             for j in 0..p_matches.len() {
                 let pc = &p_matches[j];
                 let pm = pc.get(0).unwrap();
@@ -560,50 +711,7 @@ fn parse_trty_articles(raw_body: &str) -> (Vec<Art>, bool) {
                 let (ptext, items) = if it_matches.is_empty() {
                     (pchunk.split_whitespace().collect::<Vec<_>>().join(" "), vec![])
                 } else {
-                    let head = pchunk[..it_matches[0].get(0).unwrap().start()]
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    let mut its = Vec::new();
-                    for k in 0..it_matches.len() {
-                        let im = it_matches[k].get(0).unwrap();
-                        let i_end = if k + 1 < it_matches.len() {
-                            it_matches[k + 1].get(0).unwrap().start()
-                        } else {
-                            pchunk.len()
-                        };
-                        let ichunk = pchunk[im.end()..i_end].trim();
-                        let sub_matches: Vec<_> = r.trty_sub.captures_iter(ichunk).collect();
-                        let (itext, subs) = if sub_matches.is_empty() {
-                            (ichunk.split_whitespace().collect::<Vec<_>>().join(" "), vec![])
-                        } else {
-                            let ihead = ichunk[..sub_matches[0].get(0).unwrap().start()]
-                                .split_whitespace()
-                                .collect::<Vec<_>>()
-                                .join(" ");
-                            let mut sbs = Vec::new();
-                            for l in 0..sub_matches.len() {
-                                let sm = sub_matches[l].get(0).unwrap();
-                                let s_end = if l + 1 < sub_matches.len() {
-                                    sub_matches[l + 1].get(0).unwrap().start()
-                                } else {
-                                    ichunk.len()
-                                };
-                                let stext = ichunk[sm.end()..s_end]
-                                    .split_whitespace()
-                                    .collect::<Vec<_>>()
-                                    .join(" ");
-                                sbs.push(Sub { no: Int::Small((l + 1) as i64), text: stext });
-                            }
-                            (ihead, sbs)
-                        };
-                        its.push(Item {
-                            no: Int::Small(((k + 1) as i64) * 1000),
-                            text: itext,
-                            subs,
-                        });
-                    }
-                    (head, its)
+                    parse_trty_items(pchunk, &it_matches, r)
                 };
                 paras.push(Para {
                     no: Int::Small(pno),
@@ -614,8 +722,8 @@ fn parse_trty_articles(raw_body: &str) -> (Vec<Art>, bool) {
             }
             arts.push(Art {
                 code: Int::Small(code),
-                title: String::new(),
-                text: lead,
+                title: art_title,
+                text: art_text,
                 deleted: false,
                 paras,
                 effective: Some(String::new()),
@@ -891,5 +999,35 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_clean_case_blocks_and_trty_items() {
+        let decc = clean_case_blocks(
+            "decc",
+            vec![
+                "사건명 처분 취소청구 사건번호 2022-001 재결일자 2022. 1. 1. 재결결과 기각 처분청의 처분은 적법하다.".into(),
+                "재결일자 2022. 11. 22".into(),
+            ],
+        );
+        assert_eq!(decc, vec!["처분청의 처분은 적법하다."]);
+
+        let detc = clean_case_blocks(
+            "detc",
+            vec![
+                "법률은 헌법에 위반되지 아니한다. 청 구 인 김 ○ 룡 대리인 변호사 김 창 국".into(),
+                "청 구 인 박 ○ 오 대리인 변호사 정 미 화".into(),
+            ],
+        );
+        assert_eq!(detc, vec!["법률은 헌법에 위반되지 아니한다."]);
+
+        let trty_body = "[본문]\n제1조\n일반규정\n(a) 당사국의 영역\n(b) 선박의 등록\n제2조\n최종규정\n1. 이 협정은 서명한 날부터 발효한다.\n[/본문]";
+        let (arts, _) = parse_trty_articles(trty_body);
+        assert_eq!(arts.len(), 2);
+        assert_eq!(arts[0].title, "일반규정");
+        assert_eq!(arts[0].paras.len(), 1);
+        assert_eq!(arts[0].paras[0].items.len(), 2);
+        assert_eq!(arts[1].title, "최종규정");
+        assert_eq!(arts[1].text, "");
     }
 }
