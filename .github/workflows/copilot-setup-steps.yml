@@ -18,10 +18,11 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - name: python deps (형태소 분석기, 버전 고정)
-        run: python3 -m pip install --user --break-system-packages -r requirements.txt
-      - name: Lean 툴체인 확인
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Rust·Lean 툴체인 확인
         run: |
+          rustc --version
+          cargo --version
           for f in lean/lean-toolchain pilot/lean-toolchain; do
             elan toolchain install "$(cut -d: -f2 "$f")"
           done

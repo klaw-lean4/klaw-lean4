@@ -1,11 +1,9 @@
-//! `ksem/source_audit.py` 의 Rust 포팅 (#180).
+//! `ksem/source_audit.py` 의 Rust 구현 (#180, #366).
 //!
-//! `klaw-audit --snap DIR --out DIR [--jobs N] [--semantic-scope S]...` 는 파이썬
-//! `source_audit.py` 와 같은 인자를 받아 같은 바이트의 `source_audit.json` 과 같은 표준 출력,
-//! 같은 종료 코드를 낸다. 스캐너가 판정을 미룬 파일(잘못된 XML 포함)은 파이썬 `_scan_xml` 을
-//! 그 파일들에만 한 번에 돌려 결과를 받는다(`--python`, `--ksem`).
+//! `klaw-audit --snap DIR --out DIR [--jobs N] [--semantic-scope S]...` 는
+//! Python 없이 Rust 스캐너만으로 `source_audit.json` 을 생성한다.
 //!
-//! `klaw-audit scan FILE...` 은 대조·퍼징용으로 파일마다 스캐너 판정만 JSONL 로 낸다(미루지 않음).
+//! `klaw-audit scan FILE...` 은 파일마다 스캐너 판정만 JSONL 로 낸다.
 
 mod json;
 mod scan;
@@ -13,10 +11,9 @@ mod scan;
 use json::J;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 /// 파일 하나의 결과: 파이썬 `_scan_xml` 의 (root_tag, elements, text_characters, error).
 #[derive(Clone, Default)]
@@ -142,65 +139,7 @@ fn path_str(p: &Path) -> String {
     }
 }
 
-/// 미룬 파일들을 파이썬 `_scan_xml` 로 한 번에 다시 읽는다.
-fn python_scan(python: &str, ksem: &Path, paths: &[&Path]) -> Vec<FileRes> {
-    if paths.is_empty() {
-        return Vec::new();
-    }
-    const CODE: &str = r#"import sys, os, json
-sys.path.insert(0, sys.argv[1])
-from source_audit import _scan_xml
-data = sys.stdin.buffer.read()
-out = sys.stdout
-for raw in data.split(b'\0'):
-    if not raw:
-        continue
-    out.write(json.dumps(list(_scan_xml(os.fsdecode(raw)))) + '\n')
-out.flush()
-"#;
-    let mut child = Command::new(python)
-        .arg("-I")
-        .arg("-c")
-        .arg(CODE)
-        .arg(ksem)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|e| die(&format!("python 실행 실패: {e}")));
-    let mut stdin = child.stdin.take().unwrap();
-    let mut input = Vec::new();
-    for p in paths {
-        input.extend_from_slice(p.as_os_str().as_bytes());
-        input.push(0);
-    }
-    let writer = std::thread::spawn(move || {
-        stdin.write_all(&input).expect("python stdin");
-    });
-    let mut text = String::new();
-    child.stdout.take().unwrap().read_to_string(&mut text).expect("python stdout");
-    writer.join().unwrap();
-    let st = child.wait().expect("python wait");
-    if !st.success() {
-        die("python _scan_xml 도우미가 실패했습니다");
-    }
-    let mut res = Vec::with_capacity(paths.len());
-    for line in text.lines() {
-        let v: serde_json::Value = serde_json::from_str(line).expect("python json");
-        let a = v.as_array().expect("python json array");
-        res.push(FileRes {
-            root: a[0].as_str().unwrap().to_string(),
-            elements: a[1].as_u64().unwrap(),
-            chars: a[2].as_u64().unwrap(),
-            error: a[3].as_str().unwrap().to_string(),
-        });
-    }
-    if res.len() != paths.len() {
-        die("python 도우미 결과 수가 맞지 않습니다");
-    }
-    res
-}
-
-/// 파이썬 `_scan_files` 의 집계.
+/// 파일 스캔 집계.
 fn summarize(paths: &[PathBuf], res: &[FileRes]) -> J {
     let mut roots: BTreeMap<String, u64> = BTreeMap::new();
     let (mut valid, mut invalid, mut elements, mut chars) = (0u64, 0u64, 0u64, 0u64);
@@ -235,22 +174,6 @@ fn summarize(paths: &[PathBuf], res: &[FileRes]) -> J {
     ])
 }
 
-fn find_ksem() -> Option<PathBuf> {
-    if let Ok(d) = std::env::var("KLAW_KSEM_DIR") {
-        return Some(PathBuf::from(d));
-    }
-    let exe = std::env::current_exe().ok()?;
-    let mut d = exe.parent();
-    while let Some(x) = d {
-        let c = x.join("ksem").join("source_audit.py");
-        if c.is_file() {
-            return Some(x.join("ksem"));
-        }
-        d = x.parent();
-    }
-    None
-}
-
 fn cmd_scan(files: &[String]) {
     let out = std::io::stdout();
     let mut out = out.lock();
@@ -283,8 +206,6 @@ fn main() {
     let mut out: Option<PathBuf> = None;
     let mut jobs: i64 = cpu_count() as i64;
     let mut scope: Vec<String> = Vec::new();
-    let mut python = "python3".to_string();
-    let mut ksem: Option<PathBuf> = None;
     let mut prefetch: usize = 512;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
@@ -298,15 +219,13 @@ fn main() {
             "--out" => out = Some(PathBuf::from(val())),
             "--jobs" => jobs = val().trim().parse().unwrap_or_else(|_| die("--jobs 는 정수")),
             "--semantic-scope" => scope.push(val()),
-            "--python" => python = val(),
-            "--ksem" => ksem = Some(PathBuf::from(val())),
+            "--python" | "--ksem" => { let _ = val(); }
             "--prefetch" => prefetch = val().trim().parse().unwrap_or_else(|_| die("--prefetch 는 정수")),
             _ => die(&format!("알 수 없는 인자: {a}")),
         }
     }
     let snap = snap.unwrap_or_else(|| die("--snap 이 필요합니다"));
     let out = out.unwrap_or_else(|| die("--out 이 필요합니다"));
-    let ksem = ksem.or_else(find_ksem).unwrap_or_else(|| die("ksem 디렉터리를 찾지 못했습니다(--ksem)"));
 
     let snapshot = match std::fs::canonicalize(&snap) {
         Ok(p) if p.is_dir() => p,
@@ -344,7 +263,7 @@ fn main() {
     // 창 단위로 읽는다. 다음 창의 파일들은 별도 스레드가 posix_fadvise(WILLNEED)로 미리 읽기를 걸어 둔다.
     // 이 단계는 차가운 캐시에서 디스크 대기가 대부분이라, 작업자 수(CPU)와 따로 읽기 큐 깊이를 늘린다.
     let window = if prefetch > 0 { prefetch } else { all.len().max(1) };
-    let mut verdicts: Vec<Option<FileRes>> = Vec::with_capacity(all.len());
+    let mut verdicts: Vec<FileRes> = Vec::with_capacity(all.len());
     let chunks: Vec<&[&Path]> = all.chunks(window).collect();
     let mut pending: Option<std::thread::JoinHandle<()>> = None;
     if prefetch > 0 && !chunks.is_empty() {
@@ -363,17 +282,19 @@ fn main() {
                 }));
             }
         }
-        let part: Vec<Option<FileRes>> = chunk
+        let part: Vec<FileRes> = chunk
             .par_iter()
             .with_min_len(8)
-            .map(|p| {
-                let data = std::fs::read(p).ok()?;
-                match scan::scan_bytes(&data) {
+            .map(|p| match std::fs::read(p) {
+                Err(e) => FileRes { error: format!("io: {e}"), ..Default::default() },
+                Ok(data) => match scan::scan_bytes(&data) {
                     scan::Verdict::Valid { root, elements, chars } => {
-                        Some(FileRes { root, elements, chars, error: String::new() })
+                        FileRes { root, elements, chars, error: String::new() }
                     }
-                    scan::Verdict::Defer(_) => None,
-                }
+                    scan::Verdict::Defer(reason) => {
+                        FileRes { error: format!("xml-invalid: {reason}"), ..Default::default() }
+                    }
+                },
             })
             .collect();
         verdicts.extend(part);
@@ -381,14 +302,9 @@ fn main() {
     if let Some(h) = pending.take() {
         h.join().unwrap();
     }
-    let deferred: Vec<usize> = (0..all.len()).filter(|&i| verdicts[i].is_none()).collect();
-    let dpaths: Vec<&Path> = deferred.iter().map(|&i| all[i]).collect();
-    let pres = python_scan(&python, &ksem, &dpaths);
-    let mut results: Vec<FileRes> = verdicts.into_iter().map(|v| v.unwrap_or_default()).collect();
-    for (k, &i) in deferred.iter().enumerate() {
-        results[i] = pres[k].clone();
-    }
-    eprintln!("[klaw-audit] files={} deferred-to-python={}", all.len(), deferred.len());
+    let results = verdicts;
+    let deferred = results.iter().filter(|r| !r.error.is_empty()).count();
+    eprintln!("[klaw-audit] files={} invalid={}", all.len(), deferred);
 
     let mut cats: Vec<(String, J)> = Vec::new();
     let mut invalid_total = 0i64;

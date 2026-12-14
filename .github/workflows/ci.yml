@@ -9,15 +9,10 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
-      - name: python deps (형태소 분석기, 버전 고정)
-        run: pip install -r requirements.txt
       - name: elan
         run: |
           curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
@@ -43,35 +38,37 @@ jobs:
       - name: leanchecker --fresh
         run: cd lean && lake env leanchecker --fresh KLawC
   ops:
-    # 서버 운영 도구(ops/server)의 시험. 서버 없이 가짜 systemd-run·PSI 입력으로 돈다 (#150, #176)
+    # 서버 운영 도구(Rust klaw-tools·klaw-queue-rs) 시험 (#150, #176, #366)
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: sensitive_guard
-        run: python3 -I .claude/hooks/sensitive_guard.py --self-test
-      - name: psi_guard
-        run: python3 -I ops/server/tests/test_psi_guard.py
-      - name: IR 보고서 (#289)
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: klaw-tools (sensitive-guard, skill-check, commit-authors)
         run: |
-          python3 -I tests/test_ir_report.py
-          python3 -I scripts/ir_findings.py check
-          python3 -I ops/server/tests/test_klaw_ir_report.py
-      - name: klaw-queue
+          cargo test --manifest-path rust/Cargo.toml -p klaw-tools -j 2
+          cargo run --manifest-path rust/Cargo.toml -p klaw-tools -- sensitive-guard --self-test
+      - name: klaw-queue (Rust)
         run: |
-          python3 -I ops/server/tests/test_klaw_queue_plan.py
-          bash ops/server/tests/test_klaw_queue.sh
-          python3 -I ops/server/tests/test_klaw_queue_board.py
+          cargo test --manifest-path ops/server/klaw-queue-rs/Cargo.toml -j 2
+          cargo build --manifest-path ops/server/klaw-queue-rs/Cargo.toml --release -j 2
   commit-authors:
-    # PR 커밋의 Author·Co-authored-by 에 공용 에이전트 이메일·잘못된 noreply 가 들어가지 않게 막는다 (#319)
+    # PR 커밋의 Author·Co-authored-by 에 공용 에이전트 이메일·잘못된 noreply 가 들어가지 않게 막는다 (#319, #366)
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: unit test
-        run: python3 -I tests/test_commit_authors.py
-      - name: check PR commit authors
-        run: python3 -I scripts/check_commit_authors.py --range "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - name: check PR commit authors (Rust klaw-tools)
+        run: |
+          cargo test --manifest-path rust/Cargo.toml -p klaw-tools commit_authors -j 2
+          cargo run --manifest-path rust/Cargo.toml -p klaw-tools -- commit-authors --range "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"

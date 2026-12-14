@@ -36,31 +36,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Python 환경 (requirements.lock 해시별 venv, runner 홈에 둠)
+      - name: Rust·Lean 툴체인 확인
         run: |
           set -eu
-          key=$(sha256sum requirements.lock | cut -c1-16)
-          cache_dir="$HOME/.cache/klaw-venv"
-          venv="$cache_dir/$key"
-          mkdir -p "$cache_dir"
-          if [ ! -x "$venv/bin/python" ]; then
-            (
-              flock 9
-              if [ ! -x "$venv/bin/python" ]; then
-                tmp="$venv.tmp.$$"
-                rm -rf "$tmp"
-                python3 -m venv "$tmp"
-                "$tmp/bin/pip" install --quiet -r requirements.lock
-                mv "$tmp" "$venv"
-              fi
-            ) 9>"$cache_dir/$key.lock"
-          fi
-          ln -sfn "$venv" .venv
-          .venv/bin/python -I -c "import kiwipiepy, lxml, orjson, z3; print('python deps ok')"
-      - name: Lean 툴체인
-        run: |
-          set -eu
-          export PATH="$HOME/.elan/bin:$PATH"
+          export PATH="$HOME/.cargo/bin:$HOME/.elan/bin:$PATH"
+          command -v cargo >/dev/null || { echo "runner 계정에 cargo 가 없음"; exit 1; }
           command -v elan >/dev/null || { echo "runner 계정에 elan 이 없음"; exit 1; }
           (
             flock 9
