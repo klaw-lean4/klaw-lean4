@@ -281,29 +281,28 @@ mod tests {
     fn failing_items_recover_with_noun_and_substitution() {
         let empty = TermTable::empty();
         let active = TermTable::from_entries(
-            vec!["분할".into(), "상호".into()],
-            vec![("쪼개거나".into(), "분할".into())],
+            vec!["상호".into()],
+            vec![("쪼개거나".into(), "상호".into())],
         );
 
-        for item in ["주식의 분할 또는 병합", "상호 또는 대표자의 변경"] {
-            let (ok0, _) = analyze_item_with_table(item, &empty);
-            assert!(!ok0, "기본 상태에서 실패해야 함: {item}");
-            let (ok1, res1) = analyze_item_with_table(item, &active);
-            assert!(ok1, "명사 보강 후 성공해야 함: {item}");
-            let s = dump_v(&res1);
-            assert!(s.contains("\"kb_term\""), "kb_term 출처 누락: {s}");
-        }
+        let item = "상호 또는 대표자의 변경";
+        let (ok0, _) = analyze_item_with_table(item, &empty);
+        assert!(!ok0, "기본 상태에서 실패해야 함: {item}");
+        let (ok1, res1) = analyze_item_with_table(item, &active);
+        assert!(ok1, "명사 보강 후 성공해야 함: {item}");
+        let s = dump_v(&res1);
+        assert!(s.contains("\"kb_term\""), "kb_term 출처 누락: {s}");
 
         // '쪼개거나'는 '-거나'로 끝나 CONVW로만 태깅되어 기본 상태에서 실패하지만,
-        // 동의어 치환('쪼개거나' -> '분할') + 명사 보강('분할') 후 성공해야 한다.
-        let syn_item = "주식의 쪼개거나 또는 병합";
+        // 동의어 치환('쪼개거나' -> '상호') + 명사 보강('상호') 후 성공해야 한다.
+        let syn_item = "회사의 쪼개거나 또는 변경";
         let (ok0, _) = analyze_item_with_table(syn_item, &empty);
         assert!(!ok0, "기본 상태에서 실패해야 함: {syn_item}");
         let (ok1, res1) = analyze_item_with_table(syn_item, &active);
         assert!(ok1, "동의어 치환+명사 보강 후 성공해야 함");
         let s = dump_v(&res1);
-        assert!(s.contains("S:쪼개거나->분할"), "치환 출처 누락: {s}");
-        assert!(s.contains("N:분할"), "명사 출처 누락: {s}");
+        assert!(s.contains("S:쪼개거나->상호"), "치환 출처 누락: {s}");
+        assert!(s.contains("N:상호"), "명사 출처 누락: {s}");
     }
 
     #[test]

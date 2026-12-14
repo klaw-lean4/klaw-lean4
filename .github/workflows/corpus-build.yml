@@ -96,15 +96,32 @@ jobs:
           {
             echo "### 전체 코퍼스 빌드 (Rust)"
             echo "- 코드: \`${GITHUB_SHA::12}\`, 스냅샷: \`${{ steps.snap.outputs.name }}\`"
-            if [ -n "${OUT:-}" ] && [ -x ./rust/target/release/klaw-build ]; then
+            if [ -n "${OUT:-}" ] && [ -x ./rust/target/release/klaw-tools ]; then
+              ./rust/target/release/klaw-tools corpus-summary "$OUT"
+            elif [ -n "${OUT:-}" ] && [ -x ./rust/target/release/klaw-build ]; then
               ./rust/target/release/klaw-build summary "$OUT"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: IR 보고서에 지표 넘기기 (숫자만, #288)
+        # 보고서는 빌드의 성패와 관계없다. 여기서 실패해도 빌드는 성공으로 둔다
+        if: always() && (steps.build.outcome == 'success' || steps.build.outcome == 'failure')
+        continue-on-error: true
+        env:
+          SNAP: ${{ steps.snap.outputs.dir }}
+        run: |
+          if [ -z "${KLAW_IR_INBOX:-}" ]; then echo "KLAW_IR_INBOX 가 없어 넘기지 않음"; exit 0; fi
+          if [ "${{ steps.build.outcome }}" = success ]; then
+            ./rust/target/release/klaw-tools ir-metrics pack "$OUT" --commit "$GITHUB_SHA" --snap "$SNAP" --to "$KLAW_IR_INBOX"
+          else
+            ./rust/target/release/klaw-tools ir-metrics fail --commit "$GITHUB_SHA" --snap-date "$(basename "$SNAP")" --to "$KLAW_IR_INBOX"
+          fi
       - name: 올릴 파일 모으기 (서버 경로는 빼고)
         if: always()
         run: |
           mkdir -p "$RUNNER_TEMP/corpus-report"
-          if [ -n "${OUT:-}" ]; then
+          if [ -n "${OUT:-}" ] && [ -x ./rust/target/release/klaw-tools ]; then
+            ./rust/target/release/klaw-tools corpus-summary "$OUT" --export "$RUNNER_TEMP/corpus-report"
+          elif [ -n "${OUT:-}" ]; then
             for f in build_status.json law/summary.json law/coverage.json ordin/summary.json ordin/coverage.json; do
               if [ -f "$OUT/$f" ]; then
                 mkdir -p "$RUNNER_TEMP/corpus-report/$(dirname "$f")"

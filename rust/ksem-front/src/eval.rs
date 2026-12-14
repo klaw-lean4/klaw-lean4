@@ -639,6 +639,103 @@ impl Eval<'_> {
                     Some(self.st.tup(&[k.exc, s]))
                 }
             }
+            OP_ADV_REL | OP_EXC_REL => {
+                if n < 2 {
+                    None
+                } else {
+                    let mut sb = std::mem::take(&mut self.sbuf);
+                    sb.clear();
+                    let ok = self.st.put_str(&mut sb, ks[0], true) && {
+                        sb.push(' ');
+                        self.st.put_str(&mut sb, ks[1], true)
+                    };
+                    let s = if ok { Some(self.st.s(&sb)) } else { None };
+                    self.sbuf = sb;
+                    let s = s?;
+                    let tag = if self.t.op[ri] == OP_ADV_REL { k.adv } else { k.exc };
+                    Some(self.st.tup(&[tag, s]))
+                }
+            }
+            OP_ADV_CONJ => {
+                if n < 3 {
+                    None
+                } else {
+                    let a = self.st.elems(ks[0]).and_then(|e| e.get(1).copied()).unwrap_or(ks[0]);
+                    let b = self.st.elems(ks[2]).and_then(|e| e.get(1).copied()).unwrap_or(ks[2]);
+                    let mut sb = std::mem::take(&mut self.sbuf);
+                    sb.clear();
+                    let ok = self.st.put_str(&mut sb, a, true) && {
+                        sb.push(' ');
+                        self.st.put_str(&mut sb, ks[1], true)
+                    } && {
+                        sb.push(' ');
+                        self.st.put_str(&mut sb, b, true)
+                    };
+                    let s = if ok { Some(self.st.s(&sb)) } else { None };
+                    self.sbuf = sb;
+                    Some(self.st.tup(&[k.adv, s?]))
+                }
+            }
+            OP_ADV_INS_L | OP_ADV_NP_L => {
+                if n < 3 {
+                    None
+                } else {
+                    let b = self.st.elems(ks[2]).and_then(|e| e.get(1).copied()).unwrap_or(ks[2]);
+                    let mut sb = std::mem::take(&mut self.sbuf);
+                    sb.clear();
+                    let ok = np_str(self.st, k, &mut sb, ks[0], true) && {
+                        if self.t.op[ri] == OP_ADV_INS_L {
+                            let j = josa_for(k, k.ins, &sb);
+                            sb.push_str(j);
+                        }
+                        sb.push(' ');
+                        self.st.put_str(&mut sb, ks[1], true)
+                    } && {
+                        sb.push(' ');
+                        self.st.put_str(&mut sb, b, true)
+                    };
+                    let s = if ok { Some(self.st.s(&sb)) } else { None };
+                    self.sbuf = sb;
+                    Some(self.st.tup(&[k.adv, s?]))
+                }
+            }
+            OP_ADV_INS_R => {
+                if n < 3 {
+                    None
+                } else {
+                    let a = self.st.elems(ks[0]).and_then(|e| e.get(1).copied())?;
+                    let mut sb = std::mem::take(&mut self.sbuf);
+                    sb.clear();
+                    let ok = self.st.put_str(&mut sb, a, true) && {
+                        sb.push(' ');
+                        self.st.put_str(&mut sb, ks[1], true)
+                    } && {
+                        sb.push(' ');
+                        let s0 = sb.len();
+                        if np_str(self.st, k, &mut sb, ks[2], true) {
+                            let j = josa_for(k, k.ins, &sb[s0..]);
+                            sb.push_str(j);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    let s = if ok { Some(self.st.s(&sb)) } else { None };
+                    self.sbuf = sb;
+                    Some(self.st.tup(&[k.adv, s?]))
+                }
+            }
+            OP_COND_CONJ => {
+                if n < 3 {
+                    None
+                } else {
+                    let a = self.st.elems(ks[0]).and_then(|e| e.get(1).copied())?;
+                    let b = self.st.elems(ks[2]).and_then(|e| e.get(1).copied())?;
+                    let op = if k.or_words.contains(&ks[1]) { k.or } else { k.and };
+                    let inner = self.st.tup(&[op, a, b]);
+                    Some(self.st.tup(&[k.cond, inner]))
+                }
+            }
             o => panic!("의미 연산 {o}"),
         }
     }

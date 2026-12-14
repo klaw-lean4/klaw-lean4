@@ -34,7 +34,7 @@ static CONDW_RX: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:\S*?)(?:경우|때)
 static CONDW_STRIP_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:에는|에도|에만|에|는|에서도)$"));
 static TAG_CONDV_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:하면|되면|있으면|없으면|으면|이면|거든|려면|아니하면|않으면)$"));
 static TAG_CONVW_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:하여|되어|하여서|하고서|하며|하면서|되며|도록|하게|되게|함으로써|하지\s*아니하고|(?<![선증근퇴제철전검논관구탈과동])거나)$"));
-static TAG_ADNW_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:하려는|되려는|으려는|하는|되는|있는|없는|받는|않는|아니하는|하던|되던|된|될|할|하였던|아니한|않은)$"));
+static TAG_ADNW_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:하려는|되려는|으려는|하는|되는|있는|없는|받는|않는|아니하는|하던|되던|된|될|하였던|아니한|않은)$"));
 static TAG_QUOTE_ADNW_RX: LazyLock<Regex> = LazyLock::new(|| re("[\"\u{201d}\u{2019}'」』⟩〉》»⟧](?:이라는|라는)$"));
 static TAG_HAN_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:한|인|던)$"));
 static TAG_CONV_SHORT_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:여|어|아|게|고|며)$"));
@@ -50,6 +50,9 @@ fn one(tag: &'static str, w: &str) -> Vec<(&'static str, String)> {
 
 /// `ksem._compute_tags(w)`: (품사, 어간) 후보를 (품사, 어간) 순으로 정렬해 돌려준다.
 pub fn compute_tags(w: &str) -> Vec<(&'static str, String)> {
+    if w == "또한" {
+        return vec![("ADVW", w.to_string()), ("CONJW", w.to_string())];
+    }
     if CONJW.contains(&w) {
         return one("CONJW", w);
     }
@@ -62,8 +65,17 @@ pub fn compute_tags(w: &str) -> Vec<(&'static str, String)> {
     if ADVW.contains(&w) {
         return one("ADVW", w);
     }
+    if w == "한" {
+        return vec![("ADNW", w.to_string()), ("N", w.to_string())];
+    }
     if ADNW_EXACT.contains(&w) || ADN_EUN_EXACT.contains(&w) {
         return one("ADNW", w);
+    }
+    if w == "각" {
+        return vec![("ADVW", w.to_string()), ("DET", w.to_string())];
+    }
+    if matches!(w, "전" | "기타") {
+        return vec![("DET", w.to_string()), ("N", w.to_string())];
     }
     if DETW.contains(&w) {
         return one("DET", w);
@@ -144,6 +156,11 @@ fn rules() -> Vec<Rl> {
         let np = format!("NP_{c}");
         r(&np, &["Pre", w], "np_head");
         r(&np, &["NP_B", "CONJW", &np], "np_conj");
+        if *c != "B" {
+            let np_h = format!("NP_{c}_H");
+            r(&np_h, &["Pre", w], "np_head");
+            r(&np, &[&np_h, "CONJW", &np], "np_conj");
+        }
         r(&np, &["NP_CONJN", &np], "np_conj2");
         r(&np, &["NP_CONJNO", &np], "np_conj2o");
     }
@@ -162,7 +179,18 @@ fn rules() -> Vec<Rl> {
     r("Arg", &["Adv"], "id");
     r("Arg", &["ADVW"], "advw");
     r("Arg", &["NP_CONJN"], "arg_COM");
+    r("Adv0", &["Args", "CONVW"], "adv");
+    r("Adv0", &["RelCl", "CONVW"], "adv_rel");
+    r("Adv0", &["ADVW"], "advw");
     r("Adv", &["Args", "CONVW"], "adv");
+    r("Adv", &["RelCl", "CONVW"], "adv_rel");
+    r("Adv", &["Adv0", "CONJW", "Adv"], "adv_conj");
+    r("Adv", &["Adv0", "CONJW", "ADVW"], "adv_conj");
+    r("Adv", &["NP_INS_H", "CONJW", "Adv"], "adv_ins_l");
+    r("Adv", &["NP_INS_H", "CONJW", "ADVW"], "adv_ins_l");
+    r("Adv", &["Adv0", "CONJW", "NP_INS"], "adv_ins_r");
+    r("Adv", &["NP_B", "CONJW", "ADVW"], "adv_np_l");
+    r("Adv", &["NP_B", "CONJW", "Adv"], "adv_np_l");
     r("Elems", &[], "empty");
     r("Elems", &["Elems", "Elem"], "cons");
     r("Elem", &["NP_TOP"], "subj");
@@ -176,9 +204,15 @@ fn rules() -> Vec<Rl> {
     r("Elem", &["Exc"], "id_elem");
     r("Elem", &["Adv"], "adv_elem");
     r("Elem", &["ADVW"], "advw_elem");
+    r("Elem", &["RelCl"], "relcl_elem");
+    r("Cond0", &["NP_CONDW"], "cond");
+    r("Cond0", &["Args", "CONDV"], "condv");
     r("Cond", &["NP_CONDW"], "cond");
     r("Cond", &["Args", "CONDV"], "condv");
+    r("Cond", &["Cond0", "CONJW", "Cond"], "cond_conj");
+    r("Cond", &["Adv0", "CONJW", "Cond"], "cond_conj");
     r("Exc", &["Args", "EXCW"], "exc");
+    r("Exc", &["RelCl", "EXCW"], "exc_rel");
     r("S", &["Elems"], "sentence");
     r("ITEM", &["NP_B"], "item_np");
     r("ITEM", &["Cond"], "item_cond");
@@ -199,13 +233,20 @@ pub const OP_RELCL: u8 = 8;
 pub const OP_ADV: u8 = 9;
 pub const OP_CONDV: u8 = 10;
 pub const OP_EXC: u8 = 11;
+pub const OP_ADV_REL: u8 = 12;
+pub const OP_EXC_REL: u8 = 13;
+pub const OP_ADV_CONJ: u8 = 14;
+pub const OP_ADV_INS_L: u8 = 15;
+pub const OP_ADV_INS_R: u8 = 16;
+pub const OP_COND_CONJ: u8 = 17;
+pub const OP_ADV_NP_L: u8 = 18;
 
 fn sem_op_and_tag(name: &str) -> (u8, Option<String>) {
     match name {
         "empty" => (OP_EMPTY, None),
         "seq" | "id" | "id_elem" | "adv_elem" | "sentence" => (OP_ID1, None),
         _ if name.starts_with("arg_") => (OP_TAG1, Some(name[4..].to_string())),
-        "advw" | "advw_elem" => (OP_TAG1, Some("ADV".into())),
+        "advw" | "advw_elem" | "relcl_elem" => (OP_TAG1, Some("ADV".into())),
         "subj" | "nom" | "obj" | "dat" | "ins" | "bare" | "com" | "cond" => (OP_TAG1, Some(name.to_uppercase())),
         _ if name.starts_with("item_") => (OP_TAG1, Some(name.to_string())),
         "np_conj2" => (OP_TAG2, Some("and".into())),
@@ -220,14 +261,21 @@ fn sem_op_and_tag(name: &str) -> (u8, Option<String>) {
         "adv" => (OP_ADV, None),
         "condv" => (OP_CONDV, None),
         "exc" => (OP_EXC, None),
+        "adv_rel" => (OP_ADV_REL, None),
+        "exc_rel" => (OP_EXC_REL, None),
+        "adv_conj" => (OP_ADV_CONJ, None),
+        "adv_ins_l" => (OP_ADV_INS_L, None),
+        "adv_ins_r" => (OP_ADV_INS_R, None),
+        "cond_conj" => (OP_COND_CONJ, None),
+        "adv_np_l" => (OP_ADV_NP_L, None),
         _ => panic!("의미 함수 없음: {name}"),
     }
 }
 
 fn rule_cost(sem: &str) -> i32 {
     match sem {
-        "bare" => 2,
-        "advw_elem" | "subj" | "nom" | "obj" | "dat" | "ins" | "com" | "adv_elem" | "id_elem" | "arg_B" => 1,
+        "bare" | "relcl_elem" => 2,
+        "advw_elem" | "subj" | "nom" | "obj" | "dat" | "ins" | "com" | "adv_elem" | "id_elem" | "arg_B" | "cond_conj" | "adv_np_l" => 1,
         _ => 0,
     }
 }
