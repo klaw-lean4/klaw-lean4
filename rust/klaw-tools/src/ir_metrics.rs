@@ -119,14 +119,28 @@ pub fn parts(out: &Path) -> BTreeMap<String, Vec<PathBuf>> {
 
 fn audit_count(d: &Path) -> Option<i64> {
     static RX: OnceLock<Regex> = OnceLock::new();
-    let rx = RX.get_or_init(|| Regex::new(r"axiom audit ok:\s*(\d+)\s*declarations").unwrap());
+    let rx = RX.get_or_init(|| {
+        Regex::new(r"(?:(\S+\.lean):\d+:\d+:\s*)?axiom audit ok:\s*(\d+)\s*declarations").unwrap()
+    });
     for rel in ["lake.log", "lean/lake.log", "lean/.lake/check.log"] {
         let p = d.join(rel);
         if let Ok(txt) = fs::read_to_string(&p) {
-            if let Some(cap) = rx.captures_iter(&txt).last() {
-                if let Ok(n) = cap[1].parse::<i64>() {
-                    return Some(n);
+            let mut by_file: BTreeMap<String, i64> = BTreeMap::new();
+            let mut fallback: Option<i64> = None;
+            for cap in rx.captures_iter(&txt) {
+                if let Ok(n) = cap[2].parse::<i64>() {
+                    if let Some(m) = cap.get(1) {
+                        by_file.insert(m.as_str().to_string(), n);
+                    } else {
+                        fallback = Some(n);
+                    }
                 }
+            }
+            if !by_file.is_empty() {
+                return Some(by_file.values().sum());
+            }
+            if let Some(n) = fallback {
+                return Some(n);
             }
         }
     }
@@ -755,6 +769,24 @@ mod tests {
         assert_eq!(m["grade_b"], 1);
         assert_eq!(m["grade_c"], 1);
         assert_eq!(m["audit_declarations"], 22);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_count_sums_distinct_shards_without_double_counting_replays() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_audit_shards_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("lake.log"),
+            "info: KLawC/Shards/S000.lean:405:0: axiom audit ok: 351242 declarations\n\
+             info: KLawC/Shards/S001.lean:11:0: axiom audit ok: 7045 declarations\n\
+             info: KLawC/Shards/S000.lean:405:0: axiom audit ok: 351242 declarations\n",
+        )
+        .unwrap();
+        assert_eq!(audit_count(&dir), Some(358287));
+        fs::write(dir.join("lake.log"), "info: axiom audit ok: 10 declarations\n").unwrap();
+        assert_eq!(audit_count(&dir), Some(10));
         let _ = fs::remove_dir_all(&dir);
     }
 }
