@@ -1177,8 +1177,32 @@ with _tf.TemporaryDirectory() as _td:
     ksemcheck.emit_checks([], [], [], _ty, _td, lambda p_, t_: _w.__setitem__(os.path.basename(p_), t_))
     _tl = "".join(t_ for n_, t_ in _w.items() if n_.startswith("T"))
 assert _tl.count("LocalReserve.all_unreserved") == 2 and _tl.count("reserved KLawC.LocalReserve.strict") == 3, _tl
-assert "⟨.proh, .other, false, false, false⟩" in _tl
-assert "⟨.proh, .resident, false, false, false⟩" in _tl and "⟨.obl, .benef, false, false, false⟩" in _tl
+assert "⟨.proh, .other, false, false, false, false⟩" in _tl
+assert "⟨.proh, .resident, false, false, false, false⟩" in _tl and "⟨.obl, .benef, false, false, false, false⟩" in _tl
+
+# --- #249: 조례 법률유보 — 법률의 '조례로 정한다' 위임 조 표 추출 및 대조 ---
+_law_gap = {"id": "1001", "name": "갑법", "kind": "법률", "articles": [
+    {"code": 7000, "title": "공원", "text": "공원의 이용에 필요한 사항은 조례로 정한다.", "paras": []},
+    {"code": 8000, "title": "삭제", "deleted": True, "text": "조례로 정한다.", "paras": []},
+]}
+_law_eul = {"id": "1002", "name": "을법", "kind": "법률", "articles": [
+    {"code": 3000, "title": "규정", "text": "필요한 사항은 대통령령으로 정한다.", "paras": []},
+]}
+_drows = ksemcheck.extract_ordinance_delegations([_law_gap, _law_eul])
+assert [(r["law"], r["law_name"], r["art"], r["para"]) for r in _drows] == [("1001", "갑법", 7000, 0)], _drows
+with _tf.TemporaryDirectory() as _td249:
+    _dp = os.path.join(_td249, "ordinance_delegations.jsonl")
+    ksemcheck.write_ordinance_delegations([_law_gap, _law_eul], _dp)
+    _od_names = ksemcheck.load_ordinance_delegation_names([_dp])
+assert _od_names == frozenset({"갑법"}), _od_names
+# 갑법을 제1조에 둔 조례는 위임 근거가 있어 후보에서 빠진다 (btag = law_deleg)
+_cnt_gap = __import__("collections").Counter()
+_ty_gap = ksemcheck.law_records(_ord, _ord_res2, {"fam": "갑시질서조례@갑시", "level": 5, "ord_deleg": _od_names}, _cnt_gap)[3]
+assert _ty_gap == [] and _cnt_gap == {"resident|law_deleg": 1}, (_ty_gap, _cnt_gap)
+# 위임 조가 없는 을법을 제1조에 둔 조례는 그대로 후보로 남는다
+_ord_res_eul = [_lr(1000, "DECL", "이 조례", "이 조례는 「을법」에서 위임된 사항을 정함을 목적으로 한다", ["「을법」"])] + _ord_res[1:2]
+_ty_eul = ksemcheck.law_records(_ord, _ord_res_eul, {"fam": "갑시질서조례@갑시", "level": 5, "ord_deleg": _od_names})[3]
+assert len(_ty_eul) == 1 and _ty_eul[0]["local"]["law_delegates"] is False, _ty_eul
 
 # 읽기 잘림 표시는 최소 비용 읽기가 바뀔 수 있을 때만 켠다 (#245). 더 비싼 대안만 버린 문장은 잘림이 아니고,
 # C 확장(parse_eval)·파이썬 DAG·파이썬 차트 세 평가기가 같은 표시를 낸다.

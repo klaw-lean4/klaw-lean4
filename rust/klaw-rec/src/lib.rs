@@ -80,17 +80,30 @@ pub fn read_sem(path: &std::path::Path, law: &Value, version: Option<&str>) -> R
 }
 
 /// `_worker` 의 sem 뒤 부분: law_ctx → law_records → _stats (+ qty_drop)
-pub fn process_rows(law: &Value, res: &[Value], chains: Option<&serde_json::Map<String, Value>>, knp: Option<&KnpTable>) -> R<(Value, Records)> {
-    let ctx = law_ctx(law, chains)?;
+pub fn process_rows(
+    law: &Value,
+    res: &[Value],
+    chains: Option<&serde_json::Map<String, Value>>,
+    knp: Option<&KnpTable>,
+    ord_deleg: Option<&std::sync::Arc<rec::OrdDeleg>>,
+) -> R<(Value, Records)> {
+    let ctx = law_ctx(law, chains, ord_deleg)?;
     let recs = law_records(law, res, &ctx, knp)?;
     let st = stats::stats(law, res, ctx.level, recs.qty_dropped, &recs.local_reserve)?;
     Ok((st, recs))
 }
 
-pub fn process_law(law: &Value, sem_dir: &std::path::Path, version: Option<&str>, chains: Option<&serde_json::Map<String, Value>>, knp: Option<&KnpTable>) -> LawOut {
+pub fn process_law(
+    law: &Value,
+    sem_dir: &std::path::Path,
+    version: Option<&str>,
+    chains: Option<&serde_json::Map<String, Value>>,
+    knp: Option<&KnpTable>,
+    ord_deleg: Option<&std::sync::Arc<rec::OrdDeleg>>,
+) -> LawOut {
     let id = law.get("id").cloned().unwrap_or(Value::Null);
     let path = sem_dir.join(format!("{}.jsonl", text::py_str(&id)));
-    let r = read_sem(&path, law, version).and_then(|res| process_rows(law, &res, chains, knp));
+    let r = read_sem(&path, law, version).and_then(|res| process_rows(law, &res, chains, knp, ord_deleg));
     match r {
         Ok((st, recs)) => LawOut { id, st: Some(st), recs: Some(recs), err: None },
         Err(e) => LawOut { id, st: None, recs: None, err: Some(e) },

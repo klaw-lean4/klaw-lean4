@@ -2490,6 +2490,7 @@ def make_parser():
     ap.add_argument("--doc", default="", choices=("",) + kdocs.KINDS,
                     help="--raw 가 법령이 아닌 원문일 때 그 유형 (#258). licbyl 은 --raw 에 법령 XML 을 준다(별표 본문이 거기 있다)")
     ap.add_argument("--norms-from", default="", help="--doc 과 함께: 법령 빌드의 출력 디렉터리들 (쉼표). 그 규범과도 맞댄다")
+    ap.add_argument("--ordinance-delegations", default="", help="법령 빌드가 낸 ordinance_delegations.jsonl 경로들 (쉼표). 자치법규 법률유보 대조(#249)")
     ap.add_argument("--date", default="", type=_ymd, help="스냅샷 날짜 YYYYMMDD (헌법불합치 시한 비교용, 기본: --raw 경로의 날짜 폴더)")
     return ap
 
@@ -2557,6 +2558,7 @@ class Build:
         self.doc = getattr(a, "doc", "")
         self.doc_stats = Counter()
         self.norms_from = [d for d in getattr(a, "norms_from", "").split(",") if d]
+        self.ord_deleg_from = [p for p in getattr(a, "ordinance_delegations", "").split(",") if p]
         if self.doc and set(self.files) & set(self.ctx_files):
             sys.exit("--doc 에서는 --raw 와 --context 가 같은 경로일 수 없습니다 (심볼릭 링크로 다른 경로를 주세요)")
         for d in self.norms_from:
@@ -2576,7 +2578,8 @@ class Build:
         self.np_layer = None if a.no_sem else bool(_knp.available())
         self.args_sig = [_PIPELINE_VER, a.raw, a.part, a.context, a.date, self.eff_date, a.detc, bool(a.no_lean), bool(a.no_sem),
                          self.np_layer] + ([a.cases] if self.case_dirs else []) + (["trty:" + a.trty + (":norms" if getattr(a, "trty_norms", False) else "")] if self.trty_dirs else []) + (
-            ["doc:" + self.doc] + [_sha256_file(os.path.join(d, "state.json"))[1] for d in self.norms_from] if self.doc else [])  # 끝에만 붙여 kbuild 의 sig 칸 번호를 지킨다
+            ["doc:" + self.doc] + [_sha256_file(os.path.join(d, "state.json"))[1] for d in self.norms_from] if self.doc else []) + (
+            ["ord_deleg:" + ",".join(_sha256_file(p)[1] for p in self.ord_deleg_from if os.path.exists(p))] if self.ord_deleg_from else [])  # 끝에만 붙여 kbuild 의 sig 칸 번호를 지킨다
         self.outputs_ok = None   # stage_prepare 에서 채운다
         self.cur_fsha_pre = None  # 원문 파일 → sha256 (미리 계산한 것)
         self.laws, self.bad, self.dup, self.files_sha256, self.nfuture = [], [], [], {}, 0
@@ -3115,7 +3118,9 @@ def _sem_rust(b, S):
     refs_p = b.rust_refs_checked or _write_jsonl(os.path.join(d, "refs.jsonl"), b.refs)
     jun_p = _write_jsonl(os.path.join(d, "junyong.jsonl"), b.junyong)
     common = ["--version", S.VERSION, "--json", "orjson" if S._orjson is not None else "std", "--jobs", _rust_jobs(b)]
-    base = [b.rust["sem"]["klaw-sem"], "run", "--laws", _rust_laws_jsonl(b), "--out", b.out, "--refs", refs_p, "--junyong", jun_p] + common
+    ord_paths = getattr(b, "ord_deleg_paths", None) or []
+    od_arg = ["--ord-deleg", ",".join(ord_paths)] if ord_paths else []
+    base = [b.rust["sem"]["klaw-sem"], "run", "--laws", _rust_laws_jsonl(b), "--out", b.out, "--refs", refs_p, "--junyong", jun_p] + common + od_arg
     cov, typ, r1, r2, chp = (os.path.join(d, n) for n in ("coverage.json", "typing.jsonl", "report1.json", "report2.json", "chains.json"))
     rec_bin = _find_rust_bin("klaw-rec", "klaw-rec")
     if not rec_bin:
@@ -3150,7 +3155,7 @@ def _sem_rust(b, S):
         texts = [json.loads(x) for x in fh]
     # 명사구 캐시(_knp_cache.pkl)와 명사구 표 (klaw-rec 를 씀). 레코드 캐시는 두 번째 실행이 쓴다
     kp = S.sem_caches_rust([l for l in b.laws if not l.get("context")], b.out, chp, b.rust["sem"]["klaw-sem"], rec_bin,
-                           common, texts, os.path.join(d, "caches"), b.jobs, todo_path=todo_p)
+                           common + od_arg, texts, os.path.join(d, "caches"), b.jobs, todo_path=todo_p, ord_deleg_paths=ord_paths)
     # 두 번째: 표를 받아 최종 출력(sem 캐시를 읽으므로 문장 분석을 다시 하지 않음. volatile 법령만 다시)
     _rust_run(base + rec_ver + ["--rec-todo", todo_p] + (["--knp", kp] if kp else []) + ["--coverage", cov, "--typing", typ, "--report", r2,
                                                       "--penalty", pen, "--penalty-stats", pen_st])
@@ -3173,6 +3178,10 @@ def stage_sem(b):
     import ksemcheck as S, time
     t0 = time.time()
     laws = b.laws
+    ord_out = os.path.join(b.out, "ordinance_delegations.jsonl")
+    S.write_ordinance_delegations(laws, ord_out)
+    b.ord_deleg_paths = [p for p in [ord_out] + list(b.ord_deleg_from) if p and os.path.exists(p)]
+    ord_deleg = S.load_ordinance_delegation_names(b.ord_deleg_paths)
     if "sem" in b.rust:
         rep, cached, npj, nerr = _sem_rust(b, S)
         print(f"[5b junyong] 치환을 갖춘 준용 {npj}건의 규범을 호출 지점으로 옮김")
@@ -3186,7 +3195,7 @@ def stage_sem(b):
     rec = b.rust.get("sem_rec", {}).get("klaw-rec")
     total, errs, cached, b.typing = S.run_sem([l for l in laws if not l.get("context")], b.out, b.jobs, chains,
                                               front=front, front_dir=os.path.join(_rust_dir(b), "sem") if (front or rec) else None,
-                                              rec=rec)
+                                              rec=rec, ord_deleg=ord_deleg, ord_deleg_paths=b.ord_deleg_paths)
     npj = S.propagate_junyong(laws, b.junyong, b.out, chains)
     print(f"[5b junyong] 치환을 갖춘 준용 {npj}건의 규범을 호출 지점으로 옮김")
     if b.norms_from:

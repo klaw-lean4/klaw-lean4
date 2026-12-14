@@ -634,6 +634,8 @@ def cmd_full(a):
         shard_dirs = stage_ordin_shards(ordin, a.out, getattr(a, "ordin_shard_max", ORDIN_SHARD_MAX))
         if not getattr(a, "dry_run", False):
             clear_stale_ordin(os.path.join(a.out, "ordin"), [os.path.basename(d) for d in shard_dirs])
+        ord_deleg_path = os.path.join(law_out, "ordinance_delegations.jsonl")
+        ord_deleg_extra = ["--ordinance-delegations", ord_deleg_path] if os.path.exists(ord_deleg_path) else []
         if shard_dirs:
             run.status["ordin_shards"] = [os.path.basename(d) for d in shard_dirs]
             # 조각들은 같은 원문 집합을 서로 문맥으로 준다. 파스 캐시 하나를 함께 쓰고, 앞 조각이 방금 계산한
@@ -644,7 +646,7 @@ def cmd_full(a):
             for d in shard_dirs:
                 o = os.path.join(a.out, "ordin", os.path.basename(d))
                 ctx = law_dirs[:1] + [x for x in shard_dirs if x != d]
-                shard_extra = extra + textra + ["--parse-cache", shared_pcache]
+                shard_extra = extra + textra + ord_deleg_extra + ["--parse-cache", shared_pcache]
                 if prev_state:
                     shard_extra += ["--files-sha", prev_state]
                 run.step(f"ordin {os.path.basename(d)}", klawc_cmd([d], o, a, context=ctx, extra=shard_extra, driver=drv))
@@ -654,7 +656,7 @@ def cmd_full(a):
                     prev_state = st
         else:
             o = os.path.join(a.out, "ordin")
-            run.step("ordin", klawc_cmd([ordin], o, a, context=law_dirs[:1], extra=extra + textra, driver=drv))
+            run.step("ordin", klawc_cmd([ordin], o, a, context=law_dirs[:1], extra=extra + textra + ord_deleg_extra, driver=drv))
             ordin_outs.append(o)
     doc_outs = doc_steps(run, a, snap, law_dirs, law_out, extra) if getattr(a, "docs", True) else []
     if a.lake and not a.no_lean:

@@ -52,6 +52,7 @@ struct Args {
     cases: String,
     trty: String,
     trty_norms: bool,
+    ordinance_delegations: String,
     date: String,
     python: String,
     ksem: Option<String>,
@@ -113,6 +114,7 @@ fn parse_args(argv: &[String]) -> Args {
             "--cases" => a.cases = val(&mut i),
             "--trty" => a.trty = val(&mut i),
             "--trty-norms" => a.trty_norms = true,
+            "--ordinance-delegations" => a.ordinance_delegations = val(&mut i),
             "--date" => {
                 let v = val(&mut i);
                 a.date = ymd(&v)
@@ -658,6 +660,15 @@ impl Build {
                 ts.push_str(":norms");
             }
             sig_v.push(Value::String(ts));
+        }
+        if !a.ordinance_delegations.is_empty() {
+            let mut hs = Vec::new();
+            for p_raw in a.ordinance_delegations.split(',').filter(|x| !x.is_empty()) {
+                if Path::new(p_raw).exists() {
+                    hs.push(sha256_file(p_raw).map_err(e("ord_deleg"))?);
+                }
+            }
+            sig_v.push(Value::String(format!("ord_deleg:{}", hs.join(","))));
         }
         let args_sig = Value::Array(sig_v);
         Ok(Build {
@@ -1674,7 +1685,11 @@ fn stage_sem_inner(b: &Build, tmp_root: &Path) -> R<(Option<SemOut>, Vec<String>
     }
     let ps = |x: &Path| x.to_string_lossy().into_owned();
     let json_style = if b.env.pv("orjson").as_bool() == Some(true) { "orjson" } else { "std" };
-    let common: Vec<String> = vec!["--version".into(), py_str(b.env.pv("sem_version")), "--json".into(), json_style.into(), "--jobs".into(), b.jobs_s()];
+    let mut common: Vec<String> = vec!["--version".into(), py_str(b.env.pv("sem_version")), "--json".into(), json_style.into(), "--jobs".into(), b.jobs_s()];
+    if !b.a.ordinance_delegations.is_empty() {
+        common.push("--ord-deleg".into());
+        common.push(b.a.ordinance_delegations.clone());
+    }
     let base: Vec<String> = [b.env.bin("klaw-sem").to_string(), "run".into(), "--laws".into(), b.laws_p(), "--out".into(), b.a.out.clone(),
                              "--refs".into(), ps(&refs_p), "--junyong".into(), ps(&jun_p)].into_iter().chain(common.iter().cloned()).collect();
     let [cov, typ, r1, r2, chp, cp, todo_p, tp] = ["coverage.json", "typing.jsonl", "report1.json", "report2.json", "chains.json",
