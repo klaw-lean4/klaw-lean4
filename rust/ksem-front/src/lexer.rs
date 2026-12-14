@@ -354,7 +354,10 @@ pub fn lex_pred(clause: &str) -> Option<Pred> {
             || c.ends_with("무죄")
             || c.ends_with("유죄")
             || c.ends_with("공소기각")
-            || c.ends_with("면소"))
+            || c.ends_with("면소")
+            || c.ends_with("선고유예")
+            || c.ends_with("집행유예")
+            || c.ends_with("면제"))
     {
         return None;
     }
