@@ -13,14 +13,23 @@
 //! - `corpus-summary OUT [--export DIR]`
 //! - `compare-build OLD_OUT NEW_OUT`
 
+mod audit_candidates;
+mod auto_build;
 mod commit_authors;
 mod compare_build;
 mod corpus_summary;
 mod guide_build;
 mod guide_check;
+mod ir_findings;
+mod ir_metrics;
+mod ir_report;
+mod make_brand;
 mod mention_audit;
+mod mutation_survey;
+mod propose_norm_rules;
 mod readme_sync;
 mod release_check;
+mod render_review;
 mod sensitive_guard;
 mod site_data;
 mod skill_check;
@@ -44,7 +53,16 @@ fn usage() {
            guide-build [--root <dir>] [--lang ko|en] [--out <dir>] [--md-only]\n\
            mention-audit --repo <owner/repo> [--since <iso>] [--format table|json]\n\
            corpus-summary OUT [--export DIR]\n\
-           compare-build OLD_OUT NEW_OUT"
+           compare-build OLD_OUT NEW_OUT\n\
+           make-brand [--out DIR] [--readme FILE]\n\
+           render-review <card|diff> [options]\n\
+           ir-findings [FILE]\n\
+           ir-metrics <extract|append|failure> [options]\n\
+           ir-report <github|apply|render|guard|comment> [options]\n\
+           audit-candidates --build DIR --snap DIR --out DIR [--limit N]\n\
+           propose-norm-rules <propose|gate> --build DIR --work DIR [options]\n\
+           mutation-survey --body DIR --evidence DIR [--seed N] [--per-kind N]\n\
+           auto-build [--once] [--interval SEC] [--debounce SEC] [--root DIR] [-- CMD...]"
     );
 }
 
@@ -68,6 +86,15 @@ fn main() -> ExitCode {
         "mention-audit" => mention_audit::run(rest),
         "corpus-summary" => corpus_summary::run(rest),
         "compare-build" => compare_build::run(rest),
+        "make-brand" => make_brand::run(rest),
+        "render-review" => render_review::run(rest),
+        "ir-findings" => ir_findings::run(rest),
+        "ir-metrics" => ir_metrics::run(rest),
+        "ir-report" => ir_report::run(rest),
+        "audit-candidates" => audit_candidates::run(rest),
+        "propose-norm-rules" => propose_norm_rules::run(rest),
+        "mutation-survey" => mutation_survey::run(rest),
+        "auto-build" => auto_build::run(rest),
         "-h" | "--help" => {
             usage();
             0

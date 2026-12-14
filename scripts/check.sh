@@ -98,6 +98,7 @@ if command -v cargo >/dev/null 2>&1; then
   cargo build --manifest-path rust/Cargo.toml --release -j "$check_jobs" || record_failure "Rust 릴리스 빌드"
   cargo test --manifest-path rust/Cargo.toml -j "$check_jobs" || record_failure "Rust 워크스페이스 단위 시험"
   cargo test --manifest-path ops/server/klaw-queue-rs/Cargo.toml -j "$check_jobs" || record_failure "Rust 큐(klaw-queue-rs) 단위 시험"
+  cargo test --manifest-path ops/server/klaw-ops-rs/Cargo.toml -j "$check_jobs" || record_failure "Rust 서버 운영(klaw-ops-rs) 단위 시험"
   rust/target/release/klaw-tools sensitive-guard --self-test || record_failure "klaw-tools sensitive-guard 자체 시험"
   rust/target/release/klaw-tools skill-check || record_failure "klaw-tools skill-check"
 else

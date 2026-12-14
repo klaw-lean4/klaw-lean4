@@ -3,5 +3,5 @@ Description=klaw: 상주 서비스와 Remote Control 점검, 내려간 것만 �
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 -I %h/.local/bin/klaw-health --quiet
+ExecStart=%h/.local/bin/klaw-health --quiet
 MemoryMax=128M
