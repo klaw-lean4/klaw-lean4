@@ -1,17 +1,17 @@
-//! klaw-xml parse [--ctx] [--strict] [--part K/N] [--jobs N] [--list FILE] FILE...
+//! klaw-xml parse [--ctx] [--strict] [--doc KIND] [--part K/N] [--jobs N] [--list FILE] FILE...
 //!
 //! 파일마다 한 줄 JSON: {"file": 경로, "law": dict 또는 null, "err": 문자열 또는 null}.
 //! 출력 순서는 입력 순서와 같다. 파일을 창(256개) 단위로 나눠 병렬로 읽고 바로 내보내므로
 //! 말뭉치 전체를 메모리에 들고 있지 않는다.
 
-use klaw_xml::{json_str, parse_law_xml, write_law};
+use klaw_xml::{json_str, kdocs, parse_doc_xml, parse_law_xml, write_law};
 use rayon::prelude::*;
 use std::io::{BufRead, Write};
 
 const WINDOW: usize = 256;
 
 fn usage() -> ! {
-    eprintln!("usage: klaw-xml parse [--ctx] [--strict] [--part K/N] [--jobs N] [--list FILE] FILE...");
+    eprintln!("usage: klaw-xml parse [--ctx] [--strict] [--doc KIND] [--part K/N] [--jobs N] [--list FILE] FILE...");
     std::process::exit(2);
 }
 
@@ -21,11 +21,20 @@ fn main() {
         usage();
     }
     let mut strict = false;
+    let mut doc: Option<String> = None;
     let (mut ctx, mut part, mut jobs, mut files) = (false, None, 0usize, Vec::<String>::new());
     while let Some(a) = args.next() {
         match a.as_str() {
             "--ctx" => ctx = true,
             "--strict" => strict = true,
+            "--doc" => {
+                let v = args.next().unwrap_or_else(|| usage());
+                if !kdocs::is_valid_doc(&v) {
+                    eprintln!("unknown --doc kind: {} (expected one of: {})", v, kdocs::KINDS.join(", "));
+                    std::process::exit(2);
+                }
+                doc = Some(v);
+            }
             "--part" => {
                 let v = args.next().unwrap_or_else(|| usage());
                 let (k, n) = v.split_once('/').unwrap_or_else(|| usage());
@@ -58,16 +67,34 @@ fn main() {
                 .map(|f| {
                     let mut s = String::from("{\"file\": ");
                     json_str(&mut s, f);
-                    match parse_law_xml(f, ctx, part, strict) {
-                        Ok(law) => {
-                            s.push_str(", \"law\": ");
-                            write_law(&mut s, &law);
-                            s.push_str(", \"err\": null}\n");
+                    if let (Some(d), false) = (doc.as_deref(), ctx) {
+                        match parse_doc_xml(f, d) {
+                            Ok(Some(law)) => {
+                                s.push_str(", \"law\": ");
+                                write_law(&mut s, &law);
+                                s.push_str(", \"err\": null}\n");
+                            }
+                            Ok(None) => {
+                                s.push_str(", \"law\": null, \"err\": null}\n");
+                            }
+                            Err(e) => {
+                                s.push_str(", \"law\": null, \"err\": ");
+                                json_str(&mut s, &e);
+                                s.push_str("}\n");
+                            }
                         }
-                        Err(e) => {
-                            s.push_str(", \"law\": null, \"err\": ");
-                            json_str(&mut s, &e);
-                            s.push_str("}\n");
+                    } else {
+                        match parse_law_xml(f, ctx, part, strict) {
+                            Ok(law) => {
+                                s.push_str(", \"law\": ");
+                                write_law(&mut s, &law);
+                                s.push_str(", \"err\": null}\n");
+                            }
+                            Err(e) => {
+                                s.push_str(", \"law\": null, \"err\": ");
+                                json_str(&mut s, &e);
+                                s.push_str("}\n");
+                            }
                         }
                     }
                     s

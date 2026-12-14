@@ -61,10 +61,11 @@ struct Args {
     files_sha: Option<String>,
     latest_mst: bool,
     cache_dir: Option<String>,
+    doc: String,
 }
 
 fn usage_exit(msg: &str) -> ! {
-    eprintln!("usage: klaw-build all --raw RAW --out OUT [--no-lean] [--no-sem] [--jobs JOBS] [--context CONTEXT] [--incremental] [--part PART] [--detc DETC] [--cases CASES] [--trty TRTY] [--trty-norms] [--date DATE] [--python PY] [--ksem DIR] [--parse-cache FILE] [--parse-cache-readonly] [--files-sha FILE]");
+    eprintln!("usage: klaw-build all --raw RAW --out OUT [--doc KIND] [--no-lean] [--no-sem] [--jobs JOBS] [--context CONTEXT] [--incremental] [--part PART] [--detc DETC] [--cases CASES] [--trty TRTY] [--trty-norms] [--date DATE] [--python PY] [--ksem DIR] [--parse-cache FILE] [--parse-cache-readonly] [--files-sha FILE]");
     eprintln!("klaw-build: error: {msg}");
     std::process::exit(2)
 }
@@ -135,6 +136,13 @@ fn parse_args(argv: &[String]) -> Args {
             "--files-sha" => a.files_sha = Some(val(&mut i)),
             "--latest-mst" => a.latest_mst = true,
             "--cache-dir" => a.cache_dir = Some(val(&mut i)),
+            "--doc" => {
+                let v = val(&mut i);
+                if !klaw_xml::kdocs::is_valid_doc(&v) {
+                    usage_exit(&format!("argument --doc: invalid choice: '{v}' (choose from {})", klaw_xml::kdocs::KINDS.join(", ")));
+                }
+                a.doc = v;
+            }
             s if !s.starts_with('-') && cmd.is_none() => cmd = Some(s.to_string()),
             s => usage_exit(&format!("unrecognized arguments: {s}")),
         }
@@ -812,6 +820,7 @@ struct Build {
     expiry_unmarked: i64,
     expiry_skipped: std::collections::BTreeMap<String, i64>,
     expiry_rows: Vec<Value>,
+    doc_stats: std::collections::BTreeMap<String, i64>,
     laws_path: Option<PathBuf>,
     resolve_dir: Option<PathBuf>,
     junyong_idx: Vec<usize>,
@@ -903,6 +912,9 @@ impl Build {
         if a.latest_mst {
             sig_v.push(opt_s("latest_mst"));
         }
+        if !a.doc.is_empty() {
+            sig_v.push(Value::String(format!("doc:{}", a.doc)));
+        }
         let args_sig = Value::Array(sig_v);
         Ok(Build {
             out: PathBuf::from(&a.out),
@@ -910,6 +922,7 @@ impl Build {
             outputs_ok: false, cur_fsha_pre: None, laws: Vec::new(), roundtrip_checked: 0, roundtrip_ok: 0,
             bad: Vec::new(), dup: Vec::new(), superseded: Vec::new(), files_sha256: IndexMap::new(), nfuture: 0,
             expiry_targets: 0, expiry_unmarked: 0, expiry_skipped: std::collections::BTreeMap::new(), expiry_rows: Vec::new(),
+            doc_stats: std::collections::BTreeMap::new(),
             laws_path: None,
             resolve_dir: None, junyong_idx: Vec::new(), nrefs: 0, edges: Vec::new(),
             refs_checked: None, faults_n: 0, rep: None, typing_path: None, penalty: None, mods: Vec::new(),
@@ -1064,8 +1077,7 @@ fn read_at(f: &mut File, at: u64, n: usize) -> R<Vec<u8>> {
 fn stage_parse(b: &mut Build) -> R<bool> {
     let all_files = b.all_files();
     let tmp = b.tmp()?;
-    let ctx_files = b.ctx_files.clone();
-    let ctx_set: HashSet<&String> = ctx_files.iter().collect();
+    let raw_len = b.files.len();
     let pc_path = match &b.a.parse_cache {
         Some(x) => PathBuf::from(x),
         None => p(b, "_parse_cache.pkl"),
@@ -1137,7 +1149,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                 for &i in ids {
                     let f = &all_files[i];
                     // 골격 전용 캐시 (#328): 문맥 요청만 골격을 재사용하고, 전체 요청은 항상 새로 읽는다.
-                    if !ctx_set.contains(f) || t[2] == PV::None {
+                    if i < raw_len || t[2] == PV::None {
                         any_miss = true;
                         continue;
                     }
@@ -1182,11 +1194,11 @@ fn stage_parse(b: &mut Build) -> R<bool> {
     }
     hits.w.flush().map_err(e("hits"))?;
 
-    // 2. 캐시에 없는 파일: klaw-xml (오류가 난 것은 파이썬 parse_law_xml 로 다시. 오류 문구가 그대로 남기 때문)
+    // 2. 캐시에 없는 파일: klaw-xml
     let mut groups: IndexMap<bool, Vec<usize>> = IndexMap::new();
-    for (i, f) in all_files.iter().enumerate() {
+    for (i, _f) in all_files.iter().enumerate() {
         if matches!(got[i], Got::None) {
-            groups.entry(ctx_set.contains(f)).or_default().push(i);
+            groups.entry(i >= raw_len).or_default().push(i);
         }
     }
     let n_miss: usize = groups.values().map(|v| v.len()).sum();
@@ -1199,6 +1211,8 @@ fn stage_parse(b: &mut Build) -> R<bool> {
         cmd.args(["parse", "--jobs", &b.jobs_s(), "--list"]).arg(&lst);
         if *is_ctx {
             cmd.arg("--ctx");
+        } else if !b.a.doc.is_empty() {
+            cmd.args(["--doc", &b.a.doc]);
         }
         if let Some((n, k)) = b.part {
             cmd.args(["--part", &format!("{n}/{k}")]);
@@ -1255,7 +1269,6 @@ fn stage_parse(b: &mut Build) -> R<bool> {
     let mut lw = Spool::new(laws_path.clone())?;
     let mut seen: HashMap<String, String> = HashMap::new();
     let date = b.a.date.clone();
-    let raw_len = b.files.len();
     // 1차 스캔 (#386, #411): --latest-mst 모드에서만 경량 메타 구조체로 역직렬화해
     // 동일 kind:id 중 raw 우선, 기준일 이하 시행 판본 우선, 최신 판본(effective DESC, prom DESC, mst DESC)을 결정적으로 선택한다.
     let mut best_by_key: HashMap<String, (usize, EditionRank)> = HashMap::new();
@@ -1309,7 +1322,9 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                 continue;
             }
             Got::NoLaw => {
-                b.bad.push(f.clone());
+                if b.a.doc.is_empty() {
+                    b.bad.push(f.clone());
+                }
                 continue;
             }
             Got::None => return Err(format!("parse 결과 없음: {f}")),
@@ -1321,7 +1336,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                 // 골격 전용 저장 (#328): 문맥 파싱은 이미 골격이고, 전체 파싱은 context_view 로 골격을
                 // 만들어 낸다. 전체 AST 는 저장하지 않는다. 앞 조각이 같은 원문의 골격을 이미 넣었으면
                 // 값이 같으니 옛 항목을 그대로 둔다 (파이썬: sha_l not in pcache).
-                if *r == 0 && !pending.contains_key(sha) {
+                if *r == 0 && !pending.contains_key(sha) && (*is_ctx || b.a.doc.is_empty()) {
                     if let Some(w) = writer.as_mut() {
                         let skel = if *is_ctx { law.clone() } else { context_view(law.clone()) };
                         let lp = law_to_pv(&skel).map_err(e("pv"))?;
@@ -1395,6 +1410,13 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             }
             let ctx = truthy(law.get("context"));
             if !ctx {
+                if let Some(ds) = law.get("doc_stats").and_then(|v| v.as_object()) {
+                    for (k, v) in ds {
+                        if let Some(n) = v.as_i64() {
+                            *b.doc_stats.entry(k.clone()).or_insert(0) += n;
+                        }
+                    }
+                }
                 if let Some(exp) = law.get("expiry") {
                     let lname = law.get("name").cloned().unwrap_or(json!(""));
                     if let Some(targets) = exp.get("targets").and_then(|x| x.as_array()) {
@@ -1729,6 +1751,14 @@ fn stage_check(b: &mut Build) -> R<bool> {
     }
     if let Some(cs) = case_stats {
         summary.insert("cases".into(), cs);
+    }
+    if !b.a.doc.is_empty() {
+        summary.insert("doc".into(), Value::String(b.a.doc.clone()));
+        let mut dsm = Map::new();
+        for (k, v) in &b.doc_stats {
+            dsm.insert(k.clone(), json!(v));
+        }
+        summary.insert("doc_stats".into(), Value::Object(dsm));
     }
     write_bytes(&p(b, "summary.json"), &indent1(&Value::Object(summary)))?;
     Ok(false)
@@ -3246,6 +3276,7 @@ fn run_full(argv: &[String]) -> i32 {
     let mut max_parallel: usize = 0;
     let mut detc = false;
     let mut law_only = false;
+    let mut no_docs = false;
     let mut no_sem = false;
     let mut no_lean = false;
     let mut date = String::new();
@@ -3282,6 +3313,7 @@ fn run_full(argv: &[String]) -> i32 {
             }
             "--detc" => detc = true,
             "--law-only" => law_only = true,
+            "--no-docs" => no_docs = true,
             "--no-sem" => no_sem = true,
             "--no-lean" => no_lean = true,
             "--date" => { i += 1; if let Some(v) = argv.get(i) { date = ymd(v); } }
@@ -3610,6 +3642,72 @@ fn run_full(argv: &[String]) -> i32 {
                     }
                 }),
             });
+        }
+    }
+
+    // 3. 비법령 문서 (헌재결정례·판례·법령해석례·행정심판례·조약·별표·서식, #258/#419)
+    if !law_only && !no_docs {
+        let ctx_joined = raw_dirs.join(",");
+        for &kind in klaw_xml::kdocs::KINDS {
+            let doc_raw = if kind == "licbyl" {
+                if snap_p.join("licbyl").is_dir() {
+                    Some(raw_dirs[0].clone())
+                } else {
+                    None
+                }
+            } else {
+                let bd = snap_p.join(kind).join("body");
+                if bd.is_dir() {
+                    Some(bd.to_string_lossy().into_owned())
+                } else {
+                    None
+                }
+            };
+            let Some(doc_raw) = doc_raw else { continue };
+            let doc_out = out_p.join(kind);
+            let doc_out_s = doc_out.to_string_lossy().into_owned();
+            let exe_d = exe.clone();
+            let ctx_d = ctx_joined.clone();
+            let date_d = date.clone();
+            let kind_s = kind.to_string();
+            let doc_cache_dir = cache_dir
+                .as_ref()
+                .map(|d| PathBuf::from(d).join(kind).to_string_lossy().into_owned());
+            tasks.push(DagTask {
+                name: kind_s.clone(),
+                deps: vec!["law".into()],
+                heavy: true,
+                run: Box::new(move |per_jobs| {
+                    let mut args: Vec<String> = vec![
+                        "all".into(),
+                        "--raw".into(), doc_raw,
+                        "--context".into(), ctx_d,
+                        "--doc".into(), kind_s,
+                        "--out".into(), doc_out_s,
+                        "--jobs".into(), per_jobs.to_string(),
+                        "--incremental".into(),
+                        "--latest-mst".into(),
+                    ];
+                    if !date_d.is_empty() {
+                        args.extend(["--date".into(), date_d]);
+                    }
+                    if let Some(cd) = doc_cache_dir {
+                        args.extend(["--cache-dir".into(), cd]);
+                    }
+                    if no_sem { args.push("--no-sem".into()); }
+                    if no_lean { args.push("--no-lean".into()); }
+                    Command::new(&exe_d).args(&args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1)
+                }),
+            });
+            if lake {
+                let lean_dir = doc_out.join("lean");
+                tasks.push(DagTask {
+                    name: format!("lake_{kind}"),
+                    deps: vec![kind.to_string()],
+                    heavy: true,
+                    run: Box::new(move |_| run_lake_batched(&lean_dir, lake_batch)),
+                });
+            }
         }
     }
 

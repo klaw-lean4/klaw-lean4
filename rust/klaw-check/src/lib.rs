@@ -249,6 +249,10 @@ pub struct LawIn {
     expiry: Value,
     #[serde(default = "null")]
     doc: Value,
+    #[serde(default = "empty_str")]
+    doc_date: Value,
+    #[serde(default = "false_v")]
+    old_version: Value,
 }
 
 /// klaw-xml parse 출력 한 줄 `{"file", "law", "err"}`
@@ -309,6 +313,9 @@ pub struct Law {
     pub expiries: Vec<Obj>,
     base_date: String,
     doc: Option<String>,
+    doc_date: String,
+    old_version: bool,
+    eff_digits: String,
 }
 
 /// `_after(v)`: 기준일보다 뒤인 시행일(9999년 자리 표시자 제외)이면 그 값, 아니면 "".
@@ -493,6 +500,9 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
         signals::signal_faults(&l.id, &l.name, &sarts, &l.add_signals)?
     };
     let doc = l.doc.as_str().map(|s| s.to_string());
+    let doc_date = digits_only(text_of(&l.doc_date)?);
+    let old_version = truthy(&l.old_version);
+    let eff_digits = digits_only(text_of(&l.effective)?);
     let periods = if truthy(&l.context) || !truthy(&l.eff_clause) {
         vec![]
     } else {
@@ -509,6 +519,9 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
         expiries,
         base_date: text_of(&l.base_date)?.to_string(),
         doc,
+        doc_date,
+        old_version,
+        eff_digits,
         id: l.id,
         name: l.name,
         context: truthy(&l.context),
@@ -955,6 +968,46 @@ impl Checker {
         Ok(Some(f))
     }
 
+    /// 비법령 문서(`doc`)의 이어지지 않는 인용을 결함으로 단정할 수 없는 까닭 (`kdocs.unverifiable`).
+    fn doc_unverifiable(&self, r: &Obj, di: usize, w: &Want) -> Option<String> {
+        let src_id = r.get("src").and_then(|v| v.as_str())?;
+        let &si = self.byid.get(src_id)?;
+        let src = &self.laws[si];
+        let k = src.doc.as_deref()?;
+        let dst = &self.laws[di];
+        if matches!(k, "detc" | "prec" | "expc" | "decc") {
+            if src.old_version {
+                return Some("oldVersion".into());
+            }
+            if r.get("same_law").is_some_and(truthy) {
+                return Some("sameLaw".into());
+            }
+            if src.doc_date.len() != 8 || dst.eff_digits.len() != 8 || src.doc_date < dst.eff_digits {
+                return Some("versionUnknown".into());
+            }
+        }
+        if let Some(d) = r.get("doubt").and_then(|v| v.as_str()) {
+            if !d.is_empty() {
+                return Some(d.into());
+            }
+        }
+        if k == "licbyl" && r.get("bare").is_some_and(truthy) {
+            return Some("bareArticle".into());
+        }
+        if k == "trty" {
+            if dst.id != src.id {
+                return Some("versionUnknown".into());
+            }
+            if !r.get("explicit").is_some_and(truthy) {
+                return Some("otherTreaty".into());
+            }
+            if w.para.nz() || w.item.nz() || w.mok.nz() {
+                return Some("paraStyle".into());
+            }
+        }
+        None
+    }
+
     /// 중복 조문번호
     pub fn duplicate_faults(&self) -> R<Vec<Obj>> {
         let mut out = Vec::new();
@@ -1114,9 +1167,14 @@ impl Checker {
                 out.ok = true;
             }
             Some(mut f) => {
-                r.insert("status".into(), s("fault"));
-                self.date_adjust(&mut f)?;
-                out.fault = Some(f);
+                if let Some(why) = self.doc_unverifiable(r, di, &w) {
+                    r.insert("status".into(), s("unverifiable"));
+                    r.insert("status_note".into(), s(&why));
+                } else {
+                    r.insert("status".into(), s("fault"));
+                    self.date_adjust(&mut f)?;
+                    out.fault = Some(f);
+                }
             }
         }
         finish(r, out)

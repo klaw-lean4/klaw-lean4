@@ -5,14 +5,17 @@
 
 mod dom;
 pub mod expiry;
+pub mod kdocs;
 pub mod py;
 mod pytables;
 pub mod signals;
 
+pub use kdocs::parse_doc_xml;
 use py::{is_decimal, isdigit, mul1000_add, norm, prefix_chars, py_int, strip, Int};
 use regex::Regex;
 use dom::{Dom, El};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 // ------------------------------------------------------------ 상수 (klawc.py 와 같은 이름)
@@ -186,6 +189,7 @@ pub struct Art {
     pub note_date: Option<String>,
     pub note_detc: Vec<(String, Vec<String>, String)>,
     pub fine_text: Option<FineText>,
+    pub no_sem: bool,
 }
 pub struct Annex {
     pub kind: i64,
@@ -239,6 +243,17 @@ pub struct Law {
     pub expiry: expiry::Expiry,
     /// skeleton() 이 맨 끝에 덧붙인다
     pub context: bool,
+    /// 비법령 문서 전용 메타데이터 (kdocs, #258/#419). 법령일 때는 모두 None.
+    pub doc: Option<String>,
+    pub doc_date: Option<String>,
+    pub old_version: Option<bool>,
+    pub own_name: Option<String>,
+    pub level: Option<i64>,
+    pub case_atom: Option<String>,
+    pub fams: Option<Vec<String>>,
+    pub fam: Option<String>,
+    pub ratified: Option<String>,
+    pub doc_stats: Option<BTreeMap<String, i64>>,
 }
 
 type R<T> = Result<T, String>;
@@ -324,6 +339,7 @@ fn articles_from_text(full: &str) -> R<Vec<Art>> {
             note_date: None,
             note_detc: vec![],
             fine_text: None,
+            no_sem: false,
         });
     }
     Ok(arts)
@@ -704,6 +720,16 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
         annexes: vec![],
         expiry: expiry::Expiry::empty(),
         context: false,
+        doc: None,
+        doc_date: None,
+        old_version: None,
+        own_name: None,
+        level: None,
+        case_atom: None,
+        fams: None,
+        fam: None,
+        ratified: None,
+        doc_stats: None,
     };
 
     let jm = find(root, "조문");
@@ -763,6 +789,7 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
                         note_date: if nd.is_empty() { None } else { Some(nd.clone()) },
                         note_detc: nds.clone(),
                         fine_text: None,
+                        no_sem: false,
                     };
                     if roundtrip(u, &art) {
                         law.articles.push(art);
@@ -786,6 +813,7 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
                 note_date: if nd.is_empty() { None } else { Some(nd) },
                 note_detc: nds,
                 fine_text: None,
+                no_sem: false,
             };
             for h in findall(u, "항") {
                 let hn = txt(h, "항번호");
@@ -1052,6 +1080,9 @@ fn write_art(out: &mut String, a: &Art) {
             out.push(']');
         });
         fo.end();
+    }
+    if a.no_sem {
+        o.b("no_sem", true);
     }
     o.end();
 }
@@ -1365,6 +1396,40 @@ pub fn write_law(out: &mut String, l: &Law) {
     }
     if l.context {
         o.b("context", true);
+    }
+    if let Some(d) = &l.doc {
+        o.s("doc", d);
+    }
+    if let Some(dd) = &l.doc_date {
+        o.s("doc_date", dd);
+    }
+    if let Some(ov) = l.old_version {
+        o.b("old_version", ov);
+    }
+    if let Some(on) = &l.own_name {
+        o.s("own_name", on);
+    }
+    if let Some(lv) = l.level {
+        o.n("level", lv);
+    }
+    if let Some(ca) = &l.case_atom {
+        o.s("case_atom", ca);
+    }
+    if let Some(fs) = &l.fams {
+        list(o.key("fams"), fs, |out, x| json_str(out, x));
+    }
+    if let Some(fm) = &l.fam {
+        o.s("fam", fm);
+    }
+    if let Some(rat) = &l.ratified {
+        o.s("ratified", rat);
+    }
+    if let Some(ds) = &l.doc_stats {
+        let mut dso = Obj::new(o.key("doc_stats"));
+        for (k, v) in ds {
+            dso.n(k, *v);
+        }
+        dso.end();
     }
     o.end();
 }
