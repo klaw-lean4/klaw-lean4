@@ -14,11 +14,78 @@ use std::sync::OnceLock;
 
 pub const CASE: &[&str] = &["detc", "prec", "expc", "decc"];
 pub const KINDS: &[&str] = &["detc", "prec", "expc", "decc", "trty", "licbyl"];
+/// 93종 풀 스냅샷에 포함된 확장 비법령 결정·해석·위원회·사전컨설팅 타깃 (`--ext-docs` 및 `--doc <KIND>` 지원).
+pub const EXT_KINDS: &[&str] = &[
+    // 특별행정심판재결례 4종
+    "ttSpecialDecc",
+    "kmstSpecialDecc",
+    "acrSpecialDecc",
+    "adapSpecialDecc",
+    // 중앙부처 1차 법령해석 39종
+    "moelCgmExpc",
+    "molitCgmExpc",
+    "mofCgmExpc",
+    "moisCgmExpc",
+    "meCgmExpc",
+    "kcsCgmExpc",
+    "moeCgmExpc",
+    "msitCgmExpc",
+    "mpvaCgmExpc",
+    "mndCgmExpc",
+    "mafraCgmExpc",
+    "mcstCgmExpc",
+    "mojCgmExpc",
+    "mohwCgmExpc",
+    "motieCgmExpc",
+    "mogefCgmExpc",
+    "mofaCgmExpc",
+    "mssCgmExpc",
+    "mouCgmExpc",
+    "molegCgmExpc",
+    "mfdsCgmExpc",
+    "mpmCgmExpc",
+    "kmaCgmExpc",
+    "khsCgmExpc",
+    "rdaCgmExpc",
+    "npaCgmExpc",
+    "dapaCgmExpc",
+    "mmaCgmExpc",
+    "kfsCgmExpc",
+    "nfaCgmExpc",
+    "okaCgmExpc",
+    "ppsCgmExpc",
+    "kdcaCgmExpc",
+    "kostatCgmExpc",
+    "kipoCgmExpc",
+    "kcgCgmExpc",
+    "naaccCgmExpc",
+    "moefCgmExpc",
+    "ntsCgmExpc",
+    // 위원회 결정문 12종
+    "ppc",
+    "eiac",
+    "ftc",
+    "acr",
+    "fsc",
+    "nlrc",
+    "kcc",
+    "iaciac",
+    "oclt",
+    "ecc",
+    "sfc",
+    "nhrck",
+    // 감사원 사전컨설팅 의견서
+    "baiPvcs",
+];
 pub const CASE_LEVEL: i64 = 9;
 pub const SEC: i64 = 100_000_000;
 
 pub fn is_valid_doc(kind: &str) -> bool {
-    KINDS.contains(&kind)
+    KINDS.contains(&kind) || EXT_KINDS.contains(&kind)
+}
+
+pub fn is_case_doc(kind: &str) -> bool {
+    CASE.contains(&kind) || EXT_KINDS.contains(&kind)
 }
 
 fn kind_name(kind: &str) -> &'static str {
@@ -29,6 +96,24 @@ fn kind_name(kind: &str) -> &'static str {
         "decc" => "행정심판례",
         "trty" => "조약",
         "licbyl" => "별표·서식",
+        "ttSpecialDecc" => "조세심판재결례",
+        "kmstSpecialDecc" => "해양안전심판재결례",
+        "acrSpecialDecc" => "국민권익위특별행정심판례",
+        "adapSpecialDecc" => "인사혁신처소청심사재결례",
+        "baiPvcs" => "감사원사전컨설팅의견서",
+        "ppc" => "개인정보보호위원회결정문",
+        "eiac" => "고용보험심사위원회결정문",
+        "ftc" => "공정거래위원회결정문",
+        "acr" => "국민권익위원회결정문",
+        "fsc" => "금융위원회결정문",
+        "nlrc" => "노동위원회결정문",
+        "kcc" => "방송통신위원회결정문",
+        "iaciac" => "산업재해보상보험재심사위원회결정문",
+        "oclt" => "중앙토지수용위원회결정문",
+        "ecc" => "중앙환경분쟁조정위원회결정문",
+        "sfc" => "증권선물위원회결정문",
+        "nhrck" => "국가인권위원회결정문",
+        k if k.ends_with("CgmExpc") => "중앙부처법령해석",
         _ => "",
     }
 }
@@ -48,9 +133,9 @@ fn sec_code(name: &str) -> i64 {
 }
 
 struct CaseSpec {
-    id_tag: &'static str,
-    no_tag: &'static str,
-    date_tag: &'static str,
+    id_tags: &'static [&'static str],
+    no_tags: &'static [&'static str],
+    date_tags: &'static [&'static str],
     secs: &'static [(&'static str, &'static str)],
     whole: Option<&'static str>,
     skip: &'static [&'static str],
@@ -60,40 +145,96 @@ struct CaseSpec {
 fn case_spec(kind: &str) -> Option<CaseSpec> {
     match kind {
         "detc" => Some(CaseSpec {
-            id_tag: "헌재결정례일련번호",
-            no_tag: "사건번호",
-            date_tag: "종국일자",
+            id_tags: &["헌재결정례일련번호"],
+            no_tags: &["사건번호"],
+            date_tags: &["종국일자"],
             secs: &[("결정요지", "결정요지")],
             whole: Some("전문"),
             skip: &["판시사항", "전문", "심판대상조문"],
             extra: &["참조조문", "심판대상조문"],
         }),
         "prec" => Some(CaseSpec {
-            id_tag: "판례정보일련번호",
-            no_tag: "사건번호",
-            date_tag: "선고일자",
+            id_tags: &["판례정보일련번호", "판례일련번호"],
+            no_tags: &["사건번호"],
+            date_tags: &["선고일자"],
             secs: &[("판결요지", "판결요지")],
             whole: Some("판례내용"),
             skip: &["판시사항", "판례내용"],
             extra: &["참조조문"],
         }),
         "expc" => Some(CaseSpec {
-            id_tag: "법령해석례일련번호",
-            no_tag: "안건번호",
-            date_tag: "해석일자",
+            id_tags: &["법령해석례일련번호"],
+            no_tags: &["안건번호"],
+            date_tags: &["해석일자"],
             secs: &[("회답", "회답")],
             whole: None,
             skip: &["질의요지", "이유"],
             extra: &["안건명", "질의요지"],
         }),
         "decc" => Some(CaseSpec {
-            id_tag: "행정심판례일련번호",
-            no_tag: "사건번호",
-            date_tag: "의결일자",
+            id_tags: &["행정심판례일련번호", "행정심판재결례일련번호"],
+            no_tags: &["사건번호"],
+            date_tags: &["의결일자"],
             secs: &[("재결요지", "재결요지"), ("주문", "주문")],
             whole: None,
             skip: &["청구취지", "이유"],
             extra: &[],
+        }),
+        k if k.ends_with("SpecialDecc") => Some(CaseSpec {
+            id_tags: &["특별행정심판재결례일련번호"],
+            no_tags: &["사건번호", "청구번호", "재결번호"],
+            date_tags: &["의결일자", "처분일자"],
+            secs: &[
+                ("재결요지", "재결요지"),
+                ("처분요지", "결정요지"),
+                ("주문", "주문"),
+            ],
+            whole: None,
+            skip: &["청구취지", "이유", "소청이유"],
+            extra: &["사건명", "소청사례명", "관련법령", "관계법령"],
+        }),
+        k if k.ends_with("CgmExpc") => Some(CaseSpec {
+            id_tags: &["법령해석일련번호"],
+            no_tags: &["안건번호"],
+            date_tags: &["해석일자", "등록일시"],
+            secs: &[("회답", "회답")],
+            whole: None,
+            skip: &["질의요지", "이유"],
+            extra: &["안건명", "질의요지", "관련법령"],
+        }),
+        "baiPvcs" => Some(CaseSpec {
+            id_tags: &["감사원사전컨설팅의견서일련번호"],
+            no_tags: &["접수번호"],
+            date_tags: &["회답일자"],
+            secs: &[
+                ("요지", "결정요지"),
+                ("검토결과", "회답"),
+                ("종합의견", "회답"),
+            ],
+            whole: None,
+            skip: &["개요"],
+            extra: &["의견서명", "판단기준"],
+        }),
+        "ppc" | "eiac" | "ftc" | "acr" | "fsc" | "nlrc" | "kcc" | "iaciac" | "oclt" | "ecc"
+        | "sfc" | "nhrck" => Some(CaseSpec {
+            id_tags: &["결정문일련번호"],
+            no_tags: &["사건번호", "안건번호", "의결번호", "의안번호", "결정번호"],
+            date_tags: &["의결일자", "결정일자", "의결연월일", "의결일", "등록일"],
+            secs: &[
+                ("결정요지", "결정요지"),
+                ("판정요지", "결정요지"),
+                ("판단요지", "결정요지"),
+                ("판정사항", "결정요지"),
+                ("판단", "결정요지"),
+                ("주요내용", "결정요지"),
+                ("주문요지", "주문"),
+                ("주문", "주문"),
+                ("판정결과", "주문"),
+                ("조치내용", "주문"),
+            ],
+            whole: Some("의결문"),
+            skip: &["청구취지", "신청취지", "이유", "조치이유", "내용"],
+            extra: &["사건명", "안건명", "제목", "사건", "민원표시", "관련규정"],
         }),
         _ => None,
     }
@@ -411,29 +552,48 @@ fn base_doc_law(path: &str, sha256: String, doc: &str) -> Law {
     }
 }
 
+fn first_nonempty_joined(root: Node, tags: &[&str]) -> String {
+    for &t in tags {
+        let v = tag_text_joined(root, t);
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    String::new()
+}
+
 fn parse_case(kind: &str, root: Node, path: &str, sha: String) -> Option<Law> {
     let spec = case_spec(kind)?;
-    let did = tag_text_joined(root, spec.id_tag).trim().to_string();
+    let did = first_nonempty_joined(root, spec.id_tags);
     if did.is_empty() {
         return None;
     }
-    let no = tag_text_joined(root, spec.no_tag).trim().to_string();
+    let no = first_nonempty_joined(root, spec.no_tags);
     let mut arts = Vec::new();
     let mut st: BTreeMap<String, i64> = BTreeMap::new();
+    let mut emitted_sec_codes: BTreeSet<i64> = BTreeSet::new();
 
     for &(tag, sec_name) in spec.secs {
+        let sc = sec_code(sec_name);
+        if emitted_sec_codes.contains(&sc) {
+            continue;
+        }
         let t = plain_style(&plain(&tag_text_joined(root, tag)));
         if !t.trim().is_empty() {
+            emitted_sec_codes.insert(sc);
             arts.push(make_section(sec_name, blocks(&t), 0, String::new(), false));
         }
     }
     if let Some(whole_tag) = spec.whole {
-        let full = plain(&tag_text_joined(root, whole_tag));
-        let j = jumun(&full);
-        if !j.is_empty() {
-            arts.push(make_section("주문", blocks(&j), 0, String::new(), false));
-        } else if !full.trim().is_empty() {
-            *st.entry("noOrder".to_string()).or_insert(0) += 1;
+        if !emitted_sec_codes.contains(&sec_code("주문")) {
+            let full = plain(&tag_text_joined(root, whole_tag));
+            let j = jumun(&full);
+            if !j.is_empty() {
+                arts.push(make_section("주문", blocks(&j), 0, String::new(), false));
+            } else if !full.trim().is_empty() {
+                *st.entry("noOrder".to_string()).or_insert(0) += 1;
+            }
         }
     }
     for &tag in spec.skip {
@@ -466,7 +626,7 @@ fn parse_case(kind: &str, root: Node, path: &str, sha: String) -> Option<Law> {
 
     let combined = format!("{said}\n{refs}");
     let old_ver = rx().old_ver.is_match(&combined);
-    let dt = doc_date(tag_text_joined(root, spec.date_tag).trim());
+    let dt = doc_date(&first_nonempty_joined(root, spec.date_tags));
     let kname = kind_name(kind);
     let display_no = if no.is_empty() { &did } else { &no };
 
@@ -829,7 +989,7 @@ pub fn parse_doc_xml(path: &str, doc: &str) -> Result<Option<Law>, String> {
     };
     let parsed = Document::parse(&xml).map_err(|e| format!("{path}: XML 오류: {e}"))?;
     let root = parsed.root_element();
-    let res = if CASE.contains(&doc) {
+    let res = if is_case_doc(doc) {
         parse_case(doc, root, path, sha)
     } else if doc == "trty" {
         parse_trty(root, path, sha)
@@ -889,6 +1049,23 @@ mod tests {
             if *kind == "prec" {
                 assert!(law.articles[0].paras[0].text.contains("반환하여야 한다."));
             }
+        }
+
+        // 확장 93종 스냅샷 비법령 4대 계열(SpecialDecc, CgmExpc, 위원회, 감사원 사전컨설팅) 검증
+        let ext_samples: &[(&str, &str)] = &[
+            ("ttSpecialDecc", "<SpecialDeccService><특별행정심판재결례일련번호>2040</특별행정심판재결례일련번호><청구번호>조심2024지1</청구번호><의결일자>2025.02.24</의결일자><재결요지>처분청은 과세처분을 취소하여야 합니다.</재결요지><주문>심판청구를 기각한다.</주문><관련법령>「지방세법」 제10조</관련법령></SpecialDeccService>"),
+            ("moelCgmExpc", "<CgmExpcService><법령해석일련번호>30970</법령해석일련번호><안건번호>산안-990</안건번호><해석일자>20211022</해석일자><회답>사업주는 안전모를 지급하여야 합니다.</회답><관련법령>「산업안전보건법」 제38조</관련법령></CgmExpcService>"),
+            ("nlrc", "<NlrcService><결정문일련번호>39265</결정문일련번호><사건번호>2024부해10</사건번호><등록일>20241101</등록일><판정요지>사용자는 근로자를 복직시켜야 한다.</판정요지><판정결과>구제신청을 인용한다.</판정결과></NlrcService>"),
+            ("baiPvcs", "<BaiPvcsService><감사원사전컨설팅의견서일련번호>80</감사원사전컨설팅의견서일련번호><접수번호>23-56</접수번호><회답일자>20240108</회답일자><요지>교육청은 보조금을 지급할 수 있습니다.</요지><검토결과>「평생교육법」 제31조에 따라 지급하여야 한다.</검토결과></BaiPvcsService>"),
+        ];
+        for (kind, xml) in ext_samples {
+            let p = dir.join(format!("{kind}.xml"));
+            std::fs::write(&p, xml).unwrap();
+            let law = parse_doc_xml(p.to_str().unwrap(), kind)
+                .unwrap()
+                .expect("ext doc should parse");
+            assert_eq!(law.doc.as_deref(), Some(*kind));
+            assert!(!law.articles.is_empty(), "{kind} should produce articles");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

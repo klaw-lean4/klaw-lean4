@@ -54,6 +54,72 @@ pub struct StoredUnitSurface {
     pub text: String,
 }
 
+/// `lsAbrv` 공식 법령 약칭 레코드 (`abbreviations.v{N}.json`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct StoredAbbreviation {
+    pub law_id: String,
+    pub bare_id: String,
+    pub name: String,
+    pub abrv: String,
+}
+
+pub fn load_store_abbreviations(
+    store_dir: &Path,
+    manifest: &StoreManifest,
+) -> Result<Vec<StoredAbbreviation>, String> {
+    let Some(af) = &manifest.abbreviations_file else {
+        return Ok(Vec::new());
+    };
+    let p = store_dir.join(af);
+    if !p.is_file() {
+        return Ok(Vec::new());
+    }
+    let bytes = fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", p.display()))
+}
+
+fn collect_abbreviations_from_sources(
+    candidates: &[PathBuf],
+    bare_to_law_id: &HashMap<String, String>,
+    law_map: &BTreeMap<String, LawNode>,
+) -> Result<BTreeSet<StoredAbbreviation>, String> {
+    let mut set = BTreeSet::new();
+    for p in candidates {
+        if !p.is_file() {
+            continue;
+        }
+        read_jsonl_for_each(p, |v| {
+            let raw_lid = val_str(v.get("law_id").or_else(|| v.get("bare_id")));
+            let abrv = val_str(v.get("abrv").or_else(|| v.get("kind")));
+            if raw_lid.is_empty() || abrv.is_empty() {
+                return Ok(());
+            }
+            let bare_id = raw_lid.split(':').next_back().unwrap_or(&raw_lid).to_string();
+            let law_id = if law_map.contains_key(&raw_lid) {
+                raw_lid.clone()
+            } else if let Some(mapped) = bare_to_law_id.get(&bare_id) {
+                mapped.clone()
+            } else {
+                format!("법률:{bare_id}")
+            };
+            let mut name = val_str(v.get("name"));
+            if name.is_empty() {
+                if let Some(ln) = law_map.get(&law_id) {
+                    name = ln.name.clone();
+                }
+            }
+            set.insert(StoredAbbreviation {
+                law_id,
+                bare_id,
+                name,
+                abrv,
+            });
+            Ok(())
+        })?;
+    }
+    Ok(set)
+}
+
 fn val_str(v: Option<&Value>) -> String {
     match v {
         Some(Value::String(s)) => s.clone(),
@@ -800,6 +866,21 @@ pub fn ingest_build_dir(
         }
     }
 
+    let abrv_set = collect_abbreviations_from_sources(
+        &[
+            build_out.join("ls_abrv.jsonl"),
+            store_dir.join("_ls_abrv.jsonl"),
+        ],
+        &bare_to_law_id,
+        &law_map,
+    )?;
+    let abrv_bytes_opt = if abrv_set.is_empty() {
+        None
+    } else {
+        let vec_a: Vec<StoredAbbreviation> = abrv_set.into_iter().collect();
+        Some(serde_json::to_vec(&vec_a).map_err(|e| e.to_string())?)
+    };
+
     let laws_vec: Vec<LawNode> = law_map.into_values().collect();
     let temp_idx: HashMap<&str, u32> = laws_vec
         .iter()
@@ -848,6 +929,7 @@ pub fn ingest_build_dir(
                 count: conflicts_count,
             }),
             unit_surfaces_prewritten: Some((surfaces_fname, surfaces_sha256)),
+            abbreviations_bytes: abrv_bytes_opt.as_deref(),
             ..Default::default()
         },
     )
@@ -1087,6 +1169,36 @@ pub fn merge_sub_stores(
         .sync_all()
         .map_err(|e| e.to_string())?;
 
+    let mut bare_to_merged_id: HashMap<String, String> = HashMap::new();
+    for r in manifest_map.values() {
+        if !r.superseded {
+            bare_to_merged_id
+                .entry(r.bare_id.clone())
+                .or_insert_with(|| r.law_id.clone());
+        }
+    }
+    let mut merged_abrvs = collect_abbreviations_from_sources(
+        &[out_store.join("_ls_abrv.jsonl")],
+        &bare_to_merged_id,
+        &law_map,
+    )?;
+    for (sd, sm) in &sub_loaded {
+        for mut a in load_store_abbreviations(sd, sm)? {
+            if !law_map.contains_key(&a.law_id) {
+                if let Some(mapped) = bare_to_merged_id.get(&a.bare_id) {
+                    a.law_id = mapped.clone();
+                }
+            }
+            merged_abrvs.insert(a);
+        }
+    }
+    let merged_abrv_bytes = if merged_abrvs.is_empty() {
+        None
+    } else {
+        let vec_a: Vec<StoredAbbreviation> = merged_abrvs.into_iter().collect();
+        Some(serde_json::to_vec(&vec_a).map_err(|e| e.to_string())?)
+    };
+
     let laws_vec: Vec<LawNode> = law_map.into_values().collect();
     let temp_idx: HashMap<&str, u32> = laws_vec
         .iter()
@@ -1133,6 +1245,7 @@ pub fn merge_sub_stores(
                 count: conflicts_count,
             }),
             unit_surfaces_prewritten: Some((surfaces_fname, surfaces_sha256)),
+            abbreviations_bytes: merged_abrv_bytes.as_deref(),
             ..Default::default()
         },
     )

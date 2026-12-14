@@ -2,9 +2,9 @@
 
 use klaw_query::{
     analyze_impact_with_surfaces, build_reverify_plan, diff_generations,
-    filter_conflicts_streaming, filter_norms_indexed_or_streaming, load_jsonl_vec,
-    query_articles_indexed_or_streaming, search_laws, search_norms_indexed_or_streaming,
-    traverse_khop, ImpactMode,
+    filter_conflicts_streaming, filter_norms_indexed_or_streaming, load_abbreviations_if_present,
+    load_jsonl_vec, query_articles_indexed_or_streaming, resolve_law_id_or_abrv,
+    search_laws_with_abrv, search_norms_indexed_or_streaming, traverse_khop, ImpactMode,
 };
 use klaw_store::ingest::StoredUnitSurface;
 use klaw_store::key::Provenance12;
@@ -334,7 +334,8 @@ fn main() -> ExitCode {
                 eprintln!("law_id 필요");
                 return ExitCode::from(2);
             };
-            let Some(idx) = graph.find_law_idx(lid) else {
+            let abrvs = load_abbreviations_if_present(sdir_p, &manifest);
+            let Some(idx) = resolve_law_id_or_abrv(&graph, &abrvs, lid) else {
                 eprintln!("법령 없음: {lid}");
                 return ExitCode::from(1);
             };
@@ -642,7 +643,8 @@ fn main() -> ExitCode {
             };
             let mut hits = Vec::new();
             if scope == "laws" || scope == "all" {
-                hits.extend(search_laws(&graph, q, limit));
+                let abrvs = load_abbreviations_if_present(sdir_p, &manifest);
+                hits.extend(search_laws_with_abrv(&graph, &abrvs, q, limit));
             }
             if scope == "norms" || scope == "all" {
                 let norm_hits = match search_norms_indexed_or_streaming(sdir_p, &manifest, q, limit)

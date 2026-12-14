@@ -74,8 +74,62 @@ pub struct CopyBundleSummary {
     pub norms_loaded: usize,
     #[serde(default)]
     pub findings_loaded: usize,
+    #[serde(default)]
+    pub abrv_loaded: usize,
+    #[serde(default)]
+    pub del_history_loaded: usize,
+    #[serde(default)]
+    pub snap_targets_loaded: usize,
+    #[serde(default)]
+    pub snap_catalog_loaded: usize,
     pub copy_files: Vec<String>,
     pub sql_script: String,
+}
+
+/// 93종 풀 스냅샷 디렉터리명을 Plane 2 정규 `kind` (`law` | `admrul` | `ordin`) 및 MST 충돌 우선순위(낮을수록 우선)로 매핑한다.
+pub fn canonical_db_kind_and_priority(raw_source: &str) -> (&'static str, u8) {
+    match raw_source.trim() {
+        "law" => ("law", 0),
+        "eflaw_current" => ("law", 1),
+        "eflaw_upcoming" => ("law", 2),
+        "eflaw_history" => ("law", 3),
+        "admrul" => ("admrul", 0),
+        "school" => ("admrul", 1),
+        "public" => ("admrul", 2),
+        "pi" => ("admrul", 3),
+        "ordin" => ("ordin", 0),
+        other if other.contains("ordin") => ("ordin", 9),
+        other if other.contains("adm") => ("admrul", 9),
+        _ => ("law", 9),
+    }
+}
+
+/// `--kinds all-laws` (또는 `full`) 별칭을 93종 스냅샷의 전체 법령·연혁·예정·행정규칙·학칙/공단·자치법규 디렉터리 목록으로 확장한다.
+pub fn expand_requested_kinds(kinds: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for k in kinds {
+        let t = k.trim();
+        if matches!(t, "all-laws" | "all_laws" | "full") {
+            for s in [
+                "law",
+                "eflaw_current",
+                "eflaw_upcoming",
+                "eflaw_history",
+                "admrul",
+                "school",
+                "public",
+                "pi",
+                "ordin",
+            ] {
+                if !out.iter().any(|x| x == s) {
+                    out.push(s.to_string());
+                }
+            }
+        } else if !t.is_empty() && !out.iter().any(|x| x == t) {
+            out.push(t.to_string());
+        }
+    }
+    out
 }
 
 /// 법종구분 문자열을 7단계 위계 이름으로 정규화한다 (`db/loader.py` 동치).
@@ -277,6 +331,7 @@ pub fn extract_version_record_bytes(
     kind: &str,
     fetched_on: PgDate,
 ) -> Result<VersionRecord, String> {
+    let (canon_kind, _) = canonical_db_kind_and_priority(kind);
     let path_str = xml_path.to_string_lossy();
     let parsed: Law = parse_law_bytes(&path_str, &raw_xml, false, None, false)?;
     if parsed.id.trim().is_empty() {
@@ -297,12 +352,12 @@ pub fn extract_version_record_bytes(
     } else {
         serial_xml
     };
-    let law_id = format!("{kind}:{}", parsed.id.trim());
-    let mst = format!("{kind}:{serial}");
+    let law_id = format!("{canon_kind}:{}", parsed.id.trim());
+    let mst = format!("{canon_kind}:{serial}");
     let effective = PgDate::parse_flexible(&parsed.effective)
         .or(promulgated)
         .unwrap_or(fetched_on);
-    let level = normalize_level(kind, &parsed.kind);
+    let level = normalize_level(canon_kind, &parsed.kind);
     let name = if parsed.name.trim().is_empty() {
         stem.to_string()
     } else {
@@ -346,7 +401,7 @@ pub fn extract_version_record_bytes(
     Ok(VersionRecord {
         mst,
         law_id,
-        kind: kind.to_string(),
+        kind: canon_kind.to_string(),
         level,
         name,
         promulgated,
@@ -370,9 +425,13 @@ pub fn extract_version_record(xml_path: &Path, kind: &str, fetched_on: PgDate) -
 /// 동일 `law_id` 의 판본들을 시행일 순으로 정렬해 `EXCLUDE USING gist (law_id WITH =, valid WITH &&)` 위반이 없도록
 /// `[eff_i, eff_{i+1})` 반열린 구간을 결정적으로 부여한다.
 pub fn assign_valid_ranges(records: Vec<VersionRecord>) -> Vec<VersionRecord> {
+    // 1차: 동일 mst PK 중복 제거 (먼저 들어온 상위 우선순위 소스 유지)
+    let mut seen_msts: HashSet<String> = HashSet::with_capacity(records.len());
     let mut by_law: BTreeMap<String, Vec<VersionRecord>> = BTreeMap::new();
     for r in records {
-        by_law.entry(r.law_id.clone()).or_default().push(r);
+        if seen_msts.insert(r.mst.clone()) {
+            by_law.entry(r.law_id.clone()).or_default().push(r);
+        }
     }
 
     let min_date = PgDate::new(1900, 1, 1).unwrap();
@@ -421,21 +480,42 @@ pub fn assign_valid_ranges(records: Vec<VersionRecord>) -> Vec<VersionRecord> {
     out
 }
 
-pub fn discover_xml_files(raw_dir: &Path, kind: &str) -> Vec<PathBuf> {
-    let candidates = [
-        raw_dir.join(kind).join("body"),
-        raw_dir.join(kind),
-        raw_dir.to_path_buf(),
-    ];
+fn discover_xml_files_with_ino(raw_dir: &Path, kind: &str) -> Vec<(PathBuf, u64)> {
+    let is_snap_root = raw_dir.join("status.json").is_file() || raw_dir.join("law").is_dir();
+    let mut candidates = vec![raw_dir.join(kind).join("body"), raw_dir.join(kind)];
+    if !is_snap_root {
+        candidates.push(raw_dir.to_path_buf());
+    }
     for d in candidates {
         if d.is_dir() {
             if let Ok(rd) = fs::read_dir(&d) {
-                let mut xmls: Vec<PathBuf> = rd
+                let mut xmls: Vec<(PathBuf, u64)> = rd
                     .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("xml"))
+                    .filter_map(|e| {
+                        let fname = e.file_name();
+                        let s = fname.to_str()?;
+                        if s.starts_with('.')
+                            || s.ends_with(".part")
+                            || s.ends_with(".tmp")
+                            || !s.ends_with(".xml")
+                        {
+                            return None;
+                        }
+                        if e.file_type().ok()?.is_file() {
+                            #[cfg(unix)]
+                            let ino = {
+                                use std::os::unix::fs::DirEntryExt;
+                                e.ino()
+                            };
+                            #[cfg(not(unix))]
+                            let ino = 0u64;
+                            Some((e.path(), ino))
+                        } else {
+                            None
+                        }
+                    })
                     .collect();
-                xmls.sort();
+                xmls.sort_by(|a, b| a.0.cmp(&b.0));
                 if !xmls.is_empty() {
                     return xmls;
                 }
@@ -445,14 +525,22 @@ pub fn discover_xml_files(raw_dir: &Path, kind: &str) -> Vec<PathBuf> {
     Vec::new()
 }
 
+pub fn discover_xml_files(raw_dir: &Path, kind: &str) -> Vec<PathBuf> {
+    discover_xml_files_with_ino(raw_dir, kind)
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect()
+}
+
 pub fn load_directory(
     raw_dir: &Path,
     kinds: &[String],
     fetched_on: PgDate,
     limit: usize,
 ) -> Result<Vec<VersionRecord>, String> {
+    let expanded = expand_requested_kinds(kinds);
     let mut records = Vec::new();
-    for kind in kinds {
+    for kind in &expanded {
         let mut files = discover_xml_files(raw_dir, kind);
         if limit > 0 && files.len() > limit {
             files.truncate(limit);
@@ -467,6 +555,7 @@ pub fn load_directory(
 #[derive(Clone)]
 struct HeaderMeta {
     input_seq: usize,
+    source_prio: u8,
     kind: String,
     path: PathBuf,
     law_id: String,
@@ -612,12 +701,14 @@ fn try_fast_header_meta(
         serial_xml.as_str()
     };
 
+    let (canon_kind, source_prio) = canonical_db_kind_and_priority(kind);
     Some(HeaderMeta {
         input_seq,
-        kind: kind.to_string(),
+        source_prio,
+        kind: canon_kind.to_string(),
         path: xml_path.to_path_buf(),
-        law_id: format!("{kind}:{id_trimmed}"),
-        mst: format!("{kind}:{serial}"),
+        law_id: format!("{canon_kind}:{id_trimmed}"),
+        mst: format!("{canon_kind}:{serial}"),
         effective,
         promulgated,
     })
@@ -633,10 +724,12 @@ fn scan_one_header_meta(
     if let Some(m) = try_fast_header_meta(input_seq, kind, xml_path, fetched_on, buf) {
         return Ok(m);
     }
+    let (_, source_prio) = canonical_db_kind_and_priority(kind);
     let rec = extract_version_record(xml_path, kind, fetched_on)?;
     Ok(HeaderMeta {
         input_seq,
-        kind: kind.to_string(),
+        source_prio,
+        kind: rec.kind,
         path: xml_path.to_path_buf(),
         law_id: rec.law_id,
         mst: rec.mst,
@@ -645,7 +738,7 @@ fn scan_one_header_meta(
     })
 }
 
-/// 192K 전 코퍼스를 상수 메모리(`RSS < 250 MB`)와 병렬 워커로 스트리밍하여
+/// 192K~361K 전 코퍼스를 상수 메모리(`RSS < 400 MB`)와 병렬 워커로 스트리밍하여
 /// 인메모리 `write_copy_binary_bundle` 과 바이트 단위로 동일한 `.pgbin` + `load_bundle.sql` 번들을 생성한다.
 pub fn stream_copy_binary_bundle(
     raw_dir: &Path,
@@ -656,12 +749,9 @@ pub fn stream_copy_binary_bundle(
     out_dir: &Path,
     note: &str,
 ) -> Result<CopyBundleSummary, String> {
-    stream_copy_binary_bundle_with_store(raw_dir, kinds, fetched_on, limit, jobs, out_dir, note, None)
+    stream_copy_binary_bundle_full(raw_dir, kinds, fetched_on, limit, jobs, out_dir, note, None, false)
 }
 
-/// Plane 1 `klaw-store` 디렉터리가 함께 주어지면 `001_core.sql` 5종에 더해
-/// `002_deps.sql` (`law_dep_edge.pgbin`) 및 `003_ir_verify.sql` (`norm_ir.pgbin`, `verify_finding.pgbin`)
-/// 총 8종 `.pgbin` 스트림과 통합 `load_bundle.sql` 트랜잭션을 한 번에 생성한다.
 #[allow(clippy::too_many_arguments)]
 pub fn stream_copy_binary_bundle_with_store(
     raw_dir: &Path,
@@ -673,26 +763,47 @@ pub fn stream_copy_binary_bundle_with_store(
     note: &str,
     store_dir: Option<&Path>,
 ) -> Result<CopyBundleSummary, String> {
+    stream_copy_binary_bundle_full(raw_dir, kinds, fetched_on, limit, jobs, out_dir, note, store_dir, false)
+}
+
+/// `001_core`(5종) + 선택적 `002_deps`·`003_ir_verify`(3종, `--store`) + 선택적 `004_snapshot_ext`(4종, `--snap-meta`)
+/// 최대 12종 `.pgbin` 과 통합 트랜잭션 `load_bundle.sql` 을 스트리밍 생성한다.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_copy_binary_bundle_full(
+    raw_dir: &Path,
+    kinds: &[String],
+    fetched_on: PgDate,
+    limit: usize,
+    jobs: usize,
+    out_dir: &Path,
+    note: &str,
+    store_dir: Option<&Path>,
+    include_snap_meta: bool,
+) -> Result<CopyBundleSummary, String> {
+    let expanded_kinds = expand_requested_kinds(kinds);
     let workers = jobs.max(1);
-    let mut inputs: Vec<(usize, String, PathBuf)> = Vec::new();
-    for kind in kinds {
-        let mut files = discover_xml_files(raw_dir, kind);
+    let mut inputs: Vec<(usize, String, PathBuf, u64)> = Vec::new();
+    for kind in &expanded_kinds {
+        let mut files = discover_xml_files_with_ino(raw_dir, kind);
         if limit > 0 && files.len() > limit {
             files.truncate(limit);
         }
-        for p in files {
+        for (p, ino) in files {
             let seq = inputs.len();
-            inputs.push((seq, kind.clone(), p));
+            inputs.push((seq, kind.clone(), p, ino));
         }
     }
+    let mut io_order: Vec<usize> = (0..inputs.len()).collect();
+    io_order.sort_unstable_by_key(|&idx| (inputs[idx].3, idx));
 
-    // Pass 1: 병렬 경량 헤더 스캔 (32 KiB info 블록 우선 + 비표준 XML 전체 파싱 폴백)
+    // Pass 1: 병렬 경량 헤더 스캔 (inode 물리 배치 순차 읽기 + input_seq 결정성 보존)
     let cursor = AtomicUsize::new(0);
     let mut slots: Vec<Option<Result<HeaderMeta, String>>> = (0..inputs.len()).map(|_| None).collect();
     let slot_chunks: usize = 64;
     let chunk_results: Vec<Vec<(usize, Result<HeaderMeta, String>)>> = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(workers);
         let inputs_ref = &inputs;
+        let order_ref = &io_order;
         let cursor_ref = &cursor;
         for _ in 0..workers {
             handles.push(s.spawn(move || {
@@ -700,12 +811,12 @@ pub fn stream_copy_binary_bundle_with_store(
                 let mut local = Vec::new();
                 loop {
                     let start = cursor_ref.fetch_add(slot_chunks, Ordering::Relaxed);
-                    if start >= inputs_ref.len() {
+                    if start >= order_ref.len() {
                         break;
                     }
-                    let end = (start + slot_chunks).min(inputs_ref.len());
-                    for idx in start..end {
-                        let (seq, ref kind, ref path) = inputs_ref[idx];
+                    let end = (start + slot_chunks).min(order_ref.len());
+                    for &idx in &order_ref[start..end] {
+                        let (seq, ref kind, ref path, _) = inputs_ref[idx];
                         let res = scan_one_header_meta(seq, kind, path, fetched_on, &mut head_buf);
                         local.push((idx, res));
                     }
@@ -715,15 +826,32 @@ pub fn stream_copy_binary_bundle_with_store(
         }
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
+    drop(io_order);
     for vec_part in chunk_results {
         for (idx, res) in vec_part {
             slots[idx] = Some(res);
         }
     }
 
-    let mut by_law: BTreeMap<String, Vec<HeaderMeta>> = BTreeMap::new();
+    // 1차 MST PK 중복 제거: law / eflaw_upcoming / eflaw_history 간 동일 MST 일련번호(638건) 충돌 시
+    // source_prio 가 낮은(현행 law 우선) 항목만 남긴다.
+    let mut by_mst: HashMap<String, HeaderMeta> = HashMap::with_capacity(slots.len());
     for item in slots {
         let meta = item.ok_or_else(|| "내부 슬롯 누락".to_string())??;
+        match by_mst.get_mut(&meta.mst) {
+            Some(cur) => {
+                let replace = (meta.source_prio, meta.input_seq) < (cur.source_prio, cur.input_seq);
+                if replace {
+                    *cur = meta;
+                }
+            }
+            None => {
+                by_mst.insert(meta.mst.clone(), meta);
+            }
+        }
+    }
+    let mut by_law: BTreeMap<String, Vec<HeaderMeta>> = BTreeMap::new();
+    for (_, meta) in by_mst {
         by_law.entry(meta.law_id.clone()).or_default().push(meta);
     }
     drop(inputs);
@@ -734,6 +862,7 @@ pub fn stream_copy_binary_bundle_with_store(
         vers.sort_by(|a, b| {
             a.effective
                 .cmp(&b.effective)
+                .then_with(|| b.source_prio.cmp(&a.source_prio))
                 .then_with(|| {
                     a.promulgated
                         .unwrap_or(min_date)
@@ -901,18 +1030,24 @@ pub fn stream_copy_binary_bundle_with_store(
         )?),
         None => None,
     };
+    let snap_meta_stats = if include_snap_meta {
+        Some(write_snapshot_ext_pgbins(raw_dir, out_dir, fetched_on, 0)?)
+    } else {
+        None
+    };
 
     let laws_loaded = seen_laws.len();
     write_load_bundle_sql(
         out_dir,
         fetched_on,
-        kinds,
+        &expanded_kinds,
         note,
         files_loaded,
         laws_loaded,
         articles_loaded,
         dup_articles,
         extra_stats,
+        snap_meta_stats,
     )
 }
 
@@ -1035,7 +1170,204 @@ pub fn write_copy_binary_bundle(
         articles_loaded,
         dup_articles,
         None,
+        None,
     )
+}
+
+#[derive(Clone, Copy, Default)]
+struct SnapMetaCounts {
+    abrv_loaded: usize,
+    del_history_loaded: usize,
+    snap_targets_loaded: usize,
+    snap_catalog_loaded: usize,
+}
+
+fn write_snapshot_ext_pgbins(
+    raw_dir: &Path,
+    out_dir: &Path,
+    fetched_on: PgDate,
+    limit: usize,
+) -> Result<SnapMetaCounts, String> {
+    let mk_writer = |name: &str| -> Result<PgCopyBinaryWriter<BufWriter<File>>, String> {
+        let f = File::create(out_dir.join(name)).map_err(|e| e.to_string())?;
+        PgCopyBinaryWriter::new(BufWriter::with_capacity(256 * 1024, f)).map_err(|e| e.to_string())
+    };
+    let v_str = |v: &Value, k: &str| -> String {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string()
+    };
+
+    // 1. law_abrv.pgbin (law_id, mst, name, abrv, effective, snap_date)
+    let mut abrv_loaded = 0usize;
+    {
+        let mut w = mk_writer("law_abrv.pgbin")?;
+        let abrv_p = raw_dir.join("lsAbrv").join("catalog.jsonl");
+        if abrv_p.is_file() {
+            let mut seen = HashSet::new();
+            let fh = File::open(&abrv_p).map_err(|e| e.to_string())?;
+            for ln in BufReader::new(fh).lines() {
+                let Ok(ln) = ln else { continue };
+                let Ok(v) = serde_json::from_str::<Value>(ln.trim()) else { continue };
+                let bare = v_str(&v, "law_id");
+                let abrv = v_str(&v, "kind");
+                if bare.is_empty() || abrv.is_empty() {
+                    continue;
+                }
+                let law_id = format!("law:{bare}");
+                if !seen.insert(law_id.clone()) {
+                    continue;
+                }
+                let serial = v_str(&v, "serial");
+                let mst = if serial.is_empty() { String::new() } else { format!("law:{serial}") };
+                let name = v_str(&v, "name");
+                let eff = PgDate::parse_flexible(&v_str(&v, "eff"));
+                w.begin_row(6).map_err(|e| e.to_string())?;
+                w.write_text(&law_id).map_err(|e| e.to_string())?;
+                w.write_text(&mst).map_err(|e| e.to_string())?;
+                w.write_text(&name).map_err(|e| e.to_string())?;
+                w.write_text(&abrv).map_err(|e| e.to_string())?;
+                w.write_opt_date(eff).map_err(|e| e.to_string())?;
+                w.write_date(fetched_on).map_err(|e| e.to_string())?;
+                abrv_loaded += 1;
+                if limit > 0 && abrv_loaded >= limit {
+                    break;
+                }
+            }
+        }
+        w.finish().map_err(|e| e.to_string())?;
+    }
+
+    // 2. del_history.pgbin (serial_key, item_id, category, deleted_on, snap_date)
+    let mut del_history_loaded = 0usize;
+    {
+        let mut w = mk_writer("del_history.pgbin")?;
+        let del_p = raw_dir.join("delHst").join("catalog.jsonl");
+        if del_p.is_file() {
+            let mut seen = HashSet::new();
+            let fh = File::open(&del_p).map_err(|e| e.to_string())?;
+            for ln in BufReader::new(fh).lines() {
+                let Ok(ln) = ln else { continue };
+                let Ok(v) = serde_json::from_str::<Value>(ln.trim()) else { continue };
+                let serial_key = v_str(&v, "serial");
+                if serial_key.is_empty() || !seen.insert(serial_key.clone()) {
+                    continue;
+                }
+                let item_id = v_str(&v, "law_id");
+                let cat = {
+                    let k = v_str(&v, "kind");
+                    if k.is_empty() { v_str(&v, "name") } else { k }
+                };
+                let del_on = PgDate::parse_flexible(&v_str(&v, "eff"));
+                w.begin_row(5).map_err(|e| e.to_string())?;
+                w.write_text(&serial_key).map_err(|e| e.to_string())?;
+                w.write_text(&item_id).map_err(|e| e.to_string())?;
+                w.write_text(&cat).map_err(|e| e.to_string())?;
+                w.write_opt_date(del_on).map_err(|e| e.to_string())?;
+                w.write_date(fetched_on).map_err(|e| e.to_string())?;
+                del_history_loaded += 1;
+                if limit > 0 && del_history_loaded >= limit {
+                    break;
+                }
+            }
+        }
+        w.finish().map_err(|e| e.to_string())?;
+    }
+
+    // 3. snap_target_status.pgbin (snap_date, target_dir, phase, total_cnt, cached_cnt, failed_cnt)
+    let mut snap_targets_loaded = 0usize;
+    {
+        let mut w = mk_writer("snap_target_status.pgbin")?;
+        let st_p = raw_dir.join("status.json");
+        if st_p.is_file() {
+            if let Ok(raw) = fs::read_to_string(&st_p) {
+                if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) {
+                    let mut keys: Vec<&String> = map.keys().collect();
+                    keys.sort();
+                    for k in keys {
+                        let obj = &map[k];
+                        let phase = v_str(obj, "phase");
+                        let total = obj.get("total").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+                        let cached = obj.get("cached").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+                        let failed = obj.get("failed").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+                        w.begin_row(6).map_err(|e| e.to_string())?;
+                        w.write_date(fetched_on).map_err(|e| e.to_string())?;
+                        w.write_text(k).map_err(|e| e.to_string())?;
+                        w.write_text(&phase).map_err(|e| e.to_string())?;
+                        w.write_i32(total).map_err(|e| e.to_string())?;
+                        w.write_i32(cached).map_err(|e| e.to_string())?;
+                        w.write_i32(failed).map_err(|e| e.to_string())?;
+                        snap_targets_loaded += 1;
+                    }
+                }
+            }
+        }
+        w.finish().map_err(|e| e.to_string())?;
+    }
+
+    // 4. snap_catalog.pgbin (snap_date, target_dir, serial, item_id, name, sub_kind, eff_raw)
+    let mut snap_catalog_loaded = 0usize;
+    {
+        let mut w = mk_writer("snap_catalog.pgbin")?;
+        if let Ok(rd) = fs::read_dir(raw_dir) {
+            let mut subdirs: Vec<(String, PathBuf)> = rd
+                .flatten()
+                .filter_map(|e| {
+                    let nm = e.file_name().into_string().ok()?;
+                    if nm.starts_with('.') || !e.file_type().ok()?.is_dir() {
+                        return None;
+                    }
+                    let cp = e.path().join("catalog.jsonl");
+                    if cp.is_file() {
+                        Some((nm, cp))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            subdirs.sort_by(|a, b| a.0.cmp(&b.0));
+            for (tdir, cp) in subdirs {
+                let Ok(fh) = File::open(&cp) else { continue };
+                let mut seen_ser = HashSet::new();
+                let mut per_dir = 0usize;
+                for ln in BufReader::with_capacity(256 * 1024, fh).lines() {
+                    let Ok(ln) = ln else { break };
+                    let Ok(v) = serde_json::from_str::<Value>(ln.trim()) else { continue };
+                    let ser = v_str(&v, "serial");
+                    if ser.is_empty() || !seen_ser.insert(ser.clone()) {
+                        continue;
+                    }
+                    let item_id = v_str(&v, "law_id");
+                    let name = v_str(&v, "name");
+                    let sub_kind = v_str(&v, "kind");
+                    let eff_raw = v_str(&v, "eff");
+                    w.begin_row(7).map_err(|e| e.to_string())?;
+                    w.write_date(fetched_on).map_err(|e| e.to_string())?;
+                    w.write_text(&tdir).map_err(|e| e.to_string())?;
+                    w.write_text(&ser).map_err(|e| e.to_string())?;
+                    w.write_text(&item_id).map_err(|e| e.to_string())?;
+                    w.write_text(&name).map_err(|e| e.to_string())?;
+                    w.write_text(&sub_kind).map_err(|e| e.to_string())?;
+                    w.write_text(&eff_raw).map_err(|e| e.to_string())?;
+                    snap_catalog_loaded += 1;
+                    per_dir += 1;
+                    if limit > 0 && per_dir >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        w.finish().map_err(|e| e.to_string())?;
+    }
+
+    Ok(SnapMetaCounts {
+        abrv_loaded,
+        del_history_loaded,
+        snap_targets_loaded,
+        snap_catalog_loaded,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -1354,6 +1686,7 @@ fn write_load_bundle_sql(
     articles_loaded: usize,
     dup_articles: usize,
     extra: Option<ExtraPlane2Counts>,
+    snap_meta: Option<SnapMetaCounts>,
 ) -> Result<CopyBundleSummary, String> {
     let kinds_arr = sql_text_array(kinds);
     let abs_out = fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
@@ -1451,6 +1784,20 @@ fn write_load_bundle_sql(
         sql_quote_str(note),
     );
     script.push_str(&extra_sql);
+    if snap_meta.is_some() {
+        script.push_str(&format!(
+            "CREATE TEMP TABLE _stg_law_abrv (LIKE law_abrv) ON COMMIT DROP;\n\
+             \\copy _stg_law_abrv (law_id, mst, name, abrv, effective, snap_date) FROM 'law_abrv.pgbin' WITH (FORMAT binary)\n\
+             INSERT INTO law_abrv SELECT * FROM _stg_law_abrv ON CONFLICT (law_id) DO UPDATE SET mst = EXCLUDED.mst, name = EXCLUDED.name, abrv = EXCLUDED.abrv, effective = EXCLUDED.effective, snap_date = EXCLUDED.snap_date;\n\
+             CREATE TEMP TABLE _stg_del_history (LIKE del_history) ON COMMIT DROP;\n\
+             \\copy _stg_del_history (serial_key, item_id, category, deleted_on, snap_date) FROM 'del_history.pgbin' WITH (FORMAT binary)\n\
+             INSERT INTO del_history SELECT * FROM _stg_del_history ON CONFLICT (serial_key) DO UPDATE SET item_id = EXCLUDED.item_id, category = EXCLUDED.category, deleted_on = EXCLUDED.deleted_on, snap_date = EXCLUDED.snap_date;\n\
+             DELETE FROM snap_target_status WHERE snap_date = {snap_q}::date;\n\
+             \\copy snap_target_status (snap_date, target_dir, phase, total_cnt, cached_cnt, failed_cnt) FROM 'snap_target_status.pgbin' WITH (FORMAT binary)\n\
+             DELETE FROM snap_catalog WHERE snap_date = {snap_q}::date;\n\
+             \\copy snap_catalog (snap_date, target_dir, serial, item_id, name, sub_kind, eff_raw) FROM 'snap_catalog.pgbin' WITH (FORMAT binary)\n"
+        ));
+    }
     script.push_str(&format!(
         "\\copy es_outbox (mst, op) FROM 'es_outbox.pgbin' WITH (FORMAT binary)\n\
          UPDATE load_log SET finished_at = now(), files_loaded = {files_loaded}, laws_loaded = {laws_loaded},\n\
@@ -1478,6 +1825,24 @@ fn write_load_bundle_sql(
         }
         None => (0, 0, 0),
     };
+    let (abrv_loaded, del_history_loaded, snap_targets_loaded, snap_catalog_loaded) =
+        match snap_meta {
+            Some(sm) => {
+                copy_files.extend([
+                    "law_abrv.pgbin".into(),
+                    "del_history.pgbin".into(),
+                    "snap_target_status.pgbin".into(),
+                    "snap_catalog.pgbin".into(),
+                ]);
+                (
+                    sm.abrv_loaded,
+                    sm.del_history_loaded,
+                    sm.snap_targets_loaded,
+                    sm.snap_catalog_loaded,
+                )
+            }
+            None => (0, 0, 0, 0),
+        };
 
     Ok(CopyBundleSummary {
         files_loaded,
@@ -1487,6 +1852,10 @@ fn write_load_bundle_sql(
         edges_loaded,
         norms_loaded,
         findings_loaded,
+        abrv_loaded,
+        del_history_loaded,
+        snap_targets_loaded,
+        snap_catalog_loaded,
         copy_files,
         sql_script: "load_bundle.sql".into(),
     })
@@ -1892,6 +2261,64 @@ mod tests {
         }
         let sql8 = fs::read_to_string(out_full8.join("load_bundle.sql")).unwrap();
         assert!(sql8.contains("law_dep_edge.pgbin") && sql8.contains("norm_ir.pgbin") && sql8.contains("verify_finding.pgbin"));
+
+        // 93종 스냅샷: law vs eflaw_history 동일 MST(200002) 충돌 시 현행 law 우선 선택 + school/public/pi 정규 admrul 통합 + 12종 .pgbin 검증
+        fs::create_dir_all(snap.join("eflaw_history/body")).unwrap();
+        fs::create_dir_all(snap.join("eflaw_upcoming/body")).unwrap();
+        fs::create_dir_all(snap.join("school/body")).unwrap();
+        fs::create_dir_all(snap.join("lsAbrv")).unwrap();
+        fs::create_dir_all(snap.join("delHst")).unwrap();
+        // 동일 MST 200002 이지만 구 시행일(20251220)을 가진 연혁 판본 -> 현행 law(20260101)가 이겨야 함
+        fs::write(
+            snap.join("eflaw_history/body/200002.xml"),
+            r#"<법령><기본정보><법령ID>009999</법령ID><법령일련번호>200002</법령일련번호><법령명_한글>시험법(구연혁중복MST)</법령명_한글><법종구분>법률</법종구분><공포일자>20251201</공포일자><시행일자>20251220</시행일자></기본정보><조문><조문단위 조문키="0001000"><조문번호>1</조문번호><조문내용>제1조 구본</조문내용></조문단위></조문></법령>"#,
+        ).unwrap();
+        fs::write(
+            snap.join("eflaw_upcoming/body/300009.xml"),
+            r#"<법령><기본정보><법령ID>009999</법령ID><법령일련번호>300009</법령일련번호><법령명_한글>시험법(시행예정)</법령명_한글><법종구분>법률</법종구분><공포일자>20261201</공포일자><시행일자>20270601</시행일자></기본정보><조문><조문단위 조문키="0001000"><조문번호>1</조문번호><조문내용>제1조 예정본</조문내용></조문단위></조문></법령>"#,
+        ).unwrap();
+        fs::write(
+            snap.join("school/body/22001.xml"),
+            r#"<AdmRulService><행정규칙기본정보><행정규칙일련번호>22001</행정규칙일련번호><행정규칙ID>21001</행정규칙ID><행정규칙명>학칙시행지침</행정규칙명><행정규칙종류>학교지침</행정규칙종류><발령일자>20260301</발령일자></행정규칙기본정보><조문내용>제1조(목적) 학칙을 정한다.</조문내용></AdmRulService>"#,
+        ).unwrap();
+        fs::write(
+            snap.join("lsAbrv/catalog.jsonl"),
+            r#"{"serial":"200003","law_id":"009999","name":"시험법","kind":"시험약칭법","eff":"20260101"}"#.to_string() + "\n",
+        ).unwrap();
+        fs::write(
+            snap.join("delHst/catalog.jsonl"),
+            r#"{"serial":"99_행정규칙_20250101","law_id":"99","name":"행정규칙","kind":"행정규칙","eff":"20250101"}"#.to_string() + "\n",
+        ).unwrap();
+        fs::write(
+            snap.join("status.json"),
+            r#"{"law":{"phase":"done","total":3,"cached":3,"failed":0},"school":{"phase":"done","total":1,"cached":1,"failed":0}}"#,
+        ).unwrap();
+
+        let out_full12 = base.join("out_full12");
+        let sum12 = stream_copy_binary_bundle_full(
+            &snap,
+            &["all-laws".to_string()],
+            fetched,
+            0,
+            2,
+            &out_full12,
+            "plane2-12tables",
+            Some(&sdir),
+            true,
+        )
+        .unwrap();
+        assert_eq!(sum12.copy_files.len(), 12);
+        assert_eq!(sum12.laws_loaded, 4); // law:009999, law:200003(xmlns stem fallback), admrul:21001, ordin:770001
+        assert_eq!(sum12.files_loaded, 6); // 100001, 200002(deduped), 200003, 300009, 22001, 900001
+        assert_eq!(sum12.abrv_loaded, 1);
+        assert_eq!(sum12.del_history_loaded, 1);
+        assert_eq!(sum12.snap_targets_loaded, 2);
+        assert_eq!(sum12.snap_catalog_loaded, 2);
+        for fname in &sum12.copy_files {
+            let b = fs::read(out_full12.join(fname)).unwrap();
+            assert_eq!(&b[0..11], PGCOPY_SIGNATURE);
+            assert_eq!(&b[b.len() - 2..], &(-1i16).to_be_bytes());
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

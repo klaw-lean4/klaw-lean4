@@ -2,7 +2,7 @@
 
 use klaw_db_load::copy_bin::PgDate;
 use klaw_db_load::{
-    build_es_repeatable_read_sync_sql, load_directory, stream_copy_binary_bundle_with_store,
+    build_es_repeatable_read_sync_sql, load_directory, stream_copy_binary_bundle_full,
     write_copy_binary_bundle, write_idempotent_sql,
 };
 use std::fs::File;
@@ -16,12 +16,13 @@ fn usage() {
          \n\
          options:\n\
            --raw <DIR>              스냅샷 루트 또는 XML 디렉터리\n\
-           --kinds <CSV>            적재 대상 (기본: law; 예: law,admrul,ordin)\n\
+           --kinds <CSV>            적재 대상 (기본: law; 예: law,admrul,ordin 또는 all-laws)\n\
            --date <YYYY-MM-DD>      스냅샷 수집 기준일 (기본: 경로명 추출 또는 2026-12-14)\n\
            --limit <N>              종류별 최대 파일 수 (0=전체)\n\
            --jobs <N>               스트리밍 COPY BINARY 병렬 워커 수 (기본: 가용 코어 최대 8)\n\
            --copy-dir <DIR>         PostgreSQL COPY BINARY (.pgbin + load_bundle.sql) 출력 경로\n\
            --store <DIR>            Plane 1 klaw-store 연동 (002_deps·003_ir_verify .pgbin 3종 함께 출력)\n\
+           --snap-meta              93종 스냅샷 확장 메타(004_snapshot_ext: 약칭·삭제이력·상태·카탈로그 4종 .pgbin) 함께 출력\n\
            --sql-out <FILE>         단일 트랜잭션 멱등 SQL 파일 출력\n\
            --psql-cmd <CMD>         생성된 SQL 을 지정한 psql 명령의 stdin 으로 즉시 파이프\n\
            --es-sync-sql <CONSUMER> REPEATABLE READ ES 증분 동기화 스냅샷 SQL 출력\n\
@@ -57,6 +58,7 @@ fn main() -> ExitCode {
         .unwrap_or(4);
     let mut copy_dir: Option<PathBuf> = None;
     let mut store_dir: Option<PathBuf> = None;
+    let mut snap_meta = false;
     let mut sql_out: Option<PathBuf> = None;
     let mut psql_cmd: Option<String> = None;
     let mut es_consumer: Option<String> = None;
@@ -93,6 +95,10 @@ fn main() -> ExitCode {
             "--store" if i + 1 < args.len() => {
                 store_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
+            }
+            "--snap-meta" => {
+                snap_meta = true;
+                i += 1;
             }
             "--sql-out" if i + 1 < args.len() => {
                 sql_out = Some(PathBuf::from(&args[i + 1]));
@@ -145,7 +151,7 @@ fn main() -> ExitCode {
         .unwrap_or_else(|| PgDate::new(2026, 12, 14).unwrap());
 
     if let (Some(cdir), None, None) = (&copy_dir, &sql_out, &psql_cmd) {
-        match stream_copy_binary_bundle_with_store(
+        match stream_copy_binary_bundle_full(
             &raw,
             &kinds,
             fetched_on,
@@ -154,6 +160,7 @@ fn main() -> ExitCode {
             cdir,
             &note,
             store_dir.as_deref(),
+            snap_meta,
         ) {
             Ok(sum) => {
                 println!("{}", serde_json::to_string_pretty(&sum).unwrap());

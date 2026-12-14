@@ -3493,6 +3493,8 @@ fn run_full(argv: &[String]) -> i32 {
     let mut detc = false;
     let mut law_only = false;
     let mut no_docs = false;
+    let mut ext_docs = false;
+    let mut nts_prec: Option<String> = None;
     let mut no_sem = false;
     let mut no_lean = false;
     let mut date = String::new();
@@ -3530,6 +3532,8 @@ fn run_full(argv: &[String]) -> i32 {
             "--detc" => detc = true,
             "--law-only" => law_only = true,
             "--no-docs" => no_docs = true,
+            "--ext-docs" => ext_docs = true,
+            "--nts-prec" => { i += 1; nts_prec = argv.get(i).cloned(); }
             "--no-sem" => no_sem = true,
             "--no-lean" => no_lean = true,
             "--date" => { i += 1; if let Some(v) = argv.get(i) { date = ymd(v); } }
@@ -3584,6 +3588,14 @@ fn run_full(argv: &[String]) -> i32 {
     let adm_body = snap_p.join("admrul").join("body");
     if adm_body.is_dir() {
         raw_dirs.push(adm_body.to_string_lossy().into_owned());
+    }
+    if ext_docs {
+        for sub in ["school", "public", "pi"] {
+            let sb = snap_p.join(sub).join("body");
+            if sb.is_dir() {
+                raw_dirs.push(sb.to_string_lossy().into_owned());
+            }
+        }
     }
 
     let mut shard_names: Vec<String> = Vec::new();
@@ -3885,10 +3897,15 @@ fn run_full(argv: &[String]) -> i32 {
         }
     }
 
-    // 3. 비법령 문서 (헌재결정례·판례·법령해석례·행정심판례·조약·별표·서식, #258/#419)
+    // 3. 비법령 문서 (헌재결정례·판례·법령해석례·행정심판례·조약·별표·서식 + --ext-docs 확장 타깃, #258/#419/#388)
+    let mut doc_store_subdirs: Vec<PathBuf> = Vec::new();
     if !law_only && !no_docs {
         let ctx_joined = raw_dirs.join(",");
-        for &kind in klaw_xml::kdocs::KINDS {
+        let mut all_doc_kinds: Vec<&str> = klaw_xml::kdocs::KINDS.to_vec();
+        if ext_docs {
+            all_doc_kinds.extend_from_slice(klaw_xml::kdocs::EXT_KINDS);
+        }
+        for kind in all_doc_kinds {
             let doc_raw = if kind == "licbyl" {
                 if snap_p.join("licbyl").is_dir() {
                     Some(raw_dirs[0].clone())
@@ -3898,7 +3915,15 @@ fn run_full(argv: &[String]) -> i32 {
             } else {
                 let bd = snap_p.join(kind).join("body");
                 if bd.is_dir() {
-                    Some(bd.to_string_lossy().into_owned())
+                    let mut raw_s = bd.to_string_lossy().into_owned();
+                    if kind == "prec" {
+                        if let Some(np) = &nts_prec {
+                            if Path::new(np).is_dir() {
+                                raw_s = format!("{raw_s},{np}");
+                            }
+                        }
+                    }
+                    Some(raw_s)
                 } else {
                     None
                 }
@@ -3912,7 +3937,12 @@ fn run_full(argv: &[String]) -> i32 {
             let kind_s = kind.to_string();
             let doc_cache_dir = cache_dir
                 .as_ref()
-                .map(|d| PathBuf::from(d).join(kind).to_string_lossy().into_owned());
+                .map(|d| PathBuf::from(d).join("docs").join(kind).to_string_lossy().into_owned());
+            let doc_store_dir = store_dir.as_ref().map(|d| {
+                let p = PathBuf::from(d).join("docs").join(kind);
+                doc_store_subdirs.push(p.clone());
+                p.to_string_lossy().into_owned()
+            });
             tasks.push(DagTask {
                 name: kind_s.clone(),
                 deps: vec!["law".into()],
@@ -3933,6 +3963,9 @@ fn run_full(argv: &[String]) -> i32 {
                     }
                     if let Some(cd) = doc_cache_dir {
                         args.extend(["--cache-dir".into(), cd]);
+                    }
+                    if let Some(sd) = doc_store_dir {
+                        args.extend(["--store".into(), sd]);
                     }
                     if no_sem { args.push("--no-sem".into()); }
                     if no_lean { args.push("--no-lean".into()); }
@@ -3967,6 +4000,12 @@ fn run_full(argv: &[String]) -> i32 {
                         sub_dirs.push(sroot.join("ordin").join(sh));
                     }
                 }
+            }
+            sub_dirs.extend(doc_store_subdirs);
+            let abrv_src = snap_p.join("lsAbrv").join("catalog.jsonl");
+            if abrv_src.is_file() {
+                let _ = fs::create_dir_all(&sroot);
+                let _ = fs::copy(&abrv_src, sroot.join("_ls_abrv.jsonl"));
             }
             if let Err(msg) = slice::merge_store_manifests(&sroot, &sub_dirs) {
                 eprintln!("klaw-build full: store laws_manifest 병합 실패: {msg}");

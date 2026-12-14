@@ -320,6 +320,17 @@ fn parse_xml_records(xml: &str, item_tags: &[&str]) -> (Vec<BTreeMap<String, Str
                     }
                 }
             }
+            Ok(Event::CData(e)) => {
+                let text = String::from_utf8_lossy(e.as_ref()).trim().to_string();
+                if text.is_empty() {
+                    continue;
+                }
+                if let Some(rec) = &mut cur_record {
+                    if !cur_tag.is_empty() {
+                        rec.insert(cur_tag.clone(), text);
+                    }
+                }
+            }
             Ok(Event::End(e)) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
                 if item_tags.contains(&name.as_str()) {
@@ -499,6 +510,98 @@ pub fn parse_dlytrm(body: &str) -> Result<(Vec<DailyTerm>, u64), String> {
     Ok((out, cnt))
 }
 
+/// `lstrm/body/*.xml` (`<LsTrmService>`) 단건 본문에서 법령용어 사전 항목을 추출한다.
+pub fn parse_lstrm_dict_body(body: &str) -> Option<LegalTerm> {
+    let trimmed = body.trim();
+    if !trimmed.starts_with('<') {
+        return None;
+    }
+    let (recs, _) = parse_xml_records(trimmed, &["LsTrmService", "lstrm", "법령용어"]);
+    let r = recs.first()?;
+    let name = map_str(r, &["법령용어명_한글", "법령용어명", "lstrmNm"]);
+    if name.is_empty() || !name.chars().any(|c| ('가'..='힣').contains(&c)) {
+        return None;
+    }
+    let term_id = map_str(r, &["법령용어일련번호", "법령용어ID", "법령용어id", "id"]);
+    let note = map_str(r, &["법령용어코드명", "사전구분명"]);
+    Some(LegalTerm {
+        term_id,
+        name,
+        homonym: false,
+        note,
+        term_rel_link: String::new(),
+        article_rel_link: String::new(),
+    })
+}
+
+fn parse_nested_xml_children(
+    xml: &str,
+    parent_tags: &[&str],
+    child_tags: &[&str],
+) -> Vec<(BTreeMap<String, String>, BTreeMap<String, String>)> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    let mut out = Vec::new();
+    let mut parent_rec: Option<BTreeMap<String, String>> = None;
+    let mut child_rec: Option<BTreeMap<String, String>> = None;
+    let mut cur_tag = String::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                if child_tags.contains(&name.as_str()) {
+                    child_rec = Some(BTreeMap::new());
+                    cur_tag.clear();
+                } else if parent_tags.contains(&name.as_str()) && child_rec.is_none() {
+                    parent_rec = Some(BTreeMap::new());
+                    cur_tag.clear();
+                } else {
+                    cur_tag = name;
+                }
+            }
+            Ok(Event::Text(e)) => {
+                let text = e.unescape().unwrap_or_default().trim().to_string();
+                if !text.is_empty() && !cur_tag.is_empty() {
+                    if let Some(ch) = &mut child_rec {
+                        ch.insert(cur_tag.clone(), text);
+                    } else if let Some(pr) = &mut parent_rec {
+                        pr.insert(cur_tag.clone(), text);
+                    }
+                }
+            }
+            Ok(Event::CData(e)) => {
+                let text = String::from_utf8_lossy(e.as_ref()).trim().to_string();
+                if !text.is_empty() && !cur_tag.is_empty() {
+                    if let Some(ch) = &mut child_rec {
+                        ch.insert(cur_tag.clone(), text);
+                    } else if let Some(pr) = &mut parent_rec {
+                        pr.insert(cur_tag.clone(), text);
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                if child_tags.contains(&name.as_str()) {
+                    if let Some(ch) = child_rec.take() {
+                        if !ch.is_empty() {
+                            out.push((parent_rec.clone().unwrap_or_default(), ch));
+                        }
+                    }
+                } else if parent_tags.contains(&name.as_str()) && child_rec.is_none() {
+                    parent_rec = None;
+                }
+                cur_tag.clear();
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    out
+}
+
 pub fn parse_term_relations(
     body: &str,
     source: &str,
@@ -509,25 +612,51 @@ pub fn parse_term_relations(
         return Ok(Vec::new());
     }
     if trimmed.starts_with('<') {
-        let (recs, _) = parse_xml_records(
+        let nested = parse_nested_xml_children(
             trimmed,
-            &["연계용어", "일상용어", "법령용어", "dlytrmRlt", "lstrmRlt", "item"],
+            &["법령용어", "일상용어"],
+            &["연계용어", "연계용어정보", "dlytrmRlt", "lstrmRlt", "item"],
         );
+        let pairs: Vec<(BTreeMap<String, String>, BTreeMap<String, String>)> =
+            if !nested.is_empty() {
+                nested
+            } else {
+                let (flat, _) = parse_xml_records(
+                    trimmed,
+                    &["연계용어", "일상용어", "법령용어", "dlytrmRlt", "lstrmRlt", "item"],
+                );
+                flat.into_iter().map(|r| (BTreeMap::new(), r)).collect()
+            };
         let mut out = Vec::new();
-        for r in recs {
-            let daily = map_str(&r, &["일상용어명", "dlytrmNm"]);
-            let legal = map_str(&r, &["법령용어명", "lstrmNm"]);
+        for (pr, r) in pairs {
+            let mut daily = map_str(&r, &["일상용어명", "dlytrmNm"]);
+            if daily.is_empty() {
+                daily = map_str(&pr, &["일상용어명", "dlytrmNm"]);
+            }
+            let mut legal = map_str(&r, &["법령용어명", "lstrmNm"]);
+            if legal.is_empty() {
+                legal = map_str(&pr, &["법령용어명", "lstrmNm"]);
+            }
             let (daily_term, legal_term) = match source {
-                "dlytrmRlt" => (if daily.is_empty() { query.to_string() } else { daily }, legal),
-                _ => (daily, if legal.is_empty() { query.to_string() } else { legal }),
+                "dlytrmRlt" => (
+                    if daily.is_empty() { query.to_string() } else { daily },
+                    legal,
+                ),
+                _ => (
+                    daily,
+                    if legal.is_empty() { query.to_string() } else { legal },
+                ),
             };
             if daily_term.is_empty() || legal_term.is_empty() {
                 continue;
             }
-            let note = map_str(&r, &["비고", "note"]);
-            let homonym =
-                is_homonym_flag(&map_str(&r, &["동음이의어존재여부", "동음이의어여부"]))
-                    || note.contains("동음이의");
+            let mut note = map_str(&r, &["비고", "note"]);
+            if note.is_empty() {
+                note = map_str(&pr, &["비고", "note"]);
+            }
+            let homonym = is_homonym_flag(&map_str(&r, &["동음이의어존재여부", "동음이의어여부"]))
+                || is_homonym_flag(&map_str(&pr, &["동음이의어존재여부", "동음이의어여부"]))
+                || note.contains("동음이의");
             let rel_mst = extract_mst_id(&map_str(&r, &["용어간관계링크", "용어간관계상세링크"]));
             let rel_id = if !rel_mst.is_empty() {
                 rel_mst
@@ -618,15 +747,39 @@ pub fn parse_article_relations(
         return Ok(Vec::new());
     }
     if trimmed.starts_with('<') {
-        let (recs, _) = parse_xml_records(trimmed, &["조문", "법령용어", "lstrmRltJo", "joRltLstrm", "item"]);
-        let mut out = Vec::new();
-        for r in recs {
-            let term = {
-                let t = map_str(&r, &["법령용어명", "lstrmNm"]);
-                if t.is_empty() { query.to_string() } else { t }
+        let nested = parse_nested_xml_children(
+            trimmed,
+            &["법령용어", "일상용어"],
+            &["연계법령", "조문", "연계조문", "lstrmRltJo", "joRltLstrm", "item"],
+        );
+        let pairs: Vec<(BTreeMap<String, String>, BTreeMap<String, String>)> =
+            if !nested.is_empty() {
+                nested
+            } else {
+                let (flat, _) = parse_xml_records(
+                    trimmed,
+                    &["연계법령", "조문", "법령용어", "lstrmRltJo", "joRltLstrm", "item"],
+                );
+                flat.into_iter().map(|r| (BTreeMap::new(), r)).collect()
             };
+        let mut out = Vec::new();
+        for (pr, r) in pairs {
+            let mut t = map_str(&r, &["법령용어명", "lstrmNm"]);
+            if t.is_empty() {
+                t = map_str(&pr, &["법령용어명", "lstrmNm"]);
+            }
+            let term = if t.is_empty() { query.to_string() } else { t };
             let law_name = map_str(&r, &["법령명", "lawNm"]);
-            let article_no = map_str(&r, &["조문번호", "조번호", "joNo"]);
+            let base_jo = map_str(&r, &["조문번호", "조번호", "joNo"]);
+            let br_jo = map_str(&r, &["조가지번호", "조문가지번호", "joBrNo"]);
+            let article_no = if !base_jo.is_empty()
+                && !br_jo.is_empty()
+                && br_jo.chars().any(|c| c != '0')
+            {
+                format!("{base_jo}-{br_jo}")
+            } else {
+                base_jo
+            };
             if law_name.is_empty() && article_no.is_empty() {
                 continue;
             }

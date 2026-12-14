@@ -71,6 +71,10 @@ pub struct StoreManifest {
     pub unit_surfaces_file: Option<String>,
     #[serde(default)]
     pub unit_surfaces_sha256: Option<String>,
+    #[serde(default)]
+    pub abbreviations_file: Option<String>,
+    #[serde(default)]
+    pub abbreviations_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -90,6 +94,7 @@ pub struct ExtraStoreFiles<'a> {
     pub conflicts_prewritten: Option<PrewrittenArtifact>,
     pub unit_surfaces_bytes: Option<&'a [u8]>,
     pub unit_surfaces_prewritten: Option<(String, String)>,
+    pub abbreviations_bytes: Option<&'a [u8]>,
 }
 
 fn sha256_bytes(data: &[u8]) -> String {
@@ -260,6 +265,16 @@ pub fn commit_generation_full(
             (None, None)
         };
 
+    let (abbreviations_file, abbreviations_sha256) = match extra.abbreviations_bytes {
+        Some(bytes) => {
+            let af = format!("abbreviations.{gen_prefix}.json");
+            let asha = sha256_bytes(bytes);
+            write_fsync(&store_dir.join(&af), bytes)?;
+            (Some(af), Some(asha))
+        }
+        None => (None, None),
+    };
+
     let manifest = StoreManifest {
         version,
         snap_date: graph.snap_date.clone(),
@@ -289,6 +304,8 @@ pub fn commit_generation_full(
         conflicts_count,
         unit_surfaces_file,
         unit_surfaces_sha256,
+        abbreviations_file,
+        abbreviations_sha256,
     };
 
     let manifest_name = format!("manifest.{gen_prefix}.json");
@@ -370,6 +387,7 @@ pub fn open_store_fast(store_dir: &Path) -> Result<(StoreManifest, KlawGraph), S
         &m.norms_search_idx_file,
         &m.conflicts_file,
         &m.unit_surfaces_file,
+        &m.abbreviations_file,
     ]
     .into_iter()
     .flatten()
@@ -477,6 +495,12 @@ pub fn verify_store(store_dir: &Path) -> Result<(StoreManifest, KlawGraph), Stri
         "unit_surfaces",
         &m.unit_surfaces_file,
         &m.unit_surfaces_sha256,
+    )?;
+    check_optional_pair(
+        store_dir,
+        "abbreviations",
+        &m.abbreviations_file,
+        &m.abbreviations_sha256,
     )?;
 
     Ok((m, graph))
