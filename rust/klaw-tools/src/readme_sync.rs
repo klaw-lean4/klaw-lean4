@@ -181,22 +181,23 @@ pub fn load_corpus_metrics(out: &Path, name: &str) -> Option<CorpusMetrics> {
     }
     let summary = read_json_obj(&dir.join("summary.json"));
     let coverage = read_json_obj(&dir.join("coverage.json"));
-    if summary.is_none() {
-        let mut shards: Vec<PathBuf> = fs::read_dir(&dir)
-            .ok()?
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_dir()
-                    && p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with('p'))
-            })
-            .collect();
-        shards.sort();
-        if shards.is_empty() {
-            return None;
-        }
+    // 병합된 최상위 summary.json 이 있더라도 p00.. 샤드가 있으면 샤드별 conflicts.jsonl·lake.log 를 합산한다.
+    let mut shards: Vec<PathBuf> = fs::read_dir(&dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    let b = n.as_bytes();
+                    b.len() >= 2 && b[0] == b'p' && b[1..].iter().all(u8::is_ascii_digit)
+                })
+        })
+        .collect();
+    shards.sort();
+    if !shards.is_empty() {
         let mut rows = Vec::with_capacity(shards.len());
         for shard in &shards {
             let sname = shard.file_name()?.to_str()?;
@@ -223,6 +224,9 @@ pub fn load_corpus_metrics(out: &Path, name: &str) -> Option<CorpusMetrics> {
             combined.audit_declarations += r.audit_declarations;
         }
         return Some(combined);
+    }
+    if summary.is_none() {
+        return None;
     }
 
     let summary = summary?;
@@ -1977,6 +1981,13 @@ mod tests {
         assert_eq!(m.refs, 20);
         assert_eq!(m.structural_faults, 4);
         assert_eq!(m.audit_declarations, 24);
+        // 최상위 병합 summary.json 이 존재해도 샤드의 conflicts.jsonl·lake.log 를 누락하지 않는다.
+        fs::write(law.join("summary.json"), r#"{"laws":9,"refs":20,"shards":["p00","p01"]}"#).unwrap();
+        fs::write(law.join("p00/conflicts.jsonl"), "{}\n").unwrap();
+        fs::write(law.join("p01/conflicts.jsonl"), "{}\n{}\n").unwrap();
+        let m2 = load_corpus_metrics(&root, "law").unwrap();
+        assert_eq!(m2.conflicts, 3);
+        assert_eq!(m2.audit_declarations, 24);
         fs::create_dir_all(law.join("p02")).unwrap();
         assert!(load_corpus_metrics(&root, "law").is_none());
         let _ = fs::remove_dir_all(&root);

@@ -87,13 +87,10 @@ pub fn parts(out: &Path) -> BTreeMap<String, Vec<PathBuf>> {
         let Some(name) = d.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
             continue;
         };
-        if d.join("summary.json").is_file() || d.join("coverage.json").is_file() {
-            found.insert(name, vec![d]);
-            continue;
-        }
         if name.ends_with("-stage") {
             continue;
         }
+        // 병합된 최상위 summary.json 이 있더라도 p00.. 샤드가 있으면 샤드별 conflicts.jsonl·lake.log 를 수집한다.
         let mut shards = Vec::new();
         if let Ok(sub) = fs::read_dir(&d) {
             for e in sub.flatten() {
@@ -101,7 +98,7 @@ pub fn parts(out: &Path) -> BTreeMap<String, Vec<PathBuf>> {
                 if p.is_dir() {
                     if let Some(sn) = p.file_name().and_then(|s| s.to_str()) {
                         let b = sn.as_bytes();
-                        if b.len() == 3 && b[0] == b'p' && b[1].is_ascii_digit() && b[2].is_ascii_digit() {
+                        if b.len() >= 2 && b[0] == b'p' && b[1..].iter().all(u8::is_ascii_digit) {
                             shards.push(p);
                         }
                     }
@@ -111,6 +108,10 @@ pub fn parts(out: &Path) -> BTreeMap<String, Vec<PathBuf>> {
         shards.sort();
         if !shards.is_empty() {
             found.insert(name, shards);
+            continue;
+        }
+        if d.join("summary.json").is_file() || d.join("coverage.json").is_file() {
+            found.insert(name, vec![d]);
         }
     }
     found
@@ -727,5 +728,33 @@ mod tests {
             "build": {"seconds": 60, "peak_bytes": null}
         });
         assert!(check_row(&row).is_empty());
+    }
+
+    #[test]
+    fn parts_prefers_shards_even_when_merged_summary_exists() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_shards_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("ordin/p00")).unwrap();
+        fs::create_dir_all(dir.join("ordin/p01")).unwrap();
+        fs::write(dir.join("ordin/summary.json"), r#"{"laws":10,"shards":["p00","p01"]}"#).unwrap();
+        for (shard, refs, grade, decls) in [("p00", 3, "B", 10), ("p01", 4, "C", 12)] {
+            let sd = dir.join("ordin").join(shard);
+            fs::write(sd.join("summary.json"), format!(r#"{{"laws":10,"refs":{refs},"refs_ok":{refs},"faults":{{}}}}"#)).unwrap();
+            fs::write(sd.join("conflicts.jsonl"), format!("{{\"grade\":\"{grade}\"}}\n")).unwrap();
+            fs::write(sd.join("quantity_conflicts.jsonl"), "").unwrap();
+            fs::write(sd.join("definition_conflicts.jsonl"), "").unwrap();
+            fs::write(sd.join("lake.log"), format!("info: axiom audit ok: {decls} declarations\n")).unwrap();
+        }
+
+        let p = parts(&dir);
+        let ord_dirs = p.get("ordin").expect("ordin shards detected");
+        assert_eq!(ord_dirs.len(), 2);
+        let rows: Vec<_> = ord_dirs.iter().map(|d| one(d)).collect();
+        let m = merge(&rows);
+        assert_eq!(m["conflicts"], 2);
+        assert_eq!(m["grade_b"], 1);
+        assert_eq!(m["grade_c"], 1);
+        assert_eq!(m["audit_declarations"], 22);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
