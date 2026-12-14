@@ -1,41 +1,34 @@
-# db — 법령 데이터베이스(PostgreSQL 원본 + Elasticsearch 검색)
+# db — Klaw Plane 2 법령 데이터베이스 (PostgreSQL 17+ · Elasticsearch · Rust 적재기)
 
-이슈 #147(Discussions #127)의 설계 확정안을 구현한 디렉터리입니다.
-`ksem/klawc.py` 검증 파이프라인은 지금처럼 원문 파일을 직접 읽으며, 이 DB는 조회·검색·개정 이력 보관 전용입니다.
+이슈 `#147` 및 `#388` Part 5(`#366` 트랙 4 연계)의 Plane 2 시점 이력·웹 서빙 계층입니다.
+검증 파이프라인(`scripts/check.sh`, Lean 4 커널 감사)은 외부 DB 서버 없이 오프라인으로 동작하며, Plane 2는 시점 범위 질의(`valid daterange`)·의존성 피보팅·전문 검색 서빙을 담당합니다.
 
 ## 구성
 
-| 파일 | 역할 |
+| 경로 | 역할 |
 |---|---|
-| `schema.sql` | PostgreSQL 17+ 스키마 (`raw_doc`, `law`, `law_version`, `article`, `load_log`, `es_outbox`, `sync_state`, `btree_gist` + `EXCLUDE`) |
-| `pg_client.py` | PostgreSQL 실행 추상화 (`psycopg` / `psycopg2` / `psql` CLI 폴백) |
-| `loader.py` | `klawc.parse_law_xml` 기반 멱등 적재기, 시행 구간(`daterange`) 계산, 중복 조문 `ord` 순번 보존, `load_log`·`es_outbox` 기록 |
-| `pgbackrest.conf.tmpl` | pgBackRest 백업 설정 템플릿 (`--data-checksums`, `lz4`, 전체 백업 2벌 보존) |
-| `backup_verify.py` | 주 1회 자동 복원 검증(표별 행 수, `raw_doc` sha256 표본, 시점 질의 결과 해시 비교) |
-| `es_userdict.py` | 법령명·약칭·정의어에서 nori 사용자 사전을 결정적으로 생성 |
-| `es_index_template.json` | Elasticsearch 8.x + nori 색인 설정·매핑 (`dynamic: strict`, `dot_fold`, `decompound_mode: mixed`, `date_range`) |
-| `es_index.py` | ES 색인 생성, 문서 변환, bulk 적재, 별칭(`articles`) 무중단 원자적 갈아타기 |
-| `es_sync.py` | `es_outbox` 증분 동기화기 및 무중단 전체 재색인기 |
+| `migrations/001_core.sql` | 코어 스키마 (`raw_doc` LZ4, `law`, `law_version`, `article` 중복 조문 `ord`, `load_log`, `es_outbox`, `sync_state`, `btree_gist` + `EXCLUDE`) |
+| `migrations/002_deps.sql` | 의존성 간선(`law_dep_edge`), 지수 경로 폭발을 막는 1-컬럼 `UNION` 재귀 CTE(`impact_law_closure`), 최단 역영향 경로 전용 PL/pgSQL BFS(`shortest_impact_path`) |
+| `migrations/003_ir_verify.sql` | 13-축 정규 키 기반 IR 레코드(`norm_ir`) 및 Lean 4 검증 발견(`verify_finding`, 등급 A/B/C/M) |
+| `openapi.yaml` | Plane 1(최신 CSR) / Plane 2(과거 시점 PG `daterange`) 라우팅 읽기 전용 쿼리 API OpenAPI 3.1 명세 |
+| `klaw-db-load/` | 독립 Rust 크레이트(`klaw-xml` 직결): PostgreSQL `COPY BINARY` 스트리밍 인코더·멱등 SQL 적재기·`REPEATABLE READ` ES 동기화 스냅샷 생성 |
+| `schema.sql` | 단일 파일 호환 코어 스키마 (`001_core.sql`과 동일) |
+| `es_index_template.json` | Elasticsearch 8.x + `nori` 색인 설정·매핑 (`dot_fold`, `date_range`) |
+| `pgbackrest.conf.tmpl` | pgBackRest 백업 설정 템플릿 (`--data-checksums`, `lz4`) |
 
 ## 사용 예
 
 ```bash
-# 1. 스키마 적용
-psql "$PG_DSN" -v ON_ERROR_STOP=1 -f db/schema.sql
+# 1. 모듈형 마이그레이션 순서 적용
+for f in db/migrations/001_core.sql db/migrations/002_deps.sql db/migrations/003_ir_verify.sql; do
+  psql "$PG_DSN" -v ON_ERROR_STOP=1 -f "$f"
+done
 
-# 2. 스냅샷 적재 (법령·행정규칙·자치법규)
-python3 db/loader.py --raw <SNAP_DIR> --kinds law,admrul,ordin --dsn "$PG_DSN"
+# 2. Rust klaw-db-load 로 COPY BINARY 스트림 디렉터리 또는 멱등 트랜잭션 SQL 생성
+cargo run --manifest-path db/klaw-db-load/Cargo.toml --release -- \
+  --raw tests/samples/sample --kinds law --date 2026-12-14 --copy-dir /tmp/klaw_pg_copy
 
-# 3. nori 사용자 사전 생성 (법률·대통령령만 필터링 가능)
-python3 db/es_userdict.py --raw <SNAP_DIR> --kinds law --levels 법률,대통령령 --out userdict_ko.txt
-
-# 4. PG -> ES 무중단 전체 재색인 + 별칭 갈아타기
-python3 db/es_sync.py --dsn "$PG_DSN" --es-url http://127.0.0.1:9200 \
-  reindex --new-index articles_v1 --alias articles
-
-# 5. 이후 증분 동기화
-python3 db/es_sync.py --dsn "$PG_DSN" --es-url http://127.0.0.1:9200 sync --target articles
-
-# 6. 백업 복원 무결성 검증
-python3 db/backup_verify.py --live-dsn "$LIVE_DSN" --restored-dsn "$RESTORED_DSN"
+# 3. psql 파이프로 즉시 적재
+cargo run --manifest-path db/klaw-db-load/Cargo.toml --release -- \
+  --raw <SNAP_DIR> --kinds law,admrul,ordin --psql-cmd "psql $PG_DSN -v ON_ERROR_STOP=1"
 ```
