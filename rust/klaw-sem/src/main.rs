@@ -406,7 +406,43 @@ fn cmd_run(o: HashMap<String, String>) {
                 true
             });
         }
-        let jenv = junyong::JunyongEnv { out: &out, style, chains: Some(&chains), knp: knp.as_ref() };
+        let knp_sig = if let Some(kp) = o.get("knp") {
+            let mut h = sha2::Sha256::new();
+            use sha2::Digest as _;
+            if let Ok(mut f) = File::open(kp) {
+                let _ = std::io::copy(&mut f, &mut h);
+            } else {
+                h.update(kp.as_bytes());
+            }
+            let d = h.finalize();
+            let mut hex = String::from("table:");
+            for b in &d[..16] {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            hex
+        } else if let Some(km) = o.get("kiwi-model") {
+            format!("live:{km}:{}", o.get("rec-ver").map_or("", String::as_str))
+        } else {
+            format!("none:{}", o.get("rec-ver").map_or("", String::as_str))
+        };
+        let jy_cache_path: Option<PathBuf> = if o.contains_key("knp-collect") {
+            None
+        } else if let Some(jc) = o.get("junyong-cache") {
+            Some(PathBuf::from(jc))
+        } else if rec_ver.is_some() {
+            Some(sem_dir.join("_junyong"))
+        } else {
+            None
+        };
+        let jenv = junyong::JunyongEnv {
+            out: &out,
+            style,
+            chains: Some(&chains),
+            knp: knp.as_ref(),
+            cache_dir: jy_cache_path.as_deref(),
+            knp_sig: &knp_sig,
+        };
         n_moved = junyong::propagate(&edges, &src_laws, &dst_expired, &jenv).unwrap_or_else(|e| die(&format!("propagate_junyong: {e}")));
     }
 

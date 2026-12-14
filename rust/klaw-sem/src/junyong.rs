@@ -12,11 +12,16 @@
 use crate::pyjson::{self, Style};
 use klaw_rec::rec::{law_ctx, law_records, KnpTable};
 use klaw_rec::util::{truthy, R};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+const JUNYONG_SRC_HASH: &str = env!("KLAW_JUNYONG_SRC_HASH");
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 type Node = (String, i64);
 
@@ -191,6 +196,17 @@ pub struct JunyongEnv<'a> {
     pub style: Style,
     pub chains: Option<&'a Map<String, Value>>,
     pub knp: Option<&'a KnpTable>,
+    /// 간선별 준용 전파 캐시 루트 (`#388` Part 3 비국소 계약 2). `None` 이면 기존 비캐시 동작과 100% 동일.
+    pub cache_dir: Option<&'a Path>,
+    /// 명사구 층(`knp`) 서명 솔트 (파일 해시 또는 모델 식별자).
+    pub knp_sig: &'a str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct JunyongStats {
+    pub moved: u64,
+    pub edge_hits: usize,
+    pub edge_misses: usize,
 }
 
 /// 간선 목록 (정렬 순서). `byid` 는 문맥 전용이 아닌 법령 id 의 집합.
@@ -252,6 +268,125 @@ fn load_dst(path: &Path, arts: &HashSet<i64>) -> R<Option<Vec<Value>>> {
     Ok(Some(out))
 }
 
+fn gc_junyong_cache_versions(cache_root: &Path, current_name: &str, keep: usize) {
+    let Ok(rd) = fs::read_dir(cache_root) else { return };
+    let mut entries: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("jy_v_") {
+            continue;
+        }
+        if !ent.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let mtime = ent
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        entries.push((mtime, name, ent.path()));
+    }
+    entries.sort_by(|a, b| {
+        let a_cur = a.1 == current_name;
+        let b_cur = b.1 == current_name;
+        b_cur.cmp(&a_cur).then_with(|| b.0.cmp(&a.0)).then_with(|| b.1.cmp(&a.1))
+    });
+    for (_, _, path) in entries.into_iter().skip(keep) {
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
+fn compute_edge_cache_key(
+    j: &Value,
+    matching_dst_rows: &[&Value],
+    dst_exp_for_art: &[klaw_rec::rec::ExpRow],
+    src_ast_sig: &str,
+    src_chain: Option<&Value>,
+    src_expired: Option<&Value>,
+    knp_sig: &str,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(b"klaw.junyong.edge.v1\0");
+    h.update(JUNYONG_SRC_HASH.as_bytes());
+    h.update([0xff]);
+    h.update(knp_sig.as_bytes());
+    h.update([0xff]);
+    h.update(pyjson::sorted_std_bytes(j));
+    h.update([0xff]);
+    h.update((matching_dst_rows.len() as u32).to_le_bytes());
+    for r in matching_dst_rows {
+        let rb = pyjson::sorted_std_bytes(r);
+        h.update((rb.len() as u32).to_le_bytes());
+        h.update(&rb);
+    }
+    h.update([0xff]);
+    h.update((dst_exp_for_art.len() as u32).to_le_bytes());
+    for &(a, p, it, d, passed) in dst_exp_for_art {
+        h.update(a.to_le_bytes());
+        h.update(p.to_le_bytes());
+        h.update(it.to_le_bytes());
+        h.update(d[0].to_le_bytes());
+        h.update(d[1].to_le_bytes());
+        h.update(d[2].to_le_bytes());
+        h.update([passed as u8]);
+    }
+    h.update([0xff]);
+    h.update(src_ast_sig.as_bytes());
+    h.update([0xff]);
+    let ctx_bytes = pyjson::sorted_std_bytes(&json!([src_chain, src_expired]));
+    h.update(&ctx_bytes);
+    let dig = h.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in dig {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn read_cached_edge(cpath: &Path) -> Option<(Vec<Value>, Vec<Map<String, Value>>)> {
+    let bytes = fs::read(cpath).ok()?;
+    let Value::Array(mut top) = serde_json::from_slice::<Value>(&bytes).ok()? else {
+        return None;
+    };
+    if top.len() != 2 {
+        return None;
+    }
+    let Value::Array(aud_vals) = top.pop()? else {
+        return None;
+    };
+    let Value::Array(norms) = top.pop()? else {
+        return None;
+    };
+    let mut aud = Vec::with_capacity(aud_vals.len());
+    for v in aud_vals {
+        let Value::Object(m) = v else { return None };
+        aud.push(m);
+    }
+    Some((norms, aud))
+}
+
+fn write_cached_edge(cpath: &Path, norms: &[Value], aud: &[Map<String, Value>]) {
+    if cpath.exists() {
+        return;
+    }
+    let Some(parent) = cpath.parent() else { return };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let payload = Value::Array(vec![
+        Value::Array(norms.to_vec()),
+        Value::Array(aud.iter().cloned().map(Value::Object).collect()),
+    ]);
+    let Ok(bytes) = serde_json::to_vec(&payload) else { return };
+    let seq = TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let mut tmp_os = cpath.as_os_str().to_os_string();
+    tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
+    let tmp = PathBuf::from(tmp_os);
+    if fs::write(&tmp, &bytes).is_ok() && fs::rename(&tmp, cpath).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
 /// `propagate_junyong`. `src_laws` 는 간선의 src 법령(문맥 전용 아님, 같은 id 가 여럿이면 마지막).
 pub fn propagate(
     edges: &[Value],
@@ -259,14 +394,43 @@ pub fn propagate(
     dst_expired: &HashMap<String, Vec<klaw_rec::rec::ExpRow>>,
     env: &JunyongEnv,
 ) -> R<u64> {
+    Ok(propagate_with_stats(edges, src_laws, dst_expired, env)?.moved)
+}
+
+/// `#388` Part 3 비국소 계약 2:
+/// - 전역 64K Tarjan SCC(`edges()`), 1-hop `dst` 조·항 sem 줄, `dst_expired`, `src` AST·`chains`·`expired`, `knp` 서명을
+///   간선별 내용주소 키로 검증해 미변경 준용 간선의 치환·`law_records` 재계산을 생략하고,
+/// - 간선 정렬 순서대로 `serial` (`10,000,001..`) 을 결정적으로 재부여해 클린 실행과 바이트 0-Diff 를 보장한다.
+pub fn propagate_with_stats(
+    edges: &[Value],
+    src_laws: &HashMap<String, Value>,
+    dst_expired: &HashMap<String, Vec<klaw_rec::rec::ExpRow>>,
+    env: &JunyongEnv,
+) -> R<JunyongStats> {
+    let caching_allowed = klaw_rec::rec::KNP_COLLECT.get().is_none();
+    let bucket_dir = if caching_allowed {
+        env.cache_dir.and_then(|root| {
+            let vname = format!("jy_v_{JUNYONG_SRC_HASH}");
+            let bdir = root.join(&vname);
+            fs::create_dir_all(&bdir).ok()?;
+            gc_junyong_cache_versions(root, &vname, 2);
+            Some(bdir)
+        })
+    } else {
+        None
+    };
+
     let mut need: HashMap<String, HashSet<i64>> = HashMap::new();
     for j in edges {
         need.entry(gs(j, "dst")?).or_default().insert(gi(j, "dst_art")?);
     }
     let mut dst_cache: HashMap<String, Option<Vec<Value>>> = HashMap::new();
+    let mut src_sig_cache: HashMap<String, String> = HashMap::new();
     let mut files: HashMap<u32, BufWriter<File>> = HashMap::new();
     let mut audit: Vec<Map<String, Value>> = vec![];
     let (mut n_moved, mut serial) = (0u64, 10_000_000i64);
+    let (mut edge_hits, mut edge_misses) = (0usize, 0usize);
+
     for j in edges {
         let dst_id = gs(j, "dst")?;
         if !dst_cache.contains_key(&dst_id) {
@@ -278,54 +442,98 @@ pub fn propagate(
             None => continue,
         };
         let (dst_art, dst_para) = (gi(j, "dst_art")?, gi(j, "dst_para")?);
-        let dst_exp = dst_expired.get(&dst_id).map(|v| v.as_slice()).unwrap_or(&[]);
-        let sb = Subst::new(j.get("subs").unwrap_or(&Value::Null));
-        let mut subres = vec![];
-        let a0 = audit.len();
-        for r in res {
-            if r.get("art").and_then(|v| v.as_i64()) != Some(dst_art) {
-                continue;
-            }
-            if dst_para != 0 && r.get("para") != Some(&Value::from(dst_para)) {
-                continue;
-            }
-            let mut irs = vec![];
-            if let Some(ir_list) = r.get("ir") {
-                for ir in ir_list.as_array().ok_or("ir is not a list")? {
-                    let mut o = ir.as_object().ok_or("ir is not a dict")?.clone();
-                    for k in ["subj", "obj", "verb", "conds", "args", "excs"] {
-                        if let Some(v) = o.get(k) {
-                            let nv = sb.sub(v, Some(k), &mut audit);
-                            o.insert(k.into(), nv);
-                        }
-                    }
-                    irs.push(Value::Object(o));
-                }
-            }
-            let mut o = r.as_object().unwrap().clone();
-            let ra = r.get("art").and_then(|v| v.as_i64()).unwrap_or(0);
-            let rp = r.get("para").and_then(|v| v.as_i64()).unwrap_or(0);
-            if let Some(xp) = klaw_rec::rec::expiry_of(dst_exp, ra, rp, 0) {
-                o.insert("expired".into(), serde_json::json!(xp));
-            }
-            o.insert("art".into(), j["src_art"].clone());
-            o.insert("para".into(), j["src_para"].clone());
-            o.insert("ir".into(), Value::Array(irs));
-            let t = sb.sub(r.get("text").unwrap_or(&Value::String(String::new())), Some("text"), &mut audit);
-            o.insert("text".into(), t);
-            subres.push(Value::Object(o));
-        }
-        for e in &mut audit[a0..] {
-            for k in ["src", "src_art", "src_para", "dst", "dst_art", "dst_para"] {
-                e.insert(k.into(), j[k].clone());
-            }
-        }
-        if subres.is_empty() {
+        let matching_dst_rows: Vec<&Value> = res
+            .iter()
+            .filter(|r| {
+                r.get("art").and_then(|v| v.as_i64()) == Some(dst_art)
+                    && (dst_para == 0 || r.get("para") == Some(&Value::from(dst_para)))
+            })
+            .collect();
+        if matching_dst_rows.is_empty() {
             continue;
         }
-        let src = src_laws.get(&gs(j, "src")?).ok_or("src law missing")?;
-        let ctx = law_ctx(src, env.chains, None)?;
-        let norms = law_records(src, &subres, &ctx, env.knp)?.norms;
+
+        let src_id = gs(j, "src")?;
+        let src = src_laws.get(&src_id).ok_or("src law missing")?;
+        let dst_exp_all = dst_expired.get(&dst_id).map(|v| v.as_slice()).unwrap_or(&[]);
+
+        let cache_target = bucket_dir.as_ref().map(|bdir| {
+            let src_ast_sig = src_sig_cache
+                .entry(src_id.clone())
+                .or_insert_with(|| crate::sem::law_input_sig(src));
+            let dst_exp_art: Vec<klaw_rec::rec::ExpRow> = dst_exp_all
+                .iter()
+                .copied()
+                .filter(|row| row.0 == dst_art)
+                .collect();
+            let ckey = compute_edge_cache_key(
+                j,
+                &matching_dst_rows,
+                &dst_exp_art,
+                src_ast_sig,
+                env.chains.and_then(|c| c.get(&src_id)),
+                src.get("expired"),
+                env.knp_sig,
+            );
+            bdir.join(&ckey[0..2]).join(format!("{ckey}.json"))
+        });
+
+        let norms = if let Some((cached_norms, cached_aud)) =
+            cache_target.as_deref().and_then(read_cached_edge)
+        {
+            edge_hits += 1;
+            audit.extend(cached_aud);
+            cached_norms
+        } else {
+            edge_misses += 1;
+            let sb = Subst::new(j.get("subs").unwrap_or(&Value::Null));
+            let mut subres = Vec::with_capacity(matching_dst_rows.len());
+            let mut edge_aud: Vec<Map<String, Value>> = Vec::new();
+            for r in matching_dst_rows {
+                let mut irs = vec![];
+                if let Some(ir_list) = r.get("ir") {
+                    for ir in ir_list.as_array().ok_or("ir is not a list")? {
+                        let mut o = ir.as_object().ok_or("ir is not a dict")?.clone();
+                        for k in ["subj", "obj", "verb", "conds", "args", "excs"] {
+                            if let Some(v) = o.get(k) {
+                                let nv = sb.sub(v, Some(k), &mut edge_aud);
+                                o.insert(k.into(), nv);
+                            }
+                        }
+                        irs.push(Value::Object(o));
+                    }
+                }
+                let mut o = r.as_object().unwrap().clone();
+                let ra = r.get("art").and_then(|v| v.as_i64()).unwrap_or(0);
+                let rp = r.get("para").and_then(|v| v.as_i64()).unwrap_or(0);
+                if let Some(xp) = klaw_rec::rec::expiry_of(dst_exp_all, ra, rp, 0) {
+                    o.insert("expired".into(), serde_json::json!(xp));
+                }
+                o.insert("art".into(), j["src_art"].clone());
+                o.insert("para".into(), j["src_para"].clone());
+                o.insert("ir".into(), Value::Array(irs));
+                let t = sb.sub(
+                    r.get("text").unwrap_or(&Value::String(String::new())),
+                    Some("text"),
+                    &mut edge_aud,
+                );
+                o.insert("text".into(), t);
+                subres.push(Value::Object(o));
+            }
+            for e in &mut edge_aud {
+                for k in ["src", "src_art", "src_para", "dst", "dst_art", "dst_para"] {
+                    e.insert(k.into(), j[k].clone());
+                }
+            }
+            let ctx = law_ctx(src, env.chains, None)?;
+            let computed_norms = law_records(src, &subres, &ctx, env.knp)?.norms;
+            if let Some(cpath) = cache_target.as_deref() {
+                write_cached_edge(cpath, &computed_norms, &edge_aud);
+            }
+            audit.extend(edge_aud);
+            computed_norms
+        };
+
         let mut jf = Map::new();
         jf.insert("law".into(), j["dst"].clone());
         jf.insert("art".into(), j["dst_art"].clone());
@@ -358,7 +566,11 @@ pub fn propagate(
         }
         f.flush().map_err(|e| e.to_string())?;
     }
-    Ok(n_moved)
+    Ok(JunyongStats {
+        moved: n_moved,
+        edge_hits,
+        edge_misses,
+    })
 }
 
 #[cfg(test)]
@@ -374,5 +586,131 @@ mod tests {
         assert_eq!(au.len(), 2);
         assert!(ends_hangul("가\n"));
         assert!(!ends_hangul("a"));
+    }
+
+    fn write_sem_for_law(sem_dir: &Path, law: &Value) {
+        fs::create_dir_all(sem_dir).unwrap();
+        let lid = law["id"].as_str().unwrap();
+        let rows = crate::sem::sem_law(law).unwrap();
+        let mut f = BufWriter::new(File::create(sem_dir.join(format!("{lid}.jsonl"))).unwrap());
+        writeln!(f, "{{\"_meta\":true}}").unwrap();
+        for r in rows {
+            f.write_all(&pyjson::line(&r, Style::Orjson)).unwrap();
+        }
+        f.flush().unwrap();
+    }
+
+    fn collect_dir_bytes(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        if let Ok(rd) = fs::read_dir(dir) {
+            for ent in rd.flatten() {
+                if ent.path().is_file() {
+                    let nm = ent.file_name().to_string_lossy().into_owned();
+                    out.insert(nm, fs::read(ent.path()).unwrap());
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn propagate_cache_tracks_scc_dst_sem_expiry_and_renumbers_serials_zero_diff() {
+        let root = std::env::temp_dir().join(format!("klaw_junyong_incr_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cache_dir = root.join("jy_cache");
+
+        let mk_law = |id: &str, name: &str, text: &str| -> Value {
+            json!({
+                "id": id,
+                "sha256": format!("sha_{id}_{}", text.len()),
+                "name": name,
+                "kind": "법률",
+                "effective": "20260101",
+                "org": "행정안전부",
+                "articles": [
+                    {"code": 1000, "title": "의무", "text": text, "deleted": false, "paras": []}
+                ]
+            })
+        };
+
+        let dst1 = mk_law("000100", "피준용갑법", "제1조(의무) 장관은 기록을 3년간 보존하여야 한다.");
+        let dst2 = mk_law("000200", "피준용을법", "제1조(의무) 시장은 실적을 매년 보고하여야 한다.");
+        let src1 = mk_law("000300", "호출병법", "제1조(준용) 피준용갑법 제1조를 준용한다.");
+        let src2 = mk_law("000400", "호출정법", "제1조(준용) 피준용을법 제1조를 준용한다.");
+
+        let raw_jy = vec![
+            json!({"src": "000300", "src_art": 1000, "src_para": 0, "dst": "000100", "dst_art": 1000, "dst_para": 0, "subs": [["장관", "위원장"]]}),
+            json!({"src": "000400", "src_art": 1000, "src_para": 0, "dst": "000200", "dst_art": 1000, "dst_para": 0, "subs": [["시장", "구청장"]]}),
+        ];
+        let byid: HashSet<String> = ["000100", "000200", "000300", "000400"].into_iter().map(String::from).collect();
+        let ed1 = edges(&raw_jy, &byid).unwrap();
+
+        let mut src_laws = HashMap::new();
+        src_laws.insert("000300".into(), src1.clone());
+        src_laws.insert("000400".into(), src2.clone());
+
+        let run_in = |tag: &str, laws: &[&Value], ed: &[Value], srcs: &HashMap<String, Value>, exp: &HashMap<String, Vec<klaw_rec::rec::ExpRow>>, cdir: Option<&Path>| -> (PathBuf, JunyongStats) {
+            let d = root.join(tag);
+            fs::create_dir_all(d.join("shards")).unwrap();
+            for l in laws {
+                write_sem_for_law(&d.join("sem"), l);
+            }
+            let env = JunyongEnv {
+                out: &d,
+                style: Style::Orjson,
+                chains: None,
+                knp: None,
+                cache_dir: cdir,
+                knp_sig: "none",
+            };
+            let st = propagate_with_stats(ed, srcs, exp, &env).unwrap();
+            (d, st)
+        };
+
+        let empty_exp = HashMap::new();
+        let (d_clean1, st_c1) = run_in("clean1", &[&dst1, &dst2], &ed1, &src_laws, &empty_exp, None);
+        assert!(st_c1.moved >= 2);
+        let (_, st_w1) = run_in("warm1", &[&dst1, &dst2], &ed1, &src_laws, &empty_exp, Some(&cache_dir));
+        assert_eq!((st_w1.edge_hits, st_w1.edge_misses), (0, 2));
+
+        // 1) 무변경 재실행: 2개 간선 모두 캐시 히트 + 샤드·감사 파일 바이트 0-Diff
+        let (d_hit1, st_h1) = run_in("hit1", &[&dst1, &dst2], &ed1, &src_laws, &empty_exp, Some(&cache_dir));
+        assert_eq!((st_h1.edge_hits, st_h1.edge_misses), (2, 0));
+        assert_eq!(collect_dir_bytes(&d_clean1.join("shards")), collect_dir_bytes(&d_hit1.join("shards")));
+        assert_eq!(fs::read(d_clean1.join("junyong_audit.jsonl")).unwrap(), fs::read(d_hit1.join("junyong_audit.jsonl")).unwrap());
+
+        // 2) 1-hop dst sem 변이(dst1 본문 수정) + 앞번호 새 간선 추가로 serial 이 밀리는 상황에서도
+        //    미변경 간선(000400 -> 000200)은 캐시 적중하고 serial 이 클린 실행과 바이트 0-Diff 로 재부여됨
+        let dst1_v2 = mk_law("000100", "피준용갑법", "제1조(의무) 장관은 기록을 5년간 보존하여야 한다.");
+        let src0_new = mk_law("000050", "선두신설법", "제1조(준용) 피준용을법 제1조를 준용한다.");
+        let mut srcs2 = src_laws.clone();
+        srcs2.insert("000050".into(), src0_new);
+        let mut byid2 = byid.clone();
+        byid2.insert("000050".into());
+        let mut raw_jy2 = raw_jy.clone();
+        raw_jy2.push(json!({"src": "000050", "src_art": 1000, "src_para": 0, "dst": "000200", "dst_art": 1000, "dst_para": 0, "subs": [["시장", "도지사"]]}));
+        let ed2 = edges(&raw_jy2, &byid2).unwrap();
+
+        let (d_clean2, _) = run_in("clean2", &[&dst1_v2, &dst2], &ed2, &srcs2, &empty_exp, None);
+        let (d_inc2, st_i2) = run_in("inc2", &[&dst1_v2, &dst2], &ed2, &srcs2, &empty_exp, Some(&cache_dir));
+        assert_eq!(st_i2.edge_hits, 1, "미변경 간선 000400->000200 1개는 캐시 히트해야 함");
+        assert_eq!(st_i2.edge_misses, 2, "신설 선두 간선 + dst1 변경 간선 2개만 재계산");
+        assert_eq!(collect_dir_bytes(&d_clean2.join("shards")), collect_dir_bytes(&d_inc2.join("shards")));
+        assert_eq!(fs::read(d_clean2.join("junyong_audit.jsonl")).unwrap(), fs::read(d_inc2.join("junyong_audit.jsonl")).unwrap());
+
+        // 3) dst_expired 변이 및 전역 Tarjan 순환 고리 생성 시에도 0-Diff 보장
+        let mut exp3 = HashMap::new();
+        exp3.insert("000200".into(), vec![(1000, 0, 0, [2024, 12, 31], true)]);
+        let mut raw_jy3 = raw_jy2.clone();
+        raw_jy3.push(json!({"src": "000100", "src_art": 1000, "src_para": 0, "dst": "000300", "dst_art": 1000, "dst_para": 0, "subs": [["위원장", "장관"]]}));
+        let ed3 = edges(&raw_jy3, &byid2).unwrap();
+        assert_eq!(ed3.len(), 2);
+
+        let (d_clean3, _) = run_in("clean3", &[&dst1_v2, &dst2], &ed3, &srcs2, &exp3, None);
+        let (d_inc3, st_i3) = run_in("inc3", &[&dst1_v2, &dst2], &ed3, &srcs2, &exp3, Some(&cache_dir));
+        assert_eq!(st_i3.edge_misses, 2, "dst_expired 변경이 감지되어 두 간선 모두 무효화되어야 함 (0-FN)");
+        assert_eq!(collect_dir_bytes(&d_clean3.join("shards")), collect_dir_bytes(&d_inc3.join("shards")));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
