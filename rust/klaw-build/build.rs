@@ -42,7 +42,8 @@ fn hash_files(base: &Path, files: &mut Vec<PathBuf>) -> String {
     for f in files.iter() {
         println!("cargo:rerun-if-changed={}", f.display());
         if let Ok(rel) = f.strip_prefix(base) {
-            h = fnv1a64(rel.to_string_lossy().as_bytes(), h);
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            h = fnv1a64(rel_str.as_bytes(), h);
             h = fnv1a64(&[0], h);
         }
         if let Ok(bytes) = fs::read(f) {

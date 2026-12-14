@@ -291,7 +291,7 @@ fn native_probe(rust_root: &Path) -> Value {
 /// 영속 캐시 디렉터리에서 `prefix` 로 시작하는 버전별 항목 중 최신 `keep` 개만 남기고 정리한다 (#387).
 fn gc_cache_versions(dir: &Path, prefix: &str, current_name: &str, keep: usize) {
     let Ok(rd) = fs::read_dir(dir) else { return };
-    let mut entries: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+    let mut entries: Vec<(std::time::SystemTime, String, PathBuf, bool)> = Vec::new();
     for ent in rd.flatten() {
         let name = ent.file_name().to_string_lossy().into_owned();
         if !name.starts_with(prefix) {
@@ -301,18 +301,19 @@ fn gc_cache_versions(dir: &Path, prefix: &str, current_name: &str, keep: usize) 
             .metadata()
             .and_then(|m| m.modified())
             .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        entries.push((mtime, name, ent.path()));
+        let is_dir = ent.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        entries.push((mtime, name, ent.path(), is_dir));
     }
     entries.sort_by(|a, b| {
         let a_cur = a.1 == current_name;
         let b_cur = b.1 == current_name;
         b_cur.cmp(&a_cur).then_with(|| b.0.cmp(&a.0)).then_with(|| b.1.cmp(&a.1))
     });
-    for (idx, (_, _, path)) in entries.into_iter().enumerate() {
+    for (idx, (_, _, path, is_dir)) in entries.into_iter().enumerate() {
         if idx < keep {
             continue;
         }
-        if path.is_dir() {
+        if is_dir {
             let _ = fs::remove_dir_all(&path);
         } else {
             let _ = fs::remove_file(&path);
@@ -357,6 +358,18 @@ fn prepare_persistent_cache(
     {
         let abs_target = fs::canonicalize(&s_target).unwrap_or(s_target);
         std::os::unix::fs::symlink(&abs_target, &out_sem).map_err(e("symlink out/sem"))?;
+    }
+    #[cfg(windows)]
+    {
+        let abs_target = fs::canonicalize(&s_target).unwrap_or(s_target);
+        let _ = std::os::windows::fs::symlink_dir(&abs_target, &out_sem);
+        if !out_sem.exists() {
+            fs::create_dir_all(&out_sem).map_err(e("create out/sem fallback"))?;
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        fs::create_dir_all(&out_sem).map_err(e("create out/sem fallback"))?;
     }
     Ok(())
 }
