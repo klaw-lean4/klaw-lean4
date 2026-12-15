@@ -48,6 +48,61 @@ pub fn delete_article(text: &str, number: i64, branch: i64) -> Result<(String, S
     Ok((out, m.as_str().to_string()))
 }
 
+pub fn find_referenced_article(text: &str) -> Option<(i64, i64, String)> {
+    static ART_RX: OnceLock<Regex> = OnceLock::new();
+    static NO_RX: OnceLock<Regex> = OnceLock::new();
+    static CITE_RX: OnceLock<Regex> = OnceLock::new();
+    let art_rx = ART_RX.get_or_init(|| Regex::new(r"(?s)<조문단위(?:\s[^>]*)?>.*?</조문단위>").unwrap());
+    let no_rx = NO_RX.get_or_init(|| {
+        Regex::new(r"<조문번호>(\d+)</조문번호>(?:\s*<조문가지번호>(\d+)</조문가지번호>)?").unwrap()
+    });
+    let cite_rx = CITE_RX.get_or_init(|| Regex::new(r"제(\d+)조(?:의(\d+))?").unwrap());
+
+    let mut blocks: Vec<(i64, i64, &str)> = Vec::new();
+    let mut existing = std::collections::HashSet::new();
+    for m in art_rx.find_iter(text) {
+        let s = m.as_str();
+        let Some(c) = no_rx.captures(s) else { continue };
+        let n: i64 = c[1].parse().unwrap_or(0);
+        let b: i64 = c.get(2).and_then(|x| x.as_str().parse().ok()).unwrap_or(0);
+        if n > 0 {
+            existing.insert((n, b));
+            blocks.push((n, b, s));
+        }
+    }
+    for (self_n, self_b, body) in &blocks {
+        for cap in cite_rx.captures_iter(body) {
+            let rn: i64 = cap[1].parse().unwrap_or(0);
+            let rb: i64 = cap.get(2).and_then(|x| x.as_str().parse().ok()).unwrap_or(0);
+            if rn > 0 && (rn, rb) != (*self_n, *self_b) && existing.contains(&(rn, rb)) {
+                return Some((rn, rb, cap[0].to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn seed_key(seed: u64, name: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325 ^ seed;
+    for b in name.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58476d1ce4e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d049bb133111eb);
+    h ^ (h >> 31)
+}
+
+fn order_by_seed(xmls: &mut [PathBuf], seed: u64) {
+    xmls.sort();
+    xmls.sort_by_key(|p| {
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        seed_key(seed, name)
+    });
+}
+
 fn find_klaw_build() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         let sib = exe.with_file_name("klaw-build");
@@ -100,73 +155,99 @@ pub fn run(args: &[String]) -> i32 {
         .map(|e| e.path())
         .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("xml"))
         .collect();
-    xmls.sort();
+    order_by_seed(&mut xmls, seed);
 
-    static CITE_RX: OnceLock<Regex> = OnceLock::new();
-    let cite_rx = CITE_RX.get_or_init(|| Regex::new(r"제(\d+)조").unwrap());
-    let mut detected = 0usize;
-    let mut valid = 0usize;
+    let mut by_kind: BTreeMap<&'static str, (usize, usize)> = BTreeMap::from([
+        ("delete_referenced_article", (0, 0)),
+        ("rewrite_reference_number", (0, 0)),
+    ]);
     let mut records = Vec::new();
     let tmp_root = evidence_dir.join("_work");
     let _ = fs::create_dir_all(&tmp_root);
 
     for (idx, p) in xmls.iter().enumerate() {
-        if valid >= per_kind {
+        let del_done = by_kind["delete_referenced_article"].0 >= per_kind;
+        let rew_done = by_kind["rewrite_reference_number"].0 >= per_kind;
+        if del_done && rew_done {
             break;
         }
         let Ok(raw) = fs::read_to_string(p) else { continue };
-        let Some(cap) = cite_rx.captures(&raw) else { continue };
-        let target_no: i64 = cap[1].parse().unwrap_or(0);
-        if target_no == 0 {
+        let Some((target_no, target_br, cite_token)) = find_referenced_article(&raw) else { continue };
+
+        let mut variants: Vec<(&'static str, String)> = Vec::new();
+        if !del_done {
+            if let Ok((mutated, _)) = delete_article(&raw, target_no, target_br) {
+                variants.push(("delete_referenced_article", mutated));
+            }
+        }
+        if !rew_done {
+            if let Ok(mutated) = replace_once(&raw, &cite_token, "제99999조") {
+                variants.push(("rewrite_reference_number", mutated));
+            }
+        }
+        if variants.is_empty() {
             continue;
         }
-        let Ok((mutated, _)) = delete_article(&raw, target_no, 0) else { continue };
+
         let case_dir = tmp_root.join(format!("case_{idx}"));
         let base_in = case_dir.join("base_in");
-        let mut_in = case_dir.join("mut_in");
         let base_out = case_dir.join("base_out");
-        let mut_out = case_dir.join("mut_out");
         let _ = fs::create_dir_all(&base_in);
-        let _ = fs::create_dir_all(&mut_in);
         let fname = p.file_name().unwrap();
         let _ = fs::write(base_in.join(fname), &raw);
-        let _ = fs::write(mut_in.join(fname), &mutated);
-
         let b_ok = Command::new(&klaw_build)
             .args(["all", "--raw", &base_in.to_string_lossy(), "--out", &base_out.to_string_lossy(), "--no-sem"])
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
-        let m_ok = Command::new(&klaw_build)
-            .args(["all", "--raw", &mut_in.to_string_lossy(), "--out", &mut_out.to_string_lossy(), "--no-sem"])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !b_ok || !m_ok {
+        if !b_ok {
             continue;
         }
-        valid += 1;
         let bf = count_lines(&base_out.join("faults.jsonl"));
-        let mf = count_lines(&mut_out.join("faults.jsonl"));
-        let hit = mf > bf;
-        if hit {
-            detected += 1;
+
+        for (kind, mutated) in variants {
+            let mut_in = case_dir.join(format!("mut_in_{kind}"));
+            let mut_out = case_dir.join(format!("mut_out_{kind}"));
+            let _ = fs::create_dir_all(&mut_in);
+            let _ = fs::write(mut_in.join(fname), &mutated);
+            let m_ok = Command::new(&klaw_build)
+                .args(["all", "--raw", &mut_in.to_string_lossy(), "--out", &mut_out.to_string_lossy(), "--no-sem"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !m_ok {
+                continue;
+            }
+            let mf = count_lines(&mut_out.join("faults.jsonl"));
+            let hit = mf > bf;
+            let entry = by_kind.entry(kind).or_insert((0, 0));
+            entry.0 += 1;
+            if hit {
+                entry.1 += 1;
+            }
+            records.push(json!({
+                "kind": kind,
+                "file": fname.to_string_lossy(),
+                "article_no": target_no,
+                "article_branch": target_br,
+                "base_faults": bf,
+                "mut_faults": mf,
+                "detected": hit,
+            }));
         }
-        records.push(json!({
-            "kind": "delete_referenced_article",
-            "file": fname.to_string_lossy(),
-            "article_no": target_no,
-            "base_faults": bf,
-            "mut_faults": mf,
-            "detected": hit,
-        }));
     }
     let _ = fs::remove_dir_all(&tmp_root);
+    let valid: usize = by_kind.values().map(|(v, _)| *v).sum();
+    let detected: usize = by_kind.values().map(|(_, d)| *d).sum();
+    let by_kind_json: BTreeMap<&str, serde_json::Value> = by_kind
+        .iter()
+        .map(|(&k, &(v, d))| (k, json!({"valid": v, "detected": d})))
+        .collect();
     let summary = json!({
         "seed": seed,
         "valid": valid,
         "detected": detected,
-        "by_kind": BTreeMap::from([("delete_referenced_article", json!({"valid": valid, "detected": detected}))]),
+        "by_kind": by_kind_json,
         "records": records,
     });
     let _ = fs::write(
@@ -195,5 +276,30 @@ mod tests {
         assert_eq!(replace_once("a b c", "b", "x").unwrap(), "a x c");
         assert!(replace_once("a b b", "b", "x").is_err());
         assert!(replace_once("a b", "b", "b").is_err());
+    }
+
+    #[test]
+    fn find_referenced_article_ignores_self_heading_and_picks_cross_ref() {
+        let no_cross = "<법령><조문단위><조문번호>1</조문번호><조문내용>제1조(목적) 목적이다.</조문내용></조문단위><조문단위><조문번호>2</조문번호><조문내용>제2조(정의) 정의이다.</조문내용></조문단위></법령>";
+        assert_eq!(find_referenced_article(no_cross), None);
+
+        let with_cross = "<법령><조문단위><조문번호>1</조문번호><조문내용>제1조(목적) 목적이다.</조문내용></조문단위><조문단위><조문번호>2</조문번호><조문내용>제2조(적용) 제3조의2에 따른다.</조문내용></조문단위><조문단위><조문번호>3</조문번호><조문가지번호>2</조문가지번호><조문내용>제3조의2(특례) 특례.</조문내용></조문단위></법령>";
+        assert_eq!(
+            find_referenced_article(with_cross),
+            Some((3, 2, "제3조의2".to_string()))
+        );
+    }
+
+    #[test]
+    fn order_by_seed_is_deterministic_and_seed_sensitive() {
+        let base: Vec<PathBuf> = (0..10).map(|i| PathBuf::from(format!("law_{i:02}.xml"))).collect();
+        let mut a = base.clone();
+        let mut b = base.clone();
+        let mut c = base;
+        order_by_seed(&mut a, 20261211);
+        order_by_seed(&mut b, 20261211);
+        order_by_seed(&mut c, 20261212);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
     }
 }
