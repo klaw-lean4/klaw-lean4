@@ -48,14 +48,15 @@ CREATE TABLE IF NOT EXISTS law_version (
   valid        daterange NOT NULL,       -- [시행일, 다음 판 시행일)
   raw_hash     text NOT NULL REFERENCES raw_doc(hash),
   UNIQUE (mst, law_id),
-  EXCLUDE USING gist (law_id WITH =, valid WITH &&)
+  CONSTRAINT excl_law_version_valid EXCLUDE USING gist (law_id WITH =, valid WITH &&)
 );
-CREATE INDEX IF NOT EXISTS idx_law_version_law_valid ON law_version USING gist (law_id, valid);
+DROP INDEX IF EXISTS idx_law_version_law_valid;
 CREATE INDEX IF NOT EXISTS idx_law_version_raw_hash ON law_version (raw_hash);
+CREATE INDEX IF NOT EXISTS idx_law_version_law_eff ON law_version (law_id, effective);
 
 -- 조문 단위. 부칙 조문별 시행일 및 중복 조문 순번(ord) 보존.
 CREATE TABLE IF NOT EXISTS article (
-  mst      text NOT NULL REFERENCES law_version(mst) ON DELETE CASCADE,
+  mst      text NOT NULL,
   law_id   text NOT NULL,
   part     text NOT NULL,                -- 본칙 | 부칙:<공포일자/번호>
   jo       int  NOT NULL,                -- 조
@@ -66,8 +67,9 @@ CREATE TABLE IF NOT EXISTS article (
   body     jsonb NOT NULL,               -- 항·호·목 트리(klaw-xml 파싱 결과 그대로)
   text     text NOT NULL,                -- 검색용 평문
   PRIMARY KEY (mst, part, jo, jo_br, ord),
-  FOREIGN KEY (mst, law_id) REFERENCES law_version (mst, law_id),
-  EXCLUDE USING gist (
+  CONSTRAINT fk_article_version FOREIGN KEY (mst, law_id)
+    REFERENCES law_version (mst, law_id) ON DELETE CASCADE,
+  CONSTRAINT excl_article_valid EXCLUDE USING gist (
     law_id WITH =,
     part   WITH =,
     jo     WITH =,
@@ -77,7 +79,7 @@ CREATE TABLE IF NOT EXISTS article (
   )
 );
 CREATE INDEX IF NOT EXISTS idx_article_law_valid ON article USING gist (law_id, valid);
-CREATE INDEX IF NOT EXISTS idx_article_mst ON article (mst);
+DROP INDEX IF EXISTS idx_article_mst;
 
 -- PG -> ES 한쪽 동기화용 outbox
 CREATE TABLE IF NOT EXISTS es_outbox (
