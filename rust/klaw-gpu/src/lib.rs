@@ -1,0 +1,22 @@
+//! `klaw-gpu`: 벤더 중립 `wgpu`/Vulkan 기반 비트-차트 Earley·명사구 CYK 배치 커널 및
+//! 정규 순서(canonical replay) 공유 포리스트(`Dag`) 복원기 (`#456` Track `GPU-B`).
+//!
+//! 비협상 불변식:
+//! - GPU 커널 내 부동소수점·순서 비결정적 원자적 큐 삽입 0건 (`u32`/`u64` 비트 연산만 사용).
+//! - CPU `ksem-earley` 및 `klaw-knp` 와 `parsed()`, `best_prefix()`, `extract_dag()` 노드 번호까지 100% 일치.
+//! - GPU 어댑터가 없거나 `KLAW_GPU_FORCE_CPU=1` 이면 결정적 CPU 폴백으로 동일 결과를 반환.
+
+pub mod cyk;
+pub mod device;
+pub mod earley;
+pub mod wire;
+
+pub use cyk::{cyk_parse_batch, CykBackend};
+pub use device::{global_gpu_context, release_global_gpu_context, GpuContext};
+pub use earley::{
+    earley_parse_batch, earley_parse_wire_req, lattice_to_pos_masks, EarleyBackend, EarleyOutcome,
+};
+pub use wire::{
+    grammar_sha256, BatchEarleyReq, BatchEarleyResp, BucketLen, EarleyItemResp, WireError,
+    KEB1_MAGIC, KER1_MAGIC,
+};
