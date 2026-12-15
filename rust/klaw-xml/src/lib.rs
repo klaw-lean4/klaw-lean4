@@ -190,6 +190,7 @@ pub struct Art {
     pub note_detc: Vec<(String, Vec<String>, String)>,
     pub fine_text: Option<FineText>,
     pub no_sem: bool,
+    pub own_name: Option<String>,
 }
 pub struct Annex {
     pub kind: i64,
@@ -238,6 +239,7 @@ pub struct Law {
     /// 모든 부칙의 문언 신호 (부칙공포일자, 신호). 문맥 전용이면 키가 없다 (#142)
     pub add_signals: Option<Vec<(String, signals::Signal)>>,
     pub annex_known: bool,
+    pub annex_unsure: bool,
     pub annexes: Vec<Annex>,
     /// 부칙이 조항별로 정한 효력 기한 (#214)
     pub expiry: expiry::Expiry,
@@ -340,6 +342,7 @@ fn articles_from_text(full: &str) -> R<Vec<Art>> {
             note_detc: vec![],
             fine_text: None,
             no_sem: false,
+            own_name: None,
         });
     }
     Ok(arts)
@@ -653,11 +656,178 @@ pub fn parse_law_xml(path: &str, is_ctx: bool, part: Option<(i64, i64)>, strict:
     parse_law_bytes(path, &raw, is_ctx, part, strict)
 }
 
+/// XML 1.0 비허용 제어문자(C0 등)를 제거하고 CDATA 밖의 이스케이프 안 된 `&` 를 `&amp;` 로 보정한다.
+/// 정상 XML 파싱이 실패했을 때만 폴백으로 사용한다.
+pub fn sanitize_xml_lossy(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len() + 32);
+    let bytes = xml.as_bytes();
+    let mut i = 0;
+    while i < xml.len() {
+        if xml[i..].starts_with("<![CDATA[") {
+            let end = xml[i + 9..].find("]]>").map(|p| i + 9 + p + 3).unwrap_or(xml.len());
+            for c in xml[i..end].chars() {
+                if !is_bad_xml_char(c) {
+                    out.push(c);
+                }
+            }
+            i = end;
+            continue;
+        }
+        let c = xml[i..].chars().next().unwrap();
+        let clen = c.len_utf8();
+        if is_bad_xml_char(c) {
+            i += clen;
+            continue;
+        }
+        if c == '&' && !is_valid_entity_at(&bytes[i..]) {
+            out.push_str("&amp;");
+            i += 1;
+            continue;
+        }
+        out.push(c);
+        i += clen;
+    }
+    out
+}
+
+fn is_bad_xml_char(c: char) -> bool {
+    let u = c as u32;
+    (u < 0x20 && u != 0x09 && u != 0x0A && u != 0x0D) || u == 0xFFFE || u == 0xFFFF
+}
+
+fn is_valid_entity_at(s: &[u8]) -> bool {
+    // s[0] == b'&'
+    let rest = &s[1..];
+    for kw in [b"amp;".as_slice(), b"lt;", b"gt;", b"quot;", b"apos;"] {
+        if rest.starts_with(kw) {
+            return true;
+        }
+    }
+    if rest.starts_with(b"#x") || rest.starts_with(b"#X") {
+        let mut j = 2;
+        while j < rest.len() && rest[j].is_ascii_hexdigit() && j < 10 {
+            j += 1;
+        }
+        return j > 2 && j < rest.len() && rest[j] == b';';
+    }
+    if rest.starts_with(b"#") {
+        let mut j = 1;
+        while j < rest.len() && rest[j].is_ascii_digit() && j < 10 {
+            j += 1;
+        }
+        return j > 1 && j < rest.len() && rest[j] == b';';
+    }
+    false
+}
+
+/// 자치법규 `<별표제목>` 에서 `(종류, 번호코드)` 목록을 뽑는다 (#252, #486).
+/// 예: `"별표1의회배지"` → `[(1, 1000)]`, `"별표1,2(기준연한 등)"` → `[(1, 1000), (1, 2000)]`,
+/// `"별지 제1호의2서식"` → `[(2, 1002)]`, `"별지1,2,5호서식"` → `[(2, 1000), (2, 2000), (2, 5000)]`,
+/// `"별표1~별표5"` → `1..=5`, `"별지1호부터 별지23호서식"` → `1..=23`.
+pub fn parse_annex_title(title: &str) -> Vec<(i64, Int)> {
+    static BARE_HEAD_RX: OnceLock<Regex> = OnceLock::new();
+    static FIRST_RX: OnceLock<Regex> = OnceLock::new();
+    static CONT_RX: OnceLock<Regex> = OnceLock::new();
+    // 제목이 `[별표] ...` / `별지/별표` 처럼 번호 없는 단독 표기로 시작하면 번호 추측을 막고 unsure 처리.
+    let bare = BARE_HEAD_RX.get_or_init(|| {
+        Regex::new(r"^\s*[\[<(【〔（]?\s*(?:별표|별지|서식)\s*[\]>\)】〕）]?(?:\s*(?:/|·|\(|$)|\s+[^\d제\(])").unwrap()
+    });
+    if bare.is_match(title) {
+        return Vec::new();
+    }
+    let first_rx = FIRST_RX.get_or_init(|| {
+        Regex::new(
+            r"([\[<(【〔（]\s*)?(?P<k>별표|별지|서식)\s*(?:제\s*)?\(?\s*(?P<n>\d{1,4})(?:\s*(?:호\s*의|의|-)\s*(?P<b>\d{1,3}))?\s*\)?(?:(?:\s*(?P<bad>[조항목년월일원%]))|(?:\s*호)?(?:\s*서식)?(?:\s*[\]>\)】〕）])?)",
+        )
+        .unwrap()
+    });
+    let cont_rx = CONT_RX.get_or_init(|| {
+        Regex::new(
+            r"^\s*(?:(?P<rng>~|∼|～|부터|내지|-)|(?P<sep>,|·|ㆍ|및))?\s*(?P<br>[\[<(【〔（]\s*)?(?:(?P<k>별표|별지|서식)\s*)?(?:제\s*)?\(?\s*(?P<n>\d{1,4})(?:\s*(?:호\s*의|의|-)\s*(?P<b>\d{1,3}))?\s*\)?(?:(?:\s*(?P<bad>[조항목년월일원%]))|(?:\s*호)?(?:\s*서식)?(?:\s*[\]>\)】〕）])?)",
+        )
+        .unwrap()
+    });
+    let push_unique = |out: &mut Vec<(i64, Int)>, kd: i64, c: Int| {
+        if !out.iter().any(|(ek, ec)| *ek == kd && *ec == c) {
+            out.push((kd, c));
+        }
+    };
+    let mut out: Vec<(i64, Int)> = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(cap) = first_rx.captures(&title[cursor..]) {
+        cursor += cap.get(0).unwrap().end();
+        if cap.name("bad").is_some() {
+            continue;
+        }
+        let mut kd = if &cap["k"] == "별표" { 1 } else { 2 };
+        let Ok(n0) = cap["n"].parse::<i64>() else { continue };
+        let b0: i64 = cap.name("b").and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+        let mut prev_main: Option<i64> = if n0 > 0 && n0 <= 2000 && b0 <= 999 {
+            push_unique(&mut out, kd, Int::Small(n0 * 1000 + b0));
+            if b0 == 0 { Some(n0) } else { None }
+        } else {
+            None
+        };
+        while let Some(cc) = cont_rx.captures(&title[cursor..]) {
+            let rng = cc.name("rng").map(|m| m.as_str());
+            let sep = cc.name("sep");
+            let adj_bracket_kw = cc.name("br").is_some() && cc.name("k").is_some();
+            if rng.is_none() && sep.is_none() && !adj_bracket_kw {
+                break;
+            }
+            if rng == Some("-") && cc.name("k").is_none() {
+                break;
+            }
+            cursor += cc.get(0).unwrap().end();
+            if cc.name("bad").is_some() {
+                break;
+            }
+            let next_kd = match cc.name("k").map(|m| m.as_str()) {
+                Some("별표") => 1,
+                Some(_) => 2,
+                None => kd,
+            };
+            if next_kd != kd {
+                kd = next_kd;
+                prev_main = None;
+            }
+            let Ok(n) = cc["n"].parse::<i64>() else { continue };
+            let b: i64 = cc.name("b").and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+            if n == 0 || n > 2000 || b > 999 {
+                prev_main = None;
+                continue;
+            }
+            if rng.is_some() && b == 0 {
+                if let Some(p) = prev_main {
+                    if n > p && n - p <= 100 {
+                        for k in (p + 1)..=n {
+                            push_unique(&mut out, kd, Int::Small(k * 1000));
+                        }
+                        prev_main = Some(n);
+                        continue;
+                    }
+                }
+            }
+            push_unique(&mut out, kd, Int::Small(n * 1000 + b));
+            prev_main = if b == 0 { Some(n) } else { None };
+        }
+    }
+    out
+}
+
 /// `strict` 면 XML 을 roxmltree 로 읽는다(적격성 검사가 lxml 에 더 가깝고 느리다).
 pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, i64)>, strict: bool) -> R<Law> {
     let decoded = decode(raw)?;
     let s = dom::normalize_eol(&decoded);
-    let doc = Dom::parse(&s, strict)?;
+    let sanitized;
+    let doc = match Dom::parse(&s, strict) {
+        Ok(d) => d,
+        Err(e) if !strict => {
+            sanitized = sanitize_xml_lossy(&s);
+            Dom::parse(&sanitized, false).map_err(|_| e)?
+        }
+        Err(e) => return Err(e),
+    };
     let root = doc.root();
 
     let mut info = None;
@@ -717,6 +887,7 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
         base_date: String::new(),
         add_signals: None,
         annex_known: false,
+        annex_unsure: false,
         annexes: vec![],
         expiry: expiry::Expiry::empty(),
         context: false,
@@ -790,6 +961,7 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
                         note_detc: nds.clone(),
                         fine_text: None,
                         no_sem: false,
+                        own_name: None,
                     };
                     if roundtrip(u, &art) {
                         law.articles.push(art);
@@ -814,6 +986,7 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
                 note_detc: nds,
                 fine_text: None,
                 no_sem: false,
+                own_name: None,
             };
             for h in findall(u, "항") {
                 let hn = txt(h, "항번호");
@@ -908,6 +1081,7 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
         }
     }
     law.annex_known = find(root, "별표").is_some();
+    let has_ordin_info = find(root, "자치법규기본정보").is_some() || find_desc(root, "자치법규기본정보").is_some();
     for u in iter_tag(root, "별표단위") {
         let kd = match txt(u, "별표구분").as_str() {
             "별표" => 1,
@@ -918,13 +1092,35 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
             continue;
         }
         let code = artnum(&txt(u, "별표번호"), &txt(u, "별표가지번호"))?;
+        let title_raw = txt(u, "별표제목");
+        let parsed_title = if has_ordin_info { parse_annex_title(&title_raw) } else { Vec::new() };
+        if has_ordin_info && !parsed_title.is_empty() {
+            let text = if make_skel {
+                String::new()
+            } else {
+                let body = txt(u, "별표내용");
+                if body.contains("과태료") || title_raw.contains("과징금") { body } else { String::new() }
+            };
+            let title_out = if make_skel { String::new() } else { title_raw };
+            for (idx, (pkd, pcode)) in parsed_title.into_iter().enumerate() {
+                law.annexes.push(Annex {
+                    kind: pkd,
+                    code: pcode,
+                    title: if idx == 0 { title_out.clone() } else { String::new() },
+                    text: if idx == 0 { text.clone() } else { String::new() },
+                });
+            }
+            continue;
+        }
+        if has_ordin_info {
+            law.annex_unsure = true;
+        }
         if make_skel {
             law.annexes.push(Annex { kind: kd, code, title: String::new(), text: String::new() });
         } else {
             let body = txt(u, "별표내용");
-            let title = txt(u, "별표제목");
-            let text = if body.contains("과태료") || title.contains("과징금") { body } else { String::new() };
-            law.annexes.push(Annex { kind: kd, code, title, text });
+            let text = if body.contains("과태료") || title_raw.contains("과징금") { body } else { String::new() };
+            law.annexes.push(Annex { kind: kd, code, title: title_raw, text });
         }
     }
     law.expiry = if make_skel {
@@ -1083,6 +1279,9 @@ fn write_art(out: &mut String, a: &Art) {
     }
     if a.no_sem {
         o.b("no_sem", true);
+    }
+    if let Some(on) = &a.own_name {
+        o.s("own_name", on);
     }
     o.end();
 }
@@ -1359,6 +1558,9 @@ pub fn write_law(out: &mut String, l: &Law) {
         });
     }
     o.b("annex_known", l.annex_known);
+    if l.annex_unsure {
+        o.b("annex_unsure", true);
+    }
     list(o.key("annexes"), &l.annexes, |out, x| {
         let mut o = Obj::new(out);
         o.n("kind", x.kind);
