@@ -1391,8 +1391,10 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                     for art in arts.iter_mut() {
                         let eff = ascii_digits(art.get("effective").and_then(|x| x.as_str()).unwrap_or(""));
                         if eff.len() == 8 && eff > date {
-                            art.as_object_mut().unwrap().insert("future".into(), Value::Bool(true));
-                            b.nfuture += 1;
+                            if let Some(art_obj) = art.as_object_mut() {
+                                art_obj.insert("future".into(), Value::Bool(true));
+                                b.nfuture += 1;
+                            }
                         }
                     }
                 }

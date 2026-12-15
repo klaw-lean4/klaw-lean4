@@ -1090,7 +1090,7 @@ fn write_art(out: &mut String, a: &Art) {
 fn d8(s: &str) -> Option<[i64; 3]> {
     let digits: String = s
         .chars()
-        .filter_map(|c| decimal_value(c).map(|d| char::from(b'0' + d as u8)))
+        .filter_map(|c| decimal_value(c).and_then(|d| char::from_digit(d, 10)))
         .collect();
     if digits.len() == 8 {
         let y: i64 = digits[0..4].parse().ok()?;

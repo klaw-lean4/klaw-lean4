@@ -135,7 +135,7 @@ pub fn small_int(s: &str) -> i64 {
 /// `re.sub(r"\D", "", s)` (유니코드 십진 숫자는 ASCII `'0'..'9'` 로 정규화)
 pub fn digits_only(s: &str) -> String {
     s.chars()
-        .filter_map(|c| decimal_value(c).map(|d| char::from(b'0' + d as u8)))
+        .filter_map(|c| decimal_value(c).and_then(|d| char::from_digit(d, 10)))
         .collect()
 }
 
