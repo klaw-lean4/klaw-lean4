@@ -74,6 +74,89 @@ impl GpuWorkerTelemetry {
             vram_free_mb,
         }
     }
+
+    /// `nvidia-smi --query-gpu=utilization.gpu,memory.free --format=csv,noheader,nounits` 출력을 파싱한다.
+    /// 유휴 판정 기준: `utilization.gpu < busy_threshold_pct` (기본 권장 15%).
+    pub fn parse_nvidia_smi_csv(text: &str, busy_threshold_pct: u64) -> Option<Self> {
+        let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+        let (u_raw, m_raw) = line.split_once(',')?;
+        let util_pct: u64 = u_raw.trim().parse().ok()?;
+        let vram_free_mb: u64 = m_raw.trim().parse().ok()?;
+        Some(Self {
+            gpu: true,
+            gpu_busy: util_pct >= busy_threshold_pct,
+            vram_free_mb,
+        })
+    }
+
+    /// AMD ROCm Linux sysfs(`mem_info_vram_total`, `mem_info_vram_used`, `gpu_busy_percent`) 값을 파싱한다.
+    pub fn from_rocm_sysfs_values(
+        vram_total_bytes: u64,
+        vram_used_bytes: u64,
+        gpu_busy_pct: u64,
+        busy_threshold_pct: u64,
+    ) -> Option<Self> {
+        if vram_total_bytes == 0 {
+            return None;
+        }
+        let free_bytes = vram_total_bytes.saturating_sub(vram_used_bytes);
+        Some(Self {
+            gpu: true,
+            gpu_busy: gpu_busy_pct >= busy_threshold_pct,
+            vram_free_mb: free_bytes / (1024 * 1024),
+        })
+    }
+
+    /// 로컬 호스트의 NVIDIA CUDA(`nvidia-smi`) 또는 AMD ROCm(Linux `/sys/class/drm` sysfs) 상태를 자동 탐지한다.
+    pub fn probe_local(busy_threshold_pct: u64) -> Self {
+        if let Ok(out) = std::process::Command::new("nvidia-smi")
+            .args([
+                "--query-gpu=utilization.gpu,memory.free",
+                "--format=csv,noheader,nounits",
+            ])
+            .output()
+        {
+            if out.status.success() {
+                if let Some(t) = Self::parse_nvidia_smi_csv(
+                    &String::from_utf8_lossy(&out.stdout),
+                    busy_threshold_pct,
+                ) {
+                    return t;
+                }
+            }
+        }
+
+        if let Ok(rd) = fs::read_dir("/sys/class/drm") {
+            let mut cards: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+            cards.sort();
+            for card in cards {
+                let name = card.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if !name.starts_with("card") || name.contains('-') {
+                    continue;
+                }
+                let dev = card.join("device");
+                let Ok(tot_s) = fs::read_to_string(dev.join("mem_info_vram_total")) else {
+                    continue;
+                };
+                let Ok(used_s) = fs::read_to_string(dev.join("mem_info_vram_used")) else {
+                    continue;
+                };
+                let busy_pct: u64 = fs::read_to_string(dev.join("gpu_busy_percent"))
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok())
+                    .unwrap_or(0);
+                if let (Ok(tot), Ok(used)) = (tot_s.trim().parse(), used_s.trim().parse()) {
+                    if let Some(t) =
+                        Self::from_rocm_sysfs_values(tot, used, busy_pct, busy_threshold_pct)
+                    {
+                        return t;
+                    }
+                }
+            }
+        }
+
+        Self::cpu_only()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -103,6 +103,8 @@ pub fn toolchain_hash(repo_root: Option<&Path>) -> String {
             "rust/klaw-gpu/shaders/earley.wgsl",
             "rust/klaw-gpu/shaders/cyk.wgsl",
             "rust/klaw-gpu/shaders/norm_sat.wgsl",
+            "rust/klaw-gpu/shaders/kernels.cu",
+            "rust/klaw-gpu/shaders/kernels.ptx",
             "ksem/ksem.py",
             "ksem/klawc.py",
         ] {

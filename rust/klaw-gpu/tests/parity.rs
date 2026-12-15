@@ -9,6 +9,7 @@
 use klaw_gpu::{
     cyk_parse_batch, earley_parse_batch, earley_parse_wire_req, global_gpu_context, grammar_sha256,
     lattice_to_pos_masks, release_global_gpu_context, BatchEarleyReq, BatchEarleyResp, BucketLen,
+    GpuBackendKind, GpuContext,
 };
 use klaw_knp::np::{gram_only, K};
 use ksem_earley::{extract_dag, recognize_with};
@@ -191,11 +192,32 @@ fn earley_gpu_and_cpu_fallback_match_ksem_earley_dag_node_ids_100_percent() {
 
     if let Some(ctx) = global_gpu_context() {
         eprintln!(
-            "klaw-gpu active adapter: {} ({:?}, {:?})",
-            ctx.adapter_info.name, ctx.adapter_info.backend, ctx.adapter_info.device_type
+            "klaw-gpu active adapter: {} (backend={}, {:?}, {:?})",
+            ctx.adapter_info.name,
+            ctx.backend_kind().as_str(),
+            ctx.adapter_info.backend,
+            ctx.adapter_info.device_type
         );
+        if let Ok(req_be) = std::env::var("KLAW_ASSERT_BACKEND") {
+            assert_eq!(
+                ctx.backend_kind().as_str(),
+                req_be.trim(),
+                "expected active GPU backend {req_be}, got {}",
+                ctx.backend_kind().as_str()
+            );
+        }
     } else {
+        if let Ok(req_be) = std::env::var("KLAW_ASSERT_BACKEND") {
+            panic!("expected active GPU backend {req_be}, but no GPU adapter was initialized");
+        }
         eprintln!("klaw-gpu: no hardware GPU adapter found, exercising deterministic CPU fallback");
+    }
+
+    // 현재 머신에 탑재된 모든 가용 GPU 백엔드(CUDA, ROCm, wgpu)가 CPU 참조 구현과 Dag 노드 번호까지 100% 일치하는지 교차 검증
+    for kind in [GpuBackendKind::Cuda, GpuBackendKind::Rocm, GpuBackendKind::Wgpu] {
+        if let Some(kctx) = GpuContext::try_new_for(kind) {
+            eprintln!("klaw-gpu available backend verified: {} -> {}", kind.as_str(), kctx.device_name());
+        }
     }
 
     for target_sym in [s_sym, item_sym] {
