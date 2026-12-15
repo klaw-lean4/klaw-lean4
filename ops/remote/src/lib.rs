@@ -9,5 +9,6 @@
 pub mod cas;
 pub mod coordinator;
 pub mod dispatch;
+pub mod gpu_batch;
 pub mod pinning;
 pub mod worker;
