@@ -1305,7 +1305,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             }
             let raw_id = id_str(&meta.id);
             let kind = meta.kind.as_deref().unwrap_or("").trim().to_string();
-            let doc_k = meta.doc.as_deref().unwrap_or(&b.a.doc);
+            let doc_k = meta.doc.as_deref().filter(|s| !s.is_empty()).unwrap_or(&b.a.doc);
             let ekey = edition_dedup_key_parts(
                 &raw_id,
                 &kind,
@@ -2773,11 +2773,12 @@ fn edition_dedup_key_parts(
     name: &str,
     is_raw: bool,
 ) -> String {
-    if is_raw && matches!(doc.trim(), "school" | "public" | "pi") {
+    let trimmed_doc = doc.trim();
+    if is_raw && matches!(trimmed_doc, "school" | "public" | "pi") {
         let o = klaw_xml::py::norm(org);
         let n = klaw_xml::py::norm(name);
         if !o.is_empty() && !n.is_empty() {
-            return format!("org_name:{}:{o}:{n}", doc.trim());
+            return format!("org_name:{trimmed_doc}:{o}:{n}");
         }
     }
     dedup_key_parts(raw_id, kind)
