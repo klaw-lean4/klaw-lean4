@@ -720,13 +720,14 @@ fn is_valid_entity_at(s: &[u8]) -> bool {
     false
 }
 
-/// 자치법규 `<별표제목>` 에서 `(종류, 번호코드)` 목록을 뽑는다 (#252).
+/// 자치법규 `<별표제목>` 에서 `(종류, 번호코드)` 목록을 뽑는다 (#252, #486).
 /// 예: `"별표1의회배지"` → `[(1, 1000)]`, `"별표1,2(기준연한 등)"` → `[(1, 1000), (1, 2000)]`,
-/// `"별지 제1호의2서식"` → `[(2, 1002)]`, `"별지1,2,5호서식"` → `[(2, 1000), (2, 2000), (2, 5000)]`.
+/// `"별지 제1호의2서식"` → `[(2, 1002)]`, `"별지1,2,5호서식"` → `[(2, 1000), (2, 2000), (2, 5000)]`,
+/// `"별표1~별표5"` → `1..=5`, `"별지1호부터 별지23호서식"` → `1..=23`.
 pub fn parse_annex_title(title: &str) -> Vec<(i64, Int)> {
     static BARE_HEAD_RX: OnceLock<Regex> = OnceLock::new();
-    static HEAD_RX: OnceLock<Regex> = OnceLock::new();
-    static ITEM_RX: OnceLock<Regex> = OnceLock::new();
+    static FIRST_RX: OnceLock<Regex> = OnceLock::new();
+    static CONT_RX: OnceLock<Regex> = OnceLock::new();
     // 제목이 `[별표] ...` / `별지/별표` 처럼 번호 없는 단독 표기로 시작하면 번호 추측을 막고 unsure 처리.
     let bare = BARE_HEAD_RX.get_or_init(|| {
         Regex::new(r"^\s*[\[<(【〔（]?\s*(?:별표|별지|서식)\s*[\]>\)】〕）]?(?:\s*(?:/|·|\(|$)|\s+[^\d제\(])").unwrap()
@@ -734,51 +735,80 @@ pub fn parse_annex_title(title: &str) -> Vec<(i64, Int)> {
     if bare.is_match(title) {
         return Vec::new();
     }
-    let head = HEAD_RX.get_or_init(|| {
+    let first_rx = FIRST_RX.get_or_init(|| {
         Regex::new(
-            r"(?P<k>별표|별지|서식)\s*(?:제\s*)?(?P<list>(?:\(?\s*\d{1,4}(?:\s*(?:호\s*의|의|-)\s*\d{1,3})?\s*\)?(?:\s*호)?(?:\s*(?:,|·|ㆍ|및|~|∼|～)\s*(?:제\s*)?\(?\s*\d{1,4}(?:\s*(?:호\s*의|의|-)\s*\d{1,3})?\s*\)?(?:\s*[조항목년월일원%]|\s*호)?)*))",
+            r"([\[<(【〔（]\s*)?(?P<k>별표|별지|서식)\s*(?:제\s*)?\(?\s*(?P<n>\d{1,4})(?:\s*(?:호\s*의|의|-)\s*(?P<b>\d{1,3}))?\s*\)?(?:(?:\s*(?P<bad>[조항목년월일원%]))|(?:\s*호)?(?:\s*서식)?(?:\s*[\]>\)】〕）])?)",
         )
         .unwrap()
     });
-    let item = ITEM_RX.get_or_init(|| {
-        Regex::new(r"(?P<sep>~|∼|～)?\s*(?:제\s*)?\(?\s*(?P<n>\d{1,4})(?:\s*(?:호\s*의|의|-)\s*(?P<b>\d{1,3}))?\s*\)?(?:\s*(?P<bad>[조항목년월일원%]))?").unwrap()
+    let cont_rx = CONT_RX.get_or_init(|| {
+        Regex::new(
+            r"^\s*(?:(?P<rng>~|∼|～|부터|내지|-)|(?P<sep>,|·|ㆍ|및))?\s*(?P<br>[\[<(【〔（]\s*)?(?:(?P<k>별표|별지|서식)\s*)?(?:제\s*)?\(?\s*(?P<n>\d{1,4})(?:\s*(?:호\s*의|의|-)\s*(?P<b>\d{1,3}))?\s*\)?(?:(?:\s*(?P<bad>[조항목년월일원%]))|(?:\s*호)?(?:\s*서식)?(?:\s*[\]>\)】〕）])?)",
+        )
+        .unwrap()
     });
+    let push_unique = |out: &mut Vec<(i64, Int)>, kd: i64, c: Int| {
+        if !out.iter().any(|(ek, ec)| *ek == kd && *ec == c) {
+            out.push((kd, c));
+        }
+    };
     let mut out: Vec<(i64, Int)> = Vec::new();
-    for cap in head.captures_iter(title) {
-        let kd = match &cap["k"] {
-            "별표" => 1,
-            _ => 2,
+    let mut cursor = 0usize;
+    while let Some(cap) = first_rx.captures(&title[cursor..]) {
+        cursor += cap.get(0).unwrap().end();
+        if cap.name("bad").is_some() {
+            continue;
+        }
+        let mut kd = if &cap["k"] == "별표" { 1 } else { 2 };
+        let Ok(n0) = cap["n"].parse::<i64>() else { continue };
+        let b0: i64 = cap.name("b").and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+        let mut prev_main: Option<i64> = if n0 > 0 && n0 <= 2000 && b0 <= 999 {
+            push_unique(&mut out, kd, Int::Small(n0 * 1000 + b0));
+            if b0 == 0 { Some(n0) } else { None }
+        } else {
+            None
         };
-        let list = &cap["list"];
-        let mut prev_main: Option<i64> = None;
-        for ic in item.captures_iter(list) {
-            if ic.name("bad").is_some() {
+        while let Some(cc) = cont_rx.captures(&title[cursor..]) {
+            let rng = cc.name("rng").map(|m| m.as_str());
+            let sep = cc.name("sep");
+            let adj_bracket_kw = cc.name("br").is_some() && cc.name("k").is_some();
+            if rng.is_none() && sep.is_none() && !adj_bracket_kw {
                 break;
             }
-            let Ok(n) = ic["n"].parse::<i64>() else { continue };
-            let b: i64 = ic.name("b").and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+            if rng == Some("-") && cc.name("k").is_none() {
+                break;
+            }
+            cursor += cc.get(0).unwrap().end();
+            if cc.name("bad").is_some() {
+                break;
+            }
+            let next_kd = match cc.name("k").map(|m| m.as_str()) {
+                Some("별표") => 1,
+                Some(_) => 2,
+                None => kd,
+            };
+            if next_kd != kd {
+                kd = next_kd;
+                prev_main = None;
+            }
+            let Ok(n) = cc["n"].parse::<i64>() else { continue };
+            let b: i64 = cc.name("b").and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
             if n == 0 || n > 2000 || b > 999 {
                 prev_main = None;
                 continue;
             }
-            if ic.name("sep").is_some() && b == 0 {
+            if rng.is_some() && b == 0 {
                 if let Some(p) = prev_main {
-                    if n > p && n - p <= 30 {
+                    if n > p && n - p <= 100 {
                         for k in (p + 1)..=n {
-                            let c = Int::Small(k * 1000);
-                            if !out.iter().any(|(ek, ec)| *ek == kd && *ec == c) {
-                                out.push((kd, c));
-                            }
+                            push_unique(&mut out, kd, Int::Small(k * 1000));
                         }
                         prev_main = Some(n);
                         continue;
                     }
                 }
             }
-            let c = Int::Small(n * 1000 + b);
-            if !out.iter().any(|(ek, ec)| *ek == kd && *ec == c) {
-                out.push((kd, c));
-            }
+            push_unique(&mut out, kd, Int::Small(n * 1000 + b));
             prev_main = if b == 0 { Some(n) } else { None };
         }
     }

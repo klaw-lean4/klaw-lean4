@@ -3692,6 +3692,13 @@ fn run_full(argv: &[String]) -> i32 {
         if shard_dirs.is_empty() {
             ordin_dep_for_docs = Some("ordin".into());
             ordin_state_for_docs = Some(ord_out.join("state.json"));
+            ordin_pc_for_docs = Some(if let Some(cd) = &cache_dir {
+                PathBuf::from(cd)
+                    .join("ordin")
+                    .join(format!("parse_v_{PARSE_CACHE_VER_BASE}.pkl"))
+            } else {
+                ord_out.join("_parse_cache.pkl")
+            });
             let exe_o = exe.clone();
             let ord_raw = ord_body.to_string_lossy().into_owned();
             let ctx0 = raw_dirs[0].clone();

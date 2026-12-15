@@ -911,11 +911,13 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
     let mut junyong: Vec<usize> = Vec::new();
 
     let law_units = units(l);
-    let mut alias: HashMap<String, String> = HashMap::new();
+    let empty_alias: HashMap<String, String> = HashMap::new();
+    let mut aliases_by_own: HashMap<Option<&str>, HashMap<String, String>> = HashMap::new();
     for u in &law_units {
         if u.3.contains("이하") {
+            let entry = aliases_by_own.entry(u.4).or_default();
             for c in alias_def_rx().captures_iter(&u.3) {
-                alias.insert(norm(&c[2]), norm(&c[1]));
+                entry.insert(norm(&c[2]), norm(&c[1]));
             }
         }
     }
@@ -934,7 +936,7 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
 
     for (code, pno, ino, text0, unit_own) in &law_units {
         let (code, pno, ino) = (*code, *pno, ino.get());
-        if last_code != Some(code) {
+        if last_code != Some(code) || *unit_own != cur_art_own_raw {
             last_explicit = None;
             last_code = Some(code);
             last_sub.clear();
@@ -955,6 +957,7 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
         }
         let own = &cur_own;
         let par = &cur_par;
+        let alias = aliases_by_own.get(&cur_art_own_raw).unwrap_or(&empty_alias);
         if text0.is_empty() || text0.chars().all(is_space) {
             continue;
         }
@@ -995,7 +998,7 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                 continue;
             }
             let has_lr = lawname.is_some() || rel.is_some();
-            let mut bare: Option<String> = if has_lr { None } else { bare_law_before(ctx, &t, m_start, &alias) };
+            let mut bare: Option<String> = if has_lr { None } else { bare_law_before(ctx, &t, m_start, alias) };
             let mut rel_paren: Option<String> = None;
             let in_qparen = qparen_end.map_or(false, |q| m_start < q);
             qparen_end = None;
@@ -1484,5 +1487,65 @@ mod tests {
         assert_eq!(out.refs[2].dst_art, 5000);
         // 컨텍스트에 없으면 자기 문서 ID("THDCMP_1")로 잘못 연결하지 않고 None 이어야 한다.
         assert_eq!(out.refs[3].dst, None);
+
+        // 합본 문서에서 앞 조문 법령의 약칭 정의가 다른 own_name 조문의 인용을 오염시키지 않아야 한다.
+        let mut ctx2 = Ctx::default();
+        ctx2.add(&LawHead {
+            id: "LAW_A".into(),
+            kind: "법률".into(),
+            name: "갑법".into(),
+            org: String::new(),
+            context: true,
+            articles: vec![ArtHead { code: PInt { v: 2000, big: None }, deleted: false }],
+        });
+        ctx2.add(&LawHead {
+            id: "LAW_B".into(),
+            kind: "법률".into(),
+            name: "을법".into(),
+            org: String::new(),
+            context: true,
+            articles: vec![ArtHead { code: PInt { v: 2000, big: None }, deleted: false }],
+        });
+        ctx2.finish();
+        let composite = Law {
+            id: "LSTRM_1".into(),
+            name: "연계조문".into(),
+            own_name: None,
+            org: String::new(),
+            context: false,
+            annex_known: false,
+            articles: vec![
+                Art {
+                    code: PInt { v: 100_000_001, big: None },
+                    text: String::new(),
+                    deleted: false,
+                    paras: vec![Para {
+                        no: PInt { v: 1, big: None },
+                        text: "「갑법」(이하 \"기준법\"이라 한다) 제2조에 따르고 기준법 제2조를 준용한다.".into(),
+                        deleted: false,
+                        items: vec![],
+                    }],
+                    own_name: Some("갑법".into()),
+                },
+                Art {
+                    code: PInt { v: 100_000_002, big: None },
+                    text: String::new(),
+                    deleted: false,
+                    paras: vec![Para {
+                        no: PInt { v: 1, big: None },
+                        text: "기준법 제2조에도 불구하고 제2조를 적용한다.".into(),
+                        deleted: false,
+                        items: vec![],
+                    }],
+                    own_name: Some("을법".into()),
+                },
+            ],
+        };
+        let out2 = resolve_one(&composite, &ctx2);
+        assert_eq!(out2.refs.len(), 3);
+        assert_eq!(out2.refs[0].dst.as_deref(), Some("LAW_A"));
+        assert_eq!(out2.refs[1].dst.as_deref(), Some("LAW_A"));
+        // 을법 조문에서는 갑법의 약칭("기준법")이 누수되어 LAW_A 로 오연결되지 않고, 본문 인용만 을법(LAW_B)으로 해소된다.
+        assert_eq!(out2.refs[2].dst.as_deref(), Some("LAW_B"));
     }
 }

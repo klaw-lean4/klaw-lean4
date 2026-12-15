@@ -287,21 +287,26 @@ fn deleg_level(k: &str) -> Option<i128> {
     }
 }
 
-fn cond_set(n: &Norm) -> HashSet<(&str, bool)> {
-    n.conds.iter().map(|(c, ng)| (c.as_str(), *ng)).collect()
-}
-
-fn exc_set(n: &Norm) -> HashSet<&str> {
-    n.excs.iter().map(|e| e.as_str()).collect()
-}
-
 /// `s` 가 `g` 의 특칙(lex specialis)인지 확인한다.
-/// `g.conds ⊆ s.conds` 이고 `g.excs ⊆ s.excs` 이며 조건·예외 합이 엄격히 크면
+/// `g.conds ⊆ s.conds` 이고 `g.excs ⊆ s.excs` 이며 고유 조건·예외 집합이 엄격히 크면
 /// `s.applies v → g.applies v` 이고 Lean `Specialis.subsumes g s = true` 도 성립한다.
 fn is_specialis(g: &Norm, s: &Norm) -> bool {
-    let (cg, cs) = (cond_set(g), cond_set(s));
-    let (eg, es) = (exc_set(g), exc_set(s));
-    cg.is_subset(&cs) && eg.is_subset(&es) && (cg.len() + eg.len() < cs.len() + es.len())
+    let g_conds_sub = g
+        .conds
+        .iter()
+        .all(|(gc, gng)| s.conds.iter().any(|(sc, sng)| gc == sc && gng == sng));
+    if !g_conds_sub {
+        return false;
+    }
+    let g_excs_sub = g.excs.iter().all(|ge| s.excs.iter().any(|se| ge == se));
+    if !g_excs_sub {
+        return false;
+    }
+    let s_has_extra_cond = s
+        .conds
+        .iter()
+        .any(|(sc, sng)| !g.conds.iter().any(|(gc, gng)| gc == sc && gng == sng));
+    s_has_extra_cond || s.excs.iter().any(|se| !g.excs.iter().any(|ge| ge == se))
 }
 
 pub fn resolved(a: &Norm, b: &Norm) -> Option<String> {
@@ -711,5 +716,10 @@ mod tests {
         let s2 = mk_norm("NOPOWER", &[], &["배우자"]);
         assert!(!is_specialis(&s, &s2));
         assert_eq!(resolved(&s, &s2), None);
+
+        // 중복 원소만 더 많은 동일 조건·예외 집합은 엄격 부분집합이 아니어야 한다.
+        let dup = mk_norm("NOPOWER", &[], &["본", "본"]);
+        assert!(!is_specialis(&s, &dup));
+        assert!(!is_specialis(&dup, &s));
     }
 }

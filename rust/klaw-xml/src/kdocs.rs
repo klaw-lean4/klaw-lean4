@@ -2298,6 +2298,23 @@ mod tests {
         assert_eq!(crate::parse_annex_title("별지1,2,5호서식"), vec![(2, Int::Small(1000)), (2, Int::Small(2000)), (2, Int::Small(5000))]);
         assert_eq!(crate::parse_annex_title("[별표] 폐기물처리시설"), vec![]);
         assert_eq!(crate::parse_annex_title("별표 1 및 제3조 관련"), vec![(1, Int::Small(1000))]);
+        assert_eq!(
+            crate::parse_annex_title("별표1~별표5"),
+            (1..=5).map(|k| (1, Int::Small(k * 1000))).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            crate::parse_annex_title("별지제1호서식 - 별지제4호서식"),
+            (1..=4).map(|k| (2, Int::Small(k * 1000))).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            crate::parse_annex_title("별지1호부터 별지23호서식"),
+            (1..=23).map(|k| (2, Int::Small(k * 1000))).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            crate::parse_annex_title("[별표 1][별표 2]"),
+            vec![(1, Int::Small(1000)), (1, Int::Small(2000))]
+        );
+        assert_eq!(crate::parse_annex_title("별지1 ~별지 48").len(), 48);
 
         // *byl 목록 카탈로그 항목별 own_name 추출 테스트 (admbyl / ordinbyl / licbyl)
         let byls = [
