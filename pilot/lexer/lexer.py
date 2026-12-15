@@ -4,7 +4,7 @@
 명세는 docs/proposals/compiler-phases-io.md 4절, 쓰는 법은 README.md.
 후보를 고르지 않는다. 사전과 이음 규칙이 허용한 길을 모두 남긴다.
 """
-import argparse, functools, json, re, sys, warnings
+import argparse, functools, json, re, sys, unicodedata, warnings
 from collections import defaultdict
 from pathlib import Path
 
@@ -229,22 +229,275 @@ def lex(seg,left,right):
     """조각 하나. 길이 없으면 한 번만 느슨하게 다시 찾는다. 그래도 없으면 None"""
     return build(seg,left,right) or build(seg,left,right,wide=True)
 
-def lattice(text, kind=''):
-    """글 하나 → {n_vertex, tokens, unread}. kind가 'article'이면 맨 앞 번호를 MARK로 보지 않는다."""
-    arcs=[]; unread=[]; cur=0; parts=split(text,kind)
-    for i,(k,s,e) in enumerate(parts):
+def chain(t,parts,n=None,fallback=True):
+    """조각 사슬 하나 → (꼭짓점 수-1, [(from,to,kind,base,s,e)], unread). 위치는 t 안의 위치.
+
+    n이 있으면 n 앞에서 시작하는 조각만 잇는다(뒤 조각은 문맥으로만 쓴다).
+    길이 없는 SEG는 fallback이면 UNK로 두고, 아니면 None을 돌려준다(다른 후보가 있을 때)."""
+    m=len(parts) if n is None else sum(1 for p in parts if p[1]<n)
+    arcs=[]; unread=[]; cur=0
+    for i,(k,s,e) in enumerate(parts[:m]):
         if k=='SEG':
-            g=lex(text[s:e],*ctx(text,parts,i))
+            g=lex(t[s:e],*ctx(t,parts,i))
             if g:
                 for j,a in enumerate(g):
                     for tk,c in a: arcs.append((cur+j,cur+c,tk[0],tk[1],s+tk[2],s+tk[3]))
                 cur+=len(g)-1; continue
+            if not fallback: return None
             unread.append(dict(stage=1,at=[s,e],why='no_morph')); k='UNK'
         elif k=='UNK': unread.append(dict(stage=1,at=[s,e],why='unknown_char'))
-        arcs.append((cur,cur+1,k,text[s:e],s,e)); cur+=1
-    return dict(n_vertex=cur+1,
-                tokens=[{'id':i,'kind':a[2],'base':a[3],'at':[a[4],a[5]],'from':a[0],'to':a[1]} for i,a in enumerate(sorted(arcs))],
-                unread=unread)
+        arcs.append((cur,cur+1,k,t[s:e],s,e)); cur+=1
+    return cur,arcs,unread
+
+# ---------------------------------------------------------------- 선 문자로 그린 표
+BOX=frozenset(chr(c) for c in range(0x2500,0x2580))
+BOXLINE=re.compile(r'[ \t]*(?:<[^<>\n]{1,200}>[ \t]*)*(?=[\u2500-\u257f])')
+CLOSE=')」”’』〉]'
+HBAR='─━'                                # 가로선. 양 끝이 모두 다른 선 문자에 닿아야 벽, 아니면 분수 막대
+def dw(c):
+    """글자가 차지하는 칸 수. 표는 한글 글꼴로 그렸으므로 폭이 모호한 글자(선 문자, ·)도 2칸"""
+    return 2 if unicodedata.east_asian_width(c) in 'WFA' else 1
+def wordch(c): return c.isalnum()
+
+def blocks(text):
+    """표 덩어리: 첫 글자(앞의 태그는 빼고)가 선 문자인 줄이 이어진 것. [(시작, 끝, [(줄 시작, 줄 끝)])]"""
+    out=[]; cur=[]; i=0
+    for ln in text.split('\n'):
+        a,b=i,i+len(ln); i=b+1
+        m=BOXLINE.match(ln)
+        if m and ln.strip():
+            if not cur and m.end()>0 and '<' in ln[:m.end()]: a+=m.end()   # 표 앞에 붙은 그림 태그는 표 밖
+            cur.append((a,b))
+        elif cur: out.append(cur); cur=[]
+    if cur: out.append(cur)
+    return [(c[0][0],c[-1][1],c) for c in out if any(text[i] in BOX and text[i] not in HBAR for a,b in c for i in range(a,b))]
+
+def fraction_bars(text,lines):
+    """양 끝이 모두 다른 선 문자에 닿지는 않은 가로선의 글자 위치들. 칸 안의 분수 막대다"""
+    bar=set()
+    for a,b in lines:
+        i=a
+        while i<b:
+            if text[i] in HBAR:
+                j=i
+                while j<b and text[j] in HBAR: j+=1
+                if not(i>a and text[i-1] in BOX and j<b and text[j] in BOX): bar.update(range(i,j))
+                i=j
+            else: i+=1
+    return bar
+
+def cells_by_count(text,lines):
+    """세로선 위치가 어긋난 표: 줄마다 세로선의 개수로 칸을 나눈다. 가로선만 있는 줄이 행을 나눈다"""
+    bar=fraction_bars(text,lines)
+    vert=lambda i: text[i] in BOX and text[i] not in HBAR
+    bands=[]; cur=[]
+    for a,b in lines:
+        ln=[i for i in range(a,b) if not text[i].isspace()]
+        if all(text[i] in BOX and i not in bar for i in ln):
+            if cur: bands.append(cur); cur=[]
+            continue
+        vs=[i for i in ln if vert(i)]
+        if not vs or vs[0]!=ln[0] or vs[-1]!=ln[-1]: return None   # 줄이 세로선으로 시작하고 끝나야 한다
+        cur.append([list(range(x+1,y)) for x,y in zip(vs,vs[1:])])
+    if cur: bands.append(cur)
+    if not bands: return None
+    res=[]; C=0
+    for r,band in enumerate(bands):
+        n=len(band[0])
+        if any(len(x)!=n for x in band): return None
+        C=max(C,n)
+        for c in range(n): res.append((r,c,1,1,[[(text[i],i) for i in ln[c]] for ln in band]))
+    return len(bands),C,res
+
+def cells(text,lines):
+    """칸 나누기. 글자 폭으로 세로선 위치를 맞추고, 안 되면 줄마다 세로선 개수로 나눈다. 둘 다 안 되면 None"""
+    return cells_by_width(text,lines) or cells_by_count(text,lines)
+
+def cells_by_width(text,lines):
+    """칸 나누기. 세로선이 맞지 않으면 None. 돌려주는 값: (행 수, 열 수, [(행, 열, 행 폭, 열 폭, [줄: [(글자, 위치)]])])"""
+    rows=[]; W=0
+    for a,b in lines:
+        p=0; r=[]
+        for i in range(a,b):
+            w=dw(text[i]); r.append((p,w,i)); p+=w
+        rows.append(r); W=max(W,p)
+    H=len(rows)
+    own=[[None]*W for _ in range(H)]
+    for y,r in enumerate(rows):
+        for p,w,i in r:
+            for x in range(p,p+w): own[y][x]=i
+    bar=fraction_bars(text,lines)
+    wall=lambda y,x: own[y][x] is not None and text[own[y][x]] in BOX and own[y][x] not in bar
+    comp=[[-1]*W for _ in range(H)]; comps=[]
+    for y0 in range(H):
+        for x0 in range(W):
+            if wall(y0,x0) or comp[y0][x0]>=0: continue
+            n=len(comps); st=[(y0,x0)]; comp[y0][x0]=n; mem=[]
+            while st:
+                y,x=st.pop(); mem.append((y,x))
+                for yy,xx in ((y-1,x),(y+1,x),(y,x-1),(y,x+1)):
+                    if 0<=yy<H and 0<=xx<W and comp[yy][xx]<0 and not wall(yy,xx):
+                        comp[yy][xx]=n; st.append((yy,xx))
+            comps.append(mem)
+    out=[]
+    for mem in comps:
+        ys=[y for y,_ in mem]; xs=[x for _,x in mem]
+        y0,y1,x0,x1=min(ys),max(ys)+1,min(xs),max(xs)+1
+        outside=y0==0 or x0==0 or y1==H or x1==W
+        if outside:      # 표 바깥: 글자가 있으면 표가 아니다
+            if any(own[y][x] is not None and not text[own[y][x]].isspace() for y,x in mem): return None
+            continue
+        if len(mem)!=(y1-y0)*(x1-x0): return None      # 네모가 아니면 선이 어긋난 것
+        ls=[]
+        for y in range(y0,y1):
+            ids=sorted({own[y][x] for x in range(x0,x1) if own[y][x] is not None})
+            if ids and (own[y][x0-1]==ids[0] or own[y][x1]==ids[-1]): return None   # 글자가 칸 벽에 걸침
+            ls.append([(text[i],i) for i in ids])
+        out.append((y0,x0,y1,x1,ls))
+    if not out: return None
+    ry=sorted({c[0] for c in out}); cx=sorted({c[1] for c in out})
+    res=[]
+    for y0,x0,y1,x1,ls in sorted(out,key=lambda c:(c[0],c[1])):
+        r=ry.index(y0); c=cx.index(x0)
+        rs=sum(1 for y in ry if y0<=y<y1); cs=sum(1 for x in cx if x0<=x<x1)
+        res.append((r,c,rs,cs,ls))
+    return len(ry),len(cx),res
+
+OPT=None                                  # 칸 안에서 줄이 바뀐 자리: 띄어 쓴 것일 수도, 아닐 수도
+def cell_elems(ls):
+    """칸의 줄들 → 글자 목록. 줄 사이는 띄어쓰기(' ', None) 또는 OPT"""
+    E=[]; prev=None; gap=False
+    for ln in ls:
+        while ln and ln[0][0].isspace(): ln=ln[1:]
+        while ln and ln[-1][0].isspace(): ln=ln[:-1]
+        if not ln: gap=True; continue
+        if prev is not None:
+            pl,nf=prev[-1][0],ln[0][0]
+            E.append(OPT if not gap and (wordch(pl) or pl in CLOSE) and (wordch(nf) or nf in CLOSE) else (' ',None))
+        E.extend(ln); prev=ln; gap=False
+    return E
+
+def render(E,join):
+    """join[j]: j번째 OPT를 붙여 쓰는가. 돌려주는 값: (글, 글자마다 원소 번호)"""
+    s=[]; pm=[]; j=0
+    for n,x in enumerate(E):
+        if x is OPT:
+            if not join[j]: s.append(' '); pm.append(n)
+            j+=1
+        else: s.append(x[0]); pm.append(n)
+    return ''.join(s),pm
+
+def to_orig(E,pm,s,e):
+    """글 안의 구간 → 원문 (at, pieces). 줄을 건너면 pieces에 조각을 적는다"""
+    ids=[E[pm[i]][1] for i in range(s,e) if E[pm[i]] is not OPT and E[pm[i]][1] is not None]
+    if not ids:
+        nx=[E[pm[i]][1] for i in range(s,len(pm)) if E[pm[i]] is not OPT and E[pm[i]][1] is not None]
+        pv=[E[pm[i]][1] for i in range(0,s) if E[pm[i]] is not OPT and E[pm[i]][1] is not None]
+        j=nx[0] if nx else pv[-1]+1
+        return j,j,()
+    runs=[]
+    for x in ids:
+        if runs and x==runs[-1][1]: runs[-1][1]=x+1
+        else: runs.append([x,x+1])
+    return ids[0],ids[-1]+1,(tuple(tuple(r) for r in runs) if len(runs)>1 else ())
+
+MAXOPT=4                                  # 한 덩이 안의 OPT가 이보다 많으면 모두 붙이기·모두 띄기 둘만
+def cell_chains(E):
+    """칸 하나 → 덩이마다 후보 사슬들 [[(m, arcs)], …], unread. 덩이는 모든 후보에서 띄어 쓴 자리로 나눈다"""
+    if not E: return [],[]
+    k=sum(1 for x in E if x is OPT)
+    inside=[False]*len(E)
+    for join in ([True]*k,[False]*k):
+        t,pm=render(E,join)
+        for _,s,e in split(t,''):
+            for i in range(s+1,e): inside[pm[i]]=True
+    cut=[n for n,x in enumerate(E) if x is not OPT and x[0].isspace() and not inside[n]]
+    bounds=[-1]+cut+[len(E)]
+    st=[E[a+1:b] for a,b in zip(bounds,bounds[1:]) if b-a>1]
+    out=[]; unread=[]
+    for si,S in enumerate(st):
+        ks=sum(1 for x in S if x is OPT)
+        joins=[[(m>>j)&1==0 for j in range(ks)] for m in range(2**ks)] if ks<=MAXOPT else [[True]*ks,[False]*ks]
+        look=[]
+        if si+1<len(st):
+            nxt=st[si+1]; look=[(' ',None)]+[(' ',None) if x is OPT else x for x in nxt]
+        kind='' if si==0 else 'article'
+        chs=[]; fall=None
+        for join in joins:
+            t,pm=render(S+look,join)
+            n=len(render(S,join)[0]); full=split(t,kind)
+            if any(s<n<e for _,s,e in full): continue
+            r=chain(t,full,n,fallback=not any(join))
+            if r is None: continue
+            m,A,U=r
+            A=[(a,b,kk,bb,*to_orig(S+look,pm,s,e)) for a,b,kk,bb,s,e in A]
+            U=[dict(u,at=list(to_orig(S+look,pm,*u['at'])[:2])) for u in U]
+            if any(u['why']=='no_morph' for u in U): fall=(m,A,U); continue
+            if (m,A) not in chs: chs.append((m,A)); unread+=[u for u in U if u not in unread]
+        if not chs:
+            m,A,U=fall; chs=[(m,A)]; unread+=U
+        out.append(chs)
+    return out,unread
+
+def place(arcs,cur,chs):
+    """0→m 사슬 후보들을 cur에서 시작해 같은 끝으로 모은다. 새 끝 꼭짓점을 돌려준다"""
+    if len(chs)==1:
+        m,A=chs[0]
+        for a in A: arcs.append((cur+a[0],cur+a[1],*a[2:]))
+        return cur+m
+    end=cur+1+sum(m-1 for m,_ in chs); off=cur+1
+    for m,A in chs:
+        f=lambda v,m=m,off=off: cur if v==0 else end if v==m else off+v-1
+        for a in A: arcs.append((f(a[0]),f(a[1]),*a[2:]))
+        off+=m-1
+    return end
+
+def table(text,lo,hi,lines,cur,arcs,unread):
+    """표 하나를 cur에서부터 놓는다. 새 끝 꼭짓점을 돌려준다"""
+    g=cells(text,lines)
+    if g is None:
+        arcs.append((cur,cur+1,'FIG','',lo,hi,()))
+        if any(not c.isspace() and c not in BOX for c in text[lo:hi]): unread.append(dict(stage=1,at=[lo,hi],why='figure'))
+        return cur+1
+    R,C,cs=g
+    runs=[]
+    for i in range(lo,hi):
+        if text[i] in BOX:
+            if runs and runs[-1][1]==i: runs[-1][1]=i+1
+            else: runs.append([i,i+1])
+    arcs.append((cur,cur+1,'TO',f'{R},{C}',lo,hi,tuple(tuple(r) for r in runs))); cur+=1
+    for r,c,rs,ks,ls in cs:
+        first=min((i for ln in ls for _,i in ln),default=lo)
+        arcs.append((cur,cur+1,'TC',f'{r},{c},{rs},{ks}',first,first,())); cur+=1
+        ids=[i for ln in ls for ch,i in ln if not ch.isspace()]
+        if any(text[i] in HBAR for i in ids):      # 분수 막대가 있는 칸은 2차원 수식이다. 줄 순서로 읽지 않는다
+            runs=[]
+            for i in ids:
+                if runs and runs[-1][1]==i: runs[-1][1]=i+1
+                else: runs.append([i,i+1])
+            arcs.append((cur,cur+1,'FIG','',ids[0],ids[-1]+1,tuple(tuple(r) for r in runs))); cur+=1
+            unread.append(dict(stage=1,at=[ids[0],ids[-1]+1],why='formula')); continue
+        out,U=cell_chains(cell_elems(ls)); unread.extend(U)
+        for chs in out: cur=place(arcs,cur,chs)
+    arcs.append((cur,cur+1,'TE','',hi,hi,())); return cur+1
+
+def lattice(text, kind=''):
+    """글 하나 → {n_vertex, tokens, unread}. kind가 'article'이면 맨 앞 번호를 MARK로 보지 않는다."""
+    arcs=[]; unread=[]; cur=0; p=0
+    for lo,hi,lines in blocks(text)+[(len(text),len(text),None)]:
+        if text[p:lo].strip():
+            parts=split(text[p:lo],kind if p==0 else 'article')
+            m,A,U=chain(text[p:lo],parts)
+            for a,b,k,base,s,e in A: arcs.append((cur+a,cur+b,k,base,p+s,p+e,()))
+            unread+=[dict(u,at=[u['at'][0]+p,u['at'][1]+p]) for u in U]; cur+=m
+        if lines is None: break
+        cur=table(text,lo,hi,lines,cur,arcs,unread); p=hi
+    toks=[]
+    for i,a in enumerate(sorted(arcs)):
+        t={'id':i,'kind':a[2],'base':a[3],'at':[a[4],a[5]],'from':a[0],'to':a[1]}
+        if a[6] or a[2]=='TO': t['pieces']=[list(x) for x in a[6]]
+        toks.append(t)
+    return dict(n_vertex=cur+1,tokens=toks,unread=unread)
 
 def n_paths(L):
     """길의 수. 늘어놓지 않고 센다."""
@@ -253,14 +506,15 @@ def n_paths(L):
     for v in range(L['n_vertex']-2,-1,-1): n[v]=sum(n[w] for w in out[v])
     return n[0]
 
+TBL={'TO','TC','TE'}                     # 표의 칸은 원문 순서대로 놓이지 않으므로 L3을 보지 않는다
 def violations(text, L):
     """명세 4.5절의 검사. 어긴 것의 이름을 돌려준다."""
     T=L['tokens']; st=defaultdict(list); en=defaultdict(list); bad=[]
     for t in T: st[t['from']].append(t); en[t['to']].append(t)
-    cov={i for t in T for i in range(*t['at'])}
+    cov={i for t in T for a,b in (t['pieces'] if 'pieces' in t else [t['at']]) for i in range(a,b)}
     if any(not c.isspace() and i not in cov for i,c in enumerate(text)): bad.append('L1')
     if any(t['from']>=t['to'] for t in T): bad.append('L2')
-    if any(a['at'][1]-b['at'][0]>1 for v in st for a in en.get(v,()) for b in st[v]): bad.append('L3')
+    if any(a['at'][1]-b['at'][0]>1 for v in st for a in en.get(v,()) for b in st[v] if a['kind'] not in TBL and b['kind'] not in TBL): bad.append('L3')
     if set(st)!=set(range(L['n_vertex']-1)) or set(en)!=set(range(1,L['n_vertex'])): bad.append('L4')
     return bad
 

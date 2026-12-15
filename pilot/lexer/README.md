@@ -43,7 +43,7 @@ python3 pilot/lexer/lexer.py "이를 신고한 자"
 
 - `--json "글"`: 다음 단계가 읽는 JSON으로 출력
 - `--check 파일`: 한 줄에 글 하나인 파일을 모두 돌려, 빠진 글자나 끊긴 길이 있으면 종료 코드 1
-- `python3 pilot/lexer/test_lexer.py`: 짧은 글 12개로 나와야 하는 길과 나오면 안 되는 길을 확인(1초)
+- `python3 pilot/lexer/test_lexer.py`: 짧은 글 14개(손으로 그린 표와 수식 상자 포함)로 나와야 하는 길과 나오면 안 되는 길을 확인(1초)
 
 파이썬에서는 이렇게 부릅니다.
 
@@ -56,6 +56,10 @@ lattice("훼손한 자")   # {'n_vertex': 5, 'tokens': [...], 'unread': []}
 ## 움직이는 방법
 
 ![글이 split, graph, check, build를 지나 그래프가 되는 네 단계](img/steps.png)
+
+## 선 문자로 그린 표
+
+조문 글 안에 `┌ ─ │`로 그린 표는 칸으로 나눠 읽습니다. 칸마다 `TC` 토큰으로 시작하고, 칸 안에서 바뀐 줄은 붙여 읽은 길과 띄어 읽은 길을 모두 둡니다. 분수 막대가 있는 칸은 수식이라 읽지 않고 `formula`로 적습니다. 규칙과 잰 값은 [명세 4.7절](../../docs/proposals/compiler-phases-io.md)에 있습니다.
 
 ## 표: `table.tsv`
 
