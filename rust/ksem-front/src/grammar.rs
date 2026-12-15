@@ -1,26 +1,16 @@
 //! ksem.py 5~6단계: 어절 → 품사 격자(`_compute_tags`)와 문맥 자유 문법 표(`GRAMMAR`, 기호 번호, 요구 마스크).
-use crate::py::{self, re};
-use fancy_regex::Regex;
+use crate::py;
 use ksem_earley::{Grammar, Limits, Rule};
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::AtomicU64;
 use std::sync::LazyLock;
 
+/// 문장층 앞단·파서 세부 구간 누적 타이머 (나노초, `Ordering::Relaxed`).
+pub static TAGGING_NS: AtomicU64 = AtomicU64::new(0);
+pub static SENT_EARLEY_NS: AtomicU64 = AtomicU64::new(0);
+pub static KBEST_EVAL_NS: AtomicU64 = AtomicU64::new(0);
+
 // ================================================================ 5. lex-word
-const CONJW: &[&str] = &["및", "또는", "그리고", "혹은", "내지", "및/또는", "또한"];
-const NOUN_NA: &[&str] = &["하나", "어느하나", "이와"];
-const CONVW: &[&str] = &["따라", "의하여", "관하여", "대하여", "위하여", "통하여", "거쳐", "갈음하여", "포함하여", "따라서", "없이",
-    "이내에", "협의하여", "받아", "얻어", "의거하여", "기초하여", "근거하여", "이외에", "외에", "내에", "후에", "전에",
-    "전까지", "이후에", "동안", "동안에", "사이에", "범위에서", "범위에서는", "한하여", "한정하여", "비추어", "불과하고",
-    "대해서는", "대하여는", "관하여는", "관해서는", "의하여는", "따라서는", "있어서는", "있어서", "벗어나", "지나"];
-const ADVW: &[&str] = &["즉시", "미리", "지체", "함께", "별도로", "따로", "직접", "다시", "각각", "모두", "같이", "매년", "매월", "매일",
-    "지체없이", "지체 없이", "반드시", "우선", "우선적으로", "최대한", "성실히", "공정하게", "신속히", "신속하게", "또한",
-    "다만", "다시", "이미", "계속", "계속하여", "특히", "항상", "수시로", "정기적으로", "적극", "적극적으로", "서로", "상호",
-    "언제나", "그러나", "그러므로"];
-const DETW: &[&str] = &["그", "이", "각", "해당", "모든", "어느", "다음", "당해", "동", "본", "매", "전", "위", "아래", "같은", "다른", "기타"];
-const ADNW: &[&str] = &["따른", "의한", "관한", "대한", "위한", "해당하는", "규정된", "정하는", "정한", "새로운", "필요한", "일정한", "적합한", "정당한", "상당한", "현저한", "중대한"];
-const ADNW_EXACT: &[&str] = &["한", "할", "된", "될", "인", "하는", "되는", "받은", "있는", "없는"];
-const ADN_EUN_EXACT: &[&str] = &["적은", "입은", "남은", "작은", "심은", "잡은", "묻은", "검은", "닫은", "믿은", "얹은", "갚은", "업은", "담은", "젖은", "죽은"];
-const VERB_END: &str = "하되있없받않같많높낮좋넓좁얻잃맞갖찾넣놓읽붙맡끊쌓앉늦짧얕낡젊늙깊굵붉맑밝옳싫씻닦맺찍밟잦얇묶넘";
 pub const PARTICLES: &[(&str, &str)] = &[("에서는", "DAT"), ("에게는", "DAT"), ("으로는", "INS"), ("에서도", "DAT"), ("으로부터", "DAT"),
     ("로부터", "DAT"), ("에게서", "DAT"), ("으로서", "INS"), ("으로써", "INS"), ("든지", "TOP"), ("이든지", "TOP"),
     ("에게", "DAT"), ("에서", "DAT"), ("까지", "DAT"), ("부터", "DAT"), ("에는", "DAT"), ("에도", "DAT"),
@@ -28,25 +18,215 @@ pub const PARTICLES: &[(&str, &str)] = &[("에서는", "DAT"), ("에게는", "DA
     ("이든", "CONJNO"), ("의", "GEN"), ("을", "OBJ"), ("를", "OBJ"), ("은", "TOP"), ("는", "TOP"), ("도", "TOP"),
     ("만", "TOP"), ("이", "NOM"), ("가", "NOM"), ("에", "DAT"), ("로", "INS"), ("와", "CONJN"), ("과", "CONJN"),
     ("나", "CONJNO")];
-const AMBIG_SUF: &[&str] = &["이", "가", "과", "와", "도", "만", "로", "의"];
 
-static EXCW_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:불구하고|제외하고(?:는)?|제외하며|제외한다|외에(?:는|도)?|아니하고는|않고는)$"));
-static CONDW_RX: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:\S*?)(?:경우|때)(?:에는|에도|에만|에|는|에서도)?$"));
-static CONDW_STRIP_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:에는|에도|에만|에|는|에서도)$"));
-static TAG_CONDV_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:하면|되면|있으면|없으면|으면|이면|거든|려면|아니하면|않으면)$"));
-static TAG_CONVW_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:하여|되어|하여서|하고서|하며|하면서|되며|도록|하게|되게|함으로써|하지\s*아니하고|(?<![선증근퇴제철전검논관구탈과동])거나)$"));
-static TAG_ADNW_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:하려는|되려는|으려는|하는|되는|있는|없는|받는|않는|아니하는|하던|되던|된|될|하였던|아니한|않은)$"));
-static TAG_QUOTE_ADNW_RX: LazyLock<Regex> = LazyLock::new(|| re("[\"\u{201d}\u{2019}'」』⟩〉》»⟧](?:이라는|라는)$"));
-static TAG_HAN_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:한|인|던)$"));
-static TAG_CONV_SHORT_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:여|어|아|게|고|며)$"));
-
+#[inline]
 pub fn batchim(ch: char) -> i32 {
     let o = ch as i64 - 0xAC00;
     if (0..11172).contains(&o) { (o % 28) as i32 } else { -1 }
 }
 
+#[inline]
 fn one(tag: &'static str, w: &str) -> Vec<(&'static str, String)> {
     vec![(tag, w.to_string())]
+}
+
+#[inline]
+fn is_conjw(w: &str) -> bool {
+    matches!(w, "및" | "또는" | "그리고" | "혹은" | "내지" | "및/또는" | "또한")
+}
+
+#[inline]
+fn is_noun_na(w: &str) -> bool {
+    matches!(w, "하나" | "어느하나" | "이와")
+}
+
+#[inline]
+fn is_convw_exact(w: &str) -> bool {
+    matches!(
+        w,
+        "따라" | "의하여" | "관하여" | "대하여" | "위하여" | "통하여" | "거쳐" | "갈음하여"
+            | "포함하여" | "따라서" | "없이" | "이내에" | "협의하여" | "받아" | "얻어"
+            | "의거하여" | "기초하여" | "근거하여" | "이외에" | "외에" | "내에" | "후에"
+            | "전에" | "전까지" | "이후에" | "동안" | "동안에" | "사이에" | "범위에서"
+            | "범위에서는" | "한하여" | "한정하여" | "비추어" | "불과하고" | "대해서는"
+            | "대하여는" | "관하여는" | "관해서는" | "의하여는" | "따라서는" | "있어서는"
+            | "있어서" | "벗어나" | "지나"
+    )
+}
+
+#[inline]
+fn is_advw_exact(w: &str) -> bool {
+    matches!(
+        w,
+        "즉시" | "미리" | "지체" | "함께" | "별도로" | "따로" | "직접" | "다시" | "각각"
+            | "모두" | "같이" | "매년" | "매월" | "매일" | "지체없이" | "지체 없이"
+            | "반드시" | "우선" | "우선적으로" | "최대한" | "성실히" | "공정하게" | "신속히"
+            | "신속하게" | "또한" | "다만" | "이미" | "계속" | "계속하여" | "특히" | "항상"
+            | "수시로" | "정기적으로" | "적극" | "적극적으로" | "서로" | "상호" | "언제나"
+            | "그러나" | "그러므로"
+    )
+}
+
+#[inline]
+fn is_adnw_exact(w: &str) -> bool {
+    matches!(
+        w,
+        "한" | "할" | "된" | "될" | "인" | "하는" | "되는" | "받은" | "있는" | "없는"
+            | "적은" | "입은" | "남은" | "작은" | "심은" | "잡은" | "묻은" | "검은"
+            | "닫은" | "믿은" | "얹은" | "갚은" | "업은" | "담은" | "젖은" | "죽은"
+    )
+}
+
+#[inline]
+fn is_detw_exact(w: &str) -> bool {
+    matches!(
+        w,
+        "그" | "이" | "각" | "해당" | "모든" | "어느" | "다음" | "당해" | "동" | "본"
+            | "매" | "전" | "위" | "아래" | "같은" | "다른" | "기타"
+    )
+}
+
+#[inline]
+fn is_adnw_lex(w: &str) -> bool {
+    matches!(
+        w,
+        "따른" | "의한" | "관한" | "대한" | "위한" | "해당하는" | "규정된" | "정하는"
+            | "정한" | "새로운" | "필요한" | "일정한" | "적합한" | "정당한" | "상당한"
+            | "현저한" | "중대한"
+    )
+}
+
+#[inline]
+fn matches_excw(w: &str) -> bool {
+    w.ends_with("불구하고")
+        || w.ends_with("제외하고")
+        || w.ends_with("제외하고는")
+        || w.ends_with("제외하며")
+        || w.ends_with("제외한다")
+        || w.ends_with("외에")
+        || w.ends_with("외에는")
+        || w.ends_with("외에도")
+        || w.ends_with("아니하고는")
+        || w.ends_with("않고는")
+}
+
+#[inline]
+fn match_condw_strip(w: &str) -> Option<&str> {
+    let stem = w
+        .strip_suffix("에서도")
+        .or_else(|| w.strip_suffix("에는"))
+        .or_else(|| w.strip_suffix("에도"))
+        .or_else(|| w.strip_suffix("에만"))
+        .or_else(|| w.strip_suffix("에"))
+        .or_else(|| w.strip_suffix("는"))
+        .unwrap_or(w);
+    if (stem.ends_with("경우") || stem.ends_with("때")) && !stem.chars().any(py::is_space) {
+        Some(stem)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn matches_tag_condv(w: &str) -> bool {
+    // 있으면·없으면·않으면은 `으면`, 아니하면은 `하면` 접미사에 포함된다.
+    w.ends_with("하면")
+        || w.ends_with("되면")
+        || w.ends_with("으면")
+        || w.ends_with("이면")
+        || w.ends_with("거든")
+        || w.ends_with("려면")
+}
+
+#[inline]
+fn is_geona_excluded_prev(c: char) -> bool {
+    matches!(
+        c,
+        '선' | '증' | '근' | '퇴' | '제' | '철' | '전' | '검' | '논' | '관' | '구' | '탈' | '과' | '동'
+    )
+}
+
+#[inline]
+fn matches_tag_convw(w: &str) -> bool {
+    if w.ends_with("하여")
+        || w.ends_with("되어")
+        || w.ends_with("하여서")
+        || w.ends_with("하고서")
+        || w.ends_with("하며")
+        || w.ends_with("하면서")
+        || w.ends_with("되며")
+        || w.ends_with("도록")
+        || w.ends_with("하게")
+        || w.ends_with("되게")
+        || w.ends_with("함으로써")
+    {
+        return true;
+    }
+    if let Some(pre) = w.strip_suffix("아니하고") {
+        if pre.trim_end_matches(py::is_space).ends_with("하지") {
+            return true;
+        }
+    }
+    if let Some(pre) = w.strip_suffix("거나") {
+        if !pre.chars().next_back().is_some_and(is_geona_excluded_prev) {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn matches_tag_adnw(w: &str) -> bool {
+    // 아니하는은 `하는` 접미사에 포함된다.
+    w.ends_with("하려는")
+        || w.ends_with("되려는")
+        || w.ends_with("으려는")
+        || w.ends_with("하는")
+        || w.ends_with("되는")
+        || w.ends_with("있는")
+        || w.ends_with("없는")
+        || w.ends_with("받는")
+        || w.ends_with("않는")
+        || w.ends_with("하던")
+        || w.ends_with("되던")
+        || w.ends_with("된")
+        || w.ends_with("될")
+        || w.ends_with("하였던")
+        || w.ends_with("아니한")
+        || w.ends_with("않은")
+}
+
+#[inline]
+fn is_quote_close(c: char) -> bool {
+    matches!(
+        c,
+        '"' | '\u{201d}' | '\u{2019}' | '\'' | '」' | '』' | '⟩' | '〉' | '》' | '»' | '⟧'
+    )
+}
+
+#[inline]
+fn matches_tag_quote_adnw(w: &str) -> bool {
+    w.strip_suffix("이라는")
+        .or_else(|| w.strip_suffix("라는"))
+        .and_then(|p| p.chars().next_back())
+        .is_some_and(is_quote_close)
+}
+
+#[inline]
+fn is_verb_end(c: char) -> bool {
+    matches!(
+        c,
+        '하' | '되' | '있' | '없' | '받' | '않' | '같' | '많' | '높' | '낮' | '좋' | '넓'
+            | '좁' | '얻' | '잃' | '맞' | '갖' | '찾' | '넣' | '놓' | '읽' | '붙' | '맡'
+            | '끊' | '쌓' | '앉' | '늦' | '짧' | '얕' | '낡' | '젊' | '늙' | '깊' | '굵'
+            | '붉' | '맑' | '밝' | '옳' | '싫' | '씻' | '닦' | '맺' | '찍' | '밟' | '잦'
+            | '얇' | '묶' | '넘'
+    )
+}
+
+#[inline]
+fn is_ambig_suf(suf: &str) -> bool {
+    matches!(suf, "이" | "가" | "과" | "와" | "도" | "만" | "로" | "의")
 }
 
 /// `ksem._compute_tags(w)`: (품사, 어간) 후보를 (품사, 어간) 순으로 정렬해 돌려준다.
@@ -54,22 +234,22 @@ pub fn compute_tags(w: &str) -> Vec<(&'static str, String)> {
     if w == "또한" || w == "그리고" {
         return vec![("ADVW", w.to_string()), ("CONJW", w.to_string())];
     }
-    if CONJW.contains(&w) {
+    if is_conjw(w) {
         return one("CONJW", w);
     }
-    if NOUN_NA.contains(&w) {
+    if is_noun_na(w) {
         return one("N", w);
     }
-    if CONVW.contains(&w) {
+    if is_convw_exact(w) {
         return one("CONVW", w);
     }
-    if ADVW.contains(&w) {
+    if is_advw_exact(w) {
         return one("ADVW", w);
     }
     if w == "한" {
         return vec![("ADNW", w.to_string()), ("N", w.to_string())];
     }
-    if ADNW_EXACT.contains(&w) || ADN_EUN_EXACT.contains(&w) {
+    if is_adnw_exact(w) {
         return one("ADNW", w);
     }
     if w == "각" {
@@ -78,64 +258,59 @@ pub fn compute_tags(w: &str) -> Vec<(&'static str, String)> {
     if matches!(w, "전" | "기타" | "아래" | "위" | "이" | "그" | "본") {
         return vec![("DET", w.to_string()), ("N", w.to_string())];
     }
-    if DETW.contains(&w) {
+    if is_detw_exact(w) {
         return one("DET", w);
     }
-    if ADNW.contains(&w) {
+    if is_adnw_lex(w) {
         return one("ADNW", w);
     }
-    if py::is_match(&EXCW_RX, w) {
+    if matches_excw(w) {
         return one("EXCW", w);
     }
-    if py::is_match(&CONDW_RX, w) {
-        return vec![("CONDW", py::sub(&CONDW_STRIP_RX, w, "", 0))];
+    if let Some(stem) = match_condw_strip(w) {
+        return vec![("CONDW", stem.to_string())];
     }
-    if py::is_match(&TAG_CONDV_RX, w) {
+    if matches_tag_condv(w) {
         return one("CONDV", w);
     }
-    if py::is_match(&TAG_CONVW_RX, w) {
+    if matches_tag_convw(w) {
         return one("CONVW", w);
     }
-    if py::is_match(&TAG_ADNW_RX, w) || py::is_match(&TAG_QUOTE_ADNW_RX, w) {
+    if matches_tag_adnw(w) || matches_tag_quote_adnw(w) {
         return one("ADNW", w);
     }
-    let mut out: BTreeSet<(&'static str, String)> = BTreeSet::new();
-    let wl = py::clen(w);
-    let mut broke = false;
     for &(suf, tag) in PARTICLES {
-        if wl > py::clen(suf) && w.ends_with(suf) {
+        if w.len() > suf.len() && w.ends_with(suf) {
             let stem = &w[..w.len() - suf.len()];
-            let stem_last = stem.chars().last().unwrap();
-            if (suf == "은" || suf == "는") && VERB_END.contains(stem_last) && !stem.ends_with('⟧') {
+            let stem_last = stem.chars().next_back().unwrap();
+            if (suf == "은" || suf == "는") && is_verb_end(stem_last) && !stem.ends_with('⟧') {
                 return one("ADNW", w);
             }
             if suf == "은" && batchim(stem_last) == 0 {
                 return one("ADNW", w);
             }
-            out.insert((tag, stem.to_string()));
-            if AMBIG_SUF.contains(&suf) {
-                out.insert(("N", w.to_string()));
-            }
-            broke = true;
-            break;
+            return if is_ambig_suf(suf) {
+                if tag <= "N" {
+                    vec![(tag, stem.to_string()), ("N", w.to_string())]
+                } else {
+                    vec![("N", w.to_string()), (tag, stem.to_string())]
+                }
+            } else {
+                vec![(tag, stem.to_string())]
+            };
         }
     }
-    if !broke {
-        let last = w.chars().last().unwrap();
-        if wl >= 2 && py::is_match(&TAG_HAN_RX, w) {
-            out.insert(("ADNW", w.to_string()));
-            out.insert(("N", w.to_string()));
-        } else if wl >= 2 && batchim(last) == 8 {
-            out.insert(("ADNW", w.to_string()));
-            out.insert(("N", w.to_string()));
-        } else if wl >= 2 && py::is_match(&TAG_CONV_SHORT_RX, w) {
-            out.insert(("CONVW", w.to_string()));
-            out.insert(("N", w.to_string()));
-        } else {
-            out.insert(("N", w.to_string()));
-        }
+    let Some(last) = w.chars().next_back() else {
+        return one("N", w);
+    };
+    let ge_two = w.chars().nth(1).is_some();
+    if ge_two && (matches!(last, '한' | '인' | '던') || batchim(last) == 8) {
+        vec![("ADNW", w.to_string()), ("N", w.to_string())]
+    } else if ge_two && matches!(last, '여' | '어' | '아' | '게' | '고' | '며') {
+        vec![("CONVW", w.to_string()), ("N", w.to_string())]
+    } else {
+        one("N", w)
     }
-    out.into_iter().collect()
 }
 
 // ================================================================ 6. 문법 (CFG)
@@ -366,4 +541,237 @@ fn build() -> Tables {
         tag.push(t);
     }
     Tables { grammar, sym_id, cost, op, tag }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::py::re;
+    use fancy_regex::Regex;
+
+    const CONJW_REF: &[&str] = &["및", "또는", "그리고", "혹은", "내지", "및/또는", "또한"];
+    const NOUN_NA_REF: &[&str] = &["하나", "어느하나", "이와"];
+    const CONVW_REF: &[&str] = &[
+        "따라", "의하여", "관하여", "대하여", "위하여", "통하여", "거쳐", "갈음하여", "포함하여", "따라서", "없이",
+        "이내에", "협의하여", "받아", "얻어", "의거하여", "기초하여", "근거하여", "이외에", "외에", "내에", "후에", "전에",
+        "전까지", "이후에", "동안", "동안에", "사이에", "범위에서", "범위에서는", "한하여", "한정하여", "비추어", "불과하고",
+        "대해서는", "대하여는", "관하여는", "관해서는", "의하여는", "따라서는", "있어서는", "있어서", "벗어나", "지나",
+    ];
+    const ADVW_REF: &[&str] = &[
+        "즉시", "미리", "지체", "함께", "별도로", "따로", "직접", "다시", "각각", "모두", "같이", "매년", "매월", "매일",
+        "지체없이", "지체 없이", "반드시", "우선", "우선적으로", "최대한", "성실히", "공정하게", "신속히", "신속하게", "또한",
+        "다만", "다시", "이미", "계속", "계속하여", "특히", "항상", "수시로", "정기적으로", "적극", "적극적으로", "서로", "상호",
+        "언제나", "그러나", "그러므로",
+    ];
+    const DETW_REF: &[&str] = &["그", "이", "각", "해당", "모든", "어느", "다음", "당해", "동", "본", "매", "전", "위", "아래", "같은", "다른", "기타"];
+    const ADNW_REF: &[&str] = &["따른", "의한", "관한", "대한", "위한", "해당하는", "규정된", "정하는", "정한", "새로운", "필요한", "일정한", "적합한", "정당한", "상당한", "현저한", "중대한"];
+    const ADNW_EXACT_REF: &[&str] = &["한", "할", "된", "될", "인", "하는", "되는", "받은", "있는", "없는"];
+    const ADN_EUN_EXACT_REF: &[&str] = &["적은", "입은", "남은", "작은", "심은", "잡은", "묻은", "검은", "닫은", "믿은", "얹은", "갚은", "업은", "담은", "젖은", "죽은"];
+    const VERB_END_REF: &str = "하되있없받않같많높낮좋넓좁얻잃맞갖찾넣놓읽붙맡끊쌓앉늦짧얕낡젊늙깊굵붉맑밝옳싫씻닦맺찍밟잦얇묶넘";
+    const AMBIG_SUF_REF: &[&str] = &["이", "가", "과", "와", "도", "만", "로", "의"];
+
+    static EXCW_RX_REF: LazyLock<Regex> = LazyLock::new(|| re(r"(?:불구하고|제외하고(?:는)?|제외하며|제외한다|외에(?:는|도)?|아니하고는|않고는)$"));
+    static CONDW_RX_REF: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:\S*?)(?:경우|때)(?:에는|에도|에만|에|는|에서도)?$"));
+    static CONDW_STRIP_RX_REF: LazyLock<Regex> = LazyLock::new(|| re(r"(?:에는|에도|에만|에|는|에서도)$"));
+    static TAG_CONDV_RX_REF: LazyLock<Regex> = LazyLock::new(|| re(r"(?:하면|되면|있으면|없으면|으면|이면|거든|려면|아니하면|않으면)$"));
+    static TAG_CONVW_RX_REF: LazyLock<Regex> = LazyLock::new(|| re(r"(?:하여|되어|하여서|하고서|하며|하면서|되며|도록|하게|되게|함으로써|하지\s*아니하고|(?<![선증근퇴제철전검논관구탈과동])거나)$"));
+    static TAG_ADNW_RX_REF: LazyLock<Regex> = LazyLock::new(|| re(r"(?:하려는|되려는|으려는|하는|되는|있는|없는|받는|않는|아니하는|하던|되던|된|될|하였던|아니한|않은)$"));
+    static TAG_QUOTE_ADNW_RX_REF: LazyLock<Regex> = LazyLock::new(|| re("[\"\u{201d}\u{2019}'」』⟩〉》»⟧](?:이라는|라는)$"));
+    static TAG_HAN_RX_REF: LazyLock<Regex> = LazyLock::new(|| re(r"(?:한|인|던)$"));
+    static TAG_CONV_SHORT_RX_REF: LazyLock<Regex> = LazyLock::new(|| re(r"(?:여|어|아|게|고|며)$"));
+
+    fn compute_tags_regex_ref(w: &str) -> Vec<(&'static str, String)> {
+        if w == "또한" || w == "그리고" {
+            return vec![("ADVW", w.to_string()), ("CONJW", w.to_string())];
+        }
+        if CONJW_REF.contains(&w) { return one("CONJW", w); }
+        if NOUN_NA_REF.contains(&w) { return one("N", w); }
+        if CONVW_REF.contains(&w) { return one("CONVW", w); }
+        if ADVW_REF.contains(&w) { return one("ADVW", w); }
+        if w == "한" { return vec![("ADNW", w.to_string()), ("N", w.to_string())]; }
+        if ADNW_EXACT_REF.contains(&w) || ADN_EUN_EXACT_REF.contains(&w) { return one("ADNW", w); }
+        if w == "각" { return vec![("ADVW", w.to_string()), ("DET", w.to_string())]; }
+        if matches!(w, "전" | "기타" | "아래" | "위" | "이" | "그" | "본") {
+            return vec![("DET", w.to_string()), ("N", w.to_string())];
+        }
+        if DETW_REF.contains(&w) { return one("DET", w); }
+        if ADNW_REF.contains(&w) { return one("ADNW", w); }
+        if py::is_match(&EXCW_RX_REF, w) { return one("EXCW", w); }
+        if py::is_match(&CONDW_RX_REF, w) {
+            return vec![("CONDW", py::sub(&CONDW_STRIP_RX_REF, w, "", 0))];
+        }
+        if py::is_match(&TAG_CONDV_RX_REF, w) { return one("CONDV", w); }
+        if py::is_match(&TAG_CONVW_RX_REF, w) { return one("CONVW", w); }
+        if py::is_match(&TAG_ADNW_RX_REF, w) || py::is_match(&TAG_QUOTE_ADNW_RX_REF, w) {
+            return one("ADNW", w);
+        }
+        let mut out: BTreeSet<(&'static str, String)> = BTreeSet::new();
+        let wl = py::clen(w);
+        let mut broke = false;
+        for &(suf, tag) in PARTICLES {
+            if wl > py::clen(suf) && w.ends_with(suf) {
+                let stem = &w[..w.len() - suf.len()];
+                let stem_last = stem.chars().last().unwrap();
+                if (suf == "은" || suf == "는") && VERB_END_REF.contains(stem_last) && !stem.ends_with('⟧') {
+                    return one("ADNW", w);
+                }
+                if suf == "은" && batchim(stem_last) == 0 {
+                    return one("ADNW", w);
+                }
+                out.insert((tag, stem.to_string()));
+                if AMBIG_SUF_REF.contains(&suf) {
+                    out.insert(("N", w.to_string()));
+                }
+                broke = true;
+                break;
+            }
+        }
+        if !broke {
+            let last = w.chars().last().unwrap();
+            if wl >= 2 && py::is_match(&TAG_HAN_RX_REF, w) {
+                out.insert(("ADNW", w.to_string()));
+                out.insert(("N", w.to_string()));
+            } else if wl >= 2 && batchim(last) == 8 {
+                out.insert(("ADNW", w.to_string()));
+                out.insert(("N", w.to_string()));
+            } else if wl >= 2 && py::is_match(&TAG_CONV_SHORT_RX_REF, w) {
+                out.insert(("CONVW", w.to_string()));
+                out.insert(("N", w.to_string()));
+            } else {
+                out.insert(("N", w.to_string()));
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    #[test]
+    fn compute_tags_dfa_matches_legacy_regex_zero_diff() {
+        let mut words: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for list in [
+            CONJW_REF, NOUN_NA_REF, CONVW_REF, ADVW_REF, DETW_REF, ADNW_REF, ADNW_EXACT_REF, ADN_EUN_EXACT_REF,
+        ] {
+            for &w in list {
+                words.insert(w.to_string());
+            }
+        }
+        let sentences_txt = include_str!("../../../tests/sentences.txt");
+        for line in sentences_txt.lines() {
+            let clean_line = crate::lexer::clean(line, false);
+            for w in py::split_ws(&clean_line) {
+                words.insert(w.to_string());
+            }
+            let lx = crate::lexer::lex_refs(&clean_line, None);
+            for w in py::split_ws(&lx.s) {
+                words.insert(w.to_string());
+            }
+        }
+        let stems = [
+            "", "가", "각", "간", "갈", "감", "갑", "강", "선", "증", "근", "퇴", "제", "철", "전", "검", "논",
+            "관", "구", "탈", "과", "동", "주", "하", "되", "있", "없", "받", "않", "같", "높", "낮", "좋",
+            "법령", "위원회", "대통령령", "신청인", "행정청", "시설물", "제1항", "⟦R0⟧", "⟦E0⟧",
+            "\"기준\"", "”허가”", "’승인’", "'시설'", "「법」", "『영』", "⟨항⟩", "〉호〉", "》목》", "»조»",
+            "경우", "때", "때문", "이경우", "그때", "경우에경우", "하지", "하지 ", "배려",
+        ];
+        let tails = [
+            "", "불구하고", "제외하고", "제외하고는", "제외하며", "제외한다", "외에", "외에는", "외에도",
+            "아니하고는", "않고는", "경우", "때", "에는", "에도", "에만", "에", "는", "에서도",
+            "경우에는", "경우에도", "경우에만", "경우에", "경우는", "경우에서도", "때에는", "때는", "때에서도",
+            "하면", "되면", "있으면", "없으면", "으면", "이면", "거든", "려면", "아니하면", "않으면",
+            "하여", "되어", "하여서", "하고서", "하며", "하면서", "되며", "도록", "하게", "되게", "함으로써",
+            "아니하고", "하지아니하고", "하지 아니하고", "거나", "려는", "하려는", "되려는", "으려는",
+            "하는", "되는", "있는", "없는", "받는", "않는", "아니하는", "하던", "되던", "된", "될",
+            "하였던", "아니한", "않은", "이라는", "라는", "한", "인", "던", "을", "를", "은", "이", "가",
+            "과", "와", "도", "만", "로", "의", "으로", "에서", "에서는", "으로부터", "여", "어", "아", "게", "고", "며",
+        ];
+        for s in stems {
+            for t in tails {
+                let cand = format!("{s}{t}");
+                if !cand.is_empty() {
+                    words.insert(cand);
+                }
+            }
+        }
+        // 한글 음절 받침 0..27 대표 음절 전수 조합
+        for offset in 0..56u32 {
+            let ch = char::from_u32(0xAC00 + offset).unwrap();
+            words.insert(ch.to_string());
+            words.insert(format!("법{ch}"));
+            words.insert(format!("법{ch}은"));
+            words.insert(format!("법{ch}는"));
+            words.insert(format!("{ch}거나"));
+        }
+        assert!(words.len() >= 5_000);
+        for w in &words {
+            assert_eq!(
+                compute_tags(w),
+                compute_tags_regex_ref(w),
+                "compute_tags 불일치: w={w:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "50만 고유 어절 대량 전수 벤치마크 및 0-Diff 검증 (--ignored --release)"]
+    fn compute_tags_500k_unique_words_zero_diff_and_speedup() {
+        let mut words: Vec<String> = Vec::with_capacity(560_000);
+        let prefixes = [
+            "행정", "재정", "안전", "환경", "국토", "세무", "금융", "교육", "보건", "복지",
+            "산업", "통상", "자원", "고용", "노동", "여성", "가족", "문화", "체육", "관광",
+            "농림", "축산", "식품", "해양", "수산", "국방", "외교", "통일", "법무", "인사",
+            "과학", "기술", "정보", "통신", "중소", "벤처", "소방", "경찰", "특허", "관세",
+        ];
+        let mids: Vec<char> = (0..320u32).map(|i| char::from_u32(0xAC00 + i * 19).unwrap()).collect();
+        let endings = [
+            "", "은", "는", "이", "가", "을", "를", "의", "에", "에서", "에서는", "에게", "으로", "로",
+            "로서", "로써", "와", "과", "도", "만", "부터", "까지", "이나", "나", "경우에는", "경우에도",
+            "때에는", "제외하고는", "불구하고", "하면", "되면", "있으면", "하여", "되어", "함으로써",
+            "하지아니하고", "거나", "하는", "되는", "하려는", "아니한", "\"이라는", "」라는", "한", "할", "고", "며",
+        ];
+        'outer: for p in prefixes {
+            for &m1 in &mids {
+                for &e in &endings {
+                    words.push(format!("{p}{m1}{e}"));
+                    if words.len() >= 560_000 {
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        for (i, ch) in (0xAC00u32..0xD7A3).enumerate() {
+            if words.len() >= 520_000 {
+                break;
+            }
+            let c = char::from_u32(ch).unwrap();
+            words.push(format!("제{i}호{c}{}", endings[i % endings.len()]));
+        }
+        words.sort();
+        words.dedup();
+        assert!(words.len() >= 500_000, "고유 어절 수 부족: {}", words.len());
+
+        let t_ref = std::time::Instant::now();
+        let mut ref_sum = 0usize;
+        for w in &words {
+            ref_sum += compute_tags_regex_ref(w).len();
+        }
+        let d_ref = t_ref.elapsed();
+
+        let t_dfa = std::time::Instant::now();
+        let mut dfa_sum = 0usize;
+        for w in &words {
+            dfa_sum += compute_tags(w).len();
+        }
+        let d_dfa = t_dfa.elapsed();
+        assert_eq!(dfa_sum, ref_sum);
+
+        for w in &words {
+            assert_eq!(compute_tags(w), compute_tags_regex_ref(w), "500k 불일치: {w:?}");
+        }
+        eprintln!(
+            "compute_tags 500k unique words ({}): legacy_regex={:.1}ms, static_dfa={:.1}ms, speedup={:.2}x",
+            words.len(),
+            d_ref.as_secs_f64() * 1000.0,
+            d_dfa.as_secs_f64() * 1000.0,
+            d_ref.as_secs_f64() / d_dfa.as_secs_f64().max(1e-9),
+        );
+    }
 }

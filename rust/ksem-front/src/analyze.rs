@@ -151,7 +151,8 @@ fn is_neg_naeda(words: &[&str], i: usize) -> bool {
 }
 
 fn lattice(words: &[&str], nouns: &HashSet<String>) -> Vec<Vec<(&'static str, String)>> {
-    words
+    let t0 = std::time::Instant::now();
+    let out = words
         .iter()
         .enumerate()
         .map(|(i, w)| {
@@ -169,7 +170,12 @@ fn lattice(words: &[&str], nouns: &HashSet<String>) -> Vec<Vec<(&'static str, St
             }
             tags
         })
-        .collect()
+        .collect();
+    crate::grammar::TAGGING_NS.fetch_add(
+        t0.elapsed().as_nanos() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    out
 }
 
 fn pred_coord<'a>(words: Vec<&'a str>, verb: &str) -> (Vec<&'a str>, String) {
@@ -375,9 +381,9 @@ fn retry_knorm(cl: &str, si: usize, role: &str) -> Option<Vec<V>> {
     for sent in sentences(&t) {
         let mut r = role;
         let mut s = sent.as_str();
-        if let Some(m) = lexer::PROVISO.find(s).expect("정규식 실행") {
+        if let Some(rest) = lexer::strip_proviso(s) {
             r = "proviso";
-            s = &s[m.end()..];
+            s = rest;
         }
         for c in clauses(s) {
             let (ok, mut res) = analyze_clause_with(&c, &nouns);
@@ -415,9 +421,9 @@ fn retry_kterm(cl: &str, si: usize, role: &str, table: &kterm::TermTable) -> Opt
     for sent in sentences(&t2) {
         let mut r = role;
         let mut s = sent.as_str();
-        if let Some(m) = lexer::PROVISO.find(s).expect("정규식 실행") {
+        if let Some(rest) = lexer::strip_proviso(s) {
             r = "proviso";
-            s = &s[m.end()..];
+            s = rest;
         }
         for c in clauses(s) {
             let (ok, mut res) = analyze_clause_with(&c, &merged_nouns);
@@ -450,15 +456,24 @@ pub fn analyze_item(text: &str) -> (bool, V) {
     analyze_item_with_table(text, &kterm::TABLE)
 }
 
+/// 이미 `clean(text, false)` 를 거친 정규화 호·목 문자열을 중복 `clean` 없이 분석한다.
+pub fn analyze_cleaned_item(cleaned: &str) -> (bool, V) {
+    analyze_cleaned_item_with_table(cleaned, &kterm::TABLE)
+}
+
 /// 지정한 `kterm::TermTable`로 호·목을 분석한다(게이트 및 단위 테스트용).
 pub fn analyze_item_with_table(text: &str, table: &kterm::TermTable) -> (bool, V) {
-    static EMPTY: LazyLock<HashSet<String>> = LazyLock::new(HashSet::new);
     let s = clean(text, false);
-    let (ok, res) = analyze_item_inner(&s, &EMPTY);
+    analyze_cleaned_item_with_table(&s, table)
+}
+
+fn analyze_cleaned_item_with_table(s: &str, table: &kterm::TermTable) -> (bool, V) {
+    static EMPTY: LazyLock<HashSet<String>> = LazyLock::new(HashSet::new);
+    let (ok, res) = analyze_item_inner(s, &EMPTY);
     if ok {
         return (ok, res);
     }
-    let (t, used, mut merged_nouns) = fixed(&s);
+    let (t, used, mut merged_nouns) = fixed(s);
     if !used.is_empty() {
         let (ok2, mut res2) = analyze_item_inner(&t, &merged_nouns);
         if ok2 {
@@ -589,22 +604,31 @@ pub fn analyze_text(text: &str, article: bool) -> Vec<V> {
     analyze_text_with_table(text, article, &kterm::TABLE)
 }
 
+/// 이미 `clean(text, article)` 를 거친 정규화 문장 문자열을 중복 `clean` 없이 분석한다.
+pub fn analyze_cleaned_text(cleaned: &str) -> Vec<V> {
+    analyze_cleaned_text_with_table(cleaned, &kterm::TABLE)
+}
+
 /// 지정한 `kterm::TermTable`로 문장 목록을 분석한다(게이트 및 단위 테스트용).
 pub fn analyze_text_with_table(text: &str, article: bool, table: &kterm::TermTable) -> Vec<V> {
-    let mut out = Vec::new();
     let t = clean(text, article);
-    if t.is_empty() || py::is_match(&DELETED_ONLY_RX, &t) {
+    analyze_cleaned_text_with_table(&t, table)
+}
+
+fn analyze_cleaned_text_with_table(t: &str, table: &kterm::TermTable) -> Vec<V> {
+    let mut out = Vec::new();
+    if t.is_empty() || py::is_match(&DELETED_ONLY_RX, t) {
         return out;
     }
-    for (si, sent) in sentences(&t).into_iter().enumerate() {
+    for (si, sent) in sentences(t).into_iter().enumerate() {
         if py::is_match(&FORMULA_ONLY, &sent) {
             continue;
         }
         let mut role = "main";
         let mut sent = sent.as_str();
-        if let Some(m) = lexer::PROVISO.find(sent).expect("정규식 실행") {
+        if let Some(rest) = lexer::strip_proviso(sent) {
             role = "proviso";
-            sent = &sent[m.end()..];
+            sent = rest;
         }
         for (ci, cl) in clauses(sent).into_iter().enumerate() {
             let (ok, mut res) = analyze_clause(&cl);

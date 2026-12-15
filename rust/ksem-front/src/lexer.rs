@@ -60,15 +60,39 @@ pub fn clean(s: &str, article: bool) -> String {
     if s.contains('&') {
         s = s.replace("&quot;", "\"").replace("&nbsp;", " ");
     }
-    s = py::sub(&AMEND, &s, "", 0);
-    s = py::sub(&BRACKET, &s, "", 0);
-    s = py::sub(&HEAD, &s, "", 1);
-    if article {
-        s = py::sub(&HEAD_BARE, &s, "", 1);
+    if s.contains(['<', '〈', '＜', '&', '(']) {
+        s = py::sub(&AMEND, &s, "", 0);
     }
-    s = py::sub(&PARA_NO, &s, "", 1);
-    s = py::sub(&ITEM_NO, &s, "", 1);
-    s = py::sub(&MOK_NO, &s, "", 1);
+    if s.contains(['[', '〔']) {
+        s = py::sub(&BRACKET, &s, "", 0);
+    }
+    if s.trim_start_matches(is_space).starts_with('제') {
+        s = py::sub(&HEAD, &s, "", 1);
+        if article && s.trim_start_matches(is_space).starts_with('제') {
+            s = py::sub(&HEAD_BARE, &s, "", 1);
+        }
+    }
+    if s.trim_start_matches(is_space)
+        .chars()
+        .next()
+        .is_some_and(|c| matches!(c, '\u{2460}'..='\u{2473}' | '\u{3251}'..='\u{325f}' | '\u{32b1}'..='\u{32bf}'))
+    {
+        s = py::sub(&PARA_NO, &s, "", 1);
+    }
+    if s.trim_start_matches(is_space)
+        .chars()
+        .next()
+        .is_some_and(|c| py::decimal_value(c).is_some())
+    {
+        s = py::sub(&ITEM_NO, &s, "", 1);
+    }
+    if s.trim_start_matches(is_space)
+        .chars()
+        .next()
+        .is_some_and(|c| ('가'..='하').contains(&c))
+    {
+        s = py::sub(&MOK_NO, &s, "", 1);
+    }
     join_ws(&clean_trans(&s))
 }
 
@@ -95,6 +119,15 @@ pub fn sentences(text: &str) -> Vec<String> {
 }
 
 pub static PROVISO: LazyLock<Regex> = LazyLock::new(|| re(r"^다만\s*,?\s*"));
+
+/// `PROVISO`(`^다만\s*,?\s*`)와 100% 동치인 무정규식 접두사 제거기.
+#[inline]
+pub fn strip_proviso(sent: &str) -> Option<&str> {
+    let rest = sent.strip_prefix("다만")?;
+    let rest = rest.trim_start_matches(is_space);
+    let rest = rest.strip_prefix(',').unwrap_or(rest);
+    Some(rest.trim_start_matches(is_space))
+}
 
 static CLAUSE_SPLIT: LazyLock<Regex> = LazyLock::new(|| re(concat!(
     r"(하며|되며|있으며|없으며|이며|하고|되고|하되|되되|으나|하나|되나|지만|며",
@@ -161,6 +194,9 @@ fn clause_end_fix(p: &str) -> String {
 
 /// `ksem.clauses(sent)`.
 pub fn clauses(sent: &str) -> Vec<String> {
+    if !sent.contains(',') {
+        return vec![strip(sent).trim_end_matches('.').to_string()];
+    }
     let mut parts = Vec::new();
     let mut last = 0;
     for c in CLAUSE_SPLIT.captures_iter(sent) {

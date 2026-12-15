@@ -7,9 +7,174 @@ use ksem_front::V;
 use num_traits::ToPrimitive;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+
+/// 문장층 캐시·직렬화 I/O 누적 타이머(나노초) 및 샤드 내 정규화 문장 캐시 히트·미스 카운터.
+pub static CACHE_IO_NS: AtomicU64 = AtomicU64::new(0);
+pub static NORM_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+pub static NORM_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// 문장층 6개 세부 구간 누적 시간(나노초) 및 정규화 문장 캐시 집계 (`#456` Track `GPU-A`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SemPhaseStats {
+    pub tagging_ns: u64,
+    pub libkiwi_ns: u64,
+    pub np_cyk_ns: u64,
+    pub sent_earley_ns: u64,
+    pub kbest_eval_ns: u64,
+    pub cache_io_ns: u64,
+    pub norm_cache_hits: u64,
+    pub norm_cache_misses: u64,
+}
+
+impl SemPhaseStats {
+    pub fn to_json_ms(&self) -> Value {
+        let ms = |ns: u64| ((ns as f64 / 1_000_000.0) * 100.0).round() / 100.0;
+        json!({
+            "tagging_ms": ms(self.tagging_ns),
+            "libkiwi_ms": ms(self.libkiwi_ns),
+            "np_cyk_ms": ms(self.np_cyk_ns),
+            "sent_earley_ms": ms(self.sent_earley_ns),
+            "kbest_eval_ms": ms(self.kbest_eval_ns),
+            "cache_io_ms": ms(self.cache_io_ns),
+        })
+    }
+}
+
+pub fn phase_stats() -> SemPhaseStats {
+    SemPhaseStats {
+        tagging_ns: ksem_front::grammar::TAGGING_NS.load(Ordering::Relaxed),
+        libkiwi_ns: klaw_knp::LIBKIWI_NS.load(Ordering::Relaxed),
+        np_cyk_ns: klaw_knp::NP_CYK_NS.load(Ordering::Relaxed),
+        sent_earley_ns: ksem_front::grammar::SENT_EARLEY_NS.load(Ordering::Relaxed),
+        kbest_eval_ns: ksem_front::grammar::KBEST_EVAL_NS.load(Ordering::Relaxed),
+        cache_io_ns: CACHE_IO_NS.load(Ordering::Relaxed),
+        norm_cache_hits: NORM_CACHE_HITS.load(Ordering::Relaxed),
+        norm_cache_misses: NORM_CACHE_MISSES.load(Ordering::Relaxed),
+    }
+}
+
+pub fn reset_phase_stats() {
+    ksem_front::grammar::TAGGING_NS.store(0, Ordering::Relaxed);
+    klaw_knp::LIBKIWI_NS.store(0, Ordering::Relaxed);
+    klaw_knp::NP_CYK_NS.store(0, Ordering::Relaxed);
+    ksem_front::grammar::SENT_EARLEY_NS.store(0, Ordering::Relaxed);
+    ksem_front::grammar::KBEST_EVAL_NS.store(0, Ordering::Relaxed);
+    CACHE_IO_NS.store(0, Ordering::Relaxed);
+    NORM_CACHE_HITS.store(0, Ordering::Relaxed);
+    NORM_CACHE_MISSES.store(0, Ordering::Relaxed);
+}
+
+const NORM_SHARDS: usize = 64;
+const NORM_SHARD_CAP: usize = 1024;
+
+struct BoundedMap<V> {
+    map: HashMap<String, Arc<V>>,
+    order: VecDeque<String>,
+}
+
+impl<V> BoundedMap<V> {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, k: &str) -> Option<Arc<V>> {
+        self.map.get(k).cloned()
+    }
+
+    fn insert(&mut self, k: String, v: Arc<V>) -> Arc<V> {
+        if let Some(existing) = self.map.get(&k) {
+            return existing.clone();
+        }
+        if self.map.len() >= NORM_SHARD_CAP {
+            if let Some(old) = self.order.pop_front() {
+                self.map.remove(&old);
+            }
+        }
+        self.order.push_back(k.clone());
+        self.map.insert(k, v.clone());
+        v
+    }
+}
+
+struct ShardedNormCache<V> {
+    shards: [Mutex<BoundedMap<V>>; NORM_SHARDS],
+}
+
+impl<V> ShardedNormCache<V> {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(BoundedMap::new())),
+        }
+    }
+
+    fn shard_idx(k: &str) -> usize {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        k.hash(&mut h);
+        (h.finish() as usize) & (NORM_SHARDS - 1)
+    }
+
+    fn get(&self, k: &str) -> Option<Arc<V>> {
+        self.shards[Self::shard_idx(k)].lock().unwrap().get(k)
+    }
+
+    fn insert(&self, k: String, v: Arc<V>) -> Arc<V> {
+        self.shards[Self::shard_idx(&k)].lock().unwrap().insert(k, v)
+    }
+}
+
+static NORM_TEXT_CACHE: LazyLock<ShardedNormCache<Vec<Value>>> = LazyLock::new(ShardedNormCache::new);
+static NORM_ITEM_CACHE: LazyLock<ShardedNormCache<(bool, Value)>> = LazyLock::new(ShardedNormCache::new);
+
+#[inline]
+fn norm_unit_cache_enabled() -> bool {
+    static ENABLED: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var("KLAW_SEM_UNIT_CACHE").ok().as_deref() != Some("0")
+    });
+    *ENABLED
+}
+
+fn analyze_text_cached(cleaned: &str) -> R<Arc<Vec<Value>>> {
+    if !norm_unit_cache_enabled() {
+        let vals = ksem_front::analyze_cleaned_text(cleaned)
+            .into_iter()
+            .map(v_to_json)
+            .collect::<R<Vec<_>>>()?;
+        return Ok(Arc::new(vals));
+    }
+    if let Some(hit) = NORM_TEXT_CACHE.get(cleaned) {
+        NORM_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+        return Ok(hit);
+    }
+    NORM_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+    let vals = ksem_front::analyze_cleaned_text(cleaned)
+        .into_iter()
+        .map(v_to_json)
+        .collect::<R<Vec<_>>>()?;
+    Ok(NORM_TEXT_CACHE.insert(cleaned.to_string(), Arc::new(vals)))
+}
+
+fn analyze_item_cached(cleaned: &str) -> R<Arc<(bool, Value)>> {
+    if !norm_unit_cache_enabled() {
+        let (ok, r) = ksem_front::analyze_cleaned_item(cleaned);
+        return Ok(Arc::new((ok, v_to_json(r)?)));
+    }
+    if let Some(hit) = NORM_ITEM_CACHE.get(cleaned) {
+        NORM_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+        return Ok(hit);
+    }
+    NORM_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+    let (ok, r) = ksem_front::analyze_cleaned_item(cleaned);
+    Ok(NORM_ITEM_CACHE.insert(cleaned.to_string(), Arc::new((ok, v_to_json(r)?))))
+}
 
 /// `ksemcheck.law_input_sig(law)`: `file`·`expired` 를 뺀 법령 AST 의 sha256 앞 16자 (#300)
 pub fn law_input_sig(law: &Value) -> String {
@@ -71,6 +236,7 @@ fn list_of<'a>(d: &'a Value, k: &str) -> R<&'a Vec<Value>> {
     key(d, k)?.as_array().ok_or_else(|| format!("TypeError: {k} is not a list"))
 }
 
+#[cfg(test)]
 /// `put(res, a, p, i, m, unit)`: `res.update({"law", "art", "para", "item", "mok", "unit"})`
 fn put(out: &mut Vec<Value>, res: V, law_id: &Value, a: &Value, p: &Value, i: &Value, m: &Value, unit: &str) -> R<()> {
     let mut r = v_to_json(res)?;
@@ -115,6 +281,27 @@ pub fn art_input_sig(law_id: &Value, art_pos: usize, art: &Value) -> String {
     sha256_hex16(&b)
 }
 
+fn put_json(
+    out: &mut Vec<Value>,
+    mut r: Value,
+    law_id: &Value,
+    a: &Value,
+    p: &Value,
+    i: &Value,
+    m: &Value,
+    unit: &str,
+) -> R<()> {
+    let o = r.as_object_mut().ok_or("analyze 결과가 dict 가 아님")?;
+    o.insert("law".into(), law_id.clone());
+    o.insert("art".into(), a.clone());
+    o.insert("para".into(), p.clone());
+    o.insert("item".into(), i.clone());
+    o.insert("mok".into(), m.clone());
+    o.insert("unit".into(), Value::String(unit.into()));
+    out.push(r);
+    Ok(())
+}
+
 /// 단일 조문(`art`)을 분석해 `sem_law` 와 바이트 단위로 동일한 IR 행 목록을 만든다.
 pub fn sem_article(id: &Value, art: &Value) -> R<Vec<Value>> {
     let mut out = vec![];
@@ -124,9 +311,13 @@ pub fn sem_article(id: &Value, art: &Value) -> R<Vec<Value>> {
     let zero = Value::from(0);
     let a = key(art, "code")?;
     let at = text_of(art)?;
-    if !truthy(art.get("no_sem")) && !ksem_front::clean(at, true).is_empty() {
-        for r in ksem_front::analyze_text(at, true) {
-            put(&mut out, r, id, a, &zero, &zero, &zero, "article")?;
+    if !truthy(art.get("no_sem")) {
+        let ct = ksem_front::clean(at, true);
+        if !ct.is_empty() {
+            let rows = analyze_text_cached(&ct)?;
+            for r in rows.iter() {
+                put_json(&mut out, r.clone(), id, a, &zero, &zero, &zero, "article")?;
+            }
         }
     }
     for para in list_of(art, "paras")? {
@@ -136,18 +327,25 @@ pub fn sem_article(id: &Value, art: &Value) -> R<Vec<Value>> {
         let pt = text_of(para)?;
         let pno = key(para, "no")?;
         if !pt.is_empty() {
-            for r in ksem_front::analyze_text(pt, false) {
-                put(&mut out, r, id, a, pno, &zero, &zero, "para")?;
+            let ct = ksem_front::clean(pt, false);
+            if !ct.is_empty() {
+                let rows = analyze_text_cached(&ct)?;
+                for r in rows.iter() {
+                    put_json(&mut out, r.clone(), id, a, pno, &zero, &zero, "para")?;
+                }
             }
         }
         for it in list_of(para, "items")? {
             let itext = text_of(it)?;
             let t = ksem_front::clean(itext, false);
             if !t.is_empty() && t != "삭제" {
-                let (ok, mut r) = ksem_front::analyze_item(itext);
-                r.set("ok", V::Bool(ok));
-                r.set("text", V::Str(t));
-                put(&mut out, r, id, a, pno, key(it, "no")?, &zero, "item")?;
+                let cached = analyze_item_cached(&t)?;
+                let mut r = cached.1.clone();
+                if let Some(o) = r.as_object_mut() {
+                    o.insert("ok".into(), Value::Bool(cached.0));
+                    o.insert("text".into(), Value::String(t));
+                }
+                put_json(&mut out, r, id, a, pno, key(it, "no")?, &zero, "item")?;
             }
             let subs = match it.get("subs") {
                 None => continue,
@@ -158,10 +356,13 @@ pub fn sem_article(id: &Value, art: &Value) -> R<Vec<Value>> {
                 let stext = text_of(sub)?;
                 let t = ksem_front::clean(stext, false);
                 if !t.is_empty() && t != "삭제" {
-                    let (ok, mut r) = ksem_front::analyze_item(stext);
-                    r.set("ok", V::Bool(ok));
-                    r.set("text", V::Str(t));
-                    put(&mut out, r, id, a, pno, key(it, "no")?, key(sub, "no")?, "mok")?;
+                    let cached = analyze_item_cached(&t)?;
+                    let mut r = cached.1.clone();
+                    if let Some(o) = r.as_object_mut() {
+                        o.insert("ok".into(), Value::Bool(cached.0));
+                        o.insert("text".into(), Value::String(t));
+                    }
+                    put_json(&mut out, r, id, a, pno, key(it, "no")?, key(sub, "no")?, "mok")?;
                 }
             }
         }
@@ -378,9 +579,11 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
     if !vol {
         if let Some(r) = &env.rec {
             if !r.todo.contains(&id) {
+                let t_io = std::time::Instant::now();
                 let cs = klaw_rec::recpkl::ctx_sig(law, env.chains, env.ord_deleg)?;
                 if let Some((st, recs)) = klaw_rec::recpkl::read_rec(r.dir, r.ver, law, &cs)? {
                     let (lines, exp) = shard_lines(&recs, env.style)?;
+                    CACHE_IO_NS.fetch_add(t_io.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     return Ok(WorkOut {
                         st: Some(st),
                         shard_lines: lines,
@@ -390,11 +593,15 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
                         err: None,
                     });
                 }
+                CACHE_IO_NS.fetch_add(t_io.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
         }
     }
+    let t_rd = std::time::Instant::now();
     let sig = law_input_sig(law);
-    let (res, cached) = match read_cache_state(&path, law, env.version, &sig)? {
+    let cache_state = read_cache_state(&path, law, env.version, &sig)?;
+    CACHE_IO_NS.fetch_add(t_rd.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    let (res, cached) = match cache_state {
         SemCacheState::Exact(r) => (r, true),
         other => {
             let prev_map = match &other {
@@ -402,6 +609,7 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
                 _ => None,
             };
             let (res, arts_meta, _, _) = sem_law_incremental(law, prev_map)?;
+            let t_wr = std::time::Instant::now();
             let mut meta = Map::new();
             meta.insert("_meta".into(), Value::Bool(true));
             meta.insert("sha256".into(), key(law, "sha256")?.clone());
@@ -424,11 +632,13 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
             }
             f.into_inner().map_err(|e| e.to_string())?;
             std::fs::rename(&tmp, &path).map_err(|e| format!("OSError: {e}"))?;
+            CACHE_IO_NS.fetch_add(t_wr.elapsed().as_nanos() as u64, Ordering::Relaxed);
             (res, false)
         }
     };
     let (st, recs) = klaw_rec::process_rows(law, &res, env.chains, env.knp, env.ord_deleg)?;
     drop(res);
+    let t_out = std::time::Instant::now();
     if let Some(r) = &env.rec {
         if r.todo.contains(&id) {
             let cs = klaw_rec::recpkl::ctx_sig(law, env.chains, env.ord_deleg)?;
@@ -436,6 +646,7 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
         }
     }
     let (lines, exp) = shard_lines(&recs, env.style)?;
+    CACHE_IO_NS.fetch_add(t_out.elapsed().as_nanos() as u64, Ordering::Relaxed);
     Ok(WorkOut { st: Some(st), shard_lines: lines, typing: recs.typing, expired: exp, cached, err: None })
 }
 
@@ -601,5 +812,78 @@ mod tests {
         assert_eq!(inc_rows, sem_law(&l_after).unwrap());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn norm_unit_cache_and_six_phase_timers_preserve_zero_diff() {
+        reset_phase_stats();
+        let law_a = json!({
+            "id": "009001",
+            "sha256": "sha_a",
+            "name": "가자치구 조례",
+            "kind": "조례",
+            "effective": "20260101",
+            "org": "가자치구",
+            "articles": [
+                {
+                    "code": 1000,
+                    "title": "시행규칙",
+                    "text": "제10조(시행규칙) 이 조례의 시행에 필요한 사항은 규칙으로 정한다.",
+                    "deleted": false,
+                    "paras": [
+                        {
+                            "no": 1,
+                            "text": "① 위원회의 회의는 재적위원 과반수의 출석으로 개의한다.",
+                            "deleted": false,
+                            "items": [
+                                {"no": 1, "text": "1. 2. 안전점검 기록부", "subs": []}
+                            ]
+                        }
+                    ]
+                }
+            ]
+        });
+        let mut law_b = law_a.clone();
+        law_b["id"] = json!("009002");
+        law_b["sha256"] = json!("sha_b");
+        law_b["articles"][0]["code"] = json!(1500);
+        law_b["articles"][0]["text"] = json!("제15조(시행규칙) 이 조례의 시행에 필요한 사항은 규칙으로 정한다.");
+
+        let rows_a = sem_law(&law_a).unwrap();
+        let hits_before = NORM_CACHE_HITS.load(Ordering::Relaxed);
+        let rows_b = sem_law(&law_b).unwrap();
+        let hits_after = NORM_CACHE_HITS.load(Ordering::Relaxed);
+        assert!(hits_after >= hits_before + 3, "상용 구문 캐시 히트 누락: {hits_before} -> {hits_after}");
+
+        // 비캐시 직접 ksem_front 호출과 바이트(Value) 100% 동치 확인 (특히 "1. 2. ..." 비멱등 clean 포함)
+        let mut direct_b = Vec::new();
+        let zero = Value::from(0);
+        for r in ksem_front::analyze_text("제15조(시행규칙) 이 조례의 시행에 필요한 사항은 규칙으로 정한다.", true) {
+            put(&mut direct_b, r, &json!("009002"), &json!(1500), &zero, &zero, &zero, "article").unwrap();
+        }
+        for r in ksem_front::analyze_text("① 위원회의 회의는 재적위원 과반수의 출석으로 개의한다.", false) {
+            put(&mut direct_b, r, &json!("009002"), &json!(1500), &json!(1), &zero, &zero, "para").unwrap();
+        }
+        let it_raw = "1. 2. 안전점검 기록부";
+        let it_clean = ksem_front::clean(it_raw, false);
+        let (ok, mut ir) = ksem_front::analyze_item(it_raw);
+        ir.set("ok", V::Bool(ok));
+        ir.set("text", V::Str(it_clean));
+        put(&mut direct_b, ir, &json!("009002"), &json!(1500), &json!(1), &json!(1), &zero, "item").unwrap();
+
+        assert_eq!(rows_b, direct_b);
+        assert_eq!(rows_a.len(), rows_b.len());
+
+        let ps = phase_stats();
+        assert!(ps.tagging_ns > 0);
+        assert!(ps.sent_earley_ns > 0);
+        assert!(ps.kbest_eval_ns > 0);
+        let j = ps.to_json_ms();
+        assert!(j.get("tagging_ms").is_some());
+        assert!(j.get("libkiwi_ms").is_some());
+        assert!(j.get("np_cyk_ms").is_some());
+        assert!(j.get("sent_earley_ms").is_some());
+        assert!(j.get("kbest_eval_ms").is_some());
+        assert!(j.get("cache_io_ms").is_some());
     }
 }
