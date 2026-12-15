@@ -276,16 +276,22 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
     let mut cached = false;
     let mut processed = None;
     if !vol {
-        if let Some(cached_res) = read_cache(&path, law, env.version, &sig)? {
-            match klaw_rec::process_rows(law, &cached_res, env.chains, env.knp, env.ord_deleg) {
-                Ok(pair) => {
-                    cached = true;
-                    processed = Some(pair);
+        match read_cache(&path, law, env.version, &sig)? {
+            Some(cached_res) => {
+                match klaw_rec::process_rows(law, &cached_res, env.chains, env.knp, env.ord_deleg) {
+                    Ok(pair) => {
+                        cached = true;
+                        processed = Some(pair);
+                    }
+                    Err(_) => {
+                        // 검증 전에 잘못 기록된 오염 캐시는 폐기하고 재분석한다 (#490).
+                        let _ = std::fs::remove_file(&path);
+                    }
                 }
-                Err(_) => {
-                    // 검증 전에 잘못 기록된 오염 캐시는 폐기하고 재분석한다 (#490).
-                    let _ = std::fs::remove_file(&path);
-                }
+            }
+            None => {
+                // 버전·해시 불일치 또는 손상된 기존 캐시 파일이 재분석 실패 뒤에도 남지 않도록 미리 제거한다 (#490).
+                let _ = std::fs::remove_file(&path);
             }
         }
     }

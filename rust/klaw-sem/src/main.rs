@@ -395,33 +395,33 @@ fn cmd_run(o: HashMap<String, String>) {
     let mut n_moved = 0u64;
     if errors.is_empty() {
         if let Some(jp) = o.get("junyong") {
-        let jy = read_jsonl(jp);
-        let byid: HashSet<String> = briefs.iter().filter(|l| !l.context).map(|l| l.id.clone()).collect();
-        let edges = junyong::edges(&jy, &byid).unwrap_or_else(|e| die(&format!("junyong: {e}")));
-        drop(jy);
-        let need_src: HashSet<String> = edges.iter().filter_map(|j| j.get("src").and_then(|v| v.as_str()).map(|s| s.to_string())).collect();
-        let need_dst: HashSet<String> = edges.iter().filter_map(|j| j.get("dst").and_then(|v| v.as_str()).map(|s| s.to_string())).collect();
-        let mut src_laws: HashMap<String, Value> = HashMap::new();
-        let mut dst_expired: HashMap<String, Vec<klaw_rec::rec::ExpRow>> = HashMap::new();
-        if !need_src.is_empty() || !need_dst.is_empty() {
-            for_each_law(&laws_path, |l| {
-                if !is_ctx(&l) {
-                    let id = klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null));
-                    if need_dst.contains(&id) {
-                        let exp = klaw_rec::rec::parse_expired(l.get("expired"));
-                        if !exp.is_empty() {
-                            dst_expired.insert(id.clone(), exp);
+            let jy = read_jsonl(jp);
+            let byid: HashSet<String> = briefs.iter().filter(|l| !l.context).map(|l| l.id.clone()).collect();
+            let edges = junyong::edges(&jy, &byid).unwrap_or_else(|e| die(&format!("junyong: {e}")));
+            drop(jy);
+            let need_src: HashSet<String> = edges.iter().filter_map(|j| j.get("src").and_then(|v| v.as_str()).map(|s| s.to_string())).collect();
+            let need_dst: HashSet<String> = edges.iter().filter_map(|j| j.get("dst").and_then(|v| v.as_str()).map(|s| s.to_string())).collect();
+            let mut src_laws: HashMap<String, Value> = HashMap::new();
+            let mut dst_expired: HashMap<String, Vec<klaw_rec::rec::ExpRow>> = HashMap::new();
+            if !need_src.is_empty() || !need_dst.is_empty() {
+                for_each_law(&laws_path, |l| {
+                    if !is_ctx(&l) {
+                        let id = klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null));
+                        if need_dst.contains(&id) {
+                            let exp = klaw_rec::rec::parse_expired(l.get("expired"));
+                            if !exp.is_empty() {
+                                dst_expired.insert(id.clone(), exp);
+                            }
+                        }
+                        if need_src.contains(&id) {
+                            src_laws.insert(id, l);
                         }
                     }
-                    if need_src.contains(&id) {
-                        src_laws.insert(id, l);
-                    }
-                }
-                true
-            });
-        }
-        let jenv = junyong::JunyongEnv { out: &out, style, chains: Some(&chains), knp: knp.as_ref() };
-        n_moved = junyong::propagate(&edges, &src_laws, &dst_expired, &jenv).unwrap_or_else(|e| die(&format!("propagate_junyong: {e}")));
+                    true
+                });
+            }
+            let jenv = junyong::JunyongEnv { out: &out, style, chains: Some(&chains), knp: knp.as_ref() };
+            n_moved = junyong::propagate(&edges, &src_laws, &dst_expired, &jenv).unwrap_or_else(|e| die(&format!("propagate_junyong: {e}")));
         }
     }
 
@@ -431,9 +431,9 @@ fn cmd_run(o: HashMap<String, String>) {
         write_file(p, &pyjson::indent1(&rep));
     }
 
-    // 5. penalty_targets (norm_checks 단계가 쓰는 것)
+    // 5. penalty_targets (norm_checks 단계가 쓰는 것; 법령 단위 오류가 있으면 건너뛰어 잔존 캐시 참조 크래시를 막고 exit(1)로 진단 종료)
     let mut pen = Value::Null;
-    if o.contains_key("penalty") || o.contains_key("penalty-stats") {
+    if errors.is_empty() && (o.contains_key("penalty") || o.contains_key("penalty-stats")) {
         let (n, st) = run_penalty(&briefs, &sem_dir, window, o.get("penalty").map(|s| s.as_str()), o.get("penalty-stats").map(|s| s.as_str()));
         pen = json!({"rows": n, "stats": st});
     }
@@ -638,6 +638,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let laws_p = dir.join("laws.jsonl");
         let out_dir = dir.join("out");
+        let pen_p = dir.join("penalty.jsonl");
+        let rep_p = dir.join("report.json");
+        std::fs::create_dir_all(out_dir.join("sem")).unwrap();
+        // 손상된 구버전 캐시가 남아 있어도 재분석 실패 시 삭제되고 run_penalty 크래시(rc=2) 없이 rc=1 로 종료해야 한다.
+        std::fs::write(out_dir.join("sem").join("BADCLI.jsonl"), "{corrupt_stale_cache\n").unwrap();
         let bad_law = json!({
             "id": "BADCLI",
             "name": "실패법",
@@ -656,13 +661,19 @@ mod tests {
                     &out_dir.to_string_lossy(),
                     "--version",
                     "vtest",
+                    "--penalty",
+                    &pen_p.to_string_lossy(),
+                    "--report",
+                    &rep_p.to_string_lossy(),
                     "--jobs",
                     "1",
                 ])
                 .status()
                 .unwrap();
-            assert!(!status.success(), "법령 오류 발생 시 klaw-sem run 은 비정상 종료(rc!=0)해야 함");
+            assert_eq!(status.code(), Some(1), "법령 오류 발생 시 klaw-sem run 은 종료 코드 1 이어야 함");
             assert!(!out_dir.join("sem").join("BADCLI.jsonl").exists());
+            let rep_v: Value = serde_json::from_str(&std::fs::read_to_string(&rep_p).unwrap()).unwrap();
+            assert_eq!(rep_v["errors"], json!(1));
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
