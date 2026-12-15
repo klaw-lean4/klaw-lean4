@@ -131,6 +131,7 @@ fn earley_main(
         }
         wg_best_prefix = 0u;
     }
+    workgroupBarrier();
     let n = workgroupUniformLoad(&wg_sent_len);
     let max_len = params.bucket_max_len;
     if (active_sent && tid < n) {
@@ -354,6 +355,7 @@ fn earley_main(
             if (tid == 0u) {
                 wg_continue = atomicLoad(&wg_any_changed);
             }
+            workgroupBarrier();
             if (workgroupUniformLoad(&wg_continue) == 0u) {
                 break;
             }

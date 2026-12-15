@@ -268,6 +268,7 @@ fn norm_sat_main(
         }
     }
 
+    workgroupBarrier();
     let early = workgroupUniformLoad(&wg_early_status);
     if (early == 0u || early == 1u) {
         if (tid == 0u) {
@@ -401,6 +402,7 @@ fn norm_sat_main(
                 wg_found_flag = 1u;
             }
         }
+        workgroupBarrier();
         if (workgroupUniformLoad(&wg_found_flag) != 0u) {
             found_any = true;
             break;

@@ -68,6 +68,7 @@ fn cyk_main(
             wg_len = 0u;
         }
     }
+    workgroupBarrier();
     let n = workgroupUniformLoad(&wg_len);
     for (var c: u32 = tid; c < params.cells_per_item; c = c + 64u) {
         wg_cyk[c] = 0u;
