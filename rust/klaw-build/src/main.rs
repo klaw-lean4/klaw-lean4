@@ -2969,6 +2969,30 @@ fn merge_summary_object(dst: &mut Map<String, Value>, src: &Map<String, Value>) 
                     dst.insert(k.clone(), v.clone());
                 }
             }
+            "treaties" => {
+                if let (Some(Value::Object(dm)), Value::Object(sm)) = (dst.get_mut(k), v) {
+                    for (tk, tv) in sm {
+                        match (dm.get_mut(tk), tv) {
+                            (Some(Value::Number(dn)), Value::Number(sn)) => {
+                                if let (Some(a), Some(b)) = (dn.as_i64(), sn.as_i64()) {
+                                    let merged = if tk == "treaties" || tk == "treaties_with_articles" {
+                                        a.max(b)
+                                    } else {
+                                        a + b
+                                    };
+                                    *dn = serde_json::Number::from(merged);
+                                }
+                            }
+                            (None, _) => {
+                                dm.insert(tk.clone(), tv.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if !dst.contains_key(k) {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
             _ => match (dst.get_mut(k), v) {
                 (Some(Value::Number(dn)), Value::Number(sn)) => {
                     if let (Some(a), Some(b)) = (dn.as_i64(), sn.as_i64()) {
@@ -3108,7 +3132,95 @@ fn collect_lake_modules(lean_dir: &Path) -> (Vec<String>, Vec<String>) {
     (kernel_mods, gen_mods)
 }
 
-fn run_lake_batched(lean_dir: &Path, lake_batch: usize, per_jobs: i64) -> i32 {
+fn verify_lake_log_and_shards(lean_dir: &Path, log_bytes: &[u8]) -> Result<(), String> {
+    let log = String::from_utf8_lossy(log_bytes);
+    if !log.contains("Build completed successfully") {
+        return Err("빌드 완료 줄(Build completed successfully) 없음".into());
+    }
+    for line in log.lines() {
+        if line.starts_with("error") || line.contains(": error:") {
+            return Err(format!("오류 줄 검출: {line}"));
+        }
+        if line.contains("declaration uses 'sorry'") || line.contains("declaration uses `sorry`") {
+            return Err(format!("sorry 사용 검출: {line}"));
+        }
+    }
+    if log.contains("axiom audit FAILED") {
+        return Err("공리 감사 FAILED 검출".into());
+    }
+    if !log.contains("axiom audit ok") {
+        return Err("공리 감사 ok 없음".into());
+    }
+    let shards_dir = lean_dir.join("KLawC").join("Shards");
+    if shards_dir.is_dir() {
+        let mut shard_files: Vec<String> = fs::read_dir(&shards_dir)
+            .map_err(|e| format!("샤드 디렉터리 읽기 실패: {e}"))?
+            .flatten()
+            .filter_map(|ent| {
+                let p = ent.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("lean") {
+                    p.file_name().map(|n| n.to_string_lossy().into_owned())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        shard_files.sort();
+        if shard_files.is_empty() {
+            return Err("샤드 파일이 없음 (KLawC/Shards)".into());
+        }
+        for s in shard_files {
+            let needle_prefix = format!("{s}:");
+            let ok = log.lines().any(|line| {
+                if let Some((_, rest)) = line.split_once(&needle_prefix) {
+                    if let Some((coords, tail)) = rest.split_once(": axiom audit ok") {
+                        let mut parts = coords.split(':');
+                        let l_ok = parts
+                            .next()
+                            .is_some_and(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_digit()));
+                        let c_ok = parts
+                            .next()
+                            .is_some_and(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_digit()));
+                        return l_ok && c_ok && parts.next().is_none() && (tail.is_empty() || tail.starts_with(':'));
+                    }
+                }
+                false
+            });
+            if !ok {
+                return Err(format!("샤드 {s} 의 공리 감사 ok 없음"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_replay_modules(lean_dir: &Path, root_mod: &str) -> Vec<String> {
+    let root_dir = lean_dir.join(root_mod.replace('.', "/"));
+    let mut mods = Vec::new();
+    if root_dir.is_dir() {
+        let mut stack = vec![root_dir];
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&d) else { continue };
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().and_then(|s| s.to_str()) == Some("lean") {
+                    if let Ok(rel) = p.strip_prefix(lean_dir) {
+                        let s = rel.to_string_lossy().replace('\\', "/");
+                        if let Some(stem) = s.strip_suffix(".lean") {
+                            mods.push(stem.replace('/', "."));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    mods.sort();
+    mods
+}
+
+fn run_lake_batched(lean_dir: &Path, lake_batch: usize, per_jobs: i64, replay: bool) -> i32 {
     if !lean_dir.is_dir() {
         return 0;
     }
@@ -3121,7 +3233,7 @@ fn run_lake_batched(lean_dir: &Path, lake_batch: usize, per_jobs: i64) -> i32 {
             .map(|s| s.code().unwrap_or(1))
             .unwrap_or(1)
     };
-    let run_lake_logged = |args: &[String], log_path: Option<&Path>| -> i32 {
+    let run_lake_logged = |args: &[String], log_path: Option<&Path>| -> (i32, Vec<u8>) {
         match Command::new(&lake_exe)
             .args(args)
             .current_dir(lean_dir)
@@ -3130,15 +3242,15 @@ fn run_lake_batched(lean_dir: &Path, lake_batch: usize, per_jobs: i64) -> i32 {
             Ok(out) => {
                 let _ = std::io::stdout().write_all(&out.stdout);
                 let _ = std::io::stderr().write_all(&out.stderr);
+                let mut combined = Vec::with_capacity(out.stdout.len() + out.stderr.len());
+                combined.extend_from_slice(&out.stdout);
+                combined.extend_from_slice(&out.stderr);
                 if let Some(lp) = log_path {
-                    let mut combined = Vec::with_capacity(out.stdout.len() + out.stderr.len());
-                    combined.extend_from_slice(&out.stdout);
-                    combined.extend_from_slice(&out.stderr);
                     let _ = write_bytes(lp, &combined);
                 }
-                out.status.code().unwrap_or(1)
+                (out.status.code().unwrap_or(1), combined)
             }
-            Err(_) => 1,
+            Err(_) => (1, Vec::new()),
         }
     };
     let run_mods = |mods: &[String]| -> i32 {
@@ -3177,7 +3289,30 @@ fn run_lake_batched(lean_dir: &Path, lake_batch: usize, per_jobs: i64) -> i32 {
         }
     }
     let log_path = lean_dir.parent().map(|p| p.join("lake.log"));
-    run_lake_logged(&["build".to_string()], log_path.as_deref())
+    let (rc, combined) = run_lake_logged(&["build".to_string()], log_path.as_deref());
+    if rc != 0 {
+        return rc;
+    }
+    if let Err(reason) = verify_lake_log_and_shards(lean_dir, &combined) {
+        eprintln!("FAIL({}): {reason}", lean_dir.display());
+        return 1;
+    }
+    if replay {
+        let mods = collect_replay_modules(lean_dir, "KLawC");
+        if mods.is_empty() {
+            eprintln!("FAIL({}): replay 할 모듈이 없음 (KLawC/)", lean_dir.display());
+            return 1;
+        }
+        let mut args = vec!["env".to_string(), "leanchecker".to_string(), "KLawC".to_string()];
+        args.extend(mods);
+        let replay_log = lean_dir.parent().map(|p| p.join("lake.log.replay"));
+        let (rrc, _) = run_lake_logged(&args, replay_log.as_deref());
+        if rrc != 0 {
+            eprintln!("FAIL({}): leanchecker replay 실패 (종료 코드 {rrc})", lean_dir.display());
+            return 1;
+        }
+    }
+    0
 }
 
 struct DagTask {
@@ -3433,10 +3568,12 @@ fn run_full(argv: &[String]) -> i32 {
         .filter(|s| !s.trim().is_empty());
     let mut jobs_n: i64 = 0;
     let mut lake = false;
+    let mut replay = false;
     let mut lake_batch: usize = 0;
     let mut ordin_shard_max: usize = DEFAULT_ORDIN_SHARD_MAX;
     let mut max_parallel: usize = 0;
     let mut detc = false;
+    let mut no_trty = false;
     let mut law_only = false;
     let mut no_docs = false;
     let mut no_bulk = false;
@@ -3457,6 +3594,8 @@ fn run_full(argv: &[String]) -> i32 {
                 }
             }
             "--lake" => lake = true,
+            "--replay" => replay = true,
+            "--no-trty" => no_trty = true,
             "--lake-batch" => {
                 i += 1;
                 if let Some(v) = argv.get(i) {
@@ -3505,7 +3644,7 @@ fn run_full(argv: &[String]) -> i32 {
         i += 1;
     }
     let (Some(snap), Some(out)) = (snap, out) else {
-        eprintln!("usage: klaw-build full --snap DIR --out DIR [--jobs N] [--lake] [--lake-batch N] [--ordin-shard-max N] [--max-parallel N] [--detc] [--law-only] [--no-docs] [--no-bulk] [--docs K1,K2] [--no-sem] [--no-lean] [--date YYYYMMDD]");
+        eprintln!("usage: klaw-build full --snap DIR --out DIR [--jobs N] [--lake] [--replay] [--lake-batch N] [--ordin-shard-max N] [--max-parallel N] [--detc] [--no-trty] [--law-only] [--no-docs] [--no-bulk] [--docs K1,K2] [--no-sem] [--no-lean] [--date YYYYMMDD]");
         return 2;
     };
     let snap_p = PathBuf::from(&snap);
@@ -3623,6 +3762,13 @@ fn run_full(argv: &[String]) -> i32 {
     } else {
         None
     };
+    let trty_dir_opt = if !no_trty {
+        let p = snap_p.join("trty").join("body");
+        (p.is_dir() && has_xml_files(&p)).then(|| p.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+    let trty_for_law = trty_dir_opt.clone();
     tasks.push(DagTask {
         name: "law".into(),
         deps: vec![],
@@ -3650,6 +3796,9 @@ fn run_full(argv: &[String]) -> i32 {
             if let Some(d) = detc_dir_opt {
                 args.extend(["--detc".into(), d]);
             }
+            if let Some(t) = trty_for_law {
+                args.extend(["--trty".into(), t]);
+            }
             Command::new(&exe_c).args(&args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1)
         }),
     });
@@ -3660,7 +3809,7 @@ fn run_full(argv: &[String]) -> i32 {
             deps: vec!["law".into()],
             heavy: true,
             lake: true,
-            run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs)),
+            run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs, replay)),
         });
     }
 
@@ -3693,6 +3842,7 @@ fn run_full(argv: &[String]) -> i32 {
             let ord_out_s = ord_out.to_string_lossy().into_owned();
             let date_o = date.clone();
             let ord_deleg_o = ord_deleg_path.clone();
+            let trty_for_ord = trty_dir_opt.clone();
             let ord_cache_dir = cache_dir
                 .as_ref()
                 .map(|d| PathBuf::from(d).join("ordin").to_string_lossy().into_owned());
@@ -3714,6 +3864,9 @@ fn run_full(argv: &[String]) -> i32 {
                     if let Some(od) = ord_deleg_o {
                         args.extend(["--ordinance-delegations".into(), od]);
                     }
+                    if let Some(t) = trty_for_ord {
+                        args.extend(["--trty".into(), t]);
+                    }
                     if !date_o.is_empty() {
                         args.extend(["--date".into(), date_o]);
                     }
@@ -3732,7 +3885,7 @@ fn run_full(argv: &[String]) -> i32 {
                     deps: vec!["ordin".into()],
                     heavy: true,
                     lake: true,
-                    run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs)),
+                    run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs, replay)),
                 });
             }
         } else {
@@ -3765,6 +3918,7 @@ fn run_full(argv: &[String]) -> i32 {
                 let p00_c = p00_state.clone();
                 let date_s = date.clone();
                 let ord_deleg_s = ord_deleg_path.clone();
+                let trty_for_shard = trty_dir_opt.clone();
                 let shard_cache_dir = cache_dir.as_ref().map(|d| {
                     PathBuf::from(d)
                         .join("ordin")
@@ -3795,6 +3949,9 @@ fn run_full(argv: &[String]) -> i32 {
                         if let Some(od) = ord_deleg_s {
                             args.extend(["--ordinance-delegations".into(), od]);
                         }
+                        if let Some(t) = trty_for_shard {
+                            args.extend(["--trty".into(), t]);
+                        }
                         if let Some(cd) = shard_cache_dir {
                             args.extend(["--cache-dir".into(), cd]);
                         }
@@ -3817,7 +3974,7 @@ fn run_full(argv: &[String]) -> i32 {
                         deps: vec![tname],
                         heavy: true,
                         lake: true,
-                        run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs)),
+                        run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs, replay)),
                     });
                 }
             }
@@ -3926,7 +4083,7 @@ fn run_full(argv: &[String]) -> i32 {
                     deps: vec![kind.to_string()],
                     heavy: true,
                     lake: true,
-                    run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs)),
+                    run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs, replay)),
                 });
             }
         }
@@ -4841,5 +4998,66 @@ mod tests {
         assert_eq!(heavy_concurrency_cap_with(12, 8, None, Some(16 * G)), 8);
         assert_eq!(heavy_concurrency_cap_with(12, 0, Some(6), Some(16 * G)), 6);
         assert_eq!(heavy_concurrency_cap_with(2, 0, None, Some(44 * G)), 2);
+    }
+
+    #[test]
+    fn verify_lake_log_and_shards_catches_missing_audit_and_backtick_sorry() {
+        let dir = std::env::temp_dir().join(format!("klaw_lake_gate_rs_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let shards = dir.join("KLawC").join("Shards");
+        fs::create_dir_all(&shards).unwrap();
+        fs::write(shards.join("S000.lean"), "import KLawC.Core\n#audit_axioms\n").unwrap();
+        fs::write(shards.join("S001.lean"), "import KLawC.Core\n#audit_axioms\n").unwrap();
+
+        let clean_log = b"info: KLawC/Shards/S000.lean:10:0: axiom audit ok: 120 declarations\n\
+                          info: KLawC/Shards/S001.lean:8:0: axiom audit ok: 95 declarations\n\
+                          Build completed successfully (42 jobs).\n";
+        assert!(verify_lake_log_and_shards(&dir, clean_log).is_ok());
+
+        // 샤드 하나라도 감사 ok 가 빠지면 실패해야 한다
+        let missing_shard_log = b"info: KLawC/Shards/S000.lean:10:0: axiom audit ok: 120 declarations\n\
+                                  Build completed successfully (42 jobs).\n";
+        assert!(
+            verify_lake_log_and_shards(&dir, missing_shard_log)
+                .unwrap_err()
+                .contains("S001.lean")
+        );
+
+        // Lean 4.35 백틱 `sorry` 경고가 있으면 실패해야 한다
+        let sorry_log = b"warning: KLawC/Checks/C0000.lean:4:2: declaration uses `sorry`\n\
+                          info: KLawC/Shards/S000.lean:10:0: axiom audit ok: 120 declarations\n\
+                          info: KLawC/Shards/S001.lean:8:0: axiom audit ok: 95 declarations\n\
+                          Build completed successfully (42 jobs).\n";
+        assert!(
+            verify_lake_log_and_shards(&dir, sorry_log)
+                .unwrap_err()
+                .contains("sorry")
+        );
+
+        // error: 줄이 있으면 실패해야 한다
+        let err_log = b"KLawC/Periods.lean:3:8: error: expected ':'\n\
+                        info: KLawC/Shards/S000.lean:10:0: axiom audit ok: 120 declarations\n\
+                        info: KLawC/Shards/S001.lean:8:0: axiom audit ok: 95 declarations\n\
+                        Build completed successfully (42 jobs).\n";
+        assert!(verify_lake_log_and_shards(&dir, err_log).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_summary_object_keeps_treaty_catalog_max_and_sums_cites() {
+        let mut dst = serde_json::from_value::<Map<String, Value>>(json!({
+            "treaties": {"treaties": 3500, "treaties_with_articles": 2100, "cites": 4, "live": 3}
+        }))
+        .unwrap();
+        let src = serde_json::from_value::<Map<String, Value>>(json!({
+            "treaties": {"treaties": 3500, "treaties_with_articles": 2100, "cites": 6, "live": 5}
+        }))
+        .unwrap();
+        merge_summary_object(&mut dst, &src);
+        assert_eq!(dst["treaties"]["treaties"], json!(3500));
+        assert_eq!(dst["treaties"]["treaties_with_articles"], json!(2100));
+        assert_eq!(dst["treaties"]["cites"], json!(10));
+        assert_eq!(dst["treaties"]["live"], json!(8));
     }
 }
