@@ -84,6 +84,21 @@
 
     setp.lt.u32 %p1, %r2, %r3; // active_sent
 
+    setp.gt.u32 %p2, %r6, 64;
+    setp.gt.u32 %p3, %r7, 256;
+    or.pred %p2, %p2, %p3;
+    setp.gt.u32 %p3, %r4, 63;
+    or.pred %p2, %p2, %p3;
+    @!%p2 bra E_BOUNDS_OK;
+    setp.eq.u32 %p3, %r1, 0;
+    and.pred %p3, %p1, %p3;
+    @!%p3 bra E_EXIT;
+    mul.wide.u32 %rd20, %r2, 4;
+    add.u64 %rd20, %rd14, %rd20;
+    st.global.u32 [%rd20], 0xFFFFFFFF;
+    bra E_EXIT;
+E_BOUNDS_OK:
+
     // 1. Load packed grammar table into shared memory: for (i = tid; i < 256; i += 64)
     mov.u32 %r20, %r1;
 E_LOAD_GRAM:
@@ -929,6 +944,19 @@ E_EXIT:
     ld.global.u32 %r6, [%rd5 + 12]; // flags
 
     setp.lt.u32 %p1, %r2, %r3; // active_item
+
+    setp.gt.u32 %p2, %r4, 64;
+    setp.gt.u32 %p3, %r5, 2080;
+    or.pred %p2, %p2, %p3;
+    @!%p2 bra C_BOUNDS_OK;
+    setp.eq.u32 %p3, %r1, 0;
+    and.pred %p3, %p1, %p3;
+    @!%p3 bra C_EXIT;
+    mul.wide.u32 %rd10, %r2, 4;
+    add.u64 %rd10, %rd8, %rd10;
+    st.global.u32 [%rd10], 0xFFFFFFFF;
+    bra C_EXIT;
+C_BOUNDS_OK:
 
     setp.eq.u32 %p2, %r1, 0;
     @!%p2 bra C_LEN_BAR;

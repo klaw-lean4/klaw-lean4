@@ -107,6 +107,20 @@ fn load_lib_path(path: &Path) -> Option<Library> {
     }
 }
 
+fn load_helper_lib_path(path: &Path) -> Option<Library> {
+    #[cfg(unix)]
+    {
+        use libloading::os::unix::{Library as UnixLibrary, RTLD_GLOBAL, RTLD_NOW};
+        unsafe { UnixLibrary::open(Some(path), RTLD_NOW | RTLD_GLOBAL) }
+            .ok()
+            .map(Library::from)
+    }
+    #[cfg(not(unix))]
+    {
+        load_lib_path(path)
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn register_windows_dll_dir(dir: &Path) {
     use std::os::windows::ffi::OsStrExt;
@@ -261,7 +275,7 @@ fn open_hip_and_rtc_libs() -> Option<(Library, Library, Vec<Library>)> {
             for hn in helper_names {
                 let hp = dir.join(hn);
                 if hp.is_file() {
-                    if let Some(h) = load_lib_path(&hp) {
+                    if let Some(h) = load_helper_lib_path(&hp) {
                         helpers.push(h);
                     }
                 }

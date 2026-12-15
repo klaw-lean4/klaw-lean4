@@ -189,7 +189,9 @@ fn dispatch_cyk_bucket(
         };
 
         for (ii, us) in chunk.iter().enumerate() {
-            if ok_flags[ii] == 0 {
+            if ok_flags[ii] == u32::MAX {
+                out.push((gram_only(us), CykBackend::CpuFallback));
+            } else if ok_flags[ii] == 0 {
                 // GPU 비트-차트 CYK 가 Np 유도 불가를 증명한 항목은 트리 할당 없이 즉시 반환
                 out.push((
                     Res {

@@ -560,6 +560,16 @@ fn dispatch_gpu_bucket(
 
         for (si, lat) in chunk.iter().enumerate() {
             let m = meta_u32[si];
+            if m == u32::MAX {
+                all_out.push(cpu_parse_one(
+                    g,
+                    lat,
+                    start,
+                    prune,
+                    EarleyBackend::CpuFallback,
+                )?);
+                continue;
+            }
             let parsed = (m & 1) != 0;
             let best_prefix = ((m >> 8) & 0xff) as usize;
             if !parsed {

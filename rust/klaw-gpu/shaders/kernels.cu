@@ -109,6 +109,13 @@ extern "C" __global__ void earley_main(
 
     const bool active_sent = s_idx < p_num_sentences;
 
+    if (p_num_syms > 64u || p_num_rules > 256u || p_bucket_max_len > 63u) {
+        if (active_sent && tid == 0u) {
+            out_meta[s_idx] = 0xFFFFFFFFu;
+        }
+        return;
+    }
+
     for (u32 i = tid; i < 256u; i += 64u) {
         wg_rule_meta0[i] = gram_buf[i * 2u];
         wg_rule_meta1[i] = gram_buf[i * 2u + 1u];
@@ -462,6 +469,13 @@ extern "C" __global__ void cyk_main(
     const u32 p_flags = params[3];
 
     const bool active_item = item_idx < p_num_items;
+
+    if (p_bucket_max_len > 64u || p_cells_per_item > 2080u) {
+        if (active_item && tid == 0u) {
+            out_ok[item_idx] = 0xFFFFFFFFu;
+        }
+        return;
+    }
 
     if (tid == 0u) {
         wg_len = active_item ? in_lens[item_idx] : 0u;
