@@ -358,7 +358,7 @@ fn build_index(chapters: &BTreeMap<String, Vec<Chapter>>) -> Value {
         s2c.insert(k, json!(v));
     }
 
-    json!({
+    sort_json_keys(json!({
         "schema": 1,
         "about": "docs/guide 장(章) 색인. klaw-tools guide-check --write 가 각 장의 머리말에서 만든다. 손으로 고치지 말 것.",
         "how_to_use": [
@@ -370,7 +370,24 @@ fn build_index(chapters: &BTreeMap<String, Vec<Chapter>>) -> Value {
         "pdf_build_cmd": "rust/target/release/klaw-tools guide-build",
         "chapters": out,
         "source_to_chapters": Value::Object(s2c),
-    })
+    }))
+}
+
+fn sort_json_keys(v: Value) -> Value {
+    match v {
+        Value::Object(m) => {
+            let mut entries: Vec<(String, Value)> =
+                m.into_iter().map(|(k, val)| (k, sort_json_keys(val))).collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut out = Map::new();
+            for (k, val) in entries {
+                out.insert(k, val);
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.into_iter().map(sort_json_keys).collect()),
+        other => other,
+    }
 }
 
 fn build_toc(index: &Value) -> String {

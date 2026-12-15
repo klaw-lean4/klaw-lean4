@@ -3,6 +3,11 @@
 새 기록은 맨 위에 씁니다. 형식: `- [장 id] 무엇을 왜 고쳤는지 (#이슈)`.
 Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
+## 2026-12-15
+
+- [문장을 읽는 법·등급과 출력·빠른 시작(한·영) / sentence layer, grades and outputs, quickstart] 삭제된 Python 보조 스크립트(`scripts/propose_norm_rules.py`, `scripts/render_review.py`, `scripts/guide_check.py`, `scripts/guide_build.py`) 참조와 실행 명령을 `klaw-tools` 하위 명령(`propose-norm-rules`, `render-review`, `guide-check`, `guide-build`) 기준으로 갱신했습니다. (#430)
+- [sentence layer, grades and outputs, quickstart] Updated source references and CLI examples from removed Python helper scripts to `klaw-tools` subcommands (`propose-norm-rules`, `render-review`, `guide-check`, `guide-build`). (#430)
+
 ## 2026-12-13
 
 - [구조 검사(한·영) / structure checks] 헌재 대조가 주문만 문장별로 읽고, 「」 없는 법령명·구판·일부 위헌·항호 삭제·조문참고자료 표지를 다루도록 바뀐 것을 적었습니다. (#208, #209)

@@ -1,6 +1,6 @@
 // 결정적 비트-차트 Earley 인식기 커널 (#456 Track GPU-B).
 // - 순수 u32 비트마스크 연산만 수행 (부동소수점 0건, 동적 원자적 큐 삽입 0건).
-// - 1 워크그룹(64 스레드) = 1 문장, 스레드 tid(0..63)가 원점 org = tid 의 차트 슬라이스(14 x u32 = 448 dots)를 독점 소유.
+// - 1 워크그룹(64 스레드) = 1 문장, 스레드 tid(0..63)가 원점 org = tid 의 차트 슬라이스(18 x u32 = 576 dots)를 독점 소유.
 
 struct EarleyParams {
     num_sentences: u32,
@@ -29,7 +29,7 @@ struct EarleyParams {
 @group(0) @binding(5) var<storage, read_write> out_chart: array<u32>;
 @group(0) @binding(6) var<storage, read_write> out_completed: array<u32>;
 
-const WORDS_PER_CELL: u32 = 14u;
+const WORDS_PER_CELL: u32 = 18u;
 
 var<workgroup> wg_rule_meta0: array<u32, 256>;
 var<workgroup> wg_rule_meta1: array<u32, 256>;
@@ -50,8 +50,7 @@ var<workgroup> wg_new_comp_hi: array<u32, 64>;
 var<workgroup> wg_want_lo: array<u32, 64>;
 var<workgroup> wg_want_hi: array<u32, 64>;
 
-var<workgroup> wg_chart_k: array<u32, 896>;
-var<workgroup> wg_next_k: array<u32, 896>;
+var<workgroup> wg_chart_k: array<u32, 1152>;
 
 var<workgroup> wg_pred_lo: u32;
 var<workgroup> wg_pred_hi: u32;
@@ -93,12 +92,6 @@ fn chart_set_bit(org: u32, bit: u32) -> bool {
     return false;
 }
 
-fn next_set_bit(org: u32, bit: u32) {
-    let idx = org * WORDS_PER_CELL + (bit >> 5u);
-    let m = 1u << (bit & 31u);
-    wg_next_k[idx] = wg_next_k[idx] | m;
-}
-
 @compute @workgroup_size(64, 1, 1)
 fn earley_main(
     @builtin(local_invocation_id) lid: vec3<u32>,
@@ -120,7 +113,6 @@ fn earley_main(
 
     for (var w: u32 = 0u; w < WORDS_PER_CELL; w = w + 1u) {
         wg_chart_k[tid * WORDS_PER_CELL + w] = 0u;
-        wg_next_k[tid * WORDS_PER_CELL + w] = 0u;
     }
 
     if (tid == 0u) {
@@ -384,8 +376,9 @@ fn earley_main(
 
         // 단말 스캔: k -> k + 1
         if (k < n) {
+            var next_k: array<u32, 18>;
             for (var w: u32 = 0u; w < WORDS_PER_CELL; w = w + 1u) {
-                wg_next_k[tid * WORDS_PER_CELL + w] = 0u;
+                next_k[w] = 0u;
             }
             if (active_sent && tid <= k) {
                 let p_lo = wg_pos_lo[k];
@@ -399,7 +392,8 @@ fn earley_main(
                         if (chart_has_bit(tid, dot_off + dot)) {
                             let sym = (rhs_pack >> (dot * 6u)) & 63u;
                             if (!mask_has(params.nonterm_lo, params.nonterm_hi, sym) && mask_has(p_lo, p_hi, sym)) {
-                                next_set_bit(tid, dot_off + dot + 1u);
+                                let nb = dot_off + dot + 1u;
+                                next_k[nb >> 5u] = next_k[nb >> 5u] | (1u << (nb & 31u));
                             }
                         }
                     }
@@ -407,7 +401,7 @@ fn earley_main(
             }
             workgroupBarrier();
             for (var w: u32 = 0u; w < WORDS_PER_CELL; w = w + 1u) {
-                wg_chart_k[tid * WORDS_PER_CELL + w] = wg_next_k[tid * WORDS_PER_CELL + w];
+                wg_chart_k[tid * WORDS_PER_CELL + w] = next_k[w];
             }
             workgroupBarrier();
         }

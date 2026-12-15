@@ -133,9 +133,11 @@ pub fn small_int(s: &str) -> i64 {
     s.chars().fold(0i64, |acc, c| acc * 10 + decimal_value(c).expect("decimal") as i64)
 }
 
-/// `re.sub(r"\D", "", s)`
+/// `re.sub(r"\D", "", s)` (유니코드 십진 숫자는 ASCII `'0'..'9'` 로 정규화)
 pub fn digits_only(s: &str) -> String {
-    s.chars().filter(|&c| is_decimal(c)).collect()
+    s.chars()
+        .filter_map(|c| decimal_value(c).and_then(|d| char::from_digit(d, 10)))
+        .collect()
 }
 
 /// 글자 수 (`len(str)`)

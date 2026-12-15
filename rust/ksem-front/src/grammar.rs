@@ -11,13 +11,17 @@ pub static SENT_EARLEY_NS: AtomicU64 = AtomicU64::new(0);
 pub static KBEST_EVAL_NS: AtomicU64 = AtomicU64::new(0);
 
 // ================================================================ 5. lex-word
-pub const PARTICLES: &[(&str, &str)] = &[("에서는", "DAT"), ("에게는", "DAT"), ("으로는", "INS"), ("에서도", "DAT"), ("으로부터", "DAT"),
-    ("로부터", "DAT"), ("에게서", "DAT"), ("으로서", "INS"), ("으로써", "INS"), ("든지", "TOP"), ("이든지", "TOP"),
-    ("에게", "DAT"), ("에서", "DAT"), ("까지", "DAT"), ("부터", "DAT"), ("에는", "DAT"), ("에도", "DAT"),
+pub const PARTICLES: &[(&str, &str)] = &[
+    ("으로부터는", "FROM"), ("으로부터도", "FROM"), ("로부터는", "FROM"), ("로부터도", "FROM"),
+    ("에서는", "DAT"), ("에게는", "DAT"), ("으로는", "INS"), ("에서도", "DAT"), ("으로부터", "FROM"),
+    ("로부터", "FROM"), ("에게서", "DAT"), ("으로서", "INS"), ("으로써", "INS"), ("든지", "TOP"), ("이든지", "TOP"),
+    ("까지는", "UNTIL"), ("까지도", "UNTIL"), ("까지만", "UNTIL"), ("부터는", "FROM"), ("부터도", "FROM"),
+    ("에게", "DAT"), ("에서", "DAT"), ("까지", "UNTIL"), ("부터", "FROM"), ("에는", "DAT"), ("에도", "DAT"),
     ("에만", "DAT"), ("으로", "INS"), ("로서", "INS"), ("로써", "INS"), ("로는", "INS"), ("이나", "CONJNO"),
     ("이든", "CONJNO"), ("의", "GEN"), ("을", "OBJ"), ("를", "OBJ"), ("은", "TOP"), ("는", "TOP"), ("도", "TOP"),
     ("만", "TOP"), ("이", "NOM"), ("가", "NOM"), ("에", "DAT"), ("로", "INS"), ("와", "CONJN"), ("과", "CONJN"),
-    ("나", "CONJNO")];
+    ("나", "CONJNO"),
+];
 
 #[inline]
 pub fn batchim(ch: char) -> i32 {
@@ -41,16 +45,22 @@ fn is_noun_na(w: &str) -> bool {
 }
 
 #[inline]
+fn is_atomic_noun(w: &str) -> bool {
+    matches!(w, "이상" | "이하" | "초과" | "미만" | "중과" | "결과" | "경과")
+}
+
+#[inline]
 fn is_convw_exact(w: &str) -> bool {
     matches!(
         w,
         "따라" | "의하여" | "관하여" | "대하여" | "위하여" | "통하여" | "거쳐" | "갈음하여"
-            | "포함하여" | "따라서" | "없이" | "이내에" | "협의하여" | "받아" | "얻어"
-            | "의거하여" | "기초하여" | "근거하여" | "이외에" | "외에" | "내에" | "후에"
-            | "전에" | "전까지" | "이후에" | "동안" | "동안에" | "사이에" | "범위에서"
-            | "범위에서는" | "한하여" | "한정하여" | "비추어" | "불과하고" | "대해서는"
-            | "대하여는" | "관하여는" | "관해서는" | "의하여는" | "따라서는" | "있어서는"
-            | "있어서" | "벗어나" | "지나"
+            | "포함하여" | "따라서" | "없이" | "관계없이" | "상관없이" | "관련하여는"
+            | "관련하여서는" | "관련해서" | "관련해서는" | "이내에" | "협의하여" | "받아"
+            | "얻어" | "의거하여" | "기초하여" | "근거하여" | "이외에" | "외에" | "내에"
+            | "후에" | "전에" | "전까지" | "이후에" | "동안" | "동안에" | "사이에"
+            | "범위에서" | "범위에서는" | "한하여" | "한정하여" | "비추어" | "불과하고"
+            | "대해서는" | "대하여는" | "관하여는" | "관해서는" | "의하여는" | "따라서는"
+            | "있어서는" | "있어서" | "벗어나" | "지나"
     )
 }
 
@@ -58,12 +68,12 @@ fn is_convw_exact(w: &str) -> bool {
 fn is_advw_exact(w: &str) -> bool {
     matches!(
         w,
-        "즉시" | "미리" | "지체" | "함께" | "별도로" | "따로" | "직접" | "다시" | "각각"
-            | "모두" | "같이" | "매년" | "매월" | "매일" | "지체없이" | "지체 없이"
-            | "반드시" | "우선" | "우선적으로" | "최대한" | "성실히" | "공정하게" | "신속히"
-            | "신속하게" | "또한" | "다만" | "이미" | "계속" | "계속하여" | "특히" | "항상"
-            | "수시로" | "정기적으로" | "적극" | "적극적으로" | "서로" | "상호" | "언제나"
-            | "그러나" | "그러므로"
+        "즉시" | "미리" | "지체" | "함께" | "더불어" | "아울러" | "나란히" | "달리"
+            | "별도로" | "따로" | "직접" | "다시" | "각각" | "모두" | "같이" | "매년"
+            | "매월" | "매일" | "지체없이" | "지체 없이" | "반드시" | "우선" | "우선적으로"
+            | "최대한" | "성실히" | "공정하게" | "신속히" | "신속하게" | "또한" | "다만"
+            | "이미" | "계속" | "계속하여" | "특히" | "항상" | "수시로" | "정기적으로"
+            | "적극" | "적극적으로" | "서로" | "상호" | "언제나" | "그러나" | "그러므로"
     )
 }
 
@@ -197,6 +207,21 @@ fn matches_tag_adnw(w: &str) -> bool {
 }
 
 #[inline]
+fn matches_tag_na_adnw(w: &str) -> bool {
+    let Some(stem) = w.strip_suffix("나는").or_else(|| w.strip_suffix("나던")) else {
+        return false;
+    };
+    matches!(
+        stem,
+        "끝" | "지" | "어긋" | "만" | "나타" | "드러" | "일어" | "벗어" | "태어" | "늘어"
+            | "불어" | "살아" | "깨어" | "피어" | "솟아" | "생겨" | "물러" | "밀려" | "끌려"
+            | "쫓겨" | "빠져" | "흘러" | "새어" | "배어" | "묻어" | "튀어" | "번져" | "퍼져"
+            | "거듭" | "생각" | "기억" | "고장" | "사고" | "바닥" | "조각" | "빛" | "소리"
+            | "냄새"
+    )
+}
+
+#[inline]
 fn is_quote_close(c: char) -> bool {
     matches!(
         c,
@@ -237,7 +262,11 @@ pub fn compute_tags(w: &str) -> Vec<(&'static str, String)> {
     if is_conjw(w) {
         return one("CONJW", w);
     }
-    if is_noun_na(w) {
+    if is_noun_na(w) || is_atomic_noun(w) {
+        return one("N", w);
+    }
+    let box_stripped = w.trim_matches(['│', '┌', '┐', '└', '┘', '├', '┤', '┬', '┴', '┼', '─']);
+    if box_stripped != w && is_atomic_noun(box_stripped) {
         return one("N", w);
     }
     if is_convw_exact(w) {
@@ -258,6 +287,9 @@ pub fn compute_tags(w: &str) -> Vec<(&'static str, String)> {
     if matches!(w, "전" | "기타" | "아래" | "위" | "이" | "그" | "본") {
         return vec![("DET", w.to_string()), ("N", w.to_string())];
     }
+    if matches!(w, "같은" | "다른") {
+        return vec![("ADNW", w.to_string()), ("DET", w.to_string())];
+    }
     if is_detw_exact(w) {
         return one("DET", w);
     }
@@ -276,17 +308,22 @@ pub fn compute_tags(w: &str) -> Vec<(&'static str, String)> {
     if matches_tag_convw(w) {
         return one("CONVW", w);
     }
-    if matches_tag_adnw(w) || matches_tag_quote_adnw(w) {
+    if matches_tag_adnw(w) || matches_tag_na_adnw(w) || matches_tag_quote_adnw(w) {
         return one("ADNW", w);
     }
     for &(suf, tag) in PARTICLES {
         if w.len() > suf.len() && w.ends_with(suf) {
             let stem = &w[..w.len() - suf.len()];
             let stem_last = stem.chars().next_back().unwrap();
+            let stem_b = batchim(stem_last);
+            // 받침 없는 한글 어간 뒤에는 조사 '과'가, 받침 있는 한글 어간 뒤에는 조사 '와'가 결합할 수 없다 (#441).
+            if (suf == "과" && stem_b == 0) || (suf == "와" && stem_b > 0) {
+                continue;
+            }
             if (suf == "은" || suf == "는") && is_verb_end(stem_last) && !stem.ends_with('⟧') {
                 return one("ADNW", w);
             }
-            if suf == "은" && batchim(stem_last) == 0 {
+            if suf == "은" && stem_b == 0 {
                 return one("ADNW", w);
             }
             return if is_ambig_suf(suf) {
@@ -314,7 +351,9 @@ pub fn compute_tags(w: &str) -> Vec<(&'static str, String)> {
 }
 
 // ================================================================ 6. 문법 (CFG)
-pub const CASES: &[&str] = &["TOP", "NOM", "OBJ", "DAT", "INS", "GEN", "CONJN", "CONJNO", "CONDW", "B"];
+pub const CASES: &[&str] = &[
+    "TOP", "NOM", "OBJ", "DAT", "FROM", "UNTIL", "INS", "GEN", "CONJN", "COM", "CONJNO", "CONDW", "B",
+];
 
 pub struct Rl {
     pub lhs: String,
@@ -344,6 +383,10 @@ fn rules() -> Vec<Rl> {
     r("NP_GEN", &["NP_DAT_H", "CONJW", "NP_GEN"], "np_conj");
     r("NP_OBJ", &["NP_DAT_H", "CONJW", "NP_OBJ"], "np_conj");
     r("NP_B", &["NP_DAT_H", "CONJW", "NP_B"], "np_conj");
+    r("NP_GEN", &["NP_UNTIL_H", "CONJW", "NP_GEN"], "np_until_conj");
+    r("NP_OBJ", &["NP_UNTIL_H", "CONJW", "NP_OBJ"], "np_until_conj");
+    r("NP_B", &["NP_UNTIL_H", "CONJW", "NP_B"], "np_until_conj");
+    r("NP_UNTIL", &["NP_FROM_H", "CONJW", "NP_UNTIL"], "np_from_conj");
     r("Pre", &[], "empty");
     r("Pre", &["Pre", "NP_GEN"], "pre_gen");
     r("Pre", &["Pre", "RelCl"], "pre_rel");
@@ -353,17 +396,20 @@ fn rules() -> Vec<Rl> {
     r("RelCl", &["Args", "ADNW"], "relcl");
     r("Args", &[], "empty");
     r("Args", &["Args", "Arg"], "cons");
-    for c in ["OBJ", "DAT", "INS", "NOM", "B"] {
+    for c in ["OBJ", "DAT", "FROM", "UNTIL", "INS", "NOM", "B"] {
         r("Arg", &[&format!("NP_{c}")], &format!("arg_{c}"));
     }
     r("Arg", &["Adv"], "id");
     r("Arg", &["ADVW"], "advw");
     r("Arg", &["NP_CONJN"], "arg_COM");
+    r("Arg", &["NP_COM"], "arg_COM");
     r("Adv0", &["Args", "CONVW"], "adv");
     r("Adv0", &["RelCl", "CONVW"], "adv_rel");
     r("Adv0", &["ADVW"], "advw");
+    r("Adv0", &["NP_COM", "ADVW"], "adv_com");
     r("Adv", &["Args", "CONVW"], "adv");
     r("Adv", &["RelCl", "CONVW"], "adv_rel");
+    r("Adv", &["NP_COM", "ADVW"], "adv_com");
     r("Adv", &["Adv0", "CONJW", "Adv"], "adv_conj");
     r("Adv", &["Adv0", "CONJW", "ADVW"], "adv_conj");
     r("Adv", &["Adv0", "CONJW", "RelCl"], "adv_conj");
@@ -383,9 +429,12 @@ fn rules() -> Vec<Rl> {
     r("Elem", &["NP_NOM"], "nom");
     r("Elem", &["NP_OBJ"], "obj");
     r("Elem", &["NP_DAT"], "dat");
+    r("Elem", &["NP_FROM"], "from");
+    r("Elem", &["NP_UNTIL"], "until");
     r("Elem", &["NP_INS"], "ins");
     r("Elem", &["NP_B"], "bare");
     r("Elem", &["NP_CONJN"], "com");
+    r("Elem", &["NP_COM"], "com");
     r("Elem", &["Cond"], "id_elem");
     r("Elem", &["Exc"], "id_elem");
     r("Elem", &["Adv"], "adv_elem");
@@ -434,6 +483,8 @@ pub const OP_ADV_DAT_R: u8 = 20;
 pub const OP_ADV_DAT_INS: u8 = 21;
 pub const OP_ADV_INS_DAT: u8 = 22;
 pub const OP_ID2: u8 = 23;
+pub const OP_ADV_COM: u8 = 24;
+pub const OP_NP_JOSA_CONJ: u8 = 25;
 
 fn sem_op_and_tag(name: &str) -> (u8, Option<String>) {
     match name {
@@ -442,7 +493,9 @@ fn sem_op_and_tag(name: &str) -> (u8, Option<String>) {
         "sentence_conjw" => (OP_ID2, None),
         _ if name.starts_with("arg_") => (OP_TAG1, Some(name[4..].to_string())),
         "advw" | "advw_elem" | "relcl_elem" => (OP_TAG1, Some("ADV".into())),
-        "subj" | "nom" | "obj" | "dat" | "ins" | "bare" | "com" | "cond" => (OP_TAG1, Some(name.to_uppercase())),
+        "subj" | "nom" | "obj" | "dat" | "from" | "until" | "ins" | "bare" | "com" | "cond" => {
+            (OP_TAG1, Some(name.to_uppercase()))
+        }
         _ if name.starts_with("item_") => (OP_TAG1, Some(name.to_string())),
         "np_conj2" => (OP_TAG2, Some("and".into())),
         "np_conj2o" => (OP_TAG2, Some("or".into())),
@@ -452,6 +505,8 @@ fn sem_op_and_tag(name: &str) -> (u8, Option<String>) {
         "pre_adn" | "pre_n" => (OP_PRE_TAG, Some("adn".into())),
         "np_head" => (OP_NP_HEAD, None),
         "np_conj" => (OP_NP_CONJ, None),
+        "np_until_conj" => (OP_NP_JOSA_CONJ, Some("까지".into())),
+        "np_from_conj" => (OP_NP_JOSA_CONJ, Some("부터".into())),
         "relcl" => (OP_RELCL, None),
         "adv" => (OP_ADV, None),
         "condv" => (OP_CONDV, None),
@@ -467,6 +522,7 @@ fn sem_op_and_tag(name: &str) -> (u8, Option<String>) {
         "adv_ins_dat" => (OP_ADV_INS_DAT, None),
         "cond_conj" => (OP_COND_CONJ, None),
         "adv_np_l" => (OP_ADV_NP_L, None),
+        "adv_com" => (OP_ADV_COM, None),
         _ => panic!("의미 함수 없음: {name}"),
     }
 }
@@ -474,8 +530,9 @@ fn sem_op_and_tag(name: &str) -> (u8, Option<String>) {
 fn rule_cost(sem: &str) -> i32 {
     match sem {
         "bare" | "relcl_elem" => 2,
-        "advw_elem" | "subj" | "nom" | "obj" | "dat" | "ins" | "com" | "adv_elem" | "id_elem" | "arg_B" | "cond_conj"
-        | "adv_np_l" | "adv_dat_l" | "adv_dat_r" | "adv_dat_ins" | "adv_ins_dat" => 1,
+        "advw_elem" | "subj" | "nom" | "obj" | "dat" | "from" | "until" | "ins" | "com" | "adv_elem"
+        | "id_elem" | "arg_B" | "cond_conj" | "adv_np_l" | "adv_dat_l" | "adv_dat_r" | "adv_dat_ins"
+        | "adv_ins_dat" => 1,
         _ => 0,
     }
 }
@@ -497,7 +554,9 @@ fn build() -> Tables {
     let nonterm: BTreeSet<&str> = g.iter().map(|r| r.lhs.as_str()).collect();
     let mut terms: BTreeSet<&str> = g.iter().flat_map(|r| r.rhs.iter().map(|x| x.as_str())).filter(|x| !nonterm.contains(x)).collect();
     terms.extend(PARTICLES.iter().map(|p| p.1));
-    terms.extend(["CONJW", "N", "CONVW", "ADVW", "ADNW", "DET", "EXCW", "CONDW", "CONDV"]);
+    terms.extend([
+        "CONJW", "N", "CONVW", "ADVW", "ADNW", "DET", "EXCW", "CONDW", "CONDV", "FROM", "UNTIL", "COM",
+    ]);
     let all: Vec<&str> = terms.iter().chain(nonterm.iter()).copied().collect();
     let sym_id: HashMap<String, usize> = all.iter().enumerate().map(|(i, s)| (s.to_string(), i)).collect();
     // NULLABLE 고정점
@@ -551,14 +610,16 @@ mod tests {
 
     const CONJW_REF: &[&str] = &["및", "또는", "그리고", "혹은", "내지", "및/또는", "또한"];
     const NOUN_NA_REF: &[&str] = &["하나", "어느하나", "이와"];
+    const ATOMIC_NOUNS_REF: &[&str] = &["이상", "이하", "초과", "미만", "중과", "결과", "경과"];
     const CONVW_REF: &[&str] = &[
         "따라", "의하여", "관하여", "대하여", "위하여", "통하여", "거쳐", "갈음하여", "포함하여", "따라서", "없이",
+        "관계없이", "상관없이", "관련하여는", "관련하여서는", "관련해서", "관련해서는",
         "이내에", "협의하여", "받아", "얻어", "의거하여", "기초하여", "근거하여", "이외에", "외에", "내에", "후에", "전에",
         "전까지", "이후에", "동안", "동안에", "사이에", "범위에서", "범위에서는", "한하여", "한정하여", "비추어", "불과하고",
         "대해서는", "대하여는", "관하여는", "관해서는", "의하여는", "따라서는", "있어서는", "있어서", "벗어나", "지나",
     ];
     const ADVW_REF: &[&str] = &[
-        "즉시", "미리", "지체", "함께", "별도로", "따로", "직접", "다시", "각각", "모두", "같이", "매년", "매월", "매일",
+        "즉시", "미리", "지체", "함께", "더불어", "아울러", "나란히", "달리", "별도로", "따로", "직접", "다시", "각각", "모두", "같이", "매년", "매월", "매일",
         "지체없이", "지체 없이", "반드시", "우선", "우선적으로", "최대한", "성실히", "공정하게", "신속히", "신속하게", "또한",
         "다만", "다시", "이미", "계속", "계속하여", "특히", "항상", "수시로", "정기적으로", "적극", "적극적으로", "서로", "상호",
         "언제나", "그러나", "그러므로",
@@ -576,6 +637,9 @@ mod tests {
     static TAG_CONDV_RX_REF: LazyLock<Regex> = LazyLock::new(|| re(r"(?:하면|되면|있으면|없으면|으면|이면|거든|려면|아니하면|않으면)$"));
     static TAG_CONVW_RX_REF: LazyLock<Regex> = LazyLock::new(|| re(r"(?:하여|되어|하여서|하고서|하며|하면서|되며|도록|하게|되게|함으로써|하지\s*아니하고|(?<![선증근퇴제철전검논관구탈과동])거나)$"));
     static TAG_ADNW_RX_REF: LazyLock<Regex> = LazyLock::new(|| re(r"(?:하려는|되려는|으려는|하는|되는|있는|없는|받는|않는|아니하는|하던|되던|된|될|하였던|아니한|않은)$"));
+    static TAG_NA_ADNW_RX_REF: LazyLock<Regex> = LazyLock::new(|| re(
+        r"^(?:끝|지|어긋|만|나타|드러|일어|벗어|태어|늘어|불어|살아|깨어|피어|솟아|생겨|물러|밀려|끌려|쫓겨|빠져|흘러|새어|배어|묻어|튀어|번져|퍼져|거듭|생각|기억|고장|사고|바닥|조각|빛|소리|냄새)(?:나는|나던)$"
+    ));
     static TAG_QUOTE_ADNW_RX_REF: LazyLock<Regex> = LazyLock::new(|| re("[\"\u{201d}\u{2019}'」』⟩〉》»⟧](?:이라는|라는)$"));
     static TAG_HAN_RX_REF: LazyLock<Regex> = LazyLock::new(|| re(r"(?:한|인|던)$"));
     static TAG_CONV_SHORT_RX_REF: LazyLock<Regex> = LazyLock::new(|| re(r"(?:여|어|아|게|고|며)$"));
@@ -585,7 +649,11 @@ mod tests {
             return vec![("ADVW", w.to_string()), ("CONJW", w.to_string())];
         }
         if CONJW_REF.contains(&w) { return one("CONJW", w); }
-        if NOUN_NA_REF.contains(&w) { return one("N", w); }
+        if NOUN_NA_REF.contains(&w) || ATOMIC_NOUNS_REF.contains(&w) { return one("N", w); }
+        let box_stripped = w.trim_matches(['│', '┌', '┐', '└', '┘', '├', '┤', '┬', '┴', '┼', '─']);
+        if box_stripped != w && ATOMIC_NOUNS_REF.contains(&box_stripped) {
+            return one("N", w);
+        }
         if CONVW_REF.contains(&w) { return one("CONVW", w); }
         if ADVW_REF.contains(&w) { return one("ADVW", w); }
         if w == "한" { return vec![("ADNW", w.to_string()), ("N", w.to_string())]; }
@@ -593,6 +661,9 @@ mod tests {
         if w == "각" { return vec![("ADVW", w.to_string()), ("DET", w.to_string())]; }
         if matches!(w, "전" | "기타" | "아래" | "위" | "이" | "그" | "본") {
             return vec![("DET", w.to_string()), ("N", w.to_string())];
+        }
+        if matches!(w, "같은" | "다른") {
+            return vec![("ADNW", w.to_string()), ("DET", w.to_string())];
         }
         if DETW_REF.contains(&w) { return one("DET", w); }
         if ADNW_REF.contains(&w) { return one("ADNW", w); }
@@ -602,7 +673,10 @@ mod tests {
         }
         if py::is_match(&TAG_CONDV_RX_REF, w) { return one("CONDV", w); }
         if py::is_match(&TAG_CONVW_RX_REF, w) { return one("CONVW", w); }
-        if py::is_match(&TAG_ADNW_RX_REF, w) || py::is_match(&TAG_QUOTE_ADNW_RX_REF, w) {
+        if py::is_match(&TAG_ADNW_RX_REF, w)
+            || py::is_match(&TAG_NA_ADNW_RX_REF, w)
+            || py::is_match(&TAG_QUOTE_ADNW_RX_REF, w)
+        {
             return one("ADNW", w);
         }
         let mut out: BTreeSet<(&'static str, String)> = BTreeSet::new();
@@ -612,6 +686,10 @@ mod tests {
             if wl > py::clen(suf) && w.ends_with(suf) {
                 let stem = &w[..w.len() - suf.len()];
                 let stem_last = stem.chars().last().unwrap();
+                let stem_b = batchim(stem_last);
+                if (suf == "과" && stem_b == 0) || (suf == "와" && stem_b > 0) {
+                    continue;
+                }
                 if (suf == "은" || suf == "는") && VERB_END_REF.contains(stem_last) && !stem.ends_with('⟧') {
                     return one("ADNW", w);
                 }

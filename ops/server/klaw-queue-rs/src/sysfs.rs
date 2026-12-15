@@ -459,6 +459,16 @@ pub fn cgroup_set_freeze(pid: u32, scope: &str, freeze: bool) -> bool {
     fs::write(dir.join("cgroup.freeze"), if freeze { "1" } else { "0" }).is_ok()
 }
 
+pub fn user_systemd_available() -> bool {
+    Command::new("systemctl")
+        .args(["--user", "show-environment"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 pub fn systemctl_set_property(unit: &str, props: &[String]) {
     let mut cmd = Command::new("systemctl");
     cmd.args(["--user", "set-property", "--runtime", unit]);

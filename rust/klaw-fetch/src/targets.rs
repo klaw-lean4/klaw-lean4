@@ -1096,5 +1096,13 @@ mod tests {
         let core = TARGETS.iter().filter(|t| t.tier == Tier::Core).count();
         let bulk = TARGETS.iter().filter(|t| t.tier == Tier::Bulk).count();
         assert_eq!((ex, core, bulk), (9, 78, 6));
+        for t in TARGETS {
+            assert!(
+                matches!(t.dir_name, "law" | "admrul" | "ordin")
+                    || klaw_xml::kdocs::is_valid_doc(t.dir_name),
+                "target {} missing from klaw_xml::kdocs::KINDS",
+                t.dir_name
+            );
+        }
     }
 }

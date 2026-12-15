@@ -464,6 +464,7 @@ impl DiscordClient {
         if token.is_empty() || guild.is_empty() {
             for p in [
                 home_dir().join(".config/klaw/discord.env"),
+                home_dir().join(".config/klaw/discord-bot.env"),
                 home_dir().join(".config/klaw/dcard.env"),
             ] {
                 let m = read_env_file(&p);
