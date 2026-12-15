@@ -796,6 +796,11 @@ fn test_cross_platform_sys_lock_rng_disk_sync_and_gpu_probe() {
 
     let td = TempDir::new("xplat_sys");
     assert!(disk_free_gb(td.path()) > 0.0);
+    // 존재하지 않는 상대 경로 및 파일 경로에서도 disk_free_gb 가 정상 동작해야 한다.
+    assert!(disk_free_gb(std::path::Path::new("nonexistent_rel_probe_dir/file.bin")) > 0.0);
+    let sample_file = td.path().join("sample.bin");
+    fs::write(&sample_file, b"ok").unwrap();
+    assert!(disk_free_gb(&sample_file) > 0.0);
 
     let lock_path = td.path().join("coord.lock");
     let g1 = ExclusiveFileLock::acquire(&lock_path).unwrap();

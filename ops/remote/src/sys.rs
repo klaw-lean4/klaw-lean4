@@ -226,7 +226,19 @@ impl Drop for ExclusiveFileLock {
 
 /// 지정 경로가 속한 파일시스템의 가용 디스크 용량(GiB)을 반환한다.
 pub fn disk_free_gb(path: &Path) -> f64 {
-    let target = path.ancestors().find(|p| p.exists()).unwrap_or(path);
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut target = abs.ancestors().find(|p| p.exists()).unwrap_or(&abs);
+    if target.is_file() {
+        if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+            target = parent;
+        }
+    }
     #[cfg(unix)]
     {
         use std::ffi::CString;
@@ -313,7 +325,9 @@ pub fn probe_windows_hip_or_cuda_vram() -> Option<(u64, u64)> {
                 }
             }
         }
-        if let Ok(rd) = fs::read_dir(r"C:\Program Files\AMD\ROCm") {
+        let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
+        let rocm_root = PathBuf::from(pf).join("AMD").join("ROCm");
+        if let Ok(rd) = fs::read_dir(&rocm_root) {
             let mut vers: Vec<PathBuf> = rd.flatten().map(|e| e.path().join("bin")).collect();
             vers.sort();
             vers.reverse();
