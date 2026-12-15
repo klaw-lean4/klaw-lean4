@@ -11,6 +11,11 @@ use std::io::{self, Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub const MAX_ARCHIVE_COMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_ARCHIVE_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_ARCHIVE_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_ARCHIVE_ENTRIES: usize = 4096;
+
 pub fn now_secs() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
@@ -78,68 +83,232 @@ pub fn pack_result_dir(src_dir: &Path) -> Result<(Vec<u8>, String), String> {
 }
 
 fn is_safe_archive_path(p: &Path) -> bool {
-    if p.is_absolute() {
+    if p.as_os_str().is_empty() || p.is_absolute() {
         return false;
     }
+    let mut has_normal = false;
     for c in p.components() {
-        if matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)) {
-            return false;
+        match c {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
         }
     }
-    true
+    has_normal
 }
 
-/// 바이트의 sha256과 tar.gz 압축 무결성 및 경로 안전성을 함께 확인한다.
+/// tar 헤더·PAX 확장·EOF 뒤 잉여 스트림까지 포함해 gzip 해제 총량을 제한하는 리더.
+struct CappedReader<R> {
+    inner: R,
+    read_bytes: u64,
+    limit_bytes: u64,
+}
+
+impl<R: Read> CappedReader<R> {
+    fn new(inner: R, limit_bytes: u64) -> Self {
+        Self { inner, read_bytes: 0, limit_bytes }
+    }
+}
+
+impl<R: Read> Read for CappedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read_bytes = self.read_bytes.saturating_add(n as u64);
+        if self.read_bytes > self.limit_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("archive unpacked stream exceeds limit: > {}", self.limit_bytes),
+            ));
+        }
+        Ok(n)
+    }
+}
+
+/// tar 블록 패딩·헤더·EOF 블록 여유분 (최대 1 MiB).
+const TAR_FRAMING_ALLOWANCE: u64 = 1024 * 1024;
+
+/// 바이트의 sha256과 tar.gz 압축 무결성·경로 안전성·풀린 크기 상한을 함께 확인한다.
 pub fn verify_archive_bytes(data: &[u8], expected_sha256: &str) -> (bool, String) {
+    verify_archive_bytes_with_limits(
+        data,
+        expected_sha256,
+        MAX_ARCHIVE_ENTRY_BYTES,
+        MAX_ARCHIVE_TOTAL_BYTES,
+        MAX_ARCHIVE_ENTRIES,
+    )
+}
+
+pub fn verify_archive_bytes_with_limits(
+    data: &[u8],
+    expected_sha256: &str,
+    max_entry_bytes: u64,
+    max_total_bytes: u64,
+    max_entries: usize,
+) -> (bool, String) {
+    if data.len() as u64 > MAX_ARCHIVE_COMPRESSED_BYTES {
+        return (
+            false,
+            format!("compressed archive exceeds size limit: {} > {MAX_ARCHIVE_COMPRESSED_BYTES}", data.len()),
+        );
+    }
     let actual = sha256_hex(data);
     if actual != expected_sha256 {
         return (false, format!("sha256 mismatch: expected={expected_sha256} actual={actual}"));
     }
-    let gz = GzDecoder::new(Cursor::new(data));
+    let stream_cap = max_total_bytes.saturating_add(TAR_FRAMING_ALLOWANCE);
+    let gz = CappedReader::new(GzDecoder::new(Cursor::new(data)), stream_cap);
     let mut ar = tar::Archive::new(gz);
-    let entries = match ar.entries() {
-        Ok(e) => e,
-        Err(e) => return (false, format!("corrupt archive: {e}")),
-    };
-    let mut buf = Vec::new();
-    for entry in entries {
-        let mut entry = match entry {
+    let mut entry_count = 0usize;
+    let mut total_unpacked = 0u64;
+    let mut chunk = [0u8; 65536];
+    {
+        let entries = match ar.entries() {
             Ok(e) => e,
             Err(e) => return (false, format!("corrupt archive: {e}")),
         };
-        let path = match entry.path() {
-            Ok(p) => p.into_owned(),
-            Err(e) => return (false, format!("corrupt archive: {e}")),
-        };
-        if !is_safe_archive_path(&path) {
-            return (false, format!("unsafe archive member: {}", path.display()));
+        for entry in entries {
+            let mut entry = match entry {
+                Ok(e) => e,
+                Err(e) => return (false, format!("corrupt archive: {e}")),
+            };
+            entry_count += 1;
+            if entry_count > max_entries {
+                return (false, format!("archive entry count exceeds limit: > {max_entries}"));
+            }
+            let path = match entry.path() {
+                Ok(p) => p.into_owned(),
+                Err(e) => return (false, format!("corrupt archive: {e}")),
+            };
+            if !is_safe_archive_path(&path) {
+                return (false, format!("unsafe archive member: {}", path.display()));
+            }
+            let et = entry.header().entry_type();
+            if !matches!(et, tar::EntryType::Regular | tar::EntryType::Directory) {
+                return (false, format!("unsupported archive entry type: {et:?}"));
+            }
+            let declared = match entry.header().size() {
+                Ok(sz) => sz,
+                Err(e) => return (false, format!("corrupt archive: {e}")),
+            };
+            if declared > max_entry_bytes {
+                return (false, format!("archive entry exceeds size limit: {declared} > {max_entry_bytes}"));
+            }
+            if total_unpacked.saturating_add(declared) > max_total_bytes {
+                return (false, format!("archive unpacked size exceeds limit: > {max_total_bytes}"));
+            }
+            let mut entry_read = 0u64;
+            loop {
+                match entry.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        entry_read = entry_read.saturating_add(n as u64);
+                        total_unpacked = total_unpacked.saturating_add(n as u64);
+                        if entry_read > max_entry_bytes {
+                            return (false, format!("archive entry exceeds size limit: > {max_entry_bytes}"));
+                        }
+                        if total_unpacked > max_total_bytes {
+                            return (false, format!("archive unpacked size exceeds limit: > {max_total_bytes}"));
+                        }
+                    }
+                    Err(e) => return (false, format!("corrupt archive: {e}")),
+                }
+            }
         }
-        buf.clear();
-        if let Err(e) = entry.read_to_end(&mut buf) {
-            return (false, format!("corrupt archive: {e}"));
+    }
+    let mut gz = ar.into_inner();
+    loop {
+        match gz.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => return (false, format!("corrupt archive: {e}")),
         }
     }
     (true, "ok".to_string())
 }
 
 pub fn unpack_result_bytes(data: &[u8], dst_dir: &Path) -> Result<(), String> {
+    unpack_result_bytes_with_limits(
+        data,
+        dst_dir,
+        MAX_ARCHIVE_ENTRY_BYTES,
+        MAX_ARCHIVE_TOTAL_BYTES,
+        MAX_ARCHIVE_ENTRIES,
+    )
+}
+
+pub fn unpack_result_bytes_with_limits(
+    data: &[u8],
+    dst_dir: &Path,
+    max_entry_bytes: u64,
+    max_total_bytes: u64,
+    max_entries: usize,
+) -> Result<(), String> {
+    if data.len() as u64 > MAX_ARCHIVE_COMPRESSED_BYTES {
+        return Err(format!("compressed archive exceeds size limit: {} > {MAX_ARCHIVE_COMPRESSED_BYTES}", data.len()));
+    }
     fs::create_dir_all(dst_dir).map_err(|e| e.to_string())?;
-    let gz = GzDecoder::new(Cursor::new(data));
+    let stream_cap = max_total_bytes.saturating_add(TAR_FRAMING_ALLOWANCE);
+    let gz = CappedReader::new(GzDecoder::new(Cursor::new(data)), stream_cap);
     let mut ar = tar::Archive::new(gz);
+    let mut entry_count = 0usize;
+    let mut total_unpacked = 0u64;
+    let mut chunk = [0u8; 65536];
     for entry in ar.entries().map_err(|e| e.to_string())? {
         let mut entry = entry.map_err(|e| e.to_string())?;
+        entry_count += 1;
+        if entry_count > max_entries {
+            return Err(format!("archive entry count exceeds limit: > {max_entries}"));
+        }
         let rel = entry.path().map_err(|e| e.to_string())?.into_owned();
         if !is_safe_archive_path(&rel) {
             return Err(format!("unsafe archive member: {}", rel.display()));
         }
-        if entry.header().entry_type().is_file() {
+        let et = entry.header().entry_type();
+        if !matches!(et, tar::EntryType::Regular | tar::EntryType::Directory) {
+            return Err(format!("unsupported archive entry type: {et:?}"));
+        }
+        let declared = entry.header().size().map_err(|e| e.to_string())?;
+        if declared > max_entry_bytes {
+            return Err(format!("archive entry exceeds size limit: {declared} > {max_entry_bytes}"));
+        }
+        if total_unpacked.saturating_add(declared) > max_total_bytes {
+            return Err(format!("archive unpacked size exceeds limit: > {max_total_bytes}"));
+        }
+        if et == tar::EntryType::Directory {
+            fs::create_dir_all(dst_dir.join(&rel)).map_err(|e| e.to_string())?;
+            continue;
+        }
+        if et.is_file() {
             let target = dst_dir.join(&rel);
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            let mut content = Vec::new();
-            entry.read_to_end(&mut content).map_err(|e| e.to_string())?;
-            fs::write(&target, &content).map_err(|e| e.to_string())?;
+            let mut out = fs::File::create(&target).map_err(|e| e.to_string())?;
+            let mut entry_read = 0u64;
+            loop {
+                let n = match entry.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) => {
+                        let _ = fs::remove_file(&target);
+                        return Err(e.to_string());
+                    }
+                };
+                entry_read = entry_read.saturating_add(n as u64);
+                total_unpacked = total_unpacked.saturating_add(n as u64);
+                if entry_read > max_entry_bytes {
+                    let _ = fs::remove_file(&target);
+                    return Err(format!("archive entry exceeds size limit: > {max_entry_bytes}"));
+                }
+                if total_unpacked > max_total_bytes {
+                    let _ = fs::remove_file(&target);
+                    return Err(format!("archive unpacked size exceeds limit: > {max_total_bytes}"));
+                }
+                if let Err(e) = out.write_all(&chunk[..n]) {
+                    let _ = fs::remove_file(&target);
+                    return Err(e.to_string());
+                }
+            }
         }
     }
     Ok(())
@@ -241,9 +410,17 @@ impl ContentStore {
         if offset != cur {
             return Err(format!("offset mismatch: expected={cur} got={offset}"));
         }
+        let next_len = cur
+            .checked_add(chunk.len() as u64)
+            .ok_or_else(|| "upload size overflow".to_string())?;
+        if next_len > MAX_ARCHIVE_COMPRESSED_BYTES {
+            return Err(format!(
+                "upload exceeds compressed archive limit: {next_len} > {MAX_ARCHIVE_COMPRESSED_BYTES}"
+            ));
+        }
         let mut f = OpenOptions::new().create(true).append(true).open(&p).map_err(|e| e.to_string())?;
         f.write_all(chunk).map_err(|e| e.to_string())?;
-        Ok(cur + chunk.len() as u64)
+        Ok(next_len)
     }
 
     pub fn finalize_upload(
@@ -366,6 +543,8 @@ impl ContentStore {
 pub struct BufferedItem {
     pub job_id: String,
     pub shard_id: String,
+    #[serde(default)]
+    pub token: String,
     pub pin: crate::pinning::InputPin,
     pub sha256: String,
     pub blob: String,
@@ -387,6 +566,7 @@ impl ResultBuffer {
         &self,
         job_id: &str,
         shard_id: &str,
+        token: &str,
         pin: crate::pinning::InputPin,
         data: &[u8],
         sha256: &str,
@@ -399,6 +579,7 @@ impl ResultBuffer {
         let item = BufferedItem {
             job_id: job_id.to_string(),
             shard_id: shard_id.to_string(),
+            token: token.to_string(),
             pin,
             sha256: sha256.to_string(),
             blob: blob_name,
@@ -457,6 +638,9 @@ impl ResultBuffer {
                 let _ = fs::remove_file(&bp);
                 let _ = fs::remove_file(&mp);
                 sent += 1;
+            } else if resp.status == "rejected" {
+                let _ = fs::remove_file(&bp);
+                let _ = fs::remove_file(&mp);
             }
         }
         (sent, self.count())

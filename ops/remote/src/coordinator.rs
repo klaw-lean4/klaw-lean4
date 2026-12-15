@@ -1,24 +1,40 @@
 //! 원격 빌드 워커 코디네이터: 임대·하트비트·재큐(#276), 자원 매칭·현황판 요약(#280).
 
-use crate::cas::{ContentStore, PutResponse, now_secs, sha256_hex};
+use crate::cas::{ContentStore, PutResponse, now_secs};
 use crate::pinning::{InputPin, verify_pin};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
+use std::io::Read;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const DEFAULT_LEASE_TTL: f64 = 300.0;
 pub const DEFAULT_HEARTBEAT_SEC: f64 = 60.0;
 pub const DEFAULT_OFFLINE_SEC: f64 = 300.0;
 
-static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+fn gen_token() -> Result<String, String> {
+    let mut f = fs::File::open("/dev/urandom").map_err(|e| format!("open /dev/urandom failed: {e}"))?;
+    let mut buf = [0u8; 24];
+    f.read_exact(&mut buf).map_err(|e| format!("read /dev/urandom failed: {e}"))?;
+    let mut out = String::with_capacity(48);
+    for b in buf {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
 
-fn gen_token(job_id: &str, alias: &str, now: f64) -> String {
-    let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    sha256_hex(format!("{job_id}:{alias}:{now}:{pid}:{seq}").as_bytes())[..24].to_string()
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -312,6 +328,7 @@ impl Coordinator {
         now: Option<f64>,
     ) -> Result<LeaseResponse, String> {
         let t = now.unwrap_or_else(now_secs);
+        let fresh_token = gen_token()?;
         self.with_locked_state(|st| {
             Self::reap_expired_unlocked(st, t);
             st.workers.insert(
@@ -355,7 +372,7 @@ impl Coordinator {
 
                 let lease = Lease {
                     worker: alias.to_string(),
-                    token: gen_token(&jid, alias, t),
+                    token: fresh_token,
                     leased_at: t,
                     last_heartbeat: t,
                     expires_at: t + self.lease_ttl,
@@ -392,7 +409,7 @@ impl Coordinator {
             let Some(lease) = job.lease.as_mut() else {
                 return HeartbeatResponse { ok: false, expires_at: None, reason: Some("not_leased".into()) };
             };
-            if lease.token != token {
+            if token.is_empty() || !ct_eq(&lease.token, token) {
                 return HeartbeatResponse { ok: false, expires_at: None, reason: Some("invalid_token".into()) };
             }
             if lease.expires_at <= t {
@@ -416,10 +433,12 @@ impl Coordinator {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn submit_result(
         &self,
         job_id: &str,
         worker_alias: &str,
+        token: &str,
         worker_pin: &InputPin,
         data: &[u8],
         expected_sha256: &str,
@@ -427,24 +446,41 @@ impl Coordinator {
     ) -> Result<PutResponse, String> {
         let t = now.unwrap_or_else(now_secs);
         self.with_locked_state(|st| {
-            let Some(job) = st.jobs.get_mut(job_id) else {
-                return PutResponse {
-                    ok: false,
-                    status: "rejected".into(),
-                    sha256: None,
-                    shas: vec![],
-                    reason: Some("unknown_job".into()),
-                };
+            let reject = |reason: &str| PutResponse {
+                ok: false,
+                status: "rejected".into(),
+                sha256: None,
+                shas: vec![],
+                reason: Some(reason.into()),
             };
+            let Some(job) = st.jobs.get_mut(job_id) else {
+                return reject("unknown_job");
+            };
+            if job.state == "done" || job.state == "determinism_failed" {
+                return reject("already_finished");
+            }
+            if token.is_empty() {
+                return reject("missing_token");
+            }
+            if job.state != "leased" {
+                return reject("not_leased");
+            }
+            let Some(lease) = job.lease.as_ref() else {
+                return reject("not_leased");
+            };
+            if lease.worker != worker_alias || !ct_eq(&lease.token, token) {
+                return reject("invalid_token");
+            }
+            if lease.expires_at <= t {
+                job.state = "queued".into();
+                job.lease = None;
+                job.updated_at = t;
+                self.write_worker_summary_unlocked(st, t);
+                return reject("lease_expired");
+            }
             let (ok_pin, diffs) = verify_pin(worker_pin, &job.pin);
             if !ok_pin {
-                return PutResponse {
-                    ok: false,
-                    status: "rejected".into(),
-                    sha256: None,
-                    shas: vec![],
-                    reason: Some(format!("pin_mismatch: {}", diffs.join(","))),
-                };
+                return reject(&format!("pin_mismatch: {}", diffs.join(",")));
             }
             let res = self.store.put_result(&job.shard_id, data, expected_sha256, worker_alias);
             if res.status == "rejected" {
