@@ -500,11 +500,11 @@ fn analyze_clause_with(clause: &str, nouns: &HashSet<String>) -> (bool, V) {
                     let mut item_readings = None;
                     let mut item_alt = None;
                     let mut item_trunc = false;
-                    for (k, v) in kvs.iter() {
+                    for (k, v) in std::mem::take(kvs) {
                         match k.as_str() {
-                            "ir" => item_ir = Some(v.clone()),
-                            "readings" => item_readings = Some(v.clone()),
-                            "alt" => item_alt = Some(v.clone()),
+                            "ir" => item_ir = Some(v),
+                            "readings" => item_readings = Some(v),
+                            "alt" => item_alt = Some(v),
                             "readings_truncated" => item_trunc = matches!(v, V::Bool(true)),
                             _ => {}
                         }
@@ -514,7 +514,7 @@ fn analyze_clause_with(clause: &str, nouns: &HashSet<String>) -> (bool, V) {
                             V::List(xs) => xs,
                             other => vec![other],
                         };
-                        if !ir_list.is_empty() {
+                        if !ir_list.is_empty() && ir_list.iter().all(|el| matches!(el, V::Dict(_))) {
                             let readings = item_readings
                                 .unwrap_or_else(|| V::i(ir_list.len() as i64));
                             let mut extra = vec![
