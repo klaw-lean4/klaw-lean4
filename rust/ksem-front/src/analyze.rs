@@ -503,12 +503,20 @@ fn analyze_clause_with(clause: &str, nouns: &HashSet<String>) -> (bool, V) {
             if ok_item {
                 if let V::Dict(ref mut kvs) = res_item {
                     let mut item_ir = None;
+                    let mut item_readings = None;
                     for (k, v) in kvs.iter() {
                         if k == "ir" {
                             item_ir = Some(v.clone());
+                        } else if k == "readings" {
+                            item_readings = Some(v.clone());
                         }
                     }
                     if let Some(ir_v) = item_ir {
+                        let ir_list = match ir_v {
+                            V::List(xs) => xs,
+                            other => vec![other],
+                        };
+                        let readings = item_readings.unwrap_or_else(|| V::i(ir_list.len().max(1) as i64));
                         return (
                             true,
                             with(
@@ -516,8 +524,8 @@ fn analyze_clause_with(clause: &str, nouns: &HashSet<String>) -> (bool, V) {
                                 vec![
                                     ("rule", V::s("item_clause")),
                                     ("mod", V::s("ITEM")),
-                                    ("readings", V::i(1)),
-                                    ("ir", V::List(vec![ir_v])),
+                                    ("readings", readings),
+                                    ("ir", V::List(ir_list)),
                                 ],
                             ),
                         );
@@ -1464,6 +1472,15 @@ mod tests {
             assert!(!out.is_empty(), "결과 비어 있음: {sent}");
             for c in &out {
                 assert_eq!(c.get("ok"), Some(&V::Bool(true)), "Round 2 보강 실패: {sent} -> {:?}", c);
+                let Some(V::List(irs)) = c.get("ir") else {
+                    panic!("ir 리스트 누락: {sent} -> {:?}", c);
+                };
+                assert!(!irs.is_empty(), "ir 비어 있음: {sent} -> {:?}", c);
+                assert!(
+                    irs.iter().all(|el| matches!(el, V::Dict(_))),
+                    "item_clause 등 ir 원소는 반드시 Dict여야 함(이중 중첩 금지): {sent} -> {:?}",
+                    irs
+                );
             }
         }
         // 절단 조각('...있', '...한')은 억지로 채우지 않고 실패로 유지한다
