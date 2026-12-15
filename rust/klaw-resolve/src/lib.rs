@@ -131,7 +131,7 @@ pub struct Wrapped<L> {
 /// `add` 로 모두 넣은 뒤 `finish` 를 불러야 `fold_id` 가 찬다.
 #[derive(Default)]
 pub struct Ctx {
-    /// norm(이름) → id. 같은 이름이면 나중 것.
+    /// norm(이름) → id. 비문맥(`!context`) 문서가 있으면 문맥(`context`) 문서가 덮어쓰지 못한다 (#496).
     pub byname_id: HashMap<String, String>,
     /// id → 삭제되지 않은 조의 코드 (오름차순, 중복 없음). i64 를 넘는 코드는 범위 확장에 뽑힐 수 없으므로 뺀다.
     pub live_labels: HashMap<String, Vec<i64>>,
@@ -141,19 +141,20 @@ pub struct Ctx {
     /// 이름이 같은 문서가 여럿이고 기관/지자체(org)가 있는 경우 (#239)
     pub byname_orgs: HashMap<String, Vec<(String, String)>>,
     byname_all: HashMap<String, Vec<(String, String)>>,
-    seen: HashMap<String, u32>,
+    raw_entries: Vec<(String, String, String, bool)>,
+    non_ctx_names: HashSet<String>,
 }
 
 impl Ctx {
     pub fn add(&mut self, l: &LawHead) {
         let n = norm(&l.name);
-        let c = self.seen.entry(n.clone()).or_insert(0);
-        *c += 1;
-        if *c > 1 {
-            self.dup_names.insert(n.clone());
+        if !l.context {
+            self.non_ctx_names.insert(n.clone());
+            self.byname_id.insert(n.clone(), l.id.clone());
+        } else if !self.non_ctx_names.contains(&n) {
+            self.byname_id.insert(n.clone(), l.id.clone());
         }
-        self.byname_all.entry(n.clone()).or_default().push((l.id.clone(), l.org.clone()));
-        self.byname_id.insert(n, l.id.clone());
+        self.raw_entries.push((n, l.id.clone(), l.org.clone(), l.context));
         let mut codes: Vec<i64> = l.articles.iter().filter(|a| !a.deleted && a.code.big.is_none()).map(|a| a.code.v).collect();
         codes.sort_unstable();
         codes.dedup();
@@ -164,6 +165,27 @@ impl Ctx {
     /// `fold_index(byname_id)`. 파이썬은 키마다 id 목록을 모아 `len(set(v)) == 1` 일 때만 남긴다.
     /// 남는 키의 id 는 하나뿐이므로 byname_id 를 도는 순서와 상관없다.
     pub fn finish(&mut self) {
+        let mut non_ctx_name_orgs: HashSet<(String, String)> = HashSet::new();
+        for (n, _, org, is_ctx) in &self.raw_entries {
+            if !*is_ctx {
+                non_ctx_name_orgs.insert((n.clone(), org.clone()));
+            }
+        }
+        self.byname_all.clear();
+        self.dup_names.clear();
+        let mut seen: HashMap<String, u32> = HashMap::new();
+        for (n, id, org, is_ctx) in &self.raw_entries {
+            // 동일 (법령명, 기관)에 비문맥 대상 문서가 이미 있으면 문맥의 구 현행본은 그림자이므로 제외한다 (#496).
+            if *is_ctx && non_ctx_name_orgs.contains(&(n.clone(), org.clone())) {
+                continue;
+            }
+            let c = seen.entry(n.clone()).or_insert(0);
+            *c += 1;
+            if *c > 1 {
+                self.dup_names.insert(n.clone());
+            }
+            self.byname_all.entry(n.clone()).or_default().push((id.clone(), org.clone()));
+        }
         self.byname_orgs = self
             .byname_all
             .iter()
@@ -1364,5 +1386,68 @@ mod tests {
         // 뒤보기: 숫자·'항' 바로 뒤의 '제N호' 는 아니다
         assert_eq!(t("같은항제2호"), vec![]);
         assert_eq!(t("같은 항 제2호 가목"), vec![(0, 11)]);
+    }
+
+    #[test]
+    fn non_context_law_takes_precedence_over_later_context_shadow() {
+        let mut ctx = Ctx::default();
+        ctx.add(&LawHead {
+            id: "EFLAW_UPCOMING_001234_270001".into(),
+            kind: "법률".into(),
+            name: "시험예정법".into(),
+            org: String::new(),
+            context: false,
+            articles: vec![
+                ArtHead { code: PInt::small(1000), deleted: false },
+                ArtHead { code: PInt::small(2000), deleted: false },
+            ],
+        });
+        ctx.add(&LawHead {
+            id: "001234".into(),
+            kind: "법률".into(),
+            name: "시험예정법".into(),
+            org: String::new(),
+            context: true,
+            articles: vec![ArtHead { code: PInt::small(1000), deleted: false }],
+        });
+        ctx.finish();
+
+        // 나중에 적재된 문맥(context: true) 구 현행법이 비문맥(!context) 시행예정법 바인딩을 덮어쓰면 안 되며,
+        // dup_names 오염으로 bare 인용이 막혀서도 안 된다 (#496).
+        assert_eq!(
+            ctx.lookup_law(&norm("시험예정법")).map(String::as_str),
+            Some("EFLAW_UPCOMING_001234_270001")
+        );
+        assert!(!ctx.dup_names.contains(&norm("시험예정법")));
+
+        // 서로 다른 기관의 자치법규 샤드 문맥(org 가 다른 경우)은 기존처럼 byname_orgs 와 dup_names 를 유지해야 한다.
+        let mut octx = Ctx::default();
+        octx.add(&LawHead {
+            id: "ORD_SEOUL".into(),
+            kind: "C0001".into(),
+            name: "행정기구 설치 조례".into(),
+            org: "서울특별시".into(),
+            context: false,
+            articles: vec![ArtHead { code: PInt::small(1000), deleted: false }],
+        });
+        octx.add(&LawHead {
+            id: "ORD_BUSAN".into(),
+            kind: "C0001".into(),
+            name: "행정기구 설치 조례".into(),
+            org: "부산광역시".into(),
+            context: true,
+            articles: vec![ArtHead { code: PInt::small(1000), deleted: false }],
+        });
+        octx.finish();
+        assert!(octx.dup_names.contains(&norm("행정기구 설치 조례")));
+        assert_eq!(
+            octx.lookup_law_for(&norm("행정기구 설치 조례"), "서울특별시").map(String::as_str),
+            Some("ORD_SEOUL")
+        );
+        assert_eq!(
+            octx.lookup_law_for(&norm("행정기구 설치 조례"), "부산광역시").map(String::as_str),
+            Some("ORD_BUSAN")
+        );
+        assert_eq!(octx.lookup_law_for(&norm("행정기구 설치 조례"), "대전광역시"), None);
     }
 }
