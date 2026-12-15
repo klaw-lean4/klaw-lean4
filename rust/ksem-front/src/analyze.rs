@@ -232,6 +232,34 @@ fn ir_contains_text(ir: &Ir, needle: &str) -> bool {
         || ir.args.iter().any(|s| s.contains(needle))
 }
 
+fn str_preserves_com_stem(s: &str, stem: &str) -> bool {
+    if stem.is_empty() {
+        return true;
+    }
+    if s.starts_with("COM:") && s.contains(stem) {
+        return true;
+    }
+    let mut from = 0usize;
+    while let Some(rel) = s[from..].find(stem) {
+        let after = from + rel + stem.len();
+        let rest = s[after..].trim_start_matches([')', ']']);
+        if rest.starts_with('와') || rest.starts_with('과') {
+            return true;
+        }
+        from = from + rel + stem.chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+fn ir_preserves_com_stem(ir: &Ir, stem: &str) -> bool {
+    ir.subj.as_deref().is_some_and(|s| str_preserves_com_stem(s, stem))
+        || ir.obj.as_deref().is_some_and(|s| str_preserves_com_stem(s, stem))
+        || str_preserves_com_stem(&ir.verb, stem)
+        || ir.conds.iter().any(|s| str_preserves_com_stem(s, stem))
+        || ir.excs.iter().any(|s| str_preserves_com_stem(s, stem))
+        || ir.args.iter().any(|s| str_preserves_com_stem(s, stem))
+}
+
 fn has_lost_com_relation(words: &[&str], readings: &[&Ir]) -> bool {
     if readings.is_empty() {
         return false;
@@ -244,19 +272,7 @@ fn has_lost_com_relation(words: &[&str], readings: &[&Ir]) -> bool {
         let Some((_, stem)) = tags.iter().find(|(t, _)| *t == "CONJN") else {
             continue;
         };
-        let josa = if w.ends_with('과') { "과" } else { "와" };
-        let direct = format!("{stem}{josa}");
-        let grouped_wa = format!("{stem})와");
-        let grouped_gwa = format!("{stem})과");
-        let com_arg = format!("COM:{stem}");
-        let com_group = "COM:(";
-        let preserved = readings.iter().any(|ir| {
-            ir_contains_text(ir, &direct)
-                || ir_contains_text(ir, &grouped_wa)
-                || ir_contains_text(ir, &grouped_gwa)
-                || ir_contains_text(ir, &com_arg)
-                || (ir_contains_text(ir, com_group) && ir_contains_text(ir, stem))
-        });
+        let preserved = readings.iter().any(|ir| ir_preserves_com_stem(ir, stem));
         if !preserved {
             return true;
         }
@@ -976,6 +992,16 @@ mod tests {
             ("납세자는 과세표준과 관련하여 자료를 제출할 수 있다.", "과세표준과 관련하여", "과세표준 및 관련하여"),
             ("종전과 다른 기준으로 산정할 수 있다.", "종전과 다른 기준", "종전 및 다른"),
             ("거주자와 동일한 세율을 적용한다.", "거주자와 동일한 세율", "거주자 및 동일한"),
+            (
+                "제1항에 따른 포상금 지급과 관련된 업무를 담당하는 공무원은 신고자 또는 자료 제공자의 신원 등 신고 또는 제보와 관련된 사항을 그 목적 외의 용도로 사용하거나 타인에게 제공 또는 누설해서는 아니 된다.",
+                "제보)와 관련된",
+                "제보 및 관련된",
+            ),
+            (
+                "이하 이 조에서 같다)과 관련하여 지급받는 보수에 대해서 적용한다.",
+                "같다)와 관련하여",
+                "같다) 및 관련하여",
+            ),
         ] {
             let out = &analyze_text(sent, false)[0];
             assert_eq!(out.get("ok"), Some(&V::Bool(true)), "{sent}");
