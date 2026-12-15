@@ -30,7 +30,7 @@ static HEADING_RX: LazyLock<Regex> = LazyLock::new(|| {
 static ITEM_TRAIL_CONJ_RX: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?:[,;]\s*|\s+)(?:또는|및|혹은|그리고)\s*$"));
 static INLINE_ITEM_MARK_RX: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?:^|\s+)(?:(?:\d{1,2}|[가-하])\.\s*(?=\S)|\((?:[a-z가-하]|\d{1,2})\)\s*(?=\S)|(?:\d{1,2}|[a-z가-하])\)\s*(?=\S))")
+    re(r"(?:^|\s+)(?:(?:\d{1,2}|[가-하])\.\s*(?=\S)|\((?:[a-z가-하]|\d{1,2})\)\s*(?=\S)|(?:\d{1,2}|[a-z가-하])\)\s*(?=\S)|[ㅇ○]\s+(?=\S))")
 });
 static PRED_NOUN_RX: LazyLock<Regex> = LazyLock::new(|| re(r"^[가-힣ㆍ·]{2,}$"));
 static PRED_STEM_RX: LazyLock<Regex> = LazyLock::new(|| re(r"^[가-힣ㆍ·]{2,}(?:하|되)?$"));
@@ -1420,6 +1420,55 @@ mod tests {
             let out = analyze_text(trunc, false);
             assert_eq!(out.len(), 1);
             assert_eq!(out[0].get("ok"), Some(&V::Bool(false)), "절단 조각이 오파싱됨: {trunc} -> {:?}", out);
+        }
+    }
+
+    #[test]
+    fn issue_486_sfc_nhrck_nominal_and_bullets() {
+        for sent in [
+            "나이 등을 이유로 승진에서 배제한 것은 평등권 침해의 차별행위에 해당.",
+            "ㅇ 주식회사 감사인지정 1년 ㅇ 공인회계사 경고 및 직무연수 2시간",
+            "○ 인권침해 여부 조사 및 시정 권고",
+        ] {
+            let out = analyze_text(sent, false);
+            assert!(!out.is_empty(), "결과 비어 있음: {sent}");
+            for c in &out {
+                assert_eq!(c.get("ok"), Some(&V::Bool(true)), "#486 보강 실패: {sent} -> {:?}", c);
+            }
+        }
+    }
+
+    #[test]
+    fn issue_486_bare_gyeongu_stays_cond() {
+        // 조사 없는 '경우'/'때' 조건절이 뒤따르는 목적어·주어에 흡수되지 않고 conds 로 남아야 한다.
+        let s = "사업시행자는 다음 각 호의 어느 하나에 해당하는 경우 상대적 불확지공탁을 할 수 있다.";
+        let out = analyze_text(s, false);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].get("ok"), Some(&V::Bool(true)));
+        let irs = match out[0].get("ir") {
+            Some(V::List(xs)) => xs,
+            other => panic!("ir 목록 기대: {other:?}"),
+        };
+        assert_eq!(irs[0].get("obj"), Some(&V::s("상대적 불확지공탁")));
+        let conds = match irs[0].get("conds") {
+            Some(V::List(xs)) => xs,
+            other => panic!("conds 목록 기대: {other:?}"),
+        };
+        assert!(!conds.is_empty(), "경우 조건절이 conds 로 추출되어야 함: {:?}", irs[0]);
+        // '경우 등' 같은 명사 쓰임도 여전히 파싱되어야 한다.
+        let s2 = "관계 기관의 장은 필요한 경우 등의 자료를 제출하여야 한다.";
+        let out2 = analyze_text(s2, false);
+        assert_eq!(out2[0].get("ok"), Some(&V::Bool(true)), "경우 등 파싱 실패: {out2:?}");
+        // item_clause 폴백의 ir 원소는 중첩 리스트가 아니라 Dict 여야 klaw-rec 가 실패하지 않는다.
+        let s3 = "당사국 간의 상호 협력에 관한 사항";
+        let out3 = analyze_text(s3, false);
+        assert_eq!(out3[0].get("ok"), Some(&V::Bool(true)));
+        if let Some(V::List(xs)) = out3[0].get("ir") {
+            for item in xs {
+                assert!(matches!(item, V::Dict(_)), "item_clause ir 원소가 Dict 아님: {item:?}");
+            }
+        } else {
+            panic!("ir 목록 기대: {:?}", out3[0]);
         }
     }
 }

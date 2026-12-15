@@ -118,7 +118,7 @@ pub fn compute_tags(w: &str) -> Vec<(&'static str, String)> {
         return one("EXCW", w);
     }
     if w == "경우" || w == "때" {
-        return vec![("CONDW", w.to_string()), ("N", w.to_string())];
+        return vec![("CONDW", w.to_string()), ("CONDW_N", w.to_string())];
     }
     if py::is_match(&CONDW_RX, w) {
         return vec![("CONDW", py::sub(&CONDW_STRIP_RX, w, "", 0))];
@@ -219,6 +219,8 @@ fn rules() -> Vec<Rl> {
     r("Pre", &["Pre", "ADNW"], "pre_adn");
     r("Pre", &["Pre", "DET"], "pre_adn");
     r("Pre", &["Pre", "N"], "pre_n");
+    r("Pre", &["Pre", "CONDW_N"], "pre_condn");
+    r("NP_B", &["Pre", "CONDW_N"], "np_head_condn");
     r("RelCl0", &["Args", "ADNW"], "relcl");
     r("RelCl", &["Args", "ADNW"], "relcl");
     r("RelCl", &["RelCl0", "CONJW", "RelCl"], "relcl_conj");
@@ -335,8 +337,8 @@ fn sem_op_and_tag(name: &str) -> (u8, Option<String>) {
         "cons" => (OP_CONS, None),
         "pre_gen" => (OP_PRE_TAG, Some("gen".into())),
         "pre_rel" => (OP_PRE_TAG, Some("rel".into())),
-        "pre_adn" | "pre_n" => (OP_PRE_TAG, Some("adn".into())),
-        "np_head" => (OP_NP_HEAD, None),
+        "pre_adn" | "pre_n" | "pre_condn" => (OP_PRE_TAG, Some("adn".into())),
+        "np_head" | "np_head_condn" => (OP_NP_HEAD, None),
         "np_conj" => (OP_NP_CONJ, None),
         "np_until_conj" => (OP_NP_JOSA_CONJ, Some("까지".into())),
         "np_from_conj" => (OP_NP_JOSA_CONJ, Some("부터".into())),
@@ -364,7 +366,7 @@ fn sem_op_and_tag(name: &str) -> (u8, Option<String>) {
 
 fn rule_cost(sem: &str) -> i32 {
     match sem {
-        "bare" | "relcl_elem" | "conjno_elem" => 2,
+        "bare" | "relcl_elem" | "conjno_elem" | "pre_condn" | "np_head_condn" => 2,
         "advw_elem" | "subj" | "nom" | "obj" | "dat" | "from" | "until" | "ins" | "com" | "adv_elem"
         | "id_elem" | "arg_B" | "cond_conj" | "adv_np_l" | "adv_dat_l" | "adv_dat_r" | "adv_dat_ins"
         | "adv_ins_dat" | "relcl_conj" | "adv_conj2o" => 1,
@@ -390,7 +392,7 @@ fn build() -> Tables {
     let mut terms: BTreeSet<&str> = g.iter().flat_map(|r| r.rhs.iter().map(|x| x.as_str())).filter(|x| !nonterm.contains(x)).collect();
     terms.extend(PARTICLES.iter().map(|p| p.1));
     terms.extend([
-        "CONJW", "N", "CONVW", "ADVW", "ADNW", "DET", "EXCW", "CONDW", "CONDV", "FROM", "UNTIL", "COM",
+        "CONJW", "N", "CONVW", "ADVW", "ADNW", "DET", "EXCW", "CONDW", "CONDW_N", "CONDV", "FROM", "UNTIL", "COM",
     ]);
     let all: Vec<&str> = terms.iter().chain(nonterm.iter()).copied().collect();
     let sym_id: HashMap<String, usize> = all.iter().enumerate().map(|(i, s)| (s.to_string(), i)).collect();
