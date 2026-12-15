@@ -380,6 +380,7 @@ mod tests {
         assert!(stdout.contains("ARG:--snapshot\nARG:snap/2026-12-15\n"), "{stdout}");
         assert!(stdout.contains("ARG:--rps\nARG:3.5\nARG:--workers\nARG:2\n"), "{stdout}");
         assert!(stdout.contains("ARG:--targets\nARG:law,admrul,ordin\n"), "{stdout}");
+        assert!(stdout.contains("ARG:--include-nts\n"), "default should enable --include-nts: {stdout}");
         assert!(!stdout.contains("test_secret_key"), "OC leaked in argv: {stdout}");
 
         let out_default = Command::new("bash")
@@ -391,7 +392,18 @@ mod tests {
         assert!(out_default.status.success());
         let stdout_def = String::from_utf8_lossy(&out_default.stdout);
         assert!(stdout_def.contains("ARG:--tier\nARG:all\n"), "{stdout_def}");
+        assert!(stdout_def.contains("ARG:--include-nts\n"), "{stdout_def}");
         assert!(!stdout_def.contains("test_secret_key"), "OC leaked in argv: {stdout_def}");
+
+        let out_no_nts = Command::new("bash")
+            .arg(fetch_dir.join("fetch_all.sh"))
+            .args(["--oc", "test_secret_key", "--no-nts", "snap/2026-12-15"])
+            .env_remove("KLAW_FETCH_TARGETS")
+            .output()
+            .unwrap();
+        assert!(out_no_nts.status.success());
+        let stdout_no_nts = String::from_utf8_lossy(&out_no_nts.stdout);
+        assert!(!stdout_no_nts.contains("ARG:--include-nts\n"), "{stdout_no_nts}");
 
         let _ = fs::remove_dir_all(&tmp);
     }
