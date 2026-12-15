@@ -242,20 +242,7 @@ fn collect_strings(v: &Value, out: &mut Vec<String>) {
     }
 }
 
-pub fn check(tool: &str, inp: &Value) -> Vec<String> {
-    let texts = if tool == "Bash" {
-        let cmd = inp.get("command").and_then(Value::as_str).unwrap_or("");
-        match bash_texts(cmd) {
-            Some(t) => t,
-            None => return Vec::new(),
-        }
-    } else if tool.to_lowercase().contains("github") {
-        let mut out = Vec::new();
-        collect_strings(inp, &mut out);
-        out
-    } else {
-        return Vec::new();
-    };
+pub fn check_texts(texts: &[String]) -> Vec<String> {
     if texts.is_empty() {
         return Vec::new();
     }
@@ -279,6 +266,30 @@ pub fn check(tool: &str, inp: &Value) -> Vec<String> {
         }
     }
     hits
+}
+
+pub fn check_text(text: &str) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    check_texts(&[text.to_string()])
+}
+
+pub fn check(tool: &str, inp: &Value) -> Vec<String> {
+    let texts = if tool == "Bash" {
+        let cmd = inp.get("command").and_then(Value::as_str).unwrap_or("");
+        match bash_texts(cmd) {
+            Some(t) => t,
+            None => return Vec::new(),
+        }
+    } else if tool.to_lowercase().contains("github") {
+        let mut out = Vec::new();
+        collect_strings(inp, &mut out);
+        out
+    } else {
+        return Vec::new();
+    };
+    check_texts(&texts)
 }
 
 pub fn self_test() -> i32 {

@@ -15,7 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
 
-use crate::ir_findings;
+use crate::{ir_findings, sensitive_guard};
+use std::io::{BufRead, BufReader};
 
 pub const SCHEMA: i64 = 1;
 pub const CORPUS_KEYS: &[&str] = &[
@@ -247,11 +248,537 @@ fn merge(rows: &[Map<String, Value>]) -> Map<String, Value> {
     out
 }
 
+const MAX_SAMPLES_PER_CORPUS: usize = 5;
+const SAMPLE_BUCKET_CAP: usize = 8;
+
+#[derive(Debug, Clone)]
+struct SampleItem {
+    grade: String,
+    source: &'static str,
+    kind: String,
+    law: String,
+    art: String,
+    summary: String,
+    quote: String,
+}
+
+impl SampleItem {
+    fn sort_key(&self) -> (&str, &str, &str) {
+        (&self.law, &self.art, &self.summary)
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "grade": self.grade,
+            "source": self.source,
+            "kind": self.kind,
+            "law": self.law,
+            "art": self.art,
+            "summary": self.summary,
+            "quote": self.quote,
+        })
+    }
+}
+
+fn grade_rank(g: &str) -> u8 {
+    match g {
+        "A" => 0,
+        "B" => 1,
+        "C" => 2,
+        "M" => 3,
+        _ => 4,
+    }
+}
+
+fn source_rank(s: &str) -> u8 {
+    match s {
+        "conflict" => 0,
+        "quantity_conflict" => 1,
+        "definition_conflict" => 2,
+        "fault" => 3,
+        _ => 4,
+    }
+}
+
+fn clean_text(s: &str, max_chars: usize) -> String {
+    let collapsed: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    let mut count = 0usize;
+    for ch in collapsed.chars() {
+        if count >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    out
+}
+
+fn fmt_int_comma(v: i64) -> String {
+    let neg = v < 0;
+    let s = v.unsigned_abs().to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::new();
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    if neg { format!("-{out}") } else { out }
+}
+
+fn format_art_loc(art_val: Option<&Value>, para_val: Option<&Value>, item_val: Option<&Value>) -> String {
+    if let Some(s) = art_val.and_then(Value::as_str) {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return clean_text(trimmed, 48);
+        }
+    }
+    let art = art_val.and_then(Value::as_i64).unwrap_or(0);
+    let para = para_val.and_then(Value::as_i64).unwrap_or(0);
+    let item = item_val.and_then(Value::as_i64).unwrap_or(0);
+    if art >= 100_000_000 {
+        let k = art / 100_000_000;
+        let sec = match k {
+            1 => "주문",
+            2 => "판결요지",
+            3 => "결정요지",
+            4 => "재결요지",
+            5 => "회답",
+            6 => "별표",
+            7 => "서식",
+            8 => "부록",
+            9 => "구조문",
+            10 => "신조문",
+            11 => "삼단비교",
+            12 => "위임정보",
+            13 => "관련법령",
+            14 => "체계도",
+            15 => "용어정의",
+            16 => "용어연계",
+            17 => "목록",
+            _ => "본문",
+        };
+        let n = art % 100_000_000;
+        let mut out = if n != 0 {
+            let (q, r) = (n / 1000, n % 1000);
+            if q == 0 {
+                format!("{sec} {r}")
+            } else if r != 0 {
+                format!("{sec} {q}의{r}")
+            } else {
+                format!("{sec} {q}")
+            }
+        } else {
+            sec.to_string()
+        };
+        if para > 0 {
+            out.push_str(&format!(" 문단 {para}"));
+        }
+        return out;
+    }
+    if art > 0 {
+        let (q, r) = (art / 1000, art % 1000);
+        let mut out = if r != 0 {
+            format!("제{q}조의{r}")
+        } else {
+            format!("제{q}조")
+        };
+        if para > 0 {
+            out.push_str(&format!(" 제{para}항"));
+        }
+        if item > 0 {
+            let (iq, ir) = (item / 1000, item % 1000);
+            if iq == 0 {
+                out.push_str(&format!(" 제{item}호"));
+            } else if ir != 0 {
+                out.push_str(&format!(" 제{iq}호의{ir}"));
+            } else {
+                out.push_str(&format!(" 제{iq}호"));
+            }
+        }
+        return out;
+    }
+    if para > 0 {
+        format!("문단 {para}")
+    } else {
+        "본문".into()
+    }
+}
+
+fn mod_ko(m: &str) -> &str {
+    match m {
+        "OBL" => "의무",
+        "PROHIB" => "금지",
+        "PERM" => "허용",
+        "NOPOWER" => "무권한",
+        "POWER" => "권한",
+        "EXEMPT" => "면제",
+        other => other,
+    }
+}
+
+fn unit_ko(u: &str) -> &str {
+    match u {
+        "won" => "원",
+        "pct" => "%",
+        "day" => "일",
+        "month" => "개월",
+        "year" => "년",
+        "hour" => "시간",
+        "min" => "분",
+        "person" => "명",
+        "meter" => "m",
+        "sqm" => "㎡",
+        "km" => "km",
+        other => other,
+    }
+}
+
+fn fmt_rat(v: Option<&Value>, unit: &str) -> Option<String> {
+    let arr = v?.as_array()?;
+    let num = arr.first()?.as_i64()?;
+    let den = arr.get(1).and_then(Value::as_i64).unwrap_or(1);
+    let u = unit_ko(unit);
+    if den == 1 {
+        Some(format!("{}{u}", fmt_int_comma(num)))
+    } else if den != 0 {
+        let f = (num as f64) / (den as f64);
+        Some(format!("{f:.2}{u}"))
+    } else {
+        None
+    }
+}
+
+fn fmt_interval(side: &Value, unit: &str) -> String {
+    let lo = fmt_rat(side.get("lo"), unit);
+    let hi = fmt_rat(side.get("hi"), unit);
+    let lo_open = side.get("lo_open").and_then(Value::as_bool).unwrap_or(false);
+    let hi_open = side.get("hi_open").and_then(Value::as_bool).unwrap_or(false);
+    match (lo, hi) {
+        (Some(a), Some(b)) if a == b => a,
+        (Some(a), Some(b)) => format!(
+            "{}{a}~{b}{}",
+            if lo_open { "(" } else { "[" },
+            if hi_open { ")" } else { "]" }
+        ),
+        (Some(a), None) => format!("{a} {}", if lo_open { "초과" } else { "이상" }),
+        (None, Some(b)) => format!("{b} {}", if hi_open { "미만" } else { "이하" }),
+        (None, None) => "구간".into(),
+    }
+}
+
+fn sample_from_fault(r: &Value) -> Option<SampleItem> {
+    let grade = r.get("grade").and_then(Value::as_str)?.to_string();
+    let kind = r.get("kind").and_then(Value::as_str)?.to_string();
+    let law_raw = r
+        .get("law_name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| r.get("law").and_then(Value::as_str))
+        .unwrap_or("");
+    let law = clean_text(law_raw, 60);
+    if law.is_empty() {
+        return None;
+    }
+    let art = format_art_loc(r.get("art"), r.get("para"), r.get("item"));
+    let msg = r.get("msg").and_then(Value::as_str).unwrap_or("");
+    let summary = if !msg.is_empty() {
+        clean_text(msg, 120)
+    } else if let Some(cite) = r.get("cite").and_then(Value::as_str) {
+        clean_text(&format!("인용 '{cite}'"), 120)
+    } else {
+        kind.clone()
+    };
+    let quote = r
+        .get("quote")
+        .and_then(Value::as_str)
+        .map(|q| clean_text(q, 100))
+        .unwrap_or_default();
+    Some(SampleItem {
+        grade,
+        source: "fault",
+        kind,
+        law,
+        art,
+        summary,
+        quote,
+    })
+}
+
+fn side_law_name(side: &Value) -> String {
+    let raw = side
+        .get("law_name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| side.get("law").and_then(Value::as_str))
+        .unwrap_or("");
+    clean_text(raw, 48)
+}
+
+fn sample_from_conflict(r: &Value) -> Option<SampleItem> {
+    let grade = r.get("grade").and_then(Value::as_str)?.to_string();
+    let kind = r
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("규범 충돌")
+        .to_string();
+    let a = r.get("a")?;
+    let b = r.get("b")?;
+    let la = side_law_name(a);
+    let lb = side_law_name(b);
+    if la.is_empty() && lb.is_empty() {
+        return None;
+    }
+    let law = if la == lb || lb.is_empty() {
+        la
+    } else if la.is_empty() {
+        lb
+    } else {
+        format!("{la} ↔ {lb}")
+    };
+    let aa = format_art_loc(a.get("art"), a.get("para"), a.get("item"));
+    let ba = format_art_loc(b.get("art"), b.get("para"), b.get("item"));
+    let art = if aa == ba { aa } else { format!("{aa} ↔ {ba}") };
+    let scope = r.get("scope").and_then(Value::as_str).unwrap_or("");
+    let subj = r.get("subj").and_then(Value::as_str).unwrap_or("");
+    let act = r
+        .get("act")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .replace('|', " ");
+    let ma = mod_ko(a.get("mod").and_then(Value::as_str).unwrap_or(""));
+    let mb = mod_ko(b.get("mod").and_then(Value::as_str).unwrap_or(""));
+    let prefix = if scope.is_empty() {
+        String::new()
+    } else {
+        format!("{scope}: ")
+    };
+    let summary = clean_text(
+        &format!("{prefix}주체 '{subj}', 행위 '{act}' ({ma} vs {mb})"),
+        120,
+    );
+    let quote = a
+        .get("text")
+        .and_then(Value::as_str)
+        .map(|q| clean_text(q, 100))
+        .unwrap_or_default();
+    Some(SampleItem {
+        grade,
+        source: "conflict",
+        kind,
+        law,
+        art,
+        summary,
+        quote,
+    })
+}
+
+fn sample_from_quantity(r: &Value) -> Option<SampleItem> {
+    let grade = r.get("grade").and_then(Value::as_str)?.to_string();
+    let kind = r
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("수치 불일치")
+        .to_string();
+    let a = r.get("a")?;
+    let b = r.get("b")?;
+    let la = side_law_name(a);
+    let lb = side_law_name(b);
+    if la.is_empty() && lb.is_empty() {
+        return None;
+    }
+    let law = if la == lb || lb.is_empty() {
+        la
+    } else if la.is_empty() {
+        lb
+    } else {
+        format!("{la} ↔ {lb}")
+    };
+    let aa = format_art_loc(a.get("art"), a.get("para"), a.get("item"));
+    let ba = format_art_loc(b.get("art"), b.get("para"), b.get("item"));
+    let art = if aa == ba { aa } else { format!("{aa} ↔ {ba}") };
+    let unit = r.get("unit").and_then(Value::as_str).unwrap_or("");
+    let subj = r.get("subj").and_then(Value::as_str).unwrap_or("");
+    let ia = fmt_interval(a, unit);
+    let ib = fmt_interval(b, unit);
+    let summary = clean_text(
+        &format!("주체 '{subj}' 수치 구간 불일치 ({ia} vs {ib})"),
+        120,
+    );
+    let quote = a
+        .get("text")
+        .and_then(Value::as_str)
+        .map(|q| clean_text(q, 100))
+        .unwrap_or_default();
+    Some(SampleItem {
+        grade,
+        source: "quantity_conflict",
+        kind,
+        law,
+        art,
+        summary,
+        quote,
+    })
+}
+
+fn sample_from_definition(r: &Value) -> Option<SampleItem> {
+    let grade = r.get("grade").and_then(Value::as_str).unwrap_or("M").to_string();
+    let kind = r
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("정의 불일치")
+        .to_string();
+    let term = r.get("term").and_then(Value::as_str).unwrap_or("");
+    let variants = r.get("variants").and_then(Value::as_array)?;
+    let v0 = variants.first()?;
+    let l0 = side_law_name(v0);
+    let l1 = variants.get(1).map(side_law_name).unwrap_or_default();
+    let law = if l0.is_empty() {
+        clean_text(r.get("family").and_then(Value::as_str).unwrap_or(""), 60)
+    } else if l1.is_empty() || l0 == l1 {
+        l0
+    } else {
+        format!("{l0} ↔ {l1}")
+    };
+    if law.is_empty() {
+        return None;
+    }
+    let a0 = format_art_loc(v0.get("art"), v0.get("para"), v0.get("item"));
+    let a1 = variants
+        .get(1)
+        .map(|v| format_art_loc(v.get("art"), v.get("para"), v.get("item")))
+        .unwrap_or_default();
+    let art = if a1.is_empty() || a0 == a1 {
+        a0
+    } else {
+        format!("{a0} ↔ {a1}")
+    };
+    let summary = clean_text(
+        &format!("용어 '{term}' 정의가 {}곳에서 다름", variants.len()),
+        120,
+    );
+    let quote = v0
+        .get("text")
+        .and_then(Value::as_str)
+        .map(|q| clean_text(q, 100))
+        .unwrap_or_default();
+    Some(SampleItem {
+        grade,
+        source: "definition_conflict",
+        kind,
+        law,
+        art,
+        summary,
+        quote,
+    })
+}
+
+fn push_bucket_sample(
+    buckets: &mut BTreeMap<(u8, u8, String), Vec<SampleItem>>,
+    cand: SampleItem,
+) {
+    let key = (grade_rank(&cand.grade), source_rank(cand.source), cand.kind.clone());
+    let vec = buckets.entry(key).or_default();
+    if let Some(pos) = vec.iter().position(|x| x.law == cand.law) {
+        if cand.sort_key() < vec[pos].sort_key() {
+            vec[pos] = cand;
+            vec.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+        }
+        return;
+    }
+    if vec.len() < SAMPLE_BUCKET_CAP {
+        vec.push(cand);
+        vec.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+    } else if let Some(last) = vec.last() {
+        if cand.sort_key() < last.sort_key() {
+            let idx = vec.len() - 1;
+            vec[idx] = cand;
+            vec.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+        }
+    }
+}
+
+fn stream_jsonl_samples<F>(
+    path: &Path,
+    buckets: &mut BTreeMap<(u8, u8, String), Vec<SampleItem>>,
+    mut convert: F,
+) where
+    F: FnMut(&Value) -> Option<SampleItem>,
+{
+    let Ok(file) = fs::File::open(path) else {
+        return;
+    };
+    let reader = BufReader::new(file);
+    for line in reader.lines().map_while(Result::ok) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(&line) {
+            if let Some(item) = convert(&v) {
+                push_bucket_sample(buckets, item);
+            }
+        }
+    }
+}
+
+fn sanitize_sample(mut s: SampleItem) -> Option<SampleItem> {
+    let head = format!("{} {} {}", s.law, s.art, s.summary);
+    if !sensitive_guard::check_text(&head).is_empty() {
+        return None;
+    }
+    if !s.quote.is_empty() && !sensitive_guard::check_text(&s.quote).is_empty() {
+        s.quote.clear();
+    }
+    Some(s)
+}
+
+fn collect_corpus_samples(dirs: &[PathBuf]) -> Vec<Value> {
+    let mut buckets: BTreeMap<(u8, u8, String), Vec<SampleItem>> = BTreeMap::new();
+    for p in dirs {
+        stream_jsonl_samples(&p.join("faults.jsonl"), &mut buckets, sample_from_fault);
+        stream_jsonl_samples(&p.join("conflicts.jsonl"), &mut buckets, sample_from_conflict);
+        stream_jsonl_samples(
+            &p.join("quantity_conflicts.jsonl"),
+            &mut buckets,
+            sample_from_quantity,
+        );
+        stream_jsonl_samples(
+            &p.join("definition_conflicts.jsonl"),
+            &mut buckets,
+            sample_from_definition,
+        );
+    }
+    if buckets.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(MAX_SAMPLES_PER_CORPUS);
+    for round in 0..SAMPLE_BUCKET_CAP {
+        if out.len() >= MAX_SAMPLES_PER_CORPUS {
+            break;
+        }
+        for vec in buckets.values() {
+            if out.len() >= MAX_SAMPLES_PER_CORPUS {
+                break;
+            }
+            if let Some(cand) = vec.get(round) {
+                if let Some(clean) = sanitize_sample(cand.clone()) {
+                    out.push(clean.to_json());
+                }
+            }
+        }
+    }
+    out
+}
+
 fn detail(corpora: &BTreeMap<String, Vec<PathBuf>>, out: &Path) -> Value {
     let mut d_levels = Map::new();
     let mut d_reasons = Map::new();
     let mut d_tails = Map::new();
     let mut d_faults = Map::new();
+    let mut d_samples = Map::new();
     let mut d_sources = Map::new();
 
     for (name, dirs) in corpora {
@@ -322,6 +849,10 @@ fn detail(corpora: &BTreeMap<String, Vec<PathBuf>>, out: &Path) -> Value {
             name.clone(),
             Value::Object(faults.into_iter().map(|(k, v)| (k, json!(v))).collect()),
         );
+        let samples = collect_corpus_samples(dirs);
+        if !samples.is_empty() {
+            d_samples.insert(name.clone(), Value::Array(samples));
+        }
     }
 
     if let Some(sa) = load_obj(&out.join("source_audit.json")) {
@@ -345,6 +876,7 @@ fn detail(corpora: &BTreeMap<String, Vec<PathBuf>>, out: &Path) -> Value {
         "fail_reason": d_reasons,
         "unknown_tails": d_tails,
         "faults": d_faults,
+        "samples": d_samples,
         "sources": d_sources,
     })
 }
@@ -881,5 +1413,59 @@ mod tests {
         assert_eq!(m["audit_declarations"], 42);
         assert_eq!(m["audit_runs"], 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_corpus_samples_is_order_independent_and_scrubs_sensitive_quotes() {
+        let dir1 = std::env::temp_dir().join(format!("klaw_ir_samp1_{}", std::process::id()));
+        let dir2 = std::env::temp_dir().join(format!("klaw_ir_samp2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir1);
+        let _ = fs::remove_dir_all(&dir2);
+        fs::create_dir_all(&dir1).unwrap();
+        fs::create_dir_all(&dir2).unwrap();
+
+        let synth_ip = format!("{}.{}.{}.{}", 203, 0, 113, 10);
+        let f_lines = vec![
+            r#"{"grade":"M","kind":"invalidDate","law_name":"사건B","art":300000000,"para":2,"msg":"유효하지 않은 날짜: 1975.2.31.","quote":"1975.2.31.자 처분"}"#.to_string(),
+            r#"{"grade":"A","kind":"deletedArticle","law_name":"사건A","art":200000000,"para":1,"msg":"삭제된 조문 인용: 가상법 제10조","quote":"가상법 제10조에 따름"}"#.to_string(),
+            format!(
+                r#"{{"grade":"M","kind":"citeOrder","law_name":"사건C","art":500000000,"para":1,"msg":"인용 순서 역전: 제2호제1항","quote":"접속 주소 {synth_ip} 확인"}}"#
+            ),
+        ];
+        let q_lines = vec![
+            r#"{"grade":"C","kind":"수치 불일치","unit":"day","subj":"사업자","a":{"law_name":"공정위 의결","art":500000000,"para":1,"lo":[30,1],"hi":[30,1]},"b":{"law_name":"가상법","art":5000,"lo":[10,1],"hi":[10,1]}}"#.to_string(),
+        ];
+        let c_lines = vec![
+            r#"{"grade":"B","kind":"규범 충돌","subj":"신청인","act":"신고","a":{"law_name":"해석A","art":500000000,"para":0,"mod":"OBL"},"b":{"law_name":"가상법","art":3000,"mod":"PROHIB"}}"#.to_string(),
+        ];
+
+        fs::write(dir1.join("faults.jsonl"), f_lines.join("\n") + "\n").unwrap();
+        fs::write(dir1.join("quantity_conflicts.jsonl"), q_lines.join("\n") + "\n").unwrap();
+        fs::write(dir1.join("conflicts.jsonl"), c_lines.join("\n") + "\n").unwrap();
+
+        let mut f_rev = f_lines.clone();
+        f_rev.reverse();
+        fs::write(dir2.join("faults.jsonl"), f_rev.join("\n") + "\n").unwrap();
+        fs::write(dir2.join("quantity_conflicts.jsonl"), q_lines.join("\n") + "\n").unwrap();
+        fs::write(dir2.join("conflicts.jsonl"), c_lines.join("\n") + "\n").unwrap();
+
+        let s1 = collect_corpus_samples(&[dir1.clone()]);
+        let s2 = collect_corpus_samples(&[dir2.clone()]);
+        assert_eq!(s1, s2, "입력 줄 순서에 무관하게 동일 샘플이 나와야 한다");
+        assert_eq!(s1.len(), 5);
+        // 등급 순서 A → B → C → M 유지 확인
+        assert_eq!(s1[0]["grade"], "A");
+        assert_eq!(s1[0]["art"], "판결요지 문단 1");
+        assert_eq!(s1[1]["grade"], "B");
+        assert_eq!(s1[1]["kind"], "규범 충돌");
+        assert_eq!(s1[1]["art"], "회답 ↔ 제3조");
+        assert_eq!(s1[2]["grade"], "C");
+        assert_eq!(s1[2]["kind"], "수치 불일치");
+        // 민감정보가 들어 있는 quote는 비워지고 항목 자체는 유지되어야 한다.
+        let c_item = s1.iter().find(|v| v["law"] == "사건C").expect("사건C 포함");
+        assert_eq!(c_item["quote"], "", "민감정보가 든 quote가 비워지지 않음: {c_item}");
+
+        let _ = fs::remove_dir_all(&dir1);
+        let _ = fs::remove_dir_all(&dir2);
     }
 }

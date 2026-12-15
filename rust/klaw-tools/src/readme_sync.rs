@@ -1555,7 +1555,7 @@ pub fn check_repo(root: &Path) -> Vec<String> {
             }
         }
 
-        let hits = crate::sensitive_guard::check("Write", &serde_json::json!({ "content": txt }));
+        let hits = crate::sensitive_guard::check_text(&txt);
         for h in hits {
             errs.push(format!("{name}: 민감 정보 탐지: {h}"));
         }

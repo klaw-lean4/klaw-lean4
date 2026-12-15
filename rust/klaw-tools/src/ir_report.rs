@@ -25,17 +25,146 @@ const END: &str = "<!-- 코멘트 끝 -->";
 const GRADE_NOTE: &str = "A 구조 결함(커널 확인), B 모든 상황에서 충돌, C 증인이 있거나 읽기에 따라 충돌, M 기계적 신호";
 const BUG_LABELS: &[&str] = &["bug", "false-positive"];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct DocGroup {
+    order: u8,
+    id: &'static str,
+    name: &'static str,
+    expanded: bool,
+}
+
+fn doc_group(c: &str) -> DocGroup {
+    match c {
+        "law" | "law_admrul" | "admrul" => DocGroup {
+            order: 0,
+            id: "core_law",
+            name: "법령·행정규칙",
+            expanded: false,
+        },
+        "ordin" => DocGroup {
+            order: 1,
+            id: "core_ordin",
+            name: "자치법규",
+            expanded: false,
+        },
+        "detc" => DocGroup {
+            order: 2,
+            id: "detc",
+            name: "헌재결정례",
+            expanded: true,
+        },
+        "prec" => DocGroup {
+            order: 3,
+            id: "prec",
+            name: "판례",
+            expanded: true,
+        },
+        "expc" => DocGroup {
+            order: 4,
+            id: "expc",
+            name: "법령해석례(법제처)",
+            expanded: true,
+        },
+        k if k.ends_with("CgmExpc") => DocGroup {
+            order: 5,
+            id: "cgm_expc",
+            name: "부처별 법령해석",
+            expanded: true,
+        },
+        "acr" | "ecc" | "eiac" | "fsc" | "ftc" | "iaciac" | "kcc" | "nhrck" | "nlrc" | "oclt"
+        | "ppc" | "sfc" => DocGroup {
+            order: 6,
+            id: "committee",
+            name: "위원회 결정문·의결서",
+            expanded: true,
+        },
+        "baiPvcs" => DocGroup {
+            order: 7,
+            id: "bai",
+            name: "감사원 사전컨설팅",
+            expanded: true,
+        },
+        "decc" => DocGroup {
+            order: 8,
+            id: "decc",
+            name: "행정심판례",
+            expanded: true,
+        },
+        "acrSpecialDecc" | "adapSpecialDecc" | "kmstSpecialDecc" | "ttSpecialDecc" => DocGroup {
+            order: 9,
+            id: "special_decc",
+            name: "특별행정심판례",
+            expanded: true,
+        },
+        "school" | "public" | "pi" => DocGroup {
+            order: 10,
+            id: "institution",
+            name: "학칙·공단·공공기관 규정",
+            expanded: true,
+        },
+        "licbyl" | "admbyl" | "ordinbyl" => DocGroup {
+            order: 11,
+            id: "annex",
+            name: "별표·서식",
+            expanded: true,
+        },
+        "trty" => DocGroup {
+            order: 12,
+            id: "trty",
+            name: "조약",
+            expanded: true,
+        },
+        "eflaw_current" | "eflaw_upcoming" | "eflaw_history" | "elaw" => DocGroup {
+            order: 13,
+            id: "eflaw",
+            name: "시행일·영문 법령",
+            expanded: true,
+        },
+        "oldAndNew" | "admrulOldAndNew" | "thdCmp_cite" | "thdCmp_deleg" | "lsDelegated"
+        | "lsRlt" | "lsStmd" => DocGroup {
+            order: 14,
+            id: "relation",
+            name: "신구법·삼단비교·위임·체계도",
+            expanded: true,
+        },
+        "lstrm" | "lstrmRlt" | "lstrmRltJo" | "dlytrmRlt" | "delHst" | "drlaw" | "lnkLs"
+        | "lnkOrd" | "lsAbrv" | "oneview" | "lstrmAI" | "dlytrm" => DocGroup {
+            order: 15,
+            id: "term_catalog",
+            name: "법령·일상용어 및 목록",
+            expanded: true,
+        },
+        _ => DocGroup {
+            order: 99,
+            id: "other",
+            name: "기타 문서",
+            expanded: true,
+        },
+    }
+}
+
+/// 구조 검사별 신호 표(코퍼스 > 6)에서 쓸 대분류 인덱스:
+/// 0 법령·자치법규, 1 결정·판례·해석·심판, 2 기관·별표·조약, 3 시행일·관계·용어
+fn macro_bucket(c: &str) -> usize {
+    match doc_group(c).order {
+        0 | 1 => 0,
+        2..=9 => 1,
+        10..=12 => 2,
+        _ => 3,
+    }
+}
+
 fn is_core_corpus(c: &str) -> bool {
     matches!(c, "law" | "law_admrul" | "ordin" | "admrul")
 }
 
-fn corpus_sort_key(c: &str) -> (u8, &str) {
-    match c {
-        "law" | "law_admrul" => (0, c),
-        "ordin" => (1, c),
-        "admrul" => (2, c),
-        _ => (3, c),
-    }
+fn corpus_sort_key(c: &str) -> (u8, u8, &str) {
+    let sub = match c {
+        "law" | "law_admrul" => 0,
+        "admrul" => 1,
+        _ => 0,
+    };
+    (doc_group(c).order, sub, c)
 }
 
 fn corpus_name(c: &str) -> &str {
@@ -104,6 +233,7 @@ fn kind_name(k: &str) -> &str {
         "deletedPara" => "삭제된 항 인용",
         "duplicateArticle" => "같은 조 번호가 둘",
         "addendumDangling" => "부칙의 없는 조 인용",
+        "addendumDateClash" => "부칙 시행일 충돌 후보",
         "delegationUnreceived" => "위임 미이행 후보",
         "junyongCycle" => "준용 순환",
         "unconstitutionalInForce" => "위헌 결정 조문이 남음",
@@ -113,10 +243,415 @@ fn kind_name(k: &str) -> &str {
         "effectiveDate" => "시행일 불일치 후보",
         "citeOrder" => "인용 순서 역전",
         "provisionExpired" => "시효 만료 조문",
+        "validityExpired" => "유효기간 만료 조문",
         "invalidDate" => "유효하지 않은 날짜",
         "repeatedWord" => "단어 반복",
         other => other,
     }
+}
+
+fn fault_grade_rank(label: &str) -> u8 {
+    match label.chars().next().unwrap_or('Z') {
+        'A' => 0,
+        'B' => 1,
+        'C' => 2,
+        'M' => 3,
+        _ => 4,
+    }
+}
+
+struct CorpusDet {
+    refs: i64,
+    refs_ok: i64,
+    has_refs: bool,
+    units: i64,
+    parsed: i64,
+    has_parse: bool,
+    a: Option<i64>,
+    b: Option<i64>,
+    c: Option<i64>,
+    m: Option<i64>,
+    conflicts: i64,
+    qty_conflicts: i64,
+    def_conflicts: i64,
+    /// `(rank, label, count)` 목록 (구조 결함 + 충돌·수치·정의)
+    breakdown: Vec<(u8, String, i64)>,
+}
+
+impl CorpusDet {
+    fn total_signals(&self) -> i64 {
+        self.a.unwrap_or(0)
+            + self.b.unwrap_or(0)
+            + self.c.unwrap_or(0)
+            + self.m.unwrap_or(0)
+            + self.conflicts
+            + self.qty_conflicts
+            + self.def_conflicts
+    }
+}
+
+fn corpus_detection(
+    c: &str,
+    metrics_corps: Option<&serde_json::Map<String, Value>>,
+    build_faults: Option<&serde_json::Map<String, Value>>,
+) -> CorpusDet {
+    let m = metrics_corps.and_then(|mc| mc.get(c)).and_then(Value::as_object);
+    let fm = build_faults.and_then(|bf| bf.get(c)).and_then(Value::as_object);
+
+    let (refs_ok, refs, has_refs) = match (
+        m.and_then(|o| o.get("refs_ok")).and_then(Value::as_i64),
+        m.and_then(|o| o.get("refs")).and_then(Value::as_i64),
+    ) {
+        (Some(ok), Some(tot)) => (ok, tot, true),
+        _ => (0, 0, false),
+    };
+    let (parsed, units, has_parse) = match (
+        m.and_then(|o| o.get("parsed")).and_then(Value::as_i64),
+        m.and_then(|o| o.get("units")).and_then(Value::as_i64),
+    ) {
+        (Some(ok), Some(tot)) => (ok, tot, true),
+        _ => (0, 0, false),
+    };
+
+    let mut fault_a = 0i64;
+    let mut fault_m = 0i64;
+    let mut breakdown: Vec<(u8, String, i64)> = Vec::new();
+    if let Some(fmap) = fm {
+        for (k, v) in fmap {
+            let n = v.as_i64().unwrap_or(0);
+            if n <= 0 {
+                continue;
+            }
+            let mut sp = k.splitn(2, '/');
+            let gr = sp.next().unwrap_or("");
+            let nm = sp.next().unwrap_or(k);
+            if gr == "A" {
+                fault_a += n;
+            } else if gr == "M" {
+                fault_m += n;
+            }
+            breakdown.push((fault_grade_rank(gr), format!("{gr} {}", kind_name(nm)), n));
+        }
+    }
+
+    let a = m
+        .and_then(|o| o.get("grade_a"))
+        .and_then(Value::as_i64)
+        .or_else(|| fm.map(|_| fault_a));
+    let b = m.and_then(|o| o.get("grade_b")).and_then(Value::as_i64);
+    let c_gr = m.and_then(|o| o.get("grade_c")).and_then(Value::as_i64);
+    let m_gr = m
+        .and_then(|o| o.get("grade_m"))
+        .and_then(Value::as_i64)
+        .or_else(|| fm.map(|_| fault_m));
+
+    let conflicts = m
+        .and_then(|o| o.get("conflicts"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let qty_conflicts = m
+        .and_then(|o| o.get("quantity_conflicts"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let def_conflicts = m
+        .and_then(|o| o.get("definition_conflicts"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+
+    if conflicts > 0 {
+        breakdown.push((1, "규범 충돌".into(), conflicts));
+    }
+    if qty_conflicts > 0 {
+        breakdown.push((2, "수치 불일치".into(), qty_conflicts));
+    }
+    if def_conflicts > 0 {
+        breakdown.push((3, "정의 불일치".into(), def_conflicts));
+    }
+    breakdown.sort_by(|x, y| x.0.cmp(&y.0).then_with(|| y.2.cmp(&x.2)).then_with(|| x.1.cmp(&y.1)));
+
+    CorpusDet {
+        refs,
+        refs_ok,
+        has_refs,
+        units,
+        parsed,
+        has_parse,
+        a,
+        b,
+        c: c_gr,
+        m: m_gr,
+        conflicts,
+        qty_conflicts,
+        def_conflicts,
+        breakdown,
+    }
+}
+
+fn fmt_breakdown(items: &[(u8, String, i64)], limit: usize) -> String {
+    if items.is_empty() {
+        return "없음".into();
+    }
+    let mut parts: Vec<String> = items
+        .iter()
+        .take(limit)
+        .map(|(_, label, n)| format!("{}({})", esc(label), fmt_comma(*n)))
+        .collect();
+    if items.len() > limit {
+        parts.push(format!("외 {}종", items.len() - limit));
+    }
+    parts.join(", ")
+}
+
+fn render_doc_group_summary(
+    all_corpora: &[String],
+    metrics_corps: Option<&serde_json::Map<String, Value>>,
+    build_faults: Option<&serde_json::Map<String, Value>>,
+) -> Option<String> {
+    if all_corpora.is_empty() {
+        return None;
+    }
+    let mut groups: BTreeMap<DocGroup, Vec<&String>> = BTreeMap::new();
+    for c in all_corpora {
+        groups.entry(doc_group(c)).or_default().push(c);
+    }
+    let mut rows = Vec::new();
+    for (g, cs) in groups {
+        let mut refs = 0i64;
+        let mut refs_ok = 0i64;
+        let mut has_refs = false;
+        let mut units = 0i64;
+        let mut parsed = 0i64;
+        let mut has_parse = false;
+        let mut ga: Option<i64> = None;
+        let mut gb: Option<i64> = None;
+        let mut gc: Option<i64> = None;
+        let mut gm: Option<i64> = None;
+        let mut sem_tot = 0i64;
+        let mut det_corps = 0usize;
+        let mut kinds: BTreeMap<(u8, String), i64> = BTreeMap::new();
+
+        for c in &cs {
+            let d = corpus_detection(c, metrics_corps, build_faults);
+            if d.has_refs {
+                refs += d.refs;
+                refs_ok += d.refs_ok;
+                has_refs = true;
+            }
+            if d.has_parse {
+                units += d.units;
+                parsed += d.parsed;
+                has_parse = true;
+            }
+            if let Some(v) = d.a {
+                ga = Some(ga.unwrap_or(0) + v);
+            }
+            if let Some(v) = d.b {
+                gb = Some(gb.unwrap_or(0) + v);
+            }
+            if let Some(v) = d.c {
+                gc = Some(gc.unwrap_or(0) + v);
+            }
+            if let Some(v) = d.m {
+                gm = Some(gm.unwrap_or(0) + v);
+            }
+            sem_tot += d.conflicts + d.qty_conflicts + d.def_conflicts;
+            if d.total_signals() > 0 {
+                det_corps += 1;
+            }
+            for (rk, label, n) in d.breakdown {
+                *kinds.entry((rk, label)).or_insert(0) += n;
+            }
+        }
+        let mut bk: Vec<(u8, String, i64)> = kinds
+            .into_iter()
+            .map(|((rk, label), n)| (rk, label, n))
+            .collect();
+        bk.sort_by(|x, y| x.0.cmp(&y.0).then_with(|| y.2.cmp(&x.2)).then_with(|| x.1.cmp(&y.1)));
+
+        rows.push(vec![
+            g.name.into(),
+            fmt_comma(cs.len() as i64),
+            format!("{}/{}", fmt_comma(det_corps as i64), fmt_comma(cs.len() as i64)),
+            if has_refs { p2(pct(Some(refs_ok), Some(refs))) } else { "모름".into() },
+            if has_parse { p2(pct(Some(parsed), Some(units))) } else { "미측정".into() },
+            fmt_opt(ga),
+            gb.map(fmt_comma).unwrap_or_else(|| "-".into()),
+            gc.map(fmt_comma).unwrap_or_else(|| "-".into()),
+            fmt_opt(gm),
+            fmt_comma(sem_tot),
+            fmt_breakdown(&bk, 3),
+        ]);
+    }
+    Some(format!(
+        "### 문서 종류별 검출 요약\n\n{}",
+        table(
+            &[
+                "문서 종류", "코퍼스", "검출 코퍼스", "유효 인용률", "IR 파싱률",
+                "A", "B", "C", "M", "충돌·불일치", "주요 검출 유형",
+            ],
+            &rows,
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9],
+        )
+    ))
+}
+
+fn render_expanded_detections(
+    all_corpora: &[String],
+    metrics_corps: Option<&serde_json::Map<String, Value>>,
+    build_faults: Option<&serde_json::Map<String, Value>>,
+) -> Option<String> {
+    let expanded: Vec<&String> = all_corpora
+        .iter()
+        .filter(|c| doc_group(c).expanded)
+        .collect();
+    if expanded.is_empty() {
+        return None;
+    }
+    let mut rows = Vec::new();
+    let mut clean_by_group: BTreeMap<DocGroup, Vec<String>> = BTreeMap::new();
+    for c in expanded {
+        let g = doc_group(c);
+        let d = corpus_detection(c, metrics_corps, build_faults);
+        if d.total_signals() == 0 {
+            clean_by_group.entry(g).or_default().push(corpus_name(c).to_string());
+            continue;
+        }
+        rows.push(vec![
+            g.name.into(),
+            esc(corpus_name(c)),
+            fmt_opt(d.a),
+            d.b.map(fmt_comma).unwrap_or_else(|| "-".into()),
+            d.c.map(fmt_comma).unwrap_or_else(|| "-".into()),
+            fmt_opt(d.m),
+            fmt_comma(d.conflicts),
+            fmt_comma(d.qty_conflicts),
+            fmt_comma(d.def_conflicts),
+            fmt_breakdown(&d.breakdown, 6),
+        ]);
+    }
+    let mut out = vec!["### 확장 문서 종류별 검출 상세".to_string()];
+    if rows.is_empty() {
+        out.push("확장 문서 종류에서 검출된 신호가 없습니다.".into());
+    } else {
+        out.push(table(
+            &[
+                "문서 종류", "코퍼스", "A", "B", "C", "M", "충돌", "수치", "정의", "검출 결함 내역",
+            ],
+            &rows,
+            &[2, 3, 4, 5, 6, 7, 8],
+        ));
+    }
+    if !clean_by_group.is_empty() {
+        let parts: Vec<String> = clean_by_group
+            .into_iter()
+            .map(|(g, names)| {
+                let total = names.len();
+                let preview = if total <= 6 {
+                    names.join(", ")
+                } else {
+                    format!("{} 외 {}종", names[..5].join(", "), total - 5)
+                };
+                format!("{} {}종({})", g.name, total, esc(&preview))
+            })
+            .collect();
+        out.push(format!("검출 0건 확장 코퍼스: {}.", parts.join(" · ")));
+    }
+    Some(out.join("\n\n"))
+}
+
+fn render_expanded_samples(
+    build_samples: Option<&serde_json::Map<String, Value>>,
+) -> Option<String> {
+    let smap = build_samples?;
+    let mut by_group: BTreeMap<DocGroup, Vec<(&String, Vec<&Value>)>> = BTreeMap::new();
+    let mut keys: Vec<&String> = smap
+        .keys()
+        .filter(|c| doc_group(c).expanded)
+        .collect();
+    keys.sort_by(|a, b| corpus_sort_key(a).cmp(&corpus_sort_key(b)));
+    for c in keys {
+        let Some(arr) = smap[c].as_array() else { continue };
+        if arr.is_empty() {
+            continue;
+        }
+        let items: Vec<&Value> = arr.iter().collect();
+        by_group.entry(doc_group(c)).or_default().push((c, items));
+    }
+    if by_group.is_empty() {
+        return None;
+    }
+
+    const MAX_PER_GROUP: usize = 8;
+    let mut out = vec![
+        "### 확장 문서 종류별 검출 후보 사례".to_string(),
+        "빌드 출력(`faults.jsonl`, `*conflicts.jsonl`)에서 등급 우선(A → B → C → M)으로 결정적으로 추린 **대조 전 기계 후보**입니다. 원문 XML과 대조해 확인된 발견은 4절에만 싣습니다.[^b]".to_string(),
+    ];
+    for (g, mut corp_lists) in by_group {
+        // 높은 등급 후보가 있는 코퍼스를 먼저 배치해 라운드로빈으로 골고루 보여 준다.
+        corp_lists.sort_by(|a, b| {
+            let ra = a.1.first()
+                .and_then(|v| v.get("grade").and_then(Value::as_str))
+                .map(fault_grade_rank)
+                .unwrap_or(9);
+            let rb = b.1.first()
+                .and_then(|v| v.get("grade").and_then(Value::as_str))
+                .map(fault_grade_rank)
+                .unwrap_or(9);
+            ra.cmp(&rb).then_with(|| corpus_sort_key(a.0).cmp(&corpus_sort_key(b.0)))
+        });
+
+        let mut picked: Vec<(&String, &Value)> = Vec::new();
+        let max_len = corp_lists.iter().map(|(_, v)| v.len()).max().unwrap_or(0);
+        for round in 0..max_len {
+            if picked.len() >= MAX_PER_GROUP {
+                break;
+            }
+            for (c, items) in &corp_lists {
+                if picked.len() >= MAX_PER_GROUP {
+                    break;
+                }
+                if let Some(item) = items.get(round) {
+                    picked.push((c, item));
+                }
+            }
+        }
+        if picked.is_empty() {
+            continue;
+        }
+        picked.sort_by(|a, b| {
+            let ra = a.1.get("grade").and_then(Value::as_str).map(fault_grade_rank).unwrap_or(9);
+            let rb = b.1.get("grade").and_then(Value::as_str).map(fault_grade_rank).unwrap_or(9);
+            ra.cmp(&rb).then_with(|| corpus_sort_key(a.0).cmp(&corpus_sort_key(b.0)))
+        });
+
+        let mut rows = Vec::new();
+        for (c, item) in picked {
+            let grade = item.get("grade").and_then(Value::as_str).unwrap_or("-");
+            let kind_raw = item.get("kind").and_then(Value::as_str).unwrap_or("");
+            let law = item.get("law").and_then(Value::as_str).unwrap_or("");
+            let art = item.get("art").and_then(Value::as_str).unwrap_or("");
+            let summary = item.get("summary").and_then(Value::as_str).unwrap_or("");
+            let loc = if art.is_empty() {
+                esc(law)
+            } else {
+                format!("{} · {}", esc(law), esc(art))
+            };
+            rows.push(vec![
+                esc(corpus_name(c)),
+                esc(grade),
+                esc(kind_name(kind_raw)),
+                loc,
+                esc(summary),
+            ]);
+        }
+        out.push(format!("#### {}", g.name));
+        out.push(table(
+            &["코퍼스", "등급", "검사", "문서 · 위치", "검출 내용"],
+            &rows,
+            &[],
+        ));
+    }
+    Some(out.join("\n\n"))
 }
 
 pub fn esc(s: &str) -> String {
@@ -570,7 +1105,7 @@ pub fn guard_dir(dir: &Path) -> Vec<String> {
             } else if p.is_file() {
                 if let Ok(bytes) = fs::read(&p) {
                     let text = String::from_utf8_lossy(&bytes);
-                    let found = sensitive_guard::check("Write", &json!({"content": text}));
+                    let found = sensitive_guard::check_text(&text);
                     let rel = p.strip_prefix(root).unwrap_or(&p).display();
                     for lbl in found {
                         hits.push(format!("{rel}: {lbl}"));
@@ -1101,143 +1636,193 @@ pub fn render(
     };
 
     // 3. 분야별 현황
-    let fields = if build.is_empty() {
-        "빌드의 세부 기록이 없습니다.".into()
-    } else {
-        used.insert("b");
-        let mut out_parts = Vec::new();
-        let mut body = Vec::new();
-        if let Some(levels) = build.get("levels").and_then(Value::as_object) {
-            let mut cs: Vec<&String> = levels.keys().collect();
-            cs.sort_by(|a, b| corpus_sort_key(a).cmp(&corpus_sort_key(b)));
-            for c in cs {
-                if let Some(lvo) = levels[c].as_object() {
-                    let mut ks: Vec<&String> = lvo.keys().collect();
-                    ks.sort();
-                    for k in ks {
-                        let v = &lvo[k];
-                        let ok = v.get("ok").and_then(Value::as_i64).unwrap_or(0);
-                        let fail = v.get("fail").and_then(Value::as_i64).unwrap_or(0);
-                        body.push(vec![
-                            corpus_name(c).into(),
-                            level_name(k).into(),
-                            fmt_comma(ok + fail),
-                            p2(pct(Some(ok), Some(ok + fail))),
-                        ]);
-                    }
+    let fields = {
+        let last_corps = rows
+            .last()
+            .and_then(|r| r.get("corpora"))
+            .and_then(Value::as_object);
+        let build_faults = build.get("faults").and_then(Value::as_object);
+        let build_samples = build.get("samples").and_then(Value::as_object);
+        let mut all_corpora: Vec<String> = Vec::new();
+        if let Some(mc) = last_corps {
+            for k in mc.keys() {
+                if !all_corpora.contains(k) {
+                    all_corpora.push(k.clone());
                 }
             }
         }
-        out_parts.push("### 법령 위계별 파싱".into());
-        out_parts.push(table(&["코퍼스", "위계", "문장 단위", "IR 파싱률"], &body, &[2, 3]));
-
-        if let Some(faults) = build.get("faults").and_then(Value::as_object) {
-            let mut cs: Vec<&String> = faults.keys().collect();
-            cs.sort_by(|a, b| corpus_sort_key(a).cmp(&corpus_sort_key(b)));
-            let mut kind_totals: BTreeMap<String, i64> = BTreeMap::new();
-            for c in &cs {
-                if let Some(fm) = faults[*c].as_object() {
-                    for (k, v) in fm {
-                        *kind_totals.entry(k.clone()).or_insert(0) += v.as_i64().unwrap_or(0);
-                    }
+        if let Some(bf) = build_faults {
+            for k in bf.keys() {
+                if !all_corpora.contains(k) {
+                    all_corpora.push(k.clone());
                 }
             }
-            let mut kinds: Vec<(String, i64)> = kind_totals.into_iter().collect();
-            kinds.sort_by(|a, b| {
-                let ga = a.0.chars().next().unwrap_or('Z');
-                let gb = b.0.chars().next().unwrap_or('Z');
-                ga.cmp(&gb).then_with(|| b.1.cmp(&a.1)).then_with(|| a.0.cmp(&b.0))
-            });
-            out_parts.push("### 구조 검사별 신호 수".into());
-            if cs.len() <= 6 {
-                let mut head: Vec<String> = vec!["등급".into(), "검사".into()];
+        }
+        if let Some(lv) = build.get("levels").and_then(Value::as_object) {
+            for k in lv.keys() {
+                if !all_corpora.contains(k) {
+                    all_corpora.push(k.clone());
+                }
+            }
+        }
+        all_corpora.sort_by(|a, b| corpus_sort_key(a).cmp(&corpus_sort_key(b)));
+
+        if build.is_empty() && all_corpora.is_empty() {
+            "빌드의 세부 기록이 없습니다.".into()
+        } else {
+            if !build.is_empty() {
+                used.insert("b");
+            }
+            if last_corps.is_some() {
+                used.insert("m");
+            }
+            let mut out_parts = Vec::new();
+
+            if let Some(sec) = render_doc_group_summary(&all_corpora, last_corps, build_faults) {
+                out_parts.push(sec);
+            }
+            if let Some(sec) = render_expanded_detections(&all_corpora, last_corps, build_faults) {
+                out_parts.push(sec);
+            }
+            if let Some(sec) = render_expanded_samples(build_samples) {
+                out_parts.push(sec);
+            }
+
+            if let Some(faults) = build_faults {
+                let mut cs: Vec<&String> = faults.keys().collect();
+                cs.sort_by(|a, b| corpus_sort_key(a).cmp(&corpus_sort_key(b)));
+                let mut kind_totals: BTreeMap<String, i64> = BTreeMap::new();
                 for c in &cs {
-                    head.push(corpus_name(c).into());
-                }
-                let head_refs: Vec<&str> = head.iter().map(String::as_str).collect();
-                let mut frows = Vec::new();
-                for (k, _) in &kinds {
-                    let mut sp = k.splitn(2, '/');
-                    let gr = sp.next().unwrap_or("");
-                    let nm = sp.next().unwrap_or(k);
-                    let mut row = vec![gr.to_string(), kind_name(nm).to_string()];
-                    for c in &cs {
-                        let n = faults[*c]
-                            .as_object()
-                            .and_then(|m| m.get(k))
-                            .and_then(Value::as_i64)
-                            .unwrap_or(0);
-                        row.push(fmt_comma(n));
-                    }
-                    frows.push(row);
-                }
-                let right: Vec<usize> = (2..2 + cs.len()).collect();
-                out_parts.push(table(&head_refs, &frows, &right));
-            } else {
-                // 코퍼스가 많을 때는 핵심 코퍼스(법령·행정규칙, 자치법규)와 기타 코퍼스 합계로 묶어 가로 폭발을 막는다.
-                let mut frows = Vec::new();
-                for (k, tot) in &kinds {
-                    let mut sp = k.splitn(2, '/');
-                    let gr = sp.next().unwrap_or("");
-                    let nm = sp.next().unwrap_or(k);
-                    let mut law_n = 0i64;
-                    let mut ord_n = 0i64;
-                    let mut oth_n = 0i64;
-                    for c in &cs {
-                        let n = faults[*c]
-                            .as_object()
-                            .and_then(|m| m.get(k))
-                            .and_then(Value::as_i64)
-                            .unwrap_or(0);
-                        match c.as_str() {
-                            "law" | "law_admrul" => law_n += n,
-                            "ordin" => ord_n += n,
-                            _ => oth_n += n,
+                    if let Some(fm) = faults[*c].as_object() {
+                        for (k, v) in fm {
+                            *kind_totals.entry(k.clone()).or_insert(0) += v.as_i64().unwrap_or(0);
                         }
                     }
-                    frows.push(vec![
-                        gr.to_string(),
-                        kind_name(nm).to_string(),
-                        fmt_comma(law_n),
-                        fmt_comma(ord_n),
-                        fmt_comma(oth_n),
-                        fmt_comma(*tot),
-                    ]);
                 }
-                out_parts.push(table(
-                    &["등급", "검사", "법령·행정규칙", "자치법규", "기타 코퍼스", "합계"],
-                    &frows,
-                    &[2, 3, 4, 5],
-                ));
+                let mut kinds: Vec<(String, i64)> = kind_totals.into_iter().collect();
+                kinds.sort_by(|a, b| {
+                    let ga = a.0.chars().next().unwrap_or('Z');
+                    let gb = b.0.chars().next().unwrap_or('Z');
+                    ga.cmp(&gb).then_with(|| b.1.cmp(&a.1)).then_with(|| a.0.cmp(&b.0))
+                });
+                out_parts.push("### 구조 검사별 신호 수".into());
+                if cs.len() <= 6 {
+                    let mut head: Vec<String> = vec!["등급".into(), "검사".into()];
+                    for c in &cs {
+                        head.push(corpus_name(c).into());
+                    }
+                    let head_refs: Vec<&str> = head.iter().map(String::as_str).collect();
+                    let mut frows = Vec::new();
+                    for (k, _) in &kinds {
+                        let mut sp = k.splitn(2, '/');
+                        let gr = sp.next().unwrap_or("");
+                        let nm = sp.next().unwrap_or(k);
+                        let mut row = vec![gr.to_string(), kind_name(nm).to_string()];
+                        for c in &cs {
+                            let n = faults[*c]
+                                .as_object()
+                                .and_then(|m| m.get(k))
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0);
+                            row.push(fmt_comma(n));
+                        }
+                        frows.push(row);
+                    }
+                    let right: Vec<usize> = (2..2 + cs.len()).collect();
+                    out_parts.push(table(&head_refs, &frows, &right));
+                } else {
+                    // 코퍼스가 많을 때는 문서 대분류 4열 + 합계로 묶어 가로 폭발을 막는다.
+                    let mut frows = Vec::new();
+                    for (k, tot) in &kinds {
+                        let mut sp = k.splitn(2, '/');
+                        let gr = sp.next().unwrap_or("");
+                        let nm = sp.next().unwrap_or(k);
+                        let mut buckets = [0i64; 4];
+                        for c in &cs {
+                            let n = faults[*c]
+                                .as_object()
+                                .and_then(|m| m.get(k))
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0);
+                            buckets[macro_bucket(c)] += n;
+                        }
+                        frows.push(vec![
+                            gr.to_string(),
+                            kind_name(nm).to_string(),
+                            fmt_comma(buckets[0]),
+                            fmt_comma(buckets[1]),
+                            fmt_comma(buckets[2]),
+                            fmt_comma(buckets[3]),
+                            fmt_comma(*tot),
+                        ]);
+                    }
+                    out_parts.push(table(
+                        &[
+                            "등급", "검사", "법령·자치법규", "결정·판례·해석·심판",
+                            "기관·별표·조약", "시행일·관계·용어", "합계",
+                        ],
+                        &frows,
+                        &[2, 3, 4, 5, 6],
+                    ));
+                }
             }
-        }
 
-        if let Some(srcs) = build.get("sources").and_then(Value::as_object) {
-            if !srcs.is_empty() {
-                let mut ks: Vec<&String> = srcs.keys().collect();
-                ks.sort();
-                let srows: Vec<Vec<String>> = ks
-                    .into_iter()
-                    .map(|k| {
-                        let v = &srcs[k];
-                        vec![
-                            source_name(k).into(),
-                            fmt_opt(v.get("catalog").and_then(Value::as_i64)),
-                            fmt_opt(v.get("valid").and_then(Value::as_i64)),
-                            fmt_opt(v.get("files").and_then(Value::as_i64)),
-                        ]
-                    })
-                    .collect();
-                out_parts.push("### 원문 유형별 입력".into());
-                out_parts.push(table(
-                    &["유형", "목록의 항목", "읽은 본문 XML", "본문 XML"],
-                    &srows,
-                    &[1, 2, 3],
-                ));
+            if let Some(levels) = build.get("levels").and_then(Value::as_object) {
+                let mut body = Vec::new();
+                let mut cs: Vec<&String> = levels.keys().collect();
+                cs.sort_by(|a, b| corpus_sort_key(a).cmp(&corpus_sort_key(b)));
+                for c in cs {
+                    if let Some(lvo) = levels[c].as_object() {
+                        let mut ks: Vec<&String> = lvo.keys().collect();
+                        ks.sort();
+                        for k in ks {
+                            let v = &lvo[k];
+                            let ok = v.get("ok").and_then(Value::as_i64).unwrap_or(0);
+                            let fail = v.get("fail").and_then(Value::as_i64).unwrap_or(0);
+                            body.push(vec![
+                                corpus_name(c).into(),
+                                level_name(k).into(),
+                                fmt_comma(ok + fail),
+                                p2(pct(Some(ok), Some(ok + fail))),
+                            ]);
+                        }
+                    }
+                }
+                if !body.is_empty() {
+                    out_parts.push("### 법령 위계별 파싱".into());
+                    out_parts.push(table(&["코퍼스", "위계", "문장 단위", "IR 파싱률"], &body, &[2, 3]));
+                }
             }
+
+            if let Some(srcs) = build.get("sources").and_then(Value::as_object) {
+                if !srcs.is_empty() {
+                    let mut ks: Vec<&String> = srcs.keys().collect();
+                    ks.sort();
+                    let srows: Vec<Vec<String>> = ks
+                        .into_iter()
+                        .map(|k| {
+                            let v = &srcs[k];
+                            vec![
+                                source_name(k).into(),
+                                fmt_opt(v.get("catalog").and_then(Value::as_i64)),
+                                fmt_opt(v.get("valid").and_then(Value::as_i64)),
+                                fmt_opt(v.get("files").and_then(Value::as_i64)),
+                            ]
+                        })
+                        .collect();
+                    out_parts.push("### 원문 유형별 입력".into());
+                    out_parts.push(table(
+                        &["유형", "목록의 항목", "읽은 본문 XML", "본문 XML"],
+                        &srows,
+                        &[1, 2, 3],
+                    ));
+                }
+            }
+            if !build.is_empty() {
+                out_parts.push("신호 수는 대조하지 않은 후보입니다.[^b]".into());
+            }
+            out_parts.join("\n\n")
         }
-        out_parts.push("신호 수는 대조하지 않은 후보입니다.[^b]".into());
-        out_parts.join("\n\n")
     };
 
     // 4. 원문과 대조가 끝난 발견
@@ -1921,6 +2506,131 @@ mod tests {
         let svg = fs::read_to_string(dir.join("reports/charts/2026-12-15/refs.svg")).unwrap();
         assert_eq!(svg.matches("<rect x=\"").count(), 3, "SVG 범례가 3개로 제한되지 않음: {svg}");
         assert!(svg.contains("전체(측정 코퍼스)"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doc_group_covers_all_kdocs_kinds_without_fallback() {
+        for &k in klaw_xml::kdocs::KINDS {
+            let g = doc_group(k);
+            assert_ne!(g.id, "other", "미분류 확장 문서 종류: {k}");
+            assert!(g.expanded, "확장 문서 종류가 핵심으로 분류됨: {k}");
+        }
+        assert_eq!(doc_group("detc").name, "헌재결정례");
+        assert_eq!(doc_group("prec").name, "판례");
+        assert_eq!(doc_group("expc").name, "법령해석례(법제처)");
+        assert_eq!(doc_group("mojCgmExpc").name, "부처별 법령해석");
+        assert_eq!(doc_group("ftc").name, "위원회 결정문·의결서");
+        assert_eq!(doc_group("baiPvcs").name, "감사원 사전컨설팅");
+        assert_eq!(doc_group("decc").name, "행정심판례");
+        assert_eq!(doc_group("ttSpecialDecc").name, "특별행정심판례");
+        assert_eq!(kind_name("addendumDateClash"), "부칙 시행일 충돌 후보");
+        assert_eq!(kind_name("validityExpired"), "유효기간 만료 조문");
+    }
+
+    #[test]
+    fn render_shows_expanded_doc_groups_details_samples_and_clean_summary() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_rep_expanded_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("data")).unwrap();
+
+        let metrics_row = json!({
+            "schema": 1,
+            "finished": "2026-12-15T09:00:00+09:00",
+            "commit": "624477f93a0c70630ffc9a602e28c9d19f12b674",
+            "snapshot": {"date": "2026-12-14", "sha256": null},
+            "corpora": {
+                "law": {"laws": 100, "refs": 1000, "refs_ok": 990, "units": 500, "parsed": 495, "grade_a": 10, "grade_b": 0, "grade_c": 2, "grade_m": 5, "conflicts": 2, "quantity_conflicts": 0, "definition_conflicts": 0},
+                "detc": {"laws": 110, "refs": 50, "refs_ok": 48, "units": 100, "parsed": 95, "grade_a": 0, "grade_b": 0, "grade_c": 0, "grade_m": 1, "conflicts": 0, "quantity_conflicts": 0, "definition_conflicts": 0},
+                "prec": {"laws": 120, "refs": 80, "refs_ok": 75, "units": 200, "parsed": 180, "grade_a": 2, "grade_b": 0, "grade_c": 1, "grade_m": 0, "conflicts": 0, "quantity_conflicts": 1, "definition_conflicts": 0},
+                "expc": {"laws": 105, "refs": 30, "refs_ok": 30, "units": 50, "parsed": 49, "grade_a": 0, "grade_b": 0, "grade_c": 0, "grade_m": 1, "conflicts": 0, "quantity_conflicts": 0, "definition_conflicts": 0},
+                "mndCgmExpc": {"laws": 102, "refs": 20, "refs_ok": 20, "units": 40, "parsed": 38, "grade_a": 0, "grade_b": 0, "grade_c": 2, "grade_m": 0, "conflicts": 2, "quantity_conflicts": 0, "definition_conflicts": 0},
+                "ftc": {"laws": 101, "refs": 10, "refs_ok": 10, "units": 20, "parsed": 19, "grade_a": 0, "grade_b": 0, "grade_c": 1, "grade_m": 0, "conflicts": 0, "quantity_conflicts": 1, "definition_conflicts": 0},
+                "nlrc": {"laws": 101, "refs": 10, "refs_ok": 10, "units": 20, "parsed": 19, "grade_a": 0, "grade_b": 0, "grade_c": 0, "grade_m": 0, "conflicts": 0, "quantity_conflicts": 0, "definition_conflicts": 0},
+                "baiPvcs": {"laws": 101, "refs": 10, "refs_ok": 10, "units": 20, "parsed": 19, "grade_a": 0, "grade_b": 0, "grade_c": 0, "grade_m": 0, "conflicts": 0, "quantity_conflicts": 0, "definition_conflicts": 0},
+                "ttSpecialDecc": {"laws": 103, "refs": 30, "refs_ok": 27, "units": 60, "parsed": 55, "grade_a": null, "grade_b": null, "grade_c": null, "grade_m": null, "conflicts": null, "quantity_conflicts": null, "definition_conflicts": null}
+            },
+            "build": {"seconds": 3600, "peak_bytes": 1073741824i64}
+        });
+        fs::write(
+            dir.join("data/metrics.jsonl"),
+            format!("{}\n", serde_json::to_string(&metrics_row).unwrap()),
+        )
+        .unwrap();
+
+        let build_json = json!({
+            "commit": "624477f93a0c70630ffc9a602e28c9d19f12b674",
+            "levels": {"law": {"1": {"ok": 495, "fail": 5}}},
+            "faults": {
+                "law": {"A/danglingArticle": 10, "M/citeOrder": 5},
+                "ordin": {"A/danglingAnnex": 1},
+                "detc": {"M/invalidDate": 1},
+                "prec": {"A/deletedArticle": 2},
+                "expc": {"M/citeOrder": 1},
+                "ftc": {"M/citeOrder": 1},
+                "ttSpecialDecc": {"A/danglingItem": 3, "M/invalidDate": 2}
+            },
+            "samples": {
+                "detc": [{"grade": "M", "kind": "invalidDate", "law": "2008헌가19", "art": "판시사항", "summary": "없는 날짜: 1975.2. 31."}],
+                "prec": [{"grade": "A", "kind": "deletedArticle", "law": "2026도100088", "art": "판결요지", "summary": "가상법 제10조(삭제) 인용"}],
+                "mndCgmExpc": [{"grade": "C", "kind": "normConflict", "law": "국방부 해석사례", "art": "회답", "summary": "의무 ↔ 금지 (가상행위)"}],
+                "ftc": [{"grade": "C", "kind": "quantityConflict", "law": "공정위 의결서", "art": "이유", "summary": "수치 구간 불일치: 10일 ↔ 30일"}],
+                "ttSpecialDecc": [{"grade": "A", "kind": "danglingItem", "law": "조심2024전0001", "art": "결정요지", "summary": "가상법 제5조 제99호(없는 호)"}]
+            }
+        });
+        fs::write(
+            dir.join("data/build.json"),
+            serde_json::to_string_pretty(&build_json).unwrap(),
+        )
+        .unwrap();
+
+        let day = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let out = render(&dir, day, None, &[], 7, None).unwrap();
+
+        assert!(out.contains("### 문서 종류별 검출 요약"));
+        assert!(out.contains("### 확장 문서 종류별 검출 상세"));
+        assert!(out.contains("### 확장 문서 종류별 검출 후보 사례"));
+        assert!(out.contains("| 헌재결정례 |"));
+        assert!(out.contains("| 판례 |"));
+        assert!(out.contains("| 법령해석례(법제처) |"));
+        assert!(out.contains("| 부처별 법령해석 |"));
+        assert!(out.contains("| 위원회 결정문·의결서 |"));
+        assert!(out.contains("| 감사원 사전컨설팅 |"));
+        assert!(out.contains("| 특별행정심판례 |"));
+        // 구 metrics.jsonl 처럼 grade_a=null 인 코퍼스도 build.faults 폴백으로 3/2가 살아나야 한다.
+        assert!(out.contains("조세심판원 특별행정심판례"));
+        assert!(out.contains("A 없는 호 인용(3)"));
+        // 검출 0건 확장 코퍼스 요약에 감사원 사전컨설팅과 중앙노동위원회가 표시되어야 한다.
+        assert!(out.contains("검출 0건 확장 코퍼스:"));
+        assert!(out.contains("감사원 사전컨설팅 1종"));
+        assert!(out.contains("노동위원회 판정례"));
+        // 대분류 4열 구조 검사 표 확인 (코퍼스 > 6)
+        assert!(out.contains("| 법령·자치법규 | 결정·판례·해석·심판 | 기관·별표·조약 | 시행일·관계·용어 | 합계 |"));
+        // 사례 표 확인
+        assert!(out.contains("#### 헌재결정례"));
+        assert!(out.contains("2008헌가19 · 판시사항"));
+        assert!(out.contains("#### 위원회 결정문·의결서"));
+        assert!(out.contains("#### 특별행정심판례"));
+        // 민감정보 검사 통과 확인 (정상 보고서는 통과, 공용 IP 포함 파일은 탐지)
+        assert!(guard_dir(&dir).is_empty());
+        let leak_file = dir.join("reports/leak_check.md");
+        fs::write(&leak_file, format!("host {}.{}.{}.{}", 203, 0, 113, 42)).unwrap();
+        assert!(!guard_dir(&dir).is_empty(), "guard_dir가 공용 IP를 탐지해야 한다");
+        let _ = fs::remove_file(&leak_file);
+
+        // samples가 없는 구 build.json에서도 요약·상세는 출력되고 사례 절만 생략되어야 한다.
+        let mut old_build = build_json.clone();
+        old_build.as_object_mut().unwrap().remove("samples");
+        fs::write(
+            dir.join("data/build.json"),
+            serde_json::to_string_pretty(&old_build).unwrap(),
+        )
+        .unwrap();
+        let out_old = render(&dir, day, None, &[], 7, None).unwrap();
+        assert!(out_old.contains("### 문서 종류별 검출 요약"));
+        assert!(out_old.contains("### 확장 문서 종류별 검출 상세"));
+        assert!(!out_old.contains("### 확장 문서 종류별 검출 후보 사례"));
 
         let _ = fs::remove_dir_all(&dir);
     }
