@@ -89,7 +89,7 @@ struct PackedGrammar {
 }
 
 fn pack_grammar(g: &Grammar) -> Option<PackedGrammar> {
-    if g.rules.len() > MAX_GPU_RULES || g.rules.iter().any(|r| r.rhs.len() > 5) {
+    if g.num_syms > 64 || g.rules.len() > MAX_GPU_RULES || g.rules.iter().any(|r| r.rhs.len() > 5) {
         return None;
     }
     let mut words = [0u32; GRAM_BUF_WORDS];
