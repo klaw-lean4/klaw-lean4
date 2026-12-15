@@ -11,7 +11,12 @@ pub mod store;
 use np::{Res, TKey};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// 명사구 층 세부 구간 누적 타이머 (나노초, `Ordering::Relaxed`).
+pub static LIBKIWI_NS: AtomicU64 = AtomicU64::new(0);
+pub static NP_CYK_NS: AtomicU64 = AtomicU64::new(0);
 
 const TEMPLATE_CACHE_MAX: usize = 50_000;
 
@@ -104,14 +109,19 @@ impl Analyzer {
                 Some(u) => u,
                 None => {
                     let phs: Vec<String> = (0..n_refs).map(|i| format!("\x01{i}\x01")).collect();
+                    let t_kw = std::time::Instant::now();
                     let u = np::units_from_body(&self.kiwi, body, &phs, pfx)?;
+                    LIBKIWI_NS.fetch_add(t_kw.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     st.lock().unwrap().put_morph(body, n_refs, pfx, &u);
                     u
                 }
             }
         } else {
             let phs: Vec<String> = (0..n_refs).map(|i| format!("\x01{i}\x01")).collect();
-            np::units_from_body(&self.kiwi, body, &phs, pfx)?
+            let t_kw = std::time::Instant::now();
+            let u = np::units_from_body(&self.kiwi, body, &phs, pfx)?;
+            LIBKIWI_NS.fetch_add(t_kw.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            u
         };
         let Some(us) = units else {
             return Ok(Res { ok: false, why: Some("morph"), readings: vec![], heads: vec![], truncated: false });
@@ -120,11 +130,16 @@ impl Analyzer {
             if let Some(hit) = st.lock().unwrap().get_gram(&us) {
                 return Ok(hit);
             }
+            let t_cyk = std::time::Instant::now();
             let res = np::gram_only(&us);
+            NP_CYK_NS.fetch_add(t_cyk.elapsed().as_nanos() as u64, Ordering::Relaxed);
             st.lock().unwrap().put_gram(&us, &res);
             Ok(res)
         } else {
-            Ok(np::gram_only(&us))
+            let t_cyk = std::time::Instant::now();
+            let res = np::gram_only(&us);
+            NP_CYK_NS.fetch_add(t_cyk.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            Ok(res)
         }
     }
 }

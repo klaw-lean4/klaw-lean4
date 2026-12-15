@@ -269,6 +269,7 @@ fn cmd_run(o: HashMap<String, String>) {
     rayon::ThreadPoolBuilder::new().num_threads(nthreads).build_global().ok();
     let window: usize = o.get("window").map(|x| x.parse().unwrap()).unwrap_or(nthreads * 4);
     let t0 = std::time::Instant::now();
+    sem::reset_phase_stats();
 
     // 1. 법령 요약 + 조례 위임 문구 단일 병렬 추출, 위임 사슬 구축
     let (briefs, ord_out) = read_briefs_and_write_ord_deleg_par(&laws_path, &out, window * 4);
@@ -572,8 +573,20 @@ fn cmd_run(o: HashMap<String, String>) {
         let (n, st) = run_penalty(&briefs, &sem_dir, window, o.get("penalty").map(|s| s.as_str()), o.get("penalty-stats").map(|s| s.as_str()));
         pen = json!({"rows": n, "stats": st});
     }
-    let report = json!({"laws": n_laws, "cached": cached_n, "errors": errors.len(), "typing": n_typing, "junyong_moved": n_moved,
-                        "units": rep["units"], "parsed": rep["parsed"], "penalty": pen, "sem_seconds": (t_sem * 1000.0).round() / 1000.0});
+    let ps = sem::phase_stats();
+    let report = json!({
+        "laws": n_laws,
+        "cached": cached_n,
+        "errors": errors.len(),
+        "typing": n_typing,
+        "junyong_moved": n_moved,
+        "units": rep["units"],
+        "parsed": rep["parsed"],
+        "penalty": pen,
+        "sem_seconds": (t_sem * 1000.0).round() / 1000.0,
+        "phase_ms": ps.to_json_ms(),
+        "norm_sent_cache": {"hits": ps.norm_cache_hits, "misses": ps.norm_cache_misses},
+    });
     if let Some(p) = o.get("knp-collect") {
         let mut v: Vec<String> = klaw_rec::rec::KNP_COLLECT.get().unwrap().lock().unwrap().drain().collect();
         v.sort();

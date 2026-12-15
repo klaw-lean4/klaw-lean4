@@ -1152,14 +1152,19 @@ pub enum Parse {
 
 /// `_parse_words(words, start)` 의 C 확장 경로(`parse_eval`). lattice[m] = (품사, 어간) 목록.
 pub fn parse_eval(st: &mut Store, k: &Kw, lattice: &[Vec<(&'static str, String)>], start: &str) -> Parse {
+    use std::sync::atomic::Ordering::Relaxed;
+    let t0 = std::time::Instant::now();
     let t = &*TABLES;
     let tags: Vec<Vec<usize>> = lattice.iter().map(|c| c.iter().map(|(tg, _)| t.sym_id[*tg]).collect()).collect();
     let sid = t.sym_id[start];
     let c = recognize(&t.grammar, &tags, sid).expect("인식");
     if !c.parsed(sid) {
+        crate::grammar::SENT_EARLEY_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
         return Parse::No(c.best_prefix());
     }
     let dag = extract_dag(&c, sid);
+    crate::grammar::SENT_EARLEY_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+    let t1 = std::time::Instant::now();
     // C판은 포리스트 간선 순서로 어간을 인턴하지만 vid 번호는 결과에 영향이 없다
     let lat_vid: Vec<Vec<Vid>> = lattice.iter().map(|c| c.iter().map(|(_, w)| st.s(w)).collect()).collect();
     let mut ev = Eval {
@@ -1172,6 +1177,7 @@ pub fn parse_eval(st: &mut Store, k: &Kw, lattice: &[Vec<(&'static str, String)>
     };
     let root = ev.eval_sym(0).sl().to_vec();
     let trunc = ev.best_truncated(&root);
+    crate::grammar::KBEST_EVAL_NS.fetch_add(t1.elapsed().as_nanos() as u64, Relaxed);
     Parse::Ok(root, trunc)
 }
 

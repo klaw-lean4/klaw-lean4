@@ -15,7 +15,10 @@ pub mod py;
 pub mod prov;
 mod pytables;
 
-pub use analyze::{analyze_clause, analyze_item, analyze_item_with_table, analyze_text, analyze_text_with_table};
+pub use analyze::{
+    analyze_clause, analyze_cleaned_item, analyze_cleaned_text, analyze_item, analyze_item_with_table,
+    analyze_text, analyze_text_with_table,
+};
 pub use lexer::clean;
 pub use prov::{analyze_item_with_prov, analyze_item_with_prov_table, analyze_text_with_prov, analyze_text_with_prov_table, Provenance12};
 pub use py::V;
