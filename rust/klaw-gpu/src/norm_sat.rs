@@ -5,7 +5,7 @@
 //!   `UnsatRes { clauses, steps }` 선형 Resolution 사슬을 추출한다.
 //! - GPU 미존재 또는 `KLAW_GPU_FORCE_CPU=1` 시: 동일 결정적 알고리즘의 CPU 폴백으로 100% 동일한 인증서를 반환한다.
 
-use crate::device::{global_gpu_context, GpuContext};
+use crate::device::{global_gpu_context, GpuContext, GpuEngine, WgpuEngine};
 use bytemuck::{Pod, Zeroable};
 use klaw_norm::cert::{
     solve_norm_sat_cpu, synthesize_unsat_res, BatchNormSatReq, BatchNormSatResp, CertError,
@@ -30,6 +30,100 @@ pub enum NormSatBackend {
 
 const DEFAULT_MAX_PASSES: u32 = 64; // 64 passes * 64 threads * 64 lanes = 262,144 assignments/problem
 const MAX_PROBLEMS_PER_DISPATCH: usize = 32_768;
+
+fn run_norm_sat_wgpu_chunk(
+    wctx: &WgpuEngine,
+    params_bytes: &[u8],
+    prob_meta: &[u32],
+    clause_masks: &[u32],
+    count: usize,
+) -> Vec<u32> {
+    let param_buf = wctx
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("norm-sat-params"),
+            contents: params_bytes,
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+    let meta_buf = wctx
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("norm-sat-meta"),
+            contents: bytemuck::cast_slice(prob_meta),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+    let clause_buf = wctx
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("norm-sat-clauses"),
+            contents: bytemuck::cast_slice(clause_masks),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+
+    let out_bytes = (count * 4 * 4) as u64;
+    let out_buf = wctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("norm-sat-out"),
+        size: out_bytes,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let stage_buf = wctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("norm-sat-stage"),
+        size: out_bytes,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    let bg = wctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("norm-sat-bg"),
+        layout: &wctx.norm_sat_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: param_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: meta_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: clause_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: out_buf.as_entire_binding(),
+            },
+        ],
+    });
+
+    let mut enc = wctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("norm-sat-enc"),
+        });
+    {
+        let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("norm-sat-cpass"),
+            timestamp_writes: None,
+        });
+        cpass.set_pipeline(&wctx.norm_sat_pipeline);
+        cpass.set_bind_group(0, &bg, &[]);
+        cpass.dispatch_workgroups(count as u32, 1, 1);
+    }
+    enc.copy_buffer_to_buffer(&out_buf, 0, &stage_buf, 0, out_bytes);
+    wctx.queue.submit(Some(enc.finish()));
+
+    let slice = stage_buf.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    wctx.device.poll(wgpu::Maintain::Wait);
+
+    let mapped = slice.get_mapped_range();
+    let out_vec = bytemuck::cast_slice::<u8, u32>(&mapped).to_vec();
+    drop(mapped);
+    stage_buf.unmap();
+    out_vec
+}
 
 fn dispatch_norm_sat_chunk(
     ctx: &GpuContext,
@@ -65,91 +159,32 @@ fn dispatch_norm_sat_chunk(
         _pad0: 0,
         _pad1: 0,
     };
+    let params_bytes = bytemuck::bytes_of(&params);
 
-    let param_buf = ctx
-        .device
-        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("norm-sat-params"),
-            contents: bytemuck::bytes_of(&params),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-    let meta_buf = ctx
-        .device
-        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("norm-sat-meta"),
-            contents: bytemuck::cast_slice(&prob_meta),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-    let clause_buf = ctx
-        .device
-        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("norm-sat-clauses"),
-            contents: bytemuck::cast_slice(&clause_masks),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
+    let kernel_res = match &ctx.engine {
+        GpuEngine::Cuda(cuda) => {
+            cuda.run_norm_sat(params_bytes, &prob_meta, &clause_masks, count as u32)
+        }
+        GpuEngine::Rocm(rocm) => {
+            rocm.run_norm_sat(params_bytes, &prob_meta, &clause_masks, count as u32)
+        }
+        GpuEngine::Wgpu(wctx) => Ok(run_norm_sat_wgpu_chunk(
+            wctx,
+            params_bytes,
+            &prob_meta,
+            &clause_masks,
+            count,
+        )),
+    };
 
-    let out_bytes = (count * 4 * 4) as u64;
-    let out_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("norm-sat-out"),
-        size: out_bytes,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
-    let stage_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("norm-sat-stage"),
-        size: out_bytes,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
+    let Ok(res_u32) = kernel_res else {
+        return chunk
+            .iter()
+            .map(|p| (solve_norm_sat_cpu(p), NormSatBackend::CpuFallback))
+            .collect();
+    };
 
-    let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("norm-sat-bg"),
-        layout: &ctx.norm_sat_bgl,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: param_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: meta_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: clause_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: out_buf.as_entire_binding(),
-            },
-        ],
-    });
-
-    let mut enc = ctx
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("norm-sat-enc"),
-        });
-    {
-        let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("norm-sat-cpass"),
-            timestamp_writes: None,
-        });
-        cpass.set_pipeline(&ctx.norm_sat_pipeline);
-        cpass.set_bind_group(0, &bg, &[]);
-        cpass.dispatch_workgroups(count as u32, 1, 1);
-    }
-    enc.copy_buffer_to_buffer(&out_buf, 0, &stage_buf, 0, out_bytes);
-    ctx.queue.submit(Some(enc.finish()));
-
-    let slice = stage_buf.slice(..);
-    slice.map_async(wgpu::MapMode::Read, |_| {});
-    ctx.device.poll(wgpu::Maintain::Wait);
-
-    let mapped = slice.get_mapped_range();
-    let res_u32: &[u32] = bytemuck::cast_slice(&mapped);
     let mut out = Vec::with_capacity(count);
-
     for (i, prob) in chunk.iter().enumerate() {
         let base = i * 4;
         let status = res_u32[base];
@@ -167,8 +202,6 @@ fn dispatch_norm_sat_chunk(
         };
         out.push((cert, NormSatBackend::Gpu));
     }
-    drop(mapped);
-    stage_buf.unmap();
     out
 }
 

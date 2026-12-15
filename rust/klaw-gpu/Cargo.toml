@@ -5,13 +5,14 @@ name = "klaw-gpu"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Deterministic wgpu/Vulkan bit-chart Earley & NP CYK kernels with canonical SPPF DAG reconstruction and CPU fallback (#456 Track GPU-B)"
+description = "Deterministic CUDA, ROCm/HIP, and wgpu/Vulkan bit-chart Earley, NP CYK, and 64-atom Norm SAT kernels with canonical SPPF DAG reconstruction and CPU fallback (#456)"
 
 [dependencies]
 bytemuck = { version = "1.18", features = ["derive"] }
 klaw-knp = { path = "../klaw-knp" }
 klaw-norm = { path = "../klaw-norm" }
 ksem-earley = { path = "../ksem-earley" }
+libloading = "0.8"
 pollster = "0.4"
 sha2 = "0.10"
 wgpu = "23"

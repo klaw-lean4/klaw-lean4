@@ -761,4 +761,27 @@ fn test_456_gpu_e_offload_busy_vram_gate_1pct_audit_and_deadline_fallback() {
         dispatched["b_sat"].payload,
         make_expected_payload(GpuBatchKind::GpuNormSatBatch, 200)
     );
+
+    // 5) NVIDIA CUDA(nvidia-smi) 및 AMD ROCm(sysfs) 텔레메트리 파서 검증
+    let cuda_idle = GpuWorkerTelemetry::parse_nvidia_smi_csv("4, 5812\n", 15).unwrap();
+    assert!(cuda_idle.gpu && !cuda_idle.gpu_busy && cuda_idle.vram_free_mb == 5812);
+    let cuda_busy = GpuWorkerTelemetry::parse_nvidia_smi_csv("42, 5812\n", 15).unwrap();
+    assert!(cuda_busy.gpu && cuda_busy.gpu_busy);
+
+    let rocm_idle = GpuWorkerTelemetry::from_rocm_sysfs_values(
+        16 * 1024 * 1024 * 1024,
+        2 * 1024 * 1024 * 1024,
+        3,
+        15,
+    )
+    .unwrap();
+    assert!(rocm_idle.gpu && !rocm_idle.gpu_busy && rocm_idle.vram_free_mb == 14 * 1024);
+    let rocm_busy = GpuWorkerTelemetry::from_rocm_sysfs_values(
+        16 * 1024 * 1024 * 1024,
+        12 * 1024 * 1024 * 1024,
+        85,
+        15,
+    )
+    .unwrap();
+    assert!(rocm_busy.gpu && rocm_busy.gpu_busy && rocm_busy.vram_free_mb == 4 * 1024);
 }

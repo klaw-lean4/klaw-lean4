@@ -1,7 +1,7 @@
 //! 배치 비트-차트 Earley GPU 디스패처(`6..=16`, `17..=32`, `33..=63` 길이 버킷) 및
 //! CPU `ksem-earley` 와 노드 번호까지 100% 일치하는 정규 순서(canonical replay) `Dag` 복원기.
 
-use crate::device::{global_gpu_context, GpuContext};
+use crate::device::{global_gpu_context, GpuContext, GpuEngine, WgpuEngine};
 use crate::wire::{grammar_sha256, BatchEarleyReq, BatchEarleyResp, BucketLen, EarleyItemResp};
 use bytemuck::{Pod, Zeroable};
 use ksem_earley::{extract_dag, recognize_with, Child, Dag, Error, Grammar};
@@ -287,6 +287,157 @@ fn cpu_parse_one(
     })
 }
 
+fn run_earley_wgpu_chunk(
+    wctx: &WgpuEngine,
+    gram_buffer: &wgpu::Buffer,
+    params_bytes: &[u8],
+    lens: &[u32],
+    pos_words: &[u32],
+    count: usize,
+    chart_words: usize,
+    comp_words: usize,
+) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let param_buf = wctx
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("earley-params"),
+            contents: params_bytes,
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+    let lens_buf = wctx
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("earley-lens"),
+            contents: bytemuck::cast_slice(lens),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+    let pos_buf = wctx
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("earley-pos"),
+            contents: bytemuck::cast_slice(pos_words),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+
+    let meta_size = (count * 4) as u64;
+    let chart_size = (chart_words * 4) as u64;
+    let comp_size = (comp_words * 4) as u64;
+
+    let out_meta_buf = wctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("earley-out-meta"),
+        size: meta_size,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let out_chart_buf = wctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("earley-out-chart"),
+        size: chart_size,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let out_comp_buf = wctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("earley-out-comp"),
+        size: comp_size,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+
+    let stage_meta = wctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("earley-stage-meta"),
+        size: meta_size,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let stage_chart = wctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("earley-stage-chart"),
+        size: chart_size,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let stage_comp = wctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("earley-stage-comp"),
+        size: comp_size,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    let bg = wctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("earley-bg"),
+        layout: &wctx.earley_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: param_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: gram_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: lens_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: pos_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: out_meta_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: out_chart_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: out_comp_buf.as_entire_binding(),
+            },
+        ],
+    });
+
+    let mut enc = wctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("earley-enc"),
+        });
+    {
+        let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("earley-cpass"),
+            timestamp_writes: None,
+        });
+        cpass.set_pipeline(&wctx.earley_pipeline);
+        cpass.set_bind_group(0, &bg, &[]);
+        cpass.dispatch_workgroups(count as u32, 1, 1);
+    }
+    enc.copy_buffer_to_buffer(&out_meta_buf, 0, &stage_meta, 0, meta_size);
+    enc.copy_buffer_to_buffer(&out_chart_buf, 0, &stage_chart, 0, chart_size);
+    enc.copy_buffer_to_buffer(&out_comp_buf, 0, &stage_comp, 0, comp_size);
+    wctx.queue.submit(Some(enc.finish()));
+
+    let s_meta = stage_meta.slice(..);
+    let s_chart = stage_chart.slice(..);
+    let s_comp = stage_comp.slice(..);
+    s_meta.map_async(wgpu::MapMode::Read, |_| {});
+    s_chart.map_async(wgpu::MapMode::Read, |_| {});
+    s_comp.map_async(wgpu::MapMode::Read, |_| {});
+    wctx.device.poll(wgpu::Maintain::Wait);
+
+    let meta_bytes = s_meta.get_mapped_range();
+    let chart_bytes = s_chart.get_mapped_range();
+    let comp_bytes = s_comp.get_mapped_range();
+    let meta_vec = bytemuck::cast_slice::<u8, u32>(&meta_bytes).to_vec();
+    let chart_vec = bytemuck::cast_slice::<u8, u32>(&chart_bytes).to_vec();
+    let comp_vec = bytemuck::cast_slice::<u8, u32>(&comp_bytes).to_vec();
+    drop(meta_bytes);
+    drop(chart_bytes);
+    drop(comp_bytes);
+    stage_meta.unmap();
+    stage_chart.unmap();
+    stage_comp.unmap();
+    (meta_vec, chart_vec, comp_vec)
+}
+
 fn dispatch_gpu_bucket(
     ctx: &GpuContext,
     g: &Grammar,
@@ -303,13 +454,16 @@ fn dispatch_gpu_bucket(
     let max_sub_batch = (ctx.max_dispatch_bytes / bytes_per_sent_chart.max(1))
         .clamp(1, 32_768);
 
-    let gram_buffer = ctx
-        .device
-        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("earley-gram-buf"),
-            contents: bytemuck::cast_slice(&packed.words),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
+    let wgpu_gram_buffer = match &ctx.engine {
+        GpuEngine::Wgpu(wctx) => Some(wctx.device.create_buffer_init(
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("earley-gram-buf"),
+                contents: bytemuck::cast_slice(&packed.words),
+                usage: wgpu::BufferUsages::STORAGE,
+            },
+        )),
+        _ => None,
+    };
 
     let mut all_out = Vec::with_capacity(lattices.len());
     for chunk in lattices.chunks(max_sub_batch) {
@@ -353,141 +507,56 @@ fn dispatch_gpu_bucket(
             _pad0: 0,
             _pad1: 0,
         };
-
-        let param_buf = ctx
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("earley-params"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-        let lens_buf = ctx
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("earley-lens"),
-                contents: bytemuck::cast_slice(&lens),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-        let pos_buf = ctx
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("earley-pos"),
-                contents: bytemuck::cast_slice(&pos_words),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-
-        let meta_size = (count * 4) as u64;
+        let params_bytes = bytemuck::bytes_of(&params);
         let chart_words = count * cells_per_sent * WORDS_PER_CELL;
-        let chart_size = (chart_words * 4) as u64;
         let comp_words = count * cells_per_sent * 2;
-        let comp_size = (comp_words * 4) as u64;
 
-        let out_meta_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("earley-out-meta"),
-            size: meta_size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let out_chart_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("earley-out-chart"),
-            size: chart_size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let out_comp_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("earley-out-comp"),
-            size: comp_size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
+        let kernel_out = match &ctx.engine {
+            GpuEngine::Cuda(cuda) => cuda.run_earley(
+                params_bytes,
+                &packed.words,
+                &lens,
+                &pos_words,
+                count as u32,
+                chart_words,
+                comp_words,
+            ),
+            GpuEngine::Rocm(rocm) => rocm.run_earley(
+                params_bytes,
+                &packed.words,
+                &lens,
+                &pos_words,
+                count as u32,
+                chart_words,
+                comp_words,
+            ),
+            GpuEngine::Wgpu(wctx) => Ok(run_earley_wgpu_chunk(
+                wctx,
+                wgpu_gram_buffer.as_ref().unwrap(),
+                params_bytes,
+                &lens,
+                &pos_words,
+                count,
+                chart_words,
+                comp_words,
+            )),
+        };
 
-        let stage_meta = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("earley-stage-meta"),
-            size: meta_size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let stage_chart = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("earley-stage-chart"),
-            size: chart_size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let stage_comp = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("earley-stage-comp"),
-            size: comp_size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("earley-bg"),
-            layout: &ctx.earley_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: param_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: gram_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: lens_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: pos_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: out_meta_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: out_chart_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: out_comp_buf.as_entire_binding(),
-                },
-            ],
-        });
-
-        let mut enc = ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("earley-enc"),
-            });
-        {
-            let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("earley-cpass"),
-                timestamp_writes: None,
-            });
-            cpass.set_pipeline(&ctx.earley_pipeline);
-            cpass.set_bind_group(0, &bg, &[]);
-            cpass.dispatch_workgroups(count as u32, 1, 1);
-        }
-        enc.copy_buffer_to_buffer(&out_meta_buf, 0, &stage_meta, 0, meta_size);
-        enc.copy_buffer_to_buffer(&out_chart_buf, 0, &stage_chart, 0, chart_size);
-        enc.copy_buffer_to_buffer(&out_comp_buf, 0, &stage_comp, 0, comp_size);
-        ctx.queue.submit(Some(enc.finish()));
-
-        let s_meta = stage_meta.slice(..);
-        let s_chart = stage_chart.slice(..);
-        let s_comp = stage_comp.slice(..);
-        s_meta.map_async(wgpu::MapMode::Read, |_| {});
-        s_chart.map_async(wgpu::MapMode::Read, |_| {});
-        s_comp.map_async(wgpu::MapMode::Read, |_| {});
-        ctx.device.poll(wgpu::Maintain::Wait);
-
-        let meta_bytes = s_meta.get_mapped_range();
-        let chart_bytes = s_chart.get_mapped_range();
-        let comp_bytes = s_comp.get_mapped_range();
-        let meta_u32: &[u32] = bytemuck::cast_slice(&meta_bytes);
-        let chart_u32: &[u32] = bytemuck::cast_slice(&chart_bytes);
-        let comp_u32: &[u32] = bytemuck::cast_slice(&comp_bytes);
+        let (meta_u32, chart_u32, comp_u32) = match kernel_out {
+            Ok(triple) => triple,
+            Err(_) => {
+                for lat in chunk {
+                    all_out.push(cpu_parse_one(
+                        g,
+                        lat,
+                        start,
+                        prune,
+                        EarleyBackend::CpuFallback,
+                    )?);
+                }
+                continue;
+            }
+        };
 
         for (si, lat) in chunk.iter().enumerate() {
             let m = meta_u32[si];
@@ -528,12 +597,6 @@ fn dispatch_gpu_bucket(
                 backend: EarleyBackend::Gpu,
             });
         }
-        drop(meta_bytes);
-        drop(chart_bytes);
-        drop(comp_bytes);
-        stage_meta.unmap();
-        stage_chart.unmap();
-        stage_comp.unmap();
     }
     Ok(all_out)
 }

@@ -1,6 +1,6 @@
 //! 명사구(`klaw-knp`) 15-기호 비트-차트 CYK GPU 배치 커널 및 CPU `gram_only` 100% 동치 실행기.
 
-use crate::device::{global_gpu_context, GpuContext};
+use crate::device::{global_gpu_context, GpuContext, GpuEngine, WgpuEngine};
 use bytemuck::{Pod, Zeroable};
 use klaw_knp::np::{gram_only, K, Res};
 use wgpu::util::DeviceExt;
@@ -44,6 +44,109 @@ fn cyk_bucket_max_len(n: usize) -> Option<usize> {
     }
 }
 
+fn run_cyk_wgpu_chunk(
+    wctx: &WgpuEngine,
+    params_bytes: &[u8],
+    lens: &[u32],
+    units: &[u32],
+    count: usize,
+) -> Vec<u32> {
+    let param_buf = wctx
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("cyk-params"),
+            contents: params_bytes,
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+    let lens_buf = wctx
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("cyk-lens"),
+            contents: bytemuck::cast_slice(lens),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+    let units_buf = wctx
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("cyk-units"),
+            contents: bytemuck::cast_slice(units),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+
+    let ok_size = (count * 4) as u64;
+    let out_ok_buf = wctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("cyk-out-ok"),
+        size: ok_size,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let dummy_chart_buf = wctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("cyk-dummy-chart"),
+        size: 16,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    let stage_ok = wctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("cyk-stage-ok"),
+        size: ok_size,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    let bg = wctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("cyk-bg"),
+        layout: &wctx.cyk_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: param_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: lens_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: units_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: out_ok_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: dummy_chart_buf.as_entire_binding(),
+            },
+        ],
+    });
+
+    let mut enc = wctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("cyk-enc"),
+        });
+    {
+        let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("cyk-cpass"),
+            timestamp_writes: None,
+        });
+        cpass.set_pipeline(&wctx.cyk_pipeline);
+        cpass.set_bind_group(0, &bg, &[]);
+        cpass.dispatch_workgroups(count as u32, 1, 1);
+    }
+    enc.copy_buffer_to_buffer(&out_ok_buf, 0, &stage_ok, 0, ok_size);
+    wctx.queue.submit(Some(enc.finish()));
+
+    let slice = stage_ok.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    wctx.device.poll(wgpu::Maintain::Wait);
+    let mapped = slice.get_mapped_range();
+    let ok_flags = bytemuck::cast_slice::<u8, u32>(&mapped).to_vec();
+    drop(mapped);
+    stage_ok.unmap();
+    ok_flags
+}
+
 fn dispatch_cyk_bucket(
     ctx: &GpuContext,
     bmax: usize,
@@ -70,97 +173,20 @@ fn dispatch_cyk_bucket(
             cells_per_item: cells_per_item as u32,
             flags: 0,
         };
-        let param_buf = ctx
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("cyk-params"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-        let lens_buf = ctx
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("cyk-lens"),
-                contents: bytemuck::cast_slice(&lens),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-        let units_buf = ctx
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("cyk-units"),
-                contents: bytemuck::cast_slice(&units),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
+        let params_bytes = bytemuck::bytes_of(&params);
 
-        let ok_size = (count * 4) as u64;
-        let out_ok_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cyk-out-ok"),
-            size: ok_size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let dummy_chart_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cyk-dummy-chart"),
-            size: 16,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        let stage_ok = ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cyk-stage-ok"),
-            size: ok_size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let ok_res = match &ctx.engine {
+            GpuEngine::Cuda(cuda) => cuda.run_cyk(params_bytes, &lens, &units, count as u32),
+            GpuEngine::Rocm(rocm) => rocm.run_cyk(params_bytes, &lens, &units, count as u32),
+            GpuEngine::Wgpu(wctx) => Ok(run_cyk_wgpu_chunk(wctx, params_bytes, &lens, &units, count)),
+        };
 
-        let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("cyk-bg"),
-            layout: &ctx.cyk_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: param_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: lens_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: units_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: out_ok_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: dummy_chart_buf.as_entire_binding(),
-                },
-            ],
-        });
-
-        let mut enc = ctx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("cyk-enc"),
-            });
-        {
-            let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("cyk-cpass"),
-                timestamp_writes: None,
-            });
-            cpass.set_pipeline(&ctx.cyk_pipeline);
-            cpass.set_bind_group(0, &bg, &[]);
-            cpass.dispatch_workgroups(count as u32, 1, 1);
-        }
-        enc.copy_buffer_to_buffer(&out_ok_buf, 0, &stage_ok, 0, ok_size);
-        ctx.queue.submit(Some(enc.finish()));
-
-        let slice = stage_ok.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        ctx.device.poll(wgpu::Maintain::Wait);
-        let mapped = slice.get_mapped_range();
-        let ok_flags: &[u32] = bytemuck::cast_slice(&mapped);
+        let Ok(ok_flags) = ok_res else {
+            for us in chunk {
+                out.push((gram_only(us), CykBackend::CpuFallback));
+            }
+            continue;
+        };
 
         for (ii, us) in chunk.iter().enumerate() {
             if ok_flags[ii] == 0 {
@@ -179,8 +205,6 @@ fn dispatch_cyk_bucket(
                 out.push((gram_only(us), CykBackend::Gpu));
             }
         }
-        drop(mapped);
-        stage_ok.unmap();
     }
     out
 }
