@@ -234,6 +234,8 @@ pub struct LawIn {
     articles: Vec<ArtIn>,
     #[serde(default)]
     annexes: Vec<AnnexIn>,
+    #[serde(default = "false_v")]
+    annex_unsure: Value,
     #[serde(default = "null")]
     addendum: Value,
     #[serde(default = "empty_str")]
@@ -302,6 +304,7 @@ pub struct Law {
     /// `_after(l.get("effective"))`
     leff: String,
     have: HashSet<(Code, Code)>,
+    annex_unsure: bool,
     /// `index(laws)[id]`: 조 번호 → 같은 번호의 사본들 (처음 나온 차례)
     arts: IndexMap<Code, Vec<Art>>,
     add: Option<Addendum>,
@@ -527,6 +530,7 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
         context: truthy(&l.context),
         leff: after(&l.effective, date)?,
         have,
+        annex_unsure: truthy(&l.annex_unsure),
         arts,
         add,
     })
@@ -949,8 +953,9 @@ impl Checker {
             if lo != 0 { format!("의{lo}") } else { String::new() },
             if k1 { "" } else { "호서식" }
         );
+        let unsure = self.laws[li].annex_unsure;
         let mut f = obj(vec![
-            ("grade", s("A")),
+            ("grade", s(if unsure { "M" } else { "A" })),
             ("kind", s("danglingAnnex")),
             ("law", get(x, "law")?.clone()),
             ("law_name", get(x, "law_name")?.clone()),
@@ -962,9 +967,18 @@ impl Checker {
             ("annex_kind", get(x, "kind")?.clone()),
             ("annex_code", get(x, "annex")?.clone()),
             ("quote", get(x, "quote")?.clone()),
-            ("msg", s(&format!("이 법령의 별표 목록에 없는 인용: {nm}"))),
+            (
+                "msg",
+                s(&if unsure {
+                    format!("이 법령의 별표 목록에 없는 인용(자치법규 별표 제목에 번호 없음): {nm}")
+                } else {
+                    format!("이 법령의 별표 목록에 없는 인용: {nm}")
+                }),
+            ),
         ]);
-        self.date_adjust(&mut f)?;
+        if !unsure {
+            self.date_adjust(&mut f)?;
+        }
         Ok(Some(f))
     }
 
@@ -1976,6 +1990,7 @@ mod tests {
             context: false,
             leff: String::new(),
             have: HashSet::new(),
+            annex_unsure: false,
             arts: IndexMap::new(),
             add: None,
             signals: vec![],
@@ -2030,5 +2045,49 @@ mod tests {
         r.insert("src".into(), Value::String("BYL1".into()));
         r.insert("bare".into(), Value::Bool(true));
         assert_eq!(ck.doc_unverifiable(&r, 0, &w).as_deref(), Some("bareArticle"));
+    }
+
+    #[test]
+    fn annex_fault_downgrades_to_m_when_annex_unsure() {
+        let mk_law = |id: &str, unsure: bool| Law {
+            id: id.into(),
+            name: id.into(),
+            context: false,
+            leff: String::new(),
+            have: HashSet::new(),
+            annex_unsure: unsure,
+            arts: IndexMap::new(),
+            add: None,
+            signals: vec![],
+            periods: vec![],
+            expiries: vec![],
+            base_date: String::new(),
+            doc: None,
+            doc_date: String::new(),
+            old_version: false,
+            eff_digits: String::new(),
+        };
+        let ck = Checker {
+            laws: vec![mk_law("ORD_SURE", false), mk_law("ORD_UNSURE", true)],
+            byid: [("ORD_SURE".into(), 0), ("ORD_UNSURE".into(), 1)].into_iter().collect(),
+            byname: HashMap::new(),
+            date: String::new(),
+        };
+        let mk_ref = |lid: &str| {
+            obj(vec![
+                ("law", s(lid)),
+                ("law_name", s(lid)),
+                ("art", Value::from(1000)),
+                ("para", Value::from(0)),
+                ("item", Value::from(0)),
+                ("kind", Value::from(1)),
+                ("annex", Value::from(2000)),
+                ("quote", s("별표 2")),
+            ])
+        };
+        let f_sure = ck.annex_fault(&mk_ref("ORD_SURE")).unwrap().unwrap();
+        assert_eq!(f_sure.get("grade").and_then(|v| v.as_str()), Some("A"));
+        let f_unsure = ck.annex_fault(&mk_ref("ORD_UNSURE")).unwrap().unwrap();
+        assert_eq!(f_unsure.get("grade").and_then(|v| v.as_str()), Some("M"));
     }
 }

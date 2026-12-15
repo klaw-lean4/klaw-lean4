@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DOC_SCOPES: &[(&str, &str, &str, &str, &str)] = &[
@@ -154,15 +155,37 @@ fn count_jsonl(path: &Path) -> u64 {
 }
 
 fn audit_count(dir: &Path) -> u64 {
-    let rx = Regex::new(r"axiom audit ok:\s*(\d+)\s*declarations").expect("valid audit regex");
-    for rel in ["lake.log", "lean/lake.log", "lean/.lake/check.log"] {
+    static RX: OnceLock<Regex> = OnceLock::new();
+    let rx = RX.get_or_init(|| {
+        Regex::new(r"(?:(\S+\.lean):\d+:\d+:\s*)?axiom audit ok:\s*(\d+)\s*declarations")
+            .expect("valid audit regex")
+    });
+    for rel in [
+        "lake.log",
+        "lean/lake.log",
+        "lean/audit.log",
+        "audit.log",
+        "lean/.lake/check.log",
+    ] {
         let p = dir.join(rel);
         if p.is_file() {
             if let Ok(text) = fs::read_to_string(&p) {
-                if let Some(last) = rx.captures_iter(&text).last() {
-                    if let Ok(n) = last[1].parse::<u64>() {
-                        return n;
+                let mut by_file: BTreeMap<String, u64> = BTreeMap::new();
+                let mut fallback: Option<u64> = None;
+                for cap in rx.captures_iter(&text) {
+                    if let Ok(n) = cap[2].parse::<u64>() {
+                        if let Some(m) = cap.get(1) {
+                            by_file.insert(m.as_str().to_string(), n);
+                        } else {
+                            fallback = Some(n);
+                        }
                     }
+                }
+                if !by_file.is_empty() {
+                    return by_file.values().sum();
+                }
+                if let Some(n) = fallback {
+                    return n;
                 }
             }
         }
@@ -222,6 +245,20 @@ pub fn load_corpus_metrics(out: &Path, name: &str) -> Option<CorpusMetrics> {
             combined.definition_conflicts += r.definition_conflicts;
             combined.typing_candidates += r.typing_candidates;
             combined.audit_declarations += r.audit_declarations;
+        }
+        if let Some(merged_s) = summary.as_ref() {
+            if let Some(v) = merged_s.get("laws").and_then(Value::as_u64) {
+                combined.laws = v;
+            }
+            if let Some(v) = merged_s.get("roundtrip_checked").and_then(Value::as_u64) {
+                combined.roundtrip_checked = v;
+            }
+            if let Some(v) = merged_s.get("roundtrip_ok").and_then(Value::as_u64) {
+                combined.roundtrip_ok = v;
+            }
+        }
+        if combined.audit_declarations == 0 {
+            combined.audit_declarations = audit_count(&dir);
         }
         return Some(combined);
     }
@@ -1518,7 +1555,7 @@ pub fn check_repo(root: &Path) -> Vec<String> {
             }
         }
 
-        let hits = crate::sensitive_guard::check("Write", &serde_json::json!({ "content": txt }));
+        let hits = crate::sensitive_guard::check_text(&txt);
         for h in hits {
             errs.push(format!("{name}: 민감 정보 탐지: {h}"));
         }
@@ -1981,11 +2018,21 @@ mod tests {
         assert_eq!(m.refs, 20);
         assert_eq!(m.structural_faults, 4);
         assert_eq!(m.audit_declarations, 24);
-        // 최상위 병합 summary.json 이 존재해도 샤드의 conflicts.jsonl·lake.log 를 누락하지 않는다.
-        fs::write(law.join("summary.json"), r#"{"laws":9,"refs":20,"shards":["p00","p01"]}"#).unwrap();
+        // 최상위 병합 summary.json 이 존재하면 비가산 필드(laws 등)를 병합본으로 보정하면서 샤드의 conflicts·audit 은 유지한다.
+        fs::write(law.join("summary.json"), r#"{"laws":18,"refs":20,"roundtrip_checked":14,"roundtrip_ok":12,"shards":["p00","p01"]}"#).unwrap();
+        fs::create_dir_all(law.join("p00/lean")).unwrap();
+        fs::remove_file(law.join("p00/lake.log")).unwrap();
+        fs::write(
+            law.join("p00/lean/audit.log"),
+            "info: KLawC/Refs/R0.lean:1:0: axiom audit ok: 5 declarations\ninfo: KLawC/Refs/R1.lean:1:0: axiom audit ok: 7 declarations\n",
+        )
+        .unwrap();
         fs::write(law.join("p00/conflicts.jsonl"), "{}\n").unwrap();
         fs::write(law.join("p01/conflicts.jsonl"), "{}\n{}\n").unwrap();
         let m2 = load_corpus_metrics(&root, "law").unwrap();
+        assert_eq!(m2.laws, 18);
+        assert_eq!(m2.roundtrip_checked, 14);
+        assert_eq!(m2.roundtrip_ok, 12);
         assert_eq!(m2.conflicts, 3);
         assert_eq!(m2.audit_declarations, 24);
         fs::create_dir_all(law.join("p02")).unwrap();

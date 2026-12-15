@@ -287,12 +287,26 @@ fn deleg_level(k: &str) -> Option<i128> {
     }
 }
 
-fn cond_set(n: &Norm) -> HashSet<(&str, bool)> {
-    n.conds.iter().map(|(c, ng)| (c.as_str(), *ng)).collect()
-}
-
-fn strict_subset(a: &HashSet<(&str, bool)>, b: &HashSet<(&str, bool)>) -> bool {
-    a.len() < b.len() && a.is_subset(b)
+/// `s` 가 `g` 의 특칙(lex specialis)인지 확인한다.
+/// `g.conds ⊆ s.conds` 이고 `g.excs ⊆ s.excs` 이며 고유 조건·예외 집합이 엄격히 크면
+/// `s.applies v → g.applies v` 이고 Lean `Specialis.subsumes g s = true` 도 성립한다.
+fn is_specialis(g: &Norm, s: &Norm) -> bool {
+    let g_conds_sub = g
+        .conds
+        .iter()
+        .all(|(gc, gng)| s.conds.iter().any(|(sc, sng)| gc == sc && gng == sng));
+    if !g_conds_sub {
+        return false;
+    }
+    let g_excs_sub = g.excs.iter().all(|ge| s.excs.iter().any(|se| ge == se));
+    if !g_excs_sub {
+        return false;
+    }
+    let s_has_extra_cond = s
+        .conds
+        .iter()
+        .any(|(sc, sng)| !g.conds.iter().any(|(gc, gng)| gc == sc && gng == sng));
+    s_has_extra_cond || s.excs.iter().any(|se| !g.excs.iter().any(|ge| ge == se))
 }
 
 pub fn resolved(a: &Norm, b: &Norm) -> Option<String> {
@@ -329,8 +343,7 @@ pub fn resolved(a: &Norm, b: &Norm) -> Option<String> {
         }
     }
     if a.level == b.level {
-        let (ca, cb) = (cond_set(a), cond_set(b));
-        if strict_subset(&ca, &cb) || strict_subset(&cb, &ca) {
+        if is_specialis(a, b) || is_specialis(b, a) {
             return Some(SPECIALIS_WHY.into());
         }
     }
@@ -567,8 +580,7 @@ fn check_group<W: Write>(ns: &[Norm], st: &mut Stats, out: &mut NormOut<W>) {
                             let (g, sp) = if spec_is_a { (b, a) } else { (a, b) };
                             d = d.full_only("g_full", &g.full).full_only("s_full", &sp.full).both("act", &a.act).both("marker", "true");
                         } else if why == SPECIALIS_WHY {
-                            let (ca, cb) = (cond_set(a), cond_set(b));
-                            let (g, sp) = if strict_subset(&ca, &cb) { (a, b) } else { (b, a) };
+                            let (g, sp) = if is_specialis(a, b) { (a, b) } else { (b, a) };
                             d = d.full_only("g_full", &g.full).full_only("s_full", &sp.full).both("act", &a.act);
                         }
                         out.res(d, st);
@@ -646,5 +658,68 @@ fn check_group<W: Write>(ns: &[Norm], st: &mut Stats, out: &mut NormOut<W>) {
             }
             st.capped_pairs += extra;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_norm(modal: &str, conds: &[(&str, bool)], excs: &[&str]) -> Norm {
+        Norm {
+            side: "{}".into(),
+            overrides_truthy: false,
+            full: "{}".into(),
+            brief: "{}".into(),
+            law: "ORD1".into(),
+            law_name: "테스트 조례".into(),
+            level: 5,
+            fam: "테스트".into(),
+            art: 5000,
+            para: "1".into(),
+            idx: "0".into(),
+            role: "main".into(),
+            subj: "\"\"".into(),
+            act: "\"|사용\"".into(),
+            obj_raw: None,
+            qual: vec![],
+            qual_info: std::cell::OnceCell::new(),
+            qual_json: "[]".into(),
+            readings: 1,
+            truncated: false,
+            anaph: false,
+            modal: modal.into(),
+            conds: conds.iter().map(|(c, n)| ((*c).into(), *n)).collect(),
+            excs: excs.iter().map(|e| (*e).into()).collect(),
+            overrides: vec![],
+            refs: vec![],
+            art_refs: vec![],
+            para_refs: vec![],
+            deleg: None,
+            fit: false,
+            ext: false,
+            doc: String::new(),
+            expired: None,
+            sig: String::new(),
+        }
+    }
+
+    #[test]
+    fn specialis_resolves_general_perm_and_exception_nopower() {
+        let g = mk_norm("PERM", &[], &[]);
+        let s = mk_norm("NOPOWER", &[], &["본"]);
+        assert!(is_specialis(&g, &s));
+        assert!(!is_specialis(&s, &g));
+        assert_eq!(resolved(&g, &s).as_deref(), Some(SPECIALIS_WHY));
+
+        // 예외 집합이 서로 다른 두 규범은 특칙 관계가 아니므로 해소하지 않는다.
+        let s2 = mk_norm("NOPOWER", &[], &["배우자"]);
+        assert!(!is_specialis(&s, &s2));
+        assert_eq!(resolved(&s, &s2), None);
+
+        // 중복 원소만 더 많은 동일 조건·예외 집합은 엄격 부분집합이 아니어야 한다.
+        let dup = mk_norm("NOPOWER", &[], &["본", "본"]);
+        assert!(!is_specialis(&s, &dup));
+        assert!(!is_specialis(&dup, &s));
     }
 }
