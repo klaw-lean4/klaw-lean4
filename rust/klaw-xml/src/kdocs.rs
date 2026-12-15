@@ -1467,6 +1467,9 @@ fn parse_statute_doc(doc: &str, path: &str) -> Result<Option<Law>, String> {
     let prefix = doc.to_ascii_uppercase();
     if doc == "eflaw_history" {
         law.id = format!("{prefix}_{stem}");
+    } else if doc == "eflaw_upcoming" && !stem.is_empty() && stem != law.id {
+        let orig = law.id.clone();
+        law.id = format!("{prefix}_{orig}_{stem}");
     } else {
         let orig = law.id.clone();
         law.id = format!("{prefix}_{orig}");
@@ -2470,6 +2473,19 @@ mod tests {
         let empty_p = dir.join("lsAbrv.xml");
         std::fs::write(&empty_p, "<LawSearch><target>lsAbrv</target><totalCnt>0</totalCnt></LawSearch>").unwrap();
         assert!(parse_doc_xml(empty_p.to_str().unwrap(), "lsAbrv").unwrap().is_none());
+
+        // eflaw_upcoming: 동일 법령ID 의 서로 다른 MST 파일이 고유 ID 를 유지해야 27.59% 충돌 탈락이 없다 (#496)
+        let up_xml_a = "<법령><기본정보><법령ID>001234</법령ID><법령명_한글>시험예정법</법령명_한글><법종구분>법률</법종구분><시행일자>20270101</시행일자></기본정보><조문><조문단위><조문번호>1</조문번호><조문내용>제1조(목적) 1차 개정안이다.</조문내용></조문단위></조문></법령>";
+        let up_xml_b = "<법령><기본정보><법령ID>001234</법령ID><법령명_한글>시험예정법</법령명_한글><법종구분>법률</법종구분><시행일자>20270701</시행일자></기본정보><조문><조문단위><조문번호>1</조문번호><조문내용>제1조(목적) 2차 개정안이다.</조문내용></조문단위></조문></법령>";
+        let up_a = dir.join("270001.xml");
+        let up_b = dir.join("270002.xml");
+        std::fs::write(&up_a, up_xml_a).unwrap();
+        std::fs::write(&up_b, up_xml_b).unwrap();
+        let law_a = parse_doc_xml(up_a.to_str().unwrap(), "eflaw_upcoming").unwrap().unwrap();
+        let law_b = parse_doc_xml(up_b.to_str().unwrap(), "eflaw_upcoming").unwrap().unwrap();
+        assert_ne!(law_a.id, law_b.id);
+        assert_eq!(law_a.id, "EFLAW_UPCOMING_001234_270001");
+        assert_eq!(law_b.id, "EFLAW_UPCOMING_001234_270002");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
