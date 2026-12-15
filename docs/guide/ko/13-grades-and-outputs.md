@@ -4,15 +4,15 @@ order: 13
 lang: ko
 title: 등급과 출력 파일 읽는 법
 summary: 발견 등급 A·B·C·M, 파이프라인·전체/부분 빌드와 원문 유형별 XML 감사의 출력 파일, 과태료 행별 근거 정보, 검토 카드와 원문 대조 검토 흐름을 설명합니다.
-updated: 2026-12-12
-basis_commit: c39784ce8bf4
+updated: 2026-12-15
+basis_commit: b2c22f40fe4e
 sources:
   - docs/REVIEW.md
   - rust/klaw-build/src/main.rs
   - rust/klaw-tables/src/kdeleg.rs
   - rust/klaw-audit/src/main.rs
   - rust/klaw-norm/src/main.rs
-  - scripts/render_review.py
+  - rust/klaw-tools/src/render_review.rs
 keywords:
   - 등급
   - 출력 파일

@@ -4,8 +4,8 @@ order: 18
 lang: ko
 title: 컴파일러 분석 기법 해설
 summary: docs/RIGOR.md 11절과 ksem/analysis.py에 들어 있는 컴파일러·정적 분석 기법들을 비전공자도 이해할 수 있는 비유와 법령 사례로 풀어 설명하고, 각 기법의 적용 상태를 정리합니다.
-updated: 2026-12-10
-basis_commit: a43b421102dd
+updated: 2026-12-15
+basis_commit: b2c22f40fe4e
 sources:
   - rust/klaw-check/src/lib.rs
   - docs/RIGOR.md

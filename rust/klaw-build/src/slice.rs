@@ -662,6 +662,13 @@ pub fn run_slice(argv: &[String]) -> i32 {
         .ok()
         .filter(|s| !s.trim().is_empty());
     let mut store_dir: Option<String> = None;
+    let mut gpu_mode = match crate::GpuMode::from_env() {
+        Ok(m) => m,
+        Err(msg) => {
+            eprintln!("klaw-build slice: {msg}");
+            return 2;
+        }
+    };
     let mut down = false;
     let mut dry_run = false;
     let mut lake = false;
@@ -693,6 +700,18 @@ pub fn run_slice(argv: &[String]) -> i32 {
             "--store" => {
                 i += 1;
                 store_dir = argv.get(i).cloned().filter(|s| !s.trim().is_empty());
+            }
+            "--gpu" => {
+                i += 1;
+                let Some(v) = argv.get(i) else {
+                    eprintln!("klaw-build slice: --gpu 인자가 필요합니다 (off|local|remote|auto)");
+                    return 2;
+                };
+                let Some(m) = crate::GpuMode::parse(v) else {
+                    eprintln!("klaw-build slice: 잘못된 --gpu 값 '{v}' (off|local|remote|auto)");
+                    return 2;
+                };
+                gpu_mode = m;
             }
             "--down" => down = true,
             "--dry-run" => dry_run = true,
@@ -876,6 +895,7 @@ pub fn run_slice(argv: &[String]) -> i32 {
     if let Some(sd) = &store_dir {
         args.extend(["--store".into(), sd.clone()]);
     }
+    args.extend(["--gpu".into(), gpu_mode.as_str().into()]);
     if no_sem {
         args.push("--no-sem".into());
     }
@@ -896,6 +916,7 @@ pub fn run_slice(argv: &[String]) -> i32 {
     let mut final_rc = rc_build;
 
     if final_rc == 0 && lake && !no_lean {
+        crate::reclaim_gpu_before_lake(None);
         let t_lake = Instant::now();
         let rc_lake = crate::run_lake_batched(&build_out.join("lean"), lake_batch, jobs_eff as i64);
         let secs_lake = (t_lake.elapsed().as_secs_f64() * 10.0).round() / 10.0;

@@ -4,15 +4,15 @@ order: 8
 lang: en
 title: How Sentences Are Read
 summary: How ksem/ksem.py, _ksem_fast.c, and knp.py turn Korean statutory sentences into Norm IR—via cleaning, lexing, predicate rules, word-lattice tagging, Earley+SPPF parsing, S-attributed evaluation, noun-phrase CYK, anaphora, and formalization failures.
-updated: 2026-12-13
-basis_commit: db4559ade540
+updated: 2026-12-15
+basis_commit: b2c22f40fe4e
 sources:
   - rust/ksem-front/src/lib.rs
   - rust/ksem-earley/src/lib.rs
   - rust/klaw-knp/src/lib.rs
   - rust/ksem-front/src/knorm.rs
   - rust/ksem-front/norm_rules.json
-  - scripts/propose_norm_rules.py
+  - rust/klaw-tools/src/propose_norm_rules.rs
   - rust/klaw-norm/src/main.rs
   - rust/klaw-rec/src/lib.rs
   - rust/klaw-xml/src/lib.rs

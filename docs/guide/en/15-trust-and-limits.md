@@ -4,8 +4,8 @@ order: 15
 lang: en
 title: Trust Boundaries and Limitations
 summary: The Trusted Computing Base (TCB), why '0 Grade B contradictions' reflects granularity rather than perfection, readings_truncated (K=12), fidelity/roundtrip rates, open-textured areas, and the respective kernel replay scopes of check.sh and CI.
-updated: 2026-12-10
-basis_commit: 949dafa07aee
+updated: 2026-12-15
+basis_commit: b2c22f40fe4e
 sources:
   - docs/RIGOR.md
   - docs/ROADMAP.md

@@ -4,8 +4,8 @@ order: 2
 lang: en
 title: Statutory Basics
 summary: Korean legal hierarchy, the article-paragraph-subparagraph-item tree, citations, mutatis mutandis (junyong), delegation, definitions, provisos (danseo), and statutory reservation explained for non-lawyers.
-updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+updated: 2026-12-15
+basis_commit: b2c22f40fe4e
 sources:
   - lean/KLawC/Core/Level.lean
   - rust/klaw-build/src/main.rs

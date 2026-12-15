@@ -39,6 +39,91 @@ fn e<E: std::fmt::Display>(ctx: &str) -> impl FnOnce(E) -> String + '_ {
 
 // ───────────────────────────────────────────────────────── 인자 (klawc.make_parser 와 같은 것)
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum GpuMode {
+    #[default]
+    Off,
+    Local,
+    Remote,
+    Auto,
+}
+
+impl GpuMode {
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "off" | "0" | "false" => Some(Self::Off),
+            "local" => Some(Self::Local),
+            "remote" => Some(Self::Remote),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn from_env() -> Result<Self, String> {
+        match std::env::var("KLAW_GPU") {
+            Ok(v) if !v.trim().is_empty() => Self::parse(&v).ok_or_else(|| {
+                format!("argument KLAW_GPU: invalid choice: '{v}' (choose from off, local, remote, auto)")
+            }),
+            _ => Ok(Self::Off),
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Local => "local",
+            Self::Remote => "remote",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub(crate) fn is_active(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+/// `[5 sem]` / `[7 check]` 종료 직후 및 `lake_*` 진입 전에 호스트 GPU 스테이징 예산과 임시 버퍼를 명시적으로 회수한다.
+pub(crate) fn reclaim_gpu_before_lake(tmp_root: Option<&Path>) -> bool {
+    let was_active = kmem::set_gpu_staging_active(false);
+    if let Some(root) = tmp_root {
+        let gpu_stage_dir = root.join("gpu_staging");
+        if gpu_stage_dir.exists() {
+            let _ = fs::remove_dir_all(&gpu_stage_dir);
+        }
+    }
+    was_active
+}
+
+struct GpuStageGuard {
+    active: bool,
+    tmp_root: Option<PathBuf>,
+}
+
+impl GpuStageGuard {
+    fn enter(mode: GpuMode, tmp_root: Option<&Path>) -> Self {
+        if mode.is_active() {
+            kmem::set_gpu_staging_active(true);
+            Self {
+                active: true,
+                tmp_root: tmp_root.map(Path::to_path_buf),
+            }
+        } else {
+            Self {
+                active: false,
+                tmp_root: None,
+            }
+        }
+    }
+}
+
+impl Drop for GpuStageGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = reclaim_gpu_before_lake(self.tmp_root.as_deref());
+        }
+    }
+}
+
 #[derive(Default, Clone)]
 struct Args {
     raw: String,
@@ -65,6 +150,7 @@ struct Args {
     store: Option<String>,
     ordin_shard: Option<String>,
     doc: String,
+    gpu: GpuMode,
 }
 
 fn usage_exit(msg: &str) -> ! {
@@ -93,7 +179,8 @@ fn ymd(v: &str) -> String {
 }
 
 fn parse_args(argv: &[String]) -> Args {
-    let mut a = Args { python: "python3".into(), ..Default::default() };
+    let env_gpu = GpuMode::from_env().unwrap_or_else(|msg| usage_exit(&msg));
+    let mut a = Args { python: "python3".into(), gpu: env_gpu, ..Default::default() };
     let mut cmd = None;
     let mut raw = None;
     let mut out = None;
@@ -141,6 +228,14 @@ fn parse_args(argv: &[String]) -> Args {
             "--cache-dir" => a.cache_dir = Some(val(&mut i)),
             "--store" => a.store = Some(val(&mut i)),
             "--ordin-shard" => a.ordin_shard = Some(val(&mut i)),
+            "--gpu" => {
+                let v = val(&mut i);
+                a.gpu = GpuMode::parse(&v).unwrap_or_else(|| {
+                    usage_exit(&format!(
+                        "argument --gpu: invalid choice: '{v}' (choose from off, local, remote, auto)"
+                    ))
+                });
+            }
             "--doc" => {
                 let v = val(&mut i);
                 if !klaw_xml::kdocs::is_valid_doc(&v) {
@@ -477,6 +572,14 @@ fn run_cmd(mut cmd: Command, stdout_to: Option<&Path>) -> R<String> {
 fn run(args: &[&str]) -> R<String> {
     let mut c = Command::new(args[0]);
     c.args(&args[1..]);
+    run_cmd(c, None)
+}
+
+fn run_with_gpu(args: &[&str], gpu: GpuMode) -> R<String> {
+    let mut c = Command::new(args[0]);
+    c.args(&args[1..]);
+    c.env("KLAW_GPU", gpu.as_str());
+    c.env("KLAW_GPU_STAGING_CAP_BYTES", kmem::GPU_STAGING_MEM.to_string());
     run_cmd(c, None)
 }
 
@@ -2068,6 +2171,7 @@ fn stage_sem_inner(b: &Build, tmp_root: &Path) -> R<(Option<SemOut>, Vec<String>
     if b.a.no_sem {
         return Ok((None, Vec::new()));
     }
+    let _gpu_guard = GpuStageGuard::enter(b.a.gpu, Some(tmp_root));
     let t0 = Instant::now();
     let mut logs = Vec::new();
     let d = tmp_root.join("klaw-sem");
@@ -2120,7 +2224,7 @@ fn stage_sem_inner(b: &Build, tmp_root: &Path) -> R<(Option<SemOut>, Vec<String>
     }
     c.extend(["--chains-out".into(), ps(&chp), "--coverage".into(), ps(&cov), "--typing".into(), ps(&typ),
               "--report".into(), ps(&r1), "--penalty".into(), ps(&pen), "--penalty-stats".into(), ps(&pen_st)]);
-    run(&c.iter().map(|x| x.as_str()).collect::<Vec<_>>())?;
+    run_with_gpu(&c.iter().map(|x| x.as_str()).collect::<Vec<_>>(), b.a.gpu)?;
     let old_knp = Path::new(&b.a.out).join("sem").join("_knp_cache.pkl");
     if old_knp.exists() {
         let _ = fs::remove_file(&old_knp);
@@ -2224,6 +2328,7 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
     }
     let t0 = Instant::now();
     let d = b.tmp()?;
+    let _gpu_guard = GpuStageGuard::enter(b.a.gpu, Some(&d));
     let nd = d.join("norm");
     let ps = |x: &Path| x.to_string_lossy().into_owned();
     let shards_s = ps(&p(b, "shards"));
@@ -2238,6 +2343,7 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
     let fines_raw = d.join("fines.raw.jsonl");
 
     let norm_cache = sub_cache_dir(b.a.cache_dir.as_deref(), "norm");
+    let gpu_mode = b.a.gpu;
 
     // klaw-norm check 와 klaw-num fines 는 입력·출력이 독립이므로 예산(conc)이 2 이상이면 동시에 실행한다 (#362).
     let (r_norm, r_fines): (R<String>, R<String>) = if conc <= 1 {
@@ -2246,7 +2352,7 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
         if let Some(nc) = norm_cache.as_deref() {
             cmd.extend(["--cache-dir", nc]);
         }
-        let rn = run(&cmd);
+        let rn = run_with_gpu(&cmd, gpu_mode);
         let mut fc = Command::new(&num_bin);
         fc.args(["fines", "--laws", &laws_p, "--jobs", &jobs_s]);
         let rf = run_cmd(fc, Some(&fines_raw));
@@ -2260,7 +2366,7 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
                 if let Some(nc) = nc_ref {
                     cmd.extend(["--cache-dir", nc]);
                 }
-                run(&cmd)
+                run_with_gpu(&cmd, gpu_mode)
             });
             let h_fines = sc.spawn(|| {
                 let mut fc = Command::new(&num_bin);
@@ -2345,7 +2451,7 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
                 serde_json::from_str::<Value>(o.trim()).map_err(e("klaw-emit penalty"))
             });
             let h_chk = sc.spawn(|| {
-                let o = run(&[emit_bin.as_str(), "checks", "--in", &ed_s, "--out", &out_s, "--mutations", &mut_s, "--jobs", &emit_jobs_s])?;
+                let o = run_with_gpu(&[emit_bin.as_str(), "checks", "--in", &ed_s, "--out", &out_s, "--mutations", &mut_s, "--jobs", &emit_jobs_s], gpu_mode)?;
                 serde_json::from_str::<Value>(o.trim()).map_err(e("klaw-emit checks"))
             });
             (
@@ -2424,6 +2530,8 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
 }
 
 fn stage_shards(b: &mut Build) -> R<bool> {
+    // [5 sem]/[7 check] 완료 직후 Lean 샤드·lake 진입 전에 GPU 스테이징 예산을 명시적으로 회수한다.
+    let _ = reclaim_gpu_before_lake(b.tmp.as_deref());
     if b.a.no_lean {
         return Ok(false);
     }
@@ -2603,8 +2711,16 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
         let st: Vec<Value> = b.timings.iter()
             .map(|(n, s_)| json!({"name": n, "seconds": py_float(*s_), "mem": mem.get(n).cloned().unwrap_or(Value::Null)}))
             .collect();
-        let v = json!({"stages": st, "stopped_at": stopped, "completed": stopped.is_some() || b.timings.len() == STAGES.len(),
-                       "running": running, "cgroup_limit": cg_limit});
+        let v = json!({
+            "stages": st,
+            "stopped_at": stopped,
+            "completed": stopped.is_some() || b.timings.len() == STAGES.len(),
+            "running": running,
+            "cgroup_limit": cg_limit,
+            "gpu_mode": b.a.gpu.as_str(),
+            "gpu_staging_cap_bytes": if b.a.gpu.is_active() { kmem::GPU_STAGING_MEM } else { 0 },
+            "gpu_reclaimed_before_lake": !kmem::is_gpu_staging_active(),
+        });
         let path = p(b, "build_stages.json");
         let tmp = PathBuf::from(format!("{}.tmp", path.display()));
         if write_bytes(&tmp, &indent1(&v)).is_ok() {
@@ -3222,6 +3338,7 @@ fn collect_lake_modules(lean_dir: &Path) -> (Vec<String>, Vec<String>) {
 }
 
 fn run_lake_batched(lean_dir: &Path, lake_batch: usize, per_jobs: i64) -> i32 {
+    let _ = reclaim_gpu_before_lake(None);
     if !lean_dir.is_dir() {
         return 0;
     }
@@ -3229,6 +3346,7 @@ fn run_lake_batched(lean_dir: &Path, lake_batch: usize, per_jobs: i64) -> i32 {
     let run_lake = |args: &[String]| -> i32 {
         Command::new(&lake_exe)
             .args(args)
+            .env("KLAW_GPU", "off")
             .current_dir(lean_dir)
             .status()
             .map(|s| s.code().unwrap_or(1))
@@ -3237,6 +3355,7 @@ fn run_lake_batched(lean_dir: &Path, lake_batch: usize, per_jobs: i64) -> i32 {
     let run_lake_logged = |args: &[String], log_path: Option<&Path>| -> i32 {
         match Command::new(&lake_exe)
             .args(args)
+            .env("KLAW_GPU", "off")
             .current_dir(lean_dir)
             .output()
         {
@@ -3298,6 +3417,7 @@ struct DagTask {
     deps: Vec<String>,
     heavy: bool,
     lake: bool,
+    uses_gpu: bool,
     run: Box<dyn FnOnce(i64) -> i32 + Send>,
 }
 
@@ -3306,6 +3426,7 @@ struct DagState {
     running: HashSet<String>,
     running_heavy: usize,
     running_lake: usize,
+    running_gpu: usize,
     failed: bool,
     first_err: i32,
 }
@@ -3349,6 +3470,7 @@ where
             running: HashSet::new(),
             running_heavy: 0,
             running_lake: 0,
+            running_gpu: 0,
             failed: false,
             first_err: 0,
         }),
@@ -3386,13 +3508,24 @@ where
                 let mut next_pending = Vec::with_capacity(pending.len());
                 for (idx, t) in pending.drain(..) {
                     let deps_ok = t.deps.iter().all(|d| st.done.get(d).is_some_and(|(_, v)| v["rc"] == 0));
-                    if deps_ok && (!t.heavy || st.running_heavy < conc_cap) && (!t.lake || st.running_lake < lake_cap) {
+                    let gpu_lake_disjoint =
+                        (!t.lake || st.running_gpu == 0) && (!t.uses_gpu || st.running_lake == 0);
+                    if deps_ok
+                        && gpu_lake_disjoint
+                        && (!t.heavy || st.running_heavy < conc_cap)
+                        && (!t.lake || st.running_lake < lake_cap)
+                    {
                         st.running.insert(t.name.clone());
                         if t.heavy {
                             st.running_heavy += 1;
                         }
                         if t.lake {
+                            let _ = reclaim_gpu_before_lake(None);
                             st.running_lake += 1;
+                        }
+                        if t.uses_gpu {
+                            st.running_gpu += 1;
+                            kmem::set_gpu_staging_active(true);
                         }
                         to_spawn.push((idx, t, per_jobs));
                     } else {
@@ -3435,6 +3568,12 @@ where
                     }
                     if task.lake && st.running_lake > 0 {
                         st.running_lake -= 1;
+                    }
+                    if task.uses_gpu && st.running_gpu > 0 {
+                        st.running_gpu -= 1;
+                        if st.running_gpu == 0 {
+                            let _ = reclaim_gpu_before_lake(None);
+                        }
                     }
                     if rc != 0 && !st.failed {
                         st.failed = true;
@@ -3516,6 +3655,13 @@ fn run_full(argv: &[String]) -> i32 {
         .ok()
         .filter(|s| !s.trim().is_empty());
     let mut store_dir: Option<String> = None;
+    let mut gpu_mode = match GpuMode::from_env() {
+        Ok(m) => m,
+        Err(msg) => {
+            eprintln!("klaw-build full: {msg}");
+            return 2;
+        }
+    };
     let mut jobs_n: i64 = 0;
     let mut lake = false;
     let mut lake_batch: usize = 0;
@@ -3570,6 +3716,18 @@ fn run_full(argv: &[String]) -> i32 {
             "--date" => { i += 1; if let Some(v) = argv.get(i) { date = ymd(v); } }
             "--cache-dir" => { i += 1; if let Some(v) = argv.get(i) { cache_dir = Some(v.clone()); } }
             "--store" => { i += 1; if let Some(v) = argv.get(i) { store_dir = Some(v.clone()); } }
+            "--gpu" => {
+                i += 1;
+                let Some(v) = argv.get(i) else {
+                    eprintln!("klaw-build full: --gpu 인자가 필요합니다 (off|local|remote|auto)");
+                    return 2;
+                };
+                let Some(m) = GpuMode::parse(v) else {
+                    eprintln!("klaw-build full: 잘못된 --gpu 값 '{v}' (off|local|remote|auto)");
+                    return 2;
+                };
+                gpu_mode = m;
+            }
             other => {
                 eprintln!("klaw-build full: 알 수 없는 인자: {other}");
                 return 2;
@@ -3664,6 +3822,7 @@ fn run_full(argv: &[String]) -> i32 {
     let out_status = out_p.clone();
     let snap_status = snap.clone();
     let shard_names_status = shard_names.clone();
+    let gpu_str_status = gpu_mode.as_str();
     let save_status: Arc<dyn Fn(&[Value], &str) + Send + Sync> = Arc::new(move |steps: &[Value], result: &str| {
         let _g = status_lock.lock().unwrap();
         let mut st = json!({
@@ -3671,6 +3830,7 @@ fn run_full(argv: &[String]) -> i32 {
             "src_hash": BUILD_SRC_HASH,
             "git_head": BUILD_GIT_HEAD,
             "snap": snap_status,
+            "gpu_mode": gpu_str_status,
             "steps": steps,
             "result": result,
         });
@@ -3702,17 +3862,22 @@ fn run_full(argv: &[String]) -> i32 {
     } else {
         None
     };
+    let task_uses_gpu = gpu_mode.is_active() && !no_sem;
+    let gpu_arg_s = gpu_mode.as_str().to_string();
+    let gpu_law = gpu_arg_s.clone();
     tasks.push(DagTask {
         name: "law".into(),
         deps: vec![],
         heavy: true,
         lake: false,
+        uses_gpu: task_uses_gpu,
         run: Box::new(move |per_jobs| {
             let mut args: Vec<String> = vec![
                 "all".into(),
                 "--raw".into(), raw_joined,
                 "--out".into(), law_out_s,
                 "--jobs".into(), per_jobs.to_string(),
+                "--gpu".into(), gpu_law,
                 "--incremental".into(),
                 "--latest-mst".into(),
             ];
@@ -3740,6 +3905,7 @@ fn run_full(argv: &[String]) -> i32 {
             deps: vec!["law".into()],
             heavy: true,
             lake: true,
+            uses_gpu: false,
             run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs)),
         });
     }
@@ -3758,6 +3924,7 @@ fn run_full(argv: &[String]) -> i32 {
                 deps: vec![],
                 heavy: false,
                 lake: false,
+                uses_gpu: false,
                 run: Box::new(move |per_jobs| {
                     prepare_ordinance_delegations(&exe_d, &law_dir_d, &p_c, &date_d, per_jobs.max(1) as usize)
                 }),
@@ -3779,11 +3946,13 @@ fn run_full(argv: &[String]) -> i32 {
             let ord_store_dir = store_dir
                 .as_ref()
                 .map(|d| PathBuf::from(d).join("ordin").to_string_lossy().into_owned());
+            let gpu_ord = gpu_arg_s.clone();
             tasks.push(DagTask {
                 name: "ordin".into(),
                 deps: if ord_deleg_o.is_some() { vec!["ord_deleg".into()] } else { vec![] },
                 heavy: true,
                 lake: false,
+                uses_gpu: task_uses_gpu,
                 run: Box::new(move |per_jobs| {
                     let mut args: Vec<String> = vec![
                         "all".into(),
@@ -3791,6 +3960,7 @@ fn run_full(argv: &[String]) -> i32 {
                         "--context".into(), ctx0,
                         "--out".into(), ord_out_s,
                         "--jobs".into(), per_jobs.to_string(),
+                        "--gpu".into(), gpu_ord,
                         "--incremental".into(),
                         "--latest-mst".into(),
                     ];
@@ -3818,6 +3988,7 @@ fn run_full(argv: &[String]) -> i32 {
                     deps: vec!["ordin".into()],
                     heavy: true,
                     lake: true,
+                    uses_gpu: false,
                     run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs)),
                 });
             }
@@ -3870,11 +4041,13 @@ fn run_full(argv: &[String]) -> i32 {
                 let mut deps = Vec::new();
                 if !is_p00 { deps.push("ordin_p00".into()); }
                 if ord_deleg_s.is_some() { deps.push("ord_deleg".into()); }
+                let gpu_shard = gpu_arg_s.clone();
                 tasks.push(DagTask {
                     name: tname.clone(),
                     deps,
                     heavy: true,
                     lake: false,
+                    uses_gpu: task_uses_gpu,
                     run: Box::new(move |per_jobs| {
                         let mut args: Vec<String> = vec![
                             "all".into(),
@@ -3882,6 +4055,7 @@ fn run_full(argv: &[String]) -> i32 {
                             "--context".into(), sctx,
                             "--out".into(), sout,
                             "--jobs".into(), per_jobs.to_string(),
+                            "--gpu".into(), gpu_shard,
                             "--incremental".into(),
                             "--latest-mst".into(),
                             "--parse-cache".into(), pc_c,
@@ -3914,6 +4088,7 @@ fn run_full(argv: &[String]) -> i32 {
                         deps: vec![tname],
                         heavy: true,
                         lake: true,
+                        uses_gpu: false,
                         run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs)),
                     });
                 }
@@ -3925,6 +4100,7 @@ fn run_full(argv: &[String]) -> i32 {
                 deps: shard_task_names,
                 heavy: false,
                 lake: false,
+                uses_gpu: false,
                 run: Box::new(move |_| match merge_ordin_summaries(&ord_out_m, &snames_m) {
                     Ok(()) => 0,
                     Err(msg) => {
@@ -3982,11 +4158,13 @@ fn run_full(argv: &[String]) -> i32 {
                 doc_store_subdirs.push(p.clone());
                 p.to_string_lossy().into_owned()
             });
+            let gpu_doc = gpu_arg_s.clone();
             tasks.push(DagTask {
                 name: kind_s.clone(),
                 deps: vec!["law".into()],
                 heavy: true,
                 lake: false,
+                uses_gpu: task_uses_gpu,
                 run: Box::new(move |per_jobs| {
                     let mut args: Vec<String> = vec![
                         "all".into(),
@@ -3995,6 +4173,7 @@ fn run_full(argv: &[String]) -> i32 {
                         "--doc".into(), kind_s,
                         "--out".into(), doc_out_s,
                         "--jobs".into(), per_jobs.to_string(),
+                        "--gpu".into(), gpu_doc,
                         "--incremental".into(),
                         "--latest-mst".into(),
                     ];
@@ -4019,6 +4198,7 @@ fn run_full(argv: &[String]) -> i32 {
                     deps: vec![kind.to_string()],
                     heavy: true,
                     lake: true,
+                    uses_gpu: false,
                     run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs)),
                 });
             }
@@ -4373,6 +4553,7 @@ mod tests {
                 deps: vec![],
                 heavy: true,
                 lake: false,
+                uses_gpu: false,
                 run: Box::new(move |_| {
                     b1.wait();
                     0
@@ -4383,6 +4564,7 @@ mod tests {
                 deps: vec![],
                 heavy: true,
                 lake: false,
+                uses_gpu: false,
                 run: Box::new(move |_| {
                     b2.wait();
                     0
@@ -4406,6 +4588,7 @@ mod tests {
                 deps: vec![],
                 heavy: true,
                 lake: false,
+                uses_gpu: false,
                 run: Box::new(|_| 7),
             },
             DagTask {
@@ -4413,6 +4596,7 @@ mod tests {
                 deps: vec!["a".into()],
                 heavy: true,
                 lake: false,
+                uses_gpu: false,
                 run: Box::new(move |_| {
                     *ran_c2.lock().unwrap() = true;
                     0
@@ -4438,6 +4622,7 @@ mod tests {
                 deps: vec![],
                 heavy: true,
                 lake: false,
+                uses_gpu: false,
                 run: Box::new(move |_| {
                     {
                         let mut g = a.lock().unwrap();
@@ -4469,6 +4654,7 @@ mod tests {
                 deps: vec![],
                 heavy: true,
                 lake: true,
+                uses_gpu: false,
                 run: Box::new(move |_| {
                     {
                         let mut g = a.lock().unwrap();
@@ -4984,5 +5170,98 @@ mod tests {
         let h_id = &remap["훈령:001234"];
         assert_ne!(h_id, &clash);
         assert!(h_id.starts_with("001234_k"));
+    }
+
+    #[test]
+    fn parse_args_accepts_gpu_modes_without_changing_state_sig() {
+        for (flag, expected) in [
+            ("off", GpuMode::Off),
+            ("local", GpuMode::Local),
+            ("remote", GpuMode::Remote),
+            ("auto", GpuMode::Auto),
+        ] {
+            let argv: Vec<String> = vec![
+                "all".into(),
+                "--raw".into(),
+                "raw_d".into(),
+                "--out".into(),
+                "out_d".into(),
+                "--gpu".into(),
+                flag.into(),
+            ];
+            let parsed = parse_args(&argv);
+            assert_eq!(parsed.gpu, expected);
+        }
+        assert!(GpuMode::parse("invalid_backend").is_none());
+    }
+
+    #[test]
+    fn dag_prevents_gpu_and_lake_overlap_and_reclaims_staging_before_lake() {
+        kmem::set_gpu_staging_active(false);
+        let active_gpu = Arc::new(Mutex::new(0usize));
+        let active_lake = Arc::new(Mutex::new(0usize));
+        let overlap_detected = Arc::new(Mutex::new(false));
+        let lake_saw_reclaimed = Arc::new(Mutex::new(false));
+
+        let ag1 = Arc::clone(&active_gpu);
+        let al1 = Arc::clone(&active_lake);
+        let ov1 = Arc::clone(&overlap_detected);
+
+        let ag2 = Arc::clone(&active_gpu);
+        let al2 = Arc::clone(&active_lake);
+        let ov2 = Arc::clone(&overlap_detected);
+        let rec2 = Arc::clone(&lake_saw_reclaimed);
+
+        let tasks = vec![
+            DagTask {
+                name: "ordin_p00".into(),
+                deps: vec![],
+                heavy: true,
+                lake: false,
+                uses_gpu: true,
+                run: Box::new(move |_| {
+                    {
+                        let mut g = ag1.lock().unwrap();
+                        *g += 1;
+                        if *al1.lock().unwrap() > 0 {
+                            *ov1.lock().unwrap() = true;
+                        }
+                    }
+                    assert!(kmem::is_gpu_staging_active());
+                    std::thread::sleep(std::time::Duration::from_millis(35));
+                    *ag1.lock().unwrap() -= 1;
+                    0
+                }),
+            },
+            DagTask {
+                name: "lake_law".into(),
+                deps: vec![],
+                heavy: true,
+                lake: true,
+                uses_gpu: false,
+                run: Box::new(move |_| {
+                    {
+                        let mut l = al2.lock().unwrap();
+                        *l += 1;
+                        if *ag2.lock().unwrap() > 0 {
+                            *ov2.lock().unwrap() = true;
+                        }
+                    }
+                    if !kmem::is_gpu_staging_active() {
+                        *rec2.lock().unwrap() = true;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    *al2.lock().unwrap() -= 1;
+                    0
+                }),
+            },
+        ];
+
+        let (steps, rc) = run_dag(tasks, 8, 4, |_| {});
+        assert_eq!(rc, 0);
+        assert_eq!(steps.len(), 2);
+        assert!(!*overlap_detected.lock().unwrap(), "GPU task and lake_* task overlapped");
+        assert!(*lake_saw_reclaimed.lock().unwrap(), "lake_* saw un-reclaimed GPU staging budget");
+        assert!(!kmem::is_gpu_staging_active());
     }
 }

@@ -3,6 +3,11 @@
 새 기록은 맨 위에 씁니다. 형식: `- [장 id] 무엇을 왜 고쳤는지 (#이슈)`.
 Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
+## 2026-12-15
+
+- [파이프라인·규범 충돌 검사·Lean 커널·생성 코드·빠른 시작(한·영) / pipeline, norm checks, Lean kernel, generated Lean, quickstart] `klaw-build`의 `--cache-dir`·`--store`·`--gpu off|local|remote|auto` 하이브리드 메모리 예산 스케줄러(호스트 스테이징 512 MiB 상한 및 `lake` 진입 전 명시 회수), 선형 Resolution 무모순 인증서(`ResolutionCert.lean`, 원자 64개 상한), `Refs` 정렬-병합 청크 묶음 정리 및 `T00..T63` 64-버킷 분할을 반영하고 관련 장들의 기준 커밋을 `b2c22f40fe4e`로 대조·갱신했습니다. (#388, #456)
+- [pipeline, norm checks, Lean kernel, generated Lean, quickstart] Documented `klaw-build` `--cache-dir`, `--store`, and `--gpu off|local|remote|auto` hybrid memory-budget scheduling (512 MiB host staging cap and explicit reclaim before `lake` tasks), linear Resolution consistency certificates (`ResolutionCert.lean`, 64-atom cap), sorted-merge `Refs` chunk theorems, and `T00..T63` 64-bucket partitioning; refreshed affected chapter basis commits to `b2c22f40fe4e`. (#388, #456)
+
 ## 2026-12-13
 
 - [구조 검사(한·영) / structure checks] 헌재 대조가 주문만 문장별로 읽고, 「」 없는 법령명·구판·일부 위헌·항호 삭제·조문참고자료 표지를 다루도록 바뀐 것을 적었습니다. (#208, #209)

@@ -4,8 +4,8 @@ order: 9
 lang: ko
 title: 규범 충돌 검사와 해소
 summary: 같은 주체·행위에 반대 양상을 주는 규범 쌍을 찾고, 배타 조건·단서·특칙·적합·위임 범위·특별법·한정어·구간으로 걸러 낸 뒤 남은 후보를 B·C 등급과 Lean 정리로 내는 과정을 단계별로 설명합니다. 정의 충돌과 법률유보 후보도 다룹니다.
-updated: 2026-12-12
-basis_commit: dc4eb7039b1b
+updated: 2026-12-15
+basis_commit: b2c22f40fe4e
 sources:
   - rust/klaw-norm/src/main.rs
   - lean/KLawC/Core/Deontic.lean
@@ -81,7 +81,7 @@ klaw는 이것을 Lean에서 원자 수와 무관한 일반 정리로 닫습니�
 | `clash_false_of_exc_cond` | 한쪽 예외에 x, 다른 쪽 조건에 x | 모든 상황에서 충돌 없음 |
 | `clash_false_of_self_contra` | 한 규범 안의 조건끼리 또는 조건과 예외가 모순 | 모든 상황에서 충돌 없음 |
 
-이런 짝을 찾지 못했지만 원자가 12개(`ATOM_CAP`) 이하이면, 2^n개 상황을 모두 계산하는 `consistent_of_check`를 씁니다. 생성 코드(`Checks/K*.lean`)는 이렇게 생겼습니다.
+이런 짝을 찾지 못했을 때는 원자 64개(`ATOM_CAP = 64`)까지 선형 Resolution 반박 사슬을 합성해 `Theories/ResolutionCert.lean`의 `consistent_of_res`(추가 도메인 절이 있으면 `consistent_of_res_extra`)로 선형 시간에 닫고, 12개 이하의 단순 열거 폴백에는 `consistent_of_check`를 씁니다. 생성 코드(`Checks/K*.lean`)는 이렇게 생겼습니다.
 
 ```lean
 /-- 무모순: 「…」 제N조 와 「…」 제M조 는

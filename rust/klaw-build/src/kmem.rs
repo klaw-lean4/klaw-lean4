@@ -210,6 +210,29 @@ impl Sampler {
 /// 작업자 하나의 고유 메모리 예상치 (`ksem/kpool.py:WORKER_MEM` 과 같은 2 GiB, #259, #362).
 pub const WORKER_MEM: u64 = 2 * (1 << 30);
 
+/// GPU 배치 실행(`--gpu local|remote|auto`) 중 호스트 스테이징 버퍼 메모리 예산 상한 (`512 MiB`, `#456` Track `GPU-F`).
+pub const GPU_STAGING_MEM: u64 = 512 * (1 << 20);
+
+static GPU_STAGING_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// GPU 배치 구간(`[5 sem]`, `[7 check]`) 진입·종료 시 호스트 스테이징 버퍼 예약 상태를 전환한다.
+/// `lake_*` 진입 전 `set_gpu_staging_active(false)` 로 회수해 46 GiB 예산 내 `.olean` mmap 과의 중첩 OOM 을 막는다.
+pub fn set_gpu_staging_active(active: bool) -> bool {
+    GPU_STAGING_ACTIVE.swap(active, Ordering::SeqCst)
+}
+
+pub fn is_gpu_staging_active() -> bool {
+    GPU_STAGING_ACTIVE.load(Ordering::SeqCst)
+}
+
+pub fn gpu_staging_reserve_bytes() -> u64 {
+    if is_gpu_staging_active() {
+        GPU_STAGING_MEM
+    } else {
+        0
+    }
+}
+
 /// 빌드 줄(`klaw-queue --elastic`)이 `KLAW_GRANT` 파일에 적어 주는 현재 몫 (#259, #362).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Grant {
@@ -263,11 +286,19 @@ pub fn worker_target(mem: u64, cpu: f64, base: u64, per: u64, limit: i64) -> i64
     limit.min(by_cpu).min(by_mem).max(1)
 }
 
-/// `KLAW_GRANT` 가 있으면 현재 몫 안에서 쓸 수 있는 작업자 수(1 ~ limit), 없으면 `limit.max(1)`.
+/// `KLAW_GRANT` 가 있으면 현재 몫(및 활성 GPU 스테이징 버퍼 예약분 `<= 512 MiB`) 안에서 쓸 수 있는 작업자 수(1 ~ limit), 없으면 `limit.max(1)`.
 pub fn grant_jobs(limit: i64) -> i64 {
+    grant_jobs_with_reserve(limit, gpu_staging_reserve_bytes())
+}
+
+pub fn grant_jobs_with_reserve(limit: i64, extra_reserve: u64) -> i64 {
     let limit = limit.max(1);
     match grant() {
-        Some(g) => worker_target(g.mem, g.cpu, cgroup_used(), WORKER_MEM, limit),
+        Some(g) => {
+            let capped_reserve = extra_reserve.min(GPU_STAGING_MEM);
+            let base = cgroup_used().saturating_add(capped_reserve);
+            worker_target(g.mem, g.cpu, base, WORKER_MEM, limit)
+        }
         None => limit,
     }
 }
@@ -309,5 +340,36 @@ mod tests {
         assert_eq!(sub_parallel_budget(4, 8, true), (4, 1));
         assert_eq!(sub_parallel_budget(12, 8, true), (8, 1));
         assert_eq!(sub_parallel_budget(12, 2, true), (2, 6));
+    }
+
+    #[test]
+    fn gpu_staging_reserve_is_capped_at_512_mib_and_reclaims_before_lake() {
+        assert_eq!(GPU_STAGING_MEM, 512 * 1024 * 1024);
+        set_gpu_staging_active(false);
+        assert_eq!(gpu_staging_reserve_bytes(), 0);
+
+        // 16 GiB 예산에서 기본 사용량 11.75 GiB 일 때:
+        // - GPU 비활성(예약 0): 가용 4.25 GiB -> 2 GiB 워커 2개 허용
+        // - GPU 활성(스테이징 512 MiB 차감): 가용 3.75 GiB -> 워커 1개로 감축해 46 GiB 상한 침범 방지
+        let mem_budget = 16 * G;
+        let used = 11 * G + 768 * (1 << 20);
+        assert_eq!(worker_target(mem_budget, 8.0, used, WORKER_MEM, 8), 2);
+
+        set_gpu_staging_active(true);
+        assert_eq!(gpu_staging_reserve_bytes(), GPU_STAGING_MEM);
+        assert_eq!(
+            worker_target(
+                mem_budget,
+                8.0,
+                used.saturating_add(gpu_staging_reserve_bytes()),
+                WORKER_MEM,
+                8
+            ),
+            1
+        );
+
+        // lake_* 진입 전 명시적 회수
+        assert!(set_gpu_staging_active(false));
+        assert_eq!(gpu_staging_reserve_bytes(), 0);
     }
 }

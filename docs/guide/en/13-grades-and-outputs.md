@@ -4,15 +4,15 @@ order: 13
 lang: en
 title: Grades and Output Files
 summary: Exact definitions of Grades A, B, C, and M, pipeline/build and per-source XML audit outputs, annex fine-row provenance, review cards, and source-text review.
-updated: 2026-12-12
-basis_commit: c39784ce8bf4
+updated: 2026-12-15
+basis_commit: b2c22f40fe4e
 sources:
   - docs/REVIEW.md
   - rust/klaw-build/src/main.rs
   - rust/klaw-tables/src/kdeleg.rs
   - rust/klaw-audit/src/main.rs
   - rust/klaw-norm/src/main.rs
-  - scripts/render_review.py
+  - rust/klaw-tools/src/render_review.rs
 keywords:
   - grades
   - output files

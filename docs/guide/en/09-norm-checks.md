@@ -4,8 +4,8 @@ order: 9
 lang: en
 title: Normative Conflict Checks & Resolution
 summary: Grouping norms by (family, subject, act), filtering via mutual-exclusion certificates (K*), textual/legal resolution rules (V*, F*, S*), act restrictors & windows (R*, I*), grading remaining candidates (B/C, C*), definition conflicts, and statutory reservation (T*).
-updated: 2026-12-12
-basis_commit: dc4eb7039b1b
+updated: 2026-12-15
+basis_commit: b2c22f40fe4e
 sources:
   - rust/klaw-norm/src/main.rs
   - lean/KLawC/Core/Deontic.lean
@@ -33,7 +33,7 @@ keywords:
 
 Every resolved pair is saved in `resolved.jsonl` and backed by a Lean theorem:
 
-1. **Mutually exclusive conditions (`Checks/K*.lean`)**: If conditions/exceptions contradict (`clash_false_of_contra`, `clash_false_of_cond_exc`, `clash_false_of_exc_cond`, `clash_false_of_self_contra`—no atom cap) or ≤ 12 atoms pass exhaustive `consistent_of_check`, the pair is proved conflict-free for all `v`.
+1. **Mutually exclusive conditions (`Checks/K*.lean`)**: If conditions/exceptions contradict (`clash_false_of_contra`, `clash_false_of_cond_exc`, `clash_false_of_exc_cond`, `clash_false_of_self_contra`—no atom cap), or up to 64 atoms (`ATOM_CAP = 64`) are refuted by a linear Resolution chain (`ResolutionCert.consistent_of_res` / `consistent_of_res_extra`, with `consistent_of_check` retained as a ≤ 12-atom fallback), the pair is proved conflict-free for all `v`.
 2. **Textual overrides (`Checks/V*.lean`)**: Same-paragraph proviso (`다만`) or `불구하고`/`제외하고` marker pointing to the other norm → `Specialis.resolves` (priority by textual marker is the premise).
 3. **"Conforms to this Act" & delegation scope (`Checks/F*.lean`)**: Obligation/permission conditioned on `fit` or delegation scope + same-family prohibition → `fit_resolves`.
 4. **Implicit *lex specialis* (`Checks/S*.lean`)**: Same tier where one condition set strictly subsumes the other → `Specialis.subsumes` + `resolves`.
