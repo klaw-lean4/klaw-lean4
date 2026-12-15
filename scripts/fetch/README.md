@@ -5,25 +5,25 @@
 ## 준비
 
 1. law.go.kr Open API 인증키(OC)를 받습니다. https://open.law.go.kr 에서 회원 가입 뒤 Open API 사용을 신청합니다.
-2. Python 3.11+만 있으면 됩니다(표준 라이브러리만 씀).
+2. Rust 툴체인(`cargo`) 또는 빌드된 `rust/target/release/klaw-fetch` 바이너리가 필요합니다.
 
 인증키는 저장소, 커밋, 이슈, 로그에 남기지 않습니다(AGENTS.md 규칙 6). 수집기는 오류 메시지에서 키를 가립니다.
 
 ## 받기
 
 ```bash
-# 전체 (약 26GB, 처음이면 하루 넘게 걸림. 끊겨도 다시 돌리면 이어받음)
+# 전체 (끊겨도 다시 돌리면 이어받음. fetch_all.sh 는 fetch_all_rs.sh 로 위임됨)
 bash scripts/fetch/fetch_all.sh --oc <인증키> snap/$(date +%F)
 
 # 셸 기록에 키를 남기지 않으려면 환경변수로
 read -rs KLAW_OC && export KLAW_OC
 bash scripts/fetch/fetch_all.sh snap/$(date +%F)
 
-# 일부 유형만
+# 일부 유형만 (공백 또는 쉼표 구분)
 KLAW_FETCH_TARGETS="law admrul" bash scripts/fetch/fetch_all.sh --oc <인증키> snap/$(date +%F)
 
 # 한 유형, 처음 몇 건만 (시험용)
-python3 scripts/fetch/fetch_law.py --target law --snapshot snap/test --oc <인증키> --limit 20
+KLAW_OC=<인증키> rust/target/release/klaw-fetch --targets law --snapshot snap/test --limit 20
 ```
 
 기본 속도는 초당 4건, 동시 요청 4개입니다(`fetch_all.sh <스냅샷> <rps> <workers>`). 공용 API이므로 올리지 않는 것을 권합니다.
@@ -40,18 +40,21 @@ python3 scripts/fetch/fetch_law.py --target law --snapshot snap/test --oc <인�
 | `trty` | 조약 | 3,600 |
 | `licbyl` | 별표·서식 (목록만) | 40,000 |
 
-## 국세법령정보시스템 판례 본문 (#349)
+## 국세법령정보시스템 판례·해석례 본문 (#349, #445)
 
-`fetch_law.py`가 건너뛰는 `prec`의 국세법령정보시스템 출처 본문(2026-12 기준 약 5만 건)을 받는 별도 수집기입니다. OC 인증키가 필요 없습니다.
+기본 `law.go.kr` 본문 응답이 비어 있는 국세법령정보시스템 출처 본문(판례 `prec` 약 5만 건 등)은 `klaw-fetch --include-nts` 또는 전용 `klaw-fetch-nts` 바이너리로 수집합니다(OC 인증키 불필요).
 
 ```bash
-# 스냅샷의 prec 카탈로그에서 국세법령정보시스템 항목만 받아 body에 채움
-python3 scripts/fetch/nts_prec_batch.py \
+# 전체 스냅샷 수집 시 국세법령정보시스템 본문 함께 받기
+KLAW_OC=<인증키> bash scripts/fetch/fetch_all.sh --include-nts snap/$(date +%F)
+
+# 스냅샷의 prec 카탈로그에서 국세법령정보시스템 항목만 단독 수집
+rust/target/release/klaw-fetch-nts \
   --catalog snap/$(date +%F)/prec/catalog.jsonl \
   --staging snap/$(date +%F)/prec/body
 
 # 처음 몇 건만 (시험용)
-python3 scripts/fetch/nts_prec_batch.py --catalog ... --staging ... --limit 20
+rust/target/release/klaw-fetch-nts --catalog ... --staging ... --limit 20
 ```
 
 - 전역 속도 제한: 모든 스레드가 `RateLimiter`(`--rps`, 기본 3.0)를 공유합니다. taxlaw.nts.go.kr은 동시 요청이 쌓이면 502가 쏟아져(50 동시 벤치에서 502 46%) 성공 처리량 상한이 약 3 req/s입니다. 올리지 마세요. `law.go.kr`의 `302 Location` 헤더에서 `ntstDcmId`만 추출하고 `taxlaw.nts.go.kr` 본문 API만 호출하므로 건당 `taxlaw.nts.go.kr` 요청은 1회입니다.
@@ -72,7 +75,7 @@ snap/<날짜>/
   <유형>/failed.jsonl         재시도 뒤에도 실패한 항목(있을 때만)
 ```
 
-`ksem/kbuild.py full --snap snap/<날짜>`가 이 구조를 그대로 읽습니다.
+`rust/target/release/klaw-build full --snap snap/<날짜>`가 이 구조를 그대로 읽습니다.
 
 ## Rust 전체 OpenAPI 수집기 (`klaw-fetch`)
 
@@ -82,8 +85,8 @@ snap/<날짜>/
 # 전체 93개 타깃 (기본 속도: 초당 4건, 동시 작업자 4개)
 KLAW_OC=<인증키> bash scripts/fetch/fetch_all_rs.sh snap/$(date +%F)
 
-# 이전 스냅샷의 무변경 본문을 하드링크로 재사용
-KLAW_OC=<인증키> bash scripts/fetch/fetch_all_rs.sh --reuse-from snap/2026-12-09 snap/$(date +%F)
+# 이전 스냅샷의 무변경 본문을 하드링크로 재사용 (+ 국세법령정보시스템 본문 포함)
+KLAW_OC=<인증키> bash scripts/fetch/fetch_all_rs.sh --reuse-from snap/2026-12-09 --include-nts snap/$(date +%F)
 
 # 단계별 선택 (existing | core | bulk | all)
 KLAW_OC=<인증키> bash scripts/fetch/fetch_all_rs.sh --tier core snap/$(date +%F) 4 4
@@ -96,7 +99,7 @@ KLAW_OC=<인증키> bash scripts/fetch/fetch_all_rs.sh --tier core snap/$(date +
 릴리스마다 그 결과를 만든 스냅샷의 목록이 있습니다. 요약은 저장소 `data/snapshots/<날짜>.json`과 릴리스 자산 `snapshot-<날짜>.json`, 파일별 목록은 릴리스 자산 `snapshot-files-<날짜>.jsonl.gz`입니다.
 
 ```bash
-python3 scripts/snapshot_manifest.py verify snap/<날짜> data/snapshots/<날짜>.json \
+rust/target/release/klaw-tools snapshot-manifest verify snap/<날짜> data/snapshots/<날짜>.json \
   --files snapshot-files-<날짜>.jsonl.gz
 ```
 

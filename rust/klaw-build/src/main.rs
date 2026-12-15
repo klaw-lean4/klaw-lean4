@@ -49,9 +49,7 @@ struct Args {
     incremental: bool,
     part: String,
     detc: String,
-    cases: String,
     trty: String,
-    trty_norms: bool,
     ordinance_delegations: String,
     date: String,
     python: String,
@@ -64,8 +62,20 @@ struct Args {
     doc: String,
 }
 
+fn removed_flag_error(flag: &str) -> Option<&'static str> {
+    match flag {
+        "--cases" => Some(
+            "argument --cases: 제거된 옵션입니다. 판례·해석례·심판례 검사는 --doc prec|expc|decc 빌드를 사용하세요",
+        ),
+        "--trty-norms" => Some(
+            "argument --trty-norms: 제거된 옵션입니다. 조약 규범 검사는 --doc trty 빌드를 사용하세요",
+        ),
+        _ => None,
+    }
+}
+
 fn usage_exit(msg: &str) -> ! {
-    eprintln!("usage: klaw-build all --raw RAW --out OUT [--doc KIND] [--no-lean] [--no-sem] [--jobs JOBS] [--context CONTEXT] [--incremental] [--part PART] [--detc DETC] [--cases CASES] [--trty TRTY] [--trty-norms] [--date DATE] [--python PY] [--ksem DIR] [--parse-cache FILE] [--parse-cache-readonly] [--files-sha FILE]");
+    eprintln!("usage: klaw-build all --raw RAW --out OUT [--doc KIND] [--no-lean] [--no-sem] [--jobs JOBS] [--context CONTEXT] [--incremental] [--part PART] [--detc DETC] [--trty TRTY] [--date DATE] [--python PY] [--ksem DIR] [--parse-cache FILE] [--parse-cache-readonly] [--files-sha FILE]");
     eprintln!("klaw-build: error: {msg}");
     std::process::exit(2)
 }
@@ -121,9 +131,10 @@ fn parse_args(argv: &[String]) -> Args {
             "--context" => a.context = val(&mut i),
             "--part" => a.part = val(&mut i),
             "--detc" => a.detc = val(&mut i),
-            "--cases" => a.cases = val(&mut i),
             "--trty" => a.trty = val(&mut i),
-            "--trty-norms" => a.trty_norms = true,
+            "--cases" | "--trty-norms" => {
+                usage_exit(removed_flag_error(k.as_str()).expect("removed flag message"))
+            }
             "--ordinance-delegations" => a.ordinance_delegations = val(&mut i),
             "--date" => {
                 let v = val(&mut i);
@@ -799,8 +810,6 @@ struct Build {
     part: Option<(i64, i64)>,
     detc_dirs: Vec<String>,
     detc_files: Vec<String>,
-    case_dirs: Vec<String>,
-    case_files: Vec<String>,
     trty_dirs: Vec<String>,
     trty_files: Vec<String>,
     eff_date: String,
@@ -871,8 +880,6 @@ impl Build {
         };
         let detc_dirs: Vec<String> = a.detc.split(',').filter(|x| !x.is_empty()).map(String::from).collect();
         let detc_files = xml_files(&a.detc);
-        let case_dirs: Vec<String> = a.cases.split(',').filter(|x| !x.is_empty()).map(String::from).collect();
-        let case_files = if case_dirs.is_empty() { Vec::new() } else { xml_files(&a.cases) };
         let trty_dirs: Vec<String> = a.trty.split(',').filter(|x| !x.is_empty()).map(String::from).collect();
         let trty_files = if trty_dirs.is_empty() { Vec::new() } else { xml_files(&a.trty) };
         let mut eff_date = a.date.clone();
@@ -890,15 +897,8 @@ impl Build {
             opt_s(&eff_date), opt_s(&a.detc), Value::Bool(a.no_lean), Value::Bool(a.no_sem),
             match np_layer { None => Value::Null, Some(x) => Value::Bool(x) },
         ];
-        if !case_dirs.is_empty() {
-            sig_v.push(opt_s(&a.cases));
-        }
         if !trty_dirs.is_empty() {
-            let mut ts = format!("trty:{}", a.trty);
-            if a.trty_norms {
-                ts.push_str(":norms");
-            }
-            sig_v.push(Value::String(ts));
+            sig_v.push(Value::String(format!("trty:{}", a.trty)));
         }
         if !a.ordinance_delegations.is_empty() {
             let mut hs = Vec::new();
@@ -918,7 +918,7 @@ impl Build {
         let args_sig = Value::Array(sig_v);
         Ok(Build {
             out: PathBuf::from(&a.out),
-            files, ctx_files, part, detc_dirs, detc_files, case_dirs, case_files, trty_dirs, trty_files, eff_date, np_layer, args_sig,
+            files, ctx_files, part, detc_dirs, detc_files, trty_dirs, trty_files, eff_date, np_layer, args_sig,
             outputs_ok: false, cur_fsha_pre: None, laws: Vec::new(), roundtrip_checked: 0, roundtrip_ok: 0,
             bad: Vec::new(), dup: Vec::new(), superseded: Vec::new(), files_sha256: IndexMap::new(), nfuture: 0,
             expiry_targets: 0, expiry_unmarked: 0, expiry_skipped: std::collections::BTreeMap::new(), expiry_rows: Vec::new(),
@@ -1017,7 +1017,6 @@ fn stage_fast_unchanged(b: &mut Build) -> R<bool> {
         }
         let mut hf = b.all_files();
         hf.extend(b.detc_files.iter().cloned());
-        hf.extend(b.case_files.iter().cloned());
         hf.extend(b.trty_files.iter().cloned());
         let cur = sha256_many(&hf, b.effective_jobs())?;
         let same = &cur == pf;
@@ -1515,7 +1514,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
     if b.a.parse_cache.is_some() {
         println!("[1 parse] 파싱 캐시 적중 {n_hit}/{} (새로 파싱 {n_miss})", all_files.len());
     }
-    let extra_hash_files: Vec<String> = b.detc_files.iter().chain(b.case_files.iter()).chain(b.trty_files.iter()).cloned().collect();
+    let extra_hash_files: Vec<String> = b.detc_files.iter().chain(b.trty_files.iter()).cloned().collect();
     for df in extra_hash_files {
         if let Some(h) = b.cur_fsha_pre.as_ref().and_then(|m| m.get(&df)) {
             b.files_sha256.insert(df.clone(), h.clone());
@@ -1679,8 +1678,7 @@ fn stage_check(b: &mut Build) -> R<bool> {
         println!("[3b detc] 헌재결정례 {}건 대조, 위헌·불합치 조문 현존 신호 {}", s(&st, "detc_seen"), s(&st, "detc_faults"));
     }
     let mut trty_stats: Option<Value> = None;
-    let case_stats: Option<Value> = None;
-    if !b.trty_dirs.is_empty() && !b.a.trty_norms {
+    if !b.trty_dirs.is_empty() {
         let trty_joined = b.trty_dirs.join(",");
         let laws_s = b.laws_p();
         let refs_s = ps(&rd.join("refs.jsonl"));
@@ -1707,9 +1705,6 @@ fn stage_check(b: &mut Build) -> R<bool> {
                 trty_stats = Some(v.clone());
             }
         }
-    }
-    if (!b.trty_dirs.is_empty() && b.a.trty_norms) || !b.case_dirs.is_empty() {
-        eprintln!("[3 check] --trty-norms/--cases 는 Python 경로 제거에 따라 건너뜁니다");
     }
     let mut cnt: IndexMap<(String, String), i64> = IndexMap::new();
     let mut nf = 0;
@@ -1767,9 +1762,6 @@ fn stage_check(b: &mut Build) -> R<bool> {
     summary.insert("faults".into(), Value::Object(fm));
     if let Some(ts) = trty_stats {
         summary.insert("treaties".into(), ts);
-    }
-    if let Some(cs) = case_stats {
-        summary.insert("cases".into(), cs);
     }
     if !b.a.doc.is_empty() {
         summary.insert("doc".into(), Value::String(b.a.doc.clone()));
@@ -3114,7 +3106,7 @@ fn collect_lake_modules(lean_dir: &Path) -> (Vec<String>, Vec<String>) {
     (kernel_mods, gen_mods)
 }
 
-fn run_lake_batched(lean_dir: &Path, lake_batch: usize) -> i32 {
+fn run_lake_batched(lean_dir: &Path, lake_batch: usize, per_jobs: i64) -> i32 {
     if !lean_dir.is_dir() {
         return 0;
     }
@@ -3147,27 +3139,39 @@ fn run_lake_batched(lean_dir: &Path, lake_batch: usize) -> i32 {
             Err(_) => 1,
         }
     };
-    let (kernel_mods, gen_mods) = collect_lake_modules(lean_dir);
-    if !kernel_mods.is_empty() {
-        let mut args = vec!["build".to_string()];
-        args.extend(kernel_mods);
-        let rc = run_lake(&args);
-        if rc != 0 {
-            return rc;
+    let run_mods = |mods: &[String]| -> i32 {
+        if mods.is_empty() {
+            return 0;
         }
-    }
-    if lake_batch > 0 && !gen_mods.is_empty() {
-        let mut idx = 0usize;
-        while idx < gen_mods.len() {
-            let take = kmem::grant_jobs(lake_batch as i64).max(1) as usize;
-            let end = (idx + take).min(gen_mods.len());
+        if lake_batch == 0 {
             let mut args = vec!["build".to_string()];
-            args.extend(gen_mods[idx..end].iter().cloned());
+            args.extend(mods.iter().cloned());
+            return run_lake(&args);
+        }
+        let mut idx = 0usize;
+        while idx < mods.len() {
+            let limit = (lake_batch as i64).min(per_jobs.max(1)).max(1);
+            let take = kmem::grant_jobs(limit).max(1) as usize;
+            let end = (idx + take).min(mods.len());
+            let mut args = vec!["build".to_string()];
+            args.extend(mods[idx..end].iter().cloned());
             let rc = run_lake(&args);
             if rc != 0 {
                 return rc;
             }
             idx = end;
+        }
+        0
+    };
+    let (kernel_mods, gen_mods) = collect_lake_modules(lean_dir);
+    let rc = run_mods(&kernel_mods);
+    if rc != 0 {
+        return rc;
+    }
+    if lake_batch > 0 {
+        let rc = run_mods(&gen_mods);
+        if rc != 0 {
+            return rc;
         }
     }
     let log_path = lean_dir.parent().map(|p| p.join("lake.log"));
@@ -3178,6 +3182,7 @@ struct DagTask {
     name: String,
     deps: Vec<String>,
     heavy: bool,
+    lake: bool,
     run: Box<dyn FnOnce(i64) -> i32 + Send>,
 }
 
@@ -3185,8 +3190,18 @@ struct DagState {
     done: HashMap<String, (usize, Value)>,
     running: HashSet<String>,
     running_heavy: usize,
+    running_lake: usize,
     failed: bool,
     first_err: i32,
+}
+
+fn lake_concurrency_cap(conc_cap: usize) -> usize {
+    let raw = std::env::var("KLAW_LAKE_CONCURRENCY")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(1);
+    raw.min(conc_cap).max(1)
 }
 
 fn effective_total_jobs(base_jobs: i64) -> i64 {
@@ -3210,6 +3225,7 @@ where
     } else {
         (total_init as usize).max(1)
     };
+    let lake_cap = lake_concurrency_cap(conc_cap);
 
     let mut pending: Vec<(usize, DagTask)> = tasks.into_iter().enumerate().collect();
     let shared = Arc::new((
@@ -3217,6 +3233,7 @@ where
             done: HashMap::new(),
             running: HashSet::new(),
             running_heavy: 0,
+            running_lake: 0,
             failed: false,
             first_err: 0,
         }),
@@ -3254,10 +3271,13 @@ where
                 let mut next_pending = Vec::with_capacity(pending.len());
                 for (idx, t) in pending.drain(..) {
                     let deps_ok = t.deps.iter().all(|d| st.done.get(d).is_some_and(|(_, v)| v["rc"] == 0));
-                    if deps_ok && (!t.heavy || st.running_heavy < conc_cap) {
+                    if deps_ok && (!t.heavy || st.running_heavy < conc_cap) && (!t.lake || st.running_lake < lake_cap) {
                         st.running.insert(t.name.clone());
                         if t.heavy {
                             st.running_heavy += 1;
+                        }
+                        if t.lake {
+                            st.running_lake += 1;
                         }
                         to_spawn.push((idx, t, per_jobs));
                     } else {
@@ -3297,6 +3317,9 @@ where
                     st.running.remove(&task.name);
                     if task.heavy && st.running_heavy > 0 {
                         st.running_heavy -= 1;
+                    }
+                    if task.lake && st.running_lake > 0 {
+                        st.running_lake -= 1;
                     }
                     if rc != 0 && !st.failed {
                         st.failed = true;
@@ -3558,6 +3581,11 @@ fn run_full(argv: &[String]) -> i32 {
     let law_cache_dir = cache_dir
         .as_ref()
         .map(|d| PathBuf::from(d).join("law").to_string_lossy().into_owned());
+    let law_default_pc = if cache_dir.is_none() && !law_only && !no_docs {
+        Some(law_out.join("_parse_cache.pkl").to_string_lossy().into_owned())
+    } else {
+        None
+    };
     let detc_dir_opt = if detc {
         let p = snap_p.join("detc").join("body");
         p.is_dir().then(|| p.to_string_lossy().into_owned())
@@ -3568,6 +3596,7 @@ fn run_full(argv: &[String]) -> i32 {
         name: "law".into(),
         deps: vec![],
         heavy: true,
+        lake: false,
         run: Box::new(move |per_jobs| {
             let mut args: Vec<String> = vec![
                 "all".into(),
@@ -3582,6 +3611,8 @@ fn run_full(argv: &[String]) -> i32 {
             }
             if let Some(cd) = law_cache_dir {
                 args.extend(["--cache-dir".into(), cd]);
+            } else if let Some(pc) = law_default_pc {
+                args.extend(["--parse-cache".into(), pc]);
             }
             if no_sem { args.push("--no-sem".into()); }
             if no_lean { args.push("--no-lean".into()); }
@@ -3597,7 +3628,8 @@ fn run_full(argv: &[String]) -> i32 {
             name: "lake_law".into(),
             deps: vec!["law".into()],
             heavy: true,
-            run: Box::new(move |_| run_lake_batched(&lean_dir, lake_batch)),
+            lake: true,
+            run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs)),
         });
     }
 
@@ -3614,6 +3646,7 @@ fn run_full(argv: &[String]) -> i32 {
                 name: "ord_deleg".into(),
                 deps: vec![],
                 heavy: false,
+                lake: false,
                 run: Box::new(move |per_jobs| {
                     prepare_ordinance_delegations(&exe_d, &law_dir_d, &p_c, &date_d, per_jobs.max(1) as usize)
                 }),
@@ -3636,6 +3669,7 @@ fn run_full(argv: &[String]) -> i32 {
                 name: "ordin".into(),
                 deps: if ord_deleg_o.is_some() { vec!["ord_deleg".into()] } else { vec![] },
                 heavy: true,
+                lake: false,
                 run: Box::new(move |per_jobs| {
                     let mut args: Vec<String> = vec![
                         "all".into(),
@@ -3666,7 +3700,8 @@ fn run_full(argv: &[String]) -> i32 {
                     name: "lake_ordin".into(),
                     deps: vec!["ordin".into()],
                     heavy: true,
-                    run: Box::new(move |_| run_lake_batched(&lean_dir, lake_batch)),
+                    lake: true,
+                    run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs)),
                 });
             }
         } else {
@@ -3714,6 +3749,7 @@ fn run_full(argv: &[String]) -> i32 {
                     name: tname.clone(),
                     deps,
                     heavy: true,
+                    lake: false,
                     run: Box::new(move |per_jobs| {
                         let mut args: Vec<String> = vec![
                             "all".into(),
@@ -3749,7 +3785,8 @@ fn run_full(argv: &[String]) -> i32 {
                         name: format!("lake_ordin_{sname}"),
                         deps: vec![tname],
                         heavy: true,
-                        run: Box::new(move |_| run_lake_batched(&lean_dir, lake_batch)),
+                        lake: true,
+                        run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs)),
                     });
                 }
             }
@@ -3759,6 +3796,7 @@ fn run_full(argv: &[String]) -> i32 {
                 name: "ordin_merge".into(),
                 deps: shard_task_names,
                 heavy: false,
+                lake: false,
                 run: Box::new(move |_| match merge_ordin_summaries(&ord_out_m, &snames_m) {
                     Ok(()) => 0,
                     Err(msg) => {
@@ -3814,6 +3852,7 @@ fn run_full(argv: &[String]) -> i32 {
                 name: kind_s.clone(),
                 deps,
                 heavy: true,
+                lake: false,
                 run: Box::new(move |per_jobs| {
                     let mut args: Vec<String> = vec![
                         "all".into(),
@@ -3855,7 +3894,8 @@ fn run_full(argv: &[String]) -> i32 {
                     name: format!("lake_{kind}"),
                     deps: vec![kind.to_string()],
                     heavy: true,
-                    run: Box::new(move |_| run_lake_batched(&lean_dir, lake_batch)),
+                    lake: true,
+                    run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs)),
                 });
             }
         }
@@ -4197,6 +4237,7 @@ mod tests {
                 name: "first".into(),
                 deps: vec![],
                 heavy: true,
+                lake: false,
                 run: Box::new(move |_| {
                     b1.wait();
                     0
@@ -4206,6 +4247,7 @@ mod tests {
                 name: "second".into(),
                 deps: vec![],
                 heavy: true,
+                lake: false,
                 run: Box::new(move |_| {
                     b2.wait();
                     0
@@ -4228,12 +4270,14 @@ mod tests {
                 name: "a".into(),
                 deps: vec![],
                 heavy: true,
+                lake: false,
                 run: Box::new(|_| 7),
             },
             DagTask {
                 name: "b".into(),
                 deps: vec!["a".into()],
                 heavy: true,
+                lake: false,
                 run: Box::new(move |_| {
                     *ran_c2.lock().unwrap() = true;
                     0
@@ -4258,6 +4302,7 @@ mod tests {
                 name: name.into(),
                 deps: vec![],
                 heavy: true,
+                lake: false,
                 run: Box::new(move |_| {
                     {
                         let mut g = a.lock().unwrap();
@@ -4275,6 +4320,42 @@ mod tests {
         assert_eq!(rc, 0);
         assert_eq!(steps.len(), 2);
         assert_eq!(*max_seen.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn dag_serializes_lake_tasks_under_default_cap() {
+        let active_lake = Arc::new(Mutex::new(0usize));
+        let max_lake = Arc::new(Mutex::new(0usize));
+        let make_lake = |name: &str| {
+            let a = Arc::clone(&active_lake);
+            let m = Arc::clone(&max_lake);
+            DagTask {
+                name: name.into(),
+                deps: vec![],
+                heavy: true,
+                lake: true,
+                run: Box::new(move |_| {
+                    {
+                        let mut g = a.lock().unwrap();
+                        *g += 1;
+                        let mut mg = m.lock().unwrap();
+                        *mg = (*mg).max(*g);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    *a.lock().unwrap() -= 1;
+                    0
+                }),
+            }
+        };
+        let (steps, rc) = run_dag(
+            vec![make_lake("lake_law"), make_lake("lake_ordin_p00"), make_lake("lake_detc")],
+            8,
+            4,
+            |_| {},
+        );
+        assert_eq!(rc, 0);
+        assert_eq!(steps.len(), 3);
+        assert_eq!(*max_lake.lock().unwrap(), 1);
     }
 
     #[test]
@@ -4708,5 +4789,14 @@ mod tests {
         );
         assert_eq!(resolve_doc_source(&dir, &raw_dirs, "licbyl"), None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removed_flags_report_doc_guidance() {
+        let cases_msg = removed_flag_error("--cases").expect("--cases rejected");
+        assert!(cases_msg.contains("--doc prec|expc|decc"));
+        let trty_msg = removed_flag_error("--trty-norms").expect("--trty-norms rejected");
+        assert!(trty_msg.contains("--doc trty"));
+        assert!(removed_flag_error("--trty").is_none());
     }
 }

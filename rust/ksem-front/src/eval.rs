@@ -259,7 +259,8 @@ const CMP_CACHE: usize = 4096;
 #[derive(Default)]
 pub struct Kw {
     pub leaf: Vid, pub of: Vid, pub md: Vid, pub gen: Vid, pub and: Vid, pub or: Vid,
-    pub adv: Vid, pub cond: Vid, pub exc: Vid, pub obj: Vid, pub dat: Vid, pub ins: Vid, pub nom: Vid, pub top: Vid, pub com: Vid,
+    pub adv: Vid, pub cond: Vid, pub exc: Vid, pub obj: Vid, pub dat: Vid, pub from: Vid, pub until: Vid,
+    pub ins: Vid, pub nom: Vid, pub top: Vid, pub com: Vid,
     or_words: [Vid; 5],
     rule_tag: Vec<Option<Vid>>,
 }
@@ -270,6 +271,7 @@ impl Kw {
         let mut k = Kw {
             leaf: st.s("leaf"), of: st.s("of"), md: st.s("mod"), gen: st.s("gen"), and: st.s("and"), or: st.s("or"),
             adv: st.s("ADV"), cond: st.s("COND"), exc: st.s("EXC"), obj: st.s("OBJ"), dat: st.s("DAT"),
+            from: st.s("FROM"), until: st.s("UNTIL"),
             ins: st.s("INS"), nom: st.s("NOM"), top: st.s("TOP"), com: st.s("COM"),
             or_words: [0; 5], rule_tag: vec![],
         };
@@ -296,6 +298,10 @@ pub fn josa_for(k: &Kw, kind: Vid, t: &str) -> &'static str {
         if has { "을" } else { "를" }
     } else if kind == k.dat {
         "에"
+    } else if kind == k.from {
+        "부터"
+    } else if kind == k.until {
+        "까지"
     } else if kind == k.ins {
         if has && b != 8 { "으로" } else { "로" }
     } else if kind == k.nom {
@@ -610,6 +616,25 @@ impl Eval<'_> {
                     Some(self.st.tup(&[op, ks[0], ks[2]]))
                 }
             }
+            OP_NP_JOSA_CONJ => {
+                if n < 3 {
+                    None
+                } else {
+                    let josa = k.rule_tag[ri].unwrap();
+                    let mut sb = std::mem::take(&mut self.sbuf);
+                    sb.clear();
+                    let ok = np_str(self.st, k, &mut sb, ks[0], true) && self.st.put_str(&mut sb, josa, true);
+                    let lhs = if ok {
+                        let s = self.st.s(&sb);
+                        Some(self.st.tup(&[k.leaf, s]))
+                    } else {
+                        None
+                    };
+                    self.sbuf = sb;
+                    let op = if k.or_words.contains(&ks[1]) { k.or } else { k.and };
+                    Some(self.st.tup(&[op, lhs?, ks[2]]))
+                }
+            }
             OP_RELCL => {
                 if n < 2 { None } else if ks[0] == self.st.empty { Some(ks[1]) } else { self.args_tail(ks[0], ks[1]) }
             }
@@ -767,6 +792,23 @@ impl Eval<'_> {
                     let op = if k.or_words.contains(&ks[1]) { k.or } else { k.and };
                     let inner = self.st.tup(&[op, a, b]);
                     Some(self.st.tup(&[k.cond, inner]))
+                }
+            }
+            OP_ADV_COM => {
+                if n < 2 {
+                    None
+                } else {
+                    let mut sb = std::mem::take(&mut self.sbuf);
+                    sb.clear();
+                    let ok = np_str(self.st, k, &mut sb, ks[0], true) && {
+                        let j = josa_for(k, k.com, &sb);
+                        sb.push_str(j);
+                        sb.push(' ');
+                        self.st.put_str(&mut sb, ks[1], true)
+                    };
+                    let s = if ok { Some(self.st.s(&sb)) } else { None };
+                    self.sbuf = sb;
+                    Some(self.st.tup(&[k.adv, s?]))
                 }
             }
             o => panic!("의미 연산 {o}"),

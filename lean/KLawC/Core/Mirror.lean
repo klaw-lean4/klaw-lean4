@@ -54,7 +54,7 @@ theorem all_ok (is : List Item) (h : is.all Item.ok = true) : ∀ i ∈ is, i.wf
 theorem local_unmatched (i : Item) (hw : i.wf = true) (hs : i.localSide = true) (h : i.ok = false) :
     ∀ x ∈ i.xs, i.vn * x.2 ≠ x.1 * i.vd ∧ 10 * i.vn * x.2 ≠ x.1 * i.vd := by
   intro x hx
-  simp only [Item.ok, hw, Bool.true_and, Item.matched, hs, if_true, List.any_eq_false] at h
+  simp only [Item.ok, hw, Bool.true_and, Item.matched, hs, ite_true, List.any_eq_false] at h
   have := h x hx
   simp [corr] at this
   exact this
@@ -63,7 +63,7 @@ theorem local_unmatched (i : Item) (hw : i.wf = true) (hs : i.localSide = true) 
 theorem national_unmatched (i : Item) (hw : i.wf = true) (hs : i.localSide = false) (h : i.ok = false) :
     ∀ x ∈ i.xs, x.1 * i.vd ≠ i.vn * x.2 ∧ 10 * x.1 * i.vd ≠ i.vn * x.2 := by
   intro x hx
-  simp only [Item.ok, hw, Bool.true_and, Item.matched, hs, Bool.false_eq_true, if_false, List.any_eq_false] at h
+  simp only [Item.ok, hw, Bool.true_and, Item.matched, hs, Bool.false_eq_true, ite_false, List.any_eq_false] at h
   have := h x hx
   simp [corr] at this
   exact this

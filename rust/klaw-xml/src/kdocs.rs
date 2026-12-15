@@ -646,9 +646,18 @@ pub fn jumun(text: &str) -> String {
     rest[..end.start()].trim().to_string()
 }
 
-/// 8자리 날짜(`YYYYMMDD`) 추출. `2022.8.29.` 등 한 자리 월·일도 0으로 채운다.
+/// 8자리 날짜(`YYYYMMDD`) 추출. `2022.8.29.` 등 한 자리 월·일과 전각 숫자도 정규화한다.
 fn doc_date(raw: &str) -> String {
-    let t = raw.trim();
+    let ascii_norm: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            crate::py::decimal_value(c)
+                .map(|d| char::from(b'0' + d as u8))
+                .unwrap_or(c)
+        })
+        .collect();
+    let t = ascii_norm.as_str();
     if let Some(c) = rx().date_sep.captures(t) {
         let y: u32 = c[1].parse().unwrap_or(0);
         let m: u32 = c[2].parse().unwrap_or(0);
@@ -673,33 +682,60 @@ fn family_key(name: &str) -> String {
     n.into_owned()
 }
 
-/// 법령 위계 번호 (`ksemcheck.level_of`와 동일).
+const LEVEL_TABLE: &[(&str, i64)] = &[
+    ("중앙선거관리위원회규칙", 3),
+    ("헌법재판소규칙", 3),
+    ("대법원규칙", 3),
+    ("감사원규칙", 3),
+    ("대통령령", 2),
+    ("국회규칙", 3),
+    ("총리령", 3),
+    ("헌법", 0),
+    ("법률", 1),
+    ("부령", 3),
+    ("훈령", 4),
+    ("예규", 4),
+    ("고시", 4),
+    ("공고", 4),
+    ("지침", 4),
+    ("조례", 5),
+    ("규칙", 6),
+];
+
+/// 법령 위계 번호 (`klaw-rec::text::level_of`와 최장 일치 규칙을 맞추되, 학칙·공단 규정 폴백은 4로 둔다).
 fn level_of(kind: &str, name: &str) -> i64 {
-    if name == "대한민국헌법" || kind == "헌법" {
+    let kd = kind.trim();
+    if name == "대한민국헌법" || kd == "헌법" {
         return 0;
     }
-    match kind {
-        "법률" => 1,
-        "대통령령" => 2,
-        "총리령" | "부령" => 3,
-        "훈령" | "예규" | "고시" | "행정규칙" | "대법원규칙" | "헌법재판소규칙" | "국회규칙" | "중앙선거관리위원회규칙" => 4,
-        "조례" => 5,
-        "규칙" => 6,
-        _ => {
-            if name.ends_with("시행령") {
-                2
-            } else if name.ends_with("시행규칙") {
-                3
-            } else if name.ends_with("조례") {
-                5
-            } else if name.ends_with("규칙") {
-                6
-            } else if name.ends_with("법") || name.ends_with("법률") {
-                1
-            } else {
-                4
-            }
+    let cs: Vec<char> = kd.chars().collect();
+    if cs.len() == 5 && cs[0] == 'C' && cs[1..].iter().all(|&c| crate::py::is_decimal(c)) {
+        return if kd == "C0001" { 5 } else { 6 };
+    }
+    if matches!(kd, "학칙" | "학교규정" | "학교규칙") || kd.starts_with("학교") || kd.contains("공단") || kd.contains("공공기관") {
+        return 4;
+    }
+    for &(k, lv) in LEVEL_TABLE {
+        if kd == k {
+            return lv;
         }
+    }
+    for &(k, lv) in LEVEL_TABLE {
+        if kd.contains(k) {
+            return lv;
+        }
+    }
+    let n = name.trim();
+    if n.ends_with("시행령") {
+        2
+    } else if n.ends_with("시행규칙") {
+        3
+    } else if n.ends_with("조례") {
+        5
+    } else if n.ends_with("법") || n.ends_with("법률") {
+        1
+    } else {
+        4
     }
 }
 
@@ -1325,7 +1361,7 @@ fn parse_annex(doc: &str, root: Node, path: &str, sha: String) -> Option<Law> {
             let id = first_tag_text(root, "법령ID");
             let nm = first_tag_text(root, "법령명_한글");
             let kd = first_tag_text(root, "법종구분");
-            let ef = first_tag_text(root, "시행일자");
+            let ef = doc_date(&first_tag_text(root, "시행일자"));
             (id, nm, kd, ef, String::new(), "BYL", None)
         }
     };
@@ -2194,8 +2230,21 @@ mod tests {
         assert_eq!(doc_date("2025.5.7."), "20250507");
         assert_eq!(doc_date("2022-01-05"), "20220105");
         assert_eq!(doc_date("20220101"), "20220101");
+        assert_eq!(doc_date("２０２４.８.９."), "20240809");
         assert_eq!(doc_date(""), "");
         assert_eq!(doc_date("invalid"), "");
+
+        // level_of 최장 일치 및 헌법기관 규칙·부처별 부령·자치법규 코드·학칙 정합성 확인
+        assert_eq!(level_of("헌법", "대한민국헌법"), 0);
+        assert_eq!(level_of("법률", "민법"), 1);
+        assert_eq!(level_of("대통령령", "민법 시행령"), 2);
+        assert_eq!(level_of("기획재정부령", "공무원 여비 규칙"), 3);
+        assert_eq!(level_of("대법원규칙", "민사소송규칙"), 3);
+        assert_eq!(level_of("감사원규칙", "감사원 감사사무 처리규칙"), 3);
+        assert_eq!(level_of("훈령", "시험훈령"), 4);
+        assert_eq!(level_of("학교규칙", "시험대학교 학칙"), 4);
+        assert_eq!(level_of("C0001", "서울특별시 조례"), 5);
+        assert_eq!(level_of("C0002", "서울특별시 규칙"), 6);
     }
 
     #[test]

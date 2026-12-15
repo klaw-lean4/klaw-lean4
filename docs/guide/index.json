@@ -400,8 +400,8 @@
     },
     {
       "basis_commit": {
-        "en": "db4559ade540",
-        "ko": "db4559ade540"
+        "en": "624477f93a0c",
+        "ko": "624477f93a0c"
       },
       "files": {
         "en": "docs/guide/en/08-sentence-layer.md",
@@ -435,12 +435,12 @@
         "rust/klaw-knp/src/lib.rs",
         "rust/klaw-norm/src/main.rs",
         "rust/klaw-rec/src/lib.rs",
+        "rust/klaw-tools/src/propose_norm_rules.rs",
         "rust/klaw-xml/src/lib.rs",
         "rust/ksem-earley/src/lib.rs",
         "rust/ksem-front/norm_rules.json",
         "rust/ksem-front/src/knorm.rs",
         "rust/ksem-front/src/lib.rs",
-        "scripts/propose_norm_rules.py",
         "tests/sentences.txt"
       ],
       "summary": {
@@ -452,8 +452,8 @@
         "ko": "문장을 읽는 법"
       },
       "updated": {
-        "en": "2026-12-13",
-        "ko": "2026-12-13"
+        "en": "2026-12-15",
+        "ko": "2026-12-15"
       }
     },
     {
@@ -689,8 +689,8 @@
     },
     {
       "basis_commit": {
-        "en": "c39784ce8bf4",
-        "ko": "c39784ce8bf4"
+        "en": "624477f93a0c",
+        "ko": "624477f93a0c"
       },
       "files": {
         "en": "docs/guide/en/13-grades-and-outputs.md",
@@ -720,7 +720,7 @@
         "rust/klaw-build/src/main.rs",
         "rust/klaw-norm/src/main.rs",
         "rust/klaw-tables/src/kdeleg.rs",
-        "scripts/render_review.py"
+        "rust/klaw-tools/src/render_review.rs"
       ],
       "summary": {
         "en": "Exact definitions of Grades A, B, C, and M, pipeline/build and per-source XML audit outputs, annex fine-row provenance, review cards, and source-text review.",
@@ -731,8 +731,8 @@
         "ko": "등급과 출력 파일 읽는 법"
       },
       "updated": {
-        "en": "2026-12-12",
-        "ko": "2026-12-12"
+        "en": "2026-12-15",
+        "ko": "2026-12-15"
       }
     },
     {
@@ -890,8 +890,8 @@
     },
     {
       "basis_commit": {
-        "en": "c39784ce8bf4",
-        "ko": "c39784ce8bf4"
+        "en": "624477f93a0c",
+        "ko": "624477f93a0c"
       },
       "files": {
         "en": "docs/guide/en/17-quickstart-and-ops.md",
@@ -921,9 +921,9 @@
         "rust/klaw-build/src/main.rs",
         "rust/klaw-tools/src/guide_build.rs",
         "rust/klaw-tools/src/guide_check.rs",
+        "rust/klaw-tools/src/render_review.rs",
         "scripts/check.sh",
         "scripts/check_runner.sh",
-        "scripts/render_review.py",
         "tests/test_check_runner.sh"
       ],
       "summary": {
@@ -935,8 +935,8 @@
         "ko": "직접 실행해 보기"
       },
       "updated": {
-        "en": "2026-12-12",
-        "ko": "2026-12-12"
+        "en": "2026-12-15",
+        "ko": "2026-12-15"
       }
     },
     {
@@ -1362,6 +1362,13 @@
       "faq",
       "quickstart-and-ops"
     ],
+    "rust/klaw-tools/src/propose_norm_rules.rs": [
+      "sentence-layer"
+    ],
+    "rust/klaw-tools/src/render_review.rs": [
+      "grades-and-outputs",
+      "quickstart-and-ops"
+    ],
     "rust/klaw-xml/src/lib.rs": [
       "sentence-layer"
     ],
@@ -1391,13 +1398,6 @@
     "scripts/lake_gate.sh": [
       "lean-basics",
       "trust-and-limits"
-    ],
-    "scripts/propose_norm_rules.py": [
-      "sentence-layer"
-    ],
-    "scripts/render_review.py": [
-      "grades-and-outputs",
-      "quickstart-and-ops"
     ],
     "tests/samples/sample_checks/README.md": [
       "generated-lean"

@@ -5,13 +5,14 @@
 #   ops/server/install.sh --uninstall 타이머·유닛을 끄고 지움(설정 파일은 남김)
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
+REPO="$(cd "$HERE/../.." && pwd)"
 BIN="$HOME/.local/bin"
 UNITS="$HOME/.config/systemd/user"
 CFG="$HOME/.config/klaw"
 
 if [ "${1:-}" = "--uninstall" ]; then
   systemctl --user disable --now klaw-health.timer klaw-janitor.timer klaw-ir-report.timer klaw-status-check.timer klaw-status-daily.timer 2>/dev/null || true
-  rm -f "$UNITS"/klaw-ir-report.{service,timer} "$BIN/klaw-ir-report" "$UNITS"/klaw-janitor.{service,timer} "$UNITS"/klaw-status-check.{service,timer} "$UNITS"/klaw-status-daily.{service,timer} \
+  rm -f "$UNITS"/klaw-ir-report.{service,timer} "$BIN/klaw-ir-report" "$BIN/klaw-tools" "$UNITS"/klaw-janitor.{service,timer} "$UNITS"/klaw-status-check.{service,timer} "$UNITS"/klaw-status-daily.{service,timer} \
         "$BIN/klaw-janitor" "$BIN/klaw-status"
   systemctl --user disable klaw-rc.service 2>/dev/null || true
   rm -f "$UNITS/klaw-health.timer" "$UNITS/klaw-health.service" "$UNITS/klaw-rc.service" \
@@ -54,6 +55,11 @@ install -m 755 \
 (cd "$HERE/klaw-queue-rs" && cargo build --release --quiet)
 install -m 755 "$HERE/klaw-queue-rs/target/release/klaw-queue" "$BIN/klaw-queue-rs"
 [ -L "$BIN/klaw-queue" ] || install -m 755 "$HERE/klaw-queue-rs/target/release/klaw-queue" "$BIN/klaw-queue"
+# IR 보고서 생성기(klaw-ir-report)가 호출하는 klaw-tools 빌드·설치
+if [ -f "$REPO/rust/Cargo.toml" ]; then
+  cargo build --manifest-path "$REPO/rust/Cargo.toml" --release --quiet -p klaw-tools
+  install -m 755 "$REPO/rust/target/release/klaw-tools" "$BIN/klaw-tools"
+fi
 if [ ! -e "$CFG/rc.env" ]; then
   printf 'RC_DIR=%s\nRC_TMUX=klaw-rc\nRC_ARGS=\n' "${RC_DIR:-$PWD}" > "$CFG/rc.env"
   echo "만듦: $CFG/rc.env (RC_DIR 을 확인하세요)"

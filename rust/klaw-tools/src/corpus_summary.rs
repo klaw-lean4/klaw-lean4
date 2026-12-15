@@ -4,18 +4,88 @@
 //! - `klaw-tools corpus-summary OUT`
 //! - `klaw-tools corpus-summary OUT --export DIR`
 
-use regex::Regex;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 const DOCS: &[&str] = klaw_xml::kdocs::KINDS;
 
-fn abs_path_rx() -> &'static Regex {
-    static RX: OnceLock<Regex> = OnceLock::new();
-    RX.get_or_init(|| Regex::new(r#"/[^\s,"']+"#).unwrap())
+fn is_abs_path_boundary(prev: Option<char>, rest_after_slash: &str) -> bool {
+    match prev {
+        None => true,
+        Some(c) if c.is_whitespace() => true,
+        Some('=' | '(' | '[' | '"' | '\'' | ',' | ';') => true,
+        Some(':') => !rest_after_slash.starts_with('/'),
+        _ => false,
+    }
+}
+
+fn is_path_stop(c: char) -> bool {
+    c.is_whitespace() || matches!(c, ',' | ';' | ':' | '"' | '\'' | ')' | ']' | '>')
+}
+
+fn is_url_stop(c: char) -> bool {
+    c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | ')' | ']' | '>')
+}
+
+fn scrub_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    let mut prev: Option<char> = None;
+    while i < s.len() {
+        let ch = s[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        if ch == ':' && s[i + ch_len..].starts_with("//") {
+            let scheme_start = s[..i]
+                .rfind(|c: char| !c.is_ascii_alphabetic())
+                .map_or(0, |p| p + s[p..].chars().next().unwrap().len_utf8());
+            let scheme = &s[scheme_start..i];
+            if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+                let mut end = i + ch_len + 2;
+                while end < s.len() {
+                    let c = s[end..].chars().next().unwrap();
+                    if is_url_stop(c) {
+                        break;
+                    }
+                    end += c.len_utf8();
+                }
+                out.push_str(&s[i..end]);
+                prev = s[i..end].chars().last();
+                i = end;
+                continue;
+            }
+            out.push_str("://");
+            i += ch_len + 2;
+            prev = Some('=');
+            continue;
+        }
+        if ch == '/' && is_abs_path_boundary(prev, &s[i + ch_len..]) {
+            let mut end = i + ch_len;
+            while end < s.len() {
+                let c = s[end..].chars().next().unwrap();
+                if is_path_stop(c) {
+                    break;
+                }
+                end += c.len_utf8();
+            }
+            let token = &s[i..end];
+            let trimmed = token.trim_end_matches('/');
+            if trimmed.is_empty() {
+                out.push_str(token);
+            } else {
+                let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
+                out.push_str(base);
+            }
+            prev = s[i..end].chars().last();
+            i = end;
+            continue;
+        }
+        out.push(ch);
+        prev = Some(ch);
+        i += ch_len;
+    }
+    out
 }
 
 fn load_json(p: &Path) -> Result<Value, String> {
@@ -59,13 +129,7 @@ pub fn scrub(v: &Value) -> Value {
             Value::Object(out)
         }
         Value::Array(arr) => Value::Array(arr.iter().map(scrub).collect()),
-        Value::String(s) => {
-            let replaced = abs_path_rx().replace_all(s, |caps: &regex::Captures| {
-                let m = caps.get(0).map_or("", |g| g.as_str()).trim_end_matches('/');
-                m.rsplit('/').next().unwrap_or(m).to_string()
-            });
-            Value::String(replaced.into_owned())
-        }
+        Value::String(s) => Value::String(scrub_str(s)),
         _ => v.clone(),
     }
 }
@@ -224,8 +288,33 @@ mod tests {
 
     #[test]
     fn scrub_strips_absolute_paths_and_report_aggregates_shards() {
-        let scrubbed = scrub(&json!({"path": "/tmp/foo/bar/snap.xml", "ok": "plain"}));
+        let scrubbed = scrub(&json!({
+            "path": "/tmp/foo/bar/snap.xml",
+            "inline": "failed at /var/tmp/run/out/law, rc=1",
+            "flag": "--out=/opt/klaw/build/",
+            "fault": "A/danglingArticle",
+            "ratio": "1/4",
+            "shard": "조각 2/2개",
+            "rel": "ordin/p00/summary.json",
+            "url": "https://www.law.go.kr/DRF/lawSearch.do",
+            "port_url": "http://example.com:8080/api/v1",
+            "file_url": "file:///var/tmp/secret/snap.xml",
+            "path_env": "PATH=/usr/local/bin:/opt/klaw/bin;",
+            "div": "10 / 20",
+            "ok": "plain"
+        }));
         assert_eq!(scrubbed["path"], "snap.xml");
+        assert_eq!(scrubbed["inline"], "failed at law, rc=1");
+        assert_eq!(scrubbed["flag"], "--out=build");
+        assert_eq!(scrubbed["fault"], "A/danglingArticle");
+        assert_eq!(scrubbed["ratio"], "1/4");
+        assert_eq!(scrubbed["shard"], "조각 2/2개");
+        assert_eq!(scrubbed["rel"], "ordin/p00/summary.json");
+        assert_eq!(scrubbed["url"], "https://www.law.go.kr/DRF/lawSearch.do");
+        assert_eq!(scrubbed["port_url"], "http://example.com:8080/api/v1");
+        assert_eq!(scrubbed["file_url"], "file://snap.xml");
+        assert_eq!(scrubbed["path_env"], "PATH=bin:bin;");
+        assert_eq!(scrubbed["div"], "10 / 20");
         assert_eq!(scrubbed["ok"], "plain");
 
         let dir = std::env::temp_dir().join(format!("klaw_cs_{}", std::process::id()));
@@ -255,5 +344,55 @@ mod tests {
         assert!(merged_txt.contains("- ordin (조각 2/2개, 법령 수는 문맥 포함): 법령 20, 인용 7, 진단 B 3, C 3"));
         assert!(!merged_txt.contains("일부만"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_all_sh_forwards_targets_env_and_positional_args() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let tmp = std::env::temp_dir().join(format!("klaw_fetch_wrap_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let fetch_dir = tmp.join("scripts/fetch");
+        let bin_dir = tmp.join("rust/target/release");
+        fs::create_dir_all(&fetch_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        for name in ["fetch_all.sh", "fetch_all_rs.sh"] {
+            let src = fs::read_to_string(repo_root.join("scripts/fetch").join(name)).unwrap();
+            fs::write(fetch_dir.join(name), src.replace("\r\n", "\n")).unwrap();
+        }
+        let stub = bin_dir.join("klaw-fetch");
+        fs::write(&stub, "#!/usr/bin/env bash\nprintf 'ARG:%s\\n' \"$@\"\n").unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out = Command::new("bash")
+            .arg(fetch_dir.join("fetch_all.sh"))
+            .args(["snap/2026-12-15", "3.5", "2"])
+            .env("KLAW_OC", "test_secret_key")
+            .env("KLAW_FETCH_TARGETS", "law  admrul, ordin ")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("ARG:--snapshot\nARG:snap/2026-12-15\n"), "{stdout}");
+        assert!(stdout.contains("ARG:--rps\nARG:3.5\nARG:--workers\nARG:2\n"), "{stdout}");
+        assert!(stdout.contains("ARG:--targets\nARG:law,admrul,ordin\n"), "{stdout}");
+        assert!(!stdout.contains("test_secret_key"), "OC leaked in argv: {stdout}");
+
+        let out_default = Command::new("bash")
+            .arg(fetch_dir.join("fetch_all.sh"))
+            .args(["--oc", "test_secret_key", "snap/2026-12-15"])
+            .env_remove("KLAW_FETCH_TARGETS")
+            .output()
+            .unwrap();
+        assert!(out_default.status.success());
+        let stdout_def = String::from_utf8_lossy(&out_default.stdout);
+        assert!(stdout_def.contains("ARG:--tier\nARG:all\n"), "{stdout_def}");
+        assert!(!stdout_def.contains("test_secret_key"), "OC leaked in argv: {stdout_def}");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

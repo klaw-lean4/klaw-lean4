@@ -1,6 +1,10 @@
 //! 원격 빌드 워커 전체 장애 시나리오 시험 (#281: #276, #277, #278, #279, #280).
 
-use klaw_remote::cas::{ContentStore, ResultBuffer, pack_result_dir, sha256_hex, unpack_result_bytes};
+use klaw_remote::cas::{
+    ContentStore, MAX_ARCHIVE_COMPRESSED_BYTES, ResultBuffer, pack_result_dir, sha256_hex,
+    unpack_result_bytes, unpack_result_bytes_with_limits, verify_archive_bytes,
+    verify_archive_bytes_with_limits,
+};
 use klaw_remote::coordinator::{Coordinator, JobSpec};
 use klaw_remote::dispatch::{dispatch_sem_shards, reconcile_late_shard_result};
 use klaw_remote::pinning::{
@@ -159,14 +163,21 @@ fn test_277_cas_resume_buffer_and_determinism() {
     let buf = ResultBuffer::new(td.path().join("buf")).unwrap();
     let pin = InputPin::new("p02", "c1", "s1", "t1");
     let coord = Coordinator::new(td.path().join("coord"), 300.0, 300.0).unwrap();
-    coord.enqueue_job("j2", "p02", pin.clone(), JobSpec::default(), None).unwrap();
-    buf.enqueue("j2", "p02", pin, &data_a, &sha_a).unwrap();
+    coord.enqueue_job("j2", "p02", pin.clone(), JobSpec::default(), Some(1000.0)).unwrap();
+    let lease_j2 = coord
+        .request_lease("worker-a", &pin, 4.0, 4096, false, 0, Some(1000.0))
+        .unwrap()
+        .lease
+        .unwrap();
+    buf.enqueue("j2", "p02", &lease_j2.token, pin, &data_a, &sha_a).unwrap();
     assert_eq!(buf.count(), 1);
 
     let (sent0, rem0) = buf.flush(|_, _| Err("offline".into()));
     assert_eq!((sent0, rem0), (0, 1));
 
-    let (sent1, rem1) = buf.flush(|rec, b| coord.submit_result(&rec.job_id, "worker-a", &rec.pin, b, &rec.sha256, None));
+    let (sent1, rem1) = buf.flush(|rec, b| {
+        coord.submit_result(&rec.job_id, "worker-a", &rec.token, &rec.pin, b, &rec.sha256, Some(1010.0))
+    });
     assert_eq!((sent1, rem1), (1, 0));
     assert_eq!(coord.get_job("j2").unwrap().unwrap().state, "done");
 }
@@ -268,4 +279,232 @@ fn test_280_resource_matching_and_summary() {
     let summary_json: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&coord.workers_summary_path).unwrap()).unwrap();
     assert_eq!(summary_json["workers"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn test_433_submit_result_lease_token_state_and_expiry() {
+    let td = TempDir::new("433_lease");
+    let pin = InputPin::new("", "c1", "s1", "t1");
+    let coord = Coordinator::new(td.path().join("coord"), 300.0, 300.0).unwrap();
+
+    let out_a = td.path().join("out_a");
+    let out_b = td.path().join("out_b");
+    fs::create_dir_all(&out_a).unwrap();
+    fs::create_dir_all(&out_b).unwrap();
+    fs::write(out_a.join("sem.jsonl"), "{\"v\":1}\n").unwrap();
+    fs::write(out_b.join("sem.jsonl"), "{\"v\":2}\n").unwrap();
+    let (data_a, sha_a) = pack_result_dir(&out_a).unwrap();
+    let (data_b, sha_b) = pack_result_dir(&out_b).unwrap();
+
+    coord.enqueue_job("j1", "p00", pin.clone(), JobSpec::default(), Some(1000.0)).unwrap();
+    coord.enqueue_job("j2", "p01", pin.clone(), JobSpec::default(), Some(1000.0)).unwrap();
+
+    // 1) 임대받지 않은 queued 작업에 제출 거부
+    let r_unleased = coord
+        .submit_result("j1", "worker-x", "forged-token", &pin, &data_a, &sha_a, Some(1001.0))
+        .unwrap();
+    assert!(!r_unleased.ok && r_unleased.status == "rejected");
+    assert_eq!(r_unleased.reason.as_deref(), Some("not_leased"));
+    assert_eq!(coord.get_job("j1").unwrap().unwrap().state, "queued");
+
+    // 두 임대를 같은 시각에 발급해도 난수 토큰이 서로 달라야 함
+    let l1 = coord
+        .request_lease("worker-a", &pin, 4.0, 4096, false, 0, Some(1005.0))
+        .unwrap()
+        .lease
+        .unwrap();
+    let l2 = coord
+        .request_lease("worker-b", &pin, 4.0, 4096, false, 0, Some(1005.0))
+        .unwrap()
+        .lease
+        .unwrap();
+    assert_eq!(l1.token.len(), 48);
+    assert_ne!(l1.token, l2.token);
+
+    // 2) 토큰 없는 제출 거부 + 활성 임대 보존
+    let r_missing = coord
+        .submit_result("j1", "worker-a", "", &pin, &data_a, &sha_a, Some(1010.0))
+        .unwrap();
+    assert!(!r_missing.ok && r_missing.reason.as_deref() == Some("missing_token"));
+
+    // 3) 다른 워커의 토큰 또는 별칭 불일치 제출 거부 + 원래 워커의 heartbeat 유지
+    let r_other_tok = coord
+        .submit_result("j1", "worker-b", &l2.token, &pin, &data_b, &sha_b, Some(1015.0))
+        .unwrap();
+    assert!(!r_other_tok.ok && r_other_tok.reason.as_deref() == Some("invalid_token"));
+
+    let r_wrong_alias = coord
+        .submit_result("j1", "worker-b", &l1.token, &pin, &data_b, &sha_b, Some(1016.0))
+        .unwrap();
+    assert!(!r_wrong_alias.ok && r_wrong_alias.reason.as_deref() == Some("invalid_token"));
+
+    let hb = coord.heartbeat("j1", &l1.token, 0, Some(1050.0)).unwrap();
+    assert!(hb.ok && hb.expires_at == Some(1350.0));
+
+    // 정상 임대 워커의 제출 성공
+    let r_ok = coord
+        .submit_result("j1", "worker-a", &l1.token, &pin, &data_a, &sha_a, Some(1100.0))
+        .unwrap();
+    assert!(r_ok.ok && r_ok.status == "stored");
+    let done_job = coord.get_job("j1").unwrap().unwrap();
+    assert_eq!(done_job.state, "done");
+    assert_eq!(done_job.result_sha.as_deref(), Some(sha_a.as_str()));
+
+    // 4) 이미 끝난 작업(done)에 다른 해시 제출 시 거부되고 상태가 determinism_failed 로 바뀌지 않음
+    let r_after_done = coord
+        .submit_result("j1", "worker-a", &l1.token, &pin, &data_b, &sha_b, Some(1110.0))
+        .unwrap();
+    assert!(!r_after_done.ok && r_after_done.reason.as_deref() == Some("already_finished"));
+    let still_done = coord.get_job("j1").unwrap().unwrap();
+    assert_eq!(still_done.state, "done");
+    assert_eq!(still_done.result_sha.as_deref(), Some(sha_a.as_str()));
+    assert_eq!(coord.store.shard_record("p00").unwrap().status, "ok");
+
+    // 5) 만료된 임대의 늦은 제출 거부 및 재큐 확인
+    let r_expired = coord
+        .submit_result("j2", "worker-b", &l2.token, &pin, &data_a, &sha_a, Some(1305.0))
+        .unwrap();
+    assert!(!r_expired.ok && r_expired.reason.as_deref() == Some("lease_expired"));
+    let requeued = coord.get_job("j2").unwrap().unwrap();
+    assert_eq!(requeued.state, "queued");
+    assert!(requeued.lease.is_none());
+
+    // 오프라인 버퍼에 만료된 임대 항목이 남아 있어도 flush 시 정리되어 워커가 새 작업을 받을 수 있음
+    let snap_d = td.path().join("snap");
+    fs::create_dir_all(&snap_d).unwrap();
+    let worker = RemoteWorker::new(
+        "worker-b",
+        4.0,
+        4096,
+        false,
+        &snap_d,
+        td.path().join("worker_buf"),
+        pin,
+        AdmissionPolicy::default(),
+    )
+    .unwrap();
+    worker
+        .buffer
+        .enqueue("j2", "p01", &l2.token, worker.pin.clone(), &data_a, &sha_a)
+        .unwrap();
+    assert_eq!(worker.buffer.count(), 1);
+    let step = worker
+        .step(
+            Some(&coord),
+            |_, out| {
+                fs::write(out.join("sem.jsonl"), "{\"v\":1}\n").map_err(|e| e.to_string())
+            },
+            &td.path().join("work"),
+            12,
+            10.0,
+            Some(50.0),
+            Some(1310.0),
+            true,
+        )
+        .unwrap();
+    assert_eq!(step.status, "submitted");
+    assert_eq!(worker.buffer.count(), 0);
+    assert_eq!(coord.get_job("j2").unwrap().unwrap().state, "done");
+}
+
+#[test]
+fn test_433_archive_size_and_entry_limits() {
+    let td = TempDir::new("433_bomb");
+    let big_dir = td.path().join("big");
+    fs::create_dir_all(&big_dir).unwrap();
+    fs::write(big_dir.join("zeros.bin"), vec![0u8; 2 * 1024 * 1024]).unwrap();
+    let (data, sha) = pack_result_dir(&big_dir).unwrap();
+    assert!(data.len() < 32 * 1024);
+
+    // 엔트리·전체 풀린 크기 상한 초과 거부
+    let (ok_entry, reason_entry) =
+        verify_archive_bytes_with_limits(&data, &sha, 512 * 1024, 4 * 1024 * 1024, 16);
+    assert!(!ok_entry && reason_entry.contains("exceeds size limit"));
+
+    let (ok_total, reason_total) =
+        verify_archive_bytes_with_limits(&data, &sha, 4 * 1024 * 1024, 1024 * 1024, 16);
+    assert!(!ok_total && reason_total.contains("exceeds limit"));
+
+    let unpack_dst = td.path().join("unpack_bomb");
+    let err = unpack_result_bytes_with_limits(&data, &unpack_dst, 512 * 1024, 4 * 1024 * 1024, 16)
+        .unwrap_err();
+    assert!(err.contains("exceeds size limit"));
+    assert!(!unpack_dst.join("zeros.bin").exists());
+
+    // 심볼릭 링크 엔트리 거부
+    let mut raw_sym = Vec::new();
+    {
+        let gz = flate2::GzBuilder::new()
+            .mtime(0)
+            .write(&mut raw_sym, flate2::Compression::default());
+        let mut tar = tar::Builder::new(gz);
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_entry_type(tar::EntryType::Symlink);
+        hdr.set_size(0);
+        hdr.set_mtime(0);
+        hdr.set_mode(0o777);
+        tar.append_link(&mut hdr, "escape_link", "/etc/passwd").unwrap();
+        let gz = tar.into_inner().unwrap();
+        gz.finish().unwrap();
+    }
+    let sym_sha = sha256_hex(&raw_sym);
+    let (ok_sym, reason_sym) = verify_archive_bytes(&raw_sym, &sym_sha);
+    assert!(!ok_sym && reason_sym.contains("unsupported archive entry type"));
+
+    // tar EOF 뒤에 대용량 gzip 스트림을 덧붙인 압축 폭탄 거부
+    let mut raw_trailing = Vec::new();
+    {
+        use std::io::Write;
+        let mut gz = flate2::GzBuilder::new()
+            .mtime(0)
+            .write(&mut raw_trailing, flate2::Compression::default());
+        {
+            let mut tar = tar::Builder::new(&mut gz);
+            let payload = b"ok\n";
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Regular);
+            hdr.set_size(payload.len() as u64);
+            hdr.set_mtime(0);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            tar.append_data(&mut hdr, "sem.jsonl", &payload[..]).unwrap();
+            tar.finish().unwrap();
+        }
+        gz.write_all(&vec![0u8; 6 * 1024 * 1024]).unwrap();
+        gz.finish().unwrap();
+    }
+    let trailing_sha = sha256_hex(&raw_trailing);
+    let (ok_tr, reason_tr) =
+        verify_archive_bytes_with_limits(&raw_trailing, &trailing_sha, 65536, 65536, 16);
+    assert!(!ok_tr && reason_tr.contains("exceeds limit"));
+
+    // 100자를 넘는 긴 상대 경로(GNULongName 메타데이터 엔트리) 정상 허용 및 복원 확인
+    let long_src = td.path().join("long_src");
+    let long_rel = format!(
+        "shards/{}/{}/sem_records_output.jsonl",
+        "segment_alpha_".repeat(5),
+        "segment_beta_".repeat(5)
+    );
+    assert!(long_rel.len() > 120);
+    let long_file = long_src.join(&long_rel);
+    fs::create_dir_all(long_file.parent().unwrap()).unwrap();
+    fs::write(&long_file, "{\"long\":true}\n").unwrap();
+    let (long_bytes, long_sha) = pack_result_dir(&long_src).unwrap();
+    let (ok_long, reason_long) = verify_archive_bytes(&long_bytes, &long_sha);
+    assert!(ok_long, "long path rejected: {reason_long}");
+    let long_dst = td.path().join("long_dst");
+    unpack_result_bytes(&long_bytes, &long_dst).unwrap();
+    assert_eq!(fs::read_to_string(long_dst.join(&long_rel)).unwrap(), "{\"long\":true}\n");
+
+    // 청크 업로드 압축 크기 상한 검증
+    let store = ContentStore::new(td.path().join("cas")).unwrap();
+    store.append_chunk("up_cap", 0, &[0u8; 16]).unwrap();
+    let fake_len_err = {
+        let part = td.path().join("cas/uploads");
+        let part_file = fs::read_dir(&part).unwrap().next().unwrap().unwrap().path();
+        let f = fs::OpenOptions::new().write(true).open(&part_file).unwrap();
+        f.set_len(MAX_ARCHIVE_COMPRESSED_BYTES).unwrap();
+        store.append_chunk("up_cap", MAX_ARCHIVE_COMPRESSED_BYTES, &[1u8])
+    };
+    assert!(fake_len_err.unwrap_err().contains("exceeds compressed archive limit"));
 }
