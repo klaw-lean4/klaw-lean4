@@ -3170,18 +3170,29 @@ fn verify_lake_log_and_shards(lean_dir: &Path, log_bytes: &[u8]) -> Result<(), S
             return Err("샤드 파일이 없음 (KLawC/Shards)".into());
         }
         for s in shard_files {
-            let needle_prefix = format!("{s}:");
-            let ok = log.lines().any(|line| {
-                if let Some((_, rest)) = line.split_once(&needle_prefix) {
-                    if let Some((coords, tail)) = rest.split_once(": axiom audit ok") {
-                        let mut parts = coords.split(':');
-                        let l_ok = parts
-                            .next()
-                            .is_some_and(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_digit()));
-                        let c_ok = parts
-                            .next()
-                            .is_some_and(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_digit()));
-                        return l_ok && c_ok && parts.next().is_none() && (tail.is_empty() || tail.starts_with(':'));
+            let needle_prefix = format!("Shards/{s}:");
+            let ok = log.lines().any(|raw_line| {
+                let norm = if raw_line.contains('\\') {
+                    std::borrow::Cow::Owned(raw_line.replace('\\', "/"))
+                } else {
+                    std::borrow::Cow::Borrowed(raw_line)
+                };
+                if let Some((before, rest)) = norm.split_once(&needle_prefix) {
+                    let boundary_ok = before.is_empty()
+                        || before.ends_with('/')
+                        || before.ends_with(' ')
+                        || before.ends_with(':');
+                    if boundary_ok {
+                        if let Some((coords, tail)) = rest.split_once(": axiom audit ok") {
+                            let mut parts = coords.split(':');
+                            let l_ok = parts
+                                .next()
+                                .is_some_and(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_digit()));
+                            let c_ok = parts
+                                .next()
+                                .is_some_and(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_digit()));
+                            return l_ok && c_ok && parts.next().is_none() && (tail.is_empty() || tail.starts_with(':'));
+                        }
                     }
                 }
                 false
@@ -3225,14 +3236,7 @@ fn run_lake_batched(lean_dir: &Path, lake_batch: usize, per_jobs: i64, replay: b
         return 0;
     }
     let lake_exe = std::env::var("LAKE").unwrap_or_else(|_| "lake".into());
-    let run_lake = |args: &[String]| -> i32 {
-        Command::new(&lake_exe)
-            .args(args)
-            .current_dir(lean_dir)
-            .status()
-            .map(|s| s.code().unwrap_or(1))
-            .unwrap_or(1)
-    };
+    let log_path = lean_dir.parent().map(|p| p.join("lake.log"));
     let run_lake_logged = |args: &[String], log_path: Option<&Path>| -> (i32, Vec<u8>) {
         match Command::new(&lake_exe)
             .args(args)
@@ -3253,14 +3257,17 @@ fn run_lake_batched(lean_dir: &Path, lake_batch: usize, per_jobs: i64, replay: b
             Err(_) => (1, Vec::new()),
         }
     };
-    let run_mods = |mods: &[String]| -> i32 {
+    let mut all_logs: Vec<u8> = Vec::new();
+    let mut run_mods = |mods: &[String]| -> i32 {
         if mods.is_empty() {
             return 0;
         }
         if lake_batch == 0 {
             let mut args = vec!["build".to_string()];
             args.extend(mods.iter().cloned());
-            return run_lake(&args);
+            let (rc, chunk) = run_lake_logged(&args, None);
+            all_logs.extend_from_slice(&chunk);
+            return rc;
         }
         let mut idx = 0usize;
         while idx < mods.len() {
@@ -3269,7 +3276,8 @@ fn run_lake_batched(lean_dir: &Path, lake_batch: usize, per_jobs: i64, replay: b
             let end = (idx + take).min(mods.len());
             let mut args = vec!["build".to_string()];
             args.extend(mods[idx..end].iter().cloned());
-            let rc = run_lake(&args);
+            let (rc, chunk) = run_lake_logged(&args, None);
+            all_logs.extend_from_slice(&chunk);
             if rc != 0 {
                 return rc;
             }
@@ -3280,20 +3288,29 @@ fn run_lake_batched(lean_dir: &Path, lake_batch: usize, per_jobs: i64, replay: b
     let (kernel_mods, gen_mods) = collect_lake_modules(lean_dir);
     let rc = run_mods(&kernel_mods);
     if rc != 0 {
+        if let Some(lp) = log_path.as_deref() {
+            let _ = write_bytes(lp, &all_logs);
+        }
         return rc;
     }
     if lake_batch > 0 {
         let rc = run_mods(&gen_mods);
         if rc != 0 {
+            if let Some(lp) = log_path.as_deref() {
+                let _ = write_bytes(lp, &all_logs);
+            }
             return rc;
         }
     }
-    let log_path = lean_dir.parent().map(|p| p.join("lake.log"));
-    let (rc, combined) = run_lake_logged(&["build".to_string()], log_path.as_deref());
+    let (rc, final_chunk) = run_lake_logged(&["build".to_string()], None);
+    all_logs.extend_from_slice(&final_chunk);
+    if let Some(lp) = log_path.as_deref() {
+        let _ = write_bytes(lp, &all_logs);
+    }
     if rc != 0 {
         return rc;
     }
-    if let Err(reason) = verify_lake_log_and_shards(lean_dir, &combined) {
+    if let Err(reason) = verify_lake_log_and_shards(lean_dir, &all_logs) {
         eprintln!("FAIL({}): {reason}", lean_dir.display());
         return 1;
     }
@@ -5033,6 +5050,24 @@ mod tests {
                 .unwrap_err()
                 .contains("sorry")
         );
+
+        // 다른 디렉터리의 동명 파일(예: Checks/S001.lean)이 Shards/S001.lean 감사를 위장하면 안 된다
+        let spoof_dir_log = b"info: KLawC/Shards/S000.lean:10:0: axiom audit ok: 120 declarations\n\
+                              info: KLawC/Checks/S001.lean:8:0: axiom audit ok: 95 declarations\n\
+                              Build completed successfully (42 jobs).\n";
+        assert!(
+            verify_lake_log_and_shards(&dir, spoof_dir_log)
+                .unwrap_err()
+                .contains("S001.lean")
+        );
+
+        // Windows 역슬래시 경로 및 배치 분할 빌드(앞 배치 감사 로그 + 마지막 0 jobs 빌드 완료)도 정상 통과해야 한다
+        let batched_win_log = b"info: KLawC\\Shards\\S000.lean:10:0: axiom audit ok: 120 declarations\n\
+                                Build completed successfully (20 jobs).\n\
+                                info: KLawC\\Shards\\S001.lean:8:0: axiom audit ok: 95 declarations\n\
+                                Build completed successfully (22 jobs).\n\
+                                Build completed successfully (0 jobs).\n";
+        assert!(verify_lake_log_and_shards(&dir, batched_win_log).is_ok());
 
         // error: 줄이 있으면 실패해야 한다
         let err_log = b"KLawC/Periods.lean:3:8: error: expected ':'\n\
