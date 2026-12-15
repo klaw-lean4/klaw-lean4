@@ -11,7 +11,7 @@ mod pytables;
 pub mod signals;
 
 pub use kdocs::parse_doc_xml;
-use py::{is_decimal, isdigit, mul1000_add, norm, prefix_chars, py_int, strip, Int};
+use py::{decimal_value, is_decimal, isdigit, mul1000_add, norm, prefix_chars, py_int, strip, Int};
 use regex::Regex;
 use dom::{Dom, El};
 use sha2::{Digest, Sha256};
@@ -1088,7 +1088,10 @@ fn write_art(out: &mut String, a: &Art) {
 }
 
 fn d8(s: &str) -> Option<[i64; 3]> {
-    let digits: String = s.chars().filter(|&c| is_decimal(c)).collect();
+    let digits: String = s
+        .chars()
+        .filter_map(|c| decimal_value(c).map(|d| char::from(b'0' + d as u8)))
+        .collect();
     if digits.len() == 8 {
         let y: i64 = digits[0..4].parse().ok()?;
         let m: i64 = digits[4..6].parse().ok()?;
@@ -1463,7 +1466,7 @@ mod heading_tests {
 
 #[cfg(test)]
 mod json_tests {
-    use super::json_str;
+    use super::{d8, json_str};
 
     #[test]
     fn json_str_matches_python_dumps() {
@@ -1471,5 +1474,12 @@ mod json_tests {
         let mut s = String::new();
         json_str(&mut s, "a\u{8}\u{c}\u{1}\u{1f}\n\t\r\"\\가");
         assert_eq!(s, r#""a\b\f\u0001\u001f\n\t\r\"\\가""#);
+    }
+
+    #[test]
+    fn d8_handles_unicode_decimal_digits_without_panic() {
+        assert_eq!(d8("20260101"), Some([2026, 1, 1]));
+        assert_eq!(d8("２０２６０１０１"), Some([2026, 1, 1]));
+        assert_eq!(d8("２０26"), None);
     }
 }

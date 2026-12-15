@@ -1939,6 +1939,12 @@ mod tests {
         assert_eq!(ymd("120050331"), "");
     }
     #[test]
+    fn d8_tuple_and_digits_only_handle_unicode_decimals() {
+        assert_eq!(digits_only("２０２６-０１-０５"), "20260105");
+        assert_eq!(d8_tuple("２０２６０１０５"), Some((2026, 1, 5)));
+        assert_eq!(d8_tuple("２０26"), None);
+    }
+    #[test]
     fn detc_patterns_compile() {
         let m = detc_art_rx().captures("민법 제3조의2제1항").unwrap();
         assert_eq!(&m[1], "3");

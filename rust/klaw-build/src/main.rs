@@ -1389,8 +1389,8 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             if !date.is_empty() {
                 if let Some(arts) = law.get_mut("articles").and_then(|x| x.as_array_mut()) {
                     for art in arts.iter_mut() {
-                        let eff: String = art.get("effective").and_then(|x| x.as_str()).unwrap_or("").chars().filter(|&c| is_dec(c)).collect();
-                        if eff.chars().count() == 8 && eff > date {
+                        let eff = ascii_digits(art.get("effective").and_then(|x| x.as_str()).unwrap_or(""));
+                        if eff.len() == 8 && eff > date {
                             art.as_object_mut().unwrap().insert("future".into(), Value::Bool(true));
                             b.nfuture += 1;
                         }
