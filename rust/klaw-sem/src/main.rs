@@ -292,7 +292,7 @@ fn cmd_run(o: HashMap<String, String>) {
     let rec_index_path = sem_dir.join("_rec_index.pkl");
     let rec_ver = o.get("rec-ver").map(|s| klaw_rec::recpkl::ver_of(s).unwrap_or_else(|e| die(&e)));
     let mut rec_todo: HashSet<String> = HashSet::new();
-    let mut rec_meta: HashMap<String, (klaw_rec::recpkl::P, klaw_rec::recpkl::P, klaw_rec::recpkl::P)> = HashMap::new();
+    let mut rec_meta: IndexMap<String, (klaw_rec::recpkl::P, klaw_rec::recpkl::P, klaw_rec::recpkl::P)> = IndexMap::new();
     let mut rec_drop: Vec<String> = Vec::new();
     let ord_csv = match o.get("ord-deleg") {
         Some(extra) if !extra.is_empty() => format!("{},{}", ord_out.display(), extra),
@@ -504,7 +504,7 @@ fn cmd_run(o: HashMap<String, String>) {
                 dirty = true;
             }
         }
-        for (lid, (sha, cs, sig)) in rec_meta.drain() {
+        for (lid, (sha, cs, sig)) in rec_meta.drain(..) {
             if !errors.contains_key(&lid) {
                 idx.map.insert(lid, klaw_rec::recpkl::P::Tuple(vec![sha, cs, sig]));
                 dirty = true;

@@ -4,8 +4,8 @@ order: 6
 lang: ko
 title: 파이프라인 한 바퀴
 summary: 원문 XML이 Lean 정리가 되기까지의 파이프라인, 모든 원문 유형의 XML 감사, 전체 스냅샷 빌드·부분 슬라이스 실행을 설명합니다.
-updated: 2026-12-12
-basis_commit: c39784ce8bf4
+updated: 2026-12-15
+basis_commit: fd5e02b54125
 sources:
   - rust/klaw-build/src/main.rs
   - rust/klaw-tables/src/kdeleg.rs
@@ -296,6 +296,9 @@ python3 ksem/kbuild.py slice --base <출력>/law --target "개인정보 보호�
 | `--norms-from OUT` | 이미 끝난 법령 빌드의 규범을 비교 상대로 씀 |
 | `--date YYYYMMDD` | 스냅샷 날짜 (헌법불합치 시한 비교용) |
 | `--incremental` | 바뀐 것만 다시 |
+| `--cache-dir DIR` | 출력 폴더 밖의 영속 증분 캐시 경로 (`KLAW_CACHE_DIR`) |
+| `--store DIR` | Plane 1 정규 저장소 세대 적재 및 `laws_manifest.jsonl` 기록 |
+| `--gpu MODE` | 하이브리드 배치 가속 모드 (`off`, `local`, `cuda`, `rocm`, `wgpu`, `remote`, `auto`, 환경변수 `KLAW_GPU`·`KLAW_GPU_BACKEND`, 기본값 `off`). 호스트 스테이징 버퍼를 512 MiB 이하로 제한하고 `lake` 빌드 진입 전에 명시적으로 회수함 |
 
 직접 돌려 보는 방법은 17장에 있습니다.
 

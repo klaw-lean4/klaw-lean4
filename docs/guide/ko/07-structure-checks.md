@@ -4,8 +4,8 @@ order: 7
 lang: ko
 title: 구조 검사
 summary: 없는 조문·삭제된 조문 인용, 중복 조문, 위임 미이행 후보, 준용 순환, 부칙 신호, 헌재결정 대조 같은 구조 검사가 무엇을 확인하고 Lean 커널이 어디까지 보증하는지 설명합니다.
-updated: 2026-12-13
-basis_commit: 14ca48d5a1ad
+updated: 2026-12-15
+basis_commit: fd5e02b54125
 sources:
   - rust/klaw-build/src/main.rs
   - rust/klaw-build/src/conv.rs
