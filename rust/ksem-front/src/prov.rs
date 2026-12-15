@@ -189,6 +189,8 @@ pub fn pred_rule_code(rule: &str) -> u16 {
         "item" => 101,
         "refOnly" => 102,
         "empty" => 103,
+        "leadin" => 104,
+        "item_clause" => 105,
         _ => 127,
     }
 }
@@ -220,6 +222,7 @@ pub fn mod_code(mode: &str) -> u8 {
         "NEG" => 22,
         "DECL" => 23,
         "ITEM" => 24,
+        "LEADIN" => 25,
         _ => 31,
     }
 }
@@ -362,7 +365,7 @@ mod tests {
         assert_ne!(p0.lattice_term_mask & obj_bit, 0);
 
         // 미파싱 문장(술어 미인식)은 !ok, fail_reason == 1(unknownPredicate), tail_id != 0 이어야 한다.
-        let fail_rows = analyze_text_with_prov("별지 제1호서식의 기재요령 참조망", false);
+        let fail_rows = analyze_text_with_prov("사용자는 안전점검을 기준으로 한", false);
         assert_eq!(fail_rows.len(), 1);
         let pf = fail_rows[0].1;
         assert!(!pf.is_ok());
