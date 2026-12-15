@@ -893,8 +893,8 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         );
         let mut seen: HashMap<String, u32> = HashMap::new();
         for f in &pfs {
-            let lname = f.at("law_name")?.to_py_str().replace("-/", "");
-            let msg = f.at("msg")?.to_py_str().replace("-/", "");
+            let lname = f.at("law_name")?.to_py_str().replace("/-", "/ -").replace("-/", "- /");
+            let msg = f.at("msg")?.to_py_str().replace("/-", "/ -").replace("-/", "- /");
             s.push_str(&format!("\n/-- {}: {} -/", lname, msg));
             let kind_s = match f.at("kind")? {
                 V::Str(k) => k.as_str(),
@@ -944,9 +944,14 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
                     day(f.at("basis")?)?
                 )
             };
+            let law_ident = lean_ident(f.at("law")?);
+            let law_suf = law_ident
+                .strip_prefix('L')
+                .filter(|x| !x.is_empty())
+                .unwrap_or("0");
             s.push_str(&format!(
                 "\ntheorem p_{}_{} : {} := by decide +kernel\n",
-                f.at("law")?.to_py_str(),
+                law_suf,
                 fault_key(f, &mut seen),
                 prop
             ));
@@ -1053,5 +1058,16 @@ mod tests {
         assert_ne!(b, c);
         assert_ne!(a, c);
         assert!(a.starts_with("L___001234_h"));
+    }
+
+    #[test]
+    fn periods_theorem_ident_normalizes_special_chars_and_preserves_digits() {
+        let plain = lean_ident(&V::Str("000091".into()));
+        assert_eq!(plain.strip_prefix('L'), Some("000091"));
+
+        let special = lean_ident(&V::Str("SCHOOL:001-2".into()));
+        let suf = special.strip_prefix('L').unwrap();
+        assert!(suf.starts_with("SCHOOL_001_2_h"));
+        assert!(suf.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
     }
 }

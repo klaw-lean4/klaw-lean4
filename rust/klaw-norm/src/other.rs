@@ -364,3 +364,56 @@ pub fn check_dl_shard<W: Write>(path: &str, out: &mut W) -> u64 {
     }
     n_out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn definition_conflicts_emit_only_grade_m_mechanical_signal() {
+        let dir = std::env::temp_dir().join(format!("klaw_norm_def_grade_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shard_p = dir.join("def-00.jsonl");
+        let rows = [
+            serde_json::json!({
+                "fam": "시험법",
+                "term": "공직자",
+                "scope": "법",
+                "law": "000001",
+                "law_name": "시험법",
+                "art": 2000,
+                "para": 1,
+                "item": 1000,
+                "body": "소속 공무원 및 무기계약직 근로자 전원을 말한다",
+                "text": "\"공직자\"란 소속 공무원 및 무기계약직 근로자 전원을 말한다.",
+                "ext": false
+            }),
+            serde_json::json!({
+                "fam": "시험법",
+                "term": "공직자",
+                "scope": "법",
+                "law": "000001",
+                "law_name": "시험법",
+                "art": 2000,
+                "para": 1,
+                "item": 2000,
+                "body": "선출직 정무직 위원만을 말한다",
+                "text": "\"공직자\"란 선출직 정무직 위원만을 말한다.",
+                "ext": false
+            }),
+        ];
+        std::fs::write(
+            &shard_p,
+            rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        let n = check_def_shard(&shard_p.to_string_lossy(), &mut buf);
+        assert_eq!(n, 1);
+        let emitted: Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(emitted["grade"], "M");
+        assert_eq!(emitted["kind"], "정의 불일치");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
