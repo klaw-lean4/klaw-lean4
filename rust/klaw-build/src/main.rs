@@ -3831,6 +3831,9 @@ fn run_full(argv: &[String]) -> i32 {
     }
 
     // 2. ordin (자치법규: 단일 또는 지역 샤드 병렬)
+    let mut ordin_pc_for_docs: Option<PathBuf> = None;
+    let mut ordin_state_for_docs: Option<PathBuf> = None;
+    let mut ordin_dep_for_docs: Option<String> = None;
     if has_ordin {
         let ord_out = out_p.join("ordin");
         let ord_deleg_path = if !no_sem {
@@ -3853,6 +3856,15 @@ fn run_full(argv: &[String]) -> i32 {
             None
         };
         if shard_dirs.is_empty() {
+            ordin_dep_for_docs = Some("ordin".into());
+            ordin_state_for_docs = Some(ord_out.join("state.json"));
+            ordin_pc_for_docs = Some(if let Some(cd) = &cache_dir {
+                PathBuf::from(cd)
+                    .join("ordin")
+                    .join(format!("parse_v_{PARSE_CACHE_VER_BASE}.pkl"))
+            } else {
+                ord_out.join("_parse_cache.pkl")
+            });
             let exe_o = exe.clone();
             let ord_raw = ord_body.to_string_lossy().into_owned();
             let ctx0 = raw_dirs[0].clone();
@@ -3916,6 +3928,9 @@ fn run_full(argv: &[String]) -> i32 {
                 ord_out.join("_parse_cache.pkl").to_string_lossy().into_owned()
             };
             let p00_state = ord_out.join("p00").join("state.json").to_string_lossy().into_owned();
+            ordin_pc_for_docs = Some(PathBuf::from(&pc_path));
+            ordin_state_for_docs = Some(PathBuf::from(&p00_state));
+            ordin_dep_for_docs = Some("ordin_p00".into());
             let mut shard_task_names = Vec::with_capacity(shard_dirs.len());
             for (idx, sdir) in shard_dirs.iter().enumerate() {
                 let sname = format!("p{idx:02}");
@@ -4013,9 +4028,14 @@ fn run_full(argv: &[String]) -> i32 {
         }
     }
 
-    // 3. 비법령·확장 문서 (90종 kdocs 전체, #258/#419)
+    // 3. 비법령·확장 문서 (90종 kdocs 전체, #258/#419/#486)
     if !law_only && !no_docs {
         let ctx_joined = raw_dirs.join(",");
+        let ctx_with_ordin = if ord_body.is_dir() {
+            format!("{ctx_joined},{}", ord_body.to_string_lossy())
+        } else {
+            ctx_joined.clone()
+        };
         let law_pc = if let Some(cd) = &cache_dir {
             PathBuf::from(cd)
                 .join("law")
@@ -4024,6 +4044,7 @@ fn run_full(argv: &[String]) -> i32 {
             law_out.join("_parse_cache.pkl")
         };
         let law_state = law_out.join("state.json");
+        let doc_shard_max = if ordin_shard_max > 0 { ordin_shard_max.max(25_000) } else { 0 };
         for &kind in klaw_xml::kdocs::KINDS {
             if no_bulk && klaw_xml::kdocs::is_bulk_kind(kind) {
                 continue;
@@ -4037,70 +4058,202 @@ fn run_full(argv: &[String]) -> i32 {
                 continue;
             };
             let doc_out = out_p.join(kind);
-            let doc_out_s = doc_out.to_string_lossy().into_owned();
-            let exe_d = exe.clone();
-            let ctx_d = ctx_joined.clone();
-            let date_d = date.clone();
-            let kind_s = kind.to_string();
-            let doc_cache_dir = cache_dir
-                .as_ref()
-                .map(|d| PathBuf::from(d).join(kind).to_string_lossy().into_owned());
             let task_no_sem = no_sem || is_list_fallback || klaw_xml::kdocs::default_no_sem(kind);
-            let task_no_lean = no_lean || is_list_fallback || klaw_xml::kdocs::default_no_lean(kind);
+            // 신규 스냅샷·보조 코퍼스·목록 폴백 코퍼스도 모두 Lean 검증·공리 감사에 참여시킨다 (#486).
+            let task_no_lean = no_lean || klaw_xml::kdocs::default_no_lean(kind);
             let needs_ctx = klaw_xml::kdocs::needs_law_context(kind);
+            let is_ordinbyl = kind == "ordinbyl" && ord_body.is_dir();
+            let ctx_for_kind = if is_ordinbyl { ctx_with_ordin.clone() } else { ctx_joined.clone() };
             let use_latest_mst = kind != "eflaw_history";
-            let pass_date = !date_d.is_empty() && kind != "eflaw_upcoming";
-            let deps = if needs_ctx { vec!["law".into()] } else { vec![] };
-            let law_pc_c = law_pc.clone();
-            let law_state_c = law_state.clone();
-            tasks.push(DagTask {
-                name: kind_s.clone(),
-                deps,
-                heavy: true,
-                lake: false,
-                run: Box::new(move |per_jobs| {
-                    let mut args: Vec<String> = vec![
-                        "all".into(),
-                        "--raw".into(), doc_raw,
-                        "--doc".into(), kind_s,
-                        "--out".into(), doc_out_s,
-                        "--jobs".into(), per_jobs.to_string(),
-                        "--incremental".into(),
-                    ];
-                    if needs_ctx {
-                        args.extend(["--context".into(), ctx_d]);
-                        if law_pc_c.is_file() && law_state_c.is_file() {
-                            args.extend([
-                                "--parse-cache".into(),
-                                law_pc_c.to_string_lossy().into_owned(),
-                                "--parse-cache-readonly".into(),
-                                "--files-sha".into(),
-                                law_state_c.to_string_lossy().into_owned(),
-                            ]);
+            let pass_date = !date.is_empty() && kind != "eflaw_upcoming";
+            let mut deps = if needs_ctx { vec!["law".into()] } else { vec![] };
+            if is_ordinbyl {
+                if let Some(od) = &ordin_dep_for_docs {
+                    deps.push(od.clone());
+                }
+            }
+            let (pc_for_kind, state_for_kind) = if is_ordinbyl {
+                if let (Some(opc), Some(ost)) = (&ordin_pc_for_docs, &ordin_state_for_docs) {
+                    (opc.clone(), ost.clone())
+                } else {
+                    (law_pc.clone(), law_state.clone())
+                }
+            } else {
+                (law_pc.clone(), law_state.clone())
+            };
+
+            // 초대형 비법령 코퍼스(eflaw_history, lstrmRltJo, lstrmAI, ordinbyl 등)는 자동 샤딩해
+            // 단일 프로세스·Lean 빌드 메모리 폭주를 막고 summary.json 을 합친다 (#486).
+            let mut doc_shard_dirs: Vec<PathBuf> = Vec::new();
+            let mut doc_shard_names: Vec<String> = Vec::new();
+            if doc_shard_max > 0 {
+                let dfiles = xml_files(&doc_raw);
+                if dfiles.len() > doc_shard_max {
+                    let bins: Vec<Vec<String>> = dfiles.chunks(doc_shard_max).map(|c| c.to_vec()).collect();
+                    if bins.len() > 1 {
+                        let shards_root = doc_out.join("_shards");
+                        match materialize_shard_dirs(&bins, &shards_root) {
+                            Ok(dirs) => {
+                                doc_shard_names = (0..dirs.len()).map(|i| format!("p{i:02}")).collect();
+                                doc_shard_dirs = dirs;
+                            }
+                            Err(msg) => {
+                                eprintln!("klaw-build full: {kind} 샤드 생성 실패: {msg}");
+                                return 1;
+                            }
                         }
                     }
-                    if use_latest_mst {
-                        args.push("--latest-mst".into());
-                    }
-                    if pass_date {
-                        args.extend(["--date".into(), date_d]);
-                    }
-                    if let Some(cd) = doc_cache_dir {
-                        args.extend(["--cache-dir".into(), cd]);
-                    }
-                    if task_no_sem { args.push("--no-sem".into()); }
-                    if task_no_lean { args.push("--no-lean".into()); }
-                    Command::new(&exe_d).args(&args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1)
-                }),
-            });
-            if lake && !task_no_lean {
-                let lean_dir = doc_out.join("lean");
+                }
+            }
+
+            if doc_shard_dirs.is_empty() {
+                let doc_out_s = doc_out.to_string_lossy().into_owned();
+                let exe_d = exe.clone();
+                let ctx_d = ctx_for_kind;
+                let date_d = date.clone();
+                let kind_s = kind.to_string();
+                let doc_cache_dir = cache_dir
+                    .as_ref()
+                    .map(|d| PathBuf::from(d).join(kind).to_string_lossy().into_owned());
+                let pc_c = pc_for_kind;
+                let state_c = state_for_kind;
                 tasks.push(DagTask {
-                    name: format!("lake_{kind}"),
-                    deps: vec![kind.to_string()],
+                    name: kind_s.clone(),
+                    deps,
                     heavy: true,
-                    lake: true,
-                    run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs, replay)),
+                    lake: false,
+                    run: Box::new(move |per_jobs| {
+                        let mut args: Vec<String> = vec![
+                            "all".into(),
+                            "--raw".into(), doc_raw,
+                            "--doc".into(), kind_s,
+                            "--out".into(), doc_out_s,
+                            "--jobs".into(), per_jobs.to_string(),
+                            "--incremental".into(),
+                        ];
+                        if needs_ctx {
+                            args.extend(["--context".into(), ctx_d]);
+                            if pc_c.is_file() && state_c.is_file() {
+                                args.extend([
+                                    "--parse-cache".into(),
+                                    pc_c.to_string_lossy().into_owned(),
+                                    "--parse-cache-readonly".into(),
+                                    "--files-sha".into(),
+                                    state_c.to_string_lossy().into_owned(),
+                                ]);
+                            }
+                        }
+                        if use_latest_mst {
+                            args.push("--latest-mst".into());
+                        }
+                        if pass_date {
+                            args.extend(["--date".into(), date_d]);
+                        }
+                        if let Some(cd) = doc_cache_dir {
+                            args.extend(["--cache-dir".into(), cd]);
+                        }
+                        if task_no_sem { args.push("--no-sem".into()); }
+                        if task_no_lean { args.push("--no-lean".into()); }
+                        Command::new(&exe_d).args(&args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1)
+                    }),
+                });
+                if lake && !task_no_lean {
+                    let lean_dir = doc_out.join("lean");
+                    tasks.push(DagTask {
+                        name: format!("lake_{kind}"),
+                        deps: vec![kind.to_string()],
+                        heavy: true,
+                        lake: true,
+                        run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs, replay)),
+                    });
+                }
+            } else {
+                let mut shard_task_names = Vec::with_capacity(doc_shard_dirs.len());
+                for (idx, sdir) in doc_shard_dirs.iter().enumerate() {
+                    let sname = format!("p{idx:02}");
+                    let tname = format!("{kind}_{sname}");
+                    shard_task_names.push(tname.clone());
+                    let exe_d = exe.clone();
+                    let sraw = sdir.to_string_lossy().into_owned();
+                    let sout = doc_out.join(&sname).to_string_lossy().into_owned();
+                    let ctx_d = ctx_for_kind.clone();
+                    let date_d = date.clone();
+                    let kind_s = kind.to_string();
+                    let shard_cache_dir = cache_dir.as_ref().map(|d| {
+                        PathBuf::from(d)
+                            .join(kind)
+                            .join(&sname)
+                            .to_string_lossy()
+                            .into_owned()
+                    });
+                    let pc_c = pc_for_kind.clone();
+                    let state_c = state_for_kind.clone();
+                    tasks.push(DagTask {
+                        name: tname.clone(),
+                        deps: deps.clone(),
+                        heavy: true,
+                        lake: false,
+                        run: Box::new(move |per_jobs| {
+                            let mut args: Vec<String> = vec![
+                                "all".into(),
+                                "--raw".into(), sraw,
+                                "--doc".into(), kind_s,
+                                "--out".into(), sout,
+                                "--jobs".into(), per_jobs.to_string(),
+                                "--incremental".into(),
+                            ];
+                            if needs_ctx {
+                                args.extend(["--context".into(), ctx_d]);
+                                if pc_c.is_file() && state_c.is_file() {
+                                    args.extend([
+                                        "--parse-cache".into(),
+                                        pc_c.to_string_lossy().into_owned(),
+                                        "--parse-cache-readonly".into(),
+                                        "--files-sha".into(),
+                                        state_c.to_string_lossy().into_owned(),
+                                    ]);
+                                }
+                            }
+                            if use_latest_mst {
+                                args.push("--latest-mst".into());
+                            }
+                            if pass_date {
+                                args.extend(["--date".into(), date_d]);
+                            }
+                            if let Some(cd) = shard_cache_dir {
+                                args.extend(["--cache-dir".into(), cd]);
+                            }
+                            if task_no_sem { args.push("--no-sem".into()); }
+                            if task_no_lean { args.push("--no-lean".into()); }
+                            Command::new(&exe_d).args(&args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1)
+                        }),
+                    });
+                    if lake && !task_no_lean {
+                        let lean_dir = doc_out.join(&sname).join("lean");
+                        tasks.push(DagTask {
+                            name: format!("lake_{kind}_{sname}"),
+                            deps: vec![tname],
+                            heavy: true,
+                            lake: true,
+                            run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs, replay)),
+                        });
+                    }
+                }
+                let doc_out_m = doc_out.clone();
+                let snames_m = doc_shard_names;
+                let kind_m = kind.to_string();
+                tasks.push(DagTask {
+                    name: format!("{kind}_merge"),
+                    deps: shard_task_names,
+                    heavy: false,
+                    lake: false,
+                    run: Box::new(move |_| match merge_ordin_summaries(&doc_out_m, &snames_m) {
+                        Ok(()) => 0,
+                        Err(msg) => {
+                            eprintln!("klaw-build full: {kind_m}_merge 실패: {msg}");
+                            1
+                        }
+                    }),
                 });
             }
         }
