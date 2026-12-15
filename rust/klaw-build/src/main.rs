@@ -3114,7 +3114,7 @@ fn collect_lake_modules(lean_dir: &Path) -> (Vec<String>, Vec<String>) {
     (kernel_mods, gen_mods)
 }
 
-fn run_lake_batched(lean_dir: &Path, lake_batch: usize) -> i32 {
+fn run_lake_batched(lean_dir: &Path, lake_batch: usize, per_jobs: i64) -> i32 {
     if !lean_dir.is_dir() {
         return 0;
     }
@@ -3147,27 +3147,39 @@ fn run_lake_batched(lean_dir: &Path, lake_batch: usize) -> i32 {
             Err(_) => 1,
         }
     };
-    let (kernel_mods, gen_mods) = collect_lake_modules(lean_dir);
-    if !kernel_mods.is_empty() {
-        let mut args = vec!["build".to_string()];
-        args.extend(kernel_mods);
-        let rc = run_lake(&args);
-        if rc != 0 {
-            return rc;
+    let run_mods = |mods: &[String]| -> i32 {
+        if mods.is_empty() {
+            return 0;
         }
-    }
-    if lake_batch > 0 && !gen_mods.is_empty() {
-        let mut idx = 0usize;
-        while idx < gen_mods.len() {
-            let take = kmem::grant_jobs(lake_batch as i64).max(1) as usize;
-            let end = (idx + take).min(gen_mods.len());
+        if lake_batch == 0 {
             let mut args = vec!["build".to_string()];
-            args.extend(gen_mods[idx..end].iter().cloned());
+            args.extend(mods.iter().cloned());
+            return run_lake(&args);
+        }
+        let mut idx = 0usize;
+        while idx < mods.len() {
+            let limit = (lake_batch as i64).min(per_jobs.max(1)).max(1);
+            let take = kmem::grant_jobs(limit).max(1) as usize;
+            let end = (idx + take).min(mods.len());
+            let mut args = vec!["build".to_string()];
+            args.extend(mods[idx..end].iter().cloned());
             let rc = run_lake(&args);
             if rc != 0 {
                 return rc;
             }
             idx = end;
+        }
+        0
+    };
+    let (kernel_mods, gen_mods) = collect_lake_modules(lean_dir);
+    let rc = run_mods(&kernel_mods);
+    if rc != 0 {
+        return rc;
+    }
+    if lake_batch > 0 {
+        let rc = run_mods(&gen_mods);
+        if rc != 0 {
+            return rc;
         }
     }
     let log_path = lean_dir.parent().map(|p| p.join("lake.log"));
@@ -3178,6 +3190,7 @@ struct DagTask {
     name: String,
     deps: Vec<String>,
     heavy: bool,
+    lake: bool,
     run: Box<dyn FnOnce(i64) -> i32 + Send>,
 }
 
@@ -3185,8 +3198,18 @@ struct DagState {
     done: HashMap<String, (usize, Value)>,
     running: HashSet<String>,
     running_heavy: usize,
+    running_lake: usize,
     failed: bool,
     first_err: i32,
+}
+
+fn lake_concurrency_cap(conc_cap: usize) -> usize {
+    let raw = std::env::var("KLAW_LAKE_CONCURRENCY")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(1);
+    raw.min(conc_cap).max(1)
 }
 
 fn effective_total_jobs(base_jobs: i64) -> i64 {
@@ -3210,6 +3233,7 @@ where
     } else {
         (total_init as usize).max(1)
     };
+    let lake_cap = lake_concurrency_cap(conc_cap);
 
     let mut pending: Vec<(usize, DagTask)> = tasks.into_iter().enumerate().collect();
     let shared = Arc::new((
@@ -3217,6 +3241,7 @@ where
             done: HashMap::new(),
             running: HashSet::new(),
             running_heavy: 0,
+            running_lake: 0,
             failed: false,
             first_err: 0,
         }),
@@ -3254,10 +3279,13 @@ where
                 let mut next_pending = Vec::with_capacity(pending.len());
                 for (idx, t) in pending.drain(..) {
                     let deps_ok = t.deps.iter().all(|d| st.done.get(d).is_some_and(|(_, v)| v["rc"] == 0));
-                    if deps_ok && (!t.heavy || st.running_heavy < conc_cap) {
+                    if deps_ok && (!t.heavy || st.running_heavy < conc_cap) && (!t.lake || st.running_lake < lake_cap) {
                         st.running.insert(t.name.clone());
                         if t.heavy {
                             st.running_heavy += 1;
+                        }
+                        if t.lake {
+                            st.running_lake += 1;
                         }
                         to_spawn.push((idx, t, per_jobs));
                     } else {
@@ -3297,6 +3325,9 @@ where
                     st.running.remove(&task.name);
                     if task.heavy && st.running_heavy > 0 {
                         st.running_heavy -= 1;
+                    }
+                    if task.lake && st.running_lake > 0 {
+                        st.running_lake -= 1;
                     }
                     if rc != 0 && !st.failed {
                         st.failed = true;
@@ -3551,6 +3582,7 @@ fn run_full(argv: &[String]) -> i32 {
         name: "law".into(),
         deps: vec![],
         heavy: true,
+        lake: false,
         run: Box::new(move |per_jobs| {
             let mut args: Vec<String> = vec![
                 "all".into(),
@@ -3580,7 +3612,8 @@ fn run_full(argv: &[String]) -> i32 {
             name: "lake_law".into(),
             deps: vec!["law".into()],
             heavy: true,
-            run: Box::new(move |_| run_lake_batched(&lean_dir, lake_batch)),
+            lake: true,
+            run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs)),
         });
     }
 
@@ -3597,6 +3630,7 @@ fn run_full(argv: &[String]) -> i32 {
                 name: "ord_deleg".into(),
                 deps: vec![],
                 heavy: false,
+                lake: false,
                 run: Box::new(move |per_jobs| {
                     prepare_ordinance_delegations(&exe_d, &law_dir_d, &p_c, &date_d, per_jobs.max(1) as usize)
                 }),
@@ -3619,6 +3653,7 @@ fn run_full(argv: &[String]) -> i32 {
                 name: "ordin".into(),
                 deps: if ord_deleg_o.is_some() { vec!["ord_deleg".into()] } else { vec![] },
                 heavy: true,
+                lake: false,
                 run: Box::new(move |per_jobs| {
                     let mut args: Vec<String> = vec![
                         "all".into(),
@@ -3649,7 +3684,8 @@ fn run_full(argv: &[String]) -> i32 {
                     name: "lake_ordin".into(),
                     deps: vec!["ordin".into()],
                     heavy: true,
-                    run: Box::new(move |_| run_lake_batched(&lean_dir, lake_batch)),
+                    lake: true,
+                    run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs)),
                 });
             }
         } else {
@@ -3697,6 +3733,7 @@ fn run_full(argv: &[String]) -> i32 {
                     name: tname.clone(),
                     deps,
                     heavy: true,
+                    lake: false,
                     run: Box::new(move |per_jobs| {
                         let mut args: Vec<String> = vec![
                             "all".into(),
@@ -3732,7 +3769,8 @@ fn run_full(argv: &[String]) -> i32 {
                         name: format!("lake_ordin_{sname}"),
                         deps: vec![tname],
                         heavy: true,
-                        run: Box::new(move |_| run_lake_batched(&lean_dir, lake_batch)),
+                        lake: true,
+                        run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs)),
                     });
                 }
             }
@@ -3742,6 +3780,7 @@ fn run_full(argv: &[String]) -> i32 {
                 name: "ordin_merge".into(),
                 deps: shard_task_names,
                 heavy: false,
+                lake: false,
                 run: Box::new(move |_| match merge_ordin_summaries(&ord_out_m, &snames_m) {
                     Ok(()) => 0,
                     Err(msg) => {
@@ -3785,6 +3824,7 @@ fn run_full(argv: &[String]) -> i32 {
                 name: kind_s.clone(),
                 deps: vec!["law".into()],
                 heavy: true,
+                lake: false,
                 run: Box::new(move |per_jobs| {
                     let mut args: Vec<String> = vec![
                         "all".into(),
@@ -3813,7 +3853,8 @@ fn run_full(argv: &[String]) -> i32 {
                     name: format!("lake_{kind}"),
                     deps: vec![kind.to_string()],
                     heavy: true,
-                    run: Box::new(move |_| run_lake_batched(&lean_dir, lake_batch)),
+                    lake: true,
+                    run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs)),
                 });
             }
         }
@@ -4100,6 +4141,7 @@ mod tests {
                 name: "first".into(),
                 deps: vec![],
                 heavy: true,
+                lake: false,
                 run: Box::new(move |_| {
                     b1.wait();
                     0
@@ -4109,6 +4151,7 @@ mod tests {
                 name: "second".into(),
                 deps: vec![],
                 heavy: true,
+                lake: false,
                 run: Box::new(move |_| {
                     b2.wait();
                     0
@@ -4131,12 +4174,14 @@ mod tests {
                 name: "a".into(),
                 deps: vec![],
                 heavy: true,
+                lake: false,
                 run: Box::new(|_| 7),
             },
             DagTask {
                 name: "b".into(),
                 deps: vec!["a".into()],
                 heavy: true,
+                lake: false,
                 run: Box::new(move |_| {
                     *ran_c2.lock().unwrap() = true;
                     0
@@ -4161,6 +4206,7 @@ mod tests {
                 name: name.into(),
                 deps: vec![],
                 heavy: true,
+                lake: false,
                 run: Box::new(move |_| {
                     {
                         let mut g = a.lock().unwrap();
@@ -4178,6 +4224,42 @@ mod tests {
         assert_eq!(rc, 0);
         assert_eq!(steps.len(), 2);
         assert_eq!(*max_seen.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn dag_serializes_lake_tasks_under_default_cap() {
+        let active_lake = Arc::new(Mutex::new(0usize));
+        let max_lake = Arc::new(Mutex::new(0usize));
+        let make_lake = |name: &str| {
+            let a = Arc::clone(&active_lake);
+            let m = Arc::clone(&max_lake);
+            DagTask {
+                name: name.into(),
+                deps: vec![],
+                heavy: true,
+                lake: true,
+                run: Box::new(move |_| {
+                    {
+                        let mut g = a.lock().unwrap();
+                        *g += 1;
+                        let mut mg = m.lock().unwrap();
+                        *mg = (*mg).max(*g);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    *a.lock().unwrap() -= 1;
+                    0
+                }),
+            }
+        };
+        let (steps, rc) = run_dag(
+            vec![make_lake("lake_law"), make_lake("lake_ordin_p00"), make_lake("lake_detc")],
+            8,
+            4,
+            |_| {},
+        );
+        assert_eq!(rc, 0);
+        assert_eq!(steps.len(), 3);
+        assert_eq!(*max_lake.lock().unwrap(), 1);
     }
 
     #[test]
