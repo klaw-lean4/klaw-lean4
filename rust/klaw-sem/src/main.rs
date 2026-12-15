@@ -368,10 +368,11 @@ fn cmd_run(o: HashMap<String, String>) {
         f.flush().unwrap();
     }
     let t_sem = t0.elapsed().as_secs_f64();
-    // 레코드 캐시 색인: 다시 분석해 성공한 volatile 아닌 법령만 넣는다(run_sem 의 new_index)
+    // 레코드 캐시 색인: 다시 분석해 성공한 volatile 아닌 법령만 넣고, 실패한 법령의 구버전 레코드 캐시·색인은 즉시 제거한다 (#490)
     if let (true, Some(mut idx)) = (writing_rec, rec_index.take()) {
         let mut dirty = false;
         for lid in rec_drop.drain(..) {
+            let _ = std::fs::remove_file(klaw_rec::recpkl::rec_path(&rec_dir, &lid));
             if idx.map.shift_remove(&lid).is_some() {
                 dirty = true;
             }
@@ -379,6 +380,17 @@ fn cmd_run(o: HashMap<String, String>) {
         for (lid, (sha, cs, sig)) in rec_meta.drain() {
             if !errors.contains_key(&lid) {
                 idx.map.insert(lid, klaw_rec::recpkl::P::Tuple(vec![sha, cs, sig]));
+                dirty = true;
+            } else {
+                let _ = std::fs::remove_file(klaw_rec::recpkl::rec_path(&rec_dir, &lid));
+                if idx.map.shift_remove(&lid).is_some() {
+                    dirty = true;
+                }
+            }
+        }
+        for lid in errors.keys() {
+            let _ = std::fs::remove_file(klaw_rec::recpkl::rec_path(&rec_dir, lid));
+            if idx.map.shift_remove(lid).is_some() {
                 dirty = true;
             }
         }
@@ -391,36 +403,38 @@ fn cmd_run(o: HashMap<String, String>) {
         k.write_templates(Path::new(p)).unwrap_or_else(|e| die(&format!("knp-templates: {e}")));
     }
 
-    // 3. propagate_junyong
+    // 3. propagate_junyong (법령 단위 오류가 없을 때만 수행하고, 오류가 있으면 coverage·report 기록 후 실패 종료)
     let mut n_moved = 0u64;
-    if let Some(jp) = o.get("junyong") {
-        let jy = read_jsonl(jp);
-        let byid: HashSet<String> = briefs.iter().filter(|l| !l.context).map(|l| l.id.clone()).collect();
-        let edges = junyong::edges(&jy, &byid).unwrap_or_else(|e| die(&format!("junyong: {e}")));
-        drop(jy);
-        let need_src: HashSet<String> = edges.iter().filter_map(|j| j.get("src").and_then(|v| v.as_str()).map(|s| s.to_string())).collect();
-        let need_dst: HashSet<String> = edges.iter().filter_map(|j| j.get("dst").and_then(|v| v.as_str()).map(|s| s.to_string())).collect();
-        let mut src_laws: HashMap<String, Value> = HashMap::new();
-        let mut dst_expired: HashMap<String, Vec<klaw_rec::rec::ExpRow>> = HashMap::new();
-        if !need_src.is_empty() || !need_dst.is_empty() {
-            for_each_law(&laws_path, |l| {
-                if !is_ctx(&l) {
-                    let id = klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null));
-                    if need_dst.contains(&id) {
-                        let exp = klaw_rec::rec::parse_expired(l.get("expired"));
-                        if !exp.is_empty() {
-                            dst_expired.insert(id.clone(), exp);
+    if errors.is_empty() {
+        if let Some(jp) = o.get("junyong") {
+            let jy = read_jsonl(jp);
+            let byid: HashSet<String> = briefs.iter().filter(|l| !l.context).map(|l| l.id.clone()).collect();
+            let edges = junyong::edges(&jy, &byid).unwrap_or_else(|e| die(&format!("junyong: {e}")));
+            drop(jy);
+            let need_src: HashSet<String> = edges.iter().filter_map(|j| j.get("src").and_then(|v| v.as_str()).map(|s| s.to_string())).collect();
+            let need_dst: HashSet<String> = edges.iter().filter_map(|j| j.get("dst").and_then(|v| v.as_str()).map(|s| s.to_string())).collect();
+            let mut src_laws: HashMap<String, Value> = HashMap::new();
+            let mut dst_expired: HashMap<String, Vec<klaw_rec::rec::ExpRow>> = HashMap::new();
+            if !need_src.is_empty() || !need_dst.is_empty() {
+                for_each_law(&laws_path, |l| {
+                    if !is_ctx(&l) {
+                        let id = klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null));
+                        if need_dst.contains(&id) {
+                            let exp = klaw_rec::rec::parse_expired(l.get("expired"));
+                            if !exp.is_empty() {
+                                dst_expired.insert(id.clone(), exp);
+                            }
+                        }
+                        if need_src.contains(&id) {
+                            src_laws.insert(id, l);
                         }
                     }
-                    if need_src.contains(&id) {
-                        src_laws.insert(id, l);
-                    }
-                }
-                true
-            });
+                    true
+                });
+            }
+            let jenv = junyong::JunyongEnv { out: &out, style, chains: Some(&chains), knp: knp.as_ref() };
+            n_moved = junyong::propagate(&edges, &src_laws, &dst_expired, &jenv).unwrap_or_else(|e| die(&format!("propagate_junyong: {e}")));
         }
-        let jenv = junyong::JunyongEnv { out: &out, style, chains: Some(&chains), knp: knp.as_ref() };
-        n_moved = junyong::propagate(&edges, &src_laws, &dst_expired, &jenv).unwrap_or_else(|e| die(&format!("propagate_junyong: {e}")));
     }
 
     // 4. coverage
@@ -429,9 +443,9 @@ fn cmd_run(o: HashMap<String, String>) {
         write_file(p, &pyjson::indent1(&rep));
     }
 
-    // 5. penalty_targets (norm_checks 단계가 쓰는 것)
+    // 5. penalty_targets (norm_checks 단계가 쓰는 것; 법령 단위 오류가 있으면 건너뛰어 잔존 캐시 참조 크래시를 막고 exit(1)로 진단 종료)
     let mut pen = Value::Null;
-    if o.contains_key("penalty") || o.contains_key("penalty-stats") {
+    if errors.is_empty() && (o.contains_key("penalty") || o.contains_key("penalty-stats")) {
         let (n, st) = run_penalty(&briefs, &sem_dir, window, o.get("penalty").map(|s| s.as_str()), o.get("penalty-stats").map(|s| s.as_str()));
         pen = json!({"rows": n, "stats": st});
     }
@@ -447,6 +461,20 @@ fn cmd_run(o: HashMap<String, String>) {
         write_file(p, pyjson::std_string(&report).as_bytes());
     }
     eprintln!("klaw-sem: {}", pyjson::std_string(&report));
+    if !errors.is_empty() {
+        let sample: Vec<String> = errors
+            .iter()
+            .take(10)
+            .map(|(lid, err)| format!("{lid}: {err}"))
+            .collect();
+        eprintln!(
+            "klaw-sem: {}개 법령 후처리 실패 (표본 {}건): {}",
+            errors.len(),
+            sample.len(),
+            sample.join("; ")
+        );
+        std::process::exit(1);
+    }
 }
 
 fn main() {
@@ -532,6 +560,152 @@ mod tests {
         assert!(out_file.exists());
         let body = std::fs::read_to_string(&out_file).unwrap();
         assert!(body.contains("시험법"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_worker_does_not_commit_poisoned_cache_and_heals_existing_poison() {
+        let dir = std::env::temp_dir().join(format!("klaw_sem_cache_guard_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sem_dir = dir.join("sem");
+        std::fs::create_dir_all(&sem_dir).unwrap();
+
+        // 1) articles 필드가 숫자인 불량 법령: process_rows/sem_law 실패 시 sem/<id>.jsonl 이 생성되면 안 된다.
+        let bad_law = json!({
+            "id": "BAD001",
+            "name": "불량시험법",
+            "kind": "법률",
+            "sha256": "deadbeef",
+            "articles": "not_a_list"
+        });
+        let env = Env {
+            sem_dir: &sem_dir,
+            version: "vtest",
+            style: Style::Std,
+            chains: None,
+            knp: None,
+            ord_deleg: None,
+            rec: None,
+        };
+        let w_bad = sem::worker(&bad_law, &env);
+        assert!(w_bad.err.is_some(), "불량 법령은 오류가 반환되어야 함");
+        assert!(
+            !sem_dir.join("BAD001.jsonl").exists(),
+            "검증 실패 법령의 캐시가 디스크에 남으면 안 됨"
+        );
+
+        // 2) 기존에 잘못 기록된 오염 캐시("ir": [[{...}]])가 있을 때 폐기 후 정상 재분석되는지 검증
+        let good_law = json!({
+            "id": "GOOD001",
+            "name": "정상시험법",
+            "kind": "법률",
+            "sha256": "cafebabe",
+            "effective": "20260101",
+            "articles": [{
+                "code": 1000,
+                "title": "목적",
+                "text": "제1조(목적) 시장은 계획을 수립하여야 한다.",
+                "deleted": false,
+                "paras": []
+            }]
+        });
+        let sig = sem::law_input_sig(&good_law);
+        let poisoned_path = sem_dir.join("GOOD001.jsonl");
+        let poisoned_body = format!(
+            "{}\n{}\n",
+            json!({"_meta": true, "sha256": "cafebabe", "version": "vtest", "ast": sig}),
+            json!({
+                "law": "GOOD001",
+                "art": 1000,
+                "para": 0,
+                "item": 0,
+                "sub": 0,
+                "clause": 0,
+                "proviso": false,
+                "ok": true,
+                "readings": 1,
+                "ir": [[{"mod": "ITEM", "np": "오염"}]]
+            })
+        );
+        std::fs::write(&poisoned_path, poisoned_body).unwrap();
+
+        let w_healed = sem::worker(&good_law, &env);
+        assert!(w_healed.err.is_none(), "오염 캐시 폐기 후 재분석 성공해야 함: {:?}", w_healed.err);
+        assert!(!w_healed.cached, "오염 캐시는 캐시 히트로 치면 안 됨");
+        let healed_text = std::fs::read_to_string(&poisoned_path).unwrap();
+        assert!(
+            !healed_text.contains("[[{"),
+            "재기록된 캐시에는 이중 리스트가 없어야 함: {healed_text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cli_run_exits_nonzero_on_law_error() {
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().and_then(|d| d.parent()).map(|d| d.join("klaw-sem")));
+        let dir = std::env::temp_dir().join(format!("klaw_sem_cli_fail_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let laws_p = dir.join("laws.jsonl");
+        let out_dir = dir.join("out");
+        let pen_p = dir.join("penalty.jsonl");
+        let rep_p = dir.join("report.json");
+        std::fs::create_dir_all(out_dir.join("sem").join("_rec")).unwrap();
+        // 손상된 구버전 sem 캐시 및 구버전 _rec 캐시·색인이 남아 있어도 재분석 실패 시 모두 정리되고 rc=1 로 종료해야 한다.
+        std::fs::write(out_dir.join("sem").join("BADCLI.jsonl"), "{corrupt_stale_cache\n").unwrap();
+        let rec_ver_str = "[\"vtest\",\"rhash\",false]";
+        let rec_ver_p = klaw_rec::recpkl::ver_of(rec_ver_str).unwrap();
+        let stale_rec_p = klaw_rec::recpkl::rec_path(&out_dir.join("sem").join("_rec"), "BADCLI");
+        std::fs::write(&stale_rec_p, b"stale_rec_payload").unwrap();
+        let mut stale_idx = klaw_rec::recpkl::Index::load(&out_dir.join("sem").join("_rec_index.pkl"), &rec_ver_p);
+        stale_idx.map.insert(
+            "BADCLI".into(),
+            klaw_rec::recpkl::P::Tuple(vec![
+                klaw_rec::recpkl::P::Str("old_sha".into()),
+                klaw_rec::recpkl::P::Str("old_cs".into()),
+                klaw_rec::recpkl::P::Str("old_sig".into()),
+            ]),
+        );
+        stale_idx.save(&out_dir.join("sem").join("_rec_index.pkl")).unwrap();
+        let bad_law = json!({
+            "id": "BADCLI",
+            "name": "실패법",
+            "kind": "법률",
+            "sha256": "1234",
+            "articles": "not_a_list"
+        });
+        std::fs::write(&laws_p, format!("{bad_law}\n")).unwrap();
+        if let Some(bin) = exe.filter(|b| b.is_file()) {
+            let status = std::process::Command::new(bin)
+                .args([
+                    "run",
+                    "--laws",
+                    &laws_p.to_string_lossy(),
+                    "--out",
+                    &out_dir.to_string_lossy(),
+                    "--version",
+                    "vtest",
+                    "--rec-ver",
+                    rec_ver_str,
+                    "--penalty",
+                    &pen_p.to_string_lossy(),
+                    "--report",
+                    &rep_p.to_string_lossy(),
+                    "--jobs",
+                    "1",
+                ])
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(1), "법령 오류 발생 시 klaw-sem run 은 종료 코드 1 이어야 함");
+            assert!(!out_dir.join("sem").join("BADCLI.jsonl").exists());
+            assert!(!stale_rec_p.exists(), "실패 법령의 구버전 _rec 피클이 삭제되어야 함");
+            let reloaded_idx = klaw_rec::recpkl::Index::load(&out_dir.join("sem").join("_rec_index.pkl"), &rec_ver_p);
+            assert!(!reloaded_idx.map.contains_key("BADCLI"), "실패 법령이 _rec_index.pkl 에 남으면 안 됨");
+            let rep_v: Value = serde_json::from_str(&std::fs::read_to_string(&rep_p).unwrap()).unwrap();
+            assert_eq!(rep_v["errors"], json!(1));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

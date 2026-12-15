@@ -274,18 +274,36 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
     }
     let sig = law_input_sig(law);
     let mut cached = false;
-    let mut res = None;
+    let mut processed = None;
     if !vol {
-        res = read_cache(&path, law, env.version, &sig)?;
-        cached = res.is_some();
+        match read_cache(&path, law, env.version, &sig)? {
+            Some(cached_res) => {
+                match klaw_rec::process_rows(law, &cached_res, env.chains, env.knp, env.ord_deleg) {
+                    Ok(pair) => {
+                        cached = true;
+                        processed = Some(pair);
+                    }
+                    Err(_) => {
+                        // 검증 전에 잘못 기록된 오염 캐시는 폐기하고 재분석한다 (#490).
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+            None => {
+                // 버전·해시 불일치 또는 손상된 기존 캐시 파일이 재분석 실패 뒤에도 남지 않도록 미리 제거한다 (#490).
+                let _ = std::fs::remove_file(&path);
+            }
+        }
     }
-    let res = match res {
-        Some(r) => r,
+    let (st, recs) = match processed {
+        Some(pair) => pair,
         None => {
+            let sha = key(law, "sha256")?.clone();
             let res = sem_law(law)?;
+            let pair = klaw_rec::process_rows(law, &res, env.chains, env.knp, env.ord_deleg)?;
             let mut meta = Map::new();
             meta.insert("_meta".into(), Value::Bool(true));
-            meta.insert("sha256".into(), key(law, "sha256")?.clone());
+            meta.insert("sha256".into(), sha);
             meta.insert("version".into(), Value::String(env.version.into()));
             meta.insert("ast".into(), Value::String(sig));
             if vol {
@@ -293,22 +311,30 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
             }
             let mut tmp = path.clone().into_os_string();
             tmp.push(".tmp");
-            let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp).map_err(|e| format!("OSError: {e}"))?);
-            f.write_all(&pyjson::line(&Value::Object(meta), env.style)).map_err(|e| e.to_string())?;
-            let mut buf = Vec::with_capacity(512);
-            for r in &res {
-                buf.clear();
-                pyjson::write(&mut buf, r, env.style);
-                buf.push(b'\n');
-                f.write_all(&buf).map_err(|e| e.to_string())?;
+            let write_res = (|| -> R<()> {
+                let mut f = std::io::BufWriter::new(
+                    std::fs::File::create(&tmp).map_err(|e| format!("OSError: {e}"))?,
+                );
+                f.write_all(&pyjson::line(&Value::Object(meta), env.style))
+                    .map_err(|e| e.to_string())?;
+                let mut buf = Vec::with_capacity(512);
+                for r in &res {
+                    buf.clear();
+                    pyjson::write(&mut buf, r, env.style);
+                    buf.push(b'\n');
+                    f.write_all(&buf).map_err(|e| e.to_string())?;
+                }
+                f.into_inner().map_err(|e| e.to_string())?;
+                std::fs::rename(&tmp, &path).map_err(|e| format!("OSError: {e}"))?;
+                Ok(())
+            })();
+            if let Err(e) = write_res {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
             }
-            f.into_inner().map_err(|e| e.to_string())?;
-            std::fs::rename(&tmp, &path).map_err(|e| format!("OSError: {e}"))?;
-            res
+            pair
         }
     };
-    let (st, recs) = klaw_rec::process_rows(law, &res, env.chains, env.knp, env.ord_deleg)?;
-    drop(res);
     if let Some(r) = &env.rec {
         if r.todo.contains(&id) {
             let cs = klaw_rec::recpkl::ctx_sig(law, env.chains, env.ord_deleg)?;
@@ -323,6 +349,22 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
 pub fn worker(law: &Value, env: &Env) -> WorkOut {
     match work_inner(law, env) {
         Ok(w) => w,
-        Err(e) => WorkOut { st: None, shard_lines: vec![], typing: vec![], expired: [("norm", 0), ("qty", 0), ("def", 0), ("deadline", 0)], cached: false, err: Some(e) },
+        Err(e) => {
+            if let Ok(id_v) = key(law, "id") {
+                let id = klaw_rec::text::py_str(id_v);
+                let _ = std::fs::remove_file(env.sem_dir.join(format!("{id}.jsonl")));
+                if let Some(r) = &env.rec {
+                    let _ = std::fs::remove_file(klaw_rec::recpkl::rec_path(r.dir, &id));
+                }
+            }
+            WorkOut {
+                st: None,
+                shard_lines: vec![],
+                typing: vec![],
+                expired: [("norm", 0), ("qty", 0), ("def", 0), ("deadline", 0)],
+                cached: false,
+                err: Some(e),
+            }
+        }
     }
 }
