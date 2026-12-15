@@ -29,13 +29,11 @@ fn corpus_name(c: &str) -> &str {
         "law" | "law_admrul" => "법령·행정규칙",
         "ordin" => "자치법규",
         "admrul" => "행정규칙",
-        "detc" => "헌재결정례",
-        "decc" => "행정심판례",
-        "expc" => "법령해석례",
         "licbyl" => "별표·서식 목록",
-        "prec" => "판례",
-        "trty" => "조약",
-        other => other,
+        other => {
+            let k = klaw_xml::kdocs::kind_name(other);
+            if !k.is_empty() { k } else { other }
+        }
     }
 }
 

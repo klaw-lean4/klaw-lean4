@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const DOCS: &[&str] = &["detc", "prec", "expc", "decc", "trty", "licbyl"];
+const DOCS: &[&str] = klaw_xml::kdocs::KINDS;
 
 fn is_abs_path_boundary(prev: Option<char>, rest_after_slash: &str) -> bool {
     match prev {
