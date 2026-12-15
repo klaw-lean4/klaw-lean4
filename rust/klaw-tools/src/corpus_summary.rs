@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-const DOCS: &[&str] = &["detc", "prec", "expc", "decc", "trty", "licbyl"];
+const DOCS: &[&str] = klaw_xml::kdocs::KINDS;
 
 fn abs_path_rx() -> &'static Regex {
     static RX: OnceLock<Regex> = OnceLock::new();

@@ -975,7 +975,7 @@ impl Checker {
         let src = &self.laws[si];
         let k = src.doc.as_deref()?;
         let dst = &self.laws[di];
-        if matches!(k, "detc" | "prec" | "expc" | "decc") {
+        if klaw_xml::kdocs::is_case_kind(k) {
             if src.old_version {
                 return Some("oldVersion".into());
             }
@@ -991,8 +991,14 @@ impl Checker {
                 return Some(d.into());
             }
         }
-        if k == "licbyl" && r.get("bare").is_some_and(truthy) {
+        if klaw_xml::kdocs::is_annex_kind(k) && r.get("bare").is_some_and(truthy) {
             return Some("bareArticle".into());
+        }
+        if k == "eflaw_history" && src.old_version {
+            return Some("oldVersion".into());
+        }
+        if klaw_xml::kdocs::is_aux_kind(k) {
+            return Some("auxDoc".into());
         }
         if k == "trty" {
             if dst.id != src.id {
@@ -1012,7 +1018,11 @@ impl Checker {
     pub fn duplicate_faults(&self) -> R<Vec<Obj>> {
         let mut out = Vec::new();
         for l in &self.laws {
-            if l.context || l.doc.as_deref() == Some("licbyl") {
+            if l.context
+                || l.doc
+                    .as_deref()
+                    .is_some_and(|k| klaw_xml::kdocs::is_annex_kind(k) || klaw_xml::kdocs::is_aux_kind(k))
+            {
                 continue;
             }
             for (code, arr) in self.idx(&l.id).unwrap() {
@@ -1944,5 +1954,69 @@ mod tests {
         assert_eq!(&m[1], "3");
         assert_eq!(m.get(2).unwrap().as_str(), "2");
         assert!(detc_rulings().iter().any(|(k, r)| *k == "위헌" && r.is_match("헌법에 위반된다.").unwrap()));
+    }
+
+    #[test]
+    fn doc_unverifiable_covers_expanded_kdocs_categories() {
+        let mk_law = |id: &str, doc: Option<&str>, doc_date: &str, old_version: bool, eff: &str| Law {
+            id: id.into(),
+            name: id.into(),
+            context: false,
+            leff: String::new(),
+            have: HashSet::new(),
+            arts: IndexMap::new(),
+            add: None,
+            signals: vec![],
+            periods: vec![],
+            expiries: vec![],
+            base_date: String::new(),
+            doc: doc.map(str::to_string),
+            doc_date: doc_date.into(),
+            old_version,
+            eff_digits: eff.into(),
+        };
+        let ck = Checker {
+            laws: vec![
+                mk_law("DST", None, "", false, "20260101"),
+                mk_law("CGM1", Some("mojCgmExpc"), "20200101", false, ""),
+                mk_law("ACR1", Some("acr"), "20250101", true, ""),
+                mk_law("HIST1", Some("eflaw_history"), "20100101", true, ""),
+                mk_law("ELAW1", Some("elaw"), "", false, ""),
+                mk_law("DEL1", Some("delHst"), "", false, ""),
+                mk_law("BYL1", Some("admbyl"), "", false, ""),
+            ],
+            byid: [
+                ("DST", 0), ("CGM1", 1), ("ACR1", 2), ("HIST1", 3), ("ELAW1", 4), ("DEL1", 5), ("BYL1", 6),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+            byname: HashMap::new(),
+            date: String::new(),
+        };
+        let mut r = Obj::new();
+        let w = Want {
+            para: Code::S(0),
+            item: Code::S(0),
+            mok: Code::S(0),
+        };
+        r.insert("src".into(), Value::String("CGM1".into()));
+        assert_eq!(ck.doc_unverifiable(&r, 0, &w).as_deref(), Some("versionUnknown"));
+
+        r.insert("src".into(), Value::String("ACR1".into()));
+        assert_eq!(ck.doc_unverifiable(&r, 0, &w).as_deref(), Some("oldVersion"));
+
+        r.insert("src".into(), Value::String("HIST1".into()));
+        assert_eq!(ck.doc_unverifiable(&r, 0, &w).as_deref(), Some("oldVersion"));
+
+        r.insert("src".into(), Value::String("ELAW1".into()));
+        assert_eq!(ck.doc_unverifiable(&r, 0, &w).as_deref(), Some("auxDoc"));
+
+        r.insert("src".into(), Value::String("DEL1".into()));
+        assert_eq!(ck.doc_unverifiable(&r, 0, &w).as_deref(), Some("auxDoc"));
+
+        r.insert("src".into(), Value::String("BYL1".into()));
+        r.insert("bare".into(), Value::Bool(true));
+        assert_eq!(ck.doc_unverifiable(&r, 0, &w).as_deref(), Some("bareArticle"));
     }
 }

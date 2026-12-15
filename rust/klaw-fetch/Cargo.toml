@@ -24,3 +24,6 @@ serde_json = "1"
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "signal"] }
 url = "2"
+
+[dev-dependencies]
+klaw-xml = { path = "../klaw-xml" }

@@ -147,7 +147,7 @@ pub struct Norm {
 }
 
 fn is_case_doc(doc: &str) -> bool {
-    matches!(doc, "detc" | "prec" | "expc" | "decc")
+    klaw_xml::kdocs::is_case_kind(doc)
 }
 
 fn doc_scope(a: &Norm, b: &Norm) -> Option<&'static str> {
