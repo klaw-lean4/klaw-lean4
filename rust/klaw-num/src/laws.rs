@@ -214,8 +214,16 @@ re!(kind_code, r"C\d{4}");
 /// ksemcheck.level_of
 pub fn level_of(kind: Option<&str>, name: &str) -> i64 {
     let k = kind.unwrap_or("");
-    if kind_code().is_full(k) {
-        return if k == "C0001" { 5 } else { 6 };
+    let kt = k.trim();
+    if kind_code().is_full(kt) {
+        return if kt == "C0001" { 5 } else { 6 };
+    }
+    if matches!(kt, "학칙" | "학교규정" | "학교규칙" | "규정" | "내규" | "세칙" | "요령")
+        || kt.starts_with("학교")
+        || kt.contains("공단")
+        || kt.contains("공공기관")
+    {
+        return 4;
     }
     if let Some(kind) = kind {
         if let Some((_, v)) = LEVEL.iter().find(|(n, _)| *n == kind) {
@@ -243,3 +251,16 @@ pub fn level_of(kind: Option<&str>, name: &str) -> i64 {
 }
 
 pub fn _unused(_: &Re) {}
+
+#[cfg(test)]
+mod level_tests {
+    use super::level_of;
+
+    #[test]
+    fn school_and_public_rules_map_to_level_4() {
+        assert_eq!(level_of(Some("학교규정"), "학칙"), 4);
+        assert_eq!(level_of(Some("학교규칙"), "대학원 시행규칙"), 4);
+        assert_eq!(level_of(Some("공단규정"), "인사규정"), 4);
+        assert_eq!(level_of(Some("법률"), "민법"), 1);
+    }
+}

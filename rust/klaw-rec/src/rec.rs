@@ -218,9 +218,21 @@ pub struct Ctx {
     pub ord_deleg: Option<std::sync::Arc<OrdDeleg>>,
 }
 
+fn is_active_statute_doc(doc: &str) -> bool {
+    matches!(
+        klaw_xml::kdocs::category_of(doc),
+        Some(klaw_xml::kdocs::DocCategory::Statute)
+    ) && doc != "eflaw_history"
+}
+
 pub fn law_ctx(l: &Value, chains: Option<&serde_json::Map<String, Value>>, ord_deleg: Option<&std::sync::Arc<OrdDeleg>>) -> R<Ctx> {
-    if truthy(l.get("doc")) {
-        let doc = as_s(req(l, "doc")?)?.to_string();
+    let doc_name = if truthy(l.get("doc")) {
+        as_s(req(l, "doc")?)?.to_string()
+    } else {
+        String::new()
+    };
+    if !doc_name.is_empty() && !is_active_statute_doc(&doc_name) {
+        let doc = doc_name;
         let fam = if truthy(l.get("fam")) {
             py_str(req(l, "fam")?)
         } else {
@@ -252,17 +264,24 @@ pub fn law_ctx(l: &Value, chains: Option<&serde_json::Map<String, Value>>, ord_d
         }
     }
     let name = as_s(req(l, "name")?)?;
-    let mut fam = family_key(name);
-    if truthy(l.get("org")) {
+    let mut fam = if truthy(l.get("fam")) {
+        py_str(req(l, "fam")?)
+    } else {
+        family_key(name)
+    };
+    if truthy(l.get("org")) && !fam.contains('@') {
         fam = format!("{fam}@{}", as_s(req(l, "org")?)?);
     }
     let kind = req(l, "kind")?;
-    let level = level_of(kind.as_str(), Some(name));
+    let level = l
+        .get("level")
+        .and_then(|v| v.as_i64())
+        .unwrap_or_else(|| level_of(kind.as_str(), Some(name)));
     let id = py_str(req(l, "id")?);
     let chain = chains.and_then(|c| c.get(&id)).cloned().filter(|v| !v.is_null());
     let expired = parse_expired(l.get("expired"));
     let od = if level >= 5 { ord_deleg.cloned() } else { None };
-    Ok(Ctx { fam, level, skip_arts: skip, chain, expired, doc: String::new(), case_atom: None, fams: None, ord_deleg: od })
+    Ok(Ctx { fam, level, skip_arts: skip, chain, expired, doc: doc_name, case_atom: None, fams: None, ord_deleg: od })
 }
 
 /// 명사구 층(`knp.analyze`)의 결과 가운데 law_records 가 쓰는 것. keys 는 `sorted({np_key(x) for x in readings})`.
@@ -1034,7 +1053,7 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
                 }
                 norms.push(Value::Object(o));
             }
-            let doc = matches!(lv, 8..=12) || !ctx.doc.is_empty();
+            let doc = matches!(lv, 8..=12) || (!ctx.doc.is_empty() && !is_active_statute_doc(&ctx.doc));
             if ri == 0 && !doc && lv >= 5 && ["OBL", "PROH", "NOPOWER"].contains(&mds) && !ctx.skip_arts.contains(&art) {
                 let addr = local_addr(&subj);
                 let abasis = all_refs.get(&art).map_or(false, |rs| local_basis(rs, lv, org));

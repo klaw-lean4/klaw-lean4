@@ -314,6 +314,14 @@ pub fn level_of(kind: Option<&str>, name: Option<&str>) -> i64 {
     if cs.len() == 5 && cs[0] == 'C' && cs[1..].iter().all(|&c| klaw_xml::py::is_decimal(c)) {
         return if kd == "C0001" { 5 } else { 6 };
     }
+    let kt = kd.trim();
+    if matches!(kt, "학칙" | "학교규정" | "학교규칙" | "규정" | "내규" | "세칙" | "요령")
+        || kt.starts_with("학교")
+        || kt.contains("공단")
+        || kt.contains("공공기관")
+    {
+        return 4;
+    }
     if let Some(k) = kind {
         if let Some(v) = level_get(k) {
             return v;

@@ -712,7 +712,11 @@ fn level_of(kind: &str, name: &str) -> i64 {
     if cs.len() == 5 && cs[0] == 'C' && cs[1..].iter().all(|&c| crate::py::is_decimal(c)) {
         return if kd == "C0001" { 5 } else { 6 };
     }
-    if matches!(kd, "학칙" | "학교규정" | "학교규칙") || kd.starts_with("학교") || kd.contains("공단") || kd.contains("공공기관") {
+    if matches!(kd, "학칙" | "학교규정" | "학교규칙" | "규정" | "내규" | "세칙" | "요령")
+        || kd.starts_with("학교")
+        || kd.contains("공단")
+        || kd.contains("공공기관")
+    {
         return 4;
     }
     for &(k, lv) in LEVEL_TABLE {
@@ -1430,13 +1434,17 @@ fn parse_annex(doc: &str, root: Node, path: &str, sha: String) -> Option<Law> {
     law.name = format!("{name} 별표·서식");
     law.kind = kind;
     law.effective = eff.clone();
+    let mut fk = family_key(&name);
+    if !org.is_empty() {
+        fk = format!("{fk}@{org}");
+    }
     law.org = org;
     law.articles = arts;
     law.doc_date = Some(eff);
     law.old_version = Some(false);
     law.own_name = Some(name.clone());
     law.level = Some(lv);
-    law.fam = Some(family_key(&name));
+    law.fam = Some(fk);
     law.doc_stats = Some(st);
     Some(law)
 }
@@ -1476,7 +1484,10 @@ fn parse_statute_doc(doc: &str, path: &str) -> Result<Option<Law>, String> {
     }
     let dt = doc_date(&law.effective);
     let lv = level_of(&law.kind, &law.name);
-    let fk = family_key(&law.name);
+    let mut fk = family_key(&law.name);
+    if !law.org.is_empty() {
+        fk = format!("{fk}@{}", law.org);
+    }
     let mut st = BTreeMap::new();
     st.insert("articles".to_string(), law.articles.len() as i64);
     law.doc = Some(doc.to_string());
