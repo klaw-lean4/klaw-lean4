@@ -179,7 +179,7 @@ pub fn sync_snapshot(src_dir: &Path, dst_dir: &Path, use_rsync: bool) -> (bool, 
         return (false, String::new(), String::new());
     }
 
-    let did_rsync = if use_rsync {
+    let did_rsync = if use_rsync && !cfg!(windows) {
         Command::new("rsync")
             .args([
                 "-az",

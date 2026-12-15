@@ -4,7 +4,6 @@ use crate::cas::{PutResponse, ResultBuffer, pack_result_dir};
 use crate::coordinator::{Coordinator, Job};
 use crate::gpu_batch::{GpuBatchKind, GpuWorkerTelemetry, pack_gpu_batch_archive};
 use crate::pinning::{InputPin, is_syncing};
-use std::ffi::CString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -67,16 +66,7 @@ impl AdmissionPolicy {
 }
 
 pub fn disk_free_gb(path: &Path) -> f64 {
-    let Ok(cpath) = CString::new(path.to_string_lossy().as_bytes()) else {
-        return 0.0;
-    };
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) };
-    if rc != 0 {
-        return 0.0;
-    }
-    let avail = (stat.f_bavail as f64) * (stat.f_frsize as f64);
-    avail / (1024.0 * 1024.0 * 1024.0)
+    crate::sys::disk_free_gb(path)
 }
 
 #[derive(Clone, Debug)]

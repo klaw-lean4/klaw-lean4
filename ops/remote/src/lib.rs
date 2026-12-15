@@ -11,4 +11,5 @@ pub mod coordinator;
 pub mod dispatch;
 pub mod gpu_batch;
 pub mod pinning;
+pub mod sys;
 pub mod worker;

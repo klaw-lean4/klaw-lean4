@@ -322,6 +322,7 @@ pub fn unpack_result_bytes_with_limits(
                         Ok(0) => break,
                         Ok(n) => n,
                         Err(e) => {
+                            drop(out);
                             let _ = fs::remove_file(&target);
                             return Err(e.to_string());
                         }
@@ -329,14 +330,17 @@ pub fn unpack_result_bytes_with_limits(
                     entry_read = entry_read.saturating_add(n as u64);
                     total_unpacked = total_unpacked.saturating_add(n as u64);
                     if entry_read > max_entry_bytes {
+                        drop(out);
                         let _ = fs::remove_file(&target);
                         return Err(format!("archive entry exceeds size limit: > {max_entry_bytes}"));
                     }
                     if total_unpacked > max_total_bytes {
+                        drop(out);
                         let _ = fs::remove_file(&target);
                         return Err(format!("archive unpacked size exceeds limit: > {max_total_bytes}"));
                     }
                     if let Err(e) = out.write_all(&chunk[..n]) {
+                        drop(out);
                         let _ = fs::remove_file(&target);
                         return Err(e.to_string());
                     }
