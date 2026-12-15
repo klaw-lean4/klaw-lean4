@@ -155,6 +155,8 @@ pub fn extract_url_param(raw_url: &str, key: &str) -> Option<String> {
         Url::parse(trimmed).ok()?
     } else if trimmed.starts_with('/') {
         Url::parse(&format!("http://www.law.go.kr{trimmed}")).ok()?
+    } else if trimmed.contains('?') {
+        Url::parse(&format!("http://www.law.go.kr/{trimmed}")).ok()?
     } else {
         Url::parse(&format!("http://www.law.go.kr/?{trimmed}")).ok()?
     };
@@ -347,13 +349,20 @@ pub fn redact_oc(s: &str) -> String {
             && bytes[i].eq_ignore_ascii_case(&b'o')
             && bytes[i + 1].eq_ignore_ascii_case(&b'c')
             && bytes[i + 2] == b'='
-            && (i == 0 || matches!(bytes[i - 1], b'?' | b'&' | b' ' | b'\t' | b'"' | b'\'' | b'('));
+            && (i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b'?' | b'&' | b';' | b' ' | b'\t' | b'"' | b'\'' | b'('
+                ));
         if is_oc {
             out.push_str(&s[i..i + 3]);
             out.push_str("***");
             i += 3;
             while i < bytes.len()
-                && !matches!(bytes[i], b'&' | b' ' | b'"' | b'\'' | b')' | b'\n' | b'\r')
+                && !matches!(
+                    bytes[i],
+                    b'&' | b'#' | b';' | b',' | b' ' | b'"' | b'\'' | b')' | b'\n' | b'\r'
+                )
             {
                 i += 1;
             }
@@ -465,5 +474,27 @@ mod tests {
         let red_lower = redact_oc(lower);
         assert!(!red_lower.contains("another_secret"));
         assert!(red_lower.contains("oc=***&target=law"));
+
+        let escaped = "https://www.law.go.kr/DRF/lawService.do?target=law&amp;OC=xml_secret&amp;type=XML";
+        let red_escaped = redact_oc(escaped);
+        assert!(!red_escaped.contains("xml_secret"));
+        assert!(red_escaped.contains("&amp;OC=***&amp;type=XML"));
+
+        let frag = "https://www.law.go.kr/DRF/lawService.do?OC=frag_secret#section";
+        let red_frag = redact_oc(frag);
+        assert!(!red_frag.contains("frag_secret"));
+        assert!(red_frag.ends_with("OC=***#section"));
+    }
+
+    #[test]
+    fn extract_url_param_handles_relative_path_without_leading_slash() {
+        assert_eq!(
+            extract_url_param("DRF/lawService.do?MST=12345&target=law", "MST").as_deref(),
+            Some("12345")
+        );
+        assert_eq!(
+            extract_url_param("MST=98765&target=law", "MST").as_deref(),
+            Some("98765")
+        );
     }
 }

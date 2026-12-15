@@ -11,7 +11,7 @@ use crate::kterm;
 use crate::lexer::{lex_refs, PRED_RX};
 use crate::py::{split_ws, V};
 
-pub const NUM_TERMINALS: usize = 17;
+pub const NUM_TERMINALS: usize = 20;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -141,6 +141,14 @@ pub fn compute_lattice_term_mask(surface: &str) -> u32 {
             if let Some(&sid) = TABLES.sym_id.get(tag) {
                 if sid < NUM_TERMINALS {
                     mask |= 1u32 << sid;
+                }
+            }
+            // 과/와(CONJN)는 후행 비교·관계·동반어에 따라 COM 으로 전환될 수 있으므로(#442) 보수적으로 함께 세팅한다.
+            if tag == "CONJN" {
+                if let Some(&sid) = TABLES.sym_id.get("COM") {
+                    if sid < NUM_TERMINALS {
+                        mask |= 1u32 << sid;
+                    }
                 }
             }
         }
@@ -317,6 +325,11 @@ mod tests {
     #[test]
     fn provenance12_layout_is_12_bytes_and_roundtrips_le_bytes() {
         assert_eq!(std::mem::size_of::<Provenance12>(), 12);
+        assert_eq!(
+            TABLES.grammar.nonterm.trailing_zeros() as usize,
+            NUM_TERMINALS,
+            "NUM_TERMINALS must match grammar terminal count"
+        );
         let p = Provenance12::pack(0x1_55aa, true, false, true, false, 0, 21, 1, 0);
         let dec = Provenance12::from_le_bytes(p.to_le_bytes());
         assert_eq!(dec, p);

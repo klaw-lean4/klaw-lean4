@@ -4,8 +4,8 @@ order: 17
 lang: en
 title: Running It Yourself
 summary: Prerequisites (Python 3.12+, Lean 4 v4.35.0), full builds with all-source XML audits, targeted builds, check.sh, sample builds, granularity/fidelity/roundtrip measurements, dual-linker cross-checks, review cards, and guide maintenance.
-updated: 2026-12-12
-basis_commit: c39784ce8bf4
+updated: 2026-12-15
+basis_commit: 624477f93a0c
 sources:
   - README.md
   - scripts/check.sh
@@ -13,7 +13,7 @@ sources:
   - tests/test_check_runner.sh
   - rust/klaw-build/src/main.rs
   - rust/klaw-audit/src/main.rs
-  - scripts/render_review.py
+  - rust/klaw-tools/src/render_review.rs
   - rust/klaw-tools/src/guide_check.rs
   - rust/klaw-tools/src/guide_build.rs
 keywords:
@@ -57,8 +57,8 @@ Each Python suite reports its exit status and duration; check phases are timed, 
 ```bash
 python3 ksem/granularity.py /tmp/kx
 python3 ksem/roundtrip.py /tmp/kx
-python3 scripts/render_review.py --build /tmp/kx --out /tmp/kx/REVIEW_CARDS.md
-python3 scripts/render_review.py --diff /tmp/old /tmp/kx --out /tmp/diff.md
+rust/target/release/klaw-tools render-review --build /tmp/kx --out /tmp/kx/REVIEW_CARDS.md
+rust/target/release/klaw-tools render-review --diff /tmp/old /tmp/kx --out /tmp/diff.md
 
 # Independent front-end (compiler/) + cross-validation report
 python3 compiler/build.py --snapshot /tmp/snap --out /tmp/fe --jobs 4
@@ -79,11 +79,11 @@ python3 ksem/kbuild.py slice --base /tmp/full/law --target "개인정보 보호�
 ## 4. Maintaining and Rebuilding This Guide
 
 ```bash
-python3 scripts/guide_check.py --affected    # find chapters affected since origin/develop
-python3 scripts/guide_check.py --write       # regenerate index.json and README TOC
-python3 scripts/guide_build.py               # build ko & en PDFs in docs/guide/pdf/
-python3 scripts/guide_check.py               # check format, language pairs, and index (freshness is a warning)
-python3 scripts/guide_check.py --check-pdf   # check PDF source hashes
+rust/target/release/klaw-tools guide-check --affected    # find chapters affected since origin/develop
+rust/target/release/klaw-tools guide-check --write       # regenerate index.json and README TOC
+rust/target/release/klaw-tools guide-build               # build ko & en PDFs in docs/guide/pdf/
+rust/target/release/klaw-tools guide-check               # check format, language pairs, and index (freshness is a warning)
+rust/target/release/klaw-tools guide-check --check-pdf   # check PDF source hashes
 ```
 
 Use `--strict` only when freshness warnings should fail the check.

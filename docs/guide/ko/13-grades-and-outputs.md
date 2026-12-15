@@ -4,15 +4,15 @@ order: 13
 lang: ko
 title: 등급과 출력 파일 읽는 법
 summary: 발견 등급 A·B·C·M, 파이프라인·전체/부분 빌드와 원문 유형별 XML 감사의 출력 파일, 과태료 행별 근거 정보, 검토 카드와 원문 대조 검토 흐름을 설명합니다.
-updated: 2026-12-12
-basis_commit: c39784ce8bf4
+updated: 2026-12-15
+basis_commit: 624477f93a0c
 sources:
   - docs/REVIEW.md
   - rust/klaw-build/src/main.rs
   - rust/klaw-tables/src/kdeleg.rs
   - rust/klaw-audit/src/main.rs
   - rust/klaw-norm/src/main.rs
-  - scripts/render_review.py
+  - rust/klaw-tools/src/render_review.rs
 keywords:
   - 등급
   - 출력 파일
@@ -76,14 +76,14 @@ keywords:
 
 `compiler/`와 함께 돌렸을 때 `ksem/merge_report.py`가 만드는 교차 검증 보고서 `REPORT.md`도 있습니다.
 
-## 3. 검토 카드와 스냅샷 차이 보고서 (`scripts/render_review.py`)
+## 3. 검토 카드와 스냅샷 차이 보고서 (`klaw-tools render-review`)
 
-JSONL 파일은 기계가 읽기 좋지만 사람이 훑어보기 어렵습니다. `scripts/render_review.py`가 사람이 읽기 좋은 마크다운 보고서를 만들어 줍니다.
+JSONL 파일은 기계가 읽기 좋지만 사람이 훑어보기 어렵습니다. `klaw-tools render-review`가 사람이 읽기 좋은 마크다운 보고서를 만들어 줍니다.
 
 ### 검토 카드 만들기
 
 ```bash
-python3 scripts/render_review.py --build <출력> --out <출력>/REVIEW_CARDS.md
+rust/target/release/klaw-tools render-review --build <출력> --out <출력>/REVIEW_CARDS.md
 ```
 
 이 스크립트는 다섯 가지 파일(`faults.jsonl`, `conflicts.jsonl`, `quantity_conflicts.jsonl`, `definition_conflicts.jsonl`, `fines.jsonl`)에서 발견을 모아 다음을 자동으로 붙입니다.
@@ -96,7 +96,7 @@ python3 scripts/render_review.py --build <출력> --out <출력>/REVIEW_CARDS.md
 ### 두 실행 사이의 차이 보기
 
 ```bash
-python3 scripts/render_review.py --diff <이전_출력> <새_출력> --out diff.md
+rust/target/release/klaw-tools render-review --diff <이전_출력> <새_출력> --out diff.md
 ```
 
 코드나 법령 스냅샷을 바꾼 뒤 다시 돌렸을 때, 새로 생긴 발견과 사라진 발견이 무엇인지 비교해 줍니다. 오탐을 줄이는 작업을 할 때 필수 도구입니다.
@@ -121,5 +121,5 @@ python3 scripts/render_review.py --diff <이전_출력> <새_출력> --out diff.
 
 - A는 구조 결함(커널 확인), B는 모든 상황 충돌(커널 확인), C는 증인 충돌 또는 휴리스틱 짝짓기, M은 증명 없는 기계적 신호입니다.
 - M 등급은 이슈로 올리지 않고 보고서에만 둡니다.
-- `scripts/render_review.py`로 JSONL을 사람이 읽기 좋은 검토 카드와 차이 보고서로 바꿉니다.
+- `klaw-tools render-review`로 JSONL을 사람이 읽기 좋은 검토 카드와 차이 보고서로 바꿉니다.
 - Lean을 몰라도 원문 대조 검토에 참여할 수 있으며, 검토는 "번역이 원문과 맞는가"만 확인합니다.
