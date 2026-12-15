@@ -368,10 +368,11 @@ fn cmd_run(o: HashMap<String, String>) {
         f.flush().unwrap();
     }
     let t_sem = t0.elapsed().as_secs_f64();
-    // 레코드 캐시 색인: 다시 분석해 성공한 volatile 아닌 법령만 넣는다(run_sem 의 new_index)
+    // 레코드 캐시 색인: 다시 분석해 성공한 volatile 아닌 법령만 넣고, 실패한 법령의 구버전 레코드 캐시·색인은 즉시 제거한다 (#490)
     if let (true, Some(mut idx)) = (writing_rec, rec_index.take()) {
         let mut dirty = false;
         for lid in rec_drop.drain(..) {
+            let _ = std::fs::remove_file(klaw_rec::recpkl::rec_path(&rec_dir, &lid));
             if idx.map.shift_remove(&lid).is_some() {
                 dirty = true;
             }
@@ -379,6 +380,17 @@ fn cmd_run(o: HashMap<String, String>) {
         for (lid, (sha, cs, sig)) in rec_meta.drain() {
             if !errors.contains_key(&lid) {
                 idx.map.insert(lid, klaw_rec::recpkl::P::Tuple(vec![sha, cs, sig]));
+                dirty = true;
+            } else {
+                let _ = std::fs::remove_file(klaw_rec::recpkl::rec_path(&rec_dir, &lid));
+                if idx.map.shift_remove(&lid).is_some() {
+                    dirty = true;
+                }
+            }
+        }
+        for lid in errors.keys() {
+            let _ = std::fs::remove_file(klaw_rec::recpkl::rec_path(&rec_dir, lid));
+            if idx.map.shift_remove(lid).is_some() {
                 dirty = true;
             }
         }
@@ -640,9 +652,23 @@ mod tests {
         let out_dir = dir.join("out");
         let pen_p = dir.join("penalty.jsonl");
         let rep_p = dir.join("report.json");
-        std::fs::create_dir_all(out_dir.join("sem")).unwrap();
-        // 손상된 구버전 캐시가 남아 있어도 재분석 실패 시 삭제되고 run_penalty 크래시(rc=2) 없이 rc=1 로 종료해야 한다.
+        std::fs::create_dir_all(out_dir.join("sem").join("_rec")).unwrap();
+        // 손상된 구버전 sem 캐시 및 구버전 _rec 캐시·색인이 남아 있어도 재분석 실패 시 모두 정리되고 rc=1 로 종료해야 한다.
         std::fs::write(out_dir.join("sem").join("BADCLI.jsonl"), "{corrupt_stale_cache\n").unwrap();
+        let rec_ver_str = "[\"vtest\",\"rhash\",false]";
+        let rec_ver_p = klaw_rec::recpkl::ver_of(rec_ver_str).unwrap();
+        let stale_rec_p = klaw_rec::recpkl::rec_path(&out_dir.join("sem").join("_rec"), "BADCLI");
+        std::fs::write(&stale_rec_p, b"stale_rec_payload").unwrap();
+        let mut stale_idx = klaw_rec::recpkl::Index::load(&out_dir.join("sem").join("_rec_index.pkl"), &rec_ver_p);
+        stale_idx.map.insert(
+            "BADCLI".into(),
+            klaw_rec::recpkl::P::Tuple(vec![
+                klaw_rec::recpkl::P::Str("old_sha".into()),
+                klaw_rec::recpkl::P::Str("old_cs".into()),
+                klaw_rec::recpkl::P::Str("old_sig".into()),
+            ]),
+        );
+        stale_idx.save(&out_dir.join("sem").join("_rec_index.pkl")).unwrap();
         let bad_law = json!({
             "id": "BADCLI",
             "name": "실패법",
@@ -661,6 +687,8 @@ mod tests {
                     &out_dir.to_string_lossy(),
                     "--version",
                     "vtest",
+                    "--rec-ver",
+                    rec_ver_str,
                     "--penalty",
                     &pen_p.to_string_lossy(),
                     "--report",
@@ -672,6 +700,9 @@ mod tests {
                 .unwrap();
             assert_eq!(status.code(), Some(1), "법령 오류 발생 시 klaw-sem run 은 종료 코드 1 이어야 함");
             assert!(!out_dir.join("sem").join("BADCLI.jsonl").exists());
+            assert!(!stale_rec_p.exists(), "실패 법령의 구버전 _rec 피클이 삭제되어야 함");
+            let reloaded_idx = klaw_rec::recpkl::Index::load(&out_dir.join("sem").join("_rec_index.pkl"), &rec_ver_p);
+            assert!(!reloaded_idx.map.contains_key("BADCLI"), "실패 법령이 _rec_index.pkl 에 남으면 안 됨");
             let rep_v: Value = serde_json::from_str(&std::fs::read_to_string(&rep_p).unwrap()).unwrap();
             assert_eq!(rep_v["errors"], json!(1));
         }

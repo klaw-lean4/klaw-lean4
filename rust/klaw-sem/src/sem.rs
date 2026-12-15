@@ -349,6 +349,22 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
 pub fn worker(law: &Value, env: &Env) -> WorkOut {
     match work_inner(law, env) {
         Ok(w) => w,
-        Err(e) => WorkOut { st: None, shard_lines: vec![], typing: vec![], expired: [("norm", 0), ("qty", 0), ("def", 0), ("deadline", 0)], cached: false, err: Some(e) },
+        Err(e) => {
+            if let Ok(id_v) = key(law, "id") {
+                let id = klaw_rec::text::py_str(id_v);
+                let _ = std::fs::remove_file(env.sem_dir.join(format!("{id}.jsonl")));
+                if let Some(r) = &env.rec {
+                    let _ = std::fs::remove_file(klaw_rec::recpkl::rec_path(r.dir, &id));
+                }
+            }
+            WorkOut {
+                st: None,
+                shard_lines: vec![],
+                typing: vec![],
+                expired: [("norm", 0), ("qty", 0), ("def", 0), ("deadline", 0)],
+                cached: false,
+                err: Some(e),
+            }
+        }
     }
 }
