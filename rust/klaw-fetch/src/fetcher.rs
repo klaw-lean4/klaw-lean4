@@ -1,5 +1,9 @@
+use crate::nts::{
+    extract_dcm_id, make_nts_client, scrape_cgm_expc_one, scrape_prec_one, CgmMeta, EvtInfo,
+    NtsEndpointConfig, RETRY_BACKOFF_SECS, STATUS_EMPTY, STATUS_NO_DCM_ID, STATUS_OK,
+};
 use crate::rate::RateLimiter;
-use crate::targets::{KeyField, TargetMode, TargetSpec};
+use crate::targets::{KeyField, NtsMode, TargetMode, TargetSpec};
 use crate::xml_util::{parse_list_page, redact_oc, validate_xml, CatalogItem, XmlVerdict};
 use anyhow::{anyhow, Context, Result};
 use chrono::Local;
@@ -30,6 +34,13 @@ pub struct FetchConfig {
     pub workers: usize,
     pub limit: usize,
     pub list_only_override: bool,
+    pub include_nts: bool,
+    pub nts_rps: f64,
+    pub nts_workers: usize,
+    pub nts_max_consecutive_fails: usize,
+    pub nts_limit: usize,
+    pub nts_staging: Option<PathBuf>,
+    pub nts_endpoints: NtsEndpointConfig,
 }
 
 #[derive(Debug, Serialize)]
@@ -473,6 +484,11 @@ fn load_derived_items(
             kind: src.kind,
             eff: src.eff,
             source: None,
+            detail_link: None,
+            org_name: None,
+            org_code: None,
+            evt_kind: None,
+            evt_kind_code: None,
         });
         if limit > 0 && items.len() >= limit {
             break;
@@ -568,7 +584,8 @@ pub async fn run_target(
 
     write_catalog(&out_dir, &items)?;
 
-    if matches!(spec.mode, TargetMode::ListOnly) || cfg.list_only_override {
+    let is_nts_cgm = cfg.include_nts && matches!(spec.nts_mode, NtsMode::CgmExpcBody { .. });
+    if (matches!(spec.mode, TargetMode::ListOnly) && !is_nts_cgm) || cfg.list_only_override {
         status
             .update(
                 spec.dir_name,
@@ -604,10 +621,25 @@ pub async fn run_target(
         .unwrap_or_default();
 
     let mut to_fetch = Vec::new();
+    let mut nts_to_fetch = Vec::new();
     let mut cached_count = 0usize;
     let mut reused_count = 0usize;
+    let mut nts_reused_staging = 0usize;
     let mut skipped_source = 0usize;
     let mut skipped_unavail = 0usize;
+
+    let find_staged = |serial: &str| -> Option<PathBuf> {
+        let root = cfg.nts_staging.as_ref()?;
+        let p1 = root.join(spec.dir_name).join("body").join(format!("{serial}.xml"));
+        if std::fs::metadata(&p1).map(|m| m.len() >= 200).unwrap_or(false) {
+            return Some(p1);
+        }
+        let p2 = root.join(format!("{serial}.xml"));
+        if std::fs::metadata(&p2).map(|m| m.len() >= 200).unwrap_or(false) {
+            return Some(p2);
+        }
+        None
+    };
 
     for it in &items {
         let dst = body_dir.join(format!("{}.xml", it.serial));
@@ -615,7 +647,16 @@ pub async fn run_target(
             cached_count += 1;
             continue;
         }
-        if !spec.skip_sources.is_empty() {
+        let is_nts_prec_item = cfg.include_nts
+            && matches!(spec.nts_mode, NtsMode::PrecFallback)
+            && !spec.skip_sources.is_empty()
+            && it
+                .source
+                .as_deref()
+                .map(|src| spec.skip_sources.contains(&src))
+                .unwrap_or(false);
+
+        if !is_nts_prec_item && !spec.skip_sources.is_empty() {
             if let Some(src) = it.source.as_deref() {
                 if spec.skip_sources.contains(&src) {
                     skipped_source += 1;
@@ -636,18 +677,33 @@ pub async fn run_target(
                 }
             }
         }
+        if is_nts_prec_item || is_nts_cgm {
+            if let Some(staged) = find_staged(&it.serial) {
+                if hardlink_or_copy(&staged, &dst).is_ok() {
+                    nts_reused_staging += 1;
+                    continue;
+                }
+            }
+            nts_to_fetch.push(it.clone());
+            continue;
+        }
         to_fetch.push(it.clone());
+    }
+    if cfg.nts_limit > 0 && nts_to_fetch.len() > cfg.nts_limit {
+        nts_to_fetch.truncate(cfg.nts_limit);
     }
 
     println!(
-        "[body] target={} total={} already_cached={} reused_prev={} skipped_source={} known_unavail={} to_fetch={} rps={} workers={}",
+        "[body] target={} total={} already_cached={} reused_prev={} nts_reused_staging={} skipped_source={} known_unavail={} to_fetch={} nts_to_fetch={} rps={} workers={}",
         spec.dir_name,
         items.len(),
         cached_count,
         reused_count,
+        nts_reused_staging,
         skipped_source,
         skipped_unavail,
         to_fetch.len(),
+        nts_to_fetch.len(),
         cfg.rps,
         cfg.workers
     );
@@ -657,9 +713,11 @@ pub async fn run_target(
             serde_json::json!({
                 "phase": "body",
                 "total": items.len(),
-                "cached": cached_count + reused_count,
+                "cached": cached_count + reused_count + nts_reused_staging,
                 "reused_prev": reused_count,
+                "nts_reused_staging": nts_reused_staging,
                 "to_fetch": to_fetch.len(),
+                "nts_to_fetch": nts_to_fetch.len(),
                 "skipped_source": skipped_source,
                 "unavailable": skipped_unavail,
                 "failed": 0,
@@ -805,8 +863,25 @@ pub async fn run_target(
         while join_set.join_next().await.is_some() {}
     }
 
-    let fetched_final = fetched.load(Ordering::Relaxed);
-    let unavail_final = unavail_now.load(Ordering::Relaxed);
+    let (nts_fetched_final, nts_unavail_final, nts_aborted) = if !nts_to_fetch.is_empty()
+        && !shutdown.load(Ordering::Relaxed)
+    {
+        run_nts_batch(
+            cfg,
+            spec,
+            &nts_to_fetch,
+            &body_dir,
+            &unavail_file,
+            &failed_vec,
+            shutdown,
+        )
+        .await?
+    } else {
+        (0usize, 0usize, false)
+    };
+
+    let fetched_final = fetched.load(Ordering::Relaxed) + nts_fetched_final;
+    let unavail_final = unavail_now.load(Ordering::Relaxed) + nts_unavail_final;
     let failed_final = failed_vec.lock().await;
     let failed_count = failed_final.len();
 
@@ -827,6 +902,8 @@ pub async fn run_target(
 
     let phase = if shutdown.load(Ordering::Relaxed) {
         "interrupted"
+    } else if nts_aborted {
+        "partial_nts_circuit_breaker"
     } else {
         "done"
     };
@@ -838,7 +915,10 @@ pub async fn run_target(
                 "total": items.len(),
                 "cached": written,
                 "reused_prev": reused_count,
+                "nts_reused_staging": nts_reused_staging,
                 "fetched_now": fetched_final,
+                "nts_fetched": nts_fetched_final,
+                "nts_aborted": nts_aborted,
                 "skipped_source": skipped_source,
                 "unavailable": skipped_unavail + unavail_final,
                 "failed": failed_count,
@@ -847,17 +927,232 @@ pub async fn run_target(
         )
         .await;
     println!(
-        "[done] target={} manifest={}/{} reused={} fetched_now={} unavail={} failed={} elapsed={:.1}s",
+        "[done] target={} manifest={}/{} reused={} nts_staging={} fetched_now={} nts_fetched={} unavail={} failed={} nts_aborted={} elapsed={:.1}s",
         spec.dir_name,
         written,
         items.len(),
         reused_count,
+        nts_reused_staging,
         fetched_final,
+        nts_fetched_final,
         unavail_final,
         failed_count,
+        nts_aborted,
         dt
     );
     Ok(())
+}
+
+async fn run_nts_batch(
+    cfg: &FetchConfig,
+    spec: &'static TargetSpec,
+    items: &[CatalogItem],
+    body_dir: &Path,
+    unavail_file: &Arc<Mutex<std::fs::File>>,
+    failed_vec: &Arc<Mutex<Vec<FailRecord>>>,
+    shutdown: &Arc<AtomicBool>,
+) -> Result<(usize, usize, bool)> {
+    let nts_client = Arc::new(make_nts_client()?);
+    let nts_limiter = Arc::new(RateLimiter::new(cfg.nts_rps.clamp(0.5, 5.0)));
+    let sem = Arc::new(Semaphore::new(cfg.nts_workers.max(1)));
+    let stop = Arc::new(AtomicBool::new(false));
+    let nts_fetched = Arc::new(AtomicUsize::new(0));
+    let nts_unavail = Arc::new(AtomicUsize::new(0));
+    let done_cnt = Arc::new(AtomicUsize::new(0));
+    let consec_fails = Arc::new(AtomicUsize::new(0));
+    let total = items.len();
+    let t0 = Instant::now();
+    let endpoints = Arc::new(cfg.nts_endpoints.clone());
+    let max_consec = cfg.nts_max_consecutive_fails;
+
+    println!(
+        "[nts] target={} todo={} nts_rps={} nts_workers={} max_consecutive_fails={}",
+        spec.dir_name, total, cfg.nts_rps, cfg.nts_workers, max_consec
+    );
+
+    let mut join_set = JoinSet::new();
+    for it in items.iter().cloned() {
+        if shutdown.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let permit = sem.clone().acquire_owned().await?;
+        let nts_client = nts_client.clone();
+        let nts_limiter = nts_limiter.clone();
+        let endpoints = endpoints.clone();
+        let shutdown = shutdown.clone();
+        let stop = stop.clone();
+        let body_dir = body_dir.to_path_buf();
+        let unavail_file = unavail_file.clone();
+        let failed_vec = failed_vec.clone();
+        let nts_fetched = nts_fetched.clone();
+        let nts_unavail = nts_unavail.clone();
+        let done_cnt = done_cnt.clone();
+        let consec_fails = consec_fails.clone();
+
+        join_set.spawn(async move {
+            let _permit = permit;
+            let backoffs = [0u64, RETRY_BACKOFF_SECS[0], RETRY_BACKOFF_SECS[1]];
+            let mut last_err;
+            let mut outcome: Option<std::result::Result<(String, String), String>> = None;
+
+            for (attempt, &secs) in backoffs.iter().enumerate() {
+                if shutdown.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                if secs > 0 {
+                    tokio::time::sleep(Duration::from_secs(secs)).await;
+                }
+                if shutdown.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                match spec.nts_mode {
+                    NtsMode::PrecFallback => {
+                        let evt = if it.evt_kind.is_some() || it.evt_kind_code.is_some() {
+                            Some(EvtInfo {
+                                kind_name: it.evt_kind.clone().unwrap_or_default(),
+                                kind_code: it.evt_kind_code.clone().unwrap_or_default(),
+                            })
+                        } else {
+                            None
+                        };
+                        match scrape_prec_one(&nts_client, &endpoints, &it.serial, evt.as_ref(), &nts_limiter).await {
+                            Ok(rec) => match rec.status.as_str() {
+                                STATUS_OK if !rec.xml.is_empty() => {
+                                    outcome = Some(Ok((STATUS_OK.to_string(), rec.xml)));
+                                    break;
+                                }
+                                STATUS_EMPTY | STATUS_OK => {
+                                    outcome = Some(Ok((STATUS_EMPTY.to_string(), "empty NTS content".to_string())));
+                                    break;
+                                }
+                                STATUS_NO_DCM_ID => {
+                                    outcome = Some(Ok((STATUS_NO_DCM_ID.to_string(), "missing ntstDcmId".to_string())));
+                                    break;
+                                }
+                                _ => last_err = format!("{}: {}", rec.status, rec.msg),
+                            },
+                            Err(e) => last_err = e.to_string(),
+                        }
+                    }
+                    NtsMode::CgmExpcBody {
+                        default_org_code,
+                        default_org_name,
+                    } => {
+                        let dcm_id = it.detail_link.as_deref().and_then(extract_dcm_id);
+                        let Some(dcm_id) = dcm_id else {
+                            outcome = Some(Ok((STATUS_NO_DCM_ID.to_string(), "missing ntstDcmId in detail_link".to_string())));
+                            break;
+                        };
+                        let meta = CgmMeta {
+                            org_code: it
+                                .org_code
+                                .clone()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| default_org_code.to_string()),
+                            org_name: it
+                                .org_name
+                                .clone()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| default_org_name.to_string()),
+                            inq_code: String::new(),
+                            inq_name: String::new(),
+                            name: it.name.clone(),
+                            kind: it.kind.clone(),
+                            eff: it.eff.clone(),
+                            data_date: String::new(),
+                        };
+                        match scrape_cgm_expc_one(&nts_client, &endpoints, &it.serial, &dcm_id, &meta, &nts_limiter).await {
+                            Ok(rec) => match rec.status.as_str() {
+                                STATUS_OK if !rec.xml.is_empty() => {
+                                    outcome = Some(Ok((STATUS_OK.to_string(), rec.xml)));
+                                    break;
+                                }
+                                STATUS_EMPTY | STATUS_OK => {
+                                    outcome = Some(Ok((STATUS_EMPTY.to_string(), "empty NTS content".to_string())));
+                                    break;
+                                }
+                                _ => last_err = format!("{}: {}", rec.status, rec.msg),
+                            },
+                            Err(e) => last_err = e.to_string(),
+                        }
+                    }
+                    NtsMode::None => return,
+                }
+                if attempt + 1 >= backoffs.len() {
+                    outcome = Some(Err(last_err.clone()));
+                }
+            }
+
+            let d = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+            match outcome {
+                Some(Ok((st, payload))) if st == STATUS_OK => {
+                    let dst = body_dir.join(format!("{}.xml", it.serial));
+                    if let Err(e) = atomic_write(&dst, payload.as_bytes()) {
+                        let mut f = failed_vec.lock().await;
+                        f.push(FailRecord {
+                            serial: it.serial,
+                            name: it.name,
+                            error: e.to_string(),
+                        });
+                    } else {
+                        nts_fetched.fetch_add(1, Ordering::Relaxed);
+                        consec_fails.store(0, Ordering::Relaxed);
+                    }
+                }
+                Some(Ok((_, reason))) => {
+                    nts_unavail.fetch_add(1, Ordering::Relaxed);
+                    consec_fails.store(0, Ordering::Relaxed);
+                    let rec = UnavailRecord {
+                        serial: it.serial,
+                        name: it.name,
+                        reason,
+                    };
+                    if let Ok(line) = serde_json::to_string(&rec) {
+                        let mut uf = unavail_file.lock().await;
+                        let _ = writeln!(uf, "{line}");
+                        let _ = uf.flush();
+                    }
+                }
+                Some(Err(err)) => {
+                    let cf = consec_fails.fetch_add(1, Ordering::Relaxed) + 1;
+                    {
+                        let mut f = failed_vec.lock().await;
+                        f.push(FailRecord {
+                            serial: it.serial,
+                            name: it.name,
+                            error: err.chars().take(200).collect(),
+                        });
+                    }
+                    if max_consec > 0 && cf >= max_consec && !stop.swap(true, Ordering::Relaxed) {
+                        println!(
+                            "[nts] CIRCUIT BREAKER: target={} consecutive_fails={}; stopping NTS requests cleanly",
+                            spec.dir_name, cf
+                        );
+                    }
+                }
+                None => {}
+            }
+
+            if d % 100 == 0 || d == total {
+                let rate = d as f64 / t0.elapsed().as_secs_f64().max(0.1);
+                println!(
+                    "[nts] {}: {}/{} (ok={}, unavail={}, {:.2} req/s)",
+                    spec.dir_name,
+                    d,
+                    total,
+                    nts_fetched.load(Ordering::Relaxed),
+                    nts_unavail.load(Ordering::Relaxed),
+                    rate
+                );
+            }
+        });
+    }
+    while join_set.join_next().await.is_some() {}
+    Ok((
+        nts_fetched.load(Ordering::Relaxed),
+        nts_unavail.load(Ordering::Relaxed),
+        stop.load(Ordering::Relaxed),
+    ))
 }
 
 #[cfg(test)]
@@ -881,6 +1176,11 @@ mod tests {
             kind: "법률".to_string(),
             eff: "20230808".to_string(),
             source: None,
+            detail_link: None,
+            org_name: None,
+            org_code: None,
+            evt_kind: None,
+            evt_kind_code: None,
         };
         let eflaw = find_target("eflaw_current").unwrap();
         let body_url = build_body_url("https://example.test/DRF", eflaw, "TESTKEY", &item).unwrap();
@@ -888,5 +1188,135 @@ mod tests {
         assert!(body_url.contains("target=eflaw"));
         assert!(body_url.contains("MST=253527"));
         assert!(body_url.contains("efYd=20230808"));
+    }
+
+    async fn spawn_mock_nts_server(fail_all: bool) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let resp = if fail_all {
+                        "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else if first_line.starts_with("GET /precInfoP.do") {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{addr}/qt/USEQTA002P.do?ntstDcmId=990001\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else if first_line.starts_with("POST /action.do") {
+                        let body = serde_json::json!({
+                            "status": "SUCCESS",
+                            "data": {
+                                "ASIQTB002PR01": {
+                                    "dcmDVO": {
+                                        "ntstDcmTtl": "모의 국세 판례/해석 제목",
+                                        "ntstDcmDscmCntn": "대법원-2025-두-1234",
+                                        "ntstDcmRgtDt": "2025.05.10",
+                                        "frsRgtDtm": "20250511",
+                                        "ntstDcmClCd": "09",
+                                        "ntstDcmDcsClCd": "10",
+                                        "ntstDcmGistCntn": "모의 요지",
+                                        "ntstDcmRplyCntn": "모의 회답"
+                                    },
+                                    "dcmHwpEditorDVOList": [
+                                        {"dcmFleTy": "html", "dcmFleByte": "<p>모의 상세 본문</p>"}
+                                    ],
+                                    "dcmRltnStttList": [{"ntstTextNm": "소득세법 제1조"}]
+                                }
+                            }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (base, handle)
+    }
+
+    #[tokio::test]
+    async fn nts_prec_and_cgm_scrape_and_staging_reuse_work_end_to_end() {
+        let (base, srv) = spawn_mock_nts_server(false).await;
+        let tmp = std::env::temp_dir().join(format!("klaw_fetch_nts_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let snap = tmp.join("snap");
+        let staging = tmp.join("staging");
+        std::fs::create_dir_all(snap.join("prec/list")).unwrap();
+        std::fs::create_dir_all(snap.join("ntsCgmExpc/list")).unwrap();
+        std::fs::create_dir_all(staging.join("prec/body")).unwrap();
+
+        // Pre-staged prec XML (should be hardlinked without HTTP call)
+        let staged_xml = r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><판례정보일련번호>1001</판례정보일련번호><사건명><![CDATA[스테이징 테스트]]></사건명><판례내용><![CDATA[충분한 길이의 스테이징 본문 내용이 여기에 들어갑니다. 200바이트를 넘기기 위한 추가 텍스트입니다. 012345678901234567890123456789]]></판례내용></PrecService>"#;
+        std::fs::write(staging.join("prec/body/1001.xml"), staged_xml).unwrap();
+
+        // Cached prec list page with 2 NTS items (1001 staged, 1002 live mock)
+        let prec_list = r#"<?xml version="1.0" encoding="UTF-8"?><PrecSearch><totalCnt>2</totalCnt><prec><판례일련번호>1001</판례일련번호><사건명>A</사건명><사건번호>1</사건번호><선고일자>20250101</선고일자><데이터출처명>국세법령정보시스템</데이터출처명><사건종류명>일반행정</사건종류명><사건종류코드>400107</사건종류코드></prec><prec><판례일련번호>1002</판례일련번호><사건명>B</사건명><사건번호>2</사건번호><선고일자>20250102</선고일자><데이터출처명>국세법령정보시스템</데이터출처명><사건종류명>일반행정</사건종류명><사건종류코드>400107</사건종류코드></prec></PrecSearch>"#;
+        std::fs::write(snap.join("prec/list/page_00001.xml"), prec_list).unwrap();
+
+        // Cached ntsCgmExpc list page
+        let cgm_list = r#"<?xml version="1.0" encoding="UTF-8"?><CgmExpc><totalCnt>1</totalCnt><cgmExpc><법령해석일련번호>2001</법령해석일련번호><안건명>C</안건명><안건번호>질의-1</안건번호><해석일자>2025.05.10</해석일자><해석기관명>국세청</해석기관명><해석기관코드>1210000</해석기관코드><법령해석상세링크>https://taxlaw.nts.go.kr/qt/USEQTA002P.do?ntstDcmId=010000000000053861</법령해석상세링크></cgmExpc></CgmExpc>"#;
+        std::fs::write(snap.join("ntsCgmExpc/list/page_00001.xml"), cgm_list).unwrap();
+
+        let cfg = FetchConfig {
+            oc: "DUMMY".into(),
+            base_url: "http://127.0.0.1:1/unused".into(),
+            snapshot: snap.clone(),
+            reuse_from: None,
+            rps: 10.0,
+            workers: 2,
+            limit: 0,
+            list_only_override: false,
+            include_nts: true,
+            nts_rps: 5.0,
+            nts_workers: 2,
+            nts_max_consecutive_fails: 5,
+            nts_limit: 0,
+            nts_staging: Some(staging),
+            nts_endpoints: NtsEndpointConfig {
+                action_url: format!("{base}/action.do"),
+                law_prec_url: format!("{base}/precInfoP.do"),
+            },
+        };
+
+        let client = Client::new();
+        let limiter = Arc::new(RateLimiter::new(10.0));
+        let status = Arc::new(StatusStore::new(&snap));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        run_target(&client, &limiter, &status, &cfg, find_target("prec").unwrap(), &shutdown).await.unwrap();
+        run_target(&client, &limiter, &status, &cfg, find_target("ntsCgmExpc").unwrap(), &shutdown).await.unwrap();
+
+        let prec_manifest = std::fs::read_to_string(snap.join("prec/manifest.jsonl")).unwrap();
+        assert_eq!(prec_manifest.lines().count(), 2);
+        let p1002 = std::fs::read_to_string(snap.join("prec/body/1002.xml")).unwrap();
+        assert!(p1002.contains("<PrecService>"));
+        assert!(p1002.contains("<사건종류명><![CDATA[일반행정]]></사건종류명>"));
+
+        let cgm_manifest = std::fs::read_to_string(snap.join("ntsCgmExpc/manifest.jsonl")).unwrap();
+        assert_eq!(cgm_manifest.lines().count(), 1);
+        let c2001 = std::fs::read_to_string(snap.join("ntsCgmExpc/body/2001.xml")).unwrap();
+        assert!(c2001.contains("<CgmExpcService>"));
+        assert!(c2001.contains("<해석일자>20250510</해석일자>"));
+        assert!(c2001.contains("<회답><![CDATA[모의 회답]]></회답>"));
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

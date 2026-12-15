@@ -44,6 +44,13 @@ phase_end() {
 }
 source scripts/check_runner.sh
 
+phase_start "0. 셸 스크립트 구문 검사 (bash -n)"
+for sh_file in scripts/*.sh tests/*.sh; do
+  [ -f "$sh_file" ] || continue
+  bash -n "$sh_file" || record_failure "셸 구문 오류: $sh_file"
+done
+phase_end
+
 phase_start "1. Lean 소스의 금지 토큰"
 banned='\bsorry\b|\badmit\b|native_decide|\+native|^\s*(@\[[^]]*\]\s*)?((private|protected|noncomputable)\s+)*axiom\b|implemented_by|@\[extern|\bunsafe\b|debug\.skipKernelTC|ofReduceBool|sorryAx|\bpartial\s+(def|instance|theorem|abbrev)\b|\bLean\.trustCompiler\b'
 if grep -rnP --include='*.lean' --exclude='AuditCmd.lean' "$banned" lean pilot; then
@@ -53,9 +60,9 @@ else
   [ "$rc" -eq 1 ] || record_failure "Lean 금지 토큰 검사 명령 오류 (exit $rc)"
 fi
 
-if grep -rnP --include='*.rs' 'native_decide|\+native|\bsorry\b|\bsorryAx\b|\badmit\b|\baxiom\b|\bopaque\b|\bunsafe\b|implemented_by|@\[extern|debug\.skipKernelTC|ofReduceBool|\bLean\.trustCompiler\b' rust/klaw-emit/src rust/klaw-tables/src \
+if grep -rnP --include='*.rs' 'native_decide|\+native|\bsorry\b|\bsorryAx\b|\badmit\b|\baxiom\b|\bopaque\b|\bunsafe\b|implemented_by|@\[extern|debug\.skipKernelTC|ofReduceBool|\bLean\.trustCompiler\b' rust/klaw-emit/src rust/klaw-tables/src rust/klaw-check/src \
   | grep -vP '^\S+:\d+:\s*//' \
-  | grep -P 'format!|writeln!|push_str'; then
+  | grep -P 'format!|writeln!|write!|push_str|concat!'; then
   record_failure "Rust Lean 생성기가 금지 토큰을 낼 수 있음"
 fi
 phase_end
@@ -101,6 +108,14 @@ if command -v cargo >/dev/null 2>&1; then
   cargo test --manifest-path ops/server/klaw-ops-rs/Cargo.toml -j "$check_jobs" || record_failure "Rust 서버 운영(klaw-ops-rs) 단위 시험"
   rust/target/release/klaw-tools sensitive-guard --self-test || record_failure "klaw-tools sensitive-guard 자체 시험"
   rust/target/release/klaw-tools skill-check || record_failure "klaw-tools skill-check"
+  sent_out="$tmp_root/sentences.jsonl"
+  if jq -c -R -s 'split("\n") | to_entries | .[] | select(.value | test("\\S")) | {id: (.key + 1), text: .value}' tests/sentences.txt \
+    | rust/target/release/ksem-front run --jobs "$check_jobs" > "$sent_out"; then
+    jq -s -e 'length > 0 and all(.[]; (.out | length > 0) and all(.out[]; (.fail == null) and (.ir | length > 0)))' "$sent_out" >/dev/null \
+      || { jq -s '[.[] | select((.out | length == 0) or any(.out[]; .fail != null or (.ir | length == 0)))]' "$sent_out" | head -30; record_failure "tests/sentences.txt 문장 문법 회귀 (전수 파싱 실패)"; }
+  else
+    record_failure "tests/sentences.txt ksem-front 실행"
+  fi
 else
   record_failure "cargo 가 설치되어 있지 않음 (Rust 빌드·시험 필수)"
 fi
@@ -112,10 +127,10 @@ mkdir -p lean/.lake
 bash scripts/lake_gate.sh lean lean/.lake/check.log "" --replay KLawC || record_failure "Lean 커널"
 phase_end
 
-phase_start "6. 견본으로 끝에서 끝까지 (Rust klaw-build + 생성 코드 공리 감사)"
+phase_start "6. 견본 + 헌재결정례 끝에서 끝까지 (Rust klaw-build + 공리 감사)"
 out="$tmp_root/sample"
 mkdir -p "$out"
-"$KLAW_BUILD" all --raw tests/samples/sample --out "$out" > "$out/log.txt" 2>&1 || { cat "$out/log.txt"; record_failure "기본 견본 생성"; }
+"$KLAW_BUILD" all --raw tests/samples/sample --detc tests/samples/sample_detc --date 20261209 --out "$out" > "$out/log.txt" 2>&1 || { cat "$out/log.txt"; record_failure "기본 견본 생성"; }
 if [ -d "$out/lean" ]; then
   bash scripts/lake_gate.sh "$out/lean" "$out/lake.txt" KLawC/Shards --replay KLawC || record_failure "기본 견본 생성 프로젝트"
 else
@@ -128,8 +143,21 @@ if [ -f "$out/quantity_conflicts.jsonl" ] \
 else
   record_failure "견본의 임기 모순(정보공개심의위원회 2년 vs 3년)을 B로 못 찾음 (재현율)"
 fi
-jq -e '.roundtrip_checked > 0 and .roundtrip_checked == .roundtrip_ok' "$out/summary.json" >/dev/null \
-  || record_failure "Text 층 왕복(파싱한 조·항·호·목을 이으면 원문 본문과 같아야 함)"
+jq -e '
+  .roundtrip_checked > 0 and .roundtrip_checked == .roundtrip_ok and
+  .faults == {
+    "A/danglingArticle": 1,
+    "A/danglingPara": 3,
+    "A/deletedArticle": 1,
+    "A/addendumDangling": 1,
+    "M/repeatedWord": 1,
+    "M/citeOrder": 1,
+    "M/invalidDate": 1,
+    "M/paraJump": 1,
+    "M/unconstitutionalAmendedAfter": 1
+  }
+' "$out/summary.json" >/dev/null \
+  || record_failure "기본 견본 왕복·결함 재현율/정밀도 및 헌재결정례(sample_detc) 대조"
 phase_end
 
 phase_start "6b. 세법 견본: 누진 구간표, 위임 한도, 위임 근거 대조, 국세↔지방 위치 대응"
@@ -220,17 +248,6 @@ grep -q "theorem new_relation_unmatched_0" "$am/lean/KLawC/AmendImpact.lean" \
   || record_failure "개정 영향 불대응 정리 생성"
 phase_end
 
-phase_start "6bc. 특칙·원칙 결의·보유 비율 요건 견본"
-qu="$tmp_root/quorum"
-mkdir -p "$qu"
-"$KLAW_BUILD" all --raw tests/samples/sample_quorum --out "$qu" --no-sem > "$qu/log.txt" 2>&1 \
-  || { cat "$qu/log.txt"; record_failure "비율 요건 견본 생성"; }
-bash scripts/lake_gate.sh "$qu/lean" "$qu/lake.txt" KLawC/Shards || record_failure "비율 요건 생성 프로젝트"
-jq -s -e '[.[].relation] == ["narrower", "same", "wider", "wider", "apart"]' "$qu/quorum.jsonl" >/dev/null \
-  || record_failure "견본 비율 요건 관계 (좁음·같음·넓음 2·비교 불가)"
-[ "$(grep -c '^theorem' "$qu/lean/KLawC/Quorums.lean")" = 10 ] || record_failure "비율 요건 정리 생성"
-phase_end
-
 phase_start "6bb. 국세·지방세 세율표 함수 동치 견본"
 eq="$tmp_root/equiv"
 mkdir -p "$eq"
@@ -250,7 +267,18 @@ grep -q "theorem pair_0_all" "$eq/lean/KLawC/Equivs/P00.lean" \
   || record_failure "동치·반례 정리 생성"
 phase_end
 
-phase_start "6bc. 근로시간 상한 견본 (#213)"
+phase_start "6bc. 특칙·원칙 결의·보유 비율 요건 견본"
+qu="$tmp_root/quorum"
+mkdir -p "$qu"
+"$KLAW_BUILD" all --raw tests/samples/sample_quorum --out "$qu" --no-sem > "$qu/log.txt" 2>&1 \
+  || { cat "$qu/log.txt"; record_failure "비율 요건 견본 생성"; }
+bash scripts/lake_gate.sh "$qu/lean" "$qu/lake.txt" KLawC/Shards || record_failure "비율 요건 생성 프로젝트"
+jq -s -e '[.[].relation] == ["narrower", "same", "wider", "wider", "apart"]' "$qu/quorum.jsonl" >/dev/null \
+  || record_failure "견본 비율 요건 관계 (좁음·같음·넓음 2·비교 불가)"
+[ "$(grep -c '^theorem' "$qu/lean/KLawC/Quorums.lean")" = 10 ] || record_failure "비율 요건 정리 생성"
+phase_end
+
+phase_start "6bd. 근로시간 상한 견본 (#213)"
 hr="$tmp_root/hours"
 mkdir -p "$hr"
 "$KLAW_BUILD" all --raw tests/samples/sample_hours --out "$hr" --no-sem --date 20261209 > "$hr/log.txt" 2>&1 \
@@ -269,7 +297,66 @@ grep -q "_disj : Scope.disj" "$hr/lean/KLawC/HoursChecks.lean" && grep -q "_psub
   && grep -q "_clash : clashAt" "$hr/lean/KLawC/HoursChecks.lean" || record_failure "근로시간 정리 생성"
 phase_end
 
-phase_start "6bd. kind:id 충돌 법령 분리 (#410)"
+phase_start "6be. 공소시효 표·법정형 견본 (#210)"
+lm="$tmp_root/limit"
+mkdir -p "$lm"
+"$KLAW_BUILD" all --raw tests/samples/sample_limit --out "$lm" --no-sem > "$lm/log.txt" 2>&1 \
+  || { cat "$lm/log.txt"; record_failure "공소시효 견본 생성"; }
+bash scripts/lake_gate.sh "$lm/lean" "$lm/lake.txt" KLawC/Shards || record_failure "공소시효 견본 생성 프로젝트"
+jq -s -e '
+  ([.[] | select(.kind == "table")] | length == 2) and
+  ([.[] | select(.kind == "tableEquiv") | [.R1, .R2]] == [["same", "same"]]) and
+  ([.[] | select(.kind == "override") | .vs_general] == ["longer"]) and
+  ([.[] | select(.kind == "crime")] | length == 5) and
+  ([.[] | select(.kind == "penaltyFail") | .reason] == ["refOther"])
+' "$lm/limitation.jsonl" >/dev/null \
+  || record_failure "공소시효 견본 결과 집합 (표 2·동치 1·특칙 1·범죄 5·보류 1)"
+[ "$(grep -c '^theorem ' "$lm/lean/KLawC/Limitations.lean")" -ge 31 ] \
+  || record_failure "공소시효 정리 생성 (31개 이상)"
+phase_end
+
+phase_start "6bf. 확장 견본·증분 동치·자치법규 문맥 연동 (sample_ext·sample_ordin)"
+ext="$tmp_root/ext"
+ext_inc="$tmp_root/ext_inc"
+mkdir -p "$ext"
+if ! "$KLAW_BUILD" all --raw tests/samples/sample_ext --out "$ext" --jobs "$check_jobs" > "$ext/log.txt" 2>&1; then
+  tail -20 "$ext/log.txt"; record_failure "확장 견본 생성"
+elif ! bash scripts/lake_gate.sh "$ext/lean" "$ext/lake.txt" KLawC/Shards; then
+  record_failure "확장 견본 생성 프로젝트"
+else
+  jq -e '
+    .laws == 5 and .refs_ok == 7 and
+    .roundtrip_checked == 21 and .roundtrip_ok == 21 and
+    .faults == {"A/danglingAnnex": 1, "A/danglingMok": 1, "A/deletedPara": 1}
+  ' "$ext/summary.json" >/dev/null \
+    || record_failure "확장 견본 결함 재현율·정밀도 (별표·목·삭제항)"
+  cp -r "$ext" "$ext_inc"
+  if ! "$KLAW_BUILD" all --raw tests/samples/sample_ext --out "$ext_inc" --incremental --jobs "$check_jobs" > "$ext_inc/log_inc.txt" 2>&1; then
+    tail -20 "$ext_inc/log_inc.txt"; record_failure "확장 견본 증분 재실행"
+  else
+    diff -u <(jq -S . "$ext/summary.json") <(jq -S . "$ext_inc/summary.json") \
+      || record_failure "확장 견본 전체 vs 증분 summary.json 동치"
+    diff -u <(sort "$ext/faults.jsonl") <(sort "$ext_inc/faults.jsonl") \
+      || record_failure "확장 견본 전체 vs 증분 faults.jsonl 동치"
+  fi
+fi
+ord="$tmp_root/ordin"
+mkdir -p "$ord"
+if ! "$KLAW_BUILD" all --raw tests/samples/sample_ordin --context "$out" --out "$ord" --jobs "$check_jobs" > "$ord/log.txt" 2>&1; then
+  tail -20 "$ord/log.txt"; record_failure "자치법규 문맥 연동 견본 생성"
+elif ! bash scripts/lake_gate.sh "$ord/lean" "$ord/lake.txt" KLawC/Shards; then
+  record_failure "자치법규 문맥 연동 생성 프로젝트"
+else
+  jq -e '
+    .laws == 4 and .refs_ok == 3 and
+    .roundtrip_checked == 7 and .roundtrip_ok == 7 and
+    .faults == {"A/danglingArticle": 2}
+  ' "$ord/summary.json" >/dev/null \
+    || record_failure "자치법규 문맥 연동 결함 검증 (A/danglingArticle 2건)"
+fi
+phase_end
+
+phase_start "6bg. kind:id 충돌 법령 분리 (#410)"
 kid_raw="$tmp_root/kind_id_raw"
 kid_out="$tmp_root/kind_id_out"
 mkdir -p "$kid_raw" "$kid_out"

@@ -104,7 +104,7 @@ impl RemoteWorker {
 
     pub fn flush_buffer(&self, coordinator: &Coordinator, now: Option<f64>) -> (usize, usize) {
         self.buffer.flush(|rec, data| {
-            coordinator.submit_result(&rec.job_id, &self.alias, &rec.pin, data, &rec.sha256, now)
+            coordinator.submit_result(&rec.job_id, &self.alias, &rec.token, &rec.pin, data, &rec.sha256, now)
         })
     }
 
@@ -176,7 +176,10 @@ impl RemoteWorker {
             self.buffer.count(),
             now,
         )?;
-        let Some(job) = lease_resp.job.filter(|_| lease_resp.ok) else {
+        let (Some(job), Some(lease)) = (
+            lease_resp.job.filter(|_| lease_resp.ok),
+            lease_resp.lease.filter(|_| lease_resp.ok),
+        ) else {
             return Ok(StepOutcome {
                 status: "no_work".into(),
                 reason: None,
@@ -191,7 +194,7 @@ impl RemoteWorker {
         run_shard_fn(&job, &out_dir)?;
         let (data, sha) = pack_result_dir(&out_dir)?;
 
-        match coord.submit_result(&job.job_id, &self.alias, &self.pin, &data, &sha, now) {
+        match coord.submit_result(&job.job_id, &self.alias, &lease.token, &self.pin, &data, &sha, now) {
             Ok(resp) => Ok(StepOutcome {
                 status: "submitted".into(),
                 reason: None,
@@ -200,7 +203,8 @@ impl RemoteWorker {
                 result: Some(resp),
             }),
             Err(_) => {
-                self.buffer.enqueue(&job.job_id, &job.shard_id, self.pin.clone(), &data, &sha)?;
+                self.buffer
+                    .enqueue(&job.job_id, &job.shard_id, &lease.token, self.pin.clone(), &data, &sha)?;
                 Ok(StepOutcome {
                     status: "buffered".into(),
                     reason: None,

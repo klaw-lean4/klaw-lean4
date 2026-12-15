@@ -34,8 +34,21 @@ impl Publisher {
     }
 
     fn run_cmd(&self, prog: &str, args: &[&str], what: &str) -> Result<String, String> {
+        self.run_cmd_in(prog, args, None, what)
+    }
+
+    fn run_cmd_in(
+        &self,
+        prog: &str,
+        args: &[&str],
+        cwd: Option<&Path>,
+        what: &str,
+    ) -> Result<String, String> {
         let mut cmd = Command::new(prog);
         cmd.args(args).env("GIT_TERMINAL_PROMPT", "0");
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
         if let Some(key) = self.cfg.get("SSH_KEY").filter(|s| !s.is_empty()) {
             cmd.env(
                 "GIT_SSH_COMMAND",
@@ -64,6 +77,9 @@ impl Publisher {
     }
 
     fn klaw_tools_bin(&self) -> String {
+        if let Some(p) = self.cfg.get("KLAW_TOOLS").filter(|s| !s.is_empty()) {
+            return p.clone();
+        }
         if let Ok(p) = env::var("KLAW_TOOLS") {
             if !p.is_empty() {
                 return p;
@@ -73,6 +89,10 @@ impl Publisher {
         if cand.is_file() {
             return cand.to_string_lossy().to_string();
         }
+        let local_bin = home_dir().join(".local/bin/klaw-tools");
+        if local_bin.is_file() {
+            return local_bin.to_string_lossy().to_string();
+        }
         "klaw-tools".to_string()
     }
 
@@ -80,7 +100,12 @@ impl Publisher {
         let bin = self.klaw_tools_bin();
         let mut full = vec!["ir-report"];
         full.extend_from_slice(args);
-        self.run_cmd(&bin, &full, what)
+        let cwd = if !self.code.as_os_str().is_empty() && self.code.is_dir() {
+            Some(self.code.as_path())
+        } else {
+            None
+        };
+        self.run_cmd_in(&bin, &full, cwd, what)
     }
 
     fn inbox_items(&self) -> Vec<PathBuf> {
@@ -336,11 +361,19 @@ fn main() {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home_dir().join(".config/klaw/ir-report.env"));
-    let state_dir = env::var("KLAW_IR_STATE")
+    let state_dir_raw = env::var("KLAW_IR_STATE")
         .ok()
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home_dir().join(".local/state/klaw/ir-report"));
+    let state_dir = if state_dir_raw.is_relative() {
+        match env::current_dir() {
+            Ok(d) => d.join(&state_dir_raw),
+            Err(_) => state_dir_raw,
+        }
+    } else {
+        state_dir_raw
+    };
 
     let cfg = read_env_file(&conf_path);
     if cfg.is_empty() {
