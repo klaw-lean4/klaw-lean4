@@ -3211,6 +3211,37 @@ fn effective_total_jobs(base_jobs: i64) -> i64 {
     kmem::grant_jobs(limit).max(1)
 }
 
+const DEFAULT_HEAVY_CONCURRENCY: usize = 4;
+const HEAVY_TASK_MEM_BYTES: u64 = 8 * (1 << 30);
+
+fn heavy_concurrency_cap_with(
+    total_jobs: usize,
+    max_parallel: usize,
+    env_cap: Option<usize>,
+    mem_budget: Option<u64>,
+) -> usize {
+    let tj = total_jobs.max(1);
+    if max_parallel > 0 {
+        return max_parallel.min(tj).max(1);
+    }
+    if let Some(c) = env_cap.filter(|&n| n > 0) {
+        return c.min(tj).max(1);
+    }
+    let by_mem = mem_budget
+        .map(|m| ((m / HEAVY_TASK_MEM_BYTES) as usize).clamp(1, DEFAULT_HEAVY_CONCURRENCY))
+        .unwrap_or(DEFAULT_HEAVY_CONCURRENCY);
+    by_mem.min(tj).max(1)
+}
+
+fn heavy_concurrency_cap(total_jobs: usize, max_parallel: usize) -> usize {
+    let env_cap = std::env::var("KLAW_DAG_CONCURRENCY")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0);
+    let mem_budget = kmem::grant().map(|g| g.mem).or_else(kmem::cgroup_limit);
+    heavy_concurrency_cap_with(total_jobs, max_parallel, env_cap, mem_budget)
+}
+
 fn run_dag<F>(tasks: Vec<DagTask>, base_jobs: i64, max_parallel: usize, on_step_done: F) -> (Vec<Value>, i32)
 where
     F: Fn(&[Value]) + Send + Sync + 'static,
@@ -3222,10 +3253,8 @@ where
     let dag_off = std::env::var("KLAW_DAG").ok().as_deref() == Some("0");
     let conc_cap = if base_jobs == 1 || max_parallel == 1 || dag_off {
         1usize
-    } else if max_parallel > 0 {
-        max_parallel.min(total_init as usize).max(1)
     } else {
-        (total_init as usize).max(1)
+        heavy_concurrency_cap(total_init as usize, max_parallel)
     };
     let lake_cap = lake_concurrency_cap(conc_cap);
 
@@ -4800,5 +4829,17 @@ mod tests {
         let trty_msg = removed_flag_error("--trty-norms").expect("--trty-norms rejected");
         assert!(trty_msg.contains("--doc trty"));
         assert!(removed_flag_error("--trty").is_none());
+    }
+
+    #[test]
+    fn heavy_concurrency_cap_respects_memory_budget_and_overrides() {
+        const G: u64 = 1 << 30;
+        assert_eq!(heavy_concurrency_cap_with(12, 0, None, Some(44 * G)), 4);
+        assert_eq!(heavy_concurrency_cap_with(12, 0, None, Some(16 * G)), 2);
+        assert_eq!(heavy_concurrency_cap_with(12, 0, None, Some(8 * G)), 1);
+        assert_eq!(heavy_concurrency_cap_with(12, 0, None, None), 4);
+        assert_eq!(heavy_concurrency_cap_with(12, 8, None, Some(16 * G)), 8);
+        assert_eq!(heavy_concurrency_cap_with(12, 0, Some(6), Some(16 * G)), 6);
+        assert_eq!(heavy_concurrency_cap_with(2, 0, None, Some(44 * G)), 2);
     }
 }

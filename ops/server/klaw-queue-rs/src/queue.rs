@@ -1691,10 +1691,35 @@ pub fn slice_props(q: &Queue, weight: Option<u32>) {
         &[
             format!("MemoryMax={}", cap),
             "MemorySwapMax=0".into(),
+            "ManagedOOMMemoryPressure=auto".into(),
             format!("CPUWeight={}", cw),
             format!("IOWeight={}", iw),
         ],
     );
+}
+
+fn ensure_user_bus(xdg_runtime_dir: &str) -> Result<(), String> {
+    if let Ok(addr) = std::env::var("DBUS_SESSION_BUS_ADDRESS") {
+        if !addr.is_empty() && addr != format!("unix:path={}/bus", xdg_runtime_dir) {
+            return Ok(());
+        }
+    }
+    let default_xdg = format!("/run/user/{}", current_uid());
+    if xdg_runtime_dir != default_xdg {
+        return Ok(());
+    }
+    let bus = Path::new(xdg_runtime_dir).join("bus");
+    for _ in 0..10 {
+        if bus.exists() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    Err(format!(
+        "사용자 D-Bus 소켓({})이 없습니다 (user@{}.service 상태를 확인하세요)",
+        bus.display(),
+        current_uid()
+    ))
 }
 
 // ---------- 실행 루프 (cgroup v2 실시간 모니터링 + MLFQ + 동적 재분배) ----------
@@ -1712,20 +1737,31 @@ pub fn execute(
     if std::env::var("XDG_RUNTIME_DIR").map(|s| s.is_empty()).unwrap_or(true) {
         std::env::set_var("XDG_RUNTIME_DIR", format!("/run/user/{}", current_uid()));
     }
+    let xdg = std::env::var("XDG_RUNTIME_DIR").unwrap();
     if std::env::var("DBUS_SESSION_BUS_ADDRESS")
         .map(|s| s.is_empty())
         .unwrap_or(true)
     {
-        let xdg = std::env::var("XDG_RUNTIME_DIR").unwrap();
         std::env::set_var("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}/bus", xdg));
     }
 
-    let use_systemd = user_systemd_available();
+    let id = info.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let grant_path = info
+        .get("min_mem")
+        .and_then(|x| x.as_u64())
+        .map(|_| q.rund.join(format!("{}.grant", id)));
+
+    let use_systemd = match ensure_user_bus(&xdg) {
+        Ok(()) => user_systemd_available(),
+        Err(msg) => {
+            eprintln!("klaw-queue: 경고: {}", msg);
+            false
+        }
+    };
     if use_systemd {
         slice_props(q, None);
     }
     let scope = format!("klaw-queue-{}.scope", current_pid());
-    let id = info.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
     let name = info.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
     let user = info.get("user").and_then(|x| x.as_str()).unwrap_or("").to_string();
     let mem_max = info.get("mem").and_then(|x| x.as_u64()).unwrap_or(q.cap_mem);
@@ -1743,10 +1779,6 @@ pub fn execute(
         .unwrap_or_else(|| lane.base_io_weight());
 
     // 탄력 작업 몫 파일
-    let grant_path = info
-        .get("min_mem")
-        .and_then(|x| x.as_u64())
-        .map(|_| q.rund.join(format!("{}.grant", id)));
     let raise_sec = q
         .conf
         .get("QUEUE_RAISE_SEC")
@@ -1778,6 +1810,8 @@ pub fn execute(
             &format!("MemoryMax={}", mem_max),
             "-p",
             "MemorySwapMax=0",
+            "-p",
+            "ManagedOOMMemoryPressure=auto",
             "-p",
             &format!("CPUWeight={}", base_cw),
             "-p",

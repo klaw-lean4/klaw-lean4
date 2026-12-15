@@ -45,7 +45,7 @@ for path in "${units[@]}"; do
   if [ -n "$user" ]; then
     bad=$(id -nG "$user" | tr ' ' '\n' | grep -xE 'sudo|wheel|admin|adm|docker|lxd' || true)
     [ -z "$bad" ] || echo "경고: runner 계정이 이 무리에 들어 있습니다: $(echo $bad). 빼는 것을 권합니다."
-    if [ "$(loginctl show-user "$user" -p Linger --value 2>/dev/null || echo no)" != yes ]; then
+    if [ ! -f "/var/lib/systemd/linger/$user" ]; then
       if [ "$DRY" = 1 ]; then
         echo "(dry-run) loginctl enable-linger $user (klaw-queue systemd-run --user 용)"
       elif [ "$UNINSTALL" != 1 ]; then
@@ -81,9 +81,6 @@ LockPersonality=yes
     if [ -n "$user" ]; then
       home=$(getent passwd "$user" | cut -d: -f6 || true)
       uid=$(id -u "$user" 2>/dev/null || true)
-      if [ -n "$uid" ]; then
-        systemctl start "user@${uid}.service" 2>/dev/null || true
-      fi
       if [ -n "$home" ]; then
         {
           echo "[Service]"
@@ -94,10 +91,27 @@ LockPersonality=yes
           fi
         } > "$dropdir/60-elan-path.conf"
       fi
+      # #472 runner 계정의 user@.service 가 oomd 50% 오폭으로 죽거나 D-Bus 가 끊어지지 않도록 보호한다.
+      install -d /etc/systemd/system/user@.service.d
+      cat > /etc/systemd/system/user@.service.d/50-klaw-user-manager.conf <<'EOF'
+[Service]
+ManagedOOMMemoryPressure=auto
+Restart=on-failure
+RestartSec=2s
+EOF
     fi
   fi
 
   systemctl daemon-reload
+  if [ "$UNINSTALL" != 1 ] && [ "$DRY" != 1 ] && [ -n "$user" ]; then
+    if [ -f "/var/lib/systemd/linger/$user" ]; then
+      ruid=$(id -u "$user" 2>/dev/null || true)
+      if [ -n "$ruid" ] && ! systemctl is-active --quiet "user@${ruid}.service"; then
+        systemctl reset-failed "user@${ruid}.service" || true
+        systemctl start "user@${ruid}.service" || true
+      fi
+    fi
+  fi
   if [ "$RESTART" = 1 ]; then
     if pgrep -u "${user:-root}" -f 'Runner.Worker' >/dev/null; then
       echo "runner 가 작업을 돌리는 중이라 다시 띄우지 않습니다. 제한은 작업이 끝난 뒤 다시 돌리면 걸립니다."
