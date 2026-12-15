@@ -760,7 +760,7 @@ impl Eval<'_> {
                 if n < 3 {
                     None
                 } else {
-                    let jkind = if self.t.op[ri] == OP_ADV_INS_R { k.ins } else { k.dat };
+                    let op_code = self.t.op[ri];
                     let a = self.st.elems(ks[0]).and_then(|e| e.get(1).copied())?;
                     let mut sb = std::mem::take(&mut self.sbuf);
                     sb.clear();
@@ -771,12 +771,47 @@ impl Eval<'_> {
                         sb.push(' ');
                         let s0 = sb.len();
                         if np_str(self.st, k, &mut sb, ks[2], true) {
-                            let j = josa_for(k, jkind, &sb[s0..]);
+                            let j = josa_for(k, if op_code == OP_ADV_INS_R { k.ins } else { k.dat }, &sb[s0..]);
                             sb.push_str(j);
                             true
                         } else {
                             false
                         }
+                    };
+                    let s = if ok { Some(self.st.s(&sb)) } else { None };
+                    self.sbuf = sb;
+                    Some(self.st.tup(&[k.adv, s?]))
+                }
+            }
+            OP_RELCL_CONJ => {
+                if n < 3 {
+                    None
+                } else {
+                    let mut sb = std::mem::take(&mut self.sbuf);
+                    sb.clear();
+                    let ok = self.st.put_str(&mut sb, ks[0], true) && {
+                        sb.push(' ');
+                        self.st.put_str(&mut sb, ks[1], true)
+                    } && {
+                        sb.push(' ');
+                        self.st.put_str(&mut sb, ks[2], true)
+                    };
+                    let s = if ok { Some(self.st.s(&sb)) } else { None };
+                    self.sbuf = sb;
+                    s
+                }
+            }
+            OP_ADV_CONJ2O => {
+                if n < 2 {
+                    None
+                } else {
+                    let b = self.st.elems(ks[1]).and_then(|e| e.get(1).copied()).unwrap_or(ks[1]);
+                    let mut sb = std::mem::take(&mut self.sbuf);
+                    sb.clear();
+                    let ok = np_str(self.st, k, &mut sb, ks[0], true) && {
+                        let j = if batchim_last(&sb) > 0 { "이나 " } else { "나 " };
+                        sb.push_str(j);
+                        self.st.put_str(&mut sb, b, true)
                     };
                     let s = if ok { Some(self.st.s(&sb)) } else { None };
                     self.sbuf = sb;

@@ -17,7 +17,7 @@ static DEF_RX: LazyLock<Regex> = LazyLock::new(|| {
 });
 static ITEM_END_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:다|것)\.?$"));
 static DELETED_ONLY_RX: LazyLock<Regex> =
-    LazyLock::new(|| py::re_full(r"(?:\(\s*)?삭\s*제(?:\s*[,<〈＜\[][^\n]*)?\s*\)?\.?\s*"));
+    LazyLock::new(|| py::re_full(r"(?:\(\s*)?삭\s*제(?:\s*[,<〈＜\[\(][^\n]*)?\s*\)?\.?\s*"));
 static HEADING_RX: LazyLock<Regex> = LazyLock::new(|| {
     py::re_full(concat!(
         r"(?:제\s*\d+\s*(?:편|장|절|관)(?:\s*의\s*\d+)?(?:\s+[^.。]+)?",
@@ -28,7 +28,7 @@ static HEADING_RX: LazyLock<Regex> = LazyLock::new(|| {
 static ITEM_TRAIL_CONJ_RX: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?:[,;]\s*|\s+)(?:또는|및|혹은|그리고)\s*$"));
 static INLINE_ITEM_MARK_RX: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?:^|\s+)(?:(?:\d{1,2}|[가-하])\.\s*(?=\S)|\((?:[a-z가-하]|\d{1,2})\)\s+|[a-z]\)\s+)")
+    re(r"(?:^|\s+)(?:(?:\d{1,2}|[가-하])\.\s*(?=\S)|\((?:[a-z가-하]|\d{1,2})\)\s+|(?:\d{1,2}|[a-z가-하])\)\s+)")
 });
 static PRED_NOUN_RX: LazyLock<Regex> = LazyLock::new(|| re(r"^[가-힣ㆍ·]{2,}$"));
 static PRED_STEM_RX: LazyLock<Regex> = LazyLock::new(|| re(r"^[가-힣ㆍ·]{2,}(?:하|되)?$"));
@@ -328,10 +328,19 @@ fn extract_boundary_tokens(lexed: &str) -> Vec<&'static str> {
 }
 
 fn pred_coord<'a>(words: Vec<&'a str>, verb: &str) -> (Vec<&'a str>, String) {
-    if words.len() < 2
-        || !matches!(words[words.len() - 1], "또는" | "및" | "혹은")
-        || !py::is_match(&PRED_STEM_RX, verb)
+    let verb_ok = verb.is_empty() || py::is_match(&PRED_STEM_RX, verb);
+    if !verb_ok || words.is_empty() {
+        return (words, verb.to_string());
+    }
+    let last = words[words.len() - 1];
+    // 끝 어절이 CONJNO(예: "선임이나 위촉하여서는 아니된다", "법률이나 대통령령으로 정한다")인 술어·위임 병렬
+    if compute_tags(last).iter().any(|(t, _)| *t == "CONJNO")
+        && (words.len() < 2 || !compute_tags(words[words.len() - 2]).iter().any(|(t, _)| *t == "GEN"))
     {
+        let joined = if verb.is_empty() { last.to_string() } else { format!("{last} {verb}") };
+        return (words[..words.len() - 1].to_vec(), joined);
+    }
+    if words.len() < 2 || !matches!(last, "또는" | "및" | "혹은") {
         return (words, verb.to_string());
     }
     let is_noun = |w: &str| -> bool {
@@ -349,7 +358,11 @@ fn pred_coord<'a>(words: Vec<&'a str>, verb: &str) -> (Vec<&'a str>, String) {
     if i > 0 && compute_tags(words[i - 1]).iter().any(|(t, _)| *t == "GEN") {
         return (words, verb.to_string());
     }
-    let joined = format!("{} {verb}", words[i..].join(" "));
+    let joined = if verb.is_empty() {
+        words[i..].join(" ")
+    } else {
+        format!("{} {verb}", words[i..].join(" "))
+    };
     (words[..i].to_vec(), joined)
 }
 
@@ -784,6 +797,80 @@ pub fn analyze_text(text: &str, article: bool) -> Vec<V> {
     analyze_text_with_table(text, article, &kterm::TABLE)
 }
 
+fn is_empty_meta_clause(cl: &str) -> bool {
+    let lx = lex_refs(cl, None);
+    if !lx.refs.is_empty() || !lx.aliases.is_empty() || !lx.excl.is_empty() || !lx.incl.is_empty() {
+        return false;
+    }
+    !lx.s.chars().any(|c| c.is_alphanumeric())
+}
+
+fn retry_long_clause(cl: &str, si: usize, role: &str, table: &kterm::TermTable) -> Option<Vec<V>> {
+    // 1. 인라인 번호 목록(1) ... 2) ..., a. ... b. ...)으로 분할 시도
+    let marks: Vec<(usize, usize)> = INLINE_ITEM_MARK_RX
+        .find_iter(cl)
+        .filter_map(|m| m.ok().map(|m| (m.start(), m.end())))
+        .collect();
+    if marks.len() >= 2 {
+        let mut spans: Vec<(usize, usize, bool)> = Vec::with_capacity(marks.len() + 1);
+        if marks[0].0 > 0 {
+            spans.push((0, marks[0].0, false));
+        }
+        for idx in 0..marks.len() {
+            let start = marks[idx].1;
+            let end = if idx + 1 < marks.len() { marks[idx + 1].0 } else { cl.len() };
+            spans.push((start, end, true));
+        }
+        let mut out = Vec::new();
+        let mut all_ok = true;
+        for (start, end, is_item) in spans {
+            let part = strip(&cl[start..end]);
+            if part.is_empty() {
+                continue;
+            }
+            let (ok, mut res) = if is_item {
+                let (o1, r1) = analyze_clause(part);
+                if o1 { (o1, r1) } else { analyze_item_with_table(part, table) }
+            } else {
+                analyze_clause(part)
+            };
+            if !ok {
+                all_ok = false;
+                break;
+            }
+            res.set("sent", V::i(si as i64));
+            res.set("role", V::s(role));
+            res.set("text", V::s(part));
+            res.set("ok", V::Bool(true));
+            out.push(res);
+        }
+        if all_ok && !out.is_empty() {
+            return Some(out);
+        }
+    }
+    // 2. 무쉼표 연결어미 경계 분할 시도
+    let parts = lexer::clauses_long(cl);
+    if parts.len() < 2 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for p in parts {
+        let (ok, mut res) = analyze_clause(&p);
+        if ok {
+            res.set("sent", V::i(si as i64));
+            res.set("role", V::s(role));
+            res.set("text", V::s(&p));
+            res.set("ok", V::Bool(true));
+            out.push(res);
+        } else if let Some(again) = retry_with_table(&p, si, role, table) {
+            out.extend(again);
+        } else {
+            return None;
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
 /// 지정한 `kterm::TermTable`로 문장 목록을 분석한다(게이트 및 단위 테스트용).
 pub fn analyze_text_with_table(text: &str, article: bool, table: &kterm::TermTable) -> Vec<V> {
     let mut out = Vec::new();
@@ -804,6 +891,19 @@ pub fn analyze_text_with_table(text: &str, article: bool, table: &kterm::TermTab
         for (ci, cl) in clauses(sent).into_iter().enumerate() {
             let (ok, mut res) = analyze_clause(&cl);
             if !ok {
+                if res.get("reason") == Some(&V::s("unknownPredicate")) && is_empty_meta_clause(&cl) {
+                    continue;
+                }
+                if res.get("reason") == Some(&V::s("tooLong")) {
+                    if let Some(mut split_out) = retry_long_clause(&cl, si, role, table) {
+                        for (k, x) in split_out.iter_mut().enumerate() {
+                            let cnum = if k == 0 { ci } else { 1000 * (ci + 1) + k };
+                            x.set("clause", V::i(cnum as i64));
+                        }
+                        out.extend(split_out);
+                        continue;
+                    }
+                }
                 if let Some(mut again) = retry_with_table(&cl, si, role, table) {
                     for (k, x) in again.iter_mut().enumerate() {
                         let cnum = if k == 0 { ci } else { 1000 * (ci + 1) + k };
@@ -1063,6 +1163,60 @@ mod tests {
             deictic.contains("(⟦R0⟧의 금액 및 같은 호의 가산세)"),
             "지시 '같은 호' 병렬 읽기 소실: {deictic}"
         );
+    }
+
+    #[test]
+    fn issue_477_residual_failures_resolved() {
+        // (1) 전각 부호·개정이력 꼬리·빈/부호 조각 정리
+        for empty in [
+            "(6쪽중 제1쪽)",
+            "(앞쪽)",
+            "삭제 (2011.8.5)",
+            "<본조개정 2014.12.30>",
+            "<제8조에서 이동 2020.03.10>",
+        ] {
+            let out = analyze_text(empty, false);
+            assert!(out.is_empty(), "빈/개정이력 조각은 건너뛰어야 함: {empty} -> {:?}", out);
+        }
+        let fullwidth = "장관은 필요한 조치를 취할 수 있다． <본항개정 2021-05-01>";
+        let out_fw = analyze_text(fullwidth, false);
+        assert_eq!(out_fw.len(), 1);
+        assert_eq!(out_fw[0].get("ok"), Some(&V::Bool(true)), "전각/본항개정 실패: {:?}", out_fw);
+
+        // (2) CONJW/DET/CONJNO(-으나·-하나·누구나·다음·동) 및 술어 병렬 보강
+        for sent in [
+            "당사국은 필요한 경우 규정을 적용 또는 준용한다.",
+            "위원의 선임이나 위촉하여서는 아니 된다.",
+            "누구나 신청서를 제출할 수 있다.",
+            "청구인은 신청을 하였으나 위원회는 이를 기각하였다.",
+            "원고가 소를 제기하였으나 피고는 이를 다투지 아니하였다.",
+            "제1항에도 불구하고 필요한 경우에는 다음 사항을 정할 수 있다.",
+            "어느 당사국이든 동 규정을 준수하여야 한다.",
+            "관계 기관의 장은 계획을 수립하거나 또는 변경하는 경우 이를 통보하여야 한다.",
+        ] {
+            let out = analyze_text(sent, false);
+            assert!(!out.is_empty(), "결과 비어 있음: {sent}");
+            for c in &out {
+                assert_eq!(c.get("ok"), Some(&V::Bool(true)), "문법 보강 실패: {sent} -> {:?}", c);
+            }
+        }
+
+        // (3) 90어절 초과 장문 절 분할 (인라인 번호 목록 & 무쉼표 연결어미)
+        let long_inline = "이 협정의 목적상 다음 각 호의 용어를 정의한다 1) 체약국의 권한 있는 당국이 지정한 기관 및 관련 위원회의 업무 수행과 관리에 관한 기준 및 절차를 성실하게 준수하여야 한다 2) 관계 기관의 장은 협정의 이행을 위하여 필요한 자료와 정보를 정기적으로 수집하고 이를 관련 당국에 제출하여야 한다 3) 당사국은 이 협정의 원활한 시행을 위하여 필요한 행정적 지원과 기술적 협력을 지속적으로 제공하여야 한다 4) 각 당사국은 협정에 따른 의무의 이행 여부를 정기적으로 점검하고 필요한 경우 개선 조치를 마련하여 시행하여야 한다 5) 관계 중앙행정기관의 장은 필요한 경우 관련 위원회의 심의를 거쳐 세부적인 운영 기준과 절차를 정할 수 있다";
+        assert!(long_inline.split_whitespace().count() > 90);
+        let out_inline = analyze_text(long_inline, false);
+        assert!(out_inline.len() >= 5, "인라인 분할 실패: {:?}", out_inline);
+        for c in &out_inline {
+            assert_eq!(c.get("ok"), Some(&V::Bool(true)), "인라인 장문 실패: {:?}", c);
+        }
+
+        let long_loose = "시장과 도지사는 지역의 균형 있는 발전과 주민의 복리 증진을 위하여 필요한 종합적인 시책을 수립하고 이를 성실하게 시행하여야 하며 관계 중앙행정기관의 장과 협의하여 필요한 재원을 확보하고 관련 법령에 따라 적정하게 예산을 편성하여야 하고 매년 그 추진 실적을 평가하여 결과를 의회에 보고하여야 하며 주민의 의견을 수렴하여 정책에 반영하고 지속적인 개선 방안을 마련하여 이를 공개하여야 하고 관계 기관의 장은 이러한 시책의 원활한 추진을 위하여 필요한 행정적 및 재정적 지원을 적극적으로 제공하여야 하며 관련 기관은 필요한 자료를 신속하게 제출하여야 하고 시장은 필요한 경우 관계 전문가의 의견을 들을 수 있으며 위원회는 그 결과를 심의하여 관련 기관에 통보하여야 하고 그 결과를 정책 수립에 반영하여야 한다.";
+        assert!(long_loose.split_whitespace().count() > 95);
+        let out_loose = analyze_text(long_loose, false);
+        assert!(out_loose.len() >= 2, "무쉼표 장문 분할 실패: {:?}", out_loose);
+        for c in &out_loose {
+            assert_eq!(c.get("ok"), Some(&V::Bool(true)), "무쉼표 장문 실패: {:?}", c);
+        }
     }
 }
 
