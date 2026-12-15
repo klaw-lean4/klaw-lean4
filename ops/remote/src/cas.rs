@@ -124,8 +124,22 @@ impl<R: Read> Read for CappedReader<R> {
     }
 }
 
-/// tar 블록 패딩·헤더·EOF 블록 여유분 (최대 1 MiB).
-const TAR_FRAMING_ALLOWANCE: u64 = 1024 * 1024;
+/// tar 블록 패딩·헤더·확장 헤더·EOF 블록 여유분 (4,096개 소형 파일 기준 최대 4 MiB).
+const TAR_FRAMING_ALLOWANCE: u64 = 4 * 1024 * 1024;
+
+fn is_metadata_entry_type(et: tar::EntryType) -> bool {
+    matches!(
+        et,
+        tar::EntryType::GNULongName
+            | tar::EntryType::GNULongLink
+            | tar::EntryType::XHeader
+            | tar::EntryType::XGlobalHeader
+    )
+}
+
+fn is_supported_entry_type(et: tar::EntryType) -> bool {
+    matches!(et, tar::EntryType::Regular | tar::EntryType::Directory) || is_metadata_entry_type(et)
+}
 
 /// 바이트의 sha256과 tar.gz 압축 무결성·경로 안전성·풀린 크기 상한을 함께 확인한다.
 pub fn verify_archive_bytes(data: &[u8], expected_sha256: &str) -> (bool, String) {
@@ -175,16 +189,18 @@ pub fn verify_archive_bytes_with_limits(
             if entry_count > max_entries {
                 return (false, format!("archive entry count exceeds limit: > {max_entries}"));
             }
-            let path = match entry.path() {
-                Ok(p) => p.into_owned(),
-                Err(e) => return (false, format!("corrupt archive: {e}")),
-            };
-            if !is_safe_archive_path(&path) {
-                return (false, format!("unsafe archive member: {}", path.display()));
-            }
             let et = entry.header().entry_type();
-            if !matches!(et, tar::EntryType::Regular | tar::EntryType::Directory) {
+            if !is_supported_entry_type(et) {
                 return (false, format!("unsupported archive entry type: {et:?}"));
+            }
+            if !is_metadata_entry_type(et) {
+                let path = match entry.path() {
+                    Ok(p) => p.into_owned(),
+                    Err(e) => return (false, format!("corrupt archive: {e}")),
+                };
+                if !is_safe_archive_path(&path) {
+                    return (false, format!("unsafe archive member: {}", path.display()));
+                }
             }
             let declared = match entry.header().size() {
                 Ok(sz) => sz,
@@ -253,62 +269,87 @@ pub fn unpack_result_bytes_with_limits(
     let mut entry_count = 0usize;
     let mut total_unpacked = 0u64;
     let mut chunk = [0u8; 65536];
-    for entry in ar.entries().map_err(|e| e.to_string())? {
-        let mut entry = entry.map_err(|e| e.to_string())?;
-        entry_count += 1;
-        if entry_count > max_entries {
-            return Err(format!("archive entry count exceeds limit: > {max_entries}"));
-        }
-        let rel = entry.path().map_err(|e| e.to_string())?.into_owned();
-        if !is_safe_archive_path(&rel) {
-            return Err(format!("unsafe archive member: {}", rel.display()));
-        }
-        let et = entry.header().entry_type();
-        if !matches!(et, tar::EntryType::Regular | tar::EntryType::Directory) {
-            return Err(format!("unsupported archive entry type: {et:?}"));
-        }
-        let declared = entry.header().size().map_err(|e| e.to_string())?;
-        if declared > max_entry_bytes {
-            return Err(format!("archive entry exceeds size limit: {declared} > {max_entry_bytes}"));
-        }
-        if total_unpacked.saturating_add(declared) > max_total_bytes {
-            return Err(format!("archive unpacked size exceeds limit: > {max_total_bytes}"));
-        }
-        if et == tar::EntryType::Directory {
-            fs::create_dir_all(dst_dir.join(&rel)).map_err(|e| e.to_string())?;
-            continue;
-        }
-        if et.is_file() {
-            let target = dst_dir.join(&rel);
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    {
+        for entry in ar.entries().map_err(|e| e.to_string())? {
+            let mut entry = entry.map_err(|e| e.to_string())?;
+            entry_count += 1;
+            if entry_count > max_entries {
+                return Err(format!("archive entry count exceeds limit: > {max_entries}"));
             }
-            let mut out = fs::File::create(&target).map_err(|e| e.to_string())?;
-            let mut entry_read = 0u64;
-            loop {
-                let n = match entry.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(n) => n,
-                    Err(e) => {
+            let et = entry.header().entry_type();
+            if !is_supported_entry_type(et) {
+                return Err(format!("unsupported archive entry type: {et:?}"));
+            }
+            let declared = entry.header().size().map_err(|e| e.to_string())?;
+            if declared > max_entry_bytes {
+                return Err(format!("archive entry exceeds size limit: {declared} > {max_entry_bytes}"));
+            }
+            if total_unpacked.saturating_add(declared) > max_total_bytes {
+                return Err(format!("archive unpacked size exceeds limit: > {max_total_bytes}"));
+            }
+            if is_metadata_entry_type(et) {
+                let mut meta_read = 0u64;
+                loop {
+                    let n = entry.read(&mut chunk).map_err(|e| e.to_string())?;
+                    if n == 0 {
+                        break;
+                    }
+                    meta_read = meta_read.saturating_add(n as u64);
+                    total_unpacked = total_unpacked.saturating_add(n as u64);
+                    if meta_read > max_entry_bytes || total_unpacked > max_total_bytes {
+                        return Err(format!("archive unpacked size exceeds limit: > {max_total_bytes}"));
+                    }
+                }
+                continue;
+            }
+            let rel = entry.path().map_err(|e| e.to_string())?.into_owned();
+            if !is_safe_archive_path(&rel) {
+                return Err(format!("unsafe archive member: {}", rel.display()));
+            }
+            if et == tar::EntryType::Directory {
+                fs::create_dir_all(dst_dir.join(&rel)).map_err(|e| e.to_string())?;
+                continue;
+            }
+            if et.is_file() {
+                let target = dst_dir.join(&rel);
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                let mut out = fs::File::create(&target).map_err(|e| e.to_string())?;
+                let mut entry_read = 0u64;
+                loop {
+                    let n = match entry.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) => {
+                            let _ = fs::remove_file(&target);
+                            return Err(e.to_string());
+                        }
+                    };
+                    entry_read = entry_read.saturating_add(n as u64);
+                    total_unpacked = total_unpacked.saturating_add(n as u64);
+                    if entry_read > max_entry_bytes {
+                        let _ = fs::remove_file(&target);
+                        return Err(format!("archive entry exceeds size limit: > {max_entry_bytes}"));
+                    }
+                    if total_unpacked > max_total_bytes {
+                        let _ = fs::remove_file(&target);
+                        return Err(format!("archive unpacked size exceeds limit: > {max_total_bytes}"));
+                    }
+                    if let Err(e) = out.write_all(&chunk[..n]) {
                         let _ = fs::remove_file(&target);
                         return Err(e.to_string());
                     }
-                };
-                entry_read = entry_read.saturating_add(n as u64);
-                total_unpacked = total_unpacked.saturating_add(n as u64);
-                if entry_read > max_entry_bytes {
-                    let _ = fs::remove_file(&target);
-                    return Err(format!("archive entry exceeds size limit: > {max_entry_bytes}"));
-                }
-                if total_unpacked > max_total_bytes {
-                    let _ = fs::remove_file(&target);
-                    return Err(format!("archive unpacked size exceeds limit: > {max_total_bytes}"));
-                }
-                if let Err(e) = out.write_all(&chunk[..n]) {
-                    let _ = fs::remove_file(&target);
-                    return Err(e.to_string());
                 }
             }
+        }
+    }
+    let mut gz = ar.into_inner();
+    loop {
+        match gz.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => return Err(format!("corrupt archive: {e}")),
         }
     }
     Ok(())

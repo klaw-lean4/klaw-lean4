@@ -8,15 +8,23 @@ use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 pub const DEFAULT_LEASE_TTL: f64 = 300.0;
 pub const DEFAULT_HEARTBEAT_SEC: f64 = 60.0;
 pub const DEFAULT_OFFLINE_SEC: f64 = 300.0;
 
 fn gen_token() -> Result<String, String> {
-    let mut f = fs::File::open("/dev/urandom").map_err(|e| format!("open /dev/urandom failed: {e}"))?;
+    static URANDOM: OnceLock<Mutex<fs::File>> = OnceLock::new();
     let mut buf = [0u8; 24];
-    f.read_exact(&mut buf).map_err(|e| format!("read /dev/urandom failed: {e}"))?;
+    if let Some(lock) = URANDOM.get() {
+        let mut f = lock.lock().map_err(|_| "urandom mutex poisoned".to_string())?;
+        f.read_exact(&mut buf).map_err(|e| format!("read /dev/urandom failed: {e}"))?;
+    } else {
+        let mut f = fs::File::open("/dev/urandom").map_err(|e| format!("open /dev/urandom failed: {e}"))?;
+        f.read_exact(&mut buf).map_err(|e| format!("read /dev/urandom failed: {e}"))?;
+        let _ = URANDOM.set(Mutex::new(f));
+    }
     let mut out = String::with_capacity(48);
     for b in buf {
         use std::fmt::Write;

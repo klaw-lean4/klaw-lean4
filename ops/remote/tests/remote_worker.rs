@@ -470,13 +470,31 @@ fn test_433_archive_size_and_entry_limits() {
             tar.append_data(&mut hdr, "sem.jsonl", &payload[..]).unwrap();
             tar.finish().unwrap();
         }
-        gz.write_all(&vec![0u8; 3 * 1024 * 1024]).unwrap();
+        gz.write_all(&vec![0u8; 6 * 1024 * 1024]).unwrap();
         gz.finish().unwrap();
     }
     let trailing_sha = sha256_hex(&raw_trailing);
     let (ok_tr, reason_tr) =
         verify_archive_bytes_with_limits(&raw_trailing, &trailing_sha, 65536, 65536, 16);
     assert!(!ok_tr && reason_tr.contains("exceeds limit"));
+
+    // 100자를 넘는 긴 상대 경로(GNULongName 메타데이터 엔트리) 정상 허용 및 복원 확인
+    let long_src = td.path().join("long_src");
+    let long_rel = format!(
+        "shards/{}/{}/sem_records_output.jsonl",
+        "segment_alpha_".repeat(5),
+        "segment_beta_".repeat(5)
+    );
+    assert!(long_rel.len() > 120);
+    let long_file = long_src.join(&long_rel);
+    fs::create_dir_all(long_file.parent().unwrap()).unwrap();
+    fs::write(&long_file, "{\"long\":true}\n").unwrap();
+    let (long_bytes, long_sha) = pack_result_dir(&long_src).unwrap();
+    let (ok_long, reason_long) = verify_archive_bytes(&long_bytes, &long_sha);
+    assert!(ok_long, "long path rejected: {reason_long}");
+    let long_dst = td.path().join("long_dst");
+    unpack_result_bytes(&long_bytes, &long_dst).unwrap();
+    assert_eq!(fs::read_to_string(long_dst.join(&long_rel)).unwrap(), "{\"long\":true}\n");
 
     // 청크 업로드 압축 크기 상한 검증
     let store = ContentStore::new(td.path().join("cas")).unwrap();
