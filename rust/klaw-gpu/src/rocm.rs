@@ -107,6 +107,7 @@ fn load_lib_path(path: &Path) -> Option<Library> {
     }
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 fn load_helper_lib_path(path: &Path) -> Option<Library> {
     #[cfg(unix)]
     {

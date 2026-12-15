@@ -77,6 +77,63 @@ fn for_each_law(path: &str, mut f: impl FnMut(Value) -> bool) {
     }
 }
 
+fn collect_cleaned_units_for_gpu(law: &Value, texts: &mut Vec<String>, items: &mut Vec<String>) {
+    let Some(arts) = law.get("articles").and_then(|v| v.as_array()) else {
+        return;
+    };
+    for art in arts {
+        if klaw_rec::util::truthy(art.get("deleted")) || sem::art_future(art) {
+            continue;
+        }
+        if !klaw_rec::util::truthy(art.get("no_sem")) {
+            if let Some(at) = art.get("text").and_then(|v| v.as_str()) {
+                let ct = ksem_front::clean(at, true);
+                if !ct.is_empty() {
+                    texts.push(ct);
+                }
+            }
+        }
+        let Some(paras) = art.get("paras").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for para in paras {
+            if klaw_rec::util::truthy(para.get("deleted")) {
+                continue;
+            }
+            if let Some(pt) = para.get("text").and_then(|v| v.as_str()) {
+                if !pt.is_empty() {
+                    let ct = ksem_front::clean(pt, false);
+                    if !ct.is_empty() {
+                        texts.push(ct);
+                    }
+                }
+            }
+            let Some(it_arr) = para.get("items").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for it in it_arr {
+                if let Some(it_text) = it.get("text").and_then(|v| v.as_str()) {
+                    let t = ksem_front::clean(it_text, false);
+                    if !t.is_empty() && t != "삭제" {
+                        items.push(t);
+                    }
+                }
+                let Some(subs) = it.get("subs").and_then(|v| v.as_array()) else {
+                    continue;
+                };
+                for sub in subs {
+                    if let Some(stext) = sub.get("text").and_then(|v| v.as_str()) {
+                        let t = ksem_front::clean(stext, false);
+                        if !t.is_empty() && t != "삭제" {
+                            items.push(t);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// 대용량 `laws.jsonl` 원문 줄을 `chunk_size` 단위로 읽어 `rayon` 워커에서 병렬 JSON 역직렬화·매핑한 뒤 입력 순서대로 소비한다.
 fn for_each_law_par_map<T: Send>(
     path: &str,
@@ -115,6 +172,46 @@ fn for_each_law_par_map<T: Send>(
         for item in mapped.into_iter().flatten() {
             consume_fn(item);
         }
+    }
+}
+
+fn for_each_law_gpu_batch<T: Send>(
+    path: &str,
+    chunk_size: usize,
+    prewarm_fn: impl Fn(&[Value]) + Sync,
+    map_fn: impl Fn(Value) -> Option<T> + Sync,
+    mut consume_fn: impl FnMut(T),
+) {
+    let rd = BufReader::with_capacity(
+        1 << 20,
+        File::open(path).unwrap_or_else(|e| die(&format!("laws {path}: {e}"))),
+    );
+    let cap = chunk_size.max(256);
+    let mut raw_lines: Vec<String> = Vec::with_capacity(cap);
+    let mut flush_batch = |lines: &mut Vec<String>| {
+        let laws: Vec<Value> = lines
+            .par_iter()
+            .filter_map(|s| unwrap_law_json_line(s))
+            .collect();
+        lines.clear();
+        prewarm_fn(&laws);
+        let mapped: Vec<Option<T>> = laws.into_par_iter().map(&map_fn).collect();
+        for item in mapped.into_iter().flatten() {
+            consume_fn(item);
+        }
+    };
+    for ln in rd.lines() {
+        let ln = ln.expect("read laws");
+        if ln.trim().is_empty() {
+            continue;
+        }
+        raw_lines.push(ln);
+        if raw_lines.len() >= cap {
+            flush_batch(&mut raw_lines);
+        }
+    }
+    if !raw_lines.is_empty() {
+        flush_batch(&mut raw_lines);
     }
 }
 
@@ -439,57 +536,92 @@ fn cmd_run(o: HashMap<String, String>) {
     let (mut cached_n, mut n_laws, mut n_typing) = (0u64, 0u64, 0u64);
     let mut typing_out: Option<BufWriter<File>> = o.get("typing").map(|p| BufWriter::new(File::create(p).expect("typing")));
 
-    for_each_law_par_map(
-        &laws_path,
-        window,
-        |l| {
-            if is_ctx(&l) {
-                return None;
+    let gpu_active = ksem_front::gpu_mode_active();
+    let rec_todo_ref = &rec_todo;
+    let rec_ver_active = rec_ver.is_some();
+    let sem_dir_ref = &sem_dir;
+
+    let map_law = |l: Value| {
+        if is_ctx(&l) {
+            return None;
+        }
+        let lid = klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null));
+        let w = sem::worker(&l, &env);
+        let exp_opt = if need_dst.contains(&lid) {
+            let exp = klaw_rec::rec::parse_expired(l.get("expired"));
+            if exp.is_empty() { None } else { Some(exp) }
+        } else {
+            None
+        };
+        let src_opt = if need_src.contains(&lid) { Some(l) } else { None };
+        Some((lid, w, exp_opt, src_opt))
+    };
+
+    let consume_law = |(lid, w, exp_opt, src_opt): (String, sem::WorkOut, Option<Vec<klaw_rec::rec::ExpRow>>, Option<Value>)| {
+        if let Some(exp) = exp_opt {
+            dst_expired.insert(lid.clone(), exp);
+        }
+        if let Some(sl) = src_opt {
+            src_laws.insert(lid.clone(), sl);
+        }
+        n_laws += 1;
+        if let Some(e) = w.err {
+            errors.insert(lid, e);
+            return;
+        }
+        cached_n += w.cached as u64;
+        total.absorb(w.st.as_ref().unwrap()).unwrap_or_else(|e| die(&e));
+        for (nm, nx) in w.expired {
+            if nx > 0 {
+                *total.expired.entry(nm.to_string()).or_insert(0) += nx;
             }
-            let lid = klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null));
-            let w = sem::worker(&l, &env);
-            let exp_opt = if need_dst.contains(&lid) {
-                let exp = klaw_rec::rec::parse_expired(l.get("expired"));
-                if exp.is_empty() { None } else { Some(exp) }
-            } else {
-                None
-            };
-            let src_opt = if need_src.contains(&lid) { Some(l) } else { None };
-            Some((lid, w, exp_opt, src_opt))
-        },
-        |(lid, w, exp_opt, src_opt)| {
-            if let Some(exp) = exp_opt {
-                dst_expired.insert(lid.clone(), exp);
+        }
+        for (kind, n, b) in w.shard_lines {
+            let f = files.entry((kind, n)).or_insert_with(|| {
+                BufWriter::new(File::create(sd.join(format!("{kind}-{n:02}.jsonl"))).expect("shard"))
+            });
+            f.write_all(&b).unwrap();
+        }
+        for t in w.typing {
+            n_typing += 1;
+            if let Some(f) = typing_out.as_mut() {
+                f.write_all(&pyjson::line(&t, Style::Std)).unwrap();
             }
-            if let Some(sl) = src_opt {
-                src_laws.insert(lid.clone(), sl);
-            }
-            n_laws += 1;
-            if let Some(e) = w.err {
-                errors.insert(lid, e);
-                return;
-            }
-            cached_n += w.cached as u64;
-            total.absorb(w.st.as_ref().unwrap()).unwrap_or_else(|e| die(&e));
-            for (nm, nx) in w.expired {
-                if nx > 0 {
-                    *total.expired.entry(nm.to_string()).or_insert(0) += nx;
+        }
+    };
+
+    if gpu_active {
+        for_each_law_gpu_batch(
+            &laws_path,
+            window,
+            |laws| {
+                let mut texts = Vec::new();
+                let mut items = Vec::new();
+                for l in laws {
+                    if is_ctx(l) {
+                        continue;
+                    }
+                    let lid = klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null));
+                    let skip_cached = if rec_ver_active {
+                        !sem::volatile(l) && !rec_todo_ref.contains(&lid)
+                    } else {
+                        sem_dir_ref.join(format!("{lid}.jsonl")).exists()
+                    };
+                    if !skip_cached {
+                        collect_cleaned_units_for_gpu(l, &mut texts, &mut items);
+                    }
                 }
-            }
-            for (kind, n, b) in w.shard_lines {
-                let f = files.entry((kind, n)).or_insert_with(|| {
-                    BufWriter::new(File::create(sd.join(format!("{kind}-{n:02}.jsonl"))).expect("shard"))
-                });
-                f.write_all(&b).unwrap();
-            }
-            for t in w.typing {
-                n_typing += 1;
-                if let Some(f) = typing_out.as_mut() {
-                    f.write_all(&pyjson::line(&t, Style::Std)).unwrap();
+                if !texts.is_empty() || !items.is_empty() {
+                    let _ = ksem_front::prewarm_earley_for_cleaned_units(&texts, &items);
                 }
-            }
-        },
-    );
+            },
+            map_law,
+            consume_law,
+        );
+    } else {
+        for_each_law_par_map(&laws_path, window, map_law, consume_law);
+    }
+    ksem_front::shutdown_gpu_worker();
     for (_, mut f) in files {
         f.flush().unwrap();
     }
@@ -586,6 +718,7 @@ fn cmd_run(o: HashMap<String, String>) {
         "sem_seconds": (t_sem * 1000.0).round() / 1000.0,
         "phase_ms": ps.to_json_ms(),
         "norm_sent_cache": {"hits": ps.norm_cache_hits, "misses": ps.norm_cache_misses},
+        "gpu": ksem_front::gpu_earley_stats_json(),
     });
     if let Some(p) = o.get("knp-collect") {
         let mut v: Vec<String> = klaw_rec::rec::KNP_COLLECT.get().unwrap().lock().unwrap().drain().collect();

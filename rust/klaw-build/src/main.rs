@@ -612,7 +612,57 @@ fn run(args: &[&str]) -> R<String> {
     run_cmd(c, None)
 }
 
-fn run_with_gpu(args: &[&str], gpu: GpuMode) -> R<String> {
+fn find_existing_klaw_gpu_bin(rust_root: &Path) -> Option<PathBuf> {
+    if let Ok(ov) = std::env::var("KLAW_GPU_BIN") {
+        let p = PathBuf::from(ov.trim());
+        if is_exec(&p) {
+            return Some(p);
+        }
+    }
+    let exe_name = format!("klaw-gpu{}", std::env::consts::EXE_SUFFIX);
+    for cand in [
+        rust_root.join("klaw-gpu").join("target").join("release").join(&exe_name),
+        rust_root.join("target").join("release").join(&exe_name),
+        rust_root.join("klaw-gpu").join("target").join("debug").join(&exe_name),
+        rust_root.join("target").join("debug").join(&exe_name),
+    ] {
+        if is_exec(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn ensure_klaw_gpu_bin(rust_root: &Path, gpu: GpuMode) -> Option<PathBuf> {
+    if !gpu.is_active() {
+        return None;
+    }
+    if let Some(p) = find_existing_klaw_gpu_bin(rust_root) {
+        return Some(p);
+    }
+    static BUILD_ONCE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    BUILD_ONCE
+        .get_or_init(|| {
+            let manifest = rust_root.join("klaw-gpu").join("Cargo.toml");
+            if !manifest.is_file() {
+                return None;
+            }
+            let status = Command::new("cargo")
+                .args(["build", "--manifest-path"])
+                .arg(&manifest)
+                .arg("--release")
+                .status()
+                .ok()?;
+            if status.success() {
+                find_existing_klaw_gpu_bin(rust_root)
+            } else {
+                None
+            }
+        })
+        .clone()
+}
+
+fn run_with_gpu(args: &[&str], gpu: GpuMode, rust_root: Option<&Path>) -> R<String> {
     let mut c = Command::new(args[0]);
     c.args(&args[1..]);
     c.env("KLAW_GPU", gpu.as_str());
@@ -620,6 +670,11 @@ fn run_with_gpu(args: &[&str], gpu: GpuMode) -> R<String> {
         c.env("KLAW_GPU_BACKEND", be);
     } else {
         c.env("KLAW_GPU_BACKEND", "off");
+    }
+    if let Some(rr) = rust_root {
+        if let Some(gbin) = ensure_klaw_gpu_bin(rr, gpu) {
+            c.env("KLAW_GPU_BIN", gbin);
+        }
     }
     c.env("KLAW_GPU_STAGING_CAP_BYTES", kmem::GPU_STAGING_MEM.to_string());
     run_cmd(c, None)
@@ -978,6 +1033,7 @@ struct Build {
     refs_checked: Option<PathBuf>,
     faults_n: usize,
     rep: Option<Value>,
+    gpu_sem_report: Option<Value>,
     typing_path: Option<PathBuf>,
     penalty: Option<(PathBuf, PathBuf)>,
     mods: Vec<Value>,
@@ -1089,7 +1145,7 @@ impl Build {
             doc_stats: std::collections::BTreeMap::new(),
             laws_path: None,
             resolve_dir: None, junyong_idx: Vec::new(), nrefs: 0, edges: Vec::new(),
-            refs_checked: None, faults_n: 0, rep: None, typing_path: None, penalty: None, mods: Vec::new(),
+            refs_checked: None, faults_n: 0, rep: None, gpu_sem_report: None, typing_path: None, penalty: None, mods: Vec::new(),
             timings: Vec::new(), tmp: None, a, env,
         })
     }
@@ -2190,6 +2246,7 @@ struct SemOut {
     penalty: (PathBuf, PathBuf),
     typing_path: PathBuf,
     rep: Value,
+    gpu_report: Option<Value>,
 }
 
 fn stage_sem_inner(b: &Build, tmp_root: &Path) -> R<(Option<SemOut>, Vec<String>)> {
@@ -2249,12 +2306,13 @@ fn stage_sem_inner(b: &Build, tmp_root: &Path) -> R<(Option<SemOut>, Vec<String>
     }
     c.extend(["--chains-out".into(), ps(&chp), "--coverage".into(), ps(&cov), "--typing".into(), ps(&typ),
               "--report".into(), ps(&r1), "--penalty".into(), ps(&pen), "--penalty-stats".into(), ps(&pen_st)]);
-    run_with_gpu(&c.iter().map(|x| x.as_str()).collect::<Vec<_>>(), b.a.gpu)?;
+    run_with_gpu(&c.iter().map(|x| x.as_str()).collect::<Vec<_>>(), b.a.gpu, Some(&b.env.rust_root))?;
     let old_knp = Path::new(&b.a.out).join("sem").join("_knp_cache.pkl");
     if old_knp.exists() {
         let _ = fs::remove_file(&old_knp);
     }
     let rep1 = read_json(&r1)?;
+    let gpu_report = rep1.get("gpu").cloned();
     logs.push(format!("[5 sem] Rust 문장층(klaw-sem)으로 법령 {}개", s(&rep1, "laws")));
     let rep2 = rep1.clone();
     let rep = read_json(&cov)?;
@@ -2276,7 +2334,7 @@ fn stage_sem_inner(b: &Build, tmp_root: &Path) -> R<(Option<SemOut>, Vec<String>
     }
     let fr: Vec<String> = rep["fail_reason"].as_object().map(|m| m.iter().map(|(k, v)| format!("{k} {}", py_str(v))).collect()).unwrap_or_default();
     logs.push(format!("        실패 사유: {}", fr.join(", ")));
-    Ok((Some(SemOut { penalty: (pen, pen_st), typing_path: typ, rep }), logs))
+    Ok((Some(SemOut { penalty: (pen, pen_st), typing_path: typ, rep, gpu_report }), logs))
 }
 
 fn stage_sem(b: &mut Build) -> R<bool> {
@@ -2286,6 +2344,7 @@ fn stage_sem(b: &mut Build) -> R<bool> {
         b.penalty = Some(s.penalty);
         b.typing_path = Some(s.typing_path);
         b.rep = Some(s.rep);
+        b.gpu_sem_report = s.gpu_report;
     }
     for ln in logs {
         println!("{ln}");
@@ -2369,6 +2428,7 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
 
     let norm_cache = sub_cache_dir(b.a.cache_dir.as_deref(), "norm");
     let gpu_mode = b.a.gpu;
+    let rust_root_ref = &b.env.rust_root;
 
     // klaw-norm check 와 klaw-num fines 는 입력·출력이 독립이므로 예산(conc)이 2 이상이면 동시에 실행한다 (#362).
     let (r_norm, r_fines): (R<String>, R<String>) = if conc <= 1 {
@@ -2377,7 +2437,7 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
         if let Some(nc) = norm_cache.as_deref() {
             cmd.extend(["--cache-dir", nc]);
         }
-        let rn = run_with_gpu(&cmd, gpu_mode);
+        let rn = run_with_gpu(&cmd, gpu_mode, Some(rust_root_ref));
         let mut fc = Command::new(&num_bin);
         fc.args(["fines", "--laws", &laws_p, "--jobs", &jobs_s]);
         let rf = run_cmd(fc, Some(&fines_raw));
@@ -2391,7 +2451,7 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
                 if let Some(nc) = nc_ref {
                     cmd.extend(["--cache-dir", nc]);
                 }
-                run_with_gpu(&cmd, gpu_mode)
+                run_with_gpu(&cmd, gpu_mode, Some(rust_root_ref))
             });
             let h_fines = sc.spawn(|| {
                 let mut fc = Command::new(&num_bin);
@@ -2476,7 +2536,7 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
                 serde_json::from_str::<Value>(o.trim()).map_err(e("klaw-emit penalty"))
             });
             let h_chk = sc.spawn(|| {
-                let o = run_with_gpu(&[emit_bin.as_str(), "checks", "--in", &ed_s, "--out", &out_s, "--mutations", &mut_s, "--jobs", &emit_jobs_s], gpu_mode)?;
+                let o = run_with_gpu(&[emit_bin.as_str(), "checks", "--in", &ed_s, "--out", &out_s, "--mutations", &mut_s, "--jobs", &emit_jobs_s], gpu_mode, Some(rust_root_ref))?;
                 serde_json::from_str::<Value>(o.trim()).map_err(e("klaw-emit checks"))
             });
             (
@@ -2556,7 +2616,9 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
 
 fn stage_shards(b: &mut Build) -> R<bool> {
     // [5 sem]/[7 check] 완료 직후 Lean 샤드·lake 진입 전에 GPU 스테이징 예산을 명시적으로 회수한다.
-    let _ = reclaim_gpu_before_lake(b.tmp.as_deref());
+    if !reclaim_gpu_before_lake(b.tmp.as_deref()) {
+        eprintln!("[klaw-build] WARN: GPU staging active count non-zero before lake");
+    }
     if b.a.no_lean {
         return Ok(false);
     }
@@ -2745,6 +2807,7 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
             "gpu_mode": b.a.gpu.as_str(),
             "gpu_staging_cap_bytes": if b.a.gpu.is_active() { kmem::GPU_STAGING_MEM } else { 0 },
             "gpu_reclaimed_before_lake": !kmem::is_gpu_staging_active(),
+            "gpu_sem": b.gpu_sem_report,
         });
         let path = p(b, "build_stages.json");
         let tmp = PathBuf::from(format!("{}.tmp", path.display()));
@@ -2807,6 +2870,7 @@ fn run_build(b: &mut Build) -> R<Option<String>> {
                         b.penalty = Some(so.penalty);
                         b.typing_path = Some(so.typing_path);
                         b.rep = Some(so.rep);
+                        b.gpu_sem_report = so.gpu_report;
                     }
                     for ln in elogs.into_iter().chain(tlogs).chain(slogs) {
                         println!("{ln}");

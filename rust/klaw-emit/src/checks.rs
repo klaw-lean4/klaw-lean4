@@ -10,7 +10,7 @@
 
 use crate::pyval::{divmod1000, json_str, py_cmp, py_eq, V, R};
 use crate::{for_lines, lean_doc, prune_stale_lean, write_if_changed};
-use klaw_norm::cert::{solve_norm_sat_cpu, NormSatCert, NormSatProblem};
+use klaw_norm::cert::{solve_norm_sat_batch_auto, NormSatCert, NormSatProblem};
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
@@ -991,7 +991,14 @@ pub fn emit_checks(input: &Path, out: &Path, mutations: Option<&Path>) -> R<Chec
         fit: fit_rx(),
     };
     // 무모순 인증서 고르기 (원자 번호가 여기서 먼저 매겨진다)
+    struct PendingSat {
+        line: usize,
+        extra: Vec<Vec<(u32, bool)>>,
+        atoms: Vec<usize>,
+        prob: NormSatProblem,
+    }
     let mut certs_ok: Vec<CertOk> = Vec::new();
+    let mut pending_sat: Vec<PendingSat> = Vec::new();
     let mut certs_total = 0usize;
     each(&p("certs"), |i, cert| {
         certs_total += 1;
@@ -1052,21 +1059,13 @@ pub fn emit_checks(input: &Path, out: &Path, mutations: Option<&Path>) -> R<Chec
         }
         if atoms.len() <= ATOM_CAP {
             if let Ok(prob) = NormSatProblem::from_norm_pair(&a_conds, &a_excs, &b_conds, &b_excs, &extra_clauses) {
-                match solve_norm_sat_cpu(&prob) {
-                    NormSatCert::Unsat(unsat) => {
-                        certs_ok.push(CertOk {
-                            line: i,
-                            proof: CertProof::Resolution {
-                                extra: extra_clauses,
-                                steps: unsat.steps,
-                            },
-                        });
-                        return Ok(());
-                    }
-                    NormSatCert::Sat(_) => {
-                        return Ok(());
-                    }
-                }
+                pending_sat.push(PendingSat {
+                    line: i,
+                    extra: extra_clauses,
+                    atoms,
+                    prob,
+                });
+                return Ok(());
             }
             if extra_clauses.is_empty() && atoms.len() <= ENUM_FALLBACK_CAP {
                 certs_ok.push(CertOk {
@@ -1077,6 +1076,23 @@ pub fn emit_checks(input: &Path, out: &Path, mutations: Option<&Path>) -> R<Chec
         }
         Ok(())
     })?;
+    if !pending_sat.is_empty() {
+        let probs: Vec<NormSatProblem> = pending_sat.iter().map(|p| p.prob.clone()).collect();
+        let (solved, _gpu_n, _be) = solve_norm_sat_batch_auto(&probs);
+        for (item, cert) in pending_sat.into_iter().zip(solved) {
+            if let NormSatCert::Unsat(unsat) = cert {
+                certs_ok.push(CertOk {
+                    line: item.line,
+                    proof: CertProof::Resolution {
+                        extra: item.extra,
+                        steps: unsat.steps,
+                    },
+                });
+            }
+            let _ = item.atoms;
+        }
+        certs_ok.sort_by_key(|c| c.line);
+    }
     lap("certs");
     // 상한 이내 과태료: 덩어리마다 한 진술
     let over_pick = |f: &V| -> R<bool> { Ok(py_cmp(f.at("amount")?, f.at("cap")?)? == Ordering::Greater) };

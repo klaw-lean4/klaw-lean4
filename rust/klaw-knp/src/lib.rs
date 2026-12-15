@@ -85,6 +85,111 @@ impl Analyzer {
         0
     }
 
+    /// 명사구 텍스트 배치를 `klaw-gpu worker` (`OP_CYK_DERIVABLE_BATCH`) 로 사전 필터링해
+    /// 유도 불가 항목은 CPU CYK 트리 할당 없이 즉시 메모한다.
+    pub fn prewarm_texts_gpu(&self, texts: &[String]) -> usize {
+        if texts.is_empty() {
+            return 0;
+        }
+        let Ok(bin) = std::env::var("KLAW_GPU_BIN") else {
+            return 0;
+        };
+        let bin_p = Path::new(bin.trim());
+        if !bin_p.is_file() {
+            return 0;
+        }
+        let mut todo: Vec<(TKey, Vec<String>, Vec<(np::K, String)>)> = Vec::new();
+        for text in texts {
+            let (body, refs, pfx) = np::template_of(text);
+            let key = TKey { body, n_refs: refs.len(), pfx };
+            if self.memo.lock().unwrap().get(&key).is_some() {
+                continue;
+            }
+            let phs: Vec<String> = (0..key.n_refs).map(|i| format!("\x01{i}\x01")).collect();
+            let Ok(Some(us)) = np::units_from_body(&self.kiwi, &key.body, &phs, &key.pfx) else {
+                continue;
+            };
+            if us.len() >= 4 && us.len() <= 64 {
+                todo.push((key, phs, us));
+            }
+        }
+        if todo.is_empty() {
+            return 0;
+        }
+        let mut payload = Vec::with_capacity(4 + todo.len() * 16);
+        payload.extend_from_slice(&(todo.len() as u32).to_le_bytes());
+        for (_, _, us) in &todo {
+            payload.extend_from_slice(&(us.len() as u16).to_le_bytes());
+            for (k, _) in us {
+                let code = match k {
+                    np::K::N => 0u8,
+                    np::K::Gen => 1,
+                    np::K::Cj => 2,
+                    np::K::V => 3,
+                    np::K::Vetm => 4,
+                    np::K::Cv => 5,
+                    np::K::Case => 6,
+                    np::K::Adv => 7,
+                    np::K::Det => 8,
+                };
+                payload.push(code);
+            }
+        }
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
+        let Ok(mut child) = Command::new(bin_p)
+            .arg("worker")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return 0;
+        };
+        let mut ok_flags = None;
+        if let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) {
+            let mut hdr = [0u8; 9];
+            hdr[0..4].copy_from_slice(b"KGW1");
+            hdr[4] = 2; // OP_CYK_DERIVABLE_BATCH
+            hdr[5..9].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            if stdin.write_all(&hdr).is_ok()
+                && stdin.write_all(&payload).is_ok()
+                && stdin.flush().is_ok()
+            {
+                let mut rhdr = [0u8; 9];
+                if stdout.read_exact(&mut rhdr).is_ok() && &rhdr[0..4] == b"KGR1" && rhdr[4] == 0 {
+                    let rlen = u32::from_le_bytes([rhdr[5], rhdr[6], rhdr[7], rhdr[8]]) as usize;
+                    let mut rbuf = vec![0u8; rlen];
+                    if stdout.read_exact(&mut rbuf).is_ok() && rbuf.len() == 5 + todo.len() {
+                        ok_flags = Some(rbuf[5..].to_vec());
+                    }
+                }
+            }
+            drop(stdin);
+        }
+        let _ = child.wait();
+        let Some(flags) = ok_flags else {
+            return 0;
+        };
+        let mut pruned = 0usize;
+        for ((key, _phs, us), flag) in todo.into_iter().zip(flags) {
+            let res = if flag == 0 {
+                pruned += 1;
+                Res {
+                    ok: false,
+                    why: Some("grammar"),
+                    readings: vec![],
+                    heads: vec![],
+                    truncated: false,
+                }
+            } else {
+                np::gram_only(&us)
+            };
+            self.memo.lock().unwrap().insert(key, Arc::new(res));
+        }
+        pruned
+    }
+
     /// `knp.analyze(text)`
     pub fn analyze(&self, text: &str) -> Result<Analysis, String> {
         let (body, refs, pfx) = np::template_of(text);
