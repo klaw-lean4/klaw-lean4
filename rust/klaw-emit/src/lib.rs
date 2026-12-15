@@ -280,12 +280,7 @@ fn emit_list_r5(rs: &[&Ref]) -> String {
         });
     }
     let m = rs.len() / 2;
-    format!("(appR5\n    {}\n    {})", emit_list_r5(&xs_slice(rs, 0, m)), emit_list_r5(&xs_slice(rs, m, rs.len())))
-}
-
-#[inline]
-fn xs_slice<'a, T>(xs: &'a [T], a: usize, b: usize) -> &'a [T] {
-    &xs[a..b]
+    format!("(appR5\n    {}\n    {})", emit_list_r5(&rs[..m]), emit_list_r5(&rs[m..]))
 }
 
 fn emit_list_rg(gs: &[&str]) -> String {

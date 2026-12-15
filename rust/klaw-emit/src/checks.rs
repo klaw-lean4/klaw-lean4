@@ -1052,15 +1052,20 @@ pub fn emit_checks(input: &Path, out: &Path, mutations: Option<&Path>) -> R<Chec
         }
         if atoms.len() <= ATOM_CAP {
             if let Ok(prob) = NormSatProblem::from_norm_pair(&a_conds, &a_excs, &b_conds, &b_excs, &extra_clauses) {
-                if let NormSatCert::Unsat(unsat) = solve_norm_sat_cpu(&prob) {
-                    certs_ok.push(CertOk {
-                        line: i,
-                        proof: CertProof::Resolution {
-                            extra: extra_clauses,
-                            steps: unsat.steps,
-                        },
-                    });
-                    return Ok(());
+                match solve_norm_sat_cpu(&prob) {
+                    NormSatCert::Unsat(unsat) => {
+                        certs_ok.push(CertOk {
+                            line: i,
+                            proof: CertProof::Resolution {
+                                extra: extra_clauses,
+                                steps: unsat.steps,
+                            },
+                        });
+                        return Ok(());
+                    }
+                    NormSatCert::Sat(_) => {
+                        return Ok(());
+                    }
                 }
             }
             if extra_clauses.is_empty() && atoms.len() <= ENUM_FALLBACK_CAP {
@@ -1301,11 +1306,12 @@ mod tests {
             "[{{\"law\":\"000001\",\"law_name\":\"시험법A\",\"art\":1000,\"para\":1,\"item\":0,\"mod\":\"OBL\",\"act\":\"신고\",\"conds\":[[\"c0\",false]],\"excs\":[]}},{{\"law\":\"000002\",\"law_name\":\"시험법B\",\"art\":2000,\"para\":1,\"item\":0,\"mod\":\"PROH\",\"act\":\"신고\",\"conds\":[],\"excs\":[\"c23\"]}},[{}]]\n",
             extra.join(",")
         );
-        fs::write(in_dir.join("certs.jsonl"), cert_line).unwrap();
+        let sat_line = "[{\"law\":\"000001\",\"law_name\":\"시험법A\",\"art\":3000,\"para\":1,\"item\":0,\"mod\":\"OBL\",\"act\":\"신고\",\"conds\":[[\"s0\",false]],\"excs\":[]},{\"law\":\"000002\",\"law_name\":\"시험법B\",\"art\":4000,\"para\":1,\"item\":0,\"mod\":\"PROH\",\"act\":\"신고\",\"conds\":[[\"s1\",false]],\"excs\":[]}]\n";
+        fs::write(in_dir.join("certs.jsonl"), format!("{cert_line}{sat_line}")).unwrap();
 
         let r = emit_checks(&in_dir, &out_dir, None).unwrap();
-        assert_eq!(r.certs_total, 1);
-        assert_eq!(r.certs_ok, 1);
+        assert_eq!(r.certs_total, 2);
+        assert_eq!(r.certs_ok, 1, "satisfiable norm pair must not fall back to SubsetCheck");
         let k0 = fs::read_to_string(out_dir.join("lean/KLawC/Checks/K0000.lean")).unwrap();
         assert!(k0.contains("KLawC.ResolutionCert.consistent_of_res_extra"));
         assert!(k0.contains("by decide +kernel"));
