@@ -13,8 +13,18 @@ pub struct CatalogItem {
     pub name: String,
     pub kind: String,
     pub eff: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub detail_link: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub org_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub org_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub evt_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub evt_kind_code: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -282,6 +292,11 @@ pub fn parse_list_page(bytes: &[u8], spec: &TargetSpec) -> Result<(Option<usize>
                                 .map(|s| s.trim().to_string())
                                 .unwrap_or_default()
                         });
+                        let opt_field = |tag: Option<&str>| -> Option<String> {
+                            tag.and_then(|t| current_fields.get(t))
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                        };
                         items.push(CatalogItem {
                             serial,
                             law_id,
@@ -289,6 +304,11 @@ pub fn parse_list_page(bytes: &[u8], spec: &TargetSpec) -> Result<(Option<usize>
                             kind,
                             eff,
                             source,
+                            detail_link: opt_field(spec.detail_link_tag),
+                            org_name: opt_field(spec.org_name_tag),
+                            org_code: opt_field(spec.org_code_tag),
+                            evt_kind: opt_field(spec.evt_kind_tag),
+                            evt_kind_code: opt_field(spec.evt_kind_code_tag),
                         });
                     }
                     in_item = false;

@@ -11,7 +11,7 @@ pub struct RateLimiter {
 
 impl RateLimiter {
     pub fn new(rps: f64) -> Self {
-        let clamped = rps.clamp(1.0, 20.0);
+        let clamped = rps.clamp(0.5, 20.0);
         Self {
             interval: Duration::from_secs_f64(1.0 / clamped),
             next_slot: Mutex::new(Instant::now()),
@@ -64,7 +64,7 @@ mod tests {
     #[test]
     fn clamps_rps() {
         let low = RateLimiter::new(0.1);
-        assert_eq!(low.interval(), Duration::from_secs(1));
+        assert_eq!(low.interval(), Duration::from_secs(2));
         let high = RateLimiter::new(100.0);
         assert_eq!(high.interval(), Duration::from_millis(50));
     }
