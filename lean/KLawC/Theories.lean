@@ -8,3 +8,4 @@ import KLawC.Theories.Cover
 import KLawC.Theories.EarleyCert
 import KLawC.Theories.LocalReserve
 import KLawC.Theories.TreatyLevel
+import KLawC.Theories.ResolutionCert

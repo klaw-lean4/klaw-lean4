@@ -10,6 +10,7 @@
 
 use crate::pyval::{divmod1000, json_str, py_cmp, py_eq, V, R};
 use crate::{for_lines, lean_doc, prune_stale_lean, write_if_changed};
+use klaw_norm::cert::{solve_norm_sat_cpu, NormSatCert, NormSatProblem};
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
@@ -19,7 +20,9 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 const CHUNK: usize = 400;
-const ATOM_CAP: usize = 12;
+/// `ResolutionCert.lean`(`checkRes_sound`) 도입으로 해제된 무모순 인증서 원자 수 상한 (`12` → `64`, `#456` Track `GPU-D`).
+pub const ATOM_CAP: usize = 64;
+const ENUM_FALLBACK_CAP: usize = 12;
 pub const SHARD_MODS: usize = 400;
 /// `Checks/T*.lean` 법령 해시 버킷 수 (`#388` Part 5-M4: 단일 법령 수정 시 재컴파일 `.olean` < 5%).
 pub const TYPING_BUCKETS: usize = 64;
@@ -341,7 +344,7 @@ fn r_conflict(ctx: &mut Ctx, k: usize, c: &V, md: &str, i: usize) -> R<Vec<Strin
     let v = cover_verdict(ctx, a, b)?;
     ctx.mutate("conflicts", i, &[("lean", &lean), ("cover", v)])?;
     l.push(format!("/-- 덮개 판정({}): 원자 수와 무관한 선형 검사, 뜻은 Cover.classify_sound. -/", v));
-    l.push(format!("theorem c{k}_cover : KLawC.Cover.classifyNorms c{k}a c{k}b = .{v} := by decide\n"));
+    l.push(format!("theorem c{k}_cover : KLawC.Cover.classifyNorms c{k}a c{k}b = .{v} := by decide +kernel\n"));
     Ok(l)
 }
 
@@ -408,14 +411,56 @@ fn contra<'a>(a: &'a V, b: &'a V) -> R<Option<(&'static str, &'a V, bool)>> {
     Ok(None)
 }
 
+enum CertProof {
+    UnitContra(&'static str, usize, bool),
+    Resolution {
+        extra: Vec<Vec<(u32, bool)>>,
+        steps: Vec<(u32, u32, u32)>,
+    },
+    SubsetCheck(Vec<usize>),
+}
+
 struct CertOk {
     line: usize,
-    atoms: Vec<usize>,
-    pair: Option<(&'static str, usize, bool)>,
+    proof: CertProof,
+}
+
+fn unpack_cert(v: &V) -> R<(&V, &V, Option<&[V]>)> {
+    match v {
+        V::List(xs) if xs.len() == 2 => Ok((&xs[0], &xs[1], None)),
+        V::List(xs) if xs.len() == 3 => Ok((&xs[0], &xs[1], Some(xs[2].as_list()?))),
+        V::List(xs) => Err(format!("ValueError: expected 2 or 3 values to unpack, got {}", xs.len())),
+        _ => Err(format!("TypeError: cannot unpack non-iterable {} object", v.type_name())),
+    }
+}
+
+fn fmt_res_steps(steps: &[(u32, u32, u32)]) -> String {
+    if steps.is_empty() {
+        return "[]".into();
+    }
+    let items: Vec<String> = steps
+        .iter()
+        .map(|&(l, r, p)| format!("({l}, {r}, {p})"))
+        .collect();
+    format!("[{}]", items.join(", "))
+}
+
+fn fmt_res_clauses(clauses: &[Vec<(u32, bool)>]) -> String {
+    let items: Vec<String> = clauses
+        .iter()
+        .map(|c| {
+            let lits: Vec<String> = c
+                .iter()
+                .map(|&(a, neg)| format!("({a}, {})", tf(neg)))
+                .collect();
+            format!("[{}]", lits.join(", "))
+        })
+        .collect();
+    format!("[{}]", items.join(", "))
 }
 
 fn r_cert(ctx: &mut Ctx, k: usize, cert: &V, t: &CertOk) -> R<Vec<String>> {
-    let (a, b) = pair(cert)?;
+    let (a, b, _) = unpack_cert(cert)?;
     let act = a.at("act")?;
     let mut head = vec![
         format!(
@@ -425,16 +470,37 @@ fn r_cert(ctx: &mut Ctx, k: usize, cert: &V, t: &CertOk) -> R<Vec<String>> {
         format!("def k{}a : Norm := {}", k, ctx.norm_lit(a, act)?),
         format!("def k{}b : Norm := {}", k, ctx.norm_lit(b, act)?),
     ];
-    let thm = match t.pair {
-        Some((kind, x, sv)) => match kind {
-            "contra" => format!("  clash_false_of_contra _ _ {} {} (by decide) (by decide)\n", x, tf(sv)),
-            "cond_exc" => format!("  clash_false_of_cond_exc _ _ {} (by decide) (by decide)\n", x),
-            "exc_cond" => format!("  clash_false_of_exc_cond _ _ {} (by decide) (by decide)\n", x),
-            _ => format!("  clash_false_of_self_contra _ _ {} (by decide)\n", x),
-        },
-        None => format!("  consistent_of_check _ _ {} (by decide) (by decide) (by decide +kernel)\n", list_repr(t.atoms.iter())),
-    };
-    head.push(format!("theorem k{k}_consistent : ∀ v, clash k{k}a k{k}b v = false :=\n{thm}"));
+    match &t.proof {
+        CertProof::UnitContra(kind, x, sv) => {
+            let thm = match *kind {
+                "contra" => format!("  clash_false_of_contra _ _ {} {} (by decide +kernel) (by decide +kernel)\n", x, tf(*sv)),
+                "cond_exc" => format!("  clash_false_of_cond_exc _ _ {} (by decide +kernel) (by decide +kernel)\n", x),
+                "exc_cond" => format!("  clash_false_of_exc_cond _ _ {} (by decide +kernel) (by decide +kernel)\n", x),
+                _ => format!("  clash_false_of_self_contra _ _ {} (by decide +kernel)\n", x),
+            };
+            head.push(format!("theorem k{k}_consistent : ∀ v, clash k{k}a k{k}b v = false :=\n{thm}"));
+        }
+        CertProof::Resolution { extra, steps } => {
+            let steps_s = fmt_res_steps(steps);
+            if extra.is_empty() {
+                head.push(format!(
+                    "theorem k{k}_consistent : ∀ v, clash k{k}a k{k}b v = false :=\n  KLawC.ResolutionCert.consistent_of_res _ _ {steps_s} (by decide +kernel)\n"
+                ));
+            } else {
+                let extra_s = fmt_res_clauses(extra);
+                head.push(format!("def k{k}_extra : List KLawC.ResolutionCert.Clause := {extra_s}"));
+                head.push(format!(
+                    "theorem k{k}_consistent : ∀ v, KLawC.ResolutionCert.evalCnf v k{k}_extra = true → clash k{k}a k{k}b v = false :=\n  KLawC.ResolutionCert.consistent_of_res_extra _ _ k{k}_extra {steps_s} (by decide +kernel)\n"
+                ));
+            }
+        }
+        CertProof::SubsetCheck(atoms) => {
+            head.push(format!(
+                "theorem k{k}_consistent : ∀ v, clash k{k}a k{k}b v = false :=\n  consistent_of_check _ _ {} (by decide +kernel) (by decide +kernel) (by decide +kernel)\n",
+                list_repr(atoms.iter())
+            ));
+        }
+    }
     Ok(head)
 }
 
@@ -522,7 +588,7 @@ fn r_qty(ctx: &mut Ctx, k: usize, c: &V, md: &str, i: usize) -> R<Vec<String>> {
         ),
         format!("def q{}a : Iv := {}", k, fmt(alo, ahi, a)),
         format!("def q{}b : Iv := {}", k, fmt(blo, bhi, b)),
-        format!("theorem q{k}_disjoint : ∀ p q : Nat, ¬ (q{k}a.memQ p q ∧ q{k}b.memQ p q) := disjointQ_sound _ _ (by decide)\n"),
+        format!("theorem q{k}_disjoint : ∀ p q : Nat, ¬ (q{k}a.memQ p q ∧ q{k}b.memQ p q) := disjointQ_sound _ _ (by decide +kernel)\n"),
     ])
 }
 
@@ -580,13 +646,13 @@ fn r_typing_named(ctx: &mut Ctx, ident: &str, t: &V, md: &str, i: usize) -> R<Ve
         if all_r {
             ctx.mutate("typing", i, &[("lean", &format!("KLawC.Checks.{md}.{ident}_unreserved"))])?;
             l.push(format!(
-                "theorem {ident}_unreserved : ∀ r, KLawC.LocalReserve.reserved r {ident} = false :=\n  KLawC.LocalReserve.all_unreserved _ (by decide)\n"
+                "theorem {ident}_unreserved : ∀ r, KLawC.LocalReserve.reserved r {ident} = false :=\n  KLawC.LocalReserve.all_unreserved _ (by decide +kernel)\n"
             ));
         } else {
             ctx.mutate("typing", i, &[("lean", &format!("KLawC.Checks.{md}.{ident}_strict"))])?;
-            l.push(format!("theorem {ident}_strict : KLawC.LocalReserve.reserved KLawC.LocalReserve.strict {ident} = false := by decide"));
+            l.push(format!("theorem {ident}_strict : KLawC.LocalReserve.reserved KLawC.LocalReserve.strict {ident} = false := by decide +kernel"));
             l.push(format!(
-                "theorem {ident}_some : ∃ r ∈ KLawC.LocalReserve.readings, KLawC.LocalReserve.reserved r {ident} = true :=\n  KLawC.exists_reading _ _ (by decide)\n"
+                "theorem {ident}_some : ∃ r ∈ KLawC.LocalReserve.readings, KLawC.LocalReserve.reserved r {ident} = true :=\n  KLawC.exists_reading _ _ (by decide +kernel)\n"
             ));
         }
         return Ok(l);
@@ -598,7 +664,7 @@ fn r_typing_named(ctx: &mut Ctx, ident: &str, t: &V, md: &str, i: usize) -> R<Ve
             doc(t, "law_name")?, ksem_label(t)?, lv, s(t.at("mod")?), doc_cut(t, "text", 200)?
         ),
         format!("def {ident} : Clause := ⟨{lv}, {}, false⟩", mod_lit(t)?),
-        format!("theorem {ident}_illtyped : wellTyped {ident} = false := by decide\n"),
+        format!("theorem {ident}_illtyped : wellTyped {ident} = false := by decide +kernel\n"),
     ])
 }
 
@@ -730,7 +796,7 @@ fn r_fit(ctx: &mut Ctx, k: usize, r: &V, md: &str, i: usize) -> R<Vec<String>> {
         ),
         format!("def f{}a : Norm := {}", k, ctx.norm_lit(a, act)?),
         format!("def f{}b : Norm := {}", k, ctx.norm_lit(b, act)?),
-        format!("theorem f{k}_resolved : ∀ v, sat [fitClause {fa} f{k}b] v = true → clash f{k}a f{k}b v = false :=\n  fun v h => fit_resolves _ _ {fa} (by decide) v h\n"),
+        format!("theorem f{k}_resolved : ∀ v, sat [fitClause {fa} f{k}b] v = true → clash f{k}a f{k}b v = false :=\n  fun v h => fit_resolves _ _ {fa} (by decide +kernel) v h\n"),
     ])
 }
 
@@ -753,7 +819,7 @@ fn r_restrict(ctx: &mut Ctx, k: usize, r: &V, md: &str, i: usize) -> R<Vec<Strin
             "/-- [공존·한정어] 「{}」 {}: {}\n  「{}」 {}: {}\n  금지 쪽에만 있는 한정어를 만족하지 않는 이행이 의무·허용을 지키면서 금지를 피한다. -/",
             doc(a, "law")?, s(a.at("art")?), doc_cut(a, "text", 200)?, doc(b, "law")?, s(b.at("art")?), doc_cut(b, "text", 200)?
         ),
-        format!("theorem r{k}_coexist : ∃ w : Nat → Bool, KLawC.Restrict.meets w [{qa}] = true ∧ KLawC.Restrict.meets w [{qb}] = false :=\n  KLawC.Restrict.coexist _ _ (by decide)\n"),
+        format!("theorem r{k}_coexist : ∃ w : Nat → Bool, KLawC.Restrict.meets w [{qa}] = true ∧ KLawC.Restrict.meets w [{qb}] = false :=\n  KLawC.Restrict.coexist _ _ (by decide +kernel)\n"),
     ])
 }
 
@@ -769,7 +835,7 @@ fn r_window(ctx: &mut Ctx, k: usize, r: &V, md: &str, i: usize) -> R<Vec<String>
             doc(w, "pos")?, doc(w, "neg")?, t, s(w.at("kind")?)
         ),
         format!(
-            "theorem w{k}_window : KLawC.Restrict.inW {} {} {t} = true ∧ KLawC.Restrict.inW {} {} {t} = false := by decide\n",
+            "theorem w{k}_window : KLawC.Restrict.inW {} {} {t} = true ∧ KLawC.Restrict.inW {} {} {t} = false := by decide +kernel\n",
             s(idx(wa, 0)?), opt(idx(wa, 1)?), s(idx(wb, 0)?), opt(idx(wb, 1)?)
         ),
     ])
@@ -786,7 +852,7 @@ fn r_specialis(ctx: &mut Ctx, k: usize, r: &V, md: &str, i: usize) -> R<Vec<Stri
         ),
         format!("def s{}g : Norm := {}", k, ctx.norm_lit(g, act)?),
         format!("def s{}s : Norm := {}", k, ctx.norm_lit(sp, act)?),
-        format!("theorem s{k}_special : KLawC.Specialis.subsumes s{k}g s{k}s = true := by decide"),
+        format!("theorem s{k}_special : KLawC.Specialis.subsumes s{k}g s{k}s = true := by decide +kernel"),
         format!("theorem s{k}_resolved : ∀ v, KLawC.Specialis.effClash s{k}g s{k}s v = false := KLawC.Specialis.resolves _ _\n"),
     ])
 }
@@ -863,7 +929,7 @@ fn r_farkas(ctx: &mut Ctx, k: usize, f: &V, md: &str, i: usize) -> R<Vec<String>
     }
     let docs = format!("[C·기한 모순] 같은 법령 가족의 기한 제약이 함께 성립할 수 없다 (Farkas 인증서)\n{}", lines.join("\n"));
     Ok(vec![format!(
-        "/-- {} -/\ntheorem z{} : ∀ x : Nat → Int, ¬ ∀ c ∈ ([{}] : List KLawC.Farkas.Lin), KLawC.Farkas.sat x c :=\n  fun x => KLawC.Farkas.check_sound [{}] _ x (by decide)\n",
+        "/-- {} -/\ntheorem z{} : ∀ x : Nat → Int, ¬ ∀ c ∈ ([{}] : List KLawC.Farkas.Lin), KLawC.Farkas.sat x c :=\n  fun x => KLawC.Farkas.check_sound [{}] _ x (by decide +kernel)\n",
         docs, k, cs.join(", "), ls.join(", ")
     )])
 }
@@ -929,24 +995,85 @@ pub fn emit_checks(input: &Path, out: &Path, mutations: Option<&Path>) -> R<Chec
     let mut certs_total = 0usize;
     each(&p("certs"), |i, cert| {
         certs_total += 1;
-        let (a, b) = pair(&cert)?;
+        let (a, b, extra_opt) = unpack_cert(&cert)?;
         let mut set = BTreeSet::new();
-        for n in [a, b] {
-            for c in n.at("conds")?.as_list()? {
-                set.insert(ctx.atoms.get(pair(c)?.0)?);
+        let mut a_conds: Vec<(u32, bool)> = Vec::new();
+        let mut a_excs: Vec<u32> = Vec::new();
+        let mut b_conds: Vec<(u32, bool)> = Vec::new();
+        let mut b_excs: Vec<u32> = Vec::new();
+
+        for c in a.at("conds")?.as_list()? {
+            let (x, ng) = pair(c)?;
+            let id = ctx.atoms.get(x)?;
+            set.insert(id);
+            a_conds.push((id as u32, ng.truthy()));
+        }
+        for c in b.at("conds")?.as_list()? {
+            let (x, ng) = pair(c)?;
+            let id = ctx.atoms.get(x)?;
+            set.insert(id);
+            b_conds.push((id as u32, ng.truthy()));
+        }
+        for e in a.at("excs")?.as_list()? {
+            let id = ctx.atoms.get(e)?;
+            set.insert(id);
+            a_excs.push(id as u32);
+        }
+        for e in b.at("excs")?.as_list()? {
+            let id = ctx.atoms.get(e)?;
+            set.insert(id);
+            b_excs.push(id as u32);
+        }
+
+        let mut extra_clauses: Vec<Vec<(u32, bool)>> = Vec::new();
+        if let Some(ex_list) = extra_opt {
+            for cl in ex_list {
+                let mut lits = Vec::new();
+                for lit_v in cl.as_list()? {
+                    let (x, ng) = pair(lit_v)?;
+                    let id = ctx.atoms.get(x)?;
+                    set.insert(id);
+                    lits.push((id as u32, ng.truthy()));
+                }
+                extra_clauses.push(lits);
             }
         }
-        for n in [a, b] {
-            for e in n.at("excs")?.as_list()? {
-                set.insert(ctx.atoms.get(e)?);
-            }
-        }
+
         let atoms: Vec<usize> = set.into_iter().collect();
-        if let Some((kind, x, sv)) = contra(a, b)? {
-            let xa = ctx.atoms.get(x)?;
-            certs_ok.push(CertOk { line: i, atoms, pair: Some((kind, xa, sv)) });
-        } else if atoms.len() <= ATOM_CAP {
-            certs_ok.push(CertOk { line: i, atoms, pair: None });
+        if extra_clauses.is_empty() {
+            if let Some((kind, x, sv)) = contra(a, b)? {
+                let xa = ctx.atoms.get(x)?;
+                certs_ok.push(CertOk {
+                    line: i,
+                    proof: CertProof::UnitContra(kind, xa, sv),
+                });
+                return Ok(());
+            }
+        }
+        if atoms.len() <= ATOM_CAP {
+            if let Ok(prob) = NormSatProblem::from_norm_pair(&a_conds, &a_excs, &b_conds, &b_excs, &extra_clauses) {
+                match solve_norm_sat_cpu(&prob) {
+                    NormSatCert::Unsat(unsat) => {
+                        certs_ok.push(CertOk {
+                            line: i,
+                            proof: CertProof::Resolution {
+                                extra: extra_clauses,
+                                steps: unsat.steps,
+                            },
+                        });
+                        return Ok(());
+                    }
+                    NormSatCert::Sat(_) => {
+                        return Ok(());
+                    }
+                }
+            }
+            if extra_clauses.is_empty() && atoms.len() <= ENUM_FALLBACK_CAP {
+                certs_ok.push(CertOk {
+                    line: i,
+                    proof: CertProof::SubsetCheck(atoms),
+                });
+            }
         }
         Ok(())
     })?;
@@ -1152,6 +1279,42 @@ mod tests {
         let r2 = emit_checks(&in_dir, &out_dir, None).unwrap();
         assert_eq!(r2.written, 1, "only 1 bucket file should be rewritten, got {}", r2.written);
         assert_eq!(r2.unchanged, t_files.len() - 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emit_checks_generates_resolution_cert_above_12_atoms_with_decide_kernel() {
+        let dir = std::env::temp_dir().join(format!("klaw_emit_rescert_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let in_dir = dir.join("in");
+        let out_dir = dir.join("out");
+        fs::create_dir_all(&in_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        for empty_name in ["conflicts", "qconf", "typing", "res_pairs", "fines", "farkas"] {
+            fs::write(in_dir.join(format!("{empty_name}.jsonl")), b"").unwrap();
+        }
+
+        // 원자 24개(> 12) 함의 사슬 모순: a 는 c0=true 요구, b 는 c23 을 예외(false)로 두고,
+        // extra CNF 절들이 c0 -> c1 -> ... -> c23 을 강제한다.
+        let mut extra = Vec::new();
+        for idx in 0..23 {
+            extra.push(format!("[[\"c{idx}\", true], [\"c{}\", false]]", idx + 1));
+        }
+        let cert_line = format!(
+            "[{{\"law\":\"000001\",\"law_name\":\"시험법A\",\"art\":1000,\"para\":1,\"item\":0,\"mod\":\"OBL\",\"act\":\"신고\",\"conds\":[[\"c0\",false]],\"excs\":[]}},{{\"law\":\"000002\",\"law_name\":\"시험법B\",\"art\":2000,\"para\":1,\"item\":0,\"mod\":\"PROH\",\"act\":\"신고\",\"conds\":[],\"excs\":[\"c23\"]}},[{}]]\n",
+            extra.join(",")
+        );
+        let sat_line = "[{\"law\":\"000001\",\"law_name\":\"시험법A\",\"art\":3000,\"para\":1,\"item\":0,\"mod\":\"OBL\",\"act\":\"신고\",\"conds\":[[\"s0\",false]],\"excs\":[]},{\"law\":\"000002\",\"law_name\":\"시험법B\",\"art\":4000,\"para\":1,\"item\":0,\"mod\":\"PROH\",\"act\":\"신고\",\"conds\":[[\"s1\",false]],\"excs\":[]}]\n";
+        fs::write(in_dir.join("certs.jsonl"), format!("{cert_line}{sat_line}")).unwrap();
+
+        let r = emit_checks(&in_dir, &out_dir, None).unwrap();
+        assert_eq!(r.certs_total, 2);
+        assert_eq!(r.certs_ok, 1, "satisfiable norm pair must not fall back to SubsetCheck");
+        let k0 = fs::read_to_string(out_dir.join("lean/KLawC/Checks/K0000.lean")).unwrap();
+        assert!(k0.contains("KLawC.ResolutionCert.consistent_of_res_extra"));
+        assert!(k0.contains("by decide +kernel"));
 
         let _ = fs::remove_dir_all(&dir);
     }
