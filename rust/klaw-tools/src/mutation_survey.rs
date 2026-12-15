@@ -82,6 +82,51 @@ pub fn find_referenced_article(text: &str) -> Option<(i64, i64, String)> {
     None
 }
 
+pub fn replace_reference(
+    text: &str,
+    target_no: i64,
+    target_br: i64,
+    cite_token: &str,
+    replacement: &str,
+) -> Result<String, String> {
+    if cite_token == replacement {
+        return Err("same-value".into());
+    }
+    static ART_RX: OnceLock<Regex> = OnceLock::new();
+    static NO_RX: OnceLock<Regex> = OnceLock::new();
+    static CITE_RX: OnceLock<Regex> = OnceLock::new();
+    let art_rx = ART_RX.get_or_init(|| Regex::new(r"(?s)<조문단위(?:\s[^>]*)?>.*?</조문단위>").unwrap());
+    let no_rx = NO_RX.get_or_init(|| {
+        Regex::new(r"<조문번호>(\d+)</조문번호>(?:\s*<조문가지번호>(\d+)</조문가지번호>)?").unwrap()
+    });
+    let cite_rx = CITE_RX.get_or_init(|| Regex::new(r"제(\d+)조(?:의(\d+))?").unwrap());
+
+    for m in art_rx.find_iter(text) {
+        let s = m.as_str();
+        let Some(c) = no_rx.captures(s) else { continue };
+        let n: i64 = c[1].parse().unwrap_or(0);
+        let b: i64 = c.get(2).and_then(|x| x.as_str().parse().ok()).unwrap_or(0);
+        if n == target_no && b == target_br {
+            continue;
+        }
+        for cap in cite_rx.captures_iter(s) {
+            let rn: i64 = cap[1].parse().unwrap_or(0);
+            let rb: i64 = cap.get(2).and_then(|x| x.as_str().parse().ok()).unwrap_or(0);
+            let Some(full) = cap.get(0) else { continue };
+            if rn == target_no && rb == target_br && full.as_str() == cite_token {
+                let start = m.start() + full.start();
+                let end = m.start() + full.end();
+                let mut out = String::with_capacity(text.len() - (end - start) + replacement.len());
+                out.push_str(&text[..start]);
+                out.push_str(replacement);
+                out.push_str(&text[end..]);
+                return Ok(out);
+            }
+        }
+    }
+    Err("reference-not-found".into())
+}
+
 fn seed_key(seed: u64, name: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325 ^ seed;
     for b in name.as_bytes() {
@@ -181,7 +226,7 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
         if !rew_done {
-            if let Ok(mutated) = replace_once(&raw, &cite_token, "제99999조") {
+            if let Ok(mutated) = replace_reference(&raw, target_no, target_br, &cite_token, "제99999조") {
                 variants.push(("rewrite_reference_number", mutated));
             }
         }
@@ -288,6 +333,16 @@ mod tests {
             find_referenced_article(with_cross),
             Some((3, 2, "제3조의2".to_string()))
         );
+    }
+
+    #[test]
+    fn replace_reference_rewrites_citing_article_without_touching_target_or_branch() {
+        let xml = "<법령><조문단위><조문번호>1</조문번호><조문내용>제1조(목적) 제2조의2 및 제2조에 따른다.</조문내용></조문단위><조문단위><조문번호>2</조문번호><조문내용>제2조(정의) 정의이다.</조문내용></조문단위><조문단위><조문번호>2</조문번호><조문가지번호>2</조문가지번호><조문내용>제2조의2(특례) 특례.</조문내용></조문단위></법령>";
+        let mutated = replace_reference(xml, 2, 0, "제2조", "제99999조").unwrap();
+        assert!(mutated.contains("제1조(목적) 제2조의2 및 제99999조에 따른다."));
+        assert!(mutated.contains("제2조(정의) 정의이다."));
+        assert!(replace_reference(xml, 2, 0, "제2조", "제2조").is_err());
+        assert!(replace_reference(xml, 99, 0, "제99조", "제99999조").is_err());
     }
 
     #[test]
