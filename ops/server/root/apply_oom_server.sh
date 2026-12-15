@@ -20,8 +20,18 @@ for s in /sys/fs/cgroup/user.slice/user-*.slice; do
   fi
 done
 
-install -d /etc/systemd/system/user-.slice.d /etc/systemd/oomd.conf.d \
+install -d /etc/systemd/system/user-.slice.d /etc/systemd/system/user@.service.d /etc/systemd/oomd.conf.d \
   /etc/systemd/system.conf.d /etc/systemd/system/-.slice.d /etc/sysctl.d /etc/modules-load.d
+
+cat > /etc/systemd/system/user@.service.d/50-klaw-user-manager.conf <<'EOF'
+# #472 klaw-queue 가 하위 scope 의 MemoryHigh/MemoryMax 를 직접 제어하고
+# klaw-psi-guard 가 호스트 전역 PSI 를 감시하므로, user@.service 에 대한 oomd 50% 오폭 킬을 끄고
+# 비정상 종료 시 사용자 D-Bus 매니저를 자동 복구한다.
+[Service]
+ManagedOOMMemoryPressure=auto
+Restart=on-failure
+RestartSec=2s
+EOF
 
 cat > /etc/systemd/system/user-.slice.d/50-klaw-memory.conf <<'EOF'
 # #150 사용자마다 메모리 상한. MemoryHigh 를 넘으면 커널이 그 사용자 것부터 회수·감속하고,
@@ -55,9 +65,20 @@ EOF
 
 modprobe softdog
 sysctl -p /etc/sysctl.d/60-klaw-panic.conf
-systemctl daemon-reload          # slice 상한·oomd 설정
+systemctl daemon-reload          # slice·user@.service 상한·oomd 설정
 systemctl daemon-reexec          # system.conf.d 워치독 (PID 1 다시 실행, 돌던 서비스는 그대로)
 systemctl restart systemd-oomd
+
+for udir in /var/lib/systemd/linger/*; do
+  [ -e "$udir" ] || continue
+  uname=$(basename "$udir")
+  uid=$(id -u "$uname" 2>/dev/null || true)
+  [ -n "$uid" ] || continue
+  if ! systemctl is-active --quiet "user@${uid}.service"; then
+    systemctl reset-failed "user@${uid}.service" || true
+    systemctl start "user@${uid}.service" || true
+  fi
+done
 
 echo "== 확인"
 systemctl show -p RuntimeWatchdogUSec
