@@ -16,12 +16,95 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 /// 파일 하나의 결과: 파이썬 `_scan_xml` 의 (root_tag, elements, text_characters, error).
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct FileRes {
     root: String,
     elements: u64,
     chars: u64,
     error: String,
+}
+
+fn decode_xml_text(data: &[u8]) -> Result<std::borrow::Cow<'_, str>, String> {
+    if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return std::str::from_utf8(&data[3..])
+            .map(std::borrow::Cow::Borrowed)
+            .map_err(|e| format!("utf8: {e}"));
+    }
+    if data.starts_with(&[0xFE, 0xFF]) || data.starts_with(&[0xFF, 0xFE]) {
+        let be = data[0] == 0xFE;
+        let body = &data[2..];
+        if body.len() % 2 != 0 {
+            return Err("utf16: odd byte length".into());
+        }
+        let u16s = body
+            .chunks_exact(2)
+            .map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) });
+        let mut out = String::with_capacity(body.len() / 2);
+        for r in char::decode_utf16(u16s) {
+            out.push(r.map_err(|e| format!("utf16: {e}"))?);
+        }
+        return Ok(std::borrow::Cow::Owned(out));
+    }
+    std::str::from_utf8(data)
+        .map(std::borrow::Cow::Borrowed)
+        .map_err(|e| format!("utf8: {e}"))
+}
+
+fn count_roxml_dom(node: roxmltree::Node<'_, '_>, elements: &mut u64, chars: &mut u64) {
+    *elements += 1;
+    let mut seg_len = 0u64;
+    let mut nonspace = false;
+    for ch in node.children() {
+        if ch.is_text() {
+            if let Some(t) = ch.text() {
+                for c in t.chars() {
+                    seg_len += 1;
+                    if !scan::py_isspace(c) {
+                        nonspace = true;
+                    }
+                }
+            }
+        } else if ch.is_element() {
+            if nonspace {
+                *chars += seg_len;
+            }
+            seg_len = 0;
+            nonspace = false;
+            count_roxml_dom(ch, elements, chars);
+        }
+    }
+    if nonspace {
+        *chars += seg_len;
+    }
+}
+
+fn audit_xml_bytes(data: &[u8]) -> FileRes {
+    match scan::scan_bytes(data) {
+        scan::Verdict::Valid { root, elements, chars } => {
+            FileRes { root, elements, chars, error: String::new() }
+        }
+        scan::Verdict::Defer(reason) => {
+            let text = match decode_xml_text(data) {
+                Ok(t) => t,
+                Err(e) => return FileRes { error: format!("xml-invalid: {reason} ({e})"), ..Default::default() },
+            };
+            let opts = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
+            match roxmltree::Document::parse_with_options(&text, opts) {
+                Ok(doc) => {
+                    let root_el = doc.root_element();
+                    let root = match root_el.tag_name().namespace() {
+                        Some(ns) if !ns.is_empty() => format!("{{{ns}}}{}", root_el.tag_name().name()),
+                        _ => root_el.tag_name().name().to_string(),
+                    };
+                    let mut elements = 0u64;
+                    let mut chars = 0u64;
+                    count_roxml_dom(root_el, &mut elements, &mut chars);
+                    FileRes { root, elements, chars, error: String::new() }
+                }
+                Err(e) => FileRes { error: format!("xml-invalid: {reason} ({e})"), ..Default::default() },
+            }
+        }
+    }
 }
 
 fn die(msg: &str) -> ! {
@@ -287,14 +370,7 @@ fn main() {
             .with_min_len(8)
             .map(|p| match std::fs::read(p) {
                 Err(e) => FileRes { error: format!("io: {e}"), ..Default::default() },
-                Ok(data) => match scan::scan_bytes(&data) {
-                    scan::Verdict::Valid { root, elements, chars } => {
-                        FileRes { root, elements, chars, error: String::new() }
-                    }
-                    scan::Verdict::Defer(reason) => {
-                        FileRes { error: format!("xml-invalid: {reason}"), ..Default::default() }
-                    }
-                },
+                Ok(data) => audit_xml_bytes(&data),
             })
             .collect();
         verdicts.extend(part);
@@ -394,4 +470,43 @@ fn main() {
     so.flush().unwrap();
     drop(so);
     std::process::exit(if invalid_total != 0 { 1 } else { 0 });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_accepts_valid_pi_doctype_namespace_and_rejects_broken_xml() {
+        // 1) PI + DOCTYPE + namespace 가 있는 적법한 XML 은 Defer 되더라도 표준 파서 폴백으로 Valid 판정되어야 한다 (#497).
+        let valid_pi_ns = r#"<?xml version="1.0" encoding="UTF-8"?>
+<?xml-stylesheet type="text/xsl" href="law.xsl"?>
+<!DOCTYPE 법령>
+<ns:법령 xmlns:ns="https://law.go.kr/ns">
+  <ns:기본정보><ns:법령명>시험법</ns:법령명></ns:기본정보>
+</ns:법령>"#.as_bytes();
+        assert!(matches!(scan::scan_bytes(valid_pi_ns), scan::Verdict::Defer(_)));
+        let r = audit_xml_bytes(valid_pi_ns);
+        assert!(r.error.is_empty(), "유효 XML 이 실패 처리됨: {:?}", r);
+        assert_eq!(r.root, "{https://law.go.kr/ns}법령");
+        assert_eq!(r.elements, 3);
+        assert_eq!(r.chars, 3);
+
+        // 2) 일반 부분집합 XML 과 폴백 집계(elements, chars) 동치 확인
+        let simple = "<법령><조문>제1조<!--주석--> 본문</조문></법령>".as_bytes();
+        let fast = audit_xml_bytes(simple);
+        let with_pi = "<?mso-application progid=\"Word.Document\"?><법령><조문>제1조<!--주석--> 본문</조문></법령>".as_bytes();
+        let fb = audit_xml_bytes(with_pi);
+        assert!(fast.error.is_empty() && fb.error.is_empty());
+        assert_eq!((fast.root, fast.elements, fast.chars), (fb.root, fb.elements, fb.chars));
+
+        // 3) 실제 손상된 XML(닫는 태그 불일치·비허용 C0 제어문자)은 xml-invalid 를 반환해야 한다.
+        let broken_tag = "<?pi x?><법령><조문>본문</법령>".as_bytes();
+        let r_broken = audit_xml_bytes(broken_tag);
+        assert!(r_broken.error.starts_with("xml-invalid:"), "{r_broken:?}");
+
+        let bad_c0 = b"<doc>a\x02b</doc>";
+        let r_c0 = audit_xml_bytes(bad_c0);
+        assert!(r_c0.error.starts_with("xml-invalid:"), "{r_c0:?}");
+    }
 }
