@@ -11,7 +11,7 @@ mod pytables;
 pub mod signals;
 
 pub use kdocs::parse_doc_xml;
-use py::{is_decimal, isdigit, mul1000_add, norm, prefix_chars, py_int, strip, Int};
+use py::{decimal_value, is_decimal, isdigit, mul1000_add, norm, prefix_chars, py_int, strip, Int};
 use regex::Regex;
 use dom::{Dom, El};
 use sha2::{Digest, Sha256};
@@ -876,8 +876,8 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
     // 원문 XML 은 마지막 제정·전부개정 뒤의 부칙만 싣는다: 가장 이른 부칙 공포일이 지금 조 번호 체계의 시작일 (#208)
     let mut base_date: Option<String> = None;
     for u in iter_tag(root, "부칙단위") {
-        let d: String = txt(u, "부칙공포일자").chars().filter(|&c| is_decimal(c)).collect();
-        if d.chars().count() == 8 && base_date.as_ref().map_or(true, |b| d < *b) {
+        let d = ascii_digits(&txt(u, "부칙공포일자"));
+        if d.len() == 8 && base_date.as_ref().map_or(true, |b| d < *b) {
             base_date = Some(d);
         }
     }
@@ -888,7 +888,7 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
         // 부칙의 문언 신호(#142)는 모든 부칙에서 뽑는다 (옛 부칙 포함)
         let mut sigs = Vec::new();
         for u in iter_tag(root, "부칙단위") {
-            let d: String = txt(u, "부칙공포일자").chars().filter(|&c| is_decimal(c)).collect();
+            let d = ascii_digits(&txt(u, "부칙공포일자"));
             let parts: Vec<String> = iter_tag(u, "부칙내용").filter_map(|x| text(x).map(|t| t.to_string())).collect();
             let body = parts.join("\n");
             if !body.is_empty() {
@@ -1087,8 +1087,14 @@ fn write_art(out: &mut String, a: &Art) {
     o.end();
 }
 
+fn ascii_digits(s: &str) -> String {
+    s.chars()
+        .filter_map(|c| decimal_value(c).and_then(|d| char::from_digit(d, 10)))
+        .collect()
+}
+
 fn d8(s: &str) -> Option<[i64; 3]> {
-    let digits: String = s.chars().filter(|&c| is_decimal(c)).collect();
+    let digits = ascii_digits(s);
     if digits.len() == 8 {
         let y: i64 = digits[0..4].parse().ok()?;
         let m: i64 = digits[4..6].parse().ok()?;
@@ -1155,7 +1161,7 @@ fn is_add_other(body: &str) -> bool {
 
 fn own_eff_clause(root: El, info: Option<El>, effective: &str) -> Option<EffClause> {
     let prom = d8(&first(info, &["공포일자", "발령일자"], true))?;
-    let pno_raw: String = first(info, &["공포번호", "발령번호"], true).chars().filter(|&c| is_decimal(c)).collect();
+    let pno_raw = ascii_digits(&first(info, &["공포번호", "발령번호"], true));
     let pno = pno_raw.trim_start_matches('0');
     let eff = d8(effective)?;
     if eff[0] == 9999 {
@@ -1198,7 +1204,7 @@ fn own_eff_clause(root: El, info: Option<El>, effective: &str) -> Option<EffClau
             }
             body = Some(segs.last().map_or(c.as_str(), |s| *s).to_string());
         } else {
-            let bno_raw: String = txt(u, "부칙공포번호").chars().filter(|&ch| is_decimal(ch)).collect();
+            let bno_raw = ascii_digits(&txt(u, "부칙공포번호"));
             if bno_raw.trim_start_matches('0') == pno {
                 body = Some(c);
             }
@@ -1463,7 +1469,7 @@ mod heading_tests {
 
 #[cfg(test)]
 mod json_tests {
-    use super::json_str;
+    use super::{d8, json_str};
 
     #[test]
     fn json_str_matches_python_dumps() {
@@ -1471,5 +1477,41 @@ mod json_tests {
         let mut s = String::new();
         json_str(&mut s, "a\u{8}\u{c}\u{1}\u{1f}\n\t\r\"\\가");
         assert_eq!(s, r#""a\b\f\u0001\u001f\n\t\r\"\\가""#);
+    }
+
+    #[test]
+    fn d8_handles_unicode_decimal_digits_without_panic() {
+        assert_eq!(d8("20260101"), Some([2026, 1, 1]));
+        assert_eq!(d8("２０２６０１０１"), Some([2026, 1, 1]));
+        assert_eq!(d8("２０26"), None);
+    }
+
+    #[test]
+    fn addendum_dates_and_prom_no_normalize_unicode_decimals() {
+        let xml = r#"<법령>
+            <기본정보>
+                <법령ID>999999</법령ID>
+                <법령명_한글>전각시험법</법령명_한글>
+                <시행일자>20240101</시행일자>
+                <공포일자>20240101</공포일자>
+                <공포번호>００１２３</공포번호>
+            </기본정보>
+            <부칙>
+                <부칙단위>
+                    <부칙공포일자>２０１００１０１</부칙공포일자>
+                    <부칙공포번호>100</부칙공포번호>
+                    <부칙내용>부칙 &lt;제100호, 2010.1.1.&gt; 이 법은 공포한 날부터 시행한다.</부칙내용>
+                </부칙단위>
+                <부칙단위>
+                    <부칙공포일자>20240101</부칙공포일자>
+                    <부칙공포번호>123</부칙공포번호>
+                    <부칙내용>부칙 &lt;제123호, 2024.1.1.&gt; 이 법은 공포한 날부터 시행한다.</부칙내용>
+                </부칙단위>
+            </부칙>
+        </법령>"#;
+        let parsed = super::parse_law_bytes("999999.xml", xml.as_bytes(), false, None, false).unwrap();
+        assert_eq!(parsed.base_date, "20100101");
+        assert_eq!(parsed.addendum_date, "20240101");
+        assert!(parsed.eff_clause.is_some());
     }
 }
