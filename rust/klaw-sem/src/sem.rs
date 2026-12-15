@@ -274,18 +274,30 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
     }
     let sig = law_input_sig(law);
     let mut cached = false;
-    let mut res = None;
+    let mut processed = None;
     if !vol {
-        res = read_cache(&path, law, env.version, &sig)?;
-        cached = res.is_some();
+        if let Some(cached_res) = read_cache(&path, law, env.version, &sig)? {
+            match klaw_rec::process_rows(law, &cached_res, env.chains, env.knp, env.ord_deleg) {
+                Ok(pair) => {
+                    cached = true;
+                    processed = Some(pair);
+                }
+                Err(_) => {
+                    // 검증 전에 잘못 기록된 오염 캐시는 폐기하고 재분석한다 (#490).
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
     }
-    let res = match res {
-        Some(r) => r,
+    let (st, recs) = match processed {
+        Some(pair) => pair,
         None => {
+            let sha = key(law, "sha256")?.clone();
             let res = sem_law(law)?;
+            let pair = klaw_rec::process_rows(law, &res, env.chains, env.knp, env.ord_deleg)?;
             let mut meta = Map::new();
             meta.insert("_meta".into(), Value::Bool(true));
-            meta.insert("sha256".into(), key(law, "sha256")?.clone());
+            meta.insert("sha256".into(), sha);
             meta.insert("version".into(), Value::String(env.version.into()));
             meta.insert("ast".into(), Value::String(sig));
             if vol {
@@ -293,22 +305,30 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
             }
             let mut tmp = path.clone().into_os_string();
             tmp.push(".tmp");
-            let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp).map_err(|e| format!("OSError: {e}"))?);
-            f.write_all(&pyjson::line(&Value::Object(meta), env.style)).map_err(|e| e.to_string())?;
-            let mut buf = Vec::with_capacity(512);
-            for r in &res {
-                buf.clear();
-                pyjson::write(&mut buf, r, env.style);
-                buf.push(b'\n');
-                f.write_all(&buf).map_err(|e| e.to_string())?;
+            let write_res = (|| -> R<()> {
+                let mut f = std::io::BufWriter::new(
+                    std::fs::File::create(&tmp).map_err(|e| format!("OSError: {e}"))?,
+                );
+                f.write_all(&pyjson::line(&Value::Object(meta), env.style))
+                    .map_err(|e| e.to_string())?;
+                let mut buf = Vec::with_capacity(512);
+                for r in &res {
+                    buf.clear();
+                    pyjson::write(&mut buf, r, env.style);
+                    buf.push(b'\n');
+                    f.write_all(&buf).map_err(|e| e.to_string())?;
+                }
+                f.into_inner().map_err(|e| e.to_string())?;
+                std::fs::rename(&tmp, &path).map_err(|e| format!("OSError: {e}"))?;
+                Ok(())
+            })();
+            if let Err(e) = write_res {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
             }
-            f.into_inner().map_err(|e| e.to_string())?;
-            std::fs::rename(&tmp, &path).map_err(|e| format!("OSError: {e}"))?;
-            res
+            pair
         }
     };
-    let (st, recs) = klaw_rec::process_rows(law, &res, env.chains, env.knp, env.ord_deleg)?;
-    drop(res);
     if let Some(r) = &env.rec {
         if r.todo.contains(&id) {
             let cs = klaw_rec::recpkl::ctx_sig(law, env.chains, env.ord_deleg)?;

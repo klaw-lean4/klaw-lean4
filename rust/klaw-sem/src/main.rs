@@ -391,9 +391,10 @@ fn cmd_run(o: HashMap<String, String>) {
         k.write_templates(Path::new(p)).unwrap_or_else(|e| die(&format!("knp-templates: {e}")));
     }
 
-    // 3. propagate_junyong
+    // 3. propagate_junyong (법령 단위 오류가 없을 때만 수행하고, 오류가 있으면 coverage·report 기록 후 실패 종료)
     let mut n_moved = 0u64;
-    if let Some(jp) = o.get("junyong") {
+    if errors.is_empty() {
+        if let Some(jp) = o.get("junyong") {
         let jy = read_jsonl(jp);
         let byid: HashSet<String> = briefs.iter().filter(|l| !l.context).map(|l| l.id.clone()).collect();
         let edges = junyong::edges(&jy, &byid).unwrap_or_else(|e| die(&format!("junyong: {e}")));
@@ -421,6 +422,7 @@ fn cmd_run(o: HashMap<String, String>) {
         }
         let jenv = junyong::JunyongEnv { out: &out, style, chains: Some(&chains), knp: knp.as_ref() };
         n_moved = junyong::propagate(&edges, &src_laws, &dst_expired, &jenv).unwrap_or_else(|e| die(&format!("propagate_junyong: {e}")));
+        }
     }
 
     // 4. coverage
@@ -447,6 +449,20 @@ fn cmd_run(o: HashMap<String, String>) {
         write_file(p, pyjson::std_string(&report).as_bytes());
     }
     eprintln!("klaw-sem: {}", pyjson::std_string(&report));
+    if !errors.is_empty() {
+        let sample: Vec<String> = errors
+            .iter()
+            .take(10)
+            .map(|(lid, err)| format!("{lid}: {err}"))
+            .collect();
+        eprintln!(
+            "klaw-sem: {}개 법령 후처리 실패 (표본 {}건): {}",
+            errors.len(),
+            sample.len(),
+            sample.join("; ")
+        );
+        std::process::exit(1);
+    }
 }
 
 fn main() {
@@ -532,6 +548,122 @@ mod tests {
         assert!(out_file.exists());
         let body = std::fs::read_to_string(&out_file).unwrap();
         assert!(body.contains("시험법"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_worker_does_not_commit_poisoned_cache_and_heals_existing_poison() {
+        let dir = std::env::temp_dir().join(format!("klaw_sem_cache_guard_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sem_dir = dir.join("sem");
+        std::fs::create_dir_all(&sem_dir).unwrap();
+
+        // 1) articles 필드가 숫자인 불량 법령: process_rows/sem_law 실패 시 sem/<id>.jsonl 이 생성되면 안 된다.
+        let bad_law = json!({
+            "id": "BAD001",
+            "name": "불량시험법",
+            "kind": "법률",
+            "sha256": "deadbeef",
+            "articles": "not_a_list"
+        });
+        let env = Env {
+            sem_dir: &sem_dir,
+            version: "vtest",
+            style: Style::Std,
+            chains: None,
+            knp: None,
+            ord_deleg: None,
+            rec: None,
+        };
+        let w_bad = sem::worker(&bad_law, &env);
+        assert!(w_bad.err.is_some(), "불량 법령은 오류가 반환되어야 함");
+        assert!(
+            !sem_dir.join("BAD001.jsonl").exists(),
+            "검증 실패 법령의 캐시가 디스크에 남으면 안 됨"
+        );
+
+        // 2) 기존에 잘못 기록된 오염 캐시("ir": [[{...}]])가 있을 때 폐기 후 정상 재분석되는지 검증
+        let good_law = json!({
+            "id": "GOOD001",
+            "name": "정상시험법",
+            "kind": "법률",
+            "sha256": "cafebabe",
+            "effective": "20260101",
+            "articles": [{
+                "code": 1000,
+                "title": "목적",
+                "text": "제1조(목적) 시장은 계획을 수립하여야 한다.",
+                "deleted": false,
+                "paras": []
+            }]
+        });
+        let sig = sem::law_input_sig(&good_law);
+        let poisoned_path = sem_dir.join("GOOD001.jsonl");
+        let poisoned_body = format!(
+            "{}\n{}\n",
+            json!({"_meta": true, "sha256": "cafebabe", "version": "vtest", "ast": sig}),
+            json!({
+                "law": "GOOD001",
+                "art": 1000,
+                "para": 0,
+                "item": 0,
+                "sub": 0,
+                "clause": 0,
+                "proviso": false,
+                "ok": true,
+                "readings": 1,
+                "ir": [[{"mod": "ITEM", "np": "오염"}]]
+            })
+        );
+        std::fs::write(&poisoned_path, poisoned_body).unwrap();
+
+        let w_healed = sem::worker(&good_law, &env);
+        assert!(w_healed.err.is_none(), "오염 캐시 폐기 후 재분석 성공해야 함: {:?}", w_healed.err);
+        assert!(!w_healed.cached, "오염 캐시는 캐시 히트로 치면 안 됨");
+        let healed_text = std::fs::read_to_string(&poisoned_path).unwrap();
+        assert!(
+            !healed_text.contains("[[{"),
+            "재기록된 캐시에는 이중 리스트가 없어야 함: {healed_text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cli_run_exits_nonzero_on_law_error() {
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().and_then(|d| d.parent()).map(|d| d.join("klaw-sem")));
+        let dir = std::env::temp_dir().join(format!("klaw_sem_cli_fail_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let laws_p = dir.join("laws.jsonl");
+        let out_dir = dir.join("out");
+        let bad_law = json!({
+            "id": "BADCLI",
+            "name": "실패법",
+            "kind": "법률",
+            "sha256": "1234",
+            "articles": "not_a_list"
+        });
+        std::fs::write(&laws_p, format!("{bad_law}\n")).unwrap();
+        if let Some(bin) = exe.filter(|b| b.is_file()) {
+            let status = std::process::Command::new(bin)
+                .args([
+                    "run",
+                    "--laws",
+                    &laws_p.to_string_lossy(),
+                    "--out",
+                    &out_dir.to_string_lossy(),
+                    "--version",
+                    "vtest",
+                    "--jobs",
+                    "1",
+                ])
+                .status()
+                .unwrap();
+            assert!(!status.success(), "법령 오류 발생 시 klaw-sem run 은 비정상 종료(rc!=0)해야 함");
+            assert!(!out_dir.join("sem").join("BADCLI.jsonl").exists());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
