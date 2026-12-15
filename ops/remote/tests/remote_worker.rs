@@ -785,3 +785,35 @@ fn test_456_gpu_e_offload_busy_vram_gate_1pct_audit_and_deadline_fallback() {
     .unwrap();
     assert!(rocm_busy.gpu && rocm_busy.gpu_busy && rocm_busy.vram_free_mb == 4 * 1024);
 }
+
+#[test]
+fn test_cross_platform_sys_lock_rng_disk_sync_and_gpu_probe() {
+    use klaw_remote::gpu_batch::{
+        AuditVerdict, DEFAULT_AUDIT_SAMPLE_BPS, GpuWorkerTelemetry, audit_gpu_batch_items,
+    };
+    use klaw_remote::sys::ExclusiveFileLock;
+    use klaw_remote::worker::disk_free_gb;
+
+    let td = TempDir::new("xplat_sys");
+    assert!(disk_free_gb(td.path()) > 0.0);
+
+    let lock_path = td.path().join("coord.lock");
+    let g1 = ExclusiveFileLock::acquire(&lock_path).unwrap();
+    assert!(ExclusiveFileLock::try_acquire_nonblocking(&lock_path).unwrap().is_none());
+    drop(g1);
+    assert!(ExclusiveFileLock::try_acquire_nonblocking(&lock_path).unwrap().is_some());
+
+    let verdict = audit_gpu_batch_items(200, DEFAULT_AUDIT_SAMPLE_BPS, None, |_| true).unwrap();
+    assert!(matches!(verdict, AuditVerdict::Passed { ref checked_indices } if checked_indices.len() == 2));
+
+    let src = td.path().join("src_snap");
+    let dst = td.path().join("dst_snap");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("a.xml"), "<law>A</law>").unwrap();
+    let (ok_sync, sh, dh) = sync_snapshot(&src, &dst, true);
+    assert!(ok_sync && sh == dh);
+
+    let tel = GpuWorkerTelemetry::probe_local(15);
+    eprintln!("probe_local telemetry: {:?}", tel);
+    assert!(!tel.gpu || tel.vram_free_mb > 0);
+}

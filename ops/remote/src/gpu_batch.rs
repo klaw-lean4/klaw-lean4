@@ -155,6 +155,15 @@ impl GpuWorkerTelemetry {
             }
         }
 
+        #[cfg(windows)]
+        if let Some((free_bytes, _total_bytes)) = crate::sys::probe_windows_hip_or_cuda_vram() {
+            return Self {
+                gpu: true,
+                gpu_busy: false,
+                vram_free_mb: free_bytes / (1024 * 1024),
+            };
+        }
+
         Self::cpu_only()
     }
 }
@@ -311,22 +320,8 @@ pub fn unpack_gpu_batch_archive(
 }
 
 fn random_audit_seed() -> Result<u64, String> {
-    use std::sync::{Mutex, OnceLock};
-    static URANDOM: OnceLock<Mutex<fs::File>> = OnceLock::new();
     let mut buf = [0u8; 8];
-    if let Some(lock) = URANDOM.get() {
-        let mut f = lock
-            .lock()
-            .map_err(|_| "urandom mutex poisoned".to_string())?;
-        f.read_exact(&mut buf)
-            .map_err(|e| format!("read /dev/urandom for audit seed failed: {e}"))?;
-    } else {
-        let mut f = fs::File::open("/dev/urandom")
-            .map_err(|e| format!("open /dev/urandom for audit seed failed: {e}"))?;
-        f.read_exact(&mut buf)
-            .map_err(|e| format!("read /dev/urandom for audit seed failed: {e}"))?;
-        let _ = URANDOM.set(Mutex::new(f));
-    }
+    crate::sys::fill_os_random(&mut buf)?;
     Ok(u64::from_le_bytes(buf))
 }
 

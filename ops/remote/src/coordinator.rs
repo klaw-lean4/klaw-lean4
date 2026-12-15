@@ -5,27 +5,16 @@ use crate::gpu_batch::{GpuBatchKind, GpuWorkerTelemetry};
 use crate::pinning::{InputPin, verify_pin};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Read;
-use std::os::unix::io::AsRawFd;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 
 pub const DEFAULT_LEASE_TTL: f64 = 300.0;
 pub const DEFAULT_HEARTBEAT_SEC: f64 = 60.0;
 pub const DEFAULT_OFFLINE_SEC: f64 = 300.0;
 
 fn gen_token() -> Result<String, String> {
-    static URANDOM: OnceLock<Mutex<fs::File>> = OnceLock::new();
     let mut buf = [0u8; 24];
-    if let Some(lock) = URANDOM.get() {
-        let mut f = lock.lock().map_err(|_| "urandom mutex poisoned".to_string())?;
-        f.read_exact(&mut buf).map_err(|e| format!("read /dev/urandom failed: {e}"))?;
-    } else {
-        let mut f = fs::File::open("/dev/urandom").map_err(|e| format!("open /dev/urandom failed: {e}"))?;
-        f.read_exact(&mut buf).map_err(|e| format!("read /dev/urandom failed: {e}"))?;
-        let _ = URANDOM.set(Mutex::new(f));
-    }
+    crate::sys::fill_os_random(&mut buf)?;
     let mut out = String::with_capacity(48);
     for b in buf {
         use std::fmt::Write;
@@ -194,34 +183,19 @@ impl Coordinator {
     where
         F: FnOnce(&mut CoordState) -> T,
     {
-        let lf = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(&self.lock_path)
-            .map_err(|e| e.to_string())?;
-        let rc = unsafe { libc::flock(lf.as_raw_fd(), libc::LOCK_EX) };
-        if rc != 0 {
-            return Err("flock LOCK_EX failed".into());
-        }
-        let result = (|| -> Result<T, String> {
-            let mut st: CoordState = if self.state_path.is_file() {
-                let txt = fs::read_to_string(&self.state_path).map_err(|e| e.to_string())?;
-                serde_json::from_str(&txt).map_err(|e| e.to_string())?
-            } else {
-                CoordState::default()
-            };
-            let out = f(&mut st);
-            let tmp = self.state_path.with_extension("tmp");
-            let txt = serde_json::to_string(&st).map_err(|e| e.to_string())?;
-            fs::write(&tmp, txt).map_err(|e| e.to_string())?;
-            fs::rename(&tmp, &self.state_path).map_err(|e| e.to_string())?;
-            Ok(out)
-        })();
-        unsafe {
-            libc::flock(lf.as_raw_fd(), libc::LOCK_UN);
-        }
-        result
+        let _guard = crate::sys::ExclusiveFileLock::acquire(&self.lock_path)?;
+        let mut st: CoordState = if self.state_path.is_file() {
+            let txt = fs::read_to_string(&self.state_path).map_err(|e| e.to_string())?;
+            serde_json::from_str(&txt).map_err(|e| e.to_string())?
+        } else {
+            CoordState::default()
+        };
+        let out = f(&mut st);
+        let tmp = self.state_path.with_extension("tmp");
+        let txt = serde_json::to_string(&st).map_err(|e| e.to_string())?;
+        fs::write(&tmp, txt).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, &self.state_path).map_err(|e| e.to_string())?;
+        Ok(out)
     }
 
     fn write_worker_summary_unlocked(&self, st: &CoordState, now: f64) -> Vec<WorkerSummaryRow> {
