@@ -45,8 +45,14 @@ for path in "${units[@]}"; do
   if [ -n "$user" ]; then
     bad=$(id -nG "$user" | tr ' ' '\n' | grep -xE 'sudo|wheel|admin|adm|docker|lxd' || true)
     [ -z "$bad" ] || echo "경고: runner 계정이 이 무리에 들어 있습니다: $(echo $bad). 빼는 것을 권합니다."
-    [ "$(loginctl show-user "$user" -p Linger --value 2>/dev/null || echo no)" = yes ] ||
-      echo "경고: runner 계정의 linger 가 꺼져 있어 klaw-queue 의 systemd-run --user 가 실패합니다 (loginctl enable-linger)."
+    if [ ! -f "/var/lib/systemd/linger/$user" ]; then
+      if [ "$DRY" = 1 ]; then
+        echo "(dry-run) loginctl enable-linger $user (klaw-queue systemd-run --user 용)"
+      elif [ "$UNINSTALL" != 1 ]; then
+        echo "runner 계정($user)의 linger 를 켭니다 (klaw-queue systemd-run --user 용)"
+        loginctl enable-linger "$user" || echo "경고: loginctl enable-linger $user 실패"
+      fi
+    fi
   fi
 
   if [ "$UNINSTALL" = 1 ]; then
@@ -71,13 +77,18 @@ LockPersonality=yes
     if [ "$DRY" = 1 ]; then echo "(dry-run) $conf:"; echo "$body"; [ -n "$user" ] && echo "(dry-run) $dropdir/60-elan-path.conf (PATH + elan)"; continue; fi
     install -d "$dropdir"
     printf '%s' "$body" > "$conf"
-    # #353 runner 유닛은 로그인 셸이 아니라 elan 이 PATH 에 없을 수 있다. 상시로 넣어 둔다.
+    # #353 runner 유닛은 로그인 셸이 아니라 elan 이 PATH 에 없고 XDG_RUNTIME_DIR/DBUS 가 비어 있을 수 있다. 상시로 넣어 둔다.
     if [ -n "$user" ]; then
       home=$(getent passwd "$user" | cut -d: -f6 || true)
+      uid=$(id -u "$user" 2>/dev/null || true)
       if [ -n "$home" ]; then
         {
           echo "[Service]"
           echo "Environment=PATH=$home/.elan/bin:$home/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
+          if [ -n "$uid" ]; then
+            echo "Environment=XDG_RUNTIME_DIR=/run/user/$uid"
+            echo "Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus"
+          fi
         } > "$dropdir/60-elan-path.conf"
       fi
       # #472 runner 계정의 user@.service 가 oomd 50% 오폭으로 죽거나 D-Bus 가 끊어지지 않도록 보호한다.

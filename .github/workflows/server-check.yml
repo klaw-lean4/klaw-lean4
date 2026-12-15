@@ -51,6 +51,8 @@ jobs:
       - name: scripts/check.sh (공용 빌드 줄, 메모리 상한)
         run: |
           set -o pipefail
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
           log="$RUNNER_TEMP/check.log"
           rc=0
           q="${KLAW_QUEUE:-klaw-queue}"
@@ -60,6 +62,11 @@ jobs:
           fi
           "$q" --name "actions check ${GITHUB_SHA::12}" --mem 12G "${extra[@]}" -- \
             bash scripts/check.sh 2>&1 | tee "$log" || rc=$?
+          if [ "$rc" -ne 0 ] && [ ! -S "$XDG_RUNTIME_DIR/bus" ] && [ -f "$log" ] && grep -q "Failed to connect to bus" "$log"; then
+            echo "경고: runner 계정의 user systemd bus($XDG_RUNTIME_DIR/bus)가 없어 직접 실행으로 폴백합니다 (서버에서 harden_runner.sh / loginctl enable-linger 필요)" >&2
+            rc=0
+            bash scripts/check.sh 2>&1 | tee "$log" || rc=$?
+          fi
           {
             echo "### scripts/check.sh (서버)"
             echo "- 코드: \`${GITHUB_SHA::12}\`, 종료 코드 $rc"

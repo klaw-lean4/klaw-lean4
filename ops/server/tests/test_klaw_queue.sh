@@ -164,5 +164,15 @@ if "$Q" --help 2>&1 | grep -q -- --bypass; then
   [ $? -eq 5 ] || bad "--notify 가 작업 종료 코드를 바꿈"
   [ "$(cat "$T/notify.txt")" = "알림시험|5|notify@1" ] || bad "--notify 내용 이상: $(cat "$T/notify.txt" 2>/dev/null)"
 fi
+# user systemd bus 없음(linger 꺼짐 등): systemd-run 없이 직접 실행 폴백하고 종료 코드·정리 유지
+reset
+mkdir -p "$T/nobus"
+printf '#!/bin/sh\necho "Failed to connect to bus: No such file or directory" >&2\nexit 1\n' > "$T/nobus/systemctl"
+printf '#!/bin/sh\necho "SHOULD_NOT_CALL_SYSTEMD_RUN" >&2\nexit 99\n' > "$T/nobus/systemd-run"
+chmod +x "$T/nobus/"*
+PATH="$T/nobus:$PATH" "$Q" --mem 64M --name "nobus-test" -- sh -c "exit 9" 2>"$T/nobus.err"
+[ $? -eq 9 ] || bad "user bus 없음 폴백 종료 코드 이상"
+grep -q "cgroup scope 없이 직접 실행" "$T/nobus.err" || bad "user bus 없음 경고 누락: $(cat "$T/nobus.err")"
+[ "$("$Q" --status)" = "비어 있음" ] || bad "user bus 없음 폴백 뒤 상태: $("$Q" --status)"
 [ $fail -eq 0 ] && echo "klaw-queue 시험 ok"
 exit $fail
