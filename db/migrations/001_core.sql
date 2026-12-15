@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS law_version (
 );
 CREATE INDEX IF NOT EXISTS idx_law_version_law_valid ON law_version USING gist (law_id, valid);
 CREATE INDEX IF NOT EXISTS idx_law_version_raw_hash ON law_version (raw_hash);
+CREATE INDEX IF NOT EXISTS idx_law_version_law_eff ON law_version (law_id, effective);
 
 -- 조문 단위. 부칙 조문별 시행일 및 중복 조문 순번(ord) 보존.
 CREATE TABLE IF NOT EXISTS article (

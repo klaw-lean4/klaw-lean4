@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS law_version (
 );
 CREATE INDEX IF NOT EXISTS idx_law_version_law_valid ON law_version USING gist (law_id, valid);
 CREATE INDEX IF NOT EXISTS idx_law_version_raw_hash ON law_version (raw_hash);
+CREATE INDEX IF NOT EXISTS idx_law_version_law_eff ON law_version (law_id, effective);
 
 -- 조문 단위. 부칙 조문별 시행일 때문에 구간을 판과 따로 둔다.
 -- 원문 대조(#147): 행정규칙 장별·약관별 번호 재시작 및 자치법규 원문 중복 조문 유실 방지를 위해
