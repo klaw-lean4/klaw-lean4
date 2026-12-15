@@ -111,8 +111,8 @@ if command -v cargo >/dev/null 2>&1; then
   sent_out="$tmp_root/sentences.jsonl"
   if jq -c -R -s 'split("\n") | to_entries | .[] | select(.value | test("\\S")) | {id: (.key + 1), text: .value}' tests/sentences.txt \
     | rust/target/release/ksem-front run --jobs "$check_jobs" > "$sent_out"; then
-    jq -s -e 'length > 0 and all(.[]; (.out | length > 0) and all(.out[]; (.fail == null) and (.ir | length > 0)))' "$sent_out" >/dev/null \
-      || { jq -s '[.[] | select((.out | length == 0) or any(.out[]; .fail != null or (.ir | length == 0)))]' "$sent_out" | head -30; record_failure "tests/sentences.txt 문장 문법 회귀 (전수 파싱 실패)"; }
+    jq -s -e 'length > 0 and all(.[]; (.out | length > 0) and all(.out[]; (.fail == null) and (.ir | type == "array" and length > 0 and all(.[]; type == "object"))))' "$sent_out" >/dev/null \
+      || { jq -s '[.[] | select((.out | length == 0) or any(.out[]; .fail != null or (.ir | type != "array" or length == 0 or any(.[]; type != "object"))))]' "$sent_out" | head -30; record_failure "tests/sentences.txt 문장 문법 회귀 (전수 파싱 또는 IR 객체 타입 실패)"; }
   else
     record_failure "tests/sentences.txt ksem-front 실행"
   fi
@@ -437,7 +437,7 @@ outc="$tmp_root/checks"
 mkdir -p "$outc"
 if ! "$KLAW_BUILD" all --raw tests/samples/sample_checks --out "$outc" > "$outc/log.txt" 2>&1; then
   tail -20 "$outc/log.txt"; record_failure "검사 모듈 견본 생성(klaw-build)"
-elif ! bash scripts/lake_gate.sh "$outc/lean" "$outc/lake.txt" KLawC/Shards; then
+elif ! bash scripts/lake_gate.sh "$outc/lean" "$outc/lake.txt" KLawC/Shards --replay KLawC; then
   record_failure "검사 모듈 견본의 생성 프로젝트 (빌드·샤드별 감사)"
 else
   got=$(ls "$outc/lean/KLawC/Checks/" 2>/dev/null | sed -nE 's/^([A-Z])[0-9]+\.lean$/\1/p' | sort -u | tr -d '\n')
@@ -454,7 +454,7 @@ oute="$tmp_root/expiry"
 mkdir -p "$oute"
 if ! "$KLAW_BUILD" all --raw tests/samples/sample_expiry --out "$oute" --date 20261209 > "$oute/log.txt" 2>&1; then
   tail -20 "$oute/log.txt"; record_failure "효력 기한 견본 생성(klaw-build)"
-elif ! bash scripts/lake_gate.sh "$oute/lean" "$oute/lake.txt" KLawC/Shards; then
+elif ! bash scripts/lake_gate.sh "$oute/lean" "$oute/lake.txt" KLawC/Shards --replay KLawC; then
   record_failure "효력 기한 견본의 생성 프로젝트 (빌드·샤드별 감사)"
 else
   [ "$(grep -c '^theorem p_000214_.*before ⟨2020, 12, 31⟩ ⟨2026, 12, 9⟩ = true' "$oute/lean/KLawC/Periods.lean")" = 2 ] \
@@ -466,16 +466,9 @@ phase_start "6d. Lean 게이트 변이 시험"
 bash tests/test_check_gate.sh lean "$out/lean" || record_failure "게이트 변이 시험"
 phase_end
 
-phase_start "7. 시범판 빌드"
+phase_start "7. 시범판 빌드 + 공리 감사 + 커널 리플레이"
 pl="$tmp_root/pilot.log"
-(cd pilot && lake build > "$pl" 2>&1) || { tail -20 "$pl"; record_failure "pilot 빌드 종료 코드"; }
-grep -q "Build completed successfully" "$pl" || record_failure "pilot 빌드 완료 줄 없음"
-if grep -nE "^error|declaration uses 'sorry'" "$pl"; then
-  record_failure "pilot 오류·sorry"
-else
-  rc=$?
-  [ "$rc" -eq 1 ] || record_failure "pilot 오류 검색 명령 오류 (exit $rc)"
-fi
+bash scripts/lake_gate.sh pilot "$pl" "" --replay KLaw || record_failure "pilot 시범판 빌드·공리 감사·리플레이"
 phase_end
 
 phase_start "8. REVIEW 태그 이슈 번호 검사"
