@@ -52,13 +52,49 @@ CREATE TABLE IF NOT EXISTS snap_target_status (
 CREATE TABLE IF NOT EXISTS snap_catalog (
   snap_date   date NOT NULL,
   target_dir  text NOT NULL,
+  serial_key  text NOT NULL,
   serial      text NOT NULL,
   item_id     text NOT NULL DEFAULT '',
   name        text NOT NULL DEFAULT '',
   sub_kind    text NOT NULL DEFAULT '',
   eff_raw     text NOT NULL DEFAULT '',
-  PRIMARY KEY (snap_date, target_dir, serial)
+  PRIMARY KEY (snap_date, target_dir, serial_key)
 );
 
+-- 기존 DB 마이그레이션 호환성 유지: serial_key 컬럼이 없으면 무손실 백필 후 PK 전환
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = current_schema()
+      AND table_name = 'snap_catalog'
+      AND column_name = 'serial_key'
+  ) THEN
+    ALTER TABLE snap_catalog ADD COLUMN serial_key text;
+    UPDATE snap_catalog
+    SET serial_key = CASE
+      WHEN octet_length(serial) <= 256 THEN serial
+      ELSE left(serial, 128) || '#md5:' || md5(serial)
+    END;
+    ALTER TABLE snap_catalog ALTER COLUMN serial_key SET NOT NULL;
+    ALTER TABLE snap_catalog DROP CONSTRAINT IF EXISTS snap_catalog_pkey;
+    ALTER TABLE snap_catalog ADD PRIMARY KEY (snap_date, target_dir, serial_key);
+  END IF;
+END $$;
+
+DO $$
+DECLARE
+  idx_def text;
+BEGIN
+  SELECT indexdef INTO idx_def
+  FROM pg_indexes
+  WHERE schemaname = current_schema()
+    AND tablename = 'snap_catalog'
+    AND indexname = 'idx_snap_catalog_target_item';
+  IF idx_def IS NOT NULL AND position('left(' in idx_def) = 0 THEN
+    DROP INDEX IF EXISTS idx_snap_catalog_target_item;
+  END IF;
+END $$;
+
 CREATE INDEX IF NOT EXISTS idx_snap_catalog_target_item
-  ON snap_catalog (target_dir, item_id);
+  ON snap_catalog (target_dir, left(item_id, 256));

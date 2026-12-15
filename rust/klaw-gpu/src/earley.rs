@@ -5,6 +5,7 @@ use crate::device::{global_gpu_context, GpuContext, GpuEngine, WgpuEngine};
 use crate::wire::{grammar_sha256, BatchEarleyReq, BatchEarleyResp, BucketLen, EarleyItemResp};
 use bytemuck::{Pod, Zeroable};
 use ksem_earley::{extract_dag, recognize_with, Child, Dag, Error, Grammar};
+use rayon::prelude::*;
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 
@@ -558,55 +559,52 @@ fn dispatch_gpu_bucket(
             }
         };
 
-        for (si, lat) in chunk.iter().enumerate() {
-            let m = meta_u32[si];
-            if m == u32::MAX {
-                all_out.push(cpu_parse_one(
+        let chunk_out: Vec<EarleyOutcome> = (0..chunk.len())
+            .into_par_iter()
+            .map(|si| -> Result<EarleyOutcome, Error> {
+                let lat = chunk[si];
+                let m = meta_u32[si];
+                if m == u32::MAX {
+                    return cpu_parse_one(g, lat, start, prune, EarleyBackend::CpuFallback);
+                }
+                let parsed = (m & 1) != 0;
+                let best_prefix = ((m >> 8) & 0xff) as usize;
+                if !parsed {
+                    return Ok(EarleyOutcome {
+                        parsed: false,
+                        best_prefix,
+                        dag: Dag::default(),
+                        backend: EarleyBackend::Gpu,
+                    });
+                }
+                let c_start = si * cells_per_sent * WORDS_PER_CELL;
+                let c_end = c_start + cells_per_sent * WORDS_PER_CELL;
+                let comp_start = si * cells_per_sent * 2;
+                let comp_end = comp_start + cells_per_sent * 2;
+                let dag = match try_extract_unambiguous_dag_from_bitchart(
                     g,
+                    &packed.dot_off,
                     lat,
                     start,
-                    prune,
-                    EarleyBackend::CpuFallback,
-                )?);
-                continue;
-            }
-            let parsed = (m & 1) != 0;
-            let best_prefix = ((m >> 8) & 0xff) as usize;
-            if !parsed {
-                all_out.push(EarleyOutcome {
-                    parsed: false,
+                    &chart_u32[c_start..c_end],
+                    &comp_u32[comp_start..comp_end],
+                ) {
+                    Some(d) => d,
+                    None => {
+                        // 다중 분할 모호 포리스트는 정규 FIFO 의제 순서 리플레이로 노드 번호 100% 동치 보장
+                        let ch = recognize_with(g, lat, start, prune)?;
+                        extract_dag(&ch, start)
+                    }
+                };
+                Ok(EarleyOutcome {
+                    parsed: true,
                     best_prefix,
-                    dag: Dag::default(),
+                    dag,
                     backend: EarleyBackend::Gpu,
-                });
-                continue;
-            }
-            let c_start = si * cells_per_sent * WORDS_PER_CELL;
-            let c_end = c_start + cells_per_sent * WORDS_PER_CELL;
-            let comp_start = si * cells_per_sent * 2;
-            let comp_end = comp_start + cells_per_sent * 2;
-            let dag = match try_extract_unambiguous_dag_from_bitchart(
-                g,
-                &packed.dot_off,
-                lat,
-                start,
-                &chart_u32[c_start..c_end],
-                &comp_u32[comp_start..comp_end],
-            ) {
-                Some(d) => d,
-                None => {
-                    // 다중 분할 모호 포리스트는 정규 FIFO 의제 순서 리플레이로 노드 번호 100% 동치 보장
-                    let ch = recognize_with(g, lat, start, prune)?;
-                    extract_dag(&ch, start)
-                }
-            };
-            all_out.push(EarleyOutcome {
-                parsed: true,
-                best_prefix,
-                dag,
-                backend: EarleyBackend::Gpu,
-            });
-        }
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        all_out.extend(chunk_out);
     }
     Ok(all_out)
 }
@@ -640,7 +638,7 @@ pub fn earley_parse_batch(
     let gpu_ready = global_gpu_context().and_then(|ctx| pack_grammar(g).map(|pg| (ctx, pg)));
     let Some((ctx, packed)) = gpu_ready else {
         return lattices
-            .iter()
+            .par_iter()
             .map(|lat| cpu_parse_one(g, lat, start, prune, EarleyBackend::CpuFallback))
             .collect();
     };

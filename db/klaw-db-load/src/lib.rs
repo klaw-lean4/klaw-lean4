@@ -328,6 +328,20 @@ fn sha256_hex(bytes: &[u8]) -> String {
     s
 }
 
+/// PostgreSQL B-tree 인덱스 키 상한(2,704 B) 초과를 원천 차단하기 위해
+/// 256 B 이하 키는 원문 그대로 사용하고, 초과 키는 UTF-8 경계 앞 128 B + `#sha256:<64-hex>`(최대 200 B)로 축약한다.
+pub fn bounded_btree_key(raw: &str) -> String {
+    const MAX_BTREE_KEY_BYTES: usize = 256;
+    if raw.len() <= MAX_BTREE_KEY_BYTES {
+        return raw.to_string();
+    }
+    let mut end = 128.min(raw.len());
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}#sha256:{}", &raw[..end], sha256_hex(raw.as_bytes()))
+}
+
 /// 원문 XML 바이트를 `klaw-xml` 로 파싱해 Plane 2 `VersionRecord` 로 변환한다.
 pub fn extract_version_record_bytes(
     xml_path: &Path,
@@ -1256,8 +1270,12 @@ fn write_snapshot_ext_pgbins(
             for ln in BufReader::new(fh).lines() {
                 let Ok(ln) = ln else { continue };
                 let Ok(v) = serde_json::from_str::<Value>(ln.trim()) else { continue };
-                let serial_key = v_str(&v, "serial");
-                if serial_key.is_empty() || !seen.insert(serial_key.clone()) {
+                let raw_ser = v_str(&v, "serial");
+                if raw_ser.is_empty() {
+                    continue;
+                }
+                let serial_key = bounded_btree_key(&raw_ser);
+                if !seen.insert(serial_key.clone()) {
                     continue;
                 }
                 let item_id = v_str(&v, "law_id");
@@ -1312,7 +1330,7 @@ fn write_snapshot_ext_pgbins(
         w.finish().map_err(|e| e.to_string())?;
     }
 
-    // 4. snap_catalog.pgbin (snap_date, target_dir, serial, item_id, name, sub_kind, eff_raw)
+    // 4. snap_catalog.pgbin (snap_date, target_dir, serial_key, serial, item_id, name, sub_kind, eff_raw)
     let mut snap_catalog_loaded = 0usize;
     {
         let mut w = mk_writer("snap_catalog.pgbin")?;
@@ -1341,16 +1359,21 @@ fn write_snapshot_ext_pgbins(
                     let Ok(ln) = ln else { break };
                     let Ok(v) = serde_json::from_str::<Value>(ln.trim()) else { continue };
                     let ser = v_str(&v, "serial");
-                    if ser.is_empty() || !seen_ser.insert(ser.clone()) {
+                    if ser.is_empty() {
+                        continue;
+                    }
+                    let ser_key = bounded_btree_key(&ser);
+                    if !seen_ser.insert(ser_key.clone()) {
                         continue;
                     }
                     let item_id = v_str(&v, "law_id");
                     let name = v_str(&v, "name");
                     let sub_kind = v_str(&v, "kind");
                     let eff_raw = v_str(&v, "eff");
-                    w.begin_row(7).map_err(|e| e.to_string())?;
+                    w.begin_row(8).map_err(|e| e.to_string())?;
                     w.write_date(fetched_on).map_err(|e| e.to_string())?;
                     w.write_text(&tdir).map_err(|e| e.to_string())?;
+                    w.write_text(&ser_key).map_err(|e| e.to_string())?;
                     w.write_text(&ser).map_err(|e| e.to_string())?;
                     w.write_text(&item_id).map_err(|e| e.to_string())?;
                     w.write_text(&name).map_err(|e| e.to_string())?;
@@ -1800,7 +1823,7 @@ fn write_load_bundle_sql(
              DELETE FROM snap_target_status WHERE snap_date = {snap_q}::date;\n\
              \\copy snap_target_status (snap_date, target_dir, phase, total_cnt, cached_cnt, failed_cnt) FROM 'snap_target_status.pgbin' WITH (FORMAT binary)\n\
              DELETE FROM snap_catalog WHERE snap_date = {snap_q}::date;\n\
-             \\copy snap_catalog (snap_date, target_dir, serial, item_id, name, sub_kind, eff_raw) FROM 'snap_catalog.pgbin' WITH (FORMAT binary)\n"
+             \\copy snap_catalog (snap_date, target_dir, serial_key, serial, item_id, name, sub_kind, eff_raw) FROM 'snap_catalog.pgbin' WITH (FORMAT binary)\n"
         ));
     }
     script.push_str(&format!(
@@ -2324,6 +2347,39 @@ mod tests {
             assert_eq!(&b[0..11], PGCOPY_SIGNATURE);
             assert_eq!(&b[b.len() - 2..], &(-1i16).to_be_bytes());
         }
+
+        // 4,519B 초과 장문 serial(lstrm) 도 B-tree 키 상한(<=256B)으로 축약되며 접두어 1,000B 동일 시에도 충돌하지 않음 검증
+        assert_eq!(bounded_btree_key("short_123"), "short_123");
+        let shared = "1234567,".repeat(200); // 1,600 B
+        let long_a = format!("{shared}A_tail_{}", "9".repeat(3000));
+        let long_b = format!("{shared}B_tail_{}", "8".repeat(3000));
+        let ka = bounded_btree_key(&long_a);
+        let kb = bounded_btree_key(&long_b);
+        assert!(ka.len() <= 256 && kb.len() <= 256 && ka != kb);
+
+        fs::create_dir_all(snap.join("lstrm")).unwrap();
+        fs::write(
+            snap.join("lstrm/catalog.jsonl"),
+            format!(
+                "{{\"serial\":{:?},\"law_id\":{:?},\"name\":\"장문용어A\",\"kind\":\"법령용어\"}}\n{{\"serial\":{:?},\"law_id\":{:?},\"name\":\"장문용어B\",\"kind\":\"법령용어\"}}\n",
+                long_a, long_a, long_b, long_b
+            ),
+        )
+        .unwrap();
+        let out_long = base.join("out_long");
+        let sum_long = stream_copy_binary_bundle_full(
+            &snap,
+            &["law".to_string()],
+            fetched,
+            0,
+            2,
+            &out_long,
+            "long-serial",
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(sum_long.snap_catalog_loaded, 4);
 
         let _ = fs::remove_dir_all(&base);
     }
