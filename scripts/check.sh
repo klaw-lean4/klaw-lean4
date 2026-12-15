@@ -109,7 +109,7 @@ if command -v cargo >/dev/null 2>&1; then
   rust/target/release/klaw-tools sensitive-guard --self-test || record_failure "klaw-tools sensitive-guard 자체 시험"
   rust/target/release/klaw-tools skill-check || record_failure "klaw-tools skill-check"
   sent_out="$tmp_root/sentences.jsonl"
-  if jq -R -s 'split("\n") | to_entries | .[] | select(.value | test("\\S")) | {id: (.key + 1), text: .value}' tests/sentences.txt \
+  if jq -c -R -s 'split("\n") | to_entries | .[] | select(.value | test("\\S")) | {id: (.key + 1), text: .value}' tests/sentences.txt \
     | rust/target/release/ksem-front run --jobs "$check_jobs" > "$sent_out"; then
     jq -s -e 'length > 0 and all(.[]; (.out | length > 0) and all(.out[]; (.fail == null) and (.ir | length > 0)))' "$sent_out" >/dev/null \
       || { jq -s '[.[] | select((.out | length == 0) or any(.out[]; .fail != null or (.ir | length == 0)))]' "$sent_out" | head -30; record_failure "tests/sentences.txt 문장 문법 회귀 (전수 파싱 실패)"; }
