@@ -5,7 +5,7 @@ lang: en
 title: Grades and Output Files
 summary: Exact definitions of Grades A, B, C, and M, pipeline/build and per-source XML audit outputs, annex fine-row provenance, review cards, and source-text review.
 updated: 2026-12-15
-basis_commit: 624477f93a0c
+basis_commit: fd5e02b54125
 sources:
   - docs/REVIEW.md
   - rust/klaw-build/src/main.rs

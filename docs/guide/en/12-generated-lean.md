@@ -4,8 +4,8 @@ order: 12
 lang: en
 title: Reading Generated Lean Code
 summary: Layout of the generated <out>/lean/KLawC/ project—24 Laws buckets, 12 Refs buckets, Checks prefixes, Brackets, Caps, 400-module Shards with #audit_axioms, and check_symbols.json.
-updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+updated: 2026-12-15
+basis_commit: fd5e02b54125
 sources:
   - rust/klaw-build/src/main.rs
   - rust/klaw-norm/src/main.rs
@@ -31,14 +31,14 @@ Running `python3 ksem/klawc.py all --raw … --out <out>` produces a complete Le
 - **`Refs/R00.lean`–`R11.lean`**: 12 buckets (`REF_BUCKETS = 12`) proving `(mkRefs …).all Ref.ok = true` for valid citations and exact negations for each Grade A fault.
 - **`Checks/`**: semantic check modules chunked by 400 items, identified by single-letter prefixes:
   - `C`: conflict candidates (`c{k}_all` / `c{k}_witness` + `c{k}_cover`)
-  - `K`: consistency certificates (`clash_false_of_*` or `consistent_of_check`)
+  - `K`: consistency certificates (`clash_false_of_*`, `ResolutionCert.consistent_of_res`, or `consistent_of_check`)
   - `F`: `fit_resolves` (fitness / delegation scope)
   - `R`: `Restrict.coexist` (act restrictors)
   - `I`: `Restrict.inW` (numeric window witness)
   - `S`: `Specialis.subsumes` + `resolves` (implicit *lex specialis*)
   - `V`: `Specialis.resolves` (textual marker override)
   - `Q`: `disjointQ_sound` (numeric mismatch)
-  - `T`: `Typing.wellTyped` (statutory reservation candidate)
+  - `T`: `Typing.wellTyped` / `LocalReserve.*` (statutory reservation candidates hash-partitioned into 64 buckets `T00..T63`)
   - `P`: `Fine.over` (fine ceiling exceeded)
   - `W`: `Fine.all_within` (400-item compliant fine batch)
   - `Z`: `Farkas.check_sound` (deadline contradiction)

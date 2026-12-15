@@ -86,8 +86,8 @@
     },
     {
       "basis_commit": {
-        "en": "2d5c41d4b3e9",
-        "ko": "2d5c41d4b3e9"
+        "en": "fd5e02b54125",
+        "ko": "fd5e02b54125"
       },
       "files": {
         "en": "docs/guide/en/02-law-basics.md",
@@ -130,8 +130,8 @@
         "ko": "법령의 기초"
       },
       "updated": {
-        "en": "2026-12-10",
-        "ko": "2026-12-10"
+        "en": "2026-12-15",
+        "ko": "2026-12-15"
       }
     },
     {
@@ -188,8 +188,8 @@
     },
     {
       "basis_commit": {
-        "en": "dc4eb7039b1b",
-        "ko": "dc4eb7039b1b"
+        "en": "fd5e02b54125",
+        "ko": "fd5e02b54125"
       },
       "files": {
         "en": "docs/guide/en/04-legal-reasoning.md",
@@ -239,8 +239,8 @@
         "ko": "법 해석 원칙을 수학으로 옮기기"
       },
       "updated": {
-        "en": "2026-12-12",
-        "ko": "2026-12-12"
+        "en": "2026-12-15",
+        "ko": "2026-12-15"
       }
     },
     {
@@ -299,8 +299,8 @@
     },
     {
       "basis_commit": {
-        "en": "c39784ce8bf4",
-        "ko": "c39784ce8bf4"
+        "en": "fd5e02b54125",
+        "ko": "fd5e02b54125"
       },
       "files": {
         "en": "docs/guide/en/06-pipeline.md",
@@ -343,14 +343,14 @@
         "ko": "파이프라인 한 바퀴"
       },
       "updated": {
-        "en": "2026-12-12",
-        "ko": "2026-12-12"
+        "en": "2026-12-15",
+        "ko": "2026-12-15"
       }
     },
     {
       "basis_commit": {
-        "en": "14ca48d5a1ad",
-        "ko": "14ca48d5a1ad"
+        "en": "fd5e02b54125",
+        "ko": "fd5e02b54125"
       },
       "files": {
         "en": "docs/guide/en/07-structure-checks.md",
@@ -394,14 +394,14 @@
         "ko": "구조 검사"
       },
       "updated": {
-        "en": "2026-12-13",
-        "ko": "2026-12-13"
+        "en": "2026-12-15",
+        "ko": "2026-12-15"
       }
     },
     {
       "basis_commit": {
-        "en": "624477f93a0c",
-        "ko": "624477f93a0c"
+        "en": "fd5e02b54125",
+        "ko": "fd5e02b54125"
       },
       "files": {
         "en": "docs/guide/en/08-sentence-layer.md",
@@ -458,8 +458,8 @@
     },
     {
       "basis_commit": {
-        "en": "dc4eb7039b1b",
-        "ko": "dc4eb7039b1b"
+        "en": "fd5e02b54125",
+        "ko": "fd5e02b54125"
       },
       "files": {
         "en": "docs/guide/en/09-norm-checks.md",
@@ -506,14 +506,14 @@
         "ko": "규범 충돌 검사와 해소"
       },
       "updated": {
-        "en": "2026-12-12",
-        "ko": "2026-12-12"
+        "en": "2026-12-15",
+        "ko": "2026-12-15"
       }
     },
     {
       "basis_commit": {
-        "en": "eca5ec6",
-        "ko": "eca5ec6"
+        "en": "fd5e02b54125",
+        "ko": "fd5e02b54125"
       },
       "files": {
         "en": "docs/guide/en/10-numeric-checks.md",
@@ -565,14 +565,14 @@
         "ko": "수치 검사"
       },
       "updated": {
-        "en": "2026-12-12",
-        "ko": "2026-12-12"
+        "en": "2026-12-15",
+        "ko": "2026-12-15"
       }
     },
     {
       "basis_commit": {
-        "en": "eca5ec68aff8",
-        "ko": "eca5ec68aff8"
+        "en": "fd5e02b54125",
+        "ko": "fd5e02b54125"
       },
       "files": {
         "en": "docs/guide/en/11-lean-kernel.md",
@@ -633,14 +633,14 @@
         "ko": "Lean 커널 정리 해설"
       },
       "updated": {
-        "en": "2026-12-12",
-        "ko": "2026-12-12"
+        "en": "2026-12-15",
+        "ko": "2026-12-15"
       }
     },
     {
       "basis_commit": {
-        "en": "2d5c41d4b3e9",
-        "ko": "2d5c41d4b3e9"
+        "en": "fd5e02b54125",
+        "ko": "fd5e02b54125"
       },
       "files": {
         "en": "docs/guide/en/12-generated-lean.md",
@@ -683,14 +683,14 @@
         "ko": "생성되는 Lean 코드 읽는 법"
       },
       "updated": {
-        "en": "2026-12-10",
-        "ko": "2026-12-10"
+        "en": "2026-12-15",
+        "ko": "2026-12-15"
       }
     },
     {
       "basis_commit": {
-        "en": "624477f93a0c",
-        "ko": "624477f93a0c"
+        "en": "fd5e02b54125",
+        "ko": "fd5e02b54125"
       },
       "files": {
         "en": "docs/guide/en/13-grades-and-outputs.md",
@@ -788,8 +788,8 @@
     },
     {
       "basis_commit": {
-        "en": "949dafa07aee",
-        "ko": "949dafa07aee"
+        "en": "fd5e02b54125",
+        "ko": "fd5e02b54125"
       },
       "files": {
         "en": "docs/guide/en/15-trust-and-limits.md",
@@ -834,8 +834,8 @@
         "ko": "신뢰 경계와 한계"
       },
       "updated": {
-        "en": "2026-12-10",
-        "ko": "2026-12-10"
+        "en": "2026-12-15",
+        "ko": "2026-12-15"
       }
     },
     {
@@ -890,8 +890,8 @@
     },
     {
       "basis_commit": {
-        "en": "624477f93a0c",
-        "ko": "624477f93a0c"
+        "en": "fd5e02b54125",
+        "ko": "fd5e02b54125"
       },
       "files": {
         "en": "docs/guide/en/17-quickstart-and-ops.md",
@@ -941,8 +941,8 @@
     },
     {
       "basis_commit": {
-        "en": "a43b421102dd",
-        "ko": "a43b421102dd"
+        "en": "fd5e02b54125",
+        "ko": "fd5e02b54125"
       },
       "files": {
         "en": "docs/guide/en/18-compiler-techniques.md",
@@ -985,14 +985,14 @@
         "ko": "컴파일러 분석 기법 해설"
       },
       "updated": {
-        "en": "2026-12-10",
-        "ko": "2026-12-10"
+        "en": "2026-12-15",
+        "ko": "2026-12-15"
       }
     },
     {
       "basis_commit": {
-        "en": "08aab403ff3c",
-        "ko": "08aab403ff3c"
+        "en": "fd5e02b54125",
+        "ko": "fd5e02b54125"
       },
       "files": {
         "en": "docs/guide/en/90-glossary.md",
@@ -1027,8 +1027,8 @@
         "ko": "용어집"
       },
       "updated": {
-        "en": "2026-12-11",
-        "ko": "2026-12-11"
+        "en": "2026-12-15",
+        "ko": "2026-12-15"
       }
     },
     {
