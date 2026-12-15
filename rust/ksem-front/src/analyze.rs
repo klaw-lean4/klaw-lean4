@@ -36,7 +36,7 @@ static NOT_PRED_NOUN_RX: LazyLock<Regex> = LazyLock::new(|| {
     re(r"^(?!(?:[가-힣ㆍ·]+[ㆍ·])?(?:투자|출자|융자|증자|감자)$).*(?:경우|때|것|등|자)$")
 });
 static TRUNC_ADNOM_SUBJ_RX: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?:^|\s)(?:끝나|지나|나타나|드러나|일어나|벗어나|태어나|늘어나|불어나|살아나|깨어나|솟아나|생겨나|물러나|밀려나|끌려나|쫓겨나|빠져나|흘러나|새어나|거듭나|하려|되려|으려)$")
+    re(r"(?:^|\s)(?:끝나|지나|어긋나|만나|나타나|드러나|일어나|벗어나|태어나|늘어나|불어나|살아나|깨어나|솟아나|생겨나|물러나|밀려나|끌려나|쫓겨나|빠져나|흘러나|새어나|거듭나|생각나|기억나|하려|되려|으려)$")
 });
 const BOUNDARY_KWS: &[&str] = &["이상", "이하", "초과", "미만"];
 
@@ -172,10 +172,31 @@ fn is_com_rel_head(w: &str) -> bool {
     )
 }
 
+fn is_deictic_law_unit(stem: &str) -> bool {
+    matches!(
+        stem,
+        "법" | "영" | "규칙" | "조례" | "훈령" | "예규" | "고시"
+            | "조" | "항" | "호" | "목" | "장" | "절" | "편" | "관"
+            | "표" | "별표" | "별지" | "부칙" | "전단" | "후단" | "본문" | "단서"
+    )
+}
+
 fn followed_by_com_rel(words: &[&str], i: usize) -> bool {
     let Some(&next) = words.get(i + 1) else {
         return false;
     };
+    if next.trim_end_matches([',', ';']) == "같은" {
+        if let Some(&next2) = words.get(i + 2) {
+            let w2 = next2.trim_end_matches([',', ';', '.']);
+            if is_deictic_law_unit(w2)
+                || compute_tags(w2)
+                    .iter()
+                    .any(|(_, stem)| is_deictic_law_unit(stem))
+            {
+                return false;
+            }
+        }
+    }
     if is_com_rel_head(next) {
         return true;
     }
@@ -190,6 +211,12 @@ fn followed_by_com_rel(words: &[&str], i: usize) -> bool {
     false
 }
 
+fn followed_by_bare_deung(words: &[&str], i: usize) -> bool {
+    words
+        .get(i + 1)
+        .is_some_and(|n| n.trim_end_matches([',', ';']) == "등")
+}
+
 fn lattice(words: &[&str], nouns: &HashSet<String>) -> Vec<Vec<(&'static str, String)>> {
     words
         .iter()
@@ -202,17 +229,24 @@ fn lattice(words: &[&str], nouns: &HashSet<String>) -> Vec<Vec<(&'static str, St
                 return vec![("CONVW", "내지".to_string())];
             }
             let mut tags = compute_tags(w);
-            if nouns.contains(*w) {
+            let explicit_noun = nouns.contains(*w);
+            if explicit_noun {
                 let mut set: BTreeSet<(&'static str, String)> = tags.into_iter().collect();
                 set.insert(("N", (*w).to_string()));
                 tags = set.into_iter().collect();
+            }
+            if followed_by_bare_deung(words, i)
+                && tags.iter().any(|(t, s)| *t == "N" && s == w)
+                && tags.iter().any(|(t, _)| *t == "CONJN")
+            {
+                tags.retain(|(t, _)| *t != "CONJN");
             }
             if followed_by_com_rel(words, i) && tags.iter().any(|(t, _)| *t == "CONJN") {
                 let mut set: BTreeSet<(&'static str, String)> = BTreeSet::new();
                 for (t, stem) in tags {
                     if t == "CONJN" {
                         set.insert(("COM", stem));
-                    } else if t != "N" {
+                    } else if t != "N" || explicit_noun {
                         set.insert((t, stem));
                     }
                 }
@@ -728,11 +762,7 @@ fn analyze_item_inner(s: &str, nouns: &HashSet<String>) -> (bool, V) {
     if uniq.is_empty() {
         return (false, withax(vec![("reason", V::s("semantics")), ("refs", refs)], vec![]));
     }
-    let b_kws = if s.contains('┌') {
-        extract_boundary_tokens(&lx.s)
-    } else {
-        vec![]
-    };
+    let b_kws = extract_boundary_tokens(&lx.s);
     if !b_kws.is_empty() {
         let all_kept = uniq.iter().any(|(_, ir_v)| {
             let mut dumped = String::new();
@@ -890,6 +920,12 @@ mod tests {
         )[0]);
         assert!(r5.contains("8천만원부터"), "금액 하한 부터 유실: {r5}");
         assert!(r5.contains("금액까지의 범위"), "금액 상한 까지 유실: {r5}");
+
+        // 6. 보조사 결합형(부터는·까지는·까지만)도 TOP 주어로 빠지지 않고 FROM·UNTIL 유지
+        let r6 = dump_v(&analyze_text("2023년 1월 1일부터는 2026년 12월 31일까지는 세액을 감면한다.", false)[0]);
+        assert!(r6.contains("FROM:2023년 1월 1일"), "부터는 FROM 누락: {r6}");
+        assert!(r6.contains("UNTIL:2026년 12월 31일"), "까지는 UNTIL 누락: {r6}");
+        assert!(!r6.contains("\"subj\": \"2026년 12월 31일까지\""), "까지는 TOP 주어 오분류: {r6}");
     }
 
     #[test]
@@ -926,10 +962,16 @@ mod tests {
         assert!(!out3.contains("\"subj\": \"지나\""), "{out3}");
         assert!(out3.contains("지나는 날"), "{out3}");
 
-        // 경계 시험: '하나', '어느하나', 외래어 '마리화나'는 명사+보조사 '는(TOP)'을 그대로 유지
+        // 경계 시험: '어긋나는'·'만나는'은 관형형으로, '하나'·'안테나'는 명사+보조사 '는(TOP)'을 그대로 유지
+        let eog = dump_v(&analyze_text("이 법에 어긋나는 규정은 효력을 가지지 아니한다.", false)[0]);
+        assert!(eog.contains("어긋나는 규정") && !eog.contains("\"subj\": \"어긋나\""), "{eog}");
+        let man = dump_v(&analyze_text("도로와 철도가 만나는 지점에 표지를 설치한다.", false)[0]);
+        assert!(man.contains("만나는 지점") && !man.contains("\"subj\": \"만나\""), "{man}");
         let one_out = &analyze_text("하나는 본부에 두고 다른 하나는 지부에 둔다.", false)[0];
         let one_d = dump_v(one_out);
         assert!(one_d.contains("\"subj\": \"하나\""), "명사 '하나' 주어 오분류: {one_d}");
+        let ant_d = dump_v(&analyze_text("안테나는 옥상에 설치한다.", false)[0]);
+        assert!(ant_d.contains("\"subj\": \"안테나\""), "명사 '안테나' 주어 오분류: {ant_d}");
     }
 
     #[test]
@@ -951,11 +993,16 @@ mod tests {
         assert!(!d2.contains("초 및"), "초과 -> '초 및' 절단 잔존: {d2}");
         assert!(!d2.contains("초) 및"), "초과 -> '초) 및' 절단 잔존: {d2}");
 
-        // 3. '미만'이 '미 + 만(TOP)'으로 절단되지 않음
+        // 3. '미만'이 '미 + 만(TOP)'으로 절단되지 않고, '성과 등'·'학과 등'과 '성과 본' 병렬을 모두 구분
         let (ok3, res3) = analyze_item("1억원 이상 2억원 미만");
         assert!(ok3);
         let d3 = dump_v(&res3);
         assert!(d3.contains("미만") && !d3.contains("\"미\""), "{d3}");
+
+        let d_deung = dump_v(&analyze_text("장관은 연구의 성과 등 필요한 사항을 평가한다.", false)[0]);
+        assert!(d_deung.contains("성과 등") && !d_deung.contains("성 및"), "{d_deung}");
+        let d_conj = dump_v(&analyze_text("자는 부의 성과 본을 따른다.", false)[0]);
+        assert!(d_conj.contains("(부의 성 및 본)") || d_conj.contains("부의 (성 및 본)"), "{d_conj}");
     }
 
     #[test]
@@ -1009,6 +1056,13 @@ mod tests {
             assert!(d.contains(must_have), "{sent} -> {d}");
             assert!(!d.contains(must_not), "{sent} -> {d}");
         }
+
+        // 4. 지시 관형사 '같은 법/조/항/호/표' 앞 과/와는 병렬(CONJN) 읽기가 소실되지 않고 최상위 읽기에 보존됨
+        let deictic = dump_v(&analyze_text("제1호의 금액과 같은 호의 가산세를 합산한다.", false)[0]);
+        assert!(
+            deictic.contains("(⟦R0⟧의 금액 및 같은 호의 가산세)"),
+            "지시 '같은 호' 병렬 읽기 소실: {deictic}"
+        );
     }
 }
 
