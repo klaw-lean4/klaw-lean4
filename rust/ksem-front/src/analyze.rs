@@ -35,6 +35,10 @@ static PRED_STEM_RX: LazyLock<Regex> = LazyLock::new(|| re(r"^[가-힣ㆍ·]{2,}
 static NOT_PRED_NOUN_RX: LazyLock<Regex> = LazyLock::new(|| {
     re(r"^(?!(?:[가-힣ㆍ·]+[ㆍ·])?(?:투자|출자|융자|증자|감자)$).*(?:경우|때|것|등|자)$")
 });
+static TRUNC_ADNOM_SUBJ_RX: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?:^|\s)(?:끝나|지나|나타나|드러나|일어나|벗어나|태어나|늘어나|불어나|살아나|깨어나|솟아나|생겨나|물러나|밀려나|끌려나|쫓겨나|빠져나|흘러나|새어나|거듭나|하려|되려|으려)$")
+});
+const BOUNDARY_KWS: &[&str] = &["이상", "이하", "초과", "미만"];
 
 /// `ksem.arith_of(raw, lexed, arith)`: dict 에 덧붙일 (키, 값) 들.
 fn arith_of(raw: &str, lexed: &str, arith: &[String]) -> Vec<(String, V)> {
@@ -150,6 +154,42 @@ fn is_neg_naeda(words: &[&str], i: usize) -> bool {
             || words[i + 1].starts_with("못할"))
 }
 
+fn is_com_rel_head(w: &str) -> bool {
+    matches!(
+        w.trim_end_matches([',', ';']),
+        "같은" | "같이" | "같거나" | "같으면" | "같아" | "같아서"
+            | "다른" | "달리" | "다르거나" | "다르면" | "달라" | "달라서"
+            | "동일한" | "동일하게" | "동일하거나" | "동일하면"
+            | "유사한" | "유사하게" | "유사하거나" | "유사하면"
+            | "비슷한" | "비슷하게" | "동등한" | "동등하게" | "대등한" | "대등하게"
+            | "관련된" | "관련한" | "관련하여" | "관련하여는" | "관련하여서는" | "관련해서" | "관련해서는"
+            | "관련되는" | "관련있는" | "관련없는"
+            | "관계된" | "관계있는" | "관계없는" | "관계없이" | "상관없이" | "무관한" | "무관하게"
+            | "연관된" | "연계된" | "연계하여" | "결합된" | "결합하여" | "연동된"
+            | "함께" | "더불어" | "아울러" | "나란히"
+            | "별도로" | "별개로" | "구분하여" | "구분되는" | "분리하여" | "분리된"
+            | "비교하여" | "대비하여" | "병행하여" | "협의하여" | "합의하여"
+    )
+}
+
+fn followed_by_com_rel(words: &[&str], i: usize) -> bool {
+    let Some(&next) = words.get(i + 1) else {
+        return false;
+    };
+    if is_com_rel_head(next) {
+        return true;
+    }
+    if let Some(&next2) = words.get(i + 2) {
+        let next_tags = compute_tags(next);
+        let is_adv_mid = next_tags.iter().any(|(t, _)| matches!(*t, "ADVW" | "INS"))
+            && !next_tags.iter().any(|(t, _)| *t == "CONJN");
+        if is_adv_mid && is_com_rel_head(next2) {
+            return true;
+        }
+    }
+    false
+}
+
 fn lattice(words: &[&str], nouns: &HashSet<String>) -> Vec<Vec<(&'static str, String)>> {
     words
         .iter()
@@ -167,9 +207,74 @@ fn lattice(words: &[&str], nouns: &HashSet<String>) -> Vec<Vec<(&'static str, St
                 set.insert(("N", (*w).to_string()));
                 tags = set.into_iter().collect();
             }
+            if followed_by_com_rel(words, i) && tags.iter().any(|(t, _)| *t == "CONJN") {
+                let mut set: BTreeSet<(&'static str, String)> = BTreeSet::new();
+                for (t, stem) in tags {
+                    if t == "CONJN" {
+                        set.insert(("COM", stem));
+                    } else if t != "N" {
+                        set.insert((t, stem));
+                    }
+                }
+                tags = set.into_iter().collect();
+            }
             tags
         })
         .collect()
+}
+
+fn ir_contains_text(ir: &Ir, needle: &str) -> bool {
+    ir.subj.as_deref().is_some_and(|s| s.contains(needle))
+        || ir.obj.as_deref().is_some_and(|s| s.contains(needle))
+        || ir.verb.contains(needle)
+        || ir.conds.iter().any(|s| s.contains(needle))
+        || ir.excs.iter().any(|s| s.contains(needle))
+        || ir.args.iter().any(|s| s.contains(needle))
+}
+
+fn has_lost_com_relation(words: &[&str], readings: &[&Ir]) -> bool {
+    if readings.is_empty() {
+        return false;
+    }
+    for (i, &w) in words.iter().enumerate() {
+        if !followed_by_com_rel(words, i) {
+            continue;
+        }
+        let tags = compute_tags(w);
+        let Some((_, stem)) = tags.iter().find(|(t, _)| *t == "CONJN") else {
+            continue;
+        };
+        let josa = if w.ends_with('과') { "과" } else { "와" };
+        let direct = format!("{stem}{josa}");
+        let grouped_wa = format!("{stem})와");
+        let grouped_gwa = format!("{stem})과");
+        let com_arg = format!("COM:{stem}");
+        let com_group = "COM:(";
+        let preserved = readings.iter().any(|ir| {
+            ir_contains_text(ir, &direct)
+                || ir_contains_text(ir, &grouped_wa)
+                || ir_contains_text(ir, &grouped_gwa)
+                || ir_contains_text(ir, &com_arg)
+                || (ir_contains_text(ir, com_group) && ir_contains_text(ir, stem))
+        });
+        if !preserved {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_boundary_tokens(lexed: &str) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    for tok in split_ws(lexed) {
+        let cleaned = tok.trim_matches(['│', '┌', '┐', '└', '┘', '├', '┤', '┬', '┴', '┼', '─', ',', ';', '.']);
+        for &kw in BOUNDARY_KWS {
+            if cleaned == kw && !found.contains(&kw) {
+                found.push(kw);
+            }
+        }
+    }
+    found
 }
 
 fn pred_coord<'a>(words: Vec<&'a str>, verb: &str) -> (Vec<&'a str>, String) {
@@ -312,18 +417,47 @@ fn analyze_clause_with(clause: &str, nouns: &HashSet<String>) -> (bool, V) {
     let mut seen = HashSet::new();
     for CV { cost, vid } in vals {
         let mut ir = ir_from_elems(st, k, vid, p.mode, &verb, &p.deleg);
-        ir.cost = cost as i64;
+        let trunc_subj_penalty = if ir
+            .subj
+            .as_deref()
+            .is_some_and(|sj| py::is_match(&TRUNC_ADNOM_SUBJ_RX, sj))
+        {
+            100
+        } else {
+            0
+        };
+        ir.cost = cost as i64 + trunc_subj_penalty;
         let key = (ir.mode.clone(), ir.subj.clone(), ir.obj.clone(), ir.verb.clone(), ir.conds.clone(), ir.excs.clone(),
             ir.args.clone(), ir.deleg.clone());
         if seen.insert(key) {
             irs.push(ir);
         }
     }
+    irs.sort_by_key(|r| r.cost);
     if irs.is_empty() {
         return (false, with(&base, vec![("rule", V::s(p.rule)), ("reason", V::s("semantics"))]));
     }
     let best = irs[0].cost;
-    let readings: Vec<V> = irs.iter().filter(|r| r.cost == best).map(|r| r.to_v()).collect();
+    if irs
+        .iter()
+        .filter(|r| r.cost == best)
+        .all(|r| r.subj.as_deref().is_some_and(|sj| py::is_match(&TRUNC_ADNOM_SUBJ_RX, sj)))
+    {
+        return (false, with(&base, vec![("rule", V::s(p.rule)), ("reason", V::s("semantics"))]));
+    }
+    let top_irs: Vec<&Ir> = irs.iter().filter(|r| r.cost == best).collect();
+    if has_lost_com_relation(&words, &top_irs) {
+        return (false, with(&base, vec![("rule", V::s(p.rule)), ("mod", V::s(p.mode)), ("reason", V::s("relationLost"))]));
+    }
+    let b_kws = extract_boundary_tokens(s);
+    if !b_kws.is_empty()
+        && !top_irs
+            .iter()
+            .any(|ir| b_kws.iter().all(|kw| ir_contains_text(ir, kw)))
+    {
+        return (false, with(&base, vec![("rule", V::s(p.rule)), ("mod", V::s(p.mode)), ("reason", V::s("boundaryMismatch"))]));
+    }
+    let readings: Vec<V> = top_irs.iter().map(|r| r.to_v()).collect();
     let alts: Vec<V> = irs.iter().filter(|r| r.cost != best).map(|r| r.to_v()).collect();
     (true, with(&base, vec![("rule", V::s(p.rule)), ("mod", V::s(p.mode)), ("readings", V::i(readings.len() as i64)),
         ("ir", V::List(readings)), ("alt", V::List(alts)), ("readings_truncated", V::Bool(trunc))]))
@@ -578,6 +712,21 @@ fn analyze_item_inner(s: &str, nouns: &HashSet<String>) -> (bool, V) {
     if uniq.is_empty() {
         return (false, withax(vec![("reason", V::s("semantics")), ("refs", refs)], vec![]));
     }
+    let b_kws = if s.contains('┌') {
+        extract_boundary_tokens(&lx.s)
+    } else {
+        vec![]
+    };
+    if !b_kws.is_empty() {
+        let all_kept = uniq.iter().any(|(_, ir_v)| {
+            let mut dumped = String::new();
+            ir_v.dumps(&mut dumped);
+            b_kws.iter().all(|kw| dumped.contains(kw))
+        });
+        if !all_kept {
+            return (false, withax(vec![("reason", V::s("boundaryMismatch")), ("refs", refs)], vec![]));
+        }
+    }
     let n = uniq.len();
     let ranked = rank(uniq.into_iter().map(|x| x.1).collect());
     (true, withax(vec![("rule", V::s("item")), ("readings", V::i(n as i64)), ("ir", V::List(ranked)), ("refs", refs)],
@@ -687,6 +836,152 @@ mod tests {
         for it in items {
             let (ok, res) = analyze_item(it);
             assert!(ok, "호/목 파싱 실패: {it} -> {:?}", res);
+        }
+    }
+
+    fn dump_v(v: &V) -> String {
+        let mut s = String::new();
+        v.dumps(&mut s);
+        s
+    }
+
+    #[test]
+    fn issue_439_from_until_direction_preserved() {
+        // 1. 시작일(부터) + 이내 부사어
+        let r1 = dump_v(&analyze_text("사업자는 사업 개시일부터 20일 이내에 신청하여야 한다.", false)[0]);
+        assert!(r1.contains("사업 개시일부터 20일 이내에"), "부터 유실: {r1}");
+        assert!(!r1.contains("사업 개시일에 20일 이내에"), "에 오변환: {r1}");
+
+        // 2. 조건절(부터 ... 지나면)
+        let r2 = dump_v(&analyze_text("공고한 날부터 14일이 지나면 효력이 발생한다.", false)[0]);
+        assert!(r2.contains("공고한 날부터 14일이 지나면"), "조건절 부터 유실: {r2}");
+
+        // 3. 관형절(까지 지급받는)
+        let r3 = dump_v(&analyze_text("2015년 12월 31일까지 지급받는 소득에 적용한다.", false)[0]);
+        assert!(r3.contains("2015년 12월 31일까지 지급받는"), "관형절 까지 유실: {r3}");
+        assert!(!r3.contains("2015년 12월 31일에 지급받는"), "에 오변환: {r3}");
+
+        // 4. 최상위 날짜 구간(FROM / UNTIL 분리)
+        let r4 = dump_v(&analyze_text("2023년 1월 1일부터 2023년 12월 31일까지 세액을 감면한다.", false)[0]);
+        assert!(r4.contains("FROM:2023년 1월 1일"), "FROM 누락: {r4}");
+        assert!(r4.contains("UNTIL:2023년 12월 31일"), "UNTIL 누락: {r4}");
+        assert!(!r4.contains("DAT:2023년"), "DAT 합류 잔존: {r4}");
+
+        // 5. 금액 범위(8천만원부터 ... 금액까지의 범위)
+        let r5 = dump_v(&analyze_text(
+            "8천만원부터 대통령령으로 정하는 금액까지의 범위에서 공제한다.",
+            false,
+        )[0]);
+        assert!(r5.contains("8천만원부터"), "금액 하한 부터 유실: {r5}");
+        assert!(r5.contains("금액까지의 범위"), "금액 상한 까지 유실: {r5}");
+    }
+
+    #[test]
+    fn issue_440_adnominal_kkeutnaneun_not_subject() {
+        let out = &analyze_text(
+            "그 다음 과세연도의 개시일부터 4년 이내에 끝나는 과세연도까지 세액을 감면한다.",
+            false,
+        )[0];
+        assert_eq!(out.get("ok"), Some(&V::Bool(true)));
+        let irs = match out.get("ir") {
+            Some(V::List(xs)) => xs,
+            _ => panic!("ir 목록 없음"),
+        };
+        assert!(!irs.is_empty());
+        for ir in irs {
+            assert_ne!(ir.get("subj"), Some(&V::s("끝나")), "잘못된 주어 '끝나': {:?}", ir);
+            let d = dump_v(ir);
+            assert!(
+                d.contains("4년 이내에 끝나는 과세연도"),
+                "기간 관형절-명사 결합 깨짐: {d}"
+            );
+        }
+        assert!(
+            irs.iter()
+                .any(|ir| dump_v(ir).contains("UNTIL:그 다음 과세연도의 개시일부터 4년 이내에 끝나는 과세연도")),
+            "시작일 포함 관형절 읽기 누락: {:?}",
+            irs
+        );
+
+        // 지나다 관형형('지나는')도 주어로 잘리지 않음
+        let out2 = dump_v(&analyze_text("개시일부터 5년 이내에 끝나는 사업연도에 적용한다.", false)[0]);
+        assert!(!out2.contains("\"subj\": \"끝나\""), "{out2}");
+        let out3 = dump_v(&analyze_text("고시일부터 1년이 지나는 날까지 효력을 가진다.", false)[0]);
+        assert!(!out3.contains("\"subj\": \"지나\""), "{out3}");
+        assert!(out3.contains("지나는 날"), "{out3}");
+
+        // 경계 시험: '하나', '어느하나', 외래어 '마리화나'는 명사+보조사 '는(TOP)'을 그대로 유지
+        let one_out = &analyze_text("하나는 본부에 두고 다른 하나는 지부에 둔다.", false)[0];
+        let one_d = dump_v(one_out);
+        assert!(one_d.contains("\"subj\": \"하나\""), "명사 '하나' 주어 오분류: {one_d}");
+    }
+
+    #[test]
+    fn issue_441_junggwa_chogwa_and_table_boundaries_preserved() {
+        // 1. 조세특례제한법 제1조 전체 원문 재현
+        let s1 = "이 법은 조세(租稅)의 감면 또는 중과(重課) 등 조세특례와 이의 제한에 관한 사항을 규정하여 과세(課稅)의 공평을 도모하고 조세정책을 효율적으로 수행함으로써 국민경제의 건전한 발전에 이바지함을 목적으로 한다";
+        let out1 = &analyze_text(s1, false)[0];
+        assert_eq!(out1.get("ok"), Some(&V::Bool(true)));
+        let d1 = dump_v(out1);
+        assert!(d1.contains("중과 등 조세특례"), "중과 보존 실패: {d1}");
+        assert!(!d1.contains("또는 중)"), "중과 절단 잔존: {d1}");
+
+        // 2. 법인세법 제55조제1항 표 전체 ITEM 재현
+        let item_tbl = "내국법인의 경우(제60조의2제1항제1호에 해당하는 내국법인의 경우는 제외한다) [수식] ┌───────┬───────────────────────────┐ │과세표준 │세율 │ ├───────┼───────────────────────────┤ │2억원 이하 │과세표준의 100분의 10 │ ├───────┼───────────────────────────┤ │2억원 초과 │2천만원 + (2억원을 초과하는 금액의 100분의 20) │ │200억원 이하 │ │ ├───────┼───────────────────────────┤ │200억원 초과 │39억8천만원 + (200억원을 초과하는 금액의 100분의 22) │ │3천억원 이하 │ │ ├───────┼───────────────────────────┤ │3천억원 초과 │655억8천만원 + (3천억원을 초과하는 금액의 100분의 25) │ └───────┴───────────────────────────┘ [수식]";
+        let (ok2, res2) = analyze_item(item_tbl);
+        assert!(ok2, "표 ITEM 파싱 실패: {:?}", res2);
+        let d2 = dump_v(&res2);
+        assert!(d2.contains("초과"), "초과 누락: {d2}");
+        assert!(!d2.contains("초 및"), "초과 -> '초 및' 절단 잔존: {d2}");
+        assert!(!d2.contains("초) 및"), "초과 -> '초) 및' 절단 잔존: {d2}");
+
+        // 3. '미만'이 '미 + 만(TOP)'으로 절단되지 않음
+        let (ok3, res3) = analyze_item("1억원 이상 2억원 미만");
+        assert!(ok3);
+        let d3 = dump_v(&res3);
+        assert!(d3.contains("미만") && !d3.contains("\"미\""), "{d3}");
+    }
+
+    #[test]
+    fn issue_442_comparative_relational_comitative_gwa_wa_preserved() {
+        // 1. 소득세법 제37조제6항 실제 문장 (단일 읽기에서 '해당 가상자산과 같은' 보존)
+        let s1 = "제1항제3호에도 불구하고 대통령령으로 정하는 사유로 2027년 1월 1일 이후 취득하는 가상자산의 실제 취득가액을 확인하기 곤란한 경우에는 해당 가상자산과 같은 종류의 가상자산 전체의 양도에 따른 필요경비를 그 가상자산 전체의 총양도가액에 100분의 50 이하의 범위에서 대통령령으로 정하는 비율을 곱한 금액으로 할 수 있다";
+        let out1 = &analyze_text(s1, false)[0];
+        assert_eq!(out1.get("ok"), Some(&V::Bool(true)));
+        let d1 = dump_v(out1);
+        assert!(d1.contains("해당 가상자산과 같은 종류의"), "비교 기준 유실: {d1}");
+        assert!(!d1.contains("해당 가상자산 및 같은"), "병렬 오변환 잔존: {d1}");
+
+        // 2. 국세기본법 제5조의2제3항 실제 문장 (동률 최상위 읽기 모두 '및 관련된' 배제)
+        let s2 = "제2항에 따라 전자신고 또는 전자청구된 경우 과세표준신고 또는 과세표준수정신고와 관련된 서류 중 대통령령으로 정하는 서류에 대해서는 대통령령으로 정하는 바에 따라 10일의 범위에서 제출기한을 연장할 수 있다";
+        let out2 = &analyze_text(s2, false)[0];
+        assert_eq!(out2.get("ok"), Some(&V::Bool(true)));
+        let irs2 = match out2.get("ir") {
+            Some(V::List(xs)) => xs,
+            _ => panic!("ir 목록 없음"),
+        };
+        assert!(!irs2.is_empty());
+        for ir in irs2 {
+            let d = dump_v(ir);
+            assert!(!d.contains("과세표준수정신고 및 관련된"), "병렬 동률 잔존: {d}");
+            assert!(
+                d.contains("과세표준수정신고와 관련된") || d.contains("과세표준수정신고)와 관련된"),
+                "관계 표현 누락: {d}"
+            );
+        }
+
+        // 3. 동반('함께')·관계('관련하여')·차이('다른'·'동일한') 회귀
+        for (sent, must_have, must_not) in [
+            ("신청인은 신청서와 함께 서류를 제출하여야 한다.", "신청서와 함께", "신청서 및 함께"),
+            ("납세자는 과세표준과 관련하여 자료를 제출할 수 있다.", "과세표준과 관련하여", "과세표준 및 관련하여"),
+            ("종전과 다른 기준으로 산정할 수 있다.", "종전과 다른 기준", "종전 및 다른"),
+            ("거주자와 동일한 세율을 적용한다.", "거주자와 동일한 세율", "거주자 및 동일한"),
+        ] {
+            let out = &analyze_text(sent, false)[0];
+            assert_eq!(out.get("ok"), Some(&V::Bool(true)), "{sent}");
+            let d = dump_v(out);
+            assert!(d.contains(must_have), "{sent} -> {d}");
+            assert!(!d.contains(must_not), "{sent} -> {d}");
         }
     }
 }
