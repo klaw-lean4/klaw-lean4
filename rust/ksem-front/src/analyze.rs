@@ -804,6 +804,70 @@ pub fn analyze_cleaned_text(cleaned: &str) -> Vec<V> {
     analyze_cleaned_text_with_table(cleaned, &kterm::TABLE)
 }
 
+/// GPU 배치 선행 워밍용: 정규화된 조문/항 문자열에서 1차 절 품사 격자 `(start_sym, tags)` 를 추출한다.
+pub(crate) fn collect_primary_lattices_from_cleaned_text(t: &str, out: &mut Vec<(usize, Vec<Vec<usize>>)>) {
+    if t.is_empty() || py::is_match(&DELETED_ONLY_RX, t) {
+        return;
+    }
+    static EMPTY: LazyLock<HashSet<String>> = LazyLock::new(HashSet::new);
+    let tab = &*crate::grammar::TABLES;
+    let s_sid = tab.sym_id["S"];
+    for sent in sentences(t) {
+        if py::is_match(&FORMULA_ONLY, &sent) {
+            continue;
+        }
+        let mut s = sent.as_str();
+        if let Some(rest) = lexer::strip_proviso(s) {
+            s = rest;
+        }
+        for cl in clauses(s) {
+            let lx = lex_refs(&cl, None);
+            let Some(p) = lex_pred(&lx.s) else {
+                continue;
+            };
+            if ["ENUM", "EFFECTIVE", "EXEMPT", "PURPOSE"].contains(&p.mode) && strip(&p.pre).is_empty() {
+                continue;
+            }
+            let (words, _) = pred_coord(split_ws(&p.pre), &p.verb);
+            if words.len() < 6 || words.len() > 63 {
+                continue;
+            }
+            let lat = lattice(&words, &EMPTY);
+            let tags = lat
+                .iter()
+                .map(|c| c.iter().map(|(tg, _)| tab.sym_id[*tg]).collect())
+                .collect();
+            out.push((s_sid, tags));
+        }
+    }
+}
+
+/// GPU 배치 선행 워밍용: 정규화된 호/목 문자열에서 1차 `ITEM` 품사 격자를 추출한다.
+pub(crate) fn collect_primary_lattices_from_cleaned_item(s: &str, out: &mut Vec<(usize, Vec<Vec<usize>>)>) {
+    if s.is_empty() {
+        return;
+    }
+    if py::is_match(&ITEM_END_RX, s) && lex_pred(&lex_refs(s, None).s).is_some() {
+        collect_primary_lattices_from_cleaned_text(s.trim_end_matches('.'), out);
+        return;
+    }
+    static EMPTY: LazyLock<HashSet<String>> = LazyLock::new(HashSet::new);
+    let s_clean = py::sub(&ITEM_TRAIL_CONJ_RX, s.trim_end_matches(['.', ';', ',', ' ']), "", 1);
+    let lx = lex_refs(&s_clean, None);
+    let words = split_ws(&lx.s);
+    if words.len() < 6 || words.len() > 63 {
+        return;
+    }
+    let tab = &*crate::grammar::TABLES;
+    let item_sid = tab.sym_id["ITEM"];
+    let lat = lattice(&words, &EMPTY);
+    let tags = lat
+        .iter()
+        .map(|c| c.iter().map(|(tg, _)| tab.sym_id[*tg]).collect())
+        .collect();
+    out.push((item_sid, tags));
+}
+
 /// 지정한 `kterm::TermTable`로 문장 목록을 분석한다(게이트 및 단위 테스트용).
 pub fn analyze_text_with_table(text: &str, article: bool, table: &kterm::TermTable) -> Vec<V> {
     let t = clean(text, article);

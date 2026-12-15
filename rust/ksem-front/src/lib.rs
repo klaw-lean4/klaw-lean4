@@ -5,6 +5,7 @@
 //! `ksem-earley` 를 씁니다. 같은 입력에서 파이썬과 같은 결과(dict 의 키 순서까지)를 냅니다.
 pub mod analyze;
 pub mod eval;
+pub mod gpu_client;
 pub mod grammar;
 pub mod karith;
 pub mod knorm;
@@ -18,6 +19,10 @@ mod pytables;
 pub use analyze::{
     analyze_clause, analyze_cleaned_item, analyze_cleaned_text, analyze_item, analyze_item_with_table,
     analyze_text, analyze_text_with_table,
+};
+pub use gpu_client::{
+    gpu_earley_stats, gpu_earley_stats_json, gpu_mode_active, prewarm_earley_for_cleaned_units,
+    shutdown_gpu_worker,
 };
 pub use lexer::clean;
 pub use prov::{analyze_item_with_prov, analyze_item_with_prov_table, analyze_text_with_prov, analyze_text_with_prov_table, Provenance12};

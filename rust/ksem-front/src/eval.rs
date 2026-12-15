@@ -1199,18 +1199,29 @@ pub fn parse_eval(st: &mut Store, k: &Kw, lattice: &[Vec<(&'static str, String)>
     let t = &*TABLES;
     let tags: Vec<Vec<usize>> = lattice.iter().map(|c| c.iter().map(|(tg, _)| t.sym_id[*tg]).collect()).collect();
     let sid = t.sym_id[start];
-    let c = recognize(&t.grammar, &tags, sid).expect("인식");
-    if !c.parsed(sid) {
-        crate::grammar::SENT_EARLEY_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
-        return Parse::No(c.best_prefix());
-    }
-    let dag = extract_dag(&c, sid);
+    let dag_owned: Dag;
+    let cached_hit = crate::gpu_client::lookup_earley_cache(sid, &tags);
+    let dag: &Dag = if let Some(ref hit) = cached_hit {
+        if !hit.parsed {
+            crate::grammar::SENT_EARLEY_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+            return Parse::No(hit.best_prefix);
+        }
+        &hit.dag
+    } else {
+        let c = recognize(&t.grammar, &tags, sid).expect("인식");
+        if !c.parsed(sid) {
+            crate::grammar::SENT_EARLEY_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+            return Parse::No(c.best_prefix());
+        }
+        dag_owned = extract_dag(&c, sid);
+        &dag_owned
+    };
     crate::grammar::SENT_EARLEY_NS.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
     let t1 = std::time::Instant::now();
     // C판은 포리스트 간선 순서로 어간을 인턴하지만 vid 번호는 결과에 영향이 없다
     let lat_vid: Vec<Vec<Vid>> = lattice.iter().map(|c| c.iter().map(|(_, w)| st.s(w)).collect()).collect();
     let mut ev = Eval {
-        st, k, t, dag: &dag, lat_vid,
+        st, k, t, dag, lat_vid,
         msym: vec![Memo::default(); dag.sym_nodes.len()],
         mitem: vec![Memo::default(); dag.item_nodes.len()],
         sym_drop: vec![None; dag.sym_nodes.len()],

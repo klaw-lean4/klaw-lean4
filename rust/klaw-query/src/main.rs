@@ -32,7 +32,7 @@ fn usage() {
            conflicts [--law ID_OR_NAME] [--grade A|B|C|M] [--kind KIND] [--limit N]\n\
            diff --from <vA> --to <vB>\n\
            impact --mode kterm|knorm|tag|pred|cfg [--term STR] [--req-mask N] [--target-id N]\n\
-           reverify --mode kterm|knorm|tag|pred|cfg [--term STR] [--req-mask N] [--target-id N]\n\
+           reverify --mode kterm|knorm|tag|pred|cfg [--term STR] [--req-mask N] [--target-id N] [--execute] [--gpu off|cuda|rocm|wgpu|auto]\n\
            search <query> [--scope laws|norms|all] [--limit N]\n\
            serve [--bind HOST:PORT] [--plane2-snapshot FILE] [--pg-psql CMD] [--openapi FILE]"
     );
@@ -126,6 +126,8 @@ fn main() -> ExitCode {
     let mut scope = String::from("all");
     let mut from_ver: Option<u64> = None;
     let mut to_ver: Option<u64> = None;
+    let mut execute_reverify = false;
+    let mut gpu_opt: Option<String> = None;
     let mut pos: Vec<String> = Vec::new();
 
     let mut i = 1;
@@ -201,6 +203,14 @@ fn main() -> ExitCode {
             }
             "--to" if i + 1 < args.len() => {
                 to_ver = parse_ver_num(&args[i + 1]);
+                i += 2;
+            }
+            "--execute" => {
+                execute_reverify = true;
+                i += 1;
+            }
+            "--gpu" if i + 1 < args.len() => {
+                gpu_opt = Some(args[i + 1].clone());
                 i += 2;
             }
             s if !s.starts_with('-') => {
@@ -617,7 +627,69 @@ fn main() -> ExitCode {
                 };
                 match build_reverify_plan(&rep, &surfaces, pack_rd.as_mut()) {
                     Ok(plan) => {
-                        if as_json {
+                        if execute_reverify {
+                            if let Some(ref g) = gpu_opt {
+                                std::env::set_var("KLAW_GPU", g);
+                                std::env::set_var("KLAW_GPU_BACKEND", g);
+                            }
+                            let t_rev = std::time::Instant::now();
+                            let mut texts = Vec::new();
+                            let mut items = Vec::new();
+                            for u in &plan.tasks {
+                                if u.mode_bit != 0 {
+                                    items.push(u.text.clone());
+                                } else {
+                                    texts.push(u.text.clone());
+                                }
+                            }
+                            let gpu_st = ksem_front::prewarm_earley_for_cleaned_units(&texts, &items);
+                            let mut ok_units = 0usize;
+                            for t in &texts {
+                                let rows = ksem_front::analyze_cleaned_text(t);
+                                if !rows.is_empty() {
+                                    ok_units += 1;
+                                }
+                            }
+                            for it in &items {
+                                let (ok, _) = ksem_front::analyze_cleaned_item(it);
+                                if ok {
+                                    ok_units += 1;
+                                }
+                            }
+                            ksem_front::shutdown_gpu_worker();
+                            let elapsed_ms = (t_rev.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+                            if as_json {
+                                println!(
+                                    "{}",
+                                    serde_json::to_string_pretty(&json!({
+                                        "plan": plan,
+                                        "executed": {
+                                            "reverified_units": texts.len() + items.len(),
+                                            "ok_units": ok_units,
+                                            "elapsed_ms": elapsed_ms,
+                                            "gpu": {
+                                                "backend": gpu_st.backend,
+                                                "prewarm_batches": gpu_st.batches,
+                                                "prewarm_sentences": gpu_st.sentences,
+                                                "earley_gpu_executed": gpu_st.gpu_executed,
+                                                "dag_cache_hits": gpu_st.cache_hits,
+                                            }
+                                        }
+                                    }))
+                                    .unwrap()
+                                );
+                            } else {
+                                println!(
+                                    "reverify-exec mode={} unique_units={} ok_units={} gpu_earley={} backend={} elapsed_ms={:.2}",
+                                    plan.mode,
+                                    texts.len() + items.len(),
+                                    ok_units,
+                                    gpu_st.gpu_executed,
+                                    gpu_st.backend,
+                                    elapsed_ms
+                                );
+                            }
+                        } else if as_json {
                             println!("{}", serde_json::to_string_pretty(&plan).unwrap());
                         } else {
                             println!(

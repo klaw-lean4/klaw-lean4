@@ -35,6 +35,109 @@ fn unit_code(k: K) -> u32 {
     }
 }
 
+fn code_to_k(code: u8) -> K {
+    match code {
+        0 => K::N,
+        1 => K::Gen,
+        2 => K::Cj,
+        3 => K::V,
+        4 => K::Vetm,
+        5 => K::Cv,
+        6 => K::Case,
+        7 => K::Adv,
+        _ => K::Det,
+    }
+}
+
+fn cyk_derivable_cpu(codes: &[u8]) -> bool {
+    let us: Vec<(K, String)> = codes.iter().map(|&c| (code_to_k(c), String::new())).collect();
+    gram_only(&us).ok
+}
+
+fn dispatch_cyk_derivable_bucket(
+    ctx: &GpuContext,
+    bmax: usize,
+    batch: &[&[u8]],
+) -> Vec<(bool, CykBackend)> {
+    let cells_per_item = (bmax * (bmax + 1)) / 2;
+    let max_sub_batch = (ctx.max_dispatch_bytes / (cells_per_item * 4).max(1)).clamp(1, 32_768);
+    let mut out = Vec::with_capacity(batch.len());
+
+    for chunk in batch.chunks(max_sub_batch) {
+        let count = chunk.len();
+        let mut lens = vec![0u32; count];
+        let mut units = vec![0u32; (count * bmax).max(1)];
+        for (ii, codes) in chunk.iter().enumerate() {
+            lens[ii] = codes.len() as u32;
+            for (ui, &code) in codes.iter().enumerate() {
+                units[ii * bmax + ui] = (code as u32) & 31;
+            }
+        }
+        let params = CykParamsGpu {
+            num_items: count as u32,
+            bucket_max_len: bmax as u32,
+            cells_per_item: cells_per_item as u32,
+            flags: 0,
+        };
+        let params_bytes = bytemuck::bytes_of(&params);
+        let ok_res = match &ctx.engine {
+            GpuEngine::Cuda(cuda) => cuda.run_cyk(params_bytes, &lens, &units, count as u32),
+            GpuEngine::Rocm(rocm) => rocm.run_cyk(params_bytes, &lens, &units, count as u32),
+            GpuEngine::Wgpu(wctx) => Ok(run_cyk_wgpu_chunk(wctx, params_bytes, &lens, &units, count)),
+        };
+        let Ok(ok_flags) = ok_res else {
+            for codes in chunk {
+                out.push((cyk_derivable_cpu(codes), CykBackend::CpuFallback));
+            }
+            continue;
+        };
+        for (ii, codes) in chunk.iter().enumerate() {
+            if ok_flags[ii] == u32::MAX {
+                out.push((cyk_derivable_cpu(codes), CykBackend::CpuFallback));
+            } else {
+                out.push((ok_flags[ii] != 0, CykBackend::Gpu));
+            }
+        }
+    }
+    out
+}
+
+/// 명사구 형태소 단위 코드(`0..=8`) 배치의 `Np` 유도 가능 여부만 GPU 비트-차트 CYK 로 일괄 판정한다.
+pub fn cyk_derivable_batch(items: &[Vec<u8>]) -> Vec<(bool, CykBackend)> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let Some(ctx) = global_gpu_context() else {
+        return items
+            .iter()
+            .map(|codes| (cyk_derivable_cpu(codes), CykBackend::CpuFallback))
+            .collect();
+    };
+    let mut out: Vec<Option<(bool, CykBackend)>> = vec![None; items.len()];
+    let mut b16 = Vec::new();
+    let mut b32 = Vec::new();
+    let mut b64 = Vec::new();
+    for (idx, codes) in items.iter().enumerate() {
+        match cyk_bucket_max_len(codes.len()) {
+            Some(16) => b16.push(idx),
+            Some(32) => b32.push(idx),
+            Some(64) => b64.push(idx),
+            _ => out[idx] = Some((cyk_derivable_cpu(codes), CykBackend::CpuFastPath)),
+        }
+    }
+    for (bmax, indices) in [(16usize, b16), (32, b32), (64, b64)] {
+        if indices.is_empty() {
+            continue;
+        }
+        let refs: Vec<&[u8]> = indices.iter().map(|&i| items[i].as_slice()).collect();
+        let res = dispatch_cyk_derivable_bucket(&ctx, bmax, &refs);
+        for (i, r) in indices.into_iter().zip(res) {
+            out[i] = Some(r);
+        }
+    }
+    out.into_iter().map(|x| x.expect("모든 CYK 항목 채워짐")).collect()
+}
+
 fn cyk_bucket_max_len(n: usize) -> Option<usize> {
     match n {
         4..=16 => Some(16),
