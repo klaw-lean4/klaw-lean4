@@ -1,4 +1,5 @@
 mod fetcher;
+mod nts;
 mod rate;
 mod targets;
 mod xml_util;
@@ -73,6 +74,38 @@ struct Cli {
     /// Print selected targets and exit
     #[arg(long, default_value_t = false)]
     dry_run: bool,
+
+    /// Also fetch 국세법령정보시스템 (taxlaw.nts.go.kr) bodies for prec, ntsCgmExpc, moefCgmExpc
+    #[arg(long, default_value_t = false)]
+    include_nts: bool,
+
+    /// Max requests per second to taxlaw.nts.go.kr (clamped to [0.5, 5.0])
+    #[arg(long, default_value_t = 3.0)]
+    nts_rps: f64,
+
+    /// Max concurrent workers for taxlaw.nts.go.kr
+    #[arg(long, default_value_t = 4)]
+    nts_workers: usize,
+
+    /// Circuit breaker: stop NTS requests after N consecutive failures (0 = disable)
+    #[arg(long, default_value_t = 30)]
+    nts_max_consecutive_fails: usize,
+
+    /// Optional cap on live NTS body requests per target (0 = unlimited)
+    #[arg(long, default_value_t = 0)]
+    nts_limit: usize,
+
+    /// Optional staging directory with pre-scraped NTS XMLs (hardlinked before fetching)
+    #[arg(long)]
+    nts_staging: Option<PathBuf>,
+
+    /// taxlaw.nts.go.kr action.do URL
+    #[arg(long, default_value = nts::DEFAULT_ACTION_URL)]
+    nts_action_url: String,
+
+    /// law.go.kr precInfoP.do URL for prec -> ntstDcmId redirect lookup
+    #[arg(long, default_value = nts::DEFAULT_LAW_PREC_URL)]
+    nts_law_prec_url: String,
 }
 
 fn resolve_oc(
@@ -204,6 +237,16 @@ async fn main() -> Result<()> {
         workers: cli.workers.max(1),
         limit: cli.limit,
         list_only_override: cli.list_only,
+        include_nts: cli.include_nts,
+        nts_rps: cli.nts_rps.clamp(0.5, 5.0),
+        nts_workers: cli.nts_workers.max(1),
+        nts_max_consecutive_fails: cli.nts_max_consecutive_fails,
+        nts_limit: cli.nts_limit,
+        nts_staging: cli.nts_staging.clone(),
+        nts_endpoints: nts::NtsEndpointConfig {
+            action_url: cli.nts_action_url.clone(),
+            law_prec_url: cli.nts_law_prec_url.clone(),
+        },
     };
 
     println!(

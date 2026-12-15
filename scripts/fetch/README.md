@@ -82,8 +82,8 @@ snap/<날짜>/
 # 전체 93개 타깃 (기본 속도: 초당 4건, 동시 작업자 4개)
 KLAW_OC=<인증키> bash scripts/fetch/fetch_all_rs.sh snap/$(date +%F)
 
-# 이전 스냅샷의 무변경 본문을 하드링크로 재사용
-KLAW_OC=<인증키> bash scripts/fetch/fetch_all_rs.sh --reuse-from snap/2026-12-09 snap/$(date +%F)
+# 이전 스냅샷의 무변경 본문을 하드링크로 재사용 (+ 국세법령정보시스템 본문 포함)
+KLAW_OC=<인증키> bash scripts/fetch/fetch_all_rs.sh --reuse-from snap/2026-12-09 --include-nts snap/$(date +%F)
 
 # 단계별 선택 (existing | core | bulk | all)
 KLAW_OC=<인증키> bash scripts/fetch/fetch_all_rs.sh --tier core snap/$(date +%F) 4 4

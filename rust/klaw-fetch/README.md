@@ -36,6 +36,11 @@ KLAW_OC=<인증키> rust/target/release/klaw-fetch \
 - `--oc-file <path>`: 인증키 파일 경로 (`KLAW_OC`/`LAW_OC` 환경변수도 지원)
 - `--limit <n>`: 타깃별 최대 건수(목록 페이지 수도 비례 제한, `0`=전체)
 - `--list-only`: 본문 타깃도 목록만 수집
+- `--include-nts`: 국세법령정보시스템(`taxlaw.nts.go.kr`) 본문 수집 활성화 (`prec`의 국세법령정보시스템 건과 `ntsCgmExpc`·`moefCgmExpc` 본문 포함)
+- `--nts-rps <f64>` / `--nts-workers <n>` / `--nts-max-consecutive-fails <n>` (기본 `3.0` / `4` / `30`): 국세법령정보시스템 전용 속도 제한 및 연속 실패 서킷 브레이커
+- `--nts-staging <dir>` / `--nts-limit <n>`: 기존 스테이징 XML 하드링크 재사용 및 라이브 NTS 요청 수 상한
+
+단독 국세법령정보시스템 CLI(`klaw-fetch-nts`)도 판례(`batch`, `scrape`)와 법령해석(`batch-cgm`, `scrape-cgm`)을 지원합니다.
 
 ## 타깃 구성 (93개)
 
