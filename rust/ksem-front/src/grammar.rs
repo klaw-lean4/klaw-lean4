@@ -7,17 +7,21 @@ use std::sync::LazyLock;
 
 // ================================================================ 5. lex-word
 const CONJW: &[&str] = &["및", "또는", "그리고", "혹은", "내지", "및/또는", "또한"];
-const NOUN_NA: &[&str] = &["하나", "어느하나", "이와"];
-const ATOMIC_NOUNS: &[&str] = &["이상", "이하", "초과", "미만", "중과", "결과", "경과"];
+const NOUN_NA: &[&str] = &["하나", "어느하나", "이와", "가나", "보스니아-헤르체고비나", "보스니아·헤르체고비나"];
+const ATOMIC_NOUNS: &[&str] = &["이상", "이하", "초과", "미만", "중과", "결과", "경과", "마을", "가을", "겨울"];
 const CONVW: &[&str] = &["따라", "의하여", "관하여", "대하여", "위하여", "통하여", "거쳐", "갈음하여", "포함하여", "따라서", "없이",
     "관계없이", "상관없이", "관련하여는", "관련하여서는", "관련해서", "관련해서는",
+    "위하여만", "위하여서만", "위해서", "위해서만", "위해", "위해만",
+    "대하여만", "대하여서만", "대해서", "대해서만", "대해", "대해만",
+    "관하여만", "관해서만", "통해", "통해서", "있어",
     "이내에", "협의하여", "받아", "얻어", "의거하여", "기초하여", "근거하여", "이외에", "외에", "내에", "후에", "전에",
     "전까지", "이후에", "동안", "동안에", "사이에", "범위에서", "범위에서는", "한하여", "한정하여", "비추어", "불과하고",
     "대해서는", "대하여는", "관하여는", "관해서는", "의하여는", "따라서는", "있어서는", "있어서", "벗어나", "지나"];
 const ADVW: &[&str] = &["즉시", "미리", "지체", "함께", "더불어", "아울러", "나란히", "달리", "별도로", "따로", "직접", "다시", "각각", "모두", "같이", "매년", "매월", "매일",
     "지체없이", "지체 없이", "반드시", "우선", "우선적으로", "최대한", "성실히", "공정하게", "신속히", "신속하게", "또한",
     "다만", "다시", "이미", "계속", "계속하여", "특히", "항상", "수시로", "정기적으로", "적극", "적극적으로", "서로", "상호",
-    "언제나", "그러나", "그러므로"];
+    "언제나", "그러나", "그러므로",
+    "누구에게나", "어디서나", "어디에나", "어디까지나", "어느때나", "얼마나", "너무나", "더구나"];
 const DETW: &[&str] = &["그", "이", "각", "해당", "모든", "어느", "다음", "당해", "동", "본", "매", "전", "위", "아래", "같은", "다른", "기타"];
 const ADNW: &[&str] = &["따른", "의한", "관한", "대한", "위한", "해당하는", "규정된", "정하는", "정한", "새로운", "필요한", "일정한", "적합한", "정당한", "상당한", "현저한", "중대한"];
 const ADNW_EXACT: &[&str] = &["한", "할", "된", "될", "인", "하는", "되는", "받은", "있는", "없는"];
@@ -40,7 +44,14 @@ static EXCW_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:불구하고|제외�
 static CONDW_RX: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:\S*?)(?:경우|때)(?:에는|에도|에만|에|는|에서도)?$"));
 static CONDW_STRIP_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:에는|에도|에만|에|는|에서도)$"));
 static TAG_CONDV_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:하면|되면|있으면|없으면|으면|이면|거든|려면|아니하면|않으면)$"));
-static TAG_CONVW_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:하여|되어|하여서|하고서|하며|하면서|되며|도록|하게|되게|함으로써|하지\s*아니하고|(?<![선증근퇴제철전검논관구탈과동])거나)$"));
+static TAG_CONVW_RX: LazyLock<Regex> = LazyLock::new(|| re(concat!(
+    r"(?:하여|되어|하여서|하고서|하며|하면서|되며|도록|하게|되게|함으로써|하지\s*아니하고",
+    r"|(?<![선증근퇴제철전검논관구탈과동])거나",
+    r"|[가-힣]+으나",
+    r"|(?:아니|가능|불가피|필요|적합|상당|충분|유효|명백|타당|달리|그러|정당|동일|유사|불가능|곤란|미흡)하나",
+    r"|(?:어긋|나타|드러|만|떠|태어|일어|벗어|살아|되살아|생겨|지|끝)나",
+    r"|(?:하|되|이|있|없)든지)$"
+)));
 static TAG_ADNW_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:하려는|되려는|으려는|하는|되는|있는|없는|받는|않는|아니하는|하던|되던|된|될|하였던|아니한|않은)$"));
 static TAG_NA_ADNW_RX: LazyLock<Regex> = LazyLock::new(|| re(
     r"^(?:끝|지|어긋|만|나타|드러|일어|벗어|태어|늘어|불어|살아|깨어|피어|솟아|생겨|물러|밀려|끌려|쫓겨|빠져|흘러|새어|배어|묻어|튀어|번져|퍼져|거듭|생각|기억|고장|사고|바닥|조각|빛|소리|냄새)(?:나는|나던)$"
@@ -79,16 +90,19 @@ pub fn compute_tags(w: &str) -> Vec<(&'static str, String)> {
     if ADVW.contains(&w) {
         return one("ADVW", w);
     }
-    if w == "한" {
+    if w == "한" || w == "인" {
         return vec![("ADNW", w.to_string()), ("N", w.to_string())];
     }
     if ADNW_EXACT.contains(&w) || ADN_EUN_EXACT.contains(&w) {
         return one("ADNW", w);
     }
+    if w == "누구나" {
+        return vec![("ADVW", w.to_string()), ("N", w.to_string())];
+    }
     if w == "각" {
         return vec![("ADVW", w.to_string()), ("DET", w.to_string())];
     }
-    if matches!(w, "전" | "기타" | "아래" | "위" | "이" | "그" | "본") {
+    if matches!(w, "전" | "기타" | "아래" | "위" | "이" | "그" | "본" | "다음" | "동") {
         return vec![("DET", w.to_string()), ("N", w.to_string())];
     }
     if matches!(w, "같은" | "다른") {
@@ -102,6 +116,9 @@ pub fn compute_tags(w: &str) -> Vec<(&'static str, String)> {
     }
     if py::is_match(&EXCW_RX, w) {
         return one("EXCW", w);
+    }
+    if w == "경우" || w == "때" {
+        return vec![("CONDW", w.to_string()), ("N", w.to_string())];
     }
     if py::is_match(&CONDW_RX, w) {
         return vec![("CONDW", py::sub(&CONDW_STRIP_RX, w, "", 0))];
@@ -202,7 +219,9 @@ fn rules() -> Vec<Rl> {
     r("Pre", &["Pre", "ADNW"], "pre_adn");
     r("Pre", &["Pre", "DET"], "pre_adn");
     r("Pre", &["Pre", "N"], "pre_n");
+    r("RelCl0", &["Args", "ADNW"], "relcl");
     r("RelCl", &["Args", "ADNW"], "relcl");
+    r("RelCl", &["RelCl0", "CONJW", "RelCl"], "relcl_conj");
     r("Args", &[], "empty");
     r("Args", &["Args", "Arg"], "cons");
     for c in ["OBJ", "DAT", "FROM", "UNTIL", "INS", "NOM", "B"] {
@@ -230,6 +249,7 @@ fn rules() -> Vec<Rl> {
     r("Adv", &["NP_INS_H", "CONJW", "NP_DAT"], "adv_ins_dat");
     r("Adv", &["Adv0", "CONJW", "NP_INS"], "adv_ins_r");
     r("Adv", &["Adv0", "CONJW", "NP_DAT"], "adv_dat_r");
+    r("Adv", &["NP_CONJNO", "Adv"], "adv_conj2o");
     r("Adv", &["NP_B", "CONJW", "ADVW"], "adv_np_l");
     r("Adv", &["NP_B", "CONJW", "Adv"], "adv_np_l");
     r("Elems", &[], "empty");
@@ -244,6 +264,7 @@ fn rules() -> Vec<Rl> {
     r("Elem", &["NP_B"], "bare");
     r("Elem", &["NP_CONJN"], "com");
     r("Elem", &["NP_COM"], "com");
+    r("Elem", &["NP_CONJNO"], "conjno_elem");
     r("Elem", &["Cond"], "id_elem");
     r("Elem", &["Exc"], "id_elem");
     r("Elem", &["Adv"], "adv_elem");
@@ -294,6 +315,8 @@ pub const OP_ADV_INS_DAT: u8 = 22;
 pub const OP_ID2: u8 = 23;
 pub const OP_ADV_COM: u8 = 24;
 pub const OP_NP_JOSA_CONJ: u8 = 25;
+pub const OP_RELCL_CONJ: u8 = 26;
+pub const OP_ADV_CONJ2O: u8 = 27;
 
 fn sem_op_and_tag(name: &str) -> (u8, Option<String>) {
     match name {
@@ -302,6 +325,7 @@ fn sem_op_and_tag(name: &str) -> (u8, Option<String>) {
         "sentence_conjw" => (OP_ID2, None),
         _ if name.starts_with("arg_") => (OP_TAG1, Some(name[4..].to_string())),
         "advw" | "advw_elem" | "relcl_elem" => (OP_TAG1, Some("ADV".into())),
+        "conjno_elem" => (OP_TAG1, Some("BARE".into())),
         "subj" | "nom" | "obj" | "dat" | "from" | "until" | "ins" | "bare" | "com" | "cond" => {
             (OP_TAG1, Some(name.to_uppercase()))
         }
@@ -317,6 +341,7 @@ fn sem_op_and_tag(name: &str) -> (u8, Option<String>) {
         "np_until_conj" => (OP_NP_JOSA_CONJ, Some("까지".into())),
         "np_from_conj" => (OP_NP_JOSA_CONJ, Some("부터".into())),
         "relcl" => (OP_RELCL, None),
+        "relcl_conj" => (OP_RELCL_CONJ, None),
         "adv" => (OP_ADV, None),
         "condv" => (OP_CONDV, None),
         "exc" => (OP_EXC, None),
@@ -327,6 +352,7 @@ fn sem_op_and_tag(name: &str) -> (u8, Option<String>) {
         "adv_ins_r" => (OP_ADV_INS_R, None),
         "adv_dat_l" => (OP_ADV_DAT_L, None),
         "adv_dat_r" => (OP_ADV_DAT_R, None),
+        "adv_conj2o" => (OP_ADV_CONJ2O, None),
         "adv_dat_ins" => (OP_ADV_DAT_INS, None),
         "adv_ins_dat" => (OP_ADV_INS_DAT, None),
         "cond_conj" => (OP_COND_CONJ, None),
@@ -338,10 +364,10 @@ fn sem_op_and_tag(name: &str) -> (u8, Option<String>) {
 
 fn rule_cost(sem: &str) -> i32 {
     match sem {
-        "bare" | "relcl_elem" => 2,
+        "bare" | "relcl_elem" | "conjno_elem" => 2,
         "advw_elem" | "subj" | "nom" | "obj" | "dat" | "from" | "until" | "ins" | "com" | "adv_elem"
         | "id_elem" | "arg_B" | "cond_conj" | "adv_np_l" | "adv_dat_l" | "adv_dat_r" | "adv_dat_ins"
-        | "adv_ins_dat" => 1,
+        | "adv_ins_dat" | "relcl_conj" | "adv_conj2o" => 1,
         _ => 0,
     }
 }
