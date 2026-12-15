@@ -97,4 +97,4 @@ BEGIN
 END $$;
 
 CREATE INDEX IF NOT EXISTS idx_snap_catalog_target_item
-  ON snap_catalog (target_dir, left(item_id, 256));
+  ON snap_catalog (target_dir, (left(item_id, 256)));

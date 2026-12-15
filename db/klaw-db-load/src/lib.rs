@@ -1731,26 +1731,44 @@ fn write_load_bundle_sql(
         let bulk_norms = ex.norms_loaded >= BULK_INDEX_THRESHOLD;
         let (edge_drop, edge_create) = if bulk_edges {
             (
-                "DROP INDEX IF EXISTS idx_dep_edge_src_kind;\n\
-                 DROP INDEX IF EXISTS idx_dep_edge_dst_kind;\n\
-                 DROP INDEX IF EXISTS idx_dep_edge_mst;\n\
-                 DROP INDEX IF EXISTS idx_dep_edge_dst_valid;\n",
-                "CREATE INDEX IF NOT EXISTS idx_dep_edge_src_kind ON law_dep_edge (src_law_id, edge_kind);\n\
-                 CREATE INDEX IF NOT EXISTS idx_dep_edge_dst_kind ON law_dep_edge (dst_law_id, edge_kind);\n\
-                 CREATE INDEX IF NOT EXISTS idx_dep_edge_mst ON law_dep_edge (mst);\n\
-                 CREATE INDEX IF NOT EXISTS idx_dep_edge_dst_valid ON law_dep_edge USING gist (dst_law_id, valid);\n",
+                "DO $$ BEGIN\n\
+                   IF NOT EXISTS (SELECT 1 FROM law_dep_edge LIMIT 1) THEN\n\
+                     INSERT INTO _stg_bulk_rebuild VALUES ('law_dep_edge');\n\
+                     DROP INDEX IF EXISTS idx_dep_edge_src_kind;\n\
+                     DROP INDEX IF EXISTS idx_dep_edge_dst_kind;\n\
+                     DROP INDEX IF EXISTS idx_dep_edge_mst;\n\
+                     DROP INDEX IF EXISTS idx_dep_edge_dst_valid;\n\
+                   END IF;\n\
+                 END $$;\n",
+                "DO $$ BEGIN\n\
+                   IF EXISTS (SELECT 1 FROM _stg_bulk_rebuild WHERE tbl = 'law_dep_edge') THEN\n\
+                     CREATE INDEX IF NOT EXISTS idx_dep_edge_src_kind ON law_dep_edge (src_law_id, edge_kind);\n\
+                     CREATE INDEX IF NOT EXISTS idx_dep_edge_dst_kind ON law_dep_edge (dst_law_id, edge_kind);\n\
+                     CREATE INDEX IF NOT EXISTS idx_dep_edge_mst ON law_dep_edge (mst);\n\
+                     CREATE INDEX IF NOT EXISTS idx_dep_edge_dst_valid ON law_dep_edge USING gist (dst_law_id, valid);\n\
+                   END IF;\n\
+                 END $$;\n",
             )
         } else {
             ("", "")
         };
         let (norm_drop, norm_create) = if bulk_norms {
             (
-                "DROP INDEX IF EXISTS idx_norm_ir_law_jo;\n\
-                 DROP INDEX IF EXISTS idx_norm_ir_kind_modality;\n\
-                 DROP INDEX IF EXISTS idx_norm_ir_law_valid;\n",
-                "CREATE INDEX IF NOT EXISTS idx_norm_ir_law_jo ON norm_ir (law_id, jo, jo_br);\n\
-                 CREATE INDEX IF NOT EXISTS idx_norm_ir_kind_modality ON norm_ir (rec_kind, modality);\n\
-                 CREATE INDEX IF NOT EXISTS idx_norm_ir_law_valid ON norm_ir USING gist (law_id, valid);\n",
+                "DO $$ BEGIN\n\
+                   IF NOT EXISTS (SELECT 1 FROM norm_ir LIMIT 1) THEN\n\
+                     INSERT INTO _stg_bulk_rebuild VALUES ('norm_ir');\n\
+                     DROP INDEX IF EXISTS idx_norm_ir_law_jo;\n\
+                     DROP INDEX IF EXISTS idx_norm_ir_kind_modality;\n\
+                     DROP INDEX IF EXISTS idx_norm_ir_law_valid;\n\
+                   END IF;\n\
+                 END $$;\n",
+                "DO $$ BEGIN\n\
+                   IF EXISTS (SELECT 1 FROM _stg_bulk_rebuild WHERE tbl = 'norm_ir') THEN\n\
+                     CREATE INDEX IF NOT EXISTS idx_norm_ir_law_jo ON norm_ir (law_id, jo, jo_br);\n\
+                     CREATE INDEX IF NOT EXISTS idx_norm_ir_kind_modality ON norm_ir (rec_kind, modality);\n\
+                     CREATE INDEX IF NOT EXISTS idx_norm_ir_law_valid ON norm_ir USING gist (law_id, valid);\n\
+                   END IF;\n\
+                 END $$;\n",
             )
         } else {
             ("", "")
@@ -1766,7 +1784,7 @@ fn write_load_bundle_sql(
              {norm_create}\
              DELETE FROM verify_finding WHERE snap_date = {snap_q}::date AND law_id IN (SELECT law_id FROM _stg_law);\n\
              \\copy verify_finding (snap_date, mst, law_id, peer_law_id, finding_kind, grade, lean_theorem, summary, detail) FROM 'verify_finding.pgbin' WITH (FORMAT binary)\n\
-             ANALYZE law_dep_edge, norm_ir, verify_finding;\n"
+             ANALYZE law_dep_edge, norm_ir (norm_key, mst, law_id, part, jo, jo_br, ord, rec_kind, modality, valid), verify_finding (id, snap_date, mst, law_id, peer_law_id, finding_kind, grade);\n"
         )
     } else {
         String::new()
@@ -1774,10 +1792,19 @@ fn write_load_bundle_sql(
     let bulk_articles = articles_loaded >= BULK_INDEX_THRESHOLD;
     let (article_idx_drop, article_idx_create) = if bulk_articles {
         (
-            "DROP INDEX IF EXISTS idx_article_law_valid;\n\
-             DROP INDEX IF EXISTS idx_article_mst;\n",
-            "CREATE INDEX IF NOT EXISTS idx_article_law_valid ON article USING gist (law_id, valid);\n\
-             CREATE INDEX IF NOT EXISTS idx_article_mst ON article (mst);\n",
+            "DO $$ BEGIN\n\
+               IF NOT EXISTS (SELECT 1 FROM article LIMIT 1) THEN\n\
+                 INSERT INTO _stg_bulk_rebuild VALUES ('article');\n\
+                 DROP INDEX IF EXISTS idx_article_law_valid;\n\
+                 DROP INDEX IF EXISTS idx_article_mst;\n\
+               END IF;\n\
+             END $$;\n",
+            "DO $$ BEGIN\n\
+               IF EXISTS (SELECT 1 FROM _stg_bulk_rebuild WHERE tbl = 'article') THEN\n\
+                 CREATE INDEX IF NOT EXISTS idx_article_law_valid ON article USING gist (law_id, valid);\n\
+                 CREATE INDEX IF NOT EXISTS idx_article_mst ON article (mst);\n\
+               END IF;\n\
+             END $$;\n",
         )
     } else {
         ("", "")
@@ -1785,12 +1812,15 @@ fn write_load_bundle_sql(
     let mut script = format!(
         "-- klaw-db-load COPY BINARY 트랜잭션 적재 스크립트\n\
          \\cd '{cd_escaped}'\n\
+         SET temp_buffers = '256MB';\n\
          BEGIN;\n\
          SET LOCAL synchronous_commit = off;\n\
+         SET LOCAL default_toast_compression = 'lz4';\n\
          SET LOCAL work_mem = '128MB';\n\
          SET LOCAL maintenance_work_mem = '512MB';\n\
          INSERT INTO load_log (snap_date, kinds, status, note) VALUES ({snap_q}::date, {}, 'running', {});\n\
-         CREATE TEMP TABLE _stg_raw_doc (LIKE raw_doc) ON COMMIT DROP;\n\
+         CREATE TEMP TABLE _stg_bulk_rebuild (tbl text PRIMARY KEY) ON COMMIT DROP;\n\
+         CREATE TEMP TABLE _stg_raw_doc (LIKE raw_doc INCLUDING COMPRESSION) ON COMMIT DROP;\n\
          CREATE TEMP TABLE _stg_law (LIKE law) ON COMMIT DROP;\n\
          CREATE TEMP TABLE _stg_law_version (mst text, law_id text, name text, promulgated date, promul_no text, effective date, valid daterange, raw_hash text) ON COMMIT DROP;\n\
          CREATE TEMP TABLE _stg_article (mst text, law_id text, part text, jo int, jo_br int, ord int, valid daterange, title text, body jsonb, text text) ON COMMIT DROP;\n\
@@ -1800,7 +1830,7 @@ fn write_load_bundle_sql(
          \\copy _stg_article (mst, law_id, part, jo, jo_br, ord, valid, title, body, text) FROM 'article.pgbin' WITH (FORMAT binary)\n\
          CREATE UNIQUE INDEX _idx_stg_lv_mst ON _stg_law_version (mst);\n\
          CREATE INDEX _idx_stg_lv_law_eff ON _stg_law_version (law_id, effective);\n\
-         ANALYZE _stg_raw_doc, _stg_law, _stg_law_version, _stg_article;\n\
+         ANALYZE _stg_law, _stg_law_version;\n\
          INSERT INTO raw_doc SELECT * FROM _stg_raw_doc ON CONFLICT (hash) DO NOTHING;\n\
          INSERT INTO law SELECT * FROM _stg_law ON CONFLICT (law_id) DO UPDATE SET level = EXCLUDED.level;\n\
          DELETE FROM law_version lv\n\
@@ -1871,7 +1901,7 @@ fn write_load_bundle_sql(
              ) AS next_ub\n\
            ) ub;\n\
          {article_idx_create}\
-         ANALYZE article;\n",
+         ANALYZE article (mst, law_id, part, jo, jo_br, ord, valid);\n",
         kinds_arr,
         sql_quote_str(note),
     );
@@ -1879,8 +1909,17 @@ fn write_load_bundle_sql(
     if let Some(sm) = snap_meta {
         let (cat_drop, cat_create) = if sm.snap_catalog_loaded >= BULK_INDEX_THRESHOLD {
             (
-                "DROP INDEX IF EXISTS idx_snap_catalog_target_item;\n",
-                "CREATE INDEX IF NOT EXISTS idx_snap_catalog_target_item ON snap_catalog (target_dir, left(item_id, 256));\n",
+                "DO $$ BEGIN\n\
+                   IF NOT EXISTS (SELECT 1 FROM snap_catalog LIMIT 1) THEN\n\
+                     INSERT INTO _stg_bulk_rebuild VALUES ('snap_catalog');\n\
+                     DROP INDEX IF EXISTS idx_snap_catalog_target_item;\n\
+                   END IF;\n\
+                 END $$;\n",
+                "DO $$ BEGIN\n\
+                   IF EXISTS (SELECT 1 FROM _stg_bulk_rebuild WHERE tbl = 'snap_catalog') THEN\n\
+                     CREATE INDEX IF NOT EXISTS idx_snap_catalog_target_item ON snap_catalog (target_dir, (left(item_id, 256)));\n\
+                   END IF;\n\
+                 END $$;\n",
             )
         } else {
             ("", "")
@@ -2529,12 +2568,16 @@ mod tests {
         )
         .unwrap();
         let bulk_sql = fs::read_to_string(dir.join(&bulk.sql_script)).unwrap();
+        assert!(bulk_sql.contains("CREATE TEMP TABLE _stg_raw_doc (LIKE raw_doc INCLUDING COMPRESSION) ON COMMIT DROP;"));
+        assert!(bulk_sql.contains("IF NOT EXISTS (SELECT 1 FROM article LIMIT 1) THEN"));
         assert!(bulk_sql.contains("DROP INDEX IF EXISTS idx_article_law_valid;"));
         assert!(bulk_sql.contains("CREATE INDEX IF NOT EXISTS idx_article_law_valid ON article USING gist (law_id, valid);"));
+        assert!(bulk_sql.contains("ANALYZE article (mst, law_id, part, jo, jo_br, ord, valid);"));
+        assert!(!bulk_sql.contains("ANALYZE _stg_raw_doc"));
         assert!(bulk_sql.contains("DROP INDEX IF EXISTS idx_dep_edge_dst_valid;"));
         assert!(bulk_sql.contains("DROP INDEX IF EXISTS idx_norm_ir_law_valid;"));
         assert!(bulk_sql.contains("DROP INDEX IF EXISTS idx_snap_catalog_target_item;"));
-        assert!(bulk_sql.contains("CREATE INDEX IF NOT EXISTS idx_snap_catalog_target_item ON snap_catalog (target_dir, left(item_id, 256));"));
+        assert!(bulk_sql.contains("CREATE INDEX IF NOT EXISTS idx_snap_catalog_target_item ON snap_catalog (target_dir, (left(item_id, 256)));"));
 
         let _ = fs::remove_dir_all(&dir);
     }
