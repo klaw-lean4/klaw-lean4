@@ -33,6 +33,23 @@ shard=$(cd "$gen" && ls KLawC/Shards/*.lean | head -1)
 # 커널
 run kernel_clean "$kernel" pass <<< ':'
 run kernel_sorry "$kernel" fail <<< "printf '\ntheorem gate_mut_sorry : False := sorry\n' >> $leaf"
+# Lean 4.35 백틱(`sorry`) 경고 검출 및 AuditCmd 의 '_' 접두 선언 사각지대 회귀 시험 (#491)
+run kernel_underscore_axiom "$kernel" fail <<< "printf '\naxiom _gate_mut_ax : False\ntheorem _gate_mut_use : False := _gate_mut_ax\n' >> $leaf"
+run kernel_underscore_sorry "$kernel" fail <<< "printf '\ntheorem _gate_mut_sorry : False := sorry\n' >> $leaf"
+# 공리 감사 없이 sorry 만 남았을 때도 lake_gate.sh 의 백틱/따옴표 sorry 로그 패턴이 단독으로 차단하는지 검증
+(
+  d="$tmp/sorry_log_only"
+  cp -a "$kernel" "$d"
+  sed -i '/^#audit_axioms/s/^/-- /' "$d/KLawC/Audit.lean"
+  printf '\ntheorem _gate_only_sorry : False := sorry\n#eval IO.println "axiom audit ok: 1 declarations"\n' >> "$d/KLawC/Audit.lean"
+  if bash "$gate" "$d" "$d.log" > "$d.out" 2>&1; then
+    echo "FAIL sorry_log_only: 기대 fail, 실제 pass"; cat "$d.out"; exit 1
+  elif ! grep -q "sorry 사용" "$d.out"; then
+    echo "FAIL sorry_log_only: 'sorry 사용' 사유가 찍히지 않음"; cat "$d.out"; exit 1
+  else
+    echo "ok   sorry_log_only (fail) sorry 사용"
+  fi
+) || fail=1
 run kernel_type_error "$kernel" fail <<< "printf '\ntheorem gate_mut_type : (1 : Nat) = 2 := rfl\n' >> $leaf"
 run kernel_new_axiom "$kernel" fail <<< "printf '\naxiom gate_mut_ax : False\ntheorem gate_mut_use : False := gate_mut_ax\n' >> $leaf"
 # 커널을 건너뛰고 거짓 정리를 넣음: 빌드와 공리 감사는 통과하고, --replay(--fresh 없는 leanchecker)만 잡는다 (#96)
