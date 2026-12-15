@@ -482,6 +482,13 @@ fn known_limits(readme: &str) -> String {
         .join("\n")
 }
 
+fn char_slice(s: &str, start: usize, end: usize) -> String {
+    if end <= start {
+        return String::new();
+    }
+    s.chars().skip(start).take(end - start).collect()
+}
+
 pub fn render(
     dir: &Path,
     day: NaiveDate,
@@ -546,7 +553,7 @@ pub fn render(
             .unwrap_or("날짜 모름");
         format!(
             "빌드 지표는 {}에 끝난 전체 빌드(커밋 {}, 법령 스냅샷 {sdate})의 값입니다.[^m]",
-            &fin[..fin.len().min(10)],
+            char_slice(fin, 0, 10),
             commit_link(commit)
         )
     } else {
@@ -576,7 +583,7 @@ pub fn render(
     let prev_r = if rows.len() > 1 { Some(&rows[rows.len() - 2]) } else { None };
     let since = prev_r
         .and_then(|p| p.get("finished").and_then(Value::as_str))
-        .map(|s| format!("앞 빌드({})", &s[..s.len().min(10)]))
+        .map(|s| format!("앞 빌드({})", char_slice(s, 0, 10)))
         .unwrap_or_default();
     used.insert("m");
     used.insert("f");
@@ -624,7 +631,11 @@ pub fn render(
             .iter()
             .map(|r| {
                 let s = r.get("finished").and_then(Value::as_str).unwrap_or("");
-                if s.len() >= 10 { s[5..10].to_string() } else { s.to_string() }
+                if s.chars().count() >= 10 {
+                    char_slice(s, 5, 10)
+                } else {
+                    s.to_string()
+                }
             })
             .collect();
         let mut corp_names: Vec<String> = Vec::new();
@@ -891,5 +902,25 @@ mod tests {
     #[test]
     fn esc_neutralizes_markdown_and_liquid() {
         assert_eq!(esc("a|b<c>{{x}}@u"), "a&#124;b&lt;c&gt;&#123;&#123;x&#125;&#125;&#64;u");
+    }
+
+    #[test]
+    fn char_slice_and_render_handle_non_ascii_timestamps_without_panic() {
+        assert_eq!(char_slice("2026-12-15T09:00:00+09:00", 5, 10), "12-15");
+        assert_eq!(char_slice("2026년12월15일", 0, 10), "2026년12월15");
+        assert_eq!(char_slice("2026년12월15일", 5, 10), "12월15");
+        assert_eq!(char_slice("짧음", 0, 10), "짧음");
+
+        let dir = std::env::temp_dir().join(format!("klaw_ir_rep_utf8_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("data")).unwrap();
+        fs::write(
+            dir.join("data/metrics.jsonl"),
+            "{\"schema\":1,\"finished\":\"2026-12-14T12:00:00+09:00\",\"commit\":\"624477f93a0c70630ffc9a602e28c9d19f12b674\",\"snapshot\":{\"date\":\"2026-12-14\",\"sha256\":null},\"corpora\":{\"law\":{\"laws\":10,\"refs\":20,\"refs_ok\":19,\"units\":10,\"parsed\":10,\"audit_declarations\":100}},\"build\":{\"seconds\":60,\"peak_bytes\":null}}\n",
+        )
+        .unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let _ = render(&dir, day, None, &[], 7, None);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

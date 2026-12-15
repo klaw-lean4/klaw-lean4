@@ -49,9 +49,7 @@ struct Args {
     incremental: bool,
     part: String,
     detc: String,
-    cases: String,
     trty: String,
-    trty_norms: bool,
     ordinance_delegations: String,
     date: String,
     python: String,
@@ -64,8 +62,20 @@ struct Args {
     doc: String,
 }
 
+fn removed_flag_error(flag: &str) -> Option<&'static str> {
+    match flag {
+        "--cases" => Some(
+            "argument --cases: 제거된 옵션입니다. 판례·해석례·심판례 검사는 --doc prec|expc|decc 빌드를 사용하세요",
+        ),
+        "--trty-norms" => Some(
+            "argument --trty-norms: 제거된 옵션입니다. 조약 규범 검사는 --doc trty 빌드를 사용하세요",
+        ),
+        _ => None,
+    }
+}
+
 fn usage_exit(msg: &str) -> ! {
-    eprintln!("usage: klaw-build all --raw RAW --out OUT [--doc KIND] [--no-lean] [--no-sem] [--jobs JOBS] [--context CONTEXT] [--incremental] [--part PART] [--detc DETC] [--cases CASES] [--trty TRTY] [--trty-norms] [--date DATE] [--python PY] [--ksem DIR] [--parse-cache FILE] [--parse-cache-readonly] [--files-sha FILE]");
+    eprintln!("usage: klaw-build all --raw RAW --out OUT [--doc KIND] [--no-lean] [--no-sem] [--jobs JOBS] [--context CONTEXT] [--incremental] [--part PART] [--detc DETC] [--trty TRTY] [--date DATE] [--python PY] [--ksem DIR] [--parse-cache FILE] [--parse-cache-readonly] [--files-sha FILE]");
     eprintln!("klaw-build: error: {msg}");
     std::process::exit(2)
 }
@@ -121,9 +131,10 @@ fn parse_args(argv: &[String]) -> Args {
             "--context" => a.context = val(&mut i),
             "--part" => a.part = val(&mut i),
             "--detc" => a.detc = val(&mut i),
-            "--cases" => a.cases = val(&mut i),
             "--trty" => a.trty = val(&mut i),
-            "--trty-norms" => a.trty_norms = true,
+            "--cases" | "--trty-norms" => {
+                usage_exit(removed_flag_error(k.as_str()).expect("removed flag message"))
+            }
             "--ordinance-delegations" => a.ordinance_delegations = val(&mut i),
             "--date" => {
                 let v = val(&mut i);
@@ -799,8 +810,6 @@ struct Build {
     part: Option<(i64, i64)>,
     detc_dirs: Vec<String>,
     detc_files: Vec<String>,
-    case_dirs: Vec<String>,
-    case_files: Vec<String>,
     trty_dirs: Vec<String>,
     trty_files: Vec<String>,
     eff_date: String,
@@ -871,8 +880,6 @@ impl Build {
         };
         let detc_dirs: Vec<String> = a.detc.split(',').filter(|x| !x.is_empty()).map(String::from).collect();
         let detc_files = xml_files(&a.detc);
-        let case_dirs: Vec<String> = a.cases.split(',').filter(|x| !x.is_empty()).map(String::from).collect();
-        let case_files = if case_dirs.is_empty() { Vec::new() } else { xml_files(&a.cases) };
         let trty_dirs: Vec<String> = a.trty.split(',').filter(|x| !x.is_empty()).map(String::from).collect();
         let trty_files = if trty_dirs.is_empty() { Vec::new() } else { xml_files(&a.trty) };
         let mut eff_date = a.date.clone();
@@ -890,15 +897,8 @@ impl Build {
             opt_s(&eff_date), opt_s(&a.detc), Value::Bool(a.no_lean), Value::Bool(a.no_sem),
             match np_layer { None => Value::Null, Some(x) => Value::Bool(x) },
         ];
-        if !case_dirs.is_empty() {
-            sig_v.push(opt_s(&a.cases));
-        }
         if !trty_dirs.is_empty() {
-            let mut ts = format!("trty:{}", a.trty);
-            if a.trty_norms {
-                ts.push_str(":norms");
-            }
-            sig_v.push(Value::String(ts));
+            sig_v.push(Value::String(format!("trty:{}", a.trty)));
         }
         if !a.ordinance_delegations.is_empty() {
             let mut hs = Vec::new();
@@ -918,7 +918,7 @@ impl Build {
         let args_sig = Value::Array(sig_v);
         Ok(Build {
             out: PathBuf::from(&a.out),
-            files, ctx_files, part, detc_dirs, detc_files, case_dirs, case_files, trty_dirs, trty_files, eff_date, np_layer, args_sig,
+            files, ctx_files, part, detc_dirs, detc_files, trty_dirs, trty_files, eff_date, np_layer, args_sig,
             outputs_ok: false, cur_fsha_pre: None, laws: Vec::new(), roundtrip_checked: 0, roundtrip_ok: 0,
             bad: Vec::new(), dup: Vec::new(), superseded: Vec::new(), files_sha256: IndexMap::new(), nfuture: 0,
             expiry_targets: 0, expiry_unmarked: 0, expiry_skipped: std::collections::BTreeMap::new(), expiry_rows: Vec::new(),
@@ -1017,7 +1017,6 @@ fn stage_fast_unchanged(b: &mut Build) -> R<bool> {
         }
         let mut hf = b.all_files();
         hf.extend(b.detc_files.iter().cloned());
-        hf.extend(b.case_files.iter().cloned());
         hf.extend(b.trty_files.iter().cloned());
         let cur = sha256_many(&hf, b.effective_jobs())?;
         let same = &cur == pf;
@@ -1515,7 +1514,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
     if b.a.parse_cache.is_some() {
         println!("[1 parse] 파싱 캐시 적중 {n_hit}/{} (새로 파싱 {n_miss})", all_files.len());
     }
-    let extra_hash_files: Vec<String> = b.detc_files.iter().chain(b.case_files.iter()).chain(b.trty_files.iter()).cloned().collect();
+    let extra_hash_files: Vec<String> = b.detc_files.iter().chain(b.trty_files.iter()).cloned().collect();
     for df in extra_hash_files {
         if let Some(h) = b.cur_fsha_pre.as_ref().and_then(|m| m.get(&df)) {
             b.files_sha256.insert(df.clone(), h.clone());
@@ -1679,8 +1678,7 @@ fn stage_check(b: &mut Build) -> R<bool> {
         println!("[3b detc] 헌재결정례 {}건 대조, 위헌·불합치 조문 현존 신호 {}", s(&st, "detc_seen"), s(&st, "detc_faults"));
     }
     let mut trty_stats: Option<Value> = None;
-    let case_stats: Option<Value> = None;
-    if !b.trty_dirs.is_empty() && !b.a.trty_norms {
+    if !b.trty_dirs.is_empty() {
         let trty_joined = b.trty_dirs.join(",");
         let laws_s = b.laws_p();
         let refs_s = ps(&rd.join("refs.jsonl"));
@@ -1707,9 +1705,6 @@ fn stage_check(b: &mut Build) -> R<bool> {
                 trty_stats = Some(v.clone());
             }
         }
-    }
-    if (!b.trty_dirs.is_empty() && b.a.trty_norms) || !b.case_dirs.is_empty() {
-        eprintln!("[3 check] --trty-norms/--cases 는 Python 경로 제거에 따라 건너뜁니다");
     }
     let mut cnt: IndexMap<(String, String), i64> = IndexMap::new();
     let mut nf = 0;
@@ -1767,9 +1762,6 @@ fn stage_check(b: &mut Build) -> R<bool> {
     summary.insert("faults".into(), Value::Object(fm));
     if let Some(ts) = trty_stats {
         summary.insert("treaties".into(), ts);
-    }
-    if let Some(cs) = case_stats {
-        summary.insert("cases".into(), cs);
     }
     if !b.a.doc.is_empty() {
         summary.insert("doc".into(), Value::String(b.a.doc.clone()));
@@ -4650,5 +4642,14 @@ mod tests {
         let h_id = &remap["훈령:001234"];
         assert_ne!(h_id, &clash);
         assert!(h_id.starts_with("001234_k"));
+    }
+
+    #[test]
+    fn removed_flags_report_doc_guidance() {
+        let cases_msg = removed_flag_error("--cases").expect("--cases rejected");
+        assert!(cases_msg.contains("--doc prec|expc|decc"));
+        let trty_msg = removed_flag_error("--trty-norms").expect("--trty-norms rejected");
+        assert!(trty_msg.contains("--doc trty"));
+        assert!(removed_flag_error("--trty").is_none());
     }
 }
