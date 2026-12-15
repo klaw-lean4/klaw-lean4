@@ -5,7 +5,7 @@ lang: ko
 title: 직접 실행해 보기
 summary: Python과 Lean 4 환경, 모든 원문 유형의 XML 감사가 포함된 전체 빌드·부분 빌드, 검사(check.sh), 견본 실행, 세분도·충실도·왕복 측정, 두 구현 교차 검증, 검토 카드와 해설서 PDF 갱신을 안내합니다.
 updated: 2026-12-15
-basis_commit: b2c22f40fe4e
+basis_commit: fd5e02b54125
 sources:
   - README.md
   - scripts/check.sh
@@ -36,7 +36,7 @@ keywords:
 | Lean 4 | `v4.35.0` | 커널과 생성 정리 검증 (`elan`으로 설치, `lean/lean-toolchain` 참조) |
 | C 컴파일러 (선택) | gcc / clang 등 | `ksem/_ksem_fast.c` 가속용. 없으면 자동으로 순수 파이썬 경로 사용 |
 | Kiwi (선택) | `kiwipiepy==0.25.1` | 명사구 층 `ksem/knp.py`. `requirements.txt`에 포함 |
-| pandoc + XeLaTeX (선택) | pandoc 3.x | 이 해설서 PDF 빌드용 (`scripts/guide_build.py`) |
+| pandoc + XeLaTeX (선택) | pandoc 3.x | 이 해설서 PDF 빌드용 (`klaw-tools guide-build`) |
 
 ## 2. 전체 검사 한 번에 돌리기
 
@@ -79,10 +79,10 @@ python3 ksem/granularity.py /tmp/kx
 python3 ksem/roundtrip.py /tmp/kx
 
 # 발견을 검토 카드 마크다운으로 변환
-python3 scripts/render_review.py --build /tmp/kx --out /tmp/kx/REVIEW_CARDS.md
+rust/target/release/klaw-tools render-review --build /tmp/kx --out /tmp/kx/REVIEW_CARDS.md
 
 # 두 실행 사이의 발견 차이 보고서
-python3 scripts/render_review.py --diff /tmp/old /tmp/kx --out /tmp/diff.md
+rust/target/release/klaw-tools render-review --diff /tmp/old /tmp/kx --out /tmp/diff.md
 ```
 
 ## 5. 두 구현 교차 검증하기
@@ -133,18 +133,18 @@ rust/target/release/klaw-tools compare-build /tmp/out_cpu /tmp/out_gpu
 
 ```bash
 # origin/develop 이후 바뀐 소스가 설명된 장 찾기
-python3 scripts/guide_check.py --affected
+rust/target/release/klaw-tools guide-check --affected
 
 # 장의 머리말에서 docs/guide/index.json 과 docs/guide/README.md 차례 다시 만들기
-python3 scripts/guide_check.py --write
+rust/target/release/klaw-tools guide-check --write
 
 # 한국어·영어 PDF 다시 만들기 (docs/guide/pdf/)
-python3 scripts/guide_build.py
+rust/target/release/klaw-tools guide-build
 
 # 형식·ko/en 짝·색인 검사 (신선도는 경고)
-python3 scripts/guide_check.py
+rust/target/release/klaw-tools guide-check
 # 생성된 PDF의 원문 해시 검사
-python3 scripts/guide_check.py --check-pdf
+rust/target/release/klaw-tools guide-check --check-pdf
 ```
 
 `--strict`는 신선도 경고까지 실패로 처리할 때만 사용합니다. 각 검사와 기준 커밋 규칙은 `docs/guide/MAINTAINING.md`에 있습니다.

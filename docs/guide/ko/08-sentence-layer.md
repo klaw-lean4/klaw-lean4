@@ -5,7 +5,7 @@ lang: ko
 title: 문장을 읽는 법
 summary: 법령 문장을 규범 IR로 바꾸는 문장층(렉서, 술어 규칙표, 격자 태거, 문맥 자유 문법, Earley 파서, SPPF, 의미 평가, 읽기)과 명사구 층, 조응어·각 호·준용 처리, 형식화 실패와 충실도 측정을 설명합니다.
 updated: 2026-12-15
-basis_commit: b2c22f40fe4e
+basis_commit: fd5e02b54125
 sources:
   - rust/ksem-front/src/lib.rs
   - rust/ksem-earley/src/lib.rs
@@ -117,7 +117,7 @@ keywords:
 
 표로 읽은 문장에는 쓴 규칙이 `norm` 칸에 남습니다. 규칙마다 어느 문장에서 나왔는지(`src`)도 적습니다.
 
-갱신안은 `scripts/propose_norm_rules.py`가 모으고(`propose`) 거릅니다(`gate`). 안은 LLM이 내거나(`propose`), 어절 빈도표만으로 내거나(`--no-llm`), 사람이 씁니다. 누가 냈든 같은 게이트를 지나고, 빌드는 통과한 표만 읽습니다.
+갱신안은 `klaw-tools propose-norm-rules`가 모으고(`propose`) 거릅니다(`gate`). 안은 LLM이 내거나(`propose`), 어절 빈도표만으로 내거나(`--no-llm`), 사람이 씁니다. 누가 냈든 같은 게이트를 지나고, 빌드는 통과한 표만 읽습니다.
 
 띄어쓰기 규칙은 어느 조항을 따르는지 코드(`knorm.basis`)가 정해 `basis` 칸에 적습니다. 설명할 조항이 없거나 조항에 어긋나면 받지 않습니다. 근거는 [「한글 맞춤법」](https://korean.go.kr/kornorms/regltn/regltnView.do?regltn_code=0001)(문화체육관광부 고시, 국립국어원)과 법제처 [「알기 쉬운 법령 정비기준」](https://opinion.lawmaking.go.kr/lmKnlg/abRprStd)입니다.
 

@@ -190,6 +190,20 @@ pub fn xml_escape(s: &str) -> String {
 }
 
 pub fn normalize_yyyymmdd(raw: &str) -> String {
+    static SEP_DATE: OnceLock<Regex> = OnceLock::new();
+    let sep = SEP_DATE
+        .get_or_init(|| Regex::new(r"(\d{4})[.\-/년\s]+(\d{1,2})[.\-/월\s]+(\d{1,2})").unwrap());
+    if let Some(c) = sep.captures(raw) {
+        if let (Ok(y), Ok(m), Ok(d)) = (
+            c[1].parse::<u32>(),
+            c[2].parse::<u32>(),
+            c[3].parse::<u32>(),
+        ) {
+            if (1..=12).contains(&m) && (1..=31).contains(&d) {
+                return format!("{y:04}{m:02}{d:02}");
+            }
+        }
+    }
     let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
     if digits.len() >= 8 {
         digits[..8].to_string()
@@ -535,12 +549,11 @@ pub fn parse_prec_response(
             .trim()
             .to_string(),
         case_no,
-        date: dvo
-            .get("ntstDcmRgtDt")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string(),
+        date: normalize_yyyymmdd(
+            dvo.get("ntstDcmRgtDt")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        ),
         court,
         r#type: doc_type,
         evt_kind: evt.map(|e| e.kind_name.clone()).unwrap_or_default(),
@@ -836,6 +849,10 @@ mod tests {
     #[test]
     fn normalize_yyyymmdd_handles_dotted_and_compact() {
         assert_eq!(normalize_yyyymmdd("2022.02.15"), "20220215");
+        assert_eq!(normalize_yyyymmdd("2022.8.29"), "20220829");
+        assert_eq!(normalize_yyyymmdd("2022-8-5"), "20220805");
+        assert_eq!(normalize_yyyymmdd("2022.8.29 12:30:00"), "20220829");
+        assert_eq!(normalize_yyyymmdd("2022년 8월 5일"), "20220805");
         assert_eq!(normalize_yyyymmdd("20250119123456"), "20250119");
         assert_eq!(normalize_yyyymmdd("2025-05-24"), "20250524");
     }

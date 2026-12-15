@@ -22,8 +22,8 @@ use crate::sysfs::{
     self, cgroup_set_freeze, cgroup_usage, clear_cloexec, cpu_count, current_pid, current_uid,
     current_user, flock_blocking, meminfo, now_nanos, now_secs, page_size_bytes, proc_alive,
     read_disk, read_loadavg, read_mem_telemetry, read_psi, read_vmstat_pswpin, received_signal,
-    set_cpu_io_weight, set_memory_high, systemctl_set_property, try_flock, InotifyWatcher, LOCK_EX,
-    LOCK_SH,
+    set_cpu_io_weight, set_memory_high, systemctl_set_property, try_flock, user_systemd_available,
+    InotifyWatcher, LOCK_EX, LOCK_SH,
 };
 
 pub const SLICE: &str = "klawqueue.slice";
@@ -1691,10 +1691,35 @@ pub fn slice_props(q: &Queue, weight: Option<u32>) {
         &[
             format!("MemoryMax={}", cap),
             "MemorySwapMax=0".into(),
+            "ManagedOOMMemoryPressure=auto".into(),
             format!("CPUWeight={}", cw),
             format!("IOWeight={}", iw),
         ],
     );
+}
+
+fn ensure_user_bus(xdg_runtime_dir: &str) -> Result<(), String> {
+    if let Ok(addr) = std::env::var("DBUS_SESSION_BUS_ADDRESS") {
+        if !addr.is_empty() && addr != format!("unix:path={}/bus", xdg_runtime_dir) {
+            return Ok(());
+        }
+    }
+    let default_xdg = format!("/run/user/{}", current_uid());
+    if xdg_runtime_dir != default_xdg {
+        return Ok(());
+    }
+    let bus = Path::new(xdg_runtime_dir).join("bus");
+    for _ in 0..10 {
+        if bus.exists() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    Err(format!(
+        "사용자 D-Bus 소켓({})이 없습니다 (user@{}.service 상태를 확인하세요)",
+        bus.display(),
+        current_uid()
+    ))
 }
 
 // ---------- 실행 루프 (cgroup v2 실시간 모니터링 + MLFQ + 동적 재분배) ----------
@@ -1712,17 +1737,31 @@ pub fn execute(
     if std::env::var("XDG_RUNTIME_DIR").map(|s| s.is_empty()).unwrap_or(true) {
         std::env::set_var("XDG_RUNTIME_DIR", format!("/run/user/{}", current_uid()));
     }
+    let xdg = std::env::var("XDG_RUNTIME_DIR").unwrap();
     if std::env::var("DBUS_SESSION_BUS_ADDRESS")
         .map(|s| s.is_empty())
         .unwrap_or(true)
     {
-        let xdg = std::env::var("XDG_RUNTIME_DIR").unwrap();
         std::env::set_var("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}/bus", xdg));
     }
 
-    slice_props(q, None);
-    let scope = format!("klaw-queue-{}.scope", current_pid());
     let id = info.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let grant_path = info
+        .get("min_mem")
+        .and_then(|x| x.as_u64())
+        .map(|_| q.rund.join(format!("{}.grant", id)));
+
+    let use_systemd = match ensure_user_bus(&xdg) {
+        Ok(()) => user_systemd_available(),
+        Err(msg) => {
+            eprintln!("klaw-queue: 경고: {}", msg);
+            false
+        }
+    };
+    if use_systemd {
+        slice_props(q, None);
+    }
+    let scope = format!("klaw-queue-{}.scope", current_pid());
     let name = info.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
     let user = info.get("user").and_then(|x| x.as_str()).unwrap_or("").to_string();
     let mem_max = info.get("mem").and_then(|x| x.as_u64()).unwrap_or(q.cap_mem);
@@ -1740,10 +1779,6 @@ pub fn execute(
         .unwrap_or_else(|| lane.base_io_weight());
 
     // 탄력 작업 몫 파일
-    let grant_path = info
-        .get("min_mem")
-        .and_then(|x| x.as_u64())
-        .map(|_| q.rund.join(format!("{}.grant", id)));
     let raise_sec = q
         .conf
         .get("QUEUE_RAISE_SEC")
@@ -1762,26 +1797,42 @@ pub fn execute(
     }
     clear_cloexec(&runf);
 
-    let mut child_cmd = Command::new("systemd-run");
-    child_cmd.args([
-        "--user",
-        "--scope",
-        "--quiet",
-        "--collect",
-        &format!("--unit={}", scope),
-        &format!("--slice={}", SLICE),
-        "-p",
-        &format!("MemoryMax={}", mem_max),
-        "-p",
-        "MemorySwapMax=0",
-        "-p",
-        &format!("CPUWeight={}", base_cw),
-        "-p",
-        &format!("IOWeight={}", base_iw),
-        &format!("--description=klaw-queue: {}", name),
-        "--",
-    ]);
-    child_cmd.args(cmd);
+    let mut child_cmd = if use_systemd {
+        let mut c = Command::new("systemd-run");
+        c.args([
+            "--user",
+            "--scope",
+            "--quiet",
+            "--collect",
+            &format!("--unit={}", scope),
+            &format!("--slice={}", SLICE),
+            "-p",
+            &format!("MemoryMax={}", mem_max),
+            "-p",
+            "MemorySwapMax=0",
+            "-p",
+            "ManagedOOMMemoryPressure=auto",
+            "-p",
+            &format!("CPUWeight={}", base_cw),
+            "-p",
+            &format!("IOWeight={}", base_iw),
+            &format!("--description=klaw-queue: {}", name),
+            "--",
+        ]);
+        c.args(cmd);
+        c
+    } else {
+        let bus = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default();
+        eprintln!(
+            "klaw-queue: 경고: user systemd bus({})에 연결할 수 없어 cgroup scope 없이 직접 실행합니다 (계정에 loginctl enable-linger 필요)",
+            bus
+        );
+        let mut c = Command::new(cmd.first().map(|s| s.as_str()).unwrap_or(""));
+        if cmd.len() > 1 {
+            c.args(&cmd[1..]);
+        }
+        c
+    };
     if let Some(ref gp) = grant_path {
         child_cmd.env("KLAW_GRANT", gp);
     }

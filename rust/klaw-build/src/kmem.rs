@@ -3,7 +3,7 @@
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -210,19 +210,39 @@ impl Sampler {
 /// 작업자 하나의 고유 메모리 예상치 (`ksem/kpool.py:WORKER_MEM` 과 같은 2 GiB, #259, #362).
 pub const WORKER_MEM: u64 = 2 * (1 << 30);
 
-/// GPU 배치 실행(`--gpu local|remote|auto`) 중 호스트 스테이징 버퍼 메모리 예산 상한 (`512 MiB`, `#456` Track `GPU-F`).
+/// GPU 배치 실행(`--gpu local|cuda|rocm|wgpu|remote|auto`) 중 호스트 스테이징 버퍼 메모리 예산 상한 (`512 MiB`, `#456` Track `GPU-F`).
 pub const GPU_STAGING_MEM: u64 = 512 * (1 << 20);
 
-static GPU_STAGING_ACTIVE: AtomicBool = AtomicBool::new(false);
+static GPU_STAGING_DEPTH: AtomicUsize = AtomicUsize::new(0);
 
-/// GPU 배치 구간(`[5 sem]`, `[7 check]`) 진입·종료 시 호스트 스테이징 버퍼 예약 상태를 전환한다.
-/// `lake_*` 진입 전 `set_gpu_staging_active(false)` 로 회수해 46 GiB 예산 내 `.olean` mmap 과의 중첩 OOM 을 막는다.
-pub fn set_gpu_staging_active(active: bool) -> bool {
-    GPU_STAGING_ACTIVE.swap(active, Ordering::SeqCst)
+#[cfg(test)]
+pub(crate) static TEST_GPU_STAGING_LOCK: Mutex<()> = Mutex::new(());
+
+/// GPU 배치 구간(`[5 sem]`, `[7 check]`, `full` DAG GPU 태스크) 진입 시 참조 계수를 1 올린다.
+pub fn enter_gpu_staging() -> usize {
+    GPU_STAGING_DEPTH.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// GPU 배치 구간 종료 시 참조 계수를 1 내리고, 마지막 활성 구간이 닫혀 0 이 되었으면 `true` 를 돌려준다.
+pub fn leave_gpu_staging() -> bool {
+    let mut cur = GPU_STAGING_DEPTH.load(Ordering::SeqCst);
+    while cur > 0 {
+        match GPU_STAGING_DEPTH.compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return cur == 1,
+            Err(actual) => cur = actual,
+        }
+    }
+    false
+}
+
+/// `lake_*` 진입 전 단일 스레드 테스트 초기화용 강제 리셋 보조자.
+#[cfg(test)]
+pub fn reset_gpu_staging() -> bool {
+    GPU_STAGING_DEPTH.swap(0, Ordering::SeqCst) > 0
 }
 
 pub fn is_gpu_staging_active() -> bool {
-    GPU_STAGING_ACTIVE.load(Ordering::SeqCst)
+    GPU_STAGING_DEPTH.load(Ordering::SeqCst) > 0
 }
 
 pub fn gpu_staging_reserve_bytes() -> u64 {
@@ -344,18 +364,20 @@ mod tests {
 
     #[test]
     fn gpu_staging_reserve_is_capped_at_512_mib_and_reclaims_before_lake() {
+        let _guard = TEST_GPU_STAGING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(GPU_STAGING_MEM, 512 * 1024 * 1024);
-        set_gpu_staging_active(false);
+        reset_gpu_staging();
         assert_eq!(gpu_staging_reserve_bytes(), 0);
 
         // 16 GiB 예산에서 기본 사용량 11.75 GiB 일 때:
         // - GPU 비활성(예약 0): 가용 4.25 GiB -> 2 GiB 워커 2개 허용
-        // - GPU 활성(스테이징 512 MiB 차감): 가용 3.75 GiB -> 워커 1개로 감축해 46 GiB 상한 침범 방지
+        // - GPU 활성(스테이징 512 MiB 차감, 중첩 깊이 2여도 상한 512 MiB 유지): 가용 3.75 GiB -> 워커 1개로 감축
         let mem_budget = 16 * G;
         let used = 11 * G + 768 * (1 << 20);
         assert_eq!(worker_target(mem_budget, 8.0, used, WORKER_MEM, 8), 2);
 
-        set_gpu_staging_active(true);
+        assert_eq!(enter_gpu_staging(), 1);
+        assert_eq!(enter_gpu_staging(), 2);
         assert_eq!(gpu_staging_reserve_bytes(), GPU_STAGING_MEM);
         assert_eq!(
             worker_target(
@@ -368,8 +390,10 @@ mod tests {
             1
         );
 
-        // lake_* 진입 전 명시적 회수
-        assert!(set_gpu_staging_active(false));
+        // 첫 태스크 종료 시 아직 깊이 1 이 남으므로 활성 상태 유지, 두 번째 종료 시 0 으로 회수
+        assert!(!leave_gpu_staging());
+        assert!(is_gpu_staging_active());
+        assert!(leave_gpu_staging());
         assert_eq!(gpu_staging_reserve_bytes(), 0);
     }
 }

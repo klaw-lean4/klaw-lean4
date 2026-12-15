@@ -5,8 +5,10 @@ Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
 ## 2026-12-15
 
-- [파이프라인·규범 충돌 검사·Lean 커널·생성 코드·빠른 시작(한·영) / pipeline, norm checks, Lean kernel, generated Lean, quickstart] `klaw-build`의 `--cache-dir`·`--store`·`--gpu off|local|remote|auto` 하이브리드 메모리 예산 스케줄러(호스트 스테이징 512 MiB 상한 및 `lake` 진입 전 명시 회수), 선형 Resolution 무모순 인증서(`ResolutionCert.lean`, 원자 64개 상한), `Refs` 정렬-병합 청크 묶음 정리 및 `T00..T63` 64-버킷 분할을 반영하고 관련 장들의 기준 커밋을 `b2c22f40fe4e`로 대조·갱신했습니다. (#388, #456)
-- [pipeline, norm checks, Lean kernel, generated Lean, quickstart] Documented `klaw-build` `--cache-dir`, `--store`, and `--gpu off|local|remote|auto` hybrid memory-budget scheduling (512 MiB host staging cap and explicit reclaim before `lake` tasks), linear Resolution consistency certificates (`ResolutionCert.lean`, 64-atom cap), sorted-merge `Refs` chunk theorems, and `T00..T63` 64-bucket partitioning; refreshed affected chapter basis commits to `b2c22f40fe4e`. (#388, #456)
+- [파이프라인·규범 충돌 검사·Lean 커널·생성 코드·빠른 시작(한·영) / pipeline, norm checks, Lean kernel, generated Lean, quickstart] `klaw-build`의 `--cache-dir`·`--store`·`--gpu off|local|cuda|rocm|wgpu|remote|auto` 하이브리드 메모리 예산 스케줄러(호스트 스테이징 512 MiB 상한 및 `lake` 진입 전 명시 회수), 선형 Resolution 무모순 인증서(`ResolutionCert.lean`, 원자 64개 상한), `Refs` 정렬-병합 청크 묶음 정리 및 `T00..T63` 64-버킷 분할을 반영하고 관련 장들의 기준 커밋을 `fd5e02b54125`로 대조·갱신했습니다. (#388, #456)
+- [pipeline, norm checks, Lean kernel, generated Lean, quickstart] Documented `klaw-build` `--cache-dir`, `--store`, and `--gpu off|local|cuda|rocm|wgpu|remote|auto` hybrid memory-budget scheduling (512 MiB host staging cap and explicit reclaim before `lake` tasks), linear Resolution consistency certificates (`ResolutionCert.lean`, 64-atom cap), sorted-merge `Refs` chunk theorems, and `T00..T63` 64-bucket partitioning; refreshed affected chapter basis commits to `fd5e02b54125`. (#388, #456)
+- [문장을 읽는 법·등급과 출력·빠른 시작(한·영) / sentence layer, grades and outputs, quickstart] 삭제된 Python 보조 스크립트(`scripts/propose_norm_rules.py`, `scripts/render_review.py`, `scripts/guide_check.py`, `scripts/guide_build.py`) 참조와 실행 명령을 `klaw-tools` 하위 명령(`propose-norm-rules`, `render-review`, `guide-check`, `guide-build`) 기준으로 갱신했습니다. (#430)
+- [sentence layer, grades and outputs, quickstart] Updated source references and CLI examples from removed Python helper scripts to `klaw-tools` subcommands (`propose-norm-rules`, `render-review`, `guide-check`, `guide-build`). (#430)
 
 ## 2026-12-13
 

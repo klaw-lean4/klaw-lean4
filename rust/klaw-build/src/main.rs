@@ -44,6 +44,9 @@ pub(crate) enum GpuMode {
     #[default]
     Off,
     Local,
+    Cuda,
+    Rocm,
+    Wgpu,
     Remote,
     Auto,
 }
@@ -53,6 +56,9 @@ impl GpuMode {
         match s.trim().to_ascii_lowercase().as_str() {
             "" | "off" | "0" | "false" => Some(Self::Off),
             "local" => Some(Self::Local),
+            "cuda" => Some(Self::Cuda),
+            "rocm" | "hip" => Some(Self::Rocm),
+            "wgpu" | "vulkan" => Some(Self::Wgpu),
             "remote" => Some(Self::Remote),
             "auto" => Some(Self::Auto),
             _ => None,
@@ -62,7 +68,9 @@ impl GpuMode {
     pub(crate) fn from_env() -> Result<Self, String> {
         match std::env::var("KLAW_GPU") {
             Ok(v) if !v.trim().is_empty() => Self::parse(&v).ok_or_else(|| {
-                format!("argument KLAW_GPU: invalid choice: '{v}' (choose from off, local, remote, auto)")
+                format!(
+                    "argument KLAW_GPU: invalid choice: '{v}' (choose from off, local, cuda, rocm, wgpu, remote, auto)"
+                )
             }),
             _ => Ok(Self::Off),
         }
@@ -72,8 +80,21 @@ impl GpuMode {
         match self {
             Self::Off => "off",
             Self::Local => "local",
+            Self::Cuda => "cuda",
+            Self::Rocm => "rocm",
+            Self::Wgpu => "wgpu",
             Self::Remote => "remote",
             Self::Auto => "auto",
+        }
+    }
+
+    pub(crate) fn backend_env(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Cuda => Some("cuda"),
+            Self::Rocm => Some("rocm"),
+            Self::Wgpu => Some("wgpu"),
+            Self::Local | Self::Remote | Self::Auto => Some("auto"),
         }
     }
 
@@ -82,16 +103,15 @@ impl GpuMode {
     }
 }
 
-/// `[5 sem]` / `[7 check]` 종료 직후 및 `lake_*` 진입 전에 호스트 GPU 스테이징 예산과 임시 버퍼를 명시적으로 회수한다.
+/// `[5 sem]` / `[7 check]` 종료 직후 및 `lake_*` 진입 전에 호스트 GPU 스테이징 임시 버퍼를 정리하고 회수 상태를 확인한다.
 pub(crate) fn reclaim_gpu_before_lake(tmp_root: Option<&Path>) -> bool {
-    let was_active = kmem::set_gpu_staging_active(false);
     if let Some(root) = tmp_root {
         let gpu_stage_dir = root.join("gpu_staging");
         if gpu_stage_dir.exists() {
             let _ = fs::remove_dir_all(&gpu_stage_dir);
         }
     }
-    was_active
+    !kmem::is_gpu_staging_active()
 }
 
 struct GpuStageGuard {
@@ -102,7 +122,7 @@ struct GpuStageGuard {
 impl GpuStageGuard {
     fn enter(mode: GpuMode, tmp_root: Option<&Path>) -> Self {
         if mode.is_active() {
-            kmem::set_gpu_staging_active(true);
+            kmem::enter_gpu_staging();
             Self {
                 active: true,
                 tmp_root: tmp_root.map(Path::to_path_buf),
@@ -119,7 +139,13 @@ impl GpuStageGuard {
 impl Drop for GpuStageGuard {
     fn drop(&mut self) {
         if self.active {
-            let _ = reclaim_gpu_before_lake(self.tmp_root.as_deref());
+            kmem::leave_gpu_staging();
+            if let Some(root) = self.tmp_root.as_deref() {
+                let gpu_stage_dir = root.join("gpu_staging");
+                if gpu_stage_dir.exists() {
+                    let _ = fs::remove_dir_all(&gpu_stage_dir);
+                }
+            }
         }
     }
 }
@@ -135,9 +161,7 @@ struct Args {
     incremental: bool,
     part: String,
     detc: String,
-    cases: String,
     trty: String,
-    trty_norms: bool,
     ordinance_delegations: String,
     date: String,
     python: String,
@@ -153,8 +177,20 @@ struct Args {
     gpu: GpuMode,
 }
 
+fn removed_flag_error(flag: &str) -> Option<&'static str> {
+    match flag {
+        "--cases" => Some(
+            "argument --cases: 제거된 옵션입니다. 판례·해석례·심판례 검사는 --doc prec|expc|decc 빌드를 사용하세요",
+        ),
+        "--trty-norms" => Some(
+            "argument --trty-norms: 제거된 옵션입니다. 조약 규범 검사는 --doc trty 빌드를 사용하세요",
+        ),
+        _ => None,
+    }
+}
+
 fn usage_exit(msg: &str) -> ! {
-    eprintln!("usage: klaw-build all --raw RAW --out OUT [--doc KIND] [--no-lean] [--no-sem] [--jobs JOBS] [--context CONTEXT] [--incremental] [--part PART] [--detc DETC] [--cases CASES] [--trty TRTY] [--trty-norms] [--date DATE] [--python PY] [--ksem DIR] [--parse-cache FILE] [--parse-cache-readonly] [--files-sha FILE]");
+    eprintln!("usage: klaw-build all --raw RAW --out OUT [--doc KIND] [--no-lean] [--no-sem] [--jobs JOBS] [--context CONTEXT] [--incremental] [--part PART] [--detc DETC] [--trty TRTY] [--date DATE] [--python PY] [--ksem DIR] [--parse-cache FILE] [--parse-cache-readonly] [--files-sha FILE]");
     eprintln!("klaw-build: error: {msg}");
     std::process::exit(2)
 }
@@ -211,9 +247,10 @@ fn parse_args(argv: &[String]) -> Args {
             "--context" => a.context = val(&mut i),
             "--part" => a.part = val(&mut i),
             "--detc" => a.detc = val(&mut i),
-            "--cases" => a.cases = val(&mut i),
             "--trty" => a.trty = val(&mut i),
-            "--trty-norms" => a.trty_norms = true,
+            "--cases" | "--trty-norms" => {
+                usage_exit(removed_flag_error(k.as_str()).expect("removed flag message"))
+            }
             "--ordinance-delegations" => a.ordinance_delegations = val(&mut i),
             "--date" => {
                 let v = val(&mut i);
@@ -232,7 +269,7 @@ fn parse_args(argv: &[String]) -> Args {
                 let v = val(&mut i);
                 a.gpu = GpuMode::parse(&v).unwrap_or_else(|| {
                     usage_exit(&format!(
-                        "argument --gpu: invalid choice: '{v}' (choose from off, local, remote, auto)"
+                        "argument --gpu: invalid choice: '{v}' (choose from off, local, cuda, rocm, wgpu, remote, auto)"
                     ))
                 });
             }
@@ -579,6 +616,11 @@ fn run_with_gpu(args: &[&str], gpu: GpuMode) -> R<String> {
     let mut c = Command::new(args[0]);
     c.args(&args[1..]);
     c.env("KLAW_GPU", gpu.as_str());
+    if let Some(be) = gpu.backend_env() {
+        c.env("KLAW_GPU_BACKEND", be);
+    } else {
+        c.env("KLAW_GPU_BACKEND", "off");
+    }
     c.env("KLAW_GPU_STAGING_CAP_BYTES", kmem::GPU_STAGING_MEM.to_string());
     run_cmd(c, None)
 }
@@ -907,8 +949,6 @@ struct Build {
     part: Option<(i64, i64)>,
     detc_dirs: Vec<String>,
     detc_files: Vec<String>,
-    case_dirs: Vec<String>,
-    case_files: Vec<String>,
     trty_dirs: Vec<String>,
     trty_files: Vec<String>,
     eff_date: String,
@@ -1004,8 +1044,6 @@ impl Build {
         };
         let detc_dirs: Vec<String> = a.detc.split(',').filter(|x| !x.is_empty()).map(String::from).collect();
         let detc_files = xml_files(&a.detc);
-        let case_dirs: Vec<String> = a.cases.split(',').filter(|x| !x.is_empty()).map(String::from).collect();
-        let case_files = if case_dirs.is_empty() { Vec::new() } else { xml_files(&a.cases) };
         let trty_dirs: Vec<String> = a.trty.split(',').filter(|x| !x.is_empty()).map(String::from).collect();
         let trty_files = if trty_dirs.is_empty() { Vec::new() } else { xml_files(&a.trty) };
         let mut eff_date = a.date.clone();
@@ -1023,15 +1061,8 @@ impl Build {
             opt_s(&eff_date), opt_s(&a.detc), Value::Bool(a.no_lean), Value::Bool(a.no_sem),
             match np_layer { None => Value::Null, Some(x) => Value::Bool(x) },
         ];
-        if !case_dirs.is_empty() {
-            sig_v.push(opt_s(&a.cases));
-        }
         if !trty_dirs.is_empty() {
-            let mut ts = format!("trty:{}", a.trty);
-            if a.trty_norms {
-                ts.push_str(":norms");
-            }
-            sig_v.push(Value::String(ts));
+            sig_v.push(Value::String(format!("trty:{}", a.trty)));
         }
         if !a.ordinance_delegations.is_empty() {
             let mut hs = Vec::new();
@@ -1051,7 +1082,7 @@ impl Build {
         let args_sig = Value::Array(sig_v);
         Ok(Build {
             out: PathBuf::from(&a.out),
-            files, ctx_files, part, detc_dirs, detc_files, case_dirs, case_files, trty_dirs, trty_files, eff_date, np_layer, args_sig,
+            files, ctx_files, part, detc_dirs, detc_files, trty_dirs, trty_files, eff_date, np_layer, args_sig,
             outputs_ok: false, cur_fsha_pre: None, laws: Vec::new(), roundtrip_checked: 0, roundtrip_ok: 0,
             bad: Vec::new(), dup: Vec::new(), superseded: Vec::new(), manifest_rows: Vec::new(), files_sha256: IndexMap::new(), nfuture: 0,
             expiry_targets: 0, expiry_unmarked: 0, expiry_skipped: std::collections::BTreeMap::new(), expiry_rows: Vec::new(),
@@ -1150,7 +1181,6 @@ fn stage_fast_unchanged(b: &mut Build) -> R<bool> {
         }
         let mut hf = b.all_files();
         hf.extend(b.detc_files.iter().cloned());
-        hf.extend(b.case_files.iter().cloned());
         hf.extend(b.trty_files.iter().cloned());
         let cur = sha256_many(&hf, b.effective_jobs())?;
         let same = &cur == pf;
@@ -1527,10 +1557,12 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             if !date.is_empty() {
                 if let Some(arts) = law.get_mut("articles").and_then(|x| x.as_array_mut()) {
                     for art in arts.iter_mut() {
-                        let eff: String = art.get("effective").and_then(|x| x.as_str()).unwrap_or("").chars().filter(|&c| is_dec(c)).collect();
-                        if eff.chars().count() == 8 && eff > date {
-                            art.as_object_mut().unwrap().insert("future".into(), Value::Bool(true));
-                            b.nfuture += 1;
+                        let eff = ascii_digits(art.get("effective").and_then(|x| x.as_str()).unwrap_or(""));
+                        if eff.len() == 8 && eff > date {
+                            if let Some(art_obj) = art.as_object_mut() {
+                                art_obj.insert("future".into(), Value::Bool(true));
+                                b.nfuture += 1;
+                            }
                         }
                     }
                 }
@@ -1658,7 +1690,7 @@ fn stage_parse(b: &mut Build) -> R<bool> {
     if b.a.parse_cache.is_some() {
         println!("[1 parse] 파싱 캐시 적중 {n_hit}/{} (새로 파싱 {n_miss})", all_files.len());
     }
-    let extra_hash_files: Vec<String> = b.detc_files.iter().chain(b.case_files.iter()).chain(b.trty_files.iter()).cloned().collect();
+    let extra_hash_files: Vec<String> = b.detc_files.iter().chain(b.trty_files.iter()).cloned().collect();
     for df in extra_hash_files {
         if let Some(h) = b.cur_fsha_pre.as_ref().and_then(|m| m.get(&df)) {
             b.files_sha256.insert(df.clone(), h.clone());
@@ -1836,8 +1868,7 @@ fn stage_check(b: &mut Build) -> R<bool> {
         println!("[3b detc] 헌재결정례 {}건 대조, 위헌·불합치 조문 현존 신호 {}", s(&st, "detc_seen"), s(&st, "detc_faults"));
     }
     let mut trty_stats: Option<Value> = None;
-    let case_stats: Option<Value> = None;
-    if !b.trty_dirs.is_empty() && !b.a.trty_norms {
+    if !b.trty_dirs.is_empty() {
         let trty_joined = b.trty_dirs.join(",");
         let laws_s = b.laws_p();
         let refs_s = ps(&rd.join("refs.jsonl"));
@@ -1864,9 +1895,6 @@ fn stage_check(b: &mut Build) -> R<bool> {
                 trty_stats = Some(v.clone());
             }
         }
-    }
-    if (!b.trty_dirs.is_empty() && b.a.trty_norms) || !b.case_dirs.is_empty() {
-        eprintln!("[3 check] --trty-norms/--cases 는 Python 경로 제거에 따라 건너뜁니다");
     }
     let mut cnt: IndexMap<(String, String), i64> = IndexMap::new();
     let mut nf = 0;
@@ -1924,9 +1952,6 @@ fn stage_check(b: &mut Build) -> R<bool> {
     summary.insert("faults".into(), Value::Object(fm));
     if let Some(ts) = trty_stats {
         summary.insert("treaties".into(), ts);
-    }
-    if let Some(cs) = case_stats {
-        summary.insert("cases".into(), cs);
     }
     if !b.a.doc.is_empty() {
         summary.insert("doc".into(), Value::String(b.a.doc.clone()));
@@ -3445,6 +3470,37 @@ fn effective_total_jobs(base_jobs: i64) -> i64 {
     kmem::grant_jobs(limit).max(1)
 }
 
+const DEFAULT_HEAVY_CONCURRENCY: usize = 4;
+const HEAVY_TASK_MEM_BYTES: u64 = 8 * (1 << 30);
+
+fn heavy_concurrency_cap_with(
+    total_jobs: usize,
+    max_parallel: usize,
+    env_cap: Option<usize>,
+    mem_budget: Option<u64>,
+) -> usize {
+    let tj = total_jobs.max(1);
+    if max_parallel > 0 {
+        return max_parallel.min(tj).max(1);
+    }
+    if let Some(c) = env_cap.filter(|&n| n > 0) {
+        return c.min(tj).max(1);
+    }
+    let by_mem = mem_budget
+        .map(|m| ((m / HEAVY_TASK_MEM_BYTES) as usize).clamp(1, DEFAULT_HEAVY_CONCURRENCY))
+        .unwrap_or(DEFAULT_HEAVY_CONCURRENCY);
+    by_mem.min(tj).max(1)
+}
+
+fn heavy_concurrency_cap(total_jobs: usize, max_parallel: usize) -> usize {
+    let env_cap = std::env::var("KLAW_DAG_CONCURRENCY")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0);
+    let mem_budget = kmem::grant().map(|g| g.mem).or_else(kmem::cgroup_limit);
+    heavy_concurrency_cap_with(total_jobs, max_parallel, env_cap, mem_budget)
+}
+
 fn run_dag<F>(tasks: Vec<DagTask>, base_jobs: i64, max_parallel: usize, on_step_done: F) -> (Vec<Value>, i32)
 where
     F: Fn(&[Value]) + Send + Sync + 'static,
@@ -3456,10 +3512,8 @@ where
     let dag_off = std::env::var("KLAW_DAG").ok().as_deref() == Some("0");
     let conc_cap = if base_jobs == 1 || max_parallel == 1 || dag_off {
         1usize
-    } else if max_parallel > 0 {
-        max_parallel.min(total_init as usize).max(1)
     } else {
-        (total_init as usize).max(1)
+        heavy_concurrency_cap(total_init as usize, max_parallel)
     };
     let lake_cap = lake_concurrency_cap(conc_cap);
 
@@ -3525,7 +3579,7 @@ where
                         }
                         if t.uses_gpu {
                             st.running_gpu += 1;
-                            kmem::set_gpu_staging_active(true);
+                            kmem::enter_gpu_staging();
                         }
                         to_spawn.push((idx, t, per_jobs));
                     } else {
@@ -3555,7 +3609,10 @@ where
             let on_done_c = Arc::clone(&on_done);
             let h = std::thread::spawn(move || {
                 let t0 = Instant::now();
-                let rc = (task.run)(per_jobs);
+                let rc = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (task.run)(per_jobs))) {
+                    Ok(code) => code,
+                    Err(_) => 101,
+                };
                 let secs = (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0;
                 let step_val = json!({"name": task.name, "rc": rc, "seconds": secs});
 
@@ -3571,6 +3628,7 @@ where
                     }
                     if task.uses_gpu && st.running_gpu > 0 {
                         st.running_gpu -= 1;
+                        kmem::leave_gpu_staging();
                         if st.running_gpu == 0 {
                             let _ = reclaim_gpu_before_lake(None);
                         }
@@ -3670,7 +3728,8 @@ fn run_full(argv: &[String]) -> i32 {
     let mut detc = false;
     let mut law_only = false;
     let mut no_docs = false;
-    let mut ext_docs = false;
+    let mut no_bulk = false;
+    let mut docs_filter: Option<Vec<String>> = None;
     let mut nts_prec: Option<String> = None;
     let mut no_sem = false;
     let mut no_lean = false;
@@ -3709,8 +3768,23 @@ fn run_full(argv: &[String]) -> i32 {
             "--detc" => detc = true,
             "--law-only" => law_only = true,
             "--no-docs" => no_docs = true,
-            "--ext-docs" => ext_docs = true,
+            "--ext-docs" => {}
             "--nts-prec" => { i += 1; nts_prec = argv.get(i).cloned(); }
+            "--no-bulk" => no_bulk = true,
+            "--docs" => {
+                i += 1;
+                if let Some(v) = argv.get(i) {
+                    let mut list = Vec::new();
+                    for item in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        if !klaw_xml::kdocs::is_valid_doc(item) {
+                            eprintln!("klaw-build full: 알 수 없는 --docs 유형: {item}");
+                            return 2;
+                        }
+                        list.push(item.to_string());
+                    }
+                    docs_filter = Some(list);
+                }
+            }
             "--no-sem" => no_sem = true,
             "--no-lean" => no_lean = true,
             "--date" => { i += 1; if let Some(v) = argv.get(i) { date = ymd(v); } }
@@ -3719,11 +3793,11 @@ fn run_full(argv: &[String]) -> i32 {
             "--gpu" => {
                 i += 1;
                 let Some(v) = argv.get(i) else {
-                    eprintln!("klaw-build full: --gpu 인자가 필요합니다 (off|local|remote|auto)");
+                    eprintln!("klaw-build full: --gpu 인자가 필요합니다 (off|local|cuda|rocm|wgpu|remote|auto)");
                     return 2;
                 };
                 let Some(m) = GpuMode::parse(v) else {
-                    eprintln!("klaw-build full: 잘못된 --gpu 값 '{v}' (off|local|remote|auto)");
+                    eprintln!("klaw-build full: 잘못된 --gpu 값 '{v}' (off|local|cuda|rocm|wgpu|remote|auto)");
                     return 2;
                 };
                 gpu_mode = m;
@@ -3736,7 +3810,7 @@ fn run_full(argv: &[String]) -> i32 {
         i += 1;
     }
     let (Some(snap), Some(out)) = (snap, out) else {
-        eprintln!("usage: klaw-build full --snap DIR --out DIR [--jobs N] [--lake] [--lake-batch N] [--ordin-shard-max N] [--max-parallel N] [--detc] [--law-only] [--no-sem] [--no-lean] [--date YYYYMMDD]");
+        eprintln!("usage: klaw-build full --snap DIR --out DIR [--jobs N] [--lake] [--lake-batch N] [--ordin-shard-max N] [--max-parallel N] [--detc] [--law-only] [--no-docs] [--no-bulk] [--docs K1,K2] [--no-sem] [--no-lean] [--date YYYYMMDD]");
         return 2;
     };
     let snap_p = PathBuf::from(&snap);
@@ -3777,14 +3851,6 @@ fn run_full(argv: &[String]) -> i32 {
     let adm_body = snap_p.join("admrul").join("body");
     if adm_body.is_dir() {
         raw_dirs.push(adm_body.to_string_lossy().into_owned());
-    }
-    if ext_docs {
-        for sub in ["school", "public", "pi"] {
-            let sb = snap_p.join(sub).join("body");
-            if sb.is_dir() {
-                raw_dirs.push(sb.to_string_lossy().into_owned());
-            }
-        }
     }
 
     let mut shard_names: Vec<String> = Vec::new();
@@ -3856,6 +3922,11 @@ fn run_full(argv: &[String]) -> i32 {
     let law_store_dir = store_dir
         .as_ref()
         .map(|d| PathBuf::from(d).join("law").to_string_lossy().into_owned());
+    let law_default_pc = if cache_dir.is_none() && !law_only && !no_docs {
+        Some(law_out.join("_parse_cache.pkl").to_string_lossy().into_owned())
+    } else {
+        None
+    };
     let detc_dir_opt = if detc {
         let p = snap_p.join("detc").join("body");
         p.is_dir().then(|| p.to_string_lossy().into_owned())
@@ -3886,6 +3957,8 @@ fn run_full(argv: &[String]) -> i32 {
             }
             if let Some(cd) = law_cache_dir {
                 args.extend(["--cache-dir".into(), cd]);
+            } else if let Some(pc) = law_default_pc {
+                args.extend(["--parse-cache".into(), pc]);
             }
             if let Some(sd) = law_store_dir {
                 args.extend(["--store".into(), sd]);
@@ -4112,38 +4185,37 @@ fn run_full(argv: &[String]) -> i32 {
         }
     }
 
-    // 3. 비법령 문서 (헌재결정례·판례·법령해석례·행정심판례·조약·별표·서식 + --ext-docs 확장 타깃, #258/#419/#388)
+    // 3. 비법령·확장 문서 (90종 kdocs 전체, #258/#419/#459/#388)
     let mut doc_store_subdirs: Vec<PathBuf> = Vec::new();
     if !law_only && !no_docs {
         let ctx_joined = raw_dirs.join(",");
-        let mut all_doc_kinds: Vec<&str> = klaw_xml::kdocs::KINDS.to_vec();
-        if ext_docs {
-            all_doc_kinds.extend_from_slice(klaw_xml::kdocs::EXT_KINDS);
-        }
-        for kind in all_doc_kinds {
-            let doc_raw = if kind == "licbyl" {
-                if snap_p.join("licbyl").is_dir() {
-                    Some(raw_dirs[0].clone())
-                } else {
-                    None
+        let law_pc = if let Some(cd) = &cache_dir {
+            PathBuf::from(cd)
+                .join("law")
+                .join(format!("parse_v_{PARSE_CACHE_VER_BASE}.pkl"))
+        } else {
+            law_out.join("_parse_cache.pkl")
+        };
+        let law_state = law_out.join("state.json");
+        for &kind in klaw_xml::kdocs::KINDS {
+            if no_bulk && klaw_xml::kdocs::is_bulk_kind(kind) {
+                continue;
+            }
+            if let Some(df) = &docs_filter {
+                if !df.iter().any(|x| x == kind) {
+                    continue;
                 }
-            } else {
-                let bd = snap_p.join(kind).join("body");
-                if bd.is_dir() {
-                    let mut raw_s = bd.to_string_lossy().into_owned();
-                    if kind == "prec" {
-                        if let Some(np) = &nts_prec {
-                            if Path::new(np).is_dir() {
-                                raw_s = format!("{raw_s},{np}");
-                            }
-                        }
-                    }
-                    Some(raw_s)
-                } else {
-                    None
-                }
+            }
+            let Some((mut doc_raw, is_list_fallback)) = resolve_doc_source(&snap_p, &raw_dirs, kind) else {
+                continue;
             };
-            let Some(doc_raw) = doc_raw else { continue };
+            if kind == "prec" && !is_list_fallback {
+                if let Some(np) = &nts_prec {
+                    if Path::new(np).is_dir() {
+                        doc_raw = format!("{doc_raw},{np}");
+                    }
+                }
+            }
             let doc_out = out_p.join(kind);
             let doc_out_s = doc_out.to_string_lossy().into_owned();
             let exe_d = exe.clone();
@@ -4159,25 +4231,47 @@ fn run_full(argv: &[String]) -> i32 {
                 p.to_string_lossy().into_owned()
             });
             let gpu_doc = gpu_arg_s.clone();
+            let task_no_sem = no_sem || is_list_fallback || klaw_xml::kdocs::default_no_sem(kind);
+            let task_no_lean = no_lean || is_list_fallback || klaw_xml::kdocs::default_no_lean(kind);
+            let doc_uses_gpu = gpu_mode.is_active() && !task_no_sem;
+            let needs_ctx = klaw_xml::kdocs::needs_law_context(kind);
+            let use_latest_mst = kind != "eflaw_history";
+            let pass_date = !date_d.is_empty() && kind != "eflaw_upcoming";
+            let deps = if needs_ctx { vec!["law".into()] } else { vec![] };
+            let law_pc_c = law_pc.clone();
+            let law_state_c = law_state.clone();
             tasks.push(DagTask {
                 name: kind_s.clone(),
-                deps: vec!["law".into()],
+                deps,
                 heavy: true,
                 lake: false,
-                uses_gpu: task_uses_gpu,
+                uses_gpu: doc_uses_gpu,
                 run: Box::new(move |per_jobs| {
                     let mut args: Vec<String> = vec![
                         "all".into(),
                         "--raw".into(), doc_raw,
-                        "--context".into(), ctx_d,
                         "--doc".into(), kind_s,
                         "--out".into(), doc_out_s,
                         "--jobs".into(), per_jobs.to_string(),
                         "--gpu".into(), gpu_doc,
                         "--incremental".into(),
-                        "--latest-mst".into(),
                     ];
-                    if !date_d.is_empty() {
+                    if needs_ctx {
+                        args.extend(["--context".into(), ctx_d]);
+                        if law_pc_c.is_file() && law_state_c.is_file() {
+                            args.extend([
+                                "--parse-cache".into(),
+                                law_pc_c.to_string_lossy().into_owned(),
+                                "--parse-cache-readonly".into(),
+                                "--files-sha".into(),
+                                law_state_c.to_string_lossy().into_owned(),
+                            ]);
+                        }
+                    }
+                    if use_latest_mst {
+                        args.push("--latest-mst".into());
+                    }
+                    if pass_date {
                         args.extend(["--date".into(), date_d]);
                     }
                     if let Some(cd) = doc_cache_dir {
@@ -4186,12 +4280,12 @@ fn run_full(argv: &[String]) -> i32 {
                     if let Some(sd) = doc_store_dir {
                         args.extend(["--store".into(), sd]);
                     }
-                    if no_sem { args.push("--no-sem".into()); }
-                    if no_lean { args.push("--no-lean".into()); }
+                    if task_no_sem { args.push("--no-sem".into()); }
+                    if task_no_lean { args.push("--no-lean".into()); }
                     Command::new(&exe_d).args(&args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1)
                 }),
             });
-            if lake {
+            if lake && !task_no_lean {
                 let lean_dir = doc_out.join("lean");
                 tasks.push(DagTask {
                     name: format!("lake_{kind}"),
@@ -4274,6 +4368,61 @@ fn run_full(argv: &[String]) -> i32 {
     }
     save_status(&steps, if rc == 0 { "ok" } else { "failed" });
     rc
+}
+
+fn has_xml_files(dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.extension().and_then(|s| s.to_str()) == Some("xml") {
+            return true;
+        }
+    }
+    false
+}
+
+/// 스냅샷 안에서 `kind` 문서의 원문 경로와 목록 폴백 여부를 결정한다.
+fn resolve_doc_source(snap_p: &Path, raw_dirs: &[String], kind: &str) -> Option<(String, bool)> {
+    if kind == "licbyl" {
+        return snap_p
+            .join("licbyl")
+            .is_dir()
+            .then(|| (raw_dirs[0].clone(), false));
+    }
+    if kind == "admbyl" {
+        if !snap_p.join("admbyl").is_dir() {
+            return None;
+        }
+        let adm_body = snap_p.join("admrul").join("body");
+        if has_xml_files(&adm_body) {
+            return Some((adm_body.to_string_lossy().into_owned(), false));
+        }
+        let list_d = snap_p.join("admbyl").join("list");
+        return has_xml_files(&list_d).then(|| (list_d.to_string_lossy().into_owned(), true));
+    }
+    if kind == "ordinbyl" {
+        if !snap_p.join("ordinbyl").is_dir() {
+            return None;
+        }
+        let ord_body = snap_p.join("ordin").join("body");
+        if has_xml_files(&ord_body) {
+            return Some((ord_body.to_string_lossy().into_owned(), false));
+        }
+        let list_d = snap_p.join("ordinbyl").join("list");
+        return has_xml_files(&list_d).then(|| (list_d.to_string_lossy().into_owned(), true));
+    }
+    if klaw_xml::kdocs::category_of(kind) == Some(klaw_xml::kdocs::DocCategory::Catalog) {
+        let list_d = snap_p.join(kind).join("list");
+        return has_xml_files(&list_d).then(|| (list_d.to_string_lossy().into_owned(), true));
+    }
+    let body_d = snap_p.join(kind).join("body");
+    if has_xml_files(&body_d) {
+        return Some((body_d.to_string_lossy().into_owned(), false));
+    }
+    let list_d = snap_p.join(kind).join("list");
+    has_xml_files(&list_d).then(|| (list_d.to_string_lossy().into_owned(), true))
 }
 
 fn prepare_ordinance_delegations(exe: &Path, law_dir: &str, out_jsonl: &Path, basis_date: &str, jobs: usize) -> i32 {
@@ -5174,11 +5323,16 @@ mod tests {
 
     #[test]
     fn parse_args_accepts_gpu_modes_without_changing_state_sig() {
-        for (flag, expected) in [
-            ("off", GpuMode::Off),
-            ("local", GpuMode::Local),
-            ("remote", GpuMode::Remote),
-            ("auto", GpuMode::Auto),
+        for (flag, expected, be) in [
+            ("off", GpuMode::Off, None),
+            ("local", GpuMode::Local, Some("auto")),
+            ("cuda", GpuMode::Cuda, Some("cuda")),
+            ("rocm", GpuMode::Rocm, Some("rocm")),
+            ("hip", GpuMode::Rocm, Some("rocm")),
+            ("wgpu", GpuMode::Wgpu, Some("wgpu")),
+            ("vulkan", GpuMode::Wgpu, Some("wgpu")),
+            ("remote", GpuMode::Remote, Some("auto")),
+            ("auto", GpuMode::Auto, Some("auto")),
         ] {
             let argv: Vec<String> = vec![
                 "all".into(),
@@ -5191,13 +5345,15 @@ mod tests {
             ];
             let parsed = parse_args(&argv);
             assert_eq!(parsed.gpu, expected);
+            assert_eq!(parsed.gpu.backend_env(), be);
         }
         assert!(GpuMode::parse("invalid_backend").is_none());
     }
 
     #[test]
     fn dag_prevents_gpu_and_lake_overlap_and_reclaims_staging_before_lake() {
-        kmem::set_gpu_staging_active(false);
+        let _guard = kmem::TEST_GPU_STAGING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        kmem::reset_gpu_staging();
         let active_gpu = Arc::new(Mutex::new(0usize));
         let active_lake = Arc::new(Mutex::new(0usize));
         let overlap_detected = Arc::new(Mutex::new(false));
@@ -5263,5 +5419,69 @@ mod tests {
         assert!(!*overlap_detected.lock().unwrap(), "GPU task and lake_* task overlapped");
         assert!(*lake_saw_reclaimed.lock().unwrap(), "lake_* saw un-reclaimed GPU staging budget");
         assert!(!kmem::is_gpu_staging_active());
+    }
+
+    #[test]
+    fn resolve_doc_source_handles_body_list_fallback_and_annexes() {
+        let dir = mk_temp_dir("resolve_doc_src");
+        fs::create_dir_all(dir.join("law/body")).unwrap();
+        fs::write(dir.join("law/body/1.xml"), "<법령/>").unwrap();
+        fs::create_dir_all(dir.join("admrul/body")).unwrap();
+        fs::write(dir.join("admrul/body/2.xml"), "<AdmRulService/>").unwrap();
+        fs::create_dir_all(dir.join("admbyl/list")).unwrap();
+        fs::write(dir.join("admbyl/list/1.xml"), "<admRulBylSearch/>").unwrap();
+        fs::create_dir_all(dir.join("ordinbyl/list")).unwrap();
+        fs::write(dir.join("ordinbyl/list/1.xml"), "<licBylSearch/>").unwrap();
+        fs::create_dir_all(dir.join("ntsCgmExpc/list")).unwrap();
+        fs::write(dir.join("ntsCgmExpc/list/1.xml"), "<CgmExpc/>").unwrap();
+        fs::create_dir_all(dir.join("mojCgmExpc/body")).unwrap();
+        fs::write(dir.join("mojCgmExpc/body/1.xml"), "<CgmExpcService/>").unwrap();
+        fs::create_dir_all(dir.join("delHst/list")).unwrap();
+        fs::write(dir.join("delHst/list/1.xml"), "<LawSearch/>").unwrap();
+
+        let raw_dirs = vec![dir.join("law/body").to_string_lossy().into_owned()];
+        assert_eq!(
+            resolve_doc_source(&dir, &raw_dirs, "mojCgmExpc"),
+            Some((dir.join("mojCgmExpc/body").to_string_lossy().into_owned(), false))
+        );
+        assert_eq!(
+            resolve_doc_source(&dir, &raw_dirs, "ntsCgmExpc"),
+            Some((dir.join("ntsCgmExpc/list").to_string_lossy().into_owned(), true))
+        );
+        assert_eq!(
+            resolve_doc_source(&dir, &raw_dirs, "admbyl"),
+            Some((dir.join("admrul/body").to_string_lossy().into_owned(), false))
+        );
+        assert_eq!(
+            resolve_doc_source(&dir, &raw_dirs, "ordinbyl"),
+            Some((dir.join("ordinbyl/list").to_string_lossy().into_owned(), true))
+        );
+        assert_eq!(
+            resolve_doc_source(&dir, &raw_dirs, "delHst"),
+            Some((dir.join("delHst/list").to_string_lossy().into_owned(), true))
+        );
+        assert_eq!(resolve_doc_source(&dir, &raw_dirs, "licbyl"), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removed_flags_report_doc_guidance() {
+        let cases_msg = removed_flag_error("--cases").expect("--cases rejected");
+        assert!(cases_msg.contains("--doc prec|expc|decc"));
+        let trty_msg = removed_flag_error("--trty-norms").expect("--trty-norms rejected");
+        assert!(trty_msg.contains("--doc trty"));
+        assert!(removed_flag_error("--trty").is_none());
+    }
+
+    #[test]
+    fn heavy_concurrency_cap_respects_memory_budget_and_overrides() {
+        const G: u64 = 1 << 30;
+        assert_eq!(heavy_concurrency_cap_with(12, 0, None, Some(44 * G)), 4);
+        assert_eq!(heavy_concurrency_cap_with(12, 0, None, Some(16 * G)), 2);
+        assert_eq!(heavy_concurrency_cap_with(12, 0, None, Some(8 * G)), 1);
+        assert_eq!(heavy_concurrency_cap_with(12, 0, None, None), 4);
+        assert_eq!(heavy_concurrency_cap_with(12, 8, None, Some(16 * G)), 8);
+        assert_eq!(heavy_concurrency_cap_with(12, 0, Some(6), Some(16 * G)), 6);
+        assert_eq!(heavy_concurrency_cap_with(2, 0, None, Some(44 * G)), 2);
     }
 }

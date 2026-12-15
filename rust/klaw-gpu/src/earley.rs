@@ -8,10 +8,10 @@ use ksem_earley::{extract_dag, recognize_with, Child, Dag, Error, Grammar};
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 
-const WORDS_PER_CELL: usize = 14;
+const WORDS_PER_CELL: usize = 18;
 const GRAM_BUF_WORDS: usize = 1344;
 const MAX_GPU_RULES: usize = 256;
-const MAX_GPU_DOTS: usize = WORDS_PER_CELL * 32; // 448 >= 421
+const MAX_GPU_DOTS: usize = WORDS_PER_CELL * 32; // 576 >= 527
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]

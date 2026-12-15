@@ -816,20 +816,18 @@ pub fn compute_memory_high(
     mem_max: u64,
     cap_mem: u64,
     mapped: u64,
-    file_cache: u64,
+    _file_cache: u64,
     mem_pressure_active: bool,
 ) -> Option<u64> {
     let top = mem_max.min(cap_mem);
-    if alone || lane == Lane::Bypass || res_mem >= top {
+    // 호스트 여유 메모리가 충분할 때(!mem_pressure_active)는 MemoryHigh 를 걸지 않는다.
+    // file_cache≈0 으로 시작하는 상태에서 res_mem+slack 에 묶이면 페이지 캐시 증가 자체가 막혀
+    // cgroup 내부 회수(Pgscan) 루프와 systemd-oomd 50% 오폭을 유발한다 (#472).
+    if alone || lane == Lane::Bypass || !mem_pressure_active || res_mem >= top {
         return None;
     }
-    let cache_slack = if mem_pressure_active {
-        mapped
-    } else {
-        file_cache.max(mapped)
-    };
     let unit = G / 4;
-    let high = ((res_mem.saturating_add(HIGH_SLACK).saturating_add(cache_slack)) / unit + 1) * unit;
+    let high = ((res_mem.saturating_add(HIGH_SLACK).saturating_add(mapped)) / unit + 1) * unit;
     if high >= top {
         None
     } else {
@@ -1215,12 +1213,18 @@ mod tests {
         // 합계 used=16G <= 36G*0.65, held=20G <= 36G -> 순수 디스크 IO 중에는 soft-overcommit 허용
         assert!(safe_or_soft_overcommit(&[r1, r2], 36 * G, &hdd_io));
 
-        // 메모리가 넉넉할 때(!mem_pressure_active)는 file_cache를 포함해 memory.high를 넉넉히 잡는다
+        // 메모리가 넉넉할 때(!mem_pressure_active)는 memory.high 클램프를 걸지 않는다 (#472)
         let hi_idle = compute_memory_high(false, Lane::Build, 8 * G, 36 * G, 36 * G, 0, 12 * G, false);
-        assert!(hi_idle.unwrap() >= 21 * G);
+        assert!(hi_idle.is_none());
         // 실질 메모리 압박 시에는 file_mapped만 더해 적극 회수한다
         let hi_press = compute_memory_high(false, Lane::Build, 8 * G, 36 * G, 36 * G, 0, 12 * G, true);
         assert!(hi_press.unwrap() < 10 * G);
+    }
+
+    #[test]
+    fn test_no_memory_high_self_clamp_when_file_cache_starts_at_zero() {
+        let hi = compute_memory_high(false, Lane::Heavy, 16 * G, 36 * G, 44 * G, 0, 0, false);
+        assert!(hi.is_none());
     }
 
     #[test]

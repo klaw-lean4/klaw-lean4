@@ -704,11 +704,11 @@ pub fn run_slice(argv: &[String]) -> i32 {
             "--gpu" => {
                 i += 1;
                 let Some(v) = argv.get(i) else {
-                    eprintln!("klaw-build slice: --gpu 인자가 필요합니다 (off|local|remote|auto)");
+                    eprintln!("klaw-build slice: --gpu 인자가 필요합니다 (off|local|cuda|rocm|wgpu|remote|auto)");
                     return 2;
                 };
                 let Some(m) = crate::GpuMode::parse(v) else {
-                    eprintln!("klaw-build slice: 잘못된 --gpu 값 '{v}' (off|local|remote|auto)");
+                    eprintln!("klaw-build slice: 잘못된 --gpu 값 '{v}' (off|local|cuda|rocm|wgpu|remote|auto)");
                     return 2;
                 };
                 gpu_mode = m;

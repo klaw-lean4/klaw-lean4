@@ -5,7 +5,7 @@ lang: en
 title: Normative Conflict Checks & Resolution
 summary: Grouping norms by (family, subject, act), filtering via mutual-exclusion certificates (K*), textual/legal resolution rules (V*, F*, S*), act restrictors & windows (R*, I*), grading remaining candidates (B/C, C*), definition conflicts, and statutory reservation (T*).
 updated: 2026-12-15
-basis_commit: b2c22f40fe4e
+basis_commit: fd5e02b54125
 sources:
   - rust/klaw-norm/src/main.rs
   - lean/KLawC/Core/Deontic.lean

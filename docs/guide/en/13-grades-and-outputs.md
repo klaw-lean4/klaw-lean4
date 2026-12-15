@@ -5,7 +5,7 @@ lang: en
 title: Grades and Output Files
 summary: Exact definitions of Grades A, B, C, and M, pipeline/build and per-source XML audit outputs, annex fine-row provenance, review cards, and source-text review.
 updated: 2026-12-15
-basis_commit: b2c22f40fe4e
+basis_commit: fd5e02b54125
 sources:
   - docs/REVIEW.md
   - rust/klaw-build/src/main.rs
@@ -54,11 +54,11 @@ Grade M signals are kept in reports and **not** filed as GitHub issues. Human re
 - Annex fine rows in `fines.jsonl` include provenance such as `row`, `row_caps`, `src`, `amb_reason`, and `para_fallback`; these fields expose heuristic matches rather than changing the C grade.
 - `ast/*.json`, `sem/*.jsonl`, `shards/*.jsonl`: intermediate caches and shards.
 
-## 3. Review Cards & Human Review (`scripts/render_review.py`, `docs/REVIEW.md`)
+## 3. Review Cards & Human Review (`klaw-tools render-review`, `docs/REVIEW.md`)
 
 ```bash
-python3 scripts/render_review.py --build <out> --out <out>/REVIEW_CARDS.md
-python3 scripts/render_review.py --diff <old> <new> --out diff.md
+rust/target/release/klaw-tools render-review --build <out> --out <out>/REVIEW_CARDS.md
+rust/target/release/klaw-tools render-review --diff <old> <new> --out diff.md
 ```
 
 Human reviewers (no Lean knowledge needed) open `review`-labeled GitHub issues, compare the `law.go.kr` source text against the theorem statement, and answer **Yes / No / Unsure**. Two Yes votes with zero No votes earn the `reviewed` label and remove `-- REVIEW: #N` tags; any No vote triggers a parser/linker fix + regression test or a Discussions thread for new readings.

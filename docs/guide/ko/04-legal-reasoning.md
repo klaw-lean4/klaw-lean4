@@ -5,7 +5,7 @@ lang: ko
 title: 법 해석 원칙을 수학으로 옮기기
 summary: 상위법·특별법 우선, 단서와 예외, '이 법에 적합', 행위 한정어, 법률유보, 열린 개념, 폭발 원리 방지 같은 법철학적 원칙을 klaw가 어떤 수학적 명제로 옮기고 무엇을 전제로 남기는지 설명합니다.
 updated: 2026-12-15
-basis_commit: b2c22f40fe4e
+basis_commit: fd5e02b54125
 sources:
   - lean/KLawC/Theories/Specialis.lean
   - lean/KLawC/Theories/Fit.lean
