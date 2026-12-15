@@ -55,9 +55,9 @@ fn usage() {
            corpus-summary OUT [--export DIR]\n\
            compare-build OLD_OUT NEW_OUT\n\
            make-brand [--out DIR] [--readme FILE]\n\
-           render-review <card|diff> [options]\n\
-           ir-findings [FILE]\n\
-           ir-metrics <extract|append|failure> [options]\n\
+           render-review (--build DIR | --diff OLD NEW) --out FILE [--reviewed JSON]\n\
+           ir-findings <check|verify|status> [OUT] [--file PATH] [--snap DIR]\n\
+           ir-metrics <pack|fail|check> [options]\n\
            ir-report <github|apply|render|guard|comment> [options]\n\
            audit-candidates --build DIR --snap DIR --out DIR [--limit N]\n\
            propose-norm-rules <propose|gate> --build DIR --work DIR [options]\n\

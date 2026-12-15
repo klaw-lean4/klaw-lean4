@@ -4,18 +4,74 @@
 //! - `klaw-tools corpus-summary OUT`
 //! - `klaw-tools corpus-summary OUT --export DIR`
 
-use regex::Regex;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 const DOCS: &[&str] = &["detc", "prec", "expc", "decc", "trty", "licbyl"];
 
-fn abs_path_rx() -> &'static Regex {
-    static RX: OnceLock<Regex> = OnceLock::new();
-    RX.get_or_init(|| Regex::new(r#"/[^\s,"']+"#).unwrap())
+fn is_abs_path_boundary(prev: Option<char>, rest_after_slash: &str) -> bool {
+    match prev {
+        None => true,
+        Some(c) if c.is_whitespace() => true,
+        Some('=' | '(' | '[' | '"' | '\'' | ',') => true,
+        Some(':') => !rest_after_slash.starts_with('/'),
+        _ => false,
+    }
+}
+
+fn is_path_stop(c: char) -> bool {
+    c.is_whitespace() || matches!(c, ',' | '"' | '\'' | ')' | ']' | '>')
+}
+
+fn scrub_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    let mut prev: Option<char> = None;
+    while i < s.len() {
+        let ch = s[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        if ch == ':' && s[i + ch_len..].starts_with("//") {
+            let mut end = i + ch_len + 2;
+            while end < s.len() {
+                let c = s[end..].chars().next().unwrap();
+                if is_path_stop(c) {
+                    break;
+                }
+                end += c.len_utf8();
+            }
+            out.push_str(&s[i..end]);
+            prev = s[i..end].chars().last();
+            i = end;
+            continue;
+        }
+        if ch == '/' && is_abs_path_boundary(prev, &s[i + ch_len..]) {
+            let mut end = i + ch_len;
+            while end < s.len() {
+                let c = s[end..].chars().next().unwrap();
+                if is_path_stop(c) {
+                    break;
+                }
+                end += c.len_utf8();
+            }
+            let token = &s[i..end];
+            let trimmed = token.trim_end_matches('/');
+            if trimmed.is_empty() {
+                out.push_str(token);
+            } else {
+                let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
+                out.push_str(base);
+            }
+            prev = s[i..end].chars().last();
+            i = end;
+            continue;
+        }
+        out.push(ch);
+        prev = Some(ch);
+        i += ch_len;
+    }
+    out
 }
 
 fn load_json(p: &Path) -> Result<Value, String> {
@@ -59,13 +115,7 @@ pub fn scrub(v: &Value) -> Value {
             Value::Object(out)
         }
         Value::Array(arr) => Value::Array(arr.iter().map(scrub).collect()),
-        Value::String(s) => {
-            let replaced = abs_path_rx().replace_all(s, |caps: &regex::Captures| {
-                let m = caps.get(0).map_or("", |g| g.as_str()).trim_end_matches('/');
-                m.rsplit('/').next().unwrap_or(m).to_string()
-            });
-            Value::String(replaced.into_owned())
-        }
+        Value::String(s) => Value::String(scrub_str(s)),
         _ => v.clone(),
     }
 }
@@ -224,8 +274,25 @@ mod tests {
 
     #[test]
     fn scrub_strips_absolute_paths_and_report_aggregates_shards() {
-        let scrubbed = scrub(&json!({"path": "/tmp/foo/bar/snap.xml", "ok": "plain"}));
+        let scrubbed = scrub(&json!({
+            "path": "/tmp/foo/bar/snap.xml",
+            "inline": "failed at /var/tmp/run/out/law, rc=1",
+            "flag": "--out=/opt/klaw/build/",
+            "fault": "A/danglingArticle",
+            "ratio": "1/4",
+            "shard": "조각 2/2개",
+            "rel": "ordin/p00/summary.json",
+            "url": "https://www.law.go.kr/DRF/lawSearch.do",
+            "ok": "plain"
+        }));
         assert_eq!(scrubbed["path"], "snap.xml");
+        assert_eq!(scrubbed["inline"], "failed at law, rc=1");
+        assert_eq!(scrubbed["flag"], "--out=build");
+        assert_eq!(scrubbed["fault"], "A/danglingArticle");
+        assert_eq!(scrubbed["ratio"], "1/4");
+        assert_eq!(scrubbed["shard"], "조각 2/2개");
+        assert_eq!(scrubbed["rel"], "ordin/p00/summary.json");
+        assert_eq!(scrubbed["url"], "https://www.law.go.kr/DRF/lawSearch.do");
         assert_eq!(scrubbed["ok"], "plain");
 
         let dir = std::env::temp_dir().join(format!("klaw_cs_{}", std::process::id()));

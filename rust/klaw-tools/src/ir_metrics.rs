@@ -717,7 +717,8 @@ pub fn run(args: &[String]) -> i32 {
     };
 
     let digits: String = when.chars().filter(char::is_ascii_digit).take(14).collect();
-    let dest = to.join(format!("{digits}-{kind}-{}.json", &commit[..12]));
+    let short_commit: String = commit.chars().take(12).collect();
+    let dest = to.join(format!("{digits}-{kind}-{short_commit}.json"));
     let body = serde_json::to_string_pretty(&item).unwrap_or_default() + "\n";
     if let Err(e) = write_atomic(&dest, &body) {
         eprintln!("{e}");
@@ -787,6 +788,31 @@ mod tests {
         assert_eq!(audit_count(&dir), Some(358287));
         fs::write(dir.join("lake.log"), "info: axiom audit ok: 10 declarations\n").unwrap();
         assert_eq!(audit_count(&dir), Some(10));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fail_command_handles_short_commit_without_panic() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_short_commit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let rc = run(&[
+            "fail".into(),
+            "--commit".into(),
+            "abc1234".into(),
+            "--snap".into(),
+            "20261214".into(),
+            "--to".into(),
+            dir.display().to_string(),
+        ]);
+        assert_eq!(rc, 0);
+        let found: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(found.len(), 1);
+        assert!(found[0].ends_with("-failure-abc1234.json"), "{found:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

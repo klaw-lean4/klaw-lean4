@@ -624,7 +624,12 @@ pub fn render(
             .iter()
             .map(|r| {
                 let s = r.get("finished").and_then(Value::as_str).unwrap_or("");
-                if s.len() >= 10 { s[5..10].to_string() } else { s.to_string() }
+                let chars: Vec<char> = s.chars().collect();
+                if chars.len() >= 10 {
+                    chars[5..10].iter().collect()
+                } else {
+                    s.to_string()
+                }
             })
             .collect();
         let mut corp_names: Vec<String> = Vec::new();
@@ -891,5 +896,26 @@ mod tests {
     #[test]
     fn esc_neutralizes_markdown_and_liquid() {
         assert_eq!(esc("a|b<c>{{x}}@u"), "a&#124;b&lt;c&gt;&#123;&#123;x&#125;&#125;&#64;u");
+    }
+
+    #[test]
+    fn render_handles_non_ascii_finished_timestamp_without_panic() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_rep_utf8_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("data")).unwrap();
+        fs::write(
+            dir.join("template.md"),
+            "Summary:\n{{SUMMARY_TABLE}}\nSeries:\n{{SERIES_CHARTS}}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("data/builds.jsonl"),
+            "{\"schema\":1,\"finished\":\"2026년12월15일\",\"commit\":\"624477f93a0c\",\"snapshot\":{\"date\":\"2026-12-14\"},\"corpora\":{\"law\":{\"laws\":10,\"refs\":20,\"refs_ok\":19,\"units\":10,\"parsed\":10,\"audit_declarations\":100}}}\n",
+        )
+        .unwrap();
+        let res = render(&dir, "2026-12-15", None, &dir.join("findings.jsonl"), 7, None);
+        // template.md 위치에 따라 실패하더라도 비-ASCII 문자열 바이트 슬라이싱 패닉은 없어야 한다.
+        let _ = res;
+        let _ = fs::remove_dir_all(&dir);
     }
 }

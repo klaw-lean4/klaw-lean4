@@ -65,7 +65,7 @@ struct Args {
 }
 
 fn usage_exit(msg: &str) -> ! {
-    eprintln!("usage: klaw-build all --raw RAW --out OUT [--doc KIND] [--no-lean] [--no-sem] [--jobs JOBS] [--context CONTEXT] [--incremental] [--part PART] [--detc DETC] [--cases CASES] [--trty TRTY] [--trty-norms] [--date DATE] [--python PY] [--ksem DIR] [--parse-cache FILE] [--parse-cache-readonly] [--files-sha FILE]");
+    eprintln!("usage: klaw-build all --raw RAW --out OUT [--doc KIND] [--no-lean] [--no-sem] [--jobs JOBS] [--context CONTEXT] [--incremental] [--part PART] [--detc DETC] [--trty TRTY] [--date DATE] [--python PY] [--ksem DIR] [--parse-cache FILE] [--parse-cache-readonly] [--files-sha FILE]");
     eprintln!("klaw-build: error: {msg}");
     std::process::exit(2)
 }
@@ -121,9 +121,13 @@ fn parse_args(argv: &[String]) -> Args {
             "--context" => a.context = val(&mut i),
             "--part" => a.part = val(&mut i),
             "--detc" => a.detc = val(&mut i),
-            "--cases" => a.cases = val(&mut i),
+            "--cases" => usage_exit(
+                "argument --cases: 제거된 옵션입니다. 판례·해석례·심판례 검사는 --doc prec|expc|decc 빌드를 사용하세요",
+            ),
             "--trty" => a.trty = val(&mut i),
-            "--trty-norms" => a.trty_norms = true,
+            "--trty-norms" => usage_exit(
+                "argument --trty-norms: 제거된 옵션입니다. 조약 규범 검사는 --doc trty 빌드를 사용하세요",
+            ),
             "--ordinance-delegations" => a.ordinance_delegations = val(&mut i),
             "--date" => {
                 let v = val(&mut i);
