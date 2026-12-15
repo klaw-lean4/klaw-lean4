@@ -17,18 +17,20 @@ static DEF_RX: LazyLock<Regex> = LazyLock::new(|| {
 });
 static ITEM_END_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:다|것)\.?$"));
 static DELETED_ONLY_RX: LazyLock<Regex> =
-    LazyLock::new(|| py::re_full(r"(?:\(\s*)?삭\s*제(?:\s*[,<〈＜\[\(][^\n]*)?\s*\)?\.?\s*"));
+    LazyLock::new(|| py::re_full(r"(?:\(\s*)?(?:본문|단서|전문)?\s*삭\s*제(?:\s*[,<〈＜\[\(][^\n]*)?\s*\)?\.?\s*"));
 static HEADING_RX: LazyLock<Regex> = LazyLock::new(|| {
     py::re_full(concat!(
-        r"(?:제\s*\d+\s*(?:편|장|절|관)(?:\s*의\s*\d+)?(?:\s+[^.。]+)?",
+        r"(?:제\s*\d+\s*(?:편|장|절|관|부|조)(?:\s*의\s*\d+)?(?:\s+[^.。]+)?",
         r"|일반규정|최종규정|총칙|보칙|벌칙|부칙|전문|서문|정의",
-        r"|재판관[^.。]*(?:반대의견|별개의견|보충의견|별도의견|소수의견)(?:\([^)]*\))?)"
+        r"|【(?:청구취지|항소취지|상고취지|주문|이유)[^】]*】(?:\s*\d+\.\s*(?:청구취지|항소취지|상고취지))?",
+        r"|(?:청구취지|항소취지|상고취지)",
+        r"|재판관[^.。]*(?:반대의견|별개의견|보충의견|별도의견|소수의견|위헌의견|합헌의견)(?:\([^)]*\))?)"
     ))
 });
 static ITEM_TRAIL_CONJ_RX: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?:[,;]\s*|\s+)(?:또는|및|혹은|그리고)\s*$"));
 static INLINE_ITEM_MARK_RX: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?:^|\s+)(?:(?:\d{1,2}|[가-하])\.\s*(?=\S)|\((?:[a-z가-하]|\d{1,2})\)\s+|(?:\d{1,2}|[a-z가-하])\)\s+)")
+    re(r"(?:^|\s+)(?:(?:\d{1,2}|[가-하])\.\s*(?=\S)|\((?:[a-z가-하]|\d{1,2})\)\s*(?=\S)|(?:\d{1,2}|[a-z가-하])\)\s*(?=\S))")
 });
 static PRED_NOUN_RX: LazyLock<Regex> = LazyLock::new(|| re(r"^[가-힣ㆍ·]{2,}$"));
 static PRED_STEM_RX: LazyLock<Regex> = LazyLock::new(|| re(r"^[가-힣ㆍ·]{2,}(?:하|되)?$"));
@@ -348,20 +350,29 @@ fn pred_coord<'a>(words: Vec<&'a str>, verb: &str) -> (Vec<&'a str>, String) {
             && !py::is_match(&NOT_PRED_NOUN_RX, w)
             && compute_tags(w).iter().any(|(t, s)| *t == "N" && s == w)
     };
-    let mut i = words.len() - 2;
-    if !is_noun(words[i]) {
-        return (words, verb.to_string());
+    let mut i = words.len();
+    let mut joined_parts: Vec<&str> = Vec::new();
+    while i >= 2 && matches!(words[i - 1], "또는" | "및" | "혹은") {
+        let mut j = i - 2;
+        if !is_noun(words[j]) {
+            break;
+        }
+        while j > 0 && words[j - 1].ends_with(',') && is_noun(&words[j - 1][..words[j - 1].len() - 1]) {
+            j -= 1;
+        }
+        if j > 0 && compute_tags(words[j - 1]).iter().any(|(t, _)| *t == "GEN") {
+            break;
+        }
+        joined_parts.splice(0..0, words[j..i].iter().copied());
+        i = j;
     }
-    while i > 0 && words[i - 1].ends_with(',') && is_noun(&words[i - 1][..words[i - 1].len() - 1]) {
-        i -= 1;
-    }
-    if i > 0 && compute_tags(words[i - 1]).iter().any(|(t, _)| *t == "GEN") {
+    if joined_parts.is_empty() {
         return (words, verb.to_string());
     }
     let joined = if verb.is_empty() {
-        words[i..].join(" ")
+        joined_parts.join(" ")
     } else {
-        format!("{} {verb}", words[i..].join(" "))
+        format!("{} {verb}", joined_parts.join(" "))
     };
     (words[..i].to_vec(), joined)
 }
@@ -439,6 +450,75 @@ fn analyze_clause_with(clause: &str, nouns: &HashSet<String>) -> (bool, V) {
             }
         }
         let tail = sp.last().copied().unwrap_or("");
+        // 절단된 1음절 용언 어간(예: "...할 수 있", "...기준으로 한")이 아닌 경우에만
+        // 조약 도입절(S) 또는 명사구·항목형 절(ITEM)을 Earley 문법으로 엄격히 검증한다.
+        let truncated_stem = matches!(tail, "있" | "없" | "하" | "되" | "며" | "고" | "한" | "된");
+        if !sp.is_empty() && sp.len() <= 90 && !truncated_stem {
+            let trimmed_s = s.trim_end_matches([' ', ',', ':', ';', '"', '\'', '”', '’', '」', '』']);
+            let words_l = split_ws(trimmed_s);
+            let is_leadin_cue = s.trim_end().ends_with([',', ':'])
+                || matches!(
+                    tail.trim_end_matches([',', ':', ';']),
+                    "목적상" | "한" | "불구하고" | "조건으로" | "포함하여" | "통하여" | "위하여" | "관하여" | "대하여" | "의하여" | "따라"
+                );
+            if is_leadin_cue && !words_l.is_empty() && words_l.len() <= 90 {
+                let lat = lattice(&words_l, nouns);
+                let mut pool = eval::Pooled::take();
+                let Pooled { st, k } = &mut pool;
+                if let Parse::Ok(vals, trunc) = eval::parse_eval(st, k, &lat, "S") {
+                    let mut irs: Vec<Ir> = Vec::new();
+                    let mut seen = HashSet::new();
+                    for CV { cost, vid } in vals {
+                        let mut ir = ir_from_elems(st, k, vid, "LEADIN", "", &None);
+                        ir.cost = cost as i64;
+                        let key = (ir.mode.clone(), ir.subj.clone(), ir.obj.clone(), ir.verb.clone(), ir.conds.clone(), ir.excs.clone(), ir.args.clone(), ir.deleg.clone());
+                        if seen.insert(key) {
+                            irs.push(ir);
+                        }
+                    }
+                    irs.sort_by_key(|r| r.cost);
+                    if !irs.is_empty() {
+                        let best = irs[0].cost;
+                        let top: Vec<V> = irs.iter().filter(|r| r.cost == best).map(|r| r.to_v()).collect();
+                        let mut extra = vec![
+                            ("rule", V::s("leadin")),
+                            ("mod", V::s("LEADIN")),
+                            ("readings", V::i(top.len() as i64)),
+                            ("ir", V::List(top)),
+                        ];
+                        if trunc {
+                            extra.push(("readings_truncated", V::Bool(true)));
+                        }
+                        return (true, with(&base, extra));
+                    }
+                }
+            }
+            let (ok_item, mut res_item) = analyze_item_inner(clause, nouns);
+            if ok_item {
+                if let V::Dict(ref mut kvs) = res_item {
+                    let mut item_ir = None;
+                    for (k, v) in kvs.iter() {
+                        if k == "ir" {
+                            item_ir = Some(v.clone());
+                        }
+                    }
+                    if let Some(ir_v) = item_ir {
+                        return (
+                            true,
+                            with(
+                                &base,
+                                vec![
+                                    ("rule", V::s("item_clause")),
+                                    ("mod", V::s("ITEM")),
+                                    ("readings", V::i(1)),
+                                    ("ir", V::List(vec![ir_v])),
+                                ],
+                            ),
+                        );
+                    }
+                }
+            }
+        }
         return (false, with(&base, vec![("reason", V::s("unknownPredicate")), ("tail", V::s(tail))]));
     };
     if p.mode == "DEF" {
@@ -798,6 +878,9 @@ pub fn analyze_text(text: &str, article: bool) -> Vec<V> {
 }
 
 fn is_empty_meta_clause(cl: &str) -> bool {
+    if cl.contains('┌') || cl.contains('├') || cl.contains('└') || cl.contains("───") {
+        return true;
+    }
     let lx = lex_refs(cl, None);
     if !lx.refs.is_empty() || !lx.aliases.is_empty() || !lx.excl.is_empty() || !lx.incl.is_empty() {
         return false;
@@ -805,44 +888,90 @@ fn is_empty_meta_clause(cl: &str) -> bool {
     !lx.s.chars().any(|c| c.is_alphanumeric())
 }
 
+fn split_comma_chunks(cl: &str, max_words: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0usize;
+    for seg in cl.split(|c| c == ',' || c == ';') {
+        let seg = strip(seg);
+        if seg.is_empty() {
+            continue;
+        }
+        let sw = seg.split_whitespace().count();
+        if cur_w > 0 && cur_w + sw > max_words {
+            chunks.push(std::mem::take(&mut cur));
+            cur_w = 0;
+        }
+        if !cur.is_empty() {
+            cur.push_str(", ");
+        }
+        cur.push_str(seg);
+        cur_w += sw;
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    chunks
+}
+
+fn analyze_long_piece(part: &str, si: usize, role: &str, table: &kterm::TermTable, depth: u8) -> Option<Vec<V>> {
+    let part = strip(part);
+    if part.is_empty() {
+        return Some(Vec::new());
+    }
+    let (ok, mut res) = analyze_clause(part);
+    if ok {
+        res.set("sent", V::i(si as i64));
+        res.set("role", V::s(role));
+        res.set("text", V::s(part));
+        res.set("ok", V::Bool(true));
+        return Some(vec![res]);
+    }
+    if res.get("reason") == Some(&V::s("tooLong")) && depth < 2 {
+        return retry_long_clause_inner(part, si, role, table, depth + 1);
+    }
+    if let Some(again) = retry_with_table(part, si, role, table) {
+        return Some(again);
+    }
+    let (ok2, mut res2) = analyze_item_with_table(part, table);
+    if ok2 {
+        res2.set("sent", V::i(si as i64));
+        res2.set("role", V::s(role));
+        res2.set("text", V::s(part));
+        res2.set("ok", V::Bool(true));
+        return Some(vec![res2]);
+    }
+    None
+}
+
 fn retry_long_clause(cl: &str, si: usize, role: &str, table: &kterm::TermTable) -> Option<Vec<V>> {
-    // 1. 인라인 번호 목록(1) ... 2) ..., a. ... b. ...)으로 분할 시도
+    retry_long_clause_inner(cl, si, role, table, 0)
+}
+
+fn retry_long_clause_inner(cl: &str, si: usize, role: &str, table: &kterm::TermTable, depth: u8) -> Option<Vec<V>> {
+    // 1. 인라인 번호 목록(1) ... 2) ..., 가. ... 나. ..., (1) ... (2) ...)으로 분할 시도
     let marks: Vec<(usize, usize)> = INLINE_ITEM_MARK_RX
         .find_iter(cl)
         .filter_map(|m| m.ok().map(|m| (m.start(), m.end())))
         .collect();
     if marks.len() >= 2 {
-        let mut spans: Vec<(usize, usize, bool)> = Vec::with_capacity(marks.len() + 1);
+        let mut spans: Vec<(usize, usize)> = Vec::with_capacity(marks.len() + 1);
         if marks[0].0 > 0 {
-            spans.push((0, marks[0].0, false));
+            spans.push((0, marks[0].0));
         }
         for idx in 0..marks.len() {
             let start = marks[idx].1;
             let end = if idx + 1 < marks.len() { marks[idx + 1].0 } else { cl.len() };
-            spans.push((start, end, true));
+            spans.push((start, end));
         }
         let mut out = Vec::new();
         let mut all_ok = true;
-        for (start, end, is_item) in spans {
-            let part = strip(&cl[start..end]);
-            if part.is_empty() {
-                continue;
-            }
-            let (ok, mut res) = if is_item {
-                let (o1, r1) = analyze_clause(part);
-                if o1 { (o1, r1) } else { analyze_item_with_table(part, table) }
-            } else {
-                analyze_clause(part)
-            };
-            if !ok {
+        for (start, end) in spans {
+            let Some(sub) = analyze_long_piece(&cl[start..end], si, role, table, depth) else {
                 all_ok = false;
                 break;
-            }
-            res.set("sent", V::i(si as i64));
-            res.set("role", V::s(role));
-            res.set("text", V::s(part));
-            res.set("ok", V::Bool(true));
-            out.push(res);
+            };
+            out.extend(sub);
         }
         if all_ok && !out.is_empty() {
             return Some(out);
@@ -850,25 +979,35 @@ fn retry_long_clause(cl: &str, si: usize, role: &str, table: &kterm::TermTable) 
     }
     // 2. 무쉼표 연결어미 경계 분할 시도
     let parts = lexer::clauses_long(cl);
-    if parts.len() < 2 {
-        return None;
-    }
-    let mut out = Vec::new();
-    for p in parts {
-        let (ok, mut res) = analyze_clause(&p);
-        if ok {
-            res.set("sent", V::i(si as i64));
-            res.set("role", V::s(role));
-            res.set("text", V::s(&p));
-            res.set("ok", V::Bool(true));
-            out.push(res);
-        } else if let Some(again) = retry_with_table(&p, si, role, table) {
-            out.extend(again);
-        } else {
-            return None;
+    if parts.len() >= 2 {
+        let mut out = Vec::new();
+        let mut all_ok = true;
+        for p in parts {
+            let Some(sub) = analyze_long_piece(&p, si, role, table, depth) else {
+                all_ok = false;
+                break;
+            };
+            out.extend(sub);
+        }
+        if all_ok && !out.is_empty() {
+            return Some(out);
         }
     }
-    if out.is_empty() { None } else { Some(out) }
+    // 3. 쉼표/세미콜론 균형 분할 시도 (최대 55어절 단위, 모든 조각이 문법 검증을 통과해야 채택)
+    let chunks = split_comma_chunks(cl, 55);
+    if chunks.len() >= 2 {
+        let mut out = Vec::new();
+        for ch in chunks {
+            let Some(sub) = analyze_long_piece(&ch, si, role, table, depth + 1) else {
+                return None;
+            };
+            out.extend(sub);
+        }
+        if !out.is_empty() {
+            return Some(out);
+        }
+    }
+    None
 }
 
 /// 지정한 `kterm::TermTable`로 문장 목록을 분석한다(게이트 및 단위 테스트용).
@@ -894,7 +1033,9 @@ pub fn analyze_text_with_table(text: &str, article: bool, table: &kterm::TermTab
                 if res.get("reason") == Some(&V::s("unknownPredicate")) && is_empty_meta_clause(&cl) {
                     continue;
                 }
-                if res.get("reason") == Some(&V::s("tooLong")) {
+                if res.get("reason") == Some(&V::s("tooLong"))
+                    || (res.get("reason") == Some(&V::s("unknownPredicate")) && cl.split_whitespace().count() > 90)
+                {
                     if let Some(mut split_out) = retry_long_clause(&cl, si, role, table) {
                         for (k, x) in split_out.iter_mut().enumerate() {
                             let cnum = if k == 0 { ci } else { 1000 * (ci + 1) + k };
@@ -1216,6 +1357,35 @@ mod tests {
         assert!(out_loose.len() >= 2, "무쉼표 장문 분할 실패: {:?}", out_loose);
         for c in &out_loose {
             assert_eq!(c.get("ok"), Some(&V::Bool(true)), "무쉼표 장문 실패: {:?}", c);
+        }
+
+        // (4) Round 2 보강: 빈 [] / [수식] 꼬리 / 마을·가을·겨울 / 위하여만·통해·있어 / 단독 '인' / 재결 사례 / 판결 / LEADIN·ITEM 절 / 절단문 거부
+        for sent in [
+            "시장은 이를 지원할 수 있다.[]",
+            "제1항에 따른 기준은 다음과 같다 [수식]",
+            "시장은 마을 및 지역 발전을 위하여 예산을 지원할 수 있다.",
+            "당사국은 협정의 이행을 위하여만 자료를 사용하여야 한다.",
+            "그러한 인 또는 당국은 필요한 조치를 취하여야 한다.",
+            "공무원은 금품을 수수 및 요구 또는 약속해서는 아니 된다.",
+            "법령의 규정에 따라 처분을 취소한 재결 사례.",
+            "원고의 청구를 기각하는 판결 및 가집행선고.",
+            "이 협정의 목적상,",
+            "당사국 간의 상호 협력에 관한 사항",
+        ] {
+            let out = analyze_text(sent, false);
+            assert!(!out.is_empty(), "결과 비어 있음: {sent}");
+            for c in &out {
+                assert_eq!(c.get("ok"), Some(&V::Bool(true)), "Round 2 보강 실패: {sent} -> {:?}", c);
+            }
+        }
+        // 절단 조각('...있', '...한')은 억지로 채우지 않고 실패로 유지한다
+        for trunc in [
+            "질병관리청장이 인정하는 경우 이를 조정할 수 있",
+            "적발된 날을 기준으로 한",
+        ] {
+            let out = analyze_text(trunc, false);
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].get("ok"), Some(&V::Bool(false)), "절단 조각이 오파싱됨: {trunc} -> {:?}", out);
         }
     }
 }

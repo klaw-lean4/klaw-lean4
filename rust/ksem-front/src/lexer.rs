@@ -73,6 +73,9 @@ pub fn clean(s: &str, article: bool) -> String {
         s = s.replace("&quot;", "\"").replace("&nbsp;", " ");
     }
     s = clean_trans(&s);
+    if s.contains("[]") {
+        s = s.replace("[]", "");
+    }
     s = py::sub(&AMEND, &s, "", 0);
     s = py::sub(&BRACKET, &s, "", 0);
     s = py::sub(&HEAD, &s, "", 1);
@@ -196,11 +199,14 @@ pub fn clauses(sent: &str) -> Vec<String> {
 }
 
 static CLAUSE_SPLIT_LOOSE: LazyLock<Regex> = LazyLock::new(|| re(concat!(
-    r"(하며|되며|있으며|없으며|이며|하고|되고|있고|없고|이고|아니고|않고|아니하며|않으며|아니하고",
+    r"((?:하여야|되어야|해야|돼야|할\s*수\s*있|할\s*수\s*없|될\s*수\s*있|볼\s*수\s*있|볼\s*수\s*없)\s*",
+    r"(?:하며|하고|하므로|하였으며|하였고|하나|하지만|하되|으나|으며|고|며|므로|는데|지만|거나)",
+    r"|하며|되며|있으며|없으며|이며|하고|되고|있고|없고|이고|아니고|않고|아니하며|않으며|아니하고",
     r"|하되|되되|하므로|되므로|있으므로|없으므로|이므로|였으므로|았으므로|었으므로|으므로|므로",
     r"|하는데|되는데|있는데|없는데|인데|였는데|았는데|었는데",
     r"|하였으나|되었으나|이었으나|였으나|았으나|었으나|있으나|없으나|아니하나|않으나|으나",
-    r"|이지만|하지만|되지만|있지만|없지만|았지만|었지만|였지만|것이나|것이고|것이므로|뿐이고|뿐이므로)",
+    r"|이지만|하지만|되지만|있지만|없지만|았지만|었지만|였지만|것이나|것이고|것이므로|뿐이고|뿐이므로",
+    r"|[가-힣]+(?:하며|하고|하므로|하였으며|하였고|하여서|이고|이며|이나|으나|지만|는데|므로|면서|되어|되고|되며))",
     r"(?:\([^()]{1,40}\))?\s+")));
 
 /// 90어절 초과 장문(`tooLong`) 실패 복구 전용: 무쉼표 연결어미 경계에서 절을 분할한다.
@@ -388,8 +394,8 @@ pub static PRED_RX: LazyLock<Vec<PredRule>> = LazyLock::new(|| {
         ("perm_nom", format!(r"{VG}(?:ㄹ|을|할|될|볼|줄)?\s*수\s*있음$"), "PERM"),
         ("neg_nom", format!(r"{VG}(?:하지|되지|지)\s*(?:아니함|않음)$"), "NEG"),
         ("decl_nom", format!(r"{VG}(?:함|됨|임|있음|없음|같음|다름|않음|받음|따름|았음|었음|였음|음)$"), "DECL"),
-        ("case_example", format!(r"{VG}(?:고\s*한|한|인|된|본|인정한|판단한|부정한|취소한|기각한|각하한|선고한|결정한|의결한)\s*사례$"), "DECL"),
-        ("judg_nom", r"(?P<v>)(?:무죄|유죄|공소기각|면소|선고유예|집행유예|형의\s*면제)$".into(), "DECL"),
+        ("case_example", format!(r"{VG}(?:고\s*한|한|인|된|본|인정한|판단한|부정한|취소한|기각한|각하한|파기한|선고한|결정한|의결한)\s*(?:재결\s*)?(?:사례|예)$"), "DECL"),
+        ("judg_nom", r"(?P<v>)(?:무죄|유죄|공소기각|면소|선고유예|집행유예|형의\s*면제|판결(?:\s*및\s*가집행선고)?|가집행선고)$".into(), "DECL"),
         ("obl_thing_nom", format!(r"{VG}(?:할|될|볼|줄|둘|있을|없을|받을|않을|말|을|를)\s*것$"), "OBL"),
     ];
     rules.into_iter().map(|(n, rx, m)| PredRule { name: n, rx: re(&format!(r"\s*{rx}")), mode: m }).collect()
@@ -419,7 +425,10 @@ fn josa_restore(c: &str, pos: usize) -> Option<&str> {
 
 /// `ksem.lex_pred(clause)`.
 pub fn lex_pred(clause: &str) -> Option<Pred> {
-    let c = clause.trim_end_matches([' ', '.', ',', ';', '·', '`', '"', '\'', '”', '’', '」', '』']);
+    let mut c = clause.trim_end_matches([' ', '.', ',', ';', '·', '`', '"', '\'', '”', '’', '」', '』']);
+    while let Some(head) = c.strip_suffix("[수식]") {
+        c = head.trim_end_matches([' ', '.', ',', ';', '·', '`', '"', '\'', '”', '’', '」', '』']);
+    }
     if c.is_empty()
         || !(c.ends_with('다')
             || c.ends_with('라')
@@ -428,7 +437,10 @@ pub fn lex_pred(clause: &str) -> Option<Pred> {
             || c.ends_with('음')
             || c.ends_with('임')
             || c.ends_with("사례")
+            || c.ends_with(" 예")
             || c.ends_with(" 것")
+            || c.ends_with("판결")
+            || c.ends_with("가집행선고")
             || c.ends_with("무죄")
             || c.ends_with("유죄")
             || c.ends_with("공소기각")
