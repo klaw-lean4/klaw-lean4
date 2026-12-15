@@ -13,6 +13,8 @@ pub struct GpuContext {
     pub earley_pipeline: wgpu::ComputePipeline,
     pub cyk_bgl: wgpu::BindGroupLayout,
     pub cyk_pipeline: wgpu::ComputePipeline,
+    pub norm_sat_bgl: wgpu::BindGroupLayout,
+    pub norm_sat_pipeline: wgpu::ComputePipeline,
     pub max_dispatch_bytes: usize,
 }
 
@@ -130,6 +132,33 @@ impl GpuContext {
             cache: None,
         });
 
+        let norm_sat_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("klaw-norm-sat-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/norm_sat.wgsl").into()),
+        });
+        let norm_sat_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("klaw-norm-sat-bgl"),
+            entries: &[
+                bgl_entry(0, wgpu::BufferBindingType::Uniform),
+                bgl_entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
+                bgl_entry(2, wgpu::BufferBindingType::Storage { read_only: true }),
+                bgl_entry(3, wgpu::BufferBindingType::Storage { read_only: false }),
+            ],
+        });
+        let norm_sat_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("klaw-norm-sat-pl"),
+            bind_group_layouts: &[&norm_sat_bgl],
+            push_constant_ranges: &[],
+        });
+        let norm_sat_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("klaw-norm-sat-pipeline"),
+            layout: Some(&norm_sat_pl),
+            module: &norm_sat_shader,
+            entry_point: Some("norm_sat_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+
         let max_dispatch_bytes = (req_limits.max_storage_buffer_binding_size as usize)
             .min(DEFAULT_DISPATCH_VRAM_CAP_BYTES);
 
@@ -141,6 +170,8 @@ impl GpuContext {
             earley_pipeline,
             cyk_bgl,
             cyk_pipeline,
+            norm_sat_bgl,
+            norm_sat_pipeline,
             max_dispatch_bytes,
         }))
     }
