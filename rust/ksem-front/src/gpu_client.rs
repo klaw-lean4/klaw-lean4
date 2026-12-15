@@ -6,9 +6,10 @@
 
 use ksem_earley::{Child, Dag};
 use rayon::prelude::*;
-use std::collections::{HashMap, VecDeque};
+use rustc_hash::FxHashSet;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::io::{Read, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child as ProcChild, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,7 +17,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 const DAG_SHARDS: usize = 64;
 const DAG_SHARD_CAP: usize = 2048;
-const EARLEY_CHUNK_CAP: usize = 8192;
+const EARLEY_CHUNK_CAP: usize = 2048;
 
 static STAT_PREWARM_BATCHES: AtomicU64 = AtomicU64::new(0);
 static STAT_PREWARM_SENTENCES: AtomicU64 = AtomicU64::new(0);
@@ -192,8 +193,8 @@ fn find_klaw_gpu_bin() -> Option<PathBuf> {
 
 struct GpuWorkerProc {
     child: ProcChild,
-    stdin: ChildStdin,
-    stdout: ChildStdout,
+    stdin: BufWriter<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
 }
 
 impl GpuWorkerProc {
@@ -206,8 +207,8 @@ impl GpuWorkerProc {
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
-        let stdin = child.stdin.take()?;
-        let stdout = child.stdout.take()?;
+        let stdin = BufWriter::with_capacity(256 * 1024, child.stdin.take()?);
+        let stdout = BufReader::with_capacity(256 * 1024, child.stdout.take()?);
         Some(Self {
             child,
             stdin,
@@ -215,32 +216,37 @@ impl GpuWorkerProc {
         })
     }
 
-    fn roundtrip(&mut self, op: u8, payload: &[u8]) -> Option<Vec<u8>> {
+    /// `Err(true)` = 프로토콜 응답(`status != 0`, 재기동 불필요), `Err(false)` = 파이프 단절.
+    fn roundtrip(&mut self, op: u8, payload: &[u8]) -> Result<Vec<u8>, bool> {
         let mut hdr = [0u8; 9];
         hdr[0..4].copy_from_slice(b"KGW1");
         hdr[4] = op;
         hdr[5..9].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-        self.stdin.write_all(&hdr).ok()?;
-        self.stdin.write_all(payload).ok()?;
-        self.stdin.flush().ok()?;
+        self.stdin.write_all(&hdr).map_err(|_| false)?;
+        self.stdin.write_all(payload).map_err(|_| false)?;
+        self.stdin.flush().map_err(|_| false)?;
 
         let mut rhdr = [0u8; 9];
-        self.stdout.read_exact(&mut rhdr).ok()?;
-        if &rhdr[0..4] != b"KGR1" || rhdr[4] != 0 {
-            return None;
+        self.stdout.read_exact(&mut rhdr).map_err(|_| false)?;
+        if &rhdr[0..4] != b"KGR1" {
+            return Err(false);
         }
         let rlen = u32::from_le_bytes([rhdr[5], rhdr[6], rhdr[7], rhdr[8]]) as usize;
         if rlen > 64 * 1024 * 1024 {
-            return None;
+            return Err(false);
         }
         let mut rbuf = vec![0u8; rlen];
         if rlen > 0 {
-            self.stdout.read_exact(&mut rbuf).ok()?;
+            self.stdout.read_exact(&mut rbuf).map_err(|_| false)?;
         }
-        Some(rbuf)
+        if rhdr[4] != 0 {
+            return Err(true);
+        }
+        Ok(rbuf)
     }
 
     fn shutdown(mut self) {
+        let _ = self.stdin.flush();
         drop(self.stdin);
         let _ = self.child.wait();
     }
@@ -264,15 +270,17 @@ fn send_worker_op(op: u8, payload: &[u8]) -> Option<Vec<u8>> {
     let Some(w) = guard.as_mut() else {
         return None;
     };
-    if let Some(resp) = w.roundtrip(op, payload) {
-        return Some(resp);
+    match w.roundtrip(op, payload) {
+        Ok(resp) => return Some(resp),
+        Err(true) => return None,
+        Err(false) => {}
     }
     // 워커가 예기치 않게 종료된 경우 1회 재시도
     if let Some(old) = guard.take() {
         old.shutdown();
     }
     *guard = GpuWorkerProc::spawn();
-    guard.as_mut()?.roundtrip(op, payload)
+    guard.as_mut()?.roundtrip(op, payload).ok()
 }
 
 fn read_u32(b: &[u8], pos: &mut usize) -> Option<u32> {
@@ -369,6 +377,94 @@ fn decode_ker1(bytes: &[u8]) -> Option<Vec<CachedEarley>> {
     }
 }
 
+#[inline]
+fn read_var_u32(b: &[u8], pos: &mut usize) -> Option<u32> {
+    let mut val = 0u32;
+    let mut shift = 0u32;
+    loop {
+        if *pos >= b.len() {
+            return None;
+        }
+        let byte = b[*pos];
+        *pos += 1;
+        if shift >= 28 && (byte >> 4) != 0 {
+            return None;
+        }
+        val |= ((byte & 0x7F) as u32) << shift;
+        if byte < 0x80 {
+            return Some(val);
+        }
+        shift += 7;
+    }
+}
+
+fn decode_ker2(bytes: &[u8]) -> Option<Vec<CachedEarley>> {
+    if bytes.len() < 5 || &bytes[0..4] != b"KER2" {
+        return None;
+    }
+    let mut pos = 4usize;
+    let count = read_var_u32(bytes, &mut pos)? as usize;
+    let mut out = Vec::with_capacity(count.min(65_536));
+    for _ in 0..count {
+        let parsed = read_u8(bytes, &mut pos)? != 0;
+        let best_prefix = read_u8(bytes, &mut pos)? as usize;
+        if !parsed {
+            out.push(CachedEarley {
+                parsed: false,
+                best_prefix,
+                dag: Dag::default(),
+            });
+            continue;
+        }
+        let n_sym = read_var_u32(bytes, &mut pos)? as usize;
+        let mut sym_nodes = Vec::with_capacity(n_sym.min(bytes.len() - pos + 1));
+        for _ in 0..n_sym {
+            let deg = read_var_u32(bytes, &mut pos)? as usize;
+            let mut edges = Vec::with_capacity(deg.min((bytes.len() - pos) / 2 + 1));
+            for _ in 0..deg {
+                let ri = read_var_u32(bytes, &mut pos)? as usize;
+                let iid_p1 = read_var_u32(bytes, &mut pos)?;
+                let iid = if iid_p1 == 0 { None } else { Some((iid_p1 - 1) as usize) };
+                edges.push((ri, iid));
+            }
+            sym_nodes.push(edges);
+        }
+        let n_item = read_var_u32(bytes, &mut pos)? as usize;
+        let mut item_nodes = Vec::with_capacity(n_item.min(bytes.len() - pos + 1));
+        for _ in 0..n_item {
+            let deg = read_var_u32(bytes, &mut pos)? as usize;
+            let mut edges = Vec::with_capacity(deg.min((bytes.len() - pos) / 2 + 1));
+            for _ in 0..deg {
+                let prev_p1 = read_var_u32(bytes, &mut pos)?;
+                let prev = if prev_p1 == 0 { None } else { Some((prev_p1 - 1) as usize) };
+                let tag_val = read_var_u32(bytes, &mut pos)?;
+                let child = if (tag_val & 1) == 0 {
+                    let m = (tag_val >> 1) as usize;
+                    let stem = read_var_u32(bytes, &mut pos)? as usize;
+                    Child::Term { m, stem }
+                } else {
+                    Child::Sym((tag_val >> 1) as usize)
+                };
+                edges.push((prev, child));
+            }
+            item_nodes.push(edges);
+        }
+        out.push(CachedEarley {
+            parsed: true,
+            best_prefix,
+            dag: Dag {
+                sym_nodes,
+                item_nodes,
+            },
+        });
+    }
+    if pos == bytes.len() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
 /// 정규화된 조문/항(`texts`)과 호/목(`items`) 문자열 배치에서 길이 `6..=63` 1차 품사 격자를 추출하고,
 /// `klaw-gpu worker` 로 일괄 Earley 실행한 뒤 `EARLEY_DAG_CACHE` 에 적재한다.
 pub fn prewarm_earley_for_cleaned_units(texts: &[String], items: &[String]) -> GpuEarleyStats {
@@ -399,7 +495,8 @@ pub fn prewarm_earley_for_cleaned_units(texts: &[String], items: &[String]) -> G
         extracted.extend(v);
     }
 
-    let mut by_sym: HashMap<usize, Vec<(DagKey, Vec<Vec<usize>>)>> = HashMap::new();
+    let mut by_sym: BTreeMap<usize, Vec<(DagKey, Vec<Vec<usize>>)>> = BTreeMap::new();
+    let mut seen_by_sym: BTreeMap<usize, FxHashSet<DagKey>> = BTreeMap::new();
     for (sid, lat) in extracted {
         if lat.len() < 6 || lat.len() > 63 {
             continue;
@@ -408,9 +505,8 @@ pub fn prewarm_earley_for_cleaned_units(texts: &[String], items: &[String]) -> G
         if EARLEY_DAG_CACHE.contains(&key) {
             continue;
         }
-        let ent = by_sym.entry(sid).or_default();
-        if !ent.iter().any(|(k, _)| k == &key) {
-            ent.push((key, lat));
+        if seen_by_sym.entry(sid).or_default().insert(key.clone()) {
+            by_sym.entry(sid).or_default().push((key, lat));
         }
     }
 
@@ -429,7 +525,8 @@ pub fn prewarm_earley_for_cleaned_units(texts: &[String], items: &[String]) -> G
                     }
                 }
             }
-            let Some(resp) = send_worker_op(1, &payload) else {
+            let resp = send_worker_op(5, &payload).or_else(|| send_worker_op(1, &payload));
+            let Some(resp) = resp else {
                 continue;
             };
             if resp.len() < 5 {
@@ -437,7 +534,12 @@ pub fn prewarm_earley_for_cleaned_units(texts: &[String], items: &[String]) -> G
             }
             let gpu_exec = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]) as u64;
             let bcode = resp[4] as u64;
-            if let Some(items_out) = decode_ker1(&resp[5..]) {
+            let decoded = if resp.get(5..9) == Some(b"KER2") {
+                decode_ker2(&resp[5..])
+            } else {
+                decode_ker1(&resp[5..])
+            };
+            if let Some(items_out) = decoded {
                 if items_out.len() == chunk.len() {
                     STAT_PREWARM_BATCHES.fetch_add(1, Ordering::Relaxed);
                     STAT_PREWARM_SENTENCES.fetch_add(chunk.len() as u64, Ordering::Relaxed);

@@ -643,19 +643,16 @@ fn main() -> ExitCode {
                                 }
                             }
                             let gpu_st = ksem_front::prewarm_earley_for_cleaned_units(&texts, &items);
-                            let mut ok_units = 0usize;
-                            for t in &texts {
-                                let rows = ksem_front::analyze_cleaned_text(t);
-                                if !rows.is_empty() {
-                                    ok_units += 1;
-                                }
-                            }
-                            for it in &items {
-                                let (ok, _) = ksem_front::analyze_cleaned_item(it);
-                                if ok {
-                                    ok_units += 1;
-                                }
-                            }
+                            use rayon::prelude::*;
+                            let ok_texts = texts
+                                .par_iter()
+                                .filter(|t| !ksem_front::analyze_cleaned_text(t).is_empty())
+                                .count();
+                            let ok_items = items
+                                .par_iter()
+                                .filter(|it| ksem_front::analyze_cleaned_item(it).0)
+                                .count();
+                            let ok_units = ok_texts + ok_items;
                             ksem_front::shutdown_gpu_worker();
                             let elapsed_ms = (t_rev.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
                             if as_json {

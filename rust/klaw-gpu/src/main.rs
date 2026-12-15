@@ -16,6 +16,7 @@ const OP_EARLEY_LATTICE_BATCH: u8 = 1;
 const OP_CYK_DERIVABLE_BATCH: u8 = 2;
 const OP_NORM_SAT_BATCH: u8 = 3;
 const OP_RELEASE: u8 = 4;
+const OP_EARLEY_LATTICE_BATCH_COMPACT: u8 = 5;
 
 fn active_backend_code() -> u8 {
     match global_gpu_context().map(|c| c.backend_kind()) {
@@ -34,7 +35,7 @@ fn write_resp(w: &mut impl Write, status: u8, payload: &[u8]) -> io::Result<()> 
     w.flush()
 }
 
-fn handle_earley(payload: &[u8]) -> Result<Vec<u8>, String> {
+fn handle_earley(payload: &[u8], compact: bool) -> Result<Vec<u8>, String> {
     if payload.len() < 6 {
         return Err("earley payload too short".into());
     }
@@ -85,7 +86,8 @@ fn handle_earley(payload: &[u8]) -> Result<Vec<u8>, String> {
             dag: o.dag,
         });
     }
-    let resp_bytes = BatchEarleyResp { items }.encode();
+    let resp = BatchEarleyResp { items };
+    let resp_bytes = if compact { resp.encode_compact() } else { resp.encode() };
     let mut out = Vec::with_capacity(5 + resp_bytes.len());
     out.extend_from_slice(&gpu_exec.to_le_bytes());
     out.push(active_backend_code());
@@ -188,7 +190,8 @@ fn run_worker() -> ExitCode {
             }
         }
         let result = match op {
-            OP_EARLEY_LATTICE_BATCH => handle_earley(&payload),
+            OP_EARLEY_LATTICE_BATCH => handle_earley(&payload, false),
+            OP_EARLEY_LATTICE_BATCH_COMPACT => handle_earley(&payload, true),
             OP_CYK_DERIVABLE_BATCH => handle_cyk(&payload),
             OP_NORM_SAT_BATCH => handle_norm_sat(&payload),
             OP_RELEASE => {
