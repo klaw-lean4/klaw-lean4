@@ -9,6 +9,7 @@
 pub mod cyk;
 pub mod device;
 pub mod earley;
+pub mod norm_sat;
 pub mod wire;
 
 pub use cyk::{cyk_parse_batch, CykBackend};
@@ -16,6 +17,11 @@ pub use device::{global_gpu_context, release_global_gpu_context, GpuContext};
 pub use earley::{
     earley_parse_batch, earley_parse_wire_req, lattice_to_pos_masks, EarleyBackend, EarleyOutcome,
 };
+pub use klaw_norm::cert::{
+    BatchNormSatReq, BatchNormSatResp, NormSatCert, NormSatProblem, SatWitness, UnsatRes,
+    KNR1_MAGIC, KNS1_MAGIC, MAX_NORM_SAT_ATOMS,
+};
+pub use norm_sat::{norm_sat_solve_batch, norm_sat_solve_wire_req, NormSatBackend};
 pub use wire::{
     grammar_sha256, BatchEarleyReq, BatchEarleyResp, BucketLen, EarleyItemResp, WireError,
     KEB1_MAGIC, KER1_MAGIC,

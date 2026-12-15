@@ -1,0 +1,205 @@
+//! 64-원자 비트벡터 규범 SAT GPU 배치 디스패처 및 결정적 Resolution 반박 인증서 합성기 (`#456` Track `GPU-C`).
+//!
+//! - SAT 시: GPU 64-진리값 비트 병렬 평가가 반환한 사전순 최소 배정(`u64`)을 `SatWitness(Vec<u32>)` 로 변환한다.
+//! - UNSAT 시: GPU 단위 전파/전수 탐색으로 불만족을 판정한 뒤 고정 변수 순서 결정적 DPLL 반박 합성기로
+//!   `UnsatRes { clauses, steps }` 선형 Resolution 사슬을 추출한다.
+//! - GPU 미존재 또는 `KLAW_GPU_FORCE_CPU=1` 시: 동일 결정적 알고리즘의 CPU 폴백으로 100% 동일한 인증서를 반환한다.
+
+use crate::device::{global_gpu_context, GpuContext};
+use bytemuck::{Pod, Zeroable};
+use klaw_norm::cert::{
+    solve_norm_sat_cpu, synthesize_unsat_res, BatchNormSatReq, BatchNormSatResp, CertError,
+    NormSatCert, NormSatProblem,
+};
+use wgpu::util::DeviceExt;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct NormSatParamsGpu {
+    num_problems: u32,
+    max_passes: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NormSatBackend {
+    Gpu,
+    CpuFallback,
+}
+
+const DEFAULT_MAX_PASSES: u32 = 64; // 64 passes * 64 threads * 64 lanes = 262,144 assignments/problem
+const MAX_PROBLEMS_PER_DISPATCH: usize = 32_768;
+
+fn dispatch_norm_sat_chunk(
+    ctx: &GpuContext,
+    chunk: &[NormSatProblem],
+) -> Vec<(NormSatCert, NormSatBackend)> {
+    let count = chunk.len();
+    let mut prob_meta = Vec::with_capacity(count * 4);
+    let total_clauses: usize = chunk.iter().map(|p| p.active_pos_masks.len()).sum();
+    let mut clause_masks = Vec::with_capacity((total_clauses * 4).max(4));
+    let mut cursor = 0u32;
+
+    for p in chunk {
+        let c_len = p.active_pos_masks.len() as u32;
+        prob_meta.push(cursor);
+        prob_meta.push(c_len);
+        prob_meta.push(u32::from(p.empty_clause_idx.is_some()));
+        prob_meta.push(p.num_atoms() as u32);
+        for (&pm, &nm) in p.active_pos_masks.iter().zip(p.active_neg_masks.iter()) {
+            clause_masks.push(pm as u32);
+            clause_masks.push((pm >> 32) as u32);
+            clause_masks.push(nm as u32);
+            clause_masks.push((nm >> 32) as u32);
+        }
+        cursor += c_len;
+    }
+    if clause_masks.is_empty() {
+        clause_masks.extend_from_slice(&[0, 0, 0, 0]);
+    }
+
+    let params = NormSatParamsGpu {
+        num_problems: count as u32,
+        max_passes: DEFAULT_MAX_PASSES,
+        _pad0: 0,
+        _pad1: 0,
+    };
+
+    let param_buf = ctx
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("norm-sat-params"),
+            contents: bytemuck::bytes_of(&params),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+    let meta_buf = ctx
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("norm-sat-meta"),
+            contents: bytemuck::cast_slice(&prob_meta),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+    let clause_buf = ctx
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("norm-sat-clauses"),
+            contents: bytemuck::cast_slice(&clause_masks),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+
+    let out_bytes = (count * 4 * 4) as u64;
+    let out_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("norm-sat-out"),
+        size: out_bytes,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let stage_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("norm-sat-stage"),
+        size: out_bytes,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("norm-sat-bg"),
+        layout: &ctx.norm_sat_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: param_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: meta_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: clause_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: out_buf.as_entire_binding(),
+            },
+        ],
+    });
+
+    let mut enc = ctx
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("norm-sat-enc"),
+        });
+    {
+        let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("norm-sat-cpass"),
+            timestamp_writes: None,
+        });
+        cpass.set_pipeline(&ctx.norm_sat_pipeline);
+        cpass.set_bind_group(0, &bg, &[]);
+        cpass.dispatch_workgroups(count as u32, 1, 1);
+    }
+    enc.copy_buffer_to_buffer(&out_buf, 0, &stage_buf, 0, out_bytes);
+    ctx.queue.submit(Some(enc.finish()));
+
+    let slice = stage_buf.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    ctx.device.poll(wgpu::Maintain::Wait);
+
+    let mapped = slice.get_mapped_range();
+    let res_u32: &[u32] = bytemuck::cast_slice(&mapped);
+    let mut out = Vec::with_capacity(count);
+
+    for (i, prob) in chunk.iter().enumerate() {
+        let base = i * 4;
+        let status = res_u32[base];
+        let wit_lo = res_u32[base + 1] as u64;
+        let wit_hi = res_u32[base + 2] as u64;
+        let mask = wit_lo | (wit_hi << 32);
+
+        let cert = match status {
+            1 => NormSatCert::Sat(prob.mask_to_witness(mask)),
+            0 => match synthesize_unsat_res(prob) {
+                Some(unsat) => NormSatCert::Unsat(unsat),
+                None => solve_norm_sat_cpu(prob),
+            },
+            _ => solve_norm_sat_cpu(prob),
+        };
+        out.push((cert, NormSatBackend::Gpu));
+    }
+    drop(mapped);
+    stage_buf.unmap();
+    out
+}
+
+/// 64-원자 규범 SAT 문제 배치를 GPU 비트 병렬 커널(또는 무-GPU 시 결정적 CPU 폴백)로 풀어 인증서 목록을 반환한다.
+pub fn norm_sat_solve_batch(probs: &[NormSatProblem]) -> Vec<(NormSatCert, NormSatBackend)> {
+    if probs.is_empty() {
+        return Vec::new();
+    }
+    let Some(ctx) = global_gpu_context() else {
+        return probs
+            .iter()
+            .map(|p| (solve_norm_sat_cpu(p), NormSatBackend::CpuFallback))
+            .collect();
+    };
+
+    let mut out = Vec::with_capacity(probs.len());
+    for chunk in probs.chunks(MAX_PROBLEMS_PER_DISPATCH) {
+        out.extend(dispatch_norm_sat_chunk(&ctx, chunk));
+    }
+    out
+}
+
+/// 원격/로컬 고정 프레임(`KNS1` `BatchNormSatReq`)을 실행해 `KNR1` `BatchNormSatResp` 를 반환한다 (`GPU-E` 직결).
+pub fn norm_sat_solve_wire_req(req: &BatchNormSatReq) -> Result<BatchNormSatResp, CertError> {
+    let mut probs = Vec::with_capacity(req.problems.len());
+    for clauses in &req.problems {
+        probs.push(NormSatProblem::from_cnf(clauses.clone())?);
+    }
+    let certs = norm_sat_solve_batch(&probs)
+        .into_iter()
+        .map(|(c, _)| c)
+        .collect();
+    Ok(BatchNormSatResp { certs })
+}
