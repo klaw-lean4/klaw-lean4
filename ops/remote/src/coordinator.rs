@@ -1,6 +1,7 @@
 //! 원격 빌드 워커 코디네이터: 임대·하트비트·재큐(#276), 자원 매칭·현황판 요약(#280).
 
 use crate::cas::{ContentStore, PutResponse, now_secs};
+use crate::gpu_batch::{GpuBatchKind, GpuWorkerTelemetry};
 use crate::pinning::{InputPin, verify_pin};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -62,6 +63,10 @@ pub struct Job {
     pub req_cpu: f64,
     pub req_mem_mb: u64,
     pub req_gpu: bool,
+    #[serde(default)]
+    pub req_vram_mb: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_kind: Option<String>,
     pub coordinator_only: bool,
     #[serde(default)]
     pub payload: serde_json::Value,
@@ -81,6 +86,10 @@ pub struct WorkerInfo {
     pub cpu: f64,
     pub mem_mb: u64,
     pub gpu: bool,
+    #[serde(default)]
+    pub gpu_busy: bool,
+    #[serde(default)]
+    pub vram_free_mb: u64,
     pub pin: Option<InputPin>,
     pub idle_reason: String,
     pub buffered: usize,
@@ -101,6 +110,12 @@ pub struct WorkerSummaryRow {
     pub leases: usize,
     pub buffered: usize,
     pub idle_reason: String,
+    #[serde(default)]
+    pub gpu: bool,
+    #[serde(default)]
+    pub gpu_busy: bool,
+    #[serde(default)]
+    pub vram_free_mb: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -134,6 +149,8 @@ pub struct JobSpec {
     pub req_cpu: f64,
     pub req_mem_mb: u64,
     pub req_gpu: bool,
+    pub req_vram_mb: u64,
+    pub batch_kind: Option<String>,
     pub coordinator_only: bool,
     pub payload: serde_json::Value,
 }
@@ -144,6 +161,8 @@ impl Default for JobSpec {
             req_cpu: 1.0,
             req_mem_mb: 1024,
             req_gpu: false,
+            req_vram_mb: 0,
+            batch_kind: None,
             coordinator_only: false,
             payload: serde_json::json!({}),
         }
@@ -224,6 +243,9 @@ impl Coordinator {
                 leases: leased_by.get(w.alias.as_str()).copied().unwrap_or(0),
                 buffered: w.buffered,
                 idle_reason: w.idle_reason.clone(),
+                gpu: w.gpu,
+                gpu_busy: w.gpu_busy,
+                vram_free_mb: w.vram_free_mb,
             })
             .collect();
         let payload = serde_json::json!({
@@ -262,6 +284,11 @@ impl Coordinator {
         spec: JobSpec,
         now: Option<f64>,
     ) -> Result<Job, String> {
+        if let Some(ref bk) = spec.batch_kind {
+            if GpuBatchKind::from_name(bk).is_none() {
+                return Err(format!("unsupported gpu batch_kind: {bk}"));
+            }
+        }
         let t = now.unwrap_or_else(now_secs);
         self.with_locked_state(|st| {
             let job = Job {
@@ -271,6 +298,8 @@ impl Coordinator {
                 req_cpu: spec.req_cpu,
                 req_mem_mb: spec.req_mem_mb,
                 req_gpu: spec.req_gpu,
+                req_vram_mb: spec.req_vram_mb,
+                batch_kind: spec.batch_kind,
                 coordinator_only: spec.coordinator_only,
                 payload: spec.payload,
                 state: "queued".into(),
@@ -295,12 +324,33 @@ impl Coordinator {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn report_worker(
         &self,
         alias: &str,
         cpu: f64,
         mem_mb: u64,
         gpu: bool,
+        pin: Option<InputPin>,
+        idle_reason: &str,
+        buffered: usize,
+        now: Option<f64>,
+    ) -> Result<(), String> {
+        let tel = if gpu {
+            GpuWorkerTelemetry::idle_gpu(u64::MAX)
+        } else {
+            GpuWorkerTelemetry::cpu_only()
+        };
+        self.report_worker_with_gpu(alias, cpu, mem_mb, tel, pin, idle_reason, buffered, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn report_worker_with_gpu(
+        &self,
+        alias: &str,
+        cpu: f64,
+        mem_mb: u64,
+        gpu_telemetry: GpuWorkerTelemetry,
         pin: Option<InputPin>,
         idle_reason: &str,
         buffered: usize,
@@ -314,7 +364,9 @@ impl Coordinator {
                     alias: alias.to_string(),
                     cpu,
                     mem_mb,
-                    gpu,
+                    gpu: gpu_telemetry.gpu,
+                    gpu_busy: gpu_telemetry.gpu_busy,
+                    vram_free_mb: gpu_telemetry.vram_free_mb,
                     pin,
                     idle_reason: idle_reason.to_string(),
                     buffered,
@@ -325,6 +377,7 @@ impl Coordinator {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn request_lease(
         &self,
         alias: &str,
@@ -335,19 +388,45 @@ impl Coordinator {
         buffered: usize,
         now: Option<f64>,
     ) -> Result<LeaseResponse, String> {
+        let tel = if gpu {
+            GpuWorkerTelemetry::idle_gpu(u64::MAX)
+        } else {
+            GpuWorkerTelemetry::cpu_only()
+        };
+        self.request_lease_with_gpu(alias, worker_pin, cpu, mem_mb, tel, buffered, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_lease_with_gpu(
+        &self,
+        alias: &str,
+        worker_pin: &InputPin,
+        cpu: f64,
+        mem_mb: u64,
+        gpu_telemetry: GpuWorkerTelemetry,
+        buffered: usize,
+        now: Option<f64>,
+    ) -> Result<LeaseResponse, String> {
         let t = now.unwrap_or_else(now_secs);
         let fresh_token = gen_token()?;
         self.with_locked_state(|st| {
             Self::reap_expired_unlocked(st, t);
+            let idle_note = if gpu_telemetry.gpu && gpu_telemetry.gpu_busy {
+                "GPU 슬롯 사용 중".to_string()
+            } else {
+                String::new()
+            };
             st.workers.insert(
                 alias.to_string(),
                 WorkerInfo {
                     alias: alias.to_string(),
                     cpu,
                     mem_mb,
-                    gpu,
+                    gpu: gpu_telemetry.gpu,
+                    gpu_busy: gpu_telemetry.gpu_busy,
+                    vram_free_mb: gpu_telemetry.vram_free_mb,
                     pin: Some(worker_pin.clone()),
-                    idle_reason: String::new(),
+                    idle_reason: idle_note,
                     buffered,
                     last_seen: t,
                 },
@@ -373,8 +452,16 @@ impl Coordinator {
                     });
                     continue;
                 }
-                if cpu < job.req_cpu || mem_mb < job.req_mem_mb || (job.req_gpu && !gpu) {
+                if cpu < job.req_cpu || mem_mb < job.req_mem_mb || (job.req_gpu && !gpu_telemetry.gpu) {
                     rejections.push(Rejection { job_id: jid, reason: "insufficient_resources".into(), diffs: vec![] });
+                    continue;
+                }
+                if job.req_gpu && gpu_telemetry.gpu_busy {
+                    rejections.push(Rejection { job_id: jid, reason: "gpu_busy".into(), diffs: vec![] });
+                    continue;
+                }
+                if job.req_gpu && job.req_vram_mb > 0 && gpu_telemetry.vram_free_mb < job.req_vram_mb {
+                    rejections.push(Rejection { job_id: jid, reason: "insufficient_vram".into(), diffs: vec![] });
                     continue;
                 }
 
@@ -514,6 +601,26 @@ impl Coordinator {
 
     pub fn get_job(&self, job_id: &str) -> Result<Option<Job>, String> {
         self.with_locked_state(|st| st.jobs.get(job_id).cloned())
+    }
+
+    /// 반환된 원격 GPU 배치가 호스트 1% 무작위 CPU 표본 결정성 감사에서 불일치할 때 작업을
+    /// `determinism_failed` 로 격리한다 (`#456` Track `GPU-E`).
+    pub fn mark_determinism_failed(
+        &self,
+        job_id: &str,
+        now: Option<f64>,
+    ) -> Result<bool, String> {
+        let t = now.unwrap_or_else(now_secs);
+        self.with_locked_state(|st| {
+            let Some(job) = st.jobs.get_mut(job_id) else {
+                return false;
+            };
+            job.state = "determinism_failed".into();
+            job.lease = None;
+            job.updated_at = t;
+            self.write_worker_summary_unlocked(st, t);
+            true
+        })
     }
 
     pub fn worker_summary(&self, now: Option<f64>) -> Result<Vec<WorkerSummaryRow>, String> {

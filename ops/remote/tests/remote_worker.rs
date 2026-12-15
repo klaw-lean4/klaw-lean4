@@ -508,3 +508,257 @@ fn test_433_archive_size_and_entry_limits() {
     };
     assert!(fake_len_err.unwrap_err().contains("exceeds compressed archive limit"));
 }
+
+#[test]
+fn test_456_gpu_e_offload_busy_vram_gate_1pct_audit_and_deadline_fallback() {
+    use klaw_remote::dispatch::{GpuBatchTask, dispatch_gpu_batches};
+    use klaw_remote::gpu_batch::{
+        DEFAULT_AUDIT_SAMPLE_BPS, GpuBatchKind, GpuWorkerTelemetry, pack_gpu_batch_archive,
+        select_audit_indices, unpack_gpu_batch_archive,
+    };
+
+    let td = TempDir::new("456_gpu_e");
+    let pin = InputPin::new("", "commit_gpu_e", "snap_gpu_e", "tc_gpu_e");
+    let coord = Coordinator::new(td.path().join("coord"), 300.0, 300.0).unwrap();
+
+    // 미지원 batch_kind 등록 거부
+    let bad_kind = coord.enqueue_job(
+        "j_bad",
+        "b_bad",
+        pin.clone(),
+        JobSpec {
+            req_gpu: true,
+            batch_kind: Some("unknown_gpu_batch".into()),
+            ..Default::default()
+        },
+        Some(1000.0),
+    );
+    assert!(bad_kind.is_err());
+
+    // 3종 GPU 배치 등록: earley(정상), cyk(원격 변조 주입 -> 감사 차단·로컬 재계산), norm_sat(네트워크 지연 -> 마감 폴백)
+    for (jid, bid, kind, vram_mb) in [
+        ("j_earley", "b_earley", GpuBatchKind::GpuEarleyBatch, 1536u64),
+        ("j_cyk", "b_cyk", GpuBatchKind::GpuCykBatch, 1024u64),
+        ("j_sat", "b_sat", GpuBatchKind::GpuNormSatBatch, 2048u64),
+    ] {
+        coord
+            .enqueue_job(
+                jid,
+                bid,
+                pin.clone(),
+                JobSpec {
+                    req_cpu: 2.0,
+                    req_mem_mb: 2048,
+                    req_gpu: true,
+                    req_vram_mb: vram_mb,
+                    batch_kind: Some(kind.as_str().into()),
+                    ..Default::default()
+                },
+                Some(1000.0),
+            )
+            .unwrap();
+    }
+
+    // 1) 공용 GPU 바쁜 슬롯(gpu_busy == true)일 때 임대 거부(양보) 확인
+    let r_busy = coord
+        .request_lease_with_gpu(
+            "worker-rtx",
+            &pin,
+            8.0,
+            16384,
+            GpuWorkerTelemetry::busy_gpu(8192),
+            0,
+            Some(1001.0),
+        )
+        .unwrap();
+    assert!(!r_busy.ok);
+    assert!(r_busy.rejections.iter().all(|r| r.reason == "gpu_busy"));
+
+    // 2) GPU 가 유휴여도 가용 VRAM(512MB) < 요구 VRAM(1024~2048MB) 이면 임대 거부 확인
+    let r_low_vram = coord
+        .request_lease_with_gpu(
+            "worker-6g",
+            &pin,
+            8.0,
+            16384,
+            GpuWorkerTelemetry::idle_gpu(512),
+            0,
+            Some(1002.0),
+        )
+        .unwrap();
+    assert!(!r_low_vram.ok);
+    assert!(r_low_vram.rejections.iter().all(|r| r.reason == "insufficient_vram"));
+
+    let snap_d = td.path().join("snap");
+    fs::create_dir_all(&snap_d).unwrap();
+    let gpu_worker = RemoteWorker::new(
+        "worker-16g",
+        8.0,
+        16384,
+        true,
+        &snap_d,
+        td.path().join("wbuf"),
+        pin.clone(),
+        AdmissionPolicy {
+            min_vram_mb: 1024,
+            yield_when_gpu_busy: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 워커 에이전트 자체 AdmissionPolicy 도 busy GPU 에서 선점 없이 gpu_yielded 반환
+    let yielded = gpu_worker
+        .step_gpu_batch(
+            Some(&coord),
+            GpuWorkerTelemetry::busy_gpu(12288),
+            |_, _| unreachable!(),
+            12,
+            15.0,
+            Some(50.0),
+            Some(1003.0),
+            true,
+        )
+        .unwrap();
+    assert_eq!(yielded.status, "gpu_yielded");
+
+    // 결정적 참조 페이로드 생성기: 항목 i(0..200) 마다 4바이트 리틀 엔디안 (tag ^ i*31)
+    let make_expected_payload = |kind: GpuBatchKind, count: usize| -> Vec<u8> {
+        let tag: u32 = match kind {
+            GpuBatchKind::GpuEarleyBatch => 0xEA11_0000,
+            GpuBatchKind::GpuCykBatch => 0xC1C0_0000,
+            GpuBatchKind::GpuNormSatBatch => 0x5A70_0000,
+        };
+        let mut out = Vec::with_capacity(count * 4);
+        for i in 0..count {
+            let v = tag ^ ((i as u32).wrapping_mul(31));
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+
+    // 3) 유휴 16GB GPU 워커가 j_cyk 와 j_earley 2건을 처리 (j_cyk 는 의도적으로 모든 항목 비트를 뒤집어 변조 제출, j_sat 은 미처리 지연 상태로 남김)
+    for step_t in [1005.0, 1006.0] {
+        let out = gpu_worker
+            .step_gpu_batch(
+                Some(&coord),
+                GpuWorkerTelemetry::idle_gpu(12288),
+                |job, kind| {
+                    let mut bytes = make_expected_payload(kind, 200);
+                    if job.shard_id == "b_cyk" {
+                        // 원격 계산 오류/변조 주입: 1% 표본 감사가 어떤 인덱스를 뽑더라도 100% 적발됨
+                        for b in &mut bytes {
+                            *b ^= 0xFF;
+                        }
+                    }
+                    Ok((200, bytes))
+                },
+                12,
+                15.0,
+                Some(50.0),
+                Some(step_t),
+                true,
+            )
+            .unwrap();
+        assert_eq!(out.status, "submitted");
+    }
+
+    // 1% 표본 인덱스 개수 확인: 200개 중 정확히 2개(1%), 50개 중 최소 1개
+    assert_eq!(select_audit_indices(200, DEFAULT_AUDIT_SAMPLE_BPS, 42).len(), 2);
+    assert_eq!(select_audit_indices(50, DEFAULT_AUDIT_SAMPLE_BPS, 42).len(), 1);
+
+    // 아카이브 내부 페이로드 변조 시 unpack_gpu_batch_archive 가 차단하는지 별도 확인
+    let (valid_ar, _valid_sha) =
+        pack_gpu_batch_archive(GpuBatchKind::GpuEarleyBatch, 2, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+    assert!(unpack_gpu_batch_archive(&valid_ar, &"0".repeat(64)).is_err());
+
+    // 4) 호스트 디스패처: 정상 수용(b_earley) + 1% 감사 적발 및 로컬 재계산(b_cyk) + 마감 초과 로컬 폴백(b_sat)
+    let tasks = vec![
+        GpuBatchTask {
+            batch_id: "b_earley".into(),
+            kind: GpuBatchKind::GpuEarleyBatch,
+            item_count: 200,
+        },
+        GpuBatchTask {
+            batch_id: "b_cyk".into(),
+            kind: GpuBatchKind::GpuCykBatch,
+            item_count: 200,
+        },
+        GpuBatchTask {
+            batch_id: "b_sat".into(),
+            kind: GpuBatchKind::GpuNormSatBatch,
+            item_count: 200,
+        },
+    ];
+    let job_by_batch: HashMap<&str, &str> = HashMap::from([
+        ("b_earley", "j_earley"),
+        ("b_cyk", "j_cyk"),
+        ("b_sat", "j_sat"),
+    ]);
+
+    let now_cell = std::cell::Cell::new(1010.0_f64);
+    let dispatched = dispatch_gpu_batches(
+        &tasks,
+        DEFAULT_AUDIT_SAMPLE_BPS,
+        Some(0x2026_1215_0456u64),
+        |task| make_expected_payload(task.kind, task.item_count),
+        Some(|bid: &str| {
+            let jid = *job_by_batch.get(bid)?;
+            let job = coord.get_job(jid).ok().flatten()?;
+            if job.state != "done" {
+                return None;
+            }
+            let sha = job.result_sha?;
+            let bytes = coord.store.read_blob(&sha).ok()?;
+            Some((bytes, sha))
+        }),
+        |task, payload, idx| {
+            let expected = make_expected_payload(task.kind, task.item_count);
+            let s = idx * 4;
+            payload.get(s..s + 4) == expected.get(s..s + 4)
+        },
+        |bid, _reason| {
+            if let Some(&jid) = job_by_batch.get(bid) {
+                let _ = coord.mark_determinism_failed(jid, Some(1011.0));
+            }
+        },
+        1.0,
+        2.0,
+        0.5,
+        || now_cell.get(),
+        |dt| now_cell.set(now_cell.get() + dt),
+    );
+
+    // b_earley: 원격 GPU 결과 수용 + 1% 표본(200건 중 2건) 감사 통과
+    assert_eq!(dispatched["b_earley"].source, "remote_gpu");
+    assert_eq!(dispatched["b_earley"].audited_items, 2);
+    assert_eq!(
+        dispatched["b_earley"].payload,
+        make_expected_payload(GpuBatchKind::GpuEarleyBatch, 200)
+    );
+
+    // b_cyk: 1% 표본 감사에서 변조 적발 -> 코디네이터 작업 상태가 determinism_failed 로 격리되고 로컬 재계산으로 정상 복원
+    assert_eq!(dispatched["b_cyk"].source, "local_audit_fallback");
+    assert!(
+        dispatched["b_cyk"]
+            .audit_failure_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("sample_determinism_mismatch")
+    );
+    assert_eq!(
+        dispatched["b_cyk"].payload,
+        make_expected_payload(GpuBatchKind::GpuCykBatch, 200)
+    );
+    assert_eq!(
+        coord.get_job("j_cyk").unwrap().unwrap().state,
+        "determinism_failed"
+    );
+
+    // b_sat: 마감 초과 시 즉시 로컬 폴백 실행
+    assert_eq!(dispatched["b_sat"].source, "local_deadline_fallback");
+    assert_eq!(
+        dispatched["b_sat"].payload,
+        make_expected_payload(GpuBatchKind::GpuNormSatBatch, 200)
+    );
+}

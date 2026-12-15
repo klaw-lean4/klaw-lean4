@@ -99,6 +99,10 @@ pub fn toolchain_hash(repo_root: Option<&Path>) -> String {
             "lean/lean-toolchain",
             "rust/Cargo.toml",
             "rust/Cargo.lock",
+            "rust/klaw-gpu/Cargo.toml",
+            "rust/klaw-gpu/shaders/earley.wgsl",
+            "rust/klaw-gpu/shaders/cyk.wgsl",
+            "rust/klaw-gpu/shaders/norm_sat.wgsl",
             "ksem/ksem.py",
             "ksem/klawc.py",
         ] {
