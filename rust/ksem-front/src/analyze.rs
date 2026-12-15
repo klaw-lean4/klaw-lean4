@@ -497,25 +497,40 @@ fn analyze_clause_with(clause: &str, nouns: &HashSet<String>) -> (bool, V) {
             if ok_item {
                 if let V::Dict(ref mut kvs) = res_item {
                     let mut item_ir = None;
-                    for (k, v) in kvs.iter() {
-                        if k == "ir" {
-                            item_ir = Some(v.clone());
+                    let mut item_readings = None;
+                    let mut item_alt = None;
+                    let mut item_trunc = false;
+                    for (k, v) in std::mem::take(kvs) {
+                        match k.as_str() {
+                            "ir" => item_ir = Some(v),
+                            "readings" => item_readings = Some(v),
+                            "alt" => item_alt = Some(v),
+                            "readings_truncated" => item_trunc = matches!(v, V::Bool(true)),
+                            _ => {}
                         }
                     }
-                    if let Some(V::List(ir_list)) = item_ir {
-                        let n = ir_list.len().max(1) as i64;
-                        return (
-                            true,
-                            with(
-                                &base,
-                                vec![
-                                    ("rule", V::s("item_clause")),
-                                    ("mod", V::s("ITEM")),
-                                    ("readings", V::i(n)),
-                                    ("ir", V::List(ir_list)),
-                                ],
-                            ),
-                        );
+                    if let Some(ir_v) = item_ir {
+                        let ir_list = match ir_v {
+                            V::List(xs) => xs,
+                            other => vec![other],
+                        };
+                        if !ir_list.is_empty() && ir_list.iter().all(|el| matches!(el, V::Dict(_))) {
+                            let readings = item_readings
+                                .unwrap_or_else(|| V::i(ir_list.len() as i64));
+                            let mut extra = vec![
+                                ("rule", V::s("item_clause")),
+                                ("mod", V::s("ITEM")),
+                                ("readings", readings),
+                                ("ir", V::List(ir_list)),
+                            ];
+                            if let Some(alt_v) = item_alt {
+                                extra.push(("alt", alt_v));
+                            }
+                            if item_trunc {
+                                extra.push(("readings_truncated", V::Bool(true)));
+                            }
+                            return (true, with(&base, extra));
+                        }
                     }
                 }
             }
@@ -1377,8 +1392,26 @@ mod tests {
             assert!(!out.is_empty(), "결과 비어 있음: {sent}");
             for c in &out {
                 assert_eq!(c.get("ok"), Some(&V::Bool(true)), "Round 2 보강 실패: {sent} -> {:?}", c);
+                let Some(V::List(irs)) = c.get("ir") else {
+                    panic!("ir 리스트 누락: {sent} -> {:?}", c);
+                };
+                assert!(!irs.is_empty(), "ir 비어 있음: {sent} -> {:?}", c);
+                assert!(
+                    irs.iter().all(|el| matches!(el, V::Dict(_))),
+                    "item_clause 등 ir 원소는 반드시 Dict여야 함(이중 리스트 금지): {sent} -> {:?}",
+                    irs
+                );
             }
         }
+        // item_clause 경로 단언: rule == "item_clause" 일 때 ir 원소가 Dict이고 readings 가 ir 길이와 정합해야 한다 (#489)
+        let ic_out = analyze_text("당사국 간의 상호 협력에 관한 사항", false);
+        assert_eq!(ic_out.len(), 1);
+        assert_eq!(ic_out[0].get("rule"), Some(&V::s("item_clause")));
+        let Some(V::List(ic_irs)) = ic_out[0].get("ir") else {
+            panic!("item_clause ir 누락: {:?}", ic_out[0]);
+        };
+        assert!(!ic_irs.is_empty() && ic_irs.iter().all(|el| matches!(el, V::Dict(_))));
+        assert_eq!(ic_out[0].get("readings"), Some(&V::i(ic_irs.len() as i64)));
         // 절단 조각('...있', '...한')은 억지로 채우지 않고 실패로 유지한다
         for trunc in [
             "질병관리청장이 인정하는 경우 이를 조정할 수 있",
