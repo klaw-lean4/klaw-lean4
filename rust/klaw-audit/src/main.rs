@@ -39,7 +39,7 @@ fn decode_xml_text(data: &[u8]) -> Result<std::borrow::Cow<'_, str>, String> {
         let u16s = body
             .chunks_exact(2)
             .map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) });
-        let mut out = String::with_capacity(body.len() / 2);
+        let mut out = String::with_capacity(body.len());
         for r in char::decode_utf16(u16s) {
             out.push(r.map_err(|e| format!("utf16: {e}"))?);
         }
@@ -508,5 +508,14 @@ mod tests {
         let bad_c0 = b"<doc>a\x02b</doc>";
         let r_c0 = audit_xml_bytes(bad_c0);
         assert!(r_c0.error.starts_with("xml-invalid:"), "{r_c0:?}");
+
+        // 4) UTF-16 BOM(LE) + 한글 PI 문서도 재할당 없이 정확히 디코딩·집계되어야 한다.
+        let mut utf16_le = vec![0xFFu8, 0xFEu8];
+        for u in "<?pi x?><법령><조문>한글 본문</조문></법령>".encode_utf16() {
+            utf16_le.extend_from_slice(&u.to_le_bytes());
+        }
+        let r_u16 = audit_xml_bytes(&utf16_le);
+        assert!(r_u16.error.is_empty(), "{r_u16:?}");
+        assert_eq!((r_u16.root.as_str(), r_u16.elements, r_u16.chars), ("법령", 2, 5));
     }
 }
