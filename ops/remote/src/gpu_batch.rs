@@ -228,11 +228,22 @@ pub fn unpack_gpu_batch_archive(
 }
 
 fn random_audit_seed() -> Result<u64, String> {
-    let mut f = fs::File::open("/dev/urandom")
-        .map_err(|e| format!("open /dev/urandom for audit seed failed: {e}"))?;
+    use std::sync::{Mutex, OnceLock};
+    static URANDOM: OnceLock<Mutex<fs::File>> = OnceLock::new();
     let mut buf = [0u8; 8];
-    f.read_exact(&mut buf)
-        .map_err(|e| format!("read /dev/urandom for audit seed failed: {e}"))?;
+    if let Some(lock) = URANDOM.get() {
+        let mut f = lock
+            .lock()
+            .map_err(|_| "urandom mutex poisoned".to_string())?;
+        f.read_exact(&mut buf)
+            .map_err(|e| format!("read /dev/urandom for audit seed failed: {e}"))?;
+    } else {
+        let mut f = fs::File::open("/dev/urandom")
+            .map_err(|e| format!("open /dev/urandom for audit seed failed: {e}"))?;
+        f.read_exact(&mut buf)
+            .map_err(|e| format!("read /dev/urandom for audit seed failed: {e}"))?;
+        let _ = URANDOM.set(Mutex::new(f));
+    }
     Ok(u64::from_le_bytes(buf))
 }
 
