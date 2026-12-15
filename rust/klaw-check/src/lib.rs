@@ -357,7 +357,7 @@ fn last_amend_date(a: &ArtIn) -> R<String> {
     for t in parts {
         for m in amend_mark().captures_iter(t) {
             for d in ymd_rx().captures_iter(m.get(1).unwrap().as_str()) {
-                let s = format!("{}{:02}{:02}", &d[1], small_int(&d[2]), small_int(&d[3]));
+                let s = format!("{:04}{:02}{:02}", small_int(&d[1]), small_int(&d[2]), small_int(&d[3]));
                 if s > best {
                     best = s;
                 }
@@ -1943,6 +1943,12 @@ mod tests {
         assert_eq!(digits_only("２０２６-０１-０５"), "20260105");
         assert_eq!(d8_tuple("２０２６０１０５"), Some((2026, 1, 5)));
         assert_eq!(d8_tuple("２０26"), None);
+        // last_amend_date 연도 캡처도 ASCII 4자리로 정규화되어 전각 2010년이 2024년보다 크게 오비교되지 않아야 함
+        let art: ArtIn = serde_json::from_value(serde_json::json!({
+            "code": 1000,
+            "text": "제1조 <개정 ２０１０. 1. 5., 2024. 1. 1.>"
+        })).unwrap();
+        assert_eq!(last_amend_date(&art).unwrap(), "20240101");
     }
     #[test]
     fn detc_patterns_compile() {
