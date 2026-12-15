@@ -122,7 +122,13 @@ fn audit_count(d: &Path) -> Option<i64> {
     let rx = RX.get_or_init(|| {
         Regex::new(r"(?:(\S+\.lean):\d+:\d+:\s*)?axiom audit ok:\s*(\d+)\s*declarations").unwrap()
     });
-    for rel in ["lake.log", "lean/lake.log", "lean/.lake/check.log"] {
+    for rel in [
+        "lake.log",
+        "lean/lake.log",
+        "lean/audit.log",
+        "audit.log",
+        "lean/.lake/check.log",
+    ] {
         let p = d.join(rel);
         if let Ok(txt) = fs::read_to_string(&p) {
             let mut by_file: BTreeMap<String, i64> = BTreeMap::new();
@@ -185,9 +191,15 @@ fn one(d: &Path) -> Map<String, Value> {
     let graded_ok = ["conflicts", "quantity_conflicts", "definition_conflicts"]
         .iter()
         .all(|k| recs.get(k).and_then(|o| o.as_ref()).is_some());
-    if graded_ok {
-        if let Some(faults) = s.as_ref().and_then(|so| so.get("faults")).and_then(Value::as_object) {
-            let mut g: HashMap<String, i64> = HashMap::new();
+    if let Some(faults) = s.as_ref().and_then(|so| so.get("faults")).and_then(Value::as_object) {
+        let mut g: HashMap<String, i64> = HashMap::new();
+        for (k, v) in faults {
+            if let Some(n) = v.as_i64() {
+                let gr = k.split('/').next().unwrap_or("");
+                *g.entry(gr.to_string()).or_insert(0) += n;
+            }
+        }
+        if graded_ok {
             for k in ["conflicts", "quantity_conflicts", "definition_conflicts"] {
                 if let Some(Some(arr)) = recs.get(k) {
                     for r in arr {
@@ -197,14 +209,15 @@ fn one(d: &Path) -> Map<String, Value> {
                     }
                 }
             }
-            for (k, v) in faults {
-                if let Some(n) = v.as_i64() {
-                    let gr = k.split('/').next().unwrap_or("");
-                    *g.entry(gr.to_string()).or_insert(0) += n;
-                }
-            }
             for x in ["A", "B", "C", "M"] {
                 m.insert(format!("grade_{}", x.to_lowercase()), json!(*g.get(x).unwrap_or(&0)));
+            }
+        } else {
+            // --no-sem 등으로 충돌 파일이 없어도 summary.json의 구조 결함 A는 확정된다.
+            // 의미층(coverage.json) 자체를 실행하지 않은 경우 구조 결함 M도 함께 확정한다.
+            m.insert("grade_a".into(), json!(*g.get("A").unwrap_or(&0)));
+            if c.is_none() {
+                m.insert("grade_m".into(), json!(*g.get("M").unwrap_or(&0)));
             }
         }
     }
@@ -524,12 +537,28 @@ pub fn collect(
         .unwrap_or(0);
     let mut metrics = Map::new();
     for (name, dirs) in &corpora {
-        let m = if name == "ordin" && want > dirs.len() {
+        let mut m = if name == "ordin" && want > dirs.len() {
             CORPUS_KEYS.iter().map(|k| ((*k).to_string(), Value::Null)).collect()
         } else {
             let rows: Vec<Map<String, Value>> = dirs.iter().map(|d| one(d)).collect();
             merge(&rows)
         };
+        // 샤드 병합 결과에 최상위 summary.json 이 있으면 비가산 필드(laws/roundtrip)를 병합본에서 보정한다.
+        if dirs.len() > 1 {
+            if let Some(merged_s) = load_obj(&out.join(name).join("summary.json")) {
+                for &k in NOT_ADDITIVE {
+                    if let Some(v) = merged_s.get(k).and_then(Value::as_i64) {
+                        m.insert(k.into(), json!(v));
+                    }
+                }
+            }
+            if m.get("audit_declarations").map_or(true, Value::is_null) {
+                if let Some(ad) = audit_count(&out.join(name)) {
+                    m.insert("audit_declarations".into(), json!(ad));
+                    m.insert("audit_runs".into(), json!(1));
+                }
+            }
+        }
         metrics.insert(name.clone(), Value::Object(m));
     }
 
@@ -825,6 +854,32 @@ mod tests {
             .collect();
         assert_eq!(found.len(), 1);
         assert!(found[0].ends_with("-failure-0123456789ab.json"), "{found:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_preserves_grade_a_and_m_for_no_sem_and_reads_lean_audit_log() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_nosem_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("lean")).unwrap();
+        fs::write(
+            dir.join("summary.json"),
+            r#"{"laws":12,"refs":20,"refs_ok":18,"faults":{"A/danglingArticle":3,"M/danglingAnnex":2}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("lean/audit.log"),
+            "info: KLawC/Refs/R000.lean:10:0: axiom audit ok: 42 declarations\n",
+        )
+        .unwrap();
+
+        let m = one(&dir);
+        assert_eq!(m["grade_a"], 3);
+        assert_eq!(m["grade_m"], 2);
+        assert!(m["grade_b"].is_null());
+        assert!(m["grade_c"].is_null());
+        assert_eq!(m["audit_declarations"], 42);
+        assert_eq!(m["audit_runs"], 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }
