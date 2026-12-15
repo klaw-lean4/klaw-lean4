@@ -1793,7 +1793,7 @@ pub fn execute(
             "klaw-queue: 경고: user systemd bus({})에 연결할 수 없어 cgroup scope 없이 직접 실행합니다 (계정에 loginctl enable-linger 필요)",
             bus
         );
-        let mut c = Command::new(&cmd[0]);
+        let mut c = Command::new(cmd.first().map(|s| s.as_str()).unwrap_or(""));
         if cmd.len() > 1 {
             c.args(&cmd[1..]);
         }
