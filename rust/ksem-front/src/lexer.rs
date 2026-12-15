@@ -396,6 +396,7 @@ pub static PRED_RX: LazyLock<Vec<PredRule>> = LazyLock::new(|| {
         ("decl_nom", format!(r"{VG}(?:함|됨|임|있음|없음|같음|다름|않음|받음|따름|았음|었음|였음|음)$"), "DECL"),
         ("case_example", format!(r"{VG}(?:고\s*한|한|인|된|본|인정한|판단한|부정한|취소한|기각한|각하한|파기한|선고한|결정한|의결한)\s*(?:재결\s*)?(?:사례|예)$"), "DECL"),
         ("judg_nom", r"(?P<v>)(?:무죄|유죄|공소기각|면소|선고유예|집행유예|형의\s*면제|판결(?:\s*및\s*가집행선고)?|가집행선고)$".into(), "DECL"),
+        ("decl_haedang", format!(r"{VG}해당$"), "DECL"),
         ("obl_thing_nom", format!(r"{VG}(?:할|될|볼|줄|둘|있을|없을|받을|않을|말|을|를)\s*것$"), "OBL"),
     ];
     rules.into_iter().map(|(n, rx, m)| PredRule { name: n, rx: re(&format!(r"\s*{rx}")), mode: m }).collect()
@@ -447,7 +448,8 @@ pub fn lex_pred(clause: &str) -> Option<Pred> {
             || c.ends_with("면소")
             || c.ends_with("선고유예")
             || c.ends_with("집행유예")
-            || c.ends_with("면제"))
+            || c.ends_with("면제")
+            || c.ends_with("해당"))
     {
         return None;
     }
