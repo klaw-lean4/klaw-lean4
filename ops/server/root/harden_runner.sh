@@ -80,10 +80,27 @@ LockPersonality=yes
           echo "Environment=PATH=$home/.elan/bin:$home/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
         } > "$dropdir/60-elan-path.conf"
       fi
+      # #472 runner 계정의 user@.service 가 oomd 50% 오폭으로 죽거나 D-Bus 가 끊어지지 않도록 보호한다.
+      install -d /etc/systemd/system/user@.service.d
+      cat > /etc/systemd/system/user@.service.d/50-klaw-user-manager.conf <<'EOF'
+[Service]
+ManagedOOMMemoryPressure=auto
+Restart=on-failure
+RestartSec=2s
+EOF
     fi
   fi
 
   systemctl daemon-reload
+  if [ "$UNINSTALL" != 1 ] && [ "$DRY" != 1 ] && [ -n "$user" ]; then
+    if [ "$(loginctl show-user "$user" -p Linger --value 2>/dev/null || echo no)" = yes ]; then
+      ruid=$(id -u "$user" 2>/dev/null || true)
+      if [ -n "$ruid" ] && ! systemctl is-active --quiet "user@${ruid}.service"; then
+        systemctl reset-failed "user@${ruid}.service" || true
+        systemctl start "user@${ruid}.service" || true
+      fi
+    fi
+  fi
   if [ "$RESTART" = 1 ]; then
     if pgrep -u "${user:-root}" -f 'Runner.Worker' >/dev/null; then
       echo "runner 가 작업을 돌리는 중이라 다시 띄우지 않습니다. 제한은 작업이 끝난 뒤 다시 돌리면 걸립니다."
