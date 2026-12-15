@@ -1526,6 +1526,7 @@ mod tests {
     fn mk_head(id: &str, name: &str, org: &str, codes: &[i64]) -> LawHead {
         LawHead {
             id: id.into(),
+            kind: String::new(),
             name: name.into(),
             org: org.into(),
             context: false,
