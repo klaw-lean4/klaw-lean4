@@ -1699,6 +1699,11 @@ pub fn slice_props(q: &Queue, weight: Option<u32>) {
 }
 
 fn ensure_user_bus(xdg_runtime_dir: &str) -> Result<(), String> {
+    if let Ok(addr) = std::env::var("DBUS_SESSION_BUS_ADDRESS") {
+        if !addr.is_empty() && addr != format!("unix:path={}/bus", xdg_runtime_dir) {
+            return Ok(());
+        }
+    }
     let default_xdg = format!("/run/user/{}", current_uid());
     if xdg_runtime_dir != default_xdg {
         return Ok(());

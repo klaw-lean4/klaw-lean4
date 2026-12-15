@@ -93,7 +93,7 @@ EOF
 
   systemctl daemon-reload
   if [ "$UNINSTALL" != 1 ] && [ "$DRY" != 1 ] && [ -n "$user" ]; then
-    if [ "$(loginctl show-user "$user" -p Linger --value 2>/dev/null || echo no)" = yes ]; then
+    if [ -f "/var/lib/systemd/linger/$user" ]; then
       ruid=$(id -u "$user" 2>/dev/null || true)
       if [ -n "$ruid" ] && ! systemctl is-active --quiet "user@${ruid}.service"; then
         systemctl reset-failed "user@${ruid}.service" || true
