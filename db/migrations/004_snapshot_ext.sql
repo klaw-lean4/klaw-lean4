@@ -74,7 +74,7 @@ BEGIN
     UPDATE snap_catalog
     SET serial_key = CASE
       WHEN octet_length(serial) <= 256 THEN serial
-      ELSE left(serial, 128) || '#md5:' || md5(serial)
+      ELSE left(serial, 32) || '#sha256:' || encode(sha256(convert_to(serial, 'UTF8')), 'hex')
     END;
     ALTER TABLE snap_catalog ALTER COLUMN serial_key SET NOT NULL;
     ALTER TABLE snap_catalog DROP CONSTRAINT IF EXISTS snap_catalog_pkey;

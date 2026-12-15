@@ -328,17 +328,19 @@ fn sha256_hex(bytes: &[u8]) -> String {
     s
 }
 
-/// PostgreSQL B-tree 인덱스 키 상한(2,704 B) 초과를 원천 차단하기 위해
-/// 256 B 이하 키는 원문 그대로 사용하고, 초과 키는 UTF-8 경계 앞 128 B + `#sha256:<64-hex>`(최대 200 B)로 축약한다.
+/// PostgreSQL B-tree 인덱스 키 상한(2,704 B) 초과를 원천 차단하고 SQL 백필(`004_snapshot_ext.sql`)과
+/// 100% 동일한 결과를 보장하기 위해, 256 B 이하 키는 원문 그대로 사용하고 초과 키는
+/// 앞 32 글자(`left(serial, 32)`, 최대 128 B) + `#sha256:<64-hex>`(최대 200 B)로 축약한다.
 pub fn bounded_btree_key(raw: &str) -> String {
     const MAX_BTREE_KEY_BYTES: usize = 256;
     if raw.len() <= MAX_BTREE_KEY_BYTES {
         return raw.to_string();
     }
-    let mut end = 128.min(raw.len());
-    while end > 0 && !raw.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = raw
+        .char_indices()
+        .nth(32)
+        .map(|(idx, _)| idx)
+        .unwrap_or(raw.len());
     format!("{}#sha256:{}", &raw[..end], sha256_hex(raw.as_bytes()))
 }
 
@@ -2356,6 +2358,16 @@ mod tests {
         let ka = bounded_btree_key(&long_a);
         let kb = bounded_btree_key(&long_b);
         assert!(ka.len() <= 256 && kb.len() <= 256 && ka != kb);
+
+        // 한글 멀티바이트(>256B)에서도 SQL left(serial, 32) || '#sha256:' || encode(sha256(convert_to(..., 'UTF8')), 'hex') 와 100% 일치
+        let ko_long = "가나다라마바사아자차".repeat(30); // 300자, 900B
+        let ko_key = bounded_btree_key(&ko_long);
+        assert_eq!(ko_key.chars().take(32).collect::<String>(), "가나다라마바사아자차가나다라마바사아자차가나다라마바사아자차가나");
+        assert_eq!(
+            ko_key,
+            format!("{}#sha256:{}", "가나다라마바사아자차가나다라마바사아자차가나다라마바사아자차가나", sha256_hex(ko_long.as_bytes()))
+        );
+        assert!(ko_key.len() <= 200);
 
         fs::create_dir_all(snap.join("lstrm")).unwrap();
         fs::write(
