@@ -982,6 +982,14 @@ fn level_of(kind: &str, name: &str) -> i64 {
     if r_code.is_match(kind) {
         return if kind == "C0001" { 5 } else { 6 };
     }
+    let kt = kind.trim();
+    if matches!(kt, "학칙" | "학교규정" | "학교규칙" | "규정" | "내규" | "세칙" | "요령")
+        || kt.starts_with("학교")
+        || kt.contains("공단")
+        || kt.contains("공공기관")
+    {
+        return 4;
+    }
     const LEVELS: &[(&str, i64)] = &[
         ("중앙선거관리위원회규칙", 3),
         ("헌법재판소규칙", 3),

@@ -680,7 +680,10 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
     let info = Some(info.unwrap_or(root));
     let mut org = first(info, &["지자체기관명"], true);
     if org.is_empty() && !is_tag(&root, "법령") {
-        org = first(Some(root), &["지자체기관명"], !has_info || !info_tag_is_basic);
+        org = first(info, &["소관부처명"], true);
+    }
+    if org.is_empty() && !is_tag(&root, "법령") {
+        org = first(Some(root), &["지자체기관명", "소관부처명"], !has_info || !info_tag_is_basic);
     }
     let or_root = |tags: &[&str]| {
         let v = first(info, tags, true);
@@ -1513,5 +1516,33 @@ mod json_tests {
         assert_eq!(parsed.base_date, "20100101");
         assert_eq!(parsed.addendum_date, "20240101");
         assert!(parsed.eff_clause.is_some());
+    }
+
+    #[test]
+    fn admrul_extracts_ministry_or_school_org_while_statute_keeps_empty_org() {
+        let school_xml = r#"<AdmRulService>
+            <행정규칙기본정보>
+                <행정규칙ID>2100997</행정규칙ID>
+                <행정규칙명>학위수여 규정</행정규칙명>
+                <행정규칙종류>학교규정</행정규칙종류>
+                <발령일자>20251219</발령일자>
+                <소관부처명>서울대학교</소관부처명>
+            </행정규칙기본정보>
+            <조문내용>제1조(목적) 이 규정은 학위수여 기준을 정함을 목적으로 한다.</조문내용>
+        </AdmRulService>"#;
+        let school = super::parse_law_bytes("1.xml", school_xml.as_bytes(), false, None, false).unwrap();
+        assert_eq!(school.org, "서울대학교");
+
+        let law_xml = r#"<법령>
+            <기본정보>
+                <법령ID>001234</법령ID>
+                <법령명_한글>시험법</법령명_한글>
+                <법종구분>법률</법종구분>
+                <시행일자>20250101</시행일자>
+                <소관부처명>법무부</소관부처명>
+            </기본정보>
+        </법령>"#;
+        let law = super::parse_law_bytes("2.xml", law_xml.as_bytes(), false, None, false).unwrap();
+        assert_eq!(law.org, "");
     }
 }

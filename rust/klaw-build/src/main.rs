@@ -1285,6 +1285,12 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             #[serde(default)]
             id: Value,
             #[serde(default)]
+            doc: Option<String>,
+            #[serde(default)]
+            org: Option<String>,
+            #[serde(default)]
+            name: Option<String>,
+            #[serde(default)]
             kind: Option<String>,
             #[serde(default)]
             effective: Option<String>,
@@ -1299,7 +1305,15 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             }
             let raw_id = id_str(&meta.id);
             let kind = meta.kind.as_deref().unwrap_or("").trim().to_string();
-            let dkey = dedup_key_parts(&raw_id, &kind);
+            let doc_k = meta.doc.as_deref().unwrap_or(&b.a.doc);
+            let ekey = edition_dedup_key_parts(
+                &raw_id,
+                &kind,
+                doc_k,
+                meta.org.as_deref().unwrap_or(""),
+                meta.name.as_deref().unwrap_or(""),
+                i < raw_len,
+            );
             surviving_kinds.entry(raw_id).or_default().insert(kind);
             if b.a.latest_mst {
                 let prom = meta.eff_clause.and_then(|ec| ec.prom);
@@ -1310,10 +1324,10 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                     f,
                     &date,
                 );
-                match best_by_key.get(&dkey) {
+                match best_by_key.get(&ekey) {
                     Some((_, prev_rank)) if prev_rank >= &rank => {}
                     _ => {
-                        best_by_key.insert(dkey, (i, rank));
+                        best_by_key.insert(ekey, (i, rank));
                     }
                 }
             }
@@ -1360,14 +1374,15 @@ fn stage_parse(b: &mut Build) -> R<bool> {
         if truthy(Some(&idv)) {
             let raw_id = id_str(&idv);
             let dkey = dedup_key(&law);
-            if let Some((best_i, best_rank)) = best_by_key.get(&dkey) {
+            let ekey = edition_dedup_key(&law, &b.a.doc, i < raw_len);
+            if let Some((best_i, best_rank)) = best_by_key.get(&ekey) {
                 if *best_i != i {
                     let chosen = &all_files[*best_i];
                     let my_rank = edition_rank(&law, f, i < raw_len, &date);
                     if b.a.latest_mst && (&my_rank.2, &my_rank.3, my_rank.4) != (&best_rank.2, &best_rank.3, best_rank.4) {
-                        b.superseded.push(format!("{f}: {dkey} 구판 제외 (최신 판본 {chosen} 채택)"));
+                        b.superseded.push(format!("{f}: {ekey} 구판 제외 (최신 판본 {chosen} 채택)"));
                     } else {
-                        b.dup.push(format!("{f}: 법령ID {dkey} 중복 ({chosen} 를 쓴다)"));
+                        b.dup.push(format!("{f}: 법령ID {ekey} 중복 ({chosen} 를 쓴다)"));
                     }
                     continue;
                 }
@@ -2747,6 +2762,38 @@ fn dedup_key(law: &Value) -> String {
     let id = id_str(&law["id"]);
     let kind = law.get("kind").and_then(|x| x.as_str()).unwrap_or("");
     dedup_key_parts(&id, kind)
+}
+
+/// `school`·`public`·`pi` 는 개정판마다 다른 `<행정규칙ID>`가 부여되므로 `(doc, norm(org), norm(name))` 기준으로 최신 발령본을 고른다 (#495).
+fn edition_dedup_key_parts(
+    raw_id: &str,
+    kind: &str,
+    doc: &str,
+    org: &str,
+    name: &str,
+    is_raw: bool,
+) -> String {
+    if is_raw && matches!(doc.trim(), "school" | "public" | "pi") {
+        let o = klaw_xml::py::norm(org);
+        let n = klaw_xml::py::norm(name);
+        if !o.is_empty() && !n.is_empty() {
+            return format!("org_name:{}:{o}:{n}", doc.trim());
+        }
+    }
+    dedup_key_parts(raw_id, kind)
+}
+
+fn edition_dedup_key(law: &Value, fallback_doc: &str, is_raw: bool) -> String {
+    let id = id_str(&law["id"]);
+    let kind = law.get("kind").and_then(|x| x.as_str()).unwrap_or("");
+    let doc = law
+        .get("doc")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_doc);
+    let org = law.get("org").and_then(|x| x.as_str()).unwrap_or("");
+    let name = law.get("name").and_then(|x| x.as_str()).unwrap_or("");
+    edition_dedup_key_parts(&id, kind, doc, org, name, is_raw)
 }
 
 /// 동일 `raw_id` 에 서로 다른 `kind` 가 충돌할 때 기본 `id` 유지 우선순위 (#410).
@@ -4495,6 +4542,15 @@ mod tests {
             edition_rank(&old_law, "/a/200002.xml", true, "")
                 > edition_rank(&old_law, "/a/200001.xml", true, "")
         );
+
+        // school/public/pi: 서로 다른 행정규칙ID 여도 같은 (org, name)이면 한 키로 묶이고, 다른 기관이면 분리된다 (#495)
+        let s_old = json!({"id": "SCHOOL_101", "doc": "school", "org": "서울과학기술대학교", "name": "사무분장 규정", "kind": "학교규정", "effective": "20220301"});
+        let s_new = json!({"id": "SCHOOL_205", "doc": "school", "org": "서울과학기술대학교", "name": "사무분장규정", "kind": "학교규정", "effective": "20250301"});
+        let s_other_org = json!({"id": "SCHOOL_309", "doc": "school", "org": "전남대학교", "name": "사무분장 규정", "kind": "학교규정", "effective": "20240301"});
+        assert_eq!(edition_dedup_key(&s_old, "school", true), edition_dedup_key(&s_new, "school", true));
+        assert_ne!(edition_dedup_key(&s_old, "school", true), edition_dedup_key(&s_other_org, "school", true));
+        // 문맥(is_raw == false) 법령은 기존 (kind, id) 키를 유지한다
+        assert_eq!(edition_dedup_key(&old_law, "school", false), "법률:001234");
     }
 
     #[test]
