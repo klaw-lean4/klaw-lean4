@@ -24,4 +24,4 @@ if [ "$has_targets_flag" = "false" ] && [ -n "${KLAW_FETCH_TARGETS:-}" ]; then
   fi
 fi
 
-exec bash "$here/fetch_all_rs.sh" "${extra[@]}" "$@"
+exec bash "$here/fetch_all_rs.sh" ${extra[@]+"${extra[@]}"} "$@"
