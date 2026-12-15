@@ -792,27 +792,39 @@ mod tests {
     }
 
     #[test]
-    fn fail_command_handles_short_commit_without_panic() {
+    fn fail_command_handles_short_and_full_commit_without_panic() {
         let dir = std::env::temp_dir().join(format!("klaw_ir_short_commit_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let rc = run(&[
+        let rc_short = run(&[
             "fail".into(),
             "--commit".into(),
             "abc1234".into(),
-            "--snap".into(),
+            "--snap-date".into(),
             "20261214".into(),
             "--to".into(),
             dir.display().to_string(),
         ]);
-        assert_eq!(rc, 0);
+        assert_eq!(rc_short, 2);
+
+        let full = "0123456789abcdef0123456789abcdef01234567";
+        let rc_ok = run(&[
+            "fail".into(),
+            "--commit".into(),
+            full.into(),
+            "--snap-date".into(),
+            "20261214".into(),
+            "--to".into(),
+            dir.display().to_string(),
+        ]);
+        assert_eq!(rc_ok, 0);
         let found: Vec<_> = fs::read_dir(&dir)
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().to_string())
             .collect();
         assert_eq!(found.len(), 1);
-        assert!(found[0].ends_with("-failure-abc1234.json"), "{found:?}");
+        assert!(found[0].ends_with("-failure-0123456789ab.json"), "{found:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 }
