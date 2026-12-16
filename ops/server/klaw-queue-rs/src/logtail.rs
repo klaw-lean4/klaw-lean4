@@ -316,7 +316,7 @@ fn find_open_secret(bytes: &[u8]) -> Option<(usize, usize)> {
                 j += 1;
             }
             if j == len {
-                consider(&mut best, i, j);
+                consider(&mut best, i, (after + 1).min(len));
             } else if j > after && bytes[j] != b'"' && bytes[j] != b'\'' {
                 let mut k = j;
                 while k < len
@@ -327,7 +327,7 @@ fn find_open_secret(bytes: &[u8]) -> Option<(usize, usize)> {
                     k += 1;
                 }
                 if k == len {
-                    consider(&mut best, i, j);
+                    consider(&mut best, i, (after + 1).min(len));
                 }
             }
         }
@@ -593,10 +593,15 @@ impl TailRing {
                             let (flushed, keep) = match find_open_secret(partial) {
                                 // 비밀이 버퍼 첫 자리부터 시작해 통째로 이어지는 경우:
                                 // 지금까지를 마스킹해 내보내고, 접두부만 남겨 다음 조각도 이어서 마스킹한다.
+                                // 접두부가 버퍼 절반 이상이면 메모리 상한을 지키기 위해 비운다.
                                 Some((0, keep_end)) => {
                                     let s = String::from_utf8_lossy(partial).into_owned();
-                                    let keep = partial[..keep_end.min(partial.len())].to_vec();
-                                    (s, Some(keep))
+                                    let keep = if keep_end > 0 && keep_end < MAX_PARTIAL_BYTES / 2 {
+                                        Some(partial[..keep_end].to_vec())
+                                    } else {
+                                        None
+                                    };
+                                    (s, keep)
                                 }
                                 // 경계가 비밀 패턴 안에 걸치면 패턴 시작 전까지만 방출하고
                                 // 꼬리를 다음 조각으로 넘긴다.
@@ -902,9 +907,9 @@ mod tests {
             ("{'oc':'single_quoted_secret'}", "single_quoted_secret"),
             ("prefix oc=mixedCaseSecret suffix", "mixedCaseSecret"),
         ];
-        for (line, secret) in cases {
+        for (line, needle) in cases {
             let got = sanitize_log_line(line, 180);
-            assert!(!got.contains(secret), "leaked {secret}: {got}");
+            assert!(!got.contains(needle), "leaked masked oc value: {got}");
             assert!(got.contains("[REDACTED]"), "not redacted: {got}");
         }
         // 경계가 아닌 단어 안의 oc는 건드리지 않는다
@@ -1034,5 +1039,18 @@ mod tests {
         assert!(tail[0].starts_with("LINE_00_"), "tail[0]={}", tail[0]);
         assert!(tail[15].starts_with("LINE_15_"), "tail[15]={}", tail[15]);
         let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn test_forced_flush_bounds_partial_memory_on_long_bearer_whitespace() {
+        let mut raw = String::from("Bearer");
+        raw.push_str(&" ".repeat(MAX_PARTIAL_BYTES * 2));
+        raw.push_str("long_ws_token_ABCDEFGHIJKLMNOP\n");
+        let mut ring = TailRing::new(5, 180);
+        ring.push_bytes(false, raw.as_bytes());
+        assert!(ring.partial_out.len() < MAX_PARTIAL_BYTES);
+        let all = ring.snapshot().join("\n");
+        assert!(!all.contains("ABCDEFGHIJKLMNOP"), "leaked: {all}");
+        assert!(all.contains("Bearer [REDACTED]"), "not redacted: {all}");
     }
 }
