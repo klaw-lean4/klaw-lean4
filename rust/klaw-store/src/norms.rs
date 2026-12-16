@@ -18,7 +18,7 @@
 //! `Eager` 모드는 예전 동작(기동 시 전량 파싱)을 그대로 남겨 A/B 측정·되돌리기에 쓴다.
 
 use crate::ingest::StoredNorm;
-use crate::norms_idx::NormIndex;
+use crate::norms_idx::NormIndexMap;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
@@ -102,6 +102,26 @@ impl NormIndexSource {
     }
 }
 
+/// 법령별 규범 스팬을 찾는 색인 백킹.
+///
+/// 스캔 경로는 `law_id -> [(offset, len)]` 맵을 힙에 두고(`Decoded`), 세대 색인
+/// 아티팩트(`norms.v{N}.idx`)를 쓴 경로는 파일을 매핑한 채 이분 탐색한다(`Mapped`, 로드맵 S3).
+/// 어느 쪽이든 `get_law` 가 돌려주는 레코드와 파일 순서는 같다.
+#[derive(Debug)]
+enum NormIndexBacking {
+    Decoded(BTreeMap<String, Vec<(u64, u32)>>),
+    Mapped(NormIndexMap),
+}
+
+impl NormIndexBacking {
+    fn law_count(&self) -> usize {
+        match self {
+            Self::Decoded(map) => map.len(),
+            Self::Mapped(m) => m.law_count(),
+        }
+    }
+}
+
 /// 규범 파일 지연 적재기.
 #[derive(Debug)]
 pub struct NormStore {
@@ -109,7 +129,7 @@ pub struct NormStore {
     /// 색인을 만든 뒤 계속 열어 두는 세대 파일. 조회마다 `File::open` 을 반복하지 않는다.
     file: File,
     /// `law_id` → 그 법령 규범 줄들의 (파일 오프셋, 길이). 파일 순서를 그대로 보존한다.
-    index: BTreeMap<String, Vec<(u64, u32)>>,
+    index: NormIndexBacking,
     total_count: usize,
     limits: NormCacheLimits,
     cache: Mutex<CacheState>,
@@ -177,7 +197,7 @@ impl NormStore {
         Ok(Self {
             path: path.to_path_buf(),
             file: File::open(path).map_err(|e| format!("{}: {e}", path.display()))?,
-            index,
+            index: NormIndexBacking::Decoded(index),
             total_count,
             limits,
             cache: Mutex::new(CacheState::default()),
@@ -197,6 +217,32 @@ impl NormStore {
         expected_norms_sha256: Option<&str>,
         limits: NormCacheLimits,
     ) -> Result<Self, String> {
+        Self::open_indexed_impl(path, index_path, expected_norms_sha256, limits, true)
+    }
+
+    /// [`Self::open_indexed`] 의 얕은 변형(로드맵 S3).
+    ///
+    /// 스토어 열기 검증을 이미 통과한 뒤에만 쓴다: 전체 검증(`verify_store_artifacts`)은
+    /// `NormIndex::open` 으로 색인 구조를 전수 확인했고, 빠른 검증은 세대 지문이 이 파일의
+    /// 바이트 동일성을 고정했다. 그래서 색인을 매핑만 하고 엔트리·스팬 전수 검증은 건너뛰어
+    /// 파일 전체(합성 60k 에서 8.8MB)를 페이지 폴트하지 않는다. 헤더·길이 바인딩 확인과
+    /// 손상 시 스캔 폴백은 그대로이며, 조회가 읽은 항목의 경계·범위도 조회 시점에 확인한다.
+    pub fn open_indexed_shallow(
+        path: &Path,
+        index_path: Option<&Path>,
+        expected_norms_sha256: Option<&str>,
+        limits: NormCacheLimits,
+    ) -> Result<Self, String> {
+        Self::open_indexed_impl(path, index_path, expected_norms_sha256, limits, false)
+    }
+
+    fn open_indexed_impl(
+        path: &Path,
+        index_path: Option<&Path>,
+        expected_norms_sha256: Option<&str>,
+        limits: NormCacheLimits,
+        check_structure: bool,
+    ) -> Result<Self, String> {
         let Some(idx_path) = index_path else {
             return Self::open(path, limits);
         };
@@ -204,7 +250,12 @@ impl NormStore {
             Ok(m) => m.len(),
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
-        let note = match NormIndex::open(idx_path) {
+        let opened_idx = if check_structure {
+            NormIndexMap::open(idx_path)
+        } else {
+            NormIndexMap::open_shallow(idx_path)
+        };
+        let note = match opened_idx {
             Ok(idx) => {
                 let sha_mismatch = expected_norms_sha256
                     .filter(|want| !want.trim().is_empty())
@@ -222,12 +273,11 @@ impl NormStore {
                     ))
                 } else {
                     let total = idx.doc_count();
-                    let index = idx.into_index();
                     return Ok(Self {
                         path: path.to_path_buf(),
                         file: File::open(path)
                             .map_err(|e| format!("{}: {e}", path.display()))?,
-                        index,
+                        index: NormIndexBacking::Mapped(idx),
                         total_count: total,
                         limits,
                         cache: Mutex::new(CacheState::default()),
@@ -259,7 +309,7 @@ impl NormStore {
     }
 
     pub fn law_count(&self) -> usize {
-        self.index.len()
+        self.index.law_count()
     }
 
     /// 색인이 잡은 규범 파일 경로.
@@ -278,9 +328,7 @@ impl NormStore {
     /// 캐시에 있으면 그대로 돌려주고, 없으면 그 법령의 줄만 파일에서 읽어 파싱한 뒤
     /// 상한에 맞춰 오래된 항목을 버린다.
     pub fn get_law(&self, law_id: &str) -> Result<Option<Arc<Vec<StoredNorm>>>, String> {
-        let Some(ranges) = self.index.get(law_id) else {
-            return Ok(None);
-        };
+        // 캐시에 있으면 색인 모양과 무관하게 그대로 돌려준다(있는 법령만 캐시에 들어간다).
         {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(hit) = cache.entries.get(law_id).cloned() {
@@ -288,7 +336,20 @@ impl NormStore {
                 return Ok(Some(hit));
             }
         }
-        let parsed = Arc::new(self.read_ranges(ranges)?);
+        // 캐시 미스에서만 스팬 목록을 만든다(법령당 평균 수 개). 매핑 색인은 파일을
+        // 디코드하지 않고 이분 탐색으로 그 법령의 스팬 구간만 읽는다.
+        let ranges: Vec<(u64, u32)> = match &self.index {
+            NormIndexBacking::Decoded(map) => match map.get(law_id) {
+                Some(r) => r.clone(),
+                None => return Ok(None),
+            },
+            NormIndexBacking::Mapped(m) => match m.lookup_spans(law_id) {
+                Ok(Some(r)) => r,
+                Ok(None) => return Ok(None),
+                Err(e) => return Err(e),
+            },
+        };
+        let parsed = Arc::new(self.read_ranges(&ranges)?);
         let bytes: usize = parsed
             .iter()
             .map(|n| {
@@ -698,5 +759,60 @@ mod tests {
         // 색인 경로가 없으면 스캔한다.
         let fb3 = NormStore::open_indexed(&path, None, Some(&sha), NormCacheLimits::default()).unwrap();
         assert_eq!(fb3.index_source(), NormIndexSource::Scan);
+    }
+
+    /// S3: 매핑 색인(NormIndexMap)이 구조 불변식을 어기는 색인 파일을 거부하면
+    /// NormStore 는 조용히 넘기지 않고 스캔으로 되돌아가며 사유를 남긴다.
+    #[test]
+    fn mapped_index_rejects_structurally_corrupt_artifact_and_falls_back_to_scan() {
+        let mut lines = Vec::new();
+        for law in 0..3 {
+            for idx in 0..2 {
+                lines.push(norm_line(
+                    &format!("law:{law:02}"),
+                    law * 10 + idx,
+                    &format!("본문 {law}-{idx}"),
+                ));
+            }
+        }
+        let path = temp_norms("nidx_map_corrupt", &lines);
+        let mut b = NormIndexBuilder::new();
+        let mut offset = 0u64;
+        for line in &lines {
+            let len = line.len() as u32 + 1;
+            let law_id = law_id_from_line(line.as_bytes()).unwrap().to_string();
+            b.add_line(&law_id, offset, len).unwrap();
+            offset += len as u64;
+        }
+        let sha = "a7".repeat(32);
+        let (idx_name, _) = b
+            .write_to_store(path.parent().unwrap(), "v1", offset, &sha)
+            .unwrap();
+        let idx_path = path.parent().unwrap().join(idx_name);
+
+        // 정상 색인은 매핑 경로로 열리고 스캔과 같은 레코드를 준다.
+        let scan = NormStore::open(&path, NormCacheLimits::default()).unwrap();
+        let good = NormStore::open_indexed(&path, Some(&idx_path), Some(&sha), NormCacheLimits::default()).unwrap();
+        assert_eq!(good.index_source(), NormIndexSource::Artifact);
+        for law in 0..3 {
+            let lid = format!("law:{law:02}");
+            assert_eq!(good.get_law(&lid).unwrap(), scan.get_law(&lid).unwrap());
+        }
+
+        // 법령 항목 두 개를 맞바꿔 law_id 오름차순을 깨뜨린다(파일 길이·헤더·해시는 그대로).
+        let mut bytes = std::fs::read(&idx_path).unwrap();
+        let (a, b2) = (64usize, 64 + 16);
+        for k in 0..16 {
+            bytes.swap(a + k, b2 + k);
+        }
+        std::fs::write(&idx_path, &bytes).unwrap();
+        let fb = NormStore::open_indexed(&path, Some(&idx_path), Some(&sha), NormCacheLimits::default()).unwrap();
+        assert_eq!(fb.index_source(), NormIndexSource::Scan, "손상 색인을 매핑 경로로 받아들였다");
+        assert!(fb.index_note().is_some(), "되돌아간 사유가 없다");
+        assert_eq!(fb.total_count(), scan.total_count());
+        for law in 0..3 {
+            let lid = format!("law:{law:02}");
+            assert_eq!(fb.get_law(&lid).unwrap(), scan.get_law(&lid).unwrap());
+        }
     }
 }
