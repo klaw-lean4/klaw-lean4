@@ -108,11 +108,15 @@ fn absolutize(path: &Path) -> std::io::Result<PathBuf> {
     std::path::absolute(path)
 }
 
+fn temp_pdf_path(out_dir: &Path, lang: &str) -> PathBuf {
+    out_dir.join(format!(".tmp-{}-klaw-guide-{lang}.pdf", std::process::id()))
+}
+
 fn verify_pdf_output(pdf: &Path) -> Result<(), String> {
     let meta = fs::metadata(pdf)
         .map_err(|e| format!("PDF 출력이 생성되지 않음 ({}): {e}", pdf.display()))?;
-    if !meta.is_file() || meta.len() == 0 {
-        return Err(format!("PDF 출력이 비어 있음: {}", pdf.display()));
+    if !meta.is_file() || meta.len() < 5 {
+        return Err(format!("PDF 출력이 너무 작거나 비어 있음: {}", pdf.display()));
     }
     let mut header = [0u8; 5];
     let mut file = fs::File::open(pdf)
@@ -379,7 +383,7 @@ fn build_one(root: &Path, lang: &str, fonts: &Fonts, out_dir: &Path, md_only: bo
     let _ = fs::write(&metafile, serde_json::to_string(&meta).unwrap());
 
     let pdf = out_dir.join(format!("klaw-guide-{lang}.pdf"));
-    let tmp_pdf = out_dir.join(format!(".klaw-guide-{lang}.pdf.tmp-{}", std::process::id()));
+    let tmp_pdf = temp_pdf_path(out_dir, lang);
     if tmp_pdf.exists() {
         if let Err(e) = fs::remove_file(&tmp_pdf) {
             eprintln!("임시 PDF 제거 실패: {e}");
@@ -422,9 +426,13 @@ fn build_one(root: &Path, lang: &str, fonts: &Fonts, out_dir: &Path, md_only: bo
     let _ = fs::remove_dir_all(&td);
     match status {
         Ok(s) if s.success() => {}
-        Ok(s) => return s.code().unwrap_or(1),
+        Ok(s) => {
+            let _ = fs::remove_file(&tmp_pdf);
+            return s.code().unwrap_or(1);
+        }
         Err(e) => {
             eprintln!("pandoc 실행 실패: {e}");
+            let _ = fs::remove_file(&tmp_pdf);
             return 1;
         }
     }
@@ -595,8 +603,20 @@ mod tests {
         assert!(verify_pdf_output(&pdf).is_err());
         fs::write(&pdf, "not a pdf\n").unwrap();
         assert!(verify_pdf_output(&pdf).is_err());
+        fs::write(&pdf, "1234").unwrap();
+        assert!(verify_pdf_output(&pdf).is_err());
         fs::write(&pdf, "%PDF-fake\n").unwrap();
         assert!(verify_pdf_output(&pdf).is_ok());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temp_pdf_path_keeps_pdf_extension_for_pandoc() {
+        let tmp = temp_pdf_path(Path::new("/tmp/out"), "ko");
+        assert_eq!(tmp.extension().and_then(|s| s.to_str()), Some("pdf"));
+        assert!(tmp
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| name.starts_with('.')));
     }
 }
