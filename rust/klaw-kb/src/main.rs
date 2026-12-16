@@ -52,12 +52,31 @@ fn load_queries(opts: &BTreeMap<String, String>, cache_dir: &Path) -> Result<Vec
         .unwrap_or(300);
     if let Some(qf) = opts.get("queries") {
         let f = File::open(qf).map_err(|e| format!("질의 파일 열기 실패: {e}"))?;
+        let mut rd = BufReader::new(f);
+        let mut raw = Vec::new();
         let mut qs = Vec::new();
-        for line in BufReader::new(f).lines().map_while(Result::ok) {
+        let mut bad = 0usize;
+        loop {
+            raw.clear();
+            match rd.read_until(b'\n', &mut raw) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(_) => {
+                    bad += 1;
+                    break;
+                }
+            }
+            let Ok(line) = std::str::from_utf8(&raw) else {
+                bad += 1;
+                continue;
+            };
             let t = line.trim();
             if !t.is_empty() && !t.starts_with('#') {
                 qs.push(t.to_string());
             }
+        }
+        if bad > 0 {
+            eprintln!("[klaw-kb] 경고: 질의 파일 손상 줄 {bad}건 건너뜀");
         }
         if max_q > 0 && qs.len() > max_q {
             qs.truncate(max_q);
@@ -104,6 +123,9 @@ fn cmd_fetch(opts: &BTreeMap<String, String>, flags: &[String]) -> Result<(), St
 
     let store = KbStore::open(Path::new(cache_dir))?;
     let queries = load_queries(opts, Path::new(cache_dir))?;
+    if targets.is_empty() || queries.is_empty() {
+        return Err("수집할 타깃 또는 질의어가 비어 있습니다.".to_string());
+    }
     let mut done = if refresh {
         Default::default()
     } else {
@@ -205,12 +227,19 @@ fn cmd_fetch(opts: &BTreeMap<String, String>, flags: &[String]) -> Result<(), St
             }
         }
     }
-    store.write_manifest()?;
+    if ok_calls > 0 || skip_calls > 0 {
+        store.write_manifest()?;
+    }
     println!(
         "[klaw-kb fetch] 완료: 질의 {}개, 타깃 {:?}, 성공 {ok_calls}, 건너뜀 {skip_calls}, 실패 {fail_calls}",
         queries.len(),
         targets
     );
+    if fail_calls > 0 {
+        return Err(format!(
+            "수집 중 실패 {fail_calls}건 발생 (성공 {ok_calls}, 건너뜀 {skip_calls})"
+        ));
+    }
     Ok(())
 }
 
@@ -229,12 +258,22 @@ fn cmd_gate(opts: &BTreeMap<String, String>) -> Result<(), String> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(2);
 
-    fs::create_dir_all(work_dir).map_err(|e| format!("work 디렉터리 생성 실패: {e}"))?;
-    let store = KbStore::open(Path::new(cache_dir))?;
+    let store = KbStore::open_existing(Path::new(cache_dir))?;
     let legal_terms = store.read_lstrm_ai();
     let mut relations = store.read_dlytrm_rlt();
     relations.extend(store.read_lstrm_rlt());
+    if legal_terms.is_empty() && relations.is_empty() {
+        return Err(format!(
+            "캐시에 유효한 용어·연계 데이터가 없습니다: {cache_dir}"
+        ));
+    }
     let failures = load_or_extract_failures(Path::new(build_dir), &store.path("failures.jsonl"))?;
+    if failures.is_empty() {
+        return Err(format!(
+            "추출된 실패 문장이 0건입니다: {build_dir}"
+        ));
+    }
+    fs::create_dir_all(work_dir).map_err(|e| format!("work 디렉터리 생성 실패: {e}"))?;
 
     let (table, verdicts) = run_gate(&legal_terms, &relations, &failures, min_gain);
 
