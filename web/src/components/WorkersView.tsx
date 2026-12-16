@@ -143,6 +143,7 @@ export function WorkersView() {
   const [configBusy, setConfigBusy] = useState(false);
   const [configSavedMsg, setConfigSavedMsg] = useState<string | null>(null);
   const [osTab, setOsTab] = useState<"unix" | "windows">("unix");
+  const [execMode, setExecMode] = useState<"script" | "binary">("script");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   async function refresh() {
@@ -308,6 +309,25 @@ export function WorkersView() {
     `Invoke-RestMethod -Method Post -Uri "${trimmedServerUrl}/v1/workers/heartbeat" -ContentType "application/json" -Body $body`,
     `klaw-remote.exe worker connect ${workerConnectFlags}`,
   ].join("\n");
+
+  const scriptConnectFlags = [
+    `--server "${trimmedServerUrl}"`,
+    `--worker-id "${trimmedWorkerId}"`,
+    `--gpu-backend ${effectiveGpuEnabled ? gpuBackend : "cpu"}`,
+    `--min-idle-vram-mb ${minIdleVramMb}`,
+    `--heartbeat-sec ${heartbeatIntervalSec}`,
+  ].join(" ");
+
+  const unixScriptCommand = `bash scripts/connect-worker.sh ${scriptConnectFlags}`;
+  const windowsScriptCommand = `powershell -ExecutionPolicy Bypass -File scripts\\connect-worker.ps1 ${scriptConnectFlags}`;
+  const displayedCommand =
+    execMode === "script"
+      ? osTab === "unix"
+        ? unixScriptCommand
+        : windowsScriptCommand
+      : osTab === "unix"
+        ? unixCommand
+        : windowsCommand;
 
   function downloadWorkerToml() {
     const blob = new Blob([workerToml + "\n"], { type: "text/plain;charset=utf-8" });
@@ -695,7 +715,31 @@ export function WorkersView() {
                 <Terminal className="w-3.5 h-3.5 text-emerald-400" />
                 원클릭 실행 커맨드 (터미널 붙여넣기)
               </h4>
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <div className="flex items-center rounded border border-slate-800 bg-slate-900 p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setExecMode("script")}
+                    className={`rounded px-2 py-0.5 text-[11px] font-medium ${
+                      execMode === "script"
+                        ? "bg-emerald-600 text-white"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    스크립트 (소스)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setExecMode("binary")}
+                    className={`rounded px-2 py-0.5 text-[11px] font-medium ${
+                      execMode === "binary"
+                        ? "bg-emerald-600 text-white"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    바이너리
+                  </button>
+                </div>
                 <button
                   type="button"
                   onClick={() => setOsTab("unix")}
@@ -720,7 +764,7 @@ export function WorkersView() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => void copyText("cmd", osTab === "unix" ? unixCommand : windowsCommand)}
+                  onClick={() => void copyText("cmd", displayedCommand)}
                   className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
                 >
                   <Copy className="w-3 h-3" />
@@ -729,11 +773,27 @@ export function WorkersView() {
               </div>
             </div>
             <pre className="rounded border border-slate-800 bg-slate-900/90 p-3 text-[11px] font-mono text-emerald-200/90 overflow-x-auto leading-relaxed whitespace-pre-wrap break-all">
-              {osTab === "unix" ? unixCommand : windowsCommand}
+              {displayedCommand}
             </pre>
             <p className="text-[11px] text-slate-400">
-              위 명령은 즉시 하트비트 핑을 전송한 뒤 <span className="font-mono text-slate-300">ops/remote</span>{" "}
-              워커 데몬을 설정된 유휴 VRAM 게이트({minIdleVramMb} MB)와 감사 비율({auditSampleBps} bps)로 기동합니다.
+              {execMode === "script" ? (
+                <>
+                  소스 체크아웃 루트에서{" "}
+                  <span className="font-mono text-slate-300">
+                    {osTab === "unix" ? "scripts/connect-worker.sh" : "scripts\\connect-worker.ps1"}
+                  </span>
+                  를 실행하면 <span className="font-mono text-slate-300">ops/remote</span>를 자동 빌드한 뒤
+                  유휴 VRAM 게이트({minIdleVramMb} MB)로 연결합니다. 내려받은{" "}
+                  <span className="font-mono text-slate-300">worker.toml</span>을 쓰려면{" "}
+                  <span className="font-mono text-slate-300">--config ./worker.toml</span>을 넘기세요.
+                </>
+              ) : (
+                <>
+                  위 명령은 즉시 하트비트 핑을 전송한 뒤{" "}
+                  <span className="font-mono text-slate-300">ops/remote</span> 워커 데몬을 설정된 유휴 VRAM
+                  게이트({minIdleVramMb} MB)와 감사 비율({auditSampleBps} bps)로 기동합니다.
+                </>
+              )}
             </p>
           </div>
         </div>
