@@ -5,9 +5,10 @@ lang: ko
 title: 생성되는 Lean 코드 읽는 법
 summary: klaw가 출력 디렉터리에 만드는 Lean 프로젝트(<out>/lean/KLawC/)의 폴더 구조, 버킷과 샤드, Checks 접두어, check_symbols.json, 공리 감사 방식을 설명합니다.
 updated: 2026-12-16
-basis_commit: 04dfd237a62a
+basis_commit: 55930bd8ac31
 sources:
   - rust/klaw-build/src/main.rs
+  - rust/klaw-emit/src/lib.rs
   - rust/klaw-norm/src/main.rs
   - rust/klaw-tables/src/ktax.rs
   - rust/klaw-num/src/kcap.rs
@@ -32,12 +33,13 @@ keywords:
 <출력>/lean/
 ├── lean-toolchain               Lean 4 v4.35.0
 ├── lakefile.toml                빌드 설정
+├── lake-manifest.json           결정적 Lake 매니페스트
 └── KLawC/
     ├── Core/                    lean/KLawC/Core/ 에서 그대로 복사 (원본은 저장소)
     ├── Theories/                lean/KLawC/Theories/ 에서 그대로 복사
     ├── AuditCmd.lean            #audit_axioms 명령 정의
-    ├── Laws/                    법령 데이터 (B00.lean ~ B23.lean, 24개 버킷)
-    ├── Refs/                    인용·구조 결함 정리 (R00.lean ~ R11.lean, 12개 버킷)
+    ├── Laws/                    법령 데이터 (B000.lean ~ B127.lean, 2 MiB 초과 시 B000_01.lean … 보조 분할)
+    ├── Refs/                    인용·구조 결함 정리 (R000.lean ~ R127.lean, 2 MiB 초과 시 R000_01.lean … 보조 분할)
     ├── Checks/                  의미 검사 정리 (C·K·F·R·I·S·V·Q·T·P·W·Z*.lean)
     ├── Brackets/                누진 구간표 정리 (L*.lean)
     ├── Caps.lean                위임 한도 정리
@@ -51,8 +53,8 @@ keywords:
 
 대한민국 법령 전체를 돌리면 모듈이 수만 개 생깁니다.
 
-- **`Laws/B00.lean` ~ `B23.lean` (24개 버킷)**: 법령 하나마다 Lean 파일 하나를 만들면 파일 수가 너무 많아집니다. 그래서 법령 ID를 24로 나눈 나머지로 묶어 24개의 버킷 파일에 담습니다(`LAW_BUCKETS = 24`). 각 법령은 `ATree`(균형 이진 탐색 트리)와 `dups`(중복 사본), `annexes`(별표·서식)로 정의됩니다.
-- **`Refs/R00.lean` ~ `R11.lean` (12개 버킷)**: 인용과 구조 결함도 12개 버킷으로 묶습니다(`REF_BUCKETS = 12`). 필요한 `Laws/B*`만 import합니다.
+- **`Laws/B000.lean` ~ `B127.lean` (128개 해시 버킷 + 2 MiB 보조 분할)**: 법령 하나마다 Lean 파일 하나를 만들면 파일 수가 너무 많아집니다. 그래서 법령 키의 MD5 상위 64비트 해시를 128로 나눈 나머지로 기본 버킷을 배정합니다(`LAW_BUCKETS = 128`). 시행일(`...01`)로 끝나는 연혁 법령 ID에서도 특정 버킷 편향이 생기지 않으며, 비어 있는 버킷은 파일을 만들지 않습니다. 한 버킷의 누적 크기가 2 MiB(`MAX_LAW_BUCKET_BYTES`)를 넘으면 해시 지역성을 유지한 채 `B005_01.lean`처럼 `_{part:02}` 보조 모듈로 나눕니다. 각 법령은 `ATree`(균형 이진 탐색 트리)와 `dups`(중복 사본), `annexes`(별표·서식)로 정의됩니다.
+- **`Refs/R000.lean` ~ `R127.lean` (128개 해시 버킷 + 2 MiB 보조 분할)**: 인용과 구조 결함도 같은 해시 규칙의 128개 기본 버킷으로 묶고(`REF_BUCKETS = 128`), 단일 버킷이 2 MiB(`MAX_REF_BUCKET_BYTES`)를 넘으면 `R005_01.lean`처럼 보조 모듈로 분할합니다. 각 `Refs` 모듈은 자신이 실제로 참조하는 `KLawC.Laws.<모듈>`만 정밀하게 import하며, 생성 루트에 `lake-manifest.json`을 함께 기록해 매 샤드의 Lake 매니페스트 재초기화를 막습니다.
 - **`Shards/S0000.lean`, `S0001.lean` … (400모듈 샤드)**: 수천 개의 모듈을 `Audit.lean` 하나가 한꺼번에 import하면 Lean의 메모리와 감사 시간이 커집니다. 그래서 `SHARD_MODS = 400`개씩 샤드로 묶고, 각 샤드 파일 끝에서 `#audit_axioms`를 실행합니다. README의 통합 코퍼스 결과(생성 모듈 311개, 샤드 1개)처럼 규모에 따라 샤드 수가 정해집니다.
 
 ## 3. `Refs/R*.lean` 읽기

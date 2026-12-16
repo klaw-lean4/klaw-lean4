@@ -1,23 +1,25 @@
-//! `ksem/klawc.py` 4단계(emit)의 Rust 포팅: 구조 Lean 모듈(`Laws/B??.lean`, `Refs/R??.lean`)과
-//! 커널 복사본, `lakefile.toml`, `lean-toolchain` 을 쓴다.
+//! `ksem/klawc.py` 4단계(emit)의 Rust 포팅: 구조 Lean 모듈(`Laws/B*.lean`, `Refs/R*.lean`)과
+//! 커널 복사본, `lakefile.toml`, `lean-toolchain`, `lake-manifest.json` 을 쓴다.
 //!
-//! 같은 입력이면 파이썬과 바이트까지 같은 파일을 쓰고, 내용이 같은 파일은 건드리지 않는다
-//! (`write_if_changed`: lake 증분 빌드가 기대는 성질). 결정적 코드만 쓴다.
+//! 내용이 같은 파일은 건드리지 않는다(`write_if_changed`: lake 증분 빌드가 기대는 성질).
+//! 결정적 코드만 쓴다.
 
 pub mod pyval;
 pub mod checks;
 
 use md5::Md5;
-use pyval::{divmod1000, int_mod, json_str, py_cmp, py_eq, V, R};
+use pyval::{divmod1000, json_str, py_cmp, py_eq, V, R};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-pub const LAW_BUCKETS: u64 = 24;
-pub const REF_BUCKETS: u64 = 12;
+pub const LAW_BUCKETS: u64 = 128;
+pub const REF_BUCKETS: u64 = 128;
+pub const MAX_LAW_BUCKET_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_REF_BUCKET_BYTES: usize = 2 * 1024 * 1024;
 const LEAN_LIST_LEAF: usize = 32;
 const WINDOW: usize = 256;
 /// emit 이 읽지 않는 큰 값: 건너뛰어 메모리와 시간을 아낀다.
@@ -28,6 +30,13 @@ const REF_SKIP: &[&str] = &["quote", "alts", "src_name"];
 
 const LAKEFILE: &str = "name = \"klawc\"\ndefaultTargets = [\"KLawC\"]\n\n[[lean_lib]]\nname = \"KLawC\"\ndefaultFacets = [\"leanArts\"]\n";
 const TOOLCHAIN: &str = "leanprover/lean4:v4.35.0\n";
+const LAKE_MANIFEST: &str = "{\"version\": \"1.3.0\",\n \"packagesDir\": \".lake/packages\",\n \"packages\": [],\n \"name\": \"klawc\",\n \"lakeDir\": \".lake\",\n \"fixedToolchain\": false}\n";
+
+const LAW_HEAD: &str = "import KLawC.Core.Refs\nset_option linter.all false\nset_option maxRecDepth 100000\n\nnamespace KLawC.Laws\nopen KLawC\n";
+const LAW_TAIL: &str = "\nend KLawC.Laws\n";
+const REF_HEAD_PRE: &str = "import KLawC.Core.Refs";
+const REF_HEAD_SUF: &str = "\nset_option linter.all false\nset_option maxRecDepth 100000\n\n/-! 인용과 구조 결함 검증 버킷. 생성됨: 손으로 고치지 말 것. -/\nnamespace KLawC.Refs\nopen KLawC KLawC.Laws\n";
+const REF_TAIL: &str = "\nend KLawC.Refs\n";
 
 const FAULT_KEY_FIELDS: [&str; 11] =
     ["kind", "art", "para", "item", "dst", "dst_art", "dst_para", "dst_item", "dst_mok", "annex_kind", "annex_code"];
@@ -613,7 +622,147 @@ struct LawOut {
     ref_chunk: Option<(String, Vec<String>)>,
 }
 
-/// `emit(laws, refs, faults, out)`. 입력은 JSONL 파일 셋(파이썬 dict 를 json.dumps 한 줄들), 돌려주는 값의 mods 는 파이썬의 반환값과 같다.
+/// 법령 키의 MD5 상위 64비트로 결정적 기본 버킷을 배정한다 (#549).
+/// `eflaw_*` 처럼 시행일(`YYYYMMDD`, 주로 `...01`)로 끝나는 ID 의 자릿수 나머지 편향을 없앤다.
+pub fn hash_bucket(key: &str, buckets: u64) -> u64 {
+    debug_assert!(buckets > 0);
+    let h = Md5::digest(key.as_bytes());
+    let hi = u64::from_be_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]);
+    hi % buckets
+}
+
+fn bucket_mod_name(prefix: char, b: u64, part: usize) -> String {
+    if part == 0 {
+        format!("{}{:03}", prefix, b)
+    } else {
+        format!("{}{:03}_{:02}", prefix, b, part)
+    }
+}
+
+fn pack_law_files<'a>(
+    lb: &BTreeMap<u64, Vec<(&'a str, &'a str)>>,
+    max_bytes: usize,
+) -> (Vec<(String, String)>, HashMap<&'a str, Vec<String>>) {
+    let mut law_files: Vec<(String, String)> = Vec::new();
+    let mut law_mods_of: HashMap<&'a str, Vec<String>> = HashMap::new();
+    for (&b, entries) in lb {
+        let mut part = 0usize;
+        let mut mod_name = bucket_mod_name('B', b, part);
+        let mut s = String::from(LAW_HEAD);
+        let mut in_part = 0usize;
+        for &(key, chunk) in entries {
+            if in_part > 0 && s.len() + 1 + chunk.len() + LAW_TAIL.len() > max_bytes {
+                s.push_str(LAW_TAIL);
+                law_files.push((mod_name, s));
+                part += 1;
+                mod_name = bucket_mod_name('B', b, part);
+                s = String::from(LAW_HEAD);
+                in_part = 0;
+            }
+            s.push('\n');
+            s.push_str(chunk);
+            in_part += 1;
+            let slots = law_mods_of.entry(key).or_default();
+            if slots.last().map_or(true, |last| last != &mod_name) {
+                slots.push(mod_name.clone());
+            }
+        }
+        if in_part > 0 {
+            s.push_str(LAW_TAIL);
+            law_files.push((mod_name, s));
+        }
+    }
+    (law_files, law_mods_of)
+}
+
+fn flush_ref_part(
+    b: u64,
+    part: usize,
+    deps: &BTreeSet<&str>,
+    chunks: &[&str],
+) -> (String, String) {
+    let mod_name = bucket_mod_name('R', b, part);
+    let mut s = String::from(REF_HEAD_PRE);
+    for d in deps {
+        s.push_str("\nimport KLawC.Laws.");
+        s.push_str(d);
+    }
+    s.push_str(REF_HEAD_SUF);
+    for c in chunks {
+        s.push('\n');
+        s.push_str(c);
+    }
+    s.push_str(REF_TAIL);
+    (mod_name, s)
+}
+
+fn pack_ref_files<'a>(
+    rbk: &BTreeMap<u64, Vec<&'a (String, Vec<String>)>>,
+    law_mods_of: &'a HashMap<&'a str, Vec<String>>,
+    max_bytes: usize,
+) -> Vec<(String, String)> {
+    let base_bytes = REF_HEAD_PRE.len() + REF_HEAD_SUF.len() + REF_TAIL.len();
+    let import_prefix_len = "\nimport KLawC.Laws.".len();
+    let mut ref_files: Vec<(String, String)> = Vec::new();
+    for (&b, items) in rbk {
+        let mut part = 0usize;
+        let mut cur_deps: BTreeSet<&'a str> = BTreeSet::new();
+        let mut cur_chunks: Vec<&'a str> = Vec::new();
+        let mut cur_bytes = base_bytes;
+
+        for (chunk, dep_keys) in items {
+            let mut item_mods: Vec<&'a str> = Vec::new();
+            for k in dep_keys {
+                if let Some(ms) = law_mods_of.get(k.as_str()) {
+                    for m in ms {
+                        if !item_mods.contains(&m.as_str()) {
+                            item_mods.push(m.as_str());
+                        }
+                    }
+                }
+            }
+            let added_import_bytes: usize = item_mods
+                .iter()
+                .filter(|&&m| !cur_deps.contains(m))
+                .map(|m| import_prefix_len + m.len())
+                .sum();
+            let added_chunk_bytes = 1 + chunk.len();
+
+            if !cur_chunks.is_empty() && cur_bytes + added_import_bytes + added_chunk_bytes > max_bytes {
+                let flushed = flush_ref_part(b, part, &cur_deps, &cur_chunks);
+                debug_assert_eq!(flushed.1.len(), cur_bytes);
+                ref_files.push(flushed);
+                part += 1;
+                cur_deps.clear();
+                cur_chunks.clear();
+                cur_bytes = base_bytes;
+                let fresh_import_bytes: usize = item_mods
+                    .iter()
+                    .map(|m| import_prefix_len + m.len())
+                    .sum();
+                for m in item_mods {
+                    cur_deps.insert(m);
+                }
+                cur_chunks.push(chunk.as_str());
+                cur_bytes += fresh_import_bytes + added_chunk_bytes;
+            } else {
+                for m in item_mods {
+                    cur_deps.insert(m);
+                }
+                cur_chunks.push(chunk.as_str());
+                cur_bytes += added_import_bytes + added_chunk_bytes;
+            }
+        }
+        if !cur_chunks.is_empty() {
+            let flushed = flush_ref_part(b, part, &cur_deps, &cur_chunks);
+            debug_assert_eq!(flushed.1.len(), cur_bytes);
+            ref_files.push(flushed);
+        }
+    }
+    ref_files
+}
+
+/// `emit(laws, refs, faults, out)`. 입력은 JSONL 파일 셋(파이썬 dict 를 json.dumps 한 줄들)이다.
 pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Path) -> R<Stats> {
     let lean = out.join("lean");
     let laws_dir = lean.join("KLawC").join("Laws");
@@ -626,6 +775,7 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
     let mut count = |w: bool| if w { written += 1 } else { unchanged += 1 };
     count(write_if_changed(&lean.join("lakefile.toml"), LAKEFILE)?);
     count(write_if_changed(&lean.join("lean-toolchain"), TOOLCHAIN)?);
+    count(write_if_changed(&lean.join("lake-manifest.json"), LAKE_MANIFEST)?);
     for (rel, text) in kernel_tree(kernel_src)? {
         count(write_if_changed(&lean.join("KLawC").join(rel), &text)?);
     }
@@ -730,8 +880,8 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         let res: Vec<R<LawOut>> = parsed
             .par_drain(..)
             .map(|(l, key, num, _)| {
-                let bucket = int_mod(&num, LAW_BUCKETS);
-                let ref_bucket = int_mod(&num, REF_BUCKETS);
+                let bucket = hash_bucket(&key, LAW_BUCKETS);
+                let ref_bucket = hash_bucket(&key, REF_BUCKETS);
                 let rs = by_src.get(&key).unwrap_or(&empty_r);
                 let fs = fault_by_src.get(&key).unwrap_or(&empty_f);
                 let ref_chunk = if !rs.is_empty() || !fs.is_empty() {
@@ -785,57 +935,25 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         .collect::<R<Vec<()>>>()?;
     let n_laws = outs.len();
 
-    let mut law_bucket_of: HashMap<&str, u64> = HashMap::new();
-    for o in &outs {
-        law_bucket_of.insert(&o.key, o.bucket);
-    }
     let mut mods: Vec<String> = vec!["KLawC.Core".into(), "KLawC.Theories".into()];
 
-    // Laws/B??.lean
-    let mut lb: BTreeMap<u64, Vec<&str>> = BTreeMap::new();
+    // Laws/B*.lean (128 해시 버킷 + 2 MiB 바이트 상한 보조 분할, #549)
+    let mut lb: BTreeMap<u64, Vec<(&str, &str)>> = BTreeMap::new();
     for o in &outs {
         if let Some(c) = &o.chunk {
-            lb.entry(o.bucket).or_default().push(c);
+            lb.entry(o.bucket).or_default().push((o.key.as_str(), c.as_str()));
         }
     }
-    let law_files: Vec<(String, String)> = lb
-        .iter()
-        .map(|(b, chunks)| {
-            let mut s = String::from("import KLawC.Core.Refs\nset_option linter.all false\nset_option maxRecDepth 100000\n\nnamespace KLawC.Laws\nopen KLawC\n");
-            for c in chunks {
-                s.push('\n');
-                s.push_str(c);
-            }
-            s.push_str("\nend KLawC.Laws\n");
-            (format!("B{:02}", b), s)
-        })
-        .collect();
-    // Refs/R??.lean
+    let (law_files, law_mods_of) = pack_law_files(&lb, MAX_LAW_BUCKET_BYTES);
+
+    // Refs/R*.lean (실제 참조하는 Laws 하위 모듈만 정밀 import, #549)
     let mut rbk: BTreeMap<u64, Vec<&(String, Vec<String>)>> = BTreeMap::new();
     for o in &outs {
         if let Some(rc) = &o.ref_chunk {
             rbk.entry(o.ref_bucket).or_default().push(rc);
         }
     }
-    let ref_files: Vec<(String, String)> = rbk
-        .iter()
-        .map(|(b, items)| {
-            let mut deps: Vec<u64> = items.iter().flat_map(|(_, d)| d.iter()).filter_map(|k| law_bucket_of.get(k.as_str()).copied()).collect();
-            deps.sort();
-            deps.dedup();
-            let mut s = String::from("import KLawC.Core.Refs");
-            for d in deps {
-                s.push_str(&format!("\nimport KLawC.Laws.B{:02}", d));
-            }
-            s.push_str("\nset_option linter.all false\nset_option maxRecDepth 100000\n\n/-! 인용과 구조 결함 검증 버킷. 생성됨: 손으로 고치지 말 것. -/\nnamespace KLawC.Refs\nopen KLawC KLawC.Laws\n");
-            for (c, _) in items {
-                s.push('\n');
-                s.push_str(c);
-            }
-            s.push_str("\nend KLawC.Refs\n");
-            (format!("R{:02}", b), s)
-        })
-        .collect();
+    let ref_files = pack_ref_files(&rbk, &law_mods_of, MAX_REF_BUCKET_BYTES);
 
     let res: Vec<R<bool>> = law_files
         .par_iter()
@@ -1069,5 +1187,81 @@ mod tests {
         let suf = special.strip_prefix('L').unwrap();
         assert!(suf.starts_with("SCHOOL_001_2_h"));
         assert!(suf.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+    }
+
+    #[test]
+    fn hash_bucket_distributes_first_of_month_effective_dates_across_mod4_classes() {
+        let mut mod4 = [0usize; 4];
+        let mut used = HashSet::new();
+        for i in 1..=512u32 {
+            let key = format!("sEFLAW_{:06}_2026{:02}01", i, (i % 12) + 1);
+            let b = hash_bucket(&key, LAW_BUCKETS);
+            assert!(b < LAW_BUCKETS);
+            mod4[(b % 4) as usize] += 1;
+            used.insert(b);
+        }
+        for c in mod4 {
+            assert!(c >= 90, "expected balanced mod-4 residue classes, got {:?}", mod4);
+        }
+        assert!(used.len() >= 110, "expected wide spread across 128 buckets, got {}", used.len());
+    }
+
+    #[test]
+    fn pack_buckets_splits_on_byte_cap_and_maps_exact_law_submodule_imports() {
+        let c1 = "noncomputable def L1 : Nat := 1\n".repeat(12);
+        let c2 = "noncomputable def L2 : Nat := 2\n".repeat(12);
+        let c3 = "noncomputable def L3 : Nat := 3\n".repeat(12);
+        let mut lb: BTreeMap<u64, Vec<(&str, &str)>> = BTreeMap::new();
+        lb.insert(5, vec![("s1", c1.as_str()), ("s2", c2.as_str()), ("s3", c3.as_str())]);
+
+        // c1+c2 는 한 모듈에 들어가고 c3 에서 보조 모듈 B005_01 로 넘어가는 상한 설정
+        let cap_law = LAW_HEAD.len() + LAW_TAIL.len() + 2 + c1.len() + c2.len() + 16;
+        let (law_files, law_mods_of) = pack_law_files(&lb, cap_law);
+        assert_eq!(law_files.len(), 2);
+        assert_eq!(law_files[0].0, "B005");
+        assert_eq!(law_files[1].0, "B005_01");
+        assert!(law_files[0].1.len() <= cap_law);
+        assert!(law_files[1].1.len() <= cap_law);
+        assert_eq!(law_mods_of.get("s1").unwrap(), &vec!["B005".to_string()]);
+        assert_eq!(law_mods_of.get("s2").unwrap(), &vec!["B005".to_string()]);
+        assert_eq!(law_mods_of.get("s3").unwrap(), &vec!["B005_01".to_string()]);
+
+        let r_item1 = ("theorem r1 : True := trivial\n".repeat(10), vec!["s1".to_string()]);
+        let r_item2 = ("theorem r3 : True := trivial\n".repeat(10), vec!["s3".to_string()]);
+        let mut rbk: BTreeMap<u64, Vec<&(String, Vec<String>)>> = BTreeMap::new();
+        rbk.insert(9, vec![&r_item1, &r_item2]);
+
+        let cap_ref = REF_HEAD_PRE.len() + REF_HEAD_SUF.len() + REF_TAIL.len() + 30 + r_item1.0.len();
+        let ref_files = pack_ref_files(&rbk, &law_mods_of, cap_ref);
+        assert_eq!(ref_files.len(), 2);
+        assert_eq!(ref_files[0].0, "R009");
+        assert_eq!(ref_files[1].0, "R009_01");
+        assert!(ref_files[0].1.contains("\nimport KLawC.Laws.B005\n"));
+        assert!(!ref_files[0].1.contains("B005_01"));
+        assert!(ref_files[1].1.contains("\nimport KLawC.Laws.B005_01\n"));
+        assert!(!ref_files[1].1.contains("\nimport KLawC.Laws.B005\n"));
+    }
+
+    #[test]
+    fn emit_writes_lake_manifest_matching_kernel_project() {
+        let dir = std::env::temp_dir().join(format!("klaw_emit_manifest_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let laws = dir.join("laws.jsonl");
+        let refs = dir.join("refs.jsonl");
+        let faults = dir.join("faults.jsonl");
+        let out = dir.join("out");
+        fs::write(&laws, "").unwrap();
+        fs::write(&refs, "").unwrap();
+        fs::write(&faults, "").unwrap();
+        let kernel = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../lean/KLawC");
+        let st = emit(&laws, &refs, &faults, &out, &kernel).unwrap();
+        assert_eq!(st.mods, vec!["KLawC.Core", "KLawC.Theories"]);
+        let written_manifest = fs::read_to_string(out.join("lean/lake-manifest.json")).unwrap();
+        let root_manifest = fs::read_to_string(kernel.parent().unwrap().join("lake-manifest.json")).unwrap();
+        assert_eq!(written_manifest.trim(), root_manifest.trim());
+        let st2 = emit(&laws, &refs, &faults, &out, &kernel).unwrap();
+        assert_eq!(st2.written, 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -5,6 +5,8 @@ Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
 ## 2026-12-16
 
+- [파이프라인·생성 Lean 코드(한·영) / pipeline, generated-lean] `klaw-emit`이 법령 키 MD5 상위 64비트 해시 기반 128버킷(`B000..B127`, `R000..R127`)과 2 MiB 바이트 상한 보조 분할(`_{part:02}`), 정밀 `Laws` 하위 모듈 `import`, 결정적 `lake-manifest.json` 기록을 수행하고, `klaw-build full`이 중량 본문 코퍼스별 샤드 상한(`eflaw_history` 10,000, `ttSpecialDecc`·`ordinbyl`·`nlrc`·`prec` 15,000)을 세분화하도록 갱신된 내용을 반영했습니다. (#549)
+- [pipeline, generated-lean] Documented `klaw-emit` 128 MD5-hash buckets (`B000..B127`, `R000..R127`) with 2 MiB auxiliary sub-module splitting (`_{part:02}`), exact `Laws` submodule imports, deterministic `lake-manifest.json` emission, and `klaw-build full` per-corpus shard caps (`eflaw_history` 10,000; `ttSpecialDecc`, `ordinbyl`, `nlrc`, `prec` 15,000). (#549)
 - [법 해석 원리·규범 충돌 검사·Lean 커널·생성 Lean 코드(한·영) / legal-reasoning, norm-checks, lean-kernel, generated-lean] `Theories/Specialis.lean`의 `subsumes`가 요건(`conds`)뿐 아니라 예외(`excs`) 부분집합 조건까지 검사하고 `special_case_applies` 및 `clash_without_priority`(`g.excs = []` 제약 제거)를 증명하도록 확장된 내용을 반영했습니다. (#499)
 - [legal-reasoning, norm-checks, lean-kernel, generated-lean] Documented that `Specialis.subsumes` now checks `excs` subset inclusion alongside `conds`, added `special_case_applies`, and generalized `clash_without_priority` without requiring `g.excs = []`. (#499)
 

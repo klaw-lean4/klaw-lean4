@@ -4,10 +4,11 @@ order: 6
 lang: en
 title: A Tour of the Pipeline
 summary: The pipeline from raw law.go.kr XML through Lean verification, including all-source XML audits, full snapshot builds, and targeted slices.
-updated: 2026-12-12
-basis_commit: c39784ce8bf4
+updated: 2026-12-16
+basis_commit: 55930bd8ac31
 sources:
   - rust/klaw-build/src/main.rs
+  - rust/klaw-emit/src/lib.rs
   - rust/klaw-tables/src/kdeleg.rs
   - rust/klaw-build/src/conv.rs
   - rust/klaw-audit/src/main.rs
@@ -47,7 +48,7 @@ This chapter walks through every stage printed in the console log.
 1. **`[1 parse]` XML → Article Tree**: `parse_law_xml` builds an Article/Paragraph/Subparagraph/Item tree, encodes branch articles (`3002`), reads annexes, filters by `--date` if given, records sha256, and verifies **Text-layer roundtrip** (`klawc.roundtrip`: concatenating parsed units matches raw body text modulo whitespace; 99.997% on the 29,512-statute corpus). Outputs `ast/*.json`.
 2. **`[2 resolve]` Linker**: `resolve` maps citations ("「민법」 제3조", "the same Act", "this Decree", "Arts. 1–3", aliases) to absolute addresses using nested scopes (`corpus → statute → alias → article → paragraph`, most-closely nested rule). Outcomes are `ok`, `ambiguous`, or `external`. Also collects delegation and *junyong* phrases. Cross-checked independently against `compiler/resolve.py` via `ksem/merge_report.py`. Unquoted administrative-rule names use a narrow match: the exact corpus title must end in a recognized suffix and be followed by the article number with whitespace only. Aliases take precedence, and duplicate titles or titles with an attached postposition are not guessed.
 3. **`[3 check]` & `[3b detc]` Structural Checks**: Detects missing/deleted citations (Grade A), duplicate articles (A), unreceived delegations (M), *junyong* cycles (M), addenda clashes, and Constitutional Court decision matches (`--detc`). Writes `faults.jsonl` and `summary.json`.
-4. **`[4 emit]`, `[4b tax]`, `[4c cap]`**: Emits `Laws/B00..B23.lean`, `Refs/R00..R11.lean`, copies the kernel (`kernel_tree`), and creates 400-module shards (`Shards/S*.lean`). Even with `--no-sem`, runs progressive bracket checks (`ktax.py` → `brackets.jsonl`, `Brackets/`) delegation cap checks (`kcap.py` → `caps.jsonl`, `Caps.lean`), and delegation basis checks (`kdeleg.py` → `deleg.jsonl`, `Delegs.lean`): whether a phrase that a Decree or Rule quotes with its location, such as `Act Art. X(Y) "prescribed by Presidential Decree W"`, actually appears in that upper provision. Verdicts are exact, misplaced, drift, and noDeleg; for each finding the kernel re-checks the verdict over the provision text (`Core/Deleg.lean`, #205).
+4. **`[4 emit]`, `[4b tax]`, `[4c cap]`**: Emits 128 MD5-hash buckets `Laws/B000..B127.lean` and `Refs/R000..R127.lean` (omitting empty buckets, splitting buckets over 2 MiB into `_{part:02}` submodules, and importing only referenced `Laws` submodules), writes `lake-manifest.json`, copies the kernel (`kernel_tree`), and creates 400-module shards (`Shards/S*.lean`). Even with `--no-sem`, runs progressive bracket checks (`ktax.py` → `brackets.jsonl`, `Brackets/`) delegation cap checks (`kcap.py` → `caps.jsonl`, `Caps.lean`), and delegation basis checks (`kdeleg.py` → `deleg.jsonl`, `Delegs.lean`): whether a phrase that a Decree or Rule quotes with its location, such as `Act Art. X(Y) "prescribed by Presidential Decree W"`, actually appears in that upper provision. Verdicts are exact, misplaced, drift, and noDeleg; for each finding the kernel re-checks the verdict over the provision text (`Core/Deleg.lean`, #205).
 5. **`[5 sem]` & `[5b junyong]` Sentence Layer**: Cleans editorial tags, splits provisos and clauses, lexes citations (`⟦Rk⟧`) and predicates (`PRED_RULES`), lattice-tags words, runs Earley + SPPF (`_ksem_fast.c` with pure-Python fallback), and evaluates S-attributed semantics keeping up to `K = 12` distinct IR readings. Unparsed sentences are logged with failure reasons into `coverage.json`. Also runs `knp.py` (Kiwi 0.25.1), `resolve_anaphora`, `fold_items`, and `propagate_junyong` (`[5b junyong]`). Cached per statute in `sem/<id>.jsonl` keyed by source sha256 + grammar/C-extension hashes (`ksem/semfill.py` can pre-fill this cache).
 6. **Sharding & `[7 fine]` / `[7 check]`**: Norm, quantity, definition, and deadline records are streamed into hash-partitioned `shards/*.jsonl` by `(family, subj, act)` so memory stays bounded. Checks produce `conflicts.jsonl`, `conflict_groups.jsonl`, `resolved.jsonl`, `quantity_conflicts.jsonl`, `definition_conflicts.jsonl`, `typing.jsonl`, `fines.jsonl`, and `farkas_conflicts.jsonl`.
 7. **`[emit]` & `lake build`**: `emit_checks` writes `Checks/{C,K,F,R,I,S,V,Q,T,P,W,Z}*.lean` and `check_symbols.json`. Running `lake build` re-verifies every theorem in the Lean kernel and runs `#audit_axioms` per shard.
@@ -77,7 +78,7 @@ Normative analysis applies to every source type (#258). Statutes, administrative
 - Reasons and full texts mix in party arguments and findings of fact, so they are not read as norms.
 - A summary or disposition concerns one case, so each norm carries the condition "사안: case number". Because of it, a contradiction involving these documents never reaches B (all situations), only C (with a witness).
 - Statute norms come from `--norms-from <statute build>`. Statute-to-statute pairs were already checked there and are not counted again.
-- Results land in `<out>/<type>/` with the same files as a statute build.
+- Results land in `<out>/<type>/` with the same files as a statute build. Large non-statute corpora are automatically sharded with corpus-specific ceilings (`eflaw_history` up to 10,000, long-body corpora `ttSpecialDecc` / `ordinbyl` / `nlrc` / `prec` up to 15,000, and other bulk corpora `max(--ordin-shard-max, 25,000)`, while honoring any smaller `--ordin-shard-max`) and merged into `summary.json`.
 
  The build uses incremental runs and can optionally build generated Lean projects with `--lake`.
 
