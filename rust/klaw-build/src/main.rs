@@ -1945,6 +1945,28 @@ fn push_mods(dst: &mut Vec<Value>, v: &Value) {
     }
 }
 
+/// `laws.jsonl` 입력 크기와 실시간 가용 메모리(`kmem::available_mem_bytes`)에 따른
+/// 서브프로세스 동시 실행 상한 (`1..=max_conc`, #576).
+/// `klaw-tables all` 과 `klaw-num` 이 문맥 골격 AST 를 경량화하더라도 수백 MiB ~ 수 GiB 입력에서는
+/// 여유 메모리가 빠듯할 때 두 프로세스의 힙 중첩을 막기 위해 순차(`1`)로 감속한다.
+fn tables_mem_concurrency_cap(
+    laws_bytes: u64,
+    avail_mem: Option<u64>,
+    max_conc: usize,
+) -> usize {
+    let mc = max_conc.max(1);
+    let Some(avail) = avail_mem else {
+        return mc;
+    };
+    if laws_bytes == 0 {
+        return mc;
+    }
+    const MIN_PROC_MEM: u64 = 256 * (1 << 20);
+    // 통합 패스에서도 비문맥 본문·별표·중간 산출물을 감안해 입력 크기의 4배(최소 256 MiB) 여유를 프로세스당 요구한다.
+    let est_per_proc = laws_bytes.saturating_mul(4).max(MIN_PROC_MEM);
+    ((avail / est_per_proc).min(mc as u64) as usize).max(1)
+}
+
 fn stage_tables_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
     if !b.a.no_lean {
         fs::create_dir_all(Path::new(&b.a.out).join("lean").join("KLawC")).map_err(e("mkdir KLawC"))?;
@@ -1954,8 +1976,14 @@ fn stage_tables_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
     let date_s = b.a.date.clone();
     let eff_date = if date_s.is_empty() { path_date(&b.a.raw) } else { date_s.clone() };
     let no_lean = b.a.no_lean;
+    let eff_jobs = b.effective_jobs();
     let has_grant = kmem::grant().is_some();
-    let (conc, per_jobs) = kmem::sub_parallel_budget(b.effective_jobs(), 8, has_grant);
+    let (base_conc, _) = kmem::sub_parallel_budget(eff_jobs, 2, has_grant);
+    let laws_bytes = fs::metadata(&laws_p).map(|m| m.len()).unwrap_or(0);
+    let conc = base_conc
+        .min(tables_mem_concurrency_cap(laws_bytes, kmem::available_mem_bytes(), base_conc))
+        .max(1);
+    let per_jobs = if has_grant { (eff_jobs / conc as i64).max(1) } else { eff_jobs.max(1) };
     let jobs_s = per_jobs.to_string();
     let tables_bin = b.env.bin("klaw-tables").to_string();
     let num_bin = b.env.bin("klaw-num").to_string();
@@ -1964,105 +1992,68 @@ fn stage_tables_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
     let files_body: String = b.all_files().into_iter().map(|f| format!("{f}\n")).collect();
     fs::write(&hours_files_p, files_body).map_err(e("write .hours_files.tmp"))?;
 
-    // 8개 독립 테이블 분석(run, caps, deleg, surch, limit, amend, quorum, hours).
-    // KLAW_GRANT 가 있으면 몫 예산(conc, per_jobs) 안에서 동시 실행 수와 작업자 수를 제한한다 (#362).
-    let run_task = |idx: usize| -> R<Value> {
-        match idx {
-            0 => {
-                let mut cmd = vec![tables_bin.as_str(), "run", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
-                if no_lean { cmd.push("--no-lean"); }
-                serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables"))
-            }
-            1 => {
-                let mut cmd = vec![num_bin.as_str(), "caps", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
-                if no_lean { cmd.push("--no-lean"); }
-                serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-num caps"))
-            }
-            2 => {
-                let mut cmd = vec![tables_bin.as_str(), "deleg", "--laws", &laws_p, "--out", &out_s, "--date", &date_s, "--jobs", &jobs_s];
-                if no_lean { cmd.push("--no-lean"); }
-                serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables deleg"))
-            }
-            3 => {
-                let mut cmd = vec![tables_bin.as_str(), "surch", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
-                if no_lean { cmd.push("--no-lean"); }
-                serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables surch"))
-            }
-            4 => {
-                let mut cmd = vec![tables_bin.as_str(), "limit", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
-                if no_lean { cmd.push("--no-lean"); }
-                serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables limit"))
-            }
-            5 => {
-                let mut cmd = vec![tables_bin.as_str(), "amend", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
-                if no_lean { cmd.push("--no-lean"); }
-                let am: Value = serde_json::from_str(run(&cmd)?.trim()).map_err(e("klaw-tables amend"))?;
-                Ok(json!({"n": am["ais"].clone(), "classifications": am["ast"]["classifications"].clone(), "mods": am["amods"].clone()}))
-            }
-            6 => {
-                let mut cmd = vec![tables_bin.as_str(), "quorum", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
-                if no_lean { cmd.push("--no-lean"); }
-                serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables quorum"))
-            }
-            7 => {
-                let mut cmd = vec![tables_bin.as_str(), "hours", "--laws", &laws_p, "--out", &out_s,
-                                   "--date", &eff_date, "--files-list", &hours_files_s, "--jobs", &jobs_s];
-                if no_lean { cmd.push("--no-lean"); }
-                serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables hours"))
-            }
-            _ => unreachable!(),
+    // 7개 klaw-tables 분석은 단일 스트리밍 패스(`klaw-tables all`)로 1회 파싱 실행하고,
+    // 여유 메모리가 충분할 때만 `klaw-num caps` 와 최대 2-way 로 병렬 실행한다 (#362, #576).
+    let run_all_tables = || -> R<Value> {
+        let mut cmd = vec![
+            tables_bin.as_str(),
+            "all",
+            "--laws",
+            &laws_p,
+            "--out",
+            &out_s,
+            "--date",
+            &date_s,
+            "--hours-date",
+            &eff_date,
+            "--files-list",
+            &hours_files_s,
+            "--jobs",
+            &jobs_s,
+        ];
+        if no_lean {
+            cmd.push("--no-lean");
         }
+        serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables all"))
     };
-    let mut results: Vec<Option<R<Value>>> = (0..8).map(|_| None).collect();
-    if conc <= 1 {
-        for i in 0..8 {
-            results[i] = Some(run_task(i));
+    let run_caps = || -> R<Value> {
+        let mut cmd = vec![num_bin.as_str(), "caps", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
+        if no_lean {
+            cmd.push("--no-lean");
         }
+        serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-num caps"))
+    };
+
+    let (r_all, r_caps): (R<Value>, R<Value>) = if conc <= 1 {
+        let ra = run_all_tables();
+        let rc = run_caps();
+        (ra, rc)
     } else {
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let out_m = std::sync::Mutex::new(results);
         std::thread::scope(|sc| {
-            let mut hs = Vec::with_capacity(conc);
-            for _ in 0..conc {
-                let next_r = &next;
-                let out_r = &out_m;
-                let run_r = &run_task;
-                hs.push(sc.spawn(move || loop {
-                    let i = next_r.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if i >= 8 {
-                        break;
-                    }
-                    let r = run_r(i);
-                    out_r.lock().unwrap()[i] = Some(r);
-                }));
-            }
-            for h in hs {
-                let _ = h.join();
-            }
-        });
-        results = out_m.into_inner().unwrap();
-    }
-    let mut it = results.into_iter().enumerate().map(|(i, o)| o.unwrap_or_else(|| Err(format!("klaw-tables task {i} panicked"))));
-    let (r_run, r_caps, r_deleg, r_surch, r_limit, r_amend, r_quorum, r_hours) = (
-        it.next().unwrap(),
-        it.next().unwrap(),
-        it.next().unwrap(),
-        it.next().unwrap(),
-        it.next().unwrap(),
-        it.next().unwrap(),
-        it.next().unwrap(),
-        it.next().unwrap(),
-    );
+            let h_all = sc.spawn(run_all_tables);
+            let h_caps = sc.spawn(run_caps);
+            (
+                h_all.join().unwrap_or_else(|_| Err("klaw-tables all panicked".into())),
+                h_caps.join().unwrap_or_else(|_| Err("klaw-num caps panicked".into())),
+            )
+        })
+    };
     let _ = fs::remove_file(&hours_files_p);
 
-    let sres = r_run?;
+    let all_res = r_all?;
     let c = r_caps?;
-    let deleg = r_deleg?;
-    let surch = r_surch?;
-    let limit = r_limit?;
-    let am = r_amend?;
-    let quorum = r_quorum?;
-    let hours = r_hours?;
+    let sres = &all_res["run"];
+    let deleg = &all_res["deleg"];
+    let surch = &all_res["surch"];
+    let limit = &all_res["limit"];
+    let am_raw = &all_res["amend"];
+    let am = json!({
+        "n": am_raw["ais"].clone(),
+        "classifications": am_raw["ast"]["classifications"].clone(),
+        "mods": am_raw["amods"].clone(),
+    });
+    let quorum = &all_res["quorum"];
+    let hours = &all_res["hours"];
 
     let mut mods = Vec::new();
     let mut logs = Vec::new();
@@ -2295,10 +2286,16 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
     let ps = |x: &Path| x.to_string_lossy().into_owned();
     let shards_s = ps(&p(b, "shards"));
     let nd_s = ps(&nd);
+    let eff_jobs = b.effective_jobs();
     let has_grant = kmem::grant().is_some();
-    let (conc, per_jobs) = kmem::sub_parallel_budget(b.effective_jobs(), 2, has_grant);
-    let jobs_s = per_jobs.to_string();
     let laws_p = b.laws_p();
+    let laws_bytes = fs::metadata(&laws_p).map(|m| m.len()).unwrap_or(0);
+    let (base_conc, _) = kmem::sub_parallel_budget(eff_jobs, 2, has_grant);
+    let conc = base_conc
+        .min(tables_mem_concurrency_cap(laws_bytes, kmem::available_mem_bytes(), base_conc))
+        .max(1);
+    let per_jobs = if has_grant { (eff_jobs / conc as i64).max(1) } else { eff_jobs.max(1) };
+    let jobs_s = per_jobs.to_string();
     let norm_bin = b.env.bin("klaw-norm").to_string();
     let num_bin = b.env.bin("klaw-num").to_string();
     let no_lean = b.a.no_lean;
@@ -2571,39 +2568,52 @@ const STAGES: [(&str, Stage); 12] = [
     ("state", stage_state),
 ];
 
-fn mem_available_mb() -> Option<u64> {
-    let txt = fs::read_to_string("/proc/meminfo").ok()?;
-    for ln in txt.lines() {
-        if let Some(rest) = ln.strip_prefix("MemAvailable:") {
-            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            return Some(kb / 1024);
+fn can_dag_parallel_with(
+    eff_jobs: i64,
+    grant_mem: Option<u64>,
+    avail_mem: Option<u64>,
+    laws_count: usize,
+    laws_bytes: u64,
+) -> bool {
+    if eff_jobs < 2 {
+        return false;
+    }
+    const G: u64 = 1 << 30;
+    const M: u64 = 1 << 20;
+    let scaled_req = laws_bytes.saturating_mul(8);
+    if let Some(gm) = grant_mem {
+        // 3-way DAG 병렬(emit+tables+sem)은 총 몫뿐 아니라 형제 태스크를 뺀 실시간 여유 메모리가 충분할 때만 켠다 (#362, #576).
+        if eff_jobs < 3 || gm < 24 * G {
+            return false;
+        }
+        if let Some(avail) = avail_mem {
+            if avail < (12 * G).max(scaled_req) {
+                return false;
+            }
         }
     }
-    None
+    if laws_count > 500 || laws_bytes >= 64 * M {
+        if let Some(avail) = avail_mem {
+            if avail < (1536 * M).max(scaled_req) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn can_dag_parallel(b: &Build) -> bool {
     if std::env::var("KLAW_DAG").as_deref() == Ok("0") {
         return false;
     }
-    let eff_jobs = b.effective_jobs();
-    if eff_jobs < 2 {
-        return false;
-    }
-    if let Some(g) = kmem::grant() {
-        // 3-way DAG 병렬(emit+tables+sem)은 동시 메모리 피크가 크므로 몫이 충분할 때만 켠다 (#362).
-        if eff_jobs < 3 || g.mem < 24 * (1 << 30) {
-            return false;
-        }
-    }
-    if b.laws.len() > 500 {
-        if let Some(avail) = mem_available_mb() {
-            if avail < 1536 {
-                return false;
-            }
-        }
-    }
-    true
+    let laws_bytes = fs::metadata(b.laws_p()).map(|m| m.len()).unwrap_or(0);
+    can_dag_parallel_with(
+        b.effective_jobs(),
+        kmem::grant().map(|g| g.mem),
+        kmem::available_mem_bytes(),
+        b.laws.len(),
+        laws_bytes,
+    )
 }
 
 /// `klawc.run_build`: 단계마다 걸린 시간과 메모리(kmem.snapshot + Sampler)를 적고, 단계가 시작하고 끝날 때마다
@@ -3574,6 +3584,36 @@ fn effective_total_jobs(base_jobs: i64) -> i64 {
 
 const DEFAULT_HEAVY_CONCURRENCY: usize = 4;
 const HEAVY_TASK_MEM_BYTES: u64 = 8 * (1 << 30);
+const LAKE_CO_MEM_BYTES: u64 = 12 * (1 << 30);
+
+/// `run_dag` 의 실시간 메모리 백프레셔 판정 (#576).
+/// - `running_heavy == 0` 이면 교착 방지를 위해 항상 1개 태스크 진입을 허용한다.
+/// - 이미 heavy 태스크가 돌고 있을 때는 실시간 가용 메모리(`avail_mem`, 상위 cgroup·호스트 포함)가
+///   요구 여유분(`lake` 동반 시 12 GiB, 일반 heavy 8 GiB; 소형 cgroup 한도에서는 한도의 절반 상한) 이상일 때만 추가 진입시킨다.
+fn dag_mem_allows_more_heavy(
+    running_heavy: usize,
+    running_lake: usize,
+    task_is_lake: bool,
+    avail_mem: Option<u64>,
+    mem_cap: Option<u64>,
+) -> bool {
+    if running_heavy == 0 {
+        return true;
+    }
+    let Some(avail) = avail_mem else {
+        return true;
+    };
+    let base_req = if task_is_lake || running_lake > 0 {
+        LAKE_CO_MEM_BYTES
+    } else {
+        HEAVY_TASK_MEM_BYTES
+    };
+    let req = match mem_cap {
+        Some(cap) if cap > 0 => base_req.min(cap / 2),
+        _ => base_req,
+    };
+    avail >= req
+}
 
 fn heavy_concurrency_cap_with(
     total_jobs: usize,
@@ -3659,20 +3699,37 @@ where
                 let cur_total = effective_total_jobs(base_jobs);
                 let planned = (st.running_heavy + ready_heavy).min(conc_cap).max(1);
                 let per_jobs = (cur_total / planned as i64).max(1);
+                let dag_mem_cap = kmem::grant().map(|g| g.mem).or_else(kmem::cgroup_limit);
+                let mut avail_left = kmem::available_mem_bytes();
+                let mut deferred_by_mem = false;
 
                 let mut next_pending = Vec::with_capacity(pending.len());
                 for (idx, t) in pending.drain(..) {
                     let deps_ok = t.deps.iter().all(|d| st.done.get(d).is_some_and(|(_, v)| v["rc"] == 0));
-                    if deps_ok && (!t.heavy || st.running_heavy < conc_cap) && (!t.lake || st.running_lake < lake_cap) {
+                    let slot_ok = (!t.heavy || st.running_heavy < conc_cap) && (!t.lake || st.running_lake < lake_cap);
+                    let mem_ok = !t.heavy
+                        || dag_mem_allows_more_heavy(
+                            st.running_heavy,
+                            st.running_lake,
+                            t.lake,
+                            avail_left,
+                            dag_mem_cap,
+                        );
+                    if deps_ok && slot_ok && mem_ok {
                         st.running.insert(t.name.clone());
                         if t.heavy {
                             st.running_heavy += 1;
+                            let reserve = if t.lake { LAKE_CO_MEM_BYTES } else { HEAVY_TASK_MEM_BYTES };
+                            avail_left = avail_left.map(|a| a.saturating_sub(reserve));
                         }
                         if t.lake {
                             st.running_lake += 1;
                         }
                         to_spawn.push((idx, t, per_jobs));
                     } else {
+                        if deps_ok && slot_ok && !mem_ok {
+                            deferred_by_mem = true;
+                        }
                         next_pending.push((idx, t));
                     }
                 }
@@ -3687,7 +3744,12 @@ where
                     }
                     break;
                 }
-                st = cvar.wait(st).unwrap();
+                if deferred_by_mem {
+                    let (st_next, _) = cvar.wait_timeout(st, std::time::Duration::from_secs(2)).unwrap();
+                    st = st_next;
+                } else {
+                    st = cvar.wait(st).unwrap();
+                }
             }
             if to_spawn.is_empty() {
                 break;
@@ -5636,5 +5698,43 @@ mod tests {
         assert_eq!(doc_shard_max_for("ordinbyl", 8_000), 8_000);
         assert_eq!(doc_shard_max_for("nlrc", 8_000), 8_000);
         assert_eq!(doc_shard_max_for("prec", 8_000), 8_000);
+    }
+
+    #[test]
+    fn tables_mem_concurrency_cap_and_can_dag_parallel_respect_live_headroom() {
+        const G: u64 = 1 << 30;
+        const M: u64 = 1 << 20;
+
+        // 대형 입력(1 GiB laws.jsonl → 4 GiB 요구)에서 잔여 여유가 5 GiB 뿐이면 동시 1개로 제한
+        assert_eq!(tables_mem_concurrency_cap(1024 * M, Some(5 * G), 2), 1);
+        // 잔여 여유가 12 GiB 이면 2-way(klaw-tables all + klaw-num caps) 허용
+        assert_eq!(tables_mem_concurrency_cap(1024 * M, Some(12 * G), 2), 2);
+        // 소형 입력(16 MiB → 최소 256 MiB 요구)은 1 GiB 여유에서도 2-way 유지
+        assert_eq!(tables_mem_concurrency_cap(16 * M, Some(1 * G), 2), 2);
+        assert_eq!(tables_mem_concurrency_cap(1024 * M, None, 2), 2);
+
+        // 총 grant 가 36 GiB 여도 이미 형제 태스크가 메모리를 써서 실시간 여유가 6 GiB 뿐이면 3-way(emit+tables+sem) 비활성화
+        assert!(!can_dag_parallel_with(4, Some(36 * G), Some(6 * G), 155_000, 700 * M));
+        // 실시간 여유가 20 GiB 이상이면 3-way 허용
+        assert!(can_dag_parallel_with(4, Some(36 * G), Some(20 * G), 155_000, 700 * M));
+    }
+
+    #[test]
+    fn dag_mem_allows_more_heavy_protects_lake_and_prevents_deadlock() {
+        const G: u64 = 1 << 30;
+
+        // 실행 중인 heavy 가 0개이면 교착 방지를 위해 잔여 메모리가 작아도 반드시 1개 진입 허용
+        assert!(dag_mem_allows_more_heavy(0, 0, false, Some(1 * G), Some(44 * G)));
+        assert!(dag_mem_allows_more_heavy(0, 0, true, Some(1 * G), Some(44 * G)));
+
+        // 일반 heavy 가 돌고 있을 때 잔여 < 8 GiB 이면 보류, >= 8 GiB 이면 허용
+        assert!(!dag_mem_allows_more_heavy(1, 0, false, Some(7 * G), Some(44 * G)));
+        assert!(dag_mem_allows_more_heavy(1, 0, false, Some(8 * G), Some(44 * G)));
+
+        // lake build 가 실행 중이거나 진입하려는 태스크가 lake 이면 12 GiB 이상 여유가 있을 때만 추가 진입 허용
+        assert!(!dag_mem_allows_more_heavy(1, 1, false, Some(10 * G), Some(44 * G)));
+        assert!(!dag_mem_allows_more_heavy(1, 0, true, Some(10 * G), Some(44 * G)));
+        assert!(dag_mem_allows_more_heavy(1, 1, false, Some(12 * G), Some(44 * G)));
+        assert!(dag_mem_allows_more_heavy(2, 0, false, None, None));
     }
 }

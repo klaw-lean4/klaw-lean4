@@ -18,7 +18,7 @@ use regex::Regex;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -1102,24 +1102,23 @@ pub fn main(args: &[String]) {
         let _ = rayon::ThreadPoolBuilder::new().num_threads(jobs).build_global();
     }
     std::fs::create_dir_all(&out).unwrap();
-    let f = BufReader::with_capacity(1 << 20, File::open(&laws_path).expect("법령 JSONL 을 열지 못함"));
-    let mut laws = Vec::new();
-    for ln in f.lines() {
-        let ln = ln.expect("입력을 읽지 못함");
-        if ln.trim().is_empty() { continue; }
-        if let Some(l) = Law::from_line(&ln).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2); }) {
-            laws.push(l);
-        }
-    }
-    let (pairs, why) = scan(&laws);
-    write_jsonl(&pairs, &out);
-    let mods = if no_lean { vec![] } else { emit(&pairs, &out) };
+    let laws = crate::law::read_laws_compact(&laws_path).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    });
+    let out_j = run(&laws, &out, no_lean);
+    println!("{}", out_j.dumps());
+}
+
+pub fn run(laws: &[Law], out: &Path, no_lean: bool) -> J {
+    let (pairs, why) = scan(laws);
+    write_jsonl(&pairs, out);
+    let mods = if no_lean { vec![] } else { emit(&pairs, out) };
     let line = summary(&pairs, &why);
-    let out_j = J::Obj(vec![
+    J::Obj(vec![
         ("mods", J::Arr(mods.into_iter().map(J::s).collect())),
         ("line", J::Str(line)),
-    ]);
-    println!("{}", out_j.dumps());
+    ])
 }
 
 #[cfg(test)]

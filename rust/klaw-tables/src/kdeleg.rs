@@ -14,7 +14,7 @@ use regex::Regex;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -532,6 +532,17 @@ pub fn write_jsonl(recs: &[Rec], out: &Path) {
     f.flush().unwrap();
 }
 
+pub fn run(laws: &[Law], out: &Path, date: &str, no_lean: bool) -> J {
+    let (recs, why) = scan(laws, date);
+    write_jsonl(&recs, out);
+    let mods = if no_lean { vec![] } else { emit(&recs, out) };
+    let line = summary(&recs, &why);
+    J::Obj(vec![
+        ("mods", J::Arr(mods.into_iter().map(J::s).collect())),
+        ("line", J::Str(line)),
+    ])
+}
+
 pub fn main(args: &[String]) {
     let (mut laws_path, mut out, mut date, mut no_lean, mut jobs) = (None, None, String::new(), false, 0usize);
     let mut i = 0;
@@ -552,23 +563,11 @@ pub fn main(args: &[String]) {
         let _ = rayon::ThreadPoolBuilder::new().num_threads(jobs).build_global();
     }
     std::fs::create_dir_all(&out).unwrap();
-    let f = BufReader::with_capacity(1 << 20, File::open(&laws_path).expect("법령 JSONL 을 열지 못함"));
-    let mut laws = Vec::new();
-    for ln in f.lines() {
-        let ln = ln.expect("입력을 읽지 못함");
-        if ln.trim().is_empty() { continue; }
-        if let Some(l) = Law::from_line(&ln).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(2); }) {
-            laws.push(l);
-        }
-    }
-    let (recs, why) = scan(&laws, &date);
-    write_jsonl(&recs, &out);
-    let mods = if no_lean { vec![] } else { emit(&recs, &out) };
-    let line = summary(&recs, &why);
-    let out_j = J::Obj(vec![
-        ("mods", J::Arr(mods.into_iter().map(J::s).collect())),
-        ("line", J::Str(line)),
-    ]);
+    let laws = crate::law::read_laws_compact(&laws_path).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    });
+    let out_j = run(&laws, &out, &date, no_lean);
     println!("{}", out_j.dumps());
 }
 
@@ -615,19 +614,19 @@ mod tests {
 
     #[test]
     fn strip_nested_parens_and_excl_items_work() {
-        use crate::law::{Item, Para, Sub};
+        use crate::law::{Flag, Item, Para, Sub};
         assert_eq!(strip_parens("가(부속(배관)포함)나"), "가나");
         let art = Article {
             code: 1000,
             title: None,
             text: String::new(),
-            deleted: Value::Bool(false),
+            deleted: Flag(false),
             effective: Value::Null,
-            future: Value::Bool(false),
+            future: Flag(false),
             paras: vec![Para {
                 no: 1,
                 text: "다음 각 호의 기준은 대통령령으로 정한다.".into(),
-                deleted: Value::Bool(false),
+                deleted: Flag(false),
                 items: vec![Item {
                     no: 1000,
                     text: "총리령으로 정하는 사항".into(),
