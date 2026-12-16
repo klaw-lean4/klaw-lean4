@@ -429,7 +429,10 @@ pub fn scan(pack: Option<&Pack>) -> Result<(Vec<J>, Vec<Item2>, Stats), ValueErr
     for li in [1usize, 2] {
         for a in &pk.laws[li].articles {
             if !truthy(&a.deleted) {
-                nat.entry(title_key(&a.title)).or_default().push((li, a.code));
+                let tk = title_key(&a.title);
+                if !tk.is_empty() {
+                    nat.entry(tk).or_default().push((li, a.code));
+                }
             }
         }
     }
@@ -478,7 +481,12 @@ pub fn scan(pack: Option<&Pack>) -> Result<(Vec<J>, Vec<Item2>, Stats), ValueErr
             });
         }
         let mut pair_how = "title";
-        let mut cs: Vec<(usize, i64)> = nat.get(&title_key(&a.title)).cloned().unwrap_or_default();
+        let tk = title_key(&a.title);
+        let mut cs: Vec<(usize, i64)> = if !tk.is_empty() {
+            nat.get(&tk).cloned().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         if cs.is_empty() {
             pair_how = "cite";
             for c in r.cite.captures_iter(&raw) {

@@ -39,9 +39,11 @@ macro_rules! re_static {
     };
 }
 
-re_static!(add_amend, r"((?:제\d+조(?:의\d+)?(?:제\d+항)?(?:제\d+호(?:의\d+)?)?\s*(?:(?:및|,|·|ㆍ|부터|까지)\s*)?)+)의\s*개정\s*규정");
-re_static!(add_eff, r"(\d{4}년\s*\d{1,2}월\s*\d{1,2}일|공포\s*후\s*\d+\s*(?:개월|년|일)[^,.]{0,15}날)부터\s*시행");
-re_static!(add_art, r"제(\d+)조(?:의(\d+))?(?:제(\d+)항)?");
+re_static!(add_amend, r"((?:제\d+조(?:의\d+)?(?:제\d+항)?(?:제\d+호(?:의\d+)?)?(?:[가나다라마바사아자차카타파하]목)?\s*(?:(?:및|,|·|ㆍ|부터|까지|~|～)\s*)?)+)의\s*개정\s*규정");
+re_static!(add_eff, r"(\d{4}년\s*\d{1,2}월\s*\d{1,2}일|공포\s*후\s*\d+\s*(?:개월|년|일)[^,.]{0,15}날)부터\s*(?:시행|\z)");
+re_static!(add_art, r"제(\d+)조(?:의(\d+))?(?:제(\d+)항)?(?:제(\d+)호(?:의(\d+))?)?(?:([가나다라마바사아자차카타파하])목)?");
+re_static!(add_art_head_rx, r"제\d+조(?:의\d+)?\s*\(([^)]*)\)");
+re_static!(add_quoted_law_rx, r"「([^」]{1,80})」");
 re_static!(amend_mark, r"[<〈＜\[〔【]\s*(?:개\s*정|신\s*설|전\s*문\s*개\s*정|본\s*조\s*신\s*설|제\s*목\s*개\s*정)([^>〉＞\]〕】]*)[>〉＞\]〕】]");
 re_static!(ymd_rx, r"(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})");
 re_static!(detc_deadline, r"(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})\.\s*(?:을|를)?\s*(?:시한으로|까지)");
@@ -91,7 +93,9 @@ fn detc_jumun_rx() -> &'static fancy_regex::Regex {
 
 fn detc_sent_rx() -> &'static fancy_regex::Regex {
     static R: OnceLock<fancy_regex::Regex> = OnceLock::new();
-    R.get_or_init(|| frx(r"(?<=다)\.(?=\s|\z)|(?<=[고며])\s*,(?=\s)"))
+    R.get_or_init(|| {
+        frx(r"(?<=다)\.(?=\s|\z)|(?<=[고며])\s*,(?=\s)|(?<=아니하고|아니하며|위반되고|위반되며)(?=\s)|;|\n(?=\s*\d+\.\s)")
+    })
 }
 
 fn detc_gu_rx() -> &'static fancy_regex::Regex {
@@ -106,7 +110,7 @@ fn detc_qual_rx() -> &'static fancy_regex::Regex {
 
 fn detc_unit_rx() -> &'static fancy_regex::Regex {
     static R: OnceLock<fancy_regex::Regex> = OnceLock::new();
-    R.get_or_init(|| frx(r",|(?<![가-힣])및(?![가-힣])|(?<=부분)(?:과|와)(?=\s)"))
+    R.get_or_init(|| frx(r",|[·ㆍ]|(?<![가-힣])및(?![가-힣])|(?<=[조항호목0-9]|부분)(?:과|와)(?=\s)"))
 }
 
 fn detc_mask_rxs() -> &'static [Regex] {
@@ -296,7 +300,7 @@ struct Addendum {
     /// 개정규정이 가리키는 조와 그 문장 앞 120자(번호)
     refs: Vec<(Code, u32)>,
     quotes: Vec<String>,
-    dates: IndexMap<(Code, String), BTreeSet<String>>,
+    dates: IndexMap<(Code, String, String, String), BTreeSet<String>>,
 }
 
 pub struct Law {
@@ -455,22 +459,108 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
             quotes: Vec::new(),
             dates: IndexMap::new(),
         };
+        let self_norm = norm(&l.name);
+        let mut other_law_art = false;
         for sent in add_sent_split(add_text) {
-            let dm = add_eff().captures(sent).map(|c| c.get(1).unwrap().as_str().to_string());
+            let heads: Vec<(usize, bool)> = add_art_head_rx()
+                .captures_iter(sent)
+                .map(|c| {
+                    let pos = c.get(0).unwrap().start();
+                    let ttl = c.get(1).map_or("", |g| g.as_str());
+                    let is_other = ttl.contains("다른") && (ttl.contains("개정") || ttl.contains("폐지"));
+                    (pos, is_other)
+                })
+                .collect();
+            let effs: Vec<(usize, String)> = add_eff()
+                .captures_iter(sent)
+                .map(|c| (c.get(0).unwrap().start(), c.get(1).unwrap().as_str().to_string()))
+                .collect();
             let mut qi: Option<u32> = None;
             for m in add_amend().captures_iter(sent) {
-                for am in add_art().captures_iter(m.get(1).unwrap().as_str()) {
-                    let code = artnum(&am[1], am.get(2).map_or("", |x| x.as_str()))?;
-                    if let Some(d) = &dm {
-                        let pn = am.get(3).map_or("", |x| x.as_str()).to_string();
-                        ad.dates.entry((code.clone(), pn)).or_default().insert(d.clone());
+                let m0 = m.get(0).unwrap();
+                let m_start = m0.start();
+                let m_end = m0.end();
+                let active_other = heads
+                    .iter()
+                    .rev()
+                    .find(|&&(p, _)| p <= m_start)
+                    .map(|&(_, o)| o)
+                    .unwrap_or(other_law_art);
+                if active_other {
+                    continue;
+                }
+                // 바로 앞에 타법 `「...」` 이 붙은 개정규정(예: `「타법」 제99조의 개정규정`)은 본 법이 아니다 (#559).
+                let prefix = &sent[..m_start];
+                if let Some(qc) = add_quoted_law_rx().captures_iter(prefix).last() {
+                    let q0 = qc.get(0).unwrap();
+                    let qname = norm(qc.get(1).unwrap().as_str());
+                    let between = &prefix[q0.end()..];
+                    if !qname.is_empty()
+                        && qname != self_norm
+                        && between.chars().count() <= 60
+                        && !between.contains("이 법")
+                        && !between.contains("이 영")
+                        && !between.contains("이 규칙")
+                        && !between.contains("이 조례")
+                        && !between.contains("같은 법")
+                        && !between.contains("다만")
+                    {
+                        continue;
                     }
+                }
+                // 한 문장에 시행일이 둘 이상이면 개정규정 뒤에 오는 가장 가까운 시행일을 연결한다 (#559).
+                let dm: Option<&str> = effs
+                    .iter()
+                    .find(|&&(pos, _)| pos >= m_end)
+                    .map(|(_, d)| d.as_str())
+                    .or_else(|| if effs.len() == 1 { Some(effs[0].1.as_str()) } else { None });
+                let m1 = m.get(1).unwrap().as_str();
+                let mut prev: Option<(usize, i64, bool)> = None;
+                for am in add_art().captures_iter(m1) {
+                    let am0 = am.get(0).unwrap();
+                    let main_s = &am[1];
+                    let sub_s = am.get(2).map_or("", |x| x.as_str());
+                    let pn = am.get(3).map_or("", |x| x.as_str()).to_string();
+                    let item_s = match (am.get(4), am.get(5)) {
+                        (Some(i), Some(ib)) => format!("{}의{}", i.as_str(), ib.as_str()),
+                        (Some(i), None) => i.as_str().to_string(),
+                        _ => String::new(),
+                    };
+                    let mok_s = am.get(6).map_or("", |x| x.as_str()).to_string();
+                    let code = artnum(main_s, sub_s)?;
+                    let plain_art = sub_s.is_empty() && pn.is_empty() && item_s.is_empty() && mok_s.is_empty();
+                    let cur_main = main_s.parse::<i64>().ok();
                     let q = *qi.get_or_insert_with(|| {
                         ad.quotes.push(prefix_chars(sent, 120).to_string());
                         (ad.quotes.len() - 1) as u32
                     });
+                    if let (Some((pe, p_main, true)), Some(c_main), true) = (prev, cur_main, plain_art) {
+                        let sep = strip(&m1[pe..am0.start()]);
+                        if matches!(sep, "부터" | "~" | "～") && c_main > p_main && c_main - p_main <= 200 {
+                            for n in (p_main + 1)..c_main {
+                                let mid = Code::S(n * 1000);
+                                if let Some(d) = dm {
+                                    ad.dates
+                                        .entry((mid.clone(), String::new(), String::new(), String::new()))
+                                        .or_default()
+                                        .insert(d.to_string());
+                                }
+                                ad.refs.push((mid, q));
+                            }
+                        }
+                    }
+                    if let Some(d) = dm {
+                        ad.dates
+                            .entry((code.clone(), pn, item_s, mok_s))
+                            .or_default()
+                            .insert(d.to_string());
+                    }
                     ad.refs.push((code, q));
+                    prev = cur_main.map(|cm| (am0.end(), cm, plain_art));
                 }
+            }
+            if let Some(&(_, last_other)) = heads.last() {
+                other_law_art = last_other;
             }
         }
         Some(ad)
@@ -1082,9 +1172,12 @@ impl Checker {
     pub fn check_ref(&self, r: &mut Obj, want_jun: bool) -> R<RefOut> {
         let mut out = RefOut { fault: None, ok: false, recv: None, jun: None };
         let finish = |r: &mut Obj, mut out: RefOut| -> R<RefOut> {
-            if let Some(Value::String(d)) = r.get("dst") {
-                if !d.is_empty() {
-                    out.recv = Some((py_str(get(r, "src")?), d.clone(), get_code(r, "dst_art")?));
+            // 실재 조·항·호로 해소된 인용(`out.ok`)만 위임 이행 수신으로 인정한다 (#559).
+            if out.ok {
+                if let Some(Value::String(d)) = r.get("dst") {
+                    if !d.is_empty() {
+                        out.recv = Some((py_str(get(r, "src")?), d.clone(), get_code(r, "dst_art")?));
+                    }
                 }
             }
             if want_jun {
@@ -1308,9 +1401,18 @@ impl Checker {
                     ]));
                 }
             }
-            for ((code, pn), ds) in &ad.dates {
+            for ((code, pn, itn, mkn), ds) in &ad.dates {
                 if ds.len() > 1 {
-                    let pl = if pn.is_empty() { String::new() } else { format!("제{pn}항") };
+                    let mut pl = String::new();
+                    if !pn.is_empty() {
+                        pl.push_str(&format!("제{pn}항"));
+                    }
+                    if !itn.is_empty() {
+                        pl.push_str(&format!("제{itn}호"));
+                    }
+                    if !mkn.is_empty() {
+                        pl.push_str(&format!("{mkn}목"));
+                    }
                     out.push(obj(vec![
                         ("grade", s("M")),
                         ("kind", s("addendumDateClash")),
@@ -1684,9 +1786,36 @@ fn detc_phrases(sent: &str, sb: &[usize], ms: &str, mb: &[usize], start_c: usize
     out
 }
 
+fn detc_same_law_before(s: &str) -> bool {
+    let t = s.trim_end();
+    t.ends_with("같은 법")
+        || t.ends_with("같은법")
+        || t.ends_with("동법")
+        || t.ends_with("위 법")
+        || t.ends_with("위법")
+}
+
+fn detc_elem_text(el: roxmltree::Node) -> String {
+    let mut out = String::new();
+    for n in el.descendants() {
+        if n.is_text() {
+            if let Some(t) = n.text() {
+                out.push_str(t);
+            }
+        } else if n.is_element() {
+            let tag = n.tag_name().name();
+            if matches!(tag, "br" | "BR" | "p" | "P" | "div" | "DIV" | "li" | "LI") {
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
 fn detc_targets(jumun: &str, ck: &Checker) -> R<Vec<(&'static str, Vec<DetcTarget>)>> {
     let mut out: Vec<(&'static str, Vec<DetcTarget>)> = Vec::new();
     let mut last_hbh: Option<usize> = None;
+    let mut last_law: Option<(usize, bool)> = None;
     for sent in detc_split_sents(jumun) {
         if strip(sent).is_empty() {
             continue;
@@ -1774,56 +1903,117 @@ fn detc_targets(jumun: &str, ck: &Checker) -> R<Vec<(&'static str, Vec<DetcTarge
                         u1
                     }
                 };
-                if let Some(am) = detc_art_rx().captures(u_ms) {
+                // 한 단위 안의 모든 조(`제1조부터 제3조까지` 등)를 순회한다 (#554).
+                let mut caps: Vec<(usize, usize, Code)> = Vec::new();
+                for am in detc_art_rx().captures_iter(u_ms) {
                     let am0 = am.get(0).unwrap();
                     let am_s_c = ci_of(&mb, mb[u0] + am0.start());
                     let am_e_c = ci_of(&mb, mb[u0] + am0.end());
                     if am_s_c < qpos_c {
-                        let (li_opt, old, name_end_c) = detc_law_before(ck, &ms, &mb, am_s_c);
-                        if let Some(li) = li_opt {
-                            let between = &sent[sb[name_end_c]..sb[am_s_c]];
-                            cur = Some(li);
-                            cur_old = old || detc_old_rx().is_match(between);
-                        }
-                        if let Some(li) = cur {
-                            let add_lo = u0.max(am_s_c.saturating_sub(10));
-                            if !detc_addenda_rx().is_match(&ms[mb[add_lo]..mb[am_s_c]]) {
-                                let unit_full = strip(&sent[sb[u0]..sb[u1]]);
-                                let unit: String = unit_full.chars().take(200).collect();
-                                let tail_ms = &ms[mb[am_e_c]..mb[u1]];
-                                let (para, item) = if let Some(sub) = detc_subunit_rx().captures(tail_ms) {
-                                    let p = small_int(&sub[1]);
-                                    let it = if let Some(i_m) = sub.get(2) {
-                                        artnum(i_m.as_str(), sub.get(3).map_or("", |x| x.as_str()))?
-                                    } else {
-                                        Code::S(0)
-                                    };
-                                    (p, it)
-                                } else {
-                                    (0, Code::S(0))
-                                };
-                                let partial = detc_partial_rx().is_match(tail_ms);
-                                let phrases = detc_phrases(sent, &sb, &ms, &mb, am_e_c, u1);
-                                let deadline = if ruling == "헌법불합치" {
-                                    dl.clone().unwrap_or_default()
-                                } else {
-                                    String::new()
-                                };
-                                targets.push(DetcTarget {
-                                    law_idx: li,
-                                    code: artnum(&am[1], am.get(2).map_or("", |x| x.as_str()))?,
-                                    old: cur_old,
-                                    para,
-                                    item,
-                                    partial,
-                                    phrases,
-                                    unit,
-                                    deadline,
-                                    interim,
-                                });
+                        let code = artnum(&am[1], am.get(2).map_or("", |x| x.as_str()))?;
+                        caps.push((am_s_c, am_e_c, code));
+                    }
+                }
+                let mut prev_cap: Option<(usize, usize, Code)> = None;
+                for ci in 0..caps.len() {
+                    let (am_s_c, am_e_c, ref code) = caps[ci];
+                    let next_s_c = if ci + 1 < caps.len() { caps[ci + 1].0 } else { u1 };
+                    let (li_opt, old, name_end_c) = detc_law_before(ck, &ms, &mb, am_s_c);
+                    if let Some(li) = li_opt {
+                        let between = &sent[sb[name_end_c]..sb[am_s_c]];
+                        cur = Some(li);
+                        cur_old = old || detc_old_rx().is_match(between);
+                        last_law = Some((li, cur_old));
+                    } else if cur.is_none() {
+                        if let Some((lli, lold)) = last_law {
+                            let pre_lo = am_s_c.saturating_sub(24);
+                            if detc_same_law_before(&ms[mb[pre_lo]..mb[am_s_c]]) {
+                                cur = Some(lli);
+                                cur_old = lold || detc_old_rx().is_match(&sent[sb[pre_lo]..sb[am_s_c]]);
                             }
                         }
                     }
+                    let Some(li) = cur else { continue };
+                    let add_lo = u0.max(am_s_c.saturating_sub(10));
+                    if detc_addenda_rx().is_match(&ms[mb[add_lo]..mb[am_s_c]]) {
+                        continue;
+                    }
+                    let unit_full = strip(&sent[sb[u0]..sb[u1]]);
+                    let unit: String = unit_full.chars().take(200).collect();
+                    let deadline = if ruling == "헌법불합치" {
+                        dl.clone().unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    // `제A조부터 제B조까지` 범위 전개 (#554)
+                    if let Some((p_li, p_e_c, ref p_code)) = prev_cap {
+                        if p_li == li {
+                            let sep = strip(&ms[mb[p_e_c]..mb[am_s_c]]);
+                            if matches!(sep, "부터" | "~" | "～") {
+                                if let Some(idx) = ck.idx(&ck.laws[li].id) {
+                                    let mut mids: Vec<Code> = idx
+                                        .iter()
+                                        .filter(|(c, arts)| *c > p_code && *c < code && arts.iter().any(|a| !a.deleted))
+                                        .map(|(c, _)| c.clone())
+                                        .collect();
+                                    mids.sort();
+                                    for mc in mids {
+                                        targets.push(DetcTarget {
+                                            law_idx: li,
+                                            code: mc,
+                                            old: cur_old,
+                                            para: 0,
+                                            item: Code::S(0),
+                                            partial: false,
+                                            phrases: vec![],
+                                            unit: unit.clone(),
+                                            deadline: deadline.clone(),
+                                            interim,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let tail_ms = &ms[mb[am_e_c]..mb[next_s_c]];
+                    let (para, item) = if let Some(sub) = detc_subunit_rx().captures(tail_ms) {
+                        let p = small_int(&sub[1]);
+                        let it = if let Some(i_m) = sub.get(2) {
+                            artnum(i_m.as_str(), sub.get(3).map_or("", |x| x.as_str()))?
+                        } else {
+                            Code::S(0)
+                        };
+                        (p, it)
+                    } else {
+                        (0, Code::S(0))
+                    };
+                    let partial = detc_partial_rx().is_match(tail_ms);
+                    let phrases = detc_phrases(sent, &sb, &ms, &mb, am_e_c, next_s_c);
+                    targets.push(DetcTarget {
+                        law_idx: li,
+                        code: code.clone(),
+                        old: cur_old,
+                        para,
+                        item,
+                        partial,
+                        phrases,
+                        unit,
+                        deadline,
+                        interim,
+                    });
+                    prev_cap = Some((li, am_e_c, code.clone()));
+                }
+            }
+        } else {
+            // 앞선 합헌 절에 나온 법률명을 기억해 뒤이은 `같은 법 제N조는 위헌` 절에 이어 준다 (#554).
+            let sb = char_bytes(sent);
+            let (ms, mb) = detc_mask(sent, &sb);
+            for am in detc_art_rx().captures_iter(&ms) {
+                let am_s_c = ci_of(&mb, am.get(0).unwrap().start());
+                let (li_opt, old, name_end_c) = detc_law_before(ck, &ms, &mb, am_s_c);
+                if let Some(li) = li_opt {
+                    let between = &sent[sb[name_end_c]..sb[am_s_c]];
+                    last_law = Some((li, old || detc_old_rx().is_match(between)));
                 }
             }
         }
@@ -1881,13 +2071,13 @@ pub fn detc_file(ck: &Checker, f: &str, snapshot: &str) -> R<(bool, Vec<Obj>)> {
             continue;
         }
         let Some(k) = WANT.iter().find(|w| **w == tn.name()) else { continue };
-        if let Some(t) = el.text() {
-            let t = strip(t);
-            if !t.is_empty() {
-                let e = fields.entry(k).or_default();
-                e.push_str(t);
-                e.push('\n');
-            }
+        // `<br/>` 등 자식 태그가 끼어 있어도 전체 후손 텍스트를 수집한다 (#554).
+        let raw_t = detc_elem_text(el);
+        let t = strip(&raw_t);
+        if !t.is_empty() {
+            let e = fields.entry(k).or_default();
+            e.push_str(t);
+            e.push('\n');
         }
     }
     let fget = |k: &str| fields.get(k).map(|s| s.as_str()).unwrap_or("");
@@ -1899,16 +2089,17 @@ pub fn detc_file(ck: &Checker, f: &str, snapshot: &str) -> R<(bool, Vec<Obj>)> {
     let decided = ymd(if fget("종국일자").is_empty() { fget("선고일자") } else { fget("종국일자") });
     let cases_set: HashSet<&str> = case_no_rx().find_iter(&case).map(|m| m.as_str()).collect();
     let mut done: HashSet<(usize, Code, i64, Code)> = HashSet::new();
-    let mut emitted: HashSet<(usize, Code)> = HashSet::new();
+    let mut emitted: HashSet<(usize, Code, i64, Code)> = HashSet::new();
     let mut out = vec![];
     for (ruling, targets) in detc_targets(&jumun, ck)? {
         for t in targets {
             let l = &ck.laws[t.law_idx];
             let key = (t.law_idx, t.code.clone(), t.para, t.item.clone());
-            if done.contains(&key) || emitted.contains(&(t.law_idx, t.code.clone())) {
+            let whole = (t.law_idx, t.code.clone(), 0, Code::S(0));
+            if done.contains(&key) || emitted.contains(&key) || emitted.contains(&whole) {
                 continue;
             }
-            done.insert(key);
+            done.insert(key.clone());
             let arts: Vec<&Art> = ck
                 .idx(&l.id)
                 .and_then(|m| m.get(&t.code))
@@ -1941,7 +2132,13 @@ pub fn detc_file(ck: &Checker, f: &str, snapshot: &str) -> R<(bool, Vec<Obj>)> {
             let mark = if !base.is_empty() && amended == *base { "전부개정·제정" } else { "개정 표지" };
             let after = clen(&decided) == 8 && !amended.is_empty() && amended > decided;
             let deadline = &t.deadline;
-            let lab = artlabel(&t.code);
+            let mut lab = artlabel(&t.code);
+            if t.para != 0 {
+                lab.push_str(&format!(" 제{}항", t.para));
+            }
+            if t.item != Code::S(0) {
+                lab.push_str(&format!(" {}", itemlabel(&t.item)));
+            }
             let extra = if t.old {
                 " (구판 대상, 주문 문구가 현행 조에 있음)"
             } else if !present.is_empty() {
@@ -1967,7 +2164,7 @@ pub fn detc_file(ck: &Checker, f: &str, snapshot: &str) -> R<(bool, Vec<Obj>)> {
             } else {
                 continue;
             };
-            emitted.insert((t.law_idx, t.code.clone()));
+            emitted.insert(key);
             let annotated = arts
                 .iter()
                 .any(|a| a.note_detc_cases.iter().any(|c| cases_set.contains(c.as_str())));
@@ -2280,5 +2477,167 @@ mod tests {
         let fault = ck.deleg_fault(&d, |_, _, _| false).unwrap();
         assert!(fault.is_some(), "trailing context shadow must not suppress delegationUnreceived");
         assert_eq!(fault.unwrap().get("kind").and_then(|v| v.as_str()), Some("delegationUnreceived"));
+    }
+
+    #[test]
+    fn check_ref_does_not_record_recv_when_target_missing_and_addendum_item_range() {
+        // #559: 인용 불량(ok=false)일 때 deleg 수신 등록(recv)이 되지 않아야 함
+        let mk_art = |body: &str| Art {
+            deleted: false,
+            aeff: String::new(),
+            paras: vec![],
+            amend: String::new(),
+            body: body.into(),
+            note_detc_cases: vec![],
+        };
+        let mut parent_arts = IndexMap::new();
+        parent_arts.insert(Code::S(1000), vec![mk_art("대통령령이 정한다.")]);
+        let mut dec_arts = IndexMap::new();
+        dec_arts.insert(Code::S(1000), vec![mk_art("법 제99조에 따라 정한다.")]);
+        let parent = Law {
+            id: "P1".into(),
+            name: "모법".into(),
+            context: false,
+            leff: "20260101".into(),
+            have: HashSet::new(),
+            annex_unsure: false,
+            arts: parent_arts,
+            add: None,
+            signals: vec![],
+            periods: vec![],
+            expiries: vec![],
+            base_date: String::new(),
+            doc: None,
+            doc_date: String::new(),
+            reg_date: String::new(),
+            old_version: false,
+            eff_digits: "20260101".into(),
+        };
+        let dec = Law {
+            id: "D1".into(),
+            name: "모법 시행령".into(),
+            context: false,
+            leff: "20260101".into(),
+            have: HashSet::new(),
+            annex_unsure: false,
+            arts: dec_arts,
+            add: None,
+            signals: vec![],
+            periods: vec![],
+            expiries: vec![],
+            base_date: String::new(),
+            doc: None,
+            doc_date: String::new(),
+            reg_date: String::new(),
+            old_version: false,
+            eff_digits: "20260101".into(),
+        };
+        let ck = Checker::new(vec![parent, dec], "20260101".into());
+        let mut r = obj(vec![
+            ("src", s("D1")),
+            ("src_name", s("모법 시행령")),
+            ("src_art", Value::from(1000)),
+            ("src_para", Value::from(0)),
+            ("src_item", Value::from(0)),
+            ("dst", s("P1")),
+            ("dst_name", s("모법")),
+            ("dst_art", Value::from(99000)),
+            ("dst_para", Value::from(0)),
+            ("dst_item", Value::from(0)),
+            ("quote", s("법 제99조")),
+        ]);
+        let res = ck.check_ref(&mut r, true).unwrap();
+        assert!(!res.ok);
+        assert!(res.recv.is_none(), "대상 조문이 없는 불량 인용은 deleg 수신(recv)으로 등록되면 안 됨 (#559)");
+
+        // #559: 부칙 절별 시행일 매칭 + 호·목 키 보존 + 범위 전개 + 타법 개정 배제
+        let law_in: LawIn = serde_json::from_value(serde_json::json!({
+            "id": "ADD1",
+            "name": "부칙시험법",
+            "effective": "20260101",
+            "addendum_date": "20260101",
+            "addendum": concat!(
+                "제1조(시행일) 이 법은 2026년 1월 1일부터 시행한다. 다만, 제2조제1항제3호의 개정규정은 2026년 7월 1일부터 시행하고, 제4조부터 제6조까지의 개정규정은 2027년 1월 1일부터 시행한다.\n",
+                "제2조(다른 법률의 개정) 「타법」 제10조의 개정규정은 2028년 1월 1일부터 시행한다."
+            ),
+            "articles": []
+        })).unwrap();
+        let law_add = compact_law(law_in, "20260101", false).unwrap();
+        let add = law_add.add.expect("addendum parsed");
+        assert!(
+            add.dates.get(&(Code::S(2000), "1".into(), "3".into(), String::new())).is_some_and(|s| s.contains("2026년 7월 1일")),
+            "제2조제1항제3호 시행일(2026년 7월 1일)이 호 키로 보존되어야 함: {:?}", add.dates
+        );
+        assert!(
+            add.dates.get(&(Code::S(5000), String::new(), String::new(), String::new())).is_some_and(|s| s.contains("2027년 1월 1일")),
+            "제4조~제6조 범위 중간 조문 제5조 시행일(2027년 1월 1일)이 전개되어야 함: {:?}", add.dates
+        );
+        assert!(
+            !add.dates.keys().any(|(c, _, _, _)| *c == Code::S(10000)),
+            "다른 법률의 개정(「타법」 제10조)은 자법 부칙 시행일 표에 혼입되면 안 됨: {:?}", add.dates
+        );
+    }
+
+    #[test]
+    fn detc_parses_nested_xml_multi_arts_same_law_and_para_dedup() {
+        let dir = std::env::temp_dir().join(format!("klaw_detc_554_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let xml_path = dir.join("case1.xml");
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<DetcService>
+  <사건번호>2025헌바1</사건번호>
+  <종국일자>20250601</종국일자>
+  <주문><p>1. 시험법 제2조제1항 및 제2조제2항은 헌법에 위반된다.</p><p>2. 같은 법 제4조부터 제6조까지는 헌법에 위반되지 아니하고, 같은 법 제7조는 헌법에 위반된다.</p></주문>
+</DetcService>"#;
+        std::fs::write(&xml_path, xml).unwrap();
+        let mk_art = |para_cnt: i64| Art {
+            deleted: false,
+            aeff: "20200101".into(),
+            paras: (1..=para_cnt)
+                .map(|p| Para {
+                    no: Code::S(p),
+                    deleted: false,
+                    items: vec![],
+                })
+                .collect(),
+            amend: String::new(),
+            body: String::new(),
+            note_detc_cases: vec![],
+        };
+        let mut arts = IndexMap::new();
+        arts.insert(Code::S(2000), vec![mk_art(2)]);
+        arts.insert(Code::S(4000), vec![mk_art(1)]);
+        arts.insert(Code::S(5000), vec![mk_art(1)]);
+        arts.insert(Code::S(6000), vec![mk_art(1)]);
+        arts.insert(Code::S(7000), vec![mk_art(1)]);
+        let law = Law {
+            id: "L1".into(),
+            name: "시험법".into(),
+            context: false,
+            leff: "20200101".into(),
+            have: HashSet::new(),
+            annex_unsure: false,
+            arts,
+            add: None,
+            signals: vec![],
+            periods: vec![],
+            expiries: vec![],
+            base_date: String::new(),
+            doc: None,
+            doc_date: String::new(),
+            reg_date: String::new(),
+            old_version: false,
+            eff_digits: "20200101".into(),
+        };
+        let ck = Checker::new(vec![law], "20260101".into());
+        let (_ok, fs) = detc_file(&ck, xml_path.to_str().unwrap(), "20260101").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let msgs: Vec<&str> = fs.iter().filter_map(|f| f.get("msg").and_then(|v| v.as_str())).collect();
+        // 제2조 제1항, 제2조 제2항(같은 조 다른 항 모두 보존), 같은 법 제7조(합헌 뒤 위헌 절에서 같은 법 해소) = 3건
+        assert_eq!(fs.len(), 3, "expected 3 detc faults, got: {msgs:?}");
+        assert!(msgs.iter().any(|m| m.contains("제2조 제1항")), "{msgs:?}");
+        assert!(msgs.iter().any(|m| m.contains("제2조 제2항")), "{msgs:?}");
+        assert!(msgs.iter().any(|m| m.contains("제7조")), "{msgs:?}");
     }
 }

@@ -43,7 +43,20 @@ fn rx_head() -> &'static Regex {
 
 fn rx_head_bad_follow() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"^\s*(?:내지|및|또는|부터|까지|[,ㆍ·~∼-]|제\s*\d)").unwrap())
+    R.get_or_init(|| {
+        Regex::new(r"^\s*(?:내지|및|또는|부터|까지|[,ㆍ·~∼-]|제\s*\d|(?:규정|조항|내용|본문|단서)(?:은|는|이|가|을|를|에|의))")
+            .unwrap()
+    })
+}
+
+fn rx_annex_marker() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r"(?i)(?:부속서|의정서|부록|별표|부칙|부속협정|\bANNEX\b|\bPROTOCOL\b|\bAPPENDIX\b)").unwrap())
+}
+
+fn is_sentence_like(rest: &str) -> bool {
+    let t = rest.trim();
+    t.ends_with("다.") || t.ends_with("다")
 }
 
 fn rx_treaty() -> &'static Regex {
@@ -110,6 +123,9 @@ fn extract_xml_tags(bytes: &[u8]) -> Result<(String, HashMap<String, String>), S
     let mut stack: Vec<String> = Vec::new();
     let mut texts: HashMap<String, String> = HashMap::new();
     let wanted = ["조약내용", "조약일련번호", "조약명_한글", "조약번호", "발효일자", "국회비준동의여부"];
+    let active_wanted = |stack: &[String]| -> Option<String> {
+        stack.iter().rev().find(|tag| wanted.contains(&tag.as_str())).cloned()
+    };
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -118,33 +134,47 @@ fn extract_xml_tags(bytes: &[u8]) -> Result<(String, HashMap<String, String>), S
                 if root_tag.is_empty() {
                     root_tag = name.clone();
                 }
+                if matches!(name.as_str(), "p" | "P" | "br" | "BR" | "div" | "DIV" | "li" | "LI") {
+                    if let Some(cur) = active_wanted(&stack) {
+                        let entry = texts.entry(cur).or_default();
+                        if !entry.is_empty() && !entry.ends_with('\n') {
+                            entry.push('\n');
+                        }
+                    }
+                }
                 stack.push(name);
             }
             Ok(Event::Empty(e)) => {
+                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
                 if root_tag.is_empty() {
-                    root_tag = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                    root_tag = name.clone();
+                }
+                if matches!(name.as_str(), "br" | "BR" | "p" | "P" | "div" | "DIV") {
+                    if let Some(cur) = active_wanted(&stack) {
+                        let entry = texts.entry(cur).or_default();
+                        if !entry.is_empty() && !entry.ends_with('\n') {
+                            entry.push('\n');
+                        }
+                    }
                 }
             }
             Ok(Event::End(_)) => {
                 stack.pop();
             }
             Ok(Event::Text(e)) => {
-                if let Some(cur) = stack.last() {
-                    if wanted.contains(&cur.as_str()) {
-                        let t = e.unescape().map_err(|err| err.to_string())?;
-                        if !t.trim().is_empty() {
-                            texts.entry(cur.clone()).or_default().push_str(&t);
-                        }
+                // `<조약내용>` 내부에 `<p>`/`<span>` 등 중첩 태그가 있어도 가장 가까운 대상 태그에 누적한다 (#562).
+                if let Some(cur) = active_wanted(&stack) {
+                    let t = e.unescape().map_err(|err| err.to_string())?;
+                    if !t.trim().is_empty() {
+                        texts.entry(cur).or_default().push_str(&t);
                     }
                 }
             }
             Ok(Event::CData(e)) => {
-                if let Some(cur) = stack.last() {
-                    if wanted.contains(&cur.as_str()) {
-                        let t = String::from_utf8_lossy(e.as_ref());
-                        if !t.trim().is_empty() {
-                            texts.entry(cur.clone()).or_default().push_str(&t);
-                        }
+                if let Some(cur) = active_wanted(&stack) {
+                    let t = String::from_utf8_lossy(e.as_ref());
+                    if !t.trim().is_empty() {
+                        texts.entry(cur).or_default().push_str(&t);
                     }
                 }
             }
@@ -186,8 +216,14 @@ pub fn parse_treaty_bytes(bytes: &[u8]) -> Result<Option<Treaty>, String> {
             let code = artnum(main_s, sub_s);
             let full = cap.get(0).unwrap();
             if !heads.is_empty() && code == 1000 {
-                stop = full.start();
-                break;
+                // 본문 서술 문장(`제1조 ...한다.`)을 부속서 시작 경계로 오인하지 않는다 (#562).
+                let prev_en = heads.last().unwrap().1;
+                let has_annex = rx_annex_marker().is_match(&text[prev_en..full.start()]);
+                if has_annex || !is_sentence_like(rest) {
+                    stop = full.start();
+                    break;
+                }
+                continue;
             }
             if let Some(&(_, _, prev_code)) = heads.last() {
                 if code <= prev_code {
@@ -494,5 +530,22 @@ mod tests {
 
         let xml_u = r#"<TrtyService><조약일련번호>103</조약일련번호><조약명_한글>미상협정</조약명_한글><조약내용></조약내용></TrtyService>"#;
         assert_eq!(parse_treaty_bytes(xml_u.as_bytes()).unwrap().unwrap().ratified, "");
+    }
+
+    #[test]
+    fn parse_treaty_nested_tags_and_inline_article1_ref() {
+        // #562: 중첩 태그(`<p>`) 보존 및 본문 내 `제1조 규정은 ...한다.` 오절단 방지
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<TrtyService>
+  <조약일련번호>201</조약일련번호>
+  <조약명_한글>항공협정</조약명_한글>
+  <조약번호>2101</조약번호>
+  <발효일자>20250101</발효일자>
+  <조약내용><p>제1조 목적</p><p>목적 본문</p><p>제2조 적용범위</p><p>제1조 규정은 민간항공기에 적용한다.</p><p>제3조 효력</p><p>효력 본문</p></조약내용>
+</TrtyService>"#;
+        let t = parse_treaty_bytes(xml.as_bytes()).unwrap().unwrap();
+        assert_eq!(t.n, 3, "제1~3조 모두 추출되어야 함: {:?}", t.arts.keys().collect::<Vec<_>>());
+        assert!(t.contiguous);
+        assert!(t.arts.contains_key(&3000));
     }
 }

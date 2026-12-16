@@ -648,12 +648,71 @@ fn local_addr(subj: &str) -> &'static str {
     "other"
 }
 
+/// 지자체 기관명(`서울특별시종로구` 등)에서 광역·기초 행정구역 토큰을 모두 분리한다 (#563).
+fn org_tokens(org: &str) -> Vec<String> {
+    let mut toks: Vec<String> = Vec::new();
+    let mut push_tok = |s: &str| {
+        if s.chars().count() >= 2 && !toks.iter().any(|x| x == s) {
+            toks.push(s.to_string());
+        }
+    };
+    let ns: String = org.split_whitespace().collect();
+    push_tok(&ns);
+    for t in org.split_whitespace() {
+        push_tok(t);
+    }
+    const SUFS: &[&str] = &["특별자치시", "특별자치도", "특별시", "광역시", "자치도", "도", "시", "군", "구"];
+    let mut rem = ns.as_str();
+    while !rem.is_empty() {
+        let mut best: Option<usize> = None;
+        for suf in SUFS {
+            if let Some(pos) = rem.find(suf) {
+                let end = pos + suf.len();
+                // 1글자 토큰(`구` 단독 등)이 나오지 않도록 최소 2글자 이상인 경계만 채택한다.
+                if rem[..end].chars().count() >= 2 {
+                    best = Some(match best {
+                        Some(b) => b.min(end),
+                        None => end,
+                    });
+                }
+            }
+        }
+        if let Some(end) = best {
+            push_tok(&rem[..end]);
+            rem = &rem[end..];
+        } else {
+            push_tok(rem);
+            break;
+        }
+    }
+    toks
+}
+
 fn local_law_name(n: &str, org: &str) -> bool {
     if n.contains("조례") {
         return true;
     }
     let k: String = n.split_whitespace().collect();
-    org.split_whitespace().any(|t| t.chars().count() >= 2 && k.starts_with(t))
+    org_tokens(org).iter().any(|t| k.starts_with(t.as_str()))
+}
+
+/// 법령명 `n` 이 조례·규칙의 상위 법령 근거(헌법·법률·시행령·시행규칙, 규칙의 경우 조례)인지 판정한다 (#563).
+fn is_non_statutory_name(k: &str) -> bool {
+    const NON_STAT: &[&str] = &[
+        "훈령", "예규", "고시", "지침", "요령", "내규", "학칙", "정관",
+        "조약", "협약", "협정", "의정서", "규약", "헌장", "약정", "선언", "결의",
+    ];
+    if NON_STAT.iter().any(|s| k.ends_with(s)) {
+        return true;
+    }
+    // 타 지자체 규칙(`부산광역시 ... 규칙` 등, `시행규칙`은 제외)도 상위 법령 근거로 보지 않는다.
+    if k.ends_with("규칙") && !k.ends_with("시행규칙") {
+        const MUNI: &[&str] = &["특별자치시", "특별자치도", "특별시", "광역시", "자치도"];
+        if MUNI.iter().any(|m| k.contains(m)) {
+            return true;
+        }
+    }
+    false
 }
 
 fn local_basis(ref_texts: &[String], lv: i64, org: &str) -> bool {
@@ -661,8 +720,15 @@ fn local_basis(ref_texts: &[String], lv: i64, org: &str) -> bool {
     for t in ref_texts {
         if let Some(m) = x.local_ref_law.captures(t) {
             let n = m.name("n").map_or("", |g| strip(g.as_str()));
-            let local = !n.is_empty() && local_law_name(n, org);
-            if !local || (lv >= 6 && n.contains("조례")) {
+            if n.is_empty() {
+                return true;
+            }
+            let k: String = n.split_whitespace().collect();
+            if is_non_statutory_name(&k) {
+                continue;
+            }
+            let local = local_law_name(n, org);
+            if !local || (lv >= 6 && k.ends_with("조례")) {
                 return true;
             }
         }
@@ -1126,4 +1192,29 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
         }
     }
     Ok(Records { norms, qtys, defs, typing, dls, qty_dropped: dropped, local_reserve })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_law_name_splits_compound_org_and_basis_rejects_non_statutory() {
+        // #563: 공백 없는 광역+기초 기관명에서 기초단체명("종로구") 분리 인식
+        assert!(local_law_name("종로구 공유재산 관리 규칙", "서울특별시종로구"));
+        assert!(local_law_name("서울특별시 행정기구 규칙", "서울특별시종로구"));
+        assert!(!local_law_name("건축법", "서울특별시종로구"));
+
+        // #563: 행정규칙(훈령·예규·고시·지침), 조약·협약, 자기 지자체 규칙은 법률유보 근거로 인정하지 않음
+        assert!(!local_basis(&["「행정안전부 훈령」 제3조".into()], 5, "서울특별시종로구"));
+        assert!(!local_basis(&["「국토교통부 고시」 제5조".into()], 5, "서울특별시종로구"));
+        assert!(!local_basis(&["「한미 조약」 제2조".into()], 5, "서울특별시종로구"));
+        assert!(!local_basis(&["「종로구 공유재산 관리 규칙」 제4조".into()], 5, "서울특별시종로구"));
+        assert!(!local_basis(&["「서울특별시 건축 조례 시행규칙」 제2조".into()], 6, "서울특별시"));
+
+        // 상위 법령 근거(법률·시행령·시행규칙, 규칙의 경우 조례)는 계속 인정
+        assert!(local_basis(&["「지방자치법」 제28조".into()], 5, "서울특별시종로구"));
+        assert!(local_basis(&["「지방자치법 시행령」 제10조".into()], 5, "서울특별시종로구"));
+        assert!(local_basis(&["「서울특별시 건축 조례」 제5조".into()], 6, "서울특별시"));
+    }
 }

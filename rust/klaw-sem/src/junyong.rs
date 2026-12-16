@@ -203,7 +203,7 @@ pub fn edges(junyong: &[Value], byid: &HashSet<String>) -> R<Vec<Value>> {
         }
     }
     let comp = cyclic_comp(&g);
-    let mut edges: BTreeMap<(String, i64, i64, String, i64, i64), &Value> = BTreeMap::new();
+    let mut edges: BTreeMap<(String, i64, i64, i64, String, i64, i64, i64, String), &Value> = BTreeMap::new();
     for j in junyong {
         if !(truthy(j.get("subs")) && truthy(j.get("dst"))) {
             continue;
@@ -219,7 +219,13 @@ pub fn edges(junyong: &[Value], byid: &HashSet<String>) -> R<Vec<Value>> {
                 continue;
             }
         }
-        edges.insert((src, a.1, gi(j, "src_para")?, dst, b.1, gi(j, "dst_para")?), j);
+        let src_item = j.get("src_item").and_then(|v| v.as_i64()).unwrap_or(0);
+        let dst_item = j.get("dst_item").and_then(|v| v.as_i64()).unwrap_or(0);
+        let subs_key = serde_json::to_string(j.get("subs").unwrap_or(&Value::Null)).unwrap_or_default();
+        edges.insert(
+            (src, a.1, gi(j, "src_para")?, src_item, dst, b.1, gi(j, "dst_para")?, dst_item, subs_key),
+            j,
+        );
     }
     Ok(edges.into_values().cloned().collect())
 }
@@ -281,6 +287,8 @@ pub fn propagate(
             None => continue,
         };
         let (dst_art, dst_para) = (gi(j, "dst_art")?, gi(j, "dst_para")?);
+        let dst_item = j.get("dst_item").and_then(|v| v.as_i64()).unwrap_or(0);
+        let src_item = j.get("src_item").and_then(|v| v.as_i64()).unwrap_or(0);
         let dst_exp = dst_expired.get(&dst_id).map(|v| v.as_slice()).unwrap_or(&[]);
         let sb = Subst::new(j.get("subs").unwrap_or(&Value::Null));
         let mut subres = vec![];
@@ -290,6 +298,9 @@ pub fn propagate(
                 continue;
             }
             if dst_para != 0 && r.get("para") != Some(&Value::from(dst_para)) {
+                continue;
+            }
+            if dst_item != 0 && r.get("item") != Some(&Value::from(dst_item)) {
                 continue;
             }
             let mut irs = vec![];
@@ -314,6 +325,9 @@ pub fn propagate(
             }
             o.insert("art".into(), j["src_art"].clone());
             o.insert("para".into(), j["src_para"].clone());
+            if src_item != 0 {
+                o.insert("item".into(), Value::from(src_item));
+            }
             o.insert("ir".into(), Value::Array(irs));
             let t = sb.sub(r.get("text").unwrap_or(&Value::String(String::new())), Some("text"), &mut audit);
             o.insert("text".into(), t);
@@ -322,6 +336,12 @@ pub fn propagate(
         for e in &mut audit[a0..] {
             for k in ["src", "src_art", "src_para", "dst", "dst_art", "dst_para"] {
                 e.insert(k.into(), j[k].clone());
+            }
+            if src_item != 0 {
+                e.insert("src_item".into(), Value::from(src_item));
+            }
+            if dst_item != 0 {
+                e.insert("dst_item".into(), Value::from(dst_item));
             }
         }
         if subres.is_empty() {
@@ -334,6 +354,9 @@ pub fn propagate(
         jf.insert("law".into(), j["dst"].clone());
         jf.insert("art".into(), j["dst_art"].clone());
         jf.insert("para".into(), j["dst_para"].clone());
+        if dst_item != 0 {
+            jf.insert("item".into(), Value::from(dst_item));
+        }
         jf.insert("subs".into(), j["subs"].clone());
         let jf = Value::Object(jf);
         for mut n in norms {
@@ -424,5 +447,24 @@ mod tests {
         let rows = load_dst(&p, &arts).unwrap().unwrap();
         assert_eq!(rows.len(), 4, "article/para 외 item/mok/subitem 도 모두 로드되어야 함 (#534)");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_edges_preserves_distinct_items_and_subs_in_same_para() {
+        let j1 = json!({
+            "src": "L1", "src_art": 10000, "src_para": 1, "src_item": 1000,
+            "dst": "L2", "dst_art": 3000, "dst_para": 0, "dst_item": 0,
+            "subs": [["위원장", "시장"]]
+        });
+        let j2 = json!({
+            "src": "L1", "src_art": 10000, "src_para": 1, "src_item": 2000,
+            "dst": "L2", "dst_art": 3000, "dst_para": 0, "dst_item": 0,
+            "subs": [["위원장", "군수"]]
+        });
+        let mut byid = HashSet::new();
+        byid.insert("L1".to_string());
+        byid.insert("L2".to_string());
+        let selected = edges(&[j1, j2], &byid).unwrap();
+        assert_eq!(selected.len(), 2, "같은 조·항의 서로 다른 호(src_item)/치환(subs) 준용 간선이 모두 보존되어야 한다");
     }
 }

@@ -293,8 +293,8 @@ macro_rules! rx {
 }
 
 // CITE: 파이썬의 두 뒤보기 `(?<![가-힣])` 는 뺐다. 그 갈래로 맞으면 바로 앞 글자를 보고, 한글이면 한 글자 뒤에서 다시 찾는다(cite_iter).
-rx!(cite_rx, r"(?:「(?P<law>[^」]{1,80})」\s*(?:\([^)]{0,40}\)\s*)?(?:중\s*)?|(?P<rel>같은\s?법\s?시행(?:령|규칙)|같은\s?법|이\s?(?:법|영|규칙|조례)|같은\s?영|같은\s?규칙|(?:법|영|규칙|조례))\s*(?:중\s*)?)?제(?P<a>\d+)조(?:의(?P<ab>\d+))?(?:\([^()]{1,40}\))?(?:\s*제(?P<p>\d+)항)?(?:\s*제(?P<i>\d+)호(?:의(?P<ib>\d+))?)?(?:\s*(?P<m>[가나다라마바사아자차카타파하])목)?");
-rx!(deleg_rx, r"(대통령령|총리령|[가-힣]+부령|부령|조례|규칙)(?:으로|로)\s*정(?:한다|하는|할|하여|하되)");
+rx!(cite_rx, r"(?:「(?P<law>[^」]{1,80})」\s*(?:\([^)]{0,80}\)\s*)?(?:중\s*)?|(?P<rel>같은\s?법\s?시행(?:령|규칙)|같은\s?법|이\s?(?:법|영|규칙|조례)|같은\s?영|같은\s?규칙|(?:법|영|규칙|조례))\s*(?:중\s*)?)?제(?P<a>\d+)조(?:의(?P<ab>\d+))?(?:\([^()]{1,40}\))?(?:\s*제(?P<p>\d+)항)?(?:\s*제(?P<i>\d+)호(?:의(?P<ib>\d+))?)?(?:\s*(?P<m>[가나다라마바사아자차카타파하])목)?");
+rx!(deleg_rx, r"(대통령령|총리령|[가-힣]+부령|부령|조례|규칙)(?:으로|로|이|가)\s*정(?:한다|하는|할|하여|하되)");
 rx!(junyong_obj_rx, r"^(?:\s|제\d+조(?:의\d+)?|제\d+항|제\d+호(?:의\d+)?|제\d+목|부터|까지|및|또는|와|과|ㆍ|·|,|각\s*호|의|규정|전단|후단|본문|단서|중|\([^()]*\)|「[^」]*」|같은\s*법|이\s*법)*(?:을|를)?\s*(?:각각\s*)?준용한다");
 rx!(sub_rx, r#"["“]([^"”]{1,30})["”](?:은|는)\s*["“]([^"”]{1,30})["”](?:으로|로)"#);
 rx!(jun_this_case_rx, r"^준용한다\.?\s*이\s*경우");
@@ -311,7 +311,8 @@ rx!(quoted_rx, r#""[^"\n]{1,200}?"|“[^“”]{1,200}?”|‘[^‘’]{1,200}?�
 rx!(amend_note_rx, r"\[[^\]]{0,80}(?:종전|본조신설|이동|전문개정|제목개정)[^\]]{0,80}\]|<[^>]{0,60}(?:개정|신설|이동)[^>]{0,60}>");
 rx!(alt_bare_rx, r"([가-힣ㆍ·]{2,}(?:법|법률|령|규칙))\s*제\d+조");
 rx!(kor_word_rx, r"[가-힣ㆍ·]+");
-rx!(amend_text_rx, r"다음과\s*같이\s*개정한다|일부개정|전부개정");
+// 개정문(타법/본법 개정 지시문)만 가리고, 일반 본문·판례의 '(법률 제...호로 일부개정된 것)' 등은 보존한다 (#557).
+rx!(amend_text_rx, r"다음과\s*같이\s*개정한다|(?:을|를)\s*다음과\s*같이\s*(?:한다|신설한다|삭제한다)|(?:일부|전부)개정한다");
 rx!(amend_tail_rx, r"일부개정법률\s*\z|개정법률\s*\z");
 rx!(ext_law_rx, r"(?:(?:^|[^가-힣])[가-힣ㆍ·]{2,}(?:법|법률|령|규칙|규정|의정서|협약|협정|헌장|정관|세칙|지침|요령)|(?:^|[^가-힣])(?:학칙|강령))\s*\z");
 rx!(self_doc_tail_rx, r"(?:^|[^가-힣])(?:이|본)\s*(?:법|영|규칙|조례|요령|지침|규정|세칙|강령|학칙|협약|협정|조약|의정서|규약|헌장|약정)(?:의)?\s*\z");
@@ -1084,7 +1085,7 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
             continue;
         }
         let mut text_s = mask_quotes(text0);
-        if amend_text_rx().is_match(&text_s) {
+        if !is_case && amend_text_rx().is_match(&text_s) {
             text_s = " ".repeat(nchars(&text_s));
         }
         let t = T::new(&text_s);
@@ -1531,12 +1532,13 @@ pub fn annex_one(l: &Law) -> Result<Vec<Annex>, String> {
     if l.context || !l.annex_known {
         return Ok(out);
     }
+    let is_case = klaw_xml::kdocs::is_case_kind(l.doc.as_str());
     for (code, pno, ino, text0, _) in units(l) {
         if !text0.contains("별표") && !text0.contains("별지") {
             continue;
         }
         let text = mask_quotes(&text0);
-        if amend_text_rx().is_match(&text) {
+        if !is_case && amend_text_rx().is_match(&text) {
             continue;
         }
         let t = T::new(&text);
@@ -1969,5 +1971,74 @@ mod tests {
         let p2 = parent_names("건축법 시행규칙");
         assert_eq!(p2.get("영").map(|s| s.as_str()), Some("건축법시행령"));
         assert_eq!(p2.get("법").map(|s| s.as_str()), Some("건축법"));
+    }
+
+    #[test]
+    fn resolve_long_parenthetical_case_amend_and_deleg_subject_particles() {
+        let mut ctx = Ctx::default();
+        ctx.add(&LawHead {
+            id: "L1".into(),
+            kind: "법률".into(),
+            name: "건축법".into(),
+            org: String::new(),
+            context: true,
+            articles: vec![ArtHead { code: PInt::small(1000), deleted: false }],
+        });
+        ctx.finish();
+
+        // #557: 40자 초과 괄호 주석 뒤 인용 + 결정례의 "다음과 같이 개정한다" 본문 미탈락
+        let case_doc = Law {
+            id: "PREC557".into(),
+            name: "판례".into(),
+            doc: "prec".into(),
+            own_name: Some(String::new()),
+            org: String::new(),
+            context: false,
+            annex_known: false,
+            articles: vec![Art {
+                code: PInt::small(200_000_000),
+                text: String::new(),
+                deleted: false,
+                paras: vec![Para {
+                    no: PInt::small(1),
+                    text: "「건축법」(2024년 1월 1일 법률 제19999호로 일부개정되어 시행된 후 부칙에 따라 경과조치가 적용되는 것) 제1조를 다음과 같이 개정한다고 판시하였다.".into(),
+                    deleted: false,
+                    items: vec![],
+                }],
+                own_name: None,
+            }],
+        };
+        let cout = resolve_one(&case_doc, &ctx);
+        assert_eq!(cout.refs.len(), 1, "긴 괄호 주석과 결정례 인용이 탈락하면 안 됨 (#557)");
+        assert_eq!(cout.refs[0].dst.as_deref(), Some("L1"));
+        assert_eq!(cout.refs[0].dst_art, 1000);
+
+        // #559: 주격 조사(`대통령령이 정하는`, `조례가 정하는`) 위임 추출 + 비개정문 '다음과 같이 한다' 미누락
+        let statute = Law {
+            id: "S559".into(),
+            name: "위임법".into(),
+            doc: String::new(),
+            own_name: None,
+            org: String::new(),
+            context: false,
+            annex_known: false,
+            articles: vec![Art {
+                code: PInt::small(1000),
+                text: String::new(),
+                deleted: false,
+                paras: vec![Para {
+                    no: PInt::small(1),
+                    text: "「건축법」 제1조의 기준은 다음과 같이 한다. 세부사항은 대통령령이 정하는 바에 따르며, 지원범위는 조례가 정하는 바에 따른다.".into(),
+                    deleted: false,
+                    items: vec![],
+                }],
+                own_name: None,
+            }],
+        };
+        let sout = resolve_one(&statute, &ctx);
+        assert_eq!(sout.refs.len(), 1, "'기준은 다음과 같이 한다' 문장이 개정문으로 오인되어 통째로 비워지면 안 됨 (#557)");
+        let deleg_tos: Vec<&str> = sout.deleg.iter().map(|d| d.to.as_str()).collect();
+        assert!(deleg_tos.contains(&"대통령령"), "대통령령이 정하는 누락 (#559): {deleg_tos:?}");
+        assert!(deleg_tos.contains(&"조례"), "조례가 정하는 누락 (#559): {deleg_tos:?}");
     }
 }
