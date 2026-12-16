@@ -104,6 +104,28 @@ fn default_fonts() -> Fonts {
     }
 }
 
+fn absolutize(path: &Path) -> std::io::Result<PathBuf> {
+    std::path::absolute(path)
+}
+
+fn verify_pdf_output(pdf: &Path) -> Result<(), String> {
+    let meta = fs::metadata(pdf)
+        .map_err(|e| format!("PDF 출력이 생성되지 않음 ({}): {e}", pdf.display()))?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(format!("PDF 출력이 비어 있음: {}", pdf.display()));
+    }
+    let mut header = [0u8; 5];
+    let mut file = fs::File::open(pdf)
+        .map_err(|e| format!("PDF 출력을 열지 못함 ({}): {e}", pdf.display()))?;
+    use std::io::Read;
+    file.read_exact(&mut header)
+        .map_err(|e| format!("PDF 출력 헤더를 읽지 못함 ({}): {e}", pdf.display()))?;
+    if &header != b"%PDF-" {
+        return Err(format!("PDF 출력 헤더가 올바르지 않음: {}", pdf.display()));
+    }
+    Ok(())
+}
+
 fn which_exists(bin: &str) -> bool {
     Command::new("which")
         .arg(bin)
@@ -357,13 +379,21 @@ fn build_one(root: &Path, lang: &str, fonts: &Fonts, out_dir: &Path, md_only: bo
     let _ = fs::write(&metafile, serde_json::to_string(&meta).unwrap());
 
     let pdf = out_dir.join(format!("klaw-guide-{lang}.pdf"));
+    let tmp_pdf = out_dir.join(format!(".klaw-guide-{lang}.pdf.tmp-{}", std::process::id()));
+    if tmp_pdf.exists() {
+        if let Err(e) = fs::remove_file(&tmp_pdf) {
+            eprintln!("임시 PDF 제거 실패: {e}");
+            let _ = fs::remove_dir_all(&td);
+            return 1;
+        }
+    }
     let guide_tools = root.join("docs/guide/tools");
     let stubs = write_stubs(&td);
     let mut cmd = Command::new("pandoc");
     cmd.current_dir(&td)
         .arg(&src)
         .arg("-o")
-        .arg(&pdf)
+        .arg(&tmp_pdf)
         .args(["-f", "markdown-tex_math_dollars-raw_tex-implicit_figures-smart"])
         .arg("--metadata-file")
         .arg(&metafile)
@@ -397,6 +427,16 @@ fn build_one(root: &Path, lang: &str, fonts: &Fonts, out_dir: &Path, md_only: bo
             eprintln!("pandoc 실행 실패: {e}");
             return 1;
         }
+    }
+    if let Err(e) = verify_pdf_output(&tmp_pdf) {
+        eprintln!("{e}");
+        let _ = fs::remove_file(&tmp_pdf);
+        return 1;
+    }
+    if let Err(e) = fs::rename(&tmp_pdf, &pdf) {
+        eprintln!("PDF 출력 이동 실패: {e}");
+        let _ = fs::remove_file(&tmp_pdf);
+        return 1;
     }
 
     let man_path = out_dir.join("manifest.json");
@@ -499,7 +539,20 @@ pub fn run(args: &[String]) -> i32 {
         i += 1;
     }
 
-    let out = out_dir.unwrap_or_else(|| root.join("docs/guide/pdf"));
+    let root = match absolutize(&root) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("루트 경로 정규화 실패: {e}");
+            return 1;
+        }
+    };
+    let out = match absolutize(&out_dir.unwrap_or_else(|| root.join("docs/guide/pdf"))) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("출력 경로 정규화 실패: {e}");
+            return 1;
+        }
+    };
     let target_langs: Vec<&str> = if langs.is_empty() {
         LANGS.to_vec()
     } else {
@@ -514,4 +567,36 @@ pub fn run(args: &[String]) -> i32 {
         rc |= build_one(&root, lang, &fonts, &out, md_only);
     }
     rc
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absolutize_makes_relative_out_path_absolute() {
+        let cwd = std::env::current_dir().unwrap();
+        let out = absolutize(Path::new(".")).unwrap();
+        assert!(out.is_absolute());
+        assert_eq!(out, cwd);
+        let nested = absolutize(Path::new("relative/out")).unwrap();
+        assert_eq!(nested, cwd.join("relative/out"));
+    }
+
+    #[test]
+    fn verify_pdf_output_rejects_missing_and_empty_files() {
+        let dir = std::env::temp_dir().join(format!("klaw_guide_pdf_verify_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pdf = dir.join("klaw-guide-en.pdf");
+        assert!(verify_pdf_output(&pdf).is_err());
+        fs::write(&pdf, "").unwrap();
+        assert!(verify_pdf_output(&pdf).is_err());
+        fs::write(&pdf, "not a pdf\n").unwrap();
+        assert!(verify_pdf_output(&pdf).is_err());
+        fs::write(&pdf, "%PDF-fake\n").unwrap();
+        assert!(verify_pdf_output(&pdf).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
