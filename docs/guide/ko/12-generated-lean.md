@@ -4,8 +4,8 @@ order: 12
 lang: ko
 title: 생성되는 Lean 코드 읽는 법
 summary: klaw가 출력 디렉터리에 만드는 Lean 프로젝트(<out>/lean/KLawC/)의 폴더 구조, 버킷과 샤드, Checks 접두어, check_symbols.json, 공리 감사 방식을 설명합니다.
-updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+updated: 2026-12-16
+basis_commit: 04dfd237a62a
 sources:
   - rust/klaw-build/src/main.rs
   - rust/klaw-norm/src/main.rs
@@ -98,7 +98,7 @@ theorem L001234_refs_ok_L000001 :
 | `F` | `f{k}_resolved` | `fit_resolves` | '이 법에 적합' 또는 위임 범위 제약 아래 충돌 없음 |
 | `R` | `r{k}_coexist` | `Restrict.coexist` | 금지 쪽에만 있는 한정어 덕분에 공존 이행 존재 |
 | `I` | `w{k}_window` | `Restrict.inW` | 의무 구간 안이고 금지 구간 밖인 값 증인 |
-| `S` | `s{k}_special`, `s{k}_resolved` | `Specialis.subsumes`, `resolves` | 특별 쪽 요건이 일반을 포함, 양보하면 충돌 없음 |
+| `S` | `s{k}_special`, `s{k}_resolved` | `Specialis.subsumes`, `resolves` | 특별 쪽 요건·예외가 일반을 포함, 양보하면 충돌 없음 |
 | `V` | `v{k}_resolved` | `Specialis.resolves` | 원문 표지(단서·불구하고)가 정한 우선순위 아래 충돌 없음 |
 | `Q` | `q{k}_disjoint` | `disjointQ_sound` | 두 수치 구간이 서로소 (유리수에서도 공집합) |
 | `T` | `t{k}_illtyped` | `Typing.wellTyped` | 상위법 인용 없이 의무·금지를 둔 하위 법령 후보 |

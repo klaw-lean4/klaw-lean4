@@ -188,8 +188,8 @@
     },
     {
       "basis_commit": {
-        "en": "dc4eb7039b1b",
-        "ko": "dc4eb7039b1b"
+        "en": "04dfd237a62a",
+        "ko": "04dfd237a62a"
       },
       "files": {
         "en": "docs/guide/en/04-legal-reasoning.md",
@@ -239,8 +239,8 @@
         "ko": "법 해석 원칙을 수학으로 옮기기"
       },
       "updated": {
-        "en": "2026-12-12",
-        "ko": "2026-12-12"
+        "en": "2026-12-16",
+        "ko": "2026-12-16"
       }
     },
     {
@@ -458,8 +458,8 @@
     },
     {
       "basis_commit": {
-        "en": "dc4eb7039b1b",
-        "ko": "dc4eb7039b1b"
+        "en": "04dfd237a62a",
+        "ko": "04dfd237a62a"
       },
       "files": {
         "en": "docs/guide/en/09-norm-checks.md",
@@ -506,8 +506,8 @@
         "ko": "규범 충돌 검사와 해소"
       },
       "updated": {
-        "en": "2026-12-12",
-        "ko": "2026-12-12"
+        "en": "2026-12-16",
+        "ko": "2026-12-16"
       }
     },
     {
@@ -571,8 +571,8 @@
     },
     {
       "basis_commit": {
-        "en": "eca5ec68aff8",
-        "ko": "eca5ec68aff8"
+        "en": "04dfd237a62a",
+        "ko": "04dfd237a62a"
       },
       "files": {
         "en": "docs/guide/en/11-lean-kernel.md",
@@ -633,14 +633,14 @@
         "ko": "Lean 커널 정리 해설"
       },
       "updated": {
-        "en": "2026-12-12",
-        "ko": "2026-12-12"
+        "en": "2026-12-16",
+        "ko": "2026-12-16"
       }
     },
     {
       "basis_commit": {
-        "en": "2d5c41d4b3e9",
-        "ko": "2d5c41d4b3e9"
+        "en": "04dfd237a62a",
+        "ko": "04dfd237a62a"
       },
       "files": {
         "en": "docs/guide/en/12-generated-lean.md",
@@ -683,8 +683,8 @@
         "ko": "생성되는 Lean 코드 읽는 법"
       },
       "updated": {
-        "en": "2026-12-10",
-        "ko": "2026-12-10"
+        "en": "2026-12-16",
+        "ko": "2026-12-16"
       }
     },
     {

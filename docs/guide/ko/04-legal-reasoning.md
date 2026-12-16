@@ -4,8 +4,8 @@ order: 4
 lang: ko
 title: 법 해석 원칙을 수학으로 옮기기
 summary: 상위법·특별법 우선, 단서와 예외, '이 법에 적합', 행위 한정어, 법률유보, 열린 개념, 폭발 원리 방지 같은 법철학적 원칙을 klaw가 어떤 수학적 명제로 옮기고 무엇을 전제로 남기는지 설명합니다.
-updated: 2026-12-12
-basis_commit: dc4eb7039b1b
+updated: 2026-12-16
+basis_commit: 04dfd237a62a
 sources:
   - lean/KLawC/Theories/Specialis.lean
   - lean/KLawC/Theories/Fit.lean
@@ -101,7 +101,7 @@ klaw는 프로그래밍 언어 Catala가 쓰는 **기본 논리**(default logic)
 | 같은 조 안의 특칙 | 같은 조 안에서 한쪽에 "불구하고"·"제외하고"가 있음 | `Specialis.resolves` (`Checks/V*`) |
 | "이 법에 적합" 요건 | 의무·허용 쪽이 "이 법에 적합"을 조건으로 갖고 같은 법의 금지와 짝 | `fit_resolves` (`Checks/F*`) |
 | 위임 범위 | 상위 법령의 "대통령령으로 정하는 범위에서 할 수 있다"와 그 조를 근거로 인용하는 하위 법령의 금지 | `fit_resolves` (`Checks/F*`) |
-| 묵시적 특별규정 | 같은 위계에서 한쪽 요건이 다른 쪽 요건을 모두 포함하고 더 있음 | `Specialis.special_case`, `resolves` (`Checks/S*`) |
+| 묵시적 특별규정 | 같은 위계에서 한쪽 요건·예외 집합이 다른 쪽 요건·예외 집합을 모두 포함하고 더 있음 | `Specialis.special_case_applies`, `resolves` (`Checks/S*`) |
 
 > 참고: `docs/RIGOR.md` 5절은 우선순위 간선으로 "단서 > 본문, 특칙 > 일반, 상위법 > 하위법, 신법 > 구법"을 듭니다. 현재 `resolved`에는 신법 우선을 근거로 해소하는 갈래가 따로 없고, 위계가 다른 두 규범은 묵시적 특별규정으로 해소하지 않습니다(코드 주석: "위계가 다르면 상위법 우선이 먼저이므로 여기서 해소하지 않는다"). 이런 쌍은 충돌 후보로 남고 `scope` 칸에 범위(같은 위계, 상위법, 다른 관할)가 기록됩니다.
 
@@ -117,12 +117,13 @@ klaw는 프로그래밍 언어 Catala가 쓰는 **기본 논리**(default logic)
 
 ### klaw의 명제 (`lean/KLawC/Theories/Specialis.lean`)
 
-일반 규범을 g, 특별 규범을 s라고 합시다. g의 요건 리터럴이 모두 s의 요건에도 있으면 "s는 g의 특수한 경우"라고 합니다(`subsumes g s`). 이때 세 정리가 성립합니다.
+일반 규범을 g, 특별 규범을 s라고 합시다. g의 요건 리터럴과 예외 원자가 모두 s의 요건과 예외에도 있으면 "s는 g의 특수한 경우"라고 합니다(`subsumes g s`). 이때 네 정리가 성립합니다.
 
 | 정리 | 내용 | 의미 |
 |---|---|---|
-| `special_case` | s의 요건이 성립하는 모든 상황에서 g의 요건도 성립한다 | s가 적용되는 곳은 언제나 g도 적용되는 곳이다 |
-| `clash_without_priority` | (g에 예외가 없고 같은 행위·반대 양상이면) 우선순위가 없을 때 s가 적용되는 모든 상황에서 충돌한다 | 우선순위가 **꼭 필요하다** |
+| `special_case` | s의 요건이 성립하는 모든 상황에서 g의 요건도 성립한다 | 조건 리터럴 포함 관계의 의미 |
+| `special_case_applies` | s가 적용되는 모든 상황에서(예외가 모두 거짓인 상황 포함) g도 적용된다 | s가 적용되는 곳은 언제나 g도 적용되는 곳이다 |
+| `clash_without_priority` | (같은 행위·반대 양상이면 g에 예외가 있더라도) 우선순위가 없을 때 s가 적용되는 모든 상황에서 충돌한다 | 우선순위가 **꼭 필요하다** |
 | `resolves` | g가 s에 양보한다(s가 적용되면 g는 적용되지 않는다)고 읽으면 어떤 상황에서도 충돌이 없다 | 우선순위로 **충분하다** |
 
 이 셋을 함께 보면 특별법 우선 원칙의 구조가 드러납니다. 우선순위 없이는 피할 수 없는 충돌이 있고(필요성), 우선순위를 주면 충돌이 사라집니다(충분성).
@@ -296,7 +297,7 @@ def wellTyped (c : Clause) : Bool :=
 | 폭발 원리 방지 | `conflict_not_explosive` | 충돌이 논리를 무너뜨리지 않음 | 생성 코드에 공리가 없음 (감사로 강제) |
 | 해석 다원성 | `forall_readings`, `exists_reading` | 모든/어떤 읽기 진술 | 문법이 해석을 빠뜨리지 않음, 절단 표지 |
 | 단서·특칙 | `Specialis.resolves` | 양보하면 충돌 없음 | 우선순위는 원문 표지가 정함 |
-| 특별법 우선 | `special_case`, `clash_without_priority`, `resolves` | 우선순위의 필요성과 충분성 | 양보 원칙 자체, 문자열 원자 |
+| 특별법 우선 | `special_case`, `special_case_applies`, `clash_without_priority`, `resolves` | 우선순위의 필요성과 충분성 | 양보 원칙 자체, 문자열 원자 |
 | 이 법에 적합 | `fit_resolves`, `fit_resolves_all` | 적합 제약 아래 충돌 없음 | '적합'의 뜻 = 금지 조건과 양립 불가 |
 | 행위 한정어 | `coexist`, `unavoidable`, `window_unavoidable` | 공존하는 이행의 존재 / 피할 수 없음 | 한정어 원자 사이의 함의 없음 |
 | 동시 이행 불가 | `duty_clash` | 배타 행위면 두 의무를 다 지킬 수 없음 | 배타 관계 (아직 추출 안 함) |
