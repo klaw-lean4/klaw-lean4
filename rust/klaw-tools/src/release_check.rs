@@ -85,37 +85,36 @@ fn read_version(root: &Path, rev: Option<&str>) -> Result<String, String> {
     Ok(show_file(root, rev, "VERSION")?.trim().to_string())
 }
 
-fn release_tags(root: &Path) -> Vec<(Semver, String)> {
-    let Ok(out) = git_cmd(root, &["tag", "-l", "v*"]) else {
-        return Vec::new();
-    };
+fn release_tags(root: &Path) -> Result<Vec<(Semver, String)>, String> {
+    let out = git_cmd(root, &["tag", "-l", "v*"])?;
     let mut tags: Vec<(Semver, String)> = out
         .split_whitespace()
         .filter_map(|name| parse_version(&name[1..]).ok().map(|v| (v, name.to_string())))
         .collect();
     tags.sort();
-    tags
+    Ok(tags)
 }
 
-fn previous_tag(root: &Path, head: &str) -> Option<(Semver, String)> {
-    let mut best = None;
-    for (ver, name) in release_tags(root) {
-        if git_ok(root, &["merge-base", "--is-ancestor", &name, head]) {
-            best = Some((ver, name));
-        }
-    }
-    best
+fn previous_tag(root: &Path, head: &str) -> Result<Option<(Semver, String)>, String> {
+    git_cmd(root, &["rev-parse", "--verify", "--quiet", &format!("{head}^{{commit}}")])
+        .map_err(|e| format!("릴리스 머리 {head} 를 찾지 못함: {e}"))?;
+    // `git tag --merged <head> v*` 단일 호출로 조상 태그만 한 번에 모아 태그 수에 비례하는 프로세스 생성을 없앤다.
+    let out = git_cmd(root, &["tag", "--merged", head, "-l", "v*"])?;
+    let mut tags: Vec<(Semver, String)> = out
+        .split_whitespace()
+        .filter_map(|name| parse_version(&name[1..]).ok().map(|v| (v, name.to_string())))
+        .collect();
+    tags.sort();
+    Ok(tags.pop())
 }
 
-fn result_paths_changed(root: &Path, a: &str, b: &str) -> Vec<String> {
+fn result_paths_changed(root: &Path, a: &str, b: &str) -> Result<Vec<String>, String> {
     let mut args = vec!["diff", "--name-only", a, b, "--"];
     args.extend_from_slice(RESULT_PATHS);
-    let Ok(out) = git_cmd(root, &args) else {
-        return Vec::new();
-    };
+    let out = git_cmd(root, &args)?;
     let mut files: Vec<String> = out.split_whitespace().map(String::from).collect();
     files.sort();
-    files
+    Ok(files)
 }
 
 fn required_bump(prev: Option<Semver>, changed: &[String]) -> &'static str {
@@ -224,7 +223,13 @@ fn run_check_impl(root: &Path, head: &str, allow_major: bool, worktree: bool) ->
     };
 
     let tag = format!("v{ver_text}");
-    let tags = release_tags(root);
+    let tags = match release_tags(root) {
+        Ok(tags) => tags,
+        Err(e) => {
+            res.push((false, format!("릴리스 태그 조회 실패: {e}")));
+            return res;
+        }
+    };
     let exists = tags.iter().any(|(_, n)| n == &tag);
     res.push((
         !exists,
@@ -236,9 +241,16 @@ fn run_check_impl(root: &Path, head: &str, allow_major: bool, worktree: bool) ->
     ));
 
     match previous_tag(root, head) {
-        None => res.push((true, "지난 릴리스 태그 없음: 첫 릴리스".into())),
-        Some((prev_v, prev_name)) => {
-            let changed = result_paths_changed(root, &prev_name, head);
+        Err(e) => res.push((false, format!("지난 릴리스 태그 확인 실패: {e}"))),
+        Ok(None) => res.push((true, "지난 릴리스 태그 없음: 첫 릴리스".into())),
+        Ok(Some((prev_v, prev_name))) => {
+            let changed = match result_paths_changed(root, &prev_name, head) {
+                Ok(changed) => changed,
+                Err(e) => {
+                    res.push((false, format!("결과 경로 변경 조회 실패: {e}")));
+                    return res;
+                }
+            };
             let level = required_bump(Some(prev_v), &changed);
             let why = bump_ok(prev_v, new_ver, level, allow_major);
             let suffix = why.as_ref().map(|w| format!(" — {w}")).unwrap_or_default();
@@ -338,7 +350,13 @@ fn run_check_impl(root: &Path, head: &str, allow_major: bool, worktree: bool) ->
     let anc = git_ok(root, &["merge-base", "--is-ancestor", sha, head]);
     let short = &sha[..sha.len().min(12)];
     res.push((anc, format!("빌드 커밋 {short} 이 릴리스 머리의 조상")));
-    let changed = result_paths_changed(root, sha, head);
+    let changed = match result_paths_changed(root, sha, head) {
+        Ok(changed) => changed,
+        Err(e) => {
+            res.push((false, format!("결과 경로 변경 조회 실패: {e}")));
+            return res;
+        }
+    };
     let suffix = if changed.is_empty() {
         String::new()
     } else {
@@ -378,7 +396,7 @@ fn prepare(root: &Path, ver: &str, data: &str, build: &str, date: &str) -> Resul
     if unrel.body.trim().is_empty() {
         return Err("[Unreleased] 절이 비어 있음: 빈 릴리스는 만들지 않음".into());
     }
-    let prev = previous_tag(root, "HEAD");
+    let prev = previous_tag(root, "HEAD")?;
     let compare = prev
         .as_ref()
         .map(|(_, name)| format!("`{name}...v{ver}`"))
@@ -530,12 +548,22 @@ fn cmd_bump(args: &[String]) -> i32 {
         i += 1;
     }
     match previous_tag(&root, &head) {
-        None => {
+        Err(e) => {
+            eprintln!("release-check bump 실패: {e}");
+            1
+        }
+        Ok(None) => {
             println!("first 0.1.0");
             0
         }
-        Some((prev_v, prev_name)) => {
-            let changed = result_paths_changed(&root, &prev_name, &head);
+        Ok(Some((prev_v, prev_name))) => {
+            let changed = match result_paths_changed(&root, &prev_name, &head) {
+                Ok(changed) => changed,
+                Err(e) => {
+                    eprintln!("release-check bump 실패: 결과 경로 변경 조회 실패: {e}");
+                    return 1;
+                }
+            };
             let level = required_bump(Some(prev_v), &changed);
             println!("{level} {}", fmt_ver(next_version(prev_v, level)));
             0
@@ -666,5 +694,58 @@ mod tests {
         assert_eq!(secs[1].date.as_deref(), Some("2026-12-10"));
         assert_eq!(secs[1].data.as_deref(), Some("2026-12-09"));
         assert_eq!(secs[1].build.as_deref(), Some("1234567890abcdef"));
+    }
+
+    #[test]
+    fn bump_rejects_invalid_head() {
+        let root = std::env::temp_dir().join(format!("klaw_release_invalid_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let code = cmd_bump(&[
+            "--root".into(),
+            root.to_string_lossy().into_owned(),
+            "--head".into(),
+            "no-such-rev".into(),
+        ]);
+        assert_eq!(code, 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn previous_tag_picks_highest_merged_semver_only() {
+        let root = std::env::temp_dir().join(format!("klaw_release_merged_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let run_git = |args: &[&str]| {
+            let st = Command::new("git").args(args).current_dir(&root).status().unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "test@example.invalid"]);
+        run_git(&["config", "user.name", "Test"]);
+        fs::write(root.join("f.txt"), "1\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-qm", "c1"]);
+        run_git(&["tag", "v0.1.0"]);
+        fs::write(root.join("f.txt"), "2\n").unwrap();
+        run_git(&["commit", "-am", "c2", "-q"]);
+        run_git(&["tag", "v0.2.0"]);
+        run_git(&["checkout", "-qb", "side", "v0.1.0"]);
+        fs::write(root.join("side.txt"), "s\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-qm", "side"]);
+        run_git(&["tag", "v0.9.0"]);
+
+        // v0.2.0 에서는 다른 갈래의 v0.9.0 을 건너뛰고 조상 중 최고 버전인 v0.2.0 을 골라야 한다.
+        assert_eq!(
+            previous_tag(&root, "v0.2.0").unwrap(),
+            Some(((0, 2, 0), "v0.2.0".into()))
+        );
+        // side 갈래에서는 v0.2.0 이 조상이 아니며 v0.9.0 이 선택된다.
+        assert_eq!(
+            previous_tag(&root, "side").unwrap(),
+            Some(((0, 9, 0), "v0.9.0".into()))
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

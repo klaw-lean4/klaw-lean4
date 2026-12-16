@@ -108,8 +108,39 @@ pub fn parts(out: &Path) -> BTreeMap<String, Vec<PathBuf>> {
         }
         shards.sort();
         if !shards.is_empty() {
-            found.insert(name, shards);
-            continue;
+            let top_summary = d.join("summary.json");
+            let is_active_sharded = if top_summary.is_file() {
+                match fs::read_to_string(&top_summary)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                {
+                    Some(Value::Object(obj)) => match obj.get("shards") {
+                        None => false,
+                        Some(Value::Array(a)) => !a.is_empty(),
+                        Some(Value::Number(n)) => n.as_i64().is_some_and(|x| x > 0),
+                        Some(other) => {
+                            eprintln!(
+                                "[ir-metrics] 경고: 잘못된 shards 필드 타입 ({other}) — 비샤드 summary.json 으로 처리합니다: {}",
+                                top_summary.display()
+                            );
+                            false
+                        }
+                    },
+                    _ => {
+                        eprintln!(
+                            "[ir-metrics] 경고: 최상위 summary.json 파싱 실패 — 하위 샤드(pNN) 기준으로 집계합니다: {}",
+                            top_summary.display()
+                        );
+                        true
+                    }
+                }
+            } else {
+                true
+            };
+            if is_active_sharded {
+                found.insert(name, shards);
+                continue;
+            }
         }
         if d.join("summary.json").is_file() || d.join("coverage.json").is_file() {
             found.insert(name, vec![d]);
@@ -1477,5 +1508,32 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir1);
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn parts_ignores_stale_pnn_dirs_when_top_summary_has_no_shards_field() {
+        let root = std::env::temp_dir().join(format!("klaw_ir_parts_599_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let prec = root.join("prec");
+        fs::create_dir_all(prec.join("p00")).unwrap();
+        fs::write(prec.join("p00").join("summary.json"), r#"{"laws":1,"refs":3}"#).unwrap();
+        fs::write(prec.join("summary.json"), r#"{"laws":1,"refs":0}"#).unwrap();
+
+        let got = parts(&root);
+        assert_eq!(got.get("prec"), Some(&vec![prec.clone()]));
+
+        fs::write(prec.join("summary.json"), r#"{"laws":1,"refs":3,"shards":["p00"]}"#).unwrap();
+        let got_sharded = parts(&root);
+        assert_eq!(got_sharded.get("prec"), Some(&vec![prec.join("p00")]));
+
+        fs::write(prec.join("summary.json"), "{corrupted").unwrap();
+        let got_corrupt = parts(&root);
+        assert_eq!(
+            got_corrupt.get("prec"),
+            Some(&vec![prec.join("p00")]),
+            "최상위 summary.json 손상 시 유효한 하위 샤드로 폴백해야 함"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

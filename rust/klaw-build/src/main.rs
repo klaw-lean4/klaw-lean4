@@ -976,9 +976,52 @@ impl Build {
     }
 }
 
+fn is_valid_summary_json(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    obj.get("laws").and_then(Value::as_i64).is_some()
+}
+
+fn is_valid_coverage_json(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    obj.get("parsed").and_then(Value::as_i64).is_some()
+        && (obj.get("units").and_then(Value::as_i64).is_some()
+            || obj.get("total").and_then(Value::as_i64).is_some())
+}
+
+fn is_valid_jsonl_file(path: &Path) -> bool {
+    let Ok(f) = File::open(path) else {
+        return false;
+    };
+    let rd = BufReader::with_capacity(64 * 1024, f);
+    for ln in rd.lines() {
+        let Ok(line) = ln else {
+            return false;
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        if !matches!(serde_json::from_str::<Value>(&line), Ok(Value::Object(_))) {
+            return false;
+        }
+    }
+    true
+}
+
 fn outputs_ready(out: &Path, no_sem: bool, no_lean: bool, has_trty: bool) -> bool {
-    let ex = |n: &str| out.join(n).exists();
-    if !(ex("summary.json") && ex("faults.jsonl")) {
+    if !is_valid_summary_json(&out.join("summary.json")) {
+        return false;
+    }
+    if !is_valid_jsonl_file(&out.join("faults.jsonl")) {
         return false;
     }
     for f in [
@@ -994,23 +1037,38 @@ fn outputs_ready(out: &Path, no_sem: bool, no_lean: bool, has_trty: bool) -> boo
         "hours.jsonl",
         "expiry.jsonl",
     ] {
-        if !ex(f) {
+        if !is_valid_jsonl_file(&out.join(f)) {
             return false;
         }
     }
-    if has_trty && !ex("treaty_cites.jsonl") {
+    if has_trty && !is_valid_jsonl_file(&out.join("treaty_cites.jsonl")) {
         return false;
     }
     if !no_sem {
-        for f in ["coverage.json", "conflicts.jsonl", "resolved.jsonl", "quantity_conflicts.jsonl", "definition_conflicts.jsonl",
-                  "typing.jsonl", "fines.jsonl", "farkas_conflicts.jsonl", "conflict_groups.jsonl"] {
-            if !ex(f) {
+        if !is_valid_coverage_json(&out.join("coverage.json")) {
+            return false;
+        }
+        for f in [
+            "conflicts.jsonl",
+            "resolved.jsonl",
+            "quantity_conflicts.jsonl",
+            "definition_conflicts.jsonl",
+            "typing.jsonl",
+            "fines.jsonl",
+            "farkas_conflicts.jsonl",
+            "conflict_groups.jsonl",
+            "penalty_targets.jsonl",
+        ] {
+            if !is_valid_jsonl_file(&out.join(f)) {
                 return false;
             }
         }
     }
-    if !no_lean && !out.join("lean").join("KLawC.lean").exists() {
-        return false;
+    if !no_lean {
+        let root_lean = out.join("lean").join("KLawC.lean");
+        if !root_lean.is_file() {
+            return false;
+        }
     }
     true
 }
@@ -1866,8 +1924,10 @@ fn stage_check(b: &mut Build) -> R<bool> {
         exp_buf.extend_from_slice(&std_line(row));
     }
     write_bytes(&p(b, "expiry.jsonl"), &exp_buf)?;
+    let ctx_laws = b.laws.iter().filter(|l| l.ctx).count();
     let mut summary = Map::new();
     summary.insert("laws".into(), json!(b.laws.len()));
+    summary.insert("context_laws".into(), json!(ctx_laws));
     summary.insert("parse_failed".into(), json!(b.bad.iter().take(200).collect::<Vec<_>>()));
     summary.insert("parse_failed_count".into(), json!(b.bad.len()));
     summary.insert("duplicate_skipped".into(), json!(b.dup.iter().take(200).collect::<Vec<_>>()));
@@ -2829,13 +2889,29 @@ fn pack_region_shards(files_with_region: Vec<(String, String)>, max_files: usize
 }
 
 fn link_shard_xml(src: &Path, dst: &Path) -> R<()> {
+    let abs_src = fs::canonicalize(src)
+        .or_else(|_| {
+            std::env::current_dir().map(|cwd| {
+                if src.is_absolute() {
+                    src.to_path_buf()
+                } else {
+                    cwd.join(src)
+                }
+            })
+        })
+        .map_err(e("resolve shard xml"))?;
+    if !abs_src.is_file() {
+        return Err(format!("shard source xml missing: {}", abs_src.display()));
+    }
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink(src, dst).map_err(e("symlink shard xml"))
+        std::os::unix::fs::symlink(&abs_src, dst).map_err(e("symlink shard xml"))
     }
     #[cfg(not(unix))]
     {
-        fs::hard_link(src, dst).or_else(|_| fs::copy(src, dst).map(|_| ())).map_err(e("link shard xml"))
+        fs::hard_link(&abs_src, dst)
+            .or_else(|_| fs::copy(&abs_src, dst).map(|_| ()))
+            .map_err(e("link shard xml"))
     }
 }
 
@@ -3115,8 +3191,8 @@ fn summary_articles_total(s: &Value) -> i64 {
 fn merge_summary_object(dst: &mut Map<String, Value>, src: &Map<String, Value>) {
     for (k, v) in src {
         match k.as_str() {
-            // 샤드마다 문맥 법령을 함께 세므로 laws 는 최대값을 유지해 N배 중복 집계를 막는다.
-            "laws" => {
+            // 샤드마다 문맥 법령을 함께 세므로 laws·context_laws 는 최대값을 유지해 N배 중복 집계를 막는다.
+            "laws" | "context_laws" => {
                 if let (Some(Value::Number(dn)), Value::Number(sn)) = (dst.get_mut(k), v) {
                     if let (Some(a), Some(b)) = (dn.as_i64(), sn.as_i64()) {
                         *dn = serde_json::Number::from(a.max(b));
@@ -3211,8 +3287,11 @@ fn is_shard_dir_name(name: &str) -> bool {
     bytes.len() >= 3 && bytes[0] == b'p' && bytes[1..].iter().all(|b| b.is_ascii_digit())
 }
 
-/// 이번 실행에 포함되지 않은 구 `pNN` 샤드 디렉터리 잔재를 정리한다 (#537).
+/// 이번 실행에 포함되지 않은 구 `pNN` 샤드 디렉터리 및 비샤딩 전환 시 `_shards` 잔재를 정리한다 (#537, #599).
 fn prune_stale_shard_dirs(parent_out: &Path, keep_shards: &[String]) {
+    if keep_shards.is_empty() {
+        let _ = fs::remove_dir_all(parent_out.join("_shards"));
+    }
     let keep: HashSet<&str> = keep_shards.iter().map(|s| s.as_str()).collect();
     let Ok(rd) = fs::read_dir(parent_out) else {
         return;
@@ -3240,9 +3319,24 @@ fn merge_ordin_summaries(ordin_out: &Path, shard_names: &[String]) -> R<()> {
     let mut pf_max_count: i64 = 0;
     let mut dup_max_count: i64 = 0;
     let mut sup_max_count: i64 = 0;
+    let mut max_ctx_laws: i64 = 0;
+    let mut saw_explicit_ctx_laws = false;
+    let mut saw_law_articles = false;
     for sh in shard_names {
         let p = ordin_out.join(sh).join("summary.json");
         let Ok(Value::Object(obj)) = read_json(&p) else { continue };
+        if let Some(cl) = obj.get("context_laws").and_then(|v| v.as_i64()) {
+            saw_explicit_ctx_laws = true;
+            max_ctx_laws = max_ctx_laws.max(cl.max(0));
+        }
+        if let Some(la) = obj.get("law_articles").and_then(|v| v.as_object()) {
+            saw_law_articles = true;
+            if !saw_explicit_ctx_laws {
+                if let Some(sh_laws) = obj.get("laws").and_then(|v| v.as_i64()) {
+                    max_ctx_laws = max_ctx_laws.max((sh_laws - la.len() as i64).max(0));
+                }
+            }
+        }
         if let Some(Value::Array(arr)) = obj.get("parse_failed") {
             for s in arr.iter().filter_map(|x| x.as_str()) {
                 pf_unique.insert(s.to_string());
@@ -3273,6 +3367,11 @@ fn merge_ordin_summaries(ordin_out: &Path, shard_names: &[String]) -> R<()> {
         }
     }
     if let Some(mut acc) = sum_merged {
+        if saw_law_articles && (saw_explicit_ctx_laws || acc.contains_key("doc")) {
+            if let Some(la_total) = acc.get("law_articles").and_then(|v| v.as_object()).map(|m| m.len() as i64) {
+                acc.insert("laws".into(), json!(la_total + max_ctx_laws));
+            }
+        }
         if acc.contains_key("parse_failed_count") || !pf_unique.is_empty() || pf_max_count > 0 {
             let pf_cnt = (pf_unique.len() as i64).max(pf_max_count);
             acc.insert("parse_failed_count".into(), json!(pf_cnt));
@@ -3647,6 +3746,31 @@ fn run_dag<F>(tasks: Vec<DagTask>, base_jobs: i64, max_parallel: usize, on_step_
 where
     F: Fn(&[Value]) + Send + Sync + 'static,
 {
+    run_dag_with(
+        tasks,
+        base_jobs,
+        max_parallel,
+        kmem::available_mem_bytes,
+        || kmem::grant().map(|g| g.mem).or_else(kmem::cgroup_limit),
+        std::time::Duration::from_secs(2),
+        on_step_done,
+    )
+}
+
+fn run_dag_with<F, MA, MC>(
+    tasks: Vec<DagTask>,
+    base_jobs: i64,
+    max_parallel: usize,
+    mem_avail_fn: MA,
+    mem_cap_fn: MC,
+    defer_wait: std::time::Duration,
+    on_step_done: F,
+) -> (Vec<Value>, i32)
+where
+    F: Fn(&[Value]) + Send + Sync + 'static,
+    MA: Fn() -> Option<u64>,
+    MC: Fn() -> Option<u64>,
+{
     if tasks.is_empty() {
         return (Vec::new(), 0);
     }
@@ -3699,8 +3823,8 @@ where
                 let cur_total = effective_total_jobs(base_jobs);
                 let planned = (st.running_heavy + ready_heavy).min(conc_cap).max(1);
                 let per_jobs = (cur_total / planned as i64).max(1);
-                let dag_mem_cap = kmem::grant().map(|g| g.mem).or_else(kmem::cgroup_limit);
-                let mut avail_left = kmem::available_mem_bytes();
+                let dag_mem_cap = mem_cap_fn();
+                let mut avail_left = mem_avail_fn();
                 let mut deferred_by_mem = false;
 
                 let mut next_pending = Vec::with_capacity(pending.len());
@@ -3745,7 +3869,7 @@ where
                     break;
                 }
                 if deferred_by_mem {
-                    let (st_next, _) = cvar.wait_timeout(st, std::time::Duration::from_secs(2)).unwrap();
+                    let (st_next, _) = cvar.wait_timeout(st, defer_wait).unwrap();
                     st = st_next;
                 } else {
                     st = cvar.wait(st).unwrap();
@@ -4389,6 +4513,7 @@ fn run_full(argv: &[String]) -> i32 {
             }
 
             if doc_shard_dirs.is_empty() {
+                prune_stale_shard_dirs(&doc_out, &[]);
                 let doc_out_s = doc_out.to_string_lossy().into_owned();
                 let exe_d = exe.clone();
                 let ctx_d = ctx_for_kind;
@@ -5589,12 +5714,45 @@ mod tests {
             "expiry.jsonl",
         ];
         for f in required {
-            fs::write(dir.join(f), "").unwrap();
+            let init = if f == "summary.json" { r#"{"laws":0}"# } else { "" };
+            fs::write(dir.join(f), init).unwrap();
         }
         assert!(outputs_ready(&dir, true, true, false));
         assert!(!outputs_ready(&dir, true, true, true), "trty 활성 시 treaty_cites.jsonl 누락을 감지해야 함");
         fs::write(dir.join("treaty_cites.jsonl"), "").unwrap();
         assert!(outputs_ready(&dir, true, true, true));
+
+        // summary.json 손상·필수 키 누락({}) 및 JSONL 원시값(123) 감지 (#590)
+        fs::write(dir.join("summary.json"), "{corrupted").unwrap();
+        assert!(!outputs_ready(&dir, true, true, false), "손상된 summary.json 은 outputs_ready false 여야 함");
+        fs::write(dir.join("summary.json"), "{}").unwrap();
+        assert!(!outputs_ready(&dir, true, true, false), "필수 키(laws)가 없는 빈 객체 summary.json 은 거부되어야 함");
+        fs::write(dir.join("summary.json"), r#"{"laws":0}"#).unwrap();
+
+        fs::write(dir.join("faults.jsonl"), "123\n").unwrap();
+        assert!(!outputs_ready(&dir, true, true, false), "JSON 객체가 아닌 JSONL 줄은 거부되어야 함");
+        fs::write(dir.join("faults.jsonl"), "").unwrap();
+
+        // sem 활성 시 penalty_targets.jsonl 누락 및 coverage.json 손상·필수 키 누락 감지 (#590)
+        fs::write(dir.join("coverage.json"), "{}").unwrap();
+        for f in [
+            "conflicts.jsonl",
+            "resolved.jsonl",
+            "quantity_conflicts.jsonl",
+            "definition_conflicts.jsonl",
+            "typing.jsonl",
+            "fines.jsonl",
+            "farkas_conflicts.jsonl",
+            "conflict_groups.jsonl",
+            "penalty_targets.jsonl",
+        ] {
+            fs::write(dir.join(f), "").unwrap();
+        }
+        assert!(!outputs_ready(&dir, false, true, false), "필수 키(parsed/units)가 없는 빈 coverage.json 은 거부되어야 함");
+        fs::write(dir.join("coverage.json"), r#"{"units":0,"parsed":0}"#).unwrap();
+        assert!(outputs_ready(&dir, false, true, false));
+        fs::remove_file(dir.join("penalty_targets.jsonl")).unwrap();
+        assert!(!outputs_ready(&dir, false, true, false), "penalty_targets.jsonl 삭제 시 false 여야 함");
 
         for missing in ["deleg.jsonl", "mirrors.jsonl", "limitation.jsonl", "hours.jsonl", "expiry.jsonl"] {
             let p = dir.join(missing);
@@ -5602,6 +5760,61 @@ mod tests {
             assert!(!outputs_ready(&dir, true, true, false), "{missing} 삭제 시 outputs_ready 는 false 여야 함");
             fs::write(&p, "").unwrap();
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relative_shard_materialization_and_doc_shard_laws_total_match_unsharded() {
+        let dir = mk_temp_dir("rel_shard_and_doc_laws");
+        let src_dir = dir.join("rel_src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let xml_a = src_dir.join("a.xml");
+        let xml_b = src_dir.join("b.xml");
+        fs::write(&xml_a, "<doc/>").unwrap();
+        fs::write(&xml_b, "<doc/>").unwrap();
+
+        let prev_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&dir).unwrap();
+        let shards_res = materialize_shard_dirs(
+            &[vec!["rel_src/a.xml".to_string()], vec!["rel_src/b.xml".to_string()]],
+            Path::new("out/ordin/_shards"),
+        );
+        std::env::set_current_dir(&prev_cwd).unwrap();
+        let sdirs = shards_res.unwrap();
+        assert_eq!(sdirs.len(), 2);
+        assert_eq!(xml_files(&dir.join("out/ordin/_shards/p00").to_string_lossy()).len(), 1);
+        assert_eq!(xml_files(&dir.join("out/ordin/_shards/p01").to_string_lossy()).len(), 1);
+
+        // 문서(kdocs) 비샤드 3건(또는 문맥 1 + 문서 3 = 4건)과 샤드 병합 laws 수가 정확히 일치해야 함 (#590)
+        let mdir = dir.join("doc_merge");
+        for (sh, docs) in [("p00", json!({"D1": 2, "D2": 1})), ("p01", json!({"D3": 3}))] {
+            fs::create_dir_all(mdir.join(sh)).unwrap();
+            let n_docs = docs.as_object().unwrap().len();
+            fs::write(
+                mdir.join(sh).join("summary.json"),
+                json!({"doc": "prec", "laws": n_docs + 5, "law_articles": docs}).to_string(),
+            )
+            .unwrap();
+        }
+        merge_ordin_summaries(&mdir, &["p00".into(), "p01".into()]).unwrap();
+        let merged = read_json(&mdir.join("summary.json")).unwrap();
+        assert_eq!(merged["laws"], 8);
+
+        // 자치법규(ordin) 샤드도 context_laws 가 기록된 경우 비샤드와 동일한 laws 합계(자치법규 합집합 + 문맥 법령)를 유지해야 함
+        let odir = dir.join("ordin_merge");
+        for (sh, ords) in [("p00", json!({"O1": 4, "O2": 2})), ("p01", json!({"O3": 5}))] {
+            fs::create_dir_all(odir.join(sh)).unwrap();
+            let n_ords = ords.as_object().unwrap().len();
+            fs::write(
+                odir.join(sh).join("summary.json"),
+                json!({"laws": n_ords + 6, "context_laws": 6, "law_articles": ords}).to_string(),
+            )
+            .unwrap();
+        }
+        merge_ordin_summaries(&odir, &["p00".into(), "p01".into()]).unwrap();
+        let omerged = read_json(&odir.join("summary.json")).unwrap();
+        assert_eq!(omerged["laws"], 9);
+        assert_eq!(omerged["context_laws"], 6);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -5736,5 +5949,134 @@ mod tests {
         assert!(!dag_mem_allows_more_heavy(1, 0, true, Some(10 * G), Some(44 * G)));
         assert!(dag_mem_allows_more_heavy(1, 1, false, Some(12 * G), Some(44 * G)));
         assert!(dag_mem_allows_more_heavy(2, 0, false, None, None));
+
+        // 소형 예산(mem_cap < 16 GiB / < 24 GiB) 구간에서는 요구 여유분이 mem_cap / 2 로 낮아져 과도한 영구 보류를 막는다
+        assert!(!dag_mem_allows_more_heavy(1, 0, false, Some(4 * G), Some(10 * G)));
+        assert!(dag_mem_allows_more_heavy(1, 0, false, Some(5 * G), Some(10 * G)));
+        assert!(!dag_mem_allows_more_heavy(1, 1, false, Some(7 * G), Some(16 * G)));
+        assert!(dag_mem_allows_more_heavy(1, 1, false, Some(8 * G), Some(16 * G)));
+    }
+
+    #[test]
+    fn run_dag_defers_heavy_tasks_under_tight_memory_and_recovers_on_relief() {
+        const G: u64 = 1 << 30;
+
+        // 1) 여유 메모리가 4 GiB(첫 heavy 차감 뒤 0 GiB)로 묶여 있으면 max_parallel=3 이어도 heavy 3개가 직렬(동시 최대 1)로 실행되고 교착 없이 완주한다.
+        let active = Arc::new(Mutex::new(0usize));
+        let max_seen = Arc::new(Mutex::new(0usize));
+        let make = |name: &str| {
+            let a = Arc::clone(&active);
+            let m = Arc::clone(&max_seen);
+            DagTask {
+                name: name.into(),
+                deps: vec![],
+                heavy: true,
+                lake: false,
+                run: Box::new(move |_| {
+                    {
+                        let mut g = a.lock().unwrap();
+                        *g += 1;
+                        let mut mg = m.lock().unwrap();
+                        *mg = (*mg).max(*g);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    *a.lock().unwrap() -= 1;
+                    0
+                }),
+            }
+        };
+        let (steps, rc) = run_dag_with(
+            vec![make("h1"), make("h2"), make("h3")],
+            6,
+            3,
+            || Some(4 * G),
+            || Some(44 * G),
+            std::time::Duration::from_millis(10),
+            |_| {},
+        );
+        assert_eq!(rc, 0);
+        assert_eq!(steps.len(), 3);
+        assert_eq!(*max_seen.lock().unwrap(), 1);
+
+        // 2) 처음에는 여유 부족(4 GiB)으로 두 번째 heavy 가 보류되다가, 실행 도중 여유가 회복(20 GiB)되면 wait_timeout 재평가를 통해 동시 투입된다.
+        let avail = Arc::new(Mutex::new(4 * G));
+        let avail_probe = Arc::clone(&avail);
+        let avail_relief = Arc::clone(&avail);
+        let overlap = Arc::new(Mutex::new(0usize));
+        let active2 = Arc::new(Mutex::new(0usize));
+        let a_t1 = Arc::clone(&active2);
+        let o_t1 = Arc::clone(&overlap);
+        let a_t2 = Arc::clone(&active2);
+        let o_t2 = Arc::clone(&overlap);
+        let (tx_started, rx_started) = std::sync::mpsc::channel();
+        let (tx_joined, rx_joined) = std::sync::mpsc::channel();
+
+        let t1 = DagTask {
+            name: "first_heavy".into(),
+            deps: vec![],
+            heavy: true,
+            lake: false,
+            run: Box::new(move |_| {
+                {
+                    let mut g = a_t1.lock().unwrap();
+                    *g += 1;
+                    let mut og = o_t1.lock().unwrap();
+                    *og = (*og).max(*g);
+                }
+                let _ = tx_started.send(());
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                *avail_relief.lock().unwrap() = 20 * G;
+                let _ = rx_joined.recv_timeout(std::time::Duration::from_secs(2));
+                *a_t1.lock().unwrap() -= 1;
+                0
+            }),
+        };
+        let t2 = DagTask {
+            name: "second_heavy".into(),
+            deps: vec![],
+            heavy: true,
+            lake: false,
+            run: Box::new(move |_| {
+                let _ = rx_started.recv_timeout(std::time::Duration::from_secs(2));
+                {
+                    let mut g = a_t2.lock().unwrap();
+                    *g += 1;
+                    let mut og = o_t2.lock().unwrap();
+                    *og = (*og).max(*g);
+                }
+                let _ = tx_joined.send(());
+                *a_t2.lock().unwrap() -= 1;
+                0
+            }),
+        };
+        let (steps2, rc2) = run_dag_with(
+            vec![t1, t2],
+            4,
+            2,
+            move || Some(*avail_probe.lock().unwrap()),
+            || Some(44 * G),
+            std::time::Duration::from_millis(15),
+            |_| {},
+        );
+        assert_eq!(rc2, 0);
+        assert_eq!(steps2.len(), 2);
+        assert_eq!(*overlap.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn prune_stale_shard_dirs_cleans_pnn_and_shards_root_when_unsharded() {
+        let dir = std::env::temp_dir().join(format!("klaw_prune_599_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("p00")).unwrap();
+        fs::create_dir_all(dir.join("p01")).unwrap();
+        fs::create_dir_all(dir.join("_shards").join("p00")).unwrap();
+        fs::write(dir.join("summary.json"), b"{\"laws\":1}\n").unwrap();
+
+        prune_stale_shard_dirs(&dir, &[]);
+        assert!(!dir.join("p00").exists());
+        assert!(!dir.join("p01").exists());
+        assert!(!dir.join("_shards").exists());
+        assert!(dir.join("summary.json").is_file());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
