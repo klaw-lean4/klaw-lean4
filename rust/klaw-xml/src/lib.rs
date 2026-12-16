@@ -70,7 +70,7 @@ struct Rx {
     heading_any: Regex,
     /// '제2장 내지 제5장' 인용 구간 — 표제가 아니라 본문이다
     heading_ref_range: Regex,
-    /// 장·절 인용으로 시작하는 본문 행 — 표제가 아니다 (#550)
+    /// 장·절 인용으로 시작하는 본문 행 — 표제가 아니다 (#550, #578)
     heading_ref_body: Regex,
 }
 
@@ -100,8 +100,12 @@ fn rx() -> &'static Rx {
             heading_any: mk(format!(r"(?m)^{s}*제{s}*{d}+{s}*(편|장|절)({s}|$|<)")),
             // 제\s*\d+\s*(편|장|절)\s*내지\s*제\s*\d+\s*(편|장|절)
             heading_ref_range: mk(format!(r"제{s}*{d}+{s}*(편|장|절){s}*내지{s}*제{s}*{d}+{s}*(편|장|절)")),
+            // #550, #578: 첫 단위(제N편/장/절) 뒤에 (및/과/와/또는/혹은) 병렬이나 다른 단위 참조가
+            // 이어지고 조사로 끝나면 표제가 아닌 본문 행이다.
+            // 예: '제2편 제1장의 …', '제2장 또는 제3장의 …', '제3장 제1절 및 제2절에서 …'
+            // 조사 뒤에는 공백이나 줄 끝이 와야 '제2장 에너지' 같은 표제를 본문으로 오인하지 않는다.
             heading_ref_body: mk(format!(
-                r"\A{s}*제{s}*{d}+{s}*(?:편|장|절)(?:{s}*(?:및|과|와){s}*제{s}*{d}+{s}*(?:편|장|절){s}*(?:의|에|을|를|과|와|부터|까지)|{s}+제{s}*{d}+{s}*절{s}*(?:의|에|을|를|과|와|부터|까지)|{s}+(?:의|에|을|를|과|와|부터|까지)(?:{s}|$))"
+                r"\A{s}*제{s}*{d}+{s}*(?:편|장|절)(?:{s}*(?:(?:및|과|와|또는|혹은){s}*)?제{s}*{d}+{s}*(?:편|장|절))*{s}*(?:의|에서|에도|에는|에만|을|를|과|와|부터|까지|에)(?:{s}|$)"
             )),
         }
     })
@@ -289,39 +293,44 @@ fn para_from_text(no: Int, text: &str) -> R<Para> {
 fn articles_from_text(full: &str) -> R<Vec<Art>> {
     // #318: 장·절 표제 행('제2장 조직' 등)을 줄 단위 제거 — 제거하지 않으면 앞 조문 본문에 섞여 들어온다.
     // 중간 인용('제2장의', '제2편제1장')은 장·절 뒤에 공백이 없어 heading_line 이 거부한다.
-    // #550: 장·절 인용으로 시작하는 본문 행과 서술어로 끝나는 문장은 표제가 아니다.
+    // #550, #578: 장·절 인용으로 시작하는 본문 행과 서술어로 끝나는 문장은 표제가 아니다.
     let owned;
     let full: &str = if rx().heading_any.is_match(full) {
         let ends_with_da = |ln: &str| -> bool {
+            // #578: 개정 연혁 꼬리표를 뗀 뒤 '다.'로 끝나는 서술형 문장인지 본다.
+            // 반각 괄호뿐 아니라 전각 괄호(＜ ＞, （ ）, ［ ］, 【 】, 《 》, ｛ ｝, 「 」)도 벗긴다.
+            const CLOSERS: &[(char, char)] = &[
+                ('>', '<'),
+                (']', '['),
+                ('〉', '〈'),
+                (')', '('),
+                ('＞', '＜'),
+                ('）', '（'),
+                ('］', '［'),
+                ('】', '【'),
+                ('》', '《'),
+                ('｝', '｛'),
+                ('」', '「'),
+            ];
             let mut s = strip(ln);
             while !s.is_empty() {
-                if s.ends_with('>') {
-                    if let Some(i) = s.rfind('<') {
-                        s = strip(&s[..i]);
-                        continue;
-                    }
-                } else if s.ends_with(']') {
-                    if let Some(i) = s.rfind('[') {
-                        s = strip(&s[..i]);
-                        continue;
-                    }
-                } else if s.ends_with('〉') {
-                    if let Some(i) = s.rfind('〈') {
-                        s = strip(&s[..i]);
-                        continue;
-                    }
-                } else if s.ends_with(')') {
-                    if let Some(i) = s.rfind('(') {
-                        s = strip(&s[..i]);
-                        continue;
-                    }
-                } else if s.ends_with("&gt;") {
+                if s.ends_with("&gt;") {
                     if let Some(i) = s.rfind("&lt;") {
                         s = strip(&s[..i]);
                         continue;
                     }
                 }
-                break;
+                let mut cut = None;
+                for (close, open) in CLOSERS {
+                    if s.ends_with(*close) {
+                        cut = s.rfind(*open);
+                        break;
+                    }
+                }
+                match cut {
+                    Some(i) => s = strip(&s[..i]),
+                    None => break,
+                }
             }
             s.ends_with("다.")
         };
@@ -1784,6 +1793,37 @@ mod heading_tests {
         // 개정 연혁 태그가 붙은 실제 표제는 계속 제거한다.
         let arts = articles_from_text("제1조(목적) 가.\n제2장 조직 및 운영 <개정 2024. 1. 1.>\n제2조(소장) ① 나.").unwrap();
         assert_eq!(arts[0].text, "제1조(목적) 가.");
+    }
+
+    #[test]
+    fn chapter_citation_body_lines_in_extra_shapes_are_preserved() {
+        // #578: 편+장 결합, '또는' 병렬, '제N절' 병렬, 전각 괄호 꼬리표가 붙은 서술형 행을 보존한다.
+        for line in [
+            "제2편 제1장의 규정에 따른 서류",
+            "제2장 또는 제3장의 규정에 따른 서류",
+            "제3장 제1절 및 제2절에서 정하는 절차",
+            "제2장 조직에 관한 사항은 별표와 같다. ＜개정 2024. 1. 1.＞",
+            "제2장 조직에 관한 사항은 별표와 같다. （전문개정 2024. 1. 1.）",
+        ] {
+            let text = format!("제1조(목적) 가.\n{line}\n제2조(소장) ① 나.");
+            let arts = articles_from_text(&text).unwrap();
+            assert!(arts[0].text.contains(line), "body line lost: {line} / {}", arts[0].text);
+            assert_eq!(arts.len(), 2);
+        }
+
+        // 같은 모양의 정상 표제는 계속 제거한다.
+        for heading in [
+            "제2장 조직",
+            "제2장 에너지",
+            "제2장 제1절 조직",
+            "제2장 조직 및 운영",
+            "제2장 조직 및 운영 <개정 2024. 1. 1.>",
+            "제2장 조직 및 운영 ＜개정 2024. 1. 1.＞",
+        ] {
+            let text = format!("제1조(목적) 가.\n{heading}\n제2조(소장) ① 나.");
+            let arts = articles_from_text(&text).unwrap();
+            assert_eq!(arts[0].text, "제1조(목적) 가.", "heading not removed: {heading}");
+        }
     }
 }
 
