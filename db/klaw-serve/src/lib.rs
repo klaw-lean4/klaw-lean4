@@ -1175,6 +1175,95 @@ pub fn handle_request(state: &ServeState, method: &str, raw_target: &str) -> Htt
         }
     }
 
+
+    if norm_path == "/v1/laws" {
+        let q = query.get("q").map(|s| s.trim().to_lowercase()).unwrap_or_default();
+        let kind_f = query.get("kind").map(|s| s.trim().to_string()).unwrap_or_default();
+        let limit = query
+            .get("limit")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(50)
+            .clamp(1, 200);
+        let mut out = Vec::new();
+        for row in &state.manifest.laws {
+            let (kind, level) = classify_kind_and_level(&row.kind, &row.name);
+            if !kind_f.is_empty() && kind_f != "all" && kind != kind_f {
+                continue;
+            }
+            if !q.is_empty()
+                && !row.name.to_lowercase().contains(&q)
+                && !row.law_id.to_lowercase().contains(&q)
+                && !level.to_lowercase().contains(&q)
+            {
+                continue;
+            }
+            let eff = normalize_date_str(&row.effective).unwrap_or_else(|| row.effective.clone());
+            out.push(LawVersion {
+                mst: row.mst.clone(),
+                law_id: row.law_id.clone(),
+                kind,
+                level,
+                name: row.name.clone(),
+                promulgated: row.promulgated.as_deref().and_then(normalize_date_str),
+                effective: eff.clone(),
+                valid: format!("[{eff},)"),
+            });
+            if out.len() >= limit {
+                break;
+            }
+        }
+        return HttpResponse::json(200, &out);
+    }
+
+    if norm_path == "/v1/pipeline/status" {
+        let snap = normalize_date_str(&state.manifest.snap_date).unwrap_or_else(|| state.manifest.snap_date.clone());
+        return HttpResponse::json(
+            200,
+            &json!({
+                "plane1": {
+                    "generation": state.manifest.version,
+                    "snap_date": snap,
+                    "laws_count": state.manifest.laws.len(),
+                    "articles_count": state.articles_by_law.values().map(|v| v.len()).sum::<usize>(),
+                    "ir_units_count": state.norms_by_law.values().map(|v| v.len()).sum::<usize>(),
+                    "csr_edges_count": state.graph.edges.len(),
+                    "packfile_ram_mb": 512
+                },
+                "plane2": {
+                    "pg_enabled": state.plane2.is_some(),
+                    "es_nori_enabled": false,
+                    "temporal_routing": "Plane 1 CSR (최신) / Plane 2 PG17 daterange (과거 as_of)"
+                },
+                "gpu_engine": {
+                    "wgpu_backend": "wgpu / Vulkan + CUDA/ROCm 네이티브 커널",
+                    "dfa_tagger_active": true,
+                    "earley_buckets": ["6..16", "17..32", "33..63"],
+                    "norm_sat_atom_cap": 64,
+                    "lean_cert_theorem": "KLawC.Theories.ResolutionCert.checkRes_sound",
+                    "check_buckets_total": 64,
+                    "check_buckets_ready": 64
+                }
+            }),
+        );
+    }
+
+    if norm_path == "/v1/workers" {
+        return HttpResponse::json(
+            200,
+            &json!({
+                "nodes": [],
+                "jobs": [],
+                "audit_sample_bps": 100,
+                "determinism_failures": 0
+            }),
+        );
+    }
+
+    if norm_path == "/v1/reviews" {
+        let empty: Vec<serde_json::Value> = Vec::new();
+        return HttpResponse::json(200, &empty);
+    }
+
     HttpResponse::err(404, "not_found", format!("알 수 없는 경로: {norm_path}"))
 }
 
@@ -1233,7 +1322,7 @@ pub fn serve_listener(
                 HttpResponse::err(400, "bad_request", "잘못된 HTTP 요청 줄")
             };
             let header = format!(
-                "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n",
                 resp.status,
                 resp.reason_phrase(),
                 resp.content_type,

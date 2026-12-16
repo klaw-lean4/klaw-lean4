@@ -1,0 +1,121 @@
+export type TabId = "law-focus" | "workers" | "pipeline" | "corpus";
+
+export interface HealthStatus {
+  ok: boolean;
+  plane1_generation: number;
+  snap_date: string;
+  plane2_pg_enabled: boolean;
+}
+
+export interface LawVersion {
+  mst: string;
+  law_id: string;
+  kind: string;
+  level: string;
+  name: string;
+  promulgated: string | null;
+  effective: string;
+  valid: string;
+}
+
+export interface ArticleItem {
+  mst: string;
+  law_id: string;
+  part: string;
+  jo: number;
+  jo_br: number;
+  ord: number;
+  title: string;
+  text: string;
+}
+
+export interface VerifyFinding {
+  id: string | number;
+  snap_date: string;
+  law_id: string;
+  law_name?: string;
+  peer_law_id?: string | null;
+  finding_kind: string;
+  grade: "A" | "B" | "C" | "M";
+  lean_theorem: string;
+  summary: string;
+  places?: Array<{ law: string; law_id: string; art: string; quote: string }>;
+  verdict?: string;
+}
+
+export interface ImpactClosureResponse {
+  target_law_id: string;
+  as_of: string | null;
+  plane: "plane1_csr" | "plane2_pg";
+  impacted_law_ids: string[];
+}
+
+export interface WorkerNode {
+  worker: string;
+  online: boolean;
+  last_heartbeat_age_sec: number;
+  cpu_pct: number;
+  free_disk_gb: number;
+  gpu: boolean;
+  gpu_busy: boolean;
+  vram_free_mb: number;
+  active_leases: number;
+  completed_jobs: number;
+  audit_pass_rate: number;
+}
+
+export interface RemoteJob {
+  job_id: string;
+  shard_id: string;
+  batch_kind: "gpu_earley_batch" | "gpu_cyk_batch" | "gpu_norm_sat_batch" | "shard_verify";
+  req_gpu: boolean;
+  req_vram_mb: number;
+  state: "queued" | "leased" | "completed" | "failed" | "cancelled";
+  worker?: string | null;
+  attempts: number;
+  audit_sampled?: boolean;
+  updated_at: string;
+}
+
+export interface WorkersOverview {
+  nodes: WorkerNode[];
+  jobs: RemoteJob[];
+  audit_sample_bps: number;
+  determinism_failures: number;
+}
+
+export interface PipelineStatus {
+  plane1: {
+    generation: number;
+    snap_date: string;
+    laws_count: number;
+    articles_count: number;
+    ir_units_count: number;
+    csr_edges_count: number;
+    packfile_ram_mb: number;
+  };
+  plane2: {
+    pg_enabled: boolean;
+    es_nori_enabled: boolean;
+    temporal_routing: string;
+  };
+  gpu_engine: {
+    wgpu_backend: string;
+    dfa_tagger_active: boolean;
+    earley_buckets: string[];
+    norm_sat_atom_cap: number;
+    lean_cert_theorem: string;
+    check_buckets_total: number;
+    check_buckets_ready: number;
+  };
+}
+
+export interface ReviewDecision {
+  id: string;
+  law_id: string;
+  finding_id?: string;
+  verdict: "confirmed" | "false_positive" | "needs_discussion";
+  note: string;
+  reviewer: string;
+  created_at: string;
+}

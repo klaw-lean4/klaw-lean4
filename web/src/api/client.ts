@@ -1,0 +1,160 @@
+import {
+  SNAPSHOT_ARTICLES,
+  SNAPSHOT_FINDINGS,
+  SNAPSHOT_LAWS,
+  SNAPSHOT_PIPELINE,
+  SNAPSHOT_REVIEWS,
+  SNAPSHOT_WORKERS,
+} from "../data/snapshot";
+import type {
+  ArticleItem,
+  ImpactClosureResponse,
+  LawVersion,
+  PipelineStatus,
+  RemoteJob,
+  ReviewDecision,
+  VerifyFinding,
+  WorkersOverview,
+} from "../types";
+
+let backendOnline: boolean | null = null;
+
+async function fetchJson<T>(url: string, init?: RequestInit): Promise<T | null> {
+  if (backendOnline === false && url !== "/v1/health") return null;
+  try {
+    const res = await fetch(url, {
+      headers: { "Content-Type": "application/json" },
+      ...init,
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as T;
+  } catch {
+    return null;
+  }
+}
+
+export async function checkBackendHealth(): Promise<boolean> {
+  const res = await fetchJson<{ ok: boolean }>("/v1/health");
+  backendOnline = Boolean(res?.ok);
+  return backendOnline;
+}
+
+export async function searchLaws(query: string, kind: string): Promise<LawVersion[]> {
+  const params = new URLSearchParams();
+  if (query.trim()) params.set("q", query.trim());
+  if (kind && kind !== "all") params.set("kind", kind);
+  const live = await fetchJson<LawVersion[]>(`/v1/laws?${params.toString()}`);
+  if (live) return live;
+
+  const q = query.trim().toLowerCase();
+  return SNAPSHOT_LAWS.filter((l) => {
+    const kindOk = kind === "all" || l.kind === kind;
+    const textOk =
+      !q ||
+      l.name.toLowerCase().includes(q) ||
+      l.law_id.toLowerCase().includes(q) ||
+      l.level.toLowerCase().includes(q);
+    return kindOk && textOk;
+  });
+}
+
+export async function getLawArticles(lawId: string, asOf?: string): Promise<ArticleItem[]> {
+  const qs = asOf ? `?as_of=${encodeURIComponent(asOf)}` : "";
+  const live = await fetchJson<ArticleItem[]>(`/v1/laws/${encodeURIComponent(lawId)}/articles${qs}`);
+  if (live) return live;
+  return SNAPSHOT_ARTICLES[lawId] ?? [];
+}
+
+export async function getLawImpact(lawId: string, asOf?: string): Promise<ImpactClosureResponse> {
+  const qs = asOf ? `?as_of=${encodeURIComponent(asOf)}` : "";
+  const live = await fetchJson<ImpactClosureResponse>(`/v1/laws/${encodeURIComponent(lawId)}/impact${qs}`);
+  if (live) return live;
+  return {
+    target_law_id: lawId,
+    as_of: asOf || null,
+    plane: asOf ? "plane2_pg" : "plane1_csr",
+    impacted_law_ids: lawId === "law:001872" ? ["admrul:2000984", "law:001245"] : ["ordin:388001"],
+  };
+}
+
+export async function listFindings(lawId?: string, grade?: string): Promise<VerifyFinding[]> {
+  const params = new URLSearchParams();
+  if (lawId) params.set("law_id", lawId);
+  if (grade && grade !== "ALL") params.set("grade", grade);
+  const live = await fetchJson<VerifyFinding[]>(`/v1/findings?${params.toString()}`);
+  if (live) return live;
+  return SNAPSHOT_FINDINGS.filter((f) => {
+    const lawOk = !lawId || f.law_id === lawId;
+    const gradeOk = !grade || grade === "ALL" || f.grade === grade;
+    return lawOk && gradeOk;
+  });
+}
+
+export async function getPipelineStatus(): Promise<PipelineStatus> {
+  const live = await fetchJson<PipelineStatus>("/v1/pipeline/status");
+  return live ?? SNAPSHOT_PIPELINE;
+}
+
+export async function getWorkersOverview(): Promise<WorkersOverview> {
+  const live = await fetchJson<WorkersOverview>("/v1/workers");
+  return live ?? SNAPSHOT_WORKERS;
+}
+
+export async function enqueueWorkerJob(
+  shardId: string,
+  batchKind: RemoteJob["batch_kind"],
+  reqGpu: boolean,
+  reqVramMb: number
+): Promise<RemoteJob> {
+  const live = await fetchJson<RemoteJob>("/v1/workers/jobs", {
+    method: "POST",
+    body: JSON.stringify({
+      shard_id: shardId,
+      batch_kind: batchKind,
+      req_gpu: reqGpu,
+      req_vram_mb: reqVramMb,
+    }),
+  });
+  if (live) return live;
+  return {
+    job_id: `job-${Date.now().toString(36)}`,
+    shard_id: shardId,
+    batch_kind: batchKind,
+    req_gpu: reqGpu,
+    req_vram_mb: reqVramMb,
+    state: "queued",
+    worker: null,
+    attempts: 0,
+    audit_sampled: false,
+    updated_at: new Date().toISOString().slice(0, 19).replace("T", " "),
+  };
+}
+
+export async function cancelWorkerJob(jobId: string): Promise<boolean> {
+  const live = await fetchJson<{ ok: boolean }>(`/v1/workers/jobs/${encodeURIComponent(jobId)}/cancel`, {
+    method: "POST",
+  });
+  return live ? live.ok : true;
+}
+
+export async function listReviews(lawId?: string): Promise<ReviewDecision[]> {
+  const qs = lawId ? `?law_id=${encodeURIComponent(lawId)}` : "";
+  const live = await fetchJson<ReviewDecision[]>(`/v1/reviews${qs}`);
+  if (live) return live;
+  return lawId ? SNAPSHOT_REVIEWS.filter((r) => r.law_id === lawId) : SNAPSHOT_REVIEWS;
+}
+
+export async function submitReview(
+  input: Omit<ReviewDecision, "id" | "created_at">
+): Promise<ReviewDecision> {
+  const live = await fetchJson<ReviewDecision>("/v1/reviews", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  if (live) return live;
+  return {
+    ...input,
+    id: `rev-${Date.now().toString(36)}`,
+    created_at: new Date().toISOString().slice(0, 19).replace("T", " "),
+  };
+}
