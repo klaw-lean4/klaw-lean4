@@ -118,9 +118,11 @@ fn esc(s: &mut String, t: &str) {
 
 /// JSONL 한 줄이 공백 제외 최상위 RFC 8259 JSON 객체(`{...}`)인지 검사한다 (#608).
 pub fn is_valid_json_object_line(line: &str) -> bool {
+    const MAX_JSON_DEPTH: usize = 128;
     struct Jr<'a> {
         b: &'a [u8],
         i: usize,
+        depth: usize,
     }
     impl<'a> Jr<'a> {
         fn ws(&mut self) {
@@ -207,13 +209,15 @@ pub fn is_valid_json_object_line(line: &str) -> bool {
             true
         }
         fn obj(&mut self) -> bool {
-            if self.b.get(self.i) != Some(&b'{') {
+            if self.b.get(self.i) != Some(&b'{') || self.depth >= MAX_JSON_DEPTH {
                 return false;
             }
+            self.depth += 1;
             self.i += 1;
             self.ws();
             if self.b.get(self.i) == Some(&b'}') {
                 self.i += 1;
+                self.depth -= 1;
                 return true;
             }
             loop {
@@ -234,6 +238,7 @@ pub fn is_valid_json_object_line(line: &str) -> bool {
                     Some(b',') => self.i += 1,
                     Some(b'}') => {
                         self.i += 1;
+                        self.depth -= 1;
                         return true;
                     }
                     _ => return false,
@@ -241,13 +246,15 @@ pub fn is_valid_json_object_line(line: &str) -> bool {
             }
         }
         fn arr(&mut self) -> bool {
-            if self.b.get(self.i) != Some(&b'[') {
+            if self.b.get(self.i) != Some(&b'[') || self.depth >= MAX_JSON_DEPTH {
                 return false;
             }
+            self.depth += 1;
             self.i += 1;
             self.ws();
             if self.b.get(self.i) == Some(&b']') {
                 self.i += 1;
+                self.depth -= 1;
                 return true;
             }
             loop {
@@ -259,6 +266,7 @@ pub fn is_valid_json_object_line(line: &str) -> bool {
                     Some(b',') => self.i += 1,
                     Some(b']') => {
                         self.i += 1;
+                        self.depth -= 1;
                         return true;
                     }
                     _ => return false,
@@ -295,6 +303,7 @@ pub fn is_valid_json_object_line(line: &str) -> bool {
     let mut r = Jr {
         b: trimmed.as_bytes(),
         i: 0,
+        depth: 0,
     };
     r.obj() && {
         r.ws();

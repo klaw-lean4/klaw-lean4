@@ -4,9 +4,10 @@
 use crate::gate::validate_noun;
 use crate::model::FailureRecord;
 use ksem_front::grammar::compute_tags;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 type FailKey = (String, String, i64, String);
@@ -22,10 +23,15 @@ fn collect_sem_jsonl_files(build_dir: &Path) -> Result<Vec<PathBuf>, String> {
             return Ok(());
         }
         saw_sem_dir = true;
-        for ent in fs::read_dir(sem_dir).map_err(|e| format!("sem 디렉터리 읽기 실패: {e}"))? {
-            let ent = ent.map_err(|e| format!("sem 항목 읽기 실패: {e}"))?;
+        for ent in fs::read_dir(sem_dir)
+            .map_err(|e| format!("sem 디렉터리 읽기 실패 ({}): {e}", sem_dir.display()))?
+        {
+            let ent = ent.map_err(|e| format!("sem 항목 읽기 실패 ({}): {e}", sem_dir.display()))?;
             let p = ent.path();
-            if p.extension().is_some_and(|x| x == "jsonl") && p.is_file() {
+            if p.extension().is_some_and(|x| x == "jsonl") {
+                if !p.is_file() {
+                    return Err(format!("유효하지 않은 sem JSONL 파일 항목: {}", p.display()));
+                }
                 files.push(p);
             }
         }
@@ -33,21 +39,22 @@ fn collect_sem_jsonl_files(build_dir: &Path) -> Result<Vec<PathBuf>, String> {
     };
     push_from_sem(&build_dir.join("sem"))?;
     for ent in fs::read_dir(build_dir).map_err(|e| format!("빌드 디렉터리 읽기 실패: {e}"))? {
-        let Ok(ent) = ent else { continue };
+        let ent = ent.map_err(|e| format!("빌드 하위 항목 읽기 실패: {e}"))?;
         let sub = ent.path();
         if !sub.is_dir() {
             continue;
         }
         push_from_sem(&sub.join("sem"))?;
-        if let Ok(srd) = fs::read_dir(&sub) {
-            for sent in srd.flatten() {
-                let sp = sent.path();
-                if sp.is_dir() {
-                    if let Some(sn) = sp.file_name().and_then(|s| s.to_str()) {
-                        let b = sn.as_bytes();
-                        if b.len() >= 2 && b[0] == b'p' && b[1..].iter().all(u8::is_ascii_digit) {
-                            push_from_sem(&sp.join("sem"))?;
-                        }
+        let srd = fs::read_dir(&sub)
+            .map_err(|e| format!("하위 코퍼스 디렉터리 읽기 실패 ({}): {e}", sub.display()))?;
+        for sent in srd {
+            let sent = sent.map_err(|e| format!("하위 샤드 항목 읽기 실패 ({}): {e}", sub.display()))?;
+            let sp = sent.path();
+            if sp.is_dir() {
+                if let Some(sn) = sp.file_name().and_then(|s| s.to_str()) {
+                    let b = sn.as_bytes();
+                    if b.len() >= 2 && b[0] == b'p' && b[1..].iter().all(u8::is_ascii_digit) {
+                        push_from_sem(&sp.join("sem"))?;
                     }
                 }
             }
@@ -63,33 +70,41 @@ fn collect_sem_jsonl_files(build_dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
-fn compute_build_fingerprint(build_dir: &Path, files: &[PathBuf]) -> String {
+fn compute_build_fingerprint(build_dir: &Path, files: &[PathBuf]) -> Result<String, String> {
     let canon = fs::canonicalize(build_dir).unwrap_or_else(|_| build_dir.to_path_buf());
-    let mut h: u64 = 0xcbf29ce484222325;
-    let mix = |acc: &mut u64, bytes: &[u8]| {
-        for &b in bytes {
-            *acc ^= b as u64;
-            *acc = acc.wrapping_mul(0x100000001b3);
-        }
-    };
-    mix(&mut h, canon.to_string_lossy().as_bytes());
-    mix(&mut h, &[0]);
+    let mut hasher = Sha256::new();
+    hasher.update(canon.to_string_lossy().as_bytes());
+    hasher.update([0u8]);
+    let mut buf = [0u8; 64 * 1024];
     for f in files {
         let rel = f.strip_prefix(build_dir).unwrap_or(f);
-        mix(&mut h, rel.to_string_lossy().as_bytes());
-        if let Ok(md) = fs::metadata(f) {
-            mix(&mut h, &md.len().to_le_bytes());
-            let nanos = md
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            mix(&mut h, &nanos.to_le_bytes());
+        hasher.update(rel.to_string_lossy().as_bytes());
+        hasher.update([0u8]);
+        let mut file = File::open(f)
+            .map_err(|e| format!("sem 지문 계산 중 파일 열기 실패 ({}): {e}", f.display()))?;
+        let len = file
+            .metadata()
+            .map_err(|e| format!("sem 지문 계산 중 메타데이터 실패 ({}): {e}", f.display()))?
+            .len();
+        hasher.update(len.to_le_bytes());
+        loop {
+            let n = file
+                .read(&mut buf)
+                .map_err(|e| format!("sem 지문 계산 중 읽기 실패 ({}): {e}", f.display()))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
         }
-        mix(&mut h, &[0xff]);
+        hasher.update([0xff]);
     }
-    format!("{h:016x}:{}", files.len())
+    let digest = hasher.finalize();
+    let mut hex16 = String::with_capacity(32);
+    for b in &digest[..16] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex16, "{b:02x}");
+    }
+    Ok(format!("{hex16}:{}", files.len()))
 }
 
 fn is_pure_han(s: &str) -> bool {
@@ -158,25 +173,27 @@ fn extract_failures_from_files(files: &[PathBuf]) -> Result<Vec<FailureRecord>, 
     let chunk_size = total.div_ceil(workers).max(1);
     let done = std::sync::atomic::AtomicUsize::new(0);
 
-    let partials: Vec<HashMap<FailKey, FailureRecord>> = std::thread::scope(|s| {
+    let partials: Vec<Result<HashMap<FailKey, FailureRecord>, String>> = std::thread::scope(|s| {
         let mut handles = Vec::new();
         for chunk in files.chunks(chunk_size) {
             let done_ref = &done;
-            handles.push(s.spawn(move || {
+            handles.push(s.spawn(move || -> Result<HashMap<FailKey, FailureRecord>, String> {
                 let mut agg: HashMap<FailKey, FailureRecord> = HashMap::new();
                 for path in chunk {
-                    let Ok(f) = File::open(path) else {
-                        continue;
-                    };
+                    let f = File::open(path)
+                        .map_err(|e| format!("sem 파일 열기 실패 ({}): {e}", path.display()))?;
                     let mut rd = BufReader::with_capacity(64 * 1024, f);
                     let mut raw = Vec::new();
                     let mut bad_utf8 = 0usize;
+                    let mut bad_json = 0usize;
                     loop {
                         raw.clear();
                         match rd.read_until(b'\n', &mut raw) {
                             Ok(0) => break,
                             Ok(_) => {}
-                            Err(_) => break,
+                            Err(e) => {
+                                return Err(format!("sem 파일 읽기 실패 ({}): {e}", path.display()));
+                            }
                         }
                         let Ok(line) = std::str::from_utf8(&raw) else {
                             bad_utf8 += 1;
@@ -186,6 +203,7 @@ fn extract_failures_from_files(files: &[PathBuf]) -> Result<Vec<FailureRecord>, 
                             continue;
                         }
                         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                            bad_json += 1;
                             continue;
                         };
                         if v.get("ok").and_then(|x| x.as_bool()) != Some(false) {
@@ -232,11 +250,12 @@ fn extract_failures_from_files(files: &[PathBuf]) -> Result<Vec<FailureRecord>, 
                             );
                         }
                     }
-                    if bad_utf8 > 0 {
+                    if bad_utf8 > 0 || bad_json > 0 {
                         eprintln!(
-                            "[klaw-kb] 경고: {} 손상 UTF-8 줄 {}건 건너뜀",
+                            "[klaw-kb] 경고: {} 손상 줄 건너뜀 (UTF-8 {}건, JSON {}건)",
                             path.display(),
-                            bad_utf8
+                            bad_utf8,
+                            bad_json
                         );
                     }
                     let n = done_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -244,14 +263,15 @@ fn extract_failures_from_files(files: &[PathBuf]) -> Result<Vec<FailureRecord>, 
                         eprintln!("[klaw-kb] sem 스캔: {n}/{total}");
                     }
                 }
-                agg
+                Ok(agg)
             }));
         }
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
 
     let mut agg: HashMap<FailKey, FailureRecord> = HashMap::new();
-    for part in partials {
+    for part_res in partials {
+        let part = part_res?;
         for (key, rec) in part {
             if let Some(cur) = agg.get_mut(&key) {
                 cur.count += rec.count;
@@ -280,7 +300,7 @@ pub fn load_or_extract_failures(
     cache_file: &Path,
 ) -> Result<Vec<FailureRecord>, String> {
     let files = collect_sem_jsonl_files(build_dir)?;
-    let build_id = compute_build_fingerprint(build_dir, &files);
+    let build_id = compute_build_fingerprint(build_dir, &files)?;
     let expected_header = format!("# build_id={build_id}");
 
     if cache_file.is_file() {

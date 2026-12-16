@@ -43,6 +43,79 @@ fn namespaces_for_src(model_path: &str, kiwi_src: &str, np_src: &str) -> (String
     (format!("rm{morph}"), format!("rg{gram}"))
 }
 
+fn hash_file_sha16(p: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(p).ok()?;
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    let d = h.finalize();
+    let mut s = String::with_capacity(16);
+    for b in &d[..8] {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    Some(s)
+}
+
+fn collect_model_entries(
+    base: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<(String, u64, u128, String)>,
+) {
+    if depth > 8 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for ent_res in rd {
+        let Ok(e) = ent_res else {
+            out.push((format!("__read_err_{depth}"), 0, 0, "err".to_string()));
+            continue;
+        };
+        let p = e.path();
+        let rel = p
+            .strip_prefix(base)
+            .unwrap_or(&p)
+            .to_string_lossy()
+            .replace('\\', "/");
+        match std::fs::metadata(&p) {
+            Ok(emd) if emd.is_dir() => {
+                // 디렉터리 심볼릭 링크 순환 방지를 위해 심볼릭 링크 디렉터리는 메타데이터만 기록한다.
+                let is_symlink = std::fs::symlink_metadata(&p)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false);
+                if is_symlink {
+                    out.push((rel, 0, 0, "dir_symlink".to_string()));
+                } else {
+                    collect_model_entries(base, &p, depth + 1, out);
+                }
+            }
+            Ok(emd) if emd.is_file() => {
+                let mtime = emd
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let digest = hash_file_sha16(&p).unwrap_or_else(|| "io_err".to_string());
+                out.push((rel, emd.len(), mtime, digest));
+            }
+            _ => {
+                out.push((rel, 0, 0, "broken".to_string()));
+            }
+        }
+    }
+}
+
 fn model_fingerprint(model_path: &str) -> String {
     let p = Path::new(model_path);
     let Ok(md) = std::fs::metadata(p) else {
@@ -55,35 +128,18 @@ fn model_fingerprint(model_path: &str) -> String {
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        return format!("{model_path}:f:{}:{mtime}", md.len());
+        let digest = hash_file_sha16(p).unwrap_or_else(|| "io_err".to_string());
+        return format!("{model_path}:f:{}:{mtime}:{digest}", md.len());
     }
-    let Ok(rd) = std::fs::read_dir(p) else {
-        return model_path.to_string();
-    };
-    let mut entries: Vec<(String, u64, u128)> = rd
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().into_string().ok()?;
-            let emd = e.metadata().ok()?;
-            if !emd.is_file() {
-                return None;
-            }
-            let mtime = emd
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            Some((name, emd.len(), mtime))
-        })
-        .collect();
+    let mut entries = Vec::new();
+    collect_model_entries(p, p, 0, &mut entries);
     if entries.is_empty() {
         return model_path.to_string();
     }
     entries.sort();
     let mut fp = format!("{model_path}:d");
-    for (n, len, mt) in entries {
-        fp.push_str(&format!("|{n}:{len}:{mt}"));
+    for (n, len, mt, dg) in entries {
+        fp.push_str(&format!("|{n}:{len}:{mt}:{dg}"));
     }
     fp
 }
@@ -382,6 +438,21 @@ mod tests {
             assert_eq!(st.get_gram(&units), Some(valid_res), "잘못된 문법 캐시가 새 값으로 교체되어야 함");
             assert_eq!(st.get_morph("위원장의 지명", 0, "Qref"), Some(Some(units)), "잘못된 형태소 캐시가 새 값으로 교체되어야 함");
         }
+
+        // 하위 디렉터리 모델 파일 변경 및 동일 크기·동일 mtime 내용 교체 시에도 이름공간이 갱신되어야 함
+        let mdir = dir.join("kiwi_model");
+        std::fs::create_dir_all(mdir.join("sub")).unwrap();
+        let sub_f = mdir.join("sub/dict.bin");
+        std::fs::write(&sub_f, b"AAAA").unwrap();
+        let fixed_time = std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        std::fs::File::options().write(true).open(&sub_f).unwrap().set_times(fixed_time).unwrap();
+        let (ns_m1, _) = namespaces(mdir.to_str().unwrap());
+
+        std::fs::write(&sub_f, b"BBBB").unwrap(); // 동일 길이(4바이트) + 동일 mtime 복원
+        std::fs::File::options().write(true).open(&sub_f).unwrap().set_times(fixed_time).unwrap();
+        let (ns_m2, _) = namespaces(mdir.to_str().unwrap());
+        assert_ne!(ns_m1, ns_m2, "하위 디렉터리 파일 내용이 동일 크기·동일 mtime 으로 교체되어도 이름공간이 달라져야 함");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

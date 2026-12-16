@@ -50,6 +50,10 @@ fn has_korean_numeral_article_ref(s: &str) -> bool {
         if cs[i] != '제' {
             continue;
         }
+        // '규제사항'·'공제사항'·'국제사절' 등 어절 내부의 한자어 '제'를 배제한다.
+        if i > 0 && cs[i - 1] != ' ' && !UNITS.contains(&cs[i - 1]) && !NUMS.contains(&cs[i - 1]) {
+            continue;
+        }
         let mut j = i + 1;
         while j < n && cs[j] == ' ' {
             j += 1;
@@ -63,7 +67,25 @@ fn has_korean_numeral_article_ref(s: &str) -> bool {
                 j += 1;
             }
             if j < n && UNITS.contains(&cs[j]) {
-                return true;
+                // '제사장'(祭祀長) 단일 일반명사 예외
+                let matched: String = cs[i..=j].iter().collect();
+                if matched == "제사장" {
+                    continue;
+                }
+                let k = j + 1;
+                let after_ok = if k == n || cs[k] == ' ' || cs[k] == '제' {
+                    true
+                } else {
+                    let tail: String = cs[k..].iter().collect();
+                    const ALLOWED_AFTER: &[&str] = &[
+                        "의", "에서", "에게", "으로", "부터", "까지", "이나", "에는", "에도",
+                        "에", "은", "는", "이", "가", "을", "를", "와", "과", "로", "및", "도", "만", "나",
+                    ];
+                    ALLOWED_AFTER.iter().any(|p| tail.starts_with(p))
+                };
+                if after_ok {
+                    return true;
+                }
             }
         }
     }

@@ -241,25 +241,40 @@ fn get_str_any(map: &serde_json::Map<String, Value>, keys: &[&str]) -> String {
     String::new()
 }
 
-fn parse_total_cnt(root: &Value) -> u64 {
+fn parse_total_cnt(root: &Value) -> Result<u64, String> {
     for key in ["검색결과개수", "totalCnt", "totalCount"] {
         if let Some(v) = find_first_value(root, key) {
-            match v {
-                Value::Number(n) => {
-                    if let Some(u) = n.as_u64() {
-                        return u;
-                    }
-                }
-                Value::String(s) => {
-                    if let Ok(u) = s.trim().parse::<u64>() {
-                        return u;
-                    }
-                }
-                _ => {}
-            }
+            return match v {
+                Value::Number(n) => n
+                    .as_u64()
+                    .ok_or_else(|| format!("유효하지 않은 {key} 숫자 값: {n}")),
+                Value::String(s) => s
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| format!("유효하지 않은 {key} 문자열 값: {s}")),
+                other => Err(format!("유효하지 않은 {key} 값: {other}")),
+            };
         }
     }
-    0
+    Ok(0)
+}
+
+fn contains_api_error_text(s: &str) -> bool {
+    let low = s.to_ascii_lowercase();
+    s.contains("사용자 정보 검증")
+        || s.contains("인증")
+        || s.contains("권한")
+        || s.contains("등록되지 않은")
+        || s.contains("허용되지 않")
+        || s.contains("호출 한도")
+        || s.contains("트래픽")
+        || s.contains("실패")
+        || s.contains("오류")
+        || s.contains("잘못된")
+        || low.contains("auth")
+        || low.contains("invalid")
+        || low.contains("denied")
+        || low.contains("error")
 }
 
 fn find_first_value<'a>(v: &'a Value, target_key: &str) -> Option<&'a Value> {
@@ -324,6 +339,7 @@ fn parse_xml_records(xml: &str, item_tags: &[&str]) -> Result<(Vec<BTreeMap<Stri
     let mut field_buf = String::new();
     let mut top_tag: Option<(usize, String)> = None;
     let mut top_buf = String::new();
+    let mut root_text = String::new();
     let mut top_fields: BTreeMap<String, String> = BTreeMap::new();
 
     loop {
@@ -363,7 +379,7 @@ fn parse_xml_records(xml: &str, item_tags: &[&str]) -> Result<(Vec<BTreeMap<Stri
                 } else if top_tag.is_some() {
                     top_buf.push_str(&text);
                 } else if depth == 1 {
-                    top_buf.push_str(&text);
+                    root_text.push_str(&text);
                 }
             }
             Ok(Event::CData(e)) => {
@@ -374,7 +390,7 @@ fn parse_xml_records(xml: &str, item_tags: &[&str]) -> Result<(Vec<BTreeMap<Stri
                 } else if top_tag.is_some() {
                     top_buf.push_str(text);
                 } else if depth == 1 {
-                    top_buf.push_str(text);
+                    root_text.push_str(text);
                 }
             }
             Ok(Event::End(e)) => {
@@ -395,9 +411,10 @@ fn parse_xml_records(xml: &str, item_tags: &[&str]) -> Result<(Vec<BTreeMap<Stri
                     if *td == depth && *tname == name {
                         let val = top_buf.trim().to_string();
                         if matches!(tname.as_str(), "검색결과개수" | "totalCnt" | "totalCount") {
-                            if let Ok(n) = val.parse::<u64>() {
-                                total = Some(n);
-                            }
+                            let n = val
+                                .parse::<u64>()
+                                .map_err(|_| format!("유효하지 않은 XML 검색결과개수({tname}): {val}"))?;
+                            total = Some(n);
                         }
                         if !val.is_empty() {
                             top_fields.insert(tname.clone(), val);
@@ -431,26 +448,39 @@ fn parse_xml_records(xml: &str, item_tags: &[&str]) -> Result<(Vec<BTreeMap<Stri
     if !is_known_xml_root(&root_tag) {
         return Err(format!("인식할 수 없거나 오류인 XML 루트 태그: <{root_tag}>"));
     }
-    if records.is_empty() && total.is_none() {
-        for (k, v) in &top_fields {
-            let kl = k.to_ascii_lowercase();
-            if kl.contains("error")
-                || kl.contains("err")
-                || k.contains("오류")
-                || v.contains("인증")
-                || v.contains("권한")
-                || v.contains("실패")
-                || v.contains("오류")
-            {
-                return Err(format!("API XML 오류 응답 ({k}): {v}"));
-            }
-        }
-        let rt = top_buf.trim();
-        if !rt.is_empty()
-            && (rt.contains("인증") || rt.contains("권한") || rt.contains("실패") || rt.contains("오류"))
+    for (k, v) in &top_fields {
+        let kl = k.to_ascii_lowercase();
+        let vl = v.to_ascii_lowercase();
+        if (kl.contains("error") || kl.contains("err") || k.contains("오류"))
+            && !v.is_empty()
+            && v != "0"
+            && v != "00"
+            && vl != "null"
         {
-            return Err(format!("API XML 오류 본문: {rt}"));
+            return Err(format!("API XML 오류 응답 ({k}): {v}"));
         }
+        if matches!(
+            kl.as_str(),
+            "result" | "resultcode" | "returncode" | "returnreasoncode"
+        ) && !matches!(
+            vl.as_str(),
+            "0" | "00" | "200" | "ok" | "success" | "true" | "normal_service"
+        ) {
+            return Err(format!("API XML 실패 상태 ({k}): {v}"));
+        }
+        if (matches!(
+            kl.as_str(),
+            "msg" | "message" | "resultmsg" | "returnauthmsg" | "authmsg"
+        ) || k == "메시지"
+            || records.is_empty())
+            && contains_api_error_text(v)
+        {
+            return Err(format!("API XML 오류 메시지 ({k}): {v}"));
+        }
+    }
+    let rt = root_text.trim();
+    if !rt.is_empty() && records.is_empty() && contains_api_error_text(rt) {
+        return Err(format!("API XML 오류 본문: {rt}"));
     }
     Ok((records, total.unwrap_or(0)))
 }
@@ -462,24 +492,69 @@ fn validate_json_envelope(root: &Value, allowed_keys: &[&str]) -> Result<(), Str
     if obj.is_empty() {
         return Err("빈 JSON 객체 응답".to_string());
     }
-    for err_k in ["error", "Error", "errMsg", "errorMessage", "errorCode", "errCd"] {
+    for err_k in [
+        "error",
+        "Error",
+        "errMsg",
+        "errorMsg",
+        "errorMessage",
+        "errorCode",
+        "errCd",
+        "errCode",
+        "returnReasonCode",
+    ] {
         if let Some(v) = find_first_value(root, err_k) {
             let s = match v {
                 Value::String(s) => s.trim().to_string(),
                 other => other.to_string(),
             };
-            if !s.is_empty() && s != "0" && s != "\"0\"" && s != "null" {
+            let sl = s.to_ascii_lowercase();
+            if !s.is_empty()
+                && !matches!(
+                    sl.as_str(),
+                    "0" | "\"0\"" | "00" | "\"00\"" | "200" | "\"200\"" | "null" | "normal_service"
+                )
+            {
                 return Err(format!("API 오류 응답 ({err_k}): {s}"));
             }
         }
     }
-    if let Some(Value::String(res)) = obj.get("result") {
-        let low = res.trim().to_ascii_lowercase();
-        if matches!(low.as_str(), "fail" | "error" | "false") {
-            let msg = get_str_any(obj, &["msg", "message", "메시지"]);
-            return Err(format!("API 실패 응답: {res} {msg}"));
+    for code_k in ["result", "resultCode", "returnCode"] {
+        if let Some(v) = find_first_value(root, code_k) {
+            let s = match v {
+                Value::String(s) => s.trim().to_string(),
+                Value::Number(n) => n.to_string(),
+                Value::Bool(b) => b.to_string(),
+                _ => String::new(),
+            };
+            let low = s.to_ascii_lowercase();
+            if !low.is_empty()
+                && !matches!(
+                    low.as_str(),
+                    "0" | "00" | "200" | "ok" | "success" | "true" | "normal_service"
+                )
+            {
+                return Err(format!("API 실패 상태 ({code_k}): {s}"));
+            }
         }
     }
+    for msg_k in [
+        "msg",
+        "message",
+        "메시지",
+        "resultMsg",
+        "returnAuthMsg",
+        "authMsg",
+        "오류메시지",
+    ] {
+        if let Some(Value::String(s)) = find_first_value(root, msg_k) {
+            let t = s.trim();
+            if !t.is_empty() && contains_api_error_text(t) {
+                return Err(format!("API 오류 메시지 ({msg_k}): {t}"));
+            }
+        }
+    }
+    let _ = parse_total_cnt(root)?;
     const ENVELOPES: &[&str] = &[
         "LsTrmSearch",
         "LsTrmAIService",
@@ -603,7 +678,7 @@ pub fn parse_lstrm_ai(body: &str) -> Result<(Vec<LegalTerm>, u64), String> {
     let root: Value =
         serde_json::from_str(trimmed).map_err(|e| format!("lstrmAI JSON 파싱 실패: {e}"))?;
     validate_json_envelope(&root, &["법령용어", "lstrm", "lstrmAI", "item"])?;
-    let total = parse_total_cnt(&root);
+    let total = parse_total_cnt(&root)?;
     let mut out = Vec::new();
     for key in ["법령용어", "lstrm", "lstrmAI", "item"] {
         if let Some(items_v) = find_first_value(&root, key) {
@@ -678,7 +753,7 @@ pub fn parse_dlytrm(body: &str) -> Result<(Vec<DailyTerm>, u64), String> {
     let root: Value =
         serde_json::from_str(trimmed).map_err(|e| format!("dlytrm JSON 파싱 실패: {e}"))?;
     validate_json_envelope(&root, &["일상용어", "dlytrm", "item"])?;
-    let total = parse_total_cnt(&root);
+    let total = parse_total_cnt(&root)?;
     let mut out = Vec::new();
     for key in ["일상용어", "dlytrm", "item"] {
         if let Some(items_v) = find_first_value(&root, key) {

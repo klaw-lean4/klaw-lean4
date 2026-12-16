@@ -772,6 +772,9 @@ fn audit_jsonl_records(p: &Path, required: bool) -> Result<u64, String> {
             n += 1;
         }
     }
+    if required && n == 0 {
+        return Err(format!("필수 파일 레코드 0건: {}", file_name(p)));
+    }
     Ok(n)
 }
 
@@ -1297,6 +1300,23 @@ mod tests {
         assert_eq!(run_snapshot_audit(&snap, &out_dir, 1, &[], 64), Ok(1));
         std::fs::write(snap.join("law/catalog.jsonl"), "not-json\n").unwrap();
         assert_eq!(run_snapshot_audit(&snap, &out_dir, 1, &[], 64), Ok(1));
+
+        // list-only 모드라도 0바이트 catalog.jsonl 은 구조 오류(exit 1)여야 함 (#608)
+        let list_empty_cat = base.join("list_empty_cat");
+        std::fs::create_dir_all(list_empty_cat.join("licbyl/list")).unwrap();
+        std::fs::write(list_empty_cat.join("licbyl/catalog.jsonl"), "").unwrap();
+        std::fs::write(
+            list_empty_cat.join("licbyl/list/page_0001.xml"),
+            "<LawSearch><totalCnt>1</totalCnt></LawSearch>",
+        )
+        .unwrap();
+        assert_eq!(run_snapshot_audit(&list_empty_cat, &out_dir, 1, &[], 64), Ok(1));
+
+        // 깊은 중첩 JSON 객체는 스택 오버플로 없이 깊이 상한(128)에서 거부되어야 함
+        let ok_128 = format!("{}\"v\"{}", "{\"a\":".repeat(128), "}".repeat(128));
+        assert!(json::is_valid_json_object_line(&ok_128));
+        let too_deep = format!("{}\"v\"{}", "{\"a\":".repeat(129), "}".repeat(129));
+        assert!(!json::is_valid_json_object_line(&too_deep));
 
         // body 가 일반 파일인 경우 거부
         let file_body = base.join("file_body_snap");

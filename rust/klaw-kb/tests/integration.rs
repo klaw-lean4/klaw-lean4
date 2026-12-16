@@ -394,10 +394,15 @@ fn homonym_order_independence_jejo_term_source_binding_and_cache_isolation() {
     use klaw_kb::extract::{extract_failures, load_or_extract_failures};
     use klaw_kb::gate::validate_sub;
 
-    // 1) '제조'·'조제' 정상 용어가 조문 인용으로 오판되지 않아야 함 (#612)
+    // 1) '제조'·'조제'·'규제사항'·'공제사항'·'국제사절'·'제사장' 등 정상 용어가 조문 인용으로 오판되지 않아야 함 (#612)
     assert_eq!(validate_sub("만들어", "제조", REL_SYNONYM, false, 1), None);
     assert_eq!(validate_sub("배합해", "조제", REL_SYNONYM, false, 1), None);
+    assert_eq!(validate_sub("단속사항", "규제사항", REL_SYNONYM, false, 1), None);
+    assert_eq!(validate_sub("차감사항", "공제사항", REL_SYNONYM, false, 1), None);
+    assert_eq!(validate_sub("외교사절", "국제사절", REL_SYNONYM, false, 1), None);
+    assert_eq!(validate_sub("사제", "제사장", REL_SYNONYM, false, 1), None);
     assert!(validate_sub("제일조에", "규정에", REL_SYNONYM, false, 1).is_some());
+    assert!(validate_sub("제일조제이항", "규정", REL_SYNONYM, false, 1).is_some());
 
     // 2) 동음이의어 중복 레코드 순서 역전 시에도 동일하게 거부되어야 함 (#612)
     let terms_fwd = vec![
@@ -552,6 +557,21 @@ fn homonym_order_independence_jejo_term_source_binding_and_cache_isolation() {
     let fb = load_or_extract_failures(&build_b, &cache_f).unwrap();
     assert_eq!(fb.len(), 1, "다른 빌드 디렉터리에서는 이전 빌드 캐시를 재사용하면 안 됨");
     assert_eq!(fb[0].law, "LAW_Z");
+    assert!(! fb.is_empty());
+    // 동일 크기·동일 mtime 으로 sem 파일 내용이 바뀌어도 failures 캐시가 재추출되어야 함
+    let sem_f = build_b.join("sem/only.jsonl");
+    let fixed_t = std::fs::FileTimes::new()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000));
+    std::fs::File::options().write(true).open(&sem_f).unwrap().set_times(fixed_t).unwrap();
+    let _ = load_or_extract_failures(&build_b, &cache_f).unwrap();
+    std::fs::write(
+        &sem_f,
+        "{\"ok\":false,\"text\":\"별도 빌드 문장\",\"law\":\"LAW_W\",\"art\":7000,\"unit\":\"sent\"}\n",
+    )
+    .unwrap();
+    std::fs::File::options().write(true).open(&sem_f).unwrap().set_times(fixed_t).unwrap();
+    let fb2 = load_or_extract_failures(&build_b, &cache_f).unwrap();
+    assert_eq!(fb2[0].law, "LAW_W", "동일 크기·동일 mtime 내용 교체 시에도 캐시가 갱신되어야 함");
     assert!(
         load_or_extract_failures(&root.join("nonexistent_build"), &cache_f).is_err(),
         "없는 빌드 디렉터리에서 캐시가 재사용되면 안 됨"
@@ -585,6 +605,31 @@ fn xml_cdata_nested_tags_truncated_errors_and_corrupt_store_lines_regressions() 
     assert!(parse_lstrm_ai(truncated).is_err(), "절단 XML 은 부분 성공이면 안 됨");
     assert!(parse_lstrm_ai("").is_err(), "빈 응답은 오류여야 함");
     assert!(parse_lstrm_ai("<Error><errMsg>인증키 오류</errMsg></Error>").is_err());
+    // totalCnt=0 과 함께 오는 XML/JSON 오류 응답 및 비숫자 totalCnt 도 반드시 Err 여야 함 (#613)
+    assert!(
+        parse_lstrm_ai("<LsTrmSearch><totalCnt>0</totalCnt><error>인증 실패</error></LsTrmSearch>").is_err(),
+        "totalCnt=0 이 동반된 XML 오류 응답이 성공으로 오판되면 안 됨"
+    );
+    assert!(
+        parse_lstrm_ai("<LsTrmSearch><totalCnt>0</totalCnt><msg>사용자 정보 검증에 실패하였습니다.</msg></LsTrmSearch>").is_err(),
+        "totalCnt=0 과 인증 실패 msg 가 함께 온 XML 응답은 Err 여야 함"
+    );
+    assert!(
+        parse_lstrm_ai("<LsTrmSearch><totalCnt>NaN</totalCnt></LsTrmSearch>").is_err(),
+        "비숫자 XML totalCnt 는 Err 여야 함"
+    );
+    assert!(
+        parse_lstrm_ai(r#"{"LsTrmSearch":{"totalCnt":0,"msg":"사용자 인증 실패"}}"#).is_err(),
+        "totalCnt=0 과 오류 msg 가 함께 온 JSON 응답은 Err 여야 함"
+    );
+    assert!(
+        parse_lstrm_ai(r#"{"LsTrmSearch":{"totalCnt":0,"resultCode":"99"}}"#).is_err(),
+        "실패 resultCode 가 포함된 JSON 응답은 Err 여야 함"
+    );
+    assert!(
+        parse_lstrm_ai(r#"{"LsTrmSearch":{"totalCnt":"invalid"}}"#).is_err(),
+        "비숫자 JSON totalCnt 는 Err 여야 함"
+    );
     assert!(parse_lstrm_ai(r#"{"unexpected":"schema"}"#).is_err());
     assert!(parse_lstrm_ai(r#"{"error":"invalid key"}"#).is_err());
 
