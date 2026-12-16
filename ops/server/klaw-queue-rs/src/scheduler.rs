@@ -122,6 +122,8 @@ pub struct HistEntry {
     pub cpu: f64,
     pub anon: u64,
     pub rc: i32,
+    /// cgroup 표본이 실제로 잡힌 실행인지 (#658). 표본 없는 0-CPU 성공 기록은 예측에서 뺀다.
+    pub measured: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -560,7 +562,7 @@ pub fn estimate(
 ) -> (f64, u64, f64) {
     let ok: Vec<&HistEntry> = hist
         .iter()
-        .filter(|h| h.rc == 0)
+        .filter(|h| h.rc == 0 && h.measured)
         .rev()
         .take(10)
         .collect();
@@ -597,6 +599,7 @@ pub fn estimate(
         let max_anon = hist
             .iter()
             .rev()
+            .filter(|h| h.measured)
             .take(10)
             .map(|h| h.anon)
             .max()
@@ -618,7 +621,7 @@ pub fn start_mem(
     }
     let ok: Vec<u64> = hist
         .iter()
-        .filter(|h| h.rc == 0)
+        .filter(|h| h.rc == 0 && h.measured)
         .rev()
         .take(10)
         .map(|h| h.anon)
@@ -1054,6 +1057,41 @@ mod tests {
         assert_eq!(parse_size("512M").unwrap(), G / 2);
         assert_eq!(parse_size("44GiB").unwrap(), 44 * G);
         assert!(parse_size("많이").is_err());
+    }
+
+    #[test]
+    fn test_estimate_and_start_mem_ignore_unmeasured_samples() {
+        // cgroup 표본이 없던 0-CPU 성공 기록은 예측 표본으로 세지 않는다 (#658).
+        let unmeasured: Vec<HistEntry> = (0..5)
+            .map(|_| HistEntry {
+                dur: 0.5,
+                cpu: 0.0,
+                anon: 0,
+                rc: 0,
+                measured: false,
+            })
+            .collect();
+        let (d, mem, cpu) = estimate("cargo build", 12 * G, None, false, false, None, &unmeasured);
+        assert_eq!(d, DEFAULT_DUR);
+        assert_eq!(mem, 12 * G, "미측정 표본이 예상 메모리를 줄이면 안 됨");
+        assert_eq!(cpu, DEFAULT_CPU);
+        assert_eq!(start_mem(None, false, &unmeasured, 12 * G), START_MEM);
+
+        let measured: Vec<HistEntry> = (0..3)
+            .map(|_| HistEntry {
+                dur: 100.0,
+                cpu: 200.0,
+                anon: 4 * G,
+                rc: 0,
+                measured: true,
+            })
+            .collect();
+        let (d2, mem2, cpu2) = estimate("cargo build", 12 * G, None, false, false, None, &measured);
+        assert_eq!(d2, 100.0);
+        assert_eq!(cpu2, 2.0);
+        assert_eq!(mem2, 7 * G);
+        let expected_sm = ((4 * G) as f64 * 1.1) as u64 + G / 2;
+        assert_eq!(start_mem(None, false, &measured, 12 * G), expected_sm);
     }
 
     #[test]
