@@ -7,7 +7,7 @@
 | `bin/klaw-rc-start` | Remote Control 호스트(`claude remote-control`)가 없으면 tmux 안에 띄웁니다. 이미 떠 있으면 아무것도 하지 않습니다. 끝나면 30초 뒤 다시 띄웁니다. |
 | `bin/klaw-health` | 5분마다 이 계정의 상주 서비스(`klaw-*`, enable 되고 oneshot 이 아닌 것)와 Remote Control 을 보고, 내려간 것만 다시 띄웁니다. 부팅 뒤 첫 점검은 Discord 에 한 번 알리고, 그 뒤에는 고친 것이 있을 때만 알립니다. |
 | `bin/klaw-queue`, `klaw-queue-rs/` | 운영체제 전반의 동적 리소스 큐입니다(Rust 엔진 + Python 호환 래퍼, #241, #334). 다중 레인(`bypass`·`interactive`·`build`·`heavy`·`background`), DRF·EDF-SRPT·ILS/SA 백필링, EWMA 유휴 예약 회수, Gradient-AIMD 슬롯, 긴급 바이패스(`--bypass`, 저우선순위 cgroup 선점)를 지원하며 GitHub Actions(`server-check`, `corpus-build`)와 100% 호환됩니다. |
-| `bin/klaw-queue-board`, `systemd/klaw-queue-board.service` | OS·빌드 줄 관제 현황판. Discord 채널(`build-queue`)에 메시지 하나를 두고, `klaw-queue --status --json`의 OS 전반 텔레메트리(메모리·유휴 회수가능·코어 히트맵·Load Avg·PSI CPU/Mem/IO·디스크·자동 슬롯)와 레인별/바이패스(`⚡BYPASS`)/선점(`🧊`)·탄력(`🔄`) 실행 작업, 실행 중 빌드 로그(`📜 실행 중 빌드 로그`), 대기열, 최근 완료(실패 시 마지막 로그 포함)를 5초마다 실시간 갱신합니다(#254, #263, #266, #334, #509). |
+| `bin/klaw-queue-board`, `systemd/klaw-queue-board.service` | OS·빌드 줄 관제 현황판. Discord 채널(`build-queue`)에 메시지 하나를 두고, `klaw-queue --status --json`의 OS 전반 텔레메트리(메모리·유휴 회수가능·코어 히트맵·Load Avg·PSI CPU/Mem/IO·디스크·자동 슬롯)와 레인별/바이패스(`⚡BYPASS`)/선점(`🧊`)·탄력(`🔄`) 실행 작업, 실행 중 빌드 로그(`📜 실행 중 빌드 로그`), GitHub Actions 단계 진행·최근 실패 오류 로그(`⚙️ GitHub Actions`), 대기열, 최근 완료(실패 시 마지막 로그 포함)를 5초마다 실시간 갱신합니다(#254, #263, #266, #334, #509, #516). |
 | `systemd/klaw-rc.service` | 부팅 때 `klaw-rc-start` 를 부릅니다. 멈춰도 tmux 는 끄지 않습니다(`KillMode=none`). |
 | `systemd/klaw-health.{service,timer}` | 부팅 2분 뒤와 5분마다 `klaw-health` 를 부릅니다. |
 | `bin/psi_guard.py` | 메모리 압력(PSI `/proc/pressure/memory`)과 가용 메모리로 ok/warn/crit 를 정합니다. warn 에서 지정한 이 계정의 빌드 cgroup 을 `cgroup.freeze` 로 멈추고, crit 에서 지정한 사용자 유닛(검색엔진 등)을 내립니다. 조용해지면 되돌립니다. 끝나거나 죽어도 멈춘 것을 풉니다. |
@@ -34,7 +34,7 @@ klaw-health --dry-run        # 무엇을 다시 띄울지 미리 보기
 - `rc.env`: `RC_DIR`(필수), `RC_TMUX`(tmux 세션 이름), `RC_ARGS`
 - `health.env`: `SKIP`(뺄 유닛), `DCARD_DIR`(Discord 보고 모듈 폴더, 비우면 로그만), `CHANNEL`
 - `queue.env`: `QUEUE_LOCK`, `QUEUE_MEM`, `QUEUE_BUDGET_MEM`, `QUEUE_CPUS`, `QUEUE_LOG_CAPTURE`(기본 `1`, `0`이면 실시간 로그 캡처 끔)
-- `queue-board.env`: `DCARD_DIR`, `CHANNEL`, `REPO`, `LOG_LINES`(작업당 표시 줄 수, 기본 `5`, `0`이면 로그 임베드 숨김), `LOG_WIDTH`(한 줄 최대 글자 수, 기본 `88`)
+- `queue-board.env`: `DCARD_DIR`, `CHANNEL`, `REPO`, `LOG_LINES`(작업당 표시 줄 수, 기본 `5`, `0`이면 로그 임베드 숨김), `LOG_WIDTH`(한 줄 최대 글자 수, 기본 `88`), `ACTIONS_LOGS`(GitHub Actions 현황·실패 로그 표시, 기본 `1`, `0`이면 끔), `ACTIONS_REPO`(조회할 `owner/repo`, 기본 `REPO`), `ACTIONS_POLL_SEC`(Actions 조회 간격 초, 기본 `30`, 최소 `15`), `ACTIONS_FAIL_HOURS`(최근 실패 Actions 유지 시간, 기본 `6`, `0`이면 숨김), `GH_BIN`(`gh` 경로, 기본 `gh`)
 - `status.env`: `DISKS`, `DISK_WARN`/`DISK_CRIT`(%), `MEM_WARN`/`MEM_CRIT`(남은 %), `SWAP_WARN`/`SWAP_CRIT`(%)
 - `janitor.env`: `ROOTS`(쉼표), `KEEP_DAYS`, `KEEP`(fnmatch, 쉼표), `DELETE`
 
