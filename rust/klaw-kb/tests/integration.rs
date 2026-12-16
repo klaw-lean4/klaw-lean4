@@ -664,3 +664,96 @@ fn xml_cdata_nested_tags_truncated_errors_and_corrupt_store_lines_regressions() 
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn synonym_antonym_conflict_rejects_regardless_of_rel_id_order() {
+    let dir = std::env::temp_dir().join(format!("klaw-kb-conflict-635-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = KbStore::open(&dir).unwrap();
+    let fails = vec![FailureRecord {
+        text: "주식의 쪼개거나 또는 병합".into(),
+        count: 3,
+        reason: "itemGrammar".into(),
+        at: "쪼개거나".into(),
+        tail: String::new(),
+        law: "000001".into(),
+        art: 1000,
+        unit: "item".into(),
+    }];
+
+    // case 1: 동의어 rel_id 가 사전순으로 먼저 오는 경우 ("001" < "999")
+    let rels_syn_first = vec![
+        TermRelation {
+            source: "dlytrmRlt".into(),
+            daily_term: "쪼개거나".into(),
+            legal_term: "분할".into(),
+            rel_id: "001".into(),
+            rel_cd: REL_SYNONYM.into(),
+            rel_name: "동의어".into(),
+            homonym: false,
+            note: String::new(),
+        },
+        TermRelation {
+            source: "dlytrmRlt".into(),
+            daily_term: "쪼개거나".into(),
+            legal_term: "분할".into(),
+            rel_id: "999".into(),
+            rel_cd: REL_ANTONYM.into(),
+            rel_name: "반의어".into(),
+            homonym: false,
+            note: String::new(),
+        },
+    ];
+    store.append_jsonl("dlytrm_rlt.jsonl", &rels_syn_first).unwrap();
+    let loaded1 = store.read_dlytrm_rlt();
+    let (t1, v1) = run_gate(&[], &loaded1, &fails, 2);
+    assert!(
+        t1.substitutions.is_empty(),
+        "동의어 rel_id 가 앞서더라도 반의어 충돌은 거부되어야 함: {v1:?}"
+    );
+
+    // case 2: 반의어 rel_id 가 사전순으로 먼저 오는 경우 ("001" < "999") 및 rel_name 충돌
+    let _ = std::fs::remove_file(store.path("dlytrm_rlt.jsonl"));
+    let rels_ant_first = vec![
+        TermRelation {
+            source: "dlytrmRlt".into(),
+            daily_term: "쪼개거나".into(),
+            legal_term: "분할".into(),
+            rel_id: "001".into(),
+            rel_cd: REL_ANTONYM.into(),
+            rel_name: "반의어".into(),
+            homonym: false,
+            note: String::new(),
+        },
+        TermRelation {
+            source: "dlytrmRlt".into(),
+            daily_term: "쪼개거나".into(),
+            legal_term: "분할".into(),
+            rel_id: "999".into(),
+            rel_cd: REL_SYNONYM.into(),
+            rel_name: "동의어".into(),
+            homonym: false,
+            note: String::new(),
+        },
+    ];
+    store.append_jsonl("dlytrm_rlt.jsonl", &rels_ant_first).unwrap();
+    let loaded2 = store.read_dlytrm_rlt();
+    let (t2, _) = run_gate(&[], &loaded2, &fails, 2);
+    assert_eq!(t1, t2, "rel_id 사전순과 무관하게 동일한 판정이어야 함");
+
+    // case 3: rel_cd 가 동의어 코드여도 rel_name 이 반의어로 상충하면 거부
+    let mismatch_name = vec![TermRelation {
+        source: "dlytrmRlt".into(),
+        daily_term: "쪼개거나".into(),
+        legal_term: "분할".into(),
+        rel_id: "500".into(),
+        rel_cd: REL_SYNONYM.into(),
+        rel_name: "반의어".into(),
+        homonym: false,
+        note: String::new(),
+    }];
+    let (t3, _) = run_gate(&[], &mismatch_name, &fails, 2);
+    assert!(t3.substitutions.is_empty(), "rel_name 이 반의어면 채택되면 안 됨");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
