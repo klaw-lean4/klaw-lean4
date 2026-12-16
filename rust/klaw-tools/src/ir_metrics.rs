@@ -38,7 +38,7 @@ pub const CORPUS_KEYS: &[&str] = &[
     "audit_declarations",
     "audit_runs",
 ];
-const NOT_ADDITIVE: &[&str] = &["laws", "roundtrip_checked", "roundtrip_ok"];
+const NOT_ADDITIVE: &[&str] = &["laws"];
 
 pub fn kst() -> FixedOffset {
     FixedOffset::east_opt(9 * 3600).unwrap()
@@ -1075,10 +1075,10 @@ pub fn collect(
             let rows: Vec<Map<String, Value>> = dirs.iter().map(|d| one(d)).collect();
             merge(&rows)
         };
-        // 샤드 병합 결과에 최상위 summary.json 이 있으면 비가산 필드(laws/roundtrip)를 병합본에서 보정한다.
+        // 샤드 병합 결과에 최상위 summary.json 이 있으면 병합본의 laws·roundtrip 지표를 우선 반영한다.
         if dirs.len() > 1 {
             if let Some(merged_s) = load_obj(&out.join(name).join("summary.json")) {
-                for &k in NOT_ADDITIVE {
+                for &k in &["laws", "roundtrip_checked", "roundtrip_ok"] {
                     if let Some(v) = merged_s.get(k).and_then(Value::as_i64) {
                         m.insert(k.into(), json!(v));
                     }
