@@ -5,7 +5,7 @@
 //!   라우팅하여 시점 불일치(temporal skew)를 원천 차단한다.
 
 use klaw_query::{dot_fold, load_abbreviations_if_present, load_jsonl_vec};
-use klaw_store::graph::{EdgeKind, GraphStore};
+use klaw_store::graph::{EdgeKind, GraphStore, LawRef};
 use klaw_store::ingest::{StoredConflict, StoredNorm};
 use klaw_store::norms::{NormCacheLimits, NormIndexSource, NormLoadMode, NormStore};
 use klaw_store::manifest::{
@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-    mpsc, Arc, Condvar, Mutex, RwLock,
+    mpsc, Arc, Condvar, Mutex, OnceLock, RwLock,
 };
 use std::time::{Duration, Instant};
 
@@ -131,8 +131,28 @@ pub fn normalize_date_str(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if parse_iso_date(trimmed).is_ok() {
-        return Some(trimmed.to_string());
+    let b = trimmed.as_bytes();
+    // 빠른 경로: 흔한 두 형태는 분리자 필터·format 없이 바로 처리한다(검색 색인 구축이
+    // 법령마다 이 함수를 부른다, 로드맵 S3).
+    if b.len() == 10 && b[4] == b'-' && b[7] == b'-' {
+        return if parse_iso_date(trimmed).is_ok() {
+            Some(trimmed.to_string())
+        } else {
+            None
+        };
+    }
+    if b.len() == 8 && b.iter().all(|c| c.is_ascii_digit()) {
+        let mut out = String::with_capacity(10);
+        out.push_str(&trimmed[0..4]);
+        out.push('-');
+        out.push_str(&trimmed[4..6]);
+        out.push('-');
+        out.push_str(&trimmed[6..8]);
+        return if parse_iso_date(&out).is_ok() {
+            Some(out)
+        } else {
+            None
+        };
     }
     let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
     if digits.len() == 8 {
@@ -1972,13 +1992,26 @@ impl Default for PortalWorkerMetrics {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LawSearchEntry {
     pub version: LawVersion,
     pub name_lc: String,
     pub law_id_lc: String,
     pub level_lc: String,
     pub kind_lc: String,
+}
+
+/// 법령 매니페스트 맵과 사전 정규화 검색 색인(로드맵 S3).
+///
+/// S1 까지 `ServeState::load` 는 기동할 때마다 `laws_manifest.v{N}.jsonl`(합성 60k 에서 11.1MB)을
+/// 전량 JSON 파싱하고 `manifest_by_id`·`bare_to_law_id` BTreeMap 을 만들고 법령 검색 색인까지
+/// 구축했다(합성 60k 에서 합계 ~250ms). 이제 이 셋은 첫 사용 때 [`ServeState::law_derived`] 가
+/// 한 번만 만들고, 기동 경로에서는 빠진다. 서버(`main`)는 기동 직후 백그라운드에서 미리
+/// 만들도록 [`ServeState::spawn_warm_law_derived`] 를 부른다.
+pub struct LawDerived {
+    pub manifest_by_id: BTreeMap<String, LawManifestRow>,
+    pub bare_to_law_id: BTreeMap<String, String>,
+    pub law_search_index: Vec<LawSearchEntry>,
 }
 
 /// 전량 상주 모드(`eager`)의 규범 묶음. 합계는 적재 때 한 번만 센다(메트릭 호출이
@@ -2134,13 +2167,15 @@ fn load_norms(
     match mode {
         NormLoadMode::Lazy => {
             // 세대 색인(`norms.v{N}.idx`)이 있으면 그것으로 열고, 없거나 쓸 수 없으면
-            // NormStore 가 규범 파일 스캔으로 되돌아간다.
+            // NormStore 가 규범 파일 스캔으로 되돌아간다. 스토어 검증(`open_store_backing_with_verify`)이
+            // 이미 색인 구조를 전수 확인(전체 검증)했거나 세대 지문으로 바이트를 고정(빠른 검증)했므로
+            // 얕은 열기를 쓴다(로드맵 S3: 기동 때 8.8MB 색인 전체를 페이지 폴트하지 않는다).
             let idx_path = if use_index {
                 manifest.norms_idx_file.as_ref().map(|f| store_dir.join(f))
             } else {
                 None
             };
-            let store = NormStore::open_indexed(
+            let store = NormStore::open_indexed_shallow(
                 &path,
                 idx_path.as_deref(),
                 manifest.norms_sha256.as_deref(),
@@ -2212,9 +2247,11 @@ fn verify_mode_from_env() -> Result<StoreVerifyMode, String> {
     resolve_verify_env(std::env::var("KLAW_SERVE_VERIFY").ok().as_deref())
 }
 
-/// `KLAW_SERVE_GRAPH_BACKING` 해석. 미설정·빈 값·`auto` 는 기본 `view`(로드맵 N2).
+/// `KLAW_SERVE_GRAPH_BACKING` 해석. 미설정·빈 값·`auto` 는 기본 `mmap`(로드맵 S2).
 ///
-/// `view` 는 `klaw.graph` 바이트 한 벌만 상주시키고 파싱된 문자열·CSR/CSC 배열을 만들지 않는다.
+/// `mmap` 은 `klaw.graph` 페이지를 커널이 공유·회수하게 해 콜드 오픈과 기동 RSS 가
+/// 가장 작다(S1: 합성 60k 에서 콜드 오픈 37ms·RSS 5.0MB vs view 247ms·25.4MB). 매핑·열기에
+/// 실패하면 `owned` 로 폴백한다. `view`·`owned` 는 명시적으로 골라 되돌릴 때 쓴다.
 /// 알 수 없는 값은 조용히 무시하지 않고 기동 오류로 낸다. 오타가 "항상 기본값"으로 숨으면
 /// 지표만 보고는 설정이 먹었는지 알 수 없다.
 fn graph_backing_mode_from_env() -> Result<GraphBackingMode, String> {
@@ -2224,11 +2261,11 @@ fn graph_backing_mode_from_env() -> Result<GraphBackingMode, String> {
 /// [`graph_backing_mode_from_env`] 의 순수 부분(환경변수 없이 시험한다).
 fn resolve_backing_env(value: Option<&str>) -> Result<GraphBackingMode, String> {
     match value {
-        None => Ok(GraphBackingMode::View),
+        None => Ok(GraphBackingMode::Mmap),
         Some(v) => {
             let t = v.trim();
             if t.is_empty() || t.eq_ignore_ascii_case("auto") {
-                return Ok(GraphBackingMode::View);
+                return Ok(GraphBackingMode::Mmap);
             }
             GraphBackingMode::parse(t).ok_or_else(|| {
                 format!("KLAW_SERVE_GRAPH_BACKING 값이 올바르지 않습니다: {v} (view|owned|mmap)")
@@ -2295,7 +2332,7 @@ pub struct ServeLoadOptions {
     pub reviews_file: Option<PathBuf>,
     pub reviews_file_explicit: bool,
     pub coordinator_state_path: Option<PathBuf>,
-    /// `KLAW_SERVE_GRAPH_BACKING` (기본 `view`).
+    /// `KLAW_SERVE_GRAPH_BACKING` (기본 `mmap`, 실패 시 `owned` 폴백).
     pub graph_backing: Option<GraphBackingMode>,
     /// `KLAW_SERVE_NORMS_MODE` (기본 `lazy`).
     pub norms_mode: Option<NormLoadMode>,
@@ -2312,10 +2349,12 @@ pub struct ServeState {
     /// Plane 1 그래프. `KLAW_SERVE_GRAPH_BACKING` 에 따라 소유 `KlawGraph` 또는 제로카피
     /// `KlawGraphView` 를 감싼 공통 접근자다. 조회·순회 규칙은 `GraphStore` 가 하나로 갖는다.
     pub graph: GraphStore,
-    pub manifest_by_id: BTreeMap<String, LawManifestRow>,
-    pub bare_to_law_id: BTreeMap<String, String>,
+    /// 스토어 디렉터리(지연 파생 상태 초기화에 쓴다).
+    store_dir: PathBuf,
+    /// 기동 뒤 첫 사용 때 만드는 법령 파생 상태(매니페스트 맵·검색 색인, 로드맵 S3).
+    /// `law_derived()` 가 한 번만 만든다.
+    law_derived: OnceLock<Result<LawDerived, String>>,
     pub abrv_to_law_id: BTreeMap<String, String>,
-    pub law_search_index: Vec<LawSearchEntry>,
     /// 규범 조회 백킹(`lazy` 지연 적재 + LRU / `eager` 전량 상주).
     pub norms: NormBacking,
     pub findings: Vec<VerifyFinding>,
@@ -2392,7 +2431,7 @@ impl ServeState {
 
     /// [`Self::load_with_options`] 에 그래프 백킹을 명시하는 변형.
     ///
-    /// `requested_backing` 이 `None` 이면 `KLAW_SERVE_GRAPH_BACKING`(기본 `view`)을 쓴다.
+    /// `requested_backing` 이 `None` 이면 `KLAW_SERVE_GRAPH_BACKING`(기본 `mmap`)을 쓴다.
     /// 테스트가 환경변수 없이 두 백킹을 같은 프로세스에서 비교할 수 있게 열어 둔다.
     pub fn load_with_options_and_backing(
         store_dir: &Path,
@@ -2449,18 +2488,6 @@ impl ServeState {
             || open_store_backing_with_verify(store_dir, GraphBackingMode::Mmap, requested_verify),
         )?;
         let graph_backing_kind = graph.kind();
-        let rows: Vec<LawManifestRow> =
-            load_jsonl_vec(&store_dir.join(&manifest.laws_manifest_file))?;
-        let mut manifest_by_id = BTreeMap::new();
-        let mut bare_to_law_id = BTreeMap::new();
-        for r in rows {
-            if !r.superseded {
-                bare_to_law_id
-                    .entry(r.bare_id.clone())
-                    .or_insert_with(|| r.law_id.clone());
-                manifest_by_id.insert(r.law_id.clone(), r);
-            }
-        }
 
         let norms_index_use = match norms_index {
             Some(v) => v,
@@ -2545,13 +2572,12 @@ impl ServeState {
             .max(1);
         let sse_keepalive = resolve_sse_keepalive(std::env::var("KLAW_SSE_KEEPALIVE_SEC").ok().as_deref())?;
 
-        let mut state = Self {
+        let state = Self {
             manifest,
             graph,
-            manifest_by_id,
-            bare_to_law_id,
+            store_dir: store_dir.to_path_buf(),
+            law_derived: OnceLock::new(),
             abrv_to_law_id,
-            law_search_index: Vec::new(),
             norms,
             findings,
             plane2,
@@ -2579,8 +2605,53 @@ impl ServeState {
             verify_full_sha256: verify_report.full_sha256,
             verify_seal_note: verify_report.seal_note,
         };
-        state.law_search_index = state.build_law_search_index();
         Ok(state)
+    }
+
+    /// 법령 파생 상태(매니페스트 맵·검색 색인)를 돌려준다. 첫 호출이 한 번만 만든다.
+    ///
+    /// 만드는 데 실패하면(예: 매니페스트 JSONL 이 스키마와 안 맞는 세대) 그 오류를 그대로
+    /// 돌려주고, 이를 쓰는 엔드포인트는 500 으로 응답한다(빈 목록·404 로 숨기지 않는다).
+    pub fn law_derived(&self) -> Result<&LawDerived, String> {
+        self.law_derived
+            .get_or_init(|| {
+                build_law_derived(
+                    &self.store_dir,
+                    &self.manifest,
+                    &self.graph,
+                    &self.abrv_to_law_id,
+                )
+            })
+            .as_ref()
+            .map_err(|e| e.clone())
+    }
+
+    /// 기동 응답을 막지 않고 백그라운드에서 파생 상태를 미리 만든다(서버 `main` 용).
+    ///
+    /// 누가 먼저 만들든 [`Self::law_derived`] 는 같은 결과를 한 번만 만든다. 이 호출이 없거나
+    /// 만들기 전에 요청이 오면 첫 요청이 그 비용을 낸다.
+    pub fn spawn_warm_law_derived(self: &Arc<Self>) {
+        let state = Arc::clone(self);
+        let _ = std::thread::Builder::new()
+            .name("klaw-law-derived".into())
+            .spawn(move || {
+                let _ = state.law_derived();
+            });
+    }
+
+    /// 파생 상태가 이미 만들어졌는지(측정·시험용). 기동 직후에는 거짓이어야 한다.
+    pub fn law_derived_initialized(&self) -> bool {
+        self.law_derived.get().is_some()
+    }
+
+    /// 매니페스트 맵(법령 id → 매니페스트 레코드). 첫 호출이 파생 상태를 만든다.
+    pub fn manifest_by_id(&self) -> Result<&BTreeMap<String, LawManifestRow>, String> {
+        Ok(&self.law_derived()?.manifest_by_id)
+    }
+
+    /// 사전 정규화된 법령 검색 색인. 첫 호출이 파생 상태를 만든다.
+    pub fn law_search_index(&self) -> Result<&Vec<LawSearchEntry>, String> {
+        Ok(&self.law_derived()?.law_search_index)
     }
 
     pub fn notify_workers_changed(&self) {
@@ -2855,53 +2926,25 @@ impl ServeState {
         })
     }
 
-    fn resolve_plane1_law_id(&self, raw_id: &str) -> String {
+    /// 법령 id 별칭(베어 id·약칭)을 풀어 그래프의 `law_id` 로 맞춘다.
+    ///
+    /// 그래프에 그대로 있는 id 는 파생 상태(매니페스트 맵)를 초기화하지 않고 바로 돌려준다.
+    fn resolve_plane1_law_id(&self, raw_id: &str) -> Result<String, String> {
         if self.graph.find_law_idx(raw_id).is_some() {
-            return raw_id.to_string();
+            return Ok(raw_id.to_string());
         }
-        if let Some(mapped) = self.bare_to_law_id.get(raw_id) {
-            return mapped.clone();
-        }
-        if let Some((_, bare)) = raw_id.split_once(':') {
-            if let Some(mapped) = self.bare_to_law_id.get(bare) {
-                return mapped.clone();
-            }
-        }
-        if let Some(mapped) = self.abrv_to_law_id.get(raw_id) {
-            return mapped.clone();
-        }
-        let folded = dot_fold(raw_id);
-        if !folded.is_empty() {
-            if let Some(mapped) = self.abrv_to_law_id.get(&folded) {
-                return mapped.clone();
-            }
-        }
-        raw_id.to_string()
-    }
-
-    fn build_law_search_index(&self) -> Vec<LawSearchEntry> {
-        let mut index = Vec::with_capacity(self.manifest_by_id.len());
-        for law_id in self.manifest_by_id.keys() {
-            let Some(version) = self.plane1_law_version(law_id) else {
-                continue;
-            };
-            let name_lc = version.name.to_ascii_lowercase();
-            let law_id_lc = version.law_id.to_ascii_lowercase();
-            let level_lc = version.level.to_ascii_lowercase();
-            let kind_lc = version.kind.to_ascii_lowercase();
-            index.push(LawSearchEntry {
-                version,
-                name_lc,
-                law_id_lc,
-                level_lc,
-                kind_lc,
-            });
-        }
-        index
+        let d = self.law_derived()?;
+        Ok(resolve_plane1_law_id_in(
+            &self.graph,
+            &d.bare_to_law_id,
+            &self.abrv_to_law_id,
+            raw_id,
+        ))
     }
 
     /// 사전 정규화된 `law_search_index`를 스캔하므로 후보당 힙 할당 없이 `/v1/laws` 질의를 처리한다.
-    pub fn search_laws(&self, q: &str, kind: &str, limit: usize) -> Vec<&LawVersion> {
+    pub fn search_laws(&self, q: &str, kind: &str, limit: usize) -> Result<Vec<&LawVersion>, String> {
+        let law_search_index = self.law_search_index()?;
         let q_trim = q.trim();
         let q_lc = if q_trim.is_empty() {
             String::new()
@@ -2916,8 +2959,8 @@ impl ServeState {
         };
 
         let cap = limit.clamp(1, 200);
-        let mut out = Vec::with_capacity(cap.min(self.law_search_index.len()));
-        for entry in &self.law_search_index {
+        let mut out = Vec::with_capacity(cap.min(law_search_index.len()));
+        for entry in law_search_index {
             if !kind_lc.is_empty() && entry.kind_lc != kind_lc {
                 continue;
             }
@@ -2934,41 +2977,24 @@ impl ServeState {
                 break;
             }
         }
-        out
+        Ok(out)
     }
 
-    fn plane1_law_version(&self, raw_id: &str) -> Option<LawVersion> {
-        let lid = self.resolve_plane1_law_id(raw_id);
-        let idx = self.graph.find_law_idx(&lid)? as usize;
-        let node = self.graph.law(idx)?;
-        let mrow = self.manifest_by_id.get(node.law_id);
-        let eff = normalize_date_str(&node.effective)
-            .or_else(|| mrow.and_then(|r| normalize_date_str(&r.effective)))
-            .or_else(|| normalize_date_str(&self.manifest.snap_date))
-            .unwrap_or_else(|| "2026-12-14".into());
-        let prom = mrow.and_then(|r| normalize_date_str(&r.promulgated));
-        let (kind, level) = classify_kind_and_level(node.kind, node.name);
-        let mst = if !node.mst.is_empty() {
-            node.mst.to_string()
-        } else {
-            mrow.map(|r| r.mst.clone())
-                .unwrap_or_else(|| node.law_id.to_string())
-        };
-        Some(LawVersion {
-            mst,
-            law_id: node.law_id.to_string(),
-            kind,
-            level,
-            name: node.name.to_string(),
-            promulgated: prom,
-            valid: format!("[{eff},)"),
-            effective: eff,
-        })
+    fn plane1_law_version(&self, raw_id: &str) -> Result<Option<LawVersion>, String> {
+        let d = self.law_derived()?;
+        Ok(plane1_law_version_in(
+            &self.manifest,
+            &self.graph,
+            &d.manifest_by_id,
+            &d.bare_to_law_id,
+            &self.abrv_to_law_id,
+            raw_id,
+        ))
     }
 
     /// Plane 1 조문 목록. 규범 백킹이 지연 적재면 그 법령의 규범만 읽는다.
     fn plane1_articles(&self, raw_id: &str) -> Result<Option<Vec<ArticleItem>>, String> {
-        let lid = self.resolve_plane1_law_id(raw_id);
+        let lid = self.resolve_plane1_law_id(raw_id)?;
         let Some(law_idx) = self.graph.find_law_idx(&lid) else {
             return Ok(None);
         };
@@ -3036,10 +3062,10 @@ impl ServeState {
         Ok(Some(out))
     }
 
-    fn plane1_impact_closure(&self, raw_id: &str) -> Vec<String> {
-        let lid = self.resolve_plane1_law_id(raw_id);
+    fn plane1_impact_closure(&self, raw_id: &str) -> Result<Vec<String>, String> {
+        let lid = self.resolve_plane1_law_id(raw_id)?;
         let Some(start) = self.graph.find_law_idx(&lid) else {
-            return vec![raw_id.to_string()];
+            return Ok(vec![raw_id.to_string()]);
         };
         let mut visited: BTreeSet<u32> = BTreeSet::new();
         let mut q: VecDeque<u32> = VecDeque::new();
@@ -3058,7 +3084,7 @@ impl ServeState {
             .filter_map(|i| self.graph.law(i as usize).map(|n| n.law_id.to_string()))
             .collect();
         ids.sort();
-        ids
+        Ok(ids)
     }
 
     fn plane1_shortest_path(
@@ -3066,17 +3092,189 @@ impl ServeState {
         raw_target: &str,
         raw_from: &str,
         max_hops: usize,
-    ) -> Vec<ImpactHop> {
-        let target = self.resolve_plane1_law_id(raw_target);
-        let from = self.resolve_plane1_law_id(raw_from);
+    ) -> Result<Vec<ImpactHop>, String> {
+        let target = self.resolve_plane1_law_id(raw_target)?;
+        let from = self.resolve_plane1_law_id(raw_from)?;
         let (Some(target_idx), Some(from_idx)) = (
             self.graph.find_law_idx(&target),
             self.graph.find_law_idx(&from),
         ) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        bfs_shortest_reverse_path_graph(&self.graph, target_idx, from_idx, max_hops)
+        Ok(bfs_shortest_reverse_path_graph(&self.graph, target_idx, from_idx, max_hops))
     }
+}
+
+/// 법령 id 별칭(베어 id·약칭)까지 풀어 그래프의 `law_id` 로 맞춘다.
+fn resolve_plane1_law_id_in(
+    graph: &GraphStore,
+    bare_to_law_id: &BTreeMap<String, String>,
+    abrv_to_law_id: &BTreeMap<String, String>,
+    raw_id: &str,
+) -> String {
+    if graph.find_law_idx(raw_id).is_some() {
+        return raw_id.to_string();
+    }
+    if let Some(mapped) = bare_to_law_id.get(raw_id) {
+        return mapped.clone();
+    }
+    if let Some((_, bare)) = raw_id.split_once(':') {
+        if let Some(mapped) = bare_to_law_id.get(bare) {
+            return mapped.clone();
+        }
+    }
+    if let Some(mapped) = abrv_to_law_id.get(raw_id) {
+        return mapped.clone();
+    }
+    let folded = dot_fold(raw_id);
+    if !folded.is_empty() {
+        if let Some(mapped) = abrv_to_law_id.get(&folded) {
+            return mapped.clone();
+        }
+    }
+    raw_id.to_string()
+}
+
+/// 그래프 노드와 매니페스트 레코드로 법령 버전을 만든다(조회와 검색 색인 구축이 같은 함수를 쓴다).
+fn law_version_from_node(
+    manifest: &StoreManifest,
+    node: LawRef<'_>,
+    mrow: Option<&LawManifestRow>,
+) -> LawVersion {
+    let eff = normalize_date_str(node.effective)
+        .or_else(|| mrow.and_then(|r| normalize_date_str(&r.effective)))
+        .or_else(|| normalize_date_str(&manifest.snap_date))
+        .unwrap_or_else(|| "2026-12-14".into());
+    let prom = mrow.and_then(|r| normalize_date_str(&r.promulgated));
+    let (kind, level) = classify_kind_and_level(node.kind, node.name);
+    let mst = if !node.mst.is_empty() {
+        node.mst.to_string()
+    } else {
+        mrow.map(|r| r.mst.clone())
+            .unwrap_or_else(|| node.law_id.to_string())
+    };
+    LawVersion {
+        mst,
+        law_id: node.law_id.to_string(),
+        kind,
+        level,
+        name: node.name.to_string(),
+        promulgated: prom,
+        valid: format!("[{eff},)"),
+        effective: eff,
+    }
+}
+
+/// 그래프 노드 + 매니페스트 레코드로 법령 버전을 만든다(별칭 해석 포함).
+fn plane1_law_version_in(
+    manifest: &StoreManifest,
+    graph: &GraphStore,
+    manifest_by_id: &BTreeMap<String, LawManifestRow>,
+    bare_to_law_id: &BTreeMap<String, String>,
+    abrv_to_law_id: &BTreeMap<String, String>,
+    raw_id: &str,
+) -> Option<LawVersion> {
+    let lid = resolve_plane1_law_id_in(graph, bare_to_law_id, abrv_to_law_id, raw_id);
+    let idx = graph.find_law_idx(&lid)? as usize;
+    let node = graph.law(idx)?;
+    Some(law_version_from_node(
+        manifest,
+        node,
+        manifest_by_id.get(node.law_id),
+    ))
+}
+
+/// 매니페스트의 모든 비대체 법령(정렬된 `law_id` 순)으로 사전 정규화 검색 색인을 만든다.
+///
+/// 매니페스트 키와 그래프 법령은 둘 다 `law_id` 오름차순이다. 두 정렬을 한 번에 훑어
+/// 법령마다 하던 이분 탐색(`find_law_idx`, 법령당 ~16회 문자열 비교)을 없앤다(로드맵 S3).
+/// 그래프에 그대로 없는 키만 별칭 해석을 거치는 느린 길을 탄다.
+fn build_law_search_index_in(
+    manifest: &StoreManifest,
+    graph: &GraphStore,
+    manifest_by_id: &BTreeMap<String, LawManifestRow>,
+    bare_to_law_id: &BTreeMap<String, String>,
+    abrv_to_law_id: &BTreeMap<String, String>,
+) -> Vec<LawSearchEntry> {
+    let mut index = Vec::with_capacity(manifest_by_id.len());
+    let laws_len = graph.laws_len();
+    let mut gi = 0usize;
+    for (key, _) in manifest_by_id.iter() {
+        while gi < laws_len {
+            match graph.law_id(gi) {
+                Some(gid) if gid < key.as_str() => gi += 1,
+                _ => break,
+            }
+        }
+        let version = if gi < laws_len && graph.law_id(gi) == Some(key.as_str()) {
+            // 직접 맞은 키의 노드는 `node.law_id == key` 이므로 매니페스트 레코드는 그 키의 것이다.
+            graph
+                .law(gi)
+                .map(|node| law_version_from_node(manifest, node, manifest_by_id.get(node.law_id)))
+        } else {
+            plane1_law_version_in(
+                manifest,
+                graph,
+                manifest_by_id,
+                bare_to_law_id,
+                abrv_to_law_id,
+                key,
+            )
+        };
+        let Some(version) = version else {
+            continue;
+        };
+        let name_lc = version.name.to_ascii_lowercase();
+        let law_id_lc = version.law_id.to_ascii_lowercase();
+        let level_lc = version.level.to_ascii_lowercase();
+        let kind_lc = version.kind.to_ascii_lowercase();
+        index.push(LawSearchEntry {
+            version,
+            name_lc,
+            law_id_lc,
+            level_lc,
+            kind_lc,
+        });
+    }
+    index
+}
+
+/// 법령 파생 상태(매니페스트 맵 + 검색 색인)를 만든다(로드맵 S3: 기동 경로에서 빠졌다).
+fn build_law_derived(
+    store_dir: &Path,
+    manifest: &StoreManifest,
+    graph: &GraphStore,
+    abrv_to_law_id: &BTreeMap<String, String>,
+) -> Result<LawDerived, String> {
+    let manifest_path = store_dir.join(&manifest.laws_manifest_file);
+    // `load_jsonl_vec` 는 없는 파일을 빈 벡터로 돌려준다. 지연 적재에서는 기동 뒤 파일이
+    // 사라질 수 있으므로(또는 다른 디렉터리를 가리키게 될 수 있으므로) 여기서 누락을 오류로 낸다.
+    if !manifest_path.is_file() {
+        return Err(format!("법령 매니페스트 파일이 없습니다: {}", manifest_path.display()));
+    }
+    let rows: Vec<LawManifestRow> = load_jsonl_vec(&manifest_path)?;
+    let mut manifest_by_id = BTreeMap::new();
+    let mut bare_to_law_id = BTreeMap::new();
+    for r in rows {
+        if !r.superseded {
+            bare_to_law_id
+                .entry(r.bare_id.clone())
+                .or_insert_with(|| r.law_id.clone());
+            manifest_by_id.insert(r.law_id.clone(), r);
+        }
+    }
+    let law_search_index = build_law_search_index_in(
+        manifest,
+        graph,
+        &manifest_by_id,
+        &bare_to_law_id,
+        abrv_to_law_id,
+    );
+    Ok(LawDerived {
+        manifest_by_id,
+        bare_to_law_id,
+        law_search_index,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3883,7 +4081,11 @@ fn handle_request_inner(
             None => 100,
         };
 
-        let resolved_filter = law_filter.as_deref().map(|f| state.resolve_plane1_law_id(f));
+        let resolved_filter = match law_filter.as_deref().map(|f| state.resolve_plane1_law_id(f)) {
+            Some(Ok(v)) => Some(v),
+            Some(Err(e)) => return HttpResponse::err(500, "law_derived_error", e),
+            None => None,
+        };
         let out: Vec<&VerifyFinding> = state
             .findings
             .iter()
@@ -3940,8 +4142,9 @@ fn handle_request_inner(
                     };
                 }
                 return match state.plane1_law_version(&law_id) {
-                    Some(v) => HttpResponse::json(200, &v),
-                    None => HttpResponse::err(404, "not_found", "Plane 1 저장소에 해당 법령 없음"),
+                    Ok(Some(v)) => HttpResponse::json(200, &v),
+                    Ok(None) => HttpResponse::err(404, "not_found", "Plane 1 저장소에 해당 법령 없음"),
+                    Err(e) => HttpResponse::err(500, "law_derived_error", e),
                 };
             }
             [_, "articles"] => {
@@ -3987,8 +4190,14 @@ fn handle_request_inner(
                         Err(e) => HttpResponse::err(500, "plane2_error", e),
                     };
                 }
-                let resolved_target = state.resolve_plane1_law_id(&law_id);
-                let ids = state.plane1_impact_closure(&law_id);
+                let resolved_target = match state.resolve_plane1_law_id(&law_id) {
+                    Ok(v) => v,
+                    Err(e) => return HttpResponse::err(500, "law_derived_error", e),
+                };
+                let ids = match state.plane1_impact_closure(&law_id) {
+                    Ok(v) => v,
+                    Err(e) => return HttpResponse::err(500, "law_derived_error", e),
+                };
                 return HttpResponse::json(
                     200,
                     &ImpactClosureResponse {
@@ -4039,7 +4248,10 @@ fn handle_request_inner(
                         Err(e) => HttpResponse::err(500, "plane2_error", e),
                     };
                 }
-                let hops = state.plane1_shortest_path(&law_id, &from_law_id, max_hops);
+                let hops = match state.plane1_shortest_path(&law_id, &from_law_id, max_hops) {
+                    Ok(v) => v,
+                    Err(e) => return HttpResponse::err(500, "law_derived_error", e),
+                };
                 return HttpResponse::json(200, &hops);
             }
             _ => {}
@@ -4055,7 +4267,10 @@ fn handle_request_inner(
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(50)
             .clamp(1, 200);
-        let out = state.search_laws(q, kind_f, limit);
+        let out = match state.search_laws(q, kind_f, limit) {
+            Ok(v) => v,
+            Err(e) => return HttpResponse::err(500, "law_derived_error", e),
+        };
         return HttpResponse::json(200, &out);
     }
 
@@ -4788,7 +5003,7 @@ pub fn find_default_openapi_path(store_dir: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use klaw_store::graph::{EdgeInput, KlawGraph};
+    use klaw_store::graph::{EdgeInput, KlawGraph, LawNode};
     use klaw_store::ingest::ingest_build_dir;
     use std::io::Read;
     use std::net::TcpStream;
@@ -5112,9 +5327,24 @@ mod tests {
                     Some(GraphBackingMode::View),
                 )
                 .unwrap();
+                // S2: 기본 백킹인 mmap 도 같은 응답을 줘야 한다(백킹 3종 동치).
+                let mmap_state = ServeState::load_with_options_and_backing(
+                    &store_dir,
+                    plane2_small(),
+                    None,
+                    None,
+                    false,
+                    None,
+                    Some(GraphBackingMode::Mmap),
+                )
+                .unwrap();
                 assert_eq!(owned.graph.kind(), "owned");
                 assert_eq!(view.graph.kind(), "view");
+                assert_eq!(mmap_state.graph.kind(), "view");
+                assert_eq!(mmap_state.graph.backing_detail(), "mmap");
+                assert_eq!(mmap_state.graph_backing_requested, "mmap");
                 assert_eq!(owned.manifest, view.manifest);
+                assert_eq!(owned.manifest, mmap_state.manifest);
 
                 // 법령 목록: 스토어의 모든 law_id 로 검색 질의를 만든다.
                 let mut law_ids: Vec<String> = Vec::new();
@@ -5151,10 +5381,15 @@ mod tests {
                 for t in &targets {
                     let a = handle_request(&owned, "GET", t);
                     let b = handle_request(&view, "GET", t);
+                    let c = handle_request(&mmap_state, "GET", t);
                     assert_eq!(a.status, b.status, "GET {t} 상태 코드 불일치");
                     assert_eq!(a.content_type, b.content_type, "GET {t} content-type 불일치");
                     assert_eq!(a.etag, b.etag, "GET {t} ETag 불일치");
                     assert_eq!(a.body, b.body, "GET {t} 본문 불일치");
+                    assert_eq!(a.status, c.status, "GET {t} mmap 상태 코드 불일치");
+                    assert_eq!(a.content_type, c.content_type, "GET {t} mmap content-type 불일치");
+                    assert_eq!(a.etag, c.etag, "GET {t} mmap ETag 불일치");
+                    assert_eq!(a.body, c.body, "GET {t} mmap 본문 불일치");
                     compared += 1;
                 }
                 assert!(
@@ -5166,15 +5401,22 @@ mod tests {
                 // 메트릭: uptime·요청 카운터는 다르므로 그래프 블록만 비교한다.
                 let a = owned.build_observability().to_json();
                 let b = view.build_observability().to_json();
+                let cm = mmap_state.build_observability().to_json();
                 // 백킹 이름은 당연히 다르고, 크기·조문·간선·센티넬 수는 같아야 한다.
                 for key in ["laws", "articles", "edges", "ext_sentinels"] {
                     assert_eq!(a["graph"][key], b["graph"][key], "graph.{key} 불일치");
+                    assert_eq!(a["graph"][key], cm["graph"][key], "graph.{key} mmap 불일치");
                 }
                 assert_eq!(a["graph"]["backing"], "owned");
                 assert_eq!(b["graph"]["backing"], "view");
+                assert_eq!(cm["graph"]["backing"], "view");
+                assert_eq!(cm["graph"]["requested_backing"], "mmap");
+                assert_eq!(cm["graph"]["backing_fallback"], false);
                 assert_eq!(a["storage"], b["storage"]);
+                assert_eq!(a["storage"], cm["storage"]);
                 let pa = owned.build_prometheus();
                 let pb = view.build_prometheus();
+                let pc = mmap_state.build_prometheus();
                 for line in [
                     "klaw_serve_graph_backing_info{kind=\"owned\"} 1",
                     "klaw_serve_graph_laws",
@@ -5184,13 +5426,18 @@ mod tests {
                 ] {
                     let ga: Vec<&str> = pa.lines().filter(|l| l.starts_with(line)).collect();
                     let gb: Vec<&str> = pb.lines().filter(|l| l.starts_with(line)).collect();
+                    let gc: Vec<&str> = pc.lines().filter(|l| l.starts_with(line)).collect();
                     if line.ends_with("1") {
                         assert_eq!(ga.len(), 1, "owned 지표 누락: {line}");
                         assert!(!gb.iter().any(|l| l.contains("kind=\"owned\"")));
+                        assert!(!gc.iter().any(|l| l.contains("kind=\"owned\"")));
                     } else {
                         assert_eq!(ga, gb, "지표 불일치: {line}");
+                        assert_eq!(ga, gc, "mmap 지표 불일치: {line}");
                     }
                 }
+                assert!(pc.contains("klaw_serve_graph_backing_info{kind=\"view\"} 1"));
+                assert!(pc.contains("klaw_serve_graph_backing_fallback{requested=\"mmap\"} 0"));
             }
         }
     }
@@ -5516,6 +5763,434 @@ mod tests {
                 "edges": edges,
                 "norms": norms_total,
                 "norms_index": norms_index,
+            })
+        );
+    }
+
+    fn pctile(sorted: &[u64], p: f64) -> u64 {
+        if sorted.is_empty() {
+            return 0;
+        }
+        let idx = (((sorted.len() - 1) as f64) * p).round() as usize;
+        sorted[idx.min(sorted.len() - 1)]
+    }
+
+    fn latency_summary(mut values: Vec<u64>) -> serde_json::Value {
+        values.sort_unstable();
+        json!({
+            "n": values.len(),
+            "p50_us": pctile(&values, 0.50),
+            "p95_us": pctile(&values, 0.95),
+            "max_us": values.last().copied().unwrap_or(0),
+            "sum_us": values.iter().sum::<u64>(),
+        })
+    }
+
+    /// S3 벤치용 질의 묶음(합성 스토어 기준, 결정적 선택).
+    fn s3_query_targets(laws: usize) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        let pick = [0usize, 1, 10, 100, 1_000, 10_000, laws / 2, laws.saturating_sub(1)];
+        for &i in pick.iter().filter(|i| **i < laws) {
+            let lid = url_encode(&format!("law:{i:06}"));
+            out.push(("law_version".into(), format!("/v1/laws/{lid}")));
+            out.push(("articles".into(), format!("/v1/laws/{lid}/articles")));
+            out.push(("impact".into(), format!("/v1/laws/{lid}/impact")));
+            let from = url_encode(&format!("law:{:06}", (i + 1) % laws));
+            out.push((
+                "shortest_path".into(),
+                format!("/v1/laws/{lid}/shortest-path?from_law_id={from}&max_hops=4"),
+            ));
+        }
+        for q in [
+            "/v1/laws?q=%ED%95%A9%EC%84%B1%EB%B2%95&kind=%EB%B2%95%EB%A5%A0&limit=20",
+            "/v1/laws?q=000123&limit=20",
+            "/v1/laws?q=law&limit=50",
+            "/v1/laws?limit=50",
+        ] {
+            out.push(("law_search".into(), q.to_string()));
+        }
+        out
+    }
+
+    /// S3 측정: 기동(S1 이후 남은 비용을 지연 파생으로 덜어낸 뒤), 파생 상태 구축 비용,
+    /// 주요 조회 경로 p50/p95. 새 프로세스에서 잰다.
+    #[test]
+    #[ignore = "S3 벤치: cargo test --release --manifest-path db/klaw-serve/Cargo.toml s3_bench -- --ignored --nocapture"]
+    fn s3_bench_lazy_derived_startup_and_query_latency() {
+        let laws = env_usize("KLAW_BENCH_S3_LAWS", 60_000);
+        let refs = env_usize("KLAW_BENCH_S3_REFS", 200_000);
+        let norms = env_usize("KLAW_BENCH_S3_NORMS", 600_000);
+        let dir = bench_store_for(laws, refs, norms);
+        let generated = prepare_bench_store(&dir, laws, refs, norms);
+        let manifest = klaw_store::manifest::load_current_manifest(&dir).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let mut measured: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        for phase in ["startup", "derived", "queries"] {
+            if std::env::var("KLAW_BENCH_NO_EVICT").ok().as_deref() != Some("1") {
+                evict_store_file_cache(&dir);
+            }
+            let child = std::process::Command::new(&exe)
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "tests::s3_bench_child_measure",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("KLAW_BENCH_STORE_DIR", &dir)
+                .env("KLAW_BENCH_PHASE", phase)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            let stderr = String::from_utf8_lossy(&child.stderr);
+            let val = stdout
+                .lines()
+                .find_map(|l| {
+                    l.split_once("BENCH528_CHILD ")
+                        .and_then(|(_, t)| serde_json::from_str::<serde_json::Value>(t).ok())
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "s3 phase {phase} 자식 측정 출력이 없습니다: status={:?}\nstdout={stdout}\nstderr={stderr}",
+                        child.status
+                    )
+                });
+            assert!(child.status.success(), "s3 phase {phase} 자식 실패: {}", child.status);
+            measured.insert(phase.to_string(), val);
+        }
+        let top = json!({
+            "bench": "serve_s3_lazy_derived_startup_and_queries",
+            "laws": manifest.laws_count,
+            "arts": manifest.arts_count,
+            "edges": manifest.edges_count,
+            "norms": manifest.norms_count,
+            "requested_scale": {"laws": laws, "refs": refs, "norms": norms},
+            "startup": measured["startup"],
+            "derived": measured["derived"],
+            "queries": measured["queries"],
+        });
+        println!("BENCH528 {top}");
+        if generated && std::env::var("KLAW_BENCH_KEEP_STORE").ok().as_deref() != Some("1") {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    #[ignore = "S3 벤치 내부: s3_bench_lazy_derived_startup_and_query_latency 가 새 프로세스에서 호출"]
+    fn s3_bench_child_measure() {
+        let Ok(phase) = std::env::var("KLAW_BENCH_PHASE") else {
+            return;
+        };
+        let store = std::env::var("KLAW_BENCH_STORE_DIR")
+            .map(PathBuf::from)
+            .expect("KLAW_BENCH_STORE_DIR 가 필요합니다");
+        let opts = || ServeLoadOptions {
+            graph_backing: Some(GraphBackingMode::Mmap),
+            verify_mode: Some(StoreVerifyMode::Fast),
+            norms_mode: Some(NormLoadMode::Lazy),
+            ..ServeLoadOptions::default()
+        };
+        let started = Instant::now();
+        let state = ServeState::load_with_serve_options(&store, None, None, opts()).unwrap();
+        let load_us = started.elapsed().as_micros() as u64;
+        let rss_after_load = proc_rss_bytes();
+        let (_, rss_anon_load, rss_file_load) = proc_rss_split();
+
+        if phase == "startup" {
+            println!(
+                "BENCH528_CHILD {}",
+                json!({
+                    "phase": "startup",
+                    "load_us": load_us,
+                    "rss_after_load_bytes": rss_after_load,
+                    "rss_anon_after_load_bytes": rss_anon_load,
+                    "rss_file_after_load_bytes": rss_file_load,
+                    "derived_initialized": state.law_derived_initialized(),
+                    "backing_kind": state.graph.kind(),
+                    "verify_effective": state.verify_effective,
+                    "norms_index": state.norms.index_source(),
+                })
+            );
+            return;
+        }
+
+        let t = Instant::now();
+        let d = state.law_derived().unwrap();
+        let derived_us = t.elapsed().as_micros() as u64;
+        let rss_after_derived = proc_rss_bytes();
+        let (_, rss_anon_derived, rss_file_derived) = proc_rss_split();
+        let manifest_rows = d.manifest_by_id.len();
+        let bare_rows = d.bare_to_law_id.len();
+        let search_entries = d.law_search_index.len();
+        let t = Instant::now();
+        let hits = state.search_laws("합성법", "", 20).unwrap().len();
+        let first_search_after_derived_us = t.elapsed().as_micros() as u64;
+
+        if phase == "derived" {
+            println!(
+                "BENCH528_CHILD {}",
+                json!({
+                    "phase": "derived",
+                    "load_us": load_us,
+                    "derived_us": derived_us,
+                    "manifest_rows": manifest_rows,
+                    "bare_rows": bare_rows,
+                    "search_entries": search_entries,
+                    "first_search_after_derived_us": first_search_after_derived_us,
+                    "search_hits": hits,
+                    "rss_after_load_bytes": rss_after_load,
+                    "rss_after_derived_bytes": rss_after_derived,
+                    "rss_anon_after_derived_bytes": rss_anon_derived,
+                    "rss_file_after_derived_bytes": rss_file_derived,
+                })
+            );
+            return;
+        }
+
+        // phase == "queries": 파생 상태를 워밍한 뒤 주요 조회 경로를 반복 측정한다.
+        let manifest = klaw_store::manifest::load_current_manifest(&store).unwrap();
+        let targets = s3_query_targets(manifest.laws_count);
+        let mut by_kind: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        let mut first_articles_us: Vec<u64> = Vec::new();
+        let mut warmup_ran = false;
+        for round in 0..8 {
+            for (kind, t) in &targets {
+                let started = Instant::now();
+                let resp = handle_request(&state, "GET", t);
+                let us = started.elapsed().as_micros() as u64;
+                assert_eq!(resp.status, 200, "{t} -> {}", resp.status);
+                if round == 0 && kind == "articles" {
+                    first_articles_us.push(us);
+                } else {
+                    if !warmup_ran {
+                        continue;
+                    }
+                    by_kind.entry(kind.clone()).or_default().push(us);
+                }
+            }
+            if round == 0 {
+                // 첫 바퀴(캐시 미스 포함)는 발열로 버리고 이후 바퀴만 집계한다.
+                // 다만 `articles` 첫 조회 지연은 따로 남긴다.
+                warmup_ran = true;
+            }
+        }
+        let mut lat = serde_json::Map::new();
+        for (kind, vals) in by_kind {
+            lat.insert(kind, latency_summary(vals));
+        }
+        let (cached_laws, cached_bytes) = state.norms.cached();
+        println!(
+            "BENCH528_CHILD {}",
+            json!({
+                "phase": "queries",
+                "load_us": load_us,
+                "derived_us": derived_us,
+                "rounds": 7,
+                "targets": targets.len(),
+                "latency": lat,
+                "first_articles_us": first_articles_us,
+                "norms_cache_laws": cached_laws,
+                "norms_cache_bytes": cached_bytes,
+            })
+        );
+    }
+
+    fn fnv1a64(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in bytes {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+
+    /// S2 A/B 측정: 백킹 3종(owned/view/mmap)의 콜드 기동·기동 RSS·파생 구축 시간·주요 쿼리 p50/p95·
+    /// 응답 체크섬을 새 프로세스에서 잰다. 기본 백킹이 mmap 인 결정의 근거다.
+    #[test]
+    #[ignore = "S2 벤치: cargo test --release --manifest-path db/klaw-serve/Cargo.toml s2_bench -- --ignored --nocapture"]
+    fn s2_bench_backing_ab_cold_startup_rss_and_queries() {
+        let laws = env_usize("KLAW_BENCH_S2_LAWS", 60_000);
+        let refs = env_usize("KLAW_BENCH_S2_REFS", 600_000);
+        let norms = env_usize("KLAW_BENCH_S2_NORMS", 0);
+        let dir = bench_store_for(laws, refs, norms);
+        let generated = prepare_bench_store(&dir, laws, refs, norms);
+        let manifest = klaw_store::manifest::load_current_manifest(&dir).unwrap();
+        let graph_path = dir.join(&manifest.graph_file);
+        let graph_bytes = fs::metadata(&graph_path).map(|m| m.len()).unwrap_or(0);
+        let exe = std::env::current_exe().unwrap();
+        let mut measured: BTreeMap<(String, String), serde_json::Value> = BTreeMap::new();
+        for measure in ["full", "queries"] {
+            for mode in ["owned", "view", "mmap"] {
+                if measure == "full" {
+                    evict_store_file_cache(&dir);
+                }
+                let child = std::process::Command::new(&exe)
+                    .args([
+                        "--ignored",
+                        "--exact",
+                        "tests::s2_bench_child_measure",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ])
+                    .env("KLAW_BENCH_STORE_DIR", &dir)
+                    .env("KLAW_BENCH_BACKING", mode)
+                    .env("KLAW_BENCH_S2_MEASURE", measure)
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&child.stdout);
+                let stderr = String::from_utf8_lossy(&child.stderr);
+                let val = stdout
+                    .lines()
+                    .find_map(|l| {
+                        l.split_once("BENCH528_CHILD ")
+                            .and_then(|(_, t)| serde_json::from_str::<serde_json::Value>(t).ok())
+                    })
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "s2 {measure}/{mode} 자식 출력 없음: status={:?}\nstdout={stdout}\nstderr={stderr}",
+                            child.status
+                        )
+                    });
+                assert!(child.status.success(), "s2 {measure}/{mode} 자식 실패: {}", child.status);
+                measured.insert((measure.to_string(), mode.to_string()), val);
+            }
+        }
+        // 백킹 3종의 응답 체크섬이 같아야 동치다.
+        let ck: Vec<u64> = ["owned", "view", "mmap"]
+            .iter()
+            .map(|m| {
+                measured[&("queries".to_string(), m.to_string())]["response_checksum"]
+                    .as_u64()
+                    .unwrap_or(0)
+            })
+            .collect();
+        assert!(ck[0] != 0 && ck.iter().all(|v| *v == ck[0]), "백킹별 응답 체크섬 불일치: {ck:?}");
+        let top = json!({
+            "bench": "serve_s2_backing_ab_cold_startup_rss_queries",
+            "laws": manifest.laws_count,
+            "arts": manifest.arts_count,
+            "edges": manifest.edges_count,
+            "norms": manifest.norms_count,
+            "requested_scale": {"laws": laws, "refs": refs, "norms": norms},
+            "graph_bytes": graph_bytes,
+            "startup": {
+                "owned": measured[&("full".to_string(), "owned".to_string())],
+                "view": measured[&("full".to_string(), "view".to_string())],
+                "mmap": measured[&("full".to_string(), "mmap".to_string())],
+            },
+            "queries": {
+                "owned": measured[&("queries".to_string(), "owned".to_string())],
+                "view": measured[&("queries".to_string(), "view".to_string())],
+                "mmap": measured[&("queries".to_string(), "mmap".to_string())],
+            },
+        });
+        println!("BENCH528 {top}");
+        if generated && std::env::var("KLAW_BENCH_KEEP_STORE").ok().as_deref() != Some("1") {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    #[ignore = "S2 벤치 내부: s2_bench_backing_ab_cold_startup_rss_and_queries 가 새 프로세스에서 호출"]
+    fn s2_bench_child_measure() {
+        let Ok(mode_env) = std::env::var("KLAW_BENCH_BACKING") else {
+            return;
+        };
+        let store = std::env::var("KLAW_BENCH_STORE_DIR")
+            .map(PathBuf::from)
+            .expect("KLAW_BENCH_STORE_DIR 가 필요합니다");
+        let mode = match mode_env.as_str() {
+            "owned" => GraphBackingMode::Owned,
+            "view" => GraphBackingMode::View,
+            _ => GraphBackingMode::Mmap,
+        };
+        let measure = std::env::var("KLAW_BENCH_S2_MEASURE").unwrap_or_else(|_| "full".into());
+        let rss_before = proc_rss_bytes();
+        let started = Instant::now();
+        let state = ServeState::load_with_serve_options(
+            &store,
+            None,
+            None,
+            ServeLoadOptions {
+                graph_backing: Some(mode),
+                verify_mode: Some(StoreVerifyMode::Fast),
+                norms_mode: Some(NormLoadMode::Lazy),
+                ..ServeLoadOptions::default()
+            },
+        )
+        .unwrap();
+        let open_us = started.elapsed().as_micros() as u64;
+        let rss_after_load = proc_rss_bytes();
+        let (_, rss_anon_load, rss_file_load) = proc_rss_split();
+        let t = Instant::now();
+        let d = state.law_derived().unwrap();
+        let derived_us = t.elapsed().as_micros() as u64;
+        let rss_after_derived = proc_rss_bytes();
+        let (_, rss_anon_derived, rss_file_derived) = proc_rss_split();
+        let manifest_rows = d.manifest_by_id.len();
+        let search_entries = d.law_search_index.len();
+
+        if measure == "full" {
+            println!(
+                "BENCH528_CHILD {}",
+                json!({
+                    "backing": mode.as_str(),
+                    "actual_kind": state.graph.kind(),
+                    "backing_detail": state.graph.backing_detail(),
+                    "requested": state.graph_backing_requested,
+                    "fallback": state.graph_backing_fallback.is_some(),
+                    "verify_effective": state.verify_effective,
+                    "open_us": open_us,
+                    "derived_us": derived_us,
+                    "manifest_rows": manifest_rows,
+                    "search_entries": search_entries,
+                    "rss_before_bytes": rss_before,
+                    "rss_after_load_bytes": rss_after_load,
+                    "rss_anon_after_load_bytes": rss_anon_load,
+                    "rss_file_after_load_bytes": rss_file_load,
+                    "rss_after_derived_bytes": rss_after_derived,
+                    "rss_anon_after_derived_bytes": rss_anon_derived,
+                    "rss_file_after_derived_bytes": rss_file_derived,
+                })
+            );
+            return;
+        }
+
+        // queries: 파생 상태를 워밍한 뒤 주요 조회 경로 지연을 잰다.
+        let targets = s3_query_targets(state.graph.laws_len());
+        let mut by_kind: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        let mut checksum: u64 = 0;
+        for round in 0..5 {
+            for (kind, t) in &targets {
+                let started = Instant::now();
+                let resp = handle_request(&state, "GET", t);
+                let us = started.elapsed().as_micros() as u64;
+                assert_eq!(resp.status, 200, "{t} -> {}", resp.status);
+                if round > 0 {
+                    by_kind.entry(kind.clone()).or_default().push(us);
+                }
+                let mut buf = Vec::with_capacity(resp.body.len() + 8);
+                buf.extend_from_slice(&(resp.status as u32).to_le_bytes());
+                buf.extend_from_slice(&resp.body);
+                checksum = checksum.wrapping_mul(1099511628211) ^ fnv1a64(&buf);
+            }
+        }
+        let mut lat = serde_json::Map::new();
+        for (kind, vals) in by_kind {
+            lat.insert(kind, latency_summary(vals));
+        }
+        println!(
+            "BENCH528_CHILD {}",
+            json!({
+                "backing": mode.as_str(),
+                "actual_kind": state.graph.kind(),
+                "backing_detail": state.graph.backing_detail(),
+                "open_us": open_us,
+                "derived_us": derived_us,
+                "rounds": 4,
+                "targets": targets.len(),
+                "latency": lat,
+                "response_checksum": checksum,
             })
         );
     }
@@ -6561,13 +7236,17 @@ mod tests {
 
     #[test]
     fn graph_backing_env_value_and_fallback_switch_are_recorded_honestly() {
-        // 환경변수 해석: 미설정은 기본 view, 알 수 없는 값은 기동 오류.
-        assert_eq!(graph_backing_mode_from_env().unwrap(), GraphBackingMode::View);
+        // 환경변수 해석: 미설정·auto 는 기본 mmap(로드맵 S2), 알 수 없는 값은 기동 오류.
+        let env_default = graph_backing_mode_from_env().unwrap();
+        if std::env::var("KLAW_SERVE_GRAPH_BACKING").is_err() {
+            assert_eq!(env_default, GraphBackingMode::Mmap);
+        }
         assert_eq!(GraphBackingMode::parse("view"), Some(GraphBackingMode::View));
         assert_eq!(GraphBackingMode::parse("owned"), Some(GraphBackingMode::Owned));
         assert_eq!(GraphBackingMode::parse("nope"), None);
-        assert_eq!(resolve_backing_env(None).unwrap(), GraphBackingMode::View);
-        assert_eq!(resolve_backing_env(Some(" auto ")).unwrap(), GraphBackingMode::View);
+        assert_eq!(resolve_backing_env(None).unwrap(), GraphBackingMode::Mmap);
+        assert_eq!(resolve_backing_env(Some(" auto ")).unwrap(), GraphBackingMode::Mmap);
+        assert_eq!(resolve_backing_env(Some(" ")).unwrap(), GraphBackingMode::Mmap);
         assert_eq!(resolve_backing_env(Some("view")).unwrap(), GraphBackingMode::View);
         assert_eq!(resolve_backing_env(Some("OWNED")).unwrap(), GraphBackingMode::Owned);
         // N7: mmap 백킹도 환경변수로 고를 수 있다.
@@ -8263,22 +8942,22 @@ done
         let (store_dir, _snap) = build_fixture_store_and_plane2(&tmp);
         let st = ServeState::load(&store_dir, None, None).unwrap();
 
-        assert!(!st.law_search_index.is_empty());
-        assert_eq!(st.law_search_index.len(), st.manifest_by_id.len());
+        assert!(!st.law_search_index().unwrap().is_empty());
+        assert_eq!(st.law_search_index().unwrap().len(), st.manifest_by_id().unwrap().len());
         // Sorted by law_id
-        for w in st.law_search_index.windows(2) {
+        for w in st.law_search_index().unwrap().windows(2) {
             assert!(w[0].version.law_id <= w[1].version.law_id);
         }
 
         // Case-insensitive search on law_id / name / kind
-        let all = st.search_laws("", "all", 50);
-        assert_eq!(all.len(), st.law_search_index.len());
+        let all = st.search_laws("", "all", 50).unwrap();
+        assert_eq!(all.len(), st.law_search_index().unwrap().len());
 
         let first = all[0];
-        let by_id = st.search_laws(&first.law_id.to_ascii_uppercase(), "", 50);
+        let by_id = st.search_laws(&first.law_id.to_ascii_uppercase(), "", 50).unwrap();
         assert!(by_id.iter().any(|v| v.law_id == first.law_id));
 
-        let by_kind = st.search_laws("", &first.kind.to_ascii_uppercase(), 50);
+        let by_kind = st.search_laws("", &first.kind.to_ascii_uppercase(), 50).unwrap();
         assert!(!by_kind.is_empty());
         assert!(by_kind.iter().all(|v| v.kind.eq_ignore_ascii_case(&first.kind)));
 
@@ -8292,6 +8971,284 @@ done
         assert!(parsed.iter().any(|v| v.law_id == first.law_id));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// S3 시험용 최소 `StoreManifest`(색인·파생 동치 시험은 스냅 날짜만 있으면 된다).
+    fn test_manifest_for_law_index(snap: &str) -> StoreManifest {
+        StoreManifest {
+            version: 1,
+            snap_date: snap.into(),
+            laws_count: 0,
+            arts_count: 0,
+            edges_count: 0,
+            ext_sentinels_count: 0,
+            graph_file: "klaw.graph".into(),
+            graph_sha256: String::new(),
+            laws_manifest_file: "laws_manifest.jsonl".into(),
+            laws_manifest_sha256: String::new(),
+            provenance_file: None,
+            provenance_sha256: None,
+            units_pack_file: None,
+            units_pack_sha256: None,
+            units_idx_file: None,
+            units_idx_sha256: None,
+            total_units_count: 0,
+            unique_units_count: 0,
+            norms_file: None,
+            norms_sha256: None,
+            norms_count: 0,
+            norms_search_idx_file: None,
+            norms_search_idx_sha256: None,
+            norms_idx_file: None,
+            norms_idx_sha256: None,
+            conflicts_file: None,
+            conflicts_sha256: None,
+            conflicts_count: 0,
+            unit_surfaces_file: None,
+            unit_surfaces_sha256: None,
+            abbreviations_file: None,
+            abbreviations_sha256: None,
+            ingest_fingerprint: None,
+        }
+    }
+
+    /// S3 동치: 합쳐 훑는 검색 색인 구축(merge walk)이 법령마다 별칭 해석과 이분 탐색을
+    /// 반복하던 참조 구현과 같은 결과를 낸다. 그래프 법령 순서와 다른 매니페스트 순서,
+    /// 대체된 행, 그래프에 없는 법령, 그래프에 없는 키가 별칭으로 풀리는 경우,
+    /// 대문자 이름의 소문자 사본까지 포함한다.
+    #[test]
+    fn s3_merge_walk_search_index_matches_reference_loop() {
+        let laws = vec![
+            LawNode {
+                law_id: "law:001".into(),
+                name: "Alpha Act".into(),
+                kind: "법률".into(),
+                mst: "mst:1".into(),
+                effective: "20260101".into(),
+            },
+            LawNode {
+                law_id: "law:002".into(),
+                name: "Beta 시행령".into(),
+                kind: "대통령령".into(),
+                mst: String::new(),
+                effective: "20260201".into(),
+            },
+            LawNode {
+                law_id: "law:004".into(),
+                name: "Gamma 시행규칙".into(),
+                kind: "총리령".into(),
+                mst: "mst:4".into(),
+                effective: "20260301".into(),
+            },
+            LawNode {
+                law_id: "law:006".into(),
+                name: "Delta 조례".into(),
+                kind: "조례".into(),
+                mst: "mst:6".into(),
+                effective: String::new(),
+            },
+        ];
+        let graph = GraphStore::owned(KlawGraph::build("2026-12-17", laws, vec![], vec![]));
+        let manifest = test_manifest_for_law_index("2026-12-17");
+        let row = |kind: &str,
+                   bare: &str,
+                   law_id: &str,
+                   mst: &str,
+                   eff: &str,
+                   prom: &str,
+                   sup: bool| {
+            LawManifestRow {
+                kind: kind.into(),
+                bare_id: bare.into(),
+                law_id: law_id.into(),
+                mst: mst.into(),
+                effective: eff.into(),
+                promulgated: prom.into(),
+                sha256: format!("sha-{law_id}"),
+                ordin_shard: None,
+                superseded: sup,
+            }
+        };
+        let rows = vec![
+            row("대통령령", "002", "law:002", "mst:m2", "2026-02-01", "2026-01-01", false),
+            row("법률", "001", "law:001", "mst:m1", "2026-01-01", "2025-12-01", false),
+            row("법률", "009", "law:009", "mst:m9", "2026-09-01", "2026-08-01", false),
+            row("법률", "001", "law:001", "mst:old", "2025-01-01", "2024-12-01", true),
+            row("총리령", "004", "law:004", "mst:m4", "2026-03-01", "2026-02-01", false),
+            row("조례", "006", "law:006", "mst:m6", "", "", false),
+            // 그래프에 없는 키지만 약칭으로 law:001 에 풀리는 행(참조 구현의 느린 길).
+            row("법률", "x1", "민법", "mst:x", "2026-01-01", "2025-12-01", false),
+        ];
+        let mut manifest_by_id = BTreeMap::new();
+        let mut bare_to_law_id = BTreeMap::new();
+        for r in rows {
+            if !r.superseded {
+                bare_to_law_id
+                    .entry(r.bare_id.clone())
+                    .or_insert_with(|| r.law_id.clone());
+                manifest_by_id.insert(r.law_id.clone(), r);
+            }
+        }
+        let abrv_to_law_id: BTreeMap<String, String> =
+            [("민법".to_string(), "law:001".to_string())].into_iter().collect();
+
+        // 참조 구현: 법령마다 별칭 해석 + 이분 탐색. (종전 build_law_search_index 와 같은 모양)
+        let mut reference: Vec<LawSearchEntry> = Vec::new();
+        for law_id in manifest_by_id.keys() {
+            let Some(version) = plane1_law_version_in(
+                &manifest,
+                &graph,
+                &manifest_by_id,
+                &bare_to_law_id,
+                &abrv_to_law_id,
+                law_id,
+            ) else {
+                continue;
+            };
+            let name_lc = version.name.to_ascii_lowercase();
+            let law_id_lc = version.law_id.to_ascii_lowercase();
+            let level_lc = version.level.to_ascii_lowercase();
+            let kind_lc = version.kind.to_ascii_lowercase();
+            reference.push(LawSearchEntry {
+                version,
+                name_lc,
+                law_id_lc,
+                level_lc,
+                kind_lc,
+            });
+        }
+        let fast = build_law_search_index_in(
+            &manifest,
+            &graph,
+            &manifest_by_id,
+            &bare_to_law_id,
+            &abrv_to_law_id,
+        );
+        assert_eq!(fast, reference, "merge walk 색인이 참조 구현과 다르다");
+        // law:009(그래프 노드 없음)와 대체 행은 빠지고, law:001·002·004·006 + 민법(→law:001) = 5.
+        assert_eq!(fast.len(), 5, "색인 항목 수: {:?}", fast.iter().map(|e| &e.version.law_id).collect::<Vec<_>>());
+        assert!(fast.iter().any(|e| e.name_lc == "alpha act"));
+        // 매니페스트에 없는 키(law:009)는 그래프에 있어도 색인하지 않는다(종전과 같음).
+        assert!(!fast.iter().any(|e| e.version.law_id == "law:009"));
+    }
+
+    /// S3: 파생 상태(매니페스트 맵·검색 색인)는 기동 직후 비어 있고, 그래프 id 를 그대로 쓰는
+    /// 조회는 깨우지 않으며, 첫 검색이 만든 결과는 종전 계산과 같고 동시 호출에도 한 번만 만들어진다.
+    #[test]
+    fn s3_lazy_derived_initializes_once_matches_reference_and_direct_paths_stay_lazy() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_serve_s3_lazy_{}_{}",
+            std::process::id(),
+            now_unix_secs_f64().to_bits()
+        ));
+        let _cleanup = TempCleanup(dir.clone());
+        let (store_dir, _snap) = build_fixture_store_and_plane2(&dir);
+        let st = ServeState::load(&store_dir, None, None).unwrap();
+        assert!(!st.law_derived_initialized(), "기동 직후 파생 상태는 아직 없어야 한다");
+
+        // 그래프에 그대로 있는 law_id 의 조문 조회는 파생 상태를 만들지 않는다.
+        let r_art = handle_request(&st, "GET", "/v1/laws/law%3A001/articles");
+        assert_eq!(r_art.status, 200);
+        assert!(
+            !st.law_derived_initialized(),
+            "직접 맞는 law_id 조회가 파생 상태를 깨웠다"
+        );
+        let r_health = handle_request(&st, "GET", "/v1/health");
+        assert_eq!(r_health.status, 200);
+        assert!(!st.law_derived_initialized());
+
+        // /v1/laws 검색이 파생 상태를 만들고, 그 내용은 종전 계산과 같다.
+        let r_laws = handle_request(&st, "GET", "/v1/laws?limit=10");
+        assert_eq!(r_laws.status, 200);
+        assert!(st.law_derived_initialized());
+        let rows: Vec<LawManifestRow> =
+            load_jsonl_vec(&store_dir.join(&st.manifest.laws_manifest_file)).unwrap();
+        let mut exp_by_id = BTreeMap::new();
+        let mut exp_bare = BTreeMap::new();
+        for r in rows {
+            if !r.superseded {
+                exp_bare
+                    .entry(r.bare_id.clone())
+                    .or_insert_with(|| r.law_id.clone());
+                exp_by_id.insert(r.law_id.clone(), r);
+            }
+        }
+        let idx_len = {
+            let d = st.law_derived().unwrap();
+            assert_eq!(d.manifest_by_id, exp_by_id);
+            assert_eq!(d.bare_to_law_id, exp_bare);
+            assert_eq!(d.law_search_index.len(), d.manifest_by_id.len());
+            // 법령 버전 조회(파생 매니페스트 레코드 사용)도 같은 응답이다.
+            let r_v = handle_request(&st, "GET", "/v1/laws/law%3A001");
+            assert_eq!(r_v.status, 200);
+            let v: LawVersion = serde_json::from_slice(&r_v.body).unwrap();
+            assert_eq!(v.law_id, "law:001");
+            assert_eq!(v.mst, "law:2001");
+            // bare id 도 별칭 맵으로 풀린다(파생 상태 사용).
+            let r_b = handle_request(&st, "GET", "/v1/laws/001");
+            assert_eq!(r_b.status, 200);
+            let vb: LawVersion = serde_json::from_slice(&r_b.body).unwrap();
+            assert_eq!(vb.law_id, "law:001");
+            d.law_search_index.len()
+        };
+        let all = st.search_laws("", "all", 50).unwrap();
+        assert_eq!(all.len(), exp_by_id.len());
+
+        // 동시 첫 사용: 모두 같은 결과를 돌려주고 한 번만 만들어진다.
+        let st = Arc::new(st);
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let s = Arc::clone(&st);
+            handles.push(std::thread::spawn(move || {
+                s.search_laws("law", "", 50).unwrap().len()
+            }));
+        }
+        let mut results: Vec<usize> = Vec::new();
+        for h in handles {
+            results.push(h.join().unwrap());
+        }
+        assert!(results.iter().all(|n| *n == results[0]), "동시 호출 결과가 다르다: {results:?}");
+        assert_eq!(st.law_search_index().unwrap().len(), idx_len);
+    }
+
+    /// S3: 파생 상태를 만들다 실패하면(매니페스트 JSONL 파싱 불가·파일 누락) 숨기지 않고
+    /// `law_derived_error` 500 으로 드러낸다. 빈 목록이나 404 로 위장하지 않는다.
+    #[test]
+    fn s3_corrupt_or_missing_manifest_rows_surface_as_500_law_derived_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_serve_s3_bad_manifest_{}_{}",
+            std::process::id(),
+            now_unix_secs_f64().to_bits()
+        ));
+        let _cleanup = TempCleanup(dir.clone());
+        let (store_dir, _snap) = build_fixture_store_and_plane2(&dir);
+        let bad_dir = dir.join("bad_manifest_dir");
+        fs::create_dir_all(&bad_dir).unwrap();
+
+        // (1) 매니페스트 JSONL 이 깨진 경우
+        fs::write(bad_dir.join("laws_manifest.v1.jsonl"), "{not json}\n").unwrap();
+        let mut st = ServeState::load(&store_dir, None, None).unwrap();
+        st.store_dir = bad_dir.clone();
+        let r_laws = handle_request(&st, "GET", "/v1/laws?limit=5");
+        assert_eq!(r_laws.status, 500, "깨진 매니페스트는 500 이어야 한다");
+        assert!(
+            String::from_utf8_lossy(&r_laws.body).contains("law_derived_error"),
+            "응답에 law_derived_error 가 없다: {}",
+            String::from_utf8_lossy(&r_laws.body)
+        );
+        let r_ver = handle_request(&st, "GET", "/v1/laws/law%3A001");
+        assert_eq!(r_ver.status, 500);
+        assert!(String::from_utf8_lossy(&r_ver.body).contains("law_derived_error"));
+        // 무관한 엔드포인트는 그대로 동작한다(기동 자체가 죽은 것은 아니다).
+        assert_eq!(handle_request(&st, "GET", "/v1/health").status, 200);
+
+        // (2) 매니페스트 파일이 사라진 경우에도 빈 목록이 아니라 오류다.
+        fs::remove_file(bad_dir.join("laws_manifest.v1.jsonl")).unwrap();
+        let mut st2 = ServeState::load(&store_dir, None, None).unwrap();
+        st2.store_dir = bad_dir.clone();
+        let r_missing = handle_request(&st2, "GET", "/v1/laws?limit=5");
+        assert_eq!(r_missing.status, 500, "파일 누락은 500 이어야 한다");
+        assert!(String::from_utf8_lossy(&r_missing.body).contains("law_derived_error"));
     }
 
     // ---------------------------------------------------------------
@@ -8690,12 +9647,19 @@ done
         assert_eq!(ob["sse"]["opened_total"], 1);
         assert_eq!(p["klaw_serve_sse_active_connections"], 1.0);
 
-        // 5B/N2: 실제 그래프 백킹이 라벨로 노출된다(기본 view).
+        // 5B/N2/S2: 실제 그래프 백킹이 라벨로 노출된다(기본 요청 mmap → 실제 백킹은 제로카피 뷰).
+        let default_req = if std::env::var("KLAW_SERVE_GRAPH_BACKING").is_ok() {
+            ob["graph"]["requested_backing"].as_str().unwrap().to_string()
+        } else {
+            "mmap".to_string()
+        };
         assert_eq!(ob["graph"]["backing"], "view");
-        assert_eq!(ob["graph"]["requested_backing"], "view");
+        assert_eq!(ob["graph"]["requested_backing"], default_req);
         assert_eq!(ob["graph"]["backing_fallback"], false);
         assert!(prom.contains("klaw_serve_graph_backing_info{kind=\"view\"} 1"));
-        assert!(prom.contains("klaw_serve_graph_backing_fallback{requested=\"view\"} 0"));
+        assert!(prom.contains(&format!(
+            "klaw_serve_graph_backing_fallback{{requested=\"{default_req}\"}} 0"
+        )));
 
         // 5C: 이중 읽기 상태(v1 만 읽기 가능)가 두 엔드포인트에 같은 값으로 나온다.
         for (name, readable) in klaw_store::pack::supported_pack_formats() {

@@ -35,6 +35,8 @@
 | 그래프 백킹 `mmap` | `memmap2` 승인·구현(선택). 기동 RSS view 134MB → mmap 117MB, 익명 21.6MB → 0.7MB | 아래 N7 |
 | SSE 상한·누수 | 100회 연결·강제 종료 뒤 FD·스레드 증가 0, 슬롯 0 복귀 | 아래 N6 |
 | `klaw-serve` 기동 검증 | 세대 검증 지문 빠른 경로(기본) — mmap 콜드 오픈 **37ms(<50ms ✓)**, 전체 검증 6.8~9.9초 | 아래 **Phase 2 S1** |
+| `klaw-serve` 기본 그래프 백킹 | `mmap`(S2) — 149MB 대형 콜드 기동 **46.7~65.8ms**(view 1.30~1.40초·owned 1.79~2.13초), 기동 RSS 6.1MB(view 155MB) | 아래 **Phase 2 S2** |
+| `klaw-serve` 기동 잔여 비용 | S3: 지연 파생(매니페스트 맵·검색 색인)+매핑 `norms.idx` — 60k 콜드 기동 **33~35ms(<50ms ✓)**, 기동 RSS 5.0MB | 아래 **Phase 2 S3** |
 
 ## 슬라이스
 
@@ -374,8 +376,8 @@ N1~N7 1차 완료(2026-12-17) 뒤의 다음 단계다. N1~N7에서 남긴 측정
 | 슬라이스 | 목표 | 상태 |
 |---|---|---|
 | **S1** 세대 검증 지문·콜드 오픈 | 기동마다 아티팩트 전체 SHA-256 재해싱 제거, `mmap` 콜드 오픈 <50ms | ✅ 완료 (2026-12-17) |
-| **S2** `mmap` 기본 백킹 전환·실코퍼스 A/B | S1 결과로 N7 남은 항목(기본 백킹 `view` → `mmap`) 결정 | 다음 후보 |
-| **S3** `klaw-serve` 부팅·검색/쿼리 최적화 | 남은 기동 비용(법령 매니페스트 JSONL·규범 색인 유도)과 `/v1/laws` 검색 p95 | 예정 |
+| **S2** `mmap` 기본 백킹 전환·실코퍼스 A/B | S1 결과로 N7 남은 항목(기본 백킹 `view` → `mmap`) 결정 | ✅ 완료 (2026-12-17) |
+| **S3** `klaw-serve` 부팅·검색/쿼리 최적화 | 남은 기동 비용(법령 매니페스트 JSONL·규범 색인 유도)과 `/v1/laws` 검색 p95 | ✅ 완료 (2026-12-17) |
 | **S4** `#456` 잔여 기능 | 하이브리드 GPU·원격 배치·Lean 인증서의 남은 항목 | 예정 |
 | **S5** N4 후속 CI 최적화 | `check` 4단계(Rust 시험) 분할·캐시 10GB 예산 — 워크플로 파일 권한 필요 | 권한 대기 |
 
@@ -438,21 +440,97 @@ N1~N7 1차 완료(2026-12-17) 뒤의 다음 단계다. N1~N7에서 남긴 측정
 - 남은 것 → Phase 2 S2/S3: 기본 백킹을 `mmap` 으로 올리는 결정(S2), `ServeState` 기동의
   남은 300ms 대(S3).
 
-### S2. `mmap` 기본 백킹 전환과 실코퍼스 A/B — 다음 후보
+### S2. `mmap` 기본 백킹 전환과 실코퍼스 A/B — ✅ 완료
 
-- N7 남은 것 1 + S1 결과: `mmap`+지문 fast 가 콜드 오픈·RSS 모두 가장 낮다(37ms/5.0MB vs
-  view 247ms/25.4MB, owned 289ms/38.2MB). 기본 백킹을 `view` → `mmap` 으로 올리려면
-  실코퍼스(#456: 그래프 149MB·간선 3,072,635)에서 같은 명령으로 A/B 와 mmap 실패 시
-  owned 폴백·지문 대조 비용을 다시 재고 결정한다. **결정 근거 없이 기본값을 바꾸지 않는다.**
+- 대상: `db/klaw-serve/src/lib.rs`(`resolve_backing_env` 기본값, 지표·문서), 시험
+  (`graph_backing_env_value_and_fallback_switch_are_recorded_honestly`,
+  `plane1_endpoints_are_byte_identical_between_owned_and_view_backing`,
+  `s2_bench_*`), `scripts/bench_528.sh`
+- 구현:
+  - `KLAW_SERVE_GRAPH_BACKING` 미설정·빈 값·`auto` 의 기본을 `view` → **`mmap`** 으로 올렸다.
+    (기존 `view` 는 명시하면 그대로 쓸 수 있다.)
+    `view`·`owned` 는 명시적으로 고를 수 있고, **mmap 열기·매핑이 실패하면 종전대로 `owned` 로
+    폴백**한다(폴백 사유는 `graph.backing_fallback`·`klaw_serve_graph_backing_fallback`·
+    기동 로그에 남는다). 알 수 없는 값은 여전히 기동 오류다.
+  - `graph.requested_backing` 은 `mmap`, 실제 백킹 종류(`graph.backing`·`klaw_serve_graph_backing_info{kind}`)는
+    제로카피 뷰(`view`)를 가리킨다(S1 지표 의미 유지). `backing_detail()` 이 `mmap`/`heap`/`heap_owned` 를 구분한다.
+  - 동치 시험을 백킹 3종(owned/view/mmap) 비교로 넓혔다: 소형 픽스처·합성 40법령 두 스토어 × Plane 2 유무 ×
+    모든 엔드포인트(검색·버전·조문·영향·최단경로·오류 응답·메트릭/Prometheus) 바이트 동일.
+- 결과 (2026-12-17, **대형 합성** `laws=200,000 / edges=2,999,981 / arts=5,900,843`,
+  `klaw.graph` 149,748,673B — `#456` 실코퍼스 규모의 대형 벤치, 규범 없음, release, 새 프로세스,
+  측정 전 스토어 전체 파일 페이지 캐시 `posix_fadvise(DONTNEED)`, 같은 명령 2회):
 
-### S3. `klaw-serve` 부팅 경로·검색/쿼리 최적화 — 예정
+  | 백킹 | 기동(`load_with_serve_options`, fast) | 기동 `VmRSS` (anon/file) | 파생 구축(첫 사용) | 파생 후 `VmRSS` |
+  |---|---|---|---|---|
+  | `mmap` (기본) | **46.7ms / 65.8ms** | **6.1~6.2MB** (1.9/4.2~4.3) | 674~729ms | 321.8MB (303.1/18.8) |
+  | `view` | 1,403ms / 1,300ms | 155.3~155.5MB (151.6/3.6~3.9) | 1,074~1,221ms | 456.8MB (452.8/4.1) |
+  | `owned` | 1,793~2,129ms | 204.5MB (200.7/3.8) | 863~938ms | 505.9MB (501.9/4.0) |
 
-- S1 후 측정: 검증이 37ms 여도 전체 `ServeState` 기동은 360ms(60k/600k 합성)다.
-  법령 매니페스트(`laws_manifest.v{N}.jsonl` 11.1MB/6만 행) JSON 파싱과 `manifest_by_id`·
-  `bare_to_law_id` BTreeMap 구축, `norms.v{N}.idx`(8.8MB) 전체 디코드, 법령 검색 색인 구축이
-  남은 비용이다. 이진 색인/지연 파싱 또는 파서 최적화로 기동 50ms 목선을 노린다.
-- 함께 `/v1/laws` 검색·조회 경로 p95 와 조문 조회 캐시 적중률을 프로파일해 다음 슬라이스를
-  정한다(동치 테스트 먼저).
+  - `mmap` 콜드 기동이 view 대비 **약 20배(1.30~1.40초 → 46.7~65.8ms)**, 기동 RSS **-96%**(155MB → 6.1MB)다.
+    파생 상태(매니페스트 맵·검색 색인)까지 만든 뒤에도 322MB 로 view(457MB)·owned(506MB)보다 작다.
+  - 동치: 백킹 3종에 같은 36개 질의(버전·조문·영향·최단경로·검색 4종)를 4바퀴 돌린 응답 체크섬이
+    셋 다 `6370612205793543618` 로 같다.
+  - 주요 쿼리 p50/p95 (mmap / view / owned, run1·run2 범위): 법령 버전 mmap 23~25µs·63~103µs, view 22~30·76~92µs,
+    owned 26~27·29µs. 조문 mmap 42~55µs·2.0~5.4ms, view 26~30·77~82µs, owned 26~27·29~30µs — mmap 은 조문
+    표의 필요한 페이지를 그때그때 폴트해 첫 조회가 느리지만 반복 조회는 수십 µs 다. 최단경로 30.8~32.5ms·45.8~48.9ms,
+    `/v1/laws` 검색 1.75~2.35ms·36.9~42.5ms, `/impact` 336~354ms·350~417ms 는 백킹 3종이 사실상 같다
+    (그래프 순회·정렬이 지배한다 — 다음 슬라이스 후보).
+- 결정: 대형 벤치에서 `mmap` 이 기동 시간·RSS 모두 뚜렷하게 우세해 기본값을 `mmap` 으로 올렸다.
+  실코퍼스(`#456`) 원본 데이터는 이 환경에 없어 같은 규모·형태의 대형 합성 스토어로 A/B 했다.
+
+### S3. `klaw-serve` 부팅 경로·검색/쿼리 최적화 — ✅ 완료
+
+- 대상: `rust/klaw-store/src/norms_idx.rs`(`NormIndexMap`·`open_shallow`),
+  `rust/klaw-store/src/norms.rs`(`NormIndexBacking::Mapped`, `open_indexed_shallow`),
+  `rust/klaw-store/src/graph.rs`(`GraphStore::law_id`), `db/klaw-serve/src/lib.rs`
+  (`LawDerived`, `ServeState::law_derived`, `spawn_warm_law_derived`),
+  `db/klaw-serve/src/main.rs`(기동 직후 백그라운드 워밍), `scripts/bench_528.sh`
+- 프로파일링 (S1 코드, 60k/200k/600k 합성, mmap+fast, 웜, 3회 범위):
+  `load_with_serve_options` 300.5~359.7ms(중앙값 332.9ms) = 법령 매니페스트 JSONL 파싱 51.9~77.9ms +
+  `manifest_by_id`·`bare_to_law_id` BTreeMap 62.9~72.8ms + `norms.v1.idx` 디코드 36.7~55.9ms +
+  법령 검색 색인 구축 126.6~137.8ms + 스토어 열기/지문 8.1~39.3ms.
+- 구현:
+  - **지연 파생 상태**: `manifest_by_id`·`bare_to_law_id`·`law_search_index` 를 `ServeState` 의
+    `OnceLock<Result<LawDerived, String>>` 로 옮겨 첫 사용 때 한 번만 만든다. 서버(`main`)는 기동 직후
+    `spawn_warm_law_derived` 로 백그라운드에서 미리 만든다. 그래프에 그대로 있는 law_id 의 조문·영향·최단경로
+    조회는 파생 상태를 깨우지 않는다. 파생 구축 실패(매니페스트 JSONL 파싱 불가·파일 누락)는 숨기지 않고
+    `law_derived_error` 500 으로 낸다(빈 목록·404 로 위장하지 않는다).
+  - **`norms.v{N}.idx` 제로카피 매핑**: `NormIndexMap` 이 파일을 매핑한 채 `law_id` 이분 탐색과 스팬 읽기를
+    한다(`BTreeMap<String, Vec<(u64,u32)>>` 디코드 제거, `.idx` 8.8MB→힙 ~6MB·디코드 ~40ms 제거).
+    빠른 경로에서는 `NormIndexMap::open_shallow` 로 헤더·경계만 보고 기동 때 파일 전체를 페이지 폴트하지 않는다
+    (전체 검증은 이미 `NormIndex::open` 으로 구조를 확인했고 빠른 검증은 세대 지문으로 바이트를 고정한다).
+    조회가 읽은 항목은 경계·UTF-8·범위를 확인하고 어긋나면 오류다.
+  - **검색 색인 구축 최적화**: 매니페스트 키와 그래프 법령이 둘 다 `law_id` 오름차순인 점을 이용해 두 정렬을
+    한 번에 훑는다(법령당 이분 탐색 ~16회 문자열 비교 제거, `GraphStore::law_id` 추가). `normalize_date_str`
+    빠른 경로(YYYY-MM-DD·YYYYMMDD). `LawSearchEntry` 에 `PartialEq` 추가(동치 시험용).
+- 결과 (2026-12-17, S1 과 같은 합성 `laws=60,000 / edges=199,999 / arts=994,106 / norms=600,000`,
+  `klaw.graph` 20.9MB·규범 색인 8.76MB, release, 새 프로세스, 측정 전 스토어 전체 파일 페이지 캐시 비움, 3회):
+
+  | 측정 | S1 (전) | S3 (후) |
+  |---|---|---|
+  | 기동 `load_with_serve_options` (콜드) | 360.9ms(중앙값) | **33.3~35.3ms** (중앙값 35.0ms) **<50ms ✓** |
+  | 기동 (웜, 새 프로세스) | 300.5~359.7ms (중앙값 332.9ms) | **7.5~10.3ms** (중앙값 8.3ms) |
+  | 기동 `VmRSS` (파생 전) | 118.3MB (anon 109.3 / file 8.9) | **5.0~5.2MB** (anon 0.8 / file 4.2~4.4) |
+  | 첫 사용 파생 구축 (매니페스트 맵+검색 색인) | (기동 안에 포함) | 215~328ms (중앙값 251ms) |
+  | 파생 후 `VmRSS` | 118.3MB | 99.9~100.0MB (anon 91 / file 8) |
+  | 참고: 같은 조건의 `open_store_backing_with_verify`만 | 37.2ms(S1 보고) | 34.7ms(중앙값, 7회 31.2~47.9ms) |
+
+  - 동치: 합쳐 훑는 검색 색인이 참조 구현(법령별 별칭 해석+이분 탐색)과 같다(대체 행·그래프에 없는 법령·
+    약칭으로 풀리는 키·대문자 이름 포함). 지연 파생 결과가 종전 계산과 같은 맵·색인을 주고, 동시 첫 호출
+    8스레드에도 한 번만 만들어진다. 백킹 3종 응답 바이트 동일 시험 유지.
+  - 거부: 매니페스트 JSONL 손상·파일 누락 시 `/v1/laws`·`/v1/laws/{id}` 가 500 `law_derived_error`
+    (다른 엔드포인트는 정상). `NormIndexMap` 이 매직·버전·잘림·크기 불일치·`law_id` 오름차순·스팬 연속·
+    길이 0·규범 길이 초과를 거부하고, `NormStore::open_indexed` 는 손상 색인을 스캔으로 되돌리며 사유를 남긴다.
+    빠른 검증(`fast`)의 손상 거부 시험(그래프·규범·`norms.idx` 변조) 그대로 통과.
+  - 검색·조회 프로파일 (S3 벤치, 60k/600k, 파생 워밍 후 7바퀴, p50/p95): 법령 버전 11~12µs/16~18µs,
+    조문 캐시 적중 19~21µs/24~27µs(첫 미스 법령당 ~0.04~12.5ms), 최단경로 143~153µs/246~261µs,
+    `/v1/laws` 검색 578~587µs/5.1~5.7ms, `/impact` 25.0~25.6ms/26.8~29.4ms. 200k 대형(규범 없음)에서는
+    `/v1/laws` 검색 p50 1.75~2.35ms·p95 36.9~42.5ms, `/impact` p50 ~340~354ms·p95 ~350~417ms.
+    규범 캐시는 8법령 조회 뒤 8법령/14KB(기본 상한 512법령/64MB).
+  - 시험: `klaw-store` 44개, `klaw-serve` 44개 통과(`cargo test --release`).
+  - 다음 슬라이스 후보: (1) `/v1/laws` 검색 — 색인이 선형 스캔이라 200k 에서 p95 37~42ms(부분열 색인/사전
+    인덱스), (2) `/impact` 폐포 — 200k 에서 p50 ~350ms 로 기동 비용보다 커짐(방문 노드별 그래프 파싱·정렬
+    제거), (3) 조문 첫 미스 지연(규범 줄 읽기+파싱).
 
 ### S4. `#456` 잔여 기능 — 예정
 
@@ -472,7 +550,7 @@ N1~N7 1차 완료(2026-12-17) 뒤의 다음 단계다. N1~N7에서 남긴 측정
 2. N4·N5·N6은 서로 독립이라 언제든 병렬로 할 수 있다.
 3. N7 ✅ (사용자 승인 → 구현). 기본 백킹 전환은 실코퍼스 A/B 뒤에 정하고,
    나머지 의존성 게이트(N8)는 그대로 사람 승인을 기다린다.
-4. Phase 2: S1 ✅ → S2(기본 백킹)·S3(부팅·검색) → S4. S5 는 워크플로 권한 대기.
+4. Phase 2: S1 ✅ → S2 ✅(기본 백킹 mmap) → S3 ✅(지연 파생·매핑 색인) → S4. S5 는 워크플로 권한 대기.
 
 ## 침묵 버그 주의 지점
 
@@ -487,5 +565,11 @@ N1~N7 1차 완료(2026-12-17) 뒤의 다음 단계다. N1~N7에서 남긴 측정
 - S1 빠른 검증: 지문(`verify.v{N}.json`)이 없거나 하나라도 어긋나면 **반드시** 전체
   SHA-256 검증으로 되돌아가야 한다. 지문 대조의 오류를 성공으로 취급하거나, 지문이 맞을
   때만 쓰는 얕은 그래프 파싱·헤더 검사를 건너뛰면 손상·타 세대 파일이 조용히 통과한다.
+- S3 지연 파생: `law_derived()` 실패를 빈 맵·빈 검색 색인으로 숨기면 `/v1/laws` 가 200 빈 목록이 된다.
+  실패는 500 `law_derived_error` 로 내야 한다. `build_law_derived` 의 매니페스트 파일 누락 검사도
+  (`load_jsonl_vec` 은 없는 파일을 빈 벡터로 준다) 빠지면 안 된다.
+- S3 `NormIndexMap::open_shallow` 는 스토어 검증(`open_store_backing_with_verify`) 뒤에만 쓴다.
+  검증 없이 얕게 열면 `law_id` 오름차순·스팬 연속이 깨진 손상 색인이 그대로 매핑되어 잘못된 결과를 줄 수 있다.
+  얕은 열기는 조회 항목의 경계·범위만 확인한다.
   `ctime`/`mtime`/`ino` 가 파일 시스템 해상도로 같아 보이는 경우를 대비해 머리·가운데·꼬리
   표본 해시를 함께 본다.

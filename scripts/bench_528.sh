@@ -37,4 +37,12 @@ for i in $(seq 1 "$rounds"); do
   log_s1=$(cargo test --manifest-path db/klaw-serve/Cargo.toml --release s1_bench -- \
     --ignored --nocapture --test-threads=1 2>/dev/null)
   echo "$log_s1" | grep -o 'BENCH528 {.*}' || true
+  # 로드맵 S2: 기본 백킹 mmap A/B(owned/view/mmap 콜드 기동·RSS·쿼리 p50/p95·응답 체크섬). 규모는 KLAW_BENCH_S2_LAWS/REFS/NORMS.
+  log_s2=$(cargo test --manifest-path db/klaw-serve/Cargo.toml --release s2_bench -- \
+    --ignored --nocapture --test-threads=1 2>/dev/null)
+  echo "$log_s2" | grep -o 'BENCH528 {.*}' || true
+  # 로드맵 S3: 지연 파생 상태(mmap 패치 매니페스트 맵·검색 색인) 기동·파생 구축·쿼리 p50/p95. 규모는 KLAW_BENCH_S3_LAWS/REFS/NORMS.
+  log_s3=$(cargo test --manifest-path db/klaw-serve/Cargo.toml --release s3_bench -- \
+    --ignored --nocapture --test-threads=1 2>/dev/null)
+  echo "$log_s3" | grep -o 'BENCH528 {.*}' || true
 done

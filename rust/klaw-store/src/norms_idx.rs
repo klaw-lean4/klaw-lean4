@@ -405,6 +405,367 @@ impl NormIndex {
     }
 }
 
+/// `norms.v{N}.idx` 를 읽기 전용으로 매핑한 색인 조회기(로드맵 S3).
+///
+/// [`NormIndex::open`] 처럼 전체를 `BTreeMap<String, Vec<(u64, u32)>>` 로 디코드하지 않고
+/// 매핑한 파일 바이트에서 `law_id` 를 이분 탐색해 그 법령의 스팬 구간만 읽는다. 기동 시
+/// `law_id` 문자열 6만 개와 스팬 `Vec` 6만 개를 힙에 만들던 비용(합성 60k 에서 ~22ms, 힙 ~6MB)을
+/// 없앤다.
+///
+/// 여는 동안 구조 불변식은 할당 없이 전수 확인한다: 헤더·섹션 경계·파일 길이,
+/// `law_id` 엄격 오름차순·비어 있지 않음, 스팬 구간 연속, 각 스팬의 길이 > 0 과
+/// `off + len <= norms_len`. 손상·잘림·다른 세대 색인은 여기서 거부된다.
+#[derive(Debug)]
+pub struct NormIndexMap {
+    map: memmap2::Mmap,
+    law_count: usize,
+    doc_count: usize,
+    norms_len: u64,
+    norms_sha256: [u8; 32],
+    /// 문자열 풀 시작(파일 오프셋).
+    str_pool_off: usize,
+    /// 스팬 구간 시작(파일 오프셋).
+    spans_off: usize,
+}
+
+impl NormIndexMap {
+    /// 색인 파일을 매핑하고 구조를 전수 검증한다(직접 호출·시험 경로).
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let map = Self::map_file(path)?;
+        Self::from_mmap(map).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// 헤더와 섹션 경계만 확인하고 여는 얕은 경로(로드맵 S3).
+    ///
+    /// 호출자가 색인 구조를 이미 검증했거나(전체 검증의 `NormIndex::open`),
+    /// 세대 검증 지문이 이 파일의 바이트 동일성을 고정한 빠른 검증 경로에서만 쓴다.
+    /// 엔트리·스팬을 전수 확인하지 않으므로 파일 전체를 페이지 폴트하지 않는다.
+    /// 대신 조회할 때 읽는 항목마다 경계·UTF-8·범위를 확인하고, 어긋나면 `Err` 를 낸다
+    /// (조용히 빈 결과로 숨지 않는다).
+    pub fn open_shallow(path: &Path) -> Result<Self, String> {
+        let map = Self::map_file(path)?;
+        Self::from_mmap_shallow(map).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    fn map_file(path: &Path) -> Result<memmap2::Mmap, String> {
+        let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let len = file
+            .metadata()
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .len();
+        if len == 0 {
+            return Err(format!("{}: 빈 norms.idx 은 매핑할 수 없습니다", path.display()));
+        }
+        // SAFETY: 세대 색인 파일은 불변이다(적재기가 새 파일로 쓰고 CURRENT 로 교체).
+        // 매핑 구간을 자르는 경로는 저장소에 없다. 길이는 매핑 전에 확인한다.
+        unsafe {
+            memmap2::MmapOptions::new()
+                .len(len as usize)
+                .map(&file)
+                .map_err(|e| format!("{}: mmap 실패: {e}", path.display()))
+        }
+    }
+
+    fn parse_header(bytes: &[u8]) -> Result<(usize, usize, u64, [u8; 32]), String> {
+        if bytes.len() < HEADER_BYTES || &bytes[0..4] != NORMS_IDX_MAGIC {
+            return Err("norms.idx 매직 헤더 불일치".into());
+        }
+        let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        if version != NORMS_IDX_VERSION {
+            return Err(format!("지원하지 않는 norms.idx 버전: {version}"));
+        }
+        let law_count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let doc_count = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let norms_len = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+        let mut norms_sha256 = [0u8; 32];
+        norms_sha256.copy_from_slice(&bytes[24..56]);
+        Ok((law_count, doc_count, norms_len, norms_sha256))
+    }
+
+    /// 헤더·경계만 보는 얕은 열기. 문자열 풀 길이는 `파일 길이 - 항목/스팬 구간`으로 정해지므로
+    /// 엔트리를 읽지 않고 `str_pool_off`·`spans_off` 를 정할 수 있다.
+    fn from_mmap_shallow(map: memmap2::Mmap) -> Result<Self, String> {
+        let bytes: &[u8] = &map;
+        let (law_count, doc_count, norms_len, norms_sha256) = Self::parse_header(bytes)?;
+        let entries_size = law_count
+            .checked_mul(LAW_ENTRY_BYTES)
+            .ok_or_else(|| "norms.idx 크기 계산 넘침".to_string())?;
+        let entries_end = HEADER_BYTES
+            .checked_add(entries_size)
+            .ok_or_else(|| "norms.idx 크기 계산 넘침".to_string())?;
+        if bytes.len() < entries_end {
+            return Err("norms.idx 법령 항목 구간이 잘렸습니다".into());
+        }
+        let spans_size = doc_count
+            .checked_mul(SPAN_BYTES)
+            .ok_or_else(|| "norms.idx 크기 계산 넘침".to_string())?;
+        let spans_off = bytes
+            .len()
+            .checked_sub(spans_size)
+            .ok_or_else(|| "norms.idx 스팬 구간이 잘렸습니다".to_string())?;
+        if spans_off < entries_end {
+            return Err("norms.idx 문자열·스팬 구간이 법령 항목과 겹칩니다".into());
+        }
+        Ok(Self {
+            map,
+            law_count,
+            doc_count,
+            norms_len,
+            norms_sha256,
+            str_pool_off: entries_end,
+            spans_off,
+        })
+    }
+
+    fn from_mmap(map: memmap2::Mmap) -> Result<Self, String> {
+        let bytes: &[u8] = &map;
+        if bytes.len() < HEADER_BYTES || &bytes[0..4] != NORMS_IDX_MAGIC {
+            return Err("norms.idx 매직 헤더 불일치".into());
+        }
+        let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        if version != NORMS_IDX_VERSION {
+            return Err(format!("지원하지 않는 norms.idx 버전: {version}"));
+        }
+        let law_count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let doc_count = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let norms_len = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+        let mut norms_sha256 = [0u8; 32];
+        norms_sha256.copy_from_slice(&bytes[24..56]);
+
+        let entries_start = HEADER_BYTES;
+        let entries_size = law_count
+            .checked_mul(LAW_ENTRY_BYTES)
+            .ok_or_else(|| "norms.idx 크기 계산 넘침".to_string())?;
+        let entries_end = entries_start
+            .checked_add(entries_size)
+            .ok_or_else(|| "norms.idx 크기 계산 넘침".to_string())?;
+        if bytes.len() < entries_end {
+            return Err("norms.idx 법령 항목 구간이 잘렸습니다".into());
+        }
+        let spans_size = doc_count
+            .checked_mul(SPAN_BYTES)
+            .ok_or_else(|| "norms.idx 크기 계산 넘침".to_string())?;
+
+        // 1단계: 법령 항목에서 문자열 풀·스팬 구간의 상한을 구한다(할당 없음).
+        let mut max_str_end = 0usize;
+        let mut max_span_end = 0usize;
+        for i in 0..law_count {
+            let base = entries_start + i * LAW_ENTRY_BYTES;
+            let str_off = u32::from_le_bytes(bytes[base..base + 4].try_into().unwrap()) as usize;
+            let str_len = u32::from_le_bytes(bytes[base + 4..base + 8].try_into().unwrap()) as usize;
+            let span_start =
+                u32::from_le_bytes(bytes[base + 8..base + 12].try_into().unwrap()) as usize;
+            let span_count =
+                u32::from_le_bytes(bytes[base + 12..base + 16].try_into().unwrap()) as usize;
+            max_str_end = max_str_end.max(str_off.saturating_add(str_len));
+            max_span_end = max_span_end.max(span_start.saturating_add(span_count));
+        }
+        if max_span_end != doc_count {
+            return Err(format!(
+                "norms.idx 스팬 합({max_span_end})이 doc_count({doc_count})와 다릅니다"
+            ));
+        }
+        let str_pool_off = entries_end;
+        let str_pool_end = str_pool_off
+            .checked_add(max_str_end)
+            .ok_or_else(|| "norms.idx 문자열 구간 넘침".to_string())?;
+        let spans_off = str_pool_end;
+        let spans_end = spans_off
+            .checked_add(spans_size)
+            .ok_or_else(|| "norms.idx 스팬 구간 넘침".to_string())?;
+        if bytes.len() != spans_end {
+            return Err(format!(
+                "norms.idx 크기가 맞지 않습니다: {} != {spans_end}",
+                bytes.len()
+            ));
+        }
+
+        // 2단계: 법령 항목의 law_id 오름차순·스팬 연속·각 스팬 범위를 할당 없이 확인한다.
+        let mut prev: Option<&str> = None;
+        let mut seen_docs = 0usize;
+        for i in 0..law_count {
+            let base = entries_start + i * LAW_ENTRY_BYTES;
+            let str_off = u32::from_le_bytes(bytes[base..base + 4].try_into().unwrap()) as usize;
+            let str_len = u32::from_le_bytes(bytes[base + 4..base + 8].try_into().unwrap()) as usize;
+            let span_start =
+                u32::from_le_bytes(bytes[base + 8..base + 12].try_into().unwrap()) as usize;
+            let span_count =
+                u32::from_le_bytes(bytes[base + 12..base + 16].try_into().unwrap()) as usize;
+            let s = str_pool_off
+                .checked_add(str_off)
+                .ok_or_else(|| "norms.idx 문자열 오프셋 넘침".to_string())?;
+            let e = s
+                .checked_add(str_len)
+                .ok_or_else(|| "norms.idx 문자열 길이 넘침".to_string())?;
+            if e > str_pool_end {
+                return Err("norms.idx 문자열이 문자열 풀을 벗습니다".into());
+            }
+            let law_id = std::str::from_utf8(&bytes[s..e])
+                .map_err(|e| format!("norms.idx law_id UTF-8 오류: {e}"))?;
+            if law_id.is_empty() {
+                return Err("norms.idx 에 빈 law_id 항목이 있습니다".into());
+            }
+            if let Some(prev) = prev {
+                if prev >= law_id {
+                    return Err(format!(
+                        "norms.idx 법령 항목이 law_id 오름차순이 아닙니다: {prev} 뒤 {law_id}"
+                    ));
+                }
+            }
+            prev = Some(law_id);
+            if span_start != seen_docs {
+                return Err(format!(
+                    "norms.idx 스팬 구간이 연속이 아닙니다: {seen_docs} 뒤 {span_start}"
+                ));
+            }
+            if span_count > doc_count - seen_docs {
+                return Err("norms.idx 스팬 개수가 doc_count 를 넘습니다".into());
+            }
+            for k in 0..span_count {
+                let at = spans_off + (span_start + k) * SPAN_BYTES;
+                let off = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+                let len = u32::from_le_bytes(bytes[at + 8..at + 12].try_into().unwrap());
+                if len == 0 {
+                    return Err("norms.idx 에 길이 0 인 규범 줄이 있습니다".into());
+                }
+                if norms_len != 0 && off.saturating_add(len as u64) > norms_len {
+                    return Err(format!(
+                        "norms.idx 항목이 규범 파일 길이({norms_len})를 넘습니다: {off}+{len}"
+                    ));
+                }
+            }
+            seen_docs += span_count;
+        }
+        if seen_docs != doc_count {
+            return Err(format!("norms.idx 스팬 수({seen_docs}) != doc_count({doc_count})"));
+        }
+        Ok(Self {
+            map,
+            law_count,
+            doc_count,
+            norms_len,
+            norms_sha256,
+            str_pool_off,
+            spans_off,
+        })
+    }
+
+    pub fn law_count(&self) -> usize {
+        self.law_count
+    }
+
+    pub fn doc_count(&self) -> usize {
+        self.doc_count
+    }
+
+    pub fn norms_len(&self) -> u64 {
+        self.norms_len
+    }
+
+    /// 이 색인이 가리키는 규범 파일의 SHA-256(16진 64자).
+    pub fn norms_sha256_hex(&self) -> String {
+        sha256_hex32(&self.norms_sha256)
+    }
+
+    /// `i` 번째 법령 항목의 `law_id`. 읽은 항목의 경계·UTF-8 을 확인한다(얕은 열기에서도 안전).
+    #[inline]
+    fn law_key_at(&self, i: usize) -> Result<&str, String> {
+        let bytes: &[u8] = &self.map;
+        let base = HEADER_BYTES + i * LAW_ENTRY_BYTES;
+        let entry = bytes
+            .get(base..base + LAW_ENTRY_BYTES)
+            .ok_or_else(|| format!("norms.idx 법령 항목 {i} 이 파일을 벗어납니다"))?;
+        let str_off = u32::from_le_bytes(entry[0..4].try_into().unwrap()) as usize;
+        let str_len = u32::from_le_bytes(entry[4..8].try_into().unwrap()) as usize;
+        let s = self
+            .str_pool_off
+            .checked_add(str_off)
+            .ok_or_else(|| "norms.idx 문자열 오프셋 넘침".to_string())?;
+        let e = s
+            .checked_add(str_len)
+            .ok_or_else(|| "norms.idx 문자열 길이 넘침".to_string())?;
+        if e > self.spans_off {
+            return Err(format!("norms.idx 문자열이 문자열 풀을 벗습니다: 항목 {i}"));
+        }
+        std::str::from_utf8(&bytes[s..e]).map_err(|e| format!("norms.idx law_id UTF-8 오류: {e}"))
+    }
+
+    /// `idx` 번째 스팬 `(파일 오프셋, 길이)`. 범위·길이를 확인한다.
+    #[inline]
+    fn span_at(&self, idx: usize) -> Result<(u64, u32), String> {
+        if idx >= self.doc_count {
+            return Err(format!(
+                "norms.idx 스팬 인덱스 {idx} 가 doc_count({})를 넘습니다",
+                self.doc_count
+            ));
+        }
+        let bytes: &[u8] = &self.map;
+        let at = self.spans_off + idx * SPAN_BYTES;
+        let rec = bytes
+            .get(at..at + SPAN_BYTES)
+            .ok_or_else(|| "norms.idx 스팬 구간이 파일을 벗어납니다".to_string())?;
+        let off = u64::from_le_bytes(rec[0..8].try_into().unwrap());
+        let len = u32::from_le_bytes(rec[8..12].try_into().unwrap());
+        if len == 0 {
+            return Err("norms.idx 에 길이 0 인 규범 줄이 있습니다".into());
+        }
+        if self.norms_len != 0 && off.saturating_add(len as u64) > self.norms_len {
+            return Err(format!(
+                "norms.idx 항목이 규범 파일 길이({})를 넘습니다: {off}+{len}",
+                self.norms_len
+            ));
+        }
+        Ok((off, len))
+    }
+
+    /// `law_id` 의 규범 스팬 구간 `(span_start, span_count)` 을 이분 탐색으로 찾는다.
+    pub fn lookup_span_range(&self, law_id: &str) -> Result<Option<(usize, usize)>, String> {
+        let mut lo = 0usize;
+        let mut hi = self.law_count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.law_key_at(mid)?.cmp(law_id) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    let bytes: &[u8] = &self.map;
+                    let base = HEADER_BYTES + mid * LAW_ENTRY_BYTES;
+                    let span_start =
+                        u32::from_le_bytes(bytes[base + 8..base + 12].try_into().unwrap())
+                            as usize;
+                    let span_count =
+                        u32::from_le_bytes(bytes[base + 12..base + 16].try_into().unwrap())
+                            as usize;
+                    if span_start
+                        .checked_add(span_count)
+                        .map(|e| e > self.doc_count)
+                        .unwrap_or(true)
+                    {
+                        return Err(format!(
+                            "norms.idx 스팬 구간 {span_start}+{span_count} 이 doc_count({})를 넘습니다",
+                            self.doc_count
+                        ));
+                    }
+                    return Ok(Some((span_start, span_count)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// `law_id` 의 규범 스팬 `(파일 오프셋, 길이)` 목록을 파일 순서대로 돌려준다.
+    pub fn lookup_spans(&self, law_id: &str) -> Result<Option<Vec<(u64, u32)>>, String> {
+        let Some((start, count)) = self.lookup_span_range(law_id)? else {
+            return Ok(None);
+        };
+        let mut out = Vec::with_capacity(count);
+        for k in 0..count {
+            out.push(self.span_at(start + k)?);
+        }
+        Ok(Some(out))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,6 +824,146 @@ mod tests {
         let mut bad_count = bytes.clone();
         bad_count[12..16].copy_from_slice(&9u32.to_le_bytes());
         assert!(NormIndex::decode(&bad_count).is_err(), "doc_count 불일치를 받아들였다");
+    }
+
+    #[test]
+    fn mapped_index_matches_decoded_index_and_rejects_corruption() {
+        let mut b = NormIndexBuilder::new();
+        let sha = "9a".repeat(32);
+        // law:01 → (0,10),(15,7)  law:02 → (10,5),(22,3)  law:03 → (25,4)
+        b.add_line("law:02", 10, 5).unwrap();
+        b.add_line("law:03", 25, 4).unwrap();
+        b.add_line("law:01", 0, 10).unwrap();
+        b.add_line("law:02", 22, 3).unwrap();
+        b.add_line("law:01", 15, 7).unwrap();
+        let bytes = b.encode(29, &decode_sha256_hex(&sha).unwrap()).unwrap();
+        let decoded = NormIndex::decode(&bytes).unwrap();
+        let dir = std::env::temp_dir().join(format!("klaw_norms_idx_map_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("norms.v1.idx");
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mapped = NormIndexMap::open(&path).unwrap();
+        let doc_count = decoded.doc_count();
+        let sha_hex = decoded.norms_sha256_hex();
+        let norms_len = decoded.norms_len();
+        assert_eq!(mapped.law_count(), 3);
+        assert_eq!(mapped.doc_count(), doc_count);
+        assert_eq!(mapped.norms_len(), norms_len);
+        assert_eq!(mapped.norms_sha256_hex(), sha_hex);
+        let decoded_map = decoded.into_index();
+        for (law, want) in &decoded_map {
+            assert_eq!(
+                &mapped.lookup_spans(law).unwrap().unwrap(),
+                want,
+                "{law} 스팬 불일치"
+            );
+        }
+        assert!(mapped.lookup_spans("law:99").unwrap().is_none());
+        assert!(mapped.lookup_spans("law:02 ").unwrap().is_none());
+        assert_eq!(mapped.lookup_span_range("law:01").unwrap(), Some((0, 2)));
+        assert_eq!(mapped.lookup_span_range("law:03").unwrap(), Some((4, 1)));
+
+        // 얕은 열기(S3): 헤더·경계만 보고 열어도 조회 결과는 같은 스팬을 준다.
+        let shallow = NormIndexMap::open_shallow(&path).unwrap();
+        assert_eq!(shallow.law_count(), 3);
+        assert_eq!(shallow.doc_count(), doc_count);
+        for (law, want) in &decoded_map {
+            assert_eq!(&shallow.lookup_spans(law).unwrap().unwrap(), want);
+        }
+        assert!(shallow.lookup_spans("law:99").unwrap().is_none());
+
+        // 잘림·꼬리 바이트 추가·매직/버전 손상.
+        let mut short = bytes.clone();
+        short.truncate(bytes.len() - 1);
+        std::fs::write(&path, &short).unwrap();
+        assert!(NormIndexMap::open(&path).is_err(), "잘린 파일을 받아들였다");
+        let mut extra = bytes.clone();
+        extra.push(0);
+        std::fs::write(&path, &extra).unwrap();
+        assert!(NormIndexMap::open(&path).is_err(), "꼬리 바이트를 받아들였다");
+        let mut bad_magic = bytes.clone();
+        bad_magic[0] = b'X';
+        std::fs::write(&path, &bad_magic).unwrap();
+        assert!(NormIndexMap::open(&path).is_err());
+        let mut bad_version = bytes.clone();
+        bad_version[4..8].copy_from_slice(&99u32.to_le_bytes());
+        std::fs::write(&path, &bad_version).unwrap();
+        assert!(NormIndexMap::open(&path).is_err());
+
+        // law_id 오름차순 위반: 두 법령 항목을 맞바꿔 놓는다.
+        let mut swapped = bytes.clone();
+        let (a, b2) = (HEADER_BYTES, HEADER_BYTES + LAW_ENTRY_BYTES);
+        for k in 0..LAW_ENTRY_BYTES {
+            swapped.swap(a + k, b2 + k);
+        }
+        std::fs::write(&path, &swapped).unwrap();
+        let err = NormIndexMap::open(&path).unwrap_err();
+        assert!(err.contains("오름차순") || err.contains("연속"), "{err}");
+
+        // 스팬 길이 0.
+        let mut zero_len = bytes.clone();
+        let spans_off_for = |bytes: &[u8]| -> usize {
+            let law_count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+            let doc_count = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+            let mut max_str_end = 0usize;
+            for i in 0..law_count {
+                let base = HEADER_BYTES + i * LAW_ENTRY_BYTES;
+                let so = u32::from_le_bytes(bytes[base..base + 4].try_into().unwrap()) as usize;
+                let sl = u32::from_le_bytes(bytes[base + 4..base + 8].try_into().unwrap()) as usize;
+                max_str_end = max_str_end.max(so + sl);
+            }
+            let _ = doc_count;
+            HEADER_BYTES + law_count * LAW_ENTRY_BYTES + max_str_end
+        };
+        let sp = spans_off_for(&zero_len);
+        zero_len[sp + 8..sp + 12].copy_from_slice(&0u32.to_le_bytes());
+        std::fs::write(&path, &zero_len).unwrap();
+        let err = NormIndexMap::open(&path).unwrap_err();
+        assert!(err.contains("길이 0"), "{err}");
+
+        // 규범 파일 길이를 넘는 스팬.
+        let mut out_of_range = bytes.clone();
+        let last = out_of_range.len() - SPAN_BYTES;
+        out_of_range[last..last + 8].copy_from_slice(&(1u64 << 40).to_le_bytes());
+        std::fs::write(&path, &out_of_range).unwrap();
+        let err = NormIndexMap::open(&path).unwrap_err();
+        assert!(err.contains("넘습니다"), "{err}");
+
+        // law_id 가 같은 중복 항목.
+        let mut dup = bytes.clone();
+        let s0_off = u32::from_le_bytes(bytes[a..a + 4].try_into().unwrap()) as usize;
+        let s0_len = u32::from_le_bytes(bytes[a + 4..a + 8].try_into().unwrap());
+        // 엔트리 1 의 문자열을 엔트리 0 의 것과 같게 만들 수는 없으니(풀이 다름),
+        // 두 번째 항목의 str_len 을 0 으로 만든다(빈 law_id).
+        let _ = (s0_off, s0_len);
+        dup[b2 + 4..b2 + 8].copy_from_slice(&0u32.to_le_bytes());
+        std::fs::write(&path, &dup).unwrap();
+        let err = NormIndexMap::open(&path).unwrap_err();
+        assert!(err.contains("빈 law_id"), "{err}");
+
+        // 얕은 열기: 헤더·경계가 어긋나면 거부한다. 엔트리·스팬의 전수 검증(오름차순·길이 등)과
+        // 문자열 풀 길이에서 오는 꼬리 바이트 차이는 열 때 보지 않고 조회·전체 검증이 잡는다.
+        std::fs::write(&path, &bad_magic).unwrap();
+        assert!(NormIndexMap::open_shallow(&path).is_err(), "매직 손상을 받아들였다");
+        std::fs::write(&path, &bad_version).unwrap();
+        assert!(NormIndexMap::open_shallow(&path).is_err(), "모르는 버전을 받아들였다");
+        let mut half = bytes.clone();
+        half.truncate(bytes.len() / 2);
+        std::fs::write(&path, &half).unwrap();
+        assert!(NormIndexMap::open_shallow(&path).is_err(), "반토막 파일을 받아들였다");
+        // 엔트리는 정상이고 스팬 하나의 길이만 0 으로 깨진 파일: 열 때는 통과하지만
+        // 그 스팬을 읽는 조회가 오류를 낸다(조용히 빈 결과로 숨지 않는다).
+        std::fs::write(&path, &zero_len).unwrap();
+        let shallow_zero = NormIndexMap::open_shallow(&path).unwrap();
+        match shallow_zero.lookup_spans("law:01") {
+            Err(e) => assert!(e.contains("길이 0"), "{e}"),
+            other => panic!("길이 0 스팬을 조회가 받아들였다: {other:?}"),
+        }
+        std::fs::write(&path, &bytes).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

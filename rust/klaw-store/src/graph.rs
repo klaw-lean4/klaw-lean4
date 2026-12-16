@@ -1257,6 +1257,16 @@ impl KlawGraphView {
         view_str(self.bytes(), &mut cur).unwrap_or("")
     }
 
+    /// `idx` 번째 법령의 `law_id` 만 돌려준다. 법령이 `law_id` 오름차순이라는
+    /// 레이아웃 불변식 위에서 정렬 순회(검색 색인 구축 등)가 쓴다.
+    pub fn law_id(&self, idx: usize) -> Option<&str> {
+        if idx < self.layout.law_offsets.len() {
+            Some(self.law_id_at(idx))
+        } else {
+            None
+        }
+    }
+
     pub fn find_law_idx(&self, law_id: &str) -> Option<u32> {
         let mut lo = 0usize;
         let mut hi = self.layout.law_offsets.len();
@@ -1633,6 +1643,15 @@ impl GraphStore {
         match self {
             Self::Owned(g) => g.laws.get(idx).map(LawRef::from),
             Self::View(v) => v.law(idx).map(LawRef::from),
+        }
+    }
+
+    /// `idx` 번째 법령의 `law_id` 만 읽는다(법령이 `law_id` 오름차순임을 이용해
+    /// 이분 탐색 없이 두 정렬을 맞추며 훑을 때 쓴다).
+    pub fn law_id(&self, idx: usize) -> Option<&str> {
+        match self {
+            Self::Owned(g) => g.laws.get(idx).map(|l| l.law_id.as_str()),
+            Self::View(v) => v.law_id(idx),
         }
     }
 
