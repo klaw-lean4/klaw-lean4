@@ -59,6 +59,7 @@ export interface WorkerNode {
   free_disk_gb: number;
   gpu: boolean;
   gpu_name?: string | null;
+  gpu_backend?: string | null;
   gpu_busy: boolean;
   vram_free_mb: number;
   active_leases: number;
@@ -93,6 +94,7 @@ export interface WorkerHeartbeatInput {
   worker_id: string;
   gpu: boolean;
   gpu_name?: string;
+  gpu_backend?: string;
   gpu_busy: boolean;
   vram_free_mb: number;
   cpu_pct: number;

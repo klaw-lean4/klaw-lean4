@@ -821,4 +821,73 @@ fn test_cross_platform_sys_lock_rng_disk_sync_and_gpu_probe() {
     let tel = GpuWorkerTelemetry::probe_local(15);
     eprintln!("probe_local telemetry: {:?}", tel);
     assert!(!tel.gpu || tel.vram_free_mb > 0);
+
+    // 6) CUDA / ROCm(rocm-smi, amd-smi) / wgpu-OS / CPU 프로브 파서 단위 테스트
+    let cuda_det = GpuWorkerTelemetry::parse_nvidia_smi_detailed_csv(
+        "NVIDIA GeForce RTX 4090, 21450, 7\n",
+        15,
+    )
+    .unwrap();
+    assert_eq!(cuda_det.gpu_backend, "cuda");
+    assert_eq!(cuda_det.gpu_name.as_deref(), Some("NVIDIA GeForce RTX 4090"));
+    assert!(cuda_det.telemetry.gpu && !cuda_det.telemetry.gpu_busy);
+    assert_eq!(cuda_det.telemetry.vram_free_mb, 21450);
+
+    let cuda_det_busy = GpuWorkerTelemetry::parse_nvidia_smi_detailed_csv(
+        "NVIDIA RTX 4060 Laptop GPU, 6100, 68\n",
+        15,
+    )
+    .unwrap();
+    assert_eq!(cuda_det_busy.gpu_backend, "cuda");
+    assert!(cuda_det_busy.telemetry.gpu_busy);
+
+    let rocm_json = r#"{
+        "card0": {
+            "Card Series": "AMD Radeon RX 7900 XTX",
+            "VRAM Total Memory (B)": "25753026560",
+            "VRAM Total Used Memory (B)": "2147483648",
+            "GPU use (%)": "4"
+        }
+    }"#;
+    let rocm_det = GpuWorkerTelemetry::parse_rocm_smi_json(rocm_json, 15).unwrap();
+    assert_eq!(rocm_det.gpu_backend, "rocm");
+    assert_eq!(rocm_det.gpu_name.as_deref(), Some("AMD Radeon RX 7900 XTX"));
+    assert!(rocm_det.telemetry.gpu && !rocm_det.telemetry.gpu_busy);
+    assert_eq!(rocm_det.telemetry.vram_free_mb, 22512);
+
+    let amd_smi_json = r#"[{
+        "gpu": 0,
+        "asic": { "market_name": "AMD Radeon RX 9070 XT" },
+        "usage": { "gfx_activity": { "value": 45, "unit": "%" } },
+        "mem_usage": { "free_vram": { "value": 15200, "unit": "MB" } }
+    }]"#;
+    let amd_det = GpuWorkerTelemetry::parse_amd_smi_json(amd_smi_json, 15).unwrap();
+    assert_eq!(amd_det.gpu_backend, "rocm");
+    assert_eq!(amd_det.gpu_name.as_deref(), Some("AMD Radeon RX 9070 XT"));
+    assert!(amd_det.telemetry.gpu && amd_det.telemetry.gpu_busy);
+    assert_eq!(amd_det.telemetry.vram_free_mb, 15200);
+
+    let win_vc = "\
+SudoMaker Virtual Display Adapter|0
+AMD Radeon(TM) Graphics|536870912
+AMD Radeon RX 9070 XT|4293918720
+";
+    let (win_name, win_mb) =
+        klaw_remote::sys::parse_windows_video_controller_lines(win_vc).unwrap();
+    assert_eq!(win_name, "AMD Radeon RX 9070 XT");
+    assert!(win_mb >= 4095);
+
+    let lspci_out = "\
+00:02.0 Host bridge: Advanced Micro Devices, Inc. [AMD] Device 14d8
+03:00.0 VGA compatible controller: Advanced Micro Devices, Inc. [AMD/ATI] Navi 48 [Radeon RX 9070 XT] (rev c0)
+";
+    assert_eq!(
+        klaw_remote::sys::parse_lspci_gpu_name(lspci_out).as_deref(),
+        Some("Advanced Micro Devices, Inc. [AMD/ATI] Navi 48 [Radeon RX 9070 XT]")
+    );
+
+    let (tot_j, idle_j) =
+        klaw_remote::sys::parse_proc_stat_cpu_line("cpu  1000 50 300 8000 100 0 20 0 0 0").unwrap();
+    assert_eq!(tot_j, 9470);
+    assert_eq!(idle_j, 8100);
 }

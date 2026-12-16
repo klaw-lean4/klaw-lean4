@@ -16,6 +16,7 @@ pub struct WorkerConnectConfig {
     pub audit_sample_bps: u32,
     pub gpu_enabled: bool,
     pub gpu_name: Option<String>,
+    pub gpu_backend: Option<String>,
     pub gpu_busy: Option<bool>,
     pub vram_free_mb: Option<u64>,
     pub cpu_pct: Option<f64>,
@@ -36,6 +37,7 @@ impl Default for WorkerConnectConfig {
             audit_sample_bps: 100,
             gpu_enabled: true,
             gpu_name: None,
+            gpu_backend: None,
             gpu_busy: None,
             vram_free_mb: None,
             cpu_pct: None,
@@ -146,6 +148,14 @@ pub fn parse_worker_toml(text: &str) -> Result<WorkerConnectConfig, String> {
             "gpu_name" => {
                 let s = unquote_toml_str(val)?;
                 cfg.gpu_name = if s.trim().is_empty() { None } else { Some(s) };
+            }
+            "gpu_backend" => {
+                let s = unquote_toml_str(val)?;
+                cfg.gpu_backend = if s.trim().is_empty() {
+                    None
+                } else {
+                    Some(s.trim().to_ascii_lowercase())
+                };
             }
             "gpu_busy" => {
                 cfg.gpu_busy = Some(
@@ -356,34 +366,73 @@ pub fn post_json(url: &str, endpoint: &str, payload: &serde_json::Value) -> Resu
 }
 
 pub fn build_heartbeat_payload(cfg: &WorkerConnectConfig) -> serde_json::Value {
-    let (gpu, gpu_busy, vram_free_mb) = if !cfg.gpu_enabled {
-        (false, false, 0)
+    let (gpu, gpu_busy, vram_free_mb, gpu_name, gpu_backend) = if !cfg.gpu_enabled {
+        (false, false, 0, None, "cpu".to_string())
     } else if cfg.gpu_busy.is_some() && cfg.vram_free_mb.is_some() {
+        let gname = cfg
+            .gpu_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let gbackend = cfg
+            .gpu_backend
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| "wgpu".to_string());
         (
             true,
             cfg.gpu_busy.unwrap_or(false),
             cfg.vram_free_mb.unwrap_or(0),
+            gname,
+            gbackend,
         )
     } else {
-        let probed = GpuWorkerTelemetry::probe_local(15);
-        (
-            true,
-            cfg.gpu_busy.unwrap_or(probed.gpu_busy),
-            cfg.vram_free_mb.unwrap_or(probed.vram_free_mb),
-        )
+        let probed = GpuWorkerTelemetry::probe_local_detailed(15);
+        let gpu_busy = cfg.gpu_busy.unwrap_or(probed.telemetry.gpu_busy);
+        let vram_free_mb = cfg.vram_free_mb.unwrap_or(probed.telemetry.vram_free_mb);
+        let gname = cfg
+            .gpu_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(probed.gpu_name);
+        let gpu = probed.telemetry.gpu || gname.is_some() || vram_free_mb > 0;
+        let gbackend = cfg
+            .gpu_backend
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| {
+                if gpu {
+                    if probed.gpu_backend == "cpu" {
+                        "wgpu".to_string()
+                    } else {
+                        probed.gpu_backend
+                    }
+                } else {
+                    "cpu".to_string()
+                }
+            });
+        (gpu, gpu_busy, vram_free_mb, gname, gbackend)
     };
 
     let free_disk_gb = cfg
         .free_disk_gb
         .unwrap_or_else(|| crate::sys::disk_free_gb(Path::new(".")));
-    let cpu_pct = cfg.cpu_pct.unwrap_or(0.0);
+    let cpu_pct = cfg.cpu_pct.unwrap_or_else(crate::sys::cpu_usage_pct);
 
     let mut obj = serde_json::json!({
         "worker_id": cfg.worker_id,
         "gpu": gpu,
+        "gpu_backend": gpu_backend,
         "gpu_busy": gpu_busy,
         "vram_free_mb": vram_free_mb,
-        "cpu_pct": cpu_pct,
+        "cpu_pct": (cpu_pct * 10.0).round() / 10.0,
         "free_disk_gb": (free_disk_gb * 10.0).round() / 10.0,
         "active_leases": cfg.active_leases,
         "completed_jobs": cfg.completed_jobs,
@@ -394,8 +443,8 @@ pub fn build_heartbeat_payload(cfg: &WorkerConnectConfig) -> serde_json::Value {
         "online": true,
     });
     if gpu {
-        if let Some(name) = cfg.gpu_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            obj["gpu_name"] = serde_json::Value::String(name.to_string());
+        if let Some(name) = gpu_name {
+            obj["gpu_name"] = serde_json::Value::String(name);
         }
     }
     obj
@@ -530,6 +579,15 @@ pub fn parse_worker_connect_args(args: &[String]) -> Result<(WorkerConnectConfig
                     None
                 } else {
                     Some(val.clone())
+                };
+                j += 2;
+            }
+            "--gpu-backend" => {
+                let val = args.get(j + 1).ok_or_else(|| "--gpu-backend 값이 필요합니다".to_string())?;
+                cfg.gpu_backend = if val.trim().is_empty() {
+                    None
+                } else {
+                    Some(val.trim().to_ascii_lowercase())
                 };
                 j += 2;
             }
@@ -714,6 +772,8 @@ allowed_job_kinds = ["gpu_earley_batch", "gpu_cyk_batch"]
             let parsed: serde_json::Value = serde_json::from_slice(body_bytes).unwrap();
             assert_eq!(parsed["worker_id"], "unit-test-worker");
             assert_eq!(parsed["gpu"], true);
+            assert_eq!(parsed["gpu_name"], "Test GPU");
+            assert_eq!(parsed["gpu_backend"], "cuda");
             assert_eq!(parsed["vram_free_mb"], 8192);
 
             let resp_body = r#"{"ok":true,"node":{"worker":"unit-test-worker","online":true}}"#;
@@ -730,6 +790,7 @@ allowed_job_kinds = ["gpu_earley_batch", "gpu_cyk_batch"]
             worker_id: "unit-test-worker".to_string(),
             gpu_enabled: true,
             gpu_name: Some("Test GPU".to_string()),
+            gpu_backend: Some("cuda".to_string()),
             gpu_busy: Some(false),
             vram_free_mb: Some(8192),
             cpu_pct: Some(10.0),

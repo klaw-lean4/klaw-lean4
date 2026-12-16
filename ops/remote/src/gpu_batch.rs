@@ -50,6 +50,53 @@ pub struct GpuWorkerTelemetry {
     pub vram_free_mb: u64,
 }
 
+/// 백엔드(`cuda` / `rocm` / `wgpu` / `cpu`) 및 GPU 모델명을 포함한 상세 로컬 프로브 결과.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalGpuProbe {
+    pub telemetry: GpuWorkerTelemetry,
+    pub gpu_name: Option<String>,
+    pub gpu_backend: String,
+}
+
+impl Default for LocalGpuProbe {
+    fn default() -> Self {
+        Self::cpu_only()
+    }
+}
+
+impl LocalGpuProbe {
+    pub fn cpu_only() -> Self {
+        Self {
+            telemetry: GpuWorkerTelemetry::cpu_only(),
+            gpu_name: None,
+            gpu_backend: "cpu".to_string(),
+        }
+    }
+}
+
+fn json_val_as_u64(v: &serde_json::Value) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    if let Some(f) = v.as_f64() {
+        if f >= 0.0 {
+            return Some(f.round() as u64);
+        }
+    }
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim().trim_end_matches('%').trim();
+        if let Ok(n) = trimmed.parse::<u64>() {
+            return Some(n);
+        }
+        if let Ok(f) = trimmed.parse::<f64>() {
+            if f >= 0.0 {
+                return Some(f.round() as u64);
+            }
+        }
+    }
+    None
+}
+
 impl GpuWorkerTelemetry {
     pub fn cpu_only() -> Self {
         Self {
@@ -107,25 +154,232 @@ impl GpuWorkerTelemetry {
         })
     }
 
-    /// 로컬 호스트의 NVIDIA CUDA(`nvidia-smi`) 또는 AMD ROCm(Linux `/sys/class/drm` sysfs) 상태를 자동 탐지한다.
-    pub fn probe_local(busy_threshold_pct: u64) -> Self {
+    /// `nvidia-smi --query-gpu=name,memory.free,utilization.gpu --format=csv,noheader,nounits` 출력을 파싱한다.
+    pub fn parse_nvidia_smi_detailed_csv(text: &str, busy_threshold_pct: u64) -> Option<LocalGpuProbe> {
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = line.rsplitn(3, ',').collect();
+            if parts.len() != 3 {
+                continue;
+            }
+            let util_pct: u64 = match parts[0].trim().parse() {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let vram_free_mb: u64 = match parts[1].trim().parse() {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let name = parts[2].trim();
+            let gpu_name = if name.is_empty() {
+                None
+            } else {
+                Some(name.to_string())
+            };
+            return Some(LocalGpuProbe {
+                telemetry: Self {
+                    gpu: true,
+                    gpu_busy: util_pct >= busy_threshold_pct,
+                    vram_free_mb,
+                },
+                gpu_name,
+                gpu_backend: "cuda".to_string(),
+            });
+        }
+        None
+    }
+
+    /// `rocm-smi --showproductname --showmeminfo vram --showuse --json` JSON 출력을 파싱한다.
+    pub fn parse_rocm_smi_json(text: &str, busy_threshold_pct: u64) -> Option<LocalGpuProbe> {
+        let val: serde_json::Value = serde_json::from_str(text).ok()?;
+        let obj = val.as_object()?;
+        for (card_key, card_val) in obj {
+            if !card_key.to_ascii_lowercase().starts_with("card") {
+                continue;
+            }
+            let Some(map) = card_val.as_object() else {
+                continue;
+            };
+            let total_bytes = map
+                .get("VRAM Total Memory (B)")
+                .and_then(json_val_as_u64)
+                .unwrap_or(0);
+            let used_bytes = map
+                .get("VRAM Total Used Memory (B)")
+                .and_then(json_val_as_u64)
+                .unwrap_or(0);
+            let vram_free_mb = if total_bytes > 0 {
+                total_bytes.saturating_sub(used_bytes) / (1024 * 1024)
+            } else {
+                map.get("VRAM Total Memory (MB)")
+                    .and_then(json_val_as_u64)
+                    .map(|tot| {
+                        let used = map
+                            .get("VRAM Total Used Memory (MB)")
+                            .and_then(json_val_as_u64)
+                            .unwrap_or(0);
+                        tot.saturating_sub(used)
+                    })
+                    .unwrap_or(0)
+            };
+            if total_bytes == 0 && vram_free_mb == 0 && !map.contains_key("GPU use (%)") {
+                continue;
+            }
+            let util_pct = map
+                .get("GPU use (%)")
+                .and_then(json_val_as_u64)
+                .unwrap_or(0);
+            let gpu_name = ["Card Series", "Card Model", "Product Name", "Market Name"]
+                .iter()
+                .find_map(|k| {
+                    map.get(*k)
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("N/A"))
+                        .map(str::to_string)
+                });
+            return Some(LocalGpuProbe {
+                telemetry: Self {
+                    gpu: true,
+                    gpu_busy: util_pct >= busy_threshold_pct,
+                    vram_free_mb,
+                },
+                gpu_name,
+                gpu_backend: "rocm".to_string(),
+            });
+        }
+        None
+    }
+
+    /// `amd-smi` JSON 출력(`amd-smi metric --mem-usage --usage --json` 또는 `amd-smi list --json`)을 파싱한다.
+    pub fn parse_amd_smi_json(text: &str, busy_threshold_pct: u64) -> Option<LocalGpuProbe> {
+        let val: serde_json::Value = serde_json::from_str(text).ok()?;
+        let items: Vec<&serde_json::Value> = if let Some(arr) = val.as_array() {
+            arr.iter().collect()
+        } else if let Some(arr) = val.get("gpu_data").and_then(|v| v.as_array()) {
+            arr.iter().collect()
+        } else {
+            vec![&val]
+        };
+        for item in items {
+            let Some(map) = item.as_object() else {
+                continue;
+            };
+            let gpu_name = map
+                .get("asic")
+                .and_then(|a| a.get("market_name").or_else(|| a.get("asic_name")))
+                .or_else(|| map.get("market_name"))
+                .or_else(|| map.get("product_name"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let util_pct = map
+                .get("usage")
+                .and_then(|u| {
+                    u.get("gfx_activity")
+                        .and_then(|g| g.get("value").or(Some(g)))
+                        .or_else(|| u.get("gfx_activity_pct"))
+                })
+                .and_then(json_val_as_u64)
+                .unwrap_or(0);
+            let vram_free_mb = if let Some(mem) = map.get("mem_usage") {
+                if let Some(free) = mem
+                    .get("free_vram")
+                    .and_then(|f| f.get("value").or(Some(f)))
+                    .and_then(json_val_as_u64)
+                {
+                    free
+                } else {
+                    let tot = mem
+                        .get("total_vram")
+                        .and_then(|f| f.get("value").or(Some(f)))
+                        .and_then(json_val_as_u64)
+                        .unwrap_or(0);
+                    let used = mem
+                        .get("used_vram")
+                        .and_then(|f| f.get("value").or(Some(f)))
+                        .and_then(json_val_as_u64)
+                        .unwrap_or(0);
+                    tot.saturating_sub(used)
+                }
+            } else {
+                0
+            };
+            if gpu_name.is_none() && vram_free_mb == 0 {
+                continue;
+            }
+            return Some(LocalGpuProbe {
+                telemetry: Self {
+                    gpu: true,
+                    gpu_busy: util_pct >= busy_threshold_pct,
+                    vram_free_mb,
+                },
+                gpu_name,
+                gpu_backend: "rocm".to_string(),
+            });
+        }
+        None
+    }
+
+    /// 로컬 호스트의 CUDA · ROCm · wgpu/OS GPU 어댑터를 순차 탐지해 백엔드·모델명·여유 VRAM·점유 여부를 반환한다.
+    pub fn probe_local_detailed(busy_threshold_pct: u64) -> LocalGpuProbe {
+        // 1) CUDA (nvidia-smi)
         if let Ok(out) = std::process::Command::new("nvidia-smi")
             .args([
-                "--query-gpu=utilization.gpu,memory.free",
+                "--query-gpu=name,memory.free,utilization.gpu",
                 "--format=csv,noheader,nounits",
             ])
             .output()
         {
             if out.status.success() {
-                if let Some(t) = Self::parse_nvidia_smi_csv(
+                if let Some(probe) = Self::parse_nvidia_smi_detailed_csv(
                     &String::from_utf8_lossy(&out.stdout),
                     busy_threshold_pct,
                 ) {
-                    return t;
+                    return probe;
                 }
             }
         }
 
+        // 2) ROCm (rocm-smi / amd-smi)
+        if let Ok(out) = std::process::Command::new("rocm-smi")
+            .args(["--showproductname", "--showmeminfo", "vram", "--showuse", "--json"])
+            .output()
+        {
+            if out.status.success() {
+                if let Some(mut probe) = Self::parse_rocm_smi_json(
+                    &String::from_utf8_lossy(&out.stdout),
+                    busy_threshold_pct,
+                ) {
+                    if probe.gpu_name.is_none() {
+                        probe.gpu_name = crate::sys::probe_os_gpu_adapter().map(|(n, _)| n);
+                    }
+                    return probe;
+                }
+            }
+        }
+        if let Ok(out) = std::process::Command::new("amd-smi")
+            .args(["metric", "--mem-usage", "--usage", "--json"])
+            .output()
+        {
+            if out.status.success() {
+                if let Some(mut probe) = Self::parse_amd_smi_json(
+                    &String::from_utf8_lossy(&out.stdout),
+                    busy_threshold_pct,
+                ) {
+                    if probe.gpu_name.is_none() {
+                        probe.gpu_name = crate::sys::probe_os_gpu_adapter().map(|(n, _)| n);
+                    }
+                    return probe;
+                }
+            }
+        }
+
+        // 3) Linux /sys/class/drm sysfs (ROCm / amdgpu / DRM)
         if let Ok(rd) = fs::read_dir("/sys/class/drm") {
             let mut cards: Vec<_> = rd.flatten().map(|e| e.path()).collect();
             cards.sort();
@@ -149,22 +403,69 @@ impl GpuWorkerTelemetry {
                     if let Some(t) =
                         Self::from_rocm_sysfs_values(tot, used, busy_pct, busy_threshold_pct)
                     {
-                        return t;
+                        let vendor = fs::read_to_string(dev.join("vendor"))
+                            .unwrap_or_default()
+                            .trim()
+                            .to_ascii_lowercase();
+                        let backend = if vendor == "0x1002" {
+                            "rocm"
+                        } else if vendor == "0x10de" {
+                            "cuda"
+                        } else {
+                            "wgpu"
+                        };
+                        let gpu_name = fs::read_to_string(dev.join("product_name"))
+                            .ok()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| crate::sys::probe_os_gpu_adapter().map(|(n, _)| n));
+                        return LocalGpuProbe {
+                            telemetry: t,
+                            gpu_name,
+                            gpu_backend: backend.to_string(),
+                        };
                     }
                 }
             }
         }
 
+        // 4) Windows HIP (`amdhip64_*.dll`) / CUDA (`nvcuda.dll`) FFI
         #[cfg(windows)]
-        if let Some((free_bytes, _total_bytes)) = crate::sys::probe_windows_hip_or_cuda_vram() {
-            return Self {
-                gpu: true,
-                gpu_busy: false,
-                vram_free_mb: free_bytes / (1024 * 1024),
+        if let Some(native) = crate::sys::probe_windows_hip_or_cuda_detailed() {
+            let mut gpu_name = native.name.filter(|s| !s.is_empty() && !s.starts_with("gfx"));
+            if gpu_name.is_none() {
+                gpu_name = crate::sys::probe_os_gpu_adapter().map(|(n, _)| n);
+            }
+            return LocalGpuProbe {
+                telemetry: Self {
+                    gpu: true,
+                    gpu_busy: false,
+                    vram_free_mb: native.free_bytes / (1024 * 1024),
+                },
+                gpu_name,
+                gpu_backend: native.backend.to_string(),
             };
         }
 
-        Self::cpu_only()
+        // 5) wgpu / OS 어댑터 폴백 (Windows Win32_VideoController / Linux lspci)
+        if let Some((name, vram_mb)) = crate::sys::probe_os_gpu_adapter() {
+            return LocalGpuProbe {
+                telemetry: Self {
+                    gpu: true,
+                    gpu_busy: false,
+                    vram_free_mb: vram_mb,
+                },
+                gpu_name: Some(name),
+                gpu_backend: "wgpu".to_string(),
+            };
+        }
+
+        LocalGpuProbe::cpu_only()
+    }
+
+    /// 로컬 호스트의 GPU 상태(`GpuWorkerTelemetry`)를 자동 탐지한다.
+    pub fn probe_local(busy_threshold_pct: u64) -> Self {
+        Self::probe_local_detailed(busy_threshold_pct).telemetry
     }
 }
 

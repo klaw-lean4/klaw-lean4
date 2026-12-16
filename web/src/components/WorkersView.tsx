@@ -704,8 +704,8 @@ export function WorkersView() {
                   <Activity className="w-3.5 h-3.5 text-cyan-400" />
                   {node.gpu
                     ? node.gpu_busy
-                      ? "GPU 점유중"
-                      : `${node.gpu_name ? `${node.gpu_name} · ` : ""}VRAM ${node.vram_free_mb} MB`
+                      ? `GPU 점유중${node.gpu_backend ? ` (${node.gpu_backend.toUpperCase()})` : ""}`
+                      : `${node.gpu_backend ? `[${node.gpu_backend.toUpperCase()}] ` : ""}${node.gpu_name ? `${node.gpu_name} · ` : ""}VRAM ${node.vram_free_mb} MB`
                     : "CPU 전용"}
                 </div>
                 <div className="flex items-center gap-1.5">

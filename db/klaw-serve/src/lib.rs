@@ -630,6 +630,8 @@ pub struct PortalWorkerNode {
     pub gpu: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_backend: Option<String>,
     pub gpu_busy: bool,
     pub vram_free_mb: u64,
     pub active_leases: u64,
@@ -1110,6 +1112,12 @@ pub fn handle_request_with_body(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            let explicit_gpu_backend = payload
+                .get("gpu_backend")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase());
             let (gpu, gpu_name) = match payload.get("gpu") {
                 Some(serde_json::Value::Bool(b)) => (*b, explicit_gpu_name),
                 Some(serde_json::Value::String(s)) => {
@@ -1121,6 +1129,7 @@ pub fn handle_request_with_body(
                 }
                 _ => (gpu_busy || vram_free_mb > 0 || explicit_gpu_name.is_some(), explicit_gpu_name),
             };
+            let gpu_backend = explicit_gpu_backend.or_else(|| if !gpu { Some("cpu".to_string()) } else { None });
             let cpu_pct = payload
                 .get("cpu_pct")
                 .or_else(|| payload.get("cpu"))
@@ -1156,6 +1165,7 @@ pub fn handle_request_with_body(
                 free_disk_gb,
                 gpu,
                 gpu_name,
+                gpu_backend,
                 gpu_busy,
                 vram_free_mb,
                 active_leases,
@@ -1819,6 +1829,7 @@ fn load_coordinator_state_into(
                     free_disk_gb: 0.0,
                     gpu: w.get("gpu").and_then(|v| v.as_bool()).unwrap_or(false),
                     gpu_name: None,
+                    gpu_backend: None,
                     gpu_busy: w.get("gpu_busy").and_then(|v| v.as_bool()).unwrap_or(false),
                     vram_free_mb: w.get("vram_free_mb").and_then(|v| v.as_u64()).unwrap_or(0),
                     active_leases: leased_by.get(alias).copied().unwrap_or(0),
@@ -1855,6 +1866,7 @@ fn load_coordinator_state_into(
                     free_disk_gb: 0.0,
                     gpu: w.get("gpu").and_then(|v| v.as_bool()).unwrap_or(false),
                     gpu_name: None,
+                    gpu_backend: None,
                     gpu_busy: w.get("gpu_busy").and_then(|v| v.as_bool()).unwrap_or(false),
                     vram_free_mb: w.get("vram_free_mb").and_then(|v| v.as_u64()).unwrap_or(0),
                     active_leases: w.get("leases").and_then(|v| v.as_u64()).unwrap_or(0),
@@ -2383,6 +2395,8 @@ mod tests {
         let hb_body = br#"{
             "worker_id": "gpu-win-node-01",
             "gpu": true,
+            "gpu_name": "AMD Radeon RX 9070 XT",
+            "gpu_backend": "rocm",
             "gpu_busy": true,
             "vram_free_mb": 6144,
             "cpu_pct": 22.5,
@@ -2420,6 +2434,8 @@ mod tests {
         let gpu_node = nodes.iter().find(|n| n["worker_id"] == "gpu-win-node-01").unwrap();
         assert_eq!(gpu_node["worker"], "gpu-win-node-01");
         assert_eq!(gpu_node["gpu"], true);
+        assert_eq!(gpu_node["gpu_name"], "AMD Radeon RX 9070 XT");
+        assert_eq!(gpu_node["gpu_backend"], "rocm");
         assert_eq!(gpu_node["gpu_busy"], true);
         assert_eq!(gpu_node["vram_free_mb"], 6144);
         assert_eq!(gpu_node["completed_jobs"], 14);
