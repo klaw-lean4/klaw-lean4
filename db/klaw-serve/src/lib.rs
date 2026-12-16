@@ -918,6 +918,7 @@ impl HttpResponse {
     pub fn reason_phrase(&self) -> &'static str {
         match self.status {
             200 => "OK",
+            204 => "No Content",
             400 => "Bad Request",
             404 => "Not Found",
             405 => "Method Not Allowed",
@@ -1240,11 +1241,12 @@ pub fn handle_request(state: &ServeState, method: &str, raw_target: &str) -> Htt
     }
 
     if norm_path == "/v1/workers" {
+        let jobs = state.portal_jobs.lock().unwrap().clone();
         return HttpResponse::json(
             200,
             &json!({
                 "nodes": [],
-                "jobs": [],
+                "jobs": jobs,
                 "audit_sample_bps": 100,
                 "determinism_failures": 0
             }),
@@ -1252,8 +1254,17 @@ pub fn handle_request(state: &ServeState, method: &str, raw_target: &str) -> Htt
     }
 
     if norm_path == "/v1/reviews" {
-        let empty: Vec<serde_json::Value> = Vec::new();
-        return HttpResponse::json(200, &empty);
+        let law_filter = query.get("law_id").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let reviews = state.portal_reviews.lock().unwrap();
+        let filtered: Vec<serde_json::Value> = reviews
+            .iter()
+            .filter(|r| match &law_filter {
+                Some(id) => r.get("law_id").and_then(|x| x.as_str()) == Some(id.as_str()),
+                None => true,
+            })
+            .cloned()
+            .collect();
+        return HttpResponse::json(200, &filtered);
     }
 
     HttpResponse::err(404, "not_found", format!("알 수 없는 경로: {norm_path}"))
