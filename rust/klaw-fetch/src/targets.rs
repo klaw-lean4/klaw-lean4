@@ -11,6 +11,10 @@ pub enum Tier {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SerialSpec {
     Tag(&'static str),
+    TagWithEff {
+        tag: &'static str,
+        eff_tag: &'static str,
+    },
     Composite(&'static [&'static str]),
     UrlParam { tag: &'static str, param: &'static str },
 }
@@ -643,7 +647,10 @@ pub const TARGETS: &[TargetSpec] = &[
         mode: TargetMode::ListAndBody,
         list_extra_params: &[("nw", "3")],
         item_tag: "law",
-        serial_spec: SerialSpec::Tag("법령일련번호"),
+        serial_spec: SerialSpec::TagWithEff {
+            tag: "법령일련번호",
+            eff_tag: "시행일자",
+        },
         id_tags: &["법령ID"],
         name_tags: &["법령명한글"],
         kind_tags: &["법령구분명"],
@@ -669,7 +676,10 @@ pub const TARGETS: &[TargetSpec] = &[
         mode: TargetMode::ListAndBody,
         list_extra_params: &[("nw", "2")],
         item_tag: "law",
-        serial_spec: SerialSpec::Tag("법령일련번호"),
+        serial_spec: SerialSpec::TagWithEff {
+            tag: "법령일련번호",
+            eff_tag: "시행일자",
+        },
         id_tags: &["법령ID"],
         name_tags: &["법령명한글"],
         kind_tags: &["법령구분명"],
@@ -1012,7 +1022,10 @@ pub const TARGETS: &[TargetSpec] = &[
         mode: TargetMode::ListAndBody,
         list_extra_params: &[("nw", "1")],
         item_tag: "law",
-        serial_spec: SerialSpec::Tag("법령일련번호"),
+        serial_spec: SerialSpec::TagWithEff {
+            tag: "법령일련번호",
+            eff_tag: "시행일자",
+        },
         id_tags: &["법령ID"],
         name_tags: &["법령명한글"],
         kind_tags: &["법령구분명"],

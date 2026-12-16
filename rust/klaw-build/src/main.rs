@@ -2900,6 +2900,7 @@ fn edition_rank_parts(
     let mst = Path::new(file)
         .file_stem()
         .and_then(|s| s.to_str())
+        .and_then(|s| s.split('_').next())
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
     (is_raw, in_effect, eff, prom_s, mst, file.to_string())

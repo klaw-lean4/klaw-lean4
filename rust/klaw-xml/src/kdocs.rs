@@ -1532,7 +1532,10 @@ fn parse_statute_doc(doc: &str, path: &str) -> Result<Option<Law>, String> {
     let prefix = doc.to_ascii_uppercase();
     if doc == "eflaw_history" {
         law.id = format!("{prefix}_{stem}");
-    } else if doc == "eflaw_upcoming" && !stem.is_empty() && stem != law.id {
+    } else if matches!(doc, "eflaw_upcoming" | "eflaw_current")
+        && !stem.is_empty()
+        && stem != law.id
+    {
         let orig = law.id.clone();
         law.id = format!("{prefix}_{orig}_{stem}");
     } else {
@@ -2563,6 +2566,16 @@ mod tests {
         assert_ne!(law_a.id, law_b.id);
         assert_eq!(law_a.id, "EFLAW_UPCOMING_001234_270001");
         assert_eq!(law_b.id, "EFLAW_UPCOMING_001234_270002");
+
+        // 동일 MST 의 다중 시행일({mst}_{efYd}.xml) 파일도 eflaw 3종 모두 고유 ID 를 유지한다 (#525)
+        let up_c = dir.join("270001_20270101.xml");
+        let up_d = dir.join("270001_20270701.xml");
+        std::fs::write(&up_c, up_xml_a).unwrap();
+        std::fs::write(&up_d, up_xml_b).unwrap();
+        let cur_c = parse_doc_xml(up_c.to_str().unwrap(), "eflaw_current").unwrap().unwrap();
+        let cur_d = parse_doc_xml(up_d.to_str().unwrap(), "eflaw_current").unwrap().unwrap();
+        assert_eq!(cur_c.id, "EFLAW_CURRENT_001234_270001_20270101");
+        assert_eq!(cur_d.id, "EFLAW_CURRENT_001234_270001_20270701");
 
         // *CgmExpc: 회신일 누락 시 <등록일시> 기반 reg_date 추출 및 빈 본문 emptyBody 집계 (#493)
         let cgm_p = dir.join("mojCgmExpc_reg.xml");
