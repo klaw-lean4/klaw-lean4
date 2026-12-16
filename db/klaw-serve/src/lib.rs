@@ -1912,14 +1912,29 @@ pub struct LawSearchEntry {
     pub kind_lc: String,
 }
 
-/// `KLAW_SERVE_GRAPH_BACKING` 해석. 미설정·알 수 없는 값은 기본 `view`(로드맵 N2).
+/// `KLAW_SERVE_GRAPH_BACKING` 해석. 미설정·빈 값·`auto` 는 기본 `view`(로드맵 N2).
 ///
 /// `view` 는 `klaw.graph` 바이트 한 벌만 상주시키고 파싱된 문자열·CSR/CSC 배열을 만들지 않는다.
-fn graph_backing_mode_from_env() -> GraphBackingMode {
-    std::env::var("KLAW_SERVE_GRAPH_BACKING")
-        .ok()
-        .and_then(|v| GraphBackingMode::parse(&v))
-        .unwrap_or(GraphBackingMode::View)
+/// 알 수 없는 값은 조용히 무시하지 않고 기동 오류로 낸다. 오타가 "항상 기본값"으로 숨으면
+/// 지표만 보고는 설정이 먹었는지 알 수 없다.
+fn graph_backing_mode_from_env() -> Result<GraphBackingMode, String> {
+    resolve_backing_env(std::env::var("KLAW_SERVE_GRAPH_BACKING").ok().as_deref())
+}
+
+/// [`graph_backing_mode_from_env`] 의 순수 부분(환경변수 없이 시험한다).
+fn resolve_backing_env(value: Option<&str>) -> Result<GraphBackingMode, String> {
+    match value {
+        None => Ok(GraphBackingMode::View),
+        Some(v) => {
+            let t = v.trim();
+            if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+                return Ok(GraphBackingMode::View);
+            }
+            GraphBackingMode::parse(t).ok_or_else(|| {
+                format!("KLAW_SERVE_GRAPH_BACKING 값이 올바르지 않습니다: {v} (view|owned)")
+            })
+        }
+    }
 }
 
 /// 요청한 그래프 백킹으로 스토어를 열고, 실패하면 다른 백킹으로 폴백한다.
@@ -2040,7 +2055,10 @@ impl ServeState {
         coordinator_state_path: Option<PathBuf>,
         requested_backing: Option<GraphBackingMode>,
     ) -> Result<Self, String> {
-        let requested_mode = requested_backing.unwrap_or_else(graph_backing_mode_from_env);
+        let requested_mode = match requested_backing {
+            Some(m) => m,
+            None => graph_backing_mode_from_env()?,
+        };
         let (manifest, graph, backing_fallback) = open_graph_with_fallback(
             requested_mode,
             || open_store_backing(store_dir, GraphBackingMode::View),
@@ -5047,11 +5065,17 @@ mod tests {
 
     #[test]
     fn graph_backing_env_value_and_fallback_switch_are_recorded_honestly() {
-        // 환경변수 해석: 미설정·알 수 없는 값은 기본 view.
-        assert_eq!(graph_backing_mode_from_env(), GraphBackingMode::View);
+        // 환경변수 해석: 미설정은 기본 view, 알 수 없는 값은 기동 오류.
+        assert_eq!(graph_backing_mode_from_env().unwrap(), GraphBackingMode::View);
         assert_eq!(GraphBackingMode::parse("view"), Some(GraphBackingMode::View));
         assert_eq!(GraphBackingMode::parse("owned"), Some(GraphBackingMode::Owned));
         assert_eq!(GraphBackingMode::parse("nope"), None);
+        assert_eq!(resolve_backing_env(None).unwrap(), GraphBackingMode::View);
+        assert_eq!(resolve_backing_env(Some(" auto ")).unwrap(), GraphBackingMode::View);
+        assert_eq!(resolve_backing_env(Some("view")).unwrap(), GraphBackingMode::View);
+        assert_eq!(resolve_backing_env(Some("OWNED")).unwrap(), GraphBackingMode::Owned);
+        let err = resolve_backing_env(Some("mmap")).unwrap_err();
+        assert!(err.contains("view|owned"), "{err}");
 
         let manifest = StoreManifest {
             version: 1,
