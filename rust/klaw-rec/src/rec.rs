@@ -1274,7 +1274,6 @@ mod tests {
             "같은 영 제10조",
             "이 영 제10조",
             "시행규칙 제2조",
-            "규칙 제2조",
             "시행령 제10조에 따라",
             "같은 법 시행령 제10조에 따라",
             "이 법 제11조에 따라",
@@ -1284,9 +1283,11 @@ mod tests {
         ] {
             assert!(local_basis(&[t.to_string()], 5, org), "조례 근거로 받아야 함: {t}");
         }
-        // 조례 안의 내부 조 인용은 국가 법령 근거가 아니다.
-        assert!(!local_basis(&["제10조".into()], 5, org));
-        assert!(!local_basis(&["제10조에 따라".into()], 5, org));
+        // 조례 안의 내부 조 인용 및 단독 '규칙'/'이 규칙' 인용(하위 자치규칙·자체 규칙 참조)은 상위 국가 법령 근거가 아니다.
+        for t in ["제10조", "제10조에 따라", "규칙 제2조", "규칙에 따라", "이 규칙 제5조", "같은 규칙 제5조", "이 규칙에서 정하는 바에 따라"] {
+            assert!(!local_basis(&[t.to_string()], 5, org), "조례 상위 근거로 오인하면 안 됨: {t}");
+            assert!(!local_basis(&[t.to_string()], 6, "서울특별시"), "규칙 자체·단독 규칙 인용을 상위 근거로 오인하면 안 됨: {t}");
+        }
         // 규칙은 조례 인용을 근거로 받는다(앞말이 붙은 꼴 포함). 조례에는 조례 인용이 근거가 아니다.
         for t in ["조례 제5조", "이 조례 제5조", "같은 조례 제5조", "조례 제5조에 따라"] {
             assert!(local_basis(&[t.to_string()], 6, "서울특별시"), "규칙의 조례 근거로 받아야 함: {t}");
@@ -1302,6 +1303,10 @@ mod tests {
         let rows = vec![ob_row(2000, 1, "주민", None, vec!["시행령 ⟦R0⟧에 따라"], vec![], vec!["제10조"])];
         let recs = law_records(&law, &rows, &ctx, None).unwrap();
         assert!(recs.typing.is_empty(), "시행령 근거 인용이 local_basis 에서 빠지면 typing 오탐");
+        // front: '시행규칙 제2조에 따라' -> refs ['규칙 제2조'], args ['시행 ⟦R0⟧에 따라'] -> unref 문맥 복원으로 근거 인정
+        let rows = vec![ob_row(2000, 1, "주민", None, vec!["시행 ⟦R0⟧에 따라"], vec![], vec!["규칙 제2조"])];
+        let recs = law_records(&law, &rows, &ctx, None).unwrap();
+        assert!(recs.typing.is_empty(), "시행규칙 문맥 복원 근거 인용이 local_basis 에서 빠지면 typing 오탐");
         // 같은 조례 안의 내부 인용('제10조')만 있으면 국가 법령 근거가 아니다.
         let rows = vec![ob_row(2000, 1, "주민", None, vec!["⟦R0⟧에 따라"], vec![], vec!["제10조"])];
         let recs = law_records(&law, &rows, &ctx, None).unwrap();
@@ -1320,6 +1325,10 @@ mod tests {
         let rows = vec![ob_row(2000, 1, "주민", None, vec!["조례 ⟦R0⟧에 따라"], vec![], vec!["제5조"])];
         let recs = law_records(&rule, &rows, &rctx, None).unwrap();
         assert!(recs.typing.is_empty(), "규칙의 조례 근거 인용이 local_basis 에서 빠지면 typing 오탐");
+        // 규칙(6)에서 '이 규칙 제5조'·'이 규칙에 따라' 같은 자체 인용은 상위 법령 근거가 아니다.
+        let rows = vec![ob_row(2000, 1, "주민", None, vec!["⟦R0⟧에 따라"], vec![], vec!["이 규칙 제5조"])];
+        let recs = law_records(&rule, &rows, &rctx, None).unwrap();
+        assert_eq!(recs.typing.len(), 1, "규칙 자체 인용('이 규칙 제5조')을 상위 근거로 오인해 typing 을 놓치면 안 됨");
     }
 
     #[test]

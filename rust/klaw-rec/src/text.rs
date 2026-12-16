@@ -124,7 +124,7 @@ pub fn rx() -> &'static Rx {
         local_addr_official_in: PyRe::new(r"위원|공무원|공무직|직원|위촉된|사무보조|인계|대리하는자|대리자|담당자|결재자|감사반|공용차량"),
         local_addr_benef_in: PyRe::new(r"받고자|받으려|받은|받는|신청|응시|위탁|수탁|하고자하는|하려는"),
         local_hortatory: PyRe::new(concat!(r"노력하여야|노력해야|힘써야|협조하여야|협조해야|협력하여야|협력해야|이바지하여야|참여하여야|", r"적극(?:적으로|적인)?\s|최대한")),
-        local_ref_law: PyRe::anchored(r"^\s*(?:「(?P<n>[^」]+)」|(?:(?:같은|이)\s?)?(?:법|영|규칙)\s*(?:제|에)|(?:(?:같은|이)\s?(?:법\s*)?)?(?:시행\s?령|시행\s?규칙)\s*(?:제|에))"),
+        local_ref_law: PyRe::anchored(r"^\s*(?:「(?P<n>[^」]+)」|(?:(?:같은|이)\s?)?(?:법|영)\s*(?:제|에)|(?:(?:같은|이)\s?(?:법\s*)?)?(?:시행\s?령|시행\s?규칙)\s*(?:제|에))"),
         local_ref_ord: PyRe::anchored(r"^\s*(?:조례|이\s?조례|같은\s?조례)\s*제"),
         local_strip: PyRe::new(r"[\s⟨⟩]"),
         local_quote: PyRe::new(r"「([^」]+)」"),
