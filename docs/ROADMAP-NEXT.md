@@ -28,9 +28,11 @@
 | Phase 5C 압축 천장·포맷 방어 | 완료(측정·거부 경로), v2 쓰기 전환은 의존성 게이트 대기 | PR #572 |
 | Phase 5D psql 풀 강화 | 완료(사전 기동·데드라인·세션 초기화·지표) | PR #572 |
 | Phase 5E 통합 검증·관측 | 1차 완료(SSE 상한/누수, claim·result 회계, 5B/5C/5D 지표) | PR #574 |
-| Phase 5E 남은 항목 | CI 웜 캐시·`gate_cache` 적중률 실측(N4) | 아래 N4 — 프론트엔드 뷰포트 자동화는 N5에서 로컬 검증 완료(CI job 후속) |
+| Phase 5E 남은 항목 | CI 웜 캐시·`gate_cache` 적중률 실측 완료(N4) — 웜 0/8, 같은 갈래 재실행만 적중 | 아래 N4 |
 | `klaw-serve` 조회 경로 | 최단경로가 요청마다 전 그래프 간선을 복제·정렬 → N1에서 제거 | 아래 N1 |
 | `klaw-serve` 규범 적재 | 60만 건 515MB 상주 → 지연 적재 139MB(-73%) | 아래 N3 |
+| `klaw-serve` 규범 색인 | 세대 아티팩트 `norms.v{N}.idx` 로 기동 스캔 3.0초 → 16ms | 아래 N3 후속 |
+| 그래프 백킹 `mmap` | `memmap2` 승인·구현(선택). 기동 RSS view 134MB → mmap 117MB, 익명 21.6MB → 0.7MB | 아래 N7 |
 | SSE 상한·누수 | 100회 연결·강제 종료 뒤 FD·스레드 증가 0, 슬롯 0 복귀 | 아래 N6 |
 
 ## 슬라이스
@@ -150,7 +152,104 @@
 - 남은 개선 후보(후속): 세대 적재 때 `law_id -> offset` 색인 파일을 함께 쓰면 기동
   색인 훑기(2.7~3.6초)를 없앨 수 있다. 포맷·매니페스트 계약 변경이라 별도 슬라이스다.
 
-### N4. CI 웜 캐시·`gate_cache` 적중률 실측 자동화
+### N3-후속. 규범 `law_id -> offset` 색인 아티팩트(`norms.v{N}.idx`) — ✅ 완료
+
+- 대상: `rust/klaw-store/src/norms_idx.rs`(새 모듈), `norms.rs`, `ingest.rs`, `manifest.rs`,
+  `db/klaw-serve/src/lib.rs`
+- 문제: 지연 적재기(`NormStore::open`)가 기동마다 세대 규범 파일(실코퍼스 166MB·60만 줄)을
+  한 번 훑어 `law_id -> [(offset, len)]` 색인을 만든다. N3 측정에서 이 훑기가 **2.7~3.6초**였다.
+- 작업:
+  - 세대 적재기가 규범 줄을 쓸 때 같은 오프셋으로 색인을 함께 쓴다(`KLWN` v1:
+    64B 헤더 + 법령 항목 16B×N + 문자열 풀 + 스팬 12B×문서). 헤더가 규범 파일
+    길이와 SHA-256 을 고정하므로 다른 세대 파일에 갖다 붙이면 걸린다.
+  - 매니페스트에 `norms_idx_file`·`norms_idx_sha256`(serde default)을 더하고
+    `verify_store_artifacts` 가 해시·길이·문서 수를 규범 파일과 대조한다. 색인이 없는
+    옛 세대는 그대로 열린다(하위 호환).
+  - `NormStore::open_indexed(path, idx, 기대_sha, limits)`: 색인이 있으면 읽어 들이고,
+    없거나 손상·길이 불일치·다른 세대 해시면 **스캔으로 되돌아가며 사유를 남긴다**
+    (`index_source() == scan`, `index_note()`). 무성 통과 없음.
+  - `klaw-serve`: `KLAW_SERVE_NORMS_INDEX=on|auto(기본)|off`. 지표는
+    `/v1/metrics/summary` 의 `norms.index`·`norms.index_note` 와 `/metrics` 의
+    `klaw_serve_norms_index_info{source="artifact|scan"}`.
+- 결과 (2026-12-17, 합성 코퍼스 `laws=60,000 / arts=994,106 / norms=600,000`,
+  규범 파일 165,905,754바이트, `klaw.graph` 20,873,207바이트, release, 새 프로세스):
+  - **색인 열기 16.4ms vs 파일 스캔 3.00초**(같은 프로세스 안에서 잰 값, 중앙값 3회)
+    → **약 183배**, 스캔 시간의 0.55%만 쓴다.
+  - 기동 전체(`ServeState`, 스토어 SHA-256 검증 포함) 중앙값: 색인 9.58초 vs 스캔 11.29초
+    (Δ 약 1.7초). 표본 3개씩이라 변동이 크고(8.3~14.2초), 지배 항은 여전히 스토어
+    아티팩트 SHA-256 검증(8~9초)이다.
+  - 기동 `VmRSS`: 색인 133.6MB vs 스캔 139.4MB — 색인 맵(law_id 문자열 + 스팬)이 **+6MB**.
+    시간 1.7초를 메모리 6MB로 바꾼 셈이다.
+  - 동치: 같은 스토어에서 `norms_index=on/off` 두 상태를 띄워 24개 법령의
+    `/v1/laws/{id}/articles` 본문과 `/v1/pipeline/status` 를 바이트 비교(전부 동일),
+    `klaw-store` 수준에서도 색인 경로와 스캔 경로의 전 법령 레코드 비교. 색인 파일을
+    자르거나 다른 세대 색인을 주면 스캔으로 되돌아가고 값은 그대로다.
+- 남은 것: 규범 파일 자체의 SHA-256 검증(스토어 열기)이 기동의 8~9초를 차지한다.
+  세대별 1회 검증 뒤 지문을 남기는 슬라이스가 그 다음 후보다.
+
+### N4. CI 웜 캐시·`gate_cache` 적중률 실측 자동화 — ✅ 완료
+
+- 대상: 새 `scripts/ci_timing.py`, `scripts/lake_gate.sh`(계측), `tests/test_check_gate.sh`
+- 작업:
+  - `scripts/ci_timing.py`: 최근 `check` 워크플로 실행을 `gh api` 로 모아 `check`·
+    `kernel-replay`·`db` job 시간, Rust(`Swatinem/rust-cache`)·Lean(`actions/cache`)
+    캐시 복원 여부, `check.sh` 단계 분해, `gate_cache` hit/miss/off 개수를 표로 낸다.
+    `--json`(기계 판독), `--selftest`(네트워크 없이 파서·요약·표 검증), job 로그는
+    `target/ci_timing_cache` 에 실행별로 캐시한다.
+  - `scripts/lake_gate.sh`: 캐시 판정을 `GATE_CACHE hit|miss|off <해시12자> (<프로젝트>)`
+    한 줄로 남긴다. 이 줄이 없던 동안에는 적중·미스가 로그에서 구분되지 않았다.
+  - `tests/test_check_gate.sh`: 캐시 시험에서 `miss → hit → (무효화) miss` 세 줄이 실제로
+    찍히는지 함께 본다. 줄이 사라지면 변이 시험이 실패한다.
+- 측정 1 (계측 전, 2026-12-16, `python3 scripts/ci_timing.py --limit 8`):
+
+  | 실행 | 갈래 | check | kernel-replay | db | Rust 캐시 | Lean 캐시 | gate_cache |
+  |---|---|---|---|---|---|---|---|
+  | 49887512535 | dev/test-sse-stress | 8m17s | 2m21s | 4m42s | 콜드 | 콜드 | 계측 전 |
+  | 49883958093 | dev/fix-xml-heading-body-loss | 8m50s | 111s | – | 콜드 | n/a | 계측 전 |
+  | 49883418131 | dev/fix-591-tools-exit-codes | 10m29s | 2m04s | – | 콜드 | n/a | 계측 전 |
+  | 49883379894 | dev/fix-586-junyong-mok | 12m04s | 106s | – | 콜드 | n/a | 계측 전 |
+  | 49883346897 | dev/fix-581-parse-truncation | 8m18s | 2m01s | – | 콜드 | n/a | 계측 전 |
+  | 49882573937 | dev/perf-serve-norms-lazy | 9m01s | 116s | 5m18s | 콜드 | 콜드 | 계측 전 |
+  | 49882317854 | dev/perf-serve-norms-lazy | 11m45s | 2m05s | 4m01s | 콜드 | 콜드 | 계측 전 |
+  | 49882266812 | dev/test-web-viewport | 8m39s | 2m02s | 3m59s | 콜드 | 콜드 | 계측 전 |
+
+  - **웜 0 / 콜드 8**(Rust·Lean 모두). `check` 중앙값 8m50s(8m17s~12m04s),
+    `kernel-replay` 중앙값 약 2m, `db` 4~5m. `n/a` 는 이 스택 밖(옛 워크플로) 갈래다.
+  - `check` 안의 시간 분해(8회 중앙값): 4단계 Rust 워크스페이스 빌드·시험 **268s**,
+    6d 게이트 변이 시험 52s, 6c 검사 모듈 견본 33s, 6be 공소시효 견본 32s,
+    5단계 Lean 커널 빌드·감사 20s. 즉 **Lean 캐시보다 Rust 4단계가 지배**한다.
+
+- 측정 2 (계측 뒤, 같은 스크립트 `--limit 6`): 이 PR 의 같은 갈래 재실행이 캐시를 되살렸다.
+
+  | 실행 | 갈래 | check | kernel-replay | db | Rust 캐시 | Lean 캐시 | gate_cache |
+  |---|---|---|---|---|---|---|---|
+  | 49892409969 | dev/perf-ci-timing(2회차) | 8m52s | 2m16s | 2m44s | 웜 | **웜(exact)** | **1/0** |
+  | 49890384624 | dev/perf-ci-timing(1회차) | 8m48s | 98s | 5m20s | 콜드 | 콜드 | 0/0 |
+
+  - `gate_cache` 적중률 **100%**(hit 1 · miss 0 · 끔 25 — 끔은 분모에서 뺀다).
+    적중은 **같은 갈래를 다시 돌릴 때만** 일어난다(캐시 범위가 `refs/pull/N/merge`).
+  - 그런데 캐시가 다 맞은 2회차가 1회차보다 빠르지 않았다(8m52s vs 8m48s).
+    Lean 커널 단계가 `check` 의 20초뿐이라 캐시 이득이 잡음에 묻힌다. **다음 최적화 대상은
+    캐시가 아니라 4단계(Rust 시험) 자체다.**
+
+- 원인 증거 (`gh api repos/klaw-lean4/klaw-lean4/actions/caches`, 2026-12-16):
+  - 캐시 47개 합계 **11.18GB** — 저장소 한도(10GB)를 넘어 오래된 것부터 밀려난다.
+  - 갈래: `refs/pull/606/merge` 1.96GB, `refs/pull/595/merge` 1.96GB,
+    `refs/pull/593/merge` 1.96GB, `refs/pull/577/merge` 1.96GB, 나머지 PR 갈래 0.2~0.5GB,
+    `refs/heads/develop` 0.11GB 하나. `refs/heads/main`·`refs/heads/dev/feat-db-gpu-engine`
+    에는 Lean 캐시가 없다.
+  - `Linux-lean-<해시>`(4.9MB)가 **PR 갈래 4개에 같은 키로 따로** 저장돼 있다(재사용 없는 중복).
+  - PR 실행은 같은 PR 갈래나 **기본 갈래**의 캐시만 복원할 수 있다. 한 번 쓰고 지우는 작업
+    갈래마다 콜드 스타트인 이유다.
+- 다음 최적화 제안 (워크플로 파일 권한이 없어 이 PR 에서는 붙이지 못했다):
+  1. 캐시 총량을 10GB 아래로: `cache elan toolchains`(툴체인 772MB × PR 갈래)를 빼고
+     `elan toolchain install` 만 쓰거나 PR 갈래에서는 저장하지 않는다(`save-if`).
+     Rust 캐시는 `check` 326MB + `db` 641MB + 소형 3개로 PR 하나당 약 1.3GB다.
+  2. 기본 갈래에 웜 캐시를 만든다: `ci.yml` 의 `push` 갈래가 `main` 이므로, 10GB 예산 안에서
+     Lean/Rust 캐시가 살아 있으면 PR 실행이 `restore-keys: Linux-lean-` 로 받는다.
+  3. 4단계 Rust 빌드·시험(중앙값 268s)을 쪼갠다: 워크스페이스 시험을 `db` job 과 겹치지 않게
+     나누고 `-j` 를 올린다. 캐시보다 이쪽 이득이 크다.
+- 종료 조건 충족: 같은 스크립트로 두 번 재서 표가 나옴 ✓, 첫 측정값 #528 코멘트 ✓
 
 - 대상: `.github/workflows/ci.yml`, `scripts/lake_gate.sh`, 새 `scripts/ci_timing.py`
 - 작업: 최근 PR 실행의 `check`/`kernel-replay` job 시간을 GitHub API로 모아
@@ -212,9 +311,55 @@
     `sse_underflows=0`. (101 = 워밍업 1회 + 스트레스 100회)
   - `BENCH528 {"bench":"sse_stress_100",...}` 한 줄로 같은 값을 남긴다.
 
-### N7. 의존성 결정 게이트 대기 항목 (사람 승인)
+### N7. `memmap2` 그래프 백킹 — ✅ 구현 완료(선택 백킹), 기본은 `view` 유지
 
-- `memmap2`: N2의 뷰 백킹 위에서 총 RSS·콜드 페이지 폴트 비교표가 나온 뒤 결정.
+- 결정: 사용자 승인(2026-12-17). 로드맵의 게이트(`memmap2`)를 통과해 의존성에 넣었다.
+- 대상: `rust/klaw-store/src/graph.rs`(`GraphBacking::Mmap`, `KlawGraphView::from_file_mmap`),
+  `manifest.rs`(`GraphBackingMode::Mmap`, `open_graph_mmap`), `db/klaw-serve/src/lib.rs`
+  (폴백 경로·측정)
+- 작업:
+  - `GraphBacking::Mmap(Arc<Mmap>)`. 조회 코드는 여전히 `as_bytes()` 슬라이스만 쓰므로
+    레이아웃 검증·조회 경로를 그대로 재사용한다.
+  - `open_graph_mmap` 은 매핑 뒤 **매핑한 바이트에 그대로 SHA-256 검증**과 매니페스트 개수
+    대조를 한다(검증을 건너뛰는 경로 없음). 150MB 를 힙 버퍼로 읽지 않는다.
+  - `KLAW_SERVE_GRAPH_BACKING=mmap|view|owned`(기본은 지금까지와 같은 `view`).
+    mmap 열기 실패(빈 파일·매핑 불가 파일시스템·손상)는 `owned` 로 폴백하고
+    `graph.backing_fallback`·`klaw_serve_graph_backing_fallback{requested="mmap"}` 에 남는다.
+  - `Cargo.lock` 에 `memmap2 0.9.12` 고정, `cargo build --offline` 확인.
+- 결과 (2026-12-17, N3 측정과 같은 합성 코퍼스 `laws=60,000 / edges=199,999 /
+  arts=994,106 / norms=600,000`, `klaw.graph` 20.9MB, release, 새 프로세스, 같은 명령 2회):
+
+  | 측정 | owned | view(힙) | mmap |
+  |---|---|---|---|
+  | 그래프만 열기 `open` | 93ms → 630ms | 251ms → 645ms | 373ms → 755ms |
+  | 그래프만 `VmRSS` | 38.0MB | 25.2MB | 25.3MB |
+  | 그래프만 `RssAnon` | 34.3MB | 21.6MB | **0.75MB** |
+  | 그래프만 `RssFile` | 3.6MB | 3.6MB | **24.5MB** |
+  | 전체 기동 `open` | 9.34s → 12.69s | 6.26s → 13.38s | 10.26s → 12.61s |
+  | 전체 기동 `VmRSS` | 146.2MB | 133.8MB | **116.9MB** |
+  | 매핑+레이아웃 검증만(해시 제외) | – | 7~19ms(힙 파싱) | **10.8ms** |
+
+  (화살표는 2회 측정. `open` 은 이 환경에서 페이지 캐시·CPU 경합으로 2배까지 흔들린다.)
+  - **익명 메모리**: 그래프 몫이 21.6MB → 0.75MB 로 줄고 그만큼이 파일 백킹(회수 가능)으로
+    옮겨간다. 총 `VmRSS` 는 그래프만 볼 때 거의 같지만, 메모리 압력에서 커널이 회수할 수 있는
+    몫이 커진다(힙 버퍼는 회수 불가).
+  - **전체 기동 `VmRSS`**: owned 146.2MB → mmap 116.9MB(**-20.0%**), view 133.8MB → 116.9MB(-12.6%).
+  - **콜드 오픈 < 50ms 는 달성하지 못했다.** 매핑+레이아웃 검증은 10.8ms 지만, 기동 경로가
+    그래프·규범·역색인 **전체 SHA-256 검증**을 하므로 이 코퍼스에서 8~9초가 걸린다.
+    `-40%` 도 스토어 전체 기준으로는 -20% 다(규범 색인 맵·법령 매니페스트·검색 인덱스 몫).
+  - 안전성: 잘린 파일·매직 손상·빈 파일은 열 때 거부한다. 세대 파일을 다른 파일로
+    **교체(rename)** 해도 이미 열린 매핑은 이전 세대를 그대로 준다(시험으로 고정).
+    매핑한 파일을 제자리에서 자르는 것은 저장소 경로에 없고, 그 경우 SIGBUS 가 되므로
+    "세대 파일은 불변" 계약을 코드 주석·시험·이 절에 적어 둔다.
+- 남은 것:
+  1. 기본 백킹을 `view` → `mmap` 으로 올리는 것은 실코퍼스(그래프 149MB) A/B 뒤에 정한다.
+     이번 측정은 20.9MB 그래프라 파일 백킹 이득이 작게 나온다.
+  2. `<50ms` 목표는 스토어 SHA-256 검증을 세대별 1회로 줄이는 슬라이스(검증 지문)가 있어야
+     가능하다. mmap 만으로는 닿지 않는다.
+
+### N8. 의존성 결정 게이트 대기 항목 (사람 승인)
+
+- `memmap2`: ✅ 승인·구현 완료(위 N7). 기본 백킹 전환만 실코퍼스 A/B 뒤에 정한다.
 - `zstd`: CAS 아카이브부터 `.tar.zst` 이중 읽기, 그 다음 쓰기 전환.
 - `postgres` 네이티브 풀: psql 풀 p95가 5ms 예산을 넘을 때만.
 - 각 항목은 `docs/ROADMAP-528.md`의 결정 게이트 형식으로 PR 본문에 적는다.
@@ -224,7 +369,8 @@
 1. N1 ✅ → N2 ✅ → N3 ✅ : 같은 파일을 만지므로
    순서대로 하고, 각 슬라이스 뒤에 측정을 남긴다.
 2. N4·N5·N6은 서로 독립이라 언제든 병렬로 할 수 있다.
-3. N7은 N2의 측정표가 있어야 판단할 수 있다.
+3. N7 ✅ (사용자 승인 → 구현). 기본 백킹 전환은 실코퍼스 A/B 뒤에 정하고,
+   나머지 의존성 게이트(N8)는 그대로 사람 승인을 기다린다.
 
 ## 침묵 버그 주의 지점
 

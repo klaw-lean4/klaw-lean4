@@ -7,7 +7,7 @@
 use klaw_query::{dot_fold, load_abbreviations_if_present, load_jsonl_vec};
 use klaw_store::graph::{EdgeKind, GraphStore};
 use klaw_store::ingest::{StoredConflict, StoredNorm};
-use klaw_store::norms::{NormCacheLimits, NormLoadMode, NormStore};
+use klaw_store::norms::{NormCacheLimits, NormIndexSource, NormLoadMode, NormStore};
 use klaw_store::manifest::{
     open_store_backing, GraphBackingMode, LawManifestRow, StoreManifest,
 };
@@ -1599,6 +1599,10 @@ pub struct Observability {
     pub graph_laws: u64,
     /// 규범 적재 방식(`lazy`/`eager`)과 캐시 상태.
     pub norms_mode: &'static str,
+    /// 규범 색인을 만든 경로(`artifact`|`scan`|`eager`). N3 후속 지표.
+    pub norms_index: &'static str,
+    /// 세대 색인을 쓰지 못한 사유(정상이면 `null`).
+    pub norms_index_note: Option<String>,
     pub norms_total: u64,
     pub norms_cached_laws: u64,
     pub norms_cache_bytes: u64,
@@ -1675,6 +1679,8 @@ impl Observability {
             },
             "norms": {
                 "mode": self.norms_mode,
+                "index": self.norms_index,
+                "index_note": self.norms_index_note,
                 "total": self.norms_total,
                 "cached_laws": self.norms_cached_laws,
                 "cache_bytes": self.norms_cache_bytes
@@ -1851,6 +1857,16 @@ impl Observability {
         );
         let _ = writeln!(out, "# TYPE klaw_serve_norms_mode_info gauge");
         let _ = writeln!(out, "klaw_serve_norms_mode_info{{mode=\"{}\"}} 1", self.norms_mode);
+        let _ = writeln!(
+            out,
+            "# HELP klaw_serve_norms_index_info How the law_id->offset index was built (N3 follow-up: generation artifact or file scan)."
+        );
+        let _ = writeln!(out, "# TYPE klaw_serve_norms_index_info gauge");
+        let _ = writeln!(
+            out,
+            "klaw_serve_norms_index_info{{source=\"{}\"}} 1",
+            self.norms_index
+        );
         gauge(out, "klaw_serve_norms_total", "Norm records in the current generation.", self.norms_total as f64);
         gauge(out, "klaw_serve_norms_cache_laws", "Law units currently held by the norm cache.", self.norms_cached_laws as f64);
         gauge(out, "klaw_serve_norms_cache_bytes", "Approximate bytes held by the norm cache.", self.norms_cache_bytes as f64);
@@ -1972,6 +1988,25 @@ impl NormBacking {
         }
     }
 
+    /// 규범 색인을 만든 경로(`artifact`|`scan`|`eager`).
+    pub fn index_source(&self) -> &'static str {
+        match self {
+            Self::Eager(_) => "eager",
+            Self::Lazy(s) => match s.index_source() {
+                NormIndexSource::Artifact => "artifact",
+                NormIndexSource::Scan => "scan",
+            },
+        }
+    }
+
+    /// 세대 색인을 쓰지 못한 사유.
+    pub fn index_note(&self) -> Option<&str> {
+        match self {
+            Self::Eager(_) => None,
+            Self::Lazy(s) => s.index_note(),
+        }
+    }
+
     /// 한 법령의 규범. 없으면 `None`, 읽기·파싱 실패는 `Err`.
     pub fn get_law(&self, law_id: &str) -> Result<Option<Arc<Vec<StoredNorm>>>, String> {
         match self {
@@ -2020,8 +2055,32 @@ fn norms_cache_limits_from_env() -> NormCacheLimits {
     }
 }
 
+/// `KLAW_SERVE_NORMS_INDEX` 해석. 미설정·빈 값·`on`/`auto` 는 세대 색인을 쓰고, `off` 는 스캔한다.
+fn resolve_norms_index_env(value: Option<&str>) -> Result<bool, String> {
+    match value {
+        None => Ok(true),
+        Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" | "on" | "1" | "true" | "yes" => Ok(true),
+            "off" | "0" | "false" | "no" | "scan" => Ok(false),
+            _ => Err(format!(
+                "KLAW_SERVE_NORMS_INDEX 값이 올바르지 않습니다: {v} (on|off)"
+            )),
+        },
+    }
+}
+
+fn norms_index_from_env() -> Result<bool, String> {
+    resolve_norms_index_env(std::env::var("KLAW_SERVE_NORMS_INDEX").ok().as_deref())
+}
+
 /// 규범 파일을 모드에 맞게 적재한다.
-fn load_norms(store_dir: &Path, manifest: &StoreManifest, mode: NormLoadMode, limits: NormCacheLimits) -> Result<NormBacking, String> {
+fn load_norms(
+    store_dir: &Path,
+    manifest: &StoreManifest,
+    mode: NormLoadMode,
+    limits: NormCacheLimits,
+    use_index: bool,
+) -> Result<NormBacking, String> {
     let Some(nf) = manifest.norms_file.as_ref() else {
         return Ok(NormBacking::Eager(EagerNorms {
             by_law: BTreeMap::new(),
@@ -2042,7 +2101,19 @@ fn load_norms(store_dir: &Path, manifest: &StoreManifest, mode: NormLoadMode, li
     };
     match mode {
         NormLoadMode::Lazy => {
-            let store = NormStore::open(&path, limits)?;
+            // 세대 색인(`norms.v{N}.idx`)이 있으면 그것으로 열고, 없거나 쓸 수 없으면
+            // NormStore 가 규범 파일 스캔으로 되돌아간다.
+            let idx_path = if use_index {
+                manifest.norms_idx_file.as_ref().map(|f| store_dir.join(f))
+            } else {
+                None
+            };
+            let store = NormStore::open_indexed(
+                &path,
+                idx_path.as_deref(),
+                manifest.norms_sha256.as_deref(),
+                limits,
+            )?;
             check_count(store.total_count())?;
             Ok(NormBacking::Lazy(store))
         }
@@ -2106,7 +2177,7 @@ fn resolve_backing_env(value: Option<&str>) -> Result<GraphBackingMode, String> 
                 return Ok(GraphBackingMode::View);
             }
             GraphBackingMode::parse(t).ok_or_else(|| {
-                format!("KLAW_SERVE_GRAPH_BACKING 값이 올바르지 않습니다: {v} (view|owned)")
+                format!("KLAW_SERVE_GRAPH_BACKING 값이 올바르지 않습니다: {v} (view|owned|mmap)")
             })
         }
     }
@@ -2117,14 +2188,16 @@ fn resolve_backing_env(value: Option<&str>) -> Result<GraphBackingMode, String> 
 /// 돌려주는 폴백 사유는 "요청한 백킹을 열지 못했다"는 사실과 그 이유를 담는다. 실제 백킹
 /// 종류는 연 스토어에서 읽으므로 지표(`klaw_serve_graph_backing_info`)와 로그가 어긋나지
 /// 않는다. 두 백킹 모두 실패하면 요청 백킹과 폴백의 오류를 함께 낸다.
-fn open_graph_with_fallback<V, O>(
+fn open_graph_with_fallback<V, O, M>(
     requested: GraphBackingMode,
     mut open_view: V,
     mut open_owned: O,
+    mut open_mmap: M,
 ) -> Result<(StoreManifest, GraphStore, Option<String>), String>
 where
     V: FnMut() -> Result<(StoreManifest, GraphStore), String>,
     O: FnMut() -> Result<(StoreManifest, GraphStore), String>,
+    M: FnMut() -> Result<(StoreManifest, GraphStore), String>,
 {
     match requested {
         GraphBackingMode::View => match open_view() {
@@ -2141,6 +2214,21 @@ where
             },
         },
         GraphBackingMode::Owned => open_owned().map(|(m, g)| (m, g, None)),
+        // mmap 이 실패하면(매핑 불가 파일시스템·빈 파일·손상) 소유 그래프로 폴백한다.
+        // 폴백 사실과 사유는 `graph.backing_fallback` 지표와 기동 로그에 남는다.
+        GraphBackingMode::Mmap => match open_mmap() {
+            Ok((m, g)) => Ok((m, g, None)),
+            Err(mmap_err) => match open_owned() {
+                Ok((m, g)) => Ok((
+                    m,
+                    g,
+                    Some(format!("mmap 백킹 열기 실패로 owned 폴백: {mmap_err}")),
+                )),
+                Err(owned_err) => Err(format!(
+                    "mmap 백킹 열기 실패: {mmap_err}; owned 폴백도 실패: {owned_err}"
+                )),
+            },
+        },
     }
 }
 
@@ -2156,6 +2244,8 @@ pub struct ServeLoadOptions {
     pub norms_mode: Option<NormLoadMode>,
     /// `KLAW_SERVE_NORMS_CACHE_LAWS` / `KLAW_SERVE_NORMS_CACHE_MB`.
     pub norms_cache: Option<NormCacheLimits>,
+    /// `KLAW_SERVE_NORMS_INDEX` (`on`|`auto` 기본, `off` 는 세대 색인을 쓰지 않는다).
+    pub norms_index: Option<bool>,
 }
 
 pub struct ServeState {
@@ -2275,6 +2365,7 @@ impl ServeState {
             graph_backing,
             norms_mode,
             norms_cache,
+            norms_index,
         } = opts;
         let requested_mode = match graph_backing {
             Some(m) => m,
@@ -2284,6 +2375,7 @@ impl ServeState {
             requested_mode,
             || open_store_backing(store_dir, GraphBackingMode::View),
             || open_store_backing(store_dir, GraphBackingMode::Owned),
+            || open_store_backing(store_dir, GraphBackingMode::Mmap),
         )?;
         let graph_backing_kind = graph.kind();
         let rows: Vec<LawManifestRow> =
@@ -2299,6 +2391,10 @@ impl ServeState {
             }
         }
 
+        let norms_index_use = match norms_index {
+            Some(v) => v,
+            None => norms_index_from_env()?,
+        };
         let norms = load_norms(
             store_dir,
             &manifest,
@@ -2307,6 +2403,7 @@ impl ServeState {
                 None => norms_mode_from_env()?,
             },
             norms_cache.unwrap_or_else(norms_cache_limits_from_env),
+            norms_index_use,
         )?;
 
         let raw_conflicts: Vec<StoredConflict> = match &manifest.conflicts_file {
@@ -2575,6 +2672,8 @@ impl ServeState {
             graph_backing_fallback: self.graph_backing_fallback.is_some(),
             graph_laws: self.graph.laws_len() as u64,
             norms_mode: self.norms.mode(),
+            norms_index: self.norms.index_source(),
+            norms_index_note: self.norms.index_note().map(|s| s.to_string()),
             norms_total: self.norms.total_count() as u64,
             norms_cached_laws: norms_cached.0 as u64,
             norms_cache_bytes: norms_cached.1 as u64,
@@ -5036,6 +5135,32 @@ mod tests {
         None
     }
 
+    /// `/proc/self/status` 의 `VmRSS`·`RssAnon`·`RssFile`(바이트). mmap 백킹은 파일 페이지라
+    /// 총 RSS 는 비슷해도 익명 메모리가 줄어드는 것을 보여야 한다.
+    fn proc_rss_split() -> (Option<u64>, Option<u64>, Option<u64>) {
+        let mut total = None;
+        let mut anon = None;
+        let mut file = None;
+        let Ok(status) = fs::read_to_string("/proc/self/status") else {
+            return (None, None, None);
+        };
+        for line in status.lines() {
+            let pick = |prefix: &str| -> Option<u64> {
+                line.strip_prefix(prefix)
+                    .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse().ok())
+                    .map(|kb: u64| kb * 1024)
+            };
+            if line.starts_with("VmRSS:") {
+                total = pick("VmRSS:");
+            } else if line.starts_with("RssAnon:") {
+                anon = pick("RssAnon:");
+            } else if line.starts_with("RssFile:") {
+                file = pick("RssFile:");
+            }
+        }
+        (total, anon, file)
+    }
+
     /// 페이지 캐시에서 파일을 밀어낸다(가능한 경우). 콜드 오픈 측정에 쓴다.
     #[cfg(unix)]
     fn evict_file_cache(path: &Path) -> i32 {
@@ -5102,7 +5227,7 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let mut measured: BTreeMap<(String, String), serde_json::Value> = BTreeMap::new();
         for measure in ["graph", "full"] {
-            for mode in ["owned", "view"] {
+            for mode in ["owned", "view", "mmap"] {
                 let evict_rc = evict_file_cache(&graph_path);
                 let child = std::process::Command::new(&exe)
                     .args([
@@ -5163,6 +5288,12 @@ mod tests {
         let full_view_rss = measured[&("full".to_string(), "view".to_string())]["rss_after_bytes"]
             .as_u64()
             .unwrap_or(0);
+        let graph_mmap_rss = measured[&("graph".to_string(), "mmap".to_string())]["rss_after_bytes"]
+            .as_u64()
+            .unwrap_or(0);
+        let full_mmap_rss = measured[&("full".to_string(), "mmap".to_string())]["rss_after_bytes"]
+            .as_u64()
+            .unwrap_or(0);
         println!(
             "BENCH528 {}",
             json!({
@@ -5177,12 +5308,16 @@ mod tests {
                 "graph_only": {
                     "owned": measured[&("graph".to_string(), "owned".to_string())],
                     "view": measured[&("graph".to_string(), "view".to_string())],
+                    "mmap": measured[&("graph".to_string(), "mmap".to_string())],
                     "rss_reduction_pct": pct(graph_owned_rss, graph_view_rss),
+                    "mmap_rss_reduction_pct": pct(graph_owned_rss, graph_mmap_rss),
                 },
                 "full_startup": {
                     "owned": measured[&("full".to_string(), "owned".to_string())],
                     "view": measured[&("full".to_string(), "view".to_string())],
+                    "mmap": measured[&("full".to_string(), "mmap".to_string())],
                     "rss_reduction_pct": pct(full_owned_rss, full_view_rss),
+                    "mmap_rss_reduction_pct": pct(full_owned_rss, full_mmap_rss),
                 },
             })
         );
@@ -5203,6 +5338,7 @@ mod tests {
             .expect("KLAW_BENCH_STORE_DIR 가 필요합니다");
         let mode = match mode_env.as_str() {
             "owned" => GraphBackingMode::Owned,
+            "mmap" => GraphBackingMode::Mmap,
             _ => GraphBackingMode::View,
         };
         let measure = std::env::var("KLAW_BENCH_MEASURE").unwrap_or_else(|_| "full".into());
@@ -5219,9 +5355,13 @@ mod tests {
                 GraphBackingMode::Owned => {
                     GraphStore::owned(klaw_store::manifest::open_graph_owned(&store, &manifest).unwrap())
                 }
+                GraphBackingMode::Mmap => {
+                    GraphStore::view(klaw_store::manifest::open_graph_mmap(&store, &manifest).unwrap())
+                }
             };
             let open_us = started.elapsed().as_micros();
             let rss_after = proc_rss_bytes();
+            let (_, rss_anon_after, rss_file_after) = proc_rss_split();
             let kind = opened.backing_detail();
             let (laws_len, arts_len, edges) =
                 (opened.laws_len(), opened.arts_len(), opened.edge_count());
@@ -5241,6 +5381,11 @@ mod tests {
             let g = KlawGraph::from_bytes(&raw).unwrap();
             let owned_parse_us = t.elapsed().as_micros();
             drop(g);
+            // mmap 경로를 해시 검증 없이(매핑+레이아웃 검증만) 재어, 검증 비용과 매핑 비용을 가른다.
+            let t = Instant::now();
+            let mv = klaw_store::graph::KlawGraphView::from_file_mmap(&path).unwrap();
+            let mmap_open_nohash_us = t.elapsed().as_micros();
+            drop(mv);
             let parts = Some((warm_read_us, view_parse_us, owned_parse_us));
             println!(
                 "BENCH528_CHILD {}",
@@ -5250,12 +5395,15 @@ mod tests {
                     "open_us": open_us,
                     "rss_before_bytes": rss_before,
                     "rss_after_bytes": rss_after,
+                    "rss_anon_after_bytes": rss_anon_after,
+                    "rss_file_after_bytes": rss_file_after,
                     "laws": laws_len,
                     "arts": arts_len,
                     "edges": edges,
                     "warm_read_us": parts.map(|p| p.0),
                     "view_parse_us": parts.map(|p| p.1),
                     "owned_parse_us": parts.map(|p| p.2),
+                    "mmap_open_nohash_us": mmap_open_nohash_us,
                 })
             );
             return;
@@ -5349,6 +5497,8 @@ mod tests {
             norms_count: 3,
             norms_search_idx_file: None,
             norms_search_idx_sha256: None,
+            norms_idx_file: None,
+            norms_idx_sha256: None,
             conflicts_file: None,
             conflicts_sha256: None,
             conflicts_count: 0,
@@ -5359,14 +5509,14 @@ mod tests {
             ingest_fingerprint: None,
         };
         for mode in [NormLoadMode::Lazy, NormLoadMode::Eager] {
-            let err = load_norms(&dir, &m, mode, NormCacheLimits::default()).unwrap_err();
+            let err = load_norms(&dir, &m, mode, NormCacheLimits::default(), true).unwrap_err();
             assert!(err.contains("불일치"), "{mode:?}: {err}");
         }
         // 개수가 맞으면 두 모드 모두 열린다.
         let mut ok = m.clone();
         ok.norms_count = 2;
         for mode in [NormLoadMode::Lazy, NormLoadMode::Eager] {
-            let backing = load_norms(&dir, &ok, mode, NormCacheLimits::default()).unwrap();
+            let backing = load_norms(&dir, &ok, mode, NormCacheLimits::default(), true).unwrap();
             assert_eq!(backing.total_count(), 2);
             assert_eq!(backing.get_law("law:001").unwrap().unwrap().len(), 2);
         }
@@ -5447,6 +5597,89 @@ mod tests {
         let prom = lazy.build_prometheus();
         assert!(prom.contains("klaw_serve_norms_mode_info{mode=\"lazy\"} 1"));
         assert!(prom.contains(&format!("klaw_serve_norms_total {}", lazy.norms.total_count())));
+    }
+
+    /// N3 후속: 세대 색인 아티팩트로 연 상태와 파일 스캔으로 연 상태의 응답이 같고,
+    /// 지표가 실제 경로(`artifact`/`scan`)를 가리켜야 한다.
+    #[test]
+    fn norms_index_artifact_matches_scan_and_is_reported() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_serve_n3_index_{}_{}",
+            std::process::id(),
+            now_unix_secs_f64().to_bits()
+        ));
+        let _cleanup = TempCleanup(dir.clone());
+        write_synthetic_build_out(&dir.join("build"), 24, 120, 600, 0x51d);
+        let store = dir.join("store");
+        ingest_build_dir(&dir.join("build"), &store, Some("2026-12-17")).unwrap();
+        let manifest = klaw_store::manifest::load_current_manifest(&store).unwrap();
+        assert!(
+            manifest.norms_idx_file.is_some(),
+            "세대 적재가 law_id->offset 색인을 쓰지 않았다"
+        );
+
+        let load = |use_index: bool| {
+            ServeState::load_with_serve_options(
+                &store,
+                None,
+                None,
+                ServeLoadOptions {
+                    norms_mode: Some(NormLoadMode::Lazy),
+                    norms_index: Some(use_index),
+                    ..ServeLoadOptions::default()
+                },
+            )
+            .unwrap()
+        };
+        let with_idx = load(true);
+        let without = load(false);
+        let idx_json = with_idx.build_observability().to_json();
+        let scan_json = without.build_observability().to_json();
+        assert_eq!(idx_json["norms"]["index"], "artifact");
+        assert_eq!(scan_json["norms"]["index"], "scan");
+        assert_eq!(idx_json["norms"]["total"], manifest.norms_count as u64);
+        assert_eq!(idx_json["norms"]["total"], scan_json["norms"]["total"]);
+        let prom = with_idx.build_prometheus();
+        assert!(
+            prom.contains("klaw_serve_norms_index_info{source=\"artifact\"} 1"),
+            "{prom}"
+        );
+        assert!(without
+            .build_prometheus()
+            .contains("klaw_serve_norms_index_info{source=\"scan\"} 1"));
+
+        // 같은 스토어에서 색인 경로·스캔 경로의 조문 응답이 바이트 단위로 같다.
+        assert_eq!(
+            handle_request(&with_idx, "GET", "/v1/pipeline/status").body,
+            handle_request(&without, "GET", "/v1/pipeline/status").body
+        );
+        let mut compared = 0usize;
+        for i in 0..with_idx.graph.laws_len() {
+            let lid = with_idx.graph.law(i).unwrap().law_id.to_string();
+            let path = format!("/v1/laws/{}/articles", url_encode(&lid));
+            let a = handle_request(&with_idx, "GET", &path);
+            let b = handle_request(&without, "GET", &path);
+            assert_eq!(a.status, 200, "{lid} 상태 {}", a.status);
+            assert_eq!(a.body, b.body, "{lid} 조문 본문이 색인 경로와 스캔 경로에서 다르다");
+            compared += 1;
+        }
+        assert!(compared >= 20, "비교한 법령이 너무 적다: {compared}");
+
+        // 색인 파일을 지우면 다음 기동은 스캔으로 되돌아간다(하위 호환).
+        let idx_name = manifest.norms_idx_file.clone().unwrap();
+        fs::remove_file(store.join(&idx_name)).unwrap();
+        // 현재 세대 매니페스트가 색인을 가리키므로 스토어 검증은 실패하지만(파일 누락),
+        // 적재기 수준에서는 색인 없이도 같은 값을 준다.
+        let norms_path = store.join(manifest.norms_file.as_ref().unwrap());
+        let fallback = klaw_store::norms::NormStore::open_indexed(
+            &norms_path,
+            Some(&store.join(&idx_name)),
+            manifest.norms_sha256.as_deref(),
+            NormCacheLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(fallback.index_source().as_str(), "scan");
+        assert_eq!(fallback.total_count(), manifest.norms_count);
     }
 
     /// N3: 지연 적재 캐시는 세대 파일에 고정된다. 새 세대를 커밋해도 이전 상태는 이전 값을 준다.
@@ -5592,7 +5825,11 @@ mod tests {
             .unwrap_or(0);
         let exe = std::env::current_exe().unwrap();
         let mut measured: BTreeMap<String, serde_json::Value> = BTreeMap::new();
-        for mode in ["eager", "lazy"] {
+        // `lazy-scan` 은 세대 색인 아티팩트를 쓰지 않고 파일을 훑는 경로다(N3 후속 A/B).
+        // 두 lazy 경로는 페이지 캐시·CPU 경합에 흔들리므로 번갈아 3회씩 재고 중앙값을 쓴다.
+        let mut samples: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
+        for mode in ["eager", "lazy", "lazy-scan", "lazy", "lazy-scan", "lazy", "lazy-scan"] {
+            let use_index = if mode == "lazy-scan" { "0" } else { "1" };
             let child = std::process::Command::new(&exe)
                 .args([
                     "--ignored",
@@ -5603,6 +5840,7 @@ mod tests {
                 ])
                 .env("KLAW_BENCH_STORE_DIR", &dir)
                 .env("KLAW_BENCH_NORMS_MODE", mode)
+                .env("KLAW_BENCH_NORMS_INDEX", use_index)
                 .env("KLAW_BENCH_ARTICLE_LAWS", article_laws.to_string())
                 .output()
                 .unwrap();
@@ -5621,10 +5859,42 @@ mod tests {
                     )
                 });
             assert!(child.status.success(), "{mode} 자식 측정 실패: {}", child.status);
-            measured.insert(mode.to_string(), out);
+            measured.insert(mode.to_string(), out.clone());
+            samples.entry(mode.to_string()).or_default().push(out);
         }
+        let median_us = |mode: &str, field: &str| -> u64 {
+            let mut vals: Vec<u64> = samples
+                .get(mode)
+                .map(|v| v.iter().filter_map(|o| o[field].as_u64()).collect())
+                .unwrap_or_default();
+            vals.sort_unstable();
+            if vals.is_empty() {
+                0
+            } else {
+                vals[vals.len() / 2]
+            }
+        };
+        let summary = |mode: &str| {
+            json!({
+                "runs": samples.get(mode).cloned().unwrap_or_default(),
+                "open_us_median": median_us(mode, "open_us"),
+                "store_open_us_median": median_us(mode, "store_open_us"),
+                "norms_index_us_median": median_us(mode, "norms_index_us"),
+                "norms_scan_us_median": median_us(mode, "norms_scan_us"),
+                "norms_eager_parse_us_median": median_us(mode, "norms_eager_parse_us"),
+                "rss_after_bytes_median": median_us(mode, "rss_after_bytes"),
+                "index_source": measured[mode]["norms_index_source"].clone(),
+            })
+        };
+        let idx_us = median_us("lazy", "norms_index_us");
+        let scan_us = median_us("lazy", "norms_scan_us");
+        let index_speedup = if idx_us == 0 {
+            0.0
+        } else {
+            ((scan_us as f64 / idx_us as f64) * 100.0).round() / 100.0
+        };
         let eager_rss = measured["eager"]["rss_after_bytes"].as_u64().unwrap_or(0);
-        let lazy_rss = measured["lazy"]["rss_after_bytes"].as_u64().unwrap_or(0);
+        let lazy_rss = median_us("lazy", "rss_after_bytes");
         let pct = if eager_rss == 0 {
             0.0
         } else {
@@ -5641,7 +5911,9 @@ mod tests {
                 "article_laws_measured": article_laws,
                 "requested_scale": {"laws": laws, "refs": refs, "norms": norms},
                 "eager": measured["eager"],
-                "lazy": measured["lazy"],
+                "lazy": summary("lazy"),
+                "lazy_scan": summary("lazy-scan"),
+                "index_open_speedup": index_speedup,
                 "rss_reduction_pct": pct,
             })
         );
@@ -5664,6 +5936,8 @@ mod tests {
         } else {
             NormLoadMode::Lazy
         };
+        // 세대 색인 아티팩트 사용 여부(`lazy-scan` 은 끈다).
+        let use_index = std::env::var("KLAW_BENCH_NORMS_INDEX").ok().as_deref() != Some("0");
         let article_laws = env_usize("KLAW_BENCH_ARTICLE_LAWS", 200);
         let rss_before = proc_rss_bytes();
         let started = Instant::now();
@@ -5677,6 +5951,7 @@ mod tests {
                     max_laws: 1024,
                     max_bytes: 256 * 1024 * 1024,
                 }),
+                norms_index: Some(use_index),
                 ..ServeLoadOptions::default()
             },
         )
@@ -5696,6 +5971,19 @@ mod tests {
             .as_ref()
             .map(|f| store.join(f))
             .unwrap();
+        let idx_path = m_probe.norms_idx_file.as_ref().map(|f| store.join(f));
+        let t = Instant::now();
+        let indexed = klaw_store::norms::NormStore::open_indexed(
+            &norms_path,
+            idx_path.as_deref(),
+            m_probe.norms_sha256.as_deref(),
+            NormCacheLimits::default(),
+        )
+        .unwrap();
+        let norms_index_us = t.elapsed().as_micros();
+        let norms_index_source = indexed.index_source().as_str();
+        assert_eq!(indexed.total_count(), norms_total);
+        drop(indexed);
         let t = Instant::now();
         let scan = klaw_store::norms::NormStore::open(&norms_path, NormCacheLimits::default()).unwrap();
         let norms_scan_us = t.elapsed().as_micros();
@@ -5754,6 +6042,9 @@ mod tests {
                 "rss_after_bytes": rss_after,
                 "norms_total": norms_total,
                 "store_open_us": store_open_us,
+                "norms_index_source": state.norms.index_source(),
+                "norms_index_us": norms_index_us,
+                "norms_index_artifact": norms_index_source,
                 "norms_scan_us": norms_scan_us,
                 "norms_eager_parse_us": norms_eager_us,
                 "cache_laws_after_load": cache_laws_after_load,
@@ -5781,8 +6072,11 @@ mod tests {
         assert_eq!(resolve_backing_env(Some(" auto ")).unwrap(), GraphBackingMode::View);
         assert_eq!(resolve_backing_env(Some("view")).unwrap(), GraphBackingMode::View);
         assert_eq!(resolve_backing_env(Some("OWNED")).unwrap(), GraphBackingMode::Owned);
-        let err = resolve_backing_env(Some("mmap")).unwrap_err();
-        assert!(err.contains("view|owned"), "{err}");
+        // N7: mmap 백킹도 환경변수로 고를 수 있다.
+        assert_eq!(resolve_backing_env(Some("mmap")).unwrap(), GraphBackingMode::Mmap);
+        assert_eq!(resolve_backing_env(Some(" Mapped ")).unwrap(), GraphBackingMode::Mmap);
+        let err = resolve_backing_env(Some("nope")).unwrap_err();
+        assert!(err.contains("view|owned|mmap"), "{err}");
 
         let manifest = StoreManifest {
             version: 1,
@@ -5808,6 +6102,8 @@ mod tests {
             norms_count: 0,
             norms_search_idx_file: None,
             norms_search_idx_sha256: None,
+            norms_idx_file: None,
+            norms_idx_sha256: None,
             conflicts_file: None,
             conflicts_sha256: None,
             conflicts_count: 0,
@@ -5831,8 +6127,21 @@ mod tests {
             ))
         };
 
+        let mmap_store = || {
+            Ok((
+                manifest.clone(),
+                GraphStore::view(klaw_store::graph::KlawGraphView::from_bytes(&graph_bytes).unwrap()),
+            ))
+        };
+
         // view 요청이 성공하면 폴백 사유가 없다.
-        let (_, g, fb) = open_graph_with_fallback(GraphBackingMode::View, view_store, owned_store).unwrap();
+        let (_, g, fb) = open_graph_with_fallback(
+            GraphBackingMode::View,
+            view_store,
+            owned_store,
+            mmap_store,
+        )
+        .unwrap();
         assert_eq!(g.kind(), "view");
         assert!(fb.is_none());
 
@@ -5841,6 +6150,7 @@ mod tests {
             GraphBackingMode::View,
             || Err("모의 view 실패".to_string()),
             owned_store,
+            mmap_store,
         )
         .unwrap();
         assert_eq!(g.kind(), "owned");
@@ -5848,19 +6158,37 @@ mod tests {
         assert!(reason.contains("모의 view 실패"), "{reason}");
 
         // owned 요청은 폴백하지 않는다.
-        let (_, g, fb) =
-            open_graph_with_fallback(GraphBackingMode::Owned, view_store, owned_store).unwrap();
+        let (_, g, fb) = open_graph_with_fallback(
+            GraphBackingMode::Owned,
+            view_store,
+            owned_store,
+            mmap_store,
+        )
+        .unwrap();
         assert_eq!(g.kind(), "owned");
         assert!(fb.is_none());
 
+        // mmap 요청이 실패하면 owned 로 폴백한다(N7: 매핑 불가 파일시스템·빈 파일·손상).
+        let (_, g, fb) = open_graph_with_fallback(
+            GraphBackingMode::Mmap,
+            view_store,
+            owned_store,
+            || Err("모의 mmap 실패".to_string()),
+        )
+        .unwrap();
+        assert_eq!(g.kind(), "owned");
+        let reason = fb.expect("폴백 사유가 있어야 한다");
+        assert!(reason.contains("모의 mmap 실패"), "{reason}");
+
         // 두 백킹 모두 실패하면 두 오류를 함께 낸다.
         let err = open_graph_with_fallback(
-            GraphBackingMode::View,
+            GraphBackingMode::Mmap,
             || Err("view 실패".to_string()),
             || Err("owned 실패".to_string()),
+            || Err("mmap 실패".to_string()),
         )
         .unwrap_err();
-        assert!(err.contains("view 실패") && err.contains("owned 실패"), "{err}");
+        assert!(err.contains("mmap 실패") && err.contains("owned 실패"), "{err}");
     }
 
     #[test]

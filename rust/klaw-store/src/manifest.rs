@@ -2,6 +2,7 @@
 
 use crate::graph::{GraphStore, KlawGraph, KlawGraphView};
 use crate::key::Provenance12;
+use crate::norms_idx::NormIndex;
 use crate::pack::{decode_provenance_auto, encode_provenance_bin, PackBuildStats, UnitPackReader};
 use crate::search_idx::NormSearchIndexReader;
 use serde::{Deserialize, Serialize};
@@ -61,6 +62,12 @@ pub struct StoreManifest {
     pub norms_search_idx_file: Option<String>,
     #[serde(default)]
     pub norms_search_idx_sha256: Option<String>,
+    /// 규범 세대 파일의 `law_id -> offset` 색인(`norms.v{N}.idx`, 로드맵 N3 후속).
+    /// 없는 세대(구 세대·역색인 없음)는 지연 적재기가 기존 스캔으로 되돌아간다.
+    #[serde(default)]
+    pub norms_idx_file: Option<String>,
+    #[serde(default)]
+    pub norms_idx_sha256: Option<String>,
     #[serde(default)]
     pub conflicts_file: Option<String>,
     #[serde(default)]
@@ -92,6 +99,7 @@ pub struct ExtraStoreFiles<'a> {
     pub norms_bytes: Option<(usize, &'a [u8])>,
     pub norms_prewritten: Option<PrewrittenArtifact>,
     pub norms_search_idx_prewritten: Option<(String, String)>,
+    pub norms_idx_prewritten: Option<PrewrittenArtifact>,
     pub conflicts_bytes: Option<(usize, &'a [u8])>,
     pub conflicts_prewritten: Option<PrewrittenArtifact>,
     pub unit_surfaces_bytes: Option<&'a [u8]>,
@@ -244,6 +252,11 @@ pub fn commit_generation_full(
         None => (None, None),
     };
 
+    let (norms_idx_file, norms_idx_sha256) = match extra.norms_idx_prewritten {
+        Some(pw) => (Some(pw.file_name), Some(pw.sha256)),
+        None => (None, None),
+    };
+
     let (conflicts_file, conflicts_sha256, conflicts_count) =
         if let Some(pw) = extra.conflicts_prewritten {
             (Some(pw.file_name), Some(pw.sha256), pw.count)
@@ -302,6 +315,8 @@ pub fn commit_generation_full(
         norms_count,
         norms_search_idx_file,
         norms_search_idx_sha256,
+        norms_idx_file,
+        norms_idx_sha256,
         conflicts_file,
         conflicts_sha256,
         conflicts_count,
@@ -389,6 +404,7 @@ pub fn open_store_fast(store_dir: &Path) -> Result<(StoreManifest, KlawGraph), S
         &m.units_idx_file,
         &m.norms_file,
         &m.norms_search_idx_file,
+        &m.norms_idx_file,
         &m.conflicts_file,
         &m.unit_surfaces_file,
         &m.abbreviations_file,
@@ -429,6 +445,7 @@ pub fn open_store_view(store_dir: &Path) -> Result<(StoreManifest, KlawGraphView
         &m.units_idx_file,
         &m.norms_file,
         &m.norms_search_idx_file,
+        &m.norms_idx_file,
         &m.conflicts_file,
         &m.unit_surfaces_file,
         &m.abbreviations_file,
@@ -459,8 +476,12 @@ pub fn open_store_view(store_dir: &Path) -> Result<(StoreManifest, KlawGraphView
 /// 파싱하지 않는 제로카피 뷰다. `Owned` 는 파싱된 소유 `KlawGraph` 를 상주시킨다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphBackingMode {
+    /// 힙 버퍼를 안고 있는 제로카피 뷰(파일을 한 번 읽는다).
     View,
+    /// 파싱된 소유 그래프(문자열·CSR/CSC 를 힙에 펼친다).
     Owned,
+    /// 읽기 전용 `mmap` 뷰(파일 페이지를 커널이 공유·회수).
+    Mmap,
 }
 
 impl GraphBackingMode {
@@ -469,6 +490,7 @@ impl GraphBackingMode {
         match value.trim().to_ascii_lowercase().as_str() {
             "view" | "zero-copy" | "zerocopy" => Some(Self::View),
             "owned" | "heap" | "parse" => Some(Self::Owned),
+            "mmap" | "map" | "file" | "mapped" => Some(Self::Mmap),
             _ => None,
         }
     }
@@ -477,6 +499,7 @@ impl GraphBackingMode {
         match self {
             Self::View => "view",
             Self::Owned => "owned",
+            Self::Mmap => "mmap",
         }
     }
 }
@@ -494,6 +517,7 @@ fn precheck_store_files(store_dir: &Path, m: &StoreManifest) -> Result<(), Strin
         &m.units_idx_file,
         &m.norms_file,
         &m.norms_search_idx_file,
+        &m.norms_idx_file,
         &m.conflicts_file,
         &m.unit_surfaces_file,
         &m.abbreviations_file,
@@ -549,6 +573,39 @@ pub fn open_graph_owned(store_dir: &Path, m: &StoreManifest) -> Result<KlawGraph
 /// 그래프 파일을 한 번 읽어 SHA-256·구조 불변식·개수 일치를 확인하고 제로카피 뷰를 만든다.
 ///
 /// 파일 바이트는 `Arc<[u8]>` 한 벌로만 상주한다(문자열·CSR/CSC 배열 파싱 없음).
+/// 그래프 파일을 읽기 전용으로 매핑해 뷰를 연다(로드맵 N7).
+///
+/// 파일 SHA-256 검증은 매핑한 바이트에 그대로 한다(검증을 건너뛰는 경로 없음).
+/// 다만 150MB 를 힙 버퍼로 읽지 않고 페이지를 그대로 해싱하므로 복사·익명 메모리가 없다.
+pub fn open_graph_mmap(store_dir: &Path, m: &StoreManifest) -> Result<KlawGraphView, String> {
+    let path = store_dir.join(&m.graph_file);
+    let view = KlawGraphView::from_file_mmap(&path)?;
+    // 매핑 전에 길이를 확인하고, 매핑 뒤 해시로 같은 세대인지 고정한다.
+    let mut h = Sha256::new();
+    h.update(view.raw_bytes());
+    let mut gsha = String::with_capacity(64);
+    for b in h.finalize() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut gsha, "{b:02x}");
+    }
+    if gsha != m.graph_sha256 {
+        return Err(format!(
+            "graph SHA-256 불일치: expected {}, got {}",
+            m.graph_sha256, gsha
+        ));
+    }
+    if !graph_count_matches(
+        m,
+        view.laws_len(),
+        view.arts_len(),
+        view.edge_count(),
+        view.ext_sentinels_len(),
+    ) {
+        return Err("graph 노드/조문/간선/센티넬 수가 매니페스트와 불일치".into());
+    }
+    Ok(view)
+}
+
 pub fn open_graph_view(store_dir: &Path, m: &StoreManifest) -> Result<KlawGraphView, String> {
     let raw = fs::read(store_dir.join(&m.graph_file))
         .map_err(|e| format!("{} 읽기 실패: {e}", m.graph_file))?;
@@ -584,6 +641,7 @@ pub fn open_store_backing(
     let store = match mode {
         GraphBackingMode::View => GraphStore::view(open_graph_view(store_dir, &m)?),
         GraphBackingMode::Owned => GraphStore::owned(open_graph_owned(store_dir, &m)?),
+        GraphBackingMode::Mmap => GraphStore::view(open_graph_mmap(store_dir, &m)?),
     };
     verify_store_artifacts(store_dir, &m)?;
     Ok((m, store))
@@ -639,10 +697,10 @@ fn verify_store_artifacts(store_dir: &Path, m: &StoreManifest) -> Result<(), Str
         &m.norms_search_idx_sha256,
     )?;
     if let Some(sidx) = norms_sidx_f {
-        let Some(nf) = norms_f else {
+        let Some(nf) = norms_f.as_ref() else {
             return Err("norms_search_idx 파일은 있으나 norms 파일이 없음".into());
         };
-        let norms_len = fs::metadata(store_dir.join(&nf))
+        let norms_len = fs::metadata(store_dir.join(nf))
             .map_err(|e| format!("{nf}: {e}"))?
             .len();
         let mut s_rd = NormSearchIndexReader::open(&store_dir.join(&sidx), norms_len)?;
@@ -654,6 +712,43 @@ fn verify_store_artifacts(store_dir: &Path, m: &StoreManifest) -> Result<(), Str
             ));
         }
         s_rd.verify_full()?;
+    }
+    // 규범 `law_id -> offset` 색인: 해시·길이·문서 수가 매니페스트와 규범 파일에 모두 맞아야 한다.
+    let norms_idx_f = check_optional_pair(
+        store_dir,
+        "norms_idx",
+        &m.norms_idx_file,
+        &m.norms_idx_sha256,
+    )?;
+    if let Some(nidx) = norms_idx_f {
+        let Some(nf) = norms_f else {
+            return Err("norms_idx 파일은 있으나 norms 파일이 없음".into());
+        };
+        let norms_len = fs::metadata(store_dir.join(&nf))
+            .map_err(|e| format!("{nf}: {e}"))?
+            .len();
+        let idx = NormIndex::open(&store_dir.join(&nidx))?;
+        if idx.doc_count() as usize != m.norms_count {
+            return Err(format!(
+                "norms.idx doc_count({}) != norms_count({})",
+                idx.doc_count(),
+                m.norms_count
+            ));
+        }
+        if idx.norms_len() != norms_len {
+            return Err(format!(
+                "norms.idx 가 가리키는 규범 파일 길이({})가 실제({norms_len})와 다름",
+                idx.norms_len()
+            ));
+        }
+        if let Some(want) = m.norms_sha256.as_deref() {
+            let got = idx.norms_sha256_hex();
+            if !want.eq_ignore_ascii_case(&got) {
+                return Err(format!(
+                    "norms.idx 가 다른 규범 파일을 가리킵니다: 색인 {got} != 매니페스트 {want}"
+                ));
+            }
+        }
     }
     check_optional_pair(store_dir, "conflicts", &m.conflicts_file, &m.conflicts_sha256)?;
     check_optional_pair(
