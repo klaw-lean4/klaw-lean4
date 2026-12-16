@@ -935,16 +935,101 @@ impl HttpResponse {
     }
 }
 
-/// 읽기 전용 HTTP 요청 하나를 결정적으로 처리한다 (`GET` / `HEAD` 만 허용).
+/// HTTP 요청 하나를 결정적으로 처리한다 (`GET`/`HEAD` 및 포털 `POST`/`OPTIONS` 허용).
 pub fn handle_request(state: &ServeState, method: &str, raw_target: &str) -> HttpResponse {
-    if method != "GET" && method != "HEAD" {
-        return HttpResponse::err(405, "method_not_allowed", "읽기 전용 서버는 GET/HEAD만 허용합니다");
+    handle_request_with_body(state, method, raw_target, &[])
+}
+
+pub fn handle_request_with_body(
+    state: &ServeState,
+    method: &str,
+    raw_target: &str,
+    body: &[u8],
+) -> HttpResponse {
+    if method == "OPTIONS" {
+        return HttpResponse {
+            status: 204,
+            content_type: "text/plain; charset=utf-8",
+            body: Vec::new(),
+        };
     }
 
     let (raw_path, raw_query) = match raw_target.split_once('?') {
         Some((p, q)) => (p, Some(q)),
         None => (raw_target, None),
     };
+    let path = raw_path.trim_end_matches('/');
+    let norm_path = if path.is_empty() { "/" } else { path };
+
+    if method == "POST" {
+        if norm_path == "/v1/workers/jobs" {
+            let payload: serde_json::Value = match serde_json::from_slice(body) {
+                Ok(v) => v,
+                Err(e) => return HttpResponse::err(400, "invalid_json", format!("잘못된 JSON: {e}")),
+            };
+            let kind = payload.get("kind").and_then(|v| v.as_str()).unwrap_or("gpu_earley_batch");
+            let shard_id = payload.get("shard_id").and_then(|v| v.as_str()).unwrap_or("law_p01");
+            let req_vram_mb = payload
+                .get("req_vram_mb")
+                .or_else(|| payload.get("vram_mb"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1536);
+            let mut jobs = state.portal_jobs.lock().unwrap();
+            let job_id = format!("job-{:04}", jobs.len() + 1);
+            let now = chrono_like_now();
+            let job = json!({
+                "job_id": job_id,
+                "kind": kind,
+                "shard_id": shard_id,
+                "worker": null,
+                "status": "queued",
+                "req_vram_mb": req_vram_mb,
+                "created_at": now
+            });
+            jobs.insert(0, job.clone());
+            return HttpResponse::json(201, &job);
+        }
+        if let Some(rest) = norm_path.strip_prefix("/v1/workers/jobs/") {
+            if let Some(job_id) = rest.strip_suffix("/cancel") {
+                let mut jobs = state.portal_jobs.lock().unwrap();
+                for j in jobs.iter_mut() {
+                    if j.get("job_id").and_then(|v| v.as_str()) == Some(job_id) {
+                        if let Some(obj) = j.as_object_mut() {
+                            obj.insert("status".into(), json!("cancelled"));
+                        }
+                        return HttpResponse::json(200, &json!({ "ok": true, "job_id": job_id }));
+                    }
+                }
+                return HttpResponse::err(404, "not_found", format!("작업을 찾을 수 없음: {job_id}"));
+            }
+        }
+        if norm_path == "/v1/reviews" {
+            let payload: serde_json::Value = match serde_json::from_slice(body) {
+                Ok(v) => v,
+                Err(e) => return HttpResponse::err(400, "invalid_json", format!("잘못된 JSON: {e}")),
+            };
+            let mut reviews = state.portal_reviews.lock().unwrap();
+            let id = format!("rev-{:04}", reviews.len() + 1);
+            let review = json!({
+                "id": id,
+                "law_id": payload.get("law_id").and_then(|v| v.as_str()).unwrap_or(""),
+                "art": payload.get("art").and_then(|v| v.as_i64()),
+                "finding_id": payload.get("finding_id").and_then(|v| v.as_str()),
+                "status": payload.get("status").and_then(|v| v.as_str()).unwrap_or("needs_discussion"),
+                "note": payload.get("note").and_then(|v| v.as_str()).unwrap_or(""),
+                "reviewer": payload.get("reviewer").and_then(|v| v.as_str()).unwrap_or("reviewer"),
+                "created_at": chrono_like_now()
+            });
+            reviews.insert(0, review.clone());
+            return HttpResponse::json(201, &review);
+        }
+        return HttpResponse::err(405, "method_not_allowed", "읽기 전용 엔드포인트는 GET/HEAD만 허용합니다");
+    }
+
+    if method != "GET" && method != "HEAD" {
+        return HttpResponse::err(405, "method_not_allowed", "읽기 전용 서버는 GET/HEAD만 허용합니다");
+    }
+
     let query = match parse_query_map(raw_query) {
         Ok(m) => m,
         Err(e) => return HttpResponse::err(400, "invalid_query", e),
@@ -959,9 +1044,6 @@ pub fn handle_request(state: &ServeState, method: &str, raw_target: &str) -> Htt
         }
         None => None,
     };
-
-    let path = raw_path.trim_end_matches('/');
-    let norm_path = if path.is_empty() { "/" } else { path };
 
     if norm_path == "/v1/health" {
         let snap =
@@ -1303,6 +1385,7 @@ pub fn serve_listener(
             }
             let mut too_many_headers = false;
             let mut hdr_count = 0usize;
+            let mut content_length = 0usize;
             loop {
                 let mut hdr = String::new();
                 match reader.read_line(&mut hdr) {
@@ -1314,9 +1397,20 @@ pub fn serve_listener(
                             too_many_headers = true;
                             break;
                         }
+                        if let Some((k, v)) = hdr.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                if let Ok(n) = v.trim().parse::<usize>() {
+                                    content_length = n.min(1024 * 1024);
+                                }
+                            }
+                        }
                     }
                     Err(_) => break,
                 }
+            }
+            let mut body_buf = vec![0u8; content_length];
+            if content_length > 0 {
+                let _ = std::io::Read::read_exact(&mut reader, &mut body_buf);
             }
             let parts: Vec<&str> = req_line.split_whitespace().collect();
             let resp = if req_line.len() > 8192 {
@@ -1324,7 +1418,7 @@ pub fn serve_listener(
             } else if too_many_headers {
                 HttpResponse::err(431, "headers_too_large", "HTTP 헤더 개수 상한(64줄) 초과")
             } else if parts.len() >= 2 {
-                handle_request(&st, parts[0], parts[1])
+                handle_request_with_body(&st, parts[0], parts[1], &body_buf)
             } else {
                 HttpResponse::err(400, "bad_request", "잘못된 HTTP 요청 줄")
             };
@@ -1343,6 +1437,14 @@ pub fn serve_listener(
         });
     }
     Ok(())
+}
+
+fn chrono_like_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("unix:{secs}")
 }
 
 pub fn find_default_openapi_path(store_dir: &Path) -> Option<PathBuf> {
@@ -1686,5 +1788,48 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         let _ = TcpStream::connect(addr);
         let _ = handle.join();
+    }
+
+    #[test]
+    fn portal_endpoints_support_laws_pipeline_workers_and_reviews() {
+        let root = std::env::temp_dir().join(format!("klaw_serve_portal_{}", std::process::id()));
+        let _guard = TempCleanup(root.clone());
+        let _ = fs::remove_dir_all(&root);
+
+        let (store_dir, p2_snap) = build_fixture_store_and_plane2(&root);
+        let st = ServeState::load(&store_dir, Some(Plane2Backend::Snapshot(p2_snap)), None).unwrap();
+
+        let r_opt = handle_request_with_body(&st, "OPTIONS", "/v1/workers/jobs", b"");
+        assert_eq!(r_opt.status, 204);
+
+        let r_laws = handle_request(&st, "GET", "/v1/laws?q=001");
+        assert_eq!(r_laws.status, 200);
+        let laws: Vec<serde_json::Value> = serde_json::from_slice(&r_laws.body).unwrap();
+        assert_eq!(laws.len(), 1);
+
+        let r_pipe = handle_request(&st, "GET", "/v1/pipeline/status");
+        assert_eq!(r_pipe.status, 200);
+
+        let job_body = br#"{"kind":"gpu_earley_batch","shard_id":"law_p01","vram_mb":1536}"#;
+        let r_job = handle_request_with_body(&st, "POST", "/v1/workers/jobs", job_body);
+        assert_eq!(r_job.status, 201);
+        let job_json: serde_json::Value = serde_json::from_slice(&r_job.body).unwrap();
+        let job_id = job_json["job_id"].as_str().unwrap();
+
+        let r_cancel = handle_request_with_body(
+            &st,
+            "POST",
+            &format!("/v1/workers/jobs/{job_id}/cancel"),
+            b"{}",
+        );
+        assert_eq!(r_cancel.status, 200);
+
+        let rev_body = r#"{"law_id":"law:001","art":2000,"status":"confirmed","note":"원문 확인 완료","reviewer":"tester"}"#.as_bytes();
+        let r_rev = handle_request_with_body(&st, "POST", "/v1/reviews", rev_body);
+        assert_eq!(r_rev.status, 201);
+        let r_revs = handle_request(&st, "GET", "/v1/reviews?law_id=law%3A001");
+        assert_eq!(r_revs.status, 200);
+        let revs: Vec<serde_json::Value> = serde_json::from_slice(&r_revs.body).unwrap();
+        assert_eq!(revs.len(), 1);
     }
 }
