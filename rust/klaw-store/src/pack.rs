@@ -228,6 +228,58 @@ fn decode_packed_entry(chunk: &[u8]) -> PackIndexEntry {
 }
 
 impl UnitPackReader {
+    /// 헤더만 읽어 pack 매직·버전과 idx 매직·버전·파일 길이를 확인하고 엔트리 수를 돌려준다
+    /// (로드맵 S1 빠른 검증용). 전체 색인을 읽어 항목을 순회하는 [`Self::open`] 과 달리
+    /// 파일 앞 8B·12B 와 크기만 본다.
+    pub fn inspect_header(pack_path: &Path, idx_path: &Path) -> Result<usize, String> {
+        let mut pack_file =
+            File::open(pack_path).map_err(|e| format!("{}: {e}", pack_path.display()))?;
+        let pack_len = pack_file
+            .metadata()
+            .map_err(|e| format!("{}: {e}", pack_path.display()))?
+            .len();
+        if pack_len < PACK_MAGIC.len() as u64 {
+            return Err("units.pack 헤더 크기 미달".into());
+        }
+        let mut hdr = [0u8; 8];
+        pack_file
+            .read_exact(&mut hdr)
+            .map_err(|e| format!("{}: {e}", pack_path.display()))?;
+        detect_pack_format(&hdr)?;
+
+        let mut idx_file =
+            File::open(idx_path).map_err(|e| format!("{}: {e}", idx_path.display()))?;
+        let idx_len = idx_file
+            .metadata()
+            .map_err(|e| format!("{}: {e}", idx_path.display()))?
+            .len();
+        if idx_len < 12 {
+            return Err("units.idx 헤더 크기 미달".into());
+        }
+        let mut ihdr = [0u8; 12];
+        idx_file
+            .read_exact(&mut ihdr)
+            .map_err(|e| format!("{}: {e}", idx_path.display()))?;
+        if &ihdr[0..4] != IDX_MAGIC {
+            return Err("units.idx 매직 헤더 불일치".into());
+        }
+        let ver = u32::from_le_bytes([ihdr[4], ihdr[5], ihdr[6], ihdr[7]]);
+        if ver != IDX_VERSION {
+            return Err(format!("지원하지 않는 units.idx 버전: {ver}"));
+        }
+        let count = u32::from_le_bytes([ihdr[8], ihdr[9], ihdr[10], ihdr[11]]) as usize;
+        let expected_len = count
+            .checked_mul(IDX_ENTRY_BYTES)
+            .and_then(|b| b.checked_add(12))
+            .ok_or_else(|| String::from("units.idx 크기 오버플로"))?;
+        if idx_len != expected_len as u64 {
+            return Err(format!(
+                "units.idx 바이트 길이 불일치: {idx_len} != {expected_len}"
+            ));
+        }
+        Ok(count)
+    }
+
     pub fn open(pack_path: &Path, idx_path: &Path) -> Result<Self, String> {
         let mut pack_file = File::open(pack_path).map_err(|e| format!("{}: {e}", pack_path.display()))?;
         let pack_len = pack_file.metadata().map_err(|e| e.to_string())?.len();

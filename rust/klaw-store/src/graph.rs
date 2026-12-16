@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::File;
+use std::io::{BufReader, Read};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -744,6 +745,21 @@ struct GraphLayout {
 
 impl GraphLayout {
     fn parse(buf: &[u8]) -> Result<Self, String> {
+        Self::parse_inner(buf, true)
+    }
+
+    /// 빠른 검증 전용 얕은 레이아웃 파싱(로드맵 S1).
+    ///
+    /// 매직·버전·섹션 길이·오프셋 구조·전체 길이 불변식과 쿼리에 필요한 테이블 경계는
+    /// 모두 확인하지만, 요소별 값(조문 `law_idx`, 간선 `EdgeKind`/대상 인덱스, 오프셋
+    /// 단조 증가)을 전수 순회하지 않는다. 호출자는 **세대 검증 지문이 전체 SHA-256 으로
+    /// 한 번 깊게 검증된 파일과 같은 바이트임을 이미 고정한 뒤**(`manifest.rs` 의 지문
+    /// 대조: 크기·dev·ino·mtime·ctime·헤더·표본 해시)에만 이 파서를 써야 한다.
+    fn parse_shallow(buf: &[u8]) -> Result<Self, String> {
+        Self::parse_inner(buf, false)
+    }
+
+    fn parse_inner(buf: &[u8], deep: bool) -> Result<Self, String> {
         let mut cur = 0usize;
         if buf.len() < 4 || &buf[0..4] != GRAPH_MAGIC {
             return Err("klaw.graph 매직 헤더 불일치".into());
@@ -778,6 +794,104 @@ impl GraphLayout {
             }
         }
 
+        Self::parse_tail(buf, cur, n_laws, law_offsets, snap_date, deep)
+    }
+
+    /// mmap 백킹의 빠른 기동용 얕은 파싱(로드맵 S1).
+    ///
+    /// 법령 테이블(수 MB)을 mmap 페이지 폴트로 한 페이지씩 읽으면 콜드 오픈에서 수십 ms 가
+    /// 들므로, 헤더·법령 테이블은 버퍼 읽기(`BufReader`)로 순차 읽어 오프셋만 모으고,
+    /// 나머지 고정 크기 구간의 경계는 mmap 슬라이스에서 값 읽기 없이 계산한다.
+    /// 깊은 검증(요소별 값)은 하지 않는다는 점은 [`Self::parse_shallow`] 와 같다.
+    fn parse_shallow_mmap(file: &File, buf: &[u8]) -> Result<Self, String> {
+        let file_len = buf.len() as u64;
+        let mut r = BufReader::with_capacity(1 << 20, file);
+        let mut magic = [0u8; 4];
+        r.read_exact(&mut magic)
+            .map_err(|e| format!("klaw.graph 헤더 읽기 실패: {e}"))?;
+        if &magic != GRAPH_MAGIC {
+            return Err("klaw.graph 매직 헤더 불일치".into());
+        }
+        let ver = read_u32_buffered(&mut r, "버전")?;
+        if ver != GRAPH_VERSION {
+            return Err(format!("지원하지 않는 klaw.graph 버전: {ver}"));
+        }
+        let sd_len = read_u32_buffered(&mut r, "snap_date 길이")? as usize;
+        let snap_start = 12usize;
+        let snap_end = snap_start
+            .checked_add(sd_len)
+            .ok_or_else(|| String::from("klaw.graph snap_date 길이 넘침"))?;
+        if snap_end as u64 > file_len {
+            return Err("klaw.graph snap_date 가 파일을 넘습니다".into());
+        }
+        let mut sd_buf = vec![0u8; sd_len];
+        r.read_exact(&mut sd_buf)
+            .map_err(|e| format!("klaw.graph snap_date 읽기 실패: {e}"))?;
+        std::str::from_utf8(&sd_buf)
+            .map_err(|e| format!("klaw.graph snap_date UTF-8 오류: {e}"))?;
+        let mut pos = snap_end as u64;
+        let n_laws = read_u32_buffered(&mut r, "법령 수")? as usize;
+        pos += 4;
+        let min_need = (n_laws as u64)
+            .checked_mul(20)
+            .ok_or_else(|| String::from("klaw.graph laws table 크기 넘침"))?;
+        if pos
+            .checked_add(min_need)
+            .map_or(true, |end| end > file_len)
+        {
+            return Err("klaw.graph laws table 이 파일을 넘습니다".into());
+        }
+        let mut law_offsets = Vec::with_capacity(n_laws);
+        let mut prev_law_id: Option<String> = None;
+        let mut scratch: Vec<u8> = Vec::new();
+        for _ in 0..n_laws {
+            law_offsets.push(pos as usize);
+            for k in 0..5 {
+                let len = read_u32_buffered(&mut r, "문자열 길이")? as usize;
+                pos += 4;
+                let end = pos
+                    .checked_add(len as u64)
+                    .ok_or_else(|| String::from("klaw.graph 문자열 길이 넘침"))?;
+                if end > file_len {
+                    return Err("klaw.graph 문자열 길이가 파일을 넘습니다".into());
+                }
+                scratch.resize(len, 0);
+                r.read_exact(&mut scratch)
+                    .map_err(|e| format!("klaw.graph 문자열 읽기 실패: {e}"))?;
+                if k == 0 {
+                    let law_id = std::str::from_utf8(&scratch)
+                        .map_err(|e| format!("klaw.graph law_id UTF-8 오류: {e}"))?;
+                    if let Some(prev) = &prev_law_id {
+                        if prev.as_str() >= law_id {
+                            return Err("laws 가 law_id 오름차순이 아니거나 중복이 있습니다".into());
+                        }
+                    }
+                    prev_law_id = Some(law_id.to_string());
+                } else {
+                    std::str::from_utf8(&scratch)
+                        .map_err(|e| format!("klaw.graph 문자열 UTF-8 오류: {e}"))?;
+                }
+                pos = end;
+            }
+        }
+        Self::parse_tail(
+            buf,
+            pos as usize,
+            n_laws,
+            law_offsets,
+            (snap_start, snap_end),
+            false,
+        )
+    }
+
+    fn parse_tail(
+        buf: &[u8],
+        mut cur: usize,
+        n_laws: usize,
+        law_offsets: Vec<usize>,
+        snap_date: (usize, usize),
+        deep: bool,
+    ) -> Result<Self, String> {
         let n_arts = read_u32(buf, &mut cur)? as usize;
         check_remaining(buf, cur, n_arts, 12, "arts table")?;
         let arts_off = cur;
@@ -785,10 +899,12 @@ impl GraphLayout {
             .checked_mul(12)
             .ok_or_else(|| String::from("size overflow reading arts table"))?;
         let arts_end = checked_end(buf.len(), arts_off, arts_len, "arts table")?;
-        for chunk in buf[arts_off..arts_end].chunks_exact(12) {
-            let law_idx = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            if law_idx as usize >= n_laws {
-                return Err("arts 에 범위를 벗어난 law_idx 가 있습니다".into());
+        if deep {
+            for chunk in buf[arts_off..arts_end].chunks_exact(12) {
+                let law_idx = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                if law_idx as usize >= n_laws {
+                    return Err("arts 에 범위를 벗어난 law_idx 가 있습니다".into());
+                }
             }
         }
         cur = arts_end;
@@ -810,8 +926,10 @@ impl GraphLayout {
             .checked_mul(9)
             .ok_or_else(|| String::from("size overflow reading fwd_meta table"))?;
         let meta_end = checked_end(buf.len(), fwd_meta_off, meta_len, "fwd_meta table")?;
-        for chunk in buf[fwd_meta_off..meta_end].chunks_exact(9) {
-            let _ = EdgeKind::from_u8(chunk[0])?;
+        if deep {
+            for chunk in buf[fwd_meta_off..meta_end].chunks_exact(9) {
+                let _ = EdgeKind::from_u8(chunk[0])?;
+            }
         }
         cur = meta_end;
 
@@ -843,49 +961,65 @@ impl GraphLayout {
         if fwd_off_bytes[0..4] != [0, 0, 0, 0] || rev_off_bytes[0..4] != [0, 0, 0, 0] {
             return Err("CSR/CSC 시작 오프셋이 0이 아닙니다".into());
         }
-        let mut prev = 0u32;
-        for chunk in fwd_off_bytes[4..].chunks_exact(4) {
-            let v = u32::from_le_bytes(chunk.try_into().unwrap());
-            if v < prev {
-                return Err("fwd_offsets 가 단조 비감소가 아닙니다".into());
+        let last_u32 = |bytes: &[u8]| -> u32 {
+            let n = bytes.len();
+            u32::from_le_bytes(bytes[n - 4..n].try_into().unwrap())
+        };
+        if deep {
+            let mut prev = 0u32;
+            for chunk in fwd_off_bytes[4..].chunks_exact(4) {
+                let v = u32::from_le_bytes(chunk.try_into().unwrap());
+                if v < prev {
+                    return Err("fwd_offsets 가 단조 비감소가 아닙니다".into());
+                }
+                prev = v;
             }
-            prev = v;
-        }
-        if prev as usize != n_edges {
-            return Err("fwd_offsets 끝값 또는 fwd_meta 길이가 간선 수와 불일치".into());
-        }
-        let mut prev_r = 0u32;
-        for chunk in rev_off_bytes[4..].chunks_exact(4) {
-            let v = u32::from_le_bytes(chunk.try_into().unwrap());
-            if v < prev_r {
-                return Err("rev_offsets 가 단조 비감소가 아닙니다".into());
+            if prev as usize != n_edges {
+                return Err("fwd_offsets 끝값 또는 fwd_meta 길이가 간선 수와 불일치".into());
             }
-            prev_r = v;
-        }
-        if prev_r as usize != n_rev {
-            return Err("rev_offsets 끝값 또는 rev_edge_ids 길이가 역간선 수와 불일치".into());
+            let mut prev_r = 0u32;
+            for chunk in rev_off_bytes[4..].chunks_exact(4) {
+                let v = u32::from_le_bytes(chunk.try_into().unwrap());
+                if v < prev_r {
+                    return Err("rev_offsets 가 단조 비감소가 아닙니다".into());
+                }
+                prev_r = v;
+            }
+            if prev_r as usize != n_rev {
+                return Err("rev_offsets 끝값 또는 rev_edge_ids 길이가 역간선 수와 불일치".into());
+            }
+        } else {
+            // 얕은 경로: 단조성 전수 검사 대신 끝값만 확인한다(시작·끝 값은 구조 불변식).
+            if last_u32(fwd_off_bytes) as usize != n_edges {
+                return Err("fwd_offsets 끝값 또는 fwd_meta 길이가 간선 수와 불일치".into());
+            }
+            if last_u32(rev_off_bytes) as usize != n_rev {
+                return Err("rev_offsets 끝값 또는 rev_edge_ids 길이가 역간선 수와 불일치".into());
+            }
         }
 
         let fwd_targets_bytes = buf_slice(buf, fwd_targets_off, n_edges, "fwd_targets")?;
-        for chunk in fwd_targets_bytes.chunks_exact(4) {
-            let v = u32::from_le_bytes(chunk.try_into().unwrap());
-            if v as usize >= total_nodes {
-                return Err("fwd_targets 에 범위를 벗어난 노드 인덱스가 있습니다".into());
-            }
-        }
         let rev_sources_bytes = buf_slice(buf, rev_sources_off, n_rev, "rev_sources")?;
         let rev_edge_ids_bytes = buf_slice(buf, rev_edge_ids_off, n_rev, "rev_edge_ids")?;
-        for (src_chunk, eid_chunk) in rev_sources_bytes
-            .chunks_exact(4)
-            .zip(rev_edge_ids_bytes.chunks_exact(4))
-        {
-            let src = u32::from_le_bytes(src_chunk.try_into().unwrap());
-            if src as usize >= total_nodes {
-                return Err("rev_sources 에 범위를 벗어난 노드 인덱스가 있습니다".into());
+        if deep {
+            for chunk in fwd_targets_bytes.chunks_exact(4) {
+                let v = u32::from_le_bytes(chunk.try_into().unwrap());
+                if v as usize >= total_nodes {
+                    return Err("fwd_targets 에 범위를 벗어난 노드 인덱스가 있습니다".into());
+                }
             }
-            let eid = u32::from_le_bytes(eid_chunk.try_into().unwrap());
-            if eid as usize >= n_edges {
-                return Err("rev_edge_ids 에 범위를 벗어난 간선 인덱스가 있습니다".into());
+            for (src_chunk, eid_chunk) in rev_sources_bytes
+                .chunks_exact(4)
+                .zip(rev_edge_ids_bytes.chunks_exact(4))
+            {
+                let src = u32::from_le_bytes(src_chunk.try_into().unwrap());
+                if src as usize >= total_nodes {
+                    return Err("rev_sources 에 범위를 벗어난 노드 인덱스가 있습니다".into());
+                }
+                let eid = u32::from_le_bytes(eid_chunk.try_into().unwrap());
+                if eid as usize >= n_edges {
+                    return Err("rev_edge_ids 에 범위를 벗어난 간선 인덱스가 있습니다".into());
+                }
             }
         }
 
@@ -911,6 +1045,14 @@ impl GraphLayout {
 #[inline]
 fn view_str<'a>(data: &'a [u8], cur: &mut usize) -> Result<&'a str, String> {
     read_str_slice(data, cur)
+}
+
+#[inline]
+fn read_u32_buffered<R: Read>(r: &mut R, what: &str) -> Result<u32, String> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)
+        .map_err(|e| format!("klaw.graph {what} 읽기 실패: {e}"))?;
+    Ok(u32::from_le_bytes(b))
 }
 
 #[inline]
@@ -973,8 +1115,14 @@ impl KlawGraphView {
     ///
     /// 읽은 버퍼를 복사하지 않고 그대로 백킹으로 넘긴다.
     pub fn from_file(path: &Path) -> Result<Self, String> {
+        Self::from_file_with(path, true)
+    }
+
+    /// `deep_check` 가 false 이면 얕은 레이아웃 파싱([`GraphLayout::parse_shallow`])만 한다.
+    /// 세대 검증 지문이 파일 동일성을 이미 고정한 빠른 기동 전용이다.
+    pub fn from_file_with(path: &Path, deep_check: bool) -> Result<Self, String> {
         let raw = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Self::from_shared(Arc::new(raw))
+        Self::from_shared_with(Arc::new(raw), deep_check)
     }
 
     /// 소형 파일·테스트용 바이트 입력 경로. 입력을 힙으로 복사해 뷰를 만든다.
@@ -993,6 +1141,11 @@ impl KlawGraphView {
     /// 사라지고, 만진 페이지만 RSS 에 잡힌다(파일 백킹이라 회수 가능). 레이아웃 검증은
     /// 매핑한 바이트에 그대로 한다(손상 파일은 여기서 거부된다).
     pub fn from_file_mmap(path: &Path) -> Result<Self, String> {
+        Self::from_file_mmap_with(path, true)
+    }
+
+    /// `deep_check` 가 false 이면 매핑한 뒤 얕은 레이아웃 파싱만 한다(로드맵 S1 빠른 기동).
+    pub fn from_file_mmap_with(path: &Path, deep_check: bool) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let len = file
             .metadata()
@@ -1012,14 +1165,27 @@ impl KlawGraphView {
                 .map_err(|e| format!("{}: mmap 실패: {e}", path.display()))?
         };
         let backing = GraphBacking::Mmap(Arc::new(map));
-        let layout = GraphLayout::parse(backing.as_bytes())?;
+        let layout = if deep_check {
+            GraphLayout::parse(backing.as_bytes())?
+        } else {
+            GraphLayout::parse_shallow_mmap(&file, backing.as_bytes())?
+        };
         Ok(Self { backing, layout })
     }
 
     /// 호출자가 소유한 버퍼를 복사 없이 백킹으로 쓴다.
     pub fn from_shared(data: Arc<Vec<u8>>) -> Result<Self, String> {
+        Self::from_shared_with(data, true)
+    }
+
+    /// `deep_check` 가 false 이면 얕은 레이아웃 파싱만 한다(로드맵 S1 빠른 기동).
+    pub fn from_shared_with(data: Arc<Vec<u8>>, deep_check: bool) -> Result<Self, String> {
         let backing = GraphBacking::Heap(data);
-        let layout = GraphLayout::parse(backing.as_bytes())?;
+        let layout = if deep_check {
+            GraphLayout::parse(backing.as_bytes())?
+        } else {
+            GraphLayout::parse_shallow(backing.as_bytes())?
+        };
         Ok(Self { backing, layout })
     }
 

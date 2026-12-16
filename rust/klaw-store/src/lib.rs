@@ -16,6 +16,7 @@ pub mod norms;
 pub mod norms_idx;
 pub mod pack;
 pub mod search_idx;
+pub mod seal;
 
 #[cfg(test)]
 mod bench;
