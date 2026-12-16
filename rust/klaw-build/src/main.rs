@@ -3647,6 +3647,31 @@ fn run_dag<F>(tasks: Vec<DagTask>, base_jobs: i64, max_parallel: usize, on_step_
 where
     F: Fn(&[Value]) + Send + Sync + 'static,
 {
+    run_dag_with(
+        tasks,
+        base_jobs,
+        max_parallel,
+        kmem::available_mem_bytes,
+        || kmem::grant().map(|g| g.mem).or_else(kmem::cgroup_limit),
+        std::time::Duration::from_secs(2),
+        on_step_done,
+    )
+}
+
+fn run_dag_with<F, MA, MC>(
+    tasks: Vec<DagTask>,
+    base_jobs: i64,
+    max_parallel: usize,
+    mem_avail_fn: MA,
+    mem_cap_fn: MC,
+    defer_wait: std::time::Duration,
+    on_step_done: F,
+) -> (Vec<Value>, i32)
+where
+    F: Fn(&[Value]) + Send + Sync + 'static,
+    MA: Fn() -> Option<u64>,
+    MC: Fn() -> Option<u64>,
+{
     if tasks.is_empty() {
         return (Vec::new(), 0);
     }
@@ -3699,8 +3724,8 @@ where
                 let cur_total = effective_total_jobs(base_jobs);
                 let planned = (st.running_heavy + ready_heavy).min(conc_cap).max(1);
                 let per_jobs = (cur_total / planned as i64).max(1);
-                let dag_mem_cap = kmem::grant().map(|g| g.mem).or_else(kmem::cgroup_limit);
-                let mut avail_left = kmem::available_mem_bytes();
+                let dag_mem_cap = mem_cap_fn();
+                let mut avail_left = mem_avail_fn();
                 let mut deferred_by_mem = false;
 
                 let mut next_pending = Vec::with_capacity(pending.len());
@@ -3745,7 +3770,7 @@ where
                     break;
                 }
                 if deferred_by_mem {
-                    let (st_next, _) = cvar.wait_timeout(st, std::time::Duration::from_secs(2)).unwrap();
+                    let (st_next, _) = cvar.wait_timeout(st, defer_wait).unwrap();
                     st = st_next;
                 } else {
                     st = cvar.wait(st).unwrap();
@@ -5736,5 +5761,117 @@ mod tests {
         assert!(!dag_mem_allows_more_heavy(1, 0, true, Some(10 * G), Some(44 * G)));
         assert!(dag_mem_allows_more_heavy(1, 1, false, Some(12 * G), Some(44 * G)));
         assert!(dag_mem_allows_more_heavy(2, 0, false, None, None));
+
+        // 소형 예산(mem_cap < 16 GiB / < 24 GiB) 구간에서는 요구 여유분이 mem_cap / 2 로 낮아져 과도한 영구 보류를 막는다
+        assert!(!dag_mem_allows_more_heavy(1, 0, false, Some(4 * G), Some(10 * G)));
+        assert!(dag_mem_allows_more_heavy(1, 0, false, Some(5 * G), Some(10 * G)));
+        assert!(!dag_mem_allows_more_heavy(1, 1, false, Some(7 * G), Some(16 * G)));
+        assert!(dag_mem_allows_more_heavy(1, 1, false, Some(8 * G), Some(16 * G)));
+    }
+
+    #[test]
+    fn run_dag_defers_heavy_tasks_under_tight_memory_and_recovers_on_relief() {
+        const G: u64 = 1 << 30;
+
+        // 1) 여유 메모리가 4 GiB(첫 heavy 차감 뒤 0 GiB)로 묶여 있으면 max_parallel=3 이어도 heavy 3개가 직렬(동시 최대 1)로 실행되고 교착 없이 완주한다.
+        let active = Arc::new(Mutex::new(0usize));
+        let max_seen = Arc::new(Mutex::new(0usize));
+        let make = |name: &str| {
+            let a = Arc::clone(&active);
+            let m = Arc::clone(&max_seen);
+            DagTask {
+                name: name.into(),
+                deps: vec![],
+                heavy: true,
+                lake: false,
+                run: Box::new(move |_| {
+                    {
+                        let mut g = a.lock().unwrap();
+                        *g += 1;
+                        let mut mg = m.lock().unwrap();
+                        *mg = (*mg).max(*g);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    *a.lock().unwrap() -= 1;
+                    0
+                }),
+            }
+        };
+        let (steps, rc) = run_dag_with(
+            vec![make("h1"), make("h2"), make("h3")],
+            6,
+            3,
+            || Some(4 * G),
+            || Some(44 * G),
+            std::time::Duration::from_millis(10),
+            |_| {},
+        );
+        assert_eq!(rc, 0);
+        assert_eq!(steps.len(), 3);
+        assert_eq!(*max_seen.lock().unwrap(), 1);
+
+        // 2) 처음에는 여유 부족(4 GiB)으로 두 번째 heavy 가 보류되다가, 실행 도중 여유가 회복(20 GiB)되면 wait_timeout 재평가를 통해 동시 투입된다.
+        let avail = Arc::new(Mutex::new(4 * G));
+        let avail_probe = Arc::clone(&avail);
+        let avail_relief = Arc::clone(&avail);
+        let overlap = Arc::new(Mutex::new(0usize));
+        let active2 = Arc::new(Mutex::new(0usize));
+        let a_t1 = Arc::clone(&active2);
+        let o_t1 = Arc::clone(&overlap);
+        let a_t2 = Arc::clone(&active2);
+        let o_t2 = Arc::clone(&overlap);
+        let (tx_started, rx_started) = std::sync::mpsc::channel();
+        let (tx_joined, rx_joined) = std::sync::mpsc::channel();
+
+        let t1 = DagTask {
+            name: "first_heavy".into(),
+            deps: vec![],
+            heavy: true,
+            lake: false,
+            run: Box::new(move |_| {
+                {
+                    let mut g = a_t1.lock().unwrap();
+                    *g += 1;
+                    let mut og = o_t1.lock().unwrap();
+                    *og = (*og).max(*g);
+                }
+                let _ = tx_started.send(());
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                *avail_relief.lock().unwrap() = 20 * G;
+                let _ = rx_joined.recv_timeout(std::time::Duration::from_secs(2));
+                *a_t1.lock().unwrap() -= 1;
+                0
+            }),
+        };
+        let t2 = DagTask {
+            name: "second_heavy".into(),
+            deps: vec![],
+            heavy: true,
+            lake: false,
+            run: Box::new(move |_| {
+                let _ = rx_started.recv_timeout(std::time::Duration::from_secs(2));
+                {
+                    let mut g = a_t2.lock().unwrap();
+                    *g += 1;
+                    let mut og = o_t2.lock().unwrap();
+                    *og = (*og).max(*g);
+                }
+                let _ = tx_joined.send(());
+                *a_t2.lock().unwrap() -= 1;
+                0
+            }),
+        };
+        let (steps2, rc2) = run_dag_with(
+            vec![t1, t2],
+            4,
+            2,
+            move || Some(*avail_probe.lock().unwrap()),
+            || Some(44 * G),
+            std::time::Duration::from_millis(15),
+            |_| {},
+        );
+        assert_eq!(rc2, 0);
+        assert_eq!(steps2.len(), 2);
+        assert_eq!(*overlap.lock().unwrap(), 2);
     }
 }
