@@ -176,14 +176,31 @@ fn val_str(v: Option<&Value>) -> String {
     }
 }
 
+fn insert_side_laws(
+    sig: &mut HashSet<(String, String, Option<i64>, String)>,
+    kind: &str,
+    side: &Value,
+    art: Option<i64>,
+    term: &str,
+) {
+    for law in [
+        val_str(side.get("law")),
+        squash(&val_str(side.get("law"))),
+        squash(&val_str(side.get("law_id"))),
+        squash(&val_str(side.get("law_name"))),
+    ] {
+        sig.insert((kind.to_string(), law, art, term.to_string()));
+    }
+}
+
 pub fn signatures(out: &Path) -> HashSet<(String, String, Option<i64>, String)> {
     let mut sig = HashSet::new();
-    for dirs in ir_metrics::parts(out).values() {
-        for d in dirs {
+    for d in crate::render_review::artifact_dirs(out) {
+        let d = &d;
             if let Some(recs) = ir_metrics::records(&d.join("faults.jsonl")) {
                 for r in recs {
                     let kind = squash(&val_str(r.get("kind")));
-                    let art = r.get("art").and_then(Value::as_i64);
+                let art = r.get("art").and_then(art_code);
                     for law in [val_str(r.get("law")), squash(&val_str(r.get("law_name")))] {
                         sig.insert((kind.clone(), law, art, String::new()));
                     }
@@ -194,7 +211,8 @@ pub fn signatures(out: &Path) -> HashSet<(String, String, Option<i64>, String)> 
                     for r in recs {
                         let kind = squash(&val_str(r.get("kind")));
                         let term = squash(&val_str(r.get("term")));
-                        let sides: Vec<&Value> = if let Some(arr) = r.get("variants").and_then(Value::as_array) {
+                    let sides: Vec<&Value> =
+                        if let Some(arr) = r.get("variants").and_then(Value::as_array) {
                             arr.iter().collect()
                         } else {
                             vec![
@@ -204,15 +222,60 @@ pub fn signatures(out: &Path) -> HashSet<(String, String, Option<i64>, String)> 
                         };
                         for s in sides {
                             let art = s.get("art").and_then(art_code);
-                            for law in [
-                                val_str(s.get("law")),
-                                squash(&val_str(s.get("law"))),
-                                squash(&val_str(s.get("law_name"))),
-                            ] {
-                                sig.insert((kind.clone(), law, art, term.clone()));
+                        insert_side_laws(&mut sig, &kind, s, art, &term);
+                    }
                             }
                         }
                     }
+        // 기한 모순(Farkas) 기록은 제약 목록(constraints)에 법령 이름과 조 라벨을 담는다.
+        if let Some(recs) = ir_metrics::records(&d.join("farkas_conflicts.jsonl")) {
+            for r in recs {
+                let kind = squash(&val_str(r.get("kind")));
+                let term = squash(&val_str(r.get("term")));
+                let mut any = false;
+                if let Some(arr) = r.get("constraints").and_then(Value::as_array) {
+                    for c in arr {
+                        let art = c.get("art").and_then(art_code);
+                        insert_side_laws(&mut sig, &kind, c, art, &term);
+                        any = true;
+                    }
+                }
+                if !any {
+                    let fam = squash(&val_str(r.get("fam")));
+                    if !fam.is_empty() {
+                        sig.insert((kind, fam, None, term));
+                    }
+                }
+            }
+        }
+        // 벌칙 대상 기록은 벌칙 조문(art)과 인용 대상 조문(target_art)을 모두 가진다.
+        if let Some(recs) = ir_metrics::records(&d.join("penalty_targets.jsonl")) {
+            for r in recs {
+                let mut kind = squash(&val_str(r.get("kind")));
+                if kind.is_empty() {
+                    kind = "penaltyTargetNoDuty".to_string();
+                }
+                let term = squash(&val_str(r.get("term")));
+                for key in ["art", "target_art"] {
+                    if let Some(art) = r.get(key).and_then(art_code) {
+                        insert_side_laws(&mut sig, &kind, &r, Some(art), &term);
+                    }
+                }
+            }
+        }
+        // 법률유보 후보(typing) 기록에는 kind 필드가 없어 발견 목록의 이름을 함께 등록한다.
+        if let Some(recs) = ir_metrics::records(&d.join("typing.jsonl")) {
+            for r in recs {
+                let term = squash(&val_str(r.get("term")));
+                let art = r.get("art").and_then(art_code);
+                let own = squash(&val_str(r.get("kind")));
+                let kinds: Vec<String> = if own.is_empty() {
+                    vec!["법률유보".to_string(), "typing".to_string()]
+                } else {
+                    vec![own]
+                };
+                for kind in kinds {
+                    insert_side_laws(&mut sig, &kind, &r, art, &term);
                 }
             }
         }
@@ -250,11 +313,48 @@ pub fn in_build(items: &[Value], out: &Path) -> BTreeMap<String, bool> {
     res
 }
 
+fn decode_xml_entities(s: &str) -> String {
+    static RX_ENT: OnceLock<Regex> = OnceLock::new();
+    let rx = RX_ENT.get_or_init(|| {
+        Regex::new(r"&(?:#(\d+)|#[xX]([0-9A-Fa-f]+)|(quot|apos|lt|gt|amp));").unwrap()
+    });
+    rx.replace_all(s, |caps: &regex::Captures| {
+        if let Some(d) = caps.get(1) {
+            return d
+                .as_str()
+                .parse::<u32>()
+                .ok()
+                .and_then(char::from_u32)
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| caps[0].to_string());
+        }
+        if let Some(h) = caps.get(2) {
+            return u32::from_str_radix(h.as_str(), 16)
+                .ok()
+                .and_then(char::from_u32)
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| caps[0].to_string());
+        }
+        match caps.get(3).map(|m| m.as_str()) {
+            Some("quot") => "\"".to_string(),
+            Some("apos") => "'".to_string(),
+            Some("lt") => "<".to_string(),
+            Some("gt") => ">".to_string(),
+            Some("amp") => "&".to_string(),
+            _ => caps[0].to_string(),
+        }
+    })
+    .into_owned()
+}
+
 fn xml_text_stripped(xml: &str) -> String {
+    // ASCII 태그만 지운다. 법령 원문의 한글 태그(`<조문내용>`)는 남아도 인용 부분 문자열은 그대로 찾을 수 있고,
+    // 본문 속 한글 꺾쇠 인용(`<별표 1>`)은 태그로 오인해 지우지 않는다.
     static RX_TAG: OnceLock<Regex> = OnceLock::new();
-    let rx = RX_TAG.get_or_init(|| Regex::new(r"<[^>]+>").unwrap());
+    let rx = RX_TAG.get_or_init(|| Regex::new(r"</?[A-Za-z!?][^>]*>").unwrap());
     let no_cdata = xml.replace("<![CDATA[", "").replace("]]>", "");
-    squash(&rx.replace_all(&no_cdata, ""))
+    let stripped = rx.replace_all(&no_cdata, "");
+    squash(&decode_xml_entities(&stripped))
 }
 
 pub fn verify(items: &[Value], snap: &Path) -> Vec<String> {
@@ -335,6 +435,10 @@ pub fn run(args: &[String]) -> i32 {
         return if args.is_empty() { 2 } else { 0 };
     }
     let cmd = args[0].as_str();
+    if !matches!(cmd, "check" | "verify" | "status") {
+        eprintln!("ir-findings: 알 수 없는 하위 명령: {cmd} (check|verify|status)");
+        return 2;
+    }
     let mut out_dir: Option<PathBuf> = None;
     let mut file = PathBuf::from("docs/ir-report/findings.jsonl");
     let mut snap: Option<PathBuf> = None;
@@ -366,12 +470,20 @@ pub fn run(args: &[String]) -> i32 {
             return 1;
         }
     };
+    if items.is_empty() {
+        eprintln!("{}: 발견이 0건임", file.display());
+        return 1;
+    }
     let mut errs = check(&items);
     if errs.is_empty() && cmd == "verify" {
         let Some(s) = snap else {
             eprintln!("verify 에는 --snap 이 필요함");
             return 2;
         };
+        if !s.is_dir() {
+            eprintln!("스냅샷 폴더가 없음: {}", s.display());
+            return 1;
+        }
         errs = verify(&items, &s);
     }
     if !errs.is_empty() {
@@ -385,6 +497,10 @@ pub fn run(args: &[String]) -> i32 {
             eprintln!("status 에는 빌드 출력 폴더가 필요함");
             return 2;
         };
+        if !od.is_dir() {
+            eprintln!("빌드 출력 폴더가 없음: {}", od.display());
+            return 1;
+        }
         for (k, v) in in_build(&items, &od) {
             println!("{} {k}", if v { "있음  " } else { "없음  " });
         }
@@ -417,5 +533,159 @@ mod tests {
             "snapshot": "2026-12-09"
         });
         assert!(check(&[item]).is_empty());
+    }
+
+    fn sample_item(quote: &str) -> Value {
+        json!({
+            "id": "danglingArticle:001234:제5조",
+            "kind": "danglingArticle",
+            "grade": "A",
+            "places": [{"law": "시험법", "law_id": "001234", "art": "제5조", "quote": quote}],
+            "fact": "없는 조 인용",
+            "verdict": "확인",
+            "checked_by": "tester",
+            "checked": "2026-12-10",
+            "snapshot": "2026-12-09"
+        })
+    }
+
+    #[test]
+    fn rejects_unknown_subcommand_empty_file_and_missing_dirs() {
+        let base = std::env::temp_dir().join(format!("klaw_if_cli_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let file = base.join("findings.jsonl");
+        fs::write(&file, format!("{}\n", sample_item("인용"))).unwrap();
+        let fpath = file.display().to_string();
+
+        assert_eq!(run(&["verfy".into(), "--file".into(), fpath.clone()]), 2);
+
+        let empty = base.join("empty.jsonl");
+        fs::write(&empty, "").unwrap();
+        assert_ne!(
+            run(&["check".into(), "--file".into(), empty.display().to_string()]),
+            0,
+            "빈 발견 목록은 통과하면 안 된다"
+        );
+
+        let missing = base.join("no_such_dir");
+        assert_ne!(
+            run(&[
+                "status".into(),
+                missing.display().to_string(),
+                "--file".into(),
+                fpath.clone(),
+            ]),
+            0,
+            "없는 빌드 폴더는 통과하면 안 된다"
+        );
+        assert_ne!(
+            run(&[
+                "verify".into(),
+                "--file".into(),
+                fpath,
+                "--snap".into(),
+                missing.display().to_string(),
+            ]),
+            0,
+            "없는 스냅숏 폴더는 통과하면 안 된다"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn xml_text_decodes_entities_and_keeps_hangul_angle_brackets() {
+        let decoded =
+            xml_text_stripped("<조문내용>&quot;용어&quot; 및 &lt;별표 1&gt; 기준</조문내용>");
+        assert!(
+            decoded.contains("\"용어\"및<별표1>기준"),
+            "엔티티가 복원되고 한글 꺾쇠가 남아야 함: {decoded}"
+        );
+        let raw = xml_text_stripped("<조문내용>\"용어\" 및 <별표 1> 기준</조문내용>");
+        assert!(raw.contains("\"용어\"및<별표1>기준"), "{raw}");
+        assert_eq!(xml_text_stripped("<a>x &amp; y &#39;z&#x27;</a>"), "x&y'z'");
+    }
+
+    #[test]
+    fn verify_passes_with_xml_entities_and_hangul_brackets() {
+        let base = std::env::temp_dir().join(format!("klaw_if_verify_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let snap = base.join("snap");
+        fs::create_dir_all(snap.join("law/body")).unwrap();
+        fs::write(
+            snap.join("law/catalog.jsonl"),
+            r#"{"law_id":"001234","serial":"1"}"#,
+        )
+        .unwrap();
+        fs::write(
+            snap.join("law/body/1.xml"),
+            "<조문내용>&quot;용어&quot; 및 &lt;별표 1&gt; 기준</조문내용>",
+        )
+        .unwrap();
+        let file = base.join("findings.jsonl");
+        fs::write(
+            &file,
+            format!("{}\n", sample_item("\"용어\" 및 <별표 1> 기준")),
+        )
+        .unwrap();
+        let rc = run(&[
+            "verify".into(),
+            "--file".into(),
+            file.display().to_string(),
+            "--snap".into(),
+            snap.display().to_string(),
+        ]);
+        assert_eq!(rc, 0, "엔티티가 든 정상 인용은 verify 를 통과해야 한다");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn signatures_include_farkas_typing_and_penalty_outputs() {
+        let base = std::env::temp_dir().join(format!("klaw_if_sig_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let lawdir = base.join("law");
+        fs::create_dir_all(&lawdir).unwrap();
+        fs::write(lawdir.join("summary.json"), r#"{"laws":1}"#).unwrap();
+        fs::write(
+            lawdir.join("farkas_conflicts.jsonl"),
+            r#"{"grade":"C","kind":"기한 모순","fam":"시험법","constraints":[{"law":"시험법","art":"제5조","text":"30일 이내"}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            lawdir.join("typing.jsonl"),
+            r#"{"law":"001234","law_name":"시험법","art":5000,"mod":"OBL","subj":"갑","act":"신고"}"#,
+        )
+        .unwrap();
+        fs::write(
+            lawdir.join("penalty_targets.jsonl"),
+            r#"{"grade":"M","kind":"penaltyTargetNoDuty","law":"001234","law_name":"시험법","art":6000,"target_art":5000,"quote":"벌칙","msg":"양상 없음"}"#,
+        )
+        .unwrap();
+        let sig = signatures(&base);
+        assert!(sig.contains(&(
+            "기한모순".into(),
+            "시험법".into(),
+            Some(5000),
+            String::new()
+        )));
+        assert!(sig.contains(&(
+            "법률유보".into(),
+            "001234".into(),
+            Some(5000),
+            String::new()
+        )));
+        assert!(sig.contains(&(
+            "penaltyTargetNoDuty".into(),
+            "001234".into(),
+            Some(6000),
+            String::new()
+        )));
+        assert!(sig.contains(&(
+            "penaltyTargetNoDuty".into(),
+            "001234".into(),
+            Some(5000),
+            String::new()
+        )));
+        let _ = fs::remove_dir_all(&base);
     }
 }
