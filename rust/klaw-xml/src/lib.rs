@@ -57,8 +57,12 @@ fn is_para_mark(c: char) -> bool {
 struct Rx {
     /// ART_SPLIT 의 앞보기 본문: 줄 첫머리에서 고정해 맞춘다
     art_split: Regex,
+    /// 조문 인용으로 시작하는 본문 행 — 새 조가 아니다 (#581)
+    art_citation_line: Regex,
     /// ITEM_SPLIT 의 앞보기 본문
     item_split: Regex,
+    /// 날짜로 시작하는 본문 행 — 호가 아니다 (#581)
+    date_line: Regex,
     para_item_head: Regex,
     art_text_head: Regex,
     item_no: Regex,
@@ -83,8 +87,12 @@ fn rx() -> &'static Rx {
         Rx {
             // (?m)(?=^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s*(?:\(|\s|$))
             art_split: mk(format!(r"(?m)\A{s}*제{s}*{d}+{s}*조(?:{s}*의{s}*{d}+)?{s}*(?:\(|{s}|$)")),
+            art_citation_line: mk(format!(
+                r"\A{s}*제{s}*{d}+{s}*조(?:{s}*의{s}*{d}+)?{s}+(?:제{s}*{d}+{s}*(?:항|호)|(?:및|또는|과|와|내지|부터|까지|의|에|을|를|은|는|이|가)(?:{s}|$))"
+            )),
             // (?m)(?=^\s*\d+(?:의\d+)?\.\s)
             item_split: mk(format!(r"\A{s}*{d}+(?:의{d}+)?\.{s}")),
+            date_line: mk(format!(r"\A{s}*{d}{{4}}\.{s}*{d}{{1,2}}\.{s}*{d}{{1,2}}\.")),
             // \s*(\d+)(?:의(\d+))?\.
             para_item_head: mk(format!(r"\A{s}*({d}+)(?:의({d}+))?\.")),
             // 제\s*(\d+)\s*조(?:\s*의\s*(\d+))?\s*(?:\(([^)]*)\))?
@@ -153,13 +161,39 @@ fn split_lookahead<'a>(text: &'a str, at: impl Fn(&'a str, usize) -> bool, line_
 }
 
 fn art_split(text: &str) -> Vec<&str> {
-    let r = &rx().art_split;
-    split_lookahead(text, |t, i| i < t.len() && r.is_match(&t[i..]), true)
+    let r = rx();
+    split_lookahead(
+        text,
+        |t, i| i < t.len() && r.art_split.is_match(&t[i..]) && !r.art_citation_line.is_match(&t[i..]),
+        true,
+    )
 }
 
 fn item_split(text: &str) -> Vec<&str> {
-    let r = &rx().item_split;
-    split_lookahead(text, |t, i| i < t.len() && r.is_match(&t[i..]), true)
+    let r = rx();
+    split_lookahead(
+        text,
+        |t, i| i < t.len() && r.item_split.is_match(&t[i..]) && !r.date_line.is_match(&t[i..]),
+        true,
+    )
+}
+
+/// 중첩 괄호를 포함한 조 제목과 머리말 끝 위치를 찾는다 (#581).
+fn article_title(body: &str, title_start: usize) -> (String, usize) {
+    let open = title_start - 1;
+    let mut depth = 0usize;
+    for (i, c) in body[open..].char_indices() {
+        if c == '(' {
+            depth += 1;
+        } else if c == ')' {
+            depth -= 1;
+            if depth == 0 {
+                let close = open + i;
+                return (body[title_start..close].to_string(), close + c.len_utf8());
+            }
+        }
+    }
+    (body[title_start..].to_string(), body.len())
 }
 
 fn para_split(text: &str) -> Vec<&str> {
@@ -357,7 +391,10 @@ fn articles_from_text(full: &str) -> R<Vec<Art>> {
             None => continue,
         };
         let code = artnum(m.get(1).unwrap().as_str(), m.get(2).map_or("", |g| g.as_str()))?;
-        let mend = m.get(0).unwrap().end();
+        let (title, mend) = match m.get(3) {
+            Some(g) => article_title(body, g.start()),
+            None => (String::new(), m.get(0).unwrap().end()),
+        };
         let mut paras = Vec::new();
         let rest = &body[mend..];
         let ps = para_split(rest);
@@ -388,7 +425,7 @@ fn articles_from_text(full: &str) -> R<Vec<Art>> {
         }
         arts.push(Art {
             code,
-            title: m.get(3).map_or("", |g| g.as_str()).to_string(),
+            title,
             text: strip(&head).to_string(),
             deleted: deleted(body),
             paras,
@@ -1826,6 +1863,40 @@ mod heading_tests {
             let arts = articles_from_text(&text).unwrap();
             assert_eq!(arts[0].text, "제1조(목적) 가.", "heading not removed: {heading}");
         }
+    }
+}
+
+#[cfg(test)]
+mod text_article_tests {
+    use super::{articles_from_text, Int};
+
+    #[test]
+    fn citation_line_does_not_start_a_new_article() {
+        let arts = articles_from_text(
+            "제2조(벌칙) 다음 각 호의 어느 하나에 해당하는 자는 처벌한다.\n제5조 제1항을 위반한 자\n제3조(준용) 제1조의 규정을 준용한다.",
+        )
+        .unwrap();
+        let codes: Vec<Int> = arts.iter().map(|a| a.code.clone()).collect();
+        assert_eq!(codes, vec![Int::Small(2000), Int::Small(3000)]);
+        assert!(arts[0].text.contains("제5조 제1항을 위반한 자"), "{}", arts[0].text);
+    }
+
+    #[test]
+    fn date_lines_are_not_item_numbers() {
+        let arts = articles_from_text(
+            "제2조(시행) 다음 각 호의 구분에 따른다.\n2026. 1. 1.부터 시행하는 사항\n2027. 1. 1.부터 시행하는 사항",
+        )
+        .unwrap();
+        assert_eq!(arts.len(), 1);
+        assert!(arts[0].paras.iter().all(|p| p.items.is_empty()));
+        assert!(arts[0].text.contains("2026. 1. 1.부터 시행하는 사항"), "{}", arts[0].text);
+        assert!(arts[0].text.contains("2027. 1. 1.부터 시행하는 사항"), "{}", arts[0].text);
+    }
+
+    #[test]
+    fn nested_parentheses_in_article_title_are_preserved() {
+        let arts = articles_from_text("제1조(정의(용어)) 이 훈령에서 사용하는 용어는 다음과 같다.").unwrap();
+        assert_eq!(arts[0].title, "정의(용어)");
     }
 }
 
