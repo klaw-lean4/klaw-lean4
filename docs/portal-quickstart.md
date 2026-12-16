@@ -81,3 +81,24 @@ powershell -ExecutionPolicy Bypass -File scripts\connect-worker.ps1 --config .\w
 | `--heartbeat-sec <SEC>` | 설정/기본값 | 하트비트 전송 주기 (초) |
 | `--once` | 꺼짐 | 하트비트 1회만 전송하고 종료 |
 | `--release` | 꺼짐 | Rust 바이너리를 `--release` 프로필로 빌드·실행 |
+
+---
+
+## 3. 포털 뷰포트 자동 검증
+
+`web/` 포털이 데스크톱(1440×900·1280×800)과 모바일(390×844) 뷰포트에서 가로로 잘리지 않고,
+콘솔 오류 없이, 백엔드가 없을 때 `오프라인 스냅샷`으로 폴백하는지 Playwright로 확인합니다.
+백엔드(`klaw-serve`)는 필요 없습니다. `/v1/**` 요청은 테스트가 끊고, 외부 웹폰트 CDN도 빈 CSS로 대체합니다.
+
+```bash
+cd web
+npm ci
+npm run test:viewport:install   # Chromium + 필요한 시스템 패키지 1회 설치
+npm run test:viewport           # 3개 뷰포트 × 8개 테스트
+```
+
+- 결과 리포트: `web/playwright-report/index.html`, 실패 흔적(스크린샷·trace): `web/test-results/`
+- 한 뷰포트만: `npx playwright test --project=mobile-390x844`
+- 판정 기준: 문서와 하단 도크에 가로 스크롤이 없고, 뷰포트 밖으로 나간 요소가 없으며,
+  앱이 남긴 콘솔 오류와 처리되지 않은 예외가 0건입니다. 다이어그램처럼 `overflow-x: auto`로
+  감싼 영역 안의 내용은 스크롤해서 볼 수 있으므로 정상으로 봅니다.

@@ -107,7 +107,7 @@ function PortalShell() {
       {/* Bottom-Center Liquid Glass Floating Dock (5 Tabs) */}
       <nav
         aria-label="주 탐색 도크"
-        className="fixed bottom-4 sm:bottom-5 inset-x-0 mx-auto w-fit max-w-[calc(100vw-16px)] z-40 nr-liquid-dock px-1.5 py-1.5 flex items-center gap-1 overflow-x-auto"
+        className="fixed bottom-4 sm:bottom-5 inset-x-0 mx-auto w-fit max-w-[calc(100vw-16px)] z-40 nr-liquid-dock px-1.5 py-1.5 flex items-center gap-1"
       >
         {TABS.map((t) => {
           const Icon = t.icon;
@@ -118,15 +118,17 @@ function PortalShell() {
               type="button"
               onClick={() => setTab(t.id)}
               aria-current={active ? "page" : undefined}
-              className={`flex items-center gap-1.5 rounded-full px-3 sm:px-3.5 py-2 text-[11px] sm:text-xs font-medium whitespace-nowrap shrink-0 ${
+              aria-label={t.label}
+              title={t.label}
+              className={`flex items-center justify-center gap-1.5 rounded-full p-3 sm:px-3.5 sm:py-2 text-[11px] sm:text-xs font-medium whitespace-nowrap shrink-0 ${
                 active
                   ? "nr-liquid-btn-active"
                   : "text-foreground/75 hover:text-foreground hover:bg-black/5 dark:hover:bg-white/8"
               }`}
             >
-              <Icon className="w-3.5 h-3.5 shrink-0" />
+              <Icon className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" />
+              <span className="hidden sm:inline md:hidden">{t.shortLabel}</span>
               <span className="hidden md:inline">{t.label}</span>
-              <span className="md:hidden">{t.shortLabel}</span>
             </button>
           );
         })}
