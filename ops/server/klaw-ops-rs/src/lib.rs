@@ -1,6 +1,8 @@
 //! klaw-ops 공용 유틸리티 (무의존성 순수 std Rust).
 //! env 설정 읽기, 최소 JSON 파서/직렬화, 시그널/flock 래퍼, Discord 알림(curl) 지원.
 
+pub mod actions;
+
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
