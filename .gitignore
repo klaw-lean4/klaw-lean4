@@ -17,3 +17,4 @@ site/assets/img/logo.svg
 site/assets/img/banner-*.svg
 ops/server/klaw-queue-rs/target/
 .klaw-portal-store/
+/target/
