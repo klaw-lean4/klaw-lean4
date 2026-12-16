@@ -1185,7 +1185,7 @@ pub fn handle_request(state: &ServeState, method: &str, raw_target: &str) -> Htt
             .unwrap_or(50)
             .clamp(1, 200);
         let mut out = Vec::new();
-        for row in &state.manifest.laws {
+        for row in state.manifest_by_id.values() {
             let (kind, level) = classify_kind_and_level(&row.kind, &row.name);
             if !kind_f.is_empty() && kind_f != "all" && kind != kind_f {
                 continue;
@@ -1223,10 +1223,10 @@ pub fn handle_request(state: &ServeState, method: &str, raw_target: &str) -> Htt
                 "plane1": {
                     "generation": state.manifest.version,
                     "snap_date": snap,
-                    "laws_count": state.manifest.laws.len(),
-                    "articles_count": state.articles_by_law.values().map(|v| v.len()).sum::<usize>(),
+                    "laws_count": state.manifest.laws_count,
+                    "articles_count": state.manifest.arts_count,
                     "ir_units_count": state.norms_by_law.values().map(|v| v.len()).sum::<usize>(),
-                    "csr_edges_count": state.graph.edges.len(),
+                    "csr_edges_count": state.manifest.edges_count,
                     "packfile_ram_mb": 512
                 },
                 "plane2": {
