@@ -1109,8 +1109,12 @@ struct TableEquiv {
 }
 
 fn emit(tables: &mut [Table], crimes: &[Crime], out: &Path) -> (Vec<String>, Vec<TableEquiv>, usize) {
+    let lpath = out.join("lean").join("KLawC").join("Limitations.lean");
     let good_idx: Vec<usize> = tables.iter().enumerate().filter(|(_, t)| t.rows.is_some()).map(|(i, _)| i).collect();
     if good_idx.is_empty() {
+        if lpath.exists() {
+            let _ = std::fs::remove_file(&lpath);
+        }
         return (Vec::new(), Vec::new(), 0);
     }
     let mut lines: Vec<String> = vec![

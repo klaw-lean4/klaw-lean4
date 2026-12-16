@@ -4,7 +4,7 @@
 //! - 치환쌍(`subs`)이 있는 준용 간선마다 피준용 조(항)의 sem 줄(`OUT/sem/<dst>.jsonl`, 디스크에서 읽음)을 골라
 //!   글을 바꾸고, 호출 법령의 `law_records(...)[0]`(규범)을 만들어 `idx`(10,000,001 부터)·`junyong_from` 을 붙여
 //!   `OUT/shards/norm-NN.jsonl` 끝에 덧붙인다.
-//! - 실제로 일어난 치환을 `OUT/junyong_audit.jsonl` 에 쓴다(하나도 없으면 파일을 건드리지 않음).
+//! - 실제로 일어난 치환을 `OUT/junyong_audit.jsonl` 에 쓴다(하나도 없으면 기존 잔류 파일을 지운다).
 //! - 옮긴 규범 수를 돌려준다.
 //!
 //! 파이썬은 피준용 법령의 sem 줄 전체를 dict 에 들고 있지만, 이 판은 간선이 쓰는 조의 `ok` 인 조·항 줄만 든다.
@@ -351,12 +351,15 @@ pub fn propagate(
     for (_, mut f) in files {
         f.flush().map_err(|e| e.to_string())?;
     }
+    let audit_path = env.out.join("junyong_audit.jsonl");
     if !audit.is_empty() {
-        let mut f = BufWriter::new(File::create(env.out.join("junyong_audit.jsonl")).map_err(|e| e.to_string())?);
+        let mut f = BufWriter::new(File::create(&audit_path).map_err(|e| e.to_string())?);
         for e in audit {
             f.write_all(&pyjson::line(&Value::Object(e), env.style)).map_err(|e| e.to_string())?;
         }
         f.flush().map_err(|e| e.to_string())?;
+    } else if audit_path.exists() {
+        std::fs::remove_file(&audit_path).map_err(|e| e.to_string())?;
     }
     Ok(n_moved)
 }
@@ -374,5 +377,24 @@ mod tests {
         assert_eq!(au.len(), 2);
         assert!(ends_hangul("가\n"));
         assert!(!ends_hangul("a"));
+    }
+
+    #[test]
+    fn propagate_removes_stale_junyong_audit_when_empty() {
+        let dir = std::env::temp_dir().join(format!("klaw_junyong_stale_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let audit_p = dir.join("junyong_audit.jsonl");
+        std::fs::write(&audit_p, "{\"stale\":true}\n").unwrap();
+        let env = JunyongEnv {
+            out: &dir,
+            style: Style::Std,
+            chains: None,
+            knp: None,
+        };
+        let moved = propagate(&[], &HashMap::new(), &HashMap::new(), &env).unwrap();
+        assert_eq!(moved, 0);
+        assert!(!audit_p.exists(), "치환 0건일 때 잔류 junyong_audit.jsonl 이 제거되어야 함");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

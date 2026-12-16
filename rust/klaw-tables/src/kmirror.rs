@@ -673,7 +673,11 @@ fn lean_item(i: &Item2) -> String {
 }
 
 pub fn emit(items: &[Item2], out: &Path) -> Vec<String> {
+    let mpath = out.join("lean/KLawC/Mirrors.lean");
     if items.is_empty() {
+        if mpath.exists() {
+            let _ = std::fs::remove_file(&mpath);
+        }
         return vec![];
     }
     let mut l: Vec<String> = vec![

@@ -434,6 +434,11 @@ fn cmd_run(o: HashMap<String, String>) {
             }
             let jenv = junyong::JunyongEnv { out: &out, style, chains: Some(&chains), knp: knp.as_ref() };
             n_moved = junyong::propagate(&edges, &src_laws, &dst_expired, &jenv).unwrap_or_else(|e| die(&format!("propagate_junyong: {e}")));
+        } else {
+            let stale_audit = out.join("junyong_audit.jsonl");
+            if stale_audit.exists() {
+                let _ = std::fs::remove_file(&stale_audit);
+            }
         }
     }
 

@@ -961,7 +961,11 @@ fn lean_pair(k: usize, p: &Pair) -> String {
 }
 
 fn emit(pairs: &[Pair], out: &Path) -> Vec<&'static str> {
+    let qpath = out.join("lean").join("KLawC").join("Quorums.lean");
     if pairs.is_empty() {
+        if qpath.exists() {
+            let _ = std::fs::remove_file(&qpath);
+        }
         return vec![];
     }
     let var_desc: Vec<String> = VAR_NAMES.iter().enumerate().map(|(i, n)| format!("{i} {n}")).collect();

@@ -65,6 +65,8 @@ pub struct Law {
     #[serde(default)]
     pub file: String,
     #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
     pub plain_text: Option<String>,
     #[serde(default)]
     pub annexes: Vec<Annex>,
