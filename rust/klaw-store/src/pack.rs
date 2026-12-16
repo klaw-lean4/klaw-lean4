@@ -28,6 +28,16 @@ pub enum PackFormatVersion {
     V1Deflate,
 }
 
+/// 이 빌드의 리더가 읽을 수 있는 pack 포맷과 쓰기 포맷 목록 `(이름, 읽기 가능 여부)`.
+/// Phase 5C 이중 읽기 상태를 서버 지표로 노출할 때 쓴다. v2(zstd)는 판별·거부만 하므로
+/// `readable = false` 이고, 이중 읽기를 붙이는 단계에서 이 값이 같이 바뀐다.
+pub const SUPPORTED_PACK_FORMATS: &[(&str, bool)] = &[("v1_deflate", true), ("v2_zstd", false)];
+
+/// [`SUPPORTED_PACK_FORMATS`] 참조.
+pub fn supported_pack_formats() -> &'static [(&'static str, bool)] {
+    SUPPORTED_PACK_FORMATS
+}
+
 /// `KLWP` 매직 4바이트 + 포맷 버전 u32 LE를 판별한다.
 /// 알 수 없는 매직·버전, 절단된 헤더는 패닉 없이 에러를 반환한다.
 pub fn detect_pack_format(header: &[u8]) -> Result<PackFormatVersion, String> {
