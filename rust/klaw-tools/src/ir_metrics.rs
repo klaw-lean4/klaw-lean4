@@ -411,7 +411,7 @@ fn format_art_loc(art_val: Option<&Value>, para_val: Option<&Value>, item_val: O
 fn mod_ko(m: &str) -> &str {
     match m {
         "OBL" => "의무",
-        "PROHIB" => "금지",
+        "PROH" | "PROHIB" => "금지",
         "PERM" => "허용",
         "NOPOWER" => "무권한",
         "POWER" => "권한",
@@ -1436,7 +1436,7 @@ mod tests {
             r#"{"grade":"C","kind":"수치 불일치","unit":"day","subj":"사업자","a":{"law_name":"공정위 의결","art":500000000,"para":1,"lo":[30,1],"hi":[30,1]},"b":{"law_name":"가상법","art":5000,"lo":[10,1],"hi":[10,1]}}"#.to_string(),
         ];
         let c_lines = vec![
-            r#"{"grade":"B","kind":"규범 충돌","subj":"신청인","act":"신고","a":{"law_name":"해석A","art":500000000,"para":0,"mod":"OBL"},"b":{"law_name":"가상법","art":3000,"mod":"PROHIB"}}"#.to_string(),
+            r#"{"grade":"B","kind":"규범 충돌","subj":"신청인","act":"신고","a":{"law_name":"해석A","art":500000000,"para":0,"mod":"OBL"},"b":{"law_name":"가상법","art":3000,"mod":"PROH"}}"#.to_string(),
         ];
 
         fs::write(dir1.join("faults.jsonl"), f_lines.join("\n") + "\n").unwrap();
@@ -1459,6 +1459,16 @@ mod tests {
         assert_eq!(s1[1]["grade"], "B");
         assert_eq!(s1[1]["kind"], "규범 충돌");
         assert_eq!(s1[1]["art"], "회답 ↔ 제3조");
+        let b_summary = s1[1]["summary"].as_str().unwrap_or("");
+        assert!(b_summary.contains("(의무 vs 금지)"), "PROH 양상이 한국어 '금지'로 표시되어야 함: {b_summary}");
+        assert!(!b_summary.contains("PROH"), "원시 영문 양상 코드가 노출되면 안 됨: {b_summary}");
+        assert_eq!(mod_ko("OBL"), "의무");
+        assert_eq!(mod_ko("PROH"), "금지");
+        assert_eq!(mod_ko("PROHIB"), "금지");
+        assert_eq!(mod_ko("PERM"), "허용");
+        assert_eq!(mod_ko("NOPOWER"), "무권한");
+        assert_eq!(mod_ko("POWER"), "권한");
+        assert_eq!(mod_ko("EXEMPT"), "면제");
         assert_eq!(s1[2]["grade"], "C");
         assert_eq!(s1[2]["kind"], "수치 불일치");
         // 민감정보가 들어 있는 quote는 비워지고 항목 자체는 유지되어야 한다.

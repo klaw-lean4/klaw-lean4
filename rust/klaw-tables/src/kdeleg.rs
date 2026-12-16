@@ -408,8 +408,12 @@ fn kind_of(v: &str) -> &'static str {
 }
 
 pub fn emit(recs: &[Rec], out: &Path) -> Vec<&'static str> {
+    let dpath = out.join("lean").join("KLawC").join("Delegs.lean");
     let fs: Vec<&Rec> = recs.iter().filter(|r| r.verdict != "exact" && !r.spelling).collect();
     if fs.is_empty() {
+        if dpath.exists() {
+            let _ = std::fs::remove_file(&dpath);
+        }
         return vec![];
     }
     let mut lines: Vec<String> = vec![
@@ -562,5 +566,19 @@ mod tests {
         assert_eq!(recs.len(), 1, "trailing context parent skeleton must not shadow raw parent");
         assert_eq!(recs[0].verdict, "exact");
         assert_eq!(why.get("parentContext"), None);
+    }
+
+    #[test]
+    fn emit_removes_stale_delegs_lean_when_findings_become_empty() {
+        let dir = std::env::temp_dir().join(format!("klaw_kdeleg_stale_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lean_dir = dir.join("lean").join("KLawC");
+        std::fs::create_dir_all(&lean_dir).unwrap();
+        let dpath = lean_dir.join("Delegs.lean");
+        std::fs::write(&dpath, "-- stale").unwrap();
+        let mods = emit(&[], &dir);
+        assert!(mods.is_empty());
+        assert!(!dpath.exists(), "0건 전이 시 기존 Delegs.lean 이 삭제되어야 함");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

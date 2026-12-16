@@ -1039,12 +1039,16 @@ fn lean_item(it: &Item) -> String {
 }
 
 fn emit(chains: &[ChainRec], out: &Path) -> Vec<String> {
+    let spath = out.join("lean").join("KLawC").join("Surcharges.lean");
     let items: Vec<(usize, usize, &ReadingRec)> = chains
         .iter()
         .enumerate()
         .flat_map(|(k, c)| c.readings.iter().enumerate().map(move |(j, r)| (k, j, r)))
         .collect();
     if items.is_empty() {
+        if spath.exists() {
+            let _ = std::fs::remove_file(&spath);
+        }
         return vec![];
     }
     let mut lines: Vec<String> = vec![

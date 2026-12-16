@@ -969,15 +969,30 @@ impl Build {
     }
 }
 
-fn outputs_ready(out: &Path, no_sem: bool, no_lean: bool) -> bool {
+fn outputs_ready(out: &Path, no_sem: bool, no_lean: bool, has_trty: bool) -> bool {
     let ex = |n: &str| out.join(n).exists();
     if !(ex("summary.json") && ex("faults.jsonl")) {
         return false;
     }
-    for f in ["brackets.jsonl", "equiv.jsonl", "caps.jsonl", "surcharges.jsonl", "amend_impact.jsonl", "quorum.jsonl"] {
+    for f in [
+        "brackets.jsonl",
+        "equiv.jsonl",
+        "caps.jsonl",
+        "surcharges.jsonl",
+        "amend_impact.jsonl",
+        "quorum.jsonl",
+        "deleg.jsonl",
+        "mirrors.jsonl",
+        "limitation.jsonl",
+        "hours.jsonl",
+        "expiry.jsonl",
+    ] {
         if !ex(f) {
             return false;
         }
+    }
+    if has_trty && !ex("treaty_cites.jsonl") {
+        return false;
     }
     if !no_sem {
         for f in ["coverage.json", "conflicts.jsonl", "resolved.jsonl", "quantity_conflicts.jsonl", "definition_conflicts.jsonl",
@@ -995,7 +1010,7 @@ fn outputs_ready(out: &Path, no_sem: bool, no_lean: bool) -> bool {
 
 fn stage_prepare(b: &mut Build) -> R<bool> {
     fs::create_dir_all(&b.out).map_err(e("mkdir out"))?;
-    b.outputs_ok = outputs_ready(&b.out, b.a.no_sem, b.a.no_lean);
+    b.outputs_ok = outputs_ready(&b.out, b.a.no_sem, b.a.no_lean, !b.trty_dirs.is_empty());
     if b.np_layer == Some(false) {
         eprintln!("[주의] 명사구 층 꺼짐: libkiwi 또는 모델 경로가 없습니다 (KLAW_KIWI_LIB, KLAW_KIWI_MODEL). 명사구 층 없이 실행합니다.");
     }
@@ -5309,6 +5324,43 @@ mod tests {
         assert_eq!(dst["treaties"]["treaties_with_articles"], json!(2100));
         assert_eq!(dst["treaties"]["cites"], json!(10));
         assert_eq!(dst["treaties"]["live"], json!(8));
+    }
+
+    #[test]
+    fn outputs_ready_detects_missing_table_expiry_and_treaty_outputs() {
+        let dir = std::env::temp_dir().join(format!("klaw_outputs_ready_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let required = [
+            "summary.json",
+            "faults.jsonl",
+            "brackets.jsonl",
+            "equiv.jsonl",
+            "caps.jsonl",
+            "surcharges.jsonl",
+            "amend_impact.jsonl",
+            "quorum.jsonl",
+            "deleg.jsonl",
+            "mirrors.jsonl",
+            "limitation.jsonl",
+            "hours.jsonl",
+            "expiry.jsonl",
+        ];
+        for f in required {
+            fs::write(dir.join(f), "").unwrap();
+        }
+        assert!(outputs_ready(&dir, true, true, false));
+        assert!(!outputs_ready(&dir, true, true, true), "trty 활성 시 treaty_cites.jsonl 누락을 감지해야 함");
+        fs::write(dir.join("treaty_cites.jsonl"), "").unwrap();
+        assert!(outputs_ready(&dir, true, true, true));
+
+        for missing in ["deleg.jsonl", "mirrors.jsonl", "limitation.jsonl", "hours.jsonl", "expiry.jsonl"] {
+            let p = dir.join(missing);
+            fs::remove_file(&p).unwrap();
+            assert!(!outputs_ready(&dir, true, true, false), "{missing} 삭제 시 outputs_ready 는 false 여야 함");
+            fs::write(&p, "").unwrap();
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

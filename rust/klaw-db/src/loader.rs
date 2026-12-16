@@ -305,17 +305,47 @@ pub fn discover_xml_files(raw_dir: &Path, kind: &str) -> Vec<PathBuf> {
     Vec::new()
 }
 
+fn next_effective_subquery(law_id: &str, mst: &str, after_date: &str) -> String {
+    format!(
+        "(SELECT effective FROM law_version WHERE law_id = {} AND mst <> {} AND effective > {}::date ORDER BY effective ASC LIMIT 1)",
+        sql_quote_str(law_id),
+        sql_quote_str(mst),
+        sql_quote_str(after_date)
+    )
+}
+
 fn valid_range_sql(valid: &str, law_id: &str, mst: &str) -> String {
     let v = valid.trim();
     if v.starts_with('[') && v.ends_with(",)") {
         let lower = v[1..v.len() - 2].trim();
-        format!(
-            "daterange({}::date, (SELECT effective FROM law_version WHERE law_id = {} AND mst <> {} AND effective > {}::date ORDER BY effective ASC LIMIT 1))",
-            sql_quote_str(lower),
-            sql_quote_str(law_id),
-            sql_quote_str(mst),
-            sql_quote_str(lower)
-        )
+        let next_eff = next_effective_subquery(law_id, mst, lower);
+        format!("daterange({}::date, {next_eff}, '[)')", sql_quote_str(lower))
+    } else {
+        format!("{}::daterange", sql_quote_str(v))
+    }
+}
+
+fn article_valid_range_sql(
+    valid: &str,
+    version_effective: NaiveDate,
+    law_id: &str,
+    mst: &str,
+) -> String {
+    let v = valid.trim();
+    if v.starts_with('[') && v.ends_with(",)") {
+        let a_lower = v[1..v.len() - 2].trim();
+        let v_lower = version_effective.format("%Y-%m-%d").to_string();
+        let next_eff = next_effective_subquery(law_id, mst, &v_lower);
+        if a_lower == v_lower {
+            format!("daterange({}::date, {next_eff}, '[)')", sql_quote_str(a_lower))
+        } else {
+            format!(
+                "daterange(CASE WHEN {next_eff} IS NOT NULL AND {}::date >= {next_eff} THEN {}::date ELSE {}::date END, {next_eff}, '[)')",
+                sql_quote_str(a_lower),
+                sql_quote_str(&v_lower),
+                sql_quote_str(a_lower)
+            )
+        }
     } else {
         format!("{}::daterange", sql_quote_str(v))
     }
@@ -373,26 +403,22 @@ pub fn build_load_sql(
             Some(d) => format!("{}::date", sql_quote_str(&d.format("%Y-%m-%d").to_string())),
             None => "NULL".into(),
         };
+        let law_q = sql_quote_str(&r.law_id);
+        let mst_q = sql_quote_str(&r.mst);
         lines.push(format!(
-            "UPDATE article SET valid = daterange(lower(valid), {eff_sql}, '[)') WHERE law_id = {} AND mst <> {} AND upper_inf(valid) AND lower(valid) < {eff_sql};",
-            sql_quote_str(&r.law_id),
-            sql_quote_str(&r.mst)
+            "WITH _del_ver AS (DELETE FROM law_version WHERE law_id = {law_q} AND mst <> {mst_q} AND effective = {eff_sql} RETURNING mst) INSERT INTO es_outbox (mst, op) SELECT mst, 'delete' FROM _del_ver;"
         ));
         lines.push(format!(
-            "UPDATE law_version SET valid = daterange(lower(valid), {eff_sql}, '[)') WHERE law_id = {} AND mst <> {} AND upper_inf(valid) AND effective < {eff_sql};",
-            sql_quote_str(&r.law_id),
-            sql_quote_str(&r.mst)
+            "WITH _upd_art AS (UPDATE article a SET valid = daterange(CASE WHEN lower(a.valid) < {eff_sql} THEN lower(a.valid) ELSE v.effective END, {eff_sql}, '[)') FROM law_version v WHERE a.mst = v.mst AND a.law_id = {law_q} AND a.mst <> {mst_q} AND v.effective < {eff_sql} AND (upper_inf(a.valid) OR upper(a.valid) > {eff_sql}) RETURNING a.mst), _upd_ver AS (UPDATE law_version SET valid = daterange(lower(valid), {eff_sql}, '[)') WHERE law_id = {law_q} AND mst <> {mst_q} AND effective < {eff_sql} AND (upper_inf(valid) OR upper(valid) > {eff_sql}) RETURNING mst) INSERT INTO es_outbox (mst, op) SELECT DISTINCT mst, 'upsert' FROM (SELECT mst FROM _upd_art UNION SELECT mst FROM _upd_ver) _closed;"
         ));
         lines.push(format!(
-            "INSERT INTO law_version (mst, law_id, name, promulgated, promul_no, effective, valid, raw_hash) VALUES ({}, {}, {}, {prom_sql}, {}, {eff_sql}, {}, {}) ON CONFLICT (mst) DO UPDATE SET name = EXCLUDED.name, promulgated = EXCLUDED.promulgated, promul_no = EXCLUDED.promul_no, effective = EXCLUDED.effective, valid = EXCLUDED.valid, raw_hash = EXCLUDED.raw_hash;",
-            sql_quote_str(&r.mst),
-            sql_quote_str(&r.law_id),
+            "INSERT INTO law_version (mst, law_id, name, promulgated, promul_no, effective, valid, raw_hash) VALUES ({mst_q}, {law_q}, {}, {prom_sql}, {}, {eff_sql}, {}, {}) ON CONFLICT (mst) DO UPDATE SET name = EXCLUDED.name, promulgated = EXCLUDED.promulgated, promul_no = EXCLUDED.promul_no, effective = EXCLUDED.effective, valid = EXCLUDED.valid, raw_hash = EXCLUDED.raw_hash;",
             sql_quote_str(&r.name),
             sql_quote_str(&r.promul_no),
             valid_range_sql(&r.valid, &r.law_id, &r.mst),
             sql_quote_str(&r.raw_hash)
         ));
-        lines.push(format!("DELETE FROM article WHERE mst = {};", sql_quote_str(&r.mst)));
+        lines.push(format!("DELETE FROM article WHERE mst = {mst_q};"));
         for a in &r.articles {
             let body_json = serde_json::to_string(&a.body).unwrap_or_else(|_| "{}".into());
             lines.push(format!(
@@ -403,7 +429,7 @@ pub fn build_load_sql(
                 a.jo,
                 a.jo_br,
                 a.ord,
-                valid_range_sql(&a.valid, &a.law_id, &a.mst),
+                article_valid_range_sql(&a.valid, r.effective, &a.law_id, &a.mst),
                 sql_quote_str(&a.title),
                 sql_quote_str(&body_json),
                 sql_quote_str(&a.text)
@@ -510,5 +536,56 @@ mod tests {
         let sql = build_load_sql(&[], NaiveDate::from_ymd_opt(2026, 12, 14).unwrap(), &["law".into()], "test");
         assert!(sql.contains("WHERE id = currval(pg_get_serial_sequence('load_log', 'id'));"));
         assert!(!sql.contains("SELECT max(id) FROM load_log"));
+    }
+
+    #[test]
+    fn build_load_sql_emits_outbox_for_superseded_versions_and_clamps_deferred_articles() {
+        let eff = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let art_eff = NaiveDate::from_ymd_opt(2026, 9, 1).unwrap();
+        let rec = VersionRecord {
+            mst: "law:200".into(),
+            law_id: "law:001234".into(),
+            kind: "law".into(),
+            level: "법률".into(),
+            name: "적재검증법".into(),
+            promulgated: NaiveDate::from_ymd_opt(2026, 5, 1),
+            promul_no: "20002".into(),
+            effective: eff,
+            valid: "[2026-06-01,)".into(),
+            raw_hash: "deadbeef".into(),
+            fetched_on: eff,
+            raw_xml: b"<law/>".to_vec(),
+            articles: vec![ArticleRow {
+                mst: "law:200".into(),
+                law_id: "law:001234".into(),
+                part: "본칙".into(),
+                jo: 1,
+                jo_br: 0,
+                ord: 0,
+                effective: Some(art_eff),
+                valid: "[2026-09-01,)".into(),
+                title: "목적".into(),
+                body: json!({"code": 1000}),
+                text: "제1조(목적) 개정 조문이다.".into(),
+            }],
+            dup_articles: 0,
+        };
+        let sql = build_load_sql(&[rec], eff, &["law".into()], "unit-test");
+        assert!(
+            sql.contains("DELETE FROM law_version WHERE law_id = 'law:001234' AND mst <> 'law:200' AND effective = '2026-06-01'::date RETURNING mst) INSERT INTO es_outbox (mst, op) SELECT mst, 'delete' FROM _del_ver;"),
+            "동일 시행일 구판 교체 및 delete outbox CTE 누락: {sql}"
+        );
+        assert!(
+            sql.contains("RETURNING mst) INSERT INTO es_outbox (mst, op) SELECT DISTINCT mst, 'upsert' FROM (SELECT mst FROM _upd_art UNION SELECT mst FROM _upd_ver) _closed;"),
+            "구판 valid 종료 시 구판 mst upsert outbox CTE 누락: {sql}"
+        );
+        assert!(
+            sql.contains("INSERT INTO es_outbox (mst, op) VALUES ('law:200', 'upsert');"),
+            "신판 mst upsert outbox 누락: {sql}"
+        );
+        assert!(
+            sql.contains("CASE WHEN (SELECT effective FROM law_version WHERE law_id = 'law:001234' AND mst <> 'law:200' AND effective > '2026-06-01'::date ORDER BY effective ASC LIMIT 1) IS NOT NULL AND '2026-09-01'::date >="),
+            "유예 조문 지연 적재 시 소속 판 시행일 기준 상한 조회 및 하한 클램핑 누락: {sql}"
+        );
     }
 }
