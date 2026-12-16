@@ -107,7 +107,7 @@ fn summaries(out: &Path, part: &str) -> Vec<PathBuf> {
         let name = entry.file_name();
         let s = name.to_string_lossy();
         let bytes = s.as_bytes();
-        if bytes.len() == 3 && bytes[0] == b'p' && bytes[1].is_ascii_digit() && bytes[2].is_ascii_digit() {
+        if bytes.len() >= 2 && bytes[0] == b'p' && bytes[1..].iter().all(u8::is_ascii_digit) {
             let p = entry.path().join("summary.json");
             if p.is_file() {
                 found.push(p);
@@ -179,7 +179,16 @@ pub fn report(out: &Path) -> Result<String, String> {
                 }
             }
         }
-        let laws_n = rows[0].get("laws").and_then(|v| v.as_i64()).unwrap_or(0);
+        let laws_n: i64 = if part == "ordin" && shards > 0 {
+            rows.iter()
+                .filter_map(|r| r.get("laws").and_then(|v| v.as_i64()))
+                .max()
+                .unwrap_or(0)
+        } else {
+            rows.iter()
+                .filter_map(|r| r.get("laws").and_then(|v| v.as_i64()))
+                .sum()
+        };
         let note = if part == "ordin" && shards > 0 {
             let completed_shards = if rows.len() == 1 {
                 rows[0]
@@ -344,6 +353,58 @@ mod tests {
         assert!(merged_txt.contains("- ordin (조각 2/2개, 법령 수는 문맥 포함): 법령 20, 인용 7, 진단 B 3, C 3"));
         assert!(!merged_txt.contains("일부만"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn report_and_export_include_three_digit_shards() {
+        let dir = std::env::temp_dir().join(format!("klaw_cs_p100_{}", std::process::id()));
+        let exp = std::env::temp_dir().join(format!("klaw_cs_p100_exp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&exp);
+        fs::create_dir_all(dir.join("ordin/p00")).unwrap();
+        fs::create_dir_all(dir.join("ordin/p100")).unwrap();
+        fs::write(
+            dir.join("ordin/p00/summary.json"),
+            r#"{"laws":10,"refs":2,"faults":{"A":1}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ordin/p100/summary.json"),
+            r#"{"laws":7,"refs":5,"faults":{"A":2,"B":1}}"#,
+        )
+        .unwrap();
+
+        let txt = report(&dir).unwrap();
+        assert!(txt.contains("- ordin: 법령 17, 인용 7, 진단 A 3, B 1"), "{txt}");
+
+        export(&dir, &exp).unwrap();
+        assert!(exp.join("ordin/p00/summary.json").is_file());
+        assert!(exp.join("ordin/p100/summary.json").is_file());
+
+        // build_status.json 에 ordin_shards 가 기록된 문맥 포함 샤드 출력에서도 p100 을 누락하지 않는다.
+        fs::write(
+            dir.join("build_status.json"),
+            r#"{"result":"ok","ordin_shards":["p00","p100"],"steps":[]}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ordin/p00/summary.json"),
+            r#"{"laws":20,"refs":2,"faults":{"A":1}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ordin/p100/summary.json"),
+            r#"{"laws":20,"refs":5,"faults":{"A":2,"B":1}}"#,
+        )
+        .unwrap();
+        let txt_with_status = report(&dir).unwrap();
+        assert!(
+            txt_with_status.contains("- ordin (조각 2/2개, 법령 수는 문맥 포함): 법령 20, 인용 7, 진단 A 3, B 1"),
+            "{txt_with_status}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&exp);
     }
 
     #[cfg(unix)]

@@ -689,6 +689,8 @@ fn skeleton(mut law: Value) -> Value {
     let o = law.as_object_mut().unwrap();
     o.insert("context".into(), Value::Bool(true));
     o.insert("addendum".into(), Value::String(String::new()));
+    o.insert("roundtrip_checked".into(), json!(0));
+    o.insert("roundtrip_ok".into(), json!(0));
     let annexes: Vec<Value> = o.get("annexes").and_then(|x| x.as_array()).cloned().unwrap_or_default().into_iter().map(|mut x| {
         if let Some(m) = x.as_object_mut() {
             m.insert("text".into(), Value::String(String::new()));
@@ -1487,9 +1489,9 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                         }
                     }
                 }
+                b.roundtrip_checked += i64_of(law.get("roundtrip_checked"));
+                b.roundtrip_ok += i64_of(law.get("roundtrip_ok"));
             }
-            b.roundtrip_checked += i64_of(law.get("roundtrip_checked"));
-            b.roundtrip_ok += i64_of(law.get("roundtrip_ok"));
             let n_articles = law.get("articles").and_then(|x| x.as_array()).map_or(0, |x| x.len());
             lw.put(&std_line(&law))?;
             b.laws.push(LawMeta { id, sha: id_str(&law["sha256"]), ctx, n_articles });
@@ -4940,13 +4942,13 @@ mod tests {
     #[test]
     fn merge_ordin_summaries_sums_counts() {
         let dir = mk_temp_dir("merge_sum");
-        for (sh, lid, arts, refs, ok) in [("p00", "L1", 10, 5, 4), ("p01", "L2", 20, 7, 6)] {
+        for (sh, lid, arts, refs, ok, rt) in [("p00", "L1", 10, 5, 4, 4), ("p01", "L2", 20, 7, 6, 3)] {
             let sd = dir.join(sh);
             fs::create_dir_all(&sd).unwrap();
             fs::write(
                 sd.join("summary.json"),
                 format!(
-                    "{{\"laws\": 10, \"law_articles\": {{\"{lid}\": {arts}}}, \"refs\": {refs}, \"refs_ok\": {ok}, \"faults\": {{\"A/x\": 1}}}}"
+                    "{{\"laws\": 10, \"law_articles\": {{\"{lid}\": {arts}}}, \"roundtrip_checked\": {rt}, \"roundtrip_ok\": {rt}, \"refs\": {refs}, \"refs_ok\": {ok}, \"faults\": {{\"A/x\": 1}}}}"
                 ),
             )
             .unwrap();
@@ -4957,6 +4959,8 @@ mod tests {
         assert_eq!(s["laws"], 10);
         assert_eq!(s["law_articles"]["L1"], 10);
         assert_eq!(s["law_articles"]["L2"], 20);
+        assert_eq!(s["roundtrip_checked"], 7);
+        assert_eq!(s["roundtrip_ok"], 7);
         assert_eq!(s["refs"], 12);
         assert_eq!(s["refs_ok"], 10);
         assert_eq!(s["faults"]["A/x"], 2);
@@ -5304,5 +5308,31 @@ mod tests {
         assert_eq!(dst["treaties"]["treaties_with_articles"], json!(2100));
         assert_eq!(dst["treaties"]["cites"], json!(10));
         assert_eq!(dst["treaties"]["live"], json!(8));
+    }
+
+    #[test]
+    fn skeleton_and_context_view_zero_roundtrip_counts() {
+        let full = json!({
+            "id": "001234",
+            "name": "시험법",
+            "addendum": "부칙 본문",
+            "addendum_date": "20250101",
+            "roundtrip_checked": 24,
+            "roundtrip_ok": 24,
+            "eff_clause": {"prom": [2025, 1, 1], "eff": [2025, 1, 1]},
+            "expiry": {"targets": [{"art": 1}], "skipped": []},
+            "annexes": [{"kind": 1, "code": 100, "title": "별표 1", "text": "내용"}],
+            "articles": [{"code": 1000, "title": "목적", "text": "제1조(목적) 과태료 100만원.", "paras": []}]
+        });
+        let sk = skeleton(full.clone());
+        assert_eq!(sk["context"], json!(true));
+        assert_eq!(sk["roundtrip_checked"], json!(0));
+        assert_eq!(sk["roundtrip_ok"], json!(0));
+
+        let cv = context_view(full);
+        assert_eq!(cv["context"], json!(true));
+        assert_eq!(cv["roundtrip_checked"], json!(0));
+        assert_eq!(cv["roundtrip_ok"], json!(0));
+        assert_eq!(cv["eff_clause"], Value::Null);
     }
 }
