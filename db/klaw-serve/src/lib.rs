@@ -2030,10 +2030,25 @@ fn load_norms(store_dir: &Path, manifest: &StoreManifest, mode: NormLoadMode, li
         }));
     };
     let path = store_dir.join(nf);
+    // 규범 레코드 수가 매니페스트와 다르면 다른 세대·잘린 파일을 서빙할 수 있다.
+    let check_count = |got: usize| -> Result<(), String> {
+        if manifest.norms_count != 0 && got != manifest.norms_count {
+            return Err(format!(
+                "규범 레코드 수가 매니페스트와 불일치: {got} != {}",
+                manifest.norms_count
+            ));
+        }
+        Ok(())
+    };
     match mode {
-        NormLoadMode::Lazy => Ok(NormBacking::Lazy(NormStore::open(&path, limits)?)),
+        NormLoadMode::Lazy => {
+            let store = NormStore::open(&path, limits)?;
+            check_count(store.total_count())?;
+            Ok(NormBacking::Lazy(store))
+        }
         NormLoadMode::Eager => {
             let norms: Vec<StoredNorm> = load_jsonl_vec(&path)?;
+            check_count(norms.len())?;
             let total = norms.len();
             let bytes = norms.iter().map(norm_approx_bytes).sum();
             let mut by_law: BTreeMap<String, Vec<StoredNorm>> = BTreeMap::new();
@@ -5257,6 +5272,72 @@ mod tests {
                 "edges": edges,
             })
         );
+    }
+
+    #[test]
+    fn load_norms_rejects_count_mismatch_against_manifest() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_serve_n3_count_{}_{}",
+            std::process::id(),
+            now_unix_secs_f64().to_bits()
+        ));
+        let _cleanup = TempCleanup(dir.clone());
+        fs::create_dir_all(&dir).unwrap();
+        let fname = "norms.v1.jsonl";
+        let line = json!({
+            "norm_key": "00", "law_id": "law:001", "law_name": "시험법", "jo": 1, "jo_br": 0,
+            "para": 1, "item": 0, "rec_kind": "norm", "modality": "OBL",
+            "subj": "관리자", "act": "보존", "text": "본문"
+        });
+        fs::write(dir.join(fname), format!("{line}\n{line}\n")).unwrap();
+        let mut manifest = klaw_store::manifest::load_current_manifest(&dir).ok();
+        assert!(manifest.is_none());
+        // 매니페스트를 손으로 만들어 개수 불일치만 시험한다(SHA 검증 앞단의 방어선).
+        let m = StoreManifest {
+            version: 1,
+            snap_date: "2026-12-17".into(),
+            laws_count: 1,
+            arts_count: 0,
+            edges_count: 0,
+            ext_sentinels_count: 0,
+            graph_file: "klaw.graph".into(),
+            graph_sha256: String::new(),
+            laws_manifest_file: "laws_manifest.jsonl".into(),
+            laws_manifest_sha256: String::new(),
+            provenance_file: None,
+            provenance_sha256: None,
+            units_pack_file: None,
+            units_pack_sha256: None,
+            units_idx_file: None,
+            units_idx_sha256: None,
+            total_units_count: 0,
+            unique_units_count: 0,
+            norms_file: Some(fname.into()),
+            norms_sha256: Some(String::new()),
+            norms_count: 3,
+            norms_search_idx_file: None,
+            norms_search_idx_sha256: None,
+            conflicts_file: None,
+            conflicts_sha256: None,
+            conflicts_count: 0,
+            unit_surfaces_file: None,
+            unit_surfaces_sha256: None,
+            abbreviations_file: None,
+            abbreviations_sha256: None,
+            ingest_fingerprint: None,
+        };
+        for mode in [NormLoadMode::Lazy, NormLoadMode::Eager] {
+            let err = load_norms(&dir, &m, mode, NormCacheLimits::default()).unwrap_err();
+            assert!(err.contains("불일치"), "{mode:?}: {err}");
+        }
+        // 개수가 맞으면 두 모드 모두 열린다.
+        let mut ok = m.clone();
+        ok.norms_count = 2;
+        for mode in [NormLoadMode::Lazy, NormLoadMode::Eager] {
+            let backing = load_norms(&dir, &ok, mode, NormCacheLimits::default()).unwrap();
+            assert_eq!(backing.total_count(), 2);
+            assert_eq!(backing.get_law("law:001").unwrap().unwrap().len(), 2);
+        }
     }
 
     /// N3: 같은 스토어에서 규범 지연 적재(`lazy`)와 전량 상주(`eager`)의 조문 응답이 같아야 한다.
