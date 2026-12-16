@@ -88,7 +88,7 @@ fn main() -> ExitCode {
             }
         }
         _ => {
-            eprintln!("usage: klaw-remote <manifest DIR | toolchain [REPO] | sync SRC DST | pack DIR OUT.tar.gz | verify FILE SHA256 | workers COORD_DIR | worker connect [--config worker.toml] [--server URL] [--worker-id ID] [--once]>");
+            eprintln!("usage: klaw-remote <manifest DIR | toolchain [REPO] | sync SRC DST | pack DIR OUT.tar.gz | verify FILE SHA256 | workers COORD_DIR | worker connect [--config worker.toml] [--server URL] [--worker-id ID] [--gpu-backend auto|cuda|rocm|vulkan|wgpu|cpu] [--once]>");
             ExitCode::from(2)
         }
     }

@@ -890,4 +890,68 @@ AMD Radeon RX 9070 XT|4293918720
         klaw_remote::sys::parse_proc_stat_cpu_line("cpu  1000 50 300 8000 100 0 20 0 0 0").unwrap();
     assert_eq!(tot_j, 9470);
     assert_eq!(idle_j, 8100);
+
+    // 7) Vulkan (vulkaninfo --summary / JSON) 파싱 및 명시적 백엔드 선택 테스트
+    let vk_summary = r#"
+Devices:
+========
+GPU0:
+	apiVersion         = 1.4.359
+	driverVersion      = 2.0.416
+	vendorID           = 0x1002
+	deviceID           = 0x7550
+	deviceType         = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+	deviceName         = AMD Radeon(TM) Graphics
+GPU1:
+	apiVersion         = 1.4.359
+	driverVersion      = 2.0.416
+	vendorID           = 0x1002
+	deviceID           = 0x7550
+	deviceType         = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+	deviceName         = AMD Radeon RX 9070 XT
+GPU2:
+	deviceType         = PHYSICAL_DEVICE_TYPE_CPU
+	deviceName         = llvmpipe (LLVM 17.0.6, 256 bits)
+"#;
+    let vk_det = GpuWorkerTelemetry::parse_vulkaninfo_summary(vk_summary).unwrap();
+    assert_eq!(vk_det.gpu_backend, "vulkan");
+    assert_eq!(vk_det.gpu_name.as_deref(), Some("AMD Radeon RX 9070 XT"));
+    assert!(vk_det.telemetry.gpu && !vk_det.telemetry.gpu_busy);
+
+    let vk_cpu_only = r#"
+GPU0:
+	deviceType         = PHYSICAL_DEVICE_TYPE_CPU
+	deviceName         = llvmpipe (LLVM 17.0.6, 256 bits)
+"#;
+    assert!(GpuWorkerTelemetry::parse_vulkaninfo_summary(vk_cpu_only).is_none());
+
+    let vk_json = r#"{
+        "VkPhysicalDeviceProperties": {
+            "deviceType": "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU",
+            "deviceName": "NVIDIA GeForce RTX 4090"
+        },
+        "VkPhysicalDeviceMemoryProperties": {
+            "memoryHeaps": [
+                { "size": 25757220864, "flags": ["VK_MEMORY_HEAP_DEVICE_LOCAL_BIT"] }
+            ]
+        }
+    }"#;
+    let vk_json_det = GpuWorkerTelemetry::parse_vulkaninfo_summary(vk_json).unwrap();
+    assert_eq!(vk_json_det.gpu_backend, "vulkan");
+    assert_eq!(vk_json_det.gpu_name.as_deref(), Some("NVIDIA GeForce RTX 4090"));
+    assert_eq!(vk_json_det.telemetry.vram_free_mb, 24564);
+
+    let cpu_probe = GpuWorkerTelemetry::probe_local_with_backend(15, Some("cpu"));
+    assert_eq!(cpu_probe.gpu_backend, "cpu");
+    assert!(!cpu_probe.telemetry.gpu);
+    assert_eq!(cpu_probe.telemetry.vram_free_mb, 0);
+
+    for backend in ["auto", "cuda", "rocm", "vulkan", "wgpu"] {
+        let p = GpuWorkerTelemetry::probe_local_with_backend(15, Some(backend));
+        if p.telemetry.gpu && backend != "auto" {
+            assert_eq!(p.gpu_backend, backend);
+        } else if !p.telemetry.gpu {
+            assert_eq!(p.gpu_backend, "cpu");
+        }
+    }
 }

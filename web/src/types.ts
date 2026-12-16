@@ -1,5 +1,7 @@
 export type TabId = "law-focus" | "workers" | "pipeline" | "corpus";
 
+export type GpuBackendOption = "auto" | "cuda" | "rocm" | "vulkan" | "wgpu" | "cpu";
+
 export interface HealthStatus {
   ok: boolean;
   plane1_generation: number;

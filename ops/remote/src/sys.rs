@@ -716,3 +716,42 @@ pub fn probe_windows_hip_or_cuda_detailed() -> Option<NativeGpuProbe> {
 pub fn probe_windows_hip_or_cuda_vram() -> Option<(u64, u64)> {
     probe_windows_hip_or_cuda_detailed().map(|p| (p.free_bytes, p.total_bytes))
 }
+
+/// 호스트에 Vulkan 로더(`vulkan-1.dll` / `libvulkan.so.1` / `libvulkan.1.dylib`)가 설치되어 있는지 확인한다.
+pub fn has_vulkan_loader() -> bool {
+    #[cfg(windows)]
+    {
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        if Path::new(&sys_root).join("System32").join("vulkan-1.dll").is_file() {
+            return true;
+        }
+        if let Ok(sdk) = std::env::var("VULKAN_SDK") {
+            if Path::new(sdk.trim()).join("Bin").join("vulkan-1.dll").is_file() {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(unix)]
+    {
+        let candidates = [
+            "/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
+            "/usr/lib/aarch64-linux-gnu/libvulkan.so.1",
+            "/usr/lib/libvulkan.so.1",
+            "/usr/lib64/libvulkan.so.1",
+            "/usr/local/lib/libvulkan.so.1",
+            "/opt/homebrew/lib/libvulkan.1.dylib",
+            "/usr/local/lib/libvulkan.1.dylib",
+        ];
+        if candidates.iter().any(|p| Path::new(p).exists()) {
+            return true;
+        }
+        if let Ok(sdk) = std::env::var("VULKAN_SDK") {
+            let p = Path::new(sdk.trim()).join("lib");
+            if p.join("libvulkan.so.1").exists() || p.join("libvulkan.1.dylib").exists() {
+                return true;
+            }
+        }
+        false
+    }
+}

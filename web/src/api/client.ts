@@ -160,7 +160,12 @@ export async function sendWorkerHeartbeat(
       free_disk_gb: input.free_disk_gb,
       gpu: input.gpu,
       gpu_name: input.gpu_name || null,
-      gpu_backend: input.gpu_backend || (input.gpu ? "wgpu" : "cpu"),
+      gpu_backend:
+        input.gpu_backend && input.gpu_backend !== "auto"
+          ? input.gpu_backend
+          : input.gpu
+            ? "wgpu"
+            : "cpu",
       gpu_busy: input.gpu_busy,
       vram_free_mb: input.vram_free_mb,
       active_leases: 0,

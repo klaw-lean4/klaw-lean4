@@ -109,6 +109,19 @@ fn strip_toml_comment(line: &str) -> &str {
     line
 }
 
+fn normalize_gpu_backend(raw: &str) -> Result<Option<String>, String> {
+    let norm = raw.trim().to_ascii_lowercase();
+    if norm.is_empty() || norm == "auto" {
+        Ok(None)
+    } else if matches!(norm.as_str(), "cuda" | "rocm" | "vulkan" | "wgpu" | "cpu") {
+        Ok(Some(norm))
+    } else {
+        Err(format!(
+            "지원하지 않는 gpu_backend 값입니다: {raw} (auto|cuda|rocm|vulkan|wgpu|cpu)"
+        ))
+    }
+}
+
 /// `WorkersView.tsx`가 생성하는 `worker.toml` 포맷을 파싱한다.
 pub fn parse_worker_toml(text: &str) -> Result<WorkerConnectConfig, String> {
     let mut cfg = WorkerConnectConfig::default();
@@ -151,11 +164,7 @@ pub fn parse_worker_toml(text: &str) -> Result<WorkerConnectConfig, String> {
             }
             "gpu_backend" => {
                 let s = unquote_toml_str(val)?;
-                cfg.gpu_backend = if s.trim().is_empty() {
-                    None
-                } else {
-                    Some(s.trim().to_ascii_lowercase())
-                };
+                cfg.gpu_backend = normalize_gpu_backend(&s)?;
             }
             "gpu_busy" => {
                 cfg.gpu_busy = Some(
@@ -366,7 +375,12 @@ pub fn post_json(url: &str, endpoint: &str, payload: &serde_json::Value) -> Resu
 }
 
 pub fn build_heartbeat_payload(cfg: &WorkerConnectConfig) -> serde_json::Value {
-    let (gpu, gpu_busy, vram_free_mb, gpu_name, gpu_backend) = if !cfg.gpu_enabled {
+    let explicit_cpu = cfg
+        .gpu_backend
+        .as_deref()
+        .map(|s| s.trim().eq_ignore_ascii_case("cpu"))
+        .unwrap_or(false);
+    let (gpu, gpu_busy, vram_free_mb, gpu_name, gpu_backend) = if !cfg.gpu_enabled || explicit_cpu {
         (false, false, 0, None, "cpu".to_string())
     } else if cfg.gpu_busy.is_some() && cfg.vram_free_mb.is_some() {
         let gname = cfg
@@ -379,7 +393,7 @@ pub fn build_heartbeat_payload(cfg: &WorkerConnectConfig) -> serde_json::Value {
             .gpu_backend
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_else(|| "wgpu".to_string());
         (
@@ -390,7 +404,7 @@ pub fn build_heartbeat_payload(cfg: &WorkerConnectConfig) -> serde_json::Value {
             gbackend,
         )
     } else {
-        let probed = GpuWorkerTelemetry::probe_local_detailed(15);
+        let probed = GpuWorkerTelemetry::probe_local_with_backend(15, cfg.gpu_backend.as_deref());
         let gpu_busy = cfg.gpu_busy.unwrap_or(probed.telemetry.gpu_busy);
         let vram_free_mb = cfg.vram_free_mb.unwrap_or(probed.telemetry.vram_free_mb);
         let gname = cfg
@@ -405,8 +419,9 @@ pub fn build_heartbeat_payload(cfg: &WorkerConnectConfig) -> serde_json::Value {
             .gpu_backend
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
             .map(|s| s.to_ascii_lowercase())
+            .filter(|_| gpu)
             .unwrap_or_else(|| {
                 if gpu {
                     if probed.gpu_backend == "cpu" {
@@ -584,11 +599,7 @@ pub fn parse_worker_connect_args(args: &[String]) -> Result<(WorkerConnectConfig
             }
             "--gpu-backend" => {
                 let val = args.get(j + 1).ok_or_else(|| "--gpu-backend 값이 필요합니다".to_string())?;
-                cfg.gpu_backend = if val.trim().is_empty() {
-                    None
-                } else {
-                    Some(val.trim().to_ascii_lowercase())
-                };
+                cfg.gpu_backend = normalize_gpu_backend(val)?;
                 j += 2;
             }
             "--gpu-busy" => {
@@ -802,5 +813,45 @@ allowed_job_kinds = ["gpu_earley_batch", "gpu_cyk_batch"]
         assert_eq!(resp["ok"], true);
         assert_eq!(resp["node"]["worker"], "unit-test-worker");
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn gpu_backend_cli_and_toml_selection() {
+        let args_vk: Vec<String> = vec!["--gpu-backend", "vulkan", "--gpu-busy", "false", "--vram-free-mb", "8192"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let (cfg_vk, _) = parse_worker_connect_args(&args_vk).expect("vulkan args");
+        assert_eq!(cfg_vk.gpu_backend.as_deref(), Some("vulkan"));
+        let p_vk = build_heartbeat_payload(&cfg_vk);
+        assert_eq!(p_vk["gpu"], true);
+        assert_eq!(p_vk["gpu_backend"], "vulkan");
+
+        let args_auto: Vec<String> = vec!["--gpu-backend", "auto"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let (cfg_auto, _) = parse_worker_connect_args(&args_auto).expect("auto args");
+        assert_eq!(cfg_auto.gpu_backend, None);
+
+        let args_cpu: Vec<String> = vec!["--gpu-backend", "cpu", "--vram-free-mb", "8192", "--gpu-busy", "false"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let (cfg_cpu, _) = parse_worker_connect_args(&args_cpu).expect("cpu args");
+        let p_cpu = build_heartbeat_payload(&cfg_cpu);
+        assert_eq!(p_cpu["gpu"], false);
+        assert_eq!(p_cpu["gpu_backend"], "cpu");
+        assert_eq!(p_cpu["vram_free_mb"], 0);
+
+        let args_bad: Vec<String> = vec!["--gpu-backend", "invalid-backend"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(parse_worker_connect_args(&args_bad).is_err());
+
+        let toml_vk = "worker_id = \"vk-node\"\ngpu_backend = \"vulkan\"\n";
+        let cfg_toml = parse_worker_toml(toml_vk).expect("toml vulkan");
+        assert_eq!(cfg_toml.gpu_backend.as_deref(), Some("vulkan"));
     }
 }

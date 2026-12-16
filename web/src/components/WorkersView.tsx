@@ -22,7 +22,7 @@ import {
   sendWorkerHeartbeat,
   updateWorkerConfig,
 } from "../api/client";
-import type { RemoteJob, WorkerNode, WorkersOverview } from "../types";
+import type { GpuBackendOption, RemoteJob, WorkerNode, WorkersOverview } from "../types";
 
 type JobKind = RemoteJob["batch_kind"];
 
@@ -33,12 +33,22 @@ const ALL_JOB_KINDS: Array<{ id: JobKind; label: string }> = [
   { id: "shard_verify", label: "shard_verify" },
 ];
 
+const GPU_BACKEND_OPTIONS: Array<{ id: GpuBackendOption; label: string }> = [
+  { id: "auto", label: "auto (자동: CUDA → ROCm → Vulkan → wgpu)" },
+  { id: "cuda", label: "cuda (NVIDIA CUDA)" },
+  { id: "rocm", label: "rocm (AMD ROCm / HIP)" },
+  { id: "vulkan", label: "vulkan (Vulkan GPU)" },
+  { id: "wgpu", label: "wgpu (WebGPU / OS 어댑터)" },
+  { id: "cpu", label: "cpu (CPU 전용)" },
+];
+
 interface WorkerPreset {
   id: string;
   label: string;
   desc: string;
   workerId: string;
   gpu: boolean;
+  gpuBackend: GpuBackendOption;
   gpuName: string;
   gpuBusy: boolean;
   vramFreeMb: number;
@@ -55,6 +65,7 @@ const WORKER_PRESETS: WorkerPreset[] = [
     desc: "화면 미사용·유휴 VRAM 2048MB 이상일 때만 GPU 배치 수용",
     workerId: "laptop-gpu-node-01",
     gpu: true,
+    gpuBackend: "auto",
     gpuName: "NVIDIA RTX 4060 Laptop",
     gpuBusy: false,
     vramFreeMb: 4096,
@@ -69,6 +80,7 @@ const WORKER_PRESETS: WorkerPreset[] = [
     desc: "고정 워크스테이션·서버용 상시 가동 및 전 배치 유형 허용",
     workerId: "dedicated-gpu-node-01",
     gpu: true,
+    gpuBackend: "auto",
     gpuName: "NVIDIA RTX 4090",
     gpuBusy: false,
     vramFreeMb: 16384,
@@ -83,6 +95,7 @@ const WORKER_PRESETS: WorkerPreset[] = [
     desc: "GPU 없이 Lean 샤드 검증(shard_verify)만 안정적으로 처리",
     workerId: "cpu-verify-node-01",
     gpu: false,
+    gpuBackend: "cpu",
     gpuName: "",
     gpuBusy: false,
     vramFreeMb: 0,
@@ -108,6 +121,7 @@ export function WorkersView() {
   );
   const [workerId, setWorkerId] = useState("laptop-gpu-node-01");
   const [gpuEnabled, setGpuEnabled] = useState(true);
+  const [gpuBackend, setGpuBackend] = useState<GpuBackendOption>("auto");
   const [gpuName, setGpuName] = useState("NVIDIA RTX 4060 Laptop");
   const [vramFreeMb, setVramFreeMb] = useState(4096);
   const [gpuBusy, setGpuBusy] = useState(false);
@@ -153,6 +167,7 @@ export function WorkersView() {
     setActivePreset(preset.id);
     setWorkerId(preset.workerId);
     setGpuEnabled(preset.gpu);
+    setGpuBackend(preset.gpuBackend);
     setGpuName(preset.gpuName);
     setGpuBusy(preset.gpuBusy);
     setVramFreeMb(preset.vramFreeMb);
@@ -197,14 +212,17 @@ export function WorkersView() {
   async function handleTestHeartbeat(e: React.FormEvent) {
     e.preventDefault();
     if (!workerId.trim()) return;
+    const effectiveGpu = gpuEnabled && gpuBackend !== "cpu";
+    const resolvedBackend = !effectiveGpu ? "cpu" : gpuBackend === "auto" ? undefined : gpuBackend;
     setPingBusy(true);
     try {
       const res = await sendWorkerHeartbeat({
         worker_id: workerId.trim(),
-        gpu: gpuEnabled,
-        gpu_name: gpuEnabled && gpuName.trim() ? gpuName.trim() : undefined,
-        gpu_busy: gpuEnabled ? gpuBusy : false,
-        vram_free_mb: gpuEnabled ? vramFreeMb : 0,
+        gpu: effectiveGpu,
+        gpu_name: effectiveGpu && gpuName.trim() ? gpuName.trim() : undefined,
+        gpu_backend: resolvedBackend,
+        gpu_busy: effectiveGpu ? gpuBusy : false,
+        vram_free_mb: effectiveGpu ? vramFreeMb : 0,
         cpu_pct: cpuPct,
         free_disk_gb: freeDiskGb,
       });
@@ -229,6 +247,13 @@ export function WorkersView() {
 
   const trimmedServerUrl = (serverUrl.trim() || "http://localhost:8080").replace(/\/+$/, "");
   const trimmedWorkerId = workerId.trim() || "worker-node-01";
+  const effectiveGpuEnabled = gpuEnabled && gpuBackend !== "cpu";
+  const selectedBackendForCli: GpuBackendOption = effectiveGpuEnabled ? gpuBackend : "cpu";
+  const resolvedHeartbeatBackend = !effectiveGpuEnabled
+    ? "cpu"
+    : gpuBackend === "auto"
+      ? undefined
+      : gpuBackend;
 
   const workerToml = [
     `# Klaw Remote Worker Configuration (ops/remote)`,
@@ -237,8 +262,9 @@ export function WorkersView() {
     `heartbeat_interval_sec = ${heartbeatIntervalSec}`,
     `min_idle_vram_mb = ${minIdleVramMb}`,
     `audit_sample_bps = ${auditSampleBps}`,
-    `gpu_enabled = ${gpuEnabled}`,
-    ...(gpuEnabled && gpuName.trim() ? [`gpu_name = "${gpuName.trim()}"`] : []),
+    `gpu_enabled = ${effectiveGpuEnabled}`,
+    `gpu_backend = "${selectedBackendForCli}"`,
+    ...(effectiveGpuEnabled && gpuName.trim() ? [`gpu_name = "${gpuName.trim()}"`] : []),
     `allowed_job_kinds = [${allowedKinds.map((k) => `"${k}"`).join(", ")}]`,
   ].join("\n");
 
@@ -249,22 +275,36 @@ export function WorkersView() {
     `--heartbeat-sec ${heartbeatIntervalSec}`,
     `--audit-bps ${auditSampleBps}`,
     `--kinds "${allowedKinds.join(",")}"`,
-    `--gpu ${gpuEnabled}`,
-    ...(gpuEnabled && gpuName.trim() ? [`--gpu-name "${gpuName.trim()}"`] : []),
-    ...(gpuEnabled ? [`--vram-free-mb ${vramFreeMb}`, `--gpu-busy ${gpuBusy}`] : []),
+    `--gpu ${effectiveGpuEnabled}`,
+    `--gpu-backend ${selectedBackendForCli}`,
+    ...(effectiveGpuEnabled && gpuName.trim() ? [`--gpu-name "${gpuName.trim()}"`] : []),
+    ...(effectiveGpuEnabled ? [`--vram-free-mb ${vramFreeMb}`, `--gpu-busy ${gpuBusy}`] : []),
     `--cpu-pct ${cpuPct}`,
     `--free-disk-gb ${freeDiskGb}`,
   ].join(" ");
 
+  const unixHeartbeatJson = JSON.stringify({
+    worker_id: trimmedWorkerId,
+    gpu: effectiveGpuEnabled,
+    ...(resolvedHeartbeatBackend ? { gpu_backend: resolvedHeartbeatBackend } : {}),
+    gpu_busy: effectiveGpuEnabled ? gpuBusy : false,
+    vram_free_mb: effectiveGpuEnabled ? vramFreeMb : 0,
+    cpu_pct: cpuPct,
+    free_disk_gb: freeDiskGb,
+  });
+
   const unixCommand = [
     `curl -sS -X POST "${trimmedServerUrl}/v1/workers/heartbeat" \\`,
     `  -H "Content-Type: application/json" \\`,
-    `  -d '{"worker_id":"${trimmedWorkerId}","gpu":${gpuEnabled},"gpu_busy":${gpuEnabled ? gpuBusy : false},"vram_free_mb":${gpuEnabled ? vramFreeMb : 0},"cpu_pct":${cpuPct},"free_disk_gb":${freeDiskGb}}' && \\`,
+    `  -d '${unixHeartbeatJson}' && \\`,
     `klaw-remote worker connect ${workerConnectFlags}`,
   ].join("\n");
 
+  const windowsBackendField = resolvedHeartbeatBackend
+    ? ` gpu_backend = "${resolvedHeartbeatBackend}";`
+    : "";
   const windowsCommand = [
-    `$body = @{ worker_id = "${trimmedWorkerId}"; gpu = $${gpuEnabled}; gpu_busy = $${gpuEnabled ? gpuBusy : false}; vram_free_mb = ${gpuEnabled ? vramFreeMb : 0}; cpu_pct = ${cpuPct}; free_disk_gb = ${freeDiskGb} } | ConvertTo-Json`,
+    `$body = @{ worker_id = "${trimmedWorkerId}"; gpu = $${effectiveGpuEnabled};${windowsBackendField} gpu_busy = $${effectiveGpuEnabled ? gpuBusy : false}; vram_free_mb = ${effectiveGpuEnabled ? vramFreeMb : 0}; cpu_pct = ${cpuPct}; free_disk_gb = ${freeDiskGb} } | ConvertTo-Json`,
     `Invoke-RestMethod -Method Post -Uri "${trimmedServerUrl}/v1/workers/heartbeat" -ContentType "application/json" -Body $body`,
     `klaw-remote.exe worker connect ${workerConnectFlags}`,
   ].join("\n");
@@ -482,7 +522,9 @@ export function WorkersView() {
               {connectedNode && (
                 <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
                   <CheckCircle2 className="w-3.5 h-3.5" />
-                  연결 확인됨 · {connectedNode.worker} (VRAM {connectedNode.vram_free_mb} MB · CPU{" "}
+                  연결 확인됨 · {connectedNode.worker} (
+                  {connectedNode.gpu_backend ? `${connectedNode.gpu_backend.toUpperCase()} · ` : ""}
+                  VRAM {connectedNode.vram_free_mb} MB · CPU{" "}
                   {connectedNode.cpu_pct.toFixed(1)}%)
                 </span>
               )}
@@ -499,11 +541,33 @@ export function WorkersView() {
                 />
               </div>
               <div>
+                <label className="block text-[11px] text-slate-400 mb-1">GPU 백엔드 선택</label>
+                <select
+                  value={gpuBackend}
+                  onChange={(e) => {
+                    const next = e.target.value as GpuBackendOption;
+                    setGpuBackend(next);
+                    if (next === "cpu") {
+                      setGpuEnabled(false);
+                    } else if (!gpuEnabled) {
+                      setGpuEnabled(true);
+                    }
+                  }}
+                  className="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-100 font-mono"
+                >
+                  {GPU_BACKEND_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
                 <label className="block text-[11px] text-slate-400 mb-1">GPU 장치명</label>
                 <input
                   type="text"
                   value={gpuName}
-                  disabled={!gpuEnabled}
+                  disabled={!effectiveGpuEnabled}
                   onChange={(e) => setGpuName(e.target.value)}
                   placeholder="예: NVIDIA RTX 4090"
                   className="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-100 disabled:opacity-50"
@@ -515,7 +579,7 @@ export function WorkersView() {
                   type="number"
                   min={0}
                   value={vramFreeMb}
-                  disabled={!gpuEnabled}
+                  disabled={!effectiveGpuEnabled}
                   onChange={(e) => setVramFreeMb(Number(e.target.value))}
                   className="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-100 font-mono disabled:opacity-50"
                 />
@@ -543,24 +607,34 @@ export function WorkersView() {
                   className="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-100 font-mono"
                 />
               </div>
-              <div className="flex flex-col justify-end gap-1.5 pb-1">
-                <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={gpuEnabled}
-                    onChange={(e) => setGpuEnabled(e.target.checked)}
-                  />
-                  GPU 활성화
-                </label>
-                <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={gpuBusy}
-                    disabled={!gpuEnabled}
-                    onChange={(e) => setGpuBusy(e.target.checked)}
-                  />
-                  GPU 점유중 (gpu_busy)
-                </label>
+              <div className="flex flex-col justify-end gap-1.5 pb-1 sm:col-span-3">
+                <div className="flex flex-wrap items-center gap-4">
+                  <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={effectiveGpuEnabled}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setGpuEnabled(checked);
+                        if (checked && gpuBackend === "cpu") {
+                          setGpuBackend("auto");
+                        } else if (!checked) {
+                          setGpuBackend("cpu");
+                        }
+                      }}
+                    />
+                    GPU 활성화
+                  </label>
+                  <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={gpuBusy}
+                      disabled={!effectiveGpuEnabled}
+                      onChange={(e) => setGpuBusy(e.target.checked)}
+                    />
+                    GPU 점유중 (gpu_busy)
+                  </label>
+                </div>
               </div>
             </div>
 
