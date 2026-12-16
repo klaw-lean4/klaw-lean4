@@ -762,20 +762,27 @@ fn context_view(law: Value) -> Value {
 }
 
 /// --files-sha 대조표에서 이번 빌드의 원문 파일 해시만 고른다 (klawc._load_files_sha).
-/// state.json(files_sha256)과 {경로: sha256} 을 모두 받는다.
+/// state.json(files_sha256)과 {경로: sha256} 을 모두 받으며, 쉼표(,)로 구분된 복수 경로를 순서대로 병합한다 (#545).
 fn load_files_sha(path: &str, wanted: &[String]) -> Option<HashMap<String, String>> {
-    let raw = fs::read_to_string(path).ok()?;
-    let v: Value = serde_json::from_str(&raw).ok()?;
-    let data = match v.get("files_sha256") {
-        Some(Value::Object(m)) => m.clone(),
-        _ => v.as_object()?.clone(),
-    };
     let want: HashSet<&str> = wanted.iter().map(|x| x.as_str()).collect();
+    if want.is_empty() {
+        return None;
+    }
     let mut out = HashMap::new();
-    for (k, val) in data {
-        if let (true, Some(h)) = (want.contains(k.as_str()), val.as_str()) {
-            if h.len() == 64 {
-                out.insert(k, h.to_string());
+    for part in path.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let Ok(raw) = fs::read_to_string(part) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
+        let Some(data) = (match v.get("files_sha256") {
+            Some(Value::Object(m)) => Some(m),
+            _ => v.as_object(),
+        }) else {
+            continue;
+        };
+        for (k, val) in data {
+            if let (true, Some(h)) = (want.contains(k.as_str()), val.as_str()) {
+                if h.len() == 64 {
+                    out.entry(k.clone()).or_insert_with(|| h.to_string());
+                }
             }
         }
     }
@@ -1117,95 +1124,186 @@ fn stage_parse(b: &mut Build) -> R<bool> {
 
     // 1. 이전 캐시를 한 항목씩 읽어, 지금 파일과 해시가 같은 것만 꺼낸다
     let dbg = std::env::var("KLAW_BUILD_DEBUG").is_ok();
-    let refs = if pc_path.exists() {
-        match pickle::scan(&pc_s) {
-            Ok(r) => Some(r),
-            Err(x) => {
-                if dbg {
-                    eprintln!("[debug] parse cache scan: {x}");
-                }
-                None
-            }
-        }
-    } else {
-        None
-    };
-    if refs.is_some() && b.cur_fsha_pre.is_none() {
-        // 앞 조각이 계산해 둔 원문 해시를 그대로 쓴다 (#328): 다시 재지 않아도 캐시 열쇠를 맞출 수 있다
-        if let Some(fp) = &b.a.files_sha {
-            if let Some(m) = load_files_sha(fp, &all_files) {
-                println!("[1 parse] 원문 해시 재사용 {}/{} (--files-sha)", m.len(), all_files.len());
-                b.cur_fsha_pre = Some(m);
-            }
-        }
-        if b.cur_fsha_pre.is_none() {
-            b.cur_fsha_pre = sha256_many(&all_files, b.effective_jobs()).ok();
-        }
-    }
     let mut writer = if b.a.parse_cache_readonly {
         None
     } else {
         Some(pickle::Writer::create(&new_pc, &ver).map_err(e("parse cache"))?)
     };
-    if let (Some(refs), Some(fsha)) = (refs.as_ref(), b.cur_fsha_pre.as_ref()) {
-        let mut by_sha: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (i, f) in all_files.iter().enumerate() {
-            if let Some(h) = fsha.get(f) {
-                by_sha.entry(h.as_str()).or_default().push(i);
-            }
-        }
-        let r = pickle::stream_entries(&pc_s, refs, &|v| v == ver, &mut |k, v| {
-            let PV::Str(sha) = &k else { return Err(std::io::Error::other("key")) };
-            let PV::Tuple(t) = v else { return Err(std::io::Error::other("entry")) };
-            if t.len() != 3 {
-                return Err(std::io::Error::other("entry len"));
-            }
-            let mut any_miss = false;
-            if let Some(ids) = by_sha.get(sha.as_str()) {
-                for &i in ids {
-                    let f = &all_files[i];
-                    // 골격 전용 캐시 (#328): 문맥 요청만 골격을 재사용하고, 전체 요청은 항상 새로 읽는다.
-                    if i < raw_len || t[2] == PV::None {
-                        any_miss = true;
-                        continue;
-                    }
-                    let mut law = pv_to_json(&t[2])?;
-                    if let Some(o) = law.as_object_mut() {
-                        o.insert("file".into(), Value::String(basename(f)));
-                    }
-                    let (at, n) = hits.put(&std_line(&law)).map_err(std::io::Error::other)?;
-                    got[i] = Got::Law(0, at, n);
-                    n_hit += 1;
-                    used_fshas.insert(sha.clone());
+    if b.a.parse_cache_readonly {
+        // 읽기 전용 모드 (#545): 쉼표(,)로 구분된 복수 캐시 파일을 순서대로 조회한다.
+        // 문맥 요청(i >= raw_len)만 골격을 재사용하므로 주 입력(i < raw_len)은 사전 SHA256 을 생략하고,
+        // --files-sha 가 부분 매칭이면 누락된 문맥 파일만 sha256_many 로 보충 계산한다.
+        let ro_pcs: Vec<(String, _)> = pc_s
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter_map(|p_item| {
+                if !Path::new(p_item).exists() {
+                    return None;
                 }
-                let ent = PV::Tuple(t);
-                if any_miss {
-                    pending.insert(sha.clone(), ent);
-                } else if let Some(w) = writer.as_mut() {
-                    w.entry(&k, &ent)?;
+                match pickle::scan(p_item) {
+                    Ok(r) => Some((p_item.to_string(), r)),
+                    Err(x) => {
+                        if dbg {
+                            eprintln!("[debug] parse cache scan ({p_item}): {x}");
+                        }
+                        None
+                    }
                 }
-            } else if !b.a.parse_cache_readonly {
-                // 이번 빌드에 쓰이지 않는 옛 캐시 항목 제거 (#300 stale 정리와 동치)
-                dirty = true;
+            })
+            .collect();
+        let ctx_files = &all_files[raw_len..];
+        if !ro_pcs.is_empty() && !ctx_files.is_empty() {
+            if b.cur_fsha_pre.is_none() {
+                if let Some(fp) = &b.a.files_sha {
+                    if let Some(m) = load_files_sha(fp, ctx_files) {
+                        println!("[1 parse] 원문 해시 재사용 {}/{} (--files-sha)", m.len(), ctx_files.len());
+                        b.cur_fsha_pre = Some(m);
+                    }
+                }
             }
-            Ok(())
-        });
-        if dbg {
-            eprintln!("[debug] parse cache stream: {:?}", r.as_ref().map(|x| x.is_some()));
-        }
-        if !matches!(r, Ok(Some(_))) {
-            // 파이썬이 캐시를 읽지 못한 경우와 같게 빈 캐시로
-            got = vec![Got::None; all_files.len()];
-            pending.clear();
-            dirty = false;
-            n_hit = 0;
-            used_fshas.clear();
-            hits = Spool::new(tmp.join("hits.jsonl"))?;
-            writer = if b.a.parse_cache_readonly {
-                None
-            } else {
-                Some(pickle::Writer::create(&new_pc, &ver).map_err(e("parse cache"))?)
+            let missing_ctx: Vec<String> = match b.cur_fsha_pre.as_ref() {
+                Some(m) => ctx_files.iter().filter(|f| !m.contains_key(*f)).cloned().collect(),
+                None => ctx_files.to_vec(),
             };
+            if !missing_ctx.is_empty() {
+                if let Ok(extra) = sha256_many(&missing_ctx, b.effective_jobs()) {
+                    b.cur_fsha_pre.get_or_insert_with(HashMap::new).extend(extra);
+                }
+            }
+            if let Some(fsha) = b.cur_fsha_pre.as_ref() {
+                let mut by_sha: HashMap<&str, Vec<usize>> = HashMap::new();
+                for (offset, f) in ctx_files.iter().enumerate() {
+                    if let Some(h) = fsha.get(f) {
+                        by_sha.entry(h.as_str()).or_default().push(raw_len + offset);
+                    }
+                }
+                for (ro_pc, ro_refs) in &ro_pcs {
+                    if n_hit >= ctx_files.len() {
+                        break;
+                    }
+                    let r = pickle::stream_entries(ro_pc, ro_refs, &|v| v == ver, &mut |k, v| {
+                        let PV::Str(sha) = &k else { return Err(std::io::Error::other("key")) };
+                        let PV::Tuple(t) = v else { return Err(std::io::Error::other("entry")) };
+                        if t.len() != 3 {
+                            return Err(std::io::Error::other("entry len"));
+                        }
+                        if t[2] == PV::None {
+                            return Ok(());
+                        }
+                        if let Some(ids) = by_sha.get(sha.as_str()) {
+                            let mut cached_law: Option<Value> = None;
+                            for &i in ids {
+                                if !matches!(got[i], Got::None) {
+                                    continue;
+                                }
+                                let mut law = match &cached_law {
+                                    Some(v) => v.clone(),
+                                    None => {
+                                        let v = pv_to_json(&t[2])?;
+                                        cached_law = Some(v.clone());
+                                        v
+                                    }
+                                };
+                                if let Some(o) = law.as_object_mut() {
+                                    o.insert("file".into(), Value::String(basename(&all_files[i])));
+                                }
+                                let (at, n) = hits.put(&std_line(&law)).map_err(std::io::Error::other)?;
+                                got[i] = Got::Law(0, at, n);
+                                n_hit += 1;
+                                used_fshas.insert(sha.clone());
+                            }
+                        }
+                        Ok(())
+                    });
+                    if dbg {
+                        eprintln!("[debug] parse cache stream ({ro_pc}): {:?}", r.as_ref().map(|x| x.is_some()));
+                    }
+                }
+            }
+        }
+    } else {
+        let refs = if pc_path.exists() {
+            match pickle::scan(&pc_s) {
+                Ok(r) => Some(r),
+                Err(x) => {
+                    if dbg {
+                        eprintln!("[debug] parse cache scan: {x}");
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if refs.is_some() && b.cur_fsha_pre.is_none() {
+            // 앞 조각이 계산해 둔 원문 해시를 그대로 쓴다 (#328): 다시 재지 않아도 캐시 열쇠를 맞출 수 있다
+            if let Some(fp) = &b.a.files_sha {
+                if let Some(m) = load_files_sha(fp, &all_files) {
+                    println!("[1 parse] 원문 해시 재사용 {}/{} (--files-sha)", m.len(), all_files.len());
+                    b.cur_fsha_pre = Some(m);
+                }
+            }
+            if b.cur_fsha_pre.is_none() {
+                b.cur_fsha_pre = sha256_many(&all_files, b.effective_jobs()).ok();
+            }
+        }
+        if let (Some(refs), Some(fsha)) = (refs.as_ref(), b.cur_fsha_pre.as_ref()) {
+            let mut by_sha: HashMap<&str, Vec<usize>> = HashMap::new();
+            for (i, f) in all_files.iter().enumerate() {
+                if let Some(h) = fsha.get(f) {
+                    by_sha.entry(h.as_str()).or_default().push(i);
+                }
+            }
+            let r = pickle::stream_entries(&pc_s, refs, &|v| v == ver, &mut |k, v| {
+                let PV::Str(sha) = &k else { return Err(std::io::Error::other("key")) };
+                let PV::Tuple(t) = v else { return Err(std::io::Error::other("entry")) };
+                if t.len() != 3 {
+                    return Err(std::io::Error::other("entry len"));
+                }
+                let mut any_miss = false;
+                if let Some(ids) = by_sha.get(sha.as_str()) {
+                    for &i in ids {
+                        let f = &all_files[i];
+                        // 골격 전용 캐시 (#328): 문맥 요청만 골격을 재사용하고, 전체 요청은 항상 새로 읽는다.
+                        if i < raw_len || t[2] == PV::None {
+                            any_miss = true;
+                            continue;
+                        }
+                        let mut law = pv_to_json(&t[2])?;
+                        if let Some(o) = law.as_object_mut() {
+                            o.insert("file".into(), Value::String(basename(f)));
+                        }
+                        let (at, n) = hits.put(&std_line(&law)).map_err(std::io::Error::other)?;
+                        got[i] = Got::Law(0, at, n);
+                        n_hit += 1;
+                        used_fshas.insert(sha.clone());
+                    }
+                    let ent = PV::Tuple(t);
+                    if any_miss {
+                        pending.insert(sha.clone(), ent);
+                    } else if let Some(w) = writer.as_mut() {
+                        w.entry(&k, &ent)?;
+                    }
+                } else {
+                    // 이번 빌드에 쓰이지 않는 옛 캐시 항목 제거 (#300 stale 정리와 동치)
+                    dirty = true;
+                }
+                Ok(())
+            });
+            if dbg {
+                eprintln!("[debug] parse cache stream: {:?}", r.as_ref().map(|x| x.is_some()));
+            }
+            if !matches!(r, Ok(Some(_))) {
+                // 파이썬이 캐시를 읽지 못한 경우와 같게 빈 캐시로
+                got = vec![Got::None; all_files.len()];
+                pending.clear();
+                dirty = false;
+                n_hit = 0;
+                used_fshas.clear();
+                hits = Spool::new(tmp.join("hits.jsonl"))?;
+                writer = Some(pickle::Writer::create(&new_pc, &ver).map_err(e("parse cache"))?);
+            }
         }
     }
     hits.w.flush().map_err(e("hits"))?;
@@ -3426,7 +3524,9 @@ fn lake_concurrency_cap(conc_cap: usize) -> usize {
 
 fn effective_total_jobs(base_jobs: i64) -> i64 {
     let limit = if base_jobs > 0 { base_jobs } else { cpu_count() }.max(1);
-    kmem::grant_jobs(limit).max(1)
+    // run_dag 는 총 부여 몫을 동시 실행 태스크 수(planned)로 분배하고,
+    // 실시간 메모리 압박 감속은 각 자식 프로세스의 Build::effective_jobs() 가 맡는다 (#545).
+    kmem::grant_budget_jobs(limit).max(1)
 }
 
 const DEFAULT_HEAVY_CONCURRENCY: usize = 4;
@@ -4097,7 +4197,12 @@ fn run_full(argv: &[String]) -> i32 {
     // 3. 비법령·확장 문서 (90종 kdocs 전체, #258/#419/#486)
     if !law_only && !no_docs {
         let ctx_joined = raw_dirs.join(",");
-        let ctx_with_ordin = if ord_body.is_dir() {
+        let ctx_with_ordin = if !shard_dirs.is_empty() {
+            // ordin 이 샤딩된 경우 shard_dirs 경로를 그대로 넘겨 ordin/p00/state.json 키와 일치시킨다 (#545).
+            let mut parts = vec![ctx_joined.clone()];
+            parts.extend(shard_dirs.iter().map(|d| d.to_string_lossy().into_owned()));
+            parts.join(",")
+        } else if ord_body.is_dir() {
             format!("{ctx_joined},{}", ord_body.to_string_lossy())
         } else {
             ctx_joined.clone()
@@ -4138,14 +4243,19 @@ fn run_full(argv: &[String]) -> i32 {
                     deps.push(od.clone());
                 }
             }
-            let (pc_for_kind, state_for_kind) = if is_ordinbyl {
-                if let (Some(opc), Some(ost)) = (&ordin_pc_for_docs, &ordin_state_for_docs) {
-                    (opc.clone(), ost.clone())
-                } else {
-                    (law_pc.clone(), law_state.clone())
+            let (pc_for_kind, state_for_kind): (Vec<PathBuf>, Vec<PathBuf>) = if is_ordinbyl {
+                // ordinbyl 은 law/body + admrul/body + ordin 모두를 문맥으로 쓰므로 law 와 ordin 캐시·해시를 함께 전달한다 (#545).
+                let mut pcs = vec![law_pc.clone()];
+                let mut sts = vec![law_state.clone()];
+                if let Some(opc) = &ordin_pc_for_docs {
+                    pcs.push(opc.clone());
                 }
+                if let Some(ost) = &ordin_state_for_docs {
+                    sts.push(ost.clone());
+                }
+                (pcs, sts)
             } else {
-                (law_pc.clone(), law_state.clone())
+                (vec![law_pc.clone()], vec![law_state.clone()])
             };
 
             // 초대형 비법령 코퍼스(eflaw_history, lstrmRltJo, lstrmAI, ordinbyl 등)는 자동 샤딩해
@@ -4199,14 +4309,25 @@ fn run_full(argv: &[String]) -> i32 {
                         ];
                         if needs_ctx {
                             args.extend(["--context".into(), ctx_d]);
-                            if pc_c.is_file() && state_c.is_file() {
+                            let pcs: Vec<String> = pc_c
+                                .iter()
+                                .filter(|p| p.is_file())
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .collect();
+                            if !pcs.is_empty() {
                                 args.extend([
                                     "--parse-cache".into(),
-                                    pc_c.to_string_lossy().into_owned(),
+                                    pcs.join(","),
                                     "--parse-cache-readonly".into(),
-                                    "--files-sha".into(),
-                                    state_c.to_string_lossy().into_owned(),
                                 ]);
+                                let sts: Vec<String> = state_c
+                                    .iter()
+                                    .filter(|p| p.is_file())
+                                    .map(|p| p.to_string_lossy().into_owned())
+                                    .collect();
+                                if !sts.is_empty() {
+                                    args.extend(["--files-sha".into(), sts.join(",")]);
+                                }
                             }
                         }
                         if use_latest_mst {
@@ -4270,14 +4391,25 @@ fn run_full(argv: &[String]) -> i32 {
                             ];
                             if needs_ctx {
                                 args.extend(["--context".into(), ctx_d]);
-                                if pc_c.is_file() && state_c.is_file() {
+                                let pcs: Vec<String> = pc_c
+                                    .iter()
+                                    .filter(|p| p.is_file())
+                                    .map(|p| p.to_string_lossy().into_owned())
+                                    .collect();
+                                if !pcs.is_empty() {
                                     args.extend([
                                         "--parse-cache".into(),
-                                        pc_c.to_string_lossy().into_owned(),
+                                        pcs.join(","),
                                         "--parse-cache-readonly".into(),
-                                        "--files-sha".into(),
-                                        state_c.to_string_lossy().into_owned(),
                                     ]);
+                                    let sts: Vec<String> = state_c
+                                        .iter()
+                                        .filter(|p| p.is_file())
+                                        .map(|p| p.to_string_lossy().into_owned())
+                                        .collect();
+                                    if !sts.is_empty() {
+                                        args.extend(["--files-sha".into(), sts.join(",")]);
+                                    }
                                 }
                             }
                             if use_latest_mst {
@@ -5387,5 +5519,53 @@ mod tests {
         assert_eq!(cv["roundtrip_checked"], json!(0));
         assert_eq!(cv["roundtrip_ok"], json!(0));
         assert_eq!(cv["eff_clause"], Value::Null);
+    }
+
+    #[test]
+    fn load_files_sha_merges_multiple_comma_separated_files() {
+        let dir = std::env::temp_dir().join(format!("klaw_files_sha_merge_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let h1 = "1".repeat(64);
+        let h2 = "2".repeat(64);
+        let h3 = "3".repeat(64);
+        let h_dup = "9".repeat(64);
+        let s1 = dir.join("law_state.json");
+        let s2 = dir.join("ordin_state.json");
+        fs::write(
+            &s1,
+            serde_json::to_vec(&json!({
+                "files_sha256": {
+                    "/a/law.xml": h1,
+                    "/a/admrul.xml": h2
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &s2,
+            serde_json::to_vec(&json!({
+                "files_sha256": {
+                    "/a/law.xml": h_dup,
+                    "/b/ordin.xml": h3
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let wanted = vec![
+            "/a/law.xml".to_string(),
+            "/a/admrul.xml".to_string(),
+            "/b/ordin.xml".to_string(),
+            "/c/missing.xml".to_string(),
+        ];
+        let joined = format!("{},{}", s1.display(), s2.display());
+        let got = load_files_sha(&joined, &wanted).unwrap();
+        assert_eq!(got.len(), 3);
+        assert_eq!(got.get("/a/law.xml").map(String::as_str), Some(h1.as_str()));
+        assert_eq!(got.get("/a/admrul.xml").map(String::as_str), Some(h2.as_str()));
+        assert_eq!(got.get("/b/ordin.xml").map(String::as_str), Some(h3.as_str()));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
