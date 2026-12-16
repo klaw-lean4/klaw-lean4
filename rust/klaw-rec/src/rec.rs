@@ -696,19 +696,60 @@ fn local_law_name(n: &str, org: &str) -> bool {
     org_tokens(org).iter().any(|t| k.starts_with(t.as_str()))
 }
 
-/// 법령명 `n` 이 조례·규칙의 상위 법령 근거(헌법·법률·시행령·시행규칙, 규칙의 경우 조례)인지 판정한다 (#563).
-fn is_non_statutory_name(k: &str) -> bool {
+/// 자치법규명 `n` 이 자치단체명(행정구역명)으로 시작하는지 판정한다 (#605).
+/// 자치규칙의 제목은 자치단체명으로 시작하므로(`성남시 공유재산 관리 규칙`,
+/// `충청남도 사무위임 규칙`), 이런 제목의 `...규칙`은 국가 법령이 아니라 자치규칙이다.
+fn starts_with_local_gov_name(n: &str) -> bool {
+    const MUNI_SUFS: &[&str] = &["특별자치시", "특별자치도", "특별시", "광역시", "자치도"];
+    const AREA_SUFS: &[&str] = &[
+        "특별자치시", "특별자치도", "특별시", "광역시", "자치도", "도", "시", "군", "구",
+    ];
+    let toks: Vec<&str> = n.split_whitespace().collect();
+    let is_area = |s: &str| s.chars().count() >= 2 && AREA_SUFS.iter().any(|x| s.ends_with(x));
+    if toks.len() >= 2 {
+        // 띄어 쓴 제목은 첫 낱말이 행정구역명인지만 본다.
+        // (`도로의 구조·시설 기준에 관한 규칙` 같은 국가 법령 제목을 자치규칙으로 오인하지 않도록)
+        return is_area(toks[0]);
+    }
+    // 붙여 쓴 제목은 행정구역명이 끝나는 자리에서 끊어 본다(`성남시공유재산관리규칙` → `성남시`).
+    let ns = toks.join("");
+    for (i, ch) in ns.char_indices() {
+        let head = &ns[..i + ch.len_utf8()];
+        if MUNI_SUFS.iter().any(|s| head.ends_with(s)) {
+            return true;
+        }
+        // `도`·`시`·`군`·`구` 한 글자 접미어는 2~4글자 행정구역명일 때만 경계로 본다.
+        // (기초자치단체명은 모두 2~4글자다. `도로의구조…규칙` 같은 국가 법령 제목을 막는다.)
+        if (2..=4).contains(&head.chars().count()) && AREA_SUFS.iter().any(|s| head.ends_with(s)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 법령명 `n` 이 조례·규칙의 상위 법령 근거가 될 수 없는 자치규칙·행정규칙 이름인지 판정한다 (#563, #605).
+fn is_non_statutory_name(n: &str) -> bool {
     const NON_STAT: &[&str] = &[
         "훈령", "예규", "고시", "지침", "요령", "내규", "학칙", "정관",
         "조약", "협약", "협정", "의정서", "규약", "헌장", "약정", "선언", "결의",
     ];
+    let k: String = n.split_whitespace().collect();
     if NON_STAT.iter().any(|s| k.ends_with(s)) {
         return true;
     }
-    // 타 지자체 규칙(`부산광역시 ... 규칙` 등, `시행규칙`은 제외)도 상위 법령 근거로 보지 않는다.
-    if k.ends_with("규칙") && !k.ends_with("시행규칙") {
-        const MUNI: &[&str] = &["특별자치시", "특별자치도", "특별시", "광역시", "자치도"];
-        if MUNI.iter().any(|m| k.contains(m)) {
+    if k.ends_with("규칙") {
+        // 조례 시행규칙은 자치단체가 자기 조례를 시행하려고 만든 자치규칙이다.
+        if k.ends_with("조례시행규칙") {
+            return true;
+        }
+        // 국가 법령의 시행규칙(부령)은 법률유보 근거다.
+        // (`제주특별자치도 설치 및 … 특별법 시행규칙`처럼 제목이 행정구역명으로 시작해도 국가 법령이다.)
+        if k.ends_with("시행규칙") {
+            return false;
+        }
+        // 나머지 `...규칙` 가운데 자치단체명으로 시작하는 제목은 자치규칙이다
+        // (`경기도 … 규칙`, `성남시 … 규칙`, `양평군 … 규칙` 등. 5대 광역 외에도 모두 해당, #605).
+        if starts_with_local_gov_name(n) {
             return true;
         }
     }
@@ -724,7 +765,7 @@ fn local_basis(ref_texts: &[String], lv: i64, org: &str) -> bool {
                 return true;
             }
             let k: String = n.split_whitespace().collect();
-            if is_non_statutory_name(&k) {
+            if is_non_statutory_name(n) {
                 continue;
             }
             let local = local_law_name(n, org);
@@ -1216,5 +1257,50 @@ mod tests {
         assert!(local_basis(&["「지방자치법」 제28조".into()], 5, "서울특별시종로구"));
         assert!(local_basis(&["「지방자치법 시행령」 제10조".into()], 5, "서울특별시종로구"));
         assert!(local_basis(&["「서울특별시 건축 조례」 제5조".into()], 6, "서울특별시"));
+    }
+
+    #[test]
+    fn local_basis_rejects_rules_of_non_metro_and_other_municipalities() {
+        // #605: 5대 광역 외 일반 도·시·군·구 자치규칙도 상위 법령 근거가 아니다.
+        assert!(!local_basis(&["「충청남도 사무위임 규칙」 제4조".into()], 5, "경기도 수원시"));
+        assert!(!local_basis(&["「성남시 공유재산 관리 규칙」 제3조".into()], 5, "경기도 수원시"));
+        assert!(!local_basis(&["「양평군 공유재산 관리 규칙」 제2조".into()], 5, "경기도 수원시"));
+        assert!(!local_basis(&["「경기도 사무위임 규칙」 제4조".into()], 5, "경기도 수원시"));
+        // 타 지자체 조례 시행규칙도 근거가 아니다(규칙·조례 양쪽).
+        assert!(!local_basis(&["「성남시 공유재산 관리 조례 시행규칙」 제3조".into()], 5, "경기도 수원시"));
+        assert!(!local_basis(&["「성남시 공유재산 관리 규칙」 제3조".into()], 6, "경기도 수원시"));
+
+        // 국가 법령의 규칙(부령·헌법기관 규칙)은 제목이 행정구역명처럼 보여도 계속 근거다.
+        assert!(local_basis(&["「건축법 시행규칙」 제5조".into()], 5, "경기도 수원시"));
+        assert!(local_basis(&["「부동산등기규칙」 제4조".into()], 5, "경기도 수원시"));
+        assert!(local_basis(
+            &["「건축물대장의 기재 및 관리 등에 관한 규칙」 제7조".into()],
+            5,
+            "경기도 수원시"
+        ));
+        assert!(local_basis(&["「도로의 구조·시설 기준에 관한 규칙」 제3조".into()], 5, "경기도 수원시"));
+        assert!(local_basis(
+            &["「제주특별자치도 설치 및 국제자유도시 조성을 위한 특별법 시행규칙」 제3조".into()],
+            5,
+            "경기도 수원시"
+        ));
+    }
+
+    #[test]
+    fn non_statutory_name_covers_municipal_rule_titles() {
+        // 자치단체명으로 시작하는 `...규칙`은 자치규칙이다.
+        assert!(is_non_statutory_name("충청남도 사무위임 규칙"));
+        assert!(is_non_statutory_name("성남시 공유재산 관리 규칙"));
+        assert!(is_non_statutory_name("성남시공유재산관리규칙"));
+        assert!(is_non_statutory_name("양평군 공유재산 관리 규칙"));
+        assert!(is_non_statutory_name("부산광역시 행정기구 규칙"));
+        assert!(is_non_statutory_name("경기도 수원시 공유재산 관리 규칙"));
+        assert!(is_non_statutory_name("서울특별시 건축 조례 시행규칙"));
+        // 국가 법령의 규칙과 행정규칙 밖 규칙은 근거가 될 수 있다.
+        assert!(!is_non_statutory_name("건축법 시행규칙"));
+        assert!(!is_non_statutory_name("부동산등기규칙"));
+        assert!(!is_non_statutory_name("건축물대장의 기재 및 관리 등에 관한 규칙"));
+        assert!(!is_non_statutory_name("도로의 구조·시설 기준에 관한 규칙"));
+        assert!(!is_non_statutory_name("지방자치법"));
     }
 }
