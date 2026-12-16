@@ -28,7 +28,12 @@ const NEED: &[&str] = &[
     "checked",
     "snapshot",
 ];
-const CONFLICT_FILES: &[&str] = &["conflicts", "quantity_conflicts", "definition_conflicts"];
+const CONFLICT_FILES: &[&str] = &[
+    "conflicts",
+    "quantity_conflicts",
+    "definition_conflicts",
+    "farkas_conflicts",
+];
 
 pub fn squash(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -176,11 +181,13 @@ fn val_str(v: Option<&Value>) -> String {
     }
 }
 
-pub fn signatures(out: &Path) -> HashSet<(String, String, Option<i64>, String)> {
+pub fn signatures_checked(
+    out: &Path,
+) -> Result<HashSet<(String, String, Option<i64>, String)>, String> {
     let mut sig = HashSet::new();
     for dirs in ir_metrics::parts(out).values() {
         for d in dirs {
-            if let Some(recs) = ir_metrics::records(&d.join("faults.jsonl")) {
+            if let Some(recs) = ir_metrics::records_checked(&d.join("faults.jsonl"))? {
                 for r in recs {
                     let kind = squash(&val_str(r.get("kind")));
                     let art = r.get("art").and_then(Value::as_i64);
@@ -190,11 +197,13 @@ pub fn signatures(out: &Path) -> HashSet<(String, String, Option<i64>, String)> 
                 }
             }
             for name in CONFLICT_FILES {
-                if let Some(recs) = ir_metrics::records(&d.join(format!("{name}.jsonl"))) {
+                if let Some(recs) = ir_metrics::records_checked(&d.join(format!("{name}.jsonl")))? {
                     for r in recs {
                         let kind = squash(&val_str(r.get("kind")));
                         let term = squash(&val_str(r.get("term")));
                         let sides: Vec<&Value> = if let Some(arr) = r.get("variants").and_then(Value::as_array) {
+                            arr.iter().collect()
+                        } else if let Some(arr) = r.get("constraints").and_then(Value::as_array) {
                             arr.iter().collect()
                         } else {
                             vec![
@@ -217,15 +226,15 @@ pub fn signatures(out: &Path) -> HashSet<(String, String, Option<i64>, String)> 
             }
         }
     }
-    sig
+    Ok(sig)
 }
 
 fn has_hangul(s: &str) -> bool {
     s.chars().any(|c| ('가'..='힣').contains(&c))
 }
 
-pub fn in_build(items: &[Value], out: &Path) -> BTreeMap<String, bool> {
-    let sig = signatures(out);
+pub fn in_build_checked(items: &[Value], out: &Path) -> Result<BTreeMap<String, bool>, String> {
+    let sig = signatures_checked(out)?;
     let mut res = BTreeMap::new();
     for f in items {
         let id = val_str(f.get("id"));
@@ -247,7 +256,7 @@ pub fn in_build(items: &[Value], out: &Path) -> BTreeMap<String, bool> {
         });
         res.insert(id, all_hit);
     }
-    res
+    Ok(res)
 }
 
 fn xml_text_stripped(xml: &str) -> String {
@@ -385,7 +394,14 @@ pub fn run(args: &[String]) -> i32 {
             eprintln!("status 에는 빌드 출력 폴더가 필요함");
             return 2;
         };
-        for (k, v) in in_build(&items, &od) {
+        let map = match in_build_checked(&items, &od) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        };
+        for (k, v) in map {
             println!("{} {k}", if v { "있음  " } else { "없음  " });
         }
     } else {
