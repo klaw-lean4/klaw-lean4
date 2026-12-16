@@ -112,7 +112,7 @@ fn temp_pdf_path(out_dir: &Path, lang: &str) -> PathBuf {
     out_dir.join(format!(".tmp-{}-klaw-guide-{lang}.pdf", std::process::id()))
 }
 
-fn verify_pdf_output(pdf: &Path) -> Result<(), String> {
+pub(crate) fn verify_pdf_output(pdf: &Path) -> Result<(), String> {
     let meta = fs::metadata(pdf)
         .map_err(|e| format!("PDF 출력이 생성되지 않음 ({}): {e}", pdf.display()))?;
     if !meta.is_file() || meta.len() < 5 {
@@ -378,9 +378,14 @@ fn build_one(root: &Path, lang: &str, fonts: &Fonts, out_dir: &Path, md_only: bo
     let src = td.join("book.md");
     let pre = td.join("pre.tex");
     let metafile = td.join("meta.json");
-    let _ = fs::write(&src, &md);
-    let _ = fs::write(&pre, &pre_tex);
-    let _ = fs::write(&metafile, serde_json::to_string(&meta).unwrap());
+    if let Err(e) = fs::write(&src, &md)
+        .and_then(|()| fs::write(&pre, &pre_tex))
+        .and_then(|()| fs::write(&metafile, serde_json::to_string(&meta).unwrap()))
+    {
+        eprintln!("임시 빌드 파일 쓰기 실패: {e}");
+        let _ = fs::remove_dir_all(&td);
+        return 1;
+    }
 
     let pdf = out_dir.join(format!("klaw-guide-{lang}.pdf"));
     let tmp_pdf = temp_pdf_path(out_dir, lang);

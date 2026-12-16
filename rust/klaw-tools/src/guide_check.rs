@@ -764,29 +764,7 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
 
-    let mut pdf_issues = Vec::new();
-    let man_path = guide.join("pdf/manifest.json");
-    if man_path.exists() {
-        if let Ok(raw) = fs::read_to_string(&man_path) {
-            if let Ok(man) = serde_json::from_str::<Value>(&raw) {
-                for lang in LANGS {
-                    let Some(ent) = man.get(lang) else {
-                        pdf_issues.push(format!(
-                            "pdf/klaw-guide-{lang}.pdf 가 아직 만들어지지 않음 (klaw-tools guide-build)"
-                        ));
-                        continue;
-                    };
-                    if ent["source_sha256"].as_str() != Some(source_hash(&root, lang).as_str()) {
-                        pdf_issues.push(format!(
-                            "pdf/klaw-guide-{lang}.pdf 가 지금 원문보다 오래됨 (klaw-tools guide-build)"
-                        ));
-                    }
-                }
-            }
-        }
-    } else if check_pdf {
-        pdf_issues.push("docs/guide/pdf/manifest.json 이 없음 (klaw-tools guide-build)".into());
-    }
+    let pdf_issues = check_pdf_manifest(&root, &guide, check_pdf);
     if check_pdf {
         errors.extend(pdf_issues);
     } else {
@@ -813,6 +791,74 @@ pub fn run(args: &[String]) -> i32 {
     }
 }
 
+fn is_safe_pdf_filename(name: &str) -> bool {
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
+fn check_pdf_manifest(root: &Path, guide: &Path, check_pdf: bool) -> Vec<String> {
+    let mut pdf_issues = Vec::new();
+    let pdf_dir = guide.join("pdf");
+    let man_path = pdf_dir.join("manifest.json");
+    if !man_path.exists() {
+        if check_pdf {
+            pdf_issues.push("docs/guide/pdf/manifest.json 이 없음 (klaw-tools guide-build)".into());
+        }
+        return pdf_issues;
+    }
+    let raw = match fs::read_to_string(&man_path) {
+        Ok(s) => s,
+        Err(e) => {
+            pdf_issues.push(format!(
+                "docs/guide/pdf/manifest.json 을 읽지 못함: {e} (klaw-tools guide-build)"
+            ));
+            return pdf_issues;
+        }
+    };
+    let man: Value = match serde_json::from_str::<Value>(&raw) {
+        Ok(v) if v.is_object() => v,
+        Ok(_) => {
+            pdf_issues.push(
+                "docs/guide/pdf/manifest.json 최상위가 JSON 객체가 아님 (klaw-tools guide-build)"
+                    .into(),
+            );
+            return pdf_issues;
+        }
+        Err(e) => {
+            pdf_issues.push(format!(
+                "docs/guide/pdf/manifest.json JSON 구문이 올바르지 않음: {e} (klaw-tools guide-build)"
+            ));
+            return pdf_issues;
+        }
+    };
+
+    for lang in LANGS {
+        let Some(ent) = man.get(lang).filter(|v| v.is_object()) else {
+            pdf_issues.push(format!(
+                "pdf/klaw-guide-{lang}.pdf 가 아직 만들어지지 않음 (klaw-tools guide-build)"
+            ));
+            continue;
+        };
+        if ent["source_sha256"].as_str() != Some(source_hash(root, lang).as_str()) {
+            pdf_issues.push(format!(
+                "pdf/klaw-guide-{lang}.pdf 가 지금 원문보다 오래됨 (klaw-tools guide-build)"
+            ));
+        }
+        let default_name = format!("klaw-guide-{lang}.pdf");
+        let pdf_name = ent["pdf"].as_str().unwrap_or(&default_name);
+        if !is_safe_pdf_filename(pdf_name) {
+            pdf_issues.push(format!(
+                "docs/guide/pdf/manifest.json 의 pdf 파일명이 올바르지 않음 ({lang}: {pdf_name})"
+            ));
+            continue;
+        }
+        if let Err(e) = crate::guide_build::verify_pdf_output(&pdf_dir.join(pdf_name)) {
+            pdf_issues.push(format!("pdf/{pdf_name} 검증 실패: {e}"));
+        }
+    }
+    pdf_issues
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -823,5 +869,65 @@ mod tests {
         let (meta, body) = parse_front_matter(md).unwrap().unwrap();
         assert_eq!(scalar_str(&meta["id"]).as_deref(), Some("intro"));
         assert!(body.starts_with("# 소개"));
+    }
+
+    fn setup_fake_guide_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "klaw-guide-check-test-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let guide = root.join("docs/guide");
+        fs::create_dir_all(guide.join("ko")).unwrap();
+        fs::create_dir_all(guide.join("en")).unwrap();
+        fs::create_dir_all(guide.join("pdf")).unwrap();
+        fs::write(guide.join("ko/01-intro.md"), "# 소개\n").unwrap();
+        fs::write(guide.join("en/01-intro.md"), "# Intro\n").unwrap();
+        root
+    }
+
+    #[test]
+    fn check_pdf_manifest_validates_json_and_pdf_files() {
+        let root = setup_fake_guide_root("valid-and-corrupt");
+        let guide = root.join("docs/guide");
+        let pdf_dir = guide.join("pdf");
+
+        // 정상 manifest + 정상 PDF 헤더
+        let h_ko = source_hash(&root, "ko");
+        let h_en = source_hash(&root, "en");
+        fs::write(pdf_dir.join("klaw-guide-ko.pdf"), b"%PDF-1.7\nbody\n").unwrap();
+        fs::write(pdf_dir.join("klaw-guide-en.pdf"), b"%PDF-1.7\nbody\n").unwrap();
+        let valid_man = serde_json::json!({
+            "ko": { "pdf": "klaw-guide-ko.pdf", "source_sha256": h_ko },
+            "en": { "pdf": "klaw-guide-en.pdf", "source_sha256": h_en }
+        });
+        fs::write(pdf_dir.join("manifest.json"), valid_man.to_string()).unwrap();
+        assert!(check_pdf_manifest(&root, &guide, true).is_empty());
+
+        // 해시는 같아도 실제 PDF가 HTML 등으로 덮였으면 검증 실패
+        fs::write(pdf_dir.join("klaw-guide-ko.pdf"), b"<!DOCTYPE html>").unwrap();
+        let html_issues = check_pdf_manifest(&root, &guide, true);
+        assert!(html_issues.iter().any(|m| m.contains("검증 실패")), "{html_issues:?}");
+
+        // PDF 파일 누락
+        fs::remove_file(pdf_dir.join("klaw-guide-ko.pdf")).unwrap();
+        let missing_issues = check_pdf_manifest(&root, &guide, true);
+        assert!(missing_issues.iter().any(|m| m.contains("생성되지 않음")), "{missing_issues:?}");
+
+        // 경로 이탈 파일명 거부
+        let traversal_man = serde_json::json!({
+            "ko": { "pdf": "../klaw-guide-ko.pdf", "source_sha256": h_ko },
+            "en": { "pdf": "klaw-guide-en.pdf", "source_sha256": h_en }
+        });
+        fs::write(pdf_dir.join("manifest.json"), traversal_man.to_string()).unwrap();
+        let trav_issues = check_pdf_manifest(&root, &guide, true);
+        assert!(trav_issues.iter().any(|m| m.contains("파일명이 올바르지 않음")), "{trav_issues:?}");
+
+        // 손상된 manifest.json 을 조용히 통과시키지 않고 오류로 보고
+        fs::write(pdf_dir.join("manifest.json"), "{broken json").unwrap();
+        let bad_json = check_pdf_manifest(&root, &guide, true);
+        assert!(bad_json.iter().any(|m| m.contains("JSON 구문이 올바르지 않음")), "{bad_json:?}");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
