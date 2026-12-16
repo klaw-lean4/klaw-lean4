@@ -248,6 +248,7 @@ pub struct Law {
     /// 비법령 문서 전용 메타데이터 (kdocs, #258/#419). 법령일 때는 모두 None.
     pub doc: Option<String>,
     pub doc_date: Option<String>,
+    pub reg_date: Option<String>,
     pub old_version: Option<bool>,
     pub own_name: Option<String>,
     pub level: Option<i64>,
@@ -896,6 +897,7 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
         context: false,
         doc: None,
         doc_date: None,
+        reg_date: None,
         old_version: None,
         own_name: None,
         level: None,
@@ -1613,6 +1615,9 @@ pub fn write_law(out: &mut String, l: &Law) {
     }
     if let Some(dd) = &l.doc_date {
         o.s("doc_date", dd);
+    }
+    if let Some(rd) = &l.reg_date {
+        o.s("reg_date", rd);
     }
     if let Some(ov) = l.old_version {
         o.b("old_version", ov);

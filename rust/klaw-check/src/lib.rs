@@ -253,6 +253,8 @@ pub struct LawIn {
     doc: Value,
     #[serde(default = "empty_str")]
     doc_date: Value,
+    #[serde(default = "empty_str")]
+    reg_date: Value,
     #[serde(default = "false_v")]
     old_version: Value,
 }
@@ -317,6 +319,7 @@ pub struct Law {
     base_date: String,
     doc: Option<String>,
     doc_date: String,
+    reg_date: String,
     old_version: bool,
     eff_digits: String,
 }
@@ -504,6 +507,7 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
     };
     let doc = l.doc.as_str().map(|s| s.to_string());
     let doc_date = digits_only(text_of(&l.doc_date)?);
+    let reg_date = digits_only(text_of(&l.reg_date)?);
     let old_version = truthy(&l.old_version);
     let eff_digits = digits_only(text_of(&l.effective)?);
     let periods = if truthy(&l.context) || !truthy(&l.eff_clause) {
@@ -523,6 +527,7 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
         base_date: text_of(&l.base_date)?.to_string(),
         doc,
         doc_date,
+        reg_date,
         old_version,
         eff_digits,
         id: l.id,
@@ -1021,6 +1026,18 @@ impl Checker {
             if !r.get("explicit").is_some_and(truthy) {
                 return Some("otherTreaty".into());
             }
+            let mut nums: Vec<i64> = src
+                .arts
+                .iter()
+                .filter(|(_, arr)| arr.iter().any(|a| !a.deleted))
+                .filter_map(|(c, _)| c.small().map(|v| v / 1000))
+                .filter(|&n| n > 0)
+                .collect();
+            nums.sort_unstable();
+            nums.dedup();
+            if nums.iter().enumerate().any(|(i, &n)| n != (i as i64) + 1) {
+                return Some("gappedArticles".into());
+            }
             if w.para.nz() || w.item.nz() || w.mok.nz() {
                 return Some("paraStyle".into());
             }
@@ -1192,8 +1209,35 @@ impl Checker {
             }
             Some(mut f) => {
                 if let Some(why) = self.doc_unverifiable(r, di, &w) {
-                    r.insert("status".into(), s("unverifiable"));
-                    r.insert("status_note".into(), s(&why));
+                    let reg_signal = (why == "versionUnknown").then(|| {
+                        let sid = r.get("src")?.as_str()?;
+                        let &si = self.byid.get(sid)?;
+                        let src = &self.laws[si];
+                        let dst = &self.laws[di];
+                        let k = src.doc.as_deref()?;
+                        (klaw_xml::kdocs::is_case_kind(k)
+                            && !r.get("doubt").is_some_and(truthy)
+                            && src.doc_date.len() != 8
+                            && src.reg_date.len() == 8
+                            && dst.eff_digits.len() == 8
+                            && src.reg_date >= dst.eff_digits)
+                            .then(|| src.reg_date.clone())
+                    }).flatten();
+                    if let Some(rd) = reg_signal {
+                        f.insert("grade".into(), s("M"));
+                        f.insert("doubt".into(), s("regDate"));
+                        let msg = f.get("msg").and_then(|m| m.as_str()).unwrap_or("").to_string();
+                        f.insert(
+                            "msg".into(),
+                            s(&format!("{msg} (회신일 미상·등록일시 {rd} 기준 기계적 신호)")),
+                        );
+                        r.insert("status".into(), s("fault"));
+                        r.insert("status_note".into(), s("regDate"));
+                        out.fault = Some(f);
+                    } else {
+                        r.insert("status".into(), s("unverifiable"));
+                        r.insert("status_note".into(), s(&why));
+                    }
                 } else {
                     r.insert("status".into(), s("fault"));
                     self.date_adjust(&mut f)?;
@@ -1999,6 +2043,7 @@ mod tests {
             base_date: String::new(),
             doc: doc.map(str::to_string),
             doc_date: doc_date.into(),
+            reg_date: String::new(),
             old_version,
             eff_digits: eff.into(),
         };
@@ -2064,6 +2109,7 @@ mod tests {
             base_date: String::new(),
             doc: None,
             doc_date: String::new(),
+            reg_date: String::new(),
             old_version: false,
             eff_digits: String::new(),
         };
@@ -2089,5 +2135,105 @@ mod tests {
         assert_eq!(f_sure.get("grade").and_then(|v| v.as_str()), Some("A"));
         let f_unsure = ck.annex_fault(&mk_ref("ORD_UNSURE")).unwrap().unwrap();
         assert_eq!(f_unsure.get("grade").and_then(|v| v.as_str()), Some("M"));
+    }
+
+    #[test]
+    fn trty_gapped_articles_and_case_reg_date_m_grade_signal() {
+        let mk_art = |deleted: bool| Art {
+            deleted,
+            aeff: String::new(),
+            paras: vec![],
+            amend: String::new(),
+            body: String::new(),
+            note_detc_cases: vec![],
+        };
+        let mut dst_arts = IndexMap::new();
+        dst_arts.insert(Code::S(1000), vec![mk_art(false)]);
+        let mut trty_gap_arts = IndexMap::new();
+        trty_gap_arts.insert(Code::S(1000), vec![mk_art(false)]);
+        trty_gap_arts.insert(Code::S(3000), vec![mk_art(false)]);
+        let mut trty_ok_arts = IndexMap::new();
+        trty_ok_arts.insert(Code::S(1000), vec![mk_art(false)]);
+        trty_ok_arts.insert(Code::S(2000), vec![mk_art(false)]);
+
+        let mk_law = |id: &str, doc: Option<&str>, doc_date: &str, reg_date: &str, eff: &str, arts: IndexMap<Code, Vec<Art>>| Law {
+            id: id.into(),
+            name: id.into(),
+            context: false,
+            leff: String::new(),
+            have: HashSet::new(),
+            annex_unsure: false,
+            arts,
+            add: None,
+            signals: vec![],
+            periods: vec![],
+            expiries: vec![],
+            base_date: String::new(),
+            doc: doc.map(str::to_string),
+            doc_date: doc_date.into(),
+            reg_date: reg_date.into(),
+            old_version: false,
+            eff_digits: eff.into(),
+        };
+        let ck = Checker {
+            laws: vec![
+                mk_law("DST", None, "", "", "20260101", dst_arts),
+                mk_law("TRTY_GAP", Some("trty"), "20200101", "", "20200101", trty_gap_arts),
+                mk_law("TRTY_OK", Some("trty"), "20200101", "", "20200101", trty_ok_arts),
+                mk_law("CGM_AFTER", Some("mojCgmExpc"), "", "20260301", "", IndexMap::new()),
+                mk_law("CGM_BEFORE", Some("mojCgmExpc"), "", "20250101", "", IndexMap::new()),
+            ],
+            byid: [
+                ("DST", 0),
+                ("TRTY_GAP", 1),
+                ("TRTY_OK", 2),
+                ("CGM_AFTER", 3),
+                ("CGM_BEFORE", 4),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+            byname: HashMap::new(),
+            date: String::new(),
+        };
+
+        let w = Want {
+            para: Code::S(0),
+            item: Code::S(0),
+            mok: Code::S(0),
+        };
+        let mut r_trty = obj(vec![("src", s("TRTY_GAP")), ("explicit", Value::Bool(true))]);
+        assert_eq!(ck.doc_unverifiable(&r_trty, 1, &w).as_deref(), Some("gappedArticles"));
+        r_trty.insert("src".into(), s("TRTY_OK"));
+        assert_eq!(ck.doc_unverifiable(&r_trty, 2, &w), None);
+
+        let mk_case_ref = |src: &str| {
+            obj(vec![
+                ("src", s(src)),
+                ("src_name", s(src)),
+                ("src_art", Value::from(500_000_000)),
+                ("src_para", Value::from(1)),
+                ("src_item", Value::from(0)),
+                ("dst", s("DST")),
+                ("dst_name", s("DST")),
+                ("dst_art", Value::from(9000)),
+                ("dst_para", Value::from(0)),
+                ("dst_item", Value::from(0)),
+                ("quote", s("「DST」 제9조")),
+            ])
+        };
+        let mut r_after = mk_case_ref("CGM_AFTER");
+        let out_after = ck.check_ref(&mut r_after, false).unwrap();
+        assert_eq!(r_after.get("status").and_then(|v| v.as_str()), Some("fault"));
+        assert_eq!(r_after.get("status_note").and_then(|v| v.as_str()), Some("regDate"));
+        let f = out_after.fault.expect("expected M-grade regDate fault");
+        assert_eq!(f.get("grade").and_then(|v| v.as_str()), Some("M"));
+        assert_eq!(f.get("doubt").and_then(|v| v.as_str()), Some("regDate"));
+
+        let mut r_before = mk_case_ref("CGM_BEFORE");
+        let out_before = ck.check_ref(&mut r_before, false).unwrap();
+        assert_eq!(r_before.get("status").and_then(|v| v.as_str()), Some("unverifiable"));
+        assert_eq!(r_before.get("status_note").and_then(|v| v.as_str()), Some("versionUnknown"));
+        assert!(out_before.fault.is_none());
     }
 }

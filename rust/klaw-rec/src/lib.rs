@@ -212,4 +212,51 @@ mod tests {
         // U+001C 는 파이썬에서 공백이다
         assert_eq!(text::canon("공개\u{1c}하지"), "공개");
     }
+
+    #[test]
+    fn case_records_isolate_fams_and_skip_qtys() {
+        let law = json!({
+            "id": "PREC99",
+            "name": "판례 2025다1",
+            "kind": "판례",
+            "org": "",
+            "doc": "prec",
+            "level": 9,
+            "case_atom": "사안: 판례 2025다1 (99)",
+            "fams": ["갑법", "을법"],
+            "articles": [{"code": 100_000_000, "title": "", "text": "", "deleted": false, "paras": [{"no": 1, "text": "피고는 30일 이내에 1억원을 지급하여야 한다.", "items": [], "deleted": false}]}]
+        });
+        let ctx = rec::law_ctx(&law, None, None).unwrap();
+        assert!(ctx.fams.is_none(), "Case documents must not fan out into cited law fams");
+
+        let rows = vec![json!({
+            "law": "PREC99",
+            "art": 200_000_000,
+            "para": 1,
+            "item": 0,
+            "mok": 0,
+            "sent": 1,
+            "unit": "para",
+            "role": "main",
+            "ok": true,
+            "text": "피고는 30일 이내에 1억원을 지급하여야 한다.",
+            "refs": [],
+            "readings": 1,
+            "ir": [{
+                "mod": "OBL",
+                "subj": "피고",
+                "act": "지급",
+                "obj": "1억원",
+                "args": ["30일 이내에"],
+                "conds": [],
+                "excs": []
+            }]
+        })];
+        let (_st, recs) = process_rows(&law, &rows, None, None, None).unwrap();
+        assert_eq!(recs.norms.len(), 1);
+        assert_eq!(recs.norms[0].get("fam").and_then(|v| v.as_str()), Some("PREC99"));
+        assert!(recs.qtys.is_empty(), "Case documents must not emit quantity conflict records");
+        assert!(recs.defs.is_empty());
+        assert!(recs.dls.is_empty());
+    }
 }

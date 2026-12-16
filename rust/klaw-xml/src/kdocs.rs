@@ -525,7 +525,10 @@ fn rx() -> &'static Rx {
         br: Regex::new(r"(?i)<br\s*/?>|</p>").unwrap(),
         hidden_span: Regex::new(r#"(?is)<span\b[^>]*display\s*:\s*none[^>]*>.*?</span>"#).unwrap(),
         tag: Regex::new(r"</?[A-Za-z][^>]*>").unwrap(),
-        date_sep: Regex::new(r"(\d{4})\D+(\d{1,2})\D+(\d{1,2})").unwrap(),
+        date_sep: Regex::new(
+            r"(?:^|\D)(\d{4})\s*(?:[.\-/]\s*(\d{1,2})\s*[.\-/]\s*(\d{1,2})|년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일)(?:\D|$)",
+        )
+        .unwrap(),
         jumun_start: Regex::new(r"(?m)(?:[【\[]\s*주\s*문\s*[】\]]|^[ \t]*주\s{2,}문[ \t]*$)").unwrap(),
         jumun_end: Regex::new(r"(?m)(?:[【\[]\s*이\s*유\s*[】\]]|^[ \t]*이\s{2,}유[ \t]*$)").unwrap(),
         head: Regex::new(r"(?m)^[ \t]*(?:\[\d{1,2}\]|(?:[가-하]|\d{1,2})\.(?:[ \t]+|$))[ \t]*").unwrap(),
@@ -646,32 +649,70 @@ pub fn jumun(text: &str) -> String {
     rest[..end.start()].trim().to_string()
 }
 
-/// 8자리 날짜(`YYYYMMDD`) 추출. `2022.8.29.` 등 한 자리 월·일과 전각 숫자도 정규화한다.
+fn valid_ymd(y: u32, m: u32, d: u32) -> bool {
+    if !(1900..=2200).contains(&y) || !(1..=12).contains(&m) || d == 0 {
+        return false;
+    }
+    let max_d = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    };
+    d <= max_d
+}
+
+/// 8자리 날짜(`YYYYMMDD`) 추출. `2022.8.29.` 등 한 자리 월·일과 전각 숫자도 정규화하며,
+/// `2023.0.0.`·`20230230` 같은 달력 불능 날짜는 빈 문자열로 걸러낸다 (#493).
 fn doc_date(raw: &str) -> String {
     let ascii_norm: String = raw
         .trim()
         .chars()
         .map(|c| {
             crate::py::decimal_value(c)
-                .map(|d| char::from(b'0' + d as u8))
+                .and_then(|d| char::from_digit(d, 10))
                 .unwrap_or(c)
         })
         .collect();
     let t = ascii_norm.as_str();
-    if let Some(c) = rx().date_sep.captures(t) {
+    for c in rx().date_sep.captures_iter(t) {
         let y: u32 = c[1].parse().unwrap_or(0);
-        let m: u32 = c[2].parse().unwrap_or(0);
-        let d: u32 = c[3].parse().unwrap_or(0);
-        if (1900..=2200).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d) {
+        let m: u32 = c.get(2).or_else(|| c.get(4)).and_then(|g| g.as_str().parse().ok()).unwrap_or(0);
+        let d: u32 = c.get(3).or_else(|| c.get(5)).and_then(|g| g.as_str().parse().ok()).unwrap_or(0);
+        if valid_ymd(y, m, d) {
             return format!("{y:04}{m:02}{d:02}");
         }
     }
-    let digits: String = t.chars().filter(|c| c.is_ascii_digit()).collect();
-    if digits.len() >= 8 {
-        digits[..8].to_string()
-    } else {
-        String::new()
+    let bytes = t.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            let len = j - i;
+            if matches!(len, 8 | 12 | 14) {
+                let run = &t[i..j];
+                let y: u32 = run[0..4].parse().unwrap_or(0);
+                let m: u32 = run[4..6].parse().unwrap_or(0);
+                let d: u32 = run[6..8].parse().unwrap_or(0);
+                if valid_ymd(y, m, d) {
+                    return run[..8].to_string();
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
     }
+    String::new()
 }
 
 /// 법령명 정규화 가족 키 (`ksemcheck.family_key`와 동일).
@@ -856,6 +897,7 @@ fn base_doc_law(path: &str, sha256: String, doc: &str) -> Law {
         context: false,
         doc: Some(doc.to_string()),
         doc_date: None,
+        reg_date: None,
         old_version: None,
         own_name: None,
         level: None,
@@ -1066,9 +1108,23 @@ fn parse_case(kind: &str, root: Node, path: &str, sha: String) -> Option<Law> {
         .into_iter()
         .collect();
 
+    if arts.is_empty() {
+        *st.entry("emptyBody".to_string()).or_insert(0) += 1;
+    }
     let combined = format!("{said}\n{refs}");
     let old_ver = rx().old_ver.is_match(&combined);
     let dt = doc_date(&first_any_tag_joined(root, spec.date_tags));
+    let reg_dt = if dt.is_empty() && kind.ends_with("CgmExpc") {
+        let rd = doc_date(&first_any_tag_joined(root, &["등록일시", "등록일자"]));
+        if !rd.is_empty() {
+            *st.entry("regDateFallback".to_string()).or_insert(0) += 1;
+            Some(rd)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let org = spec
         .org_tag
         .map(|t| first_tag_text(root, t))
@@ -1083,6 +1139,7 @@ fn parse_case(kind: &str, root: Node, path: &str, sha: String) -> Option<Law> {
     law.org = org;
     law.articles = arts;
     law.doc_date = Some(dt);
+    law.reg_date = reg_dt;
     law.old_version = Some(old_ver);
     law.own_name = Some(String::new());
     law.level = Some(CASE_LEVEL);
@@ -2404,8 +2461,17 @@ mod tests {
         assert_eq!(doc_date("2022.8.29."), "20220829");
         assert_eq!(doc_date("2025.5.7."), "20250507");
         assert_eq!(doc_date("2022-01-05"), "20220105");
+        assert_eq!(doc_date("2024년 5월 6일"), "20240506");
         assert_eq!(doc_date("20220101"), "20220101");
+        assert_eq!(doc_date("20240520143022"), "20240520");
         assert_eq!(doc_date("２０２４.８.９."), "20240809");
+        assert_eq!(doc_date("2024.2.29."), "20240229");
+        assert_eq!(doc_date("제2023-1호 (2024. 5. 6.)"), "20240506");
+        assert_eq!(doc_date("2023.0.0."), "");
+        assert_eq!(doc_date("2023.2.29."), "");
+        assert_eq!(doc_date("20230230"), "");
+        assert_eq!(doc_date("제2023호 12항 15호"), "");
+        assert_eq!(doc_date("2023112호 5번"), "");
         assert_eq!(doc_date(""), "");
         assert_eq!(doc_date("invalid"), "");
 
@@ -2497,6 +2563,20 @@ mod tests {
         assert_ne!(law_a.id, law_b.id);
         assert_eq!(law_a.id, "EFLAW_UPCOMING_001234_270001");
         assert_eq!(law_b.id, "EFLAW_UPCOMING_001234_270002");
+
+        // *CgmExpc: 회신일 누락 시 <등록일시> 기반 reg_date 추출 및 빈 본문 emptyBody 집계 (#493)
+        let cgm_p = dir.join("mojCgmExpc_reg.xml");
+        std::fs::write(
+            &cgm_p,
+            "<CgmExpcService><법령해석일련번호>77</법령해석일련번호><안건번호>법무-77</안건번호><해석일자>2023.0.0.</해석일자><등록일시>2026-03-15 09:10:11</등록일시></CgmExpcService>",
+        )
+        .unwrap();
+        let cgm = parse_doc_xml(cgm_p.to_str().unwrap(), "mojCgmExpc").unwrap().unwrap();
+        assert_eq!(cgm.doc_date.as_deref(), Some(""));
+        assert_eq!(cgm.reg_date.as_deref(), Some("20260315"));
+        let st = cgm.doc_stats.as_ref().unwrap();
+        assert_eq!(st.get("emptyBody").copied(), Some(1));
+        assert_eq!(st.get("regDateFallback").copied(), Some(1));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
