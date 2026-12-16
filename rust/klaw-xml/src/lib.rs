@@ -88,11 +88,11 @@ fn rx() -> &'static Rx {
             // (?m)(?=^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s*(?:\(|\s|$))
             art_split: mk(format!(r"(?m)\A{s}*제{s}*{d}+{s}*조(?:{s}*의{s}*{d}+)?{s}*(?:\(|{s}|$)")),
             art_citation_line: mk(format!(
-                r"\A{s}*제{s}*{d}+{s}*조(?:{s}*의{s}*{d}+)?{s}+(?:제{s}*{d}+{s}*(?:항|호)|(?:및|또는|과|와|내지|부터|까지|의|에|을|를|은|는|이|가)(?:{s}|$))"
+                r"\A{s}*제{s}*{d}+{s}*조(?:{s}*의{s}*{d}+)?{s}+(?:제{s}*{d}+{s}*(?:항|호)|(?:및|또는|과|와|내지|부터|까지)(?:{s}|$))"
             )),
             // (?m)(?=^\s*\d+(?:의\d+)?\.\s)
             item_split: mk(format!(r"\A{s}*{d}+(?:의{d}+)?\.{s}")),
-            date_line: mk(format!(r"\A{s}*{d}{{4}}\.{s}*{d}{{1,2}}\.{s}*{d}{{1,2}}\.")),
+            date_line: mk(format!(r"\A{s}*{d}{{4}}\.{s}*{d}{{1,2}}\.")),
             // \s*(\d+)(?:의(\d+))?\.
             para_item_head: mk(format!(r"\A{s}*({d}+)(?:의({d}+))?\.")),
             // 제\s*(\d+)\s*조(?:\s*의\s*(\d+))?\s*(?:\(([^)]*)\))?
@@ -178,11 +178,12 @@ fn item_split(text: &str) -> Vec<&str> {
     )
 }
 
-/// 중첩 괄호를 포함한 조 제목과 머리말 끝 위치를 찾는다 (#581).
+/// 중첩 괄호를 포함한 조 제목과 머리말 끝 위치를 찾는다 (#581, #623).
 fn article_title(body: &str, title_start: usize) -> (String, usize) {
     let open = title_start - 1;
+    let line_end = body[open..].find('\n').map_or(body.len(), |i| open + i);
     let mut depth = 0usize;
-    for (i, c) in body[open..].char_indices() {
+    for (i, c) in body[open..line_end].char_indices() {
         if c == '(' {
             depth += 1;
         } else if c == ')' {
@@ -193,7 +194,12 @@ fn article_title(body: &str, title_start: usize) -> (String, usize) {
             }
         }
     }
-    (body[title_start..].to_string(), body.len())
+    if let Some(rel_close) = body[title_start..line_end].find(')') {
+        let close = title_start + rel_close;
+        (body[title_start..close].to_string(), close + ')'.len_utf8())
+    } else {
+        (String::new(), open)
+    }
 }
 
 fn para_split(text: &str) -> Vec<&str> {
@@ -1897,6 +1903,31 @@ mod text_article_tests {
     fn nested_parentheses_in_article_title_are_preserved() {
         let arts = articles_from_text("제1조(정의(용어)) 이 훈령에서 사용하는 용어는 다음과 같다.").unwrap();
         assert_eq!(arts[0].title, "정의(용어)");
+    }
+
+    #[test]
+    fn untitled_article_starting_with_pronoun_or_particle_is_not_absorbed_as_citation() {
+        let arts = articles_from_text(
+            "제1조(목적) 이 영은 시험을 목적으로 한다.\n제2조 이 영은 공포한 날부터 시행한다.\n제3조(준용) 제1조의 규정을 준용한다.",
+        )
+        .unwrap();
+        let codes: Vec<Int> = arts.iter().map(|a| a.code.clone()).collect();
+        assert_eq!(codes, vec![Int::Small(1000), Int::Small(2000), Int::Small(3000)]);
+        assert_eq!(arts[1].title, "");
+        assert!(arts[1].text.contains("이 영은 공포한 날부터 시행한다."), "{}", arts[1].text);
+    }
+
+    #[test]
+    fn year_month_date_and_unclosed_nested_title_preserve_body() {
+        let arts = articles_from_text(
+            "제1조(정의(용어) 이 훈령에서 사용하는 용어는 다음과 같다.\n2026. 1.부터 시행하는 사항\n제2조(보칙) 기타 사항을 정한다.",
+        )
+        .unwrap();
+        let codes: Vec<Int> = arts.iter().map(|a| a.code.clone()).collect();
+        assert_eq!(codes, vec![Int::Small(1000), Int::Small(2000)]);
+        assert!(arts[0].paras.iter().all(|p| p.items.is_empty()));
+        assert!(arts[0].text.contains("이 훈령에서 사용하는 용어는 다음과 같다."), "{}", arts[0].text);
+        assert!(arts[0].text.contains("2026. 1.부터 시행하는 사항"), "{}", arts[0].text);
     }
 }
 

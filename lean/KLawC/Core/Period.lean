@@ -57,24 +57,28 @@ def monthEnd (s : Day) (k : Nat) : Day :=
   let c := shiftMonths s k
   if c.d ≤ daysIn c.y c.m then pred c else ⟨c.y, c.m, daysIn c.y c.m⟩
 
-/-- 기산일 `s` 부터 `n` 단위 기간의 말일(제159조: 그 날의 종료로 끝난다). `n ≥ 1`. -/
-def expiry (s : Day) (n : Nat) : Span → Day
-  | .days => addDays (n - 1) s
-  | .months => monthEnd s n
-  | .years => monthEnd s (12 * n)
+/-- 기산일 `s` 부터 `n` 단위 기간의 말일(제159조: 그 날의 종료로 끝난다). `n = 0` 은 무효 날짜 `⟨0, 0, 0⟩` 으로 거부한다 (#607). -/
+def expiry (s : Day) (n : Nat) (u : Span) : Day :=
+  if n == 0 then ⟨0, 0, 0⟩
+  else match u with
+    | .days => addDays (n - 1) s
+    | .months => monthEnd s n
+    | .years => monthEnd s (12 * n)
 
 /-- 제157조: 사건이 일어난 날 `p`. 오전 영시부터 시작하는 기간(`zeroHour`)이 아니면 다음 날부터 센다. -/
 def start (p : Day) (zeroHour : Bool) : Day := if zeroHour then p else succ p
 
-/-- "p 후 n 단위가 경과한 날": 초일을 빼고 센 기간의 말일 다음 날. -/
-def elapsedDay (p : Day) (n : Nat) (u : Span) : Day := succ (expiry (succ p) n u)
+/-- "p 후 n 단위가 경과한 날": 초일을 빼고 센 기간의 말일 다음 날 (`n = 0` 은 무효 날짜 `⟨0, 0, 0⟩`). -/
+def elapsedDay (p : Day) (n : Nat) (u : Span) : Day :=
+  if n == 0 then ⟨0, 0, 0⟩ else succ (expiry (succ p) n u)
 
 /-- "p 부터 n 단위간": 기간의 말일. 초일 산입 여부는 읽기(`zeroHour`)로 남긴다. -/
 def lastDay (p : Day) (n : Nat) (u : Span) (zeroHour : Bool) : Day := expiry (start p zeroHour) n u
 
-/-- 날짜 순서: `x` 가 `y` 보다 앞선다. -/
+/-- 날짜 순서: 유효한 두 날짜에서 `x` 가 `y` 보다 앞선다 (#607). -/
 def before (x y : Day) : Bool :=
-  x.y < y.y || (x.y == y.y && (x.m < y.m || (x.m == y.m && x.d < y.d)))
+  x.valid && y.valid &&
+    (x.y < y.y || (x.y == y.y && (x.m < y.m || (x.m == y.m && x.d < y.d))))
 
 /-! ## 일반 정리 -/
 
@@ -143,24 +147,27 @@ theorem elapsed_days (p : Day) (n : Nat) (hn : 1 ≤ n) : elapsedDay p n .days =
   simp [elapsedDay, expiry, addDays_succ, addDays]
 
 /-- 월 단위(제160조②): 해당일이 있으면 "n개월이 경과한 날"은 기산일의 n개월 뒤 해당일이다. -/
-theorem elapsed_months_of_exists (p : Day) (n : Nat)
+theorem elapsed_months_of_exists (p : Day) (n : Nat) (hn : 1 ≤ n)
     (hv : (shiftMonths (succ p) n).valid = true) (hy : 0 < (shiftMonths (succ p) n).y) :
     elapsedDay p n .months = shiftMonths (succ p) n := by
+  have hne : (n == 0) = false := beq_false_of_ne (by omega)
   have hc : (shiftMonths (succ p) n).d ≤ daysIn (shiftMonths (succ p) n).y (shiftMonths (succ p) n).m := by
     unfold Day.valid Date.valid at hv; simp at hv; exact hv.2
-  simp only [elapsedDay, expiry, monthEnd, hc, ↓reduceIte]
+  simp only [elapsedDay, expiry, hne, monthEnd, hc, ↓reduceIte, Bool.false_eq_true]
   exact succ_pred _ hv hy
 
 /-- 월 단위(제160조③): 해당일이 없으면 그 달 말일로 끝나므로 "경과한 날"은 그 말일의 다음 날이다. -/
-theorem elapsed_months_of_missing (p : Day) (n : Nat)
+theorem elapsed_months_of_missing (p : Day) (n : Nat) (hn : 1 ≤ n)
     (hm : daysIn (shiftMonths (succ p) n).y (shiftMonths (succ p) n).m < (shiftMonths (succ p) n).d) :
     elapsedDay p n .months =
       succ ⟨(shiftMonths (succ p) n).y, (shiftMonths (succ p) n).m, daysIn (shiftMonths (succ p) n).y (shiftMonths (succ p) n).m⟩ := by
+  have hne : (n == 0) = false := beq_false_of_ne (by omega)
   have hc : ¬ (shiftMonths (succ p) n).d ≤ daysIn (shiftMonths (succ p) n).y (shiftMonths (succ p) n).m := by omega
-  simp only [elapsedDay, expiry, monthEnd, hc, ↓reduceIte]
+  simp only [elapsedDay, expiry, hne, monthEnd, hc, ↓reduceIte, Bool.false_eq_true]
 
 /-- 연 단위는 12n 개월과 같다. -/
-theorem elapsed_years (p : Day) (n : Nat) : elapsedDay p n .years = elapsedDay p (12 * n) .months := rfl
+theorem elapsed_years (p : Day) (n : Nat) : elapsedDay p n .years = elapsedDay p (12 * n) .months := by
+  cases n <;> rfl
 
 /-! ## 계산 예 (손으로 확인한 값) -/
 
@@ -179,5 +186,13 @@ example : elapsedDay ⟨2024, 2, 28⟩ 1 .years = ⟨2025, 3, 1⟩ := by decide
 example : ∀ z : Bool, before (lastDay ⟨2020, 3, 1⟩ 2 .years z) ⟨2026, 12, 9⟩ = true := by decide
 example : lastDay ⟨2020, 3, 1⟩ 2 .years false = ⟨2022, 3, 1⟩ := by decide
 example : lastDay ⟨2020, 3, 1⟩ 2 .years true = ⟨2022, 2, 28⟩ := by decide
+
+-- n = 0 기간은 모든 단위에서 동일한 무효 날짜로 거부되어 단위 불일치나 허위 만료가 생기지 않는다 (#607).
+example :
+    elapsedDay ⟨2024, 1, 1⟩ 0 .days = ⟨0, 0, 0⟩ ∧
+    elapsedDay ⟨2024, 1, 1⟩ 0 .months = ⟨0, 0, 0⟩ ∧
+    elapsedDay ⟨2024, 1, 1⟩ 0 .years = ⟨0, 0, 0⟩ ∧
+    (elapsedDay ⟨2024, 1, 1⟩ 0 .days).valid = false ∧
+    before (lastDay ⟨2024, 1, 1⟩ 0 .days false) ⟨2026, 12, 9⟩ = false := by decide
 
 end KLawC.Period

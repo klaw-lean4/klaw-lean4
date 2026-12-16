@@ -52,6 +52,15 @@ run kernel_underscore_sorry "$kernel" fail <<< "printf '\ntheorem _gate_mut_sorr
 ) || fail=1
 run kernel_type_error "$kernel" fail <<< "printf '\ntheorem gate_mut_type : (1 : Nat) = 2 := rfl\n' >> $leaf"
 run kernel_new_axiom "$kernel" fail <<< "printf '\naxiom gate_mut_ax : False\ntheorem gate_mut_use : False := gate_mut_ax\n' >> $leaf"
+# AuditCmd 안의 컴파일러 태그 이름 선언·툴체인 루트 이름 사칭·#audit_axioms 뒤 선언도 모두 차단되어야 함 (#607)
+run kernel_auditcmd_compiler_tag_axiom "$kernel" fail <<< "printf '\naxiom _closed_evil : False\n' >> KLawC/AuditCmd.lean"
+run kernel_after_audit_decl "$kernel" fail <<< "printf '\naxiom gate_after_audit : False\n' >> KLawC/Audit.lean"
+run kernel_spoofed_std_root "$kernel" fail <<'MUT'
+mkdir -p Std
+printf 'axiom std_spoof_evil : False\n' > Std/GateSpoofEvil.lean
+sed -i 's/roots = \["KLawC"\]/roots = ["KLawC", "Std.GateSpoofEvil"]/' lakefile.toml
+sed -i '1i import Std.GateSpoofEvil' KLawC/Audit.lean
+MUT
 # 커널을 건너뛰고 거짓 정리를 넣음: 빌드와 공리 감사는 통과하고, --replay(--fresh 없는 leanchecker)만 잡는다 (#96)
 run kernel_replay_clean "$kernel" pass "" --replay KLawC <<< ':'
 run kernel_skip_tc "$kernel" fail "" --replay KLawC <<'MUT'

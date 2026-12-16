@@ -92,28 +92,34 @@ def scale (rel : Bool) (b : Nat) : Nat := if rel then b else 1
 def basicOk (i : Item) (b v₀ : Nat) : Bool :=
   match i.basic with
   | none => true
-  | some ρ => decide (v₀ * ρ.d ≤ scale i.basicRel b * ρ.n)
+  | some ρ => decide (0 < ρ.d) && decide (v₀ * ρ.d ≤ scale i.basicRel b * ρ.n)
 
-/-- 최종 금액 x 가 법률 상한 안이다. -/
-def within (i : Item) (b x : Nat) : Bool := decide (x * i.cap.d ≤ scale i.capRel b * i.cap.n)
+/-- 최종 금액 x 가 법률 상한 안이다. 법률 상한 분모가 0 이면 무효이므로 거짓 (#607). -/
+def within (i : Item) (b x : Nat) : Bool :=
+  decide (0 < i.cap.d) && decide (x * i.cap.d ≤ scale i.capRel b * i.cap.n)
 
-/-- 단계 곱만으로 닫힌다: 기본 단계 상한이 있고, 기본과 법률 상한의 기준이 같고, ρ × Π(1+u) ≤ 상한. -/
+/-- 단계 곱만으로 닫힌다: 기본 단계 상한이 있고, 분모가 모두 양수이며, 기본과 법률 상한의 기준이 같고, ρ × Π(1+u) ≤ 상한. -/
 def closedByStages (i : Item) : Bool :=
   match i.basic with
   | none => false
   | some ρ =>
-    (i.basicRel == i.capRel) && decide (0 < ρ.d) && i.ups.all (fun u => decide (0 < u.d)) &&
+    decide (0 < i.cap.d) && (i.basicRel == i.capRel) && decide (0 < ρ.d) &&
+      i.ups.all (fun u => decide (0 < u.d)) &&
       decide (ρ.n * (grow i.ups).1 * i.cap.d ≤ i.cap.n * (ρ.d * (grow i.ups).2))
 
-/-- 사슬이 닫힌다: 자르는 문장이 있거나 단계 곱만으로 닫힌다. -/
-def Item.ok (i : Item) : Bool := i.clamp || closedByStages i
+/-- 사슬이 닫힌다: 분모가 모두 양수이고, 자르는 문장이 있거나 단계 곱만으로 닫힌다 (#607). -/
+def Item.ok (i : Item) : Bool :=
+  decide (0 < i.cap.d) &&
+    (match i.basic with | none => true | some ρ => decide (0 < ρ.d)) &&
+    i.ups.all (fun u => decide (0 < u.d)) &&
+    (i.clamp || closedByStages i)
 
 /-- 자르는 문장이 있으면 최종 금액 min(x, 상한) 은 언제나 상한 안이다(상한이 분모로 나누어떨어지게
 생성기가 금액 상한은 분모 1 로 낸다). -/
 theorem clamp_within (i : Item) (b x : Nat) (hd : i.cap.d = 1) :
     within i b (min x (scale i.capRel b * i.cap.n)) = true := by
-  simp only [within, hd, Nat.mul_one, decide_eq_true_eq]
-  exact Nat.min_le_right _ _
+  simp only [within, hd, Nat.mul_one, Bool.and_eq_true, decide_eq_true_eq]
+  exact ⟨by decide, Nat.min_le_right _ _⟩
 
 /-- 단계 곱으로 닫히면, 모든 기준액 b 와 기본 단계·가중 단계를 지킨 모든 궤적에서 최종 금액이 법률 상한 안이다. -/
 theorem stages_within (i : Item) (h : closedByStages i = true) (b v₀ : Nat) (vs : List Nat)
@@ -122,9 +128,11 @@ theorem stages_within (i : Item) (h : closedByStages i = true) (b v₀ : Nat) (v
   | none => simp [closedByStages, hρ] at h
   | some ρ =>
     simp only [closedByStages, hρ, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
-    obtain ⟨⟨⟨hrel, hd⟩, hall⟩, hle⟩ := h
-    simp only [basicOk, hρ, decide_eq_true_eq] at hb
-    simp only [within, decide_eq_true_eq]
+    obtain ⟨⟨⟨⟨hcd, hrel⟩, hd⟩, hall⟩, hle⟩ := h
+    simp only [basicOk, hρ, Bool.and_eq_true, decide_eq_true_eq] at hb
+    simp only [within, Bool.and_eq_true, decide_eq_true_eq]
+    refine ⟨hcd, ?_⟩
+    have hb2 := hb.2
     have hB := grow_pos i.ups hall
     have hpb := path_bound i.ups v₀ vs hp
     rw [← hrel] at *
@@ -141,7 +149,7 @@ theorem stages_within (i : Item) (h : closedByStages i = true) (b v₀ : Nat) (v
           simp only [Nat.mul_left_comm, Nat.mul_comm]
       _ ≤ (v₀ * A) * (ρ.d * i.cap.d) := Nat.mul_le_mul_right _ hpb
       _ = (v₀ * ρ.d) * (A * i.cap.d) := by simp only [Nat.mul_left_comm, Nat.mul_comm]
-      _ ≤ (s * ρ.n) * (A * i.cap.d) := Nat.mul_le_mul_right _ hb
+      _ ≤ (s * ρ.n) * (A * i.cap.d) := Nat.mul_le_mul_right _ hb2
       _ = s * (ρ.n * A * i.cap.d) := by simp only [Nat.mul_left_comm, Nat.mul_comm]
       _ ≤ s * (i.cap.n * (ρ.d * B)) := Nat.mul_le_mul_left _ hle
       _ = s * i.cap.n * (B * ρ.d) := by simp only [Nat.mul_left_comm, Nat.mul_comm]
@@ -155,15 +163,15 @@ structure Wit where
 
 /-- 증인이 기본 단계와 모든 가중 단계를 지키면서 법률 상한을 넘는다. 자르는 문장이 없는 읽기에서만 의미가 있다. -/
 def Wit.breaks (i : Item) (w : Wit) : Bool :=
-  !i.clamp && basicOk i w.b w.v₀ && path i.ups w.v₀ w.vs && !within i w.b (last w.v₀ w.vs)
+  !i.clamp && decide (0 < i.cap.d) && basicOk i w.b w.v₀ && path i.ups w.v₀ w.vs && !within i w.b (last w.v₀ w.vs)
 
 /-- 반례: 증인이 확인되면 시행령(과 고시)의 단계만으로는 그 기준액에서 최종 금액이 법률 상한을 넘을 수 있다. -/
 theorem Wit.exceeds (i : Item) (w : Wit) (h : w.breaks i = true) :
     i.clamp = false ∧ basicOk i w.b w.v₀ = true ∧ path i.ups w.v₀ w.vs = true ∧
       scale i.capRel w.b * i.cap.n < last w.v₀ w.vs * i.cap.d := by
-  simp only [Wit.breaks, Bool.and_eq_true, Bool.not_eq_true', within, decide_eq_false_iff_not,
-    Nat.not_le] at h
-  exact ⟨h.1.1.1, h.1.1.2, h.1.2, h.2⟩
+  simp only [Wit.breaks, Bool.and_eq_true, Bool.not_eq_true', within, Bool.and_eq_false_imp,
+    decide_eq_true_eq, decide_eq_false_iff_not, Nat.not_le] at h
+  exact ⟨h.1.1.1.1, h.1.1.2, h.1.2, h.2 h.1.1.1.2⟩
 
 /-- 증인이 있으면 단계 곱만으로는 닫히지 않는다(두 판정이 서로 어긋나지 않는다). -/
 theorem Wit.not_closed (i : Item) (w : Wit) (h : w.breaks i = true) : closedByStages i = false := by
@@ -172,7 +180,15 @@ theorem Wit.not_closed (i : Item) (w : Wit) (h : w.breaks i = true) : closedBySt
   | false => rfl
   | true =>
     have := stages_within i hc w.b w.v₀ w.vs hb hp
-    simp only [within, decide_eq_true_eq] at this
-    exact absurd this (Nat.not_le.mpr hx)
+    simp only [within, Bool.and_eq_true, decide_eq_true_eq] at this
+    exact absurd this.2 (Nat.not_le.mpr hx)
+
+-- 법률 상한 분모 0 은 닫힘·상한 내 판정을 통과하지 못한다 (#607).
+example :
+    let bad : Item := ⟨some ⟨1, 10⟩, true, ⟨1, 0⟩, true, [], false⟩
+    closedByStages bad = false ∧ bad.ok = false ∧ within bad 100 10 = false := by decide
+example :
+    let badClamp : Item := ⟨none, true, ⟨1, 0⟩, true, [], true⟩
+    badClamp.ok = false ∧ within badClamp 100 10 = false := by decide
 
 end KLawC.Surcharge

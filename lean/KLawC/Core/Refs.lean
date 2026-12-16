@@ -80,14 +80,19 @@ def Law.hasPara (l : Law) (a p : Nat) : Bool := l.anyCode a (fun x => x.live && 
 def Law.livePara (l : Law) (a p : Nat) : Bool :=
   l.anyCode a (fun x => x.live && x.paras.contains p && !x.delParas.contains p)
 def Law.hasItem (l : Law) (a p i : Nat) : Bool :=
-  l.anyCode a (fun x => x.live && !x.delParas.contains p && x.items.contains (p, i))
+  l.anyCode a (fun x => x.live && (p == 0 || x.paras.contains p) && !x.delParas.contains p && x.items.contains (p, i))
 def Law.hasMok (l : Law) (a p i m : Nat) : Bool :=
-  l.anyCode a (fun x => x.live && !x.delParas.contains p && x.moks.contains (p, i, m))
+  l.anyCode a (fun x =>
+    x.live && (p == 0 || x.paras.contains p) && !x.delParas.contains p &&
+      (i == 0 || x.items.contains (p, i)) && x.moks.contains (p, i, m))
 /-- 살아 있는 사본에서, 항 번호를 따지지 않고 살아 있는 항에 호가 있는가 (항 없이 조에 달린 호를 인용할 때). -/
 def Law.hasItemAny (l : Law) (a i : Nat) : Bool :=
-  l.anyCode a (fun x => x.live && x.items.any (fun t => !x.delParas.contains t.1 && t.2 == i))
+  l.anyCode a (fun x => x.live && x.items.any (fun t => (t.1 == 0 || x.paras.contains t.1) && !x.delParas.contains t.1 && t.2 == i))
 def Law.hasMokAny (l : Law) (a i m : Nat) : Bool :=
-  l.anyCode a (fun x => x.live && x.moks.any (fun t => !x.delParas.contains t.1 && t.2.1 == i && t.2.2 == m))
+  l.anyCode a (fun x =>
+    x.live && x.moks.any (fun t =>
+      (t.1 == 0 || x.paras.contains t.1) && !x.delParas.contains t.1 &&
+        (t.2.1 == 0 || x.items.contains (t.1, t.2.1)) && t.2.1 == i && t.2.2 == m))
 def Law.hasAnnex (l : Law) (k c : Nat) : Bool := l.annexes.contains (k, c)
 def Law.count (l : Law) (a : Nat) : Nat := l.tree.countCode a + (l.dups.filter (·.code == a)).length
 
@@ -106,12 +111,15 @@ def Art.matches (x : Art) (r : Ref) : Bool :=
   x.code == r.art && x.live &&
   (r.para == 0 || (x.paras.contains r.para && !x.delParas.contains r.para)) &&
   (r.item == 0 ||
-    (if r.para == 0 then x.items.any (fun t => !x.delParas.contains t.1 && t.2 == r.item)
-     else !x.delParas.contains r.para && x.items.contains (r.para, r.item))) &&
+    (if r.para == 0 then x.items.any (fun t => (t.1 == 0 || x.paras.contains t.1) && !x.delParas.contains t.1 && t.2 == r.item)
+     else x.paras.contains r.para && !x.delParas.contains r.para && x.items.contains (r.para, r.item))) &&
   (r.mok == 0 ||
     (r.item != 0 &&
-     (if r.para == 0 then x.moks.any (fun t => !x.delParas.contains t.1 && t.2.1 == r.item && t.2.2 == r.mok)
-      else !x.delParas.contains r.para && x.moks.contains (r.para, r.item, r.mok))))
+     (if r.para == 0 then x.moks.any (fun t =>
+        (t.1 == 0 || x.paras.contains t.1) && !x.delParas.contains t.1 &&
+          x.items.contains (t.1, r.item) && t.2.1 == r.item && t.2.2 == r.mok)
+      else x.paras.contains r.para && !x.delParas.contains r.para &&
+        x.items.contains (r.para, r.item) && x.moks.contains (r.para, r.item, r.mok))))
 
 /-- 명세: 발신 조문이 살아 있고 사본 목록 중 인용을 만족하는 사본이 있다 (느림). -/
 def Ref.spec (r : Ref) : Bool :=
@@ -168,5 +176,12 @@ theorem Ref.ok_sound (r : Ref) (h : r.ok = true) : r.spec = true := by
 
 def mkRefs (src dst : Law) (xs : List (Nat × Nat × Nat × Nat × Nat)) : List Ref :=
   xs.map fun (s, a, p, i, m) => Ref.mk src s dst a p i m
+
+-- 없는 항(p ∉ paras)에 달린 고아 호·목은 있는 것으로 판정하지 않는다 (#607).
+example :
+    let a : Art := ⟨1000, true, [1], [(2, 1000)], [], [(2, 1000, 1)]⟩
+    let l : Law := ⟨1, .node .leaf a .leaf, [], []⟩
+    l.hasItem 1000 2 1000 = false ∧ l.hasMok 1000 2 1000 1 = false ∧
+      l.hasItemAny 1000 1000 = false ∧ l.hasMokAny 1000 1000 1 = false := by decide
 
 end KLawC

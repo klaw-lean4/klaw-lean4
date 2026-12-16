@@ -32,6 +32,9 @@ static BRACKET: LazyLock<Regex> = LazyLock::new(|| re(concat!(
     r"|전[ \t]*문[ \t]*개[ \t]*정|전[ \t]*부[ \t]*개[ \t]*정|전[ \t]*면[ \t]*개[ \t]*정|전[ \t]*면[ \t]*삭[ \t]*제|일[ \t]*부[ \t]*개[ \t]*정|타[ \t]*법[ \t]*개[ \t]*정|제[ \t]*목[ \t]*개[ \t]*정|제[ \t]*목[ \t]*변[ \t]*경|단[ \t]*서(?:조항)?[ \t]*삭[ \t]*제|종[ \t]*전|시행일|법률|대통령령",
     r"|헌법불합치|단순위헌|한정위헌|위헌|(?:종전[ \t]*)?제\s*\d+\s*(?:조|항|호)(?:\s*의\s*\d+)?에서\s*이동)[^\]\〕]*[\]\〕]")));
 static HEAD_BARE: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s+"));
+static ART_CITATION_HEAD: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s+(?:제\s*\d+\s*(?:항|호)|(?:및|또는|과|와|내지|부터|까지)(?:\s|$))")
+});
 static PARA_NO: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*[①-⑳㉑-㉟㊱-㊿]\s*"));
 static MOK_NO: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*[가-하]\.\s*"));
 
@@ -81,7 +84,9 @@ fn strip_article_head(s: &str) -> Option<&str> {
         '[' => ('[', ']'),
         _ => return None,
     };
-    let end = balanced_end(s, open, close)?;
+    let line_end = s.find('\n').unwrap_or(s.len());
+    let end = balanced_end(&s[..line_end], open, close)
+        .or_else(|| s[1..line_end].find(close).map(|i| 1 + i + close.len_utf8()))?;
     Some(skip_spaces(&s[end..]))
 }
 
@@ -159,7 +164,7 @@ pub fn clean(s: &str, article: bool) -> String {
     s = py::sub(&BRACKET, &s, "", 0);
     if let Some(rest) = strip_article_head(&s) {
         s = rest.to_string();
-    } else if article {
+    } else if article && !ART_CITATION_HEAD.is_match(&s).unwrap_or(false) {
         s = py::sub(&HEAD_BARE, &s, "", 1);
     }
     s = py::sub(&PARA_NO, &s, "", 1);
@@ -603,6 +608,22 @@ mod clean_tests {
         assert_eq!(
             clean("제8조 제5조 제1항을 위반한 자는 1년 이하의 징역에 처한다.", true),
             "제5조 제1항을 위반한 자는 1년 이하의 징역에 처한다."
+        );
+        assert_eq!(
+            clean("제5조 제1항을 위반한 자는 1년 이하의 징역에 처한다.", true),
+            "제5조 제1항을 위반한 자는 1년 이하의 징역에 처한다."
+        );
+        assert_eq!(
+            clean("제2조 이 영은 공포한 날부터 시행한다.", true),
+            "이 영은 공포한 날부터 시행한다."
+        );
+        assert_eq!(
+            clean("제8조(시행일) 2026. 1.부터 시행한다.", true),
+            "2026. 1.부터 시행한다."
+        );
+        assert_eq!(
+            clean("제1조(정의(용어) 이 훈령에서 사용하는 용어는 다음과 같다.", true),
+            "이 훈령에서 사용하는 용어는 다음과 같다."
         );
     }
 }

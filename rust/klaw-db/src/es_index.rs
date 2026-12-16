@@ -287,11 +287,15 @@ impl EsClient {
     pub fn delete_by_mst(&self, index: &str, mst: &str) -> Result<usize> {
         let (code, res) = self.request(
             Method::POST,
-            &format!("/{index}/_delete_by_query"),
+            &format!("/{index}/_delete_by_query?conflicts=proceed"),
             Some(json!({"query": {"term": {"mst": mst}}}).to_string()),
             "application/json",
         )?;
-        if code != 200 {
+        let has_failures = res
+            .get("failures")
+            .and_then(Value::as_array)
+            .is_some_and(|f| !f.is_empty());
+        if code != 200 || has_failures {
             bail!("delete_by_query 실패 ({mst}, HTTP {code}): {res}");
         }
         Ok(res.get("deleted").and_then(Value::as_u64).unwrap_or(0) as usize)
@@ -335,7 +339,7 @@ impl EsClient {
         }
         if drop_old {
             for old in &old_targets {
-                let _ = self.request(Method::DELETE, &format!("/{old}"), None, "application/json");
+                self.delete_index(old)?;
             }
         }
         Ok(json!({"alias": alias, "removed": old_targets, "added": new_index, "response": res}))

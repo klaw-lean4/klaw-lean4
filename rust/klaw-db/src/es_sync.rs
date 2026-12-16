@@ -1,7 +1,8 @@
 //! PostgreSQL es_outbox → Elasticsearch 동기화기 및 전체 재색인기 (`db/es_sync.py` Rust 포팅, #147, #366).
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 use crate::es_index::{article_row_to_es_doc, EsClient};
 use crate::pg_client::{sql_quote_str, PgClient};
@@ -61,10 +62,15 @@ pub fn sync_outbox(
     batch_size: usize,
     bulk_chunk: usize,
 ) -> Result<Value> {
+    if batch_size == 0 {
+        bail!("batch_size 는 1 이상이어야 합니다");
+    }
     let mut last_seq = get_last_seq(pg, consumer)?;
     let mut events_processed = 0usize;
     let mut docs_upserted = 0usize;
     let mut docs_deleted = 0usize;
+    // 이전 실행이나 직전 배치의 미-refresh 버퍼 문서를 _delete_by_query 가 놓치지 않도록 배치 시작 전 1회 refresh 를 보장한다 (#620).
+    let mut dirty_since_refresh = true;
 
     loop {
         let rows = pg.query_json(&format!(
@@ -73,7 +79,35 @@ pub fn sync_outbox(
         if rows.is_empty() {
             break;
         }
-        for ev in rows {
+        let batch_events = rows.len();
+        let batch_max_seq = rows
+            .last()
+            .and_then(|ev| ev.get("seq"))
+            .and_then(Value::as_i64)
+            .unwrap_or(last_seq);
+
+        // 같은 배치 내 동일 mst 에 대한 중간 이벤트(예: upsert 직후 delete 또는 재-upsert)는 최신 seq 최종 상태 1건으로 접는다 (#620).
+        let mut latest_idx_by_mst: HashMap<String, usize> = HashMap::with_capacity(rows.len());
+        for (idx, ev) in rows.iter().enumerate() {
+            let mst = ev.get("mst").and_then(Value::as_str).unwrap_or("").to_string();
+            latest_idx_by_mst.insert(mst, idx);
+        }
+        let mut coalesced: Vec<&Value> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, ev)| {
+                let mst = ev.get("mst").and_then(Value::as_str).unwrap_or("");
+                (latest_idx_by_mst.get(mst) == Some(&idx)).then_some(ev)
+            })
+            .collect();
+        coalesced.sort_by_key(|ev| ev.get("seq").and_then(Value::as_i64).unwrap_or(0));
+
+        if !coalesced.is_empty() && dirty_since_refresh {
+            es.refresh(target_index)?;
+            dirty_since_refresh = false;
+        }
+
+        for ev in coalesced {
             let seq = ev.get("seq").and_then(Value::as_i64).unwrap_or(0);
             let mst = ev.get("mst").and_then(Value::as_str).unwrap_or("");
             let op = ev.get("op").and_then(Value::as_str).unwrap_or("upsert");
@@ -87,13 +121,21 @@ pub fn sync_outbox(
                     docs.push(article_row_to_es_doc(r, seq)?);
                 }
                 for chunk in docs.chunks(bulk_chunk.max(1)) {
-                    docs_upserted += es.bulk_upsert(target_index, chunk)?;
+                    let n = es.bulk_upsert(target_index, chunk)?;
+                    if n > 0 {
+                        dirty_since_refresh = true;
+                    }
+                    docs_upserted += n;
                 }
             }
-            last_seq = seq;
-            events_processed += 1;
-            set_sync_state(pg, consumer, last_seq, target_index)?;
+            set_sync_state(pg, consumer, seq, target_index)?;
         }
+        last_seq = batch_max_seq;
+        events_processed += batch_events;
+        set_sync_state(pg, consumer, last_seq, target_index)?;
+    }
+    if dirty_since_refresh && events_processed > 0 {
+        es.refresh(target_index)?;
     }
     Ok(json!({
         "events": events_processed,
@@ -113,6 +155,16 @@ pub fn full_reindex(
     page_size: usize,
     drop_old: bool,
 ) -> Result<Value> {
+    if page_size == 0 {
+        bail!("page_size 는 1 이상이어야 합니다");
+    }
+    if new_index == alias {
+        bail!("--new-index ({new_index}) 는 --alias ({alias}) 와 같을 수 없습니다");
+    }
+    let active_targets = es.get_alias_targets(alias)?;
+    if active_targets.iter().any(|idx| idx == new_index) {
+        bail!("--new-index ({new_index}) 가 활성 별칭 ({alias}) 대상이므로 선삭제할 수 없습니다");
+    }
     let start_seq = pg
         .query_scalar("SELECT COALESCE(max(seq), 0) FROM es_outbox")?
         .and_then(|v| v.as_i64())
@@ -202,7 +254,16 @@ pub fn run(args: &[String]) -> i32 {
             while j < rest.len() {
                 match rest[j].as_str() {
                     "--target" if j + 1 < rest.len() => { target = rest[j + 1].clone(); j += 2; }
-                    "--batch-size" if j + 1 < rest.len() => { batch_size = rest[j + 1].parse().unwrap_or(200); j += 2; }
+                    "--batch-size" if j + 1 < rest.len() => {
+                        match rest[j + 1].parse::<usize>() {
+                            Ok(n) if n > 0 => batch_size = n,
+                            _ => {
+                                eprintln!("es-sync sync: 유효하지 않은 --batch-size: {}", rest[j + 1]);
+                                return 2;
+                            }
+                        }
+                        j += 2;
+                    }
                     other => { eprintln!("es-sync sync: 알 수 없는 인자: {other}"); return 2; }
                 }
             }
@@ -231,5 +292,251 @@ pub fn run(args: &[String]) -> i32 {
     match res {
         Ok(v) => { println!("{v}"); 0 }
         Err(e) => { eprintln!("{e}"); 1 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct MockEsState {
+        // index -> (searchable_docs, pending_buffer_docs)
+        indices: BTreeMap<String, (BTreeMap<String, Value>, BTreeMap<String, Value>)>,
+        aliases: BTreeMap<String, Vec<String>>,
+        fail_delete_index: Option<String>,
+    }
+
+    fn spawn_mock_es(state: Arc<Mutex<MockEsState>>) -> (String, Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop2 = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = stream.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let h = pos + 4;
+                            header_end = Some(h);
+                            let hdr = String::from_utf8_lossy(&buf[..h]);
+                            for line in hdr.lines() {
+                                if let Some(rest) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                                    content_len = rest.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(h) = header_end {
+                        if buf.len() >= h + content_len {
+                            break;
+                        }
+                    }
+                }
+                let Some(h) = header_end else { continue };
+                let req_line = String::from_utf8_lossy(&buf[..h]).lines().next().unwrap_or("").to_string();
+                let parts: Vec<&str> = req_line.split_whitespace().collect();
+                if parts.len() < 2 {
+                    continue;
+                }
+                let (method, raw_path) = (parts[0], parts[1]);
+                let path = raw_path.split('?').next().unwrap_or(raw_path);
+                let body = String::from_utf8_lossy(&buf[h..h + content_len]).into_owned();
+
+                let mut st = state.lock().unwrap();
+                let (status, resp_body) = match (method, path) {
+                    ("HEAD", p) => {
+                        let idx = p.trim_start_matches('/');
+                        if st.indices.contains_key(idx) { (200, String::new()) } else { (404, String::new()) }
+                    }
+                    ("PUT", p) if !p.ends_with("/_settings") => {
+                        let idx = p.trim_start_matches('/').to_string();
+                        st.indices.insert(idx, (BTreeMap::new(), BTreeMap::new()));
+                        (200, "{\"acknowledged\":true}".into())
+                    }
+                    ("PUT", p) if p.ends_with("/_settings") => (200, "{\"acknowledged\":true}".into()),
+                    ("DELETE", p) => {
+                        let idx = p.trim_start_matches('/');
+                        if st.fail_delete_index.as_deref() == Some(idx) {
+                            (500, "{\"error\":\"disk_error\"}".into())
+                        } else {
+                            st.indices.remove(idx);
+                            for v in st.aliases.values_mut() {
+                                v.retain(|x| x != idx);
+                            }
+                            (200, "{\"acknowledged\":true}".into())
+                        }
+                    }
+                    ("POST", "/_bulk") => {
+                        let lines: Vec<&str> = body.lines().filter(|l| !l.trim().is_empty()).collect();
+                        for pair in lines.chunks(2) {
+                            if pair.len() == 2 {
+                                let meta: Value = serde_json::from_str(pair[0]).unwrap();
+                                let doc: Value = serde_json::from_str(pair[1]).unwrap();
+                                let idx = meta["index"]["_index"].as_str().unwrap().to_string();
+                                let id = meta["index"]["_id"].as_str().unwrap().to_string();
+                                let entry = st.indices.entry(idx).or_default();
+                                entry.1.insert(id, doc);
+                            }
+                        }
+                        (200, "{\"errors\":false}".into())
+                    }
+                    ("POST", p) if p.ends_with("/_refresh") => {
+                        let idx = p.trim_start_matches('/').trim_end_matches("/_refresh");
+                        if let Some((searchable, pending)) = st.indices.get_mut(idx) {
+                            for (k, v) in std::mem::take(pending) {
+                                searchable.insert(k, v);
+                            }
+                        }
+                        (200, "{\"_shards\":{\"failed\":0}}".into())
+                    }
+                    ("POST", p) if p.ends_with("/_delete_by_query") => {
+                        let idx = p.trim_start_matches('/').trim_end_matches("/_delete_by_query");
+                        let q: Value = serde_json::from_str(&body).unwrap();
+                        let mst = q["query"]["term"]["mst"].as_str().unwrap_or("");
+                        let mut deleted = 0usize;
+                        if let Some((searchable, _pending)) = st.indices.get_mut(idx) {
+                            let before = searchable.len();
+                            searchable.retain(|_, doc| doc["mst"].as_str() != Some(mst));
+                            deleted = before - searchable.len();
+                        }
+                        (200, json!({"deleted": deleted, "failures": []}).to_string())
+                    }
+                    ("GET", p) if p.ends_with("/_count") => {
+                        let idx = p.trim_start_matches('/').trim_end_matches("/_count");
+                        let c = st.indices.get(idx).map(|(s, _)| s.len()).unwrap_or(0);
+                        (200, json!({"count": c}).to_string())
+                    }
+                    ("GET", p) if p.starts_with("/_alias/") => {
+                        let al = p.trim_start_matches("/_alias/");
+                        match st.aliases.get(al) {
+                            Some(targets) if !targets.is_empty() => {
+                                let mut m = serde_json::Map::new();
+                                for t in targets {
+                                    m.insert(t.clone(), json!({"aliases": {al: {}}}));
+                                }
+                                (200, Value::Object(m).to_string())
+                            }
+                            _ => (404, "{\"error\":\"not_found\"}".into()),
+                        }
+                    }
+                    ("POST", "/_aliases") => {
+                        let v: Value = serde_json::from_str(&body).unwrap();
+                        for act in v["actions"].as_array().unwrap() {
+                            if let Some(rem) = act.get("remove") {
+                                let idx = rem["index"].as_str().unwrap();
+                                let al = rem["alias"].as_str().unwrap();
+                                if let Some(ts) = st.aliases.get_mut(al) {
+                                    ts.retain(|x| x != idx);
+                                }
+                            }
+                            if let Some(add) = act.get("add") {
+                                let idx = add["index"].as_str().unwrap().to_string();
+                                let al = add["alias"].as_str().unwrap().to_string();
+                                let ts = st.aliases.entry(al).or_default();
+                                if !ts.contains(&idx) {
+                                    ts.push(idx);
+                                }
+                            }
+                        }
+                        (200, "{\"acknowledged\":true}".into())
+                    }
+                    _ => (404, "{}".into()),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        (addr, stop, handle)
+    }
+
+    #[test]
+    fn es_sync_rejects_zero_or_invalid_batch_size() {
+        let rc_zero = run(&["sync".into(), "--batch-size".into(), "0".into()]);
+        assert_eq!(rc_zero, 2);
+        let rc_nan = run(&["sync".into(), "--batch-size".into(), "abc".into()]);
+        assert_eq!(rc_nan, 2);
+    }
+
+    #[test]
+    fn es_sync_prevents_ghost_docs_and_protects_active_alias_and_drop_old_errors() {
+        let dir = std::env::temp_dir().join(format!("klaw_es_sync_620_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let state_file = dir.join("last_seq.txt");
+        fs::write(&state_file, "10").unwrap();
+        let script = dir.join("mock_psql.py");
+        fs::write(
+            &script,
+            format!(
+                "#!/usr/bin/env python3\nimport json, pathlib, re, sys\nsql = sys.stdin.read()\nsf = pathlib.Path({:?})\nif 'INSERT INTO sync_state' in sql:\n    m = re.search(r\"VALUES \\([^,]+, (\\d+),\", sql)\n    if m: sf.write_text(m.group(1))\n    sys.exit(0)\nif 'SELECT last_seq FROM sync_state' in sql:\n    print(json.dumps([{{'last_seq': int(sf.read_text())}}]))\n    sys.exit(0)\nif 'FROM es_outbox WHERE seq >' in sql:\n    m = re.search(r'seq > (\\d+).*LIMIT (\\d+)', sql)\n    gt, lim = int(m.group(1)), int(m.group(2))\n    evs = [\n        {{'seq': 11, 'mst': 'M1', 'op': 'upsert'}},\n        {{'seq': 12, 'mst': 'M1', 'op': 'delete'}},\n        {{'seq': 13, 'mst': 'M2', 'op': 'upsert'}},\n    ]\n    print(json.dumps([e for e in evs if e['seq'] > gt][:lim]))\n    sys.exit(0)\nif \"WHERE a.mst = 'M1'\" in sql:\n    print(json.dumps([{{'mst':'M1','law_id':'L1','kind':'law','level':'법률','law_name':'시험법1','part':'본칙','jo':1,'jo_br':0,'ord':1,'promulgated':'2025-01-01','effective':'2025-01-01','valid':'[2025-01-01,)','title':'목적','body':{{}},'text':'본문1'}}]))\n    sys.exit(0)\nif \"WHERE a.mst = 'M2'\" in sql:\n    print(json.dumps([{{'mst':'M2','law_id':'L2','kind':'law','level':'법률','law_name':'시험법2','part':'본칙','jo':1,'jo_br':0,'ord':1,'promulgated':'2025-01-01','effective':'2025-01-01','valid':'[2025-01-01,)','title':'목적','body':{{}},'text':'본문2'}}]))\n    sys.exit(0)\nprint('[]')\n",
+                state_file.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+
+        let es_state = Arc::new(Mutex::new(MockEsState::default()));
+        {
+            let mut st = es_state.lock().unwrap();
+            st.indices.insert("articles_v1".into(), (BTreeMap::new(), BTreeMap::new()));
+            st.aliases.insert("articles".into(), vec!["articles_v1".into()]);
+        }
+        let (es_url, stop, handle) = spawn_mock_es(Arc::clone(&es_state));
+        let es = EsClient::new(&es_url, 5).unwrap();
+        let pg = PgClient::new("", &script.to_string_lossy());
+
+        // 1) batch_size=1 (배치 경계를 넘어 미-refresh 버퍼에서 M1 upsert 후 M1 delete 실행) → 유령 문서 0건, M2 1건만 남아야 함
+        let res = sync_outbox(&pg, &es, "articles_v1", "es-articles", 1, 500).unwrap();
+        assert_eq!(res["events"], 3);
+        assert_eq!(res["last_seq"], 13);
+        assert_eq!(es.count("articles_v1").unwrap(), 1);
+        {
+            let st = es_state.lock().unwrap();
+            let (searchable, pending) = &st.indices["articles_v1"];
+            assert!(pending.is_empty());
+            assert!(!searchable.keys().any(|k| k.starts_with("M1:")));
+            assert!(searchable.keys().any(|k| k.starts_with("M2:")));
+        }
+
+        // 2) 활성 별칭 이름 또는 별칭이 가리키는 활성 색인을 --new-index 로 주면 선삭제 없이 거부되어야 함
+        assert!(full_reindex(&pg, &es, "articles", "articles", "es-articles", None, 100, false).is_err());
+        assert!(full_reindex(&pg, &es, "articles_v1", "articles", "es-articles", None, 100, false).is_err());
+        assert!(es.index_exists("articles_v1").unwrap());
+
+        // 3) switch_alias --drop-old 에서 구 색인 삭제가 HTTP 500 이면 오류를 전파해야 함
+        es.create_index("articles_v2", None, "30s").unwrap();
+        es_state.lock().unwrap().fail_delete_index = Some("articles_v1".into());
+        assert!(es.switch_alias("articles", "articles_v2", true).is_err());
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = handle.join();
+        let _ = fs::remove_dir_all(&dir);
     }
 }
