@@ -16,6 +16,33 @@ pub const MAX_ARCHIVE_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_ARCHIVE_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_ARCHIVE_ENTRIES: usize = 4096;
 
+/// #528 Phase 5C: 아카이브 컨테이너 매직. 현재 쓰기·읽기는 gzip(`1f 8b`)만 지원하고,
+/// `.tar.zst`(`28 b5 2f fd`)는 이중 읽기 전환 전까지 명시적으로 거부한다.
+pub const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+pub const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveCompression {
+    Gzip,
+    Zstd,
+    Unknown,
+}
+
+/// 선두 매직 바이트로 아카이브 압축 포맷을 판별한다(손상·절단 입력에서 패닉 없음).
+pub fn detect_archive_compression(data: &[u8]) -> ArchiveCompression {
+    if data.starts_with(&ZSTD_MAGIC) {
+        ArchiveCompression::Zstd
+    } else if data.starts_with(&GZIP_MAGIC) {
+        ArchiveCompression::Gzip
+    } else {
+        ArchiveCompression::Unknown
+    }
+}
+
+fn unsupported_zstd_msg() -> String {
+    "unsupported archive compression: zstd(.tar.zst)는 아직 지원하지 않음 (gzip만 읽기 지원)".to_string()
+}
+
 pub fn now_secs() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
@@ -53,13 +80,23 @@ fn collect_files_sorted(root: &Path, cur: &Path, out: &mut Vec<PathBuf>) -> io::
 
 /// 디렉터리 내용을 결정적 tar.gz 바이트와 sha256 해시로 묶는다.
 pub fn pack_result_dir(src_dir: &Path) -> Result<(Vec<u8>, String), String> {
+    pack_result_dir_with_compression(src_dir, Compression::fast())
+}
+
+/// 결정적 tar.gz 묶기. 압축 레벨은 호출자가 고정해 같은 입력·같은 레벨에서 항상 같은 바이트를 낸다.
+/// (Phase 5C 천장 측정에서 `Compression::best()`를 주입할 수 있도록 분리)
+pub fn pack_result_dir_with_compression(
+    src_dir: &Path,
+    compression: Compression,
+) -> Result<(Vec<u8>, String), String> {
     let mut files = Vec::new();
     collect_files_sorted(src_dir, src_dir, &mut files).map_err(|e| e.to_string())?;
     files.sort();
 
     let mut raw = Vec::new();
     {
-        let gz: GzEncoder<&mut Vec<u8>> = GzBuilder::new().mtime(0).write(&mut raw, Compression::fast());
+        let gz: GzEncoder<&mut Vec<u8>> =
+            GzBuilder::new().mtime(0).write(&mut raw, compression);
         let mut tar = tar::Builder::new(gz);
         for p in files {
             let rel = p.strip_prefix(src_dir).map_err(|e| e.to_string())?;
@@ -171,6 +208,9 @@ pub fn verify_archive_bytes_with_limits(
     if actual != expected_sha256 {
         return (false, format!("sha256 mismatch: expected={expected_sha256} actual={actual}"));
     }
+    if detect_archive_compression(data) == ArchiveCompression::Zstd {
+        return (false, unsupported_zstd_msg());
+    }
     let stream_cap = max_total_bytes.saturating_add(TAR_FRAMING_ALLOWANCE);
     let gz = CappedReader::new(GzDecoder::new(Cursor::new(data)), stream_cap);
     let mut ar = tar::Archive::new(gz);
@@ -263,6 +303,9 @@ pub fn unpack_result_bytes_with_limits(
 ) -> Result<(), String> {
     if data.len() as u64 > MAX_ARCHIVE_COMPRESSED_BYTES {
         return Err(format!("compressed archive exceeds size limit: {} > {MAX_ARCHIVE_COMPRESSED_BYTES}", data.len()));
+    }
+    if detect_archive_compression(data) == ArchiveCompression::Zstd {
+        return Err(unsupported_zstd_msg());
     }
     fs::create_dir_all(dst_dir).map_err(|e| e.to_string())?;
     let stream_cap = max_total_bytes.saturating_add(TAR_FRAMING_ALLOWANCE);

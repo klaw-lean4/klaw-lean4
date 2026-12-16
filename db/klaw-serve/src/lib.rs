@@ -15,7 +15,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     mpsc, Arc, Condvar, Mutex, RwLock,
@@ -317,17 +317,47 @@ pub struct PsqlPoolStats {
     pub reuses: AtomicU64,
     pub respawns: AtomicU64,
     pub queries: AtomicU64,
+    /// 풀 고갈로 유휴 워커를 기다린 요청 수 (#528 Phase 5D).
+    pub waits: AtomicU64,
+    /// 대기 시간 초과로 실패한 요청 수.
+    pub wait_timeouts: AtomicU64,
+    /// 쿼리 데드라인 초과로 워커를 폐기한 횟수.
+    pub query_timeouts: AtomicU64,
+    /// 쿼리 실패 뒤 `RESET ALL`로 세션을 초기화한 횟수.
+    pub session_resets: AtomicU64,
+    /// 타임아웃·연결 끊김·초기화 실패 등으로 폐기한 워커 수.
+    pub discards: AtomicU64,
+    /// 대기 큐에서 보낸 시간 합계(마이크로초).
+    pub wait_us_total: AtomicU64,
+}
+
+const PSQL_SESSION_PREAMBLE: &str =
+    "SET standard_conforming_strings = on;\nSET default_transaction_read_only = on;\n";
+/// 쿼리 실패 뒤 세션 상태(트랜잭션·SET·임시 객체 등) 누수를 막기 위해 초기화하고
+/// 읽기 전용 프리앰블을 다시 적용한다.
+const PSQL_SESSION_RESET_SQL: &str =
+    "RESET ALL;\nSET standard_conforming_strings = on;\nSET default_transaction_read_only = on;\n";
+
+fn env_duration_ms(name: &str, default_ms: u64) -> Duration {
+    Duration::from_millis(
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(default_ms),
+    )
 }
 
 enum PsqlWorkerError {
     BrokenPipe(String),
     QueryFailed(String),
+    Timeout(String),
 }
 
 struct PsqlWorker {
     child: Child,
     stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    lines: mpsc::Receiver<std::io::Result<String>>,
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
     seq: u64,
 }
@@ -360,6 +390,37 @@ impl PsqlWorker {
             .take()
             .ok_or_else(|| "psql stderr 핸들 획득 실패".to_string())?;
 
+        // stdout은 워커 수명 동안 전용 리더 스레드가 읽어 채널로 넘긴다.
+        // 질의 쪽은 recv_timeout으로 데드라인을 지킬 수 있고, 타임아웃 시 워커를 폐기한다.
+        let (line_tx, line_rx) = mpsc::channel::<std::io::Result<String>>();
+        let _ = std::thread::Builder::new()
+            .name("klaw-psql-stdout".into())
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => {
+                            let _ = line_tx.send(Err(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "psql stdout EOF",
+                            )));
+                            break;
+                        }
+                        Ok(_) => {
+                            if line_tx.send(Ok(std::mem::take(&mut line))).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = line_tx.send(Err(e));
+                            break;
+                        }
+                    }
+                }
+            });
+
         let stderr_lines = Arc::new(Mutex::new(VecDeque::with_capacity(64)));
         let stderr_bg = Arc::clone(&stderr_lines);
         let _ = std::thread::Builder::new()
@@ -385,10 +446,8 @@ impl PsqlWorker {
                 }
             });
 
-        let preamble =
-            "SET standard_conforming_strings = on;\nSET default_transaction_read_only = on;\n";
         if let Err(e) = stdin
-            .write_all(preamble.as_bytes())
+            .write_all(PSQL_SESSION_PREAMBLE.as_bytes())
             .and_then(|_| stdin.flush())
         {
             let _ = child.kill();
@@ -399,7 +458,7 @@ impl PsqlWorker {
         Ok(Self {
             child,
             stdin: Some(stdin),
-            stdout: BufReader::new(stdout),
+            lines: line_rx,
             stderr_lines,
             seq: 0,
         })
@@ -414,7 +473,20 @@ impl PsqlWorker {
         q.drain(..).collect()
     }
 
-    fn query_json_lines(&mut self, sql: &str) -> Result<Vec<String>, PsqlWorkerError> {
+    fn eof_detail(&self, fallback: &str) -> String {
+        let errs = self.drain_stderr();
+        if errs.is_empty() {
+            fallback.to_string()
+        } else {
+            errs.join(" | ")
+        }
+    }
+
+    fn query_json_lines(
+        &mut self,
+        sql: &str,
+        deadline: Duration,
+    ) -> Result<Vec<String>, PsqlWorkerError> {
         let _ = self.drain_stderr();
         self.seq = self.seq.wrapping_add(1);
         let sentinel = format!("__KLAW_PSQL_END_{}__", self.seq);
@@ -437,23 +509,17 @@ impl PsqlWorker {
             )));
         }
 
+        let started = Instant::now();
         let mut out = Vec::new();
-        let mut line = String::new();
         loop {
-            line.clear();
-            match self.stdout.read_line(&mut line) {
-                Ok(0) => {
-                    let errs = self.drain_stderr();
-                    let detail = if errs.is_empty() {
-                        "예기치 않은 EOF".to_string()
-                    } else {
-                        errs.join(" | ")
-                    };
-                    return Err(PsqlWorkerError::BrokenPipe(format!(
-                        "psql 프로세스 종료: {detail}"
-                    )));
-                }
-                Ok(_) => {
+            let remaining = deadline.saturating_sub(started.elapsed());
+            let recv = if remaining.is_zero() {
+                Err(mpsc::RecvTimeoutError::Timeout)
+            } else {
+                self.lines.recv_timeout(remaining)
+            };
+            match recv {
+                Ok(Ok(line)) => {
                     let t = line.trim();
                     if t == sentinel {
                         break;
@@ -462,9 +528,22 @@ impl PsqlWorker {
                         out.push(t.to_string());
                     }
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
+                    let detail = self.eof_detail(&format!("예기치 않은 EOF/읽기 오류: {e}"));
                     return Err(PsqlWorkerError::BrokenPipe(format!(
-                        "psql stdout 읽기 실패: {e}"
+                        "psql 프로세스 종료: {detail}"
+                    )));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(PsqlWorkerError::Timeout(format!(
+                        "psql 쿼리 타임아웃: {}ms 초과",
+                        deadline.as_millis()
+                    )));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let detail = self.eof_detail("예기치 않은 EOF");
+                    return Err(PsqlWorkerError::BrokenPipe(format!(
+                        "psql 프로세스 종료: {detail}"
                     )));
                 }
             }
@@ -486,15 +565,31 @@ impl PsqlWorker {
 impl Drop for PsqlWorker {
     fn drop(&mut self) {
         drop(self.stdin.take());
+        // 타임아웃·재시도 경로에서 대기 중인 프로세스가 EOF를 무시해도 Drop이 멈추지 않게 종료한다.
+        let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
 
-/// Plane 2 PostgreSQL `psql` 영속 코프로세스 워커 풀 (요청별 프로세스 스폰 제거 + broken-pipe 자동 재스폰).
+struct PsqlPoolState {
+    idle: Vec<PsqlWorker>,
+    /// 살아 있는 유휴 워커 + 체크아웃된 워커 + 스폰 중 예약 슬롯의 합.
+    total: usize,
+    /// 체크아웃되었거나 스폰 중인 슬롯 수 (total == idle.len() + in_use).
+    in_use: usize,
+}
+
+/// Plane 2 PostgreSQL `psql` 영속 코프로세스 워커 풀 (#528 Phase 5D).
+/// - 사전 기동(`prewarm`), 상한이 있는 슬롯 풀과 대기 큐(`ready` Condvar)
+/// - 쿼리 데드라인과 대기 타임아웃
+/// - 쿼리 실패 뒤 `RESET ALL` 세션 초기화(실패 시 워커 폐기), broken-pipe 자동 재스폰
 pub struct PsqlPool {
     psql_cmd: String,
     max_size: usize,
-    idle: Mutex<Vec<PsqlWorker>>,
+    query_timeout: Duration,
+    acquire_timeout: Duration,
+    state: Mutex<PsqlPoolState>,
+    ready: Condvar,
     pub stats: PsqlPoolStats,
 }
 
@@ -509,79 +604,283 @@ impl PsqlPool {
     }
 
     pub fn with_max_size(psql_cmd: impl Into<String>, max_size: usize) -> Self {
+        Self::with_timeouts(
+            psql_cmd,
+            max_size,
+            env_duration_ms("KLAW_PG_QUERY_TIMEOUT_MS", 5_000),
+            env_duration_ms("KLAW_PG_ACQUIRE_TIMEOUT_MS", 5_000),
+        )
+    }
+
+    pub fn with_timeouts(
+        psql_cmd: impl Into<String>,
+        max_size: usize,
+        query_timeout: Duration,
+        acquire_timeout: Duration,
+    ) -> Self {
         Self {
             psql_cmd: psql_cmd.into(),
             max_size: max_size.clamp(1, 32),
-            idle: Mutex::new(Vec::new()),
+            query_timeout: query_timeout.max(Duration::from_millis(1)),
+            acquire_timeout: acquire_timeout.max(Duration::from_millis(1)),
+            state: Mutex::new(PsqlPoolState {
+                idle: Vec::new(),
+                total: 0,
+                in_use: 0,
+            }),
+            ready: Condvar::new(),
             stats: PsqlPoolStats::default(),
         }
     }
 
     pub fn idle_len(&self) -> usize {
-        self.idle.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).idle.len()
+    }
+
+    pub fn in_use_len(&self) -> usize {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).in_use
+    }
+
+    pub fn max_size(&self) -> usize {
+        self.max_size
+    }
+
+    pub fn query_timeout(&self) -> Duration {
+        self.query_timeout
+    }
+
+    pub fn acquire_timeout(&self) -> Duration {
+        self.acquire_timeout
+    }
+
+    /// 서버 기동 시 유휴 워커를 미리 스폰한다. `KLAW_PG_PREWARM`(기본: 풀 크기, 0=비활성).
+    pub fn prewarm(&self) -> Result<usize, String> {
+        let desired = std::env::var("KLAW_PG_PREWARM")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(self.max_size)
+            .min(self.max_size);
+        self.prewarm_count(desired)
+    }
+
+    /// 유휴 워커가 `desired`개가 될 때까지(최대 풀 크기) 사전 스폰한다.
+    pub fn prewarm_count(&self, desired: usize) -> Result<usize, String> {
+        let desired = desired.min(self.max_size);
+        let mut spawned = 0usize;
+        loop {
+            let reserve = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.idle.len() >= desired || st.total >= self.max_size {
+                    false
+                } else {
+                    st.total += 1;
+                    st.in_use += 1;
+                    true
+                }
+            };
+            if !reserve {
+                break;
+            }
+            self.stats.spawns.fetch_add(1, Ordering::Relaxed);
+            match PsqlWorker::spawn(&self.psql_cmd) {
+                Ok(worker) => {
+                    {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.in_use = st.in_use.saturating_sub(1);
+                        st.idle.push(worker);
+                    }
+                    self.ready.notify_one();
+                    spawned += 1;
+                }
+                Err(e) => {
+                    self.release_failed_slot();
+                    return Err(e);
+                }
+            }
+        }
+        Ok(spawned)
+    }
+
+    fn release_failed_slot(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_use = st.in_use.saturating_sub(1);
+        st.total = st.total.saturating_sub(1);
+        drop(st);
+        self.ready.notify_one();
+    }
+
+    fn discard_worker(&self, worker: PsqlWorker) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_use = st.in_use.saturating_sub(1);
+        st.total = st.total.saturating_sub(1);
+        drop(st);
+        drop(worker);
+        self.stats.discards.fetch_add(1, Ordering::Relaxed);
+        self.ready.notify_one();
+    }
+
+    fn release_worker(&self, mut worker: PsqlWorker, alive_hint: bool) {
+        let keep = alive_hint && worker.is_alive();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_use = st.in_use.saturating_sub(1);
+        if keep && st.idle.len() < self.max_size {
+            st.idle.push(worker);
+            drop(st);
+            self.ready.notify_one();
+        } else {
+            st.total = st.total.saturating_sub(1);
+            drop(st);
+            drop(worker);
+            self.stats.discards.fetch_add(1, Ordering::Relaxed);
+            self.ready.notify_one();
+        }
+    }
+
+    fn record_wait(&self, wait_started: Option<Instant>) {
+        if let Some(started) = wait_started {
+            self.stats
+                .wait_us_total
+                .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// 유휴 워커를 얻거나(재사용), 슬롯을 예약해 새로 스폰한다. 풀 고갈 시 `acquire_timeout`까지 대기한다.
+    fn acquire_worker(&self) -> Result<(PsqlWorker, bool), String> {
+        let mut wait_started: Option<Instant> = None;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(mut worker) = guard.idle.pop() {
+                guard.in_use += 1;
+                drop(guard);
+                self.record_wait(wait_started);
+                if worker.is_alive() {
+                    self.stats.reuses.fetch_add(1, Ordering::Relaxed);
+                    return Ok((worker, true));
+                }
+                // 죽은 유휴 워커는 같은 슬롯에서 교체 스폰한다.
+                self.stats.respawns.fetch_add(1, Ordering::Relaxed);
+                self.stats.discards.fetch_add(1, Ordering::Relaxed);
+                drop(worker);
+                self.stats.spawns.fetch_add(1, Ordering::Relaxed);
+                return match PsqlWorker::spawn(&self.psql_cmd) {
+                    Ok(fresh) => Ok((fresh, false)),
+                    Err(e) => {
+                        self.release_failed_slot();
+                        Err(e)
+                    }
+                };
+            }
+            if guard.total < self.max_size {
+                guard.total += 1;
+                guard.in_use += 1;
+                drop(guard);
+                self.record_wait(wait_started);
+                self.stats.spawns.fetch_add(1, Ordering::Relaxed);
+                return match PsqlWorker::spawn(&self.psql_cmd) {
+                    Ok(fresh) => Ok((fresh, false)),
+                    Err(e) => {
+                        self.release_failed_slot();
+                        Err(e)
+                    }
+                };
+            }
+
+            let now = Instant::now();
+            let started = *wait_started.get_or_insert_with(|| {
+                self.stats.waits.fetch_add(1, Ordering::Relaxed);
+                now
+            });
+            let deadline = started + self.acquire_timeout;
+            let remaining = deadline.saturating_duration_since(now);
+            if remaining.is_zero() {
+                self.record_wait(wait_started);
+                self.stats.wait_timeouts.fetch_add(1, Ordering::Relaxed);
+                return Err(format!(
+                    "psql 풀 대기 시간 초과: {}ms 동안 유휴 워커 없음 (max_size={})",
+                    self.acquire_timeout.as_millis(),
+                    self.max_size
+                ));
+            }
+            let (g, _) = self
+                .ready
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = g;
+        }
     }
 
     pub fn run_json_lines(&self, sql: &str) -> Result<Vec<String>, String> {
-        self.stats.queries.fetch_add(1, Ordering::Relaxed);
-        let mut pooled = {
-            let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-            guard.pop()
-        };
-        let from_pool;
-        let mut worker = loop {
-            if let Some(mut w) = pooled.take() {
-                if w.is_alive() {
-                    self.stats.reuses.fetch_add(1, Ordering::Relaxed);
-                    from_pool = true;
-                    break w;
-                }
-                self.stats.respawns.fetch_add(1, Ordering::Relaxed);
-                drop(w);
-                continue;
-            }
-            self.stats.spawns.fetch_add(1, Ordering::Relaxed);
-            from_pool = false;
-            break PsqlWorker::spawn(&self.psql_cmd)?;
-        };
+        self.run_json_lines_with_timeout(sql, self.query_timeout)
+    }
 
-        match worker.query_json_lines(sql) {
+    pub fn run_json_lines_with_timeout(
+        &self,
+        sql: &str,
+        query_timeout: Duration,
+    ) -> Result<Vec<String>, String> {
+        self.stats.queries.fetch_add(1, Ordering::Relaxed);
+        let (mut worker, from_pool) = self.acquire_worker()?;
+        let query_timeout = query_timeout.max(Duration::from_millis(1));
+        match worker.query_json_lines(sql, query_timeout) {
             Ok(lines) => {
-                if worker.is_alive() {
-                    let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.len() < self.max_size {
-                        guard.push(worker);
-                    }
-                }
+                let alive = worker.is_alive();
+                self.release_worker(worker, alive);
                 Ok(lines)
             }
+            Err(PsqlWorkerError::Timeout(e)) => {
+                self.stats.query_timeouts.fetch_add(1, Ordering::Relaxed);
+                self.discard_worker(worker);
+                Err(e)
+            }
             Err(PsqlWorkerError::BrokenPipe(_)) if from_pool => {
+                // 풀에서 재사용한 워커가 질의 중 끊기면 같은 슬롯에서 재스폰 후 1회 재시도한다.
                 drop(worker);
                 self.stats.respawns.fetch_add(1, Ordering::Relaxed);
+                self.stats.discards.fetch_add(1, Ordering::Relaxed);
                 self.stats.spawns.fetch_add(1, Ordering::Relaxed);
-                let mut fresh = PsqlWorker::spawn(&self.psql_cmd)?;
-                match fresh.query_json_lines(sql) {
+                let mut fresh = match PsqlWorker::spawn(&self.psql_cmd) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        self.release_failed_slot();
+                        return Err(e);
+                    }
+                };
+                match fresh.query_json_lines(sql, query_timeout) {
                     Ok(lines) => {
-                        if fresh.is_alive() {
-                            let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-                            if guard.len() < self.max_size {
-                                guard.push(fresh);
-                            }
-                        }
+                        let alive = fresh.is_alive();
+                        self.release_worker(fresh, alive);
                         Ok(lines)
                     }
-                    Err(PsqlWorkerError::BrokenPipe(e) | PsqlWorkerError::QueryFailed(e)) => Err(e),
+                    Err(PsqlWorkerError::Timeout(e)) => {
+                        self.stats.query_timeouts.fetch_add(1, Ordering::Relaxed);
+                        self.discard_worker(fresh);
+                        Err(e)
+                    }
+                    Err(PsqlWorkerError::BrokenPipe(e) | PsqlWorkerError::QueryFailed(e)) => {
+                        self.discard_worker(fresh);
+                        Err(e)
+                    }
                 }
             }
+            Err(PsqlWorkerError::BrokenPipe(e)) => {
+                self.discard_worker(worker);
+                Err(e)
+            }
             Err(PsqlWorkerError::QueryFailed(e)) => {
-                if worker.is_alive() {
-                    let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.len() < self.max_size {
-                        guard.push(worker);
-                    }
+                // 실패한 세션의 상태(SET·트랜잭션·임시 객체)가 다음 요청으로 새지 않도록 초기화한다.
+                // 초기화까지 실패하면 워커를 폐기해 다음 요청이 새 세션을 스폰하게 한다.
+                let reset_ok = worker
+                    .query_json_lines(PSQL_SESSION_RESET_SQL, query_timeout)
+                    .is_ok();
+                if reset_ok && worker.is_alive() {
+                    self.stats.session_resets.fetch_add(1, Ordering::Relaxed);
+                    let alive = worker.is_alive();
+                    self.release_worker(worker, alive);
+                } else {
+                    self.discard_worker(worker);
                 }
                 Err(e)
             }
-            Err(PsqlWorkerError::BrokenPipe(e)) => Err(e),
         }
     }
 }
@@ -1366,14 +1665,37 @@ impl ServeState {
             0.0
         };
 
-        let (spawns, reuses, respawns, queries) = match &self.plane2 {
-            Some(Plane2Backend::Psql(pool)) => (
-                pool.stats.spawns.load(Ordering::Relaxed),
-                pool.stats.reuses.load(Ordering::Relaxed),
-                pool.stats.respawns.load(Ordering::Relaxed),
-                pool.stats.queries.load(Ordering::Relaxed),
-            ),
-            _ => (0, 0, 0, 0),
+        let psql_pool = match &self.plane2 {
+            Some(Plane2Backend::Psql(pool)) => json!({
+                "spawns": pool.stats.spawns.load(Ordering::Relaxed),
+                "reuses": pool.stats.reuses.load(Ordering::Relaxed),
+                "respawns": pool.stats.respawns.load(Ordering::Relaxed),
+                "queries": pool.stats.queries.load(Ordering::Relaxed),
+                "waits": pool.stats.waits.load(Ordering::Relaxed),
+                "wait_timeouts": pool.stats.wait_timeouts.load(Ordering::Relaxed),
+                "query_timeouts": pool.stats.query_timeouts.load(Ordering::Relaxed),
+                "session_resets": pool.stats.session_resets.load(Ordering::Relaxed),
+                "discards": pool.stats.discards.load(Ordering::Relaxed),
+                "wait_us_total": pool.stats.wait_us_total.load(Ordering::Relaxed),
+                "idle": pool.idle_len(),
+                "in_use": pool.in_use_len(),
+                "max_size": pool.max_size()
+            }),
+            _ => json!({
+                "spawns": 0,
+                "reuses": 0,
+                "respawns": 0,
+                "queries": 0,
+                "waits": 0,
+                "wait_timeouts": 0,
+                "query_timeouts": 0,
+                "session_resets": 0,
+                "discards": 0,
+                "wait_us_total": 0,
+                "idle": 0,
+                "in_use": 0,
+                "max_size": 0
+            }),
         };
 
         let snap = self.build_workers_snapshot();
@@ -1420,12 +1742,7 @@ impl ServeState {
             "cache_304_hits": cache_304_hits,
             "etag_hit_rate_pct": etag_hit_rate_pct,
             "endpoints": endpoints,
-            "psql_pool": {
-                "spawns": spawns,
-                "reuses": reuses,
-                "respawns": respawns,
-                "queries": queries
-            },
+            "psql_pool": psql_pool,
             "workers": {
                 "total": total_workers,
                 "online": online_workers,
@@ -3858,6 +4175,499 @@ mod tests {
         assert!(cp.stats.respawns.load(Ordering::Relaxed) >= 1);
     }
 
+    fn write_psql_mock(path: &Path, body: &str) {
+        fs::write(path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(path, perms).unwrap();
+        }
+    }
+
+    fn psql_ok_mock_body(spawn_log: &Path, mst: &str, name: &str) -> String {
+        let body = r#"#!/bin/sh
+echo "$$" >> "__SPAWN_LOG__"
+while IFS= read -r line; do
+  case "$line" in
+    *"SELECT '__KLAW_PSQL_END_"*)
+      tok=$(printf '%s' "$line" | sed -n "s/.*'\(__KLAW_PSQL_END_[0-9]*__\)'.*/\1/p")
+      printf '%s\n' "$tok"
+      ;;
+    *"FROM law_version"*)
+      printf '{"mst":"__MST__","law_id":"law:001","kind":"law","level":"법률","name":"__NAME__","promulgated":"2024-01-01","effective":"2024-06-01","valid":"[2024-06-01,)"}\n'
+      ;;
+  esac
+done
+"#;
+        body.replace("__SPAWN_LOG__", &spawn_log.display().to_string())
+            .replace("__MST__", mst)
+            .replace("__NAME__", name)
+    }
+
+    fn wait_for_path(path: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !path.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(path.exists(), "mock marker did not appear: {}", path.display());
+    }
+
+    #[test]
+    fn psql_pool_prewarms_and_reuses_workers() {
+        let root = std::env::temp_dir().join(format!("klaw_serve_psql_prewarm_{}", std::process::id()));
+        let _guard = TempCleanup(root.clone());
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let spawn_log = root.join("spawns.log");
+        let mock = root.join("mock_ok.sh");
+        write_psql_mock(&mock, &psql_ok_mock_body(&spawn_log, "law:1001", "사전기동법"));
+
+        let pool = PsqlPool::with_timeouts(
+            mock.to_str().unwrap(),
+            2,
+            Duration::from_secs(3),
+            Duration::from_secs(3),
+        );
+        assert_eq!(pool.prewarm_count(2).unwrap(), 2);
+        assert_eq!(pool.prewarm_count(2).unwrap(), 0, "이미 목표만큼 기동됨");
+        assert_eq!(pool.stats.spawns.load(Ordering::Relaxed), 2);
+        assert_eq!(pool.idle_len(), 2);
+        assert_eq!(pool.in_use_len(), 0);
+
+        let backend = Plane2Backend::Psql(pool);
+        for _ in 0..3 {
+            let lv = backend.get_law("law:001", "2025-06-01").unwrap().unwrap();
+            assert_eq!(lv.mst, "law:1001");
+        }
+        let Plane2Backend::Psql(ref p) = backend else {
+            unreachable!();
+        };
+        assert_eq!(p.stats.queries.load(Ordering::Relaxed), 3);
+        assert_eq!(p.stats.spawns.load(Ordering::Relaxed), 2);
+        assert_eq!(p.stats.reuses.load(Ordering::Relaxed), 3);
+        assert_eq!(p.stats.respawns.load(Ordering::Relaxed), 0);
+        assert_eq!(p.idle_len(), 2);
+        assert_eq!(p.in_use_len(), 0);
+        assert_eq!(fs::read_to_string(&spawn_log).unwrap().lines().count(), 2);
+    }
+
+    #[test]
+    fn psql_pool_resets_session_after_query_failure_to_prevent_state_leak() {
+        let root = std::env::temp_dir().join(format!("klaw_serve_psql_reset_{}", std::process::id()));
+        let _guard = TempCleanup(root.clone());
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let dirty = root.join("dirty");
+        let mock = root.join("mock_reset.sh");
+        let body = r#"#!/bin/sh
+DIRTY="__DIRTY__"
+while IFS= read -r line; do
+  case "$line" in
+    *"RESET ALL"*)
+      rm -f "$DIRTY"
+      ;;
+    *"POISON"*)
+      printf 'ERROR: poisoned statement\n' >&2
+      : > "$DIRTY"
+      sleep 0.05
+      ;;
+    *"SELECT '__KLAW_PSQL_END_"*)
+      tok=$(printf '%s' "$line" | sed -n "s/.*'\(__KLAW_PSQL_END_[0-9]*__\)'.*/\1/p")
+      printf '%s\n' "$tok"
+      ;;
+    *"FROM law_version"*)
+      if [ -f "$DIRTY" ]; then
+        printf '{"mst":"law:9999","law_id":"law:001","kind":"law","level":"법률","name":"오염된세션","promulgated":null,"effective":"2024-01-01","valid":"[2024-01-01,)"}\n'
+      else
+        printf '{"mst":"law:1001","law_id":"law:001","kind":"law","level":"법률","name":"정상세션","promulgated":"2024-01-01","effective":"2024-06-01","valid":"[2024-06-01,)"}\n'
+      fi
+      ;;
+  esac
+done
+"#
+        .replace("__DIRTY__", &dirty.display().to_string());
+        write_psql_mock(&mock, &body);
+
+        let pool = PsqlPool::with_timeouts(
+            mock.to_str().unwrap(),
+            1,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        );
+        let err = pool.run_json_lines("SELECT 1; /* POISON */").unwrap_err();
+        assert!(err.contains("psql 쿼리 오류"), "{err}");
+        assert!(
+            !dirty.exists(),
+            "쿼리 실패 뒤 RESET ALL로 세션 상태가 초기화되어야 한다"
+        );
+        assert_eq!(pool.stats.session_resets.load(Ordering::Relaxed), 1);
+        assert_eq!(pool.stats.spawns.load(Ordering::Relaxed), 1);
+        assert_eq!(pool.stats.discards.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.idle_len(), 1);
+
+        let backend = Plane2Backend::Psql(pool);
+        let lv = backend.get_law("law:001", "2025-06-01").unwrap().unwrap();
+        assert_eq!(lv.name, "정상세션", "세션 상태 누수가 다음 요청으로 새면 안 된다");
+        let Plane2Backend::Psql(ref p) = backend else {
+            unreachable!();
+        };
+        assert_eq!(p.stats.queries.load(Ordering::Relaxed), 2);
+        assert_eq!(p.stats.spawns.load(Ordering::Relaxed), 1);
+        assert_eq!(p.stats.session_resets.load(Ordering::Relaxed), 1);
+        assert_eq!(p.stats.discards.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn psql_pool_discards_worker_when_session_reset_fails() {
+        let root =
+            std::env::temp_dir().join(format!("klaw_serve_psql_reset_fail_{}", std::process::id()));
+        let _guard = TempCleanup(root.clone());
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let dirty = root.join("dirty_pid");
+        let spawn_log = root.join("spawns.log");
+        let mock = root.join("mock_reset_fail.sh");
+        let body = r#"#!/bin/sh
+echo "$$" >> "__SPAWN_LOG__"
+DIRTY="__DIRTY__"
+while IFS= read -r line; do
+  case "$line" in
+    *"RESET ALL"*)
+      exit 1
+      ;;
+    *"POISON"*)
+      printf '%s' "$$" > "$DIRTY"
+      printf 'ERROR: poisoned statement\n' >&2
+      sleep 0.05
+      ;;
+    *"SELECT '__KLAW_PSQL_END_"*)
+      tok=$(printf '%s' "$line" | sed -n "s/.*'\(__KLAW_PSQL_END_[0-9]*__\)'.*/\1/p")
+      printf '%s\n' "$tok"
+      ;;
+    *"FROM law_version"*)
+      if [ -f "$DIRTY" ] && [ "$(cat "$DIRTY")" = "$$" ]; then
+        printf '{"mst":"law:9999","law_id":"law:001","kind":"law","level":"법률","name":"오염된세션","promulgated":null,"effective":"2024-01-01","valid":"[2024-01-01,)"}\n'
+      else
+        printf '{"mst":"law:1001","law_id":"law:001","kind":"law","level":"법률","name":"새세션","promulgated":"2024-01-01","effective":"2024-06-01","valid":"[2024-06-01,)"}\n'
+      fi
+      ;;
+  esac
+done
+"#
+        .replace("__SPAWN_LOG__", &spawn_log.display().to_string())
+        .replace("__DIRTY__", &dirty.display().to_string());
+        write_psql_mock(&mock, &body);
+
+        let pool = PsqlPool::with_timeouts(
+            mock.to_str().unwrap(),
+            1,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        );
+        let err = pool.run_json_lines("SELECT 1; /* POISON */").unwrap_err();
+        assert!(err.contains("psql 쿼리 오류"), "{err}");
+        assert_eq!(pool.stats.session_resets.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.stats.discards.load(Ordering::Relaxed), 1);
+        assert_eq!(pool.stats.spawns.load(Ordering::Relaxed), 1);
+        assert_eq!(pool.idle_len(), 0);
+        assert_eq!(pool.in_use_len(), 0);
+
+        let backend = Plane2Backend::Psql(pool);
+        let lv = backend.get_law("law:001", "2025-06-01").unwrap().unwrap();
+        assert_eq!(lv.name, "새세션", "초기화 실패 워커는 폐기되고 새 세션이 스폰되어야 한다");
+        let Plane2Backend::Psql(ref p) = backend else {
+            unreachable!();
+        };
+        assert_eq!(p.stats.queries.load(Ordering::Relaxed), 2);
+        assert_eq!(p.stats.spawns.load(Ordering::Relaxed), 2);
+        assert_eq!(p.stats.reuses.load(Ordering::Relaxed), 0);
+        assert_eq!(p.stats.discards.load(Ordering::Relaxed), 1);
+        assert_eq!(p.idle_len(), 1);
+    }
+
+    #[test]
+    fn psql_pool_enforces_query_deadline_kills_worker_and_reconnects() {
+        let root =
+            std::env::temp_dir().join(format!("klaw_serve_psql_timeout_{}", std::process::id()));
+        let _guard = TempCleanup(root.clone());
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let spawn_log = root.join("spawns.log");
+        let mock = root.join("mock_slow.sh");
+        let body = r#"#!/bin/sh
+echo "$$" >> "__SPAWN_LOG__"
+while IFS= read -r line; do
+  case "$line" in
+    *"SELECT '__KLAW_PSQL_END_"*)
+      tok=$(printf '%s' "$line" | sed -n "s/.*'\(__KLAW_PSQL_END_[0-9]*__\)'.*/\1/p")
+      printf '%s\n' "$tok"
+      ;;
+    *"SLEEPY"*)
+      sleep 1
+      ;;
+    *"FROM law_version"*)
+      printf '{"mst":"law:2001","law_id":"law:001","kind":"law","level":"법률","name":"재연결법","promulgated":null,"effective":"2025-01-01","valid":"[2025-01-01,)"}\n'
+      ;;
+  esac
+done
+"#
+        .replace("__SPAWN_LOG__", &spawn_log.display().to_string());
+        write_psql_mock(&mock, &body);
+
+        let pool = PsqlPool::with_timeouts(
+            mock.to_str().unwrap(),
+            1,
+            Duration::from_millis(150),
+            Duration::from_secs(2),
+        );
+        let started = Instant::now();
+        let err = pool.run_json_lines("SELECT 1; /* SLEEPY */").unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(err.contains("타임아웃"), "{err}");
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "쿼리 데드라인이 지켜져야 한다: {elapsed:?}"
+        );
+        assert_eq!(pool.stats.queries.load(Ordering::Relaxed), 1);
+        assert_eq!(pool.stats.query_timeouts.load(Ordering::Relaxed), 1);
+        assert_eq!(pool.stats.discards.load(Ordering::Relaxed), 1);
+        assert_eq!(pool.stats.spawns.load(Ordering::Relaxed), 1);
+        assert_eq!(pool.idle_len(), 0);
+        assert_eq!(pool.in_use_len(), 0);
+
+        // 타임아웃 워커는 폐기되고 다음 질의가 새 워커를 스폰해 재연결한다.
+        let lines = pool
+            .run_json_lines("SELECT row_to_json(t) FROM (SELECT * FROM law_version) t;")
+            .unwrap();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("law:2001"), "{lines:?}");
+        assert_eq!(pool.stats.queries.load(Ordering::Relaxed), 2);
+        assert_eq!(pool.stats.spawns.load(Ordering::Relaxed), 2);
+        assert_eq!(pool.stats.reuses.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.stats.query_timeouts.load(Ordering::Relaxed), 1);
+        assert_eq!(pool.idle_len(), 1);
+        assert_eq!(pool.in_use_len(), 0);
+        assert_eq!(fs::read_to_string(&spawn_log).unwrap().lines().count(), 2);
+    }
+
+    fn psql_busy_mock_body(busy: &Path, spawn_log: &Path) -> String {
+        let body = r#"#!/bin/sh
+echo "$$" >> "__SPAWN_LOG__"
+while IFS= read -r line; do
+  case "$line" in
+    *"SELECT '__KLAW_PSQL_END_"*)
+      tok=$(printf '%s' "$line" | sed -n "s/.*'\(__KLAW_PSQL_END_[0-9]*__\)'.*/\1/p")
+      printf '%s\n' "$tok"
+      ;;
+    *"SLEEPY"*)
+      : > "__BUSY__"
+      sleep 0.4
+      rm -f "__BUSY__"
+      ;;
+    *"FROM law_version"*)
+      printf '{"mst":"law:3001","law_id":"law:001","kind":"law","level":"법률","name":"대기열법","promulgated":null,"effective":"2025-01-01","valid":"[2025-01-01,)"}\n'
+      ;;
+  esac
+done
+"#;
+        body.replace("__BUSY__", &busy.display().to_string())
+            .replace("__SPAWN_LOG__", &spawn_log.display().to_string())
+    }
+
+    #[test]
+    fn psql_pool_exhaustion_reports_wait_timeout_and_recovers() {
+        let root = std::env::temp_dir().join(format!("klaw_serve_psql_exhaust_{}", std::process::id()));
+        let _guard = TempCleanup(root.clone());
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let busy = root.join("busy");
+        let spawn_log = root.join("spawns.log");
+        let mock = root.join("mock_busy.sh");
+        write_psql_mock(&mock, &psql_busy_mock_body(&busy, &spawn_log));
+
+        let pool = Arc::new(PsqlPool::with_timeouts(
+            mock.to_str().unwrap(),
+            1,
+            Duration::from_secs(2),
+            Duration::from_millis(120),
+        ));
+
+        let p1 = Arc::clone(&pool);
+        let slow = std::thread::spawn(move || p1.run_json_lines("SELECT 1; /* SLEEPY */"));
+        wait_for_path(&busy);
+
+        // 풀 고갈: max_size=1 워커가 점유 중이라 대기 한도(120ms) 안에 유휴 워커가 없다.
+        let started = Instant::now();
+        let err = pool
+            .run_json_lines("SELECT row_to_json(t) FROM (SELECT * FROM law_version) t;")
+            .unwrap_err();
+        let waited = started.elapsed();
+        assert!(err.contains("대기 시간 초과"), "{err}");
+        assert!(waited >= Duration::from_millis(100), "{waited:?}");
+        assert_eq!(pool.stats.queries.load(Ordering::Relaxed), 2);
+        assert_eq!(pool.stats.waits.load(Ordering::Relaxed), 1);
+        assert_eq!(pool.stats.wait_timeouts.load(Ordering::Relaxed), 1);
+        assert_eq!(pool.stats.spawns.load(Ordering::Relaxed), 1);
+        assert!(pool.stats.wait_us_total.load(Ordering::Relaxed) >= 100_000);
+
+        assert!(slow.join().unwrap().unwrap().is_empty());
+
+        // 점유가 풀리면 같은 워커를 재사용해 복구된다.
+        let lines = pool
+            .run_json_lines("SELECT row_to_json(t) FROM (SELECT * FROM law_version) t;")
+            .unwrap();
+        assert!(lines[0].contains("law:3001"), "{lines:?}");
+        assert_eq!(pool.stats.queries.load(Ordering::Relaxed), 3);
+        assert_eq!(pool.stats.spawns.load(Ordering::Relaxed), 1);
+        assert_eq!(pool.stats.reuses.load(Ordering::Relaxed), 1);
+        assert_eq!(pool.stats.waits.load(Ordering::Relaxed), 1);
+        assert_eq!(pool.idle_len(), 1);
+        assert_eq!(pool.in_use_len(), 0);
+    }
+
+    #[test]
+    fn psql_pool_waiting_request_is_served_when_worker_is_released() {
+        let root = std::env::temp_dir().join(format!("klaw_serve_psql_queue_{}", std::process::id()));
+        let _guard = TempCleanup(root.clone());
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let busy = root.join("busy");
+        let spawn_log = root.join("spawns.log");
+        let mock = root.join("mock_busy.sh");
+        write_psql_mock(&mock, &psql_busy_mock_body(&busy, &spawn_log));
+
+        let pool = Arc::new(PsqlPool::with_timeouts(
+            mock.to_str().unwrap(),
+            1,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        ));
+        let p1 = Arc::clone(&pool);
+        let slow = std::thread::spawn(move || p1.run_json_lines("SELECT 1; /* SLEEPY */"));
+        wait_for_path(&busy);
+
+        let started = Instant::now();
+        let lines = pool
+            .run_json_lines("SELECT row_to_json(t) FROM (SELECT * FROM law_version) t;")
+            .unwrap();
+        let waited = started.elapsed();
+        assert!(lines[0].contains("law:3001"), "{lines:?}");
+        assert!(waited >= Duration::from_millis(100), "대기 후 처리되어야 한다: {waited:?}");
+        assert!(slow.join().unwrap().unwrap().is_empty());
+        assert_eq!(pool.stats.queries.load(Ordering::Relaxed), 2);
+        assert_eq!(pool.stats.waits.load(Ordering::Relaxed), 1);
+        assert_eq!(pool.stats.wait_timeouts.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.stats.spawns.load(Ordering::Relaxed), 1);
+        assert_eq!(pool.stats.reuses.load(Ordering::Relaxed), 1);
+        assert!(pool.stats.wait_us_total.load(Ordering::Relaxed) > 0);
+        assert_eq!(pool.idle_len(), 1);
+        assert_eq!(pool.in_use_len(), 0);
+    }
+
+    #[test]
+    fn psql_pool_replaces_worker_that_died_while_idle() {
+        let root = std::env::temp_dir().join(format!("klaw_serve_psql_idle_dead_{}", std::process::id()));
+        let _guard = TempCleanup(root.clone());
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let spawn_log = root.join("spawns.log");
+        let mock = root.join("mock_ok.sh");
+        write_psql_mock(&mock, &psql_ok_mock_body(&spawn_log, "law:1001", "복구법"));
+
+        let backend = Plane2Backend::Psql(PsqlPool::with_timeouts(
+            mock.to_str().unwrap(),
+            1,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        ));
+        let lv1 = backend.get_law("law:001", "2025-06-01").unwrap().unwrap();
+        assert_eq!(lv1.mst, "law:1001");
+
+        let Plane2Backend::Psql(ref p) = backend else {
+            unreachable!();
+        };
+        assert_eq!(p.idle_len(), 1);
+        assert_eq!(p.stats.reuses.load(Ordering::Relaxed), 0);
+
+        // 유휴 풀에 들어간 워커 프로세스를 외부에서 강제 종료(연결 끊김 장애 주입)
+        let pid = fs::read_to_string(&spawn_log)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .trim()
+            .to_string();
+        let status = std::process::Command::new("sh")
+            .args(["-c", &format!("kill -9 {pid}")])
+            .status()
+            .unwrap();
+        assert!(status.success(), "idle worker kill failed pid={pid}");
+        std::thread::sleep(Duration::from_millis(120));
+
+        // 다음 요청은 죽은 워커를 폐기하고 같은 슬롯에서 재스폰해 성공한다.
+        let lv2 = backend.get_law("law:001", "2025-06-01").unwrap().unwrap();
+        assert_eq!(lv2.mst, "law:1001");
+        assert_eq!(p.stats.queries.load(Ordering::Relaxed), 2);
+        assert_eq!(p.stats.spawns.load(Ordering::Relaxed), 2);
+        assert_eq!(p.stats.respawns.load(Ordering::Relaxed), 1);
+        assert_eq!(p.stats.reuses.load(Ordering::Relaxed), 0);
+        assert!(p.stats.discards.load(Ordering::Relaxed) >= 1);
+        assert_eq!(p.idle_len(), 1);
+        assert_eq!(p.in_use_len(), 0);
+        assert_eq!(fs::read_to_string(&spawn_log).unwrap().lines().count(), 2);
+    }
+
+    #[test]
+    fn metrics_summary_exposes_psql_pool_queue_and_timeout_fields() {
+        let root =
+            std::env::temp_dir().join(format!("klaw_serve_psql_metrics_{}", std::process::id()));
+        let _guard = TempCleanup(root.clone());
+        let _ = fs::remove_dir_all(&root);
+
+        let (store_dir, _snap) = build_fixture_store_and_plane2(&root);
+        let spawn_log = root.join("spawns.log");
+        let mock = root.join("mock_metrics.sh");
+        write_psql_mock(&mock, &psql_ok_mock_body(&spawn_log, "law:1001", "지표법"));
+
+        let pool = PsqlPool::with_timeouts(
+            mock.to_str().unwrap(),
+            2,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        );
+        pool.prewarm_count(1).unwrap();
+        let lines = pool
+            .run_json_lines("SELECT row_to_json(t) FROM (SELECT * FROM law_version) t;")
+            .unwrap();
+        assert_eq!(lines.len(), 1);
+
+        let st = ServeState::load(&store_dir, Some(Plane2Backend::Psql(pool)), None).unwrap();
+        let val = st.build_metrics_summary();
+        let pp = &val["psql_pool"];
+        assert_eq!(pp["spawns"], 1);
+        assert_eq!(pp["queries"], 1);
+        assert_eq!(pp["reuses"], 1);
+        assert_eq!(pp["respawns"], 0);
+        assert_eq!(pp["waits"], 0);
+        assert_eq!(pp["wait_timeouts"], 0);
+        assert_eq!(pp["query_timeouts"], 0);
+        assert_eq!(pp["session_resets"], 0);
+        assert_eq!(pp["discards"], 0);
+        assert!(pp["wait_us_total"].is_u64());
+        assert_eq!(pp["idle"], 1);
+        assert_eq!(pp["in_use"], 0);
+        assert_eq!(pp["max_size"], 2);
+    }
+
     #[test]
     fn portal_endpoints_support_laws_pipeline_workers_and_reviews() {
         let root = std::env::temp_dir().join(format!("klaw_serve_portal_{}", std::process::id()));
@@ -4287,6 +5097,15 @@ mod tests {
         assert!(val["psql_pool"]["reuses"].is_u64());
         assert!(val["psql_pool"]["respawns"].is_u64());
         assert!(val["psql_pool"]["queries"].is_u64());
+        assert!(val["psql_pool"]["waits"].is_u64());
+        assert!(val["psql_pool"]["wait_timeouts"].is_u64());
+        assert!(val["psql_pool"]["query_timeouts"].is_u64());
+        assert!(val["psql_pool"]["session_resets"].is_u64());
+        assert!(val["psql_pool"]["discards"].is_u64());
+        assert!(val["psql_pool"]["wait_us_total"].is_u64());
+        assert!(val["psql_pool"]["idle"].is_u64());
+        assert!(val["psql_pool"]["in_use"].is_u64());
+        assert!(val["psql_pool"]["max_size"].is_u64());
         assert_eq!(val["workers"]["total"], 1);
         assert_eq!(val["workers"]["online"], 1);
         assert_eq!(val["workers"]["gpu_idle"], 1);
