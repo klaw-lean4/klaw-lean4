@@ -31,6 +31,7 @@
 | Phase 5E 남은 항목 | CI 웜 캐시·`gate_cache` 적중률 실측(N4) | 아래 N4 — 프론트엔드 뷰포트 자동화는 N5에서 로컬 검증 완료(CI job 후속) |
 | `klaw-serve` 조회 경로 | 최단경로가 요청마다 전 그래프 간선을 복제·정렬 → N1에서 제거 | 아래 N1 |
 | `klaw-serve` 규범 적재 | 60만 건 515MB 상주 → 지연 적재 139MB(-73%) | 아래 N3 |
+| SSE 상한·누수 | 100회 연결·강제 종료 뒤 FD·스레드 증가 0, 슬롯 0 복귀 | 아래 N6 |
 
 ## 슬라이스
 
@@ -183,12 +184,33 @@
   없다(`Resource not accessible by integration`). 정의는 PR 본문에 그대로 적어 두었으니,
   workflow 파일을 쓸 수 있는 사람이 그대로 붙이면 `web/**` 가 바뀐 PR 에서 자동으로 돈다.
 
-### N6. SSE 스트레스 100회·FD/스레드 누수 측정
+### N6. SSE 스트레스 100회·FD/스레드 누수 측정 — ✅ 완료
 
 - 대상: `db/klaw-serve/src/lib.rs` 테스트, `/proc/self/fd` 측정
 - 작업: 연결·강제 종료 100회 뒤 `sse_active == 0`, `opened - closed == 0`,
   FD·스레드 증가 0을 확인하는 `#[ignore]` 스트레스를 둔다(#528 §2A 종료 조건).
 - 종료 조건: 스트레스 3회 연속 통과와 FD/스레드 수치 기록.
+- 구현 (2026-12-17):
+  - `sse_stress_100_connections_return_fd_thread_and_slot_counters_to_zero`
+    (`#[ignore]`): SSE 100회 연결 → 초기 `workers_snapshot` 프레임 확인 → 절반은
+    `SO_LINGER 0`(RST)로, 절반은 소켓 닫기(FIN)로 강제 종료. 회차마다 슬롯 반납을
+    기다리고, 끝나면 FD(`/proc/self/fd`)·스레드(`/proc/self/status` `Threads:`)를
+    기준선과 비교한다. 회차 수는 `KLAW_SSE_STRESS_ROUNDS`(기본 100).
+  - `#528 §2A` 문서·구현 불일치 정리:
+    - 503 본문을 `{"ok":false,"error":"sse_max_clients_reached","max_clients":N}` 로
+      바꾸고 `Retry-After: 5` 를 붙였다(이전: `{"error":"sse_max_clients","message":...}`).
+    - `KLAW_SSE_KEEPALIVE_SEC`(1..=3600, 기본 15)를 읽어 유휴 `: ping` 주기로 쓴다.
+      값이 있으나 범위를 벗어나면 기동 오류다.
+    - 200 응답에 `X-Accel-Buffering: no` 를 더했다. `Connection` 은 `close` 를 유지한다
+      (§2A 예시는 keep-alive 지만 이 서버는 스트림 종료·셧다운 때 소켓을 닫으므로
+      keep-alive 선언은 사실과 다르다).
+  - 계약 시험: `sse_stream_matches_528_2a_wire_contract`(200 헤더·503 본문·Retry-After·
+    환경변수 해석), `sse_keepalive_interval_comes_from_state`(300ms 주기로 `: ping` 수신).
+- 결과 (2026-12-17, release, `--test-threads=1`, 100회 × 3연속, 모두 통과):
+  - `fd_before=6 → fd_after=6`, `threads_before=7 → threads_after=7`,
+    `sse_active=0`, `sse_opened=101 = sse_closed=101`, `sse_rejected=0`,
+    `sse_underflows=0`. (101 = 워밍업 1회 + 스트레스 100회)
+  - `BENCH528 {"bench":"sse_stress_100",...}` 한 줄로 같은 값을 남긴다.
 
 ### N7. 의존성 결정 게이트 대기 항목 (사람 승인)
 

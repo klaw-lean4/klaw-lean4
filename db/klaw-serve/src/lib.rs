@@ -2067,6 +2067,26 @@ fn load_norms(store_dir: &Path, manifest: &StoreManifest, mode: NormLoadMode, li
     }
 }
 
+/// 유휴 SSE keepalive 주기 해석. `KLAW_SSE_KEEPALIVE_SEC`(1..=3600, 기본 15초).
+/// 값이 있으나 범위를 벗어나거나 숫자가 아니면 기동 오류로 낸다(조용히 기본값으로 두지 않는다).
+fn resolve_sse_keepalive(value: Option<&str>) -> Result<Duration, String> {
+    match value {
+        None => Ok(Duration::from_secs(15)),
+        Some(v) => {
+            let t = v.trim();
+            if t.is_empty() {
+                return Ok(Duration::from_secs(15));
+            }
+            match t.parse::<u64>() {
+                Ok(sec) if (1..=3600).contains(&sec) => Ok(Duration::from_secs(sec)),
+                _ => Err(format!(
+                    "KLAW_SSE_KEEPALIVE_SEC 값이 올바르지 않습니다: {v} (1..=3600)"
+                )),
+            }
+        }
+    }
+}
+
 /// `KLAW_SERVE_GRAPH_BACKING` 해석. 미설정·빈 값·`auto` 는 기본 `view`(로드맵 N2).
 ///
 /// `view` 는 `klaw.graph` 바이트 한 벌만 상주시키고 파싱된 문자열·CSR/CSC 배열을 만들지 않는다.
@@ -2164,6 +2184,8 @@ pub struct ServeState {
     pub workers_notify: Condvar,
     pub sse_active_clients: AtomicUsize,
     pub sse_max_clients: usize,
+    /// 유휴 SSE keepalive 주기(`KLAW_SSE_KEEPALIVE_SEC`, 기본 15초).
+    pub sse_keepalive: Duration,
     /// `serve_listener` 가 정한 실제 SSE 동시 연결 상한 (0 = 미설정, 설정값 사용).
     pub sse_effective_max: AtomicUsize,
     /// `serve_listener` 의 HTTP 워커 스레드 풀 크기 (0 = 아직 미설정).
@@ -2353,6 +2375,7 @@ impl ServeState {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(64)
             .max(1);
+        let sse_keepalive = resolve_sse_keepalive(std::env::var("KLAW_SSE_KEEPALIVE_SEC").ok().as_deref())?;
 
         let mut state = Self {
             manifest,
@@ -2377,6 +2400,7 @@ impl ServeState {
             workers_notify: Condvar::new(),
             sse_active_clients: AtomicUsize::new(0),
             sse_max_clients,
+            sse_keepalive,
             sse_effective_max: AtomicUsize::new(0),
             http_pool_size: AtomicUsize::new(0),
             graph_backing_kind,
@@ -4189,16 +4213,22 @@ fn handle_sse_workers_stream(
             .metrics
             .sse_rejected_total
             .fetch_add(1, Ordering::Relaxed);
-        let resp = HttpResponse::err(
+        // #528 §2A 계약: 503 본문은 {"ok":false,"error":"sse_max_clients_reached","max_clients":N}
+        // 이고 Retry-After: 5 를 함께 보낸다(클라이언트 재연결 백오프의 근거).
+        let max_clients = state.sse_effective_max();
+        let resp = HttpResponse::json(
             503,
-            "sse_max_clients",
-            format!("SSE 최대 동시 연결 수({}) 초과", state.sse_effective_max()),
+            &json!({
+                "ok": false,
+                "error": "sse_max_clients_reached",
+                "max_clients": max_clients
+            }),
         );
         state
             .metrics
             .record(EndpointSlot::WorkersStream, 503, started.elapsed().as_micros() as u64);
         let header = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nRetry-After: 5\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
             resp.status,
             resp.reason_phrase(),
             resp.content_type,
@@ -4215,10 +4245,13 @@ fn handle_sse_workers_stream(
     let _ = stream.set_read_timeout(Some(Duration::from_millis(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
+    // `Connection: close` 는 이 서버가 스트림 종료·셧다운 때 소켓을 닫는다는 사실을 그대로 적은
+    // 것이다(§2A 예시는 keep-alive 다). 프록시 버퍼링은 `X-Accel-Buffering: no` 로 끈다.
     let sse_header = "HTTP/1.1 200 OK\r\n\
         Content-Type: text/event-stream; charset=utf-8\r\n\
         Cache-Control: no-cache\r\n\
         Connection: close\r\n\
+        X-Accel-Buffering: no\r\n\
         Access-Control-Allow-Origin: *\r\n\r\n";
     if stream.write_all(sse_header.as_bytes()).is_err() || stream.flush().is_err() {
         return;
@@ -4286,7 +4319,7 @@ fn handle_sse_workers_stream(
                 break;
             }
             last_ping = Instant::now();
-        } else if last_ping.elapsed() >= Duration::from_secs(15) {
+        } else if last_ping.elapsed() >= state.sse_keepalive {
             if stream.write_all(b": ping\n\n").is_err() || stream.flush().is_err() {
                 break;
             }
@@ -5175,7 +5208,6 @@ mod tests {
         let measure = std::env::var("KLAW_BENCH_MEASURE").unwrap_or_else(|_| "full".into());
         let manifest = klaw_store::manifest::load_current_manifest(&store).unwrap();
 
-        let mut parts: Option<(u128, u128, u128)> = None;
         if measure == "graph" {
             let rss_before = proc_rss_bytes();
             let started = Instant::now();
@@ -5209,7 +5241,7 @@ mod tests {
             let g = KlawGraph::from_bytes(&raw).unwrap();
             let owned_parse_us = t.elapsed().as_micros();
             drop(g);
-            parts = Some((warm_read_us, view_parse_us, owned_parse_us));
+            let parts = Some((warm_read_us, view_parse_us, owned_parse_us));
             println!(
                 "BENCH528_CHILD {}",
                 json!({
@@ -5290,7 +5322,7 @@ mod tests {
             "subj": "관리자", "act": "보존", "text": "본문"
         });
         fs::write(dir.join(fname), format!("{line}\n{line}\n")).unwrap();
-        let mut manifest = klaw_store::manifest::load_current_manifest(&dir).ok();
+        let manifest = klaw_store::manifest::load_current_manifest(&dir).ok();
         assert!(manifest.is_none());
         // 매니페스트를 손으로 만들어 개수 불일치만 시험한다(SHA 검증 앞단의 방어선).
         let m = StoreManifest {
@@ -7935,6 +7967,289 @@ done
         let ob = st.build_observability();
         assert_eq!(ob.sse_active, 0);
         assert_eq!(ob.sse_underflows_total, 0);
+    }
+
+    /// #528 §2A 계약: 503 본문·`Retry-After`, 200 헤더, `KLAW_SSE_KEEPALIVE_SEC` 해석.
+    #[test]
+    fn sse_stream_matches_528_2a_wire_contract() {
+        assert_eq!(resolve_sse_keepalive(None).unwrap(), Duration::from_secs(15));
+        assert_eq!(resolve_sse_keepalive(Some("")).unwrap(), Duration::from_secs(15));
+        assert_eq!(resolve_sse_keepalive(Some(" 5 ")).unwrap(), Duration::from_secs(5));
+        assert_eq!(resolve_sse_keepalive(Some("3600")).unwrap(), Duration::from_secs(3600));
+        for bad in ["0", "3601", "-1", "abc"] {
+            assert!(resolve_sse_keepalive(Some(bad)).is_err(), "{bad} 는 거부해야 한다");
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_serve_sse_2a_{}_{}",
+            std::process::id(),
+            now_unix_secs_f64().to_bits()
+        ));
+        let _cleanup = TempCleanup(dir.clone());
+        let st = load_state_with_snapshot(&dir, 1);
+        let (addr, stop, handle) = spawn_server(&st);
+
+        let (client, reader) = open_sse(addr, true);
+        let reader = reader.unwrap();
+        // 200 응답 헤더: 프록시 버퍼링을 끄고 SSE content-type 을 지킨다.
+        // (open_sse 가 상태 줄과 초기 프레임까지 읽었으므로 헤더는 다시 열어 확인한다.)
+        drop(reader);
+        drop(client);
+        assert!(wait_until(
+            || st.sse_active_clients.load(Ordering::Acquire) == 0,
+            Duration::from_secs(3)
+        ));
+
+        let mut raw = std::net::TcpStream::connect(addr).unwrap();
+        raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        raw.write_all(b"GET /v1/workers/stream HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut hdr = String::new();
+        let mut byte = [0u8; 1];
+        while !hdr.ends_with("\r\n\r\n") {
+            match raw.read(&mut byte) {
+                Ok(1) => hdr.push(byte[0] as char),
+                _ => break,
+            }
+        }
+        assert!(hdr.contains("200 OK"), "{hdr}");
+        assert!(hdr.contains("Content-Type: text/event-stream; charset=utf-8"), "{hdr}");
+        assert!(hdr.contains("Cache-Control: no-cache"), "{hdr}");
+        assert!(hdr.contains("X-Accel-Buffering: no"), "{hdr}");
+        drop(raw);
+        assert!(wait_until(
+            || st.sse_active_clients.load(Ordering::Acquire) == 0,
+            Duration::from_secs(3)
+        ));
+
+        // 상한 초과: 503 + Retry-After + §2A 본문.
+        let (hold, hold_reader) = open_sse(addr, true);
+        let mut second = std::net::TcpStream::connect(addr).unwrap();
+        second.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        second
+            .write_all(b"GET /v1/workers/stream HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut reader2 = BufReader::new(second);
+        let (headers, body) = read_http_response(&mut reader2).unwrap();
+        assert!(headers.contains("503 Service Unavailable"), "{headers}");
+        assert!(headers.contains("Retry-After: 5"), "Retry-After 누락: {headers}");
+        assert!(
+            headers.to_ascii_lowercase().contains("content-type: application/json"),
+            "{headers}"
+        );
+        let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(val["ok"], false);
+        assert_eq!(val["error"], "sse_max_clients_reached");
+        assert_eq!(val["max_clients"], 1);
+        assert!(val.get("message").is_none(), "§2A 본문에 message 필드는 없다");
+        // 핸드셰이크용 복제 핸들까지 닫아야 서버가 EOF 를 본다.
+        drop(hold_reader);
+        drop(hold);
+        assert!(wait_until(
+            || st.sse_active_clients.load(Ordering::Acquire) == 0,
+            Duration::from_secs(3)
+        ));
+        stop_server(addr, &stop, handle);
+    }
+
+    /// `KLAW_SSE_KEEPALIVE_SEC` 로 줄인 주기만큼 유휴 `: ping` 이 나가는지 확인한다.
+    #[test]
+    fn sse_keepalive_interval_comes_from_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_serve_sse_ping_{}_{}",
+            std::process::id(),
+            now_unix_secs_f64().to_bits()
+        ));
+        let _cleanup = TempCleanup(dir.clone());
+        let (store_dir, snap) = build_fixture_store_and_plane2(&dir);
+        let mut st_raw =
+            ServeState::load(&store_dir, Some(Plane2Backend::Snapshot(snap)), None).unwrap();
+        st_raw.sse_max_clients = 4;
+        st_raw.sse_keepalive = Duration::from_millis(300);
+        let st = Arc::new(st_raw);
+        let (addr, stop, handle) = spawn_server(&st);
+
+        let (client, reader) = open_sse(addr, true);
+        let mut reader = reader.unwrap();
+        let mut got_ping = false;
+        for _ in 0..12 {
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() {
+                break;
+            }
+            if line.starts_with(": ping") {
+                got_ping = true;
+                break;
+            }
+        }
+        assert!(got_ping, "축소한 keepalive 주기로 ping 이 오지 않았다");
+        drop(reader);
+        drop(client);
+        stop_server(addr, &stop, handle);
+    }
+
+    fn proc_fd_count() -> usize {
+        fs::read_dir("/proc/self/fd")
+            .map(|d| d.count())
+            .unwrap_or(0)
+    }
+
+    fn proc_thread_count() -> usize {
+        fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines().find_map(|l| {
+                    l.strip_prefix("Threads:")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                })
+            })
+            .unwrap_or(0)
+    }
+
+    /// `#528 §2A` 스트레스: 연결·강제 종료 100회 뒤 슬롯·FD·스레드가 시작값으로 돌아온다.
+    ///
+    /// FD/스레드 수치는 프로세스 전역이라 다른 시험과 겹치지 않게 `--test-threads=1` 로 돌린다.
+    #[test]
+    #[ignore = "#528 N6 스트레스: cargo test --release --manifest-path db/klaw-serve/Cargo.toml sse_stress_100 -- --ignored --nocapture --test-threads=1"]
+    fn sse_stress_100_connections_return_fd_thread_and_slot_counters_to_zero() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_serve_sse_stress_{}_{}",
+            std::process::id(),
+            now_unix_secs_f64().to_bits()
+        ));
+        let _cleanup = TempCleanup(dir.clone());
+        let st = load_state_with_snapshot(&dir, 64);
+        let (addr, stop, handle) = spawn_server(&st);
+
+        // 워커 풀·리스너 스레드가 자리 잡은 뒤의 값을 기준선으로 쓴다.
+        assert!(wait_until(
+            || st.http_pool_size.load(Ordering::Acquire) > 0,
+            Duration::from_secs(3)
+        ));
+        let _warm = open_sse(addr, true);
+        drop(_warm.1);
+        drop(_warm.0);
+        assert!(wait_until(
+            || st.sse_active_clients.load(Ordering::Acquire) == 0,
+            Duration::from_secs(3)
+        ));
+        let fd_before = proc_fd_count();
+        let threads_before = proc_thread_count();
+
+        let rounds = env_usize("KLAW_SSE_STRESS_ROUNDS", 100);
+        let mut ok_frames = 0u64;
+        for round in 0..rounds {
+            if round % 10 == 0 && round > 0 {
+                eprintln!(
+                    "SSE_STRESS round {round}/{rounds} active={}",
+                    st.sse_active_clients.load(Ordering::Acquire)
+                );
+            }
+            let (client, reader) = open_sse(addr, true);
+            // open_sse 가 상태 줄·헤더·초기 `workers_snapshot` 프레임까지 받았으므로
+            // 서버는 슬롯을 잡고 스트림을 쓰고 있다.
+            assert!(
+                st.sse_active_clients.load(Ordering::Acquire) >= 1,
+                "{round}회차: SSE 슬롯이 잡히지 않았다"
+            );
+            ok_frames += 1;
+            // 홀수 회차는 RST(SO_LINGER 0)로 강제 종료한다.
+            drop(reader);
+            if round % 2 == 1 {
+                reset_tcp_hard(client);
+            } else {
+                drop(client);
+            }
+            assert!(
+                wait_until(
+                    || st.sse_active_clients.load(Ordering::Acquire) == 0,
+                    Duration::from_secs(5)
+                ),
+                "{round}회차: 슬롯이 반납되지 않았다 (active={})",
+                st.sse_active_clients.load(Ordering::Acquire)
+            );
+        }
+        assert_eq!(ok_frames, rounds as u64, "초기 프레임을 받은 연결 수가 모자란다");
+
+        // 마무리 대기: 서버 스레드가 소켓을 정리할 시간을 준다.
+        assert!(wait_until(
+            || proc_fd_count() <= fd_before,
+            Duration::from_secs(5)
+        ));
+        let fd_after = proc_fd_count();
+        let threads_after = proc_thread_count();
+        assert_eq!(st.sse_active_clients.load(Ordering::Acquire), 0);
+        assert_eq!(
+            st.metrics.sse_opened_total.load(Ordering::Relaxed),
+            rounds as u64 + 1
+        );
+        assert_eq!(
+            st.metrics.sse_closed_total.load(Ordering::Relaxed),
+            rounds as u64 + 1
+        );
+        assert_eq!(
+            st.metrics.sse_opened_total.load(Ordering::Relaxed)
+                - st.metrics.sse_closed_total.load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(st.metrics.sse_underflows_total.load(Ordering::Relaxed), 0);
+        assert!(
+            fd_after <= fd_before,
+            "FD 가 늘었다: {fd_before} -> {fd_after}"
+        );
+        assert_eq!(
+            threads_after, threads_before,
+            "스레드 수가 변했다: {threads_before} -> {threads_after}"
+        );
+
+        stop_server(addr, &stop, handle);
+        let ob = st.build_observability();
+        assert_eq!(ob.sse_active, 0);
+        eprintln!(
+            "BENCH528 {{\"bench\":\"sse_stress_100\",\"rounds\":{rounds},\"fd_before\":{fd_before},\"fd_after\":{fd_after},\"threads_before\":{threads_before},\"threads_after\":{threads_after},\"sse_active\":0,\"sse_opened\":{},\"sse_closed\":{},\"sse_rejected\":{},\"sse_underflows\":{}}}",
+            st.metrics.sse_opened_total.load(Ordering::Relaxed),
+            st.metrics.sse_closed_total.load(Ordering::Relaxed),
+            st.metrics.sse_rejected_total.load(Ordering::Relaxed),
+            st.metrics.sse_underflows_total.load(Ordering::Relaxed)
+        );
+    }
+
+    /// 소켓을 RST 로 끊는다(SO_LINGER 0). 지원하지 않는 플랫폼에서는 그냥 닫는다.
+    fn reset_tcp_hard(stream: std::net::TcpStream) {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            #[repr(C)]
+            struct Linger {
+                l_onoff: i32,
+                l_linger: i32,
+            }
+            extern "C" {
+                fn setsockopt(
+                    fd: i32,
+                    level: i32,
+                    name: i32,
+                    value: *const u8,
+                    len: u32,
+                ) -> i32;
+            }
+            const SOL_SOCKET: i32 = 1;
+            const SO_LINGER: i32 = 13;
+            let l = Linger {
+                l_onoff: 1,
+                l_linger: 0,
+            };
+            unsafe {
+                let _ = setsockopt(
+                    stream.as_raw_fd(),
+                    SOL_SOCKET,
+                    SO_LINGER,
+                    &l as *const Linger as *const u8,
+                    std::mem::size_of::<Linger>() as u32,
+                );
+            }
+        }
+        drop(stream);
     }
 
     #[test]
