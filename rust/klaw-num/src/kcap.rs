@@ -36,15 +36,18 @@ fn phrase_alt() -> String {
 const DELEG: &str = r"대통령령(?:으로|이)\s*정하는";
 re!(quote, format!(r#"["“]\s*{}\s*([^"”]+?)\s*["”]"#, DELEG));
 re!(tail_rx, r#"\s*(?:이란|란|은|는)\s*([^"“]*?)\s*(?:[을를]\s*말(?:한다|하며|하고)|(?:으로|로)\s*한다)"#);
-re!(lawref, r"(?<![가-힣」])법\s*(제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호)?)((?:\s*(?:및|,)\s*제\d+항)*)");
-re!(same_rx, r"같은\s*(조|항|호)(?:\s*제(\d+)항)?(?:\s*제(\d+)호)?");
+re!(lawref, r"(?<![가-힣」])법\s*(제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?)((?:\s*(?:및|,)\s*제\d+항)*)");
+re!(same_rx, r"같은\s*(조|항|호)(?:\s*제(\d+)항)?(?:\s*제(\d+)호)?(?:의(\d+))?");
 re!(other_rx, r"「|(?<![가-힣])영\s*제\d+조");
 re!(more_para_rx, r"제(\d+)항");
-re!(loc_rx, r"제(\d+)조(?:의(\d+))?(?:\s*제(\d+)항)?(?:\s*제(\d+)호)?");
+re!(loc_rx, r"제(\d+)조(?:의(\d+))?(?:\s*제(\d+)항)?(?:\s*제(\d+)호)?(?:의(\d+))?");
 re!(v_rate, r"(\d[\d,]*\s*[천만]?)\s*분\s*의\s*(\d+(?:\.\d+)?)");
 re!(v_pct, r"(\d+(?:\.\d+)?)\s*(?:퍼센트|%|％)");
 re!(v_won, format!("({})원", NUMK));
-re!(lo_rx, format!(r"({})\s*(이상|초과)\s*$", val()));
+/// 하한 창: 창 끝(한도 문구 앞)에서 거꾸로 닿는 마지막 하한 경계를 잡는다.
+/// #611: 조사·연결어미가 붙은 '을 초과하고', '이상에서' 등도 경계로 쓴다. 경계 낱말(이상·초과) 뒤의 연결 꼬리만 받고,
+/// '미만'·'이하' 등 상한 문구는 낱말 자체가 없어 잡히지 않는다.
+re!(lo_rx, format!(r"({})\s*(?:을|를)?\s*(이상|초과)(?:하고|하여도|해도|하거나|하더라도)*(?:\s*(?:에서|에서도))*\s*$", val()));
 re!(rate_of, format!(r"(.+?)의\s*({})(?:\s*(?:에\s*(?:해당|상당)하는|인)\s*[가-힣]+(?:\s*수)?)?", RATE));
 re!(each_rx, r"다음\s*각\s*호의\s*구분에\s*따른\s*[가-힣 ]+");
 re!(malhaedoe_rx, r"(.+?)\s*[을를]\s*말하되\s*,?.*?다음\s*각\s*호의\s*[가-힣 ]+");
@@ -442,7 +445,15 @@ pub fn loc(s: &str) -> Loc {
     let t = rm_ws(s);
     let m = loc_rx().fullmatch(&t).expect("loc");
     let art = int_sat(m.gs(1)).saturating_mul(1000).saturating_add(m.g(2).map(int_sat).unwrap_or(0));
-    (art, m.g(3).map(int_sat).unwrap_or(0), m.g(4).map(int_sat).unwrap_or(0).saturating_mul(1000))
+    // #611: 호 단위는 1000 배로 나타내고, 같은 호 갈래(제N호의M)는 N*1000+M 이다. 항·조의 의N 과 겹치지 않게 호 0 은 그대로 0 을 쓴다.
+    let item = m.g(4).map(int_sat).unwrap_or(0);
+    let item_sub = m.g(5).map(int_sat).unwrap_or(0);
+    let i = if item == 0 {
+        0
+    } else {
+        item.saturating_mul(1000).saturating_add(item_sub)
+    };
+    (art, m.g(3).map(int_sat).unwrap_or(0), i)
 }
 
 pub fn locstr(a: i64, p: i64, i: i64) -> String {
@@ -454,7 +465,13 @@ pub fn locstr(a: i64, p: i64, i: i64) -> String {
         s += &format!("제{}항", p);
     }
     if i != 0 {
-        s += &format!("제{}호", i.div_euclid(1000));
+        // #611: 같은 호 갈래(제N호의M)도 되돌려 쓴다. 호가 0 이면 뒤의 갈래 번호는 의미가 없다.
+        let item = i.div_euclid(1000);
+        let item_sub = i.rem_euclid(1000);
+        s += &format!("제{}호", item);
+        if item_sub != 0 {
+            s += &format!("의{}", item_sub);
+        }
     }
     s
 }
@@ -506,14 +523,18 @@ pub fn definitions(text: &str) -> Vec<Def> {
                     why = Some("noLawRef");
                 } else {
                     let (a, p, i) = prev.unwrap();
+                    // #611: 같은 호 갈래(제N호의M)는 호 단위 인코딩(N*1000+M)으로 더한다. 호를 새로 정하지 않으면 기존 위치의 호 갈래를 그대로 둔다.
+                    let item_sub = |r: &crate::pyre::Caps| r.g(4).map(int_sat).unwrap_or(0);
+                    let item_of = |r: &crate::pyre::Caps, base: i64| -> i64 {
+                        match r.g(3) {
+                            Some(x) => int_sat(x).saturating_mul(1000).saturating_add(item_sub(r)),
+                            None => base.saturating_add(item_sub(r)),
+                        }
+                    };
                     where_ = Some(match r.gs(1) {
-                        "조" => (
-                            a,
-                            r.g(2).map(int_sat).unwrap_or(p),
-                            r.g(3).map(int_sat).unwrap_or(0).saturating_mul(1000),
-                        ),
-                        "항" => (a, p, r.g(3).map(|x| int_sat(x).saturating_mul(1000)).unwrap_or(0)),
-                        _ => (a, p, i),
+                        "조" => (a, r.g(2).map(int_sat).unwrap_or(p), item_of(&r, 0)),
+                        "항" => (a, p, item_of(&r, 0)),
+                        _ => (a, p, i.saturating_add(item_sub(&r))),
                     });
                 }
             }
@@ -1131,5 +1152,101 @@ mod tests {
         let (pairs, _) = scan(&[parent_raw, dec_raw, parent_ctx], 1).unwrap();
         assert_eq!(pairs.len(), 1, "non-context parent law must not be shadowed by trailing context skeleton");
         assert!(!pairs[0].ok);
+    }
+
+    /// #611: '초과하고 … 미만의' 구간의 하한이 사라지지 않아야 한다.
+    #[test]
+    fn caps_for_keeps_strict_lower_bound_before_miman_range() {
+        let caps = caps_for(
+            "기준은 100분의 10을 초과하고 100분의 20 미만의 범위에서 대통령령으로 정하는 기준",
+            "기준",
+            &mut CapsCache,
+        );
+        assert_eq!(caps.len(), 1, "one closed-open range cap expected: {:?}", caps);
+        let (_, bounds, _, _) = &caps[0];
+        assert_eq!(bounds.len(), 2, "both bounds must survive: {:?}", bounds);
+        assert_eq!(bounds[0], (false, true, Frac::parse("10").unwrap().div(&Frac::from_i64(100))), "하한(초과, 엄격)");
+        assert_eq!(bounds[1], (true, true, Frac::parse("20").unwrap().div(&Frac::from_i64(100))), "상한(미만, 엄격)");
+    }
+
+    /// #611: 이상 … 미만의 기존 닫힌 구간도 그대로 2 경계를 낸다(회귀 방지).
+    #[test]
+    fn caps_for_closed_range_still_has_both_bounds() {
+        let caps = caps_for(
+            "기준은 100분의 10 이상 100분의 20 미만의 범위에서 대통령령으로 정하는 기준",
+            "기준",
+            &mut CapsCache,
+        );
+        assert_eq!(caps.len(), 1, "{:?}", caps);
+        let (_, bounds, _, _) = &caps[0];
+        assert_eq!(bounds.len(), 2, "{:?}", bounds);
+        assert_eq!(bounds[0].0, false, "lower");
+        assert_eq!(bounds[1].0, true, "upper");
+    }
+
+    /// #611: 호의2(제N호의M) 위치가 호 1000 배 인코딩에서 잘리지 않아야 한다.
+    #[test]
+    fn definitions_resolves_item_sub_location() {
+        let defs = definitions("법 제2조제1항제1호의2에서 “대통령령으로 정하는 기준”이란 100분의 10을 말한다.");
+        assert_eq!(defs.len(), 1, "{:?}", defs);
+        assert_eq!(defs[0].1, Some((2000, 1, 1002)), "호의2 는 [2000, 1, 1002] 로 인코딩된다: {:?}", defs[0].1);
+        assert!(defs[0].3.is_none(), "근거 위치가 맞으면 사유가 없다: {:?}", defs[0].3);
+    }
+
+    /// #611: loc 인코딩 자체가 호의2 를 보존한다.
+    #[test]
+    fn loc_encodes_item_sub_number() {
+        assert_eq!(loc("제2조제1항제1호의2"), (2000, 1, 1002));
+        assert_eq!(loc("제2조제1항제1호"), (2000, 1, 1000));
+        assert_eq!(locstr(2000, 1, 1002), "제2조제1항제1호의2");
+    }
+
+    /// #611: 호의2 는 같은 조·항 참조에서도 같은 인코딩을 쓴다. 항 참조가 호를 새로 정하면 기존 호를 덮는다.
+    #[test]
+    fn definitions_resolves_item_sub_location_via_same_ref() {
+        let defs = definitions(
+            "법 제3조제1항제2호에서 “대통령령으로 정하는 기준”이란 100분의 5을 말한다. 같은 항 제1호의2에서 “대통령령으로 정하는 기준”이란 100분의 10을 말한다.",
+        );
+        assert_eq!(defs.len(), 2, "{:?}", defs);
+        assert_eq!(defs[0].1, Some((3000, 1, 2000)));
+        assert_eq!(defs[1].1, Some((3000, 1, 1002)), "같은 항 제1호의2 는 같은 항의 호 갈래로 잡힌다: {:?}", defs[1].1);
+        // 호를 새로 정한 같은 참조는 기존 호 갈래를 덮는다.
+        let defs2 = definitions(
+            "법 제3조제1항제2호에서 “대통령령으로 정하는 기준”이란 100분의 5을 말한다. 같은 조 제1항제3호에서 “대통령령으로 정하는 기준”이란 100분의 10을 말한다.",
+        );
+        assert_eq!(defs2[1].1, Some((3000, 1, 3000)), "{:?}", defs2[1].1);
+    }
+
+    /// #611: 원(금액) 하한도 '을 초과하고' 꼬리를 잃지 않는다.
+    #[test]
+    fn caps_for_keeps_won_lower_bound_with_particle_tail() {
+        let caps = caps_for(
+            "금액은 1억원을 초과하고 5억원 미만의 범위에서 대통령령으로 정하는 금액",
+            "금액",
+            &mut CapsCache,
+        );
+        assert_eq!(caps.len(), 1, "{:?}", caps);
+        let (kind, bounds, _, _) = &caps[0];
+        assert_eq!(*kind, "won");
+        assert_eq!(bounds.len(), 2, "{:?}", bounds);
+        assert_eq!(bounds[0], (false, true, Frac::from_i64(100000000)));
+        assert_eq!(bounds[1], (true, true, Frac::from_i64(500000000)));
+    }
+
+    /// #611: '이상에서' 꼬리와 호가 없는 위치는 예전과 같다(회귀 방지).
+    #[test]
+    fn loc_without_item_sub_and_caps_without_tail_are_unchanged() {
+        assert_eq!(loc("제12조제3항제4호"), (12000, 3, 4000));
+        assert_eq!(loc("제2조의2제1항"), (2002, 1, 0));
+        let caps = caps_for(
+            "요율은 100분의 5 이상에서 100분의 10 미만의 범위에서 대통령령으로 정하는 요율",
+            "요율",
+            &mut CapsCache,
+        );
+        assert_eq!(caps.len(), 1, "{:?}", caps);
+        let (_, bounds, _, _) = &caps[0];
+        assert_eq!(bounds.len(), 2, "{:?}", bounds);
+        assert_eq!(bounds[0], (false, false, Frac::parse("5").unwrap().div(&Frac::from_i64(100))), "이상(닫힌 하한)");
+        assert_eq!(bounds[1], (true, true, Frac::parse("10").unwrap().div(&Frac::from_i64(100))), "미만(엄격 상한)");
     }
 }
