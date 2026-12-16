@@ -356,12 +356,26 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     let cat = load_catalog(&snap);
+    if cat.by_id.is_empty() && cat.by_serial.is_empty() && cat.by_name.is_empty() {
+        eprintln!(
+            "audit-candidates: --snap 에 catalog.jsonl 항목이 없음: {}",
+            snap.display()
+        );
+        return 2;
+    }
+    let mut files = Vec::new();
+    walk_jsonl(&build, &build, &mut files);
+    if files.is_empty() {
+        eprintln!(
+            "audit-candidates: --build 에 감사 대상 jsonl 파일이 없음: {}",
+            build.display()
+        );
+        return 2;
+    }
     if let Err(e) = fs::create_dir_all(&out_dir) {
         eprintln!("audit-candidates: {e}");
         return 1;
     }
-    let mut files = Vec::new();
-    walk_jsonl(&build, &build, &mut files);
     let mut cache: HashMap<PathBuf, Law> = HashMap::new();
     let mut stats: BTreeMap<(String, String, String, String), usize> = BTreeMap::new();
     let mut rows = Vec::new();
@@ -469,6 +483,23 @@ mod tests {
         let out = root.join("out");
         fs::create_dir_all(&build).unwrap();
         fs::create_dir_all(&snap).unwrap();
+        // 존재하지만 비어 있는 --build / --snap 디렉터리도 침묵 성공 대신 exit 2 로 거부해야 한다.
+        let empty_dirs = vec![
+            "--build".into(), build.to_string_lossy().into_owned(),
+            "--snap".into(), snap.to_string_lossy().into_owned(),
+            "--out".into(), out.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(run(&empty_dirs), 2);
+
+        fs::create_dir_all(snap.join("law")).unwrap();
+        fs::write(
+            snap.join("law/catalog.jsonl"),
+            "{\"law_id\":\"000001\",\"serial\":\"1\",\"name\":\"테스트법\"}\n",
+        )
+        .unwrap();
+        assert_eq!(run(&empty_dirs), 2);
+
+        fs::write(build.join("faults.jsonl"), "").unwrap();
         for name in ["audit.jsonl", "audit_summary.json", "audit_report.md"] {
             fs::create_dir_all(out.join(name)).unwrap();
         }

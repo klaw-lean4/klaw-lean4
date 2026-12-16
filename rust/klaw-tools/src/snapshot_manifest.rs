@@ -245,12 +245,20 @@ pub fn verify(
                 ));
             }
             (Some(av), Some(bv)) => {
-                if av["catalog"] != bv["catalog"] {
-                    diffs.push(format!(
-                        "{t}: catalog 다름 (릴리스 {}건, 받은 것 {}건)",
-                        av["catalog"].as_u64().unwrap_or(0),
-                        bv["catalog"].as_u64().unwrap_or(0)
-                    ));
+                match (av.get("catalog").and_then(Value::as_u64), bv.get("catalog").and_then(Value::as_u64)) {
+                    (Some(ac), Some(bc)) => {
+                        if ac != bc {
+                            diffs.push(format!(
+                                "{t}: catalog 다름 (릴리스 {ac}건, 받은 것 {bc}건)"
+                            ));
+                        }
+                    }
+                    (None, _) => {
+                        diffs.push(format!("{t}: 요약에 catalog 필드가 없음"));
+                    }
+                    (_, None) => {
+                        diffs.push(format!("{t}: 스냅샷 catalog 집계 실패"));
+                    }
                 }
                 if av["sha256"] != bv["sha256"] {
                     diffs.push(format!(
@@ -538,6 +546,18 @@ mod tests {
         fs::remove_file(dir.join("law").join("catalog.jsonl")).unwrap();
         let catalog_diffs = verify(&dir, &sum, &rows, Some(&read_back), 20);
         assert!(catalog_diffs.iter().any(|d| d.contains("catalog 다름")), "{catalog_diffs:?}");
+
+        // 요약 JSON에 catalog 필드가 누락된 구형/손상 manifest 도 로컬 catalog 가 없을 때 침묵 통과하지 않아야 한다.
+        let mut legacy_sum = sum.clone();
+        legacy_sum["targets"]["law"]
+            .as_object_mut()
+            .unwrap()
+            .remove("catalog");
+        let legacy_diffs = verify(&dir, &legacy_sum, &rows, Some(&read_back), 20);
+        assert!(
+            legacy_diffs.iter().any(|d| d.contains("요약에 catalog 필드가 없음")),
+            "{legacy_diffs:?}"
+        );
         fs::write(dir.join("law").join("catalog.jsonl"), "{\"id\":1}\n\n").unwrap();
 
         // 파일 수정 시 차이를 감지해야 한다.

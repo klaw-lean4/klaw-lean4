@@ -133,6 +133,13 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     let (common, bad) = compare(Path::new(&args[0]), Path::new(&args[1]));
+    if common == 0 && bad.is_empty() {
+        eprintln!(
+            "compare-build: 비교할 빌드 산출물이 없음: {}, {}",
+            args[0], args[1]
+        );
+        return 2;
+    }
     for b in &bad {
         println!("{b}");
     }
@@ -180,5 +187,11 @@ mod tests {
             root.join("new").to_string_lossy().into_owned(),
         ];
         assert_eq!(run(&args), 2);
+
+        // 디렉터리는 존재하지만 비교 대상 파일이 0개인 경우도 침묵 SAME 대신 exit 2 로 거부한다.
+        fs::create_dir_all(root.join("old")).unwrap();
+        fs::create_dir_all(root.join("new")).unwrap();
+        assert_eq!(run(&args), 2);
+        let _ = fs::remove_dir_all(&root);
     }
 }

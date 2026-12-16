@@ -98,25 +98,14 @@ fn release_tags(root: &Path) -> Result<Vec<(Semver, String)>, String> {
 fn previous_tag(root: &Path, head: &str) -> Result<Option<(Semver, String)>, String> {
     git_cmd(root, &["rev-parse", "--verify", "--quiet", &format!("{head}^{{commit}}")])
         .map_err(|e| format!("릴리스 머리 {head} 를 찾지 못함: {e}"))?;
-    let mut best = None;
-    for (ver, name) in release_tags(root)? {
-        let out = Command::new("git")
-            .args(["merge-base", "--is-ancestor", &name, head])
-            .current_dir(root)
-            .output()
-            .map_err(|e| format!("git 실행 실패: {e}"))?;
-        match out.status.code() {
-            Some(0) => best = Some((ver, name)),
-            Some(1) => {}
-            _ => {
-                return Err(format!(
-                    "태그 {name} 와 릴리스 머리 {head} 의 조상 관계 확인 실패: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ));
-            }
-        }
-    }
-    Ok(best)
+    // `git tag --merged <head> v*` 단일 호출로 조상 태그만 한 번에 모아 태그 수에 비례하는 프로세스 생성을 없앤다.
+    let out = git_cmd(root, &["tag", "--merged", head, "-l", "v*"])?;
+    let mut tags: Vec<(Semver, String)> = out
+        .split_whitespace()
+        .filter_map(|name| parse_version(&name[1..]).ok().map(|v| (v, name.to_string())))
+        .collect();
+    tags.sort();
+    Ok(tags.pop())
 }
 
 fn result_paths_changed(root: &Path, a: &str, b: &str) -> Result<Vec<String>, String> {
@@ -719,6 +708,44 @@ mod tests {
             "no-such-rev".into(),
         ]);
         assert_eq!(code, 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn previous_tag_picks_highest_merged_semver_only() {
+        let root = std::env::temp_dir().join(format!("klaw_release_merged_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let run_git = |args: &[&str]| {
+            let st = Command::new("git").args(args).current_dir(&root).status().unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "test@example.invalid"]);
+        run_git(&["config", "user.name", "Test"]);
+        fs::write(root.join("f.txt"), "1\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-qm", "c1"]);
+        run_git(&["tag", "v0.1.0"]);
+        fs::write(root.join("f.txt"), "2\n").unwrap();
+        run_git(&["commit", "-am", "c2", "-q"]);
+        run_git(&["tag", "v0.2.0"]);
+        run_git(&["checkout", "-qb", "side", "v0.1.0"]);
+        fs::write(root.join("side.txt"), "s\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-qm", "side"]);
+        run_git(&["tag", "v0.9.0"]);
+
+        // v0.2.0 에서는 다른 갈래의 v0.9.0 을 건너뛰고 조상 중 최고 버전인 v0.2.0 을 골라야 한다.
+        assert_eq!(
+            previous_tag(&root, "v0.2.0").unwrap(),
+            Some(((0, 2, 0), "v0.2.0".into()))
+        );
+        // side 갈래에서는 v0.2.0 이 조상이 아니며 v0.9.0 이 선택된다.
+        assert_eq!(
+            previous_tag(&root, "side").unwrap(),
+            Some(((0, 9, 0), "v0.9.0".into()))
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }
