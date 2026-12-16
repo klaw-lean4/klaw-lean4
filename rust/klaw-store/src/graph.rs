@@ -4,9 +4,11 @@
 //! `header(magic="KLWG", version=1, snap_date)` → `law_table` → `art_table` → `ext_sentinel_table`
 //! → `fwd_csr` → `rev_csc` → `edge_meta`
 
+use memmap2::{Mmap, MmapOptions};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -690,6 +692,14 @@ pub enum GraphBacking {
     /// `Arc<[u8]>` 대신 `Arc<Vec<u8>>` 을 쓰는 이유는 `fs::read` 가 돌려준 버퍼를
     /// 복사 없이 그대로 백킹으로 넘기기 위해서다(`Arc::<[u8]>::from(Vec)` 은 복사한다).
     Heap(Arc<Vec<u8>>),
+    /// 읽기 전용 `mmap` 백킹(로드맵 N7). 파일 페이지를 커널이 공유·회수하므로
+    /// 프로세스가 파일 전체를 익명 메모리로 들고 있지 않는다.
+    ///
+    /// 매핑한 파일을 자르거나 줄이면 잘린 구간을 만질 때 SIGBUS 가 난다. 세대 파일은
+    /// 불변이고 교체는 새 파일 + 매니페스트 `CURRENT` 원자 교체로만 하므로,
+    /// 이 백킹은 "세대 파일은 불변" 불변식에 기대고 있다. 그래서 열 때 파일 길이를
+    /// 매핑 길이와 대조하고, 짧아졌거나 매핑이 실패하면 호출자가 다른 백킹으로 폴백한다.
+    Mmap(Arc<Mmap>),
 }
 
 impl GraphBacking {
@@ -697,12 +707,14 @@ impl GraphBacking {
     pub fn as_bytes(&self) -> &[u8] {
         match self {
             Self::Heap(data) => data.as_slice(),
+            Self::Mmap(map) => map.as_ref(),
         }
     }
 
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Heap(_) => "heap",
+            Self::Mmap(_) => "mmap",
         }
     }
 }
@@ -975,6 +987,35 @@ impl KlawGraphView {
         Self::from_shared(Arc::new(data.to_vec()))
     }
 
+    /// 파일을 읽기 전용으로 매핑해 `mmap` 백킹 뷰를 만든다(로드맵 N7).
+    ///
+    /// 파일을 읽어 오지 않고 페이지를 그때그때 매핑하므로 콜드 오픈에서 150MB 읽기(1.4~1.7초)가
+    /// 사라지고, 만진 페이지만 RSS 에 잡힌다(파일 백킹이라 회수 가능). 레이아웃 검증은
+    /// 매핑한 바이트에 그대로 한다(손상 파일은 여기서 거부된다).
+    pub fn from_file_mmap(path: &Path) -> Result<Self, String> {
+        let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let len = file
+            .metadata()
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .len();
+        if len == 0 {
+            return Err(format!("{}: 빈 파일은 매핑할 수 없습니다", path.display()));
+        }
+        // SAFETY: 세대 그래프 파일은 불변이다(교체는 새 파일 + CURRENT 원자 교체). 매핑 구간을
+        // 자르는 경로는 저장소에 없고, 열 때 길이를 확인한다. 이 불변식이 깨지면 잘린 구간
+        // 접근이 SIGBUS 가 되므로 문서와 시험(`mmap_backing_survives_generation_replacement`)이
+        // 그 계약을 고정한다.
+        let map = unsafe {
+            MmapOptions::new()
+                .len(len as usize)
+                .map(&file)
+                .map_err(|e| format!("{}: mmap 실패: {e}", path.display()))?
+        };
+        let backing = GraphBacking::Mmap(Arc::new(map));
+        let layout = GraphLayout::parse(backing.as_bytes())?;
+        Ok(Self { backing, layout })
+    }
+
     /// 호출자가 소유한 버퍼를 복사 없이 백킹으로 쓴다.
     pub fn from_shared(data: Arc<Vec<u8>>) -> Result<Self, String> {
         let backing = GraphBacking::Heap(data);
@@ -982,7 +1023,12 @@ impl KlawGraphView {
         Ok(Self { backing, layout })
     }
 
-    /// 현재 백킹 종류(`"heap"` 등). 측정·로그용.
+    /// 백킹 바이트 전체(검증용). 조회 경로는 이 슬라이스를 쓰지 않는다.
+    pub fn raw_bytes(&self) -> &[u8] {
+        self.backing.as_bytes()
+    }
+
+    /// 현재 백킹 종류(`"heap"`/`"mmap"`). 측정·로그용.
     pub fn backing_kind(&self) -> &'static str {
         self.backing.kind()
     }
@@ -1532,6 +1578,74 @@ mod tests {
             ArtNode { law_idx: 2, jo: 1, jo_br: 2, ord: 0 },
         ];
         KlawGraph::build("2026-12-14", laws, arts, edges)
+    }
+
+    /// N7: mmap 뷰는 힙 뷰와 같은 값을 주고, 세대 파일이 다른 파일로 교체돼도(rename)
+    /// 이미 열린 매핑은 이전 세대를 그대로 읽는다. 잘린·손상 파일은 열 때 거부한다.
+    #[test]
+    fn mmap_view_matches_heap_and_survives_generation_replacement() {
+        let dir = std::env::temp_dir().join(format!("klaw_graph_mmap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("klaw.graph");
+        let bytes = sample_graph().to_bytes();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let heap = KlawGraphView::from_file(&path).unwrap();
+        let mmap = KlawGraphView::from_file_mmap(&path).unwrap();
+        let first_law = heap.law(0).unwrap().law_id.to_string();
+        assert_eq!(heap.backing_kind(), "heap");
+        assert_eq!(mmap.backing_kind(), "mmap");
+        assert_eq!(heap.laws_len(), mmap.laws_len());
+        assert_eq!(heap.arts_len(), mmap.arts_len());
+        assert_eq!(heap.edge_count(), mmap.edge_count());
+        for i in 0..mmap.laws_len() {
+            assert_eq!(
+                heap.law(i).map(|l| (l.law_id.to_string(), l.name.to_string())),
+                mmap.law(i).map(|l| (l.law_id.to_string(), l.name.to_string()))
+            );
+        }
+        let (lo, hi) = mmap.arts_range(0);
+        assert_eq!(hi - lo, 1, "법률:001 의 조문 수");
+        assert_eq!(mmap.art(lo), heap.art(lo));
+
+        // 다른 세대 파일로 교체(rename)한 뒤에도 이미 열린 매핑은 이전 세대를 준다.
+        let replacement = dir.join("klaw.graph.new");
+        let mut other = KlawGraph::build(
+            "2026-12-15",
+            vec![LawNode {
+                law_id: "법률:999".into(),
+                name: "새법".into(),
+                kind: "법률".into(),
+                mst: "999".into(),
+                effective: "20261231".into(),
+            }],
+            vec![],
+            vec![],
+        )
+        .to_bytes();
+        std::fs::write(&replacement, &other).unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        assert_eq!(mmap.snap_date(), "2026-12-14");
+        assert_eq!(mmap.law(0).unwrap().law_id, first_law);
+        let reopened = KlawGraphView::from_file_mmap(&path).unwrap();
+        assert_eq!(reopened.snap_date(), "2026-12-15");
+        assert_eq!(reopened.law(0).unwrap().law_id, "법률:999");
+
+        // 잘린 파일과 손상된 파일은 열리지 않는다(매핑 뒤 레이아웃 검증에서 거부).
+        let short = dir.join("short.graph");
+        std::fs::write(&short, &bytes[..bytes.len() / 2]).unwrap();
+        assert!(KlawGraphView::from_file_mmap(&short).is_err(), "잘린 파일을 받아들였다");
+        let mut corrupt = bytes.clone();
+        corrupt[0] = b'X';
+        let bad = dir.join("bad.graph");
+        std::fs::write(&bad, &corrupt).unwrap();
+        assert!(KlawGraphView::from_file_mmap(&bad).is_err(), "매직이 틀린 파일을 받아들였다");
+        let empty = dir.join("empty.graph");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(KlawGraphView::from_file_mmap(&empty).is_err(), "빈 파일을 받아들였다");
+        other.clear();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

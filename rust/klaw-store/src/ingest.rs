@@ -6,6 +6,7 @@ use crate::manifest::{
     commit_generation_full, load_current_manifest, next_generation_version, open_store_fast,
     ExtraStoreFiles, LawManifestRow, PrewrittenArtifact, StoreManifest,
 };
+use crate::norms_idx::NormIndexBuilder;
 use crate::pack::{
     decode_provenance_auto, merge_unit_packfiles, write_unit_packfile_incremental, UnitPackReader,
 };
@@ -579,6 +580,7 @@ pub fn ingest_build_dir(
     let norms_raw_f = File::create(store_dir.join(&norms_fname)).map_err(|e| e.to_string())?;
     let mut norms_hw = HashingWriter::new(BufWriter::with_capacity(1 << 20, norms_raw_f));
     let mut sidx_builder = NormSearchIndexBuilder::new();
+    let mut nidx_builder = NormIndexBuilder::new();
     let mut norms_count = 0usize;
     let mut line_buf: Vec<u8> = Vec::with_capacity(1024);
 
@@ -587,6 +589,7 @@ pub fn ingest_build_dir(
         line_buf: &mut Vec<u8>,
         norms_hw: &mut HashingWriter<BufWriter<File>>,
         sidx_builder: &mut NormSearchIndexBuilder,
+        nidx_builder: &mut NormIndexBuilder,
         norms_count: &mut usize,
     ) -> Result<(), String> {
         line_buf.clear();
@@ -596,6 +599,7 @@ pub fn ingest_build_dir(
         let len = u32::try_from(line_buf.len()).map_err(|_| "규범 JSON 줄 > 4GiB".to_string())?;
         norms_hw.write_all(line_buf).map_err(|e| e.to_string())?;
         sidx_builder.add_norm(off, len, sn)?;
+        nidx_builder.add_line(&sn.law_id, off, len)?;
         *norms_count += 1;
         Ok(())
     }
@@ -671,6 +675,7 @@ pub fn ingest_build_dir(
                     &mut line_buf,
                     &mut norms_hw,
                     &mut sidx_builder,
+                    &mut nidx_builder,
                     &mut norms_count,
                 )
             })?;
@@ -722,6 +727,7 @@ pub fn ingest_build_dir(
                 &mut line_buf,
                 &mut norms_hw,
                 &mut sidx_builder,
+                &mut nidx_builder,
                 &mut norms_count,
             )
         })?;
@@ -733,6 +739,10 @@ pub fn ingest_build_dir(
         .map_err(|e| e.error().to_string())?
         .sync_all()
         .map_err(|e| e.to_string())?;
+    let norms_len = fs::metadata(store_dir.join(&norms_fname))
+        .map_err(|e| e.to_string())?
+        .len();
+    let nidx_prewritten = nidx_builder.write_to_store(store_dir, &gen_prefix, norms_len, &norms_sha256)?;
     let sidx_prewritten = sidx_builder.write_to_store(store_dir, &gen_prefix)?;
 
     // 4. 충돌·결함 스트리밍 기록 (conflicts / quantity_conflicts / definition_conflicts / faults)
@@ -1067,6 +1077,11 @@ pub fn ingest_build_dir(
                 count: norms_count,
             }),
             norms_search_idx_prewritten: Some(sidx_prewritten),
+            norms_idx_prewritten: Some(PrewrittenArtifact {
+                file_name: nidx_prewritten.0,
+                sha256: nidx_prewritten.1,
+                count: norms_count,
+            }),
             conflicts_prewritten: Some(PrewrittenArtifact {
                 file_name: conflicts_fname,
                 sha256: conflicts_sha256,
@@ -1203,6 +1218,7 @@ pub fn merge_sub_stores(
         File::create(out_store.join(&norms_fname)).map_err(|e| e.to_string())?,
     ));
     let mut sidx_builder = NormSearchIndexBuilder::new();
+    let mut nidx_builder = NormIndexBuilder::new();
     let mut seen_norms: HashSet<(String, String)> = HashSet::new();
     let mut norms_count = 0usize;
     let mut line_buf = Vec::with_capacity(1024);
@@ -1243,6 +1259,7 @@ pub fn merge_sub_stores(
                     let len = u32::try_from(line_buf.len()).map_err(|_| "norm > 4GiB")?;
                     norms_hw.write_all(&line_buf).map_err(|e| e.to_string())?;
                     sidx_builder.add_norm(off, len, &sn)?;
+                    nidx_builder.add_line(&sn.law_id, off, len)?;
                     norms_count += 1;
                 }
             }
@@ -1304,6 +1321,10 @@ pub fn merge_sub_stores(
         .map_err(|e| e.error().to_string())?
         .sync_all()
         .map_err(|e| e.to_string())?;
+    let norms_len = fs::metadata(out_store.join(&norms_fname))
+        .map_err(|e| e.to_string())?
+        .len();
+    let nidx_prewritten = nidx_builder.write_to_store(out_store, &gen_prefix, norms_len, &norms_sha256)?;
     let sidx_prewritten = sidx_builder.write_to_store(out_store, &gen_prefix)?;
 
     let (mut cbw, conflicts_sha256) = conflicts_hw.finish();
@@ -1390,6 +1411,11 @@ pub fn merge_sub_stores(
                 count: norms_count,
             }),
             norms_search_idx_prewritten: Some(sidx_prewritten),
+            norms_idx_prewritten: Some(PrewrittenArtifact {
+                file_name: nidx_prewritten.0,
+                sha256: nidx_prewritten.1,
+                count: norms_count,
+            }),
             conflicts_prewritten: Some(PrewrittenArtifact {
                 file_name: conflicts_fname,
                 sha256: conflicts_sha256,
@@ -1450,6 +1476,58 @@ mod tests {
         let m2 = ingest_build_dir(&build_out, &store_dir, Some("2026-12-14")).unwrap();
         assert_eq!(m2.version, 2);
         assert_ne!(m2.ingest_fingerprint, m1.ingest_fingerprint);
+
+        // 세대 적재는 `law_id -> offset` 색인(`norms.v{N}.idx`)을 함께 쓴다(로드맵 N3 후속).
+        let cur = load_current_manifest(&store_dir).unwrap();
+        let nidx = cur
+            .norms_idx_file
+            .clone()
+            .expect("매니페스트에 norms_idx_file 이 없다");
+        let nidx_path = store_dir.join(&nidx);
+        assert!(nidx_path.is_file(), "색인 파일이 쓰이지 않았다: {nidx}");
+        // 매니페스트 검증이 색인 해시·길이·문서 수를 함께 본다(불일치면 열리지 않는다).
+        crate::manifest::open_store_backing(&store_dir, crate::manifest::GraphBackingMode::View)
+            .expect("색인을 포함한 세대가 검증을 통과하지 못했다");
+        // 색인으로 연 적재기와 스캔 적재기가 같은 레코드를 준다.
+        let norms_path = store_dir.join(cur.norms_file.as_ref().unwrap());
+        let art = crate::norms::NormStore::open_indexed(
+            &norms_path,
+            Some(&nidx_path),
+            cur.norms_sha256.as_deref(),
+            crate::norms::NormCacheLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            art.index_source(),
+            crate::norms::NormIndexSource::Artifact,
+            "세대 색인을 쓰지 않았다: {:?}",
+            art.index_note()
+        );
+        let scan =
+            crate::norms::NormStore::open(&norms_path, crate::norms::NormCacheLimits::default())
+                .unwrap();
+        assert_eq!(art.total_count(), scan.total_count());
+        assert_eq!(art.total_count(), cur.norms_count);
+        for law in ["law:001", "law:999"] {
+            assert_eq!(
+                art.get_law(law).unwrap().map(|v| (*v).clone()),
+                scan.get_law(law).unwrap().map(|v| (*v).clone())
+            );
+        }
+
+        // 다른 세대의 색인을 갖다 붙이면 스캔으로 되돌아간다(다른 세대를 서빙하지 않는다).
+        let v1_idx = store_dir.join("norms.v1.idx");
+        if v1_idx.is_file() {
+            let stale = crate::norms::NormStore::open_indexed(
+                &norms_path,
+                Some(&v1_idx),
+                cur.norms_sha256.as_deref(),
+                crate::norms::NormCacheLimits::default(),
+            )
+            .unwrap();
+            assert_eq!(stale.index_source(), crate::norms::NormIndexSource::Scan);
+            assert_eq!(stale.total_count(), cur.norms_count);
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

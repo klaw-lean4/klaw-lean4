@@ -10,9 +10,15 @@
 //! 상한(법령 수·바이트)을 두고 담는다. 색인은 세대 파일에 고정되므로 세대가 바뀌면
 //! 새 [`NormStore`] 를 열고, 이전 세대 캐시가 새 조회에 섞이지 않는다.
 //!
+//! 세대 적재기는 같은 색인을 [`crate::norms_idx`] 아티팩트(`norms.v{N}.idx`)로 함께 쓴다.
+//! [`NormStore::open_indexed`] 는 그 파일을 먼저 읽어 기동 훑기(실코퍼스 2.7~3.6초)를 없애고,
+//! 색인이 없거나 손상됐거나 규범 파일과 길이가 다르면 기존 스캔으로 되돌아간다.
+//! 되돌아간 사실은 [`NormStore::index_source`] 가 `scan` 으로 드러낸다(무성 통과 없음).
+//!
 //! `Eager` 모드는 예전 동작(기동 시 전량 파싱)을 그대로 남겨 A/B 측정·되돌리기에 쓴다.
 
 use crate::ingest::StoredNorm;
+use crate::norms_idx::NormIndex;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
@@ -78,6 +84,24 @@ struct NormHead<'a> {
     law_id: &'a str,
 }
 
+/// 색인을 만든 경로. 계측·시험에서 스캔으로 되돌아간 사실을 드러낸다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NormIndexSource {
+    /// 세대 아티팩트(`norms.v{N}.idx`)를 읽어 만들었다.
+    Artifact,
+    /// 규범 파일을 훑어 만들었다(색인 없음·손상·불일치).
+    Scan,
+}
+
+impl NormIndexSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Artifact => "artifact",
+            Self::Scan => "scan",
+        }
+    }
+}
+
 /// 규범 파일 지연 적재기.
 #[derive(Debug)]
 pub struct NormStore {
@@ -89,6 +113,9 @@ pub struct NormStore {
     total_count: usize,
     limits: NormCacheLimits,
     cache: Mutex<CacheState>,
+    index_source: NormIndexSource,
+    /// 색인 아티팩트를 쓰지 못한 사유(쓰지 않았으면 `None`).
+    index_note: Option<String>,
 }
 
 /// 규범 줄에서 `law_id` 값 위치를 찾는다. 세대 파일은 `StoredNorm` 직렬화 순서를 따르고
@@ -112,8 +139,6 @@ impl NormStore {
     /// 세대의 규범 파일을 한 번 훑어 색인을 만든다(파싱 결과는 담지 않는다).
     pub fn open(path: &Path, limits: NormCacheLimits) -> Result<Self, String> {
         let f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        // 색인은 줄마다 `law_id` 값만 찾는다. 전량 JSON 파싱(StoredNorm)보다 훨씬 싸고,
-        // 형식이 예상과 다르면 그 줄만 serde 로 읽어 확인한다.
         let mut reader = BufReader::with_capacity(1 << 20, f);
         let mut index: BTreeMap<String, Vec<(u64, u32)>> = BTreeMap::new();
         let mut total_count = 0usize;
@@ -156,7 +181,76 @@ impl NormStore {
             total_count,
             limits,
             cache: Mutex::new(CacheState::default()),
+            index_source: NormIndexSource::Scan,
+            index_note: None,
         })
+    }
+
+    /// 세대 색인 아티팩트가 있으면 그것으로 열고, 없거나 쓸 수 없으면 파일을 훑는다.
+    ///
+    /// 아티팩트는 세대 파일의 길이·해시에 묶여 있다. 길이가 다르거나 구조가 깨졌으면
+    /// 조용히 다른 세대를 서빙하지 않고 스캔으로 되돌아가되, 사유를
+    /// [`Self::index_note`] 와 [`Self::index_source`] 에 남긴다.
+    pub fn open_indexed(
+        path: &Path,
+        index_path: Option<&Path>,
+        expected_norms_sha256: Option<&str>,
+        limits: NormCacheLimits,
+    ) -> Result<Self, String> {
+        let Some(idx_path) = index_path else {
+            return Self::open(path, limits);
+        };
+        let file_bytes = match std::fs::metadata(path) {
+            Ok(m) => m.len(),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        let note = match NormIndex::open(idx_path) {
+            Ok(idx) => {
+                let sha_mismatch = expected_norms_sha256
+                    .filter(|want| !want.trim().is_empty())
+                    .map(|want| !want.eq_ignore_ascii_case(&idx.norms_sha256_hex()));
+                if sha_mismatch == Some(true) {
+                    Some(format!(
+                        "norms.idx 가 다른 규범 파일을 가리킵니다: 색인 {} != 매니페스트 {}",
+                        idx.norms_sha256_hex(),
+                        expected_norms_sha256.unwrap_or("")
+                    ))
+                } else if idx.norms_len() != file_bytes {
+                    Some(format!(
+                        "norms.idx 가 가리키는 규범 파일 길이({})와 실제({file_bytes})가 다름",
+                        idx.norms_len()
+                    ))
+                } else {
+                    let total = idx.doc_count();
+                    let index = idx.into_index();
+                    return Ok(Self {
+                        path: path.to_path_buf(),
+                        file: File::open(path)
+                            .map_err(|e| format!("{}: {e}", path.display()))?,
+                        index,
+                        total_count: total,
+                        limits,
+                        cache: Mutex::new(CacheState::default()),
+                        index_source: NormIndexSource::Artifact,
+                        index_note: None,
+                    });
+                }
+            }
+            Err(e) => Some(e),
+        };
+        let mut store = Self::open(path, limits)?;
+        store.index_note = note;
+        Ok(store)
+    }
+
+    /// 색인을 만든 경로(`artifact`|`scan`).
+    pub fn index_source(&self) -> NormIndexSource {
+        self.index_source
+    }
+
+    /// 색인 아티팩트를 쓰지 못한 사유.
+    pub fn index_note(&self) -> Option<&str> {
+        self.index_note.as_deref()
     }
 
     /// 규범 레코드 총수(메트릭 `ir_units_count`).
@@ -334,6 +428,7 @@ fn entry_bytes(v: &[StoredNorm]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::norms_idx::NormIndexBuilder;
     use std::io::Write as _;
 
     fn norm_line(law: &str, idx: usize, text: &str) -> String {
@@ -509,5 +604,99 @@ mod tests {
         assert_eq!(store.get_law("law:99").unwrap().unwrap().len(), 200);
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_file(&big_path).unwrap();
+    }
+
+    /// 세대 색인 아티팩트로 연 적재기는 스캔과 같은 레코드를 주고, 아티팩트를 쓸 수 없으면
+    /// 조용히 넘어가지 않고 스캔으로 되돌아간다(사유를 남긴다).
+    #[test]
+    fn artifact_index_matches_scan_and_falls_back_with_a_reason() {
+        let mut lines = Vec::new();
+        for law in 0..6 {
+            for idx in 0..4 {
+                lines.push(norm_line(
+                    &format!("law:{law:02}"),
+                    law * 10 + idx,
+                    &format!("관리자는 기록 {law}-{idx} 을 보존하여야 한다."),
+                ));
+            }
+        }
+        let path = temp_norms("nidx_eq", &lines);
+
+        // 스캔으로 색인을 만들고, 스캔이 본 오프셋을 그대로 아티팩트로 쓴다.
+        let mut b = NormIndexBuilder::new();
+        let mut offset = 0u64;
+        for line in &lines {
+            let len = line.len() as u32 + 1;
+            let law_id = law_id_from_line(line.as_bytes()).unwrap().to_string();
+            b.add_line(&law_id, offset, len).unwrap();
+            offset += len as u64;
+        }
+        let sha = "e3".repeat(32);
+        let (idx_name, _) = b
+            .write_to_store(path.parent().unwrap(), "v1", offset, &sha)
+            .unwrap();
+        let idx_path = path.parent().unwrap().join(idx_name);
+
+        let scan = NormStore::open(&path, NormCacheLimits::default()).unwrap();
+        let art = NormStore::open_indexed(
+            &path,
+            Some(&idx_path),
+            Some(&sha),
+            NormCacheLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(art.index_source(), NormIndexSource::Artifact);
+        assert_eq!(art.index_note(), None);
+        assert_eq!(art.total_count(), scan.total_count());
+        assert_eq!(art.law_count(), scan.law_count());
+        for law in 0..7 {
+            let lid = format!("law:{law:02}");
+            assert_eq!(
+                art.get_law(&lid).unwrap().map(|v| (*v).clone()),
+                scan.get_law(&lid).unwrap().map(|v| (*v).clone()),
+                "{lid} 레코드가 색인 경로와 스캔 경로에서 다르다"
+            );
+        }
+
+        // 규범 파일 해시가 다르면(다른 세대) 아티팩트를 쓰지 않고 스캔으로 되돌아간다.
+        let other_sha = "f0".repeat(32);
+        let fb = NormStore::open_indexed(
+            &path,
+            Some(&idx_path),
+            Some(&other_sha),
+            NormCacheLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(fb.index_source(), NormIndexSource::Scan);
+        assert!(
+            fb.index_note().unwrap_or_default().contains("다른 규범 파일"),
+            "되돌아간 사유가 남지 않았다: {:?}",
+            fb.index_note()
+        );
+        assert_eq!(fb.total_count(), scan.total_count());
+
+        // 색인 파일이 잘려도 기동은 되고, 조회 결과는 스캔과 같다.
+        let truncated = path.parent().unwrap().join("norms.trunc.idx");
+        std::fs::copy(&idx_path, &truncated).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&truncated)
+            .unwrap()
+            .set_len(std::fs::metadata(&truncated).unwrap().len() / 2)
+            .unwrap();
+        let fb2 = NormStore::open_indexed(
+            &path,
+            Some(&truncated),
+            Some(&sha),
+            NormCacheLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(fb2.index_source(), NormIndexSource::Scan);
+        assert!(fb2.index_note().is_some());
+        assert_eq!(fb2.total_count(), scan.total_count());
+
+        // 색인 경로가 없으면 스캔한다.
+        let fb3 = NormStore::open_indexed(&path, None, Some(&sha), NormCacheLimits::default()).unwrap();
+        assert_eq!(fb3.index_source(), NormIndexSource::Scan);
     }
 }
