@@ -22,6 +22,45 @@ export PATH="$HOME/.elan/bin:$PATH"
 bad=0
 say() { echo "FAIL($dir): $*"; bad=1; }
 
+jobs=${LAKE_GATE_JOBS:-${CHECK_JOBS:-1}}
+case "$jobs" in
+  ''|*[!0-9]*) jobs=1 ;;
+esac
+[ "$jobs" -ge 1 ] || jobs=1
+export LEAN_NUM_THREADS="$jobs"
+
+compute_gate_manifest() {
+  local d=$1
+  {
+    printf 'mode|shards=%s|replay=%s|fresh=%s\n' "$shards" "$replay" "${LAKE_GATE_FRESH:-0}"
+    for cfg in lakefile.toml lakefile.lean lake-manifest.json lean-toolchain; do
+      if [ -f "$d/$cfg" ]; then
+        sha256sum "$d/$cfg"
+      fi
+    done
+    (
+      cd "$d" || exit 1
+      find . -path './.lake' -prune -o -type f -name '*.lean' -print | LC_ALL=C sort | xargs -r sha256sum
+      if [ -d .lake/build ]; then
+        find .lake/build -type f -name '*.olean' -print | LC_ALL=C sort | xargs -r sha256sum
+      fi
+    )
+  } | sha256sum | awk '{print $1}'
+}
+
+cache_enabled=${LAKE_GATE_CACHE:-1}
+cache_dir="$dir/.lake/gate_cache"
+if [ "$cache_enabled" = "1" ] && [ -d "$dir/.lake/build" ]; then
+  pre_hash=$(compute_gate_manifest "$dir")
+  if [ -n "$pre_hash" ] && [ -f "$cache_dir/$pre_hash.ok" ] && [ -f "$cache_dir/$pre_hash.log" ]; then
+    cp "$cache_dir/$pre_hash.log" "$log"
+    if [ -f "$cache_dir/$pre_hash.replay" ]; then
+      cp "$cache_dir/$pre_hash.replay" "$log.replay"
+    fi
+    exit 0
+  fi
+fi
+
 (cd "$dir" && lake build 2>&1) > "$log"
 rc=$?
 [ "$rc" -eq 0 ] || say "lake build 종료 코드 $rc"
@@ -45,19 +84,77 @@ fi
 if [ -n "$replay" ]; then
   if [ "${LAKE_GATE_FRESH:-0}" = 1 ]; then
     replay_args=(--fresh "$replay")
+    (cd "$dir" && lake env leanchecker "${replay_args[@]}" 2>&1) > "$log.replay"
+    rc=$?
+    [ "$rc" -eq 0 ] || { tail -5 "$log.replay"; say "leanchecker ${replay_args[0]} … 종료 코드 $rc (모듈 ${#replay_args[@]}개)"; }
   else
     # 루트 모듈과, 루트 이름 디렉터리 아래 모든 .lean 모듈(KLawC/Core/Arith.lean → KLawC.Core.Arith)
     mapfile -t replay_mods < <(cd "$dir" && find "${replay//.//}" -name '*.lean' | sed 's/\.lean$//; s#/#.#g' | sort)
     replay_args=("$replay" "${replay_mods[@]}")
     [ "${#replay_mods[@]}" -gt 0 ] || say "replay 할 모듈이 없음 (${replay//.//}/)"
+    if [ "$jobs" -gt 1 ] && [ "${#replay_args[@]}" -gt "$jobs" ] && \
+       lc_env=$(cd "$dir" && lake env sh -c 'printf "%s\n%s\n" "$(command -v leanchecker)" "$LEAN_PATH"' 2>/dev/null); then
+      lc_bin=$(printf '%s\n' "$lc_env" | sed -n '1p')
+      lc_path=$(printf '%s\n' "$lc_env" | sed -n '2p')
+      if [ -n "$lc_bin" ] && [ -x "$lc_bin" ] && [ -n "$lc_path" ]; then
+        total=${#replay_args[@]}
+        batch_sz=$(( (total + jobs - 1) / jobs ))
+        : > "$log.replay"
+        pids=()
+        b_logs=()
+        idx=0
+        b_idx=0
+        while [ "$idx" -lt "$total" ]; do
+          b_log="$log.replay.b$b_idx"
+          b_logs+=("$b_log")
+          (
+            cd "$dir" && LEAN_PATH="$lc_path" "$lc_bin" "${replay_args[@]:$idx:$batch_sz}" 2>&1
+          ) > "$b_log" &
+          pids+=($!)
+          idx=$((idx + batch_sz))
+          b_idx=$((b_idx + 1))
+        done
+        rc=0
+        for i in "${!pids[@]}"; do
+          if ! wait "${pids[$i]}"; then
+            rc=1
+          fi
+          cat "${b_logs[$i]}" >> "$log.replay"
+          rm -f "${b_logs[$i]}"
+        done
+        [ "$rc" -eq 0 ] || { tail -5 "$log.replay"; say "leanchecker ${replay_args[0]} … 종료 코드 $rc (모듈 ${#replay_args[@]}개, ${b_idx}배치)"; }
+      else
+        (cd "$dir" && lake env leanchecker "${replay_args[@]}" 2>&1) > "$log.replay"
+        rc=$?
+        [ "$rc" -eq 0 ] || { tail -5 "$log.replay"; say "leanchecker ${replay_args[0]} … 종료 코드 $rc (모듈 ${#replay_args[@]}개)"; }
+      fi
+    else
+      (cd "$dir" && lake env leanchecker "${replay_args[@]}" 2>&1) > "$log.replay"
+      rc=$?
+      [ "$rc" -eq 0 ] || { tail -5 "$log.replay"; say "leanchecker ${replay_args[0]} … 종료 코드 $rc (모듈 ${#replay_args[@]}개)"; }
+    fi
   fi
-  (cd "$dir" && lake env leanchecker "${replay_args[@]}" 2>&1) > "$log.replay"
-  rc=$?
-  [ "$rc" -eq 0 ] || { tail -5 "$log.replay"; say "leanchecker ${replay_args[0]} … 종료 코드 $rc (모듈 ${#replay_args[@]}개)"; }
 fi
 
 if [ "$bad" -ne 0 ]; then
   grep -E "^error|: error:|warning" -A4 "$log" | head -40
   exit 1
+fi
+
+if [ "$cache_enabled" = "1" ] && [ -d "$dir/.lake/build" ]; then
+  post_hash=$(compute_gate_manifest "$dir")
+  if [ -n "$post_hash" ]; then
+    mkdir -p "$cache_dir"
+    cp "$log" "$cache_dir/$post_hash.log"
+    if [ -f "$log.replay" ]; then
+      cp "$log.replay" "$cache_dir/$post_hash.replay"
+    fi
+    printf 'ok\n' > "$cache_dir/$post_hash.ok"
+    # Keep at most 4 recent cache entries per project
+    ls -1t "$cache_dir"/*.ok 2>/dev/null | tail -n +5 | while IFS= read -r old_ok; do
+      stem=${old_ok%.ok}
+      rm -f "$stem.ok" "$stem.log" "$stem.replay"
+    done
+  fi
 fi
 exit 0

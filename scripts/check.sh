@@ -22,6 +22,8 @@ case "$check_jobs" in
   1|2|3|4) ;;
   *) echo "FAIL: CHECK_JOBS 는 1~4 사이의 정수여야 합니다 (현재: $check_jobs)"; exit 2 ;;
 esac
+export CHECK_JOBS="$check_jobs"
+export LAKE_GATE_JOBS="$check_jobs"
 
 record_failure() {
   fail=1
@@ -468,7 +470,7 @@ phase_end
 
 phase_start "7. 시범판 빌드"
 pl="$tmp_root/pilot.log"
-(cd pilot && lake build > "$pl" 2>&1) || { tail -20 "$pl"; record_failure "pilot 빌드 종료 코드"; }
+(cd pilot && LEAN_NUM_THREADS="$check_jobs" lake build > "$pl" 2>&1) || { tail -20 "$pl"; record_failure "pilot 빌드 종료 코드"; }
 grep -q "Build completed successfully" "$pl" || record_failure "pilot 빌드 완료 줄 없음"
 if grep -nE "^error|declaration uses 'sorry'" "$pl"; then
   record_failure "pilot 오류·sorry"

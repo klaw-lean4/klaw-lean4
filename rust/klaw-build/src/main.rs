@@ -3426,38 +3426,187 @@ fn collect_lake_modules(lean_dir: &Path) -> (Vec<String>, Vec<String>) {
     (kernel_mods, gen_mods)
 }
 
+fn collect_files_with_ext(root: &Path, base: &Path, ext: &str, out: &mut Vec<(String, PathBuf)>) {
+    let Ok(rd) = fs::read_dir(root) else { return };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.is_dir() {
+            if p.file_name().and_then(|s| s.to_str()) == Some(".lake") {
+                continue;
+            }
+            collect_files_with_ext(&p, base, ext, out);
+        } else if p.extension().and_then(|s| s.to_str()) == Some(ext) {
+            if let Ok(rel) = p.strip_prefix(base) {
+                out.push((rel.to_string_lossy().replace('\\', "/"), p));
+            }
+        }
+    }
+}
+
+/// Lean 프로젝트의 설정·소스(`.lean`)와 빌드된 `.olean` 전체의 결정적 SHA-256 매니페스트를 계산한다.
+/// `.olean` 이 하나도 없으면 `None` 을 반환해 캐시 히트를 방지한다.
+fn compute_lean_manifest_hash(lean_dir: &Path) -> Option<String> {
+    let mut olean_files = Vec::new();
+    let olean_root = lean_dir.join(".lake/build/lib");
+    if olean_root.is_dir() {
+        collect_files_with_ext(&olean_root, lean_dir, "olean", &mut olean_files);
+    }
+    if olean_files.is_empty() {
+        return None;
+    }
+    olean_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut lean_files = Vec::new();
+    collect_files_with_ext(lean_dir, lean_dir, "lean", &mut lean_files);
+    lean_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut hasher = Sha256::new();
+    for cfg in ["lean-toolchain", "lakefile.toml", "lakefile.lean", "lake-manifest.json"] {
+        let p = lean_dir.join(cfg);
+        if let Ok(bytes) = fs::read(&p) {
+            hasher.update(b"CFG:");
+            hasher.update(cfg.as_bytes());
+            hasher.update(&(bytes.len() as u64).to_le_bytes());
+            hasher.update(&bytes);
+        }
+    }
+    for (rel, p) in &lean_files {
+        let bytes = fs::read(p).ok()?;
+        hasher.update(b"LEAN:");
+        hasher.update(rel.as_bytes());
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+    }
+    for (rel, p) in &olean_files {
+        let bytes = fs::read(p).ok()?;
+        hasher.update(b"OLEAN:");
+        hasher.update(rel.as_bytes());
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+    }
+    Some(format!("{:x}", hasher.finalize()))
+}
+
+/// `Checks/T00..T63` 등 생성 모듈을 `batch_size` 단위로 분할한다.
+fn partition_lake_batches(mods: &[String], batch_size: usize) -> Vec<Vec<String>> {
+    if mods.is_empty() {
+        return Vec::new();
+    }
+    let step = batch_size.max(1);
+    mods.chunks(step).map(|c| c.to_vec()).collect()
+}
+
+fn mod_olean_path(lean_dir: &Path, mod_name: &str) -> PathBuf {
+    let rel = format!("{}.olean", mod_name.replace('.', "/"));
+    lean_dir.join(".lake/build/lib/lean").join(rel)
+}
+
+fn max_kernel_olean_mtime(lean_dir: &Path, kernel_mods: &[String]) -> Option<std::time::SystemTime> {
+    let mut max_t: Option<std::time::SystemTime> = None;
+    for m in kernel_mods {
+        let p = mod_olean_path(lean_dir, m);
+        if let Ok(md) = fs::metadata(&p) {
+            if let Ok(mt) = md.modified() {
+                max_t = Some(match max_t {
+                    Some(cur) if cur >= mt => cur,
+                    _ => mt,
+                });
+            }
+        }
+    }
+    max_t
+}
+
+/// `.olean` 이 없거나 `.lean` 소스 / 커널 `.olean` 보다 오래된 모듈만 남긴다.
+fn filter_stale_lake_modules(
+    lean_dir: &Path,
+    mods: &[String],
+    kernel_mtime: Option<std::time::SystemTime>,
+) -> Vec<String> {
+    mods.iter()
+        .filter(|m| {
+            let src = lean_dir.join(format!("{}.lean", m.replace('.', "/")));
+            let olean = mod_olean_path(lean_dir, m);
+            let (Ok(src_md), Ok(ol_md)) = (fs::metadata(&src), fs::metadata(&olean)) else {
+                return true;
+            };
+            let (Ok(src_t), Ok(ol_t)) = (src_md.modified(), ol_md.modified()) else {
+                return true;
+            };
+            if src_t > ol_t {
+                return true;
+            }
+            if let Some(km) = kernel_mtime {
+                if km > ol_t {
+                    return true;
+                }
+            }
+            false
+        })
+        .cloned()
+        .collect()
+}
+
 fn run_lake_batched(lean_dir: &Path, lake_batch: usize, per_jobs: i64) -> i32 {
     let _ = reclaim_gpu_before_lake(None);
     if !lean_dir.is_dir() {
         return 0;
     }
+    let log_path = lean_dir.parent().map(|p| p.join("lake.log"));
+    let cache_dir = lean_dir.join(".lake");
+    let manifest_file = cache_dir.join("klaw_lake_manifest.sha256");
+    let cached_log_file = cache_dir.join("klaw_lake_ok.log");
+    let cache_enabled = std::env::var("KLAW_LAKE_CACHE").ok().as_deref() != Some("0");
+
+    if cache_enabled {
+        if let (Some(cur_hash), Ok(saved_hash)) = (
+            compute_lean_manifest_hash(lean_dir),
+            fs::read_to_string(&manifest_file),
+        ) {
+            if cur_hash == saved_hash.trim() && cached_log_file.is_file() {
+                if let (Some(lp), Ok(bytes)) = (log_path.as_deref(), fs::read(&cached_log_file)) {
+                    let _ = write_bytes(lp, &bytes);
+                }
+                return 0;
+            }
+        }
+    }
+
     let lake_exe = std::env::var("LAKE").unwrap_or_else(|_| "lake".into());
+    let lean_threads = per_jobs.max(1).to_string();
     let run_lake = |args: &[String]| -> i32 {
         Command::new(&lake_exe)
             .args(args)
             .env("KLAW_GPU", "off")
+            .env("LEAN_NUM_THREADS", &lean_threads)
             .current_dir(lean_dir)
             .status()
             .map(|s| s.code().unwrap_or(1))
             .unwrap_or(1)
     };
-    let run_lake_logged = |args: &[String], log_path: Option<&Path>| -> i32 {
+    let run_lake_logged = |args: &[String], log_path: Option<&Path>, cache_log: &Path| -> i32 {
         match Command::new(&lake_exe)
             .args(args)
             .env("KLAW_GPU", "off")
+            .env("LEAN_NUM_THREADS", &lean_threads)
             .current_dir(lean_dir)
             .output()
         {
             Ok(out) => {
                 let _ = std::io::stdout().write_all(&out.stdout);
                 let _ = std::io::stderr().write_all(&out.stderr);
+                let mut combined = Vec::with_capacity(out.stdout.len() + out.stderr.len());
+                combined.extend_from_slice(&out.stdout);
+                combined.extend_from_slice(&out.stderr);
                 if let Some(lp) = log_path {
-                    let mut combined = Vec::with_capacity(out.stdout.len() + out.stderr.len());
-                    combined.extend_from_slice(&out.stdout);
-                    combined.extend_from_slice(&out.stderr);
                     let _ = write_bytes(lp, &combined);
                 }
-                out.status.code().unwrap_or(1)
+                let rc = out.status.code().unwrap_or(1);
+                if rc == 0 {
+                    let _ = fs::create_dir_all(cache_log.parent().unwrap_or(lean_dir));
+                    let _ = write_bytes(cache_log, &combined);
+                }
+                rc
             }
             Err(_) => 1,
         }
@@ -3471,18 +3620,15 @@ fn run_lake_batched(lean_dir: &Path, lake_batch: usize, per_jobs: i64) -> i32 {
             args.extend(mods.iter().cloned());
             return run_lake(&args);
         }
-        let mut idx = 0usize;
-        while idx < mods.len() {
-            let limit = (lake_batch as i64).min(per_jobs.max(1)).max(1);
-            let take = kmem::grant_jobs(limit).max(1) as usize;
-            let end = (idx + take).min(mods.len());
+        let limit = (lake_batch as i64).min(per_jobs.max(1)).max(1);
+        let take = kmem::grant_jobs(limit).max(1) as usize;
+        for chunk in partition_lake_batches(mods, take) {
             let mut args = vec!["build".to_string()];
-            args.extend(mods[idx..end].iter().cloned());
+            args.extend(chunk);
             let rc = run_lake(&args);
             if rc != 0 {
                 return rc;
             }
-            idx = end;
         }
         0
     };
@@ -3492,13 +3638,21 @@ fn run_lake_batched(lean_dir: &Path, lake_batch: usize, per_jobs: i64) -> i32 {
         return rc;
     }
     if lake_batch > 0 {
-        let rc = run_mods(&gen_mods);
+        let km = max_kernel_olean_mtime(lean_dir, &kernel_mods);
+        let stale_gen = filter_stale_lake_modules(lean_dir, &gen_mods, km);
+        let rc = run_mods(&stale_gen);
         if rc != 0 {
             return rc;
         }
     }
-    let log_path = lean_dir.parent().map(|p| p.join("lake.log"));
-    run_lake_logged(&["build".to_string()], log_path.as_deref())
+    let final_rc = run_lake_logged(&["build".to_string()], log_path.as_deref(), &cached_log_file);
+    if final_rc == 0 && cache_enabled {
+        if let Some(post_hash) = compute_lean_manifest_hash(lean_dir) {
+            let _ = fs::create_dir_all(&cache_dir);
+            let _ = fs::write(&manifest_file, format!("{post_hash}\n"));
+        }
+    }
+    final_rc
 }
 
 struct DagTask {
@@ -5547,5 +5701,96 @@ mod tests {
         assert_eq!(heavy_concurrency_cap_with(12, 8, None, Some(16 * G)), 8);
         assert_eq!(heavy_concurrency_cap_with(12, 0, Some(6), Some(16 * G)), 6);
         assert_eq!(heavy_concurrency_cap_with(2, 0, None, Some(44 * G)), 2);
+    }
+
+    #[test]
+    fn lake_manifest_hash_tracks_lean_and_olean_changes() {
+        let dir = mk_temp_dir("lake_manifest_hash");
+        fs::create_dir_all(dir.join("KLawC/Checks")).unwrap();
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(dir.join("KLawC/Checks/T00.lean"), "theorem t0 : True := trivial\n").unwrap();
+
+        assert!(compute_lean_manifest_hash(&dir).is_none(), "no oleans -> None");
+
+        let olean_p = dir.join(".lake/build/lib/lean/KLawC/Checks/T00.olean");
+        fs::create_dir_all(olean_p.parent().unwrap()).unwrap();
+        fs::write(&olean_p, b"olean-v1").unwrap();
+
+        let h1 = compute_lean_manifest_hash(&dir).expect("hash with olean");
+        let h2 = compute_lean_manifest_hash(&dir).expect("deterministic hash");
+        assert_eq!(h1, h2);
+
+        fs::write(dir.join("KLawC/Checks/T00.lean"), "theorem t0 : 1 = 1 := rfl\n").unwrap();
+        let h3 = compute_lean_manifest_hash(&dir).expect("hash after lean edit");
+        assert_ne!(h1, h3);
+
+        fs::write(&olean_p, b"olean-v2").unwrap();
+        let h4 = compute_lean_manifest_hash(&dir).expect("hash after olean edit");
+        assert_ne!(h3, h4);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partition_lake_batches_splits_and_preserves_order() {
+        let mods: Vec<String> = (0..10).map(|i| format!("KLawC.Checks.T{i:02}")).collect();
+        let batches = partition_lake_batches(&mods, 4);
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0].len(), 4);
+        assert_eq!(batches[1].len(), 4);
+        assert_eq!(batches[2], vec!["KLawC.Checks.T08", "KLawC.Checks.T09"]);
+        assert!(partition_lake_batches(&[], 4).is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn run_lake_batched_skips_when_manifest_cache_hits() {
+        use std::os::unix::fs::PermissionsExt;
+        static LAKE_ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _g = LAKE_ENV_LOCK.lock().unwrap();
+        let root = mk_temp_dir("lake_cache_hit");
+        let lean_dir = root.join("lean");
+        fs::create_dir_all(lean_dir.join("KLawC/Checks")).unwrap();
+        fs::write(lean_dir.join("KLawC/Checks/T00.lean"), "theorem t0 : True := trivial\n").unwrap();
+        let olean_p = lean_dir.join(".lake/build/lib/lean/KLawC/Checks/T00.olean");
+        fs::create_dir_all(olean_p.parent().unwrap()).unwrap();
+        fs::write(&olean_p, b"olean-ok").unwrap();
+
+        let hash = compute_lean_manifest_hash(&lean_dir).unwrap();
+        fs::write(lean_dir.join(".lake/klaw_lake_manifest.sha256"), format!("{hash}\n")).unwrap();
+        fs::write(lean_dir.join(".lake/klaw_lake_ok.log"), b"Build completed successfully (cached)\n").unwrap();
+
+        let marker = root.join("lake_invoked");
+        let fake_lake = root.join("fake_lake.sh");
+        fs::write(
+            &fake_lake,
+            format!("#!/usr/bin/env bash\ntouch \"{}\"\nexit 42\n", marker.display()),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&fake_lake).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_lake, perms).unwrap();
+
+        let prev_lake = std::env::var_os("LAKE");
+        std::env::set_var("LAKE", &fake_lake);
+        let rc = run_lake_batched(&lean_dir, 4, 2);
+        assert_eq!(rc, 0, "cache hit must skip fake_lake");
+        assert!(!marker.exists(), "fake_lake should not be called on cache hit");
+        assert_eq!(
+            fs::read_to_string(root.join("lake.log")).unwrap(),
+            "Build completed successfully (cached)\n"
+        );
+
+        // Mutating .lean invalidates cache and triggers fake_lake (rc=42)
+        fs::write(lean_dir.join("KLawC/Checks/T00.lean"), "theorem t0 : 2 = 2 := rfl\n").unwrap();
+        let rc_miss = run_lake_batched(&lean_dir, 4, 2);
+        assert_eq!(rc_miss, 42);
+        assert!(marker.exists(), "fake_lake must be called on cache miss");
+
+        if let Some(v) = prev_lake {
+            std::env::set_var("LAKE", v);
+        } else {
+            std::env::remove_var("LAKE");
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }
