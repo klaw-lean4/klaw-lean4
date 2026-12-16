@@ -19,8 +19,10 @@ fi
 
 for i in $(seq 1 "$rounds"); do
   echo "BENCH528_RUN $i/$rounds"
-  cargo test --manifest-path rust/klaw-store/Cargo.toml --release bench_528 -- \
-    --ignored --nocapture --test-threads=1 2>/dev/null | grep -o 'BENCH528 {.*}'
-  cargo test --manifest-path ops/remote/Cargo.toml --release --test bench_528_cas bench_528 -- \
-    --ignored --nocapture --test-threads=1 2>/dev/null | grep -o 'BENCH528 {.*}'
+  log_store=$(cargo test --manifest-path rust/klaw-store/Cargo.toml --release bench_528 -- \
+    --ignored --nocapture --test-threads=1 2>/dev/null)
+  echo "$log_store" | grep -o 'BENCH528 {.*}' || true
+  log_remote=$(cargo test --manifest-path ops/remote/Cargo.toml --release --test bench_528_cas bench_528 -- \
+    --ignored --nocapture --test-threads=1 2>/dev/null)
+  echo "$log_remote" | grep -o 'BENCH528 {.*}' || true
 done

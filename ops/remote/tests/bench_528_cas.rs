@@ -103,6 +103,7 @@ fn bench_528_cas_pack_verify_unpack() {
         unpack_result_bytes(&archive, &dst).unwrap();
         unpack_samples.push(started.elapsed());
         assert_eq!(std::fs::read_dir(&dst).unwrap().count(), files);
+        let _ = std::fs::remove_dir_all(&dst);
     }
 
     let (pack_p50, pack_p95, pack_p99) = summarize_us(&mut pack_samples);

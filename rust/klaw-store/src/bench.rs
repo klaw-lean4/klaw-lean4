@@ -231,6 +231,7 @@ fn bench_528_search_index_open_search() {
         offset += line.len() as u64;
     }
     norms_file.sync_all().unwrap();
+    drop(norms_file);
     let (idx_name, _sha) = builder.write_to_store(&dir, "bench528").unwrap();
     let idx_path = dir.join(idx_name);
     let idx_bytes = std::fs::metadata(&idx_path).unwrap().len();
