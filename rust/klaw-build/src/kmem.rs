@@ -58,7 +58,7 @@ pub fn cgroup_dir() -> Option<PathBuf> {
 pub fn cgroup_limit() -> Option<u64> {
     let mut d = cgroup_dir()?;
     let mut best: Option<u64> = None;
-    while d.starts_with("/sys/fs/cgroup") && d.as_os_str().len() > "/sys/fs/cgroup".len() {
+    while d.starts_with("/sys/fs/cgroup") && d != std::path::Path::new("/sys/fs/cgroup") {
         if let Some(v) = read_int(&d.join("memory.max")) {
             best = Some(best.map_or(v, |b| b.min(v)));
         }
@@ -267,7 +267,7 @@ pub fn cgroup_used() -> u64 {
 pub fn cgroup_headroom_bytes() -> Option<u64> {
     let mut d = cgroup_dir()?;
     let mut tightest: Option<u64> = None;
-    while d.starts_with("/sys/fs/cgroup") && d.as_os_str().len() > "/sys/fs/cgroup".len() {
+    while d.starts_with("/sys/fs/cgroup") && d != std::path::Path::new("/sys/fs/cgroup") {
         if let Some(limit) = read_int(&d.join("memory.max")) {
             let used = cgroup_stat_used(&d).unwrap_or_else(|| cgroup_used());
             let rem = limit.saturating_sub(used);

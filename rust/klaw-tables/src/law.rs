@@ -223,10 +223,10 @@ fn is_unescaped_quote(bytes: &[u8], idx: usize) -> bool {
 /// 수백만 개의 빈 `Article`/`Para`/`Item`/`Sub` 구조체를 역직렬화하지 않고 헤더만 남길 수 있다 (#576).
 fn has_non_empty_text_field(line: &str) -> bool {
     let b = line.as_bytes();
-    for needle in [b"\"text\"".as_slice(), b"\"plain_text\"".as_slice()] {
+    for needle in ["\"text\"", "\"plain_text\""] {
         let mut pos = 0usize;
         while pos + needle.len() < b.len() {
-            let Some(rel) = line[pos..].find(std::str::from_utf8(needle).unwrap()) else {
+            let Some(rel) = line[pos..].find(needle) else {
                 break;
             };
             let idx = pos + rel;

@@ -1964,7 +1964,7 @@ fn tables_mem_concurrency_cap(
     const MIN_PROC_MEM: u64 = 256 * (1 << 20);
     // 통합 패스에서도 비문맥 본문·별표·중간 산출물을 감안해 입력 크기의 4배(최소 256 MiB) 여유를 프로세스당 요구한다.
     let est_per_proc = laws_bytes.saturating_mul(4).max(MIN_PROC_MEM);
-    ((avail / est_per_proc) as usize).clamp(1, mc)
+    ((avail / est_per_proc).min(mc as u64) as usize).max(1)
 }
 
 fn stage_tables_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
