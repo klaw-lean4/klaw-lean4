@@ -9,7 +9,7 @@
 //! (같은 해소 쌍이 여러 갈래에 들면 뒤의 줄이 덮는다. 키 자리는 처음 넣은 자리 그대로: 파이썬과 같다).
 
 use crate::pyval::{divmod1000, json_str, py_cmp, py_eq, V, R};
-use crate::{for_lines, lean_doc, prune_stale_lean, write_if_changed};
+use crate::{for_lines, lean_doc, lean_doc_text, nat_text, prune_stale_lean, write_if_changed};
 use regex::Regex;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -109,6 +109,26 @@ fn tf(b: bool) -> &'static str {
     }
 }
 
+/// Lean `Int` 리터럴: 선택적 `-` 부호와 10진 정수 글자만 허용한다.
+fn int_lit_text(v: &V, what: &str) -> R<String> {
+    let t = match v {
+        V::Int(s) | V::Str(s) => s.clone(),
+        _ => return Err(format!("TypeError: {} 는 Int 정수가 아니다 ({})", what, v.type_name())),
+    };
+    let digits = t.strip_prefix('-').unwrap_or(&t);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("ValueError: {} 는 10진 정수가 아니다: {:?}", what, t));
+    }
+    Ok(t)
+}
+
+fn addr_text(v: &V) -> R<&str> {
+    match v {
+        V::Str(s) if matches!(s.as_str(), "resident" | "benef" | "official" | "other" | "thing") => Ok(s.as_str()),
+        _ => Err(format!("ValueError: 주소 구분이 아니다: {}", v.to_py_str())),
+    }
+}
+
 fn list_repr<T: std::fmt::Display>(xs: impl IntoIterator<Item = T>) -> String {
     let v: Vec<String> = xs.into_iter().map(|x| x.to_string()).collect();
     format!("[{}]", v.join(", "))
@@ -123,7 +143,7 @@ fn ksem_label(r: &V) -> R<String> {
     }
     if let Some(p) = r.get("para") {
         if p.truthy() {
-            out.push_str(&format!(" 제{}항", s(p)));
+            out.push_str(&format!(" 제{}항", nat_text(p, "para")?));
         }
     }
     if let Some(it) = r.get("item") {
@@ -319,9 +339,17 @@ fn r_conflict(ctx: &mut Ctx, k: usize, c: &V, md: &str, i: usize) -> R<Vec<Strin
     let mut l = vec![
         format!(
             "/-- [{}·{}·{}] 주체 '{}', 행위 '{}'\n  A: 「{}」 {}: {}\n  B: 「{}」 {}: {} -/",
-            s(c.at("grade")?), s(c.at("kind")?), s(c.at("scope")?), doc(c, "subj")?, doc(c, "act")?,
-            doc(a, "law_name")?, ksem_label(a)?, doc_cut(a, "text", 200)?,
-            doc(b, "law_name")?, ksem_label(b)?, doc_cut(b, "text", 200)?
+            lean_doc_text(&s(c.at("grade")?)),
+            lean_doc_text(&s(c.at("kind")?)),
+            lean_doc_text(&s(c.at("scope")?)),
+            doc(c, "subj")?,
+            doc(c, "act")?,
+            doc(a, "law_name")?,
+            ksem_label(a)?,
+            doc_cut(a, "text", 200)?,
+            doc(b, "law_name")?,
+            ksem_label(b)?,
+            doc_cut(b, "text", 200)?
         ),
         format!("def c{}a : Norm := {}", k, ctx.norm_lit(a, act)?),
         format!("def c{}b : Norm := {}", k, ctx.norm_lit(b, act)?),
@@ -435,11 +463,12 @@ fn r_cert(ctx: &mut Ctx, k: usize, cert: &V, t: &CertOk) -> R<Vec<String>> {
     Ok(head)
 }
 
-/// `Fraction(*xs)`: (분자, 분모), 분모 0 은 ZeroDivisionError
+/// `Fraction(*xs)`: (분자, 분모), 분모 0 은 ZeroDivisionError.
+/// 빈 목록 `[]` 는 수치 경계가 아니므로 0으로 읽지 않고 거부한다.
 fn frac(v: &V) -> R<(i128, i128)> {
     let xs = v.as_list()?;
     let (n, d) = match xs.len() {
-        0 => (0, 1),
+        0 => return Err("ValueError: 빈 수치 경계(Fraction() 인자 없음)는 받지 않는다".into()),
         1 => (i128_of(&xs[0])?, 1),
         2 => (i128_of(&xs[0])?, i128_of(&xs[1])?),
         n => return Err(format!("TypeError: Fraction() takes at most 2 arguments ({} given)", n)),
@@ -475,12 +504,20 @@ fn scale1(n: i128, d: i128, l: i128) -> R<i128> {
 
 fn r_qty(ctx: &mut Ctx, k: usize, c: &V, md: &str, i: usize) -> R<Vec<String>> {
     let (a, b) = (c.at("a")?, c.at("b")?);
-    let mut dens = vec![i128_of(idx(a.at("lo")?, 1)?)?, i128_of(idx(b.at("lo")?, 1)?)?];
-    for q in [a, b] {
-        let h = q.at("hi")?;
-        if h.truthy() {
-            dens.push(i128_of(idx(h, 1)?)?);
+    // 상한은 null(없음) 또는 수치 경계다. [] 같은 빈 목록은 null 과 달리 거부한다.
+    let hi_of = |q: &V| -> R<Option<(i128, i128)>> {
+        match q.at("hi")? {
+            V::Null => Ok(None),
+            h => Ok(Some(frac(h)?)),
         }
+    };
+    let (alo_f, ahi_f, blo_f, bhi_f) = (frac(a.at("lo")?)?, hi_of(a)?, frac(b.at("lo")?)?, hi_of(b)?);
+    let mut dens = vec![alo_f.1, blo_f.1];
+    if let Some((_, d)) = ahi_f {
+        dens.push(d);
+    }
+    if let Some((_, d)) = bhi_f {
+        dens.push(d);
     }
     // math.lcm: 절댓값, 0 이 있으면 0
     let mut l: i128 = 1;
@@ -492,19 +529,15 @@ fn r_qty(ctx: &mut Ctx, k: usize, c: &V, md: &str, i: usize) -> R<Vec<String>> {
         let g = gcd(l, *d);
         l = (l / g).checked_mul(d.abs()).ok_or("OverflowError: i128")?;
     }
-    let scale = |q: &V| -> R<(i128, Option<i128>)> {
-        let (n, d) = frac(q.at("lo")?)?;
-        let lo = scale1(n, d, l)?;
-        let h = q.at("hi")?;
-        let hi = if matches!(h, V::Null) {
-            None
-        } else {
-            let (n, d) = frac(h)?;
-            Some(scale1(n, d, l)?)
+    let scale = |lo_f: (i128, i128), hi_f: Option<(i128, i128)>| -> R<(i128, Option<i128>)> {
+        let lo = scale1(lo_f.0, lo_f.1, l)?;
+        let hi = match hi_f {
+            Some((n, d)) => Some(scale1(n, d, l)?),
+            None => None,
         };
         Ok((lo, hi))
     };
-    let ((alo, ahi), (blo, bhi)) = (scale(a)?, scale(b)?);
+    let ((alo, ahi), (blo, bhi)) = (scale(alo_f, ahi_f)?, scale(blo_f, bhi_f)?);
     // KLawC.Core.Arith.Iv 는 Nat 경계이므로 음수 경계가 있으면 두 구간을 같은 양만큼 평행이동한다 (#535).
     // (A + shift) ∩ (B + shift) = ∅ ⇔ A ∩ B = ∅ 이므로 부동성 증명은 완전히 동치다.
     let mut min_bound = alo.min(blo);
@@ -534,7 +567,11 @@ fn r_qty(ctx: &mut Ctx, k: usize, c: &V, md: &str, i: usize) -> R<Vec<String>> {
     Ok(vec![
         format!(
             "/-- [{}·수치 불일치·{} (×{}{})] 주체 '{}'\n  A: 「{}」 {}: {}\n  B: 「{}」 {}: {} -/",
-            s(c.at("grade")?), s(c.at("unit")?), l, shift_note, doc(c, "subj")?,
+            lean_doc_text(&s(c.at("grade")?)),
+            lean_doc_text(&s(c.at("unit")?)),
+            l,
+            shift_note,
+            doc(c, "subj")?,
             doc(a, "law_name")?, ksem_label(a)?, doc_cut(a, "text", 200)?,
             doc(b, "law_name")?, ksem_label(b)?, doc_cut(b, "text", 200)?
         ),
@@ -545,10 +582,10 @@ fn r_qty(ctx: &mut Ctx, k: usize, c: &V, md: &str, i: usize) -> R<Vec<String>> {
 }
 
 fn r_typing(ctx: &mut Ctx, k: usize, t: &V, md: &str, i: usize) -> R<Vec<String>> {
-    let lv = s(t.at("level")?);
+    let lv = nat_text(t.at("level")?, "level")?;
     if let Some(loc) = t.get("local").filter(|v| v.truthy()) {
         let b = |v: &V| if v.truthy() { "true" } else { "false" };
-        let addr = s(loc.at("addr")?);
+        let addr = addr_text(loc.at("addr")?)?;
         let all_r = loc.at("all_readings")?.truthy();
         let purp = loc.at("purpose_basis")?.truthy();
         let hort = loc.at("hortatory")?.truthy();
@@ -588,7 +625,11 @@ fn r_typing(ctx: &mut Ctx, k: usize, t: &V, md: &str, i: usize) -> R<Vec<String>
     Ok(vec![
         format!(
             "/-- [M·법률유보 타입 오류 후보] 「{}」 {} (위계 {}): 상위법 인용 없이 {}\n  {} -/",
-            doc(t, "law_name")?, ksem_label(t)?, lv, s(t.at("mod")?), doc_cut(t, "text", 200)?
+            doc(t, "law_name")?,
+            ksem_label(t)?,
+            lv,
+            lean_doc_text(&s(t.at("mod")?)),
+            doc_cut(t, "text", 200)?
         ),
         format!("def t{} : Clause := ⟨{}, {}, false⟩", k, lv, mod_lit(t)?),
         format!("theorem t{k}_illtyped : wellTyped t{k} = false := by decide\n"),
@@ -671,7 +712,12 @@ fn r_restrict(ctx: &mut Ctx, k: usize, r: &V, md: &str, i: usize) -> R<Vec<Strin
     Ok(vec![
         format!(
             "/-- [공존·한정어] 「{}」 {}: {}\n  「{}」 {}: {}\n  금지 쪽에만 있는 한정어를 만족하지 않는 이행이 의무·허용을 지키면서 금지를 피한다. -/",
-            doc(a, "law")?, s(a.at("art")?), doc_cut(a, "text", 200)?, doc(b, "law")?, s(b.at("art")?), doc_cut(b, "text", 200)?
+            doc(a, "law")?,
+            lean_doc_text(&s(a.at("art")?)),
+            doc_cut(a, "text", 200)?,
+            doc(b, "law")?,
+            lean_doc_text(&s(b.at("art")?)),
+            doc_cut(b, "text", 200)?
         ),
         format!("theorem r{k}_coexist : ∃ w : Nat → Bool, KLawC.Restrict.meets w [{qa}] = true ∧ KLawC.Restrict.meets w [{qb}] = false :=\n  KLawC.Restrict.coexist _ _ (by decide)\n"),
     ])
@@ -679,18 +725,35 @@ fn r_restrict(ctx: &mut Ctx, k: usize, r: &V, md: &str, i: usize) -> R<Vec<Strin
 
 fn r_window(ctx: &mut Ctx, k: usize, r: &V, md: &str, i: usize) -> R<Vec<String>> {
     let (w, a, b) = (r.at("win")?, r.at("a")?, r.at("b")?);
-    let opt = |h: &V| if matches!(h, V::Null) { "none".to_string() } else { format!("(some {})", s(h)) };
+    let opt = |h: &V| -> R<String> {
+        if matches!(h, V::Null) {
+            Ok("none".to_string())
+        } else {
+            Ok(format!("(some {})", nat_text(h, "win.bound")?))
+        }
+    };
     ctx.mutate("res_pairs", i, &[("lean", &format!("KLawC.Checks.{}.w{}_window", md, k))])?;
-    let (wa, wb, t) = (w.at("wa")?, w.at("wb")?, s(w.at("t")?));
+    let (wa, wb) = (w.at("wa")?, w.at("wb")?);
+    let t = nat_text(w.at("t")?, "win.t")?;
+    let (wa0, wa1) = (nat_text(idx(wa, 0)?, "win.wa")?, opt(idx(wa, 1)?)?);
+    let (wb0, wb1) = (nat_text(idx(wb, 0)?, "win.wb")?, opt(idx(wb, 1)?)?);
     Ok(vec![
         format!(
             "/-- [공존·구간] 「{}」 {}: {}\n  「{}」 {}: {}\n  {} 의 구간 안이면서 {} 의 구간 밖인 값 {} ({})으로 이행하면 둘 다 지킨다. -/",
-            doc(a, "law")?, s(a.at("art")?), doc_cut(a, "text", 200)?, doc(b, "law")?, s(b.at("art")?), doc_cut(b, "text", 200)?,
-            doc(w, "pos")?, doc(w, "neg")?, t, s(w.at("kind")?)
+            doc(a, "law")?,
+            lean_doc_text(&s(a.at("art")?)),
+            doc_cut(a, "text", 200)?,
+            doc(b, "law")?,
+            lean_doc_text(&s(b.at("art")?)),
+            doc_cut(b, "text", 200)?,
+            doc(w, "pos")?,
+            doc(w, "neg")?,
+            t,
+            lean_doc_text(&s(w.at("kind")?))
         ),
         format!(
             "theorem w{k}_window : KLawC.Restrict.inW {} {} {t} = true ∧ KLawC.Restrict.inW {} {} {t} = false := by decide\n",
-            s(idx(wa, 0)?), opt(idx(wa, 1)?), s(idx(wb, 0)?), opt(idx(wb, 1)?)
+            wa0, wa1, wb0, wb1
         ),
     ])
 }
@@ -740,7 +803,7 @@ fn fine_auths(f: &V) -> R<String> {
     for c in auth_list(f)?.as_list()? {
         o.push(match consts.get(&c.key()?) {
             Some(n) => n.to_string(),
-            None => s(c),
+            None => nat_text(c, "fine.auth")?,
         });
     }
     Ok(format!("[{}]", o.join(", ")))
@@ -756,12 +819,20 @@ fn auth_list(f: &V) -> R<V> {
 
 fn r_over(ctx: &mut Ctx, k: usize, f: &V, md: &str, i: usize) -> R<Vec<String>> {
     ctx.mutate("fines", i, &[("lean", &format!("KLawC.Checks.{}.p{}_over", md, k))])?;
-    let unit = f.get("unit").map_or("원".to_string(), s);
-    let amount = s(f.at("amount")?);
+    let unit = lean_doc_text(&f.get("unit").map_or("원".to_string(), s));
+    let amount = nat_text(f.at("amount")?, "amount")?;
+    let auth_doc = lean_doc_text(&s(&auth_list(f)?));
     Ok(vec![
         format!(
             "/-- [C·과태료 상한 초과] 「{}」 {}: {}{}, 근거 상한 {}{} ({})\n  {} -/",
-            doc(f, "law_name")?, ksem_label(f)?, amount, unit, s(&auth_list(f)?), unit, s(f.at("src")?), doc_cut(f, "text", 200)?
+            doc(f, "law_name")?,
+            ksem_label(f)?,
+            amount,
+            unit,
+            auth_doc,
+            unit,
+            lean_doc_text(&s(f.at("src")?)),
+            doc_cut(f, "text", 200)?
         ),
         format!("def p{} : FineA := ⟨{}, {}, {}⟩", k, amount, fine_auths(f)?, k),
         format!("theorem p{k}_over : p{k}.auths ≠ [] ∧ ∀ c ∈ p{k}.auths, c < p{k}.amount :=\n  ⟨by decide +kernel, FineA.over _ (by decide +kernel)⟩\n"),
@@ -773,13 +844,18 @@ fn r_farkas(ctx: &mut Ctx, k: usize, f: &V, md: &str, i: usize) -> R<Vec<String>
     let mut cs = Vec::new();
     for c in f.at("lin")?.as_list()? {
         let (a, b) = pair(c)?;
-        let xs: Vec<String> = a.as_list()?.iter().map(s).collect();
-        cs.push(format!("⟨[{}], {}⟩", xs.join(", "), s(b)));
+        let xs: Vec<String> = a.as_list()?.iter().map(|x| int_lit_text(x, "lin.a")).collect::<R<_>>()?;
+        cs.push(format!("⟨[{}], {}⟩", xs.join(", "), int_lit_text(b, "lin.b")?));
     }
-    let ls: Vec<String> = f.at("lam")?.as_list()?.iter().map(s).collect();
+    let ls: Vec<String> = f.at("lam")?.as_list()?.iter().map(|x| nat_text(x, "lam")).collect::<R<_>>()?;
     let mut lines = Vec::new();
     for c in f.at("constraints")?.as_list()? {
-        lines.push(format!("  「{}」 {}: {}", doc(c, "law")?, s(c.at("art")?), doc_cut(c, "text", 120)?));
+        lines.push(format!(
+            "  「{}」 {}: {}",
+            doc(c, "law")?,
+            lean_doc_text(&s(c.at("art")?)),
+            doc_cut(c, "text", 120)?
+        ));
     }
     let docs = format!("[C·기한 모순] 같은 법령 가족의 기한 제약이 함께 성립할 수 없다 (Farkas 인증서)\n{}", lines.join("\n"));
     Ok(vec![format!(
@@ -900,7 +976,7 @@ pub fn emit_checks(input: &Path, out: &Path, mutations: Option<&Path>) -> R<Chec
             if o == Ordering::Greater {
                 return Ok(());
             }
-            cur.push(format!("⟨{}, {}, {}⟩", s(f.at("amount")?), fine_auths(&f)?, k));
+            cur.push(format!("⟨{}, {}, {}⟩", nat_text(f.at("amount")?, "amount")?, fine_auths(&f)?, k));
             k += 1;
             if cur.len() == CHUNK {
                 flush_w(&mut ctx, k - CHUNK, &mut cur)?;
@@ -1043,6 +1119,71 @@ mod tests {
         assert!(out_shards.is_empty(), "생성 모듈 0개일 때 빈 S000 샤드를 만들면 안 됨");
         assert!(!shards_dir.join("S000.lean").exists(), "잔존 S000.lean 은 정리되어야 함");
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn renderers_reject_string_injection_in_code_fields() {
+        let mut ctx = Ctx {
+            checks_dir: PathBuf::new(),
+            atoms: Sym::default(),
+            acts: Sym::default(),
+            fit: fit_rx(),
+            mutw: None,
+            mods: Vec::new(),
+            keep: HashSet::new(),
+            written: 0,
+            unchanged: 0,
+        };
+        let typing = crate::pyval::parse_json(
+            r#"{"level":"1 ∨ True","mod":"OBL","law_name":"시험법","art":1000,"text":"T"}"#,
+        )
+        .unwrap();
+        assert!(r_typing(&mut ctx, 0, &typing, "T00", 0).is_err());
+
+        let window = crate::pyval::parse_json(
+            r#"{"win":{"wa":[0,null],"wb":[10,20],"t":"5 ∨ True","pos":"a","neg":"b","kind":"k"},"a":{"law":"가","art":"제1조","text":"A"},"b":{"law":"나","art":"제2조","text":"B"}}"#,
+        )
+        .unwrap();
+        assert!(r_window(&mut ctx, 0, &window, "W00", 0).is_err());
+
+        let farkas = crate::pyval::parse_json(
+            r#"{"lin":[[[1,0],0]],"lam":["1 ∨ True"],"constraints":[{"law":"가","art":"제1조","text":"T"}]}"#,
+        )
+        .unwrap();
+        assert!(r_farkas(&mut ctx, 0, &farkas, "Z00", 0).is_err());
+
+        let over = crate::pyval::parse_json(
+            r#"{"amount":"100 ∨ True","cap":10,"unit":"원","law_name":"시험법","art":1000,"text":"T","src":"s"}"#,
+        )
+        .unwrap();
+        assert!(r_over(&mut ctx, 0, &over, "P00", 0).is_err());
+    }
+    #[test]
+    fn r_qty_rejects_empty_bounds_instead_of_zero() {
+        let mut ctx = Ctx {
+            checks_dir: PathBuf::new(),
+            atoms: Sym::default(),
+            acts: Sym::default(),
+            fit: fit_rx(),
+            mutw: None,
+            mods: Vec::new(),
+            keep: HashSet::new(),
+            written: 0,
+            unchanged: 0,
+        };
+        for bad in [
+            r#"{"grade":"B","unit":"person","subj":"위원","a":{"law_name":"갑법","art":1000,"para":1,"text":"A","lo":[0,1],"hi":[],"lo_open":false,"hi_open":false},"b":{"law_name":"을법","art":2000,"para":1,"text":"B","lo":[1,1],"hi":[2,1],"lo_open":false,"hi_open":false}}"#,
+            r#"{"grade":"B","unit":"person","subj":"위원","a":{"law_name":"갑법","art":1000,"para":1,"text":"A","lo":[],"hi":null,"lo_open":false,"hi_open":false},"b":{"law_name":"을법","art":2000,"para":1,"text":"B","lo":[1,1],"hi":[2,1],"lo_open":false,"hi_open":false}}"#,
+        ] {
+            let c = crate::pyval::parse_json(bad).unwrap();
+            assert!(r_qty(&mut ctx, 0, &c, "Q00", 0).is_err(), "빈 경계를 받아들이면 안 된다: {bad}");
+        }
+        // hi 가 null 인 진짜 ‘상한 없음’은 계속 허용한다.
+        let ok = crate::pyval::parse_json(
+            r#"{"grade":"B","unit":"person","subj":"위원","a":{"law_name":"갑법","art":1000,"para":1,"text":"A","lo":[0,1],"hi":null,"lo_open":false,"hi_open":false},"b":{"law_name":"을법","art":2000,"para":1,"text":"B","lo":[1,1],"hi":[2,1],"lo_open":false,"hi_open":false}}"#,
+        )
+        .unwrap();
+        let lines = r_qty(&mut ctx, 0, &ok, "C00", 0).unwrap();
+        assert!(lines.join("\n").contains("def q0a : Iv := ⟨0, none, false, false⟩"));
     }
     #[test]
     fn r_qty_shifts_negative_bounds_to_nat() {

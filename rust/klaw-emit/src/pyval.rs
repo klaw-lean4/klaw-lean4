@@ -451,73 +451,188 @@ impl<'a> P<'a> {
             _ => self.number(),
         }
     }
-    /// 값 하나를 만들지 않고 건너뛴다(문자열 안의 괄호·따옴표 이스케이프만 신경 쓴다).
+    /// 값 하나를 만들지 않고 건너뛴다. 구조·문자열·숫자 문법은 정상 값과 똑같이 검사한다.
     fn skip_val(&mut self) -> R<()> {
-        let mut depth = 0usize;
-        loop {
-            let c = *self.b.get(self.i).ok_or_else(|| "json: eof in skipped value".to_string())?;
-            match c {
-                b'"' => {
+        self.ws();
+        if self.i >= self.b.len() {
+            return self.err("eof");
+        }
+        match self.b[self.i] {
+            b'{' => {
+                self.i += 1;
+                self.ws();
+                if self.b.get(self.i) == Some(&b'}') {
                     self.i += 1;
-                    loop {
-                        match self.b.get(self.i) {
-                            None => return self.err("unterminated string"),
-                            Some(b'\\') => self.i += 2,
-                            Some(b'"') => {
-                                self.i += 1;
-                                break;
-                            }
-                            _ => self.i += 1,
+                    return Ok(());
+                }
+                loop {
+                    self.ws();
+                    self.skip_string()?;
+                    self.ws();
+                    if self.b.get(self.i) != Some(&b':') {
+                        return self.err("colon");
+                    }
+                    self.i += 1;
+                    self.skip_val()?;
+                    self.ws();
+                    match self.b.get(self.i) {
+                        Some(b',') => self.i += 1,
+                        Some(b'}') => {
+                            self.i += 1;
+                            return Ok(());
                         }
+                        _ => return self.err("object"),
                     }
                 }
-                b'{' | b'[' => {
-                    depth += 1;
-                    self.i += 1;
-                }
-                b'}' | b']' => {
-                    if depth == 0 {
-                        return Ok(());
-                    }
-                    depth -= 1;
-                    self.i += 1;
-                }
-                b',' if depth == 0 => return Ok(()),
-                _ => self.i += 1,
             }
-            if depth == 0 && matches!(self.b.get(self.i), Some(b',') | Some(b'}') | Some(b']') | None) {
-                return Ok(());
+            b'[' => {
+                self.i += 1;
+                self.ws();
+                if self.b.get(self.i) == Some(&b']') {
+                    self.i += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.skip_val()?;
+                    self.ws();
+                    match self.b.get(self.i) {
+                        Some(b',') => self.i += 1,
+                        Some(b']') => {
+                            self.i += 1;
+                            return Ok(());
+                        }
+                        _ => return self.err("array"),
+                    }
+                }
+            }
+            b'"' => self.skip_string(),
+            b'n' => self.skip_lit("null"),
+            b't' => self.skip_lit("true"),
+            b'f' => self.skip_lit("false"),
+            b'N' => self.skip_lit("NaN"),
+            b'I' => self.skip_lit("Infinity"),
+            _ => {
+                self.scan_number()?;
+                Ok(())
             }
         }
     }
-    fn number(&mut self) -> R<V> {
+    fn skip_lit(&mut self, w: &str) -> R<()> {
+        if self.s[self.i..].starts_with(w) {
+            self.i += w.len();
+            Ok(())
+        } else {
+            self.err("bad literal")
+        }
+    }
+    /// 건너뛸 문자열: 이스케이프·제어문자 문법만 검사하고 만들지 않는다.
+    fn skip_string(&mut self) -> R<()> {
+        if self.b.get(self.i) != Some(&b'"') {
+            return self.err("string");
+        }
+        self.i += 1;
+        loop {
+            let c = *self.b.get(self.i).ok_or_else(|| "json: unterminated string".to_string())?;
+            match c {
+                b'"' => {
+                    self.i += 1;
+                    return Ok(());
+                }
+                b'\\' => {
+                    self.i += 1;
+                    let e = *self.b.get(self.i).ok_or_else(|| "json: escape".to_string())?;
+                    self.i += 1;
+                    match e {
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                        b'u' => {
+                            self.hex4()?;
+                        }
+                        _ => return self.err("escape"),
+                    }
+                }
+                c if c < 0x20 => return self.err("control character in string"),
+                _ => self.i += 1,
+            }
+        }
+    }
+    /// JSON 수 문법을 검사한다: `-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?` 또는 `-Infinity`.
+    /// 돌려주는 것은 (시작 위치, 실수인가). 끝은 반드시 구분자나 끝이어야 한다.
+    fn scan_number(&mut self) -> R<(usize, bool)> {
         let st = self.i;
         if self.s[self.i..].starts_with("-Infinity") {
             self.i += 9;
-            return Ok(V::Float("-Infinity".into()));
+            return Ok((st, true));
         }
-        let mut float = false;
-        while self.i < self.b.len() {
-            match self.b[self.i] {
-                b'0'..=b'9' | b'-' | b'+' => {}
-                b'.' | b'e' | b'E' => float = true,
-                _ => break,
-            }
+        let b = self.b;
+        if self.i < b.len() && b[self.i] == b'-' {
             self.i += 1;
         }
-        let t = &self.s[st..self.i];
-        if t.is_empty() || t == "-" {
+        if self.i >= b.len() {
             return self.err("number");
         }
-        if float {
+        match b[self.i] {
+            b'0' => {
+                self.i += 1;
+                if self.i < b.len() && b[self.i].is_ascii_digit() {
+                    return self.err("number leading zero");
+                }
+            }
+            b'1'..=b'9' => {
+                self.i += 1;
+                while self.i < b.len() && b[self.i].is_ascii_digit() {
+                    self.i += 1;
+                }
+            }
+            _ => return self.err("number"),
+        }
+        let mut is_float = false;
+        if self.i < b.len() && b[self.i] == b'.' {
+            is_float = true;
+            self.i += 1;
+            let ds = self.i;
+            while self.i < b.len() && b[self.i].is_ascii_digit() {
+                self.i += 1;
+            }
+            if self.i == ds {
+                return self.err("number fraction");
+            }
+        }
+        if self.i < b.len() && matches!(b[self.i], b'e' | b'E') {
+            is_float = true;
+            self.i += 1;
+            if self.i < b.len() && matches!(b[self.i], b'+' | b'-') {
+                self.i += 1;
+            }
+            let ds = self.i;
+            while self.i < b.len() && b[self.i].is_ascii_digit() {
+                self.i += 1;
+            }
+            if self.i == ds {
+                return self.err("number exponent");
+            }
+        }
+        if self.i < b.len() && !matches!(b[self.i], b' ' | b'\t' | b'\n' | b'\r' | b',' | b']' | b'}') {
+            return self.err("number trailing");
+        }
+        Ok((st, is_float))
+    }
+    fn number(&mut self) -> R<V> {
+        let (st, is_float) = self.scan_number()?;
+        let t = &self.s[st..self.i];
+        if is_float {
             Ok(V::Float(t.to_string()))
+        } else if t == "-0" {
+            // 파이썬 json 은 -0 을 정수 0으로 읽는다.
+            Ok(V::Int("0".into()))
         } else {
-            // 파이썬 json 이 쓴 정수는 이미 정규형이다. 혹시 모를 "-0" 만 맞춘다.
-            Ok(V::Int(if t == "-0" { "0".into() } else { t.to_string() }))
+            Ok(V::Int(t.to_string()))
         }
     }
     fn hex4(&mut self) -> R<u32> {
         let h = self.s.get(self.i..self.i + 4).ok_or_else(|| "json: \\u".to_string())?;
+        if !h.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err("json: \\u".to_string());
+        }
         self.i += 4;
         u32::from_str_radix(h, 16).map_err(|_| "json: \\u".to_string())
     }
@@ -527,6 +642,9 @@ impl<'a> P<'a> {
         loop {
             let st = self.i;
             while self.i < self.b.len() && self.b[self.i] != b'"' && self.b[self.i] != b'\\' {
+                if self.b[self.i] < 0x20 {
+                    return self.err("control character in string");
+                }
                 self.i += 1;
             }
             out.push_str(&self.s[st..self.i]);
@@ -588,5 +706,38 @@ mod tests {
         assert_eq!(int_cmp("-5", "3"), Ordering::Less);
         assert_eq!(int_cmp("-5", "-30"), Ordering::Greater);
         assert_eq!(int_cmp("100000000000000000000", "99"), Ordering::Greater);
+    }
+    #[test]
+    fn rejects_malformed_numbers_and_strings() {
+        // 무효한 수: 앞자리 0, 소수점·지수 꼴 오류, 부호 오류
+        for bad in [
+            "01000", "-01", "00", "1.", ".5", "1e", "1e+", "+1", "--1", "1.2.3", "[01000]", "{\"a\":01000}",
+            "\"raw\nnewline\"", "\"bad\\xescape\"", "\"bad\\u12\"",
+        ] {
+            assert!(parse_json(bad).is_err(), "malformed JSON accepted: {bad:?}");
+        }
+        for ok in ["0", "-0", "123", "-45", "1.5", "-2E-3", "1e10", "Infinity", "-Infinity", "NaN", r#""\u0041""#] {
+            assert!(parse_json(ok).is_ok(), "valid JSON rejected: {ok:?}");
+        }
+        assert!(matches!(parse_json("-0").unwrap(), V::Int(ref s) if s == "0"));
+    }
+    #[test]
+    fn skipped_fields_are_still_validated_as_json() {
+        let skip: &[&str] = &["text"];
+        for bad in [
+            r#"{"text":@@@,"id":"1"}"#,
+            r#"{"text":01000,"id":"1"}"#,
+            r#"{"text":{"a":[1,2,]},"id":"1"}"#,
+            r#"{"text":[1,2,"id":"1"}"#,
+            r#"{"text":tru,"id":"1"}"#,
+            r#"{"text":"bad\x","id":"1"}"#,
+            r#"{"text":{"k" 1},"id":"1"}"#,
+        ] {
+            assert!(parse_json_skip(bad, skip).is_err(), "malformed skipped value accepted: {bad:?}");
+        }
+        let ok = parse_json_skip(r#"{"text":{"a":[1,"x",{"y":null}],"b":"c\n"},"id":"1"}"#, skip).unwrap();
+        assert!(ok.get("text").is_none());
+        assert_eq!(ok.at("id").unwrap().as_str(), Some("1"));
+        assert_eq!(parse_json_skip(r#"{"text":[],"id":2}"#, skip).unwrap().at("id").unwrap().as_str(), None);
     }
 }
