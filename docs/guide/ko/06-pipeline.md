@@ -4,10 +4,11 @@ order: 6
 lang: ko
 title: 파이프라인 한 바퀴
 summary: 원문 XML이 Lean 정리가 되기까지의 파이프라인, 모든 원문 유형의 XML 감사, 전체 스냅샷 빌드·부분 슬라이스 실행을 설명합니다.
-updated: 2026-12-12
-basis_commit: c39784ce8bf4
+updated: 2026-12-16
+basis_commit: 55930bd8ac31
 sources:
   - rust/klaw-build/src/main.rs
+  - rust/klaw-emit/src/lib.rs
   - rust/klaw-tables/src/kdeleg.rs
   - rust/klaw-build/src/conv.rs
   - rust/klaw-audit/src/main.rs
@@ -128,9 +129,9 @@ klaw는 프로그래밍 언어의 컴파일러와 같은 모양을 하고 있습
 
 **하는 일** (`klawc.py`의 `emit`):
 
-- 법령마다 Lean 모듈을 만들어 조문 나무를 Lean 값(`Law`, `ATree`, `Art`)으로 씁니다(`Laws/B*.lean`, 법령을 버킷으로 묶음).
-- 유효하다고 판정한 인용마다 "이 인용은 유효하다"(`Ref.ok r = true`)를, 구조 결함마다 "이 인용은 대상이 없다"를 `decide`로 증명하는 정리를 만듭니다(`Refs/R*.lean`).
-- 손으로 쓴 커널(`lean/KLawC/Core`, `Theories`)을 생성 프로젝트에 그대로 복사합니다(`kernel_tree`). `lean/KLawC`가 커널의 유일한 원본입니다.
+- 법령마다 조문 나무를 Lean 값(`Law`, `ATree`, `Art`)으로 내보냅니다(`Laws/B000..B127.lean`, 법령 키 MD5 해시 128버킷; 버킷이 2 MiB를 넘으면 `_{part:02}` 보조 모듈로 분할하고 빈 버킷은 생략).
+- 유효하다고 판정한 인용마다 "이 인용은 유효하다"(`Ref.ok r = true`)를, 구조 결함마다 "이 인용은 대상이 없다"를 `decide`로 증명하는 정리를 만들고 실제 참조하는 `KLawC.Laws` 하위 모듈만 정밀 import합니다(`Refs/R000..R127.lean`, 2 MiB 초과 시 보조 분할).
+- `lakefile.toml`·`lean-toolchain`·`lake-manifest.json`과 함께 손으로 쓴 커널(`lean/KLawC/Core`, `Theories`)을 생성 프로젝트에 그대로 복사합니다(`kernel_tree`). `lean/KLawC`가 커널의 유일한 원본입니다.
 - 모듈을 400개씩 샤드(`Shards/S*.lean`)로 묶고 샤드마다 공리 감사를 둡니다.
 
 같은 단계에서 문장층과 별도로 도는 검사 두 가지가 있습니다. `--no-sem`을 주어도 돕니다.
@@ -271,7 +272,7 @@ Lean이 모든 생성 정리를 커널에서 확인하고, 샤드마다 공리 �
 - 판결이유와 전문은 당사자 주장과 인정 사실이 섞여 있어 규범으로 읽지 않습니다.
 - 요지와 주문은 그 사건에 관한 글입니다. 그래서 규범마다 "사안: 사건번호" 조건을 붙입니다. 이 조건 때문에 판례류가 낀 충돌은 B(모든 상황)가 되지 않고 C(증인 있음)까지만 갑니다.
 - 법령 쪽 규범은 `--norms-from <법령 빌드>`로 받습니다. 법령끼리의 쌍은 법령 빌드가 이미 보았으므로 다시 세지 않습니다.
-- 결과는 `<출력>/<유형>/`에 법령과 같은 파일로 나옵니다.
+- 결과는 `<출력>/<유형>/`에 법령과 같은 파일로 나옵니다. 대규모 비법령 문서군은 단일 태스크 지연과 Lean 메모리 폭증을 막기 위해 유형별 상한(`eflaw_history` 10,000건, 장문 코퍼스 `ttSpecialDecc`·`ordinbyl`·`nlrc`·`prec` 15,000건, 그 외 대형 문서군 `max(--ordin-shard-max, 25,000)`, 더 작은 `--ordin-shard-max` 지정 시 그 값 존중)으로 자동 샤딩한 뒤 `summary.json`을 합칩니다.
 
 ```bash
 python3 ksem/kbuild.py full --snap <스냅샷> --out <출력>

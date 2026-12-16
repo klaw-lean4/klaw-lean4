@@ -2738,6 +2738,23 @@ const BUILD_GIT_HEAD: &str = env!("KLAW_BUILD_GIT_HEAD");
 
 const DEFAULT_ORDIN_SHARD_MAX: usize = 45_000;
 
+/// 비법령(`kdocs`) 문서군별 `klaw-build full` 자동 샤딩 상한 (#549).
+/// - `ordin_shard_max == 0` 이면 샤딩 비활성(`0`).
+/// - 역대 연혁 전문을 중복 제거 없이 담는 `eflaw_history` 는 상한 `10,000`,
+///   장문 본문·별표 코퍼스(`ttSpecialDecc`, `ordinbyl`, `nlrc`, `prec`)는 상한 `15,000` 으로 세분화하되,
+///   사용자가 더 작은 `--ordin-shard-max` 를 지정한 경우 그 값을 존중한다.
+/// - 그 외 일반 `kdocs` 문서군은 소규모 `--ordin-shard-max` 에 과분할되지 않도록 하한 `25,000` 을 유지한다.
+fn doc_shard_max_for(kind: &str, ordin_shard_max: usize) -> usize {
+    if ordin_shard_max == 0 {
+        return 0;
+    }
+    match kind {
+        "eflaw_history" => ordin_shard_max.min(10_000),
+        "ttSpecialDecc" | "ordinbyl" | "nlrc" | "prec" => ordin_shard_max.min(15_000),
+        _ => ordin_shard_max.max(25_000),
+    }
+}
+
 fn extract_region(path: &str) -> String {
     let Ok(mut f) = File::open(path) else { return "_other".into() };
     let mut buf = vec![0u8; 4096];
@@ -4215,7 +4232,6 @@ fn run_full(argv: &[String]) -> i32 {
             law_out.join("_parse_cache.pkl")
         };
         let law_state = law_out.join("state.json");
-        let doc_shard_max = if ordin_shard_max > 0 { ordin_shard_max.max(25_000) } else { 0 };
         for &kind in klaw_xml::kdocs::KINDS {
             if no_bulk && klaw_xml::kdocs::is_bulk_kind(kind) {
                 continue;
@@ -4258,8 +4274,9 @@ fn run_full(argv: &[String]) -> i32 {
                 (vec![law_pc.clone()], vec![law_state.clone()])
             };
 
-            // 초대형 비법령 코퍼스(eflaw_history, lstrmRltJo, lstrmAI, ordinbyl 등)는 자동 샤딩해
-            // 단일 프로세스·Lean 빌드 메모리 폭주를 막고 summary.json 을 합친다 (#486).
+            // 초대형 비법령 코퍼스(eflaw_history, ttSpecialDecc, ordinbyl, nlrc, prec, lstrmRltJo 등)는
+            // 문서군별 상한(doc_shard_max_for)으로 자동 샤딩해 단일 태스크·Lean 빌드 메모리 폭주를 막고 summary.json 을 합친다 (#486, #549).
+            let doc_shard_max = doc_shard_max_for(kind, ordin_shard_max);
             let mut doc_shard_dirs: Vec<PathBuf> = Vec::new();
             let mut doc_shard_names: Vec<String> = Vec::new();
             if doc_shard_max > 0 {
@@ -5567,5 +5584,26 @@ mod tests {
         assert_eq!(got.get("/a/admrul.xml").map(String::as_str), Some(h2.as_str()));
         assert_eq!(got.get("/b/ordin.xml").map(String::as_str), Some(h3.as_str()));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doc_shard_max_for_caps_heavy_corpora_and_respects_smaller_user_limit() {
+        assert_eq!(doc_shard_max_for("eflaw_history", 0), 0);
+        assert_eq!(doc_shard_max_for("ttSpecialDecc", 0), 0);
+        assert_eq!(doc_shard_max_for("lstrmRltJo", 0), 0);
+
+        assert_eq!(doc_shard_max_for("eflaw_history", DEFAULT_ORDIN_SHARD_MAX), 10_000);
+        for kind in ["ttSpecialDecc", "ordinbyl", "nlrc", "prec"] {
+            assert_eq!(doc_shard_max_for(kind, DEFAULT_ORDIN_SHARD_MAX), 15_000);
+        }
+        assert_eq!(doc_shard_max_for("lstrmRltJo", DEFAULT_ORDIN_SHARD_MAX), DEFAULT_ORDIN_SHARD_MAX);
+        assert_eq!(doc_shard_max_for("lstrmAI", 20_000), 25_000);
+
+        // 사용자가 더 작은 --ordin-shard-max 를 지정하면 중량 코퍼스도 그 상한을 존중한다
+        assert_eq!(doc_shard_max_for("eflaw_history", 4_000), 4_000);
+        assert_eq!(doc_shard_max_for("ttSpecialDecc", 12_000), 12_000);
+        assert_eq!(doc_shard_max_for("ordinbyl", 8_000), 8_000);
+        assert_eq!(doc_shard_max_for("nlrc", 8_000), 8_000);
+        assert_eq!(doc_shard_max_for("prec", 8_000), 8_000);
     }
 }

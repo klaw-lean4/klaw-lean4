@@ -31,8 +31,9 @@ target/release/klaw-emit --laws laws.jsonl --refs refs.jsonl --faults faults.jso
 ```
 
 - 입력은 파이썬 `b.laws`, `b.refs`, `b.faults`(check 단계 뒤)를 한 줄에 하나씩 `json.dumps(…, ensure_ascii=False)` 한 JSONL.
-- `OUT/lean` 아래에 `lakefile.toml`, `lean-toolchain`, 커널 사본(`KLawC/Core*`, `Theories*`, `AuditCmd.lean`),
-  `KLawC/Laws/B??.lean`, `KLawC/Refs/R??.lean` 을 쓰고, 남은 `B??/R??` 가 아닌 낡은 `.lean` 은 지웁니다.
+- `OUT/lean` 아래에 `lakefile.toml`, `lean-toolchain`, `lake-manifest.json`, 커널 사본(`KLawC/Core*`, `Theories*`, `AuditCmd.lean`),
+  `KLawC/Laws/B*.lean`(법령 키 MD5 상위 64비트 해시 128버킷 `B000..B127`, 2 MiB 초과 시 `B{b:03}_{part:02}` 보조 분할),
+  `KLawC/Refs/R*.lean`(128버킷 `R000..R127`, 2 MiB 초과 시 `R{b:03}_{part:02}` 보조 분할, 참조하는 `Laws` 하위 모듈만 정밀 `import`)을 쓰고, 남은 낡은 `.lean` 은 지웁니다.
 - stdout: 파이썬 `emit` 의 반환값(mods)과 같은 JSON 배열 한 줄. stderr: 요약(모듈 수, 쓴 파일, 그대로 둔 파일).
 - `--kernel` 기본값은 빌드한 크레이트 기준 `../../lean/KLawC` 입니다. 파이썬은 `ksem/../lean/KLawC` 를 씁니다. 같은 트리를 주세요.
 - 오류(파이썬이라면 KeyError·TypeError 가 날 입력)는 종료 코드 1. 파이썬처럼 그 전까지 쓴 파일은 남습니다(어느 파일까지 썼는지는 같지 않습니다).
