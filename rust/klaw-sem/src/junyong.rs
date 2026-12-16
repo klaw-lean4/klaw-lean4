@@ -190,6 +190,7 @@ pub struct JunyongEnv<'a> {
     pub out: &'a Path,
     pub style: Style,
     pub chains: Option<&'a Map<String, Value>>,
+    pub ord_deleg: Option<&'a std::sync::Arc<klaw_rec::rec::OrdDeleg>>,
     pub knp: Option<&'a KnpTable>,
 }
 
@@ -245,7 +246,9 @@ fn load_dst(path: &Path, arts: &HashSet<i64>) -> R<Option<Vec<Value>>> {
         }
         let art = r.get("art").and_then(|v| v.as_i64());
         let unit = r.get("unit").and_then(|v| v.as_str());
-        if art.map(|a| arts.contains(&a)).unwrap_or(false) && matches!(unit, Some("article") | Some("para")) {
+        if art.map(|a| arts.contains(&a)).unwrap_or(false)
+            && matches!(unit, Some("article" | "para" | "item" | "mok" | "subitem"))
+        {
             out.push(r);
         }
     }
@@ -305,7 +308,8 @@ pub fn propagate(
             let mut o = r.as_object().unwrap().clone();
             let ra = r.get("art").and_then(|v| v.as_i64()).unwrap_or(0);
             let rp = r.get("para").and_then(|v| v.as_i64()).unwrap_or(0);
-            if let Some(xp) = klaw_rec::rec::expiry_of(dst_exp, ra, rp, 0) {
+            let ri = r.get("item").and_then(|v| v.as_i64()).unwrap_or(0);
+            if let Some(xp) = klaw_rec::rec::expiry_of(dst_exp, ra, rp, ri) {
                 o.insert("expired".into(), serde_json::json!(xp));
             }
             o.insert("art".into(), j["src_art"].clone());
@@ -324,7 +328,7 @@ pub fn propagate(
             continue;
         }
         let src = src_laws.get(&gs(j, "src")?).ok_or("src law missing")?;
-        let ctx = law_ctx(src, env.chains, None)?;
+        let ctx = law_ctx(src, env.chains, env.ord_deleg)?;
         let norms = law_records(src, &subres, &ctx, env.knp)?.norms;
         let mut jf = Map::new();
         jf.insert("law".into(), j["dst"].clone());
@@ -390,11 +394,35 @@ mod tests {
             out: &dir,
             style: Style::Std,
             chains: None,
+            ord_deleg: None,
             knp: None,
         };
         let moved = propagate(&[], &HashMap::new(), &HashMap::new(), &env).unwrap();
         assert_eq!(moved, 0);
         assert!(!audit_p.exists(), "치환 0건일 때 잔류 junyong_audit.jsonl 이 제거되어야 함");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_dst_includes_item_mok_subitem_units() {
+        let dir = std::env::temp_dir().join(format!("klaw_junyong_units_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("000100.jsonl");
+        std::fs::write(
+            &p,
+            concat!(
+                r#"{"version":"v","sha":"s"}"#, "\n",
+                r#"{"ok":true,"art":1000,"para":1,"item":1,"unit":"item","text":"1호 조건"}"#, "\n",
+                r#"{"ok":true,"art":1000,"para":1,"item":1,"unit":"mok","text":"가목 조건"}"#, "\n",
+                r#"{"ok":true,"art":1000,"para":1,"item":1,"unit":"subitem","text":"세목 조건"}"#, "\n",
+                r#"{"ok":true,"art":1000,"para":1,"unit":"para","text":"1항 본문"}"#, "\n"
+            ),
+        )
+        .unwrap();
+        let arts: HashSet<i64> = [1000].into_iter().collect();
+        let rows = load_dst(&p, &arts).unwrap().unwrap();
+        assert_eq!(rows.len(), 4, "article/para 외 item/mok/subitem 도 모두 로드되어야 함 (#534)");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

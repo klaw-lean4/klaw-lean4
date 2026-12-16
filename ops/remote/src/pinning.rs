@@ -4,12 +4,35 @@ use crate::cas::sha256_hex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Read;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const SYNCING_MARKER: &str = ".syncing";
+pub const SYNC_LOCK_FILE: &str = ".sync.lock";
+
+struct SyncLockGuard(fs::File);
+impl Drop for SyncLockGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+struct SyncMarkerGuard {
+    path: PathBuf,
+    remove_on_drop: bool,
+}
+impl Drop for SyncMarkerGuard {
+    fn drop(&mut self) {
+        if self.remove_on_drop {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileEntry {
@@ -44,7 +67,10 @@ fn walk_manifest(root: &Path, cur: &Path, out: &mut BTreeMap<String, FileEntry>)
         .collect();
     entries.sort();
     for p in entries {
-        if p.file_name().and_then(|x| x.to_str()) == Some(SYNCING_MARKER) {
+        if matches!(
+            p.file_name().and_then(|x| x.to_str()),
+            Some(SYNCING_MARKER) | Some(SYNC_LOCK_FILE)
+        ) {
             continue;
         }
         if p.is_dir() {
@@ -153,7 +179,7 @@ pub fn verify_pin(worker_pin: &InputPin, job_pin: &InputPin) -> (bool, Vec<&'sta
     if worker_pin.toolchain_hash.is_empty() || worker_pin.toolchain_hash != job_pin.toolchain_hash {
         diffs.push("toolchain_hash");
     }
-    if !job_pin.shard_id.is_empty() && !worker_pin.shard_id.is_empty() && worker_pin.shard_id != job_pin.shard_id {
+    if !job_pin.shard_id.is_empty() && worker_pin.shard_id != job_pin.shard_id {
         diffs.push("shard_id");
     }
     (diffs.is_empty(), diffs)
@@ -165,13 +191,31 @@ pub fn is_syncing(snap_dir: &Path) -> bool {
 
 /// 원본 스냅샷에서 바뀐 부분만 대상으로 맞춘 뒤 양쪽 매니페스트 해시를 대조한다.
 pub fn sync_snapshot(src_dir: &Path, dst_dir: &Path, use_rsync: bool) -> (bool, String, String) {
+    if !src_dir.is_dir() {
+        return (false, String::new(), String::new());
+    }
     if fs::create_dir_all(dst_dir).is_err() {
         return (false, String::new(), String::new());
     }
+    // 동시 sync_snapshot 호출 간 경합을 직렬화한다 (#539).
+    let lock_path = dst_dir.join(SYNC_LOCK_FILE);
+    let Ok(lock_file) = OpenOptions::new().create(true).write(true).open(&lock_path) else {
+        return (false, String::new(), String::new());
+    };
+    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return (false, String::new(), String::new());
+    }
+    let _lock_guard = SyncLockGuard(lock_file);
+
     let marker = dst_dir.join(SYNCING_MARKER);
     if fs::write(&marker, "syncing\n").is_err() {
         return (false, String::new(), String::new());
     }
+    // 조기 반환·폴백 실패 시에도 .syncing 마커가 잔류하지 않도록 RAII 가드로 정리한다 (#539).
+    let _marker_guard = SyncMarkerGuard {
+        path: marker.clone(),
+        remove_on_drop: true,
+    };
 
     let did_rsync = if use_rsync {
         Command::new("rsync")
@@ -179,6 +223,7 @@ pub fn sync_snapshot(src_dir: &Path, dst_dir: &Path, use_rsync: bool) -> (bool, 
                 "-az",
                 "--delete",
                 &format!("--exclude={SYNCING_MARKER}"),
+                &format!("--exclude={SYNC_LOCK_FILE}"),
                 &format!("{}/", src_dir.display()),
                 &format!("{}/", dst_dir.display()),
             ])
@@ -242,4 +287,49 @@ pub fn write_manifest_file(snap_dir: &Path, out_path: &Path) -> Result<String, S
     fs::write(&tmp, text).map_err(|e| e.to_string())?;
     fs::rename(&tmp, out_path).map_err(|e| e.to_string())?;
     Ok(digest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_pin_rejects_empty_worker_shard_id_when_job_requires_one() {
+        let job_pin = InputPin::new("S001", "abc", "snap", "tool");
+        let worker_pin = InputPin::new("", "abc", "snap", "tool");
+        let (ok, diffs) = verify_pin(&worker_pin, &job_pin);
+        assert!(!ok, "job_pin.shard_id 지정 시 빈 worker_pin.shard_id 통과 금지 (#539)");
+        assert_eq!(diffs, vec!["shard_id"]);
+    }
+
+    #[test]
+    fn sync_snapshot_removes_syncing_marker_on_failure_and_success() {
+        let base = std::env::temp_dir().join(format!("klaw_pin_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let dst = base.join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), "hello").unwrap();
+
+        let (ok, h1, h2) = sync_snapshot(&src, &dst, false);
+        assert!(ok);
+        assert_eq!(h1, h2);
+        assert!(!is_syncing(&dst), "동기화 완료 후 .syncing 마커가 제거되어야 함 (#539)");
+
+        // 존재하지 않는 src는 실패 반환(대상 파괴 금지) + .syncing 마커 잔류 없음
+        let missing = base.join("missing");
+        let (ok_fail, _, _) = sync_snapshot(&missing, &dst, false);
+        assert!(!ok_fail);
+        assert!(dst.join("a.txt").exists(), "src 미존재 시 dst 기존 파일이 삭제되면 안 됨");
+        assert!(!is_syncing(&dst), "실패 시 .syncing 마커가 잔류하면 안 됨 (#539)");
+
+        // .syncing 기록 이후 폴백 복사 도중 실패(파일-디렉터리 충돌) 시에도 RAII 가드가 .syncing 정리
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("sub/b.txt"), "world").unwrap();
+        fs::write(dst.join("sub"), "blocking file").unwrap();
+        let (ok_mid_fail, _, _) = sync_snapshot(&src, &dst, false);
+        assert!(!ok_mid_fail);
+        assert!(!is_syncing(&dst), "조기 실패 시에도 .syncing 마커가 제거되어야 함 (#539)");
+        let _ = fs::remove_dir_all(&base);
+    }
 }

@@ -505,20 +505,41 @@ fn r_qty(ctx: &mut Ctx, k: usize, c: &V, md: &str, i: usize) -> R<Vec<String>> {
         Ok((lo, hi))
     };
     let ((alo, ahi), (blo, bhi)) = (scale(a)?, scale(b)?);
-    let fmt = |lo: i128, hi: Option<i128>, q: &V| {
+    // KLawC.Core.Arith.Iv 는 Nat 경계이므로 음수 경계가 있으면 두 구간을 같은 양만큼 평행이동한다 (#535).
+    // (A + shift) ∩ (B + shift) = ∅ ⇔ A ∩ B = ∅ 이므로 부동성 증명은 완전히 동치다.
+    let mut min_bound = alo.min(blo);
+    if let Some(h) = ahi {
+        min_bound = min_bound.min(h);
+    }
+    if let Some(h) = bhi {
+        min_bound = min_bound.min(h);
+    }
+    let shift: i128 = if min_bound < 0 {
+        min_bound.checked_neg().ok_or("OverflowError: i128")?
+    } else {
+        0
+    };
+    let to_nat = |x: i128| -> R<u128> {
+        let shifted = x.checked_add(shift).ok_or("OverflowError: i128")?;
+        u128::try_from(shifted).map_err(|_| "OverflowError: negative bound after shift".to_string())
+    };
+    let (alo_u, ahi_u) = (to_nat(alo)?, ahi.map(to_nat).transpose()?);
+    let (blo_u, bhi_u) = (to_nat(blo)?, bhi.map(to_nat).transpose()?);
+    let fmt = |lo: u128, hi: Option<u128>, q: &V| {
         let o = |k: &str| q.get(k).map_or(false, |v| v.truthy());
         format!("⟨{}, {}, {}, {}⟩", lo, hi.map_or("none".to_string(), |h| format!("some {}", h)), tf(o("lo_open")), tf(o("hi_open")))
     };
+    let shift_note = if shift > 0 { format!(", +{shift}") } else { String::new() };
     ctx.mutate("qconf", i, &[("lean", &format!("KLawC.Checks.{}.q{}_disjoint", md, k))])?;
     Ok(vec![
         format!(
-            "/-- [{}·수치 불일치·{} (×{})] 주체 '{}'\n  A: 「{}」 {}: {}\n  B: 「{}」 {}: {} -/",
-            s(c.at("grade")?), s(c.at("unit")?), l, doc(c, "subj")?,
+            "/-- [{}·수치 불일치·{} (×{}{})] 주체 '{}'\n  A: 「{}」 {}: {}\n  B: 「{}」 {}: {} -/",
+            s(c.at("grade")?), s(c.at("unit")?), l, shift_note, doc(c, "subj")?,
             doc(a, "law_name")?, ksem_label(a)?, doc_cut(a, "text", 200)?,
             doc(b, "law_name")?, ksem_label(b)?, doc_cut(b, "text", 200)?
         ),
-        format!("def q{}a : Iv := {}", k, fmt(alo, ahi, a)),
-        format!("def q{}b : Iv := {}", k, fmt(blo, bhi, b)),
+        format!("def q{}a : Iv := {}", k, fmt(alo_u, ahi_u, a)),
+        format!("def q{}b : Iv := {}", k, fmt(blo_u, bhi_u, b)),
         format!("theorem q{k}_disjoint : ∀ p q : Nat, ¬ (q{k}a.memQ p q ∧ q{k}b.memQ p q) := disjointQ_sound _ _ (by decide)\n"),
     ])
 }
@@ -589,7 +610,23 @@ fn fit_atom<'a>(ctx: &Ctx, n: &'a V) -> R<Option<&'a V>> {
 
 fn deleg_atom(n: &V) -> V {
     match n.get("deleg") {
-        Some(V::List(xs)) if !xs.is_empty() => xs[0].clone(),
+        Some(V::List(xs)) if !xs.is_empty() => {
+            // with_deleg_full 이 매칭된 deleg 원자를 conds 끝에 [d, false] 로 추가하므로 이를 우선 찾는다 (#533).
+            if let Some(V::List(conds)) = n.get("conds") {
+                for c in conds.iter().rev() {
+                    if let Ok((atom, neg)) = pair(c) {
+                        if !neg.truthy() {
+                            if let Some(a_s) = atom.as_str() {
+                                if xs.iter().any(|d| d.as_str() == Some(a_s)) {
+                                    return atom.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            xs[0].clone()
+        }
         Some(V::Str(t)) if !t.is_empty() => V::Str(t.chars().next().unwrap().to_string()),
         _ => V::Null,
     }
@@ -947,8 +984,11 @@ pub fn shards(mods: &[String], out: &Path) -> R<(Vec<String>, usize)> {
     let mut shards = Vec::new();
     let mut keep = HashSet::new();
     let mut written = 0;
+    if rest.is_empty() {
+        eprintln!("klaw-emit: 경고: 감사 대상 생성 모듈이 0개이므로 빈 샤드(S000)를 생성하지 않습니다.");
+    }
     let mut i = 0;
-    while i < rest.len().max(1) {
+    while i < rest.len() {
         let name = format!("S{:03}", i / SHARD_MODS);
         keep.insert(format!("{}.lean", name));
         let mut body = vec!["import KLawC.AuditCmd".to_string()];
@@ -985,5 +1025,45 @@ mod tests {
         assert_eq!(scale1(1, 3, 6).unwrap(), 2);
         assert_eq!(scale1(-1, 2, 2).unwrap(), -1);
         assert_eq!(scale1(1, -2, 4).unwrap(), -2);
+    }
+    #[test]
+    fn deleg_atom_prefers_matched_cond_entry() {
+        let v = crate::pyval::parse_json(r#"{"deleg":["D1:대통령령","D2:부령"],"conds":[["C0",false],["D2:부령",false]]}"#).unwrap();
+        assert_eq!(deleg_atom(&v).as_str(), Some("D2:부령"));
+    }
+    #[test]
+    fn empty_mods_do_not_emit_fake_s000_shard() {
+        let dir = std::env::temp_dir().join(format!("klaw_emit_empty_shards_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let shards_dir = dir.join("lean").join("KLawC").join("Shards");
+        fs::create_dir_all(&shards_dir).unwrap();
+        fs::write(shards_dir.join("S000.lean"), "stale\n").unwrap();
+        let mods = vec!["KLawC.Core".to_string(), "KLawC.Theories".to_string()];
+        let (out_shards, _) = shards(&mods, &dir).unwrap();
+        assert!(out_shards.is_empty(), "생성 모듈 0개일 때 빈 S000 샤드를 만들면 안 됨");
+        assert!(!shards_dir.join("S000.lean").exists(), "잔존 S000.lean 은 정리되어야 함");
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn r_qty_shifts_negative_bounds_to_nat() {
+        let mut ctx = Ctx {
+            checks_dir: PathBuf::new(),
+            atoms: Sym::default(),
+            acts: Sym::default(),
+            fit: fit_rx(),
+            mutw: None,
+            mods: Vec::new(),
+            keep: HashSet::new(),
+            written: 0,
+            unchanged: 0,
+        };
+        let c = crate::pyval::parse_json(
+            r#"{"grade":"B","unit":"person","subj":"위원","a":{"law_name":"갑법","art":1000,"para":1,"text":"A","lo":[-3,1],"hi":[-1,1],"lo_open":false,"hi_open":false},"b":{"law_name":"을법","art":2000,"para":1,"text":"B","lo":[1,1],"hi":[2,1],"lo_open":false,"hi_open":false}}"#,
+        )
+        .unwrap();
+        let lines = r_qty(&mut ctx, 0, &c, "C00", 0).unwrap();
+        let joined = lines.join("\n");
+        assert!(joined.contains("def q0a : Iv := ⟨0, some 2, false, false⟩"), "{joined}");
+        assert!(joined.contains("def q0b : Iv := ⟨4, some 5, false, false⟩"), "{joined}");
     }
 }

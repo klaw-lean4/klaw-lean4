@@ -54,10 +54,12 @@ fn test_279_pinning_and_sync() {
     let tc = toolchain_hash(None);
     let job_pin = InputPin::new("p00", "abc111", &sh, &tc);
 
-    let (ok_c, diffs_c) = verify_pin(&InputPin::new("", "old000", &dh, &tc), &job_pin);
+    let (ok_c, diffs_c) = verify_pin(&InputPin::new("p00", "old000", &dh, &tc), &job_pin);
     assert!(!ok_c && diffs_c == vec!["commit"]);
-    let (ok_c2, _) = verify_pin(&InputPin::new("", "abc111", &dh, &tc), &job_pin);
+    let (ok_c2, _) = verify_pin(&InputPin::new("p00", "abc111", &dh, &tc), &job_pin);
     assert!(ok_c2);
+    let (ok_empty_s, diffs_empty_s) = verify_pin(&InputPin::new("", "abc111", &dh, &tc), &job_pin);
+    assert!(!ok_empty_s && diffs_empty_s == vec!["shard_id"]);
 
     fs::write(src.join("law/c.xml"), "<law>C</law>").unwrap();
     fs::write(dst.join(SYNCING_MARKER), "syncing").unwrap();
@@ -68,7 +70,7 @@ fn test_279_pinning_and_sync() {
     let (ok_s, dh2_s, dh2_d) = sync_snapshot(&src, &dst, false);
     assert!(ok_s && dh2_s == dh2_d && dh2_d == sh2 && !is_syncing(&dst));
 
-    let (ok_t, diffs_t) = verify_pin(&InputPin::new("", "abc111", &sh, "diff_tc"), &job_pin);
+    let (ok_t, diffs_t) = verify_pin(&InputPin::new("p00", "abc111", &sh, "diff_tc"), &job_pin);
     assert!(!ok_t && diffs_t == vec!["toolchain_hash"]);
 }
 

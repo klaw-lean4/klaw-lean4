@@ -346,8 +346,31 @@ impl<'a> JsonParser<'a> {
                         let hex = std::str::from_utf8(self.bytes.get(self.pos..self.pos + 4)?).ok()?;
                         self.pos += 4;
                         let code = u32::from_str_radix(hex, 16).ok()?;
-                        if let Some(ch) = char::from_u32(code) {
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            // UTF-16 상위 서러게이트: 뒤따르는 \uDC00..\uDFFF 하위 서러게이트와 결합 (#540)
+                            if self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u") {
+                                if let Some(low_bytes) = self.bytes.get(self.pos + 2..self.pos + 6) {
+                                    if let Ok(low_hex) = std::str::from_utf8(low_bytes) {
+                                        if let Ok(low) = u32::from_str_radix(low_hex, 16) {
+                                            if (0xDC00..=0xDFFF).contains(&low) {
+                                                self.pos += 6;
+                                                let cp = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                                                if let Some(ch) = char::from_u32(cp) {
+                                                    out.push(ch);
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            out.push(char::REPLACEMENT_CHARACTER);
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            out.push(char::REPLACEMENT_CHARACTER);
+                        } else if let Some(ch) = char::from_u32(code) {
                             out.push(ch);
+                        } else {
+                            out.push(char::REPLACEMENT_CHARACTER);
                         }
                     }
                     _ => return None,
@@ -513,12 +536,16 @@ impl DiscordClient {
         let (resp, code_str) = text.rsplit_once('\n').unwrap_or((&text, "0"));
         let code: u16 = code_str.trim().parse().unwrap_or(0);
         if code >= 400 || code == 0 {
-            return Err(format!("HTTP {code}: {}", &resp[..resp.len().min(200)]));
+            let snip: String = resp.chars().take(200).collect();
+            return Err(format!("HTTP {code}: {snip}"));
         }
         if resp.trim().is_empty() {
             return Ok(JVal::Null);
         }
-        parse_json(resp).ok_or_else(|| format!("JSON 파싱 실패: {}", &resp[..resp.len().min(120)]))
+        parse_json(resp).ok_or_else(|| {
+            let snip: String = resp.chars().take(120).collect();
+            format!("JSON 파싱 실패: {snip}")
+        })
     }
 
     pub fn find_channel_id(&self, chan_name: &str) -> Result<String, String> {

@@ -86,6 +86,12 @@ run gen_shard_type_error "$gen" fail KLawC/Shards <<< "sed -i 's/^#audit_axioms/
 run gen_shard_no_audit "$gen" fail KLawC/Shards <<< "sed -i '/^#audit_axioms/d' $shard"
 # 감사 줄 없는 빈 샤드를 하나 더 둠: 다른 샤드의 ok 로 가려지면 안 된다
 run gen_extra_shard "$gen" fail KLawC/Shards <<< "printf 'import KLawC.Core\n' > KLawC/Shards/S999.lean; sed -i '\$a import KLawC.Shards.S999' KLawC.lean"
+# 접두 문자가 붙은 다른 샤드(XS000.lean)의 감사 ok 가 감사 없는 S000.lean 의 ok 로 부분일치 우회되면 안 된다 (#544)
+run gen_shard_partial_match_bypass "$gen" fail KLawC/Shards <<'MUT'
+cp KLawC/Shards/S000.lean KLawC/Shards/XS000.lean
+sed -i '/^#audit_axioms/d' KLawC/Shards/S000.lean
+sed -i '$a import KLawC.Shards.XS000' KLawC.lean
+MUT
 
 rm -rf "$tmp"
 if [ "$fail" -ne 0 ]; then echo "GATE MUTATION FAILED"; exit 1; fi

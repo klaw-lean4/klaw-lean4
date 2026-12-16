@@ -101,13 +101,20 @@ impl KbStore {
             return Vec::new();
         };
         let mut set = BTreeSet::new();
+        let mut bad = 0usize;
         for line in BufReader::new(f).lines().map_while(Result::ok) {
             if line.trim().is_empty() {
                 continue;
             }
-            if let Ok(item) = serde_json::from_str::<T>(&line) {
-                set.insert(item);
+            match serde_json::from_str::<T>(&line) {
+                Ok(item) => {
+                    set.insert(item);
+                }
+                Err(_) => bad += 1,
             }
+        }
+        if bad > 0 {
+            eprintln!("[klaw-kb] 경고: {} 손상 JSONL 줄 {}건 건너뜀", name, bad);
         }
         set.into_iter().collect()
     }

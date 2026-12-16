@@ -13,7 +13,7 @@
 use klaw_resolve::{annex_one, resolve_one, write_annex, write_deleg, write_ref, Ctx, Law, LawHead, Wrapped};
 use rayon::prelude::*;
 use serde::de::DeserializeOwned;
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 
 const WINDOW: usize = 256;
@@ -138,7 +138,7 @@ fn main() {
     let mut ctx = Ctx::default();
     let mut keep: Vec<bool> = Vec::new();
     let mut active: Vec<bool> = Vec::new();
-    let mut seen_ids: HashMap<String, String> = HashMap::new();
+    let mut seen_ids: HashSet<(String, String)> = HashSet::new();
     let mut base = 0usize;
     for_windows(&inputs, |w| {
         let heads: Vec<Result<Option<LawHead>, String>> = pool.install(|| w.par_iter().map(|l| decode::<LawHead>(l, wrapped)).collect());
@@ -146,19 +146,8 @@ fn main() {
             let h = h.unwrap_or_else(|e| die(format!("{}번째 줄: {}", base + k + 1, e)));
             let ok = match &h {
                 Some(l) if !l.id.is_empty() => {
-                    let kind = l.kind.trim();
-                    if let Some(prev_kind) = seen_ids.get(&l.id) {
-                        if prev_kind != kind {
-                            eprintln!(
-                                "[klaw-resolve] 경고: 동일 id '{}' 의 서로 다른 kind('{}' vs '{}')가 입력되어 뒤 항목을 건너뜁니다",
-                                l.id, prev_kind, kind
-                            );
-                        }
-                        false
-                    } else {
-                        seen_ids.insert(l.id.clone(), kind.to_string());
-                        true
-                    }
+                    let key = (l.id.clone(), l.kind.trim().to_string());
+                    seen_ids.insert(key)
                 }
                 _ => false,
             };

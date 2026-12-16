@@ -138,7 +138,7 @@ pub struct Norm {
     refs: Vec<String>,
     art_refs: Vec<String>,
     para_refs: Vec<String>,
-    deleg: Option<String>,
+    deleg: Vec<String>,
     fit: bool,
     ext: bool,
     doc: String,
@@ -191,9 +191,13 @@ impl Norm {
             Value::Null => String::new(),
             x => panic!("law_name 이 문자열이 아니다: {x}"),
         };
-        let deleg = match v.get("deleg") {
-            Some(Value::Array(a)) if !a.is_empty() => Some(a[0].as_str().expect("deleg").to_string()),
-            _ => None,
+        let deleg: Vec<String> = match v.get("deleg") {
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .filter(|s| !s.is_empty())
+                .collect(),
+            _ => Vec::new(),
         };
         let fit = conds.iter().any(|(c, ng)| !ng && r.fit.is_match(c));
         let anaph = r.anaph.is_match(&text) && !get_truthy(&v, "anaph_res");
@@ -255,18 +259,13 @@ impl Norm {
         })
     }
 
-    /// with_deleg(n): 위임 범위 원자를 조건에 붙인 규범 (키 순서는 그대로)
-    fn with_deleg_full(&self) -> String {
-        match &self.deleg {
-            None => self.full.clone(),
-            Some(d) => {
-                let mut v: Value = serde_json::from_str(&self.full).unwrap();
-                if let Some(Value::Array(a)) = v.get_mut("conds") {
-                    a.push(Value::Array(vec![Value::String(d.clone()), Value::Bool(false)]));
-                }
-                dumps(&v)
-            }
+    /// with_deleg(n): 매칭된 위임 범위 원자를 조건에 붙인 규범 (키 순서는 그대로)
+    fn with_deleg_full(&self, deleg: &str) -> String {
+        let mut v: Value = serde_json::from_str(&self.full).unwrap();
+        if let Some(Value::Array(a)) = v.get_mut("conds") {
+            a.push(Value::Array(vec![Value::String(deleg.to_string()), Value::Bool(false)]));
         }
+        dumps(&v)
     }
 }
 
@@ -309,45 +308,93 @@ fn is_specialis(g: &Norm, s: &Norm) -> bool {
     s_has_extra_cond || s.excs.iter().any(|se| !g.excs.iter().any(|ge| ge == se))
 }
 
-pub fn resolved(a: &Norm, b: &Norm) -> Option<String> {
-    if a.law == b.law && a.art == b.art && a.para == b.para
-        && ((a.role == "main" && b.role == "proviso") || (a.role == "proviso" && b.role == "main"))
-    {
-        return Some(PROVISO_WHY.into());
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResolvedKind {
+    Proviso { spec_is_a: bool },
+    Override { spec_is_a: bool },
+    Fit { pos_is_a: bool },
+    Deleg { pos_is_a: bool, atom: String },
+    Specialis { spec_is_a: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Resolved {
+    why: String,
+    kind: ResolvedKind,
+}
+
+fn resolved_detail(a: &Norm, b: &Norm) -> Option<Resolved> {
+    if a.law == b.law && a.art == b.art && a.para == b.para {
+        if a.role == "main" && b.role == "proviso" {
+            return Some(Resolved { why: PROVISO_WHY.into(), kind: ResolvedKind::Proviso { spec_is_a: false } });
+        }
+        if a.role == "proviso" && b.role == "main" {
+            return Some(Resolved { why: PROVISO_WHY.into(), kind: ResolvedKind::Proviso { spec_is_a: true } });
+        }
     }
-    for (x, y) in [(a, b), (b, a)] {
-        if !x.overrides.is_empty() && x.law == y.law && ref_points_to(&x.refs, y.art, "", true) {
-            return Some(format!("'{}' (특칙이 상대 조문을 가리킴)", x.overrides[0]));
-        }
-        if !x.overrides.is_empty() && x.law != y.law && x.level <= y.level && ref_points_to(&x.refs, y.art, &y.law_name, false) {
-            return Some(format!("'{}' (특칙이 상대 법령 조문을 가리킴)", x.overrides[0]));
-        }
-        if x.law == y.law && x.art == y.art && !x.overrides.is_empty() {
-            return Some("같은 조 안의 '불구하고'·'제외하고' 특칙".into());
+    // 특칙('불구하고'·'제외하고'): 명시적 조문 인용 우선, 양쪽이 상호 특칙이면 임의 방향 선택 금지 (#533)
+    let a_ov_same = !a.overrides.is_empty() && a.law == b.law && ref_points_to(&a.refs, b.art, "", true);
+    let b_ov_same = !b.overrides.is_empty() && b.law == a.law && ref_points_to(&b.refs, a.art, "", true);
+    if a_ov_same ^ b_ov_same {
+        let spec_is_a = a_ov_same;
+        let ov = if spec_is_a { &a.overrides[0] } else { &b.overrides[0] };
+        return Some(Resolved {
+            why: format!("'{ov}' (특칙이 상대 조문을 가리킴)"),
+            kind: ResolvedKind::Override { spec_is_a },
+        });
+    }
+    let a_ov_cross = !a.overrides.is_empty() && a.law != b.law && a.level <= b.level && ref_points_to(&a.refs, b.art, &b.law_name, false);
+    let b_ov_cross = !b.overrides.is_empty() && b.law != a.law && b.level <= a.level && ref_points_to(&b.refs, a.art, &a.law_name, false);
+    if a_ov_cross ^ b_ov_cross {
+        let spec_is_a = a_ov_cross;
+        let ov = if spec_is_a { &a.overrides[0] } else { &b.overrides[0] };
+        return Some(Resolved {
+            why: format!("'{ov}' (특칙이 상대 법령 조문을 가리킴)"),
+            kind: ResolvedKind::Override { spec_is_a },
+        });
+    }
+    if !(a_ov_same && b_ov_same) && !(a_ov_cross && b_ov_cross) && a.law == b.law && a.art == b.art {
+        let a_ov_here = !a.overrides.is_empty();
+        let b_ov_here = !b.overrides.is_empty();
+        if a_ov_here ^ b_ov_here {
+            return Some(Resolved {
+                why: "같은 조 안의 '불구하고'·'제외하고' 특칙".into(),
+                kind: ResolvedKind::Override { spec_is_a: a_ov_here },
+            });
         }
     }
-    for (x, y) in [(a, b), (b, a)] {
+    for (pos_is_a, x, y) in [(true, a, b), (false, b, a)] {
         if is_pos(&x.modal) && !is_pos(&y.modal) && x.law == y.law && x.fit {
-            return Some(FIT_WHY.into());
+            return Some(Resolved { why: FIT_WHY.into(), kind: ResolvedKind::Fit { pos_is_a } });
         }
     }
-    for (x, y) in [(a, b), (b, a)] {
-        if let Some(d) = &x.deleg {
-            let k = d.split_once(':').map(|p| p.1).unwrap_or_else(|| panic!("위임 원자에 ':' 가 없다: {d}"));
-            if is_pos(&x.modal) && !is_pos(&y.modal) && x.fam == y.fam && x.level < y.level
-                && deleg_level(k) == Some(y.level)
-                && deleg_basis(y, x.art, &x.law_name)
-            {
-                return Some(DELEG_WHY.into());
+    // 복수 위임(deleg) 전수 순회 (#533)
+    for (pos_is_a, x, y) in [(true, a, b), (false, b, a)] {
+        if is_pos(&x.modal) && !is_pos(&y.modal) && x.fam == y.fam && x.level < y.level {
+            for d in &x.deleg {
+                let k = d.split_once(':').map(|p| p.1).unwrap_or_else(|| panic!("위임 원자에 ':' 가 없다: {d}"));
+                if deleg_level(k) == Some(y.level) && deleg_basis(y, x.art, &x.law_name) {
+                    return Some(Resolved {
+                        why: DELEG_WHY.into(),
+                        kind: ResolvedKind::Deleg { pos_is_a, atom: d.clone() },
+                    });
+                }
             }
         }
     }
     if a.level == b.level {
-        if is_specialis(a, b) || is_specialis(b, a) {
-            return Some(SPECIALIS_WHY.into());
+        if is_specialis(a, b) {
+            return Some(Resolved { why: SPECIALIS_WHY.into(), kind: ResolvedKind::Specialis { spec_is_a: false } });
+        }
+        if is_specialis(b, a) {
+            return Some(Resolved { why: SPECIALIS_WHY.into(), kind: ResolvedKind::Specialis { spec_is_a: true } });
         }
     }
     None
+}
+
+pub fn resolved(a: &Norm, b: &Norm) -> Option<String> {
+    resolved_detail(a, b).map(|r| r.why)
 }
 
 struct Witness {
@@ -569,19 +616,26 @@ fn check_group<W: Write>(ns: &[Norm], st: &mut Stats, out: &mut NormOut<W>) {
                     if a.ext && b.ext {
                         continue;
                     }
-                    if let Some(why) = resolved(a, b) {
-                        let mut d = Dual::new().both("a", &a.brief).both("b", &b.brief).both("why", &js(&why));
-                        if why == FIT_WHY || why == DELEG_WHY {
-                            let (p, q) = if is_pos(&a.modal) { (a, b) } else { (b, a) };
-                            let pf = if why == DELEG_WHY { p.with_deleg_full() } else { p.full.clone() };
-                            d = d.full_only("a_full", &pf).full_only("b_full", &q.full).both("act", &a.act);
-                        } else if why == PROVISO_WHY || why.contains("특칙") {
-                            let spec_is_a = a.role == "proviso" || (!a.overrides.is_empty() && why != PROVISO_WHY);
-                            let (g, sp) = if spec_is_a { (b, a) } else { (a, b) };
-                            d = d.full_only("g_full", &g.full).full_only("s_full", &sp.full).both("act", &a.act).both("marker", "true");
-                        } else if why == SPECIALIS_WHY {
-                            let (g, sp) = if is_specialis(a, b) { (a, b) } else { (b, a) };
-                            d = d.full_only("g_full", &g.full).full_only("s_full", &sp.full).both("act", &a.act);
+                    if let Some(res) = resolved_detail(a, b) {
+                        let mut d = Dual::new().both("a", &a.brief).both("b", &b.brief).both("why", &js(&res.why));
+                        match res.kind {
+                            ResolvedKind::Fit { pos_is_a } => {
+                                let (p, q) = if pos_is_a { (a, b) } else { (b, a) };
+                                d = d.full_only("a_full", &p.full).full_only("b_full", &q.full).both("act", &a.act);
+                            }
+                            ResolvedKind::Deleg { pos_is_a, atom } => {
+                                let (p, q) = if pos_is_a { (a, b) } else { (b, a) };
+                                let pf = p.with_deleg_full(&atom);
+                                d = d.full_only("a_full", &pf).full_only("b_full", &q.full).both("act", &a.act);
+                            }
+                            ResolvedKind::Proviso { spec_is_a } | ResolvedKind::Override { spec_is_a } => {
+                                let (g, sp) = if spec_is_a { (b, a) } else { (a, b) };
+                                d = d.full_only("g_full", &g.full).full_only("s_full", &sp.full).both("act", &a.act).both("marker", "true");
+                            }
+                            ResolvedKind::Specialis { spec_is_a } => {
+                                let (g, sp) = if spec_is_a { (b, a) } else { (a, b) };
+                                d = d.full_only("g_full", &g.full).full_only("s_full", &sp.full).both("act", &a.act);
+                            }
                         }
                         out.res(d, st);
                         continue;
@@ -695,7 +749,7 @@ mod tests {
             refs: vec![],
             art_refs: vec![],
             para_refs: vec![],
-            deleg: None,
+            deleg: vec![],
             fit: false,
             ext: false,
             doc: String::new(),
@@ -721,5 +775,60 @@ mod tests {
         let dup = mk_norm("NOPOWER", &[], &["본", "본"]);
         assert!(!is_specialis(&s, &dup));
         assert!(!is_specialis(&dup, &s));
+    }
+
+    #[test]
+    fn override_direction_does_not_invert_when_a_has_unrelated_override_or_proviso() {
+        // a 는 제9조에 대한 특칙이자 단서(proviso)이지만, b 가 제5조(a)를 명시적으로 특칙으로 배제한다 (#533).
+        let mut a = mk_norm("OBL", &[], &[]);
+        a.law = "\"L1\"".into();
+        a.art = 5000;
+        a.para = "1".into();
+        a.role = "proviso".into();
+        a.overrides = vec!["제9조에도 불구하고".into()];
+        a.refs = vec!["제9조".into()];
+        a.full = r#"{"id":"A","conds":[]}"#.into();
+
+        let mut b = mk_norm("PROH", &[], &[]);
+        b.law = "\"L1\"".into();
+        b.art = 6000;
+        b.para = "1".into();
+        b.overrides = vec!["제5조에도 불구하고".into()];
+        b.refs = vec!["제5조".into()];
+        b.full = r#"{"id":"B","conds":[]}"#.into();
+
+        let r = resolved_detail(&a, &b).expect("b 가 a 를 가리키는 특칙");
+        assert_eq!(r.kind, ResolvedKind::Override { spec_is_a: false });
+
+        // 상호 특칙이면 임의로 한쪽을 특칙으로 고르지 않는다.
+        a.refs.push("제6조".into());
+        assert_eq!(resolved_detail(&a, &b), None);
+    }
+
+    #[test]
+    fn multi_deleg_matches_second_element_and_appends_matched_atom() {
+        let mut parent = mk_norm("PERM", &[], &[]);
+        parent.law = "\"L1\"".into();
+        parent.law_name = "시험법".into();
+        parent.level = 1;
+        parent.art = 3000;
+        parent.deleg = vec!["D1:대통령령".into(), "D2:부령".into()];
+        parent.full = r#"{"conds":[],"deleg":["D1:대통령령","D2:부령"]}"#.into();
+
+        let mut rule = mk_norm("PROH", &[], &[]);
+        rule.law = "\"L3\"".into();
+        rule.law_name = "시험법 시행규칙".into();
+        rule.level = 3;
+        rule.art = 4000;
+        rule.para_refs = vec!["법 제3조".into()];
+        rule.full = r#"{"conds":[]}"#.into();
+
+        let r = resolved_detail(&parent, &rule).expect("두 번째 deleg(부령) 매칭");
+        assert_eq!(
+            r.kind,
+            ResolvedKind::Deleg { pos_is_a: true, atom: "D2:부령".into() }
+        );
+        let full = parent.with_deleg_full("D2:부령");
+        assert!(full.contains(r#"["D2:부령", false]"#));
     }
 }

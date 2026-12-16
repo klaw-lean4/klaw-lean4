@@ -208,6 +208,14 @@ impl EsClient {
         Ok(code == 200)
     }
 
+    pub fn delete_index(&self, index: &str) -> Result<()> {
+        let (code, res) = self.request(Method::DELETE, &format!("/{index}"), None, "application/json")?;
+        if code != 200 && code != 404 {
+            bail!("색인 삭제 실패 ({index}, HTTP {code}): {res}");
+        }
+        Ok(())
+    }
+
     pub fn create_index(
         &self,
         index: &str,
@@ -270,7 +278,8 @@ impl EsClient {
         let (code, res) = self.request(Method::POST, "/_bulk", Some(payload), "application/x-ndjson")?;
         if code != 200 || res.get("errors").and_then(Value::as_bool) == Some(true) {
             let s = res.to_string();
-            bail!("bulk 색인 실패 (HTTP {code}): {}", &s[..s.len().min(500)]);
+            let snippet = truncate_chars(&s, 500);
+            bail!("bulk 색인 실패 (HTTP {code}): {snippet}");
         }
         Ok(docs.len())
     }
@@ -397,9 +406,21 @@ pub fn run(args: &[String]) -> i32 {
     }
 }
 
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncate_chars_is_utf8_safe_for_korean_bulk_errors() {
+        let s = "한글오류".repeat(200);
+        let t = truncate_chars(&s, 500);
+        assert_eq!(t.chars().count(), 500);
+        assert!(t.is_char_boundary(t.len()));
+    }
 
     #[test]
     fn daterange_and_doc_transform() {

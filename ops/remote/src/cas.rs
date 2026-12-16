@@ -487,8 +487,12 @@ impl ContentStore {
                 };
             }
         };
-        let _ = fs::remove_file(&p);
-        self.put_result(shard_id, &data, expected_sha256, worker)
+        // put_result 검증이 통과(rejected 이외)한 경우에만 스테이징 파트 파일을 제거한다 (#539).
+        let res = self.put_result(shard_id, &data, expected_sha256, worker);
+        if res.status != "rejected" {
+            let _ = fs::remove_file(&p);
+        }
+        res
     }
 
     pub fn put_result(

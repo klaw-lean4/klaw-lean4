@@ -253,13 +253,55 @@ fn mask_query_oc(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        if (bytes[i] == b'?' || bytes[i] == b'&')
-            && input[i + 1..].starts_with("OC=")
+        // JSON 필드 형태 `"OC":"secret"` / `"oc": "secret"` 마스킹 (#540)
+        if bytes[i] == b'"'
+            && i + 4 <= bytes.len()
+            && bytes[i + 1].eq_ignore_ascii_case(&b'o')
+            && bytes[i + 2].eq_ignore_ascii_case(&b'c')
+            && bytes[i + 3] == b'"'
         {
-            out.push(bytes[i] as char);
-            out.push_str("OC=[REDACTED]");
-            i += 4;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-')) {
+            let mut j = i + 4;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b':' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'"' {
+                    j += 1;
+                    out.push_str(&input[i..j]);
+                    out.push_str("[REDACTED]");
+                    while j < bytes.len() && bytes[j] != b'"' {
+                        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                            j += 2;
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        // 쿼리·폼 본문·로그·공백 뒤 `OC=`/`oc=` 대소문자 무시 마스킹 (#540)
+        let at_boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if at_boundary
+            && i + 3 <= bytes.len()
+            && bytes[i].eq_ignore_ascii_case(&b'o')
+            && bytes[i + 1].eq_ignore_ascii_case(&b'c')
+            && bytes[i + 2] == b'='
+        {
+            out.push_str(&input[i..i + 3]);
+            out.push_str("[REDACTED]");
+            i += 3;
+            while i < bytes.len()
+                && !matches!(
+                    bytes[i],
+                    b'&' | b'#' | b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b',' | b'}' | b']' | b')' | b';' | b'<' | b'>'
+                )
+            {
                 i += 1;
             }
             continue;
@@ -617,7 +659,6 @@ fn lossy_utf8_capped(bytes: &[u8], max_bytes: usize) -> String {
 fn read_bounded_log_stream<R: Read>(reader: R, max_keep: usize) -> (Vec<String>, bool) {
     let mut br = BufReader::new(reader);
     let mut ring: VecDeque<String> = VecDeque::with_capacity(max_keep);
-    let mut total_bytes: usize = 0;
     let mut stopped_early = false;
     let mut line_buf: Vec<u8> = Vec::with_capacity(MAX_LOG_LINE_BYTES);
 
@@ -667,19 +708,14 @@ fn read_bounded_log_stream<R: Read>(reader: R, max_keep: usize) -> (Vec<String>,
             Err(_) => break,
         };
         br.consume(consumed);
-        total_bytes = total_bytes.saturating_add(consumed);
         if found_nl && push_line(&mut line_buf, &mut ring) {
             stopped_early = true;
             break;
         }
-        if total_bytes > MAX_LOG_DRAIN_BYTES {
-            if !line_buf.is_empty() {
-                let _ = push_line(&mut line_buf, &mut ring);
-            }
-            stopped_early = true;
-            break;
-        }
     }
+    // 링버퍼(max_keep * MAX_LOG_LINE_BYTES)가 이미 메모리를 유한하게 상한 짓므로
+    // 스트림 앞부분에서 byte cap 으로 중단하지 않고 최신 꼬리까지 끝까지 드레인한다 (#540).
+    let _ = MAX_LOG_DRAIN_BYTES;
     (ring.into_iter().collect(), stopped_early)
 }
 
@@ -985,6 +1021,17 @@ mod tests {
         assert_eq!(
             redact_sensitive_log_line(&sample_secret),
             "err at <workspace> and ?OC=[REDACTED] token [REDACTED_GH_TOKEN]"
+        );
+        // 대소문자 무시·경계 기반·JSON 필드 OC 마스킹 (#540)
+        assert_eq!(
+            mask_query_oc("?oc=sec1&OC=sec2 OC=sec3 doc=keep {\"oc\": \"sec4\"}"),
+            "?oc=[REDACTED]&OC=[REDACTED] OC=[REDACTED] doc=keep {\"oc\": \"[REDACTED]\"}"
+        );
+        // UTF-16 서러게이트 페어 디코딩 (#540)
+        assert_eq!(
+            parse_json(r#"{"emoji":"\uD83D\uDE00","ok":"가"}"#)
+                .and_then(|v| v.get("emoji").and_then(|x| x.as_str()).map(String::from)),
+            Some("😀".to_string())
         );
         assert_eq!(
             strip_gh_timestamp("\u{feff}2026-12-15T10:14:23.0322401Z Failed to connect"),

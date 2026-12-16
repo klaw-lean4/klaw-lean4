@@ -26,6 +26,7 @@ extern "C" {
     fn umask(mask: u32) -> u32;
     fn getuid() -> u32;
     fn getpid() -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
     fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
     fn inotify_init1(flags: i32) -> i32;
     fn inotify_add_watch(fd: i32, pathname: *const i8, mask: u32) -> i32;
@@ -142,6 +143,13 @@ pub fn current_uid() -> u32 {
 
 pub fn current_pid() -> u32 {
     unsafe { getpid() as u32 }
+}
+
+pub fn send_signal(pid: u32, sig: i32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    unsafe { kill(pid as i32, sig) == 0 }
 }
 
 pub fn current_user() -> String {
