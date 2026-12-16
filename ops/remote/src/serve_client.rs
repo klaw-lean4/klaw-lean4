@@ -1,0 +1,745 @@
+//! `klaw-serve` HTTP 하트비트 및 워커 연결 클라이언트 (`ops/remote`).
+
+use crate::gpu_batch::GpuWorkerTelemetry;
+use serde::{Deserialize, Serialize};
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::Path;
+use std::time::Duration;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorkerConnectConfig {
+    pub server_url: String,
+    pub worker_id: String,
+    pub heartbeat_interval_sec: u64,
+    pub min_idle_vram_mb: u64,
+    pub audit_sample_bps: u32,
+    pub gpu_enabled: bool,
+    pub gpu_name: Option<String>,
+    pub gpu_busy: Option<bool>,
+    pub vram_free_mb: Option<u64>,
+    pub cpu_pct: Option<f64>,
+    pub free_disk_gb: Option<f64>,
+    pub allowed_job_kinds: Vec<String>,
+    pub active_leases: u64,
+    pub completed_jobs: u64,
+    pub audit_pass_rate: f64,
+}
+
+impl Default for WorkerConnectConfig {
+    fn default() -> Self {
+        Self {
+            server_url: "http://127.0.0.1:18088".to_string(),
+            worker_id: "worker-node-01".to_string(),
+            heartbeat_interval_sec: 30,
+            min_idle_vram_mb: 0,
+            audit_sample_bps: 100,
+            gpu_enabled: true,
+            gpu_name: None,
+            gpu_busy: None,
+            vram_free_mb: None,
+            cpu_pct: None,
+            free_disk_gb: None,
+            allowed_job_kinds: vec![
+                "gpu_earley_batch".to_string(),
+                "gpu_cyk_batch".to_string(),
+            ],
+            active_leases: 0,
+            completed_jobs: 0,
+            audit_pass_rate: 100.0,
+        }
+    }
+}
+
+fn unquote_toml_str(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        let inner = &s[1..s.len() - 1];
+        Ok(inner.replace("\\\"", "\"").replace("\\\\", "\\"))
+    } else if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        Ok(s[1..s.len() - 1].to_string())
+    } else {
+        Err(format!("문자열 TOML 값이 따옴표로 묶여 있지 않음: {s}"))
+    }
+}
+
+fn parse_toml_string_array(raw: &str) -> Result<Vec<String>, String> {
+    let s = raw.trim();
+    if !s.starts_with('[') || !s.ends_with(']') {
+        return Err(format!("배열 TOML 형식이 아님: {s}"));
+    }
+    let inner = s[1..s.len() - 1].trim();
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for part in inner.split(',') {
+        let item = part.trim();
+        if item.is_empty() {
+            continue;
+        }
+        out.push(unquote_toml_str(item)?);
+    }
+    Ok(out)
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_double {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+        } else if ch == '\'' && !in_double {
+            in_single = !in_single;
+        } else if ch == '#' && !in_double && !in_single {
+            return &line[..idx];
+        }
+    }
+    line
+}
+
+/// `WorkersView.tsx`가 생성하는 `worker.toml` 포맷을 파싱한다.
+pub fn parse_worker_toml(text: &str) -> Result<WorkerConnectConfig, String> {
+    let mut cfg = WorkerConnectConfig::default();
+    for (line_no, raw_line) in text.lines().enumerate() {
+        let clean = strip_toml_comment(raw_line).trim();
+        if clean.is_empty() || clean.starts_with('[') {
+            continue;
+        }
+        let Some((k_raw, v_raw)) = clean.split_once('=') else {
+            return Err(format!("worker.toml {}행 구문 오류: {clean}", line_no + 1));
+        };
+        let key = k_raw.trim();
+        let val = v_raw.trim();
+        match key {
+            "server_url" => cfg.server_url = unquote_toml_str(val)?,
+            "worker_id" => cfg.worker_id = unquote_toml_str(val)?,
+            "heartbeat_interval_sec" => {
+                cfg.heartbeat_interval_sec = val
+                    .parse::<u64>()
+                    .map_err(|e| format!("heartbeat_interval_sec 파싱 실패: {e}"))?;
+            }
+            "min_idle_vram_mb" => {
+                cfg.min_idle_vram_mb = val
+                    .parse::<u64>()
+                    .map_err(|e| format!("min_idle_vram_mb 파싱 실패: {e}"))?;
+            }
+            "audit_sample_bps" => {
+                cfg.audit_sample_bps = val
+                    .parse::<u32>()
+                    .map_err(|e| format!("audit_sample_bps 파싱 실패: {e}"))?;
+            }
+            "gpu_enabled" => {
+                cfg.gpu_enabled = val
+                    .parse::<bool>()
+                    .map_err(|e| format!("gpu_enabled 파싱 실패: {e}"))?;
+            }
+            "gpu_name" => {
+                let s = unquote_toml_str(val)?;
+                cfg.gpu_name = if s.trim().is_empty() { None } else { Some(s) };
+            }
+            "gpu_busy" => {
+                cfg.gpu_busy = Some(
+                    val.parse::<bool>()
+                        .map_err(|e| format!("gpu_busy 파싱 실패: {e}"))?,
+                );
+            }
+            "vram_free_mb" => {
+                cfg.vram_free_mb = Some(
+                    val.parse::<u64>()
+                        .map_err(|e| format!("vram_free_mb 파싱 실패: {e}"))?,
+                );
+            }
+            "cpu_pct" => {
+                cfg.cpu_pct = Some(
+                    val.parse::<f64>()
+                        .map_err(|e| format!("cpu_pct 파싱 실패: {e}"))?,
+                );
+            }
+            "free_disk_gb" => {
+                cfg.free_disk_gb = Some(
+                    val.parse::<f64>()
+                        .map_err(|e| format!("free_disk_gb 파싱 실패: {e}"))?,
+                );
+            }
+            "allowed_job_kinds" => {
+                cfg.allowed_job_kinds = parse_toml_string_array(val)?;
+            }
+            "active_leases" => {
+                cfg.active_leases = val
+                    .parse::<u64>()
+                    .map_err(|e| format!("active_leases 파싱 실패: {e}"))?;
+            }
+            "completed_jobs" => {
+                cfg.completed_jobs = val
+                    .parse::<u64>()
+                    .map_err(|e| format!("completed_jobs 파싱 실패: {e}"))?;
+            }
+            "audit_pass_rate" => {
+                cfg.audit_pass_rate = val
+                    .parse::<f64>()
+                    .map_err(|e| format!("audit_pass_rate 파싱 실패: {e}"))?;
+            }
+            _ => {}
+        }
+    }
+    Ok(cfg)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedHttpUrl {
+    pub host: String,
+    pub port: u16,
+    pub base_path: String,
+}
+
+pub fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, String> {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("http:// 스킴만 지원합니다: {trimmed}"))?;
+    let (authority, path_raw) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        return Err(format!("호스트가 비어 있음: {trimmed}"));
+    }
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some((h, tail)) = after_bracket.split_once(']') else {
+            return Err(format!("잘못된 IPv6 주소: {authority}"));
+        };
+        if let Some(p_str) = tail.strip_prefix(':') {
+            let p = p_str
+                .parse::<u16>()
+                .map_err(|e| format!("잘못된 포트: {e}"))?;
+            (h.to_string(), p)
+        } else if tail.is_empty() {
+            (h.to_string(), 80)
+        } else {
+            return Err(format!("잘못된 호스트/포트: {authority}"));
+        }
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        let p = p_str
+            .parse::<u16>()
+            .map_err(|e| format!("잘못된 포트: {e}"))?;
+        (h.to_string(), p)
+    } else {
+        (authority.to_string(), 80)
+    };
+    let base_path = path_raw.trim_end_matches('/').to_string();
+    Ok(ParsedHttpUrl {
+        host,
+        port,
+        base_path,
+    })
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let Some(rel_crlf) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Err("chunked 응답 크기 행이 불완전함".to_string());
+        };
+        let size_line = std::str::from_utf8(&raw[pos..pos + rel_crlf])
+            .map_err(|e| e.to_string())?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let chunk_len = usize::from_str_radix(size_line, 16)
+            .map_err(|e| format!("chunk 크기 파싱 실패({size_line}): {e}"))?;
+        pos += rel_crlf + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        if pos + chunk_len > raw.len() {
+            return Err("chunked 응답 본문이 잘림".to_string());
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len;
+        if raw.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        }
+    }
+    Ok(out)
+}
+
+pub fn post_json(url: &str, endpoint: &str, payload: &serde_json::Value) -> Result<(u16, serde_json::Value), String> {
+    let parsed = parse_http_url(url)?;
+    let full_path = if parsed.base_path.is_empty() {
+        endpoint.to_string()
+    } else {
+        format!("{}{}", parsed.base_path, endpoint)
+    };
+    let body = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+    let host_header = if parsed.host.contains(':') {
+        format!("[{}]:{}", parsed.host, parsed.port)
+    } else {
+        format!("{}:{}", parsed.host, parsed.port)
+    };
+
+    let addr = (parsed.host.as_str(), parsed.port)
+        .to_socket_addrs()
+        .map_err(|e| format!("주소 해석 실패({host_header}): {e}"))?
+        .next()
+        .ok_or_else(|| format!("해석된 소켓 주소 없음({host_header})"))?;
+
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .map_err(|e| format!("서버 연결 실패({host_header}): {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let hdr = format!(
+        "POST {full_path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let mut wire = Vec::with_capacity(hdr.len() + body.len());
+    wire.extend_from_slice(hdr.as_bytes());
+    wire.extend_from_slice(&body);
+    stream
+        .write_all(&wire)
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("HTTP 요청 전송 실패: {e}"))?;
+
+    let mut resp_bytes = Vec::new();
+    stream
+        .read_to_end(&mut resp_bytes)
+        .map_err(|e| format!("HTTP 응답 수신 실패: {e}"))?;
+
+    let Some(hdr_end) = resp_bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err("HTTP 응답 헤더 구분자를 찾을 수 없음".to_string());
+    };
+    let hdr_str = std::str::from_utf8(&resp_bytes[..hdr_end]).map_err(|e| e.to_string())?;
+    let mut lines = hdr_str.lines();
+    let status_line = lines.next().ok_or_else(|| "빈 HTTP 상태 행".to_string())?;
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| format!("HTTP 상태 코드 파싱 실패: {status_line}"))?;
+
+    let mut is_chunked = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            }
+        }
+    }
+
+    let raw_body = &resp_bytes[hdr_end + 4..];
+    let decoded_body = if is_chunked {
+        decode_chunked_body(raw_body)?
+    } else {
+        raw_body.to_vec()
+    };
+    let json_val: serde_json::Value = if decoded_body.is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_slice(&decoded_body)
+            .map_err(|e| format!("응답 JSON 파싱 실패: {e}"))?
+    };
+    Ok((status_code, json_val))
+}
+
+pub fn build_heartbeat_payload(cfg: &WorkerConnectConfig) -> serde_json::Value {
+    let (gpu, gpu_busy, vram_free_mb) = if !cfg.gpu_enabled {
+        (false, false, 0)
+    } else if cfg.gpu_busy.is_some() && cfg.vram_free_mb.is_some() {
+        (
+            true,
+            cfg.gpu_busy.unwrap_or(false),
+            cfg.vram_free_mb.unwrap_or(0),
+        )
+    } else {
+        let probed = GpuWorkerTelemetry::probe_local(15);
+        (
+            true,
+            cfg.gpu_busy.unwrap_or(probed.gpu_busy),
+            cfg.vram_free_mb.unwrap_or(probed.vram_free_mb),
+        )
+    };
+
+    let free_disk_gb = cfg
+        .free_disk_gb
+        .unwrap_or_else(|| crate::sys::disk_free_gb(Path::new(".")));
+    let cpu_pct = cfg.cpu_pct.unwrap_or(0.0);
+
+    let mut obj = serde_json::json!({
+        "worker_id": cfg.worker_id,
+        "gpu": gpu,
+        "gpu_busy": gpu_busy,
+        "vram_free_mb": vram_free_mb,
+        "cpu_pct": cpu_pct,
+        "free_disk_gb": (free_disk_gb * 10.0).round() / 10.0,
+        "active_leases": cfg.active_leases,
+        "completed_jobs": cfg.completed_jobs,
+        "audit_pass_rate": cfg.audit_pass_rate,
+        "audit_sample_bps": cfg.audit_sample_bps,
+        "min_idle_vram_mb": cfg.min_idle_vram_mb,
+        "allowed_job_kinds": cfg.allowed_job_kinds,
+        "online": true,
+    });
+    if gpu {
+        if let Some(name) = cfg.gpu_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            obj["gpu_name"] = serde_json::Value::String(name.to_string());
+        }
+    }
+    obj
+}
+
+pub fn send_heartbeat_once(cfg: &WorkerConnectConfig) -> Result<serde_json::Value, String> {
+    let payload = build_heartbeat_payload(cfg);
+    let (status, resp) = post_json(&cfg.server_url, "/v1/workers/heartbeat", &payload)?;
+    if status >= 400 {
+        return Err(format!("하트비트 HTTP {status}: {resp}"));
+    }
+    if resp.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        return Err(format!("하트비트 거부됨: {resp}"));
+    }
+    Ok(resp)
+}
+
+pub fn run_worker_connect(cfg: &WorkerConnectConfig, once: bool) -> Result<(), String> {
+    if once {
+        let resp = send_heartbeat_once(cfg)?;
+        println!(
+            "{}",
+            serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string())
+        );
+        return Ok(());
+    }
+
+    let interval = Duration::from_secs(cfg.heartbeat_interval_sec.max(1));
+    loop {
+        match send_heartbeat_once(cfg) {
+            Ok(resp) => {
+                println!(
+                    "{}",
+                    serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string())
+                );
+            }
+            Err(e) => {
+                eprintln!("heartbeat error: {e}");
+            }
+        }
+        std::thread::sleep(interval);
+    }
+}
+
+pub fn parse_worker_connect_args(args: &[String]) -> Result<(WorkerConnectConfig, bool), String> {
+    let mut config_path: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == "--config" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| "--config 인자에 경로가 필요합니다".to_string())?;
+            config_path = Some(val.clone());
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut cfg = if let Some(path) = config_path {
+        let txt = std::fs::read_to_string(&path)
+            .map_err(|e| format!("설정 파일 읽기 실패({path}): {e}"))?;
+        parse_worker_toml(&txt)?
+    } else {
+        WorkerConnectConfig::default()
+    };
+
+    let mut once = false;
+    let mut j = 0usize;
+    while j < args.len() {
+        match args[j].as_str() {
+            "--config" => {
+                j += 2;
+            }
+            "--once" => {
+                once = true;
+                j += 1;
+            }
+            flag @ ("--server" | "--serve-url") => {
+                let val = args.get(j + 1).ok_or_else(|| format!("{flag} 값이 필요합니다"))?;
+                cfg.server_url = val.clone();
+                j += 2;
+            }
+            "--worker-id" => {
+                let val = args.get(j + 1).ok_or_else(|| "--worker-id 값이 필요합니다".to_string())?;
+                cfg.worker_id = val.clone();
+                j += 2;
+            }
+            flag @ ("--heartbeat-sec" | "--heartbeat-interval-sec") => {
+                let val = args.get(j + 1).ok_or_else(|| format!("{flag} 값이 필요합니다"))?;
+                cfg.heartbeat_interval_sec = val
+                    .parse::<u64>()
+                    .map_err(|e| format!("{flag} 파싱 실패: {e}"))?;
+                j += 2;
+            }
+            "--min-idle-vram-mb" => {
+                let val = args
+                    .get(j + 1)
+                    .ok_or_else(|| "--min-idle-vram-mb 값이 필요합니다".to_string())?;
+                cfg.min_idle_vram_mb = val
+                    .parse::<u64>()
+                    .map_err(|e| format!("--min-idle-vram-mb 파싱 실패: {e}"))?;
+                j += 2;
+            }
+            flag @ ("--audit-bps" | "--audit-sample-bps") => {
+                let val = args.get(j + 1).ok_or_else(|| format!("{flag} 값이 필요합니다"))?;
+                cfg.audit_sample_bps = val
+                    .parse::<u32>()
+                    .map_err(|e| format!("{flag} 파싱 실패: {e}"))?;
+                j += 2;
+            }
+            "--kinds" => {
+                let val = args.get(j + 1).ok_or_else(|| "--kinds 값이 필요합니다".to_string())?;
+                cfg.allowed_job_kinds = val
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                j += 2;
+            }
+            "--gpu" => {
+                let val = args.get(j + 1).ok_or_else(|| "--gpu 값이 필요합니다".to_string())?;
+                cfg.gpu_enabled = val
+                    .parse::<bool>()
+                    .map_err(|e| format!("--gpu 파싱 실패: {e}"))?;
+                j += 2;
+            }
+            "--gpu-name" => {
+                let val = args.get(j + 1).ok_or_else(|| "--gpu-name 값이 필요합니다".to_string())?;
+                cfg.gpu_name = if val.trim().is_empty() {
+                    None
+                } else {
+                    Some(val.clone())
+                };
+                j += 2;
+            }
+            "--gpu-busy" => {
+                let val = args.get(j + 1).ok_or_else(|| "--gpu-busy 값이 필요합니다".to_string())?;
+                cfg.gpu_busy = Some(
+                    val.parse::<bool>()
+                        .map_err(|e| format!("--gpu-busy 파싱 실패: {e}"))?,
+                );
+                j += 2;
+            }
+            "--vram-free-mb" => {
+                let val = args
+                    .get(j + 1)
+                    .ok_or_else(|| "--vram-free-mb 값이 필요합니다".to_string())?;
+                cfg.vram_free_mb = Some(
+                    val.parse::<u64>()
+                        .map_err(|e| format!("--vram-free-mb 파싱 실패: {e}"))?,
+                );
+                j += 2;
+            }
+            "--cpu-pct" => {
+                let val = args.get(j + 1).ok_or_else(|| "--cpu-pct 값이 필요합니다".to_string())?;
+                cfg.cpu_pct = Some(
+                    val.parse::<f64>()
+                        .map_err(|e| format!("--cpu-pct 파싱 실패: {e}"))?,
+                );
+                j += 2;
+            }
+            "--free-disk-gb" => {
+                let val = args
+                    .get(j + 1)
+                    .ok_or_else(|| "--free-disk-gb 값이 필요합니다".to_string())?;
+                cfg.free_disk_gb = Some(
+                    val.parse::<f64>()
+                        .map_err(|e| format!("--free-disk-gb 파싱 실패: {e}"))?,
+                );
+                j += 2;
+            }
+            other => {
+                return Err(format!("알 수 없는 worker connect 옵션: {other}"));
+            }
+        }
+    }
+
+    if cfg.worker_id.trim().is_empty() {
+        return Err("worker_id가 비어 있습니다".to_string());
+    }
+    Ok((cfg, once))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn parse_worker_toml_matches_workers_view_format() {
+        let sample = r#"
+# Klaw Remote Worker Configuration (ops/remote)
+server_url = "http://127.0.0.1:18088"
+worker_id = "laptop-gpu-node-01"
+heartbeat_interval_sec = 30
+min_idle_vram_mb = 2048
+audit_sample_bps = 100
+gpu_enabled = true
+gpu_name = "NVIDIA RTX 4060 Laptop"
+allowed_job_kinds = ["gpu_earley_batch", "gpu_cyk_batch"]
+"#;
+        let cfg = parse_worker_toml(sample).expect("parse toml");
+        assert_eq!(cfg.server_url, "http://127.0.0.1:18088");
+        assert_eq!(cfg.worker_id, "laptop-gpu-node-01");
+        assert_eq!(cfg.heartbeat_interval_sec, 30);
+        assert_eq!(cfg.min_idle_vram_mb, 2048);
+        assert_eq!(cfg.audit_sample_bps, 100);
+        assert!(cfg.gpu_enabled);
+        assert_eq!(cfg.gpu_name.as_deref(), Some("NVIDIA RTX 4060 Laptop"));
+        assert_eq!(
+            cfg.allowed_job_kinds,
+            vec!["gpu_earley_batch", "gpu_cyk_batch"]
+        );
+    }
+
+    #[test]
+    fn parse_worker_connect_args_overrides_toml() {
+        let dir = std::env::temp_dir().join(format!("klaw_remote_toml_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let toml_path = dir.join("worker.toml");
+        std::fs::write(
+            &toml_path,
+            "server_url = \"http://127.0.0.1:8080\"\nworker_id = \"from-toml\"\nheartbeat_interval_sec = 45\n",
+        )
+        .unwrap();
+
+        let args: Vec<String> = vec![
+            "--config",
+            toml_path.to_str().unwrap(),
+            "--serve-url",
+            "http://127.0.0.1:18088",
+            "--min-idle-vram-mb",
+            "4096",
+            "--audit-bps",
+            "200",
+            "--kinds",
+            "gpu_earley_batch,shard_verify",
+            "--gpu",
+            "true",
+            "--gpu-name",
+            "RTX 4090",
+            "--vram-free-mb",
+            "16384",
+            "--gpu-busy",
+            "false",
+            "--cpu-pct",
+            "12.5",
+            "--free-disk-gb",
+            "250.0",
+            "--once",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let (cfg, once) = parse_worker_connect_args(&args).expect("parse args");
+        assert!(once);
+        assert_eq!(cfg.server_url, "http://127.0.0.1:18088");
+        assert_eq!(cfg.worker_id, "from-toml");
+        assert_eq!(cfg.heartbeat_interval_sec, 45);
+        assert_eq!(cfg.min_idle_vram_mb, 4096);
+        assert_eq!(cfg.audit_sample_bps, 200);
+        assert_eq!(
+            cfg.allowed_job_kinds,
+            vec!["gpu_earley_batch", "shard_verify"]
+        );
+        assert_eq!(cfg.gpu_name.as_deref(), Some("RTX 4090"));
+        assert_eq!(cfg.vram_free_mb, Some(16384));
+        assert_eq!(cfg.gpu_busy, Some(false));
+        assert_eq!(cfg.cpu_pct, Some(12.5));
+        assert_eq!(cfg.free_disk_gb, Some(250.0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn send_heartbeat_once_posts_json_to_mock_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+        let port = listener.local_addr().unwrap().port();
+
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            let (hdr_end, content_len) = loop {
+                let n = stream.read(&mut tmp).expect("read");
+                assert!(n > 0, "unexpected EOF before headers");
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                    let len = hdr_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    break (pos, len);
+                }
+            };
+            while buf.len() < hdr_end + 4 + content_len {
+                let n = stream.read(&mut tmp).expect("read body");
+                assert!(n > 0, "unexpected EOF in body");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let req_str = String::from_utf8_lossy(&buf[..hdr_end]);
+            assert!(req_str.starts_with("POST /v1/workers/heartbeat HTTP/1.1"));
+            let body_bytes = &buf[hdr_end + 4..hdr_end + 4 + content_len];
+            let parsed: serde_json::Value = serde_json::from_slice(body_bytes).unwrap();
+            assert_eq!(parsed["worker_id"], "unit-test-worker");
+            assert_eq!(parsed["gpu"], true);
+            assert_eq!(parsed["vram_free_mb"], 8192);
+
+            let resp_body = r#"{"ok":true,"node":{"worker":"unit-test-worker","online":true}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let cfg = WorkerConnectConfig {
+            server_url: format!("http://127.0.0.1:{port}"),
+            worker_id: "unit-test-worker".to_string(),
+            gpu_enabled: true,
+            gpu_name: Some("Test GPU".to_string()),
+            gpu_busy: Some(false),
+            vram_free_mb: Some(8192),
+            cpu_pct: Some(10.0),
+            free_disk_gb: Some(100.0),
+            ..Default::default()
+        };
+
+        let resp = send_heartbeat_once(&cfg).expect("send heartbeat");
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["node"]["worker"], "unit-test-worker");
+        handle.join().unwrap();
+    }
+}

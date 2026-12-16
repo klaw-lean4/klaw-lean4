@@ -242,17 +242,31 @@ export function WorkersView() {
     `allowed_job_kinds = [${allowedKinds.map((k) => `"${k}"`).join(", ")}]`,
   ].join("\n");
 
+  const workerConnectFlags = [
+    `--server "${trimmedServerUrl}"`,
+    `--worker-id "${trimmedWorkerId}"`,
+    `--min-idle-vram-mb ${minIdleVramMb}`,
+    `--heartbeat-sec ${heartbeatIntervalSec}`,
+    `--audit-bps ${auditSampleBps}`,
+    `--kinds "${allowedKinds.join(",")}"`,
+    `--gpu ${gpuEnabled}`,
+    ...(gpuEnabled && gpuName.trim() ? [`--gpu-name "${gpuName.trim()}"`] : []),
+    ...(gpuEnabled ? [`--vram-free-mb ${vramFreeMb}`, `--gpu-busy ${gpuBusy}`] : []),
+    `--cpu-pct ${cpuPct}`,
+    `--free-disk-gb ${freeDiskGb}`,
+  ].join(" ");
+
   const unixCommand = [
     `curl -sS -X POST "${trimmedServerUrl}/v1/workers/heartbeat" \\`,
     `  -H "Content-Type: application/json" \\`,
     `  -d '{"worker_id":"${trimmedWorkerId}","gpu":${gpuEnabled},"gpu_busy":${gpuEnabled ? gpuBusy : false},"vram_free_mb":${gpuEnabled ? vramFreeMb : 0},"cpu_pct":${cpuPct},"free_disk_gb":${freeDiskGb}}' && \\`,
-    `klaw-worker --server "${trimmedServerUrl}" --worker-id "${trimmedWorkerId}" --min-idle-vram-mb ${minIdleVramMb} --heartbeat-sec ${heartbeatIntervalSec} --audit-bps ${auditSampleBps} --kinds "${allowedKinds.join(",")}"`,
+    `klaw-remote worker connect ${workerConnectFlags}`,
   ].join("\n");
 
   const windowsCommand = [
     `$body = @{ worker_id = "${trimmedWorkerId}"; gpu = $${gpuEnabled}; gpu_busy = $${gpuEnabled ? gpuBusy : false}; vram_free_mb = ${gpuEnabled ? vramFreeMb : 0}; cpu_pct = ${cpuPct}; free_disk_gb = ${freeDiskGb} } | ConvertTo-Json`,
     `Invoke-RestMethod -Method Post -Uri "${trimmedServerUrl}/v1/workers/heartbeat" -ContentType "application/json" -Body $body`,
-    `klaw-worker.exe --server "${trimmedServerUrl}" --worker-id "${trimmedWorkerId}" --min-idle-vram-mb ${minIdleVramMb} --heartbeat-sec ${heartbeatIntervalSec} --audit-bps ${auditSampleBps} --kinds "${allowedKinds.join(",")}"`,
+    `klaw-remote.exe worker connect ${workerConnectFlags}`,
   ].join("\n");
 
   function downloadWorkerToml() {
