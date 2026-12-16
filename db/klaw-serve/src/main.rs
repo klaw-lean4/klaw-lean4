@@ -17,7 +17,9 @@ fn usage() {
            --bind <HOST:PORT>         바인딩 주소 (기본: 127.0.0.1:8088)\n\
            --plane2-snapshot <FILE>   오프라인 시점 질의용 Plane 2 스냅샷 JSON 파일\n\
            --pg-psql <CMD>            PostgreSQL 17 시점 질의용 psql 실행 명령\n\
-           --openapi <FILE>           서빙할 db/openapi.yaml 경로"
+           --openapi <FILE>           서빙할 db/openapi.yaml 경로\n\
+           --reviews-file <FILE>      포털 리뷰 JSONL 영속 파일 (기본: <store>/portal_reviews.jsonl)\n\
+           --coordinator-state <FILE> ops/remote 코디네이터 state.json 또는 workers.json 경로"
     );
 }
 
@@ -33,6 +35,8 @@ fn main() -> ExitCode {
     let mut plane2_snap: Option<PathBuf> = None;
     let mut pg_psql: Option<String> = None;
     let mut openapi_path: Option<PathBuf> = None;
+    let mut reviews_file: Option<PathBuf> = None;
+    let mut coord_state: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -55,6 +59,14 @@ fn main() -> ExitCode {
             }
             "--openapi" if i + 1 < args.len() => {
                 openapi_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--reviews-file" if i + 1 < args.len() => {
+                reviews_file = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--coordinator-state" if i + 1 < args.len() => {
+                coord_state = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "-h" | "--help" => {
@@ -93,7 +105,16 @@ fn main() -> ExitCode {
     };
 
     let resolved_openapi = openapi_path.or_else(|| find_default_openapi_path(&sdir));
-    let state = match ServeState::load(&sdir, plane2, resolved_openapi.as_deref()) {
+    let reviews_explicit = reviews_file.is_some();
+    let resolved_reviews = reviews_file.unwrap_or_else(|| sdir.join("portal_reviews.jsonl"));
+    let state = match ServeState::load_with_options(
+        &sdir,
+        plane2,
+        resolved_openapi.as_deref(),
+        Some(resolved_reviews),
+        reviews_explicit,
+        coord_state,
+    ) {
         Ok(st) => Arc::new(st),
         Err(e) => {
             eprintln!("klaw-serve: 저장소 초기화 실패: {e}");

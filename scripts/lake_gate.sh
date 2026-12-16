@@ -93,9 +93,11 @@ if [ -n "$replay" ]; then
     replay_args=("$replay" "${replay_mods[@]}")
     [ "${#replay_mods[@]}" -gt 0 ] || say "replay 할 모듈이 없음 (${replay//.//}/)"
     if [ "$jobs" -gt 1 ] && [ "${#replay_args[@]}" -gt "$jobs" ] && \
-       lc_env=$(cd "$dir" && lake env sh -c 'printf "%s\n%s\n" "$(command -v leanchecker)" "$LEAN_PATH"' 2>/dev/null); then
-      lc_bin=$(printf '%s\n' "$lc_env" | sed -n '1p')
-      lc_path=$(printf '%s\n' "$lc_env" | sed -n '2p')
+       lc_env=$(cd "$dir" && lake env sh -c 'printf "LC_BIN:%s\nLC_PATH:%s\nLC_LD:%s\nLC_DYLD:%s\n" "$(command -v leanchecker)" "$LEAN_PATH" "$LD_LIBRARY_PATH" "$DYLD_LIBRARY_PATH"' 2>/dev/null); then
+      lc_bin=$(printf '%s\n' "$lc_env" | sed -n 's/^LC_BIN://p' | head -n 1)
+      lc_path=$(printf '%s\n' "$lc_env" | sed -n 's/^LC_PATH://p' | head -n 1)
+      lc_ld=$(printf '%s\n' "$lc_env" | sed -n 's/^LC_LD://p' | head -n 1)
+      lc_dyld=$(printf '%s\n' "$lc_env" | sed -n 's/^LC_DYLD://p' | head -n 1)
       if [ -n "$lc_bin" ] && [ -x "$lc_bin" ] && [ -n "$lc_path" ]; then
         total=${#replay_args[@]}
         batch_sz=$(( (total + jobs - 1) / jobs ))
@@ -108,7 +110,7 @@ if [ -n "$replay" ]; then
           b_log="$log.replay.b$b_idx"
           b_logs+=("$b_log")
           (
-            cd "$dir" && LEAN_PATH="$lc_path" "$lc_bin" "${replay_args[@]:$idx:$batch_sz}" 2>&1
+            cd "$dir" && LEAN_PATH="$lc_path" LD_LIBRARY_PATH="$lc_ld" DYLD_LIBRARY_PATH="$lc_dyld" "$lc_bin" "${replay_args[@]:$idx:$batch_sz}" 2>&1
           ) > "$b_log" &
           pids+=($!)
           idx=$((idx + batch_sz))

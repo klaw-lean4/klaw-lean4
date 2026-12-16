@@ -3429,13 +3429,14 @@ fn collect_lake_modules(lean_dir: &Path) -> (Vec<String>, Vec<String>) {
 fn collect_files_with_ext(root: &Path, base: &Path, ext: &str, out: &mut Vec<(String, PathBuf)>) {
     let Ok(rd) = fs::read_dir(root) else { return };
     for ent in rd.flatten() {
+        let Ok(ft) = ent.file_type() else { continue };
         let p = ent.path();
-        if p.is_dir() {
+        if ft.is_dir() {
             if p.file_name().and_then(|s| s.to_str()) == Some(".lake") {
                 continue;
             }
             collect_files_with_ext(&p, base, ext, out);
-        } else if p.extension().and_then(|s| s.to_str()) == Some(ext) {
+        } else if ft.is_file() && p.extension().and_then(|s| s.to_str()) == Some(ext) {
             if let Ok(rel) = p.strip_prefix(base) {
                 out.push((rel.to_string_lossy().replace('\\', "/"), p));
             }
@@ -3518,6 +3519,8 @@ fn max_kernel_olean_mtime(lean_dir: &Path, kernel_mods: &[String]) -> Option<std
 }
 
 /// `.olean` 이 없거나 `.lean` 소스 / 커널 `.olean` 보다 오래된 모듈만 남긴다.
+/// 참고: 생성 모듈 간 전이적 import 의존성은 추론하지 않는 빠른 mtime 사전 필터이며,
+/// 바로 뒤이어 실행되는 전체 `lake build` 가 lake 자체의 의존성 그래프로 누락 없이 마무리한다.
 fn filter_stale_lake_modules(
     lean_dir: &Path,
     mods: &[String],
