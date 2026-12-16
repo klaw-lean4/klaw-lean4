@@ -523,7 +523,7 @@ pub fn definitions(text: &str) -> Vec<Def> {
                     why = Some("noLawRef");
                 } else {
                     let (a, p, i) = prev.unwrap();
-                    // #611: 같은 호 갈래(제N호의M)는 호 단위 인코딩(N*1000+M)으로 더한다. 호를 새로 정하지 않으면 기존 위치의 호 갈래를 그대로 둔다.
+                    // #611: 같은 호 갈래(제N호의M)는 호 단위 인코딩(N*1000+M)으로 더한다. 호를 새로 정하지 않으면 기존 호의 갈래 번호를 바꾸고, 새로 정하면 기존 호를 덮는다.
                     let item_sub = |r: &crate::pyre::Caps| r.g(4).map(int_sat).unwrap_or(0);
                     let item_of = |r: &crate::pyre::Caps, base: i64| -> i64 {
                         match r.g(3) {
@@ -534,7 +534,7 @@ pub fn definitions(text: &str) -> Vec<Def> {
                     where_ = Some(match r.gs(1) {
                         "조" => (a, r.g(2).map(int_sat).unwrap_or(p), item_of(&r, 0)),
                         "항" => (a, p, item_of(&r, 0)),
-                        _ => (a, p, i.saturating_add(item_sub(&r))),
+                        _ => (a, p, i.div_euclid(1000).saturating_mul(1000).saturating_add(item_sub(&r))),
                     });
                 }
             }
