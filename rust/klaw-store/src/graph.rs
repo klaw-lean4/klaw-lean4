@@ -213,6 +213,25 @@ impl KlawGraph {
         }
     }
 
+    /// 1-hop 정방향 인접 `(targets, metas)` 슬라이스. 호출당 할당이 없다.
+    ///
+    /// `cites` 는 `Vec` 을 만들기 때문에 대규모 그래프를 훑는 BFS·도달성 계산에서
+    /// 노드마다 할당이 생긴다. 순회만 필요한 경로는 이 슬라이스를 쓴다.
+    pub fn out_edges(&self, u: u32) -> (&[u32], &[EdgeMeta]) {
+        let idx = u as usize;
+        let s = self.fwd_offsets[idx] as usize;
+        let e = self.fwd_offsets[idx + 1] as usize;
+        (&self.fwd_targets[s..e], &self.fwd_meta[s..e])
+    }
+
+    /// 1-hop 역방향 피인용 원천 인덱스 슬라이스. 호출당 할당이 없다.
+    pub fn in_sources(&self, v: u32) -> &[u32] {
+        let idx = v as usize;
+        let s = self.rev_offsets[idx] as usize;
+        let e = self.rev_offsets[idx + 1] as usize;
+        &self.rev_sources[s..e]
+    }
+
     /// 1-hop 정방향 인용 목록 `(dst_idx, &EdgeMeta)`.
     pub fn cites(&self, u: u32) -> Vec<(u32, &EdgeMeta)> {
         let s = self.fwd_offsets[u as usize] as usize;
