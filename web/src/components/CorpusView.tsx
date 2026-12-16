@@ -1,60 +1,161 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Filter, ShieldAlert } from "lucide-react";
 import { listFindings } from "../api/client";
 import type { VerifyFinding } from "../types";
+import { HelpHint } from "./HelpHint";
 
 const GRADES = ["ALL", "A", "B", "C", "M"] as const;
 
+const GRADE_META: Record<
+  "A" | "B" | "C" | "M",
+  { label: string; color: string; badge: string }
+> = {
+  A: {
+    label: "등급 A · 인용/형식 결함",
+    color: "#ef4444",
+    badge: "bg-rose-500/12 text-rose-700 dark:text-rose-300 border-rose-500/30",
+  },
+  B: {
+    label: "등급 B · 적합 조건 해소",
+    color: "#10b981",
+    badge: "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border-emerald-500/30",
+  },
+  C: {
+    label: "등급 C · 규범 충돌 후보",
+    color: "#f59e0b",
+    badge: "bg-amber-500/12 text-amber-700 dark:text-amber-300 border-amber-500/30",
+  },
+  M: {
+    label: "등급 M · 정의 불일치/기타",
+    color: "#0ea5e9",
+    badge: "bg-sky-500/12 text-sky-700 dark:text-sky-300 border-sky-500/30",
+  },
+};
+
 export function CorpusView() {
   const [grade, setGrade] = useState<string>("ALL");
-  const [findings, setFindings] = useState<VerifyFinding[]>([]);
+  const [allFindings, setAllFindings] = useState<VerifyFinding[]>([]);
 
   useEffect(() => {
-    void listFindings(undefined, grade).then(setFindings);
-  }, [grade]);
+    void listFindings(undefined, "ALL").then(setAllFindings);
+  }, []);
+
+  const gradeCounts = useMemo(() => {
+    const counts = { A: 0, B: 0, C: 0, M: 0 };
+    for (const f of allFindings) {
+      if (f.grade in counts) counts[f.grade] += 1;
+    }
+    return counts;
+  }, [allFindings]);
+
+  const totalCount = Math.max(1, allFindings.length);
+  const filtered = useMemo(() => {
+    if (grade === "ALL") return allFindings;
+    return allFindings.filter((f) => f.grade === grade);
+  }, [allFindings, grade]);
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-        <div className="flex items-center gap-2 text-sm font-semibold text-slate-200">
-          <ShieldAlert className="w-4 h-4 text-amber-400" />
-          코퍼스 검증 발견 탐색 (등급 A·B·C·M)
+      {/* Header + Filter */}
+      <div className="rounded-2xl border border-border bg-card p-4 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-sm font-semibold text-card-foreground">
+            <ShieldAlert className="w-4 h-4 text-primary shrink-0" />
+            <span>코퍼스 검증 발견 탐색 (등급 A·B·C·M)</span>
+            <HelpHint text="A는 인용·형식 결함, B는 적합 조건 해소(증명 완료), C는 규범 충돌 후보, M은 정의 불일치 및 기타 검토 대상을 의미합니다." />
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Filter className="w-3.5 h-3.5 text-muted-foreground mr-1" />
+            {GRADES.map((g) => (
+              <button
+                key={g}
+                type="button"
+                onClick={() => setGrade(g)}
+                className={`rounded-xl px-3 py-1 text-xs font-semibold border transition-colors ${
+                  grade === g
+                    ? "border-primary bg-primary text-primary-foreground"
+                    : "border-border bg-secondary/70 text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                {g === "ALL" ? `전체 (${allFindings.length})` : `등급 ${g} (${gradeCounts[g]})`}
+              </button>
+            ))}
+          </div>
         </div>
-        <div className="flex items-center gap-1.5">
-          <Filter className="w-3.5 h-3.5 text-slate-400 mr-1" />
-          {GRADES.map((g) => (
-            <button
-              key={g}
-              onClick={() => setGrade(g)}
-              className={`rounded-lg px-3 py-1 text-xs font-semibold border ${
-                grade === g
-                  ? "border-indigo-400 bg-indigo-500/20 text-indigo-200"
-                  : "border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200"
-              }`}
-            >
-              {g === "ALL" ? "전체" : `등급 ${g}`}
-            </button>
-          ))}
+
+        {/* Grade Distribution Stacked Bar */}
+        <div className="space-y-2">
+          <div className="h-3.5 w-full rounded-full bg-secondary overflow-hidden flex border border-border">
+            {(["A", "B", "C", "M"] as const).map((g) => {
+              const cnt = gradeCounts[g];
+              if (cnt === 0) return null;
+              const pct = (cnt / totalCount) * 100;
+              return (
+                <button
+                  key={g}
+                  type="button"
+                  onClick={() => setGrade((prev) => (prev === g ? "ALL" : g))}
+                  aria-label={`${GRADE_META[g].label} ${cnt}건`}
+                  style={{
+                    width: `${pct}%`,
+                    backgroundColor: GRADE_META[g].color,
+                  }}
+                  className="h-full transition-opacity hover:opacity-85"
+                />
+              );
+            })}
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+            <div className="flex flex-wrap items-center gap-3">
+              {(["A", "B", "C", "M"] as const).map((g) => (
+                <button
+                  key={g}
+                  type="button"
+                  onClick={() => setGrade((prev) => (prev === g ? "ALL" : g))}
+                  className="inline-flex items-center gap-1.5 hover:text-foreground"
+                >
+                  <span
+                    className="w-2.5 h-2.5 rounded-full shrink-0"
+                    style={{ backgroundColor: GRADE_META[g].color }}
+                  />
+                  <span>{GRADE_META[g].label}</span>
+                  <span className="font-mono font-semibold tabular-nums text-card-foreground">
+                    {gradeCounts[g]}
+                  </span>
+                </button>
+              ))}
+            </div>
+            <span className="font-mono tabular-nums">총 {allFindings.length}건</span>
+          </div>
         </div>
       </div>
 
+      {/* Findings Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-        {findings.map((f) => (
+        {filtered.map((f) => (
           <div
             key={String(f.id)}
-            className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-2"
+            className="rounded-2xl border border-border bg-card p-4 space-y-2 min-w-0"
           >
-            <div className="flex items-center justify-between gap-2">
-              <span className="rounded bg-indigo-500/15 px-2 py-0.5 text-xs font-semibold text-indigo-300">
+            <div className="flex items-center justify-between gap-2 min-w-0">
+              <span
+                className={`rounded-md border px-2 py-0.5 text-xs font-semibold truncate ${
+                  GRADE_META[f.grade]?.badge ?? "bg-primary/15 text-primary border-primary/30"
+                }`}
+              >
                 등급 {f.grade} · {f.finding_kind}
               </span>
-              <span className="text-[11px] font-mono text-slate-400">{f.law_id}</span>
+              <span className="text-[11px] font-mono text-muted-foreground shrink-0">
+                {f.law_id}
+              </span>
             </div>
-            <div className="text-sm font-semibold text-slate-100">{f.law_name ?? f.law_id}</div>
-            <p className="text-xs text-slate-300 leading-relaxed">{f.summary}</p>
-            <div className="pt-1 text-[11px] font-mono text-slate-500 flex justify-between">
-              <span>{f.lean_theorem}</span>
-              <span>{f.snap_date}</span>
+            <div className="text-sm font-semibold text-card-foreground truncate">
+              {f.law_name ?? f.law_id}
+            </div>
+            <p className="text-xs text-muted-foreground leading-relaxed">{f.summary}</p>
+            <div className="pt-1 text-[11px] font-mono text-muted-foreground flex items-center justify-between gap-2 min-w-0">
+              <span className="truncate">{f.lean_theorem}</span>
+              <span className="shrink-0 tabular-nums">{f.snap_date}</span>
             </div>
           </div>
         ))}

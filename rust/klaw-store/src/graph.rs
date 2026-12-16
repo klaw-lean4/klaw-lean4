@@ -923,8 +923,14 @@ impl KlawGraphView {
     }
 
     pub fn cites_iter(&self, u: u32) -> impl Iterator<Item = (u32, EdgeMeta)> + '_ {
-        let s = read_u32_at(&self.data, self.fwd_offsets_off, u as usize) as usize;
-        let e = read_u32_at(&self.data, self.fwd_offsets_off, u as usize + 1) as usize;
+        let (s, e) = if (u as usize) < self.node_count() {
+            (
+                read_u32_at(&self.data, self.fwd_offsets_off, u as usize) as usize,
+                read_u32_at(&self.data, self.fwd_offsets_off, u as usize + 1) as usize,
+            )
+        } else {
+            (0, 0)
+        };
         (s..e).map(move |i| {
             let target = read_u32_at(&self.data, self.fwd_targets_off, i);
             let meta = self.edge_meta_at(i as u32);
@@ -933,8 +939,14 @@ impl KlawGraphView {
     }
 
     pub fn cited_by_iter(&self, v: u32) -> impl Iterator<Item = (u32, EdgeMeta)> + '_ {
-        let s = read_u32_at(&self.data, self.rev_offsets_off, v as usize) as usize;
-        let e = read_u32_at(&self.data, self.rev_offsets_off, v as usize + 1) as usize;
+        let (s, e) = if (v as usize) < self.node_count() {
+            (
+                read_u32_at(&self.data, self.rev_offsets_off, v as usize) as usize,
+                read_u32_at(&self.data, self.rev_offsets_off, v as usize + 1) as usize,
+            )
+        } else {
+            (0, 0)
+        };
         (s..e).map(move |i| {
             let src = read_u32_at(&self.data, self.rev_sources_off, i);
             let eid = read_u32_at(&self.data, self.rev_edge_ids_off, i);
@@ -1061,6 +1073,9 @@ mod tests {
             let view_cited_by: Vec<(u32, EdgeMeta)> = view.cited_by_iter(u).collect();
             assert_eq!(view_cited_by, owned_cited_by);
         }
+
+        assert_eq!(view.cites_iter(view.node_count() as u32).count(), 0);
+        assert_eq!(view.cited_by_iter(view.node_count() as u32).count(), 0);
 
         let mut bad = sample_graph();
         bad.fwd_targets[0] = 9999;

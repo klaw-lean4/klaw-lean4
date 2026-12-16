@@ -1,11 +1,11 @@
 //! `klaw-serve` HTTP 하트비트 및 워커 연결 클라이언트 (`ops/remote`).
 
-use crate::gpu_batch::GpuWorkerTelemetry;
+use crate::gpu_batch::{GpuWorkerTelemetry, IdleVramGate, VramGateConfig};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkerConnectConfig {
@@ -25,6 +25,20 @@ pub struct WorkerConnectConfig {
     pub active_leases: u64,
     pub completed_jobs: u64,
     pub audit_pass_rate: f64,
+    #[serde(default)]
+    pub claim_jobs: bool,
+    #[serde(default = "default_vram_hysteresis_mb")]
+    pub vram_hysteresis_mb: u64,
+    #[serde(default = "default_busy_hysteresis_pct")]
+    pub busy_hysteresis_pct: u64,
+}
+
+fn default_vram_hysteresis_mb() -> u64 {
+    256
+}
+
+fn default_busy_hysteresis_pct() -> u64 {
+    5
 }
 
 impl Default for WorkerConnectConfig {
@@ -49,6 +63,9 @@ impl Default for WorkerConnectConfig {
             active_leases: 0,
             completed_jobs: 0,
             audit_pass_rate: 100.0,
+            claim_jobs: false,
+            vram_hysteresis_mb: default_vram_hysteresis_mb(),
+            busy_hysteresis_pct: default_busy_hysteresis_pct(),
         }
     }
 }
@@ -207,6 +224,21 @@ pub fn parse_worker_toml(text: &str) -> Result<WorkerConnectConfig, String> {
                 cfg.audit_pass_rate = val
                     .parse::<f64>()
                     .map_err(|e| format!("audit_pass_rate 파싱 실패: {e}"))?;
+            }
+            "claim_jobs" => {
+                cfg.claim_jobs = val
+                    .parse::<bool>()
+                    .map_err(|e| format!("claim_jobs 파싱 실패: {e}"))?;
+            }
+            "vram_hysteresis_mb" => {
+                cfg.vram_hysteresis_mb = val
+                    .parse::<u64>()
+                    .map_err(|e| format!("vram_hysteresis_mb 파싱 실패: {e}"))?;
+            }
+            "busy_hysteresis_pct" => {
+                cfg.busy_hysteresis_pct = val
+                    .parse::<u64>()
+                    .map_err(|e| format!("busy_hysteresis_pct 파싱 실패: {e}"))?;
             }
             _ => {}
         }
@@ -375,13 +407,27 @@ pub fn post_json(url: &str, endpoint: &str, payload: &serde_json::Value) -> Resu
     Ok((status_code, json_val))
 }
 
-pub fn build_heartbeat_payload(cfg: &WorkerConnectConfig) -> serde_json::Value {
+fn now_unix_secs_f64() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn is_gpu_job_kind(kind: &str) -> bool {
+    let lower = kind.trim().to_ascii_lowercase();
+    lower.starts_with("gpu_") || lower.contains("_gpu")
+}
+
+pub fn probe_worker_telemetry(
+    cfg: &WorkerConnectConfig,
+) -> (bool, bool, u64, Option<String>, String) {
     let explicit_cpu = cfg
         .gpu_backend
         .as_deref()
         .map(|s| s.trim().eq_ignore_ascii_case("cpu"))
         .unwrap_or(false);
-    let (gpu, gpu_busy, vram_free_mb, gpu_name, gpu_backend) = if !cfg.gpu_enabled || explicit_cpu {
+    if !cfg.gpu_enabled || explicit_cpu {
         (false, false, 0, None, "cpu".to_string())
     } else if cfg.gpu_busy.is_some() && cfg.vram_free_mb.is_some() {
         let gname = cfg
@@ -435,7 +481,11 @@ pub fn build_heartbeat_payload(cfg: &WorkerConnectConfig) -> serde_json::Value {
                 }
             });
         (gpu, gpu_busy, vram_free_mb, gname, gbackend)
-    };
+    }
+}
+
+pub fn build_heartbeat_payload(cfg: &WorkerConnectConfig) -> serde_json::Value {
+    let (gpu, gpu_busy, vram_free_mb, gpu_name, gpu_backend) = probe_worker_telemetry(cfg);
 
     let free_disk_gb = cfg
         .free_disk_gb
@@ -478,9 +528,146 @@ pub fn send_heartbeat_once(cfg: &WorkerConnectConfig) -> Result<serde_json::Valu
     Ok(resp)
 }
 
+pub fn claim_job_once(
+    cfg: &WorkerConnectConfig,
+    allowed_job_kinds: &[String],
+    vram_free_mb: u64,
+) -> Result<Option<serde_json::Value>, String> {
+    let payload = serde_json::json!({
+        "worker_id": cfg.worker_id,
+        "allowed_job_kinds": allowed_job_kinds,
+        "vram_free_mb": vram_free_mb,
+    });
+    let (status, resp) = post_json(&cfg.server_url, "/v1/workers/jobs/claim", &payload)?;
+    if status >= 400 {
+        return Err(format!("작업 클레임 HTTP {status}: {resp}"));
+    }
+    if resp.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        return Err(format!("작업 클레임 거부됨: {resp}"));
+    }
+    match resp.get("job") {
+        Some(v) if !v.is_null() => Ok(Some(v.clone())),
+        _ => Ok(None),
+    }
+}
+
+pub fn report_job_result(
+    cfg: &WorkerConnectConfig,
+    job_id: &str,
+    status_str: &str,
+    summary: &str,
+    duration_ms: u64,
+) -> Result<serde_json::Value, String> {
+    let payload = serde_json::json!({
+        "worker_id": cfg.worker_id,
+        "status": status_str,
+        "summary": summary,
+        "duration_ms": duration_ms,
+    });
+    let endpoint = format!("/v1/workers/jobs/{job_id}/result");
+    let (status, resp) = post_json(&cfg.server_url, &endpoint, &payload)?;
+    if status >= 400 {
+        return Err(format!("작업 결과 보고 HTTP {status}: {resp}"));
+    }
+    if resp.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        return Err(format!("작업 결과 보고 거부됨: {resp}"));
+    }
+    Ok(resp)
+}
+
+pub fn build_idle_vram_gate(cfg: &WorkerConnectConfig) -> IdleVramGate {
+    IdleVramGate::new(VramGateConfig {
+        min_idle_vram_mb: cfg.min_idle_vram_mb,
+        vram_hysteresis_mb: cfg.vram_hysteresis_mb,
+        busy_hysteresis_pct: cfg.busy_hysteresis_pct,
+        ..VramGateConfig::default()
+    })
+}
+
+pub fn run_worker_cycle(
+    cfg: &mut WorkerConnectConfig,
+    gate: &mut IdleVramGate,
+    now_sec: f64,
+) -> Result<serde_json::Value, String> {
+    let hb_resp = send_heartbeat_once(cfg)?;
+    if !cfg.claim_jobs {
+        return Ok(hb_resp);
+    }
+
+    let (gpu, gpu_busy, vram_free_mb, _, _) = probe_worker_telemetry(cfg);
+    let decision = gate.evaluate_telemetry(
+        GpuWorkerTelemetry {
+            gpu,
+            gpu_busy,
+            vram_free_mb,
+        },
+        now_sec,
+    );
+
+    let (claim_kinds, effective_vram) = if decision.allowed {
+        (cfg.allowed_job_kinds.clone(), vram_free_mb)
+    } else {
+        let non_gpu: Vec<String> = cfg
+            .allowed_job_kinds
+            .iter()
+            .filter(|k| !is_gpu_job_kind(k))
+            .cloned()
+            .collect();
+        (non_gpu, 0)
+    };
+
+    if claim_kinds.is_empty() {
+        return Ok(serde_json::json!({
+            "heartbeat": hb_resp,
+            "gate_allowed": decision.allowed,
+            "gate_reason": decision.reason,
+            "claimed_job": null,
+        }));
+    }
+
+    let claimed = claim_job_once(cfg, &claim_kinds, effective_vram)?;
+    if let Some(job) = claimed {
+        let started = Instant::now();
+        let job_id = job
+            .get("job_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "클레임된 작업에 job_id가 없습니다".to_string())?
+            .to_string();
+        let kind = job
+            .get("kind")
+            .or_else(|| job.get("batch_kind"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        let shard_id = job
+            .get("shard_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let summary = format!("acknowledged {kind} on {shard_id}");
+        let result_resp = report_job_result(cfg, &job_id, "completed", &summary, duration_ms)?;
+        cfg.completed_jobs = cfg.completed_jobs.saturating_add(1);
+        return Ok(serde_json::json!({
+            "heartbeat": hb_resp,
+            "gate_allowed": decision.allowed,
+            "gate_reason": decision.reason,
+            "claimed_job": job,
+            "result": result_resp,
+        }));
+    }
+
+    Ok(serde_json::json!({
+        "heartbeat": hb_resp,
+        "gate_allowed": decision.allowed,
+        "gate_reason": decision.reason,
+        "claimed_job": null,
+    }))
+}
+
 pub fn run_worker_connect(cfg: &WorkerConnectConfig, once: bool) -> Result<(), String> {
+    let mut local_cfg = cfg.clone();
+    let mut gate = build_idle_vram_gate(&local_cfg);
     if once {
-        let resp = send_heartbeat_once(cfg)?;
+        let resp = run_worker_cycle(&mut local_cfg, &mut gate, now_unix_secs_f64())?;
         println!(
             "{}",
             serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string())
@@ -488,9 +675,9 @@ pub fn run_worker_connect(cfg: &WorkerConnectConfig, once: bool) -> Result<(), S
         return Ok(());
     }
 
-    let interval = Duration::from_secs(cfg.heartbeat_interval_sec.max(1));
+    let interval = Duration::from_secs(local_cfg.heartbeat_interval_sec.max(1));
     loop {
-        match send_heartbeat_once(cfg) {
+        match run_worker_cycle(&mut local_cfg, &mut gate, now_unix_secs_f64()) {
             Ok(resp) => {
                 println!(
                     "{}",
@@ -538,6 +725,32 @@ pub fn parse_worker_connect_args(args: &[String]) -> Result<(WorkerConnectConfig
             "--once" => {
                 once = true;
                 j += 1;
+            }
+            "--claim-jobs" => {
+                cfg.claim_jobs = true;
+                j += 1;
+            }
+            "--no-claim-jobs" => {
+                cfg.claim_jobs = false;
+                j += 1;
+            }
+            "--vram-hysteresis-mb" => {
+                let val = args
+                    .get(j + 1)
+                    .ok_or_else(|| "--vram-hysteresis-mb 값이 필요합니다".to_string())?;
+                cfg.vram_hysteresis_mb = val
+                    .parse::<u64>()
+                    .map_err(|e| format!("--vram-hysteresis-mb 파싱 실패: {e}"))?;
+                j += 2;
+            }
+            "--busy-hysteresis-pct" => {
+                let val = args
+                    .get(j + 1)
+                    .ok_or_else(|| "--busy-hysteresis-pct 값이 필요합니다".to_string())?;
+                cfg.busy_hysteresis_pct = val
+                    .parse::<u64>()
+                    .map_err(|e| format!("--busy-hysteresis-pct 파싱 실패: {e}"))?;
+                j += 2;
             }
             flag @ ("--server" | "--serve-url") => {
                 let val = args.get(j + 1).ok_or_else(|| format!("{flag} 값이 필요합니다"))?;
@@ -854,5 +1067,115 @@ allowed_job_kinds = ["gpu_earley_batch", "gpu_cyk_batch"]
         let toml_vk = "worker_id = \"vk-node\"\ngpu_backend = \"vulkan\"\n";
         let cfg_toml = parse_worker_toml(toml_vk).expect("toml vulkan");
         assert_eq!(cfg_toml.gpu_backend.as_deref(), Some("vulkan"));
+    }
+
+    #[test]
+    fn worker_cycle_gates_gpu_claim_and_completes_closed_loop_roundtrip() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+        let port = listener.local_addr().unwrap().port();
+
+        let handle = std::thread::spawn(move || {
+            // Cycle 1: gated (vram 512 < min_idle 2048) -> only heartbeat arrives
+            // Cycle 2: allowed (vram 4096 >= min_idle 2048 + hysteresis 256) -> heartbeat + claim + result
+            for expected_path in [
+                "/v1/workers/heartbeat",
+                "/v1/workers/heartbeat",
+                "/v1/workers/jobs/claim",
+                "/v1/workers/jobs/job-0001/result",
+            ] {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                let (hdr_end, content_len) = loop {
+                    let n = stream.read(&mut tmp).expect("read");
+                    assert!(n > 0, "unexpected EOF before headers");
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                        let len = hdr_str
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        break (pos, len);
+                    }
+                };
+                while buf.len() < hdr_end + 4 + content_len {
+                    let n = stream.read(&mut tmp).expect("read body");
+                    assert!(n > 0, "unexpected EOF in body");
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let req_str = String::from_utf8_lossy(&buf[..hdr_end]);
+                assert!(
+                    req_str.starts_with(&format!("POST {expected_path} HTTP/1.1")),
+                    "expected {expected_path}, got: {req_str}"
+                );
+                let body_bytes = &buf[hdr_end + 4..hdr_end + 4 + content_len];
+                let parsed: serde_json::Value = serde_json::from_slice(body_bytes).unwrap();
+
+                let resp_body = match expected_path {
+                    "/v1/workers/heartbeat" => {
+                        r#"{"ok":true,"node":{"worker":"loop-worker","online":true}}"#.to_string()
+                    }
+                    "/v1/workers/jobs/claim" => {
+                        assert_eq!(parsed["worker_id"], "loop-worker");
+                        assert_eq!(parsed["vram_free_mb"], 4096);
+                        r#"{"ok":true,"job":{"job_id":"job-0001","kind":"gpu_earley_batch","shard_id":"law_p01","status":"running"}}"#.to_string()
+                    }
+                    "/v1/workers/jobs/job-0001/result" => {
+                        assert_eq!(parsed["worker_id"], "loop-worker");
+                        assert_eq!(parsed["status"], "completed");
+                        r#"{"ok":true,"job":{"job_id":"job-0001","status":"completed"}}"#.to_string()
+                    }
+                    _ => unreachable!(),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let mut cfg = WorkerConnectConfig {
+            server_url: format!("http://127.0.0.1:{port}"),
+            worker_id: "loop-worker".to_string(),
+            min_idle_vram_mb: 2048,
+            vram_hysteresis_mb: 256,
+            busy_hysteresis_pct: 5,
+            gpu_enabled: true,
+            gpu_backend: Some("vulkan".to_string()),
+            gpu_busy: Some(false),
+            vram_free_mb: Some(512),
+            cpu_pct: Some(5.0),
+            free_disk_gb: Some(100.0),
+            allowed_job_kinds: vec!["gpu_earley_batch".to_string()],
+            claim_jobs: true,
+            ..Default::default()
+        };
+        let mut gate = build_idle_vram_gate(&cfg);
+
+        // Cycle 1: 512 MB < 2048 MB -> gated, no GPU claim issued
+        let c1 = run_worker_cycle(&mut cfg, &mut gate, 100.0).expect("cycle 1");
+        assert_eq!(c1["gate_allowed"], false);
+        assert_eq!(c1["gate_reason"], "insufficient_vram");
+        assert!(c1["claimed_job"].is_null());
+
+        // Cycle 2: after cooldown (>10s) and above hysteresis (2048 + 256 = 2304 MB) -> claims & reports result
+        cfg.vram_free_mb = Some(4096);
+        let c2 = run_worker_cycle(&mut cfg, &mut gate, 120.0).expect("cycle 2");
+        assert_eq!(c2["gate_allowed"], true);
+        assert_eq!(c2["claimed_job"]["job_id"], "job-0001");
+        assert_eq!(c2["result"]["ok"], true);
+        assert_eq!(cfg.completed_jobs, 1);
+
+        handle.join().unwrap();
     }
 }

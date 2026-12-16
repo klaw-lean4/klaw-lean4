@@ -2,6 +2,7 @@ import {
   SNAPSHOT_ARTICLES,
   SNAPSHOT_FINDINGS,
   SNAPSHOT_LAWS,
+  SNAPSHOT_METRICS,
   SNAPSHOT_PIPELINE,
   SNAPSHOT_REVIEWS,
   SNAPSHOT_WORKERS,
@@ -10,6 +11,7 @@ import type {
   ArticleItem,
   ImpactClosureResponse,
   LawVersion,
+  MetricsSummary,
   PipelineStatus,
   RemoteJob,
   ReviewDecision,
@@ -102,6 +104,103 @@ export async function getPipelineStatus(): Promise<PipelineStatus> {
 export async function getWorkersOverview(): Promise<WorkersOverview> {
   const live = await fetchJson<WorkersOverview>("/v1/workers");
   return live ?? SNAPSHOT_WORKERS;
+}
+
+export async function getMetricsSummary(): Promise<MetricsSummary> {
+  const live = await fetchJson<MetricsSummary>("/v1/metrics/summary");
+  return live ?? SNAPSHOT_METRICS;
+}
+
+export type WorkersStreamStatus = "live" | "reconnecting" | "polling";
+
+export function subscribeWorkersStream(
+  onSnapshot: (overview: WorkersOverview) => void,
+  onStatusChange?: (status: WorkersStreamStatus) => void
+): () => void {
+  let closed = false;
+  let es: EventSource | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let backoffMs = 1000;
+
+  const stopPolling = () => {
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  };
+
+  const startPolling = () => {
+    if (pollTimer !== null || closed) return;
+    onStatusChange?.("polling");
+    void getWorkersOverview().then((ov) => {
+      if (!closed) onSnapshot(ov);
+    });
+    pollTimer = setInterval(() => {
+      if (closed) return;
+      void getWorkersOverview().then((ov) => {
+        if (!closed) onSnapshot(ov);
+      });
+    }, 10000);
+  };
+
+  const connect = () => {
+    if (closed) return;
+    if (typeof EventSource === "undefined" || backendOnline === false) {
+      startPolling();
+      return;
+    }
+    try {
+      es = new EventSource("/v1/workers/stream");
+      es.addEventListener("workers_snapshot", (ev: MessageEvent<string>) => {
+        if (closed) return;
+        try {
+          const parsed = JSON.parse(ev.data) as WorkersOverview;
+          backoffMs = 1000;
+          stopPolling();
+          onStatusChange?.("live");
+          onSnapshot(parsed);
+        } catch {
+          // ignore malformed event payload
+        }
+      });
+      es.onopen = () => {
+        if (closed) return;
+        backoffMs = 1000;
+        stopPolling();
+        onStatusChange?.("live");
+      };
+      es.onerror = () => {
+        if (closed) return;
+        es?.close();
+        es = null;
+        if (backendOnline === false) {
+          startPolling();
+          return;
+        }
+        onStatusChange?.("reconnecting");
+        startPolling();
+        const delay = backoffMs;
+        backoffMs = Math.min(backoffMs * 2, 30000);
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          connect();
+        }, delay);
+      };
+    } catch {
+      startPolling();
+    }
+  };
+
+  connect();
+
+  return () => {
+    closed = true;
+    if (retryTimer !== null) clearTimeout(retryTimer);
+    stopPolling();
+    es?.close();
+    es = null;
+  };
 }
 
 export async function enqueueWorkerJob(

@@ -50,6 +50,67 @@ compute_gate_manifest() {
 
 cache_enabled=${LAKE_GATE_CACHE:-1}
 cache_dir="$dir/.lake/gate_cache"
+cache_max_mb=${LAKE_GATE_CACHE_MAX_MB:-512}
+cache_ttl_days=${LAKE_GATE_CACHE_TTL_DAYS:-14}
+case "$cache_max_mb" in
+  ''|*[!0-9]*) cache_max_mb=512 ;;
+esac
+case "$cache_ttl_days" in
+  ''|*[!0-9]*) cache_ttl_days=14 ;;
+esac
+
+prune_gate_cache() {
+  local cdir=$1
+  local keep_hash=${2:-}
+  [ -d "$cdir" ] || return 0
+
+  # 1. TTL 기반 만료 엔트리 정리
+  if [ "$cache_ttl_days" -gt 0 ]; then
+    find "$cdir" -maxdepth 1 -type f -name '*.ok' -mtime "+$cache_ttl_days" 2>/dev/null | while IFS= read -r old_ok; do
+      [ -n "$old_ok" ] || continue
+      local stem=${old_ok%.ok}
+      if [ -n "$keep_hash" ] && [ "$(basename "$stem")" = "$keep_hash" ]; then
+        continue
+      fi
+      rm -f "$stem.ok" "$stem.log" "$stem.replay"
+    done
+  fi
+
+  # 2. 프로젝트당 최근 4개 엔트리 유지
+  ls -1t "$cdir"/*.ok 2>/dev/null | tail -n +5 | while IFS= read -r old_ok; do
+    [ -n "$old_ok" ] || continue
+    local stem=${old_ok%.ok}
+    if [ -n "$keep_hash" ] && [ "$(basename "$stem")" = "$keep_hash" ]; then
+      continue
+    fi
+    rm -f "$stem.ok" "$stem.log" "$stem.replay"
+  done
+
+  # 3. 용량 상한(LAKE_GATE_CACHE_MAX_MB) 초과 시 가장 오래된 엔트리부터 정리
+  if [ "$cache_max_mb" -gt 0 ]; then
+    local max_kb=$((cache_max_mb * 1024))
+    local cur_kb
+    cur_kb=$(du -sk "$cdir" 2>/dev/null | awk '{print $1}')
+    case "$cur_kb" in
+      ''|*[!0-9]*) cur_kb=0 ;;
+    esac
+    if [ "$cur_kb" -gt "$max_kb" ]; then
+      ls -1tr "$cdir"/*.ok 2>/dev/null | while IFS= read -r old_ok; do
+        [ -n "$old_ok" ] || continue
+        local stem=${old_ok%.ok}
+        if [ -n "$keep_hash" ] && [ "$(basename "$stem")" = "$keep_hash" ]; then
+          continue
+        fi
+        rm -f "$stem.ok" "$stem.log" "$stem.replay"
+        cur_kb=$(du -sk "$cdir" 2>/dev/null | awk '{print $1}')
+        case "$cur_kb" in
+          ''|*[!0-9]*) cur_kb=0 ;;
+        esac
+        [ "$cur_kb" -le "$max_kb" ] && break
+      done
+    fi
+  fi
+}
 if [ "$cache_enabled" = "1" ] && [ -d "$dir/.lake/build" ]; then
   pre_hash=$(compute_gate_manifest "$dir")
   if [ -n "$pre_hash" ] && [ -f "$cache_dir/$pre_hash.ok" ] && [ -f "$cache_dir/$pre_hash.log" ]; then
@@ -152,11 +213,7 @@ if [ "$cache_enabled" = "1" ] && [ -d "$dir/.lake/build" ]; then
       cp "$log.replay" "$cache_dir/$post_hash.replay"
     fi
     printf 'ok\n' > "$cache_dir/$post_hash.ok"
-    # Keep at most 4 recent cache entries per project
-    ls -1t "$cache_dir"/*.ok 2>/dev/null | tail -n +5 | while IFS= read -r old_ok; do
-      stem=${old_ok%.ok}
-      rm -f "$stem.ok" "$stem.log" "$stem.replay"
-    done
+    prune_gate_cache "$cache_dir" "$post_hash"
   fi
 fi
 exit 0
