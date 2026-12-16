@@ -532,7 +532,17 @@ fn rx() -> &'static Rx {
         jumun_start: Regex::new(r"(?m)(?:[【\[]\s*주\s*문\s*[】\]]|^[ \t]*주\s{2,}문[ \t]*$)").unwrap(),
         jumun_end: Regex::new(r"(?m)(?:[【\[]\s*이\s*유\s*[】\]]|^[ \t]*이\s{2,}유[ \t]*$)").unwrap(),
         head: Regex::new(r"(?m)^[ \t]*(?:\[\d{1,2}\]|(?:[가-하]|\d{1,2})\.(?:[ \t]+|$))[ \t]*").unwrap(),
-        old_ver: Regex::new(r"(?:^|[^가-힣])구\s*[「｢(]?\s*[가-힣]|(?:개정|폐지|제정)되기\s*(?:이\s*)?전|전의\s*것|종전의?\s").unwrap(),
+        old_ver: Regex::new(concat!(
+            r"(?:^|[^가-힣])(?:",
+            r"구\s*(?:\(舊\)\s*)?[「｢]\s*[가-힣]",
+            r"|구\s*\(舊\)\s*[가-힣]",
+            r"|\(구\)\s*[「｢]?\s*[가-힣]",
+            r"|구\s+[가-힣0-9ㆍ·]{1,25}(?:기본법|특별법|특별조치법|시행령|시행규칙|법률|법|조례|규칙|규정|헌법)(?:\s*(?:시행령|시행규칙))?(?:\s*(?:제\s*\d+\s*조|\()|[의에을를은는이가와과,.]|$)",
+            r"|구\s+[가-힣0-9ㆍ·\s]{1,40}?(?:기본법|특별법|특별조치법|시행령|시행규칙|법률|법|조례|규칙|규정|헌법)\s*(?:제\s*\d+\s*조|\()",
+            r"|구\s*법(?:\s*제\s*\d+\s*조|[의에을은이과,.()\s]|$)",
+            r")|(?:개정|폐지|제정)(?:되기\s*(?:이\s*)?전|\s*전(?:의|\s))|전의\s*것|종전의?\s",
+        ))
+        .unwrap(),
         polite: Regex::new(r"([가-힣])니다([^가-힣]|$)").unwrap(),
         su_neun: Regex::new(r"수는 (없다|있다)").unwrap(),
         quoted_law: Regex::new(r"[「｢]([^」｣]{2,80})[」｣]").unwrap(),
@@ -2716,5 +2726,20 @@ mod tests {
         assert_eq!(law.articles.len(), 1);
         assert!(law.articles[0].paras[0].text.contains("부당지원 사건"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_old_ver_regex_rejects_ordinary_words_and_accepts_old_law() {
+        let r = &rx().old_ver;
+        // 일반 어휘(`구체적인`, `구분`, `구성`, `구청장`) 오탐 방지 (#551)
+        assert!(!r.is_match("구체적인 기준은 대통령령으로 정한다."));
+        assert!(!r.is_match("구분하여 관리한다."));
+        assert!(!r.is_match("구청장이 허가한다."));
+        assert!(!r.is_match("구성원은 의결에 참여한다."));
+        // 실제 구법 표기는 계속 탐지
+        assert!(r.is_match("구 「건축법」 제3조"));
+        assert!(r.is_match("구 건축법 제3조"));
+        assert!(r.is_match("구(舊) 소득세법 시행령"));
+        assert!(r.is_match("개정 전의 법률"));
     }
 }

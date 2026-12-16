@@ -21,7 +21,6 @@ use std::sync::OnceLock;
 struct Rx {
     pat: Regex,
     item_del: Regex,
-    paren: Regex,
     spell: Regex,
 }
 
@@ -34,16 +33,39 @@ fn rxs() -> &'static Rx {
         let loc = concat!(
             r"(?P<which>법|영)\s*제(?P<a>\d+)조(?:의(?P<ab>\d+))?(?:\s*제(?P<p>\d+)항)?",
             r"(?:\s*제(?P<i>\d+)호(?:의(?P<ib>\d+))?)?",
-            r"(?:\s*각\s*(?:호|목)\s*외의\s*부분)?(?:\s*(?:본문|단서|전단|후단))?"
+            r"(?:\s*각\s*(?P<excl>호|목)\s*외의\s*부분)?(?:\s*(?:본문|단서|전단|후단))?"
         );
         let pat_s = format!(r#"{loc}\s*(?:에서|에\s*따른)\s*["“]\s*(?P<q>{deleg}[^"”]{{0,80}}?)\s*["”]"#);
         Rx {
             pat: rx(&pat_s),
             item_del: rx(r"^\s*\d+(?:의\d+)?\.\s*삭제\s*(?:<|〈|\[|$)"),
-            paren: rx(r"\([^()]*\)"),
             spell: rx(r"(?:대통령령|총리령|[가-힣]*부령)(?:으로|이)정하는"),
         }
     })
+}
+
+/// 중첩 괄호(`(A(B)C)`)까지 균형 있게 제거한다 (#561).
+fn strip_parens(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut depth = 0usize;
+    for c in s.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                if depth > 0 {
+                    depth -= 1;
+                } else {
+                    out.push(c);
+                }
+            }
+            _ => {
+                if depth == 0 {
+                    out.push(c);
+                }
+            }
+        }
+    }
+    out
 }
 
 const MARKS_0: &[&str] = &[
@@ -107,7 +129,7 @@ fn parent_names(name: &str) -> Vec<(&'static str, String)> {
     out
 }
 
-fn art_text(art: &Article, para: Option<i64>, item: Option<i64>) -> String {
+fn art_text(art: &Article, para: Option<i64>, item: Option<i64>, excl: Option<&str>) -> String {
     let mut out: Vec<&str> = Vec::new();
     if para.is_none() {
         out.push(&art.text);
@@ -119,11 +141,19 @@ fn art_text(art: &Article, para: Option<i64>, item: Option<i64>) -> String {
         if item.is_none() {
             out.push(&p.text);
         }
+        // `각 호 외의 부분`이면 항 본문만 남기고 호·목 본문은 제외한다 (#561).
+        if excl == Some("호") && item.is_none() {
+            continue;
+        }
         for it in &p.items {
             if let Some(ino) = item {
                 if it.no != ino { continue; }
             }
             out.push(&it.text);
+            // `각 목 외의 부분`이면 호 본문만 남기고 목 본문은 제외한다 (#561).
+            if excl == Some("목") {
+                continue;
+            }
             for s in &it.subs {
                 out.push(&s.text);
             }
@@ -270,6 +300,7 @@ pub fn scan(laws: &[Law], date: &str) -> (Vec<Rec>, BTreeMap<&'static str, i64>)
                     let tcode = artnum(m.name("a").unwrap().as_str(), m.name("ab").map_or("", |x| x.as_str()));
                     let para: Option<i64> = m.name("p").and_then(|x| x.as_str().parse().ok());
                     let item: Option<i64> = m.name("i").map(|x| artnum(x.as_str(), m.name("ib").map_or("", |y| y.as_str())));
+                    let excl: Option<&str> = m.name("excl").map(|x| x.as_str());
                     let Some(&ai) = parent_indices[pidx].art_by_code.get(&tcode) else {
                         *why.entry("articleMissing").or_insert(0) += 1;
                         continue;
@@ -304,10 +335,10 @@ pub fn scan(laws: &[Law], date: &str) -> (Vec<Rec>, BTreeMap<&'static str, i64>)
                             continue;
                         }
                     }
-                    let mut cited = art_text(a_ref, para, item);
+                    let mut cited = art_text(a_ref, para, item, excl);
                     let phrase = ns(q);
                     let rank = rank_of(q);
-                    let bare = rx.paren.replace_all(&cited, "").into_owned();
+                    let bare = strip_parens(&cited);
                     if !cited.contains(&phrase) && bare.contains(&phrase) {
                         cited = bare;
                     }
@@ -580,5 +611,35 @@ mod tests {
         assert!(mods.is_empty());
         assert!(!dpath.exists(), "0건 전이 시 기존 Delegs.lean 이 삭제되어야 함");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_nested_parens_and_excl_items_work() {
+        use crate::law::{Item, Para, Sub};
+        assert_eq!(strip_parens("가(부속(배관)포함)나"), "가나");
+        let art = Article {
+            code: 1000,
+            title: None,
+            text: String::new(),
+            deleted: Value::Bool(false),
+            effective: Value::Null,
+            future: Value::Bool(false),
+            paras: vec![Para {
+                no: 1,
+                text: "다음 각 호의 기준은 대통령령으로 정한다.".into(),
+                deleted: Value::Bool(false),
+                items: vec![Item {
+                    no: 1000,
+                    text: "총리령으로 정하는 사항".into(),
+                    subs: vec![Sub { no: 1, text: "부령으로 정하는 세부사항".into() }],
+                }],
+            }],
+        };
+        let excl_ho = art_text(&art, Some(1), None, Some("호"));
+        assert!(excl_ho.contains("대통령령으로정한다"));
+        assert!(!excl_ho.contains("총리령"), "각 호 외의 부분은 호 본문을 제외해야 함 (#561)");
+        let excl_mok = art_text(&art, Some(1), Some(1000), Some("목"));
+        assert!(excl_mok.contains("총리령으로정하는사항"));
+        assert!(!excl_mok.contains("부령"), "각 목 외의 부분은 목 본문을 제외해야 함 (#561)");
     }
 }

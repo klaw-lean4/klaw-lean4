@@ -433,6 +433,23 @@ pub fn note_date(note: &str) -> String {
     best
 }
 
+fn part_bucket(name: &str, n: i64) -> Result<i64, String> {
+    if n == 0 {
+        return Err("ZeroDivisionError: integer modulo by zero".into());
+    }
+    let mut fam = norm(name);
+    for suf in ["시행규칙", "시행령"] {
+        if let Some(f) = fam.strip_suffix(suf) {
+            fam = f.to_string();
+            break;
+        }
+    }
+    let h = md5::compute_hex8(fam.as_bytes());
+    // 파이썬 % 는 나머지의 부호가 나누는 수를 따른다
+    let r = (h as i64) % n;
+    Ok(if r != 0 && ((r < 0) != (n < 0)) { r + n } else { r })
+}
+
 fn skeleton(law: &mut Law) {
     law.context = true;
     law.addendum = String::new();
@@ -1028,24 +1045,19 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
     }
 
     let mut make_skel = is_ctx;
+    let mut keep_mirror_body = false;
     if !make_skel {
         if let Some((k, n)) = part {
             if !law.id.is_empty() {
-                let mut fam = norm(&law.name);
-                for suf in ["시행규칙", "시행령"] {
-                    if let Some(f) = fam.strip_suffix(suf) {
-                        fam = f.to_string();
-                        break;
-                    }
-                }
-                let h = md5::compute_hex8(fam.as_bytes());
-                if n == 0 {
-                    return Err("ZeroDivisionError: integer modulo by zero".into());
-                }
-                // 파이썬 % 는 나머지의 부호가 나누는 수를 따른다
-                let r = (h as i64) % n;
-                let r = if r != 0 && ((r < 0) != (n < 0)) { r + n } else { r };
+                let r = part_bucket(&law.name, n)?;
                 make_skel = r != k;
+                if make_skel
+                    && matches!(norm(&law.name).as_str(), "소득세법" | "조세특례제한법")
+                    && part_bucket("지방세특례제한법", n)? == k
+                {
+                    // 지방세특례제한법이 속한 샤드에서 국세 대응 검사(mirrors.jsonl)가 가능하도록 조문 본문을 보존한다 (#561).
+                    keep_mirror_body = true;
+                }
             }
         }
     }
@@ -1136,7 +1148,17 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
         expiry::expiry_clauses(root, info, &law.articles, &units)
     };
     if make_skel && !law.id.is_empty() {
-        skeleton(&mut law);
+        if keep_mirror_body {
+            law.context = true;
+            law.addendum = String::new();
+            law.roundtrip_checked = 0;
+            law.roundtrip_ok = 0;
+            for x in law.annexes.iter_mut() {
+                x.text = String::new();
+            }
+        } else {
+            skeleton(&mut law);
+        }
     }
     Ok(law)
 }

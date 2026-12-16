@@ -61,6 +61,20 @@ fn work(line: &str) -> Result<Option<Done>, frac::ValueError> {
         return Ok(None);
     };
     if l.is_context() {
+        // `--part K/N` 의 지방세특례제한법 샤드에서 조문 본문이 보존된 국세 대응법은 mirror 용으로만 유지한다 (#561).
+        let lname = l.lname();
+        if kmirror::NATIONAL.contains(&lname.as_str())
+            && l.articles.iter().any(|a| !a.text.is_empty() || a.paras.iter().any(|p| !p.text.is_empty()))
+        {
+            return Ok(Some(Done {
+                id: l.id_str(),
+                lname,
+                law: Some(l),
+                tables: Vec::new(),
+                brackets: String::new(),
+                roles: String::new(),
+            }));
+        }
         return Ok(None);
     }
     let tables = ktax::scan_law(&l)?;
@@ -230,7 +244,8 @@ fn main() {
 
     // [4d mirror]
     let names = [kmirror::LOCAL, kmirror::NATIONAL[0], kmirror::NATIONAL[1]];
-    let have = names.iter().all(|n| keep.contains_key(*n));
+    let have = names.iter().all(|n| keep.contains_key(*n))
+        && keep.get(kmirror::LOCAL).is_some_and(|l| !l.is_context());
     let numbers: Vec<Vec<kmirror::Num>> = if have {
         names.iter().map(|n| kmirror::law_numbers(&keep[*n], true).unwrap_or_else(|e| die(e))).collect()
     } else {

@@ -790,7 +790,7 @@ fn scan_penalties(laws: &[Law], frame: &PenalFrame) -> (Vec<Crime>, Vec<(&'stati
         if l.is_context() || !(l.kind.is_empty() || l.kind == "법률") {
             continue;
         }
-        let mut by_para: HashMap<(i64, i64), usize> = HashMap::new();
+        let mut by_para: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
         let mut refs: Vec<(i64, i64, i64, i64, String)> = Vec::new();
         for (art, pno, ino, raw_text) in penalty_units(l) {
             let text = rxs().tag.replace_all(&raw_text, "");
@@ -858,11 +858,11 @@ fn scan_penalties(laws: &[Law], frame: &PenalFrame) -> (Vec<Crime>, Vec<(&'stati
                     ref_para: None,
                     limit: None,
                 });
-                by_para.entry((art, pno)).or_insert(idx);
+                by_para.entry((art, pno)).or_default().push(idx);
             }
         }
         for (art, pno, ino, tp, sent) in refs {
-            let Some(&src_idx) = by_para.get(&(art, tp)) else {
+            let Some(src_idxs) = by_para.get(&(art, tp)) else {
                 add_fail("refMissing");
                 if fail_ex.len() < 200 {
                     fail_ex.push(PenaltyFail {
@@ -877,23 +877,32 @@ fn scan_penalties(laws: &[Law], frame: &PenalFrame) -> (Vec<Crime>, Vec<(&'stati
                 }
                 continue;
             };
-            let src_pens = crimes[src_idx].pens.clone();
-            let src_pens_b = crimes[src_idx].pens_b.clone();
-            let src_shared = crimes[src_idx].shared_term;
-            crimes.push(Crime {
-                law: l.id.clone(),
-                law_str: l.id_str(),
-                law_name: l.name.clone(),
-                art,
-                para: pno,
-                item: ino,
-                phrase: tail_chars(&sent, 60),
-                pens: src_pens,
-                pens_b: src_pens_b,
-                shared_term: src_shared,
-                ref_para: Some(tp),
-                limit: None,
-            });
+            // 같은 항에 호별 범죄가 여럿이면 고유한 형량 조합을 모두 상속한다 (#562).
+            let mut seen_sigs: Vec<(Vec<Pen>, Vec<Pen>, bool)> = Vec::new();
+            for &src_idx in src_idxs {
+                let src_pens = crimes[src_idx].pens.clone();
+                let src_pens_b = crimes[src_idx].pens_b.clone();
+                let src_shared = crimes[src_idx].shared_term;
+                let sig = (src_pens.clone(), src_pens_b.clone(), src_shared);
+                if seen_sigs.contains(&sig) {
+                    continue;
+                }
+                seen_sigs.push(sig);
+                crimes.push(Crime {
+                    law: l.id.clone(),
+                    law_str: l.id_str(),
+                    law_name: l.name.clone(),
+                    art,
+                    para: pno,
+                    item: ino,
+                    phrase: tail_chars(&sent, 60),
+                    pens: src_pens,
+                    pens_b: src_pens_b,
+                    shared_term: src_shared,
+                    ref_para: Some(tp),
+                    limit: None,
+                });
+            }
         }
     }
     let fails: Vec<(&'static str, i64)> = fails_order.into_iter().map(|k| (k, fails_map[k])).collect();
@@ -949,27 +958,63 @@ fn find_targets<'a>(tgt: &str, lid: &str, art: i64, pno: i64, by_law: &HashMap<S
     };
     let seg = m.get(1).unwrap().as_str();
     if !seg.contains('조') {
-        let mut nos: Vec<i64> = rxs().para_list.captures_iter(seg).map(|c| c.get(1).unwrap().as_str().parse().unwrap()).collect();
-        if tgt.contains("부터") && nos.len() == 2 {
-            nos = (nos[0]..=nos[1]).collect();
+        let pms: Vec<(usize, usize, i64)> = rxs()
+            .para_list
+            .captures_iter(seg)
+            .map(|c| {
+                let m0 = c.get(0).unwrap();
+                (m0.start(), m0.end(), c.get(1).unwrap().as_str().parse().unwrap())
+            })
+            .collect();
+        let mut nos: Vec<i64> = Vec::new();
+        for i in 0..pms.len() {
+            let (s, _e, p) = pms[i];
+            if i > 0 {
+                let (_, pe, pp) = pms[i - 1];
+                let between = &seg[pe..s];
+                if (between.contains("부터") || between.contains('~') || between.contains('～')) && p > pp && p - pp <= 100 {
+                    for mid in (pp + 1)..p {
+                        if !nos.contains(&mid) {
+                            nos.push(mid);
+                        }
+                    }
+                }
+            }
+            if !nos.contains(&p) {
+                nos.push(p);
+            }
         }
         return ("paras", cs.iter().copied().filter(|c| c.art == art && nos.contains(&c.para)).collect());
     }
-    let mut arts: Vec<(i64, i64)> = rxs()
+    let ams: Vec<(usize, usize, i64, i64)> = rxs()
         .art_list
         .captures_iter(seg)
         .map(|c| {
+            let m0 = c.get(0).unwrap();
             let a: i64 = c.get(1).unwrap().as_str().parse().unwrap();
             let b: i64 = c.get(2).map_or(0, |x| x.as_str().parse().unwrap());
             let p: i64 = c.get(3).map_or(0, |x| x.as_str().parse().unwrap());
-            (a * 1000 + b, p)
+            (m0.start(), m0.end(), a * 1000 + b, p)
         })
         .collect();
-    if seg.contains("부터") && arts.len() >= 2 {
-        let (lo, hi) = (arts[0].0, arts[1].0);
-        let mut rng: Vec<(i64, i64)> = cs.iter().filter(|c| lo <= c.art && c.art <= hi).map(|c| (c.art, 0)).collect();
-        rng.extend_from_slice(&arts[2..]);
-        arts = rng;
+    // `부터`/`~` 로 바로 이어진 인접 쌍만 범위 전개한다 (`제2조, 제5조부터 제7조까지` 오확장 방지, #562).
+    let mut arts: Vec<(i64, i64)> = Vec::new();
+    for i in 0..ams.len() {
+        let (s, _e, a, p) = ams[i];
+        if i > 0 {
+            let (_, pe, pa, pp) = ams[i - 1];
+            let between = &seg[pe..s];
+            if (between.contains("부터") || between.contains('~') || between.contains('～')) && pp == 0 && p == 0 && a >= pa {
+                for c in cs {
+                    if pa < c.art && c.art < a && !arts.contains(&(c.art, 0)) {
+                        arts.push((c.art, 0));
+                    }
+                }
+            }
+        }
+        if !arts.contains(&(a, p)) {
+            arts.push((a, p));
+        }
     }
     let out = cs.iter().copied().filter(|c| arts.iter().any(|&(a, p)| c.art == a && (p == 0 || c.para == p))).collect();
     ("arts", out)
@@ -1731,4 +1776,79 @@ pub fn main(args: &[String]) {
         ("line", J::Str(line)),
     ]);
     println!("{}", out_j.dumps());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_targets_expands_only_adjacent_range_and_scan_penalties_keeps_all_items() {
+        let mk_crime = |art: i64, para: i64, item: i64, months: i64| Crime {
+            law: Value::String("L1".into()),
+            law_str: "L1".into(),
+            law_name: "시험법".into(),
+            art,
+            para,
+            item,
+            phrase: String::new(),
+            pens: vec![("imprison", months)],
+            pens_b: vec![("imprison", months)],
+            shared_term: false,
+            ref_para: None,
+            limit: None,
+        };
+        let cs = vec![
+            mk_crime(2000, 1, 0, 12),
+            mk_crime(3000, 1, 0, 12),
+            mk_crime(5000, 1, 0, 12),
+            mk_crime(6000, 1, 0, 12),
+            mk_crime(7000, 1, 0, 12),
+        ];
+        let mut by_law: HashMap<String, Vec<&Crime>> = HashMap::new();
+        by_law.insert("L1".into(), cs.iter().collect());
+        let (kind, matched) = find_targets("제2조, 제5조부터 제7조까지의 죄", "L1", 10000, 1, &by_law);
+        assert_eq!(kind, "arts");
+        let matched_arts: Vec<i64> = matched.iter().map(|c| c.art).collect();
+        assert_eq!(
+            matched_arts,
+            vec![2000, 5000, 6000, 7000],
+            "제2조, 제5조부터 제7조까지에서 제3조가 오확장되거나 제7조가 탈락하면 안 됨 (#562)"
+        );
+
+        // 같은 항에 호별로 상이한 법정형이 있을 때 제2항 준용이 모든 호의 형량을 상속해야 함 (#562)
+        let law = Law::from_line(r#"{
+            "id": "L2",
+            "name": "형벌시험법",
+            "kind": "법률",
+            "context": false,
+            "articles": [{
+                "code": 10000,
+                "text": "",
+                "paras": [
+                    {
+                        "no": 1,
+                        "text": "다음 각 호의 자는 각 호의 구분에 따라 처벌한다.",
+                        "items": [
+                            {"no": 1000, "text": "1. 갑 행위를 한 자는 3년 이하의 징역에 처한다.", "subs": []},
+                            {"no": 2000, "text": "2. 을 행위를 한 자는 7년 이하의 징역에 처한다.", "subs": []}
+                        ]
+                    },
+                    {
+                        "no": 2,
+                        "text": "상습범은 제1항의 형에 처한다.",
+                        "items": []
+                    }
+                ]
+            }]
+        }"#).unwrap().unwrap();
+        let frame = PenalFrame { order: None, imp_max: Some(360), qs_max: Some(180), src_order: None };
+        let (crimes, _, _) = scan_penalties(&[law], &frame);
+        let inherited: Vec<i64> = crimes
+            .iter()
+            .filter(|c| c.para == 2 && c.ref_para == Some(1))
+            .map(|c| c.pens[0].1)
+            .collect();
+        assert_eq!(inherited, vec![36, 84], "제1항의 모든 호 법정형(3년·7년)이 제2항에 상속되어야 함 (#562)");
+    }
 }

@@ -109,14 +109,31 @@ pub fn check_qty_shard<W: Write>(path: &str, out: &mut W) -> u64 {
     for gi in 0..g.groups.len() {
         let vs = g.read(gi);
         let key = (dumps(field(&vs[0], "fam")), dumps(field(&vs[0], "subj")), dumps(field(&vs[0], "act")), dumps(field(&vs[0], "kind")));
-        // 같은 구간은 하나로 (처음 것)
+        // 같은 구간이라도 법령·조건·한정어·양상·문맥 플래그가 다르면 별도 대표로 유지한다 (#552)
         let mut seen: HashSet<String> = HashSet::new();
         let mut reps: Vec<Q> = Vec::new();
         for v in vs {
             let hi = if get_truthy(&v, "hi") { dumps(&v["hi"]) } else { "None".into() };
-            let k = format!("{}|{}|{}|{}", dumps(field(&v, "lo")), hi, get_truthy(&v, "lo_open"), get_truthy(&v, "hi_open"));
+            let lo_s = dumps(field(&v, "lo"));
+            let q = Q::new(v);
+            let k = format!(
+                "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                lo_s,
+                hi,
+                q.lo_o,
+                q.hi_o,
+                q.law,
+                q.conds,
+                q.qqual,
+                q.modal.as_deref().unwrap_or(""),
+                q.scoped,
+                q.anaph,
+                q.defin,
+                q.ext,
+                q.readings_one,
+            );
             if seen.insert(k) {
-                reps.push(Q::new(v));
+                reps.push(q);
             }
         }
         for i in 0..reps.len() {
@@ -414,6 +431,97 @@ mod tests {
         let emitted: Value = serde_json::from_slice(&buf).unwrap();
         assert_eq!(emitted["grade"], "M");
         assert_eq!(emitted["kind"], "정의 불일치");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qty_dedup_does_not_drop_unconditional_child_sharing_parent_interval() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_norm_qty_dedup_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shard_p = dir.join("qty-00.jsonl");
+        let rows = [
+            // 법률: 조건부(conds 있음) 3년 — 이전에는 같은 구간 [3, 3]이 선행하면 아래 시행령 레코드를 덮어썼음
+            serde_json::json!({
+                "fam": "임기시험법",
+                "subj": "심의위원회 위원",
+                "act": "임기",
+                "kind": "년",
+                "law": "000001",
+                "art": 2000,
+                "para": 1,
+                "lo": [3, 1],
+                "hi": [3, 1],
+                "lo_open": false,
+                "hi_open": false,
+                "mod": "OBL",
+                "conds": ["재난이 발생한 경우"],
+                "qqual": null,
+                "anaph": false,
+                "defin": false,
+                "ext": false,
+                "readings": 1,
+                "text": "재난이 발생한 경우 심의위원회 위원의 임기는 3년으로 한다."
+            }),
+            // 시행령: 무조건(conds 비어 있음) 3년 — 이전에는 (lo,hi) 중복 제거로 탈락
+            serde_json::json!({
+                "fam": "임기시험법",
+                "subj": "심의위원회 위원",
+                "act": "임기",
+                "kind": "년",
+                "law": "000002",
+                "art": 3000,
+                "para": 1,
+                "lo": [3, 1],
+                "hi": [3, 1],
+                "lo_open": false,
+                "hi_open": false,
+                "mod": "OBL",
+                "conds": [],
+                "qqual": null,
+                "anaph": false,
+                "defin": false,
+                "ext": false,
+                "readings": 1,
+                "text": "심의위원회 위원의 임기는 3년으로 한다."
+            }),
+            // 법률: 무조건 2년 (시행령 3년과 분리 구간)
+            serde_json::json!({
+                "fam": "임기시험법",
+                "subj": "심의위원회 위원",
+                "act": "임기",
+                "kind": "년",
+                "law": "000001",
+                "art": 5000,
+                "para": 1,
+                "lo": [2, 1],
+                "hi": [2, 1],
+                "lo_open": false,
+                "hi_open": false,
+                "mod": "OBL",
+                "conds": [],
+                "qqual": null,
+                "anaph": false,
+                "defin": false,
+                "ext": false,
+                "readings": 1,
+                "text": "심의위원회 위원의 임기는 2년으로 한다."
+            }),
+        ];
+        std::fs::write(
+            &shard_p,
+            rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        let n = check_qty_shard(&shard_p.to_string_lossy(), &mut buf);
+        assert!(n >= 1, "시행령 무조건 10일 이내 규범이 법률 조건부 규범에 가려 탈락하지 않아야 한다");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
