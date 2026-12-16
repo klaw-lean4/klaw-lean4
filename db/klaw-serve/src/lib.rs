@@ -1107,6 +1107,9 @@ impl Plane2Backend {
 }
 
 /// `002_deps.sql` `shortest_impact_path` 와 완전히 동일한 타이브레이킹(`ORDER BY src ASC, dst ASC, kind ASC`) 역방향 BFS.
+/// 문자열 간선 목록 위의 역방향 레벨 BFS. Plane 2 스냅샷 질의(`shortest_impact_path`
+/// 대체 경로)가 쓰고, Phase 5 이전 Plane 1 경로와의 동치를 확인하는 테스트 참조 구현이기도 하다.
+/// Plane 1 `KlawGraph` 순회는 `bfs_shortest_reverse_path_graph` 를 쓴다(전역 간선 복제 없음).
 fn bfs_shortest_reverse_path(
     target_law_id: &str,
     from_law_id: &str,
@@ -1155,6 +1158,120 @@ fn bfs_shortest_reverse_path(
     while cur > 0 {
         chain.push((visited[cur].clone(), via_kind[cur].clone()));
         cur = parent_idx[cur];
+    }
+    chain.reverse();
+    chain
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (lid, vk))| ImpactHop {
+            hop: idx + 1,
+            law_id: lid,
+            via_kind: vk,
+        })
+        .collect()
+}
+
+/// 역방향 BFS로 `from`→`target` 최단 인용 경로를 찾는다.
+///
+/// 이전 구현은 호출마다 그래프 전체 간선을 `(String, String, String)` 로 복제한 뒤
+/// 정렬했는데, 300만 간선 코퍼스(#456 실측)에서는 요청당 수백 MB급 할당과
+/// `O(E log E)` 정렬이 든다. 여기서는 CSR/CSC 슬라이스만 순회하며 노드별 할당이 없다.
+///
+/// 방문 순서와 `via_kind` 선택 규칙은 기존 구현과 같다.
+/// - 같은 홉 안에서는 법령 id 사전순(= 인덱스 순서, `laws` 정렬 불변식)으로 방문한다.
+/// - 한 원천이 여러 대상과 연결되면 가장 작은 대상 id 간선의 종류를 쓴다.
+fn bfs_shortest_reverse_path_graph(
+    graph: &KlawGraph,
+    target: u32,
+    from: u32,
+    max_hops: usize,
+) -> Vec<ImpactHop> {
+    if target == from || max_hops == 0 {
+        return Vec::new();
+    }
+    let n = graph.node_count();
+    let mut seen = vec![false; n];
+    let mut order_of = vec![u32::MAX; n];
+    // 홉별 frontier 멤버십을 빈번히 확인하므로 표식 배열을 쓴다.
+    let mut mark = vec![0u32; n];
+    let mut visited: Vec<u32> = vec![target];
+    let mut parent: Vec<usize> = vec![0];
+    let mut via: Vec<String> = vec![String::new()];
+    seen[target as usize] = true;
+    order_of[target as usize] = 0;
+
+    let mut frontier: Vec<u32> = vec![target];
+    let mut found: Option<usize> = None;
+
+    for hop in 0..max_hops {
+        if frontier.is_empty() || found.is_some() {
+            break;
+        }
+        let stamp = (hop as u32).wrapping_add(1);
+        for &dst in &frontier {
+            mark[dst as usize] = stamp;
+        }
+
+        // 후보 원천: frontier 로 들어오는 간선의 원천(미방문).
+        // `BTreeMap` 키 순서가 곧 방문 순서(법령 id 사전순)다.
+        let mut candidates: BTreeMap<u32, (usize, String)> = BTreeMap::new();
+        for &dst in &frontier {
+            for &src in graph.in_sources(dst) {
+                // 법령 노드만 방문한다. 외부 센티넬 인덱스는 이 경로의 대상이 아니다
+                // (기존 구현도 `dst < laws.len()` 조건으로 센티넬 간선을 버렸다).
+                if (src as usize) >= graph.laws.len() || seen[src as usize] {
+                    continue;
+                }
+                if candidates.contains_key(&src) {
+                    continue;
+                }
+                let (targets, metas) = graph.out_edges(src);
+                let mut best: Option<(u32, &'static str)> = None;
+                for (t, meta) in targets.iter().zip(metas.iter()) {
+                    if (*t as usize) >= graph.laws.len() || mark[*t as usize] != stamp {
+                        continue;
+                    }
+                    let kind = edge_kind_str(meta.kind);
+                    best = match best {
+                        Some((bt, bk)) if (bt, bk) <= (*t, kind) => Some((bt, bk)),
+                        _ => Some((*t, kind)),
+                    };
+                }
+                if let Some((best_dst, kind)) = best {
+                    candidates.insert(src, (order_of[best_dst as usize] as usize, kind.to_string()));
+                }
+            }
+        }
+
+        let mut next_frontier: Vec<u32> = Vec::new();
+        for (src, (parent_order, kind)) in candidates {
+            if seen[src as usize] {
+                continue;
+            }
+            seen[src as usize] = true;
+            order_of[src as usize] = visited.len() as u32;
+            visited.push(src);
+            parent.push(parent_order);
+            via.push(kind);
+            if src == from {
+                found = Some(visited.len() - 1);
+                break;
+            }
+            next_frontier.push(src);
+        }
+        frontier = next_frontier;
+    }
+
+    let Some(mut cur) = found else {
+        return Vec::new();
+    };
+    let mut chain: Vec<(String, String)> = Vec::new();
+    while cur > 0 {
+        chain.push((
+            graph.laws[visited[cur] as usize].law_id.clone(),
+            via[cur].clone(),
+        ));
+        cur = parent[cur];
     }
     chain.reverse();
     chain
@@ -2396,7 +2513,7 @@ impl ServeState {
         visited.insert(start);
         q.push_back(start);
         while let Some(v) = q.pop_front() {
-            for (src_idx, _) in self.graph.cited_by(v) {
+            for &src_idx in self.graph.in_sources(v) {
                 if (src_idx as usize) < self.graph.laws.len() && visited.insert(src_idx) {
                     q.push_back(src_idx);
                 }
@@ -2418,22 +2535,13 @@ impl ServeState {
     ) -> Vec<ImpactHop> {
         let target = self.resolve_plane1_law_id(raw_target);
         let from = self.resolve_plane1_law_id(raw_from);
-        if self.graph.find_law_idx(&target).is_none() || self.graph.find_law_idx(&from).is_none() {
+        let (Some(target_idx), Some(from_idx)) = (
+            self.graph.find_law_idx(&target),
+            self.graph.find_law_idx(&from),
+        ) else {
             return Vec::new();
-        }
-        let mut edges: Vec<(String, String, String)> = Vec::with_capacity(self.graph.edge_count());
-        for (u_idx, law) in self.graph.laws.iter().enumerate() {
-            for (v_idx, meta) in self.graph.cites(u_idx as u32) {
-                if (v_idx as usize) < self.graph.laws.len() {
-                    edges.push((
-                        law.law_id.clone(),
-                        self.graph.laws[v_idx as usize].law_id.clone(),
-                        edge_kind_str(meta.kind).to_string(),
-                    ));
-                }
-            }
-        }
-        bfs_shortest_reverse_path(&target, &from, max_hops, &mut edges)
+        };
+        bfs_shortest_reverse_path_graph(&self.graph, target_idx, from_idx, max_hops)
     }
 }
 
@@ -4136,6 +4244,7 @@ pub fn find_default_openapi_path(store_dir: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use klaw_store::graph::EdgeInput;
     use klaw_store::ingest::ingest_build_dir;
     use std::io::Read;
     use std::net::TcpStream;
@@ -5888,6 +5997,223 @@ done
         assert!(parsed.iter().any(|v| v.law_id == first.law_id));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // ---------------------------------------------------------------
+    // N1: 조회 경로의 전역 간선 복제 제거 — 기존 구현과 결과 동치
+    // ---------------------------------------------------------------
+
+    fn reference_edge_list(graph: &KlawGraph) -> Vec<(String, String, String)> {
+        let mut edges = Vec::new();
+        for (u, law) in graph.laws.iter().enumerate() {
+            for (v, meta) in graph.cites(u as u32) {
+                if (v as usize) < graph.laws.len() {
+                    edges.push((
+                        law.law_id.clone(),
+                        graph.laws[v as usize].law_id.clone(),
+                        edge_kind_str(meta.kind).to_string(),
+                    ));
+                }
+            }
+        }
+        edges
+    }
+
+    /// 결정적 의사난수(LCG)로 합성 그래프를 만든다. `extra_ties` 는 같은 (원천, 대상)
+    /// 초에 다른 종류 간선을 더해 `via_kind` 선택 규칙을 시험한다.
+    fn synthetic_law_graph(n_laws: usize, n_edges: usize, seed: u64, extra_ties: bool) -> KlawGraph {
+        let mut laws = Vec::with_capacity(n_laws);
+        for i in 0..n_laws {
+            laws.push(klaw_store::graph::LawNode {
+                law_id: format!("law:{i:05}"),
+                name: format!("합성법 {i}"),
+                kind: "법률".into(),
+                mst: format!("mst:{i:05}"),
+                effective: "20260101".into(),
+            });
+        }
+        let mut state = seed | 1;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        let kinds = [EdgeKind::Cite, EdgeKind::Junyong, EdgeKind::Delegate, EdgeKind::Amend];
+        let mut edges = Vec::with_capacity(n_edges);
+        for i in 0..n_edges {
+            let src = next() % n_laws;
+            let mut dst = next() % n_laws;
+            if dst == src {
+                dst = (src + 1) % n_laws;
+            }
+            let kind = kinds[next() % kinds.len()];
+            edges.push(EdgeInput {
+                src_law: laws[src].law_id.clone(),
+                dst_law: laws[dst].law_id.clone(),
+                kind,
+                src_art_jo: (i % 1000) as u32,
+                dst_art_jo: ((i * 7) % 1000) as u32,
+                is_external: false,
+            });
+            if extra_ties && i % 5 == 0 {
+                edges.push(EdgeInput {
+                    src_law: laws[src].law_id.clone(),
+                    dst_law: laws[dst].law_id.clone(),
+                    kind: kinds[next() % kinds.len()],
+                    src_art_jo: 1,
+                    dst_art_jo: 2,
+                    is_external: false,
+                });
+            }
+        }
+        KlawGraph::build("2026-12-14", laws, Vec::new(), edges)
+    }
+
+    #[test]
+    fn shortest_reverse_path_matches_reference_for_every_pair_and_hop_limit() {
+        for (label, extra_ties) in [("plain", false), ("tied", true)] {
+            let graph = synthetic_law_graph(24, 90, 0x5eed_0001, extra_ties);
+            let edges = reference_edge_list(&graph);
+            let n = graph.laws.len();
+            let mut compared = 0usize;
+            let mut non_empty = 0usize;
+            for t in 0..n {
+                for f in 0..n {
+                    for max_hops in 1..=4usize {
+                        let target = &graph.laws[t].law_id;
+                        let from = &graph.laws[f].law_id;
+                        let mut edge_arg = edges.clone();
+                        let expected = bfs_shortest_reverse_path(target, from, max_hops, &mut edge_arg);
+                        let got = bfs_shortest_reverse_path_graph(
+                            &graph,
+                            t as u32,
+                            f as u32,
+                            max_hops,
+                        );
+                        assert_eq!(
+                            got, expected,
+                            "{label}: target={target} from={from} max_hops={max_hops}"
+                        );
+                        compared += 1;
+                        if !expected.is_empty() {
+                            non_empty += 1;
+                        }
+                    }
+                }
+            }
+            assert!(compared > 2000, "비교 횟수가 너무 적다: {compared}");
+            assert!(non_empty > 200, "{label}: 경로가 나온 경우가 너무 적다: {non_empty}");
+        }
+    }
+
+    #[test]
+    fn shortest_reverse_path_handles_cycles_and_missing_nodes() {
+        // law:000 -> law:001 -> law:002 -> law:000 순환
+        let laws: Vec<klaw_store::graph::LawNode> = (0..3)
+            .map(|i| klaw_store::graph::LawNode {
+                law_id: format!("law:{i:03}"),
+                name: format!("순환법 {i}"),
+                kind: "법률".into(),
+                mst: format!("mst:{i:03}"),
+                effective: "20260101".into(),
+            })
+            .collect();
+        let mut edges = Vec::new();
+        for i in 0..3u32 {
+            let j = (i + 1) % 3;
+            edges.push(EdgeInput {
+                src_law: format!("law:{i:03}"),
+                dst_law: format!("law:{j:03}"),
+                kind: EdgeKind::Cite,
+                src_art_jo: 1,
+                dst_art_jo: 1,
+                is_external: false,
+            });
+        }
+        let graph = KlawGraph::build("2026-12-14", laws, Vec::new(), edges);
+        let target = graph.find_law_idx("law:000").unwrap();
+        let two = graph.find_law_idx("law:001").unwrap();
+        let one = graph.find_law_idx("law:002").unwrap();
+        // 순환 그래프에서도 역방향으로 한 홉씩 깊이만 본다.
+        let direct = bfs_shortest_reverse_path_graph(&graph, target, one, 4);
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].law_id, "law:002");
+        assert_eq!(direct[0].via_kind, "cite");
+        let hops = bfs_shortest_reverse_path_graph(&graph, target, two, 4);
+        // 반환 순서는 대상에 가까운 쪽부터다(기존 구현과 같다).
+        assert_eq!(hops.len(), 2);
+        assert_eq!(hops[0].law_id, "law:002");
+        assert_eq!(hops[1].law_id, "law:001");
+        // 자기 자신/0홉
+        assert!(bfs_shortest_reverse_path_graph(&graph, target, target, 4).is_empty());
+        assert!(bfs_shortest_reverse_path_graph(&graph, target, one, 0).is_empty());
+    }
+
+    /// N1 측정: 전역 간선 목록을 만드는 기존 방식과 슬라이스 순회를 같은 합성
+    /// 그래프에서 비교한다. `#[ignore]` 이므로 일반 테스트 시간에 들지 않는다.
+    ///
+    /// ```bash
+    /// cargo test --manifest-path db/klaw-serve/Cargo.toml -j 2 \
+    ///   shortest_path_synthetic_bench -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore]
+    fn shortest_path_synthetic_bench() {
+        let n_laws: usize = std::env::var("KLAW_BENCH_LAWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(20_000);
+        let n_edges: usize = std::env::var("KLAW_BENCH_EDGES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(60_000);
+        let graph = synthetic_law_graph(n_laws, n_edges, 0x5eed_00aa, true);
+
+        // 경로가 실제로 나오는 쌍을 몇 개 고른다.
+        let mut pairs: Vec<(u32, u32)> = Vec::new();
+        let mut probe = 0u32;
+        while pairs.len() < 8 && probe < 2_000 {
+            let t = probe % n_laws as u32;
+            let f = (probe * 37 + 11) % n_laws as u32;
+            probe += 1;
+            if t == f {
+                continue;
+            }
+            if !bfs_shortest_reverse_path_graph(&graph, t, f, 3).is_empty() {
+                pairs.push((t, f));
+            }
+        }
+        assert!(!pairs.is_empty(), "합성 그래프에서 3홉 역경로를 못 찾았다");
+
+        let edges = reference_edge_list(&graph);
+        let started = Instant::now();
+        let mut ref_hops = 0usize;
+        for &(t, f) in &pairs {
+            ref_hops += bfs_shortest_reverse_path(
+                &graph.laws[t as usize].law_id,
+                &graph.laws[f as usize].law_id,
+                3,
+                &mut edges.clone(),
+            )
+            .len();
+        }
+        let ref_us = started.elapsed().as_micros() / pairs.len() as u128;
+
+        let started = Instant::now();
+        let mut new_hops = 0usize;
+        for &(t, f) in &pairs {
+            new_hops += bfs_shortest_reverse_path_graph(&graph, t, f, 3).len();
+        }
+        let new_us = started.elapsed().as_micros() / pairs.len() as u128;
+        assert_eq!(ref_hops, new_hops, "경로 길이 합이 다르다");
+        eprintln!(
+            "BENCH528 {{\"bench\":\"serve_shortest_path\",\"laws\":{n_laws},\"edges\":{},\"pairs\":{},\"reference_us_per_call\":{},\"graph_slice_us_per_call\":{}}}",
+            graph.edge_count(),
+            pairs.len(),
+            ref_us,
+            new_us
+        );
     }
 
     // ---------------------------------------------------------------
