@@ -126,6 +126,12 @@ pub fn run(args: &[String]) -> i32 {
             2
         };
     }
+    for path in args {
+        if !Path::new(path).is_dir() {
+            eprintln!("compare-build: 디렉터리가 없음: {path}");
+            return 2;
+        }
+    }
     let (common, bad) = compare(Path::new(&args[0]), Path::new(&args[1]));
     for b in &bad {
         println!("{b}");
@@ -163,5 +169,16 @@ mod tests {
         assert_eq!(common, 2);
         assert!(bad.is_empty(), "unexpected diffs: {bad:?}");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_rejects_missing_directories() {
+        let root = std::env::temp_dir().join(format!("klaw_cb_missing_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let args = vec![
+            root.join("old").to_string_lossy().into_owned(),
+            root.join("new").to_string_lossy().into_owned(),
+        ];
+        assert_eq!(run(&args), 2);
     }
 }

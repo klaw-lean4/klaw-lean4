@@ -349,6 +349,12 @@ pub fn run(args: &[String]) -> i32 {
         eprintln!("--build, --snap, --out 이 모두 필요합니다");
         return 2;
     };
+    for (name, path) in [("--build", &build), ("--snap", &snap)] {
+        if !path.is_dir() {
+            eprintln!("audit-candidates: {name} 디렉터리가 없음: {}", path.display());
+            return 2;
+        }
+    }
     let cat = load_catalog(&snap);
     if let Err(e) = fs::create_dir_all(&out_dir) {
         eprintln!("audit-candidates: {e}");
@@ -402,16 +408,22 @@ pub fn run(args: &[String]) -> i32 {
     }
 
     let jsonl: String = rows.iter().map(|r| serde_json::to_string(r).unwrap_or_default() + "\n").collect();
-    let _ = fs::write(out_dir.join("audit.jsonl"), jsonl);
+    if let Err(e) = fs::write(out_dir.join("audit.jsonl"), jsonl) {
+        eprintln!("audit-candidates: audit.jsonl 쓰기 실패: {e}");
+        return 1;
+    }
     let by_kind: BTreeMap<String, usize> = stats
         .iter()
         .map(|((s, g, k, st), n)| (format!("{s}|{g}|{k}|{st}"), *n))
         .collect();
     let summary = json!({"total": rows.len(), "by_kind": by_kind});
-    let _ = fs::write(
+    if let Err(e) = fs::write(
         out_dir.join("audit_summary.json"),
         serde_json::to_string_pretty(&summary).unwrap_or_default() + "\n",
-    );
+    ) {
+        eprintln!("audit-candidates: audit_summary.json 쓰기 실패: {e}");
+        return 1;
+    }
     let mut md = vec![
         "# 문제 후보 원문 대조".to_string(),
         String::new(),
@@ -423,7 +435,10 @@ pub fn run(args: &[String]) -> i32 {
     for ((s, g, k, st), n) in &stats {
         md.push(format!("| {s} | {g} | {k} | {st} | {n} |"));
     }
-    let _ = fs::write(out_dir.join("audit_report.md"), md.join("\n") + "\n");
+    if let Err(e) = fs::write(out_dir.join("audit_report.md"), md.join("\n") + "\n") {
+        eprintln!("audit-candidates: audit_report.md 쓰기 실패: {e}");
+        return 1;
+    }
     println!("[audit] {}건 -> {}/audit_report.md", rows.len(), out_dir.display());
     0
 }
@@ -436,5 +451,33 @@ mod tests {
     fn mnorm_strips_quotes_and_spaces() {
         assert_eq!(mnorm(r#"제1조 "용어"란 테스트"#), "제1조''란테스트");
         assert_eq!(art_label(5002), "제5조의2");
+    }
+
+    #[test]
+    fn run_rejects_missing_inputs_and_write_failures() {
+        let root = std::env::temp_dir().join(format!("klaw_audit_missing_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let missing = vec![
+            "--build".into(), root.join("build").to_string_lossy().into_owned(),
+            "--snap".into(), root.join("snap").to_string_lossy().into_owned(),
+            "--out".into(), root.join("out").to_string_lossy().into_owned(),
+        ];
+        assert_eq!(run(&missing), 2);
+
+        let build = root.join("build");
+        let snap = root.join("snap");
+        let out = root.join("out");
+        fs::create_dir_all(&build).unwrap();
+        fs::create_dir_all(&snap).unwrap();
+        for name in ["audit.jsonl", "audit_summary.json", "audit_report.md"] {
+            fs::create_dir_all(out.join(name)).unwrap();
+        }
+        let blocked = vec![
+            "--build".into(), build.to_string_lossy().into_owned(),
+            "--snap".into(), snap.to_string_lossy().into_owned(),
+            "--out".into(), out.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(run(&blocked), 1);
+        let _ = fs::remove_dir_all(&root);
     }
 }

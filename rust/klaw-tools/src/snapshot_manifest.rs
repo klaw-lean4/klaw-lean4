@@ -245,6 +245,13 @@ pub fn verify(
                 ));
             }
             (Some(av), Some(bv)) => {
+                if av["catalog"] != bv["catalog"] {
+                    diffs.push(format!(
+                        "{t}: catalog 다름 (릴리스 {}건, 받은 것 {}건)",
+                        av["catalog"].as_u64().unwrap_or(0),
+                        bv["catalog"].as_u64().unwrap_or(0)
+                    ));
+                }
                 if av["sha256"] != bv["sha256"] {
                     diffs.push(format!(
                         "{t}: 다름 (릴리스 {}건 {}B, 받은 것 {}건 {}B)",
@@ -258,36 +265,34 @@ pub fn verify(
             (None, None) => {}
         }
     }
-    if !diffs.is_empty() {
-        if let Some(expected) = files {
-            let mut local: BTreeMap<(String, String), (u64, String)> = BTreeMap::new();
-            for (t, rs) in rows {
-                for (s, n, h) in rs {
-                    local.insert((t.clone(), s.clone()), (*n, h.clone()));
-                }
+    if let Some(expected) = files {
+        let mut local: BTreeMap<(String, String), (u64, String)> = BTreeMap::new();
+        for (t, rs) in rows {
+            for (s, n, h) in rs {
+                local.insert((t.clone(), s.clone()), (*n, h.clone()));
             }
-            let missing: Vec<&(String, String)> =
-                expected.keys().filter(|k| !local.contains_key(*k)).collect();
-            let extra: Vec<&(String, String)> =
-                local.keys().filter(|k| !expected.contains_key(*k)).collect();
-            let changed: Vec<&(String, String)> = expected
-                .keys()
-                .filter(|k| local.get(*k).map(|v| v != &expected[*k]).unwrap_or(false))
-                .collect();
-            for (name, ks) in [("없음", missing), ("더 있음", extra), ("내용 다름", changed)] {
-                if !ks.is_empty() {
-                    let preview: Vec<String> = ks
-                        .iter()
-                        .take(limit)
-                        .map(|(t, s)| format!("{t}/{s}"))
-                        .collect();
-                    let suffix = if ks.len() > limit { " …" } else { "" };
-                    diffs.push(format!(
-                        "파일 {name} {}건: {}{suffix}",
-                        ks.len(),
-                        preview.join(", ")
-                    ));
-                }
+        }
+        let missing: Vec<&(String, String)> =
+            expected.keys().filter(|k| !local.contains_key(*k)).collect();
+        let extra: Vec<&(String, String)> =
+            local.keys().filter(|k| !expected.contains_key(*k)).collect();
+        let changed: Vec<&(String, String)> = expected
+            .keys()
+            .filter(|k| local.get(*k).map(|v| v != &expected[*k]).unwrap_or(false))
+            .collect();
+        for (name, ks) in [("없음", missing), ("더 있음", extra), ("내용 다름", changed)] {
+            if !ks.is_empty() {
+                let preview: Vec<String> = ks
+                    .iter()
+                    .take(limit)
+                    .map(|(t, s)| format!("{t}/{s}"))
+                    .collect();
+                let suffix = if ks.len() > limit { " …" } else { "" };
+                diffs.push(format!(
+                    "파일 {name} {}건: {}{suffix}",
+                    ks.len(),
+                    preview.join(", ")
+                ));
             }
         }
     }
@@ -519,6 +524,21 @@ mod tests {
         let read_back = read_files(&gz).unwrap();
         assert_eq!(read_back.len(), 1);
         assert!(verify(&dir, &sum, &rows, Some(&read_back), 20).is_empty());
+
+        // 요약이 같아도 --files 목록 자체가 다르면 실패해야 한다.
+        let wrong_files = BTreeMap::from([(
+            ("law".to_string(), "999999".to_string()),
+            (1, "0".repeat(64)),
+        )]);
+        let wrong_diffs = verify(&dir, &sum, &rows, Some(&wrong_files), 20);
+        assert!(wrong_diffs.iter().any(|d| d.contains("파일 없음")), "{wrong_diffs:?}");
+        assert!(wrong_diffs.iter().any(|d| d.contains("파일 더 있음")), "{wrong_diffs:?}");
+
+        // catalog가 사라지면 본문 해시가 같아도 실패해야 한다.
+        fs::remove_file(dir.join("law").join("catalog.jsonl")).unwrap();
+        let catalog_diffs = verify(&dir, &sum, &rows, Some(&read_back), 20);
+        assert!(catalog_diffs.iter().any(|d| d.contains("catalog 다름")), "{catalog_diffs:?}");
+        fs::write(dir.join("law").join("catalog.jsonl"), "{\"id\":1}\n\n").unwrap();
 
         // 파일 수정 시 차이를 감지해야 한다.
         fs::write(body.join("000001.xml"), "<법령>변경됨</법령>").unwrap();

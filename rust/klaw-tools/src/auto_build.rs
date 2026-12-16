@@ -114,12 +114,18 @@ pub fn run(args: &[String]) -> i32 {
     if once {
         return run_command(&cmd, &root);
     }
+    watch(&root, &cmd, interval, debounce, None);
+    0
+}
+
+fn watch(root: &Path, cmd: &[String], interval: f64, debounce: f64, max_builds: Option<usize>) {
     let ignore = HashSet::new();
-    let mut prev = take_snapshot(&root, &ignore);
+    let mut prev = take_snapshot(root, &ignore);
+    let mut builds = 0usize;
     println!("== 감시 시작: {} (interval={interval}s, debounce={debounce}s)", root.display());
     loop {
         thread::sleep(Duration::from_secs_f64(interval.max(0.1)));
-        let cur = take_snapshot(&root, &ignore);
+        let cur = take_snapshot(root, &ignore);
         if cur == prev {
             continue;
         }
@@ -127,7 +133,7 @@ pub fn run(args: &[String]) -> i32 {
         let mut deadline = Instant::now() + Duration::from_secs_f64(debounce.max(0.1));
         loop {
             thread::sleep(Duration::from_secs_f64(interval.max(0.1)));
-            let cand = take_snapshot(&root, &ignore);
+            let cand = take_snapshot(root, &ignore);
             if cand == stable {
                 if Instant::now() >= deadline {
                     break;
@@ -137,8 +143,14 @@ pub fn run(args: &[String]) -> i32 {
                 deadline = Instant::now() + Duration::from_secs_f64(debounce.max(0.1));
             }
         }
-        let _ = run_command(&cmd, &root);
-        prev = take_snapshot(&root, &ignore);
+        let _ = run_command(cmd, root);
+        builds += 1;
+        if max_builds.is_some_and(|max| builds >= max) {
+            return;
+        }
+        // 빌드 중 생긴 소스 변경까지 기준에 흡수하지 않는다. 다음 감시에서
+        // 빌드 전 안정 스냅샷과 비교해 다시 빌드한다.
+        prev = stable;
     }
 }
 
@@ -156,6 +168,36 @@ mod tests {
         let snap = take_snapshot(&dir, &HashSet::new());
         assert!(snap.contains_key("a.rs"));
         assert!(!snap.contains_key("target/ignored.bin"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watch_rebuilds_when_source_changes_during_build() {
+        let dir = std::env::temp_dir().join(format!("klaw_autobuild_during_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("src.txt"), "v1\n").unwrap();
+        fs::write(
+            dir.join("build.sh"),
+            "#!/bin/sh\ncount=$(cat count.txt 2>/dev/null || echo 0)\ncount=$((count + 1))\necho $count > count.txt\nif [ $count -eq 1 ]; then echo changed-during-build >> src.txt; fi\n",
+        )
+        .unwrap();
+
+        let trigger_dir = dir.clone();
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(250));
+            fs::write(trigger_dir.join("src.txt"), "v1\ntrigger\n").unwrap();
+        });
+        watch(
+            &dir,
+            &["sh".into(), "build.sh".into()],
+            0.05,
+            0.05,
+            Some(2),
+        );
+        trigger.join().unwrap();
+        assert_eq!(fs::read_to_string(dir.join("count.txt")).unwrap().trim(), "2");
         let _ = fs::remove_dir_all(&dir);
     }
 }

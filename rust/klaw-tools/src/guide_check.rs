@@ -710,7 +710,8 @@ pub fn run(args: &[String]) -> i32 {
         for e in &errors {
             println!("FAIL: {e}");
         }
-        return affected(&root, &chapters, &base);
+        let code = affected(&root, &chapters, &base);
+        return if errors.is_empty() { code } else { 1 };
     }
 
     errors.extend(check_pairs(&chapters));
@@ -928,6 +929,34 @@ mod tests {
         let bad_json = check_pdf_manifest(&root, &guide, true);
         assert!(bad_json.iter().any(|m| m.contains("JSON 구문이 올바르지 않음")), "{bad_json:?}");
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn affected_returns_failure_when_chapter_load_fails() {
+        let root = setup_fake_guide_root("affected-load-fail");
+        // setup_fake_guide_root의 장은 머리말이 없어 load_chapters가 FAIL을 낸다.
+        for args in [
+            ["init", "-q"].as_slice(),
+            ["config", "user.email", "test@example.invalid"].as_slice(),
+            ["config", "user.name", "Test"].as_slice(),
+            ["add", "."].as_slice(),
+            ["commit", "-qm", "init"].as_slice(),
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let code = run(&[
+            "--root".into(),
+            root.to_string_lossy().into_owned(),
+            "--affected".into(),
+            "HEAD".into(),
+        ]);
+        assert_eq!(code, 1);
         let _ = fs::remove_dir_all(&root);
     }
 }
