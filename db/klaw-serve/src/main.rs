@@ -154,12 +154,16 @@ fn main() -> ExitCode {
         }
     };
 
+    if let Some(reason) = &state.graph_backing_fallback {
+        eprintln!("klaw-serve: 그래프 백킹 폴백 — {reason}");
+    }
     println!(
-        "klaw-serve listening on http://{} (generation=v{}, snap_date={}, plane2={})",
+        "klaw-serve listening on http://{} (generation=v{}, snap_date={}, plane2={}, graph_backing={})",
         bind_addr,
         state.manifest.version,
         state.manifest.snap_date,
-        state.plane2.is_some()
+        state.plane2.is_some(),
+        state.graph_backing_kind
     );
 
     if let Err(e) = serve_listener(listener, state, None) {

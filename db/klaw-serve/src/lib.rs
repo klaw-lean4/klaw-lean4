@@ -4621,7 +4621,7 @@ mod tests {
 
         for store_dir in [fixture_store, rich_store] {
             for with_plane2 in [false, true] {
-                let plane2_small = |st: &Path| -> Option<Plane2Backend> {
+                let plane2_small = || -> Option<Plane2Backend> {
                     if !with_plane2 {
                         return None;
                     }
@@ -4649,12 +4649,11 @@ mod tests {
                         edges: vec![],
                         findings: vec![],
                     };
-                    let _ = st;
                     Some(Plane2Backend::Snapshot(snap))
                 };
                 let owned = ServeState::load_with_options_and_backing(
                     &store_dir,
-                    plane2_small(&store_dir),
+                    plane2_small(),
                     None,
                     None,
                     false,
@@ -4664,7 +4663,7 @@ mod tests {
                 .unwrap();
                 let view = ServeState::load_with_options_and_backing(
                     &store_dir,
-                    plane2_small(&store_dir),
+                    plane2_small(),
                     None,
                     None,
                     false,

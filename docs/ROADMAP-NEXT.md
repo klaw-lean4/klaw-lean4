@@ -56,7 +56,7 @@
 ### N2. `klaw-serve` 그래프 적재를 `KlawGraphView`로 전환 (5B 종료 조건) — ✅ 완료
 
 - 대상: `db/klaw-serve/src/lib.rs`(`ServeState::load*`, 그래프 read 경로),
-  `rust/klaw-store/src/manifest.rs`(`open_store_view`)
+  `rust/klaw-store/src/manifest.rs`(`open_store_backing`, `open_graph_view`/`open_graph_owned`)
 - 문제: 기동 시 그래프 파일 바이트와 파싱된 `Vec<LawNode>`/`Vec<ArtNode>`/CSR·CSC
   배열이 동시에 상주한다. Phase 5B 하네스는 힙 적재와 `mmap`의 차이를 이미
   분해해 두었다.
