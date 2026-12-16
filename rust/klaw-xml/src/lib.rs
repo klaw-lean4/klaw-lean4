@@ -298,7 +298,7 @@ fn articles_from_text(full: &str) -> R<Vec<Art>> {
     let full: &str = if rx().heading_any.is_match(full) {
         let ends_with_da = |ln: &str| -> bool {
             // #578: 개정 연혁 꼬리표를 뗀 뒤 '다.'로 끝나는 서술형 문장인지 본다.
-            // 반각 괄호뿐 아니라 전각 괄호(＜ ＞, （ ）, ［ ］, 【 】, 《 》, ｛ ｝, 「 」)도 벗긴다.
+            // 반각 괄호뿐 아니라 전각 괄호(＜ ＞, （ ）, ［ ］, 【 】, 《 》, ｛ ｝, 「 」, 〔 〕)도 벗긴다.
             const CLOSERS: &[(char, char)] = &[
                 ('>', '<'),
                 (']', '['),
@@ -311,6 +311,7 @@ fn articles_from_text(full: &str) -> R<Vec<Art>> {
                 ('》', '《'),
                 ('｝', '｛'),
                 ('」', '「'),
+                ('〕', '〔'),
             ];
             let mut s = strip(ln);
             while !s.is_empty() {
@@ -1804,6 +1805,7 @@ mod heading_tests {
             "제3장 제1절 및 제2절에서 정하는 절차",
             "제2장 조직에 관한 사항은 별표와 같다. ＜개정 2024. 1. 1.＞",
             "제2장 조직에 관한 사항은 별표와 같다. （전문개정 2024. 1. 1.）",
+            "제2장 조직에 관한 사항은 별표와 같다. 〔개정 2024. 1. 1.〕",
         ] {
             let text = format!("제1조(목적) 가.\n{line}\n제2조(소장) ① 나.");
             let arts = articles_from_text(&text).unwrap();
