@@ -115,3 +115,189 @@ fn esc(s: &mut String, t: &str) {
     }
     s.push('"');
 }
+
+/// JSONL 한 줄이 공백 제외 최상위 RFC 8259 JSON 객체(`{...}`)인지 검사한다 (#608).
+pub fn is_valid_json_object_line(line: &str) -> bool {
+    struct Jr<'a> {
+        b: &'a [u8],
+        i: usize,
+    }
+    impl<'a> Jr<'a> {
+        fn ws(&mut self) {
+            while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\r' | b'\n') {
+                self.i += 1;
+            }
+        }
+        fn str_lit(&mut self) -> bool {
+            if self.b.get(self.i) != Some(&b'"') {
+                return false;
+            }
+            self.i += 1;
+            while self.i < self.b.len() {
+                let c = self.b[self.i];
+                if c == b'"' {
+                    self.i += 1;
+                    return true;
+                }
+                if c < 0x20 {
+                    return false;
+                }
+                if c == b'\\' {
+                    self.i += 1;
+                    let Some(&esc) = self.b.get(self.i) else {
+                        return false;
+                    };
+                    self.i += 1;
+                    match esc {
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                        b'u' => {
+                            if self.i + 4 > self.b.len() {
+                                return false;
+                            }
+                            if !self.b[self.i..self.i + 4].iter().all(|x| x.is_ascii_hexdigit()) {
+                                return false;
+                            }
+                            self.i += 4;
+                        }
+                        _ => return false,
+                    }
+                } else {
+                    self.i += 1;
+                }
+            }
+            false
+        }
+        fn num(&mut self) -> bool {
+            if self.b.get(self.i) == Some(&b'-') {
+                self.i += 1;
+            }
+            match self.b.get(self.i) {
+                Some(b'0') => self.i += 1,
+                Some(b'1'..=b'9') => {
+                    self.i += 1;
+                    while self.b.get(self.i).is_some_and(|c| c.is_ascii_digit()) {
+                        self.i += 1;
+                    }
+                }
+                _ => return false,
+            }
+            if self.b.get(self.i) == Some(&b'.') {
+                self.i += 1;
+                let st = self.i;
+                while self.b.get(self.i).is_some_and(|c| c.is_ascii_digit()) {
+                    self.i += 1;
+                }
+                if self.i == st {
+                    return false;
+                }
+            }
+            if matches!(self.b.get(self.i), Some(b'e' | b'E')) {
+                self.i += 1;
+                if matches!(self.b.get(self.i), Some(b'+' | b'-')) {
+                    self.i += 1;
+                }
+                let st = self.i;
+                while self.b.get(self.i).is_some_and(|c| c.is_ascii_digit()) {
+                    self.i += 1;
+                }
+                if self.i == st {
+                    return false;
+                }
+            }
+            true
+        }
+        fn obj(&mut self) -> bool {
+            if self.b.get(self.i) != Some(&b'{') {
+                return false;
+            }
+            self.i += 1;
+            self.ws();
+            if self.b.get(self.i) == Some(&b'}') {
+                self.i += 1;
+                return true;
+            }
+            loop {
+                self.ws();
+                if !self.str_lit() {
+                    return false;
+                }
+                self.ws();
+                if self.b.get(self.i) != Some(&b':') {
+                    return false;
+                }
+                self.i += 1;
+                if !self.val() {
+                    return false;
+                }
+                self.ws();
+                match self.b.get(self.i) {
+                    Some(b',') => self.i += 1,
+                    Some(b'}') => {
+                        self.i += 1;
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        fn arr(&mut self) -> bool {
+            if self.b.get(self.i) != Some(&b'[') {
+                return false;
+            }
+            self.i += 1;
+            self.ws();
+            if self.b.get(self.i) == Some(&b']') {
+                self.i += 1;
+                return true;
+            }
+            loop {
+                if !self.val() {
+                    return false;
+                }
+                self.ws();
+                match self.b.get(self.i) {
+                    Some(b',') => self.i += 1,
+                    Some(b']') => {
+                        self.i += 1;
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        fn val(&mut self) -> bool {
+            self.ws();
+            match self.b.get(self.i) {
+                Some(b'{') => self.obj(),
+                Some(b'[') => self.arr(),
+                Some(b'"') => self.str_lit(),
+                Some(b'-' | b'0'..=b'9') => self.num(),
+                Some(b't') if self.b[self.i..].starts_with(b"true") => {
+                    self.i += 4;
+                    true
+                }
+                Some(b'f') if self.b[self.i..].starts_with(b"false") => {
+                    self.i += 5;
+                    true
+                }
+                Some(b'n') if self.b[self.i..].starts_with(b"null") => {
+                    self.i += 4;
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+    let trimmed = line.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut r = Jr {
+        b: trimmed.as_bytes(),
+        i: 0,
+    };
+    r.obj() && {
+        r.ws();
+        r.i == r.b.len()
+    }
+}

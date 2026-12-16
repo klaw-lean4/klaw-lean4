@@ -7,7 +7,90 @@ use ksem_front::grammar::compute_tags;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+type FailKey = (String, String, i64, String);
+
+fn collect_sem_jsonl_files(build_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    if !build_dir.is_dir() {
+        return Err(format!("빌드 디렉터리가 없습니다: {}", build_dir.display()));
+    }
+    let mut files = Vec::new();
+    let mut saw_sem_dir = false;
+    let mut push_from_sem = |sem_dir: &Path| -> Result<(), String> {
+        if !sem_dir.is_dir() {
+            return Ok(());
+        }
+        saw_sem_dir = true;
+        for ent in fs::read_dir(sem_dir).map_err(|e| format!("sem 디렉터리 읽기 실패: {e}"))? {
+            let ent = ent.map_err(|e| format!("sem 항목 읽기 실패: {e}"))?;
+            let p = ent.path();
+            if p.extension().is_some_and(|x| x == "jsonl") && p.is_file() {
+                files.push(p);
+            }
+        }
+        Ok(())
+    };
+    push_from_sem(&build_dir.join("sem"))?;
+    for ent in fs::read_dir(build_dir).map_err(|e| format!("빌드 디렉터리 읽기 실패: {e}"))? {
+        let Ok(ent) = ent else { continue };
+        let sub = ent.path();
+        if !sub.is_dir() {
+            continue;
+        }
+        push_from_sem(&sub.join("sem"))?;
+        if let Ok(srd) = fs::read_dir(&sub) {
+            for sent in srd.flatten() {
+                let sp = sent.path();
+                if sp.is_dir() {
+                    if let Some(sn) = sp.file_name().and_then(|s| s.to_str()) {
+                        let b = sn.as_bytes();
+                        if b.len() >= 2 && b[0] == b'p' && b[1..].iter().all(u8::is_ascii_digit) {
+                            push_from_sem(&sp.join("sem"))?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !saw_sem_dir {
+        return Err(format!("sem 디렉터리가 없습니다: {}", build_dir.join("sem").display()));
+    }
+    files.sort();
+    if files.is_empty() {
+        return Err(format!("sem JSONL 파일이 없습니다: {}", build_dir.display()));
+    }
+    Ok(files)
+}
+
+fn compute_build_fingerprint(build_dir: &Path, files: &[PathBuf]) -> String {
+    let canon = fs::canonicalize(build_dir).unwrap_or_else(|_| build_dir.to_path_buf());
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mix = |acc: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *acc ^= b as u64;
+            *acc = acc.wrapping_mul(0x100000001b3);
+        }
+    };
+    mix(&mut h, canon.to_string_lossy().as_bytes());
+    mix(&mut h, &[0]);
+    for f in files {
+        let rel = f.strip_prefix(build_dir).unwrap_or(f);
+        mix(&mut h, rel.to_string_lossy().as_bytes());
+        if let Ok(md) = fs::metadata(f) {
+            mix(&mut h, &md.len().to_le_bytes());
+            let nanos = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            mix(&mut h, &nanos.to_le_bytes());
+        }
+        mix(&mut h, &[0xff]);
+    }
+    format!("{h:016x}:{}", files.len())
+}
 
 fn is_pure_han(s: &str) -> bool {
     let mut n = 0usize;
@@ -59,92 +142,102 @@ fn is_stopword(w: &str) -> bool {
     )
 }
 
-/// `OUT/sem/*.jsonl`을 병렬(최대 4스레드) 스트리밍으로 읽어 실패 문장 목록을 빈도 내림차순·사전순으로 반환한다.
+/// `OUT/sem/*.jsonl` 및 하위 `*/sem/*.jsonl`을 병렬(최대 4스레드) 스트리밍으로 읽어
+/// `(text, law, art, unit)` 기준 실패 문장 목록을 빈도 내림차순·사전순으로 반환한다 (#612, #613).
 pub fn extract_failures(build_dir: &Path) -> Result<Vec<FailureRecord>, String> {
-    let sem_dir = build_dir.join("sem");
-    if !sem_dir.is_dir() {
-        return Err(format!("sem 디렉터리가 없습니다: {}", sem_dir.display()));
+    let files = collect_sem_jsonl_files(build_dir)?;
+    extract_failures_from_files(&files)
+}
+
+fn extract_failures_from_files(files: &[PathBuf]) -> Result<Vec<FailureRecord>, String> {
+    if files.is_empty() {
+        return Ok(Vec::new());
     }
-    let mut files = Vec::new();
-    for ent in fs::read_dir(&sem_dir).map_err(|e| format!("sem 디렉터리 읽기 실패: {e}"))? {
-        let ent = ent.map_err(|e| format!("sem 항목 읽기 실패: {e}"))?;
-        let p = ent.path();
-        if p.extension().is_some_and(|x| x == "jsonl") && p.is_file() {
-            files.push(p);
-        }
-    }
-    files.sort();
     let total = files.len();
-    let workers = 4usize.min(total.max(1));
-    let chunk_size = (total + workers - 1) / workers;
+    let workers = 4usize.min(total);
+    let chunk_size = total.div_ceil(workers).max(1);
     let done = std::sync::atomic::AtomicUsize::new(0);
 
-    let partials: Vec<HashMap<String, FailureRecord>> = std::thread::scope(|s| {
+    let partials: Vec<HashMap<FailKey, FailureRecord>> = std::thread::scope(|s| {
         let mut handles = Vec::new();
         for chunk in files.chunks(chunk_size) {
             let done_ref = &done;
             handles.push(s.spawn(move || {
-                let mut agg: HashMap<String, FailureRecord> = HashMap::new();
+                let mut agg: HashMap<FailKey, FailureRecord> = HashMap::new();
                 for path in chunk {
-                    let Ok(buf) = fs::read_to_string(path) else {
+                    let Ok(f) = File::open(path) else {
                         continue;
                     };
-                    if buf.contains("\"ok\":false") || buf.contains("\"ok\": false") {
-                        for line in buf.lines() {
-                            if !line.contains("\"ok\":false") && !line.contains("\"ok\": false") {
-                                continue;
-                            }
-                            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                                continue;
-                            };
-                            if v.get("ok").and_then(|x| x.as_bool()) != Some(false) {
-                                continue;
-                            }
-                            let Some(text) = v.get("text").and_then(|x| x.as_str()) else {
-                                continue;
-                            };
-                            let text = text.trim();
-                            if text.is_empty() {
-                                continue;
-                            }
-                            if let Some(rec) = agg.get_mut(text) {
-                                rec.count += 1;
-                            } else {
-                                agg.insert(
-                                    text.to_string(),
-                                    FailureRecord {
-                                        text: text.to_string(),
-                                        count: 1,
-                                        reason: v
-                                            .get("reason")
-                                            .and_then(|x| x.as_str())
-                                            .unwrap_or("")
-                                            .to_string(),
-                                        at: v
-                                            .get("at")
-                                            .and_then(|x| x.as_str())
-                                            .unwrap_or("")
-                                            .to_string(),
-                                        tail: v
-                                            .get("tail")
-                                            .and_then(|x| x.as_str())
-                                            .unwrap_or("")
-                                            .to_string(),
-                                        law: v
-                                            .get("law")
-                                            .and_then(|x| x.as_str())
-                                            .unwrap_or("")
-                                            .to_string(),
-                                        art: v.get("art").and_then(|x| x.as_i64()).unwrap_or(0),
-                                        unit: v
-                                            .get("unit")
-                                            .and_then(|x| x.as_str())
-                                            .unwrap_or("")
-                                            .to_string(),
-                                    },
-                                );
-                            }
+                    let mut rd = BufReader::with_capacity(64 * 1024, f);
+                    let mut raw = Vec::new();
+                    let mut bad_utf8 = 0usize;
+                    loop {
+                        raw.clear();
+                        match rd.read_until(b'\n', &mut raw) {
+                            Ok(0) => break,
+                            Ok(_) => {}
+                            Err(_) => break,
                         }
+                        let Ok(line) = std::str::from_utf8(&raw) else {
+                            bad_utf8 += 1;
+                            continue;
+                        };
+                        if !line.contains("\"ok\"") || !line.contains("false") {
+                            continue;
+                        }
+                        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                            continue;
+                        };
+                        if v.get("ok").and_then(|x| x.as_bool()) != Some(false) {
+                            continue;
+                        }
+                        let Some(text) = v.get("text").and_then(|x| x.as_str()) else {
+                            continue;
+                        };
+                        let text = text.trim();
+                        if text.is_empty() {
+                            continue;
+                        }
+                        let law = v.get("law").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        let art = v.get("art").and_then(|x| x.as_i64()).unwrap_or(0);
+                        let unit = v.get("unit").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        let key = (text.to_string(), law.clone(), art, unit.clone());
+                        if let Some(rec) = agg.get_mut(&key) {
+                            rec.count += 1;
+                        } else {
+                            agg.insert(
+                                key,
+                                FailureRecord {
+                                    text: text.to_string(),
+                                    count: 1,
+                                    reason: v
+                                        .get("reason")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    at: v
+                                        .get("at")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    tail: v
+                                        .get("tail")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    law,
+                                    art,
+                                    unit,
+                                },
+                            );
+                        }
+                    }
+                    if bad_utf8 > 0 {
+                        eprintln!(
+                            "[klaw-kb] 경고: {} 손상 UTF-8 줄 {}건 건너뜀",
+                            path.display(),
+                            bad_utf8
+                        );
                     }
                     let n = done_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                     if n % 5000 == 0 || n == total {
@@ -157,99 +250,96 @@ pub fn extract_failures(build_dir: &Path) -> Result<Vec<FailureRecord>, String> 
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
 
-    let mut agg: HashMap<String, FailureRecord> = HashMap::new();
+    let mut agg: HashMap<FailKey, FailureRecord> = HashMap::new();
     for part in partials {
-        for (text, rec) in part {
-            if let Some(cur) = agg.get_mut(&text) {
+        for (key, rec) in part {
+            if let Some(cur) = agg.get_mut(&key) {
                 cur.count += rec.count;
             } else {
-                agg.insert(text, rec);
+                agg.insert(key, rec);
             }
         }
     }
 
     let mut out: Vec<FailureRecord> = agg.into_values().collect();
-    out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.text.cmp(&b.text)));
+    out.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| a.text.cmp(&b.text))
+            .then_with(|| a.law.cmp(&b.law))
+            .then_with(|| a.art.cmp(&b.art))
+            .then_with(|| a.unit.cmp(&b.unit))
+    });
     Ok(out)
 }
 
-fn latest_sem_mtime(build_dir: &Path) -> Option<std::time::SystemTime> {
-    let mut latest: Option<std::time::SystemTime> = None;
-    let mut bump = |p: &Path| {
-        if let Ok(m) = fs::metadata(p).and_then(|md| md.modified()) {
-            if latest.map_or(true, |cur| m > cur) {
-                latest = Some(m);
-            }
-        }
-    };
-    let sem_dir = build_dir.join("sem");
-    if let Ok(rd) = fs::read_dir(&sem_dir) {
-        for ent in rd.flatten() {
-            let p = ent.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
-                bump(&p);
-            }
-        }
-    }
-    if let Ok(rd) = fs::read_dir(build_dir) {
-        for ent in rd.flatten() {
-            let sub = ent.path().join("sem");
-            if let Ok(srd) = fs::read_dir(&sub) {
-                for sent in srd.flatten() {
-                    let p = sent.path();
-                    if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
-                        bump(&p);
-                    }
-                }
-            }
-        }
-    }
-    latest
-}
-
-/// 캐시된 `failures.jsonl`이 `build_dir` 의 `sem/*.jsonl` 보다 최신이면 재사용하고,
-/// 그렇지 않으면 `OUT/sem/*.jsonl`에서 재추출해 저장한다 (#541).
+/// 캐시된 `failures.jsonl`이 동일 빌드 식별자(`build_id`)와 일치하고 손상이 없으면 재사용하고,
+/// 그렇지 않으면 `sem/*.jsonl`(하위 코퍼스 포함)에서 재추출해 저장한다 (#541, #612, #613).
 pub fn load_or_extract_failures(
     build_dir: &Path,
     cache_file: &Path,
 ) -> Result<Vec<FailureRecord>, String> {
-    let cache_fresh = if cache_file.is_file() {
-        let cache_mtime = fs::metadata(cache_file).and_then(|md| md.modified()).ok();
-        let src_mtime = latest_sem_mtime(build_dir);
-        match (cache_mtime, src_mtime) {
-            (Some(cm), Some(sm)) => cm >= sm,
-            (Some(_), None) => true,
-            _ => false,
-        }
-    } else {
-        false
-    };
-    if cache_fresh {
+    let files = collect_sem_jsonl_files(build_dir)?;
+    let build_id = compute_build_fingerprint(build_dir, &files);
+    let expected_header = format!("# build_id={build_id}");
+
+    if cache_file.is_file() {
         let mut out = Vec::new();
         let mut bad_lines = 0usize;
+        let mut header_matched = false;
+        let mut first_nonempty = true;
         let f = File::open(cache_file).map_err(|e| format!("failures 캐시 열기 실패: {e}"))?;
-        for line in BufReader::new(f).lines().map_while(Result::ok) {
-            if line.trim().is_empty() {
+        let mut rd = BufReader::new(f);
+        let mut raw = Vec::new();
+        loop {
+            raw.clear();
+            match rd.read_until(b'\n', &mut raw) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(_) => {
+                    bad_lines += 1;
+                    break;
+                }
+            }
+            let Ok(line) = std::str::from_utf8(&raw) else {
+                bad_lines += 1;
+                continue;
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
                 continue;
             }
-            match serde_json::from_str::<FailureRecord>(&line) {
+            if first_nonempty {
+                first_nonempty = false;
+                if trimmed.starts_with('#') {
+                    header_matched = trimmed == expected_header;
+                    if !header_matched {
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+            match serde_json::from_str::<FailureRecord>(trimmed) {
                 Ok(rec) => out.push(rec),
                 Err(_) => bad_lines += 1,
             }
         }
-        if bad_lines > 0 {
-            eprintln!("[klaw-kb] 경고: failures 캐시 손상 줄 {bad_lines}건 감지 → 재추출");
-        } else if !out.is_empty() {
-            eprintln!("[klaw-kb] failures 캐시 재사용: {}종", out.len());
-            return Ok(out);
+        if header_matched {
+            if bad_lines > 0 {
+                eprintln!("[klaw-kb] 경고: failures 캐시 손상 줄 {bad_lines}건 감지 → 재추출");
+            } else if !out.is_empty() {
+                eprintln!("[klaw-kb] failures 캐시 재사용: {}종", out.len());
+                return Ok(out);
+            }
         }
     }
-    let out = extract_failures(build_dir)?;
+    let out = extract_failures_from_files(&files)?;
     if let Some(parent) = cache_file.parent() {
         let _ = fs::create_dir_all(parent);
     }
     let tmp = cache_file.with_extension("jsonl.tmp");
-    let mut data = String::new();
+    let mut data = format!("{expected_header}\n");
     for rec in &out {
         if let Ok(line) = serde_json::to_string(rec) {
             data.push_str(&line);

@@ -43,8 +43,54 @@ fn namespaces_for_src(model_path: &str, kiwi_src: &str, np_src: &str) -> (String
     (format!("rm{morph}"), format!("rg{gram}"))
 }
 
+fn model_fingerprint(model_path: &str) -> String {
+    let p = Path::new(model_path);
+    let Ok(md) = std::fs::metadata(p) else {
+        return model_path.to_string();
+    };
+    if md.is_file() {
+        let mtime = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        return format!("{model_path}:f:{}:{mtime}", md.len());
+    }
+    let Ok(rd) = std::fs::read_dir(p) else {
+        return model_path.to_string();
+    };
+    let mut entries: Vec<(String, u64, u128)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let emd = e.metadata().ok()?;
+            if !emd.is_file() {
+                return None;
+            }
+            let mtime = emd
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            Some((name, emd.len(), mtime))
+        })
+        .collect();
+    if entries.is_empty() {
+        return model_path.to_string();
+    }
+    entries.sort();
+    let mut fp = format!("{model_path}:d");
+    for (n, len, mt) in entries {
+        fp.push_str(&format!("|{n}:{len}:{mt}"));
+    }
+    fp
+}
+
 pub fn namespaces(model_path: &str) -> (String, String) {
-    namespaces_for_src(model_path, include_str!("kiwi.rs"), include_str!("np.rs"))
+    let fp = model_fingerprint(model_path);
+    namespaces_for_src(&fp, include_str!("kiwi.rs"), include_str!("np.rs"))
 }
 
 /// 공유 캐시 경로. `KLAW_KNP_CACHE` 가 있으면 그것(빈값/off/0/none 이면 끔),
@@ -114,19 +160,33 @@ impl Store {
         }
     }
 
+    fn lookup_raw(&self, ns: &str, k: &str) -> Option<String> {
+        if let Some((_, _, v)) = self
+            .pending
+            .iter()
+            .rev()
+            .find(|(pns, pk, _)| pns == ns && pk == k)
+        {
+            return Some(v.clone());
+        }
+        self.conn
+            .query_row("SELECT v FROM kv WHERE ns = ?1 AND k = ?2", params![ns, k], |r| r.get(0))
+            .optional()
+            .ok()?
+    }
+
     pub fn get_morph(&self, body: &str, n_refs: usize, pfx: &str) -> Option<Option<Vec<(K, String)>>> {
         let k = serde_json::to_string(&(body, n_refs, pfx)).ok()?;
-        let v: String = self
-            .conn
-            .query_row("SELECT v FROM kv WHERE ns = ?1 AND k = ?2", params![&self.ns_morph, &k], |r| r.get(0))
-            .optional()
-            .ok()??;
+        let v = self.lookup_raw(&self.ns_morph, &k)?;
         let val: serde_json::Value = serde_json::from_str(&v).ok()?;
         let u = val.get("u")?;
         if u.is_null() {
             return Some(None);
         }
         let arr = u.as_array()?;
+        if arr.is_empty() && !body.trim().is_empty() {
+            return None;
+        }
         let mut out = Vec::with_capacity(arr.len());
         for item in arr {
             let pair = item.as_array()?;
@@ -135,6 +195,9 @@ impl Store {
             }
             let kind = K::from_str(pair[0].as_str()?)?;
             let text = pair[1].as_str()?.to_string();
+            if kind == K::V || text.is_empty() {
+                return None;
+            }
             out.push((kind, text));
         }
         Some(Some(out))
@@ -159,11 +222,7 @@ impl Store {
     pub fn get_gram(&self, units: &[(K, String)]) -> Option<Res> {
         let pairs: Vec<[&str; 2]> = units.iter().map(|(kind, s)| [kind.as_str(), s.as_str()]).collect();
         let k = serde_json::to_string(&pairs).ok()?;
-        let v: String = self
-            .conn
-            .query_row("SELECT v FROM kv WHERE ns = ?1 AND k = ?2", params![&self.ns_gram, &k], |r| r.get(0))
-            .optional()
-            .ok()??;
+        let v = self.lookup_raw(&self.ns_gram, &k)?;
         let val: serde_json::Value = serde_json::from_str(&v).ok()?;
         Res::from_json(&val)
     }
@@ -185,7 +244,7 @@ impl Store {
         let n = self.pending.len();
         self.conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| e.to_string())?;
         let res = (|| -> Result<(), rusqlite::Error> {
-            let mut stmt = self.conn.prepare_cached("INSERT OR IGNORE INTO kv (ns, k, v) VALUES (?1, ?2, ?3)")?;
+            let mut stmt = self.conn.prepare_cached("INSERT OR REPLACE INTO kv (ns, k, v) VALUES (?1, ?2, ?3)")?;
             for (ns, k, v) in &self.pending {
                 stmt.execute(params![ns, k, v])?;
             }
@@ -265,5 +324,64 @@ mod tests {
         let (m2, g2) = namespaces_for_src("m", kiwi_src, &np_cyk_changed);
         assert_eq!(m0, m2, "CYK 뒤쪽 변경은 형태소 층 이름공간을 유지해야 함");
         assert_ne!(g0, g2, "CYK 뒤쪽 변경은 문법 층 이름공간을 바꿔야 함");
+    }
+
+    #[test]
+    fn word_internal_gakho_impossible_cache_and_cache_replacement_regressions() {
+        use crate::np::template_of;
+        let (body, refs, _) = template_of("삼각호수에 관한 사항");
+        assert!(refs.is_empty(), "단어 내부 각호가 인용으로 오인되면 안 됨: body={body}, refs={refs:?}");
+        assert_eq!(body, "삼각호수에 관한 사항");
+
+        let (body_ok, refs_ok, _) = template_of("다음 각 호의 어느 하나에 해당하는 사항");
+        assert_eq!(refs_ok, vec!["다음 각 호".to_string()]);
+        assert!(body_ok.contains("Qrefa"));
+
+        let impossible = serde_json::json!({
+            "ok": true,
+            "readings": [],
+            "heads": [],
+            "truncated": false
+        });
+        assert!(Res::from_json(&impossible).is_none(), "readings 0건 ok=true 캐시는 거부되어야 함");
+
+        let dir = std::env::temp_dir().join(format!("klaw_knp_614_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = dir.join("knp.sqlite");
+        let units = vec![(K::N, "위원장".to_string()), (K::Gen, "의".to_string()), (K::N, "지명".to_string())];
+        let valid_res = gram_only(&units);
+        assert!(valid_res.ok);
+
+        {
+            let st = Store::open(&db, "test-model-614").unwrap();
+            let k_gram = serde_json::to_string(&vec![["N", "위원장"], ["GEN", "의"], ["N", "지명"]]).unwrap();
+            st.conn
+                .execute(
+                    "INSERT INTO kv (ns, k, v) VALUES (?1, ?2, ?3)",
+                    params![&st.ns_gram, &k_gram, &impossible.to_string()],
+                )
+                .unwrap();
+            let k_morph = serde_json::to_string(&("위원장의 지명", 0usize, "Qref")).unwrap();
+            st.conn
+                .execute(
+                    "INSERT INTO kv (ns, k, v) VALUES (?1, ?2, ?3)",
+                    params![&st.ns_morph, &k_morph, r#"{"u":[["V","지명하다"]]}"#],
+                )
+                .unwrap();
+        }
+        {
+            let mut st = Store::open(&db, "test-model-614").unwrap();
+            assert!(st.get_gram(&units).is_none(), "불가능한 문법 캐시는 무효 처리되어야 함");
+            assert!(st.get_morph("위원장의 지명", 0, "Qref").is_none(), "불가능한 형태소 캐시는 무효 처리되어야 함");
+            st.put_gram(&units, &valid_res);
+            st.put_morph("위원장의 지명", 0, "Qref", &Some(units.clone()));
+            st.flush().unwrap();
+        }
+        {
+            let st = Store::open(&db, "test-model-614").unwrap();
+            assert_eq!(st.get_gram(&units), Some(valid_res), "잘못된 문법 캐시가 새 값으로 교체되어야 함");
+            assert_eq!(st.get_morph("위원장의 지명", 0, "Qref"), Some(Some(units)), "잘못된 형태소 캐시가 새 값으로 교체되어야 함");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
