@@ -170,6 +170,10 @@
   스냅샷에서 나오므로 값이 어긋나지 않는다. 5B 그래프 백킹·크기(법령·조문·
   간선·센티넬), 5C pack 포맷 이중 읽기 상태, 5D psql 풀과 Plane 2 모드가
   양쪽에 같은 `klaw_serve_*` 이름 규칙으로 노출된다.
+- #528 §2A 계약 정리(N6): 503 본문을
+  `{"ok":false,"error":"sse_max_clients_reached","max_clients":N}` + `Retry-After: 5` 로
+  맞추고, `KLAW_SSE_KEEPALIVE_SEC`(기본 15)를 지원한다. 연결·강제 종료 100회
+  스트레스에서 FD·스레드·슬롯이 모두 시작값으로 돌아온다(N6, 위 `docs/ROADMAP-NEXT.md`).
 - 남은 항목: CI 웜 캐시 시간·`gate_cache` 적중률 실측, 프론트엔드 뷰포트
   자동화.
 
