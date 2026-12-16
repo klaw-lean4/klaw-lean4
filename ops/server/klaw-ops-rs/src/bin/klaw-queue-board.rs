@@ -1399,6 +1399,7 @@ mod tests {
             active: vec![
                 ActionRun {
                     id: 10,
+                    workflow_id: 1,
                     run_attempt: 1,
                     name: "check".to_string(),
                     head_branch: "dev/feat-x".to_string(),
@@ -1439,6 +1440,7 @@ mod tests {
                 },
                 ActionRun {
                     id: 11,
+                    workflow_id: 2,
                     run_attempt: 1,
                     name: "server-check".to_string(),
                     head_branch: "dev/feat-x".to_string(),
@@ -1470,6 +1472,7 @@ mod tests {
                 },
                 ActionRun {
                     id: 12,
+                    workflow_id: 2,
                     run_attempt: 1,
                     name: "server-check".to_string(),
                     head_branch: "dev/feat-z".to_string(),
@@ -1502,6 +1505,7 @@ mod tests {
             ],
             failed: vec![ActionRun {
                 id: 9,
+                workflow_id: 3,
                 run_attempt: 1,
                 name: "CodeQL".to_string(),
                 head_branch: "dev/fix-y".to_string(),
@@ -1578,6 +1582,7 @@ mod tests {
         let failed_runs: Vec<ActionRun> = (0..3)
             .map(|i| ActionRun {
                 id: i + 1,
+                workflow_id: i + 10,
                 run_attempt: 1,
                 name: format!("workflow-{i}"),
                 head_branch: "dev/very-long-branch-name-for-budget-testing".to_string(),

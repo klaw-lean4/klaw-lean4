@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 const MAX_ACTIVE_RUNS: usize = 6;
 const MAX_FAILED_RUNS: usize = 2;
+const MAX_FAILURE_CANDIDATES: usize = 10;
 const MAX_FAILED_JOBS_PER_RUN: usize = 2;
 const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LOG_DRAIN_BYTES: usize = 64 * 1024 * 1024;
@@ -18,6 +19,7 @@ const MAX_LOG_LINE_BYTES: usize = 512;
 const MAX_LOG_RING_LINES: usize = 256;
 const MAX_LOG_CACHE_ENTRIES: usize = 48;
 const MAX_RUN_JOBS_CACHE_ENTRIES: usize = 32;
+const MAX_RESOLVED_CACHE_ENTRIES: usize = 64;
 const DEFAULT_CMD_TIMEOUT_SECS: u64 = 15;
 const EXTRACT_KEEP_LINES: usize = 12;
 const MAX_EMPTY_LOG_RETRIES: u8 = 3;
@@ -48,6 +50,7 @@ pub struct ActionJob {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionRun {
     pub id: u64,
+    pub workflow_id: u64,
     pub run_attempt: u64,
     pub name: String,
     pub head_branch: String,
@@ -436,6 +439,7 @@ pub fn parse_runs_json(val: &JVal) -> Vec<ActionRun> {
         let Some(id) = item.get("id").and_then(JVal::as_u64) else {
             continue;
         };
+        let workflow_id = item.get("workflow_id").and_then(JVal::as_u64).unwrap_or(0);
         let run_attempt = item.get("run_attempt").and_then(JVal::as_u64).unwrap_or(1);
         let name = item
             .get("name")
@@ -479,6 +483,7 @@ pub fn parse_runs_json(val: &JVal) -> Vec<ActionRun> {
             .and_then(parse_iso8601_utc);
         out.push(ActionRun {
             id,
+            workflow_id,
             run_attempt,
             name,
             head_branch,
@@ -807,6 +812,103 @@ fn trim_map_oldest<K: Ord + Clone, V>(map: &mut BTreeMap<K, V>, max_len: usize) 
     }
 }
 
+fn trim_set_oldest<K: Ord + Clone>(set: &mut BTreeSet<K>, max_len: usize) {
+    while set.len() > max_len {
+        if let Some(first) = set.iter().next().cloned() {
+            set.remove(&first);
+        } else {
+            break;
+        }
+    }
+}
+
+/// URL 쿼리 값에 들어가는 문자열을 RFC 3986 기준으로 퍼센트 인코딩한다.
+pub fn url_encode_query_component(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// 같은 워크플로·같은 브랜치에서 실패 실행보다 뒤(`(created_at, id)`가 더 큰)에 `success` 실행이 있으면 해소로 본다.
+pub fn is_superseded_by_success(failed: &ActionRun, completed: &[ActionRun]) -> bool {
+    if failed.head_branch.is_empty() {
+        return false;
+    }
+    let fail_key = (failed.created_at.unwrap_or(0), failed.id);
+    completed.iter().any(|c| {
+        let same_wf = if failed.workflow_id != 0 {
+            c.workflow_id == failed.workflow_id
+        } else {
+            c.workflow_id == 0 && c.name == failed.name
+        };
+        same_wf
+            && c.head_branch == failed.head_branch
+            && c.conclusion == "success"
+            && (c.created_at.unwrap_or(0), c.id) > fail_key
+    })
+}
+
+fn failure_dedup_key(run: &ActionRun) -> Option<(u64, String, String)> {
+    if run.head_branch.is_empty() {
+        return None;
+    }
+    if run.workflow_id != 0 {
+        Some((run.workflow_id, String::new(), run.head_branch.clone()))
+    } else {
+        Some((0, run.name.clone(), run.head_branch.clone()))
+    }
+}
+
+/// 실패 후보 중 실행 중·만료·후속 성공으로 해소된 항목을 제외하고,
+/// 같은 `(워크플로, 브랜치)`에서는 가장 최근 실패 1건만 남겨 최대 `max_failed`건 고른다.
+pub fn filter_unresolved_failures<F>(
+    mut candidates: Vec<ActionRun>,
+    active_ids: &BTreeSet<u64>,
+    cutoff: i64,
+    max_failed: usize,
+    mut is_resolved: F,
+) -> Vec<ActionRun>
+where
+    F: FnMut(&ActionRun) -> bool,
+{
+    candidates.sort_by(|a, b| {
+        (b.created_at.unwrap_or(0), b.id).cmp(&(a.created_at.unwrap_or(0), a.id))
+    });
+    let mut out = Vec::new();
+    let mut seen_wf_branch: BTreeSet<(u64, String, String)> = BTreeSet::new();
+    for run in candidates {
+        if active_ids.contains(&run.id) {
+            continue;
+        }
+        let ts = run.updated_at.or(run.created_at).unwrap_or(0);
+        if ts < cutoff {
+            continue;
+        }
+        if is_resolved(&run) {
+            continue;
+        }
+        if let Some(key) = failure_dedup_key(&run) {
+            if !seen_wf_branch.insert(key) {
+                continue;
+            }
+        }
+        out.push(run);
+        if out.len() >= max_failed {
+            break;
+        }
+    }
+    out
+}
+
 pub struct ActionsTracker {
     repo: String,
     gh_bin: String,
@@ -815,6 +917,7 @@ pub struct ActionsTracker {
     failed_logs: BTreeMap<u64, Vec<String>>,
     failed_log_retries: BTreeMap<u64, u8>,
     completed_run_jobs: BTreeMap<(u64, u64), Vec<ActionJob>>,
+    resolved_failed_runs: BTreeSet<u64>,
 }
 
 impl ActionsTracker {
@@ -827,6 +930,7 @@ impl ActionsTracker {
             failed_logs: BTreeMap::new(),
             failed_log_retries: BTreeMap::new(),
             completed_run_jobs: BTreeMap::new(),
+            resolved_failed_runs: BTreeSet::new(),
         }
     }
 
@@ -916,17 +1020,53 @@ impl ActionsTracker {
 
         let mut failed = Vec::new();
         if self.fail_window_secs > 0 {
-            let ep_fail = format!("repos/{}/actions/runs?status=failure&per_page=5", self.repo);
+            let ep_fail = format!(
+                "repos/{}/actions/runs?status=failure&per_page={}",
+                self.repo, MAX_FAILURE_CANDIDATES
+            );
             if let Some(f_json) = run_gh_json(&self.gh_bin, &ep_fail, self.timeout) {
                 let cutoff = (now as i64).saturating_sub(self.fail_window_secs);
-                for mut run in parse_runs_json(&f_json) {
-                    if active_ids.contains(&run.id) {
-                        continue;
-                    }
-                    let ts = run.updated_at.or(run.created_at).unwrap_or(0);
-                    if ts < cutoff {
-                        continue;
-                    }
+                let mut branch_success_cache: BTreeMap<(u64, String), Option<Vec<ActionRun>>> =
+                    BTreeMap::new();
+                let repo = self.repo.clone();
+                let gh_bin = self.gh_bin.clone();
+                let timeout = self.timeout;
+                let unresolved = filter_unresolved_failures(
+                    parse_runs_json(&f_json),
+                    &active_ids,
+                    cutoff,
+                    MAX_FAILED_RUNS,
+                    |run| {
+                        if self.resolved_failed_runs.contains(&run.id) {
+                            return true;
+                        }
+                        if run.workflow_id == 0 || run.head_branch.is_empty() {
+                            return false;
+                        }
+                        let cache_key = (run.workflow_id, run.head_branch.clone());
+                        let entry = branch_success_cache.entry(cache_key).or_insert_with(|| {
+                            let encoded = url_encode_query_component(&run.head_branch);
+                            let ep = format!(
+                                "repos/{repo}/actions/workflows/{}/runs?branch={encoded}&status=success&per_page=3",
+                                run.workflow_id
+                            );
+                            run_gh_json(&gh_bin, &ep, timeout).map(|v| parse_runs_json(&v))
+                        });
+                        let resolved = entry
+                            .as_ref()
+                            .map(|succ| is_superseded_by_success(run, succ))
+                            .unwrap_or(false);
+                        if resolved {
+                            self.resolved_failed_runs.insert(run.id);
+                            trim_set_oldest(
+                                &mut self.resolved_failed_runs,
+                                MAX_RESOLVED_CACHE_ENTRIES,
+                            );
+                        }
+                        resolved
+                    },
+                );
+                for mut run in unresolved {
                     let key = (run.id, run.run_attempt);
                     if let Some(cached_jobs) = self.completed_run_jobs.get(&key) {
                         run.jobs = cached_jobs.clone();
@@ -959,9 +1099,6 @@ impl ActionsTracker {
                         }
                     }
                     failed.push(run);
-                    if failed.len() >= MAX_FAILED_RUNS {
-                        break;
-                    }
                 }
             }
         }
@@ -1095,6 +1232,7 @@ mod tests {
             r#"{
                 "workflow_runs": [{
                     "id": 49732576697,
+                    "workflow_id": 448226337,
                     "run_attempt": 1,
                     "name": "check",
                     "head_branch": "dev/feat-x",
@@ -1112,6 +1250,7 @@ mod tests {
         let runs = parse_runs_json(&rj);
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].id, 49732576697);
+        assert_eq!(runs[0].workflow_id, 448226337);
         assert_eq!(runs[0].head_sha, "3e1646597374");
         assert_eq!(runs[0].updated_at, Some(1797401471));
 
@@ -1140,5 +1279,101 @@ mod tests {
         assert_eq!(jobs[0].steps.len(), 2);
         assert_eq!(jobs[0].steps[1].name, "scripts/check.sh");
         assert_eq!(jobs[0].steps[1].started_at, Some(1797401471));
+    }
+
+    fn make_run(
+        id: u64,
+        workflow_id: u64,
+        name: &str,
+        branch: &str,
+        conclusion: &str,
+        created_at: i64,
+        updated_at: i64,
+    ) -> ActionRun {
+        ActionRun {
+            id,
+            workflow_id,
+            run_attempt: 1,
+            name: name.to_string(),
+            head_branch: branch.to_string(),
+            head_sha: "abcdef123456".to_string(),
+            event: "pull_request".to_string(),
+            status: "completed".to_string(),
+            conclusion: conclusion.to_string(),
+            html_url: format!("https://github.com/o/r/actions/runs/{id}"),
+            created_at: Some(created_at),
+            updated_at: Some(updated_at),
+            jobs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_url_encode_query_component() {
+        assert_eq!(
+            url_encode_query_component("dev/fix-548-guide-build-out"),
+            "dev%2Ffix-548-guide-build-out"
+        );
+        assert_eq!(
+            url_encode_query_component("feat/a#b?c&d e"),
+            "feat%2Fa%23b%3Fc%26d%20e"
+        );
+        assert_eq!(url_encode_query_component("dev/한글"), "dev%2F%ED%95%9C%EA%B8%80");
+    }
+
+    #[test]
+    fn test_is_superseded_by_success_cases() {
+        // 같은 워크플로·같은 브랜치에 더 늦은 성공 실행이 있으면 해소로 본다 (#570 재현)
+        let failed = make_run(100, 448226337, "guide-pdf", "dev/fix-548", "failure", 1000, 1060);
+        let newer_ok = make_run(105, 448226337, "guide-pdf", "dev/fix-548", "success", 1300, 1360);
+        assert!(is_superseded_by_success(&failed, &[newer_ok]));
+
+        // 이전 성공만 있고 그 뒤에 실패했다면 해소되지 않은 실패다 (corpus-build develop 사례)
+        let older_ok = make_run(90, 450067907, "corpus-build", "develop", "success", 500, 600);
+        let newer_fail = make_run(110, 450067907, "corpus-build", "develop", "failure", 1500, 1600);
+        assert!(!is_superseded_by_success(&newer_fail, &[older_ok]));
+
+        // cancelled·skipped·다른 브랜치·다른 워크플로의 성공은 해소가 아니다
+        let cancelled = make_run(106, 448226337, "guide-pdf", "dev/fix-548", "cancelled", 1400, 1410);
+        let skipped = make_run(107, 448226337, "guide-pdf", "dev/fix-548", "skipped", 1420, 1425);
+        let other_branch = make_run(108, 448226337, "guide-pdf", "develop", "success", 1500, 1550);
+        let other_wf = make_run(109, 999999, "check", "dev/fix-548", "success", 1500, 1550);
+        assert!(!is_superseded_by_success(
+            &failed,
+            &[cancelled, skipped, other_branch, other_wf]
+        ));
+
+        // 구 커밋이 느리게 끝나 updated_at이 더 크더라도, 신 커밋(created_at 더 큼)이 성공했으면 해소다
+        let slow_old_fail = make_run(200, 448226337, "guide-pdf", "dev/a", "failure", 1000, 2000);
+        let fast_new_ok = make_run(205, 448226337, "guide-pdf", "dev/a", "success", 1100, 1500);
+        assert!(is_superseded_by_success(&slow_old_fail, &[fast_new_ok]));
+    }
+
+    #[test]
+    fn test_filter_unresolved_failures_dedup_and_cap() {
+        let resolved_fail = make_run(100, 1, "guide-pdf", "dev/fix-548", "failure", 1000, 1050);
+        let repeat_old = make_run(101, 2, "check", "dev/pr-a", "failure", 1100, 1150);
+        let repeat_new = make_run(102, 2, "check", "dev/pr-a", "failure", 1200, 1250);
+        let active_fail = make_run(103, 3, "check", "dev/pr-b", "failure", 1300, 1350);
+        let expired_fail = make_run(99, 4, "check", "dev/old", "failure", 100, 150);
+        let other_fail = make_run(104, 5, "corpus-build", "develop", "failure", 1180, 1220);
+
+        let active_ids = BTreeSet::from([103]);
+        let got = filter_unresolved_failures(
+            vec![
+                resolved_fail,
+                repeat_old,
+                repeat_new,
+                active_fail,
+                expired_fail,
+                other_fail,
+            ],
+            &active_ids,
+            500,
+            MAX_FAILED_RUNS,
+            |r| r.id == 100,
+        );
+        // 100(해소), 103(실행 중), 99(만료), 101(같은 워크플로·브랜치 구 실패) 제외 → 102, 104만 남는다
+        let ids: Vec<u64> = got.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![102, 104]);
     }
 }
