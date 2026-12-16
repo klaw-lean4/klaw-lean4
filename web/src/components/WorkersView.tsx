@@ -8,6 +8,7 @@ import {
   HardDrive,
   Play,
   Plug,
+  Radio,
   RefreshCw,
   Server,
   Settings,
@@ -20,9 +21,12 @@ import {
   enqueueWorkerJob,
   getWorkersOverview,
   sendWorkerHeartbeat,
+  subscribeWorkersStream,
   updateWorkerConfig,
+  type WorkersStreamStatus,
 } from "../api/client";
 import type { GpuBackendOption, RemoteJob, WorkerNode, WorkersOverview } from "../types";
+import { HelpHint } from "./HelpHint";
 
 type JobKind = RemoteJob["batch_kind"];
 
@@ -106,15 +110,69 @@ const WORKER_PRESETS: WorkerPreset[] = [
   },
 ];
 
+function JobLifecycleIndicator({ state }: { state: RemoteJob["state"] }) {
+  const isTerminalCancel = state === "cancelled" || state === "failed";
+  const stepIndex =
+    state === "queued"
+      ? 0
+      : state === "leased" || state === "running"
+        ? 1
+        : state === "completed"
+          ? 2
+          : 1;
+
+  if (isTerminalCancel) {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full border border-border bg-secondary px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+        {state === "failed" ? "실패" : "취소됨"}
+      </span>
+    );
+  }
+
+  const steps = ["대기", "실행중", "완료"];
+  return (
+    <div className="inline-flex items-center gap-1 text-[10px] font-medium">
+      {steps.map((label, idx) => {
+        const done = idx < stepIndex;
+        const active = idx === stepIndex;
+        return (
+          <div key={label} className="flex items-center gap-1">
+            {idx > 0 && (
+              <span
+                className={`h-0.5 w-3 rounded-full ${
+                  done || active ? "bg-primary" : "bg-border"
+                }`}
+              />
+            )}
+            <span
+              className={`rounded-full px-2 py-0.5 border ${
+                active
+                  ? state === "completed"
+                    ? "border-[var(--signal-ok)]/40 bg-[var(--signal-ok)]/15 text-[var(--signal-ok)]"
+                    : "border-primary/50 bg-primary/15 text-primary"
+                  : done
+                    ? "border-[var(--signal-ok)]/30 bg-[var(--signal-ok)]/10 text-[var(--signal-ok)]"
+                    : "border-border bg-secondary/70 text-muted-foreground"
+              }`}
+            >
+              {label}
+            </span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 export function WorkersView() {
   const [data, setData] = useState<WorkersOverview | null>(null);
+  const [streamStatus, setStreamStatus] = useState<WorkersStreamStatus>("polling");
   const [shardId, setShardId] = useState("law_p01_bucket16");
   const [batchKind, setBatchKind] = useState<JobKind>("gpu_earley_batch");
   const [reqGpu, setReqGpu] = useState(true);
   const [reqVramMb, setReqVramMb] = useState(1536);
   const [busy, setBusy] = useState(false);
 
-  // Worker Connection & Configuration state
   const [activePreset, setActivePreset] = useState<string>("laptop-idle-gpu");
   const [serverUrl, setServerUrl] = useState<string>(() =>
     typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:18088"
@@ -128,7 +186,6 @@ export function WorkersView() {
   const [cpuPct, setCpuPct] = useState(18.5);
   const [freeDiskGb, setFreeDiskGb] = useState(120.0);
 
-  // Coordinator Policy state
   const [minIdleVramMb, setMinIdleVramMb] = useState(2048);
   const [auditSampleBps, setAuditSampleBps] = useState(100);
   const [heartbeatIntervalSec, setHeartbeatIntervalSec] = useState(30);
@@ -137,7 +194,6 @@ export function WorkersView() {
     "gpu_cyk_batch",
   ]);
 
-  // Interactive status feedback
   const [pingBusy, setPingBusy] = useState(false);
   const [connectedNode, setConnectedNode] = useState<WorkerNode | null>(null);
   const [configBusy, setConfigBusy] = useState(false);
@@ -146,8 +202,7 @@ export function WorkersView() {
   const [execMode, setExecMode] = useState<"script" | "binary">("script");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  async function refresh() {
-    const res = await getWorkersOverview();
+  function applyOverview(res: WorkersOverview) {
     setData(res);
     if (typeof res.min_idle_vram_mb === "number") {
       setMinIdleVramMb(res.min_idle_vram_mb);
@@ -160,8 +215,18 @@ export function WorkersView() {
     }
   }
 
+  async function refresh() {
+    const res = await getWorkersOverview();
+    applyOverview(res);
+  }
+
   useEffect(() => {
     void refresh();
+    const unsubscribe = subscribeWorkersStream(
+      (ov) => applyOverview(ov),
+      (st) => setStreamStatus(st)
+    );
+    return unsubscribe;
   }, []);
 
   function applyPreset(preset: WorkerPreset) {
@@ -214,7 +279,11 @@ export function WorkersView() {
     e.preventDefault();
     if (!workerId.trim()) return;
     const effectiveGpu = gpuEnabled && gpuBackend !== "cpu";
-    const resolvedBackend = !effectiveGpu ? "cpu" : gpuBackend === "auto" ? undefined : gpuBackend;
+    const resolvedBackend = !effectiveGpu
+      ? "cpu"
+      : gpuBackend === "auto"
+        ? undefined
+        : gpuBackend;
     setPingBusy(true);
     try {
       const res = await sendWorkerHeartbeat({
@@ -397,54 +466,305 @@ export function WorkersView() {
   }
 
   if (!data) {
-    return <div className="text-sm text-slate-400 p-6">원격 워커 상태 불러오는 중...</div>;
+    return (
+      <div className="rounded-2xl border border-border bg-card p-8 text-sm text-muted-foreground">
+        원격 워커 상태 불러오는 중...
+      </div>
+    );
   }
+
+  const gateVram = data.min_idle_vram_mb ?? minIdleVramMb;
 
   return (
     <div className="space-y-5">
       {/* Summary Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-          <div className="text-xs text-slate-400">온라인 워커</div>
-          <div className="mt-1 text-2xl font-bold text-emerald-400">
+        <div className="rounded-2xl border border-border bg-card p-4">
+          <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+            <span>온라인 워커</span>
+            <span
+              className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium border ${
+                streamStatus === "live"
+                  ? "border-[var(--signal-ok)]/30 bg-[var(--signal-ok)]/10 text-[var(--signal-ok)]"
+                  : streamStatus === "reconnecting"
+                    ? "border-[var(--signal-warn)]/35 bg-[var(--signal-warn)]/10 text-[var(--signal-warn)]"
+                    : "border-border bg-secondary text-muted-foreground"
+              }`}
+            >
+              <Radio className="w-2.5 h-2.5" />
+              {streamStatus === "live"
+                ? "SSE 실시간"
+                : streamStatus === "reconnecting"
+                  ? "재연결중"
+                  : "폴링 대기"}
+            </span>
+          </div>
+          <div className="mt-1.5 font-mono text-2xl font-semibold text-[var(--signal-ok)] tabular-nums">
             {data.nodes.filter((n) => n.online).length} / {data.nodes.length}
           </div>
         </div>
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-          <div className="text-xs text-slate-400">가용 GPU 노드</div>
-          <div className="mt-1 text-2xl font-bold text-indigo-300">
+
+        <div className="rounded-2xl border border-border bg-card p-4">
+          <div className="text-xs text-muted-foreground">가용 GPU 노드</div>
+          <div className="mt-1.5 font-mono text-2xl font-semibold text-primary tabular-nums">
             {data.nodes.filter((n) => n.online && n.gpu && !n.gpu_busy).length}대 유휴
           </div>
         </div>
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-          <div className="text-xs text-slate-400">1% 결정성 표본 감사</div>
-          <div className="mt-1 text-2xl font-bold text-cyan-300">
+
+        <div className="rounded-2xl border border-border bg-card p-4">
+          <div className="text-xs text-muted-foreground">1% 결정성 표본 감사</div>
+          <div className="mt-1.5 font-mono text-2xl font-semibold text-card-foreground tabular-nums">
             {data.audit_sample_bps / 100}% · 오류 {data.determinism_failures}건
           </div>
         </div>
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 flex items-center justify-between">
+
+        <div className="rounded-2xl border border-border bg-card p-4 flex items-center justify-between gap-2">
           <div>
-            <div className="text-xs text-slate-400">배치 큐</div>
-            <div className="mt-1 text-2xl font-bold text-slate-100">{data.jobs.length}건</div>
+            <div className="text-xs text-muted-foreground">배치 큐</div>
+            <div className="mt-1.5 font-mono text-2xl font-semibold text-card-foreground tabular-nums">
+              {data.jobs.length}건
+            </div>
           </div>
           <button
+            type="button"
             onClick={() => void refresh()}
-            className="rounded-lg border border-slate-700 bg-slate-950 p-2 text-slate-300 hover:bg-slate-800"
-            title="새로고침"
+            aria-label="워커 및 작업 목록 새로고침"
+            className="rounded-xl border border-border bg-secondary p-2 text-foreground hover:bg-accent"
           >
             <RefreshCw className="w-4 h-4" />
           </button>
         </div>
       </div>
 
-      {/* Worker Connection & Configuration Portal */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-4">
+      {/* Worker Nodes with Visual GPU VRAM & CPU Gauges */}
+      <section className="rounded-2xl border border-border bg-card p-4 sm:p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-sm font-semibold text-slate-200 flex items-center gap-2">
-            <Plug className="w-4 h-4 text-emerald-400" />
+          <h3 className="text-sm font-semibold text-card-foreground flex items-center gap-2">
+            <Server className="w-4 h-4 text-primary" />
+            원격 워커 노드 및 유휴 VRAM 게이트 (ops/remote)
+            <HelpHint text="각 노드의 CPU 사용률과 여유 VRAM 게이지입니다. GPU 노드 여유 VRAM이 게이트 기준 이상이고 미점유 상태일 때만 GPU 배치를 할당합니다." />
+          </h3>
+          <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+            게이트 기준 ≥ {gateVram.toLocaleString()} MB
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          {data.nodes.map((node) => {
+            const cpuClamped = Math.min(100, Math.max(0, node.cpu_pct));
+            const vramScaleMax = Math.max(16384, node.vram_free_mb, gateVram * 2);
+            const vramPct = node.gpu
+              ? Math.min(100, Math.round((node.vram_free_mb / vramScaleMax) * 100))
+              : 0;
+            const gatePct = node.gpu
+              ? Math.min(100, Math.round((gateVram / vramScaleMax) * 100))
+              : 0;
+            const vramPass = node.gpu && !node.gpu_busy && node.vram_free_mb >= gateVram;
+
+            return (
+              <div
+                key={node.worker}
+                className="rounded-xl border border-border bg-secondary/45 p-4 space-y-3 min-w-0"
+              >
+                <div className="flex items-center justify-between gap-2 min-w-0">
+                  <span className="text-sm font-semibold font-mono text-card-foreground truncate">
+                    {node.worker}
+                  </span>
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[11px] font-medium shrink-0 tabular-nums ${
+                      node.online
+                        ? "bg-[var(--signal-ok)]/15 text-[var(--signal-ok)]"
+                        : "bg-muted text-muted-foreground"
+                    }`}
+                  >
+                    {node.online ? `온라인 (${node.last_heartbeat_age_sec}s)` : "오프라인"}
+                  </span>
+                </div>
+
+                {/* CPU Gauge */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px] tabular-nums">
+                    <span className="flex items-center gap-1 text-muted-foreground">
+                      <Cpu className="w-3 h-3" />
+                      CPU 사용률
+                    </span>
+                    <span className="font-mono font-medium text-card-foreground">
+                      {node.cpu_pct.toFixed(1)}%
+                    </span>
+                  </div>
+                  <div className="h-2 w-full rounded-full bg-muted overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-primary transition-all duration-500"
+                      style={{ width: `${cpuClamped}%` }}
+                    />
+                  </div>
+                </div>
+
+                {/* GPU VRAM Gauge */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px] tabular-nums">
+                    <span className="flex items-center gap-1 text-muted-foreground truncate">
+                      <Activity className="w-3 h-3 text-primary shrink-0" />
+                      <span className="truncate">
+                        {node.gpu
+                          ? node.gpu_busy
+                            ? `GPU 점유중${node.gpu_backend ? ` (${node.gpu_backend.toUpperCase()})` : ""}`
+                            : `${node.gpu_backend ? `[${node.gpu_backend.toUpperCase()}] ` : ""}${node.gpu_name ?? "GPU"}`
+                          : "CPU 전용"}
+                      </span>
+                    </span>
+                    <span className="font-mono font-medium text-card-foreground shrink-0">
+                      {node.gpu ? `${node.vram_free_mb.toLocaleString()} MB` : "—"}
+                    </span>
+                  </div>
+                  {node.gpu ? (
+                    <div className="relative h-2 w-full rounded-full bg-muted overflow-hidden">
+                      <div
+                        className={`h-full rounded-full transition-all duration-500 ${
+                          vramPass ? "bg-[var(--signal-ok)]" : "bg-[var(--signal-warn)]"
+                        }`}
+                        style={{ width: `${vramPct}%` }}
+                      />
+                      {gatePct > 0 && gatePct < 100 && (
+                        <div
+                          className="absolute top-0 bottom-0 w-0.5 bg-foreground/60"
+                          style={{ left: `${gatePct}%` }}
+                        />
+                      )}
+                    </div>
+                  ) : (
+                    <div className="h-2 w-full rounded-full bg-muted/60" />
+                  )}
+                </div>
+
+                <div className="flex items-center justify-between pt-1 border-t border-border text-[11px] text-muted-foreground tabular-nums">
+                  <span className="flex items-center gap-1">
+                    <HardDrive className="w-3 h-3" />
+                    디스크 {node.free_disk_gb.toFixed(1)} GB
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <ShieldCheck className="w-3 h-3 text-[var(--signal-ok)]" />
+                    임대 {node.active_leases} · 완료 {node.completed_jobs}
+                  </span>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Enqueue + Job Queue with Lifecycle Indicator */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <form
+          onSubmit={handleEnqueue}
+          className="lg:col-span-4 rounded-2xl border border-border bg-card p-4 space-y-3"
+        >
+          <h3 className="text-sm font-semibold text-card-foreground flex items-center gap-2">
+            <Play className="w-4 h-4 text-[var(--signal-ok)]" />
+            원격 배치 작업 등록
+          </h3>
+          <div className="space-y-2 text-xs">
+            <label className="block text-muted-foreground">샤드 / 버킷 ID</label>
+            <input
+              type="text"
+              value={shardId}
+              onChange={(e) => setShardId(e.target.value)}
+              className="w-full rounded-xl border border-input bg-secondary/70 px-3 py-2 text-foreground font-mono"
+            />
+            <label className="block text-muted-foreground pt-1">배치 유형</label>
+            <select
+              value={batchKind}
+              onChange={(e) => setBatchKind(e.target.value as RemoteJob["batch_kind"])}
+              className="w-full rounded-xl border border-input bg-secondary/70 px-3 py-2 text-foreground"
+            >
+              <option value="gpu_earley_batch">gpu_earley_batch (문장 Earley)</option>
+              <option value="gpu_cyk_batch">gpu_cyk_batch (명사구 CYK)</option>
+              <option value="gpu_norm_sat_batch">gpu_norm_sat_batch (64-원자 SAT)</option>
+              <option value="shard_verify">shard_verify (Lean 샤드 검증)</option>
+            </select>
+            <div className="flex items-center justify-between pt-2 gap-2">
+              <label className="flex items-center gap-2 text-card-foreground cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={reqGpu}
+                  onChange={(e) => setReqGpu(e.target.checked)}
+                />
+                GPU 오프로딩 필수
+              </label>
+              <input
+                type="number"
+                value={reqVramMb}
+                onChange={(e) => setReqVramMb(Number(e.target.value))}
+                disabled={!reqGpu}
+                aria-label="요구 VRAM MB"
+                className="w-24 rounded-xl border border-input bg-secondary/70 px-2.5 py-1 text-right text-foreground font-mono tabular-nums"
+              />
+            </div>
+          </div>
+          <button
+            type="submit"
+            disabled={busy}
+            className="w-full rounded-xl bg-primary hover:opacity-90 py-2 text-xs font-semibold text-primary-foreground"
+          >
+            {busy ? "등록 중..." : "코디네이터 큐에 추가"}
+          </button>
+        </form>
+
+        <div className="lg:col-span-8 rounded-2xl border border-border bg-card p-4 space-y-3 min-w-0">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-card-foreground">배치 작업 큐 현황</h3>
+            <HelpHint text="원격 워커 폐루프(대기 → 실행중 → 완료)의 실시간 진행 상태를 표시합니다. SSE 스트림이 연결되면 즉시 갱신됩니다." />
+          </div>
+          <div className="space-y-2">
+            {data.jobs.map((job) => (
+              <div
+                key={job.job_id}
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-secondary/45 px-3.5 py-2.5 text-xs min-w-0"
+              >
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono font-semibold text-primary">{job.job_id}</span>
+                    <span className="rounded-md bg-card border border-border px-1.5 py-0.5 font-mono text-[11px] text-card-foreground">
+                      {job.batch_kind}
+                    </span>
+                    {job.audit_sampled && (
+                      <span className="rounded-md bg-[var(--signal-ok)]/15 px-1.5 py-0.5 text-[10px] font-medium text-[var(--signal-ok)]">
+                        1% 감사 표본
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-1 text-[11px] text-muted-foreground font-mono tabular-nums truncate">
+                    샤드 {job.shard_id} · 워커 {job.worker ?? "대기중"} · VRAM {job.req_vram_mb} MB ·{" "}
+                    {job.updated_at}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2.5 shrink-0">
+                  <JobLifecycleIndicator state={job.state} />
+                  {(job.state === "queued" || job.state === "leased" || job.state === "running") && (
+                    <button
+                      type="button"
+                      onClick={() => void handleCancel(job.job_id)}
+                      aria-label={`작업 ${job.job_id} 취소`}
+                      className="text-destructive hover:opacity-80"
+                    >
+                      <XCircle className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* Worker Connection & Configuration Portal */}
+      <div className="rounded-2xl border border-border bg-card p-4 sm:p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold text-card-foreground flex items-center gap-2">
+            <Plug className="w-4 h-4 text-[var(--signal-ok)]" />
             워커 연결 및 설정 (원클릭 프리셋 · 즉시 연결 · CLI/TOML 생성)
           </h3>
-          <span className="text-[11px] text-slate-400">
+          <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
             게이트: VRAM ≥ {data.min_idle_vram_mb ?? minIdleVramMb} MB · 하트비트 주기{" "}
             {data.heartbeat_interval_sec ?? heartbeatIntervalSec}s
           </span>
@@ -459,21 +779,21 @@ export function WorkersView() {
                 key={preset.id}
                 type="button"
                 onClick={() => applyPreset(preset)}
-                className={`text-left rounded-lg border p-3 transition ${
+                className={`text-left rounded-xl border p-3 transition ${
                   selected
-                    ? "border-indigo-500/70 bg-indigo-500/10 text-slate-100"
-                    : "border-slate-800 bg-slate-950/70 text-slate-300 hover:border-slate-700"
+                    ? "border-primary bg-primary/10 text-card-foreground"
+                    : "border-border bg-secondary/45 text-muted-foreground hover:border-primary/40"
                 }`}
               >
-                <div className="text-xs font-semibold flex items-center justify-between gap-2">
-                  <span>{preset.label}</span>
+                <div className="text-xs font-semibold flex items-center justify-between gap-2 text-card-foreground">
+                  <span className="truncate">{preset.label}</span>
                   {selected && (
-                    <span className="rounded bg-indigo-500/20 px-1.5 py-0.5 text-[10px] text-indigo-300">
+                    <span className="rounded-full bg-primary/20 px-2 py-0.5 text-[10px] text-primary shrink-0">
                       선택됨
                     </span>
                   )}
                 </div>
-                <p className="mt-1 text-[11px] text-slate-400">{preset.desc}</p>
+                <p className="mt-1 text-[11px] text-muted-foreground">{preset.desc}</p>
               </button>
             );
           })}
@@ -481,34 +801,39 @@ export function WorkersView() {
 
         {/* 2. Policy Config + Browser Instant Heartbeat Test */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          {/* Coordinator Policy */}
           <form
             onSubmit={handleSavePolicy}
-            className="lg:col-span-5 rounded-lg border border-slate-800 bg-slate-950/70 p-3.5 space-y-3"
+            className="lg:col-span-5 rounded-xl border border-border bg-secondary/45 p-3.5 space-y-3"
           >
-            <div className="flex items-center justify-between">
-              <h4 className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
-                <Settings className="w-3.5 h-3.5 text-cyan-400" />
+            <div className="flex items-center justify-between gap-2">
+              <h4 className="text-xs font-semibold text-card-foreground flex items-center gap-1.5">
+                <Settings className="w-3.5 h-3.5 text-primary" />
                 원격 워커 정책 설정
               </h4>
               {configSavedMsg && (
-                <span className="text-[11px] text-emerald-400">{configSavedMsg}</span>
+                <span className="text-[11px] text-[var(--signal-ok)] truncate">
+                  {configSavedMsg}
+                </span>
               )}
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
               <div>
-                <label className="block text-[11px] text-slate-400 mb-1">유휴 VRAM 게이트 (MB)</label>
+                <label className="block text-[11px] text-muted-foreground mb-1">
+                  유휴 VRAM 게이트 (MB)
+                </label>
                 <input
                   type="number"
                   min={0}
                   step={256}
                   value={minIdleVramMb}
                   onChange={(e) => setMinIdleVramMb(Number(e.target.value))}
-                  className="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-100 font-mono"
+                  className="w-full rounded-lg border border-input bg-card px-2.5 py-1.5 text-foreground font-mono tabular-nums"
                 />
               </div>
               <div>
-                <label className="block text-[11px] text-slate-400 mb-1">감사 표본 (bps, 100=1%)</label>
+                <label className="block text-[11px] text-muted-foreground mb-1">
+                  감사 표본 (bps, 100=1%)
+                </label>
                 <input
                   type="number"
                   min={0}
@@ -516,28 +841,32 @@ export function WorkersView() {
                   step={10}
                   value={auditSampleBps}
                   onChange={(e) => setAuditSampleBps(Number(e.target.value))}
-                  className="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-100 font-mono"
+                  className="w-full rounded-lg border border-input bg-card px-2.5 py-1.5 text-foreground font-mono tabular-nums"
                 />
               </div>
               <div>
-                <label className="block text-[11px] text-slate-400 mb-1">하트비트 주기 (sec)</label>
+                <label className="block text-[11px] text-muted-foreground mb-1">
+                  하트비트 주기 (sec)
+                </label>
                 <input
                   type="number"
                   min={5}
                   max={300}
                   value={heartbeatIntervalSec}
                   onChange={(e) => setHeartbeatIntervalSec(Number(e.target.value))}
-                  className="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-100 font-mono"
+                  className="w-full rounded-lg border border-input bg-card px-2.5 py-1.5 text-foreground font-mono tabular-nums"
                 />
               </div>
             </div>
             <div className="text-xs">
-              <div className="text-[11px] text-slate-400 mb-1.5">허용 배치 유형 (allowed_job_kinds)</div>
+              <div className="text-[11px] text-muted-foreground mb-1.5">
+                허용 배치 유형 (allowed_job_kinds)
+              </div>
               <div className="flex flex-wrap gap-2">
                 {ALL_JOB_KINDS.map((jk) => (
                   <label
                     key={jk.id}
-                    className="flex items-center gap-1.5 rounded border border-slate-800 bg-slate-900 px-2 py-1 text-[11px] text-slate-300 cursor-pointer"
+                    className="flex items-center gap-1.5 rounded-lg border border-border bg-card px-2 py-1 text-[11px] text-card-foreground cursor-pointer"
                   >
                     <input
                       type="checkbox"
@@ -552,45 +881,45 @@ export function WorkersView() {
             <button
               type="submit"
               disabled={configBusy}
-              className="w-full rounded-lg border border-cyan-500/40 bg-cyan-500/15 hover:bg-cyan-500/25 py-1.5 text-xs font-semibold text-cyan-200"
+              className="w-full rounded-xl border border-primary/40 bg-primary/15 hover:bg-primary/25 py-2 text-xs font-semibold text-primary"
             >
               {configBusy ? "저장 중..." : "정책 저장"}
             </button>
           </form>
 
-          {/* Instant Browser Heartbeat Test */}
           <form
             onSubmit={handleTestHeartbeat}
-            className="lg:col-span-7 rounded-lg border border-slate-800 bg-slate-950/70 p-3.5 space-y-3"
+            className="lg:col-span-7 rounded-xl border border-border bg-secondary/45 p-3.5 space-y-3"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h4 className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
-                <Activity className="w-3.5 h-3.5 text-emerald-400" />
+              <h4 className="text-xs font-semibold text-card-foreground flex items-center gap-1.5">
+                <Activity className="w-3.5 h-3.5 text-[var(--signal-ok)]" />
                 워커 연결 / 하트비트 등록 및 즉시 테스트
               </h4>
               {connectedNode && (
-                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
+                <span className="inline-flex items-center gap-1 rounded-full bg-[var(--signal-ok)]/15 px-2.5 py-0.5 text-[11px] font-medium text-[var(--signal-ok)]">
                   <CheckCircle2 className="w-3.5 h-3.5" />
-                  연결 확인됨 · {connectedNode.worker} (
-                  {connectedNode.gpu_backend ? `${connectedNode.gpu_backend.toUpperCase()} · ` : ""}
-                  VRAM {connectedNode.vram_free_mb} MB · CPU{" "}
-                  {connectedNode.cpu_pct.toFixed(1)}%)
+                  연결 확인됨 · {connectedNode.worker} (VRAM {connectedNode.vram_free_mb} MB)
                 </span>
               )}
             </div>
 
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
               <div>
-                <label className="block text-[11px] text-slate-400 mb-1">워커 ID (worker_id)</label>
+                <label className="block text-[11px] text-muted-foreground mb-1">
+                  워커 ID (worker_id)
+                </label>
                 <input
                   type="text"
                   value={workerId}
                   onChange={(e) => setWorkerId(e.target.value)}
-                  className="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-100 font-mono"
+                  className="w-full rounded-lg border border-input bg-card px-2.5 py-1.5 text-foreground font-mono"
                 />
               </div>
               <div>
-                <label className="block text-[11px] text-slate-400 mb-1">GPU 백엔드 선택</label>
+                <label className="block text-[11px] text-muted-foreground mb-1">
+                  GPU 백엔드 선택
+                </label>
                 <select
                   value={gpuBackend}
                   onChange={(e) => {
@@ -602,7 +931,7 @@ export function WorkersView() {
                       setGpuEnabled(true);
                     }
                   }}
-                  className="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-100 font-mono"
+                  className="w-full rounded-lg border border-input bg-card px-2.5 py-1.5 text-foreground font-mono"
                 >
                   {GPU_BACKEND_OPTIONS.map((opt) => (
                     <option key={opt.id} value={opt.id}>
@@ -612,29 +941,33 @@ export function WorkersView() {
                 </select>
               </div>
               <div>
-                <label className="block text-[11px] text-slate-400 mb-1">GPU 장치명</label>
+                <label className="block text-[11px] text-muted-foreground mb-1">GPU 장치명</label>
                 <input
                   type="text"
                   value={gpuName}
                   disabled={!effectiveGpuEnabled}
                   onChange={(e) => setGpuName(e.target.value)}
                   placeholder="예: NVIDIA RTX 4090"
-                  className="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-100 disabled:opacity-50"
+                  className="w-full rounded-lg border border-input bg-card px-2.5 py-1.5 text-foreground disabled:opacity-50"
                 />
               </div>
               <div>
-                <label className="block text-[11px] text-slate-400 mb-1">여유 VRAM (MB)</label>
+                <label className="block text-[11px] text-muted-foreground mb-1">
+                  여유 VRAM (MB)
+                </label>
                 <input
                   type="number"
                   min={0}
                   value={vramFreeMb}
                   disabled={!effectiveGpuEnabled}
                   onChange={(e) => setVramFreeMb(Number(e.target.value))}
-                  className="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-100 font-mono disabled:opacity-50"
+                  className="w-full rounded-lg border border-input bg-card px-2.5 py-1.5 text-foreground font-mono tabular-nums disabled:opacity-50"
                 />
               </div>
               <div>
-                <label className="block text-[11px] text-slate-400 mb-1">CPU 사용률 (%)</label>
+                <label className="block text-[11px] text-muted-foreground mb-1">
+                  CPU 사용률 (%)
+                </label>
                 <input
                   type="number"
                   min={0}
@@ -642,74 +975,74 @@ export function WorkersView() {
                   step={0.5}
                   value={cpuPct}
                   onChange={(e) => setCpuPct(Number(e.target.value))}
-                  className="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-100 font-mono"
+                  className="w-full rounded-lg border border-input bg-card px-2.5 py-1.5 text-foreground font-mono tabular-nums"
                 />
               </div>
               <div>
-                <label className="block text-[11px] text-slate-400 mb-1">여유 디스크 (GB)</label>
+                <label className="block text-[11px] text-muted-foreground mb-1">
+                  여유 디스크 (GB)
+                </label>
                 <input
                   type="number"
                   min={0}
                   step={1}
                   value={freeDiskGb}
                   onChange={(e) => setFreeDiskGb(Number(e.target.value))}
-                  className="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-slate-100 font-mono"
+                  className="w-full rounded-lg border border-input bg-card px-2.5 py-1.5 text-foreground font-mono tabular-nums"
                 />
               </div>
-              <div className="flex flex-col justify-end gap-1.5 pb-1 sm:col-span-3">
-                <div className="flex flex-wrap items-center gap-4">
-                  <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={effectiveGpuEnabled}
-                      onChange={(e) => {
-                        const checked = e.target.checked;
-                        setGpuEnabled(checked);
-                        if (checked && gpuBackend === "cpu") {
-                          setGpuBackend("auto");
-                        } else if (!checked) {
-                          setGpuBackend("cpu");
-                        }
-                      }}
-                    />
-                    GPU 활성화
-                  </label>
-                  <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={gpuBusy}
-                      disabled={!effectiveGpuEnabled}
-                      onChange={(e) => setGpuBusy(e.target.checked)}
-                    />
-                    GPU 점유중 (gpu_busy)
-                  </label>
-                </div>
+              <div className="flex flex-wrap items-center gap-4 pb-1 sm:col-span-3">
+                <label className="flex items-center gap-2 text-[11px] text-card-foreground cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={effectiveGpuEnabled}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setGpuEnabled(checked);
+                      if (checked && gpuBackend === "cpu") {
+                        setGpuBackend("auto");
+                      } else if (!checked) {
+                        setGpuBackend("cpu");
+                      }
+                    }}
+                  />
+                  GPU 활성화
+                </label>
+                <label className="flex items-center gap-2 text-[11px] text-card-foreground cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={gpuBusy}
+                    disabled={!effectiveGpuEnabled}
+                    onChange={(e) => setGpuBusy(e.target.checked)}
+                  />
+                  GPU 점유중 (gpu_busy)
+                </label>
               </div>
             </div>
 
             <button
               type="submit"
               disabled={pingBusy}
-              className="w-full rounded-lg bg-emerald-600 hover:bg-emerald-500 py-2 text-xs font-semibold text-white"
+              className="w-full rounded-xl bg-primary hover:opacity-90 py-2 text-xs font-semibold text-primary-foreground"
             >
               {pingBusy ? "하트비트 전송 중..." : "지금 이 브라우저에서 워커 연결 테스트 (하트비트 전송)"}
             </button>
           </form>
         </div>
 
-        {/* 3. One-Click Command & worker.toml Generator */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          <div className="lg:col-span-5 rounded-lg border border-slate-800 bg-slate-950/70 p-3.5 space-y-2.5">
+        {/* 3. One-Click Command & worker.toml Generator (Recessed OLED Stage) */}
+        <div className="nr-obsidian-stage rounded-[20px] p-4 grid grid-cols-1 lg:grid-cols-12 gap-4">
+          <div className="lg:col-span-5 space-y-2.5 min-w-0">
             <div className="flex items-center justify-between gap-2">
-              <h4 className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
-                <Download className="w-3.5 h-3.5 text-indigo-400" />
+              <h4 className="text-xs font-semibold text-oled-foreground flex items-center gap-1.5">
+                <Download className="w-3.5 h-3.5 text-primary" />
                 worker.toml 설정 파일
               </h4>
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() => void copyText("toml", workerToml)}
-                  className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
+                  className="inline-flex items-center gap-1 rounded-lg border border-oled-border bg-oled-elevated px-2 py-1 text-[11px] text-oled-foreground hover:bg-white/10"
                 >
                   <Copy className="w-3 h-3" />
                   {copiedKey === "toml" ? "복사됨" : "복사"}
@@ -717,53 +1050,53 @@ export function WorkersView() {
                 <button
                   type="button"
                   onClick={downloadWorkerToml}
-                  className="inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/15 px-2 py-1 text-[11px] text-indigo-200 hover:bg-indigo-500/25"
+                  className="inline-flex items-center gap-1 rounded-lg border border-primary/40 bg-primary/20 px-2 py-1 text-[11px] text-primary hover:bg-primary/30"
                 >
                   <Download className="w-3 h-3" />
-                  worker.toml 다운로드
+                  다운로드
                 </button>
               </div>
             </div>
             <div className="text-xs">
-              <label className="block text-[11px] text-slate-400 mb-1">코디네이터 서버 URL</label>
+              <label className="block text-[11px] text-oled-muted mb-1">코디네이터 서버 URL</label>
               <input
                 type="text"
                 value={serverUrl}
                 onChange={(e) => setServerUrl(e.target.value)}
-                className="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-100 font-mono"
+                className="w-full rounded-lg border border-oled-border bg-oled-elevated px-2.5 py-1 text-[11px] text-oled-foreground font-mono"
               />
             </div>
-            <pre className="rounded border border-slate-800 bg-slate-900/90 p-2.5 text-[11px] font-mono text-slate-300 overflow-x-auto leading-relaxed">
+            <pre className="rounded-xl border border-oled-border bg-oled-elevated p-3 text-[11px] font-mono text-oled-foreground/90 overflow-x-auto leading-relaxed">
               {workerToml}
             </pre>
           </div>
 
-          <div className="lg:col-span-7 rounded-lg border border-slate-800 bg-slate-950/70 p-3.5 space-y-2.5">
+          <div className="lg:col-span-7 space-y-2.5 min-w-0">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h4 className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+              <h4 className="text-xs font-semibold text-oled-foreground flex items-center gap-1.5">
                 <Terminal className="w-3.5 h-3.5 text-emerald-400" />
-                원클릭 실행 커맨드 (터미널 붙여넣기)
+                원클릭 실행 커맨드
               </h4>
               <div className="flex flex-wrap items-center gap-1.5">
-                <div className="flex items-center rounded border border-slate-800 bg-slate-900 p-0.5">
+                <div className="flex items-center rounded-lg border border-oled-border bg-oled-elevated p-0.5">
                   <button
                     type="button"
                     onClick={() => setExecMode("script")}
-                    className={`rounded px-2 py-0.5 text-[11px] font-medium ${
+                    className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
                       execMode === "script"
-                        ? "bg-emerald-600 text-white"
-                        : "text-slate-400 hover:text-slate-200"
+                        ? "bg-primary text-primary-foreground"
+                        : "text-oled-muted hover:text-oled-foreground"
                     }`}
                   >
-                    스크립트 (소스)
+                    스크립트
                   </button>
                   <button
                     type="button"
                     onClick={() => setExecMode("binary")}
-                    className={`rounded px-2 py-0.5 text-[11px] font-medium ${
+                    className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
                       execMode === "binary"
-                        ? "bg-emerald-600 text-white"
-                        : "text-slate-400 hover:text-slate-200"
+                        ? "bg-primary text-primary-foreground"
+                        : "text-oled-muted hover:text-oled-foreground"
                     }`}
                   >
                     바이너리
@@ -772,222 +1105,43 @@ export function WorkersView() {
                 <button
                   type="button"
                   onClick={() => setOsTab("unix")}
-                  className={`rounded px-2.5 py-1 text-[11px] font-medium ${
+                  className={`rounded-lg px-2.5 py-1 text-[11px] font-medium ${
                     osTab === "unix"
-                      ? "bg-indigo-600 text-white"
-                      : "bg-slate-900 text-slate-400 hover:text-slate-200"
+                      ? "bg-white/15 text-oled-foreground"
+                      : "bg-oled-elevated text-oled-muted hover:text-oled-foreground"
                   }`}
                 >
-                  Linux / macOS (bash)
+                  Linux / macOS
                 </button>
                 <button
                   type="button"
                   onClick={() => setOsTab("windows")}
-                  className={`rounded px-2.5 py-1 text-[11px] font-medium ${
+                  className={`rounded-lg px-2.5 py-1 text-[11px] font-medium ${
                     osTab === "windows"
-                      ? "bg-indigo-600 text-white"
-                      : "bg-slate-900 text-slate-400 hover:text-slate-200"
+                      ? "bg-white/15 text-oled-foreground"
+                      : "bg-oled-elevated text-oled-muted hover:text-oled-foreground"
                   }`}
                 >
-                  Windows (PowerShell)
+                  Windows
                 </button>
                 <button
                   type="button"
                   onClick={() => void copyText("cmd", displayedCommand)}
-                  className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
+                  className="inline-flex items-center gap-1 rounded-lg border border-oled-border bg-oled-elevated px-2 py-1 text-[11px] text-oled-foreground hover:bg-white/10"
                 >
                   <Copy className="w-3 h-3" />
                   {copiedKey === "cmd" ? "복사됨" : "복사"}
                 </button>
               </div>
             </div>
-            <pre className="rounded border border-slate-800 bg-slate-900/90 p-3 text-[11px] font-mono text-emerald-200/90 overflow-x-auto leading-relaxed whitespace-pre-wrap break-all">
+            <pre className="rounded-xl border border-oled-border bg-oled-elevated p-3 text-[11px] font-mono text-emerald-300 overflow-x-auto leading-relaxed whitespace-pre-wrap break-all">
               {displayedCommand}
             </pre>
-            <p className="text-[11px] text-slate-400">
-              {execMode === "script" ? (
-                <>
-                  소스 체크아웃 루트에서{" "}
-                  <span className="font-mono text-slate-300">
-                    {osTab === "unix" ? "scripts/connect-worker.sh" : "scripts\\connect-worker.ps1"}
-                  </span>
-                  를 실행하면 <span className="font-mono text-slate-300">ops/remote</span>를 자동 빌드한 뒤
-                  유휴 VRAM 게이트({minIdleVramMb} MB)로 연결합니다. 내려받은{" "}
-                  <span className="font-mono text-slate-300">worker.toml</span>을 쓰려면{" "}
-                  <span className="font-mono text-slate-300">--config ./worker.toml</span>을 넘기세요.
-                </>
-              ) : (
-                <>
-                  위 명령은 즉시 하트비트 핑을 전송한 뒤{" "}
-                  <span className="font-mono text-slate-300">ops/remote</span> 워커 데몬을 설정된 유휴 VRAM
-                  게이트({minIdleVramMb} MB)와 감사 비율({auditSampleBps} bps)로 기동합니다.
-                </>
-              )}
+            <p className="text-[11px] text-oled-muted">
+              {execMode === "script"
+                ? `소스 체크아웃 루트에서 ${osTab === "unix" ? "scripts/connect-worker.sh" : "scripts\\connect-worker.ps1"} 실행 시 ops/remote 자동 빌드 후 유휴 VRAM 게이트(${minIdleVramMb} MB)로 연결합니다.`
+                : `즉시 하트비트 핑을 전송한 뒤 ops/remote 워커 데몬을 VRAM 게이트(${minIdleVramMb} MB), 감사 비율(${auditSampleBps} bps)로 기동합니다.`}
             </p>
-          </div>
-        </div>
-      </div>
-
-      {/* Worker Nodes */}
-      <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
-        <h3 className="text-sm font-semibold text-slate-200 flex items-center gap-2">
-          <Server className="w-4 h-4 text-indigo-400" />
-          원격 워커 노드 및 유휴 VRAM 게이트 (ops/remote)
-        </h3>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-          {data.nodes.map((node) => (
-            <div
-              key={node.worker}
-              className="rounded-lg border border-slate-800 bg-slate-950/80 p-4 space-y-2.5"
-            >
-              <div className="flex items-center justify-between">
-                <span className="text-sm font-semibold font-mono text-slate-100">
-                  {node.worker}
-                </span>
-                <span
-                  className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                    node.online
-                      ? "bg-emerald-500/15 text-emerald-300"
-                      : "bg-slate-800 text-slate-400"
-                  }`}
-                >
-                  {node.online ? `온라인 (${node.last_heartbeat_age_sec}s)` : "오프라인"}
-                </span>
-              </div>
-              <div className="grid grid-cols-2 gap-2 text-xs text-slate-300">
-                <div className="flex items-center gap-1.5">
-                  <Cpu className="w-3.5 h-3.5 text-slate-400" />
-                  CPU {node.cpu_pct.toFixed(1)}%
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <HardDrive className="w-3.5 h-3.5 text-slate-400" />
-                  여유 {node.free_disk_gb.toFixed(1)} GB
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <Activity className="w-3.5 h-3.5 text-cyan-400" />
-                  {node.gpu
-                    ? node.gpu_busy
-                      ? `GPU 점유중${node.gpu_backend ? ` (${node.gpu_backend.toUpperCase()})` : ""}`
-                      : `${node.gpu_backend ? `[${node.gpu_backend.toUpperCase()}] ` : ""}${node.gpu_name ? `${node.gpu_name} · ` : ""}VRAM ${node.vram_free_mb} MB`
-                    : "CPU 전용"}
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-                  임대 {node.active_leases} · 완료 {node.completed_jobs}
-                </div>
-              </div>
-            </div>
-          ))}
-        </div>
-      </div>
-
-      {/* Enqueue + Job Queue */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        <form
-          onSubmit={handleEnqueue}
-          className="lg:col-span-4 rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3"
-        >
-          <h3 className="text-sm font-semibold text-slate-200 flex items-center gap-2">
-            <Play className="w-4 h-4 text-emerald-400" />
-            원격 배치 작업 등록
-          </h3>
-          <div className="space-y-2 text-xs">
-            <label className="block text-slate-400">샤드 / 버킷 ID</label>
-            <input
-              type="text"
-              value={shardId}
-              onChange={(e) => setShardId(e.target.value)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100 font-mono"
-            />
-            <label className="block text-slate-400 pt-1">배치 유형</label>
-            <select
-              value={batchKind}
-              onChange={(e) => setBatchKind(e.target.value as RemoteJob["batch_kind"])}
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100"
-            >
-              <option value="gpu_earley_batch">gpu_earley_batch (문장 Earley)</option>
-              <option value="gpu_cyk_batch">gpu_cyk_batch (명사구 CYK)</option>
-              <option value="gpu_norm_sat_batch">gpu_norm_sat_batch (64-원자 SAT)</option>
-              <option value="shard_verify">shard_verify (Lean 샤드 검증)</option>
-            </select>
-            <div className="flex items-center justify-between pt-2">
-              <label className="flex items-center gap-2 text-slate-300">
-                <input
-                  type="checkbox"
-                  checked={reqGpu}
-                  onChange={(e) => setReqGpu(e.target.checked)}
-                />
-                GPU 오프로딩 필수 (req_gpu)
-              </label>
-              <input
-                type="number"
-                value={reqVramMb}
-                onChange={(e) => setReqVramMb(Number(e.target.value))}
-                disabled={!reqGpu}
-                className="w-24 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-right text-slate-100 font-mono"
-              />
-            </div>
-          </div>
-          <button
-            type="submit"
-            disabled={busy}
-            className="w-full rounded-lg bg-indigo-600 hover:bg-indigo-500 py-2 text-xs font-semibold text-white"
-          >
-            {busy ? "등록 중..." : "코디네이터 큐에 추가"}
-          </button>
-        </form>
-
-        <div className="lg:col-span-8 rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
-          <h3 className="text-sm font-semibold text-slate-200">배치 작업 큐 현황</h3>
-          <div className="space-y-2">
-            {data.jobs.map((job) => (
-              <div
-                key={job.job_id}
-                className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950/70 px-3.5 py-2.5 text-xs"
-              >
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="font-mono font-semibold text-indigo-300">{job.job_id}</span>
-                    <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] text-slate-300">
-                      {job.batch_kind}
-                    </span>
-                    {job.audit_sampled && (
-                      <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 text-[10px] text-cyan-300">
-                        1% 감사 표본
-                      </span>
-                    )}
-                  </div>
-                  <div className="mt-1 text-[11px] text-slate-400">
-                    샤드 {job.shard_id} · 워커 {job.worker ?? "대기중"} · VRAM {job.req_vram_mb} MB ·{" "}
-                    {job.updated_at}
-                  </div>
-                </div>
-                <div className="flex items-center gap-2">
-                  <span
-                    className={`rounded px-2 py-0.5 text-[11px] font-medium ${
-                      job.state === "completed"
-                        ? "bg-emerald-500/15 text-emerald-300"
-                        : job.state === "leased"
-                          ? "bg-amber-500/15 text-amber-300"
-                          : job.state === "cancelled"
-                            ? "bg-slate-800 text-slate-400"
-                            : "bg-indigo-500/15 text-indigo-300"
-                    }`}
-                  >
-                    {job.state}
-                  </span>
-                  {(job.state === "queued" || job.state === "leased") && (
-                    <button
-                      onClick={() => void handleCancel(job.job_id)}
-                      className="text-rose-400 hover:text-rose-300"
-                      title="작업 취소"
-                    >
-                      <XCircle className="w-4 h-4" />
-                    </button>
-                  )}
-                </div>
-              </div>
-            ))}
           </div>
         </div>
       </div>

@@ -1,4 +1,4 @@
-export type TabId = "law-focus" | "workers" | "pipeline" | "corpus";
+export type TabId = "law-focus" | "workers" | "pipeline" | "corpus" | "metrics";
 
 export type GpuBackendOption = "auto" | "cuda" | "rocm" | "vulkan" | "wgpu" | "cpu";
 
@@ -76,7 +76,8 @@ export interface RemoteJob {
   batch_kind: "gpu_earley_batch" | "gpu_cyk_batch" | "gpu_norm_sat_batch" | "shard_verify";
   req_gpu: boolean;
   req_vram_mb: number;
-  state: "queued" | "leased" | "completed" | "failed" | "cancelled";
+  state: "queued" | "leased" | "running" | "completed" | "failed" | "cancelled";
+  status?: string;
   worker?: string | null;
   attempts: number;
   audit_sampled?: boolean;
@@ -147,4 +148,34 @@ export interface ReviewDecision {
   note: string;
   reviewer: string;
   created_at: string;
+}
+
+export interface MetricsEndpointItem {
+  endpoint: string;
+  requests: number;
+  errors: number;
+  not_modified: number;
+  avg_latency_us: number;
+}
+
+export interface MetricsSummary {
+  uptime_sec: number;
+  requests_total: number;
+  errors_total: number;
+  cache_304_hits: number;
+  etag_hit_rate_pct: number;
+  endpoints: MetricsEndpointItem[];
+  psql_pool: {
+    spawns: number;
+    reuses: number;
+    respawns: number;
+    queries: number;
+  };
+  workers: {
+    total: number;
+    online: number;
+    gpu_idle: number;
+    queued_jobs: number;
+    running_jobs: number;
+  };
 }

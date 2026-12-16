@@ -1,6 +1,7 @@
 import type {
   ArticleItem,
   LawVersion,
+  MetricsSummary,
   PipelineStatus,
   ReviewDecision,
   VerifyFinding,
@@ -316,3 +317,35 @@ export const SNAPSHOT_REVIEWS: ReviewDecision[] = [
     created_at: "2026-12-12 18:20:00",
   },
 ];
+
+export const SNAPSHOT_METRICS: MetricsSummary = {
+  uptime_sec: 14820.4,
+  requests_total: 4218,
+  errors_total: 3,
+  cache_304_hits: 1842,
+  etag_hit_rate_pct: 43.67,
+  endpoints: [
+    { endpoint: "/v1/laws/{law_id}/articles", requests: 1420, errors: 0, not_modified: 780, avg_latency_us: 342.5 },
+    { endpoint: "/v1/laws/{law_id}/impact", requests: 890, errors: 0, not_modified: 410, avg_latency_us: 615.2 },
+    { endpoint: "/v1/laws/{law_id}", requests: 760, errors: 1, not_modified: 382, avg_latency_us: 198.4 },
+    { endpoint: "/v1/findings", requests: 540, errors: 0, not_modified: 210, avg_latency_us: 488.9 },
+    { endpoint: "/v1/laws/{law_id}/shortest-path", requests: 215, errors: 2, not_modified: 60, avg_latency_us: 890.1 },
+    { endpoint: "/v1/health", requests: 185, errors: 0, not_modified: 0, avg_latency_us: 48.2 },
+    { endpoint: "/v1/workers/stream", requests: 42, errors: 0, not_modified: 0, avg_latency_us: 125.0 },
+    { endpoint: "/v1/metrics/summary", requests: 94, errors: 0, not_modified: 0, avg_latency_us: 162.8 },
+    { endpoint: "/metrics", requests: 72, errors: 0, not_modified: 0, avg_latency_us: 112.4 },
+  ],
+  psql_pool: {
+    spawns: 4,
+    reuses: 612,
+    respawns: 1,
+    queries: 616,
+  },
+  workers: {
+    total: 3,
+    online: 2,
+    gpu_idle: 1,
+    queued_jobs: 1,
+    running_jobs: 1,
+  },
+};

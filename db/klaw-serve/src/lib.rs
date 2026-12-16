@@ -17,8 +17,8 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
-    mpsc, Arc, Mutex, RwLock,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    mpsc, Arc, Condvar, Mutex, RwLock,
 };
 use std::time::{Duration, Instant};
 
@@ -877,11 +877,13 @@ enum EndpointSlot {
     LawImpact = 5,
     LawShortestPath = 6,
     Metrics = 7,
-    Other = 8,
+    MetricsSummary = 8,
+    WorkersStream = 9,
+    Other = 10,
 }
 
 impl EndpointSlot {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 11] = [
         Self::Health,
         Self::OpenApi,
         Self::Findings,
@@ -890,6 +892,8 @@ impl EndpointSlot {
         Self::LawImpact,
         Self::LawShortestPath,
         Self::Metrics,
+        Self::MetricsSummary,
+        Self::WorkersStream,
         Self::Other,
     ];
 
@@ -903,6 +907,8 @@ impl EndpointSlot {
             Self::LawImpact => "/v1/laws/{law_id}/impact",
             Self::LawShortestPath => "/v1/laws/{law_id}/shortest-path",
             Self::Metrics => "/metrics",
+            Self::MetricsSummary => "/v1/metrics/summary",
+            Self::WorkersStream => "/v1/workers/stream",
             Self::Other => "other",
         }
     }
@@ -919,6 +925,12 @@ impl EndpointSlot {
         }
         if norm_path == "/metrics" {
             return Self::Metrics;
+        }
+        if norm_path == "/v1/metrics/summary" {
+            return Self::MetricsSummary;
+        }
+        if norm_path == "/v1/workers/stream" {
+            return Self::WorkersStream;
         }
         if let Some(rest) = norm_path.strip_prefix("/v1/laws/") {
             let segs: Vec<&str> = rest.split('/').collect();
@@ -946,7 +958,7 @@ pub struct EndpointCounters {
 
 pub struct ServeMetrics {
     started_at: Instant,
-    slots: [EndpointCounters; 9],
+    slots: [EndpointCounters; 11],
 }
 
 impl Default for ServeMetrics {
@@ -1114,6 +1126,10 @@ pub struct ServeState {
     pub coordinator_state_path: Option<PathBuf>,
     pub portal_workers: RwLock<BTreeMap<String, PortalWorkerNode>>,
     pub portal_worker_metrics: Mutex<PortalWorkerMetrics>,
+    pub workers_rev: Mutex<u64>,
+    pub workers_notify: Condvar,
+    pub sse_active_clients: AtomicUsize,
+    pub sse_max_clients: usize,
 }
 
 impl ServeState {
@@ -1225,6 +1241,12 @@ impl ServeState {
             }
         });
 
+        let sse_max_clients = std::env::var("KLAW_SSE_MAX_CLIENTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(64)
+            .max(1);
+
         Ok(Self {
             manifest,
             graph,
@@ -1243,6 +1265,161 @@ impl ServeState {
             coordinator_state_path: resolved_coord,
             portal_workers: RwLock::new(BTreeMap::new()),
             portal_worker_metrics: Mutex::new(PortalWorkerMetrics::default()),
+            workers_rev: Mutex::new(0),
+            workers_notify: Condvar::new(),
+            sse_active_clients: AtomicUsize::new(0),
+            sse_max_clients,
+        })
+    }
+
+    pub fn notify_workers_changed(&self) {
+        let mut rev = self.workers_rev.lock().unwrap_or_else(|e| e.into_inner());
+        *rev = rev.saturating_add(1);
+        self.workers_notify.notify_all();
+    }
+
+    pub fn build_workers_snapshot(&self) -> serde_json::Value {
+        let mut jobs: Vec<serde_json::Value> =
+            self.portal_jobs.read().unwrap().iter().cloned().collect();
+        let now_secs = now_unix_secs_f64();
+        let mut nodes_map: BTreeMap<String, PortalWorkerNode> = BTreeMap::new();
+
+        if let Some(ref coord_path) = self.coordinator_state_path {
+            if coord_path.is_file() {
+                load_coordinator_state_into(coord_path, now_secs, &mut nodes_map, &mut jobs);
+            }
+        }
+
+        {
+            let live_workers = self.portal_workers.read().unwrap();
+            for (k, w) in live_workers.iter() {
+                let age_sec = if now_secs >= w.last_seen_secs && w.last_seen_secs > 0.0 {
+                    (now_secs - w.last_seen_secs) as u64
+                } else {
+                    0
+                };
+                let mut updated = w.clone();
+                updated.last_heartbeat_age_sec = age_sec;
+                updated.online = w.online && age_sec < 120;
+                nodes_map.insert(k.clone(), updated);
+            }
+        }
+
+        let nodes: Vec<PortalWorkerNode> = nodes_map.into_values().collect();
+        let metrics = self.portal_worker_metrics.lock().unwrap().clone();
+        json!({
+            "nodes": nodes,
+            "jobs": jobs,
+            "audit_sample_bps": metrics.audit_sample_bps,
+            "determinism_failures": metrics.determinism_failures,
+            "min_idle_vram_mb": metrics.min_idle_vram_mb,
+            "heartbeat_interval_sec": metrics.heartbeat_interval_sec
+        })
+    }
+
+    pub fn build_metrics_summary(&self) -> serde_json::Value {
+        let uptime_sec = (self.metrics.started_at.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
+        let mut requests_total: u64 = 0;
+        let mut errors_total: u64 = 0;
+        let mut cache_304_hits: u64 = 0;
+        let mut endpoints = Vec::with_capacity(EndpointSlot::ALL.len());
+
+        for slot in EndpointSlot::ALL {
+            let c = &self.metrics.slots[slot as usize];
+            let reqs = c.requests.load(Ordering::Relaxed);
+            let errs = c.errors.load(Ordering::Relaxed);
+            let not_mod = c.not_modified.load(Ordering::Relaxed);
+            let sum_us = c.latency_us_total.load(Ordering::Relaxed);
+            let avg_us = if reqs > 0 {
+                ((sum_us as f64 / reqs as f64) * 100.0).round() / 100.0
+            } else {
+                0.0
+            };
+            requests_total = requests_total.saturating_add(reqs);
+            errors_total = errors_total.saturating_add(errs);
+            cache_304_hits = cache_304_hits.saturating_add(not_mod);
+            endpoints.push(json!({
+                "endpoint": slot.label(),
+                "requests": reqs,
+                "errors": errs,
+                "not_modified": not_mod,
+                "avg_latency_us": avg_us,
+            }));
+        }
+
+        let etag_hit_rate_pct = if requests_total > 0 {
+            ((cache_304_hits as f64 / requests_total as f64) * 10000.0).round() / 100.0
+        } else {
+            0.0
+        };
+
+        let (spawns, reuses, respawns, queries) = match &self.plane2 {
+            Some(Plane2Backend::Psql(pool)) => (
+                pool.stats.spawns.load(Ordering::Relaxed),
+                pool.stats.reuses.load(Ordering::Relaxed),
+                pool.stats.respawns.load(Ordering::Relaxed),
+                pool.stats.queries.load(Ordering::Relaxed),
+            ),
+            _ => (0, 0, 0, 0),
+        };
+
+        let snap = self.build_workers_snapshot();
+        let nodes = snap["nodes"].as_array().map(|v| v.as_slice()).unwrap_or(&[]);
+        let jobs = snap["jobs"].as_array().map(|v| v.as_slice()).unwrap_or(&[]);
+        let total_workers = nodes.len();
+        let online_workers = nodes
+            .iter()
+            .filter(|n| n.get("online").and_then(|v| v.as_bool()).unwrap_or(false))
+            .count();
+        let gpu_idle_workers = nodes
+            .iter()
+            .filter(|n| {
+                n.get("online").and_then(|v| v.as_bool()).unwrap_or(false)
+                    && n.get("gpu").and_then(|v| v.as_bool()).unwrap_or(false)
+                    && !n.get("gpu_busy").and_then(|v| v.as_bool()).unwrap_or(false)
+            })
+            .count();
+        let queued_jobs = jobs
+            .iter()
+            .filter(|j| {
+                j.get("status")
+                    .or_else(|| j.get("state"))
+                    .and_then(|v| v.as_str())
+                    == Some("queued")
+            })
+            .count();
+        let running_jobs = jobs
+            .iter()
+            .filter(|j| {
+                let st = j
+                    .get("status")
+                    .or_else(|| j.get("state"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                st == "running" || st == "leased"
+            })
+            .count();
+
+        json!({
+            "uptime_sec": uptime_sec,
+            "requests_total": requests_total,
+            "errors_total": errors_total,
+            "cache_304_hits": cache_304_hits,
+            "etag_hit_rate_pct": etag_hit_rate_pct,
+            "endpoints": endpoints,
+            "psql_pool": {
+                "spawns": spawns,
+                "reuses": reuses,
+                "respawns": respawns,
+                "queries": queries
+            },
+            "workers": {
+                "total": total_workers,
+                "online": online_workers,
+                "gpu_idle": gpu_idle_workers,
+                "queued_jobs": queued_jobs,
+                "running_jobs": running_jobs
+            }
         })
     }
 
@@ -1554,7 +1731,8 @@ pub fn handle_request_with_body_and_headers(
     let is_mutable_portal_path = norm_path == "/v1/workers"
         || norm_path.starts_with("/v1/workers/")
         || norm_path == "/v1/reviews"
-        || norm_path == "/v1/pipeline/status";
+        || norm_path == "/v1/pipeline/status"
+        || norm_path == "/v1/metrics/summary";
 
     if resp.status == 200
         && (method == "GET" || method == "HEAD")
@@ -1653,6 +1831,8 @@ fn handle_request_inner(
                 "created_at": now
             });
             jobs.push_front(job.clone());
+            drop(jobs);
+            state.notify_workers_changed();
             return HttpResponse::json(201, &job);
         }
         if norm_path == "/v1/workers/jobs/claim" {
@@ -1733,6 +1913,8 @@ fn handle_request_inner(
                 if let Some(node) = workers.get_mut(&worker_id) {
                     node.active_leases = node.active_leases.saturating_add(1);
                 }
+                drop(workers);
+                state.notify_workers_changed();
                 return HttpResponse::json(200, &json!({ "ok": true, "job": job }));
             }
             return HttpResponse::json(200, &json!({ "ok": true, "job": null }));
@@ -1748,6 +1930,8 @@ fn handle_request_inner(
                             obj.insert("status".into(), json!("cancelled"));
                             obj.insert("updated_at".into(), json!(now));
                         }
+                        drop(jobs);
+                        state.notify_workers_changed();
                         return HttpResponse::json(200, &json!({ "ok": true, "job_id": job_id }));
                     }
                 }
@@ -1825,6 +2009,7 @@ fn handle_request_inner(
                         node.completed_jobs = node.completed_jobs.saturating_add(1);
                     }
                 }
+                state.notify_workers_changed();
                 return HttpResponse::json(200, &json!({ "ok": true, "job": job }));
             }
         }
@@ -1919,6 +2104,7 @@ fn handle_request_inner(
                 .write()
                 .unwrap()
                 .insert(worker_id, node.clone());
+            state.notify_workers_changed();
             let metrics = state.portal_worker_metrics.lock().unwrap().clone();
             return HttpResponse::json(
                 200,
@@ -1947,13 +2133,18 @@ fn handle_request_inner(
             if let Some(bps) = payload.get("audit_sample_bps").and_then(|v| v.as_u64()) {
                 metrics.audit_sample_bps = bps.min(10_000);
             }
+            let min_vram = metrics.min_idle_vram_mb;
+            let hb_sec = metrics.heartbeat_interval_sec;
+            let audit_bps = metrics.audit_sample_bps;
+            drop(metrics);
+            state.notify_workers_changed();
             return HttpResponse::json(
                 200,
                 &json!({
                     "ok": true,
-                    "min_idle_vram_mb": metrics.min_idle_vram_mb,
-                    "heartbeat_interval_sec": metrics.heartbeat_interval_sec,
-                    "audit_sample_bps": metrics.audit_sample_bps,
+                    "min_idle_vram_mb": min_vram,
+                    "heartbeat_interval_sec": hb_sec,
+                    "audit_sample_bps": audit_bps,
                 }),
             );
         }
@@ -2030,6 +2221,9 @@ fn handle_request_inner(
                 .into_bytes(),
             etag: None,
         };
+    }
+    if norm_path == "/v1/metrics/summary" {
+        return HttpResponse::json(200, &state.build_metrics_summary());
     }
     let query = match parse_query_map(raw_query) {
         Ok(m) => m,
@@ -2329,45 +2523,7 @@ fn handle_request_inner(
     }
 
     if norm_path == "/v1/workers" {
-        let mut jobs: Vec<serde_json::Value> =
-            state.portal_jobs.read().unwrap().iter().cloned().collect();
-        let now_secs = now_unix_secs_f64();
-        let mut nodes_map: BTreeMap<String, PortalWorkerNode> = BTreeMap::new();
-
-        if let Some(ref coord_path) = state.coordinator_state_path {
-            if coord_path.is_file() {
-                load_coordinator_state_into(coord_path, now_secs, &mut nodes_map, &mut jobs);
-            }
-        }
-
-        {
-            let live_workers = state.portal_workers.read().unwrap();
-            for (k, w) in live_workers.iter() {
-                let age_sec = if now_secs >= w.last_seen_secs && w.last_seen_secs > 0.0 {
-                    (now_secs - w.last_seen_secs) as u64
-                } else {
-                    0
-                };
-                let mut updated = w.clone();
-                updated.last_heartbeat_age_sec = age_sec;
-                updated.online = w.online && age_sec < 120;
-                nodes_map.insert(k.clone(), updated);
-            }
-        }
-
-        let nodes: Vec<PortalWorkerNode> = nodes_map.into_values().collect();
-        let metrics = state.portal_worker_metrics.lock().unwrap().clone();
-        return HttpResponse::json(
-            200,
-            &json!({
-                "nodes": nodes,
-                "jobs": jobs,
-                "audit_sample_bps": metrics.audit_sample_bps,
-                "determinism_failures": metrics.determinism_failures,
-                "min_idle_vram_mb": metrics.min_idle_vram_mb,
-                "heartbeat_interval_sec": metrics.heartbeat_interval_sec
-            }),
-        );
+        return HttpResponse::json(200, &state.build_workers_snapshot());
     }
 
     if norm_path == "/v1/reviews" {
@@ -2506,6 +2662,22 @@ fn handle_connection(
         let method = parts.first().copied().unwrap_or("");
         let version = parts.get(2).copied().unwrap_or("HTTP/1.1");
 
+        if !line_too_long
+            && !too_many_headers
+            && !header_line_too_long
+            && !payload_too_large
+            && body_read_ok
+            && parts.len() >= 2
+            && method == "GET"
+        {
+            let raw_path = parts[1].split('?').next().unwrap_or(parts[1]);
+            let norm_path = raw_path.trim_end_matches('/');
+            if norm_path == "/v1/workers/stream" {
+                handle_sse_workers_stream(stream, state, stop);
+                return;
+            }
+        }
+
         let resp = if line_too_long {
             HttpResponse::err(414, "uri_too_long", "요청 줄 길이 상한(8KiB) 초과")
         } else if too_many_headers || header_line_too_long {
@@ -2575,6 +2747,133 @@ fn handle_connection(
         }
         if stream.flush().is_err() || !keep_alive {
             break;
+        }
+    }
+}
+
+struct SseClientGuard<'a>(&'a AtomicUsize);
+
+impl Drop for SseClientGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_sse_slot(state: &ServeState) -> Option<SseClientGuard<'_>> {
+    let max_clients = state.sse_max_clients;
+    let mut cur = state.sse_active_clients.load(Ordering::Acquire);
+    loop {
+        if cur >= max_clients {
+            return None;
+        }
+        match state.sse_active_clients.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(SseClientGuard(&state.sse_active_clients)),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn handle_sse_workers_stream(
+    mut stream: std::net::TcpStream,
+    state: &ServeState,
+    stop: Option<&AtomicBool>,
+) {
+    let started = Instant::now();
+    let Some(_guard) = try_acquire_sse_slot(state) else {
+        let resp = HttpResponse::err(
+            503,
+            "sse_max_clients",
+            format!("SSE 최대 동시 연결 수({}) 초과", state.sse_max_clients),
+        );
+        state
+            .metrics
+            .record(EndpointSlot::WorkersStream, 503, started.elapsed().as_micros() as u64);
+        let header = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+            resp.status,
+            resp.reason_phrase(),
+            resp.content_type,
+            resp.body.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(&resp.body);
+        let _ = stream.flush();
+        return;
+    };
+
+    // Exempt SSE stream from 5s HTTP keep-alive idle timeout.
+    let _ = stream.set_read_timeout(None);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let sse_header = "HTTP/1.1 200 OK\r\n\
+        Content-Type: text/event-stream; charset=utf-8\r\n\
+        Cache-Control: no-cache\r\n\
+        Connection: close\r\n\
+        Access-Control-Allow-Origin: *\r\n\r\n";
+    if stream.write_all(sse_header.as_bytes()).is_err() || stream.flush().is_err() {
+        return;
+    }
+
+    state.metrics.record(
+        EndpointSlot::WorkersStream,
+        200,
+        started.elapsed().as_micros() as u64,
+    );
+
+    let mut last_rev = {
+        let rev_guard = state.workers_rev.lock().unwrap_or_else(|e| e.into_inner());
+        *rev_guard
+    };
+    let initial_json = state.build_workers_snapshot().to_string();
+    let initial_frame = format!("event: workers_snapshot\nid: {last_rev}\ndata: {initial_json}\n\n");
+    if stream.write_all(initial_frame.as_bytes()).is_err() || stream.flush().is_err() {
+        return;
+    }
+
+    let mut last_ping = Instant::now();
+    loop {
+        if stop.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            break;
+        }
+        let next_rev = {
+            let rev_guard = state.workers_rev.lock().unwrap_or_else(|e| e.into_inner());
+            if *rev_guard != last_rev {
+                Some(*rev_guard)
+            } else {
+                let (guard_after, _) = state
+                    .workers_notify
+                    .wait_timeout(rev_guard, Duration::from_millis(500))
+                    .unwrap_or_else(|e| e.into_inner());
+                if *guard_after != last_rev {
+                    Some(*guard_after)
+                } else {
+                    None
+                }
+            }
+        };
+
+        if stop.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            break;
+        }
+
+        if let Some(rev) = next_rev {
+            last_rev = rev;
+            let payload = state.build_workers_snapshot().to_string();
+            let frame = format!("event: workers_snapshot\nid: {rev}\ndata: {payload}\n\n");
+            if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                break;
+            }
+            last_ping = Instant::now();
+        } else if last_ping.elapsed() >= Duration::from_secs(15) {
+            if stream.write_all(b": ping\n\n").is_err() || stream.flush().is_err() {
+                break;
+            }
+            last_ping = Instant::now();
         }
     }
 }
@@ -3902,5 +4201,155 @@ mod tests {
             .unwrap();
         assert_eq!(node["active_leases"], 0);
         assert_eq!(node["completed_jobs"], 3);
+    }
+
+    #[test]
+    fn metrics_summary_returns_json_telemetry_and_pool_worker_counts() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_serve_metrics_summary_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _cleanup = TempCleanup(dir.clone());
+        let (store_dir, snap) = build_fixture_store_and_plane2(&dir);
+        let st = ServeState::load(&store_dir, Some(Plane2Backend::Snapshot(snap)), None).unwrap();
+
+        // Trigger a few requests including a 304 ETag hit and a worker + job
+        let h1 = handle_request(&st, "GET", "/v1/health");
+        assert_eq!(h1.status, 200);
+        let etag = h1.etag.unwrap();
+        let h2 = handle_request_with_headers(&st, "GET", "/v1/health", Some(&etag));
+        assert_eq!(h2.status, 304);
+
+        let hb_body = br#"{"worker_id":"summary-gpu-01","gpu":true,"gpu_busy":false,"vram_free_mb":4096,"cpu_pct":12.0,"free_disk_gb":50.0}"#;
+        assert_eq!(
+            handle_request_with_body(&st, "POST", "/v1/workers/heartbeat", hb_body).status,
+            200
+        );
+        let job_body = br#"{"shard_id":"s1","batch_kind":"gpu_earley_batch","req_gpu":true,"req_vram_mb":1024}"#;
+        assert_eq!(
+            handle_request_with_body(&st, "POST", "/v1/workers/jobs", job_body).status,
+            201
+        );
+
+        let r_sum = handle_request(&st, "GET", "/v1/metrics/summary");
+        assert_eq!(r_sum.status, 200);
+        let val: serde_json::Value = serde_json::from_slice(&r_sum.body).unwrap();
+        assert!(val["uptime_sec"].as_f64().is_some());
+        assert!(val["requests_total"].as_u64().unwrap() >= 4);
+        assert_eq!(val["cache_304_hits"], 1);
+        assert!(val["etag_hit_rate_pct"].as_f64().unwrap() > 0.0);
+        assert!(val["endpoints"].as_array().unwrap().len() >= 9);
+        assert!(val["psql_pool"]["spawns"].is_u64());
+        assert!(val["psql_pool"]["reuses"].is_u64());
+        assert!(val["psql_pool"]["respawns"].is_u64());
+        assert!(val["psql_pool"]["queries"].is_u64());
+        assert_eq!(val["workers"]["total"], 1);
+        assert_eq!(val["workers"]["online"], 1);
+        assert_eq!(val["workers"]["gpu_idle"], 1);
+        assert_eq!(val["workers"]["queued_jobs"], 1);
+        assert_eq!(val["workers"]["running_jobs"], 0);
+    }
+
+    #[test]
+    fn workers_stream_sse_pushes_initial_snapshot_updates_and_enforces_503_backpressure() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_serve_sse_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _cleanup = TempCleanup(dir.clone());
+        let (store_dir, snap) = build_fixture_store_and_plane2(&dir);
+        let mut st_raw =
+            ServeState::load(&store_dir, Some(Plane2Backend::Snapshot(snap)), None).unwrap();
+        st_raw.sse_max_clients = 1;
+        let st = Arc::new(st_raw);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let st_srv = Arc::clone(&st);
+        let stop_srv = Arc::clone(&stop);
+        let srv_handle = std::thread::spawn(move || {
+            let _ = serve_listener(listener, st_srv, Some(stop_srv));
+        });
+
+        // 1. Connect first SSE client
+        let mut sse_client = std::net::TcpStream::connect(addr).unwrap();
+        sse_client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        sse_client
+            .write_all(b"GET /v1/workers/stream HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        sse_client.flush().unwrap();
+
+        let mut sse_reader = BufReader::new(sse_client.try_clone().unwrap());
+        let mut status_line = String::new();
+        sse_reader.read_line(&mut status_line).unwrap();
+        assert!(status_line.contains("200 OK"), "status={status_line}");
+
+        let mut got_event = false;
+        let mut got_data = String::new();
+        for _ in 0..20 {
+            let mut line = String::new();
+            sse_reader.read_line(&mut line).unwrap();
+            if line.starts_with("event: workers_snapshot") {
+                got_event = true;
+            } else if line.starts_with("data: ") {
+                got_data = line;
+            } else if line == "\n" && got_event && !got_data.is_empty() {
+                break;
+            }
+        }
+        assert!(got_event);
+        assert!(got_data.contains("\"nodes\""));
+
+        // 2. While first SSE client is active, second SSE client gets 503 backpressure
+        let mut second = std::net::TcpStream::connect(addr).unwrap();
+        second
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        second
+            .write_all(b"GET /v1/workers/stream HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        second.flush().unwrap();
+        let mut second_reader = BufReader::new(second);
+        let (hdr2, _body2) = read_http_response(&mut second_reader).unwrap();
+        assert!(hdr2.contains("503 Service Unavailable"), "hdr2={hdr2}");
+
+        // 3. Mutate worker state -> first SSE client receives pushed update
+        let hb_body = br#"{"worker_id":"sse-node-01","gpu":true,"vram_free_mb":8192,"cpu_pct":10.0,"free_disk_gb":100.0}"#;
+        let r_hb = handle_request_with_body(&st, "POST", "/v1/workers/heartbeat", hb_body);
+        assert_eq!(r_hb.status, 200);
+
+        let mut pushed_data = String::new();
+        for _ in 0..20 {
+            let mut line = String::new();
+            sse_reader.read_line(&mut line).unwrap();
+            if line.starts_with("data: ") {
+                pushed_data = line;
+            } else if line == "\n" && !pushed_data.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            pushed_data.contains("sse-node-01"),
+            "expected pushed sse-node-01, got: {pushed_data}"
+        );
+
+        // 4. Close SSE client & shut down server cleanly
+        drop(sse_reader);
+        drop(sse_client);
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = srv_handle.join();
     }
 }
