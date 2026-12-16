@@ -90,6 +90,8 @@ pub struct Law {
     pub id: String,
     pub name: String,
     #[serde(default)]
+    pub doc: String,
+    #[serde(default)]
     pub own_name: Option<String>,
     #[serde(default)]
     pub org: String,
@@ -305,7 +307,7 @@ rx!(kor_word_rx, r"[가-힣ㆍ·]+");
 rx!(amend_text_rx, r"다음과\s*같이\s*개정한다|일부개정|전부개정");
 rx!(amend_tail_rx, r"일부개정법률\s*\z|개정법률\s*\z");
 rx!(ext_law_rx, r"(?:(?:^|[^가-힣])[가-힣ㆍ·]{2,}(?:법|법률|령|규칙|규정|의정서|협약|협정|헌장|정관|세칙|지침|요령)|(?:^|[^가-힣])(?:학칙|강령))\s*\z");
-rx!(self_doc_tail_rx, r"(?:^|[^가-힣])이\s*(?:법|영|규칙|조례|요령|지침|규정|세칙|강령|학칙)\s*\z");
+rx!(self_doc_tail_rx, r"(?:^|[^가-힣])(?:이|본)\s*(?:법|영|규칙|조례|요령|지침|규정|세칙|강령|학칙|협약|협정|조약|의정서|규약|헌장|약정)(?:의)?\s*\z");
 rx!(alias_paren_tail_rx, r"\s*\(\s*이하[^)]{0,40}\)\s*(?:중\s*)?\z");
 rx!(frag_tok_rx, r"본문|단서|전단|후단|각\s?호\s?외의\s?부분|\s*\([^)]{0,80}\)");
 rx!(sent_da_split_rx, r"다\.\s");
@@ -342,6 +344,13 @@ rx!(alias_def_rx, r#"「([^」]{1,80})」\s*(?:\([^)]{0,30}\)\s*)?\(\s*이하\s*
 rx!(addenda_before_rx, r"부칙\s*(?:\([^)]{0,40}\)\s*)?\z");
 rx!(list_gap_rx, r"^\s*(?:(?:및|또는|·|ㆍ|,|부터|까지|에서|내지|와|과|이나|나|그리고)\s*){0,6}\z");
 rx!(not_rel_before_rx, r"(?:같은\s?표|비고|전조|전항|전호|별표\s*\d+(?:의\d+)?|부칙|별지|별표|서식|법률|령|규칙|고시|훈령|예규|조례|공고|지침|규정|결정|사건|등록|허가|면허|번호)\s*\z");
+rx!(broken_name_rx, r"(?:법|법률|령|규칙|규정|조례)\s*[?？」｣』\u{fffd}]+\s*\z");
+rx!(treaty_kind_rx, r"협약|협정|조약|의정서|규약|헌장|약정");
+rx!(this_treaty_tail_rx, r"(?:이|본)\s?(협약|협정|조약|의정서|규약|헌장|약정)(?:의)?\s*\z");
+rx!(other_treaty_tail_rx, r"(?:협약|협정|조약|의정서|규약|헌장|규정|규칙|부속서|결의|선언)(?:\s*[0-9가-힣A-Z]{1,3})?(?:의)?\s*\z");
+rx!(old_before_rx, r"(?:종전|개정\s?전)(?:의|에)?\s*\z");
+rx!(old_after_rx, r"^[^.()]{0,20}\([^)]{0,80}(?:개정|폐지|삭제)(?:되|하)?기?\s?전");
+rx!(garbled_branch_rx, r"의\s?\d+\z");
 // ANNEX_A/B 의 앞 `(?<![가-힣])` 도 cite 와 같은 방법으로 옮긴다
 rx!(annex_a_rx, r"별표\s*(\d+)(?:\s*의\s*(\d+))?");
 rx!(annex_b_rx, r"별지\s*제\s*(\d+)\s*호(?:\s*의\s*(\d+))?\s*서식");
@@ -699,6 +708,10 @@ impl<'a> PIntRef<'a> {
 // ------------------------------------------------------------ 출력 레코드
 
 pub enum Extra {
+    Explicit,
+    Doubt(&'static str),
+    Bare,
+    SameLaw,
     Alts(Vec<String>),
     Amb(&'static str),
     Relative,
@@ -802,6 +815,10 @@ pub fn write_ref(out: &mut String, lid: &str, lname: &str, r: &Ref) {
     }
     for e in &r.extra {
         match e {
+            Extra::Explicit => out.push_str(", \"explicit\": true"),
+            Extra::Doubt(s) => kv_str(out, "doubt", s),
+            Extra::Bare => out.push_str(", \"bare\": true"),
+            Extra::SameLaw => out.push_str(", \"same_law\": true"),
             Extra::Alts(v) => {
                 out.push_str(", \"alts\": [");
                 for (k, s) in v.iter().enumerate() {
@@ -876,9 +893,67 @@ fn truthy(s: &Option<String>) -> bool {
     s.as_ref().map_or(false, |x| !x.is_empty())
 }
 
+/// 조약 본문에서 `이 협약 제5조`·`본 협정 제3조`의 조약 종류 추출 (`(?<![가-힣])` 수동 검사).
+fn this_treaty_before<'a>(t: &'a T<'a>, pos: usize) -> Option<&'a str> {
+    let lo = pos.saturating_sub(14);
+    let win = t.sl(lo, pos);
+    let caps = this_treaty_tail_rx().captures(win)?;
+    let m0 = caps.get(0).unwrap();
+    let abs_start = t.ci(t.byte(lo) + m0.start());
+    if abs_start > 0 && t.sl(abs_start - 1, abs_start).chars().next().is_some_and(is_hangul) {
+        return None;
+    }
+    caps.get(1).map(|m| m.as_str())
+}
+
+/// 조약 본문에서 타 조약 인용(`헌장 제3조`, `빈 협약 제5조`) 여부 (`(?<!이 )(?<!이)(?<!본 )(?<!본)` 수동 검사).
+fn is_other_treaty_before(t: &T<'_>, pos: usize) -> bool {
+    let lo = pos.saturating_sub(32);
+    let win = t.sl(lo, pos);
+    let Some(m0) = other_treaty_tail_rx().find(win) else {
+        return false;
+    };
+    let abs_start = t.ci(t.byte(lo) + m0.start());
+    let prev1 = if abs_start >= 1 { t.sl(abs_start - 1, abs_start) } else { "" };
+    if prev1 == "이" || prev1 == "본" {
+        return false;
+    }
+    let prev2 = if abs_start >= 2 { t.sl(abs_start - 2, abs_start) } else { "" };
+    if prev2 == "이 " || prev2 == "본 " {
+        return false;
+    }
+    true
+}
+
+/// 별표·서식 본문의 인용 하나를 현행 조로 단정할 수 없는 까닭 (`kdocs.annex_doubt`).
+fn annex_doubt(t: &T<'_>, text: &str, start: usize, end: usize, has_rel: bool) -> Option<&'static str> {
+    if old_before_rx().is_match(t.sl(start.saturating_sub(12), start))
+        || old_after_rx().is_match(t.sl(end, end + 110))
+    {
+        return Some("oldVersion");
+    }
+    if t.sl(end, end + 1).starts_with('항') && garbled_branch_rx().is_match(t.sl(start, end)) {
+        return Some("garbled");
+    }
+    if has_rel {
+        let cite_head = t.sl(start, end).trim_start();
+        if cite_head.starts_with("같은") || cite_head.starts_with('동') {
+            let prefix = &text[..t.byte(start)];
+            if let Some(q) = prefix.rfind('「') {
+                let seg = &prefix[q..];
+                if seg.matches(')').count() > seg.matches('(').count() {
+                    return Some("sameLaw");
+                }
+            }
+        }
+    }
+    None
+}
+
 struct Mk<'a> {
     ctx: &'a Ctx,
     lid: &'a str,
+    doc: &'a str,
     own: String,
     own_override: bool,
     src_org: &'a str,
@@ -891,12 +966,18 @@ impl<'a> Mk<'a> {
         if item / 1000 > 300 || para > 100 || art / 1000 > 2000 {
             return None;
         }
-        // `own_override` 가 켜진 보조 문서(별표·신구법·삼단비교·연계조문 등)는
-        // 자기 자신(`self.lid`)이 아닌 컨텍스트 속 원 법령으로 연결한다.
+        // `own_override` 가 켜진 보조 문서(별표·신구법·삼단비교·연계조문 및 결정례 own_name="")는
+        // 자기 자신(`self.lid`)이 아닌 컨텍스트 속 원 법령(빈 이름이면 None)으로 연결한다.
         let dst = if target == self.own && !self.own_override {
             Some(self.lid.to_string())
         } else {
             self.ctx.lookup_law_for(target, self.src_org).cloned()
+        };
+        // 조약의 '가.'(목 자리)는 항 바로 아래의 호 자리로 옮긴다 (`klawc.py:576`).
+        let (dst_item, dst_mok) = if self.doc == "trty" && mok != 0 && item == 0 {
+            (mok * 1000, 0)
+        } else {
+            (item, mok)
         };
         self.refs.push(Ref {
             src_art: code.clone(),
@@ -905,8 +986,8 @@ impl<'a> Mk<'a> {
             dst_name: target.to_string(),
             dst_art: art,
             dst_para: para,
-            dst_item: item,
-            dst_mok: mok,
+            dst_item,
+            dst_mok,
             quote: t.sl(m0.saturating_sub(30), m1 + 30).to_string(),
             dst,
             extra: Vec::new(),
@@ -917,13 +998,26 @@ impl<'a> Mk<'a> {
 
 /// `_resolve_one_law(l)`
 pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
-    let doc_own_raw = l.own_name.as_deref().filter(|s| !s.is_empty());
-    let doc_own = norm(doc_own_raw.unwrap_or(&l.name));
-    let doc_override = doc_own_raw.is_some();
-    let doc_par = parent_names(doc_own_raw.unwrap_or(&l.name));
+    let doc = l.doc.as_str();
+    let is_case = klaw_xml::kdocs::is_case_kind(doc);
+    let is_annex = klaw_xml::kdocs::is_annex_kind(doc);
+    let doc_override = l.own_name.is_some();
+    let doc_own_src = l.own_name.as_deref().unwrap_or(&l.name);
+    let doc_own = norm(doc_own_src);
+    let doc_par = parent_names(doc_own_src);
+    let own_treaty: String = if doc == "trty" {
+        treaty_kind_rx()
+            .find_iter(&l.name)
+            .last()
+            .map(|m| m.as_str().to_string())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let mut mk = Mk {
         ctx,
         lid: &l.id,
+        doc,
         own: doc_own.clone(),
         own_override: doc_override,
         src_org: &l.org,
@@ -991,6 +1085,7 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
         let t0: std::cell::OnceCell<T> = std::cell::OnceCell::new();
         let text: &str = &text_s;
         let mut spans: Vec<Anchor> = Vec::new();
+        let mut bare_spans: HashSet<(usize, usize)> = HashSet::new();
         let mut prev_end: Option<usize> = None;
         let mut prev_target: Option<String> = None;
         let mut prev_ref: Option<usize> = None;
@@ -1126,6 +1221,16 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                     prev_end = Some(m_end);
                     continue;
                 }
+            } else if !doc.is_empty() && broken_name_rx().is_match(t.sl(m_start.saturating_sub(12), m_start)) {
+                spans.push(none_span(m_start, m_end));
+                prev_end = Some(m_end);
+                prev_target = None;
+                continue;
+            } else if doc == "trty" && is_other_treaty_before(&t, m_start) {
+                spans.push(none_span(m_start, m_end));
+                prev_end = Some(m_end);
+                prev_target = None;
+                continue;
             } else {
                 target = Some(own.clone());
                 defaulted = true;
@@ -1141,6 +1246,23 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                 prev_end = None;
                 continue;
             };
+            if doc == "trty" && !own_treaty.is_empty() && this_treaty_before(&t, m_start) == Some(own_treaty.as_str()) {
+                mk.refs[ri].extra.push(Extra::Explicit);
+            }
+            if is_annex {
+                if let Some(why) = annex_doubt(&t, text, m_start, m_end, rel.is_some()) {
+                    mk.refs[ri].extra.push(Extra::Doubt(why));
+                }
+                let prev_is_bare = prev_ref.is_some_and(|pr| mk.refs[pr].extra.iter().any(|e| matches!(e, Extra::Bare)));
+                let has_explicit_target = lawname.is_some() || truthy(&bare) || truthy(&rel_paren) || rel.is_some();
+                if pno.v != 0 && (defaulted || (prev_is_bare && !has_explicit_target)) {
+                    mk.refs[ri].extra.push(Extra::Bare);
+                    bare_spans.insert((m_start, m_end));
+                }
+            }
+            if !doc.is_empty() && rel.is_some_and(|r| norm(r).starts_with("같은")) {
+                mk.refs[ri].extra.push(Extra::SameLaw);
+            }
             if defaulted {
                 let alts = alt_laws(&t, m_start, &named, &own);
                 mk.refs[ri].extra.push(Extra::Alts(alts));
@@ -1161,7 +1283,7 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                 let h = &text[..t.byte(m_start)];
                 h.matches('(').count() > h.matches(')').count()
             };
-            let is_jun = truthy(&mk.refs[ri].dst) && tail_jun.contains("준용") && !in_paren && junyong_obj_rx().is_match(tail_jun);
+            let is_jun = !is_case && truthy(&mk.refs[ri].dst) && tail_jun.contains("준용") && !in_paren && junyong_obj_rx().is_match(tail_jun);
             let subs = if is_jun { parse_subs(t0.get_or_init(|| T::new(text0)).sl(m_end, m_end + 400)) } else { vec![] };
             if is_jun {
                 mk.refs[ri].extra.push(Extra::Subs(subs.clone()));
@@ -1287,6 +1409,12 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
             let mok = mkc.map_or(0, |k| relpi::GANADA.chars().position(|g| g == mc[k]).unwrap() as i64 + 1);
             if let Some(r) = mk.mkref(code, pno, ino, &t, m_start, m_end, &tg, art, para, item, mok) {
                 mk.refs[r].extra.push(Extra::Relative);
+                if let Some(p) = prev {
+                    let an = &anchors[p];
+                    if bare_spans.contains(&(an.s, an.e)) {
+                        mk.refs[r].extra.push(Extra::Bare);
+                    }
+                }
             }
             anchors.push(Anchor {
                 s: m_start,
@@ -1297,8 +1425,8 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                 unit: if m.p.is_some() && m.i.is_none() { b'p' } else { b'i' },
             });
         }
-        // 앞거르기: DELEG 는 '정' 과 (령|조례|규칙) 이 있어야 맞는다
-        let may_deleg = text0.contains('정') && (text0.contains('령') || text0.contains("조례") || text0.contains("규칙"));
+        // 앞거르기: 결정례(CASE)는 위임 추출 대상이 아니며, DELEG 는 '정' 과 (령|조례|규칙) 이 있어야 맞는다
+        let may_deleg = !is_case && text0.contains('정') && (text0.contains('령') || text0.contains("조례") || text0.contains("규칙"));
         for dm in deleg_rx().captures_iter(if may_deleg { text0 } else { "" }) {
             let t0 = t0.get_or_init(|| T::new(text0));
             let g0 = dm.get(0).unwrap();
@@ -1519,6 +1647,7 @@ mod tests {
         let doc = Law {
             id: "THDCMP_1".into(),
             name: "테스트법 삼단비교".into(),
+            doc: String::new(),
             own_name: Some("테스트법".into()),
             org: String::new(),
             context: false,
@@ -1595,6 +1724,7 @@ mod tests {
         let composite = Law {
             id: "LSTRM_1".into(),
             name: "연계조문".into(),
+            doc: String::new(),
             own_name: None,
             org: String::new(),
             context: false,
@@ -1632,5 +1762,115 @@ mod tests {
         assert_eq!(out2.refs[1].dst.as_deref(), Some("LAW_A"));
         // 을법 조문에서는 갑법의 약칭("기준법")이 누수되어 LAW_A 로 오연결되지 않고, 본문 인용만 을법(LAW_B)으로 해소된다.
         assert_eq!(out2.refs[2].dst.as_deref(), Some("LAW_B"));
+    }
+
+    #[test]
+    fn kdocs_resolve_rules_cover_trty_explicit_case_isolation_and_annex_bare() {
+        let mut ctx = Ctx::default();
+        ctx.add(&LawHead {
+            id: "LAW1".into(),
+            kind: "법률".into(),
+            name: "갑법".into(),
+            org: String::new(),
+            context: true,
+            articles: vec![ArtHead { code: PInt::small(1000), deleted: false }],
+        });
+        ctx.add(&LawHead {
+            id: "DEC1".into(),
+            kind: "대통령령".into(),
+            name: "갑법 시행령".into(),
+            org: String::new(),
+            context: true,
+            articles: vec![ArtHead { code: PInt::small(8000), deleted: false }],
+        });
+        ctx.finish();
+
+        // 1) 조약(trty): '이 협정 제5조 가목' → explicit:true 및 mok->dst_item(1000) 보정, '빈 협약 제9조' 스킵, 독립절 '제2조'는 explicit 없음
+        let trty = Law {
+            id: "TRTY1".into(),
+            name: "대한민국과 갑국 간의 항공협정".into(),
+            doc: "trty".into(),
+            own_name: None,
+            org: String::new(),
+            context: false,
+            annex_known: false,
+            articles: vec![Art {
+                code: PInt::small(1000),
+                text: String::new(),
+                deleted: false,
+                paras: vec![Para {
+                    no: PInt::small(1),
+                    text: "이 협정 제5조 가목과 이 협약 제90조를 보며, 빈 협약 제9조를 참고하되 제2조를 적용한다.".into(),
+                    deleted: false,
+                    items: vec![],
+                }],
+                own_name: None,
+            }],
+        };
+        let tout = resolve_one(&trty, &ctx);
+        assert_eq!(tout.refs.len(), 3);
+        assert!(tout.refs[0].extra.iter().any(|e| matches!(e, Extra::Explicit)));
+        assert_eq!((tout.refs[0].dst_art, tout.refs[0].dst_item, tout.refs[0].dst_mok), (5000, 1000, 0));
+        assert!(!tout.refs[1].extra.iter().any(|e| matches!(e, Extra::Explicit)));
+        assert!(!tout.refs[2].extra.iter().any(|e| matches!(e, Extra::Explicit)));
+
+        // 2) 결정례(Case): own_name=Some("") 이면 단독 '제3조'·'이 법 제5조'가 자기 문서로 연결되지 않고, 준용·위임도 추출하지 않으며 '같은 법'에 same_law 부여
+        let case_doc = Law {
+            id: "PREC99".into(),
+            name: "판례 2025다1".into(),
+            doc: "prec".into(),
+            own_name: Some(String::new()),
+            org: String::new(),
+            context: false,
+            annex_known: false,
+            articles: vec![Art {
+                code: PInt::small(200_000_000),
+                text: String::new(),
+                deleted: false,
+                paras: vec![Para {
+                    no: PInt::small(1),
+                    text: "제3조와 이 법 제5조는 불명이고, 「갑법」 제1조 및 같은 법 제2조를 준용한다. 대통령령으로 정한다.".into(),
+                    deleted: false,
+                    items: vec![],
+                }],
+                own_name: None,
+            }],
+        };
+        let cout = resolve_one(&case_doc, &ctx);
+        assert_eq!(cout.refs[0].dst, None);
+        assert_eq!(cout.refs[1].dst, None);
+        assert_eq!(cout.refs[2].dst.as_deref(), Some("LAW1"));
+        assert!(cout.refs[3].extra.iter().any(|e| matches!(e, Extra::SameLaw)));
+        assert!(cout.junyong.is_empty());
+        assert!(cout.deleg.is_empty());
+
+        // 3) 별표(Annex): 제목(pno=0) '(제8조 관련)'은 모법(DEC1) 연결 & bare 아님, 본문(pno=1) '법 제1조'는 parent_names(own_name)으로 LAW1 연결, 단독 '제6조'는 bare:true
+        let annex = Law {
+            id: "BYL1".into(),
+            name: "갑법 시행령 별표·서식".into(),
+            doc: "licbyl".into(),
+            own_name: Some("갑법 시행령".into()),
+            org: String::new(),
+            context: false,
+            annex_known: false,
+            articles: vec![Art {
+                code: PInt::small(600_000_001),
+                text: "[별표 1] 기준표(제8조 관련)".into(),
+                deleted: false,
+                paras: vec![Para {
+                    no: PInt::small(1),
+                    text: "법 제1조에 따르되 제6조 및 제2항을 참고한다.".into(),
+                    deleted: false,
+                    items: vec![],
+                }],
+                own_name: None,
+            }],
+        };
+        let aout = resolve_one(&annex, &ctx);
+        assert_eq!(aout.refs[0].dst.as_deref(), Some("DEC1"));
+        assert!(!aout.refs[0].extra.iter().any(|e| matches!(e, Extra::Bare)));
+        assert_eq!(aout.refs[1].dst.as_deref(), Some("LAW1"));
+        assert!(aout.refs[2].extra.iter().any(|e| matches!(e, Extra::Bare)));
+        assert!(aout.refs[3].extra.iter().any(|e| matches!(e, Extra::Bare)));
     }
 }

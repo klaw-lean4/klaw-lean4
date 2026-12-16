@@ -243,15 +243,20 @@ pub fn law_ctx(l: &Value, chains: Option<&serde_json::Map<String, Value>>, ord_d
             Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
             _ => None,
         };
-        let fams = match l.get("fams") {
-            Some(Value::Array(a)) if !a.is_empty() => {
-                let mut v = Vec::with_capacity(a.len());
-                for x in a {
-                    v.push(as_s(x)?.to_string());
+        let fams = if klaw_xml::kdocs::is_case_kind(&doc) {
+            // 결정례(Case 60종)는 개별 사건 처분이므로 인용 법령 이름으로 타 사건끼리 한 fam 에 묶지 않는다 (#493, Discussions #487).
+            None
+        } else {
+            match l.get("fams") {
+                Some(Value::Array(a)) if !a.is_empty() => {
+                    let mut v = Vec::with_capacity(a.len());
+                    for x in a {
+                        v.push(as_s(x)?.to_string());
+                    }
+                    Some(v)
                 }
-                Some(v)
+                _ => None,
             }
-            _ => None,
         };
         return Ok(Ctx { fam, level, skip_arts: HashSet::new(), chain: None, expired: vec![], doc, case_atom, fams, ord_deleg: None });
     }
@@ -975,27 +980,29 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
                 } else {
                     Some(sorted_set(args.iter().filter(|a| !a.is_empty()).map(|a| x.qqual_num.sub(&unref(a, &refs_r), "#")).collect()))
                 };
-                if let Some(qq) = &qqual {
-                    let (ivs, dr) = quantities_ex(text)?;
-                    dropped += dr;
-                    if !ivs.is_empty() {
-                        let mut cl: Vec<(String, bool)> = conds_raw.iter().map(|c| cond_atom(&unref(c, &refs_r))).collect();
-                        cl.extend(case_conds.iter().cloned());
-                        cl.sort();
-                        for (kind, iv) in ivs {
-                            let mut o = base.clone();
-                            o.insert("subj".into(), s(&qsubj));
-                            o.insert("mod".into(), md.cloned().unwrap_or(Value::Null));
-                            o.insert("kind".into(), s(kind));
-                            o.insert("defin".into(), Value::Bool(defin));
-                            o.insert("anaph".into(), Value::Bool(anaph));
-                            o.insert("qqual".into(), str_arr(qq));
-                            o.insert("conds".into(), lits_json(&cl));
-                            o.insert("lo".into(), frac_json(&iv.lo)?);
-                            o.insert("hi".into(), match &iv.hi { None => Value::Null, Some(h) => frac_json(h)? });
-                            o.insert("lo_open".into(), Value::Bool(iv.lo_o));
-                            o.insert("hi_open".into(), Value::Bool(iv.hi_o));
-                            qtys.push(Value::Object(o));
+                if !klaw_xml::kdocs::is_case_kind(&ctx.doc) {
+                    if let Some(qq) = &qqual {
+                        let (ivs, dr) = quantities_ex(text)?;
+                        dropped += dr;
+                        if !ivs.is_empty() {
+                            let mut cl: Vec<(String, bool)> = conds_raw.iter().map(|c| cond_atom(&unref(c, &refs_r))).collect();
+                            cl.extend(case_conds.iter().cloned());
+                            cl.sort();
+                            for (kind, iv) in ivs {
+                                let mut o = base.clone();
+                                o.insert("subj".into(), s(&qsubj));
+                                o.insert("mod".into(), md.cloned().unwrap_or(Value::Null));
+                                o.insert("kind".into(), s(kind));
+                                o.insert("defin".into(), Value::Bool(defin));
+                                o.insert("anaph".into(), Value::Bool(anaph));
+                                o.insert("qqual".into(), str_arr(qq));
+                                o.insert("conds".into(), lits_json(&cl));
+                                o.insert("lo".into(), frac_json(&iv.lo)?);
+                                o.insert("hi".into(), match &iv.hi { None => Value::Null, Some(h) => frac_json(h)? });
+                                o.insert("lo_open".into(), Value::Bool(iv.lo_o));
+                                o.insert("hi_open".into(), Value::Bool(iv.hi_o));
+                                qtys.push(Value::Object(o));
+                            }
                         }
                     }
                 }

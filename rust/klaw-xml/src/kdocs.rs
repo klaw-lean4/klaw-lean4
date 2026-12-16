@@ -646,14 +646,34 @@ pub fn jumun(text: &str) -> String {
     rest[..end.start()].trim().to_string()
 }
 
-/// 8자리 날짜(`YYYYMMDD`) 추출. `2022.8.29.` 등 한 자리 월·일과 전각 숫자도 정규화한다.
+fn valid_ymd(y: u32, m: u32, d: u32) -> bool {
+    if !(1900..=2200).contains(&y) || !(1..=12).contains(&m) || d == 0 {
+        return false;
+    }
+    let max_d = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    };
+    d <= max_d
+}
+
+/// 8자리 날짜(`YYYYMMDD`) 추출. `2022.8.29.` 등 한 자리 월·일과 전각 숫자도 정규화하며,
+/// `2023.0.0.`·`20230230` 같은 달력 불능 날짜는 빈 문자열로 걸러낸다 (#493).
 fn doc_date(raw: &str) -> String {
     let ascii_norm: String = raw
         .trim()
         .chars()
         .map(|c| {
             crate::py::decimal_value(c)
-                .map(|d| char::from(b'0' + d as u8))
+                .and_then(|d| char::from_digit(d, 10))
                 .unwrap_or(c)
         })
         .collect();
@@ -662,16 +682,21 @@ fn doc_date(raw: &str) -> String {
         let y: u32 = c[1].parse().unwrap_or(0);
         let m: u32 = c[2].parse().unwrap_or(0);
         let d: u32 = c[3].parse().unwrap_or(0);
-        if (1900..=2200).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d) {
+        if valid_ymd(y, m, d) {
             return format!("{y:04}{m:02}{d:02}");
         }
+        return String::new();
     }
     let digits: String = t.chars().filter(|c| c.is_ascii_digit()).collect();
     if digits.len() >= 8 {
-        digits[..8].to_string()
-    } else {
-        String::new()
+        let y: u32 = digits[0..4].parse().unwrap_or(0);
+        let m: u32 = digits[4..6].parse().unwrap_or(0);
+        let d: u32 = digits[6..8].parse().unwrap_or(0);
+        if valid_ymd(y, m, d) {
+            return digits[..8].to_string();
+        }
     }
+    String::new()
 }
 
 /// 법령명 정규화 가족 키 (`ksemcheck.family_key`와 동일).
@@ -856,6 +881,7 @@ fn base_doc_law(path: &str, sha256: String, doc: &str) -> Law {
         context: false,
         doc: Some(doc.to_string()),
         doc_date: None,
+        reg_date: None,
         old_version: None,
         own_name: None,
         level: None,
@@ -1066,9 +1092,23 @@ fn parse_case(kind: &str, root: Node, path: &str, sha: String) -> Option<Law> {
         .into_iter()
         .collect();
 
+    if arts.is_empty() {
+        *st.entry("emptyBody".to_string()).or_insert(0) += 1;
+    }
     let combined = format!("{said}\n{refs}");
     let old_ver = rx().old_ver.is_match(&combined);
     let dt = doc_date(&first_any_tag_joined(root, spec.date_tags));
+    let reg_dt = if dt.is_empty() && kind.ends_with("CgmExpc") {
+        let rd = doc_date(&first_any_tag_joined(root, &["등록일시", "등록일자"]));
+        if !rd.is_empty() {
+            *st.entry("regDateFallback".to_string()).or_insert(0) += 1;
+            Some(rd)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let org = spec
         .org_tag
         .map(|t| first_tag_text(root, t))
@@ -1083,6 +1123,7 @@ fn parse_case(kind: &str, root: Node, path: &str, sha: String) -> Option<Law> {
     law.org = org;
     law.articles = arts;
     law.doc_date = Some(dt);
+    law.reg_date = reg_dt;
     law.old_version = Some(old_ver);
     law.own_name = Some(String::new());
     law.level = Some(CASE_LEVEL);

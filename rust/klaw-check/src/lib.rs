@@ -253,6 +253,8 @@ pub struct LawIn {
     doc: Value,
     #[serde(default = "empty_str")]
     doc_date: Value,
+    #[serde(default = "empty_str")]
+    reg_date: Value,
     #[serde(default = "false_v")]
     old_version: Value,
 }
@@ -317,6 +319,7 @@ pub struct Law {
     base_date: String,
     doc: Option<String>,
     doc_date: String,
+    reg_date: String,
     old_version: bool,
     eff_digits: String,
 }
@@ -504,6 +507,7 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
     };
     let doc = l.doc.as_str().map(|s| s.to_string());
     let doc_date = digits_only(text_of(&l.doc_date)?);
+    let reg_date = digits_only(text_of(&l.reg_date)?);
     let old_version = truthy(&l.old_version);
     let eff_digits = digits_only(text_of(&l.effective)?);
     let periods = if truthy(&l.context) || !truthy(&l.eff_clause) {
@@ -523,6 +527,7 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
         base_date: text_of(&l.base_date)?.to_string(),
         doc,
         doc_date,
+        reg_date,
         old_version,
         eff_digits,
         id: l.id,
@@ -1021,6 +1026,18 @@ impl Checker {
             if !r.get("explicit").is_some_and(truthy) {
                 return Some("otherTreaty".into());
             }
+            let mut nums: Vec<i64> = src
+                .arts
+                .iter()
+                .filter(|(_, arr)| arr.iter().any(|a| !a.deleted))
+                .filter_map(|(c, _)| c.small().map(|v| v / 1000))
+                .filter(|&n| n > 0)
+                .collect();
+            nums.sort_unstable();
+            nums.dedup();
+            if nums.iter().enumerate().any(|(i, &n)| n != (i as i64) + 1) {
+                return Some("gappedArticles".into());
+            }
             if w.para.nz() || w.item.nz() || w.mok.nz() {
                 return Some("paraStyle".into());
             }
@@ -1192,8 +1209,34 @@ impl Checker {
             }
             Some(mut f) => {
                 if let Some(why) = self.doc_unverifiable(r, di, &w) {
-                    r.insert("status".into(), s("unverifiable"));
-                    r.insert("status_note".into(), s(&why));
+                    let reg_signal = (why == "versionUnknown").then(|| {
+                        let sid = r.get("src")?.as_str()?;
+                        let &si = self.byid.get(sid)?;
+                        let src = &self.laws[si];
+                        let dst = &self.laws[di];
+                        let k = src.doc.as_deref()?;
+                        (klaw_xml::kdocs::is_case_kind(k)
+                            && src.doc_date.len() != 8
+                            && src.reg_date.len() == 8
+                            && dst.eff_digits.len() == 8
+                            && src.reg_date >= dst.eff_digits)
+                            .then(|| src.reg_date.clone())
+                    }).flatten();
+                    if let Some(rd) = reg_signal {
+                        f.insert("grade".into(), s("M"));
+                        f.insert("doubt".into(), s("regDate"));
+                        let msg = f.get("msg").and_then(|m| m.as_str()).unwrap_or("").to_string();
+                        f.insert(
+                            "msg".into(),
+                            s(&format!("{msg} (회신일 미상·등록일시 {rd} 기준 기계적 신호)")),
+                        );
+                        r.insert("status".into(), s("fault"));
+                        r.insert("status_note".into(), s("regDate"));
+                        out.fault = Some(f);
+                    } else {
+                        r.insert("status".into(), s("unverifiable"));
+                        r.insert("status_note".into(), s(&why));
+                    }
                 } else {
                     r.insert("status".into(), s("fault"));
                     self.date_adjust(&mut f)?;
@@ -1999,6 +2042,7 @@ mod tests {
             base_date: String::new(),
             doc: doc.map(str::to_string),
             doc_date: doc_date.into(),
+            reg_date: String::new(),
             old_version,
             eff_digits: eff.into(),
         };
@@ -2064,6 +2108,7 @@ mod tests {
             base_date: String::new(),
             doc: None,
             doc_date: String::new(),
+            reg_date: String::new(),
             old_version: false,
             eff_digits: String::new(),
         };
