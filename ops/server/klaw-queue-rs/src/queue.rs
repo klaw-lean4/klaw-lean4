@@ -2,15 +2,20 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::json::{self, obj, Value};
+use crate::logtail::{
+    read_tail_file, tail_file, write_tail_file, TailRing, DEFAULT_MAX_LINE_CHARS,
+    DEFAULT_TAIL_LINES,
+};
 use crate::scheduler::{
     compute_memory_high, cpu_lease, estimate, evaluate_psi, fits_budget, floor_mem,
     is_exclusive_name, is_heavy_cmd, is_heavy_name, job_key, lease, next_slots_gradient,
@@ -211,6 +216,7 @@ impl Queue {
             let _ = fs::remove_file(path);
             if path.extension().and_then(|s| s.to_str()) == Some("json") {
                 let _ = fs::remove_file(path.with_extension("grant"));
+                let _ = fs::remove_file(path.with_extension("log"));
             }
             return None;
         }
@@ -885,6 +891,8 @@ pub fn print_status(q: &Queue, as_json: bool) -> i32 {
                 let slack = res_mem.saturating_sub(used.saturating_add(512 * 1024 * 1024));
                 reclaimable_mem = reclaimable_mem.saturating_add(slack);
                 let frozen = cg.as_ref().map(|u| u.frozen).unwrap_or(false);
+                let id_str = r.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                let log_tail = load_running_log_tail(q, id_str, r, DEFAULT_TAIL_LINES);
                 obj(vec![
                     ("id", r.get("id").cloned().unwrap_or(Value::Null)),
                     ("name", r.get("name").cloned().unwrap_or(Value::Str("?".into()))),
@@ -899,6 +907,11 @@ pub fn print_status(q: &Queue, as_json: bool) -> i32 {
                     ("claim", r.get("claim").cloned().unwrap_or(Value::Null)),
                     ("min_mem", r.get("min_mem").cloned().unwrap_or(Value::Null)),
                     ("frozen", Value::Bool(frozen)),
+                    ("log", r.get("log").cloned().unwrap_or(Value::Null)),
+                    (
+                        "log_tail",
+                        Value::Arr(log_tail.into_iter().map(Value::Str).collect()),
+                    ),
                 ])
             })
             .collect();
@@ -1038,6 +1051,10 @@ pub fn print_status(q: &Queue, as_json: bool) -> i32 {
             "사용 중: {}{} {} (pid {}, 레인 {}, {} {:.0}G·{:.1}코어{}, 사용 {:.1}G{})",
             badge, user, name, pid, lane, kind, res_mem, res_cpu, min_str, used, claim_str
         );
+        let id_str = r.get("id").and_then(|x| x.as_str()).unwrap_or("");
+        if let Some(last) = load_running_log_tail(q, id_str, r, 1).pop() {
+            println!("  최근 로그: {}", last);
+        }
     }
     if !run.is_empty() && (slot_auto || slot_n < 1_000_000) {
         println!(
@@ -1266,7 +1283,7 @@ impl Queue {
         })
     }
 
-    pub fn write_done(&self, info: &Value, rc: i32, dur: f64) {
+    pub fn write_done(&self, info: &Value, rc: i32, dur: f64, last_log: Option<&str>) {
         let id = info.get("id").and_then(|x| x.as_str()).unwrap_or("");
         let name = info.get("name").and_then(|x| x.as_str()).unwrap_or("");
         let user = info.get("user").and_then(|x| x.as_str()).unwrap_or("");
@@ -1295,6 +1312,9 @@ impl Queue {
         }
         if let Some(lp) = log_path {
             pairs.push(("log", Value::Str(lp)));
+        }
+        if let Some(ll) = last_log.filter(|s| !s.is_empty()) {
+            pairs.push(("last_log", Value::Str(ll.into())));
         }
         let body = obj(pairs).to_json_string();
         let write_atomic = |dst: PathBuf| {
@@ -1722,8 +1742,62 @@ fn ensure_user_bus(xdg_runtime_dir: &str) -> Result<(), String> {
     ))
 }
 
+fn load_running_log_tail(q: &Queue, id: &str, r: &Value, max_lines: usize) -> Vec<String> {
+    if !id.is_empty() {
+        let lines = read_tail_file(&q.rund.join(format!("{}.log", id)), max_lines);
+        if !lines.is_empty() {
+            return lines;
+        }
+    }
+    if let Some(lp) = r.get("log").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+        return tail_file(Path::new(lp), max_lines, DEFAULT_MAX_LINE_CHARS);
+    }
+    Vec::new()
+}
+
+fn spawn_tee_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    is_stderr: bool,
+    ring: Arc<Mutex<TailRing>>,
+    done_state: Arc<(Mutex<usize>, Condvar)>,
+) {
+    thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Ok(mut g) = ring.lock() {
+                        g.push_bytes(is_stderr, &buf[..n]);
+                    }
+                    let res = if is_stderr {
+                        let mut err = io::stderr().lock();
+                        err.write_all(&buf[..n]).and_then(|_| err.flush())
+                    } else {
+                        let mut out = io::stdout().lock();
+                        out.write_all(&buf[..n]).and_then(|_| out.flush())
+                    };
+                    if let Err(e) = res {
+                        if e.kind() == ErrorKind::BrokenPipe {
+                            break;
+                        }
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let (lock, cvar) = &*done_state;
+        if let Ok(mut rem) = lock.lock() {
+            *rem = rem.saturating_sub(1);
+            cvar.notify_all();
+        }
+    });
+}
+
 // ---------- 실행 루프 (cgroup v2 실시간 모니터링 + MLFQ + 동적 재분배) ----------
 
+#[allow(clippy::too_many_arguments)]
 pub fn execute(
     q: &Queue,
     lockf: Option<File>,
@@ -1733,6 +1807,7 @@ pub fn execute(
     mut preempt: PreemptGuard,
     notify: bool,
     notify_url: Option<&str>,
+    capture_log: bool,
 ) -> i32 {
     if std::env::var("XDG_RUNTIME_DIR").map(|s| s.is_empty()).unwrap_or(true) {
         std::env::set_var("XDG_RUNTIME_DIR", format!("/run/user/{}", current_uid()));
@@ -1750,6 +1825,18 @@ pub fn execute(
         .get("min_mem")
         .and_then(|x| x.as_u64())
         .map(|_| q.rund.join(format!("{}.grant", id)));
+    let log_tail_path = q.rund.join(format!("{}.log", id));
+    let ext_log_path = info
+        .get("log")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("KLAW_QUEUE_LOG")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        });
 
     let use_systemd = match ensure_user_bus(&xdg) {
         Ok(()) => user_systemd_available(),
@@ -1836,6 +1923,9 @@ pub fn execute(
     if let Some(ref gp) = grant_path {
         child_cmd.env("KLAW_GRANT", gp);
     }
+    if capture_log {
+        child_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    }
 
     let mut child = match child_cmd.spawn() {
         Ok(c) => c,
@@ -1843,12 +1933,33 @@ pub fn execute(
             eprintln!("klaw-queue: 실행 실패: {}", e);
             preempt.thaw_all();
             let _ = fs::remove_file(q.rund.join(format!("{}.json", id)));
+            let _ = fs::remove_file(&log_tail_path);
             if let Some(ref gp) = grant_path {
                 let _ = fs::remove_file(gp);
             }
             return 127;
         }
     };
+
+    let ring = Arc::new(Mutex::new(TailRing::new(
+        DEFAULT_TAIL_LINES,
+        DEFAULT_MAX_LINE_CHARS,
+    )));
+    let readers_done = Arc::new((Mutex::new(0usize), Condvar::new()));
+    if capture_log {
+        let out_pipe = child.stdout.take();
+        let err_pipe = child.stderr.take();
+        let n_readers = usize::from(out_pipe.is_some()) + usize::from(err_pipe.is_some());
+        if let Ok(mut rem) = readers_done.0.lock() {
+            *rem = n_readers;
+        }
+        if let Some(out) = out_pipe {
+            spawn_tee_reader(out, false, Arc::clone(&ring), Arc::clone(&readers_done));
+        }
+        if let Some(err) = err_pipe {
+            spawn_tee_reader(err, true, Arc::clone(&ring), Arc::clone(&readers_done));
+        }
+    }
 
     let child_pid = child.id();
     let head = format!("{} {}", user, name);
@@ -1874,6 +1985,8 @@ pub fn execute(
     let mut high: Option<u64> = None;
     let mut level: u32 = 0;
     let mut wrote = 0.0;
+    let mut last_log_flush = 0.0;
+    let mut last_ext_tail: Vec<String> = Vec::new();
     let mut marks: Vec<(f64, f64)> = vec![(start_ts, 0.0)];
     let mut prev_used: u64 = 0;
     let mut prev_sample_t = start_ts;
@@ -1899,6 +2012,7 @@ pub fn execute(
                 }
                 preempt.thaw_all();
                 let _ = fs::remove_file(q.rund.join(format!("{}.json", id)));
+                let _ = fs::remove_file(&log_tail_path);
                 if let Some(ref gp) = grant_path {
                     let _ = fs::remove_file(gp);
                 }
@@ -1908,6 +2022,27 @@ pub fn execute(
 
         thread::sleep(Duration::from_millis(500));
         let now = now_secs();
+
+        if now - last_log_flush >= 1.0 {
+            last_log_flush = now;
+            let (dirty_snap, saw_any) = match ring.lock() {
+                Ok(mut g) => (g.take_dirty_snapshot(), g.saw_any()),
+                Err(_) => (None, false),
+            };
+            if let Some(lines) = dirty_snap {
+                if !lines.is_empty() {
+                    write_tail_file(&log_tail_path, &lines, current_pid());
+                }
+            } else if !saw_any {
+                if let Some(ref lp) = ext_log_path {
+                    let lines = tail_file(lp, DEFAULT_TAIL_LINES, DEFAULT_MAX_LINE_CHARS);
+                    if !lines.is_empty() && lines != last_ext_tail {
+                        write_tail_file(&log_tail_path, &lines, current_pid());
+                        last_ext_tail = lines;
+                    }
+                }
+            }
+        }
 
         // MLFQ: Bypass 레인은 CPU/IO 가중치 하향 면제
         if lane != Lane::Bypass {
@@ -1999,13 +2134,44 @@ pub fn execute(
 
     preempt.thaw_all();
 
+    // 자식 종료 직후 남은 stdout/stderr 바이트가 모두 전달되도록 최대 500ms 대기
+    // (백그라운드 손자 프로세스가 FD 를 붙잡고 있어도 영구 블로킹되지 않도록 상한을 둔다)
+    if capture_log {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let (lock, cvar) = &*readers_done;
+        if let Ok(mut rem) = lock.lock() {
+            while *rem > 0 {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                match cvar.wait_timeout(rem, left) {
+                    Ok((g, _)) => rem = g,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    let final_tail = {
+        let captured = ring.lock().map(|g| g.snapshot()).unwrap_or_default();
+        if !captured.is_empty() {
+            captured
+        } else if let Some(ref lp) = ext_log_path {
+            tail_file(lp, DEFAULT_TAIL_LINES, DEFAULT_MAX_LINE_CHARS)
+        } else {
+            Vec::new()
+        }
+    };
+    let last_log = final_tail.last().cloned();
+
     let rc = status
         .code()
         .unwrap_or_else(|| status.signal().map(|s| 128 + s).unwrap_or(1));
 
     let dur_wall = ((now_secs() - start_ts).max(0.0) * 10.0).round() / 10.0;
-    if cpu_total > 0.0 {
-        let h = obj(vec![
+    if cpu_total > 0.0 || rc != 0 {
+        let mut hist_pairs = vec![
             ("key", Value::Str(job_key(&name))),
             ("name", Value::Str(name)),
             ("dur", Value::Num(dur_wall)),
@@ -2014,7 +2180,13 @@ pub fn execute(
             ("rc", Value::Int(rc as i64)),
             ("at", Value::Int(now_secs() as i64)),
             ("lane", Value::Str(lane.as_str().into())),
-        ]);
+        ];
+        if rc != 0 {
+            if let Some(ref ll) = last_log {
+                hist_pairs.push(("last_log", Value::Str(ll.clone())));
+            }
+        }
+        let h = obj(hist_pairs);
         let _g = q.mutex();
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&q.histf) {
             let _ = writeln!(f, "{}", h.to_json_string());
@@ -2024,9 +2196,10 @@ pub fn execute(
     // 결과 파일 원자적 기록 (대기자·키 캐시 깨우기) 후 실행 파일 제거 (#243)
     {
         let _g = q.mutex();
-        q.write_done(&info, rc, dur_wall);
+        q.write_done(&info, rc, dur_wall, last_log.as_deref());
         let _ = fs::remove_file(q.rund.join(format!("{}.json", id)));
     }
+    let _ = fs::remove_file(&log_tail_path);
     if let Some(ref gp) = grant_path {
         let _ = fs::remove_file(gp);
     }

@@ -1,6 +1,7 @@
 //! klaw-queue (Rust): 운영체제 전반 동적 리소스 큐 & 스케줄러 CLI.
 
 mod json;
+mod logtail;
 mod queue;
 mod scheduler;
 mod sysfs;
@@ -18,7 +19,7 @@ use crate::queue::{
 use crate::scheduler::{parse_size, Lane};
 use crate::sysfs::{install_signal_handlers, set_umask};
 
-const USAGE: &str = "쓰기: klaw-queue [--mem 36G] [--cpu N] [--name 설명] [--prio N] [--key 키] [--key-ttl 초] [--log 경로] [--notify [URL]] [--lane bypass|interactive|build|heavy|background] [--bypass] [--deadline 초] [--io-weight N] [--elastic 최소메모리] [--serial-on-heavy] [--exclusive] [--no-wait] -- 명령 [인자...] | --wait <키|번호> [--wait-timeout 초] | --status [--json] | --slots N|auto | --rebalance | --pause [이유] | --resume | --help";
+const USAGE: &str = "쓰기: klaw-queue [--mem 36G] [--cpu N] [--name 설명] [--prio N] [--key 키] [--key-ttl 초] [--log 경로] [--no-log-capture] [--notify [URL]] [--lane bypass|interactive|build|heavy|background] [--bypass] [--deadline 초] [--io-weight N] [--elastic 최소메모리] [--serial-on-heavy] [--exclusive] [--no-wait] -- 명령 [인자...] | --wait <키|번호> [--wait-timeout 초] | --status [--json] | --slots N|auto | --rebalance | --pause [이유] | --resume | --help";
 
 fn run(mut argv: Vec<String>) -> i32 {
     set_umask(0o002);
@@ -163,6 +164,10 @@ fn run(mut argv: Vec<String>) -> i32 {
     let mut opt_key: Option<String> = None;
     let mut opt_key_ttl: Option<String> = None;
     let mut opt_log: Option<String> = None;
+    let mut capture_log = conf
+        .get("QUEUE_LOG_CAPTURE")
+        .map(|s| s.trim() != "0")
+        .unwrap_or(true);
     let mut notify = false;
     let mut notify_url: Option<String> = None;
     let mut wait = true;
@@ -204,6 +209,7 @@ fn run(mut argv: Vec<String>) -> i32 {
             }
             "--key-ttl" if !argv.is_empty() => opt_key_ttl = Some(argv.remove(0)),
             "--log" if !argv.is_empty() => opt_log = Some(argv.remove(0)),
+            "--no-log-capture" => capture_log = false,
             "--notify" => {
                 notify = true;
                 if let Some(next) = argv.first() {
@@ -380,6 +386,7 @@ fn run(mut argv: Vec<String>) -> i32 {
                 preempt,
                 notify,
                 notify_url.as_deref(),
+                capture_log,
             ),
             Err(rc) => rc,
         };
@@ -395,6 +402,7 @@ fn run(mut argv: Vec<String>) -> i32 {
             PreemptGuard::none(),
             notify,
             notify_url.as_deref(),
+            capture_log,
         ),
         AcquireResult::DedupHit(cached) => {
             let rc = cached.get("rc").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
