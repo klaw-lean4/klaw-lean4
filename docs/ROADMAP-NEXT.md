@@ -28,7 +28,7 @@
 | Phase 5C 압축 천장·포맷 방어 | 완료(측정·거부 경로), v2 쓰기 전환은 의존성 게이트 대기 | PR #572 |
 | Phase 5D psql 풀 강화 | 완료(사전 기동·데드라인·세션 초기화·지표) | PR #572 |
 | Phase 5E 통합 검증·관측 | 1차 완료(SSE 상한/누수, claim·result 회계, 5B/5C/5D 지표) | PR #574 |
-| Phase 5E 남은 항목 | CI 웜 캐시·`gate_cache` 적중률 실측, 프론트엔드 뷰포트 자동화 | 아래 N4·N5 |
+| Phase 5E 남은 항목 | CI 웜 캐시·`gate_cache` 적중률 실측(N4) | 아래 N4 — 프론트엔드 뷰포트 자동화는 N5에서 로컬 검증 완료(CI job 후속) |
 | `klaw-serve` 조회 경로 | 최단경로가 요청마다 전 그래프 간선을 복제·정렬 → N1에서 제거 | 아래 N1 |
 
 ## 슬라이스
@@ -85,12 +85,31 @@
   hit/miss 줄을 센다.
 - 종료 조건: 같은 스크립트로 두 번 재서 표가 나오고, 첫 측정값을 #528 댓글에 남긴다.
 
-### N5. 프론트엔드 뷰포트·콘솔 오류 자동 검증
+### N5. 프론트엔드 뷰포트·콘솔 오류 자동 검증 — ✅ 완료 (CI job 은 후속)
 
-- 대상: `web/`(Vite + React), 새 `web/tests/viewport.spec.ts`
-- 작업: Playwright로 1440×900·390×844에서 각 탭을 열어 `scrollWidth > clientWidth`
-  건수 0, 콘솔 에러 0을 확인한다. 오프라인 스냅샷 폴백도 함께 본다.
-- 종료 조건: 로컬에서 두 뷰포트 통과, CI는 브라우저 설치 캐시를 붙인 별도 job.
+- 대상: `web/`(Vite + React), 새 `web/tests/viewport.spec.ts`·`web/playwright.config.ts`,
+  새 `.github/workflows/web-viewport.yml`(별도 PR)
+- 작업: Playwright로 1440×900·1280×800·390×844에서 각 탭을 열어 `scrollWidth > clientWidth`
+  건수 0, 뷰포트 밖으로 나간 요소 0, 콘솔 에러 0을 확인한다. 오프라인 스냅샷 폴백도 함께 본다.
+- 결과 (2026-12-17):
+  - `cd web && npm run test:viewport` → **3개 뷰포트 × 8개 테스트 = 24개 통과**
+    (Chromium 160.0.8195.19, local). 뷰포트별 실행은 테스트당 0.3~3.3초, 전체 39초(1 worker).
+  - 검사 기준을 `scrollWidth > clientWidth` 하나로 두지 않았다. `web/src/index.css`가
+    `html, body, #root`에 `overflow-x: hidden`을 걸고 있어 문서 `scrollWidth`는 넘쳐도 드러나지
+    않는다. 그래서 **뷰포트 밖으로 나간 요소**를 함께 세고, `overflow-x: auto` 컨테이너
+    (법령 관계·파이프라인 다이어그램) 안의 내용은 스크롤로 볼 수 있으므로 제외한다.
+  - 발견·수정 1: 390×844에서 하단 도크의 내용 폭이 **461px**(가용 374px)이라 다섯 번째 탭이
+    화면 밖으로 밀려 눌리지 않았다. 좁은 폭은 아이콘만, 640px 이상은 짧은 라벨, 768px 이상은
+    전체 라벨로 바꿔 도크 폭을 228px로 줄이고 가로 스크롤을 없앴다(터치 영역 40px 유지).
+  - 발견·수정 2: 도크 버튼에 접근성 이름이 없어 보조기술에는 "메트릭" 같은 축약 문구만
+    노출됐다. `aria-label`로 전체 라벨을 이름으로 준다.
+  - 검사가 실제로 실패하는지 확인: 도크만 이전 레이아웃으로 되돌리면
+    `도크가 가로로 스크롤돼 탭 일부가 숨는다 (461 > 373)`으로 실패한다.
+- 종료 조건: 세 뷰포트 로컬 통과 ✓, CI 별도 job(`web-viewport`)은 아래 "남은 것" 뒤 별도 PR
+- 남은 것: 브라우저 설치 캐시를 붙인 CI job 정의는 준비했지만 이 PR에서는 넣지 못했다.
+  저장소 쓰기 권한이 workflow 파일을 만들 수 없는 연결이라 `.github/workflows/` 를 추가할 수
+  없다(`Resource not accessible by integration`). 정의는 PR 본문에 그대로 적어 두었으니,
+  workflow 파일을 쓸 수 있는 사람이 그대로 붙이면 `web/**` 가 바뀐 PR 에서 자동으로 돈다.
 
 ### N6. SSE 스트레스 100회·FD/스레드 누수 측정
 
