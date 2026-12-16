@@ -21,6 +21,7 @@ job 로그는 `--cache-dir`(기본 `target/ci_timing_cache`)에 실행별로 담
 from __future__ import annotations
 
 import argparse
+import calendar
 import json
 import os
 import re
@@ -115,7 +116,6 @@ def parse_job_log(text: str) -> dict:
     gate = {"hit": 0, "miss": 0, "off": 0}
     check_total_s = None
     phases: dict[str, int] = {}
-    in_check = False
     for raw in text.splitlines():
         _, step, msg = split_log(raw)
         if step == LEAN_CACHE_STEP:
@@ -125,7 +125,6 @@ def parse_job_log(text: str) -> dict:
         elif step == RUST_CACHE_STEP:
             rust_lines.append(msg)
         elif step == "scripts/check.sh":
-            in_check = True
             if GATE_HIT.match(msg):
                 gate["hit"] += 1
             elif GATE_MISS.match(msg):
@@ -138,8 +137,6 @@ def parse_job_log(text: str) -> dict:
             m = PHASE_DONE.match(msg)
             if m:
                 phases[m.group("name")] = int(m.group("sec"))
-        elif step:
-            in_check = False
     lean = parse_cache_step(lean_lines)
     pilot = parse_cache_step(pilot_lines)
     rust = parse_rust_cache(rust_lines)
@@ -165,7 +162,7 @@ def parse_ts(value: str | None):
     if not value:
         return None
     try:
-        return time.mktime(time.strptime(value, "%Y-%m-%dT%H:%M:%SZ")) - time.timezone
+        return calendar.timegm(time.strptime(value, "%Y-%m-%dT%H:%M:%SZ"))
     except ValueError:
         return None
 
@@ -286,13 +283,6 @@ def fmt_s(value):
     if value < 120:
         return f"{value}s"
     return f"{value // 60}m{value % 60:02d}s"
-
-
-def gate_rate(row):
-    total = row["gate_hit"] + row["gate_miss"]
-    if not total:
-        return None
-    return 100.0 * row["gate_hit"] / total
 
 
 def summarize(rows):
@@ -568,7 +558,8 @@ def main(argv=None) -> int:
     rows = collect(repo, args.workflow, args.limit, event, Path(args.cache_dir))
     summary = summarize(rows)
     table = render_markdown(rows, summary)
-    print(table)
+    if args.json != "-":
+        print(table)
     if args.json:
         payload = {
             "repo": repo,
