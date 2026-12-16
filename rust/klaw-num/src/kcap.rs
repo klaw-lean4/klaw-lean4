@@ -37,16 +37,16 @@ const DELEG: &str = r"대통령령(?:으로|이)\s*정하는";
 re!(quote, format!(r#"["“]\s*{}\s*([^"”]+?)\s*["”]"#, DELEG));
 re!(tail_rx, r#"\s*(?:이란|란|은|는)\s*([^"“]*?)\s*(?:[을를]\s*말(?:한다|하며|하고)|(?:으로|로)\s*한다)"#);
 re!(lawref, r"(?<![가-힣」])법\s*(제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?)((?:\s*(?:및|,)\s*제\d+항)*)");
-re!(same_rx, r"같은\s*(조|항|호)(?:\s*제(\d+)항)?(?:\s*제(\d+)호)?(?:의(\d+))?");
+re!(same_rx, r"같은\s*(조|항|호)(?:\s*제(\d+)항)?(?:\s*제(\d+)호(?:의(\d+))?)?");
 re!(other_rx, r"「|(?<![가-힣])영\s*제\d+조");
 re!(more_para_rx, r"제(\d+)항");
-re!(loc_rx, r"제(\d+)조(?:의(\d+))?(?:\s*제(\d+)항)?(?:\s*제(\d+)호)?(?:의(\d+))?");
+re!(loc_rx, r"제(\d+)조(?:의(\d+))?(?:\s*제(\d+)항)?(?:\s*제(\d+)호(?:의(\d+))?)?");
 re!(v_rate, r"(\d[\d,]*\s*[천만]?)\s*분\s*의\s*(\d+(?:\.\d+)?)");
 re!(v_pct, r"(\d+(?:\.\d+)?)\s*(?:퍼센트|%|％)");
 re!(v_won, format!("({})원", NUMK));
-/// 하한 창: 창 끝(한도 문구 앞)에서 거꾸로 닿는 마지막 하한 경계를 잡는다.
-/// #611: 조사·연결어미가 붙은 '을 초과하고', '이상에서' 등도 경계로 쓴다. 경계 낱말(이상·초과) 뒤의 연결 꼬리만 받고,
-/// '미만'·'이하' 등 상한 문구는 낱말 자체가 없어 잡히지 않는다.
+// 하한 창: 창 끝(한도 문구 앞)에서 거꾸로 닿는 마지막 하한 경계를 잡는다.
+// #611: 조사·연결어미가 붙은 '을 초과하고', '이상에서' 등도 경계로 쓴다. 경계 낱말(이상·초과) 뒤의 연결 꼬리만 받고,
+// '미만'·'이하' 등 상한 문구는 낱말 자체가 없어 잡히지 않는다.
 re!(lo_rx, format!(r"({})\s*(?:을|를)?\s*(이상|초과)(?:하고|하여도|해도|하거나|하더라도)*(?:\s*(?:에서|에서도))*\s*$", val()));
 re!(rate_of, format!(r"(.+?)의\s*({})(?:\s*(?:에\s*(?:해당|상당)하는|인)\s*[가-힣]+(?:\s*수)?)?", RATE));
 re!(each_rx, r"다음\s*각\s*호의\s*구분에\s*따른\s*[가-힣 ]+");
@@ -65,7 +65,7 @@ re!(subj_rx, r"^\s*(?:[①-⑳]|\d+\.|[가-하]\.)?\s*(.+?)(?:은|는)\s");
 re!(art_head_rx, r"^제\d+조(?:의\d+)?\([^)]*\)\s*");
 re!(rate_noun_end_rx, r"(?:요율|비율|금액)$");
 re!(of_split_rx, r"의\s*");
-re!(assign_rx, r#"(?<![가-힣」])법\s*(제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호)?)(?:\s*(?:본문|전단))?\s*에\s*따른\s*([^"“”.,:]{1,80}?)\s*(?<!같)(?:은|는)\s+((?:각각\s*)?[^.]{1,120}?)\s*(?:으로|로)\s*한다"#);
+re!(assign_rx, r#"(?<![가-힣」])법\s*(제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?)(?:\s*(?:본문|전단))?\s*에\s*따른\s*([^"“”.,:]{1,80}?)\s*(?<!같)(?:은|는)\s+((?:각각\s*)?[^.]{1,120}?)\s*(?:으로|로)\s*한다"#);
 re!(same_part_rx, r"\s*및\s*같은\s*조\s*(제\d+항)\s*에\s*따른\s*");
 
 fn upto() -> String {
@@ -523,18 +523,19 @@ pub fn definitions(text: &str) -> Vec<Def> {
                     why = Some("noLawRef");
                 } else {
                     let (a, p, i) = prev.unwrap();
-                    // #611: 같은 호 갈래(제N호의M)는 호 단위 인코딩(N*1000+M)으로 더한다. 호를 새로 정하지 않으면 기존 호의 갈래 번호를 바꾸고, 새로 정하면 기존 호를 덮는다.
-                    let item_sub = |r: &crate::pyre::Caps| r.g(4).map(int_sat).unwrap_or(0);
-                    let item_of = |r: &crate::pyre::Caps, base: i64| -> i64 {
+                    // #611: 같은 조·항 참조에서 호 갈래(제N호의M)는 N*1000+M 으로 인코딩하고, 같은 호 참조는 기존 호 갈래를 보존한다.
+                    let item_of = |r: &crate::pyre::Caps| -> i64 {
                         match r.g(3) {
-                            Some(x) => int_sat(x).saturating_mul(1000).saturating_add(item_sub(r)),
-                            None => base.saturating_add(item_sub(r)),
+                            Some(x) => int_sat(x)
+                                .saturating_mul(1000)
+                                .saturating_add(r.g(4).map(int_sat).unwrap_or(0)),
+                            None => 0,
                         }
                     };
                     where_ = Some(match r.gs(1) {
-                        "조" => (a, r.g(2).map(int_sat).unwrap_or(p), item_of(&r, 0)),
-                        "항" => (a, p, item_of(&r, 0)),
-                        _ => (a, p, i.div_euclid(1000).saturating_mul(1000).saturating_add(item_sub(&r))),
+                        "조" => (a, r.g(2).map(int_sat).unwrap_or(p), item_of(&r)),
+                        "항" => (a, p, item_of(&r)),
+                        _ => (a, p, i),
                     });
                 }
             }
@@ -1248,5 +1249,24 @@ mod tests {
         assert_eq!(bounds.len(), 2, "{:?}", bounds);
         assert_eq!(bounds[0], (false, false, Frac::parse("5").unwrap().div(&Frac::from_i64(100))), "이상(닫힌 하한)");
         assert_eq!(bounds[1], (true, true, Frac::parse("10").unwrap().div(&Frac::from_i64(100))), "미만(엄격 상한)");
+    }
+
+    /// #611: 앞 참조가 제N호의M 일 때 '같은 호'는 기존 갈래 번호를 잃지 않고 유지해야 한다.
+    #[test]
+    fn definitions_same_item_preserves_item_sub_branch() {
+        let defs = definitions(
+            "법 제2조제1항제1호의2에서 “대통령령으로 정하는 기준”이란 100분의 10을 말한다. 같은 호에서 “대통령령으로 정하는 비율”이란 100분의 5를 말한다.",
+        );
+        assert_eq!(defs.len(), 2, "{:?}", defs);
+        assert_eq!(defs[0].1, Some((2000, 1, 1002)));
+        assert_eq!(defs[1].1, Some((2000, 1, 1002)), "같은 호 참조는 제1호의2(1002)를 유지한다: {:?}", defs[1].1);
+    }
+
+    /// #611: assign_rx 도 제N호의M 위치를 그대로 보존한다.
+    #[test]
+    fn assignments_resolves_item_sub_location() {
+        let xs = assignments("법 제2조제1항제1호의2에 따른 기준은 100분의 10으로 한다.");
+        assert_eq!(xs.len(), 1, "{:?}", xs);
+        assert_eq!(xs[0].1, (2000, 1, 1002));
     }
 }
