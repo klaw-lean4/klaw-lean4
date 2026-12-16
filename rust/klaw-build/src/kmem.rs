@@ -272,6 +272,17 @@ pub fn grant_jobs(limit: i64) -> i64 {
     }
 }
 
+/// `KLAW_GRANT` 의 총 부여 몫(현재 사용량 `cgroup_used()` 미차감) 기준 작업자 상한(1 ~ limit).
+/// `run_dag` 가 동시 실행 태스크들에 `--jobs` 상한을 분배할 때, 이미 실행 중인 자식의 메모리를
+/// `cgroup_used()` 와 `planned` 로 이중 차감해 `--jobs 1` 로 붕괴하는 것을 막는다 (#545).
+pub fn grant_budget_jobs(limit: i64) -> i64 {
+    let limit = limit.max(1);
+    match grant() {
+        Some(g) => worker_target(g.mem, g.cpu, 0, WORKER_MEM, limit),
+        None => limit,
+    }
+}
+
 /// 병렬 서브프로세스 묶음의 (동시 실행 수, 프로세스당 `--jobs`) 예산 분배.
 /// `has_grant` 가 false 이면 기존 동작(`max_conc`, `eff_jobs`)을 그대로 유지한다.
 pub fn sub_parallel_budget(eff_jobs: i64, max_conc: usize, has_grant: bool) -> (usize, i64) {
@@ -309,5 +320,14 @@ mod tests {
         assert_eq!(sub_parallel_budget(4, 8, true), (4, 1));
         assert_eq!(sub_parallel_budget(12, 8, true), (8, 1));
         assert_eq!(sub_parallel_budget(12, 2, true), (2, 6));
+    }
+
+    #[test]
+    fn grant_budget_jobs_avoids_double_deduction() {
+        // 16 GiB grant, 12 cpu 에서 이미 자식이 12 GiB 사용 중이어도
+        // 총 예산 기준 상한은 8 (per_jobs = 8 / 2 = 4)로 유지되고,
+        // 실시간 압박 시점의 worker_target 은 2 로 동적 감속된다 (#545).
+        assert_eq!(worker_target(16 * G, 12.0, 0, WORKER_MEM, 12), 8);
+        assert_eq!(worker_target(16 * G, 12.0, 12 * G, WORKER_MEM, 12), 2);
     }
 }
