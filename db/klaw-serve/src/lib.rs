@@ -393,7 +393,7 @@ impl PsqlWorker {
         // stdout은 워커 수명 동안 전용 리더 스레드가 읽어 채널로 넘긴다.
         // 질의 쪽은 recv_timeout으로 데드라인을 지킬 수 있고, 타임아웃 시 워커를 폐기한다.
         let (line_tx, line_rx) = mpsc::channel::<std::io::Result<String>>();
-        let _ = std::thread::Builder::new()
+        if let Err(e) = std::thread::Builder::new()
             .name("klaw-psql-stdout".into())
             .spawn(move || {
                 let mut reader = BufReader::new(stdout);
@@ -419,11 +419,16 @@ impl PsqlWorker {
                         }
                     }
                 }
-            });
+            })
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("psql stdout 리더 스레드 생성 실패: {e}"));
+        }
 
         let stderr_lines = Arc::new(Mutex::new(VecDeque::with_capacity(64)));
         let stderr_bg = Arc::clone(&stderr_lines);
-        let _ = std::thread::Builder::new()
+        if let Err(e) = std::thread::Builder::new()
             .name("klaw-psql-stderr".into())
             .spawn(move || {
                 let mut reader = BufReader::new(stderr);
@@ -444,7 +449,12 @@ impl PsqlWorker {
                         }
                     }
                 }
-            });
+            })
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("psql stderr 리더 스레드 생성 실패: {e}"));
+        }
 
         if let Err(e) = stdin
             .write_all(PSQL_SESSION_PREAMBLE.as_bytes())
