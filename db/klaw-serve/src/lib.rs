@@ -629,6 +629,8 @@ pub struct ServeState {
     pub findings: Vec<VerifyFinding>,
     pub plane2: Option<Plane2Backend>,
     pub openapi_yaml: Option<String>,
+    pub portal_jobs: Mutex<Vec<serde_json::Value>>,
+    pub portal_reviews: Mutex<Vec<serde_json::Value>>,
 }
 
 impl ServeState {
@@ -717,6 +719,8 @@ impl ServeState {
             findings,
             plane2,
             openapi_yaml,
+            portal_jobs: Mutex::new(Vec::new()),
+            portal_reviews: Mutex::new(Vec::new()),
         })
     }
 
