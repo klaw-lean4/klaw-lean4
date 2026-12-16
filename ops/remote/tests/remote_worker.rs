@@ -822,3 +822,199 @@ fn test_cross_platform_sys_lock_rng_disk_sync_and_gpu_probe() {
     eprintln!("probe_local telemetry: {:?}", tel);
     assert!(!tel.gpu || tel.vram_free_mb > 0);
 }
+
+#[test]
+fn test_phase3_bucket_packing_and_sat_limits() {
+    use klaw_remote::gpu_batch::{
+        GPU_WARP_ALIGN, LengthBucket, pack_length_buckets, pack_norm_sat_batches,
+    };
+
+    // 1) Earley/CYK 길이 버킷 패킹: <=5 및 >63 은 CPU 패스트패스, 6..=16 / 17..=32 / 33..=63 은 버킷별 정렬 패킹
+    let lengths = vec![3, 16, 8, 64, 33, 20, 6, 45, 5, 17, 63];
+    let plan = pack_length_buckets(&lengths, 3);
+    assert_eq!(plan.cpu_fast_path_indices, vec![0, 3, 8]);
+    assert_eq!(plan.batches.len(), 3);
+
+    assert_eq!(plan.batches[0].bucket, LengthBucket::B16);
+    assert_eq!(plan.batches[0].indices, vec![6, 2, 1]); // len 6, 8, 16
+    assert_eq!(plan.batches[0].warp_aligned_slots, GPU_WARP_ALIGN);
+
+    assert_eq!(plan.batches[1].bucket, LengthBucket::B32);
+    assert_eq!(plan.batches[1].indices, vec![9, 5]); // len 17, 20
+
+    assert_eq!(plan.batches[2].bucket, LengthBucket::B63);
+    assert_eq!(plan.batches[2].indices, vec![4, 7, 10]); // len 33, 45, 63
+
+    // 2) 64-원자 SAT 배치 상한 및 절 수 상한 패킹
+    let atoms = vec![16, 64, 65, 32, 8];
+    let clauses = vec![100, 40, 20, 10, 80];
+    let sat_plan = pack_norm_sat_batches(&atoms, &clauses, 4, 100);
+    assert_eq!(sat_plan.cpu_fallback_indices, vec![2]); // 65 atoms > 64
+    assert_eq!(sat_plan.batches.len(), 3);
+    // 절 수 오름차순: idx 3(10), idx 1(40), idx 4(80), idx 0(100)
+    assert_eq!(sat_plan.batches[0].indices, vec![3, 1]);
+    assert_eq!(sat_plan.batches[0].total_clauses, 50);
+    assert_eq!(sat_plan.batches[1].indices, vec![4]);
+    assert_eq!(sat_plan.batches[1].total_clauses, 80);
+    assert_eq!(sat_plan.batches[2].indices, vec![0]);
+    assert_eq!(sat_plan.batches[2].total_clauses, 100);
+
+    let sat_plan2 = pack_norm_sat_batches(&atoms, &clauses, 4, 130);
+    assert_eq!(sat_plan2.batches.len(), 2);
+    assert_eq!(sat_plan2.batches[0].indices, vec![3, 1, 4]); // 10 + 40 + 80 = 130
+    assert_eq!(sat_plan2.batches[0].total_clauses, 130);
+    assert_eq!(sat_plan2.batches[1].indices, vec![0]); // 100
+}
+
+#[test]
+fn test_phase3_vram_gate_hysteresis_and_cooldown() {
+    use klaw_remote::gpu_batch::{IdleVramGate, VramGateConfig};
+
+    let mut gate = IdleVramGate::new(VramGateConfig {
+        min_idle_vram_mb: 1024,
+        vram_hysteresis_mb: 256,   // 해제 기준: >= 1280 MB
+        busy_threshold_pct: 15,
+        busy_hysteresis_pct: 5,    // 해제 기준: < 10%
+        cooldown_sec: 10.0,
+        trip_confirm_samples: 1,
+    });
+
+    // 정상 유휴 상태
+    let d0 = gate.evaluate(true, 3, 4096, 100.0);
+    assert!(d0.allowed && !gate.is_gated());
+
+    // 스파이크 발생 -> 즉시 게이트 + 10초 쿨다운 진입
+    let d1 = gate.evaluate(true, 45, 4096, 105.0);
+    assert!(!d1.allowed && gate.is_gated());
+    assert_eq!(d1.reason, "gpu_busy");
+    assert!((d1.cooldown_remaining_sec - 10.0).abs() < 1e-6);
+
+    // 2초 후 사용률이 2%로 떨어져도 쿨다운 동안은 계속 차단 (플립플롭 방지)
+    let d2 = gate.evaluate(true, 2, 4096, 107.0);
+    assert!(!d2.allowed && gate.is_gated());
+    assert_eq!(d2.reason, "cooldown_active");
+
+    // 쿨다운 만료 후에도 히스테리시스 구간(12% >= 10%)이면 차단 유지
+    let d3 = gate.evaluate(true, 12, 4096, 116.0);
+    assert!(!d3.allowed && gate.is_gated());
+    assert_eq!(d3.reason, "hysteresis_busy");
+
+    // 쿨다운 만료 + 히스테리시스 임계값 미만(< 10%) + VRAM 충분(>= 1280MB) 시 복구
+    let d4 = gate.evaluate(true, 5, 4096, 117.0);
+    assert!(d4.allowed && !gate.is_gated());
+    assert_eq!(d4.reason, "ok");
+
+    // VRAM 부족 스파이크 및 히스테리시스 확인
+    let d5 = gate.evaluate(true, 2, 900, 120.0);
+    assert!(!d5.allowed && d5.reason == "insufficient_vram");
+    // 쿨다운(130.0) 이후 1100MB (< 1280MB) 이면 hysteresis_vram 유지
+    let d6 = gate.evaluate(true, 2, 1100, 131.0);
+    assert!(!d6.allowed && d6.reason == "hysteresis_vram");
+    // 1300MB (>= 1280MB) 시 해제
+    let d7 = gate.evaluate(true, 2, 1300, 132.0);
+    assert!(d7.allowed && !gate.is_gated());
+
+    // trip_confirm_samples = 2 설정 시 단일 일시 스파이크 무시
+    let mut spike_filter = IdleVramGate::new(VramGateConfig {
+        trip_confirm_samples: 2,
+        ..Default::default()
+    });
+    assert!(spike_filter.evaluate(true, 90, 4096, 1.0).allowed);
+    assert!(!spike_filter.is_gated());
+    assert!(spike_filter.evaluate(true, 2, 4096, 2.0).allowed);
+    assert!(!spike_filter.evaluate(true, 90, 4096, 3.0).allowed || !spike_filter.is_gated());
+    // 2회 연속 스파이크 시 게이트 트립
+    assert!(!spike_filter.evaluate(true, 90, 4096, 4.0).allowed);
+    assert!(spike_filter.is_gated());
+}
+
+#[test]
+fn test_phase3_async_audit_pipelining_fail_closed() {
+    use klaw_remote::dispatch::{GpuBatchTask, dispatch_gpu_batches_pipelined};
+    use klaw_remote::gpu_batch::{DEFAULT_AUDIT_SAMPLE_BPS, GpuBatchKind, pack_gpu_batch_archive};
+    use std::sync::{Arc, Mutex};
+
+    let make_expected = |kind: GpuBatchKind, count: usize| -> Vec<u8> {
+        let tag: u32 = match kind {
+            GpuBatchKind::GpuEarleyBatch => 0xEA11_0000,
+            GpuBatchKind::GpuCykBatch => 0xC1C0_0000,
+            GpuBatchKind::GpuNormSatBatch => 0x5A70_0000,
+        };
+        let mut out = Vec::with_capacity(count * 4);
+        for i in 0..count {
+            out.extend_from_slice(&(tag ^ ((i as u32).wrapping_mul(31))).to_le_bytes());
+        }
+        out
+    };
+
+    let (ok_bytes, ok_sha) = pack_gpu_batch_archive(
+        GpuBatchKind::GpuEarleyBatch,
+        200,
+        &make_expected(GpuBatchKind::GpuEarleyBatch, 200),
+    )
+    .unwrap();
+
+    let mut bad_payload = make_expected(GpuBatchKind::GpuCykBatch, 200);
+    for b in &mut bad_payload {
+        *b ^= 0xFF;
+    }
+    let (bad_bytes, bad_sha) =
+        pack_gpu_batch_archive(GpuBatchKind::GpuCykBatch, 200, &bad_payload).unwrap();
+
+    let tasks = vec![
+        GpuBatchTask {
+            batch_id: "b_ok".into(),
+            kind: GpuBatchKind::GpuEarleyBatch,
+            item_count: 200,
+        },
+        GpuBatchTask {
+            batch_id: "b_bad".into(),
+            kind: GpuBatchKind::GpuCykBatch,
+            item_count: 200,
+        },
+        GpuBatchTask {
+            batch_id: "b_late".into(),
+            kind: GpuBatchKind::GpuNormSatBatch,
+            item_count: 100,
+        },
+    ];
+
+    let rejects: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let rejects_ref = Arc::clone(&rejects);
+    let now_cell = std::cell::Cell::new(0.0_f64);
+
+    let out = dispatch_gpu_batches_pipelined(
+        &tasks,
+        DEFAULT_AUDIT_SAMPLE_BPS,
+        Some(0x517_0003u64),
+        |task| make_expected(task.kind, task.item_count),
+        Some(|bid: &str| match bid {
+            "b_ok" => Some((ok_bytes.clone(), ok_sha.clone())),
+            "b_bad" => Some((bad_bytes.clone(), bad_sha.clone())),
+            _ => None,
+        }),
+        |task, payload, idx| {
+            let expected = make_expected(task.kind, task.item_count);
+            let s = idx * 4;
+            payload.get(s..s + 4) == expected.get(s..s + 4)
+        },
+        |bid, _reason| {
+            rejects_ref.lock().unwrap().push(bid.to_string());
+        },
+        1.0,
+        2.0,
+        0.5,
+        || now_cell.get(),
+        |dt| now_cell.set(now_cell.get() + dt),
+    );
+
+    assert_eq!(out["b_ok"].source, "remote_gpu");
+    assert_eq!(out["b_ok"].audited_items, 2);
+    assert_eq!(out["b_bad"].source, "local_audit_fallback");
+    assert_eq!(
+        out["b_bad"].payload,
+        make_expected(GpuBatchKind::GpuCykBatch, 200)
+    );
+    assert_eq!(out["b_late"].source, "local_deadline_fallback");
+    assert_eq!(rejects.lock().unwrap().as_slice(), &["b_bad"]);
+}

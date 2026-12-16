@@ -665,7 +665,7 @@ pub fn earley_parse_batch(
         }
     }
 
-    for (bucket, indices) in [
+    for (bucket, mut indices) in [
         (BucketLen::B16, b16_idx),
         (BucketLen::B32, b32_idx),
         (BucketLen::B63, b63_idx),
@@ -673,6 +673,8 @@ pub fn earley_parse_batch(
         if indices.is_empty() {
             continue;
         }
+        // 버킷 내 문장 길이 순 정렬로 워프/서브배치 내 분기 및 패딩 편차를 줄인다.
+        indices.sort_by_key(|&i| lattices[i].len());
         let refs: Vec<&[Vec<usize>]> = indices.iter().map(|&i| lattices[i].as_slice()).collect();
         let res = dispatch_gpu_bucket(&ctx, g, &packed, bucket, &refs, start, prune)?;
         for (i, item) in indices.into_iter().zip(res) {

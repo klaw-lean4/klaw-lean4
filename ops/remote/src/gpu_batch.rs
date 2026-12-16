@@ -218,7 +218,7 @@ pub fn pack_gpu_batch_archive(
     {
         let gz = GzBuilder::new()
             .mtime(0)
-            .write(&mut raw, Compression::default());
+            .write(&mut raw, Compression::fast());
         let mut tar = tar::Builder::new(gz);
         // 정렬된 멤버 순서: batch_meta.json -> payload.bin
         append_tar_regular(&mut tar, "batch_meta.json", &meta_bytes)?;
@@ -419,5 +419,383 @@ pub fn audit_gpu_batch_items(
             checked_indices,
             mismatched_indices,
         })
+    }
+}
+
+/// 64-원자 규범 SAT 배치 상한.
+pub const MAX_SAT_ATOMS: usize = 64;
+/// GPU 워프/웨이브프론트 정렬 단위 (AMD RDNA/CDNA 64, NVIDIA 32의 최소공배수).
+pub const GPU_WARP_ALIGN: usize = 64;
+
+/// Earley/CYK 길이 버킷 (`6..=16`, `17..=32`, `33..=63`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum LengthBucket {
+    B16 = 16,
+    B32 = 32,
+    B63 = 63,
+}
+
+impl LengthBucket {
+    pub fn for_len(n: usize) -> Option<Self> {
+        match n {
+            6..=16 => Some(Self::B16),
+            17..=32 => Some(Self::B32),
+            33..=63 => Some(Self::B63),
+            _ => None,
+        }
+    }
+
+    pub fn max_len(self) -> usize {
+        self as usize
+    }
+
+    pub fn cells_per_item(self) -> usize {
+        let m = self.max_len();
+        ((m + 1) * (m + 2)) / 2
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedBucketBatch {
+    pub bucket: LengthBucket,
+    pub indices: Vec<usize>,
+    pub warp_aligned_slots: usize,
+    pub padding_waste_cells: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BucketPackPlan {
+    pub batches: Vec<PackedBucketBatch>,
+    pub cpu_fast_path_indices: Vec<usize>,
+}
+
+fn align_up(n: usize, align: usize) -> usize {
+    if n == 0 || align <= 1 {
+        return n;
+    }
+    ((n + align - 1) / align) * align
+}
+
+/// Earley/CYK 항목을 길이 버킷(`6..=16`, `17..=32`, `33..=63`)별로 묶고
+/// 버킷 내 길이 순으로 정렬해 패딩 낭비와 워프 분기·디스패치 왕복을 최소화한다.
+pub fn pack_length_buckets(lengths: &[usize], max_batch_items: usize) -> BucketPackPlan {
+    let cap = max_batch_items.max(1);
+    let mut b16: Vec<(usize, usize)> = Vec::new();
+    let mut b32: Vec<(usize, usize)> = Vec::new();
+    let mut b63: Vec<(usize, usize)> = Vec::new();
+    let mut cpu_fast_path_indices = Vec::new();
+
+    for (idx, &len) in lengths.iter().enumerate() {
+        match LengthBucket::for_len(len) {
+            Some(LengthBucket::B16) => b16.push((len, idx)),
+            Some(LengthBucket::B32) => b32.push((len, idx)),
+            Some(LengthBucket::B63) => b63.push((len, idx)),
+            None => cpu_fast_path_indices.push(idx),
+        }
+    }
+
+    let mut batches = Vec::new();
+    for (bucket, mut items) in [
+        (LengthBucket::B16, b16),
+        (LengthBucket::B32, b32),
+        (LengthBucket::B63, b63),
+    ] {
+        if items.is_empty() {
+            continue;
+        }
+        items.sort_unstable();
+        let bmax_cells = bucket.cells_per_item();
+        for chunk in items.chunks(cap) {
+            let mut indices = Vec::with_capacity(chunk.len());
+            let mut waste = 0usize;
+            for &(len, idx) in chunk {
+                indices.push(idx);
+                let actual_cells = ((len + 1) * (len + 2)) / 2;
+                waste += bmax_cells.saturating_sub(actual_cells);
+            }
+            batches.push(PackedBucketBatch {
+                bucket,
+                warp_aligned_slots: align_up(indices.len(), GPU_WARP_ALIGN),
+                indices,
+                padding_waste_cells: waste,
+            });
+        }
+    }
+
+    BucketPackPlan {
+        batches,
+        cpu_fast_path_indices,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedSatBatch {
+    pub indices: Vec<usize>,
+    pub total_clauses: usize,
+    pub warp_aligned_slots: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SatBatchPlan {
+    pub batches: Vec<PackedSatBatch>,
+    pub cpu_fallback_indices: Vec<usize>,
+}
+
+/// 64-원자 이하 규범 SAT 문제를 절 수 순으로 묶어 `max_problems_per_batch` 및
+/// `max_clauses_per_batch` 상한 내에서 디스패치 왕복을 최소화하도록 패킹한다.
+pub fn pack_norm_sat_batches(
+    atom_counts: &[usize],
+    clause_counts: &[usize],
+    max_problems_per_batch: usize,
+    max_clauses_per_batch: usize,
+) -> SatBatchPlan {
+    let max_probs = max_problems_per_batch.max(1);
+    let max_clauses = max_clauses_per_batch.max(1);
+    let n = atom_counts.len().min(clause_counts.len());
+    let mut eligible: Vec<(usize, usize)> = Vec::new();
+    let mut cpu_fallback_indices = Vec::new();
+
+    for i in 0..n {
+        if atom_counts[i] <= MAX_SAT_ATOMS {
+            eligible.push((clause_counts[i], i));
+        } else {
+            cpu_fallback_indices.push(i);
+        }
+    }
+    eligible.sort_unstable();
+
+    let mut batches = Vec::new();
+    let mut cur_indices = Vec::new();
+    let mut cur_clauses = 0usize;
+
+    for (clauses, idx) in eligible {
+        let would_exceed_probs = cur_indices.len() >= max_probs;
+        let would_exceed_clauses = !cur_indices.is_empty() && cur_clauses + clauses > max_clauses;
+        if would_exceed_probs || would_exceed_clauses {
+            batches.push(PackedSatBatch {
+                warp_aligned_slots: align_up(cur_indices.len(), GPU_WARP_ALIGN),
+                indices: std::mem::take(&mut cur_indices),
+                total_clauses: cur_clauses,
+            });
+            cur_clauses = 0;
+        }
+        cur_indices.push(idx);
+        cur_clauses += clauses;
+    }
+
+    if !cur_indices.is_empty() {
+        batches.push(PackedSatBatch {
+            warp_aligned_slots: align_up(cur_indices.len(), GPU_WARP_ALIGN),
+            indices: cur_indices,
+            total_clauses: cur_clauses,
+        });
+    }
+
+    SatBatchPlan {
+        batches,
+        cpu_fallback_indices,
+    }
+}
+
+/// 유휴 VRAM 및 GPU 점유율 게이트 히스테리시스·쿨다운 설정.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VramGateConfig {
+    pub min_idle_vram_mb: u64,
+    pub vram_hysteresis_mb: u64,
+    pub busy_threshold_pct: u64,
+    pub busy_hysteresis_pct: u64,
+    pub cooldown_sec: f64,
+    pub trip_confirm_samples: u32,
+}
+
+impl Default for VramGateConfig {
+    fn default() -> Self {
+        Self {
+            min_idle_vram_mb: 1024,
+            vram_hysteresis_mb: 256,
+            busy_threshold_pct: 15,
+            busy_hysteresis_pct: 5,
+            cooldown_sec: 10.0,
+            trip_confirm_samples: 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GateDecision {
+    pub allowed: bool,
+    pub reason: &'static str,
+    pub cooldown_remaining_sec: f64,
+    pub telemetry: GpuWorkerTelemetry,
+}
+
+/// 일시적인 GPU 스파이크로 인한 빈번한 플립플롭을 방지하는 히스테리시스·쿨다운 게이트.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IdleVramGate {
+    pub config: VramGateConfig,
+    gated: bool,
+    cooldown_until_sec: f64,
+    consecutive_bad_samples: u32,
+    last_reason: String,
+}
+
+impl IdleVramGate {
+    pub fn new(config: VramGateConfig) -> Self {
+        Self {
+            config,
+            gated: false,
+            cooldown_until_sec: 0.0,
+            consecutive_bad_samples: 0,
+            last_reason: String::new(),
+        }
+    }
+
+    pub fn is_gated(&self) -> bool {
+        self.gated
+    }
+
+    pub fn evaluate(
+        &mut self,
+        gpu: bool,
+        util_pct: u64,
+        vram_free_mb: u64,
+        now_sec: f64,
+    ) -> GateDecision {
+        if !gpu {
+            self.gated = true;
+            self.consecutive_bad_samples = 0;
+            self.last_reason = "no_gpu".into();
+            return GateDecision {
+                allowed: false,
+                reason: "no_gpu",
+                cooldown_remaining_sec: 0.0,
+                telemetry: GpuWorkerTelemetry::cpu_only(),
+            };
+        }
+
+        let is_busy = util_pct >= self.config.busy_threshold_pct;
+        let is_low_vram =
+            self.config.min_idle_vram_mb > 0 && vram_free_mb < self.config.min_idle_vram_mb;
+
+        let exit_busy_pct = self
+            .config
+            .busy_threshold_pct
+            .saturating_sub(self.config.busy_hysteresis_pct);
+        let exit_vram_mb = self
+            .config
+            .min_idle_vram_mb
+            .saturating_add(self.config.vram_hysteresis_mb);
+
+        let recovered_busy = util_pct < exit_busy_pct;
+        let recovered_vram = self.config.min_idle_vram_mb == 0 || vram_free_mb >= exit_vram_mb;
+
+        if !self.gated {
+            if is_busy || is_low_vram {
+                self.consecutive_bad_samples = self.consecutive_bad_samples.saturating_add(1);
+                let confirm = self.config.trip_confirm_samples.max(1);
+                if self.consecutive_bad_samples >= confirm {
+                    self.gated = true;
+                    self.cooldown_until_sec = now_sec + self.config.cooldown_sec.max(0.0);
+                    self.last_reason = if is_busy {
+                        "gpu_busy".into()
+                    } else {
+                        "insufficient_vram".into()
+                    };
+                    let rem = (self.cooldown_until_sec - now_sec).max(0.0);
+                    return GateDecision {
+                        allowed: false,
+                        reason: if is_busy { "gpu_busy" } else { "insufficient_vram" },
+                        cooldown_remaining_sec: rem,
+                        telemetry: GpuWorkerTelemetry {
+                            gpu: true,
+                            gpu_busy: is_busy,
+                            vram_free_mb,
+                        },
+                    };
+                }
+            } else {
+                self.consecutive_bad_samples = 0;
+            }
+            return GateDecision {
+                allowed: true,
+                reason: "ok",
+                cooldown_remaining_sec: 0.0,
+                telemetry: GpuWorkerTelemetry {
+                    gpu: true,
+                    gpu_busy: is_busy,
+                    vram_free_mb,
+                },
+            };
+        }
+
+        // 이미 게이트된 상태: 쿨다운이 끝나고 히스테리시스 해제 임계값을 만족해야만 복구된다.
+        if is_busy || is_low_vram {
+            self.cooldown_until_sec = self
+                .cooldown_until_sec
+                .max(now_sec + self.config.cooldown_sec.max(0.0));
+            self.last_reason = if is_busy {
+                "gpu_busy".into()
+            } else {
+                "insufficient_vram".into()
+            };
+        }
+
+        let cooldown_rem = (self.cooldown_until_sec - now_sec).max(0.0);
+        if cooldown_rem > 0.0 {
+            return GateDecision {
+                allowed: false,
+                reason: "cooldown_active",
+                cooldown_remaining_sec: cooldown_rem,
+                telemetry: GpuWorkerTelemetry {
+                    gpu: true,
+                    gpu_busy: true,
+                    vram_free_mb,
+                },
+            };
+        }
+
+        if recovered_busy && recovered_vram {
+            self.gated = false;
+            self.consecutive_bad_samples = 0;
+            self.last_reason.clear();
+            GateDecision {
+                allowed: true,
+                reason: "ok",
+                cooldown_remaining_sec: 0.0,
+                telemetry: GpuWorkerTelemetry {
+                    gpu: true,
+                    gpu_busy: false,
+                    vram_free_mb,
+                },
+            }
+        } else {
+            GateDecision {
+                allowed: false,
+                reason: if !recovered_busy {
+                    "hysteresis_busy"
+                } else {
+                    "hysteresis_vram"
+                },
+                cooldown_remaining_sec: 0.0,
+                telemetry: GpuWorkerTelemetry {
+                    gpu: true,
+                    gpu_busy: !recovered_busy,
+                    vram_free_mb,
+                },
+            }
+        }
+    }
+
+    pub fn evaluate_telemetry(
+        &mut self,
+        tel: GpuWorkerTelemetry,
+        now_sec: f64,
+    ) -> GateDecision {
+        let util = if tel.gpu_busy {
+            self.config.busy_threshold_pct
+        } else {
+            0
+        };
+        self.evaluate(tel.gpu, util, tel.vram_free_mb, now_sec)
     }
 }

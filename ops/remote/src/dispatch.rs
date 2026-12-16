@@ -342,3 +342,231 @@ where
 
     results
 }
+
+/// 단일 원격 GPU 배치 아카이브를 검증하고 1% 무작위 표본 CPU 결정성 감사를 수행한다.
+/// 불일치·변조 시 `on_audit_reject` 를 호출하고 `local_audit_fallback` 으로 폴백(fail-closed)한다.
+pub fn verify_and_audit_gpu_batch<RunLocal, VerifyItemCpu, OnReject>(
+    task: &GpuBatchTask,
+    idx: usize,
+    archive_bytes: &[u8],
+    archive_sha: &str,
+    sample_bps: u32,
+    audit_seed: Option<u64>,
+    run_local: &RunLocal,
+    verify_item_cpu: &VerifyItemCpu,
+    on_audit_reject: &OnReject,
+) -> GpuBatchDispatchResult
+where
+    RunLocal: Fn(&GpuBatchTask) -> Vec<u8>,
+    VerifyItemCpu: Fn(&GpuBatchTask, &[u8], usize) -> bool,
+    OnReject: Fn(&str, &str),
+{
+    let bid = &task.batch_id;
+    let unpacked = unpack_gpu_batch_archive(archive_bytes, archive_sha);
+    let (meta, remote_payload) = match unpacked {
+        Ok(pair) => pair,
+        Err(err) => {
+            let reason = format!("archive_invalid: {err}");
+            on_audit_reject(bid, &reason);
+            let local_payload = run_local(task);
+            let payload_sha256 = sha256_hex(&local_payload);
+            return GpuBatchDispatchResult {
+                source: "local_audit_fallback".into(),
+                status: "ok".into(),
+                payload: local_payload,
+                payload_sha256,
+                audited_items: 0,
+                audit_failure_reason: Some(reason),
+            };
+        }
+    };
+
+    if meta.kind != task.kind || (meta.item_count as usize) != task.item_count {
+        let reason = format!(
+            "batch_meta_mismatch: expected=({}, {}) actual=({}, {})",
+            task.kind.as_str(),
+            task.item_count,
+            meta.kind.as_str(),
+            meta.item_count
+        );
+        on_audit_reject(bid, &reason);
+        let local_payload = run_local(task);
+        let payload_sha256 = sha256_hex(&local_payload);
+        return GpuBatchDispatchResult {
+            source: "local_audit_fallback".into(),
+            status: "ok".into(),
+            payload: local_payload,
+            payload_sha256,
+            audited_items: 0,
+            audit_failure_reason: Some(reason),
+        };
+    }
+
+    let item_seed = audit_seed.map(|s| s ^ ((idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+    let verdict = audit_gpu_batch_items(task.item_count, sample_bps, item_seed, |item_i| {
+        verify_item_cpu(task, &remote_payload, item_i)
+    });
+
+    match verdict {
+        Ok(AuditVerdict::Passed { checked_indices }) => GpuBatchDispatchResult {
+            source: "remote_gpu".into(),
+            status: "ok".into(),
+            payload_sha256: meta.payload_sha256,
+            payload: remote_payload,
+            audited_items: checked_indices.len(),
+            audit_failure_reason: None,
+        },
+        Ok(AuditVerdict::Failed {
+            checked_indices,
+            mismatched_indices,
+        }) => {
+            let reason =
+                format!("sample_determinism_mismatch: bad_indices={mismatched_indices:?}");
+            on_audit_reject(bid, &reason);
+            let local_payload = run_local(task);
+            let payload_sha256 = sha256_hex(&local_payload);
+            GpuBatchDispatchResult {
+                source: "local_audit_fallback".into(),
+                status: "ok".into(),
+                payload: local_payload,
+                payload_sha256,
+                audited_items: checked_indices.len(),
+                audit_failure_reason: Some(reason),
+            }
+        }
+        Err(seed_err) => {
+            let reason = format!("audit_seed_error: {seed_err}");
+            on_audit_reject(bid, &reason);
+            let local_payload = run_local(task);
+            let payload_sha256 = sha256_hex(&local_payload);
+            GpuBatchDispatchResult {
+                source: "local_audit_fallback".into(),
+                status: "ok".into(),
+                payload: local_payload,
+                payload_sha256,
+                audited_items: 0,
+                audit_failure_reason: Some(reason),
+            }
+        }
+    }
+}
+
+/// 원격 GPU 배치를 폴링하는 임계 반환 경로에서 1% CPU 결정성 감사를 비동기로 파이프라이닝한다.
+/// 반환 전 모든 비동기 감사 스레드를 합류(join)하므로 불일치 시에도 fail-closed 를 100% 보장한다.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_gpu_batches_pipelined<RunLocal, RemoteFetch, VerifyItemCpu, OnReject, Clock, Sleep>(
+    tasks: &[GpuBatchTask],
+    sample_bps: u32,
+    audit_seed: Option<u64>,
+    run_local: RunLocal,
+    mut remote_fetch: Option<RemoteFetch>,
+    verify_item_cpu: VerifyItemCpu,
+    on_audit_reject: OnReject,
+    expected_sec: f64,
+    deadline_factor: f64,
+    poll_sec: f64,
+    mut clock: Clock,
+    mut sleep_fn: Sleep,
+) -> BTreeMap<String, GpuBatchDispatchResult>
+where
+    RunLocal: Fn(&GpuBatchTask) -> Vec<u8> + Sync,
+    RemoteFetch: FnMut(&str) -> Option<(Vec<u8>, String)>,
+    VerifyItemCpu: Fn(&GpuBatchTask, &[u8], usize) -> bool + Sync,
+    OnReject: Fn(&str, &str) + Sync,
+    Clock: FnMut() -> f64,
+    Sleep: FnMut(f64),
+{
+    let mut results = BTreeMap::new();
+    let Some(ref mut fetch) = remote_fetch else {
+        for task in tasks {
+            let payload = run_local(task);
+            let payload_sha256 = sha256_hex(&payload);
+            results.insert(
+                task.batch_id.clone(),
+                GpuBatchDispatchResult {
+                    source: "local".into(),
+                    status: "ok".into(),
+                    payload,
+                    payload_sha256,
+                    audited_items: 0,
+                    audit_failure_reason: None,
+                },
+            );
+        }
+        return results;
+    };
+
+    let deadline = clock() + (expected_sec * deadline_factor).max(0.0);
+    let mut pending: BTreeMap<String, usize> = tasks
+        .iter()
+        .enumerate()
+        .map(|(idx, t)| (t.batch_id.clone(), idx))
+        .collect();
+
+    let (audit_tx, audit_rx) = std::sync::mpsc::channel::<(String, GpuBatchDispatchResult)>();
+    let run_local_ref = &run_local;
+    let verify_ref = &verify_item_cpu;
+    let reject_ref = &on_audit_reject;
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        while !pending.is_empty() {
+            let keys: Vec<String> = pending.keys().cloned().collect();
+            for bid in keys {
+                let Some((archive_bytes, archive_sha)) = fetch(&bid) else {
+                    continue;
+                };
+                let idx = pending.remove(&bid).unwrap();
+                let task = &tasks[idx];
+                let tx = audit_tx.clone();
+                handles.push(scope.spawn(move || {
+                    let res = verify_and_audit_gpu_batch(
+                        task,
+                        idx,
+                        &archive_bytes,
+                        &archive_sha,
+                        sample_bps,
+                        audit_seed,
+                        run_local_ref,
+                        verify_ref,
+                        reject_ref,
+                    );
+                    let _ = tx.send((bid, res));
+                }));
+            }
+
+            if pending.is_empty() || clock() >= deadline {
+                break;
+            }
+            sleep_fn(poll_sec);
+        }
+
+        // 마감 초과 미수신 배치는 로컬 폴백 실행 (백그라운드 감사와 병렬 수행)
+        for (bid, idx) in pending {
+            let task = &tasks[idx];
+            let local_payload = run_local_ref(task);
+            let payload_sha256 = sha256_hex(&local_payload);
+            results.insert(
+                bid,
+                GpuBatchDispatchResult {
+                    source: "local_deadline_fallback".into(),
+                    status: "ok".into(),
+                    payload: local_payload,
+                    payload_sha256,
+                    audited_items: 0,
+                    audit_failure_reason: None,
+                },
+            );
+        }
+
+        for h in handles {
+            let _ = h.join();
+        }
+        drop(audit_tx);
+        for (bid, res) in audit_rx {
+            results.insert(bid, res);
+        }
+    });
+
+    results
+}
