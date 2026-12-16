@@ -15,6 +15,8 @@
 #      CI `kernel-replay` 작업이 PR 마다 `--fresh` 로 다시 확인한다. LAKE_GATE_FRESH=1 이면 여기서도 `--fresh` 를 쓴다.
 #      커널을 건너뛰고 들어간 선언(debug.skipKernelTC)은 빌드·공리 감사를 통과하지만 이 단계에서 거부된다(시험 kernel_skip_tc).
 # 실패 사유는 표준 출력에 "FAIL(...)" 로 적는다.
+# 게이트 캐시 상태는 표준 출력에 `GATE_CACHE hit|miss|off <해시12자> (<프로젝트>)` 한 줄로 남긴다.
+# CI 로그에서 이 줄을 세면 적중률이 나온다(`scripts/ci_timing.py`, 로드맵 N4).
 set -uo pipefail
 dir=$1; log=$2; shards=${3:-}; replay=
 if [ "${4:-}" = "--replay" ]; then replay=${5:?루트 모듈 이름}; fi
@@ -111,6 +113,17 @@ prune_gate_cache() {
     fi
   fi
 }
+# 게이트 캐시 적중/미스를 표준 출력에 한 줄로 남긴다. CI 로그에서 이 줄을 세면 적중률이 나온다
+# (`scripts/ci_timing.py` 가 읽는다). 해시 앞 12자는 어느 매니페스트였는지 가리는 데 쓴다.
+gate_cache_note() {
+  local state=$1 hash=${2:-}
+  if [ -n "$hash" ]; then
+    echo "GATE_CACHE $state ${hash:0:12} ($dir)"
+  else
+    echo "GATE_CACHE $state ($dir)"
+  fi
+}
+
 if [ "$cache_enabled" = "1" ] && [ -d "$dir/.lake/build" ]; then
   pre_hash=$(compute_gate_manifest "$dir")
   if [ -n "$pre_hash" ] && [ -f "$cache_dir/$pre_hash.ok" ] && [ -f "$cache_dir/$pre_hash.log" ]; then
@@ -118,8 +131,13 @@ if [ "$cache_enabled" = "1" ] && [ -d "$dir/.lake/build" ]; then
     if [ -f "$cache_dir/$pre_hash.replay" ]; then
       cp "$cache_dir/$pre_hash.replay" "$log.replay"
     fi
+    gate_cache_note hit "$pre_hash"
     exit 0
   fi
+  gate_cache_note miss "$pre_hash"
+else
+  # 캐시를 끈 실행(LAKE_GATE_CACHE=0)과 빌드 산출물이 없는 첫 빌드는 적중률 분모에서 뺀다.
+  gate_cache_note off
 fi
 
 (cd "$dir" && lake build 2>&1) > "$log"

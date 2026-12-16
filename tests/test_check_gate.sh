@@ -76,17 +76,22 @@ d_cache="$tmp/kernel_cache_test"
 cp -a "$kernel" "$d_cache"
 if bash "$gate" "$d_cache" "$d_cache.1.log" "" --replay KLawC > "$d_cache.out1" 2>&1 \
   && ls "$d_cache/.lake/gate_cache"/*.ok >/dev/null 2>&1 \
+  && grep -q "^GATE_CACHE miss " "$d_cache.out1" \
   && bash "$gate" "$d_cache" "$d_cache.2.log" "" --replay KLawC > "$d_cache.out2" 2>&1 \
+  && grep -q "^GATE_CACHE hit " "$d_cache.out2" \
   && grep -q "axiom audit ok" "$d_cache.2.log"; then
   printf '\ntheorem gate_mut_cache_sorry : False := sorry\n' >> "$d_cache/$leaf"
   if bash "$gate" "$d_cache" "$d_cache.3.log" "" --replay KLawC > "$d_cache.out3" 2>&1; then
     echo "FAIL kernel_cache_invalidation: 캐시 무효화 실패"
     fail=1
+  elif ! grep -q "^GATE_CACHE miss " "$d_cache.out3"; then
+    echo "FAIL kernel_cache_invalidation: 무효화된 실행이 GATE_CACHE miss 를 남기지 않음"
+    fail=1
   else
-    echo "ok   kernel_cache_hit_and_invalidation (hit->miss->fail)"
+    echo "ok   kernel_cache_report (miss->hit->miss) 와 무효화"
   fi
 else
-  echo "FAIL kernel_cache_hit: 캐시 생성 또는 히트 실패"
+  echo "FAIL kernel_cache_hit: 캐시 생성·히트 또는 GATE_CACHE hit/miss 줄 기록 실패"
   cat "$d_cache.out1" "$d_cache.out2" 2>/dev/null || true
   fail=1
 fi
