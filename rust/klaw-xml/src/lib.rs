@@ -57,8 +57,12 @@ fn is_para_mark(c: char) -> bool {
 struct Rx {
     /// ART_SPLIT 의 앞보기 본문: 줄 첫머리에서 고정해 맞춘다
     art_split: Regex,
+    /// 조문 인용으로 시작하는 본문 행 — 새 조가 아니다 (#581)
+    art_citation_line: Regex,
     /// ITEM_SPLIT 의 앞보기 본문
     item_split: Regex,
+    /// 날짜로 시작하는 본문 행 — 호가 아니다 (#581)
+    date_line: Regex,
     para_item_head: Regex,
     art_text_head: Regex,
     item_no: Regex,
@@ -70,7 +74,7 @@ struct Rx {
     heading_any: Regex,
     /// '제2장 내지 제5장' 인용 구간 — 표제가 아니라 본문이다
     heading_ref_range: Regex,
-    /// 장·절 인용으로 시작하는 본문 행 — 표제가 아니다 (#550)
+    /// 장·절 인용으로 시작하는 본문 행 — 표제가 아니다 (#550, #578)
     heading_ref_body: Regex,
 }
 
@@ -83,8 +87,12 @@ fn rx() -> &'static Rx {
         Rx {
             // (?m)(?=^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s*(?:\(|\s|$))
             art_split: mk(format!(r"(?m)\A{s}*제{s}*{d}+{s}*조(?:{s}*의{s}*{d}+)?{s}*(?:\(|{s}|$)")),
+            art_citation_line: mk(format!(
+                r"\A{s}*제{s}*{d}+{s}*조(?:{s}*의{s}*{d}+)?{s}+(?:제{s}*{d}+{s}*(?:항|호)|(?:및|또는|과|와|내지|부터|까지|의|에|을|를|은|는|이|가)(?:{s}|$))"
+            )),
             // (?m)(?=^\s*\d+(?:의\d+)?\.\s)
             item_split: mk(format!(r"\A{s}*{d}+(?:의{d}+)?\.{s}")),
+            date_line: mk(format!(r"\A{s}*{d}{{4}}\.{s}*{d}{{1,2}}\.{s}*{d}{{1,2}}\.")),
             // \s*(\d+)(?:의(\d+))?\.
             para_item_head: mk(format!(r"\A{s}*({d}+)(?:의({d}+))?\.")),
             // 제\s*(\d+)\s*조(?:\s*의\s*(\d+))?\s*(?:\(([^)]*)\))?
@@ -100,8 +108,12 @@ fn rx() -> &'static Rx {
             heading_any: mk(format!(r"(?m)^{s}*제{s}*{d}+{s}*(편|장|절)({s}|$|<)")),
             // 제\s*\d+\s*(편|장|절)\s*내지\s*제\s*\d+\s*(편|장|절)
             heading_ref_range: mk(format!(r"제{s}*{d}+{s}*(편|장|절){s}*내지{s}*제{s}*{d}+{s}*(편|장|절)")),
+            // #550, #578: 첫 단위(제N편/장/절) 뒤에 (및/과/와/또는/혹은) 병렬이나 다른 단위 참조가
+            // 이어지고 조사로 끝나면 표제가 아닌 본문 행이다.
+            // 예: '제2편 제1장의 …', '제2장 또는 제3장의 …', '제3장 제1절 및 제2절에서 …'
+            // 조사 뒤에는 공백이나 줄 끝이 와야 '제2장 에너지' 같은 표제를 본문으로 오인하지 않는다.
             heading_ref_body: mk(format!(
-                r"\A{s}*제{s}*{d}+{s}*(?:편|장|절)(?:{s}*(?:및|과|와){s}*제{s}*{d}+{s}*(?:편|장|절){s}*(?:의|에|을|를|과|와|부터|까지)|{s}+제{s}*{d}+{s}*절{s}*(?:의|에|을|를|과|와|부터|까지)|{s}+(?:의|에|을|를|과|와|부터|까지)(?:{s}|$))"
+                r"\A{s}*제{s}*{d}+{s}*(?:편|장|절)(?:{s}*(?:(?:및|과|와|또는|혹은){s}*)?제{s}*{d}+{s}*(?:편|장|절))*{s}*(?:의|에서|에도|에는|에만|을|를|과|와|부터|까지|에)(?:{s}|$)"
             )),
         }
     })
@@ -149,13 +161,39 @@ fn split_lookahead<'a>(text: &'a str, at: impl Fn(&'a str, usize) -> bool, line_
 }
 
 fn art_split(text: &str) -> Vec<&str> {
-    let r = &rx().art_split;
-    split_lookahead(text, |t, i| i < t.len() && r.is_match(&t[i..]), true)
+    let r = rx();
+    split_lookahead(
+        text,
+        |t, i| i < t.len() && r.art_split.is_match(&t[i..]) && !r.art_citation_line.is_match(&t[i..]),
+        true,
+    )
 }
 
 fn item_split(text: &str) -> Vec<&str> {
-    let r = &rx().item_split;
-    split_lookahead(text, |t, i| i < t.len() && r.is_match(&t[i..]), true)
+    let r = rx();
+    split_lookahead(
+        text,
+        |t, i| i < t.len() && r.item_split.is_match(&t[i..]) && !r.date_line.is_match(&t[i..]),
+        true,
+    )
+}
+
+/// 중첩 괄호를 포함한 조 제목과 머리말 끝 위치를 찾는다 (#581).
+fn article_title(body: &str, title_start: usize) -> (String, usize) {
+    let open = title_start - 1;
+    let mut depth = 0usize;
+    for (i, c) in body[open..].char_indices() {
+        if c == '(' {
+            depth += 1;
+        } else if c == ')' {
+            depth -= 1;
+            if depth == 0 {
+                let close = open + i;
+                return (body[title_start..close].to_string(), close + c.len_utf8());
+            }
+        }
+    }
+    (body[title_start..].to_string(), body.len())
 }
 
 fn para_split(text: &str) -> Vec<&str> {
@@ -289,39 +327,45 @@ fn para_from_text(no: Int, text: &str) -> R<Para> {
 fn articles_from_text(full: &str) -> R<Vec<Art>> {
     // #318: 장·절 표제 행('제2장 조직' 등)을 줄 단위 제거 — 제거하지 않으면 앞 조문 본문에 섞여 들어온다.
     // 중간 인용('제2장의', '제2편제1장')은 장·절 뒤에 공백이 없어 heading_line 이 거부한다.
-    // #550: 장·절 인용으로 시작하는 본문 행과 서술어로 끝나는 문장은 표제가 아니다.
+    // #550, #578: 장·절 인용으로 시작하는 본문 행과 서술어로 끝나는 문장은 표제가 아니다.
     let owned;
     let full: &str = if rx().heading_any.is_match(full) {
         let ends_with_da = |ln: &str| -> bool {
+            // #578: 개정 연혁 꼬리표를 뗀 뒤 '다.'로 끝나는 서술형 문장인지 본다.
+            // 반각 괄호뿐 아니라 전각 괄호(＜ ＞, （ ）, ［ ］, 【 】, 《 》, ｛ ｝, 「 」, 〔 〕)도 벗긴다.
+            const CLOSERS: &[(char, char)] = &[
+                ('>', '<'),
+                (']', '['),
+                ('〉', '〈'),
+                (')', '('),
+                ('＞', '＜'),
+                ('）', '（'),
+                ('］', '［'),
+                ('】', '【'),
+                ('》', '《'),
+                ('｝', '｛'),
+                ('」', '「'),
+                ('〕', '〔'),
+            ];
             let mut s = strip(ln);
             while !s.is_empty() {
-                if s.ends_with('>') {
-                    if let Some(i) = s.rfind('<') {
-                        s = strip(&s[..i]);
-                        continue;
-                    }
-                } else if s.ends_with(']') {
-                    if let Some(i) = s.rfind('[') {
-                        s = strip(&s[..i]);
-                        continue;
-                    }
-                } else if s.ends_with('〉') {
-                    if let Some(i) = s.rfind('〈') {
-                        s = strip(&s[..i]);
-                        continue;
-                    }
-                } else if s.ends_with(')') {
-                    if let Some(i) = s.rfind('(') {
-                        s = strip(&s[..i]);
-                        continue;
-                    }
-                } else if s.ends_with("&gt;") {
+                if s.ends_with("&gt;") {
                     if let Some(i) = s.rfind("&lt;") {
                         s = strip(&s[..i]);
                         continue;
                     }
                 }
-                break;
+                let mut cut = None;
+                for (close, open) in CLOSERS {
+                    if s.ends_with(*close) {
+                        cut = s.rfind(*open);
+                        break;
+                    }
+                }
+                match cut {
+                    Some(i) => s = strip(&s[..i]),
+                    None => break,
+                }
             }
             s.ends_with("다.")
         };
@@ -347,7 +391,10 @@ fn articles_from_text(full: &str) -> R<Vec<Art>> {
             None => continue,
         };
         let code = artnum(m.get(1).unwrap().as_str(), m.get(2).map_or("", |g| g.as_str()))?;
-        let mend = m.get(0).unwrap().end();
+        let (title, mend) = match m.get(3) {
+            Some(g) => article_title(body, g.start()),
+            None => (String::new(), m.get(0).unwrap().end()),
+        };
         let mut paras = Vec::new();
         let rest = &body[mend..];
         let ps = para_split(rest);
@@ -378,7 +425,7 @@ fn articles_from_text(full: &str) -> R<Vec<Art>> {
         }
         arts.push(Art {
             code,
-            title: m.get(3).map_or("", |g| g.as_str()).to_string(),
+            title,
             text: strip(&head).to_string(),
             deleted: deleted(body),
             paras,
@@ -1784,6 +1831,72 @@ mod heading_tests {
         // 개정 연혁 태그가 붙은 실제 표제는 계속 제거한다.
         let arts = articles_from_text("제1조(목적) 가.\n제2장 조직 및 운영 <개정 2024. 1. 1.>\n제2조(소장) ① 나.").unwrap();
         assert_eq!(arts[0].text, "제1조(목적) 가.");
+    }
+
+    #[test]
+    fn chapter_citation_body_lines_in_extra_shapes_are_preserved() {
+        // #578: 편+장 결합, '또는' 병렬, '제N절' 병렬, 전각 괄호 꼬리표가 붙은 서술형 행을 보존한다.
+        for line in [
+            "제2편 제1장의 규정에 따른 서류",
+            "제2장 또는 제3장의 규정에 따른 서류",
+            "제3장 제1절 및 제2절에서 정하는 절차",
+            "제2장 조직에 관한 사항은 별표와 같다. ＜개정 2024. 1. 1.＞",
+            "제2장 조직에 관한 사항은 별표와 같다. （전문개정 2024. 1. 1.）",
+            "제2장 조직에 관한 사항은 별표와 같다. 〔개정 2024. 1. 1.〕",
+        ] {
+            let text = format!("제1조(목적) 가.\n{line}\n제2조(소장) ① 나.");
+            let arts = articles_from_text(&text).unwrap();
+            assert!(arts[0].text.contains(line), "body line lost: {line} / {}", arts[0].text);
+            assert_eq!(arts.len(), 2);
+        }
+
+        // 같은 모양의 정상 표제는 계속 제거한다.
+        for heading in [
+            "제2장 조직",
+            "제2장 에너지",
+            "제2장 제1절 조직",
+            "제2장 조직 및 운영",
+            "제2장 조직 및 운영 <개정 2024. 1. 1.>",
+            "제2장 조직 및 운영 ＜개정 2024. 1. 1.＞",
+        ] {
+            let text = format!("제1조(목적) 가.\n{heading}\n제2조(소장) ① 나.");
+            let arts = articles_from_text(&text).unwrap();
+            assert_eq!(arts[0].text, "제1조(목적) 가.", "heading not removed: {heading}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod text_article_tests {
+    use super::{articles_from_text, Int};
+
+    #[test]
+    fn citation_line_does_not_start_a_new_article() {
+        let arts = articles_from_text(
+            "제2조(벌칙) 다음 각 호의 어느 하나에 해당하는 자는 처벌한다.\n제5조 제1항을 위반한 자\n제3조(준용) 제1조의 규정을 준용한다.",
+        )
+        .unwrap();
+        let codes: Vec<Int> = arts.iter().map(|a| a.code.clone()).collect();
+        assert_eq!(codes, vec![Int::Small(2000), Int::Small(3000)]);
+        assert!(arts[0].text.contains("제5조 제1항을 위반한 자"), "{}", arts[0].text);
+    }
+
+    #[test]
+    fn date_lines_are_not_item_numbers() {
+        let arts = articles_from_text(
+            "제2조(시행) 다음 각 호의 구분에 따른다.\n2026. 1. 1.부터 시행하는 사항\n2027. 1. 1.부터 시행하는 사항",
+        )
+        .unwrap();
+        assert_eq!(arts.len(), 1);
+        assert!(arts[0].paras.iter().all(|p| p.items.is_empty()));
+        assert!(arts[0].text.contains("2026. 1. 1.부터 시행하는 사항"), "{}", arts[0].text);
+        assert!(arts[0].text.contains("2027. 1. 1.부터 시행하는 사항"), "{}", arts[0].text);
+    }
+
+    #[test]
+    fn nested_parentheses_in_article_title_are_preserved() {
+        let arts = articles_from_text("제1조(정의(용어)) 이 훈령에서 사용하는 용어는 다음과 같다.").unwrap();
+        assert_eq!(arts[0].title, "정의(용어)");
     }
 }
 

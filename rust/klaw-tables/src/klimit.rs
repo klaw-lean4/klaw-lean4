@@ -11,7 +11,7 @@ use regex::Regex;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -1583,27 +1583,17 @@ pub fn main(args: &[String]) {
     let out = out.expect("--out");
     std::fs::create_dir_all(&out).unwrap();
 
-    let input: Box<dyn BufRead> = if laws_path == "-" {
-        Box::new(BufReader::new(std::io::stdin()))
-    } else {
-        Box::new(BufReader::with_capacity(1 << 20, File::open(&laws_path).expect("법령 JSONL 을 열지 못함")))
-    };
-    let mut laws: Vec<Law> = Vec::new();
-    for ln in input.lines() {
-        let ln = ln.expect("입력을 읽지 못함");
-        if ln.trim().is_empty() {
-            continue;
-        }
-        if let Some(l) = Law::from_line(&ln).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::exit(2);
-        }) {
-            laws.push(l);
-        }
-    }
+    let laws = crate::law::read_laws_compact(&laws_path).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    });
+    let out_j = run(&laws, &out, no_lean);
+    println!("{}", out_j.dumps());
+}
 
-    let mut tables = find_tables(&laws);
-    let frame = penal_frame(&laws);
+pub fn run(laws: &[Law], out: &Path, no_lean: bool) -> J {
+    let mut tables = find_tables(laws);
+    let frame = penal_frame(laws);
     let mut faults: Vec<J> = Vec::new();
     if let Some(ref ord) = frame.order {
         let want: Vec<String> = KERNEL_ORDER.iter().map(|s| s.to_string()).collect();
@@ -1622,12 +1612,12 @@ pub fn main(args: &[String]) {
         }
     }
     let (mut crimes, fails, fail_ex) = if !tables.is_empty() {
-        scan_penalties(&laws, &frame)
+        scan_penalties(laws, &frame)
     } else {
         (Vec::new(), Vec::new(), Vec::new())
     };
     let (mods, eqs, _sigs_n) = if !no_lean && tables.iter().any(|t| t.rows.is_some()) {
-        emit(&mut tables, &crimes, &out)
+        emit(&mut tables, &crimes, out)
     } else {
         (Vec::new(), Vec::new(), 0)
     };
@@ -1665,7 +1655,7 @@ pub fn main(args: &[String]) {
             }
             c.limit = Some(CrimeLimit { r1a, r1a_lit, r1b, r1b_lit, r2a, r2a_lit, r2b, r2b_lit });
         }
-        overrides = scan_overrides(&laws, &crimes, |c| {
+        overrides = scan_overrides(laws, &crimes, |c| {
             heaviest(&c.pens).and_then(|(k, hi)| spec(&rel_r1, false, &rows0, k, hi))
         });
         for o in &mut overrides {
@@ -1771,11 +1761,10 @@ pub fn main(args: &[String]) {
         },
         if !faults.is_empty() { format!(", 커널 순서 어긋남 {}", faults.len()) } else { String::new() }
     );
-    let out_j = J::Obj(vec![
+    J::Obj(vec![
         ("mods", J::Arr(mods.iter().map(|m| J::Str(m.clone())).collect())),
         ("line", J::Str(line)),
-    ]);
-    println!("{}", out_j.dumps());
+    ])
 }
 
 #[cfg(test)]

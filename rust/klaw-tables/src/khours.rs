@@ -2036,22 +2036,11 @@ pub fn main(args: &[String]) {
     }
     let laws_path = laws_path.expect("--laws 필요");
     let out = out.expect("--out 필요");
-    let raw = fs::read_to_string(&laws_path).unwrap_or_else(|e| {
-        eprintln!("--laws 읽기 실패: {e}");
+    std::fs::create_dir_all(&out).unwrap();
+    let laws = crate::law::read_laws_compact(&laws_path).unwrap_or_else(|e| {
+        eprintln!("{e}");
         std::process::exit(2);
     });
-    let mut laws = Vec::new();
-    for line in raw.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Some(l) = Law::from_line(line).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::exit(2);
-        }) {
-            laws.push(l);
-        }
-    }
     let mut files = Vec::new();
     if !files_list.is_empty() && Path::new(&files_list).exists() {
         if let Ok(s) = fs::read_to_string(&files_list) {
