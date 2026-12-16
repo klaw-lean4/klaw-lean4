@@ -415,7 +415,7 @@ pub fn open_store_fast(store_dir: &Path) -> Result<(StoreManifest, KlawGraph), S
     Ok((m, graph))
 }
 
-/// Zero-copy `KlawGraphView` 기반 빠른 스토어 열기 (`Arc<[u8]>` 백킹, 문자열·CSR/CSC 배열 힙 복사 생략).
+/// Zero-copy `KlawGraphView` 기반 빠른 스토어 열기 (`GraphBacking` 힙 백킹, 문자열·CSR/CSC 배열 힙 복사 생략).
 pub fn open_store_view(store_dir: &Path) -> Result<(StoreManifest, KlawGraphView), String> {
     let m = load_current_manifest(store_dir)?;
     validate_rel_filename(&m.graph_file)?;
