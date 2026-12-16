@@ -752,9 +752,15 @@ fn val_to_j(v: &Value) -> J {
 }
 
 fn scan(laws: &[Law]) -> (Vec<Pair>, BTreeMap<String, i64>) {
+    // 비문맥(!context) 대상 법령이 이미 있으면 뒤따르는 문맥(context) 그림자가 덮어쓰지 못하게 한다 (#547).
     let mut by: HashMap<&str, usize> = HashMap::with_capacity(laws.len());
     for (idx, l) in laws.iter().enumerate() {
-        by.insert(l.name.as_str(), idx);
+        let keep_existing = by
+            .get(l.name.as_str())
+            .is_some_and(|&prev| !laws[prev].is_context() && l.is_context());
+        if !keep_existing {
+            by.insert(l.name.as_str(), idx);
+        }
     }
     // 각 법령의 units 를 한 번씩만 지연 계산
     let unit_cache: Vec<OnceLock<Vec<(i64, i64, i64, String)>>> = (0..laws.len()).map(|_| OnceLock::new()).collect();
@@ -772,8 +778,7 @@ fn scan(laws: &[Law]) -> (Vec<Pair>, BTreeMap<String, i64>) {
             if l.is_context() {
                 return (pairs, why);
             }
-            let self_idx = by[l.name.as_str()];
-            for &(art, para, item, ref text) in get_units(self_idx) {
+            for &(art, para, item, ref text) in get_units(li) {
                 if !text.contains("불구하고") || !r.frac.is_match(text) {
                     continue;
                 }
@@ -842,7 +847,6 @@ fn scan(laws: &[Law]) -> (Vec<Pair>, BTreeMap<String, i64>) {
                     Ok(c) => c,
                     Err(e) => { *why.entry(e.to_string()).or_insert(0) += 1; continue; }
                 };
-                let _ = li;
                 let st: String = r.ws.replace_all(text, " ").chars().take(300).collect();
                 let gt: String = r.ws.replace_all(&tgt[0].3, " ").chars().take(300).collect();
                 pairs.push(Pair {
@@ -1115,4 +1119,60 @@ pub fn main(args: &[String]) {
         ("line", J::Str(line)),
     ]);
     println!("{}", out_j.dumps());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn law(raw: &str) -> Law {
+        Law::from_line(raw).unwrap().unwrap()
+    }
+
+    #[test]
+    fn scan_preserves_non_context_law_over_later_context_shadow() {
+        let raw = law(
+            r#"{"id":"RAW","name":"시험정족수법","kind":"법률","context":false,"articles":[{"code":1000,"text":"제1조(위원회의 의결)","paras":[{"no":1,"text":"① 위원회의 회의는 재적위원 과반수의 출석과 출석위원 과반수의 찬성으로 의결한다.","items":[]},{"no":2,"text":"② 제1항에도 불구하고 해산에 관한 사항은 재적위원 과반수의 출석과 출석위원 3분의 2 이상의 찬성으로 의결한다.","items":[]}]}]}"#,
+        );
+        let context = law(
+            r#"{"id":"CTX","name":"시험정족수법","kind":"법률","context":true,"articles":[{"code":1000,"text":"","paras":[]}]}"#,
+        );
+        let (pairs, why) = scan(&[raw, context]);
+        assert_eq!(pairs.len(), 1, "trailing context shadow must not erase quorum pair: {why:?}");
+        assert_eq!(pairs[0].law, Value::String("RAW".to_string()));
+        assert_eq!(pairs[0].gen_law, Value::String("RAW".to_string()));
+        assert_eq!(pairs[0].cert.rel, "narrower");
+    }
+
+    #[test]
+    fn scan_resolves_cross_law_target_to_non_context_law_over_context_shadow() {
+        let target = law(
+            r#"{"id":"TARGET_RAW","name":"시험정족수법","kind":"법률","context":false,"articles":[{"code":1000,"text":"제1조(위원회의 의결) 위원회의 회의는 재적위원 과반수의 출석과 출석위원 과반수의 찬성으로 의결한다.","paras":[]}]}"#,
+        );
+        let special = law(
+            r#"{"id":"SPECIAL","name":"시험정족수특례법","kind":"법률","context":false,"articles":[{"code":1000,"text":"제1조(해산의 특례) 「시험정족수법」 제1조에도 불구하고 해산에 관한 사항은 재적위원 과반수의 출석과 출석위원 3분의 2 이상의 찬성으로 의결한다.","paras":[]}]}"#,
+        );
+        let context = law(
+            r#"{"id":"TARGET_CTX","name":"시험정족수법","kind":"법률","context":true,"articles":[{"code":1000,"text":"","paras":[]}]}"#,
+        );
+        let (pairs, why) = scan(&[target, special, context]);
+        assert_eq!(pairs.len(), 1, "cross-law target must not resolve to context shadow: {why:?}");
+        assert_eq!(pairs[0].law, Value::String("SPECIAL".to_string()));
+        assert_eq!(pairs[0].gen_law, Value::String("TARGET_RAW".to_string()));
+        assert_eq!(pairs[0].cert.rel, "narrower");
+    }
+
+    #[test]
+    fn scan_uses_non_context_law_after_earlier_context_shadow() {
+        let context = law(
+            r#"{"id":"CTX","name":"시험정족수법","kind":"법률","context":true,"articles":[{"code":1000,"text":"","paras":[]}]}"#,
+        );
+        let raw = law(
+            r#"{"id":"RAW","name":"시험정족수법","kind":"법률","context":false,"articles":[{"code":1000,"text":"제1조(위원회의 의결)","paras":[{"no":1,"text":"① 위원회의 회의는 재적위원 과반수의 출석과 출석위원 과반수의 찬성으로 의결한다.","items":[]},{"no":2,"text":"② 제1항에도 불구하고 해산에 관한 사항은 재적위원 과반수의 출석과 출석위원 3분의 2 이상의 찬성으로 의결한다.","items":[]}]}]}"#,
+        );
+        let (pairs, why) = scan(&[context, raw]);
+        assert_eq!(pairs.len(), 1, "earlier context shadow must not hide later raw law: {why:?}");
+        assert_eq!(pairs[0].law, Value::String("RAW".to_string()));
+        assert_eq!(pairs[0].gen_law, Value::String("RAW".to_string()));
+    }
 }
