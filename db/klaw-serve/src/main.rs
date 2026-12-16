@@ -101,7 +101,7 @@ fn main() -> ExitCode {
             }
         }
     } else {
-        pg_psql.map(|psql_cmd| Plane2Backend::Psql { psql_cmd })
+        pg_psql.map(Plane2Backend::psql)
     };
 
     let resolved_openapi = openapi_path.or_else(|| find_default_openapi_path(&sdir));

@@ -12,14 +12,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    mpsc, Arc, Mutex,
 };
+use std::time::{Duration, Instant};
 
 // ============================================================
 // OpenAPI 3.1 응답 스키마 (`db/openapi.yaml` 1:1 대응)
@@ -310,9 +311,290 @@ impl Plane2Snapshot {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct PsqlPoolStats {
+    pub spawns: AtomicU64,
+    pub reuses: AtomicU64,
+    pub respawns: AtomicU64,
+    pub queries: AtomicU64,
+}
+
+enum PsqlWorkerError {
+    BrokenPipe(String),
+    QueryFailed(String),
+}
+
+struct PsqlWorker {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    stderr_lines: Arc<Mutex<VecDeque<String>>>,
+    seq: u64,
+}
+
+impl PsqlWorker {
+    fn spawn(psql_cmd: &str) -> Result<Self, String> {
+        let tokens = split_cmd_tokens(psql_cmd)?;
+        let Some((prog, rest)) = tokens.split_first() else {
+            return Err("빈 --pg-psql 명령".into());
+        };
+        let mut cmd = Command::new(prog);
+        for arg in rest {
+            cmd.arg(arg);
+        }
+        cmd.args(["-X", "-A", "-t", "-q", "-v", "ON_ERROR_STOP=1"]);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| format!("psql 실행 실패: {e}"))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "psql stdin 핸들 획득 실패".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "psql stdout 핸들 획득 실패".to_string())?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| "psql stderr 핸들 획득 실패".to_string())?;
+
+        let stderr_lines = Arc::new(Mutex::new(VecDeque::with_capacity(64)));
+        let stderr_bg = Arc::clone(&stderr_lines);
+        let _ = std::thread::Builder::new()
+            .name("klaw-psql-stderr".into())
+            .spawn(move || {
+                let mut reader = BufReader::new(stderr);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let trimmed = line.trim().to_string();
+                            if !trimmed.is_empty() {
+                                let mut q = stderr_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                if q.len() >= 64 {
+                                    q.pop_front();
+                                }
+                                q.push_back(trimmed);
+                            }
+                        }
+                    }
+                }
+            });
+
+        let preamble =
+            "SET standard_conforming_strings = on;\nSET default_transaction_read_only = on;\n";
+        if let Err(e) = stdin
+            .write_all(preamble.as_bytes())
+            .and_then(|_| stdin.flush())
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("psql 초기화 쓰기 실패: {e}"));
+        }
+
+        Ok(Self {
+            child,
+            stdin: Some(stdin),
+            stdout: BufReader::new(stdout),
+            stderr_lines,
+            seq: 0,
+        })
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn drain_stderr(&self) -> Vec<String> {
+        let mut q = self.stderr_lines.lock().unwrap_or_else(|e| e.into_inner());
+        q.drain(..).collect()
+    }
+
+    fn query_json_lines(&mut self, sql: &str) -> Result<Vec<String>, PsqlWorkerError> {
+        let _ = self.drain_stderr();
+        self.seq = self.seq.wrapping_add(1);
+        let sentinel = format!("__KLAW_PSQL_END_{}__", self.seq);
+        let mut payload = String::with_capacity(sql.len() + 64);
+        payload.push_str(sql);
+        if !sql.ends_with('\n') {
+            payload.push('\n');
+        }
+        payload.push_str(&format!("SELECT '{sentinel}';\n"));
+
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err(PsqlWorkerError::BrokenPipe("psql stdin 닫힘".into()));
+        };
+        if let Err(e) = stdin
+            .write_all(payload.as_bytes())
+            .and_then(|_| stdin.flush())
+        {
+            return Err(PsqlWorkerError::BrokenPipe(format!(
+                "psql stdin 쓰기 실패: {e}"
+            )));
+        }
+
+        let mut out = Vec::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match self.stdout.read_line(&mut line) {
+                Ok(0) => {
+                    let errs = self.drain_stderr();
+                    let detail = if errs.is_empty() {
+                        "예기치 않은 EOF".to_string()
+                    } else {
+                        errs.join(" | ")
+                    };
+                    return Err(PsqlWorkerError::BrokenPipe(format!(
+                        "psql 프로세스 종료: {detail}"
+                    )));
+                }
+                Ok(_) => {
+                    let t = line.trim();
+                    if t == sentinel {
+                        break;
+                    }
+                    if !t.is_empty() {
+                        out.push(t.to_string());
+                    }
+                }
+                Err(e) => {
+                    return Err(PsqlWorkerError::BrokenPipe(format!(
+                        "psql stdout 읽기 실패: {e}"
+                    )));
+                }
+            }
+        }
+
+        let errs = self.drain_stderr();
+        if let Some(err_msg) = errs
+            .iter()
+            .find(|l| l.starts_with("ERROR:") || l.starts_with("FATAL:") || l.starts_with("PANIC:"))
+        {
+            return Err(PsqlWorkerError::QueryFailed(format!(
+                "psql 쿼리 오류: {err_msg}"
+            )));
+        }
+        Ok(out)
+    }
+}
+
+impl Drop for PsqlWorker {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.wait();
+    }
+}
+
+/// Plane 2 PostgreSQL `psql` 영속 코프로세스 워커 풀 (요청별 프로세스 스폰 제거 + broken-pipe 자동 재스폰).
+pub struct PsqlPool {
+    psql_cmd: String,
+    max_size: usize,
+    idle: Mutex<Vec<PsqlWorker>>,
+    pub stats: PsqlPoolStats,
+}
+
+impl PsqlPool {
+    pub fn new(psql_cmd: impl Into<String>) -> Self {
+        let max_size = std::env::var("KLAW_PG_POOL_SIZE")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(4)
+            .clamp(1, 32);
+        Self::with_max_size(psql_cmd, max_size)
+    }
+
+    pub fn with_max_size(psql_cmd: impl Into<String>, max_size: usize) -> Self {
+        Self {
+            psql_cmd: psql_cmd.into(),
+            max_size: max_size.clamp(1, 32),
+            idle: Mutex::new(Vec::new()),
+            stats: PsqlPoolStats::default(),
+        }
+    }
+
+    pub fn idle_len(&self) -> usize {
+        self.idle.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn run_json_lines(&self, sql: &str) -> Result<Vec<String>, String> {
+        self.stats.queries.fetch_add(1, Ordering::Relaxed);
+        let mut pooled = {
+            let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            guard.pop()
+        };
+        let from_pool;
+        let mut worker = loop {
+            if let Some(mut w) = pooled.take() {
+                if w.is_alive() {
+                    self.stats.reuses.fetch_add(1, Ordering::Relaxed);
+                    from_pool = true;
+                    break w;
+                }
+                self.stats.respawns.fetch_add(1, Ordering::Relaxed);
+                drop(w);
+                continue;
+            }
+            self.stats.spawns.fetch_add(1, Ordering::Relaxed);
+            from_pool = false;
+            break PsqlWorker::spawn(&self.psql_cmd)?;
+        };
+
+        match worker.query_json_lines(sql) {
+            Ok(lines) => {
+                if worker.is_alive() {
+                    let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.len() < self.max_size {
+                        guard.push(worker);
+                    }
+                }
+                Ok(lines)
+            }
+            Err(PsqlWorkerError::BrokenPipe(_)) if from_pool => {
+                drop(worker);
+                self.stats.respawns.fetch_add(1, Ordering::Relaxed);
+                self.stats.spawns.fetch_add(1, Ordering::Relaxed);
+                let mut fresh = PsqlWorker::spawn(&self.psql_cmd)?;
+                match fresh.query_json_lines(sql) {
+                    Ok(lines) => {
+                        if fresh.is_alive() {
+                            let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.len() < self.max_size {
+                                guard.push(fresh);
+                            }
+                        }
+                        Ok(lines)
+                    }
+                    Err(PsqlWorkerError::BrokenPipe(e) | PsqlWorkerError::QueryFailed(e)) => Err(e),
+                }
+            }
+            Err(PsqlWorkerError::QueryFailed(e)) => {
+                if worker.is_alive() {
+                    let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.len() < self.max_size {
+                        guard.push(worker);
+                    }
+                }
+                Err(e)
+            }
+            Err(PsqlWorkerError::BrokenPipe(e)) => Err(e),
+        }
+    }
+}
+
 pub enum Plane2Backend {
     Snapshot(Plane2Snapshot),
-    Psql { psql_cmd: String },
+    Psql(PsqlPool),
+}
+
+impl Plane2Backend {
+    pub fn psql(psql_cmd: impl Into<String>) -> Self {
+        Self::Psql(PsqlPool::new(psql_cmd))
+    }
 }
 
 fn sql_quote_literal(s: &str) -> String {
@@ -345,44 +627,6 @@ fn split_cmd_tokens(raw: &str) -> Result<Vec<String>, String> {
     Ok(tokens)
 }
 
-fn run_psql_json_lines(psql_cmd: &str, sql: &str) -> Result<Vec<String>, String> {
-    let tokens = split_cmd_tokens(psql_cmd)?;
-    let Some((prog, rest)) = tokens.split_first() else {
-        return Err("빈 --pg-psql 명령".into());
-    };
-    let mut cmd = Command::new(prog);
-    for arg in rest {
-        cmd.arg(arg);
-    }
-    cmd.args(["-X", "-A", "-t", "-q"]);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("psql 실행 실패: {e}"))?;
-    if let Some(mut sin) = child.stdin.take() {
-        let preamble = "SET standard_conforming_strings = on;\nSET default_transaction_read_only = on;\n";
-        sin.write_all(preamble.as_bytes())
-            .and_then(|_| sin.write_all(sql.as_bytes()))
-            .map_err(|e| format!("psql stdin 쓰기 실패: {e}"))?;
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("psql 대기 실패: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "psql 종료 오류({}): {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(String::from)
-        .collect())
-}
-
 impl Plane2Backend {
     pub fn get_law(&self, law_id: &str, as_of: &str) -> Result<Option<LawVersion>, String> {
         match self {
@@ -391,7 +635,7 @@ impl Plane2Backend {
                 .iter()
                 .find(|v| v.law_id == law_id && daterange_contains(&v.valid, as_of))
                 .cloned()),
-            Self::Psql { psql_cmd } => {
+            Self::Psql(pool) => {
                 let sql = format!(
                     "SELECT row_to_json(t) FROM (\
                      SELECT lv.mst, lv.law_id, l.kind, l.level, lv.name, \
@@ -404,7 +648,7 @@ impl Plane2Backend {
                     sql_quote_literal(law_id),
                     sql_quote_literal(as_of)
                 );
-                let lines = run_psql_json_lines(psql_cmd, &sql)?;
+                let lines = pool.run_json_lines(&sql)?;
                 match lines.first() {
                     Some(ln) => serde_json::from_str::<LawVersion>(ln)
                         .map(Some)
@@ -440,7 +684,7 @@ impl Plane2Backend {
                 });
                 Ok(Some(items))
             }
-            Self::Psql { psql_cmd } => {
+            Self::Psql(pool) => {
                 if self.get_law(law_id, as_of)?.is_none() {
                     return Ok(None);
                 }
@@ -454,7 +698,7 @@ impl Plane2Backend {
                     sql_quote_literal(law_id),
                     sql_quote_literal(as_of)
                 );
-                let lines = run_psql_json_lines(psql_cmd, &sql)?;
+                let lines = pool.run_json_lines(&sql)?;
                 let mut out = Vec::with_capacity(lines.len());
                 for ln in lines {
                     out.push(
@@ -495,13 +739,13 @@ impl Plane2Backend {
                 }
                 Ok(visited.into_iter().collect())
             }
-            Self::Psql { psql_cmd } => {
+            Self::Psql(pool) => {
                 let sql = format!(
                     "SELECT impacted_law_id FROM impact_law_closure({}, {}::date) ORDER BY impacted_law_id ASC;\n",
                     sql_quote_literal(target_law_id),
                     sql_quote_literal(as_of)
                 );
-                run_psql_json_lines(psql_cmd, &sql)
+                pool.run_json_lines(&sql)
             }
         }
     }
@@ -529,7 +773,7 @@ impl Plane2Backend {
                     &mut edges,
                 ))
             }
-            Self::Psql { psql_cmd } => {
+            Self::Psql(pool) => {
                 let sql = format!(
                     "SELECT row_to_json(t) FROM (\
                      SELECT hop, law_id, via_kind FROM shortest_impact_path({}, {}, {}::date, {})\
@@ -539,7 +783,7 @@ impl Plane2Backend {
                     sql_quote_literal(as_of),
                     max_hops
                 );
-                let lines = run_psql_json_lines(psql_cmd, &sql)?;
+                let lines = pool.run_json_lines(&sql)?;
                 let mut out = Vec::with_capacity(lines.len());
                 for ln in lines {
                     out.push(
@@ -619,6 +863,197 @@ fn bfs_shortest_reverse_path(
 // Plane 1 + Plane 2 통합 애플리케이션 상태 및 HTTP 라우터
 // ============================================================
 
+// ============================================================
+// Observability 메트릭 (lock-free 원자적 카운터 + Prometheus 포맷)
+// ============================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndpointSlot {
+    Health = 0,
+    OpenApi = 1,
+    Findings = 2,
+    LawDetail = 3,
+    LawArticles = 4,
+    LawImpact = 5,
+    LawShortestPath = 6,
+    Metrics = 7,
+    Other = 8,
+}
+
+impl EndpointSlot {
+    const ALL: [Self; 9] = [
+        Self::Health,
+        Self::OpenApi,
+        Self::Findings,
+        Self::LawDetail,
+        Self::LawArticles,
+        Self::LawImpact,
+        Self::LawShortestPath,
+        Self::Metrics,
+        Self::Other,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Health => "/v1/health",
+            Self::OpenApi => "/v1/openapi.yaml",
+            Self::Findings => "/v1/findings",
+            Self::LawDetail => "/v1/laws/{law_id}",
+            Self::LawArticles => "/v1/laws/{law_id}/articles",
+            Self::LawImpact => "/v1/laws/{law_id}/impact",
+            Self::LawShortestPath => "/v1/laws/{law_id}/shortest-path",
+            Self::Metrics => "/metrics",
+            Self::Other => "other",
+        }
+    }
+
+    fn from_norm_path(norm_path: &str) -> Self {
+        if norm_path == "/v1/health" {
+            return Self::Health;
+        }
+        if norm_path == "/openapi.yaml" || norm_path == "/v1/openapi.yaml" {
+            return Self::OpenApi;
+        }
+        if norm_path == "/v1/findings" {
+            return Self::Findings;
+        }
+        if norm_path == "/metrics" {
+            return Self::Metrics;
+        }
+        if let Some(rest) = norm_path.strip_prefix("/v1/laws/") {
+            let segs: Vec<&str> = rest.split('/').collect();
+            if !segs.is_empty() && !segs[0].is_empty() {
+                return match segs.as_slice() {
+                    [_] => Self::LawDetail,
+                    [_, "articles"] => Self::LawArticles,
+                    [_, "impact"] => Self::LawImpact,
+                    [_, "shortest-path"] => Self::LawShortestPath,
+                    _ => Self::Other,
+                };
+            }
+        }
+        Self::Other
+    }
+}
+
+#[derive(Default)]
+pub struct EndpointCounters {
+    pub requests: AtomicU64,
+    pub errors: AtomicU64,
+    pub not_modified: AtomicU64,
+    pub latency_us_total: AtomicU64,
+}
+
+pub struct ServeMetrics {
+    started_at: Instant,
+    slots: [EndpointCounters; 9],
+}
+
+impl Default for ServeMetrics {
+    fn default() -> Self {
+        Self {
+            started_at: Instant::now(),
+            slots: Default::default(),
+        }
+    }
+}
+
+impl ServeMetrics {
+    fn record(&self, slot: EndpointSlot, status: u16, elapsed_us: u64) {
+        let c = &self.slots[slot as usize];
+        c.requests.fetch_add(1, Ordering::Relaxed);
+        if status >= 400 {
+            c.errors.fetch_add(1, Ordering::Relaxed);
+        } else if status == 304 {
+            c.not_modified.fetch_add(1, Ordering::Relaxed);
+        }
+        c.latency_us_total.fetch_add(elapsed_us, Ordering::Relaxed);
+    }
+
+    pub fn render_prometheus(&self, plane1_generation: u64) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(2048);
+        let _ = writeln!(
+            out,
+            "# HELP klaw_serve_uptime_seconds Server uptime in seconds."
+        );
+        let _ = writeln!(out, "# TYPE klaw_serve_uptime_seconds gauge");
+        let _ = writeln!(
+            out,
+            "klaw_serve_uptime_seconds {:.3}",
+            self.started_at.elapsed().as_secs_f64()
+        );
+        let _ = writeln!(
+            out,
+            "# HELP klaw_serve_plane1_generation Active Plane 1 store manifest generation."
+        );
+        let _ = writeln!(out, "# TYPE klaw_serve_plane1_generation gauge");
+        let _ = writeln!(out, "klaw_serve_plane1_generation {plane1_generation}");
+
+        let _ = writeln!(
+            out,
+            "# HELP klaw_serve_requests_total Total HTTP requests by endpoint."
+        );
+        let _ = writeln!(out, "# TYPE klaw_serve_requests_total counter");
+        for slot in EndpointSlot::ALL {
+            let v = self.slots[slot as usize].requests.load(Ordering::Relaxed);
+            let _ = writeln!(out, "klaw_serve_requests_total{{endpoint=\"{}\"}} {v}", slot.label());
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP klaw_serve_errors_total Total HTTP 4xx/5xx error responses by endpoint."
+        );
+        let _ = writeln!(out, "# TYPE klaw_serve_errors_total counter");
+        for slot in EndpointSlot::ALL {
+            let v = self.slots[slot as usize].errors.load(Ordering::Relaxed);
+            let _ = writeln!(out, "klaw_serve_errors_total{{endpoint=\"{}\"}} {v}", slot.label());
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP klaw_serve_not_modified_total Total HTTP 304 Not Modified responses by endpoint."
+        );
+        let _ = writeln!(out, "# TYPE klaw_serve_not_modified_total counter");
+        for slot in EndpointSlot::ALL {
+            let v = self.slots[slot as usize].not_modified.load(Ordering::Relaxed);
+            let _ = writeln!(out, "klaw_serve_not_modified_total{{endpoint=\"{}\"}} {v}", slot.label());
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP klaw_serve_request_duration_microseconds_sum Cumulative request duration in microseconds by endpoint."
+        );
+        let _ = writeln!(out, "# TYPE klaw_serve_request_duration_microseconds_sum counter");
+        for slot in EndpointSlot::ALL {
+            let v = self.slots[slot as usize].latency_us_total.load(Ordering::Relaxed);
+            let _ = writeln!(
+                out,
+                "klaw_serve_request_duration_microseconds_sum{{endpoint=\"{}\"}} {v}",
+                slot.label()
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP klaw_serve_request_duration_microseconds_avg Average request duration in microseconds by endpoint."
+        );
+        let _ = writeln!(out, "# TYPE klaw_serve_request_duration_microseconds_avg gauge");
+        for slot in EndpointSlot::ALL {
+            let c = &self.slots[slot as usize];
+            let reqs = c.requests.load(Ordering::Relaxed);
+            let sum = c.latency_us_total.load(Ordering::Relaxed);
+            let avg = if reqs > 0 { sum as f64 / reqs as f64 } else { 0.0 };
+            let _ = writeln!(
+                out,
+                "klaw_serve_request_duration_microseconds_avg{{endpoint=\"{}\"}} {avg:.2}",
+                slot.label()
+            );
+        }
+        out
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PortalWorkerNode {
     pub worker_id: String,
@@ -671,6 +1106,7 @@ pub struct ServeState {
     pub findings: Vec<VerifyFinding>,
     pub plane2: Option<Plane2Backend>,
     pub openapi_yaml: Option<String>,
+    pub metrics: ServeMetrics,
     pub portal_jobs: Mutex<Vec<serde_json::Value>>,
     pub portal_reviews: Mutex<Vec<serde_json::Value>>,
     pub reviews_file: Option<PathBuf>,
@@ -799,6 +1235,7 @@ impl ServeState {
             findings,
             plane2,
             openapi_yaml,
+            metrics: ServeMetrics::default(),
             portal_jobs: Mutex::new(Vec::new()),
             portal_reviews: Mutex::new(loaded_reviews),
             reviews_file,
@@ -982,6 +1419,7 @@ pub struct HttpResponse {
     pub status: u16,
     pub content_type: &'static str,
     pub body: Vec<u8>,
+    pub etag: Option<String>,
 }
 
 impl HttpResponse {
@@ -991,6 +1429,7 @@ impl HttpResponse {
             status,
             content_type: "application/json; charset=utf-8",
             body,
+            etag: None,
         }
     }
 
@@ -1009,6 +1448,7 @@ impl HttpResponse {
             200 => "OK",
             201 => "Created",
             204 => "No Content",
+            304 => "Not Modified",
             400 => "Bad Request",
             404 => "Not Found",
             405 => "Method Not Allowed",
@@ -1022,9 +1462,56 @@ impl HttpResponse {
     }
 }
 
+fn fnv1a_64(parts: &[&str]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for part in parts {
+        for &b in part.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn compute_v1_etag(
+    manifest_version: u64,
+    norm_path: &str,
+    query: &BTreeMap<String, String>,
+) -> String {
+    let mut canonical_query = String::new();
+    for (idx, (k, v)) in query.iter().enumerate() {
+        if idx > 0 {
+            canonical_query.push('&');
+        }
+        canonical_query.push_str(k);
+        canonical_query.push('=');
+        canonical_query.push_str(v);
+    }
+    let ver_str = manifest_version.to_string();
+    let hash = fnv1a_64(&[&ver_str, norm_path, &canonical_query]);
+    format!("\"v{manifest_version}-{hash:016x}\"")
+}
+
+fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    let target = etag.trim().strip_prefix("W/").unwrap_or(etag.trim());
+    for candidate in if_none_match.split(',') {
+        let c = candidate.trim();
+        if c == "*" {
+            return true;
+        }
+        let c_norm = c.strip_prefix("W/").unwrap_or(c);
+        if c_norm == target {
+            return true;
+        }
+    }
+    false
+}
+
 /// HTTP 요청 하나를 결정적으로 처리한다 (`GET`/`HEAD` 및 포털 `POST`/`OPTIONS` 허용).
 pub fn handle_request(state: &ServeState, method: &str, raw_target: &str) -> HttpResponse {
-    handle_request_with_body(state, method, raw_target, &[])
+    handle_request_with_body_and_headers(state, method, raw_target, &[], None)
 }
 
 pub fn handle_request_with_body(
@@ -1033,20 +1520,82 @@ pub fn handle_request_with_body(
     raw_target: &str,
     body: &[u8],
 ) -> HttpResponse {
-    if method == "OPTIONS" {
-        return HttpResponse {
-            status: 204,
-            content_type: "text/plain; charset=utf-8",
-            body: Vec::new(),
-        };
-    }
+    handle_request_with_body_and_headers(state, method, raw_target, body, None)
+}
 
+/// `If-None-Match` 등 요청 헤더를 포함해 읽기 전용 HTTP 요청을 처리하고 메트릭을 기록한다.
+pub fn handle_request_with_headers(
+    state: &ServeState,
+    method: &str,
+    raw_target: &str,
+    if_none_match: Option<&str>,
+) -> HttpResponse {
+    handle_request_with_body_and_headers(state, method, raw_target, &[], if_none_match)
+}
+
+pub fn handle_request_with_body_and_headers(
+    state: &ServeState,
+    method: &str,
+    raw_target: &str,
+    body: &[u8],
+    if_none_match: Option<&str>,
+) -> HttpResponse {
+    let started = Instant::now();
     let (raw_path, raw_query) = match raw_target.split_once('?') {
         Some((p, q)) => (p, Some(q)),
         None => (raw_target, None),
     };
     let path = raw_path.trim_end_matches('/');
     let norm_path = if path.is_empty() { "/" } else { path };
+    let slot = EndpointSlot::from_norm_path(norm_path);
+
+    let mut resp = handle_request_inner(state, method, norm_path, raw_query, body);
+
+    let is_mutable_portal_path = norm_path == "/v1/workers"
+        || norm_path.starts_with("/v1/workers/")
+        || norm_path == "/v1/reviews"
+        || norm_path == "/v1/pipeline/status";
+
+    if resp.status == 200
+        && (method == "GET" || method == "HEAD")
+        && !is_mutable_portal_path
+        && (norm_path.starts_with("/v1/") || norm_path == "/openapi.yaml")
+    {
+        if let Ok(query) = parse_query_map(raw_query) {
+            let etag = compute_v1_etag(state.manifest.version, norm_path, &query);
+            if if_none_match.is_some_and(|hdr| etag_matches(hdr, &etag)) {
+                resp = HttpResponse {
+                    status: 304,
+                    content_type: resp.content_type,
+                    body: Vec::new(),
+                    etag: Some(etag),
+                };
+            } else {
+                resp.etag = Some(etag);
+            }
+        }
+    }
+
+    let elapsed_us = started.elapsed().as_micros() as u64;
+    state.metrics.record(slot, resp.status, elapsed_us);
+    resp
+}
+
+fn handle_request_inner(
+    state: &ServeState,
+    method: &str,
+    norm_path: &str,
+    raw_query: Option<&str>,
+    body: &[u8],
+) -> HttpResponse {
+    if method == "OPTIONS" {
+        return HttpResponse {
+            status: 204,
+            content_type: "text/plain; charset=utf-8",
+            body: Vec::new(),
+            etag: None,
+        };
+    }
 
     if method == "POST" {
         if norm_path == "/v1/workers/jobs" {
@@ -1315,6 +1864,17 @@ pub fn handle_request_with_body(
         return HttpResponse::err(405, "method_not_allowed", "읽기 전용 서버는 GET/HEAD만 허용합니다");
     }
 
+    if norm_path == "/metrics" {
+        return HttpResponse {
+            status: 200,
+            content_type: "text/plain; version=0.0.4; charset=utf-8",
+            body: state
+                .metrics
+                .render_prometheus(state.manifest.version)
+                .into_bytes(),
+            etag: None,
+        };
+    }
     let query = match parse_query_map(raw_query) {
         Ok(m) => m,
         Err(e) => return HttpResponse::err(400, "invalid_query", e),
@@ -1350,6 +1910,7 @@ pub fn handle_request_with_body(
                 status: 200,
                 content_type: "application/yaml; charset=utf-8",
                 body: y.as_bytes().to_vec(),
+                etag: None,
             },
             None => HttpResponse::err(404, "not_found", "openapi.yaml 경로가 설정되지 않았습니다"),
         };
@@ -1669,104 +2230,251 @@ pub fn handle_request_with_body(
     HttpResponse::err(404, "not_found", format!("알 수 없는 경로: {norm_path}"))
 }
 
-/// 지정된 `TcpListener` 위에서 읽기 전용 HTTP/1.1 서버 루프를 실행한다.
+const KEEPALIVE_IDLE_SECS: u64 = 5;
+const KEEPALIVE_MAX_REQUESTS: usize = 100;
+const MAX_REQUEST_LINE_BYTES: usize = 8192;
+const MAX_HEADER_LINE_BYTES: usize = 8192;
+
+fn read_line_capped<R: BufRead>(reader: &mut R, buf: &mut String, max_bytes: usize) -> Result<usize, bool> {
+    buf.clear();
+    let mut bytes = Vec::new();
+    loop {
+        let available = match reader.fill_buf() {
+            Ok([]) => break,
+            Ok(b) => b,
+            Err(_) => return Ok(0),
+        };
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if bytes.len() + take > max_bytes {
+                return Err(true);
+            }
+            bytes.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        let len = available.len();
+        if bytes.len() + len > max_bytes {
+            return Err(true);
+        }
+        bytes.extend_from_slice(available);
+        reader.consume(len);
+    }
+    *buf = String::from_utf8_lossy(&bytes).into_owned();
+    Ok(bytes.len())
+}
+
+fn handle_connection(
+    mut stream: std::net::TcpStream,
+    state: &ServeState,
+    stop: Option<&AtomicBool>,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(KEEPALIVE_IDLE_SECS)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(KEEPALIVE_IDLE_SECS)));
+    let Ok(cloned) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(cloned);
+    let mut req_line = String::new();
+    let mut hdr = String::new();
+
+    for req_idx in 0..KEEPALIVE_MAX_REQUESTS {
+        if let Some(flag) = stop {
+            if flag.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+        let line_too_long = match read_line_capped(&mut reader, &mut req_line, MAX_REQUEST_LINE_BYTES) {
+            Ok(0) => break,
+            Ok(_) => false,
+            Err(_) => true,
+        };
+        const MAX_BODY_BYTES: usize = 1024 * 1024;
+        let mut too_many_headers = false;
+        let mut header_line_too_long = false;
+        let mut payload_too_large = false;
+        let mut hdr_count = 0usize;
+        let mut content_length = 0usize;
+        let mut if_none_match: Option<String> = None;
+        let mut conn_hdr: Option<String> = None;
+
+        if !line_too_long {
+            loop {
+                match read_line_capped(&mut reader, &mut hdr, MAX_HEADER_LINE_BYTES) {
+                    Ok(0) => break,
+                    Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
+                    Ok(_) => {
+                        hdr_count += 1;
+                        if hdr_count > 64 {
+                            too_many_headers = true;
+                            break;
+                        }
+                        if let Some((name, val)) = hdr.split_once(':') {
+                            let name_trimmed = name.trim();
+                            if name_trimmed.eq_ignore_ascii_case("if-none-match") {
+                                if_none_match = Some(val.trim().to_string());
+                            } else if name_trimmed.eq_ignore_ascii_case("connection") {
+                                conn_hdr = Some(val.trim().to_ascii_lowercase());
+                            } else if name_trimmed.eq_ignore_ascii_case("content-length") {
+                                match val.trim().parse::<usize>() {
+                                    Ok(n) if n <= MAX_BODY_BYTES => content_length = n,
+                                    _ => payload_too_large = true,
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        header_line_too_long = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut body_buf = Vec::new();
+        let mut body_read_ok = true;
+        if !line_too_long
+            && !too_many_headers
+            && !header_line_too_long
+            && !payload_too_large
+            && content_length > 0
+        {
+            body_buf.resize(content_length, 0u8);
+            if std::io::Read::read_exact(&mut reader, &mut body_buf).is_err() {
+                body_read_ok = false;
+            }
+        }
+
+        let parts: Vec<&str> = req_line.split_whitespace().collect();
+        let method = parts.first().copied().unwrap_or("");
+        let version = parts.get(2).copied().unwrap_or("HTTP/1.1");
+
+        let resp = if line_too_long {
+            HttpResponse::err(414, "uri_too_long", "요청 줄 길이 상한(8KiB) 초과")
+        } else if too_many_headers || header_line_too_long {
+            HttpResponse::err(431, "headers_too_large", "HTTP 헤더 크기 또는 개수 상한 초과")
+        } else if payload_too_large {
+            HttpResponse::err(413, "payload_too_large", "요청 본문 크기 상한(1MiB) 초과")
+        } else if !body_read_ok {
+            HttpResponse::err(400, "incomplete_body", "Content-Length만큼 요청 본문을 읽지 못했습니다")
+        } else if parts.len() >= 2 {
+            handle_request_with_body_and_headers(
+                state,
+                method,
+                parts[1],
+                &body_buf,
+                if_none_match.as_deref(),
+            )
+        } else {
+            HttpResponse::err(400, "bad_request", "잘못된 HTTP 요청 줄")
+        };
+
+        let client_wants_close = conn_hdr
+            .as_deref()
+            .is_some_and(|v| v.split(',').any(|t| t.trim() == "close"));
+        let client_wants_keepalive = conn_hdr
+            .as_deref()
+            .is_some_and(|v| v.split(',').any(|t| t.trim() == "keep-alive"));
+        let keep_alive = !line_too_long
+            && !too_many_headers
+            && !header_line_too_long
+            && !payload_too_large
+            && body_read_ok
+            && req_idx + 1 < KEEPALIVE_MAX_REQUESTS
+            && !client_wants_close
+            && (version != "HTTP/1.0" || client_wants_keepalive);
+
+        let mut header = format!(
+            "HTTP/1.1 {} {}\r\n",
+            resp.status,
+            resp.reason_phrase()
+        );
+        if resp.status != 304 {
+            header.push_str(&format!(
+                "Content-Type: {}\r\nContent-Length: {}\r\n",
+                resp.content_type,
+                resp.body.len()
+            ));
+        }
+        header.push_str(
+            "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\n",
+        );
+        if let Some(etag) = &resp.etag {
+            header.push_str(&format!("ETag: {etag}\r\n"));
+        }
+        if keep_alive {
+            header.push_str(&format!(
+                "Connection: keep-alive\r\nKeep-Alive: timeout={KEEPALIVE_IDLE_SECS}, max={KEEPALIVE_MAX_REQUESTS}\r\n\r\n"
+            ));
+        } else {
+            header.push_str("Connection: close\r\n\r\n");
+        }
+
+        if stream.write_all(header.as_bytes()).is_err() {
+            break;
+        }
+        if method != "HEAD" && resp.status != 304 && stream.write_all(&resp.body).is_err() {
+            break;
+        }
+        if stream.flush().is_err() || !keep_alive {
+            break;
+        }
+    }
+}
+
+/// 지정된 `TcpListener` 위에서 유한 워커 스레드 풀 + HTTP/1.1 Keep-Alive 서버 루프를 실행한다.
 pub fn serve_listener(
     listener: TcpListener,
     state: Arc<ServeState>,
     stop: Option<Arc<AtomicBool>>,
 ) -> Result<(), String> {
+    let pool_size = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(4, 32);
+    let (tx, rx) = mpsc::sync_channel::<std::net::TcpStream>(pool_size * 16);
+    let rx = Arc::new(Mutex::new(rx));
+
+    let mut workers = Vec::with_capacity(pool_size);
+    for idx in 0..pool_size {
+        let rx_w = Arc::clone(&rx);
+        let st_w = Arc::clone(&state);
+        let stop_w = stop.clone();
+        let builder = std::thread::Builder::new().name(format!("klaw-serve-worker-{idx}"));
+        let handle = builder
+            .spawn(move || loop {
+                let stream = {
+                    let Ok(guard) = rx_w.lock() else {
+                        break;
+                    };
+                    guard.recv()
+                };
+                match stream {
+                    Ok(s) => handle_connection(s, &st_w, stop_w.as_deref()),
+                    Err(_) => break,
+                }
+            })
+            .map_err(|e| format!("워커 스레드 생성 실패: {e}"))?;
+        workers.push(handle);
+    }
+
     for incoming in listener.incoming() {
         if let Some(flag) = &stop {
             if flag.load(Ordering::Relaxed) {
                 break;
             }
         }
-        let Ok(mut stream) = incoming else {
+        let Ok(stream) = incoming else {
             continue;
         };
-        let st = Arc::clone(&state);
-        std::thread::spawn(move || {
-            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
-            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
-            let Ok(cloned) = stream.try_clone() else {
-                return;
-            };
-            const MAX_BODY_BYTES: usize = 1024 * 1024;
-            let mut reader = BufReader::new(cloned);
-            let mut req_line = String::new();
-            if (&mut reader).take(8193).read_line(&mut req_line).unwrap_or(0) == 0 {
-                return;
-            }
-            let mut too_many_headers = false;
-            let mut header_line_too_long = false;
-            let mut payload_too_large = false;
-            let mut hdr_count = 0usize;
-            let mut content_length = 0usize;
-            loop {
-                let mut hdr = String::new();
-                match (&mut reader).take(8193).read_line(&mut hdr) {
-                    Ok(0) => break,
-                    Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
-                    Ok(_) => {
-                        if !hdr.ends_with('\n') && hdr.len() >= 8193 {
-                            header_line_too_long = true;
-                            break;
-                        }
-                        hdr_count += 1;
-                        if hdr_count > 64 {
-                            too_many_headers = true;
-                            break;
-                        }
-                        if let Some((k, v)) = hdr.split_once(':') {
-                            if k.trim().eq_ignore_ascii_case("content-length") {
-                                match v.trim().parse::<usize>() {
-                                    Ok(n) if n <= MAX_BODY_BYTES => content_length = n,
-                                    Ok(_) => payload_too_large = true,
-                                    Err(_) => {
-                                        payload_too_large = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            let mut body_buf = Vec::new();
-            let mut body_read_ok = true;
-            if !too_many_headers && !header_line_too_long && !payload_too_large && content_length > 0 {
-                body_buf.resize(content_length, 0u8);
-                if std::io::Read::read_exact(&mut reader, &mut body_buf).is_err() {
-                    body_read_ok = false;
-                }
-            }
-            let parts: Vec<&str> = req_line.split_whitespace().collect();
-            let resp = if req_line.len() > 8192 {
-                HttpResponse::err(414, "uri_too_long", "요청 줄 길이 상한(8KiB) 초과")
-            } else if too_many_headers || header_line_too_long {
-                HttpResponse::err(431, "headers_too_large", "HTTP 헤더 크기 또는 개수 상한 초과")
-            } else if payload_too_large {
-                HttpResponse::err(413, "payload_too_large", "요청 본문 크기 상한(1MiB) 초과")
-            } else if !body_read_ok {
-                HttpResponse::err(400, "incomplete_body", "Content-Length만큼 요청 본문을 읽지 못했습니다")
-            } else if parts.len() >= 2 {
-                handle_request_with_body(&st, parts[0], parts[1], &body_buf)
-            } else {
-                HttpResponse::err(400, "bad_request", "잘못된 HTTP 요청 줄")
-            };
-            let header = format!(
-                "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n",
-                resp.status,
-                resp.reason_phrase(),
-                resp.content_type,
-                resp.body.len()
-            );
-            let _ = stream.write_all(header.as_bytes());
-            if parts.first().copied() != Some("HEAD") {
-                let _ = stream.write_all(&resp.body);
-            }
-            let _ = stream.flush();
-        });
+        if tx.send(stream).is_err() {
+            break;
+        }
+    }
+
+    drop(tx);
+    for w in workers {
+        let _ = w.join();
     }
     Ok(())
 }
@@ -2343,6 +3051,309 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         let _ = TcpStream::connect(addr);
         let _ = handle.join();
+    }
+
+    fn read_http_response(reader: &mut BufReader<TcpStream>) -> (String, Vec<u8>) {
+        let mut headers = String::new();
+        let mut content_len = 0usize;
+        let mut is_304 = false;
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "unexpected EOF while reading HTTP headers");
+            if headers.is_empty() && line.starts_with("HTTP/1.1 304") {
+                is_304 = true;
+            }
+            headers.push_str(&line);
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse::<usize>().unwrap_or(0);
+                }
+            }
+        }
+        let mut body = if is_304 {
+            Vec::new()
+        } else {
+            vec![0u8; content_len]
+        };
+        if !body.is_empty() {
+            reader.read_exact(&mut body).unwrap();
+        }
+        (headers, body)
+    }
+
+    #[test]
+    fn http11_keep_alive_handles_multiple_requests_on_single_tcp_stream() {
+        let root = std::env::temp_dir().join(format!("klaw_serve_keepalive_{}", std::process::id()));
+        let _guard = TempCleanup(root.clone());
+        let _ = fs::remove_dir_all(&root);
+
+        let (store_dir, p2_snap) = build_fixture_store_and_plane2(&root);
+        let state = Arc::new(
+            ServeState::load(&store_dir, Some(Plane2Backend::Snapshot(p2_snap)), None).unwrap(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let st_bg = Arc::clone(&state);
+        let handle = std::thread::spawn(move || {
+            let _ = serve_listener(listener, st_bg, Some(stop_bg));
+        });
+
+        let mut sock = TcpStream::connect(addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut reader = BufReader::new(sock.try_clone().unwrap());
+
+        // Request 1: HTTP/1.1 without Connection: close -> keeps connection open
+        sock.write_all(b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        sock.flush().unwrap();
+        let (hdr1, body1) = read_http_response(&mut reader);
+        assert!(hdr1.starts_with("HTTP/1.1 200 OK\r\n"), "hdr1={hdr1}");
+        assert!(hdr1.to_ascii_lowercase().contains("connection: keep-alive"));
+        let h: HealthStatus = serde_json::from_slice(&body1).unwrap();
+        assert_eq!(h.plane1_generation, 1);
+
+        // Request 2 on the exact same TcpStream -> Connection: close
+        sock.write_all(b"GET /v1/findings?limit=5 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        sock.flush().unwrap();
+        let (hdr2, body2) = read_http_response(&mut reader);
+        assert!(hdr2.starts_with("HTTP/1.1 200 OK\r\n"), "hdr2={hdr2}");
+        assert!(hdr2.to_ascii_lowercase().contains("connection: close"));
+        let findings: Vec<VerifyFinding> = serde_json::from_slice(&body2).unwrap();
+        assert_eq!(findings.len(), 1);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn etag_and_if_none_match_returns_304_not_modified() {
+        let root = std::env::temp_dir().join(format!("klaw_serve_etag_{}", std::process::id()));
+        let _guard = TempCleanup(root.clone());
+        let _ = fs::remove_dir_all(&root);
+
+        let (store_dir, p2_snap) = build_fixture_store_and_plane2(&root);
+        let state = Arc::new(
+            ServeState::load(&store_dir, Some(Plane2Backend::Snapshot(p2_snap)), None).unwrap(),
+        );
+
+        // 1. Unit check: deterministic ETag + query parameter order invariance
+        let r1 = handle_request(&state, "GET", "/v1/findings?limit=10&grade=B");
+        assert_eq!(r1.status, 200);
+        let etag1 = r1.etag.clone().expect("ETag must be present on /v1/* 200 OK");
+        let r1_reordered = handle_request(&state, "GET", "/v1/findings?grade=B&limit=10");
+        assert_eq!(r1_reordered.etag.as_deref(), Some(etag1.as_str()));
+
+        // Matching If-None-Match -> 304 Not Modified with empty body
+        let r_304 = handle_request_with_headers(
+            &state,
+            "GET",
+            "/v1/findings?grade=B&limit=10",
+            Some(&etag1),
+        );
+        assert_eq!(r_304.status, 304);
+        assert!(r_304.body.is_empty());
+        assert_eq!(r_304.etag.as_deref(), Some(etag1.as_str()));
+
+        // Mismatched If-None-Match -> 200 OK with full body
+        let r_miss = handle_request_with_headers(
+            &state,
+            "GET",
+            "/v1/findings?grade=B&limit=10",
+            Some("\"v999-0000000000000000\""),
+        );
+        assert_eq!(r_miss.status, 200);
+        assert!(!r_miss.body.is_empty());
+
+        // 2. TCP integration check for 304 over keep-alive
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let st_bg = Arc::clone(&state);
+        let handle = std::thread::spawn(move || {
+            let _ = serve_listener(listener, st_bg, Some(stop_bg));
+        });
+
+        let mut sock = TcpStream::connect(addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut reader = BufReader::new(sock.try_clone().unwrap());
+
+        let req = format!(
+            "GET /v1/findings?grade=B&limit=10 HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: {etag1}\r\nConnection: close\r\n\r\n"
+        );
+        sock.write_all(req.as_bytes()).unwrap();
+        sock.flush().unwrap();
+        let (hdr, body) = read_http_response(&mut reader);
+        assert!(hdr.starts_with("HTTP/1.1 304 Not Modified\r\n"), "hdr={hdr}");
+        assert!(body.is_empty());
+        assert!(hdr.contains(&format!("ETag: {etag1}")));
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn metrics_endpoint_exposes_prometheus_counters_and_latency() {
+        let root = std::env::temp_dir().join(format!("klaw_serve_metrics_{}", std::process::id()));
+        let _guard = TempCleanup(root.clone());
+        let _ = fs::remove_dir_all(&root);
+
+        let (store_dir, p2_snap) = build_fixture_store_and_plane2(&root);
+        let state =
+            ServeState::load(&store_dir, Some(Plane2Backend::Snapshot(p2_snap)), None).unwrap();
+
+        let h1 = handle_request(&state, "GET", "/v1/health");
+        assert_eq!(h1.status, 200);
+        let etag = h1.etag.unwrap();
+        let h2 = handle_request_with_headers(&state, "GET", "/v1/health", Some(&etag));
+        assert_eq!(h2.status, 304);
+        let err_r = handle_request(&state, "GET", "/v1/does-not-exist");
+        assert_eq!(err_r.status, 404);
+
+        let m = handle_request(&state, "GET", "/metrics");
+        assert_eq!(m.status, 200);
+        assert_eq!(m.content_type, "text/plain; version=0.0.4; charset=utf-8");
+        let text = String::from_utf8(m.body).unwrap();
+        assert!(text.contains("# TYPE klaw_serve_requests_total counter"));
+        assert!(text.contains("klaw_serve_requests_total{endpoint=\"/v1/health\"} 2"));
+        assert!(text.contains("klaw_serve_not_modified_total{endpoint=\"/v1/health\"} 1"));
+        assert!(text.contains("klaw_serve_errors_total{endpoint=\"other\"} 1"));
+        assert!(text.contains("klaw_serve_request_duration_microseconds_sum{endpoint=\"/v1/health\"}"));
+        assert!(text.contains("klaw_serve_request_duration_microseconds_avg{endpoint=\"/v1/health\"}"));
+        assert!(text.contains("klaw_serve_plane1_generation 1"));
+    }
+
+    #[test]
+    fn psql_pool_reuses_coprocess_and_respawns_on_broken_pipe() {
+        let root = std::env::temp_dir().join(format!("klaw_serve_psql_pool_{}", std::process::id()));
+        let _guard = TempCleanup(root.clone());
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. 정상 영속 코프로세스(sh)로 다중 질의 시 1회만 스폰되고 이후 재사용되는지 검증
+        let mock_ok = root.join("mock_psql_ok.sh");
+        let spawn_log = root.join("spawns.log");
+        fs::write(
+            &mock_ok,
+            format!(
+                "#!/bin/sh\n\
+                 echo \"$$\" >> \"{}\"\n\
+                 while IFS= read -r line; do\n\
+                   case \"$line\" in\n\
+                     *\"SELECT '__KLAW_PSQL_END_\"*)\n\
+                       tok=$(printf '%s' \"$line\" | sed -n \"s/.*'\\(__KLAW_PSQL_END_[0-9]*__\\)'.*/\\1/p\")\n\
+                       printf '%s\\n' \"$tok\"\n\
+                       ;;\n\
+                     *\"FROM law_version\"*)\n\
+                       printf '{{\"mst\":\"law:1001\",\"law_id\":\"law:001\",\"kind\":\"law\",\"level\":\"법률\",\"name\":\"테스트법\",\"promulgated\":\"2024-01-01\",\"effective\":\"2024-06-01\",\"valid\":\"[2024-06-01,)\"}}\\n'\n\
+                       ;;\n\
+                   esac\n\
+                 done\n",
+                spawn_log.display()
+            ),
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&mock_ok).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&mock_ok, perms).unwrap();
+        }
+
+        let pool = PsqlPool::with_max_size(mock_ok.to_str().unwrap(), 2);
+        let backend = Plane2Backend::Psql(pool);
+
+        for _ in 0..5 {
+            let lv = backend
+                .get_law("law:001", "2025-06-01")
+                .unwrap()
+                .expect("LawVersion must be returned");
+            assert_eq!(lv.mst, "law:1001");
+            assert_eq!(lv.name, "테스트법");
+        }
+
+        let Plane2Backend::Psql(ref p) = backend else {
+            unreachable!();
+        };
+        assert_eq!(p.stats.queries.load(Ordering::Relaxed), 5);
+        assert_eq!(p.stats.spawns.load(Ordering::Relaxed), 1);
+        assert_eq!(p.stats.reuses.load(Ordering::Relaxed), 4);
+        assert_eq!(p.stats.respawns.load(Ordering::Relaxed), 0);
+        assert_eq!(p.idle_len(), 1);
+        let spawn_lines = fs::read_to_string(&spawn_log).unwrap();
+        assert_eq!(spawn_lines.lines().count(), 1);
+
+        // 2. 풀에 반납된 코프로세스가 두 번째 질의 도중 예기치 않게 종료(broken pipe)될 때 자동 재스폰 및 복구 검증
+        let mock_crash = root.join("mock_psql_crash.sh");
+        let crash_marker = root.join("first_pid.txt");
+        fs::write(
+            &mock_crash,
+            format!(
+                "#!/bin/sh\n\
+                 MARKER=\"{}\"\n\
+                 while IFS= read -r line; do\n\
+                   case \"$line\" in\n\
+                     *\"SELECT '__KLAW_PSQL_END_\"*)\n\
+                       tok=$(printf '%s' \"$line\" | sed -n \"s/.*'\\(__KLAW_PSQL_END_[0-9]*__\\)'.*/\\1/p\")\n\
+                       printf '%s\\n' \"$tok\"\n\
+                       ;;\n\
+                     *\"FROM law_version\"*)\n\
+                       if [ -f \"$MARKER\" ] && [ \"$(cat \"$MARKER\")\" = \"$$\" ]; then\n\
+                         exit 1\n\
+                       fi\n\
+                       printf '%s' \"$$\" > \"$MARKER\"\n\
+                       printf '{{\"mst\":\"law:2001\",\"law_id\":\"law:002\",\"kind\":\"law\",\"level\":\"법률\",\"name\":\"복구법\",\"promulgated\":null,\"effective\":\"2025-01-01\",\"valid\":\"[2025-01-01,)\"}}\\n'\n\
+                       ;;\n\
+                   esac\n\
+                 done\n",
+                crash_marker.display()
+            ),
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&mock_crash).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&mock_crash, perms).unwrap();
+        }
+
+        let crash_backend = Plane2Backend::Psql(PsqlPool::with_max_size(
+            mock_crash.to_str().unwrap(),
+            1,
+        ));
+        let lv1 = crash_backend
+            .get_law("law:002", "2025-06-01")
+            .unwrap()
+            .unwrap();
+        assert_eq!(lv1.mst, "law:2001");
+
+        // 두 번째 질의는 풀에서 재사용된 첫 프로세스가 mid-query 종료되므로 자동 재스폰 후 성공해야 함
+        let lv2 = crash_backend
+            .get_law("law:002", "2025-06-01")
+            .unwrap()
+            .unwrap();
+        assert_eq!(lv2.mst, "law:2001");
+
+        let Plane2Backend::Psql(ref cp) = crash_backend else {
+            unreachable!();
+        };
+        assert_eq!(cp.stats.queries.load(Ordering::Relaxed), 2);
+        assert_eq!(cp.stats.spawns.load(Ordering::Relaxed), 2);
+        assert!(cp.stats.respawns.load(Ordering::Relaxed) >= 1);
     }
 
     #[test]

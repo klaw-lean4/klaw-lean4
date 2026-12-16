@@ -30,6 +30,7 @@ pub enum NormSatBackend {
 
 const DEFAULT_MAX_PASSES: u32 = 64; // 64 passes * 64 threads * 64 lanes = 262,144 assignments/problem
 const MAX_PROBLEMS_PER_DISPATCH: usize = 32_768;
+const MAX_CLAUSES_PER_DISPATCH: usize = 1_048_576;
 
 fn run_norm_sat_wgpu_chunk(
     wctx: &WgpuEngine,
@@ -217,11 +218,41 @@ pub fn norm_sat_solve_batch(probs: &[NormSatProblem]) -> Vec<(NormSatCert, NormS
             .collect();
     };
 
-    let mut out = Vec::with_capacity(probs.len());
-    for chunk in probs.chunks(MAX_PROBLEMS_PER_DISPATCH) {
-        out.extend(dispatch_norm_sat_chunk(&ctx, chunk));
+    // 절 수 순 정렬 및 문제/절 수 상한 기반 타이트 패킹으로 워프 점유율 향상 및 왕복 최소화
+    let mut order: Vec<usize> = (0..probs.len()).collect();
+    order.sort_by_key(|&i| probs[i].active_pos_masks.len());
+
+    let mut out: Vec<Option<(NormSatCert, NormSatBackend)>> = vec![None; probs.len()];
+    let mut chunk_indices: Vec<usize> = Vec::new();
+    let mut chunk_probs: Vec<NormSatProblem> = Vec::new();
+    let mut chunk_clauses: usize = 0;
+
+    for idx in order {
+        let p_clauses = probs[idx].active_pos_masks.len();
+        if !chunk_probs.is_empty()
+            && (chunk_probs.len() >= MAX_PROBLEMS_PER_DISPATCH
+                || chunk_clauses + p_clauses > MAX_CLAUSES_PER_DISPATCH)
+        {
+            let res = dispatch_norm_sat_chunk(&ctx, &chunk_probs);
+            for (orig_i, r) in chunk_indices.drain(..).zip(res) {
+                out[orig_i] = Some(r);
+            }
+            chunk_probs.clear();
+            chunk_clauses = 0;
+        }
+        chunk_indices.push(idx);
+        chunk_probs.push(probs[idx].clone());
+        chunk_clauses += p_clauses;
     }
-    out
+
+    if !chunk_probs.is_empty() {
+        let res = dispatch_norm_sat_chunk(&ctx, &chunk_probs);
+        for (orig_i, r) in chunk_indices.into_iter().zip(res) {
+            out[orig_i] = Some(r);
+        }
+    }
+
+    out.into_iter().map(|x| x.expect("모든 SAT 문제 결과 채워짐")).collect()
 }
 
 /// 원격/로컬 고정 프레임(`KNS1` `BatchNormSatReq`)을 실행해 `KNR1` `BatchNormSatResp` 를 반환한다 (`GPU-E` 직결).

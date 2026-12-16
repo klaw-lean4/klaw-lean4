@@ -59,21 +59,23 @@ pub fn pack_result_dir(src_dir: &Path) -> Result<(Vec<u8>, String), String> {
 
     let mut raw = Vec::new();
     {
-        let gz: GzEncoder<&mut Vec<u8>> = GzBuilder::new().mtime(0).write(&mut raw, Compression::default());
+        let gz: GzEncoder<&mut Vec<u8>> = GzBuilder::new().mtime(0).write(&mut raw, Compression::fast());
         let mut tar = tar::Builder::new(gz);
         for p in files {
             let rel = p.strip_prefix(src_dir).map_err(|e| e.to_string())?;
             let rel_posix = rel.to_string_lossy().replace('\\', "/");
-            let data = fs::read(&p).map_err(|e| e.to_string())?;
+            let file = fs::File::open(&p).map_err(|e| e.to_string())?;
+            let size = file.metadata().map_err(|e| e.to_string())?.len();
             let mut header = tar::Header::new_gnu();
-            header.set_size(data.len() as u64);
+            header.set_size(size);
             header.set_mtime(0);
             header.set_uid(0);
             header.set_gid(0);
             header.set_mode(0o644);
             header.set_entry_type(tar::EntryType::Regular);
             header.set_cksum();
-            tar.append_data(&mut header, &rel_posix, Cursor::new(data)).map_err(|e| e.to_string())?;
+            tar.append_data(&mut header, &rel_posix, io::BufReader::new(file))
+                .map_err(|e| e.to_string())?;
         }
         let gz = tar.into_inner().map_err(|e| e.to_string())?;
         gz.finish().map_err(|e| e.to_string())?;
@@ -502,7 +504,27 @@ impl ContentStore {
         expected_sha256: &str,
         worker: &str,
     ) -> PutResponse {
-        let (ok, reason) = verify_archive_bytes(data, expected_sha256);
+        let bp = self.blob_path(expected_sha256);
+        let (ok, reason) = if bp.is_file() {
+            if data.len() as u64 > MAX_ARCHIVE_COMPRESSED_BYTES {
+                (
+                    false,
+                    format!(
+                        "compressed archive exceeds size limit: {} > {MAX_ARCHIVE_COMPRESSED_BYTES}",
+                        data.len()
+                    ),
+                )
+            } else {
+                let actual = sha256_hex(data);
+                if actual == expected_sha256 {
+                    (true, "ok".to_string())
+                } else {
+                    (false, format!("sha256 mismatch: expected={expected_sha256} actual={actual}"))
+                }
+            }
+        } else {
+            verify_archive_bytes(data, expected_sha256)
+        };
         if !ok {
             let mut ex = BTreeMap::new();
             ex.insert("expected", expected_sha256.into());
@@ -517,7 +539,6 @@ impl ContentStore {
             };
         }
 
-        let bp = self.blob_path(expected_sha256);
         if !bp.is_file() {
             let tmp = bp.with_extension("tmp");
             if let Err(e) = fs::write(&tmp, data).and_then(|_| fs::rename(&tmp, &bp)) {

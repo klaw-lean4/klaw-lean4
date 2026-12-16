@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 pub const PACK_MAGIC: &[u8; 8] = b"KLWP\x01\x00\x00\x00";
 pub const IDX_MAGIC: &[u8; 4] = b"KLWI";
@@ -125,10 +126,45 @@ where
     })
 }
 
+/// Zero-copy `units.v{N}.idx` 인덱스 리더 (`Arc<[u8]>` 백킹, 전체 엔트리 테이블 힙 디코딩 없이 이진 탐색).
 pub struct UnitPackReader {
     pack_file: File,
     pack_len: u64,
-    entries: Vec<PackIndexEntry>,
+    idx_bytes: Arc<[u8]>,
+    count: usize,
+}
+
+pub struct PackIndexIter<'a> {
+    chunks: std::slice::ChunksExact<'a, u8>,
+}
+
+impl<'a> Iterator for PackIndexIter<'a> {
+    type Item = PackIndexEntry;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.chunks.next().map(decode_packed_entry)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.chunks.size_hint()
+    }
+}
+
+impl<'a> ExactSizeIterator for PackIndexIter<'a> {}
+
+#[inline]
+fn decode_packed_entry(chunk: &[u8]) -> PackIndexEntry {
+    let mode_bit = chunk[0];
+    let mut digest = [0u8; 16];
+    digest.copy_from_slice(&chunk[1..17]);
+    let offset = u64::from_le_bytes(chunk[17..25].try_into().unwrap());
+    let comp_len = u32::from_le_bytes(chunk[25..29].try_into().unwrap());
+    PackIndexEntry {
+        mode_bit,
+        digest,
+        offset,
+        comp_len,
+    }
 }
 
 impl UnitPackReader {
@@ -144,7 +180,8 @@ impl UnitPackReader {
             return Err("units.pack 매직 헤더 불일치".into());
         }
 
-        let idx_bytes = fs::read(idx_path).map_err(|e| format!("{}: {e}", idx_path.display()))?;
+        let raw_idx = fs::read(idx_path).map_err(|e| format!("{}: {e}", idx_path.display()))?;
+        let idx_bytes: Arc<[u8]> = Arc::from(raw_idx);
         if idx_bytes.len() < 12 || &idx_bytes[0..4] != IDX_MAGIC {
             return Err("units.idx 매직 헤더 불일치".into());
         }
@@ -165,16 +202,13 @@ impl UnitPackReader {
             ));
         }
 
-        let mut entries = Vec::with_capacity(count);
-        let mut cur = 12usize;
-        let mut prev_key: Option<(u8, [u8; 16])> = None;
-        for _ in 0..count {
-            let mode_bit = idx_bytes[cur];
-            let mut digest = [0u8; 16];
-            digest.copy_from_slice(&idx_bytes[cur + 1..cur + 17]);
-            let offset = u64::from_le_bytes(idx_bytes[cur + 17..cur + 25].try_into().unwrap());
-            let comp_len = u32::from_le_bytes(idx_bytes[cur + 25..cur + 29].try_into().unwrap());
-            cur += IDX_ENTRY_BYTES;
+        // 전체 Vec<PackIndexEntry> 할당 없이 packed 바이트 슬라이스를 직접 순회 검증한다.
+        let mut prev_key: Option<(u8, &[u8])> = None;
+        for chunk in idx_bytes[12..].chunks_exact(IDX_ENTRY_BYTES) {
+            let mode_bit = chunk[0];
+            let digest_slice = &chunk[1..17];
+            let offset = u64::from_le_bytes(chunk[17..25].try_into().unwrap());
+            let comp_len = u32::from_le_bytes(chunk[25..29].try_into().unwrap());
 
             let end_off = offset
                 .checked_add(comp_len as u64)
@@ -182,49 +216,70 @@ impl UnitPackReader {
             if offset < PACK_MAGIC.len() as u64 || end_off > pack_len {
                 return Err("units.idx 블록 범위가 units.pack 파일 크기를 벗어남".into());
             }
-            let key = (mode_bit, digest);
+            let key = (mode_bit, digest_slice);
             if let Some(pk) = prev_key {
                 if pk >= key {
                     return Err("units.idx 키가 순증가 정렬되어 있지 않음".into());
                 }
             }
             prev_key = Some(key);
-            entries.push(PackIndexEntry {
-                mode_bit,
-                digest,
-                offset,
-                comp_len,
-            });
         }
 
         Ok(Self {
             pack_file,
             pack_len,
-            entries,
+            idx_bytes,
+            count,
         })
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.count
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.count == 0
     }
 
     pub fn pack_bytes_len(&self) -> u64 {
         self.pack_len
     }
 
-    pub fn entries(&self) -> &[PackIndexEntry] {
-        &self.entries
+    pub fn idx_bytes_len(&self) -> usize {
+        self.idx_bytes.len()
+    }
+
+    pub fn iter_entries(&self) -> PackIndexIter<'_> {
+        PackIndexIter {
+            chunks: self.idx_bytes[12..].chunks_exact(IDX_ENTRY_BYTES),
+        }
+    }
+
+    #[inline]
+    fn entry_at(&self, idx: usize) -> PackIndexEntry {
+        let start = 12 + idx * IDX_ENTRY_BYTES;
+        decode_packed_entry(&self.idx_bytes[start..start + IDX_ENTRY_BYTES])
+    }
+
+    #[inline]
+    fn find_entry_pos(&self, mode_bit: u8, digest: &[u8; 16]) -> Option<usize> {
+        let mut lo = 0usize;
+        let mut hi = self.count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let off = 12 + mid * IDX_ENTRY_BYTES;
+            let chunk = &self.idx_bytes[off..off + IDX_ENTRY_BYTES];
+            match chunk[0].cmp(&mode_bit).then_with(|| chunk[1..17].cmp(&digest[..])) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Some(mid),
+            }
+        }
+        None
     }
 
     pub fn contains_raw(&self, mode_bit: u8, digest: &[u8; 16]) -> bool {
-        let target = (mode_bit, *digest);
-        self.entries
-            .binary_search_by(|e| (e.mode_bit, e.digest).cmp(&target))
-            .is_ok()
+        self.find_entry_pos(mode_bit, digest).is_some()
     }
 
     pub fn read_entry_compressed(&mut self, ent: &PackIndexEntry) -> Result<Vec<u8>, String> {
@@ -241,26 +296,18 @@ impl UnitPackReader {
         mode_bit: u8,
         digest: &[u8; 16],
     ) -> Result<Option<Vec<u8>>, String> {
-        let target = (mode_bit, *digest);
-        let Ok(pos) = self
-            .entries
-            .binary_search_by(|e| (e.mode_bit, e.digest).cmp(&target))
-        else {
+        let Some(pos) = self.find_entry_pos(mode_bit, digest) else {
             return Ok(None);
         };
-        let ent = self.entries[pos];
+        let ent = self.entry_at(pos);
         self.read_entry_compressed(&ent).map(Some)
     }
 
     pub fn get_raw(&mut self, mode_bit: u8, digest: &[u8; 16]) -> Result<Option<Vec<u8>>, String> {
-        let target = (mode_bit, *digest);
-        let Ok(pos) = self
-            .entries
-            .binary_search_by(|e| (e.mode_bit, e.digest).cmp(&target))
-        else {
+        let Some(pos) = self.find_entry_pos(mode_bit, digest) else {
             return Ok(None);
         };
-        let ent = self.entries[pos];
+        let ent = self.entry_at(pos);
         self.pack_file
             .seek(SeekFrom::Start(ent.offset))
             .map_err(|e| e.to_string())?;
@@ -387,7 +434,7 @@ pub fn merge_unit_packfiles(
     fs::create_dir_all(store_dir).map_err(|e| e.to_string())?;
     let mut index_map: BTreeMap<(u8, [u8; 16]), (usize, PackIndexEntry)> = BTreeMap::new();
     for (r_idx, rd) in readers.iter().enumerate() {
-        for &ent in rd.entries() {
+        for ent in rd.iter_entries() {
             index_map
                 .entry((ent.mode_bit, ent.digest))
                 .or_insert((r_idx, ent));
@@ -500,6 +547,10 @@ mod tests {
         let idx_p = dir.join(&stats.idx_file);
         let mut rd = UnitPackReader::open(&pack_p, &idx_p).unwrap();
         assert_eq!(rd.len(), 2);
+        assert_eq!(rd.idx_bytes_len(), 12 + 2 * IDX_ENTRY_BYTES);
+        assert_eq!(rd.iter_entries().count(), 2);
+        assert!(rd.contains_raw(k_text.mode_bit, &k_text.digest));
+        assert!(!rd.contains_raw(k_text.mode_bit, &[0u8; 16]));
         assert_eq!(rd.get_by_key(&k_text).unwrap().as_deref(), Some(p_text));
         assert_eq!(rd.get_by_key(&k_item).unwrap().as_deref(), Some(p_item));
 

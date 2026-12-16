@@ -70,6 +70,28 @@ run gen_shard_no_audit "$gen" fail KLawC/Shards <<< "sed -i '/^#audit_axioms/d' 
 # 감사 줄 없는 빈 샤드를 하나 더 둠: 다른 샤드의 ok 로 가려지면 안 된다
 run gen_extra_shard "$gen" fail KLawC/Shards <<< "printf 'import KLawC.Core\n' > KLawC/Shards/S999.lean; sed -i '\$a import KLawC.Shards.S999' KLawC.lean"
 
+# 병렬 replay (LAKE_GATE_JOBS=4) 및 .olean 매니페스트 캐시 히트/무효화 검증
+LAKE_GATE_JOBS=4 run kernel_replay_parallel "$kernel" pass "" --replay KLawC <<< ':'
+d_cache="$tmp/kernel_cache_test"
+cp -a "$kernel" "$d_cache"
+if bash "$gate" "$d_cache" "$d_cache.1.log" "" --replay KLawC > "$d_cache.out1" 2>&1 \
+  && ls "$d_cache/.lake/gate_cache"/*.ok >/dev/null 2>&1 \
+  && bash "$gate" "$d_cache" "$d_cache.2.log" "" --replay KLawC > "$d_cache.out2" 2>&1 \
+  && grep -q "axiom audit ok" "$d_cache.2.log"; then
+  printf '\ntheorem gate_mut_cache_sorry : False := sorry\n' >> "$d_cache/$leaf"
+  if bash "$gate" "$d_cache" "$d_cache.3.log" "" --replay KLawC > "$d_cache.out3" 2>&1; then
+    echo "FAIL kernel_cache_invalidation: 캐시 무효화 실패"
+    fail=1
+  else
+    echo "ok   kernel_cache_hit_and_invalidation (hit->miss->fail)"
+  fi
+else
+  echo "FAIL kernel_cache_hit: 캐시 생성 또는 히트 실패"
+  cat "$d_cache.out1" "$d_cache.out2" 2>/dev/null || true
+  fail=1
+fi
+rm -rf "$d_cache" "$d_cache".*.log "$d_cache".out*
+
 rm -rf "$tmp"
 if [ "$fail" -ne 0 ]; then echo "GATE MUTATION FAILED"; exit 1; fi
 echo "gate mutations ok"
