@@ -1,6 +1,6 @@
 //! 불변 세대 `manifest.v{N}.json` → `fsync` → `CURRENT.{pid}.tmp` → `rename(CURRENT)` 원자 교체 및 `verify` (`#388` 6절 계약 1, 4).
 
-use crate::graph::{KlawGraph, KlawGraphView};
+use crate::graph::{GraphStore, KlawGraph, KlawGraphView};
 use crate::key::Provenance12;
 use crate::pack::{decode_provenance_auto, encode_provenance_bin, PackBuildStats, UnitPackReader};
 use crate::search_idx::NormSearchIndexReader;
@@ -453,11 +453,77 @@ pub fn open_store_view(store_dir: &Path) -> Result<(StoreManifest, KlawGraphView
     Ok((m, view))
 }
 
-/// 현재 세대의 모든 아티팩트(그래프·법령 매니페스트·프로비넌스·Unit Packfile·규범·역색인·충돌) SHA-256 및 역직렬화 무결성을 검증한다.
-pub fn verify_store(store_dir: &Path) -> Result<(StoreManifest, KlawGraph), String> {
-    let m = load_current_manifest(store_dir)?;
+/// 그래프 백킹 선택 (`KLAW_SERVE_GRAPH_BACKING`).
+///
+/// `View` 는 `klaw.graph` 파일 바이트 한 벌만 상주시키고 문자열·CSR/CSC 배열을
+/// 파싱하지 않는 제로카피 뷰다. `Owned` 는 파싱된 소유 `KlawGraph` 를 상주시킨다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphBackingMode {
+    View,
+    Owned,
+}
 
+impl GraphBackingMode {
+    /// 환경변수 문자열 해석. 알 수 없는 값은 `None`(호출자가 기본값으로 처리한다).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "view" | "zero-copy" | "zerocopy" => Some(Self::View),
+            "owned" | "heap" | "parse" => Some(Self::Owned),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::View => "view",
+            Self::Owned => "owned",
+        }
+    }
+}
+
+/// 매니페스트의 상대 파일명과 아티팩트 파일 존재성을 먼저 확인한다.
+fn precheck_store_files(store_dir: &Path, m: &StoreManifest) -> Result<(), String> {
     validate_rel_filename(&m.graph_file)?;
+    validate_rel_filename(&m.laws_manifest_file)?;
+    if !store_dir.join(&m.laws_manifest_file).is_file() {
+        return Err(format!("법령 매니페스트 파일 누락: {}", m.laws_manifest_file));
+    }
+    for opt_f in [
+        &m.provenance_file,
+        &m.units_pack_file,
+        &m.units_idx_file,
+        &m.norms_file,
+        &m.norms_search_idx_file,
+        &m.conflicts_file,
+        &m.unit_surfaces_file,
+        &m.abbreviations_file,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        validate_rel_filename(opt_f)?;
+        if !store_dir.join(opt_f).is_file() {
+            return Err(format!("스토어 아티팩트 파일 누락: {opt_f}"));
+        }
+    }
+    Ok(())
+}
+
+fn graph_count_matches(
+    m: &StoreManifest,
+    laws: usize,
+    arts: usize,
+    edges: usize,
+    ext: usize,
+) -> bool {
+    laws == m.laws_count
+        && edges == m.edges_count
+        && ext == m.ext_sentinels_count
+        && (m.arts_count == 0 || arts == m.arts_count)
+}
+
+/// 그래프 파일을 읽어 SHA-256·구조 불변식·개수 일치를 확인하고 소유 `KlawGraph` 를 만든다.
+pub fn open_graph_owned(store_dir: &Path, m: &StoreManifest) -> Result<KlawGraph, String> {
     let gbytes = fs::read(store_dir.join(&m.graph_file))
         .map_err(|e| format!("{} 읽기 실패: {e}", m.graph_file))?;
     let gsha = sha256_bytes(&gbytes);
@@ -468,14 +534,72 @@ pub fn verify_store(store_dir: &Path) -> Result<(StoreManifest, KlawGraph), Stri
         ));
     }
     let graph = KlawGraph::from_bytes(&gbytes)?;
-    if graph.laws.len() != m.laws_count
-        || graph.edge_count() != m.edges_count
-        || graph.ext_sentinels.len() != m.ext_sentinels_count
-        || (m.arts_count != 0 && graph.arts.len() != m.arts_count)
-    {
+    if !graph_count_matches(
+        m,
+        graph.laws.len(),
+        graph.arts.len(),
+        graph.edge_count(),
+        graph.ext_sentinels.len(),
+    ) {
         return Err("graph 노드/조문/간선/센티넬 수가 매니페스트와 불일치".into());
     }
+    Ok(graph)
+}
 
+/// 그래프 파일을 한 번 읽어 SHA-256·구조 불변식·개수 일치를 확인하고 제로카피 뷰를 만든다.
+///
+/// 파일 바이트는 `Arc<[u8]>` 한 벌로만 상주한다(문자열·CSR/CSC 배열 파싱 없음).
+pub fn open_graph_view(store_dir: &Path, m: &StoreManifest) -> Result<KlawGraphView, String> {
+    let raw = fs::read(store_dir.join(&m.graph_file))
+        .map_err(|e| format!("{} 읽기 실패: {e}", m.graph_file))?;
+    let data = std::sync::Arc::new(raw);
+    let gsha = sha256_bytes(&data);
+    if gsha != m.graph_sha256 {
+        return Err(format!(
+            "graph SHA-256 불일치: expected {}, got {}",
+            m.graph_sha256, gsha
+        ));
+    }
+    let view = KlawGraphView::from_shared(data)?;
+    if !graph_count_matches(
+        m,
+        view.laws_len(),
+        view.arts_len(),
+        view.edge_count(),
+        view.ext_sentinels_len(),
+    ) {
+        return Err("graph 노드/조문/간선/센티넬 수가 매니페스트와 불일치".into());
+    }
+    Ok(view)
+}
+
+/// 그래프 백킹을 골라 스토어를 연다. 두 모드 모두 같은 그래프 파일 SHA-256 검증과
+/// 매니페스트 개수 대조를 거친다.
+pub fn open_store_backing(
+    store_dir: &Path,
+    mode: GraphBackingMode,
+) -> Result<(StoreManifest, GraphStore), String> {
+    let m = load_current_manifest(store_dir)?;
+    precheck_store_files(store_dir, &m)?;
+    let store = match mode {
+        GraphBackingMode::View => GraphStore::view(open_graph_view(store_dir, &m)?),
+        GraphBackingMode::Owned => GraphStore::owned(open_graph_owned(store_dir, &m)?),
+    };
+    verify_store_artifacts(store_dir, &m)?;
+    Ok((m, store))
+}
+
+/// 현재 세대의 모든 아티팩트(그래프·법령 매니페스트·프로비넌스·Unit Packfile·규범·역색인·충돌) SHA-256 및 역직렬화 무결성을 검증한다.
+pub fn verify_store(store_dir: &Path) -> Result<(StoreManifest, KlawGraph), String> {
+    let m = load_current_manifest(store_dir)?;
+    precheck_store_files(store_dir, &m)?;
+    let graph = open_graph_owned(store_dir, &m)?;
+    verify_store_artifacts(store_dir, &m)?;
+    Ok((m, graph))
+}
+
+/// 그래프 이외 아티팩트의 SHA-256 과 역직렬화 무결성을 검증한다.
+fn verify_store_artifacts(store_dir: &Path, m: &StoreManifest) -> Result<(), String> {
     validate_rel_filename(&m.laws_manifest_file)?;
     let lmsha = sha256_file_streaming(&store_dir.join(&m.laws_manifest_file))?;
     if lmsha != m.laws_manifest_sha256 {
@@ -545,13 +669,128 @@ pub fn verify_store(store_dir: &Path) -> Result<(StoreManifest, KlawGraph), Stri
         &m.abbreviations_sha256,
     )?;
 
-    Ok((m, graph))
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::graph::{EdgeInput, EdgeKind, LawNode};
+
+    #[test]
+    fn open_store_backing_returns_identical_reads_for_view_and_owned() {
+        let dir = std::env::temp_dir().join(format!("klaw_store_backing_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let laws = vec![
+            LawNode {
+                law_id: "법률:001".into(),
+                name: "시험법".into(),
+                kind: "법률".into(),
+                mst: "100".into(),
+                effective: "20260101".into(),
+            },
+            LawNode {
+                law_id: "법률:002".into(),
+                name: "다른법".into(),
+                kind: "법률".into(),
+                mst: "200".into(),
+                effective: "20260201".into(),
+            },
+        ];
+        let edges = vec![
+            EdgeInput {
+                src_law: "법률:002".into(),
+                dst_law: "법률:001".into(),
+                kind: EdgeKind::Cite,
+                src_art_jo: 1,
+                dst_art_jo: 2,
+                is_external: false,
+            },
+            EdgeInput {
+                src_law: "법률:001".into(),
+                dst_law: "외부법".into(),
+                kind: EdgeKind::Cite,
+                src_art_jo: 1,
+                dst_art_jo: 0,
+                is_external: true,
+            },
+        ];
+        let arts = vec![
+            crate::graph::ArtNode { law_idx: 0, jo: 1, jo_br: 0, ord: 0 },
+            crate::graph::ArtNode { law_idx: 1, jo: 2, jo_br: 0, ord: 0 },
+        ];
+        let g = KlawGraph::build("2026-12-17", laws, arts, edges);
+        let rows = vec![
+            LawManifestRow {
+                kind: "법률".into(),
+                bare_id: "001".into(),
+                law_id: "법률:001".into(),
+                mst: "법률:100".into(),
+                effective: "20260101".into(),
+                promulgated: "20251201".into(),
+                sha256: "abc".into(),
+                ordin_shard: None,
+                superseded: false,
+            },
+            LawManifestRow {
+                kind: "법률".into(),
+                bare_id: "002".into(),
+                law_id: "법률:002".into(),
+                mst: "법률:200".into(),
+                effective: "20260201".into(),
+                promulgated: "20260101".into(),
+                sha256: "def".into(),
+                ordin_shard: None,
+                superseded: false,
+            },
+        ];
+        let prov = vec![Provenance12::pack(0x3, true, false, false, false, 0, 1, 1, 0)];
+        let m = commit_generation(&dir, 1, &g, &rows, Some(&prov)).unwrap();
+
+        let (mv, view_store) = open_store_backing(&dir, GraphBackingMode::View).unwrap();
+        let (mo, owned_store) = open_store_backing(&dir, GraphBackingMode::Owned).unwrap();
+        assert_eq!(mv, m);
+        assert_eq!(mo, m);
+        assert_eq!(view_store.kind(), "view");
+        assert_eq!(owned_store.kind(), "owned");
+        assert_eq!(view_store.laws_len(), owned_store.laws_len());
+        assert_eq!(view_store.edge_count(), owned_store.edge_count());
+        assert_eq!(view_store.snap_date(), owned_store.snap_date());
+        for idx in 0..view_store.node_count() {
+            assert_eq!(view_store.law(idx), owned_store.law(idx));
+            assert_eq!(
+                view_store.law_arts(idx as u32).collect::<Vec<_>>(),
+                owned_store.law_arts(idx as u32).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                view_store.out_edges(idx as u32).count(),
+                owned_store.out_edges(idx as u32).count()
+            );
+            assert_eq!(
+                view_store.in_sources(idx as u32).collect::<Vec<_>>(),
+                owned_store.in_sources(idx as u32).collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(
+            GraphBackingMode::parse("VIEW"),
+            Some(GraphBackingMode::View)
+        );
+        assert_eq!(
+            GraphBackingMode::parse(" owned "),
+            Some(GraphBackingMode::Owned)
+        );
+        assert_eq!(GraphBackingMode::parse("mmap2"), None);
+
+        // 변조된 그래프는 두 모드 모두 거부해야 한다(뷰가 SHA 검증을 건너뛰지 않는다).
+        let gpath = dir.join(&m.graph_file);
+        let mut corrupt = fs::read(&gpath).unwrap();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0xff;
+        fs::write(&gpath, &corrupt).unwrap();
+        assert!(open_store_backing(&dir, GraphBackingMode::View).is_err());
+        assert!(open_store_backing(&dir, GraphBackingMode::Owned).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn commit_generation_and_verify_detects_corruption() {

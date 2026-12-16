@@ -5,9 +5,11 @@
 //!   라우팅하여 시점 불일치(temporal skew)를 원천 차단한다.
 
 use klaw_query::{dot_fold, load_abbreviations_if_present, load_jsonl_vec};
-use klaw_store::graph::{EdgeKind, KlawGraph};
+use klaw_store::graph::{EdgeKind, GraphStore};
 use klaw_store::ingest::{StoredConflict, StoredNorm};
-use klaw_store::manifest::{verify_store, LawManifestRow, StoreManifest};
+use klaw_store::manifest::{
+    open_store_backing, GraphBackingMode, LawManifestRow, StoreManifest,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1181,7 +1183,7 @@ fn bfs_shortest_reverse_path(
 /// - 같은 홉 안에서는 법령 id 사전순(= 인덱스 순서, `laws` 정렬 불변식)으로 방문한다.
 /// - 한 원천이 여러 대상과 연결되면 가장 작은 대상 id 간선의 종류를 쓴다.
 fn bfs_shortest_reverse_path_graph(
-    graph: &KlawGraph,
+    graph: &GraphStore,
     target: u32,
     from: u32,
     max_hops: usize,
@@ -1190,6 +1192,7 @@ fn bfs_shortest_reverse_path_graph(
         return Vec::new();
     }
     let n = graph.node_count();
+    let laws_len = graph.laws_len();
     let mut seen = vec![false; n];
     let mut order_of = vec![u32::MAX; n];
     // 홉별 frontier 멤버십을 빈번히 확인하므로 표식 배열을 쓴다.
@@ -1216,25 +1219,24 @@ fn bfs_shortest_reverse_path_graph(
         // `BTreeMap` 키 순서가 곧 방문 순서(법령 id 사전순)다.
         let mut candidates: BTreeMap<u32, (usize, String)> = BTreeMap::new();
         for &dst in &frontier {
-            for &src in graph.in_sources(dst) {
+            for src in graph.in_sources(dst) {
                 // 법령 노드만 방문한다. 외부 센티넬 인덱스는 이 경로의 대상이 아니다
                 // (기존 구현도 `dst < laws.len()` 조건으로 센티넬 간선을 버렸다).
-                if (src as usize) >= graph.laws.len() || seen[src as usize] {
+                if (src as usize) >= laws_len || seen[src as usize] {
                     continue;
                 }
                 if candidates.contains_key(&src) {
                     continue;
                 }
-                let (targets, metas) = graph.out_edges(src);
                 let mut best: Option<(u32, &'static str)> = None;
-                for (t, meta) in targets.iter().zip(metas.iter()) {
-                    if (*t as usize) >= graph.laws.len() || mark[*t as usize] != stamp {
+                for (t, meta) in graph.out_edges(src) {
+                    if (t as usize) >= laws_len || mark[t as usize] != stamp {
                         continue;
                     }
                     let kind = edge_kind_str(meta.kind);
                     best = match best {
-                        Some((bt, bk)) if (bt, bk) <= (*t, kind) => Some((bt, bk)),
-                        _ => Some((*t, kind)),
+                        Some((bt, bk)) if (bt, bk) <= (t, kind) => Some((bt, bk)),
+                        _ => Some((t, kind)),
                     };
                 }
                 if let Some((best_dst, kind)) = best {
@@ -1267,10 +1269,11 @@ fn bfs_shortest_reverse_path_graph(
     };
     let mut chain: Vec<(String, String)> = Vec::new();
     while cur > 0 {
-        chain.push((
-            graph.laws[visited[cur] as usize].law_id.clone(),
-            via[cur].clone(),
-        ));
+        let law_id = graph
+            .law(visited[cur] as usize)
+            .map(|n| n.law_id.to_string())
+            .unwrap_or_default();
+        chain.push((law_id, via[cur].clone()));
         cur = parent[cur];
     }
     chain.reverse();
@@ -1588,6 +1591,10 @@ pub struct Observability {
     pub plane2_mode: &'static str,
     pub psql: PsqlPoolObs,
     pub graph_backing_kind: &'static str,
+    /// `KLAW_SERVE_GRAPH_BACKING` 이 요청한 백킹.
+    pub graph_backing_requested: &'static str,
+    /// 요청 백킹 열기 실패로 폴백했는지 여부.
+    pub graph_backing_fallback: bool,
     pub graph_laws: u64,
     pub graph_articles: u64,
     pub graph_edges: u64,
@@ -1653,6 +1660,8 @@ impl Observability {
             },
             "graph": {
                 "backing": self.graph_backing_kind,
+                "requested_backing": self.graph_backing_requested,
+                "backing_fallback": self.graph_backing_fallback,
                 "laws": self.graph_laws,
                 "articles": self.graph_articles,
                 "edges": self.graph_edges,
@@ -1805,13 +1814,24 @@ impl Observability {
 
         let _ = writeln!(
             out,
-            "# HELP klaw_serve_graph_backing_info Plane 1 graph backing kind (Phase 5B)."
+            "# HELP klaw_serve_graph_backing_info Plane 1 graph backing actually in use (Phase 5B/N2)."
         );
         let _ = writeln!(out, "# TYPE klaw_serve_graph_backing_info gauge");
         let _ = writeln!(
             out,
             "klaw_serve_graph_backing_info{{kind=\"{}\"}} 1",
             self.graph_backing_kind
+        );
+        let _ = writeln!(
+            out,
+            "# HELP klaw_serve_graph_backing_fallback Requested graph backing failed and another backing is serving (1 = fell back)."
+        );
+        let _ = writeln!(out, "# TYPE klaw_serve_graph_backing_fallback gauge");
+        let _ = writeln!(
+            out,
+            "klaw_serve_graph_backing_fallback{{requested=\"{}\"}} {}",
+            self.graph_backing_requested,
+            u8::from(self.graph_backing_fallback)
         );
         gauge(out, "klaw_serve_graph_laws", "Plane 1 graph law nodes.", self.graph_laws as f64);
         gauge(out, "klaw_serve_graph_articles", "Plane 1 graph article nodes.", self.graph_articles as f64);
@@ -1892,9 +1912,68 @@ pub struct LawSearchEntry {
     pub kind_lc: String,
 }
 
+/// `KLAW_SERVE_GRAPH_BACKING` 해석. 미설정·빈 값·`auto` 는 기본 `view`(로드맵 N2).
+///
+/// `view` 는 `klaw.graph` 바이트 한 벌만 상주시키고 파싱된 문자열·CSR/CSC 배열을 만들지 않는다.
+/// 알 수 없는 값은 조용히 무시하지 않고 기동 오류로 낸다. 오타가 "항상 기본값"으로 숨으면
+/// 지표만 보고는 설정이 먹었는지 알 수 없다.
+fn graph_backing_mode_from_env() -> Result<GraphBackingMode, String> {
+    resolve_backing_env(std::env::var("KLAW_SERVE_GRAPH_BACKING").ok().as_deref())
+}
+
+/// [`graph_backing_mode_from_env`] 의 순수 부분(환경변수 없이 시험한다).
+fn resolve_backing_env(value: Option<&str>) -> Result<GraphBackingMode, String> {
+    match value {
+        None => Ok(GraphBackingMode::View),
+        Some(v) => {
+            let t = v.trim();
+            if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+                return Ok(GraphBackingMode::View);
+            }
+            GraphBackingMode::parse(t).ok_or_else(|| {
+                format!("KLAW_SERVE_GRAPH_BACKING 값이 올바르지 않습니다: {v} (view|owned)")
+            })
+        }
+    }
+}
+
+/// 요청한 그래프 백킹으로 스토어를 열고, 실패하면 다른 백킹으로 폴백한다.
+///
+/// 돌려주는 폴백 사유는 "요청한 백킹을 열지 못했다"는 사실과 그 이유를 담는다. 실제 백킹
+/// 종류는 연 스토어에서 읽으므로 지표(`klaw_serve_graph_backing_info`)와 로그가 어긋나지
+/// 않는다. 두 백킹 모두 실패하면 요청 백킹과 폴백의 오류를 함께 낸다.
+fn open_graph_with_fallback<V, O>(
+    requested: GraphBackingMode,
+    mut open_view: V,
+    mut open_owned: O,
+) -> Result<(StoreManifest, GraphStore, Option<String>), String>
+where
+    V: FnMut() -> Result<(StoreManifest, GraphStore), String>,
+    O: FnMut() -> Result<(StoreManifest, GraphStore), String>,
+{
+    match requested {
+        GraphBackingMode::View => match open_view() {
+            Ok((m, g)) => Ok((m, g, None)),
+            Err(view_err) => match open_owned() {
+                Ok((m, g)) => Ok((
+                    m,
+                    g,
+                    Some(format!("view 백킹 열기 실패로 owned 폴백: {view_err}")),
+                )),
+                Err(owned_err) => Err(format!(
+                    "view 백킹 열기 실패: {view_err}; owned 폴백도 실패: {owned_err}"
+                )),
+            },
+        },
+        GraphBackingMode::Owned => open_owned().map(|(m, g)| (m, g, None)),
+    }
+}
+
 pub struct ServeState {
     pub manifest: StoreManifest,
-    pub graph: KlawGraph,
+    /// Plane 1 그래프. `KLAW_SERVE_GRAPH_BACKING` 에 따라 소유 `KlawGraph` 또는 제로카피
+    /// `KlawGraphView` 를 감싼 공통 접근자다. 조회·순회 규칙은 `GraphStore` 가 하나로 갖는다.
+    pub graph: GraphStore,
     pub manifest_by_id: BTreeMap<String, LawManifestRow>,
     pub bare_to_law_id: BTreeMap<String, String>,
     pub abrv_to_law_id: BTreeMap<String, String>,
@@ -1919,8 +1998,12 @@ pub struct ServeState {
     pub sse_effective_max: AtomicUsize,
     /// `serve_listener` 의 HTTP 워커 스레드 풀 크기 (0 = 아직 미설정).
     pub http_pool_size: AtomicUsize,
-    /// Plane 1 그래프 백킹 종류 (`heap_owned` = 소유 `KlawGraph`, `heap` = `KlawGraphView`).
+    /// 실제로 쓰는 Plane 1 그래프 백킹 (`owned` = 파싱된 소유 구조, `view` = 제로카피 바이트 뷰).
     pub graph_backing_kind: &'static str,
+    /// `KLAW_SERVE_GRAPH_BACKING` 이 요청한 백킹 (`view`/`owned`). 실패 폴백 판정 근거다.
+    pub graph_backing_requested: &'static str,
+    /// 요청한 백킹을 열지 못해 다른 백킹으로 폴백한 이유. 폴백이 없으면 `None`.
+    pub graph_backing_fallback: Option<String>,
 }
 
 impl ServeState {
@@ -1948,7 +2031,40 @@ impl ServeState {
         reviews_file_explicit: bool,
         coordinator_state_path: Option<PathBuf>,
     ) -> Result<Self, String> {
-        let (manifest, graph) = verify_store(store_dir)?;
+        Self::load_with_options_and_backing(
+            store_dir,
+            plane2,
+            openapi_path,
+            reviews_file,
+            reviews_file_explicit,
+            coordinator_state_path,
+            None,
+        )
+    }
+
+    /// [`Self::load_with_options`] 에 그래프 백킹을 명시하는 변형.
+    ///
+    /// `requested_backing` 이 `None` 이면 `KLAW_SERVE_GRAPH_BACKING`(기본 `view`)을 쓴다.
+    /// 테스트가 환경변수 없이 두 백킹을 같은 프로세스에서 비교할 수 있게 열어 둔다.
+    pub fn load_with_options_and_backing(
+        store_dir: &Path,
+        plane2: Option<Plane2Backend>,
+        openapi_path: Option<&Path>,
+        reviews_file: Option<PathBuf>,
+        reviews_file_explicit: bool,
+        coordinator_state_path: Option<PathBuf>,
+        requested_backing: Option<GraphBackingMode>,
+    ) -> Result<Self, String> {
+        let requested_mode = match requested_backing {
+            Some(m) => m,
+            None => graph_backing_mode_from_env()?,
+        };
+        let (manifest, graph, backing_fallback) = open_graph_with_fallback(
+            requested_mode,
+            || open_store_backing(store_dir, GraphBackingMode::View),
+            || open_store_backing(store_dir, GraphBackingMode::Owned),
+        )?;
+        let graph_backing_kind = graph.kind();
         let rows: Vec<LawManifestRow> =
             load_jsonl_vec(&store_dir.join(&manifest.laws_manifest_file))?;
         let mut manifest_by_id = BTreeMap::new();
@@ -2063,7 +2179,9 @@ impl ServeState {
             sse_max_clients,
             sse_effective_max: AtomicUsize::new(0),
             http_pool_size: AtomicUsize::new(0),
-            graph_backing_kind: "heap_owned",
+            graph_backing_kind,
+            graph_backing_requested: requested_mode.as_str(),
+            graph_backing_fallback: backing_fallback,
         };
         state.law_search_index = state.build_law_search_index();
         Ok(state)
@@ -2228,10 +2346,12 @@ impl ServeState {
             plane2_mode,
             psql,
             graph_backing_kind: self.graph_backing_kind,
-            graph_laws: self.graph.laws.len() as u64,
-            graph_articles: self.graph.arts.len() as u64,
+            graph_backing_requested: self.graph_backing_requested,
+            graph_backing_fallback: self.graph_backing_fallback.is_some(),
+            graph_laws: self.graph.laws_len() as u64,
+            graph_articles: self.graph.arts_len() as u64,
             graph_edges: self.graph.edge_count() as u64,
-            graph_ext_sentinels: self.graph.ext_sentinels.len() as u64,
+            graph_ext_sentinels: self.graph.ext_sentinels_len() as u64,
             pack_formats: klaw_store::pack::supported_pack_formats(),
         }
     }
@@ -2413,25 +2533,26 @@ impl ServeState {
     fn plane1_law_version(&self, raw_id: &str) -> Option<LawVersion> {
         let lid = self.resolve_plane1_law_id(raw_id);
         let idx = self.graph.find_law_idx(&lid)? as usize;
-        let node = &self.graph.laws[idx];
-        let mrow = self.manifest_by_id.get(&node.law_id);
+        let node = self.graph.law(idx)?;
+        let mrow = self.manifest_by_id.get(node.law_id);
         let eff = normalize_date_str(&node.effective)
             .or_else(|| mrow.and_then(|r| normalize_date_str(&r.effective)))
             .or_else(|| normalize_date_str(&self.manifest.snap_date))
             .unwrap_or_else(|| "2026-12-14".into());
         let prom = mrow.and_then(|r| normalize_date_str(&r.promulgated));
-        let (kind, level) = classify_kind_and_level(&node.kind, &node.name);
+        let (kind, level) = classify_kind_and_level(node.kind, node.name);
         let mst = if !node.mst.is_empty() {
-            node.mst.clone()
+            node.mst.to_string()
         } else {
-            mrow.map(|r| r.mst.clone()).unwrap_or_else(|| node.law_id.clone())
+            mrow.map(|r| r.mst.clone())
+                .unwrap_or_else(|| node.law_id.to_string())
         };
         Some(LawVersion {
             mst,
-            law_id: node.law_id.clone(),
+            law_id: node.law_id.to_string(),
             kind,
             level,
-            name: node.name.clone(),
+            name: node.name.to_string(),
             promulgated: prom,
             valid: format!("[{eff},)"),
             effective: eff,
@@ -2441,15 +2562,15 @@ impl ServeState {
     fn plane1_articles(&self, raw_id: &str) -> Option<Vec<ArticleItem>> {
         let lid = self.resolve_plane1_law_id(raw_id);
         let law_idx = self.graph.find_law_idx(&lid)?;
-        let node = &self.graph.laws[law_idx as usize];
+        let node = self.graph.law(law_idx as usize)?;
         let mst = if !node.mst.is_empty() {
-            node.mst.clone()
+            node.mst.to_string()
         } else {
-            node.law_id.clone()
+            node.law_id.to_string()
         };
 
         let mut texts_by_jo: BTreeMap<(u32, u16), Vec<String>> = BTreeMap::new();
-        if let Some(norms) = self.norms_by_law.get(&node.law_id) {
+        if let Some(norms) = self.norms_by_law.get(node.law_id) {
             for n in norms {
                 if !n.text.is_empty() {
                     let entry = texts_by_jo.entry((n.jo, n.jo_br)).or_default();
@@ -2462,7 +2583,7 @@ impl ServeState {
 
         let mut seen_keys = BTreeSet::new();
         let mut out = Vec::new();
-        for a in self.graph.arts.iter().filter(|a| a.law_idx == law_idx) {
+        for a in self.graph.law_arts(law_idx) {
             seen_keys.insert((a.jo, a.jo_br, a.ord));
             let text = texts_by_jo
                 .get(&(a.jo, a.jo_br))
@@ -2470,7 +2591,7 @@ impl ServeState {
                 .unwrap_or_default();
             out.push(ArticleItem {
                 mst: mst.clone(),
-                law_id: node.law_id.clone(),
+                law_id: node.law_id.to_string(),
                 part: "본칙".into(),
                 jo: a.jo as i32,
                 jo_br: a.jo_br as i32,
@@ -2483,7 +2604,7 @@ impl ServeState {
             if jo > 0 && !seen_keys.contains(&(jo, jo_br, 0)) {
                 out.push(ArticleItem {
                     mst: mst.clone(),
-                    law_id: node.law_id.clone(),
+                    law_id: node.law_id.to_string(),
                     part: "본칙".into(),
                     jo: jo as i32,
                     jo_br: jo_br as i32,
@@ -2510,18 +2631,19 @@ impl ServeState {
         };
         let mut visited: BTreeSet<u32> = BTreeSet::new();
         let mut q: VecDeque<u32> = VecDeque::new();
+        let laws_len = self.graph.laws_len();
         visited.insert(start);
         q.push_back(start);
         while let Some(v) = q.pop_front() {
-            for &src_idx in self.graph.in_sources(v) {
-                if (src_idx as usize) < self.graph.laws.len() && visited.insert(src_idx) {
+            for src_idx in self.graph.in_sources(v) {
+                if (src_idx as usize) < laws_len && visited.insert(src_idx) {
                     q.push_back(src_idx);
                 }
             }
         }
         let mut ids: Vec<String> = visited
             .into_iter()
-            .map(|i| self.graph.laws[i as usize].law_id.clone())
+            .filter_map(|i| self.graph.law(i as usize).map(|n| n.law_id.to_string()))
             .collect();
         ids.sort();
         ids
@@ -4244,7 +4366,7 @@ pub fn find_default_openapi_path(store_dir: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use klaw_store::graph::EdgeInput;
+    use klaw_store::graph::{EdgeInput, KlawGraph};
     use klaw_store::ingest::ingest_build_dir;
     use std::io::Read;
     use std::net::TcpStream;
@@ -4253,6 +4375,103 @@ mod tests {
     impl Drop for TempCleanup {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 경로 인자용 퍼센트 인코딩(비예약 문자만 그대로 둔다).
+    fn url_encode(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for b in s.as_bytes() {
+            let keep = b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~');
+            if keep {
+                out.push(*b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+
+    /// N2/N3 벤치·동치 시험용 합성 빌드 출력(법령·refs·규범 샤드)을 만든다.
+    ///
+    /// 실코퍼스(`#456`: 간선 3,072,635 / 조문 2,788,020)와 같은 형태의 입력을
+    /// 규모만 바꿔 재현한다. 같은 인자에서는 언제나 같은 스토어가 나온다.
+    fn write_synthetic_build_out(root: &Path, n_laws: usize, n_refs: usize, n_norms: usize, seed: u64) {
+        use std::io::Write as _;
+        fs::create_dir_all(root.join("shards")).unwrap();
+        let mut state = seed | 1;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        next();
+
+        {
+            let f = fs::File::create(root.join("laws_manifest.jsonl")).unwrap();
+            let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
+            for i in 0..n_laws {
+                let kind = match i % 4 {
+                    0 => "법률",
+                    1 => "대통령령",
+                    2 => "총리령",
+                    _ => "조례",
+                };
+                let row = json!({
+                    "kind": kind,
+                    "bare_id": format!("{i:06}"),
+                    "law_id": format!("law:{i:06}"),
+                    "mst": format!("mst:{i:06}"),
+                    "effective": "20260101",
+                    "promulgated": "20251201",
+                    "sha256": format!("s{i:06}"),
+                    "ordin_shard": null,
+                    "superseded": false
+                });
+                writeln!(w, "{row}").unwrap();
+            }
+            w.flush().unwrap();
+        }
+        {
+            let f = fs::File::create(root.join("refs.jsonl")).unwrap();
+            let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
+            for i in 0..n_refs {
+                let src = next() % n_laws;
+                let dst = next() % n_laws;
+                let row = json!({
+                    "src": format!("law:{src:06}"),
+                    "src_name": format!("합성법 {src}"),
+                    "src_art": (((i % 900) + 1) * 1000) as i64,
+                    "dst": format!("law:{dst:06}"),
+                    "dst_name": format!("합성법 {dst}"),
+                    "dst_art": ((((i * 7) % 900) + 1) * 1000) as i64
+                });
+                writeln!(w, "{row}").unwrap();
+            }
+            w.flush().unwrap();
+        }
+        {
+            let f = fs::File::create(root.join("shards/norm-00.jsonl")).unwrap();
+            let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
+            for i in 0..n_norms {
+                let law = next() % n_laws;
+                let row = json!({
+                    "law": format!("law:{law:06}"),
+                    "law_name": format!("합성법 {law}"),
+                    "art": (((i % 900) + 1) * 1000) as i64,
+                    "para": 1,
+                    "item": 0,
+                    "sent": 0,
+                    "idx": i % 5,
+                    "mod": "OBL",
+                    "subj": "관리자",
+                    "act": "보존",
+                    "text": format!("관리자는 기록 {i} 을 5년간 보존하여야 한다.")
+                });
+                writeln!(w, "{row}").unwrap();
+            }
+            w.flush().unwrap();
         }
     }
 
@@ -4401,6 +4620,540 @@ mod tests {
             findings: vec![],
         };
         (store_dir, snap)
+    }
+
+    /// N2: 같은 스토어에서 `owned` 와 `view` 백킹의 Plane 1 응답이 바이트 단위로 같아야 한다.
+    /// 그래프 조회·검색·조문·영향 폐포·최단 경로·메트릭 그래프 블록을 모두 비교한다.
+    #[test]
+    fn plane1_endpoints_are_byte_identical_between_owned_and_view_backing() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_serve_n2_equiv_{}_{}",
+            std::process::id(),
+            now_unix_secs_f64().to_bits()
+        ));
+        let _cleanup = TempCleanup(dir.clone());
+        let (fixture_store, _snap) = build_fixture_store_and_plane2(&dir.join("small"));
+        let rich_store = dir.join("rich_store");
+        write_synthetic_build_out(&dir.join("rich_build"), 40, 400, 240, 0x17);
+        ingest_build_dir(&dir.join("rich_build"), &rich_store, Some("2026-12-17")).unwrap();
+
+        for store_dir in [fixture_store, rich_store] {
+            for with_plane2 in [false, true] {
+                let plane2_small = || -> Option<Plane2Backend> {
+                    if !with_plane2 {
+                        return None;
+                    }
+                    let snap = Plane2Snapshot {
+                        versions: vec![LawVersion {
+                            mst: "law:2001".into(),
+                            law_id: "law:001".into(),
+                            kind: "law".into(),
+                            level: "법률".into(),
+                            name: "안전기본법".into(),
+                            promulgated: Some("2025-12-01".into()),
+                            effective: "2026-01-01".into(),
+                            valid: "[2026-01-01,)".into(),
+                        }],
+                        articles: vec![ArticleItem {
+                            mst: "law:2001".into(),
+                            law_id: "law:001".into(),
+                            part: "본칙".into(),
+                            jo: 2,
+                            jo_br: 0,
+                            ord: 0,
+                            title: String::new(),
+                            text: "관리자는 기록을 5년간 보존하여야 한다.".into(),
+                        }],
+                        edges: vec![],
+                        findings: vec![],
+                    };
+                    Some(Plane2Backend::Snapshot(snap))
+                };
+                let owned = ServeState::load_with_options_and_backing(
+                    &store_dir,
+                    plane2_small(),
+                    None,
+                    None,
+                    false,
+                    None,
+                    Some(GraphBackingMode::Owned),
+                )
+                .unwrap();
+                let view = ServeState::load_with_options_and_backing(
+                    &store_dir,
+                    plane2_small(),
+                    None,
+                    None,
+                    false,
+                    None,
+                    Some(GraphBackingMode::View),
+                )
+                .unwrap();
+                assert_eq!(owned.graph.kind(), "owned");
+                assert_eq!(view.graph.kind(), "view");
+                assert_eq!(owned.manifest, view.manifest);
+
+                // 법령 목록: 스토어의 모든 law_id 로 검색 질의를 만든다.
+                let mut law_ids: Vec<String> = Vec::new();
+                for idx in 0..owned.graph.laws_len() {
+                    law_ids.push(owned.graph.law(idx).unwrap().law_id.to_string());
+                }
+                let mut targets: Vec<String> = vec![
+                    "/v1/health".into(),
+                    "/v1/pipeline/status".into(),
+                    "/v1/laws".into(),
+                    "/v1/laws?q=law&limit=200".into(),
+                    "/v1/laws?q=안전&kind=법률&limit=5".into(),
+                    "/v1/laws?q=%EC%A1%B0%EB%A1%80&limit=7".into(),
+                ];
+                for lid in &law_ids {
+                    let enc = url_encode(lid);
+                    targets.push(format!("/v1/laws/{enc}"));
+                    targets.push(format!("/v1/laws/{enc}/articles"));
+                    targets.push(format!("/v1/laws/{enc}/impact"));
+                    for other in law_ids.iter().take(8) {
+                        targets.push(format!(
+                            "/v1/laws/{enc}/shortest-path?from_law_id={}&max_hops=4",
+                            url_encode(other)
+                        ));
+                    }
+                }
+                // 경로 인자·질의 인자 오류 처리도 같은 응답이어야 한다.
+                targets.push("/v1/laws/%ZZ".into());
+                targets.push("/v1/laws/law%3A001/shortest-path".into());
+                targets.push("/v1/laws/law%3A001/shortest-path?from_law_id=law%3A002&max_hops=99".into());
+                targets.push("/v1/nope".into());
+
+                let mut compared = 0usize;
+                for t in &targets {
+                    let a = handle_request(&owned, "GET", t);
+                    let b = handle_request(&view, "GET", t);
+                    assert_eq!(a.status, b.status, "GET {t} 상태 코드 불일치");
+                    assert_eq!(a.content_type, b.content_type, "GET {t} content-type 불일치");
+                    assert_eq!(a.etag, b.etag, "GET {t} ETag 불일치");
+                    assert_eq!(a.body, b.body, "GET {t} 본문 불일치");
+                    compared += 1;
+                }
+                assert!(
+                    compared == 6 + law_ids.len() * 3 + law_ids.len() * law_ids.len().min(8) + 4,
+                    "비교한 요청이 너무 적다: {compared} (laws={})",
+                    law_ids.len()
+                );
+
+                // 메트릭: uptime·요청 카운터는 다르므로 그래프 블록만 비교한다.
+                let a = owned.build_observability().to_json();
+                let b = view.build_observability().to_json();
+                // 백킹 이름은 당연히 다르고, 크기·조문·간선·센티넬 수는 같아야 한다.
+                for key in ["laws", "articles", "edges", "ext_sentinels"] {
+                    assert_eq!(a["graph"][key], b["graph"][key], "graph.{key} 불일치");
+                }
+                assert_eq!(a["graph"]["backing"], "owned");
+                assert_eq!(b["graph"]["backing"], "view");
+                assert_eq!(a["storage"], b["storage"]);
+                let pa = owned.build_prometheus();
+                let pb = view.build_prometheus();
+                for line in [
+                    "klaw_serve_graph_backing_info{kind=\"owned\"} 1",
+                    "klaw_serve_graph_laws",
+                    "klaw_serve_graph_articles",
+                    "klaw_serve_graph_edges",
+                    "klaw_serve_graph_ext_sentinels",
+                ] {
+                    let ga: Vec<&str> = pa.lines().filter(|l| l.starts_with(line)).collect();
+                    let gb: Vec<&str> = pb.lines().filter(|l| l.starts_with(line)).collect();
+                    if line.ends_with("1") {
+                        assert_eq!(ga.len(), 1, "owned 지표 누락: {line}");
+                        assert!(!gb.iter().any(|l| l.contains("kind=\"owned\"")));
+                    } else {
+                        assert_eq!(ga, gb, "지표 불일치: {line}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn env_usize(name: &str, default: usize) -> usize {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(default)
+    }
+
+    /// `/proc/self/status` 의 `VmRSS`(바이트).
+    fn proc_rss_bytes() -> Option<u64> {
+        let status = fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                let kb: u64 = rest.trim().trim_end_matches("kB").trim().parse().ok()?;
+                return Some(kb * 1024);
+            }
+        }
+        None
+    }
+
+    /// 페이지 캐시에서 파일을 밀어낸다(가능한 경우). 콜드 오픈 측정에 쓴다.
+    #[cfg(unix)]
+    fn evict_file_cache(path: &Path) -> i32 {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+        }
+        const POSIX_FADV_DONTNEED: i32 = 4;
+        match fs::File::open(path) {
+            Ok(f) => unsafe { posix_fadvise(f.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED) },
+            Err(_) => -1,
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn evict_file_cache(_path: &Path) -> i32 {
+        -1
+    }
+
+    /// 벤치 스토어 위치. `/tmp` 가 작은 환경(tmpfs 128MiB 등)이 있어 리포지터리
+    /// `target/` 아래를 쓴다(버전 관리 대상 아님).
+    fn bench_store_dir() -> PathBuf {
+        if let Ok(p) = std::env::var("KLAW_BENCH_STORE_DIR") {
+            return PathBuf::from(p);
+        }
+        let laws = env_usize("KLAW_BENCH_N2_LAWS", 60_000);
+        let refs = env_usize("KLAW_BENCH_N2_REFS", 600_000);
+        let norms = env_usize("KLAW_BENCH_N2_NORMS", 120_000);
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("bench_store_l{laws}_r{refs}_n{norms}"))
+    }
+
+    fn prepare_bench_store(dir: &Path) -> (usize, usize, usize) {
+        let laws = env_usize("KLAW_BENCH_N2_LAWS", 60_000);
+        let refs = env_usize("KLAW_BENCH_N2_REFS", 600_000);
+        let norms = env_usize("KLAW_BENCH_N2_NORMS", 120_000);
+        let build_out = dir.join("build_out");
+        if !dir.join("CURRENT").is_file() {
+            let _ = fs::remove_dir_all(&build_out);
+            write_synthetic_build_out(&build_out, laws, refs, norms, 0x17);
+            ingest_build_dir(&build_out, dir, Some("2026-12-17")).unwrap();
+            let _ = fs::remove_dir_all(&build_out);
+        }
+        (laws, refs, norms)
+    }
+
+    /// N2 측정: 같은 스토어를 `owned` 와 `view` 로 열 때의 기동 `VmRSS` 와 콜드 오픈 시간.
+    ///
+    /// `graph` 측정은 그래프 파일 열기만(규범·매니페스트 제외), `full` 측정은
+    /// `ServeState` 전체 기동이다. 두 값 모두 새 프로세스에서 잰다.
+    #[test]
+    #[ignore = "N2 벤치: cargo test --release --manifest-path db/klaw-serve/Cargo.toml n2_bench -- --ignored --nocapture"]
+    fn n2_bench_graph_backing_startup_rss_and_cold_open() {
+        let dir = bench_store_dir();
+        let generated = !dir.join("CURRENT").is_file();
+        let (laws, refs, norms) = prepare_bench_store(&dir);
+        let manifest = klaw_store::manifest::load_current_manifest(&dir).unwrap();
+        let graph_path = dir.join(&manifest.graph_file);
+        let graph_bytes = fs::metadata(&graph_path).map(|m| m.len()).unwrap_or(0);
+        let norms_bytes = manifest
+            .norms_file
+            .as_ref()
+            .and_then(|f| fs::metadata(dir.join(f)).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let exe = std::env::current_exe().unwrap();
+        let mut measured: BTreeMap<(String, String), serde_json::Value> = BTreeMap::new();
+        for measure in ["graph", "full"] {
+            for mode in ["owned", "view"] {
+                let evict_rc = evict_file_cache(&graph_path);
+                let child = std::process::Command::new(&exe)
+                    .args([
+                        "--ignored",
+                        "--exact",
+                        "tests::n2_bench_child_measure_startup",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ])
+                    .env("KLAW_BENCH_STORE_DIR", &dir)
+                    .env("KLAW_BENCH_BACKING", mode)
+                    .env("KLAW_BENCH_MEASURE", measure)
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&child.stdout);
+                let stderr = String::from_utf8_lossy(&child.stderr);
+                let mut out = stdout
+                    .lines()
+                    .find_map(|l| {
+                        l.split_once("BENCH528_CHILD ")
+                            .and_then(|(_, t)| serde_json::from_str::<serde_json::Value>(t).ok())
+                    })
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{measure}/{mode} 자식 측정 출력이 없습니다: status={:?}\nstdout={stdout}\nstderr={stderr}",
+                            child.status
+                        )
+                    });
+                assert!(
+                    child.status.success(),
+                    "{measure}/{mode} 자식 측정 실패: {}",
+                    child.status
+                );
+                if let Some(o) = out.as_object_mut() {
+                    o.insert("cache_evict_rc".into(), json!(evict_rc));
+                    o.insert("measurement".into(), json!("fresh_process"));
+                    o.insert("scale".into(), json!(measure));
+                }
+                measured.insert((measure.to_string(), mode.to_string()), out);
+            }
+        }
+        let pct = |a: u64, b: u64| {
+            if a == 0 {
+                0.0
+            } else {
+                (((a as f64 - b as f64) * 10000.0 / a as f64).round()) / 100.0
+            }
+        };
+        let graph_owned_rss = measured[&("graph".to_string(), "owned".to_string())]["rss_after_bytes"]
+            .as_u64()
+            .unwrap_or(0);
+        let graph_view_rss = measured[&("graph".to_string(), "view".to_string())]["rss_after_bytes"]
+            .as_u64()
+            .unwrap_or(0);
+        let full_owned_rss = measured[&("full".to_string(), "owned".to_string())]["rss_after_bytes"]
+            .as_u64()
+            .unwrap_or(0);
+        let full_view_rss = measured[&("full".to_string(), "view".to_string())]["rss_after_bytes"]
+            .as_u64()
+            .unwrap_or(0);
+        println!(
+            "BENCH528 {}",
+            json!({
+                "bench": "serve_graph_backing_startup",
+                "laws": manifest.laws_count,
+                "arts": manifest.arts_count,
+                "edges": manifest.edges_count,
+                "norms": manifest.norms_count,
+                "requested_scale": {"laws": laws, "refs": refs, "norms": norms},
+                "graph_bytes": graph_bytes,
+                "norms_bytes": norms_bytes,
+                "graph_only": {
+                    "owned": measured[&("graph".to_string(), "owned".to_string())],
+                    "view": measured[&("graph".to_string(), "view".to_string())],
+                    "rss_reduction_pct": pct(graph_owned_rss, graph_view_rss),
+                },
+                "full_startup": {
+                    "owned": measured[&("full".to_string(), "owned".to_string())],
+                    "view": measured[&("full".to_string(), "view".to_string())],
+                    "rss_reduction_pct": pct(full_owned_rss, full_view_rss),
+                },
+            })
+        );
+        if generated && std::env::var("KLAW_BENCH_KEEP_STORE").ok().as_deref() != Some("1") {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    #[ignore = "N2 벤치 내부: n2_bench_graph_backing_startup_rss_and_cold_open 이 새 프로세스에서 호출"]
+    fn n2_bench_child_measure_startup() {
+        let Ok(mode_env) = std::env::var("KLAW_BENCH_BACKING") else {
+            // 부모가 띄운 자식이 아니다(테스트 필터에 함께 걸린 경우).
+            return;
+        };
+        let store = bench_store_dir();
+        let mode = match mode_env.as_str() {
+            "owned" => GraphBackingMode::Owned,
+            _ => GraphBackingMode::View,
+        };
+        let measure = std::env::var("KLAW_BENCH_MEASURE").unwrap_or_else(|_| "full".into());
+        let manifest = klaw_store::manifest::load_current_manifest(&store).unwrap();
+
+        let mut parts: Option<(u128, u128, u128)> = None;
+        if measure == "graph" {
+            let rss_before = proc_rss_bytes();
+            let started = Instant::now();
+            // 측정 중에는 연 그래프를 살려 둔다(중간에 버리면 RSS 가 줄어 실제 상주량을 못 잰다).
+            let opened = match mode {
+                GraphBackingMode::View => {
+                    GraphStore::view(klaw_store::manifest::open_graph_view(&store, &manifest).unwrap())
+                }
+                GraphBackingMode::Owned => {
+                    GraphStore::owned(klaw_store::manifest::open_graph_owned(&store, &manifest).unwrap())
+                }
+            };
+            let open_us = started.elapsed().as_micros();
+            let rss_after = proc_rss_bytes();
+            let kind = opened.backing_detail();
+            let (laws_len, arts_len, edges) =
+                (opened.laws_len(), opened.arts_len(), opened.edge_count());
+            std::hint::black_box(&opened);
+            drop(opened);
+            // 참고: 웜 캐시에서 읽기와 파싱을 분리해 CPU 비용을 본다(콜드 오픈 해석용).
+            let path = store.join(&manifest.graph_file);
+            let t = Instant::now();
+            let raw = fs::read(&path).unwrap();
+            let warm_read_us = t.elapsed().as_micros();
+            let t = Instant::now();
+            let v = klaw_store::graph::KlawGraphView::from_shared(std::sync::Arc::new(raw.clone()))
+                .unwrap();
+            let view_parse_us = t.elapsed().as_micros();
+            drop(v);
+            let t = Instant::now();
+            let g = KlawGraph::from_bytes(&raw).unwrap();
+            let owned_parse_us = t.elapsed().as_micros();
+            drop(g);
+            parts = Some((warm_read_us, view_parse_us, owned_parse_us));
+            println!(
+                "BENCH528_CHILD {}",
+                json!({
+                    "backing": mode.as_str(),
+                    "backing_detail": kind,
+                    "open_us": open_us,
+                    "rss_before_bytes": rss_before,
+                    "rss_after_bytes": rss_after,
+                    "laws": laws_len,
+                    "arts": arts_len,
+                    "edges": edges,
+                    "warm_read_us": parts.map(|p| p.0),
+                    "view_parse_us": parts.map(|p| p.1),
+                    "owned_parse_us": parts.map(|p| p.2),
+                })
+            );
+            return;
+        }
+
+        let rss_before = proc_rss_bytes();
+        let started = Instant::now();
+        let state = ServeState::load_with_options_and_backing(
+            &store, None, None, None, false, None, Some(mode),
+        )
+        .unwrap();
+        let open_us = started.elapsed().as_micros();
+        let rss_after = proc_rss_bytes();
+        let kind = state.graph.kind().to_string();
+        let backing_detail = state.graph.backing_detail().to_string();
+        let requested = state.graph_backing_requested.to_string();
+        let fallback = state.graph_backing_fallback.is_some();
+        let (laws_len, arts_len, edges) = (
+            state.graph.laws_len(),
+            state.graph.arts_len(),
+            state.graph.edge_count(),
+        );
+        drop(state);
+
+        // 웜 캐시 재열기(같은 프로세스) — 파일이 이미 페이지 캐시에 있는 상태의 비용.
+        let started = Instant::now();
+        let state2 = ServeState::load_with_options_and_backing(
+            &store, None, None, None, false, None, Some(mode),
+        )
+        .unwrap();
+        let warm_open_us = started.elapsed().as_micros();
+        assert_eq!(state2.graph.kind(), kind);
+        println!(
+            "BENCH528_CHILD {}",
+            json!({
+                "backing": kind,
+                "backing_detail": backing_detail,
+                "requested": requested,
+                "fallback": fallback,
+                "open_us": open_us,
+                "warm_open_us": warm_open_us,
+                "rss_before_bytes": rss_before,
+                "rss_after_bytes": rss_after,
+                "laws": laws_len,
+                "arts": arts_len,
+                "edges": edges,
+            })
+        );
+    }
+
+    #[test]
+    fn graph_backing_env_value_and_fallback_switch_are_recorded_honestly() {
+        // 환경변수 해석: 미설정은 기본 view, 알 수 없는 값은 기동 오류.
+        assert_eq!(graph_backing_mode_from_env().unwrap(), GraphBackingMode::View);
+        assert_eq!(GraphBackingMode::parse("view"), Some(GraphBackingMode::View));
+        assert_eq!(GraphBackingMode::parse("owned"), Some(GraphBackingMode::Owned));
+        assert_eq!(GraphBackingMode::parse("nope"), None);
+        assert_eq!(resolve_backing_env(None).unwrap(), GraphBackingMode::View);
+        assert_eq!(resolve_backing_env(Some(" auto ")).unwrap(), GraphBackingMode::View);
+        assert_eq!(resolve_backing_env(Some("view")).unwrap(), GraphBackingMode::View);
+        assert_eq!(resolve_backing_env(Some("OWNED")).unwrap(), GraphBackingMode::Owned);
+        let err = resolve_backing_env(Some("mmap")).unwrap_err();
+        assert!(err.contains("view|owned"), "{err}");
+
+        let manifest = StoreManifest {
+            version: 1,
+            snap_date: "2026-12-17".into(),
+            laws_count: 1,
+            arts_count: 0,
+            edges_count: 0,
+            ext_sentinels_count: 0,
+            graph_file: "klaw.graph".into(),
+            graph_sha256: String::new(),
+            laws_manifest_file: "laws_manifest.jsonl".into(),
+            laws_manifest_sha256: String::new(),
+            provenance_file: None,
+            provenance_sha256: None,
+            units_pack_file: None,
+            units_pack_sha256: None,
+            units_idx_file: None,
+            units_idx_sha256: None,
+            total_units_count: 0,
+            unique_units_count: 0,
+            norms_file: None,
+            norms_sha256: None,
+            norms_count: 0,
+            norms_search_idx_file: None,
+            norms_search_idx_sha256: None,
+            conflicts_file: None,
+            conflicts_sha256: None,
+            conflicts_count: 0,
+            unit_surfaces_file: None,
+            unit_surfaces_sha256: None,
+            abbreviations_file: None,
+            abbreviations_sha256: None,
+            ingest_fingerprint: None,
+        };
+        let graph_bytes = synthetic_law_graph(4, 6, 0x5150, false).to_bytes();
+        let view_store = || {
+            Ok((
+                manifest.clone(),
+                GraphStore::view(klaw_store::graph::KlawGraphView::from_bytes(&graph_bytes).unwrap()),
+            ))
+        };
+        let owned_store = || {
+            Ok((
+                manifest.clone(),
+                GraphStore::owned(KlawGraph::from_bytes(&graph_bytes).unwrap()),
+            ))
+        };
+
+        // view 요청이 성공하면 폴백 사유가 없다.
+        let (_, g, fb) = open_graph_with_fallback(GraphBackingMode::View, view_store, owned_store).unwrap();
+        assert_eq!(g.kind(), "view");
+        assert!(fb.is_none());
+
+        // view 가 실패하면 owned 로 폴백하고 그 이유를 남긴다(지표가 view 로 보이지 않는다).
+        let (_, g, fb) = open_graph_with_fallback(
+            GraphBackingMode::View,
+            || Err("모의 view 실패".to_string()),
+            owned_store,
+        )
+        .unwrap();
+        assert_eq!(g.kind(), "owned");
+        let reason = fb.expect("폴백 사유가 있어야 한다");
+        assert!(reason.contains("모의 view 실패"), "{reason}");
+
+        // owned 요청은 폴백하지 않는다.
+        let (_, g, fb) =
+            open_graph_with_fallback(GraphBackingMode::Owned, view_store, owned_store).unwrap();
+        assert_eq!(g.kind(), "owned");
+        assert!(fb.is_none());
+
+        // 두 백킹 모두 실패하면 두 오류를 함께 낸다.
+        let err = open_graph_with_fallback(
+            GraphBackingMode::View,
+            || Err("view 실패".to_string()),
+            || Err("owned 실패".to_string()),
+        )
+        .unwrap_err();
+        assert!(err.contains("view 실패") && err.contains("owned 실패"), "{err}");
     }
 
     #[test]
@@ -6074,6 +6827,7 @@ done
     fn shortest_reverse_path_matches_reference_for_every_pair_and_hop_limit() {
         for (label, extra_ties) in [("plain", false), ("tied", true)] {
             let graph = synthetic_law_graph(24, 90, 0x5eed_0001, extra_ties);
+            let store = GraphStore::owned(graph.clone());
             let edges = reference_edge_list(&graph);
             let n = graph.laws.len();
             let mut compared = 0usize;
@@ -6086,7 +6840,7 @@ done
                         let mut edge_arg = edges.clone();
                         let expected = bfs_shortest_reverse_path(target, from, max_hops, &mut edge_arg);
                         let got = bfs_shortest_reverse_path_graph(
-                            &graph,
+                            &store,
                             t as u32,
                             f as u32,
                             max_hops,
@@ -6135,19 +6889,20 @@ done
         let target = graph.find_law_idx("law:000").unwrap();
         let two = graph.find_law_idx("law:001").unwrap();
         let one = graph.find_law_idx("law:002").unwrap();
+        let store = GraphStore::owned(graph.clone());
         // 순환 그래프에서도 역방향으로 한 홉씩 깊이만 본다.
-        let direct = bfs_shortest_reverse_path_graph(&graph, target, one, 4);
+        let direct = bfs_shortest_reverse_path_graph(&store, target, one, 4);
         assert_eq!(direct.len(), 1);
         assert_eq!(direct[0].law_id, "law:002");
         assert_eq!(direct[0].via_kind, "cite");
-        let hops = bfs_shortest_reverse_path_graph(&graph, target, two, 4);
+        let hops = bfs_shortest_reverse_path_graph(&store, target, two, 4);
         // 반환 순서는 대상에 가까운 쪽부터다(기존 구현과 같다).
         assert_eq!(hops.len(), 2);
         assert_eq!(hops[0].law_id, "law:002");
         assert_eq!(hops[1].law_id, "law:001");
         // 자기 자신/0홉
-        assert!(bfs_shortest_reverse_path_graph(&graph, target, target, 4).is_empty());
-        assert!(bfs_shortest_reverse_path_graph(&graph, target, one, 0).is_empty());
+        assert!(bfs_shortest_reverse_path_graph(&store, target, target, 4).is_empty());
+        assert!(bfs_shortest_reverse_path_graph(&store, target, one, 0).is_empty());
     }
 
     /// N1 측정: 전역 간선 목록을 만드는 기존 방식과 슬라이스 순회를 같은 합성
@@ -6169,6 +6924,7 @@ done
             .and_then(|v| v.parse().ok())
             .unwrap_or(60_000);
         let graph = synthetic_law_graph(n_laws, n_edges, 0x5eed_00aa, true);
+        let store = GraphStore::owned(graph.clone());
 
         // 경로가 실제로 나오는 쌍을 몇 개 고른다.
         let mut pairs: Vec<(u32, u32)> = Vec::new();
@@ -6180,7 +6936,7 @@ done
             if t == f {
                 continue;
             }
-            if !bfs_shortest_reverse_path_graph(&graph, t, f, 3).is_empty() {
+            if !bfs_shortest_reverse_path_graph(&store, t, f, 3).is_empty() {
                 pairs.push((t, f));
             }
         }
@@ -6203,7 +6959,7 @@ done
         let started = Instant::now();
         let mut new_hops = 0usize;
         for &(t, f) in &pairs {
-            new_hops += bfs_shortest_reverse_path_graph(&graph, t, f, 3).len();
+            new_hops += bfs_shortest_reverse_path_graph(&store, t, f, 3).len();
         }
         let new_us = started.elapsed().as_micros() / pairs.len() as u128;
         assert_eq!(ref_hops, new_hops, "경로 길이 합이 다르다");
@@ -6392,9 +7148,12 @@ done
         assert_eq!(ob["sse"]["opened_total"], 1);
         assert_eq!(p["klaw_serve_sse_active_connections"], 1.0);
 
-        // 5B: 그래프 백킹 종류가 라벨로 노출된다.
-        assert_eq!(ob["graph"]["backing"], "heap_owned");
-        assert!(prom.contains("klaw_serve_graph_backing_info{kind=\"heap_owned\"} 1"));
+        // 5B/N2: 실제 그래프 백킹이 라벨로 노출된다(기본 view).
+        assert_eq!(ob["graph"]["backing"], "view");
+        assert_eq!(ob["graph"]["requested_backing"], "view");
+        assert_eq!(ob["graph"]["backing_fallback"], false);
+        assert!(prom.contains("klaw_serve_graph_backing_info{kind=\"view\"} 1"));
+        assert!(prom.contains("klaw_serve_graph_backing_fallback{requested=\"view\"} 0"));
 
         // 5C: 이중 읽기 상태(v1 만 읽기 가능)가 두 엔드포인트에 같은 값으로 나온다.
         for (name, readable) in klaw_store::pack::supported_pack_formats() {
