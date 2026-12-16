@@ -525,7 +525,10 @@ fn rx() -> &'static Rx {
         br: Regex::new(r"(?i)<br\s*/?>|</p>").unwrap(),
         hidden_span: Regex::new(r#"(?is)<span\b[^>]*display\s*:\s*none[^>]*>.*?</span>"#).unwrap(),
         tag: Regex::new(r"</?[A-Za-z][^>]*>").unwrap(),
-        date_sep: Regex::new(r"(\d{4})\D+(\d{1,2})\D+(\d{1,2})").unwrap(),
+        date_sep: Regex::new(
+            r"(?:^|\D)(\d{4})\s*(?:[.\-/]\s*(\d{1,2})\s*[.\-/]\s*(\d{1,2})|년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일)(?:\D|$)",
+        )
+        .unwrap(),
         jumun_start: Regex::new(r"(?m)(?:[【\[]\s*주\s*문\s*[】\]]|^[ \t]*주\s{2,}문[ \t]*$)").unwrap(),
         jumun_end: Regex::new(r"(?m)(?:[【\[]\s*이\s*유\s*[】\]]|^[ \t]*이\s{2,}유[ \t]*$)").unwrap(),
         head: Regex::new(r"(?m)^[ \t]*(?:\[\d{1,2}\]|(?:[가-하]|\d{1,2})\.(?:[ \t]+|$))[ \t]*").unwrap(),
@@ -678,22 +681,35 @@ fn doc_date(raw: &str) -> String {
         })
         .collect();
     let t = ascii_norm.as_str();
-    if let Some(c) = rx().date_sep.captures(t) {
+    for c in rx().date_sep.captures_iter(t) {
         let y: u32 = c[1].parse().unwrap_or(0);
-        let m: u32 = c[2].parse().unwrap_or(0);
-        let d: u32 = c[3].parse().unwrap_or(0);
+        let m: u32 = c.get(2).or_else(|| c.get(4)).and_then(|g| g.as_str().parse().ok()).unwrap_or(0);
+        let d: u32 = c.get(3).or_else(|| c.get(5)).and_then(|g| g.as_str().parse().ok()).unwrap_or(0);
         if valid_ymd(y, m, d) {
             return format!("{y:04}{m:02}{d:02}");
         }
-        return String::new();
     }
-    let digits: String = t.chars().filter(|c| c.is_ascii_digit()).collect();
-    if digits.len() >= 8 {
-        let y: u32 = digits[0..4].parse().unwrap_or(0);
-        let m: u32 = digits[4..6].parse().unwrap_or(0);
-        let d: u32 = digits[6..8].parse().unwrap_or(0);
-        if valid_ymd(y, m, d) {
-            return digits[..8].to_string();
+    let bytes = t.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            let len = j - i;
+            if matches!(len, 8 | 12 | 14) {
+                let run = &t[i..j];
+                let y: u32 = run[0..4].parse().unwrap_or(0);
+                let m: u32 = run[4..6].parse().unwrap_or(0);
+                let d: u32 = run[6..8].parse().unwrap_or(0);
+                if valid_ymd(y, m, d) {
+                    return run[..8].to_string();
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
         }
     }
     String::new()
@@ -2445,8 +2461,17 @@ mod tests {
         assert_eq!(doc_date("2022.8.29."), "20220829");
         assert_eq!(doc_date("2025.5.7."), "20250507");
         assert_eq!(doc_date("2022-01-05"), "20220105");
+        assert_eq!(doc_date("2024년 5월 6일"), "20240506");
         assert_eq!(doc_date("20220101"), "20220101");
+        assert_eq!(doc_date("20240520143022"), "20240520");
         assert_eq!(doc_date("２０２４.８.９."), "20240809");
+        assert_eq!(doc_date("2024.2.29."), "20240229");
+        assert_eq!(doc_date("제2023-1호 (2024. 5. 6.)"), "20240506");
+        assert_eq!(doc_date("2023.0.0."), "");
+        assert_eq!(doc_date("2023.2.29."), "");
+        assert_eq!(doc_date("20230230"), "");
+        assert_eq!(doc_date("제2023호 12항 15호"), "");
+        assert_eq!(doc_date("2023112호 5번"), "");
         assert_eq!(doc_date(""), "");
         assert_eq!(doc_date("invalid"), "");
 
@@ -2538,6 +2563,20 @@ mod tests {
         assert_ne!(law_a.id, law_b.id);
         assert_eq!(law_a.id, "EFLAW_UPCOMING_001234_270001");
         assert_eq!(law_b.id, "EFLAW_UPCOMING_001234_270002");
+
+        // *CgmExpc: 회신일 누락 시 <등록일시> 기반 reg_date 추출 및 빈 본문 emptyBody 집계 (#493)
+        let cgm_p = dir.join("mojCgmExpc_reg.xml");
+        std::fs::write(
+            &cgm_p,
+            "<CgmExpcService><법령해석일련번호>77</법령해석일련번호><안건번호>법무-77</안건번호><해석일자>2023.0.0.</해석일자><등록일시>2026-03-15 09:10:11</등록일시></CgmExpcService>",
+        )
+        .unwrap();
+        let cgm = parse_doc_xml(cgm_p.to_str().unwrap(), "mojCgmExpc").unwrap().unwrap();
+        assert_eq!(cgm.doc_date.as_deref(), Some(""));
+        assert_eq!(cgm.reg_date.as_deref(), Some("20260315"));
+        let st = cgm.doc_stats.as_ref().unwrap();
+        assert_eq!(st.get("emptyBody").copied(), Some(1));
+        assert_eq!(st.get("regDateFallback").copied(), Some(1));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
