@@ -1112,10 +1112,17 @@ fn families(laws: &[Law], recs: &[Rec]) -> HashMap<String, String> {
     static R_QUOTE: OnceLock<Regex> = OnceLock::new();
     let r_quote = R_QUOTE.get_or_init(|| rx(r"「([^」]+)」"));
     let mut by_name: HashMap<String, String> = HashMap::new();
+    let mut by_name_non_ctx: HashSet<String> = HashSet::new();
     let mut parent: HashMap<String, String> = HashMap::new();
     for l in laws {
         let id = l.id_str();
-        by_name.insert(norm(&l.name), id.clone());
+        let k = norm(&l.name);
+        if !l.is_context() {
+            by_name_non_ctx.insert(k.clone());
+            by_name.insert(k, id.clone());
+        } else if !by_name_non_ctx.contains(&k) {
+            by_name.insert(k, id.clone());
+        }
         parent.insert(id.clone(), id);
     }
     fn find(parent: &mut HashMap<String, String>, mut x: String) -> String {
@@ -1939,5 +1946,32 @@ pub fn main(args: &[String]) {
             eprintln!("{e}");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn families_binds_decree_to_non_context_parent_despite_context_shadow() {
+        let act_raw = Law::from_line(
+            r#"{"id":"ACT_RAW","name":"근로시험법","kind":"법률","context":false,"articles":[]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        let dec_raw = Law::from_line(
+            r#"{"id":"DEC_RAW","name":"근로시험법 시행령","kind":"대통령령","context":false,"articles":[]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        let act_ctx = Law::from_line(
+            r#"{"id":"ACT_CTX","name":"근로시험법","kind":"법률","context":true,"articles":[]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        let fams = families(&[act_raw, dec_raw, act_ctx], &[]);
+        assert_eq!(fams.get("DEC_RAW"), fams.get("ACT_RAW"));
+        assert_ne!(fams.get("DEC_RAW"), fams.get("ACT_CTX"));
     }
 }

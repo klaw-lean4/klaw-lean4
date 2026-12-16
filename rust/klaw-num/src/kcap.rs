@@ -746,15 +746,15 @@ fn pair_items(
 }
 
 /// 시행령 하나의 짝과 실패 사유 (순서대로)
-pub fn scan_dec(laws: &[Law], by_name: &HashMap<&str, usize>, di: usize, cache: &mut CapsCache) -> Result<(Vec<Pair>, Vec<String>), String> {
+pub fn scan_dec(laws: &[Law], by_name: &HashMap<String, usize>, di: usize, cache: &mut CapsCache) -> Result<(Vec<Pair>, Vec<String>), String> {
     let dec = &laws[di];
     let mut pairs = Vec::new();
     let mut why: Vec<String> = Vec::new();
     if dec.context || !dec.name.ends_with("시행령") {
         return Ok((pairs, why));
     }
-    let pname = strip(&dec.name[..dec.name.len() - "시행령".len()]);
-    let pi = match by_name.get(pname) {
+    let pname = rm_ws(&dec.name[..dec.name.len() - "시행령".len()]);
+    let pi = match by_name.get(&pname) {
         Some(&p) => p,
         None => return Ok((pairs, why)),
     };
@@ -938,9 +938,13 @@ pub fn scan_dec(laws: &[Law], by_name: &HashMap<&str, usize>, di: usize, cache: 
 /// kcap.scan: (짝들, 실패 사유 집계 — Counter 의 삽입 순서)
 pub fn scan(laws: &[Law], jobs: usize) -> Result<(Vec<Pair>, Vec<(String, i64)>), String> {
     use rayon::prelude::*;
-    let mut by_name: HashMap<&str, usize> = HashMap::new();
+    let mut by_name: HashMap<String, usize> = HashMap::new();
     for (i, l) in laws.iter().enumerate() {
-        by_name.insert(&l.name, i);
+        let k = rm_ws(&l.name);
+        let keep_existing = by_name.get(&k).is_some_and(|&prev| !laws[prev].context && l.context);
+        if !keep_existing {
+            by_name.insert(k, i);
+        }
     }
     let pool = rayon::ThreadPoolBuilder::new().num_threads(jobs).build().unwrap();
     let idx: Vec<usize> = (0..laws.len()).filter(|&i| !laws[i].context && laws[i].name.ends_with("시행령")).collect();
@@ -1082,3 +1086,50 @@ pub fn pair_to_caps_line(p: &Pair) -> String {
 }
 
 pub fn _unused(_: &Re) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::laws::Article;
+
+    #[test]
+    fn scan_keeps_non_context_parent_over_later_context_shadow_and_normalizes_whitespace() {
+        let parent_raw = Law {
+            id: "ACT_RAW".into(),
+            name: "시험 세법".into(),
+            kind: Some("법률".into()),
+            context: false,
+            articles: vec![Article {
+                code: 3000,
+                title: "한도".into(),
+                text: Some("제3조(한도) 세율은 100분의 30 이하의 범위에서 대통령령으로 정하는 비율로 한다.".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let dec_raw = Law {
+            id: "DEC_RAW".into(),
+            name: "시험세법 시행령".into(),
+            kind: Some("대통령령".into()),
+            context: false,
+            articles: vec![Article {
+                code: 2000,
+                title: "비율".into(),
+                text: Some("제2조(비율) 법 제3조에서 “대통령령으로 정하는 비율”이란 100분의 40을 말한다.".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let parent_ctx = Law {
+            id: "ACT_CTX".into(),
+            name: "시험세법".into(),
+            kind: Some("법률".into()),
+            context: true,
+            articles: vec![Article { code: 3000, title: "한도".into(), text: Some(String::new()), ..Default::default() }],
+            ..Default::default()
+        };
+        let (pairs, _) = scan(&[parent_raw, dec_raw, parent_ctx], 1).unwrap();
+        assert_eq!(pairs.len(), 1, "non-context parent law must not be shadowed by trailing context skeleton");
+        assert!(!pairs[0].ok);
+    }
+}

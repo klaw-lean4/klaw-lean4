@@ -207,10 +207,14 @@ struct ParentIdx {
 }
 
 pub fn scan(laws: &[Law], date: &str) -> (Vec<Rec>, BTreeMap<&'static str, i64>) {
-    // by_name = {klawc.norm(l["name"]): l for l in laws} — 같은 이름이면 뒤쪽 법령이 덮어씀
+    // 비문맥(!context) 대상 법령이 이미 있으면 뒤따르는 문맥(context) 그림자가 덮어쓰지 못하게 한다 (#519).
     let mut by_name: HashMap<String, usize> = HashMap::with_capacity(laws.len());
     for (idx, l) in laws.iter().enumerate() {
-        by_name.insert(l.lname(), idx);
+        let k = l.lname();
+        let keep_existing = by_name.get(&k).is_some_and(|&prev| !laws[prev].is_context() && l.is_context());
+        if !keep_existing {
+            by_name.insert(k, idx);
+        }
     }
     // 상위 법령으로 참조될 수 있는 법령의 조문 색인만 미리 준비
     let parent_indices: Vec<ParentIdx> = laws
@@ -531,4 +535,32 @@ pub fn main(args: &[String]) {
         ("line", J::Str(line)),
     ]);
     println!("{}", out_j.dumps());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_preserves_non_context_parent_over_later_context_shadow() {
+        let parent_raw = Law::from_line(
+            r#"{"id":"ACT_RAW","name":"시험위임법","kind":"법률","context":false,"articles":[{"code":2000,"text":"제2조(위임) 세부 기준은 대통령령으로 정하는 기준에 따른다.","paras":[]}]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        let dec_raw = Law::from_line(
+            r#"{"id":"DEC_RAW","name":"시험위임법 시행령","kind":"대통령령","context":false,"articles":[{"code":2000,"text":"제2조(기준) 법 제2조에 따른 “대통령령으로 정하는 기준”은 다음과 같다.","paras":[]}]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        let parent_ctx = Law::from_line(
+            r#"{"id":"ACT_CTX","name":"시험위임법","kind":"법률","context":true,"articles":[{"code":2000,"text":"","paras":[]}]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        let (recs, why) = scan(&[parent_raw, dec_raw, parent_ctx], "");
+        assert_eq!(recs.len(), 1, "trailing context parent skeleton must not shadow raw parent");
+        assert_eq!(recs[0].verdict, "exact");
+        assert_eq!(why.get("parentContext"), None);
+    }
 }
