@@ -51,17 +51,20 @@ export interface ImpactClosureResponse {
 }
 
 export interface WorkerNode {
+  worker_id?: string;
   worker: string;
   online: boolean;
   last_heartbeat_age_sec: number;
   cpu_pct: number;
   free_disk_gb: number;
   gpu: boolean;
+  gpu_name?: string | null;
   gpu_busy: boolean;
   vram_free_mb: number;
   active_leases: number;
   completed_jobs: number;
   audit_pass_rate: number;
+  last_seen?: number;
 }
 
 export interface RemoteJob {
@@ -82,6 +85,28 @@ export interface WorkersOverview {
   jobs: RemoteJob[];
   audit_sample_bps: number;
   determinism_failures: number;
+  min_idle_vram_mb?: number;
+  heartbeat_interval_sec?: number;
+}
+
+export interface WorkerHeartbeatInput {
+  worker_id: string;
+  gpu: boolean;
+  gpu_name?: string;
+  gpu_busy: boolean;
+  vram_free_mb: number;
+  cpu_pct: number;
+  free_disk_gb: number;
+}
+
+export interface WorkerConfigInput {
+  min_idle_vram_mb: number;
+  heartbeat_interval_sec: number;
+  audit_sample_bps: number;
+}
+
+export interface WorkerConfigResponse extends WorkerConfigInput {
+  ok: boolean;
 }
 
 export interface PipelineStatus {

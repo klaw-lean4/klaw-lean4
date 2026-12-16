@@ -628,11 +628,14 @@ pub struct PortalWorkerNode {
     pub cpu_pct: f64,
     pub free_disk_gb: f64,
     pub gpu: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_name: Option<String>,
     pub gpu_busy: bool,
     pub vram_free_mb: u64,
     pub active_leases: u64,
     pub completed_jobs: u64,
     pub audit_pass_rate: f64,
+    pub last_seen: f64,
     #[serde(skip_serializing, default)]
     pub last_seen_secs: f64,
 }
@@ -641,6 +644,8 @@ pub struct PortalWorkerNode {
 pub struct PortalWorkerMetrics {
     pub audit_sample_bps: u64,
     pub determinism_failures: u64,
+    pub min_idle_vram_mb: u64,
+    pub heartbeat_interval_sec: u64,
 }
 
 impl Default for PortalWorkerMetrics {
@@ -648,6 +653,8 @@ impl Default for PortalWorkerMetrics {
         Self {
             audit_sample_bps: 100,
             determinism_failures: 0,
+            min_idle_vram_mb: 2048,
+            heartbeat_interval_sec: 30,
         }
     }
 }
@@ -1097,10 +1104,23 @@ pub fn handle_request_with_body(
             };
             let gpu_busy = payload.get("gpu_busy").and_then(|v| v.as_bool()).unwrap_or(false);
             let vram_free_mb = payload.get("vram_free_mb").and_then(|v| v.as_u64()).unwrap_or(0);
-            let gpu = payload
-                .get("gpu")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(gpu_busy || vram_free_mb > 0);
+            let explicit_gpu_name = payload
+                .get("gpu_name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let (gpu, gpu_name) = match payload.get("gpu") {
+                Some(serde_json::Value::Bool(b)) => (*b, explicit_gpu_name),
+                Some(serde_json::Value::String(s)) => {
+                    let trimmed = s.trim();
+                    let lower = trimmed.to_ascii_lowercase();
+                    let has_gpu = !trimmed.is_empty() && lower != "false" && lower != "none" && lower != "0";
+                    let gname = explicit_gpu_name.or_else(|| if has_gpu { Some(trimmed.to_string()) } else { None });
+                    (has_gpu, gname)
+                }
+                _ => (gpu_busy || vram_free_mb > 0 || explicit_gpu_name.is_some(), explicit_gpu_name),
+            };
             let cpu_pct = payload
                 .get("cpu_pct")
                 .or_else(|| payload.get("cpu"))
@@ -1135,11 +1155,13 @@ pub fn handle_request_with_body(
                 cpu_pct,
                 free_disk_gb,
                 gpu,
+                gpu_name,
                 gpu_busy,
                 vram_free_mb,
                 active_leases,
                 completed_jobs,
                 audit_pass_rate,
+                last_seen: now_secs,
                 last_seen_secs: now_secs,
             };
             state
@@ -1155,6 +1177,33 @@ pub fn handle_request_with_body(
                     "node": node,
                     "audit_sample_bps": metrics.audit_sample_bps,
                     "determinism_failures": metrics.determinism_failures,
+                    "min_idle_vram_mb": metrics.min_idle_vram_mb,
+                    "heartbeat_interval_sec": metrics.heartbeat_interval_sec,
+                }),
+            );
+        }
+        if norm_path == "/v1/workers/config" {
+            let payload: serde_json::Value = match serde_json::from_slice(body) {
+                Ok(v) => v,
+                Err(e) => return HttpResponse::err(400, "invalid_json", format!("잘못된 JSON: {e}")),
+            };
+            let mut metrics = state.portal_worker_metrics.lock().unwrap();
+            if let Some(vram) = payload.get("min_idle_vram_mb").and_then(|v| v.as_u64()) {
+                metrics.min_idle_vram_mb = vram;
+            }
+            if let Some(interval) = payload.get("heartbeat_interval_sec").and_then(|v| v.as_u64()) {
+                metrics.heartbeat_interval_sec = interval.max(1);
+            }
+            if let Some(bps) = payload.get("audit_sample_bps").and_then(|v| v.as_u64()) {
+                metrics.audit_sample_bps = bps.min(10_000);
+            }
+            return HttpResponse::json(
+                200,
+                &json!({
+                    "ok": true,
+                    "min_idle_vram_mb": metrics.min_idle_vram_mb,
+                    "heartbeat_interval_sec": metrics.heartbeat_interval_sec,
+                    "audit_sample_bps": metrics.audit_sample_bps,
                 }),
             );
         }
@@ -1539,7 +1588,9 @@ pub fn handle_request_with_body(
                 "nodes": nodes,
                 "jobs": jobs,
                 "audit_sample_bps": metrics.audit_sample_bps,
-                "determinism_failures": metrics.determinism_failures
+                "determinism_failures": metrics.determinism_failures,
+                "min_idle_vram_mb": metrics.min_idle_vram_mb,
+                "heartbeat_interval_sec": metrics.heartbeat_interval_sec
             }),
         );
     }
@@ -1767,11 +1818,13 @@ fn load_coordinator_state_into(
                     cpu_pct: w.get("cpu").and_then(|v| v.as_f64()).unwrap_or(0.0),
                     free_disk_gb: 0.0,
                     gpu: w.get("gpu").and_then(|v| v.as_bool()).unwrap_or(false),
+                    gpu_name: None,
                     gpu_busy: w.get("gpu_busy").and_then(|v| v.as_bool()).unwrap_or(false),
                     vram_free_mb: w.get("vram_free_mb").and_then(|v| v.as_u64()).unwrap_or(0),
                     active_leases: leased_by.get(alias).copied().unwrap_or(0),
                     completed_jobs: completed_by.get(alias).copied().unwrap_or(0),
                     audit_pass_rate: 100.0,
+                    last_seen,
                     last_seen_secs: last_seen,
                 },
             );
@@ -1801,11 +1854,13 @@ fn load_coordinator_state_into(
                     cpu_pct: 0.0,
                     free_disk_gb: 0.0,
                     gpu: w.get("gpu").and_then(|v| v.as_bool()).unwrap_or(false),
+                    gpu_name: None,
                     gpu_busy: w.get("gpu_busy").and_then(|v| v.as_bool()).unwrap_or(false),
                     vram_free_mb: w.get("vram_free_mb").and_then(|v| v.as_u64()).unwrap_or(0),
                     active_leases: w.get("leases").and_then(|v| v.as_u64()).unwrap_or(0),
                     completed_jobs: 0,
                     audit_pass_rate: 100.0,
+                    last_seen,
                     last_seen_secs: last_seen,
                 },
             );
@@ -2371,5 +2426,50 @@ mod tests {
 
         let jobs = ov["jobs"].as_array().unwrap();
         assert_eq!(jobs.len(), 2);
+    }
+
+    #[test]
+    fn test_portal_workers_config_endpoint() {
+        let root = std::env::temp_dir().join(format!("klaw_serve_workers_cfg_{}", std::process::id()));
+        let _guard = TempCleanup(root.clone());
+        let _ = fs::remove_dir_all(&root);
+        let (store_dir, p2_snap) = build_fixture_store_and_plane2(&root);
+
+        let st = ServeState::load_with_options(
+            &store_dir,
+            Some(Plane2Backend::Snapshot(p2_snap)),
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+
+        let r_init = handle_request(&st, "GET", "/v1/workers");
+        assert_eq!(r_init.status, 200);
+        let init_ov: serde_json::Value = serde_json::from_slice(&r_init.body).unwrap();
+        assert_eq!(init_ov["min_idle_vram_mb"], 2048);
+        assert_eq!(init_ov["heartbeat_interval_sec"], 30);
+        assert_eq!(init_ov["audit_sample_bps"], 100);
+
+        let cfg_body = br#"{
+            "min_idle_vram_mb": 4096,
+            "heartbeat_interval_sec": 15,
+            "audit_sample_bps": 200
+        }"#;
+        let r_cfg = handle_request_with_body(&st, "POST", "/v1/workers/config", cfg_body);
+        assert_eq!(r_cfg.status, 200);
+        let cfg_res: serde_json::Value = serde_json::from_slice(&r_cfg.body).unwrap();
+        assert_eq!(cfg_res["ok"], true);
+        assert_eq!(cfg_res["min_idle_vram_mb"], 4096);
+        assert_eq!(cfg_res["heartbeat_interval_sec"], 15);
+        assert_eq!(cfg_res["audit_sample_bps"], 200);
+
+        let r_after = handle_request(&st, "GET", "/v1/workers");
+        assert_eq!(r_after.status, 200);
+        let after_ov: serde_json::Value = serde_json::from_slice(&r_after.body).unwrap();
+        assert_eq!(after_ov["min_idle_vram_mb"], 4096);
+        assert_eq!(after_ov["heartbeat_interval_sec"], 15);
+        assert_eq!(after_ov["audit_sample_bps"], 200);
     }
 }

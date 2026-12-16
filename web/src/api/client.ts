@@ -14,6 +14,10 @@ import type {
   RemoteJob,
   ReviewDecision,
   VerifyFinding,
+  WorkerConfigInput,
+  WorkerConfigResponse,
+  WorkerHeartbeatInput,
+  WorkerNode,
   WorkersOverview,
 } from "../types";
 
@@ -135,6 +139,49 @@ export async function cancelWorkerJob(jobId: string): Promise<boolean> {
     method: "POST",
   });
   return live ? live.ok : true;
+}
+
+export async function sendWorkerHeartbeat(
+  input: WorkerHeartbeatInput
+): Promise<{ ok: boolean; node: WorkerNode }> {
+  const live = await fetchJson<{ ok: boolean; node: WorkerNode }>("/v1/workers/heartbeat", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  if (live) return live;
+  return {
+    ok: true,
+    node: {
+      worker_id: input.worker_id,
+      worker: input.worker_id,
+      online: true,
+      last_heartbeat_age_sec: 0,
+      cpu_pct: input.cpu_pct,
+      free_disk_gb: input.free_disk_gb,
+      gpu: input.gpu,
+      gpu_name: input.gpu_name || null,
+      gpu_busy: input.gpu_busy,
+      vram_free_mb: input.vram_free_mb,
+      active_leases: 0,
+      completed_jobs: 0,
+      audit_pass_rate: 100.0,
+      last_seen: Math.floor(Date.now() / 1000),
+    },
+  };
+}
+
+export async function updateWorkerConfig(
+  input: WorkerConfigInput
+): Promise<WorkerConfigResponse> {
+  const live = await fetchJson<WorkerConfigResponse>("/v1/workers/config", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  if (live) return live;
+  return {
+    ok: true,
+    ...input,
+  };
 }
 
 export async function listReviews(lawId?: string): Promise<ReviewDecision[]> {

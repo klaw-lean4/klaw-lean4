@@ -222,6 +222,8 @@ export const SNAPSHOT_FINDINGS: VerifyFinding[] = [
 export const SNAPSHOT_WORKERS: WorkersOverview = {
   audit_sample_bps: 100,
   determinism_failures: 0,
+  min_idle_vram_mb: 2048,
+  heartbeat_interval_sec: 30,
   nodes: [
     {
       worker: "gpu-win-node-01",
