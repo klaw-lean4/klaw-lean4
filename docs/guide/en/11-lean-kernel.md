@@ -4,8 +4,8 @@ order: 11
 lang: en
 title: Inside the Lean Kernel
 summary: A file-by-file tour of the hand-written Lean kernel in lean/KLawC/—Core definitions, Theories general theorems, AuditCmd/Audit, and the Yaksa example.
-updated: 2026-12-12
-basis_commit: eca5ec68aff8
+updated: 2026-12-16
+basis_commit: 04dfd237a62a
 sources:
   - lean/KLawC.lean
   - lean/KLawC/Core.lean
@@ -65,7 +65,7 @@ keywords:
 
 - **`Theories/Fit.lean`**: `fitClause`, `fit_resolves`, `fit_resolves_all`.
 - **`Theories/Restrict.lean`**: `meets`, `covers`, `coexist`, `unavoidable`, `inW`, `subW`, `window_unavoidable`.
-- **`Theories/Specialis.lean`**: `subsumes`, `special_case`, `clash_without_priority`, `yieldTo`, `effClash`, `resolves`.
+- **`Theories/Specialis.lean`**: `subsumes`, `special_case`, `special_case_applies`, `clash_without_priority`, `yieldTo`, `effClash`, `resolves`.
 - **`Theories/DutyClash.lean`**: `dutyPair`, `mutex`, `fulfills`, `duty_clash` (theorem proved; text extraction not yet wired).
 - **`Theories/Consistency.lean`**: `conflicting_pair_exists`, `conflict_not_explosive` (proves conflicts do not introduce `False`).
 - **`Theories/GraphCheck.lean`**: fuel-bounded structural recursion `step`, `reachFrom`, `reachOf`, `reachPairs`, `isolated`, `sameSet`, `edge_sub_reach` (cross-checked against `analysis.datalog` in `check.sh` 7c).

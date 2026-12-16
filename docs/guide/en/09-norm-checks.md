@@ -4,8 +4,8 @@ order: 9
 lang: en
 title: Normative Conflict Checks & Resolution
 summary: Grouping norms by (family, subject, act), filtering via mutual-exclusion certificates (K*), textual/legal resolution rules (V*, F*, S*), act restrictors & windows (R*, I*), grading remaining candidates (B/C, C*), definition conflicts, and statutory reservation (T*).
-updated: 2026-12-12
-basis_commit: dc4eb7039b1b
+updated: 2026-12-16
+basis_commit: 04dfd237a62a
 sources:
   - rust/klaw-norm/src/main.rs
   - lean/KLawC/Core/Deontic.lean
@@ -36,7 +36,7 @@ Every resolved pair is saved in `resolved.jsonl` and backed by a Lean theorem:
 1. **Mutually exclusive conditions (`Checks/K*.lean`)**: If conditions/exceptions contradict (`clash_false_of_contra`, `clash_false_of_cond_exc`, `clash_false_of_exc_cond`, `clash_false_of_self_contra`—no atom cap) or ≤ 12 atoms pass exhaustive `consistent_of_check`, the pair is proved conflict-free for all `v`.
 2. **Textual overrides (`Checks/V*.lean`)**: Same-paragraph proviso (`다만`) or `불구하고`/`제외하고` marker pointing to the other norm → `Specialis.resolves` (priority by textual marker is the premise).
 3. **"Conforms to this Act" & delegation scope (`Checks/F*.lean`)**: Obligation/permission conditioned on `fit` or delegation scope + same-family prohibition → `fit_resolves`.
-4. **Implicit *lex specialis* (`Checks/S*.lean`)**: Same tier where one condition set strictly subsumes the other → `Specialis.subsumes` + `resolves`.
+4. **Implicit *lex specialis* (`Checks/S*.lean`)**: Same tier where one norm's condition and exception sets strictly subsume the other's → `Specialis.subsumes` + `resolves`.
 5. **Act restrictors & numeric windows (`Checks/R*.lean`, `I*.lean`)**: Extra restrictor on prohibition → `Restrict.coexist`; non-included numeric window → concrete value witness checked via `Restrict.inW`.
 6. **Expired provisions (`Periods.lean`)**: a pair that would otherwise be a candidate is left out when either norm comes from a provision whose addendum deadline passed before the basis date (`provisionExpired`, Chapter 7, #214). It is checked last, so the number of pairs with this reason is the number of candidates removed by the mark; both deadlines are kept as `a_expires`, `b_expires`. Quantity, definition and deadline records of such provisions are dropped before grouping (they would otherwise hide a live value) and counted in `coverage.json` → `expired_records`.
 

@@ -664,7 +664,7 @@ fn r_specialis(ctx: &mut Ctx, k: usize, r: &V, md: &str, i: usize) -> R<Vec<Stri
     let act = r.at("act")?;
     Ok(vec![
         format!(
-            "/-- [특별법 우선] 일반: 「{}」 {}: {}\n  특별: 「{}」 {}: {}\n  특별 쪽 요건이 일반 쪽 요건을 모두 포함한다(커널 확인). 일반이 특별에 양보하면 어떤 상황에서도 충돌이 없다. -/",
+            "/-- [특별법 우선] 일반: 「{}」 {}: {}\n  특별: 「{}」 {}: {}\n  특별 쪽 요건·예외가 일반 쪽 요건·예외를 모두 포함한다(커널 확인). 일반이 특별에 양보하면 어떤 상황에서도 충돌이 없다. -/",
             doc(g, "law_name")?, ksem_label(g)?, doc_cut(g, "text", 200)?, doc(sp, "law_name")?, ksem_label(sp)?, doc_cut(sp, "text", 200)?
         ),
         format!("def s{}g : Norm := {}", k, ctx.norm_lit(g, act)?),

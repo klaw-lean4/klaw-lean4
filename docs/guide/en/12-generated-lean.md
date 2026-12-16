@@ -4,8 +4,8 @@ order: 12
 lang: en
 title: Reading Generated Lean Code
 summary: Layout of the generated <out>/lean/KLawC/ project—24 Laws buckets, 12 Refs buckets, Checks prefixes, Brackets, Caps, 400-module Shards with #audit_axioms, and check_symbols.json.
-updated: 2026-12-10
-basis_commit: 2d5c41d4b3e9
+updated: 2026-12-16
+basis_commit: 04dfd237a62a
 sources:
   - rust/klaw-build/src/main.rs
   - rust/klaw-norm/src/main.rs

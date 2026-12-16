@@ -3,6 +3,11 @@
 새 기록은 맨 위에 씁니다. 형식: `- [장 id] 무엇을 왜 고쳤는지 (#이슈)`.
 Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
+## 2026-12-16
+
+- [법 해석 원리·규범 충돌 검사·Lean 커널·생성 Lean 코드(한·영) / legal-reasoning, norm-checks, lean-kernel, generated-lean] `Theories/Specialis.lean`의 `subsumes`가 요건(`conds`)뿐 아니라 예외(`excs`) 부분집합 조건까지 검사하고 `special_case_applies` 및 `clash_without_priority`(`g.excs = []` 제약 제거)를 증명하도록 확장된 내용을 반영했습니다. (#499)
+- [legal-reasoning, norm-checks, lean-kernel, generated-lean] Documented that `Specialis.subsumes` now checks `excs` subset inclusion alongside `conds`, added `special_case_applies`, and generalized `clash_without_priority` without requiring `g.excs = []`. (#499)
+
 ## 2026-12-15
 
 - [문장을 읽는 법·등급과 출력·빠른 시작(한·영) / sentence layer, grades and outputs, quickstart] 삭제된 Python 보조 스크립트(`scripts/propose_norm_rules.py`, `scripts/render_review.py`, `scripts/guide_check.py`, `scripts/guide_build.py`) 참조와 실행 명령을 `klaw-tools` 하위 명령(`propose-norm-rules`, `render-review`, `guide-check`, `guide-build`) 기준으로 갱신했습니다. (#430)
