@@ -976,11 +976,26 @@ impl Build {
     }
 }
 
-fn is_valid_json_object_file(path: &Path) -> bool {
+fn is_valid_summary_json(path: &Path) -> bool {
     let Ok(bytes) = fs::read(path) else {
         return false;
     };
-    matches!(serde_json::from_slice::<Value>(&bytes), Ok(Value::Object(_)))
+    let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    obj.get("laws").and_then(Value::as_i64).is_some()
+}
+
+fn is_valid_coverage_json(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    obj.get("parsed").and_then(Value::as_i64).is_some()
+        && (obj.get("units").and_then(Value::as_i64).is_some()
+            || obj.get("total").and_then(Value::as_i64).is_some())
 }
 
 fn is_valid_jsonl_file(path: &Path) -> bool {
@@ -995,7 +1010,7 @@ fn is_valid_jsonl_file(path: &Path) -> bool {
         if line.trim().is_empty() {
             continue;
         }
-        if serde_json::from_str::<serde::de::IgnoredAny>(&line).is_err() {
+        if !matches!(serde_json::from_str::<Value>(&line), Ok(Value::Object(_))) {
             return false;
         }
     }
@@ -1003,7 +1018,7 @@ fn is_valid_jsonl_file(path: &Path) -> bool {
 }
 
 fn outputs_ready(out: &Path, no_sem: bool, no_lean: bool, has_trty: bool) -> bool {
-    if !is_valid_json_object_file(&out.join("summary.json")) {
+    if !is_valid_summary_json(&out.join("summary.json")) {
         return false;
     }
     if !is_valid_jsonl_file(&out.join("faults.jsonl")) {
@@ -1030,7 +1045,7 @@ fn outputs_ready(out: &Path, no_sem: bool, no_lean: bool, has_trty: bool) -> boo
         return false;
     }
     if !no_sem {
-        if !is_valid_json_object_file(&out.join("coverage.json")) {
+        if !is_valid_coverage_json(&out.join("coverage.json")) {
             return false;
         }
         for f in [
@@ -1909,8 +1924,10 @@ fn stage_check(b: &mut Build) -> R<bool> {
         exp_buf.extend_from_slice(&std_line(row));
     }
     write_bytes(&p(b, "expiry.jsonl"), &exp_buf)?;
+    let ctx_laws = b.laws.iter().filter(|l| l.ctx).count();
     let mut summary = Map::new();
     summary.insert("laws".into(), json!(b.laws.len()));
+    summary.insert("context_laws".into(), json!(ctx_laws));
     summary.insert("parse_failed".into(), json!(b.bad.iter().take(200).collect::<Vec<_>>()));
     summary.insert("parse_failed_count".into(), json!(b.bad.len()));
     summary.insert("duplicate_skipped".into(), json!(b.dup.iter().take(200).collect::<Vec<_>>()));
@@ -3174,8 +3191,8 @@ fn summary_articles_total(s: &Value) -> i64 {
 fn merge_summary_object(dst: &mut Map<String, Value>, src: &Map<String, Value>) {
     for (k, v) in src {
         match k.as_str() {
-            // 샤드마다 문맥 법령을 함께 세므로 laws 는 최대값을 유지해 N배 중복 집계를 막는다.
-            "laws" => {
+            // 샤드마다 문맥 법령을 함께 세므로 laws·context_laws 는 최대값을 유지해 N배 중복 집계를 막는다.
+            "laws" | "context_laws" => {
                 if let (Some(Value::Number(dn)), Value::Number(sn)) = (dst.get_mut(k), v) {
                     if let (Some(a), Some(b)) = (dn.as_i64(), sn.as_i64()) {
                         *dn = serde_json::Number::from(a.max(b));
@@ -3303,14 +3320,21 @@ fn merge_ordin_summaries(ordin_out: &Path, shard_names: &[String]) -> R<()> {
     let mut dup_max_count: i64 = 0;
     let mut sup_max_count: i64 = 0;
     let mut max_ctx_laws: i64 = 0;
+    let mut saw_explicit_ctx_laws = false;
     let mut saw_law_articles = false;
     for sh in shard_names {
         let p = ordin_out.join(sh).join("summary.json");
         let Ok(Value::Object(obj)) = read_json(&p) else { continue };
+        if let Some(cl) = obj.get("context_laws").and_then(|v| v.as_i64()) {
+            saw_explicit_ctx_laws = true;
+            max_ctx_laws = max_ctx_laws.max(cl.max(0));
+        }
         if let Some(la) = obj.get("law_articles").and_then(|v| v.as_object()) {
             saw_law_articles = true;
-            if let Some(sh_laws) = obj.get("laws").and_then(|v| v.as_i64()) {
-                max_ctx_laws = max_ctx_laws.max((sh_laws - la.len() as i64).max(0));
+            if !saw_explicit_ctx_laws {
+                if let Some(sh_laws) = obj.get("laws").and_then(|v| v.as_i64()) {
+                    max_ctx_laws = max_ctx_laws.max((sh_laws - la.len() as i64).max(0));
+                }
             }
         }
         if let Some(Value::Array(arr)) = obj.get("parse_failed") {
@@ -3343,7 +3367,7 @@ fn merge_ordin_summaries(ordin_out: &Path, shard_names: &[String]) -> R<()> {
         }
     }
     if let Some(mut acc) = sum_merged {
-        if saw_law_articles && acc.contains_key("doc") {
+        if saw_law_articles && (saw_explicit_ctx_laws || acc.contains_key("doc")) {
             if let Some(la_total) = acc.get("law_articles").and_then(|v| v.as_object()).map(|m| m.len() as i64) {
                 acc.insert("laws".into(), json!(la_total + max_ctx_laws));
             }
@@ -5690,7 +5714,7 @@ mod tests {
             "expiry.jsonl",
         ];
         for f in required {
-            let init = if f.ends_with(".json") { "{}" } else { "" };
+            let init = if f == "summary.json" { r#"{"laws":0}"# } else { "" };
             fs::write(dir.join(f), init).unwrap();
         }
         assert!(outputs_ready(&dir, true, true, false));
@@ -5698,12 +5722,18 @@ mod tests {
         fs::write(dir.join("treaty_cites.jsonl"), "").unwrap();
         assert!(outputs_ready(&dir, true, true, true));
 
-        // summary.json 손상 감지 (#590)
+        // summary.json 손상·필수 키 누락({}) 및 JSONL 원시값(123) 감지 (#590)
         fs::write(dir.join("summary.json"), "{corrupted").unwrap();
         assert!(!outputs_ready(&dir, true, true, false), "손상된 summary.json 은 outputs_ready false 여야 함");
         fs::write(dir.join("summary.json"), "{}").unwrap();
+        assert!(!outputs_ready(&dir, true, true, false), "필수 키(laws)가 없는 빈 객체 summary.json 은 거부되어야 함");
+        fs::write(dir.join("summary.json"), r#"{"laws":0}"#).unwrap();
 
-        // sem 활성 시 penalty_targets.jsonl 누락 및 coverage.json 손상 감지 (#590)
+        fs::write(dir.join("faults.jsonl"), "123\n").unwrap();
+        assert!(!outputs_ready(&dir, true, true, false), "JSON 객체가 아닌 JSONL 줄은 거부되어야 함");
+        fs::write(dir.join("faults.jsonl"), "").unwrap();
+
+        // sem 활성 시 penalty_targets.jsonl 누락 및 coverage.json 손상·필수 키 누락 감지 (#590)
         fs::write(dir.join("coverage.json"), "{}").unwrap();
         for f in [
             "conflicts.jsonl",
@@ -5718,6 +5748,8 @@ mod tests {
         ] {
             fs::write(dir.join(f), "").unwrap();
         }
+        assert!(!outputs_ready(&dir, false, true, false), "필수 키(parsed/units)가 없는 빈 coverage.json 은 거부되어야 함");
+        fs::write(dir.join("coverage.json"), r#"{"units":0,"parsed":0}"#).unwrap();
         assert!(outputs_ready(&dir, false, true, false));
         fs::remove_file(dir.join("penalty_targets.jsonl")).unwrap();
         assert!(!outputs_ready(&dir, false, true, false), "penalty_targets.jsonl 삭제 시 false 여야 함");
@@ -5767,6 +5799,22 @@ mod tests {
         merge_ordin_summaries(&mdir, &["p00".into(), "p01".into()]).unwrap();
         let merged = read_json(&mdir.join("summary.json")).unwrap();
         assert_eq!(merged["laws"], 8);
+
+        // 자치법규(ordin) 샤드도 context_laws 가 기록된 경우 비샤드와 동일한 laws 합계(자치법규 합집합 + 문맥 법령)를 유지해야 함
+        let odir = dir.join("ordin_merge");
+        for (sh, ords) in [("p00", json!({"O1": 4, "O2": 2})), ("p01", json!({"O3": 5}))] {
+            fs::create_dir_all(odir.join(sh)).unwrap();
+            let n_ords = ords.as_object().unwrap().len();
+            fs::write(
+                odir.join(sh).join("summary.json"),
+                json!({"laws": n_ords + 6, "context_laws": 6, "law_articles": ords}).to_string(),
+            )
+            .unwrap();
+        }
+        merge_ordin_summaries(&odir, &["p00".into(), "p01".into()]).unwrap();
+        let omerged = read_json(&odir.join("summary.json")).unwrap();
+        assert_eq!(omerged["laws"], 9);
+        assert_eq!(omerged["context_laws"], 6);
         let _ = fs::remove_dir_all(&dir);
     }
 

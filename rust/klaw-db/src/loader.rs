@@ -262,15 +262,41 @@ fn parse_addendum_article_header(
     if prev_line_opens_quote {
         return None;
     }
-    if let Some((prev_jo, prev_jo_br, _, _)) = prev_ctx {
+    if let Some((prev_jo, prev_jo_br, _, prev_lines)) = prev_ctx {
         let has_titled = chunks.iter().any(|(_, _, t, _)| !t.is_empty());
         let is_del = rest_trim.starts_with("삭제");
-        if has_titled && !is_del {
+        let is_amend_directive = rest_trim.ends_with("개정한다.")
+            || rest_trim.ends_with("신설한다.")
+            || rest_trim.ends_with("삭제한다.")
+            || (rest_trim.contains("다음과 같이") && rest_trim.ends_with("한다."));
+        if is_amend_directive {
             return None;
         }
-        let is_seq = (jo == *prev_jo + 1 && jo_br == 0)
-            || (jo == *prev_jo && jo_br > *prev_jo_br)
-            || (jo > *prev_jo && jo <= *prev_jo + 2);
+        if in_other_law_amend {
+            let jo_token = if jo_br > 0 {
+                format!("제{jo}조의{jo_br}")
+            } else {
+                format!("제{jo}조")
+            };
+            let quoted_by_directive = prev_lines.iter().any(|l| {
+                let lt = l.trim_end();
+                (lt.ends_with("다음과 같이 신설한다.")
+                    || lt.ends_with("다음과 같이 한다.")
+                    || lt.ends_with("다음과 같이 개정한다."))
+                    && lt.contains(&jo_token)
+            });
+            if quoted_by_directive || (has_titled && !is_del && !(jo == *prev_jo + 1 && jo_br == 0)) {
+                return None;
+            }
+        }
+        let is_seq = if has_titled && !is_del {
+            (jo == *prev_jo + 1 && jo_br == 0)
+                || (jo == *prev_jo && jo_br == *prev_jo_br + 1)
+        } else {
+            (jo == *prev_jo + 1 && jo_br == 0)
+                || (jo == *prev_jo && jo_br > *prev_jo_br)
+                || (jo > *prev_jo && jo <= *prev_jo + 2)
+        };
         if !is_seq {
             return None;
         }
@@ -425,12 +451,21 @@ pub fn extract_version_record(xml_path: &Path, kind: &str, fetched_on: NaiveDate
     };
     let promulgated = parse_date(&xml_first_tag(&raw_str, &["공포일자", "발령일자"]));
     let promul_no = xml_first_tag(&raw_str, &["공포번호", "발령번호"]);
-    let effective = parse_date(&parsed.effective)
-        .or(promulgated)
-        .unwrap_or(fetched_on);
+    let stem_eff = stem
+        .rsplit_once('_')
+        .and_then(|(_, sfx)| (sfx.len() == 8 && sfx.chars().all(|c| c.is_ascii_digit())).then(|| parse_date(sfx)).flatten());
+    let intrinsic_eff = parse_date(&parsed.effective)
+        .or_else(|| parse_date(&xml_first_tag(&raw_str, &["시행일자", "발효일자"])))
+        .or(stem_eff)
+        .or(promulgated);
+    let effective = intrinsic_eff.unwrap_or(fetched_on);
     let law_id = format!("{db_kind}:{}", parsed.id);
     let mst = if matches!(kind.trim(), "eflaw_history" | "eflaw_current" | "eflaw_upcoming") {
-        format!("{db_kind}:{serial}_{}", effective.format("%Y%m%d"))
+        let sfx = match intrinsic_eff {
+            Some(d) => d.format("%Y%m%d").to_string(),
+            None => raw_hash[..8].to_string(),
+        };
+        format!("{db_kind}:{serial}_{sfx}")
     } else {
         format!("{db_kind}:{serial}")
     };
@@ -536,6 +571,14 @@ pub fn assign_valid_ranges(records: Vec<VersionRecord>) -> Vec<VersionRecord> {
             a.effective
                 .cmp(&b.effective)
                 .then_with(|| a.promulgated.cmp(&b.promulgated))
+                .then_with(|| {
+                    a.promul_no
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                        .cmp(&b.promul_no.trim().parse::<u64>().ok())
+                })
+                .then_with(|| a.promul_no.cmp(&b.promul_no))
                 .then_with(|| a.mst.cmp(&b.mst))
         });
         let mut deduped: Vec<VersionRecord> = Vec::new();
@@ -1030,5 +1073,24 @@ mod tests {
         assert_eq!(rows[3].title, "");
         assert_eq!(rows[4].jo, 2);
         assert_eq!(rows[4].title, "");
+
+        // 제목 있는 제1조(시행일) 뒤에 제목 없는 제2조가 이어지는 혼합 부칙도 누락 없이 분리되어야 함 (#602)
+        let mixed_xml = r#"<법령><부칙><부칙단위>
+            <부칙공포일자>20260301</부칙공포일자><부칙공포번호>21000</부칙공포번호>
+            <부칙내용><![CDATA[제1조(시행일) 이 법은 공포한 날부터 시행한다. 다만,
+제2조의 개정규정은 6개월이 경과한 날부터 시행한다.
+제2조 이 법 시행 당시 종전의 규정에 따른 처분은 이 법에 따른 것으로 본다.]]></부칙내용>
+        </부칙단위></부칙></법령>"#;
+        let mut mixed_seen = HashMap::new();
+        let mut mixed_dups = 0;
+        let mixed_rows =
+            extract_addenda_articles(mixed_xml, "law:2", "law:002", eff, &mut mixed_seen, &mut mixed_dups);
+        assert_eq!(mixed_rows.len(), 2, "혼합 부칙의 제목 없는 제2조가 제1조에 흡수되면 안 됨");
+        assert_eq!(mixed_rows[0].jo, 1);
+        assert_eq!(mixed_rows[0].title, "시행일");
+        assert!(mixed_rows[0].text.contains("제2조의 개정규정은"));
+        assert_eq!(mixed_rows[1].jo, 2);
+        assert_eq!(mixed_rows[1].title, "");
+        assert!(mixed_rows[1].text.contains("종전의 규정에 따른 처분은"));
     }
 }

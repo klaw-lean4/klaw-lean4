@@ -5,7 +5,7 @@ use crate::nts::{
 use crate::rate::RateLimiter;
 use crate::targets::{KeyField, NtsMode, TargetMode, TargetSpec};
 use crate::xml_util::{
-    parse_list_page, redact_oc, validate_body_xml, validate_xml, CatalogItem, XmlVerdict,
+    parse_list_page_checked, redact_oc, validate_body_xml, validate_xml, CatalogItem, XmlVerdict,
 };
 use anyhow::{anyhow, Context, Result};
 use chrono::Local;
@@ -363,24 +363,33 @@ async fn fetch_list_pages(
         .map(|rl| cfg.snapshot.join(rl).join("list"));
 
     // Page 1 first to discover totalCnt
-    let p1_bytes = if let Some(b) = load_or_reuse_page(list_dir, reuse_list_dir.as_deref(), 1) {
-        b
-    } else {
-        let url = build_list_url(&cfg.base_url, spec, &cfg.oc, 1)?;
-        let data = fetch_xml_url(client, limiter, &url, shutdown)
-            .await
-            .map_err(|e| match e {
-                FetchError::Unavailable(m) => anyhow!("list page 1 unavailable: {m}"),
-                FetchError::Fatal(m) => anyhow!("list page 1 fatal: {m}"),
-            })?;
-        atomic_write(&page_path(list_dir, 1), &data)?;
-        data
-    };
+    let (total_cnt, p1_items) =
+        if let Some(b) = load_or_reuse_page(list_dir, reuse_list_dir.as_deref(), 1) {
+            if let Ok(parsed) = parse_list_page_checked(&b, spec, 1) {
+                parsed
+            } else {
+                let url = build_list_url(&cfg.base_url, spec, &cfg.oc, 1)?;
+                let data = fetch_xml_url(client, limiter, &url, shutdown)
+                    .await
+                    .map_err(|e| match e {
+                        FetchError::Unavailable(m) => anyhow!("list page 1 unavailable: {m}"),
+                        FetchError::Fatal(m) => anyhow!("list page 1 fatal: {m}"),
+                    })?;
+                atomic_write(&page_path(list_dir, 1), &data)?;
+                parse_list_page_checked(&data, spec, 1)?
+            }
+        } else {
+            let url = build_list_url(&cfg.base_url, spec, &cfg.oc, 1)?;
+            let data = fetch_xml_url(client, limiter, &url, shutdown)
+                .await
+                .map_err(|e| match e {
+                    FetchError::Unavailable(m) => anyhow!("list page 1 unavailable: {m}"),
+                    FetchError::Fatal(m) => anyhow!("list page 1 fatal: {m}"),
+                })?;
+            atomic_write(&page_path(list_dir, 1), &data)?;
+            parse_list_page_checked(&data, spec, 1)?
+        };
 
-    let (total_opt, p1_items) = parse_list_page(&p1_bytes, spec)?;
-    drop(p1_bytes);
-
-    let total_cnt = total_opt.unwrap_or(p1_items.len());
     let mut pages = ((total_cnt + DISPLAY - 1) / DISPLAY).max(1);
     if cfg.limit > 0 {
         let needed = ((cfg.limit + DISPLAY - 1) / DISPLAY).max(1);
@@ -429,8 +438,9 @@ async fn fetch_list_pages(
             join_set.spawn(async move {
                 let _permit = permit;
                 if let Some(b) = load_or_reuse_page(&list_dir, reuse_list_dir.as_deref(), pg) {
-                    let (_, items) = parse_list_page(&b, spec)?;
-                    return Ok((pg, items, true));
+                    if let Ok((_, items)) = parse_list_page_checked(&b, spec, pg) {
+                        return Ok((pg, items, true));
+                    }
                 }
                 let url = build_list_url(&base_url, spec, &oc, pg)?;
                 let data = fetch_xml_url(&client, &limiter, &url, &shutdown)
@@ -444,7 +454,7 @@ async fn fetch_list_pages(
                         }
                     })?;
                 atomic_write(&page_path(&list_dir, pg), &data)?;
-                let (_, items) = parse_list_page(&data, spec)?;
+                let (_, items) = parse_list_page_checked(&data, spec, pg)?;
                 Ok((pg, items, false))
             });
         }
@@ -499,25 +509,43 @@ async fn fetch_list_pages(
     let mut seen = HashSet::new();
     let mut items = Vec::new();
     let mut raw_total = 0usize;
+    let mut duplicate_replay_page: Option<usize> = None;
     for pg in 1..=pages {
         if let Some(pg_items) = page_items_map.remove(&pg) {
-            raw_total += pg_items.len();
+            let pg_len = pg_items.len();
+            raw_total += pg_len;
+            let mut new_on_page = 0usize;
             for it in pg_items {
                 if seen.insert(it.serial.clone()) {
                     items.push(it);
+                    new_on_page += 1;
                 }
+            }
+            if pg > 1 && pg_len > 0 && new_on_page == 0 && duplicate_replay_page.is_none() {
+                duplicate_replay_page = Some(pg);
             }
         }
     }
     if !shutdown.load(Ordering::Relaxed) && cfg.limit == 0 {
-        if let Some(expected) = total_opt {
-            if raw_total < expected {
-                return Err(anyhow!(
-                    "{} list totalCnt mismatch: totalCnt={expected} but collected {raw_total} items ({} unique)",
-                    spec.dir_name,
-                    items.len()
-                ));
-            }
+        if raw_total < total_cnt {
+            return Err(anyhow!(
+                "{} list totalCnt mismatch: totalCnt={total_cnt} but collected {raw_total} items ({} unique)",
+                spec.dir_name,
+                items.len()
+            ));
+        }
+        if total_cnt > 0 && items.is_empty() {
+            return Err(anyhow!(
+                "{} list collected 0 unique serials despite totalCnt={total_cnt}",
+                spec.dir_name
+            ));
+        }
+        if let Some(dup_pg) = duplicate_replay_page {
+            return Err(anyhow!(
+                "{} list page {dup_pg} returned 0 new unique items (duplicate page replay; unique={} / totalCnt={total_cnt})",
+                spec.dir_name,
+                items.len()
+            ));
         }
     }
     println!(
@@ -784,7 +812,7 @@ pub async fn run_target(
         // 변경 판정 근거(`eff`)가 비어 있으면(예: `lstrm`) 구 스냅샷을 재사용하지 않는다 (#588).
         if !it.eff.is_empty() {
             if let Some(pbd) = prev_body_dir.as_ref() {
-                if prev_eff_map.get(&it.serial).map(|s| s.as_str()) == Some(it.eff.as_str()) {
+                if prev_eff_map.get(&it.serial) == Some(&it.eff) {
                     let psrc = pbd.join(format!("{}.xml", it.serial));
                     if is_valid_cached_body_xml(&psrc, spec, it, exp_serial, check_meta)
                         && hardlink_or_copy(&psrc, &dst).is_ok()
@@ -794,9 +822,7 @@ pub async fn run_target(
                     }
                 }
                 let legacy_id = exp_serial;
-                if legacy_id != it.serial
-                    && prev_eff_map.get(legacy_id).map(|s| s.as_str()) == Some(it.eff.as_str())
-                {
+                if legacy_id != it.serial && prev_eff_map.get(legacy_id) == Some(&it.eff) {
                     let psrc = pbd.join(format!("{legacy_id}.xml"));
                     if is_valid_cached_body_xml(&psrc, spec, it, exp_serial, check_meta)
                         && hardlink_or_copy(&psrc, &dst).is_ok()

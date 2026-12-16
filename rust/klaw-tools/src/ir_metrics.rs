@@ -110,14 +110,30 @@ pub fn parts(out: &Path) -> BTreeMap<String, Vec<PathBuf>> {
         if !shards.is_empty() {
             let top_summary = d.join("summary.json");
             let is_active_sharded = if top_summary.is_file() {
-                fs::read_to_string(&top_summary)
+                match fs::read_to_string(&top_summary)
                     .ok()
                     .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                    .and_then(|v| v.get("shards").cloned())
-                    .is_some_and(|sh| {
-                        sh.as_array().is_some_and(|a| !a.is_empty())
-                            || sh.as_i64().is_some_and(|n| n > 0)
-                    })
+                {
+                    Some(Value::Object(obj)) => match obj.get("shards") {
+                        None => false,
+                        Some(Value::Array(a)) => !a.is_empty(),
+                        Some(Value::Number(n)) => n.as_i64().is_some_and(|x| x > 0),
+                        Some(other) => {
+                            eprintln!(
+                                "[ir-metrics] 경고: 잘못된 shards 필드 타입 ({other}) — 비샤드 summary.json 으로 처리합니다: {}",
+                                top_summary.display()
+                            );
+                            false
+                        }
+                    },
+                    _ => {
+                        eprintln!(
+                            "[ir-metrics] 경고: 최상위 summary.json 파싱 실패 — 하위 샤드(pNN) 기준으로 집계합니다: {}",
+                            top_summary.display()
+                        );
+                        true
+                    }
+                }
             } else {
                 true
             };
@@ -1509,6 +1525,14 @@ mod tests {
         fs::write(prec.join("summary.json"), r#"{"laws":1,"refs":3,"shards":["p00"]}"#).unwrap();
         let got_sharded = parts(&root);
         assert_eq!(got_sharded.get("prec"), Some(&vec![prec.join("p00")]));
+
+        fs::write(prec.join("summary.json"), "{corrupted").unwrap();
+        let got_corrupt = parts(&root);
+        assert_eq!(
+            got_corrupt.get("prec"),
+            Some(&vec![prec.join("p00")]),
+            "최상위 summary.json 손상 시 유효한 하위 샤드로 폴백해야 함"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
