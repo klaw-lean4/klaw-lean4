@@ -3518,34 +3518,156 @@ fn max_kernel_olean_mtime(lean_dir: &Path, kernel_mods: &[String]) -> Option<std
     max_t
 }
 
-/// `.olean` 이 없거나 `.lean` 소스 / 커널 `.olean` 보다 오래된 모듈만 남긴다.
-/// 참고: 생성 모듈 간 전이적 import 의존성은 추론하지 않는 빠른 mtime 사전 필터이며,
-/// 바로 뒤이어 실행되는 전체 `lake build` 가 lake 자체의 의존성 그래프로 누락 없이 마무리한다.
+/// `.lean` 파일에서 `import` 대상 모듈 이름 목록을 추출한다 (`--` 및 `/- ... -/` 주석 제외).
+fn parse_lean_imports(src_path: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(src_path) else {
+        return Vec::new();
+    };
+    let mut imports = Vec::new();
+    let mut block_depth: usize = 0;
+
+    for raw_line in text.lines() {
+        let mut clean = String::with_capacity(raw_line.len());
+        let bytes = raw_line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if block_depth == 0 && i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+                break;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
+                block_depth += 1;
+                i += 2;
+                continue;
+            }
+            if block_depth > 0 && i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+                continue;
+            }
+            if block_depth == 0 {
+                clean.push(bytes[i] as char);
+            }
+            i += 1;
+        }
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let rest = if let Some(r) = trimmed.strip_prefix("import ") {
+            r
+        } else if let Some(r) = trimmed.strip_prefix("public import ") {
+            r
+        } else if let Some(r) = trimmed.strip_prefix("private import ") {
+            r
+        } else if let Some(r) = trimmed.strip_prefix("meta import ") {
+            r
+        } else {
+            continue;
+        };
+        let rest = rest.trim_start().strip_prefix("all ").unwrap_or(rest).trim_start();
+        for tok in rest.split_whitespace() {
+            if tok
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
+            {
+                imports.push(tok.to_string());
+            } else {
+                break;
+            }
+        }
+    }
+    imports
+}
+
+/// `.olean` 이 없거나 `.lean` 소스 / 커널 `.olean` / import 대상보다 오래된 모듈과
+/// 그 전이적 의존(reverse-dependency DAG BFS) 모듈을 반환한다.
 fn filter_stale_lake_modules(
     lean_dir: &Path,
     mods: &[String],
     kernel_mtime: Option<std::time::SystemTime>,
 ) -> Vec<String> {
-    mods.iter()
-        .filter(|m| {
-            let src = lean_dir.join(format!("{}.lean", m.replace('.', "/")));
-            let olean = mod_olean_path(lean_dir, m);
-            let (Ok(src_md), Ok(ol_md)) = (fs::metadata(&src), fs::metadata(&olean)) else {
-                return true;
-            };
-            let (Ok(src_t), Ok(ol_t)) = (src_md.modified(), ol_md.modified()) else {
-                return true;
-            };
-            if src_t > ol_t {
-                return true;
+    let mod_set: HashSet<&str> = mods.iter().map(|s| s.as_str()).collect();
+    let mut rev_deps: HashMap<String, Vec<String>> = HashMap::new();
+    let mut stale_set: HashSet<String> = HashSet::new();
+    let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+
+    for m in mods {
+        let src = lean_dir.join(format!("{}.lean", m.replace('.', "/")));
+        let olean = mod_olean_path(lean_dir, m);
+        let imports = parse_lean_imports(&src);
+        for imp in &imports {
+            if mod_set.contains(imp.as_str()) {
+                rev_deps.entry(imp.clone()).or_default().push(m.clone());
             }
-            if let Some(km) = kernel_mtime {
-                if km > ol_t {
-                    return true;
+        }
+
+        let mut is_stale = false;
+        let ol_t = match (fs::metadata(&src), fs::metadata(&olean)) {
+            (Ok(src_md), Ok(ol_md)) => match (src_md.modified(), ol_md.modified()) {
+                (Ok(src_t), Ok(ol_t)) => {
+                    if src_t > ol_t {
+                        is_stale = true;
+                    }
+                    if let Some(km) = kernel_mtime {
+                        if km > ol_t {
+                            is_stale = true;
+                        }
+                    }
+                    Some(ol_t)
+                }
+                _ => {
+                    is_stale = true;
+                    None
+                }
+            },
+            _ => {
+                is_stale = true;
+                None
+            }
+        };
+
+        if !is_stale {
+            if let Some(ol_t) = ol_t {
+                for imp in &imports {
+                    let imp_src = lean_dir.join(format!("{}.lean", imp.replace('.', "/")));
+                    if let Ok(md) = fs::metadata(&imp_src) {
+                        if let Ok(t) = md.modified() {
+                            if t > ol_t {
+                                is_stale = true;
+                                break;
+                            }
+                        }
+                    }
+                    let imp_ol = mod_olean_path(lean_dir, imp);
+                    if let Ok(md) = fs::metadata(&imp_ol) {
+                        if let Ok(t) = md.modified() {
+                            if t > ol_t {
+                                is_stale = true;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
-            false
-        })
+        }
+
+        if is_stale && stale_set.insert(m.clone()) {
+            queue.push_back(m.clone());
+        }
+    }
+
+    while let Some(cur) = queue.pop_front() {
+        if let Some(dependents) = rev_deps.get(&cur) {
+            for dep in dependents {
+                if stale_set.insert(dep.clone()) {
+                    queue.push_back(dep.clone());
+                }
+            }
+        }
+    }
+
+    mods.iter()
+        .filter(|m| stale_set.contains(m.as_str()))
         .cloned()
         .collect()
 }
@@ -5795,5 +5917,108 @@ mod tests {
             std::env::remove_var("LAKE");
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn filter_stale_lake_modules_transitive_diamond() {
+        let lean_dir = mk_temp_dir("lake_dag_diamond");
+        fs::create_dir_all(lean_dir.join("KLawC/Gen")).unwrap();
+        let mods = vec![
+            "KLawC.Gen.A".to_string(),
+            "KLawC.Gen.B".to_string(),
+            "KLawC.Gen.C".to_string(),
+            "KLawC.Gen.D".to_string(),
+            "KLawC.Gen.E".to_string(),
+        ];
+
+        // Write .lean files: B->A, C->A, D->B & C, E independent
+        fs::write(lean_dir.join("KLawC/Gen/A.lean"), "def a := 1\n").unwrap();
+        fs::write(lean_dir.join("KLawC/Gen/B.lean"), "import KLawC.Gen.A\ndef b := a\n").unwrap();
+        fs::write(lean_dir.join("KLawC/Gen/C.lean"), "import KLawC.Gen.A\ndef c := a\n").unwrap();
+        fs::write(
+            lean_dir.join("KLawC/Gen/D.lean"),
+            "import KLawC.Gen.B\nimport KLawC.Gen.C\ndef d := b + c\n",
+        )
+        .unwrap();
+        fs::write(lean_dir.join("KLawC/Gen/E.lean"), "def e := 2\n").unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        for m in &mods {
+            let ol = mod_olean_path(&lean_dir, m);
+            fs::create_dir_all(ol.parent().unwrap()).unwrap();
+            fs::write(&ol, b"olean").unwrap();
+        }
+        // All fresh initially
+        assert!(filter_stale_lake_modules(&lean_dir, &mods, None).is_empty());
+
+        // Touch A.lean -> A, B, C, D become stale; E stays fresh
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(lean_dir.join("KLawC/Gen/A.lean"), "def a := 99\n").unwrap();
+
+        let stale = filter_stale_lake_modules(&lean_dir, &mods, None);
+        assert_eq!(
+            stale,
+            vec!["KLawC.Gen.A", "KLawC.Gen.B", "KLawC.Gen.C", "KLawC.Gen.D"]
+        );
+        let _ = fs::remove_dir_all(&lean_dir);
+    }
+
+    #[test]
+    fn filter_stale_lake_modules_cyclic_imports_terminates() {
+        let lean_dir = mk_temp_dir("lake_dag_cycle");
+        fs::create_dir_all(lean_dir.join("KLawC/Gen")).unwrap();
+        let mods = vec![
+            "KLawC.Gen.A".to_string(),
+            "KLawC.Gen.B".to_string(),
+            "KLawC.Gen.C".to_string(),
+        ];
+
+        fs::write(lean_dir.join("KLawC/Gen/A.lean"), "import KLawC.Gen.B\n").unwrap();
+        fs::write(lean_dir.join("KLawC/Gen/B.lean"), "import KLawC.Gen.A\n").unwrap();
+        fs::write(lean_dir.join("KLawC/Gen/C.lean"), "import KLawC.Gen.B\n").unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        for m in &mods {
+            let ol = mod_olean_path(&lean_dir, m);
+            fs::create_dir_all(ol.parent().unwrap()).unwrap();
+            fs::write(&ol, b"olean").unwrap();
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(lean_dir.join("KLawC/Gen/A.lean"), "import KLawC.Gen.B\ndef a := 2\n").unwrap();
+
+        let stale = filter_stale_lake_modules(&lean_dir, &mods, None);
+        assert_eq!(stale, vec!["KLawC.Gen.A", "KLawC.Gen.B", "KLawC.Gen.C"]);
+        let _ = fs::remove_dir_all(&lean_dir);
+    }
+
+    #[test]
+    fn filter_stale_lake_modules_newer_imported_olean_invalidates_downstream() {
+        let lean_dir = mk_temp_dir("lake_dag_olean");
+        fs::create_dir_all(lean_dir.join("KLawC/Gen")).unwrap();
+        let mods = vec![
+            "KLawC.Gen.A".to_string(),
+            "KLawC.Gen.B".to_string(),
+            "KLawC.Gen.C".to_string(),
+        ];
+
+        fs::write(lean_dir.join("KLawC/Gen/A.lean"), "def a := 1\n").unwrap();
+        fs::write(lean_dir.join("KLawC/Gen/B.lean"), "import KLawC.Gen.A\n").unwrap();
+        fs::write(lean_dir.join("KLawC/Gen/C.lean"), "import KLawC.Gen.B\n").unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        for m in &mods {
+            let ol = mod_olean_path(&lean_dir, m);
+            fs::create_dir_all(ol.parent().unwrap()).unwrap();
+            fs::write(&ol, b"olean").unwrap();
+        }
+
+        // A.olean rebuilt newer than B.olean, while A.olean > A.lean (so A itself is fresh)
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(mod_olean_path(&lean_dir, "KLawC.Gen.A"), b"olean-new").unwrap();
+
+        let stale = filter_stale_lake_modules(&lean_dir, &mods, None);
+        assert_eq!(stale, vec!["KLawC.Gen.B", "KLawC.Gen.C"]);
+        let _ = fs::remove_dir_all(&lean_dir);
     }
 }

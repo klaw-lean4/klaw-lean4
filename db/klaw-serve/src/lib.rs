@@ -1108,12 +1108,22 @@ impl Default for PortalWorkerMetrics {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct LawSearchEntry {
+    pub version: LawVersion,
+    pub name_lc: String,
+    pub law_id_lc: String,
+    pub level_lc: String,
+    pub kind_lc: String,
+}
+
 pub struct ServeState {
     pub manifest: StoreManifest,
     pub graph: KlawGraph,
     pub manifest_by_id: BTreeMap<String, LawManifestRow>,
     pub bare_to_law_id: BTreeMap<String, String>,
     pub abrv_to_law_id: BTreeMap<String, String>,
+    pub law_search_index: Vec<LawSearchEntry>,
     pub norms_by_law: BTreeMap<String, Vec<StoredNorm>>,
     pub findings: Vec<VerifyFinding>,
     pub plane2: Option<Plane2Backend>,
@@ -1247,12 +1257,13 @@ impl ServeState {
             .unwrap_or(64)
             .max(1);
 
-        Ok(Self {
+        let mut state = Self {
             manifest,
             graph,
             manifest_by_id,
             bare_to_law_id,
             abrv_to_law_id,
+            law_search_index: Vec::new(),
             norms_by_law,
             findings,
             plane2,
@@ -1269,7 +1280,9 @@ impl ServeState {
             workers_notify: Condvar::new(),
             sse_active_clients: AtomicUsize::new(0),
             sse_max_clients,
-        })
+        };
+        state.law_search_index = state.build_law_search_index();
+        Ok(state)
     }
 
     pub fn notify_workers_changed(&self) {
@@ -1445,6 +1458,64 @@ impl ServeState {
             }
         }
         raw_id.to_string()
+    }
+
+    fn build_law_search_index(&self) -> Vec<LawSearchEntry> {
+        let mut index = Vec::with_capacity(self.manifest_by_id.len());
+        for law_id in self.manifest_by_id.keys() {
+            let Some(version) = self.plane1_law_version(law_id) else {
+                continue;
+            };
+            let name_lc = version.name.to_ascii_lowercase();
+            let law_id_lc = version.law_id.to_ascii_lowercase();
+            let level_lc = version.level.to_ascii_lowercase();
+            let kind_lc = version.kind.to_ascii_lowercase();
+            index.push(LawSearchEntry {
+                version,
+                name_lc,
+                law_id_lc,
+                level_lc,
+                kind_lc,
+            });
+        }
+        index
+    }
+
+    /// 사전 정규화된 `law_search_index`를 스캔하므로 후보당 힙 할당 없이 `/v1/laws` 질의를 처리한다.
+    pub fn search_laws(&self, q: &str, kind: &str, limit: usize) -> Vec<&LawVersion> {
+        let q_trim = q.trim();
+        let q_lc = if q_trim.is_empty() {
+            String::new()
+        } else {
+            q_trim.to_ascii_lowercase()
+        };
+        let kind_trim = kind.trim();
+        let kind_lc = if kind_trim.is_empty() || kind_trim.eq_ignore_ascii_case("all") {
+            String::new()
+        } else {
+            kind_trim.to_ascii_lowercase()
+        };
+
+        let cap = limit.clamp(1, 200);
+        let mut out = Vec::with_capacity(cap.min(self.law_search_index.len()));
+        for entry in &self.law_search_index {
+            if !kind_lc.is_empty() && entry.kind_lc != kind_lc {
+                continue;
+            }
+            if !q_lc.is_empty()
+                && !entry.name_lc.contains(&q_lc)
+                && !entry.law_id_lc.contains(&q_lc)
+                && !entry.level_lc.contains(&q_lc)
+                && !entry.kind_lc.contains(&q_lc)
+            {
+                continue;
+            }
+            out.push(&entry.version);
+            if out.len() >= cap {
+                break;
+            }
+        }
+        out
     }
 
     fn plane1_law_version(&self, raw_id: &str) -> Option<LawVersion> {
@@ -2460,33 +2531,14 @@ fn handle_request_inner(
 
 
     if norm_path == "/v1/laws" {
-        let q = query.get("q").map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
-        let kind_f = query.get("kind").map(|s| s.trim().to_string()).unwrap_or_default();
+        let q = query.get("q").map(|s| s.as_str()).unwrap_or("");
+        let kind_f = query.get("kind").map(|s| s.as_str()).unwrap_or("");
         let limit = query
             .get("limit")
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(50)
             .clamp(1, 200);
-        let mut out = Vec::new();
-        for law_id in state.manifest_by_id.keys() {
-            let Some(v) = state.plane1_law_version(law_id) else {
-                continue;
-            };
-            if !kind_f.is_empty() && kind_f != "all" && v.kind != kind_f {
-                continue;
-            }
-            if !q.is_empty()
-                && !contains_ascii_case_insensitive(&v.name, &q)
-                && !contains_ascii_case_insensitive(&v.law_id, &q)
-                && !contains_ascii_case_insensitive(&v.level, &q)
-            {
-                continue;
-            }
-            out.push(v);
-            if out.len() >= limit {
-                break;
-            }
-        }
+        let out = state.search_laws(q, kind_f, limit);
         return HttpResponse::json(200, &out);
     }
 
@@ -2933,18 +2985,6 @@ pub fn serve_listener(
         let _ = w.join();
     }
     Ok(())
-}
-
-fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
-    let nb = needle.as_bytes();
-    if nb.is_empty() {
-        return true;
-    }
-    let hb = haystack.as_bytes();
-    if nb.len() > hb.len() {
-        return false;
-    }
-    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
 }
 
 fn now_unix_secs_f64() -> f64 {
@@ -4351,5 +4391,46 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         let _ = std::net::TcpStream::connect(addr);
         let _ = srv_handle.join();
+    }
+
+    #[test]
+    fn v1_laws_search_index_filters_without_per_candidate_allocations() {
+        let tmp = std::env::temp_dir().join(format!(
+            "klaw_serve_law_idx_{}_{}",
+            std::process::id(),
+            now_unix_secs_f64().to_bits()
+        ));
+        let (store_dir, _snap) = build_fixture_store_and_plane2(&tmp);
+        let st = ServeState::load(&store_dir, None, None).unwrap();
+
+        assert!(!st.law_search_index.is_empty());
+        assert_eq!(st.law_search_index.len(), st.manifest_by_id.len());
+        // Sorted by law_id
+        for w in st.law_search_index.windows(2) {
+            assert!(w[0].version.law_id <= w[1].version.law_id);
+        }
+
+        // Case-insensitive search on law_id / name / kind
+        let all = st.search_laws("", "all", 50);
+        assert_eq!(all.len(), st.law_search_index.len());
+
+        let first = all[0];
+        let by_id = st.search_laws(&first.law_id.to_ascii_uppercase(), "", 50);
+        assert!(by_id.iter().any(|v| v.law_id == first.law_id));
+
+        let by_kind = st.search_laws("", &first.kind.to_ascii_uppercase(), 50);
+        assert!(!by_kind.is_empty());
+        assert!(by_kind.iter().all(|v| v.kind.eq_ignore_ascii_case(&first.kind)));
+
+        let r = handle_request(
+            &st,
+            "GET",
+            &format!("/v1/laws?q={}&kind={}&limit=10", first.law_id, first.kind),
+        );
+        assert_eq!(r.status, 200);
+        let parsed: Vec<LawVersion> = serde_json::from_slice(&r.body).unwrap();
+        assert!(parsed.iter().any(|v| v.law_id == first.law_id));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

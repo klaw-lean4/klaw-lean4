@@ -17,10 +17,35 @@ jobs:
         run: |
           curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: cache elan toolchains
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan/toolchains
+          key: ${{ runner.os }}-elan-${{ hashFiles('lean/lean-toolchain', 'pilot/lean-toolchain') }}
       - name: lean toolchains
         run: |
           elan toolchain install "$(cut -d: -f2 lean/lean-toolchain)"
           elan toolchain install "$(cut -d: -f2 pilot/lean-toolchain)"
+      - name: cache lean lake build & gate_cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            lean/.lake/build
+            lean/.lake/gate_cache
+          key: ${{ runner.os }}-lean-${{ hashFiles('lean/lean-toolchain', 'lean/lakefile.*', 'lean/lake-manifest.json', 'lean/**/*.lean') }}
+          restore-keys: |
+            ${{ runner.os }}-lean-${{ hashFiles('lean/lean-toolchain', 'lean/lakefile.*', 'lean/lake-manifest.json') }}-
+            ${{ runner.os }}-lean-
+      - name: cache pilot lake build & gate_cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            pilot/.lake/build
+            pilot/.lake/gate_cache
+          key: ${{ runner.os }}-pilot-${{ hashFiles('pilot/lean-toolchain', 'pilot/lakefile.*', 'pilot/lake-manifest.json', 'pilot/**/*.lean') }}
+          restore-keys: |
+            ${{ runner.os }}-pilot-${{ hashFiles('pilot/lean-toolchain', 'pilot/lakefile.*', 'pilot/lake-manifest.json') }}-
+            ${{ runner.os }}-pilot-
       - name: scripts/check.sh
         run: bash scripts/check.sh
   kernel-replay:
