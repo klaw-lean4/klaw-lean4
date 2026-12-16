@@ -3367,9 +3367,21 @@ fn merge_ordin_summaries(ordin_out: &Path, shard_names: &[String]) -> R<()> {
         }
     }
     if let Some(mut acc) = sum_merged {
-        if saw_law_articles && (saw_explicit_ctx_laws || acc.contains_key("doc")) {
+        if saw_law_articles {
             if let Some(la_total) = acc.get("law_articles").and_then(|v| v.as_object()).map(|m| m.len() as i64) {
-                acc.insert("laws".into(), json!(la_total + max_ctx_laws));
+                if acc.contains_key("doc") {
+                    // 비법령(kdocs) 샤드는 형제 샤드를 --context 로 넘기지 않으므로 고유 문서 합집합 + 문맥 법령 수로 합산한다.
+                    acc.insert("laws".into(), json!(la_total + max_ctx_laws));
+                    if saw_explicit_ctx_laws {
+                        acc.insert("context_laws".into(), json!(max_ctx_laws));
+                    }
+                } else if saw_explicit_ctx_laws {
+                    // 자치법규(ordin) 샤드는 형제 샤드를 서로 --context 에 포함하므로 각 샤드의 laws 가 이미 전체 합계이며,
+                    // 병합 후 외부 문맥 법령 수(context_laws)만 비샤드 실행과 일치하도록 (laws - la_total) 로 보정한다.
+                    if let Some(merged_laws) = acc.get("laws").and_then(|v| v.as_i64()) {
+                        acc.insert("context_laws".into(), json!((merged_laws - la_total).max(0)));
+                    }
+                }
             }
         }
         if acc.contains_key("parse_failed_count") || !pf_unique.is_empty() || pf_max_count > 0 {
@@ -5800,14 +5812,18 @@ mod tests {
         let merged = read_json(&mdir.join("summary.json")).unwrap();
         assert_eq!(merged["laws"], 8);
 
-        // 자치법규(ordin) 샤드도 context_laws 가 기록된 경우 비샤드와 동일한 laws 합계(자치법규 합집합 + 문맥 법령)를 유지해야 함
+        // 자치법규(ordin) 샤드는 형제 샤드를 서로 --context 에 포함하므로(예: 외부 문맥 6 + 전체 자치법규 3 = 각 샤드 laws 9),
+        // 병합 후 laws=9 와 외부 context_laws=6 이 비샤드 실행과 정확히 일치해야 함 (#520, #590)
         let odir = dir.join("ordin_merge");
-        for (sh, ords) in [("p00", json!({"O1": 4, "O2": 2})), ("p01", json!({"O3": 5}))] {
+        for (sh, ords, sh_ctx) in [
+            ("p00", json!({"O1": 4, "O2": 2}), 7), // 외부 6 + 형제(O3) 1
+            ("p01", json!({"O3": 5}), 8),          // 외부 6 + 형제(O1,O2) 2
+        ] {
             fs::create_dir_all(odir.join(sh)).unwrap();
             let n_ords = ords.as_object().unwrap().len();
             fs::write(
                 odir.join(sh).join("summary.json"),
-                json!({"laws": n_ords + 6, "context_laws": 6, "law_articles": ords}).to_string(),
+                json!({"laws": n_ords + sh_ctx, "context_laws": sh_ctx, "law_articles": ords}).to_string(),
             )
             .unwrap();
         }
