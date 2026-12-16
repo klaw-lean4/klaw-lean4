@@ -211,6 +211,9 @@ pub fn report(out: &Path) -> Result<String, String> {
 }
 
 pub fn export(out: &Path, dest: &Path) -> Result<(), String> {
+    if !out.is_dir() {
+        return Err(format!("빌드 출력 디렉터리가 없음: {}", out.display()));
+    }
     let mut files = Vec::new();
     let st = out.join("build_status.json");
     if st.is_file() {
@@ -220,6 +223,9 @@ pub fn export(out: &Path, dest: &Path) -> Result<(), String> {
     parts.extend_from_slice(DOCS);
     for part in parts {
         files.extend(summaries(out, part));
+    }
+    if files.is_empty() {
+        return Err(format!("내보낼 빌드 요약이 없음: {}", out.display()));
     }
     for f in files {
         let rel = f.strip_prefix(out).map_err(|e| e.to_string())?;
@@ -405,6 +411,19 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&exp);
+    }
+
+    #[test]
+    fn export_rejects_missing_or_empty_build_output() {
+        let root = std::env::temp_dir().join(format!("klaw_cs_export_missing_{}", std::process::id()));
+        let dest = root.join("dest");
+        let _ = fs::remove_dir_all(&root);
+        assert!(export(&root.join("missing"), &dest).is_err());
+        assert!(!dest.exists());
+        fs::create_dir_all(root.join("empty")).unwrap();
+        assert!(export(&root.join("empty"), &dest).is_err());
+        assert!(!dest.exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]

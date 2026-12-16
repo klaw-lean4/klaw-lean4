@@ -24,6 +24,80 @@ const EXCLUDED_DIRS: &[&str] = &[
 
 pub type Snapshot = BTreeMap<String, (u128, u64)>;
 
+fn file_content_sha256(path: &Path) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut f = fs::File::open(path).ok()?;
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    let digest = h.finalize();
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&digest);
+    Some(arr)
+}
+
+/// 빌드 전 안정 스냅샷(`stable`)과 빌드 완료 직후 스냅샷(`post`)을 비교해 다음 감시 기준 스냅샷을 계산한다.
+/// - 빌드 도중 mtime 이 바뀌었더라도 파일 내용(SHA-256)이 빌드 전(`pre_hashes`)과 동일하면 빌드 명령의 무변경 재기록으로 보고 새 mtime 을 기준에 흡수한다(무한 재빌드 방지).
+/// - 빌드 도중 실제 내용이 바뀌었거나 추가·삭제된 파일이 있으면, 빌드 자체가 생성·갱신한 산출물 재빌드 폭주를 막기 위해 연속 자동 재빌드는 1회(`consecutive_during == 0`)까지만 허용하고 그 이상 연속되면 `post` 로 수렴시킨다.
+fn next_baseline_after_build(
+    root: &Path,
+    stable: &Snapshot,
+    post: Snapshot,
+    pre_hashes: &BTreeMap<String, [u8; 32]>,
+    consecutive_during: &mut usize,
+) -> Snapshot {
+    if post == *stable {
+        *consecutive_during = 0;
+        return post;
+    }
+    let mut next = stable.clone();
+    let mut has_real_change = false;
+
+    for (rel, &post_meta) in &post {
+        match stable.get(rel) {
+            Some(&pre_meta) if pre_meta == post_meta => {}
+            Some(&(_, pre_len)) if pre_len == post_meta.1 => {
+                let same_content = match (pre_hashes.get(rel), file_content_sha256(&root.join(rel))) {
+                    (Some(pre_h), Some(post_h)) => pre_h == &post_h,
+                    _ => false,
+                };
+                if same_content {
+                    next.insert(rel.clone(), post_meta);
+                } else {
+                    has_real_change = true;
+                }
+            }
+            _ => {
+                has_real_change = true;
+            }
+        }
+    }
+    if stable.keys().any(|k| !post.contains_key(k)) {
+        has_real_change = true;
+    }
+
+    if !has_real_change {
+        *consecutive_during = 0;
+        return next;
+    }
+    if *consecutive_during >= 1 {
+        eprintln!(
+            "== 경고: 빌드 실행 중 감시 파일 변경이 연속 감지되어 자동 재빌드 루프를 멈추고 현재 스냅샷을 기준으로 삼습니다."
+        );
+        *consecutive_during = 0;
+        return post;
+    }
+    *consecutive_during += 1;
+    next
+}
+
 pub fn take_snapshot(root: &Path, ignore: &HashSet<String>) -> Snapshot {
     let mut out = BTreeMap::new();
     fn walk(root: &Path, cur: &Path, ignore: &HashSet<String>, out: &mut Snapshot) {
@@ -114,20 +188,28 @@ pub fn run(args: &[String]) -> i32 {
     if once {
         return run_command(&cmd, &root);
     }
+    watch(&root, &cmd, interval, debounce, None);
+    0
+}
+
+fn watch(root: &Path, cmd: &[String], interval: f64, debounce: f64, max_builds: Option<usize>) {
     let ignore = HashSet::new();
-    let mut prev = take_snapshot(&root, &ignore);
+    let mut prev = take_snapshot(root, &ignore);
+    let mut builds = 0usize;
+    let mut consecutive_during = 0usize;
     println!("== 감시 시작: {} (interval={interval}s, debounce={debounce}s)", root.display());
     loop {
         thread::sleep(Duration::from_secs_f64(interval.max(0.1)));
-        let cur = take_snapshot(&root, &ignore);
+        let cur = take_snapshot(root, &ignore);
         if cur == prev {
+            consecutive_during = 0;
             continue;
         }
         let mut stable = cur;
         let mut deadline = Instant::now() + Duration::from_secs_f64(debounce.max(0.1));
         loop {
             thread::sleep(Duration::from_secs_f64(interval.max(0.1)));
-            let cand = take_snapshot(&root, &ignore);
+            let cand = take_snapshot(root, &ignore);
             if cand == stable {
                 if Instant::now() >= deadline {
                     break;
@@ -137,8 +219,17 @@ pub fn run(args: &[String]) -> i32 {
                 deadline = Instant::now() + Duration::from_secs_f64(debounce.max(0.1));
             }
         }
-        let _ = run_command(&cmd, &root);
-        prev = take_snapshot(&root, &ignore);
+        let pre_hashes: BTreeMap<String, [u8; 32]> = stable
+            .keys()
+            .filter_map(|rel| file_content_sha256(&root.join(rel)).map(|h| (rel.clone(), h)))
+            .collect();
+        let _ = run_command(cmd, root);
+        builds += 1;
+        if max_builds.is_some_and(|max| builds >= max) {
+            return;
+        }
+        let post = take_snapshot(root, &ignore);
+        prev = next_baseline_after_build(root, &stable, post, &pre_hashes, &mut consecutive_during);
     }
 }
 
@@ -156,6 +247,80 @@ mod tests {
         let snap = take_snapshot(&dir, &HashSet::new());
         assert!(snap.contains_key("a.rs"));
         assert!(!snap.contains_key("target/ignored.bin"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watch_rebuilds_when_source_changes_during_build() {
+        let dir = std::env::temp_dir().join(format!("klaw_autobuild_during_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("src.txt"), "v1\n").unwrap();
+        fs::write(
+            dir.join("build.sh"),
+            "#!/bin/sh\ncount=$(cat count.txt 2>/dev/null || echo 0)\ncount=$((count + 1))\necho $count > count.txt\nif [ $count -eq 1 ]; then echo changed-during-build >> src.txt; fi\n",
+        )
+        .unwrap();
+
+        let trigger_dir = dir.clone();
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(250));
+            fs::write(trigger_dir.join("src.txt"), "v1\ntrigger\n").unwrap();
+        });
+        watch(
+            &dir,
+            &["sh".into(), "build.sh".into()],
+            0.05,
+            0.05,
+            Some(2),
+        );
+        trigger.join().unwrap();
+        assert_eq!(fs::read_to_string(dir.join("count.txt")).unwrap().trim(), "2");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn baseline_absorbs_same_content_touch_and_caps_self_modifying_loop() {
+        let dir = std::env::temp_dir().join(format!("klaw_autobuild_loop_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("doc.md");
+        fs::write(&src, "same-body\n").unwrap();
+        let ignore = HashSet::new();
+        let stable = take_snapshot(&dir, &ignore);
+        let pre_hashes: BTreeMap<String, [u8; 32]> = stable
+            .keys()
+            .filter_map(|rel| file_content_sha256(&dir.join(rel)).map(|h| (rel.clone(), h)))
+            .collect();
+
+        // 1) 같은 내용을 다시 써서 mtime 만 달라진 경우에는 새 mtime 을 흡수해 재빌드를 유발하지 않는다.
+        thread::sleep(Duration::from_millis(15));
+        fs::write(&src, "same-body\n").unwrap();
+        let post_same = take_snapshot(&dir, &ignore);
+        let mut consecutive = 0usize;
+        let next = next_baseline_after_build(&dir, &stable, post_same.clone(), &pre_hashes, &mut consecutive);
+        assert_eq!(next, post_same);
+        assert_eq!(consecutive, 0);
+
+        // 2) 실제 내용이 바뀐 첫 번째 빌드 중 변경은 재빌드(stable 유지, consecutive=1)를 유발하지만,
+        //    그 재빌드에서도 또 파일이 바뀌면 무한 루프를 막기 위해 post 로 수렴한다.
+        fs::write(&src, "modified-1\n").unwrap();
+        let post_diff1 = take_snapshot(&dir, &ignore);
+        let next1 = next_baseline_after_build(&dir, &stable, post_diff1.clone(), &pre_hashes, &mut consecutive);
+        assert_eq!(next1, stable);
+        assert_eq!(consecutive, 1);
+
+        let pre_hashes2: BTreeMap<String, [u8; 32]> = post_diff1
+            .keys()
+            .filter_map(|rel| file_content_sha256(&dir.join(rel)).map(|h| (rel.clone(), h)))
+            .collect();
+        fs::write(&src, "modified-2\n").unwrap();
+        let post_diff2 = take_snapshot(&dir, &ignore);
+        let next2 = next_baseline_after_build(&dir, &post_diff1, post_diff2.clone(), &pre_hashes2, &mut consecutive);
+        assert_eq!(next2, post_diff2);
+        assert_eq!(consecutive, 0);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
