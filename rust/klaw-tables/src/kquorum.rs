@@ -755,12 +755,13 @@ fn scan(laws: &[Law]) -> (Vec<Pair>, BTreeMap<String, i64>) {
     // 비문맥(!context) 대상 법령이 이미 있으면 뒤따르는 문맥(context) 그림자가 덮어쓰지 못하게 한다 (#547).
     let mut by: HashMap<&str, usize> = HashMap::with_capacity(laws.len());
     for (idx, l) in laws.iter().enumerate() {
-        let keep_existing = by
-            .get(l.name.as_str())
-            .is_some_and(|&prev| !laws[prev].is_context() && l.is_context());
-        if !keep_existing {
-            by.insert(l.name.as_str(), idx);
-        }
+        by.entry(&l.name)
+            .and_modify(|prev| {
+                if laws[*prev].is_context() || !l.is_context() {
+                    *prev = idx;
+                }
+            })
+            .or_insert(idx);
     }
     // 각 법령의 units 를 한 번씩만 지연 계산
     let unit_cache: Vec<OnceLock<Vec<(i64, i64, i64, String)>>> = (0..laws.len()).map(|_| OnceLock::new()).collect();
