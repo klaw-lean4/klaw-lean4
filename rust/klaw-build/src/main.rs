@@ -1945,6 +1945,28 @@ fn push_mods(dst: &mut Vec<Value>, v: &Value) {
     }
 }
 
+/// `stage_tables` 동시 실행 수의 메모리 안전 상한 (#576).
+/// `kdeleg`·`kquorum`·`klimit`·`ksurch` 는 `laws.jsonl` 전체를 `Vec<Law>` 로 적재하므로
+/// 대형 코퍼스에서 입력 크기(약 6배 RSS) 대비 여유 메모리가 부족하면 동시 프로세스 수를 줄인다.
+fn tables_mem_concurrency_cap(
+    laws_bytes: u64,
+    mem_budget: Option<u64>,
+    mem_used: u64,
+    max_conc: usize,
+) -> usize {
+    let mc = max_conc.max(1);
+    let Some(budget) = mem_budget else {
+        return mc;
+    };
+    if laws_bytes == 0 {
+        return mc;
+    }
+    const MIN_PROC_MEM: u64 = 256 * (1 << 20);
+    let est_per_proc = laws_bytes.saturating_mul(6).max(MIN_PROC_MEM);
+    let avail = budget.saturating_sub(mem_used);
+    ((avail / est_per_proc) as usize).clamp(1, mc)
+}
+
 fn stage_tables_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
     if !b.a.no_lean {
         fs::create_dir_all(Path::new(&b.a.out).join("lean").join("KLawC")).map_err(e("mkdir KLawC"))?;
@@ -1954,8 +1976,14 @@ fn stage_tables_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
     let date_s = b.a.date.clone();
     let eff_date = if date_s.is_empty() { path_date(&b.a.raw) } else { date_s.clone() };
     let no_lean = b.a.no_lean;
+    let eff_jobs = b.effective_jobs();
     let has_grant = kmem::grant().is_some();
-    let (conc, per_jobs) = kmem::sub_parallel_budget(b.effective_jobs(), 8, has_grant);
+    let (base_conc, _) = kmem::sub_parallel_budget(eff_jobs, 8, has_grant);
+    let laws_bytes = fs::metadata(&laws_p).map(|m| m.len()).unwrap_or(0);
+    let mem_budget = kmem::grant().map(|g| g.mem).or_else(kmem::cgroup_limit);
+    let mem_cap = tables_mem_concurrency_cap(laws_bytes, mem_budget, kmem::cgroup_used(), base_conc);
+    let conc = base_conc.min(mem_cap).max(1);
+    let per_jobs = if has_grant { (eff_jobs / conc as i64).max(1) } else { eff_jobs.max(1) };
     let jobs_s = per_jobs.to_string();
     let tables_bin = b.env.bin("klaw-tables").to_string();
     let num_bin = b.env.bin("klaw-num").to_string();
@@ -3575,6 +3603,25 @@ fn effective_total_jobs(base_jobs: i64) -> i64 {
 const DEFAULT_HEAVY_CONCURRENCY: usize = 4;
 const HEAVY_TASK_MEM_BYTES: u64 = 8 * (1 << 30);
 
+/// `run_dag` 메모리 압박 백프레셔 판정 (#576).
+/// 이미 실행 중인 heavy 태스크가 있을 때 cgroup 여유 메모리가 부족하면 추가 투입을 보류한다.
+/// `running_heavy == 0` 이면 교착 방지를 위해 항상 허용한다.
+fn dag_mem_allows_more_heavy(
+    running_heavy: usize,
+    mem_budget: Option<u64>,
+    mem_used: u64,
+    min_headroom: u64,
+) -> bool {
+    if running_heavy == 0 {
+        return true;
+    }
+    let Some(budget) = mem_budget else {
+        return true;
+    };
+    let req = min_headroom.min(budget / 2);
+    budget.saturating_sub(mem_used) >= req
+}
+
 fn heavy_concurrency_cap_with(
     total_jobs: usize,
     max_parallel: usize,
@@ -3659,14 +3706,28 @@ where
                 let cur_total = effective_total_jobs(base_jobs);
                 let planned = (st.running_heavy + ready_heavy).min(conc_cap).max(1);
                 let per_jobs = (cur_total / planned as i64).max(1);
+                let dag_mem_budget = kmem::grant().map(|g| g.mem).or_else(kmem::cgroup_limit);
+                let mut est_used = kmem::cgroup_used();
 
                 let mut next_pending = Vec::with_capacity(pending.len());
                 for (idx, t) in pending.drain(..) {
                     let deps_ok = t.deps.iter().all(|d| st.done.get(d).is_some_and(|(_, v)| v["rc"] == 0));
-                    if deps_ok && (!t.heavy || st.running_heavy < conc_cap) && (!t.lake || st.running_lake < lake_cap) {
+                    let mem_ok = !t.heavy
+                        || dag_mem_allows_more_heavy(
+                            st.running_heavy,
+                            dag_mem_budget,
+                            est_used,
+                            HEAVY_TASK_MEM_BYTES,
+                        );
+                    if deps_ok
+                        && (!t.heavy || st.running_heavy < conc_cap)
+                        && (!t.lake || st.running_lake < lake_cap)
+                        && mem_ok
+                    {
                         st.running.insert(t.name.clone());
                         if t.heavy {
                             st.running_heavy += 1;
+                            est_used = est_used.saturating_add(HEAVY_TASK_MEM_BYTES);
                         }
                         if t.lake {
                             st.running_lake += 1;
@@ -5019,6 +5080,33 @@ mod tests {
         assert!(a2.parse_cache_readonly);
         assert_eq!(a1.raw, a2.raw);
         assert_eq!(a1.out, a2.out);
+    }
+
+    #[test]
+    fn tables_mem_concurrency_cap_bounds_large_corpus_and_keeps_small() {
+        const G: u64 = 1 << 30;
+        const M: u64 = 1 << 20;
+        // 44 GiB cgroup 에서 이미 30 GiB 사용 중이고 laws.jsonl 이 1.2 GiB (~7.2 GiB RSS)이면 conc=1
+        assert_eq!(tables_mem_concurrency_cap(1200 * M, Some(44 * G), 30 * G, 4), 1);
+        // 여유 30 GiB, laws.jsonl 1.2 GiB (~7.2 GiB RSS)이면 최대 4개
+        assert_eq!(tables_mem_concurrency_cap(1200 * M, Some(44 * G), 14 * G, 4), 4);
+        // 소형 코퍼스(10 MiB)는 기존 병렬 상한 유지
+        assert_eq!(tables_mem_concurrency_cap(10 * M, Some(44 * G), 20 * G, 8), 8);
+        // 메모리 상한이 없으면 기존 상한 유지
+        assert_eq!(tables_mem_concurrency_cap(1200 * M, None, 30 * G, 4), 4);
+    }
+
+    #[test]
+    fn dag_mem_allows_more_heavy_applies_backpressure_without_deadlock() {
+        const G: u64 = 1 << 30;
+        // running_heavy == 0 이면 메모리가 가득 차 보여도 교착 방지를 위해 1개는 허용
+        assert!(dag_mem_allows_more_heavy(0, Some(44 * G), 43 * G, HEAVY_TASK_MEM_BYTES));
+        // running_heavy >= 1 이고 여유 < 8 GiB 이면 추가 투입 보류
+        assert!(!dag_mem_allows_more_heavy(1, Some(44 * G), 37 * G, HEAVY_TASK_MEM_BYTES));
+        // running_heavy >= 1 이고 여유 >= 8 GiB 이면 추가 투입 허용
+        assert!(dag_mem_allows_more_heavy(1, Some(44 * G), 36 * G, HEAVY_TASK_MEM_BYTES));
+        // 메모리 예산이 없으면 항상 허용
+        assert!(dag_mem_allows_more_heavy(2, None, 40 * G, HEAVY_TASK_MEM_BYTES));
     }
 
     #[test]
