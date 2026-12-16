@@ -158,6 +158,12 @@ fn main() -> ExitCode {
         eprintln!("klaw-serve: 그래프 백킹 폴백 — {reason}");
     }
     println!(
+        "klaw-serve: norms mode={} total={} cached_laws={}",
+        state.norms.mode(),
+        state.norms.total_count(),
+        state.norms.cached().0
+    );
+    println!(
         "klaw-serve listening on http://{} (generation=v{}, snap_date={}, plane2={}, graph_backing={})",
         bind_addr,
         state.manifest.version,

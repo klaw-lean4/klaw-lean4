@@ -7,6 +7,7 @@
 use klaw_query::{dot_fold, load_abbreviations_if_present, load_jsonl_vec};
 use klaw_store::graph::{EdgeKind, GraphStore};
 use klaw_store::ingest::{StoredConflict, StoredNorm};
+use klaw_store::norms::{NormCacheLimits, NormLoadMode, NormStore};
 use klaw_store::manifest::{
     open_store_backing, GraphBackingMode, LawManifestRow, StoreManifest,
 };
@@ -1596,6 +1597,11 @@ pub struct Observability {
     /// 요청 백킹 열기 실패로 폴백했는지 여부.
     pub graph_backing_fallback: bool,
     pub graph_laws: u64,
+    /// 규범 적재 방식(`lazy`/`eager`)과 캐시 상태.
+    pub norms_mode: &'static str,
+    pub norms_total: u64,
+    pub norms_cached_laws: u64,
+    pub norms_cache_bytes: u64,
     pub graph_articles: u64,
     pub graph_edges: u64,
     pub graph_ext_sentinels: u64,
@@ -1666,6 +1672,12 @@ impl Observability {
                 "articles": self.graph_articles,
                 "edges": self.graph_edges,
                 "ext_sentinels": self.graph_ext_sentinels
+            },
+            "norms": {
+                "mode": self.norms_mode,
+                "total": self.norms_total,
+                "cached_laws": self.norms_cached_laws,
+                "cache_bytes": self.norms_cache_bytes
             },
             "storage": {
                 "pack_format_readable": serde_json::Value::Object(pack)
@@ -1833,6 +1845,15 @@ impl Observability {
             self.graph_backing_requested,
             u8::from(self.graph_backing_fallback)
         );
+        let _ = writeln!(
+            out,
+            "# HELP klaw_serve_norms_mode_info Norm loading mode in use (N3: lazy per-law loading with LRU)."
+        );
+        let _ = writeln!(out, "# TYPE klaw_serve_norms_mode_info gauge");
+        let _ = writeln!(out, "klaw_serve_norms_mode_info{{mode=\"{}\"}} 1", self.norms_mode);
+        gauge(out, "klaw_serve_norms_total", "Norm records in the current generation.", self.norms_total as f64);
+        gauge(out, "klaw_serve_norms_cache_laws", "Law units currently held by the norm cache.", self.norms_cached_laws as f64);
+        gauge(out, "klaw_serve_norms_cache_bytes", "Approximate bytes held by the norm cache.", self.norms_cache_bytes as f64);
         gauge(out, "klaw_serve_graph_laws", "Plane 1 graph law nodes.", self.graph_laws as f64);
         gauge(out, "klaw_serve_graph_articles", "Plane 1 graph article nodes.", self.graph_articles as f64);
         gauge(out, "klaw_serve_graph_edges", "Plane 1 graph edges.", self.graph_edges as f64);
@@ -1912,6 +1933,140 @@ pub struct LawSearchEntry {
     pub kind_lc: String,
 }
 
+/// 전량 상주 모드(`eager`)의 규범 묶음. 합계는 적재 때 한 번만 센다(메트릭 호출이
+/// 전체 규범을 다시 훑지 않게).
+#[derive(Debug)]
+pub struct EagerNorms {
+    pub by_law: BTreeMap<String, Arc<Vec<StoredNorm>>>,
+    pub total: usize,
+    pub bytes: usize,
+}
+
+/// 규범 적재 백킹. `Eager` 는 예전 동작(기동 시 전량 파싱), `Lazy` 는 법령 단위 지연 적재다.
+#[derive(Debug)]
+pub enum NormBacking {
+    Eager(EagerNorms),
+    Lazy(NormStore),
+}
+
+impl NormBacking {
+    pub fn mode(&self) -> &'static str {
+        match self {
+            Self::Eager(_) => "eager",
+            Self::Lazy(_) => "lazy",
+        }
+    }
+
+    pub fn total_count(&self) -> usize {
+        match self {
+            Self::Eager(e) => e.total,
+            Self::Lazy(s) => s.total_count(),
+        }
+    }
+
+    /// 캐시(또는 상주) 법령 수와 대략 바이트.
+    pub fn cached(&self) -> (usize, usize) {
+        match self {
+            Self::Eager(e) => (e.by_law.len(), e.bytes),
+            Self::Lazy(s) => s.cache_stats(),
+        }
+    }
+
+    /// 한 법령의 규범. 없으면 `None`, 읽기·파싱 실패는 `Err`.
+    pub fn get_law(&self, law_id: &str) -> Result<Option<Arc<Vec<StoredNorm>>>, String> {
+        match self {
+            Self::Eager(e) => Ok(e.by_law.get(law_id).cloned()),
+            Self::Lazy(s) => s.get_law(law_id),
+        }
+    }
+}
+
+fn norm_approx_bytes(n: &StoredNorm) -> usize {
+    n.norm_key.len() + n.law_id.len() + n.law_name.len() + n.text.len() + 64
+}
+
+/// `KLAW_SERVE_NORMS_MODE` 해석. 미설정·빈 값·`auto` 는 기본 `lazy`. 알 수 없는 값은 기동 오류.
+fn resolve_norms_env(value: Option<&str>) -> Result<NormLoadMode, String> {
+    match value {
+        None => Ok(NormLoadMode::Lazy),
+        Some(v) => {
+            let t = v.trim();
+            if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+                return Ok(NormLoadMode::Lazy);
+            }
+            NormLoadMode::parse(t).ok_or_else(|| {
+                format!("KLAW_SERVE_NORMS_MODE 값이 올바르지 않습니다: {v} (lazy|eager)")
+            })
+        }
+    }
+}
+
+fn norms_mode_from_env() -> Result<NormLoadMode, String> {
+    resolve_norms_env(std::env::var("KLAW_SERVE_NORMS_MODE").ok().as_deref())
+}
+
+fn norms_cache_limits_from_env() -> NormCacheLimits {
+    let laws = std::env::var("KLAW_SERVE_NORMS_CACHE_LAWS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(NormCacheLimits::default().max_laws);
+    let mb = std::env::var("KLAW_SERVE_NORMS_CACHE_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(NormCacheLimits::default().max_bytes / (1024 * 1024));
+    NormCacheLimits {
+        max_laws: laws,
+        max_bytes: mb.saturating_mul(1024 * 1024),
+    }
+}
+
+/// 규범 파일을 모드에 맞게 적재한다.
+fn load_norms(store_dir: &Path, manifest: &StoreManifest, mode: NormLoadMode, limits: NormCacheLimits) -> Result<NormBacking, String> {
+    let Some(nf) = manifest.norms_file.as_ref() else {
+        return Ok(NormBacking::Eager(EagerNorms {
+            by_law: BTreeMap::new(),
+            total: 0,
+            bytes: 0,
+        }));
+    };
+    let path = store_dir.join(nf);
+    // 규범 레코드 수가 매니페스트와 다르면 다른 세대·잘린 파일을 서빙할 수 있다.
+    let check_count = |got: usize| -> Result<(), String> {
+        if manifest.norms_count != 0 && got != manifest.norms_count {
+            return Err(format!(
+                "규범 레코드 수가 매니페스트와 불일치: {got} != {}",
+                manifest.norms_count
+            ));
+        }
+        Ok(())
+    };
+    match mode {
+        NormLoadMode::Lazy => {
+            let store = NormStore::open(&path, limits)?;
+            check_count(store.total_count())?;
+            Ok(NormBacking::Lazy(store))
+        }
+        NormLoadMode::Eager => {
+            let norms: Vec<StoredNorm> = load_jsonl_vec(&path)?;
+            check_count(norms.len())?;
+            let total = norms.len();
+            let bytes = norms.iter().map(norm_approx_bytes).sum();
+            let mut by_law: BTreeMap<String, Vec<StoredNorm>> = BTreeMap::new();
+            for n in norms {
+                by_law.entry(n.law_id.clone()).or_default().push(n);
+            }
+            Ok(NormBacking::Eager(EagerNorms {
+                by_law: by_law
+                    .into_iter()
+                    .map(|(k, v)| (k, Arc::new(v)))
+                    .collect(),
+                total,
+                bytes,
+            }))
+        }
+    }
+}
+
 /// `KLAW_SERVE_GRAPH_BACKING` 해석. 미설정·빈 값·`auto` 는 기본 `view`(로드맵 N2).
 ///
 /// `view` 는 `klaw.graph` 바이트 한 벌만 상주시키고 파싱된 문자열·CSR/CSC 배열을 만들지 않는다.
@@ -1969,6 +2124,20 @@ where
     }
 }
 
+/// 기동 옵션. `None` 인 항목은 환경변수와 기본값을 쓴다.
+#[derive(Debug, Clone, Default)]
+pub struct ServeLoadOptions {
+    pub reviews_file: Option<PathBuf>,
+    pub reviews_file_explicit: bool,
+    pub coordinator_state_path: Option<PathBuf>,
+    /// `KLAW_SERVE_GRAPH_BACKING` (기본 `view`).
+    pub graph_backing: Option<GraphBackingMode>,
+    /// `KLAW_SERVE_NORMS_MODE` (기본 `lazy`).
+    pub norms_mode: Option<NormLoadMode>,
+    /// `KLAW_SERVE_NORMS_CACHE_LAWS` / `KLAW_SERVE_NORMS_CACHE_MB`.
+    pub norms_cache: Option<NormCacheLimits>,
+}
+
 pub struct ServeState {
     pub manifest: StoreManifest,
     /// Plane 1 그래프. `KLAW_SERVE_GRAPH_BACKING` 에 따라 소유 `KlawGraph` 또는 제로카피
@@ -1978,7 +2147,8 @@ pub struct ServeState {
     pub bare_to_law_id: BTreeMap<String, String>,
     pub abrv_to_law_id: BTreeMap<String, String>,
     pub law_search_index: Vec<LawSearchEntry>,
-    pub norms_by_law: BTreeMap<String, Vec<StoredNorm>>,
+    /// 규범 조회 백킹(`lazy` 지연 적재 + LRU / `eager` 전량 상주).
+    pub norms: NormBacking,
     pub findings: Vec<VerifyFinding>,
     pub plane2: Option<Plane2Backend>,
     pub openapi_yaml: Option<String>,
@@ -2055,7 +2225,36 @@ impl ServeState {
         coordinator_state_path: Option<PathBuf>,
         requested_backing: Option<GraphBackingMode>,
     ) -> Result<Self, String> {
-        let requested_mode = match requested_backing {
+        Self::load_with_serve_options(
+            store_dir,
+            plane2,
+            openapi_path,
+            ServeLoadOptions {
+                reviews_file,
+                reviews_file_explicit,
+                coordinator_state_path,
+                graph_backing: requested_backing,
+                ..ServeLoadOptions::default()
+            },
+        )
+    }
+
+    /// 그래프 백킹·규범 적재 방식을 모두 명시하는 기동. `None` 항목은 환경변수/기본값을 쓴다.
+    pub fn load_with_serve_options(
+        store_dir: &Path,
+        plane2: Option<Plane2Backend>,
+        openapi_path: Option<&Path>,
+        opts: ServeLoadOptions,
+    ) -> Result<Self, String> {
+        let ServeLoadOptions {
+            reviews_file,
+            reviews_file_explicit,
+            coordinator_state_path,
+            graph_backing,
+            norms_mode,
+            norms_cache,
+        } = opts;
+        let requested_mode = match graph_backing {
             Some(m) => m,
             None => graph_backing_mode_from_env()?,
         };
@@ -2078,14 +2277,15 @@ impl ServeState {
             }
         }
 
-        let norms: Vec<StoredNorm> = match &manifest.norms_file {
-            Some(nf) => load_jsonl_vec(&store_dir.join(nf))?,
-            None => Vec::new(),
-        };
-        let mut norms_by_law: BTreeMap<String, Vec<StoredNorm>> = BTreeMap::new();
-        for n in norms {
-            norms_by_law.entry(n.law_id.clone()).or_default().push(n);
-        }
+        let norms = load_norms(
+            store_dir,
+            &manifest,
+            match norms_mode {
+                Some(m) => m,
+                None => norms_mode_from_env()?,
+            },
+            norms_cache.unwrap_or_else(norms_cache_limits_from_env),
+        )?;
 
         let raw_conflicts: Vec<StoredConflict> = match &manifest.conflicts_file {
             Some(cf) => load_jsonl_vec(&store_dir.join(cf))?,
@@ -2161,7 +2361,7 @@ impl ServeState {
             bare_to_law_id,
             abrv_to_law_id,
             law_search_index: Vec::new(),
-            norms_by_law,
+            norms,
             findings,
             plane2,
             openapi_yaml,
@@ -2265,6 +2465,7 @@ impl ServeState {
                 .saturating_add(n.get("failed_jobs").and_then(|v| v.as_u64()).unwrap_or(0));
         }
 
+        let norms_cached = self.norms.cached();
         let mut jobs_queued = 0u64;
         let mut jobs_running = 0u64;
         for j in jobs {
@@ -2349,6 +2550,10 @@ impl ServeState {
             graph_backing_requested: self.graph_backing_requested,
             graph_backing_fallback: self.graph_backing_fallback.is_some(),
             graph_laws: self.graph.laws_len() as u64,
+            norms_mode: self.norms.mode(),
+            norms_total: self.norms.total_count() as u64,
+            norms_cached_laws: norms_cached.0 as u64,
+            norms_cache_bytes: norms_cached.1 as u64,
             graph_articles: self.graph.arts_len() as u64,
             graph_edges: self.graph.edge_count() as u64,
             graph_ext_sentinels: self.graph.ext_sentinels_len() as u64,
@@ -2559,10 +2764,15 @@ impl ServeState {
         })
     }
 
-    fn plane1_articles(&self, raw_id: &str) -> Option<Vec<ArticleItem>> {
+    /// Plane 1 조문 목록. 규범 백킹이 지연 적재면 그 법령의 규범만 읽는다.
+    fn plane1_articles(&self, raw_id: &str) -> Result<Option<Vec<ArticleItem>>, String> {
         let lid = self.resolve_plane1_law_id(raw_id);
-        let law_idx = self.graph.find_law_idx(&lid)?;
-        let node = self.graph.law(law_idx as usize)?;
+        let Some(law_idx) = self.graph.find_law_idx(&lid) else {
+            return Ok(None);
+        };
+        let Some(node) = self.graph.law(law_idx as usize) else {
+            return Ok(None);
+        };
         let mst = if !node.mst.is_empty() {
             node.mst.to_string()
         } else {
@@ -2570,8 +2780,8 @@ impl ServeState {
         };
 
         let mut texts_by_jo: BTreeMap<(u32, u16), Vec<String>> = BTreeMap::new();
-        if let Some(norms) = self.norms_by_law.get(node.law_id) {
-            for n in norms {
+        if let Some(norms) = self.norms.get_law(node.law_id)? {
+            for n in norms.iter() {
                 if !n.text.is_empty() {
                     let entry = texts_by_jo.entry((n.jo, n.jo_br)).or_default();
                     if !entry.contains(&n.text) {
@@ -2621,7 +2831,7 @@ impl ServeState {
                 .then_with(|| a.jo_br.cmp(&b.jo_br))
                 .then_with(|| a.ord.cmp(&b.ord))
         });
-        Some(out)
+        Ok(Some(out))
     }
 
     fn plane1_impact_closure(&self, raw_id: &str) -> Vec<String> {
@@ -3548,8 +3758,9 @@ fn handle_request_inner(
                     };
                 }
                 return match state.plane1_articles(&law_id) {
-                    Some(items) => HttpResponse::json(200, &items),
-                    None => HttpResponse::err(404, "not_found", "Plane 1 저장소에 해당 법령 없음"),
+                    Ok(Some(items)) => HttpResponse::json(200, &items),
+                    Ok(None) => HttpResponse::err(404, "not_found", "Plane 1 저장소에 해당 법령 없음"),
+                    Err(e) => HttpResponse::err(500, "norms_read_error", e),
                 };
             }
             [_, "impact"] => {
@@ -3656,7 +3867,7 @@ fn handle_request_inner(
                     "snap_date": snap,
                     "laws_count": state.manifest.laws_count,
                     "articles_count": state.manifest.arts_count,
-                    "ir_units_count": state.norms_by_law.values().map(|v| v.len()).sum::<usize>(),
+                    "ir_units_count": state.norms.total_count(),
                     "csr_edges_count": state.manifest.edges_count,
                     "packfile_ram_mb": 512
                 },
@@ -4455,7 +4666,8 @@ mod tests {
             let f = fs::File::create(root.join("shards/norm-00.jsonl")).unwrap();
             let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
             for i in 0..n_norms {
-                let law = next() % n_laws;
+                // 실코퍼스처럼 한 법령의 규범이 파일 안에서 붙어 나오게 한다(샤드 순서).
+                let law = if n_norms == 0 { 0 } else { i * n_laws / n_norms };
                 let row = json!({
                     "law": format!("law:{law:06}"),
                     "law_name": format!("합성법 {law}"),
@@ -4811,31 +5023,26 @@ mod tests {
     }
 
     /// 벤치 스토어 위치. `/tmp` 가 작은 환경(tmpfs 128MiB 등)이 있어 리포지터리
-    /// `target/` 아래를 쓴다(버전 관리 대상 아님).
-    fn bench_store_dir() -> PathBuf {
+    /// `target/` 아래를 쓴다(버전 관리 대상 아님). 규모별로 다른 디렉터리를 쓴다.
+    fn bench_store_for(laws: usize, refs: usize, norms: usize) -> PathBuf {
         if let Ok(p) = std::env::var("KLAW_BENCH_STORE_DIR") {
             return PathBuf::from(p);
         }
-        let laws = env_usize("KLAW_BENCH_N2_LAWS", 60_000);
-        let refs = env_usize("KLAW_BENCH_N2_REFS", 600_000);
-        let norms = env_usize("KLAW_BENCH_N2_NORMS", 120_000);
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("target")
             .join(format!("bench_store_l{laws}_r{refs}_n{norms}"))
     }
 
-    fn prepare_bench_store(dir: &Path) -> (usize, usize, usize) {
-        let laws = env_usize("KLAW_BENCH_N2_LAWS", 60_000);
-        let refs = env_usize("KLAW_BENCH_N2_REFS", 600_000);
-        let norms = env_usize("KLAW_BENCH_N2_NORMS", 120_000);
+    fn prepare_bench_store(dir: &Path, laws: usize, refs: usize, norms: usize) -> bool {
         let build_out = dir.join("build_out");
-        if !dir.join("CURRENT").is_file() {
-            let _ = fs::remove_dir_all(&build_out);
-            write_synthetic_build_out(&build_out, laws, refs, norms, 0x17);
-            ingest_build_dir(&build_out, dir, Some("2026-12-17")).unwrap();
-            let _ = fs::remove_dir_all(&build_out);
+        if dir.join("CURRENT").is_file() {
+            return false;
         }
-        (laws, refs, norms)
+        let _ = fs::remove_dir_all(&build_out);
+        write_synthetic_build_out(&build_out, laws, refs, norms, 0x17);
+        ingest_build_dir(&build_out, dir, Some("2026-12-17")).unwrap();
+        let _ = fs::remove_dir_all(&build_out);
+        true
     }
 
     /// N2 측정: 같은 스토어를 `owned` 와 `view` 로 열 때의 기동 `VmRSS` 와 콜드 오픈 시간.
@@ -4845,9 +5052,11 @@ mod tests {
     #[test]
     #[ignore = "N2 벤치: cargo test --release --manifest-path db/klaw-serve/Cargo.toml n2_bench -- --ignored --nocapture"]
     fn n2_bench_graph_backing_startup_rss_and_cold_open() {
-        let dir = bench_store_dir();
-        let generated = !dir.join("CURRENT").is_file();
-        let (laws, refs, norms) = prepare_bench_store(&dir);
+        let laws = env_usize("KLAW_BENCH_N2_LAWS", 60_000);
+        let refs = env_usize("KLAW_BENCH_N2_REFS", 600_000);
+        let norms = env_usize("KLAW_BENCH_N2_NORMS", 120_000);
+        let dir = bench_store_for(laws, refs, norms);
+        let generated = prepare_bench_store(&dir, laws, refs, norms);
         let manifest = klaw_store::manifest::load_current_manifest(&dir).unwrap();
         let graph_path = dir.join(&manifest.graph_file);
         let graph_bytes = fs::metadata(&graph_path).map(|m| m.len()).unwrap_or(0);
@@ -4956,7 +5165,9 @@ mod tests {
             // 부모가 띄운 자식이 아니다(테스트 필터에 함께 걸린 경우).
             return;
         };
-        let store = bench_store_dir();
+        let store = std::env::var("KLAW_BENCH_STORE_DIR")
+            .map(PathBuf::from)
+            .expect("KLAW_BENCH_STORE_DIR 가 필요합니다");
         let mode = match mode_env.as_str() {
             "owned" => GraphBackingMode::Owned,
             _ => GraphBackingMode::View,
@@ -5059,6 +5270,470 @@ mod tests {
                 "laws": laws_len,
                 "arts": arts_len,
                 "edges": edges,
+            })
+        );
+    }
+
+    #[test]
+    fn load_norms_rejects_count_mismatch_against_manifest() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_serve_n3_count_{}_{}",
+            std::process::id(),
+            now_unix_secs_f64().to_bits()
+        ));
+        let _cleanup = TempCleanup(dir.clone());
+        fs::create_dir_all(&dir).unwrap();
+        let fname = "norms.v1.jsonl";
+        let line = json!({
+            "norm_key": "00", "law_id": "law:001", "law_name": "시험법", "jo": 1, "jo_br": 0,
+            "para": 1, "item": 0, "rec_kind": "norm", "modality": "OBL",
+            "subj": "관리자", "act": "보존", "text": "본문"
+        });
+        fs::write(dir.join(fname), format!("{line}\n{line}\n")).unwrap();
+        let mut manifest = klaw_store::manifest::load_current_manifest(&dir).ok();
+        assert!(manifest.is_none());
+        // 매니페스트를 손으로 만들어 개수 불일치만 시험한다(SHA 검증 앞단의 방어선).
+        let m = StoreManifest {
+            version: 1,
+            snap_date: "2026-12-17".into(),
+            laws_count: 1,
+            arts_count: 0,
+            edges_count: 0,
+            ext_sentinels_count: 0,
+            graph_file: "klaw.graph".into(),
+            graph_sha256: String::new(),
+            laws_manifest_file: "laws_manifest.jsonl".into(),
+            laws_manifest_sha256: String::new(),
+            provenance_file: None,
+            provenance_sha256: None,
+            units_pack_file: None,
+            units_pack_sha256: None,
+            units_idx_file: None,
+            units_idx_sha256: None,
+            total_units_count: 0,
+            unique_units_count: 0,
+            norms_file: Some(fname.into()),
+            norms_sha256: Some(String::new()),
+            norms_count: 3,
+            norms_search_idx_file: None,
+            norms_search_idx_sha256: None,
+            conflicts_file: None,
+            conflicts_sha256: None,
+            conflicts_count: 0,
+            unit_surfaces_file: None,
+            unit_surfaces_sha256: None,
+            abbreviations_file: None,
+            abbreviations_sha256: None,
+            ingest_fingerprint: None,
+        };
+        for mode in [NormLoadMode::Lazy, NormLoadMode::Eager] {
+            let err = load_norms(&dir, &m, mode, NormCacheLimits::default()).unwrap_err();
+            assert!(err.contains("불일치"), "{mode:?}: {err}");
+        }
+        // 개수가 맞으면 두 모드 모두 열린다.
+        let mut ok = m.clone();
+        ok.norms_count = 2;
+        for mode in [NormLoadMode::Lazy, NormLoadMode::Eager] {
+            let backing = load_norms(&dir, &ok, mode, NormCacheLimits::default()).unwrap();
+            assert_eq!(backing.total_count(), 2);
+            assert_eq!(backing.get_law("law:001").unwrap().unwrap().len(), 2);
+        }
+    }
+
+    /// N3: 같은 스토어에서 규범 지연 적재(`lazy`)와 전량 상주(`eager`)의 조문 응답이 같아야 한다.
+    #[test]
+    fn articles_responses_are_byte_identical_between_lazy_and_eager_norms() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_serve_n3_equiv_{}_{}",
+            std::process::id(),
+            now_unix_secs_f64().to_bits()
+        ));
+        let _cleanup = TempCleanup(dir.clone());
+        write_synthetic_build_out(&dir.join("build"), 30, 200, 900, 0x3a3);
+        let store = dir.join("store");
+        ingest_build_dir(&dir.join("build"), &store, Some("2026-12-17")).unwrap();
+        assert!(klaw_store::manifest::load_current_manifest(&store)
+            .unwrap()
+            .norms_file
+            .is_some());
+
+        let load = |mode: NormLoadMode| {
+            ServeState::load_with_serve_options(
+                &store,
+                None,
+                None,
+                ServeLoadOptions {
+                    norms_mode: Some(mode),
+                    ..ServeLoadOptions::default()
+                },
+            )
+            .unwrap()
+        };
+        let lazy = load(NormLoadMode::Lazy);
+        let eager = load(NormLoadMode::Eager);
+        assert_eq!(lazy.norms.mode(), "lazy");
+        assert_eq!(eager.norms.mode(), "eager");
+        assert_eq!(lazy.norms.total_count(), eager.norms.total_count());
+        assert_eq!(
+            handle_request(&lazy, "GET", "/v1/pipeline/status").body,
+            handle_request(&eager, "GET", "/v1/pipeline/status").body
+        );
+
+        // 지연 적재는 기동 직후 캐시가 비어 있다(전량 상주가 아니다).
+        let lazy_cold = lazy.build_observability().to_json();
+        assert_eq!(lazy_cold["norms"]["mode"], "lazy");
+        assert_eq!(lazy_cold["norms"]["cached_laws"], 0);
+        let eager_cold = eager.build_observability().to_json();
+        assert_eq!(eager_cold["norms"]["mode"], "eager");
+
+        let mut law_ids = Vec::new();
+        for idx in 0..lazy.graph.laws_len() {
+            law_ids.push(lazy.graph.law(idx).unwrap().law_id.to_string());
+        }
+        let mut with_text = 0usize;
+        for lid in &law_ids {
+            let path = format!("/v1/laws/{}/articles", url_encode(lid));
+            let a = handle_request(&lazy, "GET", &path);
+            let b = handle_request(&eager, "GET", &path);
+            assert_eq!(a.status, 200, "{lid} articles 상태: {}", a.status);
+            assert_eq!(a.body, b.body, "{lid} 조문 본문 불일치");
+            if String::from_utf8_lossy(&a.body).contains("보존하여야 한다") {
+                with_text += 1;
+            }
+        }
+        assert!(with_text >= 20, "본문이 있는 법령이 너무 적다: {with_text}");
+
+        let la = lazy.build_observability().to_json();
+        let ea = eager.build_observability().to_json();
+        assert_eq!(la["norms"]["total"], ea["norms"]["total"]);
+        assert_eq!(la["norms"]["mode"], "lazy");
+        assert_eq!(ea["norms"]["mode"], "eager");
+        // 조회 뒤에는 지연 적재도 그 법령들을 캐시에 담는다(상한 안에서).
+        assert!(la["norms"]["cached_laws"].as_u64().unwrap() > 0);
+        assert!(la["norms"]["cache_bytes"].as_u64().unwrap() > 0);
+        assert_eq!(ea["norms"]["cached_laws"], law_ids.len() as u64);
+        let prom = lazy.build_prometheus();
+        assert!(prom.contains("klaw_serve_norms_mode_info{mode=\"lazy\"} 1"));
+        assert!(prom.contains(&format!("klaw_serve_norms_total {}", lazy.norms.total_count())));
+    }
+
+    /// N3: 지연 적재 캐시는 세대 파일에 고정된다. 새 세대를 커밋해도 이전 상태는 이전 값을 준다.
+    #[test]
+    fn lazy_norms_stay_bound_to_their_generation() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_serve_n3_gen_{}_{}",
+            std::process::id(),
+            now_unix_secs_f64().to_bits()
+        ));
+        let _cleanup = TempCleanup(dir.clone());
+        let build = dir.join("build");
+        write_synthetic_build_out(&build, 3, 4, 6, 0x77);
+        let store = dir.join("store");
+        ingest_build_dir(&build, &store, Some("2026-12-17")).unwrap();
+        let gen1 = ServeState::load_with_serve_options(
+            &store,
+            None,
+            None,
+            ServeLoadOptions {
+                norms_mode: Some(NormLoadMode::Lazy),
+                ..ServeLoadOptions::default()
+            },
+        )
+        .unwrap();
+        let gen1_version = gen1.manifest.version;
+
+        // 2세대: 같은 스토어에 본문만 바꿔 다시 적재한다.
+        for law in 0..3 {
+            let shard = build.join("shards/norm-00.jsonl");
+            let mut lines = Vec::new();
+            for i in 0..2 {
+                lines.push(json!({
+                    "law": format!("law:{law:06}"),
+                    "law_name": format!("합성법 {law}"),
+                    "art": ((i + 1) * 1000) as i64,
+                    "para": 1, "item": 0, "sent": 0, "idx": 0,
+                    "mod": "OBL", "subj": "관리자", "act": "보존",
+                    "text": format!("2세대 본문 {law}-{i}")
+                }));
+            }
+            if law == 0 {
+                fs::write(
+                    &shard,
+                    lines.iter().map(|v| format!("{v}\n")).collect::<String>(),
+                )
+                .unwrap();
+            }
+        }
+        ingest_build_dir(&build, &store, Some("2026-12-17")).unwrap();
+        let gen2 = ServeState::load_with_serve_options(
+            &store,
+            None,
+            None,
+            ServeLoadOptions {
+                norms_mode: Some(NormLoadMode::Lazy),
+                ..ServeLoadOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(gen2.manifest.version > gen1_version);
+
+        let lid = gen1.graph.law(0).unwrap().law_id.to_string();
+        let path = format!("/v1/laws/{}/articles", url_encode(&lid));
+        let body1 = String::from_utf8_lossy(&handle_request(&gen1, "GET", &path).body).to_string();
+        let body2 = String::from_utf8_lossy(&handle_request(&gen2, "GET", &path).body).to_string();
+        assert!(
+            body1.contains("보존하여야 한다") && !body1.contains("2세대"),
+            "1세대 상태가 새 세대 값을 준다: {body1}"
+        );
+        // law:000 은 2세대로 바뀌었고 나머지는 그대로다.
+        assert!(body2.contains("2세대"), "2세대 상태가 새 값을 주지 않는다: {body2}");
+    }
+
+    /// N3: 지연 적재에서 규범 파일을 읽지 못하면 빈 본문(무성 성공)이 아니라 500 이어야 한다.
+    #[test]
+    fn lazy_norms_report_read_errors_instead_of_silent_empty_text() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_serve_n3_err_{}_{}",
+            std::process::id(),
+            now_unix_secs_f64().to_bits()
+        ));
+        let _cleanup = TempCleanup(dir.clone());
+        let build = dir.join("build");
+        write_synthetic_build_out(&build, 4, 6, 20, 0x91);
+        let store = dir.join("store");
+        ingest_build_dir(&build, &store, Some("2026-12-17")).unwrap();
+        let manifest = klaw_store::manifest::load_current_manifest(&store).unwrap();
+        let st = ServeState::load_with_serve_options(
+            &store,
+            None,
+            None,
+            ServeLoadOptions {
+                norms_mode: Some(NormLoadMode::Lazy),
+                norms_cache: Some(NormCacheLimits {
+                    max_laws: 1,
+                    max_bytes: 0,
+                }),
+                ..ServeLoadOptions::default()
+            },
+        )
+        .unwrap();
+        let law_ids: Vec<String> = (0..st.graph.laws_len())
+            .map(|i| st.graph.law(i).unwrap().law_id.to_string())
+            .collect();
+        // 0번 법령만 캐시에 올린 뒤 규범 파일을 0바이트로 자른다(열어 둔 핸들이라 삭제로는
+        // 읽기 실패가 드러나지 않는다).
+        let first = format!("/v1/laws/{}/articles", url_encode(&law_ids[0]));
+        assert_eq!(handle_request(&st, "GET", &first).status, 200);
+        let norms_path = store.join(manifest.norms_file.as_ref().unwrap());
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&norms_path)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        // 캐시 적중은 계속 200.
+        assert_eq!(handle_request(&st, "GET", &first).status, 200);
+        // 캐시에 없는 법령은 조용히 빈 본문을 내지 않고 500 이어야 한다.
+        let other = format!("/v1/laws/{}/articles", url_encode(&law_ids[1]));
+        let resp = handle_request(&st, "GET", &other);
+        assert_eq!(resp.status, 500, "규범 읽기 실패가 200 으로 숨었다");
+        let body = String::from_utf8_lossy(&resp.body);
+        assert!(body.contains("norms_read_error"), "{body}");
+    }
+
+    /// N3 측정: 규범 전량 상주(`eager`)와 지연 적재(`lazy`)의 기동 `VmRSS`·조문 첫 조회 p95.
+    #[test]
+    #[ignore = "N3 벤치: cargo test --release --manifest-path db/klaw-serve/Cargo.toml n3_bench -- --ignored --nocapture"]
+    fn n3_bench_norms_lazy_vs_eager_startup_and_articles() {
+        let laws = env_usize("KLAW_BENCH_N3_LAWS", 60_000);
+        let refs = env_usize("KLAW_BENCH_N3_REFS", 200_000);
+        let norms = env_usize("KLAW_BENCH_N3_NORMS", 600_000);
+        let article_laws = env_usize("KLAW_BENCH_ARTICLE_LAWS", 200);
+        let dir = bench_store_for(laws, refs, norms);
+        let generated = prepare_bench_store(&dir, laws, refs, norms);
+        let manifest = klaw_store::manifest::load_current_manifest(&dir).unwrap();
+        let norms_bytes = manifest
+            .norms_file
+            .as_ref()
+            .and_then(|f| fs::metadata(dir.join(f)).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let exe = std::env::current_exe().unwrap();
+        let mut measured: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        for mode in ["eager", "lazy"] {
+            let child = std::process::Command::new(&exe)
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "tests::n3_bench_child_measure_norms",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("KLAW_BENCH_STORE_DIR", &dir)
+                .env("KLAW_BENCH_NORMS_MODE", mode)
+                .env("KLAW_BENCH_ARTICLE_LAWS", article_laws.to_string())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            let stderr = String::from_utf8_lossy(&child.stderr);
+            let out = stdout
+                .lines()
+                .find_map(|l| {
+                    l.split_once("BENCH528_CHILD ")
+                        .and_then(|(_, t)| serde_json::from_str::<serde_json::Value>(t).ok())
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{mode} 자식 측정 출력이 없습니다: status={:?}\nstdout={stdout}\nstderr={stderr}",
+                        child.status
+                    )
+                });
+            assert!(child.status.success(), "{mode} 자식 측정 실패: {}", child.status);
+            measured.insert(mode.to_string(), out);
+        }
+        let eager_rss = measured["eager"]["rss_after_bytes"].as_u64().unwrap_or(0);
+        let lazy_rss = measured["lazy"]["rss_after_bytes"].as_u64().unwrap_or(0);
+        let pct = if eager_rss == 0 {
+            0.0
+        } else {
+            (((eager_rss as f64 - lazy_rss as f64) * 10000.0 / eager_rss as f64).round()) / 100.0
+        };
+        println!(
+            "BENCH528 {}",
+            json!({
+                "bench": "serve_norms_lazy_vs_eager",
+                "laws": manifest.laws_count,
+                "arts": manifest.arts_count,
+                "norms": manifest.norms_count,
+                "norms_bytes": norms_bytes,
+                "article_laws_measured": article_laws,
+                "requested_scale": {"laws": laws, "refs": refs, "norms": norms},
+                "eager": measured["eager"],
+                "lazy": measured["lazy"],
+                "rss_reduction_pct": pct,
+            })
+        );
+        if generated && std::env::var("KLAW_BENCH_KEEP_STORE").ok().as_deref() != Some("1") {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    #[ignore = "N3 벤치 내부: n3_bench_norms_lazy_vs_eager_startup_and_articles 이 새 프로세스에서 호출"]
+    fn n3_bench_child_measure_norms() {
+        let Ok(mode_env) = std::env::var("KLAW_BENCH_NORMS_MODE") else {
+            return;
+        };
+        let store = std::env::var("KLAW_BENCH_STORE_DIR")
+            .map(PathBuf::from)
+            .expect("KLAW_BENCH_STORE_DIR 가 필요합니다");
+        let mode = if mode_env == "eager" {
+            NormLoadMode::Eager
+        } else {
+            NormLoadMode::Lazy
+        };
+        let article_laws = env_usize("KLAW_BENCH_ARTICLE_LAWS", 200);
+        let rss_before = proc_rss_bytes();
+        let started = Instant::now();
+        let state = ServeState::load_with_serve_options(
+            &store,
+            None,
+            None,
+            ServeLoadOptions {
+                norms_mode: Some(mode),
+                norms_cache: Some(NormCacheLimits {
+                    max_laws: 1024,
+                    max_bytes: 256 * 1024 * 1024,
+                }),
+                ..ServeLoadOptions::default()
+            },
+        )
+        .unwrap();
+        let open_us = started.elapsed().as_micros();
+        let rss_after = proc_rss_bytes();
+        let norms_total = state.norms.total_count();
+        let (cache_laws_after_load, cache_bytes_after_load) = state.norms.cached();
+
+        // 기동 비용 분해: 스토어 열기+검증(아티팩트 SHA·역색인) vs 규범 색인/전량 파싱.
+        let t = Instant::now();
+        let (m_probe, _g_probe) =
+            klaw_store::manifest::open_store_backing(&store, GraphBackingMode::View).unwrap();
+        let store_open_us = t.elapsed().as_micros();
+        let norms_path = m_probe
+            .norms_file
+            .as_ref()
+            .map(|f| store.join(f))
+            .unwrap();
+        let t = Instant::now();
+        let scan = klaw_store::norms::NormStore::open(&norms_path, NormCacheLimits::default()).unwrap();
+        let norms_scan_us = t.elapsed().as_micros();
+        assert_eq!(scan.total_count(), norms_total);
+        let t = Instant::now();
+        let all = klaw_store::norms::NormStore::load_all(&norms_path).unwrap();
+        let norms_eager_us = t.elapsed().as_micros();
+        assert_eq!(all.len(), norms_total);
+        drop(all);
+
+        // 법령 i → (i * 7919) % laws 로 흩어 놓아 첫 조회가 캐시 미스가 되게 한다.
+        let n_laws = state.graph.laws_len().max(1);
+        let pick: Vec<String> = (0..article_laws)
+            .map(|i| {
+                let idx = (i.saturating_mul(7919)) % n_laws;
+                state.graph.law(idx).unwrap().law_id.to_string()
+            })
+            .collect();
+        let mut cold_us: Vec<u128> = Vec::with_capacity(pick.len());
+        let mut bytes_total = 0usize;
+        for lid in &pick {
+            let path = format!("/v1/laws/{}/articles", url_encode(lid));
+            let t = Instant::now();
+            let resp = handle_request(&state, "GET", &path);
+            cold_us.push(t.elapsed().as_micros());
+            assert_eq!(resp.status, 200, "articles 실패: {lid}");
+            bytes_total += resp.body.len();
+        }
+        let mut warm_us: Vec<u128> = Vec::with_capacity(pick.len());
+        for lid in &pick {
+            let path = format!("/v1/laws/{}/articles", url_encode(lid));
+            let t = Instant::now();
+            let resp = handle_request(&state, "GET", &path);
+            warm_us.push(t.elapsed().as_micros());
+            assert_eq!(resp.status, 200);
+        }
+        let pct = |v: &mut Vec<u128>, p: usize| -> u128 {
+            v.sort_unstable();
+            if v.is_empty() {
+                return 0;
+            }
+            let rank = ((p as f64 / 100.0) * v.len() as f64).ceil() as usize;
+            v[rank.saturating_sub(1).min(v.len() - 1)]
+        };
+        let cold_p50 = pct(&mut cold_us, 50);
+        let cold_p95 = pct(&mut cold_us, 95);
+        let warm_p50 = pct(&mut warm_us, 50);
+        let warm_p95 = pct(&mut warm_us, 95);
+        let (cache_laws, cache_bytes) = state.norms.cached();
+        println!(
+            "BENCH528_CHILD {}",
+            json!({
+                "mode": state.norms.mode(),
+                "open_us": open_us,
+                "rss_before_bytes": rss_before,
+                "rss_after_bytes": rss_after,
+                "norms_total": norms_total,
+                "store_open_us": store_open_us,
+                "norms_scan_us": norms_scan_us,
+                "norms_eager_parse_us": norms_eager_us,
+                "cache_laws_after_load": cache_laws_after_load,
+                "cache_bytes_after_load": cache_bytes_after_load,
+                "cache_laws": cache_laws,
+                "cache_bytes": cache_bytes,
+                "first_articles_p50_us": cold_p50,
+                "first_articles_p95_us": cold_p95,
+                "warm_articles_p50_us": warm_p50,
+                "warm_articles_p95_us": warm_p95,
+                "articles_bytes_total": bytes_total,
+                "articles_requests": pick.len(),
             })
         );
     }

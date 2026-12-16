@@ -29,4 +29,8 @@ for i in $(seq 1 "$rounds"); do
   log_serve=$(cargo test --manifest-path db/klaw-serve/Cargo.toml --release n2_bench -- \
     --ignored --nocapture --test-threads=1 2>/dev/null)
   echo "$log_serve" | grep -o 'BENCH528 {.*}' || true
+  # 로드맵 N3: 규범 전량 상주(eager) vs 지연 적재(lazy). 규모는 KLAW_BENCH_N3_LAWS/REFS/NORMS.
+  log_norms=$(cargo test --manifest-path db/klaw-serve/Cargo.toml --release n3_bench -- \
+    --ignored --nocapture --test-threads=1 2>/dev/null)
+  echo "$log_norms" | grep -o 'BENCH528 {.*}' || true
 done
