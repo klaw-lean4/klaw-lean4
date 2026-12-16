@@ -254,6 +254,14 @@ struct WrappedHead {
     law: Option<Head>,
 }
 
+pub fn is_kept_law(l: &Law) -> bool {
+    if l.is_context() {
+        return false;
+    }
+    let ln = l.lname();
+    is_national(&ln) || LOCAL.contains(&ln.as_str())
+}
+
 /// 법령 이름과 context 만 먼저 읽어 국세·지방세 법령만 다 읽는다.
 fn read_kept(line: &str) -> Option<Law> {
     let head = match serde_json::from_str::<Head>(line) {
@@ -382,10 +390,15 @@ pub fn main(args: &[String]) {
         let res: Vec<Option<Law>> = win.par_iter().map(|l| read_kept(l)).collect();
         kept.extend(res.into_iter().flatten());
     }
-    let (items, bad, stats) = scan(&kept).unwrap_or_else(|e| {
+    let summary = run_with_kept(&kept, &out, no_lean).unwrap_or_else(|e| {
         eprintln!("ValueError: {}", e.0);
         std::process::exit(2)
     });
+    println!("{}", summary.dumps());
+}
+
+pub fn run_with_kept(kept: &[Law], out: &Path, no_lean: bool) -> Result<J, ValueError> {
+    let (items, bad, stats) = scan(kept)?;
     {
         let mut f = BufWriter::new(File::create(out.join("amend_impact.jsonl")).unwrap());
         for it in &items {
@@ -393,13 +406,12 @@ pub fn main(args: &[String]) {
         }
         f.flush().unwrap();
     }
-    let mods = if no_lean { vec![] } else { emit(&bad, &out) };
-    let summary = J::Obj(vec![
+    let mods = if no_lean { vec![] } else { emit(&bad, out) };
+    Ok(J::Obj(vec![
         ("ais", J::I(items.len() as i64)),
         ("ast", stats),
         ("amods", J::Arr(mods.iter().map(|s| J::s(s)).collect())),
-    ]);
-    println!("{}", summary.dumps());
+    ]))
 }
 
 fn scan(laws: &[Law]) -> Result<(Vec<J>, Vec<LeanBad>, J), ValueError> {
