@@ -605,7 +605,10 @@ fn live_console_run_ids(snap: &JVal, active: &[ActionRun]) -> BTreeSet<u64> {
         // 1차: push 이벤트 등 head_sha가 큐 작업명과 직접 일치하는 실행 우선 연결
         let mut unmatched = Vec::new();
         for (ts, id, sha) in candidates {
-            let short = if sha.len() >= 7 { &sha[..7] } else { sha };
+            let short = match sha.char_indices().nth(7) {
+                Some((idx, _)) => &sha[..idx],
+                None => sha,
+            };
             if remaining > 0 && !short.is_empty() && live_names.iter().any(|n| n.contains(short)) {
                 matched.insert(id);
                 remaining -= 1;
@@ -1548,6 +1551,12 @@ mod tests {
         assert!(act_embed.2.contains("실패: Perform CodeQL Analysis"));
         assert!(act_embed.2.contains("error[E0425]"));
         assert_eq!(act_embed.2.matches("```").count(), 2, "desc={}", act_embed.2);
+
+        // 비ASCII head_sha가 들어와도 바이트 슬라이싱 패닉 없이 렌더링된다
+        let mut non_ascii_actions = actions.clone();
+        non_ascii_actions.active[1].head_sha = "한글커밋해시테스트123".to_string();
+        let v_utf8 = render_view_full(&s, "o/r", 2000.0, &[], 5, 88, Some(&non_ascii_actions));
+        assert!(!v_utf8.is_empty());
     }
 
     #[test]

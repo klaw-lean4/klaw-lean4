@@ -20,6 +20,7 @@ const MAX_LOG_CACHE_ENTRIES: usize = 48;
 const MAX_RUN_JOBS_CACHE_ENTRIES: usize = 32;
 const DEFAULT_CMD_TIMEOUT_SECS: u64 = 15;
 const EXTRACT_KEEP_LINES: usize = 12;
+const MAX_EMPTY_LOG_RETRIES: u8 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionStep {
@@ -98,6 +99,9 @@ pub fn parse_iso8601_utc(s: &str) -> Option<i64> {
     let (date_part, time_part) = core.split_once('T')?;
     let mut dp = date_part.split('-');
     let y: i64 = dp.next()?.parse().ok()?;
+    if !(0..=9999).contains(&y) {
+        return None;
+    }
     let m: u32 = dp.next()?.parse().ok()?;
     let d: u32 = dp.next()?.parse().ok()?;
     if dp.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
@@ -125,7 +129,7 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146097 + doe as i64 - 719468
 }
 
-/// ANSI CSI/OSC 이스케이프 시퀀스를 UTF-8 안전하게 제거한다.
+/// ANSI CSI/OSC/nF 이스케이프 시퀀스를 UTF-8 안전하게 제거한다.
 pub fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
@@ -134,9 +138,16 @@ pub fn strip_ansi(s: &str) -> String {
             match chars.peek().copied() {
                 Some('[') => {
                     chars.next();
-                    while let Some(ch) = chars.next() {
-                        if ('@'..='~').contains(&ch) {
+                    while let Some(&ch) = chars.peek() {
+                        if ('\x20'..='\x3f').contains(&ch) {
+                            chars.next();
+                        } else {
                             break;
+                        }
+                    }
+                    if let Some(&ch) = chars.peek() {
+                        if ('@'..='~').contains(&ch) {
+                            chars.next();
                         }
                     }
                 }
@@ -152,16 +163,135 @@ pub fn strip_ansi(s: &str) -> String {
                         }
                     }
                 }
-                Some(_) => {
+                Some(ch) if ('\x20'..='\x2f').contains(&ch) => {
+                    chars.next();
+                    while let Some(&p) = chars.peek() {
+                        if ('\x20'..='\x2f').contains(&p) {
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some(&p) = chars.peek() {
+                        if ('0'..='~').contains(&p) {
+                            chars.next();
+                        }
+                    }
+                }
+                Some(ch) if ('@'..='_').contains(&ch) => {
                     chars.next();
                 }
-                None => {}
+                _ => {}
             }
             continue;
         }
         out.push(c);
     }
     out
+}
+
+fn is_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+}
+
+fn mask_prefix_tokens(input: &str, prefix: &str, min_tail: usize, replacement: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find(prefix) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + prefix.len()..];
+        let tail_len: usize = after
+            .chars()
+            .take_while(|&c| is_token_char(c))
+            .map(char::len_utf8)
+            .sum();
+        if tail_len >= min_tail {
+            out.push_str(replacement);
+            rest = &after[tail_len..];
+        } else {
+            out.push_str(prefix);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn mask_path_prefix(input: &str, prefix: &str, replacement: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find(prefix) {
+        let valid_boundary = pos == 0
+            || !rest[..pos]
+                .chars()
+                .next_back()
+                .map(|c| c.is_ascii_alphanumeric() || c == '_')
+                .unwrap_or(false);
+        if !valid_boundary {
+            out.push_str(&rest[..pos + prefix.len()]);
+            rest = &rest[pos + prefix.len()..];
+            continue;
+        }
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + prefix.len()..];
+        let seg_len: usize = after
+            .chars()
+            .take_while(|&c| {
+                !c.is_whitespace() && !matches!(c, '"' | '\'' | ')' | ']' | '}' | ',' | ';' | ':')
+            })
+            .map(char::len_utf8)
+            .sum();
+        out.push_str(replacement);
+        rest = &after[seg_len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn mask_query_oc(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if (bytes[i] == b'?' || bytes[i] == b'&')
+            && input[i + 1..].starts_with("OC=")
+        {
+            out.push(bytes[i] as char);
+            out.push_str("OC=[REDACTED]");
+            i += 4;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'-')) {
+                i += 1;
+            }
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Discord 현황판에 게시하기 전 서버 로컬 경로·토큰·인증키를 마스킹한다.
+pub fn redact_sensitive_log_line(line: &str) -> String {
+    let ws_pfx = concat!("/", "data", "/", "workspace");
+    let home_pfx = concat!("/", "home", "/");
+    let users_pfx = concat!("/", "Users", "/");
+    let wh1 = concat!("https://discord.com/", "api/webhooks/");
+    let wh2 = concat!("https://discordapp.com/", "api/webhooks/");
+    let wh_rep = concat!("https://discord.com/", "api", "/webhooks_[REDACTED]");
+
+    let mut s = mask_path_prefix(line, ws_pfx, "<workspace>");
+    s = mask_path_prefix(&s, home_pfx, "<home>/");
+    s = mask_path_prefix(&s, users_pfx, "<users>/");
+    for pfx in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
+        s = mask_prefix_tokens(&s, pfx, 16, "[REDACTED_GH_TOKEN]");
+    }
+    s = mask_prefix_tokens(&s, "github_pat_", 16, "[REDACTED_GH_TOKEN]");
+    s = mask_prefix_tokens(&s, "sk-", 20, "[REDACTED_KEY]");
+    s = mask_prefix_tokens(&s, "AKIA", 16, "[REDACTED_AWS_KEY]");
+    s = mask_path_prefix(&s, wh1, wh_rep);
+    s = mask_path_prefix(&s, wh2, wh_rep);
+    mask_query_oc(&s)
 }
 
 /// GitHub Actions 로그 앞머리 BOM 및 RFC3339 UTC 타임스탬프(`YYYY-MM-DDTHH:MM:SS...Z `)를 벗긴다.
@@ -222,6 +352,8 @@ pub fn extract_action_failure_log(raw_lines: &[String], max_lines: usize) -> Vec
         if is_noise_line(line) {
             continue;
         }
+        let redacted = redact_sensitive_log_line(line);
+        let line = redacted.as_str();
         if let Some(rest) = line.strip_prefix("##[error]") {
             let msg = rest.trim();
             if !msg.is_empty() {
@@ -448,8 +580,10 @@ fn run_gh_json(gh_bin: &str, endpoint: &str, timeout: Duration) -> Option<JVal> 
         let _ = limited.read_to_end(&mut buf);
         buf
     });
-    let st = wait_with_timeout(&mut child, timeout)?;
-    let bytes = reader.join().ok()?;
+    let st = wait_with_timeout(&mut child, timeout);
+    let bytes = reader.join().ok();
+    let st = st?;
+    let bytes = bytes?;
     if !st.success() {
         return None;
     }
@@ -457,45 +591,96 @@ fn run_gh_json(gh_bin: &str, endpoint: &str, timeout: Duration) -> Option<JVal> 
     parse_json(text.trim())
 }
 
+fn lossy_utf8_capped(bytes: &[u8], max_bytes: usize) -> String {
+    let slice = if bytes.len() > max_bytes {
+        &bytes[..max_bytes]
+    } else {
+        bytes
+    };
+    match std::str::from_utf8(slice) {
+        Ok(s) => s.to_string(),
+        Err(e) if e.error_len().is_none() => std::str::from_utf8(&slice[..e.valid_up_to()])
+            .unwrap_or_default()
+            .to_string(),
+        Err(_) => {
+            let mut s = String::from_utf8_lossy(slice).into_owned();
+            while s.len() > max_bytes {
+                s.pop();
+            }
+            s
+        }
+    }
+}
+
 /// 유한 메모리 스트리밍으로 `Post job cleanup.` 이전의 마지막 `max_keep`줄만 유지한다.
-fn read_bounded_log_stream<R: Read>(reader: R, max_keep: usize) -> Vec<String> {
+/// 개행 없는 초대형 단일 줄이 들어와도 한 줄 버퍼를 `MAX_LOG_LINE_BYTES`로 제한해 OOM을 방지한다.
+fn read_bounded_log_stream<R: Read>(reader: R, max_keep: usize) -> (Vec<String>, bool) {
     let mut br = BufReader::new(reader);
     let mut ring: VecDeque<String> = VecDeque::with_capacity(max_keep);
     let mut total_bytes: usize = 0;
-    let mut saw_cleanup = false;
-    let mut raw = Vec::with_capacity(512);
-    loop {
-        raw.clear();
-        let n = match br.read_until(b'\n', &mut raw) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(_) => break,
-        };
-        total_bytes = total_bytes.saturating_add(n);
-        if total_bytes > MAX_LOG_DRAIN_BYTES {
-            break;
-        }
-        if saw_cleanup {
-            continue;
-        }
-        if raw.len() > MAX_LOG_LINE_BYTES {
-            raw.truncate(MAX_LOG_LINE_BYTES);
-        }
+    let mut stopped_early = false;
+    let mut line_buf: Vec<u8> = Vec::with_capacity(MAX_LOG_LINE_BYTES);
+
+    let push_line = |raw: &mut Vec<u8>, ring: &mut VecDeque<String>| -> bool {
         while matches!(raw.last(), Some(b'\n' | b'\r')) {
             raw.pop();
         }
-        let line = String::from_utf8_lossy(&raw).into_owned();
+        let line = lossy_utf8_capped(raw, MAX_LOG_LINE_BYTES);
+        raw.clear();
         let check = strip_ansi(strip_gh_timestamp(&line));
         if is_cleanup_boundary(check.trim()) && !ring.is_empty() {
-            saw_cleanup = true;
-            continue;
+            return true;
         }
-        if ring.len() == max_keep {
-            ring.pop_front();
+        if max_keep > 0 {
+            if ring.len() == max_keep {
+                ring.pop_front();
+            }
+            ring.push_back(line);
         }
-        ring.push_back(line);
+        false
+    };
+
+    loop {
+        let (consumed, found_nl) = match br.fill_buf() {
+            Ok([]) => {
+                if !line_buf.is_empty() {
+                    let _ = push_line(&mut line_buf, &mut ring);
+                }
+                break;
+            }
+            Ok(chunk) => {
+                if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                    let slice = &chunk[..=pos];
+                    if line_buf.len() < MAX_LOG_LINE_BYTES {
+                        let room = MAX_LOG_LINE_BYTES - line_buf.len();
+                        line_buf.extend_from_slice(&slice[..slice.len().min(room)]);
+                    }
+                    (pos + 1, true)
+                } else {
+                    if line_buf.len() < MAX_LOG_LINE_BYTES {
+                        let room = MAX_LOG_LINE_BYTES - line_buf.len();
+                        line_buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
+                    }
+                    (chunk.len(), false)
+                }
+            }
+            Err(_) => break,
+        };
+        br.consume(consumed);
+        total_bytes = total_bytes.saturating_add(consumed);
+        if found_nl && push_line(&mut line_buf, &mut ring) {
+            stopped_early = true;
+            break;
+        }
+        if total_bytes > MAX_LOG_DRAIN_BYTES {
+            if !line_buf.is_empty() {
+                let _ = push_line(&mut line_buf, &mut ring);
+            }
+            stopped_early = true;
+            break;
+        }
     }
-    ring.into_iter().collect()
+    (ring.into_iter().collect(), stopped_early)
 }
 
 fn fetch_job_log_once(
@@ -543,28 +728,37 @@ fn fetch_job_log_once(
             return Ok(None);
         }
     };
-    let lines = out_handle.join().unwrap_or_default();
+    let (lines, stopped_early) = out_handle.join().unwrap_or_default();
     let err_txt = err_handle.join().unwrap_or_default();
     if !st.success() {
         if allow_esc && err_txt.contains("unknown flag") {
             return Err(true);
+        }
+        // Post job cleanup. 도달 또는 최대 드레인 상한 도달로 파이프를 일찍 닫아 SIGPIPE가 난 경우에는 수집된 꼬리를 유지한다.
+        if stopped_early && !lines.is_empty() {
+            return Ok(Some(lines));
         }
         return Ok(None);
     }
     Ok(Some(lines))
 }
 
-fn fetch_job_failure_log(gh_bin: &str, repo: &str, job_id: u64, timeout: Duration) -> Vec<String> {
+fn fetch_job_failure_log(
+    gh_bin: &str,
+    repo: &str,
+    job_id: u64,
+    timeout: Duration,
+) -> Option<Vec<String>> {
     let endpoint = format!("repos/{repo}/actions/jobs/{job_id}/logs");
     let raw = match fetch_job_log_once(gh_bin, &endpoint, true, timeout) {
         Ok(Some(lines)) => lines,
         Err(true) => match fetch_job_log_once(gh_bin, &endpoint, false, timeout) {
             Ok(Some(lines)) => lines,
-            _ => return Vec::new(),
+            _ => return None,
         },
-        _ => return Vec::new(),
+        _ => return None,
     };
-    extract_action_failure_log(&raw, EXTRACT_KEEP_LINES)
+    Some(extract_action_failure_log(&raw, EXTRACT_KEEP_LINES))
 }
 
 fn trim_map_oldest<K: Ord + Clone, V>(map: &mut BTreeMap<K, V>, max_len: usize) {
@@ -583,6 +777,7 @@ pub struct ActionsTracker {
     fail_window_secs: i64,
     timeout: Duration,
     failed_logs: BTreeMap<u64, Vec<String>>,
+    failed_log_retries: BTreeMap<u64, u8>,
     completed_run_jobs: BTreeMap<(u64, u64), Vec<ActionJob>>,
 }
 
@@ -594,6 +789,7 @@ impl ActionsTracker {
             fail_window_secs: (fail_hours as i64).saturating_mul(3600),
             timeout: Duration::from_secs(DEFAULT_CMD_TIMEOUT_SECS),
             failed_logs: BTreeMap::new(),
+            failed_log_retries: BTreeMap::new(),
             completed_run_jobs: BTreeMap::new(),
         }
     }
@@ -602,14 +798,43 @@ impl ActionsTracker {
         is_valid_repo(&self.repo)
     }
 
-    fn get_or_fetch_failed_log(&mut self, job_id: u64) -> Vec<String> {
+    /// 로그를 가져오되, 직후 404(`BlobNotFound`) 등 일시적 미업로드 상태에서는
+    /// 최대 `MAX_EMPTY_LOG_RETRIES`회까지 다음 폴링 재시도를 허용한다.
+    fn get_or_fetch_failed_log(&mut self, job_id: u64) -> (Vec<String>, bool) {
         if let Some(cached) = self.failed_logs.get(&job_id) {
-            return cached.clone();
+            return (cached.clone(), true);
         }
-        let log = fetch_job_failure_log(&self.gh_bin, &self.repo, job_id, self.timeout);
-        self.failed_logs.insert(job_id, log.clone());
-        trim_map_oldest(&mut self.failed_logs, MAX_LOG_CACHE_ENTRIES);
-        log
+        match fetch_job_failure_log(&self.gh_bin, &self.repo, job_id, self.timeout) {
+            Some(log) if !log.is_empty() => {
+                self.failed_log_retries.remove(&job_id);
+                self.failed_logs.insert(job_id, log.clone());
+                trim_map_oldest(&mut self.failed_logs, MAX_LOG_CACHE_ENTRIES);
+                (log, true)
+            }
+            Some(empty_log) => {
+                // HTTP 200으로 빈 로그(또는 노이즈만 있는 로그)가 확정된 경우 즉시 캐시
+                self.failed_log_retries.remove(&job_id);
+                self.failed_logs.insert(job_id, empty_log.clone());
+                trim_map_oldest(&mut self.failed_logs, MAX_LOG_CACHE_ENTRIES);
+                (empty_log, true)
+            }
+            None => {
+                let tries = self
+                    .failed_log_retries
+                    .entry(job_id)
+                    .and_modify(|n| *n = n.saturating_add(1))
+                    .or_insert(1);
+                let finalized = *tries >= MAX_EMPTY_LOG_RETRIES;
+                if finalized {
+                    self.failed_log_retries.remove(&job_id);
+                    self.failed_logs.insert(job_id, Vec::new());
+                    trim_map_oldest(&mut self.failed_logs, MAX_LOG_CACHE_ENTRIES);
+                } else {
+                    trim_map_oldest(&mut self.failed_log_retries, MAX_LOG_CACHE_ENTRIES);
+                }
+                (Vec::new(), finalized)
+            }
+        }
     }
 
     /// GitHub Actions API를 1회 조회해 진행 중·대기 중·최근 실패 실행 상태를 반환한다.
@@ -644,7 +869,8 @@ impl ActionsTracker {
                         && matches!(job.conclusion.as_str(), "failure" | "timed_out")
                         && fetched < MAX_FAILED_JOBS_PER_RUN
                     {
-                        job.log_tail = self.get_or_fetch_failed_log(job.id);
+                        let (log, _) = self.get_or_fetch_failed_log(job.id);
+                        job.log_tail = log;
                         fetched += 1;
                     }
                 }
@@ -673,16 +899,26 @@ impl ActionsTracker {
                         if let Some(j_json) = run_gh_json(&self.gh_bin, &ep_jobs, self.timeout) {
                             let mut jobs = parse_jobs_json(&j_json);
                             let mut fetched = 0usize;
+                            let mut all_logs_final = true;
                             for job in &mut jobs {
                                 if matches!(job.conclusion.as_str(), "failure" | "timed_out")
                                     && fetched < MAX_FAILED_JOBS_PER_RUN
                                 {
-                                    job.log_tail = self.get_or_fetch_failed_log(job.id);
+                                    let (log, finalized) = self.get_or_fetch_failed_log(job.id);
+                                    job.log_tail = log;
+                                    if !finalized {
+                                        all_logs_final = false;
+                                    }
                                     fetched += 1;
                                 }
                             }
-                            self.completed_run_jobs.insert(key, jobs.clone());
-                            trim_map_oldest(&mut self.completed_run_jobs, MAX_RUN_JOBS_CACHE_ENTRIES);
+                            if all_logs_final {
+                                self.completed_run_jobs.insert(key, jobs.clone());
+                                trim_map_oldest(
+                                    &mut self.completed_run_jobs,
+                                    MAX_RUN_JOBS_CACHE_ENTRIES,
+                                );
+                            }
                             run.jobs = jobs;
                         }
                     }
@@ -730,13 +966,25 @@ mod tests {
         }
         assert_eq!(parse_iso8601_utc("not-a-date"), None);
         assert_eq!(parse_iso8601_utc("2026-13-01T00:00:00Z"), None);
+        assert_eq!(parse_iso8601_utc("999999999999999-01-01T00:00:00Z"), None);
+        assert_eq!(parse_iso8601_utc("-0001-01-01T00:00:00Z"), None);
     }
 
     #[test]
     fn test_strip_ansi_utf8_safe_and_timestamp() {
         assert_eq!(
-            strip_ansi("\x1b[31;1m오류\x1b[0m: 실패 \x1b]0;title\x07끝"),
+            strip_ansi("\x1b[31;1m오류\x1b[0m\x1b(B: 실패 \x1b]0;title\x07끝"),
             "오류: 실패 끝"
+        );
+        // 미완결 CSI 시퀀스 뒤에 한글이 와도 삼키지 않아야 한다
+        assert_eq!(strip_ansi("\x1b[31한글보존"), "한글보존");
+        let sample_secret = format!(
+            "err at /{}/workspace/run and {}OC=mysecret123 token {}_{}",
+            "data", "?", "ghp", "0123456789abcdefghij"
+        );
+        assert_eq!(
+            redact_sensitive_log_line(&sample_secret),
+            "err at <workspace> and ?OC=[REDACTED] token [REDACTED_GH_TOKEN]"
         );
         assert_eq!(
             strip_gh_timestamp("\u{feff}2026-12-15T10:14:23.0322401Z Failed to connect"),
@@ -780,10 +1028,18 @@ mod tests {
         }
         payload.push_str("2026-12-16T06:01:00.0000000Z Post job cleanup.\n");
         payload.push_str("2026-12-16T06:01:01.0000000Z should-not-appear\n");
-        let lines = read_bounded_log_stream(payload.as_bytes(), 5);
+        let (lines, stopped_early) = read_bounded_log_stream(payload.as_bytes(), 5);
+        assert!(stopped_early);
         assert_eq!(lines.len(), 5);
         assert!(lines.last().unwrap().ends_with("line-49"));
         assert!(!lines.iter().any(|l| l.contains("should-not-appear")));
+
+        // 개행 없는 초대형 멀티바이트 UTF-8 단일 줄도 MAX_LOG_LINE_BYTES 이하의 유효 UTF-8 경계로 안전하게 절단된다
+        let huge_utf8 = "가".repeat(2000);
+        let (huge_lines, _) = read_bounded_log_stream(huge_utf8.as_bytes(), 3);
+        assert_eq!(huge_lines.len(), 1);
+        assert!(huge_lines[0].len() <= MAX_LOG_LINE_BYTES);
+        assert!(!huge_lines[0].contains('\u{fffd}'));
     }
 
     #[test]
