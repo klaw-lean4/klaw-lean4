@@ -354,6 +354,20 @@ else
   ' "$ord/summary.json" >/dev/null \
     || record_failure "자치법규 문맥 연동 결함 검증 (A/danglingArticle 2건)"
 fi
+ord_snap="$tmp_root/ordin_full_snap"
+mkdir -p "$ord_snap/law/body" "$ord_snap/ordin/body"
+cp tests/samples/sample/*.xml "$ord_snap/law/body/"
+cp tests/samples/sample_ordin/*.xml "$ord_snap/ordin/body/"
+ord_full_0="$tmp_root/ordin_full_0"
+ord_full_2="$tmp_root/ordin_full_2"
+if ! "$KLAW_BUILD" full --snap "$ord_snap" --out "$ord_full_0" --no-docs --no-trty --no-sem --no-lean --ordin-shard-max 0 --jobs "$check_jobs" > "$tmp_root/ordin_full_0.log" 2>&1 \
+  || ! "$KLAW_BUILD" full --snap "$ord_snap" --out "$ord_full_2" --no-docs --no-trty --no-sem --no-lean --ordin-shard-max 2 --jobs "$check_jobs" > "$tmp_root/ordin_full_2.log" 2>&1; then
+  record_failure "자치법규 full 비샤드·2샤드 실행 (#520)"
+else
+  jq -e '.laws == 9 and .roundtrip_checked == 7 and .roundtrip_ok == 7' "$ord_full_0/ordin/summary.json" >/dev/null \
+    && jq -e '.laws == 9 and .roundtrip_checked == 7 and .roundtrip_ok == 7 and (.shards | length) == 2' "$ord_full_2/ordin/summary.json" >/dev/null \
+    || record_failure "자치법규 full 비샤드·2샤드 roundtrip 동치 검증 (#520)"
+fi
 phase_end
 
 phase_start "6bg. kind:id 충돌 법령 분리 (#410)"

@@ -228,13 +228,13 @@ pub fn load_corpus_metrics(out: &Path, name: &str) -> Option<CorpusMetrics> {
         }
         let mut combined = CorpusMetrics {
             laws: rows[0].laws,
-            roundtrip_checked: rows[0].roundtrip_checked,
-            roundtrip_ok: rows[0].roundtrip_ok,
             ..Default::default()
         };
         for r in &rows {
             combined.refs += r.refs;
             combined.refs_ok += r.refs_ok;
+            combined.roundtrip_checked += r.roundtrip_checked;
+            combined.roundtrip_ok += r.roundtrip_ok;
             combined.structural_faults += r.structural_faults;
             combined.delegation_candidates += r.delegation_candidates;
             combined.units += r.units;

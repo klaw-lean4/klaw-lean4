@@ -436,6 +436,8 @@ pub fn note_date(note: &str) -> String {
 fn skeleton(law: &mut Law) {
     law.context = true;
     law.addendum = String::new();
+    law.roundtrip_checked = 0;
+    law.roundtrip_ok = 0;
     for x in law.annexes.iter_mut() {
         x.text = String::new();
     }
@@ -1751,5 +1753,44 @@ mod json_tests {
         </법령>"#;
         let law = super::parse_law_bytes("2.xml", law_xml.as_bytes(), false, None, false).unwrap();
         assert_eq!(law.org, "");
+    }
+
+    #[test]
+    fn context_and_out_of_part_skeleton_reset_roundtrip_counts() {
+        let xml = r#"<법령>
+            <기본정보>
+                <법령ID>001234</법령ID>
+                <법령명_한글>왕복시험법</법령명_한글>
+                <법종구분>법률</법종구분>
+                <시행일자>20250101</시행일자>
+            </기본정보>
+            <조문>
+                <조문단위>
+                    <조문번호>1</조문번호>
+                    <조문여부>조문</조문여부>
+                    <조문내용>제1조(목적) 이 법은 왕복 검사를 시험함을 목적으로 한다.</조문내용>
+                </조문단위>
+                <조문단위>
+                    <조문번호>2</조문번호>
+                    <조문여부>조문</조문여부>
+                    <조문내용>제2조(정의) 이 법에서 사용하는 용어의 뜻은 다음과 같다.</조문내용>
+                </조문단위>
+            </조문>
+        </법령>"#;
+        let full = super::parse_law_bytes("001234.xml", xml.as_bytes(), false, None, false).unwrap();
+        assert!(!full.context);
+        assert_eq!(full.roundtrip_checked, 2);
+        assert_eq!(full.roundtrip_ok, 2);
+
+        let ctx = super::parse_law_bytes("001234.xml", xml.as_bytes(), true, None, false).unwrap();
+        assert!(ctx.context);
+        assert_eq!(ctx.roundtrip_checked, 0);
+        assert_eq!(ctx.roundtrip_ok, 0);
+
+        let p0 = super::parse_law_bytes("001234.xml", xml.as_bytes(), false, Some((0, 2)), false).unwrap();
+        let p1 = super::parse_law_bytes("001234.xml", xml.as_bytes(), false, Some((1, 2)), false).unwrap();
+        assert_ne!(p0.context, p1.context);
+        assert_eq!(p0.roundtrip_checked + p1.roundtrip_checked, 2);
+        assert_eq!(p0.roundtrip_ok + p1.roundtrip_ok, 2);
     }
 }

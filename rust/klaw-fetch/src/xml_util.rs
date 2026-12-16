@@ -9,6 +9,8 @@ use url::Url;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CatalogItem {
     pub serial: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub body_id: Option<String>,
     pub law_id: String,
     pub name: String,
     pub kind: String,
@@ -179,24 +181,55 @@ fn first_nonempty(fields: &HashMap<String, String>, tags: &[&str]) -> String {
     String::new()
 }
 
-fn compute_serial(fields: &HashMap<String, String>, spec: SerialSpec) -> String {
+fn sanitize_serial_part(s: &str) -> String {
+    s.trim()
+        .chars()
+        .filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .collect()
+}
+
+fn compute_serial_and_body_id(
+    fields: &HashMap<String, String>,
+    spec: SerialSpec,
+) -> (String, Option<String>) {
     match spec {
-        SerialSpec::Tag(t) => fields.get(t).map(|s| s.trim().to_string()).unwrap_or_default(),
+        SerialSpec::Tag(t) => (
+            fields.get(t).map(|s| s.trim().to_string()).unwrap_or_default(),
+            None,
+        ),
+        SerialSpec::TagWithEff { tag, eff_tag } => {
+            let primary = fields.get(tag).map(|s| s.trim()).unwrap_or("");
+            if primary.is_empty() {
+                return (String::new(), None);
+            }
+            let eff = fields
+                .get(eff_tag)
+                .map(|s| sanitize_serial_part(s))
+                .unwrap_or_default();
+            if eff.is_empty() {
+                (primary.to_string(), None)
+            } else {
+                (format!("{primary}_{eff}"), Some(primary.to_string()))
+            }
+        }
         SerialSpec::Composite(tags) => {
             let mut parts = Vec::with_capacity(tags.len());
             for &t in tags {
                 let v = fields.get(t).map(|s| s.trim()).unwrap_or("");
                 if v.is_empty() {
-                    return String::new();
+                    return (String::new(), None);
                 }
                 parts.push(v);
             }
-            parts.join("_")
+            (parts.join("_"), None)
         }
-        SerialSpec::UrlParam { tag, param } => fields
-            .get(tag)
-            .and_then(|u| extract_url_param(u, param))
-            .unwrap_or_default(),
+        SerialSpec::UrlParam { tag, param } => (
+            fields
+                .get(tag)
+                .and_then(|u| extract_url_param(u, param))
+                .unwrap_or_default(),
+            None,
+        ),
     }
 }
 
@@ -281,7 +314,8 @@ pub fn parse_list_page(bytes: &[u8], spec: &TargetSpec) -> Result<(Option<usize>
                         current_fields.insert(f, active_text.trim().to_string());
                     }
                 } else if in_item && depth == item_depth {
-                    let serial = compute_serial(&current_fields, spec.serial_spec);
+                    let (serial, body_id) =
+                        compute_serial_and_body_id(&current_fields, spec.serial_spec);
                     if !serial.is_empty() {
                         let raw_id = first_nonempty(&current_fields, spec.id_tags);
                         let law_id = if raw_id.is_empty() { serial.clone() } else { raw_id };
@@ -301,6 +335,7 @@ pub fn parse_list_page(bytes: &[u8], spec: &TargetSpec) -> Result<(Option<usize>
                         };
                         items.push(CatalogItem {
                             serial,
+                            body_id,
                             law_id,
                             name,
                             kind,
@@ -496,5 +531,49 @@ mod tests {
             extract_url_param("MST=98765&target=law", "MST").as_deref(),
             Some("98765")
         );
+    }
+
+    #[test]
+    fn parses_eflaw_multiple_efyd_editions_for_same_mst() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<LawSearch>
+  <totalCnt>3</totalCnt>
+  <law>
+    <법령일련번호>555</법령일련번호>
+    <법령ID>001234</법령ID>
+    <법령명한글>단계시행법</법령명한글>
+    <법령구분명>법률</법령구분명>
+    <시행일자>20260701</시행일자>
+  </law>
+  <law>
+    <법령일련번호>555</법령일련번호>
+    <법령ID>001234</법령ID>
+    <법령명한글>단계시행법</법령명한글>
+    <법령구분명>법률</법령구분명>
+    <시행일자>20270101</시행일자>
+  </law>
+  <law>
+    <법령일련번호>556</법령일련번호>
+    <법령ID>001235</법령ID>
+    <법령명한글>시행일미상법</법령명한글>
+    <법령구분명>법률</법령구분명>
+    <시행일자></시행일자>
+  </law>
+</LawSearch>"#;
+        for target in ["eflaw_current", "eflaw_upcoming", "eflaw_history"] {
+            let spec = find_target(target).unwrap();
+            let (total, items) = parse_list_page(xml.as_bytes(), spec).unwrap();
+            assert_eq!(total, Some(3));
+            let deduped = dedup_items(items);
+            assert_eq!(deduped.len(), 3, "{target} must keep both efYd editions");
+            assert_eq!(deduped[0].serial, "555_20260701");
+            assert_eq!(deduped[0].body_id.as_deref(), Some("555"));
+            assert_eq!(deduped[0].eff, "20260701");
+            assert_eq!(deduped[1].serial, "555_20270101");
+            assert_eq!(deduped[1].body_id.as_deref(), Some("555"));
+            assert_eq!(deduped[1].eff, "20270101");
+            assert_eq!(deduped[2].serial, "556");
+            assert_eq!(deduped[2].body_id, None);
+        }
     }
 }
