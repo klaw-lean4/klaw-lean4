@@ -5,7 +5,6 @@ import {
   FileSearch,
   GitFork,
   MessageSquarePlus,
-  Scale,
   Search,
   ShieldAlert,
 } from "lucide-react";
@@ -24,12 +23,19 @@ import type {
   ReviewDecision,
   VerifyFinding,
 } from "../types";
+import { HelpHint } from "./HelpHint";
 
 const GRADE_STYLE: Record<string, string> = {
-  A: "bg-rose-500/15 text-rose-300 border-rose-500/30",
-  B: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
-  C: "bg-amber-500/15 text-amber-300 border-amber-500/30",
-  M: "bg-sky-500/15 text-sky-300 border-sky-500/30",
+  A: "border-destructive/35 bg-destructive/10 text-destructive",
+  B: "border-signal-ok/35 bg-signal-ok/10 text-signal-ok",
+  C: "border-signal-warn/35 bg-signal-warn/10 text-signal-warn",
+  M: "border-border bg-secondary text-foreground",
+};
+
+const VERDICT_LABEL: Record<ReviewDecision["verdict"], string> = {
+  confirmed: "확인됨 (Confirmed)",
+  false_positive: "오탐 (False Positive)",
+  needs_discussion: "추가 논의 필요",
 };
 
 export function LawFocusView() {
@@ -42,7 +48,6 @@ export function LawFocusView() {
   const [impact, setImpact] = useState<ImpactClosureResponse | null>(null);
   const [findings, setFindings] = useState<VerifyFinding[]>([]);
   const [reviews, setReviews] = useState<ReviewDecision[]>([]);
-  const [selectedFindingId, setSelectedFindingId] = useState<string>("");
   const [verdict, setVerdict] = useState<ReviewDecision["verdict"]>("confirmed");
   const [note, setNote] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -50,9 +55,10 @@ export function LawFocusView() {
   useEffect(() => {
     void searchLaws(query, kind).then((rows) => {
       setLaws(rows);
-      if (!selected && rows.length > 0) {
-        setSelected(rows[0]);
-      }
+      setSelected((prev) => {
+        if (prev && rows.some((r) => r.law_id === prev.law_id)) return prev;
+        return rows.length > 0 ? rows[0] : null;
+      });
     });
   }, [query, kind]);
 
@@ -68,7 +74,6 @@ export function LawFocusView() {
       setArticles(arts);
       setImpact(imp);
       setFindings(fnds);
-      setSelectedFindingId(fnds[0]?.id !== undefined ? String(fnds[0].id) : "");
       setReviews(revs);
     });
   }, [selected, asOf]);
@@ -80,7 +85,7 @@ export function LawFocusView() {
     try {
       const saved = await submitReview({
         law_id: selected.law_id,
-        finding_id: selectedFindingId || undefined,
+        finding_id: findings[0]?.id ? String(findings[0].id) : undefined,
         verdict,
         note: note.trim(),
         reviewer: "local-reviewer",
@@ -93,48 +98,60 @@ export function LawFocusView() {
   }
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
       {/* Left: Search & Statute List */}
-      <div className="lg:col-span-4 space-y-3">
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
-          <div className="flex items-center gap-2 text-sm font-semibold text-slate-200">
-            <Search className="w-4 h-4 text-indigo-400" />
-            특정 법률 중점 검색
+      <aside className="lg:col-span-4 space-y-3 min-w-0">
+        <div className="rounded-2xl border border-border bg-card p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+              <Search className="size-4 text-primary shrink-0" />
+              <span>특정 법률 중점 검색</span>
+            </h2>
+            <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+              {laws.length}건
+            </span>
           </div>
+
           <input
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="법령명, law_id (예: law:001872), 위계..."
-            className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+            className="w-full rounded-lg border border-input bg-background px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
           />
-          <div className="flex gap-2">
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <select
               value={kind}
               onChange={(e) => setKind(e.target.value)}
-              className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200"
+              aria-label="법령 위계 필터"
+              className="min-w-0 rounded-lg border border-input bg-background px-2.5 py-1.5 text-xs text-foreground focus:border-primary focus:outline-none truncate"
             >
               <option value="all">전체 위계</option>
               <option value="law">법령 (법률·시행령·부령)</option>
               <option value="admrul">행정규칙</option>
               <option value="ordin">자치법규</option>
             </select>
-            <div className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5">
-              <Clock className="w-3.5 h-3.5 text-slate-400" />
-              <input
-                type="date"
-                value={asOf}
-                onChange={(e) => setAsOf(e.target.value)}
-                title="시점 질의 기준일 (as_of)"
-                className="bg-transparent text-xs text-slate-200 focus:outline-none"
-              />
+
+            <div className="flex items-center justify-between gap-1.5 rounded-lg border border-input bg-background px-2.5 py-1.5 min-w-0">
+              <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                <Clock className="size-3.5 text-muted-foreground shrink-0" />
+                <input
+                  type="date"
+                  value={asOf}
+                  onChange={(e) => setAsOf(e.target.value)}
+                  aria-label="시점 질의 기준일"
+                  className="w-full min-w-0 bg-transparent text-xs font-mono tabular-nums text-foreground focus:outline-none"
+                />
+              </div>
+              <HelpHint text="기준일(as_of)을 지정하면 Plane 2 PG17 시점 질의로 전환됩니다. 비워두면 Plane 1 CSR을 조회합니다." />
             </div>
           </div>
         </div>
 
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 divide-y divide-slate-800/80 max-h-[560px] overflow-y-auto">
+        <div className="rounded-2xl border border-border bg-card divide-y divide-border/70 max-h-[580px] overflow-y-auto">
           {laws.length === 0 ? (
-            <div className="p-6 text-center text-xs text-slate-500">
+            <div className="p-6 text-center text-xs text-muted-foreground">
               검색 조건에 맞는 법령이 없습니다.
             </div>
           ) : (
@@ -143,21 +160,27 @@ export function LawFocusView() {
               return (
                 <button
                   key={law.law_id}
+                  type="button"
                   onClick={() => setSelected(law)}
-                  className={`w-full text-left p-3.5 transition-colors ${
-                    active ? "bg-indigo-500/15 border-l-2 border-indigo-400" : "hover:bg-slate-800/50"
-                  }`}
+                  className={
+                    "w-full min-w-0 overflow-hidden text-left p-3.5 transition-colors " +
+                    (active
+                      ? "bg-primary/10 ring-1 ring-inset ring-primary/35"
+                      : "hover:bg-secondary/70")
+                  }
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-mono text-indigo-300">{law.law_id}</span>
-                    <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
+                  <div className="flex items-center justify-between gap-2 min-w-0">
+                    <span className="text-[11px] font-mono font-medium text-primary truncate">
+                      {law.law_id}
+                    </span>
+                    <span className="shrink-0 max-w-[110px] truncate rounded-md border border-border bg-secondary px-1.5 py-0.5 text-[10px] font-medium text-secondary-foreground">
                       {law.level}
                     </span>
                   </div>
-                  <div className="mt-1 text-sm font-medium text-slate-100 line-clamp-2">
+                  <div className="mt-1 text-sm font-medium text-foreground line-clamp-2">
                     {law.name}
                   </div>
-                  <div className="mt-1 text-[11px] text-slate-400">
+                  <div className="mt-1 text-[11px] font-mono tabular-nums text-muted-foreground truncate">
                     시행 {law.effective} · {law.mst}
                   </div>
                 </button>
@@ -165,40 +188,46 @@ export function LawFocusView() {
             })
           )}
         </div>
-      </div>
+      </aside>
 
       {/* Right: Statute Deep-Dive & Review */}
-      <div className="lg:col-span-8 space-y-4">
+      <section className="lg:col-span-8 space-y-4 min-w-0">
         {!selected ? (
-          <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-10 text-center text-sm text-slate-400">
-            왼쪽 목록에서 검토할 법령을 선택하세요.
+          <div className="rounded-2xl border border-border bg-card p-10 text-center text-sm text-muted-foreground">
+            좌측 목록에서 법령을 선택하세요.
           </div>
         ) : (
           <>
-            {/* Header Card */}
-            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-5">
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <Scale className="w-4 h-4 text-indigo-400" />
-                    <span className="text-xs font-mono text-indigo-300">{selected.law_id}</span>
-                    <span className="rounded-full bg-slate-800 px-2 py-0.5 text-xs text-slate-300">
+            {/* Recessed OLED Statute Header & Impact Closure */}
+            <div className="nr-obsidian-stage rounded-3xl border border-oled-border p-5 sm:p-6 text-oled-foreground space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-4">
+                <div className="space-y-1.5 min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="rounded-md border border-primary/40 bg-primary/15 px-2 py-0.5 text-[11px] font-mono font-medium text-primary">
+                      {selected.law_id}
+                    </span>
+                    <span className="rounded-md border border-oled-border bg-oled-elevated px-2 py-0.5 text-[11px] text-oled-muted">
                       {selected.level}
                     </span>
+                    <span className="font-mono text-[11px] tabular-nums text-oled-muted">
+                      {selected.mst}
+                    </span>
                   </div>
-                  <h2 className="mt-1.5 text-lg font-bold text-slate-50">{selected.name}</h2>
-                  <p className="mt-1 text-xs text-slate-400">
-                    판본 {selected.mst} · 공포 {selected.promulgated ?? "—"} · 시행 {selected.effective} · 유효구간{" "}
-                    <span className="font-mono text-slate-300">{selected.valid}</span>
+                  <h1 className="font-display text-lg sm:text-xl font-semibold tracking-tight text-oled-foreground">
+                    {selected.name}
+                  </h1>
+                  <p className="text-xs font-mono tabular-nums text-oled-muted">
+                    시행 {selected.effective} · 유효기간 {selected.valid}
                   </p>
                 </div>
+
                 {impact && (
-                  <div className="rounded-lg border border-slate-800 bg-slate-950/80 px-3 py-2 text-right">
-                    <div className="text-[11px] text-slate-400 flex items-center justify-end gap-1">
-                      <GitFork className="w-3.5 h-3.5 text-cyan-400" />
+                  <div className="rounded-2xl border border-oled-border bg-oled-elevated px-4 py-2.5 text-right shrink-0">
+                    <div className="text-[10px] font-mono uppercase tracking-wider text-oled-muted flex items-center justify-end gap-1.5">
+                      <GitFork className="size-3 text-primary" />
                       {impact.plane === "plane1_csr" ? "Plane 1 CSR" : "Plane 2 PG17"}
                     </div>
-                    <div className="text-sm font-semibold text-cyan-300">
+                    <div className="mt-0.5 text-base font-mono font-semibold tabular-nums text-oled-foreground">
                       피인용 영향 {impact.impacted_law_ids.length}건
                     </div>
                   </div>
@@ -206,12 +235,12 @@ export function LawFocusView() {
               </div>
 
               {impact && impact.impacted_law_ids.length > 0 && (
-                <div className="mt-3 flex flex-wrap items-center gap-1.5 pt-3 border-t border-slate-800/80">
-                  <span className="text-xs text-slate-400 mr-1">역방향 영향 법령:</span>
+                <div className="flex flex-wrap items-center gap-1.5 pt-3 border-t border-oled-border">
+                  <span className="text-[11px] text-oled-muted mr-1">영향 법령:</span>
                   {impact.impacted_law_ids.map((id) => (
                     <span
                       key={id}
-                      className="rounded border border-cyan-500/25 bg-cyan-500/10 px-2 py-0.5 text-[11px] font-mono text-cyan-300"
+                      className="rounded-md border border-oled-border bg-oled-elevated px-2 py-0.5 text-[11px] font-mono text-oled-foreground max-w-full truncate"
                     >
                       {id}
                     </span>
@@ -220,77 +249,49 @@ export function LawFocusView() {
               )}
             </div>
 
-            {/* Findings for this Statute */}
-            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
-              <div className="flex items-center justify-between">
-                <h3 className="text-sm font-semibold text-slate-200 flex items-center gap-2">
-                  <ShieldAlert className="w-4 h-4 text-amber-400" />
-                  검증 발견 및 Lean 4 증명 상태 ({findings.length}건)
+            {/* Findings & Lean 4 Proof Status */}
+            <div className="rounded-2xl border border-border bg-card p-4 sm:p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold text-foreground flex items-center gap-2">
+                  <ShieldAlert className="size-4 text-primary shrink-0" />
+                  <span>검증 발견 및 Lean 4 증명 상태</span>
                 </h3>
+                <span className="font-mono text-xs tabular-nums text-muted-foreground">
+                  {findings.length}건
+                </span>
               </div>
-              {findings.length === 0 ? (
-                <p className="text-xs text-slate-500">이 법령에 등록된 등급 발견이 없습니다.</p>
-              ) : (
-                <div className="space-y-2.5">
-                  {findings.map((f) => {
-                    const fid = String(f.id);
-                    const isTarget = selectedFindingId === fid;
-                    return (
-                      <div
-                        key={fid}
-                        onClick={() => setSelectedFindingId(fid)}
-                        className={`rounded-lg border p-3.5 space-y-1.5 cursor-pointer transition-colors ${
-                          isTarget
-                            ? "border-indigo-500/60 bg-indigo-950/30"
-                            : "border-slate-800 bg-slate-950/70 hover:border-slate-700"
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-2">
-                            <span
-                              className={`rounded border px-2 py-0.5 text-[11px] font-semibold ${
-                                GRADE_STYLE[f.grade] ?? ""
-                              }`}
-                            >
-                              등급 {f.grade} · {f.finding_kind}
-                            </span>
-                            {f.verdict && (
-                              <span className="text-[11px] text-emerald-400">{f.verdict}</span>
-                            )}
-                          </div>
-                          <span className="text-[11px] font-mono text-slate-400">{f.lean_theorem}</span>
-                        </div>
-                        <p className="text-xs text-slate-200 leading-relaxed">{f.summary}</p>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
 
-            {/* Articles */}
-            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
-              <h3 className="text-sm font-semibold text-slate-200 flex items-center gap-2">
-                <FileSearch className="w-4 h-4 text-indigo-400" />
-                조문 원문 ({articles.length}건)
-              </h3>
-              {articles.length === 0 ? (
-                <p className="text-xs text-slate-500">표시할 조문 데이터가 없습니다.</p>
+              {findings.length === 0 ? (
+                <div className="rounded-xl border border-border bg-secondary/40 p-4 text-xs text-muted-foreground">
+                  이 법령에 대한 미해결 검증 발견이 없습니다.
+                </div>
               ) : (
                 <div className="space-y-2.5">
-                  {articles.map((art) => (
+                  {findings.map((f) => (
                     <div
-                      key={`${art.part}-${art.jo}-${art.jo_br}-${art.ord}`}
-                      className="rounded-lg border border-slate-800 bg-slate-950/70 p-3.5"
+                      key={String(f.id)}
+                      className="rounded-xl border border-border bg-background/70 p-3.5 space-y-2 min-w-0 overflow-hidden"
                     >
-                      <div className="flex items-center justify-between text-xs font-semibold text-indigo-300">
-                        <span>{art.title}</span>
-                        <span className="font-mono text-[11px] text-slate-500">
-                          {art.part} · ord={art.ord}
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className={
+                              "rounded-md border px-2 py-0.5 text-[11px] font-semibold shrink-0 " +
+                              (GRADE_STYLE[f.grade] ?? "border-border bg-secondary text-foreground")
+                            }
+                          >
+                            등급 {f.grade}
+                          </span>
+                          <span className="text-xs font-mono text-muted-foreground truncate">
+                            {f.finding_kind}
+                          </span>
+                        </div>
+                        <span className="text-[11px] font-mono text-signal-ok truncate max-w-[260px]">
+                          {f.lean_theorem}
                         </span>
                       </div>
-                      <p className="mt-1.5 text-xs text-slate-200 leading-relaxed whitespace-pre-wrap">
-                        {art.text}
+                      <p className="text-xs text-foreground/90 leading-relaxed max-w-[75ch]">
+                        {f.summary}
                       </p>
                     </div>
                   ))}
@@ -298,67 +299,85 @@ export function LawFocusView() {
               )}
             </div>
 
-            {/* Review Workflow */}
-            <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3">
-              <h3 className="text-sm font-semibold text-slate-200 flex items-center gap-2">
-                <MessageSquarePlus className="w-4 h-4 text-emerald-400" />
-                원문 대조 검토 의견 남기기
+            {/* Articles */}
+            <div className="rounded-2xl border border-border bg-card p-4 sm:p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold text-foreground flex items-center gap-2">
+                  <FileSearch className="size-4 text-primary shrink-0" />
+                  <span>조문 원문</span>
+                </h3>
+                <span className="font-mono text-xs tabular-nums text-muted-foreground">
+                  {articles.length}건
+                </span>
+              </div>
+
+              {articles.length === 0 ? (
+                <div className="rounded-xl border border-border bg-secondary/40 p-4 text-xs text-muted-foreground">
+                  조문 데이터가 로드되지 않았습니다.
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {articles.map((a, idx) => (
+                    <div
+                      key={a.mst + "-" + a.jo + "-" + a.jo_br + "-" + a.ord + "-" + idx}
+                      className="rounded-xl border border-border bg-background/70 p-3.5 space-y-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-foreground tabular-nums">
+                          제{a.jo}조{a.jo_br ? "의" + a.jo_br : ""} {a.title}
+                        </span>
+                        <span className="text-[11px] font-mono text-muted-foreground shrink-0">
+                          {a.part}
+                        </span>
+                      </div>
+                      <p className="text-xs text-foreground/85 leading-relaxed whitespace-pre-wrap max-w-[75ch]">
+                        {a.text}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Review Submission */}
+            <div className="rounded-2xl border border-border bg-card p-4 sm:p-5 space-y-3">
+              <h3 className="text-sm font-semibold text-foreground flex items-center gap-2">
+                <MessageSquarePlus className="size-4 text-primary shrink-0" />
+                <span>검토 의견 기록</span>
               </h3>
-              <form onSubmit={handleReviewSubmit} className="space-y-2.5">
-                {findings.length > 0 && (
-                  <div className="flex items-center gap-2 text-xs">
-                    <label className="text-slate-400 shrink-0">대상 발견:</label>
-                    <select
-                      value={selectedFindingId}
-                      onChange={(e) => setSelectedFindingId(e.target.value)}
-                      className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200"
-                    >
-                      <option value="">법령 전체 (특정 발견 미지정)</option>
-                      {findings.map((f) => {
-                        const fid = String(f.id);
-                        return (
-                          <option key={fid} value={fid}>
-                            [{f.grade}] {f.finding_kind} — {fid}
-                          </option>
-                        );
-                      })}
-                    </select>
-                  </div>
-                )}
-                <div className="flex flex-wrap gap-2">
-                  {(
-                    [
-                      ["confirmed", "확인 (사실 일치)"],
-                      ["false_positive", "오탐 (회귀 테스트 후보)"],
-                      ["needs_discussion", "보류 (추가 검토)"],
-                    ] as const
-                  ).map(([val, label]) => (
+
+              <form onSubmit={handleReviewSubmit} className="space-y-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  {(["confirmed", "false_positive", "needs_discussion"] as const).map((v) => (
                     <button
+                      key={v}
                       type="button"
-                      key={val}
-                      onClick={() => setVerdict(val)}
-                      className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
-                        verdict === val
-                          ? "border-indigo-400 bg-indigo-500/20 text-indigo-200"
-                          : "border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200"
-                      }`}
+                      onClick={() => setVerdict(v)}
+                      className={
+                        "rounded-full px-3 py-1 text-xs font-medium border transition-colors " +
+                        (verdict === v
+                          ? "border-primary bg-primary text-primary-foreground"
+                          : "border-border bg-background text-muted-foreground hover:text-foreground")
+                      }
                     >
-                      {label}
+                      {VERDICT_LABEL[v]}
                     </button>
                   ))}
                 </div>
+
                 <textarea
                   rows={2}
                   value={note}
                   onChange={(e) => setNote(e.target.value)}
-                  placeholder="조문 번호와 원문 대조 근거를 적어주세요 (판정이나 가치 판단 대신 사실 기술)..."
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+                  placeholder="검토 근거, 조문 해석 메모, 후속 조치 사항을 입력하세요..."
+                  className="w-full rounded-xl border border-input bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none"
                 />
+
                 <div className="flex justify-end">
                   <button
                     type="submit"
                     disabled={submitting || !note.trim()}
-                    className="rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 px-4 py-1.5 text-xs font-semibold text-white"
+                    className="rounded-full bg-primary hover:opacity-90 disabled:opacity-40 px-4 py-1.5 text-xs font-semibold text-primary-foreground"
                   >
                     {submitting ? "저장 중..." : "검토 기록 저장"}
                   </button>
@@ -366,21 +385,21 @@ export function LawFocusView() {
               </form>
 
               {reviews.length > 0 && (
-                <div className="pt-2 border-t border-slate-800 space-y-2">
+                <div className="pt-3 border-t border-border space-y-2">
                   {reviews.map((r) => (
                     <div
                       key={r.id}
-                      className="flex items-start gap-2 text-xs text-slate-300 bg-slate-950/60 rounded-lg p-2.5 border border-slate-800/70"
+                      className="flex items-start gap-2.5 text-xs bg-background/70 rounded-xl p-3 border border-border"
                     >
-                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
-                      <div className="flex-1">
-                        <div className="flex items-center justify-between text-[11px] text-slate-400">
-                          <span className="font-semibold text-slate-200">
-                            {r.verdict} · {r.reviewer}
+                      <CheckCircle2 className="size-3.5 text-signal-ok shrink-0 mt-0.5" />
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                          <span className="font-semibold text-foreground truncate">
+                            {VERDICT_LABEL[r.verdict] ?? r.verdict} · {r.reviewer}
                           </span>
-                          <span>{r.created_at}</span>
+                          <span className="font-mono tabular-nums shrink-0">{r.created_at}</span>
                         </div>
-                        <p className="mt-0.5 text-slate-300">{r.note}</p>
+                        <p className="mt-1 text-foreground/85 leading-relaxed">{r.note}</p>
                       </div>
                     </div>
                   ))}
@@ -389,7 +408,7 @@ export function LawFocusView() {
             </div>
           </>
         )}
-      </div>
+      </section>
     </div>
   );
 }
