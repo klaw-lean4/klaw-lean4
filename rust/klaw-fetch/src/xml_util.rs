@@ -705,6 +705,7 @@ fn compute_serial_and_body_id(
 
 /// Parses a single `lawSearch.do` list page XML into `(total_count, items)`.
 /// Uses streaming `quick-xml` events so raw XML bytes can be dropped immediately.
+#[allow(dead_code)]
 pub fn parse_list_page(bytes: &[u8], spec: &TargetSpec) -> Result<(Option<usize>, Vec<CatalogItem>)> {
     let (total_cnt, _page_no, items) = parse_list_page_with_meta(bytes, spec)?;
     Ok((total_cnt, items))
