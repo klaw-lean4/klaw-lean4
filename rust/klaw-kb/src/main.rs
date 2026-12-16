@@ -128,16 +128,42 @@ fn cmd_fetch(opts: &BTreeMap<String, String>, flags: &[String]) -> Result<(), St
                 continue;
             }
             let res: Result<usize, String> = match target.as_str() {
-                "lstrmAI" => client.fetch_lstrm_ai(q, 1, 50).and_then(|(items, _)| {
-                    let n = items.len();
-                    store.append_jsonl("lstrm_ai.jsonl", &items)?;
-                    Ok(n)
-                }),
-                "dlytrm" => client.fetch_dlytrm(q, 1, 50).and_then(|(items, _)| {
-                    let n = items.len();
-                    store.append_jsonl("dlytrm.jsonl", &items)?;
-                    Ok(n)
-                }),
+                "lstrmAI" => (|| -> Result<usize, String> {
+                    const DISPLAY: u32 = 50;
+                    let mut page: u32 = 1;
+                    let mut fetched = 0usize;
+                    loop {
+                        let (items, total) = client.fetch_lstrm_ai(q, page, DISPLAY)?;
+                        let n = items.len();
+                        if n > 0 {
+                            store.append_jsonl("lstrm_ai.jsonl", &items)?;
+                        }
+                        fetched += n;
+                        if n == 0 || (total > 0 && fetched as u64 >= total) || n < DISPLAY as usize {
+                            break;
+                        }
+                        page += 1;
+                    }
+                    Ok(fetched)
+                })(),
+                "dlytrm" => (|| -> Result<usize, String> {
+                    const DISPLAY: u32 = 50;
+                    let mut page: u32 = 1;
+                    let mut fetched = 0usize;
+                    loop {
+                        let (items, total) = client.fetch_dlytrm(q, page, DISPLAY)?;
+                        let n = items.len();
+                        if n > 0 {
+                            store.append_jsonl("dlytrm.jsonl", &items)?;
+                        }
+                        fetched += n;
+                        if n == 0 || (total > 0 && fetched as u64 >= total) || n < DISPLAY as usize {
+                            break;
+                        }
+                        page += 1;
+                    }
+                    Ok(fetched)
+                })(),
                 "dlytrmRlt" => client.fetch_dlytrm_rlt(q).and_then(|items| {
                     let n = items.len();
                     store.append_jsonl("dlytrm_rlt.jsonl", &items)?;

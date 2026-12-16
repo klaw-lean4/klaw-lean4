@@ -162,10 +162,17 @@ impl Ctx {
         }
         self.raw_entries.push((n, l.id.clone(), l.org.clone(), l.context));
         let mut codes: Vec<i64> = l.articles.iter().filter(|a| !a.deleted && a.code.big.is_none()).map(|a| a.code.v).collect();
-        codes.sort_unstable();
-        codes.dedup();
-        codes.shrink_to_fit();
-        self.live_labels.insert(l.id.clone(), codes);
+        if let Some(existing) = self.live_labels.get_mut(&l.id) {
+            existing.extend(codes);
+            existing.sort_unstable();
+            existing.dedup();
+            existing.shrink_to_fit();
+        } else {
+            codes.sort_unstable();
+            codes.dedup();
+            codes.shrink_to_fit();
+            self.live_labels.insert(l.id.clone(), codes);
+        }
     }
 
     /// `fold_index(byname_id)`. 파이썬은 키마다 id 목록을 모아 `len(set(v)) == 1` 일 때만 남긴다.
@@ -548,8 +555,7 @@ fn parent_names(name: &str) -> HashMap<&'static str, String> {
     }
     if n.ends_with("조례시행규칙") {
         out.insert("조례", cut(4));
-    }
-    if n.ends_with("시행규칙") {
+    } else if n.ends_with("시행규칙") {
         out.insert("영", cut(4) + "시행령");
         out.insert("법", cut(4));
     }
@@ -1951,5 +1957,17 @@ mod tests {
         assert!(aout.refs[4].extra.iter().any(|e| matches!(e, Extra::Bare)));
         assert!(aout.refs[5].extra.iter().any(|e| matches!(e, Extra::Doubt("oldVersion"))));
         assert!(aout.refs[6].extra.iter().any(|e| matches!(e, Extra::Doubt("oldVersion"))));
+    }
+
+    #[test]
+    fn parent_names_ordinance_rule_does_not_emit_decree_or_act() {
+        let p = parent_names("서울특별시 수도 조례 시행규칙");
+        assert_eq!(p.get("조례").map(|s| s.as_str()), Some("서울특별시수도조례"));
+        assert!(!p.contains_key("영"), "조례시행규칙에서 '영' 키가 중복 생성되면 안 됨 (#543)");
+        assert!(!p.contains_key("법"), "조례시행규칙에서 '법' 키가 중복 생성되면 안 됨 (#543)");
+
+        let p2 = parent_names("건축법 시행규칙");
+        assert_eq!(p2.get("영").map(|s| s.as_str()), Some("건축법시행령"));
+        assert_eq!(p2.get("법").map(|s| s.as_str()), Some("건축법"));
     }
 }

@@ -173,23 +173,73 @@ pub fn extract_failures(build_dir: &Path) -> Result<Vec<FailureRecord>, String> 
     Ok(out)
 }
 
-/// 캐시된 `failures.jsonl`이 있으면 재사용하고, 없으면 `OUT/sem/*.jsonl`에서 추출해 저장한다.
+fn latest_sem_mtime(build_dir: &Path) -> Option<std::time::SystemTime> {
+    let mut latest: Option<std::time::SystemTime> = None;
+    let mut bump = |p: &Path| {
+        if let Ok(m) = fs::metadata(p).and_then(|md| md.modified()) {
+            if latest.map_or(true, |cur| m > cur) {
+                latest = Some(m);
+            }
+        }
+    };
+    let sem_dir = build_dir.join("sem");
+    if let Ok(rd) = fs::read_dir(&sem_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+                bump(&p);
+            }
+        }
+    }
+    if let Ok(rd) = fs::read_dir(build_dir) {
+        for ent in rd.flatten() {
+            let sub = ent.path().join("sem");
+            if let Ok(srd) = fs::read_dir(&sub) {
+                for sent in srd.flatten() {
+                    let p = sent.path();
+                    if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+                        bump(&p);
+                    }
+                }
+            }
+        }
+    }
+    latest
+}
+
+/// 캐시된 `failures.jsonl`이 `build_dir` 의 `sem/*.jsonl` 보다 최신이면 재사용하고,
+/// 그렇지 않으면 `OUT/sem/*.jsonl`에서 재추출해 저장한다 (#541).
 pub fn load_or_extract_failures(
     build_dir: &Path,
     cache_file: &Path,
 ) -> Result<Vec<FailureRecord>, String> {
-    if cache_file.is_file() {
+    let cache_fresh = if cache_file.is_file() {
+        let cache_mtime = fs::metadata(cache_file).and_then(|md| md.modified()).ok();
+        let src_mtime = latest_sem_mtime(build_dir);
+        match (cache_mtime, src_mtime) {
+            (Some(cm), Some(sm)) => cm >= sm,
+            (Some(_), None) => true,
+            _ => false,
+        }
+    } else {
+        false
+    };
+    if cache_fresh {
         let mut out = Vec::new();
+        let mut bad_lines = 0usize;
         let f = File::open(cache_file).map_err(|e| format!("failures 캐시 열기 실패: {e}"))?;
         for line in BufReader::new(f).lines().map_while(Result::ok) {
             if line.trim().is_empty() {
                 continue;
             }
-            if let Ok(rec) = serde_json::from_str::<FailureRecord>(&line) {
-                out.push(rec);
+            match serde_json::from_str::<FailureRecord>(&line) {
+                Ok(rec) => out.push(rec),
+                Err(_) => bad_lines += 1,
             }
         }
-        if !out.is_empty() {
+        if bad_lines > 0 {
+            eprintln!("[klaw-kb] 경고: failures 캐시 손상 줄 {bad_lines}건 감지 → 재추출");
+        } else if !out.is_empty() {
             eprintln!("[klaw-kb] failures 캐시 재사용: {}종", out.len());
             return Ok(out);
         }

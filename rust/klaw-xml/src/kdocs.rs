@@ -1149,6 +1149,31 @@ fn parse_case(kind: &str, root: Node, path: &str, sha: String) -> Option<Law> {
     Some(law)
 }
 
+fn find_trty_section_marker(gap: &str) -> Option<usize> {
+    let mut offset = 0usize;
+    for line in gap.split('\n') {
+        let trimmed = line.trim();
+        let is_marker = trimmed.starts_with("[부속서")
+            || trimmed.starts_with("[의정서")
+            || trimmed.starts_with("[부록")
+            || trimmed.starts_with("[별첨")
+            || trimmed.starts_with("[부칙")
+            || trimmed.starts_with("부속서")
+            || trimmed.starts_with("의정서")
+            || trimmed.starts_with("부록")
+            || trimmed.starts_with("별첨")
+            || trimmed.starts_with("부칙")
+            || trimmed.to_ascii_uppercase().starts_with("ANNEX")
+            || trimmed.to_ascii_uppercase().starts_with("PROTOCOL")
+            || trimmed.to_ascii_uppercase().starts_with("APPENDIX");
+        if is_marker {
+            return Some(offset);
+        }
+        offset += line.len() + 1;
+    }
+    None
+}
+
 fn parse_trty_articles(raw_body: &str) -> (Vec<Art>, bool) {
     let r = rx();
     let body = if let Some(start) = raw_body.find("[본문]") {
@@ -1161,7 +1186,10 @@ fn parse_trty_articles(raw_body: &str) -> (Vec<Art>, bool) {
     } else {
         raw_body
     };
-    let mut heads: Vec<(usize, usize, i64)> = Vec::new();
+    // (매칭 시작, 본문 시작, 최종 code, section_idx, 이전 조문 절단 끝)
+    let mut heads: Vec<(usize, usize, i64, i64, Option<usize>)> = Vec::new();
+    let mut section_idx: i64 = 0;
+    let mut prev_raw_code: i64 = 0;
     for caps in r.trty_art.captures_iter(body) {
         let m = caps.get(0).unwrap();
         let main_n: i64 = caps[1].parse().unwrap_or(0);
@@ -1169,13 +1197,25 @@ fn parse_trty_articles(raw_body: &str) -> (Vec<Art>, bool) {
         if main_n <= 0 {
             continue;
         }
-        let code = main_n * 1000 + sub_n;
-        if let Some(&(_, _, prev_code)) = heads.last() {
-            if code <= prev_code {
+        let raw_code = main_n * 1000 + sub_n;
+        let mut prev_cut: Option<usize> = None;
+        if let Some(&(_, prev_end, _, _, _)) = heads.last() {
+            let gap = &body[prev_end..m.start()];
+            if let Some(rel) = find_trty_section_marker(gap) {
+                section_idx += 1;
+                prev_cut = Some(prev_end + rel);
+            } else if raw_code <= prev_raw_code {
                 continue;
             }
         }
-        heads.push((m.start(), m.end(), code));
+        prev_raw_code = raw_code;
+        let code = section_idx * 1_000_000 + raw_code;
+        if let Some(cut) = prev_cut {
+            if let Some(last) = heads.last_mut() {
+                last.4 = Some(cut);
+            }
+        }
+        heads.push((m.start(), m.end(), code, section_idx, None));
     }
     if heads.is_empty() {
         return (vec![], false);
@@ -1183,11 +1223,12 @@ fn parse_trty_articles(raw_body: &str) -> (Vec<Art>, bool) {
     let mut arts = Vec::new();
     let mut mains: Vec<i64> = Vec::new();
     for i in 0..heads.len() {
-        let (_, start, code) = heads[i];
-        if code % 1000 == 0 {
+        let (_, start, code, sec, cut_end) = heads[i];
+        if sec == 0 && code % 1000 == 0 {
             mains.push(code / 1000);
         }
-        let end = if i + 1 < heads.len() { heads[i + 1].0 } else { body.len() };
+        let next_start = if i + 1 < heads.len() { heads[i + 1].0 } else { body.len() };
+        let end = cut_end.map(|c| c.min(next_start)).unwrap_or(next_start);
         let chunk = body[start..end].trim();
         let mut paras = Vec::new();
         let p_matches: Vec<_> = r.trty_para.captures_iter(chunk).collect();
@@ -2150,6 +2191,20 @@ fn parse_term(kind: &str, root: Node, path: &str, sha: String) -> Option<Law> {
     Some(law)
 }
 
+fn is_search_list_root(kind: &str, root: Node) -> bool {
+    let rname = root.tag_name().name();
+    if rname.ends_with("Search") || (kind.ends_with("CgmExpc") && rname == "CgmExpc") {
+        return true;
+    }
+    let has_total = root
+        .children()
+        .any(|n| n.is_element() && matches!(n.tag_name().name(), "totalCnt" | "검색결과개수"));
+    let has_page = root
+        .children()
+        .any(|n| n.is_element() && n.tag_name().name() == "page");
+    has_total && has_page
+}
+
 fn parse_list_catalog(kind: &str, root: Node, path: &str, sha: String) -> Option<Law> {
     let stem = file_stem_str(path);
     let item_tag = match kind {
@@ -2162,10 +2217,32 @@ fn parse_list_catalog(kind: &str, root: Node, path: &str, sha: String) -> Option
         k if k.ends_with("CgmExpc") => "cgmExpc",
         _ => "law",
     };
-    let items: Vec<Node> = root
+    let mut items: Vec<Node> = root
         .children()
         .filter(|n| n.is_element() && n.tag_name().name() == item_tag)
         .collect();
+    if items.is_empty() {
+        // 40여 종 보조 문서(list/*.xml)의 일반 반복 레코드 노드 자동 탐지 (#537)
+        items = root
+            .children()
+            .filter(|n| {
+                n.is_element()
+                    && !matches!(
+                        n.tag_name().name(),
+                        "target"
+                            | "키워드"
+                            | "section"
+                            | "totalCnt"
+                            | "검색결과개수"
+                            | "page"
+                            | "numOfRows"
+                            | "resultCode"
+                            | "resultMsg"
+                    )
+                    && n.children().any(|c| c.is_element())
+            })
+            .collect();
+    }
     if items.is_empty() {
         return None;
     }
@@ -2180,9 +2257,16 @@ fn parse_list_catalog(kind: &str, root: Node, path: &str, sha: String) -> Option
                 "자치법규명",
                 "법령명",
                 "안건명",
+                "사건명",
+                "의결명",
+                "결정명",
+                "조약명_한글",
+                "조약명",
+                "법령명영문",
                 "별표명",
                 "법령용어명",
                 "일상용어명",
+                "제목",
                 "구분명",
             ],
         );
@@ -2192,9 +2276,16 @@ fn parse_list_catalog(kind: &str, root: Node, path: &str, sha: String) -> Option
                 "조문제목",
                 "법령약칭명",
                 "안건번호",
+                "사건번호",
+                "의결번호",
+                "결정번호",
+                "조약번호",
                 "관련행정규칙명",
                 "관련자치법규명",
                 "관련법령명",
+                "선고일자",
+                "의결일자",
+                "회신일자",
                 "일련번호",
                 "삭제일자",
                 "제공건수",
@@ -2283,15 +2374,19 @@ pub fn parse_doc_xml(path: &str, doc: &str) -> Result<Option<Law>, String> {
         }
     };
     let root = parsed.root_element();
-    let res = match cat {
-        DocCategory::Case => parse_case(doc, root, path, sha),
-        DocCategory::Treaty => parse_trty(root, path, sha),
-        DocCategory::Annex => parse_annex(doc, root, path, sha),
-        DocCategory::EnglishLaw => parse_elaw(root, path, sha),
-        DocCategory::Relation => parse_relation(doc, root, path, sha),
-        DocCategory::Term => parse_term(doc, root, path, sha),
-        DocCategory::Catalog => parse_list_catalog(doc, root, path, sha),
-        DocCategory::Statute => unreachable!(),
+    let res = if is_search_list_root(doc, root) {
+        parse_list_catalog(doc, root, path, sha)
+    } else {
+        match cat {
+            DocCategory::Case => parse_case(doc, root, path, sha),
+            DocCategory::Treaty => parse_trty(root, path, sha),
+            DocCategory::Annex => parse_annex(doc, root, path, sha),
+            DocCategory::EnglishLaw => parse_elaw(root, path, sha),
+            DocCategory::Relation => parse_relation(doc, root, path, sha),
+            DocCategory::Term => parse_term(doc, root, path, sha),
+            DocCategory::Catalog => parse_list_catalog(doc, root, path, sha),
+            DocCategory::Statute => unreachable!(),
+        }
     };
     Ok(res)
 }
@@ -2591,6 +2686,35 @@ mod tests {
         assert_eq!(st.get("emptyBody").copied(), Some(1));
         assert_eq!(st.get("regDateFallback").copied(), Some(1));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_trty_annex_articles_not_dropped_or_merged() {
+        let body = "[본문]\n제1조 목적\n이 조약은 협력을 목적으로 한다.\n제2조 정의\n용어를 정의한다.\n제3조 이행\n당사국은 이행한다.\n[부속서]\n제1조 부속서 목적\n부속서의 목적을 정한다.\n제2조 부속서 절차\n부속서의 절차를 정한다.\n[/본문]";
+        let (arts, contiguous) = parse_trty_articles(body);
+        assert!(contiguous, "본칙 1~3조 연속성이 유지되어야 함 (#543)");
+        assert_eq!(arts.len(), 5, "본칙 3조 + 부속서 2조 = 5조여야 함 (#543)");
+        assert!(!arts[2].text.contains("부속서의 목적"), "부속서 조문이 본칙 제3조에 병합되면 안 됨");
+        assert_ne!(arts[3].code, arts[0].code, "부속서 제1조 code 는 본칙 제1조와 충돌하면 안 됨");
+    }
+
+    #[test]
+    fn test_parse_doc_xml_list_fallback_for_non_catalog_kinds() {
+        let dir = std::env::temp_dir().join(format!("klaw_kdocs_listfb_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("p001.xml");
+        std::fs::write(
+            &p,
+            "<FtcSearch><totalCnt>1</totalCnt><page>1</page><ftc><결정문일련번호>99</결정문일련번호><사건명>부당지원 사건</사건명><사건번호>2026-1</사건번호></ftc></FtcSearch>",
+        )
+        .unwrap();
+        let law = parse_doc_xml(p.to_str().unwrap(), "ftc")
+            .unwrap()
+            .expect("ftc list/*.xml 폴백 파싱 성공해야 함 (#537)");
+        assert_eq!(law.articles.len(), 1);
+        assert!(law.articles[0].paras[0].text.contains("부당지원 사건"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

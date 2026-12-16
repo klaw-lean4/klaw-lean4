@@ -42,28 +42,38 @@ fn split_shell_words(cmd: &str) -> Vec<String> {
 }
 
 pub struct PgClient {
-    psql_cmd: String,
+    argv: Vec<String>,
+    display_cmd: String,
 }
 
 impl PgClient {
     pub fn new(dsn: &str, psql_cmd: &str) -> Self {
-        let cmd = if !psql_cmd.is_empty() {
-            psql_cmd.to_string()
+        if !psql_cmd.is_empty() {
+            let argv = split_shell_words(psql_cmd);
+            Self {
+                argv,
+                display_cmd: psql_cmd.to_string(),
+            }
         } else if !dsn.is_empty() {
-            format!("psql '{}'", dsn.replace('\'', "'\\''"))
+            // DSN은 셸 단어 분할을 거치지 않고 직접 인자로 전달해 작은따옴표/공백 손상을 막는다 (#536).
+            Self {
+                argv: vec!["psql".to_string(), dsn.to_string()],
+                display_cmd: "psql <dsn>".to_string(),
+            }
         } else {
-            "psql".to_string()
-        };
-        Self { psql_cmd: cmd }
+            Self {
+                argv: vec!["psql".to_string()],
+                display_cmd: "psql".to_string(),
+            }
+        }
     }
 
     fn run_psql(&self, sql: &str, tuples_only: bool) -> Result<String> {
-        let parts = split_shell_words(&self.psql_cmd);
-        if parts.is_empty() {
+        if self.argv.is_empty() {
             bail!("psql 명령이 비어 있습니다");
         }
-        let mut cmd = Command::new(&parts[0]);
-        cmd.args(&parts[1..])
+        let mut cmd = Command::new(&self.argv[0]);
+        cmd.args(&self.argv[1..])
             .args(["-v", "ON_ERROR_STOP=1", "-X", "-q"]);
         if tuples_only {
             cmd.args(["-t", "-A"]);
@@ -73,7 +83,7 @@ impl PgClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .with_context(|| format!("psql 실행 실패: {}", self.psql_cmd))?;
+            .with_context(|| format!("psql 실행 실패: {}", self.display_cmd))?;
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(sql.as_bytes())?;
         }

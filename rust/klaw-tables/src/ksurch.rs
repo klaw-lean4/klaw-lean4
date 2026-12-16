@@ -170,9 +170,12 @@ fn frac(den: &str, num: &str) -> Option<Q> {
     Some(n / q_int(d))
 }
 
-fn won(s: &str) -> Q {
+fn won(s: &str) -> Option<Q> {
     let clean: String = s.chars().filter(|&c| !is_space(c)).collect();
-    q_int(krw(&clean).unwrap_or_else(|_| BigInt::zero()))
+    if clean.is_empty() {
+        return None;
+    }
+    krw(&clean).ok().map(q_int)
 }
 
 fn sentences(text: &str) -> Vec<String> {
@@ -212,7 +215,7 @@ fn cap_of(s: &str) -> Option<CapSpec> {
         return Some((true, q_int(BigInt::from(k)), m.name("base").unwrap().as_str().trim().to_string()));
     }
     if let Some(m) = r_law_amt().captures(s) {
-        return Some((false, won(m.name("amt").unwrap().as_str()), String::new()));
+        return Some((false, won(m.name("amt").unwrap().as_str())?, String::new()));
     }
     if let Some(m) = r_law_base().captures(s) {
         return Some((true, Q::one(), m.name("base").unwrap().as_str().trim().to_string()));
@@ -355,7 +358,7 @@ fn basic_bounds(rows: &[String]) -> HashMap<(i64, i64), (Option<Q>, Option<Q>)> 
             continue;
         }
         let rate = mr.and_then(|m| frac(&m[1], &m[2]));
-        let amt = ma.map(|m| won(m.name("amt").unwrap().as_str()));
+        let amt = ma.and_then(|m| won(m.name("amt").unwrap().as_str()));
         for a in refs {
             per.entry(a).or_insert_with(|| (rate.clone(), amt.clone()));
         }
@@ -835,7 +838,7 @@ fn scan(laws: &[Law]) -> (Vec<ChainRec>, HashMap<String, usize>) {
                     .unwrap_or((None, None));
                 if rows.is_empty() && uniq_arts.len() == 1 {
                     prate = mr_g.as_ref().and_then(|m| frac(&m[1], &m[2]));
-                    pamt = ma_g.as_ref().map(|m| won(m.name("amt").unwrap().as_str()));
+                    pamt = ma_g.as_ref().and_then(|m| won(m.name("amt").unwrap().as_str()));
                 }
                 let dclamp = decree_clamp(&t, Some(&c.main));
                 let mut variants: Vec<(&str, Option<Q>, bool, bool, Q)> = vec![(
@@ -1183,5 +1186,17 @@ pub fn main(args: &[String]) {
             eprintln!("{e}");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn won_returns_none_instead_of_zero_on_parse_failure() {
+        assert!(won("알수없는금액").is_none(), "파싱 실패 시 0원 침묵 폴백 금지 (#542)");
+        assert!(won("").is_none());
+        assert_eq!(won("1억"), Some(q_int(BigInt::from(100_000_000i64))));
     }
 }

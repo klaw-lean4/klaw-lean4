@@ -51,22 +51,25 @@ pub fn namespaces(model_path: &str) -> (String, String) {
 /// 없으면 `XDG_CACHE_HOME` 또는 `$HOME/.cache` 아래 `klaw/knp.sqlite`.
 pub fn default_store_path() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("KLAW_KNP_CACHE") {
-        let low = p.trim().to_ascii_lowercase();
+        let trimmed = p.trim();
+        let low = trimmed.to_ascii_lowercase();
         if matches!(low.as_str(), "" | "off" | "0" | "none") {
             return None;
         }
-        return Some(PathBuf::from(p));
+        return Some(PathBuf::from(trimmed));
     }
     if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
-        if !xdg.trim().is_empty() {
-            return Some(PathBuf::from(xdg).join("klaw").join("knp.sqlite"));
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("klaw").join("knp.sqlite"));
         }
     }
     let home = std::env::var("HOME").ok()?;
-    if home.trim().is_empty() {
+    let trimmed = home.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    Some(PathBuf::from(home).join(".cache").join("klaw").join("knp.sqlite"))
+    Some(PathBuf::from(trimmed).join(".cache").join("klaw").join("knp.sqlite"))
 }
 
 pub struct Store {

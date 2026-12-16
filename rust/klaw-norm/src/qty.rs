@@ -2,7 +2,7 @@
 use crate::py::{py_int, pyre, strip_all_ws};
 use num_bigint::BigInt;
 use num_rational::BigRational;
-use num_traits::{One, Zero};
+use num_traits::{One, Signed, Zero};
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -154,12 +154,15 @@ pub fn quantities_ex(text: &str) -> Vec<(&'static str, Iv)> {
         let (mut lo_o, mut hi_o) = (rel == Some("초과"), rel == Some("미만"));
         if matches!(rel, Some("미만") | Some("초과")) && kind == "person" && v.denom().is_one() {
             if rel == Some("미만") {
-                hi = hi.map(|h| h - BigRational::one());
+                if v.is_positive() {
+                    hi = hi.map(|h| h - BigRational::one());
+                    hi_o = false;
+                }
+                // "0명 미만" 등은 [0, 0) 으로 유지해 음수 경계(-1) 방출을 막는다 (#535).
             } else {
                 lo = lo + BigRational::one();
+                lo_o = false;
             }
-            lo_o = false;
-            hi_o = false;
         }
         if rel.is_none() {
             match exact.iter_mut().find(|(k, _)| *k == kind) {
@@ -234,4 +237,21 @@ pub fn window_witness(wa: &Win, wb: &Win) -> Option<BigInt> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_person_under_does_not_produce_negative_bound() {
+        // "0명 미만" 은 [0, 0) 으로 유지해 음수 상한(-1)을 만들지 않아야 한다 (#535).
+        assert!(quantities("0명 미만인 경우").is_empty());
+        // "5명 미만" 은 기존과 같이 [0, 4] 로 정규화한다.
+        let qs = quantities("5명 미만인 경우");
+        assert_eq!(qs.len(), 1);
+        assert_eq!(qs[0].0, "person");
+        assert_eq!((qs[0].1).0, BigRational::zero());
+        assert_eq!((qs[0].1).1, Some(BigRational::from_integer(BigInt::from(4))));
+    }
 }

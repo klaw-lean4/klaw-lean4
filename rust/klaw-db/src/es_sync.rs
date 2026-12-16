@@ -117,9 +117,11 @@ pub fn full_reindex(
         .query_scalar("SELECT COALESCE(max(seq), 0) FROM es_outbox")?
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
-    if !es.index_exists(new_index)? {
-        es.create_index(new_index, user_dictionary, "-1")?;
+    // 재실행 시 잔류 문서가 남지 않도록 기존 대상 색인을 비우고 새로 만든다 (#536).
+    if es.index_exists(new_index)? {
+        es.delete_index(new_index)?;
     }
+    es.create_index(new_index, user_dictionary, "-1")?;
     let mut cur_mst = String::new();
     let mut cur_part = String::new();
     let mut cur_jo = -1i64;
@@ -149,6 +151,8 @@ pub fn full_reindex(
             break;
         }
     }
+    // refresh_interval=-1 상태에서 벌크 색인한 문서가 sync_outbox의 _delete_by_query에 보이도록 선행 refresh (#536)
+    es.refresh(new_index)?;
     set_sync_state(pg, consumer, start_seq, new_index)?;
     let catchup = sync_outbox(pg, es, new_index, consumer, 200, 500)?;
     es.set_refresh_interval(new_index, "30s")?;

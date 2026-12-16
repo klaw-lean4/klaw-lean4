@@ -614,6 +614,7 @@ pub struct Stats {
 /// 법령 하나의 결과(입력 순서대로 모은다).
 struct LawOut {
     key: String,
+    is_ctx: bool,
     bucket: u64,
     /// 그때 이미 필요하다고 알면 조각을, 아니면 조 dict 를 들고 있다가 끝에 다시 본다
     chunk: Option<String>,
@@ -879,7 +880,7 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         let needed_r: &HashSet<String> = needed;
         let res: Vec<R<LawOut>> = parsed
             .par_drain(..)
-            .map(|(l, key, num, _)| {
+            .map(|(l, key, num, is_ctx)| {
                 let bucket = hash_bucket(&key, LAW_BUCKETS);
                 let ref_bucket = hash_bucket(&key, REF_BUCKETS);
                 let rs = by_src.get(&key).unwrap_or(&empty_r);
@@ -901,7 +902,7 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
                     None
                 };
                 let (chunk, pending) = if needed_r.contains(&key) { (Some(law_chunk(&l, &num)?), None) } else { (None, Some(strip_law(l, num))) };
-                Ok(LawOut { key, bucket, chunk, pending, ref_bucket, ref_chunk })
+                Ok(LawOut { key, is_ctx, bucket, chunk, pending, ref_bucket, ref_chunk })
             })
             .collect();
         for r in res {
@@ -918,6 +919,20 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         Ok(())
     })?;
     process(&mut win, &mut needed, &mut outs)?;
+    // 동일 법령 ID 중복 입력 정규화: 비문맥(!is_ctx) 우선, 같은 성격이면 후행 레코드 유지 (#535)
+    let mut deduped: Vec<LawOut> = Vec::with_capacity(outs.len());
+    let mut seen_idx: HashMap<String, usize> = HashMap::with_capacity(outs.len());
+    for o in outs {
+        if let Some(&idx) = seen_idx.get(&o.key) {
+            if !o.is_ctx || deduped[idx].is_ctx {
+                deduped[idx] = o;
+            }
+        } else {
+            seen_idx.insert(o.key.clone(), deduped.len());
+            deduped.push(o);
+        }
+    }
+    let mut outs = deduped;
     // 나중에 필요해진 법령(뒤에 같은 id 의 비문맥 법령이 온 경우)
     outs.par_iter_mut()
         .map(|o| -> R<()> {
@@ -1262,6 +1277,45 @@ mod tests {
         assert_eq!(written_manifest.trim(), root_manifest.trim());
         let st2 = emit(&laws, &refs, &faults, &out, &kernel).unwrap();
         assert_eq!(st2.written, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emit_deduplicates_duplicate_law_ids_preferring_non_context() {
+        let dir = std::env::temp_dir().join(format!("klaw_emit_dup_id_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let laws_p = dir.join("laws.jsonl");
+        let refs_p = dir.join("refs.jsonl");
+        let faults_p = dir.join("faults.jsonl");
+        let out_dir = dir.join("out");
+        let kernel_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lean/KLawC");
+        fs::write(
+            &laws_p,
+            concat!(
+                r#"{"id":"001234","name":"시험법","kind":"법률","level":1,"sha256":"aaaa1111bbbb2222","effective":"20260101","context":true,"articles":[{"code":1000,"deleted":false,"paras":[]}],"annexes":[]}"#,
+                "\n",
+                r#"{"id":"001234","name":"시험법","kind":"법률","level":1,"sha256":"cccc3333dddd4444","effective":"20260101","context":false,"articles":[{"code":1000,"deleted":false,"paras":[]},{"code":2000,"deleted":false,"paras":[]}],"annexes":[]}"#,
+                "\n",
+                r#"{"id":"001234","name":"시험법","kind":"법률","level":1,"sha256":"cccc3333dddd4444","effective":"20260101","context":false,"articles":[{"code":1000,"deleted":false,"paras":[]},{"code":2000,"deleted":false,"paras":[]}],"annexes":[]}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        fs::write(&refs_p, "").unwrap();
+        fs::write(&faults_p, "").unwrap();
+        let st = emit(&laws_p, &refs_p, &faults_p, &out_dir, &kernel_src).unwrap();
+        assert_eq!(st.laws, 1, "동일 ID 법령은 1건으로 정규화되어야 함");
+        let b_dir = out_dir.join("lean").join("KLawC").join("Laws");
+        let mut def_count = 0usize;
+        for ent in fs::read_dir(&b_dir).unwrap().flatten() {
+            let txt = fs::read_to_string(ent.path()).unwrap();
+            def_count += txt.matches("def L001234 :").count();
+            if txt.contains("def L001234 :") {
+                assert!(txt.contains("2000"), "비문맥 레코드의 조문(2000)이 유지되어야 함");
+            }
+        }
+        assert_eq!(def_count, 1, "def L001234 는 정확히 1회만 출력되어야 함");
         let _ = fs::remove_dir_all(&dir);
     }
 }

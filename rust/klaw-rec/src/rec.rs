@@ -130,9 +130,10 @@ fn ord_snippet(t: &str) -> String {
     out.chars().take(120).collect()
 }
 
-/// 법령 하나에서 `ordinance_delegations.jsonl` 행들을 뽑는다 (lv <= 3, !context && !doc).
+/// 법령 하나에서 `ordinance_delegations.jsonl` 행들을 뽑는다 (lv <= 3, !doc).
+/// `--context` 로 주입된 상위 모법(조문 원문이 있는 경우)도 자치법규 위임 근거로 포함한다 (#534).
 pub fn extract_ord_deleg_law(l: &Value) -> R<Vec<(String, i64, i64, Value)>> {
-    if truthy(l.get("context")) || truthy(l.get("doc")) {
+    if truthy(l.get("doc")) {
         return Ok(vec![]);
     }
     let name = as_s(req(l, "name")?)?;

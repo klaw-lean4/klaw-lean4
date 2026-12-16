@@ -1229,13 +1229,20 @@ impl Queue {
     }
 
     pub fn read_cached_key(&self, key: &str, ttl: f64) -> Option<Value> {
+        // ttl <= 0.0 은 캐시 비활성화를 뜻하며, 성공(rc == 0)한 결과만 재사용한다 (#540).
+        if ttl <= 0.0 {
+            return None;
+        }
         let text = fs::read_to_string(self.dedup_key_file(key)).ok()?;
         let v = json::parse(&text).ok()?;
         if v.get("key").and_then(|x| x.as_str()) != Some(key) {
             return None;
         }
+        if v.get("rc").and_then(|x| x.as_i64()) != Some(0) {
+            return None;
+        }
         let fin = v.get("finished").and_then(|x| x.as_f64()).unwrap_or(0.0);
-        if ttl <= 0.0 || now_secs() - fin <= ttl {
+        if now_secs() - fin <= ttl {
             Some(v)
         } else {
             None
@@ -2011,6 +2018,21 @@ pub fn execute(
 
         if let Some(sig) = received_signal() {
             if sig != sysfs::SIGINT {
+                // 자식 프로세스가 상속한 flock FD 를 계속 점유하지 않도록 시그널 전달 후 종료를 회수한다 (#540).
+                let _ = sysfs::send_signal(child_pid, sig);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let mut exited = false;
+                while Instant::now() < deadline {
+                    if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                        exited = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                if !exited {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
                 if high.is_some() {
                     set_memory_high(&scope, None);
                 }
@@ -2020,6 +2042,8 @@ pub fn execute(
                 if let Some(ref gp) = grant_path {
                     let _ = fs::remove_file(gp);
                 }
+                drop(runf);
+                drop(lockf);
                 return 128 + sig;
             }
         }
@@ -2331,4 +2355,43 @@ pub fn run_rebalance(q: &Queue) -> i32 {
     }
     println!("동적 재조정 완료: {}개 작업 몫 갱신", adjusted);
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_cached_key_rejects_zero_ttl_and_failed_rc() {
+        let base = std::env::temp_dir().join(format!("klaw_q_cache_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mut conf = BTreeMap::new();
+        conf.insert("QUEUE_DIR".into(), base.to_string_lossy().into_owned());
+        conf.insert("QUEUE_LOCK".into(), base.join("queue.lock").to_string_lossy().into_owned());
+        let q = Queue::new(conf).unwrap();
+        q.setup();
+
+        let info_ok = obj(vec![
+            ("id", Value::Str("j-ok".into())),
+            ("name", Value::Str("build".into())),
+            ("user", Value::Str("u".into())),
+            ("dedup_key", Value::Str("k-ok".into())),
+            ("start", Value::Num(now_secs())),
+        ]);
+        q.write_done(&info_ok, 0, 1.0, None);
+        assert!(q.read_cached_key("k-ok", 0.0).is_none(), "ttl=0 은 캐시 미스여야 함 (#540)");
+        assert!(q.read_cached_key("k-ok", -1.0).is_none());
+        assert!(q.read_cached_key("k-ok", 60.0).is_some());
+
+        let info_fail = obj(vec![
+            ("id", Value::Str("j-fail".into())),
+            ("name", Value::Str("build".into())),
+            ("user", Value::Str("u".into())),
+            ("dedup_key", Value::Str("k-fail".into())),
+            ("start", Value::Num(now_secs())),
+        ]);
+        q.write_done(&info_fail, 1, 1.0, None);
+        assert!(q.read_cached_key("k-fail", 60.0).is_none(), "실패(rc!=0) 작업은 dedup 캐시 히트 금지 (#540)");
+        let _ = fs::remove_dir_all(&base);
+    }
 }

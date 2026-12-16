@@ -42,6 +42,8 @@ pub fn cell_amt_end() -> &'static crate::pyre::LbRe {
 re!(cell_won_head, r"^(억|천만|백만|십만|만|천|백|십)?원(?![가-힣])");
 re!(unit_manwon, r"단위\s*[:：]\s*만\s*원");
 re!(manwon_cell, r"[│|]\s*(\d[\d,]*)\s*(?=[│┃|])");
+re!(non_amount_hdr, r"(?:순번|번호|연번|구분|위반횟수|횟수|건수|인원|기간|일수|개월|연도|비고|근거|법조문|위반행위|항목|등급|점수|매출|자산|규모|거래|기준액)");
+re!(amount_hdr, r"(?:과태료|금액|만원|부과|[1-9]차)");
 re!(rule_rx, r"[─━┼┠┨├┤┌┐└┘]{3,}");
 re!(row_mark, r"\s*(?:[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]|\d{1,3})(?:\.|\))\s");
 re!(cited_law, r"「([^」]{1,80})」\s*제(\d+)조(?:의(\d+))?");
@@ -276,6 +278,51 @@ fn split_won_hits(table: &str, tl: &Lines) -> Vec<(BigInt, usize)> {
     out
 }
 
+fn is_non_amount_col(tl: &Lines, line_idx: usize, col_idx: usize) -> bool {
+    if col_idx == 0 {
+        return true;
+    }
+    // 표 상단 경계 탐색
+    let mut top = line_idx;
+    while top > 0 && (border().is_search(tl.lines[top - 1]) || rule_rx().is_search(tl.lines[top - 1])) {
+        top -= 1;
+    }
+    // 표 첫 데이터 행 이전의 헤더 행들에서 col_idx 열 헤더 텍스트 수집
+    let mut hdr = String::new();
+    let mut saw_bordered = false;
+    for j in top..line_idx {
+        let ln = tl.lines[j];
+        if rule_rx().is_search(ln) {
+            if saw_bordered {
+                break;
+            }
+            continue;
+        }
+        if border().is_search(ln) {
+            saw_bordered = true;
+            let c = cell_text(ln, col_idx);
+            if !c.is_empty() {
+                if !hdr.is_empty() {
+                    hdr.push(' ');
+                }
+                hdr.push_str(&c);
+            }
+        }
+    }
+    if !hdr.is_empty() && non_amount_hdr().is_search(&hdr) && !amount_hdr().is_search(&hdr) {
+        return true;
+    }
+    // 헤더가 없거나 병합된 경우라도 좌측 외곽선 바로 뒤 첫 열(col_idx == 1)이고 다음 열이 한글 설명이면 순번 열로 간주
+    let cur = tl.lines[line_idx];
+    if col_idx == 1 && cell_text(cur, 0).is_empty() {
+        let next_col = cell_text(cur, 2);
+        if next_col.chars().any(|c| ('가'..='힣').contains(&c)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// kfine.table_fine_hits: (금액, 바이트 위치)
 pub fn table_fine_hits_b(table: &str, tl: &Lines) -> Vec<(BigInt, usize)> {
     let mut out = Vec::new();
@@ -296,8 +343,25 @@ pub fn table_fine_hits_b(table: &str, tl: &Lines) -> Vec<(BigInt, usize)> {
     out.extend(split_won_hits(table, tl));
     if unit_manwon().is_search(table) {
         for m in manwon_cell().finditer(table) {
+            let (ms, me) = (m.s(1), m.e(1));
+            let (before, after) = table_context(table, ms, me, tl);
+            if thresh_after().is_match(&after)
+                || paren_thresh().is_match(&after)
+                || thresh_before().is_search(tail(&before, 20))
+                || (table_upto().is_match(&after)
+                    && !range_start().is_search(&before)
+                    && before != "\0"
+                    && !fine_label().is_search(&before))
+            {
+                continue;
+            }
+            let line_idx = tl.line_of(ms);
+            let col_idx = border().count(&table[tl.starts[line_idx]..ms]);
+            if is_non_amount_col(tl, line_idx, col_idx) {
+                continue;
+            }
             let d: String = m.gs(1).chars().filter(|&c| c != ',').collect();
-            out.push((dec_int(&d) * BigInt::from(10_000), m.s(1)));
+            out.push((dec_int(&d) * BigInt::from(10_000), ms));
         }
     }
     out
@@ -1050,5 +1114,20 @@ mod tests {
         let laws = [raw, shadow];
         let ctx = Ctx::new(&laws);
         assert_eq!(ctx.byname.get("과태료시험법"), Some(&0));
+    }
+
+    #[test]
+    fn manwon_table_skips_seq_number_and_threshold_cells() {
+        let table = "(단위: 만원)\n\
+│ 순번 │ 위반행위 │ 1차 │ 2차 │\n\
+───────────────────────────────\n\
+│ 1 │ 신고 미이행 │ 100 │ 200 │\n\
+│ 2 │ 거짓 보고 │ 300 │ 500 │\n";
+        let fines = table_fines(table);
+        let expected: Vec<BigInt> = [1_000_000, 2_000_000, 3_000_000, 5_000_000]
+            .into_iter()
+            .map(BigInt::from)
+            .collect();
+        assert_eq!(fines, expected, "순번 1·2는 과태료 금액으로 오탐되면 안 됨 (#542)");
     }
 }

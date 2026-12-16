@@ -512,6 +512,40 @@ impl Coordinator {
         })
     }
 
+    /// 워커 실행·패킹 실패 시 만료를 기다리지 않고 리스를 즉시 반납해 재대기시킨다 (#539).
+    pub fn release_lease(
+        &self,
+        job_id: &str,
+        worker_alias: &str,
+        token: &str,
+        _reason: &str,
+        now: Option<f64>,
+    ) -> Result<bool, String> {
+        let t = now.unwrap_or_else(now_secs);
+        self.with_locked_state(|st| {
+            let Some(job) = st.jobs.get_mut(job_id) else {
+                return false;
+            };
+            if job.state != "leased" {
+                return false;
+            }
+            let Some(lease) = job.lease.as_ref() else {
+                return false;
+            };
+            if lease.worker != worker_alias || token.is_empty() || !ct_eq(&lease.token, token) {
+                return false;
+            }
+            job.state = "queued".into();
+            job.lease = None;
+            job.updated_at = t;
+            if let Some(w) = st.workers.get_mut(worker_alias) {
+                w.last_seen = t;
+            }
+            self.write_worker_summary_unlocked(st, t);
+            true
+        })
+    }
+
     pub fn get_job(&self, job_id: &str) -> Result<Option<Job>, String> {
         self.with_locked_state(|st| st.jobs.get(job_id).cloned())
     }

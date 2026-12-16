@@ -190,9 +190,19 @@ impl RemoteWorker {
         };
 
         let out_dir = work_dir.join(&job.shard_id);
-        fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
-        run_shard_fn(&job, &out_dir)?;
-        let (data, sha) = pack_result_dir(&out_dir)?;
+        let exec_res: Result<(Vec<u8>, String), String> = (|| {
+            fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+            run_shard_fn(&job, &out_dir)?;
+            pack_result_dir(&out_dir)
+        })();
+        let (data, sha) = match exec_res {
+            Ok(pair) => pair,
+            Err(e) => {
+                // 실행·패킹 실패 시 유령 점유가 남지 않도록 즉시 리스를 반납한다 (#539).
+                let _ = coord.release_lease(&job.job_id, &self.alias, &lease.token, &e, now);
+                return Err(e);
+            }
+        };
 
         match coord.submit_result(&job.job_id, &self.alias, &lease.token, &self.pin, &data, &sha, now) {
             Ok(resp) => Ok(StepOutcome {
@@ -214,5 +224,48 @@ impl RemoteWorker {
                 })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coordinator::JobSpec;
+
+    #[test]
+    fn run_shard_failure_releases_lease_immediately() {
+        let base = std::env::temp_dir().join(format!("klaw_worker_rel_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let coord = Coordinator::new(base.join("coord"), 600.0, 60.0).unwrap();
+        let pin = InputPin::new("S001", "c1", "s1", "t1");
+        coord
+            .enqueue_job("j1", "S001", pin.clone(), JobSpec::default(), Some(100.0))
+            .unwrap();
+        let worker = RemoteWorker::new(
+            "w1",
+            4.0,
+            8192,
+            false,
+            base.join("snap"),
+            base.join("buf"),
+            pin,
+            AdmissionPolicy { allowed_hours: None, max_cpu_pct: 99.0, min_disk_gb: 0.0 },
+        )
+        .unwrap();
+        let res = worker.step(
+            Some(&coord),
+            |_job, _out| Err("boom".to_string()),
+            &base.join("work"),
+            12,
+            10.0,
+            Some(100.0),
+            Some(101.0),
+            true,
+        );
+        assert!(res.is_err());
+        let job = coord.get_job("j1").unwrap().unwrap();
+        assert_eq!(job.state, "queued", "실패 시 유령 리스 없이 즉시 queued 로 복귀해야 함 (#539)");
+        assert!(job.lease.is_none());
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -363,14 +363,35 @@ fn extract_mst_id(link: &str) -> String {
     String::new()
 }
 
-/// 반환 URL 문자열 내의 `OC=...` 파라미터를 `<REDACTED>`로 가린다.
+/// 반환 URL 문자열 내의 모든 `OC=...`/`oc=...` 파라미터를 `<REDACTED>`로 가린다 (#541).
 fn redact_oc_param(s: &str) -> String {
-    let Some(start) = s.find("OC=") else {
-        return s.to_string();
-    };
-    let after = &s[start + 3..];
-    let end = after.find('&').map(|i| start + 3 + i).unwrap_or(s.len());
-    format!("{}<REDACTED>{}", &s[..start + 3], &s[end..])
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 3 <= bytes.len()
+            && bytes[i].eq_ignore_ascii_case(&b'o')
+            && bytes[i + 1].eq_ignore_ascii_case(&b'c')
+            && bytes[i + 2] == b'='
+        {
+            let at_boundary = i == 0 || matches!(bytes[i - 1], b'?' | b'&' | b';' | b' ' | b'\t' | b'\n' | b'"' | b'\'');
+            if at_boundary {
+                out.push_str(&s[i..i + 3]);
+                out.push_str("<REDACTED>");
+                i += 3;
+                while i < bytes.len()
+                    && !matches!(bytes[i], b'&' | b'#' | b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'')
+                {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 pub fn parse_lstrm_ai(body: &str) -> Result<(Vec<LegalTerm>, u64), String> {
@@ -672,4 +693,19 @@ pub fn parse_article_relations(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_oc_param_masks_all_occurrences_case_insensitively() {
+        let raw = "https://example.invalid/?OC=k1&next=https://x/?oc=k2&OC=k3#frag";
+        let red = redact_oc_param(raw);
+        assert!(!red.contains("k1"));
+        assert!(!red.contains("k2"));
+        assert!(!red.contains("k3"));
+        assert_eq!(red, "https://example.invalid/?OC=<REDACTED>&next=https://x/?oc=<REDACTED>&OC=<REDACTED>#frag");
+    }
 }

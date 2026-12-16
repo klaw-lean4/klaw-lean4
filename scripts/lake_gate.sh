@@ -33,11 +33,16 @@ grep -q "axiom audit ok" "$log" || say "공리 감사 ok 없음"
 
 if [ -n "$shards" ]; then
   n=0
+  shards_norm=${shards#./}
+  shards_norm=${shards_norm%/}
+  shards_esc=$(printf '%s' "$shards_norm" | sed 's/[][\.^$*+?(){}|]/\\&/g')
   for f in "$dir/$shards"/*.lean; do
     [ -e "$f" ] || continue
     n=$((n + 1))
     s=$(basename "$f")
-    grep -E "$s:[0-9]+:[0-9]+: axiom audit ok" "$log" > /dev/null || say "샤드 $s 의 감사 ok 없음"
+    s_esc=$(printf '%s' "$s" | sed 's/[][\.^$*+?(){}|]/\\&/g')
+    grep -E "(^|[[:space:]:/\\\\])${shards_esc}[/\\\\]${s_esc}:[0-9]+:[0-9]+: axiom audit ok(:|[[:space:]]|$)" "$log" > /dev/null \
+      || say "샤드 $s 의 감사 ok 없음"
   done
   [ "$n" -gt 0 ] || say "샤드 파일이 없음 ($shards)"
 fi

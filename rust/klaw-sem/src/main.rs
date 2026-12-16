@@ -225,6 +225,36 @@ fn cmd_run(o: HashMap<String, String>) {
     let rec_dir = sem_dir.join("_rec");
     let rec_index_path = sem_dir.join("_rec_index.pkl");
     let rec_ver = o.get("rec-ver").map(|s| klaw_rec::recpkl::ver_of(s).unwrap_or_else(|e| die(&e)));
+    let rec_opt_sig = {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"ver=");
+        h.update(version.as_bytes());
+        h.update(b"\nknp=");
+        if let Some(p) = o.get("knp") {
+            h.update(p.as_bytes());
+            if let Ok(bytes) = std::fs::read(p) {
+                h.update(b":");
+                h.update(Sha256::digest(&bytes));
+            }
+        }
+        h.update(b"\nkiwi-model=");
+        if let Some(p) = o.get("kiwi-model") {
+            h.update(p.as_bytes());
+        }
+        h.update(b"\nkiwi-lib=");
+        if let Some(p) = o.get("kiwi-lib") {
+            h.update(p.as_bytes());
+        }
+        h.update(b"\nknp-collect=");
+        h.update(if o.contains_key("knp-collect") { b"1" } else { b"0" });
+        h.update(b"\nord-deleg=");
+        if let Some(extra) = o.get("ord-deleg") {
+            h.update(extra.as_bytes());
+        }
+        let d = h.finalize();
+        format!("{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}", d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7])
+    };
     let mut rec_todo: HashSet<String> = HashSet::new();
     let mut rec_meta: HashMap<String, (klaw_rec::recpkl::P, klaw_rec::recpkl::P, klaw_rec::recpkl::P)> = HashMap::new(); // volatile 이 아닌 todo → (sha, csig, sig)
     let mut rec_drop: Vec<String> = Vec::new();
@@ -256,7 +286,7 @@ fn cmd_run(o: HashMap<String, String>) {
             let vol = sem::volatile(&l);
             let sha = klaw_rec::recpkl::P::from_json(l.get("sha256").unwrap_or(&Value::Null));
             let cs = klaw_rec::recpkl::ctx_sig(&l, Some(&chains), ord_deleg.as_ref()).unwrap_or_else(|e| die(&format!("law_ctx {lid}: {e}")));
-            let sig = klaw_rec::recpkl::P::Str(sem::law_input_sig(&l));
+            let sig = klaw_rec::recpkl::P::Str(format!("{}|opt:{rec_opt_sig}", sem::law_input_sig(&l)));
             let is_todo = match &given {
                 Some(g) => g.contains(&lid),
                 None => {
@@ -432,7 +462,13 @@ fn cmd_run(o: HashMap<String, String>) {
                     true
                 });
             }
-            let jenv = junyong::JunyongEnv { out: &out, style, chains: Some(&chains), knp: knp.as_ref() };
+            let jenv = junyong::JunyongEnv {
+                out: &out,
+                style,
+                chains: Some(&chains),
+                ord_deleg: ord_deleg.as_ref(),
+                knp: knp.as_ref(),
+            };
             n_moved = junyong::propagate(&edges, &src_laws, &dst_expired, &jenv).unwrap_or_else(|e| die(&format!("propagate_junyong: {e}")));
         } else {
             let stale_audit = out.join("junyong_audit.jsonl");

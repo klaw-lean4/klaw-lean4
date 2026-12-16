@@ -3196,7 +3196,33 @@ fn merge_summary_object(dst: &mut Map<String, Value>, src: &Map<String, Value>) 
     }
 }
 
+fn is_shard_dir_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() >= 3 && bytes[0] == b'p' && bytes[1..].iter().all(|b| b.is_ascii_digit())
+}
+
+/// 이번 실행에 포함되지 않은 구 `pNN` 샤드 디렉터리 잔재를 정리한다 (#537).
+fn prune_stale_shard_dirs(parent_out: &Path, keep_shards: &[String]) {
+    let keep: HashSet<&str> = keep_shards.iter().map(|s| s.as_str()).collect();
+    let Ok(rd) = fs::read_dir(parent_out) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let Some(name) = ent.file_name().to_str().map(|s| s.to_string()) else {
+            continue;
+        };
+        if is_shard_dir_name(&name) && !keep.contains(name.as_str()) {
+            let _ = fs::remove_dir_all(&p);
+        }
+    }
+}
+
 fn merge_ordin_summaries(ordin_out: &Path, shard_names: &[String]) -> R<()> {
+    prune_stale_shard_dirs(ordin_out, shard_names);
     let mut sum_merged: Option<Map<String, Value>> = None;
     let mut pf_unique: HashSet<String> = HashSet::new();
     let mut dup_unique: HashSet<String> = HashSet::new();
@@ -4051,6 +4077,7 @@ fn run_full(argv: &[String]) -> i32 {
             let exe_o = exe.clone();
             let ord_raw = ord_body.to_string_lossy().into_owned();
             let ctx0 = raw_dirs[0].clone();
+            prune_stale_shard_dirs(&ord_out, &[]);
             let ord_out_s = ord_out.to_string_lossy().into_owned();
             let date_o = date.clone();
             let ord_deleg_o = ord_deleg_path.clone();
@@ -4498,10 +4525,14 @@ fn has_xml_files(dir: &Path) -> bool {
 /// 스냅샷 안에서 `kind` 문서의 원문 경로와 목록 폴백 여부를 결정한다.
 fn resolve_doc_source(snap_p: &Path, raw_dirs: &[String], kind: &str) -> Option<(String, bool)> {
     if kind == "licbyl" {
-        return snap_p
-            .join("licbyl")
-            .is_dir()
-            .then(|| (raw_dirs[0].clone(), false));
+        if !snap_p.join("licbyl").is_dir() {
+            return None;
+        }
+        if has_xml_files(Path::new(&raw_dirs[0])) {
+            return Some((raw_dirs[0].clone(), false));
+        }
+        let list_d = snap_p.join("licbyl").join("list");
+        return has_xml_files(&list_d).then(|| (list_d.to_string_lossy().into_owned(), true));
     }
     if kind == "admbyl" {
         if !snap_p.join("admbyl").is_dir() {

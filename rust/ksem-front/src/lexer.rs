@@ -353,35 +353,35 @@ pub struct PredRule {
 
 pub static PRED_RX: LazyLock<Vec<PredRule>> = LazyLock::new(|| {
     let rules: Vec<(&str, String, &str)> = vec![
-        ("def", r"(?P<v>)(?:이란|란|이라 함은|라 함은)\s.*(?:을|를)?\s*말한다$".into(), "DEF"),
-        ("def2", r"(?P<v>)(?:을|를)?\s*말한다$".into(), "DEF"),
-        ("purpose", r"(?P<v>)(?:을|를)?\s*목적으로\s*한다$".into(), "PURPOSE"),
-        ("enum", r"(?P<v>)(?:다음\s*각\s*호|다음)(?:와|과)\s*같다$".into(), "ENUM"),
-        ("deleg_obl", format!(r"{DELEG7}(?:으로|로)\s*정하여야\s*한다$"), "DELEG_OBL"),
-        ("deleg_perm", format!(r"{DELEG7}(?:으로|로)\s*(?:따로\s*)?정할\s*수\s*있다$"), "DELEG_PERM"),
-        ("deleg", format!(r"{DELEG7}(?:으로|로)\s*(?:따로\s*)?정한다$"), "DELEG"),
-        ("deleg_follow", format!(r"{DELEG4}(?:으로|로)\s*정하는\s*바에\s*따른다$"), "DELEG"),
-        ("exempt", r"(?P<v>)그러하지\s*아니하다$".into(), "EXEMPT"),
-        ("noapply", r"(?P<v>)(?:을|를|은|는)?\s*적용하지\s*아니한다$".into(), "NOAPPLY"),
-        ("apply", r"(?P<v>)(?:을|를)?\s*(?:준용|적용)한다$".into(), "APPLY"),
-        ("follow", r"(?P<v>)에\s*따른다$".into(), "FOLLOW"),
-        ("deem", r"(?P<v>)(?:으로|로)\s*본다$".into(), "DEEM"),
-        ("presume", r"(?P<v>)(?:으로|로)?\s*추정한다$".into(), "PRESUME"),
-        ("penalty", r"(?P<v>)에\s*처한다$".into(), "PENALTY"),
-        ("penalty2", r"(?P<v>)(?:을|를)\s*(?:병과|감경|면제)(?:한다|할\s*수\s*있다)$".into(), "PENALTY"),
-        ("fine", r"(?P<v>)과태료를\s*부과(?:한다|·징수한다)$".into(), "SANCTION"),
-        ("proh", format!(r"{VG}(?:여서는|어서는|아서는|해서는|서는)\s*아니\s*된다$"), "PROH"),
-        ("proh2", format!(r"{VG}(?:하지|되지|받지|두지|지)\s*못한다$"), "PROH"),
-        ("obl_thing", r"(?<=것)(?P<v>이)어야\s*한다$".into(), "OBL"),
-        ("obl", format!(r"{VG}(?:여야|어야|아야|해야|야)\s*한다$"), "OBL"),
-        ("obl2", format!(r"{VG}(?:여야|어야|아야|해야|야)\s*(?:하는\s*것으로\s*)?본다$"), "OBL"),
-        ("noperm", format!(r"{VG}(?:ㄹ|을|할|될|볼|줄|를|를)?\s*수\s*없다$"), "NOPOWER"),
-        ("perm", format!(r"{VG}(?:ㄹ|을|할|될|볼|줄)?\s*수\s*있다$"), "PERM"),
-        ("establish", r"(?P<v>)(?:을|를)?\s*둔다$".into(), "ESTABLISH"),
-        ("establish2", r"(?P<v>)(?:을|를)?\s*둘\s*수\s*있다$".into(), "ESTABLISH"),
-        ("effective", r"(?P<v>)\s*시행한다$".into(), "EFFECTIVE"),
-        ("expire", r"(?P<v>)효력을\s*(?:잃는다|가진다|상실한다)$".into(), "EFFECT"),
-        ("neg", format!(r"{VG}(?:하지|되지|지)\s*아니한다$"), "NEG"),
+        ("def", r"(?P<v>)(?:이란|란|이라 함은|라 함은)\s.*(?:을|를)?\s*말(?:한다|합니다)$".into(), "DEF"),
+        ("def2", r"(?P<v>)(?:을|를)?\s*말(?:한다|합니다)$".into(), "DEF"),
+        ("purpose", r"(?P<v>)(?:을|를)?\s*목적으로\s*(?:한다|합니다)$".into(), "PURPOSE"),
+        ("enum", r"(?P<v>)(?:다음\s*각\s*호|다음)(?:와|과)\s*(?:같다|같습니다)$".into(), "ENUM"),
+        ("deleg_obl", format!(r"{DELEG7}(?:으로|로)\s*정하여야\s*(?:한다|합니다)$"), "DELEG_OBL"),
+        ("deleg_perm", format!(r"{DELEG7}(?:으로|로)\s*(?:따로\s*)?정할\s*수\s*(?:있다|있습니다)$"), "DELEG_PERM"),
+        ("deleg", format!(r"{DELEG7}(?:으로|로)\s*(?:따로\s*)?정(?:한다|합니다)$"), "DELEG"),
+        ("deleg_follow", format!(r"{DELEG4}(?:으로|로)\s*정하는\s*바에\s*(?:따른다|따릅니다)$"), "DELEG"),
+        ("exempt", r"(?P<v>)그러하지\s*(?:아니하다|아니합니다|않습니다)$".into(), "EXEMPT"),
+        ("noapply", r"(?P<v>)(?:을|를|은|는)?\s*적용하지\s*(?:아니한다|아니합니다|않습니다)$".into(), "NOAPPLY"),
+        ("apply", r"(?P<v>)(?:을|를)?\s*(?:준용|적용)(?:한다|합니다)$".into(), "APPLY"),
+        ("follow", r"(?P<v>)에\s*(?:따른다|따릅니다)$".into(), "FOLLOW"),
+        ("deem", r"(?P<v>)(?:으로|로)\s*(?:본다|봅니다)$".into(), "DEEM"),
+        ("presume", r"(?P<v>)(?:으로|로)?\s*추정(?:한다|합니다)$".into(), "PRESUME"),
+        ("penalty", r"(?P<v>)에\s*처(?:한다|합니다)$".into(), "PENALTY"),
+        ("penalty2", r"(?P<v>)(?:을|를)\s*(?:병과|감경|면제)(?:한다|합니다|할\s*수\s*(?:있다|있습니다))$".into(), "PENALTY"),
+        ("fine", r"(?P<v>)과태료를\s*부과(?:한다|합니다|·징수(?:한다|합니다))$".into(), "SANCTION"),
+        ("proh", format!(r"{VG}(?:여서는|어서는|아서는|해서는|서는)\s*아니\s*(?:된다|됩니다)$"), "PROH"),
+        ("proh2", format!(r"{VG}(?:하지|되지|받지|두지|지)\s*(?:못한다|못합니다)$"), "PROH"),
+        ("obl_thing", r"(?<=것)(?P<v>이)어야\s*(?:한다|합니다)$".into(), "OBL"),
+        ("obl", format!(r"{VG}(?:여야|어야|아야|해야|야)\s*(?:한다|합니다)$"), "OBL"),
+        ("obl2", format!(r"{VG}(?:여야|어야|아야|해야|야)\s*(?:하는\s*것으로\s*)?(?:본다|봅니다)$"), "OBL"),
+        ("noperm", format!(r"{VG}(?:ㄹ|을|할|될|볼|줄|를|를)?\s*수\s*(?:없다|없습니다)$"), "NOPOWER"),
+        ("perm", format!(r"{VG}(?:ㄹ|을|할|될|볼|줄)?\s*수\s*(?:있다|있습니다)$"), "PERM"),
+        ("establish", r"(?P<v>)(?:을|를)?\s*(?:둔다|둡니다)$".into(), "ESTABLISH"),
+        ("establish2", r"(?P<v>)(?:을|를)?\s*둘\s*수\s*(?:있다|있습니다)$".into(), "ESTABLISH"),
+        ("effective", r"(?P<v>)\s*시행(?:한다|합니다)$".into(), "EFFECTIVE"),
+        ("expire", r"(?P<v>)효력을\s*(?:잃는다|잃습니다|가진다|가집니다|상실한다|상실합니다)$".into(), "EFFECT"),
+        ("neg", format!(r"{VG}(?:하지|되지|지)\s*(?:아니한다|아니합니다|않습니다)$"), "NEG"),
         ("same", r"(?P<v>)(?:와|과)\s*같다$".into(), "DECL"),
         ("same_also", r"또한\s+(?P<v>같)다$".into(), "DECL"),
         ("decl", format!(r"{VG}(?:한다|된다|진다|있다|없다|이다|본다|둔다|따른다|갖는다|가진다|받는다|잃는다|든다|된다|른다|친다|낸다|합니다|됩니다|입니다|습니다|다)$"), "DECL"),
@@ -471,4 +471,19 @@ pub fn lex_pred(clause: &str) -> Option<Pred> {
         return Some(Pred { rule: r.name, mode: r.mode, pre: strip(&pre).to_string(), verb, deleg });
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn polite_endings_map_to_deontic_modes_not_decl() {
+        assert_eq!(lex_pred("신고를 하여서는 아니 됩니다").unwrap().mode, "PROH");
+        assert_eq!(lex_pred("서류를 제출하여야 합니다").unwrap().mode, "OBL");
+        assert_eq!(lex_pred("자료를 요청할 수 있습니다").unwrap().mode, "PERM");
+        assert_eq!(lex_pred("영업을 할 수 없습니다").unwrap().mode, "NOPOWER");
+        assert_eq!(lex_pred("그러하지 아니합니다").unwrap().mode, "EXEMPT");
+        assert_eq!(lex_pred("적용하지 아니합니다").unwrap().mode, "NOAPPLY");
+    }
 }

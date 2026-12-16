@@ -93,14 +93,166 @@ fn xml_first_tag(xml: &str, tags: &[&str]) -> String {
         if let Some(s) = xml.find(&open) {
             let rest = &xml[s + open.len()..];
             if let Some(e) = rest.find(&close) {
-                let val = rest[..e].trim();
+                let val = strip_cdata_and_entities(rest[..e].trim());
                 if !val.is_empty() {
-                    return val.to_string();
+                    return val;
                 }
             }
         }
     }
     String::new()
+}
+
+fn strip_cdata_and_entities(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    if let Some(inner) = s.strip_prefix("<![CDATA[").and_then(|x| x.strip_suffix("]]>")) {
+        s = inner.to_string();
+    }
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+        .trim()
+        .to_string()
+}
+
+/// XML 문자열에서 `<tag ...>...</tag>` 블록의 내부 문자열을 모두 추출한다.
+fn xml_tag_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
+    let open_prefix = format!("<{tag}");
+    let close_tag = format!("</{tag}>");
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel_start) = xml[pos..].find(&open_prefix) {
+        let start = pos + rel_start;
+        let after_name = start + open_prefix.len();
+        let next_ch = xml[after_name..].chars().next();
+        if !matches!(next_ch, Some('>') | Some(' ') | Some('\t') | Some('\n') | Some('\r') | Some('/')) {
+            pos = after_name;
+            continue;
+        }
+        let Some(gt_rel) = xml[after_name..].find('>') else {
+            break;
+        };
+        let content_start = after_name + gt_rel + 1;
+        // 자가 종료 태그 `<tag .../>` 건너뜀
+        if xml[after_name..after_name + gt_rel].trim_end().ends_with('/') {
+            pos = content_start;
+            continue;
+        }
+        let Some(end_rel) = xml[content_start..].find(&close_tag) else {
+            break;
+        };
+        let content_end = content_start + end_rel;
+        out.push(&xml[content_start..content_end]);
+        pos = content_end + close_tag.len();
+    }
+    out
+}
+
+/// `<부칙>` 섹션에서 부칙 조문을 추출해 `ArticleRow` 목록을 반환한다 (#536).
+fn extract_addenda_articles(
+    raw_str: &str,
+    mst: &str,
+    law_id: &str,
+    effective: NaiveDate,
+    seen_counts: &mut HashMap<(String, i64, i64), i64>,
+    dup_count: &mut usize,
+) -> Vec<ArticleRow> {
+    static ADD_ART_RX: OnceLock<Regex> = OnceLock::new();
+    let art_rx = ADD_ART_RX.get_or_init(|| {
+        Regex::new(r"^\s*제\s*(\d+)\s*조(?:의\s*(\d+))?(?:\s*\(([^)]*)\))?(.*)$").unwrap()
+    });
+
+    let mut out = Vec::new();
+    let mut unit_blocks: Vec<&str> = Vec::new();
+    for sec in xml_tag_blocks(raw_str, "부칙") {
+        let units = xml_tag_blocks(sec, "부칙단위");
+        if units.is_empty() {
+            unit_blocks.push(sec);
+        } else {
+            unit_blocks.extend(units);
+        }
+    }
+
+    for unit in unit_blocks {
+        let p_date = xml_first_tag(unit, &["부칙공포일자", "부칙공포일", "부칙발령일자"]);
+        let p_no = xml_first_tag(unit, &["부칙공포번호", "부칙발령번호"]);
+        let part = match (p_date.is_empty(), p_no.is_empty()) {
+            (false, false) => format!("부칙:{p_date}/{p_no}"),
+            (false, true) => format!("부칙:{p_date}"),
+            (true, false) => format!("부칙:{p_no}"),
+            (true, true) => "부칙".to_string(),
+        };
+        let contents = xml_tag_blocks(unit, "부칙내용");
+        let full_text = if contents.is_empty() {
+            strip_cdata_and_entities(unit)
+        } else {
+            contents
+                .into_iter()
+                .map(strip_cdata_and_entities)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        if full_text.is_empty() {
+            continue;
+        }
+
+        // 부칙 본문을 `제N조(의M)` 단위로 분할; 조 표제가 없으면 jo=0 단일 행으로 적재
+        let mut chunks: Vec<(i64, i64, String, Vec<String>)> = Vec::new();
+        for line in full_text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(c) = art_rx.captures(trimmed) {
+                let jo: i64 = c[1].parse().unwrap_or(0);
+                let jo_br: i64 = c.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+                let title = c.get(3).map(|m| m.as_str().trim().to_string()).unwrap_or_default();
+                chunks.push((jo, jo_br, title, vec![trimmed.to_string()]));
+            } else if let Some(last) = chunks.last_mut() {
+                last.3.push(trimmed.to_string());
+            } else {
+                chunks.push((0, 0, String::new(), vec![trimmed.to_string()]));
+            }
+        }
+
+        for (jo, jo_br, title, lines) in chunks {
+            let text = lines.join("\n");
+            if text.is_empty() {
+                continue;
+            }
+            let key = (part.clone(), jo, jo_br);
+            let ord_idx = *seen_counts.entry(key.clone()).or_insert(0);
+            seen_counts.insert(key, ord_idx + 1);
+            if ord_idx > 0 {
+                *dup_count += 1;
+            }
+            let code = jo * 1000 + jo_br;
+            let body = json!({
+                "code": code,
+                "title": title,
+                "text": text,
+                "deleted": false,
+                "paras": [],
+            });
+            out.push(ArticleRow {
+                mst: mst.to_string(),
+                law_id: law_id.to_string(),
+                part: part.clone(),
+                jo,
+                jo_br,
+                ord: ord_idx,
+                effective: None,
+                valid: format_daterange(effective, None),
+                title,
+                body,
+                text,
+            });
+        }
+    }
+    out
 }
 
 pub struct ArticleRow {
@@ -160,20 +312,25 @@ pub fn extract_version_record(xml_path: &Path, kind: &str, fetched_on: NaiveDate
     let level = normalize_level(kind, &parsed.kind);
     let name = if parsed.name.is_empty() { stem } else { parsed.name.clone() };
 
-    let mut seen_counts: HashMap<(&str, i64, i64), i64> = HashMap::new();
+    let mut seen_counts: HashMap<(String, i64, i64), i64> = HashMap::new();
     let mut articles = Vec::new();
     let mut dup_count = 0usize;
 
     for art in &parsed.articles {
         let code = int_to_i64(&art.code);
         let (jo, jo_br) = (code / 1000, code % 1000);
-        let part = "본칙";
-        let ord_idx = *seen_counts.entry((part, jo, jo_br)).or_insert(0);
-        seen_counts.insert((part, jo, jo_br), ord_idx + 1);
+        let part = "본칙".to_string();
+        let key = (part.clone(), jo, jo_br);
+        let ord_idx = *seen_counts.entry(key.clone()).or_insert(0);
+        seen_counts.insert(key, ord_idx + 1);
         if ord_idx > 0 {
             dup_count += 1;
         }
         let art_eff = art.effective.as_deref().and_then(parse_date);
+        let a_start = match art_eff {
+            Some(ae) if ae >= effective => ae,
+            _ => effective,
+        };
         let paras_json: Vec<Value> = art
             .paras
             .iter()
@@ -203,17 +360,27 @@ pub fn extract_version_record(xml_path: &Path, kind: &str, fetched_on: NaiveDate
         articles.push(ArticleRow {
             mst: mst.clone(),
             law_id: law_id.clone(),
-            part: part.to_string(),
+            part,
             jo,
             jo_br,
             ord: ord_idx,
             effective: art_eff,
-            valid: format_daterange(art_eff.unwrap_or(effective), None),
+            valid: format_daterange(a_start, None),
             title: art.title.clone(),
             body,
             text: article_plain_text(art),
         });
     }
+
+    // <부칙> 조문 추출 및 적재 (#536)
+    articles.extend(extract_addenda_articles(
+        &raw_str,
+        &mst,
+        &law_id,
+        effective,
+        &mut seen_counts,
+        &mut dup_count,
+    ));
 
     Ok(VersionRecord {
         mst,
@@ -340,8 +507,11 @@ fn article_valid_range_sql(
             format!("daterange({}::date, {next_eff}, '[)')", sql_quote_str(a_lower))
         } else {
             format!(
-                "daterange(CASE WHEN {next_eff} IS NOT NULL AND {}::date >= {next_eff} THEN {}::date ELSE {}::date END, {next_eff}, '[)')",
+                "daterange(CASE WHEN {next_eff} IS NOT NULL AND {}::date >= {next_eff} THEN {}::date WHEN {}::date < {}::date THEN {}::date ELSE {}::date END, {next_eff}, '[)')",
                 sql_quote_str(a_lower),
+                sql_quote_str(&v_lower),
+                sql_quote_str(a_lower),
+                sql_quote_str(&v_lower),
                 sql_quote_str(&v_lower),
                 sql_quote_str(a_lower)
             )
@@ -587,5 +757,29 @@ mod tests {
             sql.contains("CASE WHEN (SELECT effective FROM law_version WHERE law_id = 'law:001234' AND mst <> 'law:200' AND effective > '2026-06-01'::date ORDER BY effective ASC LIMIT 1) IS NOT NULL AND '2026-09-01'::date >="),
             "유예 조문 지연 적재 시 소속 판 시행일 기준 상한 조회 및 하한 클램핑 누락: {sql}"
         );
+    }
+
+    #[test]
+    fn extract_addenda_articles_parses_buchi_sections() {
+        let xml = r#"<법령>
+          <부칙>
+            <부칙단위>
+              <부칙공포일자>20240101</부칙공포일자>
+              <부칙공포번호>19999</부칙공포번호>
+              <부칙내용>제1조(시행일) 이 법은 공포한 날부터 시행한다.
+제2조(경과조치) 종전의 규정에 따른 처분은 이 법에 따른 것으로 본다.</부칙내용>
+            </부칙단위>
+          </부칙>
+        </법령>"#;
+        let eff = NaiveDate::from_ymd_opt(2024, 1, 1).unwrap();
+        let mut seen = HashMap::new();
+        let mut dups = 0;
+        let rows = extract_addenda_articles(xml, "law:1", "law:001", eff, &mut seen, &mut dups);
+        assert_eq!(rows.len(), 2, "<부칙> 2개 조문이 모두 추출되어야 함 (#536)");
+        assert_eq!(rows[0].part, "부칙:20240101/19999");
+        assert_eq!(rows[0].jo, 1);
+        assert_eq!(rows[0].title, "시행일");
+        assert_eq!(rows[1].jo, 2);
+        assert_eq!(rows[1].title, "경과조치");
     }
 }

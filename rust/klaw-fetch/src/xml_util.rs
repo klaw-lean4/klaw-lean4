@@ -214,10 +214,13 @@ fn compute_serial_and_body_id(
         }
         SerialSpec::Composite(tags) => {
             let mut parts = Vec::with_capacity(tags.len());
-            for &t in tags {
-                let v = fields.get(t).map(|s| s.trim()).unwrap_or("");
+            for (idx, &t) in tags.iter().enumerate() {
+                let v = fields.get(t).map(|s| sanitize_serial_part(s)).unwrap_or_default();
                 if v.is_empty() {
-                    return (String::new(), None);
+                    if idx == 0 {
+                        return (String::new(), None);
+                    }
+                    continue;
                 }
                 parts.push(v);
             }
@@ -314,8 +317,11 @@ pub fn parse_list_page(bytes: &[u8], spec: &TargetSpec) -> Result<(Option<usize>
                         current_fields.insert(f, active_text.trim().to_string());
                     }
                 } else if in_item && depth == item_depth {
-                    let (serial, body_id) =
+                    let (mut serial, body_id) =
                         compute_serial_and_body_id(&current_fields, spec.serial_spec);
+                    if serial.is_empty() && spec.mode == crate::targets::TargetMode::ListOnly {
+                        serial = sanitize_serial_part(&first_nonempty(&current_fields, spec.id_tags));
+                    }
                     if !serial.is_empty() {
                         let raw_id = first_nonempty(&current_fields, spec.id_tags);
                         let law_id = if raw_id.is_empty() { serial.clone() } else { raw_id };
@@ -496,6 +502,38 @@ mod tests {
         assert_eq!(total, Some(984));
         assert_eq!(items[0].serial, "100_200");
         assert_eq!(items[0].law_id, "001234");
+
+        // 보조 태그(조문일련번호)가 비어 있어도 주 태그(법령일련번호)만으로 드롭되지 않아야 함 (#538)
+        let partial_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<LawSearch>
+  <totalCnt>1</totalCnt>
+  <law>
+    <법령일련번호>100</법령일련번호>
+    <조문일련번호></조문일련번호>
+    <법령ID>001234</법령ID>
+    <법령명한글>테스트법</법령명한글>
+  </law>
+</LawSearch>"#;
+        let (_, partial_items) = parse_list_page(partial_xml.as_bytes(), spec).unwrap();
+        assert_eq!(partial_items.len(), 1);
+        assert_eq!(partial_items[0].serial, "100");
+
+        // ListOnly 타깃(lsAbrv)은 법령일련번호가 비어도 법령ID 폴백으로 수집되어야 함 (#538)
+        let abrv_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<LawSearch>
+  <totalCnt>1</totalCnt>
+  <law>
+    <법령일련번호></법령일련번호>
+    <법령ID>009999</법령ID>
+    <법령명한글>민법</법령명한글>
+    <법령약칭명>민법</법령약칭명>
+  </law>
+</LawSearch>"#;
+        let abrv_spec = find_target("lsAbrv").unwrap();
+        let (_, abrv_items) = parse_list_page(abrv_xml.as_bytes(), abrv_spec).unwrap();
+        assert_eq!(abrv_items.len(), 1);
+        assert_eq!(abrv_items[0].serial, "009999");
+        assert_eq!(abrv_items[0].law_id, "009999");
     }
 
     #[test]
