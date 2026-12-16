@@ -31,11 +31,90 @@ static BRACKET: LazyLock<Regex> = LazyLock::new(|| re(concat!(
     r"|본[ \t]*조[ \t]*개[ \t]*정|본[ \t]*항[ \t]*개[ \t]*정|본[ \t]*호[ \t]*개[ \t]*정|본[ \t]*목[ \t]*개[ \t]*정",
     r"|전[ \t]*문[ \t]*개[ \t]*정|전[ \t]*부[ \t]*개[ \t]*정|전[ \t]*면[ \t]*개[ \t]*정|전[ \t]*면[ \t]*삭[ \t]*제|일[ \t]*부[ \t]*개[ \t]*정|타[ \t]*법[ \t]*개[ \t]*정|제[ \t]*목[ \t]*개[ \t]*정|제[ \t]*목[ \t]*변[ \t]*경|단[ \t]*서(?:조항)?[ \t]*삭[ \t]*제|종[ \t]*전|시행일|법률|대통령령",
     r"|헌법불합치|단순위헌|한정위헌|위헌|(?:종전[ \t]*)?제\s*\d+\s*(?:조|항|호)(?:\s*의\s*\d+)?에서\s*이동)[^\]\〕]*[\]\〕]")));
-static HEAD: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s*(?:\([^)]*\)\s*|\[[^\]]*\]\s*|(?=[①-㊿])|$)"));
 static HEAD_BARE: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s+"));
 static PARA_NO: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*[①-⑳㉑-㉟㊱-㊿]\s*"));
-static ITEM_NO: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*\d+(?:의\d+)?\.\s*"));
 static MOK_NO: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*[가-하]\.\s*"));
+
+fn skip_spaces(s: &str) -> &str {
+    s.trim_start_matches(is_space)
+}
+
+fn take_digits(s: &str) -> Option<(&str, &str)> {
+    let end = s.find(|c: char| !c.is_numeric()).unwrap_or(s.len());
+    if end == 0 {
+        None
+    } else {
+        Some((&s[..end], &s[end..]))
+    }
+}
+
+fn balanced_end(s: &str, open: char, close: char) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, c) in s.char_indices() {
+        if c == open {
+            depth += 1;
+        } else if c == close {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                return Some(i + c.len_utf8());
+            }
+        }
+    }
+    None
+}
+
+/// 제목 괄호가 중첩돼도 조 머리말 전체를 벗긴다 (#581).
+fn strip_article_head(s: &str) -> Option<&str> {
+    let s = skip_spaces(s).strip_prefix('제')?;
+    let (_, s) = take_digits(skip_spaces(s))?;
+    let mut s = skip_spaces(s).strip_prefix('조')?;
+    if let Some(rest) = skip_spaces(s).strip_prefix('의') {
+        let (_, rest) = take_digits(skip_spaces(rest))?;
+        s = rest;
+    }
+    let s = skip_spaces(s);
+    if s.is_empty() || s.chars().next().map_or(false, |c| ('①'..='㊿').contains(&c)) {
+        return Some(s);
+    }
+    let (open, close) = match s.chars().next()? {
+        '(' => ('(', ')'),
+        '[' => ('[', ']'),
+        _ => return None,
+    };
+    let end = balanced_end(s, open, close)?;
+    Some(skip_spaces(&s[end..]))
+}
+
+/// 선두 소수·날짜를 호 번호로 절삭하지 않는다 (#581).
+fn strip_item_no(s: &str) -> &str {
+    let t = skip_spaces(s);
+    let Some((no, mut rest)) = take_digits(t) else {
+        return s;
+    };
+    if let Some(branch) = rest.strip_prefix('의') {
+        let Some((_, after_branch)) = take_digits(branch) else {
+            return s;
+        };
+        rest = after_branch;
+    }
+    let Some(after_dot) = rest.strip_prefix('.') else {
+        return s;
+    };
+    // 1.5배 같은 소수는 호 번호가 아니다.
+    if after_dot.chars().next().map_or(false, |c| c.is_numeric()) {
+        return s;
+    }
+    // 2026. 1. 1. 같은 날짜도 호 번호가 아니다.
+    if no.chars().count() == 4 {
+        let after_spaces = skip_spaces(after_dot);
+        if let Some((_, after_month)) = take_digits(after_spaces) {
+            if after_month.starts_with('.') {
+                return s;
+            }
+        }
+    }
+    skip_spaces(after_dot)
+}
 
 fn clean_trans(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -78,13 +157,13 @@ pub fn clean(s: &str, article: bool) -> String {
     }
     s = py::sub(&AMEND, &s, "", 0);
     s = py::sub(&BRACKET, &s, "", 0);
-    if HEAD.is_match(&s).unwrap_or(false) {
-        s = py::sub(&HEAD, &s, "", 1);
+    if let Some(rest) = strip_article_head(&s) {
+        s = rest.to_string();
     } else if article {
         s = py::sub(&HEAD_BARE, &s, "", 1);
     }
     s = py::sub(&PARA_NO, &s, "", 1);
-    s = py::sub(&ITEM_NO, &s, "", 1);
+    s = strip_item_no(&s).to_string();
     s = py::sub(&MOK_NO, &s, "", 1);
     join_ws(&s)
 }
@@ -498,6 +577,24 @@ mod clean_tests {
         assert_eq!(
             clean("제8조(공백항인용) 제5조 제1항을 위반한 자는 1년 이하의 징역에 처한다.", true),
             "제5조 제1항을 위반한 자는 1년 이하의 징역에 처한다."
+        );
+    }
+
+    #[test]
+    fn clean_preserves_leading_decimal_and_date() {
+        assert_eq!(clean("제8조(과태료) 1.5배의 금액을 부과한다.", true), "1.5배의 금액을 부과한다.");
+        assert_eq!(clean("① 1.5배의 금액을 부과한다.", false), "1.5배의 금액을 부과한다.");
+        assert_eq!(
+            clean("제8조(시행일) 2026. 1. 1.부터 시행한다.", true),
+            "2026. 1. 1.부터 시행한다."
+        );
+    }
+
+    #[test]
+    fn clean_preserves_nested_parentheses_in_article_title() {
+        assert_eq!(
+            clean("제1조(정의(용어)) 이 훈령에서 사용하는 용어는 다음과 같다.", true),
+            "이 훈령에서 사용하는 용어는 다음과 같다."
         );
     }
 
