@@ -292,13 +292,46 @@ fn articles_from_text(full: &str) -> R<Vec<Art>> {
     // #550: 장·절 인용으로 시작하는 본문 행과 서술어로 끝나는 문장은 표제가 아니다.
     let owned;
     let full: &str = if rx().heading_any.is_match(full) {
+        let ends_with_da = |ln: &str| -> bool {
+            let mut s = strip(ln);
+            while !s.is_empty() {
+                if s.ends_with('>') {
+                    if let Some(i) = s.rfind('<') {
+                        s = strip(&s[..i]);
+                        continue;
+                    }
+                } else if s.ends_with(']') {
+                    if let Some(i) = s.rfind('[') {
+                        s = strip(&s[..i]);
+                        continue;
+                    }
+                } else if s.ends_with('〉') {
+                    if let Some(i) = s.rfind('〈') {
+                        s = strip(&s[..i]);
+                        continue;
+                    }
+                } else if s.ends_with(')') {
+                    if let Some(i) = s.rfind('(') {
+                        s = strip(&s[..i]);
+                        continue;
+                    }
+                } else if s.ends_with("&gt;") {
+                    if let Some(i) = s.rfind("&lt;") {
+                        s = strip(&s[..i]);
+                        continue;
+                    }
+                }
+                break;
+            }
+            s.ends_with("다.")
+        };
         owned = full
             .split('\n')
             .filter(|ln| {
                 !(rx().heading_line.is_match(ln)
                     && !rx().heading_ref_range.is_match(ln)
                     && !rx().heading_ref_body.is_match(ln)
-                    && !strip(ln).ends_with("다."))
+                    && !ends_with_da(ln))
             })
             .collect::<Vec<&str>>()
             .join("\n");
@@ -1711,6 +1744,23 @@ mod heading_tests {
 
         // 접속어가 든 실제 표제는 계속 제거한다.
         let arts = articles_from_text("제1조(목적) 가.\n제2장 조직 및 운영\n제2조(소장) ① 나.").unwrap();
+        assert_eq!(arts[0].text, "제1조(목적) 가.");
+
+        // 문장 끝에 개정 연혁 태그가 붙은 서술형 본문 행도 보존한다 (#550).
+        let arts = articles_from_text(
+            "제1조(목적) 가.\n제2장 조직에 관한 사항은 별표와 같다. <개정 2024. 1. 1.>\n제2조(소장) ① 나.",
+        )
+        .unwrap();
+        assert!(arts[0].text.contains("제2장 조직에 관한 사항은 별표와 같다. <개정 2024. 1. 1.>"), "{}", arts[0].text);
+
+        let arts = articles_from_text(
+            "제1조(목적) 가.\n제2장 조직에 관한 사항은 별표와 같다. [전문개정 2024. 1. 1.]\n제2조(소장) ① 나.",
+        )
+        .unwrap();
+        assert!(arts[0].text.contains("제2장 조직에 관한 사항은 별표와 같다. [전문개정 2024. 1. 1.]"), "{}", arts[0].text);
+
+        // 개정 연혁 태그가 붙은 실제 표제는 계속 제거한다.
+        let arts = articles_from_text("제1조(목적) 가.\n제2장 조직 및 운영 <개정 2024. 1. 1.>\n제2조(소장) ① 나.").unwrap();
         assert_eq!(arts[0].text, "제1조(목적) 가.");
     }
 }
