@@ -13,3 +13,6 @@ pub mod key;
 pub mod manifest;
 pub mod pack;
 pub mod search_idx;
+
+#[cfg(test)]
+mod bench;

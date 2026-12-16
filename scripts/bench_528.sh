@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# #528 Phase 5A 측정 기반선. 합성 데이터만 사용하며 BENCH528 한 줄 JSON을 낸다.
+# 사용법: bash scripts/bench_528.sh [반복 횟수]
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+rounds="${1:-2}"
+
+case "$rounds" in
+  ''|*[!0-9]*)
+    echo "반복 횟수는 양의 정수여야 합니다: $rounds" >&2
+    exit 2
+    ;;
+esac
+if [ "$rounds" -lt 1 ]; then
+  echo "반복 횟수는 양의 정수여야 합니다: $rounds" >&2
+  exit 2
+fi
+
+for i in $(seq 1 "$rounds"); do
+  echo "BENCH528_RUN $i/$rounds"
+  log_store=$(cargo test --manifest-path rust/klaw-store/Cargo.toml --release bench_528 -- \
+    --ignored --nocapture --test-threads=1 2>/dev/null)
+  echo "$log_store" | grep -o 'BENCH528 {.*}' || true
+  log_remote=$(cargo test --manifest-path ops/remote/Cargo.toml --release --test bench_528_cas bench_528 -- \
+    --ignored --nocapture --test-threads=1 2>/dev/null)
+  echo "$log_remote" | grep -o 'BENCH528 {.*}' || true
+done
