@@ -685,15 +685,18 @@ pub struct LawNodeView<'a> {
 /// [`GraphLayout`] 검증과 조회 경로를 그대로 재사용할 수 있다.
 #[derive(Debug, Clone)]
 pub enum GraphBacking {
-    /// `Arc<[u8]>` 힙 백킹. 파일 경로는 이 백킹으로 읽어 들인다.
-    Heap(Arc<[u8]>),
+    /// 힙 백킹. 파일에서 읽은 `Vec<u8>` 을 `Arc` 로 감싸 한 벌만 상주시킨다.
+    ///
+    /// `Arc<[u8]>` 대신 `Arc<Vec<u8>>` 을 쓰는 이유는 `fs::read` 가 돌려준 버퍼를
+    /// 복사 없이 그대로 백킹으로 넘기기 위해서다(`Arc::<[u8]>::from(Vec)` 은 복사한다).
+    Heap(Arc<Vec<u8>>),
 }
 
 impl GraphBacking {
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
         match self {
-            Self::Heap(data) => data,
+            Self::Heap(data) => data.as_slice(),
         }
     }
 
@@ -955,18 +958,25 @@ pub struct KlawGraphView {
 
 impl KlawGraphView {
     /// 파일을 읽어 힙 백킹 뷰를 만든다. 손상 입력은 [`GraphLayout::parse`] 에서 거부한다.
+    ///
+    /// 읽은 버퍼를 복사하지 않고 그대로 백킹으로 넘긴다.
     pub fn from_file(path: &Path) -> Result<Self, String> {
         let raw = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Self::from_arc(Arc::from(raw))
+        Self::from_shared(Arc::new(raw))
     }
 
-    /// 소형 파일·테스트용 바이트 입력 경로. 입력을 힙(`Arc<[u8]>`)으로 복사해 뷰를 만든다.
+    /// 소형 파일·테스트용 바이트 입력 경로. 입력을 힙으로 복사해 뷰를 만든다.
     pub fn from_bytes(data: &[u8]) -> Result<Self, String> {
-        Self::from_arc(Arc::from(data))
+        Self::from_shared(Arc::new(data.to_vec()))
     }
 
-    /// 호출자가 소유한 `Arc<[u8]>` 을 그대로 백킹으로 사용한다.
+    /// 호출자가 소유한 `Arc<[u8]>` 을 백킹으로 사용한다(불가피하게 한 번 복사한다).
     pub fn from_arc(data: Arc<[u8]>) -> Result<Self, String> {
+        Self::from_shared(Arc::new(data.to_vec()))
+    }
+
+    /// 호출자가 소유한 버퍼를 복사 없이 백킹으로 쓴다.
+    pub fn from_shared(data: Arc<Vec<u8>>) -> Result<Self, String> {
         let backing = GraphBacking::Heap(data);
         let layout = GraphLayout::parse(backing.as_bytes())?;
         Ok(Self { backing, layout })
@@ -1106,6 +1116,397 @@ impl KlawGraphView {
             let meta = edge_meta_at(buf, meta_off, eid as usize);
             (src, meta)
         })
+    }
+
+    /// 정방향 인접 간선 구간 `[s, e)` (간선 인덱스).
+    #[inline]
+    fn fwd_range(&self, u: u32) -> (usize, usize) {
+        if (u as usize) < self.layout.total_nodes {
+            (
+                read_u32_at(self.bytes(), self.layout.fwd_offsets_off, u as usize) as usize,
+                read_u32_at(self.bytes(), self.layout.fwd_offsets_off, u as usize + 1) as usize,
+            )
+        } else {
+            (0, 0)
+        }
+    }
+
+    /// 역방향 인접 구간 `[s, e)` (역간선 인덱스).
+    #[inline]
+    fn rev_range(&self, v: u32) -> (usize, usize) {
+        if (v as usize) < self.layout.total_nodes {
+            (
+                read_u32_at(self.bytes(), self.layout.rev_offsets_off, v as usize) as usize,
+                read_u32_at(self.bytes(), self.layout.rev_offsets_off, v as usize + 1) as usize,
+            )
+        } else {
+            (0, 0)
+        }
+    }
+
+    #[inline]
+    fn art_law_idx(&self, idx: usize) -> u32 {
+        let p = self.layout.arts_off + idx * 12;
+        let buf = &self.bytes()[p..p + 12];
+        u32::from_le_bytes(buf[0..4].try_into().unwrap())
+    }
+
+    /// `law_idx` 에 속한 조문 구간 `[s, e)` (조문 테이블 인덱스).
+    ///
+    /// `arts` 테이블은 `(law_idx, jo, jo_br, ord)` 오름차순 불변식(`KlawGraph::build` 와
+    /// 직렬화 순서)을 따르므로 이진 탐색으로 경계를 찾는다. 전 조문을 훑던
+    /// `arts.iter().filter(...)` 와 결과가 같다.
+    pub fn arts_range(&self, law_idx: u32) -> (usize, usize) {
+        let n = self.layout.n_arts;
+        let mut lo = 0usize;
+        let mut hi = n;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.art_law_idx(mid) < law_idx {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let start = lo;
+        let mut hi = n;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.art_law_idx(mid) <= law_idx {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        (start, lo)
+    }
+}
+
+/// 소유 그래프 노드의 차용 뷰. `KlawGraph` 와 `KlawGraphView` 가 같은 필드 집합을
+/// 돌려주게 하는 공통 타입이다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LawRef<'a> {
+    pub law_id: &'a str,
+    pub name: &'a str,
+    pub kind: &'a str,
+    pub mst: &'a str,
+    pub effective: &'a str,
+}
+
+impl<'a> From<&'a LawNode> for LawRef<'a> {
+    fn from(n: &'a LawNode) -> Self {
+        Self {
+            law_id: &n.law_id,
+            name: &n.name,
+            kind: &n.kind,
+            mst: &n.mst,
+            effective: &n.effective,
+        }
+    }
+}
+
+impl<'a> From<LawNodeView<'a>> for LawRef<'a> {
+    fn from(n: LawNodeView<'a>) -> Self {
+        Self {
+            law_id: n.law_id,
+            name: n.name,
+            kind: n.kind,
+            mst: n.mst,
+            effective: n.effective,
+        }
+    }
+}
+
+/// 정방향 1-hop 간선 순회자. 소유 그래프는 슬라이스 둘을 zip 하고,
+/// 뷰는 바이트 슬라이스에서 레코드를 읽는다. 호출당 할당이 없다.
+pub enum OutEdgeIter<'a> {
+    Owned {
+        targets: std::slice::Iter<'a, u32>,
+        metas: std::slice::Iter<'a, EdgeMeta>,
+    },
+    View {
+        buf: &'a [u8],
+        targets_off: usize,
+        meta_off: usize,
+        idx: usize,
+        end: usize,
+    },
+}
+
+impl Iterator for OutEdgeIter<'_> {
+    type Item = (u32, EdgeMeta);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Owned { targets, metas } => Some((*targets.next()?, metas.next()?.clone())),
+            Self::View {
+                buf,
+                targets_off,
+                meta_off,
+                idx,
+                end,
+            } => {
+                if *idx >= *end {
+                    return None;
+                }
+                let target = read_u32_at(buf, *targets_off, *idx);
+                let meta = edge_meta_at(buf, *meta_off, *idx);
+                *idx += 1;
+                Some((target, meta))
+            }
+        }
+    }
+}
+
+/// 역방향 1-hop 원천 순회자.
+pub enum InSourceIter<'a> {
+    Owned(std::slice::Iter<'a, u32>),
+    View {
+        buf: &'a [u8],
+        sources_off: usize,
+        idx: usize,
+        end: usize,
+    },
+}
+
+impl Iterator for InSourceIter<'_> {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Owned(it) => it.next().copied(),
+            Self::View {
+                buf,
+                sources_off,
+                idx,
+                end,
+            } => {
+                if *idx >= *end {
+                    return None;
+                }
+                let src = read_u32_at(buf, *sources_off, *idx);
+                *idx += 1;
+                Some(src)
+            }
+        }
+    }
+}
+
+/// 한 법령의 조문 순회자. 두 백킹 모두 `(law_idx, jo, jo_br, ord)` 오름차순을 유지한다.
+pub enum LawArtsIter<'a> {
+    Owned(std::slice::Iter<'a, ArtNode>),
+    View {
+        buf: &'a [u8],
+        arts_off: usize,
+        idx: usize,
+        end: usize,
+    },
+}
+
+impl Iterator for LawArtsIter<'_> {
+    type Item = ArtNode;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Owned(it) => it.next().cloned(),
+            Self::View {
+                buf,
+                arts_off,
+                idx,
+                end,
+            } => {
+                if *idx >= *end {
+                    return None;
+                }
+                let p = *arts_off + *idx * 12;
+                let rec = &buf[p..p + 12];
+                *idx += 1;
+                Some(ArtNode {
+                    law_idx: u32::from_le_bytes(rec[0..4].try_into().unwrap()),
+                    jo: u32::from_le_bytes(rec[4..8].try_into().unwrap()),
+                    jo_br: u16::from_le_bytes(rec[8..10].try_into().unwrap()),
+                    ord: u16::from_le_bytes(rec[10..12].try_into().unwrap()),
+                })
+            }
+        }
+    }
+}
+
+/// Plane 1 그래프 읽기 경로가 쓰는 공통 접근자.
+///
+/// 소유 `KlawGraph`(파싱된 `Vec`/CSR)와 제로카피 `KlawGraphView`(파일 바이트 백킹)를
+/// 같은 메서드 집합으로 다룬다. 서빙 코드는 백킹을 알지 못하므로 두 경로의 조회·순회
+/// 규칙이 한 곳에 모이고, 응답 동치는 [`GraphStore`] 수준에서 시험한다.
+#[derive(Debug, Clone)]
+pub enum GraphStore {
+    Owned(KlawGraph),
+    View(KlawGraphView),
+}
+
+impl GraphStore {
+    pub fn owned(graph: KlawGraph) -> Self {
+        Self::Owned(graph)
+    }
+
+    pub fn view(view: KlawGraphView) -> Self {
+        Self::View(view)
+    }
+
+    /// 실제 백킹 종류. `"owned"`(파싱된 소유 구조) 또는 `"view"`(제로카피 바이트 뷰).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Owned(_) => "owned",
+            Self::View(_) => "view",
+        }
+    }
+
+    /// 백킹 구현 세부 이름(`"heap_owned"` / `"heap"`). 진단·로그용.
+    pub fn backing_detail(&self) -> &'static str {
+        match self {
+            Self::Owned(_) => "heap_owned",
+            Self::View(v) => v.backing_kind(),
+        }
+    }
+
+    pub fn snap_date(&self) -> &str {
+        match self {
+            Self::Owned(g) => &g.snap_date,
+            Self::View(v) => v.snap_date(),
+        }
+    }
+
+    pub fn laws_len(&self) -> usize {
+        match self {
+            Self::Owned(g) => g.laws.len(),
+            Self::View(v) => v.laws_len(),
+        }
+    }
+
+    pub fn arts_len(&self) -> usize {
+        match self {
+            Self::Owned(g) => g.arts.len(),
+            Self::View(v) => v.arts_len(),
+        }
+    }
+
+    pub fn ext_sentinels_len(&self) -> usize {
+        match self {
+            Self::Owned(g) => g.ext_sentinels.len(),
+            Self::View(v) => v.ext_sentinels_len(),
+        }
+    }
+
+    pub fn node_count(&self) -> usize {
+        match self {
+            Self::Owned(g) => g.node_count(),
+            Self::View(v) => v.node_count(),
+        }
+    }
+
+    pub fn edge_count(&self) -> usize {
+        match self {
+            Self::Owned(g) => g.edge_count(),
+            Self::View(v) => v.edge_count(),
+        }
+    }
+
+    pub fn find_law_idx(&self, law_id: &str) -> Option<u32> {
+        match self {
+            Self::Owned(g) => g.find_law_idx(law_id),
+            Self::View(v) => v.find_law_idx(law_id),
+        }
+    }
+
+    pub fn law(&self, idx: usize) -> Option<LawRef<'_>> {
+        match self {
+            Self::Owned(g) => g.laws.get(idx).map(LawRef::from),
+            Self::View(v) => v.law(idx).map(LawRef::from),
+        }
+    }
+
+    pub fn ext_sentinel(&self, idx: usize) -> Option<&str> {
+        match self {
+            Self::Owned(g) => g.ext_sentinels.get(idx).map(|s| s.as_str()),
+            Self::View(v) => v.ext_sentinel(idx),
+        }
+    }
+
+    /// 1-hop 정방향 간선. 소유 그래프에서도 할당이 없다(슬라이스 zip).
+    pub fn out_edges(&self, u: u32) -> OutEdgeIter<'_> {
+        match self {
+            Self::Owned(g) => {
+                let idx = u as usize;
+                if idx + 1 < g.fwd_offsets.len() {
+                    let s = g.fwd_offsets[idx] as usize;
+                    let e = g.fwd_offsets[idx + 1] as usize;
+                    OutEdgeIter::Owned {
+                        targets: g.fwd_targets[s..e].iter(),
+                        metas: g.fwd_meta[s..e].iter(),
+                    }
+                } else {
+                    OutEdgeIter::Owned {
+                        targets: [].iter(),
+                        metas: [].iter(),
+                    }
+                }
+            }
+            Self::View(v) => {
+                let (s, e) = v.fwd_range(u);
+                OutEdgeIter::View {
+                    buf: v.bytes(),
+                    targets_off: v.layout.fwd_targets_off,
+                    meta_off: v.layout.fwd_meta_off,
+                    idx: s,
+                    end: e,
+                }
+            }
+        }
+    }
+
+    /// 1-hop 역방향 원천.
+    pub fn in_sources(&self, v_id: u32) -> InSourceIter<'_> {
+        match self {
+            Self::Owned(g) => {
+                let idx = v_id as usize;
+                if idx + 1 < g.rev_offsets.len() {
+                    let s = g.rev_offsets[idx] as usize;
+                    let e = g.rev_offsets[idx + 1] as usize;
+                    InSourceIter::Owned(g.rev_sources[s..e].iter())
+                } else {
+                    InSourceIter::Owned([].iter())
+                }
+            }
+            Self::View(v) => {
+                let (s, e) = v.rev_range(v_id);
+                InSourceIter::View {
+                    buf: v.bytes(),
+                    sources_off: v.layout.rev_sources_off,
+                    idx: s,
+                    end: e,
+                }
+            }
+        }
+    }
+
+    /// 한 법령의 조문들. `(law_idx, jo, jo_br, ord)` 오름차순이며, 전 조문을 훑는
+    /// `arts.iter().filter(...)` 와 결과가 같다.
+    pub fn law_arts(&self, law_idx: u32) -> LawArtsIter<'_> {
+        match self {
+            Self::Owned(g) => {
+                let lo = g.arts.partition_point(|a| a.law_idx < law_idx);
+                let hi = g.arts.partition_point(|a| a.law_idx <= law_idx);
+                LawArtsIter::Owned(g.arts[lo..hi].iter())
+            }
+            Self::View(v) => {
+                let (s, e) = v.arts_range(law_idx);
+                LawArtsIter::View {
+                    buf: v.bytes(),
+                    arts_off: v.layout.arts_off,
+                    idx: s,
+                    end: e,
+                }
+            }
+        }
     }
 }
 
@@ -1543,5 +1944,163 @@ mod tests {
         assert_view_matches_owned(&old_view, &g1);
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    fn random_graph(seed: u64, n_laws: usize, n_edges: usize) -> KlawGraph {
+        // 결정적 의사난수(테스트 전용). 외부 크레이트 없이 같은 입력에서 같은 그래프를 만든다.
+        let mut state = seed | 1;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let laws: Vec<LawNode> = (0..n_laws)
+            .map(|i| LawNode {
+                law_id: format!("법률:{:04}", (i * 7) % n_laws),
+                name: format!("합성법{i}"),
+                kind: "법률".into(),
+                mst: format!("{}", 1000 + i),
+                effective: "20260101".into(),
+            })
+            .collect();
+        let mut edges = Vec::with_capacity(n_edges);
+        for _ in 0..n_edges {
+            let a = (next() as usize) % n_laws;
+            let b = (next() as usize) % n_laws;
+            let kind = match next() % 4 {
+                0 => EdgeKind::Cite,
+                1 => EdgeKind::Junyong,
+                2 => EdgeKind::Delegate,
+                _ => EdgeKind::Amend,
+            };
+            edges.push(EdgeInput {
+                src_law: format!("법률:{a:04}"),
+                dst_law: if next() % 11 == 0 {
+                    format!("미수집:{}", next() % 5)
+                } else {
+                    format!("법률:{b:04}")
+                },
+                kind,
+                src_art_jo: (next() % 5) as u32,
+                dst_art_jo: (next() % 5) as u32,
+                is_external: false,
+            });
+        }
+        let mut arts = Vec::new();
+        for law in 0..n_laws {
+            for jo in 0..3u32 {
+                if next() % 4 == 0 {
+                    continue;
+                }
+                arts.push(ArtNode {
+                    law_idx: law as u32,
+                    jo,
+                    jo_br: (next() % 2) as u16,
+                    ord: (next() % 2) as u16,
+                });
+            }
+        }
+        KlawGraph::build("2026-12-17", laws, arts, edges)
+    }
+
+    fn assert_stores_agree(owned: &GraphStore, view: &GraphStore) {
+        assert_eq!(owned.kind(), "owned");
+        assert_eq!(view.kind(), "view");
+        assert_eq!(owned.snap_date(), view.snap_date());
+        assert_eq!(owned.laws_len(), view.laws_len());
+        assert_eq!(owned.arts_len(), view.arts_len());
+        assert_eq!(owned.ext_sentinels_len(), view.ext_sentinels_len());
+        assert_eq!(owned.node_count(), view.node_count());
+        assert_eq!(owned.edge_count(), view.edge_count());
+        // 법령 노드 전수: id·이름·종류·mst·시행일과 조문 순서가 같아야 한다.
+        for idx in 0..owned.node_count() {
+            let a = owned.law(idx);
+            let b = view.law(idx);
+            assert_eq!(a, b, "law {idx} 불일치");
+            let arts_a: Vec<ArtNode> = owned.law_arts(idx as u32).collect();
+            let arts_b: Vec<ArtNode> = view.law_arts(idx as u32).collect();
+            assert_eq!(arts_a, arts_b, "law {idx} 조문 불일치");
+            // 이진 탐색 구간이 전 조문 필터와 같은지 확인한다.
+            let filtered: Vec<ArtNode> = match owned {
+                GraphStore::Owned(g) => g
+                    .arts
+                    .iter()
+                    .filter(|a| a.law_idx == idx as u32)
+                    .cloned()
+                    .collect(),
+                GraphStore::View(_) => unreachable!(),
+            };
+            assert_eq!(arts_a, filtered, "law {idx} 조문 구간 불일치");
+            let out_a: Vec<(u32, EdgeMeta)> = owned.out_edges(idx as u32).collect();
+            let out_b: Vec<(u32, EdgeMeta)> = view.out_edges(idx as u32).collect();
+            assert_eq!(out_a, out_b, "law {idx} 정방향 간선 불일치");
+            let in_a: Vec<u32> = owned.in_sources(idx as u32).collect();
+            let in_b: Vec<u32> = view.in_sources(idx as u32).collect();
+            assert_eq!(in_a, in_b, "law {idx} 역방향 원천 불일치");
+        }
+        for idx in 0..owned.ext_sentinels_len() {
+            assert_eq!(owned.ext_sentinel(idx), view.ext_sentinel(idx));
+        }
+        // 범위 밖 인덱스는 양쪽 모두 빈 결과여야 한다.
+        let out_of_range = owned.node_count() as u32 + 3;
+        assert_eq!(
+            owned.out_edges(out_of_range).count(),
+            view.out_edges(out_of_range).count()
+        );
+        assert_eq!(
+            owned.in_sources(out_of_range).count(),
+            view.in_sources(out_of_range).count()
+        );
+        assert_eq!(
+            owned.law_arts(out_of_range).count(),
+            view.law_arts(out_of_range).count()
+        );
+        assert!(owned.law(owned.laws_len() + 2).is_none());
+        assert!(view.law(view.laws_len() + 2).is_none());
+    }
+
+    #[test]
+    fn graph_store_owned_and_view_agree_on_random_graphs() {
+        for (seed, laws, edges) in [(1u64, 32usize, 200usize), (7, 4, 12), (0x528, 120, 900)] {
+            let g = random_graph(seed, laws, edges);
+            let bytes = g.to_bytes();
+            let owned = GraphStore::owned(KlawGraph::from_bytes(&bytes).unwrap());
+            let view = GraphStore::view(KlawGraphView::from_bytes(&bytes).unwrap());
+            assert_stores_agree(&owned, &view);
+            // 같은 바이트에서 다시 만든 소유 그래프도 동일하다(직렬화 왕복 불변).
+            assert_eq!(g, *match &owned {
+                GraphStore::Owned(g) => g,
+                _ => unreachable!(),
+            });
+        }
+    }
+
+    #[test]
+    fn graph_store_law_arts_range_matches_full_scan_with_dense_and_empty_laws() {
+        // 조문이 몰린 법령과 조문이 하나도 없는 법령이 섞인 그래프에서 구간 탐색을 확인한다.
+        let laws = vec![
+            LawNode { law_id: "법률:001".into(), name: "A".into(), kind: "법률".into(), mst: "1".into(), effective: "20260101".into() },
+            LawNode { law_id: "법률:002".into(), name: "B".into(), kind: "법률".into(), mst: "2".into(), effective: "20260101".into() },
+            LawNode { law_id: "법률:003".into(), name: "C".into(), kind: "법률".into(), mst: "3".into(), effective: "20260101".into() },
+        ];
+        let arts = vec![
+            ArtNode { law_idx: 0, jo: 1, jo_br: 0, ord: 0 },
+            ArtNode { law_idx: 0, jo: 2, jo_br: 0, ord: 0 },
+            ArtNode { law_idx: 0, jo: 2, jo_br: 1, ord: 0 },
+            ArtNode { law_idx: 2, jo: 1, jo_br: 0, ord: 0 },
+        ];
+        let g = KlawGraph::build("2026-12-17", laws, arts, vec![]);
+        let bytes = g.to_bytes();
+        let view = KlawGraphView::from_bytes(&bytes).unwrap();
+        assert_eq!(view.arts_range(0), (0, 3));
+        assert_eq!(view.arts_range(1), (3, 3));
+        assert_eq!(view.arts_range(2), (3, 4));
+        assert_eq!(view.arts_range(3), (4, 4));
+        let store = GraphStore::owned(g);
+        assert_eq!(store.law_arts(0).count(), 3);
+        assert_eq!(store.law_arts(1).count(), 0);
+        assert_eq!(store.law_arts(2).count(), 1);
+        assert_eq!(store.law_arts(3).count(), 0);
     }
 }

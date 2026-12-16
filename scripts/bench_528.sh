@@ -25,4 +25,8 @@ for i in $(seq 1 "$rounds"); do
   log_remote=$(cargo test --manifest-path ops/remote/Cargo.toml --release --test bench_528_cas bench_528 -- \
     --ignored --nocapture --test-threads=1 2>/dev/null)
   echo "$log_remote" | grep -o 'BENCH528 {.*}' || true
+  # 로드맵 N2: 그래프 백킹(owned/view) 기동 RSS·콜드 오픈. 규모는 KLAW_BENCH_N2_LAWS/REFS/NORMS.
+  log_serve=$(cargo test --manifest-path db/klaw-serve/Cargo.toml --release n2_bench -- \
+    --ignored --nocapture --test-threads=1 2>/dev/null)
+  echo "$log_serve" | grep -o 'BENCH528 {.*}' || true
 done

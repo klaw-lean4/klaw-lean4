@@ -24,7 +24,7 @@
 |---|---|---|
 | Phase 5A 측정 기반선 | 완료 | `scripts/bench_528.sh`, `BENCH528` JSON |
 | Phase 5B 그래프 뷰 백킹·손상 검증 | 1차 완료(백킹 추상화·검증·RSS 하네스) | PR #571 |
-| Phase 5B `klaw-serve` 실연결·기동 RSS | 미착수 | `ServeState`는 아직 소유 `KlawGraph` |
+| Phase 5B `klaw-serve` 실연결·기동 RSS | 완료(기본 `view`, `owned` 폴백 스위치) | 아래 N2 |
 | Phase 5C 압축 천장·포맷 방어 | 완료(측정·거부 경로), v2 쓰기 전환은 의존성 게이트 대기 | PR #572 |
 | Phase 5D psql 풀 강화 | 완료(사전 기동·데드라인·세션 초기화·지표) | PR #572 |
 | Phase 5E 통합 검증·관측 | 1차 완료(SSE 상한/누수, claim·result 회계, 5B/5C/5D 지표) | PR #574 |
@@ -53,7 +53,7 @@
   - `/v1/laws/{id}/shortest-path`·`/impact` 기존 HTTP 테스트 그대로 통과.
 - 종료 조건 충족: 동치 ✓, 1/10 이하 지연 ✓(약 1/800), 기존 응답 불변 ✓.
 
-### N2. `klaw-serve` 그래프 적재를 `KlawGraphView`로 전환 (5B 종료 조건)
+### N2. `klaw-serve` 그래프 적재를 `KlawGraphView`로 전환 (5B 종료 조건) — ✅ 완료
 
 - 대상: `db/klaw-serve/src/lib.rs`(`ServeState::load*`, 그래프 read 경로),
   `rust/klaw-store/src/manifest.rs`(`open_store_view`)
@@ -67,6 +67,44 @@
   - 같은 스토어로 두 백킹의 모든 엔드포인트 응답이 바이트 단위로 같다.
   - 실데이터 세대에서 기동 `VmRSS` -40%, 콜드 열기 < 50ms(Phase 5A 기반선 대비).
   - 폴백 스위치가 동작하고 `/metrics`의 `klaw_serve_graph_backing_info`가 바뀐다.
+- 구현 (2026-12-17):
+  - `rust/klaw-store/src/graph.rs`: `GraphStore`(소유 `KlawGraph` / `KlawGraphView` 공통
+    접근자)와 할당 없는 순회자 `OutEdgeIter`·`InSourceIter`·`LawArtsIter`, `LawRef` 추가.
+    뷰의 조문 구간은 `arts` 테이블 `(law_idx, jo, jo_br, ord)` 정렬 불변식에 기대어
+    이진 탐색(`arts_range`)으로 찾는다(전 조문 스캔 제거, 결과 동일).
+  - `rust/klaw-store/src/manifest.rs`: `GraphBackingMode`(`view`/`owned`),
+    `open_store_backing`, `open_graph_view`, `open_graph_owned` 로 검증·열기를 분리.
+    두 모드 모두 그래프 파일 SHA-256 과 매니페스트 개수 대조를 거친다(뷰가 검증을
+    건너뛰는 경로 없음). 뷰 백킹은 `fs::read` 버퍼를 `Arc<Vec<u8>>` 로 그대로 넘겨
+    복사 없이 한 벌만 상주시킨다.
+  - `db/klaw-serve`: `ServeState::graph` 가 `GraphStore` 다.
+    `KLAW_SERVE_GRAPH_BACKING=view|owned`(기본 `view`)를 읽고, `view` 를 열지 못하면
+    `owned` 로 폴백하며 사유를 남긴다. `graph_backing_kind` 는 실제 백킹(`view`/`owned`)을
+    가리키고, `/v1/metrics/summary` 의 `graph.requested_backing`·`graph.backing_fallback`
+    과 `/metrics` 의 `klaw_serve_graph_backing_fallback{requested=...}` 가 같은 값을 낸다.
+- 결과 (2026-12-17, 합성 코퍼스 `laws=200,000 / edges=2,999,981 / arts=5,900,843`,
+  `klaw.graph` 149,748,673바이트, 규범 없음, release, 새 프로세스, 같은 명령 2회):
+  - 그래프 적재만(그래프 파일 열기): `owned` **204MB → view 155MB, -24.0% / -23.95%**
+    (2회). 전체 기동(`ServeState`, 매니페스트·검색 인덱스 포함): **506MB → 456MB, -9.75%**.
+    차이는 소유 그래프가 `fwd_meta`(9→12바이트 패딩)·법령 문자열을 힙에 펼쳐 갖는 몫이다.
+  - 그래프 열기 시간(페이지 캐시 비운 뒤): `owned` 1.70~1.82초, `view` 1.79~1.93초.
+    이 환경의 파일 읽기가 150MB에 1.4~1.7초라 읽기가 지배한다. 파싱·검증 CPU만 보면
+    `view` 0.12~0.20초, `owned` 0.25~0.30초다(웜 캐시 분해 측정).
+  - **-40%·< 50ms 는 이 슬라이스로 달성하지 못했다.** 힙 백킹 뷰는 파일 바이트 한 벌을
+    그대로 안고 있어 하한이 파일 크기다. 그 아래로 내려가려면 `memmap2`(N7 결정 게이트)로
+    파일 페이지를 공유·회수 가능하게 만들어야 하고, 이 측정표가 그 게이트의 입력이다.
+  - 동치: 같은 스토어에서 `owned`/`view` 두 상태를 띄워 `/v1/health`, `/v1/pipeline/status`,
+    `/v1/laws`(검색 3종), 법령별 `/v1/laws/{id}`·`/articles`·`/impact`·`/shortest-path`
+    (모든 법령쌍 × `max_hops` 1~4), 경로·질의 오류 응답까지 상태 코드·content-type·
+    ETag·본문 바이트 비교. Plane 2 유무 두 경우, 소형 픽스처(3법령)와 합성 스토어(40법령)
+    두 스토어에서 956회(소형 28회·합성 450회 × Plane 2 유무 2) 비교 통과. `klaw-store` 수준에서도 무작위 그래프 3종(4~120노드)의
+    노드·조문·정방향·역방향 순회를 전수 비교했다.
+  - 폴백: 요청 백킹 열기 실패 시 다른 백킹으로 열고 `backing_fallback` 지표가 1이 된다
+    (모의 실패로 단위 시험). 두 백킹 모두 실패하면 두 오류를 함께 낸다.
+  - 지표 어긋남 방지: 실제 백킹은 연 `GraphStore` 에서 읽으므로 "항상 owned 로 떨어지는데
+    지표만 view" 인 경로가 없다.
+- 종료 조건 충족: 동치 ✓, 폴백 스위치·지표 ✓, 기동 RSS/콜드 열기 수치는 위와 같이 기록
+  (목표 -40%/50ms 는 N7 게이트 대기).
 
 ### N3. 노름 적재 메모리 (지연 적재 또는 압축 인덱스)
 
