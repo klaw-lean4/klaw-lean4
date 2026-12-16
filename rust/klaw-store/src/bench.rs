@@ -11,7 +11,7 @@ use crate::search_idx::{NormSearchIndexBuilder, NormSearchIndexReader};
 use std::fs::File;
 use std::hint::black_box;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -111,7 +111,7 @@ fn delta_i64(before: Option<u64>, after: Option<u64>) -> Option<i64> {
 /// 웜 페이지 캐시와 콜드 페이지 폴트 지연을 나눠 재기 위해 파일 페이지 캐시를 비운다.
 /// 반환값은 `posix_fadvise` 결과(`0` 이면 요청 성공, 미지원 플랫폼은 `-1`).
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-fn evict_file_cache(path: &PathBuf) -> i32 {
+fn evict_file_cache(path: &Path) -> i32 {
     use std::ffi::{c_int, c_long};
     use std::os::fd::AsRawFd;
 
@@ -127,7 +127,7 @@ fn evict_file_cache(path: &PathBuf) -> i32 {
 }
 
 #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
-fn evict_file_cache(_path: &PathBuf) -> i32 {
+fn evict_file_cache(_path: &Path) -> i32 {
     -1
 }
 
