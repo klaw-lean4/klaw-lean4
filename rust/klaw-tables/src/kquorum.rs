@@ -5,7 +5,7 @@
 //! 표준 출력에 `{"mods": [...], "line": "..."}` JSON 한 줄을 낸다.
 
 use crate::json::J;
-use crate::law::{units, Law};
+use crate::law::{truthy, Law};
 use crate::lean::{lean_doc, write_if_changed};
 use crate::py::{is_decimal, is_space};
 use crate::re::rx;
@@ -80,7 +80,6 @@ fn w_cond() -> &'static [Lin] {
 struct Rx {
     frac: Regex,
     cmps: Vec<(Regex, &'static str)>,
-    majority_ge: Regex,
     member: Regex,
     vote_total_tail: Regex,
     present: Regex,
@@ -125,13 +124,12 @@ fn rxs() -> &'static Rx {
             (r"^\s*에\s*미달", "lt"),
         ];
         Rx {
-            frac: rx(r"과반수|(\d[\d,]*)\s*분\s*의\s*(\d+(?:\.\d+)?)"),
+            frac: rx(r"과반수|(\d[\d,]*(?:\.\d+)?)\s*분\s*의\s*(\d+(?:\.\d+)?)"),
             cmps: cmps_raw.iter().map(|&(p, c)| (rx(p), c)).collect(),
-            majority_ge: rx(r"^\s*이상"),
             member: rx(&format!(r"(재적|총|전체)?\s*({heads})\s*(정수|총수|전원)?\s*(?:의)?\s*$")),
             vote_total_tail: rx(r"^\s*의결권\s*의?\s*$"),
             present: rx(r"출석"),
-            share_v: rx(r"의결권\s*있는\s*(?:발행)?\s*주식|의결권\s*없는\s*주식을\s*제외한\s*발행주식|중\s*의결권\s*있는\s*주식"),
+            share_v: rx(r"의결권(?:이)?\s*있는\s*(?:발행)?\s*주식|의결권(?:이)?\s*없는\s*주식을\s*제외한\s*발행주식|중\s*의결권(?:이)?\s*있는\s*주식"),
             share_t: rx(r"발행주식\s*(?:의\s*)?총수"),
             act_present: rx(r"^\s*(?:의|가|이)?\s*출석|^\s*에\s*해당하는\s*[가-힣]+(?:가|이)\s*출석"),
             act_request: rx(r"^\s*(?:의|에\s*해당하는\s*[가-힣]+의)?\s*(?:요구|연서|청구)"),
@@ -141,7 +139,7 @@ fn rxs() -> &'static Rx {
             new_sh: rx(r"신주\s*(?:및\s*이전하는\s*자기주식)?\s*의\s*총수\s*가\s*[^.]{0,30}$"),
             unanimous: rx(r"총주주의\s*동의가\s*있거나"),
             clean_tag: rx(r"<[^<>]*>"),
-            clean_share: rx(r"발행주식\s*총수\s*\(\s*의결권\s*없는\s*주식[^()]*제외[^()]*\)"),
+            clean_share: rx(r"발행주식\s*총수\s*\(\s*의결권(?:이)?\s*없는\s*주식[^()]*제외[^()]*\)"),
             paren_ratio: rx(r"\([^()]*(과반수|분\s*의\s*\d)[^()]*\)"),
             or_pat: rx(r"또는|거나"),
             lt_split: rx(r"(?:과|와|및|하고|하며|이며|이고|고,|,|에서|불구하고)\s"),
@@ -151,7 +149,8 @@ fn rxs() -> &'static Rx {
             bul: rx(concat!(
                 r"(?:「(?P<g1>[^」]+)」\s*)?",
                 r"(?P<core>제(?P<g2>\d+)조(?:의(?P<g3>\d+))?(?:\s*제(?P<g4>\d+)항)?|\s*제(?P<p2>\d+)항)",
-                r"(?:\s*제(?P<g6>\d+)호)?",
+                r"(?:\s*제(?P<g6>\d+)호(?:의(?P<g7>\d+))?)?",
+                r"(?:\s*(?P<g8>[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허])목)?",
                 r"(?P<tail>[^「」.]{0,30}?)(?:에도|의\s*규정에|규정에도)\s*불구하고"
             )),
             bul_range: rx(r"부터|까지|각\s*호|및|ㆍ|,"),
@@ -221,19 +220,29 @@ fn vote_total_search(lt: &str) -> bool {
     false
 }
 
-fn parse_frac(den_s: &str, num_s: &str) -> (i64, i64) {
-    let den_clean: String = den_s.chars().filter(|&c| c != ',').collect();
-    let den_i: BigInt = den_clean.parse().unwrap();
-    let num_r = if let Some((a, b)) = num_s.split_once('.') {
+fn parse_dec_ratio(s: &str) -> Result<Ratio<BigInt>, &'static str> {
+    let clean: String = s.chars().filter(|&c| c != ',').collect();
+    if let Some((a, b)) = clean.split_once('.') {
         let digits = format!("{a}{b}");
-        let n: BigInt = digits.parse().unwrap();
+        let n: BigInt = digits.parse().map_err(|_| "badFrac")?;
         let p10 = BigInt::from(10u32).pow(b.len() as u32);
-        Ratio::new(n, p10)
+        Ok(Ratio::new(n, p10))
     } else {
-        Ratio::from_integer(num_s.parse::<BigInt>().unwrap())
-    };
-    let q = num_r / Ratio::from_integer(den_i);
-    (q.numer().to_i64().unwrap(), q.denom().to_i64().unwrap())
+        let n: BigInt = clean.parse().map_err(|_| "badFrac")?;
+        Ok(Ratio::from_integer(n))
+    }
+}
+
+fn parse_frac(den_s: &str, num_s: &str) -> Result<(i64, i64), &'static str> {
+    let den_r = parse_dec_ratio(den_s)?;
+    if den_r.is_zero() {
+        return Err("zeroDenom");
+    }
+    let num_r = parse_dec_ratio(num_s)?;
+    let q = num_r / den_r;
+    let num = q.numer().to_i64().ok_or("badFrac")?;
+    let den = q.denom().to_i64().ok_or("badFrac")?;
+    Ok((num, den))
 }
 
 fn atom(act: &[(usize, i64)], base: usize, num: i64, den: i64, cmp: &str) -> Lin {
@@ -333,7 +342,7 @@ fn atoms(text: &str) -> Result<(Req, BTreeSet<String>), &'static str> {
             let (num, den) = if full.as_str() == "과반수" {
                 (1, 2)
             } else {
-                parse_frac(&m[1], &m[2])
+                parse_frac(&m[1], &m[2])?
             };
             let rest = &t[full.end()..];
             let mut cmp: Option<&'static str> = None;
@@ -346,8 +355,21 @@ fn atoms(text: &str) -> Result<(Req, BTreeSet<String>), &'static str> {
                 }
             }
             if full.as_str() == "과반수" {
-                cmp = Some("gt");
-                clen = r.majority_ge.find(rest).map_or(0, |mm| mm.end());
+                match cmp {
+                    None => {
+                        cmp = Some("gt");
+                        clen = 0;
+                    }
+                    Some("ge") => {
+                        // "과반수 이상"은 관용적으로 반 초과(> 1/2)를 뜻한다.
+                        cmp = Some("gt");
+                    }
+                    Some("lt") => {
+                        // "과반수 미만"은 과반수(> 1/2)의 부정(<= 1/2, 정수 2x <= M).
+                        cmp = Some("le");
+                    }
+                    Some(_) => {}
+                }
             }
             let Some(cmp) = cmp else { return Err("noCmp"); };
             let right = &rest[clen..];
@@ -686,7 +708,49 @@ struct BulMatch<'a> {
     g4: Option<&'a str>,
     p2: Option<&'a str>,
     g6: Option<&'a str>,
+    g7: Option<&'a str>,
+    g8: Option<&'a str>,
     tail: &'a str,
+}
+
+const MOK_CHARS: &str = "가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허";
+
+fn mok_code(s: Option<&str>) -> i64 {
+    s.and_then(|x| x.chars().next())
+        .and_then(|ch| MOK_CHARS.chars().position(|c| c == ch))
+        .map_or(0, |i| (i + 1) as i64)
+}
+
+/// 조·항·호·목을 분리한 단위 목록 (art_code, para_no, item_no, mok_no, text).
+fn quorum_units(law: &Law) -> Vec<(i64, i64, i64, i64, String)> {
+    let mut out = Vec::new();
+    for a in &law.articles {
+        if truthy(&a.deleted) {
+            continue;
+        }
+        if !a.text.is_empty() {
+            out.push((a.code, 0, 0, 0, a.text.clone()));
+        }
+        for p in &a.paras {
+            if truthy(&p.deleted) {
+                continue;
+            }
+            if !p.text.is_empty() {
+                out.push((a.code, p.no, 0, 0, p.text.clone()));
+            }
+            for it in &p.items {
+                if !it.text.is_empty() {
+                    out.push((a.code, p.no, it.no, 0, it.text.clone()));
+                }
+                for sb in &it.subs {
+                    if !sb.text.is_empty() {
+                        out.push((a.code, p.no, it.no, sb.no, sb.text.clone()));
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn is_bul_blocked(c: char) -> bool {
@@ -719,6 +783,8 @@ fn find_buls<'a>(text: &'a str) -> Vec<BulMatch<'a>> {
             g4: m.name("g4").map(|x| x.as_str()),
             p2: m.name("p2").map(|x| x.as_str()),
             g6: m.name("g6").map(|x| x.as_str()),
+            g7: m.name("g7").map(|x| x.as_str()),
+            g8: m.name("g8").map(|x| x.as_str()),
             tail: m.name("tail").map_or("", |x| x.as_str()),
         });
     }
@@ -764,9 +830,9 @@ fn scan(laws: &[Law]) -> (Vec<Pair>, BTreeMap<String, i64>) {
             .or_insert(idx);
     }
     // 각 법령의 units 를 한 번씩만 지연 계산
-    let unit_cache: Vec<OnceLock<Vec<(i64, i64, i64, String)>>> = (0..laws.len()).map(|_| OnceLock::new()).collect();
-    let get_units = |idx: usize| -> &[(i64, i64, i64, String)] {
-        unit_cache[idx].get_or_init(|| units(&laws[idx]))
+    let unit_cache: Vec<OnceLock<Vec<(i64, i64, i64, i64, String)>>> = (0..laws.len()).map(|_| OnceLock::new()).collect();
+    let get_units = |idx: usize| -> &[(i64, i64, i64, i64, String)] {
+        unit_cache[idx].get_or_init(|| quorum_units(&laws[idx]))
     };
 
     let r = rxs();
@@ -779,7 +845,7 @@ fn scan(laws: &[Law]) -> (Vec<Pair>, BTreeMap<String, i64>) {
             if l.is_context() {
                 return (pairs, why);
             }
-            for &(art, para, item, ref text) in get_units(li) {
+            for &(art, para, item, _mok, ref text) in get_units(li) {
                 if !text.contains("불구하고") || !r.frac.is_match(text) {
                     continue;
                 }
@@ -813,17 +879,30 @@ fn scan(laws: &[Law]) -> (Vec<Pair>, BTreeMap<String, i64>) {
                     art
                 };
                 let tp = m.g4.or(m.p2).map_or(0, |s| s.parse::<i64>().unwrap());
-                let ti = m.g6.map_or(0, |s| s.parse::<i64>().unwrap()) * 1000;
-                let mut tgt: Vec<&(i64, i64, i64, String)> = get_units(tidx)
+                let ti = m.g6.map_or(0, |s| s.parse::<i64>().unwrap()) * 1000
+                    + m.g7.map_or(0, |s| s.parse::<i64>().unwrap());
+                let tm = mok_code(m.g8);
+                let mut tgt: Vec<&(i64, i64, i64, i64, String)> = get_units(tidx)
                     .iter()
-                    .filter(|u| u.0 == ta && (tp == 0 || u.1 == tp) && (ti == 0 || u.2 == ti) && r.frac.is_match(&u.3))
+                    .filter(|u| {
+                        u.0 == ta
+                            && (tp == 0 || u.1 == tp)
+                            && (ti == 0 || u.2 == ti)
+                            && (tm == 0 || u.3 == tm)
+                            && r.frac.is_match(&u.4)
+                    })
                     .collect();
                 if tgt.is_empty() {
                     *why.entry("targetNoRatio".to_string()).or_insert(0) += 1;
                     continue;
                 }
-                if ti == 0 {
-                    let top: Vec<_> = tgt.iter().copied().filter(|u| u.2 == 0).collect();
+                if ti == 0 && tm == 0 {
+                    let top: Vec<_> = tgt.iter().copied().filter(|u| u.2 == 0 && u.3 == 0).collect();
+                    if !top.is_empty() {
+                        tgt = top;
+                    }
+                } else if ti != 0 && tm == 0 {
+                    let top: Vec<_> = tgt.iter().copied().filter(|u| u.3 == 0).collect();
                     if !top.is_empty() {
                         tgt = top;
                     }
@@ -836,7 +915,7 @@ fn scan(laws: &[Law]) -> (Vec<Pair>, BTreeMap<String, i64>) {
                     Ok(v) => v,
                     Err(e) => { *why.entry(format!("special:{e}")).or_insert(0) += 1; continue; }
                 };
-                let (gb, hg) = match atoms(&tgt[0].3) {
+                let (gb, hg) = match atoms(&tgt[0].4) {
                     Ok(v) => v,
                     Err(e) => { *why.entry(format!("general:{e}")).or_insert(0) += 1; continue; }
                 };
@@ -849,7 +928,7 @@ fn scan(laws: &[Law]) -> (Vec<Pair>, BTreeMap<String, i64>) {
                     Err(e) => { *why.entry(e.to_string()).or_insert(0) += 1; continue; }
                 };
                 let st: String = r.ws.replace_all(text, " ").chars().take(300).collect();
-                let gt: String = r.ws.replace_all(&tgt[0].3, " ").chars().take(300).collect();
+                let gt: String = r.ws.replace_all(&tgt[0].4, " ").chars().take(300).collect();
                 pairs.push(Pair {
                     law: l.id.clone(),
                     law_name: l.name.clone(),
@@ -1174,5 +1253,39 @@ mod tests {
         assert_eq!(pairs.len(), 1, "earlier context shadow must not hide later raw law: {why:?}");
         assert_eq!(pairs[0].law, Value::String("RAW".to_string()));
         assert_eq!(pairs[0].gen_law, Value::String("RAW".to_string()));
+    }
+
+    #[test]
+    fn quorum_handles_branch_item_mok_share_particle_majority_lt_and_decimal_denom() {
+        // 1) 제2호의2·목 지정, 2) 의결권이 있는, 3) 과반수 미만(<=1/2 vs >1/2 -> apart), 4) 2.5분의 1
+        let doc = law(
+            r#"{"id":"Q609","name":"시험정족수특례법","kind":"법률","context":false,"articles":[
+                {"code":1000,"text":"","paras":[
+                    {"no":1,"text":"① 다음 각 호의 구분에 따른다.","items":[
+                        {"no":2000,"text":"2. 재적위원 3분의 1 이상의 출석으로 의결한다.","subs":[]},
+                        {"no":2002,"text":"2의2. 다음 각 목의 구분에 따른다.","subs":[
+                            {"no":1,"text":"가. 의결권이 있는 발행주식 총수의 2.5분의 1 이상을 보유한 주주가 청구한다."},
+                            {"no":2,"text":"나. 재적위원 과반수의 출석과 출석위원 과반수의 찬성으로 의결한다."}
+                        ]}
+                    ]},
+                    {"no":2,"text":"② 제1항제2호의2가목에도 불구하고 의결권이 있는 발행주식 총수의 2분의 1 이상을 보유한 주주가 청구한다.","items":[]},
+                    {"no":3,"text":"③ 제1항제2호의2나목에도 불구하고 재적위원 과반수의 출석과 출석위원 과반수 미만의 찬성으로 의결한다.","items":[]}
+                ]}
+            ]}"#,
+        );
+        let (pairs, why) = scan(&[doc]);
+        assert_eq!(pairs.len(), 2, "호의2·목·소수분모·의결권이·과반수미만 2쌍이 잡혀야 함: {why:?}");
+        // 2.5분의 1 = 2/5 (40%) vs 1/2 (50%) -> 1/2 이상이 2/5 이상보다 narrower
+        let p_share = pairs.iter().find(|p| p.para == 2).expect("2항 쌍");
+        assert_eq!(p_share.gen_item, 2002);
+        assert_eq!(p_share.cert.rel, "narrower");
+        assert_eq!(p_share.general[0][0].0[V], 2);   // 2/5 의 분자 2 * V
+        assert_eq!(p_share.general[0][0].0[HV], -5); // 2/5 의 분모 -5 * HV
+        assert_eq!(p_share.general[0][0].1, 0);      // ge (2V - 5HV <= 0)
+
+        // 과반수 찬성 (> 1/2) vs 과반수 미만 찬성 (<= 1/2) -> apart!
+        let p_lt = pairs.iter().find(|p| p.para == 3).expect("3항 쌍");
+        assert_eq!(p_lt.gen_item, 2002);
+        assert_eq!(p_lt.cert.rel, "apart");
     }
 }
