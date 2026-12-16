@@ -21,6 +21,8 @@ const EMBED_MAX: usize = 4000;
 const TOTAL_MAX: usize = 5800;
 const TREND_SEC: f64 = 30.0;
 const TREND_N: usize = 20;
+const DEFAULT_LOG_LINES: usize = 5;
+const DEFAULT_LOG_WIDTH: usize = 88;
 const G: f64 = 1073741824.0; // 2^30
 
 fn lane_icon(lane: &str) -> &'static str {
@@ -430,7 +432,94 @@ fn wait_part(snap: &JVal, repo: &str, max_chars: usize, now: f64, limit: Option<
     }
 }
 
-fn done_part(snap: &JVal, repo: &str, max_chars: usize) -> String {
+/// 코드블록(```) 탈출과 제어문자를 차단하고 지정 폭으로 잘라 한 줄을 정리한다.
+pub fn sanitize_code_line(raw: &str, max_width: usize) -> String {
+    let mut clean = String::with_capacity(raw.len());
+    let mut bt_run = 0usize;
+    for ch in raw.chars() {
+        let c = if ch == '\t' { ' ' } else { ch };
+        if c.is_control() {
+            continue;
+        }
+        if c == '`' {
+            // 연속 백틱 3개가 코드블록을 닫지 못하도록 2개 뒤에 제로폭 공백 삽입
+            if bt_run >= 2 {
+                clean.push('\u{200b}');
+                bt_run = 0;
+            }
+            clean.push('`');
+            bt_run += 1;
+        } else {
+            bt_run = 0;
+            clean.push(c);
+        }
+    }
+    let trimmed = clean.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= max_width {
+        trimmed.to_string()
+    } else if max_width <= 1 {
+        chars.into_iter().take(max_width).collect()
+    } else {
+        let mut out: String = chars[..max_width - 1].iter().collect();
+        out.push('…');
+        out
+    }
+}
+
+pub fn format_log_block(lines: &[String], max_lines: usize, max_width: usize) -> Option<String> {
+    if max_lines == 0 {
+        return None;
+    }
+    let cleaned: Vec<String> = lines
+        .iter()
+        .map(|l| sanitize_code_line(l, max_width))
+        .filter(|l| !l.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let start = cleaned.len().saturating_sub(max_lines);
+    Some(format!("```\n{}\n```", cleaned[start..].join("\n")))
+}
+
+fn logs_part(
+    snap: &JVal,
+    repo: &str,
+    max_chars: usize,
+    max_lines: usize,
+    max_width: usize,
+) -> Option<String> {
+    if max_lines == 0 {
+        return None;
+    }
+    let run = snap.get("running").and_then(JVal::as_arr).unwrap_or(&[]);
+    let mut blocks = Vec::new();
+    for r in run {
+        let Some(arr) = r.get("log_tail").and_then(JVal::as_arr) else {
+            continue;
+        };
+        let tail: Vec<String> = arr
+            .iter()
+            .filter_map(JVal::as_str)
+            .map(String::from)
+            .collect();
+        let Some(block) = format_log_block(&tail, max_lines, max_width) else {
+            continue;
+        };
+        let lane = r.get("lane").and_then(JVal::as_str).unwrap_or("");
+        let icon = if lane.is_empty() { "▶️" } else { lane_icon(lane) };
+        let name = r.get("name").and_then(JVal::as_str).unwrap_or("?");
+        blocks.push(format!("**{icon} {}**\n{block}", escape_text(name, repo, max_chars)));
+    }
+    if blocks.is_empty() {
+        None
+    } else {
+        Some(blocks.join("\n"))
+    }
+}
+
+fn done_part(snap: &JVal, repo: &str, max_chars: usize, log_width: usize) -> String {
     let done = snap.get("done").and_then(JVal::as_arr).unwrap_or(&[]);
     let mut lines = Vec::new();
     for h in done {
@@ -450,12 +539,31 @@ fn done_part(snap: &JVal, repo: &str, max_chars: usize) -> String {
             span(dur),
             gb(anon)
         ));
+        if rc != 0 && log_width > 0 {
+            if let Some(raw_last) = h.get("last_log").and_then(JVal::as_str) {
+                let inline = sanitize_code_line(&raw_last.replace('`', "'"), log_width);
+                if !inline.is_empty() {
+                    lines.push(format!("-# ↳ `{inline}`"));
+                }
+            }
+        }
     }
     lines.push("-# ✅ 는 종료 코드 0 이라는 뜻입니다. 검사 통과 여부는 로그에서 확인합니다".to_string());
     lines.join("\n")
 }
 
 pub fn render_view(snap: &JVal, repo: &str, now: f64, trend: &[f64]) -> Vec<(String, u32, String)> {
+    render_view_with_opts(snap, repo, now, trend, DEFAULT_LOG_LINES, DEFAULT_LOG_WIDTH)
+}
+
+pub fn render_view_with_opts(
+    snap: &JVal,
+    repo: &str,
+    now: f64,
+    trend: &[f64],
+    log_lines: usize,
+    log_width: usize,
+) -> Vec<(String, u32, String)> {
     let run = snap.get("running").and_then(JVal::as_arr).unwrap_or(&[]);
     let wait = snap.get("waiting").and_then(JVal::as_arr).unwrap_or(&[]);
     let done = snap.get("done").and_then(JVal::as_arr).unwrap_or(&[]);
@@ -495,27 +603,43 @@ pub fn render_view(snap: &JVal, repo: &str, now: f64, trend: &[f64]) -> Vec<(Str
         GREEN
     };
 
-    let mut tries: Vec<(&str, usize, Option<usize>)> = vec![
-        (repo, 60, None),
-        ("", 60, None),
-        ("", 32, None),
-        ("", 18, None),
+    let narrow_width = log_width.min(64);
+    let mut tries: Vec<(&str, usize, Option<usize>, usize, usize)> = vec![
+        (repo, 60, None, log_lines, log_width),
+        ("", 60, None, log_lines, log_width),
     ];
-    let mut k = w;
+    if log_lines > 3 {
+        tries.push(("", 60, None, 3, log_width));
+    }
+    if log_lines > 2 {
+        tries.push(("", 48, None, 2, narrow_width));
+    }
+    if log_lines >= 1 {
+        tries.push(("", 32, None, 1, narrow_width));
+        tries.push(("", 18, None, 1, 48));
+    }
+    tries.push(("", 32, None, 0, 0));
+    tries.push(("", 18, None, 0, 0));
+    let mut k = w.min(40);
     loop {
-        tries.push(("", 18, Some(k)));
+        tries.push(("", 18, Some(k), 0, 0));
         if k == 0 {
             break;
         }
         k = k.saturating_sub(5);
     }
-    for (link, size, limit) in tries {
-        let mut out = vec![
-            (title.clone(), color, head_part(snap, link, trend, size)),
-            (format!("⏳ 기다리는 중 {w} · 예상 시작 순"), color, wait_part(snap, link, size, now, limit)),
-        ];
+    for (link, size, limit, eff_lines, eff_width) in tries {
+        let mut out = vec![(title.clone(), color, head_part(snap, link, trend, size))];
+        if let Some(log_desc) = logs_part(snap, link, size, eff_lines, eff_width) {
+            out.push(("📜 실행 중 빌드 로그".to_string(), color, log_desc));
+        }
+        out.push((
+            format!("⏳ 기다리는 중 {w} · 예상 시작 순"),
+            color,
+            wait_part(snap, link, size, now, limit),
+        ));
         if !done.is_empty() {
-            out.push(("🏁 최근 끝남".to_string(), color, done_part(snap, link, size)));
+            out.push(("🏁 최근 끝남".to_string(), color, done_part(snap, link, size, eff_width)));
         }
         let all_fit = out.iter().all(|(_, _, d)| d.chars().count() <= EMBED_MAX);
         let total_chars: usize = out.iter().map(|(t, _, d)| t.chars().count() + d.chars().count()).sum();
@@ -616,13 +740,26 @@ fn main() {
     cfg.remove("CHANNEL");
     cfg.extend(read_env_file(&cfg_dir.join("queue-board.env")));
     let repo = cfg.get("REPO").cloned().unwrap_or_default();
+    let log_lines: usize = cfg
+        .get("LOG_LINES")
+        .cloned()
+        .or_else(|| env::var("LOG_LINES").ok())
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(DEFAULT_LOG_LINES);
+    let log_width: usize = cfg
+        .get("LOG_WIDTH")
+        .cloned()
+        .or_else(|| env::var("LOG_WIDTH").ok())
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(DEFAULT_LOG_WIDTH)
+        .max(20);
 
     let mut cpu = CpuTracker::new();
     if env::args().any(|a| a == "--print") {
         let _ = snapshot(&mut cpu);
         thread::sleep(Duration::from_secs(2));
         if let Some(snap) = snapshot(&mut cpu) {
-            for (t, _, d) in render_view(&snap, &repo, now_unix(), &[]) {
+            for (t, _, d) in render_view_with_opts(&snap, &repo, now_unix(), &[], log_lines, log_width) {
                 println!("== {t}\n{d}\n");
             }
         }
@@ -661,7 +798,7 @@ fn main() {
                 sampled = now;
             }
             let tv: Vec<f64> = trend.iter().copied().collect();
-            let v = render_view(&snap, &repo, now, &tv);
+            let v = render_view_with_opts(&snap, &repo, now, &tv, log_lines, log_width);
             if last.as_ref() != Some(&v) || now - sent >= HEARTBEAT {
                 match publish(&client, &cfg, &mut st, &state_path, &v, "5초마다 확인하고, 바뀌면 이 메시지를 고칩니다") {
                     Ok(()) => {
@@ -768,5 +905,77 @@ mod tests {
             .as_f64()
             .unwrap();
         assert_eq!(eta, 5000.0);
+    }
+
+    #[test]
+    fn test_live_build_logs_embed_and_escaping() {
+        let mut s = sample_snap();
+        if let Some(JVal::Arr(run)) = s.as_obj_mut().and_then(|o| o.get_mut("running")) {
+            run[0].as_obj_mut().unwrap().insert(
+                "log_tail".to_string(),
+                JVal::Arr(vec![
+                    JVal::Str("[1 parse] 100개 법령 읽음".to_string()),
+                    JVal::Str("경고: ```@everyone``` 탈출 시도".to_string()),
+                ]),
+            );
+        }
+        if let Some(obj) = s.as_obj_mut() {
+            obj.insert(
+                "done".to_string(),
+                JVal::Arr(vec![parse_json(
+                    r#"{"name": "corpus", "rc": 137, "dur": 120.0, "anon": 4294967296, "at": 1500, "last_log": "Killed (OOM) `check`"}"#,
+                )
+                .unwrap()]),
+            );
+        }
+        let v = render_view(&s, "o/r", 2000.0, &[]);
+        assert_eq!(v.len(), 4);
+        assert_eq!(v[1].0, "📜 실행 중 빌드 로그");
+        assert!(v[1].2.contains("[1 parse] 100개 법령 읽음"));
+        // 코드블록 안의 삼중 백틱이 닫힘 태그로 해석되지 않도록 깨졌는지 확인
+        assert_eq!(v[1].2.matches("```").count(), 2, "desc={}", v[1].2);
+        // 실패 종료 항목에 마지막 로그가 표시된다
+        assert_eq!(v[3].0, "🏁 최근 끝남");
+        assert!(v[3].2.contains("Killed (OOM) 'check'"));
+
+        // LOG_LINES=0 으로 끄면 로그 임베드가 빠진다
+        let v_off = render_view_with_opts(&s, "o/r", 2000.0, &[], 0, 88);
+        assert_eq!(v_off.len(), 3);
+        assert!(!v_off.iter().any(|(t, _, _)| t.contains("빌드 로그")));
+    }
+
+    #[test]
+    fn test_live_logs_gracefully_shrink_under_total_limit() {
+        let mut running = Vec::new();
+        let long_line = "x".repeat(200);
+        for i in 0..8 {
+            let tail: Vec<JVal> = (0..10)
+                .map(|j| JVal::Str(format!("job-{i} line-{j} {long_line}")))
+                .collect();
+            let mut r = parse_json(&format!(
+                r#"{{"id": "r{i}", "name": "build-{i}", "lane": "build", "start": 1000, "res_mem": {}, "res_cpu": 2, "used": {}, "cpu_used": 1.0}}"#,
+                4.0 * G, 2.0 * G
+            ))
+            .unwrap();
+            r.as_obj_mut().unwrap().insert("log_tail".to_string(), JVal::Arr(tail));
+            running.push(r);
+        }
+        let mut s = sample_snap();
+        let waiting: Vec<JVal> = (0..120)
+            .map(|i| {
+                parse_json(&format!(
+                    r#"{{"id": "w{i}", "name": "wait-job-{i}", "prio": 5, "eta": {}, "mem": {}, "cpu": 2.0, "alone": false}}"#,
+                    3000 + i * 10,
+                    4.0 * G
+                ))
+                .unwrap()
+            })
+            .collect();
+        s.as_obj_mut().unwrap().insert("running".to_string(), JVal::Arr(running));
+        s.as_obj_mut().unwrap().insert("waiting".to_string(), JVal::Arr(waiting));
+        let v = render_view(&s, "", 2000.0, &[]);
+        let total: usize = v.iter().map(|(t, _, d)| t.chars().count() + d.chars().count()).sum();
+        assert!(total <= TOTAL_MAX, "total={total} > {TOTAL_MAX}");
+        assert!(v.iter().all(|(_, _, d)| d.chars().count() <= EMBED_MAX));
     }
 }
