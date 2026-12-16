@@ -203,7 +203,20 @@ pub fn edges(junyong: &[Value], byid: &HashSet<String>) -> R<Vec<Value>> {
         }
     }
     let comp = cyclic_comp(&g);
-    let mut edges: BTreeMap<(String, i64, i64, i64, String, i64, i64, i64, i64, String), &Value> = BTreeMap::new();
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct EdgeKey {
+        src: String,
+        src_art: i64,
+        src_para: i64,
+        src_item: i64,
+        dst: String,
+        dst_art: i64,
+        dst_para: i64,
+        dst_item: i64,
+        dst_mok: i64,
+        subs_key: String,
+    }
+    let mut edges: BTreeMap<EdgeKey, &Value> = BTreeMap::new();
     for j in junyong {
         if !(truthy(j.get("subs")) && truthy(j.get("dst"))) {
             continue;
@@ -224,7 +237,18 @@ pub fn edges(junyong: &[Value], byid: &HashSet<String>) -> R<Vec<Value>> {
         let dst_mok = j.get("dst_mok").and_then(|v| v.as_i64()).unwrap_or(0);
         let subs_key = serde_json::to_string(j.get("subs").unwrap_or(&Value::Null)).unwrap_or_default();
         edges.insert(
-            (src, a.1, gi(j, "src_para")?, src_item, dst, b.1, gi(j, "dst_para")?, dst_item, dst_mok, subs_key),
+            EdgeKey {
+                src,
+                src_art: a.1,
+                src_para: gi(j, "src_para")?,
+                src_item,
+                dst,
+                dst_art: b.1,
+                dst_para: gi(j, "dst_para")?,
+                dst_item,
+                dst_mok,
+                subs_key,
+            },
             j,
         );
     }
