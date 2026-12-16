@@ -78,8 +78,9 @@ pub fn clean(s: &str, article: bool) -> String {
     }
     s = py::sub(&AMEND, &s, "", 0);
     s = py::sub(&BRACKET, &s, "", 0);
-    s = py::sub(&HEAD, &s, "", 1);
-    if article {
+    if HEAD.is_match(&s).unwrap_or(false) {
+        s = py::sub(&HEAD, &s, "", 1);
+    } else if article {
         s = py::sub(&HEAD_BARE, &s, "", 1);
     }
     s = py::sub(&PARA_NO, &s, "", 1);
@@ -485,5 +486,26 @@ mod tests {
         assert_eq!(lex_pred("영업을 할 수 없습니다").unwrap().mode, "NOPOWER");
         assert_eq!(lex_pred("그러하지 아니합니다").unwrap().mode, "EXEMPT");
         assert_eq!(lex_pred("적용하지 아니합니다").unwrap().mode, "NOAPPLY");
+    }
+}
+
+#[cfg(test)]
+mod clean_tests {
+    use super::clean;
+
+    #[test]
+    fn clean_preserves_leading_article_citation_after_titled_head() {
+        assert_eq!(
+            clean("제8조(공백항인용) 제5조 제1항을 위반한 자는 1년 이하의 징역에 처한다.", true),
+            "제5조 제1항을 위반한 자는 1년 이하의 징역에 처한다."
+        );
+    }
+
+    #[test]
+    fn clean_removes_only_bare_head_before_leading_article_citation() {
+        assert_eq!(
+            clean("제8조 제5조 제1항을 위반한 자는 1년 이하의 징역에 처한다.", true),
+            "제5조 제1항을 위반한 자는 1년 이하의 징역에 처한다."
+        );
     }
 }
