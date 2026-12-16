@@ -274,7 +274,79 @@ pub struct NormSearchIndexReader {
     str_pool: Vec<u8>,
 }
 
+/// `norms_search.v{N}.idx` 헤더 28바이트만 읽고 검증한 결과(로드맵 S1 빠른 검증용).
+///
+/// 용어 사전·포스팅 배열을 메모리에 올리는 [`NormSearchIndexReader::open`] 과 달리
+/// 헤더와 파일 길이 기대값만 확인한다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchIdxHeader {
+    pub doc_count: u32,
+    pub term_count: u32,
+    pub str_pool_bytes: u32,
+    pub postings_count: u32,
+    pub file_len: u64,
+    pub expected_len: u64,
+}
+
 impl NormSearchIndexReader {
+    /// 헤더만 읽어 매직·버전·섹션 경계와 파일 길이를 확인한다(빠른 검증 경로).
+    pub fn inspect_header(idx_path: &Path) -> Result<SearchIdxHeader, String> {
+        let mut file =
+            File::open(idx_path).map_err(|e| format!("{}: {e}", idx_path.display()))?;
+        let file_len = file
+            .metadata()
+            .map_err(|e| format!("{}: {e}", idx_path.display()))?
+            .len();
+        if file_len < HEADER_BYTES {
+            return Err(format!(
+                "{}: norms_search.idx 헤더 크기 미달({file_len}B < {HEADER_BYTES}B)",
+                idx_path.display()
+            ));
+        }
+        let mut hdr = [0u8; 28];
+        file.read_exact(&mut hdr)
+            .map_err(|e| format!("{}: {e}", idx_path.display()))?;
+        if &hdr[0..4] != SEARCH_IDX_MAGIC {
+            return Err(format!("{}: norms_search.idx 매직 불일치", idx_path.display()));
+        }
+        let ver = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+        if ver != SEARCH_IDX_VERSION {
+            return Err(format!(
+                "{}: 지원하지 않는 norms_search.idx 버전: {ver}",
+                idx_path.display()
+            ));
+        }
+        let doc_count = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+        let term_count = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
+        let str_pool_bytes = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
+        let postings_count = u32::from_le_bytes(hdr[20..24].try_into().unwrap());
+        let expected_len = (|| -> Option<u64> {
+            let spans = (doc_count as u64).checked_mul(DOC_SPAN_BYTES)?;
+            let terms = (term_count as u64).checked_mul(TERM_ENTRY_BYTES)?;
+            let postings = (postings_count as u64).checked_mul(4)?;
+            HEADER_BYTES
+                .checked_add(spans)?
+                .checked_add(terms)?
+                .checked_add(str_pool_bytes as u64)?
+                .checked_add(postings)
+        })()
+        .ok_or("norms_search.idx 파일 길이 계산 넘침")?;
+        if file_len != expected_len {
+            return Err(format!(
+                "{}: norms_search.idx 파일 길이 불일치: actual {file_len} != expected {expected_len}",
+                idx_path.display()
+            ));
+        }
+        Ok(SearchIdxHeader {
+            doc_count,
+            term_count,
+            str_pool_bytes,
+            postings_count,
+            file_len,
+            expected_len,
+        })
+    }
+
     /// 헤더·섹션 경계를 검증하고 경량 용어 사전(`~2 MiB`)만 메모리에 적재한다.
     /// 문서 오프셋 테이블과 포스팅 배열은 디스크에 둔 채 필요할 때만 `seek` 해 읽는다.
     pub fn open(idx_path: &Path, norms_file_len: u64) -> Result<Self, String> {

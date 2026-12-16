@@ -9,7 +9,8 @@ use klaw_store::graph::{EdgeKind, GraphStore};
 use klaw_store::ingest::{StoredConflict, StoredNorm};
 use klaw_store::norms::{NormCacheLimits, NormIndexSource, NormLoadMode, NormStore};
 use klaw_store::manifest::{
-    open_store_backing, GraphBackingMode, LawManifestRow, StoreManifest,
+    open_store_backing_with_verify, GraphBackingMode, LawManifestRow, StoreManifest,
+    StoreVerifyMode, VerifyReport,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -1596,6 +1597,11 @@ pub struct Observability {
     pub graph_backing_requested: &'static str,
     /// 요청 백킹 열기 실패로 폴백했는지 여부.
     pub graph_backing_fallback: bool,
+    /// 기동 검증 요청(`fast`/`full`)과 실제 수행(`seal`/`full`), 전체 SHA-256 여부 (S1).
+    pub verify_requested: &'static str,
+    pub verify_effective: &'static str,
+    pub verify_full_sha256: bool,
+    pub verify_seal_note: Option<String>,
     pub graph_laws: u64,
     /// 규범 적재 방식(`lazy`/`eager`)과 캐시 상태.
     pub norms_mode: &'static str,
@@ -1676,6 +1682,12 @@ impl Observability {
                 "articles": self.graph_articles,
                 "edges": self.graph_edges,
                 "ext_sentinels": self.graph_ext_sentinels
+            },
+            "verify": {
+                "requested": self.verify_requested,
+                "effective": self.verify_effective,
+                "full_sha256": self.verify_full_sha256,
+                "seal_note": self.verify_seal_note
             },
             "norms": {
                 "mode": self.norms_mode,
@@ -1850,6 +1862,26 @@ impl Observability {
             "klaw_serve_graph_backing_fallback{{requested=\"{}\"}} {}",
             self.graph_backing_requested,
             u8::from(self.graph_backing_fallback)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP klaw_serve_verify_mode_info Startup store verification actually performed (S1: generation seal fast path or full SHA-256)."
+        );
+        let _ = writeln!(out, "# TYPE klaw_serve_verify_mode_info gauge");
+        let _ = writeln!(
+            out,
+            "klaw_serve_verify_mode_info{{requested=\"{}\",effective=\"{}\"}} 1",
+            self.verify_requested, self.verify_effective
+        );
+        let _ = writeln!(
+            out,
+            "# HELP klaw_serve_verify_full_sha256 Whether startup re-hashed every store artifact with SHA-256 (1 = full, 0 = seal fast path)."
+        );
+        let _ = writeln!(out, "# TYPE klaw_serve_verify_full_sha256 gauge");
+        let _ = writeln!(
+            out,
+            "klaw_serve_verify_full_sha256 {}",
+            u8::from(self.verify_full_sha256)
         );
         let _ = writeln!(
             out,
@@ -2158,6 +2190,28 @@ fn resolve_sse_keepalive(value: Option<&str>) -> Result<Duration, String> {
     }
 }
 
+/// `KLAW_SERVE_VERIFY` 해석(로드맵 S1). 미설정·빈 값·`auto` 는 기본 `fast`(세대 검증
+/// 지문이 맞으면 전체 SHA-256 재해싱을 건너뛰고, 어긋나면 전체 검증으로 되돌아간다).
+/// `full` 은 기동마다 모든 아티팩트를 다시 SHA-256 으로 해싱한다. 알 수 없는 값은 기동 오류.
+fn resolve_verify_env(value: Option<&str>) -> Result<StoreVerifyMode, String> {
+    match value {
+        None => Ok(StoreVerifyMode::Fast),
+        Some(v) => {
+            let t = v.trim();
+            if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+                return Ok(StoreVerifyMode::Fast);
+            }
+            StoreVerifyMode::parse(t).ok_or_else(|| {
+                format!("KLAW_SERVE_VERIFY 값이 올바르지 않습니다: {v} (fast|full)")
+            })
+        }
+    }
+}
+
+fn verify_mode_from_env() -> Result<StoreVerifyMode, String> {
+    resolve_verify_env(std::env::var("KLAW_SERVE_VERIFY").ok().as_deref())
+}
+
 /// `KLAW_SERVE_GRAPH_BACKING` 해석. 미설정·빈 값·`auto` 는 기본 `view`(로드맵 N2).
 ///
 /// `view` 는 `klaw.graph` 바이트 한 벌만 상주시키고 파싱된 문자열·CSR/CSC 배열을 만들지 않는다.
@@ -2187,42 +2241,45 @@ fn resolve_backing_env(value: Option<&str>) -> Result<GraphBackingMode, String> 
 ///
 /// 돌려주는 폴백 사유는 "요청한 백킹을 열지 못했다"는 사실과 그 이유를 담는다. 실제 백킹
 /// 종류는 연 스토어에서 읽으므로 지표(`klaw_serve_graph_backing_info`)와 로그가 어긋나지
-/// 않는다. 두 백킹 모두 실패하면 요청 백킹과 폴백의 오류를 함께 낸다.
+/// 않고, 검증 보고서도 실제로 연 백킹의 것을 그대로 돌려준다. 두 백킹 모두 실패하면 요청
+/// 백킹과 폴백의 오류를 함께 낸다.
 fn open_graph_with_fallback<V, O, M>(
     requested: GraphBackingMode,
     mut open_view: V,
     mut open_owned: O,
     mut open_mmap: M,
-) -> Result<(StoreManifest, GraphStore, Option<String>), String>
+) -> Result<(StoreManifest, GraphStore, Option<String>, VerifyReport), String>
 where
-    V: FnMut() -> Result<(StoreManifest, GraphStore), String>,
-    O: FnMut() -> Result<(StoreManifest, GraphStore), String>,
-    M: FnMut() -> Result<(StoreManifest, GraphStore), String>,
+    V: FnMut() -> Result<(StoreManifest, GraphStore, VerifyReport), String>,
+    O: FnMut() -> Result<(StoreManifest, GraphStore, VerifyReport), String>,
+    M: FnMut() -> Result<(StoreManifest, GraphStore, VerifyReport), String>,
 {
     match requested {
         GraphBackingMode::View => match open_view() {
-            Ok((m, g)) => Ok((m, g, None)),
+            Ok((m, g, rep)) => Ok((m, g, None, rep)),
             Err(view_err) => match open_owned() {
-                Ok((m, g)) => Ok((
+                Ok((m, g, rep)) => Ok((
                     m,
                     g,
                     Some(format!("view 백킹 열기 실패로 owned 폴백: {view_err}")),
+                    rep,
                 )),
                 Err(owned_err) => Err(format!(
                     "view 백킹 열기 실패: {view_err}; owned 폴백도 실패: {owned_err}"
                 )),
             },
         },
-        GraphBackingMode::Owned => open_owned().map(|(m, g)| (m, g, None)),
+        GraphBackingMode::Owned => open_owned().map(|(m, g, rep)| (m, g, None, rep)),
         // mmap 이 실패하면(매핑 불가 파일시스템·빈 파일·손상) 소유 그래프로 폴백한다.
         // 폴백 사실과 사유는 `graph.backing_fallback` 지표와 기동 로그에 남는다.
         GraphBackingMode::Mmap => match open_mmap() {
-            Ok((m, g)) => Ok((m, g, None)),
+            Ok((m, g, rep)) => Ok((m, g, None, rep)),
             Err(mmap_err) => match open_owned() {
-                Ok((m, g)) => Ok((
+                Ok((m, g, rep)) => Ok((
                     m,
                     g,
                     Some(format!("mmap 백킹 열기 실패로 owned 폴백: {mmap_err}")),
+                    rep,
                 )),
                 Err(owned_err) => Err(format!(
                     "mmap 백킹 열기 실패: {mmap_err}; owned 폴백도 실패: {owned_err}"
@@ -2246,6 +2303,8 @@ pub struct ServeLoadOptions {
     pub norms_cache: Option<NormCacheLimits>,
     /// `KLAW_SERVE_NORMS_INDEX` (`on`|`auto` 기본, `off` 는 세대 색인을 쓰지 않는다).
     pub norms_index: Option<bool>,
+    /// `KLAW_SERVE_VERIFY` (`fast` 기본 = 세대 검증 지문, `full` = 매번 전체 SHA-256).
+    pub verify_mode: Option<StoreVerifyMode>,
 }
 
 pub struct ServeState {
@@ -2286,6 +2345,13 @@ pub struct ServeState {
     pub graph_backing_requested: &'static str,
     /// 요청한 백킹을 열지 못해 다른 백킹으로 폴백한 이유. 폴백이 없으면 `None`.
     pub graph_backing_fallback: Option<String>,
+    /// 기동 검증 결과(로드맵 S1). `verify_requested` 는 `fast`/`full`, `verify_effective` 는
+    /// 실제 수행한 검증(`seal`/`full`), `verify_full_sha256` 는 전체 SHA-256 수행 여부다.
+    pub verify_requested: &'static str,
+    pub verify_effective: &'static str,
+    pub verify_full_sha256: bool,
+    /// 지문 빠른 검증을 건너뛰고 전체 검증으로 간 사유(정상 지문이면 `None`).
+    pub verify_seal_note: Option<String>,
 }
 
 impl ServeState {
@@ -2366,16 +2432,21 @@ impl ServeState {
             norms_mode,
             norms_cache,
             norms_index,
+            verify_mode,
         } = opts;
         let requested_mode = match graph_backing {
             Some(m) => m,
             None => graph_backing_mode_from_env()?,
         };
-        let (manifest, graph, backing_fallback) = open_graph_with_fallback(
+        let requested_verify = match verify_mode {
+            Some(v) => v,
+            None => verify_mode_from_env()?,
+        };
+        let (manifest, graph, backing_fallback, verify_report) = open_graph_with_fallback(
             requested_mode,
-            || open_store_backing(store_dir, GraphBackingMode::View),
-            || open_store_backing(store_dir, GraphBackingMode::Owned),
-            || open_store_backing(store_dir, GraphBackingMode::Mmap),
+            || open_store_backing_with_verify(store_dir, GraphBackingMode::View, requested_verify),
+            || open_store_backing_with_verify(store_dir, GraphBackingMode::Owned, requested_verify),
+            || open_store_backing_with_verify(store_dir, GraphBackingMode::Mmap, requested_verify),
         )?;
         let graph_backing_kind = graph.kind();
         let rows: Vec<LawManifestRow> =
@@ -2503,6 +2574,10 @@ impl ServeState {
             graph_backing_kind,
             graph_backing_requested: requested_mode.as_str(),
             graph_backing_fallback: backing_fallback,
+            verify_requested: verify_report.requested.as_str(),
+            verify_effective: verify_report.effective,
+            verify_full_sha256: verify_report.full_sha256,
+            verify_seal_note: verify_report.seal_note,
         };
         state.law_search_index = state.build_law_search_index();
         Ok(state)
@@ -2670,6 +2745,10 @@ impl ServeState {
             graph_backing_kind: self.graph_backing_kind,
             graph_backing_requested: self.graph_backing_requested,
             graph_backing_fallback: self.graph_backing_fallback.is_some(),
+            verify_requested: self.verify_requested,
+            verify_effective: self.verify_effective,
+            verify_full_sha256: self.verify_full_sha256,
+            verify_seal_note: self.verify_seal_note.clone(),
             graph_laws: self.graph.laws_len() as u64,
             norms_mode: self.norms.mode(),
             norms_index: self.norms.index_source(),
@@ -5203,6 +5282,244 @@ mod tests {
         true
     }
 
+    /// 저장소 디렉터리의 모든 정규 파일 페이지 캐시를 비운다(콜드 오픈 측정). 실패는 무시.
+    fn evict_store_file_cache(dir: &Path) {
+        if let Ok(rd) = fs::read_dir(dir) {
+            for ent in rd.flatten() {
+                if ent.path().is_file() {
+                    let _ = evict_file_cache(&ent.path());
+                }
+            }
+        }
+    }
+
+    /// S1 측정: 세대 검증 지문 빠른 경로(`fast`)와 전체 SHA-256(`full`)의 콜드 오픈 시간·
+    /// 기동 `VmRSS` 를 `owned`/`view`/`mmap` 세 백킹에서 새 프로세스로 잰다.
+    ///
+    /// `store_open` 은 `open_store_backing_with_verify`(스토어 열기+검증), `full_startup` 은
+    /// `ServeState::load_with_serve_options`(매니페스트 적재·법령 검색 색인 포함)다.
+    #[test]
+    #[ignore = "S1 벤치: cargo test --release --manifest-path db/klaw-serve/Cargo.toml s1_bench -- --ignored --nocapture"]
+    fn s1_bench_startup_verify_fast_vs_full_cold_open_and_rss() {
+        let laws = env_usize("KLAW_BENCH_S1_LAWS", 60_000);
+        let refs = env_usize("KLAW_BENCH_S1_REFS", 200_000);
+        let norms = env_usize("KLAW_BENCH_S1_NORMS", 600_000);
+        let dir = bench_store_for(laws, refs, norms);
+        let generated = prepare_bench_store(&dir, laws, refs, norms);
+        let manifest = klaw_store::manifest::load_current_manifest(&dir).unwrap();
+        let graph_path = dir.join(&manifest.graph_file);
+        let file_len = |f: &Option<String>| -> u64 {
+            f.as_ref()
+                .and_then(|n| fs::metadata(dir.join(n)).ok())
+                .map(|m| m.len())
+                .unwrap_or(0)
+        };
+        let graph_bytes = fs::metadata(&graph_path).map(|m| m.len()).unwrap_or(0);
+        let norms_bytes = file_len(&manifest.norms_file);
+        let idx_bytes = file_len(&manifest.norms_idx_file);
+        let sidx_bytes = file_len(&manifest.norms_search_idx_file);
+        let exe = std::env::current_exe().unwrap();
+        let mut measured: BTreeMap<(String, String, String), serde_json::Value> = BTreeMap::new();
+        for measure in ["store", "serve"] {
+            for mode in ["owned", "view", "mmap"] {
+                for verify in ["fast", "full"] {
+                    evict_store_file_cache(&dir);
+                    let evict_rc = evict_file_cache(&graph_path);
+                    let child = std::process::Command::new(&exe)
+                        .args([
+                            "--ignored",
+                            "--exact",
+                            "tests::s1_bench_child_measure_startup",
+                            "--nocapture",
+                            "--test-threads=1",
+                        ])
+                        .env("KLAW_BENCH_STORE_DIR", &dir)
+                        .env("KLAW_BENCH_BACKING", mode)
+                        .env("KLAW_BENCH_VERIFY", verify)
+                        .env("KLAW_BENCH_MEASURE", measure)
+                        .output()
+                        .unwrap();
+                    let stdout = String::from_utf8_lossy(&child.stdout);
+                    let stderr = String::from_utf8_lossy(&child.stderr);
+                    let mut out = stdout
+                        .lines()
+                        .find_map(|l| {
+                            l.split_once("BENCH528_CHILD ")
+                                .and_then(|(_, t)| serde_json::from_str::<serde_json::Value>(t).ok())
+                        })
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "{measure}/{mode}/{verify} 자식 측정 출력이 없습니다: status={:?}\nstdout={stdout}\nstderr={stderr}",
+                                child.status
+                            )
+                        });
+                    assert!(
+                        child.status.success(),
+                        "{measure}/{mode}/{verify} 자식 측정 실패: {}\n{stderr}",
+                        child.status
+                    );
+                    if let Some(o) = out.as_object_mut() {
+                        o.insert("cache_evict_rc".into(), json!(evict_rc));
+                        o.insert("measurement".into(), json!("fresh_process"));
+                        let open_us = o.get("open_us").and_then(|v| v.as_u64()).unwrap_or(u64::MAX);
+                        o.insert("under_50ms".into(), json!(open_us < 50_000));
+                    }
+                    measured.insert(
+                        (measure.to_string(), mode.to_string(), verify.to_string()),
+                        out,
+                    );
+                }
+            }
+        }
+        let mut top = json!({
+            "bench": "serve_verify_seal_fast_vs_full",
+            "laws": manifest.laws_count,
+            "arts": manifest.arts_count,
+            "edges": manifest.edges_count,
+            "norms": manifest.norms_count,
+            "requested_scale": {"laws": laws, "refs": refs, "norms": norms},
+            "graph_bytes": graph_bytes,
+            "norms_bytes": norms_bytes,
+            "norms_idx_bytes": idx_bytes,
+            "norms_search_idx_bytes": sidx_bytes,
+        });
+        let obj = top.as_object_mut().unwrap();
+        for (measure, key) in [("store", "store_open"), ("serve", "full_startup")] {
+            let mut by_mode = serde_json::Map::new();
+            for mode in ["owned", "view", "mmap"] {
+                by_mode.insert(
+                    mode.to_string(),
+                    json!({
+                        "fast": measured[&(measure.to_string(), mode.to_string(), "fast".to_string())],
+                        "full": measured[&(measure.to_string(), mode.to_string(), "full".to_string())],
+                    }),
+                );
+            }
+            obj.insert(key.to_string(), serde_json::Value::Object(by_mode));
+        }
+        println!("BENCH528 {top}");
+        if generated && std::env::var("KLAW_BENCH_KEEP_STORE").ok().as_deref() != Some("1") {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    #[ignore = "S1 벤치 내부: s1_bench_startup_verify_fast_vs_full_cold_open_and_rss 이 새 프로세스에서 호출"]
+    fn s1_bench_child_measure_startup() {
+        let Ok(mode_env) = std::env::var("KLAW_BENCH_BACKING") else {
+            return;
+        };
+        let Ok(verify_env) = std::env::var("KLAW_BENCH_VERIFY") else {
+            return;
+        };
+        let store = std::env::var("KLAW_BENCH_STORE_DIR")
+            .map(PathBuf::from)
+            .expect("KLAW_BENCH_STORE_DIR 가 필요합니다");
+        let mode = match mode_env.as_str() {
+            "owned" => GraphBackingMode::Owned,
+            "mmap" => GraphBackingMode::Mmap,
+            _ => GraphBackingMode::View,
+        };
+        let verify = match verify_env.as_str() {
+            "full" => StoreVerifyMode::Full,
+            _ => StoreVerifyMode::Fast,
+        };
+        let measure = std::env::var("KLAW_BENCH_MEASURE").unwrap_or_else(|_| "serve".into());
+        let rss_before = proc_rss_bytes();
+        let started = Instant::now();
+
+        if measure == "store" {
+            let (m, g, rep) = open_store_backing_with_verify(&store, mode, verify).unwrap();
+            let open_us = started.elapsed().as_micros() as u64;
+            let rss_after = proc_rss_bytes();
+            let (_, rss_anon, rss_file) = proc_rss_split();
+            let kind = g.kind().to_string();
+            let detail = g.backing_detail().to_string();
+            let (laws_len, arts_len, edges) = (g.laws_len(), g.arts_len(), g.edge_count());
+            std::hint::black_box((&m, &g));
+            drop(g);
+            drop(m);
+            println!(
+                "BENCH528_CHILD {}",
+                json!({
+                    "measure": "store",
+                    "backing": mode.as_str(),
+                    "verify": verify.as_str(),
+                    "backing_kind": kind,
+                    "backing_detail": detail,
+                    "open_us": open_us,
+                    "requested": rep.requested.as_str(),
+                    "effective": rep.effective,
+                    "full_sha256": rep.full_sha256,
+                    "seal_note": rep.seal_note,
+                    "rss_before_bytes": rss_before,
+                    "rss_after_bytes": rss_after,
+                    "rss_anon_after_bytes": rss_anon,
+                    "rss_file_after_bytes": rss_file,
+                    "laws": laws_len,
+                    "arts": arts_len,
+                    "edges": edges,
+                })
+            );
+            return;
+        }
+
+        let state = ServeState::load_with_serve_options(
+            &store,
+            None,
+            None,
+            ServeLoadOptions {
+                graph_backing: Some(mode),
+                verify_mode: Some(verify),
+                norms_mode: Some(NormLoadMode::Lazy),
+                ..ServeLoadOptions::default()
+            },
+        )
+        .unwrap();
+        let open_us = started.elapsed().as_micros() as u64;
+        let rss_after = proc_rss_bytes();
+        let (_, rss_anon, rss_file) = proc_rss_split();
+        let kind = state.graph.kind().to_string();
+        let detail = state.graph.backing_detail().to_string();
+        let (laws_len, arts_len, edges) = (
+            state.graph.laws_len(),
+            state.graph.arts_len(),
+            state.graph.edge_count(),
+        );
+        let norms_total = state.norms.total_count();
+        let norms_index = state.norms.index_source();
+        let requested = state.verify_requested;
+        let effective = state.verify_effective;
+        let full_sha256 = state.verify_full_sha256;
+        let seal_note = state.verify_seal_note.clone();
+        std::hint::black_box(&state);
+        drop(state);
+        println!(
+            "BENCH528_CHILD {}",
+            json!({
+                "measure": "serve",
+                "backing": mode.as_str(),
+                "verify": verify.as_str(),
+                "backing_kind": kind,
+                "backing_detail": detail,
+                "open_us": open_us,
+                "requested": requested,
+                "effective": effective,
+                "full_sha256": full_sha256,
+                "seal_note": seal_note,
+                "rss_before_bytes": rss_before,
+                "rss_after_bytes": rss_after,
+                "rss_anon_after_bytes": rss_anon,
+                "rss_file_after_bytes": rss_file,
+                "laws": laws_len,
+                "arts": arts_len,
+                "edges": edges,
+                "norms": norms_total,
+                "norms_index": norms_index,
+            })
+        );
+    }
+
     /// N2 측정: 같은 스토어를 `owned` 와 `view` 로 열 때의 기동 `VmRSS` 와 콜드 오픈 시간.
     ///
     /// `graph` 측정은 그래프 파일 열기만(규범·매니페스트 제외), `full` 측정은
@@ -5682,6 +5999,187 @@ mod tests {
         assert_eq!(fallback.total_count(), manifest.norms_count);
     }
 
+    /// S1: `KLAW_SERVE_VERIFY` 해석 — 기본 `fast`, `full` 은 명시, 모르는 값은 기동 오류.
+    #[test]
+    fn verify_mode_env_parsing_defaults_to_fast_and_rejects_unknown() {
+        assert_eq!(resolve_verify_env(None).unwrap(), StoreVerifyMode::Fast);
+        assert_eq!(resolve_verify_env(Some("")).unwrap(), StoreVerifyMode::Fast);
+        assert_eq!(resolve_verify_env(Some(" auto ")).unwrap(), StoreVerifyMode::Fast);
+        assert_eq!(resolve_verify_env(Some("fast")).unwrap(), StoreVerifyMode::Fast);
+        assert_eq!(resolve_verify_env(Some("FULL")).unwrap(), StoreVerifyMode::Full);
+        let err = resolve_verify_env(Some("nope")).unwrap_err();
+        assert!(err.contains("fast|full"), "{err}");
+    }
+
+    /// S1: 세대 검증 지문 빠른 경로(`fast`)가 전체 검증(`full`)과 같은 응답을 내고,
+    /// 지표가 실제 수행한 검증(`seal`/`full`)을 가리키며, 손상·절단·다른 세대 파일은
+    /// 조용히 통과하지 않고 기동을 거부한다.
+    #[test]
+    fn verify_fast_seal_matches_full_and_rejects_corrupt_artifacts() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_serve_s1_verify_{}_{}",
+            std::process::id(),
+            now_unix_secs_f64().to_bits()
+        ));
+        let _cleanup = TempCleanup(dir.clone());
+        write_synthetic_build_out(&dir.join("build"), 24, 120, 600, 0x51e);
+        let store = dir.join("store");
+        ingest_build_dir(&dir.join("build"), &store, Some("2026-12-17")).unwrap();
+        let manifest = klaw_store::manifest::load_current_manifest(&store).unwrap();
+        assert!(manifest.norms_idx_file.is_some(), "세대 적재가 norms.idx 를 쓰지 않았다");
+        assert!(
+            manifest.norms_search_idx_file.is_some(),
+            "세대 적재가 norms_search.idx 를 쓰지 않았다"
+        );
+        let seal_path = store.join(klaw_store::seal::seal_file_name(manifest.version));
+        assert!(seal_path.is_file(), "세대 적재가 검증 지문을 쓰지 않았다");
+
+        let load = |verify: StoreVerifyMode, backing: GraphBackingMode| {
+            ServeState::load_with_serve_options(
+                &store,
+                None,
+                None,
+                ServeLoadOptions {
+                    graph_backing: Some(backing),
+                    verify_mode: Some(verify),
+                    norms_mode: Some(NormLoadMode::Lazy),
+                    ..ServeLoadOptions::default()
+                },
+            )
+        };
+
+        let load_err = |verify: StoreVerifyMode,
+                        backing: GraphBackingMode,
+                        what: &str|
+         -> String {
+            match load(verify, backing) {
+                Ok(_) => panic!("{what}: 손상/불일치 스토어를 열어 버렸다"),
+                Err(e) => e,
+            }
+        };
+
+        let fast = load(StoreVerifyMode::Fast, GraphBackingMode::Mmap).unwrap();
+        assert_eq!(fast.verify_requested, "fast");
+        assert_eq!(fast.verify_effective, "seal");
+        assert!(!fast.verify_full_sha256);
+        assert!(fast.verify_seal_note.is_none(), "{:?}", fast.verify_seal_note);
+        let fj = fast.build_observability().to_json();
+        assert_eq!(fj["verify"]["requested"], "fast");
+        assert_eq!(fj["verify"]["effective"], "seal");
+        assert_eq!(fj["verify"]["full_sha256"], false);
+        assert!(fj["verify"]["seal_note"].is_null());
+        let fprom = fast.build_prometheus();
+        assert!(
+            fprom.contains("klaw_serve_verify_mode_info{requested=\"fast\",effective=\"seal\"} 1"),
+            "{fprom}"
+        );
+        assert!(fprom.contains("klaw_serve_verify_full_sha256 0"));
+
+        let full = load(StoreVerifyMode::Full, GraphBackingMode::View).unwrap();
+        assert_eq!(full.verify_requested, "full");
+        assert_eq!(full.verify_effective, "full");
+        assert!(full.verify_full_sha256);
+        let oj = full.build_observability().to_json();
+        assert_eq!(oj["verify"]["requested"], "full");
+        assert_eq!(oj["verify"]["effective"], "full");
+        assert_eq!(oj["verify"]["full_sha256"], true);
+        let oprom = full.build_prometheus();
+        assert!(
+            oprom.contains("klaw_serve_verify_mode_info{requested=\"full\",effective=\"full\"} 1"),
+            "{oprom}"
+        );
+        assert!(oprom.contains("klaw_serve_verify_full_sha256 1"));
+
+        // 응답 동치: 파이프라인 상태·법령 목록·모든 법령의 조문 본문.
+        assert_eq!(
+            handle_request(&fast, "GET", "/v1/pipeline/status").body,
+            handle_request(&full, "GET", "/v1/pipeline/status").body
+        );
+        assert_eq!(
+            handle_request(&fast, "GET", "/v1/laws").body,
+            handle_request(&full, "GET", "/v1/laws").body
+        );
+        let mut compared = 0usize;
+        for i in 0..fast.graph.laws_len() {
+            let lid = fast.graph.law(i).unwrap().law_id.to_string();
+            let path = format!("/v1/laws/{}/articles", url_encode(&lid));
+            let a = handle_request(&fast, "GET", &path);
+            let b = handle_request(&full, "GET", &path);
+            assert_eq!(a.status, 200, "{lid} 상태 {}", a.status);
+            assert_eq!(a.body, b.body, "{lid} 조문 본문이 fast/full 에서 다르다");
+            compared += 1;
+        }
+        assert!(compared >= 20, "비교한 법령이 너무 적다: {compared}");
+
+        // 1) 지문이 없으면 전체 검증으로 돌아가고, 성공 뒤 지문을 갱신한다.
+        fs::remove_file(&seal_path).unwrap();
+        let no_seal = load(StoreVerifyMode::Fast, GraphBackingMode::Mmap).unwrap();
+        assert_eq!(no_seal.verify_effective, "full");
+        assert!(no_seal.verify_full_sha256);
+        assert!(
+            no_seal
+                .verify_seal_note
+                .as_deref()
+                .unwrap_or("")
+                .contains("전체 SHA-256"),
+            "사유: {:?}",
+            no_seal.verify_seal_note
+        );
+        assert!(seal_path.is_file(), "전체 검증 뒤 지문이 갱신되지 않았다");
+        let again = load(StoreVerifyMode::Fast, GraphBackingMode::Mmap).unwrap();
+        assert_eq!(again.verify_effective, "seal");
+
+        // 2) norms.idx 매직 헤더 손상: 지문을 손상 파일에 맞춰 다시 써도 기동을 거부한다.
+        let idx_path = store.join(manifest.norms_idx_file.as_ref().unwrap());
+        let orig_idx = fs::read(&idx_path).unwrap();
+        let mut bad_idx = orig_idx.clone();
+        bad_idx[0] = b'X';
+        fs::write(&idx_path, &bad_idx).unwrap();
+        klaw_store::manifest::refresh_verify_seal(&store).unwrap();
+        let err = load_err(StoreVerifyMode::Fast, GraphBackingMode::Mmap, "norms.idx 매직 손상");
+        assert!(err.contains("norms") || err.contains("SHA-256"), "{err}");
+        fs::write(&idx_path, &orig_idx).unwrap();
+        klaw_store::manifest::refresh_verify_seal(&store).unwrap();
+        assert_eq!(
+            load(StoreVerifyMode::Fast, GraphBackingMode::Mmap)
+                .unwrap()
+                .verify_effective,
+            "seal"
+        );
+
+        // 3) 규범 파일 절단: 거부한다.
+        let norms_path = store.join(manifest.norms_file.as_ref().unwrap());
+        let orig_norms = fs::read(&norms_path).unwrap();
+        fs::write(&norms_path, &orig_norms[..orig_norms.len() / 2]).unwrap();
+        let err = load_err(StoreVerifyMode::Fast, GraphBackingMode::Mmap, "규범 파일 절단");
+        assert!(!err.is_empty());
+        fs::write(&norms_path, &orig_norms).unwrap();
+        klaw_store::manifest::refresh_verify_seal(&store).unwrap();
+
+        // 4) 다른 세대 규범 색인으로 바꿔치기: 헤더가 가리키는 규범 해시·길이가 매니페스트와 달라 거부한다.
+        let dir2 = dir.join("other");
+        write_synthetic_build_out(&dir2.join("build"), 20, 100, 500, 0x77);
+        let store2 = dir2.join("store");
+        ingest_build_dir(&dir2.join("build"), &store2, Some("2026-12-17")).unwrap();
+        let manifest2 = klaw_store::manifest::load_current_manifest(&store2).unwrap();
+        let idx2 = store2.join(manifest2.norms_idx_file.as_ref().unwrap());
+        fs::copy(&idx2, &idx_path).unwrap();
+        klaw_store::manifest::refresh_verify_seal(&store).unwrap();
+        let err = load_err(StoreVerifyMode::Fast, GraphBackingMode::Mmap, "다른 세대 규범 색인");
+        assert!(err.contains("norms"), "{err}");
+
+        // 5) 그래프 매직 손상: 거부한다.
+        fs::write(&idx_path, &orig_idx).unwrap();
+        klaw_store::manifest::refresh_verify_seal(&store).unwrap();
+        let gp = store.join(&manifest.graph_file);
+        let mut gb = fs::read(&gp).unwrap();
+        gb[0] ^= 0xff;
+        fs::write(&gp, &gb).unwrap();
+        klaw_store::manifest::refresh_verify_seal(&store).unwrap();
+        let err = load_err(StoreVerifyMode::Fast, GraphBackingMode::Mmap, "그래프 매직 손상");
+        assert!(err.contains("graph") || err.contains("klaw.graph"), "{err}");
+    }
+
     /// N3: 지연 적재 캐시는 세대 파일에 고정된다. 새 세대를 커밋해도 이전 상태는 이전 값을 준다.
     #[test]
     fn lazy_norms_stay_bound_to_their_generation() {
@@ -6114,16 +6612,24 @@ mod tests {
             ingest_fingerprint: None,
         };
         let graph_bytes = synthetic_law_graph(4, 6, 0x5150, false).to_bytes();
+        let ok_rep = || VerifyReport {
+            requested: StoreVerifyMode::Fast,
+            effective: "seal",
+            full_sha256: false,
+            seal_note: None,
+        };
         let view_store = || {
             Ok((
                 manifest.clone(),
                 GraphStore::view(klaw_store::graph::KlawGraphView::from_bytes(&graph_bytes).unwrap()),
+                ok_rep(),
             ))
         };
         let owned_store = || {
             Ok((
                 manifest.clone(),
                 GraphStore::owned(KlawGraph::from_bytes(&graph_bytes).unwrap()),
+                ok_rep(),
             ))
         };
 
@@ -6131,11 +6637,12 @@ mod tests {
             Ok((
                 manifest.clone(),
                 GraphStore::view(klaw_store::graph::KlawGraphView::from_bytes(&graph_bytes).unwrap()),
+                ok_rep(),
             ))
         };
 
         // view 요청이 성공하면 폴백 사유가 없다.
-        let (_, g, fb) = open_graph_with_fallback(
+        let (_, g, fb, _) = open_graph_with_fallback(
             GraphBackingMode::View,
             view_store,
             owned_store,
@@ -6146,7 +6653,7 @@ mod tests {
         assert!(fb.is_none());
 
         // view 가 실패하면 owned 로 폴백하고 그 이유를 남긴다(지표가 view 로 보이지 않는다).
-        let (_, g, fb) = open_graph_with_fallback(
+        let (_, g, fb, _) = open_graph_with_fallback(
             GraphBackingMode::View,
             || Err("모의 view 실패".to_string()),
             owned_store,
@@ -6158,7 +6665,7 @@ mod tests {
         assert!(reason.contains("모의 view 실패"), "{reason}");
 
         // owned 요청은 폴백하지 않는다.
-        let (_, g, fb) = open_graph_with_fallback(
+        let (_, g, fb, _) = open_graph_with_fallback(
             GraphBackingMode::Owned,
             view_store,
             owned_store,
@@ -6169,7 +6676,7 @@ mod tests {
         assert!(fb.is_none());
 
         // mmap 요청이 실패하면 owned 로 폴백한다(N7: 매핑 불가 파일시스템·빈 파일·손상).
-        let (_, g, fb) = open_graph_with_fallback(
+        let (_, g, fb, _) = open_graph_with_fallback(
             GraphBackingMode::Mmap,
             view_store,
             owned_store,

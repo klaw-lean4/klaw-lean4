@@ -33,4 +33,8 @@ for i in $(seq 1 "$rounds"); do
   log_norms=$(cargo test --manifest-path db/klaw-serve/Cargo.toml --release n3_bench -- \
     --ignored --nocapture --test-threads=1 2>/dev/null)
   echo "$log_norms" | grep -o 'BENCH528 {.*}' || true
+  # 로드맵 S1: 세대 검증 지문 빠른 경로(fast) vs 전체 SHA-256(full) 콜드 오픈·RSS. 규모는 KLAW_BENCH_S1_LAWS/REFS/NORMS.
+  log_s1=$(cargo test --manifest-path db/klaw-serve/Cargo.toml --release s1_bench -- \
+    --ignored --nocapture --test-threads=1 2>/dev/null)
+  echo "$log_s1" | grep -o 'BENCH528 {.*}' || true
 done

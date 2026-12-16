@@ -4,6 +4,7 @@ use crate::graph::{GraphStore, KlawGraph, KlawGraphView};
 use crate::key::Provenance12;
 use crate::norms_idx::NormIndex;
 use crate::pack::{decode_provenance_auto, encode_provenance_bin, PackBuildStats, UnitPackReader};
+use crate::seal;
 use crate::search_idx::NormSearchIndexReader;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -331,6 +332,17 @@ pub fn commit_generation_full(
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
     write_fsync(&store_dir.join(&manifest_name), &manifest_bytes)?;
 
+    // 로드맵 S1: 세대 검증 지문(`verify.v{N}.json`). 다음 기동부터 아티팩트 전체를
+    // SHA-256 으로 다시 해싱하지 않고도 무결성을 지킬 수 있게, 아티팩트 크기·메타데이터·
+    // 헤더/표본 해시를 이 세대 매니페스트에 묶어 남긴다.
+    seal::write_seal_for_generation(
+        store_dir,
+        version,
+        &manifest_name,
+        &manifest,
+        &manifest_bytes,
+    )?;
+
     // CURRENT.{pid}.tmp -> fsync -> rename(CURRENT) -> 부모 디렉터리 fsync 원자 교체
     let cur_tmp = store_dir.join(format!("CURRENT.{}.tmp", std::process::id()));
     let cur_dst = store_dir.join("CURRENT");
@@ -346,21 +358,30 @@ pub fn commit_generation_full(
     Ok(manifest)
 }
 
-fn validate_rel_filename(name: &str) -> Result<(), String> {
+pub(crate) fn validate_rel_filename(name: &str) -> Result<(), String> {
     if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
         return Err(format!("허용되지 않는 매니페스트 상대 파일명: {name}"));
     }
     Ok(())
 }
 
-pub fn load_current_manifest(store_dir: &Path) -> Result<StoreManifest, String> {
+/// `CURRENT` → 매니페스트 파일명과 그 원문 바이트까지 같이 읽는다(검증 지문 대조용).
+pub fn load_current_manifest_raw(
+    store_dir: &Path,
+) -> Result<(StoreManifest, String, Vec<u8>), String> {
     let cur_name = fs::read_to_string(store_dir.join("CURRENT"))
         .map_err(|e| format!("CURRENT 읽기 실패: {e}"))?;
-    let cur_name = cur_name.trim();
-    validate_rel_filename(cur_name)?;
-    let bytes = fs::read(store_dir.join(cur_name))
+    let cur_name = cur_name.trim().to_string();
+    validate_rel_filename(&cur_name)?;
+    let bytes = fs::read(store_dir.join(&cur_name))
         .map_err(|e| format!("{cur_name} 읽기 실패: {e}"))?;
-    serde_json::from_slice(&bytes).map_err(|e| format!("{cur_name} 파싱 실패: {e}"))
+    let manifest: StoreManifest =
+        serde_json::from_slice(&bytes).map_err(|e| format!("{cur_name} 파싱 실패: {e}"))?;
+    Ok((manifest, cur_name, bytes))
+}
+
+pub fn load_current_manifest(store_dir: &Path) -> Result<StoreManifest, String> {
+    Ok(load_current_manifest_raw(store_dir)?.0)
 }
 
 pub fn load_generation_manifest(store_dir: &Path, version: u64) -> Result<StoreManifest, String> {
@@ -546,16 +567,71 @@ fn graph_count_matches(
         && (m.arts_count == 0 || arts == m.arts_count)
 }
 
+/// 스토어 기동 검증 방식 (`KLAW_SERVE_VERIFY=fast|full`, 로드맵 S1).
+///
+/// `Fast` 는 세대 검증 지문(`verify.v{N}.json`)이 있으면 아티팩트 전체 SHA-256 재해싱을
+/// 건너뛰고 크기·메타데이터·헤더/표본 해시·도메인 헤더를 대조한다. 지문이 없거나 하나라도
+/// 어긋나면 **반드시 전체 SHA-256 검증(`Full`)으로 되돌아간다**. `Full` 은 매 기동 전체를
+/// 다시 해싱한다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreVerifyMode {
+    Fast,
+    Full,
+}
+
+impl StoreVerifyMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "fast" => Some(Self::Fast),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Full => "full",
+        }
+    }
+}
+
+/// 기동 시 실제로 수행한 검증 결과(지표·로그용).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyReport {
+    /// 요청한 모드(`fast`/`full`).
+    pub requested: StoreVerifyMode,
+    /// 실제 수행한 검증(`seal` = 지문 빠른 검증, `full` = 전체 SHA-256).
+    pub effective: &'static str,
+    /// 전체 아티팩트 SHA-256 을 수행했는지.
+    pub full_sha256: bool,
+    /// 지문 빠른 검증을 건너뛰고 전체 검증으로 간 사유(정상 지문이면 None).
+    pub seal_note: Option<String>,
+}
+
 /// 그래프 파일을 읽어 SHA-256·구조 불변식·개수 일치를 확인하고 소유 `KlawGraph` 를 만든다.
 pub fn open_graph_owned(store_dir: &Path, m: &StoreManifest) -> Result<KlawGraph, String> {
+    open_graph_owned_with(store_dir, m, true)
+}
+
+/// `check_sha256` 이 false 인 변형은 **빠른 검증이 지문으로 파일 동일성을 이미 확인한 뒤**
+/// 구조 불변식·개수 일치만 다시 보는 경로다. 직접 호출하지 말고
+/// [`open_store_backing_with_verify`] 를 쓴다.
+pub fn open_graph_owned_with(
+    store_dir: &Path,
+    m: &StoreManifest,
+    check_sha256: bool,
+) -> Result<KlawGraph, String> {
     let gbytes = fs::read(store_dir.join(&m.graph_file))
         .map_err(|e| format!("{} 읽기 실패: {e}", m.graph_file))?;
-    let gsha = sha256_bytes(&gbytes);
-    if gsha != m.graph_sha256 {
-        return Err(format!(
-            "graph SHA-256 불일치: expected {}, got {}",
-            m.graph_sha256, gsha
-        ));
+    if check_sha256 {
+        let gsha = sha256_bytes(&gbytes);
+        if gsha != m.graph_sha256 {
+            return Err(format!(
+                "graph SHA-256 불일치: expected {}, got {}",
+                m.graph_sha256, gsha
+            ));
+        }
     }
     let graph = KlawGraph::from_bytes(&gbytes)?;
     if !graph_count_matches(
@@ -570,29 +646,37 @@ pub fn open_graph_owned(store_dir: &Path, m: &StoreManifest) -> Result<KlawGraph
     Ok(graph)
 }
 
-/// 그래프 파일을 한 번 읽어 SHA-256·구조 불변식·개수 일치를 확인하고 제로카피 뷰를 만든다.
-///
-/// 파일 바이트는 `Arc<[u8]>` 한 벌로만 상주한다(문자열·CSR/CSC 배열 파싱 없음).
 /// 그래프 파일을 읽기 전용으로 매핑해 뷰를 연다(로드맵 N7).
 ///
 /// 파일 SHA-256 검증은 매핑한 바이트에 그대로 한다(검증을 건너뛰는 경로 없음).
 /// 다만 150MB 를 힙 버퍼로 읽지 않고 페이지를 그대로 해싱하므로 복사·익명 메모리가 없다.
 pub fn open_graph_mmap(store_dir: &Path, m: &StoreManifest) -> Result<KlawGraphView, String> {
+    open_graph_mmap_with(store_dir, m, true)
+}
+
+/// `check_sha256` 이 false 인 변형은 [`open_graph_owned_with`] 와 같은 빠른 검증 전용이다.
+pub fn open_graph_mmap_with(
+    store_dir: &Path,
+    m: &StoreManifest,
+    check_sha256: bool,
+) -> Result<KlawGraphView, String> {
     let path = store_dir.join(&m.graph_file);
-    let view = KlawGraphView::from_file_mmap(&path)?;
-    // 매핑 전에 길이를 확인하고, 매핑 뒤 해시로 같은 세대인지 고정한다.
-    let mut h = Sha256::new();
-    h.update(view.raw_bytes());
-    let mut gsha = String::with_capacity(64);
-    for b in h.finalize() {
-        use std::fmt::Write as _;
-        let _ = write!(&mut gsha, "{b:02x}");
-    }
-    if gsha != m.graph_sha256 {
-        return Err(format!(
-            "graph SHA-256 불일치: expected {}, got {}",
-            m.graph_sha256, gsha
-        ));
+    let view = KlawGraphView::from_file_mmap_with(&path, check_sha256)?;
+    if check_sha256 {
+        // 매핑 전에 길이를 확인하고, 매핑 뒤 해시로 같은 세대인지 고정한다.
+        let mut h = Sha256::new();
+        h.update(view.raw_bytes());
+        let mut gsha = String::with_capacity(64);
+        for b in h.finalize() {
+            use std::fmt::Write as _;
+            let _ = write!(&mut gsha, "{b:02x}");
+        }
+        if gsha != m.graph_sha256 {
+            return Err(format!(
+                "graph SHA-256 불일치: expected {}, got {}",
+                m.graph_sha256, gsha
+            ));
+        }
     }
     if !graph_count_matches(
         m,
@@ -607,17 +691,28 @@ pub fn open_graph_mmap(store_dir: &Path, m: &StoreManifest) -> Result<KlawGraphV
 }
 
 pub fn open_graph_view(store_dir: &Path, m: &StoreManifest) -> Result<KlawGraphView, String> {
+    open_graph_view_with(store_dir, m, true)
+}
+
+/// `check_sha256` 이 false 인 변형은 [`open_graph_owned_with`] 와 같은 빠른 검증 전용이다.
+pub fn open_graph_view_with(
+    store_dir: &Path,
+    m: &StoreManifest,
+    check_sha256: bool,
+) -> Result<KlawGraphView, String> {
     let raw = fs::read(store_dir.join(&m.graph_file))
         .map_err(|e| format!("{} 읽기 실패: {e}", m.graph_file))?;
     let data = std::sync::Arc::new(raw);
-    let gsha = sha256_bytes(&data);
-    if gsha != m.graph_sha256 {
-        return Err(format!(
-            "graph SHA-256 불일치: expected {}, got {}",
-            m.graph_sha256, gsha
-        ));
+    if check_sha256 {
+        let gsha = sha256_bytes(&data);
+        if gsha != m.graph_sha256 {
+            return Err(format!(
+                "graph SHA-256 불일치: expected {}, got {}",
+                m.graph_sha256, gsha
+            ));
+        }
     }
-    let view = KlawGraphView::from_shared(data)?;
+    let view = KlawGraphView::from_shared_with(data, check_sha256)?;
     if !graph_count_matches(
         m,
         view.laws_len(),
@@ -630,21 +725,201 @@ pub fn open_graph_view(store_dir: &Path, m: &StoreManifest) -> Result<KlawGraphV
     Ok(view)
 }
 
-/// 그래프 백킹을 골라 스토어를 연다. 두 모드 모두 같은 그래프 파일 SHA-256 검증과
-/// 매니페스트 개수 대조를 거친다.
+fn open_graph_backing_full(
+    store_dir: &Path,
+    m: &StoreManifest,
+    mode: GraphBackingMode,
+) -> Result<GraphStore, String> {
+    match mode {
+        GraphBackingMode::View => Ok(GraphStore::view(open_graph_view(store_dir, m)?)),
+        GraphBackingMode::Owned => Ok(GraphStore::owned(open_graph_owned(store_dir, m)?)),
+        GraphBackingMode::Mmap => Ok(GraphStore::view(open_graph_mmap(store_dir, m)?)),
+    }
+}
+
+fn open_graph_backing_without_hash(
+    store_dir: &Path,
+    m: &StoreManifest,
+    mode: GraphBackingMode,
+) -> Result<GraphStore, String> {
+    match mode {
+        GraphBackingMode::View => Ok(GraphStore::view(open_graph_view_with(store_dir, m, false)?)),
+        GraphBackingMode::Owned => Ok(GraphStore::owned(open_graph_owned_with(store_dir, m, false)?)),
+        GraphBackingMode::Mmap => Ok(GraphStore::view(open_graph_mmap_with(store_dir, m, false)?)),
+    }
+}
+
+/// 빠른 검증의 도메인 헤더 확인(전체 해시 없이도 다른 세대·잘린 파일을 거부한다).
+///
+/// - `norms.v{N}.idx`: `KLWN` 매직·버전·파일 구조 하한, 그리고 헤더에 박힌 규범 파일 길이·
+///   SHA-256·문서 수가 매니페스트 및 실제 규범 파일 크기와 같은지
+/// - `norms_search.v{N}.idx`: `KLWS` 매직·버전·섹션 경계·파일 길이, 문서 수
+/// - `units.pack`/`units.idx`: 매직·버전·엔트리 수·파일 길이, 유닛 수
+fn verify_fast_headers(store_dir: &Path, m: &StoreManifest) -> Result<(), String> {
+    if let Some(nidx_f) = &m.norms_idx_file {
+        let Some(nf) = &m.norms_file else {
+            return Err("norms_idx 파일은 있으나 norms 파일이 없음".into());
+        };
+        let norms_len = fs::metadata(store_dir.join(nf))
+            .map_err(|e| format!("{nf}: {e}"))?
+            .len();
+        let hdr = NormIndex::inspect_header(&store_dir.join(nidx_f))?;
+        if hdr.doc_count != m.norms_count {
+            return Err(format!(
+                "norms.idx doc_count({}) != norms_count({})",
+                hdr.doc_count, m.norms_count
+            ));
+        }
+        if hdr.norms_len != norms_len {
+            return Err(format!(
+                "norms.idx 가 가리키는 규범 파일 길이({})가 실제({norms_len})와 다름",
+                hdr.norms_len
+            ));
+        }
+        if let Some(want) = m.norms_sha256.as_deref() {
+            let got = hdr.norms_sha256_hex();
+            if !want.eq_ignore_ascii_case(&got) {
+                return Err(format!(
+                    "norms.idx 가 다른 규범 파일을 가리킵니다: 색인 {got} != 매니페스트 {want}"
+                ));
+            }
+        }
+    }
+    if let Some(sidx) = &m.norms_search_idx_file {
+        let Some(nf) = &m.norms_file else {
+            return Err("norms_search_idx 파일은 있으나 norms 파일이 없음".into());
+        };
+        // norms 파일 실제 크기는 아래 헤더 확인에서 쓰지 않지만 존재·크기를 먼저 고정한다.
+        let _norms_len = fs::metadata(store_dir.join(nf))
+            .map_err(|e| format!("{nf}: {e}"))?
+            .len();
+        let hdr = NormSearchIndexReader::inspect_header(&store_dir.join(sidx))?;
+        if hdr.doc_count != m.norms_count as u32 {
+            return Err(format!(
+                "norms_search.idx doc_count({}) != norms_count({})",
+                hdr.doc_count, m.norms_count
+            ));
+        }
+    }
+    if let (Some(pf), Some(ixf)) = (&m.units_pack_file, &m.units_idx_file) {
+        let count = UnitPackReader::inspect_header(&store_dir.join(pf), &store_dir.join(ixf))?;
+        if count != m.unique_units_count {
+            return Err(format!(
+                "units.idx 엔트리 수 불일치: {count} != {}",
+                m.unique_units_count
+            ));
+        }
+    } else if m.units_pack_file.is_some() != m.units_idx_file.is_some() {
+        return Err("units_pack 과 units_idx 파일 비대칭".into());
+    }
+    Ok(())
+}
+
+/// 현재 세대 매니페스트·파일 존재성 확인 뒤 지문과 도메인 헤더를 대조한다.
+/// 어긋나면 사유를 돌려준다(호출자는 반드시 전체 검증으로 되돌아간다).
+fn verify_store_fast(
+    store_dir: &Path,
+    m: &StoreManifest,
+    manifest_file: &str,
+    manifest_bytes: &[u8],
+) -> Result<(), String> {
+    seal::check_seal(store_dir, m.version, manifest_file, m, manifest_bytes)?;
+    verify_fast_headers(store_dir, m)?;
+    Ok(())
+}
+
+/// 그래프 백킹을 골라 스토어를 연다(전체 SHA-256 검증). 기존 호출자용 안전 기본값.
 pub fn open_store_backing(
     store_dir: &Path,
     mode: GraphBackingMode,
 ) -> Result<(StoreManifest, GraphStore), String> {
-    let m = load_current_manifest(store_dir)?;
-    precheck_store_files(store_dir, &m)?;
-    let store = match mode {
-        GraphBackingMode::View => GraphStore::view(open_graph_view(store_dir, &m)?),
-        GraphBackingMode::Owned => GraphStore::owned(open_graph_owned(store_dir, &m)?),
-        GraphBackingMode::Mmap => GraphStore::view(open_graph_mmap(store_dir, &m)?),
-    };
-    verify_store_artifacts(store_dir, &m)?;
+    let (m, store, _) =
+        open_store_backing_with_verify(store_dir, mode, StoreVerifyMode::Full)?;
     Ok((m, store))
+}
+
+/// 그래프 백킹과 검증 모드(`KLAW_SERVE_VERIFY=fast|full`)를 골라 스토어를 연다.
+///
+/// `Fast` 는 세대 검증 지문이 모든 아티팩트에 대해 맞을 때만 전체 SHA-256 을 건너뛴다.
+/// 지문이 없거나 어긋나면 전체 SHA-256 검증으로 되돌아가고, 전체 검증이 통과하면 지문을
+/// 갱신해 다음 기동부터 빠른 경로를 쓴다. 어느 경우에도 손상·절단·타 세대 파일은 열리지
+/// 않는다.
+///
+/// 그래프는 두 모드 모두 매직·버전·전체 레이아웃·매니페스트 개수 대조를 거친다.
+pub fn open_store_backing_with_verify(
+    store_dir: &Path,
+    mode: GraphBackingMode,
+    verify: StoreVerifyMode,
+) -> Result<(StoreManifest, GraphStore, VerifyReport), String> {
+    let (m, manifest_file, manifest_bytes) = load_current_manifest_raw(store_dir)?;
+    precheck_store_files(store_dir, &m)?;
+
+    if verify == StoreVerifyMode::Fast {
+        match verify_store_fast(store_dir, &m, &manifest_file, &manifest_bytes) {
+            Ok(()) => {
+                let store = open_graph_backing_without_hash(store_dir, &m, mode)?;
+                return Ok((
+                    m,
+                    store,
+                    VerifyReport {
+                        requested: verify,
+                        effective: "seal",
+                        full_sha256: false,
+                        seal_note: None,
+                    },
+                ));
+            }
+            Err(fast_err) => {
+                let store = open_graph_backing_full(store_dir, &m, mode)?;
+                verify_store_artifacts(store_dir, &m)?;
+                let note = match seal::write_seal_for_generation(
+                    store_dir,
+                    m.version,
+                    &manifest_file,
+                    &m,
+                    &manifest_bytes,
+                ) {
+                    Ok(_) => format!(
+                        "지문 빠른 검증을 건너뛰고 전체 SHA-256 검증으로 진행: {fast_err}; 지문을 갱신했습니다"
+                    ),
+                    Err(e) => format!(
+                        "지문 빠른 검증을 건너뛰고 전체 SHA-256 검증으로 진행: {fast_err}; 지문 갱신 실패: {e}"
+                    ),
+                };
+                return Ok((
+                    m,
+                    store,
+                    VerifyReport {
+                        requested: verify,
+                        effective: "full",
+                        full_sha256: true,
+                        seal_note: Some(note),
+                    },
+                ));
+            }
+        }
+    }
+
+    let store = open_graph_backing_full(store_dir, &m, mode)?;
+    verify_store_artifacts(store_dir, &m)?;
+    Ok((
+        m,
+        store,
+        VerifyReport {
+            requested: verify,
+            effective: "full",
+            full_sha256: true,
+            seal_note: None,
+        },
+    ))
+}
+
+/// 현재 세대 매니페스트에 대해 검증 지문(`verify.v{N}.json`)을 다시 쓴다.
+///
+/// 전체 검증을 마친 오래된 스토어에 지문을 처음 붙일 때 쓴다.
+pub fn refresh_verify_seal(store_dir: &Path) -> Result<seal::VerifySeal, String> {
+    let (m, manifest_file, bytes) = load_current_manifest_raw(store_dir)?;
+    seal::write_seal_for_generation(store_dir, m.version, &manifest_file, &m, &bytes)
 }
 
 /// 현재 세대의 모든 아티팩트(그래프·법령 매니페스트·프로비넌스·Unit Packfile·규범·역색인·충돌) SHA-256 및 역직렬화 무결성을 검증한다.
@@ -1044,6 +1319,421 @@ mod tests {
         }
         let (final_m, _) = verify_store(&dir).unwrap();
         assert_eq!(final_m.version, 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- 로드맵 S1: 세대 검증 지문(`verify.v{N}.json`) 빠른 검증 시험 ----
+
+    fn s1_test_store(dir: &Path) -> StoreManifest {
+        let laws = vec![
+            LawNode {
+                law_id: "법률:001".into(),
+                name: "시험법".into(),
+                kind: "법률".into(),
+                mst: "100".into(),
+                effective: "20260101".into(),
+            },
+            LawNode {
+                law_id: "법률:002".into(),
+                name: "다른법".into(),
+                kind: "법률".into(),
+                mst: "200".into(),
+                effective: "20260201".into(),
+            },
+        ];
+        let edges = vec![
+            EdgeInput {
+                src_law: "법률:002".into(),
+                dst_law: "법률:001".into(),
+                kind: EdgeKind::Cite,
+                src_art_jo: 1,
+                dst_art_jo: 2,
+                is_external: false,
+            },
+            EdgeInput {
+                src_law: "법률:001".into(),
+                dst_law: "외부법".into(),
+                kind: EdgeKind::Cite,
+                src_art_jo: 1,
+                dst_art_jo: 0,
+                is_external: true,
+            },
+        ];
+        let arts = vec![
+            crate::graph::ArtNode { law_idx: 0, jo: 1, jo_br: 0, ord: 0 },
+            crate::graph::ArtNode { law_idx: 1, jo: 2, jo_br: 0, ord: 0 },
+        ];
+        let g = KlawGraph::build("2026-12-17", laws, arts, edges);
+        let rows = vec![
+            LawManifestRow {
+                kind: "법률".into(),
+                bare_id: "001".into(),
+                law_id: "법률:001".into(),
+                mst: "법률:100".into(),
+                effective: "20260101".into(),
+                promulgated: "20251201".into(),
+                sha256: "abc".into(),
+                ordin_shard: None,
+                superseded: false,
+            },
+            LawManifestRow {
+                kind: "법률".into(),
+                bare_id: "002".into(),
+                law_id: "법률:002".into(),
+                mst: "법률:200".into(),
+                effective: "20260201".into(),
+                promulgated: "20260101".into(),
+                sha256: "def".into(),
+                ordin_shard: None,
+                superseded: false,
+            },
+        ];
+        let prov = vec![Provenance12::pack(0x3, true, false, false, false, 0, 1, 1, 0)];
+        let norms = b"{\"law\":\"l1\",\"law_name\":\"x\",\"art\":1,\"para\":1,\"item\":0,\"sent\":0,\"idx\":0,\"mod\":\"OBL\",\"subj\":\"a\",\"act\":\"b\",\"text\":\"t\"}\n";
+        commit_generation_full(
+            dir,
+            1,
+            &g,
+            &rows,
+            Some(&prov),
+            ExtraStoreFiles {
+                norms_bytes: Some((1, norms)),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn fast_verify_uses_seal_and_returns_identical_reads_for_all_backings() {
+        let dir = std::env::temp_dir().join(format!("klaw_store_s1_fast_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let m = s1_test_store(&dir);
+        assert!(
+            dir.join(seal::seal_file_name(1)).is_file(),
+            "세대 적재가 검증 지문을 쓰지 않았다"
+        );
+        for mode in [
+            GraphBackingMode::View,
+            GraphBackingMode::Owned,
+            GraphBackingMode::Mmap,
+        ] {
+            let (mf, fast_store, rep) =
+                open_store_backing_with_verify(&dir, mode, StoreVerifyMode::Fast).unwrap();
+            assert_eq!(mf, m);
+            assert_eq!(rep.requested, StoreVerifyMode::Fast);
+            assert_eq!(rep.effective, "seal", "{mode:?}");
+            assert!(!rep.full_sha256, "{mode:?}");
+            assert!(rep.seal_note.is_none(), "{mode:?}");
+
+            let (mx, full_store, rep_full) =
+                open_store_backing_with_verify(&dir, mode, StoreVerifyMode::Full).unwrap();
+            assert_eq!(mx, m);
+            assert_eq!(rep_full.requested, StoreVerifyMode::Full);
+            assert_eq!(rep_full.effective, "full");
+            assert!(rep_full.full_sha256);
+            assert!(rep_full.seal_note.is_none());
+
+            assert_eq!(fast_store.kind(), full_store.kind());
+            assert_eq!(fast_store.laws_len(), full_store.laws_len());
+            assert_eq!(fast_store.edge_count(), full_store.edge_count());
+            for i in 0..fast_store.node_count() {
+                assert_eq!(fast_store.law(i), full_store.law(i));
+                assert_eq!(
+                    fast_store.out_edges(i as u32).count(),
+                    full_store.out_edges(i as u32).count()
+                );
+            }
+        }
+        assert_eq!(StoreVerifyMode::parse("FAST"), Some(StoreVerifyMode::Fast));
+        assert_eq!(StoreVerifyMode::parse(" full "), Some(StoreVerifyMode::Full));
+        assert_eq!(StoreVerifyMode::parse("auto"), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fast_verify_falls_back_without_seal_refreshes_it_and_full_always_hashes() {
+        let dir = std::env::temp_dir().join(format!("klaw_store_s1_seal_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = s1_test_store(&dir);
+        let seal_path = dir.join(seal::seal_file_name(1));
+        fs::remove_file(&seal_path).unwrap();
+
+        let (_, _, rep) =
+            open_store_backing_with_verify(&dir, GraphBackingMode::View, StoreVerifyMode::Fast)
+                .unwrap();
+        assert_eq!(rep.effective, "full", "지문이 없으면 전체 검증으로 되돌아가야 한다");
+        assert!(rep.full_sha256);
+        assert!(
+            rep.seal_note.as_deref().unwrap_or("").contains("전체 SHA-256"),
+            "사유가 남지 않았다: {:?}",
+            rep.seal_note
+        );
+        assert!(seal_path.is_file(), "전체 검증 뒤 지문이 갱신되지 않았다");
+
+        let (_, _, rep2) =
+            open_store_backing_with_verify(&dir, GraphBackingMode::Mmap, StoreVerifyMode::Fast)
+                .unwrap();
+        assert_eq!(rep2.effective, "seal");
+        assert!(!rep2.full_sha256);
+
+        // `full` 은 지문이 있어도 매번 전체 해싱한다.
+        let (_, _, rep3) =
+            open_store_backing_with_verify(&dir, GraphBackingMode::View, StoreVerifyMode::Full)
+                .unwrap();
+        assert_eq!(rep3.effective, "full");
+        assert!(rep3.full_sha256);
+        assert!(rep3.seal_note.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fast_verify_rejects_corruption_truncation_and_wrong_generation_files() {
+        let base = std::env::temp_dir().join(format!("klaw_store_s1_corrupt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let fresh = |name: &str| -> (std::path::PathBuf, StoreManifest) {
+            let d = base.join(name);
+            let m = s1_test_store(&d);
+            (d, m)
+        };
+
+        // (1) 표본 창 밖의 가운데 한 바이트 변조: 지문 메타데이터가 달라져 전체 검증으로 간 뒤 해시에서 걸린다.
+        //     표본 창(머리·꼬리·1/4·1/2·3/4 지점) 밖 바이트가 있도록 그래프를 20KB 이상으로 만든다.
+        let large_dir = base.join("middle");
+        let laws: Vec<LawNode> = (0..600)
+            .map(|i| LawNode {
+                law_id: format!("법률:{i:06}"),
+                name: format!("표본밖변조시험법령이름 {i:06}"),
+                kind: "법률".into(),
+                mst: format!("{i:06}"),
+                effective: "20260101".into(),
+            })
+            .collect();
+        let g_large = KlawGraph::build("2026-12-17", laws, vec![], vec![]);
+        let rows_large: Vec<LawManifestRow> = (0..600)
+            .map(|i| LawManifestRow {
+                kind: "법률".into(),
+                bare_id: format!("{i:06}"),
+                law_id: format!("법률:{i:06}"),
+                mst: format!("{i:06}"),
+                effective: "20260101".into(),
+                promulgated: "20251201".into(),
+                sha256: format!("s{i:06}"),
+                ordin_shard: None,
+                superseded: false,
+            })
+            .collect();
+        let m = commit_generation(&large_dir, 1, &g_large, &rows_large, None).unwrap();
+        let gp = large_dir.join(&m.graph_file);
+        let mut gb = fs::read(&gp).unwrap();
+        assert!(gb.len() > 20_000, "시험 그래프가 너무 작다: {}", gb.len());
+        let windows = seal::sample_windows(gb.len() as u64);
+        let off = (0..gb.len())
+            .find(|&i| {
+                windows
+                    .iter()
+                    .all(|&(o, l)| !(i as u64 >= o && (i as u64) < o + l))
+            })
+            .expect("표본 밖 바이트가 있어야 시험 의미가 있다");
+        gb[off] ^= 0x01;
+        fs::write(&gp, &gb).unwrap();
+        assert!(open_store_backing_with_verify(&large_dir, GraphBackingMode::Mmap, StoreVerifyMode::Fast)
+            .is_err());
+        assert!(open_store_backing_with_verify(&large_dir, GraphBackingMode::View, StoreVerifyMode::Full)
+            .is_err());
+
+        // (2) 그래프 매직 손상.
+        let (d, m) = fresh("magic");
+        let gp = d.join(&m.graph_file);
+        let mut gb = fs::read(&gp).unwrap();
+        gb[0] ^= 0xff;
+        fs::write(&gp, &gb).unwrap();
+        assert!(open_store_backing_with_verify(&d, GraphBackingMode::Mmap, StoreVerifyMode::Fast)
+            .is_err());
+
+        // (3) 규범 파일 절단.
+        let (d, m) = fresh("truncate");
+        let np = d.join(m.norms_file.as_ref().unwrap());
+        let nb = fs::read(&np).unwrap();
+        fs::write(&np, &nb[..nb.len() - 1]).unwrap();
+        assert!(open_store_backing_with_verify(&d, GraphBackingMode::Mmap, StoreVerifyMode::Fast)
+            .is_err());
+
+        // (4) 같은 크기의 다른 규범 내용(다른 세대 파일 혼입).
+        let (d, m) = fresh("wronggen");
+        let np = d.join(m.norms_file.as_ref().unwrap());
+        let mut nb = fs::read(&np).unwrap();
+        let mid = nb.len() / 2;
+        nb[mid] ^= 0x7f;
+        fs::write(&np, &nb).unwrap();
+        let err = open_store_backing_with_verify(&d, GraphBackingMode::View, StoreVerifyMode::Fast)
+            .unwrap_err();
+        assert!(
+            err.contains("SHA-256") || err.contains("지문") || err.contains("불일치"),
+            "{err}"
+        );
+
+        // (5) 매니페스트 변조(그래프 해시 교체) — 지문의 매니페스트 바인딩이 어긋나 전체 검증으로 가고 해시 불일치.
+        let (d, m) = fresh("manifest");
+        let cur = fs::read_to_string(d.join("CURRENT")).unwrap();
+        let mp = d.join(cur.trim());
+        let txt = fs::read_to_string(&mp).unwrap();
+        assert!(txt.contains(&m.graph_sha256));
+        let tampered = txt.replace(&m.graph_sha256, &"0".repeat(64));
+        fs::write(&mp, tampered.as_bytes()).unwrap();
+        let err = open_store_backing_with_verify(&d, GraphBackingMode::View, StoreVerifyMode::Fast)
+            .unwrap_err();
+        assert!(!err.is_empty());
+
+        // (6) 다른 세대(다른 매니페스트)의 지문을 갖다 붙이면 빠른 검증이 거부하고 전체 검증으로 되돌아간다.
+        let (d, _) = fresh("wrongseal_a");
+        let other = base.join("wrongseal_b");
+        let other_graph = KlawGraph::build(
+            "2026-12-17",
+            vec![LawNode {
+                law_id: "다른법:001".into(),
+                name: "다른시험법".into(),
+                kind: "법률".into(),
+                mst: "900".into(),
+                effective: "20260101".into(),
+            }],
+            vec![],
+            vec![],
+        );
+        let other_rows = vec![LawManifestRow {
+            kind: "법률".into(),
+            bare_id: "001".into(),
+            law_id: "다른법:001".into(),
+            mst: "900".into(),
+            effective: "20260101".into(),
+            promulgated: "20251201".into(),
+            sha256: "zzz".into(),
+            ordin_shard: None,
+            superseded: false,
+        }];
+        commit_generation(&other, 1, &other_graph, &other_rows, None).unwrap();
+        fs::copy(
+            other.join(seal::seal_file_name(1)),
+            d.join(seal::seal_file_name(1)),
+        )
+        .unwrap();
+        let (_, _, rep) =
+            open_store_backing_with_verify(&d, GraphBackingMode::View, StoreVerifyMode::Fast)
+                .unwrap();
+        assert_eq!(rep.effective, "full", "다른 세대 지문을 받아들였다");
+        assert!(
+            rep.seal_note.as_deref().unwrap_or("").contains("매니페스트"),
+            "사유: {:?}",
+            rep.seal_note
+        );
+        let (_, _, rep2) =
+            open_store_backing_with_verify(&d, GraphBackingMode::View, StoreVerifyMode::Fast)
+                .unwrap();
+        assert_eq!(rep2.effective, "seal");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fast_headers_validate_graph_magic_and_norms_idx_binding() {
+        let dir = std::env::temp_dir().join(format!("klaw_store_s1_hdr_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let norms_line1 = b"{\"law\":\"\xeb\xb2\x95\xeb\xa5\xa0:001\",\"text\":\"a\"}\n";
+        let norms_line2 = b"{\"law\":\"\xeb\xb2\x95\xeb\xa5\xa0:002\",\"text\":\"b\"}\n";
+        let mut norms_bytes = Vec::new();
+        norms_bytes.extend_from_slice(norms_line1);
+        norms_bytes.extend_from_slice(norms_line2);
+        let norms_sha = sha256_bytes(&norms_bytes);
+        let mut nb = crate::norms_idx::NormIndexBuilder::new();
+        nb.add_line("법률:001", 0, norms_line1.len() as u32).unwrap();
+        nb.add_line(
+            "법률:002",
+            norms_line1.len() as u64,
+            norms_line2.len() as u32,
+        )
+        .unwrap();
+        let (idx_name, idx_sha) = nb
+            .write_to_store(&dir, "v1", norms_bytes.len() as u64, &norms_sha)
+            .unwrap();
+
+        let laws = vec![LawNode {
+            law_id: "법률:001".into(),
+            name: "시험법".into(),
+            kind: "법률".into(),
+            mst: "100".into(),
+            effective: "20260101".into(),
+        }];
+        let g = KlawGraph::build("2026-12-17", laws, vec![], vec![]);
+        let rows = vec![LawManifestRow {
+            kind: "법률".into(),
+            bare_id: "001".into(),
+            law_id: "법률:001".into(),
+            mst: "법률:100".into(),
+            effective: "20260101".into(),
+            promulgated: "20251201".into(),
+            sha256: "abc".into(),
+            ordin_shard: None,
+            superseded: false,
+        }];
+        let m = commit_generation_full(
+            &dir,
+            1,
+            &g,
+            &rows,
+            None,
+            ExtraStoreFiles {
+                norms_bytes: Some((2, &norms_bytes)),
+                norms_idx_prewritten: Some(crate::manifest::PrewrittenArtifact {
+                    file_name: idx_name.clone(),
+                    sha256: idx_sha,
+                    count: 2,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(m.norms_idx_file.as_deref(), Some(idx_name.as_str()));
+        verify_fast_headers(&dir, &m).expect("정상 색인 헤더를 거부했다");
+
+        // 1) 그래프 매직 손상: 빠른 경로(해시 생략)에서도 레이아웃 파싱이 거부해야 한다.
+        let gp = dir.join(&m.graph_file);
+        let mut gb = fs::read(&gp).unwrap();
+        gb[0] ^= 0xff;
+        fs::write(&gp, &gb).unwrap();
+        assert!(open_graph_mmap_with(&dir, &m, false).is_err());
+        assert!(open_graph_view_with(&dir, &m, false).is_err());
+        // 원래 매직으로 되돌린다.
+        gb[0] ^= 0xff;
+        fs::write(&gp, &gb).unwrap();
+
+        // 2) norms.idx 매직 손상: 헤더 검사가 거부한다.
+        let ip = dir.join(&idx_name);
+        let orig = fs::read(&ip).unwrap();
+        let mut bad = orig.clone();
+        bad[0] = b'X';
+        fs::write(&ip, &bad).unwrap();
+        let err = verify_fast_headers(&dir, &m).unwrap_err();
+        assert!(err.contains("매직"), "{err}");
+
+        // 3) 다른 세대 규범 파일을 가리키는 색인(헤더의 norms_sha256 불일치): 거부한다.
+        let other_sha = "00".repeat(32);
+        let mut nb2 = crate::norms_idx::NormIndexBuilder::new();
+        nb2.add_line("법률:001", 0, norms_line1.len() as u32).unwrap();
+        nb2.add_line(
+            "법률:002",
+            norms_line1.len() as u64,
+            norms_line2.len() as u32,
+        )
+        .unwrap();
+        let (other_name, _) = nb2
+            .write_to_store(&dir, "v9", norms_bytes.len() as u64, &other_sha)
+            .unwrap();
+        fs::copy(dir.join(&other_name), &ip).unwrap();
+        let err = verify_fast_headers(&dir, &m).unwrap_err();
+        assert!(err.contains("다른 규범 파일"), "{err}");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

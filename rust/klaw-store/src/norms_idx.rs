@@ -164,6 +164,35 @@ fn decode_sha256_hex(hex: &str) -> Result<[u8; 32], String> {
     Ok(out)
 }
 
+fn sha256_hex32(b: &[u8; 32]) -> String {
+    let mut s = String::with_capacity(64);
+    for x in b {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{x:02x}");
+    }
+    s
+}
+
+/// `norms.v{N}.idx` 헤더 64바이트만 읽고 검증한 결과(로드맵 S1 빠른 검증용).
+///
+/// 전체 색인을 읽어 `BTreeMap` 을 만드는 [`NormIndex::open`] 과 달리 파일 앞 64B 와
+/// 파일 크기 하한만 확인한다. 매니페스트의 규범 파일 길이·SHA-256·문서 수와의 대조는
+/// 호출자가 한다. 다른 세대 색인·매직 손상·절단은 여기서 거부된다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormIndexHeader {
+    pub law_count: usize,
+    pub doc_count: usize,
+    pub norms_len: u64,
+    norms_sha256: [u8; 32],
+}
+
+impl NormIndexHeader {
+    /// 이 색인이 가리키는 규범 파일의 SHA-256(16진 64자).
+    pub fn norms_sha256_hex(&self) -> String {
+        sha256_hex32(&self.norms_sha256)
+    }
+}
+
 /// 파일에서 읽은 `KLWN` 색인.
 #[derive(Debug)]
 pub struct NormIndex {
@@ -174,6 +203,61 @@ pub struct NormIndex {
 }
 
 impl NormIndex {
+    /// 색인 파일의 헤더만 읽어 매직·버전·구조 하한을 확인한다(빠른 검증 경로).
+    pub fn inspect_header(path: &Path) -> Result<NormIndexHeader, String> {
+        let mut f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let file_len = f
+            .metadata()
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .len();
+        if file_len < HEADER_BYTES as u64 {
+            return Err(format!(
+                "{}: norms.idx 헤더 크기 미달({}B < {HEADER_BYTES}B)",
+                path.display(),
+                file_len
+            ));
+        }
+        let mut hdr = [0u8; HEADER_BYTES];
+        f.read_exact(&mut hdr)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if &hdr[0..4] != NORMS_IDX_MAGIC {
+            return Err(format!("{}: norms.idx 매직 헤더 불일치", path.display()));
+        }
+        let version = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+        if version != NORMS_IDX_VERSION {
+            return Err(format!(
+                "{}: 지원하지 않는 norms.idx 버전: {version}",
+                path.display()
+            ));
+        }
+        let law_count = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
+        let doc_count = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+        let norms_len = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
+        let mut norms_sha256 = [0u8; 32];
+        norms_sha256.copy_from_slice(&hdr[24..56]);
+        let entries_min = (HEADER_BYTES as u64)
+            .checked_add((law_count as u64).checked_mul(LAW_ENTRY_BYTES as u64).ok_or("norms.idx 크기 계산 넘침")?)
+            .ok_or("norms.idx 크기 계산 넘침")?;
+        let spans_min = (doc_count as u64)
+            .checked_mul(SPAN_BYTES as u64)
+            .ok_or("norms.idx 크기 계산 넘침")?;
+        let min_len = entries_min
+            .checked_add(spans_min)
+            .ok_or("norms.idx 크기 계산 넘침")?;
+        if file_len < min_len {
+            return Err(format!(
+                "{}: norms.idx 파일이 잘렸습니다({file_len}B < 최소 {min_len}B)",
+                path.display()
+            ));
+        }
+        Ok(NormIndexHeader {
+            law_count,
+            doc_count,
+            norms_len,
+            norms_sha256,
+        })
+    }
+
     /// 색인 파일을 읽고 구조를 검증한다(규범 파일과의 대조는 호출자가 한다).
     pub fn open(path: &Path) -> Result<Self, String> {
         let mut f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -312,12 +396,7 @@ impl NormIndex {
 
     /// 이 색인이 가리키는 규범 파일의 SHA-256(16진 64자).
     pub fn norms_sha256_hex(&self) -> String {
-        let mut s = String::with_capacity(64);
-        for b in self.norms_sha256 {
-            use std::fmt::Write as _;
-            let _ = write!(&mut s, "{b:02x}");
-        }
-        s
+        sha256_hex32(&self.norms_sha256)
     }
 
     /// 기동 시 쓰는 형태로 색인을 넘긴다.
@@ -384,5 +463,43 @@ mod tests {
         let mut bad_count = bytes.clone();
         bad_count[12..16].copy_from_slice(&9u32.to_le_bytes());
         assert!(NormIndex::decode(&bad_count).is_err(), "doc_count 불일치를 받아들였다");
+    }
+
+    #[test]
+    fn header_inspection_reads_norms_binding_and_rejects_corrupt_headers() {
+        let b = builder();
+        let sha = "ef".repeat(32);
+        let bytes = b.encode(25, &decode_sha256_hex(&sha).unwrap()).unwrap();
+        let dir = std::env::temp_dir().join(format!("klaw_norms_idx_hdr_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("norms.v1.idx");
+        std::fs::write(&path, &bytes).unwrap();
+
+        let h = NormIndex::inspect_header(&path).unwrap();
+        assert_eq!(h.law_count, 2);
+        assert_eq!(h.doc_count, 4);
+        assert_eq!(h.norms_len, 25);
+        assert_eq!(h.norms_sha256_hex(), sha);
+
+        // 매직 손상·모르는 버전·헤더보다 짧은 파일은 거부한다.
+        let mut bad = bytes.clone();
+        bad[0] = b'X';
+        std::fs::write(&path, &bad).unwrap();
+        assert!(NormIndex::inspect_header(&path).is_err());
+
+        let mut bad = bytes.clone();
+        bad[4..8].copy_from_slice(&7u32.to_le_bytes());
+        std::fs::write(&path, &bad).unwrap();
+        assert!(NormIndex::inspect_header(&path).is_err());
+
+        std::fs::write(&path, &bytes[..HEADER_BYTES - 1]).unwrap();
+        assert!(NormIndex::inspect_header(&path).is_err());
+
+        // 법령 항목·스팬 최소 길이보다 짧으면 거부한다.
+        std::fs::write(&path, &bytes[..HEADER_BYTES + 4]).unwrap();
+        assert!(NormIndex::inspect_header(&path).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
