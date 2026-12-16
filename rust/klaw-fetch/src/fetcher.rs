@@ -4,7 +4,9 @@ use crate::nts::{
 };
 use crate::rate::RateLimiter;
 use crate::targets::{KeyField, NtsMode, TargetMode, TargetSpec};
-use crate::xml_util::{parse_list_page, redact_oc, validate_xml, CatalogItem, XmlVerdict};
+use crate::xml_util::{
+    parse_list_page, redact_oc, validate_body_xml, validate_xml, CatalogItem, XmlVerdict,
+};
 use anyhow::{anyhow, Context, Result};
 use chrono::Local;
 use reqwest::Client;
@@ -169,7 +171,32 @@ fn load_prev_eff_map(reuse_dir: &Path) -> HashMap<String, String> {
     map
 }
 
-fn read_valid_xml_sha256(path: &Path) -> Result<Option<(u64, String)>> {
+fn is_valid_cached_body_xml(
+    path: &Path,
+    spec: &TargetSpec,
+    item: &CatalogItem,
+    expected_serial: &str,
+    check_meta: bool,
+) -> bool {
+    if !is_valid_cached_file(path) {
+        return false;
+    }
+    match std::fs::read(path) {
+        Ok(data) => matches!(
+            validate_body_xml(&data, spec, item, expected_serial, check_meta),
+            XmlVerdict::Valid
+        ),
+        Err(_) => false,
+    }
+}
+
+fn read_valid_body_xml_sha256(
+    path: &Path,
+    spec: &TargetSpec,
+    item: &CatalogItem,
+    expected_serial: &str,
+    check_meta: bool,
+) -> Result<Option<(u64, String)>> {
     if !is_valid_cached_file(path) {
         return Ok(None);
     }
@@ -177,7 +204,10 @@ fn read_valid_xml_sha256(path: &Path) -> Result<Option<(u64, String)>> {
         Ok(b) => b,
         Err(_) => return Ok(None),
     };
-    if !matches!(validate_xml(&raw), XmlVerdict::Valid) {
+    if !matches!(
+        validate_body_xml(&raw, spec, item, expected_serial, check_meta),
+        XmlVerdict::Valid
+    ) {
         return Ok(None);
     }
     let bytes = raw.len() as u64;
@@ -220,6 +250,9 @@ async fn fetch_xml_url(
                                 XmlVerdict::Valid => return Ok(bytes),
                                 XmlVerdict::Unavailable(msg) => {
                                     return Err(FetchError::Unavailable(msg));
+                                }
+                                XmlVerdict::ApiError(msg) => {
+                                    return Err(FetchError::Fatal(msg));
                                 }
                                 XmlVerdict::HtmlError(msg) => last_err = msg,
                                 XmlVerdict::Invalid(msg) => last_err = msg,
@@ -465,12 +498,25 @@ async fn fetch_list_pages(
     // Reassemble in deterministic page order and deduplicate by serial
     let mut seen = HashSet::new();
     let mut items = Vec::new();
+    let mut raw_total = 0usize;
     for pg in 1..=pages {
         if let Some(pg_items) = page_items_map.remove(&pg) {
+            raw_total += pg_items.len();
             for it in pg_items {
                 if seen.insert(it.serial.clone()) {
                     items.push(it);
                 }
+            }
+        }
+    }
+    if !shutdown.load(Ordering::Relaxed) && cfg.limit == 0 {
+        if let Some(expected) = total_opt {
+            if raw_total < expected {
+                return Err(anyhow!(
+                    "{} list totalCnt mismatch: totalCnt={expected} but collected {raw_total} items ({} unique)",
+                    spec.dir_name,
+                    items.len()
+                ));
             }
         }
     }
@@ -547,7 +593,28 @@ fn write_catalog(out_dir: &Path, items: &[CatalogItem]) -> Result<()> {
     Ok(())
 }
 
-fn write_manifest(out_dir: &Path, body_dir: &Path, items: &[CatalogItem]) -> Result<usize> {
+fn is_nts_body_item(cfg: &FetchConfig, spec: &TargetSpec, it: &CatalogItem) -> bool {
+    if !cfg.include_nts {
+        return false;
+    }
+    if matches!(spec.nts_mode, NtsMode::CgmExpcBody { .. }) {
+        return true;
+    }
+    matches!(spec.nts_mode, NtsMode::PrecFallback)
+        && !spec.skip_sources.is_empty()
+        && it
+            .source
+            .as_deref()
+            .is_some_and(|src| spec.skip_sources.contains(&src))
+}
+
+fn write_manifest(
+    out_dir: &Path,
+    body_dir: &Path,
+    cfg: &FetchConfig,
+    spec: &TargetSpec,
+    items: &[CatalogItem],
+) -> Result<usize> {
     let manifest_path = out_dir.join("manifest.jsonl");
     let part = out_dir.join("manifest.jsonl.part");
     let mut written = 0usize;
@@ -556,7 +623,11 @@ fn write_manifest(out_dir: &Path, body_dir: &Path, items: &[CatalogItem]) -> Res
         let mut w = BufWriter::new(file);
         for it in items {
             let dst = body_dir.join(format!("{}.xml", it.serial));
-            let Some((bytes, sha256)) = read_valid_xml_sha256(&dst)? else {
+            let exp_serial = resolve_body_param_value(spec, it);
+            let check_meta = !is_nts_body_item(cfg, spec, it);
+            let Some((bytes, sha256)) =
+                read_valid_body_xml_sha256(&dst, spec, it, exp_serial, check_meta)?
+            else {
                 continue;
             };
             let rec = ManifestRecord {
@@ -680,13 +751,6 @@ pub async fn run_target(
 
     for it in &items {
         let dst = body_dir.join(format!("{}.xml", it.serial));
-        if is_valid_cached_xml(&dst) {
-            cached_count += 1;
-            continue;
-        }
-        if dst.exists() {
-            let _ = std::fs::remove_file(&dst);
-        }
         let is_nts_prec_item = cfg.include_nts
             && matches!(spec.nts_mode, NtsMode::PrecFallback)
             && !spec.skip_sources.is_empty()
@@ -695,6 +759,15 @@ pub async fn run_target(
                 .as_deref()
                 .map(|src| spec.skip_sources.contains(&src))
                 .unwrap_or(false);
+        let check_meta = !(is_nts_prec_item || is_nts_cgm);
+        let exp_serial = resolve_body_param_value(spec, it);
+        if is_valid_cached_body_xml(&dst, spec, it, exp_serial, check_meta) {
+            cached_count += 1;
+            continue;
+        }
+        if dst.exists() {
+            let _ = std::fs::remove_file(&dst);
+        }
 
         if !is_nts_prec_item && !spec.skip_sources.is_empty() {
             if let Some(src) = it.source.as_deref() {
@@ -708,28 +781,37 @@ pub async fn run_target(
             skipped_unavail += 1;
             continue;
         }
-        if let Some(pbd) = prev_body_dir.as_ref() {
-            if prev_eff_map.get(&it.serial).map(|s| s.as_str()) == Some(it.eff.as_str()) {
-                let psrc = pbd.join(format!("{}.xml", it.serial));
-                if is_valid_cached_xml(&psrc) && hardlink_or_copy(&psrc, &dst).is_ok() {
-                    reused_count += 1;
-                    continue;
+        // 변경 판정 근거(`eff`)가 비어 있으면(예: `lstrm`) 구 스냅샷을 재사용하지 않는다 (#588).
+        if !it.eff.is_empty() {
+            if let Some(pbd) = prev_body_dir.as_ref() {
+                if prev_eff_map.get(&it.serial).map(|s| s.as_str()) == Some(it.eff.as_str()) {
+                    let psrc = pbd.join(format!("{}.xml", it.serial));
+                    if is_valid_cached_body_xml(&psrc, spec, it, exp_serial, check_meta)
+                        && hardlink_or_copy(&psrc, &dst).is_ok()
+                    {
+                        reused_count += 1;
+                        continue;
+                    }
                 }
-            }
-            let legacy_id = resolve_body_param_value(spec, it);
-            if legacy_id != it.serial
-                && prev_eff_map.get(legacy_id).map(|s| s.as_str()) == Some(it.eff.as_str())
-            {
-                let psrc = pbd.join(format!("{legacy_id}.xml"));
-                if is_valid_cached_xml(&psrc) && hardlink_or_copy(&psrc, &dst).is_ok() {
-                    reused_count += 1;
-                    continue;
+                let legacy_id = exp_serial;
+                if legacy_id != it.serial
+                    && prev_eff_map.get(legacy_id).map(|s| s.as_str()) == Some(it.eff.as_str())
+                {
+                    let psrc = pbd.join(format!("{legacy_id}.xml"));
+                    if is_valid_cached_body_xml(&psrc, spec, it, exp_serial, check_meta)
+                        && hardlink_or_copy(&psrc, &dst).is_ok()
+                    {
+                        reused_count += 1;
+                        continue;
+                    }
                 }
             }
         }
         if is_nts_prec_item || is_nts_cgm {
             if let Some(staged) = find_staged(&it.serial) {
-                if hardlink_or_copy(&staged, &dst).is_ok() {
+                if is_valid_cached_body_xml(&staged, spec, it, exp_serial, false)
+                    && hardlink_or_copy(&staged, &dst).is_ok()
+                {
                     nts_reused_staging += 1;
                     continue;
                 }
@@ -739,7 +821,9 @@ pub async fn run_target(
         }
         to_fetch.push(it.clone());
     }
+    let mut nts_truncated_count = 0usize;
     if cfg.nts_limit > 0 && nts_to_fetch.len() > cfg.nts_limit {
+        nts_truncated_count = nts_to_fetch.len() - cfg.nts_limit;
         nts_to_fetch.truncate(cfg.nts_limit);
     }
 
@@ -829,6 +913,39 @@ pub async fn run_target(
                 };
                 match fetch_xml_url(&client, &limiter, &url, &shutdown).await {
                     Ok(data) => {
+                        let exp_serial = resolve_body_param_value(spec, &it);
+                        match validate_body_xml(&data, spec, &it, exp_serial, true) {
+                            XmlVerdict::Valid => {}
+                            XmlVerdict::Unavailable(reason) => {
+                                unavail_now.fetch_add(1, Ordering::Relaxed);
+                                let rec = UnavailRecord {
+                                    serial: it.serial,
+                                    name: it.name,
+                                    reason,
+                                };
+                                if let Ok(line) = serde_json::to_string(&rec) {
+                                    let mut uf = unavail_file.lock().await;
+                                    let _ = writeln!(uf, "{line}");
+                                    let _ = uf.flush();
+                                }
+                                return;
+                            }
+                            XmlVerdict::ApiError(msg)
+                            | XmlVerdict::HtmlError(msg)
+                            | XmlVerdict::Invalid(msg) => {
+                                println!(
+                                    "[body] FAIL {} {} ({}): {}",
+                                    spec.dir_name, it.serial, it.name, msg
+                                );
+                                let mut f = failed_vec.lock().await;
+                                f.push(FailRecord {
+                                    serial: it.serial,
+                                    name: it.name,
+                                    error: redact_oc(&msg),
+                                });
+                                return;
+                            }
+                        }
                         let dst = body_dir.join(format!("{}.xml", it.serial));
                         if let Err(e) = atomic_write(&dst, &data) {
                             let mut f = failed_vec.lock().await;
@@ -949,13 +1066,19 @@ pub async fn run_target(
         let _ = std::fs::remove_file(&fail_path);
     }
 
-    let written = write_manifest(&out_dir, &body_dir, &items)?;
+    let written = write_manifest(&out_dir, &body_dir, cfg, spec, &items)?;
     let dt = t0.elapsed().as_secs_f64();
+    let total_unavail = skipped_unavail + unavail_final;
+    let accounted = written + skipped_source + total_unavail + nts_truncated_count;
+    let is_incomplete = !shutdown.load(Ordering::Relaxed)
+        && (failed_count > 0 || nts_aborted || accounted != items.len());
 
     let phase = if shutdown.load(Ordering::Relaxed) {
         "interrupted"
     } else if nts_aborted {
         "partial_nts_circuit_breaker"
+    } else if is_incomplete {
+        "incomplete"
     } else {
         "done"
     };
@@ -972,7 +1095,7 @@ pub async fn run_target(
                 "nts_fetched": nts_fetched_final,
                 "nts_aborted": nts_aborted,
                 "skipped_source": skipped_source,
-                "unavailable": skipped_unavail + unavail_final,
+                "unavailable": total_unavail,
                 "failed": failed_count,
                 "elapsed_sec": (dt * 10.0).round() / 10.0,
             }),
@@ -992,6 +1115,18 @@ pub async fn run_target(
         nts_aborted,
         dt
     );
+    if is_incomplete {
+        return Err(anyhow!(
+            "target {} incomplete: manifest={}/{} (skipped_source={}, unavailable={}, failed={}, nts_aborted={})",
+            spec.dir_name,
+            written,
+            items.len(),
+            skipped_source,
+            total_unavail,
+            failed_count,
+            nts_aborted
+        ));
+    }
     Ok(())
 }
 
@@ -1567,6 +1702,137 @@ mod tests {
             .unwrap();
         assert_eq!(parsed_a.id, "EFLAW_UPCOMING_001234_555_20260701");
         assert_eq!(parsed_b.id, "EFLAW_UPCOMING_001234_555_20270101");
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn rejects_total_cnt_mismatch_empty_eff_reuse_auth_error_xml_and_identity_mismatch() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}/DRF");
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path_q = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("");
+                    let parsed = Url::parse(&format!("http://localhost{path_q}")).unwrap();
+                    let qp: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+                    let target = qp.get("target").map(String::as_str).unwrap_or("");
+                    let page = qp.get("page").map(String::as_str).unwrap_or("1");
+                    let id = qp.get("ID").or_else(|| qp.get("trmSeqs")).or_else(|| qp.get("MST")).map(String::as_str).unwrap_or("");
+
+                    let body = if parsed.path() == "/DRF/lawSearch.do" && target == "law" {
+                        // totalCnt=250 이지만 실제로는 2건만 반환 (#588-1)
+                        if page == "1" {
+                            r#"<?xml version="1.0" encoding="UTF-8"?><LawSearch><totalCnt>250</totalCnt><law><법령일련번호>1</법령일련번호><법령ID>000001</법령ID><법령명한글>가법</법령명한글><법령구분명>법률</법령구분명><시행일자>20260101</시행일자></law><law><법령일련번호>2</법령일련번호><법령ID>000002</법령ID><법령명한글>나법</법령명한글><법령구분명>법률</법령구분명><시행일자>20260101</시행일자></law></LawSearch>"#.to_string()
+                        } else {
+                            r#"<?xml version="1.0" encoding="UTF-8"?><LawSearch><totalCnt>250</totalCnt></LawSearch>"#.to_string()
+                        }
+                    } else if parsed.path() == "/DRF/lawSearch.do" && target == "lstrm" {
+                        r#"<?xml version="1.0" encoding="UTF-8"?><LsTrmSearch><totalCnt>1</totalCnt><lstrm><법령용어ID>901</법령용어ID><법령용어명>선의</법령용어명><사전구분코드>01</사전구분코드></lstrm></LsTrmSearch>"#.to_string()
+                    } else if parsed.path() == "/DRF/lawService.do" && target == "lstrm" && id == "901" {
+                        r#"<?xml version="1.0" encoding="UTF-8"?><LsTrmService><법령용어ID>901</법령용어ID><법령용어명>선의</법령용어명><법령용어정의>새로 갱신된 정의이다.</법령용어정의></LsTrmService>"#.to_string()
+                    } else if parsed.path() == "/DRF/lawSearch.do" && target == "prec" {
+                        r#"<?xml version="1.0" encoding="UTF-8"?><PrecSearch><totalCnt>1</totalCnt><prec><판례일련번호>7001</판례일련번호><사건명>시험사건</사건명><사건번호>2025다100</사건번호><선고일자>20250601</선고일자></prec></PrecSearch>"#.to_string()
+                    } else if parsed.path() == "/DRF/lawService.do" && target == "prec" && id == "7001" {
+                        // 자식 요소를 가진 인증 오류 XML (#588-3)
+                        r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><Result>FAIL</Result><Msg>사용자 정보 검증에 실패하였습니다.</Msg></PrecService>"#.to_string()
+                    } else if parsed.path() == "/DRF/lawSearch.do" && target == "detc" {
+                        r#"<?xml version="1.0" encoding="UTF-8"?><DetcSearch><totalCnt>1</totalCnt><Detc><헌재결정례일련번호>8001</헌재결정례일련번호><사건명>위헌심판</사건명><사건번호>2025헌마1</사건번호><종국일자>20250701</종국일자></Detc></DetcSearch>"#.to_string()
+                    } else if parsed.path() == "/DRF/lawService.do" && target == "detc" && id == "8001" {
+                        // 신원(일련번호 9999 != 8001)이 다른 본문 XML (#588-3)
+                        r#"<?xml version="1.0" encoding="UTF-8"?><DetcService><헌재결정례일련번호>9999</헌재결정례일련번호><사건번호>2025헌마1</사건번호><종국일자>20250701</종국일자><결정요지>다른 결정문 본문이다.</결정요지></DetcService>"#.to_string()
+                    } else {
+                        String::new()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("klaw_fetch_588_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let prev = tmp.join("prev");
+        let snap = tmp.join("snap");
+        std::fs::create_dir_all(prev.join("lstrm/body")).unwrap();
+        std::fs::write(
+            prev.join("lstrm/catalog.jsonl"),
+            "{\"serial\":\"901\",\"law_id\":\"901\",\"name\":\"선의\",\"kind\":\"01\",\"eff\":\"\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            prev.join("lstrm/body/901.xml"),
+            r#"<?xml version="1.0" encoding="UTF-8"?><LsTrmService><법령용어ID>901</법령용어ID><법령용어명>선의</법령용어명><법령용어정의>구 스냅샷 정의이다.</법령용어정의></LsTrmService>"#,
+        )
+        .unwrap();
+
+        let cfg = FetchConfig {
+            oc: "DUMMY".into(),
+            base_url: base,
+            snapshot: snap.clone(),
+            reuse_from: Some(prev),
+            rps: 20.0,
+            workers: 2,
+            limit: 0,
+            list_only_override: false,
+            include_nts: false,
+            nts_rps: 1.0,
+            nts_workers: 1,
+            nts_max_consecutive_fails: 5,
+            nts_limit: 0,
+            nts_staging: None,
+            nts_endpoints: NtsEndpointConfig {
+                action_url: "http://127.0.0.1:1/unused".into(),
+                law_prec_url: "http://127.0.0.1:1/unused".into(),
+            },
+        };
+        let client = Client::new();
+        let limiter = Arc::new(RateLimiter::new(20.0));
+        let status = Arc::new(StatusStore::new(&snap));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        // 1. totalCnt=250 vs 수집 2건은 에러 반환
+        assert!(
+            run_target(&client, &limiter, &status, &cfg, find_target("law").unwrap(), &shutdown)
+                .await
+                .is_err()
+        );
+
+        // 2. eff 가 빈 lstrm 은 구 스냅샷을 재사용하지 않고 최신 본문을 받아야 함
+        run_target(&client, &limiter, &status, &cfg, find_target("lstrm").unwrap(), &shutdown)
+            .await
+            .unwrap();
+        let lstrm_body = std::fs::read_to_string(snap.join("lstrm/body/901.xml")).unwrap();
+        assert!(lstrm_body.contains("새로 갱신된 정의이다."));
+
+        // 3. 자식 요소를 가진 인증 오류 XML 은 실패 처리(manifest 0, Err)되어야 함
+        assert!(
+            run_target(&client, &limiter, &status, &cfg, find_target("prec").unwrap(), &shutdown)
+                .await
+                .is_err()
+        );
+        let prec_man = std::fs::read_to_string(snap.join("prec/manifest.jsonl")).unwrap_or_default();
+        assert_eq!(prec_man.lines().count(), 0);
+
+        // 4. 본문 일련번호 불일치 XML 도 실패 처리되어야 함
+        assert!(
+            run_target(&client, &limiter, &status, &cfg, find_target("detc").unwrap(), &shutdown)
+                .await
+                .is_err()
+        );
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&tmp);

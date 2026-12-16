@@ -34,6 +34,7 @@ pub enum XmlVerdict {
     Valid,
     HtmlError(String),
     Unavailable(String),
+    ApiError(String),
     Invalid(String),
 }
 
@@ -73,6 +74,10 @@ pub fn validate_xml(bytes: &[u8]) -> XmlVerdict {
     let mut depth: usize = 0;
     let mut root_child_elements: usize = 0;
     let mut root_text = String::new();
+    let mut active_tag: Option<String> = None;
+    let mut active_tag_depth: usize = 0;
+    let mut active_tag_text = String::new();
+    let mut top_status_fields: Vec<(String, String)> = Vec::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -82,9 +87,16 @@ pub fn validate_xml(bytes: &[u8]) -> XmlVerdict {
                     if name.eq_ignore_ascii_case("html") {
                         return XmlVerdict::HtmlError("received <html> root instead of API XML".to_string());
                     }
-                    root_tag = Some(name);
+                    root_tag = Some(name.clone());
                 } else if depth == 1 {
                     root_child_elements += 1;
+                }
+                if depth == 1 || depth == 2 {
+                    active_tag = Some(name);
+                    active_tag_depth = depth + 1;
+                    active_tag_text.clear();
+                } else {
+                    active_tag = None;
                 }
                 depth += 1;
             }
@@ -103,18 +115,33 @@ pub fn validate_xml(bytes: &[u8]) -> XmlVerdict {
                 if depth == 0 {
                     return XmlVerdict::Invalid("unexpected closing tag".to_string());
                 }
+                if active_tag.is_some() && depth == active_tag_depth {
+                    if let Some(tname) = active_tag.take() {
+                        let val = active_tag_text.trim().to_string();
+                        if !val.is_empty() && top_status_fields.len() < 32 {
+                            top_status_fields.push((tname, val));
+                        }
+                    }
+                }
                 depth -= 1;
             }
             Ok(Event::Text(e)) => {
-                if depth == 1 && root_child_elements == 0 {
-                    if let Ok(t) = e.unescape() {
+                if let Ok(t) = e.unescape() {
+                    if depth == 1 && root_child_elements == 0 {
                         root_text.push_str(&t);
+                    }
+                    if active_tag.is_some() && depth == active_tag_depth {
+                        active_tag_text.push_str(&t);
                     }
                 }
             }
             Ok(Event::CData(e)) => {
+                let s = String::from_utf8_lossy(e.as_ref());
                 if depth == 1 && root_child_elements == 0 {
-                    root_text.push_str(&String::from_utf8_lossy(e.as_ref()));
+                    root_text.push_str(&s);
+                }
+                if active_tag.is_some() && depth == active_tag_depth {
+                    active_tag_text.push_str(&s);
                 }
             }
             Ok(Event::Eof) => break,
@@ -133,14 +160,330 @@ pub fn validate_xml(bytes: &[u8]) -> XmlVerdict {
         return XmlVerdict::Invalid("no XML root element".to_string());
     };
 
+    let root_lc = root.to_ascii_lowercase();
+    if matches!(
+        root_lc.as_str(),
+        "error" | "openapierror" | "openapi_service_response" | "exception" | "serviceerror"
+    ) {
+        let detail = top_status_fields
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let msg = if detail.is_empty() { root_text.trim().to_string() } else { detail };
+        return XmlVerdict::ApiError(format!("API error XML root <{root}>: {msg}"));
+    }
+
+    // <Law> 루트는 정상 본문(<법령>)이 아니라 law.go.kr 오류/미존재 래퍼로 쓰인다 (#588).
+    if root == "Law" {
+        let combined = if root_child_elements == 0 {
+            root_text.trim().to_string()
+        } else {
+            top_status_fields
+                .iter()
+                .map(|(_, v)| v.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        if combined.contains("없습니다") || combined.contains("존재하지 않") || combined.contains("데이터가 없") {
+            return XmlVerdict::Unavailable(combined);
+        }
+        return XmlVerdict::ApiError(format!("API <Law> error payload: {combined}"));
+    }
+
     if root_child_elements == 0 {
         let msg = root_text.trim();
-        if (root == "Law" || root == "Error" || root == "error" || root.ends_with("Service"))
+        if (root == "Error" || root == "error" || root.ends_with("Service"))
             && (msg.contains("없습니다")
                 || msg.contains("존재하지 않")
                 || msg.contains("데이터가 없"))
         {
             return XmlVerdict::Unavailable(msg.to_string());
+        }
+        return XmlVerdict::Invalid(format!("empty XML root <{root}> without child elements"));
+    }
+
+    for (k, v) in &top_status_fields {
+        let kl = k.to_ascii_lowercase();
+        let vl = v.to_ascii_lowercase();
+        if matches!(kl.as_str(), "resultcode" | "returncode" | "returnreasoncode" | "errorcode" | "errcode")
+            && !matches!(vl.as_str(), "0" | "00" | "200" | "ok" | "success" | "normal_service")
+        {
+            return XmlVerdict::ApiError(format!("API error code {k}={v}"));
+        }
+        if matches!(
+            kl.as_str(),
+            "msg" | "message" | "resultmsg" | "errmsg" | "errormsg" | "returnauthmsg" | "authmsg" | "error" | "오류메시지"
+        ) {
+            if v.contains("없습니다") || v.contains("존재하지 않") || v.contains("데이터가 없") {
+                return XmlVerdict::Unavailable(v.clone());
+            }
+            if v.contains("사용자 정보 검증")
+                || v.contains("인증")
+                || v.contains("권한")
+                || v.contains("등록되지 않은")
+                || v.contains("허용되지 않")
+                || v.contains("호출 한도")
+                || v.contains("트래픽")
+                || v.contains("오류")
+                || v.contains("실패")
+                || v.contains("잘못된")
+                || vl.contains("auth")
+                || vl.contains("invalid")
+                || vl.contains("denied")
+                || vl.contains("error")
+            {
+                return XmlVerdict::ApiError(format!("API error message {k}={v}"));
+            }
+        }
+    }
+
+    XmlVerdict::Valid
+}
+
+fn norm_ws_stripped(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+fn norm_ymd8(s: &str) -> Option<String> {
+    let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    (digits.len() == 8).then_some(digits)
+}
+
+/// 본문 XML 이 오류 페이로드나 목록 응답이 아닌 실제 본문 구조를 갖추고 있으며,
+/// 목록 항목(`CatalogItem`)의 신원(serial/law_id, `check_meta` 시 종류·시행/선고일)과 일치하는지 검증한다 (#588).
+pub fn validate_body_xml(
+    bytes: &[u8],
+    spec: &TargetSpec,
+    item: &CatalogItem,
+    expected_serial: &str,
+    check_meta: bool,
+) -> XmlVerdict {
+    match validate_xml(bytes) {
+        XmlVerdict::Valid => {}
+        other => return other,
+    }
+    let trimmed = trim_xml_prefix(bytes);
+    let mut reader = Reader::from_reader(trimmed);
+    reader.config_mut().trim_text(false);
+
+    let mut buf = Vec::new();
+    let mut depth: usize = 0;
+    let mut root_tag = String::new();
+    let mut active_tag: Option<String> = None;
+    let mut active_depth: usize = 0;
+    let mut active_text = String::new();
+    let mut top_fields: HashMap<String, String> = HashMap::new();
+    let mut saw_domain_tag = false;
+    let mut saw_list_counter = false;
+
+    const DOMAIN_TAGS: &[&str] = &[
+        "기본정보",
+        "자치법규기본정보",
+        "행정규칙기본정보",
+        "조약기본정보",
+        "조문",
+        "조문단위",
+        "조문내용",
+        "부칙",
+        "별표",
+        "별표단위",
+        "판례정보일련번호",
+        "판례내용",
+        "판결요지",
+        "판시사항",
+        "헌재결정례일련번호",
+        "전문",
+        "결정요지",
+        "법령해석례일련번호",
+        "법령해석일련번호",
+        "회답",
+        "질의요지",
+        "행정심판례일련번호",
+        "행정심판재결례일련번호",
+        "특별행정심판재결례일련번호",
+        "결정문일련번호",
+        "감사원사전컨설팅의견서일련번호",
+        "주문",
+        "재결요지",
+        "조치내용",
+        "종합의견",
+        "검토결과",
+        "판정요지",
+        "판단",
+        "법령용어ID",
+        "법령용어명",
+        "법령용어정의",
+        "법령용어내용",
+        "용어정의",
+        "용어명",
+        "일상용어명",
+        "조약일련번호",
+        "조약내용",
+    ];
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                if depth == 0 {
+                    root_tag = name.clone();
+                }
+                if depth == 1 && (name == "totalCnt" || name == "검색결과개수") {
+                    saw_list_counter = true;
+                }
+                if DOMAIN_TAGS.contains(&name.as_str()) {
+                    saw_domain_tag = true;
+                }
+                if depth == 1 || depth == 2 {
+                    active_tag = Some(name);
+                    active_depth = depth + 1;
+                    active_text.clear();
+                } else {
+                    active_tag = None;
+                }
+                depth += 1;
+            }
+            Ok(Event::Empty(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                if DOMAIN_TAGS.contains(&name.as_str()) {
+                    saw_domain_tag = true;
+                }
+            }
+            Ok(Event::Text(e)) => {
+                if active_tag.is_some() && depth == active_depth {
+                    if let Ok(t) = e.unescape() {
+                        active_text.push_str(&t);
+                    }
+                }
+            }
+            Ok(Event::CData(e)) => {
+                if active_tag.is_some() && depth == active_depth {
+                    active_text.push_str(&String::from_utf8_lossy(e.as_ref()));
+                }
+            }
+            Ok(Event::End(_)) => {
+                if active_tag.is_some() && depth == active_depth {
+                    if let Some(tname) = active_tag.take() {
+                        let val = active_text.trim().to_string();
+                        if !val.is_empty() {
+                            top_fields.entry(tname).or_insert(val);
+                        }
+                    }
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return XmlVerdict::Invalid(format!("XML parse error: {e}")),
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    if root_tag.ends_with("Search") || saw_list_counter {
+        return XmlVerdict::ApiError(format!("received list XML <{root_tag}> instead of body XML"));
+    }
+    if !saw_domain_tag {
+        return XmlVerdict::ApiError(format!(
+            "unrecognized body XML <{root_tag}> without domain content elements"
+        ));
+    }
+
+    // 1. 본문 일련번호(serial) 대조
+    const BODY_SERIAL_TAGS: &[&str] = &[
+        "법령일련번호",
+        "행정규칙일련번호",
+        "자치법규일련번호",
+        "판례정보일련번호",
+        "판례일련번호",
+        "헌재결정례일련번호",
+        "법령해석례일련번호",
+        "법령해석일련번호",
+        "행정심판례일련번호",
+        "행정심판재결례일련번호",
+        "특별행정심판재결례일련번호",
+        "결정문일련번호",
+        "감사원사전컨설팅의견서일련번호",
+        "조약일련번호",
+        "법령용어ID",
+    ];
+    for &stag in BODY_SERIAL_TAGS {
+        if let Some(got) = top_fields.get(stag).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            if got != expected_serial && got != item.serial && (item.law_id.is_empty() || got != item.law_id) {
+                return XmlVerdict::ApiError(format!(
+                    "body serial mismatch on <{stag}>: expected '{expected_serial}', got '{got}'"
+                ));
+            }
+            break;
+        }
+    }
+
+    // 2. 법령ID / 행정규칙ID / 자치법규ID 대조
+    if !item.law_id.is_empty() {
+        for &idtag in &["법령ID", "행정규칙ID", "자치법규ID"] {
+            if let Some(got) = top_fields.get(idtag).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                if got != item.law_id && got != expected_serial && got != item.serial {
+                    return XmlVerdict::ApiError(format!(
+                        "body law_id mismatch on <{idtag}>: expected '{}', got '{got}'",
+                        item.law_id
+                    ));
+                }
+                break;
+            }
+        }
+    }
+
+    if check_meta {
+        // 3. 종류(법종구분/행정규칙종류/자치법규종류/사건번호/안건번호) 대조
+        let want_kind = norm_ws_stripped(&item.kind);
+        if !want_kind.is_empty() {
+            let body_kind_tags: &[&str] = match spec.dir_name {
+                "law" | "eflaw_current" | "eflaw_upcoming" | "eflaw_history" => &["법종구분", "법령구분명"],
+                "ordin" => &["자치법규종류"],
+                "admrul" => &["행정규칙종류"],
+                "prec" | "detc" | "decc" => &["사건번호"],
+                "expc" => &["안건번호"],
+                d if d.ends_with("CgmExpc") => &["안건번호"],
+                d if d.ends_with("SpecialDecc") => &["청구번호", "재결번호", "사건번호"],
+                _ => &[],
+            };
+            let mut present_kinds = Vec::new();
+            for &kt in body_kind_tags {
+                if let Some(v) = top_fields.get(kt).map(|s| norm_ws_stripped(s)).filter(|s| !s.is_empty()) {
+                    present_kinds.push((kt, v));
+                }
+            }
+            if !present_kinds.is_empty() && !present_kinds.iter().any(|(_, v)| v == &want_kind) {
+                let (kt, got) = &present_kinds[0];
+                return XmlVerdict::ApiError(format!(
+                    "body kind mismatch on <{kt}>: expected '{}', got '{got}'",
+                    item.kind
+                ));
+            }
+        }
+
+        // 4. 시행일자 / 선고·종국·해석·의결일자 대조
+        if let Some(want_ymd) = norm_ymd8(&item.eff) {
+            let body_date_tags: &[&str] = match spec.dir_name {
+                "law" | "eflaw_current" | "eflaw_upcoming" | "eflaw_history" | "ordin" | "admrul" => &["시행일자"],
+                "prec" => &["선고일자"],
+                "detc" => &["종국일자"],
+                "expc" => &["해석일자", "회신일자"],
+                "decc" => &["의결일자"],
+                d if d.ends_with("CgmExpc") => &["해석일자", "회신일자"],
+                d if d.ends_with("SpecialDecc") => &["의결일자"],
+                _ => &[],
+            };
+            for &dt in body_date_tags {
+                if let Some(got_ymd) = top_fields.get(dt).and_then(|s| norm_ymd8(s)) {
+                    if got_ymd != want_ymd {
+                        return XmlVerdict::ApiError(format!(
+                            "body date mismatch on <{dt}>: expected '{want_ymd}', got '{got_ymd}'"
+                        ));
+                    }
+                    break;
+                }
+            }
         }
     }
 
@@ -437,6 +780,9 @@ mod tests {
 
         let unclosed = br#"<?xml version="1.0"?><LawSearch><totalCnt>123456789012345678901234567890</totalCnt>"#;
         assert!(matches!(validate_xml(unclosed), XmlVerdict::Invalid(_)));
+
+        let auth_err_with_children = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><PrecService><Result>FAIL</Result><Msg>사용자 정보 검증에 실패하였습니다.</Msg></PrecService>".as_bytes();
+        assert!(matches!(validate_xml(auth_err_with_children), XmlVerdict::ApiError(_)));
     }
 
     #[test]

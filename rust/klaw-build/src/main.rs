@@ -976,9 +976,37 @@ impl Build {
     }
 }
 
+fn is_valid_json_object_file(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    matches!(serde_json::from_slice::<Value>(&bytes), Ok(Value::Object(_)))
+}
+
+fn is_valid_jsonl_file(path: &Path) -> bool {
+    let Ok(f) = File::open(path) else {
+        return false;
+    };
+    let rd = BufReader::with_capacity(64 * 1024, f);
+    for ln in rd.lines() {
+        let Ok(line) = ln else {
+            return false;
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        if serde_json::from_str::<serde::de::IgnoredAny>(&line).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
 fn outputs_ready(out: &Path, no_sem: bool, no_lean: bool, has_trty: bool) -> bool {
-    let ex = |n: &str| out.join(n).exists();
-    if !(ex("summary.json") && ex("faults.jsonl")) {
+    if !is_valid_json_object_file(&out.join("summary.json")) {
+        return false;
+    }
+    if !is_valid_jsonl_file(&out.join("faults.jsonl")) {
         return false;
     }
     for f in [
@@ -994,23 +1022,38 @@ fn outputs_ready(out: &Path, no_sem: bool, no_lean: bool, has_trty: bool) -> boo
         "hours.jsonl",
         "expiry.jsonl",
     ] {
-        if !ex(f) {
+        if !is_valid_jsonl_file(&out.join(f)) {
             return false;
         }
     }
-    if has_trty && !ex("treaty_cites.jsonl") {
+    if has_trty && !is_valid_jsonl_file(&out.join("treaty_cites.jsonl")) {
         return false;
     }
     if !no_sem {
-        for f in ["coverage.json", "conflicts.jsonl", "resolved.jsonl", "quantity_conflicts.jsonl", "definition_conflicts.jsonl",
-                  "typing.jsonl", "fines.jsonl", "farkas_conflicts.jsonl", "conflict_groups.jsonl"] {
-            if !ex(f) {
+        if !is_valid_json_object_file(&out.join("coverage.json")) {
+            return false;
+        }
+        for f in [
+            "conflicts.jsonl",
+            "resolved.jsonl",
+            "quantity_conflicts.jsonl",
+            "definition_conflicts.jsonl",
+            "typing.jsonl",
+            "fines.jsonl",
+            "farkas_conflicts.jsonl",
+            "conflict_groups.jsonl",
+            "penalty_targets.jsonl",
+        ] {
+            if !is_valid_jsonl_file(&out.join(f)) {
                 return false;
             }
         }
     }
-    if !no_lean && !out.join("lean").join("KLawC.lean").exists() {
-        return false;
+    if !no_lean {
+        let root_lean = out.join("lean").join("KLawC.lean");
+        if !root_lean.is_file() {
+            return false;
+        }
     }
     true
 }
@@ -2829,13 +2872,29 @@ fn pack_region_shards(files_with_region: Vec<(String, String)>, max_files: usize
 }
 
 fn link_shard_xml(src: &Path, dst: &Path) -> R<()> {
+    let abs_src = fs::canonicalize(src)
+        .or_else(|_| {
+            std::env::current_dir().map(|cwd| {
+                if src.is_absolute() {
+                    src.to_path_buf()
+                } else {
+                    cwd.join(src)
+                }
+            })
+        })
+        .map_err(e("resolve shard xml"))?;
+    if !abs_src.is_file() {
+        return Err(format!("shard source xml missing: {}", abs_src.display()));
+    }
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink(src, dst).map_err(e("symlink shard xml"))
+        std::os::unix::fs::symlink(&abs_src, dst).map_err(e("symlink shard xml"))
     }
     #[cfg(not(unix))]
     {
-        fs::hard_link(src, dst).or_else(|_| fs::copy(src, dst).map(|_| ())).map_err(e("link shard xml"))
+        fs::hard_link(&abs_src, dst)
+            .or_else(|_| fs::copy(&abs_src, dst).map(|_| ()))
+            .map_err(e("link shard xml"))
     }
 }
 
@@ -3211,8 +3270,11 @@ fn is_shard_dir_name(name: &str) -> bool {
     bytes.len() >= 3 && bytes[0] == b'p' && bytes[1..].iter().all(|b| b.is_ascii_digit())
 }
 
-/// 이번 실행에 포함되지 않은 구 `pNN` 샤드 디렉터리 잔재를 정리한다 (#537).
+/// 이번 실행에 포함되지 않은 구 `pNN` 샤드 디렉터리 및 비샤딩 전환 시 `_shards` 잔재를 정리한다 (#537, #599).
 fn prune_stale_shard_dirs(parent_out: &Path, keep_shards: &[String]) {
+    if keep_shards.is_empty() {
+        let _ = fs::remove_dir_all(parent_out.join("_shards"));
+    }
     let keep: HashSet<&str> = keep_shards.iter().map(|s| s.as_str()).collect();
     let Ok(rd) = fs::read_dir(parent_out) else {
         return;
@@ -3240,9 +3302,17 @@ fn merge_ordin_summaries(ordin_out: &Path, shard_names: &[String]) -> R<()> {
     let mut pf_max_count: i64 = 0;
     let mut dup_max_count: i64 = 0;
     let mut sup_max_count: i64 = 0;
+    let mut max_ctx_laws: i64 = 0;
+    let mut saw_law_articles = false;
     for sh in shard_names {
         let p = ordin_out.join(sh).join("summary.json");
         let Ok(Value::Object(obj)) = read_json(&p) else { continue };
+        if let Some(la) = obj.get("law_articles").and_then(|v| v.as_object()) {
+            saw_law_articles = true;
+            if let Some(sh_laws) = obj.get("laws").and_then(|v| v.as_i64()) {
+                max_ctx_laws = max_ctx_laws.max((sh_laws - la.len() as i64).max(0));
+            }
+        }
         if let Some(Value::Array(arr)) = obj.get("parse_failed") {
             for s in arr.iter().filter_map(|x| x.as_str()) {
                 pf_unique.insert(s.to_string());
@@ -3273,6 +3343,11 @@ fn merge_ordin_summaries(ordin_out: &Path, shard_names: &[String]) -> R<()> {
         }
     }
     if let Some(mut acc) = sum_merged {
+        if saw_law_articles && acc.contains_key("doc") {
+            if let Some(la_total) = acc.get("law_articles").and_then(|v| v.as_object()).map(|m| m.len() as i64) {
+                acc.insert("laws".into(), json!(la_total + max_ctx_laws));
+            }
+        }
         if acc.contains_key("parse_failed_count") || !pf_unique.is_empty() || pf_max_count > 0 {
             let pf_cnt = (pf_unique.len() as i64).max(pf_max_count);
             acc.insert("parse_failed_count".into(), json!(pf_cnt));
@@ -4414,6 +4489,7 @@ fn run_full(argv: &[String]) -> i32 {
             }
 
             if doc_shard_dirs.is_empty() {
+                prune_stale_shard_dirs(&doc_out, &[]);
                 let doc_out_s = doc_out.to_string_lossy().into_owned();
                 let exe_d = exe.clone();
                 let ctx_d = ctx_for_kind;
@@ -5614,12 +5690,37 @@ mod tests {
             "expiry.jsonl",
         ];
         for f in required {
-            fs::write(dir.join(f), "").unwrap();
+            let init = if f.ends_with(".json") { "{}" } else { "" };
+            fs::write(dir.join(f), init).unwrap();
         }
         assert!(outputs_ready(&dir, true, true, false));
         assert!(!outputs_ready(&dir, true, true, true), "trty 활성 시 treaty_cites.jsonl 누락을 감지해야 함");
         fs::write(dir.join("treaty_cites.jsonl"), "").unwrap();
         assert!(outputs_ready(&dir, true, true, true));
+
+        // summary.json 손상 감지 (#590)
+        fs::write(dir.join("summary.json"), "{corrupted").unwrap();
+        assert!(!outputs_ready(&dir, true, true, false), "손상된 summary.json 은 outputs_ready false 여야 함");
+        fs::write(dir.join("summary.json"), "{}").unwrap();
+
+        // sem 활성 시 penalty_targets.jsonl 누락 및 coverage.json 손상 감지 (#590)
+        fs::write(dir.join("coverage.json"), "{}").unwrap();
+        for f in [
+            "conflicts.jsonl",
+            "resolved.jsonl",
+            "quantity_conflicts.jsonl",
+            "definition_conflicts.jsonl",
+            "typing.jsonl",
+            "fines.jsonl",
+            "farkas_conflicts.jsonl",
+            "conflict_groups.jsonl",
+            "penalty_targets.jsonl",
+        ] {
+            fs::write(dir.join(f), "").unwrap();
+        }
+        assert!(outputs_ready(&dir, false, true, false));
+        fs::remove_file(dir.join("penalty_targets.jsonl")).unwrap();
+        assert!(!outputs_ready(&dir, false, true, false), "penalty_targets.jsonl 삭제 시 false 여야 함");
 
         for missing in ["deleg.jsonl", "mirrors.jsonl", "limitation.jsonl", "hours.jsonl", "expiry.jsonl"] {
             let p = dir.join(missing);
@@ -5627,6 +5728,45 @@ mod tests {
             assert!(!outputs_ready(&dir, true, true, false), "{missing} 삭제 시 outputs_ready 는 false 여야 함");
             fs::write(&p, "").unwrap();
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relative_shard_materialization_and_doc_shard_laws_total_match_unsharded() {
+        let dir = mk_temp_dir("rel_shard_and_doc_laws");
+        let src_dir = dir.join("rel_src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let xml_a = src_dir.join("a.xml");
+        let xml_b = src_dir.join("b.xml");
+        fs::write(&xml_a, "<doc/>").unwrap();
+        fs::write(&xml_b, "<doc/>").unwrap();
+
+        let prev_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&dir).unwrap();
+        let shards_res = materialize_shard_dirs(
+            &[vec!["rel_src/a.xml".to_string()], vec!["rel_src/b.xml".to_string()]],
+            Path::new("out/ordin/_shards"),
+        );
+        std::env::set_current_dir(&prev_cwd).unwrap();
+        let sdirs = shards_res.unwrap();
+        assert_eq!(sdirs.len(), 2);
+        assert_eq!(xml_files(&dir.join("out/ordin/_shards/p00").to_string_lossy()).len(), 1);
+        assert_eq!(xml_files(&dir.join("out/ordin/_shards/p01").to_string_lossy()).len(), 1);
+
+        // 문서(kdocs) 비샤드 3건(또는 문맥 1 + 문서 3 = 4건)과 샤드 병합 laws 수가 정확히 일치해야 함 (#590)
+        let mdir = dir.join("doc_merge");
+        for (sh, docs) in [("p00", json!({"D1": 2, "D2": 1})), ("p01", json!({"D3": 3}))] {
+            fs::create_dir_all(mdir.join(sh)).unwrap();
+            let n_docs = docs.as_object().unwrap().len();
+            fs::write(
+                mdir.join(sh).join("summary.json"),
+                json!({"doc": "prec", "laws": n_docs + 5, "law_articles": docs}).to_string(),
+            )
+            .unwrap();
+        }
+        merge_ordin_summaries(&mdir, &["p00".into(), "p01".into()]).unwrap();
+        let merged = read_json(&mdir.join("summary.json")).unwrap();
+        assert_eq!(merged["laws"], 8);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -5873,5 +6013,22 @@ mod tests {
         assert_eq!(rc2, 0);
         assert_eq!(steps2.len(), 2);
         assert_eq!(*overlap.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn prune_stale_shard_dirs_cleans_pnn_and_shards_root_when_unsharded() {
+        let dir = std::env::temp_dir().join(format!("klaw_prune_599_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("p00")).unwrap();
+        fs::create_dir_all(dir.join("p01")).unwrap();
+        fs::create_dir_all(dir.join("_shards").join("p00")).unwrap();
+        fs::write(dir.join("summary.json"), b"{\"laws\":1}\n").unwrap();
+
+        prune_stale_shard_dirs(&dir, &[]);
+        assert!(!dir.join("p00").exists());
+        assert!(!dir.join("p01").exists());
+        assert!(!dir.join("_shards").exists());
+        assert!(dir.join("summary.json").is_file());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
