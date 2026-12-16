@@ -28,7 +28,7 @@
 | Phase 5C 압축 천장·포맷 방어 | 완료(측정·거부 경로), v2 쓰기 전환은 의존성 게이트 대기 | PR #572 |
 | Phase 5D psql 풀 강화 | 완료(사전 기동·데드라인·세션 초기화·지표) | PR #572 |
 | Phase 5E 통합 검증·관측 | 1차 완료(SSE 상한/누수, claim·result 회계, 5B/5C/5D 지표) | PR #574 |
-| Phase 5E 남은 항목 | CI 웜 캐시·`gate_cache` 적중률 실측(N4) | 아래 N4 — 프론트엔드 뷰포트 자동화는 N5에서 로컬 검증 완료(CI job 후속) |
+| Phase 5E 남은 항목 | CI 웜 캐시·`gate_cache` 적중률 실측 완료(N4) — 웜 0/8, 같은 갈래 재실행만 적중 | 아래 N4 |
 | `klaw-serve` 조회 경로 | 최단경로가 요청마다 전 그래프 간선을 복제·정렬 → N1에서 제거 | 아래 N1 |
 | `klaw-serve` 규범 적재 | 60만 건 515MB 상주 → 지연 적재 139MB(-73%) | 아래 N3 |
 | `klaw-serve` 규범 색인 | 세대 아티팩트 `norms.v{N}.idx` 로 기동 스캔 3.0초 → 16ms | 아래 N3 후속 |
@@ -187,7 +187,69 @@
 - 남은 것: 규범 파일 자체의 SHA-256 검증(스토어 열기)이 기동의 8~9초를 차지한다.
   세대별 1회 검증 뒤 지문을 남기는 슬라이스가 그 다음 후보다.
 
-### N4. CI 웜 캐시·`gate_cache` 적중률 실측 자동화
+### N4. CI 웜 캐시·`gate_cache` 적중률 실측 자동화 — ✅ 완료
+
+- 대상: 새 `scripts/ci_timing.py`, `scripts/lake_gate.sh`(계측), `tests/test_check_gate.sh`
+- 작업:
+  - `scripts/ci_timing.py`: 최근 `check` 워크플로 실행을 `gh api` 로 모아 `check`·
+    `kernel-replay`·`db` job 시간, Rust(`Swatinem/rust-cache`)·Lean(`actions/cache`)
+    캐시 복원 여부, `check.sh` 단계 분해, `gate_cache` hit/miss/off 개수를 표로 낸다.
+    `--json`(기계 판독), `--selftest`(네트워크 없이 파서·요약·표 검증), job 로그는
+    `target/ci_timing_cache` 에 실행별로 캐시한다.
+  - `scripts/lake_gate.sh`: 캐시 판정을 `GATE_CACHE hit|miss|off <해시12자> (<프로젝트>)`
+    한 줄로 남긴다. 이 줄이 없던 동안에는 적중·미스가 로그에서 구분되지 않았다.
+  - `tests/test_check_gate.sh`: 캐시 시험에서 `miss → hit → (무효화) miss` 세 줄이 실제로
+    찍히는지 함께 본다. 줄이 사라지면 변이 시험이 실패한다.
+- 측정 1 (계측 전, 2026-12-16, `python3 scripts/ci_timing.py --limit 8`):
+
+  | 실행 | 갈래 | check | kernel-replay | db | Rust 캐시 | Lean 캐시 | gate_cache |
+  |---|---|---|---|---|---|---|---|
+  | 49887512535 | dev/test-sse-stress | 8m17s | 2m21s | 4m42s | 콜드 | 콜드 | 계측 전 |
+  | 49883958093 | dev/fix-xml-heading-body-loss | 8m50s | 111s | – | 콜드 | n/a | 계측 전 |
+  | 49883418131 | dev/fix-591-tools-exit-codes | 10m29s | 2m04s | – | 콜드 | n/a | 계측 전 |
+  | 49883379894 | dev/fix-586-junyong-mok | 12m04s | 106s | – | 콜드 | n/a | 계측 전 |
+  | 49883346897 | dev/fix-581-parse-truncation | 8m18s | 2m01s | – | 콜드 | n/a | 계측 전 |
+  | 49882573937 | dev/perf-serve-norms-lazy | 9m01s | 116s | 5m18s | 콜드 | 콜드 | 계측 전 |
+  | 49882317854 | dev/perf-serve-norms-lazy | 11m45s | 2m05s | 4m01s | 콜드 | 콜드 | 계측 전 |
+  | 49882266812 | dev/test-web-viewport | 8m39s | 2m02s | 3m59s | 콜드 | 콜드 | 계측 전 |
+
+  - **웜 0 / 콜드 8**(Rust·Lean 모두). `check` 중앙값 8m50s(8m17s~12m04s),
+    `kernel-replay` 중앙값 약 2m, `db` 4~5m. `n/a` 는 이 스택 밖(옛 워크플로) 갈래다.
+  - `check` 안의 시간 분해(8회 중앙값): 4단계 Rust 워크스페이스 빌드·시험 **268s**,
+    6d 게이트 변이 시험 52s, 6c 검사 모듈 견본 33s, 6be 공소시효 견본 32s,
+    5단계 Lean 커널 빌드·감사 20s. 즉 **Lean 캐시보다 Rust 4단계가 지배**한다.
+
+- 측정 2 (계측 뒤, 같은 스크립트 `--limit 6`): 이 PR 의 같은 갈래 재실행이 캐시를 되살렸다.
+
+  | 실행 | 갈래 | check | kernel-replay | db | Rust 캐시 | Lean 캐시 | gate_cache |
+  |---|---|---|---|---|---|---|---|
+  | 49892409969 | dev/perf-ci-timing(2회차) | 8m52s | 2m16s | 2m44s | 웜 | **웜(exact)** | **1/0** |
+  | 49890384624 | dev/perf-ci-timing(1회차) | 8m48s | 98s | 5m20s | 콜드 | 콜드 | 0/0 |
+
+  - `gate_cache` 적중률 **100%**(hit 1 · miss 0 · 끔 25 — 끔은 분모에서 뺀다).
+    적중은 **같은 갈래를 다시 돌릴 때만** 일어난다(캐시 범위가 `refs/pull/N/merge`).
+  - 그런데 캐시가 다 맞은 2회차가 1회차보다 빠르지 않았다(8m52s vs 8m48s).
+    Lean 커널 단계가 `check` 의 20초뿐이라 캐시 이득이 잡음에 묻힌다. **다음 최적화 대상은
+    캐시가 아니라 4단계(Rust 시험) 자체다.**
+
+- 원인 증거 (`gh api repos/klaw-lean4/klaw-lean4/actions/caches`, 2026-12-16):
+  - 캐시 47개 합계 **11.18GB** — 저장소 한도(10GB)를 넘어 오래된 것부터 밀려난다.
+  - 갈래: `refs/pull/606/merge` 1.96GB, `refs/pull/595/merge` 1.96GB,
+    `refs/pull/593/merge` 1.96GB, `refs/pull/577/merge` 1.96GB, 나머지 PR 갈래 0.2~0.5GB,
+    `refs/heads/develop` 0.11GB 하나. `refs/heads/main`·`refs/heads/dev/feat-db-gpu-engine`
+    에는 Lean 캐시가 없다.
+  - `Linux-lean-<해시>`(4.9MB)가 **PR 갈래 4개에 같은 키로 따로** 저장돼 있다(재사용 없는 중복).
+  - PR 실행은 같은 PR 갈래나 **기본 갈래**의 캐시만 복원할 수 있다. 한 번 쓰고 지우는 작업
+    갈래마다 콜드 스타트인 이유다.
+- 다음 최적화 제안 (워크플로 파일 권한이 없어 이 PR 에서는 붙이지 못했다):
+  1. 캐시 총량을 10GB 아래로: `cache elan toolchains`(툴체인 772MB × PR 갈래)를 빼고
+     `elan toolchain install` 만 쓰거나 PR 갈래에서는 저장하지 않는다(`save-if`).
+     Rust 캐시는 `check` 326MB + `db` 641MB + 소형 3개로 PR 하나당 약 1.3GB다.
+  2. 기본 갈래에 웜 캐시를 만든다: `ci.yml` 의 `push` 갈래가 `main` 이므로, 10GB 예산 안에서
+     Lean/Rust 캐시가 살아 있으면 PR 실행이 `restore-keys: Linux-lean-` 로 받는다.
+  3. 4단계 Rust 빌드·시험(중앙값 268s)을 쪼갠다: 워크스페이스 시험을 `db` job 과 겹치지 않게
+     나누고 `-j` 를 올린다. 캐시보다 이쪽 이득이 크다.
+- 종료 조건 충족: 같은 스크립트로 두 번 재서 표가 나옴 ✓, 첫 측정값 #528 코멘트 ✓
 
 - 대상: `.github/workflows/ci.yml`, `scripts/lake_gate.sh`, 새 `scripts/ci_timing.py`
 - 작업: 최근 PR 실행의 `check`/`kernel-replay` job 시간을 GitHub API로 모아
