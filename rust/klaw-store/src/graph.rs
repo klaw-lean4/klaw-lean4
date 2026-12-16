@@ -7,6 +7,8 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::path::Path;
+use std::sync::Arc;
 
 pub const GRAPH_MAGIC: &[u8; 4] = b"KLWG";
 pub const GRAPH_VERSION: u32 = 1;
@@ -622,11 +624,324 @@ fn check_remaining(data: &[u8], cur: usize, count: usize, min_elem_bytes: usize,
 fn read_u32_vec(data: &[u8], cur: &mut usize) -> Result<Vec<u32>, String> {
     let n = read_u32(data, cur)? as usize;
     check_remaining(data, *cur, n, 4, "u32 vec")?;
+    let byte_len = n * 4;
+    let slice = &data[*cur..*cur + byte_len];
+    *cur += byte_len;
     let mut out = Vec::with_capacity(n);
-    for _ in 0..n {
-        out.push(read_u32(data, cur)?);
+    for chunk in slice.chunks_exact(4) {
+        out.push(u32::from_le_bytes(chunk.try_into().unwrap()));
     }
     Ok(out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LawNodeView<'a> {
+    pub law_id: &'a str,
+    pub name: &'a str,
+    pub kind: &'a str,
+    pub mst: &'a str,
+    pub effective: &'a str,
+}
+
+/// Zero-copy `KLWG` v1 그래프 뷰 (`Arc<[u8]>` 백킹, 문자열·CSR/CSC 배열 힙 복사 없이 직접 조회).
+#[derive(Debug, Clone)]
+pub struct KlawGraphView {
+    data: Arc<[u8]>,
+    snap_date: (usize, usize),
+    law_offsets: Vec<u32>,
+    arts_off: usize,
+    n_arts: usize,
+    ext_offsets: Vec<u32>,
+    fwd_offsets_off: usize,
+    fwd_targets_off: usize,
+    fwd_meta_off: usize,
+    n_edges: usize,
+    rev_offsets_off: usize,
+    rev_sources_off: usize,
+    rev_edge_ids_off: usize,
+    n_rev: usize,
+}
+
+#[inline]
+fn view_str<'a>(data: &'a [u8], cur: &mut usize) -> Result<&'a str, String> {
+    let n = read_u32(data, cur)? as usize;
+    if *cur + n > data.len() {
+        return Err("EOF reading string".into());
+    }
+    let s = std::str::from_utf8(&data[*cur..*cur + n]).map_err(|e| e.to_string())?;
+    *cur += n;
+    Ok(s)
+}
+
+#[inline]
+fn skip_u32_vec(data: &[u8], cur: &mut usize) -> Result<(usize, usize), String> {
+    let n = read_u32(data, cur)? as usize;
+    check_remaining(data, *cur, n, 4, "u32 vec")?;
+    let off = *cur;
+    *cur += n * 4;
+    Ok((off, n))
+}
+
+#[inline]
+fn read_u32_at(data: &[u8], base_off: usize, idx: usize) -> u32 {
+    let p = base_off + idx * 4;
+    u32::from_le_bytes(data[p..p + 4].try_into().unwrap())
+}
+
+impl KlawGraphView {
+    pub fn from_file(path: &Path) -> Result<Self, String> {
+        let raw = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Self::from_arc(Arc::from(raw))
+    }
+
+    pub fn from_arc(data: Arc<[u8]>) -> Result<Self, String> {
+        let buf = &data[..];
+        let mut cur = 0usize;
+        if buf.len() < 8 || &buf[0..4] != GRAPH_MAGIC {
+            return Err("klaw.graph 매직 헤더 불일치".into());
+        }
+        cur += 4;
+        let ver = read_u32(buf, &mut cur)?;
+        if ver != GRAPH_VERSION {
+            return Err(format!("지원하지 않는 klaw.graph 버전: {ver}"));
+        }
+        let sd_len = read_u32(buf, &mut cur)? as usize;
+        if cur + sd_len > buf.len() {
+            return Err("EOF reading snap_date".into());
+        }
+        let _ = std::str::from_utf8(&buf[cur..cur + sd_len]).map_err(|e| e.to_string())?;
+        let snap_date = (cur, cur + sd_len);
+        cur += sd_len;
+
+        let n_laws = read_u32(buf, &mut cur)? as usize;
+        check_remaining(buf, cur, n_laws, 20, "laws table")?;
+        let mut law_offsets = Vec::with_capacity(n_laws);
+        for _ in 0..n_laws {
+            law_offsets.push(cur as u32);
+            for _ in 0..5 {
+                let _ = view_str(buf, &mut cur)?;
+            }
+        }
+
+        let n_arts = read_u32(buf, &mut cur)? as usize;
+        check_remaining(buf, cur, n_arts, 12, "arts table")?;
+        let arts_off = cur;
+        cur += n_arts * 12;
+
+        let n_ext = read_u32(buf, &mut cur)? as usize;
+        check_remaining(buf, cur, n_ext, 4, "ext_sentinels table")?;
+        let mut ext_offsets = Vec::with_capacity(n_ext);
+        for _ in 0..n_ext {
+            ext_offsets.push(cur as u32);
+            let _ = view_str(buf, &mut cur)?;
+        }
+
+        let (fwd_offsets_off, n_fwd_off) = skip_u32_vec(buf, &mut cur)?;
+        let (fwd_targets_off, n_edges) = skip_u32_vec(buf, &mut cur)?;
+        let n_meta = read_u32(buf, &mut cur)? as usize;
+        check_remaining(buf, cur, n_meta, 9, "fwd_meta table")?;
+        let fwd_meta_off = cur;
+        for _ in 0..n_meta {
+            let k = read_u8(buf, &mut cur)?;
+            let _ = EdgeKind::from_u8(k)?;
+            cur += 8;
+        }
+
+        let (rev_offsets_off, n_rev_off) = skip_u32_vec(buf, &mut cur)?;
+        let (rev_sources_off, n_rev) = skip_u32_vec(buf, &mut cur)?;
+        let (rev_edge_ids_off, n_rev_eids) = skip_u32_vec(buf, &mut cur)?;
+        if cur != buf.len() {
+            return Err(format!("klaw.graph 트레일링 바이트: {cur} != {}", buf.len()));
+        }
+
+        let total_nodes = n_laws
+            .checked_add(n_ext)
+            .ok_or_else(|| String::from("klaw.graph 노드 수 오버플로"))?;
+        let want_offsets = total_nodes
+            .checked_add(1)
+            .ok_or_else(|| String::from("klaw.graph 오프셋 길이 오버플로"))?;
+        if n_fwd_off != want_offsets || n_rev_off != want_offsets {
+            return Err("CSR/CSC 오프셋 길이 불일치".into());
+        }
+        if read_u32_at(buf, fwd_offsets_off, 0) != 0 || read_u32_at(buf, rev_offsets_off, 0) != 0 {
+            return Err("CSR/CSC 시작 오프셋이 0이 아닙니다".into());
+        }
+        let mut prev = 0u32;
+        for i in 1..n_fwd_off {
+            let v = read_u32_at(buf, fwd_offsets_off, i);
+            if v < prev {
+                return Err("fwd_offsets 가 단조 비감소가 아닙니다".into());
+            }
+            prev = v;
+        }
+        if prev as usize != n_edges || n_meta != n_edges {
+            return Err("fwd_offsets 끝값 또는 fwd_meta 길이가 간선 수와 불일치".into());
+        }
+        let mut prev_r = 0u32;
+        for i in 1..n_rev_off {
+            let v = read_u32_at(buf, rev_offsets_off, i);
+            if v < prev_r {
+                return Err("rev_offsets 가 단조 비감소가 아닙니다".into());
+            }
+            prev_r = v;
+        }
+        if prev_r as usize != n_rev || n_rev_eids != n_rev {
+            return Err("rev_offsets 끝값 또는 rev_edge_ids 길이가 역간선 수와 불일치".into());
+        }
+        for i in 0..n_edges {
+            if read_u32_at(buf, fwd_targets_off, i) as usize >= total_nodes {
+                return Err("fwd_targets 에 범위를 벗어난 노드 인덱스가 있습니다".into());
+            }
+        }
+        for i in 0..n_rev {
+            if read_u32_at(buf, rev_sources_off, i) as usize >= total_nodes {
+                return Err("rev_sources 에 범위를 벗어난 노드 인덱스가 있습니다".into());
+            }
+            if read_u32_at(buf, rev_edge_ids_off, i) as usize >= n_edges {
+                return Err("rev_edge_ids 에 범위를 벗어난 간선 인덱스가 있습니다".into());
+            }
+        }
+        for i in 0..n_arts {
+            let law_idx = u32::from_le_bytes(buf[arts_off + i * 12..arts_off + i * 12 + 4].try_into().unwrap());
+            if law_idx as usize >= n_laws {
+                return Err("arts 에 범위를 벗어난 law_idx 가 있습니다".into());
+            }
+        }
+
+        Ok(Self {
+            data,
+            snap_date,
+            law_offsets,
+            arts_off,
+            n_arts,
+            ext_offsets,
+            fwd_offsets_off,
+            fwd_targets_off,
+            fwd_meta_off,
+            n_edges,
+            rev_offsets_off,
+            rev_sources_off,
+            rev_edge_ids_off,
+            n_rev,
+        })
+    }
+
+    pub fn snap_date(&self) -> &str {
+        std::str::from_utf8(&self.data[self.snap_date.0..self.snap_date.1]).unwrap_or("")
+    }
+
+    pub fn laws_len(&self) -> usize {
+        self.law_offsets.len()
+    }
+
+    pub fn arts_len(&self) -> usize {
+        self.n_arts
+    }
+
+    pub fn ext_sentinels_len(&self) -> usize {
+        self.ext_offsets.len()
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.law_offsets.len() + self.ext_offsets.len()
+    }
+
+    pub fn edge_count(&self) -> usize {
+        self.n_edges
+    }
+
+    pub fn rev_edge_count(&self) -> usize {
+        self.n_rev
+    }
+
+    pub fn law(&self, idx: usize) -> Option<LawNodeView<'_>> {
+        let off = *self.law_offsets.get(idx)? as usize;
+        let mut cur = off;
+        let buf = &self.data[..];
+        let law_id = view_str(buf, &mut cur).ok()?;
+        let name = view_str(buf, &mut cur).ok()?;
+        let kind = view_str(buf, &mut cur).ok()?;
+        let mst = view_str(buf, &mut cur).ok()?;
+        let effective = view_str(buf, &mut cur).ok()?;
+        Some(LawNodeView {
+            law_id,
+            name,
+            kind,
+            mst,
+            effective,
+        })
+    }
+
+    #[inline]
+    fn law_id_at(&self, idx: usize) -> &str {
+        let mut cur = self.law_offsets[idx] as usize;
+        view_str(&self.data, &mut cur).unwrap_or("")
+    }
+
+    pub fn find_law_idx(&self, law_id: &str) -> Option<u32> {
+        let mut lo = 0usize;
+        let mut hi = self.law_offsets.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.law_id_at(mid).cmp(law_id) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Some(mid as u32),
+            }
+        }
+        None
+    }
+
+    pub fn art(&self, idx: usize) -> Option<ArtNode> {
+        if idx >= self.n_arts {
+            return None;
+        }
+        let p = self.arts_off + idx * 12;
+        let buf = &self.data[p..p + 12];
+        Some(ArtNode {
+            law_idx: u32::from_le_bytes(buf[0..4].try_into().unwrap()),
+            jo: u32::from_le_bytes(buf[4..8].try_into().unwrap()),
+            jo_br: u16::from_le_bytes(buf[8..10].try_into().unwrap()),
+            ord: u16::from_le_bytes(buf[10..12].try_into().unwrap()),
+        })
+    }
+
+    pub fn ext_sentinel(&self, idx: usize) -> Option<&str> {
+        let mut cur = *self.ext_offsets.get(idx)? as usize;
+        view_str(&self.data, &mut cur).ok()
+    }
+
+    #[inline]
+    fn edge_meta_at(&self, eid: u32) -> EdgeMeta {
+        let p = self.fwd_meta_off + (eid as usize) * 9;
+        let buf = &self.data[p..p + 9];
+        EdgeMeta {
+            kind: EdgeKind::from_u8(buf[0]).unwrap_or(EdgeKind::Cite),
+            src_art_jo: u32::from_le_bytes(buf[1..5].try_into().unwrap()),
+            dst_art_jo: u32::from_le_bytes(buf[5..9].try_into().unwrap()),
+        }
+    }
+
+    pub fn cites_iter(&self, u: u32) -> impl Iterator<Item = (u32, EdgeMeta)> + '_ {
+        let s = read_u32_at(&self.data, self.fwd_offsets_off, u as usize) as usize;
+        let e = read_u32_at(&self.data, self.fwd_offsets_off, u as usize + 1) as usize;
+        (s..e).map(move |i| {
+            let target = read_u32_at(&self.data, self.fwd_targets_off, i);
+            let meta = self.edge_meta_at(i as u32);
+            (target, meta)
+        })
+    }
+
+    pub fn cited_by_iter(&self, v: u32) -> impl Iterator<Item = (u32, EdgeMeta)> + '_ {
+        let s = read_u32_at(&self.data, self.rev_offsets_off, v as usize) as usize;
+        let e = read_u32_at(&self.data, self.rev_offsets_off, v as usize + 1) as usize;
+        (s..e).map(move |i| {
+            let src = read_u32_at(&self.data, self.rev_sources_off, i);
+            let eid = read_u32_at(&self.data, self.rev_edge_ids_off, i);
+            let meta = self.edge_meta_at(eid);
+            (src, meta)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -711,5 +1026,44 @@ mod tests {
         let mut bad_off = sample_graph();
         bad_off.fwd_offsets.pop();
         assert!(KlawGraph::from_bytes(&bad_off.to_bytes()).is_err());
+    }
+
+    #[test]
+    fn zero_copy_graph_view_matches_owned_graph_and_rejects_corruption() {
+        let g = sample_graph();
+        let bytes = g.to_bytes();
+        let view = KlawGraphView::from_arc(Arc::from(bytes.clone())).unwrap();
+
+        assert_eq!(view.snap_date(), g.snap_date);
+        assert_eq!(view.laws_len(), g.laws.len());
+        assert_eq!(view.arts_len(), g.arts.len());
+        assert_eq!(view.ext_sentinels_len(), g.ext_sentinels.len());
+        assert_eq!(view.node_count(), g.node_count());
+        assert_eq!(view.edge_count(), g.edge_count());
+
+        for (i, l) in g.laws.iter().enumerate() {
+            let lv = view.law(i).unwrap();
+            assert_eq!(lv.law_id, l.law_id);
+            assert_eq!(lv.name, l.name);
+            assert_eq!(lv.kind, l.kind);
+            assert_eq!(lv.mst, l.mst);
+            assert_eq!(lv.effective, l.effective);
+            assert_eq!(view.find_law_idx(&l.law_id), g.find_law_idx(&l.law_id));
+        }
+        assert!(view.find_law_idx("법률:999").is_none());
+
+        for u in 0..g.node_count() as u32 {
+            let owned_cites: Vec<(u32, EdgeMeta)> = g.cites(u).into_iter().map(|(v, m)| (v, m.clone())).collect();
+            let view_cites: Vec<(u32, EdgeMeta)> = view.cites_iter(u).collect();
+            assert_eq!(view_cites, owned_cites);
+
+            let owned_cited_by: Vec<(u32, EdgeMeta)> = g.cited_by(u).into_iter().map(|(v, m)| (v, m.clone())).collect();
+            let view_cited_by: Vec<(u32, EdgeMeta)> = view.cited_by_iter(u).collect();
+            assert_eq!(view_cited_by, owned_cited_by);
+        }
+
+        let mut bad = sample_graph();
+        bad.fwd_targets[0] = 9999;
+        assert!(KlawGraphView::from_arc(Arc::from(bad.to_bytes())).is_err());
     }
 }

@@ -1,6 +1,6 @@
 //! 불변 세대 `manifest.v{N}.json` → `fsync` → `CURRENT.{pid}.tmp` → `rename(CURRENT)` 원자 교체 및 `verify` (`#388` 6절 계약 1, 4).
 
-use crate::graph::KlawGraph;
+use crate::graph::{KlawGraph, KlawGraphView};
 use crate::key::Provenance12;
 use crate::pack::{decode_provenance_auto, encode_provenance_bin, PackBuildStats, UnitPackReader};
 use crate::search_idx::NormSearchIndexReader;
@@ -75,6 +75,8 @@ pub struct StoreManifest {
     pub abbreviations_file: Option<String>,
     #[serde(default)]
     pub abbreviations_sha256: Option<String>,
+    #[serde(default)]
+    pub ingest_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +97,7 @@ pub struct ExtraStoreFiles<'a> {
     pub unit_surfaces_bytes: Option<&'a [u8]>,
     pub unit_surfaces_prewritten: Option<(String, String)>,
     pub abbreviations_bytes: Option<&'a [u8]>,
+    pub ingest_fingerprint: Option<String>,
 }
 
 fn sha256_bytes(data: &[u8]) -> String {
@@ -306,6 +309,7 @@ pub fn commit_generation_full(
         unit_surfaces_sha256,
         abbreviations_file,
         abbreviations_sha256,
+        ingest_fingerprint: extra.ingest_fingerprint,
     };
 
     let manifest_name = format!("manifest.{gen_prefix}.json");
@@ -409,6 +413,44 @@ pub fn open_store_fast(store_dir: &Path) -> Result<(StoreManifest, KlawGraph), S
         return Err("graph 노드/조문/간선/센티넬 수가 매니페스트와 불일치".into());
     }
     Ok((m, graph))
+}
+
+/// Zero-copy `KlawGraphView` 기반 빠른 스토어 열기 (`Arc<[u8]>` 백킹, 문자열·CSR/CSC 배열 힙 복사 생략).
+pub fn open_store_view(store_dir: &Path) -> Result<(StoreManifest, KlawGraphView), String> {
+    let m = load_current_manifest(store_dir)?;
+    validate_rel_filename(&m.graph_file)?;
+    validate_rel_filename(&m.laws_manifest_file)?;
+    if !store_dir.join(&m.laws_manifest_file).is_file() {
+        return Err(format!("법령 매니페스트 파일 누락: {}", m.laws_manifest_file));
+    }
+    for opt_f in [
+        &m.provenance_file,
+        &m.units_pack_file,
+        &m.units_idx_file,
+        &m.norms_file,
+        &m.norms_search_idx_file,
+        &m.conflicts_file,
+        &m.unit_surfaces_file,
+        &m.abbreviations_file,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        validate_rel_filename(opt_f)?;
+        if !store_dir.join(opt_f).is_file() {
+            return Err(format!("스토어 아티팩트 파일 누락: {opt_f}"));
+        }
+    }
+
+    let view = KlawGraphView::from_file(&store_dir.join(&m.graph_file))?;
+    if view.laws_len() != m.laws_count
+        || view.edge_count() != m.edges_count
+        || view.ext_sentinels_len() != m.ext_sentinels_count
+        || (m.arts_count != 0 && view.arts_len() != m.arts_count)
+    {
+        return Err("graph 노드/조문/간선/센티넬 수가 매니페스트와 불일치".into());
+    }
+    Ok((m, view))
 }
 
 /// 현재 세대의 모든 아티팩트(그래프·법령 매니페스트·프로비넌스·Unit Packfile·규범·역색인·충돌) SHA-256 및 역직렬화 무결성을 검증한다.

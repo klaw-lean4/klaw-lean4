@@ -12,6 +12,7 @@ use crate::pack::{
 use crate::search_idx::{HashingWriter, NormSearchIndexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -236,6 +237,136 @@ fn read_jsonl_for_each(path: &Path, mut f: impl FnMut(Value) -> Result<(), Strin
     Ok(())
 }
 
+fn hash_file_into(outer: &mut Sha256, label: &str, path: &Path) -> Result<(), String> {
+    let mut f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let len = f.metadata().map_err(|e| e.to_string())?.len();
+    let mut inner = Sha256::new();
+    std::io::copy(&mut f, &mut inner).map_err(|e| format!("{}: {e}", path.display()))?;
+    let digest = inner.finalize();
+    outer.update(label.as_bytes());
+    outer.update(b"\0");
+    outer.update(len.to_le_bytes());
+    outer.update(digest);
+    Ok(())
+}
+
+/// `ingest_build_dir` 입력 파일들의 내용 해시(`sha256`)와 기준일(`snap_date`)을 결합해 결정적 지문을 계산한다.
+fn compute_ingest_fingerprint(
+    build_out: &Path,
+    store_dir: &Path,
+    snap_date: &str,
+) -> Result<String, String> {
+    let mut h = Sha256::new();
+    h.update(b"KLW_INGEST_FP_V1\0");
+    h.update(snap_date.as_bytes());
+    h.update(b"\0");
+
+    for (label, cands) in [
+        (
+            "laws_manifest",
+            vec![
+                build_out.join("laws_manifest.jsonl"),
+                store_dir.join("laws_manifest.jsonl"),
+            ],
+        ),
+        (
+            "junyong",
+            vec![
+                build_out.join("junyong.jsonl"),
+                build_out.join("resolve/junyong.jsonl"),
+                store_dir.join("_junyong.jsonl"),
+            ],
+        ),
+        (
+            "refs",
+            vec![
+                build_out.join("refs.jsonl"),
+                build_out.join("ok.jsonl"),
+                build_out.join("resolve/refs.jsonl"),
+                store_dir.join("_refs_checked.jsonl"),
+            ],
+        ),
+        (
+            "ls_abrv",
+            vec![
+                build_out.join("ls_abrv.jsonl"),
+                store_dir.join("_ls_abrv.jsonl"),
+            ],
+        ),
+    ] {
+        if let Some(p) = cands.into_iter().find(|p| p.is_file()) {
+            hash_file_into(&mut h, label, &p)?;
+        }
+    }
+
+    for (label, rel) in [
+        ("state", "state.json"),
+        ("typing", "typing.jsonl"),
+        ("conflicts", "conflicts.jsonl"),
+        ("quantity_conflicts", "quantity_conflicts.jsonl"),
+        ("definition_conflicts", "definition_conflicts.jsonl"),
+        ("faults", "faults.jsonl"),
+    ] {
+        let p = build_out.join(rel);
+        if p.is_file() {
+            hash_file_into(&mut h, label, &p)?;
+        }
+    }
+
+    let shards_dir = build_out.join("shards");
+    if shards_dir.is_dir() {
+        let mut sfiles: Vec<PathBuf> = fs::read_dir(&shards_dir)
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("jsonl"))
+            .collect();
+        sfiles.sort();
+        for sf in sfiles {
+            let fname = sf.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if fname.starts_with("norm-")
+                || fname.starts_with("qty-")
+                || fname.starts_with("def-")
+                || fname.starts_with("dl-")
+            {
+                hash_file_into(&mut h, &format!("shard:{fname}"), &sf)?;
+            }
+        }
+    }
+
+    let sem_dir = build_out.join("sem");
+    if sem_dir.is_dir() {
+        let mut sem_files: Vec<PathBuf> = fs::read_dir(&sem_dir)
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                let is_file = e.file_type().map(|t| t.is_file()).unwrap_or(false);
+                let is_jsonl = p.extension().and_then(|s| s.to_str()) == Some("jsonl");
+                let not_underscore = !e.file_name().to_str().unwrap_or("").starts_with('_');
+                if is_file && is_jsonl && not_underscore {
+                    Some(p)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        sem_files.sort();
+        for sp in sem_files {
+            let fname = sp.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            hash_file_into(&mut h, &format!("sem:{fname}"), &sp)?;
+        }
+    }
+
+    let d = h.finalize();
+    let mut s = String::with_capacity(64);
+    for b in d {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    Ok(s)
+}
+
 /// `klaw-build` 산출물 디렉터리에서 법령·간선·Unit IR·프로비넌스·규범·충돌을 수집해 새 세대를 커밋한다.
 pub fn ingest_build_dir(
     build_out: &Path,
@@ -250,6 +381,17 @@ pub fn ingest_build_dir(
         .filter(|s| !s.trim().is_empty())
         .map(String::from)
         .unwrap_or_else(|| "2026-12-14".into());
+
+    let ingest_fp = compute_ingest_fingerprint(build_out, store_dir, &snap_date)?;
+    if let Ok(prev) = load_current_manifest(store_dir) {
+        if prev.ingest_fingerprint.as_deref() == Some(ingest_fp.as_str())
+            && prev.snap_date == snap_date
+            && store_dir.join(&prev.graph_file).is_file()
+            && store_dir.join(&prev.laws_manifest_file).is_file()
+        {
+            return Ok(prev);
+        }
+    }
 
     // 1. 법령 메타 수집: laws_manifest.jsonl 우선, 없으면 state.json + 참조/샤드에서 복원
     let mut manifest_rows: Vec<LawManifestRow> = Vec::new();
@@ -932,6 +1074,7 @@ pub fn ingest_build_dir(
             }),
             unit_surfaces_prewritten: Some((surfaces_fname, surfaces_sha256)),
             abbreviations_bytes: abrv_bytes_opt.as_deref(),
+            ingest_fingerprint: Some(ingest_fp),
             ..Default::default()
         },
     )
@@ -1257,4 +1400,57 @@ pub fn merge_sub_stores(
             ..Default::default()
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incremental_ingest_skips_unchanged_build_dir_and_rebuilds_on_change() {
+        let root = std::env::temp_dir().join(format!("klaw_ingest_inc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let build_out = root.join("build_out");
+        let store_dir = root.join("store");
+        fs::create_dir_all(build_out.join("shards")).unwrap();
+        fs::create_dir_all(build_out.join("sem")).unwrap();
+
+        fs::write(
+            build_out.join("laws_manifest.jsonl"),
+            "{\"kind\":\"law\",\"bare_id\":\"001\",\"law_id\":\"law:001\",\"mst\":\"1\",\"effective\":\"20260101\",\"promulgated\":\"20250101\",\"sha256\":\"aa\",\"ordin_shard\":null,\"superseded\":false}\n",
+        )
+        .unwrap();
+        fs::write(
+            build_out.join("shards/norm-00.jsonl"),
+            "{\"law\":\"law:001\",\"law_name\":\"A법\",\"art\":1000,\"para\":1,\"item\":0,\"sent\":1,\"idx\":0,\"mod\":\"OBL\",\"subj\":\"관리자\",\"act\":\"기록\",\"text\":\"기록하여야 한다.\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            build_out.join("sem/00.jsonl"),
+            "{\"law\":\"law:001\",\"art\":1000,\"unit\":\"text\",\"text\":\"기록하여야 한다.\",\"ok\":true,\"mod\":\"OBL\"}\n",
+        )
+        .unwrap();
+
+        let m1 = ingest_build_dir(&build_out, &store_dir, Some("2026-12-14")).unwrap();
+        assert_eq!(m1.version, 1);
+        assert!(m1.ingest_fingerprint.is_some());
+
+        // 동일 입력 재실행 시 세대 증가 없이 v1 그대로 fast-path 반환
+        let m1_again = ingest_build_dir(&build_out, &store_dir, Some("2026-12-14")).unwrap();
+        assert_eq!(m1_again.version, 1);
+        assert_eq!(m1_again.ingest_fingerprint, m1.ingest_fingerprint);
+        assert!(!store_dir.join("manifest.v2.json").exists());
+
+        // 샤드 내용 변경 시 새 세대 v2 적재
+        fs::write(
+            build_out.join("shards/norm-00.jsonl"),
+            "{\"law\":\"law:001\",\"law_name\":\"A법\",\"art\":1000,\"para\":1,\"item\":0,\"sent\":1,\"idx\":0,\"mod\":\"OBL\",\"subj\":\"관리자\",\"act\":\"보존\",\"text\":\"보존하여야 한다.\"}\n",
+        )
+        .unwrap();
+        let m2 = ingest_build_dir(&build_out, &store_dir, Some("2026-12-14")).unwrap();
+        assert_eq!(m2.version, 2);
+        assert_ne!(m2.ingest_fingerprint, m1.ingest_fingerprint);
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

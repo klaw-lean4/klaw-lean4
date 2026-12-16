@@ -15,7 +15,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc, Arc, Mutex,
@@ -311,9 +311,290 @@ impl Plane2Snapshot {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct PsqlPoolStats {
+    pub spawns: AtomicU64,
+    pub reuses: AtomicU64,
+    pub respawns: AtomicU64,
+    pub queries: AtomicU64,
+}
+
+enum PsqlWorkerError {
+    BrokenPipe(String),
+    QueryFailed(String),
+}
+
+struct PsqlWorker {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    stderr_lines: Arc<Mutex<VecDeque<String>>>,
+    seq: u64,
+}
+
+impl PsqlWorker {
+    fn spawn(psql_cmd: &str) -> Result<Self, String> {
+        let tokens = split_cmd_tokens(psql_cmd)?;
+        let Some((prog, rest)) = tokens.split_first() else {
+            return Err("빈 --pg-psql 명령".into());
+        };
+        let mut cmd = Command::new(prog);
+        for arg in rest {
+            cmd.arg(arg);
+        }
+        cmd.args(["-X", "-A", "-t", "-q"]);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| format!("psql 실행 실패: {e}"))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "psql stdin 핸들 획득 실패".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "psql stdout 핸들 획득 실패".to_string())?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| "psql stderr 핸들 획득 실패".to_string())?;
+
+        let stderr_lines = Arc::new(Mutex::new(VecDeque::with_capacity(64)));
+        let stderr_bg = Arc::clone(&stderr_lines);
+        let _ = std::thread::Builder::new()
+            .name("klaw-psql-stderr".into())
+            .spawn(move || {
+                let mut reader = BufReader::new(stderr);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let trimmed = line.trim().to_string();
+                            if !trimmed.is_empty() {
+                                let mut q = stderr_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                if q.len() >= 64 {
+                                    q.pop_front();
+                                }
+                                q.push_back(trimmed);
+                            }
+                        }
+                    }
+                }
+            });
+
+        let preamble =
+            "SET standard_conforming_strings = on;\nSET default_transaction_read_only = on;\n";
+        if let Err(e) = stdin
+            .write_all(preamble.as_bytes())
+            .and_then(|_| stdin.flush())
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("psql 초기화 쓰기 실패: {e}"));
+        }
+
+        Ok(Self {
+            child,
+            stdin: Some(stdin),
+            stdout: BufReader::new(stdout),
+            stderr_lines,
+            seq: 0,
+        })
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn drain_stderr(&self) -> Vec<String> {
+        let mut q = self.stderr_lines.lock().unwrap_or_else(|e| e.into_inner());
+        q.drain(..).collect()
+    }
+
+    fn query_json_lines(&mut self, sql: &str) -> Result<Vec<String>, PsqlWorkerError> {
+        let _ = self.drain_stderr();
+        self.seq = self.seq.wrapping_add(1);
+        let sentinel = format!("__KLAW_PSQL_END_{}__", self.seq);
+        let mut payload = String::with_capacity(sql.len() + 64);
+        payload.push_str(sql);
+        if !sql.ends_with('\n') {
+            payload.push('\n');
+        }
+        payload.push_str(&format!("SELECT '{sentinel}';\n"));
+
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err(PsqlWorkerError::BrokenPipe("psql stdin 닫힘".into()));
+        };
+        if let Err(e) = stdin
+            .write_all(payload.as_bytes())
+            .and_then(|_| stdin.flush())
+        {
+            return Err(PsqlWorkerError::BrokenPipe(format!(
+                "psql stdin 쓰기 실패: {e}"
+            )));
+        }
+
+        let mut out = Vec::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match self.stdout.read_line(&mut line) {
+                Ok(0) => {
+                    let errs = self.drain_stderr();
+                    let detail = if errs.is_empty() {
+                        "예기치 않은 EOF".to_string()
+                    } else {
+                        errs.join(" | ")
+                    };
+                    return Err(PsqlWorkerError::BrokenPipe(format!(
+                        "psql 프로세스 종료: {detail}"
+                    )));
+                }
+                Ok(_) => {
+                    let t = line.trim();
+                    if t == sentinel {
+                        break;
+                    }
+                    if !t.is_empty() {
+                        out.push(t.to_string());
+                    }
+                }
+                Err(e) => {
+                    return Err(PsqlWorkerError::BrokenPipe(format!(
+                        "psql stdout 읽기 실패: {e}"
+                    )));
+                }
+            }
+        }
+
+        let errs = self.drain_stderr();
+        if let Some(err_msg) = errs
+            .iter()
+            .find(|l| l.starts_with("ERROR:") || l.starts_with("FATAL:") || l.starts_with("PANIC:"))
+        {
+            return Err(PsqlWorkerError::QueryFailed(format!(
+                "psql 쿼리 오류: {err_msg}"
+            )));
+        }
+        Ok(out)
+    }
+}
+
+impl Drop for PsqlWorker {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.wait();
+    }
+}
+
+/// Plane 2 PostgreSQL `psql` 영속 코프로세스 워커 풀 (요청별 프로세스 스폰 제거 + broken-pipe 자동 재스폰).
+pub struct PsqlPool {
+    psql_cmd: String,
+    max_size: usize,
+    idle: Mutex<Vec<PsqlWorker>>,
+    pub stats: PsqlPoolStats,
+}
+
+impl PsqlPool {
+    pub fn new(psql_cmd: impl Into<String>) -> Self {
+        let max_size = std::env::var("KLAW_PG_POOL_SIZE")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(4)
+            .clamp(1, 32);
+        Self::with_max_size(psql_cmd, max_size)
+    }
+
+    pub fn with_max_size(psql_cmd: impl Into<String>, max_size: usize) -> Self {
+        Self {
+            psql_cmd: psql_cmd.into(),
+            max_size: max_size.clamp(1, 32),
+            idle: Mutex::new(Vec::new()),
+            stats: PsqlPoolStats::default(),
+        }
+    }
+
+    pub fn idle_len(&self) -> usize {
+        self.idle.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn run_json_lines(&self, sql: &str) -> Result<Vec<String>, String> {
+        self.stats.queries.fetch_add(1, Ordering::Relaxed);
+        let mut pooled = {
+            let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            guard.pop()
+        };
+        let from_pool;
+        let mut worker = loop {
+            if let Some(mut w) = pooled.take() {
+                if w.is_alive() {
+                    self.stats.reuses.fetch_add(1, Ordering::Relaxed);
+                    from_pool = true;
+                    break w;
+                }
+                self.stats.respawns.fetch_add(1, Ordering::Relaxed);
+                drop(w);
+                continue;
+            }
+            self.stats.spawns.fetch_add(1, Ordering::Relaxed);
+            from_pool = false;
+            break PsqlWorker::spawn(&self.psql_cmd)?;
+        };
+
+        match worker.query_json_lines(sql) {
+            Ok(lines) => {
+                if worker.is_alive() {
+                    let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.len() < self.max_size {
+                        guard.push(worker);
+                    }
+                }
+                Ok(lines)
+            }
+            Err(PsqlWorkerError::BrokenPipe(_)) if from_pool => {
+                drop(worker);
+                self.stats.respawns.fetch_add(1, Ordering::Relaxed);
+                self.stats.spawns.fetch_add(1, Ordering::Relaxed);
+                let mut fresh = PsqlWorker::spawn(&self.psql_cmd)?;
+                match fresh.query_json_lines(sql) {
+                    Ok(lines) => {
+                        if fresh.is_alive() {
+                            let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.len() < self.max_size {
+                                guard.push(fresh);
+                            }
+                        }
+                        Ok(lines)
+                    }
+                    Err(PsqlWorkerError::BrokenPipe(e) | PsqlWorkerError::QueryFailed(e)) => Err(e),
+                }
+            }
+            Err(PsqlWorkerError::QueryFailed(e)) => {
+                if worker.is_alive() {
+                    let mut guard = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.len() < self.max_size {
+                        guard.push(worker);
+                    }
+                }
+                Err(e)
+            }
+            Err(PsqlWorkerError::BrokenPipe(e)) => Err(e),
+        }
+    }
+}
+
 pub enum Plane2Backend {
     Snapshot(Plane2Snapshot),
-    Psql { psql_cmd: String },
+    Psql(PsqlPool),
+}
+
+impl Plane2Backend {
+    pub fn psql(psql_cmd: impl Into<String>) -> Self {
+        Self::Psql(PsqlPool::new(psql_cmd))
+    }
 }
 
 fn sql_quote_literal(s: &str) -> String {
@@ -346,44 +627,6 @@ fn split_cmd_tokens(raw: &str) -> Result<Vec<String>, String> {
     Ok(tokens)
 }
 
-fn run_psql_json_lines(psql_cmd: &str, sql: &str) -> Result<Vec<String>, String> {
-    let tokens = split_cmd_tokens(psql_cmd)?;
-    let Some((prog, rest)) = tokens.split_first() else {
-        return Err("빈 --pg-psql 명령".into());
-    };
-    let mut cmd = Command::new(prog);
-    for arg in rest {
-        cmd.arg(arg);
-    }
-    cmd.args(["-X", "-A", "-t", "-q"]);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("psql 실행 실패: {e}"))?;
-    if let Some(mut sin) = child.stdin.take() {
-        let preamble = "SET standard_conforming_strings = on;\nSET default_transaction_read_only = on;\n";
-        sin.write_all(preamble.as_bytes())
-            .and_then(|_| sin.write_all(sql.as_bytes()))
-            .map_err(|e| format!("psql stdin 쓰기 실패: {e}"))?;
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("psql 대기 실패: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "psql 종료 오류({}): {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(String::from)
-        .collect())
-}
-
 impl Plane2Backend {
     pub fn get_law(&self, law_id: &str, as_of: &str) -> Result<Option<LawVersion>, String> {
         match self {
@@ -392,7 +635,7 @@ impl Plane2Backend {
                 .iter()
                 .find(|v| v.law_id == law_id && daterange_contains(&v.valid, as_of))
                 .cloned()),
-            Self::Psql { psql_cmd } => {
+            Self::Psql(pool) => {
                 let sql = format!(
                     "SELECT row_to_json(t) FROM (\
                      SELECT lv.mst, lv.law_id, l.kind, l.level, lv.name, \
@@ -405,7 +648,7 @@ impl Plane2Backend {
                     sql_quote_literal(law_id),
                     sql_quote_literal(as_of)
                 );
-                let lines = run_psql_json_lines(psql_cmd, &sql)?;
+                let lines = pool.run_json_lines(&sql)?;
                 match lines.first() {
                     Some(ln) => serde_json::from_str::<LawVersion>(ln)
                         .map(Some)
@@ -441,7 +684,7 @@ impl Plane2Backend {
                 });
                 Ok(Some(items))
             }
-            Self::Psql { psql_cmd } => {
+            Self::Psql(pool) => {
                 if self.get_law(law_id, as_of)?.is_none() {
                     return Ok(None);
                 }
@@ -455,7 +698,7 @@ impl Plane2Backend {
                     sql_quote_literal(law_id),
                     sql_quote_literal(as_of)
                 );
-                let lines = run_psql_json_lines(psql_cmd, &sql)?;
+                let lines = pool.run_json_lines(&sql)?;
                 let mut out = Vec::with_capacity(lines.len());
                 for ln in lines {
                     out.push(
@@ -496,13 +739,13 @@ impl Plane2Backend {
                 }
                 Ok(visited.into_iter().collect())
             }
-            Self::Psql { psql_cmd } => {
+            Self::Psql(pool) => {
                 let sql = format!(
                     "SELECT impacted_law_id FROM impact_law_closure({}, {}::date) ORDER BY impacted_law_id ASC;\n",
                     sql_quote_literal(target_law_id),
                     sql_quote_literal(as_of)
                 );
-                run_psql_json_lines(psql_cmd, &sql)
+                pool.run_json_lines(&sql)
             }
         }
     }
@@ -530,7 +773,7 @@ impl Plane2Backend {
                     &mut edges,
                 ))
             }
-            Self::Psql { psql_cmd } => {
+            Self::Psql(pool) => {
                 let sql = format!(
                     "SELECT row_to_json(t) FROM (\
                      SELECT hop, law_id, via_kind FROM shortest_impact_path({}, {}, {}::date, {})\
@@ -540,7 +783,7 @@ impl Plane2Backend {
                     sql_quote_literal(as_of),
                     max_hops
                 );
-                let lines = run_psql_json_lines(psql_cmd, &sql)?;
+                let lines = pool.run_json_lines(&sql)?;
                 let mut out = Vec::with_capacity(lines.len());
                 for ln in lines {
                     out.push(
@@ -2212,5 +2455,128 @@ mod tests {
         assert!(text.contains("klaw_serve_request_duration_microseconds_sum{endpoint=\"/v1/health\"}"));
         assert!(text.contains("klaw_serve_request_duration_microseconds_avg{endpoint=\"/v1/health\"}"));
         assert!(text.contains("klaw_serve_plane1_generation 1"));
+    }
+
+    #[test]
+    fn psql_pool_reuses_coprocess_and_respawns_on_broken_pipe() {
+        let root = std::env::temp_dir().join(format!("klaw_serve_psql_pool_{}", std::process::id()));
+        let _guard = TempCleanup(root.clone());
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. 정상 영속 코프로세스(sh)로 다중 질의 시 1회만 스폰되고 이후 재사용되는지 검증
+        let mock_ok = root.join("mock_psql_ok.sh");
+        let spawn_log = root.join("spawns.log");
+        fs::write(
+            &mock_ok,
+            format!(
+                "#!/bin/sh\n\
+                 echo \"$$\" >> \"{}\"\n\
+                 while IFS= read -r line; do\n\
+                   case \"$line\" in\n\
+                     *\"SELECT '__KLAW_PSQL_END_\"*)\n\
+                       tok=$(printf '%s' \"$line\" | sed -n \"s/.*'\\(__KLAW_PSQL_END_[0-9]*__\\)'.*/\\1/p\")\n\
+                       printf '%s\\n' \"$tok\"\n\
+                       ;;\n\
+                     *\"FROM law_version\"*)\n\
+                       printf '{{\"mst\":\"law:1001\",\"law_id\":\"law:001\",\"kind\":\"law\",\"level\":\"법률\",\"name\":\"테스트법\",\"promulgated\":\"2024-01-01\",\"effective\":\"2024-06-01\",\"valid\":\"[2024-06-01,)\"}}\\n'\n\
+                       ;;\n\
+                   esac\n\
+                 done\n",
+                spawn_log.display()
+            ),
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&mock_ok).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&mock_ok, perms).unwrap();
+        }
+
+        let pool = PsqlPool::with_max_size(mock_ok.to_str().unwrap(), 2);
+        let backend = Plane2Backend::Psql(pool);
+
+        for _ in 0..5 {
+            let lv = backend
+                .get_law("law:001", "2025-06-01")
+                .unwrap()
+                .expect("LawVersion must be returned");
+            assert_eq!(lv.mst, "law:1001");
+            assert_eq!(lv.name, "테스트법");
+        }
+
+        let Plane2Backend::Psql(ref p) = backend else {
+            unreachable!();
+        };
+        assert_eq!(p.stats.queries.load(Ordering::Relaxed), 5);
+        assert_eq!(p.stats.spawns.load(Ordering::Relaxed), 1);
+        assert_eq!(p.stats.reuses.load(Ordering::Relaxed), 4);
+        assert_eq!(p.stats.respawns.load(Ordering::Relaxed), 0);
+        assert_eq!(p.idle_len(), 1);
+        let spawn_lines = fs::read_to_string(&spawn_log).unwrap();
+        assert_eq!(spawn_lines.lines().count(), 1);
+
+        // 2. 풀에 반납된 코프로세스가 두 번째 질의 도중 예기치 않게 종료(broken pipe)될 때 자동 재스폰 및 복구 검증
+        let mock_crash = root.join("mock_psql_crash.sh");
+        let crash_marker = root.join("first_pid.txt");
+        fs::write(
+            &mock_crash,
+            format!(
+                "#!/bin/sh\n\
+                 MARKER=\"{}\"\n\
+                 while IFS= read -r line; do\n\
+                   case \"$line\" in\n\
+                     *\"SELECT '__KLAW_PSQL_END_\"*)\n\
+                       tok=$(printf '%s' \"$line\" | sed -n \"s/.*'\\(__KLAW_PSQL_END_[0-9]*__\\)'.*/\\1/p\")\n\
+                       printf '%s\\n' \"$tok\"\n\
+                       ;;\n\
+                     *\"FROM law_version\"*)\n\
+                       if [ -f \"$MARKER\" ] && [ \"$(cat \"$MARKER\")\" = \"$$\" ]; then\n\
+                         exit 1\n\
+                       fi\n\
+                       printf '%s' \"$$\" > \"$MARKER\"\n\
+                       printf '{{\"mst\":\"law:2001\",\"law_id\":\"law:002\",\"kind\":\"law\",\"level\":\"법률\",\"name\":\"복구법\",\"promulgated\":null,\"effective\":\"2025-01-01\",\"valid\":\"[2025-01-01,)\"}}\\n'\n\
+                       ;;\n\
+                   esac\n\
+                 done\n",
+                crash_marker.display()
+            ),
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&mock_crash).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&mock_crash, perms).unwrap();
+        }
+
+        let crash_backend = Plane2Backend::Psql(PsqlPool::with_max_size(
+            mock_crash.to_str().unwrap(),
+            1,
+        ));
+        let lv1 = crash_backend
+            .get_law("law:002", "2025-06-01")
+            .unwrap()
+            .unwrap();
+        assert_eq!(lv1.mst, "law:2001");
+
+        // 두 번째 질의는 풀에서 재사용된 첫 프로세스가 mid-query 종료되므로 자동 재스폰 후 성공해야 함
+        let lv2 = crash_backend
+            .get_law("law:002", "2025-06-01")
+            .unwrap()
+            .unwrap();
+        assert_eq!(lv2.mst, "law:2001");
+
+        let Plane2Backend::Psql(ref cp) = crash_backend else {
+            unreachable!();
+        };
+        assert_eq!(cp.stats.queries.load(Ordering::Relaxed), 2);
+        assert_eq!(cp.stats.spawns.load(Ordering::Relaxed), 2);
+        assert!(cp.stats.respawns.load(Ordering::Relaxed) >= 1);
     }
 }
