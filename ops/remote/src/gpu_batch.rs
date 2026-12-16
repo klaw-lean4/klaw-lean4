@@ -1135,7 +1135,12 @@ pub fn pack_norm_sat_batches(
 ) -> SatBatchPlan {
     let max_probs = max_problems_per_batch.max(1);
     let max_clauses = max_clauses_per_batch.max(1);
-    let n = atom_counts.len().min(clause_counts.len());
+    assert_eq!(
+        atom_counts.len(),
+        clause_counts.len(),
+        "atom_counts와 clause_counts의 길이가 일치해야 합니다"
+    );
+    let n = atom_counts.len();
     let mut eligible: Vec<(usize, usize)> = Vec::new();
     let mut cpu_fallback_indices = Vec::new();
 

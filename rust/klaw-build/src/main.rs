@@ -3528,26 +3528,24 @@ fn parse_lean_imports(src_path: &Path) -> Vec<String> {
 
     for raw_line in text.lines() {
         let mut clean = String::with_capacity(raw_line.len());
-        let bytes = raw_line.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if block_depth == 0 && i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+        let mut chars = raw_line.chars().peekable();
+        while let Some(c) = chars.next() {
+            if block_depth == 0 && c == '-' && chars.peek() == Some(&'-') {
                 break;
             }
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
+            if c == '/' && chars.peek() == Some(&'-') {
                 block_depth += 1;
-                i += 2;
+                chars.next();
                 continue;
             }
-            if block_depth > 0 && i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'/' {
+            if block_depth > 0 && c == '-' && chars.peek() == Some(&'/') {
                 block_depth -= 1;
-                i += 2;
+                chars.next();
                 continue;
             }
             if block_depth == 0 {
-                clean.push(bytes[i] as char);
+                clean.push(c);
             }
-            i += 1;
         }
         let trimmed = clean.trim();
         if trimmed.is_empty() {
