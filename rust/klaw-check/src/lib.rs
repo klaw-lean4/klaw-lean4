@@ -868,10 +868,14 @@ pub fn jun_nodes(r: &Obj) -> R<(Node, Node)> {
 impl Checker {
     pub fn new(laws: Vec<Law>, date: String) -> Checker {
         let mut byid = HashMap::new();
-        let mut byname = HashMap::new();
+        let mut byname: HashMap<String, usize> = HashMap::new();
         for (i, l) in laws.iter().enumerate() {
             byid.insert(l.id.clone(), i);
-            byname.insert(norm(&l.name), i);
+            let k = norm(&l.name);
+            let keep_existing = byname.get(&k).is_some_and(|&prev| !laws[prev].context && l.context);
+            if !keep_existing {
+                byname.insert(k, i);
+            }
         }
         Checker { laws, byid, byname, date }
     }
@@ -2235,5 +2239,46 @@ mod tests {
         assert_eq!(r_before.get("status").and_then(|v| v.as_str()), Some("unverifiable"));
         assert_eq!(r_before.get("status_note").and_then(|v| v.as_str()), Some("versionUnknown"));
         assert!(out_before.fault.is_none());
+    }
+
+    #[test]
+    fn non_context_decree_not_shadowed_by_later_context_in_byname() {
+        let mk_law = |id: &str, name: &str, context: bool| Law {
+            id: id.into(),
+            name: name.into(),
+            context,
+            leff: "20260101".into(),
+            have: HashSet::new(),
+            annex_unsure: false,
+            arts: IndexMap::new(),
+            add: None,
+            signals: vec![],
+            periods: vec![],
+            expiries: vec![],
+            base_date: String::new(),
+            doc: None,
+            doc_date: String::new(),
+            reg_date: String::new(),
+            old_version: false,
+            eff_digits: "20260101".into(),
+        };
+        let ck = Checker::new(
+            vec![
+                mk_law("DEC_RAW", "위임시험법 시행령", false),
+                mk_law("DEC_CTX", "위임시험법 시행령", true),
+            ],
+            String::new(),
+        );
+        let d = obj(vec![
+            ("to", s("대통령령")),
+            ("law", s("ACT_RAW")),
+            ("law_name", s("위임시험법")),
+            ("art", Value::from(1000)),
+            ("para", Value::from(0)),
+            ("quote", s("대통령령으로 정한다")),
+        ]);
+        let fault = ck.deleg_fault(&d, |_, _, _| false).unwrap();
+        assert!(fault.is_some(), "trailing context shadow must not suppress delegationUnreceived");
+        assert_eq!(fault.unwrap().get("kind").and_then(|v| v.as_str()), Some("delegationUnreceived"));
     }
 }

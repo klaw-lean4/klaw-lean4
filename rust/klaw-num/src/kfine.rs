@@ -581,9 +581,13 @@ pub struct Ctx<'a> {
 
 impl<'a> Ctx<'a> {
     pub fn new(laws: &'a [Law]) -> Ctx<'a> {
-        let mut byname = HashMap::new();
+        let mut byname: HashMap<String, usize> = HashMap::new();
         for (i, l) in laws.iter().enumerate() {
-            byname.insert(rm_ws(&l.name), i); // 같은 이름이면 뒤의 것
+            let k = rm_ws(&l.name);
+            let keep_existing = byname.get(&k).is_some_and(|&prev| !laws[prev].context && l.context);
+            if !keep_existing {
+                byname.insert(k, i);
+            }
         }
         let levels = laws.iter().map(|l| level_of(l.kind.as_deref(), &l.name)).collect();
         Ctx { laws, byname, levels }
@@ -1033,4 +1037,18 @@ pub fn law_fines(c: &Ctx, memo: &mut Memo, li: usize) -> Vec<J> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ctx_byname_preserves_non_context_over_later_context_shadow() {
+        let raw = Law { id: "RAW".into(), name: "과태료시험법".into(), context: false, ..Default::default() };
+        let shadow = Law { id: "CTX".into(), name: "과태료 시험법".into(), context: true, ..Default::default() };
+        let laws = [raw, shadow];
+        let ctx = Ctx::new(&laws);
+        assert_eq!(ctx.byname.get("과태료시험법"), Some(&0));
+    }
 }
