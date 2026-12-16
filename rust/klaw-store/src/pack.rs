@@ -12,11 +12,47 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
 
+pub const PACK_MAGIC_PREFIX: &[u8; 4] = b"KLWP";
+pub const PACK_FORMAT_V1: u32 = 1;
+/// 예약된 v2(zstd) 버전. 이중 읽기 전환 전까지 판별만 하고 명시적으로 거부한다.
+pub const PACK_FORMAT_V2_ZSTD: u32 = 2;
 pub const PACK_MAGIC: &[u8; 8] = b"KLWP\x01\x00\x00\x00";
 pub const IDX_MAGIC: &[u8; 4] = b"KLWI";
 pub const IDX_VERSION: u32 = 1;
 pub const IDX_ENTRY_BYTES: usize = 29; // mode(1) + digest(16) + offset(8) + comp_len(4)
 pub const PROV_BIN_MAGIC: &[u8; 8] = b"KLWPROV1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackFormatVersion {
+    /// 현재 읽기·쓰기 포맷: `KLWP` + u32 LE 1 + Deflate 블록.
+    V1Deflate,
+}
+
+/// `KLWP` 매직 4바이트 + 포맷 버전 u32 LE를 판별한다.
+/// 알 수 없는 매직·버전, 절단된 헤더는 패닉 없이 에러를 반환한다.
+pub fn detect_pack_format(header: &[u8]) -> Result<PackFormatVersion, String> {
+    if header.len() < PACK_MAGIC_PREFIX.len() {
+        return Err(format!(
+            "units.pack 매직 헤더 절단: {}B < {}B",
+            header.len(),
+            PACK_MAGIC_PREFIX.len()
+        ));
+    }
+    if &header[0..4] != PACK_MAGIC_PREFIX {
+        return Err("units.pack 매직 헤더 불일치".into());
+    }
+    if header.len() < 8 {
+        return Err(format!("units.pack 버전 헤더 절단: {}B < 8B", header.len()));
+    }
+    let version = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    match version {
+        PACK_FORMAT_V1 => Ok(PackFormatVersion::V1Deflate),
+        PACK_FORMAT_V2_ZSTD => Err(format!(
+            "units.pack 포맷 버전 {version}(zstd)은 아직 지원하지 않음 (v1 Deflate 이중 읽기 유지)"
+        )),
+        other => Err(format!("지원하지 않는 units.pack 포맷 버전: {other}")),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PackIndexEntry {
@@ -58,6 +94,20 @@ pub fn write_unit_packfile<'a, I>(
 where
     I: IntoIterator<Item = (u8, [u8; 16], &'a [u8])>,
 {
+    write_unit_packfile_at_level(store_dir, gen_prefix, items, Compression::fast())
+}
+
+/// Phase 5C 천장 측정용: 고정 압축 레벨로 동일한 결정적 packfile을 기록한다.
+/// 저장 순서는 `(mode_bit, digest)` BTreeMap 정렬로 고정되므로 입력 순서와 무관하게 같은 바이트가 나온다.
+fn write_unit_packfile_at_level<'a, I>(
+    store_dir: &Path,
+    gen_prefix: &str,
+    items: I,
+    compression: Compression,
+) -> Result<PackBuildStats, String>
+where
+    I: IntoIterator<Item = (u8, [u8; 16], &'a [u8])>,
+{
     fs::create_dir_all(store_dir).map_err(|e| e.to_string())?;
     let mut deduped: BTreeMap<(u8, [u8; 16]), &'a [u8]> = BTreeMap::new();
     let mut total_submitted = 0usize;
@@ -78,7 +128,7 @@ where
     let mut entries = Vec::with_capacity(deduped.len());
 
     for ((mode_bit, digest), payload) in &deduped {
-        let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+        let mut enc = DeflateEncoder::new(Vec::new(), compression);
         enc.write_all(payload).map_err(|e| e.to_string())?;
         let comp = enc.finish().map_err(|e| e.to_string())?;
         let comp_len = u32::try_from(comp.len()).map_err(|_| "Unit IR 압축 블록 > 4GiB".to_string())?;
@@ -176,9 +226,7 @@ impl UnitPackReader {
         }
         let mut hdr = [0u8; 8];
         pack_file.read_exact(&mut hdr).map_err(|e| e.to_string())?;
-        if &hdr != PACK_MAGIC {
-            return Err("units.pack 매직 헤더 불일치".into());
-        }
+        detect_pack_format(&hdr)?;
 
         let raw_idx = fs::read(idx_path).map_err(|e| format!("{}: {e}", idx_path.display()))?;
         let idx_bytes: Arc<[u8]> = Arc::from(raw_idx);
@@ -578,5 +626,272 @@ mod tests {
 
         // 1바이트 잘린 손상 바이너리 거부
         assert!(decode_provenance_auto(&bin[..bin.len() - 1]).is_err());
+    }
+
+    fn open_pack_err(pack: &Path, idx: &Path) -> String {
+        match UnitPackReader::open(pack, idx) {
+            Ok(_) => panic!("UnitPackReader::open 이 성공하면 안 되는 입력"),
+            Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn detect_pack_format_accepts_v1_and_rejects_unknown_truncated_and_v2() {
+        assert_eq!(
+            detect_pack_format(PACK_MAGIC).unwrap(),
+            PackFormatVersion::V1Deflate
+        );
+        let mut v2 = *PACK_MAGIC;
+        v2[4..8].copy_from_slice(&PACK_FORMAT_V2_ZSTD.to_le_bytes());
+        let err = detect_pack_format(&v2).unwrap_err();
+        assert!(err.contains("버전 2") && err.contains("zstd"), "{err}");
+
+        let mut v9 = *PACK_MAGIC;
+        v9[4..8].copy_from_slice(&9u32.to_le_bytes());
+        assert!(detect_pack_format(&v9)
+            .unwrap_err()
+            .contains("지원하지 않는"));
+
+        let mut bad_magic = *PACK_MAGIC;
+        bad_magic[0..4].copy_from_slice(b"XXXX");
+        assert!(detect_pack_format(&bad_magic)
+            .unwrap_err()
+            .contains("매직"));
+
+        // 모든 절단 길이(0..8B)에서 패닉 없이 에러
+        for cut in 0..PACK_MAGIC.len() {
+            assert!(detect_pack_format(&PACK_MAGIC[..cut]).is_err(), "cut={cut}");
+        }
+
+        // 파일 열기 경로에서도 v2 매직은 명시적 거부
+        let dir = std::env::temp_dir().join(format!("klaw_pack_fmt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pack_p = dir.join("units.v2.pack");
+        let idx_p = dir.join("units.v2.idx");
+        fs::write(&pack_p, &v2).unwrap();
+        let mut idx = Vec::new();
+        idx.extend_from_slice(IDX_MAGIC);
+        idx.extend_from_slice(&IDX_VERSION.to_le_bytes());
+        idx.extend_from_slice(&0u32.to_le_bytes());
+        fs::write(&idx_p, &idx).unwrap();
+        let err = open_pack_err(&pack_p, &idx_p);
+        assert!(err.contains("zstd"), "{err}");
+
+        // 헤더보다 짧은 pack 파일
+        fs::write(&pack_p, &PACK_MAGIC[..5]).unwrap();
+        assert!(UnitPackReader::open(&pack_p, &idx_p).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unit_packfile_rejects_corrupt_truncated_and_out_of_range_inputs() {
+        let dir = std::env::temp_dir().join(format!("klaw_pack_corrupt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let keys: Vec<UnitIrKey> = (0..3)
+            .map(|i| UnitIrKey::compute(UnitIrKey::MODE_TEXT, &format!("손상 검증 문장 {i}"), "v1"))
+            .collect();
+        let payloads: Vec<Vec<u8>> = (0..3)
+            .map(|i| format!("{{\"i\":{i},\"text\":\"사용자는 기록하여야 한다 {i}\"}}").into_bytes())
+            .collect();
+        let stats = write_unit_packfile(
+            &dir,
+            "v1",
+            keys.iter().zip(&payloads).map(|(k, p)| (k.mode_bit, k.digest, p.as_slice())),
+        )
+        .unwrap();
+        let pack_p = dir.join(&stats.pack_file);
+        let idx_p = dir.join(&stats.idx_file);
+        let pack_bytes = fs::read(&pack_p).unwrap();
+        let idx_bytes = fs::read(&idx_p).unwrap();
+        let pack_len = pack_bytes.len() as u64;
+
+        // idx 절단: 모든 길이(0..len)에서 거부
+        for cut in 0..idx_bytes.len() {
+            let p = dir.join(format!("trunc_{cut}.idx"));
+            fs::write(&p, &idx_bytes[..cut]).unwrap();
+            assert!(UnitPackReader::open(&pack_p, &p).is_err(), "idx cut={cut}");
+        }
+        // pack 절단: 헤더 경계 및 마지막 블록 일부 제거
+        for cut in [0usize, 1, 3, 4, 7, 8, pack_bytes.len() - 1] {
+            let p = dir.join(format!("trunc_{cut}.pack"));
+            fs::write(&p, &pack_bytes[..cut]).unwrap();
+            assert!(UnitPackReader::open(&p, &idx_p).is_err(), "pack cut={cut}");
+        }
+
+        // idx 매직/버전 오류
+        let mut bad_magic = idx_bytes.clone();
+        bad_magic[0] = b'X';
+        let p = dir.join("bad_magic.idx");
+        fs::write(&p, &bad_magic).unwrap();
+        assert!(open_pack_err(&pack_p, &p).contains("매직"));
+
+        let mut bad_ver = idx_bytes.clone();
+        bad_ver[4..8].copy_from_slice(&2u32.to_le_bytes());
+        let p = dir.join("bad_ver.idx");
+        fs::write(&p, &bad_ver).unwrap();
+        assert!(open_pack_err(&pack_p, &p).contains("버전"));
+
+        // 첫 엔트리 offset: 파일 끝 밖 / u64 오버플로
+        let first_off_pos = 12 + 1 + 16;
+        let mut oob = idx_bytes.clone();
+        oob[first_off_pos..first_off_pos + 8].copy_from_slice(&pack_len.to_le_bytes());
+        let p = dir.join("oob.idx");
+        fs::write(&p, &oob).unwrap();
+        assert!(open_pack_err(&pack_p, &p).contains("범위"));
+
+        let mut ovf = idx_bytes.clone();
+        ovf[first_off_pos..first_off_pos + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        let p = dir.join("ovf.idx");
+        fs::write(&p, &ovf).unwrap();
+        assert!(open_pack_err(&pack_p, &p).contains("오버플로"));
+
+        // 키 순증가 위반: 두 번째 엔트리 digest를 첫 번째와 같게
+        let mut unsorted = idx_bytes.clone();
+        let second = 12 + IDX_ENTRY_BYTES;
+        let d1 = idx_bytes[13..29].to_vec();
+        unsorted[second + 1..second + 17].copy_from_slice(&d1);
+        let p = dir.join("unsorted.idx");
+        fs::write(&p, &unsorted).unwrap();
+        assert!(open_pack_err(&pack_p, &p).contains("순증가"));
+
+        // 압축 블록 손상: 범위 안이지만 Deflate 스트림이 깨진 경우 get_raw는 에러
+        let rd = UnitPackReader::open(&pack_p, &idx_p).unwrap();
+        let first_ent = rd.iter_entries().next().unwrap();
+        let mut corrupt_pack = pack_bytes.clone();
+        let start = first_ent.offset as usize;
+        let end = start + first_ent.comp_len as usize;
+        for b in &mut corrupt_pack[start..end] {
+            *b = 0xFF;
+        }
+        let cp = dir.join("corrupt_block.pack");
+        fs::write(&cp, &corrupt_pack).unwrap();
+        let mut rd2 = UnitPackReader::open(&cp, &idx_p).unwrap();
+        assert!(rd2.get_raw(first_ent.mode_bit, &first_ent.digest).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unit_packfile_is_deterministic_across_input_order_and_rewrites() {
+        let dir = std::env::temp_dir().join(format!("klaw_pack_det_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let keys: Vec<UnitIrKey> = (0..8)
+            .map(|i| UnitIrKey::compute(UnitIrKey::MODE_TEXT, &format!("결정적 문장 {i}"), "v1"))
+            .collect();
+        let payloads: Vec<Vec<u8>> = (0..8)
+            .map(|i| format!("{{\"i\":{i},\"text\":\"반복 기록 보존 {}\"}}", "가".repeat(i + 1)).into_bytes())
+            .collect();
+
+        let dir_a = dir.join("a");
+        let stats_a = write_unit_packfile(
+            &dir_a,
+            "v1",
+            keys.iter().zip(&payloads).map(|(k, p)| (k.mode_bit, k.digest, p.as_slice())),
+        )
+        .unwrap();
+
+        let dir_b = dir.join("b");
+        let order = [5usize, 0, 7, 2, 4, 1, 6, 3];
+        let stats_b = write_unit_packfile(
+            &dir_b,
+            "v1",
+            order.iter().map(|&i| (keys[i].mode_bit, keys[i].digest, payloads[i].as_slice())),
+        )
+        .unwrap();
+
+        let pack_a = fs::read(dir_a.join(&stats_a.pack_file)).unwrap();
+        let pack_b = fs::read(dir_b.join(&stats_b.pack_file)).unwrap();
+        let idx_a = fs::read(dir_a.join(&stats_a.idx_file)).unwrap();
+        let idx_b = fs::read(dir_b.join(&stats_b.idx_file)).unwrap();
+        assert_eq!(pack_a, pack_b, "입력 제출 순서와 무관하게 pack 바이트가 같아야 한다");
+        assert_eq!(idx_a, idx_b, "입력 제출 순서와 무관하게 idx 바이트가 같아야 한다");
+        assert_eq!(stats_a.pack_sha256, stats_b.pack_sha256);
+        assert_eq!(stats_a.idx_sha256, stats_b.idx_sha256);
+        assert!(pack_a.starts_with(PACK_MAGIC));
+
+        // 같은 디렉터리·세대에 다시 써도 바이트 동일
+        let stats_a2 = write_unit_packfile(
+            &dir_a,
+            "v1",
+            keys.iter().zip(&payloads).map(|(k, p)| (k.mode_bit, k.digest, p.as_slice())),
+        )
+        .unwrap();
+        assert_eq!(stats_a.pack_sha256, stats_a2.pack_sha256);
+        assert_eq!(stats_a.idx_sha256, stats_a2.idx_sha256);
+
+        // idx는 키 순증가·오프셋 연속·파일 크기 일치 불변식을 만족
+        let rd = UnitPackReader::open(&dir_a.join(&stats_a.pack_file), &dir_a.join(&stats_a.idx_file)).unwrap();
+        let mut prev: Option<(u8, [u8; 16])> = None;
+        let mut expected_off = PACK_MAGIC.len() as u64;
+        for e in rd.iter_entries() {
+            let key = (e.mode_bit, e.digest);
+            if let Some(pk) = prev {
+                assert!(pk < key, "idx 키가 순증가가 아님");
+            }
+            assert_eq!(e.offset, expected_off);
+            expected_off += e.comp_len as u64;
+            prev = Some(key);
+        }
+        assert_eq!(expected_off, rd.pack_bytes_len());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "#528 Phase 5C Deflate 천장 측정: cargo test --release bench_528 -- --ignored --nocapture"]
+    fn bench_528_pack_deflate_ceiling() {
+        let n = std::env::var("KLAW_BENCH_PACK_N")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(20_000);
+        let keys: Vec<UnitIrKey> = (0..n)
+            .map(|i| UnitIrKey::compute(UnitIrKey::MODE_TEXT, &format!("합성 문장 {i}"), "bench528"))
+            .collect();
+        let payloads: Vec<Vec<u8>> = (0..n)
+            .map(|i| {
+                format!(
+                    "{{\"i\":{i},\"mod\":\"OBL\",\"subj\":\"사용자{}\",\"act\":\"기록\",\"text\":\"{}\"}}",
+                    i % 97,
+                    "사용자는 안전점검 기록을 보존하여야 한다. ".repeat(12)
+                )
+                .into_bytes()
+            })
+            .collect();
+        let raw_bytes: usize = payloads.iter().map(Vec::len).sum();
+        let root = std::env::temp_dir().join(format!("klaw_bench528_deflate_ceiling_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        let measure = |label: &str, level: u32| -> (u64, u64, u128) {
+            let sub = root.join(label);
+            let started = std::time::Instant::now();
+            let stats = write_unit_packfile_at_level(
+                &sub,
+                "bench528",
+                keys.iter()
+                    .zip(&payloads)
+                    .map(|(k, p)| (k.mode_bit, k.digest, p.as_slice())),
+                Compression::new(level),
+            )
+            .unwrap();
+            let write_ms = started.elapsed().as_millis();
+            let pack_bytes = fs::metadata(sub.join(&stats.pack_file)).unwrap().len();
+            (pack_bytes, raw_bytes as u64, write_ms)
+        };
+        let (fast_bytes, _, fast_ms) = measure("fast", 1);
+        let (best_bytes, _, best_ms) = measure("best", 9);
+        let best_savings_pct = if fast_bytes > 0 {
+            ((fast_bytes as f64 - best_bytes as f64) / fast_bytes as f64 * 10000.0).round() / 100.0
+        } else {
+            0.0
+        };
+        println!(
+            "BENCH528 {{\"kind\":\"pack_deflate_ceiling\",\"n\":{n},\"raw_bytes\":{raw_bytes},\"deflate_level_fast\":1,\"deflate_level_best\":9,\"pack_bytes_fast\":{fast_bytes},\"pack_bytes_best\":{best_bytes},\"best_savings_pct\":{best_savings_pct},\"write_ms_fast\":{fast_ms},\"write_ms_best\":{best_ms}}}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

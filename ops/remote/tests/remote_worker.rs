@@ -1,9 +1,9 @@
 //! 원격 빌드 워커 전체 장애 시나리오 시험 (#281: #276, #277, #278, #279, #280).
 
 use klaw_remote::cas::{
-    ContentStore, MAX_ARCHIVE_COMPRESSED_BYTES, ResultBuffer, pack_result_dir, sha256_hex,
-    unpack_result_bytes, unpack_result_bytes_with_limits, verify_archive_bytes,
-    verify_archive_bytes_with_limits,
+    ArchiveCompression, ContentStore, MAX_ARCHIVE_COMPRESSED_BYTES, ResultBuffer, detect_archive_compression,
+    pack_result_dir, pack_result_dir_with_compression, sha256_hex, unpack_result_bytes,
+    unpack_result_bytes_with_limits, verify_archive_bytes, verify_archive_bytes_with_limits,
 };
 use klaw_remote::coordinator::{Coordinator, JobSpec};
 use klaw_remote::dispatch::{dispatch_sem_shards, reconcile_late_shard_result};
@@ -507,6 +507,141 @@ fn test_433_archive_size_and_entry_limits() {
         store.append_chunk("up_cap", MAX_ARCHIVE_COMPRESSED_BYTES, &[1u8])
     };
     assert!(fake_len_err.unwrap_err().contains("exceeds compressed archive limit"));
+}
+
+#[test]
+fn test_528_phase5c_deterministic_archive_invariants_and_format_guards() {
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+    use std::time::{Duration, SystemTime};
+
+    let td = TempDir::new("528_5c");
+    let dir_a = td.path().join("a");
+    let dir_b = td.path().join("b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+
+    let files: Vec<(&str, &[u8])> = vec![
+        ("b/second.json", b"{\"second\":true}\n"),
+        ("a/first.json", b"{\"first\":true}\n"),
+        ("z/last.bin", b"\x00\x01\x02binary\n"),
+        ("m/mid/nested.json", b"{\"nested\":1}\n"),
+    ];
+
+    // dir_a: 역순 생성 + 서로 다른 mtime + 0600 권한
+    for (i, (rel, body)) in files.iter().enumerate().rev() {
+        let p = dir_a.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, body).unwrap();
+        let f = fs::OpenOptions::new().write(true).open(&p).unwrap();
+        f.set_times(
+            std::fs::FileTimes::new()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000 + i as u64 * 37)),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o600);
+            fs::set_permissions(&p, perms).unwrap();
+        }
+    }
+    // dir_b: 정순 생성 + 다른 mtime + 0755 권한
+    for (i, (rel, body)) in files.iter().enumerate() {
+        let p = dir_b.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, body).unwrap();
+        let f = fs::OpenOptions::new().write(true).open(&p).unwrap();
+        f.set_times(
+            std::fs::FileTimes::new()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(9_000 + i as u64 * 7)),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).unwrap();
+        }
+    }
+
+    let (data_a, sha_a) = pack_result_dir(&dir_a).unwrap();
+    let (data_b, sha_b) = pack_result_dir(&dir_b).unwrap();
+    assert_eq!(data_a, data_b, "파일 생성 순서·mtime·권한이 달라도 아카이브 바이트가 같아야 한다");
+    assert_eq!(sha_a, sha_b);
+    let (data_a2, sha_a2) = pack_result_dir(&dir_a).unwrap();
+    assert_eq!(data_a, data_a2);
+    assert_eq!(sha_a, sha_a2);
+
+    // tar 헤더 불변식: 경로 정렬 · 고정 mtime/uid/gid/mode · regular 엔트리
+    let mut names = Vec::new();
+    let mut gz = GzDecoder::new(&data_a[..]);
+    let mut tar_bytes = Vec::new();
+    gz.read_to_end(&mut tar_bytes).unwrap();
+    let mut ar = tar::Archive::new(&tar_bytes[..]);
+    for entry in ar.entries().unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path().unwrap().into_owned();
+        names.push(path.to_string_lossy().replace('\\', "/"));
+        let hdr = entry.header();
+        assert_eq!(hdr.mtime().unwrap(), 0);
+        assert_eq!(hdr.uid().unwrap(), 0);
+        assert_eq!(hdr.gid().unwrap(), 0);
+        assert_eq!(hdr.mode().unwrap(), 0o644);
+        assert_eq!(hdr.entry_type(), tar::EntryType::Regular);
+    }
+    let mut expected: Vec<String> = files.iter().map(|(rel, _)| rel.to_string()).collect();
+    expected.sort();
+    assert_eq!(names, expected, "아카이브 엔트리는 상대 경로 사전순 정렬이어야 한다");
+
+    // 매직 바이트 판별: gzip vs zstd(.tar.zst) vs 알 수 없음
+    assert_eq!(detect_archive_compression(&data_a), ArchiveCompression::Gzip);
+    let zstd_magic = [0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00, 0x00, 0x00];
+    assert_eq!(detect_archive_compression(&zstd_magic), ArchiveCompression::Zstd);
+    assert_eq!(detect_archive_compression(&[]), ArchiveCompression::Unknown);
+    assert_eq!(detect_archive_compression(b"\x1f"), ArchiveCompression::Unknown);
+    assert_eq!(detect_archive_compression(b"not-gzip"), ArchiveCompression::Unknown);
+
+    // zstd 매직은 이중 읽기 전환 전까지 명시적으로 거부 (패닉 없음)
+    let zstd_sha = sha256_hex(&zstd_magic);
+    let (ok_z, reason_z) = verify_archive_bytes(&zstd_magic, &zstd_sha);
+    assert!(!ok_z);
+    assert!(reason_z.contains("zstd") && reason_z.contains("지원하지 않"), "{reason_z}");
+    let err_z = unpack_result_bytes(&zstd_magic, &td.path().join("zstd_out")).unwrap_err();
+    assert!(err_z.contains("zstd"), "{err_z}");
+
+    // 손상·절단 gzip 입력: 대표 절단 지점마다 패닉 없이 false/Err
+    let cuts = [0usize, 1, 2, 4, 8, data_a.len() / 2, data_a.len() - 1];
+    for cut in cuts {
+        let part = &data_a[..cut];
+        let part_sha = sha256_hex(part);
+        let (ok, _reason) = verify_archive_bytes(part, &part_sha);
+        assert!(!ok, "truncated gzip at {cut} must be rejected");
+        let dst = td.path().join(format!("trunc_out_{cut}"));
+        assert!(unpack_result_bytes(part, &dst).is_err(), "truncated unpack at {cut}");
+    }
+    // 정상 아카이브 1바이트 변조 + 변조본 sha로도 거부
+    let mut flipped = data_a.clone();
+    let last = flipped.len() - 1;
+    flipped[last] ^= 0xff;
+    let flipped_sha = sha256_hex(&flipped);
+    let (ok_f, _) = verify_archive_bytes(&flipped, &flipped_sha);
+    assert!(!ok_f);
+
+    // Phase 5C 천장 측정용 레벨 파라미터 경로: fast는 기본 경로와 동일, best도 결정적
+    let (fast_data, fast_sha) =
+        pack_result_dir_with_compression(&dir_a, flate2::Compression::fast()).unwrap();
+    let (best_data, best_sha) =
+        pack_result_dir_with_compression(&dir_a, flate2::Compression::best()).unwrap();
+    assert_eq!(fast_data, data_a);
+    assert_eq!(fast_sha, sha_a);
+    assert!(best_data.len() <= fast_data.len());
+    let (best_data2, best_sha2) =
+        pack_result_dir_with_compression(&dir_a, flate2::Compression::best()).unwrap();
+    assert_eq!(best_data, best_data2);
+    assert_eq!(best_sha, best_sha2);
 }
 
 #[test]

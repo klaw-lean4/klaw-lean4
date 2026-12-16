@@ -19,7 +19,13 @@ fn usage() {
            --pg-psql <CMD>            PostgreSQL 17 시점 질의용 psql 실행 명령\n\
            --openapi <FILE>           서빙할 db/openapi.yaml 경로\n\
            --reviews-file <FILE>      포털 리뷰 JSONL 영속 파일 (기본: <store>/portal_reviews.jsonl)\n\
-           --coordinator-state <FILE> ops/remote 코디네이터 state.json 또는 workers.json 경로"
+           --coordinator-state <FILE> ops/remote 코디네이터 state.json 또는 workers.json 경로\n\
+         \n\
+         env (--pg-psql 모드):\n\
+           KLAW_PG_POOL_SIZE          psql 워커 풀 상한 (기본: 4, 1..32)\n\
+           KLAW_PG_PREWARM            기동 시 사전 스폰할 워커 수 (기본: 풀 크기, 0=비활성)\n\
+           KLAW_PG_QUERY_TIMEOUT_MS   쿼리 데드라인 ms (기본: 5000)\n\
+           KLAW_PG_ACQUIRE_TIMEOUT_MS 풀 고갈 시 대기 한도 ms (기본: 5000)"
     );
 }
 
@@ -103,6 +109,20 @@ fn main() -> ExitCode {
     } else {
         pg_psql.map(Plane2Backend::psql)
     };
+
+    if let Some(Plane2Backend::Psql(ref pool)) = plane2 {
+        match pool.prewarm() {
+            Ok(n) => {
+                if n > 0 {
+                    println!("klaw-serve: psql pool prewarmed {n} worker(s)");
+                }
+            }
+            Err(e) => {
+                eprintln!("klaw-serve: psql 풀 사전 기동 실패: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
 
     let resolved_openapi = openapi_path.or_else(|| find_default_openapi_path(&sdir));
     let reviews_explicit = reviews_file.is_some();
