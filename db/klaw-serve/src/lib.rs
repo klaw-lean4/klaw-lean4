@@ -1185,29 +1185,21 @@ pub fn handle_request(state: &ServeState, method: &str, raw_target: &str) -> Htt
             .unwrap_or(50)
             .clamp(1, 200);
         let mut out = Vec::new();
-        for row in state.manifest_by_id.values() {
-            let (kind, level) = classify_kind_and_level(&row.kind, &row.name);
-            if !kind_f.is_empty() && kind_f != "all" && kind != kind_f {
+        for law_id in state.manifest_by_id.keys() {
+            let Some(v) = state.plane1_law_version(law_id) else {
+                continue;
+            };
+            if !kind_f.is_empty() && kind_f != "all" && v.kind != kind_f {
                 continue;
             }
             if !q.is_empty()
-                && !row.name.to_lowercase().contains(&q)
-                && !row.law_id.to_lowercase().contains(&q)
-                && !level.to_lowercase().contains(&q)
+                && !v.name.to_lowercase().contains(&q)
+                && !v.law_id.to_lowercase().contains(&q)
+                && !v.level.to_lowercase().contains(&q)
             {
                 continue;
             }
-            let eff = normalize_date_str(&row.effective).unwrap_or_else(|| row.effective.clone());
-            out.push(LawVersion {
-                mst: row.mst.clone(),
-                law_id: row.law_id.clone(),
-                kind,
-                level,
-                name: row.name.clone(),
-                promulgated: row.promulgated.as_deref().and_then(normalize_date_str),
-                effective: eff.clone(),
-                valid: format!("[{eff},)"),
-            });
+            out.push(v);
             if out.len() >= limit {
                 break;
             }
