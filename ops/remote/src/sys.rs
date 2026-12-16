@@ -382,6 +382,21 @@ pub fn parse_lspci_gpu_name(text: &str) -> Option<String> {
                 .next()
                 .unwrap_or(rest)
                 .trim();
+            let cl = clean.to_ascii_lowercase();
+            if cl.contains("hyper-v")
+                || cl.contains("virtual")
+                || cl.contains("virtio")
+                || cl.contains("bochs")
+                || cl.contains("qxl")
+                || cl.contains("cirrus")
+                || cl.contains("vmware")
+                || cl.contains("aspeed")
+                || cl.contains("matrox")
+                || cl.contains("llvmpipe")
+                || cl.contains("microsoft basic")
+            {
+                continue;
+            }
             if !clean.is_empty() {
                 return Some(clean.to_string());
             }

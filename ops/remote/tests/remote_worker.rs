@@ -879,12 +879,17 @@ AMD Radeon RX 9070 XT|4293918720
 
     let lspci_out = "\
 00:02.0 Host bridge: Advanced Micro Devices, Inc. [AMD] Device 14d8
+00:08.0 VGA compatible controller: Microsoft Corporation Hyper-V virtual VGA
 03:00.0 VGA compatible controller: Advanced Micro Devices, Inc. [AMD/ATI] Navi 48 [Radeon RX 9070 XT] (rev c0)
 ";
     assert_eq!(
         klaw_remote::sys::parse_lspci_gpu_name(lspci_out).as_deref(),
         Some("Advanced Micro Devices, Inc. [AMD/ATI] Navi 48 [Radeon RX 9070 XT]")
     );
+    assert!(klaw_remote::sys::parse_lspci_gpu_name(
+        "00:08.0 VGA compatible controller: Microsoft Corporation Hyper-V virtual VGA\n"
+    )
+    .is_none());
 
     let (tot_j, idle_j) =
         klaw_remote::sys::parse_proc_stat_cpu_line("cpu  1000 50 300 8000 100 0 20 0 0 0").unwrap();

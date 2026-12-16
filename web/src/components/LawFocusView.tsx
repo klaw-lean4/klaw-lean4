@@ -42,6 +42,7 @@ export function LawFocusView() {
   const [impact, setImpact] = useState<ImpactClosureResponse | null>(null);
   const [findings, setFindings] = useState<VerifyFinding[]>([]);
   const [reviews, setReviews] = useState<ReviewDecision[]>([]);
+  const [selectedFindingId, setSelectedFindingId] = useState<string>("");
   const [verdict, setVerdict] = useState<ReviewDecision["verdict"]>("confirmed");
   const [note, setNote] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -67,6 +68,7 @@ export function LawFocusView() {
       setArticles(arts);
       setImpact(imp);
       setFindings(fnds);
+      setSelectedFindingId(fnds[0]?.id !== undefined ? String(fnds[0].id) : "");
       setReviews(revs);
     });
   }, [selected, asOf]);
@@ -78,7 +80,7 @@ export function LawFocusView() {
     try {
       const saved = await submitReview({
         law_id: selected.law_id,
-        finding_id: findings[0]?.id ? String(findings[0].id) : undefined,
+        finding_id: selectedFindingId || undefined,
         verdict,
         note: note.trim(),
         reviewer: "local-reviewer",
@@ -230,29 +232,38 @@ export function LawFocusView() {
                 <p className="text-xs text-slate-500">이 법령에 등록된 등급 발견이 없습니다.</p>
               ) : (
                 <div className="space-y-2.5">
-                  {findings.map((f) => (
-                    <div
-                      key={String(f.id)}
-                      className="rounded-lg border border-slate-800 bg-slate-950/70 p-3.5 space-y-1.5"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <span
-                            className={`rounded border px-2 py-0.5 text-[11px] font-semibold ${
-                              GRADE_STYLE[f.grade] ?? ""
-                            }`}
-                          >
-                            등급 {f.grade} · {f.finding_kind}
-                          </span>
-                          {f.verdict && (
-                            <span className="text-[11px] text-emerald-400">{f.verdict}</span>
-                          )}
+                  {findings.map((f) => {
+                    const fid = String(f.id);
+                    const isTarget = selectedFindingId === fid;
+                    return (
+                      <div
+                        key={fid}
+                        onClick={() => setSelectedFindingId(fid)}
+                        className={`rounded-lg border p-3.5 space-y-1.5 cursor-pointer transition-colors ${
+                          isTarget
+                            ? "border-indigo-500/60 bg-indigo-950/30"
+                            : "border-slate-800 bg-slate-950/70 hover:border-slate-700"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`rounded border px-2 py-0.5 text-[11px] font-semibold ${
+                                GRADE_STYLE[f.grade] ?? ""
+                              }`}
+                            >
+                              등급 {f.grade} · {f.finding_kind}
+                            </span>
+                            {f.verdict && (
+                              <span className="text-[11px] text-emerald-400">{f.verdict}</span>
+                            )}
+                          </div>
+                          <span className="text-[11px] font-mono text-slate-400">{f.lean_theorem}</span>
                         </div>
-                        <span className="text-[11px] font-mono text-slate-400">{f.lean_theorem}</span>
+                        <p className="text-xs text-slate-200 leading-relaxed">{f.summary}</p>
                       </div>
-                      <p className="text-xs text-slate-200 leading-relaxed">{f.summary}</p>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -294,6 +305,26 @@ export function LawFocusView() {
                 원문 대조 검토 의견 남기기
               </h3>
               <form onSubmit={handleReviewSubmit} className="space-y-2.5">
+                {findings.length > 0 && (
+                  <div className="flex items-center gap-2 text-xs">
+                    <label className="text-slate-400 shrink-0">대상 발견:</label>
+                    <select
+                      value={selectedFindingId}
+                      onChange={(e) => setSelectedFindingId(e.target.value)}
+                      className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200"
+                    >
+                      <option value="">법령 전체 (특정 발견 미지정)</option>
+                      {findings.map((f) => {
+                        const fid = String(f.id);
+                        return (
+                          <option key={fid} value={fid}>
+                            [{f.grade}] {f.finding_kind} — {fid}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </div>
+                )}
                 <div className="flex flex-wrap gap-2">
                   {(
                     [

@@ -332,7 +332,8 @@ pub fn post_json(url: &str, endpoint: &str, payload: &serde_json::Value) -> Resu
         .map_err(|e| format!("HTTP 요청 전송 실패: {e}"))?;
 
     let mut resp_bytes = Vec::new();
-    stream
+    (&mut stream)
+        .take(4 * 1024 * 1024)
         .read_to_end(&mut resp_bytes)
         .map_err(|e| format!("HTTP 응답 수신 실패: {e}"))?;
 

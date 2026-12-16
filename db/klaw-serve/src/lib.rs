@@ -1007,10 +1007,12 @@ impl HttpResponse {
     pub fn reason_phrase(&self) -> &'static str {
         match self.status {
             200 => "OK",
+            201 => "Created",
             204 => "No Content",
             400 => "Bad Request",
             404 => "Not Found",
             405 => "Method Not Allowed",
+            413 => "Payload Too Large",
             414 => "URI Too Long",
             431 => "Request Header Fields Too Large",
             500 => "Internal Server Error",
@@ -1052,23 +1054,53 @@ pub fn handle_request_with_body(
                 Ok(v) => v,
                 Err(e) => return HttpResponse::err(400, "invalid_json", format!("잘못된 JSON: {e}")),
             };
-            let kind = payload.get("kind").and_then(|v| v.as_str()).unwrap_or("gpu_earley_batch");
+            let batch_kind = payload
+                .get("batch_kind")
+                .or_else(|| payload.get("kind"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("gpu_earley_batch");
             let shard_id = payload.get("shard_id").and_then(|v| v.as_str()).unwrap_or("law_p01");
-            let req_vram_mb = payload
-                .get("req_vram_mb")
-                .or_else(|| payload.get("vram_mb"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(1536);
+            let req_gpu = payload
+                .get("req_gpu")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(batch_kind != "shard_verify");
+            let req_vram_mb = if req_gpu {
+                payload
+                    .get("req_vram_mb")
+                    .or_else(|| payload.get("vram_mb"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1536)
+            } else {
+                0
+            };
             let mut jobs = state.portal_jobs.lock().unwrap();
-            let job_id = format!("job-{:04}", jobs.len() + 1);
+            let next_num = jobs
+                .iter()
+                .filter_map(|j| {
+                    j.get("job_id")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.strip_prefix("job-"))
+                        .and_then(|n| n.parse::<usize>().ok())
+                })
+                .max()
+                .unwrap_or(0)
+                .max(jobs.len())
+                + 1;
+            let job_id = format!("job-{:04}", next_num);
             let now = chrono_like_now();
             let job = json!({
                 "job_id": job_id,
-                "kind": kind,
                 "shard_id": shard_id,
-                "worker": null,
-                "status": "queued",
+                "batch_kind": batch_kind,
+                "kind": batch_kind,
+                "req_gpu": req_gpu,
                 "req_vram_mb": req_vram_mb,
+                "state": "queued",
+                "status": "queued",
+                "worker": null,
+                "attempts": 0,
+                "audit_sampled": false,
+                "updated_at": now,
                 "created_at": now
             });
             jobs.insert(0, job.clone());
@@ -1077,10 +1109,13 @@ pub fn handle_request_with_body(
         if let Some(rest) = norm_path.strip_prefix("/v1/workers/jobs/") {
             if let Some(job_id) = rest.strip_suffix("/cancel") {
                 let mut jobs = state.portal_jobs.lock().unwrap();
+                let now = chrono_like_now();
                 for j in jobs.iter_mut() {
                     if j.get("job_id").and_then(|v| v.as_str()) == Some(job_id) {
                         if let Some(obj) = j.as_object_mut() {
+                            obj.insert("state".into(), json!("cancelled"));
                             obj.insert("status".into(), json!("cancelled"));
+                            obj.insert("updated_at".into(), json!(now));
                         }
                         return HttpResponse::json(200, &json!({ "ok": true, "job_id": job_id }));
                     }
@@ -1236,12 +1271,24 @@ pub fn handle_request_with_body(
                 .max(reviews.len())
                 + 1;
             let id = format!("rev-{:04}", next_num);
+            let verdict = payload
+                .get("verdict")
+                .or_else(|| payload.get("status"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("needs_discussion");
+            let finding_id = payload.get("finding_id").and_then(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+            });
             let review = json!({
                 "id": id,
                 "law_id": payload.get("law_id").and_then(|v| v.as_str()).unwrap_or(""),
                 "art": payload.get("art").and_then(|v| v.as_i64()),
-                "finding_id": payload.get("finding_id").and_then(|v| v.as_str()),
-                "status": payload.get("status").and_then(|v| v.as_str()).unwrap_or("needs_discussion"),
+                "finding_id": finding_id,
+                "verdict": verdict,
+                "status": verdict,
                 "note": payload.get("note").and_then(|v| v.as_str()).unwrap_or(""),
                 "reviewer": payload.get("reviewer").and_then(|v| v.as_str()).unwrap_or("reviewer"),
                 "created_at": chrono_like_now()
@@ -1502,7 +1549,7 @@ pub fn handle_request_with_body(
 
 
     if norm_path == "/v1/laws" {
-        let q = query.get("q").map(|s| s.trim().to_lowercase()).unwrap_or_default();
+        let q = query.get("q").map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
         let kind_f = query.get("kind").map(|s| s.trim().to_string()).unwrap_or_default();
         let limit = query
             .get("limit")
@@ -1518,9 +1565,9 @@ pub fn handle_request_with_body(
                 continue;
             }
             if !q.is_empty()
-                && !v.name.to_lowercase().contains(&q)
-                && !v.law_id.to_lowercase().contains(&q)
-                && !v.level.to_lowercase().contains(&q)
+                && !contains_ascii_case_insensitive(&v.name, &q)
+                && !contains_ascii_case_insensitive(&v.law_id, &q)
+                && !contains_ascii_case_insensitive(&v.level, &q)
             {
                 continue;
             }
@@ -1644,20 +1691,27 @@ pub fn serve_listener(
             let Ok(cloned) = stream.try_clone() else {
                 return;
             };
-            let mut reader = BufReader::new(cloned.take(32 * 1024));
+            const MAX_BODY_BYTES: usize = 1024 * 1024;
+            let mut reader = BufReader::new(cloned);
             let mut req_line = String::new();
-            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+            if (&mut reader).take(8193).read_line(&mut req_line).unwrap_or(0) == 0 {
                 return;
             }
             let mut too_many_headers = false;
+            let mut header_line_too_long = false;
+            let mut payload_too_large = false;
             let mut hdr_count = 0usize;
             let mut content_length = 0usize;
             loop {
                 let mut hdr = String::new();
-                match reader.read_line(&mut hdr) {
+                match (&mut reader).take(8193).read_line(&mut hdr) {
                     Ok(0) => break,
                     Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
                     Ok(_) => {
+                        if !hdr.ends_with('\n') && hdr.len() >= 8193 {
+                            header_line_too_long = true;
+                            break;
+                        }
                         hdr_count += 1;
                         if hdr_count > 64 {
                             too_many_headers = true;
@@ -1665,8 +1719,12 @@ pub fn serve_listener(
                         }
                         if let Some((k, v)) = hdr.split_once(':') {
                             if k.trim().eq_ignore_ascii_case("content-length") {
-                                if let Ok(n) = v.trim().parse::<usize>() {
-                                    content_length = n.min(1024 * 1024);
+                                match v.trim().parse::<usize>() {
+                                    Ok(n) if n <= MAX_BODY_BYTES => content_length = n,
+                                    Ok(_) => payload_too_large = true,
+                                    Err(_) => {
+                                        payload_too_large = true;
+                                    }
                                 }
                             }
                         }
@@ -1674,15 +1732,23 @@ pub fn serve_listener(
                     Err(_) => break,
                 }
             }
-            let mut body_buf = vec![0u8; content_length];
-            if content_length > 0 {
-                let _ = std::io::Read::read_exact(&mut reader, &mut body_buf);
+            let mut body_buf = Vec::new();
+            let mut body_read_ok = true;
+            if !too_many_headers && !header_line_too_long && !payload_too_large && content_length > 0 {
+                body_buf.resize(content_length, 0u8);
+                if std::io::Read::read_exact(&mut reader, &mut body_buf).is_err() {
+                    body_read_ok = false;
+                }
             }
             let parts: Vec<&str> = req_line.split_whitespace().collect();
             let resp = if req_line.len() > 8192 {
                 HttpResponse::err(414, "uri_too_long", "요청 줄 길이 상한(8KiB) 초과")
-            } else if too_many_headers {
-                HttpResponse::err(431, "headers_too_large", "HTTP 헤더 개수 상한(64줄) 초과")
+            } else if too_many_headers || header_line_too_long {
+                HttpResponse::err(431, "headers_too_large", "HTTP 헤더 크기 또는 개수 상한 초과")
+            } else if payload_too_large {
+                HttpResponse::err(413, "payload_too_large", "요청 본문 크기 상한(1MiB) 초과")
+            } else if !body_read_ok {
+                HttpResponse::err(400, "incomplete_body", "Content-Length만큼 요청 본문을 읽지 못했습니다")
             } else if parts.len() >= 2 {
                 handle_request_with_body(&st, parts[0], parts[1], &body_buf)
             } else {
@@ -1703,6 +1769,18 @@ pub fn serve_listener(
         });
     }
     Ok(())
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
 }
 
 fn now_unix_secs_f64() -> f64 {
@@ -1732,11 +1810,19 @@ fn load_reviews_jsonl(path: &Path) -> Result<Vec<serde_json::Value>, String> {
         if trimmed.is_empty() {
             continue;
         }
-        let val: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+        let mut val: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
             format!("리뷰 JSONL 파싱 실패 ({}:{}): {e}", path.display(), idx + 1)
         })?;
-        out.insert(0, val);
+        if let Some(obj) = val.as_object_mut() {
+            if !obj.contains_key("verdict") {
+                if let Some(st) = obj.get("status").cloned() {
+                    obj.insert("verdict".into(), st);
+                }
+            }
+        }
+        out.push(val);
     }
+    out.reverse();
     Ok(out)
 }
 
@@ -2218,6 +2304,42 @@ mod tests {
         let h: HealthStatus = serde_json::from_str(body).unwrap();
         assert_eq!(h.plane1_generation, 1);
 
+        // 32KiB를 넘는 POST 본문(예: 긴 검토 노트)도 잘리지 않고 201 Created를 반환해야 한다
+        let big_note = "가".repeat(15_000); // ~45 KiB UTF-8
+        let post_payload = serde_json::to_vec(&json!({
+            "law_id": "law:001",
+            "finding_id": "1",
+            "verdict": "false_positive",
+            "note": big_note,
+            "reviewer": "tcp-tester"
+        }))
+        .unwrap();
+        assert!(post_payload.len() > 40 * 1024);
+        let mut sock_post = TcpStream::connect(addr).unwrap();
+        let req_hdr = format!(
+            "POST /v1/reviews HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            post_payload.len()
+        );
+        sock_post.write_all(req_hdr.as_bytes()).unwrap();
+        sock_post.write_all(&post_payload).unwrap();
+        let mut post_resp = String::new();
+        sock_post.read_to_string(&mut post_resp).unwrap();
+        assert!(post_resp.starts_with("HTTP/1.1 201 Created\r\n"), "resp={post_resp}");
+        let (_, post_body) = post_resp.split_once("\r\n\r\n").unwrap();
+        let saved_rev: serde_json::Value = serde_json::from_str(post_body).unwrap();
+        assert_eq!(saved_rev["verdict"], "false_positive");
+        assert_eq!(saved_rev["note"].as_str().unwrap().chars().count(), 15_000);
+
+        // Content-Length 보다 본문이 짧게 끊긴 연결은 400 Bad Request를 반환해야 한다
+        let mut sock_trunc = TcpStream::connect(addr).unwrap();
+        sock_trunc
+            .write_all(b"POST /v1/reviews HTTP/1.1\r\nHost: localhost\r\nContent-Length: 200\r\n\r\n{\"law_id\":")
+            .unwrap();
+        let _ = sock_trunc.shutdown(std::net::Shutdown::Write);
+        let mut trunc_resp = String::new();
+        sock_trunc.read_to_string(&mut trunc_resp).unwrap();
+        assert!(trunc_resp.starts_with("HTTP/1.1 400 Bad Request\r\n"), "resp={trunc_resp}");
+
         stop.store(true, Ordering::Relaxed);
         let _ = TcpStream::connect(addr);
         let _ = handle.join();
@@ -2243,10 +2365,13 @@ mod tests {
         let r_pipe = handle_request(&st, "GET", "/v1/pipeline/status");
         assert_eq!(r_pipe.status, 200);
 
-        let job_body = br#"{"kind":"gpu_earley_batch","shard_id":"law_p01","vram_mb":1536}"#;
+        let job_body = br#"{"batch_kind":"gpu_cyk_batch","shard_id":"law_p01","req_gpu":true,"req_vram_mb":1536}"#;
         let r_job = handle_request_with_body(&st, "POST", "/v1/workers/jobs", job_body);
         assert_eq!(r_job.status, 201);
         let job_json: serde_json::Value = serde_json::from_slice(&r_job.body).unwrap();
+        assert_eq!(job_json["batch_kind"], "gpu_cyk_batch");
+        assert_eq!(job_json["state"], "queued");
+        assert_eq!(job_json["req_gpu"], true);
         let job_id = job_json["job_id"].as_str().unwrap();
 
         let r_cancel = handle_request_with_body(
@@ -2256,14 +2381,18 @@ mod tests {
             b"{}",
         );
         assert_eq!(r_cancel.status, 200);
+        let r_workers_after = handle_request(&st, "GET", "/v1/workers");
+        let ov_after: serde_json::Value = serde_json::from_slice(&r_workers_after.body).unwrap();
+        assert_eq!(ov_after["jobs"][0]["state"], "cancelled");
 
-        let rev_body = r#"{"law_id":"law:001","art":2000,"status":"confirmed","note":"원문 확인 완료","reviewer":"tester"}"#.as_bytes();
+        let rev_body = r#"{"law_id":"law:001","art":2000,"verdict":"false_positive","note":"원문 확인 완료","reviewer":"tester"}"#.as_bytes();
         let r_rev = handle_request_with_body(&st, "POST", "/v1/reviews", rev_body);
         assert_eq!(r_rev.status, 201);
         let r_revs = handle_request(&st, "GET", "/v1/reviews?law_id=law%3A001");
         assert_eq!(r_revs.status, 200);
         let revs: Vec<serde_json::Value> = serde_json::from_slice(&r_revs.body).unwrap();
         assert_eq!(revs.len(), 1);
+        assert_eq!(revs[0]["verdict"], "false_positive");
     }
 
     #[test]

@@ -117,7 +117,7 @@ export function WorkersView() {
   // Worker Connection & Configuration state
   const [activePreset, setActivePreset] = useState<string>("laptop-idle-gpu");
   const [serverUrl, setServerUrl] = useState<string>(() =>
-    typeof window !== "undefined" ? window.location.origin : "http://localhost:8080"
+    typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:18088"
   );
   const [workerId, setWorkerId] = useState("laptop-gpu-node-01");
   const [gpuEnabled, setGpuEnabled] = useState(true);
@@ -237,16 +237,45 @@ export function WorkersView() {
   }
 
   async function copyText(key: string, text: string) {
+    function fallbackCopy(): boolean {
+      if (typeof document === "undefined") return false;
+      const textArea = document.createElement("textarea");
+      textArea.value = text;
+      textArea.style.position = "fixed";
+      textArea.style.opacity = "0";
+      document.body.appendChild(textArea);
+      textArea.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(textArea);
+      return ok;
+    }
+
+    let copied = false;
     try {
-      await navigator.clipboard.writeText(text);
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      } else {
+        copied = fallbackCopy();
+      }
+    } catch {
+      try {
+        copied = fallbackCopy();
+      } catch {
+        copied = false;
+      }
+    }
+    if (copied) {
       setCopiedKey(key);
       setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1800);
-    } catch {
-      // ignore clipboard errors in restricted contexts
     }
   }
 
-  const trimmedServerUrl = (serverUrl.trim() || "http://localhost:8080").replace(/\/+$/, "");
+  function escTomlStr(s: string): string {
+    return s.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  }
+
+  const trimmedServerUrl = (serverUrl.trim() || "http://127.0.0.1:18088").replace(/\/+$/, "");
   const trimmedWorkerId = workerId.trim() || "worker-node-01";
   const effectiveGpuEnabled = gpuEnabled && gpuBackend !== "cpu";
   const selectedBackendForCli: GpuBackendOption = effectiveGpuEnabled ? gpuBackend : "cpu";
@@ -258,27 +287,27 @@ export function WorkersView() {
 
   const workerToml = [
     `# Klaw Remote Worker Configuration (ops/remote)`,
-    `server_url = "${trimmedServerUrl}"`,
-    `worker_id = "${trimmedWorkerId}"`,
+    `server_url = "${escTomlStr(trimmedServerUrl)}"`,
+    `worker_id = "${escTomlStr(trimmedWorkerId)}"`,
     `heartbeat_interval_sec = ${heartbeatIntervalSec}`,
     `min_idle_vram_mb = ${minIdleVramMb}`,
     `audit_sample_bps = ${auditSampleBps}`,
     `gpu_enabled = ${effectiveGpuEnabled}`,
     `gpu_backend = "${selectedBackendForCli}"`,
-    ...(effectiveGpuEnabled && gpuName.trim() ? [`gpu_name = "${gpuName.trim()}"`] : []),
+    ...(effectiveGpuEnabled && gpuName.trim() ? [`gpu_name = "${escTomlStr(gpuName.trim())}"`] : []),
     `allowed_job_kinds = [${allowedKinds.map((k) => `"${k}"`).join(", ")}]`,
   ].join("\n");
 
   const workerConnectFlags = [
-    `--server "${trimmedServerUrl}"`,
-    `--worker-id "${trimmedWorkerId}"`,
+    `--server "${escTomlStr(trimmedServerUrl)}"`,
+    `--worker-id "${escTomlStr(trimmedWorkerId)}"`,
     `--min-idle-vram-mb ${minIdleVramMb}`,
     `--heartbeat-sec ${heartbeatIntervalSec}`,
     `--audit-bps ${auditSampleBps}`,
     `--kinds "${allowedKinds.join(",")}"`,
     `--gpu ${effectiveGpuEnabled}`,
     `--gpu-backend ${selectedBackendForCli}`,
-    ...(effectiveGpuEnabled && gpuName.trim() ? [`--gpu-name "${gpuName.trim()}"`] : []),
+    ...(effectiveGpuEnabled && gpuName.trim() ? [`--gpu-name "${escTomlStr(gpuName.trim())}"`] : []),
     ...(effectiveGpuEnabled ? [`--vram-free-mb ${vramFreeMb}`, `--gpu-busy ${gpuBusy}`] : []),
     `--cpu-pct ${cpuPct}`,
     `--free-disk-gb ${freeDiskGb}`,
@@ -292,7 +321,7 @@ export function WorkersView() {
     vram_free_mb: effectiveGpuEnabled ? vramFreeMb : 0,
     cpu_pct: cpuPct,
     free_disk_gb: freeDiskGb,
-  });
+  }).replace(/'/g, "'\\''");
 
   const unixCommand = [
     `curl -sS -X POST "${trimmedServerUrl}/v1/workers/heartbeat" \\`,
@@ -305,14 +334,14 @@ export function WorkersView() {
     ? ` gpu_backend = "${resolvedHeartbeatBackend}";`
     : "";
   const windowsCommand = [
-    `$body = @{ worker_id = "${trimmedWorkerId}"; gpu = $${effectiveGpuEnabled};${windowsBackendField} gpu_busy = $${effectiveGpuEnabled ? gpuBusy : false}; vram_free_mb = ${effectiveGpuEnabled ? vramFreeMb : 0}; cpu_pct = ${cpuPct}; free_disk_gb = ${freeDiskGb} } | ConvertTo-Json`,
+    `$body = @{ worker_id = "${escTomlStr(trimmedWorkerId)}"; gpu = $${effectiveGpuEnabled};${windowsBackendField} gpu_busy = $${effectiveGpuEnabled ? gpuBusy : false}; vram_free_mb = ${effectiveGpuEnabled ? vramFreeMb : 0}; cpu_pct = ${cpuPct}; free_disk_gb = ${freeDiskGb} } | ConvertTo-Json`,
     `Invoke-RestMethod -Method Post -Uri "${trimmedServerUrl}/v1/workers/heartbeat" -ContentType "application/json" -Body $body`,
     `klaw-remote.exe worker connect ${workerConnectFlags}`,
   ].join("\n");
 
   const scriptConnectFlags = [
-    `--server "${trimmedServerUrl}"`,
-    `--worker-id "${trimmedWorkerId}"`,
+    `--server "${escTomlStr(trimmedServerUrl)}"`,
+    `--worker-id "${escTomlStr(trimmedWorkerId)}"`,
     `--gpu-backend ${effectiveGpuEnabled ? gpuBackend : "cpu"}`,
     `--min-idle-vram-mb ${minIdleVramMb}`,
     `--heartbeat-sec ${heartbeatIntervalSec}`,
