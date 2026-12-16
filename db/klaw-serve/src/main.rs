@@ -21,6 +21,10 @@ fn usage() {
            --reviews-file <FILE>      포털 리뷰 JSONL 영속 파일 (기본: <store>/portal_reviews.jsonl)\n\
            --coordinator-state <FILE> ops/remote 코디네이터 state.json 또는 workers.json 경로\n\
          \n\
+         env (HTTP):\n\
+           KLAW_HTTP_POOL_SIZE        HTTP 워커 스레드 풀 크기 (기본: 가용 코어 4..32, 2..256)\n\
+           KLAW_SSE_MAX_CLIENTS       SSE 동시 연결 설정 상한 (기본: 64, 실제 상한은 풀 크기의 절반)\n\
+         \n\
          env (--pg-psql 모드):\n\
            KLAW_PG_POOL_SIZE          psql 워커 풀 상한 (기본: 4, 1..32)\n\
            KLAW_PG_PREWARM            기동 시 사전 스폰할 워커 수 (기본: 풀 크기, 0=비활성)\n\

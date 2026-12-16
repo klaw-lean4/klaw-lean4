@@ -1188,11 +1188,15 @@ enum EndpointSlot {
     Metrics = 7,
     MetricsSummary = 8,
     WorkersStream = 9,
-    Other = 10,
+    /// 워커 claim 결과 경합 엔드포인트 (#528 Phase 5E).
+    Claim = 10,
+    /// 워커 result 보고 엔드포인트 (#528 Phase 5E).
+    Result = 11,
+    Other = 12,
 }
 
 impl EndpointSlot {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 13] = [
         Self::Health,
         Self::OpenApi,
         Self::Findings,
@@ -1203,6 +1207,8 @@ impl EndpointSlot {
         Self::Metrics,
         Self::MetricsSummary,
         Self::WorkersStream,
+        Self::Claim,
+        Self::Result,
         Self::Other,
     ];
 
@@ -1218,6 +1224,8 @@ impl EndpointSlot {
             Self::Metrics => "/metrics",
             Self::MetricsSummary => "/v1/metrics/summary",
             Self::WorkersStream => "/v1/workers/stream",
+            Self::Claim => "/v1/workers/jobs/claim",
+            Self::Result => "/v1/workers/jobs/{job_id}/result",
             Self::Other => "other",
         }
     }
@@ -1240,6 +1248,12 @@ impl EndpointSlot {
         }
         if norm_path == "/v1/workers/stream" {
             return Self::WorkersStream;
+        }
+        if norm_path == "/v1/workers/jobs/claim" {
+            return Self::Claim;
+        }
+        if norm_path.starts_with("/v1/workers/jobs/") && norm_path.ends_with("/result") {
+            return Self::Result;
         }
         if let Some(rest) = norm_path.strip_prefix("/v1/laws/") {
             let segs: Vec<&str> = rest.split('/').collect();
@@ -1267,7 +1281,28 @@ pub struct EndpointCounters {
 
 pub struct ServeMetrics {
     started_at: Instant,
-    slots: [EndpointCounters; 11],
+    slots: [EndpointCounters; 13],
+    /// SSE 연결에 슬롯을 실제로 내준 횟수 (#528 Phase 5E).
+    sse_opened_total: AtomicU64,
+    /// SSE 연결이 정상 종료·에러·핸드셰이크 실패로 정리된 횟수.
+    sse_closed_total: AtomicU64,
+    /// 동시 연결 상한 초과로 503 을 돌려준 횟수.
+    sse_rejected_total: AtomicU64,
+    /// 정리 경로가 중복 실행돼 감소가 0 아래로 내려가려 한 횟수(0 이어야 정상).
+    sse_underflows_total: AtomicU64,
+    /// 워커가 작업 lease 를 얻은 횟수.
+    worker_leases_acquired_total: AtomicU64,
+    /// 결과 보고로 lease 가 반납된 횟수.
+    worker_leases_released_total: AtomicU64,
+    jobs_claimed_total: AtomicU64,
+    jobs_completed_total: AtomicU64,
+    jobs_failed_total: AtomicU64,
+    /// 이미 종료된 작업에 다시 도착한 결과 보고(멱등 처리) 횟수.
+    jobs_result_duplicate_total: AtomicU64,
+    /// lease 없이(queued 상태에서) 도착한 결과 보고 횟수. 완료 수에 넣지 않는다.
+    jobs_result_unleased_total: AtomicU64,
+    /// lease 소유자와 다른 워커가 보고한 결과 수. lease 카운터를 건드리지 않는다.
+    jobs_result_owner_mismatch_total: AtomicU64,
 }
 
 impl Default for ServeMetrics {
@@ -1275,6 +1310,18 @@ impl Default for ServeMetrics {
         Self {
             started_at: Instant::now(),
             slots: Default::default(),
+            sse_opened_total: AtomicU64::new(0),
+            sse_closed_total: AtomicU64::new(0),
+            sse_rejected_total: AtomicU64::new(0),
+            sse_underflows_total: AtomicU64::new(0),
+            worker_leases_acquired_total: AtomicU64::new(0),
+            worker_leases_released_total: AtomicU64::new(0),
+            jobs_claimed_total: AtomicU64::new(0),
+            jobs_completed_total: AtomicU64::new(0),
+            jobs_failed_total: AtomicU64::new(0),
+            jobs_result_duplicate_total: AtomicU64::new(0),
+            jobs_result_unleased_total: AtomicU64::new(0),
+            jobs_result_owner_mismatch_total: AtomicU64::new(0),
         }
     }
 }
@@ -1375,6 +1422,305 @@ impl ServeMetrics {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PsqlPoolObs {
+    pub spawns: u64,
+    pub reuses: u64,
+    pub respawns: u64,
+    pub queries: u64,
+    pub waits: u64,
+    pub wait_timeouts: u64,
+    pub query_timeouts: u64,
+    pub session_resets: u64,
+    pub discards: u64,
+    pub wait_us_total: u64,
+    pub idle: u64,
+    pub in_use: u64,
+    pub max_size: u64,
+}
+
+/// #528 Phase 5E 통합 관측 스냅샷.
+/// `/v1/metrics/summary`(`to_json`)와 `/metrics`(`append_prometheus`)가 같은 필드를
+/// 쓰므로 두 엔드포인트의 값이 어긋나지 않는다.
+#[derive(Debug, Clone, Serialize)]
+pub struct Observability {
+    pub http_pool_size: u64,
+    pub sse_configured_max: u64,
+    pub sse_max: u64,
+    pub sse_active: u64,
+    pub sse_opened_total: u64,
+    pub sse_closed_total: u64,
+    pub sse_rejected_total: u64,
+    pub sse_underflows_total: u64,
+    pub workers_total: u64,
+    pub workers_online: u64,
+    pub workers_gpu_idle: u64,
+    pub worker_leases_active: u64,
+    pub worker_jobs_completed_reported: u64,
+    pub worker_jobs_failed_reported: u64,
+    pub jobs_queued: u64,
+    pub jobs_running: u64,
+    pub jobs_claimed_total: u64,
+    pub jobs_completed_total: u64,
+    pub jobs_failed_total: u64,
+    pub jobs_result_duplicate_total: u64,
+    pub jobs_result_unleased_total: u64,
+    pub jobs_result_owner_mismatch_total: u64,
+    pub worker_leases_acquired_total: u64,
+    pub worker_leases_released_total: u64,
+    pub plane2_mode: &'static str,
+    pub psql: PsqlPoolObs,
+    pub graph_backing_kind: &'static str,
+    pub graph_laws: u64,
+    pub graph_articles: u64,
+    pub graph_edges: u64,
+    pub graph_ext_sentinels: u64,
+    pub pack_formats: &'static [(&'static str, bool)],
+}
+
+impl Observability {
+    /// `/v1/metrics/summary.observability` 본문.
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut pack = serde_json::Map::new();
+        for (name, readable) in self.pack_formats {
+            pack.insert((*name).to_string(), json!(u8::from(*readable)));
+        }
+        json!({
+            "http": {
+                "pool_size": self.http_pool_size,
+                "sse_configured_max": self.sse_configured_max,
+                "sse_max": self.sse_max
+            },
+            "sse": {
+                "active": self.sse_active,
+                "opened_total": self.sse_opened_total,
+                "closed_total": self.sse_closed_total,
+                "rejected_total": self.sse_rejected_total,
+                "counter_underflows_total": self.sse_underflows_total
+            },
+            "workers": {
+                "total": self.workers_total,
+                "online": self.workers_online,
+                "gpu_idle": self.workers_gpu_idle,
+                "leases_active": self.worker_leases_active,
+                "jobs_completed_reported": self.worker_jobs_completed_reported,
+                "jobs_failed_reported": self.worker_jobs_failed_reported,
+                "queued_jobs": self.jobs_queued,
+                "running_jobs": self.jobs_running,
+                "jobs_claimed_total": self.jobs_claimed_total,
+                "jobs_completed_total": self.jobs_completed_total,
+                "jobs_failed_total": self.jobs_failed_total,
+                "result_duplicate_total": self.jobs_result_duplicate_total,
+                "result_unleased_total": self.jobs_result_unleased_total,
+                "result_owner_mismatch_total": self.jobs_result_owner_mismatch_total,
+                "leases_acquired_total": self.worker_leases_acquired_total,
+                "leases_released_total": self.worker_leases_released_total
+            },
+            "plane2": {
+                "mode": self.plane2_mode,
+                "psql_pool": {
+                    "spawns": self.psql.spawns,
+                    "reuses": self.psql.reuses,
+                    "respawns": self.psql.respawns,
+                    "queries": self.psql.queries,
+                    "waits": self.psql.waits,
+                    "wait_timeouts": self.psql.wait_timeouts,
+                    "query_timeouts": self.psql.query_timeouts,
+                    "session_resets": self.psql.session_resets,
+                    "discards": self.psql.discards,
+                    "wait_us_total": self.psql.wait_us_total,
+                    "idle": self.psql.idle,
+                    "in_use": self.psql.in_use,
+                    "max_size": self.psql.max_size
+                }
+            },
+            "graph": {
+                "backing": self.graph_backing_kind,
+                "laws": self.graph_laws,
+                "articles": self.graph_articles,
+                "edges": self.graph_edges,
+                "ext_sentinels": self.graph_ext_sentinels
+            },
+            "storage": {
+                "pack_format_readable": serde_json::Value::Object(pack)
+            }
+        })
+    }
+
+    /// `/metrics` Prometheus 출력에 Phase 5E/5B/5C/5D 지표를 덧붙인다.
+    pub fn append_prometheus(&self, out: &mut String) {
+        use std::fmt::Write as _;
+        let gauge = |out: &mut String, name: &str, help: &str, value: f64| {
+            let _ = writeln!(out, "# HELP {name} {help}");
+            let _ = writeln!(out, "# TYPE {name} gauge");
+            let _ = writeln!(out, "{name} {value}");
+        };
+        let counter = |out: &mut String, name: &str, help: &str, value: u64| {
+            let _ = writeln!(out, "# HELP {name} {help}");
+            let _ = writeln!(out, "# TYPE {name} counter");
+            let _ = writeln!(out, "{name} {value}");
+        };
+
+        gauge(
+            out,
+            "klaw_serve_http_pool_size",
+            "HTTP worker thread pool size serving requests.",
+            self.http_pool_size as f64,
+        );
+        gauge(
+            out,
+            "klaw_serve_sse_configured_max_connections",
+            "Configured SSE connection limit (KLAW_SSE_MAX_CLIENTS).",
+            self.sse_configured_max as f64,
+        );
+        gauge(
+            out,
+            "klaw_serve_sse_max_connections",
+            "Effective SSE connection limit after reserving part of the HTTP pool.",
+            self.sse_max as f64,
+        );
+        gauge(
+            out,
+            "klaw_serve_sse_active_connections",
+            "SSE streams currently holding a slot.",
+            self.sse_active as f64,
+        );
+        counter(
+            out,
+            "klaw_serve_sse_opened_total",
+            "SSE streams that acquired a slot.",
+            self.sse_opened_total,
+        );
+        counter(
+            out,
+            "klaw_serve_sse_closed_total",
+            "SSE streams that released their slot.",
+            self.sse_closed_total,
+        );
+        counter(
+            out,
+            "klaw_serve_sse_rejected_total",
+            "SSE connections rejected with 503 because the limit was reached.",
+            self.sse_rejected_total,
+        );
+        counter(
+            out,
+            "klaw_serve_sse_counter_underflows_total",
+            "Masked attempts to decrement the SSE counter below zero (must stay 0).",
+            self.sse_underflows_total,
+        );
+
+        gauge(out, "klaw_serve_workers_total", "Known workers.", self.workers_total as f64);
+        gauge(out, "klaw_serve_workers_online", "Workers with a fresh heartbeat.", self.workers_online as f64);
+        gauge(out, "klaw_serve_workers_gpu_idle", "Online GPU workers that are idle.", self.workers_gpu_idle as f64);
+        gauge(out, "klaw_serve_worker_leases_active", "Active job leases reported by workers.", self.worker_leases_active as f64);
+        gauge(
+            out,
+            "klaw_serve_worker_jobs_completed_reported",
+            "Completed jobs reported by workers (per-worker gauges, not monotonic).",
+            self.worker_jobs_completed_reported as f64,
+        );
+        gauge(
+            out,
+            "klaw_serve_worker_jobs_failed_reported",
+            "Failed jobs reported by workers (per-worker gauges, not monotonic).",
+            self.worker_jobs_failed_reported as f64,
+        );
+        gauge(out, "klaw_serve_jobs_queued", "Queued jobs.", self.jobs_queued as f64);
+        gauge(out, "klaw_serve_jobs_running", "Running or leased jobs.", self.jobs_running as f64);
+        counter(out, "klaw_serve_jobs_claimed_total", "Successful job claims served.", self.jobs_claimed_total);
+        counter(out, "klaw_serve_jobs_completed_total", "Result reports accepted as completed.", self.jobs_completed_total);
+        counter(out, "klaw_serve_jobs_failed_total", "Result reports accepted as failed.", self.jobs_failed_total);
+        counter(
+            out,
+            "klaw_serve_jobs_result_duplicate_total",
+            "Result reports for already finished jobs (idempotent, not counted again).",
+            self.jobs_result_duplicate_total,
+        );
+        counter(
+            out,
+            "klaw_serve_jobs_result_unleased_total",
+            "Result reports for jobs that held no lease.",
+            self.jobs_result_unleased_total,
+        );
+        counter(
+            out,
+            "klaw_serve_jobs_result_owner_mismatch_total",
+            "Result reports from a worker other than the lease owner.",
+            self.jobs_result_owner_mismatch_total,
+        );
+        counter(
+            out,
+            "klaw_serve_worker_leases_acquired_total",
+            "Leases granted by claim.",
+            self.worker_leases_acquired_total,
+        );
+        counter(
+            out,
+            "klaw_serve_worker_leases_released_total",
+            "Leases released by result reports.",
+            self.worker_leases_released_total,
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP klaw_serve_plane2_backend Active Plane 2 backend."
+        );
+        let _ = writeln!(out, "# TYPE klaw_serve_plane2_backend gauge");
+        for mode in ["psql_pool", "snapshot", "none"] {
+            let v = u8::from(mode == self.plane2_mode);
+            let _ = writeln!(out, "klaw_serve_plane2_backend{{mode=\"{mode}\"}} {v}");
+        }
+
+        counter(out, "klaw_serve_psql_pool_spawns_total", "psql pool workers spawned.", self.psql.spawns);
+        counter(out, "klaw_serve_psql_pool_reuses_total", "psql pool checkout reuses.", self.psql.reuses);
+        counter(out, "klaw_serve_psql_pool_respawns_total", "psql pool respawns after a broken pipe.", self.psql.respawns);
+        counter(out, "klaw_serve_psql_pool_queries_total", "psql pool queries executed.", self.psql.queries);
+        counter(out, "klaw_serve_psql_pool_waits_total", "psql pool acquisitions that had to wait.", self.psql.waits);
+        counter(out, "klaw_serve_psql_pool_wait_timeouts_total", "psql pool acquisitions that timed out waiting.", self.psql.wait_timeouts);
+        counter(out, "klaw_serve_psql_pool_query_timeouts_total", "psql queries that hit the query deadline.", self.psql.query_timeouts);
+        counter(out, "klaw_serve_psql_pool_session_resets_total", "psql sessions reset after a failed query.", self.psql.session_resets);
+        counter(out, "klaw_serve_psql_pool_discards_total", "psql pool workers discarded.", self.psql.discards);
+        counter(out, "klaw_serve_psql_pool_wait_microseconds_total", "Time spent waiting for a psql pool slot, in microseconds.", self.psql.wait_us_total);
+        gauge(out, "klaw_serve_psql_pool_idle", "Idle psql pool workers.", self.psql.idle as f64);
+        gauge(out, "klaw_serve_psql_pool_in_use", "Checked out psql pool workers.", self.psql.in_use as f64);
+        gauge(out, "klaw_serve_psql_pool_max_size", "psql pool size limit.", self.psql.max_size as f64);
+
+        let _ = writeln!(
+            out,
+            "# HELP klaw_serve_graph_backing_info Plane 1 graph backing kind (Phase 5B)."
+        );
+        let _ = writeln!(out, "# TYPE klaw_serve_graph_backing_info gauge");
+        let _ = writeln!(
+            out,
+            "klaw_serve_graph_backing_info{{kind=\"{}\"}} 1",
+            self.graph_backing_kind
+        );
+        gauge(out, "klaw_serve_graph_laws", "Plane 1 graph law nodes.", self.graph_laws as f64);
+        gauge(out, "klaw_serve_graph_articles", "Plane 1 graph article nodes.", self.graph_articles as f64);
+        gauge(out, "klaw_serve_graph_edges", "Plane 1 graph edges.", self.graph_edges as f64);
+        gauge(
+            out,
+            "klaw_serve_graph_ext_sentinels",
+            "Plane 1 graph external sentinels.",
+            self.graph_ext_sentinels as f64,
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP klaw_serve_store_pack_format_readable Store pack formats this build can read (1 = yes)."
+        );
+        let _ = writeln!(out, "# TYPE klaw_serve_store_pack_format_readable gauge");
+        for (name, readable) in self.pack_formats {
+            let _ = writeln!(
+                out,
+                "klaw_serve_store_pack_format_readable{{format=\"{name}\"}} {}",
+                u8::from(*readable)
+            );
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PortalWorkerNode {
     pub worker_id: String,
@@ -1392,6 +1738,9 @@ pub struct PortalWorkerNode {
     pub vram_free_mb: u64,
     pub active_leases: u64,
     pub completed_jobs: u64,
+    /// 워커가 보고한 실패 작업 수 (#528 Phase 5E).
+    #[serde(default)]
+    pub failed_jobs: u64,
     pub audit_pass_rate: f64,
     pub last_seen: f64,
     #[serde(skip_serializing, default)]
@@ -1449,6 +1798,12 @@ pub struct ServeState {
     pub workers_notify: Condvar,
     pub sse_active_clients: AtomicUsize,
     pub sse_max_clients: usize,
+    /// `serve_listener` 가 정한 실제 SSE 동시 연결 상한 (0 = 미설정, 설정값 사용).
+    pub sse_effective_max: AtomicUsize,
+    /// `serve_listener` 의 HTTP 워커 스레드 풀 크기 (0 = 아직 미설정).
+    pub http_pool_size: AtomicUsize,
+    /// Plane 1 그래프 백킹 종류 (`heap_owned` = 소유 `KlawGraph`, `heap` = `KlawGraphView`).
+    pub graph_backing_kind: &'static str,
 }
 
 impl ServeState {
@@ -1589,6 +1944,9 @@ impl ServeState {
             workers_notify: Condvar::new(),
             sse_active_clients: AtomicUsize::new(0),
             sse_max_clients,
+            sse_effective_max: AtomicUsize::new(0),
+            http_pool_size: AtomicUsize::new(0),
+            graph_backing_kind: "heap_owned",
         };
         state.law_search_index = state.build_law_search_index();
         Ok(state)
@@ -1639,6 +1997,145 @@ impl ServeState {
         })
     }
 
+    /// Phase 5E: `/v1/metrics/summary` 와 `/metrics` 가 같은 값을 노출하도록 한 곳에서 모은 스냅샷.
+    pub fn build_observability(&self) -> Observability {
+        let snap = self.build_workers_snapshot();
+        let nodes = snap["nodes"].as_array().map(|v| v.as_slice()).unwrap_or(&[]);
+        let jobs = snap["jobs"].as_array().map(|v| v.as_slice()).unwrap_or(&[]);
+
+        let mut workers_total = 0u64;
+        let mut workers_online = 0u64;
+        let mut workers_gpu_idle = 0u64;
+        let mut worker_leases_active = 0u64;
+        let mut worker_jobs_completed_reported = 0u64;
+        let mut worker_jobs_failed_reported = 0u64;
+        for n in nodes {
+            workers_total = workers_total.saturating_add(1);
+            let online = n.get("online").and_then(|v| v.as_bool()).unwrap_or(false);
+            if online {
+                workers_online = workers_online.saturating_add(1);
+            }
+            let gpu = n.get("gpu").and_then(|v| v.as_bool()).unwrap_or(false);
+            let gpu_busy = n.get("gpu_busy").and_then(|v| v.as_bool()).unwrap_or(false);
+            if online && gpu && !gpu_busy {
+                workers_gpu_idle = workers_gpu_idle.saturating_add(1);
+            }
+            worker_leases_active = worker_leases_active.saturating_add(
+                n.get("active_leases").and_then(|v| v.as_u64()).unwrap_or(0),
+            );
+            worker_jobs_completed_reported = worker_jobs_completed_reported.saturating_add(
+                n.get("completed_jobs").and_then(|v| v.as_u64()).unwrap_or(0),
+            );
+            worker_jobs_failed_reported = worker_jobs_failed_reported
+                .saturating_add(n.get("failed_jobs").and_then(|v| v.as_u64()).unwrap_or(0));
+        }
+
+        let mut jobs_queued = 0u64;
+        let mut jobs_running = 0u64;
+        for j in jobs {
+            let st = j
+                .get("status")
+                .or_else(|| j.get("state"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            match st {
+                "queued" => jobs_queued = jobs_queued.saturating_add(1),
+                "running" | "leased" => jobs_running = jobs_running.saturating_add(1),
+                _ => {}
+            }
+        }
+
+        let (plane2_mode, psql) = match &self.plane2 {
+            Some(Plane2Backend::Psql(pool)) => (
+                "psql_pool",
+                PsqlPoolObs {
+                    spawns: pool.stats.spawns.load(Ordering::Relaxed),
+                    reuses: pool.stats.reuses.load(Ordering::Relaxed),
+                    respawns: pool.stats.respawns.load(Ordering::Relaxed),
+                    queries: pool.stats.queries.load(Ordering::Relaxed),
+                    waits: pool.stats.waits.load(Ordering::Relaxed),
+                    wait_timeouts: pool.stats.wait_timeouts.load(Ordering::Relaxed),
+                    query_timeouts: pool.stats.query_timeouts.load(Ordering::Relaxed),
+                    session_resets: pool.stats.session_resets.load(Ordering::Relaxed),
+                    discards: pool.stats.discards.load(Ordering::Relaxed),
+                    wait_us_total: pool.stats.wait_us_total.load(Ordering::Relaxed),
+                    idle: pool.idle_len() as u64,
+                    in_use: pool.in_use_len() as u64,
+                    max_size: pool.max_size() as u64,
+                },
+            ),
+            Some(Plane2Backend::Snapshot(_)) => ("snapshot", PsqlPoolObs::default()),
+            None => ("none", PsqlPoolObs::default()),
+        };
+
+        Observability {
+            http_pool_size: self.http_pool_size.load(Ordering::Relaxed) as u64,
+            sse_configured_max: self.sse_max_clients as u64,
+            sse_max: self.sse_effective_max() as u64,
+            sse_active: self.sse_active_clients.load(Ordering::Acquire) as u64,
+            sse_opened_total: self.metrics.sse_opened_total.load(Ordering::Relaxed),
+            sse_closed_total: self.metrics.sse_closed_total.load(Ordering::Relaxed),
+            sse_rejected_total: self.metrics.sse_rejected_total.load(Ordering::Relaxed),
+            sse_underflows_total: self.metrics.sse_underflows_total.load(Ordering::Relaxed),
+            workers_total,
+            workers_online,
+            workers_gpu_idle,
+            worker_leases_active,
+            worker_jobs_completed_reported,
+            worker_jobs_failed_reported,
+            jobs_queued,
+            jobs_running,
+            jobs_claimed_total: self.metrics.jobs_claimed_total.load(Ordering::Relaxed),
+            jobs_completed_total: self.metrics.jobs_completed_total.load(Ordering::Relaxed),
+            jobs_failed_total: self.metrics.jobs_failed_total.load(Ordering::Relaxed),
+            jobs_result_duplicate_total: self
+                .metrics
+                .jobs_result_duplicate_total
+                .load(Ordering::Relaxed),
+            jobs_result_unleased_total: self
+                .metrics
+                .jobs_result_unleased_total
+                .load(Ordering::Relaxed),
+            jobs_result_owner_mismatch_total: self
+                .metrics
+                .jobs_result_owner_mismatch_total
+                .load(Ordering::Relaxed),
+            worker_leases_acquired_total: self
+                .metrics
+                .worker_leases_acquired_total
+                .load(Ordering::Relaxed),
+            worker_leases_released_total: self
+                .metrics
+                .worker_leases_released_total
+                .load(Ordering::Relaxed),
+            plane2_mode,
+            psql,
+            graph_backing_kind: self.graph_backing_kind,
+            graph_laws: self.graph.laws.len() as u64,
+            graph_articles: self.graph.arts.len() as u64,
+            graph_edges: self.graph.edge_count() as u64,
+            graph_ext_sentinels: self.graph.ext_sentinels.len() as u64,
+            pack_formats: klaw_store::pack::supported_pack_formats(),
+        }
+    }
+
+    /// `/metrics` Prometheus 출력. 요청 카운터 + Phase 5E 통합 관측 지표.
+    pub fn build_prometheus(&self) -> String {
+        let mut out = self.metrics.render_prometheus(self.manifest.version);
+        self.build_observability().append_prometheus(&mut out);
+        out
+    }
+
+    #[inline]
+    fn sse_effective_max(&self) -> usize {
+        let eff = self.sse_effective_max.load(Ordering::Acquire);
+        if eff == 0 {
+            self.sse_max_clients
+        } else {
+            eff
+        }
+    }
+
     pub fn build_metrics_summary(&self) -> serde_json::Value {
         let uptime_sec = (self.metrics.started_at.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
         let mut requests_total: u64 = 0;
@@ -1675,75 +2172,22 @@ impl ServeState {
             0.0
         };
 
-        let psql_pool = match &self.plane2 {
-            Some(Plane2Backend::Psql(pool)) => json!({
-                "spawns": pool.stats.spawns.load(Ordering::Relaxed),
-                "reuses": pool.stats.reuses.load(Ordering::Relaxed),
-                "respawns": pool.stats.respawns.load(Ordering::Relaxed),
-                "queries": pool.stats.queries.load(Ordering::Relaxed),
-                "waits": pool.stats.waits.load(Ordering::Relaxed),
-                "wait_timeouts": pool.stats.wait_timeouts.load(Ordering::Relaxed),
-                "query_timeouts": pool.stats.query_timeouts.load(Ordering::Relaxed),
-                "session_resets": pool.stats.session_resets.load(Ordering::Relaxed),
-                "discards": pool.stats.discards.load(Ordering::Relaxed),
-                "wait_us_total": pool.stats.wait_us_total.load(Ordering::Relaxed),
-                "idle": pool.idle_len(),
-                "in_use": pool.in_use_len(),
-                "max_size": pool.max_size()
-            }),
-            _ => json!({
-                "spawns": 0,
-                "reuses": 0,
-                "respawns": 0,
-                "queries": 0,
-                "waits": 0,
-                "wait_timeouts": 0,
-                "query_timeouts": 0,
-                "session_resets": 0,
-                "discards": 0,
-                "wait_us_total": 0,
-                "idle": 0,
-                "in_use": 0,
-                "max_size": 0
-            }),
-        };
-
-        let snap = self.build_workers_snapshot();
-        let nodes = snap["nodes"].as_array().map(|v| v.as_slice()).unwrap_or(&[]);
-        let jobs = snap["jobs"].as_array().map(|v| v.as_slice()).unwrap_or(&[]);
-        let total_workers = nodes.len();
-        let online_workers = nodes
-            .iter()
-            .filter(|n| n.get("online").and_then(|v| v.as_bool()).unwrap_or(false))
-            .count();
-        let gpu_idle_workers = nodes
-            .iter()
-            .filter(|n| {
-                n.get("online").and_then(|v| v.as_bool()).unwrap_or(false)
-                    && n.get("gpu").and_then(|v| v.as_bool()).unwrap_or(false)
-                    && !n.get("gpu_busy").and_then(|v| v.as_bool()).unwrap_or(false)
-            })
-            .count();
-        let queued_jobs = jobs
-            .iter()
-            .filter(|j| {
-                j.get("status")
-                    .or_else(|| j.get("state"))
-                    .and_then(|v| v.as_str())
-                    == Some("queued")
-            })
-            .count();
-        let running_jobs = jobs
-            .iter()
-            .filter(|j| {
-                let st = j
-                    .get("status")
-                    .or_else(|| j.get("state"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                st == "running" || st == "leased"
-            })
-            .count();
+        let obs = self.build_observability();
+        let psql_pool = json!({
+            "spawns": obs.psql.spawns,
+            "reuses": obs.psql.reuses,
+            "respawns": obs.psql.respawns,
+            "queries": obs.psql.queries,
+            "waits": obs.psql.waits,
+            "wait_timeouts": obs.psql.wait_timeouts,
+            "query_timeouts": obs.psql.query_timeouts,
+            "session_resets": obs.psql.session_resets,
+            "discards": obs.psql.discards,
+            "wait_us_total": obs.psql.wait_us_total,
+            "idle": obs.psql.idle,
+            "in_use": obs.psql.in_use,
+            "max_size": obs.psql.max_size
+        });
 
         json!({
             "uptime_sec": uptime_sec,
@@ -1754,12 +2198,16 @@ impl ServeState {
             "endpoints": endpoints,
             "psql_pool": psql_pool,
             "workers": {
-                "total": total_workers,
-                "online": online_workers,
-                "gpu_idle": gpu_idle_workers,
-                "queued_jobs": queued_jobs,
-                "running_jobs": running_jobs
-            }
+                "total": obs.workers_total,
+                "online": obs.workers_online,
+                "gpu_idle": obs.workers_gpu_idle,
+                "queued_jobs": obs.jobs_queued,
+                "running_jobs": obs.jobs_running,
+                "leases_active": obs.worker_leases_active,
+                "completed_jobs_reported": obs.worker_jobs_completed_reported,
+                "failed_jobs_reported": obs.worker_jobs_failed_reported
+            },
+            "observability": obs.to_json()
         })
     }
 
@@ -2307,9 +2755,17 @@ fn handle_request_inner(
             drop(jobs);
 
             if let Some(job) = claimed {
+                state
+                    .metrics
+                    .jobs_claimed_total
+                    .fetch_add(1, Ordering::Relaxed);
                 let mut workers = state.portal_workers.write().unwrap();
                 if let Some(node) = workers.get_mut(&worker_id) {
                     node.active_leases = node.active_leases.saturating_add(1);
+                    state
+                        .metrics
+                        .worker_leases_acquired_total
+                        .fetch_add(1, Ordering::Relaxed);
                 }
                 drop(workers);
                 state.notify_workers_changed();
@@ -2368,26 +2824,43 @@ fn handle_request_inner(
                 let mut jobs = state.portal_jobs.write().unwrap();
                 let now = chrono_like_now();
                 let mut updated_job: Option<serde_json::Value> = None;
-                let mut resolved_worker_id: Option<String> = None;
+                let mut prev_status = String::new();
+                let mut lease_owner: Option<String> = None;
+                let mut duplicate = false;
                 for j in jobs.iter_mut() {
                     if j.get("job_id").and_then(|v| v.as_str()) == Some(job_id) {
                         if let Some(obj) = j.as_object_mut() {
-                            resolved_worker_id = req_worker_id.clone().or_else(|| {
-                                obj.get("worker")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::to_string)
-                            });
-                            obj.insert("state".into(), json!(status_str));
-                            obj.insert("status".into(), json!(status_str));
-                            obj.insert("updated_at".into(), json!(now));
-                            if let Some(ref wid) = resolved_worker_id {
-                                obj.insert("worker".into(), json!(wid));
-                            }
-                            if let Some(ref s) = summary {
-                                obj.insert("summary".into(), json!(s));
-                            }
-                            if let Some(d) = duration_ms {
-                                obj.insert("duration_ms".into(), json!(d));
+                            prev_status = obj
+                                .get("status")
+                                .or_else(|| obj.get("state"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            lease_owner = obj
+                                .get("worker")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            // 이미 끝난 작업(멱등 재보고)은 상태·메타데이터를 건드리지 않는다.
+                            duplicate = matches!(
+                                prev_status.as_str(),
+                                "completed" | "failed" | "cancelled"
+                            );
+                            if !duplicate {
+                                obj.insert("state".into(), json!(status_str));
+                                obj.insert("status".into(), json!(status_str));
+                                obj.insert("updated_at".into(), json!(now));
+                                let reporter = req_worker_id
+                                    .clone()
+                                    .or_else(|| lease_owner.clone());
+                                if let Some(ref wid) = reporter {
+                                    obj.insert("worker".into(), json!(wid));
+                                }
+                                if let Some(ref s) = summary {
+                                    obj.insert("summary".into(), json!(s));
+                                }
+                                if let Some(d) = duration_ms {
+                                    obj.insert("duration_ms".into(), json!(d));
+                                }
                             }
                         }
                         updated_job = Some(j.clone());
@@ -2400,12 +2873,70 @@ fn handle_request_inner(
                     return HttpResponse::err(404, "not_found", format!("작업을 찾을 수 없음: {job_id}"));
                 };
 
-                if let Some(wid) = resolved_worker_id {
-                    let mut workers = state.portal_workers.write().unwrap();
-                    if let Some(node) = workers.get_mut(&wid) {
-                        node.active_leases = node.active_leases.saturating_sub(1);
-                        node.completed_jobs = node.completed_jobs.saturating_add(1);
+                if duplicate {
+                    state
+                        .metrics
+                        .jobs_result_duplicate_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    return HttpResponse::json(
+                        200,
+                        &json!({ "ok": true, "idempotent": true, "job": job }),
+                    );
+                }
+
+                // lease 회계: 이전 상태가 running/leased 이고 보고 워커가 lease 소유자와
+                // 같을 때만 반납한다. 아니면 완료·lease 카운터를 부풀리지 않고 따로 센다.
+                let was_leased = matches!(prev_status.as_str(), "running" | "leased");
+                let owner_matches = match (&lease_owner, &req_worker_id) {
+                    (Some(l), Some(r)) => l == r,
+                    (Some(_), None) => true,
+                    _ => false,
+                };
+                if !was_leased {
+                    state
+                        .metrics
+                        .jobs_result_unleased_total
+                        .fetch_add(1, Ordering::Relaxed);
+                } else if !owner_matches {
+                    state
+                        .metrics
+                        .jobs_result_owner_mismatch_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                if status_str == "completed" {
+                    state
+                        .metrics
+                        .jobs_completed_total
+                        .fetch_add(1, Ordering::Relaxed);
+                } else {
+                    state
+                        .metrics
+                        .jobs_failed_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+
+                let mut lease_released = false;
+                if was_leased && owner_matches {
+                    let wid = lease_owner.clone().or_else(|| req_worker_id.clone());
+                    if let Some(wid) = wid {
+                        let mut workers = state.portal_workers.write().unwrap();
+                        if let Some(node) = workers.get_mut(&wid) {
+                            node.active_leases = node.active_leases.saturating_sub(1);
+                            if status_str == "completed" {
+                                node.completed_jobs = node.completed_jobs.saturating_add(1);
+                            } else {
+                                node.failed_jobs = node.failed_jobs.saturating_add(1);
+                            }
+                            lease_released = true;
+                        }
+                        drop(workers);
                     }
+                }
+                if lease_released {
+                    state
+                        .metrics
+                        .worker_leases_released_total
+                        .fetch_add(1, Ordering::Relaxed);
                 }
                 state.notify_workers_changed();
                 return HttpResponse::json(200, &json!({ "ok": true, "job": job }));
@@ -2462,9 +2993,9 @@ fn handle_request_inner(
             let active_leases = payload
                 .get("active_leases")
                 .or_else(|| payload.get("leases"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let completed_jobs = payload.get("completed_jobs").and_then(|v| v.as_u64()).unwrap_or(0);
+                .and_then(|v| v.as_u64());
+            let completed_jobs = payload.get("completed_jobs").and_then(|v| v.as_u64());
+            let failed_jobs = payload.get("failed_jobs").and_then(|v| v.as_u64());
             let audit_pass_rate = payload.get("audit_pass_rate").and_then(|v| v.as_f64()).unwrap_or(100.0);
             let online = payload.get("online").and_then(|v| v.as_bool()).unwrap_or(true);
             let now_secs = now_unix_secs_f64();
@@ -2478,6 +3009,24 @@ fn handle_request_inner(
                     metrics.determinism_failures = fails;
                 }
             }
+
+            // 필드를 생략한 heartbeat 가 서버가 쌓은 lease·실행 카운터를 0 으로 되돌리지 않게
+            // 이전 노드 값을 이어받는다 (#528 Phase 5E).
+            let (active_leases, completed_jobs, failed_jobs) = {
+                let workers = state.portal_workers.read().unwrap_or_else(|e| e.into_inner());
+                let existing = workers.get(&worker_id);
+                (
+                    active_leases
+                        .or_else(|| existing.map(|n| n.active_leases))
+                        .unwrap_or(0),
+                    completed_jobs
+                        .or_else(|| existing.map(|n| n.completed_jobs))
+                        .unwrap_or(0),
+                    failed_jobs
+                        .or_else(|| existing.map(|n| n.failed_jobs))
+                        .unwrap_or(0),
+                )
+            };
 
             let node = PortalWorkerNode {
                 worker_id: worker_id.clone(),
@@ -2493,6 +3042,7 @@ fn handle_request_inner(
                 vram_free_mb,
                 active_leases,
                 completed_jobs,
+                failed_jobs,
                 audit_pass_rate,
                 last_seen: now_secs,
                 last_seen_secs: now_secs,
@@ -2613,10 +3163,7 @@ fn handle_request_inner(
         return HttpResponse {
             status: 200,
             content_type: "text/plain; version=0.0.4; charset=utf-8",
-            body: state
-                .metrics
-                .render_prometheus(state.manifest.version)
-                .into_bytes(),
+            body: state.build_prometheus().into_bytes(),
             etag: None,
         };
     }
@@ -3130,16 +3677,40 @@ fn handle_connection(
     }
 }
 
-struct SseClientGuard<'a>(&'a AtomicUsize);
+struct SseClientGuard<'a> {
+    active: &'a AtomicUsize,
+    metrics: &'a ServeMetrics,
+}
 
 impl Drop for SseClientGuard<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        // 음수로 내려가는 경로를 막는다. 감소가 성공한 경우에만 closed 를 센다.
+        let mut cur = self.active.load(Ordering::Acquire);
+        loop {
+            if cur == 0 {
+                self.metrics
+                    .sse_underflows_total
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            match self.active.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.metrics.sse_closed_total.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
     }
 }
 
 fn try_acquire_sse_slot(state: &ServeState) -> Option<SseClientGuard<'_>> {
-    let max_clients = state.sse_max_clients;
+    let max_clients = state.sse_effective_max();
     let mut cur = state.sse_active_clients.load(Ordering::Acquire);
     loop {
         if cur >= max_clients {
@@ -3151,7 +3722,16 @@ fn try_acquire_sse_slot(state: &ServeState) -> Option<SseClientGuard<'_>> {
             Ordering::AcqRel,
             Ordering::Acquire,
         ) {
-            Ok(_) => return Some(SseClientGuard(&state.sse_active_clients)),
+            Ok(_) => {
+                state
+                    .metrics
+                    .sse_opened_total
+                    .fetch_add(1, Ordering::Relaxed);
+                return Some(SseClientGuard {
+                    active: &state.sse_active_clients,
+                    metrics: &state.metrics,
+                });
+            }
             Err(actual) => cur = actual,
         }
     }
@@ -3164,10 +3744,14 @@ fn handle_sse_workers_stream(
 ) {
     let started = Instant::now();
     let Some(_guard) = try_acquire_sse_slot(state) else {
+        state
+            .metrics
+            .sse_rejected_total
+            .fetch_add(1, Ordering::Relaxed);
         let resp = HttpResponse::err(
             503,
             "sse_max_clients",
-            format!("SSE 최대 동시 연결 수({}) 초과", state.sse_max_clients),
+            format!("SSE 최대 동시 연결 수({}) 초과", state.sse_effective_max()),
         );
         state
             .metrics
@@ -3185,8 +3769,9 @@ fn handle_sse_workers_stream(
         return;
     };
 
-    // Exempt SSE stream from 5s HTTP keep-alive idle timeout.
-    let _ = stream.set_read_timeout(None);
+    // Exempt SSE stream from 5s HTTP keep-alive idle timeout. 읽기 타임아웃은 클라이언트
+    // 끊김을 0.5s 주기로 감지하기 위한 `peek` 프로브에만 쓴다.
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
     let sse_header = "HTTP/1.1 200 OK\r\n\
@@ -3240,6 +3825,18 @@ fn handle_sse_workers_stream(
             break;
         }
 
+        // 클라이언트가 끊겼는지 바로 확인한다. 다음 ping(15s) 까지 슬롯을 잡고 있으면
+        // 짧은 재접속 반복에서 연결 상한이 거짓으로 소진된다 (#528 Phase 5E 누수 방지).
+        let mut probe = [0u8; 1];
+        match stream.peek(&mut probe) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(_) => break,
+        }
+
         if let Some(rev) = next_rev {
             last_rev = rev;
             let payload = state.build_workers_snapshot().to_string();
@@ -3257,16 +3854,39 @@ fn handle_sse_workers_stream(
     }
 }
 
+/// HTTP 워커 스레드 풀 크기. `KLAW_HTTP_POOL_SIZE`(2..256) 우선, 기본은 가용 코어 4..32.
+fn resolve_http_pool_size() -> usize {
+    std::env::var("KLAW_HTTP_POOL_SIZE")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|v| *v >= 2)
+        .map(|v| v.min(256))
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(4, 32)
+        })
+}
+
+/// SSE 동시 연결 상한. SSE 스트림 하나가 접속 유지 동안 워커 스레드 하나를 점유하므로
+/// 설정값(`KLAW_SSE_MAX_CLIENTS`)과 풀 크기의 절반 중 작은 값을 쓴다. 그래야 SSE 만으로
+/// 일반 API 응답 스레드가 고갈되어 전체 요청이 기아 상태가 되는 경로가 없다.
+fn resolve_sse_effective_max(configured: usize, pool_size: usize) -> usize {
+    let pool_bound = (pool_size / 2).max(1);
+    configured.clamp(1, pool_bound)
+}
+
 /// 지정된 `TcpListener` 위에서 유한 워커 스레드 풀 + HTTP/1.1 Keep-Alive 서버 루프를 실행한다.
 pub fn serve_listener(
     listener: TcpListener,
     state: Arc<ServeState>,
     stop: Option<Arc<AtomicBool>>,
 ) -> Result<(), String> {
-    let pool_size = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(4, 32);
+    let pool_size = resolve_http_pool_size();
+    let sse_cap = resolve_sse_effective_max(state.sse_max_clients, pool_size);
+    state.http_pool_size.store(pool_size, Ordering::Release);
+    state.sse_effective_max.store(sse_cap, Ordering::Release);
     let (tx, rx) = mpsc::sync_channel::<std::net::TcpStream>(pool_size * 16);
     let rx = Arc::new(Mutex::new(rx));
 
@@ -3451,6 +4071,7 @@ fn load_coordinator_state_into(
                     vram_free_mb: w.get("vram_free_mb").and_then(|v| v.as_u64()).unwrap_or(0),
                     active_leases: leased_by.get(alias).copied().unwrap_or(0),
                     completed_jobs: completed_by.get(alias).copied().unwrap_or(0),
+                    failed_jobs: 0,
                     audit_pass_rate: 100.0,
                     last_seen,
                     last_seen_secs: last_seen,
@@ -3488,6 +4109,7 @@ fn load_coordinator_state_into(
                     vram_free_mb: w.get("vram_free_mb").and_then(|v| v.as_u64()).unwrap_or(0),
                     active_leases: w.get("leases").and_then(|v| v.as_u64()).unwrap_or(0),
                     completed_jobs: 0,
+                    failed_jobs: 0,
                     audit_pass_rate: 100.0,
                     last_seen,
                     last_seen_secs: last_seen,
@@ -4452,8 +5074,13 @@ done
         assert_eq!(pool.in_use_len(), 0);
 
         // 타임아웃 워커는 폐기되고 다음 질의가 새 워커를 스폰해 재연결한다.
+        // 이 단계의 검증 대상은 데드라인 준수가 아니라 폐기 뒤 재연결이므로, 새 프로세스
+        // 기동 비용이 150ms 데드라인에 섞이는지를 보지 않도록 넉넉한 한도를 준다.
         let lines = pool
-            .run_json_lines("SELECT row_to_json(t) FROM (SELECT * FROM law_version) t;")
+            .run_json_lines_with_timeout(
+                "SELECT row_to_json(t) FROM (SELECT * FROM law_version) t;",
+                Duration::from_secs(5),
+            )
             .unwrap();
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("law:2001"), "{lines:?}");
@@ -5261,5 +5888,679 @@ done
         assert!(parsed.iter().any(|v| v.law_id == first.law_id));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // ---------------------------------------------------------------
+    // #528 Phase 5E: 통합 검증(동시성·부하)과 관측 일관성
+    // ---------------------------------------------------------------
+
+    /// Prometheus 본문을 `지표 이름(라벨 포함) -> 값` 으로 루다.
+    fn prometheus_values(text: &str) -> BTreeMap<String, f64> {
+        let mut out = BTreeMap::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = line.rsplit_once(' ') {
+                if let Ok(f) = v.trim().parse::<f64>() {
+                    out.insert(k.to_string(), f);
+                }
+            }
+        }
+        out
+    }
+
+    fn wait_until(mut cond: impl FnMut() -> bool, deadline: Duration) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < deadline {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cond()
+    }
+
+    fn load_state_with_snapshot(root: &Path, sse_max_clients: usize) -> Arc<ServeState> {
+        let (store_dir, snap) = build_fixture_store_and_plane2(root);
+        let mut st = ServeState::load(&store_dir, Some(Plane2Backend::Snapshot(snap)), None).unwrap();
+        st.sse_max_clients = sse_max_clients;
+        Arc::new(st)
+    }
+
+    fn spawn_server(st: &Arc<ServeState>) -> (std::net::SocketAddr, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let st_srv = Arc::clone(st);
+        let stop_srv = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let _ = serve_listener(listener, st_srv, Some(stop_srv));
+        });
+        (addr, stop, handle)
+    }
+
+    fn stop_server(addr: std::net::SocketAddr, stop: &Arc<AtomicBool>, handle: std::thread::JoinHandle<()>) {
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = handle.join();
+    }
+
+    /// SSE 스트림을 열고 첫 프레임까지 받은 뒤 핸들을 돌려준다.
+    fn open_sse(addr: std::net::SocketAddr, expect_ok: bool) -> (TcpStream, Option<BufReader<TcpStream>>) {
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        c.write_all(b"GET /v1/workers/stream HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        c.flush().unwrap();
+        let mut reader = BufReader::new(c.try_clone().unwrap());
+        let mut status = String::new();
+        reader.read_line(&mut status).unwrap();
+        if expect_ok {
+            assert!(status.contains("200 OK"), "status={status}");
+        } else {
+            assert!(status.contains("503"), "status={status}");
+            return (c, None);
+        }
+        // 헤더 블록 + 초기 프레임을 읽어 핸드셰이크를 끝낸다.
+        let mut blank = 0;
+        while blank < 2 {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).unwrap();
+            if n == 0 {
+                break;
+            }
+            if line == "\n" || line == "\r\n" {
+                blank += 1;
+            }
+        }
+        (c, Some(reader))
+    }
+
+    #[test]
+    fn observability_summary_and_prometheus_report_same_5b_5c_5d_values() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_serve_obs_{}_{}",
+            std::process::id(),
+            now_unix_secs_f64().to_bits()
+        ));
+        let _cleanup = TempCleanup(dir.clone());
+        let (store_dir, snap) = build_fixture_store_and_plane2(&dir);
+        let st = ServeState::load(&store_dir, Some(Plane2Backend::Snapshot(snap)), None).unwrap();
+
+        // 알려진 상태를 하나씩 만든다: SSE 1건 열기, 작업 1건 적재, 워커 1개 heartbeat.
+        let sse_guard = try_acquire_sse_slot(&st);
+        assert!(sse_guard.is_some());
+        assert_eq!(
+            handle_request_with_body(
+                &st,
+                "POST",
+                "/v1/workers/heartbeat",
+                br#"{"worker_id":"obs-01","gpu":true,"vram_free_mb":2048,"completed_jobs":3}"#
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            handle_request_with_body(
+                &st,
+                "POST",
+                "/v1/workers/jobs",
+                br#"{"kind":"gpu_earley_batch","shard_id":"s1","req_vram_mb":512}"#
+            )
+            .status,
+            201
+        );
+
+        let summary: serde_json::Value =
+            serde_json::from_slice(&handle_request(&st, "GET", "/v1/metrics/summary").body).unwrap();
+        let prom = st.build_prometheus();
+        let p = prometheus_values(&prom);
+        let ob = &summary["observability"];
+
+        let as_f = |v: &serde_json::Value| v.as_u64().expect("u64") as f64;
+        let pairs: Vec<(&str, f64)> = vec![
+            ("klaw_serve_http_pool_size", as_f(&ob["http"]["pool_size"])),
+            ("klaw_serve_sse_configured_max_connections", as_f(&ob["http"]["sse_configured_max"])),
+            ("klaw_serve_sse_max_connections", as_f(&ob["http"]["sse_max"])),
+            ("klaw_serve_sse_active_connections", as_f(&ob["sse"]["active"])),
+            ("klaw_serve_sse_opened_total", as_f(&ob["sse"]["opened_total"])),
+            ("klaw_serve_sse_closed_total", as_f(&ob["sse"]["closed_total"])),
+            ("klaw_serve_sse_rejected_total", as_f(&ob["sse"]["rejected_total"])),
+            ("klaw_serve_sse_counter_underflows_total", as_f(&ob["sse"]["counter_underflows_total"])),
+            ("klaw_serve_workers_total", as_f(&ob["workers"]["total"])),
+            ("klaw_serve_workers_online", as_f(&ob["workers"]["online"])),
+            ("klaw_serve_workers_gpu_idle", as_f(&ob["workers"]["gpu_idle"])),
+            ("klaw_serve_worker_leases_active", as_f(&ob["workers"]["leases_active"])),
+            ("klaw_serve_worker_jobs_completed_reported", as_f(&ob["workers"]["jobs_completed_reported"])),
+            ("klaw_serve_worker_jobs_failed_reported", as_f(&ob["workers"]["jobs_failed_reported"])),
+            ("klaw_serve_jobs_queued", as_f(&ob["workers"]["queued_jobs"])),
+            ("klaw_serve_jobs_running", as_f(&ob["workers"]["running_jobs"])),
+            ("klaw_serve_jobs_claimed_total", as_f(&ob["workers"]["jobs_claimed_total"])),
+            ("klaw_serve_jobs_completed_total", as_f(&ob["workers"]["jobs_completed_total"])),
+            ("klaw_serve_jobs_failed_total", as_f(&ob["workers"]["jobs_failed_total"])),
+            ("klaw_serve_jobs_result_duplicate_total", as_f(&ob["workers"]["result_duplicate_total"])),
+            ("klaw_serve_jobs_result_unleased_total", as_f(&ob["workers"]["result_unleased_total"])),
+            ("klaw_serve_jobs_result_owner_mismatch_total", as_f(&ob["workers"]["result_owner_mismatch_total"])),
+            ("klaw_serve_worker_leases_acquired_total", as_f(&ob["workers"]["leases_acquired_total"])),
+            ("klaw_serve_worker_leases_released_total", as_f(&ob["workers"]["leases_released_total"])),
+            ("klaw_serve_psql_pool_spawns_total", as_f(&ob["plane2"]["psql_pool"]["spawns"])),
+            ("klaw_serve_psql_pool_waits_total", as_f(&ob["plane2"]["psql_pool"]["waits"])),
+            ("klaw_serve_psql_pool_wait_microseconds_total", as_f(&ob["plane2"]["psql_pool"]["wait_us_total"])),
+            ("klaw_serve_psql_pool_max_size", as_f(&ob["plane2"]["psql_pool"]["max_size"])),
+            ("klaw_serve_graph_laws", as_f(&ob["graph"]["laws"])),
+            ("klaw_serve_graph_articles", as_f(&ob["graph"]["articles"])),
+            ("klaw_serve_graph_edges", as_f(&ob["graph"]["edges"])),
+            ("klaw_serve_graph_ext_sentinels", as_f(&ob["graph"]["ext_sentinels"])),
+        ];
+        for (metric, expected) in pairs {
+            let got = *p
+                .get(metric)
+                .unwrap_or_else(|| panic!("prometheus 에 {metric} 없음"));
+            assert_eq!(got, expected, "{metric} 에서 summary 와 /metrics 값이 다름");
+        }
+
+        // 5E: SSE 1건이 열려 있고 summary 의 active 와 일치한다.
+        assert_eq!(ob["sse"]["active"], 1);
+        assert_eq!(ob["sse"]["opened_total"], 1);
+        assert_eq!(p["klaw_serve_sse_active_connections"], 1.0);
+
+        // 5B: 그래프 백킹 종류가 라벨로 노출된다.
+        assert_eq!(ob["graph"]["backing"], "heap_owned");
+        assert!(prom.contains("klaw_serve_graph_backing_info{kind=\"heap_owned\"} 1"));
+
+        // 5C: 이중 읽기 상태(v1 만 읽기 가능)가 두 엔드포인트에 같은 값으로 나온다.
+        for (name, readable) in klaw_store::pack::supported_pack_formats() {
+            let key = format!("klaw_serve_store_pack_format_readable{{format=\"{name}\"}}");
+            assert_eq!(
+                p.get(&key).copied(),
+                Some(f64::from(u8::from(*readable))),
+                "{key} 누락 또는 값 불일치"
+            );
+            assert_eq!(
+                ob["storage"]["pack_format_readable"][*name].as_u64(),
+                Some(u64::from(u8::from(*readable)))
+            );
+        }
+        assert_eq!(
+            ob["storage"]["pack_format_readable"]["v2_zstd"].as_u64(),
+            Some(0),
+            "v2(zstd) 는 이중 읽기 전까지 읽기 불가로 노출돼야 한다"
+        );
+
+        // 5D: Plane 2 백엔드 모드와 psql_pool 블록이 summary 와 /metrics 에서 일치한다.
+        assert_eq!(ob["plane2"]["mode"], "snapshot");
+        assert_eq!(p["klaw_serve_plane2_backend{mode=\"snapshot\"}"], 1.0);
+        assert_eq!(p["klaw_serve_plane2_backend{mode=\"psql_pool\"}"], 0.0);
+        for key in [
+            "spawns",
+            "reuses",
+            "respawns",
+            "queries",
+            "waits",
+            "wait_timeouts",
+            "query_timeouts",
+            "session_resets",
+            "discards",
+            "wait_us_total",
+            "idle",
+            "in_use",
+            "max_size",
+        ] {
+            assert_eq!(
+                summary["psql_pool"][key], ob["plane2"]["psql_pool"][key],
+                "psql_pool.{key} 가 summary 두 위치에서 다름"
+            );
+        }
+        for (old_key, new_key) in [
+            ("total", "total"),
+            ("online", "online"),
+            ("gpu_idle", "gpu_idle"),
+            ("queued_jobs", "queued_jobs"),
+            ("running_jobs", "running_jobs"),
+        ] {
+            assert_eq!(
+                summary["workers"][old_key], ob["workers"][new_key],
+                "workers.{old_key} 가 summary 두 위치에서 다름"
+            );
+        }
+    }
+
+    #[test]
+    fn sse_slots_are_recycled_after_disconnect_and_never_go_negative() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_serve_sse_recycle_{}_{}",
+            std::process::id(),
+            now_unix_secs_f64().to_bits()
+        ));
+        let _cleanup = TempCleanup(dir.clone());
+        let st = load_state_with_snapshot(&dir, 4);
+        let (addr, stop, handle) = spawn_server(&st);
+
+        const ROUNDS: u64 = 5;
+        for round in 0..ROUNDS {
+            let (client, reader) = open_sse(addr, true);
+            assert!(wait_until(
+                || st.sse_active_clients.load(Ordering::Acquire) == 1,
+                Duration::from_secs(3)
+            ));
+            drop(reader);
+            drop(client);
+            assert!(
+                wait_until(
+                    || st.sse_active_clients.load(Ordering::Acquire) == 0,
+                    Duration::from_secs(3)
+                ),
+                "{round}회차: 끊긴 SSE 슬롯이 반납되지 않음 (active={})",
+                st.sse_active_clients.load(Ordering::Acquire)
+            );
+        }
+
+        stop_server(addr, &stop, handle);
+        assert_eq!(st.metrics.sse_opened_total.load(Ordering::Relaxed), ROUNDS);
+        assert_eq!(st.metrics.sse_closed_total.load(Ordering::Relaxed), ROUNDS);
+        assert_eq!(
+            st.metrics.sse_underflows_total.load(Ordering::Relaxed),
+            0,
+            "SSE 정리 경로가 카운터를 음수로 내리려 했다"
+        );
+        assert_eq!(st.sse_active_clients.load(Ordering::Acquire), 0);
+        // 열림/닫힘 카운터가 active 와 회계상 맞는다.
+        assert_eq!(
+            st.metrics.sse_opened_total.load(Ordering::Relaxed)
+                - st.metrics.sse_closed_total.load(Ordering::Relaxed),
+            st.sse_active_clients.load(Ordering::Acquire) as u64
+        );
+        let ob = st.build_observability();
+        assert_eq!(ob.sse_active, 0);
+        assert_eq!(ob.sse_underflows_total, 0);
+    }
+
+    #[test]
+    fn sse_cap_leaves_half_the_http_pool_for_api_requests() {
+        // 순수 계산: 설정값이 풀보다 커도 풀의 절반을 넘지 않는다.
+        assert_eq!(resolve_sse_effective_max(64, 16), 8);
+        assert_eq!(resolve_sse_effective_max(64, 4), 2);
+        assert_eq!(resolve_sse_effective_max(1, 64), 1);
+        assert_eq!(resolve_sse_effective_max(0, 8), 1);
+
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_serve_sse_pool_{}_{}",
+            std::process::id(),
+            now_unix_secs_f64().to_bits()
+        ));
+        let _cleanup = TempCleanup(dir.clone());
+        // 설정 상한을 크게 두어도 풀 크기 기준으로 깎이는지 본다.
+        let st = load_state_with_snapshot(&dir, 64);
+        let (addr, stop, handle) = spawn_server(&st);
+
+        let pool = {
+            assert!(wait_until(
+                || st.http_pool_size.load(Ordering::Acquire) > 0,
+                Duration::from_secs(3)
+            ));
+            st.http_pool_size.load(Ordering::Acquire)
+        };
+        let cap = st.sse_effective_max();
+        assert!(pool >= 2, "pool={pool}");
+        assert_eq!(cap, resolve_sse_effective_max(64, pool));
+        assert!(cap <= (pool / 2).max(1), "cap={cap} pool={pool}");
+
+        // 상한까지 SSE 를 열고, 그 다음 연결은 503 으로 거절된다.
+        let mut held = Vec::new();
+        for _ in 0..cap {
+            held.push(open_sse(addr, true));
+            assert!(wait_until(
+                || st.sse_active_clients.load(Ordering::Acquire) >= 1,
+                Duration::from_secs(3)
+            ));
+        }
+        assert_eq!(st.sse_active_clients.load(Ordering::Acquire), cap);
+        let (rejected_client, _) = open_sse(addr, false);
+        drop(rejected_client);
+        assert_eq!(st.metrics.sse_rejected_total.load(Ordering::Relaxed), 1);
+
+        // SSE 가 풀의 절반을 점유한 상태에서도 일반 API 는 계속 응답해야 한다.
+        for _ in 0..4 {
+            let started = Instant::now();
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            c.write_all(b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            c.flush().unwrap();
+            let mut reader = BufReader::new(c);
+            let (hdr, _body) = read_http_response(&mut reader).unwrap();
+            assert!(hdr.contains("200 OK"), "hdr={hdr}");
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "SSE 점유 중 API 응답이 {:?} 걸렸다",
+                started.elapsed()
+            );
+        }
+
+        drop(held);
+        assert!(wait_until(
+            || st.sse_active_clients.load(Ordering::Acquire) == 0,
+            Duration::from_secs(5)
+        ));
+        stop_server(addr, &stop, handle);
+    }
+
+    #[test]
+    fn concurrent_claim_hands_each_job_to_exactly_one_worker() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_serve_claim_race_{}_{}",
+            std::process::id(),
+            now_unix_secs_f64().to_bits()
+        ));
+        let _cleanup = TempCleanup(dir.clone());
+        let st = load_state_with_snapshot(&dir, 4);
+
+        const JOBS: usize = 24;
+        for i in 0..JOBS {
+            let body = format!(
+                "{{\"kind\":\"gpu_earley_batch\",\"shard_id\":\"race-{i}\",\"req_vram_mb\":256}}"
+            );
+            assert_eq!(
+                handle_request_with_body(&st, "POST", "/v1/workers/jobs", body.as_bytes()).status,
+                201
+            );
+        }
+
+        // 워커 4명이 동시에 claim 을 돌린다.
+        let workers = ["race-w0", "race-w1", "race-w2", "race-w3"];
+        for w in workers {
+            let body = format!("{{\"worker_id\":\"{w}\",\"vram_free_mb\":4096}}");
+            assert_eq!(
+                handle_request_with_body(&st, "POST", "/v1/workers/heartbeat", body.as_bytes())
+                    .status,
+                200
+            );
+        }
+
+        let mut handles = Vec::new();
+        for w in workers {
+            let st_c = Arc::clone(&st);
+            handles.push(std::thread::spawn(move || {
+                let mut got: Vec<String> = Vec::new();
+                let body = format!("{{\"worker_id\":\"{w}\",\"vram_free_mb\":4096}}");
+                for _ in 0..(JOBS + 4) {
+                    let r = handle_request_with_body(
+                        &st_c,
+                        "POST",
+                        "/v1/workers/jobs/claim",
+                        body.as_bytes(),
+                    );
+                    assert_eq!(r.status, 200);
+                    let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+                    match v["job"]["job_id"].as_str() {
+                        Some(id) => got.push(id.to_string()),
+                        None => break,
+                    }
+                }
+                got
+            }));
+        }
+
+        let mut all: Vec<String> = Vec::new();
+        for h in handles {
+            all.extend(h.join().unwrap());
+        }
+        assert_eq!(all.len(), JOBS, "claim 총 수가 적재 수와 다름: {all:?}");
+        let mut uniq = all.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), JOBS, "같은 작업이 두 워커에게 중복 배정됨");
+
+        // 회계: 서버 카운터와 워커별 lease 합이 맞는다.
+        assert_eq!(st.metrics.jobs_claimed_total.load(Ordering::Relaxed), JOBS as u64);
+        assert_eq!(
+            st.metrics.worker_leases_acquired_total.load(Ordering::Relaxed),
+            JOBS as u64
+        );
+        let ob = st.build_observability();
+        assert_eq!(ob.worker_leases_active, JOBS as u64);
+        assert_eq!(ob.jobs_running, JOBS as u64);
+        assert_eq!(ob.jobs_queued, 0);
+    }
+
+    #[test]
+    fn duplicate_and_unleased_results_do_not_double_count_jobs() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_serve_result_idem_{}_{}",
+            std::process::id(),
+            now_unix_secs_f64().to_bits()
+        ));
+        let _cleanup = TempCleanup(dir.clone());
+        let st = load_state_with_snapshot(&dir, 4);
+
+        assert_eq!(
+            handle_request_with_body(
+                &st,
+                "POST",
+                "/v1/workers/heartbeat",
+                br#"{"worker_id":"idem-01","gpu":true,"vram_free_mb":4096,"completed_jobs":5,"active_leases":0}"#
+            )
+            .status,
+            200
+        );
+        assert_eq!(
+            handle_request_with_body(
+                &st,
+                "POST",
+                "/v1/workers/jobs",
+                br#"{"kind":"gpu_earley_batch","shard_id":"idem-a","req_vram_mb":256}"#
+            )
+            .status,
+            201
+        );
+        let claim = handle_request_with_body(
+            &st,
+            "POST",
+            "/v1/workers/jobs/claim",
+            br#"{"worker_id":"idem-01","vram_free_mb":4096}"#,
+        );
+        assert_eq!(claim.status, 200);
+        let job_id = serde_json::from_slice::<serde_json::Value>(&claim.body).unwrap()["job"]
+            ["job_id"].as_str().unwrap().to_string();
+
+        let done = br#"{"worker_id":"idem-01","status":"completed","summary":"ok","duration_ms":7}"#;
+        let target = format!("/v1/workers/jobs/{job_id}/result");
+        let r1 = handle_request_with_body(&st, "POST", &target, done);
+        assert_eq!(r1.status, 200);
+        assert!(serde_json::from_slice::<serde_json::Value>(&r1.body).unwrap()["idempotent"].is_null());
+
+        let ob = st.build_observability();
+        assert_eq!(ob.jobs_completed_total, 1);
+        assert_eq!(ob.worker_leases_released_total, 1);
+        assert_eq!(ob.worker_leases_active, 0);
+        assert_eq!(ob.worker_jobs_completed_reported, 6);
+
+        // 같은 결과를 다시 보고해도 완료·lease 카운터가 늘지 않는다.
+        let r2 = handle_request_with_body(&st, "POST", &target, done);
+        assert_eq!(r2.status, 200);
+        let r2v: serde_json::Value = serde_json::from_slice(&r2.body).unwrap();
+        assert_eq!(r2v["idempotent"], true);
+        let ob = st.build_observability();
+        assert_eq!(ob.jobs_completed_total, 1);
+        assert_eq!(ob.worker_leases_released_total, 1);
+        assert_eq!(ob.jobs_result_duplicate_total, 1);
+        assert_eq!(ob.worker_jobs_completed_reported, 6);
+
+        // lease 없이 도착한 결과는 상태만 기록하고 완료 회계에 넣지 않는다.
+        assert_eq!(
+            handle_request_with_body(
+                &st,
+                "POST",
+                "/v1/workers/jobs",
+                br#"{"kind":"gpu_earley_batch","shard_id":"idem-b","req_vram_mb":256}"#
+            )
+            .status,
+            201
+        );
+        let jobs_snapshot = st.build_workers_snapshot();
+        let pending_id = jobs_snapshot["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["shard_id"] == "idem-b")
+            .and_then(|j| j["job_id"].as_str())
+            .unwrap()
+            .to_string();
+        let r3 = handle_request_with_body(
+            &st,
+            "POST",
+            &format!("/v1/workers/jobs/{pending_id}/result"),
+            done,
+        );
+        assert_eq!(r3.status, 200);
+        let ob = st.build_observability();
+        assert_eq!(ob.jobs_result_unleased_total, 1);
+        assert_eq!(ob.worker_jobs_completed_reported, 6, "lease 없는 완료가 워커 카운터를 올렸다");
+        assert_eq!(ob.worker_leases_active, 0);
+
+        // 실패 결과는 완료가 아니라 실패로 센다.
+        assert_eq!(
+            handle_request_with_body(
+                &st,
+                "POST",
+                "/v1/workers/jobs",
+                br#"{"kind":"gpu_earley_batch","shard_id":"idem-c","req_vram_mb":256}"#
+            )
+            .status,
+            201
+        );
+        let claim_c = handle_request_with_body(
+            &st,
+            "POST",
+            "/v1/workers/jobs/claim",
+            br#"{"worker_id":"idem-01","vram_free_mb":4096}"#,
+        );
+        let job_c = serde_json::from_slice::<serde_json::Value>(&claim_c.body).unwrap()["job"]
+            ["job_id"].as_str().unwrap().to_string();
+        let rf = handle_request_with_body(
+            &st,
+            "POST",
+            &format!("/v1/workers/jobs/{job_c}/result"),
+            br#"{"worker_id":"idem-01","status":"failed","summary":"oom"}"#,
+        );
+        assert_eq!(rf.status, 200);
+        let ob = st.build_observability();
+        assert_eq!(ob.jobs_failed_total, 1);
+        assert_eq!(ob.worker_jobs_failed_reported, 1);
+        assert_eq!(ob.worker_jobs_completed_reported, 6);
+        assert_eq!(ob.worker_leases_active, 0);
+
+        // 필드를 생략한 heartbeat 가 서버 회계를 0 으로 되돌리지 않는다.
+        assert_eq!(
+            handle_request_with_body(
+                &st,
+                "POST",
+                "/v1/workers/heartbeat",
+                br#"{"worker_id":"idem-01","gpu":true,"vram_free_mb":4096}"#
+            )
+            .status,
+            200
+        );
+        let ob = st.build_observability();
+        assert_eq!(ob.worker_jobs_completed_reported, 6);
+        assert_eq!(ob.worker_jobs_failed_reported, 1);
+    }
+
+    #[test]
+    fn metrics_endpoints_respond_quickly_under_concurrent_load_with_sse() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_serve_metrics_load_{}_{}",
+            std::process::id(),
+            now_unix_secs_f64().to_bits()
+        ));
+        let _cleanup = TempCleanup(dir.clone());
+        let st = load_state_with_snapshot(&dir, 8);
+        let (addr, stop, handle) = spawn_server(&st);
+
+        // SSE 스트림 하나를 유지한 채로 메트릭을 두드린다.
+        let sse = open_sse(addr, true);
+        assert!(wait_until(
+            || st.sse_active_clients.load(Ordering::Acquire) == 1,
+            Duration::from_secs(3)
+        ));
+
+        const THREADS: usize = 4;
+        const PER_THREAD: usize = 12;
+        let mut handles = Vec::new();
+        for t in 0..THREADS {
+            handles.push(std::thread::spawn(move || {
+                let mut latencies = Vec::with_capacity(PER_THREAD);
+                for i in 0..PER_THREAD {
+                    let path = if (t + i) % 2 == 0 {
+                        "/v1/metrics/summary"
+                    } else {
+                        "/metrics"
+                    };
+                    let started = Instant::now();
+                    let mut c = TcpStream::connect(addr).unwrap();
+                    c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                    c.write_all(
+                        format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes(),
+                    )
+                    .unwrap();
+                    c.flush().unwrap();
+                    let mut reader = BufReader::new(c);
+                    let (hdr, body) = read_http_response(&mut reader).unwrap();
+                    assert!(hdr.contains("200 OK"), "{path}: {hdr}");
+                    assert!(!body.is_empty(), "{path} 빈 본문");
+                    latencies.push(started.elapsed());
+                }
+                latencies
+            }));
+        }
+
+        let mut all: Vec<Duration> = Vec::new();
+        for h in handles {
+            all.extend(h.join().unwrap());
+        }
+        all.sort();
+        let n = all.len();
+        assert_eq!(n, THREADS * PER_THREAD);
+        let p95 = all[n * 95 / 100];
+        let max = all[n - 1];
+        assert!(p95 < Duration::from_millis(500), "p95={p95:?} max={max:?}");
+        assert!(max < Duration::from_secs(3), "max={max:?}");
+        eprintln!(
+            "BENCH5E metrics_load n={n} p50={:?} p95={p95:?} max={max:?}",
+            all[n / 2]
+        );
+
+        let summary: serde_json::Value =
+            serde_json::from_slice(&handle_request(&st, "GET", "/v1/metrics/summary").body).unwrap();
+        assert!(
+            summary["requests_total"].as_u64().unwrap() >= (THREADS * PER_THREAD) as u64,
+            "requests_total={}",
+            summary["requests_total"]
+        );
+        let metrics_slot = summary["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["endpoint"] == "/v1/metrics/summary")
+            .cloned()
+            .unwrap();
+        assert_eq!(metrics_slot["errors"], 0);
+        // claim/result 는 별도 엔드포인트 지표로 나뉘어 잡힌다.
+        let labels: Vec<&str> = summary["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["endpoint"].as_str())
+            .collect();
+        assert!(labels.contains(&"/v1/workers/jobs/claim"));
+        assert!(labels.contains(&"/v1/workers/jobs/{job_id}/result"));
+        let prom = st.build_prometheus();
+        assert!(prom.contains("klaw_serve_jobs_claimed_total"));
+        assert!(prom.contains("klaw_serve_store_pack_format_readable{format=\"v1_deflate\"} 1"));
+
+        drop(sse);
+        stop_server(addr, &stop, handle);
     }
 }
