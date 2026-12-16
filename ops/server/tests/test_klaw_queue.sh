@@ -225,6 +225,17 @@ tail = d["running"][0].get("log_tail", [])
 assert any("[file-step] written to log file" in x for x in tail), tail
 ' || bad "--log 폴백 log_tail 검증 실패"
   wait $PF || bad "fallback-log-test 종료 코드 이상"
+  # 부모 파이프 조기 종료(BrokenPipe) 시에도 자식 작업이 64KiB 파이프 버퍼에서 멈추거나 SIGPIPE로 죽지 않고 완주
+  reset
+  "$Q" --mem 64M --cpu 1 --name "broken-pipe-test" -- python3 -I -c '
+import sys, pathlib
+for i in range(2500):
+    sys.stdout.write(f"line-{i:04d}-" + ("x" * 70) + "\n")
+sys.stdout.flush()
+pathlib.Path(sys.argv[1]).write_text("completed\n", encoding="utf-8")
+' "$T/bp_done" 2>/dev/null | head -n 1 > "$T/bp_head"
+  [ "$(cat "$T/bp_done" 2>/dev/null)" = "completed" ] || bad "부모 BrokenPipe 시 자식 작업이 끝까지 돌지 못함"
+  [ -z "$(ls "$T/lock.run"/*.log 2>/dev/null)" ] || bad "BrokenPipe 시험 뒤 .log 파일이 남음"
 fi
 # user systemd bus 없음(linger 꺼짐 등): systemd-run 없이 직접 실행 폴백하고 종료 코드·정리 유지
 reset

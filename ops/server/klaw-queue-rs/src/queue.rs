@@ -1763,6 +1763,7 @@ fn spawn_tee_reader<R: Read + Send + 'static>(
 ) {
     thread::spawn(move || {
         let mut buf = [0u8; 4096];
+        let mut forward = true;
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
@@ -1770,16 +1771,19 @@ fn spawn_tee_reader<R: Read + Send + 'static>(
                     if let Ok(mut g) = ring.lock() {
                         g.push_bytes(is_stderr, &buf[..n]);
                     }
-                    let res = if is_stderr {
-                        let mut err = io::stderr().lock();
-                        err.write_all(&buf[..n]).and_then(|_| err.flush())
-                    } else {
-                        let mut out = io::stdout().lock();
-                        out.write_all(&buf[..n]).and_then(|_| out.flush())
-                    };
-                    if let Err(e) = res {
-                        if e.kind() == ErrorKind::BrokenPipe {
-                            break;
+                    if forward {
+                        let res = if is_stderr {
+                            let mut err = io::stderr().lock();
+                            err.write_all(&buf[..n]).and_then(|_| err.flush())
+                        } else {
+                            let mut out = io::stdout().lock();
+                            out.write_all(&buf[..n]).and_then(|_| out.flush())
+                        };
+                        if let Err(e) = res {
+                            if e.kind() != ErrorKind::Interrupted {
+                                // 부모 스트림이 닫혀도(BrokenPipe 등) 자식 파이프는 끝까지 비워 블로킹/SIGPIPE를 막는다.
+                                forward = false;
+                            }
                         }
                     }
                 }

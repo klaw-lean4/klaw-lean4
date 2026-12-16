@@ -620,7 +620,7 @@ pub fn render_view_with_opts(
     }
     tries.push(("", 32, None, 0, 0));
     tries.push(("", 18, None, 0, 0));
-    let mut k = w;
+    let mut k = w.min(40);
     loop {
         tries.push(("", 18, Some(k), 0, 0));
         if k == 0 {
@@ -961,7 +961,18 @@ mod tests {
             running.push(r);
         }
         let mut s = sample_snap();
+        let waiting: Vec<JVal> = (0..120)
+            .map(|i| {
+                parse_json(&format!(
+                    r#"{{"id": "w{i}", "name": "wait-job-{i}", "prio": 5, "eta": {}, "mem": {}, "cpu": 2.0, "alone": false}}"#,
+                    3000 + i * 10,
+                    4.0 * G
+                ))
+                .unwrap()
+            })
+            .collect();
         s.as_obj_mut().unwrap().insert("running".to_string(), JVal::Arr(running));
+        s.as_obj_mut().unwrap().insert("waiting".to_string(), JVal::Arr(waiting));
         let v = render_view(&s, "", 2000.0, &[]);
         let total: usize = v.iter().map(|(t, _, d)| t.chars().count() + d.chars().count()).sum();
         assert!(total <= TOTAL_MAX, "total={total} > {TOTAL_MAX}");

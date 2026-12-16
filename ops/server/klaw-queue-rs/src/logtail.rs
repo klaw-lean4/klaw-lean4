@@ -16,53 +16,62 @@ const MAX_PARTIAL_BYTES: usize = 4096;
 const FILE_TAIL_READ_BYTES: u64 = 16 * 1024;
 const TAIL_FILE_MAX_BYTES: usize = 8192;
 
-/// ANSI 이스케이프 시퀀스(CSI, OSC, 2바이트 ESC)를 제거한다.
+/// ANSI 이스케이프 시퀀스(CSI, OSC, nF/2바이트 ESC)를 UTF-8 문자 경계를 보존하며 제거한다.
 pub fn strip_ansi(input: &str) -> String {
-    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == 0x1b {
-            i += 1;
-            if i >= bytes.len() {
-                break;
-            }
-            match bytes[i] {
-                b'[' => {
-                    // CSI: ESC [ params intermediates final(0x40..=0x7e)
-                    i += 1;
-                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
-                        i += 1;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    // CSI: ESC [ params/intermediates(0x20..=0x3f) final(0x40..=0x7e)
+                    chars.next();
+                    while let Some(&c) = chars.peek() {
+                        if (' '..='?').contains(&c) {
+                            chars.next();
+                        } else {
+                            break;
+                        }
                     }
-                    if i < bytes.len() {
-                        i += 1;
+                    if let Some(&c) = chars.peek() {
+                        if ('@'..='~').contains(&c) {
+                            chars.next();
+                        }
                     }
                 }
-                b']' => {
+                Some(']') => {
                     // OSC: ESC ] ... (BEL | ESC \)
-                    i += 1;
-                    while i < bytes.len() {
-                        if bytes[i] == 0x07 {
-                            i += 1;
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
                             break;
                         }
-                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                            i += 2;
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
                             break;
                         }
-                        i += 1;
                     }
                 }
-                _ => {
-                    // 2바이트 ESC 시퀀스
-                    i += 1;
+                Some(_) => {
+                    // ECMA-48 nF / 2바이트 ESC: intermediates(0x20..=0x2f)* final(0x30..=0x7e)
+                    while let Some(&c) = chars.peek() {
+                        if (' '..='/').contains(&c) {
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some(&c) = chars.peek() {
+                        if ('0'..='~').contains(&c) {
+                            chars.next();
+                        }
+                    }
                 }
+                None => break,
             }
             continue;
         }
-        let ch = input[i..].chars().next().unwrap();
         out.push(ch);
-        i += ch.len_utf8();
     }
     out
 }
@@ -398,8 +407,8 @@ pub fn write_tail_file(path: &Path, lines: &[String], pid: u32) {
         body.push('\n');
     }
     let tmp = path.with_extension(format!("log.{}.tmp", pid));
-    if fs::write(&tmp, body).is_ok() {
-        let _ = fs::rename(&tmp, path);
+    if fs::write(&tmp, body).is_ok() && fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(&tmp);
     }
 }
 
@@ -438,6 +447,11 @@ mod tests {
 
         let osc = "\x1b]0;build title\x07== 5. Lean 커널 빌드";
         assert_eq!(sanitize_log_line(osc, 180), "== 5. Lean 커널 빌드");
+
+        // ESC 직후 멀티바이트 UTF-8, tput sgr0(\x1b(B\x1b[m), 미완결 CSI 뒤 한글 보존 확인
+        assert_eq!(sanitize_log_line("\x1b가나다", 180), "가나다");
+        assert_eq!(sanitize_log_line("\x1b(B\x1b[m완료", 180), "완료");
+        assert_eq!(sanitize_log_line("\x1b[32한글 로그", 180), "한글 로그");
     }
 
     #[test]
