@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    mpsc, Arc, Mutex,
+    mpsc, Arc, Mutex, RwLock,
 };
 use std::time::{Duration, Instant};
 
@@ -1107,12 +1107,12 @@ pub struct ServeState {
     pub plane2: Option<Plane2Backend>,
     pub openapi_yaml: Option<String>,
     pub metrics: ServeMetrics,
-    pub portal_jobs: Mutex<Vec<serde_json::Value>>,
-    pub portal_reviews: Mutex<Vec<serde_json::Value>>,
+    pub portal_jobs: RwLock<VecDeque<serde_json::Value>>,
+    pub portal_reviews: RwLock<VecDeque<serde_json::Value>>,
     pub reviews_file: Option<PathBuf>,
     pub reviews_file_explicit: bool,
     pub coordinator_state_path: Option<PathBuf>,
-    pub portal_workers: Mutex<BTreeMap<String, PortalWorkerNode>>,
+    pub portal_workers: RwLock<BTreeMap<String, PortalWorkerNode>>,
     pub portal_worker_metrics: Mutex<PortalWorkerMetrics>,
 }
 
@@ -1236,12 +1236,12 @@ impl ServeState {
             plane2,
             openapi_yaml,
             metrics: ServeMetrics::default(),
-            portal_jobs: Mutex::new(Vec::new()),
-            portal_reviews: Mutex::new(loaded_reviews),
+            portal_jobs: RwLock::new(VecDeque::new()),
+            portal_reviews: RwLock::new(VecDeque::from(loaded_reviews)),
             reviews_file,
             reviews_file_explicit,
             coordinator_state_path: resolved_coord,
-            portal_workers: Mutex::new(BTreeMap::new()),
+            portal_workers: RwLock::new(BTreeMap::new()),
             portal_worker_metrics: Mutex::new(PortalWorkerMetrics::default()),
         })
     }
@@ -1622,7 +1622,7 @@ fn handle_request_inner(
             } else {
                 0
             };
-            let mut jobs = state.portal_jobs.lock().unwrap();
+            let mut jobs = state.portal_jobs.write().unwrap();
             let next_num = jobs
                 .iter()
                 .filter_map(|j| {
@@ -1652,12 +1652,94 @@ fn handle_request_inner(
                 "updated_at": now,
                 "created_at": now
             });
-            jobs.insert(0, job.clone());
+            jobs.push_front(job.clone());
             return HttpResponse::json(201, &job);
+        }
+        if norm_path == "/v1/workers/jobs/claim" {
+            let payload: serde_json::Value = match serde_json::from_slice(body) {
+                Ok(v) => v,
+                Err(e) => return HttpResponse::err(400, "invalid_json", format!("잘못된 JSON: {e}")),
+            };
+            let worker_id = payload
+                .get("worker_id")
+                .or_else(|| payload.get("worker"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let Some(worker_id) = worker_id else {
+                return HttpResponse::err(400, "invalid_worker_id", "worker_id가 필요합니다");
+            };
+            let allowed_kinds: Option<Vec<String>> = payload
+                .get("allowed_job_kinds")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                });
+            let vram_free_mb = payload
+                .get("vram_free_mb")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+
+            let mut jobs = state.portal_jobs.write().unwrap();
+            let now = chrono_like_now();
+            let mut claimed: Option<serde_json::Value> = None;
+            for j in jobs.iter_mut().rev() {
+                let status = j
+                    .get("status")
+                    .or_else(|| j.get("state"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if status != "queued" {
+                    continue;
+                }
+                let kind = j
+                    .get("kind")
+                    .or_else(|| j.get("batch_kind"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if let Some(ref kinds) = allowed_kinds {
+                    if !kinds.iter().any(|k| k == kind) {
+                        continue;
+                    }
+                }
+                let req_gpu = j.get("req_gpu").and_then(|v| v.as_bool()).unwrap_or(false);
+                if req_gpu {
+                    let req_vram = j.get("req_vram_mb").and_then(|v| v.as_u64()).unwrap_or(0);
+                    if vram_free_mb < req_vram {
+                        continue;
+                    }
+                }
+                if let Some(obj) = j.as_object_mut() {
+                    let attempts = obj.get("attempts").and_then(|v| v.as_u64()).unwrap_or(0) + 1;
+                    obj.insert("state".into(), json!("running"));
+                    obj.insert("status".into(), json!("running"));
+                    obj.insert("worker".into(), json!(worker_id));
+                    obj.insert("attempts".into(), json!(attempts));
+                    obj.insert("updated_at".into(), json!(now));
+                }
+                claimed = Some(j.clone());
+                break;
+            }
+            drop(jobs);
+
+            if let Some(job) = claimed {
+                let mut workers = state.portal_workers.write().unwrap();
+                if let Some(node) = workers.get_mut(&worker_id) {
+                    node.active_leases = node.active_leases.saturating_add(1);
+                }
+                return HttpResponse::json(200, &json!({ "ok": true, "job": job }));
+            }
+            return HttpResponse::json(200, &json!({ "ok": true, "job": null }));
         }
         if let Some(rest) = norm_path.strip_prefix("/v1/workers/jobs/") {
             if let Some(job_id) = rest.strip_suffix("/cancel") {
-                let mut jobs = state.portal_jobs.lock().unwrap();
+                let mut jobs = state.portal_jobs.write().unwrap();
                 let now = chrono_like_now();
                 for j in jobs.iter_mut() {
                     if j.get("job_id").and_then(|v| v.as_str()) == Some(job_id) {
@@ -1670,6 +1752,80 @@ fn handle_request_inner(
                     }
                 }
                 return HttpResponse::err(404, "not_found", format!("작업을 찾을 수 없음: {job_id}"));
+            }
+            if let Some(job_id) = rest.strip_suffix("/result") {
+                let payload: serde_json::Value = match serde_json::from_slice(body) {
+                    Ok(v) => v,
+                    Err(e) => return HttpResponse::err(400, "invalid_json", format!("잘못된 JSON: {e}")),
+                };
+                let status_str = payload
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("completed");
+                if status_str != "completed" && status_str != "failed" {
+                    return HttpResponse::err(
+                        400,
+                        "invalid_status",
+                        "status는 completed 또는 failed여야 합니다",
+                    );
+                }
+                let req_worker_id = payload
+                    .get("worker_id")
+                    .or_else(|| payload.get("worker"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let summary = payload
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let duration_ms = payload.get("duration_ms").and_then(|v| v.as_u64());
+
+                let mut jobs = state.portal_jobs.write().unwrap();
+                let now = chrono_like_now();
+                let mut updated_job: Option<serde_json::Value> = None;
+                let mut resolved_worker_id: Option<String> = None;
+                for j in jobs.iter_mut() {
+                    if j.get("job_id").and_then(|v| v.as_str()) == Some(job_id) {
+                        if let Some(obj) = j.as_object_mut() {
+                            resolved_worker_id = req_worker_id.clone().or_else(|| {
+                                obj.get("worker")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string)
+                            });
+                            obj.insert("state".into(), json!(status_str));
+                            obj.insert("status".into(), json!(status_str));
+                            obj.insert("updated_at".into(), json!(now));
+                            if let Some(ref wid) = resolved_worker_id {
+                                obj.insert("worker".into(), json!(wid));
+                            }
+                            if let Some(ref s) = summary {
+                                obj.insert("summary".into(), json!(s));
+                            }
+                            if let Some(d) = duration_ms {
+                                obj.insert("duration_ms".into(), json!(d));
+                            }
+                        }
+                        updated_job = Some(j.clone());
+                        break;
+                    }
+                }
+                drop(jobs);
+
+                let Some(job) = updated_job else {
+                    return HttpResponse::err(404, "not_found", format!("작업을 찾을 수 없음: {job_id}"));
+                };
+
+                if let Some(wid) = resolved_worker_id {
+                    let mut workers = state.portal_workers.write().unwrap();
+                    if let Some(node) = workers.get_mut(&wid) {
+                        node.active_leases = node.active_leases.saturating_sub(1);
+                        node.completed_jobs = node.completed_jobs.saturating_add(1);
+                    }
+                }
+                return HttpResponse::json(200, &json!({ "ok": true, "job": job }));
             }
         }
         if norm_path == "/v1/workers/heartbeat" {
@@ -1760,7 +1916,7 @@ fn handle_request_inner(
             };
             state
                 .portal_workers
-                .lock()
+                .write()
                 .unwrap()
                 .insert(worker_id, node.clone());
             let metrics = state.portal_worker_metrics.lock().unwrap().clone();
@@ -1806,7 +1962,7 @@ fn handle_request_inner(
                 Ok(v) => v,
                 Err(e) => return HttpResponse::err(400, "invalid_json", format!("잘못된 JSON: {e}")),
             };
-            let mut reviews = state.portal_reviews.lock().unwrap();
+            let mut reviews = state.portal_reviews.write().unwrap();
             let next_num = reviews
                 .iter()
                 .filter_map(|r| {
@@ -1854,7 +2010,7 @@ fn handle_request_inner(
                     eprintln!("klaw-serve: 기본 reviews_file 쓰기 건너뜀 ({}): {e}", path.display());
                 }
             }
-            reviews.insert(0, review.clone());
+            reviews.push_front(review.clone());
             return HttpResponse::json(201, &review);
         }
         return HttpResponse::err(405, "method_not_allowed", "읽기 전용 엔드포인트는 GET/HEAD만 허용합니다");
@@ -2173,7 +2329,8 @@ fn handle_request_inner(
     }
 
     if norm_path == "/v1/workers" {
-        let mut jobs = state.portal_jobs.lock().unwrap().clone();
+        let mut jobs: Vec<serde_json::Value> =
+            state.portal_jobs.read().unwrap().iter().cloned().collect();
         let now_secs = now_unix_secs_f64();
         let mut nodes_map: BTreeMap<String, PortalWorkerNode> = BTreeMap::new();
 
@@ -2184,7 +2341,7 @@ fn handle_request_inner(
         }
 
         {
-            let live_workers = state.portal_workers.lock().unwrap();
+            let live_workers = state.portal_workers.read().unwrap();
             for (k, w) in live_workers.iter() {
                 let age_sec = if now_secs >= w.last_seen_secs && w.last_seen_secs > 0.0 {
                     (now_secs - w.last_seen_secs) as u64
@@ -2215,7 +2372,7 @@ fn handle_request_inner(
 
     if norm_path == "/v1/reviews" {
         let law_filter = query.get("law_id").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        let reviews = state.portal_reviews.lock().unwrap();
+        let reviews = state.portal_reviews.read().unwrap();
         let filtered: Vec<serde_json::Value> = reviews
             .iter()
             .filter(|r| match &law_filter {
@@ -3053,14 +3210,18 @@ mod tests {
         let _ = handle.join();
     }
 
-    fn read_http_response(reader: &mut BufReader<TcpStream>) -> (String, Vec<u8>) {
+    fn read_http_response(reader: &mut BufReader<TcpStream>) -> Result<(String, Vec<u8>), String> {
         let mut headers = String::new();
         let mut content_len = 0usize;
         let mut is_304 = false;
         loop {
             let mut line = String::new();
-            let n = reader.read_line(&mut line).unwrap();
-            assert!(n > 0, "unexpected EOF while reading HTTP headers");
+            let n = reader
+                .read_line(&mut line)
+                .map_err(|e| format!("failed reading HTTP header line: {e}"))?;
+            if n == 0 {
+                return Err("unexpected EOF while reading HTTP headers".to_string());
+            }
             if headers.is_empty() && line.starts_with("HTTP/1.1 304") {
                 is_304 = true;
             }
@@ -3080,9 +3241,11 @@ mod tests {
             vec![0u8; content_len]
         };
         if !body.is_empty() {
-            reader.read_exact(&mut body).unwrap();
+            reader
+                .read_exact(&mut body)
+                .map_err(|e| format!("failed reading HTTP body ({content_len} bytes): {e}"))?;
         }
-        (headers, body)
+        Ok((headers, body))
     }
 
     #[test]
@@ -3113,7 +3276,7 @@ mod tests {
         sock.write_all(b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .unwrap();
         sock.flush().unwrap();
-        let (hdr1, body1) = read_http_response(&mut reader);
+        let (hdr1, body1) = read_http_response(&mut reader).unwrap();
         assert!(hdr1.starts_with("HTTP/1.1 200 OK\r\n"), "hdr1={hdr1}");
         assert!(hdr1.to_ascii_lowercase().contains("connection: keep-alive"));
         let h: HealthStatus = serde_json::from_slice(&body1).unwrap();
@@ -3123,7 +3286,7 @@ mod tests {
         sock.write_all(b"GET /v1/findings?limit=5 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
             .unwrap();
         sock.flush().unwrap();
-        let (hdr2, body2) = read_http_response(&mut reader);
+        let (hdr2, body2) = read_http_response(&mut reader).unwrap();
         assert!(hdr2.starts_with("HTTP/1.1 200 OK\r\n"), "hdr2={hdr2}");
         assert!(hdr2.to_ascii_lowercase().contains("connection: close"));
         let findings: Vec<VerifyFinding> = serde_json::from_slice(&body2).unwrap();
@@ -3192,7 +3355,7 @@ mod tests {
         );
         sock.write_all(req.as_bytes()).unwrap();
         sock.flush().unwrap();
-        let (hdr, body) = read_http_response(&mut reader);
+        let (hdr, body) = read_http_response(&mut reader).unwrap();
         assert!(hdr.starts_with("HTTP/1.1 304 Not Modified\r\n"), "hdr={hdr}");
         assert!(body.is_empty());
         assert!(hdr.contains(&format!("ETag: {etag1}")));
@@ -3627,5 +3790,117 @@ mod tests {
         assert_eq!(after_ov["min_idle_vram_mb"], 4096);
         assert_eq!(after_ov["heartbeat_interval_sec"], 15);
         assert_eq!(after_ov["audit_sample_bps"], 200);
+    }
+
+    #[test]
+    fn test_worker_job_claim_and_result_closed_loop_with_rwlock_vecdeque() {
+        let root = std::env::temp_dir().join(format!("klaw_serve_claim_loop_{}", std::process::id()));
+        let _guard = TempCleanup(root.clone());
+        let _ = fs::remove_dir_all(&root);
+        let (store_dir, p2_snap) = build_fixture_store_and_plane2(&root);
+
+        let st = ServeState::load_with_options(
+            &store_dir,
+            Some(Plane2Backend::Snapshot(p2_snap)),
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+
+        // Register worker via heartbeat
+        let hb_body = br#"{
+            "worker_id": "gpu-loop-01",
+            "gpu": true,
+            "gpu_backend": "vulkan",
+            "gpu_busy": false,
+            "vram_free_mb": 4096,
+            "active_leases": 0,
+            "completed_jobs": 2
+        }"#;
+        let r_hb = handle_request_with_body(&st, "POST", "/v1/workers/heartbeat", hb_body);
+        assert_eq!(r_hb.status, 200);
+
+        // Enqueue 2 jobs: job-0001 (1024MB, earley) and job-0002 (8192MB, cyk)
+        let r_j1 = handle_request_with_body(
+            &st,
+            "POST",
+            "/v1/workers/jobs",
+            br#"{"kind":"gpu_earley_batch","shard_id":"law_p01","req_vram_mb":1024}"#,
+        );
+        assert_eq!(r_j1.status, 201);
+        let r_j2 = handle_request_with_body(
+            &st,
+            "POST",
+            "/v1/workers/jobs",
+            br#"{"kind":"gpu_cyk_batch","shard_id":"law_p02","req_vram_mb":8192}"#,
+        );
+        assert_eq!(r_j2.status, 201);
+
+        // Verify VecDeque push_front ordering (newest first)
+        {
+            let jobs_guard = st.portal_jobs.read().unwrap();
+            assert_eq!(jobs_guard.len(), 2);
+            assert_eq!(jobs_guard[0]["job_id"], "job-0002");
+            assert_eq!(jobs_guard[1]["job_id"], "job-0001");
+        }
+
+        // Claim with 4096MB VRAM -> claims job-0001 (job-0002 requires 8192MB)
+        let claim_body = br#"{
+            "worker_id": "gpu-loop-01",
+            "allowed_job_kinds": ["gpu_earley_batch", "gpu_cyk_batch"],
+            "vram_free_mb": 4096
+        }"#;
+        let r_claim = handle_request_with_body(&st, "POST", "/v1/workers/jobs/claim", claim_body);
+        assert_eq!(r_claim.status, 200);
+        let claim_res: serde_json::Value = serde_json::from_slice(&r_claim.body).unwrap();
+        assert_eq!(claim_res["ok"], true);
+        assert_eq!(claim_res["job"]["job_id"], "job-0001");
+        assert_eq!(claim_res["job"]["status"], "running");
+        assert_eq!(claim_res["job"]["worker"], "gpu-loop-01");
+        assert_eq!(claim_res["job"]["attempts"], 1);
+
+        // Verify active_leases incremented to 1
+        {
+            let workers_guard = st.portal_workers.read().unwrap();
+            assert_eq!(workers_guard["gpu-loop-01"].active_leases, 1);
+            assert_eq!(workers_guard["gpu-loop-01"].completed_jobs, 2);
+        }
+
+        // Second claim with 4096MB -> returns null (job-0002 needs 8192MB)
+        let r_claim2 = handle_request_with_body(&st, "POST", "/v1/workers/jobs/claim", claim_body);
+        assert_eq!(r_claim2.status, 200);
+        let claim2_res: serde_json::Value = serde_json::from_slice(&r_claim2.body).unwrap();
+        assert_eq!(claim2_res["ok"], true);
+        assert!(claim2_res["job"].is_null());
+
+        // Report result for job-0001
+        let res_body = br#"{
+            "worker_id": "gpu-loop-01",
+            "status": "completed",
+            "summary": "processed law_p01",
+            "duration_ms": 42
+        }"#;
+        let r_res = handle_request_with_body(&st, "POST", "/v1/workers/jobs/job-0001/result", res_body);
+        assert_eq!(r_res.status, 200);
+        let res_val: serde_json::Value = serde_json::from_slice(&r_res.body).unwrap();
+        assert_eq!(res_val["ok"], true);
+        assert_eq!(res_val["job"]["status"], "completed");
+        assert_eq!(res_val["job"]["summary"], "processed law_p01");
+        assert_eq!(res_val["job"]["duration_ms"], 42);
+
+        // Verify active_leases decremented to 0 and completed_jobs incremented to 3
+        let r_workers = handle_request(&st, "GET", "/v1/workers");
+        assert_eq!(r_workers.status, 200);
+        let ov: serde_json::Value = serde_json::from_slice(&r_workers.body).unwrap();
+        let node = ov["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["worker_id"] == "gpu-loop-01")
+            .unwrap();
+        assert_eq!(node["active_leases"], 0);
+        assert_eq!(node["completed_jobs"], 3);
     }
 }
