@@ -487,9 +487,9 @@ impl ContentStore {
                 };
             }
         };
-        // put_result 검증이 통과(rejected 이외)한 경우에만 스테이징 파트 파일을 제거한다 (#539).
+        // 영구 거절(rejected)이나 일시 저장소 I/O 오류(io_error) 시에는 스테이징 파일을 유지한다 (#539, #622).
         let res = self.put_result(shard_id, &data, expected_sha256, worker);
-        if res.status != "rejected" {
+        if res.status != "rejected" && res.status != "io_error" {
             let _ = fs::remove_file(&p);
         }
         res
@@ -521,12 +521,16 @@ impl ContentStore {
         if !bp.is_file() {
             let tmp = bp.with_extension("tmp");
             if let Err(e) = fs::write(&tmp, data).and_then(|_| fs::rename(&tmp, &bp)) {
+                let reason = format!("write blob failed: {e}");
+                let mut ex = BTreeMap::new();
+                ex.insert("reason", reason.clone());
+                self.log_audit("io_error", shard_id, worker, ex);
                 return PutResponse {
                     ok: false,
-                    status: "rejected".into(),
+                    status: "io_error".into(),
                     sha256: None,
                     shas: vec![],
-                    reason: Some(format!("write blob failed: {e}")),
+                    reason: Some(reason),
                 };
             }
         }
@@ -562,8 +566,24 @@ impl ContentStore {
         };
 
         let tmp_m = mp.with_extension("tmp");
-        if let Ok(text) = serde_json::to_string(&meta) {
-            let _ = fs::write(&tmp_m, text).and_then(|_| fs::rename(&tmp_m, &mp));
+        let meta_res = serde_json::to_string(&meta)
+            .map_err(|e| format!("serialize shard meta failed: {e}"))
+            .and_then(|text| {
+                fs::write(&tmp_m, text)
+                    .and_then(|_| fs::rename(&tmp_m, &mp))
+                    .map_err(|e| format!("write shard meta failed: {e}"))
+            });
+        if let Err(reason) = meta_res {
+            let mut ex = BTreeMap::new();
+            ex.insert("reason", reason.clone());
+            self.log_audit("io_error", shard_id, worker, ex);
+            return PutResponse {
+                ok: false,
+                status: "io_error".into(),
+                sha256: None,
+                shas: vec![],
+                reason: Some(reason),
+            };
         }
         let mut ex = BTreeMap::new();
         ex.insert("sha256", expected_sha256.into());
@@ -686,6 +706,9 @@ impl ResultBuffer {
             } else if resp.status == "rejected" {
                 let _ = fs::remove_file(&bp);
                 let _ = fs::remove_file(&mp);
+            } else if resp.status == "io_error" {
+                // 일시적인 저장소 쓰기 실패 시 로컬 버퍼를 보존하고 다음 플러시에서 재시도한다 (#622).
+                break;
             }
         }
         (sent, self.count())
