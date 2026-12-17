@@ -418,3 +418,44 @@ fn overlapping_out_through_symlink_parent_rejected_before_creation() {
     assert!(!shards.join("out").exists(), "거부 뒤 입력 안에 디렉터리가 남았다");
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn qty_mod_null_accepted_empty_or_non_string_rejected() {
+    let root = tmpdir("qty_mod");
+    let shards = root.join("shards");
+    let out = root.join("out");
+    write_shards(&shards, &[]);
+    let mk = |art: i64, lo: i64, hi: i64, md: serde_json::Value| {
+        serde_json::json!({
+            "fam": "시험법", "law": "000001", "law_name": "시험법",
+            "art": art, "para": 1, "item": 0, "sent": 0, "role": "main",
+            "subj": "위원회의 위원", "act": "|정하다", "mod": md,
+            "kind": "명", "defin": true, "anaph": false,
+            "qqual": ["위원수"], "conds": [], "readings": 1, "ext": false,
+            "text": "위원회의 위원은 정수로 둔다.",
+            "lo": [lo, 1], "hi": [hi, 1], "lo_open": false, "hi_open": false
+        })
+        .to_string()
+    };
+    // 생산자(klaw-rec)가 ir 에 mod 가 없을 때 내는 "mod": null 수용
+    let lines = vec![
+        mk(1000, 5, 7, serde_json::Value::Null),
+        mk(2000, 10, 12, serde_json::Value::Null),
+    ];
+    fs::write(
+        shards.join("qty-00.jsonl"),
+        lines.iter().map(|l| format!("{l}\n")).collect::<String>(),
+    )
+    .unwrap();
+    let r = run(&shards, &out, &[]);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let qtys = fs::read_to_string(out.join("quantity_conflicts.jsonl")).unwrap();
+    assert_eq!(qtys.lines().count(), 1, "mod: null 수량 불일치가 나와야 한다: {qtys}");
+
+    // 빈 문자열이나 문자열·null 외 타입은 여전히 거부한다
+    for bad in [serde_json::json!(""), serde_json::json!(123), serde_json::json!(false)] {
+        fs::write(shards.join("qty-00.jsonl"), format!("{}\n", mk(1000, 5, 7, bad.clone()))).unwrap();
+        assert!(!run(&shards, &out, &[]).status.success(), "잘못된 mod {bad} 는 거부돼야 한다");
+    }
+    let _ = fs::remove_dir_all(&root);
+}

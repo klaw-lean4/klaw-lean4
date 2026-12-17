@@ -81,11 +81,14 @@ impl Q {
             art_num: i(&v, "art"),
             para: dumps(field(&v, "para")),
             conds: dumps_get(&v, "conds", "[]"),
-            modal: Some({
-                let m = s(&v, "mod");
-                assert!(!m.is_empty(), "mod 가 비어 있다");
-                m.to_string()
-            }),
+            modal: match field(&v, "mod") {
+                Value::Null => None,
+                Value::String(m) => {
+                    assert!(!m.is_empty(), "mod 가 비어 있다");
+                    Some(m.clone())
+                }
+                x => panic!("mod 가 문자열 또는 null 이 아니다: {x}"),
+            },
             subj: s(&v, "subj").to_string(),
             act: s(&v, "act").to_string(),
             qqual: dumps_get(&v, "qqual", "null"),
