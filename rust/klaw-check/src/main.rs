@@ -6,8 +6,8 @@
 //!
 //! 경계 규칙 (#766):
 //! - 출력 경로가 입력 경로와 같거나 출력끼리 같으면 실행하지 않는다(입력 절삭·서로 덮어쓰기 방지).
-//! - 산출물은 같은 디렉터리의 임시 파일에 쓰고 끝에서 rename 한다. 중간에 실패하면 임시 파일만 지우므로
-//!   이전 실행의 산출물·통계가 새 산출물과 섞이지 않는다.
+//! - 산출물은 같은 디렉터리의 임시 파일에 쓰고, 전부를 만든 뒤 한 번에 rename 한다. 확정 중 실패하면
+//!   옛 산출물 백업을 되돌리므로 이전 실행의 산출물·통계가 새 산출물과 섞이지 않는다.
 //! - 인자는 OsString 으로 읽어 비UTF-8 에서 패닉하지 않고, 중복·옵션 흡수·범위 밖 --jobs 를 명시 오류로 돌려준다.
 
 use klaw_check::py::{dumps, Code};
@@ -250,6 +250,10 @@ fn parse_args() -> R<Args> {
     } else if !snapshot_seen {
         return Err("--detc 에는 --snapshot YYYYMMDD 가 필요하다".into());
     }
+    // 빈 --snapshot 은 날짜 없음(--date "")과 다르다: 준 이상 실제 날짜여야 한다.
+    if snapshot_seen && snapshot.trim().is_empty() {
+        return Err("--snapshot 에 빈 값을 줄 수 없다(YYYYMMDD 필요)".into());
+    }
     if jobs_seen && (jobs == 0 || jobs > MAX_JOBS) {
         return Err(format!("--jobs 는 1 이상 {MAX_JOBS} 이하: {jobs}"));
     }
@@ -343,31 +347,130 @@ impl Sink {
         Ok(())
     }
 
-    /// 임시 파일을 실제 경로로 옮긴다. 옮기기 전에는 이전 산출물이 그대로 남아 있다.
-    fn commit(self) -> R<()> {
-        let Sink { path, tmp, mut w, .. } = self;
+    /// 임시 파일을 비우고 동기화해 확정 준비를 마친다(아직 제자리로 옮기지 않는다).
+    fn finish(self) -> R<Prepared> {
+        let Sink {
+            path, tmp, mut w, ..
+        } = self;
         w.flush()
             .map_err(|e| format!("쓰기 실패: {}: {e}", path.display()))?;
         w.get_ref()
             .sync_all()
             .map_err(|e| format!("쓰기 실패: {}: {e}", path.display()))?;
         drop(w);
-        std::fs::rename(&tmp, &path).map_err(|e| {
-            format!(
-                "산출물을 옮기지 못했다: {} → {}: {e}",
-                tmp.display(),
-                path.display()
-            )
-        })?;
-        temp_forget(&tmp);
-        Ok(())
+        Ok(Prepared { path, tmp })
     }
 }
 
-fn write_text(path: &Path, what: &str, text: &str) -> R<()> {
-    let mut s = Sink::create(path, what)?;
-    s.bytes(text.as_bytes(), what)?;
-    s.commit()
+/// 확정 준비가 끝난 산출물(임시 파일 + 실제 경로).
+struct Prepared {
+    path: PathBuf,
+    tmp: PathBuf,
+}
+
+/// 산출물 전부를 한 번에 확정한다. 모든 임시 파일을 먼저 만들고 비운 뒤,
+/// 옛 산출물을 백업으로 옮기고 새 산출물을 제자리로 옮긴다. 중간에 실패하면
+/// 이미 놓인 새 산출물을 지우고 백업을 되돌려, 새것·옛것이 섞인 조합을 남기지 않는다.
+/// (강제 종료 시에는 백업이 남을 수 있다 — 그 경우에도 새 조합이 완성된 것으로 보지 않는다.)
+fn commit_all(sinks: Vec<Sink>) -> R<()> {
+    let mut prepared: Vec<Prepared> = Vec::with_capacity(sinks.len());
+    for s in sinks {
+        prepared.push(s.finish()?);
+    }
+    // 목적지가 디렉터리면 백업으로 옮겨 버리지 않도록, 무엇도 옮기기 전에 거부한다.
+    for p in &prepared {
+        if let Ok(m) = std::fs::symlink_metadata(&p.path) {
+            if m.file_type().is_dir() {
+                return Err(format!("산출물 자리가 디렉터리다: {}", p.path.display()));
+            }
+        }
+    }
+    // 옛 산출물을 백업 이름으로 옮긴다.
+    let mut backups: Vec<Option<PathBuf>> = Vec::with_capacity(prepared.len());
+    for p in &prepared {
+        if std::fs::symlink_metadata(&p.path).is_err() {
+            backups.push(None);
+            continue;
+        }
+        let parent = match p.path.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        let name = p
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut moved = None;
+        let mut last = String::new();
+        for attempt in 0..100u32 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let bak = parent.join(format!(
+                ".{name}.klaw-check-{}-{nanos}-{attempt}.bak",
+                std::process::id()
+            ));
+            if std::fs::symlink_metadata(&bak).is_ok() {
+                continue;
+            }
+            match std::fs::rename(&p.path, &bak) {
+                Ok(()) => {
+                    temp_register(&bak);
+                    moved = Some(bak);
+                    break;
+                }
+                Err(e) => {
+                    last = e.to_string();
+                    break;
+                }
+            }
+        }
+        match moved {
+            Some(bak) => backups.push(Some(bak)),
+            None => {
+                restore_backups(&prepared, &backups, backups.len());
+                return Err(format!(
+                    "이전 산출물을 백업으로 옮기지 못했다: {}: {last}",
+                    p.path.display()
+                ));
+            }
+        }
+    }
+    // 새 산출물을 제자리로 옮긴다. 실패하면 놓인 새것을 지우고 백업을 되돌린다.
+    for (idx, p) in prepared.iter().enumerate() {
+        if let Err(e) = std::fs::rename(&p.tmp, &p.path) {
+            for q in &prepared[..idx] {
+                let _ = std::fs::remove_file(&q.path);
+            }
+            restore_backups(&prepared, &backups, prepared.len());
+            return Err(format!(
+                "산출물을 옮기지 못했다: {} → {}: {e} (이전 산출물로 되돌렸다)",
+                p.tmp.display(),
+                p.path.display()
+            ));
+        }
+        temp_forget(&p.tmp);
+    }
+    for bak in backups.into_iter().flatten() {
+        if std::fs::remove_file(&bak).is_ok() {
+            temp_forget(&bak);
+        }
+        // 지우지 못한 백업은 임시 파일 정리(temp_cleanup)에 맡긴다.
+    }
+    Ok(())
+}
+
+/// 백업으로 옮겨 둔 옛 산출물을 제자리로 되돌린다(`upto` 개까지).
+fn restore_backups(prepared: &[Prepared], backups: &[Option<PathBuf>], upto: usize) {
+    for (p, bak) in prepared.iter().zip(backups.iter()).take(upto) {
+        if let Some(bak) = bak {
+            if std::fs::rename(bak, &p.path).is_ok() {
+                temp_forget(bak);
+            }
+        }
+    }
 }
 
 /// 빈 줄을 뺀 줄을 n개씩 묶어 읽는다 (줄 앞 BOM 은 떼어 낸다).
@@ -516,9 +619,24 @@ fn run() -> R<()> {
         }
         detc_dirs.push(c);
     }
+    // 부모·자식 디렉터리를 함께 주면 자식 아래 파일이 두 번 세어진다: 자식은 부모에 포함되므로 접는다.
+    // (입력 차례는 그대로 둔다.)
+    let mut kept_dirs: Vec<PathBuf> = Vec::new();
+    for (i, d) in detc_dirs.iter().enumerate() {
+        if detc_dirs
+            .iter()
+            .enumerate()
+            .any(|(j, q)| j != i && d.starts_with(q))
+        {
+            detc_dup_dirs += 1;
+            continue;
+        }
+        kept_dirs.push(d.clone());
+    }
+    let detc_dirs = kept_dirs;
     if detc_dup_dirs > 0 {
         eprintln!(
-            "klaw-check: 경고: --detc 에 같은 디렉터리가 {}번 다시 나왔다 — 한 번만 본다",
+            "klaw-check: 경고: --detc 에 같거나 다른 디렉터리에 포함된 디렉터리가 {}번 다시 나왔다 — 한 번만 본다",
             detc_dup_dirs
         );
     }
@@ -574,6 +692,7 @@ fn run() -> R<()> {
         let got: Vec<R<Option<klaw_check::Law>>> = buf
             .par_iter()
             .map(|line| {
+                check_dup_keys(line, "laws")?;
                 let v: Value =
                     serde_json::from_str(line).map_err(|e| format!("laws: {e}"))?;
                 let Value::Object(o) = v else {
@@ -881,16 +1000,20 @@ fn run() -> R<()> {
         ck.dup_ids.len()
     );
     // 산출물은 모두 성공한 뒤에야 제자리로 옮긴다 (실패하면 이전 산출물이 그대로 남는다).
-    fo.commit()?;
+    // 통계 임시 파일도 확정 전에 만들어, 통계 자리를 쓸 수 없으면 아무것도 옮기지 않는다.
+    let mut sinks = vec![fo];
     if let Some(w) = ro {
-        w.commit()?;
+        sinks.push(w);
     }
     if let Some(w) = oo {
-        w.commit()?;
+        sinks.push(w);
     }
     if let Some(p) = &a.stats_out {
-        write_text(p, "--stats-out", &stats)?;
+        let mut s = Sink::create(p, "--stats-out")?;
+        s.bytes(stats.as_bytes(), "--stats-out")?;
+        sinks.push(s);
     }
+    commit_all(sinks)?;
     Ok(())
 }
 

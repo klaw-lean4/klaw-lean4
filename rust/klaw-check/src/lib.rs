@@ -359,11 +359,10 @@ impl Wrapped {
 /// `serde_json` 은 중복 키에서 마지막 값을 조용히 쓰므로, 경계에서 먼저 드러낸다.
 /// 키를 찾으면 `Some(키)`, 없으면 None. JSON 모양이 깨졌으면 Err(그 판단은 serde 가 한다).
 pub fn dup_key(line: &str) -> R<Option<String>> {
-    const MAX_DEPTH: usize = 64;
     let b = line.as_bytes();
     let mut i = 0usize;
     let mut dup = None;
-    scan_json_value(b, &mut i, 0, MAX_DEPTH, &mut dup)?;
+    scan_json_value(b, &mut i, &mut dup)?;
     Ok(dup)
 }
 
@@ -418,10 +417,28 @@ fn json_key_decoded(raw: &[u8]) -> String {
             b'u' => {
                 let hex = std::str::from_utf8(raw.get(i + 1..i + 5).unwrap_or(b"")).unwrap_or("");
                 let v = u32::from_str_radix(hex, 16).unwrap_or(0xFFFD);
-                let c = char::from_u32(v).unwrap_or('\u{fffd}');
+                // 서로게이트 쌍(\ud83d\ude00)은 실제 문자(😀)와 같은 키다.
+                let mut paired = None;
+                if (0xD800..0xDC00).contains(&v)
+                    && raw.get(i + 5) == Some(&b'\\')
+                    && raw.get(i + 6) == Some(&b'u')
+                {
+                    let hex2 =
+                        std::str::from_utf8(raw.get(i + 7..i + 11).unwrap_or(b"")).unwrap_or("");
+                    if let Ok(lo) = u32::from_str_radix(hex2, 16) {
+                        if (0xDC00..0xE000).contains(&lo) {
+                            paired =
+                                char::from_u32(0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00));
+                        }
+                    }
+                }
+                let c = paired.or_else(|| char::from_u32(v)).unwrap_or('\u{fffd}');
                 let mut buf = [0u8; 4];
                 out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
                 i += 4;
+                if paired.is_some() {
+                    i += 6;
+                }
             }
             other => out.push(other),
         }
@@ -451,79 +468,128 @@ fn key_seen<'a>(keys: &mut Vec<&'a [u8]>, raw: &'a [u8]) -> bool {
     false
 }
 
-fn scan_json_value(b: &[u8], i: &mut usize, depth: usize, max: usize, dup: &mut Option<String>) -> R<()> {
-    if depth > max {
-        return Err(format!("JSON 중첩이 너무 깊다({max} 초과)"));
+/// 반복문으로 훑는다: 재귀 깊이 상한에서 검사를 포기하지 않는다(깊은 중첩에서도 중복 키를 본다).
+fn scan_json_value<'a>(b: &'a [u8], i: &mut usize, dup: &mut Option<String>) -> R<()> {
+    #[derive(PartialEq)]
+    enum Want {
+        /// 객체: 키 또는 `}` (첫 항목) / 키만 (쉼표 뒤)
+        Key { first: bool },
+        Colon,
+        /// 값 하나 (객체 값·배열 원소·최상위)
+        Value { first_in_array: bool },
+        /// 값 뒤: 쉼표 또는 닫는 괄호
+        CommaOrEnd,
     }
-    json_skip_ws(b, i);
-    let Some(&c) = b.get(*i) else {
-        return Err("JSON 값이 잘렸다".into());
-    };
-    match c {
-        b'{' => {
-            *i += 1;
-            let mut keys: Vec<&[u8]> = Vec::new();
-            json_skip_ws(b, i);
-            if b.get(*i) == Some(&b'}') {
-                *i += 1;
-                return Ok(());
-            }
-            loop {
-                json_skip_ws(b, i);
+    struct Frame<'a> {
+        obj: bool,
+        keys: Vec<&'a [u8]>,
+    }
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut want = Want::Value { first_in_array: false };
+    loop {
+        json_skip_ws(b, i);
+        let Some(&c) = b.get(*i) else {
+            return Err("JSON 값이 잘렸다".into());
+        };
+        match want {
+            Want::Key { first } => {
+                if first && c == b'}' {
+                    *i += 1;
+                    stack.pop();
+                    if stack.is_empty() {
+                        return Ok(());
+                    }
+                    want = Want::CommaOrEnd;
+                    continue;
+                }
                 let raw = json_key_span(b, i)?;
-                if key_seen(&mut keys, raw) && dup.is_none() {
+                let frame = stack.last_mut().expect("객체 프레임");
+                if key_seen(&mut frame.keys, raw) && dup.is_none() {
                     *dup = Some(json_key_decoded(raw));
                 }
-                json_skip_ws(b, i);
-                if b.get(*i) != Some(&b':') {
+                want = Want::Colon;
+            }
+            Want::Colon => {
+                if c != b':' {
                     return Err("JSON 객체에 ':' 가 없다".into());
                 }
                 *i += 1;
-                scan_json_value(b, i, depth + 1, max, dup)?;
-                json_skip_ws(b, i);
-                match b.get(*i) {
-                    Some(b',') => *i += 1,
-                    Some(b'}') => {
-                        *i += 1;
+                want = Want::Value { first_in_array: false };
+            }
+            Want::Value { first_in_array } => {
+                if first_in_array && c == b']' {
+                    *i += 1;
+                    stack.pop();
+                    if stack.is_empty() {
                         return Ok(());
                     }
-                    _ => return Err("JSON 객체가 닫히지 않았다".into()),
+                    want = Want::CommaOrEnd;
+                    continue;
                 }
-            }
-        }
-        b'[' => {
-            *i += 1;
-            json_skip_ws(b, i);
-            if b.get(*i) == Some(&b']') {
-                *i += 1;
-                return Ok(());
-            }
-            loop {
-                scan_json_value(b, i, depth + 1, max, dup)?;
-                json_skip_ws(b, i);
-                match b.get(*i) {
-                    Some(b',') => *i += 1,
-                    Some(b']') => {
+                match c {
+                    b'{' => {
                         *i += 1;
-                        return Ok(());
+                        stack.push(Frame { obj: true, keys: Vec::new() });
+                        want = Want::Key { first: true };
                     }
-                    _ => return Err("JSON 배열이 닫히지 않았다".into()),
+                    b'[' => {
+                        *i += 1;
+                        stack.push(Frame { obj: false, keys: Vec::new() });
+                        want = Want::Value { first_in_array: true };
+                    }
+                    b'"' => {
+                        json_key_span(b, i)?;
+                        if stack.is_empty() {
+                            return Ok(());
+                        }
+                        want = Want::CommaOrEnd;
+                    }
+                    _ => {
+                        let st = *i;
+                        while *i < b.len()
+                            && !matches!(b[*i], b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r')
+                        {
+                            *i += 1;
+                        }
+                        if *i == st {
+                            return Err("JSON 값이 비었다".into());
+                        }
+                        if stack.is_empty() {
+                            return Ok(());
+                        }
+                        want = Want::CommaOrEnd;
+                    }
                 }
             }
-        }
-        b'"' => {
-            json_key_span(b, i)?;
-            Ok(())
-        }
-        _ => {
-            let st = *i;
-            while *i < b.len() && !matches!(b[*i], b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r') {
-                *i += 1;
+            Want::CommaOrEnd => {
+                let frame = stack.last().expect("부모 프레임");
+                let close = if frame.obj { b'}' } else { b']' };
+                match c {
+                    b',' => {
+                        *i += 1;
+                        want = if frame.obj {
+                            Want::Key { first: false }
+                        } else {
+                            Want::Value { first_in_array: false }
+                        };
+                    }
+                    c if c == close => {
+                        *i += 1;
+                        stack.pop();
+                        if stack.is_empty() {
+                            return Ok(());
+                        }
+                        want = Want::CommaOrEnd;
+                    }
+                    _ => {
+                        return Err(if frame.obj {
+                            "JSON 객체가 닫히지 않았다".into()
+                        } else {
+                            "JSON 배열이 닫히지 않았다".into()
+                        });
+                    }
+                }
             }
-            if *i == st {
-                return Err("JSON 값이 비었다".into());
-            }
-            Ok(())
         }
     }
 }
@@ -2117,7 +2183,13 @@ pub fn glob_xml(d: &str) -> R<Globbed> {
                 continue;
             }
             if name.ends_with(".xml") {
-                out.files.push(p.to_string_lossy().into_owned());
+                // FIFO·소켓·장치 파일을 읽으면 무기한 멈출 수 있다: 일반 파일만 읽는다
+                // (일반 파일을 가리키는 심볼릭 링크는 따라간다).
+                if ft.is_file() || (ft.is_symlink() && p.is_file()) {
+                    out.files.push(p.to_string_lossy().into_owned());
+                } else {
+                    out.skipped.push(format!("일반 파일이 아님: {}", p.display()));
+                }
             } else if name.to_ascii_lowercase().ends_with(".xml") {
                 out.skipped.push(format!("대문자 확장자(.xml 이 아님): {}", p.display()));
             }
@@ -2806,6 +2878,24 @@ pub struct DetcFileOut {
 
 pub fn detc_file(ck: &Checker, f: &str, snapshot: &str) -> R<DetcFileOut> {
     const WANT: &[&str] = &["주문", "전문", "사건번호", "종국일자", "선고일자"];
+    // FIFO 등을 읽으면 무기한 멈출 수 있다: 일반 파일이 아니면 읽지 않는다.
+    match std::fs::metadata(f) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => {
+            return Ok(DetcFileOut {
+                seen: false,
+                skip: Some("일반 파일이 아님".into()),
+                faults: vec![],
+            })
+        }
+        Err(e) => {
+            return Ok(DetcFileOut {
+                seen: false,
+                skip: Some(format!("읽기 실패: {e}")),
+                faults: vec![],
+            })
+        }
+    }
     let raw = match std::fs::read(f) {
         Ok(r) => r,
         Err(e) => return Ok(DetcFileOut { seen: false, skip: Some(format!("읽기 실패: {e}")), faults: vec![] }),
@@ -3959,6 +4049,16 @@ mod tests {
         assert_eq!(dup_key(r#"[{"a":1},{"b":2}]"#).unwrap(), None);
         assert_eq!(dup_key(r#"{"a":"\"q\"","b":"x"}"#).unwrap(), None);
         assert!(dup_key("{oops").is_err());
+        // 서로게이트 쌍 이스케이프와 실제 문자는 같은 키다.
+        assert_eq!(
+            dup_key("{\"\\ud83d\\ude00\":1,\"😀\":2}").unwrap().as_deref(),
+            Some("😀")
+        );
+        // 깊이 64를 넘어도 검사를 포기하지 않는다.
+        let deep = format!("{}{{\"k\":1,\"k\":2}}{}", "{\"a\":".repeat(100), "}".repeat(100));
+        assert_eq!(dup_key(&deep).unwrap().as_deref(), Some("k"));
+        let deep_ok = format!("{}1{}", "{\"a\":".repeat(100), "}".repeat(100));
+        assert_eq!(dup_key(&deep_ok).unwrap(), None);
     }
 
     #[test]

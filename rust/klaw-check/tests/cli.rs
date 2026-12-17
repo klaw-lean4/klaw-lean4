@@ -693,3 +693,112 @@ fn junyong_idx_bom_and_duplicates_are_handled() {
     assert!(st.contains("\"junyong\": 1"), "{st}");
     assert!(st.contains("\"junyong_idx_dups\": 1"), "{st}");
 }
+
+// ------------------------------------------------------------ 리뷰 지적 해소 (#804)
+
+#[test]
+fn empty_snapshot_is_an_error() {
+    let c = Case::new("empty_snapshot");
+    let dir = c.mkdir("d");
+    let mut args = with_stats(c.base(), &c);
+    arg(&mut args, "--detc", &dir);
+    arg(&mut args, "--snapshot", "");
+    let o = c.run(&args);
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+    assert!(stderr(&o).contains("--snapshot"), "{}", stderr(&o));
+}
+
+#[test]
+fn nested_detc_directory_is_counted_once() {
+    let c = Case::new("detc_nested");
+    let dir = c.mkdir("d");
+    let sub = Path::new(&dir).join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("a.xml"), "<root/>").unwrap();
+    // 자식을 먼저 줘도 부모에 포함되므로 한 번만 센다.
+    let mut args = with_stats(c.base(), &c);
+    arg(
+        &mut args,
+        "--detc",
+        &format!("{},{}", sub.to_str().unwrap(), dir),
+    );
+    arg(&mut args, "--snapshot", "20260101");
+    let o = c.run(&args);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let st = stats(&c);
+    assert!(st.contains("\"detc_seen\": 1"), "{st}");
+    assert!(st.contains("\"detc_dup_dirs\": 1"), "{st}");
+}
+
+#[cfg(unix)]
+#[test]
+fn detc_fifo_xml_is_skipped_not_read() {
+    let c = Case::new("detc_fifo");
+    let dir = c.mkdir("d");
+    let d = Path::new(&dir);
+    std::fs::write(d.join("ok.xml"), "<root/>").unwrap();
+    let fifo = d.join("pipe.xml");
+    let st = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(st.success());
+    let mut args = with_stats(c.base(), &c);
+    arg(&mut args, "--detc", &dir);
+    arg(&mut args, "--snapshot", "20260101");
+    let o = c.run(&args);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let s = stats(&c);
+    assert!(s.contains("\"detc_seen\": 1"), "{s}");
+    assert!(s.contains("\"detc_skipped\": 1"), "{s}");
+}
+
+#[test]
+fn duplicate_law_key_is_an_error() {
+    let c = Case::new("dup_law_key");
+    let laws = c.write(
+        "laws.jsonl",
+        "{\"id\":\"L1\",\"id\":\"L2\",\"name\":\"가시험법\",\"articles\":[]}\n",
+    );
+    let empty = c.write("empty.jsonl", "");
+    let mut args = vec!["--laws".to_string(), laws];
+    arg(&mut args, "--refs", &empty);
+    arg(&mut args, "--deleg", &empty);
+    arg(&mut args, "--junyong-idx", &empty);
+    arg(&mut args, "--faults-out", &c.s("faults.jsonl"));
+    let o = c.run(&args);
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+    assert!(stderr(&o).contains("두 번"), "{}", stderr(&o));
+}
+
+#[test]
+fn stats_out_directory_keeps_previous_outputs() {
+    let c = Case::new("stats_is_dir");
+    c.write("faults.jsonl", "{\"old\":true}\n");
+    let stats_dir = c.mkdir("s.json");
+    let mut args = c.base();
+    arg(&mut args, "--stats-out", &stats_dir);
+    let o = c.run(&args);
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+    assert_eq!(
+        c.read("faults.jsonl"),
+        "{\"old\":true}\n",
+        "통계 확정 실패가 앞 산출물만 새것으로 바꾸면 안 된다"
+    );
+    assert!(c.path("s.json").is_dir(), "디렉터리를 옮겨 버리면 안 된다");
+}
+
+#[test]
+fn refs_out_directory_keeps_previous_outputs_and_stats() {
+    let c = Case::new("refs_is_dir");
+    c.write("faults.jsonl", "{\"old\":true}\n");
+    c.write("s.json", "{\"laws\": 99}\n");
+    let refs_dir = c.mkdir("refs2.jsonl");
+    let mut args = with_stats(c.base(), &c);
+    arg(&mut args, "--refs-out", &refs_dir);
+    let o = c.run(&args);
+    assert_eq!(code(&o), 2, "{}", stderr(&o));
+    assert_eq!(c.read("faults.jsonl"), "{\"old\":true}\n");
+    assert_eq!(c.read("s.json"), "{\"laws\": 99}\n");
+    assert!(
+        c.path("refs2.jsonl").is_dir(),
+        "디렉터리를 옮겨 버리면 안 된다"
+    );
+}
