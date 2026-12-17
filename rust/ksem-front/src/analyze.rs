@@ -13,7 +13,11 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::LazyLock;
 
 static DEF_RX: LazyLock<Regex> = LazyLock::new(|| {
-    re(r#"^"?(?P<term>[^"]{1,40}?)"?(?:이란|란|이라 함은|라 함은)\s*(?P<body>.*?)(?:을|를)?\s*말한다$"#)
+    re(concat!(
+        r#"^(?:(?:이|같은)\s*(?:법|영|규칙|조례|편|장|절|관|조|항)(?:\s*(?:및|과|와)\s*(?:이|같은)?\s*(?:법|영|규칙|조례|편|장|절|관|조|항|⟦R\d+⟧))?\s*에서\s*(?:사용하는\s*)?)?"#,
+        r#"(?:["“](?P<qterm>[^"”]{1,40})["”]|(?P<term>[^"“”]{1,40}?))\s*"#,
+        r#"(?:이란|란|이라\s*함은|라\s*함은)\s*(?P<body>.*?)(?:을|를)?\s*말한다$"#,
+    ))
 });
 static ITEM_END_RX: LazyLock<Regex> = LazyLock::new(|| re(r"(?:다|것)\.?$"));
 static DELETED_ONLY_RX: LazyLock<Regex> =
@@ -539,7 +543,12 @@ fn analyze_clause_with(clause: &str, nouns: &HashSet<String>) -> (bool, V) {
     };
     if p.mode == "DEF" {
         if let Some(m) = py::search(&DEF_RX, s) {
-            let term = m.name("term").unwrap().as_str().trim_matches(['"', ' ']);
+            let term = m
+                .name("qterm")
+                .or_else(|| m.name("term"))
+                .unwrap()
+                .as_str()
+                .trim_matches(['"', '“', '”', ' ']);
             let body = m.name("body").unwrap().as_str();
             let ir = dict! {"mod" => V::s("DEF"), "term" => V::s(term), "body" => V::s(body)};
             return (true, with(&base, vec![("rule", V::s(p.rule)), ("readings", V::i(1)), ("ir", V::List(vec![ir]))]));
@@ -785,6 +794,79 @@ pub fn analyze_item_with_table(text: &str, table: &kterm::TermTable) -> (bool, V
 fn analyze_item_inner(s: &str, nouns: &HashSet<String>) -> (bool, V) {
     if s.is_empty() {
         return (true, dict! {"rule" => V::s("empty"), "readings" => V::i(1), "ir" => V::List(vec![])});
+    }
+    let sents = sentences(s);
+    if sents.len() > 1 && py::is_match(&ITEM_END_RX, s) {
+        let mut all_ok = true;
+        let mut first_rule: Option<String> = None;
+        let mut first_ir: Option<Vec<V>> = None;
+        let mut first_readings: V = V::i(1);
+        let mut first_trunc = false;
+        let mut merged_refs: Vec<String> = Vec::new();
+        let mut extra_clauses: Vec<V> = Vec::new();
+        let mut first_fail: Option<V> = None;
+        for (si, sent) in sents.iter().enumerate() {
+            let is_proviso = py::is_match(&PROVISO, sent);
+            let body = py::sub(&PROVISO, sent, "", 1);
+            for cl in clauses(&body) {
+                let cl = cl.trim_end_matches('.');
+                if cl.is_empty() || cl.len() >= s.len() {
+                    continue;
+                }
+                let (ok_c, res_c) = analyze_clause_with(cl, nouns);
+                if let Some(V::List(rs)) = res_c.get("refs") {
+                    for rv in rs {
+                        if let V::Str(rs_str) = rv {
+                            merged_refs.push(rs_str.clone());
+                        }
+                    }
+                }
+                if !ok_c {
+                    all_ok = false;
+                    if first_fail.is_none() {
+                        first_fail = Some(res_c);
+                    }
+                    continue;
+                }
+                if first_ir.is_none() {
+                    if let Some(V::Str(r)) = res_c.get("rule") {
+                        first_rule = Some(r.clone());
+                    }
+                    if let Some(V::List(irs)) = res_c.get("ir") {
+                        first_ir = Some(irs.clone());
+                    }
+                    if let Some(rd) = res_c.get("readings") {
+                        first_readings = rd.clone();
+                    }
+                    first_trunc = matches!(res_c.get("readings_truncated"), Some(V::Bool(true)));
+                } else {
+                    let mut c_out = res_c;
+                    c_out.set("sent", V::i(si as i64));
+                    c_out.set("role", V::s(if is_proviso { "proviso" } else { "main" }));
+                    extra_clauses.push(c_out);
+                }
+            }
+        }
+        if all_ok {
+            if let (Some(rule), Some(ir)) = (first_rule, first_ir) {
+                let mut out = dict! {
+                    "rule" => V::s(&rule),
+                    "readings" => first_readings,
+                    "ir" => V::List(ir),
+                    "refs" => V::strs(&merged_refs)
+                };
+                if first_trunc {
+                    out.set("readings_truncated", V::Bool(true));
+                }
+                if !extra_clauses.is_empty() {
+                    out.set("extra_clauses", V::List(extra_clauses));
+                }
+                return (true, out);
+            }
+        }
+        if let Some(fail_res) = first_fail {
+            return (false, fail_res);
+        }
     }
     if py::is_match(&ITEM_END_RX, s) && lex_pred(&lex_refs(s, None).s).is_some() {
         return analyze_clause_with(s.trim_end_matches('.'), nouns);
@@ -1470,6 +1552,57 @@ mod tests {
         } else {
             panic!("ir 목록 기대: {:?}", out3[0]);
         }
+    }
+
+    #[test]
+    fn issue_640_def_scope_prefix_and_multi_sentence_item() {
+        // 1) 범위 접두어 + 따옴표 정의
+        let out1 = analyze_text(r#"이 법에서 "전역용어"란 국가 전력망 설비를 말한다."#, false);
+        assert_eq!(out1.len(), 1);
+        assert_eq!(out1[0].get("ok"), Some(&V::Bool(true)), "{out1:?}");
+        let ir1 = match out1[0].get("ir") {
+            Some(V::List(xs)) => &xs[0],
+            other => panic!("ir 기대: {other:?}"),
+        };
+        assert_eq!(ir1.get("mod"), Some(&V::s("DEF")));
+        assert_eq!(ir1.get("term"), Some(&V::s("전역용어")));
+        assert_eq!(ir1.get("body"), Some(&V::s("국가 전력망 설비")));
+
+        // 2) 범위 접두어 + 무인용어 정의
+        let out2 = analyze_text("이 법에서 무인용어란 지역 배전망 설비를 말한다.", false);
+        assert_eq!(out2.len(), 1);
+        assert_eq!(out2[0].get("ok"), Some(&V::Bool(true)), "{out2:?}");
+        let ir2 = match out2[0].get("ir") {
+            Some(V::List(xs)) => &xs[0],
+            other => panic!("ir 기대: {other:?}"),
+        };
+        assert_eq!(ir2.get("mod"), Some(&V::s("DEF")));
+        assert_eq!(ir2.get("term"), Some(&V::s("무인용어")));
+        assert_eq!(ir2.get("body"), Some(&V::s("지역 배전망 설비")));
+
+        // 3) 범위 접두어('이 항에서') + 인용 포함 정의
+        let out3 = analyze_text(r#"이 항에서 "전용구역"이란 제1항의 관할 구역을 말한다."#, false);
+        assert_eq!(out3.len(), 1);
+        assert_eq!(out3[0].get("ok"), Some(&V::Bool(true)), "{out3:?}");
+        let ir3 = match out3[0].get("ir") {
+            Some(V::List(xs)) => &xs[0],
+            other => panic!("ir 기대: {other:?}"),
+        };
+        assert_eq!(ir3.get("mod"), Some(&V::s("DEF")));
+        assert_eq!(ir3.get("term"), Some(&V::s("전용구역")));
+
+        // 4) 호 내 다문장 정의('... 말한다. 다만, ... 제외한다.')가 DEF로 파싱됨
+        let (ok4, res4) = analyze_item(
+            r#"2. "단서시설"이란 토지에 정착하는 영구 구조물을 말한다. 다만, 임시천막은 제외한다."#,
+        );
+        assert!(ok4, "다문장 정의 호 파싱 실패: {res4:?}");
+        let ir4 = match res4.get("ir") {
+            Some(V::List(xs)) => &xs[0],
+            other => panic!("ir 기대: {other:?}"),
+        };
+        assert_eq!(ir4.get("mod"), Some(&V::s("DEF")), "DEF 기대: {res4:?}");
+        assert_eq!(ir4.get("term"), Some(&V::s("단서시설")));
+        assert_eq!(ir4.get("body"), Some(&V::s("토지에 정착하는 영구 구조물")));
     }
 }
 

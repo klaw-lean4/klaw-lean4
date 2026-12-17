@@ -265,6 +265,14 @@ struct AggSubCand {
     homonym: bool,
 }
 
+fn effective_rel_cd(rel: &TermRelation) -> String {
+    let name = rel.rel_name.trim();
+    if rel.rel_cd == REL_SYNONYM && !name.is_empty() && name != "동의어" {
+        return format!("CONFLICT:{name}");
+    }
+    rel.rel_cd.clone()
+}
+
 /// 캐시된 법령용어/연계 관계와 실패 문장을 바탕으로 게이트를 실행한다.
 pub fn run_gate(
     legal_terms: &[LegalTerm],
@@ -454,7 +462,8 @@ pub fn run_gate(
         if rel.homonym || rel.note.contains("동음이의") {
             homonym_daily_names.insert(rel.daily_term.clone());
         }
-        if rel.rel_cd == REL_SYNONYM && rel.daily_term != rel.legal_term {
+        let rel_cd = effective_rel_cd(rel);
+        if rel_cd == REL_SYNONYM && rel.daily_term != rel.legal_term {
             syn_targets_by_find
                 .entry(rel.daily_term.clone())
                 .or_default()
@@ -468,6 +477,7 @@ pub fn run_gate(
         if !sub_fails.iter().any(|r| r.text.contains(&rel.daily_term)) {
             continue;
         }
+        let rel_cd = effective_rel_cd(rel);
         let is_hom = rel.homonym
             || rel.note.contains("동음이의")
             || homonym_daily_names.contains(&rel.daily_term)
@@ -476,10 +486,8 @@ pub fn run_gate(
             .entry((rel.daily_term.clone(), rel.legal_term.clone()))
             .and_modify(|e| {
                 e.homonym |= is_hom;
-                if rel.rel_cd != REL_SYNONYM
-                    && (e.rel_cd == REL_SYNONYM || rel.rel_cd < e.rel_cd)
-                {
-                    e.rel_cd = rel.rel_cd.clone();
+                if rel_cd != REL_SYNONYM && (e.rel_cd == REL_SYNONYM || rel_cd < e.rel_cd) {
+                    e.rel_cd = rel_cd.clone();
                 }
                 if !rel.rel_id.is_empty() && (e.rel_id.is_empty() || rel.rel_id < e.rel_id) {
                     e.rel_id = rel.rel_id.clone();
@@ -492,7 +500,7 @@ pub fn run_gate(
                 find: rel.daily_term.clone(),
                 to: rel.legal_term.clone(),
                 rel_id: rel.rel_id.clone(),
-                rel_cd: rel.rel_cd.clone(),
+                rel_cd,
                 source: rel.source.clone(),
                 homonym: is_hom,
             });
