@@ -309,8 +309,11 @@ pub fn extract_paras_and_items(body: &Value) -> Result<(Vec<i64>, Vec<String>)> 
                             else {
                                 continue;
                             };
-                            if (sno as usize) <= GANADA.len() {
-                                items.push(format!("{path}.{}", GANADA[(sno - 1) as usize]));
+                            if let Some(ch) = usize::try_from(sno - 1)
+                                .ok()
+                                .and_then(|idx| GANADA.get(idx))
+                            {
+                                items.push(format!("{path}.{ch}"));
                             } else {
                                 items.push(format!("{path}.{sno}"));
                             }
@@ -1242,7 +1245,7 @@ mod tests {
         let body = json!({
             "paras": [
                 {"no": 0, "items": [
-                    {"no": 1000, "subs": [{"no": 1}, {"no": 0}, {"no": "2"}]},
+                    {"no": 1000, "subs": [{"no": 1}, {"no": 0}, {"no": "2"}, {"no": 4_294_967_297i64}]},
                     {"no": 0},
                     {"no": -1000},
                     {"no": 500},
@@ -1254,7 +1257,7 @@ mod tests {
         });
         let (paras, items) = extract_paras_and_items(&body).unwrap();
         assert_eq!(paras, vec![2]);
-        assert_eq!(items, vec!["0.1", "0.1.가", "2.2의1"]);
+        assert_eq!(items, vec!["0.1", "0.1.가", "0.1.4294967297", "2.2의1"]);
 
         // 항 번호가 없거나 비정수·음수면 항 0으로 접지 않고 오류다.
         for bad_para in [json!({"items": []}), json!({"no": "1"}), json!({"no": -1})] {
