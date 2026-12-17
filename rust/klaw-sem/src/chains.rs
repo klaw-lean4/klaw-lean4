@@ -16,7 +16,35 @@ pub struct LawBrief {
     pub context: bool,
 }
 
-const ROOT: &str = "ROOT";
+const ROOT: &str = "\u{0}ROOT";
+
+/// 실제 법령 id 와 절대 겹치지 않는 뿌리 표지(제어 문자 U+0000 로 시작해 법령 id 가 될 수 없다, #760).
+fn root() -> String {
+    ROOT.to_string()
+}
+
+/// 위임 사슬에서 버려진 간선 보고 (#760)
+#[derive(Debug, Default)]
+pub struct ChainReport {
+    /// 법령 목록에 없는 id 를 가리킨 인용(수준을 가를 수 없어 간선을 버렸다)
+    pub unknown_ref_laws: BTreeSet<String>,
+    /// 버린 간선 수
+    pub dropped_edges: usize,
+}
+
+impl ChainReport {
+    pub fn warn(&self) {
+        if self.dropped_edges > 0 {
+            let sample: Vec<String> = self.unknown_ref_laws.iter().take(10).cloned().collect();
+            eprintln!(
+                "klaw-sem: 위임 사슬에서 간선 {}개를 버렸습니다(법령 목록에 없는 id {}건{})",
+                self.dropped_edges,
+                self.unknown_ref_laws.len(),
+                if sample.is_empty() { String::new() } else { format!(": {}", sample.join(", ")) }
+            );
+        }
+    }
+}
 
 fn same_family(child_name: Option<&str>, parent_name: Option<&str>) -> bool {
     let (Some(cn), Some(pn)) = (child_name, parent_name) else {
@@ -28,20 +56,30 @@ fn same_family(child_name: Option<&str>, parent_name: Option<&str>) -> bool {
 
 /// refs 는 (src, dst) 들 (dst 가 None/빈 글이면 None)
 pub fn delegation_chains<I: IntoIterator<Item = (Option<String>, Option<String>)>>(laws: &[LawBrief], refs: I) -> Map<String, Value> {
+    delegation_chains_with_report(laws, refs).0
+}
+
+/// 위임 사슬과 그 과정에서 버린 간선 보고를 함께 돌려준다 (#760).
+pub fn delegation_chains_with_report<I: IntoIterator<Item = (Option<String>, Option<String>)>>(
+    laws: &[LawBrief],
+    refs: I,
+) -> (Map<String, Value>, ChainReport) {
     let mut lv: IndexMap<&str, i64> = IndexMap::new();
     let mut names: HashMap<&str, Option<&str>> = HashMap::new();
     for l in laws {
         lv.insert(&l.id, level_of(l.kind.as_deref(), l.name.as_deref()));
         names.insert(&l.id, l.name.as_deref());
     }
+    let root_s = root();
     let mut g: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut parents: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut edge_weight: HashMap<(String, String), usize> = HashMap::new();
     for (lid, v) in &lv {
         if *v <= 1 {
-            g.entry(ROOT.into()).or_default().insert(lid.to_string());
+            g.entry(root_s.clone()).or_default().insert(lid.to_string());
         }
     }
+    let mut report = ChainReport::default();
     for (a, b) in refs {
         let b = match b {
             Some(b) if !b.is_empty() => b,
@@ -50,8 +88,28 @@ pub fn delegation_chains<I: IntoIterator<Item = (Option<String>, Option<String>)
         if a.as_deref() == Some(b.as_str()) {
             continue;
         }
-        let lb = lv.get(b.as_str()).copied().unwrap_or(9);
-        let la = a.as_deref().and_then(|a| lv.get(a).copied()).unwrap_or(0);
+        let lb = match lv.get(b.as_str()) {
+            Some(x) => *x,
+            None => {
+                report.unknown_ref_laws.insert(b.clone());
+                report.dropped_edges += 1;
+                continue;
+            }
+        };
+        let la = match a.as_deref() {
+            Some(a) => match lv.get(a) {
+                Some(x) => *x,
+                None => {
+                    report.unknown_ref_laws.insert(a.to_string());
+                    report.dropped_edges += 1;
+                    continue;
+                }
+            },
+            None => {
+                report.dropped_edges += 1;
+                continue;
+            }
+        };
         if lb < la {
             let a = a.unwrap();
             *edge_weight.entry((b.clone(), a.clone())).or_insert(0) += 1;
@@ -59,12 +117,12 @@ pub fn delegation_chains<I: IntoIterator<Item = (Option<String>, Option<String>)
             g.entry(b).or_default().insert(a);
         }
     }
-    let idom = dominators(&g, ROOT);
+    let idom = dominators(&g, &root_s);
     // 다중 상위법령 인용으로 직접 지배자가 ROOT 로 붕괴한 하위법령(lv > 1)은
     // ROOT 도달 가능한 직계 상위법령 중 동일 법령군(근접 위계 우선)·인용 빈도·근접 위계·ID 순으로 주 상위법령을 선택해 위계 사슬을 보존한다 (#643).
     let eff_parent = |x: &str| -> &str {
         let p = idom[x].as_str();
-        if p != ROOT || lv.get(x).copied().unwrap_or(0) <= 1 {
+        if p != root_s.as_str() || lv.get(x).copied().unwrap_or(0) <= 1 {
             return p;
         }
         let Some(cands) = parents.get(x) else {
@@ -73,7 +131,7 @@ pub fn delegation_chains<I: IntoIterator<Item = (Option<String>, Option<String>)
         let x_name = names.get(x).copied().flatten();
         let best = cands
             .iter()
-            .filter(|c| c.as_str() != ROOT && idom.contains_key(c.as_str()))
+            .filter(|c| c.as_str() != root_s.as_str() && idom.contains_key(c.as_str()))
             .max_by(|a, b| {
                 let sf_a = same_family(x_name, names.get(a.as_str()).copied().flatten());
                 let sf_b = same_family(x_name, names.get(b.as_str()).copied().flatten());
@@ -93,7 +151,7 @@ pub fn delegation_chains<I: IntoIterator<Item = (Option<String>, Option<String>)
     };
     let mut out = Map::new();
     for (v, _) in idom.iter() {
-        if v == ROOT {
+        if v.as_str() == root_s.as_str() {
             continue;
         }
         let mut chain = vec![];
@@ -103,7 +161,7 @@ pub fn delegation_chains<I: IntoIterator<Item = (Option<String>, Option<String>)
             if !seen.insert(x) {
                 break;
             }
-            if x != ROOT {
+            if x != root_s.as_str() {
                 chain.push(match names.get(x) {
                     Some(Some(n)) => Value::String(n.to_string()),
                     Some(None) => Value::Null,
@@ -111,7 +169,7 @@ pub fn delegation_chains<I: IntoIterator<Item = (Option<String>, Option<String>)
                 });
             }
             let p = eff_parent(x);
-            if p == x || p == ROOT {
+            if p == x || p == root_s.as_str() {
                 break;
             }
             x = p;
@@ -119,7 +177,19 @@ pub fn delegation_chains<I: IntoIterator<Item = (Option<String>, Option<String>)
         chain.reverse();
         out.insert(v.clone(), Value::Array(chain));
     }
-    out
+    // 뿌리에서 닿지 않는 법령도 자기 이름 한 칸짜리 사슬로 남긴다(호출부가 누락과 구분할 수 있게, #760).
+    for (id, _) in lv.iter() {
+        if *id == root_s.as_str() || out.contains_key(*id) {
+            continue;
+        }
+        let name = match names.get(id) {
+            Some(Some(n)) => Value::String((*n).to_string()),
+            Some(None) => Value::Null,
+            None => Value::String((*id).to_string()),
+        };
+        out.insert((*id).to_string(), Value::Array(vec![name]));
+    }
+    (out, report)
 }
 
 /// 직접 지배자 (역후위 순서로 넣은 표)
@@ -203,6 +273,44 @@ pub fn dominators(g: &HashMap<String, BTreeSet<String>>, entry: &str) -> IndexMa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn brief(id: &str, name: &str, kind: &str) -> LawBrief {
+        LawBrief { id: id.into(), name: Some(name.into()), kind: Some(kind.into()), context: false }
+    }
+
+    /// #760: 센티넬과 같은 id(`ROOT`)인 법령은 결과에서 빠지고 사슬이 끊겼다.
+    #[test]
+    fn issue_760_law_with_sentinel_id_keeps_chain() {
+        let laws = vec![brief("ROOT", "루트법", "법률"), brief("E1", "루트법 시행령", "대통령령")];
+        let refs = vec![(Some("E1".to_string()), Some("ROOT".to_string()))];
+        let chains = delegation_chains(&laws, refs);
+        assert_eq!(chains.get("ROOT"), Some(&serde_json::json!(["루트법"])), "ROOT id 법령이 사라짐: {chains:?}");
+        assert_eq!(
+            chains.get("E1"),
+            Some(&serde_json::json!(["루트법", "루트법 시행령"])),
+            "ROOT id 법령을 인용한 사슬이 끊김: {chains:?}"
+        );
+    }
+
+    /// #760: 도달할 수 없는 하위 법령은 결과에 아예 없어 호출부가 구분할 수 없었다.
+    #[test]
+    fn issue_760_unreachable_law_still_reported() {
+        let laws = vec![brief("L1", "테스트법", "법률"), brief("O9", "고아 조례", "조례")];
+        let chains = delegation_chains(&laws, Vec::new());
+        assert_eq!(chains.get("O9"), Some(&serde_json::json!(["고아 조례"])), "도달 불가 법령 누락: {chains:?}");
+    }
+
+    /// #760: 모르는 src/dst 간선은 수준 비교를 통과하지 못해 보고 없이 사라졌다.
+    #[test]
+    fn issue_760_unknown_ref_laws_reported() {
+        let laws = vec![brief("L1", "테스트법", "법률")];
+        let refs = vec![(Some("X1".to_string()), Some("L1".to_string()))];
+        let (_chains, rep) = delegation_chains_with_report(&laws, refs);
+        assert_eq!(rep.unknown_ref_laws.len(), 1, "모르는 법령 id 가 보고되지 않음: {rep:?}");
+        assert!(rep.unknown_ref_laws.contains("X1"));
+        assert_eq!(rep.dropped_edges, 1);
+    }
+
     #[test]
     fn diamond() {
         let mut g: HashMap<String, BTreeSet<String>> = HashMap::new();

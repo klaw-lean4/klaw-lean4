@@ -218,9 +218,15 @@ fn parse_targets(lab: &str, r_art: i64, recs: &[Value], x: &Rx) -> Option<Vec<(O
             Some(0)
         };
         let ta = cur_art.unwrap();
+        // `제2조제0항`·`제1호의0` 처럼 적힌 0 은 "전체" 와일드카드가 아니라 잘못된 인용이다 (#760)
+        if (has_para && tp == Some(0)) || (has_item && ti == Some(0)) || (has_mok && tm == Some(0)) {
+            return None;
+        }
         let cur = (ta, tp, ti, tm);
 
         if is_range {
+            // 범위의 가운데를 채우지 못하는 인용(역방향·100개 초과·단위 불일치)은 양끝만 검사하지 않고 범위 밖으로 돌린다 (#760)
+            let mut span_ok = false;
             if let (Some((Some(a1), Some(p1), Some(i1), Some(m1))), (Some(a2), Some(p2), Some(i2), Some(m2))) = (prev, cur) {
                 if p1 == 0 && p2 == 0 && i1 == 0 && i2 == 0 && m1 == 0 && m2 == 0 && a2 > a1 {
                     let mut mids: BTreeSet<i64> = recs
@@ -233,10 +239,15 @@ fn parse_targets(lab: &str, r_art: i64, recs: &[Value], x: &Rx) -> Option<Vec<(O
                             mids.insert(n * 1000);
                         }
                     }
+                    if mids.is_empty() {
+                        return None;
+                    }
+                    span_ok = true;
                     for c in mids {
                         out.push((Some(c), Some(0), Some(0), Some(0)));
                     }
                 } else if a1 == a2 && i1 == 0 && i2 == 0 && m1 == 0 && m2 == 0 && p1 > 0 && p2 > p1 && p2 - p1 <= 100 {
+                    span_ok = true;
                     for p in (p1 + 1)..p2 {
                         out.push((Some(a1), Some(p), Some(0), Some(0)));
                     }
@@ -250,14 +261,19 @@ fn parse_targets(lab: &str, r_art: i64, recs: &[Value], x: &Rx) -> Option<Vec<(O
                     && i2 % 1000 == 0
                     && (i2 - i1) / 1000 <= 100
                 {
+                    span_ok = true;
                     for n in (i1 / 1000 + 1)..(i2 / 1000) {
                         out.push((Some(a1), Some(p1), Some(n * 1000), Some(0)));
                     }
                 } else if a1 == a2 && p1 == p2 && i1 == i2 && i1 > 0 && m1 > 0 && m2 > m1 && m2 <= GANADA.len() as i64 {
+                    span_ok = true;
                     for m in (m1 + 1)..m2 {
                         out.push((Some(a1), Some(p1), Some(i1), Some(m)));
                     }
                 }
+            }
+            if !span_ok {
+                return None;
             }
         }
         out.push(cur);
@@ -289,21 +305,25 @@ pub fn law_targets(sem_path: &Path, id: &Value, name: &Value) -> R<(Vec<Value>, 
     let mut st = Counter::default();
     let f = match std::fs::File::open(sem_path) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((out, st)),
+        // sem 파일이 없는 법령을 빈 결과로 성공시키지 않는다(`--sem-dir` 오타가 조용히 지나갔다, #760)
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("sem 파일이 없습니다: {}", sem_path.display()))
+        }
         Err(e) => return Err(e.to_string()),
     };
     let mut recs: Vec<Value> = vec![];
     for line in BufReader::new(f).lines() {
         let line = line.map_err(|e| e.to_string())?;
         let r: Value = serde_json::from_str(&line).map_err(|e| format!("JSONDecodeError: {e}"))?;
-        if !truthy(r.get("_meta")) {
+        if r.get("_meta").is_none() {
             recs.push(r);
         }
     }
     let x = rx();
     for r in &recs {
         let m = r.get("mod").and_then(|v| v.as_str());
-        if !m.map(|m| PEN_MODS.contains(&m)).unwrap_or(false) || !truthy(r.get("ok")) {
+        // `ok: "false"` 같은 문자열은 참이 아니다 (#760)
+        if !m.map(|m| PEN_MODS.contains(&m)).unwrap_or(false) || r.get("ok") != Some(&Value::Bool(true)) {
             continue;
         }
         let mut idxs: BTreeSet<i64> = BTreeSet::new();
@@ -336,7 +356,10 @@ pub fn law_targets(sem_path: &Path, id: &Value, name: &Value) -> R<(Vec<Value>, 
                 }
             }
         }
-        let _ = big; // 64비트를 넘는 번호는 refs 길이보다 커서 늘 건너뛴다
+        if big {
+            // 64비트를 넘는 번호는 refs 길이보다 커서 늘 범위 밖이다 (조용히 세지 않고 집계, #760)
+            st.incr("ref_out_of_range");
+        }
         let refs: Vec<&Value> = match r.get("refs") {
             Some(Value::Array(a)) => a.iter().collect(),
             _ => vec![],
@@ -344,6 +367,7 @@ pub fn law_targets(sem_path: &Path, id: &Value, name: &Value) -> R<(Vec<Value>, 
         let r_art = r.get("art").and_then(|v| v.as_i64()).ok_or("KeyError: 'art'")?;
         for k in idxs {
             if k < 0 || k as usize >= refs.len() {
+                st.incr("ref_out_of_range");
                 continue;
             }
             let lab: String = refs[k as usize].as_str().ok_or("ref is not a str")?.split(klaw_xml::py::is_space).collect();
@@ -371,26 +395,41 @@ pub fn law_targets(sem_path: &Path, id: &Value, name: &Value) -> R<(Vec<Value>, 
                     continue;
                 }
                 let (ta, tp, ti, tm) = (ta.unwrap(), tp.unwrap(), ti.unwrap(), tm.unwrap());
-                if !tg.iter().all(|x| truthy(x.get("ok"))) {
+                // 대상 행의 `ok` 도 리터럴 `true` 만 받는다 (`ok: "false"` 를 참으로 읽지 않는다, #760)
+                if !tg.iter().all(|x| x.get("ok") == Some(&Value::Bool(true))) {
                     st.incr("held_failed");
                     continue;
                 }
+                // 대상 행의 `ir` 이 배열이 아니면 최상위 `mod` 만으로 판단하지 않고 오류로 돌려준다.
+                // `ir` 이 없거나 비어 있으면 그 행의 양상을 모르므로 후보로 세지 않는다 (#760).
                 let mut mods: BTreeSet<String> = BTreeSet::new();
+                let mut ir_missing = false;
                 for t in &tg {
+                    match t.get("ir") {
+                        Some(Value::Array(irs)) => {
+                            if irs.is_empty() {
+                                ir_missing = true;
+                            }
+                            for rd in irs {
+                                if truthy(rd.get("mod")) {
+                                    mods.insert(rd["mod"].as_str().ok_or("mod is not a str")?.to_string());
+                                }
+                            }
+                        }
+                        Some(other) => {
+                            return Err(format!(
+                                "TypeError: 대상 행의 ir 이 배열이 아닙니다(art {}, para {}): {other}",
+                                t.get("art").and_then(|v| v.as_i64()).unwrap_or(0),
+                                t.get("para").and_then(|v| v.as_i64()).unwrap_or(0)
+                            ))
+                        }
+                        None => ir_missing = true,
+                    }
                     if truthy(t.get("mod")) {
                         mods.insert(t["mod"].as_str().ok_or("mod is not a str")?.to_string());
                     }
                 }
-                for t in &tg {
-                    if let Some(Value::Array(irs)) = t.get("ir") {
-                        for rd in irs {
-                            if truthy(rd.get("mod")) {
-                                mods.insert(rd["mod"].as_str().ok_or("mod is not a str")?.to_string());
-                            }
-                        }
-                    }
-                }
-                if mods.is_empty() {
+                if ir_missing || mods.is_empty() {
                     st.incr("held_failed");
                     continue;
                 }
@@ -442,6 +481,138 @@ pub fn law_targets(sem_path: &Path, id: &Value, name: &Value) -> R<(Vec<Value>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "klaw_sem_760_pen_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn count(st: &Counter, k: &str) -> i64 {
+        st.m.get(&json!(k).to_string()).map_or(0, |v| v.1)
+    }
+
+    /// #760: sem 파일이 없는 법령은 빈 결과로 성공해 `--sem-dir` 오타가 조용히 지나갔다.
+    #[test]
+    fn issue_760_missing_sem_file_is_error() {
+        let d = dir("missing");
+        let p = d.join("000001.jsonl");
+        let r = law_targets(&p, &json!("000001"), &json!("시험법"));
+        assert!(r.is_err(), "sem 파일 부재는 오류여야 함: {:?}", r.err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #760: `제2조제0항` 처럼 0 인 항·호는 전체 와일드카드로 해석돼 대상이 넓어졌다.
+    #[test]
+    fn issue_760_zero_para_is_not_wildcard() {
+        let d = dir("zero");
+        let p = d.join("000001.jsonl");
+        let rows = [
+            json!({"art": 2000, "para": 1, "item": 0, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "갑은 대상이다."}),
+            json!({
+                "art": 10000, "para": 1, "item": 0, "ok": true, "mod": "PENALTY",
+                "refs": ["제2조제0항"],
+                "ir": [{"mod": "PENALTY", "subj": "⟦R0⟧를 위반한 자"}],
+                "text": "제2조제0항을 위반한 자는 과태료에 처한다."
+            }),
+        ];
+        std::fs::write(&p, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        let (out, st) = law_targets(&p, &json!("000001"), &json!("시험법")).unwrap();
+        assert!(out.is_empty(), "`제0항` 이 전체 대상으로 넓어짐: {out:?}");
+        assert_eq!(count(&st, "out_of_scope"), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #760: 역방향 범위 인용은 중간 대상만 빠지고 양끝이 검사됐다.
+    #[test]
+    fn issue_760_reversed_range_is_out_of_scope() {
+        let d = dir("range");
+        let p = d.join("000001.jsonl");
+        let rows = [
+            json!({"art": 5000, "para": 1, "item": 0, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "갑은 대상이다."}),
+            json!({"art": 3000, "para": 1, "item": 0, "ok": true, "mod": "PERM", "ir": [{"mod": "PERM"}], "text": "을은 신청할 수 있다."}),
+            json!({
+                "art": 10000, "para": 1, "item": 0, "ok": true, "mod": "PENALTY",
+                "refs": ["제5조부터 제3조까지"],
+                "ir": [{"mod": "PENALTY", "subj": "⟦R0⟧를 위반한 자"}],
+                "text": "제5조부터 제3조까지를 위반한 자는 과태료에 처한다."
+            }),
+        ];
+        std::fs::write(&p, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        let (out, st) = law_targets(&p, &json!("000001"), &json!("시험법")).unwrap();
+        assert!(out.is_empty(), "역방향 범위의 양끝을 대상으로 썼음: {out:?}");
+        assert_eq!(count(&st, "out_of_scope"), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #760: `⟦Rk⟧` 의 k 가 refs 범위를 벗어나면 집계 없이 건너뛰었다.
+    #[test]
+    fn issue_760_ref_index_out_of_range_is_counted() {
+        let d = dir("refidx");
+        let p = d.join("000001.jsonl");
+        let rows = [json!({
+            "art": 10000, "para": 1, "item": 0, "ok": true, "mod": "PENALTY",
+            "refs": ["제2조"],
+            "ir": [{"mod": "PENALTY", "subj": "⟦R3⟧를 위반한 자"}],
+            "text": "제2조를 위반한 자는 과태료에 처한다."
+        })];
+        std::fs::write(&p, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        let (_out, st) = law_targets(&p, &json!("000001"), &json!("시험법")).unwrap();
+        assert_eq!(count(&st, "ref_out_of_range"), 1, "범위 밖 ref 색인이 집계되지 않음: {:?}", st.m);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #760: `ok: \"false\"` 인 벌칙·대상 행이 참으로 읽혔고, `ir` 이 없는 대상 행이 최상위 `mod` 만으로
+    /// 의무 없음 후보가 되었다.
+    #[test]
+    fn issue_760_string_false_and_irless_rows_are_not_candidates() {
+        let d = dir("strict");
+        let p = d.join("000001.jsonl");
+        let rows = [
+            // ok 문자열 false 인 대상 행은 참으로 읽히면 안 된다.
+            json!({"art": 2000, "para": 1, "item": 0, "ok": "false", "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "갑은 대상이다."}),
+            json!({"art": 3000, "para": 1, "item": 0, "ok": true, "mod": "DECL", "text": "ir 이 없는 행"}),
+            json!({
+                "art": 10000, "para": 1, "item": 0, "ok": "false", "mod": "PENALTY",
+                "refs": [], "ir": [{"mod": "PENALTY", "subj": "아무개"}], "text": "ok 가 거짓인 벌칙 행"
+            }),
+            json!({
+                "art": 10000, "para": 1, "item": 0, "ok": true, "mod": "PENALTY",
+                "refs": ["제2조", "제3조"],
+                "ir": [{"mod": "PENALTY", "subj": "⟦R0⟧를 위반하거나 ⟦R1⟧를 위반한 자"}],
+                "text": "제2조 또는 제3조를 위반한 자는 과태료에 처한다."
+            }),
+        ];
+        std::fs::write(&p, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        let (out, st) = law_targets(&p, &json!("000001"), &json!("시험법")).unwrap();
+        assert!(out.is_empty(), "ok 문자열 false·ir 없는 행이 후보가 됨: {out:?}");
+        assert_eq!(count(&st, "held_failed"), 2, "보류 집계가 틀림: {:?}", st.m);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// #760: 대상 행의 `ir` 이 배열이 아니면 무시되고 최상위 `mod` 만으로 후보가 되었다.
+    #[test]
+    fn issue_760_non_array_ir_is_error() {
+        let d = dir("irtype");
+        let p = d.join("000001.jsonl");
+        let rows = [
+            json!({"art": 2000, "para": 1, "item": 0, "ok": true, "mod": "DECL", "ir": "broken", "text": "을은 대상이다."}),
+            json!({
+                "art": 10000, "para": 1, "item": 0, "ok": true, "mod": "PENALTY",
+                "refs": ["제2조"],
+                "ir": [{"mod": "PENALTY", "subj": "⟦R0⟧를 위반한 자"}],
+                "text": "제2조를 위반한 자는 과태료에 처한다."
+            }),
+        ];
+        std::fs::write(&p, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        let r = law_targets(&p, &json!("000001"), &json!("시험법"));
+        assert!(r.is_err(), "대상 행의 비배열 `ir` 은 오류여야 함: {:?}", r.err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn penalty_detects_decl_perm_exempt_and_multi_item_targets() {

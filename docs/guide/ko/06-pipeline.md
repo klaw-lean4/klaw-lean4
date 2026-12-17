@@ -4,8 +4,8 @@ order: 6
 lang: ko
 title: 파이프라인 한 바퀴
 summary: 원문 XML이 Lean 정리가 되기까지의 파이프라인, 모든 원문 유형의 XML 감사, 전체 스냅샷 빌드·부분 슬라이스 실행을 설명합니다.
-updated: 2026-12-16
-basis_commit: 55930bd8ac31
+updated: 2026-12-18
+basis_commit: 2794f58cc2bb
 sources:
   - rust/klaw-build/src/main.rs
   - rust/klaw-emit/src/lib.rs
