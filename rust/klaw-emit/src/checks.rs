@@ -268,14 +268,28 @@ fn stage_sibling(path: &Path, text: &str) -> R<PathBuf> {
     Ok(tmp)
 }
 
+/// 스테이징 이름의 만든 시각 자리 상태. 시각 자리가 아예 없는 옛 형식과,
+/// 자리는 있는데 숫자로 읽히지 않는 깨진 형식을 구분한다.
+enum StageTime {
+    Missing,
+    Parsed(u128),
+    Malformed,
+}
+
 /// 스테이징 이름 `Checks.stage-<pid>-<nanos>-<seq>`(옛 형식은 pid만)에서 소유
 /// pid와 만든 시각을 읽는다.
-fn stage_owner(name: &str) -> Option<(u32, Option<u128>)> {
+fn stage_owner(name: &str) -> Option<(u32, StageTime)> {
     let rest = name.strip_prefix("Checks.stage-")?;
     let mut parts = rest.split('-');
     let pid: u32 = parts.next()?.parse().ok()?;
-    let nanos = parts.next().and_then(|n| n.parse::<u128>().ok());
-    Some((pid, nanos))
+    let time = match parts.next() {
+        None => StageTime::Missing,
+        Some(n) => match n.parse::<u128>() {
+            Ok(nanos) => StageTime::Parsed(nanos),
+            Err(_) => StageTime::Malformed,
+        },
+    };
+    Some((pid, time))
 }
 
 fn pid_alive(pid: u32) -> bool {
@@ -299,19 +313,24 @@ fn pid_alive(pid: u32) -> bool {
 /// 만든 지 하루가 지난 항목(pid 재사용·형식 불명 포함)만 고아로 본다.
 fn stage_is_stale(name: &str, mtime: Option<std::time::SystemTime>) -> bool {
     const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
-    if let Some((pid, nanos)) = stage_owner(name) {
+    if let Some((pid, time)) = stage_owner(name) {
         if !pid_alive(pid) {
             return true;
         }
-        if let Some(nanos) = nanos {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            return now.saturating_sub(nanos) > DAY.as_nanos();
+        match time {
+            StageTime::Parsed(nanos) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                return now.saturating_sub(nanos) > DAY.as_nanos();
+            }
+            // 시각 자리가 있는데 못 읽는 이름은 옛 형식과 구분한다. 살아 있는
+            // pid의 스테이징일 수 있으므로 mtime 하루 기준으로만 치운다.
+            StageTime::Malformed => {}
+            // pid만 있는 옛 형식은 현행 실행이 만들지 않으므로 항상 고아다.
+            StageTime::Missing => return true,
         }
-        // pid만 있는 옛 형식은 현행 실행이 만들지 않으므로 항상 고아다.
-        return true;
     }
     mtime.map_or(false, |t| t.elapsed().map_or(false, |age| age > DAY))
 }

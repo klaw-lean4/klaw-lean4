@@ -341,10 +341,19 @@ fn review_793_orphan_stage_is_cleaned_and_marker_null_is_rejected() {
     ));
     fs::create_dir_all(&live).unwrap();
     fs::write(live.join("B0000.lean"), "진행 중\n").unwrap();
+    // 시각 자리가 있는데 못 읽는 이름도 pid만 있는 옛 형식과 구분해,
+    // 살아 있는 pid의 최근 스테이징이면 지우지 않는다.
+    let malformed = tmp.path().join(format!(
+        "out/lean/KLawC/Checks.stage-{}-abc",
+        std::process::id()
+    ));
+    fs::create_dir_all(&malformed).unwrap();
+    fs::write(malformed.join("C0000.lean"), "진행 중\n").unwrap();
     let ok = run_checks(&tmp, "", &mutations);
     assert_eq!(ok.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&ok.stderr));
     assert!(!orphan.exists(), "스테이징 고아가 남으면 안 된다");
     assert!(live.join("B0000.lean").exists(), "동시 실행 스테이징을 지우면 안 된다");
+    assert!(malformed.join("C0000.lean").exists(), "깨진 시각 이름의 동시 실행 스테이징을 지우면 안 된다");
     // marker: null 은 거짓으로 접지 않고 오류다.
     let bad = run_checks(&tmp, "{\"marker\":null}\n", &mutations);
     assert_eq!(bad.status.code(), Some(1), "stderr={}", String::from_utf8_lossy(&bad.stderr));
