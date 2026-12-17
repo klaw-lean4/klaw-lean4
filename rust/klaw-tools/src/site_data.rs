@@ -718,7 +718,7 @@ fn head_commit(root: &Path) -> String {
 }
 
 /// 모든 대상 파일을 임시 파일에 먼저 기록한 뒤 백업·롤백 보장을 두고 일괄 교체한다 (#692).
-fn write_files_atomically(entries: &[(PathBuf, Vec<u8>)]) -> Result<(), String> {
+pub(crate) fn write_files_atomically(entries: &[(PathBuf, Vec<u8>)]) -> Result<(), String> {
     let pid = std::process::id();
     let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(entries.len());
 
