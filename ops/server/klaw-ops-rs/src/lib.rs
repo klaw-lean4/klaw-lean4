@@ -329,6 +329,42 @@ pub fn page_size() -> u64 {
     if v > 0 { v as u64 } else { 4096 }
 }
 
+/// 보이지 않는 방향·제로폭 문자인가 (#733).
+fn is_invisible_char(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{061c}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{2069}'
+        | '\u{feff}')
+}
+
+/// 알림 본문·제목에 값을 넣기 전에 정리한다 (#733).
+///
+/// - 개행·탭은 공백으로, 제어문자와 보이지 않는 방향·제로폭 문자는 버려 한 줄로 만든다.
+/// - 백틱은 코드 스팬을 닫아 가짜 서식·가짜 줄을 만들 수 있으므로 `'` 로 바꾼다.
+/// - 연속 공백은 하나로 줄이고, `max_chars` 를 넘으면 `…` 를 붙여 자른다.
+pub fn one_line(s: &str, max_chars: usize) -> String {
+    let mut buf = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\n' | '\r' | '\t' => buf.push(' '),
+            '`' => buf.push('\''),
+            c if c.is_control() => {}
+            c if is_invisible_char(c) => {}
+            c => buf.push(c),
+        }
+    }
+    let collapsed = buf.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    let mut out: String = collapsed.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
 /// JSON 문자열 이스케이프.
 pub fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -886,6 +922,17 @@ mod lib_tests {
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn test_one_line_strips_control_invisible_backticks_and_caps_733() {
+        assert_eq!(one_line("a\nb\tc", 40), "a b c");
+        assert_eq!(one_line("  lots   of\u{200b} space  ", 40), "lots of space");
+        assert_eq!(one_line("x`y", 40), "x'y");
+        assert_eq!(one_line("abc\u{1b}\u{202e}def", 40), "abcdef");
+        assert_eq!(one_line("가나다라", 2), "가나…");
+        assert_eq!(one_line("짧음", 10), "짧음");
+        assert_eq!(one_line("", 10), "");
     }
 
     #[test]
