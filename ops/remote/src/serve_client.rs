@@ -534,16 +534,29 @@ pub fn send_heartbeat_once(cfg: &WorkerConnectConfig) -> Result<serde_json::Valu
     Ok(resp)
 }
 
+/// 작업 클레임 페이로드. 하트비트와 마찬가지로 `vram_known`을 함께 실어
+/// 받는 쪽이 측정된 여유 `0`과 미상(하한 `0`)을 가를 수 있게 한다(#741).
+pub fn build_claim_payload(
+    cfg: &WorkerConnectConfig,
+    allowed_job_kinds: &[String],
+    vram_free_mb: u64,
+    vram_known: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "worker_id": cfg.worker_id,
+        "allowed_job_kinds": allowed_job_kinds,
+        "vram_free_mb": vram_free_mb,
+        "vram_known": vram_known,
+    })
+}
+
 pub fn claim_job_once(
     cfg: &WorkerConnectConfig,
     allowed_job_kinds: &[String],
     vram_free_mb: u64,
+    vram_known: bool,
 ) -> Result<Option<serde_json::Value>, String> {
-    let payload = serde_json::json!({
-        "worker_id": cfg.worker_id,
-        "allowed_job_kinds": allowed_job_kinds,
-        "vram_free_mb": vram_free_mb,
-    });
+    let payload = build_claim_payload(cfg, allowed_job_kinds, vram_free_mb, vram_known);
     let (status, resp) = post_json(&cfg.server_url, "/v1/workers/jobs/claim", &payload)?;
     if status >= 400 {
         return Err(format!("작업 클레임 HTTP {status}: {resp}"));
@@ -611,8 +624,10 @@ pub fn run_worker_cycle(
         now_sec,
     );
 
-    let (claim_kinds, effective_vram) = if decision.allowed {
-        (cfg.allowed_job_kinds.clone(), vram_free_mb)
+    // 게이트가 막으면 클레임 여유는 의도적으로 0으로 내린 값이라 측정값이
+    // 아니다. 그때는 vram_known도 false로 실어 측정된 0과 섞지 않는다.
+    let (claim_kinds, effective_vram, effective_known) = if decision.allowed {
+        (cfg.allowed_job_kinds.clone(), vram_free_mb, vram_known)
     } else {
         let non_gpu: Vec<String> = cfg
             .allowed_job_kinds
@@ -620,7 +635,7 @@ pub fn run_worker_cycle(
             .filter(|k| !is_gpu_job_kind(k))
             .cloned()
             .collect();
-        (non_gpu, 0)
+        (non_gpu, 0, false)
     };
 
     if claim_kinds.is_empty() {
@@ -632,7 +647,7 @@ pub fn run_worker_cycle(
         }));
     }
 
-    let claimed = claim_job_once(cfg, &claim_kinds, effective_vram)?;
+    let claimed = claim_job_once(cfg, &claim_kinds, effective_vram, effective_known)?;
     if let Some(job) = claimed {
         let started = Instant::now();
         let job_id = job
@@ -1034,6 +1049,21 @@ allowed_job_kinds = ["gpu_earley_batch", "gpu_cyk_batch"]
         assert_eq!(resp["ok"], true);
         assert_eq!(resp["node"]["worker"], "unit-test-worker");
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn claim_payload_carries_vram_known() {
+        let cfg = WorkerConnectConfig {
+            worker_id: "claim-worker".to_string(),
+            ..Default::default()
+        };
+        let kinds = vec!["gpu_earley_batch".to_string()];
+        let measured = build_claim_payload(&cfg, &kinds, 0, true);
+        assert_eq!(measured["vram_free_mb"], 0);
+        assert_eq!(measured["vram_known"], true);
+        let unknown = build_claim_payload(&cfg, &kinds, 0, false);
+        assert_eq!(unknown["vram_free_mb"], 0);
+        assert_eq!(unknown["vram_known"], false);
     }
 
     #[test]

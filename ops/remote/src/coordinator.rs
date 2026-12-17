@@ -1,7 +1,7 @@
 //! 원격 빌드 워커 코디네이터: 임대·하트비트·재큐(#276), 자원 매칭·현황판 요약(#280), 상태 무결성(#703).
 
 use crate::cas::{ContentStore, PutResponse, now_secs};
-use crate::gpu_batch::{GpuBatchKind, GpuWorkerTelemetry};
+use crate::gpu_batch::{GpuBatchKind, GpuWorkerTelemetry, normalize_vram};
 use crate::pinning::{InputPin, verify_pin};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -85,23 +85,61 @@ pub struct Job {
     pub updated_at: f64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct WorkerInfo {
     pub alias: String,
     pub cpu: f64,
     pub mem_mb: u64,
     pub gpu: bool,
-    #[serde(default)]
     pub gpu_busy: bool,
-    #[serde(default)]
     pub vram_free_mb: u64,
     /// `vram_free_mb`가 측정값인지 여부. 미상이면 하한 `0`이다(#741).
-    #[serde(default)]
+    /// 옛 상태 파일 역직렬화 정규화는 `normalize_vram`을 본다.
     pub vram_known: bool,
     pub pin: Option<InputPin>,
     pub idle_reason: String,
     pub buffered: usize,
     pub last_seen: f64,
+}
+
+impl<'de> Deserialize<'de> for WorkerInfo {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Raw {
+            alias: String,
+            cpu: f64,
+            mem_mb: u64,
+            gpu: bool,
+            #[serde(default)]
+            gpu_busy: bool,
+            #[serde(default)]
+            vram_free_mb: u64,
+            #[serde(default)]
+            vram_known: Option<bool>,
+            pin: Option<InputPin>,
+            idle_reason: String,
+            buffered: usize,
+            last_seen: f64,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let (vram_free_mb, vram_known) = normalize_vram(raw.vram_free_mb, raw.vram_known);
+        Ok(Self {
+            alias: raw.alias,
+            cpu: raw.cpu,
+            mem_mb: raw.mem_mb,
+            gpu: raw.gpu,
+            gpu_busy: raw.gpu_busy,
+            vram_free_mb,
+            vram_known,
+            pin: raw.pin,
+            idle_reason: raw.idle_reason,
+            buffered: raw.buffered,
+            last_seen: raw.last_seen,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -138,7 +176,7 @@ impl CoordState {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct WorkerSummaryRow {
     pub alias: String,
     pub online: bool,
@@ -146,14 +184,49 @@ pub struct WorkerSummaryRow {
     pub leases: usize,
     pub buffered: usize,
     pub idle_reason: String,
-    #[serde(default)]
     pub gpu: bool,
-    #[serde(default)]
     pub gpu_busy: bool,
-    #[serde(default)]
     pub vram_free_mb: u64,
-    #[serde(default)]
     pub vram_known: bool,
+}
+
+impl<'de> Deserialize<'de> for WorkerSummaryRow {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Raw {
+            alias: String,
+            online: bool,
+            last_seen: f64,
+            leases: usize,
+            buffered: usize,
+            idle_reason: String,
+            #[serde(default)]
+            gpu: bool,
+            #[serde(default)]
+            gpu_busy: bool,
+            #[serde(default)]
+            vram_free_mb: u64,
+            #[serde(default)]
+            vram_known: Option<bool>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let (vram_free_mb, vram_known) = normalize_vram(raw.vram_free_mb, raw.vram_known);
+        Ok(Self {
+            alias: raw.alias,
+            online: raw.online,
+            last_seen: raw.last_seen,
+            leases: raw.leases,
+            buffered: raw.buffered,
+            idle_reason: raw.idle_reason,
+            gpu: raw.gpu,
+            gpu_busy: raw.gpu_busy,
+            vram_free_mb,
+            vram_known,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
