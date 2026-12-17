@@ -183,10 +183,15 @@ theorem InclRel.sound (dist : Bool) (M : Nat) (L : InclRel)
 /-- 형에 맞는 호의 첫 묶음. -/
 def Row.hit (dist : Bool) (r : Row) (p : Pen) : Option Group := r.groups.find? (fun g => g.fits dist p)
 
-/-- 맞는 호 가운데, 맞은 묶음이 다른 맞는 호의 맞은 묶음에 모두 포함되는 첫 호의 기간(가장 좁은 호, 특별 우선). -/
-def spec (L : InclRel) (dist : Bool) (t : Table) (p : Pen) : Option Nat :=
-  let ms := t.filterMap (fun r => (r.hit dist p).map (fun g => (g, r.years)))
-  (ms.find? (fun a => ms.all (fun b => L.le p.kind a.1 b.1))).map (·.2)
+/-- 두 호의 경계 후보점(0 과 양쪽 묶음 경계값) 전체에서 포함을 확인해 호 합집합 포함(`a ⊆ b`)을 판정한다 (#607). -/
+def Row.incl (dist : Bool) (k : Kind) (a b : Row) : Bool :=
+  let pts := 0 :: (a.groups.map (·.bound.lim) ++ b.groups.map (·.bound.lim))
+  pts.all (fun hi => !a.fits dist ⟨k, hi⟩ || b.fits dist ⟨k, hi⟩)
+
+/-- 맞는 호 가운데, 호 전체(묶음 합집합)가 다른 맞는 호에 모두 포함되는 첫 호의 기간(가장 좁은 호, 특별 우선). -/
+def spec (_L : InclRel) (dist : Bool) (t : Table) (p : Pen) : Option Nat :=
+  let ms := t.filter (fun r => r.fits dist p)
+  (ms.find? (fun a => ms.all (fun b => Row.incl dist p.kind a b))).map (·.years)
 
 theorem find?_congr' {α} (xs : List α) (f g : α → Bool) (h : ∀ x ∈ xs, f x = g x) : xs.find? f = xs.find? g := by
   induction xs with
@@ -211,8 +216,8 @@ theorem filterMap_congr' {α β} (xs : List α) (f g : α → Option β) (h : �
 theorem spec_clip (L : InclRel) (dist : Bool) (t : Table) (M : Nat) (hb : t.bounded M = true) (p : Pen) :
     spec L dist t (clip M p) = spec L dist t p := by
   simp only [spec]
-  rw [filterMap_congr' t _ _ (fun r hr => by rw [Row.hit_clip dist r M p (List.all_eq_true.mp hb r hr)])]
-  rfl
+  rw [filter_congr' t _ _ (fits_clip dist t M hb p)]
+  simp only [clip]
 
 /-- 형에 대한 판정 `f` 가 자르기에 변하지 않으면, 잘린 형 전부에서 참인 것으로 모든 형에서 참이다. -/
 theorem forall_of_all (M : Nat) (f : Pen → Bool) (hf : ∀ p, f (clip M p) = f p)
@@ -283,5 +288,15 @@ example : heaviest [⟨.imp, 36⟩, ⟨.fine, 0⟩] = some ⟨.imp, 36⟩ := by 
 example : heaviest [⟨.imp, 24⟩, ⟨.conf, 36⟩] = some ⟨.conf, 36⟩ := by decide
 example : heaviest [⟨.imp, 36⟩, ⟨.conf, 36⟩] = some ⟨.imp, 36⟩ := by decide
 example : heaviest [⟨.imp, 600⟩, ⟨.lifeConf, 0⟩] = some ⟨.lifeConf, 0⟩ := by decide
+
+-- 묶음 순서가 달라도 호 합집합이 같으면 가장 좁은 호 판정(`spec`)이 달라지지 않는다 (#607).
+example :
+    let g180 : Group := ⟨.ge 180, [.imp]⟩
+    let g120 : Group := ⟨.ge 120, [.imp]⟩
+    let g240 : Group := ⟨.ge 240, [.imp]⟩
+    let L : InclRel := [(.imp, g180, g120), (.imp, g240, g180), (.imp, g240, g120)]
+    let t1 : Table := [⟨[g180], 25⟩, ⟨[g120, g240], 15⟩]
+    let t2 : Table := [⟨[g180], 25⟩, ⟨[g240, g120], 15⟩]
+    spec L false t1 ⟨.imp, 240⟩ = some 25 ∧ spec L false t2 ⟨.imp, 240⟩ = some 25 := by decide
 
 end KLawC.Limitation

@@ -318,12 +318,22 @@ impl EsClient {
     pub fn delete_by_mst(&self, index: &str, mst: &str) -> Result<usize> {
         let (code, res) = self.request(
             Method::POST,
-            &format!("/{index}/_delete_by_query"),
+            &format!("/{index}/_delete_by_query?conflicts=proceed"),
             Some(json!({"query": {"term": {"mst": mst}}}).to_string()),
             "application/json",
         )?;
-        if code != 200 {
-            bail!("delete_by_query 실패 ({mst}, HTTP {code}): {res}");
+        let has_failures = res
+            .get("failures")
+            .and_then(Value::as_array)
+            .is_some_and(|f| !f.is_empty());
+        // conflicts=proceed 로 보냈으므로 버전 충돌 문서는 실패 목록이 아니라 version_conflicts 로 온다.
+        // 이를 보지 않으면 문서가 남은 채로 last_seq 만 전진해 유령 문서가 된다 (#620).
+        let version_conflicts = res.get("version_conflicts").and_then(Value::as_u64).unwrap_or(0);
+        let timed_out = res.get("timed_out").and_then(Value::as_bool).unwrap_or(false);
+        if code != 200 || has_failures || version_conflicts > 0 || timed_out {
+            bail!(
+                "delete_by_query 실패 ({mst}, HTTP {code}, version_conflicts {version_conflicts}, timed_out {timed_out}): {res}"
+            );
         }
         Ok(res.get("deleted").and_then(Value::as_u64).unwrap_or(0) as usize)
     }
@@ -345,6 +355,9 @@ impl EsClient {
     }
 
     pub fn switch_alias(&self, alias: &str, new_index: &str, drop_old: bool) -> Result<Value> {
+        // 색인·별칭 이름 하나만 받는다. 목록·와일드카드가 들어오면 엉뚱한 색인을 지울 수 있다 (#620).
+        crate::es_sync::check_index_name("--alias", alias)?;
+        crate::es_sync::check_index_name("--index", new_index)?;
         let old_targets: Vec<String> = self
             .get_alias_targets(alias)?
             .into_iter()
@@ -366,7 +379,7 @@ impl EsClient {
         }
         if drop_old {
             for old in &old_targets {
-                let _ = self.request(Method::DELETE, &format!("/{old}"), None, "application/json");
+                self.delete_index(old)?;
             }
         }
         Ok(json!({"alias": alias, "removed": old_targets, "added": new_index, "response": res}))
