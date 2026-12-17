@@ -355,13 +355,19 @@ fn lock_owner_pid(path: &Path) -> Option<u32> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
-/// pid가 살아 있는지. 확인할 수 없는 플랫폼에서는 `None`.
-#[cfg(unix)]
+/// pid가 살아 있는지. `/proc`가 없는 플랫폼에서는 확인할 수 없어 `None`이다.
+/// macOS 등 `/proc` 없는 Unix에서 살아 있는 과정을 끝난 것으로 안내하면
+/// 사용자가 사용 중인 잠금을 지울 수 있어 Linux/Android로 좁힌다.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn pid_alive(pid: u32) -> Option<bool> {
+    // procfs가 마운트되지 않았으면 부재를 죽음으로 읽지 않는다.
+    if !Path::new("/proc/self").exists() {
+        return None;
+    }
     Some(Path::new(&format!("/proc/{pid}")).exists())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn pid_alive(_pid: u32) -> Option<bool> {
     None
 }
@@ -412,7 +418,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn stale_lock_from_dead_pid_is_distinguished() {
         let (dir, store) = temp_store("stale");
