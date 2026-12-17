@@ -467,6 +467,17 @@ pub fn cgroup_set_freeze(pid: u32, scope: &str, freeze: bool) -> bool {
     fs::write(dir.join("cgroup.freeze"), if freeze { "1" } else { "0" }).is_ok()
 }
 
+/// cgroup v2 `memory.reclaim` 으로 파일 캐시 등 회수 가능 메모리의 선제 회수를 시도한다(지원·권한 없으면 false).
+pub fn cgroup_try_reclaim(pid: u32, scope: &str, bytes: u64) -> bool {
+    if bytes == 0 {
+        return false;
+    }
+    let Some(dir) = find_scope_cgroup_dir(pid, scope) else {
+        return false;
+    };
+    fs::write(dir.join("memory.reclaim"), bytes.to_string()).is_ok()
+}
+
 pub fn user_systemd_available() -> bool {
     Command::new("systemctl")
         .args(["--user", "show-environment"])

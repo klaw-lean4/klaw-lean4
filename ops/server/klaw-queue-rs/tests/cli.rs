@@ -305,3 +305,62 @@ fn cli_records_successful_job_history_without_cgroup_telemetry() {
         sj
     );
 }
+
+#[test]
+fn cli_rejects_overflow_mem_extreme_prio_bad_env_and_zero_max_jobs() {
+    let sb = Sandbox::new("bounds");
+    for bad_mem in ["1e30", "999999999999999999999G", "5i", "5iB"] {
+        let out = sb.run(&["--mem", bad_mem, "--", "true"]);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "--mem {} 가 거부되어야 함: stderr={}",
+            bad_mem,
+            stderr(&out)
+        );
+    }
+    for bad_prio in ["1001", "-1001", "9999999999999999"] {
+        let out = sb.run(&["--mem", "64M", "--prio", bad_prio, "--", "true"]);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "--prio {} 가 거부되어야 함: stderr={}",
+            bad_prio,
+            stderr(&out)
+        );
+    }
+    for (k, v) in [
+        ("QUEUE_AGE_SEC", "0"),
+        ("QUEUE_AGE_SEC", "-5"),
+        ("QUEUE_BUDGET_MEM", "0"),
+        ("QUEUE_MAX_JOBS", "-1"),
+    ] {
+        let out = sb
+            .cmd()
+            .env(k, v)
+            .args(["--status", "--json"])
+            .output()
+            .unwrap();
+        assert_ne!(
+            out.status.code(),
+            Some(0),
+            "{}={} 가 거부되어야 함: stderr={}",
+            k,
+            v,
+            stderr(&out)
+        );
+    }
+    // QUEUE_MAX_JOBS=0 은 빈 큐에서도 새 작업을 실행하지 않고 --no-wait 시 75 로 거절해야 한다 (#690).
+    let out_zero = sb
+        .cmd()
+        .env("QUEUE_MAX_JOBS", "0")
+        .args(["--mem", "64M", "--no-wait", "--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_zero.status.code(),
+        Some(75),
+        "QUEUE_MAX_JOBS=0 에서 --no-wait 는 75 이어야 함: stderr={}",
+        stderr(&out_zero)
+    );
+}

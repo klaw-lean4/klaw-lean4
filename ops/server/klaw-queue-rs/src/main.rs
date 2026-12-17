@@ -16,7 +16,7 @@ use crate::queue::{
     acquire, acquire_bypass, build_job_spec, execute, load_conf, print_status, run_rebalance,
     wait_for_target, AcquireResult, BypassResult, PreemptGuard, Queue,
 };
-use crate::scheduler::{parse_size, Lane};
+use crate::scheduler::{parse_size, Lane, PRIO_MAX, PRIO_MIN};
 use crate::sysfs::{install_signal_handlers, set_umask};
 
 const USAGE: &str = "쓰기: klaw-queue [--mem 36G] [--cpu N] [--name 설명] [--prio N] [--key 키] [--key-ttl 초] [--log 경로] [--no-log-capture] [--notify [URL]] [--lane bypass|interactive|build|heavy|background] [--bypass] [--deadline 초] [--io-weight N] [--elastic 최소메모리] [--serial-on-heavy] [--exclusive] [--no-wait] -- 명령 [인자...] | --wait <키|번호> [--wait-timeout 초] | --status [--json] | --slots N|auto | --rebalance | --pause [이유] | --resume | --help";
@@ -250,7 +250,7 @@ fn run(mut argv: Vec<String>) -> i32 {
     };
     let cpu = match opt_cpu {
         Some(ref s) => match s.parse::<f64>() {
-            Ok(v) if v > 0.0 => Some(v),
+            Ok(v) if v.is_finite() && v > 0.0 => Some(v),
             _ => {
                 eprintln!("klaw-queue: 잘못된 CPU 값: {}", s);
                 return 2;
@@ -259,7 +259,14 @@ fn run(mut argv: Vec<String>) -> i32 {
         None => None,
     };
     let prio = match opt_prio.parse::<i64>() {
-        Ok(v) => v,
+        Ok(v) if (PRIO_MIN..=PRIO_MAX).contains(&v) => v,
+        Ok(_) => {
+            eprintln!(
+                "klaw-queue: --prio 는 {}..={} 범위여야 함: {}",
+                PRIO_MIN, PRIO_MAX, opt_prio
+            );
+            return 2;
+        }
         Err(_) => {
             eprintln!("klaw-queue: 잘못된 우선순위: {}", opt_prio);
             return 2;
