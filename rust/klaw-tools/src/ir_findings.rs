@@ -196,21 +196,18 @@ fn insert_side_laws(
 pub fn signatures(out: &Path) -> HashSet<(String, String, Option<i64>, String)> {
     let mut sig = HashSet::new();
     for d in crate::render_review::artifact_dirs(out) {
-        let d = &d;
-            if let Some(recs) = ir_metrics::records(&d.join("faults.jsonl")) {
+        if let Some(recs) = ir_metrics::records(&d.join("faults.jsonl")) {
+            for r in recs {
+                let kind = squash(&val_str(r.get("kind")));
+                let art = r.get("art").and_then(art_code);
+                insert_side_laws(&mut sig, &kind, &r, art, "");
+            }
+        }
+        for name in CONFLICT_FILES {
+            if let Some(recs) = ir_metrics::records(&d.join(format!("{name}.jsonl"))) {
                 for r in recs {
                     let kind = squash(&val_str(r.get("kind")));
-                let art = r.get("art").and_then(art_code);
-                    for law in [val_str(r.get("law")), squash(&val_str(r.get("law_name")))] {
-                        sig.insert((kind.clone(), law, art, String::new()));
-                    }
-                }
-            }
-            for name in CONFLICT_FILES {
-                if let Some(recs) = ir_metrics::records(&d.join(format!("{name}.jsonl"))) {
-                    for r in recs {
-                        let kind = squash(&val_str(r.get("kind")));
-                        let term = squash(&val_str(r.get("term")));
+                    let term = squash(&val_str(r.get("term")));
                     let sides: Vec<&Value> =
                         if let Some(arr) = r.get("variants").and_then(Value::as_array) {
                             arr.iter().collect()
@@ -220,13 +217,13 @@ pub fn signatures(out: &Path) -> HashSet<(String, String, Option<i64>, String)> 
                                 r.get("b").unwrap_or(&Value::Null),
                             ]
                         };
-                        for s in sides {
-                            let art = s.get("art").and_then(art_code);
+                    for s in sides {
+                        let art = s.get("art").and_then(art_code);
                         insert_side_laws(&mut sig, &kind, s, art, &term);
                     }
-                            }
-                        }
-                    }
+                }
+            }
+        }
         // 기한 모순(Farkas) 기록은 제약 목록(constraints)에 법령 이름과 조 라벨을 담는다.
         if let Some(recs) = ir_metrics::records(&d.join("farkas_conflicts.jsonl")) {
             for r in recs {
