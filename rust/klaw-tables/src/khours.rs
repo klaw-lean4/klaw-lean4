@@ -231,6 +231,15 @@ fn scope_psub(s: &Scope, g: &Scope) -> bool {
     iv_sub(s.age, g.age) && g.atoms.iter().all(|x| s.atoms.contains(x))
 }
 
+/// Lean `KLawC.Hours.Scope.sub` 과 동일한 포함 판정: 적극 요건 + 제외 대상까지 모두 포함.
+fn scope_sub(s: &Scope, g: &Scope) -> bool {
+    scope_psub(s, g)
+        && g.ex_ages
+            .iter()
+            .all(|&e| s.ex_ages.contains(&e) || iv_disj(s.age, e))
+        && g.ex_atoms.iter().all(|x| s.ex_atoms.contains(x))
+}
+
 fn scope_disj(a: &Scope, b: &Scope) -> bool {
     iv_disj(a.age, b.age)
         || b.ex_ages.iter().any(|&e| iv_sub(a.age, e))
@@ -1592,7 +1601,7 @@ fn classify(
                     } else {
                         "open"
                     }
-                } else if scope_psub(c_scope, &a.scope) {
+                } else if scope_sub(c_scope, &a.scope) {
                     "specialis"
                 } else {
                     let has_anc = allows.iter().any(|x| {
@@ -1601,7 +1610,7 @@ fn classify(
                             && x.qty == a.qty
                             && x.chain.len() < a.chain.len()
                             && a.chain.starts_with(&x.chain)
-                            && scope_psub(c_scope, &x.scope)
+                            && scope_sub(c_scope, &x.scope)
                             && allow_limit(x).map_or(true, |xl| xl > cl)
                     });
                     if has_anc {
@@ -1933,7 +1942,8 @@ fn emit(recs: &[Rec], allows: &[Allow], caps: &[usize], pairs: &[Pair], out: &Pa
             let h = p.hours.unwrap_or(0);
             lines.push(format!("theorem p{k}_clash : clashAt {a} {c} {wl} {h} = true := by decide"));
             if v == "specialis" {
-                lines.push(format!("theorem p{k}_psub : Scope.psub {c}.scope {a}.scope = true := by decide"));
+                lines.push(format!("theorem p{k}_sub : Scope.sub {c}.scope {a}.scope = true := by decide"));
+                lines.push(format!("theorem p{k}_psub : Scope.psub {c}.scope {a}.scope = true := psub_of_sub _ _ p{k}_sub"));
             }
             lines.push("".into());
         }
@@ -2135,5 +2145,33 @@ mod tests {
         );
         assert!(!stale_lean.exists(), "짝이 0건일 때 기존 HoursChecks.lean 이 삭제되어야 함");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scope_sub_checks_excluded_ages_and_atoms() {
+        let g = Scope {
+            age: (0, None),
+            atoms: vec![],
+            ex_ages: vec![(0, Some(18))],
+            ex_atoms: vec!["임신".into()],
+        };
+        // 적극 요건은 같거나 좁아도 제외 조건을 지키지 않으면 `scope_sub` false
+        let s_missing_excl = Scope {
+            age: (15, None),
+            atoms: vec![],
+            ex_ages: vec![],
+            ex_atoms: vec![],
+        };
+        assert!(scope_psub(&s_missing_excl, &g));
+        assert!(!scope_sub(&s_missing_excl, &g));
+
+        // 18세 이상(0..18과 서로소)이고 임신 제외도 가지면 `scope_sub` true
+        let s_ok = Scope {
+            age: (18, None),
+            atoms: vec!["특수".into()],
+            ex_ages: vec![],
+            ex_atoms: vec!["임신".into()],
+        };
+        assert!(scope_sub(&s_ok, &g));
     }
 }

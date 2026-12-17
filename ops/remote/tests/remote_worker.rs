@@ -510,3 +510,161 @@ fn test_433_archive_size_and_entry_limits() {
     };
     assert!(fake_len_err.unwrap_err().contains("exceeds compressed archive limit"));
 }
+
+#[test]
+fn test_622_worker_isolated_workdir_and_unsafe_shard_id() {
+    let td = TempDir::new("622_workdir");
+    let pin = InputPin::new("", "c1", "s1", "t1");
+    let coord = Coordinator::new(td.path().join("coord"), 300.0, 300.0).unwrap();
+    coord.enqueue_job("j1", "p00", pin.clone(), JobSpec::default(), Some(1000.0)).unwrap();
+
+    // 기존 work_dir/p00 에 과거 잔류 파일이 남아 있는 상황
+    let work_dir = td.path().join("work");
+    fs::create_dir_all(work_dir.join("p00")).unwrap();
+    fs::write(work_dir.join("p00/stale.txt"), "old_garbage\n").unwrap();
+
+    let snap_d = td.path().join("snap");
+    fs::create_dir_all(&snap_d).unwrap();
+    let worker = RemoteWorker::new(
+        "worker-a",
+        4.0,
+        4096,
+        false,
+        &snap_d,
+        td.path().join("buf"),
+        pin.clone(),
+        AdmissionPolicy::default(),
+    )
+    .unwrap();
+
+    let step = worker
+        .step(
+            Some(&coord),
+            |_, out| fs::write(out.join("fresh.jsonl"), "{\"ok\":true}\n").map_err(|e| e.to_string()),
+            &work_dir,
+            12,
+            10.0,
+            Some(50.0),
+            Some(1010.0),
+            true,
+        )
+        .unwrap();
+    assert_eq!(step.status, "submitted");
+    let sha = step.result.unwrap().sha256.unwrap();
+    let unpack_dst = td.path().join("unpacked");
+    let blob = fs::read(coord.store.blob_path(&sha)).unwrap();
+    unpack_result_bytes(&blob, &unpack_dst).unwrap();
+    assert!(unpack_dst.join("fresh.jsonl").is_file());
+    assert!(
+        !unpack_dst.join("stale.txt").exists(),
+        "과거 잔류 파일이 아카이브에 혼입되면 안 됨"
+    );
+
+    // 경로 탈출 shard_id 거부 및 리스 반납 확인
+    coord.enqueue_job("j_bad", "../escape", pin, JobSpec::default(), Some(1020.0)).unwrap();
+    let err = worker
+        .step(
+            Some(&coord),
+            |_, _| Ok(()),
+            &work_dir,
+            12,
+            10.0,
+            Some(50.0),
+            Some(1025.0),
+            true,
+        )
+        .unwrap_err();
+    assert!(err.contains("unsafe shard_id"), "{err}");
+    assert_eq!(coord.get_job("j_bad").unwrap().unwrap().state, "queued");
+}
+
+#[test]
+fn test_622_io_error_preserves_local_buffer_and_lease() {
+    let td = TempDir::new("622_io_err");
+    let pin = InputPin::new("", "c1", "s1", "t1");
+    let coord = Coordinator::new(td.path().join("coord"), 300.0, 300.0).unwrap();
+    coord.enqueue_job("j1", "p00", pin.clone(), JobSpec::default(), Some(1000.0)).unwrap();
+
+    let out_src = td.path().join("out_src");
+    fs::create_dir_all(&out_src).unwrap();
+    fs::write(out_src.join("sem.jsonl"), "{\"v\":1}\n").unwrap();
+    let (data, sha) = pack_result_dir(&out_src).unwrap();
+
+    let lease = coord
+        .request_lease("worker-a", &pin, 4.0, 4096, false, 0, Some(1005.0))
+        .unwrap()
+        .lease
+        .unwrap();
+
+    // 1) blob 임시 경로에 디렉터리를 만들어 blob 쓰기 I/O 실패(EISDIR)를 유도
+    let blob_blocker = coord.store.blob_path(&sha).with_extension("tmp");
+    fs::create_dir_all(&blob_blocker).unwrap();
+
+    let resp = coord
+        .submit_result("j1", "worker-a", &lease.token, &pin, &data, &sha, Some(1010.0))
+        .unwrap();
+    assert!(!resp.ok);
+    assert_eq!(resp.status, "io_error");
+    assert_eq!(coord.get_job("j1").unwrap().unwrap().state, "leased");
+
+    // 로컬 버퍼에 보관 뒤 일시 I/O 실패 시 삭제되지 않고 보존돼야 함
+    let buf = ResultBuffer::new(td.path().join("buf")).unwrap();
+    buf.enqueue("j1", "p00", &lease.token, pin.clone(), &data, &sha).unwrap();
+    let (sent1, rem1) = buf.flush(|item, bytes| {
+        coord.submit_result(&item.job_id, "worker-a", &item.token, &item.pin, bytes, &item.sha256, Some(1015.0))
+    });
+    assert_eq!(sent1, 0);
+    assert_eq!(rem1, 1, "일시 blob io_error 시 로컬 버퍼가 보존돼야 함");
+
+    // 2) blob 장애 해소 후 shard 메타 쓰기 실패(EISDIR)에서도 io_error 및 버퍼 보존 확인
+    fs::remove_dir_all(&blob_blocker).unwrap();
+    let meta_safe = &sha256_hex(b"p00")[..24];
+    let meta_blocker = td.path().join(format!("coord/cas/shards/{meta_safe}.tmp"));
+    fs::create_dir_all(&meta_blocker).unwrap();
+    let (sent_meta_err, rem_meta_err) = buf.flush(|item, bytes| {
+        coord.submit_result(&item.job_id, "worker-a", &item.token, &item.pin, bytes, &item.sha256, Some(1018.0))
+    });
+    assert_eq!(sent_meta_err, 0);
+    assert_eq!(rem_meta_err, 1, "일시 shard 메타 io_error 시에도 로컬 버퍼가 보존돼야 함");
+
+    // 장애 완전 해소 후 재플러시 성공
+    fs::remove_dir_all(&meta_blocker).unwrap();
+    let (sent2, rem2) = buf.flush(|item, bytes| {
+        coord.submit_result(&item.job_id, "worker-a", &item.token, &item.pin, bytes, &item.sha256, Some(1020.0))
+    });
+    assert_eq!(sent2, 1);
+    assert_eq!(rem2, 0);
+    assert_eq!(coord.get_job("j1").unwrap().unwrap().state, "done");
+}
+
+#[test]
+fn test_622_manifest_and_toolchain_reject_missing_paths() {
+    use klaw_remote::pinning::toolchain_hash_checked;
+
+    let td = TempDir::new("622_missing");
+    let missing_snap = td.path().join("no_such_snap");
+    assert!(
+        snapshot_manifest(&missing_snap).is_err(),
+        "존재하지 않는 스냅샷 경로는 실패해야 함"
+    );
+
+    let missing_repo = td.path().join("no_such_repo");
+    assert!(
+        toolchain_hash_checked(Some(&missing_repo)).is_err(),
+        "존재하지 않는 저장소 경로는 실패해야 함"
+    );
+
+    let empty_repo = td.path().join("empty_repo");
+    fs::create_dir_all(&empty_repo).unwrap();
+    assert!(
+        toolchain_hash_checked(Some(&empty_repo)).is_err(),
+        "핵심 파일이 누락된 저장소 경로는 실패해야 함"
+    );
+
+    // 실제 저장소 루트(ops/remote 의 두 단계 상위)에서는 정상 해시 반환
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
+    let h = toolchain_hash_checked(Some(repo_root)).expect("실제 저장소 루트 해시 성공");
+    assert_eq!(h.len(), 64);
+}
+

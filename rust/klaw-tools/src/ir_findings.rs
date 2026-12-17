@@ -28,7 +28,12 @@ const NEED: &[&str] = &[
     "checked",
     "snapshot",
 ];
-const CONFLICT_FILES: &[&str] = &["conflicts", "quantity_conflicts", "definition_conflicts"];
+const CONFLICT_FILES: &[&str] = &[
+    "conflicts",
+    "quantity_conflicts",
+    "definition_conflicts",
+    "farkas_conflicts",
+];
 
 pub fn squash(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -193,23 +198,27 @@ fn insert_side_laws(
     }
 }
 
-pub fn signatures(out: &Path) -> HashSet<(String, String, Option<i64>, String)> {
+pub fn signatures_checked(
+    out: &Path,
+) -> Result<HashSet<(String, String, Option<i64>, String)>, String> {
     let mut sig = HashSet::new();
-    for d in crate::render_review::artifact_dirs(out) {
-        if let Some(recs) = ir_metrics::records(&d.join("faults.jsonl")) {
-            for r in recs {
-                let kind = squash(&val_str(r.get("kind")));
-                let art = r.get("art").and_then(art_code);
-                insert_side_laws(&mut sig, &kind, &r, art, "");
-            }
-        }
-        for name in CONFLICT_FILES {
-            if let Some(recs) = ir_metrics::records(&d.join(format!("{name}.jsonl"))) {
+    for dirs in ir_metrics::parts(out).values() {
+        for d in dirs {
+            if let Some(recs) = ir_metrics::records_checked(&d.join("faults.jsonl"))? {
                 for r in recs {
                     let kind = squash(&val_str(r.get("kind")));
-                    let term = squash(&val_str(r.get("term")));
-                    let sides: Vec<&Value> =
-                        if let Some(arr) = r.get("variants").and_then(Value::as_array) {
+                    let art = r.get("art").and_then(art_code);
+                    insert_side_laws(&mut sig, &kind, &r, art, "");
+                }
+            }
+            for name in CONFLICT_FILES {
+                if let Some(recs) = ir_metrics::records_checked(&d.join(format!("{name}.jsonl")))? {
+                    for r in recs {
+                        let kind = squash(&val_str(r.get("kind")));
+                        let term = squash(&val_str(r.get("term")));
+                        let sides: Vec<&Value> = if let Some(arr) = r.get("variants").and_then(Value::as_array) {
+                            arr.iter().collect()
+                        } else if let Some(arr) = r.get("constraints").and_then(Value::as_array) {
                             arr.iter().collect()
                         } else {
                             vec![
@@ -217,75 +226,76 @@ pub fn signatures(out: &Path) -> HashSet<(String, String, Option<i64>, String)> 
                                 r.get("b").unwrap_or(&Value::Null),
                             ]
                         };
-                    for s in sides {
-                        let art = s.get("art").and_then(art_code);
-                        insert_side_laws(&mut sig, &kind, s, art, &term);
+                        for s in sides {
+                            let art = s.get("art").and_then(art_code);
+                            insert_side_laws(&mut sig, &kind, s, art, &term);
+                        }
                     }
                 }
             }
-        }
-        // 기한 모순(Farkas) 기록은 제약 목록(constraints)에 법령 이름과 조 라벨을 담는다.
-        if let Some(recs) = ir_metrics::records(&d.join("farkas_conflicts.jsonl")) {
-            for r in recs {
-                let kind = squash(&val_str(r.get("kind")));
-                let term = squash(&val_str(r.get("term")));
-                let mut any = false;
-                if let Some(arr) = r.get("constraints").and_then(Value::as_array) {
-                    for c in arr {
-                        let art = c.get("art").and_then(art_code);
-                        insert_side_laws(&mut sig, &kind, c, art, &term);
-                        any = true;
+            // 기한 모순(Farkas) 기록은 제약 목록(constraints)에 법령 이름과 조 라벨을 담는다.
+            if let Some(recs) = ir_metrics::records(&d.join("farkas_conflicts.jsonl")) {
+                for r in recs {
+                    let kind = squash(&val_str(r.get("kind")));
+                    let term = squash(&val_str(r.get("term")));
+                    let mut any = false;
+                    if let Some(arr) = r.get("constraints").and_then(Value::as_array) {
+                        for c in arr {
+                            let art = c.get("art").and_then(art_code);
+                            insert_side_laws(&mut sig, &kind, c, art, &term);
+                            any = true;
+                        }
                     }
-                }
-                if !any {
-                    let fam = squash(&val_str(r.get("fam")));
-                    if !fam.is_empty() {
-                        sig.insert((kind, fam, None, term));
-                    }
-                }
-            }
-        }
-        // 벌칙 대상 기록은 벌칙 조문(art)과 인용 대상 조문(target_art)을 모두 가진다.
-        if let Some(recs) = ir_metrics::records(&d.join("penalty_targets.jsonl")) {
-            for r in recs {
-                let mut kind = squash(&val_str(r.get("kind")));
-                if kind.is_empty() {
-                    kind = "penaltyTargetNoDuty".to_string();
-                }
-                let term = squash(&val_str(r.get("term")));
-                for key in ["art", "target_art"] {
-                    if let Some(art) = r.get(key).and_then(art_code) {
-                        insert_side_laws(&mut sig, &kind, &r, Some(art), &term);
+                    if !any {
+                        let fam = squash(&val_str(r.get("fam")));
+                        if !fam.is_empty() {
+                            sig.insert((kind, fam, None, term));
+                        }
                     }
                 }
             }
-        }
-        // 법률유보 후보(typing) 기록에는 kind 필드가 없어 발견 목록의 이름을 함께 등록한다.
-        if let Some(recs) = ir_metrics::records(&d.join("typing.jsonl")) {
-            for r in recs {
-                let term = squash(&val_str(r.get("term")));
-                let art = r.get("art").and_then(art_code);
-                let own = squash(&val_str(r.get("kind")));
-                let kinds: Vec<String> = if own.is_empty() {
-                    vec!["법률유보".to_string(), "typing".to_string()]
-                } else {
-                    vec![own]
-                };
-                for kind in kinds {
-                    insert_side_laws(&mut sig, &kind, &r, art, &term);
+            // 벌칙 대상 기록은 벌칙 조문(art)과 인용 대상 조문(target_art)을 모두 가진다.
+            if let Some(recs) = ir_metrics::records(&d.join("penalty_targets.jsonl")) {
+                for r in recs {
+                    let mut kind = squash(&val_str(r.get("kind")));
+                    if kind.is_empty() {
+                        kind = "penaltyTargetNoDuty".to_string();
+                    }
+                    let term = squash(&val_str(r.get("term")));
+                    for key in ["art", "target_art"] {
+                        if let Some(art) = r.get(key).and_then(art_code) {
+                            insert_side_laws(&mut sig, &kind, &r, Some(art), &term);
+                        }
+                    }
+                }
+            }
+            // 법률유보 후보(typing) 기록에는 kind 필드가 없어 발견 목록의 이름을 함께 등록한다.
+            if let Some(recs) = ir_metrics::records(&d.join("typing.jsonl")) {
+                for r in recs {
+                    let term = squash(&val_str(r.get("term")));
+                    let art = r.get("art").and_then(art_code);
+                    let own = squash(&val_str(r.get("kind")));
+                    let kinds: Vec<String> = if own.is_empty() {
+                        vec!["법률유보".to_string(), "typing".to_string()]
+                    } else {
+                        vec![own]
+                    };
+                    for kind in kinds {
+                        insert_side_laws(&mut sig, &kind, &r, art, &term);
+                    }
                 }
             }
         }
     }
-    sig
+    Ok(sig)
 }
 
 fn has_hangul(s: &str) -> bool {
     s.chars().any(|c| ('가'..='힣').contains(&c))
 }
 
-pub fn in_build(items: &[Value], out: &Path) -> BTreeMap<String, bool> {
-    let sig = signatures(out);
+pub fn in_build_checked(items: &[Value], out: &Path) -> Result<BTreeMap<String, bool>, String> {
+    let sig = signatures_checked(out)?;
     let mut res = BTreeMap::new();
     for f in items {
         let id = val_str(f.get("id"));
@@ -307,7 +317,7 @@ pub fn in_build(items: &[Value], out: &Path) -> BTreeMap<String, bool> {
         });
         res.insert(id, all_hit);
     }
-    res
+    Ok(res)
 }
 
 fn decode_xml_entities(s: &str) -> String {
@@ -498,7 +508,14 @@ pub fn run(args: &[String]) -> i32 {
             eprintln!("빌드 출력 폴더가 없음: {}", od.display());
             return 1;
         }
-        for (k, v) in in_build(&items, &od) {
+                let map = match in_build_checked(&items, &od) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        };
+        for (k, v) in map {
             println!("{} {k}", if v { "있음  " } else { "없음  " });
         }
     } else {
@@ -658,7 +675,7 @@ mod tests {
             r#"{"grade":"M","kind":"penaltyTargetNoDuty","law":"001234","law_name":"시험법","art":6000,"target_art":5000,"quote":"벌칙","msg":"양상 없음"}"#,
         )
         .unwrap();
-        let sig = signatures(&base);
+        let sig = signatures_checked(&base).unwrap();
         assert!(sig.contains(&(
             "기한모순".into(),
             "시험법".into(),
