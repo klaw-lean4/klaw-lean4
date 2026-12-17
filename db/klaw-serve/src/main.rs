@@ -149,6 +149,9 @@ fn main() -> ExitCode {
     // 로드맵 S3: 매니페스트 맵·법령 검색 색인은 기동 경로에서 빼고 백그라운드에서 미리 만든다.
     // 이 스레드가 끝나기 전에 관련 요청이 오면 그 요청이 같은 결과를 한 번만 만든다.
     state.spawn_warm_law_derived();
+    // 로드맵 S3-후속 3: 지연 적재 규범의 첫 미스는 파일 페이지 미스(=디스크 대기)가 지배한다.
+    // 기동 직후 한 번 훑어 페이지 캐시를 데우면 첫 미스가 캐시 적중이 된다(RSS 는 늘지 않는다).
+    state.spawn_prefetch_norms();
 
     let listener = match TcpListener::bind(&bind_addr) {
         Ok(l) => l,

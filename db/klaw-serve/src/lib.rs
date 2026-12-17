@@ -1629,6 +1629,8 @@ pub struct Observability {
     pub norms_index: &'static str,
     /// 세대 색인을 쓰지 못한 사유(정상이면 `null`).
     pub norms_index_note: Option<String>,
+    /// 규범 페이지 워밍 상태(`off`|`requested`|`warm …`|`failed: …`). S3-후속 3 지표.
+    pub norms_prefetch: String,
     pub norms_total: u64,
     pub norms_cached_laws: u64,
     pub norms_cache_bytes: u64,
@@ -1713,6 +1715,7 @@ impl Observability {
                 "mode": self.norms_mode,
                 "index": self.norms_index,
                 "index_note": self.norms_index_note,
+                "prefetch": self.norms_prefetch,
                 "total": self.norms_total,
                 "cached_laws": self.norms_cached_laws,
                 "cache_bytes": self.norms_cache_bytes
@@ -1918,6 +1921,22 @@ impl Observability {
             out,
             "klaw_serve_norms_index_info{{source=\"{}\"}} 1",
             self.norms_index
+        );
+        let _ = writeln!(
+            out,
+            "# HELP klaw_serve_norms_prefetch_info Norm file page warming state after startup (S3 follow-up: first-miss I/O)."
+        );
+        let _ = writeln!(out, "# TYPE klaw_serve_norms_prefetch_info gauge");
+        let prefetch_kind = self
+            .norms_prefetch
+            .split_whitespace()
+            .next()
+            .unwrap_or("off")
+            .trim_end_matches(':');
+        let _ = writeln!(
+            out,
+            "klaw_serve_norms_prefetch_info{{state=\"{}\"}} 1",
+            prefetch_kind
         );
         gauge(out, "klaw_serve_norms_total", "Norm records in the current generation.", self.norms_total as f64);
         gauge(out, "klaw_serve_norms_cache_laws", "Law units currently held by the norm cache.", self.norms_cached_laws as f64);
@@ -2174,6 +2193,7 @@ impl LawKindIndex {
         }
     }
 
+    #[cfg(test)]
     fn stats(&self) -> (usize, usize) {
         (self.kinds.len(), self.postings.len())
     }
@@ -2421,6 +2441,30 @@ fn norms_index_from_env() -> Result<bool, String> {
     resolve_norms_index_env(std::env::var("KLAW_SERVE_NORMS_INDEX").ok().as_deref())
 }
 
+/// `KLAW_SERVE_NORMS_PREFETCH` 해석. 기본은 꺼짐이다.
+///
+/// 기동 뒤 세대 규범 파일을 한 번 훑으면 첫 미스가 페이지 캐시 적중이 되지만, 그 효과는
+/// 파일이 페이지 캐시에 남을 때만이다(로드맵 S3-후속 3 측정). 규범 166MB 합성 코퍼스에서는
+/// 1.7초를 쓰고도 첫 미스가 5.1ms → 1.9ms 로 일부만 즐었고, 20MB 코퍼스에서는
+/// 600~700µs → 2~16µs 로 없앴다. 그래서 기본은 꺼 두고, 페이지 캐시가 규범 파일을
+/// 유지하는 환경에서만 켜도록 남긴다.
+fn resolve_norms_prefetch_env(value: Option<&str>) -> Result<bool, String> {
+    match value {
+        None => Ok(false),
+        Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" | "on" | "1" | "true" | "yes" => Ok(true),
+            "off" | "0" | "false" | "no" => Ok(false),
+            _ => Err(format!(
+                "KLAW_SERVE_NORMS_PREFETCH 값이 올바르지 않습니다: {v} (on|off)"
+            )),
+        },
+    }
+}
+
+fn norms_prefetch_from_env() -> Result<bool, String> {
+    resolve_norms_prefetch_env(std::env::var("KLAW_SERVE_NORMS_PREFETCH").ok().as_deref())
+}
+
 /// 규범 파일을 모드에 맞게 적재한다.
 fn load_norms(
     store_dir: &Path,
@@ -2623,6 +2667,9 @@ pub struct ServeLoadOptions {
     pub norms_cache: Option<NormCacheLimits>,
     /// `KLAW_SERVE_NORMS_INDEX` (`on`|`auto` 기본, `off` 는 세대 색인을 쓰지 않는다).
     pub norms_index: Option<bool>,
+    /// `KLAW_SERVE_NORMS_PREFETCH` (`off` 기본 = 기동 뒤 규범 파일 페이지 워밍 안 함,
+    /// `on` 은 한 번 훑어 첫 미스를 줄인다). 지연 적재일 때만 의미가 있다.
+    pub norms_prefetch: Option<bool>,
     /// `KLAW_SERVE_VERIFY` (`fast` 기본 = 세대 검증 지문, `full` = 매번 전체 SHA-256).
     pub verify_mode: Option<StoreVerifyMode>,
 }
@@ -2640,6 +2687,10 @@ pub struct ServeState {
     pub abrv_to_law_id: BTreeMap<String, String>,
     /// 규범 조회 백킹(`lazy` 지연 적재 + LRU / `eager` 전량 상주).
     pub norms: NormBacking,
+    /// 기동 뒤 규범 파일 페이지 워밍을 할지(로드맵 S3-후속 3).
+    pub norms_prefetch_requested: bool,
+    /// 규범 페이지 워밍 상태: `off` | `requested` | `warm [bytes]` | `failed: <사유>`.
+    norms_prefetch_state: Mutex<String>,
     pub findings: Vec<VerifyFinding>,
     pub plane2: Option<Plane2Backend>,
     pub openapi_yaml: Option<String>,
@@ -2754,6 +2805,7 @@ impl ServeState {
             norms_mode,
             norms_cache,
             norms_index,
+            norms_prefetch,
             verify_mode,
         } = opts;
         let requested_mode = match graph_backing {
@@ -2776,13 +2828,18 @@ impl ServeState {
             Some(v) => v,
             None => norms_index_from_env()?,
         };
+        let norms_mode_use = match norms_mode {
+            Some(m) => m,
+            None => norms_mode_from_env()?,
+        };
+        let norms_prefetch_use = match norms_prefetch {
+            Some(v) => v,
+            None => norms_prefetch_from_env()?,
+        } && norms_mode_use == NormLoadMode::Lazy;
         let norms = load_norms(
             store_dir,
             &manifest,
-            match norms_mode {
-                Some(m) => m,
-                None => norms_mode_from_env()?,
-            },
+            norms_mode_use,
             norms_cache.unwrap_or_else(norms_cache_limits_from_env),
             norms_index_use,
         )?;
@@ -2862,6 +2919,12 @@ impl ServeState {
             law_derived: OnceLock::new(),
             abrv_to_law_id,
             norms,
+            norms_prefetch_requested: norms_prefetch_use,
+            norms_prefetch_state: Mutex::new(if norms_prefetch_use {
+                "requested".to_string()
+            } else {
+                "off".to_string()
+            }),
             findings,
             plane2,
             openapi_yaml,
@@ -2920,6 +2983,50 @@ impl ServeState {
             .spawn(move || {
                 let _ = state.law_derived();
             });
+    }
+
+    /// 세대 규범 파일을 순차로 한 번 읽어 페이지 캐시를 데운다(로드맵 S3-후속 3).
+    ///
+    /// 지연 적재의 첫 미스는 그 법령 줄만 임의 읽기하므로 파일 페이지가 없으면 디스크 지연이
+    /// 그대로 지연이 된다. 파일 내용은 바뀌지 않고 읽은 바이트도 버리므로 응답·RSS 가
+    /// 바뀌지 않는다(응답 동치 시험으로 고정).
+    pub fn prefetch_norms(&self) -> Result<u64, String> {
+        let bytes = match &self.norms {
+            NormBacking::Lazy(s) => s.prefetch_pages()?,
+            // 전량 상주 모드는 이미 파일을 다 읽었다.
+            NormBacking::Eager(_) => 0,
+        };
+        if let Ok(mut st) = self.norms_prefetch_state.lock() {
+            *st = format!("warm {bytes}B");
+        }
+        Ok(bytes)
+    }
+
+    /// 기동 뒤 백그라운드에서 [`Self::prefetch_norms`] 를 돌린다. 실패는 상태 문자열로 남긴다.
+    pub fn spawn_prefetch_norms(self: &Arc<Self>) {
+        if !self.norms_prefetch_requested {
+            return;
+        }
+        let state = Arc::clone(self);
+        let _ = std::thread::Builder::new()
+            .name("klaw-norms-prefetch".into())
+            .spawn(move || match state.prefetch_norms() {
+                Ok(bytes) => println!("klaw-serve: 규범 페이지 프리페치 {bytes}B"),
+                Err(e) => {
+                    if let Ok(mut st) = state.norms_prefetch_state.lock() {
+                        *st = format!("failed: {e}");
+                    }
+                    eprintln!("klaw-serve: 규범 페이지 프리페치 실패: {e}");
+                }
+            });
+    }
+
+    /// 규범 페이지 워밍 상태 문자열(지표·시험용).
+    pub fn norms_prefetch_state(&self) -> String {
+        self.norms_prefetch_state
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
     }
 
     /// 파생 상태가 이미 만들어졌는지(측정·시험용). 기동 직후에는 거짓이어야 한다.
@@ -3107,6 +3214,7 @@ impl ServeState {
             norms_mode: self.norms.mode(),
             norms_index: self.norms.index_source(),
             norms_index_note: self.norms.index_note().map(|s| s.to_string()),
+            norms_prefetch: self.norms_prefetch_state(),
             norms_total: self.norms.total_count() as u64,
             norms_cached_laws: norms_cached.0 as u64,
             norms_cache_bytes: norms_cached.1 as u64,
@@ -6816,7 +6924,7 @@ mod tests {
         for round in 0..6 {
             for (ci, (q, kind, limit)) in cases.iter().enumerate() {
                 let started = Instant::now();
-                let fast = state.search_laws(q, kind, *limit).unwrap();
+                let _fast = state.search_laws(q, kind, *limit).unwrap();
                 let f = started.elapsed().as_micros() as u64;
                 let started = Instant::now();
                 let slow = search_law_entries_scan_reference(
@@ -6921,6 +7029,111 @@ mod tests {
             }
         }
         String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// S3-후속 3 프로파일: `/v1/laws/{id}/articles` 첫 미스가 디스크 읽기와 파싱·조립 중
+    /// 어느 몪인지 나눠 잰다. 규범 캐시 상한을 1로 두어 같은 법령도 매번 미스가 되게 하고,
+    /// (1) 페이지 캐시를 비운 진짜 콜드 미스, (2) 페이지 캐시가 따뜻한 재미스(읽기+파싱만),
+    /// (3) 규범을 이미 캐시에 넣은 뒤의 조문 조립을 차례로 잰다.
+    #[test]
+    #[ignore = "S3-후속 3 벤치: cargo test --release --manifest-path db/klaw-serve/Cargo.toml s3_f3_bench -- --ignored --nocapture --test-threads=1"]
+    fn s3_f3_bench_articles_first_miss_cold_vs_warm() {
+        let Ok(dir) = std::env::var("KLAW_BENCH_STORE_DIR") else {
+            return;
+        };
+        let store = PathBuf::from(dir);
+        let state = ServeState::load_with_serve_options(
+            &store,
+            None,
+            None,
+            ServeLoadOptions {
+                graph_backing: Some(GraphBackingMode::Mmap),
+                verify_mode: Some(StoreVerifyMode::Fast),
+                norms_mode: Some(NormLoadMode::Lazy),
+                norms_cache: Some(NormCacheLimits {
+                    max_laws: 1,
+                    max_bytes: 0,
+                }),
+                ..ServeLoadOptions::default()
+            },
+        )
+        .unwrap();
+        let laws = state.graph.laws_len();
+        let picks: Vec<String> = [0usize, 1, 10, 100, 1_000, 10_000, laws / 2, laws.saturating_sub(1)]
+            .iter()
+            .filter(|i| **i < laws)
+            .map(|i| state.graph.law_id(*i).unwrap().to_string())
+            .collect();
+
+        // (1) 진짜 콜드: 규범 파일 페이지 캐시를 비우고 조문 엔드포인트를 바로 부른다.
+        if let Some(nf) = state.manifest.norms_file.as_deref() {
+            let _ = evict_file_cache(&store.join(nf));
+        }
+        let mut cold_endpoint: Vec<u64> = Vec::new();
+        for lid in &picks {
+            let target = format!("/v1/laws/{}/articles", url_encode(lid));
+            let started = Instant::now();
+            let resp = handle_request(&state, "GET", &target);
+            cold_endpoint.push(started.elapsed().as_micros() as u64);
+            assert_eq!(resp.status, 200, "{target}");
+        }
+
+        // (2) 페이지 캐시를 다시 비우고 규범 파일을 한 번 훑어 데운 뒤 같은 요청을 잰다
+        //     (로드맵 S3-후속 3 의 프리페치 효과). 데우는 데 걸린 시간도 남긴다.
+        if let Some(nf) = state.manifest.norms_file.as_deref() {
+            let _ = evict_file_cache(&store.join(nf));
+        }
+        let started = Instant::now();
+        let prefetched_bytes = state.prefetch_norms().unwrap();
+        let prefetch_us = started.elapsed().as_micros() as u64;
+        let mut prefetched_endpoint: Vec<u64> = Vec::new();
+        for lid in &picks {
+            let target = format!("/v1/laws/{}/articles", url_encode(lid));
+            let started = Instant::now();
+            let resp = handle_request(&state, "GET", &target);
+            prefetched_endpoint.push(started.elapsed().as_micros() as u64);
+            assert_eq!(resp.status, 200, "{target}");
+        }
+
+        // (3) 페이지 캐시는 따뜻하고 규범 캐시는 미스(상한 1)인 `get_law`, 그 직후의
+        //     조문 엔드포인트(규범 캐시 적중 = 조립·직렬화 몪).
+        let mut warm_get_law: Vec<u64> = Vec::new();
+        let mut warm_endpoint: Vec<u64> = Vec::new();
+        let mut norm_lines: Vec<u64> = Vec::new();
+        for _ in 0..5 {
+            for lid in &picks {
+                let started = Instant::now();
+                let got = state.norms.get_law(lid).unwrap();
+                warm_get_law.push(started.elapsed().as_micros() as u64);
+                norm_lines.push(got.as_ref().map(|v| v.len() as u64).unwrap_or(0));
+                let target = format!("/v1/laws/{}/articles", url_encode(lid));
+                let started = Instant::now();
+                let resp = handle_request(&state, "GET", &target);
+                warm_endpoint.push(started.elapsed().as_micros() as u64);
+                assert_eq!(resp.status, 200, "{target}");
+            }
+        }
+        let norms_per_law_p50 = {
+            let mut v = norm_lines.clone();
+            v.sort_unstable();
+            pctile(&v, 0.5)
+        };
+        println!(
+            "BENCH528 {}",
+            json!({
+                "bench": "serve_s3_followup_articles_first_miss",
+                "laws": laws,
+                "norms": state.manifest.norms_count,
+                "targets": picks.len(),
+                "norms_per_law_p50": norms_per_law_p50,
+                "cold_endpoint_us": latency_summary(cold_endpoint),
+                "prefetch_us": prefetch_us,
+                "prefetch_bytes": prefetched_bytes,
+                "prefetched_endpoint_us": latency_summary(prefetched_endpoint),
+                "warm_get_law_us": latency_summary(warm_get_law),
+                "warm_endpoint_us": latency_summary(warm_endpoint),
+            })
+        );
     }
 
     fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -7600,6 +7813,111 @@ mod tests {
         .unwrap();
         assert_eq!(fallback.index_source().as_str(), "scan");
         assert_eq!(fallback.total_count(), manifest.norms_count);
+    }
+
+    /// S3-후속 3: `KLAW_SERVE_NORMS_PREFETCH` 해석(기본 꺼짐)과, 규범 페이지 워밍이
+    /// 응답을 바꾸지 않는지(동치)·상태 지표가 실제 상태를 가리키는지 확인한다.
+    #[test]
+    fn norms_prefetch_env_parsing_and_warming_keeps_responses() {
+        assert!(!resolve_norms_prefetch_env(None).unwrap(), "기본은 꺼짐");
+        assert!(resolve_norms_prefetch_env(Some("")).unwrap());
+        assert!(resolve_norms_prefetch_env(Some(" auto ")).unwrap());
+        assert!(resolve_norms_prefetch_env(Some("ON")).unwrap());
+        assert!(!resolve_norms_prefetch_env(Some("off")).unwrap());
+        assert!(!resolve_norms_prefetch_env(Some("0")).unwrap());
+        let err = resolve_norms_prefetch_env(Some("nope")).unwrap_err();
+        assert!(err.contains("on|off"), "{err}");
+
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_serve_s3f3_prefetch_{}_{}",
+            std::process::id(),
+            now_unix_secs_f64().to_bits()
+        ));
+        let _cleanup = TempCleanup(dir.clone());
+        let (store_dir, _snap) = build_fixture_store_and_plane2(&dir);
+        let st = ServeState::load_with_serve_options(
+            &store_dir,
+            None,
+            None,
+            ServeLoadOptions {
+                graph_backing: Some(GraphBackingMode::Mmap),
+                verify_mode: Some(StoreVerifyMode::Fast),
+                norms_mode: Some(NormLoadMode::Lazy),
+                norms_prefetch: Some(true),
+                ..ServeLoadOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(st.norms_prefetch_requested, "켜면 요청된다");
+        assert_eq!(st.norms_prefetch_state(), "requested");
+        assert!(st.build_prometheus().contains("klaw_serve_norms_prefetch_info{state=\"requested\"} 1"));
+
+        // 워밍 전/후 응답이 같아야 한다(파일 내용·색인을 바꾸지 않는다).
+        let law_ids: Vec<String> = (0..st.graph.laws_len())
+            .map(|i| st.graph.law_id(i).unwrap().to_string())
+            .collect();
+        let before: Vec<(u16, Vec<u8>)> = law_ids
+            .iter()
+            .map(|lid| {
+                let r = handle_request(
+                    &st,
+                    "GET",
+                    &format!("/v1/laws/{}/articles", url_encode(lid)),
+                );
+                (r.status, r.body)
+            })
+            .collect();
+        let bytes = st.prefetch_norms().unwrap();
+        assert!(bytes > 0, "규범 파일을 읽었다");
+        assert!(
+            st.norms_prefetch_state().starts_with("warm "),
+            "{}",
+            st.norms_prefetch_state()
+        );
+        assert!(st.build_prometheus().contains("klaw_serve_norms_prefetch_info{state=\"warm\"} 1"));
+        assert_eq!(
+            st.build_observability().to_json()["norms"]["prefetch"],
+            serde_json::json!(st.norms_prefetch_state())
+        );
+        for (i, lid) in law_ids.iter().enumerate() {
+            let r = handle_request(
+                &st,
+                "GET",
+                &format!("/v1/laws/{}/articles", url_encode(lid)),
+            );
+            assert_eq!((r.status, r.body), before[i].clone(), "{lid} 워밍 뒤 응답이 달라졌다");
+        }
+
+        // 끄기 스위치와 eager 모드(이미 전량 상주) 에서는 요청되지 않는다.
+        let off = ServeState::load_with_serve_options(
+            &store_dir,
+            None,
+            None,
+            ServeLoadOptions {
+                graph_backing: Some(GraphBackingMode::Mmap),
+                verify_mode: Some(StoreVerifyMode::Fast),
+                norms_mode: Some(NormLoadMode::Lazy),
+                norms_prefetch: Some(false),
+                ..ServeLoadOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(!off.norms_prefetch_requested);
+        assert_eq!(off.norms_prefetch_state(), "off");
+        let eager = ServeState::load_with_serve_options(
+            &store_dir,
+            None,
+            None,
+            ServeLoadOptions {
+                graph_backing: Some(GraphBackingMode::Mmap),
+                verify_mode: Some(StoreVerifyMode::Fast),
+                norms_mode: Some(NormLoadMode::Eager),
+                ..ServeLoadOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(!eager.norms_prefetch_requested, "eager 는 이미 전량 상주");
+        assert_eq!(eager.prefetch_norms().unwrap(), 0);
     }
 
     /// S1: `KLAW_SERVE_VERIFY` 해석 — 기본 `fast`, `full` 은 명시, 모르는 값은 기동 오류.
