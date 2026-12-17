@@ -101,6 +101,29 @@ fn log_line(msg: &str) {
     println!("{} {msg}", Local::now().format("%H:%M:%S"));
 }
 
+/// 동시 작업 수 상한. clap 기본값 밖의 값(0·거대한 수)은 Semaphore 상한에서 패닉한다 (#767).
+const MAX_WORKERS: usize = 512;
+
+fn check_workers(flag: &str, n: usize) -> Result<()> {
+    if n == 0 {
+        return Err(anyhow!("{flag} must be at least 1"));
+    }
+    if n > MAX_WORKERS {
+        return Err(anyhow!(
+            "{flag} {n} exceeds the supported maximum of {MAX_WORKERS}"
+        ));
+    }
+    Ok(())
+}
+
+/// 수집 속도는 유한한 양수만 받는다. 0·NaN 은 속도 제한기에서 패닉한다 (#767).
+fn check_rps(flag: &str, rps: f64) -> Result<()> {
+    if !rps.is_finite() || rps <= 0.0 {
+        return Err(anyhow!("{flag} must be a finite number > 0, got {rps}"));
+    }
+    Ok(())
+}
+
 /// catalog 의 serial 을 staging 하위 파일 경로로 조립한다. `../../evil` 같은 값은 거부한다 (#767).
 fn staging_xml_path(staging: &Path, serial: &str) -> Result<PathBuf> {
     safe_body_path(staging, serial)
@@ -225,6 +248,7 @@ async fn main() -> Result<()> {
 
     match cli.cmd {
         Cmd::Scrape { serials, rps } => {
+            check_rps("--rps", rps)?;
             let list = if serials.is_empty() {
                 vec!["613735".to_string()]
             } else {
@@ -262,6 +286,7 @@ async fn main() -> Result<()> {
             org_name,
             rps,
         } => {
+            check_rps("--rps", rps)?;
             let list = if dcm_ids.is_empty() {
                 vec!["010000000000053861".to_string()]
             } else {
@@ -307,6 +332,8 @@ async fn main() -> Result<()> {
             limit,
             max_consecutive_fails,
         } => {
+            check_workers("--workers", workers)?;
+            check_rps("--rps", rps)?;
             fs::create_dir_all(&staging)?;
             let done_path = staging.join("nts_batch.DONE");
             let _ = fs::remove_file(&done_path);
@@ -482,6 +509,8 @@ async fn main() -> Result<()> {
             limit,
             max_consecutive_fails,
         } => {
+            check_workers("--workers", workers)?;
+            check_rps("--rps", rps)?;
             fs::create_dir_all(&staging)?;
             let done_path = staging.join("nts_batch.DONE");
             let _ = fs::remove_file(&done_path);
@@ -798,6 +827,16 @@ async fn run_cgm_one_with_retry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_zero_or_huge_workers_and_non_finite_rps() {
+        assert!(check_workers("--workers", 0).is_err());
+        assert!(check_workers("--workers", MAX_WORKERS + 1).is_err());
+        assert!(check_workers("--workers", 4).is_ok());
+        assert!(check_rps("--rps", f64::NAN).is_err());
+        assert!(check_rps("--rps", 0.0).is_err());
+        assert!(check_rps("--rps", 3.0).is_ok());
+    }
 
     #[test]
     fn finalize_batch_done_blocks_on_failures_or_stop() {
