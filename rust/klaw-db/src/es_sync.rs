@@ -14,7 +14,7 @@ fn articles_by_mst_sql(mst: &str) -> String {
          to_char(v.promulgated, 'YYYY-MM-DD') AS promulgated, \
          to_char(v.effective, 'YYYY-MM-DD') AS effective, \
          a.valid::text AS valid, a.title, a.body, a.text \
-         FROM article a JOIN law_version v ON v.mst = a.mst JOIN law l ON l.law_id = a.law_id \
+         FROM public.article a JOIN public.law_version v ON v.mst = a.mst JOIN public.law l ON l.law_id = a.law_id \
          WHERE a.mst = {} ORDER BY a.part, a.jo, a.jo_br, a.ord",
         sql_quote_str(mst)
     )
@@ -27,7 +27,7 @@ fn all_articles_page_sql(mst: &str, part: &str, jo: i64, jo_br: i64, ord: i64, l
          to_char(v.promulgated, 'YYYY-MM-DD') AS promulgated, \
          to_char(v.effective, 'YYYY-MM-DD') AS effective, \
          a.valid::text AS valid, a.title, a.body, a.text \
-         FROM article a JOIN law_version v ON v.mst = a.mst JOIN law l ON l.law_id = a.law_id \
+         FROM public.article a JOIN public.law_version v ON v.mst = a.mst JOIN public.law l ON l.law_id = a.law_id \
          WHERE (a.mst, a.part, a.jo, a.jo_br, a.ord) > ({}, {}, {jo}, {jo_br}, {ord}) \
          ORDER BY a.mst, a.part, a.jo, a.jo_br, a.ord LIMIT {limit}",
         sql_quote_str(mst),
@@ -37,21 +37,40 @@ fn all_articles_page_sql(mst: &str, part: &str, jo: i64, jo_br: i64, ord: i64, l
 
 pub fn get_last_seq(pg: &PgClient, consumer: &str) -> Result<i64> {
     let val = pg.query_scalar(&format!(
-        "SELECT last_seq FROM sync_state WHERE consumer = {}",
+        "SELECT last_seq FROM public.sync_state WHERE consumer = {}",
         sql_quote_str(consumer)
     ))?;
     Ok(val.and_then(|v| v.as_i64()).unwrap_or(0))
 }
 
+/// 동기화 워터마크를 기록한다. `last_seq` 는 단조 증가만 한다 (#695).
+/// 같은 consumer 를 두 과정이 돌려 늦게 끝난 쪽이 뒤처진 값으로 덮어써도 이벤트를 건너뛰지 않는다.
 pub fn set_sync_state(pg: &PgClient, consumer: &str, last_seq: i64, index_name: &str) -> Result<()> {
     pg.execute_script(&format!(
-        "INSERT INTO sync_state (consumer, last_seq, index_name, updated_at) VALUES ({}, {last_seq}, {}, now()) \
-         ON CONFLICT (consumer) DO UPDATE SET last_seq = EXCLUDED.last_seq, \
-         index_name = CASE WHEN EXCLUDED.index_name <> '' THEN EXCLUDED.index_name ELSE sync_state.index_name END, \
+        "INSERT INTO public.sync_state (consumer, last_seq, index_name, updated_at) VALUES ({}, {last_seq}, {}, now()) \
+         ON CONFLICT (consumer) DO UPDATE SET last_seq = GREATEST(public.sync_state.last_seq, EXCLUDED.last_seq), \
+         index_name = CASE WHEN EXCLUDED.index_name <> '' THEN EXCLUDED.index_name ELSE public.sync_state.index_name END, \
          updated_at = now();",
         sql_quote_str(consumer),
         sql_quote_str(index_name)
     ))
+}
+
+/// 처리된 outbox 행을 정리한다. 자기 consumer 만이 아니라 모든 consumer 가 지나간 지점까지만 지운다 (#695).
+pub fn prune_outbox(pg: &PgClient, keep_seq: Option<i64>) -> Result<Value> {
+    let keep = match keep_seq {
+        Some(v) => v.to_string(),
+        None => "NULL::bigint".to_string(),
+    };
+    let deleted = pg
+        .query_scalar(&format!("SELECT public.klaw_outbox_prune({keep}) AS deleted"))?
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let last_seq = pg
+        .query_scalar("SELECT COALESCE(min(last_seq), 0) AS up_to FROM public.sync_state")?
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    Ok(json!({"deleted": deleted, "kept_from_seq": last_seq + 1}))
 }
 
 pub fn sync_outbox(
@@ -74,7 +93,7 @@ pub fn sync_outbox(
 
     loop {
         let rows = pg.query_json(&format!(
-            "SELECT seq, mst, op FROM es_outbox WHERE seq > {last_seq} ORDER BY seq ASC LIMIT {batch_size}"
+            "SELECT seq, mst, op FROM public.es_outbox WHERE seq > {last_seq} ORDER BY seq ASC LIMIT {batch_size}"
         ))?;
         if rows.is_empty() {
             break;
@@ -170,6 +189,13 @@ pub fn check_index_name(what: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// 전체 재색인의 시작 워터마크 조회. 쓰기 잠금을 먼저 잡는 함수를 쓴다 (#695).
+/// `max(seq)` 를 직접 읽으면, 그 시점에 아직 커밋되지 않은 낮은 seq 이벤트를
+/// 재색인 본문도 따라잡기 동기화도 놓칠 수 있다.
+fn start_seq_sql() -> &'static str {
+    "SELECT public.klaw_outbox_start_seq() AS start_seq"
+}
+
 pub fn full_reindex(
     pg: &PgClient,
     es: &EsClient,
@@ -194,7 +220,7 @@ pub fn full_reindex(
         bail!("--new-index ({new_index}) 가 활성 별칭 ({alias}) 대상이므로 선삭제할 수 없습니다");
     }
     let start_seq = pg
-        .query_scalar("SELECT COALESCE(max(seq), 0) FROM es_outbox")?
+        .query_scalar(start_seq_sql())?
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
     // 재실행 시 잔류 문서가 남지 않도록 기존 대상 색인을 비우고 새로 만든다 (#536).
@@ -266,7 +292,7 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     let Some(cmd) = rest.first().map(String::as_str) else {
-        eprintln!("usage: klaw-db es-sync [opts] <sync|reindex> [args]");
+        eprintln!("usage: klaw-db es-sync [opts] <sync|reindex|prune> [args]");
         return 2;
     };
     let es = match EsClient::new(&es_url, 60) {
@@ -311,6 +337,26 @@ pub fn run(args: &[String]) -> i32 {
             }
             if new_index.is_empty() { eprintln!("--new-index 필요"); return 2; }
             full_reindex(&pg, &es, &new_index, &alias, &consumer, userdict.as_deref(), 1000, drop_old)
+        }
+        "prune" => {
+            let mut keep: Option<i64> = None;
+            let mut j = 1;
+            while j < rest.len() {
+                match rest[j].as_str() {
+                    "--keep-seq" if j + 1 < rest.len() => {
+                        match rest[j + 1].trim().parse::<i64>() {
+                            Ok(v) if v >= 0 => keep = Some(v),
+                            _ => {
+                                eprintln!("es-sync prune: --keep-seq 는 0 이상의 정수여야 함: {:?}", rest[j + 1]);
+                                return 2;
+                            }
+                        }
+                        j += 2;
+                    }
+                    other => { eprintln!("es-sync prune: 알 수 없는 인자: {other}"); return 2; }
+                }
+            }
+            prune_outbox(&pg, keep)
         }
         other => { eprintln!("es-sync: 알 수 없는 명령: {other}"); return 2; }
     };
@@ -517,7 +563,7 @@ mod tests {
         fs::write(
             &script,
             format!(
-                "#!/usr/bin/env python3\nimport json, pathlib, re, sys\nsql = sys.stdin.read()\nsf = pathlib.Path({:?})\nif 'INSERT INTO sync_state' in sql:\n    m = re.search(r\"VALUES \\([^,]+, (\\d+),\", sql)\n    if m: sf.write_text(m.group(1))\n    sys.exit(0)\nif 'SELECT last_seq FROM sync_state' in sql:\n    print(json.dumps([{{'last_seq': int(sf.read_text())}}]))\n    sys.exit(0)\nif 'FROM es_outbox WHERE seq >' in sql:\n    m = re.search(r'seq > (\\d+).*LIMIT (\\d+)', sql)\n    gt, lim = int(m.group(1)), int(m.group(2))\n    evs = [\n        {{'seq': 11, 'mst': 'M1', 'op': 'upsert'}},\n        {{'seq': 12, 'mst': 'M1', 'op': 'delete'}},\n        {{'seq': 13, 'mst': 'M2', 'op': 'upsert'}},\n    ]\n    print(json.dumps([e for e in evs if e['seq'] > gt][:lim]))\n    sys.exit(0)\nif \"WHERE a.mst = 'M1'\" in sql:\n    print(json.dumps([{{'mst':'M1','law_id':'L1','kind':'law','level':'법률','law_name':'시험법1','part':'본칙','jo':1,'jo_br':0,'ord':1,'promulgated':'2025-01-01','effective':'2025-01-01','valid':'[2025-01-01,)','title':'목적','body':{{}},'text':'본문1'}}]))\n    sys.exit(0)\nif \"WHERE a.mst = 'M2'\" in sql:\n    print(json.dumps([{{'mst':'M2','law_id':'L2','kind':'law','level':'법률','law_name':'시험법2','part':'본칙','jo':1,'jo_br':0,'ord':1,'promulgated':'2025-01-01','effective':'2025-01-01','valid':'[2025-01-01,)','title':'목적','body':{{}},'text':'본문2'}}]))\n    sys.exit(0)\nprint('[]')\n",
+                "#!/usr/bin/env python3\nimport json, pathlib, re, sys\nsql = sys.stdin.read()\nsf = pathlib.Path({:?})\nif 'INSERT INTO public.sync_state' in sql:\n    m = re.search(r\"VALUES \\([^,]+, (\\d+),\", sql)\n    if m: sf.write_text(m.group(1))\n    sys.exit(0)\nif 'SELECT last_seq FROM public.sync_state' in sql:\n    print(json.dumps([{{'last_seq': int(sf.read_text())}}]))\n    sys.exit(0)\nif 'FROM public.es_outbox WHERE seq >' in sql:\n    m = re.search(r'seq > (\\d+).*LIMIT (\\d+)', sql)\n    gt, lim = int(m.group(1)), int(m.group(2))\n    evs = [\n        {{'seq': 11, 'mst': 'M1', 'op': 'upsert'}},\n        {{'seq': 12, 'mst': 'M1', 'op': 'delete'}},\n        {{'seq': 13, 'mst': 'M2', 'op': 'upsert'}},\n    ]\n    print(json.dumps([e for e in evs if e['seq'] > gt][:lim]))\n    sys.exit(0)\nif \"WHERE a.mst = 'M1'\" in sql:\n    print(json.dumps([{{'mst':'M1','law_id':'L1','kind':'law','level':'법률','law_name':'시험법1','part':'본칙','jo':1,'jo_br':0,'ord':1,'promulgated':'2025-01-01','effective':'2025-01-01','valid':'[2025-01-01,)','title':'목적','body':{{}},'text':'본문1'}}]))\n    sys.exit(0)\nif \"WHERE a.mst = 'M2'\" in sql:\n    print(json.dumps([{{'mst':'M2','law_id':'L2','kind':'law','level':'법률','law_name':'시험법2','part':'본칙','jo':1,'jo_br':0,'ord':1,'promulgated':'2025-01-01','effective':'2025-01-01','valid':'[2025-01-01,)','title':'목적','body':{{}},'text':'본문2'}}]))\n    sys.exit(0)\nprint('[]')\n",
                 state_file.to_string_lossy()
             ),
         )
@@ -576,6 +622,74 @@ mod tests {
 
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = handle.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// psql 을 가로채 받은 SQL 을 파일에 남기고 정해진 값을 돌려주는 대역을 만든다.
+    fn spawn_sql_recorder(dir: &std::path::Path, responses: &[(&str, &str)]) -> (std::path::PathBuf, std::path::PathBuf) {
+        let sql_log = dir.join("sql.log");
+        let script = dir.join("mock_psql.py");
+        let mut body = String::from(
+            "#!/usr/bin/env python3\nimport pathlib, sys\nsql = sys.stdin.read()\n",
+        );
+        body.push_str(&format!(
+            "pathlib.Path({:?}).open('a').write(sql + '\\n---\\n')\n",
+            sql_log.to_string_lossy()
+        ));
+        for (needle, value) in responses {
+            body.push_str(&format!("if {needle:?} in sql:\n    print({value:?})\n    sys.exit(0)\n"));
+        }
+        body.push_str("print('[]')\n");
+        fs::write(&script, body).unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+        (sql_log, script)
+    }
+
+    #[test]
+    fn watermark_only_moves_forward_and_reindex_start_seq_takes_writer_lock() {
+        let dir = std::env::temp_dir().join(format!("klaw_es_sync_695_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (sql_log, script) = spawn_sql_recorder(
+            &dir,
+            &[
+                ("klaw_outbox_prune", "[{\"deleted\": 4}]"),
+                ("min(last_seq)", "[{\"up_to\": 13}]"),
+                ("klaw_outbox_start_seq", "[{\"start_seq\": 13}]"),
+            ],
+        );
+        let pg = PgClient::new("", &script.to_string_lossy());
+
+        // 워터마크는 뒤로 가지 않는다 (#695).
+        set_sync_state(&pg, "es-articles", 42, "articles_v1").unwrap();
+        let captured = fs::read_to_string(&sql_log).unwrap();
+        assert!(
+            captured.contains("last_seq = GREATEST(public.sync_state.last_seq, EXCLUDED.last_seq)"),
+            "동기화 워터마크가 단조 증가를 지키지 않음: {captured}"
+        );
+
+        // 재색인 시작 워터마크는 max(seq) 직접 조회가 아니라 쓰기 잠금을 잡는 함수로 읽는다.
+        assert_eq!(start_seq_sql(), "SELECT public.klaw_outbox_start_seq() AS start_seq");
+        assert!(!start_seq_sql().contains("max(seq)"), "잠금 없는 max(seq) 조회는 낮은 seq 를 놓침");
+
+        // 처리분 정리는 consumer 들이 모두 지나간 지점까지만 지운다.
+        let pruned = prune_outbox(&pg, None).unwrap();
+        assert_eq!(pruned["deleted"], 4);
+        assert_eq!(pruned["kept_from_seq"], 14);
+        let captured = fs::read_to_string(&sql_log).unwrap();
+        assert!(captured.contains("SELECT public.klaw_outbox_prune(NULL::bigint) AS deleted"));
+
+        // --keep-seq 는 0 이상 정수만 받는다.
+        for bad in ["-1", "abc", "1.5"] {
+            let rc = run(&[
+                "--es-url".into(), "http://127.0.0.1:1".into(),
+                "prune".into(),
+                "--keep-seq".into(), bad.into(),
+            ]);
+            assert_eq!(rc, 2, "es-sync prune --keep-seq {bad} 손상값은 거부해야 함");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

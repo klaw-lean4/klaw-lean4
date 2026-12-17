@@ -400,33 +400,47 @@ pub fn is_valid_nts_xml_bytes(bytes: &[u8], expected_root: &str) -> bool {
     reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
     let mut root_seen: Option<String> = None;
+    let mut root_closed = false;
+    let mut has_child_element = false;
     let mut stack: Vec<String> = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                if root_seen.is_none() {
-                    if name != expected_root {
+                if stack.is_empty() {
+                    // 복수 루트 XML 거부 (#708)
+                    if root_seen.is_some() || root_closed || name != expected_root {
                         return false;
                     }
                     root_seen = Some(name.clone());
+                } else {
+                    has_child_element = true;
                 }
                 stack.push(name);
             }
-            Ok(Event::Empty(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                if root_seen.is_none() {
-                    if name != expected_root {
-                        return false;
-                    }
-                    root_seen = Some(name);
+            Ok(Event::Empty(_)) => {
+                // 빈 단일 루트(`<PrecService/>`) 및 루트 밖 빈 태그 거부 (#708)
+                if stack.is_empty() {
+                    return false;
                 }
+                has_child_element = true;
             }
             Ok(Event::End(e)) => {
                 let end_name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 match stack.pop() {
-                    Some(open) if open == end_name => {}
+                    Some(open) if open == end_name => {
+                        if stack.is_empty() {
+                            root_closed = true;
+                        }
+                    }
                     _ => return false,
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if stack.is_empty()
+                    && t.as_ref().iter().any(|b| !b.is_ascii_whitespace())
+                {
+                    return false;
                 }
             }
             Ok(Event::Eof) => break,
@@ -435,7 +449,10 @@ pub fn is_valid_nts_xml_bytes(bytes: &[u8], expected_root: &str) -> bool {
         }
         buf.clear();
     }
-    root_seen.as_deref() == Some(expected_root) && stack.is_empty()
+    root_seen.as_deref() == Some(expected_root)
+        && root_closed
+        && stack.is_empty()
+        && has_child_element
 }
 
 fn looks_like_error_html(body: &str) -> bool {
@@ -1058,6 +1075,14 @@ mod tests {
 
         let html_err = format!("<html><body>{}</body></html>", "error ".repeat(50));
         assert!(!is_valid_nts_xml_bytes(html_err.as_bytes(), "PrecService"));
+
+        // 빈 루트(`<PrecService/>`, `<PrecService></PrecService>`) 및 복수 루트 XML 거부 (#708)
+        let empty_self = r#"<?xml version="1.0" encoding="UTF-8"?><PrecService/>"#.as_bytes();
+        assert!(!is_valid_nts_xml_bytes(empty_self, "PrecService"));
+        let empty_pair = r#"<?xml version="1.0" encoding="UTF-8"?><PrecService></PrecService>"#.as_bytes();
+        assert!(!is_valid_nts_xml_bytes(empty_pair, "PrecService"));
+        let multi_root = r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><a>1</a></PrecService><PrecService><a>2</a></PrecService>"#.as_bytes();
+        assert!(!is_valid_nts_xml_bytes(multi_root, "PrecService"));
     }
 
     #[tokio::test]

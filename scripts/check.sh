@@ -107,6 +107,7 @@ if command -v cargo >/dev/null 2>&1; then
   cargo test --manifest-path rust/Cargo.toml -j "$check_jobs" || record_failure "Rust 워크스페이스 단위 시험"
   cargo test --manifest-path ops/server/klaw-queue-rs/Cargo.toml -j "$check_jobs" || record_failure "Rust 큐(klaw-queue-rs) 단위 시험"
   cargo test --manifest-path ops/server/klaw-ops-rs/Cargo.toml -j "$check_jobs" || record_failure "Rust 서버 운영(klaw-ops-rs) 단위 시험"
+  bash ops/server/tests/test_copilot_runner.sh || record_failure "copilot-runner 셸 회귀 시험"
   rust/target/release/klaw-tools sensitive-guard --self-test || record_failure "klaw-tools sensitive-guard 자체 시험"
   rust/target/release/klaw-tools skill-check || record_failure "klaw-tools skill-check"
   sent_in="$tmp_root/sentences_in.jsonl"

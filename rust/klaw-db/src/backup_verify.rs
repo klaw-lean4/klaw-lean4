@@ -14,7 +14,7 @@ pub fn table_counts(pg: &PgClient) -> Result<BTreeMap<String, i64>> {
     let mut out = BTreeMap::new();
     for t in TABLES {
         let v = pg
-            .query_scalar(&format!("SELECT count(*) FROM {t}"))?
+            .query_scalar(&format!("SELECT count(*) FROM public.{t}"))?
             .and_then(|x| x.as_i64())
             .unwrap_or(0);
         out.insert((*t).to_string(), v);
@@ -28,7 +28,7 @@ pub fn verify_raw_doc_hashes(pg: &PgClient, sample_size: usize) -> Result<Value>
     }
     let rows = pg.query_json(&format!(
         "SELECT hash, encode(sha256(xml), 'hex') AS computed \
-         FROM (SELECT hash, xml FROM raw_doc ORDER BY hash LIMIT {sample_size}) s"
+         FROM (SELECT hash, xml FROM public.raw_doc ORDER BY hash, kind LIMIT {sample_size}) s"
     ))?;
     let mut bad = Vec::new();
     for r in &rows {
@@ -55,7 +55,7 @@ pub fn point_in_time_digest(pg: &PgClient, sample_laws: usize) -> Result<BTreeMa
     }
     let targets = pg.query_json(&format!(
         "SELECT mst::text AS mst, law_id, to_char(effective, 'YYYY-MM-DD') AS eff \
-         FROM law_version \
+         FROM public.law_version \
          WHERE effective IS NOT NULL \
          ORDER BY md5(mst::text), law_id, effective, mst \
          LIMIT {sample_laws}"
@@ -66,7 +66,7 @@ pub fn point_in_time_digest(pg: &PgClient, sample_laws: usize) -> Result<BTreeMa
         let law_id = t.get("law_id").and_then(Value::as_str).unwrap_or("");
         let eff = t.get("eff").and_then(Value::as_str).unwrap_or("");
         let rows = pg.query_json(&format!(
-            "SELECT mst, part, jo, jo_br, ord, md5(text) AS text_md5 FROM article \
+            "SELECT mst, part, jo, jo_br, ord, md5(text) AS text_md5 FROM public.article \
              WHERE law_id = {} AND valid @> date {} ORDER BY mst, part, jo, jo_br, ord",
             sql_quote_str(law_id),
             sql_quote_str(eff)
@@ -78,6 +78,14 @@ pub fn point_in_time_digest(pg: &PgClient, sample_laws: usize) -> Result<BTreeMa
         );
     }
     Ok(digests)
+}
+
+fn evaluate_pit_digests(
+    live_pit: &BTreeMap<String, String>,
+    restored_pit: &BTreeMap<String, String>,
+    allow_empty: bool,
+) -> bool {
+    live_pit == restored_pit && (allow_empty || (!live_pit.is_empty() && !restored_pit.is_empty()))
 }
 
 fn evaluate_non_empty(counts: &BTreeMap<String, i64>, allow_empty: bool) -> (bool, Vec<String>) {
@@ -127,7 +135,7 @@ pub fn compare_instances_with_options(
     let hashes_ok = hash_res.get("mismatches").and_then(Value::as_u64) == Some(0);
     let live_pit = point_in_time_digest(live_pg, pit_sample)?;
     let restored_pit = point_in_time_digest(restored_pg, pit_sample)?;
-    let pit_ok = live_pit == restored_pit;
+    let pit_ok = evaluate_pit_digests(&live_pit, &restored_pit, allow_empty);
     let ok = counts_ok && non_empty_ok && hashes_ok && pit_ok;
     Ok(json!({
         "ok": ok,
@@ -242,9 +250,19 @@ mod tests {
     }
 
     #[test]
-    fn pit_digest_key_distinguishes_same_law_and_effective_by_mst() {
+    fn pit_digest_key_distishes_or_zero_pit_samples_rejected_unless_allow_empty_708() {
         let k1 = pit_digest_key("001234", "2025-01-01", "100001");
         let k2 = pit_digest_key("001234", "2025-01-01", "100002");
         assert_ne!(k1, k2);
+
+        let empty_pit = BTreeMap::new();
+        assert!(
+            !evaluate_pit_digests(&empty_pit, &empty_pit, false),
+            "--allow-empty가 아니면 PIT 표본 0건은 실패로 처리되어야 함 (#708)"
+        );
+        assert!(evaluate_pit_digests(&empty_pit, &empty_pit, true));
+
+        let non_empty_pit = BTreeMap::from([(k1, "abc".to_string())]);
+        assert!(evaluate_pit_digests(&non_empty_pit, &non_empty_pit, false));
     }
 }

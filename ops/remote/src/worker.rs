@@ -1,6 +1,6 @@
 //! 원격 빌드 워커 에이전트 (#276, #277, #279, #280).
 
-use crate::cas::{PutResponse, ResultBuffer, pack_result_dir};
+use crate::cas::{PutResponse, ResultBuffer, is_transient_reject_reason, pack_result_dir};
 use crate::coordinator::{Coordinator, Job};
 use crate::pinning::{InputPin, is_syncing};
 use std::ffi::CString;
@@ -24,6 +24,23 @@ impl AdmissionPolicy {
     pub fn check(&self, hour: u8, cpu_pct: f64, free_disk_gb: f64, syncing: bool) -> (bool, String) {
         if syncing {
             return (false, "스냅샷 동기화 중".into());
+        }
+        if hour > 23 {
+            return (false, format!("유효하지 않은 시각({hour}시)"));
+        }
+        if !cpu_pct.is_finite()
+            || cpu_pct < 0.0
+            || !self.max_cpu_pct.is_finite()
+            || self.max_cpu_pct < 0.0
+        {
+            return (false, "유효하지 않은 CPU 사용률".into());
+        }
+        if !free_disk_gb.is_finite()
+            || free_disk_gb < 0.0
+            || !self.min_disk_gb.is_finite()
+            || self.min_disk_gb < 0.0
+        {
+            return (false, "유효하지 않은 디스크 여유량".into());
         }
         if let Some(hours) = &self.allowed_hours {
             if !hours.contains(&hour) {
@@ -96,6 +113,19 @@ impl RemoteWorker {
         pin: InputPin,
         policy: AdmissionPolicy,
     ) -> Result<Self, String> {
+        if alias.trim().is_empty() {
+            return Err("worker alias must be non-empty".into());
+        }
+        if !cpu.is_finite() || cpu <= 0.0 {
+            return Err(format!("invalid worker cpu: {cpu}"));
+        }
+        if !policy.max_cpu_pct.is_finite()
+            || policy.max_cpu_pct < 0.0
+            || !policy.min_disk_gb.is_finite()
+            || policy.min_disk_gb < 0.0
+        {
+            return Err("invalid AdmissionPolicy bounds".into());
+        }
         Ok(Self {
             alias: alias.to_string(),
             cpu,
@@ -115,7 +145,27 @@ impl RemoteWorker {
 
     pub fn flush_buffer(&self, coordinator: &Coordinator, now: Option<f64>) -> (usize, usize) {
         self.buffer.flush(|rec, data| {
-            coordinator.submit_result(&rec.job_id, &self.alias, &rec.token, &rec.pin, data, &rec.sha256, now)
+            let resp = coordinator.submit_result(
+                &rec.job_id,
+                &self.alias,
+                &rec.token,
+                &rec.pin,
+                data,
+                &rec.sha256,
+                now,
+            )?;
+            if resp.status == "rejected" && is_transient_reject_reason(resp.reason.as_deref()) {
+                return coordinator.resubmit_expired_result(
+                    &rec.job_id,
+                    &self.alias,
+                    &rec.token,
+                    &rec.pin,
+                    data,
+                    &rec.sha256,
+                    now,
+                );
+            }
+            Ok(resp)
         })
     }
 
@@ -144,8 +194,12 @@ impl RemoteWorker {
             });
         };
 
+        self.buffer.validate()?;
+
+        let mut flushed_sent = 0usize;
         if self.buffer.count() > 0 {
-            let (_sent, rem) = self.flush_buffer(coord, now);
+            let (sent, rem) = self.flush_buffer(coord, now);
+            flushed_sent = sent;
             if rem > 0 {
                 return Ok(StepOutcome {
                     status: "buffer_pending".into(),
@@ -192,7 +246,11 @@ impl RemoteWorker {
             lease_resp.lease.filter(|_| lease_resp.ok),
         ) else {
             return Ok(StepOutcome {
-                status: "no_work".into(),
+                status: if flushed_sent > 0 {
+                    "submitted".into()
+                } else {
+                    "no_work".into()
+                },
                 reason: None,
                 job_id: None,
                 buffered: self.buffer.count(),
@@ -229,17 +287,53 @@ impl RemoteWorker {
         };
 
         match coord.submit_result(&job.job_id, &self.alias, &lease.token, &self.pin, &data, &sha, now) {
-            Ok(resp) if resp.status == "io_error" => {
+            Ok(resp)
+                if resp.status == "io_error"
+                    || (resp.status == "rejected"
+                        && is_transient_reject_reason(resp.reason.as_deref())) =>
+            {
+                if resp.status == "rejected" {
+                    if let Ok(re_resp) = coord.resubmit_expired_result(
+                        &job.job_id,
+                        &self.alias,
+                        &lease.token,
+                        &self.pin,
+                        &data,
+                        &sha,
+                        now,
+                    ) {
+                        if matches!(
+                            re_resp.status.as_str(),
+                            "stored" | "deduplicated" | "determinism_failed"
+                        ) {
+                            return Ok(StepOutcome {
+                                status: "submitted".into(),
+                                reason: None,
+                                job_id: Some(job.job_id),
+                                buffered: self.buffer.count(),
+                                result: Some(re_resp),
+                            });
+                        }
+                    }
+                }
+                let reason = resp.reason.clone();
                 self.buffer
                     .enqueue(&job.job_id, &job.shard_id, &lease.token, self.pin.clone(), &data, &sha)?;
                 Ok(StepOutcome {
                     status: "buffered".into(),
-                    reason: resp.reason,
+                    reason,
                     job_id: Some(job.job_id),
                     buffered: self.buffer.count(),
-                    result: None,
+                    result: Some(resp),
                 })
             }
+            Ok(resp) if resp.status == "rejected" => Ok(StepOutcome {
+                status: "rejected".into(),
+                reason: resp.reason.clone(),
+                job_id: Some(job.job_id),
+                buffered: self.buffer.count(),
+                result: Some(resp),
+            }),
             Ok(resp) => Ok(StepOutcome {
                 status: "submitted".into(),
                 reason: None,

@@ -1,7 +1,8 @@
-//! 문장층(sem) 조각 원격 위임·합치기 시한·늦은 결과 해시 대조 (#278).
+//! 문장층(sem) 조각 원격 위임·합치기 시한·늦은 결과 해시 대조 (#278, #703).
 
+use crate::cas::{is_valid_sha256, sha256_hex};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShardResult {
@@ -34,9 +35,33 @@ where
     Sleep: FnMut(f64),
 {
     let mut results = BTreeMap::new();
+    let mut seen_ids = BTreeSet::new();
+    let mut dup_ids = BTreeSet::new();
+    for sh in shards {
+        let sid = shard_id_of(sh);
+        if sid.trim().is_empty() || !seen_ids.insert(sid.to_string()) {
+            dup_ids.insert(sid.to_string());
+        }
+    }
+    for dup in &dup_ids {
+        results.insert(
+            dup.clone(),
+            ShardResult {
+                source: "invalid_input".into(),
+                sha256: String::new(),
+                status: "duplicate_shard".into(),
+                reconciled: None,
+                late_sha256: None,
+            },
+        );
+    }
+
     let Some(ref mut fetch) = remote_fetch else {
         for sh in shards {
             let sid = shard_id_of(sh).to_string();
+            if dup_ids.contains(&sid) {
+                continue;
+            }
             let sha = run_local(sh);
             results.insert(
                 sid,
@@ -52,27 +77,53 @@ where
         return results;
     };
 
-    let deadline = clock() + (expected_sec * deadline_factor).max(0.0);
+    let raw_budget = expected_sec * deadline_factor;
+    let budget = if raw_budget.is_finite() && raw_budget > 0.0 {
+        raw_budget
+    } else {
+        0.0
+    };
+    let deadline = clock() + budget;
     let mut pending: BTreeMap<String, usize> = shards
         .iter()
         .enumerate()
-        .map(|(idx, sh)| (shard_id_of(sh).to_string(), idx))
+        .filter_map(|(idx, sh)| {
+            let sid = shard_id_of(sh).to_string();
+            (!dup_ids.contains(&sid)).then_some((sid, idx))
+        })
         .collect();
 
     while !pending.is_empty() {
         let keys: Vec<String> = pending.keys().cloned().collect();
         for sid in keys {
-            if let Some((_bytes, sha)) = fetch(&sid) {
-                results.insert(
-                    sid.clone(),
-                    ShardResult {
-                        source: "remote".into(),
-                        sha256: sha,
-                        status: "ok".into(),
-                        reconciled: None,
-                        late_sha256: None,
-                    },
-                );
+            if let Some((bytes, sha)) = fetch(&sid) {
+                let actual_sha = sha256_hex(&bytes);
+                let hash_ok = !bytes.is_empty()
+                    && is_valid_sha256(&sha)
+                    && actual_sha.eq_ignore_ascii_case(&sha);
+                if hash_ok {
+                    results.insert(
+                        sid.clone(),
+                        ShardResult {
+                            source: "remote".into(),
+                            sha256: actual_sha,
+                            status: "ok".into(),
+                            reconciled: None,
+                            late_sha256: None,
+                        },
+                    );
+                } else {
+                    results.insert(
+                        sid.clone(),
+                        ShardResult {
+                            source: "remote".into(),
+                            sha256: actual_sha,
+                            status: "hash_mismatch".into(),
+                            reconciled: None,
+                            late_sha256: Some(sha),
+                        },
+                    );
+                }
                 pending.remove(&sid);
             }
         }
@@ -98,27 +149,45 @@ where
     results
 }
 
-/// 본 서버가 이미 완료한 조각에 원격 결과가 늦게 도착했을 때 해시를 대조한다.
+/// 본 서버가 이미 완료한 조각에 원격 결과가 늦게 도착했을 때 해시를 대조한다 (#703).
 pub fn reconcile_late_shard_result<'a>(
     results: &'a mut BTreeMap<String, ShardResult>,
     shard_id: &str,
     late_sha256: &str,
 ) -> &'a ShardResult {
-    let entry = results.entry(shard_id.to_string()).or_insert_with(|| ShardResult {
-        source: "remote_late".into(),
-        sha256: late_sha256.to_string(),
-        status: "ok".into(),
-        reconciled: None,
-        late_sha256: None,
-    });
-    if entry.source != "remote_late" {
-        if entry.sha256 == late_sha256 {
-            entry.reconciled = Some("matched".into());
+    if !results.contains_key(shard_id) {
+        let status = if is_valid_sha256(late_sha256) {
+            "unknown_shard"
         } else {
-            entry.status = "determinism_failed".into();
-            entry.reconciled = Some("mismatch".into());
-            entry.late_sha256 = Some(late_sha256.to_string());
-        }
+            "invalid_hash"
+        };
+        results.insert(
+            shard_id.to_string(),
+            ShardResult {
+                source: "remote_late".into(),
+                sha256: late_sha256.to_string(),
+                status: status.into(),
+                reconciled: Some(status.into()),
+                late_sha256: Some(late_sha256.to_string()),
+            },
+        );
+        return results.get(shard_id).unwrap();
+    }
+
+    let entry = results.get_mut(shard_id).unwrap();
+    if !is_valid_sha256(late_sha256) || !is_valid_sha256(&entry.sha256) {
+        entry.status = "invalid_hash".into();
+        entry.reconciled = Some("invalid_hash".into());
+        entry.late_sha256 = Some(late_sha256.to_string());
+        return entry;
+    }
+
+    if !entry.sha256.eq_ignore_ascii_case(late_sha256) {
+        entry.status = "determinism_failed".into();
+        entry.reconciled = Some("mismatch".into());
+        entry.late_sha256 = Some(late_sha256.to_string());
+    } else if entry.status == "ok" {
+        entry.reconciled = Some("matched".into());
     }
     entry
 }

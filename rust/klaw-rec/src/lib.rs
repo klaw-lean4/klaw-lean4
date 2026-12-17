@@ -259,4 +259,92 @@ mod tests {
         assert!(recs.defs.is_empty());
         assert!(recs.dls.is_empty());
     }
+
+    #[test]
+    fn quantities_compound_time_person_ranges_and_krw_work() {
+        // #585: 시간+분 복합 단위, '인' 단위, 양끝 '부터~까지', '을 초과'
+        let (q_hm, _) = qty::quantities_ex("회의는 1시간 30분 이내로 한다").unwrap();
+        assert_eq!(q_hm.len(), 1);
+        assert_eq!(q_hm[0].0, "minute");
+        assert_eq!(q_hm[0].1.lo, num_bigint::BigInt::from(0).into());
+        assert_eq!(q_hm[0].1.hi, Some(num_bigint::BigInt::from(90).into()));
+
+        let (q_in, _) = qty::quantities_ex("위원은 15인 이내로 한다").unwrap();
+        assert_eq!(q_in.len(), 1);
+        assert_eq!(q_in[0].0, "person");
+        assert_eq!(q_in[0].1.lo, num_bigint::BigInt::from(0).into());
+        assert_eq!(q_in[0].1.hi, Some(num_bigint::BigInt::from(15).into()));
+
+        let (q_rng, _) = qty::quantities_ex("15일부터 25일까지 제출한다").unwrap();
+        assert_eq!(q_rng.len(), 1);
+        assert_eq!(q_rng[0].0, "day");
+        assert_eq!(q_rng[0].1.lo, num_bigint::BigInt::from(15).into());
+        assert_eq!(q_rng[0].1.hi, Some(num_bigint::BigInt::from(25).into()));
+        assert!(!q_rng[0].1.lo_o && !q_rng[0].1.hi_o);
+
+        let (q_exc, _) = qty::quantities_ex("30일을 초과하여 보유할 수 없다").unwrap();
+        assert_eq!(q_exc.len(), 1);
+        assert_eq!(q_exc[0].0, "day");
+        assert_eq!(q_exc[0].1.lo, num_bigint::BigInt::from(30).into());
+        assert_eq!(q_exc[0].1.hi, None);
+        assert!(q_exc[0].1.lo_o);
+
+        // #603: 상위 단위 무원 복합 금액 ('1억 5,000만원', '1억 2천5백만원', '1만 500원') 및 제N조 보존
+        for (txt, expected) in [
+            ("사업자는 1억 5,000만원으로 납부한다.", 150_000_000i64),
+            ("사업자는 2억 5,000만원으로 납부한다.", 250_000_000),
+            ("사업자는 1억 500만원으로 납부한다.", 105_000_000),
+            ("사업자는 1억 2천5백만원으로 납부한다.", 125_000_000),
+            ("수수료는 1만 5,000원으로 한다.", 15_000),
+            ("수수료는 1만 500원으로 한다.", 10_500),
+            ("제1조 1억 5,000만원으로 한다.", 150_000_000),
+        ] {
+            let (qs, _) = qty::quantities_ex(txt).unwrap();
+            assert_eq!(qs.len(), 1, "{txt}");
+            assert_eq!(qs[0].0, "won", "{txt}");
+            assert_eq!(qs[0].1.lo, num_bigint::BigInt::from(expected).into(), "{txt}");
+            assert_eq!(qs[0].1.hi, Some(num_bigint::BigInt::from(expected).into()), "{txt}");
+        }
+    }
+
+    #[test]
+    fn deadlines_extract_haeya_and_item_units_with_ext_flag() {
+        // #618: '~해야 한다' 종결형, 호('item') 단위, ext 표지 기록 및 folded 중복 배제
+        let law = json!({
+            "id": "L001",
+            "name": "기한시험법",
+            "kind": "법률",
+            "org": "",
+            "context": true,
+            "articles": [{"code": 1000, "title": "", "text": "", "deleted": false, "paras": []}]
+        });
+        let rows = vec![
+            json!({
+                "law": "L001", "art": 1000, "para": 1, "item": 1000, "mok": 0, "sent": 0,
+                "unit": "item", "role": "main", "ok": true,
+                "text": "신청인은 신청일 10일 전까지 통보해야 한다.",
+                "refs": [], "readings": 1, "ir": []
+            }),
+            json!({
+                "law": "L001", "art": 1000, "para": 1, "item": 2000, "mok": 0, "sent": 0,
+                "unit": "item", "role": "main", "ok": true,
+                "text": "신청인은 통보한 날부터 5일 이내에 신청해야 한다.",
+                "refs": [], "readings": 1, "ir": []
+            }),
+            json!({
+                "law": "L001", "art": 1000, "para": 1, "item": 1000, "mok": 0, "sent": 0,
+                "unit": "para", "role": "main", "ok": true, "folded": true,
+                "text": "다음 각 호를 따른다. ⟨신청인은 신청일 10일 전까지 통보해야 한다.⟩",
+                "refs": [], "readings": 1, "ir": []
+            }),
+        ];
+        let (_st, recs) = process_rows(&law, &rows, None, None, None).unwrap();
+        assert_eq!(recs.dls.len(), 2);
+        assert_eq!(recs.dls[0]["item"], 1000);
+        assert_eq!(recs.dls[0]["w"], -10);
+        assert_eq!(recs.dls[0]["ext"], true);
+        assert_eq!(recs.dls[1]["item"], 2000);
+        assert_eq!(recs.dls[1]["w"], 5);
+        assert_eq!(recs.dls[1]["ext"], true);
+    }
 }

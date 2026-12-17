@@ -614,8 +614,8 @@ fn fold_items(res: Vec<Cow<'_, Value>>) -> R<Vec<Cow<'_, Value>>> {
     Ok(res)
 }
 
-/// `deadlines(law, fam, res)`
-fn deadlines(law: &Value, fam: &str, res: &[Cow<Value>]) -> R<Vec<Value>> {
+/// `deadlines(law, fam, ext, res)`
+fn deadlines(law: &Value, fam: &str, ext: bool, res: &[Cow<Value>]) -> R<Vec<Value>> {
     let x = rx();
     let mut out = vec![];
     for r in res.iter().map(|c| c.as_ref()) {
@@ -623,7 +623,7 @@ fn deadlines(law: &Value, fam: &str, res: &[Cow<Value>]) -> R<Vec<Value>> {
             continue;
         }
         let unit = as_s(req(r, "unit")?)?;
-        if !(unit == "article" || unit == "para") || truthy(r.get("folded")) {
+        if !matches!(unit, "article" | "para" | "item" | "mok") || truthy(r.get("folded")) {
             continue;
         }
         let t = gs(r, "text")?;
@@ -643,7 +643,10 @@ fn deadlines(law: &Value, fam: &str, res: &[Cow<Value>]) -> R<Vec<Value>> {
                 o.insert("law_name".into(), req(law, "name")?.clone());
                 o.insert("art".into(), req(r, "art")?.clone());
                 o.insert("para".into(), req(r, "para")?.clone());
-                o.insert("item".into(), json!(0));
+                o.insert("item".into(), r.get("item").cloned().unwrap_or_else(|| json!(0)));
+                if ext {
+                    o.insert("ext".into(), Value::Bool(true));
+                }
                 o.insert("e_from".into(), s(a));
                 o.insert("e_to".into(), s(b));
                 o.insert("w".into(), json!(w));
@@ -1271,7 +1274,12 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
                 let qqual = if text.matches('(').count() != text.matches(')').count() {
                     None
                 } else {
-                    Some(sorted_set(args.iter().filter(|a| !a.is_empty()).map(|a| x.qqual_num.sub(&unref(a, &refs_r), "#")).collect()))
+                    Some(sorted_set(
+                        args.iter()
+                            .filter(|a| !a.is_empty())
+                            .map(|a| x.qqual_num.sub(&crate::qty::normalize_compound_units(&unref(a, &refs_r)), "#"))
+                            .collect(),
+                    ))
                 };
                 if !klaw_xml::kdocs::is_case_kind(&ctx.doc) {
                     if let Some(qq) = &qqual {
@@ -1413,11 +1421,13 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
             }
         }
     }
-    let mut dls = if ctx.case_atom.is_some() { vec![] } else { deadlines(law, fam, &res)? };
+    let is_ext = truthy(law.get("context")) || truthy(law.get("ext"));
+    let mut dls = if ctx.case_atom.is_some() { vec![] } else { deadlines(law, fam, is_ext, &res)? };
     for d in &mut dls {
         let a = gi_or(d, "art", 0)?;
         let p = gi_or(d, "para", 0)?;
-        if let Some(xp) = expiry_of(&ctx.expired, a, p, 0) {
+        let it = gi_or(d, "item", 0)?;
+        if let Some(xp) = expiry_of(&ctx.expired, a, p, it) {
             if let Some(o) = d.as_object_mut() {
                 o.insert("expired".into(), json!(xp));
             }

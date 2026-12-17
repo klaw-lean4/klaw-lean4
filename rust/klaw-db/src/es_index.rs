@@ -9,6 +9,8 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use crate::ES_KEYWORD_MAX_BYTES;
+
 const GANADA: &[char] = &[
     '가', '나', '다', '라', '마', '바', '사', '아', '자', '차', '카', '타', '파', '하',
     '거', '너', '더', '러', '머', '버', '서', '어', '저', '처', '커', '터', '퍼', '허',
@@ -52,17 +54,38 @@ pub fn load_index_template(
     Ok(body)
 }
 
+/// 색인 문서의 keyword 필드가 상한 안에 있는지 본다.
+fn check_keyword_field(field: &str, value: &str) -> Result<()> {
+    let bytes = value.len();
+    if bytes == 0 || bytes > ES_KEYWORD_MAX_BYTES {
+        let mut shown: String = value.chars().take(40).collect();
+        if shown.len() < value.len() {
+            shown.push('…');
+        }
+        bail!(
+            "ES keyword 필드 {field} 값이 1..{ES_KEYWORD_MAX_BYTES}바이트를 벗어남({bytes}바이트): {shown:?} (상한 초과 값은 색인되지 않아 문서 식별이 깨진다)"
+        );
+    }
+    Ok(())
+}
+
 pub fn pg_daterange_to_es(pg_range: &str) -> Result<Value> {
     static RX: OnceLock<Regex> = OnceLock::new();
+    let trimmed = pg_range.trim();
+    // 빈 구간과 하한 없는 구간은 스키마가 막지만, 동기화기에서도 조용한 다른 뜻으로 바꾸지 않고 거부한다 (#695).
+    if trimmed == "empty" {
+        bail!("빈 유효 구간(empty)은 ES date_range 로 바꿀 수 없습니다: {pg_range:?}");
+    }
     let rx = RX.get_or_init(|| Regex::new(r"^([\[\(])([^,]*),([^\]\)]*)([\]\)])$").unwrap());
-    let Some(c) = rx.captures(pg_range.trim()) else {
+    let Some(c) = rx.captures(trimmed) else {
         bail!("유효하지 않은 daterange 형식: {pg_range:?}");
     };
     let mut map = serde_json::Map::new();
     let (lo_inc, lo, hi, hi_inc) = (&c[1], &c[2], &c[3], &c[4]);
-    if !lo.is_empty() {
-        map.insert(if lo_inc == "[" { "gte" } else { "gt" }.into(), json!(lo));
+    if lo.is_empty() {
+        bail!("하한이 없는 유효 구간은 ES date_range 로 바꿀 수 없습니다: {pg_range:?}");
     }
+    map.insert(if lo_inc == "[" { "gte" } else { "gt" }.into(), json!(lo));
     if !hi.is_empty() {
         map.insert(if hi_inc == "]" { "lte" } else { "lt" }.into(), json!(hi));
     }
@@ -165,6 +188,16 @@ pub fn article_row_to_es_doc(row: &Value, sync_seq: i64) -> Result<(String, Valu
     let (paras, items) = extract_paras_and_items(&body);
     let mst = row.get("mst").and_then(Value::as_str).unwrap_or("");
     let part = row.get("part").and_then(Value::as_str).unwrap_or("");
+    // keyword 필드 상한을 색인 전에 강제한다 (#695).
+    check_keyword_field("mst", mst)?;
+    check_keyword_field("law_id", row.get("law_id").and_then(Value::as_str).unwrap_or(""))?;
+    check_keyword_field("kind", row.get("kind").and_then(Value::as_str).unwrap_or(""))?;
+    check_keyword_field("level", row.get("level").and_then(Value::as_str).unwrap_or(""))?;
+    check_keyword_field("part", part)?;
+    check_keyword_field("jo_label", &jo_label)?;
+    for item in &items {
+        check_keyword_field("items", item)?;
+    }
     let doc_id = make_doc_id(mst, part, jo, jo_br, ord_idx);
     let valid_str = row.get("valid").and_then(Value::as_str).unwrap_or("");
     let mut doc = serde_json::Map::new();
@@ -460,6 +493,29 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyword_fields_over_the_template_limit_are_rejected_before_indexing() {
+        let long = "가".repeat(ES_KEYWORD_MAX_BYTES / 3 + 1);
+        assert!(long.len() > ES_KEYWORD_MAX_BYTES);
+        let base = json!({
+            "mst": "law:1", "law_id": "law:001", "kind": "law", "level": "법률",
+            "law_name": "민법", "part": "본칙", "jo": 1, "jo_br": 0, "ord": 0,
+            "effective": "2025-01-01", "valid": "[2025-01-01,)",
+            "title": "제목", "text": "본문", "body": {"paras": []}
+        });
+        article_row_to_es_doc(&base, 1).expect("정상 문서를 거부함");
+        for field in ["mst", "law_id", "kind", "level", "part"] {
+            let mut row = base.clone();
+            row[field] = json!(long);
+            let err = article_row_to_es_doc(&row, 1)
+                .expect_err(&format!("keyword 상한 초과 {field} 를 통과시킴"));
+            assert!(
+                format!("{err:#}").contains(field),
+                "어느 필드가 상한을 넘었는지 보고하지 않음: {err:#}"
+            );
+        }
+    }
 
     #[test]
     fn truncate_chars_is_utf8_safe_for_korean_bulk_errors() {

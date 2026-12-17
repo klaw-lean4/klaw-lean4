@@ -1,4 +1,4 @@
-//! 원격 빌드 워커 코디네이터: 임대·하트비트·재큐(#276), 자원 매칭·현황판 요약(#280).
+//! 원격 빌드 워커 코디네이터: 임대·하트비트·재큐(#276), 자원 매칭·현황판 요약(#280), 상태 무결성(#703).
 
 use crate::cas::{ContentStore, PutResponse, now_secs};
 use crate::pinning::{InputPin, verify_pin};
@@ -45,6 +45,20 @@ fn ct_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+fn require_finite_nonneg(name: &str, v: f64) -> Result<f64, String> {
+    if !v.is_finite() || v < 0.0 {
+        return Err(format!("invalid {name}: must be finite and >= 0, got {v}"));
+    }
+    Ok(v)
+}
+
+fn require_finite_pos(name: &str, v: f64) -> Result<f64, String> {
+    if !v.is_finite() || v <= 0.0 {
+        return Err(format!("invalid {name}: must be finite and > 0, got {v}"));
+    }
+    Ok(v)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Lease {
     pub worker: String,
@@ -70,6 +84,8 @@ pub struct Job {
     pub result_sha: Option<String>,
     #[serde(default)]
     pub alt_shas: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expired_leases: Vec<(String, String)>,
     pub attempts: u64,
     pub created_at: f64,
     pub updated_at: f64,
@@ -91,6 +107,34 @@ pub struct WorkerInfo {
 struct CoordState {
     jobs: BTreeMap<String, Job>,
     workers: BTreeMap<String, WorkerInfo>,
+}
+
+impl CoordState {
+    fn validate_finite(&self) -> Result<(), String> {
+        for (jid, j) in &self.jobs {
+            if !j.req_cpu.is_finite()
+                || j.req_cpu < 0.0
+                || !j.created_at.is_finite()
+                || !j.updated_at.is_finite()
+            {
+                return Err(format!("non-finite numeric state in job '{jid}'"));
+            }
+            if let Some(l) = &j.lease {
+                if !l.leased_at.is_finite()
+                    || !l.last_heartbeat.is_finite()
+                    || !l.expires_at.is_finite()
+                {
+                    return Err(format!("non-finite lease timestamp in job '{jid}'"));
+                }
+            }
+        }
+        for (alias, w) in &self.workers {
+            if !w.cpu.is_finite() || w.cpu < 0.0 || !w.last_seen.is_finite() {
+                return Err(format!("non-finite numeric state in worker '{alias}'"));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -162,6 +206,8 @@ pub struct Coordinator {
 
 impl Coordinator {
     pub fn new(root: impl AsRef<Path>, lease_ttl: f64, offline_sec: f64) -> Result<Self, String> {
+        let lease_ttl = require_finite_pos("lease_ttl", lease_ttl)?;
+        let offline_sec = require_finite_pos("offline_sec", offline_sec)?;
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(&root).map_err(|e| e.to_string())?;
         let state_path = root.join("state.json");
@@ -173,7 +219,7 @@ impl Coordinator {
 
     fn with_locked_state<T, F>(&self, f: F) -> Result<T, String>
     where
-        F: FnOnce(&mut CoordState) -> T,
+        F: FnOnce(&mut CoordState) -> Result<T, String>,
     {
         let lf = OpenOptions::new()
             .create(true)
@@ -192,7 +238,8 @@ impl Coordinator {
             } else {
                 CoordState::default()
             };
-            let out = f(&mut st);
+            let out = f(&mut st)?;
+            st.validate_finite()?;
             let tmp = self.state_path.with_extension("tmp");
             let txt = serde_json::to_string(&st).map_err(|e| e.to_string())?;
             fs::write(&tmp, txt).map_err(|e| e.to_string())?;
@@ -226,28 +273,44 @@ impl Coordinator {
                 idle_reason: w.idle_reason.clone(),
             })
             .collect();
-        let payload = serde_json::json!({
-            "updated_at": now,
-            "workers": rows,
-        });
-        let tmp = self.workers_summary_path.with_extension("tmp");
-        if let Ok(txt) = serde_json::to_string(&payload) {
-            let _ = fs::write(&tmp, txt).and_then(|_| fs::rename(&tmp, &self.workers_summary_path));
+        if now.is_finite() {
+            let payload = serde_json::json!({
+                "updated_at": now,
+                "workers": rows,
+            });
+            let tmp = self.workers_summary_path.with_extension("tmp");
+            if let Ok(txt) = serde_json::to_string(&payload) {
+                let _ = fs::write(&tmp, txt).and_then(|_| fs::rename(&tmp, &self.workers_summary_path));
+            }
         }
         rows
+    }
+
+    fn record_expired_lease(job: &mut Job) {
+        if let Some(l) = job.lease.take() {
+            if !job
+                .expired_leases
+                .iter()
+                .any(|(w, t)| w == &l.worker && ct_eq(t, &l.token))
+            {
+                job.expired_leases.push((l.worker, l.token));
+            }
+        }
     }
 
     fn reap_expired_unlocked(st: &mut CoordState, now: f64) -> Vec<String> {
         let mut requeued = Vec::new();
         for (jid, job) in st.jobs.iter_mut() {
             if job.state == "leased" {
-                if let Some(l) = &job.lease {
-                    if l.expires_at <= now {
-                        job.state = "queued".into();
-                        job.lease = None;
-                        job.updated_at = now;
-                        requeued.push(jid.clone());
-                    }
+                let expired = job
+                    .lease
+                    .as_ref()
+                    .is_some_and(|l| !l.expires_at.is_finite() || l.expires_at <= now);
+                if expired {
+                    Self::record_expired_lease(job);
+                    job.state = "queued".into();
+                    job.updated_at = now;
+                    requeued.push(jid.clone());
                 }
             }
         }
@@ -262,13 +325,34 @@ impl Coordinator {
         spec: JobSpec,
         now: Option<f64>,
     ) -> Result<Job, String> {
-        let t = now.unwrap_or_else(now_secs);
+        if job_id.trim().is_empty() || shard_id.trim().is_empty() {
+            return Err("job_id and shard_id must be non-empty".into());
+        }
+        let req_cpu = require_finite_nonneg("req_cpu", spec.req_cpu)?;
+        let t = require_finite_nonneg("now", now.unwrap_or_else(now_secs))?;
         self.with_locked_state(|st| {
+            // 이미 등록된 job_id는 완료(done)·임대 중(leased) 상태를 되살리거나 덮어쓰지 않는다 (#703).
+            if let Some(existing) = st.jobs.get(job_id) {
+                let same_spec = existing.shard_id == shard_id
+                    && verify_pin(&existing.pin, &pin).0
+                    && existing.req_cpu == req_cpu
+                    && existing.req_mem_mb == spec.req_mem_mb
+                    && existing.req_gpu == spec.req_gpu
+                    && existing.coordinator_only == spec.coordinator_only
+                    && existing.payload == spec.payload;
+                if same_spec && existing.state == "queued" && existing.attempts == 0 {
+                    return Ok(existing.clone());
+                }
+                return Err(format!(
+                    "duplicate job_id '{job_id}': existing state='{}' shard='{}'",
+                    existing.state, existing.shard_id
+                ));
+            }
             let job = Job {
                 job_id: job_id.to_string(),
                 shard_id: shard_id.to_string(),
                 pin,
-                req_cpu: spec.req_cpu,
+                req_cpu,
                 req_mem_mb: spec.req_mem_mb,
                 req_gpu: spec.req_gpu,
                 coordinator_only: spec.coordinator_only,
@@ -277,21 +361,22 @@ impl Coordinator {
                 lease: None,
                 result_sha: None,
                 alt_shas: vec![],
+                expired_leases: vec![],
                 attempts: 0,
                 created_at: t,
                 updated_at: t,
             };
             st.jobs.insert(job_id.to_string(), job.clone());
-            job
+            Ok(job)
         })
     }
 
     pub fn reap_expired(&self, now: Option<f64>) -> Result<Vec<String>, String> {
-        let t = now.unwrap_or_else(now_secs);
+        let t = require_finite_nonneg("now", now.unwrap_or_else(now_secs))?;
         self.with_locked_state(|st| {
             let r = Self::reap_expired_unlocked(st, t);
             self.write_worker_summary_unlocked(st, t);
-            r
+            Ok(r)
         })
     }
 
@@ -306,7 +391,11 @@ impl Coordinator {
         buffered: usize,
         now: Option<f64>,
     ) -> Result<(), String> {
-        let t = now.unwrap_or_else(now_secs);
+        if alias.trim().is_empty() {
+            return Err("worker alias must be non-empty".into());
+        }
+        let cpu = require_finite_nonneg("cpu", cpu)?;
+        let t = require_finite_nonneg("now", now.unwrap_or_else(now_secs))?;
         self.with_locked_state(|st| {
             st.workers.insert(
                 alias.to_string(),
@@ -322,6 +411,7 @@ impl Coordinator {
                 },
             );
             self.write_worker_summary_unlocked(st, t);
+            Ok(())
         })
     }
 
@@ -335,7 +425,12 @@ impl Coordinator {
         buffered: usize,
         now: Option<f64>,
     ) -> Result<LeaseResponse, String> {
-        let t = now.unwrap_or_else(now_secs);
+        if alias.trim().is_empty() {
+            return Err("worker alias must be non-empty".into());
+        }
+        let cpu = require_finite_nonneg("cpu", cpu)?;
+        let t = require_finite_nonneg("now", now.unwrap_or_else(now_secs))?;
+        let expires_at = require_finite_pos("expires_at", t + self.lease_ttl)?;
         let fresh_token = gen_token()?;
         self.with_locked_state(|st| {
             Self::reap_expired_unlocked(st, t);
@@ -373,7 +468,7 @@ impl Coordinator {
                     });
                     continue;
                 }
-                if cpu < job.req_cpu || mem_mb < job.req_mem_mb || (job.req_gpu && !gpu) {
+                if !(cpu >= job.req_cpu) || mem_mb < job.req_mem_mb || (job.req_gpu && !gpu) {
                     rejections.push(Rejection { job_id: jid, reason: "insufficient_resources".into(), diffs: vec![] });
                     continue;
                 }
@@ -383,7 +478,7 @@ impl Coordinator {
                     token: fresh_token,
                     leased_at: t,
                     last_heartbeat: t,
-                    expires_at: t + self.lease_ttl,
+                    expires_at,
                 };
                 job.state = "leased".into();
                 job.lease = Some(lease.clone());
@@ -391,11 +486,11 @@ impl Coordinator {
                 job.updated_at = t;
                 let job_cloned = job.clone();
                 self.write_worker_summary_unlocked(st, t);
-                return LeaseResponse { ok: true, job: Some(job_cloned), lease: Some(lease), rejections: vec![] };
+                return Ok(LeaseResponse { ok: true, job: Some(job_cloned), lease: Some(lease), rejections: vec![] });
             }
 
             self.write_worker_summary_unlocked(st, t);
-            LeaseResponse { ok: false, job: None, lease: None, rejections }
+            Ok(LeaseResponse { ok: false, job: None, lease: None, rejections })
         })
     }
 
@@ -406,29 +501,31 @@ impl Coordinator {
         buffered: usize,
         now: Option<f64>,
     ) -> Result<HeartbeatResponse, String> {
-        let t = now.unwrap_or_else(now_secs);
+        let t = require_finite_nonneg("now", now.unwrap_or_else(now_secs))?;
+        let next_exp = require_finite_pos("expires_at", t + self.lease_ttl)?;
         self.with_locked_state(|st| {
             let Some(job) = st.jobs.get_mut(job_id) else {
-                return HeartbeatResponse { ok: false, expires_at: None, reason: Some("not_leased".into()) };
+                return Ok(HeartbeatResponse { ok: false, expires_at: None, reason: Some("not_leased".into()) });
             };
             if job.state != "leased" {
-                return HeartbeatResponse { ok: false, expires_at: None, reason: Some("not_leased".into()) };
+                return Ok(HeartbeatResponse { ok: false, expires_at: None, reason: Some("not_leased".into()) });
             }
-            let Some(lease) = job.lease.as_mut() else {
-                return HeartbeatResponse { ok: false, expires_at: None, reason: Some("not_leased".into()) };
+            let Some(lease_ref) = job.lease.as_ref() else {
+                return Ok(HeartbeatResponse { ok: false, expires_at: None, reason: Some("not_leased".into()) });
             };
-            if token.is_empty() || !ct_eq(&lease.token, token) {
-                return HeartbeatResponse { ok: false, expires_at: None, reason: Some("invalid_token".into()) };
-            }
-            if lease.expires_at <= t {
+            if token.is_empty() || !ct_eq(&lease_ref.token, token) {
+                return Ok(HeartbeatResponse { ok: false, expires_at: None, reason: Some("invalid_token".into()) });
+            };
+            if lease_ref.expires_at <= t {
+                Self::record_expired_lease(job);
                 job.state = "queued".into();
-                job.lease = None;
                 job.updated_at = t;
                 self.write_worker_summary_unlocked(st, t);
-                return HeartbeatResponse { ok: false, expires_at: None, reason: Some("expired".into()) };
+                return Ok(HeartbeatResponse { ok: false, expires_at: None, reason: Some("expired".into()) });
             }
+            let lease = job.lease.as_mut().unwrap();
             lease.last_heartbeat = t;
-            lease.expires_at = t + self.lease_ttl;
+            lease.expires_at = next_exp;
             let exp = lease.expires_at;
             let alias = lease.worker.clone();
             job.updated_at = t;
@@ -437,7 +534,7 @@ impl Coordinator {
                 w.buffered = buffered;
             }
             self.write_worker_summary_unlocked(st, t);
-            HeartbeatResponse { ok: true, expires_at: Some(exp), reason: None }
+            Ok(HeartbeatResponse { ok: true, expires_at: Some(exp), reason: None })
         })
     }
 
@@ -452,7 +549,7 @@ impl Coordinator {
         expected_sha256: &str,
         now: Option<f64>,
     ) -> Result<PutResponse, String> {
-        let t = now.unwrap_or_else(now_secs);
+        let t = require_finite_nonneg("now", now.unwrap_or_else(now_secs))?;
         self.with_locked_state(|st| {
             let reject = |reason: &str| PutResponse {
                 ok: false,
@@ -462,37 +559,37 @@ impl Coordinator {
                 reason: Some(reason.into()),
             };
             let Some(job) = st.jobs.get_mut(job_id) else {
-                return reject("unknown_job");
+                return Ok(reject("unknown_job"));
             };
             if job.state == "done" || job.state == "determinism_failed" {
-                return reject("already_finished");
+                return Ok(reject("already_finished"));
             }
             if token.is_empty() {
-                return reject("missing_token");
+                return Ok(reject("missing_token"));
             }
             if job.state != "leased" {
-                return reject("not_leased");
+                return Ok(reject("not_leased"));
             }
             let Some(lease) = job.lease.as_ref() else {
-                return reject("not_leased");
+                return Ok(reject("not_leased"));
             };
             if lease.worker != worker_alias || !ct_eq(&lease.token, token) {
-                return reject("invalid_token");
+                return Ok(reject("invalid_token"));
             }
             if lease.expires_at <= t {
+                Self::record_expired_lease(job);
                 job.state = "queued".into();
-                job.lease = None;
                 job.updated_at = t;
                 self.write_worker_summary_unlocked(st, t);
-                return reject("lease_expired");
+                return Ok(reject("lease_expired"));
             }
             let (ok_pin, diffs) = verify_pin(worker_pin, &job.pin);
             if !ok_pin {
-                return reject(&format!("pin_mismatch: {}", diffs.join(",")));
+                return Ok(reject(&format!("pin_mismatch: {}", diffs.join(","))));
             }
             let res = self.store.put_result(&job.shard_id, data, expected_sha256, worker_alias);
             if res.status == "rejected" || res.status == "io_error" {
-                return res;
+                return Ok(res);
             }
             if res.status == "determinism_failed" {
                 job.state = "determinism_failed".into();
@@ -503,12 +600,82 @@ impl Coordinator {
                 job.alt_shas = res.shas.clone();
             }
             job.lease = None;
+            job.expired_leases.clear();
             job.updated_at = t;
             if let Some(w) = st.workers.get_mut(worker_alias) {
                 w.last_seen = t;
             }
             self.write_worker_summary_unlocked(st, t);
-            res
+            Ok(res)
+        })
+    }
+
+    /// 오프라인 동안 임대가 만료되어 `queued`로 돌아간 작업에 대해,
+    /// 실제로 이전 임대를 보유했던 워커·토큰의 버퍼 완료 결과를 재수락한다 (#703).
+    #[allow(clippy::too_many_arguments)]
+    pub fn resubmit_expired_result(
+        &self,
+        job_id: &str,
+        worker_alias: &str,
+        token: &str,
+        worker_pin: &InputPin,
+        data: &[u8],
+        expected_sha256: &str,
+        now: Option<f64>,
+    ) -> Result<PutResponse, String> {
+        let t = require_finite_nonneg("now", now.unwrap_or_else(now_secs))?;
+        self.with_locked_state(|st| {
+            Self::reap_expired_unlocked(st, t);
+            let reject = |reason: &str| PutResponse {
+                ok: false,
+                status: "rejected".into(),
+                sha256: None,
+                shas: vec![],
+                reason: Some(reason.into()),
+            };
+            let Some(job) = st.jobs.get_mut(job_id) else {
+                return Ok(reject("unknown_job"));
+            };
+            if job.state == "done" || job.state == "determinism_failed" {
+                return Ok(reject("already_finished"));
+            }
+            if token.is_empty() {
+                return Ok(reject("missing_token"));
+            }
+            if job.state == "leased" {
+                return Ok(reject("lease_expired"));
+            }
+            let held_prior_lease = job
+                .expired_leases
+                .iter()
+                .any(|(w, tok)| w == worker_alias && ct_eq(tok, token));
+            if !held_prior_lease {
+                return Ok(reject("invalid_token"));
+            }
+            let (ok_pin, diffs) = verify_pin(worker_pin, &job.pin);
+            if !ok_pin {
+                return Ok(reject(&format!("pin_mismatch: {}", diffs.join(","))));
+            }
+            let res = self.store.put_result(&job.shard_id, data, expected_sha256, worker_alias);
+            if res.status == "rejected" || res.status == "io_error" {
+                return Ok(res);
+            }
+            if res.status == "determinism_failed" {
+                job.state = "determinism_failed".into();
+                job.alt_shas = res.shas.clone();
+            } else {
+                job.state = "done".into();
+                job.result_sha = Some(expected_sha256.to_string());
+                job.alt_shas = res.shas.clone();
+            }
+            job.lease = None;
+            job.expired_leases.clear();
+            job.updated_at = t;
+            if let Some(w) = st.workers.get_mut(worker_alias) {
+                w.last_seen = t;
+            }
+            self.write_worker_summary_unlocked(st, t);
+            Ok(res)
         })
     }
 
@@ -521,19 +688,19 @@ impl Coordinator {
         _reason: &str,
         now: Option<f64>,
     ) -> Result<bool, String> {
-        let t = now.unwrap_or_else(now_secs);
+        let t = require_finite_nonneg("now", now.unwrap_or_else(now_secs))?;
         self.with_locked_state(|st| {
             let Some(job) = st.jobs.get_mut(job_id) else {
-                return false;
+                return Ok(false);
             };
             if job.state != "leased" {
-                return false;
+                return Ok(false);
             }
             let Some(lease) = job.lease.as_ref() else {
-                return false;
+                return Ok(false);
             };
             if lease.worker != worker_alias || token.is_empty() || !ct_eq(&lease.token, token) {
-                return false;
+                return Ok(false);
             }
             job.state = "queued".into();
             job.lease = None;
@@ -542,19 +709,19 @@ impl Coordinator {
                 w.last_seen = t;
             }
             self.write_worker_summary_unlocked(st, t);
-            true
+            Ok(true)
         })
     }
 
     pub fn get_job(&self, job_id: &str) -> Result<Option<Job>, String> {
-        self.with_locked_state(|st| st.jobs.get(job_id).cloned())
+        self.with_locked_state(|st| Ok(st.jobs.get(job_id).cloned()))
     }
 
     pub fn worker_summary(&self, now: Option<f64>) -> Result<Vec<WorkerSummaryRow>, String> {
-        let t = now.unwrap_or_else(now_secs);
+        let t = require_finite_nonneg("now", now.unwrap_or_else(now_secs))?;
         self.with_locked_state(|st| {
             Self::reap_expired_unlocked(st, t);
-            self.write_worker_summary_unlocked(st, t)
+            Ok(self.write_worker_summary_unlocked(st, t))
         })
     }
 }
