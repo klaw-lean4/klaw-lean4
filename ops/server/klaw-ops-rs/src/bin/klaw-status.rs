@@ -9,7 +9,7 @@
 
 use klaw_ops::{
     discord_configured, home_dir, notify_discord, now_unix, page_size, parse_json, read_env_file,
-    run_cmd, run_cmd_stdout, tail_chars, try_flock_exclusive, write_atomic, JVal, GREEN, RED,
+    run_cmd, run_cmd_env, run_cmd_stdout, tail_chars, try_flock_exclusive, write_atomic, JVal, GREEN, RED,
     YELLOW,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -205,7 +205,8 @@ pub fn parse_df_p(text: &str) -> Option<f64> {
 /// GNU `df` 는 `-P` 와 `--output` 을 함께 받지 않으므로 `--output=pcent` 로 부르고, 그 옵션을
 /// 모르는 `df`(busybox 등)면 `-P` 로 다시 부른다.
 pub fn disk_used_pct(path: &str) -> Result<f64, String> {
-    let out = run_cmd("df", &["--output=pcent", path])
+    // 폴백 판정이 영어 오류 문구에 기대므로 로케일을 고정한다(리뷰 지적).
+    let out = run_cmd_env("df", &["--output=pcent", path], &[("LC_ALL", "C")])
         .map_err(|e| format!("df 를 실행하지 못했습니다: {e}"))?;
     if out.status.success() {
         let text = String::from_utf8_lossy(&out.stdout).to_string();
@@ -220,7 +221,7 @@ pub fn disk_used_pct(path: &str) -> Result<f64, String> {
         || err.contains("unknown option")
         || err.contains("not supported");
     if unknown_option {
-        let out2 = run_cmd("df", &["-P", path])
+        let out2 = run_cmd_env("df", &["-P", path], &[("LC_ALL", "C")])
             .map_err(|e| format!("df -P 를 실행하지 못했습니다: {e}"))?;
         if !out2.status.success() {
             let e2 = String::from_utf8_lossy(&out2.stderr).trim().to_string();
@@ -821,7 +822,7 @@ fn main() {
     }
 
     let head = queue_status();
-    let (fails, fails_ok) = match failed_units() {
+    let (fails, _fails_ok) = match failed_units() {
         Ok(v) => (v, true),
         Err(e) => {
             eprintln!("klaw-status: {e}");
@@ -833,9 +834,8 @@ fn main() {
     for e in &measured.errors {
         metrics.push(format!("측정 실패({e})"));
     }
-    let fails_text = if !fails_ok {
-        fails.join(", ")
-    } else if fails.is_empty() {
+    // 조회 실패면 `fails` 에 실패 항목이 들어 있어 빈 목록과 겹치지 않는다.
+    let fails_text = if fails.is_empty() {
         "없음".to_string()
     } else {
         fails.join(", ")
@@ -845,7 +845,9 @@ fn main() {
         metrics.join(" · ")
     );
     if mode == StatusMode::Daily {
-        let bad = vals.values().any(|(_, lv)| *lv != "ok") || !fails.is_empty();
+        let bad = vals.values().any(|(_, lv)| *lv != "ok")
+            || !fails.is_empty()
+            || !measured.errors.is_empty();
         if !notify(
             &cfg,
             "📋 서버 하루 요약",

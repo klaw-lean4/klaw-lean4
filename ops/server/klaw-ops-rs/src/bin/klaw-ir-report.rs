@@ -260,16 +260,18 @@ impl Publisher {
         for entry in fs::read_dir(src)? {
             let entry = entry?;
             let p = entry.path();
-            seen.insert(entry.file_name());
             let target = dst.join(entry.file_name());
             let meta = fs::symlink_metadata(&p)?;
             if meta.file_type().is_symlink() {
+                // `seen` 에 넣지 않는다: 원본이 링크로 바뀐 파일은 대상의 옛 파일까지
+                // 거울 삭제돼야 한다(리뷰 지적).
                 errors.push(format!(
                     "vault 복사: 심볼릭 링크는 따라가지 않고 건너뜁니다: {}",
                     p.display()
                 ));
                 continue;
             }
+            seen.insert(entry.file_name());
             if meta.is_dir() {
                 Self::sync_tree(&p, &target, errors)?;
             } else {
@@ -634,7 +636,23 @@ fn main() {
             process::exit(1);
         }
         if files.is_empty() && !is_daily && prev_errs.is_empty() {
-            process::exit(0);
+            if pub_.errors.is_empty() {
+                process::exit(0);
+            }
+            // 오류만 있는 틱(INBOX 읽기 실패 등)은 보고서를 만들지 않되, 침묵 성공으로
+            // 끝내지 않고 status.json 에 오류를 남긴 뒤 1로 끝낸다(리뷰 차단 지적).
+            st.insert("at".to_string(), JVal::Num(now));
+            st.insert(
+                "errors".to_string(),
+                JVal::Arr(pub_.errors.iter().cloned().map(JVal::Str).collect()),
+            );
+            if let Err(e) = write_atomic(&status_path, &JVal::Obj(st).to_json()) {
+                eprintln!("klaw-ir-report: 상태 파일을 쓰지 못했습니다: {e}");
+            }
+            for e in &pub_.errors {
+                eprintln!("실패: {e}");
+            }
+            process::exit(1);
         }
     }
 
@@ -769,6 +787,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside, src.join("link-dir")).unwrap();
         std::os::unix::fs::symlink(outside.join("secret.txt"), src.join("link-file")).unwrap();
         fs::write(dst.join("removed.md"), "old\n").unwrap();
+        fs::write(dst.join("link-file"), "stale\n").unwrap();
 
         let mut errors = Vec::new();
         Publisher::sync_tree(&src, &dst, &mut errors).expect("sync");
@@ -780,6 +799,10 @@ mod tests {
         assert!(
             !dst.join("removed.md").exists(),
             "보고서에서 지워진 파일은 vault 에도 남기지 않는다"
+        );
+        assert!(
+            !dst.join("link-file").exists(),
+            "원본이 심볼릭 링크로 바뀐 파일은 대상의 옛 파일까지 거울 삭제돼야 한다"
         );
         assert!(
             errors.iter().any(|e| e.contains("심볼릭 링크")),

@@ -176,6 +176,16 @@ pub fn run_cmd(prog: &str, args: &[&str]) -> std::io::Result<Output> {
     Command::new(prog).args(args).output()
 }
 
+/// 환경 변수를 얹어 실행한다. 오류 문구를 문자열로 가르는 호출부가 로케일을 고정할 때 쓴다.
+pub fn run_cmd_env(prog: &str, args: &[&str], envs: &[(&str, &str)]) -> std::io::Result<Output> {
+    let mut cmd = Command::new(prog);
+    cmd.args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.output()
+}
+
 pub fn run_cmd_stdout(prog: &str, args: &[&str]) -> String {
     Command::new(prog)
         .args(args)

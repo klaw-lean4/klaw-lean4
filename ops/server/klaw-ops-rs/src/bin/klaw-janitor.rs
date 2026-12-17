@@ -5,7 +5,9 @@
 //! 않도록 판정을 고치고, 왜 건너뛰었는지·무엇을 다 적지 못했는지를 보고에 남긴다. 설정이
 //! 비었거나 읽지 못한 루트가 있으면 성공으로 끝나지 않는다.
 
-use klaw_ops::{home_dir, notify_discord, now_unix, read_env_file, GREEN, RED, YELLOW};
+use klaw_ops::{
+    discord_configured, home_dir, notify_discord, now_unix, read_env_file, GREEN, RED, YELLOW,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
@@ -671,8 +673,17 @@ fn run_with_config(cfg: &BTreeMap<String, String>, dry: bool, quiet: bool) -> Ex
         .collect();
     push_capped(&mut extra, &excluded_lines, 5);
 
+    // 알림이 설정됐는데 보내지 못하면 종료 코드 1로 드러낸다. 설정 자체가 없으면
+    // 알림 없는 실행이 정상이라 실패로 세지 않는다(다른 바이너리와 같은 계약).
+    let notify_failed = std::cell::Cell::new(false);
+    let notify = |title: &str, color: u32, lines: &[String]| {
+        if !notify_discord(cfg, title, color, lines) && discord_configured(cfg) {
+            eprintln!("klaw-janitor: 알림을 보내지 못했습니다");
+            notify_failed.set(true);
+        }
+    };
     let code_for = |base: ExitCode| -> ExitCode {
-        if report.root_errors.is_empty() {
+        if report.root_errors.is_empty() && !notify_failed.get() {
             base
         } else {
             ExitCode::FAILURE
@@ -694,7 +705,7 @@ fn run_with_config(cfg: &BTreeMap<String, String>, dry: bool, quiet: bool) -> Ex
             println!("{l}");
         }
         if !report.root_errors.is_empty() && !dry && !quiet {
-            notify_discord(cfg, &title, RED, &lines);
+            notify(&title, RED, &lines);
         }
         return code_for(ExitCode::SUCCESS);
     }
@@ -721,7 +732,7 @@ fn run_with_config(cfg: &BTreeMap<String, String>, dry: bool, quiet: bool) -> Ex
             println!("{l}");
         }
         if !dry && !quiet {
-            notify_discord(cfg, &title, YELLOW, &lines);
+            notify(&title, YELLOW, &lines);
         }
         return code_for(ExitCode::SUCCESS);
     }
@@ -770,7 +781,7 @@ fn run_with_config(cfg: &BTreeMap<String, String>, dry: bool, quiet: bool) -> Ex
         println!("{l}");
     }
     if !dry && !quiet {
-        notify_discord(cfg, &title, color, &lines);
+        notify(&title, color, &lines);
     }
     code_for(code)
 }

@@ -1105,3 +1105,84 @@ fn ir_report_multibyte_commit_boundary_does_not_crash_735() {
     assert!(fx.state.join("status.json").is_file(), "상태 기록 없이 죽으면 안 된다");
     assert!(fx.state.join("done/build1.json").is_file());
 }
+
+#[test]
+fn ir_report_tick_missing_inbox_is_not_silent_success_743() {
+    let h = kst_hour_now();
+    if h >= 23 {
+        return;
+    }
+    // 일간 시각 전 틱에서 INBOX 읽기 실패만 있으면, 보고서를 만들지 않되
+    // status.json 에 오류를 남기고 종료 코드 1이어야 한다(판정 리뷰 차단).
+    let fx = IrFx::new("tick-no-inbox", &format!("DAILY_HOUR={}", h + 1));
+    let conf = fs::read_to_string(&fx.conf)
+        .unwrap()
+        .replace(&fx.inbox.display().to_string(), "/definitely/not/here-743");
+    fs::write(&fx.conf, conf).unwrap();
+    let out = fx.run(&["--tick"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "틱에서 받은편지함을 읽지 못했는데 성공으로 끝나면 안 된다: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let st = fx.status_json().expect("status json");
+    let errors = st
+        .get("errors")
+        .and_then(JVal::as_arr)
+        .map(|a| {
+            a.iter()
+                .filter_map(JVal::as_str)
+                .collect::<Vec<_>>()
+                .join(" | ")
+        })
+        .unwrap_or_default();
+    assert!(errors.contains("받은편지함"), "{errors}");
+}
+
+#[test]
+fn janitor_notify_failure_is_in_exit_code_743() {
+    let fx = Fx::new("janitor-notify-fail");
+    let root = fx.path().join("root");
+    let old = root.join("old-out");
+    fs::create_dir_all(&old).unwrap();
+    old_mtime(&old);
+    fx.mock_curl(true);
+    fx.write_env(
+        "janitor.env",
+        &format!("ROOTS={}\nKEEP_DAYS=7\nCHANNEL=123\n", root.display()),
+    );
+    let out = Command::new(janitor_bin())
+        .env("HOME", fx.home())
+        .env("PATH", fx.path_with_mocks())
+        .env("DISCORD_BOT_TOKEN", "test-token")
+        .env("DISCORD_GUILD_ID", "1")
+        .env("KLAW_CURL_BIN", fx.mock_bin().join("curl"))
+        .output()
+        .expect("run klaw-janitor");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "알림이 설정됐는데 보내지 못했으면 종료 코드로 드러나야 한다: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn status_daily_measured_error_is_not_green_743() {
+    // df 측정 실패 시 하루 요약 본문·종료 코드는 실패인데 색만 초록이면 안 된다.
+    let fx = status_fx("daily-df-fail", &["/data"], &[], false);
+    fx.write_env("status.env", "DISKS=/,/data\n");
+    fx.write_env("health.env", "CHANNEL=123\n");
+    let out = run_status(&fx, &["--daily"]);
+    assert_eq!(out.status.code(), Some(1));
+    let log = fx.curl_log();
+    assert!(
+        !log.contains(&format!("{}", 0x2EA043u32)),
+        "측정 실패 요약이 GREEN 으로 나가면 안 된다: {log}"
+    );
+    assert!(
+        log.contains(&format!("{}", 0xD29922u32)),
+        "측정 실패 요약은 YELLOW 여야 한다: {log}"
+    );
+}

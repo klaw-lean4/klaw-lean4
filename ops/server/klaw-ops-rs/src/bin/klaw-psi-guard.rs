@@ -75,7 +75,7 @@ pub fn parse_pressure(text: &str) -> Result<(f64, f64), String> {
         let avg10 = parts
             .filter_map(|kv| kv.split_once('='))
             .find(|(k, _)| *k == "avg10")
-            .map(|(_, v)| v.to_string());
+            .map(|(_, v)| v);
         let Some(raw) = avg10 else {
             return Err(format!("{kind} 줄에 avg10 이 없습니다: {}", tail_chars(line, 80)));
         };
@@ -509,12 +509,16 @@ fn main() {
     let mut exit_code = 0;
     let start = Instant::now();
 
-    // 시작 때 이전 실행이 남긴 멈춤을 먼저 푼다
+    // 시작 때 이전 실행이 남긴 멈춤을 먼저 푼다. 풀지 못한 대상은 `pending_thaw` 에 넣어
+    // 정상 수준 판정마다 다시 시도하고, 오류는 첫 판정의 오류 집합에 합쳐 알림이
+    // 나가게 한다(리뷰 지적: 상태 파일에만 남고 알림이 없던 문제).
     let mut startup_errors: Vec<String> = Vec::new();
+    let mut pending_thaw: BTreeSet<String> = BTreeSet::new();
     for t in &freeze_targets {
         if let Err(e) = set_freeze(&root, t, false, dry_run) {
             eprintln!("psi_guard: 시작하며 {t} 동결을 풀지 못했습니다: {e}");
             startup_errors.push(format!("{t} 동결 해제 실패: {e}"));
+            pending_thaw.insert(t.clone());
         }
     }
     // 이전 실행이 남긴 `crit` 상태 파일이 그대로 남지 않게, 시작 상태를 먼저 적는다.
@@ -524,9 +528,6 @@ fn main() {
             eprintln!("psi_guard: 상태 파일을 쓰지 못했습니다: {status_file}: {e}");
             exit_code = 1;
         }
-    }
-    if !startup_errors.is_empty() {
-        exit_code = 1;
     }
     let mut first = true;
 
@@ -546,6 +547,7 @@ fn main() {
                         match set_freeze(&root, t, true, dry_run) {
                             Ok(()) => {
                                 frozen.insert(t.clone());
+                                pending_thaw.remove(t);
                                 actions.push(format!("{t} 멈춤"));
                             }
                             Err(e) => errors.push(format!("{t} 동결 실패: {e}")),
@@ -587,6 +589,30 @@ fn main() {
                         }
                     }
                 }
+                if nxt == "ok" {
+                    for t in pending_thaw.iter().cloned().collect::<Vec<_>>() {
+                        if frozen.contains(&t) {
+                            continue;
+                        }
+                        match set_freeze(&root, &t, false, dry_run) {
+                            Ok(()) => {
+                                pending_thaw.remove(&t);
+                                actions.push(format!("{t} 풀림"));
+                            }
+                            Err(e) => {
+                                let msg = format!("{t} 동결 해제 실패: {e}");
+                                if !errors.contains(&msg) {
+                                    errors.push(msg);
+                                }
+                            }
+                        }
+                    }
+                }
+                for e in startup_errors.drain(..) {
+                    if !errors.contains(&e) {
+                        errors.push(e);
+                    }
+                }
                 let errors_changed = errors != last_errors;
                 if first || nxt != level || !actions.is_empty() || errors_changed || once {
                     let fv: Vec<String> = frozen.iter().cloned().collect();
@@ -609,18 +635,19 @@ fn main() {
                     level = nxt;
                     first = false;
                 }
-                if !errors.is_empty() {
-                    for e in &errors {
-                        eprintln!("psi_guard: {e}");
-                    }
-                    exit_code = 1;
+                for e in &errors {
+                    eprintln!("psi_guard: {e}");
                 }
                 last_errors = errors;
             }
             Err(e) => {
                 eprintln!("psi_guard: 표본 읽기 실패: {e}");
                 let msg = format!("표본 읽기 실패: {e}");
-                let errors_changed = last_errors.len() != 1 || last_errors[0] != msg;
+                let mut cur_errors: Vec<String> = startup_errors.drain(..).collect();
+                if !cur_errors.contains(&msg) {
+                    cur_errors.push(msg.clone());
+                }
+                let errors_changed = cur_errors != last_errors;
                 if once || errors_changed {
                     let fv: Vec<String> = frozen.iter().cloned().collect();
                     let sv: Vec<String> = stopped.iter().cloned().collect();
@@ -632,22 +659,23 @@ fn main() {
                         &[],
                         &fv,
                         &sv,
-                        std::slice::from_ref(&msg),
+                        &cur_errors,
                     );
                     println!("{payload}");
                     if !status_file.is_empty() && !dry_run {
                         if let Err(e) = fs::write(&status_file, &payload) {
                             eprintln!("psi_guard: 상태 파일을 쓰지 못했습니다: {status_file}: {e}");
+                            exit_code = 1;
                         }
                     }
                     if errors_changed {
                         if let Err(e) = fire_notify(&notify_cmd, &payload, dry_run, timeout) {
                             eprintln!("psi_guard: {e}");
+                            exit_code = 1;
                         }
                     }
                 }
-                last_errors = vec![msg];
-                exit_code = 1;
+                last_errors = cur_errors;
             }
         }
         if once {
@@ -679,8 +707,9 @@ fn main() {
             }
         }
     }
-    if exit_code != 0 {
-        std::process::exit(exit_code);
+    // 종료 코드는 종료 시점의 미해소 오류 기준이다: 한때 오류였다가 복구됐으면 0이다.
+    if exit_code != 0 || !last_errors.is_empty() {
+        std::process::exit(1);
     }
 }
 
