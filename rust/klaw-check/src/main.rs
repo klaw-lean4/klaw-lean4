@@ -4,9 +4,9 @@
 //!     [--date YYYYMMDD] [--detc DIR,DIR --snapshot YYYYMMDD] --faults-out F [--refs-out F] [--ok-out F]
 //!     [--stats-out F] [--jobs N]
 
-use klaw_check::py::{digits_only, dumps, Code};
+use klaw_check::py::{dumps, Code};
 use klaw_check::serde_json::{self, Map, Value};
-use klaw_check::{compact_law, detc_file, glob_xml, jun_nodes, Checker, LawIn, Node, Wrapped};
+use klaw_check::{compact_law, detc_file, glob_xml, jun_nodes, parse_basis_date, Checker, LawIn, Node, Wrapped};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -154,8 +154,7 @@ fn main() {
     if a.jobs > 0 {
         rayon::ThreadPoolBuilder::new().num_threads(a.jobs).build_global().ok();
     }
-    // check() 첫 줄: date = re.sub(r"\D", "", date or "")
-    let date = digits_only(&a.date);
+    let date = parse_basis_date(&a.date).unwrap_or_else(|e| die(e));
     let want_amend = !a.detc.is_empty();
 
     // 1. 법령: 검사에 쓰는 뼈대만 남긴다 (본문은 버린다)
@@ -176,7 +175,11 @@ fn main() {
             .par_iter()
             .map(|line| {
                 let law: Option<LawIn> = if wrapped {
-                    serde_json::from_str::<Wrapped>(line).map_err(|e| e.to_string())?.law
+                    let w: Wrapped = serde_json::from_str(line).map_err(|e| e.to_string())?;
+                    if let Some(err_msg) = w.err_message() {
+                        return Err(format!("wrapped law error: {err_msg}"));
+                    }
+                    w.law
                 } else {
                     Some(serde_json::from_str::<LawIn>(line).map_err(|e| e.to_string())?)
                 };
@@ -191,8 +194,8 @@ fn main() {
             }
         }
     });
-    let nlaws = laws.len();
     let ck = Checker::new(laws, date);
+    let nlaws = ck.laws.len();
     let mut fo = create(&a.faults_out);
     let mut nfaults = 0usize;
 

@@ -149,6 +149,7 @@ pub struct Ctx {
     byname_all: HashMap<String, Vec<(String, String)>>,
     raw_entries: Vec<(String, String, String, bool)>,
     non_ctx_names: HashSet<String>,
+    non_ctx_ids: HashSet<String>,
 }
 
 impl Ctx {
@@ -162,16 +163,28 @@ impl Ctx {
         }
         self.raw_entries.push((n, l.id.clone(), l.org.clone(), l.context));
         let mut codes: Vec<i64> = l.articles.iter().filter(|a| !a.deleted && a.code.big.is_none()).map(|a| a.code.v).collect();
-        if let Some(existing) = self.live_labels.get_mut(&l.id) {
-            existing.extend(codes);
-            existing.sort_unstable();
-            existing.dedup();
-            existing.shrink_to_fit();
-        } else {
-            codes.sort_unstable();
-            codes.dedup();
-            codes.shrink_to_fit();
-            self.live_labels.insert(l.id.clone(), codes);
+        codes.sort_unstable();
+        codes.dedup();
+        codes.shrink_to_fit();
+        if !l.context {
+            if self.non_ctx_ids.insert(l.id.clone()) {
+                // 문맥 사본이 먼저 들어온 뒤 비문맥 본본이 오면 live_labels 를 본본으로 교체한다 (#634).
+                self.live_labels.insert(l.id.clone(), codes);
+            } else if let Some(existing) = self.live_labels.get_mut(&l.id) {
+                existing.extend(codes);
+                existing.sort_unstable();
+                existing.dedup();
+                existing.shrink_to_fit();
+            }
+        } else if !self.non_ctx_ids.contains(&l.id) {
+            if let Some(existing) = self.live_labels.get_mut(&l.id) {
+                existing.extend(codes);
+                existing.sort_unstable();
+                existing.dedup();
+                existing.shrink_to_fit();
+            } else {
+                self.live_labels.insert(l.id.clone(), codes);
+            }
         }
     }
 
@@ -188,8 +201,8 @@ impl Ctx {
         self.dup_names.clear();
         let mut seen: HashMap<String, u32> = HashMap::new();
         for (n, id, org, is_ctx) in &self.raw_entries {
-            // 동일 (법령명, 기관)에 비문맥 대상 문서가 이미 있으면 문맥의 구 현행본은 그림자이므로 제외한다 (#496).
-            if *is_ctx && non_ctx_name_orgs.contains(&(n.clone(), org.clone())) {
+            // 동일 (법령명, 기관) 또는 동일 id 에 비문맥 본본이 이미 있으면 문맥 사본은 그림자이므로 제외한다 (#496, #634).
+            if *is_ctx && (self.non_ctx_ids.contains(id) || non_ctx_name_orgs.contains(&(n.clone(), org.clone()))) {
                 continue;
             }
             let c = seen.entry(n.clone()).or_insert(0);
@@ -296,7 +309,9 @@ macro_rules! rx {
 // #628: `제 5조`·`제5조의 2` 의 공백, 한 단계 깊은 괄호(`제5조(제1항(가목))`)를 받는다.
 rx!(cite_rx, r"(?:「(?P<law>[^」]{1,80})」\s*(?:\([^)]{0,80}\)\s*)?(?:중\s*)?|(?P<rel>같은\s?법\s?시행(?:령|규칙)|같은\s?법|이\s?(?:법|영|규칙|조례)|같은\s?영|같은\s?규칙|(?:법|영|규칙|조례))\s*(?:중\s*)?)?제\s*(?P<a>\d+)조(?:의\s*(?P<ab>\d+))?(?:\s*\([^()]{0,60}(?:\([^()]{0,40}\)[^()]{0,60})?\))?(?:\s*제\s*(?P<p>\d+)항)?(?:\s*제\s*(?P<i>\d+)호(?:의\s*(?P<ib>\d+))?)?(?:\s*(?P<m>[가나다라마바사아자차카타파하])목)?");
 rx!(deleg_rx, r"(대통령령|총리령|[가-힣]+부령|부령|조례|규칙)(?:으로|로|이|가)\s*정(?:한다|하는|할|하여|하되)");
-rx!(junyong_obj_rx, r"^(?:\s|제\d+조(?:의\d+)?|제\d+항|제\d+호(?:의\d+)?|제\d+목|부터|까지|및|또는|와|과|ㆍ|·|,|각\s*호|외의\s*부분|의|규정|전단|후단|본문|단서|중|\([^()]*\)|「[^」]*」|같은\s*법|이\s*법)*(?:을|를)?\s*(?:각각\s*)?준용한다");
+rx!(self_deleg_prefix_rx, r"(?:^|[^가-힣])(?:이|본|같은)\s*$");
+// #639: 모든 목·`각 목` 표기와 `이 영`·`같은 규칙` 같은 준용 대상을 받는다. #628: `각 호 외의 부분` 도.
+rx!(junyong_obj_rx, r"^(?:\s|제\d+조(?:의\d+)?|제\d+항|제\d+호(?:의\d+)?|제\d+목|[가나다라마바사아자차카타파하]목|부터|까지|및|또는|와|과|ㆍ|·|,|각\s*(?:호|목)|외의\s*부분|의|규정|전단|후단|본문|단서|중|\([^()]*\)|「[^」]*」|같은\s*(?:법(?:\s*시행(?:령|규칙))?|영|규칙|조례)|이\s*(?:법|영|규칙|조례))*(?:을|를)?\s*(?:각각\s*)?준용한다");
 rx!(sub_rx, r#"["“]([^"”]{1,30})["”](?:은|는)\s*["“]([^"”]{1,30})["”](?:으로|로)"#);
 rx!(jun_this_case_rx, r"^준용한다\.?\s*이\s*경우");
 rx!(lawname_rx, r"「([^」]{1,80})」");
@@ -1193,6 +1208,19 @@ impl<'a> Mk<'a> {
     }
 }
 
+/// 목 사슬에서 이어받은 표시(doubt·bare·sameLaw)를 다음 인용에 옮긴다 (#639).
+fn push_carry(extra: &mut Vec<Extra>, doubt: Option<&'static str>, bare: bool, same_law: bool) {
+    if let Some(why) = doubt {
+        extra.push(Extra::Doubt(why));
+    }
+    if bare {
+        extra.push(Extra::Bare);
+    }
+    if same_law {
+        extra.push(Extra::SameLaw);
+    }
+}
+
 /// `_resolve_one_law(l)`
 pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
     let doc = l.doc.as_str();
@@ -1357,6 +1385,18 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
             vec![]
         };
         let none_span = |s, e| Anchor { s, e, tgt: None, art: 0, para: 0, item: 0, mok: 0, unit: 0 };
+        // 준용 사슬이 이 자리에서 닫히는가: 남은 꼬리가 인용 토큰과 `준용한다` 뿐이면 그렇다 (#639).
+        let junyong_tail = |end: usize| -> bool {
+            let tail = t.sl(end, end + 300);
+            if is_case || !tail.contains("준용") {
+                return false;
+            }
+            let head = &text[..t.byte(end)];
+            let in_paren = head.matches('(').count() > head.matches(')').count();
+            !in_paren && junyong_obj_rx().is_match(tail)
+        };
+        // 치환쌍은 가리지 않은 원문(text0)에서 읽는다. mask_quotes 는 인용문 내용을 공백으로 바꾼다.
+        let subs_at = |end: usize| -> Vec<[String; 2]> { parse_subs(t0.get_or_init(|| T::new(text0)).sl(end, end + 400)) };
         for m in cite_iter(text) {
             let mut defaulted = false;
             let mut chained_cite = false;
@@ -1662,7 +1702,7 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                 h.matches('(').count() > h.matches(')').count()
             };
             let is_jun = !is_case && truthy(&mk.refs[ri].dst) && tail_jun.contains("준용") && !in_paren && junyong_obj_rx().is_match(tail_jun);
-            let subs = if is_jun { parse_subs(t0.get_or_init(|| T::new(text0)).sl(m_end, m_end + 400)) } else { vec![] };
+            let subs = if is_jun { subs_at(m_end) } else { vec![] };
             if is_jun {
                 mk.refs[ri].extra.push(Extra::Subs(subs.clone()));
                 junyong.push(ri);
@@ -1802,8 +1842,10 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
             };
             let mkc = m.m1.or(m.m2);
             let mok = mkc.map_or(0, |k| relpi::GANADA.chars().position(|g| g == mc[k]).unwrap() as i64 + 1);
+            let mut made: Option<usize> = None;
             if let Some(r) = mk.mkref(code, pno, ino, &t, m_start, m_end, &tg, art, para, item, mok) {
                 mk.refs[r].extra.push(Extra::Relative);
+                made = Some(r);
                 if from_prev {
                     let an = &anchors[prev.unwrap()];
                     let key = (an.s, an.e);
@@ -1821,6 +1863,14 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                     }
                 }
             }
+            // 사슬 끝이 준용 서술로 닫히면 이 원소도 준용 간선이다. 첫 인용만 간선을 내면
+            // `제3조제1항 및 제2항`·`제1호가목 및 나목` 의 뒤 원소가 junyong.jsonl 에서 사라진다 (#639).
+            if let (Some(r), true) = (made, junyong_tail(m_end)) {
+                if truthy(&mk.refs[r].dst) {
+                    mk.refs[r].extra.push(Extra::Subs(subs_at(m_end)));
+                    junyong.push(r);
+                }
+            }
             anchors.push(Anchor {
                 s: m_start,
                 e: m_end,
@@ -1833,6 +1883,7 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
             });
         }
         // 목 단독·병렬·범위 (#628): `제1호 가목·나목 및 다목`, `같은 호 나목`, `가목부터 다목까지`
+        // 준용 서술로 닫히는 사슬에서는 목 하나하나가 준용 간선이 된다 (#639).
         for m in relpi::find_mok_iter(&mc) {
             let (m_start, m_end) = (m.start, m.end);
             let mut prev: Option<usize> = None;
@@ -1884,16 +1935,44 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                 anchors.push(Anchor { s: m_start, e: m_end, tgt: None, art: 0, para, item: 0, mok: 0, unit: 0 });
                 continue;
             };
+            // 앞 목의 표시(doubt·bare·sameLaw)를 이어받고, 이 목 자리도 기록해 뒤따르는 목(`나목·다목`)까지 전파한다 (#639).
+            let prev_key = prev.map(|p| (anchors[p].s, anchors[p].e));
+            let doubt = prev_key.and_then(|key| doubt_spans.get(&key).copied());
+            let bare_prev = prev_key.map_or(false, |key| bare_spans.contains(&key));
+            let same_law_prev = prev_key.map_or(false, |key| same_law_spans.contains(&key));
+            if let Some(why) = doubt {
+                doubt_spans.insert((m_start, m_end), why);
+            }
+            if bare_prev {
+                bare_spans.insert((m_start, m_end));
+            }
+            if same_law_prev {
+                same_law_spans.insert((m_start, m_end));
+            }
+            // 사슬 끝이 준용 서술로 닫히면 이 목도 준용 간선이다. 다만 미등록 법령을 가리키는 목에는
+            // 간선(치환쌍)을 붙이지 않고 relative 인용으로만 남긴다 (#639).
+            let is_jun = junyong_tail(m_end);
+            let subs = if is_jun { subs_at(m_end) } else { Vec::new() };
             if range_from > 0 {
                 for k in range_from..mok {
                     if let Some(r2) = mk.mkref(code, pno, ino, &t, m_start, m_end, &tg, art, para, item, k) {
                         mk.refs[r2].extra.push(Extra::Relative);
                         mk.refs[r2].extra.push(Extra::Range);
+                        push_carry(&mut mk.refs[r2].extra, doubt, bare_prev, same_law_prev);
+                        if is_jun && truthy(&mk.refs[r2].dst) {
+                            mk.refs[r2].extra.push(Extra::Subs(subs.clone()));
+                            junyong.push(r2);
+                        }
                     }
                 }
             }
             if let Some(r) = mk.mkref(code, pno, ino, &t, m_start, m_end, &tg, art, para, item, mok) {
                 mk.refs[r].extra.push(Extra::Relative);
+                push_carry(&mut mk.refs[r].extra, doubt, bare_prev, same_law_prev);
+                if is_jun && truthy(&mk.refs[r].dst) {
+                    mk.refs[r].extra.push(Extra::Subs(subs.clone()));
+                    junyong.push(r);
+                }
             }
             anchors.push(Anchor { s: m_start, e: m_end, tgt, art, para, item, mok, unit: b'm' });
         }
@@ -1952,8 +2031,12 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
         // 앞거르기: 결정례(CASE)는 위임 추출 대상이 아니며, DELEG 는 '정' 과 (령|조례|규칙) 이 있어야 맞는다
         let may_deleg = !is_case && text0.contains('정') && (text0.contains('령') || text0.contains("조례") || text0.contains("규칙"));
         for dm in deleg_rx().captures_iter(if may_deleg { text0 } else { "" }) {
-            let t0 = t0.get_or_init(|| T::new(text0));
             let g0 = dm.get(0).unwrap();
+            // '이 조례가 정하는 바', '이 규칙으로 정하는 바', '같은 조례가 정하는' 등 자기 지시 표현은 하위 위임이 아니다 (#631).
+            if self_deleg_prefix_rx().is_match(&text0[..g0.start()]) {
+                continue;
+            }
+            let t0 = t0.get_or_init(|| T::new(text0));
             let (s, e) = (t0.ci(g0.start()), t0.ci(g0.end()));
             deleg.push(Deleg { art: code.clone(), para: pno.clone(), to: dm[1].to_string(), quote: t.sl(s.saturating_sub(40), e + 10).to_string() });
         }
@@ -2504,5 +2587,214 @@ mod tests {
         let deleg_tos: Vec<&str> = sout.deleg.iter().map(|d| d.to.as_str()).collect();
         assert!(deleg_tos.contains(&"대통령령"), "대통령령이 정하는 누락 (#559): {deleg_tos:?}");
         assert!(deleg_tos.contains(&"조례"), "조례가 정하는 누락 (#559): {deleg_tos:?}");
+
+        // #631: '이 조례가 정하는 바', '이 규칙으로 정한다', '같은 조례가 정하는' 자기 지시는 위임으로 오추출하지 않는다.
+        let self_ord = Law {
+            id: "ORD631".into(),
+            name: "시험조례".into(),
+            doc: String::new(),
+            own_name: None,
+            org: String::new(),
+            context: false,
+            annex_known: false,
+            articles: vec![Art {
+                code: PInt::small(1000),
+                text: String::new(),
+                deleted: false,
+                paras: vec![Para {
+                    no: PInt::small(1),
+                    text: "이 조례가 정하는 바에 따르며, 같은 조례가 정하는 절차와 이 규칙으로 정하는 서식을 쓰되, 필요한 사항은 규칙으로 정한다.".into(),
+                    deleted: false,
+                    items: vec![],
+                }],
+                own_name: None,
+            }],
+        };
+        let oout = resolve_one(&self_ord, &ctx);
+        let o_tos: Vec<&str> = oout.deleg.iter().map(|d| d.to.as_str()).collect();
+        assert_eq!(o_tos, vec!["규칙"], "자기 지시 '이 조례/같은 조례/이 규칙'은 제외되고 실제 하위 위임 '규칙으로 정한다'만 남아야 함: {o_tos:?}");
+    }
+
+    /// #639: 병렬 항·호·목 준용 사슬의 모든 원소가 `junyong` 간선을 내고, 한글 목(`가목 및 나목`)도
+    /// 인용으로 잡혀 피준용 목 좌표가 간선에 실려야 한다.
+    #[test]
+    fn junyong_edges_cover_parallel_para_and_mok_chain() {
+        let mut ctx = Ctx::default();
+        ctx.add(&LawHead {
+            id: "001001".into(),
+            kind: "법률".into(),
+            name: "준용원본법".into(),
+            org: String::new(),
+            context: true,
+            articles: vec![
+                ArtHead { code: PInt::small(3000), deleted: false },
+                ArtHead { code: PInt::small(4000), deleted: false },
+                ArtHead { code: PInt::small(5000), deleted: false },
+            ],
+        });
+        ctx.add(&LawHead {
+            id: "001002".into(),
+            kind: "대통령령".into(),
+            name: "준용원본법 시행령".into(),
+            org: String::new(),
+            context: true,
+            articles: vec![
+                ArtHead { code: PInt::small(10000), deleted: false },
+                ArtHead { code: PInt::small(13000), deleted: false },
+            ],
+        });
+        ctx.finish();
+        let para = |t: &str| Para { no: PInt::small(1), text: t.into(), deleted: false, items: vec![] };
+        let law = Law {
+            id: "001002".into(),
+            name: "준용원본법 시행령".into(),
+            doc: String::new(),
+            own_name: None,
+            org: String::new(),
+            context: false,
+            annex_known: false,
+            articles: vec![
+                Art {
+                    code: PInt::small(10000),
+                    text: String::new(),
+                    deleted: false,
+                    paras: vec![para("「준용원본법」 제3조제1항 및 제2항을 준용한다. 이 경우 \"위원장\"은 \"시장\"으로 본다.")],
+                    own_name: None,
+                },
+                Art {
+                    code: PInt::small(13000),
+                    text: String::new(),
+                    deleted: false,
+                    paras: vec![para("「준용원본법」 제4조제1항제1호가목 및 나목을 준용한다. 이 경우 \"위원장\"은 \"시장\"으로 본다.")],
+                    own_name: None,
+                },
+            ],
+        };
+        let out = resolve_one(&law, &ctx);
+        assert_eq!(out.refs.len(), 4, "제2항·나목도 인용으로 잡혀야 함 (#639)");
+        let edges: Vec<(i64, i64, i64, i64)> = out
+            .junyong
+            .iter()
+            .map(|&i| {
+                let r = &out.refs[i];
+                (r.dst_art, r.dst_para, r.dst_item, r.dst_mok)
+            })
+            .collect();
+        assert_eq!(
+            edges,
+            vec![(3000, 1, 0, 0), (3000, 2, 0, 0), (4000, 1, 1000, 1), (4000, 1, 1000, 2)],
+            "병렬 항·목 준용 간선이 모두 나와야 함 (#639): {edges:?}"
+        );
+        // 사슬의 모든 원소가 같은 치환쌍을 가진다
+        for &i in &out.junyong {
+            let subs = out.refs[i].extra.iter().find_map(|e| match e {
+                Extra::Subs(v) => Some(v.clone()),
+                _ => None,
+            });
+            assert_eq!(subs, Some(vec![["위원장".to_string(), "시장".to_string()]]), "간선마다 치환쌍이 실려야 함 (#639)");
+        }
+        assert_eq!(out.refs[out.junyong[0]].src_art.v, 10000);
+        assert_eq!(out.refs[out.junyong[2]].src_art.v, 13000);
+        assert_eq!(out.refs[out.junyong[2]].src_item.v, 0, "조·항 단위 준용은 src_item=0");
+
+        // 미등록 법령을 가리키는 병렬 준용 사슬에서는 뒤 원소(제2항)도 junyong 간선에 들어가면 안 된다.
+        let unres = Law {
+            id: "001002".into(),
+            name: "준용원본법 시행령".into(),
+            doc: String::new(),
+            own_name: None,
+            org: String::new(),
+            context: false,
+            annex_known: false,
+            articles: vec![Art {
+                code: PInt::small(10000),
+                text: String::new(),
+                deleted: false,
+                paras: vec![para("「미등록법」 제3조제1항 및 제2항을 준용한다.")],
+                own_name: None,
+            }],
+        };
+        let out_unres = resolve_one(&unres, &ctx);
+        assert!(out_unres.junyong.is_empty(), "미등록 법령 병렬 준용은 간선을 내면 안 됨: {:?}", out_unres.junyong);
+
+        // 미등록 법령의 목 사슬(`가목 및 나목`)도 준용 간선은 내지 않지만, 뒤 목은 relative 인용으로 남는다.
+        let unres_mok = Law {
+            id: "001002".into(),
+            name: "준용원본법 시행령".into(),
+            doc: String::new(),
+            own_name: None,
+            org: String::new(),
+            context: false,
+            annex_known: false,
+            articles: vec![Art {
+                code: PInt::small(13000),
+                text: String::new(),
+                deleted: false,
+                paras: vec![para("「미등록법」 제4조제1항제1호가목 및 나목을 준용한다.")],
+                own_name: None,
+            }],
+        };
+        let out_um = resolve_one(&unres_mok, &ctx);
+        assert!(out_um.junyong.is_empty(), "미등록 법령 목 준용은 간선을 내면 안 됨: {:?}", out_um.junyong);
+        let nm = out_um.refs.iter().find(|r| r.dst_mok == 2).expect("나목 인용이 사라짐");
+        assert!(nm.extra.iter().any(|e| matches!(e, Extra::Relative)), "나목 인용에 relative 표시가 없음");
+    }
+
+    /// #639: 별표 문서의 목 준용 사슬(`가목 및 나목·다목`)에서 앞 목의 표시(bare·doubt)가 뒤 목까지 전파된다.
+    #[test]
+    fn junyong_mok_chain_propagates_flags() {
+        let mut ctx = Ctx::default();
+        ctx.add(&LawHead {
+            id: "G2".into(),
+            kind: "대통령령".into(),
+            name: "갑법 시행령".into(),
+            org: String::new(),
+            context: true,
+            articles: vec![ArtHead { code: PInt::small(32000), deleted: false }],
+        });
+        ctx.finish();
+        let para = |t: &str| Para { no: PInt::small(1), text: t.into(), deleted: false, items: vec![] };
+        let annex = Law {
+            id: "A1".into(),
+            name: "갑법 시행령 별표".into(),
+            doc: "licbyl".into(),
+            own_name: Some("갑법 시행령".into()),
+            org: String::new(),
+            context: false,
+            annex_known: false,
+            articles: vec![Art {
+                code: PInt::small(600_000_001),
+                text: "[별표 1] 기준표".into(),
+                deleted: false,
+                paras: vec![para("종전의 제32조제1항제1호가목 및 나목·다목을 준용한다.")],
+                own_name: None,
+            }],
+        };
+        let out = resolve_one(&annex, &ctx);
+        assert_eq!(out.junyong.len(), 3, "목 준용 간선 셋이 나와야 함: {:?}", out.junyong);
+        for i in 1..out.refs.len() {
+            let r = &out.refs[i];
+            assert!(r.extra.iter().any(|e| matches!(e, Extra::Relative)), "ref#{i} relative 누락");
+            assert!(r.extra.iter().any(|e| matches!(e, Extra::Bare)), "ref#{i} bare 누락");
+            assert!(
+                r.extra.iter().any(|e| matches!(e, Extra::Doubt("oldVersion"))),
+                "ref#{i} doubt 누락: {:?}",
+                r.dst_mok
+            );
+        }
+    }
+
+    /// #639: `이 영`·`같은 규칙`·`각 목` 표기도 준용 서술로 인정해야 한다.
+    #[test]
+    fn junyong_tail_accepts_subordinate_law_and_each_mok() {
+        let ok = |s: &str| junyong_obj_rx().is_match(s);
+        assert!(ok("을 준용한다"));
+        assert!(ok(" 및 제2항을 준용한다"));
+        assert!(ok(" 및 나목을 준용한다"));
+        assert!(ok(" 및 각 목을 준용한다"));
+        assert!(ok(" 및 이 영 제3조를 준용한다"));
+        assert!(ok(" 및 제2항을 각각 준용한다"));
+        assert!(!ok(" 및 나목에 따른다"));
+        assert!(!ok("에 따라 준용한다"));
     }
 }

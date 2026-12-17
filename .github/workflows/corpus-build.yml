@@ -31,8 +31,10 @@ on:
         default: ""
 permissions:
   contents: read
+# 이벤트·스냅샷별로 그룹을 분리해 develop push가 대기 중인 스냅샷 dispatch 빌드를 취소하지 않게 한다.
+# 서버 내 실제 동시 빌드 직렬화는 단일 self-hosted runner 와 공용 줄 klaw-queue 가 담당한다.
 concurrency:
-  group: corpus-build
+  group: corpus-build-${{ github.event_name }}-${{ github.event.inputs.snapshot || github.event.client_payload.snapshot || github.ref_name }}
   cancel-in-progress: false
 jobs:
   corpus:
@@ -55,10 +57,30 @@ jobs:
           WANT: ${{ github.event.inputs.snapshot || github.event.client_payload.snapshot || '' }}
         run: |
           test -n "${KLAW_SNAP_ROOT:-}" || { echo "runner 에 KLAW_SNAP_ROOT 가 없음"; exit 1; }
-          if [ -n "$WANT" ]; then snap="$KLAW_SNAP_ROOT/$WANT"; else snap="$(ls -d "$KLAW_SNAP_ROOT"/20??-??-?? | sort | tail -1)"; fi
-          test -d "$snap/law" || { echo "스냅샷이 없음: $(basename "$snap")"; exit 1; }
-          echo "dir=$snap" >> "$GITHUB_OUTPUT"
-          echo "name=$(basename "$snap")" >> "$GITHUB_OUTPUT"
+          root_real="$(realpath -e "$KLAW_SNAP_ROOT")" || { echo "KLAW_SNAP_ROOT 를 확인할 수 없음"; exit 1; }
+          if [ -n "$WANT" ]; then
+            if [[ ! "$WANT" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+              echo "잘못된 스냅샷 날짜 형식(YYYY-MM-DD만 허용)"
+              exit 1
+            fi
+            snap_name="$WANT"
+            snap="$root_real/$snap_name"
+          else
+            snap="$(find "$root_real" -mindepth 1 -maxdepth 1 -type d -regextype posix-extended -regex '.*/[0-9]{4}-[0-9]{2}-[0-9]{2}$' | sort | tail -1)"
+            test -n "$snap" || { echo "KLAW_SNAP_ROOT 아래 YYYY-MM-DD 스냅샷 폴더가 없음"; exit 1; }
+            snap_name="$(basename "$snap")"
+          fi
+          snap_real="$(realpath -e "$snap")" || { echo "스냅샷이 없음: $snap_name"; exit 1; }
+          if [ "$snap_real" != "$root_real/$snap_name" ]; then
+            echo "스냅샷 경로가 KLAW_SNAP_ROOT 직속 하위가 아님: $snap_name"
+            exit 1
+          fi
+          test -d "$snap_real/law" || { echo "스냅샷이 없음: $snap_name"; exit 1; }
+          case "$snap_real$snap_name" in
+            *$'\n'*|*$'\r'*) echo "스냅샷 경로에 개행 문자가 포함됨"; exit 1 ;;
+          esac
+          printf 'dir=%s\n' "$snap_real" >> "$GITHUB_OUTPUT"
+          printf 'name=%s\n' "$snap_name" >> "$GITHUB_OUTPUT"
       - name: Rust 구동기 릴리스 빌드
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
@@ -74,22 +96,32 @@ jobs:
         id: build
         env:
           SNAP: ${{ steps.snap.outputs.dir }}
+          SNAP_NAME: ${{ steps.snap.outputs.name }}
         run: |
           set -o pipefail
           export PATH="$HOME/.elan/bin:$HOME/.cargo/bin:$PATH"
           root="${KLAW_OUT_ROOT:-$RUNNER_TEMP}"
           cache_dir="${KLAW_CACHE_DIR:-$HOME/.cache/klaw/store}"
-          mkdir -p "$cache_dir"
-          rm -rf "${root:?}"/corpus-20??-??-??
-          out="$root/corpus-${{ steps.snap.outputs.name }}"
-          mkdir -p "$out"
-          echo "OUT=$out" >> "$GITHUB_ENV"
-          free=$(df -BG --output=avail "$out" | tail -1 | tr -dc 0-9)
-          if [ "$free" -lt 50 ]; then echo "출력 디스크에 남은 자리가 ${free}G 뿐임(50G 필요)"; exit 1; fi
+          mkdir -p "$root" "$cache_dir"
+          final_out="$root/corpus-$SNAP_NAME"
+          stage_out="$root/.corpus-${SNAP_NAME}.tmp.${GITHUB_RUN_ID:-$$}"
+          # 지난 미완료 스테이징 폴더만 정리하고, 정상 완료된 이전 corpus-20??-??-?? 는 유지한다.
+          rm -rf "${root:?}"/.corpus-*.tmp.*
+          free=$(df -BG --output=avail "$root" | tail -1 | tr -dc 0-9)
+          if [ "$free" -lt 50 ]; then
+            echo "출력 디스크에 남은 자리가 ${free}G 뿐임(50G 필요, 기존 corpus 출력은 보존함)"
+            exit 1
+          fi
+          mkdir -p "$stage_out"
+          echo "OUT=$stage_out" >> "$GITHUB_ENV"
           "${KLAW_QUEUE:-klaw-queue}" --name "actions corpus ${GITHUB_SHA::12}" --elastic 16G -- \
             sh -c 'test -s "${KLAW_GRANT:?}" && exec "$@"' sh \
-            ./rust/target/release/klaw-build full --snap "$SNAP" --out "$out" --cache-dir "$cache_dir" --jobs 12 --lake --lake-batch 3 --detc 2>&1 \
-            | tee "$out/kbuild.log" | tail -200
+            ./rust/target/release/klaw-build full --snap "$SNAP" --out "$stage_out" --cache-dir "$cache_dir" --jobs 12 --lake --lake-batch 3 --detc 2>&1 \
+            | tee "$stage_out/kbuild.log" | tail -200
+          # 빌드가 성공한 뒤에만 이전 corpus 출력을 교체해 여유 부족·빌드 실패 시 이전 결과를 보존한다.
+          rm -rf "${root:?}"/corpus-20??-??-??
+          mv "$stage_out" "$final_out"
+          echo "OUT=$final_out" >> "$GITHUB_ENV"
       - name: 요약
         if: always()
         run: |

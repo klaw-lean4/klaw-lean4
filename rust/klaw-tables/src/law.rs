@@ -278,7 +278,9 @@ impl Law {
     /// 문맥 골격(`context: true` 이고 본문 텍스트가 모두 빈 법령)의 빈 조·항·호·목·별표 AST 역직렬화를 건너뛰고,
     /// `kamend` 대상 세법이 아닌 법령의 `amendment` 문자열을 즉시 비워 힙 증폭을 제거한다 (#576).
     pub fn from_line_compact(line: &str) -> Result<Option<Law>, String> {
-        if line_marks_context(line) && !has_non_empty_text_field(line) {
+        // JSON \uXXXX 이스케이프가 들어 있으면 원시 문자열 fast path 가 키("text" 등)를 놓칠 수 있으므로
+        // serde_json 전체 디코드 경로로 내려보낸다 (#630).
+        if !line.contains("\\u") && line_marks_context(line) && !has_non_empty_text_field(line) {
             let head_opt = match serde_json::from_str::<LawHead>(line) {
                 Ok(h) => Some(Some(h)),
                 Err(_) => serde_json::from_str::<WrappedHead>(line).ok().map(|w| w.law),
@@ -425,5 +427,14 @@ mod tests {
         let tl = Law::from_line_compact(tax).unwrap().unwrap();
         assert!(gl.amendment.is_empty());
         assert!(!tl.amendment.is_empty());
+    }
+
+    #[test]
+    fn from_line_compact_handles_unicode_escaped_json_keys_without_dropping_body() {
+        let escaped = r#"{"id":"ESC1","name":"유니코드시험법","kind":"법률","context":true,"articles":[{"code":1000,"title":"목적","\u0074ext":"제1조(목적) 보존되어야 하는 본문.","paras":[]}]}"#;
+        let l = Law::from_line_compact(escaped).unwrap().unwrap();
+        assert!(l.is_context());
+        assert_eq!(l.articles.len(), 1);
+        assert!(l.articles[0].text.contains("보존되어야 하는 본문"));
     }
 }

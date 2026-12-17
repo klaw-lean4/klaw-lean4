@@ -15,8 +15,10 @@ permissions:
   contents: read
   issues: write
   discussions: write
+# 대상·댓글별로 그룹을 분리해 대기 실행 1건 초과 시 중간 댓글이나 다른 글 동기화가 침묵 취소되지 않게 한다.
+# 같은 이슈/Discussion 생성·라벨 이벤트는 같은 그룹으로 직렬화해 중복 짝 생성을 막는다.
 concurrency:
-  group: discussions-bridge
+  group: discussions-bridge-${{ github.event.comment.id && format('comment-{0}', github.event.comment.id) || format('{0}-{1}', github.event_name, github.event.discussion.number || github.event.issue.number || github.run_id) }}
   cancel-in-progress: false
 jobs:
   bridge:

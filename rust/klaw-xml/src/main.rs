@@ -38,7 +38,13 @@ fn main() {
             "--part" => {
                 let v = args.next().unwrap_or_else(|| usage());
                 let (k, n) = v.split_once('/').unwrap_or_else(|| usage());
-                part = Some((k.parse::<i64>().unwrap_or_else(|_| usage()), n.parse::<i64>().unwrap_or_else(|_| usage())));
+                let k = k.parse::<i64>().unwrap_or_else(|_| usage());
+                let n = n.parse::<i64>().unwrap_or_else(|_| usage());
+                if n <= 0 || k < 0 || k >= n {
+                    eprintln!("invalid --part {k}/{n}: expected 0 <= K < N and N > 0");
+                    std::process::exit(2);
+                }
+                part = Some((k, n));
             }
             "--jobs" => jobs = args.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
             "--list" => {
@@ -58,6 +64,10 @@ fn main() {
             _ => files.push(a),
         }
     }
+    if doc.is_some() && (ctx || part.is_some() || strict) {
+        eprintln!("--doc cannot be combined with --ctx, --part, or --strict");
+        std::process::exit(2);
+    }
     let pool = rayon::ThreadPoolBuilder::new().num_threads(jobs).build().unwrap();
     let stdout = std::io::stdout();
     let mut out = std::io::BufWriter::new(stdout.lock());
@@ -67,7 +77,7 @@ fn main() {
                 .map(|f| {
                     let mut s = String::from("{\"file\": ");
                     json_str(&mut s, f);
-                    if let (Some(d), false) = (doc.as_deref(), ctx) {
+                    if let Some(d) = doc.as_deref() {
                         match parse_doc_xml(f, d) {
                             Ok(Some(law)) => {
                                 s.push_str(", \"law\": ");
