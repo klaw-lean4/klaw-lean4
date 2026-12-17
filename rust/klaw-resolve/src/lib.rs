@@ -1503,8 +1503,10 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
             // 사슬 끝이 준용 서술로 닫히면 이 원소도 준용 간선이다. 첫 인용만 간선을 내면
             // `제3조제1항 및 제2항`·`제1호가목 및 나목` 의 뒤 원소가 junyong.jsonl 에서 사라진다 (#639).
             if let (Some(r), true) = (made, junyong_tail(m_end)) {
-                mk.refs[r].extra.push(Extra::Subs(subs_at(m_end)));
-                junyong.push(r);
+                if truthy(&mk.refs[r].dst) {
+                    mk.refs[r].extra.push(Extra::Subs(subs_at(m_end)));
+                    junyong.push(r);
+                }
             }
             anchors.push(Anchor {
                 s: m_start,
@@ -2195,6 +2197,26 @@ mod tests {
         assert_eq!(out.refs[out.junyong[0]].src_art.v, 10000);
         assert_eq!(out.refs[out.junyong[2]].src_art.v, 13000);
         assert_eq!(out.refs[out.junyong[2]].src_item.v, 0, "조·항 단위 준용은 src_item=0");
+
+        // 미등록 법령을 가리키는 병렬 준용 사슬에서는 뒤 원소(제2항)도 junyong 간선에 들어가면 안 된다.
+        let unres = Law {
+            id: "001002".into(),
+            name: "준용원본법 시행령".into(),
+            doc: String::new(),
+            own_name: None,
+            org: String::new(),
+            context: false,
+            annex_known: false,
+            articles: vec![Art {
+                code: PInt::small(10000),
+                text: String::new(),
+                deleted: false,
+                paras: vec![para("「미등록법」 제3조제1항 및 제2항을 준용한다.")],
+                own_name: None,
+            }],
+        };
+        let out_unres = resolve_one(&unres, &ctx);
+        assert!(out_unres.junyong.is_empty(), "미등록 법령 병렬 준용은 간선을 내면 안 됨: {:?}", out_unres.junyong);
     }
 
     /// #639: `이 영`·`같은 규칙`·`각 목` 표기도 준용 서술로 인정해야 한다.
