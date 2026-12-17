@@ -1,6 +1,6 @@
 //! Elasticsearch 색인 생성·문서 변환·별칭 무중단 갈아타기 (`db/es_index.py` Rust 포팅, #147, #366).
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use regex::Regex;
 use reqwest::{Client, Method};
 use serde_json::{json, Value};
@@ -12,8 +12,8 @@ use std::time::Duration;
 use crate::ES_KEYWORD_MAX_BYTES;
 
 const GANADA: &[char] = &[
-    '가', '나', '다', '라', '마', '바', '사', '아', '자', '차', '카', '타', '파', '하',
-    '거', '너', '더', '러', '머', '버', '서', '어', '저', '처', '커', '터', '퍼', '허',
+    '가', '나', '다', '라', '마', '바', '사', '아', '자', '차', '카', '타', '파', '하', '거', '너',
+    '더', '러', '머', '버', '서', '어', '저', '처', '커', '터', '퍼', '허',
 ];
 const DEFAULT_TEMPLATE: &str = include_str!("../../../db/es_index_template.json");
 
@@ -26,32 +26,59 @@ pub fn load_index_template(
         Some(p) => fs::read_to_string(p)?,
         None => DEFAULT_TEMPLATE.to_string(),
     };
-    let mut body: Value = serde_json::from_str(&raw)?;
-    if let Some(idx) = body
-        .get_mut("settings")
-        .and_then(|s| s.get_mut("index"))
-        .and_then(Value::as_object_mut)
-    {
-        idx.insert("refresh_interval".into(), json!(refresh_interval));
+    let mut body: Value =
+        serde_json::from_str(&raw).map_err(|e| anyhow!("색인 템플릿 JSON 파싱 실패: {e}"))?;
+    apply_index_template_options(&mut body, user_dictionary, refresh_interval)?;
+    Ok(body)
+}
+
+/// 템플릿에 `refresh_interval` 과 사용자 사전 지정을 적용한다.
+///
+/// 적용할 자리가 없으면 조용히 건너뛰지 않고 오류로 알린다. 자리가 없는 템플릿을
+/// 그대로 보내면 요청한 설정이 적용되지 않은 색인이 성공한 것처럼 남는다 (#740).
+fn apply_index_template_options(
+    body: &mut Value,
+    user_dictionary: Option<&str>,
+    refresh_interval: &str,
+) -> Result<()> {
+    if refresh_interval.trim().is_empty() {
+        bail!("refresh_interval 이 비어 있습니다");
     }
-    if let Some(tok) = body
+    let settings = body
         .get_mut("settings")
-        .and_then(|s| s.get_mut("analysis"))
-        .and_then(|a| a.get_mut("tokenizer"))
-        .and_then(|t| t.get_mut("ko_tok"))
         .and_then(Value::as_object_mut)
-    {
-        match user_dictionary {
-            None => {}
-            Some("") => {
-                tok.remove("user_dictionary");
-            }
-            Some(ud) => {
-                tok.insert("user_dictionary".into(), json!(ud));
-            }
+        .ok_or_else(|| {
+            anyhow!("색인 템플릿에 settings 객체가 없어 refresh_interval 을 적용할 수 없습니다")
+        })?;
+    let index_settings = settings
+        .get_mut("index")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| {
+            anyhow!(
+                "색인 템플릿에 settings.index 객체가 없어 refresh_interval 을 적용할 수 없습니다"
+            )
+        })?;
+    index_settings.insert("refresh_interval".into(), json!(refresh_interval));
+    // 사용자 사전을 지정한 경우에만 ko_tok 토크나이저가 있어야 한다.
+    // 빈 문자열 지정(사용자 사전 제거)도 지정이므로 같은 검사를 받는다.
+    if let Some(user_dictionary) = user_dictionary {
+        let tokenizer = settings
+            .get_mut("analysis")
+            .and_then(|a| a.get_mut("tokenizer"))
+            .and_then(|t| t.get_mut("ko_tok"))
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| {
+                anyhow!(
+                    "색인 템플릿에 settings.analysis.tokenizer.ko_tok 객체가 없어 사용자 사전 지정을 적용할 수 없습니다"
+                )
+            })?;
+        if user_dictionary.is_empty() {
+            tokenizer.remove("user_dictionary");
+        } else {
+            tokenizer.insert("user_dictionary".into(), json!(user_dictionary));
         }
     }
-    Ok(body)
+    Ok(())
 }
 
 /// 색인 문서의 keyword 필드가 상한 안에 있는지 본다.
@@ -69,6 +96,58 @@ fn check_keyword_field(field: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// 경계 날짜가 실존하는 `YYYY-MM-DD` 인지 검사하고 (연, 월, 일) 로 돌려준다.
+fn parse_pg_date(bound: &str, pg_range: &str) -> Result<(i64, u32, u32)> {
+    let parts: Vec<&str> = bound.split('-').collect();
+    let valid_shape = parts.len() == 3
+        && parts[0].len() >= 4
+        && parts[0].bytes().all(|b| b.is_ascii_digit())
+        && parts[1].len() == 2
+        && parts[1].bytes().all(|b| b.is_ascii_digit())
+        && parts[2].len() == 2
+        && parts[2].bytes().all(|b| b.is_ascii_digit());
+    if !valid_shape {
+        bail!("daterange 경계 날짜 형식이 YYYY-MM-DD 가 아닙니다: {bound:?} (구간 {pg_range:?})");
+    }
+    let year: i64 = parts[0].parse().map_err(|_| {
+        anyhow!("daterange 경계 연도를 읽을 수 없습니다: {bound:?} (구간 {pg_range:?})")
+    })?;
+    let month: u32 = parts[1].parse().unwrap();
+    let day: u32 = parts[2].parse().unwrap();
+    // PostgreSQL date 에는 0년이 없고, ES 의 0000년은 기원전 1년이라 뜻이 어긋난다.
+    if year < 1 {
+        bail!("daterange 경계 연도가 1 이상이 아닙니다: {bound:?} (구간 {pg_range:?})");
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => bail!("daterange 경계 월이 1..12 를 벗어났습니다: {bound:?} (구간 {pg_range:?})"),
+    };
+    if day < 1 || day > days_in_month {
+        bail!("daterange 경계 날짜가 실존하지 않습니다: {bound:?} (구간 {pg_range:?})");
+    }
+    Ok((year, month, day))
+}
+
+/// 날짜를 일련번호로 바꾼다. 구간이 비었는지·역전됐는지 비교하는 데만 쓴다.
+fn date_ordinal(year: i64, month: u32, day: u32) -> i64 {
+    // Howard Hinnant 의 days_from_civil. 연도가 1 이상이라 음수 나눗셈 보정이 필요 없다.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe
+}
+
+fn format_pg_date((year, month, day): (i64, u32, u32)) -> String {
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
 pub fn pg_daterange_to_es(pg_range: &str) -> Result<Value> {
     static RX: OnceLock<Regex> = OnceLock::new();
     let trimmed = pg_range.trim();
@@ -80,14 +159,37 @@ pub fn pg_daterange_to_es(pg_range: &str) -> Result<Value> {
     let Some(c) = rx.captures(trimmed) else {
         bail!("유효하지 않은 daterange 형식: {pg_range:?}");
     };
-    let mut map = serde_json::Map::new();
-    let (lo_inc, lo, hi, hi_inc) = (&c[1], &c[2], &c[3], &c[4]);
-    if lo.is_empty() {
+    let (lo_inc, lo, hi, hi_inc) = (&c[1], c[2].trim(), c[3].trim(), &c[4]);
+    // 무한 경계는 빈 경계와 같은 뜻으로 정규화한다 (#740).
+    // 하한의 빈 경계·-infinity 는 기존 계약대로 거부하고, 상한의 빈 경계·infinity 는
+    // ES date_range 에서 상한 칸을 빼는 형태로 바꾼다. 반대쪽 무한은 뜻이 성립하지 않는다.
+    if lo.is_empty() || lo.eq_ignore_ascii_case("-infinity") {
         bail!("하한이 없는 유효 구간은 ES date_range 로 바꿀 수 없습니다: {pg_range:?}");
     }
-    map.insert(if lo_inc == "[" { "gte" } else { "gt" }.into(), json!(lo));
-    if !hi.is_empty() {
-        map.insert(if hi_inc == "]" { "lte" } else { "lt" }.into(), json!(hi));
+    if lo.eq_ignore_ascii_case("infinity") {
+        bail!("하한이 infinity 인 유효 구간은 ES date_range 로 바꿀 수 없습니다: {pg_range:?}");
+    }
+    if hi.eq_ignore_ascii_case("-infinity") {
+        bail!("상한이 -infinity 인 유효 구간은 ES date_range 로 바꿀 수 없습니다: {pg_range:?}");
+    }
+    let lo_date = parse_pg_date(lo, pg_range)?;
+    let mut map = serde_json::Map::new();
+    map.insert(
+        if lo_inc == "[" { "gte" } else { "gt" }.into(),
+        json!(format_pg_date(lo_date)),
+    );
+    if !hi.is_empty() && !hi.eq_ignore_ascii_case("infinity") {
+        let hi_date = parse_pg_date(hi, pg_range)?;
+        // 날짜 단위 구간이라 포함되는 첫날이 마지막 날보다 뒤면 빈 구간·역전 구간이다.
+        let first = date_ordinal(lo_date.0, lo_date.1, lo_date.2) + i64::from(lo_inc == "(");
+        let last = date_ordinal(hi_date.0, hi_date.1, hi_date.2) - i64::from(hi_inc == ")");
+        if first > last {
+            bail!("유효 구간이 비었거나 역전됐습니다: {pg_range:?}");
+        }
+        map.insert(
+            if hi_inc == "]" { "lte" } else { "lt" }.into(),
+            json!(format_pg_date(hi_date)),
+        );
     }
     Ok(Value::Object(map))
 }
@@ -114,49 +216,99 @@ fn value_is_deleted(v: &Value) -> bool {
         || is_deleted_component_text(v.get("text").and_then(Value::as_str).unwrap_or(""))
 }
 
-pub fn extract_paras_and_items(body: &Value) -> (Vec<i64>, Vec<String>) {
+/// 구성 요소가 삭제 표시인지 보되, 모양이 깨진 항목은 살아 있는 것으로 접지 않고 오류로 알린다.
+fn component_is_deleted(v: &Value, what: &str) -> Result<bool> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| anyhow!("본문 {what} 항목이 객체가 아닙니다: {v}"))?;
+    if let Some(deleted) = obj.get("deleted") {
+        if !deleted.is_boolean() {
+            bail!("본문 {what} 항목의 deleted 가 불리언이 아닙니다: {deleted}");
+        }
+    }
+    if let Some(text) = obj.get("text") {
+        if !text.is_string() {
+            bail!("본문 {what} 항목의 text 가 문자열이 아닙니다: {text}");
+        }
+    }
+    Ok(value_is_deleted(v))
+}
+
+/// 있으면 배열이어야 하는 본문 칸을 읽는다. 없는 칸은 빈 목록과 같은 뜻이다.
+fn optional_array<'a>(v: &'a Value, field: &str, what: &str) -> Result<Option<&'a Vec<Value>>> {
+    match v.get(field) {
+        None => Ok(None),
+        Some(Value::Array(arr)) => Ok(Some(arr)),
+        Some(other) => bail!("본문 {what} 의 {field} 가 배열이 아닙니다: {other}"),
+    }
+}
+
+pub fn extract_paras_and_items(body: &Value) -> Result<(Vec<i64>, Vec<String>)> {
+    if !body.is_object() {
+        bail!("본문이 객체가 아닙니다: {body}");
+    }
     let mut paras = Vec::new();
     let mut items = Vec::new();
     // 삭제된 조문은 속한 항·호·목도 살아 있는 것으로 색인하지 않는다.
-    if body.get("deleted").and_then(Value::as_bool).unwrap_or(false) {
-        return (paras, items);
+    if component_is_deleted(body, "조문")? {
+        return Ok((paras, items));
     }
-    if let Some(arr) = body.get("paras").and_then(Value::as_array) {
+    if let Some(arr) = optional_array(body, "paras", "조문")? {
         for p in arr {
-            if value_is_deleted(p) {
+            if component_is_deleted(p, "항")? {
                 continue;
             }
-            let pno = p.get("no").and_then(Value::as_i64).unwrap_or(0);
+            // 항 번호 0은 항 없이 호가 조문 바로 아래 있는 경우의 표시다.
+            // 번호가 없거나 비정수인 항을 0으로 접으면 그 경우와 구분이 사라지므로 오류로 알린다.
+            let pno = p.get("no").and_then(Value::as_i64).ok_or_else(|| {
+                anyhow!(
+                    "본문 항 번호(no)가 없거나 정수가 아닙니다: {}",
+                    p.get("no")
+                        .map_or_else(|| "없음".to_string(), Value::to_string)
+                )
+            })?;
+            if !(0..=i64::from(i32::MAX)).contains(&pno) {
+                bail!(
+                    "본문 항 번호(no)가 0..{} 범위를 벗어났습니다: {pno}",
+                    i32::MAX
+                );
+            }
             if pno > 0 {
                 paras.push(pno);
             }
-            if let Some(its) = p.get("items").and_then(Value::as_array) {
+            if let Some(its) = optional_array(p, "items", "항")? {
                 for it in its {
-                    if value_is_deleted(it) {
+                    if component_is_deleted(it, "호")? {
                         continue;
                     }
-                    let code = it.get("no").and_then(Value::as_i64).unwrap_or(0);
+                    // 호 코드는 호번호*1000+가지번호다. 0은 호번호를 읽지 못한 경우의 표시이고,
+                    // 음수·1000 미만·비정수는 호 경로를 만들 수 없어 items 에서 명시적으로 제외한다.
+                    // 문서 본문 text 는 그대로 색인되므로 호 내용 자체가 사라지지는 않는다 (#740).
+                    let Some(code) = it.get("no").and_then(Value::as_i64).filter(|c| *c >= 1000)
+                    else {
+                        continue;
+                    };
                     let (in_n, in_b) = (code / 1000, code % 1000);
                     let i_str = if in_b != 0 {
                         format!("{in_n}의{in_b}")
                     } else {
                         in_n.to_string()
                     };
-                    let path = if pno > 0 {
-                        format!("{pno}.{i_str}")
-                    } else {
-                        i_str
-                    };
+                    // 항 0인 호도 접두어를 붙여 항.호 경로 깊이를 일정하게 유지한다.
+                    // 접두어를 빼면 목 경로가 항.호처럼 보여 구분이 깨진다.
+                    let path = format!("{pno}.{i_str}");
                     items.push(path.clone());
-                    if let Some(subs) = it.get("subs").and_then(Value::as_array) {
+                    if let Some(subs) = optional_array(it, "subs", "호")? {
                         for sub in subs {
-                            if value_is_deleted(sub) {
+                            if component_is_deleted(sub, "목")? {
                                 continue;
                             }
-                            let sno = sub.get("no").and_then(Value::as_i64).unwrap_or(0);
-                            if sno <= 0 {
+                            // 목 번호 0 이하·비정수는 목 경로를 만들 수 없어 제외한다.
+                            let Some(sno) =
+                                sub.get("no").and_then(Value::as_i64).filter(|n| *n > 0)
+                            else {
                                 continue;
-                            }
+                            };
                             if (sno as usize) <= GANADA.len() {
                                 items.push(format!("{path}.{}", GANADA[(sno - 1) as usize]));
                             } else {
@@ -168,44 +320,91 @@ pub fn extract_paras_and_items(body: &Value) -> (Vec<i64>, Vec<String>) {
             }
         }
     }
-    (paras, items)
+    Ok((paras, items))
+}
+
+/// 문서 식별에 쓰는 정수 칸을 읽는다. 없거나 비정수인 값을 0으로 접으면
+/// 서로 다른 조문이 같은 문서 id 로 겹칠 수 있어 오류로 알린다 (#740).
+fn required_doc_int_field(row: &Value, field: &str) -> Result<i64> {
+    let value = row.get(field).and_then(Value::as_i64).ok_or_else(|| {
+        anyhow!(
+            "문서 {field} 가 없거나 정수가 아닙니다: {}",
+            row.get(field)
+                .map_or_else(|| "없음".to_string(), Value::to_string)
+        )
+    })?;
+    // 색인 매핑의 integer 범위를 벗어나거나 음수인 값은 식별자로 쓸 수 없다.
+    if !(0..=i64::from(i32::MAX)).contains(&value) {
+        bail!(
+            "문서 {field} 가 0..{} 범위를 벗어났습니다: {value}",
+            i32::MAX
+        );
+    }
+    Ok(value)
+}
+
+/// 문자열이어야 하는 문서 칸을 읽는다. 비문자열을 빈 문자열로 접지 않는다 (#740).
+fn required_doc_str_field<'a>(row: &'a Value, field: &str) -> Result<&'a str> {
+    row.get(field).and_then(Value::as_str).ok_or_else(|| {
+        anyhow!(
+            "문서 {field} 가 없거나 문자열이 아닙니다: {}",
+            row.get(field)
+                .map_or_else(|| "없음".to_string(), Value::to_string)
+        )
+    })
 }
 
 pub fn article_row_to_es_doc(row: &Value, sync_seq: i64) -> Result<(String, Value)> {
-    let jo = row.get("jo").and_then(Value::as_i64).unwrap_or(0);
-    let jo_br = row.get("jo_br").and_then(Value::as_i64).unwrap_or(0);
-    let ord_idx = row.get("ord").and_then(Value::as_i64).unwrap_or(0);
+    let jo = required_doc_int_field(row, "jo")?;
+    let jo_br = required_doc_int_field(row, "jo_br")?;
+    let ord_idx = required_doc_int_field(row, "ord")?;
+    let title = required_doc_str_field(row, "title")?;
+    let text = required_doc_str_field(row, "text")?;
     let jo_label = if jo_br != 0 {
         format!("제{jo}조의{jo_br}")
     } else {
         format!("제{jo}조")
     };
+    // 본문 파싱에 실패하면 항·호·목이 빈 문서가 조용히 색인되므로 오류로 알린다 (#740).
     let body = match row.get("body") {
-        Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({})),
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s)
+            .map_err(|e| anyhow!("문서 본문(body) JSON 파싱 실패: {e}"))?,
         Some(v) => v.clone(),
-        None => json!({}),
+        None => bail!("문서 본문(body)이 없습니다"),
     };
-    let (paras, items) = extract_paras_and_items(&body);
-    let mst = row.get("mst").and_then(Value::as_str).unwrap_or("");
-    let part = row.get("part").and_then(Value::as_str).unwrap_or("");
+    if !body.is_object() {
+        bail!("문서 본문(body)이 객체가 아닙니다: {body}");
+    }
+    let (paras, items) = extract_paras_and_items(&body)?;
+    let mst = required_doc_str_field(row, "mst")?;
+    let part = required_doc_str_field(row, "part")?;
     // keyword 필드 상한을 색인 전에 강제한다 (#695).
     check_keyword_field("mst", mst)?;
-    check_keyword_field("law_id", row.get("law_id").and_then(Value::as_str).unwrap_or(""))?;
-    check_keyword_field("kind", row.get("kind").and_then(Value::as_str).unwrap_or(""))?;
-    check_keyword_field("level", row.get("level").and_then(Value::as_str).unwrap_or(""))?;
+    check_keyword_field("law_id", required_doc_str_field(row, "law_id")?)?;
+    check_keyword_field("kind", required_doc_str_field(row, "kind")?)?;
+    check_keyword_field("level", required_doc_str_field(row, "level")?)?;
     check_keyword_field("part", part)?;
     check_keyword_field("jo_label", &jo_label)?;
     for item in &items {
         check_keyword_field("items", item)?;
     }
     let doc_id = make_doc_id(mst, part, jo, jo_br, ord_idx);
-    let valid_str = row.get("valid").and_then(Value::as_str).unwrap_or("");
+    let valid_str = required_doc_str_field(row, "valid")?;
     let mut doc = serde_json::Map::new();
     doc.insert("mst".into(), json!(mst));
-    doc.insert("law_id".into(), row.get("law_id").cloned().unwrap_or(json!("")));
+    doc.insert(
+        "law_id".into(),
+        row.get("law_id").cloned().unwrap_or(json!("")),
+    );
     doc.insert("kind".into(), row.get("kind").cloned().unwrap_or(json!("")));
-    doc.insert("level".into(), row.get("level").cloned().unwrap_or(json!("")));
-    doc.insert("law_name".into(), row.get("law_name").cloned().unwrap_or(json!("")));
+    doc.insert(
+        "level".into(),
+        row.get("level").cloned().unwrap_or(json!("")),
+    );
+    doc.insert(
+        "law_name".into(),
+        row.get("law_name").cloned().unwrap_or(json!("")),
+    );
     doc.insert("part".into(), json!(part));
     doc.insert("jo".into(), json!(jo));
     doc.insert("jo_br".into(), json!(jo_br));
@@ -213,15 +412,202 @@ pub fn article_row_to_es_doc(row: &Value, sync_seq: i64) -> Result<(String, Valu
     doc.insert("jo_label".into(), json!(jo_label));
     doc.insert("paras".into(), json!(paras));
     doc.insert("items".into(), json!(items));
-    doc.insert("effective".into(), row.get("effective").cloned().unwrap_or(json!("")));
+    doc.insert(
+        "effective".into(),
+        row.get("effective").cloned().unwrap_or(json!("")),
+    );
     doc.insert("valid".into(), pg_daterange_to_es(valid_str)?);
-    doc.insert("title".into(), json!(row.get("title").and_then(Value::as_str).unwrap_or("")));
-    doc.insert("text".into(), json!(row.get("text").and_then(Value::as_str).unwrap_or("")));
+    doc.insert("title".into(), json!(title));
+    doc.insert("text".into(), json!(text));
     doc.insert("sync_seq".into(), json!(sync_seq));
     if let Some(prom) = row.get("promulgated").filter(|v| !v.is_null()) {
         doc.insert("promulgated".into(), prom.clone());
     }
     Ok((doc_id, Value::Object(doc)))
+}
+
+/// 응답이 `acknowledged: true` 인지 확인한다. 없거나 false 면 완료로 보지 않는다 (#740).
+fn require_acknowledged(res: &Value, what: &str) -> Result<()> {
+    match res.get("acknowledged").and_then(Value::as_bool) {
+        Some(true) => Ok(()),
+        Some(false) => bail!("{what}: acknowledged=false 라 완료로 볼 수 없습니다: {res}"),
+        None => bail!("{what}: 응답에 acknowledged 불리언 칸이 없습니다: {res}"),
+    }
+}
+
+fn parse_index_exists(code: u16, res: &Value, index: &str) -> Result<bool> {
+    // 404 만 없음으로 보고, 그 밖의 비200 은 권한·서버 오류를 없음으로 접지 않는다 (#740).
+    match code {
+        200 => Ok(true),
+        404 => Ok(false),
+        _ => bail!("색인 존재 확인 실패 ({index}, HTTP {code}): {res}"),
+    }
+}
+
+fn check_create_index_response(code: u16, res: &Value, index: &str) -> Result<()> {
+    if code != 200 && code != 201 {
+        bail!("색인 생성 실패 ({index}, HTTP {code}): {res}");
+    }
+    require_acknowledged(res, &format!("색인 생성 ({index})"))?;
+    if let Some(shards_acknowledged) = res.get("shards_acknowledged") {
+        match shards_acknowledged.as_bool() {
+            Some(true) => {}
+            Some(false) => {
+                bail!("색인 생성 ({index}): shards_acknowledged=false 라 완료로 볼 수 없습니다: {res}")
+            }
+            None => {
+                bail!("색인 생성 ({index}): shards_acknowledged 가 불리언이 아닙니다: {res}")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_refresh_response(code: u16, res: &Value, index: &str) -> Result<()> {
+    if code != 200 {
+        bail!("refresh 실패 ({index}, HTTP {code}): {res}");
+    }
+    let failed = res
+        .get("_shards")
+        .and_then(Value::as_object)
+        .and_then(|shards| shards.get("failed"))
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            anyhow!("refresh 응답에 _shards.failed 정수 칸이 없습니다 ({index}): {res}")
+        })?;
+    if failed > 0 {
+        bail!("refresh 샤드 실패 ({index}, failed {failed}): {res}");
+    }
+    if let Some(failures) = res.get("failures") {
+        match failures.as_array() {
+            Some(arr) if arr.is_empty() => {}
+            Some(_) => bail!("refresh 샤드 실패 ({index}): {res}"),
+            None => bail!("refresh 응답의 failures 가 배열이 아닙니다 ({index}): {res}"),
+        }
+    }
+    Ok(())
+}
+
+fn parse_count_response(code: u16, res: &Value, index: &str) -> Result<i64> {
+    if code != 200 {
+        bail!("count 조회 실패 ({index}, HTTP {code}): {res}");
+    }
+    // count 칸이 없으면 0건으로 접지 않는다. 재색인 검증이 빈 색인을 통과시킬 수 있다 (#740).
+    let count = res
+        .get("count")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| anyhow!("count 응답에 count 정수 칸이 없습니다 ({index}): {res}"))?;
+    if let Some(failed) = res
+        .get("_shards")
+        .and_then(Value::as_object)
+        .and_then(|shards| shards.get("failed"))
+    {
+        match failed.as_u64() {
+            Some(0) => {}
+            Some(n) => bail!("count 조회 샤드 실패 ({index}, failed {n}): {res}"),
+            None => bail!("count 응답의 _shards.failed 가 정수가 아닙니다 ({index}): {res}"),
+        }
+    }
+    i64::try_from(count)
+        .map_err(|_| anyhow!("count 값이 i64 범위를 벗어났습니다 ({index}): {count}"))
+}
+
+fn check_bulk_response(code: u16, res: &Value) -> Result<()> {
+    // 비JSON 응답은 문자열로 오고 errors 칸이 없어 여기서 걸린다 (#740).
+    let errors = res.get("errors").and_then(Value::as_bool);
+    if code != 200 || errors != Some(false) {
+        let s = res.to_string();
+        let snippet = truncate_chars(&s, 500);
+        match errors {
+            Some(_) => bail!("bulk 색인 실패 (HTTP {code}): {snippet}"),
+            None => bail!("bulk 색인 응답에 errors 불리언 칸이 없습니다 (HTTP {code}): {snippet}"),
+        }
+    }
+    Ok(())
+}
+
+fn parse_delete_by_query_response(code: u16, res: &Value, mst: &str) -> Result<usize> {
+    if code != 200 {
+        bail!("delete_by_query 실패 ({mst}, HTTP {code}): {res}");
+    }
+    // 빈 객체 같은 모양 깨진 응답을 삭제 0건 성공으로 접지 않는다 (#740).
+    let deleted = res.get("deleted").and_then(Value::as_u64).ok_or_else(|| {
+        anyhow!("delete_by_query 응답에 deleted 정수 칸이 없습니다 ({mst}): {res}")
+    })?;
+    let failures = res
+        .get("failures")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            anyhow!("delete_by_query 응답에 failures 배열 칸이 없습니다 ({mst}): {res}")
+        })?;
+    // conflicts=proceed 로 보냈으므로 버전 충돌 문서는 실패 목록이 아니라 version_conflicts 로 온다.
+    // 이를 보지 않으면 문서가 남은 채로 last_seq 만 전진해 유령 문서가 된다 (#620).
+    let version_conflicts = res
+        .get("version_conflicts")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            anyhow!("delete_by_query 응답에 version_conflicts 정수 칸이 없습니다 ({mst}): {res}")
+        })?;
+    let timed_out = res
+        .get("timed_out")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| {
+            anyhow!("delete_by_query 응답에 timed_out 불리언 칸이 없습니다 ({mst}): {res}")
+        })?;
+    if !failures.is_empty() || version_conflicts > 0 || timed_out {
+        bail!(
+            "delete_by_query 실패 ({mst}, HTTP {code}, version_conflicts {version_conflicts}, timed_out {timed_out}): {res}"
+        );
+    }
+    usize::try_from(deleted).map_err(|_| {
+        anyhow!("delete_by_query deleted 값이 usize 범위를 벗어났습니다 ({mst}): {deleted}")
+    })
+}
+
+fn parse_alias_targets(code: u16, res: &Value, alias: &str) -> Result<Vec<String>> {
+    if code == 404 {
+        return Ok(Vec::new());
+    }
+    if code != 200 {
+        bail!("별칭 조회 실패 ({alias}, HTTP {code}): {res}");
+    }
+    // 비객체 응답을 옛 대상 없음으로 접으면 별칭이 옛 색인에도 남은 채 전환될 수 있다 (#740).
+    let obj = res
+        .as_object()
+        .ok_or_else(|| anyhow!("별칭 조회 응답이 객체가 아닙니다 ({alias}): {res}"))?;
+    for (index, value) in obj {
+        let has_aliases = value
+            .as_object()
+            .and_then(|o| o.get("aliases"))
+            .is_some_and(Value::is_object);
+        if !has_aliases {
+            bail!("별칭 조회 응답의 {index} 항목에 aliases 객체가 없습니다 ({alias}): {res}");
+        }
+    }
+    let mut keys: Vec<String> = obj.keys().cloned().collect();
+    keys.sort();
+    Ok(keys)
+}
+
+/// 별칭 전환 뒤 옛 색인 삭제가 실패했을 때의 오류 문구.
+///
+/// 전환 자체는 끝났으므로, 전환 실패로 읽혀 재실행 판단이 어긋나지 않게 구분해 적는다.
+/// 재실행하면 옛 색인은 더 이상 별칭 대상이 아니라 자동 삭제 대상에서 빠진다 (#740).
+fn alias_switch_drop_error(
+    alias: &str,
+    new_index: &str,
+    deleted: &[String],
+    failed: &[(String, String)],
+) -> String {
+    let failed_desc: Vec<String> = failed
+        .iter()
+        .map(|(index, err)| format!("{index} ({err})"))
+        .collect();
+    format!(
+        "별칭 전환은 완료됐으나 옛 색인 삭제에 실패했습니다 ({alias} -> {new_index}, 삭제 완료: [{}], 삭제 실패: [{}]). 재실행해도 삭제 실패 색인은 별칭 대상이 아니어서 자동 삭제되지 않으니 수동으로 삭제해야 합니다",
+        deleted.join(", "),
+        failed_desc.join(", ")
+    )
 }
 
 pub struct EsClient {
@@ -261,26 +647,37 @@ impl EsClient {
             let resp = req.send().await?;
             let status = resp.status().as_u16();
             let text = resp.text().await?;
+            // 빈 응답은 null, 비JSON 응답은 문자열로 돌려준다. 객체로 감싸면
+            // 응답 모양 검사가 비JSON 을 정상 객체로 오인할 수 있다 (#740).
             let val = if text.trim().is_empty() {
-                json!({})
+                Value::Null
             } else {
-                serde_json::from_str(&text).unwrap_or_else(|_| json!({"error": text}))
+                serde_json::from_str(&text).unwrap_or_else(|_| Value::String(text))
             };
             Ok((status, val))
         })
     }
 
     pub fn index_exists(&self, index: &str) -> Result<bool> {
-        let (code, _) = self.request(Method::HEAD, &format!("/{index}"), None, "application/json")?;
-        Ok(code == 200)
+        let (code, res) =
+            self.request(Method::HEAD, &format!("/{index}"), None, "application/json")?;
+        parse_index_exists(code, &res, index)
     }
 
     pub fn delete_index(&self, index: &str) -> Result<()> {
-        let (code, res) = self.request(Method::DELETE, &format!("/{index}"), None, "application/json")?;
-        if code != 200 && code != 404 {
+        let (code, res) = self.request(
+            Method::DELETE,
+            &format!("/{index}"),
+            None,
+            "application/json",
+        )?;
+        if code == 404 {
+            return Ok(());
+        }
+        if code != 200 {
             bail!("색인 삭제 실패 ({index}, HTTP {code}): {res}");
         }
-        Ok(())
+        require_acknowledged(&res, &format!("색인 삭제 ({index})"))
     }
 
     pub fn create_index(
@@ -289,6 +686,8 @@ impl EsClient {
         user_dictionary: Option<&str>,
         refresh_interval: &str,
     ) -> Result<Value> {
+        // 색인 이름 하나만 받는다. 목록·와일드카드가 들어오면 엉뚱한 색인을 만들 수 있다 (#740).
+        crate::es_sync::check_index_name("--index", index)?;
         let tpl = load_index_template(user_dictionary, refresh_interval, None)?;
         let (code, res) = self.request(
             Method::PUT,
@@ -296,9 +695,7 @@ impl EsClient {
             Some(tpl.to_string()),
             "application/json",
         )?;
-        if code != 200 && code != 201 {
-            bail!("색인 생성 실패 ({index}, HTTP {code}): {res}");
-        }
+        check_create_index_response(code, &res, index)?;
         Ok(res)
     }
 
@@ -312,23 +709,29 @@ impl EsClient {
         if code != 200 {
             bail!("refresh_interval 변경 실패 ({index}, HTTP {code}): {res}");
         }
+        require_acknowledged(&res, &format!("refresh_interval 변경 ({index})"))?;
         Ok(res)
     }
 
     pub fn refresh(&self, index: &str) -> Result<Value> {
-        let (code, res) = self.request(Method::POST, &format!("/{index}/_refresh"), None, "application/json")?;
-        if code != 200 {
-            bail!("refresh 실패 ({index}, HTTP {code}): {res}");
-        }
+        let (code, res) = self.request(
+            Method::POST,
+            &format!("/{index}/_refresh"),
+            None,
+            "application/json",
+        )?;
+        check_refresh_response(code, &res, index)?;
         Ok(res)
     }
 
     pub fn count(&self, index: &str) -> Result<i64> {
-        let (code, res) = self.request(Method::GET, &format!("/{index}/_count"), None, "application/json")?;
-        if code != 200 {
-            bail!("count 조회 실패 ({index}, HTTP {code}): {res}");
-        }
-        Ok(res.get("count").and_then(Value::as_i64).unwrap_or(0))
+        let (code, res) = self.request(
+            Method::GET,
+            &format!("/{index}/_count"),
+            None,
+            "application/json",
+        )?;
+        parse_count_response(code, &res, index)
     }
 
     pub fn bulk_upsert(&self, index: &str, docs: &[(String, Value)]) -> Result<usize> {
@@ -342,12 +745,13 @@ impl EsClient {
             payload.push_str(&doc.to_string());
             payload.push('\n');
         }
-        let (code, res) = self.request(Method::POST, "/_bulk", Some(payload), "application/x-ndjson")?;
-        if code != 200 || res.get("errors").and_then(Value::as_bool) == Some(true) {
-            let s = res.to_string();
-            let snippet = truncate_chars(&s, 500);
-            bail!("bulk 색인 실패 (HTTP {code}): {snippet}");
-        }
+        let (code, res) = self.request(
+            Method::POST,
+            "/_bulk",
+            Some(payload),
+            "application/x-ndjson",
+        )?;
+        check_bulk_response(code, &res)?;
         Ok(docs.len())
     }
 
@@ -358,36 +762,17 @@ impl EsClient {
             Some(json!({"query": {"term": {"mst": mst}}}).to_string()),
             "application/json",
         )?;
-        let has_failures = res
-            .get("failures")
-            .and_then(Value::as_array)
-            .is_some_and(|f| !f.is_empty());
-        // conflicts=proceed 로 보냈으므로 버전 충돌 문서는 실패 목록이 아니라 version_conflicts 로 온다.
-        // 이를 보지 않으면 문서가 남은 채로 last_seq 만 전진해 유령 문서가 된다 (#620).
-        let version_conflicts = res.get("version_conflicts").and_then(Value::as_u64).unwrap_or(0);
-        let timed_out = res.get("timed_out").and_then(Value::as_bool).unwrap_or(false);
-        if code != 200 || has_failures || version_conflicts > 0 || timed_out {
-            bail!(
-                "delete_by_query 실패 ({mst}, HTTP {code}, version_conflicts {version_conflicts}, timed_out {timed_out}): {res}"
-            );
-        }
-        Ok(res.get("deleted").and_then(Value::as_u64).unwrap_or(0) as usize)
+        parse_delete_by_query_response(code, &res, mst)
     }
 
     pub fn get_alias_targets(&self, alias: &str) -> Result<Vec<String>> {
-        let (code, res) = self.request(Method::GET, &format!("/_alias/{alias}"), None, "application/json")?;
-        if code == 404 {
-            return Ok(Vec::new());
-        }
-        if code != 200 {
-            bail!("별칭 조회 실패 ({alias}, HTTP {code}): {res}");
-        }
-        let mut keys: Vec<String> = res
-            .as_object()
-            .map(|o| o.keys().cloned().collect())
-            .unwrap_or_default();
-        keys.sort();
-        Ok(keys)
+        let (code, res) = self.request(
+            Method::GET,
+            &format!("/_alias/{alias}"),
+            None,
+            "application/json",
+        )?;
+        parse_alias_targets(code, &res, alias)
     }
 
     pub fn switch_alias(&self, alias: &str, new_index: &str, drop_old: bool) -> Result<Value> {
@@ -413,12 +798,33 @@ impl EsClient {
         if code != 200 {
             bail!("별칭 전환 실패 ({alias} -> {new_index}, HTTP {code}): {res}");
         }
+        require_acknowledged(&res, &format!("별칭 전환 ({alias} -> {new_index})"))?;
+        // 여기부터는 별칭 전환이 완료된 상태다. 옛 색인 삭제 실패를 전환 실패와
+        // 구분해야 재실행 판단이 어긋나지 않으므로, 전부 시도한 뒤 모아 알린다 (#740).
+        let mut dropped_old: Vec<String> = Vec::new();
         if drop_old {
+            let mut failed: Vec<(String, String)> = Vec::new();
             for old in &old_targets {
-                self.delete_index(old)?;
+                match self.delete_index(old) {
+                    Ok(()) => dropped_old.push(old.clone()),
+                    Err(e) => failed.push((old.clone(), format!("{e:#}"))),
+                }
+            }
+            if !failed.is_empty() {
+                bail!(
+                    "{}",
+                    alias_switch_drop_error(alias, new_index, &dropped_old, &failed)
+                );
             }
         }
-        Ok(json!({"alias": alias, "removed": old_targets, "added": new_index, "response": res}))
+        Ok(json!({
+            "alias": alias,
+            "alias_switched": true,
+            "removed": old_targets,
+            "added": new_index,
+            "dropped_old": dropped_old,
+            "response": res,
+        }))
     }
 }
 
@@ -441,7 +847,10 @@ pub fn run(args: &[String]) -> i32 {
     };
     let es = match EsClient::new(&es_url, 60) {
         Ok(c) => c,
-        Err(e) => { eprintln!("{e}"); return 1; }
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
     };
     match cmd {
         "create" => {
@@ -451,16 +860,37 @@ pub fn run(args: &[String]) -> i32 {
             let mut j = 1;
             while j < rest.len() {
                 match rest[j].as_str() {
-                    "--index" if j + 1 < rest.len() => { index = rest[j + 1].clone(); j += 2; }
-                    "--userdict" if j + 1 < rest.len() => { userdict = Some(rest[j + 1].clone()); j += 2; }
-                    "--refresh-interval" if j + 1 < rest.len() => { refresh_interval = rest[j + 1].clone(); j += 2; }
-                    other => { eprintln!("es-index create: 알 수 없는 인자: {other}"); return 2; }
+                    "--index" if j + 1 < rest.len() => {
+                        index = rest[j + 1].clone();
+                        j += 2;
+                    }
+                    "--userdict" if j + 1 < rest.len() => {
+                        userdict = Some(rest[j + 1].clone());
+                        j += 2;
+                    }
+                    "--refresh-interval" if j + 1 < rest.len() => {
+                        refresh_interval = rest[j + 1].clone();
+                        j += 2;
+                    }
+                    other => {
+                        eprintln!("es-index create: 알 수 없는 인자: {other}");
+                        return 2;
+                    }
                 }
             }
-            if index.is_empty() { eprintln!("--index 필요"); return 2; }
+            if index.is_empty() {
+                eprintln!("--index 필요");
+                return 2;
+            }
             match es.create_index(&index, userdict.as_deref(), &refresh_interval) {
-                Ok(res) => { println!("{res}"); 0 }
-                Err(e) => { eprintln!("{e}"); 1 }
+                Ok(res) => {
+                    println!("{res}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
             }
         }
         "switch-alias" => {
@@ -470,19 +900,43 @@ pub fn run(args: &[String]) -> i32 {
             let mut j = 1;
             while j < rest.len() {
                 match rest[j].as_str() {
-                    "--alias" if j + 1 < rest.len() => { alias = rest[j + 1].clone(); j += 2; }
-                    "--index" if j + 1 < rest.len() => { index = rest[j + 1].clone(); j += 2; }
-                    "--drop-old" => { drop_old = true; j += 1; }
-                    other => { eprintln!("es-index switch-alias: 알 수 없는 인자: {other}"); return 2; }
+                    "--alias" if j + 1 < rest.len() => {
+                        alias = rest[j + 1].clone();
+                        j += 2;
+                    }
+                    "--index" if j + 1 < rest.len() => {
+                        index = rest[j + 1].clone();
+                        j += 2;
+                    }
+                    "--drop-old" => {
+                        drop_old = true;
+                        j += 1;
+                    }
+                    other => {
+                        eprintln!("es-index switch-alias: 알 수 없는 인자: {other}");
+                        return 2;
+                    }
                 }
             }
-            if index.is_empty() { eprintln!("--index 필요"); return 2; }
+            if index.is_empty() {
+                eprintln!("--index 필요");
+                return 2;
+            }
             match es.switch_alias(&alias, &index, drop_old) {
-                Ok(res) => { println!("{res}"); 0 }
-                Err(e) => { eprintln!("{e}"); 1 }
+                Ok(res) => {
+                    println!("{res}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
             }
         }
-        other => { eprintln!("es-index: 알 수 없는 명령: {other}"); 2 }
+        other => {
+            eprintln!("es-index: 알 수 없는 명령: {other}");
+            2
+        }
     }
 }
 
@@ -545,7 +999,10 @@ mod tests {
         let (id, doc) = article_row_to_es_doc(&row, 42).unwrap();
         assert_eq!(id, "law:1:본칙:1:2:0");
         assert_eq!(doc["jo_label"], "제1조의2");
-        assert_eq!(doc["items"], json!(["1.2의1", "1.2의1.가", "1.2의1.거", "1.2의1.허"]));
+        assert_eq!(
+            doc["items"],
+            json!(["1.2의1", "1.2의1.가", "1.2의1.거", "1.2의1.허"])
+        );
     }
 
     #[test]
@@ -591,7 +1048,11 @@ mod tests {
             "title": "목적", "text": "본문", "body": body
         });
         let (_id, doc) = article_row_to_es_doc(&row, 1).unwrap();
-        assert_eq!(doc["paras"], json!([1, 3]), "삭제된 항은 paras에 들어가면 안 됨");
+        assert_eq!(
+            doc["paras"],
+            json!([1, 3]),
+            "삭제된 항은 paras에 들어가면 안 됨"
+        );
         assert_eq!(
             doc["items"],
             json!(["1.1", "1.1.가"]),
@@ -617,5 +1078,277 @@ mod tests {
         let (_id, doc) = article_row_to_es_doc(&row, 1).unwrap();
         assert_eq!(doc["paras"], json!([]));
         assert_eq!(doc["items"], json!([]));
+    }
+
+    fn base_row() -> Value {
+        json!({
+            "mst": "law:1", "law_id": "law:001", "kind": "law", "level": "법률",
+            "law_name": "민법", "part": "본칙", "jo": 1, "jo_br": 0, "ord": 0,
+            "effective": "2025-01-01", "valid": "[2025-01-01,)",
+            "title": "제목", "text": "본문", "body": {"paras": []}
+        })
+    }
+
+    #[test]
+    fn template_options_require_index_settings_and_ko_tok() {
+        // 정상 템플릿에는 두 설정이 모두 적용된다.
+        let mut body = json!({
+            "settings": {
+                "index": {},
+                "analysis": {"tokenizer": {"ko_tok": {"user_dictionary": "old.txt"}}}
+            }
+        });
+        apply_index_template_options(&mut body, Some("dict.txt"), "5s").unwrap();
+        assert_eq!(body["settings"]["index"]["refresh_interval"], "5s");
+        assert_eq!(
+            body["settings"]["analysis"]["tokenizer"]["ko_tok"]["user_dictionary"],
+            "dict.txt"
+        );
+        apply_index_template_options(&mut body, Some(""), "5s").unwrap();
+        assert!(body["settings"]["analysis"]["tokenizer"]["ko_tok"]
+            .get("user_dictionary")
+            .is_none());
+
+        // settings.index 가 없거나 객체가 아니면 refresh_interval 침묵 미적용을 막는다.
+        for bad in [
+            json!({"settings": {}}),
+            json!({"settings": {"index": "30s"}}),
+            json!({}),
+            json!([]),
+        ] {
+            let mut bad = bad;
+            assert!(
+                apply_index_template_options(&mut bad, None, "5s").is_err(),
+                "settings.index 없는 템플릿을 통과시킴: {bad}"
+            );
+        }
+
+        // 사용자 사전을 지정했는데 ko_tok 이 없으면 침묵 무시하지 않는다.
+        let mut no_tok = json!({"settings": {"index": {}}});
+        assert!(apply_index_template_options(&mut no_tok, Some("dict.txt"), "5s").is_err());
+        assert!(apply_index_template_options(&mut no_tok, Some(""), "5s").is_err());
+        // 지정이 없으면 ko_tok 이 없어도 된다.
+        apply_index_template_options(&mut no_tok, None, "5s").unwrap();
+
+        // 기본 템플릿은 두 검사를 모두 통과한다.
+        let loaded = load_index_template(Some("dict.txt"), "7s", None).unwrap();
+        assert_eq!(loaded["settings"]["index"]["refresh_interval"], "7s");
+        assert_eq!(
+            loaded["settings"]["analysis"]["tokenizer"]["ko_tok"]["user_dictionary"],
+            "dict.txt"
+        );
+    }
+
+    #[test]
+    fn create_index_rejects_invalid_index_names_before_any_request() {
+        // 이름 검사가 요청보다 먼저라 서버 없이도 오류여야 한다.
+        let es = EsClient::new("http://127.0.0.1:9", 1).unwrap();
+        for bad in ["", "Articles_V1", "a,b", "a*", "_all", "-a", "a b"] {
+            assert!(
+                es.create_index(bad, None, "30s").is_err(),
+                "색인 이름 {bad:?} 를 받아들임"
+            );
+        }
+    }
+
+    #[test]
+    fn daterange_rejects_invalid_and_reversed_bounds() {
+        // 상한 infinity 는 빈 경계와 같은 뜻으로 상한 칸을 뺀다.
+        assert_eq!(
+            pg_daterange_to_es("[2025-01-01,infinity]").unwrap(),
+            json!({"gte": "2025-01-01"})
+        );
+        assert_eq!(
+            pg_daterange_to_es("[2025-01-01,infinity)").unwrap(),
+            json!({"gte": "2025-01-01"})
+        );
+        // 공백이 있어도 경계 날짜만 정규화해 내보낸다.
+        assert_eq!(
+            pg_daterange_to_es("[ 2025-01-01 , 2026-01-01 )").unwrap(),
+            json!({"gte": "2025-01-01", "lt": "2026-01-01"})
+        );
+        // 하루짜리 닫힌 구간과 윤년 2월 29일은 정상이다.
+        assert_eq!(
+            pg_daterange_to_es("[2024-02-29,2024-02-29]").unwrap(),
+            json!({"gte": "2024-02-29", "lte": "2024-02-29"})
+        );
+        for bad in [
+            "[-infinity,2026-01-01)",
+            "[,2026-01-01)",
+            "[infinity,2026-01-01)",
+            "[2025-01-01,-infinity)",
+            "[2025-02-29,)",
+            "[2025-13-01,)",
+            "[2025-00-10,)",
+            "[2025-01-32,)",
+            "[2025/01/01,)",
+            "[0000-01-01,)",
+            "[2026-01-01,2025-01-01]",
+            "[2025-01-01,2025-01-01)",
+            "(2025-01-01,2025-01-02)",
+            "(2025-01-01,2025-01-01]",
+        ] {
+            assert!(pg_daterange_to_es(bad).is_err(), "구간 {bad} 를 받아들임");
+        }
+    }
+
+    #[test]
+    fn article_doc_rejects_missing_or_non_integer_identity_fields() {
+        article_row_to_es_doc(&base_row(), 1).expect("정상 문서를 거부함");
+        for (field, value) in [
+            ("jo", json!("1")),
+            ("jo", Value::Null),
+            ("jo_br", json!(1.5)),
+            ("ord", json!(-1)),
+            ("title", json!(3)),
+            ("title", Value::Null),
+            ("text", json!(["본문"])),
+            ("valid", json!(20250101)),
+            ("body", json!("{깨진 JSON")),
+            ("body", json!([1, 2])),
+            ("body", Value::Null),
+        ] {
+            let mut row = base_row();
+            row[field] = value;
+            assert!(
+                article_row_to_es_doc(&row, 1).is_err(),
+                "{field} 이상값을 통과시킴"
+            );
+        }
+        for field in ["jo", "jo_br", "ord", "title", "text", "body", "valid"] {
+            let mut row = base_row();
+            row.as_object_mut().unwrap().remove(field);
+            assert!(
+                article_row_to_es_doc(&row, 1).is_err(),
+                "{field} 없는 문서를 통과시킴"
+            );
+        }
+        // 본문이 문자열 JSON 이면 파싱해 쓴다.
+        let mut row = base_row();
+        row["body"] = json!("{\"paras\": [{\"no\": 1, \"items\": []}]}");
+        let (_id, doc) = article_row_to_es_doc(&row, 1).unwrap();
+        assert_eq!(doc["paras"], json!([1]));
+    }
+
+    #[test]
+    fn extract_excludes_invalid_item_codes_and_prefixes_para_zero() {
+        let body = json!({
+            "paras": [
+                {"no": 0, "items": [
+                    {"no": 1000, "subs": [{"no": 1}, {"no": 0}, {"no": "2"}]},
+                    {"no": 0},
+                    {"no": -1000},
+                    {"no": 500},
+                    {"no": "2000"},
+                    {"subs": []}
+                ]},
+                {"no": 2, "items": [{"no": 2001, "subs": []}]}
+            ]
+        });
+        let (paras, items) = extract_paras_and_items(&body).unwrap();
+        assert_eq!(paras, vec![2]);
+        assert_eq!(items, vec!["0.1", "0.1.가", "2.2의1"]);
+
+        // 항 번호가 없거나 비정수·음수면 항 0으로 접지 않고 오류다.
+        for bad_para in [json!({"items": []}), json!({"no": "1"}), json!({"no": -1})] {
+            let body = json!({"paras": [bad_para]});
+            assert!(extract_paras_and_items(&body).is_err());
+        }
+        // paras 가 배열이 아니면 빈 목록으로 접지 않는다.
+        assert!(extract_paras_and_items(&json!({"paras": {}})).is_err());
+        assert!(extract_paras_and_items(&json!([])).is_err());
+    }
+
+    #[test]
+    fn es_response_shape_checks_reject_silent_defaults() {
+        // 벌크: errors 칸이 없거나 비JSON 이면 성공으로 보지 않는다.
+        check_bulk_response(200, &json!({"errors": false})).unwrap();
+        assert!(check_bulk_response(200, &json!({})).is_err());
+        assert!(check_bulk_response(200, &Value::String("not json".into())).is_err());
+        assert!(check_bulk_response(200, &Value::Null).is_err());
+        assert!(check_bulk_response(200, &json!({"errors": true})).is_err());
+        assert!(check_bulk_response(500, &json!({"errors": false})).is_err());
+
+        // _delete_by_query: 빈 객체와 필수 칸 누락은 오류다.
+        let ok = json!({"deleted": 3, "failures": [], "version_conflicts": 0, "timed_out": false});
+        assert_eq!(parse_delete_by_query_response(200, &ok, "M1").unwrap(), 3);
+        assert!(parse_delete_by_query_response(200, &json!({}), "M1").is_err());
+        for field in ["deleted", "failures", "version_conflicts", "timed_out"] {
+            let mut bad = ok.clone();
+            bad.as_object_mut().unwrap().remove(field);
+            assert!(
+                parse_delete_by_query_response(200, &bad, "M1").is_err(),
+                "{field} 없는 delete_by_query 응답을 통과시킴"
+            );
+        }
+        let conflict =
+            json!({"deleted": 0, "failures": [], "version_conflicts": 1, "timed_out": false});
+        assert!(parse_delete_by_query_response(200, &conflict, "M1").is_err());
+
+        // count: 칸이 없거나 비정수·음수면 0으로 접지 않는다.
+        assert_eq!(
+            parse_count_response(200, &json!({"count": 3}), "idx").unwrap(),
+            3
+        );
+        assert!(parse_count_response(200, &json!({}), "idx").is_err());
+        assert!(parse_count_response(200, &json!({"count": "3"}), "idx").is_err());
+        assert!(parse_count_response(200, &json!({"count": -1}), "idx").is_err());
+        assert!(parse_count_response(404, &json!({"count": 0}), "idx").is_err());
+
+        // 별칭 조회: 비객체는 옛 대상 없음으로 접지 않고, 404 만 빈 목록이다.
+        let targets = json!({
+            "articles_v2": {"aliases": {"articles": {}}},
+            "articles_v1": {"aliases": {"articles": {}}}
+        });
+        assert_eq!(
+            parse_alias_targets(200, &targets, "articles").unwrap(),
+            vec!["articles_v1", "articles_v2"]
+        );
+        assert!(parse_alias_targets(200, &json!([]), "articles").is_err());
+        assert!(parse_alias_targets(200, &Value::String("oops".into()), "articles").is_err());
+        assert!(parse_alias_targets(200, &json!({"error": "x"}), "articles").is_err());
+        assert_eq!(
+            parse_alias_targets(404, &Value::Null, "articles").unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(parse_alias_targets(500, &json!({}), "articles").is_err());
+
+        // index_exists: 404 만 없음이다.
+        assert!(parse_index_exists(200, &Value::Null, "idx").unwrap());
+        assert!(!parse_index_exists(404, &Value::Null, "idx").unwrap());
+        assert!(parse_index_exists(401, &json!({"error": "no"}), "idx").is_err());
+        assert!(parse_index_exists(500, &Value::Null, "idx").is_err());
+
+        // 색인 생성: acknowledged 가 없거나 false 면 완료가 아니다.
+        check_create_index_response(200, &json!({"acknowledged": true}), "idx").unwrap();
+        check_create_index_response(201, &json!({"acknowledged": true}), "idx").unwrap();
+        assert!(check_create_index_response(200, &json!({"acknowledged": false}), "idx").is_err());
+        assert!(check_create_index_response(200, &json!({}), "idx").is_err());
+        assert!(check_create_index_response(
+            200,
+            &json!({"acknowledged": true, "shards_acknowledged": false}),
+            "idx"
+        )
+        .is_err());
+
+        // refresh: 샤드 실패와 _shards 누락을 확인한다.
+        check_refresh_response(200, &json!({"_shards": {"failed": 0}}), "idx").unwrap();
+        assert!(check_refresh_response(200, &json!({"_shards": {"failed": 1}}), "idx").is_err());
+        assert!(check_refresh_response(200, &json!({}), "idx").is_err());
+        assert!(check_refresh_response(200, &Value::Null, "idx").is_err());
+    }
+
+    #[test]
+    fn alias_switch_drop_error_distinguishes_completed_switch() {
+        let msg = alias_switch_drop_error(
+            "articles",
+            "articles_v2",
+            &["articles_v0".to_string()],
+            &[("articles_v1".to_string(), "HTTP 500".to_string())],
+        );
+        assert!(msg.contains("별칭 전환은 완료"), "{msg}");
+        assert!(msg.contains("articles_v1"), "{msg}");
+        assert!(msg.contains("articles_v0"), "{msg}");
+        assert!(msg.contains("수동으로 삭제"), "{msg}");
     }
 }

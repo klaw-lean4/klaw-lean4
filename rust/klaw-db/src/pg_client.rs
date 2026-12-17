@@ -1,9 +1,21 @@
 //! PostgreSQL 연결 추상화 (`db/pg_client.py` Rust 포팅, #147, #366).
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+/// psql 한 번 실행의 기본 시간 상한(초). 큰 적재 스크립트도 수용하되
+/// 무한 대기는 막는다. `KLAW_PSQL_TIMEOUT_SECS` 로 조정하고, `0` 이면 끈다.
+const DEFAULT_PSQL_TIMEOUT_SECS: u64 = 3600;
+const PSQL_TIMEOUT_ENV: &str = "KLAW_PSQL_TIMEOUT_SECS";
+/// `query_scalar` 가 서브쿼리 열 별칭으로 강제하는 단일 열 이름.
+const SCALAR_COLUMN: &str = "klaw_scalar";
+/// 자식 종료 뒤 파이프 수집에 주는 유예. 손자 프로세스가 파이프를 붙잡고
+/// 있어도 수집 단계에서 무한 대기하지 않게 한다.
+const COLLECT_GRACE: Duration = Duration::from_secs(1);
 
 pub fn sql_quote_str(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
@@ -18,58 +30,169 @@ pub fn sql_array_text(items: &[String]) -> String {
     format!("ARRAY[{}]::text[]", inner.join(", "))
 }
 
-fn split_shell_words(cmd: &str) -> Vec<String> {
-    let mut out = Vec::new();
+/// `--psql-cmd` 를 셸 단어 규칙으로 나눈다. 변수·글로브·명령 치환 같은
+/// 셸 확장은 하지 않는다.
+///
+/// - 빈 따옴표 인자(`''`, `""`)도 인자로 보존한다.
+/// - 닫히지 않은 따옴표와 끝에 홀로 남은 역슬래시는 오류다.
+/// - 따옴표 밖 역슬래시는 다음 문자를 그대로 인자에 넣는다(공백·따옴표
+///   포함). 역슬래시 뒤 개행은 줄 이음으로 사라진다.
+/// - 작은따옴표 안에서는 역슬래시도 글자 그대로다.
+/// - 큰따옴표 안에서는 `$`, 백틱, `"`, `\`, 개행 앞의 역슬래시만
+///   이스케이프로 동작하고, 그 밖에서는 역슬래시를 그대로 남긴다.
+/// - 공백뿐이거나 비어 있어 인자가 하나도 없으면 오류다. 빈 argv 를
+///   만들어 뒤 단계에서야 실패하게 두지 않는다.
+fn split_shell_words(cmd: &str) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
     let mut cur = String::new();
+    let mut has_token = false;
     let mut quote: Option<char> = None;
-    for c in cmd.chars() {
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
         match quote {
-            Some(q) if c == q => quote = None,
-            Some(_) => cur.push(c),
-            None if c == '\'' || c == '"' => quote = Some(c),
-            None if c.is_whitespace() => {
-                if !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(c);
                 }
             }
-            None => cur.push(c),
+            Some(_) => match c {
+                // 큰따옴표 안.
+                '"' => quote = None,
+                '\\' => match chars.peek() {
+                    Some(&next) if matches!(next, '$' | '`' | '"' | '\\') => {
+                        cur.push(next);
+                        chars.next();
+                    }
+                    Some(&'\n') => {
+                        chars.next();
+                    }
+                    _ => cur.push('\\'),
+                },
+                _ => cur.push(c),
+            },
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    has_token = true;
+                }
+                '\\' => match chars.next() {
+                    Some('\n') => {}
+                    Some(next) => {
+                        has_token = true;
+                        cur.push(next);
+                    }
+                    None => bail!("psql 명령 끝의 역슬래시 뒤에 문자가 없습니다"),
+                },
+                c if c.is_whitespace() => {
+                    if has_token {
+                        out.push(std::mem::take(&mut cur));
+                        has_token = false;
+                    }
+                }
+                _ => {
+                    has_token = true;
+                    cur.push(c);
+                }
+            },
         }
     }
-    if !cur.is_empty() {
+    if let Some(q) = quote {
+        bail!("psql 명령의 따옴표({q})가 닫히지 않았습니다");
+    }
+    if has_token {
         out.push(cur);
     }
-    out
+    if out.is_empty() {
+        bail!("psql 명령이 비어 있습니다");
+    }
+    Ok(out)
+}
+
+/// 환경 변수 값에서 psql 시간 상한을 해석한다. 없거나 비어 있으면 기본값,
+/// `0` 이면 상한 없음, 숫자가 아니면 명시 오류다.
+fn parse_psql_timeout(value: Option<&str>) -> Result<Option<Duration>> {
+    let Some(raw) = value else {
+        return Ok(Some(Duration::from_secs(DEFAULT_PSQL_TIMEOUT_SECS)));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Some(Duration::from_secs(DEFAULT_PSQL_TIMEOUT_SECS)));
+    }
+    let secs: u64 = trimmed
+        .parse()
+        .map_err(|_| anyhow!("{PSQL_TIMEOUT_ENV} 값이 초 단위 정수가 아닙니다: {raw:?}"))?;
+    if secs == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(Duration::from_secs(secs)))
+    }
+}
+
+fn psql_timeout() -> Result<Option<Duration>> {
+    match std::env::var_os(PSQL_TIMEOUT_ENV) {
+        None => parse_psql_timeout(None),
+        Some(value) => match value.to_str() {
+            Some(s) => parse_psql_timeout(Some(s)),
+            None => bail!("{PSQL_TIMEOUT_ENV} 값이 UTF-8이 아닙니다"),
+        },
+    }
 }
 
 pub struct PgClient {
     argv: Vec<String>,
     display_cmd: String,
+    /// `--psql-cmd` 해석 실패를 첫 실행 시점의 오류로 미뤄 둔 것.
+    /// `new` 가 실패를 돌려줄 수 없는 기존 호출 계약 때문이다.
+    config_error: Option<String>,
 }
 
 impl PgClient {
     pub fn new(dsn: &str, psql_cmd: &str) -> Self {
         if !psql_cmd.is_empty() {
-            let argv = split_shell_words(psql_cmd);
-            Self {
-                argv,
-                display_cmd: psql_cmd.to_string(),
+            match split_shell_words(psql_cmd) {
+                Ok(argv) => Self {
+                    argv,
+                    display_cmd: psql_cmd.to_string(),
+                    config_error: None,
+                },
+                Err(e) => Self {
+                    argv: Vec::new(),
+                    display_cmd: psql_cmd.to_string(),
+                    config_error: Some(format!("--psql-cmd 해석 실패: {e}")),
+                },
             }
         } else if !dsn.is_empty() {
             // DSN은 셸 단어 분할을 거치지 않고 직접 인자로 전달해 작은따옴표/공백 손상을 막는다 (#536).
             Self {
                 argv: vec!["psql".to_string(), dsn.to_string()],
                 display_cmd: "psql <dsn>".to_string(),
+                config_error: None,
             }
         } else {
             Self {
                 argv: vec!["psql".to_string()],
                 display_cmd: "psql".to_string(),
+                config_error: None,
             }
         }
     }
 
     fn run_psql(&self, sql: &str, tuples_only: bool) -> Result<String> {
-        if self.argv.is_empty() {
+        self.run_psql_with_timeout(sql, tuples_only, psql_timeout()?)
+    }
+
+    fn run_psql_with_timeout(
+        &self,
+        sql: &str,
+        tuples_only: bool,
+        timeout: Option<Duration>,
+    ) -> Result<String> {
+        if let Some(err) = &self.config_error {
+            bail!("{err}");
+        }
+        if self.argv.is_empty() || self.argv[0].is_empty() {
             bail!("psql 명령이 비어 있습니다");
         }
         let mut cmd = Command::new(&self.argv[0]);
@@ -84,19 +207,92 @@ impl PgClient {
             .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("psql 실행 실패: {}", self.display_cmd))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(sql.as_bytes())?;
+
+        // stdin 쓰기와 stdout/stderr 읽기를 각각 스레드로 분리한다. 한쪽
+        // 파이프가 차서 막히는 교착을 피하고, psql 이 일찍 종료해 stdin
+        // 쓰기가 실패해도 원래 종료 사유를 먼저 보고하기 위해서다.
+        let (stdin_tx, stdin_rx) = mpsc::channel::<Result<(), String>>();
+        match child.stdin.take() {
+            Some(mut stdin) => {
+                let bytes = sql.as_bytes().to_vec();
+                std::thread::spawn(move || {
+                    let result = stdin
+                        .write_all(&bytes)
+                        .and_then(|()| stdin.flush())
+                        .map_err(|e| e.to_string());
+                    let _ = stdin_tx.send(result);
+                });
+            }
+            None => {
+                let _ = stdin_tx.send(Ok(()));
+            }
         }
-        let out = child.wait_with_output()?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            bail!(
-                "psql 실행 실패 (rc={:?}): {}",
-                out.status.code(),
-                err.trim()
-            );
+        let stdout_rx = spawn_reader(child.stdout.take());
+        let stderr_rx = spawn_reader(child.stderr.take());
+
+        let deadline = timeout.and_then(|limit| Instant::now().checked_add(limit));
+        let status = loop {
+            match child.try_wait().context("psql 종료 대기 실패")? {
+                Some(status) => break status,
+                None => {
+                    if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        // stderr 는 짧은 유예 안에 닿는 만큼만 붙인다. 수집
+                        // 스레드는 손자 프로세스가 파이프를 붙잡으면 분리된
+                        // 채 남을 수 있으나, 이 실행은 상한에서 끝난다.
+                        let note = match stderr_rx.recv_timeout(COLLECT_GRACE) {
+                            Ok(Ok(bytes)) => match String::from_utf8(bytes) {
+                                Ok(text) if !text.trim().is_empty() => {
+                                    format!(": {}", text.trim())
+                                }
+                                Ok(_) => String::new(),
+                                Err(e) => format!(
+                                    ": [stderr {}바이트가 UTF-8이 아님]",
+                                    e.as_bytes().len()
+                                ),
+                            },
+                            _ => String::new(),
+                        };
+                        bail!(
+                            "psql 실행 시간 상한 초과 ({}초, {PSQL_TIMEOUT_ENV} 로 조정 가능){note}",
+                            timeout.map(|limit| limit.as_secs()).unwrap_or(0)
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
+
+        let collect_deadline =
+            deadline.map(|limit| limit.checked_add(COLLECT_GRACE).unwrap_or(limit));
+        let mut read_errors: Vec<String> = Vec::new();
+        let stdout = collect_output(&stdout_rx, collect_deadline, "stdout", &mut read_errors);
+        let stderr = collect_output(&stderr_rx, collect_deadline, "stderr", &mut read_errors);
+        let stdin_error = match recv_until(&stdin_rx, collect_deadline) {
+            Ok(result) => result.err(),
+            Err(e) => Some(format!("stdin 쓰기 결과 수집 실패: {e}")),
+        };
+        let read_error = if read_errors.is_empty() {
+            None
+        } else {
+            Some(read_errors.join("; "))
+        };
+
+        let (output, warning) = interpret_psql_output(PsqlOutput {
+            success: status.success(),
+            code: status.code(),
+            stdout,
+            stderr,
+            stdin_error,
+            read_error,
+        })?;
+        if let Some(warning) = warning {
+            // 성공해도 stderr 경고(NOTICE/WARNING 등)를 버리지 않는다.
+            // 반환 계약이 문자열 하나뿐이라 경고는 표준 오류로 드러낸다.
+            eprintln!("[psql stderr] {warning}");
         }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(output)
     }
 
     pub fn execute_script(&self, sql: &str) -> Result<()> {
@@ -111,29 +307,207 @@ impl PgClient {
     }
 
     pub fn query_json(&self, sql: &str) -> Result<Vec<Value>> {
-        let trimmed = sql.trim_end().trim_end_matches(';');
-        let wrapped = format!(
-            "SELECT COALESCE(json_agg(t), '[]'::json)::text FROM ({trimmed}) t;"
-        );
+        let wrapped = wrap_query_json(sql)?;
         let out = self.run_psql(&wrapped, true)?;
-        let s = out.trim();
-        if s.is_empty() {
-            return Ok(Vec::new());
-        }
-        let v: Value = serde_json::from_str(s)?;
-        Ok(v.as_array().cloned().unwrap_or_default())
+        parse_query_json_output(&out)
     }
 
+    /// 단일 열 질의의 첫 행 값을 돌려준다. 서브쿼리 열 별칭으로 열 이름을
+    /// 고정하므로 객체 값 순서에 기대지 않으며, 열이 둘 이상이면
+    /// PostgreSQL 이 별칭 개수 불일치로 명시 오류를 낸다.
     pub fn query_scalar(&self, sql: &str) -> Result<Option<Value>> {
-        let rows = self.query_json(sql)?;
-        let Some(first) = rows.into_iter().next() else {
-            return Ok(None);
-        };
-        let Some(obj) = first.as_object() else {
-            return Ok(Some(first));
-        };
-        Ok(obj.values().next().cloned())
+        let wrapped = wrap_query_scalar(sql)?;
+        let out = self.run_psql(&wrapped, true)?;
+        parse_query_scalar_output(&out)
     }
+}
+
+/// 파이프를 끝까지 읽는 스레드를 띄우고 결과를 채널로 받는다.
+fn spawn_reader<R: Read + Send + 'static>(reader: Option<R>) -> Receiver<Result<Vec<u8>, String>> {
+    let (tx, rx) = mpsc::channel();
+    match reader {
+        Some(mut reader) => {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let result = reader
+                    .read_to_end(&mut buf)
+                    .map(|_| buf)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(result);
+            });
+        }
+        None => {
+            let _ = tx.send(Ok(Vec::new()));
+        }
+    }
+    rx
+}
+
+fn recv_until<T>(rx: &Receiver<T>, deadline: Option<Instant>) -> Result<T, String> {
+    match deadline {
+        None => rx.recv().map_err(|e| e.to_string()),
+        Some(limit) => {
+            let remain = limit.saturating_duration_since(Instant::now());
+            rx.recv_timeout(remain).map_err(|e| e.to_string())
+        }
+    }
+}
+
+fn collect_output(
+    rx: &Receiver<Result<Vec<u8>, String>>,
+    deadline: Option<Instant>,
+    what: &str,
+    read_errors: &mut Vec<String>,
+) -> Vec<u8> {
+    match recv_until(rx, deadline) {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(e)) => {
+            read_errors.push(format!("{what} 읽기 실패: {e}"));
+            Vec::new()
+        }
+        Err(e) => {
+            read_errors.push(format!("{what} 수집 실패: {e}"));
+            Vec::new()
+        }
+    }
+}
+
+struct PsqlOutput {
+    success: bool,
+    code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stdin_error: Option<String>,
+    read_error: Option<String>,
+}
+
+/// psql 종료 결과를 해석한다. 성공 시 `(stdout, stderr 경고)` 를 돌려준다.
+///
+/// - 실패 시 종료 코드와 stderr 가 본 사유이고, stdin 쓰기·읽기 오류는
+///   뒤에 덧붙여 원래 사유를 가리지 않는다.
+/// - 성공했는데 stdin 쓰기가 실패했으면 SQL 이 온전히 닿지 않았을 수
+///   있어 오류다.
+/// - stdout/stderr 의 비UTF-8 바이트는 손실 변환하지 않고 오류로 드러낸다
+///   (실패 시에는 종료 사유에 그 사실만 덧붙인다).
+fn interpret_psql_output(out: PsqlOutput) -> Result<(String, Option<String>)> {
+    let stderr_len = out.stderr.len();
+    let stderr_text = String::from_utf8(out.stderr).ok();
+    let stderr_trimmed = stderr_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+
+    if !out.success {
+        let reason = match (stderr_trimmed, &stderr_text) {
+            (Some(text), _) => text.to_string(),
+            (None, Some(_)) => "(stderr 없음)".to_string(),
+            (None, None) => format!("[stderr {stderr_len}바이트가 UTF-8이 아님]"),
+        };
+        let mut message = format!("psql 실행 실패 (rc={:?}): {reason}", out.code);
+        if let Some(err) = &out.stdin_error {
+            message.push_str(&format!("; stdin 쓰기 오류: {err}"));
+        }
+        if let Some(err) = &out.read_error {
+            message.push_str(&format!("; 출력 수집 오류: {err}"));
+        }
+        bail!("{message}");
+    }
+
+    if let Some(err) = &out.stdin_error {
+        let mut message = format!(
+            "psql은 성공으로 종료했지만 stdin 쓰기가 실패해 SQL이 온전히 전달되지 않았을 수 있습니다: {err}"
+        );
+        if let Some(text) = stderr_trimmed {
+            message.push_str(&format!("; stderr: {text}"));
+        }
+        bail!("{message}");
+    }
+    if let Some(err) = &out.read_error {
+        bail!("psql 출력 수집 실패: {err}");
+    }
+    let stdout = String::from_utf8(out.stdout).map_err(|e| {
+        anyhow!(
+            "psql stdout이 UTF-8이 아닙니다 ({}바이트)",
+            e.as_bytes().len()
+        )
+    })?;
+    if stderr_text.is_none() {
+        bail!("psql stderr가 UTF-8이 아닙니다 ({stderr_len}바이트)");
+    }
+    Ok((stdout, stderr_trimmed.map(str::to_string)))
+}
+
+/// 감싸기 전에 말미 세미콜론을 걷어낸다.
+fn strip_trailing_semicolon(sql: &str) -> &str {
+    sql.trim_end().trim_end_matches(';').trim_end()
+}
+
+/// 질의를 `json_agg` 서브쿼리로 감싼다. 닫는 괄호 앞 개행이 있어 말미
+/// 줄 주석(`-- …`)이 감싼 SQL 의 닫는 부분을 먹지 않는다.
+fn wrap_subquery(sql: &str, alias: &str) -> Result<String> {
+    let inner = strip_trailing_semicolon(sql);
+    if inner.is_empty() {
+        bail!("빈 SQL 질의입니다");
+    }
+    Ok(format!(
+        "SELECT COALESCE(json_agg(t), '[]'::json)::text FROM (\n{inner}\n) AS t{alias};"
+    ))
+}
+
+fn wrap_query_json(sql: &str) -> Result<String> {
+    wrap_subquery(sql, "")
+}
+
+fn wrap_query_scalar(sql: &str) -> Result<String> {
+    wrap_subquery(sql, &format!("({SCALAR_COLUMN})"))
+}
+
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// `query_json` 출력을 해석한다. 빈 출력이나 배열이 아닌 JSON 은 빈
+/// 결과로 접지 않고 오류다. 빈 결과는 `[]` 로만 표현된다.
+fn parse_query_json_output(out: &str) -> Result<Vec<Value>> {
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        bail!("psql 출력이 비어 있습니다 (JSON 배열을 기대함)");
+    }
+    let value: Value = serde_json::from_str(trimmed).context("psql JSON 출력 해석 실패")?;
+    match value {
+        Value::Array(rows) => Ok(rows),
+        other => bail!("psql JSON 출력이 배열이 아닙니다: {}", json_kind(&other)),
+    }
+}
+
+fn parse_query_scalar_output(out: &str) -> Result<Option<Value>> {
+    let rows = parse_query_json_output(out)?;
+    let Some(first) = rows.into_iter().next() else {
+        return Ok(None);
+    };
+    let kind = json_kind(&first);
+    let Value::Object(obj) = first else {
+        bail!("psql 스칼라 질의 행이 객체가 아닙니다: {kind}");
+    };
+    if let Some(value) = obj.get(SCALAR_COLUMN) {
+        return Ok(Some(value.clone()));
+    }
+    // 별칭을 거치지 않은 단일 열 객체(기존 시험 대역·래퍼 출력)도 받는다.
+    // 열이 하나뿐이라 값 순서에 기대는 선택이 아니다.
+    if obj.len() == 1 {
+        return Ok(obj.values().next().cloned());
+    }
+    bail!(
+        "psql 스칼라 질의 행에 {SCALAR_COLUMN} 열이 없습니다 (열 {}개)",
+        obj.len()
+    )
 }
 
 #[cfg(test)]
@@ -148,5 +522,227 @@ mod tests {
             sql_array_text(&["law".into(), "ordin".into()]),
             "ARRAY['law', 'ordin']::text[]"
         );
+    }
+
+    #[test]
+    fn split_shell_words_preserves_empty_quoted_args() {
+        assert_eq!(
+            split_shell_words("psql '' \"\" x").unwrap(),
+            vec!["psql", "", "", "x"]
+        );
+        assert_eq!(split_shell_words("a''b").unwrap(), vec!["ab"]);
+        assert_eq!(
+            split_shell_words("psql 'host=a b' \"db name\"").unwrap(),
+            vec!["psql", "host=a b", "db name"]
+        );
+    }
+
+    #[test]
+    fn split_shell_words_rejects_unclosed_quote_and_empty_command() {
+        assert!(split_shell_words("psql 'abc").is_err());
+        assert!(split_shell_words("psql \"abc").is_err());
+        assert!(split_shell_words("").is_err());
+        assert!(split_shell_words("  \t\n ").is_err());
+        assert!(split_shell_words("psql abc\\").is_err());
+    }
+
+    #[test]
+    fn split_shell_words_backslash_rules() {
+        // 따옴표 밖: 다음 문자를 그대로 넣는다.
+        assert_eq!(
+            split_shell_words(r"psql a\ b \'x\' a\\b").unwrap(),
+            vec!["psql", "a b", "'x'", r"a\b"]
+        );
+        // 줄 이음은 사라지고 단어를 잇는다.
+        assert_eq!(
+            split_shell_words("psql a\\\nb").unwrap(),
+            vec!["psql", "ab"]
+        );
+        // 작은따옴표 안: 역슬래시도 글자 그대로다.
+        assert_eq!(
+            split_shell_words(r"psql 'a\b'").unwrap(),
+            vec!["psql", r"a\b"]
+        );
+        // 큰따옴표 안: 정해진 문자 앞에서만 이스케이프다.
+        assert_eq!(
+            split_shell_words(r#"psql "a\"b" "a\\b" "a\$b" "a\nb""#).unwrap(),
+            vec!["psql", "a\"b", r"a\b", "a$b", r"a\nb"]
+        );
+    }
+
+    #[test]
+    fn whitespace_only_psql_cmd_is_explicit_error() {
+        let pg = PgClient::new("", "   ");
+        let err = pg.execute_script("SELECT 1").unwrap_err().to_string();
+        assert!(err.contains("--psql-cmd"), "{err}");
+        assert!(err.contains("비어"), "{err}");
+        // 빈 따옴표만인 명령도 실행 단계에서 명시 오류다.
+        let pg = PgClient::new("", "''");
+        assert!(pg.execute_script("SELECT 1").is_err());
+    }
+
+    #[test]
+    fn wrap_keeps_trailing_line_comment_from_eating_closing() {
+        let wrapped = wrap_query_json("SELECT 1 -- 말미 주석").unwrap();
+        assert!(wrapped.contains("-- 말미 주석\n) AS t;"), "{wrapped}");
+        let wrapped = wrap_query_json("SELECT 1;").unwrap();
+        assert!(wrapped.contains("(\nSELECT 1\n) AS t;"), "{wrapped}");
+        assert!(wrap_query_json("  ; ").is_err());
+        let wrapped = wrap_query_scalar("SELECT count(*) FROM t").unwrap();
+        assert!(wrapped.contains(") AS t(klaw_scalar);"), "{wrapped}");
+    }
+
+    #[test]
+    fn parse_query_json_output_rejects_empty_and_non_array() {
+        assert_eq!(parse_query_json_output("[]").unwrap().len(), 0);
+        assert_eq!(parse_query_json_output("[{\"a\":1}]").unwrap().len(), 1);
+        assert!(parse_query_json_output("").is_err());
+        assert!(parse_query_json_output("  \n").is_err());
+        assert!(parse_query_json_output("{}").is_err());
+        assert!(parse_query_json_output("null").is_err());
+        assert!(parse_query_json_output("not json").is_err());
+    }
+
+    #[test]
+    fn parse_query_scalar_output_uses_column_name() {
+        assert_eq!(parse_query_scalar_output("[]").unwrap(), None);
+        assert_eq!(
+            parse_query_scalar_output("[{\"klaw_scalar\": 7}]").unwrap(),
+            Some(Value::from(7))
+        );
+        assert_eq!(
+            parse_query_scalar_output("[{\"klaw_scalar\": null}]").unwrap(),
+            Some(Value::Null)
+        );
+        // 단일 열 객체는 열 이름이 달라도 순서 선택이 없어 받는다.
+        assert_eq!(
+            parse_query_scalar_output("[{\"deleted\": 4}]").unwrap(),
+            Some(Value::from(4))
+        );
+        // 여러 열 객체에서 첫 값을 임의로 고르지 않는다.
+        assert!(parse_query_scalar_output("[{\"a\": 1, \"b\": 2}]").is_err());
+        assert!(parse_query_scalar_output("[{}]").is_err());
+        assert!(parse_query_scalar_output("[7]").is_err());
+        assert!(parse_query_scalar_output("").is_err());
+    }
+
+    #[test]
+    fn parse_psql_timeout_rules() {
+        assert_eq!(
+            parse_psql_timeout(None).unwrap(),
+            Some(Duration::from_secs(DEFAULT_PSQL_TIMEOUT_SECS))
+        );
+        assert_eq!(
+            parse_psql_timeout(Some("")).unwrap(),
+            Some(Duration::from_secs(DEFAULT_PSQL_TIMEOUT_SECS))
+        );
+        assert_eq!(
+            parse_psql_timeout(Some(" 30 ")).unwrap(),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(parse_psql_timeout(Some("0")).unwrap(), None);
+        assert!(parse_psql_timeout(Some("abc")).is_err());
+        assert!(parse_psql_timeout(Some("-1")).is_err());
+    }
+
+    fn output(
+        success: bool,
+        code: Option<i32>,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        stdin_error: Option<String>,
+    ) -> PsqlOutput {
+        PsqlOutput {
+            success,
+            code,
+            stdout,
+            stderr,
+            stdin_error,
+            read_error: None,
+        }
+    }
+
+    #[test]
+    fn interpret_success_surfaces_stderr_warning() {
+        let (stdout, warning) = interpret_psql_output(output(
+            true,
+            Some(0),
+            b"out\n".to_vec(),
+            b"WARNING: something\n".to_vec(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(stdout, "out\n");
+        assert_eq!(warning.as_deref(), Some("WARNING: something"));
+        let (_, warning) =
+            interpret_psql_output(output(true, Some(0), b"out".to_vec(), Vec::new(), None))
+                .unwrap();
+        assert_eq!(warning, None);
+    }
+
+    #[test]
+    fn interpret_rejects_non_utf8_without_lossy_conversion() {
+        assert!(
+            interpret_psql_output(output(true, Some(0), vec![0xff], Vec::new(), None)).is_err()
+        );
+        assert!(
+            interpret_psql_output(output(true, Some(0), b"out".to_vec(), vec![0xff], None))
+                .is_err()
+        );
+        let err = interpret_psql_output(output(false, Some(1), Vec::new(), vec![0xff], None))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("rc=Some(1)"), "{err}");
+        assert!(err.contains("UTF-8"), "{err}");
+        assert!(!err.contains('\u{fffd}'), "{err}");
+    }
+
+    #[test]
+    fn interpret_failure_keeps_original_reason_before_stdin_error() {
+        let err = interpret_psql_output(output(
+            false,
+            Some(3),
+            Vec::new(),
+            b"boom".to_vec(),
+            Some("Broken pipe".to_string()),
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("rc=Some(3)"), "{err}");
+        let reason_at = err.find("boom").unwrap();
+        let stdin_at = err.find("Broken pipe").unwrap();
+        assert!(reason_at < stdin_at, "{err}");
+        // 성공 종료 뒤 stdin 실패도 조용히 넘기지 않는다.
+        assert!(interpret_psql_output(output(
+            true,
+            Some(0),
+            b"out".to_vec(),
+            Vec::new(),
+            Some("Broken pipe".to_string()),
+        ))
+        .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn early_exit_stdin_error_does_not_mask_exit_reason() {
+        let pg = PgClient::new("", "sh -c 'echo boom >&2; exit 3'");
+        let big_sql = "x".repeat(1_000_000);
+        let err = pg.execute_script(&big_sql).unwrap_err().to_string();
+        assert!(err.contains("rc=Some(3)"), "{err}");
+        assert!(err.contains("boom"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn psql_timeout_kills_long_running_command() {
+        let pg = PgClient::new("", "sh -c 'sleep 5'");
+        let started = Instant::now();
+        let err = pg
+            .run_psql_with_timeout("SELECT 1", true, Some(Duration::from_millis(100)))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("시간 상한"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(4));
     }
 }
