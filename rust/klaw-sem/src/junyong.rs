@@ -674,29 +674,34 @@ pub fn propagate_reported(
                 f.flush().map_err(|e| e.to_string())?;
                 std::fs::rename(&tmp, &audit_path).map_err(|e| format!("{}: {e}", audit_path.display()))
             })();
-            if staged.is_err() {
-                let _ = std::fs::remove_file(&tmp);
+            if let Err(e) = staged {
+                return Err(match std::fs::remove_file(&tmp) {
+                    Ok(()) => e,
+                    Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => e,
+                    Err(e2) => format!("{e}; 임시 파일 {} 삭제 실패: {e2}", tmp.display()),
+                });
             }
-            staged?;
         } else if audit_path.exists() {
             std::fs::remove_file(&audit_path).map_err(|e| e.to_string())?;
         }
         Ok(())
     };
     if let Err(e) = write_all(&mut undo) {
+        // 롤백 실패를 삼키지 않는다: 부분 반영이 실제로 되돌려졌는지 오류에 함께 싣는다 (#760 리뷰)
+        let mut notes: Vec<String> = vec![];
         for (p, prev) in undo.iter().rev() {
-            match prev {
-                Some(len) => {
-                    if let Ok(f) = OpenOptions::new().write(true).open(p) {
-                        let _ = f.set_len(*len);
-                    }
-                }
-                None => {
-                    let _ = std::fs::remove_file(p);
-                }
+            let restored = match prev {
+                Some(len) => OpenOptions::new().write(true).open(p).and_then(|f| f.set_len(*len)),
+                None => std::fs::remove_file(p),
+            };
+            if let Err(e2) = restored {
+                notes.push(format!("{} 롤백 실패: {e2}", p.display()));
             }
         }
-        return Err(e);
+        if notes.is_empty() {
+            return Err(e);
+        }
+        return Err(format!("{e}; {}", notes.join("; ")));
     }
     report.moved = n_moved;
     Ok(report)

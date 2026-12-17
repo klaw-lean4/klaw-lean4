@@ -372,8 +372,44 @@ fn run_penalty(briefs: &[LawBrief], sem_dir: &Path, window: usize, rows_out: Opt
         }
         return Err(e);
     }
-    for (tmp, p) in &tmps {
-        std::fs::rename(tmp, p).map_err(|e| format!("{p}: {e}"))?;
+    // 교체 도중 실패하면 이미 바꾼 산출물을 옛 내용으로 되돌리고 남은 임시 파일을 지운다:
+    // 새 rows·옛 stats 조합과 임시 파일 잔류가 조용히 남지 않게 한다 (#760 리뷰).
+    let olds: Vec<Result<Option<Vec<u8>>, String>> = tmps
+        .iter()
+        .map(|(_, p)| match std::fs::read(p) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{p} 옛 내용 읽기 실패: {e}")),
+        })
+        .collect();
+    for (i, (tmp, p)) in tmps.iter().enumerate() {
+        if let Err(e) = std::fs::rename(tmp, p) {
+            let mut notes: Vec<String> = vec![];
+            for (tmp2, _) in &tmps[i..] {
+                if let Err(e2) = std::fs::remove_file(tmp2) {
+                    if e2.kind() != std::io::ErrorKind::NotFound {
+                        notes.push(format!("임시 파일 {} 삭제 실패: {e2}", tmp2.display()));
+                    }
+                }
+            }
+            for ((_, p2), old) in tmps[..i].iter().zip(&olds[..i]).rev() {
+                let restored = match old {
+                    Ok(Some(bytes)) => std::fs::write(p2, bytes),
+                    Ok(None) => std::fs::remove_file(p2),
+                    Err(msg) => {
+                        notes.push(format!("{msg} (롤백 불가)"));
+                        continue;
+                    }
+                };
+                if let Err(e2) = restored {
+                    notes.push(format!("{p2} 롤백 실패: {e2}"));
+                }
+            }
+            if notes.is_empty() {
+                return Err(format!("{p}: {e}"));
+            }
+            return Err(format!("{p}: {e}; {}", notes.join("; ")));
+        }
     }
     Ok((n, stats))
 }
@@ -444,8 +480,11 @@ fn hash_path_into(h: &mut Sha256, p: &str) -> Result<(), String> {
                 let m = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
                 if m.is_dir() {
                     stack.push(path);
-                } else {
+                } else if m.is_file() {
                     files.push(path);
+                } else {
+                    // FIFO·장치 파일은 fs::read가 막힐 수 있어 읽지 않고 오류로 돌린다 (#760 리뷰)
+                    return Err(format!("{}: 정규 파일이 아닙니다", path.display()));
                 }
             }
         }
@@ -455,9 +494,11 @@ fn hash_path_into(h: &mut Sha256, p: &str) -> Result<(), String> {
             let bytes = std::fs::read(&f).map_err(|e| format!("{}: {e}", f.display()))?;
             h.update(Sha256::digest(&bytes));
         }
-    } else {
+    } else if md.is_file() {
         let bytes = std::fs::read(p).map_err(|e| format!("{p}: {e}"))?;
         h.update(Sha256::digest(&bytes));
+    } else {
+        return Err(format!("{p}: 정규 파일이 아닙니다"));
     }
     Ok(())
 }

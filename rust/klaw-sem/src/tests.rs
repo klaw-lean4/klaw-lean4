@@ -393,3 +393,42 @@ fn issue_760_penalty_error_leaves_outputs_untouched() {
     assert_eq!(std::fs::read_to_string(&stats_out).unwrap(), "{\"옛\":1}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// #760 리뷰: 두 번째 rename이 실패하면 새 rows·옛 stats 조합과 임시 파일이 남았다.
+#[test]
+fn issue_760_penalty_second_rename_failure_rolls_back() {
+    let d = tmp_dir("penalty_rename_fail");
+    let sem = d.join("sem");
+    std::fs::create_dir_all(&sem).unwrap();
+    std::fs::write(sem.join("L1.jsonl"), "").unwrap();
+    let rows_out = d.join("penalty.jsonl");
+    let stats_out = d.join("penalty-stats.json");
+    std::fs::write(&rows_out, "옛 행\n").unwrap();
+    std::fs::create_dir_all(&stats_out).unwrap(); // rename 대상이 디렉터리라 두 번째 교체가 실패
+    let briefs = vec![LawBrief { id: "L1".into(), name: None, kind: None, context: false }];
+    let r = run_penalty(&briefs, &sem, 8, Some(&rows_out.to_string_lossy()), Some(&stats_out.to_string_lossy()));
+    assert!(r.is_err(), "디렉터리로의 rename은 오류여야 함");
+    assert_eq!(std::fs::read_to_string(&rows_out).unwrap(), "옛 행\n", "먼저 바꾼 rows는 옛 내용으로 돌아와야 함");
+    let leftovers: Vec<_> = std::fs::read_dir(&d).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains(".tmp-")).collect();
+    assert!(leftovers.is_empty(), "임시 파일이 남으면 안 됨: {leftovers:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// #760 리뷰: hash_path_into가 FIFO를 fs::read로 읽어 막힐 수 있었다.
+#[test]
+fn issue_760_option_signature_rejects_fifo() {
+    let d = tmp_dir("sig_fifo");
+    let model = d.join("model");
+    std::fs::create_dir_all(&model).unwrap();
+    let fifo = model.join("pipe");
+    let ok = std::process::Command::new("mkfifo").arg(&fifo).status().map(|s| s.success()).unwrap_or(false);
+    assert!(ok, "mkfifo 실행 실패");
+    let o = opts(
+        &args(&["--laws", "a", "--out", "o", "--version", "v", "--kiwi-model", &model.to_string_lossy()]),
+        run_spec(),
+    )
+    .unwrap();
+    let r = rec_opt_sig(&o, "v");
+    assert!(r.is_err(), "FIFO는 서명 오류여야 함: {r:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
