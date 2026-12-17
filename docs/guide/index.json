@@ -401,8 +401,8 @@
     },
     {
       "basis_commit": {
-        "en": "624477f93a0c",
-        "ko": "624477f93a0c"
+        "en": "d1bdcaf",
+        "ko": "d1bdcaf"
       },
       "files": {
         "en": "docs/guide/en/08-sentence-layer.md",
@@ -453,8 +453,8 @@
         "ko": "문장을 읽는 법"
       },
       "updated": {
-        "en": "2026-12-15",
-        "ko": "2026-12-15"
+        "en": "2026-12-17",
+        "ko": "2026-12-17"
       }
     },
     {
@@ -691,8 +691,8 @@
     },
     {
       "basis_commit": {
-        "en": "624477f93a0c",
-        "ko": "624477f93a0c"
+        "en": "d1bdcaf",
+        "ko": "d1bdcaf"
       },
       "files": {
         "en": "docs/guide/en/13-grades-and-outputs.md",
@@ -733,8 +733,8 @@
         "ko": "등급과 출력 파일 읽는 법"
       },
       "updated": {
-        "en": "2026-12-15",
-        "ko": "2026-12-15"
+        "en": "2026-12-17",
+        "ko": "2026-12-17"
       }
     },
     {
@@ -892,8 +892,8 @@
     },
     {
       "basis_commit": {
-        "en": "624477f93a0c",
-        "ko": "624477f93a0c"
+        "en": "d1bdcaf",
+        "ko": "d1bdcaf"
       },
       "files": {
         "en": "docs/guide/en/17-quickstart-and-ops.md",
@@ -937,8 +937,8 @@
         "ko": "직접 실행해 보기"
       },
       "updated": {
-        "en": "2026-12-15",
-        "ko": "2026-12-15"
+        "en": "2026-12-17",
+        "ko": "2026-12-17"
       }
     },
     {

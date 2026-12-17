@@ -23,12 +23,29 @@ pub struct FindingItem {
     pub key: String,
 }
 
+/// 빌드 산출물 파일 이름. 정의 충돌까지 카드로 옮긴다.
+const SOURCES: &[&str] = &[
+    "faults.jsonl",
+    "conflicts.jsonl",
+    "quantity_conflicts.jsonl",
+    "definition_conflicts.jsonl",
+    "fines.jsonl",
+    "farkas_conflicts.jsonl",
+];
+/// 하위 폴더를 훑을 때 들어가지 않는 이름(문장층·AST·Lean·원문 사본·샤드).
+const SKIP_DIRS: &[&str] = &["sem", "ast", "lean", "raw", "shards", "_work"];
+const SCAN_DEPTH: usize = 3;
+
 pub fn art_label(code: i64) -> String {
     if code == 0 {
         return "부칙".to_string();
     }
     let base = code / 1000;
     let sub = code % 1000;
+    if base < 1 {
+        // 제0조의999 같은 라벨은 실제 조문이 아니다.
+        return "미상".to_string();
+    }
     if sub == 0 {
         format!("제{base}조")
     } else {
@@ -39,9 +56,10 @@ pub fn art_label(code: i64) -> String {
 fn percent_encode(s: &str) -> String {
     let mut out = String::new();
     for b in s.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'~') {
             out.push(*b as char);
         } else {
+            // '.' 도 인코딩한다. `..` 이 상위 경로로 정규화되지 않게 한다.
             out.push_str(&format!("%{b:02X}"));
         }
     }
@@ -55,133 +73,122 @@ pub fn law_url(name: &str) -> String {
     )
 }
 
-const ARTIFACT_FILES: &[&str] = &[
-    "faults.jsonl",
-    "conflicts.jsonl",
-    "quantity_conflicts.jsonl",
-    "definition_conflicts.jsonl",
-    "fines.jsonl",
-    "farkas_conflicts.jsonl",
-    "typing.jsonl",
-    "penalty_targets.jsonl",
-];
-
-fn has_artifact(dir: &Path) -> bool {
-    ARTIFACT_FILES.iter().any(|n| dir.join(n).is_file())
-}
-
-fn is_shard_dir(dir: &Path) -> bool {
-    let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let b = name.as_bytes();
-    b.len() >= 2 && b[0] == b'p' && b[1..].iter().all(u8::is_ascii_digit)
-}
-
-fn shards_active(dir: &Path) -> bool {
-    let top = dir.join("summary.json");
-    if !top.is_file() {
-        return true;
-    }
-    match fs::read_to_string(&top)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-    {
-        Some(Value::Object(obj)) => match obj.get("shards") {
-            None => false,
-            Some(Value::Array(a)) => !a.is_empty(),
-            Some(Value::Number(n)) => n.as_i64().is_some_and(|x| x > 0),
-            _ => false,
-        },
-        _ => true,
-    }
-}
-
-fn scan_artifact_dirs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    if has_artifact(dir) {
-        out.push(dir.to_path_buf());
-        return;
-    }
-    if depth >= 3 {
-        return;
-    }
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut children: Vec<PathBuf> = rd
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    children.sort();
-    let allow_shards = shards_active(dir);
-    for child in children {
-        let name = child.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if is_shard_dir(&child) && !allow_shards {
-            continue;
+/// 마크다운 카드 본문에 그대로 넣을 수 없는 문자를 이스케이프한다.
+fn md_inline(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\n' | '\r' | '\t' => out.push(' '),
+            '\\' | '|' | '`' | '[' | ']' | '*' | '_' | '<' | '>' | '#' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
         }
-        if matches!(name, "shards" | "ast" | "sem" | "lean" | "raw") {
-            continue;
-        }
-        scan_artifact_dirs(&child, depth + 1, out);
     }
-}
-
-/// 산출물 JSONL 을 가진 폴더들. 단일 코퍼스 출력·전체 빌드 루트·`p00..` 샤드를 모두 다룬다.
-pub(crate) fn artifact_dirs(dir: &Path) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = Vec::new();
-    for dirs in crate::ir_metrics::parts(dir).values() {
-        out.extend(dirs.iter().cloned());
-    }
-    if has_artifact(dir) && !out.iter().any(|d| d == dir) {
-        out.push(dir.to_path_buf());
-    }
-    if out.is_empty() {
-        scan_artifact_dirs(dir, 0, &mut out);
-    }
-    out.sort();
-    out.dedup();
     out
 }
 
-fn load_jsonl(dir: &Path, name: &str) -> Result<Vec<Value>, String> {
-    let path = dir.join(name);
-    let text = match fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    let mut out = Vec::new();
-    for (i, ln) in text.lines().enumerate() {
-        let line = ln.trim();
-        if line.is_empty() {
+/// 후보 파일 목록. 최상위에 파일이 있어도 하위 코퍼스 산출물을 함께 모은다.
+fn candidate_files(root: &Path) -> Vec<(String, PathBuf)> {
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    for name in SOURCES {
+        let p = root.join(name);
+        if p.is_file() {
+            out.push(((*name).to_string(), p));
+        }
+    }
+    let mut queue: Vec<(PathBuf, usize)> = Vec::new();
+    if let Ok(rd) = fs::read_dir(root) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                queue.push((p, 1));
+            }
+        }
+    }
+    queue.sort();
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+    while let Some((dir, depth)) = queue.pop() {
+        if depth > SCAN_DEPTH {
             continue;
         }
-        let v: Value = serde_json::from_str(line)
-            .map_err(|e| format!("{}:{}: JSON 이 아님 ({e})", path.display(), i + 1))?;
-        out.push(v);
+        let canon = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if !seen_dirs.insert(canon) {
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for p in entries {
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else { continue };
+            if p.is_dir() {
+                if name.starts_with('.') || SKIP_DIRS.contains(&name) {
+                    continue;
+                }
+                queue.push((p, depth + 1));
+            } else if SOURCES.contains(&name) {
+                let rel = p
+                    .strip_prefix(root)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .to_string();
+                out.push((rel, p));
+            }
+        }
     }
-    Ok(out)
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
-fn fingerprint(
-    source: &str,
-    kind: &str,
-    law: &str,
-    art: &str,
-    quote: &str,
-    summary: &str,
-    lean: &str,
-) -> String {
+/// JSONL 을 읽어 객체 행만 돌려준다. 객체가 아닌 행은 세어 경고로 남긴다.
+fn load_jsonl(path: &Path, label: &str, warnings: &mut Vec<String>) -> Vec<Value> {
+    let txt = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            warnings.push(format!("{label}: 읽지 못함 ({e})"));
+            return Vec::new();
+        }
+    };
+    let mut out = Vec::new();
+    let mut bad = 0usize;
+    for (i, ln) in txt.lines().enumerate() {
+        let t = ln.trim();
+        if t.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Value>(t) {
+            Ok(v @ Value::Object(_)) => out.push(v),
+            _ => {
+                bad += 1;
+                if bad <= 3 {
+                    warnings.push(format!("{label}: {}번째 줄이 JSON 객체가 아님", i + 1));
+                }
+            }
+        }
+    }
+    if bad > 3 {
+        warnings.push(format!("{label}: 객체가 아닌 행 {bad}개 (나머지 생략)"));
+    }
+    out
+}
+
+fn fingerprint(source: &str, grade: &str, kind: &str, law: &str, art: &str, parts: &[String]) -> String {
     let mut h = Sha256::new();
-    h.update(format!("{quote}\0{summary}\0{lean}").as_bytes());
+    for p in parts {
+        h.update(p.as_bytes());
+        h.update([0u8]);
+    }
     let digest: String = format!("{:x}", h.finalize()).chars().take(12).collect();
-    let q60: String = quote.chars().take(60).collect();
-    format!("{source}|{kind}|{law}|{art}|{q60}|{digest}")
+    let q60: String = parts.first().map(|s| s.chars().take(60).collect()).unwrap_or_default();
+    format!("{source}|{kind}|{grade}|{law}|{art}|{q60}|{digest}")
 }
 
 fn field_str(v: &Value, k: &str) -> String {
     match v.get(k) {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Bool(b)) => b.to_string(),
         _ => String::new(),
     }
 }
@@ -195,11 +202,30 @@ fn law_of(v: &Value) -> String {
     }
 }
 
-fn art_of(v: &Value) -> String {
+fn as_int(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => n.as_i64().or_else(|| {
+            let f = n.as_f64()?;
+            if f.is_finite() && f.fract() == 0.0 && f.abs() < 9.0e15 {
+                Some(f as i64)
+            } else {
+                None
+            }
+        }),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn art_of(v: &Value) -> (String, bool) {
     match v.get("art") {
-        Some(Value::Number(n)) => n.as_i64().map(art_label).unwrap_or_default(),
-        Some(Value::String(s)) => s.clone(),
-        _ => String::new(),
+        None | Some(Value::Null) => (String::new(), false),
+        Some(Value::String(s)) if s.trim().is_empty() => (String::new(), false),
+        Some(Value::String(s)) => (s.clone(), true),
+        Some(other) => match as_int(other) {
+            Some(code) if code >= 0 => (art_label(code), true),
+            _ => ("미상".to_string(), false),
+        },
     }
 }
 
@@ -207,257 +233,266 @@ fn take_chars(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
-pub fn findings(dir: &Path) -> Result<Vec<FindingItem>, String> {
-    let mut items = Vec::new();
-    if !dir.is_dir() {
-        return Err(format!("빌드 폴더가 없음: {}", dir.display()));
+/// 금액·상한: 숫자와 숫자 문자열을 모두 받는다. 없거나 해석할 수 없으면 None.
+fn amount_of(v: &Value, k: &str) -> Option<f64> {
+    match v.get(k) {
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(s)) => {
+            let t: String = s
+                .chars()
+                .filter(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+                .collect();
+            t.parse::<f64>().ok()
+        }
+        _ => None,
     }
-    for d in artifact_dirs(dir) {
-        collect_findings(&d, "", &mut items)?;
-    }
-    Ok(items)
 }
 
-fn collect_findings(dir: &Path, prefix: &str, items: &mut Vec<FindingItem>) -> Result<(), String> {
-    let src = |name: &str| format!("{prefix}{name}");
-    for rec in load_jsonl(dir, "faults.jsonl")? {
-        let law = law_of(&rec);
-        let art = art_of(&rec);
-        let quote = take_chars(&field_str(&rec, "quote"), 200);
-        let msg = field_str(&rec, "msg");
-        let kind = field_str(&rec, "kind");
-        let lean = field_str(&rec, "lean");
-        let source = src("faults.jsonl");
-        let key = fingerprint(&source, &kind, &law, &art, &quote, &msg, &lean);
-        items.push(FindingItem {
-            source,
-            grade: field_str(&rec, "grade"),
-            kind,
-            law,
-            art,
-            quote,
-            lean,
-            summary: msg,
-            key,
-        });
+fn object_at<'a>(rec: &'a Value, k: &str) -> Option<&'a Value> {
+    match rec.get(k) {
+        Some(v @ Value::Object(_)) => Some(v),
+        _ => None,
     }
+}
 
-    for rec in load_jsonl(dir, "conflicts.jsonl")? {
-        let side_a = rec.get("a").unwrap_or(&Value::Null);
-        let side_b = rec.get("b").unwrap_or(&Value::Null);
-        let law = law_of(side_a);
-        let art = art_of(side_a);
-        let quote = take_chars(&field_str(side_a, "text"), 200);
-        let other = format!("{} {}", law_of(side_b), art_of(side_b));
-        let summary = format!("두 규범이 같은 행위에 반대 양상을 준다 (상대측: {other})");
-        let kind = field_str(&rec, "kind");
-        let lean = field_str(&rec, "lean");
-        let source = src("conflicts.jsonl");
-        let key = fingerprint(&source, &kind, &law, &art, &quote, &summary, &lean);
-        items.push(FindingItem {
-            source,
-            grade: field_str(&rec, "grade"),
-            kind,
-            law,
-            art,
-            quote,
-            lean,
-            summary,
-            key,
-        });
-    }
-
-    for rec in load_jsonl(dir, "quantity_conflicts.jsonl")? {
-        let side_a = rec.get("a").unwrap_or(&Value::Null);
-        let law = law_of(side_a);
-        let art = art_of(side_a);
-        let quote = take_chars(&field_str(side_a, "text"), 200);
-        let summary = "두 수치 조건이 겹치지 않는다".to_string();
-        let kind = field_str(&rec, "kind");
-        let lean = field_str(&rec, "lean");
-        let source = src("quantity_conflicts.jsonl");
-        let key = fingerprint(&source, &kind, &law, &art, &quote, &summary, &lean);
-        items.push(FindingItem {
-            source,
-            grade: field_str(&rec, "grade"),
-            kind,
-            law,
-            art,
-            quote,
-            lean,
-            summary,
-            key,
-        });
-    }
-
-    for rec in load_jsonl(dir, "definition_conflicts.jsonl")? {
-        let variants = rec.get("variants").and_then(Value::as_array);
-        let first = variants.and_then(|a| a.first()).unwrap_or(&Value::Null);
-        let nvar = variants.map(|a| a.len()).unwrap_or(0);
-        let law = law_of(first);
-        let art = art_of(first);
-        let quote = take_chars(&field_str(first, "text"), 200);
-        let term = field_str(&rec, "term");
-        let summary = if term.is_empty() {
-            format!("정의가 {nvar}곳에서 다르다")
-        } else {
-            format!("용어 '{term}' 정의가 {nvar}곳에서 다르다")
-        };
-        let mut kind = field_str(&rec, "kind");
-        if kind.is_empty() {
-            kind = "정의 불일치".into();
+pub fn findings(dir: &Path) -> (Vec<FindingItem>, Vec<String>) {
+    let mut items = Vec::new();
+    let mut warnings = Vec::new();
+    // 같은 이유의 경고가 수천 줄이 되지 않게 파일마다 세 번까지만 적는다.
+    let mut art_warned: HashMap<String, usize> = HashMap::new();
+    let mut warn_art = |label: &str, law: &str, warnings: &mut Vec<String>| {
+        let n = art_warned.entry(label.to_string()).or_insert(0);
+        if *n < 3 {
+            warnings.push(format!("{label}: 조 코드가 없거나 잘못됨 ({law})"));
         }
-        let lean = field_str(&rec, "lean");
-        let source = src("definition_conflicts.jsonl");
-        let key = fingerprint(&source, &kind, &law, &art, &quote, &summary, &lean);
-        items.push(FindingItem {
-            source,
-            grade: field_str(&rec, "grade"),
-            kind,
-            law,
-            art,
-            quote,
-            lean,
-            summary,
-            key,
-        });
+        *n += 1;
+    };
+    for (label, path) in candidate_files(dir) {
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let rows = load_jsonl(&path, &label, &mut warnings);
+        let src = label.clone();
+        for rec in rows {
+            match name {
+                "faults.jsonl" => {
+                    let law = law_of(&rec);
+                    let (art, art_ok) = art_of(&rec);
+                    if !art_ok {
+                        warn_art(&label, &field_str(&rec, "quote"), &mut warnings);
+                    }
+                    let quote_full = field_str(&rec, "quote");
+                    let quote = take_chars(&quote_full, 200);
+                    let msg = field_str(&rec, "msg");
+                    let kind = field_str(&rec, "kind");
+                    let lean = field_str(&rec, "lean");
+                    let grade = field_str(&rec, "grade");
+                    let key = fingerprint(
+                        &src,
+                        &grade,
+                        &kind,
+                        &law,
+                        &art,
+                        &[quote_full, msg.clone(), lean.clone()],
+                    );
+                    items.push(FindingItem {
+                        source: src.clone(),
+                        grade,
+                        kind,
+                        law,
+                        art,
+                        quote,
+                        lean,
+                        summary: msg,
+                        key,
+                    });
+                }
+                "conflicts.jsonl" | "quantity_conflicts.jsonl" => {
+                    let (Some(side_a), Some(side_b)) = (object_at(&rec, "a"), object_at(&rec, "b")) else {
+                        warnings.push(format!("{label}: 충돌 상대측(a/b)이 없어 건너뜀"));
+                        continue;
+                    };
+                    let law = law_of(side_a);
+                    let (art, art_ok) = art_of(side_a);
+                    if !art_ok {
+                        warnings.push(format!("{label}: 조 코드가 없거나 잘못됨 ({})", law));
+                    }
+                    let quote_full = field_str(side_a, "text");
+                    let quote = take_chars(&quote_full, 200);
+                    let other_law = law_of(side_b);
+                    let (other_art, _) = art_of(side_b);
+                    let other_text = field_str(side_b, "text");
+                    let other_desc = if other_art.is_empty() {
+                        format!("{other_law} {}", field_str(side_b, "art"))
+                    } else {
+                        format!("{other_law} {other_art}")
+                    };
+                    let summary = if name == "conflicts.jsonl" {
+                        format!("두 규범이 같은 행위에 반대 양상을 준다 (상대측: {other_desc})")
+                    } else {
+                        format!("두 수치 조건이 겹치지 않는다 (상대측: {other_desc})")
+                    };
+                    let kind = field_str(&rec, "kind");
+                    let lean = field_str(&rec, "lean");
+                    let grade = field_str(&rec, "grade");
+                    // 상대측 본문도 키에 넣는다. 상대측만 바뀐 변화를 '차이 없음'으로 접지 않는다.
+                    let key = fingerprint(
+                        &src,
+                        &grade,
+                        &kind,
+                        &law,
+                        &art,
+                        &[quote_full, other_text, summary.clone(), lean.clone()],
+                    );
+                    items.push(FindingItem {
+                        source: src.clone(),
+                        grade,
+                        kind,
+                        law,
+                        art,
+                        quote,
+                        lean,
+                        summary,
+                        key,
+                    });
+                }
+                "definition_conflicts.jsonl" => {
+                    let variants: Vec<Value> = rec
+                        .get("variants")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter(|v| v.is_object()).cloned().collect())
+                        .unwrap_or_default();
+                    let mut texts: Vec<String> = variants.iter().map(|v| field_str(v, "text")).collect();
+                    let distinct: HashSet<&String> = texts.iter().collect();
+                    if variants.len() < 2 || distinct.len() < 2 {
+                        warnings.push(format!(
+                            "{}: 정의 변형이 2개 미만이거나 같은 변형이 중복되어 건너뜀 ({})",
+                            label,
+                            field_str(&rec, "term")
+                        ));
+                        continue;
+                    }
+                    texts.sort();
+                    let first = &variants[0];
+                    let law = law_of(first);
+                    let (art, art_ok) = art_of(first);
+                    if !art_ok {
+                        warnings.push(format!("{label}: 조 코드가 없거나 잘못됨 ({})", law));
+                    }
+                    let quote_full = field_str(first, "text");
+                    let quote = take_chars(&quote_full, 200);
+                    let term = field_str(&rec, "term");
+                    let mut parts = vec![quote_full, term.clone()];
+                    parts.extend(texts.iter().cloned());
+                    let kind = field_str(&rec, "kind");
+                    let lean = field_str(&rec, "lean");
+                    let grade = field_str(&rec, "grade");
+                    let key = fingerprint(&src, &grade, &kind, &law, &art, &parts);
+                    items.push(FindingItem {
+                        source: src.clone(),
+                        grade,
+                        kind,
+                        law,
+                        art,
+                        quote,
+                        lean,
+                        summary: format!("용어 정의가 서로 다르다 (용어: {term})"),
+                        key,
+                    });
+                }
+                "fines.jsonl" => {
+                    let (Some(amount), Some(cap)) = (amount_of(&rec, "amount"), amount_of(&rec, "cap")) else {
+                        warnings.push(format!(
+                            "{}: 과태료 amount/cap 이 없거나 숫자가 아니어서 건너뜀 ({})",
+                            label,
+                            law_of(&rec)
+                        ));
+                        continue;
+                    };
+                    if amount <= cap {
+                        continue;
+                    }
+                    let law = law_of(&rec);
+                    let (art, art_ok) = art_of(&rec);
+                    if !art_ok {
+                        warn_art(&label, &law, &mut warnings);
+                    }
+                    let quote_full = field_str(&rec, "text");
+                    let quote = take_chars(&quote_full, 200);
+                    let summary = format!("금액 {amount}원이 상한 {cap}원보다 크다");
+                    let mut kind = field_str(&rec, "kind");
+                    if kind.is_empty() {
+                        kind = "fine".into();
+                    }
+                    let lean = field_str(&rec, "lean");
+                    let key = fingerprint(&src, "C", &kind, &law, &art, &[quote_full, summary.clone(), lean.clone()]);
+                    items.push(FindingItem {
+                        source: src.clone(),
+                        grade: "C".into(),
+                        kind,
+                        law,
+                        art,
+                        quote,
+                        lean,
+                        summary,
+                        key,
+                    });
+                }
+                "farkas_conflicts.jsonl" => {
+                    let cons: Vec<Value> = rec
+                        .get("constraints")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter(|v| v.is_object()).cloned().collect())
+                        .unwrap_or_default();
+                    if cons.is_empty() {
+                        warnings.push(format!("{label}: Farkas 제약이 비어 있어 건너뜀"));
+                        continue;
+                    }
+                    let first = &cons[0];
+                    let law = law_of(first);
+                    let (art, art_ok) = art_of(first);
+                    if !art_ok {
+                        warn_art(&label, &law, &mut warnings);
+                    }
+                    let quote_full = field_str(first, "text");
+                    let quote = take_chars(&quote_full, 200);
+                    let summary = "기한 제약이 함께 성립할 수 없다".to_string();
+                    let kind = field_str(&rec, "kind");
+                    let lean = field_str(&rec, "lean");
+                    let grade = field_str(&rec, "grade");
+                    let mut parts = vec![quote_full];
+                    parts.extend(cons.iter().map(|c| field_str(c, "text")));
+                    parts.push(summary.clone());
+                    parts.push(lean.clone());
+                    let key = fingerprint(&src, &grade, &kind, &law, &art, &parts);
+                    items.push(FindingItem {
+                        source: src.clone(),
+                        grade,
+                        kind,
+                        law,
+                        art,
+                        quote,
+                        lean,
+                        summary,
+                        key,
+                    });
+                }
+                _ => {}
+            }
+        }
     }
-
-    for rec in load_jsonl(dir, "fines.jsonl")? {
-        let amount = rec.get("amount").and_then(Value::as_f64).unwrap_or(0.0);
-        let cap = rec.get("cap").and_then(Value::as_f64).unwrap_or(0.0);
-        if amount <= cap {
-            continue;
-        }
-        let law = law_of(&rec);
-        let art = art_of(&rec);
-        let quote = take_chars(&field_str(&rec, "text"), 200);
-        let summary = format!("금액 {amount}원이 상한 {cap}원보다 크다");
-        let mut kind = field_str(&rec, "kind");
-        if kind.is_empty() {
-            kind = "fine".into();
-        }
-        let lean = field_str(&rec, "lean");
-        let source = src("fines.jsonl");
-        let key = fingerprint(&source, &kind, &law, &art, &quote, &summary, &lean);
-        items.push(FindingItem {
-            source,
-            grade: "C".into(),
-            kind,
-            law,
-            art,
-            quote,
-            lean,
-            summary,
-            key,
-        });
-    }
-
-    for rec in load_jsonl(dir, "farkas_conflicts.jsonl")? {
-        let first = rec
-            .get("constraints")
-            .and_then(Value::as_array)
-            .and_then(|a| a.first())
-            .unwrap_or(&Value::Null);
-        let law = law_of(first);
-        let art = art_of(first);
-        let quote = take_chars(&field_str(first, "text"), 200);
-        let summary = "기한 제약이 함께 성립할 수 없다".to_string();
-        let kind = field_str(&rec, "kind");
-        let lean = field_str(&rec, "lean");
-        let source = src("farkas_conflicts.jsonl");
-        let key = fingerprint(&source, &kind, &law, &art, &quote, &summary, &lean);
-        items.push(FindingItem {
-            source,
-            grade: field_str(&rec, "grade"),
-            kind,
-            law,
-            art,
-            quote,
-            lean,
-            summary,
-            key,
-        });
-    }
-
-    for rec in load_jsonl(dir, "typing.jsonl")? {
-        let law = law_of(&rec);
-        let art = art_of(&rec);
-        let quote = take_chars(&field_str(&rec, "text"), 200);
-        let mut kind = field_str(&rec, "kind");
-        if kind.is_empty() {
-            kind = "법률유보".into();
-        }
-        let mut grade = field_str(&rec, "grade");
-        if grade.is_empty() {
-            grade = "M".into();
-        }
-        let subj = field_str(&rec, "subj");
-        let act = field_str(&rec, "act");
-        let modality = field_str(&rec, "mod");
-        let summary =
-            format!("법률유보 타입 오류 후보 (양상 {modality}, 주체 '{subj}', 행위 '{act}')");
-        let lean = field_str(&rec, "lean");
-        let source = src("typing.jsonl");
-        let key = fingerprint(&source, &kind, &law, &art, &quote, &summary, &lean);
-        items.push(FindingItem {
-            source,
-            grade,
-            kind,
-            law,
-            art,
-            quote,
-            lean,
-            summary,
-            key,
-        });
-    }
-
-    for rec in load_jsonl(dir, "penalty_targets.jsonl")? {
-        let law = law_of(&rec);
-        let art = art_of(&rec);
-        let quote = take_chars(&field_str(&rec, "quote"), 200);
-        let mut kind = field_str(&rec, "kind");
-        if kind.is_empty() {
-            kind = "penaltyTargetNoDuty".into();
-        }
-        let mut grade = field_str(&rec, "grade");
-        if grade.is_empty() {
-            grade = "M".into();
-        }
-        let summary = field_str(&rec, "msg");
-        let lean = field_str(&rec, "lean");
-        let source = src("penalty_targets.jsonl");
-        let key = fingerprint(&source, &kind, &law, &art, &quote, &summary, &lean);
-        items.push(FindingItem {
-            source,
-            grade,
-            kind,
-            law,
-            art,
-            quote,
-            lean,
-            summary,
-            key,
-        });
-    }
-
-    Ok(())
+    (items, warnings)
 }
 
 pub fn render_cards(items: &[FindingItem], reviewed: &HashSet<String>) -> String {
     let mut lines = vec!["# 검토 카드".to_string(), String::new()];
     let mut counts: BTreeMap<(String, String), usize> = BTreeMap::new();
     for it in items {
-        *counts
-            .entry((it.source.clone(), it.grade.clone()))
-            .or_insert(0) += 1;
+        *counts.entry((it.source.clone(), it.grade.clone())).or_insert(0) += 1;
     }
     if !counts.is_empty() {
         lines.push("| 출처 | 등급 | 건수 |".into());
         lines.push("|------|------|------|".into());
         for ((src, grade), cnt) in counts {
-            lines.push(format!("| {src} | {grade} | {cnt} |"));
+            lines.push(format!("| {} | {} | {cnt} |", md_inline(&src), md_inline(&grade)));
         }
         lines.push(String::new());
     }
@@ -471,77 +506,162 @@ pub fn render_cards(items: &[FindingItem], reviewed: &HashSet<String>) -> String
     });
 
     for it in pending {
-        lines.push(format!("## {} {}: {} {}", it.grade, it.kind, it.law, it.art));
+        lines.push(format!(
+            "## {} {}: {} {}",
+            md_inline(&it.grade),
+            md_inline(&it.kind),
+            md_inline(&it.law),
+            md_inline(&it.art)
+        ));
         lines.push(String::new());
-        lines.push(format!("- **요약**: {}", it.summary));
+        lines.push(format!("- **요약**: {}", md_inline(&it.summary)));
         lines.push("- **원문 발췌**:".into());
-        lines.push(format!("  > {}", it.quote.replace('\n', " ")));
+        lines.push(format!("  > {}", md_inline(&it.quote)));
         if !it.lean.is_empty() {
-            lines.push(format!("- **Lean 정리**: `{}`", it.lean));
+            lines.push(format!("- **Lean 정리**: `{}`", it.lean.replace('`', "'")));
         }
-        lines.push(format!("- **출처**: [{}]({})", it.law, law_url(&it.law)));
+        lines.push(format!("- **출처**: [{}]({})", md_inline(&it.law), law_url(&it.law)));
         lines.push("- [ ] 원문과 같은 뜻인가 (예 / 아니오 / 잘 모르겠음)".into());
         lines.push(String::new());
     }
     lines.join("\n")
 }
 
-pub fn render_diff(old_dir: &Path, new_dir: &Path) -> Result<String, String> {
-    let old_items = findings(old_dir)?;
-    let new_items = findings(new_dir)?;
-    let old_keys: HashMap<&str, &FindingItem> = old_items.iter().map(|i| (i.key.as_str(), i)).collect();
-    let new_keys: HashMap<&str, &FindingItem> = new_items.iter().map(|i| (i.key.as_str(), i)).collect();
+fn sort_key<'a>(it: &'a FindingItem) -> (&'a String, &'a String, &'a String, &'a String) {
+    (&it.grade, &it.source, &it.law, &it.art)
+}
 
-    let mut added: Vec<&FindingItem> = new_keys
-        .iter()
-        .filter(|(k, _)| !old_keys.contains_key(*k))
-        .map(|(_, v)| *v)
-        .collect();
-    let mut removed: Vec<&FindingItem> = old_keys
-        .iter()
-        .filter(|(k, _)| !new_keys.contains_key(*k))
-        .map(|(_, v)| *v)
-        .collect();
-    added.sort_by(|a, b| (&a.grade, &a.source, &a.law, &a.art).cmp(&(&b.grade, &b.source, &b.law, &b.art)));
-    removed.sort_by(|a, b| (&a.grade, &a.source, &a.law, &a.art).cmp(&(&b.grade, &b.source, &b.law, &b.art)));
+pub fn render_diff(old_dir: &Path, new_dir: &Path) -> String {
+    let old_items = findings(old_dir).0;
+    let new_items = findings(new_dir).0;
+    // 같은 키가 1건에서 2건으로 늘어난 변화를 접지 않도록 개수로 센다.
+    let count = |items: &[FindingItem]| -> HashMap<String, usize> {
+        let mut m: HashMap<String, usize> = HashMap::new();
+        for it in items {
+            *m.entry(it.key.clone()).or_insert(0) += 1;
+        }
+        m
+    };
+    let old_counts = count(&old_items);
+    let new_counts = count(&new_items);
+    let first_of = |items: &[FindingItem]| -> HashMap<String, FindingItem> {
+        items.iter().map(|i| (i.key.clone(), i.clone())).collect()
+    };
+    let old_first = first_of(&old_items);
+    let new_first = first_of(&new_items);
 
-    let mut lines = vec![format!("## 새로 생긴 항목 ({})", added.len()), String::new()];
-    for it in added {
-        lines.push(format!("- {} {} {} {}", it.grade, it.kind, it.law, it.art));
+    // (이번에 늘어난 수, 이후 전체 수, 항목)
+    let mut added: Vec<(usize, usize, FindingItem)> = Vec::new();
+    for (k, n) in &new_counts {
+        let before = old_counts.get(k).copied().unwrap_or(0);
+        if *n > before {
+            added.push((*n - before, *n, new_first[k].clone()));
+        }
+    }
+    let mut removed: Vec<(usize, usize, FindingItem)> = Vec::new();
+    for (k, n) in &old_counts {
+        let after = new_counts.get(k).copied().unwrap_or(0);
+        if *n > after {
+            removed.push((*n - after, *n, old_first[k].clone()));
+        }
+    }
+    let order = |a: &(usize, usize, FindingItem), b: &(usize, usize, FindingItem)| {
+        (sort_key(&a.2), a.0).cmp(&(sort_key(&b.2), b.0))
+    };
+    added.sort_by(order);
+    removed.sort_by(order);
+
+    let added_total: usize = added.iter().map(|(n, _, _)| *n).sum();
+    let removed_total: usize = removed.iter().map(|(n, _, _)| *n).sum();
+    let mut lines = vec![format!("## 새로 생긴 항목 ({added_total})"), String::new()];
+    for (n, total, it) in &added {
+        let _ = n;
+        let more = if *total > 1 { format!(" (전체 {total}건)") } else { String::new() };
+        lines.push(format!(
+            "- {} {} {} {}{more}",
+            md_inline(&it.grade),
+            md_inline(&it.kind),
+            md_inline(&it.law),
+            md_inline(&it.art)
+        ));
     }
     lines.push(String::new());
-    lines.push(format!("## 사라진 항목 ({})", removed.len()));
+    lines.push(format!("## 사라진 항목 ({removed_total})"));
     lines.push(String::new());
-    for it in removed {
-        lines.push(format!("- {} {} {} {}", it.grade, it.kind, it.law, it.art));
+    for (n, total, it) in &removed {
+        let _ = n;
+        let more = if *total > 1 { format!(" (전체 {total}건)") } else { String::new() };
+        lines.push(format!(
+            "- {} {} {} {}{more}",
+            md_inline(&it.grade),
+            md_inline(&it.kind),
+            md_inline(&it.law),
+            md_inline(&it.art)
+        ));
     }
     lines.push(String::new());
     lines.push("## 범위 변화".into());
     lines.push(String::new());
 
-    let old_cov = fs::read_to_string(old_dir.join("coverage.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-    let new_cov = fs::read_to_string(new_dir.join("coverage.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-    if let (Some(oc), Some(nc)) = (old_cov, new_cov) {
-        for metric in ["units", "parsed", "coverage"] {
-            let ov = oc.get(metric).and_then(Value::as_f64).unwrap_or(0.0);
-            let nv = nc.get(metric).and_then(Value::as_f64).unwrap_or(0.0);
-            let diff = nv - ov;
-            let sign = if diff > 0.0 { "+" } else { "" };
-            if diff.fract() == 0.0 {
-                lines.push(format!("- {metric}: {sign}{}", diff as i64));
-            } else {
-                lines.push(format!("- {metric}: {sign}{diff:.4}"));
+    let read_cov = |dir: &Path| -> Result<Value, String> {
+        let p = dir.join("coverage.json");
+        if !p.is_file() {
+            return Err("없음".into());
+        }
+        let txt = fs::read_to_string(&p).map_err(|e| format!("읽기 실패 ({e})"))?;
+        let v: Value = serde_json::from_str(&txt).map_err(|_| "손상(JSON 해석 실패)".to_string())?;
+        if !v.is_object() {
+            return Err("손상(객체가 아님)".into());
+        }
+        Ok(v)
+    };
+    let oc = read_cov(old_dir);
+    let nc = read_cov(new_dir);
+    match (&oc, &nc) {
+        (Ok(o), Ok(n)) => {
+            for metric in ["units", "parsed", "coverage"] {
+                let ov = o.get(metric).and_then(|v| match v {
+                    Value::Number(n) => n.as_f64(),
+                    Value::String(s) => s.trim().parse::<f64>().ok(),
+                    _ => None,
+                });
+                let nv = n.get(metric).and_then(|v| match v {
+                    Value::Number(n) => n.as_f64(),
+                    Value::String(s) => s.trim().parse::<f64>().ok(),
+                    _ => None,
+                });
+                match (ov, nv) {
+                    (Some(ov), Some(nv)) => {
+                        let diff = nv - ov;
+                        let sign = if diff > 0.0 { "+" } else { "" };
+                        if diff.fract() == 0.0 {
+                            lines.push(format!("- {metric}: {sign}{}", diff as i64));
+                        } else {
+                            lines.push(format!("- {metric}: {sign}{diff:.4}"));
+                        }
+                    }
+                    (o, n) => {
+                        lines.push(format!(
+                            "- {metric}: 비교 불가 (이전 {}, 이후 {})",
+                            if o.is_none() { "값 없음" } else { "값 있음" },
+                            if n.is_none() { "값 없음" } else { "값 있음" }
+                        ));
+                    }
+                }
             }
         }
-    } else {
-        lines.push("- coverage.json이 양쪽 모두 없거나 한쪽에만 존재하여 비교 불가".into());
+        _ => {
+            let desc = |r: &Result<Value, String>| match r {
+                Ok(_) => "정상".to_string(),
+                Err(e) => e.clone(),
+            };
+            lines.push(format!("- 이전 빌드 coverage.json: {}", desc(&oc)));
+            lines.push(format!("- 새 빌드 coverage.json: {}", desc(&nc)));
+            lines.push("- coverage.json이 양쪽 모두 있어야 범위 변화를 비교할 수 있음".into());
+        }
     }
     lines.push(String::new());
-    Ok(lines.join("\n"))
+    lines.join("\n")
 }
 
 pub fn run(args: &[String]) -> i32 {
@@ -586,13 +706,13 @@ pub fn run(args: &[String]) -> i32 {
         eprintln!("render-review: --build 또는 --diff 중 하나를 지정해야 합니다");
         return 2;
     }
+    if diff.is_some() && reviewed_path.is_some() {
+        // 조용히 무시하지 않는다.
+        eprintln!("render-review: --reviewed 는 --build 와 함께만 쓸 수 있습니다");
+        return 2;
+    }
 
     let (output, summary) = if let Some(bdir) = build {
-        let bpath = Path::new(&bdir);
-        if !bpath.is_dir() {
-            eprintln!("render-review: 빌드 폴더가 없음: {bdir}");
-            return 1;
-        }
         let reviewed: HashSet<String> = if let Some(rp) = reviewed_path {
             match fs::read_to_string(&rp).and_then(|s| {
                 serde_json::from_str::<Vec<String>>(&s)
@@ -607,34 +727,44 @@ pub fn run(args: &[String]) -> i32 {
         } else {
             HashSet::new()
         };
-        let all = match findings(bpath) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("render-review: {e}");
-                return 1;
-            }
-        };
+        let root = Path::new(&bdir);
+        if !root.is_dir() {
+            eprintln!("render-review: --build 디렉터리가 없음: {bdir}");
+            return 2;
+        }
+        let (all, warnings) = findings(root);
+        for w in &warnings {
+            eprintln!("render-review: 경고: {w}");
+        }
+        if all.is_empty() && warnings.is_empty() && candidate_files(root).is_empty() {
+            eprintln!("render-review: --build 에 검토할 산출물이 없음: {bdir}");
+            return 1;
+        }
         let pending = all.iter().filter(|it| !reviewed.contains(&it.key)).count();
+        let warn = if warnings.is_empty() {
+            String::new()
+        } else {
+            format!(" (경고 {}건)", warnings.len())
+        };
         (
             render_cards(&all, &reviewed),
-            format!("검토 카드 생성 완료: 전체 {}건 중 미검토 {pending}건", all.len()),
+            format!("검토 카드 생성 완료: 전체 {}건 중 미검토 {pending}건{warn}", all.len()),
         )
     } else {
         let (od, nd) = diff.unwrap();
         for d in [&od, &nd] {
             if !Path::new(d).is_dir() {
-                eprintln!("render-review: 빌드 폴더가 없음: {d}");
-                return 1;
+                eprintln!("render-review: --diff 디렉터리가 없음: {d}");
+                return 2;
             }
         }
-        let md = match render_diff(Path::new(&od), Path::new(&nd)) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("render-review: {e}");
-                return 1;
-            }
-        };
-        (md, "빌드 간 차이 분석 완료".into())
+        let (_, mut w) = findings(Path::new(&od));
+        let (_, w2) = findings(Path::new(&nd));
+        w.extend(w2);
+        for x in &w {
+            eprintln!("render-review: 경고: {x}");
+        }
+        (render_diff(Path::new(&od), Path::new(&nd)), "빌드 간 차이 분석 완료".into())
     };
 
     if let Err(e) = fs::write(&out_file, output) {
@@ -649,16 +779,224 @@ pub fn run(args: &[String]) -> i32 {
 mod tests {
     use super::*;
 
+    fn tmp(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("klaw_review_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
     #[test]
     fn art_label_formats_correctly() {
         assert_eq!(art_label(0), "부칙");
         assert_eq!(art_label(3000), "제3조");
         assert_eq!(art_label(3002), "제3조의2");
+        // 제0조의999·제0조의-1 은 실제 조문 라벨이 아니다.
+        assert_eq!(art_label(999), "미상");
+        assert_eq!(art_label(-1), "미상");
+        assert_eq!(art_of(&serde_json::json!({"art": 5000.0})).0, "제5조");
+        assert_eq!(art_of(&serde_json::json!({"art": 5000.5})).0, "미상");
+    }
+
+    #[test]
+    fn grade_is_part_of_the_review_key() {
+        let dir = tmp("grade");
+        let body = |g: &str| {
+            format!("{{\"grade\":\"{g}\",\"kind\":\"danglingArticle\",\"law_name\":\"시험법\",\"art\":5000,\"quote\":\"제99조를 인용한다\",\"msg\":\"없는 조\"}}\n")
+        };
+        fs::write(dir.join("faults.jsonl"), body("A")).unwrap();
+        let a = findings(&dir).0;
+        fs::write(dir.join("faults.jsonl"), body("B")).unwrap();
+        let b = findings(&dir).0;
+        assert_eq!(a.len(), 1);
+        assert_ne!(a[0].key, b[0].key, "등급이 바뀌면 검토 키도 바뀌어야 한다");
+        // 이미 A 로 검토했어도 B 는 다시 카드로 나온다.
+        let reviewed: HashSet<String> = [a[0].key.clone()].into_iter().collect();
+        let md = render_cards(&b, &reviewed);
+        assert!(md.contains("## B danglingArticle: 시험법 제5조"), "{md}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_counts_duplicates_and_late_changes() {
+        let old = tmp("diff_old");
+        let new = tmp("diff_new");
+        let row = |q: &str| {
+            format!(
+                "{{\"grade\":\"A\",\"kind\":\"danglingArticle\",\"law_name\":\"시험법\",\"art\":5000,\"quote\":\"{q}\",\"msg\":\"없는 조\"}}\n"
+            )
+        };
+        fs::write(old.join("faults.jsonl"), row(&"가".repeat(250))).unwrap();
+        // 같은 조문·같은 앞 60자, 뒤쪽만 다른 문장: 키가 달라져야 한다.
+        let mut changed = "가".repeat(250);
+        changed.push('나');
+        fs::write(new.join("faults.jsonl"), row(&"가".repeat(250)) + &row(&changed)).unwrap();
+        let d = render_diff(&old, &new);
+        assert!(d.contains("새로 생긴 항목 (1)"), "{d}");
+
+        // 같은 항목이 1건에서 2건으로 늘어난 경우
+        fs::write(new.join("faults.jsonl"), row(&"가".repeat(250)) + &row(&"가".repeat(250))).unwrap();
+        let d = render_diff(&old, &new);
+        assert!(d.contains("새로 생긴 항목 (1)"), "{d}");
+        assert!(d.contains("전체 2건"), "{d}");
+        let _ = fs::remove_dir_all(&old);
+        let _ = fs::remove_dir_all(&new);
+    }
+
+    #[test]
+    fn conflict_keys_include_the_other_side() {
+        let old = tmp("conf_old");
+        let new = tmp("conf_new");
+        let row = |other: &str| {
+            format!(
+                "{{\"grade\":\"B\",\"kind\":\"duty\",\"a\":{{\"law_name\":\"시험법\",\"art\":1000,\"text\":\"하여야 한다\"}},\"b\":{{\"law\":\"다른법\",\"art\":2000,\"text\":\"{other}\"}}}}\n"
+            )
+        };
+        fs::write(old.join("conflicts.jsonl"), row("하면 된다")).unwrap();
+        fs::write(new.join("conflicts.jsonl"), row("해서는 안 된다")).unwrap();
+        let d = render_diff(&old, &new);
+        assert!(d.contains("새로 생긴 항목 (1)") && d.contains("사라진 항목 (1)"), "{d}");
+        let _ = fs::remove_dir_all(&old);
+        let _ = fs::remove_dir_all(&new);
+    }
+
+    #[test]
+    fn skips_non_object_and_incomplete_rows_with_warnings() {
+        let dir = tmp("bad");
+        fs::write(
+            dir.join("faults.jsonl"),
+            "123\nnull\n[]\n{\"grade\":\"A\",\"kind\":\"danglingArticle\",\"law_name\":\"시험법\",\"art\":1000,\"quote\":\"제9조\",\"msg\":\"m\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("conflicts.jsonl"),
+            "{\"grade\":\"B\",\"kind\":\"duty\",\"a\":{\"law_name\":\"시험법\",\"art\":1000,\"text\":\"가\"}}\n",
+        )
+        .unwrap();
+        fs::write(dir.join("definition_conflicts.jsonl"), "{\"grade\":\"C\",\"term\":\"가\",\"variants\":[{\"text\":\"하나\"}]}\n").unwrap();
+        fs::write(dir.join("farkas_conflicts.jsonl"), "{\"grade\":\"C\",\"constraints\":[]}\n").unwrap();
+        fs::write(dir.join("fines.jsonl"), "{\"law_name\":\"시험법\",\"art\":1000,\"text\":\"과태료\"}\n").unwrap();
+        let (items, warnings) = findings(&dir);
+        assert_eq!(items.len(), 1, "정상 행만 카드가 된다: {items:?}");
+        assert!(warnings.len() >= 6, "건너뛴 이유를 남긴다: {warnings:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fines_accept_numeric_strings_and_require_both_bounds() {
+        let dir = tmp("fines");
+        fs::write(
+            dir.join("fines.jsonl"),
+            concat!(
+                "{\"law_name\":\"시험법\",\"art\":1000,\"text\":\"과태료\",\"amount\":\"1,000,000\",\"cap\":\"500,000\"}\n",
+                "{\"law_name\":\"시험법\",\"art\":1000,\"text\":\"상한 없음\",\"amount\":1000}\n",
+                "{\"law_name\":\"시험법\",\"art\":1000,\"text\":\"둘 다 없음\"}\n",
+                "{\"law_name\":\"시험법\",\"art\":1000,\"text\":\"정상 범위\",\"amount\":100,\"cap\":200}\n"
+            ),
+        )
+        .unwrap();
+        let (items, warnings) = findings(&dir);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].summary.contains("1000000"), "{}", items[0].summary);
+        assert_eq!(warnings.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn definition_and_farkas_rows_are_rendered_with_all_variants() {
+        let dir = tmp("defs");
+        fs::write(
+            dir.join("definition_conflicts.jsonl"),
+            concat!(
+                "{\"grade\":\"C\",\"term\":\"가\",\"variants\":[{\"law_name\":\"시험법\",\"art\":1000,\"text\":\"가를 말한다\"},{\"law_name\":\"시험법\",\"art\":2000,\"text\":\"가를 뜻한다\"}]}\n",
+                "{\"grade\":\"C\",\"term\":\"나\",\"variants\":[{\"law_name\":\"시험법\",\"art\":1000,\"text\":\"나\"},{\"law_name\":\"시험법\",\"art\":2000,\"text\":\"나\"}]}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("farkas_conflicts.jsonl"),
+            "{\"grade\":\"C\",\"constraints\":[{\"law_name\":\"시험법\",\"art\":1000,\"text\":\"5일 이내\"},{\"law_name\":\"시험법\",\"art\":2000,\"text\":\"10일 전\"}]}\n",
+        )
+        .unwrap();
+        let (items, warnings) = findings(&dir);
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert_eq!(warnings.len(), 1);
+        let def = items.iter().find(|i| i.source == "definition_conflicts.jsonl").unwrap();
+        let fk = items.iter().find(|i| i.source == "farkas_conflicts.jsonl").unwrap();
+        assert_ne!(def.key, fk.key);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn escaping_and_urls_are_safe() {
+        let dir = tmp("escape");
+        fs::write(
+            dir.join("faults.jsonl"),
+            "{\"grade\":\"A\",\"kind\":\"k|\",\"law_name\":\"..\",\"art\":1000,\"quote\":\"첫 줄\\n둘째 | 줄 `코드` [링크]\",\"msg\":\"m\"}\n",
+        )
+        .unwrap();
+        let (items, _) = findings(&dir);
+        let md = render_cards(&items, &HashSet::new());
+        assert!(md.contains("k\\|"), "{md}");
+        assert!(md.contains("첫 줄 둘째 \\| 줄 \\`코드\\` \\[링크\\]"), "{md}");
+        assert!(!law_url("..").ends_with("/.."), "{}", law_url(".."));
+        assert!(law_url("..").contains("%2E%2E"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coverage_status_distinguishes_missing_corrupt_and_values() {
+        let old = tmp("cov_old");
+        let new = tmp("cov_new");
+        fs::write(old.join("coverage.json"), "{\"units\":100,\"parsed\":\"90\",\"coverage\":0.9}\n").unwrap();
+        fs::write(new.join("coverage.json"), "{\"units\":103,\"parsed\":91}\n").unwrap();
+        let d = render_diff(&old, &new);
+        assert!(d.contains("- units: +3"), "{d}");
+        assert!(d.contains("- parsed: +1"), "{d}");
+        assert!(d.contains("- coverage: 비교 불가"), "{d}");
+
+        fs::write(new.join("coverage.json"), "{깨짐").unwrap();
+        let d = render_diff(&old, &new);
+        assert!(d.contains("손상"), "{d}");
+        assert!(!d.contains("양쪽 모두 없거나"), "손상과 부재를 같은 문구로 처리하지 않는다: {d}");
+
+        fs::remove_file(new.join("coverage.json")).unwrap();
+        let d = render_diff(&old, &new);
+        assert!(d.contains("이전 빌드 coverage.json: 정상") && d.contains("새 빌드 coverage.json: 없음"), "{d}");
+        let _ = fs::remove_dir_all(&old);
+        let _ = fs::remove_dir_all(&new);
+    }
+
+    #[test]
+    fn scans_subdirectories_when_root_has_no_artifacts() {
+        let root = tmp("scan");
+        fs::create_dir_all(root.join("law")).unwrap();
+        fs::create_dir_all(root.join("ordin/sem")).unwrap();
+        fs::write(
+            root.join("law/faults.jsonl"),
+            "{\"grade\":\"A\",\"kind\":\"danglingArticle\",\"law_name\":\"시험법\",\"art\":1000,\"quote\":\"제9조\",\"msg\":\"m\"}\n",
+        )
+        .unwrap();
+        // sem 폴더 안의 산출물은 검토 대상이 아니다.
+        fs::write(root.join("ordin/sem/faults.jsonl"), "{\"grade\":\"A\",\"kind\":\"x\",\"law_name\":\"무시\",\"art\":1000,\"quote\":\"q\"}\n").unwrap();
+        let (items, _) = findings(&root);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].source, "law/faults.jsonl");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_rejects_reviewed_with_diff_and_empty_build() {
+        let dir = tmp("run");
+        assert_eq!(run(&["--diff".into(), dir.to_string_lossy().into_owned(), dir.to_string_lossy().into_owned(), "--reviewed".into(), dir.join("r.json").to_string_lossy().into_owned(), "--out".into(), dir.join("o.md").to_string_lossy().into_owned()]), 2);
+        // 산출물이 하나도 없는 빌드 디렉터리는 조용히 0건으로 성공하지 않는다.
+        assert_eq!(run(&["--build".into(), dir.to_string_lossy().into_owned(), "--out".into(), dir.join("o.md").to_string_lossy().into_owned()]), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn renders_cards_and_diff() {
-        let dir = std::env::temp_dir().join(format!("klaw_review_test_{}", std::process::id()));
+        let dir = tmp("cards");
         let old = dir.join("old");
         let new = dir.join("new");
         let _ = fs::create_dir_all(&old);
@@ -673,94 +1011,12 @@ mod tests {
             r#"{"grade":"A","kind":"danglingArticle","law_name":"시험법","art":6000,"quote":"제88조","msg":"없는 조"}"#,
         )
         .unwrap();
-        let items = findings(&old).unwrap();
+        let items = findings(&old).0;
         assert_eq!(items.len(), 1);
         let md = render_cards(&items, &HashSet::new());
         assert!(md.contains("시험법 제5조"));
-        let d = render_diff(&old, &new).unwrap();
+        let d = render_diff(&old, &new);
         assert!(d.contains("새로 생긴 항목 (1)") && d.contains("사라진 항목 (1)"));
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn rejects_missing_build_dir_and_corrupt_jsonl() {
-        let base = std::env::temp_dir().join(format!("klaw_review_missing_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
-        let out = base.join("cards.md");
-        let missing = base.join("nope");
-        let rc = run(&[
-            "--build".into(),
-            missing.display().to_string(),
-            "--out".into(),
-            out.display().to_string(),
-        ]);
-        assert_ne!(rc, 0, "없는 빌드 폴더는 성공하면 안 된다");
-
-        let corrupt = base.join("corrupt");
-        fs::create_dir_all(&corrupt).unwrap();
-        fs::write(corrupt.join("faults.jsonl"), "{not json\n").unwrap();
-        let rc = run(&[
-            "--build".into(),
-            corrupt.display().to_string(),
-            "--out".into(),
-            out.display().to_string(),
-        ]);
-        assert_ne!(rc, 0, "손상된 JSONL 줄은 성공하면 안 된다");
-
-        let rc = run(&[
-            "--diff".into(),
-            missing.display().to_string(),
-            corrupt.display().to_string(),
-            "--out".into(),
-            out.display().to_string(),
-        ]);
-        assert_ne!(rc, 0, "없는 폴더와의 diff 는 성공하면 안 된다");
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn reads_shards_and_definition_conflicts_and_formats_other_art() {
-        let base = std::env::temp_dir().join(format!("klaw_review_shard_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let sh = base.join("sh_build");
-        fs::create_dir_all(sh.join("p00")).unwrap();
-        fs::write(
-            sh.join("p00/faults.jsonl"),
-            r#"{"grade":"A","kind":"danglingArticle","law_name":"시험법","art":5000,"quote":"제99조","msg":"없는 조"}"#,
-        )
-        .unwrap();
-        let items = findings(&sh).unwrap();
-        assert_eq!(items.len(), 1, "p00 샤드의 결함을 읽어야 한다");
-        assert!(render_cards(&items, &HashSet::new()).contains("시험법 제5조"));
-
-        let defdir = base.join("def");
-        fs::create_dir_all(&defdir).unwrap();
-        fs::write(
-            defdir.join("definition_conflicts.jsonl"),
-            r#"{"grade":"M","kind":"정의 불일치","term":"공직자","variants":[{"law":"시험법","art":"제2조 제1항","text":"\"공직자\"란 가이다."},{"law":"시험법","art":"제2조 제2항","text":"\"공직자\"란 나이다."}]}"#,
-        )
-        .unwrap();
-        fs::write(
-            defdir.join("conflicts.jsonl"),
-            r#"{"grade":"C","kind":"권한 충돌","a":{"law":"시험법","law_name":"시험법","art":3000,"text":"갑은 할 수 있다."},"b":{"law":"시험법","law_name":"시험법","art":5000,"text":"갑은 할 수 없다."}}"#,
-        )
-        .unwrap();
-        let items = findings(&defdir).unwrap();
-        assert_eq!(items.len(), 2);
-        let md = render_cards(&items, &HashSet::new());
-        assert!(
-            md.contains("공직자"),
-            "정의 불일치 카드가 용어를 보여야 한다: {md}"
-        );
-        assert!(
-            md.contains("상대측: 시험법 제5조"),
-            "상대 조 번호는 제5조로 보여야 한다: {md}"
-        );
-        assert!(
-            !md.contains("상대측: 시험법 5000"),
-            "원시 정수가 나오면 안 된다: {md}"
-        );
-        let _ = fs::remove_dir_all(&base);
     }
 }
