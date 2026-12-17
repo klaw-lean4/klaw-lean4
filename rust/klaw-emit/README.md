@@ -178,12 +178,13 @@ klaw-emit shards --mods MODS.json --out OUT
   목록 일곱 개(`farkas` = `fconf`)를 한 줄에 하나씩 `json.dumps(…, ensure_ascii=False)` 한 것(`a_full` 등을 **지우지 않은** 원래 dict).
   `certs` 의 한 줄은 `[a, b]`.
 - `checks` 출력: `OUT/lean/KLawC/Checks/{W,Z,P,C,F,R,I,S,V,K,Q,T}NNNN.lean`(바뀐 것만 씀), 남은 낡은 `Checks/*.lean` 지우기,
-  `OUT/check_symbols.json`(파이썬처럼 늘 다시 씀). stdout: `{"mods": [...], "certs_ok": N, "certs_skipped": M}`
+  `OUT/check_symbols.json`(파이썬처럼 늘 다시 씀). stdout: `{"mods": [...], "certs_ok": N, "certs_skipped": M, "res_skipped": R}` (R = 인증서·효력 기한 경과라 렌더링하지 않은 해소 쌍 수)
   (파이썬 반환값 `(mods, len(certs_ok), len(certs) - len(certs_ok))`).
 - `--mutations FILE`: 파이썬 `emit_checks` 가 받은 dict 를 고치는 일(`c["lean"] = …`, 충돌의 `c["cover"] = …`)을
   `[목록 이름, 줄 번호(0부터), {키: 값}]` JSONL 로, 파이썬이 고치는 순서대로 씁니다. 목록 이름은
-  `conflicts`, `qconf`, `typing`, `res_pairs`, `fines`, `farkas`. 같은 해소 쌍이 여러 갈래(F·R·I·S·V)에 들면 줄이 여러 개이고
-  뒤의 것이 이깁니다. 차례로 `update` 하면 키 자리(처음 넣은 자리)와 값이 파이썬과 같아집니다.
+  `conflicts`, `qconf`, `typing`, `res_pairs`, `fines`, `farkas`. 해소 쌍이 어느 갈래(F·R·I·S·V)에도 안 들거나
+  여러 갈래에 들면 조용히 버리거나 덮지 않고 오류로 끝납니다(인증서·효력 기한 경과 쌍만 건너뜀으로 셉니다).
+  변이와 검사 모듈은 임시 자리에 모아 전체 성공 후에만 확정하므로, 실패한 실행은 앞 실행의 기록을 지우지 않습니다.
 - `shards` 입력: `b.mods` 를 JSON 배열로 쓴 파일. 출력: `OUT/lean/KLawC/Shards/SNNN.lean`, `OUT/lean/KLawC.lean`, 낡은 샤드 지우기.
   stdout: 샤드 모듈 이름 배열.
 
@@ -280,13 +281,13 @@ JSONL 로 곧바로 이어 받을 때 쓸모가 생깁니다. `shards` 는 모�
   `W`, `Z`, `P`, `C`(증인 원자 → `norm_lit` a·b: 조건 → 예외 → 행위), `F`(적합·위임 원자 먼저), `R`(`"Q:"+x`), `I`, `S`, `V`, `K`, `Q`, `T`.
   키는 파이썬 hash/eq(`True == 1`, 첫 값을 남김). 그래서 목록은 줄 단위로 읽되 콜백은 입력 순서대로 하나씩 돌고, JSON 해석만 1024줄씩 병렬로 합니다.
 - **`contra`·`cover_verdict` 의 집합**: `tuple(c)` 는 원소의 hash/eq 로, `(x, not s)` 의 `not s` 는 bool 이라 정수 0/1 표지와도 같습니다.
-- **`ksem_label`**: `art // 1000`, `art % 1000` 은 내림 나눗셈(음수 조 번호), 큰 정수도 글자로. `para`·`item` 은 참거짓.
+- **`ksem_label`**: `art // 1000`, `art % 1000` 은 가지번호, 음수 조·호 번호는 오류, 호 가지번호도 표기합니다.
 - **`text[:200]`, `[:120]`**: 코드포인트 단위. `lean_doc` 은 None·빈 값이면 빈 문자열.
 - **`FIT_RX`**: 파이썬 `\s` 는 `str.isspace()`(유니코드 White_Space + U+001C..U+001F)라 `[\s\x1C-\x1F]` 로 씁니다. 참거짓만 씁니다.
 - **`scale`**: `int(Fraction(*lo) * lcm(*dens))` 는 0 쪽 버림, `math.lcm` 은 절댓값. `Fraction(*[])` = 0, 분모 0 은 오류.
   i128 을 넘으면 오류로 멈춥니다(파이썬은 크기 제한 없음: 실데이터에서 나오지 않음).
 - **`hi is None` 과 참거짓**: 분모 목록은 `if x`(참거짓), 구간 끝은 `is None` 으로 가립니다(`[]` 이면 0).
-- **`fine_auths`**: `f.get("auths") or [f["cap"]]`, 상한 값 → `Local.*` 상수는 `auth_srcs` 에 그 출처가 있을 때만.
+- **`fine_auths`**: `auths` 가 없으면 `[cap]`, 있으면 비어 있지 않은 정수 목록이고 `cap` 이 그 최댓값과 같아야 합니다. 상한 값 → `Local.*` 상수는 `auth_srcs` 에 그 출처가 있고 그 값의 근거가 실제로 있을 때만.
   `unit` 은 키가 없을 때만 `원`(None 이면 `None`).
 - **`check_symbols.json`**: `json.dump` 기본 구분자, 정수 키는 `"0"`, 내용과 무관하게 늘 다시 씀(같은 inode 에 덮어씀).
 - **덩어리 이름**: `{prefix}{start // 400:04d}`, 비면 파일을 쓰지 않고, 남은 `.lean` 은 지웁니다(디렉터리면 무시).

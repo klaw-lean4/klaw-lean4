@@ -253,3 +253,70 @@ fn single_law_over_shard_cap_warns_instead_of_passing_silently() {
     }
     assert!(max_bytes > 2 * 1024 * 1024, "fixture did not exceed the 2MiB shard cap (max={max_bytes})");
 }
+
+fn run_checks(tmp: &TmpDir, res_pairs: &str, mutations: &Path) -> Output {
+    let input = tmp.path().join("in");
+    fs::create_dir_all(&input).unwrap();
+    for name in ["conflicts", "certs", "qconf", "typing", "fines", "farkas"] {
+        fs::write(input.join(format!("{name}.jsonl")), "").unwrap();
+    }
+    fs::write(input.join("res_pairs.jsonl"), res_pairs).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_klaw-emit"))
+        .arg("checks")
+        .arg("--in")
+        .arg(&input)
+        .arg("--out")
+        .arg(tmp.path().join("out"))
+        .arg("--mutations")
+        .arg(mutations)
+        .arg("--jobs")
+        .arg("1")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn issue_747_unclassified_res_pair_errors_and_preserves_mutations() {
+    let tmp = TmpDir::new("res-unclassified");
+    let mutations = tmp.path().join("mutations.jsonl");
+    fs::write(&mutations, "이전 기록\n").unwrap();
+    // why 문구가 한 글자 다른 해소 쌍은 조용히 사라지지 않는다.
+    let out = run_checks(&tmp, "{\"why\":\"알 수 없는 해소 사유\"}\n", &mutations);
+    assert_eq!(out.status.code(), Some(1), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(fs::read_to_string(&mutations).unwrap(), "이전 기록\n", "실패한 실행이 변이 기록을 지우면 안 된다");
+    // 알려진 건너뜀(인증서·만료)은 세어 보고하고 성공한다.
+    let expired = "부칙이 정한 효력 기한이 기준일 전에 지난 조항의 규범이다 (faults.jsonl provisionExpired, 날짜 비교는 Lean Periods.lean)";
+    let ok = run_checks(
+        &tmp,
+        &format!("{{\"why\":\"조건이 서로 배타\"}}\n{{\"why\":\"{expired}\"}}\n"),
+        &mutations,
+    );
+    assert_eq!(ok.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&ok.stderr));
+    assert!(String::from_utf8_lossy(&ok.stdout).contains("\"res_skipped\": 2"), "{}", String::from_utf8_lossy(&ok.stdout));
+    // 여러 갈래 동시 해당도 오류다.
+    let multi = run_checks(&tmp, "{\"a_full\":{},\"marker\":\"true\"}\n", &mutations);
+    assert_eq!(multi.status.code(), Some(1), "stderr={}", String::from_utf8_lossy(&multi.stderr));
+}
+
+#[test]
+fn issue_747_shards_and_cli_reject_injection_duplicates_and_huge_jobs() {
+    let tmp = TmpDir::new("shards-cli");
+    let mods = tmp.path().join("mods.json");
+    for bad in ["[123]", "[null]", "[\"KLawC.Core\", \"X\\nimport Evil\"]"] {
+        fs::write(&mods, bad).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_klaw-emit"))
+            .arg("shards").arg("--mods").arg(&mods).arg("--out").arg(tmp.path().join("out"))
+            .output().unwrap();
+        assert_ne!(out.status.code(), Some(0), "입력 {bad} 를 받아들이면 안 된다");
+    }
+    assert!(!tmp.path().join("out/lean/KLawC.lean").exists());
+    // 중복 옵션과 거대한 --jobs 는 패닉이 아니라 사용법 오류다.
+    let dup = Command::new(env!("CARGO_BIN_EXE_klaw-emit"))
+        .args(["shards", "--mods", "a", "--mods", "b", "--out", "c"])
+        .output().unwrap();
+    assert_eq!(dup.status.code(), Some(2));
+    let huge = Command::new(env!("CARGO_BIN_EXE_klaw-emit"))
+        .args(["checks", "--in", "a", "--out", "b", "--jobs", "999999999"])
+        .output().unwrap();
+    assert_eq!(huge.status.code(), Some(2), "stderr={}", String::from_utf8_lossy(&huge.stderr));
+}
