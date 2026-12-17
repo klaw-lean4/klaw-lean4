@@ -82,49 +82,61 @@ fn has_public_ipv4(text: &str) -> bool {
 
 /// IPv6 주소를 본다 (#719). 시각(`12:30:45`)과 갈리도록 `::` 가 있거나 8마디일 때만 주소로 본다.
 fn has_global_ipv6(text: &str) -> bool {
-    let mut chunk = String::new();
-    let mut chunks: Vec<String> = Vec::new();
-    for c in text.chars() {
+    let mut start: Option<usize> = None;
+    for (idx, c) in text.char_indices() {
         if c.is_ascii_hexdigit() || c == ':' {
-            chunk.push(c);
-        } else if !chunk.is_empty() {
-            chunks.push(std::mem::take(&mut chunk));
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(s) = start.take() {
+            if is_global_ipv6(&text[s..idx]) {
+                return true;
+            }
         }
     }
-    if !chunk.is_empty() {
-        chunks.push(chunk);
+    if let Some(s) = start {
+        if is_global_ipv6(&text[s..]) {
+            return true;
+        }
     }
-    chunks.iter().any(|c| is_global_ipv6(c))
+    false
 }
 
 fn is_global_ipv6(s: &str) -> bool {
     if s.len() > 45 || !s.contains(':') {
         return false;
     }
-    let groups: Vec<&str> = s.split(':').collect();
-    if groups.len() > 9 {
+    let mut count = 0usize;
+    let mut has_gap = false;
+    for g in s.split(':') {
+        count += 1;
+        if g.len() > 4 {
+            return false;
+        }
+        if g.is_empty() {
+            has_gap = true;
+        }
+    }
+    if count > 9 {
         return false;
     }
-    if groups.iter().any(|g| g.len() > 4) {
-        return false;
-    }
-    let has_gap = groups.iter().any(|g| g.is_empty());
-    if has_gap && groups.len() < 3 {
+    if has_gap && count < 3 {
         // `:`·`By:` 처럼 우연히 남은 조각은 주소가 아니다
         return false;
     }
-    if !has_gap && groups.len() != 8 {
+    if !has_gap && count != 8 {
         return false;
     }
-    let lower = s.to_ascii_lowercase();
-    if lower == "::" || lower == "::1" || lower == "0:0:0:0:0:0:0:1" {
-        return false;
-    }
-    if lower.starts_with("fe80")
-        || lower.starts_with("fc")
-        || lower.starts_with("fd")
-        || lower.starts_with("ff")
+    if s.eq_ignore_ascii_case("::")
+        || s.eq_ignore_ascii_case("::1")
+        || s.eq_ignore_ascii_case("0:0:0:0:0:0:0:1")
     {
+        return false;
+    }
+    let starts_icase = |prefix: &str| {
+        s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+    };
+    if starts_icase("fe80") || starts_icase("fc") || starts_icase("fd") || starts_icase("ff") {
         return false;
     }
     true
@@ -256,15 +268,18 @@ fn tokenize_shell(cmd: &str) -> Vec<String> {
 /// 인용부호 밖의 명령 치환(`$(…)`, 백틱)이 있는지 본다.
 ///
 /// 작은따옴표 안의 글자는 셸이 펼치지 않으므로 치환으로 보지 않는다.
+/// 다만 큰따옴표 안의 작은따옴표(`"don't $(...)"`)는 일반 글자이므로 치환 탐지를 끄지 않는다.
 fn has_unquoted_substitution(cmd: &str) -> bool {
     let mut in_single = false;
+    let mut in_double = false;
     let mut chars = cmd.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '\\' if !in_single => {
                 chars.next();
             }
-            '\'' => in_single = !in_single,
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
             '`' if !in_single => return true,
             '$' if !in_single && chars.peek() == Some(&'(') => return true,
             _ => {}
@@ -427,7 +442,7 @@ fn bash_texts(cmd: &str, base: &Path, home: &Path) -> Option<(Vec<String>, Vec<S
         return None;
     }
     let mut kept = Vec::new();
-    let mut files = Vec::new();
+    let mut files: Vec<(String, PathBuf, bool)> = Vec::new();
     let mut cwd = base.to_path_buf();
     let mut cwd_known = true;
     let mut git_chain = false;
@@ -461,7 +476,7 @@ fn bash_texts(cmd: &str, base: &Path, home: &Path) -> Option<(Vec<String>, Vec<S
         }
         if FILE_FLAGS.contains(&t) {
             if !nxt.is_empty() {
-                files.push(nxt.to_string());
+                files.push((nxt.to_string(), cwd.clone(), cwd_known));
             }
             i += 2;
             continue;
@@ -470,15 +485,15 @@ fn bash_texts(cmd: &str, base: &Path, home: &Path) -> Option<(Vec<String>, Vec<S
             if !nxt.is_empty() {
                 if let Some((k, v)) = nxt.split_once('=') {
                     if let Some(fp) = v.strip_prefix('@') {
-                        files.push(fp.to_string());
+                        files.push((fp.to_string(), cwd.clone(), cwd_known));
                         kept.push(k.to_string());
                     } else {
                         kept.push(nxt.to_string());
                     }
                 } else if t == "-F" {
-                    files.push(nxt.to_string());
+                    files.push((nxt.to_string(), cwd.clone(), cwd_known));
                 } else if let Some(fp) = nxt.strip_prefix('@') {
-                    files.push(fp.to_string());
+                    files.push((fp.to_string(), cwd.clone(), cwd_known));
                 } else {
                     kept.push(nxt.to_string());
                 }
@@ -488,22 +503,22 @@ fn bash_texts(cmd: &str, base: &Path, home: &Path) -> Option<(Vec<String>, Vec<S
         }
         if let Some((flag, val)) = t.split_once('=') {
             if FILE_FLAGS.contains(&flag) {
-                files.push(val.to_string());
+                files.push((val.to_string(), cwd.clone(), cwd_known));
                 i += 1;
                 continue;
             }
             if FIELD_FLAGS.contains(&flag) {
                 if let Some((k, v)) = val.split_once('=') {
                     if let Some(fp) = v.strip_prefix('@') {
-                        files.push(fp.to_string());
+                        files.push((fp.to_string(), cwd.clone(), cwd_known));
                         kept.push(k.to_string());
                     } else {
                         kept.push(val.to_string());
                     }
                 } else if let Some(fp) = val.strip_prefix('@') {
-                    files.push(fp.to_string());
+                    files.push((fp.to_string(), cwd.clone(), cwd_known));
                 } else if flag == "-F" {
-                    files.push(val.to_string());
+                    files.push((val.to_string(), cwd.clone(), cwd_known));
                 } else {
                     kept.push(t.to_string());
                 }
@@ -515,20 +530,26 @@ fn bash_texts(cmd: &str, base: &Path, home: &Path) -> Option<(Vec<String>, Vec<S
         if let Some(rest) = t.strip_prefix("-F").filter(|r| !r.is_empty()) {
             if let Some((k, v)) = rest.split_once('=') {
                 if let Some(fp) = v.strip_prefix('@') {
-                    files.push(fp.to_string());
+                    files.push((fp.to_string(), cwd.clone(), cwd_known));
                     kept.push(k.to_string());
-                    i += 1;
-                    continue;
+                } else {
+                    kept.push(rest.to_string());
                 }
+                i += 1;
+                continue;
             }
-            files.push(rest.strip_prefix('@').unwrap_or(rest).to_string());
+            files.push((
+                rest.strip_prefix('@').unwrap_or(rest).to_string(),
+                cwd.clone(),
+                cwd_known,
+            ));
             i += 1;
             continue;
         }
         if let Some(rest) = t.strip_prefix("-f").filter(|r| !r.is_empty()) {
             if let Some((k, v)) = rest.split_once('=') {
                 if let Some(fp) = v.strip_prefix('@') {
-                    files.push(fp.to_string());
+                    files.push((fp.to_string(), cwd.clone(), cwd_known));
                     kept.push(k.to_string());
                     i += 1;
                     continue;
@@ -540,8 +561,8 @@ fn bash_texts(cmd: &str, base: &Path, home: &Path) -> Option<(Vec<String>, Vec<S
     }
     let mut res = vec![kept.join(" ")];
     let mut file_hits = Vec::new();
-    for f in files {
-        let (content, err_hit) = read_file_checked(&f, &cwd, home, cwd_known);
+    for (f, f_cwd, f_cwd_known) in files {
+        let (content, err_hit) = read_file_checked(&f, &f_cwd, home, f_cwd_known);
         if let Some(text) = content {
             res.push(text);
         }
@@ -1061,6 +1082,47 @@ mod tests {
             let hits = check("Bash", &serde_json::json!({ "command": fifo_cmd }));
             assert!(!hits.is_empty(), "FIFO body-file must be blocked");
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catches_substitution_after_apostrophe_in_double_quotes_and_keeps_per_command_cwd_and_inline_f_field() {
+        let dir = temp_dir("edge719");
+        let sub = dir.join("sub");
+        let other = dir.join("other");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(sub.join("clean.md"), "깨끗한 본문").unwrap();
+        let home = Path::new("/home/tester");
+
+        // 큰따옴표 안 작은따옴표 뒤 명령 치환은 차단해야 한다.
+        let hits = hits_with(
+            "git commit -m \"don't $(cat secret.txt)\"",
+            &dir,
+            home,
+        );
+        assert!(
+            hits.iter().any(|h| h.contains("명령 치환")),
+            "apostrophe inside double quotes must not disable substitution check: {hits:?}"
+        );
+
+        // 명령 뒤의 `cd other` 가 앞선 `--body-file` 의 기준 폴더를 덮어쓰지 않아야 한다.
+        let hits = hits_with(
+            "cd sub && gh issue create --body-file clean.md && cd ../other",
+            &dir,
+            home,
+        );
+        assert!(hits.is_empty(), "per-command cwd must be preserved: {hits:?}");
+
+        // `-Fkey=value` (`@` 없음)는 파일 경로가 아니라 값으로 검사한다.
+        let clean_hits = hits_with("gh api repos/o/r/issues -Ftitle=hello", &dir, home);
+        assert!(clean_hits.is_empty(), "clean -Fkey=val must pass: {clean_hits:?}");
+        let bad_hits = hits_with("gh api repos/o/r/issues -Fbody=sudo", &dir, home);
+        assert!(
+            bad_hits.iter().any(|h| h.contains("sudo")),
+            "sensitive -Fkey=val must be caught by content rule: {bad_hits:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

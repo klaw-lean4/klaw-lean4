@@ -152,18 +152,29 @@ fn index_rows(readme: &Path) -> Result<SkillIndex, String> {
 /// 스킴이 없거나 scp 꼴(`git@github.com:org/repo`)로 적어도 원격으로 본다.
 /// 그래야 표기만 바꿔 고정 커밋·LICENSE·고지 검사를 건너뛰지 못한다.
 fn looks_remote(cell: &str) -> bool {
-    let scheme = Regex::new(r"(?i)\b[a-z][a-z0-9+.-]*://").expect("valid scheme regex");
+    use std::sync::OnceLock;
+    static SCHEME_RX: OnceLock<Regex> = OnceLock::new();
+    static HOST_RX: OnceLock<Regex> = OnceLock::new();
+    static SCP_RX: OnceLock<Regex> = OnceLock::new();
+
+    let scheme = SCHEME_RX.get_or_init(|| {
+        Regex::new(r"(?i)\b[a-z][a-z0-9+.-]*://").expect("valid scheme regex")
+    });
     if scheme.is_match(cell) {
         return true;
     }
-    let host_path = Regex::new(
-        r"(?i)(?:github\.com|gitlab\.com|bitbucket\.org|codeberg\.org|huggingface\.co|sourceforge\.net)/[A-Za-z0-9_.-]+",
-    )
-    .expect("valid host regex");
+    let host_path = HOST_RX.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:github\.com|gitlab\.com|bitbucket\.org|codeberg\.org|huggingface\.co|sourceforge\.net)/[A-Za-z0-9_.-]+",
+        )
+        .expect("valid host regex")
+    });
     if host_path.is_match(cell) {
         return true;
     }
-    let scp = Regex::new(r"[A-Za-z0-9_.-]+@[A-Za-z0-9.-]+:[^\s]").expect("valid scp regex");
+    let scp = SCP_RX.get_or_init(|| {
+        Regex::new(r"[A-Za-z0-9_.-]+@[A-Za-z0-9.-]+:[^\s]").expect("valid scp regex")
+    });
     scp.is_match(cell)
 }
 

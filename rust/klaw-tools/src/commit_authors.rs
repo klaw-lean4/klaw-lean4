@@ -117,13 +117,14 @@ fn extract_trailers(body: &str) -> Vec<(&'static str, String)> {
         Regex::new(r"[^\s<>@,;()]+@[^\s<>@,;()]+").expect("valid trailer email regex");
     for raw in body.lines() {
         let line = raw.trim_end_matches('\r').trim_start();
-        let lower = line.to_lowercase();
         for (key, field) in TRAILERS {
-            let Some(rest) = lower
-                .strip_prefix(key)
-                .and_then(|r| r.strip_prefix(':'))
-                .map(|_| &line[key.len() + 1..])
-            else {
+            if line.len() <= key.len()
+                || !line.is_char_boundary(key.len())
+                || !line[..key.len()].eq_ignore_ascii_case(key)
+            {
+                continue;
+            }
+            let Some(rest) = line[key.len()..].strip_prefix(':') else {
                 continue;
             };
             let mut found = false;
