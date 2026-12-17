@@ -64,6 +64,7 @@ pub fn banner_svg(dark: bool) -> String {
 }
 
 /// 세 SVG 를 한꺼번에 임시 파일로 쓴 뒤 이름을 바꿔, 중간 실패로 앞 파일만 바뀐 상태를 남기지 않는다.
+/// 이름 바꾸기 단계에서 실패하면 이미 바꾼 파일을 백업으로 되돌린다.
 /// 출력 파일이 심볼릭 링크면 링크 대상을 덮어쓰지 않고 거부한다.
 fn write_all(out: &Path, files: &[(&str, String)]) -> Result<(), String> {
     for (name, _) in files {
@@ -92,13 +93,49 @@ fn write_all(out: &Path, files: &[(&str, String)]) -> Result<(), String> {
         }
         temps.push((tmp, name));
     }
-    for (tmp, name) in &temps {
+    commit_temps(out, &temps)
+}
+
+/// 임시 파일들을 제자리로 옮긴다. 기존 파일은 먼저 백업으로 비켜 두고,
+/// 중간에 실패하면 이미 옮긴 파일을 지우고 백업을 되돌려 부분 상태를 남기지 않는다.
+fn commit_temps(out: &Path, temps: &[(std::path::PathBuf, &str)]) -> Result<(), String> {
+    // (백업 경로, 이름) — 기존 파일이 있던 것만.
+    let mut backups: Vec<(std::path::PathBuf, &str)> = Vec::new();
+    let restore = |backups: &[(std::path::PathBuf, &str)], placed: &[&str]| {
+        for name in placed {
+            let _ = fs::remove_file(out.join(name));
+        }
+        for (bak, name) in backups {
+            let _ = fs::rename(bak, out.join(name));
+        }
+    };
+    for (_, name) in temps {
+        let target = out.join(name);
+        if fs::symlink_metadata(&target).is_ok() {
+            let bak = out.join(format!(".{name}.bak-{}", std::process::id()));
+            if let Err(e) = fs::rename(&target, &bak) {
+                restore(&backups, &[]);
+                for (p, _) in temps {
+                    let _ = fs::remove_file(p);
+                }
+                return Err(format!("{name} 백업 실패: {e}"));
+            }
+            backups.push((bak, name));
+        }
+    }
+    let mut placed: Vec<&str> = Vec::new();
+    for (tmp, name) in temps {
         if let Err(e) = fs::rename(tmp, out.join(name)) {
-            for (p, _) in &temps {
+            restore(&backups, &placed);
+            for (p, _) in temps {
                 let _ = fs::remove_file(p);
             }
             return Err(format!("{name} 이름 바꾸기 실패: {e}"));
         }
+        placed.push(name);
+    }
+    for (bak, _) in &backups {
+        let _ = fs::remove_file(bak);
     }
     Ok(())
 }
@@ -149,6 +186,33 @@ mod tests {
         let p = std::env::temp_dir().join(format!("klaw_brand_{name}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&p);
         p
+    }
+
+    #[test]
+    fn commit_temps_rolls_back_on_rename_failure() {
+        let dir = tmp("rollback");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.svg"), "old-a").unwrap();
+        fs::write(dir.join("b.svg"), "old-b").unwrap();
+        let tmp_a = dir.join(".a.svg.tmp-test");
+        fs::write(&tmp_a, "new-a").unwrap();
+        // 두 번째 임시 파일이 없어 이름 바꾸기가 중간에 실패한다.
+        let temps = vec![
+            (tmp_a, "a.svg"),
+            (dir.join(".b.svg.tmp-test"), "b.svg"),
+        ];
+        assert!(commit_temps(&dir, &temps).is_err());
+        // 먼저 바꾼 a.svg 도 옛 내용으로 돌아오고 백업·임시 파일이 남지 않는다.
+        assert_eq!(fs::read_to_string(dir.join("a.svg")).unwrap(), "old-a");
+        assert_eq!(fs::read_to_string(dir.join("b.svg")).unwrap(), "old-b");
+        let leftovers: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp-") || n.contains(".bak-"))
+            .collect();
+        assert!(leftovers.is_empty(), "잔류 파일: {leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -48,13 +48,23 @@ fn norm_text(s: &str) -> String {
 }
 
 fn mnorm(s: &str) -> String {
-    static RX_DQ: OnceLock<Regex> = OnceLock::new();
-    static RX_SQ: OnceLock<Regex> = OnceLock::new();
-    let n = norm_text(s);
-    let rx_dq = RX_DQ.get_or_init(|| Regex::new(r#""[^"]*""#).unwrap());
-    let rx_sq = RX_SQ.get_or_init(|| Regex::new(r"'[^']*'").unwrap());
-    let s1 = rx_dq.replace_all(&n, "''");
-    rx_sq.replace_all(&s1, "''").into_owned()
+    // 따옴표 안의 정의어·인용어를 삭제하지 않고 원문 그대로 정규화한다 (#664).
+    // 지우면 정의어가 다른 후보가 원문과 `exact` 로 일치하는 침묵 통과가 된다.
+    norm_text(s)
+}
+
+/// 감사 대상 파일의 출처 분류. 상대 경로 첫 조각을 그대로 쓰고(`law`·`admrul`·`ordin` 등),
+/// 루트에 바로 있는 파일은 `law` 로 본다.
+fn source_of(rel: &Path) -> String {
+    let comps: Vec<&str> = rel
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    if comps.len() >= 2 {
+        comps[0].to_string()
+    } else {
+        "law".to_string()
+    }
 }
 
 fn art_label(code: i64) -> String {
@@ -465,7 +475,7 @@ fn match_slots(cand: &str, text: &str) -> bool {
             return false;
         };
         let start = pos + off;
-        if i > 0 && start - pos > MAX_SLOT_GAP {
+        if i > 0 && text[pos..start].chars().count() > MAX_SLOT_GAP {
             return false;
         }
         pos = start + f.len();
@@ -801,8 +811,9 @@ pub fn run(args: &[String]) -> i32 {
     let mut malformed = 0usize;
 
     'outer: for fpath in files {
-        let rel = fpath.strip_prefix(&build).unwrap_or(&fpath).to_string_lossy().to_string();
-        let source = if rel.starts_with("ordin") { "ordin" } else { "law" }.to_string();
+        let rel_path = fpath.strip_prefix(&build).unwrap_or(&fpath);
+        let rel = rel_path.to_string_lossy().to_string();
+        let source = source_of(rel_path);
         let base = fpath.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
         let txt = match fs::read_to_string(&fpath) {
             Ok(t) => t,
@@ -964,9 +975,45 @@ mod tests {
     }
 
     #[test]
-    fn mnorm_strips_quotes_and_spaces() {
-        assert_eq!(mnorm(r#"제1조 "용어"란 테스트"#), "제1조''란테스트");
+    fn mnorm_preserves_quoted_terms_and_strips_spaces() {
+        assert_eq!(mnorm(r#"제1조 "용어"란 테스트"#), r#"제1조"용어"란테스트"#);
         assert_eq!(art_label(3002), "제3조의2");
+    }
+
+    #[test]
+    fn match_text_rejects_mismatched_quotes_and_slot_only_matches() {
+        let law_txt = mnorm(r#""개인정보"란 살아 있는 개인에 관한 정보를 말한다. 위원장은 이를 보호하여야 한다."#);
+        let texts = vec![("law", law_txt)];
+
+        // 따옴표 안의 정의어가 다르면 exact 로 일치하지 않아야 한다 (#664).
+        let (st_q, _, _) = match_text(r#""완전허위용어"란 살아 있는 개인에 관한 정보를 말한다."#, &texts);
+        assert_eq!(st_q, "missing");
+
+        // ⟨위원장⟩ 한 단어만 원문에 있고 비슬롯 문장이 완전히 다르면 missing 이어야 한다.
+        let (st_slot, _, _) = match_text("⟨위원장⟩ 원문에 전혀 없는 유령 제999조 처벌 조항", &texts);
+        assert_eq!(st_slot, "missing");
+
+        // 비슬롯 조각이 모두 순서대로 원문에 존재하면 exact 로 인정한다.
+        let (st_ok, _, _) = match_text("⟨위원장⟩은 이를 보호하여야 한다.", &texts);
+        assert_eq!(st_ok, "exact");
+    }
+
+    #[test]
+    fn slot_gap_is_measured_in_chars_not_bytes() {
+        // 한글 200자는 600바이트지만 문자 수로는 상한 500 안이다.
+        let cand = "⟨가나다라마바⟩⟨사아자차카타⟩";
+        let near = format!("가나다라마바{}사아자차카타", "한".repeat(200));
+        assert!(match_slots(cand, &near));
+        let far = format!("가나다라마바{}사아자차카타", "한".repeat(MAX_SLOT_GAP + 1));
+        assert!(!match_slots(cand, &far));
+    }
+
+    #[test]
+    fn source_of_uses_first_path_component() {
+        assert_eq!(source_of(Path::new("admrul/conflicts.jsonl")), "admrul");
+        assert_eq!(source_of(Path::new("ordin/conflicts.jsonl")), "ordin");
+        assert_eq!(source_of(Path::new("law/conflicts.jsonl")), "law");
+        assert_eq!(source_of(Path::new("conflicts.jsonl")), "law");
     }
 
     #[test]

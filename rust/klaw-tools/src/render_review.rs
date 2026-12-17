@@ -89,6 +89,34 @@ fn md_inline(s: &str) -> String {
     out
 }
 
+fn is_shard_dir(dir: &Path) -> bool {
+    let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let b = name.as_bytes();
+    b.len() >= 2 && b[0] == b'p' && b[1..].iter().all(u8::is_ascii_digit)
+}
+
+/// 부모 폴더의 `summary.json` 이 샤드 빌드라고 말할 때만 `p00..` 샤드를 수집한다.
+/// 비샤드 재빌드 뒤 남은 옛 샤드 폴더를 함께 수집하면 낡은 발견이 섞인다.
+/// 요약이 없거나 읽히지 않으면 옛 동작대로 수집한다.
+fn shards_active(dir: &Path) -> bool {
+    let top = dir.join("summary.json");
+    if !top.is_file() {
+        return true;
+    }
+    match fs::read_to_string(&top)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+    {
+        Some(Value::Object(obj)) => match obj.get("shards") {
+            None => false,
+            Some(Value::Array(a)) => !a.is_empty(),
+            Some(Value::Number(n)) => n.as_i64().is_some_and(|x| x > 0),
+            _ => false,
+        },
+        _ => true,
+    }
+}
+
 /// 후보 파일 목록. 최상위에 파일이 있어도 하위 코퍼스 산출물을 함께 모은다.
 fn candidate_files(root: &Path) -> Vec<(String, PathBuf)> {
     let mut out: Vec<(String, PathBuf)> = Vec::new();
@@ -103,6 +131,9 @@ fn candidate_files(root: &Path) -> Vec<(String, PathBuf)> {
         for ent in rd.flatten() {
             let p = ent.path();
             if p.is_dir() {
+                if is_shard_dir(&p) && !shards_active(root) {
+                    continue;
+                }
                 queue.push((p, 1));
             }
         }
@@ -124,6 +155,9 @@ fn candidate_files(root: &Path) -> Vec<(String, PathBuf)> {
             let Some(name) = p.file_name().and_then(|s| s.to_str()) else { continue };
             if p.is_dir() {
                 if name.starts_with('.') || SKIP_DIRS.contains(&name) {
+                    continue;
+                }
+                if is_shard_dir(&p) && !shards_active(&dir) {
                     continue;
                 }
                 queue.push((p, depth + 1));
@@ -796,6 +830,28 @@ mod tests {
         assert_eq!(art_label(-1), "미상");
         assert_eq!(art_of(&serde_json::json!({"art": 5000.0})).0, "제5조");
         assert_eq!(art_of(&serde_json::json!({"art": 5000.5})).0, "미상");
+    }
+
+    #[test]
+    fn stale_shard_dirs_are_skipped_when_summary_says_no_shards() {
+        let dir = tmp("shards");
+        fs::create_dir_all(dir.join("p00")).unwrap();
+        fs::write(dir.join("faults.jsonl"), "{}\n").unwrap();
+        fs::write(dir.join("p00/faults.jsonl"), "{}\n").unwrap();
+        let rels = |d: &Path| -> Vec<String> {
+            candidate_files(d).into_iter().map(|(r, _)| r).collect()
+        };
+        // 요약이 없으면 옛 동작대로 샤드도 수집한다.
+        assert!(rels(&dir).iter().any(|r| r.contains("p00")), "{:?}", rels(&dir));
+        // 비샤드 재빌드 요약이면 남은 옛 샤드를 수집하지 않는다.
+        fs::write(dir.join("summary.json"), "{\"shards\": []}").unwrap();
+        assert!(!rels(&dir).iter().any(|r| r.contains("p00")), "{:?}", rels(&dir));
+        fs::write(dir.join("summary.json"), "{}").unwrap();
+        assert!(!rels(&dir).iter().any(|r| r.contains("p00")), "{:?}", rels(&dir));
+        // 샤드 빌드 요약이면 수집한다.
+        fs::write(dir.join("summary.json"), "{\"shards\": [{}]}").unwrap();
+        assert!(rels(&dir).iter().any(|r| r.contains("p00")), "{:?}", rels(&dir));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -7,7 +7,10 @@
 //! `propose` 는 LLM 없이 읽히는 문장의 어절 빈도표만으로 안을 낸다(`--no-llm` 모드). LLM 호출 옵션은
 //! 구현이 없으므로 받아만 두지 않고 오류로 끝낸다.
 
-use ksem_front::{analyze_item, analyze_text};
+use ksem_front::kterm::TermTable;
+use ksem_front::{
+    analyze_item, analyze_item_with_table, analyze_text, analyze_text_with_table, V,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -399,6 +402,18 @@ fn accept_rules(path: &Path, accepted: &[Value]) -> Result<usize, String> {
     Ok(added)
 }
 
+fn is_text_all_ok(out: &[V]) -> bool {
+    !out.is_empty() && out.iter().all(|v| matches!(v.get("ok"), Some(V::Bool(true))))
+}
+
+fn rec_parses_with_table(rec: &FailRec, table: &TermTable) -> bool {
+    if rec.unit == "item" || rec.unit == "mok" {
+        analyze_item_with_table(&rec.text, table).0
+    } else {
+        is_text_all_ok(&analyze_text_with_table(&rec.text, false, table))
+    }
+}
+
 fn run_gate(
     build: &Path,
     work: &Path,
@@ -422,6 +437,7 @@ fn run_gate(
         Err(e) => { eprintln!("[gate] {e}"); return 1; }
     };
     let known = rules_path.as_deref().map(known_rule_names).unwrap_or_default();
+    let empty_table = TermTable::empty();
 
     let mut ok_cnt = 0usize;
     let mut total = 0usize;
@@ -473,10 +489,16 @@ fn run_gate(
                         continue;
                     }
                     let rewritten = rec.text.replace(f, t);
+                    if rewritten == rec.text {
+                        continue;
+                    }
+                    // 원래 읽히지 않던 문장이 치환 뒤 읽힐 때만 이득으로 센다.
+                    // 치환문이 여전히 파싱 실패(`ok: false`)이거나 원문이 이미 읽히면 세지 않는다.
                     let parsed_ok = if rec.unit == "item" || rec.unit == "mok" {
-                        analyze_item(&rewritten).0
+                        !analyze_item(&rec.text).0 && analyze_item(&rewritten).0
                     } else {
-                        !analyze_text(&rewritten, false).is_empty()
+                        !is_text_all_ok(&analyze_text(&rec.text, false))
+                            && is_text_all_ok(&analyze_text(&rewritten, false))
                     };
                     if parsed_ok {
                         gain += rec.count;
@@ -486,8 +508,22 @@ fn run_gate(
                     why = Some(format!("새로 읽히는 문장이 {gain}개"));
                 }
             } else if let Some(n) = noun {
-                // 명사 후보의 증거는 '낱말+조사' 빈도이며, 이득은 문장 수로 잰다.
-                gain = fails.iter().filter(|r| r.text.contains(n)).map(|r| r.count).sum();
+                // 명사 후보도 실파싱으로 잰다. 후보 명사를 넣은 표로 새로 읽히는
+                // 문장만 이득이며, `--min-gain` 에 못 미치면 받지 않는다.
+                let cand_table = TermTable::from_entries(vec![n.to_string()], vec![]);
+                for rec in &fails {
+                    if !rec.text.contains(n) {
+                        continue;
+                    }
+                    if !rec_parses_with_table(rec, &empty_table)
+                        && rec_parses_with_table(rec, &cand_table)
+                    {
+                        gain += rec.count;
+                    }
+                }
+                if gain < min_gain {
+                    why = Some(format!("새로 읽히는 문장이 {gain}개"));
+                }
             }
         }
         let ok = why.is_none();
@@ -509,6 +545,11 @@ fn run_gate(
     println!("[gate] 안 {total}개, 받음 {ok_cnt}개");
     if total == 0 {
         eprintln!("[gate] 받을 안이 없습니다: {}", pfile.display());
+        return 1;
+    }
+    if malformed > 0 {
+        // 손상 행이 있으면 판정표는 남기되 성공으로 끝내지 않고 `--accept` 도 진행하지 않는다.
+        eprintln!("[gate] 해석하지 못한 제안 행이 있어 규칙 표를 바꾸지 않았습니다");
         return 1;
     }
     if accept {
@@ -772,13 +813,14 @@ mod tests {
             ),
         )
         .unwrap();
+        // 손상 행(not-json)이 있으면 판정표는 남지만 종료 코드는 1이다.
         assert_eq!(run(&[
             "gate".into(),
             "--build".into(),
             build.to_string_lossy().into_owned(),
             "--work".into(),
             work.to_string_lossy().into_owned(),
-        ]), 0);
+        ]), 1);
         let verdict = fs::read_to_string(work.join("verdict.jsonl")).unwrap();
         let rows: Vec<Value> = verdict.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(rows.len(), 4, "해석 불가 행만 건너뛴다: {verdict}");
@@ -816,16 +858,54 @@ mod tests {
     }
 
     #[test]
+    fn gate_measures_noun_gain_and_enforces_min_gain() {
+        let root = tmp("gate_noun");
+        // 같은 실패 항목이 두 번 나와 count 2가 된다.
+        let row = "{\"ok\":false,\"text\":\"적극 또는 소극의 요건\",\"law\":\"000001\",\"art\":1000,\"unit\":\"item\"}\n";
+        let body = row.repeat(2)
+            + "{\"ok\":false,\"text\":\"무관한 미파싱 문장\",\"law\":\"000001\",\"art\":2000,\"unit\":\"para\"}\n";
+        let build = write_build(&root, &[("law_1.jsonl", &body)]);
+        let work = root.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let props = work.join("proposals.jsonl");
+        fs::write(
+            &props,
+            concat!(
+                "{\"noun\":\"없는명사\"}\n",
+                "{\"noun\":\"적극\"}\n"
+            ),
+        )
+        .unwrap();
+
+        let rc = run_gate(&build, &work, Some(&props), 2, false, None);
+        assert_eq!(rc, 0);
+        let lines: Vec<Value> = fs::read_to_string(work.join("verdict.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["rule"], "N:없는명사");
+        assert_eq!(lines[0]["ok"], false, "gain 0 명사안은 min_gain 2 에서 거부되어야 함");
+        assert_eq!(lines[0]["gain"], 0);
+        assert_eq!(lines[1]["rule"], "N:적극");
+        assert_eq!(lines[1]["ok"], true, "실제 2건 구제한 명사안은 채택되어야 함");
+        assert_eq!(lines[1]["gain"], 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn accept_adds_accepted_rules_to_table() {
         let root = tmp("accept");
-        let build = write_build(&root, &[("law_1.jsonl", "{\"ok\":false,\"text\":\"가나다라마바사아 한다\"}\n")]);
+        // 명사안을 넣어야 읽히는 실패 항목이라야 이득으로 세어진다.
+        let build = write_build(&root, &[("law_1.jsonl", "{\"ok\":false,\"text\":\"적극 또는 소극의 요건\",\"law\":\"시험법\",\"art\":1000,\"unit\":\"item\"}\n")]);
         let work = root.join("work");
         fs::create_dir_all(&work).unwrap();
         let rules = root.join("norm_rules.json");
         fs::write(&rules, "{\"rules\": [{\"find\":\"기존\",\"to\":\"기 존\"}], \"nouns\": []}\n").unwrap();
         fs::write(
             work.join("proposals.jsonl"),
-            "{\"find\":\"한다\",\"to\":\"한 다\",\"by\":\"vocab\",\"src\":{\"law\":\"시험법\"}}\n",
+            "{\"noun\":\"적극\",\"by\":\"vocab\",\"src\":{\"law\":\"시험법\"}}\n",
         )
         .unwrap();
         assert_eq!(run(&[
@@ -842,7 +922,8 @@ mod tests {
         ]), 0);
         let v: Value = serde_json::from_str(&fs::read_to_string(&rules).unwrap()).unwrap();
         let finds: Vec<&str> = v["rules"].as_array().unwrap().iter().map(|r| r["find"].as_str().unwrap()).collect();
-        assert!(finds.contains(&"기존") && finds.contains(&"한다"), "{finds:?}");
+        let nouns: Vec<&str> = v["nouns"].as_array().unwrap().iter().map(|r| r["noun"].as_str().unwrap()).collect();
+        assert!(finds.contains(&"기존") && nouns.contains(&"적극"), "{finds:?} {nouns:?}");
         // 이미 받은 규칙은 다시 받지 않으므로 --accept 는 아무것도 더하지 않고 실패로 끝난다.
         assert_eq!(run(&[
             "gate".into(),
@@ -857,7 +938,8 @@ mod tests {
             "--accept".into(),
         ]), 1);
         let v: Value = serde_json::from_str(&fs::read_to_string(&rules).unwrap()).unwrap();
-        assert_eq!(v["rules"].as_array().unwrap().len(), 2);
+        assert_eq!(v["rules"].as_array().unwrap().len(), 1);
+        assert_eq!(v["nouns"].as_array().unwrap().len(), 1);
         let _ = fs::remove_dir_all(&root);
     }
 }

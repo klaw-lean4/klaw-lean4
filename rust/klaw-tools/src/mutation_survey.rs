@@ -68,11 +68,146 @@ pub fn delete_article(text: &str, number: i64, branch: i64) -> Result<(String, S
     Ok((out, m.as_str().to_string()))
 }
 
-/// 법 안에서 다른 조를 가리키는 인용을 문서 순서대로 모은다(자기 조문 인용 제외, 서로 다른 대상만).
-pub fn find_referenced_articles(text: &str) -> Vec<(i64, i64, String)> {
+fn is_self_citation_prefix(before: &str) -> bool {
+    static SELF_RX: OnceLock<Regex> = OnceLock::new();
+    let self_rx = SELF_RX
+        .get_or_init(|| Regex::new(r#"(?:^|[\s,(·ㆍ“"「\[])이\s*(?:법|영|규칙|조례)$"#).unwrap());
+    self_rx.is_match(before.trim_end())
+}
+
+fn is_chained_citation_gap(gap: &str) -> bool {
+    static CHAIN_GAP_RX: OnceLock<Regex> = OnceLock::new();
+    let rx = CHAIN_GAP_RX.get_or_init(|| {
+        Regex::new(
+            r"^(?:\s*(?:제\d+항|제\d+호(?:의\d+)?|[가-하거-허]목))*(?:\s*(?:및|또는|와|과|이나|나|부터|내지|에서|[~∼,·ㆍ]))+\s*$",
+        )
+        .unwrap()
+    });
+    rx.is_match(gap)
+}
+
+fn is_external_citation_prefix(before: &str) -> bool {
+    static BRACKET_LAW_RX: OnceLock<Regex> = OnceLock::new();
+    static BARE_LEVEL_RX: OnceLock<Regex> = OnceLock::new();
+    static NAMED_LAW_RX: OnceLock<Regex> = OnceLock::new();
+    let bracket_law_rx = BRACKET_LAW_RX.get_or_init(|| {
+        Regex::new(r"」\s*(?:시행령|시행규칙|규칙|조례)?$").unwrap()
+    });
+    let bare_level_rx = BARE_LEVEL_RX.get_or_init(|| {
+        Regex::new(r#"(?:^|[\s,(·ㆍ“"「\[])(?:같은\s*법|동법|법|영|시행령|시행규칙|규칙|조례)$"#).unwrap()
+    });
+    let named_law_rx = NAMED_LAW_RX.get_or_init(|| {
+        Regex::new(r"[가-힣]+(?:법률|법|시행령|시행규칙|규칙|조례|헌법|규정|기준|고시|훈령|예규)$").unwrap()
+    });
+
+    let trimmed = before.trim_end();
+    if trimmed.is_empty() || is_self_citation_prefix(trimmed) {
+        return false;
+    }
+    bracket_law_rx.is_match(trimmed)
+        || bare_level_rx.is_match(trimmed)
+        || named_law_rx.is_match(trimmed)
+}
+
+/// 본문 태그(`<조문내용>`, `<항내용>`, `<호내용>`, `<목내용>`) 내부의 순수 자기 법령 인용 후보를
+/// `(block 내 시작 바이트, block 내 끝 바이트, 조번호, 가지번호, 토큰)` 목록으로 반환한다.
+fn self_citations_in_block(block: &str) -> Vec<(usize, usize, i64, i64, String)> {
+    static BODY_TAG_RX: OnceLock<Regex> = OnceLock::new();
+    static LEAD_HEADING_RX: OnceLock<Regex> = OnceLock::new();
+    static NOTE_RX: OnceLock<Regex> = OnceLock::new();
     static CITE_RX: OnceLock<Regex> = OnceLock::new();
+    let body_tag_rx = BODY_TAG_RX.get_or_init(|| {
+        Regex::new(
+            r"(?s)<조문내용(?:\s[^>]*)?>.*?</조문내용>|<항내용(?:\s[^>]*)?>.*?</항내용>|<호내용(?:\s[^>]*)?>.*?</호내용>|<목내용(?:\s[^>]*)?>.*?</목내용>",
+        )
+        .unwrap()
+    });
+    let lead_heading_rx = LEAD_HEADING_RX
+        .get_or_init(|| Regex::new(r"^\s*제\d+조(?:의\d+)?(?:\([^)]*\))?").unwrap());
+    let note_rx = NOTE_RX.get_or_init(|| {
+        Regex::new(
+            r"<(?:개정|신설|전문개정|제목개정|타법개정|삭제|시행일)[^>]*>|\[(?:전문개정|본조신설|제목개정|타법개정|개정|신설|삭제)[^\]]*\]",
+        )
+        .unwrap()
+    });
     let cite_rx = CITE_RX.get_or_init(|| Regex::new(r"제(\d+)조(?:의(\d+))?").unwrap());
 
+    let mut out = Vec::new();
+    for m in body_tag_rx.find_iter(block) {
+        let tag_str = m.as_str();
+        let is_jo_body = tag_str.starts_with("<조문내용");
+        let Some(open_end) = tag_str.find('>') else { continue };
+        let Some(close_start) = tag_str.rfind("</") else { continue };
+        if open_end + 1 >= close_start {
+            continue;
+        }
+        let mut inner_start = m.start() + open_end + 1;
+        let mut inner_end = m.start() + close_start;
+        let raw_inner = &block[inner_start..inner_end];
+        if let Some(rest) = raw_inner.strip_prefix("<![CDATA[") {
+            if rest.ends_with("]]>") {
+                inner_start += 9;
+                inner_end -= 3;
+            }
+        }
+        let inner = &block[inner_start..inner_end];
+        let heading_skip = if is_jo_body {
+            lead_heading_rx.find(inner).map(|h| h.end()).unwrap_or(0)
+        } else {
+            0
+        };
+        let excluded: Vec<(usize, usize)> = note_rx
+            .find_iter(inner)
+            .map(|nm| (nm.start(), nm.end()))
+            .collect();
+
+        let mut prev_cite_end: Option<usize> = None;
+        let mut prev_was_external = false;
+        for cap in cite_rx.captures_iter(inner) {
+            let Some(full) = cap.get(0) else { continue };
+            if full.start() < heading_skip {
+                continue;
+            }
+            if excluded
+                .iter()
+                .any(|&(s, e)| full.start() >= s && full.end() <= e)
+            {
+                continue;
+            }
+            let before = &inner[heading_skip..full.start()];
+            let is_ext = if is_self_citation_prefix(before) {
+                false
+            } else if is_external_citation_prefix(before) {
+                true
+            } else if let Some(pe) = prev_cite_end {
+                prev_was_external && is_chained_citation_gap(&inner[pe..full.start()])
+            } else {
+                false
+            };
+            prev_cite_end = Some(full.end());
+            prev_was_external = is_ext;
+            if is_ext {
+                continue;
+            }
+            let rn: i64 = cap[1].parse().unwrap_or(0);
+            let rb: i64 = cap.get(2).and_then(|x| x.as_str().parse().ok()).unwrap_or(0);
+            if rn > 0 {
+                out.push((
+                    inner_start + full.start(),
+                    inner_start + full.end(),
+                    rn,
+                    rb,
+                    full.as_str().to_string(),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// 법 안에서 다른 조를 가리키는 인용을 문서 순서대로 모은다(자기 조문 인용 제외, 서로 다른 대상만).
+/// 타법 인용(`「민법」 제2조 및 제3조`)과 `<개정>` 주석 안 인용은 자기 참조로 세지 않는다.
+pub fn find_referenced_articles(text: &str) -> Vec<(i64, i64, String)> {
     let parsed: Vec<((i64, i64), &str)> = article_rx()
         .find_iter(text)
         .filter_map(|m| article_header(m.as_str()).map(|h| (h, m.as_str())))
@@ -83,15 +218,12 @@ pub fn find_referenced_articles(text: &str) -> Vec<(i64, i64, String)> {
     let mut out: Vec<(i64, i64, String)> = Vec::new();
     let mut seen: BTreeSet<(i64, i64)> = BTreeSet::new();
     for ((self_n, self_b), body) in &parsed {
-        for cap in cite_rx.captures_iter(body) {
-            let rn: i64 = cap[1].parse().unwrap_or(0);
-            let rb: i64 = cap.get(2).and_then(|x| x.as_str().parse().ok()).unwrap_or(0);
-            if rn > 0
-                && (rn, rb) != (*self_n, *self_b)
+        for (_, _, rn, rb, tok) in self_citations_in_block(body) {
+            if (rn, rb) != (*self_n, *self_b)
                 && existing.contains(&(rn, rb))
                 && seen.insert((rn, rb))
             {
-                out.push((rn, rb, cap[0].to_string()));
+                out.push((rn, rb, tok));
             }
         }
     }
@@ -124,22 +256,17 @@ pub fn replace_reference(
     if cite_token == replacement {
         return Err("same-value".into());
     }
-    static CITE_RX: OnceLock<Regex> = OnceLock::new();
-    let cite_rx = CITE_RX.get_or_init(|| Regex::new(r"제(\d+)조(?:의(\d+))?").unwrap());
-
     for m in article_rx().find_iter(text) {
         let s = m.as_str();
         let Some((n, b)) = article_header(s) else { continue };
         if n == target_no && b == target_br {
             continue;
         }
-        for cap in cite_rx.captures_iter(s) {
-            let rn: i64 = cap[1].parse().unwrap_or(0);
-            let rb: i64 = cap.get(2).and_then(|x| x.as_str().parse().ok()).unwrap_or(0);
-            let Some(full) = cap.get(0) else { continue };
-            if rn == target_no && rb == target_br && full.as_str() == cite_token {
-                let start = m.start() + full.start();
-                let end = m.start() + full.end();
+        // 타법 인용·개정 주석 안의 같은 토큰은 바꾸지 않는다.
+        for (cs, ce, rn, rb, tok) in self_citations_in_block(s) {
+            if rn == target_no && rb == target_br && tok == cite_token {
+                let start = m.start() + cs;
+                let end = m.start() + ce;
                 let mut out = String::with_capacity(text.len() - (end - start) + replacement.len());
                 out.push_str(&text[..start]);
                 out.push_str(replacement);
@@ -601,7 +728,7 @@ mod tests {
     fn referenced_articles_are_distinct_and_ordered() {
         let xml = "<법령>\
 <조문단위><조문번호>1</조문번호><조문내용>제1조 제2조와 제3조를 적용한다.</조문내용></조문단위>\
-<조문단위><조문번호>2</조문번호><조문내용>제1조에 따른다. 제9조는 없다.</조문내용></조문단위>\
+<조문단위><조문번호>2</조문번호><조문내용>제2조(정의) 제1조에 따른다. 제9조는 없다.</조문내용></조문단위>\
 <조문단위><조문번호>3</조문번호><조문내용>제3조.</조문내용></조문단위></법령>";
         assert_eq!(
             find_referenced_articles(xml),
@@ -611,6 +738,23 @@ mod tests {
                 (1, 0, "제1조".to_string())
             ]
         );
+    }
+
+    #[test]
+    fn referenced_articles_exclude_external_and_note_citations() {
+        // 「민법」 제2조 및 제3조는 타법 인용이라 자기 참조가 아니고,
+        // <개정> 주석 안 제2조도 세지 않는다. 자기 인용 제4조만 남는다.
+        let xml = "<법령>\
+<조문단위><조문번호>1</조문번호><조문내용>제1조(목적) 「민법」 제2조 및 제3조에 따른다. 제4조를 준용한다. <개정 제2조></조문내용></조문단위>\
+<조문단위><조문번호>2</조문번호><조문내용>제2조(정의) 정의이다.</조문내용></조문단위>\
+<조문단위><조문번호>3</조문번호><조문내용>제3조(적용) 적용한다.</조문내용></조문단위>\
+<조문단위><조문번호>4</조문번호><조문내용>제4조(특례) 특례이다.</조문내용></조문단위></법령>";
+        assert_eq!(
+            find_referenced_articles(xml),
+            vec![(4, 0, "제4조".to_string())]
+        );
+        // 타법 인용만 있는 토큰은 재작성 대상도 아니다.
+        assert!(replace_reference(xml, 2, 0, "제2조", "제99999조").is_err());
     }
 
     #[test]
