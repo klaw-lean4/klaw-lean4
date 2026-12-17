@@ -107,6 +107,7 @@ argerr() {
 }
 argerr argerr_unknown_flag "알 수 없는 인자" "" --replay KLawC --unknown-flag
 argerr argerr_missing_replay_value "루트 모듈 이름이 없음" "" --replay
+argerr argerr_empty_replay_value "루트 모듈 이름이 없음" "" --replay ""
 argerr argerr_extra_positional "위치 인자가 너무 많음" "" extra
 
 # LAKE_GATE_FRESH=1 에서도 루트 모듈이 import 하지 않는 모듈을 커널에 넣어야 한다 (#655-3)

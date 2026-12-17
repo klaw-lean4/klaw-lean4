@@ -181,6 +181,8 @@ p=$(mk_replay_proj replay_bad_flag)
 both unknown_flag_rejected "$p" 2 0 "" --bogus --replay Mini
 both extra_positional_rejected "$p" 2 0 "" 9999
 both replay_without_module_rejected "$p" 2 1 "" --replay
+both replay_empty_arg_rejected "$p" 2 1 "" --replay ""
+both replay_flag_as_value_rejected "$p" 2 1 "" --replay --bogus
 both replay_eq_empty_rejected "$p" 2 0 "" --replay=
 both replay_twice_rejected "$p" 2 0 "" --replay Mini --replay Mini
 # 인자가 모자라면(디렉터리만) 조용히 넘어가지 않고 사용법을 찍고 2 로 끝난다

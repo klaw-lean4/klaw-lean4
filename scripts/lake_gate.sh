@@ -31,11 +31,15 @@ while [ "$#" -gt 0 ]; do
     --replay)
       [ "$#" -ge 2 ] || die "--replay 에 루트 모듈 이름이 없음"
       [ -z "$replay" ] || die "--replay 가 두 번 주어짐"
-      replay=$2; shift 2 ;;
+      replay=$2
+      [ -n "$replay" ] || die "--replay 에 루트 모듈 이름이 없음"
+      [[ "$replay" != -* ]] || die "--replay 에 루트 모듈 이름이 없음: $replay"
+      shift 2 ;;
     --replay=*)
       [ -z "$replay" ] || die "--replay 가 두 번 주어짐"
       replay=${1#--replay=}
       [ -n "$replay" ] || die "--replay= 에 루트 모듈 이름이 없음"
+      [[ "$replay" != -* ]] || die "--replay= 에 루트 모듈 이름이 없음: $replay"
       shift ;;
     --)
       shift
