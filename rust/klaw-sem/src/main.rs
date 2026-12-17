@@ -5,7 +5,7 @@
 //!                [--coverage FILE] [--typing FILE] [--report FILE] [--chains-out FILE] [--knp-collect FILE]
 //!                [--kiwi-model DIR] [--kiwi-lib FILE] [--knp-templates FILE] [--knp-keep IDS.json]
 //!                [--penalty FILE] [--penalty-stats FILE] [--ord-deleg-only] [--ord-deleg FILE]
-//!                [--rec-ver JSON [--rec-todo IDS.json] [--rec-todo-out FILE]] [--ord-deleg FILE]
+//!                [--rec-ver JSON [--rec-todo IDS.json] [--rec-todo-out FILE]]
 //!   klaw-sem ord-deleg --laws LAWS.jsonl --out OUT
 //!   klaw-sem chains --laws LAWS.jsonl --refs REFS.jsonl [--out FILE]
 //!   klaw-sem penalty --laws LAWS.jsonl --sem-dir DIR [--out FILE] [--stats FILE] [--jobs N]

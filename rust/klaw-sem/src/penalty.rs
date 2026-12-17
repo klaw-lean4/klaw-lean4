@@ -228,19 +228,16 @@ fn parse_targets(lab: &str, r_art: i64, recs: &[Value], x: &Rx) -> Option<Vec<(O
             // 범위의 가운데를 채우지 못하는 인용(역방향·100개 초과·단위 불일치)은 양끝만 검사하지 않고 범위 밖으로 돌린다 (#760)
             let mut span_ok = false;
             if let (Some((Some(a1), Some(p1), Some(i1), Some(m1))), (Some(a2), Some(p2), Some(i2), Some(m2))) = (prev, cur) {
-                if p1 == 0 && p2 == 0 && i1 == 0 && i2 == 0 && m1 == 0 && m2 == 0 && a2 > a1 {
+                if p1 == 0 && p2 == 0 && i1 == 0 && i2 == 0 && m1 == 0 && m2 == 0 && a2 > a1 && (a2 - a1) / 1000 <= 100 {
                     let mut mids: BTreeSet<i64> = recs
                         .iter()
                         .filter_map(|r| r.get("art").and_then(|v| v.as_i64()))
                         .filter(|&c| c > a1 && c < a2)
                         .collect();
-                    if mids.is_empty() && a1 % 1000 == 0 && a2 % 1000 == 0 && (a2 - a1) / 1000 <= 100 {
+                    if mids.is_empty() && a1 % 1000 == 0 && a2 % 1000 == 0 {
                         for n in (a1 / 1000 + 1)..(a2 / 1000) {
                             mids.insert(n * 1000);
                         }
-                    }
-                    if mids.is_empty() {
-                        return None;
                     }
                     span_ok = true;
                     for c in mids {
@@ -546,6 +543,29 @@ mod tests {
         let (out, st) = law_targets(&p, &json!("000001"), &json!("시험법")).unwrap();
         assert!(out.is_empty(), "역방향 범위의 양끝을 대상으로 썼음: {out:?}");
         assert_eq!(count(&st, "out_of_scope"), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 인접 조문 범위(`제2조부터 제3조까지`)는 중간 조문이 없어도 유효하고, 100조 초과는 범위 밖이다.
+    #[test]
+    fn issue_760_adjacent_article_range_allowed_and_wide_range_out_of_scope() {
+        let d = dir("adj_range");
+        let p = d.join("000001.jsonl");
+        let rows = [
+            json!({"art": 2000, "para": 1, "item": 0, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "갑은 대상이다."}),
+            json!({"art": 3000, "para": 1, "item": 0, "ok": true, "mod": "PERM", "ir": [{"mod": "PERM"}], "text": "을은 신청할 수 있다."}),
+            json!({"art": 150000, "para": 1, "item": 0, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "병은 대상이다."}),
+            json!({
+                "art": 200000, "para": 1, "item": 0, "ok": true, "mod": "PENALTY",
+                "refs": ["제2조부터 제3조까지", "제2조부터 제150조까지"],
+                "ir": [{"mod": "PENALTY", "subj": "⟦R0⟧를 위반하거나 ⟦R1⟧를 위반한 자"}],
+                "text": "제2조부터 제3조까지를 위반하거나 제2조부터 제150조까지를 위반한 자는 과태료에 처한다."
+            }),
+        ];
+        std::fs::write(&p, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        let (out, st) = law_targets(&p, &json!("000001"), &json!("시험법")).unwrap();
+        assert_eq!(out.len(), 2, "인접 조문 범위(제2조~제3조) 2건이 후보여야 함: {out:?}");
+        assert_eq!(count(&st, "out_of_scope"), 1, "100조 초과 범위는 out_of_scope 여야 함: {:?}", st.m);
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -487,6 +487,7 @@ pub fn propagate_reported(
     for j in edges {
         need.entry(gs(j, "dst")?).or_default().insert(gi(j, "dst_art")?);
     }
+    let mut report = PropReport::default();
     let mut dst_cache: HashMap<String, DstLoad> = HashMap::new();
     let mut missing: Vec<String> = vec![];
     let mut need_ids: Vec<&String> = need.keys().collect();
@@ -495,6 +496,7 @@ pub fn propagate_reported(
         let p = env.out.join("sem").join(format!("{id}.jsonl"));
         match load_dst(&p, &need[id])? {
             Some(l) => {
+                report.unknown_unit_rows += l.unknown_unit;
                 dst_cache.insert(id.clone(), l);
             }
             None => missing.push(id.clone()),
@@ -508,14 +510,12 @@ pub fn propagate_reported(
             missing.iter().take(10).cloned().collect::<Vec<_>>().join(", ")
         ));
     }
-    let mut report = PropReport::default();
     let mut shard_buf: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
     let mut audit: Vec<Map<String, Value>> = vec![];
     let (mut n_moved, mut serial) = (0u64, 10_000_000i64);
     for j in edges {
         let dst_id = gs(j, "dst")?;
         let dl = dst_cache.get(&dst_id).expect("dst 는 미리 읽었다");
-        report.unknown_unit_rows += dl.unknown_unit;
         let (dst_art, dst_para) = (gi(j, "dst_art")?, gi(j, "dst_para")?);
         let dst_item = gi_opt(j, "dst_item")?;
         let dst_mok = gi_opt(j, "dst_mok")?;
