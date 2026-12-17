@@ -38,6 +38,8 @@ pub fn is_national(name: &str) -> bool {
 
 struct Rx {
     op: Regex,
+    chain_after_comma: Regex,
+    chain_after_verb: Regex,
     quoted: Regex,
     abs_head: Regex,
     same_jo: Regex,
@@ -63,11 +65,26 @@ fn rxs() -> &'static Rx {
         );
         let loc = format!(r"(?P<loc>{abs_loc}|{rel_loc})(?:\s*(?P<part>{part}))?");
         let op = format!(
-            r#"{loc}\s*(?:중\s*)?(?:["“](?P<old>[^"”]+)["”](?:을|를)\s*["“](?P<new>[^"”]+)["”](?:으로|로)\s*(?P<replace_end>하고|하며|한다)|(?:을|를)\s*(?P<delete>삭제)(?:하고|하며|한다)|(?:을|를)\s*다음과\s*같이\s*(?P<insert>신설)(?:하고|하며|한다))"#
+            r#"{loc}\s*(?:중\s*)?(?:["“](?P<old>[^"”]+)["”](?:을|를)\s*["“](?P<new>[^"”]+)["”](?:으로|로)(?:\s*(?:각각\s*)?(?P<replace_end>하고|하며|한다)|(?P<comma_cont>\s*,))|(?:을|를)\s*(?P<delete>삭제)(?:하고|하며|한다)|(?:을|를)\s*다음과\s*같이\s*(?P<insert>신설)(?:하고|하며|한다))"#
         );
+        let chain_body = r#"["“](?P<old>[^"”]+)["”](?:을|를)\s*["“](?P<new>[^"”]+)["”](?:으로|로)(?:\s*(?:각각\s*)?(?P<replace_end>하고|하며|한다)|(?P<comma_cont>\s*,))"#;
+        let nat_alts = NATIONAL_BASE
+            .iter()
+            .flat_map(|b| {
+                let spaced = if *b == "상속세및증여세법" {
+                    r"상속세\s*및\s*증여세법".to_string()
+                } else {
+                    (*b).to_string()
+                };
+                [spaced.clone(), format!(r"{spaced}\s*시행령")]
+            })
+            .collect::<Vec<_>>()
+            .join("|");
         Rx {
             op: rx(&op),
-            quoted: rx(r#"["“](?P<old>[^"”]+)["”](?:을|를)\s*["“](?P<new>[^"”]+)["”](?:으로|로)\s*(?:하고|하며|한다)"#),
+            chain_after_comma: rx(&format!(r"\A\s*{chain_body}")),
+            chain_after_verb: rx(&format!(r"\A\s*,\s*{chain_body}")),
+            quoted: rx(r#"["“](?P<old>[^"”]+)["”](?:을|를)\s*["“](?P<new>[^"”]+)["”](?:으로|로)\s*(?:각각\s*)?(?:하고|하며|한다)"#),
             abs_head: rx(r"\A제(\d+)조(?:의(\d+))?"),
             same_jo: rx(r"\A같은\s*조"),
             same_hang: rx(r"같은\s*항"),
@@ -78,8 +95,8 @@ fn rxs() -> &'static Rx {
             prefix: rx(r"제\d+조|같은\s*(?:조|항|호)"),
             // MONEY.fullmatch / RATE.fullmatch: 뒤보기는 0 위치라 늘 통과한다
             money_full: rx(&format!(r"\A(?:({NUMK})원)\z")),
-            rate_full: rx(r"\A(?:(\d[\d,]*\s*[천만]?)\s*분\s*의\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:퍼센트|%|％))\z"),
-            cite: rx(r"「(소득세법|조세특례제한법)」\s*제(\d+)조(?:의(\d+))?"),
+            rate_full: rx(r"\A(?:(\d[\d,]*\s*[십백천만]?|[십백천만])\s*분\s*의\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:퍼센트|%|％))\z"),
+            cite: rx(&format!(r"「({nat_alts})」\s*제(\d+)조(?:의(\d+))?")),
         }
     })
 }
@@ -166,23 +183,62 @@ fn parse_amendments_detailed(text: &str) -> Result<Detail, ValueError> {
     let r = rxs();
     let (mut ops, mut unparsed, mut spans) = (Vec::new(), Vec::new(), Vec::new());
     let mut previous: Option<Pos> = None;
-    for m in r.op.captures_iter(text) {
+    let mut cursor = 0usize;
+    while let Some(m) = r.op.captures_at(text, cursor) {
         let m0 = m.get(0).unwrap();
         let part = m.name("part").map_or("", |x| x.as_str());
         let Some(position) = location(&m["loc"], part, previous.as_ref())? else {
             unparsed.push((m0.start(), "missing_context"));
+            cursor = m0.end();
             continue;
         };
-        previous = Some(position.clone());
-        let (kind, old, new) = if let Some(o) = m.name("old") {
-            ("replace", o.as_str().to_string(), m["new"].to_string())
-        } else if m.name("delete").is_some() {
-            ("delete", String::new(), String::new())
+        if let Some(o) = m.name("old") {
+            let mut batch: Vec<(String, String)> = vec![(o.as_str().to_string(), m["new"].to_string())];
+            let mut chain_end = m0.end();
+            let mut need_comma_next = m.name("comma_cont").is_some();
+            let mut saw_verb = m.name("replace_end").is_some();
+            let mut can_chain_after_verb = matches!(m.name("replace_end").map(|x| x.as_str()), Some("하고" | "하며"));
+
+            loop {
+                let tail = &text[chain_end..];
+                let next = if need_comma_next {
+                    r.chain_after_comma.captures(tail)
+                } else if can_chain_after_verb {
+                    r.chain_after_verb.captures(tail)
+                } else {
+                    None
+                };
+                let Some(cm) = next else { break };
+                let cm0 = cm.get(0).unwrap();
+                batch.push((cm["old"].to_string(), cm["new"].to_string()));
+                chain_end += cm0.end();
+                if let Some(vend) = cm.name("replace_end") {
+                    saw_verb = true;
+                    need_comma_next = false;
+                    can_chain_after_verb = matches!(vend.as_str(), "하고" | "하며");
+                } else {
+                    need_comma_next = cm.name("comma_cont").is_some();
+                    can_chain_after_verb = false;
+                }
+            }
+
+            if !saw_verb {
+                cursor = m0.end();
+                continue;
+            }
+            previous = Some(position.clone());
+            for (old, new) in batch {
+                ops.push(Op { position: position.clone(), kind: "replace", old, new });
+            }
+            spans.push((m0.start(), chain_end));
+            cursor = chain_end;
         } else {
-            ("insert", String::new(), String::new())
-        };
-        ops.push(Op { position, kind, old, new });
-        spans.push((m0.start(), m0.end()));
+            previous = Some(position.clone());
+            let kind = if m.name("delete").is_some() { "delete" } else { "insert" };
+            ops.push(Op { position, kind, old: String::new(), new: String::new() });
+            spans.push((m0.start(), m0.end()));
+            cursor = m0.end();
+        }
     }
     for m in r.quoted.find_iter(text) {
         if !spans.iter().any(|&(a, b)| a <= m.start() && m.end() <= b) {
@@ -443,20 +499,22 @@ fn scan(laws: &[Law]) -> Result<(Vec<J>, Vec<LeanBad>, J), ValueError> {
     let mut bad: Vec<LeanBad> = Vec::new();
     let mut statuses: Vec<&'static str> = Vec::new();
     let mut reasons = Counter::default();
-    let mut per_law: Vec<(String, J)> = Vec::new();
+    let mut per_law: Vec<(String, Counter)> = Vec::new();
     let r = rxs();
     for (law, detail) in national.iter().zip(details.iter()) {
         let ln = law.lname();
         let changes = numeric_replacements(detail)?;
-        let mut lst = Counter::default();
+        let lst = match per_law.iter_mut().find(|x| x.0 == ln) {
+            Some(x) => &mut x.1,
+            None => {
+                per_law.push((ln.clone(), Counter::default()));
+                &mut per_law.last_mut().unwrap().1
+            }
+        };
         lst.add("numeric_replacements", changes.len() as i64);
         lst.add("parsed_ops", detail.ops.len() as i64);
         for (_, why) in &detail.unparsed {
             lst.add(&format!("unparsed_{why}"), 1);
-        }
-        match per_law.iter_mut().find(|x| x.0 == ln) {
-            Some(x) => x.1 = lst.json(),
-            None => per_law.push((ln.clone(), lst.json())),
         }
         for ch in &changes {
             let p = &ch.op.position;
@@ -524,7 +582,8 @@ fn scan(laws: &[Law]) -> Result<(Vec<J>, Vec<LeanBad>, J), ValueError> {
                             }
                             let t = local_text[li].get(&a.code).map_or("", |s| s.as_str());
                             for m in r.cite.captures_iter(t) {
-                                if m[1] != *ln {
+                                let cited: String = m[1].chars().filter(|&c| !is_space(c)).collect();
+                                if cited != *ln {
                                     continue;
                                 }
                                 let g2 = dec_int(&m[2])?;
@@ -616,7 +675,7 @@ fn scan(laws: &[Law]) -> Result<(Vec<J>, Vec<LeanBad>, J), ValueError> {
     let stats = J::Obj(vec![
         ("classifications", classes.json()),
         ("reasons", reasons.json()),
-        ("laws", J::Obj(per_law.into_iter().map(|(k, v)| (leak(&k), v)).collect())),
+        ("laws", J::Obj(per_law.into_iter().map(|(k, v)| (leak(&k), v.json())).collect())),
         ("numeric_replacements", J::I(items.len() as i64)),
     ]);
     Ok((items, bad, stats))
@@ -658,4 +717,67 @@ fn emit(bad: &[LeanBad], out: &Path) -> Vec<String> {
     lines.push("\nend KLawC.AmendImpact\n".into());
     write_if_changed(&out.join("lean").join("KLawC").join("AmendImpact.lean"), &lines.join("\n"));
     vec!["KLawC.AmendImpact".into()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_chained_replacements_and_stops_at_new_location() {
+        let d1 = parse_amendments_detailed(
+            r#"제4조 중 "100만원"을 "200만원"으로, "300만원"을 "400만원"으로 한다."#,
+        )
+        .unwrap();
+        assert_eq!(d1.ops.len(), 2);
+        assert!(d1.unparsed.is_empty());
+        assert_eq!(d1.ops[0].position.art, BigInt::from(4000));
+        assert_eq!(d1.ops[1].position.art, BigInt::from(4000));
+        assert_eq!(d1.ops[1].old, "300만원");
+        assert_eq!(d1.ops[1].new, "400만원");
+
+        let d2 = parse_amendments_detailed(
+            r#"제4조 중 "100만원"을 "200만원"으로 하고, "300만원"을 "400만원"으로 한다."#,
+        )
+        .unwrap();
+        assert_eq!(d2.ops.len(), 2);
+        assert!(d2.unparsed.is_empty());
+        assert_eq!(d2.ops[1].position.art, BigInt::from(4000));
+
+        let d3 = parse_amendments_detailed(
+            r#"제4조 중 "100만원"을 "200만원"으로 하고, 제5조 중 "300만원"을 "400만원"으로 한다."#,
+        )
+        .unwrap();
+        assert_eq!(d3.ops.len(), 2);
+        assert!(d3.unparsed.is_empty());
+        assert_eq!(d3.ops[0].position.art, BigInt::from(4000));
+        assert_eq!(d3.ops[1].position.art, BigInt::from(5000));
+    }
+
+    #[test]
+    fn parses_korean_unit_denominator_rates_and_extended_mok() {
+        assert_eq!(number("백분의 20").unwrap(), Some(("rate", Q::new(BigInt::from(1), BigInt::from(5)))));
+        assert_eq!(number("천분의 5").unwrap(), Some(("rate", Q::new(BigInt::from(1), BigInt::from(200)))));
+        assert_eq!(number("만분의 2").unwrap(), Some(("rate", Q::new(BigInt::from(1), BigInt::from(5000)))));
+
+        let d = parse_amendments_detailed(r#"제10조 제1항 제2호 거목 중 "백분의 10"을 "백분의 20"으로 한다."#).unwrap();
+        assert_eq!(d.ops.len(), 1);
+        assert_eq!(d.ops[0].position.mok, BigInt::from(15));
+        let ch = numeric_replacements(&d).unwrap();
+        assert_eq!(ch.len(), 1);
+        assert_eq!(ch[0].unit, Some("rate"));
+    }
+
+    #[test]
+    fn cite_regex_matches_all_national_laws_and_decrees() {
+        let r = rxs();
+        for txt in [
+            "「법인세법」 제55조",
+            "「부가가치세법」 제30조",
+            "「상속세 및 증여세법」 제26조",
+            "「소득세법 시행령」 제10조의2",
+        ] {
+            assert!(r.cite.is_match(txt), "should match {txt}");
+        }
+    }
 }

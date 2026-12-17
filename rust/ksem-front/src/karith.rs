@@ -7,18 +7,20 @@ use num_rational::BigRational;
 use num_traits::{One, ToPrimitive, Zero};
 use std::sync::LazyLock;
 
-const RATE_TOK: &str = r"\d[\d,]*\s*[천만]?\s*분\s*의\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:퍼센트|%|％)";
+const RATE_TOK: &str = r"(?:\d[\d,]*\s*[십백천만]?|[십백천만])\s*분\s*의\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:퍼센트|%|％)";
 const NUMK: &str = r"\d[\d,.]*\s?(?:[조억천백십만]\s?(?:\d[\d,.]*\s?)?)*";
 
 static NUM_TOK_FULL: LazyLock<Regex> =
     LazyLock::new(|| re_full(&format!(r"(?:{RATE_TOK}|{NUMK}\s*원|\d+(?:\.\d+)?(?![\d,.]))")));
 #[allow(dead_code)] // 시험에서 손 구현(split_next)과 견주는 원래 정규식
 static SPLIT: LazyLock<Regex> = LazyLock::new(|| re(concat!(
-    r"([＋+×Ｘ*÷/()（）\[\]{}]|(?<=\S)\s*[－−]\s*(?=\S)|(?<=\S)\s*-\s+(?=\S)|(?<=[A-Za-z)\]}])\s*-\s*(?=[A-Za-z(\[{])",
+    r"([＋+×Ｘ*÷/()（）\[\]{}]|(?<=\S)\s*[－−]\s*(?=\S)|(?<=\S)\s*-\s+(?=\S)",
+    r"|(?<=[A-Za-z)\]}）⟧])\s*-\s*(?=[A-Za-z(\[{（⟦])|(?<=[가-힣)\]}）⟧])\s*-\s*(?=[가-힣0-9(\[{（⟦])",
     r"|(?<=\S)\s+-\s*(?=\S)|^\s*[-－−]|\s[xX]\s)")));
 static EREF: LazyLock<Regex> = LazyLock::new(|| re(r"⟦E(\d+)⟧"));
 static EREF_FULL: LazyLock<Regex> = LazyLock::new(|| re_full(r"⟦E(\d+)⟧"));
-static RATE_FULL: LazyLock<Regex> = LazyLock::new(|| re_full(r"(\d[\d,]*[천만]?)분의(\d+(?:\.\d+)?)"));
+static EREF_END: LazyLock<Regex> = LazyLock::new(|| re(r"⟦E(\d+)⟧$"));
+static RATE_FULL: LazyLock<Regex> = LazyLock::new(|| re_full(r"(\d[\d,]*[십백천만]?|[십백천만])분의(\d+(?:\.\d+)?)"));
 static PCT_FULL: LazyLock<Regex> = LazyLock::new(|| re_full(r"(\d+(?:\.\d+)?)(?:퍼센트|%|％)"));
 static WON_FULL: LazyLock<Regex> = LazyLock::new(|| re_full(r"(.+)원"));
 static EQSIGN: LazyLock<Regex> = LazyLock::new(|| re(r"[=＝]"));
@@ -30,7 +32,9 @@ static UNWRAP1: LazyLock<Regex> = LazyLock::new(|| re(r"(?<=[가-힣])│\s*│(
 static UNWRAP2: LazyLock<Regex> = LazyLock::new(|| re(r"\s*│\s*│\s*"));
 static NOT_ARITH: LazyLock<Regex> = LazyLock::new(|| re(r"(?:한다|말한다|본다|같다|이다)\s*$"));
 static ARITH_SYM: LazyLock<Regex> = LazyLock::new(|| re(r"[＋+×÷Ｘ]"));
-static ARITH_MINUS: LazyLock<Regex> = LazyLock::new(|| re(r"(?<=\S)\s*[－−]\s*(?=\S)|(?<=\S)\s+-\s+(?=\S)"));
+static ARITH_MINUS: LazyLock<Regex> = LazyLock::new(|| re(
+    r"(?<=\S)\s*[－−]\s*(?=\S)|(?<=\S)\s+-\s+(?=\S)|(?<=[가-힣)\]}）⟧])-(?=[가-힣0-9(\[{（⟦])|(?<=[A-Za-z)\]}）⟧])-(?=[A-Za-z(\[{（⟦])",
+));
 static LEGEND: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*([A-Za-z][A-Za-z0-9]{0,2})\s*[:：]\s*(.+?)\s*$"));
 static EQ: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*([^=＝:：]{1,60}?)\s*[=＝]\s*(.+)$"));
 static BOX: LazyLock<Regex> = LazyLock::new(|| re(r"(?s)┌.*?┘"));
@@ -295,10 +299,12 @@ fn split_next(s: &str, pos: usize) -> Option<(usize, usize)> {
             if after_ns && k > j + 1 && ck.is_some() {
                 return Some((q, k));
             }
-            // 4. (?<=[A-Za-z)\]}])\s*-\s*(?=[A-Za-z(\[{])
-            let lb = prev.map_or(false, |p| p.is_ascii_alphabetic() || ")]}".contains(p));
-            let la = ck.map_or(false, |c| c.is_ascii_alphabetic() || "([{".contains(c));
-            if lb && la {
+            // 4. (?<=[A-Za-z)\]}）⟧])\s*-\s*(?=[A-Za-z(\[{（⟦])|(?<=[가-힣)\]}）⟧])\s*-\s*(?=[가-힣0-9(\[{（⟦])
+            let lb_en = prev.map_or(false, |p| p.is_ascii_alphabetic() || ")]}）⟧".contains(p));
+            let la_en = ck.map_or(false, |c| c.is_ascii_alphabetic() || "([{（⟦".contains(c));
+            let lb_ko = prev.map_or(false, |p| ('가'..='힣').contains(&p) || ")]}）⟧".contains(p));
+            let la_ko = ck.map_or(false, |c| ('가'..='힣').contains(&c) || c.is_ascii_digit() || "([{（⟦".contains(c));
+            if (lb_en && la_en) || (lb_ko && la_ko) {
                 return Some((q, k));
             }
             // 5. (?<=\S)\s+-\s*(?=\S)
@@ -657,7 +663,7 @@ pub fn phrases(s: &str, exprs: &[Expr]) -> Vec<V> {
             }
             let Some(n) = number(m.name("n").unwrap().as_str()) else { continue };
             let x = m.name("x").unwrap().as_str();
-            let left = match py::search(&EREF_FULL, x) {
+            let left = match py::search(&EREF_END, x) {
                 Some(r) => {
                     let i = int_of(r.get(1).unwrap().as_str());
                     match exprs.get(i) {
@@ -691,7 +697,7 @@ mod tests {
     /// `split_next` 가 원래 정규식 `SPLIT` 의 finditer 와 같은 자리를 내는지 무작위 글로 견준다.
     #[test]
     fn split_matches_regex() {
-        let alpha: Vec<char> = " \t\u{1c}\u{3000}aAxXz9가-－−+＋×Ｘ*÷/()（）[]{}.,:".chars().collect();
+        let alpha: Vec<char> = " \t\u{1c}\u{3000}aAxXz9가원-－−+＋×Ｘ*÷/()（）[]{}⟦⟧.,:".chars().collect();
         let mut seed: u64 = 0x1234_5678;
         for _ in 0..200_000 {
             seed ^= seed << 13;
@@ -714,5 +720,31 @@ mod tests {
             }
             assert_eq!(got, want, "{t:?}");
         }
+    }
+
+    #[test]
+    fn parses_nospace_minus_korean_rates_and_inline_eref() {
+        assert!(is_arith("산출세액-기납부세액"));
+        assert!(is_arith("100만원-50만원"));
+        assert!(!is_arith("2025-01-01"));
+        assert!(!is_arith("별표 1-1"));
+        let (e, why) = parse_expr("산출세액-기납부세액", &[], false);
+        assert_eq!(why, None);
+        assert_eq!(e, Some(V::List(vec![V::s("sub"), V::List(vec![V::s("var"), V::s("산출세액")]), V::List(vec![V::s("var"), V::s("기납부세액")])])));
+
+        assert_eq!(number("백분의 20"), Some(V::List(vec![V::s("num"), V::i(1), V::i(5), V::s("rate")])));
+        assert_eq!(number("천분의 5"), Some(V::List(vec![V::s("num"), V::i(1), V::i(200), V::s("rate")])));
+
+        let inner = parse_expr("총수입금액-필요경비", &[], false);
+        let ps = phrases("금액⟦E0⟧의 백분의 20", &[inner.clone()]);
+        assert_eq!(ps.len(), 1);
+        let expected = V::List(vec![
+            V::s("mul"),
+            inner.0.unwrap(),
+            V::List(vec![V::s("num"), V::i(1), V::i(5), V::s("rate")]),
+        ]);
+        let V::Dict(entries) = &ps[0] else { panic!("expected dict") };
+        let got_expr = entries.iter().find(|(k, _)| k == "expr").map(|(_, v)| v);
+        assert_eq!(got_expr, Some(&expected));
     }
 }
