@@ -5,7 +5,7 @@ lang: ko
 title: 파이프라인 한 바퀴
 summary: 원문 XML이 Lean 정리가 되기까지의 파이프라인, 모든 원문 유형의 XML 감사, 전체 스냅샷 빌드·부분 슬라이스 실행을 설명합니다.
 updated: 2026-12-18
-basis_commit: 2794f58cc2bb
+basis_commit: 6169bc8bbdd0
 sources:
   - rust/klaw-build/src/main.rs
   - rust/klaw-emit/src/lib.rs
@@ -140,7 +140,9 @@ klaw는 프로그래밍 언어의 컴파일러와 같은 모양을 하고 있습
 - `[4c cap]`: "100분의 30의 범위에서 대통령령으로 정하는 비율" 같은 위임 한도와 시행령 값을 짝지어 비교 (`ksem/kcap.py`, 출력 `caps.jsonl`, Lean `Caps.lean`)
 - `[4c deleg]`: 시행령·시행규칙이 `법 제X조제Y항에서 "대통령령으로 정하는 W"`처럼 위치와 함께 옮긴 위임 문구가 그 상위 조항 원문에 있는지 대조. 판정은 일치·다른 위치·문언 차이·위임 문언 없음 넷이고, 발견마다 원문을 코드포인트 목록으로 실어 커널이 판정을 확인한다 (`ksem/kdeleg.py`, 출력 `deleg.jsonl`, Lean `Delegs.lean`, 정리 `Core/Deleg.lean`) (#205)
 
-`klaw-tables`(`[4b tax]`·`[4c equiv]`·`[4d mirror]`)는 입력 경계를 조용히 넘기지 않습니다. 깨진 법령 dict·스키마 위반·`context` 같은 참거짓 칸의 문자열, 인자 값 누락·흡수·중복, 잘못된 `--date`·`--files-list`는 표준오류와 종료 코드 2로 멈추고, 래퍼의 `err`·모르는 키(오타로 보이는 것)·같은 이름 법령은 경고와 `run.input` 통계(`lines`·`laws`·`err`·`dup_name`·`empty`)로 남깁니다. 산출물은 임시 파일에 쓴 뒤 한 번에 바꿔 달아 중간에 실패해도 이전 산출물과 섞이지 않고, `--no-lean` 재실행은 갱신되지 않은 Lean 모듈 수를 `lean_stale`로 알립니다 (#765).
+`klaw-tables`(`[4b tax]`·`[4c equiv]`·`[4d mirror]`)는 입력 경계를 조용히 넘기지 않습니다. 깨진 법령 dict·스키마 위반·`context` 같은 참거짓 칸의 문자열, 인자 값 누락·흡수·중복, 잘못된 `--date`·`--files-list`는 표준오류와 종료 코드 2로 멈추고, 래퍼의 `err`·모르는 키(오타로 보이는 것)·같은 이름 법령은 경고와 `run.input` 통계(`lines`·`laws`·`err`·`dup_name`·`empty`·`unknown_keys`·`code_problems`·`empty_law`)로 남깁니다. `all`·`run` 은 이번 실행의 산출물을 `out` 안 임시 디렉터리에 모아 **모든 단계가 성공한 뒤에만** `out` 으로 옮기므로, 뒤 단계가 실패해도 이전 산출물이 그대로 남습니다. `--no-lean` 재실행은 갱신되지 않은 Lean 모듈 수를 `lean_stale` 로 알리고, 낡은 모듈을 지우지 못하면 종료 코드 2로 멈춥니다(#765, #822).
+
+누진 구간표에서 역전 구간(`100만원 초과 50만원 이하`)은 구간으로 받지 않고, 첫 행 하한이 0원이 아니거나 마지막 행 상한이 남아 있는 표는 `bracketOpen`(A) 결함으로 드러내 Lean `Table.ok … = false` 정리를 냅니다. 행이 하나뿐인 표도 버리지 않습니다. 금액 표기의 빈 값·단위 중복·쉼표 위치 오류는 `ValueError` 로 거부하고, 아주 큰 분수는 `inf` 로 바꾸지 않습니다(#822).
 
 10장에서 다룹니다.
 

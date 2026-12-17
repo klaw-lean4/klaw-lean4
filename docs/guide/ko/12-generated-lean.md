@@ -4,8 +4,8 @@ order: 12
 lang: ko
 title: 생성되는 Lean 코드 읽는 법
 summary: klaw가 출력 디렉터리에 만드는 Lean 프로젝트(<out>/lean/KLawC/)의 폴더 구조, 버킷과 샤드, Checks 접두어, check_symbols.json, 공리 감사 방식을 설명합니다.
-updated: 2026-12-16
-basis_commit: 55930bd8ac31
+updated: 2026-12-18
+basis_commit: 6169bc8
 sources:
   - rust/klaw-build/src/main.rs
   - rust/klaw-emit/src/lib.rs

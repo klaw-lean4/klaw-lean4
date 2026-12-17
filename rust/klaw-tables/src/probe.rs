@@ -3,7 +3,8 @@
 //!
 //! 줄 단위 규약 (#765): 모르는 함수, 깨진 JSON·빈 줄, 인자 누락·타입 오류, 계산 중 패닉은
 //! 프로세스를 죽이지 않고 그 줄만 `"ValueError"` 로 돌려준다. 다음 줄은 그대로 처리한다.
-//! `probe` 뒤의 여분 인자는 받지 않는다(예전에는 무시하고 표준 입력을 읽었다).
+//! `probe` 뒤의 여분 인자는 받지 않고, 인자 배열의 여분 원소와 객체의 여분 칸도 무시하지 않는다 (#822).
+//! 표준 입력이 UTF-8 이 아니거나 표준 출력 쓰기·flush 가 실패하면 2 로 끝난다 (#822).
 
 use crate::frac::{q_int, Q};
 use crate::json::J;
@@ -54,7 +55,7 @@ fn one(f: &str, a: &[Value]) -> Option<J> {
             Ok(None) => J::Null,
             Ok(Some((h, rows, failed))) => {
                 let faults = if !rows.is_empty() && failed.is_empty() {
-                    ktax::check(&rows, false)
+                    ktax::check(&rows, false, rows.len())
                         .iter()
                         .map(|f| J::Arr(vec![J::s(f.kind), J::I(f.row as i64), J::s(&f.msg)]))
                         .collect()
@@ -113,9 +114,9 @@ fn one(f: &str, a: &[Value]) -> Option<J> {
             if d == BigInt::from(0) {
                 return None;
             }
-            J::Str(crate::frac::f64_g(crate::frac::q_f64(
-                &(Q::new(n, d) * q_int(BigInt::from(100))),
-            )))
+            // 2진 부동소수로 표시할 수 없는 큰 비는 `inf` 가 아니라 규약대로 `"ValueError"` 다 (#822).
+            let v = crate::frac::q_f64(&(Q::new(n, d) * q_int(BigInt::from(100))))?;
+            J::Str(crate::frac::f64_g(v))
         }
         "normalize_form" => J::Str(crate::kequiv::normalize_form(sarg(a, 0)?)),
         _ => return None,
@@ -130,6 +131,16 @@ fn eval_line(line: &str) -> J {
             return J::s(VE);
         }
     };
+    // 객체의 여분 키를 무시하지 않는다(#822). 흔한 오타(`args` 대신 `a`)가 조용히 다른 결과를 내는 것을 막는다.
+    if let Value::Object(o) = &v {
+        if let Some(k) = o.keys().find(|k| *k != "f" && *k != "a") {
+            eprintln!("probe: 모르는 칸입니다 ({k})");
+            return J::s(VE);
+        }
+    } else {
+        eprintln!("probe: 객체가 아닌 줄입니다");
+        return J::s(VE);
+    }
     let Some(f) = v.get("f").and_then(|x| x.as_str()) else {
         eprintln!("probe: \"f\" 가 없는 줄을 건너뜁니다");
         return J::s(VE);
@@ -138,6 +149,18 @@ fn eval_line(line: &str) -> J {
         eprintln!("probe: \"a\" 가 없는 줄을 건너뜁니다 ({f})");
         return J::s(VE);
     };
+    // 인자 배열의 여분 원소도 무시하지 않는다 (#822).
+    match arity(f) {
+        None => {
+            eprintln!("probe: 모르는 함수입니다 ({f})");
+            return J::s(VE);
+        }
+        Some(n) if a.len() != n => {
+            eprintln!("probe: 인자 수가 맞지 않습니다 (f={f}, {n}개여야 하는데 {}개)", a.len());
+            return J::s(VE);
+        }
+        Some(_) => {}
+    }
     // 남은 패닉(예: 아주 큰 수 계산)도 그 줄만 실패로 돌린다.
     match catch_unwind(AssertUnwindSafe(|| one(f, a))) {
         Ok(Some(j)) => j,
@@ -150,6 +173,17 @@ fn eval_line(line: &str) -> J {
             J::s(VE)
         }
     }
+}
+
+/// 함수별 인자 수. 모르는 함수는 `None` (#822).
+fn arity(f: &str) -> Option<usize> {
+    Some(match f {
+        "krw" | "norm_formula" | "parse_range" | "read_table" | "lead" | "boxes" | "extract"
+        | "title_key" | "context_key" | "normalize_form" => 1,
+        "fmt_tax" | "fmt_g" => 2,
+        "parse_formula" => 3,
+        _ => return None,
+    })
 }
 
 pub fn run(args: &[String]) {
@@ -166,21 +200,31 @@ pub fn run(args: &[String]) {
     std::panic::set_hook(Box::new(|_| {}));
     let stdin = std::io::stdin();
     let mut out = std::io::BufWriter::new(std::io::stdout());
+    let mut failed: Option<String> = None;
     for line in stdin.lock().lines() {
         let r = match line {
             Ok(l) => eval_line(&l),
             Err(e) => {
-                eprintln!("probe: 표준 입력을 읽지 못했습니다: {e}");
+                failed = Some(format!("표준 입력을 읽지 못했습니다: {e}"));
                 break;
             }
         };
         if let Err(e) = writeln!(out, "{}", r.dumps()) {
-            eprintln!("probe: 표준 출력에 쓰지 못했습니다: {e}");
+            failed = Some(format!("표준 출력에 쓰지 못했습니다: {e}"));
             break;
         }
     }
-    let _ = out.flush();
+    // 마지막 flush 의 실패도 삼키지 않는다 (#822).
+    if let Err(e) = out.flush() {
+        if failed.is_none() {
+            failed = Some(format!("표준 출력을 비우지 못했습니다: {e}"));
+        }
+    }
     std::panic::set_hook(prev);
+    if let Some(m) = failed {
+        eprintln!("probe: {m}");
+        std::process::exit(2);
+    }
 }
 
 #[cfg(test)]

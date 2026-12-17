@@ -299,8 +299,8 @@
     },
     {
       "basis_commit": {
-        "en": "2794f58cc2bb",
-        "ko": "2794f58cc2bb"
+        "en": "6169bc8bbdd0",
+        "ko": "6169bc8bbdd0"
       },
       "files": {
         "en": "docs/guide/en/06-pipeline.md",
@@ -513,8 +513,8 @@
     },
     {
       "basis_commit": {
-        "en": "2794f58",
-        "ko": "2794f58"
+        "en": "6169bc8",
+        "ko": "6169bc8"
       },
       "files": {
         "en": "docs/guide/en/10-numeric-checks.md",
@@ -640,8 +640,8 @@
     },
     {
       "basis_commit": {
-        "en": "55930bd8ac31",
-        "ko": "55930bd8ac31"
+        "en": "6169bc8",
+        "ko": "6169bc8"
       },
       "files": {
         "en": "docs/guide/en/12-generated-lean.md",
@@ -685,14 +685,14 @@
         "ko": "생성되는 Lean 코드 읽는 법"
       },
       "updated": {
-        "en": "2026-12-16",
-        "ko": "2026-12-16"
+        "en": "2026-12-18",
+        "ko": "2026-12-18"
       }
     },
     {
       "basis_commit": {
-        "en": "d1bdcaf",
-        "ko": "d1bdcaf"
+        "en": "6169bc8",
+        "ko": "6169bc8"
       },
       "files": {
         "en": "docs/guide/en/13-grades-and-outputs.md",
@@ -733,8 +733,8 @@
         "ko": "등급과 출력 파일 읽는 법"
       },
       "updated": {
-        "en": "2026-12-17",
-        "ko": "2026-12-17"
+        "en": "2026-12-18",
+        "ko": "2026-12-18"
       }
     },
     {

@@ -990,6 +990,7 @@ mod tests {
                     no: 1000,
                     text: "총리령으로 정하는 사항".into(),
                     subs: vec![Sub { no: 1, text: "부령으로 정하는 세부사항".into() }],
+                    deleted: Flag(false),
                 }],
             }],
         };

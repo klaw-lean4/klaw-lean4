@@ -10,21 +10,27 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+/// 법령 id → Lean 식별자/모듈 이름.
+///
+/// 순수 영숫자 id 만 그대로 쓰고, 그 밖의 글자가 있으면 정제한 id 뒤에 해시를 붙인다.
+/// 32비트 해시만 붙이던 예전 방식은 `a-b` → `La_b_hd44362d6` 와, 해시를 이미 붙인 무해한 id
+/// `a_b_hd44362d6` → `La_b_hd44362d6` 가 같은 이름이 됐다 (#822). 이제 `_` 도 정제 대상이라
+/// 해시가 붙은 이름과 그대로 쓰인 이름은 서로의 꼴을 만들 수 없고, 해시도 64비트다.
 pub fn lean_ident(id: &str) -> String {
     let mut s = String::from("L");
     let mut sanitized = false;
     for c in id.chars() {
-        if c.is_ascii_alphanumeric() || c == '_' {
+        if c.is_ascii_alphanumeric() {
             s.push(c);
         } else {
             s.push('_');
             sanitized = true;
         }
     }
-    if sanitized {
+    if sanitized || id.is_empty() {
         let digest = Sha256::digest(id.as_bytes());
         s.push_str("_h");
-        for b in &digest[..4] {
+        for b in &digest[..8] {
             s.push_str(&format!("{b:02x}"));
         }
     }
@@ -136,10 +142,24 @@ pub fn prune_stale_lean(dir: &Path, keep: &HashSet<String>) -> Vec<PathBuf> {
     failed
 }
 
+/// `prune_stale_lean` 실패를 삼키지 않는다 (#822). 예전에는 `ktax::emit`·`kequiv::emit` 이 반환값을
+/// 버려서, 낡은 모듈이 남았는지 부르는 쪽이 알 수 없었다(경고만 찍히고 종료 코드는 0).
+pub fn prune_stale_lean_checked(dir: &Path, keep: &HashSet<String>) {
+    let failed = prune_stale_lean(dir, keep);
+    if failed.is_empty() {
+        return;
+    }
+    let list: Vec<String> = failed.iter().map(|p| p.display().to_string()).collect();
+    crate::die_msg(&format!(
+        "낡은 Lean 모듈 {}개를 지우지 못했습니다: {}",
+        list.len(),
+        list.join(", ")
+    ));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn tmpdir(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("klaw-tables-lean-{}-{tag}", std::process::id()));
         let _ = fs::remove_dir_all(&p);
@@ -150,11 +170,17 @@ mod tests {
     #[test]
     fn lean_ident_keeps_ascii_and_separates_non_ascii_collisions() {
         assert_eq!(lean_ident("001234"), "L001234");
-        assert_eq!(lean_ident("001234_k1a2b3c4d"), "L001234_k1a2b3c4d");
         let a = lean_ident("법률:001234");
         let b = lean_ident("훈령:001234");
         assert_ne!(a, b);
         assert!(a.starts_with("L___001234_h"));
+        // 정제된 id 와, 해시를 이미 붙인 무해한 id 가 같은 이름이 되지 않는다 (#822).
+        let dashed = lean_ident("a-b");
+        let harmless = lean_ident(&format!("a_b_{}", &dashed[3..]));
+        assert_ne!(dashed, harmless, "{dashed} / {harmless}");
+        // 빈 id 도 다른 id 와 겹치지 않는 이름을 갖는다.
+        assert_ne!(lean_ident(""), lean_ident("L"));
+        assert!(lean_ident("").starts_with("L_h"));
     }
 
     #[test]

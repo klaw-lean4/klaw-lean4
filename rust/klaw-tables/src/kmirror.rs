@@ -1,6 +1,6 @@
 //! ksem/kmirror.py 포팅: 지방세특례제한법 제3장 ↔ 소득세법·조세특례제한법 숫자 대응, 숫자 위치·역할 IR.
 
-use crate::frac::{commas, dec_int, f64_g, fraction_str, int, q_f64, q_int, ValueError, Q};
+use crate::frac::{commas, dec_int, f64_g, fraction_str, int, q_f64, q_int, q_str, ValueError, Q};
 use crate::json::J;
 use crate::ktax::{krw, rate, rxs};
 use crate::law::{truthy, units, Law};
@@ -665,7 +665,12 @@ fn fmt(kind: &str, q: &Q) -> String {
         let n = q.numer() / q.denom();
         format!("{}원", commas(&n))
     } else {
-        format!("{}%", f64_g(q_f64(&(q * q_int(int(100))))))
+        let p = q * q_int(int(100));
+        // 아주 큰 비는 2진 부동소수로 나타낼 수 없다. 예전에는 `inf` 로 침묵 변형됐다 (#822).
+        match q_f64(&p) {
+            Some(v) => format!("{}%", f64_g(v)),
+            None => format!("{}%", q_str(&p)),
+        }
     }
 }
 

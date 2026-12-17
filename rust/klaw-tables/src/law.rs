@@ -148,6 +148,17 @@ pub struct Item {
     pub text: String,
     #[serde(default)]
     pub subs: Vec<Sub>,
+    /// 삭제된 호. 예전에는 `Item` 에 이 칸이 없어, 삭제된 호의 본문이 그대로 표 검사에 들어졌다 (#822).
+    #[serde(default, deserialize_with = "de_deleted")]
+    pub deleted: Flag,
+}
+
+impl Item {
+    /// 시험·기본값용 자리. 삭제되지 않은 호다.
+    #[cfg(test)]
+    pub fn live(no: i64, text: impl Into<String>) -> Item {
+        Item { no, text: text.into(), subs: Vec::new(), deleted: Flag(false) }
+    }
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -265,6 +276,8 @@ struct ItemHead {
     _text: DiscardString,
     #[serde(default, rename = "subs")]
     _subs: Vec<SubHead>,
+    #[serde(default, deserialize_with = "de_deleted", rename = "deleted")]
+    _deleted: Flag,
 }
 #[derive(Deserialize)]
 struct ParaHead {
@@ -475,12 +488,32 @@ pub struct InputStats {
     pub dup_id: i64,
 }
 
-fn err_message(v: &Option<Value>) -> Option<String> {
+fn err_message(v: &Option<Value>) -> Result<Option<String>, String> {
     match v.as_ref() {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) if s.trim().is_empty() => None,
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(v) => Some(v.to_string()),
+        // 칸이 없거나 null 이면 앞 단계가 실패를 남기지 않은 줄이다.
+        None | Some(Value::Null) => Ok(None),
+        // 빈 문자열도 "오류 표시가 있다"로 드러낸다(예전에는 없음으로 접혔다, #822).
+        Some(Value::String(s)) if s.trim().is_empty() => Ok(Some("(빈 문자열)".to_string())),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        // `0`·`false` 같은 값을 오류 줄로 읽지 않는다. `err` 칸은 사유 문자열 칸이다 (#822).
+        Some(v) => Err(format!("err 는 문자열이어야 합니다 (받은 값: {v})")),
+    }
+}
+
+/// 법령 dict 로 읽힌 줄에 래퍼 키(`err`·`law`)가 남아 있는지 보는 최소 골격 (#822).
+#[derive(Deserialize)]
+struct StrayWrapperKeys {
+    #[serde(default)]
+    err: Option<Value>,
+    #[serde(default, rename = "law")]
+    law: Option<Value>,
+}
+
+fn add_file(msg: &str, file: &str) -> String {
+    if file.is_empty() {
+        msg.to_string()
+    } else {
+        format!("{msg} (파일 {file})")
     }
 }
 
@@ -505,7 +538,8 @@ impl Law {
                         Ok(s) => s,
                         Err(_) => return Err(format!("법령 JSON 을 읽지 못함: {e_law}")),
                     };
-                    if let Some(err) = err_message(&shape.err) {
+                    let err = err_message(&shape.err).map_err(|e| add_file(&e, &shape.file))?;
+                    if let Some(err) = err {
                         return Ok(Line::ErrLine {
                             file: shape.file,
                             err,
@@ -539,6 +573,21 @@ impl Law {
                 }
             };
             if truthy(&h.context) {
+                // 골격 빠른 경로에서도 래퍼 키가 남은 줄을 정상 법령으로 넘기지 않는다 (#822).
+                if line.contains("\"err\"") || line.contains("\"law\"") {
+                    if let Ok(s) = serde_json::from_str::<StrayWrapperKeys>(line) {
+                        if s.law.is_some() {
+                            return Err(add_file(
+                                "법령 dict 에 래퍼 키 law 가 함께 있습니다 (한 줄에 법령 하나)",
+                                &h.file,
+                            ));
+                        }
+                        let err = err_message(&s.err).map_err(|e| add_file(&e, &h.file))?;
+                        if let Some(err) = err {
+                            return Ok(Line::ErrLine { file: h.file, err });
+                        }
+                    }
+                }
                 let l = Law {
                     id: h.id,
                     name: h.name,
@@ -578,14 +627,33 @@ impl Law {
     /// 꼴을 가려 읽는다. `err` 를 실은 래퍼는 `Parsed::ErrLine` 으로 돌려준다(버리지 않는다).
     fn read_plain(line: &str) -> Result<Parsed, String> {
         match serde_json::from_str::<Law>(line) {
-            Ok(l) => Ok(Parsed::Law(l)),
+            Ok(l) => {
+                // 법령 dict 로 읽혔는데 래퍼 키(`err`·`law`)가 함께 있으면 그 표시를 버리지 않는다 (#822).
+                // 예전에는 serde 가 모르는 키로 보고 넘어가, 실패 표시가 붙은 줄을 정상 법령으로 처리했다.
+                if line.contains("\"err\"") || line.contains("\"law\"") {
+                    if let Ok(s) = serde_json::from_str::<StrayWrapperKeys>(line) {
+                        if s.law.is_some() {
+                            return Err(add_file(
+                                "법령 dict 에 래퍼 키 law 가 함께 있습니다 (한 줄에 법령 하나)",
+                                &l.file,
+                            ));
+                        }
+                        let err = err_message(&s.err).map_err(|e| add_file(&e, &l.file))?;
+                        if let Some(err) = err {
+                            return Ok(Parsed::ErrLine { file: l.file, err });
+                        }
+                    }
+                }
+                Ok(Parsed::Law(l))
+            }
             Err(e_law) => {
                 // `law` 키가 있어야 래퍼다. 없으면 법령 dict 로 읽다 실패한 줄이다(예전에는 이것도 래퍼로 읽혀 `law: null` 이 됰다).
                 let shape = match serde_json::from_str::<WrappedShape>(line) {
                     Ok(s) => s,
                     Err(_) => return Err(format!("법령 JSON 을 읽지 못함: {e_law}")),
                 };
-                if let Some(err) = err_message(&shape.err) {
+                let err = err_message(&shape.err).map_err(|e| add_file(&e, &shape.file))?;
+                if let Some(err) = err {
                     return Ok(Parsed::ErrLine {
                         file: shape.file,
                         err,
@@ -617,9 +685,26 @@ impl Law {
         }
     }
 
-    /// 실행 전에 반드시 통과해야 하는 검사: `id` 꼴과 골격/본문 모순 (#765).
+    /// 실행 전에 반드시 통과해야 하는 검사: `id`·`name` 꼴과 골격/본문 모순 (#765, #822).
     fn check(&self) -> Result<(), String> {
         self.check_id()?;
+        // 이름이 없으면 경고·보고서에서 그 법령을 가리킬 수 없다. 예전에는 지나갔다 (#822).
+        if self.name.trim().is_empty() {
+            return Err(format!("법령 이름이 비어 있습니다 — id {}", self.id_str()));
+        }
+        // 코드·번호의 모양은 문맥 표에 그대로 들어가는 값이라 조용히 지나가면 안 된다.
+        // 다만 실코퍼스에 있을 수 있어 멈추지 않고 경고와 통계로 드러만 낸다 (#822).
+        self.note_code_problems();
+        if !self.is_context() && self.articles.is_empty() && !self.has_any_text() {
+            note_law_problem(
+                &EMPTY_LAWS,
+                &format!(
+                    "조문도 본문도 없는 비문맥 법령입니다: 「{}」 id {}",
+                    self.name,
+                    self.id_str()
+                ),
+            );
+        }
         // 조·항 구조는 있는데 본문이 한 글자도 없는 법령은 문맥 골격이다. `context` 가 아니면
         // mirror·표 검사가 빈 본문으로 성립해 버리므로(`conext` 오타 같은 경로) 멈춘다.
         if !self.is_context() && !self.articles.is_empty() && !self.has_any_text() {
@@ -632,9 +717,11 @@ impl Law {
         Ok(())
     }
 
-    /// `id` 는 문자열이나 i64 범위 정수만. 예전에는 `1.5`·`true`·`null`·i64 밖 정수에서 처리 중 패닉했다 (#765).
+    /// `id` 는 비어 있지 않은 문자열이나 i64 범위 정수만. 예전에는 `1.5`·`true`·`null`·i64 밖 정수에서 처리 중 패닉했고,
+    /// 빈 문자열도 그대로 지나갔다 (#765, #822).
     fn check_id(&self) -> Result<(), String> {
         match &self.id {
+            Value::String(s) if s.trim().is_empty() => Err("법령 id 가 빈 문자열입니다".to_string()),
             Value::String(_) => Ok(()),
             Value::Number(n) if n.as_i64().is_some() => Ok(()),
             Value::Number(n) => Err(format!("법령 id 가 i64 범위의 정수가 아님: {n}")),
@@ -642,8 +729,7 @@ impl Law {
         }
     }
 
-    pub fn has_any_text(&self) -> bool {
-        if self.plain_text.as_deref().is_some_and(|s| !s.is_empty()) {
+    pub fn has_any_text(&self) -> bool {        if self.plain_text.as_deref().is_some_and(|s| !s.is_empty()) {
             return true;
         }
         if self.annexes.iter().any(|ax| !ax.text.is_empty()) {
@@ -686,6 +772,59 @@ impl Law {
     pub fn lname(&self) -> String {
         self.name.chars().filter(|&c| !is_space(c)).collect()
     }
+
+    /// 조·항·호·목 코드·번호의 음수·중복을 법령 하나당 한 번씩 알린다 (#822).
+    fn note_code_problems(&self) {
+        let mut bad: Vec<String> = Vec::new();
+        let mut arts: HashSet<i64> = HashSet::new();
+        for a in &self.articles {
+            if a.code < 0 {
+                bad.push(format!("조 코드가 음수: {}", a.code));
+            }
+            if !arts.insert(a.code) {
+                bad.push(format!("조 코드가 겹침: {}", a.code));
+            }
+            let mut paras: HashSet<i64> = HashSet::new();
+            for p in &a.paras {
+                if p.no < 0 {
+                    bad.push(format!("제{}조의 항 번호가 음수: {}", a.code.div_euclid(1000), p.no));
+                }
+                if !paras.insert(p.no) {
+                    bad.push(format!("제{}조의 항 번호가 겹침: {}", a.code.div_euclid(1000), p.no));
+                }
+                let mut items: HashSet<i64> = HashSet::new();
+                for it in &p.items {
+                    if it.no < 0 {
+                        bad.push(format!("제{}조제{}항의 호 번호가 음수: {}", a.code.div_euclid(1000), p.no, it.no));
+                    }
+                    if !items.insert(it.no) {
+                        bad.push(format!("제{}조제{}항의 호 번호가 겹침: {}", a.code.div_euclid(1000), p.no, it.no));
+                    }
+                    let mut subs: HashSet<i64> = HashSet::new();
+                    for s in &it.subs {
+                        if s.no < 0 {
+                            bad.push(format!("목 번호가 음수: {}", s.no));
+                        }
+                        if !subs.insert(s.no) {
+                            bad.push(format!("목 번호가 겹침: {}", s.no));
+                        }
+                    }
+                }
+            }
+        }
+        if bad.is_empty() {
+            return;
+        }
+        note_law_problem(
+            &CODE_PROBLEMS,
+            &format!(
+                "「{}」 id {}: {}",
+                self.name,
+                self.id_str(),
+                bad.join(", ")
+            ),
+        );
+    }
 }
 
 fn heading() -> &'static Regex {
@@ -712,6 +851,9 @@ pub fn units(law: &Law) -> Vec<(i64, i64, i64, String)> {
             }
             out.push((a.code, p.no, 0, p.text.clone()));
             for it in &p.items {
+                if truthy(&it.deleted) {
+                    continue;
+                }
                 let subs: Vec<&str> = it.subs.iter().map(|s| s.text.as_str()).collect();
                 out.push((
                     a.code,
@@ -885,18 +1027,48 @@ fn warned_keys() -> &'static Mutex<HashSet<String>> {
 }
 
 static UNKNOWN_KEYS: AtomicUsize = AtomicUsize::new(0);
+/// 경고로 알린 서로 다른 키 수(출력 상한용).
+static UNKNOWN_PRINTED: AtomicUsize = AtomicUsize::new(0);
 const UNKNOWN_KEY_PRINT_LIMIT: usize = 20;
 
+/// 음수·중복 코드·번호가 있는 법령 수 (#822).
+static CODE_PROBLEMS: AtomicUsize = AtomicUsize::new(0);
+/// 조문도 본문도 없는 비문맥 법령 수 (#822).
+static EMPTY_LAWS: AtomicUsize = AtomicUsize::new(0);
+static LAW_PRINTED: AtomicUsize = AtomicUsize::new(0);
+const LAW_PRINT_LIMIT: usize = 20;
+
+pub fn code_problem_count() -> i64 {
+    CODE_PROBLEMS.load(Ordering::Relaxed) as i64
+}
+
+pub fn empty_law_count() -> i64 {
+    EMPTY_LAWS.load(Ordering::Relaxed) as i64
+}
+
+/// 법령 하나에서 찾은 문제를 세고, 앞 `LAW_PRINT_LIMIT` 건만 표준오류에 남긴다.
+fn note_law_problem(counter: &AtomicUsize, what: &str) {
+    counter.fetch_add(1, Ordering::Relaxed);
+    let n = LAW_PRINTED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= LAW_PRINT_LIMIT {
+        eprintln!("경고: {what}");
+    } else if n == LAW_PRINT_LIMIT + 1 {
+        eprintln!("경고: 법령 입력 문제가 더 있습니다 (앞 {LAW_PRINT_LIMIT}개만 알렸습니다)");
+    }
+}
+
+/// 모르는 키의 **발생 건수**. 예전에는 서로 다른 키 수만 세어, 같은 오타가 100줄에 있어도 1이었다 (#822).
 pub fn unknown_key_count() -> i64 {
     UNKNOWN_KEYS.load(Ordering::Relaxed) as i64
 }
 
-/// 오타로 보이는 키를 처음 본 것만 표준오류에 남긴다(같은 키를 줄마다 되풀이하지 않는다).
+/// 오타로 보이는 키를 본다. 발생은 매번 세고, 경고는 키마다 처음 한 번만 남긴다.
 fn note_unknown_key(key: &str) -> Option<&'static str> {
     if UPSTREAM_KEYS.contains(&key) || READ_KEYS.contains(&key) {
         return None;
     }
     let guessed = READ_KEYS.iter().copied().find(|k| is_one_edit(key, k))?;
+    UNKNOWN_KEYS.fetch_add(1, Ordering::Relaxed);
     if !warned_keys()
         .lock()
         .expect("경고 잠금")
@@ -904,7 +1076,7 @@ fn note_unknown_key(key: &str) -> Option<&'static str> {
     {
         return Some(guessed);
     }
-    let n = UNKNOWN_KEYS.fetch_add(1, Ordering::Relaxed) + 1;
+    let n = UNKNOWN_PRINTED.fetch_add(1, Ordering::Relaxed) + 1;
     if n <= UNKNOWN_KEY_PRINT_LIMIT {
         eprintln!("경고: 모르는 키 '{key}' — '{guessed}' 오타로 보입니다 (이 단계는 '{guessed}' 만 읽습니다)");
     } else if n == UNKNOWN_KEY_PRINT_LIMIT + 1 {
@@ -914,6 +1086,7 @@ fn note_unknown_key(key: &str) -> Option<&'static str> {
 }
 
 /// JSON 한 줄의 객체 키(문자열 바로 뒤에 `:` 가 오는 것)를 모두 훑는다. 값 안의 문자열은 건너뛴다.
+/// 이스케이프된 키(`\u0063ontext`)도 풀어서 넘긴다. 예전에는 오타 스캔에서 통째로 건너뛰었다 (#822).
 fn for_each_key(line: &str, mut f: impl FnMut(&str)) {
     let b = line.as_bytes();
     let mut i = 0usize;
@@ -942,11 +1115,48 @@ fn for_each_key(line: &str, mut f: impl FnMut(&str)) {
         while k < b.len() && b[k].is_ascii_whitespace() {
             k += 1;
         }
-        if !escaped && k < b.len() && b[k] == b':' {
-            f(&line[start..j]);
+        if k < b.len() && b[k] == b':' {
+            let raw = &line[start..j];
+            if !escaped {
+                f(raw);
+            } else if let Some(decoded) = json_key_unescape(raw) {
+                f(&decoded);
+            }
         }
         i = j + 1;
     }
+}
+
+/// JSON 문자열 키의 이스케이프를 푼다. `\uXXXX` 짝이 아닌 서로게이트·알 수 없는 이스케이프는 `None`.
+fn json_key_unescape(s: &str) -> Option<String> {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next()? {
+            '"' => out.push('"'),
+            '\\' => out.push('\\'),
+            '/' => out.push('/'),
+            'b' => out.push('\u{8}'),
+            'f' => out.push('\u{c}'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'u' => {
+                let hex: String = (0..4).map(|_| it.next().unwrap_or('\0')).collect();
+                let v = u32::from_str_radix(&hex, 16).ok()?;
+                if (0xD800..0xE000).contains(&v) {
+                    return None;
+                }
+                out.push(char::from_u32(v)?);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 fn scan_unknown_keys(line: &str) {
