@@ -47,7 +47,9 @@ re!(v_won, format!("({})원", NUMK));
 // 하한 창: 창 끝(한도 문구 앞)에서 거꾸로 닿는 마지막 하한 경계를 잡는다.
 // #611: 조사·연결어미가 붙은 '을 초과하고', '이상에서' 등도 경계로 쓴다. 경계 낱말(이상·초과) 뒤의 연결 꼬리만 받고,
 // '미만'·'이하' 등 상한 문구는 낱말 자체가 없어 잡히지 않는다.
-re!(lo_rx, format!(r"({})\s*(?:을|를)?\s*(이상|초과)(?:하고|하여도|해도|하거나|하더라도)*(?:\s*(?:에서|에서도))*\s*$", val()));
+// #611 후속: '초과하여'·'초과한'·'이상인'·'이상이며' 같은 활용형도 창 끝에서 잡는다.
+// '초과하지 아니하고'는 꼬리 어형이 달라 여기서 잡히지 않는다(하한이 없는 문장이므로 맞다).
+re!(lo_rx, format!(r"({})\s*(?:을|를)?\s*(이상|초과)(?:하고|하여도|하여|해도|하거나|하더라도|하며|한|이며|인|이면|이라도)*(?:\s*(?:에서|에서도))*\s*$", val()));
 re!(rate_of, format!(r"(.+?)의\s*({})(?:\s*(?:에\s*(?:해당|상당)하는|인)\s*[가-힣]+(?:\s*수)?)?", RATE));
 re!(each_rx, r"다음\s*각\s*호의\s*구분에\s*따른\s*[가-힣 ]+");
 re!(malhaedoe_rx, r"(.+?)\s*[을를]\s*말하되\s*,?.*?다음\s*각\s*호의\s*[가-힣 ]+");
@@ -441,6 +443,19 @@ pub fn values(s: &str, law_pre: &str, kids: &[String], mut notes: Option<&mut Ve
 
 pub type Loc = (i64, i64, i64);
 
+/// 호 갈래(제N호의M) 인코딩은 `호*1000 + 갈래`라 갈래를 0~999까지만 표현할 수 있다.
+/// 범위를 벗어난 갈래를 그대로 더하면 `제1호의1000` 이 `제2호` 와 같은 값이 되어 없는 위치가 생기므로,
+/// 표현할 수 없는 갈래는 쓰지 않고 호만 남긴다.
+pub const ITEM_SUB_MAX: i64 = 999;
+
+pub fn encode_item(item: i64, sub: i64) -> i64 {
+    if item <= 0 {
+        return 0;
+    }
+    let sub = if (0..=ITEM_SUB_MAX).contains(&sub) { sub } else { 0 };
+    item.saturating_mul(1000).saturating_add(sub)
+}
+
 pub fn loc(s: &str) -> Loc {
     let t = rm_ws(s);
     let m = loc_rx().fullmatch(&t).expect("loc");
@@ -448,11 +463,7 @@ pub fn loc(s: &str) -> Loc {
     // #611: 호 단위는 1000 배로 나타내고, 같은 호 갈래(제N호의M)는 N*1000+M 이다. 항·조의 의N 과 겹치지 않게 호 0 은 그대로 0 을 쓴다.
     let item = m.g(4).map(int_sat).unwrap_or(0);
     let item_sub = m.g(5).map(int_sat).unwrap_or(0);
-    let i = if item == 0 {
-        0
-    } else {
-        item.saturating_mul(1000).saturating_add(item_sub)
-    };
+    let i = encode_item(item, item_sub);
     (art, m.g(3).map(int_sat).unwrap_or(0), i)
 }
 
@@ -526,9 +537,7 @@ pub fn definitions(text: &str) -> Vec<Def> {
                     // #611: 같은 조·항 참조에서 호 갈래(제N호의M)는 N*1000+M 으로 인코딩하고, 같은 호 참조는 기존 호 갈래를 보존한다.
                     let item_of = |r: &crate::pyre::Caps| -> i64 {
                         match r.g(3) {
-                            Some(x) => int_sat(x)
-                                .saturating_mul(1000)
-                                .saturating_add(r.g(4).map(int_sat).unwrap_or(0)),
+                            Some(x) => encode_item(int_sat(x), r.g(4).map(int_sat).unwrap_or(0)),
                             None => 0,
                         }
                     };
@@ -1249,6 +1258,56 @@ mod tests {
         assert_eq!(bounds.len(), 2, "{:?}", bounds);
         assert_eq!(bounds[0], (false, false, Frac::parse("5").unwrap().div(&Frac::from_i64(100))), "이상(닫힌 하한)");
         assert_eq!(bounds[1], (true, true, Frac::parse("10").unwrap().div(&Frac::from_i64(100))), "미만(엄격 상한)");
+    }
+
+    /// #611 후속(비차단): 하한 꼬리의 활용형('초과하여'·'초과한'·'이상인'·'이상이며')도 하한을 남긴다.
+    #[test]
+    fn caps_for_keeps_lower_bound_with_conjugated_tails() {
+        let pct = |n: &str| Frac::parse(n).unwrap().div(&Frac::from_i64(100));
+        for text in [
+            "기준은 100분의 10을 초과하여 100분의 20 미만의 범위에서 대통령령으로 정하는 기준",
+            "기준은 100분의 10을 초과한 100분의 20 미만의 범위에서 대통령령으로 정하는 기준",
+            "기준은 100분의 10 이상인 100분의 20 미만의 범위에서 대통령령으로 정하는 기준",
+            "기준은 100분의 10 이상이며 100분의 20 미만의 범위에서 대통령령으로 정하는 기준",
+        ] {
+            let caps = caps_for(text, "기준", &mut CapsCache);
+            assert_eq!(caps.len(), 1, "{text}: {:?}", caps);
+            let (_, bounds, _, _) = &caps[0];
+            assert_eq!(bounds.len(), 2, "{text}: 하한이 사라짐 {:?}", bounds);
+            assert_eq!(bounds[0].0, false, "{text}: 하한 자리");
+            assert_eq!(bounds[0].2, pct("10"), "{text}: {:?}", bounds[0]);
+            assert_eq!(bounds[1].0, true, "{text}: 상한 자리");
+            assert_eq!(bounds[1].2, pct("20"), "{text}: {:?}", bounds[1]);
+        }
+    }
+
+    /// #611 후속(비차단): '초과하지 아니하고'는 하한이 아니므로 하한을 만들지 않는다(음성).
+    #[test]
+    fn caps_for_does_not_take_negated_lower_bound() {
+        let caps = caps_for(
+            "기준은 100분의 10을 초과하지 아니하고 100분의 20 이하의 범위에서 대통령령으로 정하는 기준",
+            "기준",
+            &mut CapsCache,
+        );
+        assert_eq!(caps.len(), 1, "{:?}", caps);
+        let (_, bounds, _, _) = &caps[0];
+        assert_eq!(bounds.len(), 1, "'초과하지 아니하고'를 하한으로 잡음: {:?}", bounds);
+        assert_eq!(bounds[0].0, true, "상한 하나만 남아야 함: {:?}", bounds);
+    }
+
+    /// #611 후속(비차단): 호 갈래 인코딩은 0~999 만 표현한다.
+    /// 범위를 벗어난 갈래는 호만 남겨 `제1호의1000` 이 `제2호` 와 섞이지 않게 한다.
+    #[test]
+    fn item_sub_encoding_stays_within_thousand_and_does_not_collide() {
+        assert_eq!(encode_item(1, 2), 1002);
+        assert_eq!(encode_item(1, ITEM_SUB_MAX), 1999);
+        assert_eq!(encode_item(1, 1000), 1000, "범위 밖 갈래는 호만 남긴다");
+        assert_ne!(encode_item(1, 1000), encode_item(2, 0), "제1호의1000 이 제2호와 같은 값이 됨");
+        assert_eq!(encode_item(0, 5), 0, "호 0 은 갈래를 쓰지 않는다");
+        assert_eq!(loc("제2조제1항제1호의1000"), (2000, 1, 1000), "범위 밖 갈래는 호만 남긴다");
+        assert_ne!(loc("제2조제1항제1호의1000"), loc("제2조제1항제2호"), "제1호의1000 이 제2호와 같은 값이 됨");
+        assert_eq!(loc("제2조제1항제1호의0"), (2000, 1, 1000), "제1호의0 은 제1호와 같다");
+        assert_eq!(loc("제2조제1항제1호의999"), (2000, 1, 1999));
     }
 
     /// #611: 앞 참조가 제N호의M 일 때 '같은 호'는 기존 갈래 번호를 잃지 않고 유지해야 한다.
