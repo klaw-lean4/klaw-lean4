@@ -40,13 +40,32 @@ fn circled(c: &str, default: i64) -> i64 {
     default
 }
 
-/// `GANADA.index(mm) + 1 if mm in GANADA else 0`. mm 은 `[:1]` 이므로 빈 문자열일 수 있고,
-/// 파이썬에서 `"" in GANADA` 는 True, `GANADA.index("")` 는 0 이다 → 1.
-fn ganada(mm: &str) -> i64 {
-    match mm.chars().next() {
-        None => 1,
-        Some(ch) => GANADA.chars().position(|x| x == ch).map(|i| i as i64 + 1).unwrap_or(0),
+/// 목번호를 정수로 해석한다 (#632).
+/// - 빈 문자열은 0(기존 "" -> 1 오인 제거)
+/// - 선행 공백·여는 괄호 `(`, `（`, `[` 제거 뒤 원문자(①..㊿), 가나다, 숫자(`1)`, `(1)`, `1.`) 지원
+fn parse_mok_no(raw: &str) -> i64 {
+    let s = strip(raw).trim_start_matches(|c: char| matches!(c, '(' | '（' | '[') || py::is_space(c));
+    let Some(first) = s.chars().next() else {
+        return 0;
+    };
+    if let Some(i) = CIRCLED.chars().position(|x| x == first) {
+        return i as i64 + 1;
     }
+    if let Some(i) = GANADA.chars().position(|x| x == first) {
+        return i as i64 + 1;
+    }
+    if py::is_decimal(first) {
+        let mut v: i64 = 0;
+        for c in s.chars() {
+            if let Some(d) = py::decimal_value(c) {
+                v = v.saturating_mul(10).saturating_add(d as i64);
+            } else {
+                break;
+            }
+        }
+        return v;
+    }
+    0
 }
 
 /// 원문자 범위 [①-⑳㉑-㉟㊱-㊿] (PARA_SPLIT)
@@ -85,20 +104,20 @@ fn rx() -> &'static Rx {
         let d = format!("[{}]", py::decimal_class());
         let mk = |p: String| Regex::new(&p).unwrap();
         Rx {
-            // (?m)(?=^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s*(?:\(|\s|$))
-            art_split: mk(format!(r"(?m)\A{s}*제{s}*{d}+{s}*조(?:{s}*의{s}*{d}+)?{s}*(?:\(|{s}|$)")),
+            // (?m)(?=^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s*(?:\(|（|\s|$))
+            art_split: mk(format!(r"(?m)\A{s}*제{s}*{d}+{s}*조(?:{s}*의{s}*{d}+)?{s}*(?:\(|（|{s}|$)")),
             art_citation_line: mk(format!(
                 r"\A{s}*제{s}*{d}+{s}*조(?:{s}*의{s}*{d}+)?{s}+(?:제{s}*{d}+{s}*(?:항|호)|(?:및|또는|과|와|내지|부터|까지)(?:{s}|$))"
             )),
-            // (?m)(?=^\s*\d+(?:의\d+)?\.\s)
-            item_split: mk(format!(r"\A{s}*{d}+(?:의{d}+)?\.{s}")),
+            // (?m)(?=^\s*\d+(?:\s*의\s*\d+)?\.\s)
+            item_split: mk(format!(r"\A{s}*{d}+(?:{s}*의{s}*{d}+)?\.{s}")),
             date_line: mk(format!(r"\A{s}*{d}{{4}}\.{s}*{d}{{1,2}}\.")),
-            // \s*(\d+)(?:의(\d+))?\.
-            para_item_head: mk(format!(r"\A{s}*({d}+)(?:의({d}+))?\.")),
-            // 제\s*(\d+)\s*조(?:\s*의\s*(\d+))?\s*(?:\(([^)]*)\))?
-            art_text_head: mk(format!(r"\A제{s}*({d}+){s}*조(?:{s}*의{s}*({d}+))?{s}*(?:\(([^)]*)\))?")),
-            // (\d+)(?:의(\d+))?
-            item_no: mk(format!(r"\A({d}+)(?:의({d}+))?")),
+            // \s*(\d+)(?:\s*의\s*(\d+))?\.
+            para_item_head: mk(format!(r"\A{s}*({d}+)(?:{s}*의{s}*({d}+))?\.")),
+            // 제\s*(\d+)\s*조(?:\s*의\s*(\d+))?\s*(?:([\(（])[^\)）]*[\)）])?
+            art_text_head: mk(format!(r"\A제{s}*({d}+){s}*조(?:{s}*의{s}*({d}+))?{s}*(?:([\(（])[^\)）]*[\)）])?")),
+            // \s*(\d+)(?:\s*의\s*(\d+))?
+            item_no: mk(format!(r"\A{s}*({d}+)(?:{s}*의{s}*({d}+))?")),
             // ^\s*(제\d+조(의\d+)?\s*)?삭제\s*(<|〈|\[|$)   — 파이썬 $ 는 끝, 또는 끝의 줄바꿈 바로 앞
             deleted: mk(format!(r"\A{s}*(?:제{d}+조(?:의{d}+)?{s}*)?삭제{s}*(?:<|〈|\[|\n?\z)")),
             // ^[①-㊿]\s*
@@ -178,27 +197,35 @@ fn item_split(text: &str) -> Vec<&str> {
     )
 }
 
-/// 중첩 괄호를 포함한 조 제목과 머리말 끝 위치를 찾는다 (#581, #623).
-fn article_title(body: &str, title_start: usize) -> (String, usize) {
-    let open = title_start - 1;
-    let line_end = body[open..].find('\n').map_or(body.len(), |i| open + i);
+/// 중첩 반각·전각 괄호를 포함한 조 제목과 머리말 끝 위치를 찾는다 (#581, #623, #632).
+fn article_title(body: &str, open_pos: usize) -> (String, usize) {
+    let Some(open_ch) = body[open_pos..].chars().next() else {
+        return (String::new(), open_pos);
+    };
+    let close_ch = match open_ch {
+        '(' => ')',
+        '（' => '）',
+        _ => return (String::new(), open_pos),
+    };
+    let title_start = open_pos + open_ch.len_utf8();
+    let line_end = body[open_pos..].find('\n').map_or(body.len(), |i| open_pos + i);
     let mut depth = 0usize;
-    for (i, c) in body[open..line_end].char_indices() {
-        if c == '(' {
+    for (i, c) in body[open_pos..line_end].char_indices() {
+        if c == open_ch {
             depth += 1;
-        } else if c == ')' {
+        } else if c == close_ch {
             depth -= 1;
             if depth == 0 {
-                let close = open + i;
+                let close = open_pos + i;
                 return (body[title_start..close].to_string(), close + c.len_utf8());
             }
         }
     }
-    if let Some(rel_close) = body[title_start..line_end].find(')') {
+    if let Some(rel_close) = body[title_start..line_end].find(close_ch) {
         let close = title_start + rel_close;
-        (body[title_start..close].to_string(), close + ')'.len_utf8())
+        (body[title_start..close].to_string(), close + close_ch.len_utf8())
     } else {
-        (String::new(), open)
+        (String::new(), open_pos)
     }
 }
 
@@ -306,6 +333,7 @@ pub struct Law {
     pub fam: Option<String>,
     pub ratified: Option<String>,
     pub doc_stats: Option<BTreeMap<String, i64>>,
+    pub alias_text: Option<String>,
 }
 
 type R<T> = Result<T, String>;
@@ -701,8 +729,7 @@ fn items_of(parent: El) -> R<Vec<Item>> {
         let mut item = Item { no: item_no(ho)?, text: txt(ho, "호내용"), subs: vec![] };
         for mok in findall(ho, "목") {
             let mm = txt(mok, "목번호");
-            let mm = prefix_chars(&mm, 1);
-            item.subs.push(Sub { no: Int::Small(ganada(mm)), text: txt(mok, "목내용") });
+            item.subs.push(Sub { no: Int::Small(parse_mok_no(&mm)), text: txt(mok, "목내용") });
         }
         items.push(item);
     }
@@ -1039,6 +1066,7 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
         fam: None,
         ratified: None,
         doc_stats: None,
+        alias_text: None,
     };
 
     let jm = find(root, "조문");
@@ -1126,11 +1154,13 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
                 no_sem: false,
                 own_name: None,
             };
+            let mut next_dflt: i64 = 1;
             for h in findall(u, "항") {
                 let hn = txt(h, "항번호");
                 let ptxt = txt(h, "항내용");
-                let dflt = art.paras.len() as i64 + 1;
+                let dflt = next_dflt.max(art.paras.len() as i64 + 1);
                 let no = if !hn.is_empty() { circled(prefix_chars(&hn, 1), dflt) } else { dflt };
+                next_dflt = next_dflt.max(no.saturating_add(1));
                 let del = deleted(strip_lead_circled(&ptxt));
                 let items = items_of(h)?;
                 art.paras.push(Para { no: Int::Small(no), text: ptxt, items, deleted: del });
@@ -1807,6 +1837,11 @@ pub fn write_law(out: &mut String, l: &Law) {
         }
         dso.end();
     }
+    if let Some(at) = &l.alias_text {
+        if !at.is_empty() {
+            o.s("alias_text", at);
+        }
+    }
     o.end();
 }
 
@@ -2083,6 +2118,73 @@ mod json_tests {
         assert_ne!(p0.context, p1.context);
         assert_eq!(p0.roundtrip_checked + p1.roundtrip_checked, 2);
         assert_eq!(p0.roundtrip_ok + p1.roundtrip_ok, 2);
+    }
+
+    #[test]
+    fn surface_forms_mok_numbers_fullwidth_title_and_missing_para_no_632() {
+        // 1) 전각/중첩 괄호 조 제목과 공백 있는 가지호 번호(text 구조)
+        let arts = super::articles_from_text(
+            "제 1 조（정의（용어）） ① 다음 각 호에 따른다.\n2 의 1. 첫째 기준\n2의 2. 둘째 기준",
+        )
+        .unwrap();
+        assert_eq!(arts.len(), 1);
+        assert_eq!(arts[0].code, super::Int::Small(1000));
+        assert_eq!(arts[0].title, "정의（용어）");
+        let item_nos: Vec<super::Int> = arts[0].paras[0].items.iter().map(|i| i.no.clone()).collect();
+        assert_eq!(item_nos, vec![super::Int::Small(2001), super::Int::Small(2002)]);
+
+        // 2) 숫자/괄호/원문자/빈 목번호와 누락 항번호 중복 방지(XML 구조)
+        let xml = r#"<법령>
+            <기본정보>
+                <법령ID>632001</법령ID>
+                <법령명_한글>표기시험법</법령명_한글>
+                <법종구분>법률</법종구분>
+                <시행일자>20250101</시행일자>
+            </기본정보>
+            <조문>
+                <조문단위>
+                    <조문번호>1</조문번호>
+                    <조문여부>조문</조문여부>
+                    <조문내용>제1조(시험)</조문내용>
+                    <항>
+                        <항번호>②</항번호>
+                        <항내용>② 첫째 항</항내용>
+                        <호>
+                            <호번호>1 의 2.</호번호>
+                            <호내용>1 의 2. 가지호</호내용>
+                            <목><목번호>1)</목번호><목내용>1) 숫자 목</목내용></목>
+                            <목><목번호>(2)</목번호><목내용>(2) 괄호 숫자 목</목내용></목>
+                            <목><목번호>①</목번호><목내용>① 원문자 목</목내용></목>
+                            <목><목번호></목번호><목내용>빈 목번호</목내용></목>
+                            <목><목번호>다.</목번호><목내용>다. 가나다 목</목내용></목>
+                        </호>
+                    </항>
+                    <항>
+                        <항번호></항번호>
+                        <항내용>항번호가 비어 있는 후속 항</항내용>
+                    </항>
+                </조문단위>
+            </조문>
+        </법령>"#;
+        let parsed = super::parse_law_bytes("632001.xml", xml.as_bytes(), false, None, false).unwrap();
+        let art = &parsed.articles[0];
+        assert_eq!(art.paras.len(), 2);
+        assert_eq!(art.paras[0].no, super::Int::Small(2));
+        // 앞 항이 ②일 때 누락된 둘째 항번호가 2로 중복되지 않고 3으로 배정된다.
+        assert_eq!(art.paras[1].no, super::Int::Small(3));
+        let item = &art.paras[0].items[0];
+        assert_eq!(item.no, super::Int::Small(1002));
+        let sub_nos: Vec<super::Int> = item.subs.iter().map(|s| s.no.clone()).collect();
+        assert_eq!(
+            sub_nos,
+            vec![
+                super::Int::Small(1),
+                super::Int::Small(2),
+                super::Int::Small(1),
+                super::Int::Small(0),
+                super::Int::Small(3),
+            ]
+        );
     }
 
     #[test]

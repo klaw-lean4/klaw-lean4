@@ -1123,6 +1123,10 @@ impl Checker {
 
     /// 없는 별표·별지 인용 (`annex_refs` 한 줄)
     pub fn annex_fault(&self, x: &Obj) -> R<Option<Obj>> {
+        // 하위법령 별표·별지 위임(`to: "대통령령"` 등)은 자기 법령의 별표 누락 결함이 아니다 (#579).
+        if x.get("to").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty()) {
+            return Ok(None);
+        }
         let law = get_str(x, "law")?;
         let kind = get_code(x, "kind")?;
         let annex = get_code(x, "annex")?;
@@ -2460,6 +2464,11 @@ mod tests {
         assert_eq!(f_sure.get("grade").and_then(|v| v.as_str()), Some("A"));
         let f_unsure = ck.annex_fault(&mk_ref("ORD_UNSURE")).unwrap().unwrap();
         assert_eq!(f_unsure.get("grade").and_then(|v| v.as_str()), Some("M"));
+
+        // #579: 하위법령 별표 위임(to: "대통령령")은 자기 법령의 별표 누락 결함이 아니다.
+        let mut sub_ref = mk_ref("ORD_SURE");
+        sub_ref.insert("to".into(), s("대통령령"));
+        assert!(ck.annex_fault(&sub_ref).unwrap().is_none());
     }
 
     #[test]

@@ -81,7 +81,9 @@ fn strip_article_head(s: &str) -> Option<&str> {
     }
     let (open, close) = match s.chars().next()? {
         '(' => ('(', ')'),
+        '（' => ('（', '）'),
         '[' => ('[', ']'),
+        '［' => ('［', '］'),
         _ => return None,
     };
     let line_end = s.find('\n').unwrap_or(s.len());
@@ -90,14 +92,15 @@ fn strip_article_head(s: &str) -> Option<&str> {
     Some(skip_spaces(&s[end..]))
 }
 
-/// 선두 소수·날짜를 호 번호로 절삭하지 않는다 (#581).
+/// 선두 소수·날짜를 호 번호로 절삭하지 않는다 (#581, #632).
 fn strip_item_no(s: &str) -> &str {
     let t = skip_spaces(s);
     let Some((no, mut rest)) = take_digits(t) else {
         return s;
     };
-    if let Some(branch) = rest.strip_prefix('의') {
-        let Some((_, after_branch)) = take_digits(branch) else {
+    let rest_sp = skip_spaces(rest);
+    if let Some(branch) = rest_sp.strip_prefix('의') {
+        let Some((_, after_branch)) = take_digits(skip_spaces(branch)) else {
             return s;
         };
         rest = after_branch;
@@ -651,6 +654,16 @@ mod clean_tests {
         // 번호 묶음을 벗긴 뒤에도 소수·날짜는 호 번호로 절삭하지 않는다.
         assert_eq!(clean("가. 1.5배의 금액을 부과한다.", false), "1.5배의 금액을 부과한다.");
         assert_eq!(clean("가. 2026. 1. 1.부터 시행한다.", false), "2026. 1. 1.부터 시행한다.");
+    }
+
+    #[test]
+    fn clean_handles_fullwidth_heading_and_spaced_item_branch_632() {
+        assert_eq!(
+            clean("제 1 조（목적（세부）） 신고를 하여야 한다.", true),
+            "신고를 하여야 한다."
+        );
+        assert_eq!(clean("2 의 1. 신고를 하여야 한다.", false), "신고를 하여야 한다.");
+        assert_eq!(clean("2의 3. 신고를 하여야 한다.", false), "신고를 하여야 한다.");
     }
 }
 

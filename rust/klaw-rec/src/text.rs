@@ -19,6 +19,8 @@ pub struct Rx {
     pub fault: PyRe,
     pub fault_prev_ok: PyRe,
     pub deleg: PyRe,
+    pub deleg_tok: PyRe,
+    pub deleg_notice: PyRe,
     // quantities
     pub ratio: PyRe,
     pub qty: PyRe,
@@ -87,7 +89,10 @@ pub fn rx() -> &'static Rx {
         exc_tail: PyRe::new(r"(?:(?:은|는|을|를)?\s*(?:제외하고는|제외하고|제외하며|제외한다|제외한)|(?:하지|되지)?\s*(?:아니하고는|않고는|아니하고서는|아니면)|(?:외에는|외에도|외에))$"),
         fault: PyRe::new(r"(?<![가-힣0-9])(당사자\s*쌍방|쌍방|채권자|채무자)의\s*(?:귀)?책임\s*(?:이\s*)?(있는|없는)\s*사유(?:로\s*인하여|로)?\s*"),
         fault_prev_ok: PyRe::new(r"(?:[가이은는을를에도]|에서|으로|로|에게|하여|하고|하거나|하면|되어|된|한|,)$"),
-        deleg: PyRe::new(r"(?<![가-힣0-9])(대통령령|총리령|(?:[가-힣]{2,15})?부령)[ \t]*(?:으로|이|에서|에)[ \t]*정하는"),
+        // 병렬·선택 위임, 별표/별지 위임, 행정규칙 위임을 함께 본다 (#579, #587).
+        deleg: PyRe::new(r"(?<![가-힣0-9])((?:대통령령|총리령|[가-힣]*부령|고시|훈령|예규|지침)(?:[ \t]*(?:또는|및|이나|나|와|과|,|ㆍ|·)[ \t]*(?:대통령령|총리령|[가-힣]*부령|고시|훈령|예규|지침))*)(?:[ \t]*(?:별표[ \t]*\d+(?:[ \t]*의[ \t]*\d+)?|별지[ \t]*제[ \t]*\d+[ \t]*호(?:[ \t]*의[ \t]*\d+)?[ \t]*서식))?[ \t]*(?:으로|로|이|가|에서|에)[ \t]*정하는"),
+        deleg_tok: PyRe::new(r"대통령령|총리령|[가-힣]*부령|고시|훈령|예규|지침"),
+        deleg_notice: PyRe::new(r"(?:장관|처장|청장|위원장|위원회|원장|총장|도지사|시장|군수|구청장)(?:이|가)?[ \t]*정하여[ \t]*고시하는"),
         ratio: PyRe::new(r"(\d+)\s*분의\s*(\d+)\s*(이상|이하|미만|초과)?"),
         qty: PyRe::new(concat!(r"(\d+(?:,\d{3})*(?:\.\d+)?)", r"\s*(년|개월|월|주|일|시간|분|억\s*원|천만\s*원|백만\s*원|만\s*원|천\s*원|원|명|퍼센트|%)", r"\s*(이내|이상|이하|미만|초과|까지|전까지)?")),
         ratio2: PyRe::new(r"(\d+)\s*⁄\s*(\d+)\s*(이상|이하|미만|초과)?"),
@@ -277,13 +282,21 @@ pub fn deleg_atoms(args: &[&str], refs: &[&str]) -> Vec<String> {
     let mut out = vec![];
     for a in args {
         let t = unref(a, refs);
-        if !t.contains("정하는") {
-            continue; // 빠른 거르기: 식이 맞으려면 "정하는" 이 있어야 한다
+        if !t.contains("정하는") && !t.contains("고시하는") {
+            continue; // 빠른 거르기: 식이 맞으려면 "정하는" 또는 "고시하는" 이 있어야 한다 (#579)
         }
-        for m in rx().deleg.captures_all(&t) {
-            let g = m.get(1).unwrap().as_str();
-            let k = if g.ends_with("부령") { "부령" } else { g };
-            out.push(format!("위임:{k}"));
+        if t.contains("정하는") {
+            for m in rx().deleg.captures_all(&t) {
+                let chain = m.get(1).unwrap().as_str();
+                for tm in rx().deleg_tok.captures_all(chain) {
+                    let g = tm.get(0).unwrap().as_str();
+                    let k = if g.ends_with("부령") { "부령" } else { g };
+                    out.push(format!("위임:{k}"));
+                }
+            }
+        }
+        if t.contains("고시하는") && rx().deleg_notice.is_match(&t) {
+            out.push("위임:고시".to_string());
         }
     }
     sorted_set(out)
