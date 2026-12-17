@@ -329,9 +329,22 @@ fn review_793_orphan_stage_is_cleaned_and_marker_null_is_rejected() {
     let orphan = tmp.path().join("out/lean/KLawC/Checks.stage-999999");
     fs::create_dir_all(&orphan).unwrap();
     fs::write(orphan.join("A0000.lean"), "고아\n").unwrap();
+    // 동시 실행 중인 스테이징(살아 있는 pid·최근 생성)은 고아 청소로 지우지 않는다.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let live = tmp.path().join(format!(
+        "out/lean/KLawC/Checks.stage-{}-{}-0",
+        std::process::id(),
+        nanos
+    ));
+    fs::create_dir_all(&live).unwrap();
+    fs::write(live.join("B0000.lean"), "진행 중\n").unwrap();
     let ok = run_checks(&tmp, "", &mutations);
     assert_eq!(ok.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&ok.stderr));
     assert!(!orphan.exists(), "스테이징 고아가 남으면 안 된다");
+    assert!(live.join("B0000.lean").exists(), "동시 실행 스테이징을 지우면 안 된다");
     // marker: null 은 거짓으로 접지 않고 오류다.
     let bad = run_checks(&tmp, "{\"marker\":null}\n", &mutations);
     assert_eq!(bad.status.code(), Some(1), "stderr={}", String::from_utf8_lossy(&bad.stderr));

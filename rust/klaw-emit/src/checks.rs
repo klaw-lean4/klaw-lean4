@@ -268,8 +268,56 @@ fn stage_sibling(path: &Path, text: &str) -> R<PathBuf> {
     Ok(tmp)
 }
 
-/// 앞 실행이 강제 종료돼 남은 `Checks.stage-*` 고아를 치운다. 출력 디렉터리는
-/// 한 번에 한 실행만 쓰는 자리라, 시작 시점에 있는 스테이징은 전부 낡은 것이다.
+/// 스테이징 이름 `Checks.stage-<pid>-<nanos>-<seq>`(옛 형식은 pid만)에서 소유
+/// pid와 만든 시각을 읽는다.
+fn stage_owner(name: &str) -> Option<(u32, Option<u128>)> {
+    let rest = name.strip_prefix("Checks.stage-")?;
+    let mut parts = rest.split('-');
+    let pid: u32 = parts.next()?.parse().ok()?;
+    let nanos = parts.next().and_then(|n| n.parse::<u128>().ok());
+    Some((pid, nanos))
+}
+
+fn pid_alive(pid: u32) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Path::new(&format!("/proc/{}", pid)).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // pid 생존을 확인할 수 없는 플랫폼에서는 살아 있다고 보고, 아래의
+        // 오래된 항목 기준만으로 치운다.
+        let _ = pid;
+        true
+    }
+}
+
+/// 동시 실행 중인 앞 실행의 스테이징은 지우지 않는다. 소유 pid가 죽었거나,
+/// 만든 지 하루가 지난 항목(pid 재사용·형식 불명 포함)만 고아로 본다.
+fn stage_is_stale(name: &str, mtime: Option<std::time::SystemTime>) -> bool {
+    const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    if let Some((pid, nanos)) = stage_owner(name) {
+        if !pid_alive(pid) {
+            return true;
+        }
+        if let Some(nanos) = nanos {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            return now.saturating_sub(nanos) > DAY.as_nanos();
+        }
+        // pid만 있는 옛 형식은 현행 실행이 만들지 않으므로 항상 고아다.
+        return true;
+    }
+    mtime.map_or(false, |t| t.elapsed().map_or(false, |age| age > DAY))
+}
+
+/// 앞 실행이 강제 종료돼 남은 `Checks.stage-*` 고아를 치운다. 같은 출력
+/// 디렉터리에서 동시 실행 중인 스테이징은 건드리지 않는다.
 fn clean_stale_stages(klawc_dir: &Path) -> R<()> {
     let rd = match fs::read_dir(klawc_dir) {
         Ok(rd) => rd,
@@ -283,6 +331,9 @@ fn clean_stale_stages(klawc_dir: &Path) -> R<()> {
         }
         let p = e.path();
         let md = fs::symlink_metadata(&p).map_err(|err| format!("{}: {}", p.display(), err))?;
+        if !stage_is_stale(&e.file_name().to_string_lossy(), md.modified().ok()) {
+            continue;
+        }
         let r = if md.is_dir() { fs::remove_dir_all(&p) } else { fs::remove_file(&p) };
         r.map_err(|err| format!("{}: {}", p.display(), err))?;
     }
@@ -353,6 +404,15 @@ impl Ctx {
     }
 
     fn commit_placements(&mut self, symbols_path: &Path, symbols_tmp: Option<&Path>) -> R<()> {
+        // 스테이징이 사라졌거나 일부만 남았으면 모듈 배치를 건너뛰고 심볼·변이만
+        // 확정해 성공으로 끝내지 않는다.
+        if self.written > 0 && !self.stage_dir.exists() {
+            return Err(format!(
+                "{}: 스테이징 디렉터리가 사라져 모듈 {}건을 확정할 수 없다",
+                self.stage_dir.display(),
+                self.written
+            ));
+        }
         let mut placements: Vec<(PathBuf, PathBuf)> = Vec::new();
         if self.stage_dir.exists() {
             let mut names: Vec<_> = fs::read_dir(&self.stage_dir)
@@ -363,6 +423,14 @@ impl Ctx {
             for e in names {
                 placements.push((e.path(), self.checks_dir.join(e.file_name())));
             }
+        }
+        if placements.len() != self.written {
+            return Err(format!(
+                "{}: 스테이징 모듈이 {}건이어야 하는데 {}건만 남아 확정할 수 없다",
+                self.stage_dir.display(),
+                self.written,
+                placements.len()
+            ));
         }
         if let Some(t) = symbols_tmp {
             placements.push((t.to_path_buf(), symbols_path.to_path_buf()));
@@ -1763,7 +1831,7 @@ mod tests {
             mut_path: Some(mutations.clone()),
             mods: Vec::new(),
             keep: ["A0000.lean".to_string(), "B0000.lean".to_string()].into_iter().collect(),
-            written: 0,
+            written: 2,
             unchanged: 0,
         };
         assert!(ctx.commit_all(&symbols, "new-symbols").is_err());
@@ -1786,6 +1854,10 @@ mod tests {
         assert_eq!(fs::read_to_string(&symbols).unwrap(), "new-symbols");
         assert_eq!(fs::read_to_string(&mutations).unwrap(), "new-mut\n");
         assert!(fs::read_dir(&checks_dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains(".bak-")));
+        // 스테이징이 사라진 확정은 심볼만 바꾸고 성공으로 끝나지 않는다.
+        ctx.written = 1;
+        assert!(ctx.commit_all(&symbols, "third-symbols").unwrap_err().contains("스테이징"));
+        assert_eq!(fs::read_to_string(&symbols).unwrap(), "new-symbols");
         let _ = fs::remove_dir_all(&dir);
     }
 }
