@@ -249,6 +249,8 @@ fn unescape_html_entities(s: &str) -> String {
 
 pub fn html_to_text(html: &str) -> String {
     static RX_SCRIPT: OnceLock<Regex> = OnceLock::new();
+    static RX_COMMENT: OnceLock<Regex> = OnceLock::new();
+    static RX_PI: OnceLock<Regex> = OnceLock::new();
     static RX_BR: OnceLock<Regex> = OnceLock::new();
     static RX_BLOCK: OnceLock<Regex> = OnceLock::new();
     static RX_TAG: OnceLock<Regex> = OnceLock::new();
@@ -256,12 +258,19 @@ pub fn html_to_text(html: &str) -> String {
 
     let rx_script = RX_SCRIPT
         .get_or_init(|| Regex::new(r"(?is)<(script|style)[^>]*>.*?</(script|style)>").unwrap());
+    let rx_comment = RX_COMMENT.get_or_init(|| Regex::new(r"(?s)<!--.*?-->").unwrap());
+    let rx_pi = RX_PI.get_or_init(|| Regex::new(r"<\?[^?]*\?>").unwrap());
     let rx_br = RX_BR.get_or_init(|| Regex::new(r"(?i)<br\s*/?>").unwrap());
     let rx_block = RX_BLOCK.get_or_init(|| Regex::new(r"(?i)</(p|div|tr|li|h\d)>").unwrap());
-    let rx_tag = RX_TAG.get_or_init(|| Regex::new(r"<[^>]+>").unwrap());
+    // ASCII 영문자·! 로 시작하는 HTML 태그만 제거하고 <주문>, <별표 1> 같은 한글 꺾쇠 표기는 보존한다.
+    let rx_tag = RX_TAG.get_or_init(|| {
+        Regex::new(r"</?[A-Za-z!][A-Za-z0-9:_-]*(?:\s[^>]*)?/?>").unwrap()
+    });
     let rx_ws = RX_WS.get_or_init(|| Regex::new(r"[ \t\u{00a0}]+").unwrap());
 
     let s = rx_script.replace_all(html, " ");
+    let s = rx_comment.replace_all(&s, " ");
+    let s = rx_pi.replace_all(&s, " ");
     let s = rx_br.replace_all(&s, "\n");
     let s = rx_block.replace_all(&s, "\n");
     let s = rx_tag.replace_all(&s, " ");
@@ -370,6 +379,92 @@ pub fn make_nts_client() -> Result<Client> {
     Ok(builder.build()?)
 }
 
+#[allow(dead_code)]
+pub fn is_valid_nts_xml(path: &Path, expected_root: &str) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    is_valid_nts_xml_bytes(&bytes, expected_root)
+}
+
+#[allow(dead_code)]
+pub fn is_valid_nts_xml_bytes(bytes: &[u8], expected_root: &str) -> bool {
+    if bytes.len() < 40 {
+        return false;
+    }
+    let mut trimmed = bytes;
+    if trimmed.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        trimmed = &trimmed[3..];
+    }
+    let mut reader = Reader::from_reader(trimmed);
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::new();
+    let mut root_seen: Option<String> = None;
+    let mut stack: Vec<String> = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                if root_seen.is_none() {
+                    if name != expected_root {
+                        return false;
+                    }
+                    root_seen = Some(name.clone());
+                }
+                stack.push(name);
+            }
+            Ok(Event::Empty(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                if root_seen.is_none() {
+                    if name != expected_root {
+                        return false;
+                    }
+                    root_seen = Some(name);
+                }
+            }
+            Ok(Event::End(e)) => {
+                let end_name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                match stack.pop() {
+                    Some(open) if open == end_name => {}
+                    _ => return false,
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => return false,
+            _ => {}
+        }
+        buf.clear();
+    }
+    root_seen.as_deref() == Some(expected_root) && stack.is_empty()
+}
+
+fn looks_like_error_html(body: &str) -> bool {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "service unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "access denied",
+        "too many requests",
+        "internal server error",
+        "403 forbidden",
+        "502 bad gateway",
+        "503 service",
+        "504 gateway",
+        "시스템 점검",
+        "일시적인 오류",
+        "오류가 발생",
+        "비정상적인 접근",
+        "요청하신 페이지를 찾을 수 없",
+        "잠시 후 다시",
+    ];
+    PATTERNS.iter().any(|p| lower.contains(p))
+}
+
 pub async fn resolve_dcm_id(
     client: &Client,
     law_prec_url: &str,
@@ -380,18 +475,28 @@ pub async fn resolve_dcm_id(
     let base = law_prec_url.trim_end_matches('?');
     let url = format!("{base}?precSeq={serial}&mode=0");
     let resp = client.get(&url).header("User-Agent", UA).send().await?;
-    if resp.status().is_redirection() {
+    let status = resp.status();
+    if status.is_redirection() {
         if let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) {
             return Ok(extract_dcm_id(loc));
         }
         return Ok(None);
+    }
+    if !status.is_success() {
+        return Err(anyhow!("HTTP {status} from {url}"));
     }
     let final_url = resp.url().to_string();
     if let Some(id) = extract_dcm_id(&final_url) {
         return Ok(Some(id));
     }
     let body = resp.text().await?;
-    Ok(extract_dcm_id(&body))
+    if let Some(id) = extract_dcm_id(&body) {
+        return Ok(Some(id));
+    }
+    if looks_like_error_html(&body) {
+        return Err(anyhow!("error or empty HTML response from {url}"));
+    }
+    Ok(None)
 }
 
 pub async fn fetch_detail(
@@ -931,5 +1036,80 @@ mod tests {
         assert!(rec.xml.contains("<회답><![CDATA[회답 본문]]></회답>"));
         assert!(rec.xml.contains("<이유><![CDATA[상세 이유 본문]]></이유>"));
         assert!(rec.xml.contains("<관련법령><![CDATA[상속세 및 증여세법 제72조]]></관련법령>"));
+    }
+
+    #[test]
+    fn html_to_text_preserves_korean_angle_brackets() {
+        let html = "<!-- 주석 --><p><주문> 원고의 청구를 기각한다.<br/><별표 1> 및 <별지 제1호서식> 참조</p>";
+        assert_eq!(
+            html_to_text(html),
+            "<주문> 원고의 청구를 기각한다.\n<별표 1> 및 <별지 제1호서식> 참조"
+        );
+    }
+
+    #[test]
+    fn is_valid_nts_xml_bytes_rejects_truncated_and_wrong_root() {
+        let ok_xml = r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><판례정보일련번호>1</판례정보일련번호></PrecService>"#.as_bytes();
+        assert!(is_valid_nts_xml_bytes(ok_xml, "PrecService"));
+        assert!(!is_valid_nts_xml_bytes(ok_xml, "CgmExpcService"));
+
+        let truncated = r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><판례정보일련번호>1</판례정보일련번호>"#.as_bytes();
+        assert!(!is_valid_nts_xml_bytes(truncated, "PrecService"));
+
+        let html_err = format!("<html><body>{}</body></html>", "error ".repeat(50));
+        assert!(!is_valid_nts_xml_bytes(html_err.as_bytes(), "PrecService"));
+    }
+
+    #[tokio::test]
+    async fn resolve_dcm_id_errors_on_http_503_and_error_html_instead_of_none() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        async fn spawn_once(raw_response: &'static str) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(raw_response.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+            format!("http://{addr}/LSW/precInfoP.do")
+        }
+
+        let client = make_nts_client().unwrap();
+        let limiter = RateLimiter::new(1000.0);
+
+        let url_503 = spawn_once(
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 19\r\nConnection: close\r\n\r\nService Unavailable",
+        )
+        .await;
+        assert!(resolve_dcm_id(&client, &url_503, "100", &limiter).await.is_err());
+
+        let url_err_html = spawn_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<html><body>일시적인 오류가 발생했습니다.</body></html>",
+        )
+        .await;
+        assert!(resolve_dcm_id(&client, &url_err_html, "100", &limiter).await.is_err());
+
+        let url_normal_no_dcm = spawn_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<html><body><div>대법원 판례 상세 본문</div></body></html>",
+        )
+        .await;
+        assert_eq!(
+            resolve_dcm_id(&client, &url_normal_no_dcm, "100", &limiter).await.unwrap(),
+            None
+        );
+
+        let url_ok = spawn_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<html><a href=\"https://taxlaw.nts.go.kr/qt/USEQTA002P.do?ntstDcmId=010000000000053861\">go</a></html>",
+        )
+        .await;
+        assert_eq!(
+            resolve_dcm_id(&client, &url_ok, "100", &limiter).await.unwrap().as_deref(),
+            Some("010000000000053861")
+        );
     }
 }

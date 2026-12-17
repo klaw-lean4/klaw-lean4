@@ -35,7 +35,7 @@ pub fn extract_terms_from_text(text: &str) -> BTreeSet<String> {
         Regex::new(r#"["“]([가-힣A-Za-z0-9·ㆍ‧・ ]{2,30})["”](?:이?란|이?라\s*함은)"#).unwrap()
     });
     let abbr_rx = ABBR_RX.get_or_init(|| {
-        Regex::new(r#"이하\s*["“]([가-힣A-Za-z0-9·ㆍ‧・ ]{2,30})["”](?:이?라\s*한다)"#).unwrap()
+        Regex::new(r#"이하\s*(?:(?:이\s*(?:법|영|규칙|조례|장|절|관|조|항|호|목)|제\d+조(?:의\d+)?(?:\s*제\d+항)?)\s*에서\s*)?["“]([가-힣A-Za-z0-9·ㆍ‧・ ]{2,30})["”](?:이?라\s*한다)"#).unwrap()
     });
     let mut terms = BTreeSet::new();
     for rx in [def_rx, abbr_rx] {
@@ -75,14 +75,23 @@ pub fn extract_terms_from_catalog(
     terms
 }
 
+#[allow(dead_code)]
 pub fn extract_terms_from_xml_dir(
     xml_dir: &Path,
     allowed_levels: Option<&HashSet<String>>,
     limit: usize,
 ) -> BTreeSet<String> {
+    extract_terms_from_xml_dir_counted(xml_dir, allowed_levels, limit).0
+}
+
+fn extract_terms_from_xml_dir_counted(
+    xml_dir: &Path,
+    allowed_levels: Option<&HashSet<String>>,
+    limit: usize,
+) -> (BTreeSet<String>, usize) {
     let mut terms = BTreeSet::new();
     let Ok(rd) = fs::read_dir(xml_dir) else {
-        return terms;
+        return (terms, 0);
     };
     let mut files: Vec<PathBuf> = rd
         .flatten()
@@ -93,6 +102,7 @@ pub fn extract_terms_from_xml_dir(
     if limit > 0 {
         files.truncate(limit);
     }
+    let file_count = files.len();
     for p in files {
         let Ok(parsed) = parse_law_xml(&p.to_string_lossy(), false, None, false) else {
             continue;
@@ -119,7 +129,27 @@ pub fn extract_terms_from_xml_dir(
             terms.extend(extract_terms_from_text(&chunks.join("\n")));
         }
     }
-    terms
+    (terms, file_count)
+}
+
+fn write_file_atomic(out: &Path, body: &str) -> std::io::Result<()> {
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = out
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("userdict.txt");
+    let tmp = out.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+    if let Err(e) = fs::write(&tmp, body) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, out) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 pub fn run(args: &[String]) -> i32 {
@@ -203,7 +233,9 @@ pub fn run(args: &[String]) -> i32 {
             );
             return 1;
         }
-        terms.extend(extract_terms_from_catalog(&catalog, allowed.as_ref()));
+        if catalog.is_file() {
+            terms.extend(extract_terms_from_catalog(&catalog, allowed.as_ref()));
+        }
         if !no_xml {
             if let Some(dir) = xml_dir {
                 terms.extend(extract_terms_from_xml_dir(&dir, allowed.as_ref(), limit));
@@ -211,14 +243,11 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     if terms.is_empty() {
-        eprintln!("es-userdict: 입력에서 용어를 하나도 얻지 못함 (XML·카탈로그 없음)");
-        return 1;
-    }
-    if let Some(parent) = out.parent() {
-        let _ = fs::create_dir_all(parent);
+        eprintln!("es-userdict: 추출된 용어가 0건이므로 기존 출력 파일을 변경하지 않습니다");
+        return 2;
     }
     let body = terms.iter().map(|t| format!("{t}\n")).collect::<String>();
-    if let Err(e) = fs::write(&out, body) {
+    if let Err(e) = write_file_atomic(&out, &body) {
         eprintln!("es-userdict 쓰기 실패: {e}");
         return 1;
     }
@@ -236,6 +265,60 @@ mod tests {
         let terms = extract_terms_from_text(txt);
         assert!(terms.contains("개인정보처리자"));
         assert!(terms.contains("처리자"));
+    }
+
+    #[test]
+    fn extracts_scoped_abbreviated_terms() {
+        let txt = r#"국가기관(이하 이 법에서 "공공기관"이라 한다), 제1항에 따른 자(이하 이 조에서 "사업자"라 한다), 신청한 자(이하 제3조에서 "청구인"이라 한다)"#;
+        let terms = extract_terms_from_text(txt);
+        assert!(terms.contains("공공기관"));
+        assert!(terms.contains("사업자"));
+        assert!(terms.contains("청구인"));
+    }
+
+    #[test]
+    fn run_preserves_existing_out_on_missing_or_empty_raw() {
+        let tmp = std::env::temp_dir().join(format!("klaw_es_userdict_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let out = tmp.join("dict.txt");
+        fs::write(&out, "기존용어\n").unwrap();
+
+        // 존재하지 않는 --raw
+        let rc_missing = run(&[
+            "--raw".into(),
+            tmp.join("does_not_exist").to_string_lossy().into(),
+            "--out".into(),
+            out.to_string_lossy().into(),
+        ]);
+        assert_ne!(rc_missing, 0);
+        assert_eq!(fs::read_to_string(&out).unwrap(), "기존용어\n");
+
+        // 비어 있는 --raw
+        let empty_raw = tmp.join("empty_raw");
+        fs::create_dir_all(&empty_raw).unwrap();
+        let rc_empty = run(&[
+            "--raw".into(),
+            empty_raw.to_string_lossy().into(),
+            "--out".into(),
+            out.to_string_lossy().into(),
+        ]);
+        assert_ne!(rc_empty, 0);
+        assert_eq!(fs::read_to_string(&out).unwrap(), "기존용어\n");
+
+        // 잘못된 --limit
+        let rc_limit = run(&[
+            "--raw".into(),
+            empty_raw.to_string_lossy().into(),
+            "--limit".into(),
+            "abc".into(),
+            "--out".into(),
+            out.to_string_lossy().into(),
+        ]);
+        assert_eq!(rc_limit, 2);
+        assert_eq!(fs::read_to_string(&out).unwrap(), "기존용어\n");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
