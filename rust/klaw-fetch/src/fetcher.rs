@@ -2,10 +2,11 @@ use crate::nts::{
     extract_dcm_id, make_nts_client, scrape_cgm_expc_one, scrape_prec_one, CgmMeta, EvtInfo,
     NtsEndpointConfig, RETRY_BACKOFF_SECS, STATUS_EMPTY, STATUS_NO_DCM_ID, STATUS_OK,
 };
+use crate::fsutil::{atomic_write, hardlink_or_copy, safe_body_path};
 use crate::rate::RateLimiter;
 use crate::targets::{KeyField, NtsMode, TargetMode, TargetSpec};
 use crate::xml_util::{
-    is_safe_serial, parse_list_page_checked, redact_oc, safe_body_path, validate_body_xml,
+    body_has_date_tag, is_safe_serial, parse_list_page_checked, redact_oc, validate_body_xml,
     validate_xml, CatalogItem, XmlVerdict,
 };
 use anyhow::{anyhow, Context, Result};
@@ -14,11 +15,11 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinSet;
 use url::Url;
@@ -64,6 +65,11 @@ struct UnavailRecord {
     serial: String,
     name: String,
     reason: String,
+    /// 실패 당시 시행일. 시행일이 바뀌면 다시 시도한다 (#767).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    eff: String,
+    /// `law` 또는 `nts`. 라우팅이 바뀌면 다시 시도한다 (#767).
+    route: &'static str,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -86,14 +92,33 @@ impl StatusStore {
         }
     }
 
-    pub async fn update(&self, target: &str, mut info: serde_json::Value) {
+    /// 다른 타깃의 기록을 지우지 않는다. `status.json` 이 손상됐거나 객체가 아니면 쓰지 않고 오류를 낸다 (#767).
+    pub async fn update(&self, target: &str, mut info: serde_json::Value) -> Result<()> {
         let _g = self.lock.lock().await;
-        let mut root: serde_json::Map<String, serde_json::Value> =
-            if let Ok(raw) = std::fs::read_to_string(&self.path) {
-                serde_json::from_str(&raw).unwrap_or_default()
-            } else {
-                serde_json::Map::new()
-            };
+        let mut root: serde_json::Map<String, serde_json::Value> = match std::fs::read(&self.path) {
+            Ok(raw) => match serde_json::from_slice::<serde_json::Value>(&raw) {
+                Ok(serde_json::Value::Object(m)) => m,
+                Ok(_) => {
+                    return Err(anyhow!(
+                        "status file {} is not a JSON object; refusing to overwrite other targets' records",
+                        self.path.display()
+                    ))
+                }
+                Err(e) => {
+                    return Err(anyhow!(
+                        "status file {} is corrupt ({e}); refusing to overwrite other targets' records",
+                        self.path.display()
+                    ))
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+            Err(e) => {
+                return Err(anyhow!(
+                    "read status file {}: {e}",
+                    self.path.display()
+                ))
+            }
+        };
         if let Some(obj) = info.as_object_mut() {
             obj.insert(
                 "updated_at".to_string(),
@@ -101,35 +126,12 @@ impl StatusStore {
             );
         }
         root.insert(target.to_string(), info);
-        if let Ok(data) = serde_json::to_vec_pretty(&root) {
-            let _ = atomic_write(&self.path, &data);
-        }
+        let data = serde_json::to_vec_pretty(&root)
+            .with_context(|| format!("serialize status {}", self.path.display()))?;
+        atomic_write(&self.path, &data)
     }
 }
 
-pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
-    let part = path.with_extension(
-        path.extension()
-            .map(|e| format!("{}.part", e.to_string_lossy()))
-            .unwrap_or_else(|| "part".to_string()),
-    );
-    std::fs::write(&part, data).with_context(|| format!("write temp {}", part.display()))?;
-    std::fs::rename(&part, path)
-        .with_context(|| format!("rename {} -> {}", part.display(), path.display()))?;
-    Ok(())
-}
-
-fn hardlink_or_copy(src: &Path, dst: &Path) -> Result<()> {
-    let tmp = dst.with_extension("xml.part");
-    let _ = std::fs::remove_file(&tmp);
-    if std::fs::hard_link(src, &tmp).is_err() {
-        std::fs::copy(src, &tmp)
-            .with_context(|| format!("copy {} -> {}", src.display(), tmp.display()))?;
-    }
-    std::fs::rename(&tmp, dst)
-        .with_context(|| format!("rename {} -> {}", tmp.display(), dst.display()))?;
-    Ok(())
-}
 
 fn is_valid_cached_file(path: &Path) -> bool {
     std::fs::metadata(path).map(|m| m.len() >= 40).unwrap_or(false)
@@ -145,31 +147,109 @@ fn is_valid_cached_xml(path: &Path) -> bool {
     }
 }
 
-fn load_unavailable(path: &Path) -> HashSet<String> {
-    let mut out = HashSet::new();
-    if let Ok(file) = std::fs::File::open(path) {
-        for line in BufReader::new(file).lines().map_while(Result::ok) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
-                if let Some(s) = v.get("serial").and_then(|x| x.as_str()) {
-                    out.insert(s.to_string());
-                }
-            }
-        }
-    }
-    out
+/// 실행 시작 시각. 같은 실행 안에서 방금 쓴 목록 페이지와 지난 실행의 페이지를 가른다 (#767).
+static RUN_STARTED: OnceLock<SystemTime> = OnceLock::new();
+
+fn run_started() -> SystemTime {
+    *RUN_STARTED.get_or_init(SystemTime::now)
 }
 
-fn load_prev_eff_map(reuse_dir: &Path) -> HashMap<String, String> {
+/// 실행 시작 시각을 지금으로 못박는다. 이번 실행에서 쓴 파일과 지난 실행의 파일을 가르는 기준 (#767).
+pub fn mark_run_started() {
+    let _ = RUN_STARTED.set(SystemTime::now());
+}
+
+/// 파일이 이번 실행에서 쓰였는지(mtime 이 실행 시작 이후).
+fn written_this_run(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map(|t| t >= run_started())
+        .unwrap_or(false)
+}
+
+/// JSONL 을 줄 단위로 읽는다. 잘못된 UTF-8 줄이나 읽지 못한 줄에서 뒤를 조용히 버리지 않고 오류를 낸다 (#767).
+fn read_jsonl(path: &Path) -> Result<Vec<String>> {
+    let raw = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let mut out = Vec::new();
+    for (idx, line) in raw.split(|b| *b == b'\n').enumerate() {
+        let line = std::str::from_utf8(line).map_err(|e| {
+            anyhow!(
+                "{} line {} is not valid UTF-8: {e}",
+                path.display(),
+                idx + 1
+            )
+        })?;
+        out.push(line.to_string());
+    }
+    Ok(out)
+}
+
+fn unavail_key(serial: &str, eff: &str, route: &str) -> String {
+    format!("{serial}\u{1f}{eff}\u{1f}{route}")
+}
+
+const ROUTE_LAW: &str = "law";
+const ROUTE_NTS: &str = "nts";
+
+fn load_unavailable(path: &Path) -> Result<HashSet<String>> {
+    let mut out = HashSet::new();
+    if !path.exists() {
+        return Ok(out);
+    }
+    let lines = read_jsonl(path)?;
+    for (idx, line) in lines.iter().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let v: serde_json::Value = serde_json::from_str(line).with_context(|| {
+            format!("{} line {} is not JSON", path.display(), idx + 1)
+        })?;
+        let Some(serial) = v.get("serial").and_then(|x| x.as_str()) else {
+            continue;
+        };
+        // 예전 기록에는 eff/route 가 없다. eff 가 없는 기록은 어느 시행일과도 맞추고(구 스냅샷 호환),
+        // route 가 없으면 법령 API 경로에서 실패한 것으로 본다.
+        let eff = v.get("eff").and_then(|x| x.as_str()).unwrap_or("*");
+        let route = v.get("route").and_then(|x| x.as_str()).unwrap_or(ROUTE_LAW);
+        out.insert(unavail_key(serial, eff, route));
+    }
+    Ok(out)
+}
+
+fn unavailable_hit(set: &HashSet<String>, serial: &str, eff: &str, route: &str) -> bool {
+    set.contains(&unavail_key(serial, eff, route)) || set.contains(&unavail_key(serial, "*", route))
+}
+
+fn load_prev_eff_map(reuse_dir: &Path) -> Result<HashMap<String, String>> {
     let mut map = HashMap::new();
     let cat_path = reuse_dir.join("catalog.jsonl");
-    if let Ok(file) = std::fs::File::open(cat_path) {
-        for line in BufReader::new(file).lines().map_while(Result::ok) {
-            if let Ok(item) = serde_json::from_str::<CatalogItem>(&line) {
-                map.insert(item.serial, item.eff);
+    for (idx, line) in read_jsonl(&cat_path)?.iter().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let item: CatalogItem = serde_json::from_str(line).with_context(|| {
+            format!("{} line {} is not a catalog item", cat_path.display(), idx + 1)
+        })?;
+        if item.serial.is_empty() {
+            return Err(anyhow!(
+                "{} line {} has an empty serial",
+                cat_path.display(),
+                idx + 1
+            ));
+        }
+        if let Some(prev) = map.insert(item.serial.clone(), item.eff.clone()) {
+            if prev != item.eff {
+                return Err(anyhow!(
+                    "{} has duplicate serial '{}' with different eff ('{}' vs '{}')",
+                    cat_path.display(),
+                    item.serial,
+                    prev,
+                    item.eff
+                ));
             }
         }
     }
-    map
+    Ok(map)
 }
 
 fn is_valid_cached_body_xml(
@@ -179,6 +259,11 @@ fn is_valid_cached_body_xml(
     expected_serial: &str,
     check_meta: bool,
 ) -> bool {
+    // 본문에 시행일자 태그가 없는 타깃은 `eff` 가 바뀌어도 예전 본문이 그대로 인정된다.
+    // 본문만으로 변경을 가릴 수 없으므로 캐시를 믿지 않고 다시 받는다 (#767).
+    if check_meta && !item.eff.is_empty() && !body_has_date_tag(spec) {
+        return false;
+    }
     if !is_valid_cached_file(path) {
         return false;
     }
@@ -222,6 +307,44 @@ enum FetchError {
     Fatal(String),
 }
 
+/// 응답 본문 크기 상한. 목록·본문 XML 은 수 MB 를 넘지 않는다 (#767).
+const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+fn retry_after_secs(resp: &reqwest::Response) -> Option<f64> {
+    let raw = resp.headers().get(reqwest::header::RETRY_AFTER)?;
+    raw.to_str()
+        .ok()?
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+/// 본문을 상한까지만 읽는다. 상한을 넘기면 받는 도중에 멈춘다 (#767).
+async fn read_capped_body(mut resp: reqwest::Response) -> std::result::Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len as usize > MAX_RESPONSE_BYTES {
+            return Err(format!(
+                "response declares {len} bytes (limit {MAX_RESPONSE_BYTES})"
+            ));
+        }
+    }
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if out.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                    return Err(format!("response exceeds {MAX_RESPONSE_BYTES} bytes"));
+                }
+                out.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(e) => return Err(redact_oc(&e.to_string())),
+        }
+    }
+    Ok(out)
+}
+
 async fn fetch_xml_url(
     client: &Client,
     limiter: &RateLimiter,
@@ -238,35 +361,42 @@ async fn fetch_xml_url(
         if shutdown.load(Ordering::Relaxed) {
             return Err(FetchError::Fatal("shutdown requested".to_string()));
         }
+        let mut retry_after: Option<f64> = None;
         match client.get(url).send().await {
             Ok(resp) => {
                 let status = resp.status();
-                if !status.is_success() {
+                if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    // 429 는 서버가 알려 준 대기 시간을 따른다 (#767).
+                    retry_after = retry_after_secs(&resp);
+                    last_err = match retry_after {
+                        Some(w) => format!("HTTP 429 (retry-after {w:.0}s)"),
+                        None => "HTTP 429".to_string(),
+                    };
+                } else if !status.is_success() {
                     last_err = format!("HTTP {status}");
                 } else {
-                    match resp.bytes().await {
-                        Ok(b) => {
-                            let bytes = b.to_vec();
-                            match validate_xml(&bytes) {
-                                XmlVerdict::Valid => return Ok(bytes),
-                                XmlVerdict::Unavailable(msg) => {
-                                    return Err(FetchError::Unavailable(msg));
-                                }
-                                XmlVerdict::ApiError(msg) => {
-                                    return Err(FetchError::Fatal(msg));
-                                }
-                                XmlVerdict::HtmlError(msg) => last_err = msg,
-                                XmlVerdict::Invalid(msg) => last_err = msg,
+                    match read_capped_body(resp).await {
+                        Ok(bytes) => match validate_xml(&bytes) {
+                            XmlVerdict::Valid => return Ok(bytes),
+                            XmlVerdict::Unavailable(msg) => {
+                                return Err(FetchError::Unavailable(msg));
                             }
-                        }
-                        Err(e) => last_err = redact_oc(&e.to_string()),
+                            XmlVerdict::ApiError(msg) => {
+                                return Err(FetchError::Fatal(msg));
+                            }
+                            XmlVerdict::HtmlError(msg) => last_err = msg,
+                            XmlVerdict::Invalid(msg) => last_err = msg,
+                        },
+                        Err(e) => last_err = e,
                     }
                 }
             }
             Err(e) => last_err = redact_oc(&e.to_string()),
         }
         if attempt + 1 < MAX_RETRIES {
-            let backoff = (2.0_f64.powi(attempt as i32) * 1.5).min(MAX_BACKOFF_SECS);
+            let backoff = retry_after
+                .unwrap_or_else(|| 2.0_f64.powi(attempt as i32) * 1.5)
+                .min(MAX_BACKOFF_SECS);
             tokio::time::sleep(Duration::from_secs_f64(backoff)).await;
         }
     }
@@ -359,9 +489,18 @@ async fn fetch_list_pages(
     shutdown: &Arc<AtomicBool>,
 ) -> Result<Vec<CatalogItem>> {
     std::fs::create_dir_all(list_dir)?;
-    let reuse_list_dir = spec
-        .reuse_list_from
-        .map(|rl| cfg.snapshot.join(rl).join("list"));
+    // 이번 실행에서 원본 타깃의 목록을 방금 썼을 때만 현재 스냅샷의 목록을 재사용한다.
+    // 그렇지 않으면 `--reuse-from` 스냅샷의 같은 타깃 목록을 쓰고, 그것도 없으면 새로 받는다 (#767).
+    let reuse_list_dir = spec.reuse_list_from.and_then(|rl| {
+        let current = cfg.snapshot.join(rl).join("list");
+        if written_this_run(&page_path(&current, 1)) {
+            return Some(current);
+        }
+        cfg.reuse_from
+            .as_ref()
+            .map(|r| r.join(rl).join("list"))
+            .filter(|d| d.is_dir())
+    });
 
     // Page 1 first to discover totalCnt
     let (total_cnt, p1_items) =
@@ -411,7 +550,7 @@ async fn fetch_list_pages(
                 "pages_total": pages,
             }),
         )
-        .await;
+        .await?;
 
     let mut page_items_map: HashMap<usize, Vec<CatalogItem>> = HashMap::new();
     page_items_map.insert(1, p1_items);
@@ -486,7 +625,8 @@ async fn fetch_list_pages(
                                     "cached_pages": c,
                                 }),
                             )
-                            .await;
+                            .await
+                            .map_err(|e| anyhow!("status update failed: {e}"))?;
                     }
                 }
                 Ok(Err(e)) => {
@@ -506,39 +646,82 @@ async fn fetch_list_pages(
         }
     }
 
+    // 중단되면 부분 목록을 catalog 로 쓰지 않는다 (#767).
+    if shutdown.load(Ordering::Relaxed) {
+        return Err(anyhow!(
+            "{} list collection interrupted ({} pages of {} before shutdown)",
+            spec.dir_name,
+            page_items_map.len(),
+            pages
+        ));
+    }
+
     // Reassemble in deterministic page order and deduplicate by serial
-    let mut seen = HashSet::new();
+    let mut seen: HashMap<String, CatalogItem> = HashMap::new();
     let mut items = Vec::new();
     let mut raw_total = 0usize;
+    let mut page_counts: HashMap<usize, usize> = HashMap::new();
     let mut duplicate_replay_page: Option<usize> = None;
     for pg in 1..=pages {
         if let Some(pg_items) = page_items_map.remove(&pg) {
             let pg_len = pg_items.len();
             raw_total += pg_len;
+            page_counts.insert(pg, pg_len);
             let mut new_on_page = 0usize;
             for it in pg_items {
-                if seen.insert(it.serial.clone()) {
-                    items.push(it);
-                    new_on_page += 1;
+                if let Some(prev) = seen.get(&it.serial) {
+                    // 같은 일련번호가 다른 이름·시행일·종류로 두 번 오면 어느 쪽이 참인지 알 수 없다 (#767).
+                    if prev.name != it.name || prev.eff != it.eff || prev.law_id != it.law_id {
+                        return Err(anyhow!(
+                            "{} list has duplicate serial {} with different metadata (name '{}' vs '{}', eff '{}' vs '{}')",
+                            spec.dir_name,
+                            it.serial,
+                            prev.name,
+                            it.name,
+                            prev.eff,
+                            it.eff
+                        ));
+                    }
+                    continue;
                 }
+                seen.insert(it.serial.clone(), it.clone());
+                items.push(it);
+                new_on_page += 1;
             }
             if pg > 1 && pg_len > 0 && new_on_page == 0 && duplicate_replay_page.is_none() {
                 duplicate_replay_page = Some(pg);
             }
         }
     }
-    if !shutdown.load(Ordering::Relaxed) && cfg.limit == 0 {
-        if raw_total < total_cnt {
+    if cfg.limit == 0 {
+        // 분산 수집에서 빠진 페이지·겹친 페이지·초과분을 모두 드러낸다 (#767).
+        for pg in 1..=pages {
+            let expected = if pg < pages {
+                DISPLAY
+            } else {
+                total_cnt.saturating_sub((pages - 1) * DISPLAY)
+            };
+            let got = page_counts.get(&pg).copied();
+            if got != Some(expected) {
+                return Err(anyhow!(
+                    "{} list page {pg} returned {:?} items, expected {expected} (totalCnt={total_cnt}, pages={pages})",
+                    spec.dir_name,
+                    got
+                ));
+            }
+        }
+        if raw_total != total_cnt {
             return Err(anyhow!(
                 "{} list totalCnt mismatch: totalCnt={total_cnt} but collected {raw_total} items ({} unique)",
                 spec.dir_name,
                 items.len()
             ));
         }
-        if total_cnt > 0 && items.is_empty() {
+        if items.len() != total_cnt {
             return Err(anyhow!(
-                "{} list collected 0 unique serials despite totalCnt={total_cnt}",
-                spec.dir_name
+                "{} list unique mismatch: totalCnt={total_cnt} but {} unique serials",
+                spec.dir_name,
+                items.len()
             ));
         }
         if let Some(dup_pg) = duplicate_replay_page {
@@ -565,21 +748,38 @@ fn load_derived_items(
     limit: usize,
 ) -> Result<Vec<CatalogItem>> {
     let cat_path = snapshot.join(source_dir).join("catalog.jsonl");
-    let file = std::fs::File::open(&cat_path)
-        .with_context(|| format!("missing source catalog {}", cat_path.display()))?;
-    let mut seen = HashSet::new();
+    if !cat_path.exists() {
+        return Err(anyhow!(
+            "missing source catalog {} (run target '{}' first)",
+            cat_path.display(),
+            source_dir
+        ));
+    }
+    let lines = read_jsonl(&cat_path)?;
+    let mut seen: HashMap<String, String> = HashMap::new();
     let mut items = Vec::new();
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
+    for (idx, line) in lines.iter().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
-        let src: CatalogItem = serde_json::from_str(&line)?;
+        let src: CatalogItem = serde_json::from_str(line).with_context(|| {
+            format!("{} line {} is not a catalog item", cat_path.display(), idx + 1)
+        })?;
         let key = match key_field {
             KeyField::Serial => src.serial.clone(),
             KeyField::LawId => src.law_id.clone(),
         };
-        if key.is_empty() || !seen.insert(key.clone()) {
-            continue;
+        if key.is_empty() {
+            // 빈 키를 조용히 건너뛰면 파생 목록에서 항목이 소리 없이 빠진다 (#767).
+            return Err(anyhow!(
+                "{} line {} has an empty {} key",
+                cat_path.display(),
+                idx + 1,
+                match key_field {
+                    KeyField::Serial => "serial",
+                    KeyField::LawId => "law_id",
+                }
+            ));
         }
         if !is_safe_serial(&key) {
             return Err(anyhow!(
@@ -588,8 +788,22 @@ fn load_derived_items(
                 cat_path.display()
             ));
         }
+        if let Some(prev_eff) = seen.get(&key) {
+            if prev_eff != &src.eff {
+                // 같은 키의 시행일이 다르면 첫 항목만 쓰면 어느 판본인지 알 수 없다 (#767).
+                return Err(anyhow!(
+                    "{} has duplicate key '{}' with different eff ('{}' vs '{}')",
+                    cat_path.display(),
+                    key,
+                    prev_eff,
+                    src.eff
+                ));
+            }
+            continue;
+        }
+        seen.insert(key.clone(), src.eff.clone());
         items.push(CatalogItem {
-            serial: key.clone(),
+            serial: key,
             body_id: if matches!(key_field, KeyField::Serial) {
                 src.body_id
             } else {
@@ -615,18 +829,12 @@ fn load_derived_items(
 
 fn write_catalog(out_dir: &Path, items: &[CatalogItem]) -> Result<()> {
     let cat_path = out_dir.join("catalog.jsonl");
-    let part = out_dir.join("catalog.jsonl.part");
-    {
-        let file = std::fs::File::create(&part)?;
-        let mut w = BufWriter::new(file);
-        for it in items {
-            serde_json::to_writer(&mut w, it)?;
-            w.write_all(b"\n")?;
-        }
-        w.flush()?;
+    let mut buf: Vec<u8> = Vec::new();
+    for it in items {
+        serde_json::to_writer(&mut buf, it)?;
+        buf.push(b'\n');
     }
-    std::fs::rename(&part, &cat_path)?;
-    Ok(())
+    atomic_write(&cat_path, &buf)
 }
 
 fn is_nts_body_item(cfg: &FetchConfig, spec: &TargetSpec, it: &CatalogItem) -> bool {
@@ -644,6 +852,14 @@ fn is_nts_body_item(cfg: &FetchConfig, spec: &TargetSpec, it: &CatalogItem) -> b
             .is_some_and(|src| spec.skip_sources.contains(&src))
 }
 
+fn item_route(cfg: &FetchConfig, spec: &TargetSpec, it: &CatalogItem) -> &'static str {
+    if is_nts_body_item(cfg, spec, it) {
+        ROUTE_NTS
+    } else {
+        ROUTE_LAW
+    }
+}
+
 fn write_manifest(
     out_dir: &Path,
     body_dir: &Path,
@@ -652,11 +868,9 @@ fn write_manifest(
     items: &[CatalogItem],
 ) -> Result<usize> {
     let manifest_path = out_dir.join("manifest.jsonl");
-    let part = out_dir.join("manifest.jsonl.part");
     let mut written = 0usize;
+    let mut buf: Vec<u8> = Vec::new();
     {
-        let file = std::fs::File::create(&part)?;
-        let mut w = BufWriter::new(file);
         for it in items {
             let dst = safe_body_path(body_dir, &it.serial)?;
             let exp_serial = resolve_body_param_value(spec, it);
@@ -676,13 +890,12 @@ fn write_manifest(
                 bytes,
                 sha256,
             };
-            serde_json::to_writer(&mut w, &rec)?;
-            w.write_all(b"\n")?;
+            serde_json::to_writer(&mut buf, &rec)?;
+            buf.push(b'\n');
             written += 1;
         }
-        w.flush()?;
     }
-    std::fs::rename(&part, &manifest_path)?;
+    atomic_write(&manifest_path, &buf)?;
     Ok(written)
 }
 
@@ -694,6 +907,8 @@ pub async fn run_target(
     spec: &'static TargetSpec,
     shutdown: &Arc<AtomicBool>,
 ) -> Result<()> {
+    // 첫 타깃에서 실행 시작 시각을 잡아, 이번 실행에서 쓴 파일과 지난 파일을 가른다 (#767).
+    let _ = run_started();
     let out_dir = cfg.snapshot.join(spec.dir_name);
     let body_dir = out_dir.join("body");
     std::fs::create_dir_all(&out_dir)?;
@@ -735,7 +950,7 @@ pub async fn run_target(
                     "cached": items.len(),
                 }),
             )
-            .await;
+            .await?;
         println!(
             "[done] target={} list-only catalog={}",
             spec.dir_name,
@@ -747,18 +962,20 @@ pub async fn run_target(
     std::fs::create_dir_all(&body_dir)?;
 
     let unavail_path = out_dir.join("unavailable.jsonl");
-    let known_unavail = load_unavailable(&unavail_path);
+    let known_unavail = load_unavailable(&unavail_path)?;
 
     let prev_target_dir = cfg
         .reuse_from
         .as_ref()
         .map(|r| r.join(spec.dir_name));
     let prev_body_dir = prev_target_dir.as_ref().map(|d| d.join("body"));
-    let prev_eff_map = prev_target_dir
+    let prev_eff_map = match prev_target_dir
         .as_ref()
         .filter(|d| d.join("catalog.jsonl").exists() && d.join("body").is_dir())
-        .map(|d| load_prev_eff_map(d))
-        .unwrap_or_default();
+    {
+        Some(d) => load_prev_eff_map(d)?,
+        None => HashMap::new(),
+    };
 
     let mut to_fetch = Vec::new();
     let mut nts_to_fetch = Vec::new();
@@ -813,7 +1030,10 @@ pub async fn run_target(
                 }
             }
         }
-        if known_unavail.contains(&it.serial) {
+        // unavailable 기록은 라우팅(법령 API/NTS)과 시행일까지 맞아야 건너뛴다.
+        // `--include-nts`·`--nts-staging` 없이 실패한 항목이 나중 실행에서 영원히 막히지 않게 (#767).
+        let route = item_route(cfg, spec, it);
+        if unavailable_hit(&known_unavail, &it.serial, &it.eff, route) {
             skipped_unavail += 1;
             continue;
         }
@@ -892,7 +1112,7 @@ pub async fn run_target(
                 "failed": 0,
             }),
         )
-        .await;
+        .await?;
 
     let t0 = Instant::now();
     let fetched = Arc::new(AtomicUsize::new(0));
@@ -928,6 +1148,8 @@ pub async fn run_target(
             let unavail_file = unavail_file.clone();
             let total_items = items.len();
             let base_cached = cached_count + reused_count;
+            let route = item_route(cfg, spec, &it);
+            let item_eff = it.eff.clone();
 
             join_set.spawn(async move {
                 let _permit = permit;
@@ -957,6 +1179,8 @@ pub async fn run_target(
                                     serial: it.serial,
                                     name: it.name,
                                     reason,
+                                    eff: item_eff.clone(),
+                                    route,
                                 };
                                 if let Ok(line) = serde_json::to_string(&rec) {
                                     let mut uf = unavail_file.lock().await;
@@ -1038,7 +1262,10 @@ pub async fn run_target(
                                         "eta_min": ((rem / 60.0) * 10.0).round() / 10.0,
                                     }),
                                 )
-                                .await;
+                                .await
+                                .unwrap_or_else(|e| {
+                                    eprintln!("[status] update failed: {e}");
+                                });
                         }
                     }
                     Err(FetchError::Unavailable(reason)) => {
@@ -1047,6 +1274,8 @@ pub async fn run_target(
                             serial: it.serial,
                             name: it.name,
                             reason,
+                            eff: item_eff.clone(),
+                            route,
                         };
                         if let Ok(line) = serde_json::to_string(&rec) {
                             let mut uf = unavail_file.lock().await;
@@ -1100,26 +1329,29 @@ pub async fn run_target(
 
     let fail_path = out_dir.join("failed.jsonl");
     if failed_count > 0 {
-        let part = out_dir.join("failed.jsonl.part");
-        let mut w = BufWriter::new(std::fs::File::create(&part)?);
+        let mut buf: Vec<u8> = Vec::new();
         for r in failed_final.iter() {
-            serde_json::to_writer(&mut w, r)?;
-            w.write_all(b"\n")?;
+            serde_json::to_writer(&mut buf, r)?;
+            buf.push(b'\n');
         }
-        w.flush()?;
-        std::fs::rename(&part, &fail_path)?;
+        atomic_write(&fail_path, &buf)?;
     } else if !shutdown.load(Ordering::Relaxed) && !nts_aborted {
         let _ = std::fs::remove_file(&fail_path);
     }
 
     let written = write_manifest(&out_dir, &body_dir, cfg, spec, &items)?;
     let dt = t0.elapsed().as_secs_f64();
+    let interrupted = shutdown.load(Ordering::Relaxed);
     let total_unavail = skipped_unavail + unavail_final;
-    let accounted = written + skipped_source + total_unavail + nts_truncated_count;
-    let is_incomplete = !shutdown.load(Ordering::Relaxed)
-        && (failed_count > 0 || nts_aborted || accounted != items.len());
+    // `--nts-limit` 로 잘린 몫은 성공으로 세지 않는다 (#767).
+    let accounted = written + skipped_source + total_unavail;
+    let is_incomplete = interrupted
+        || failed_count > 0
+        || nts_aborted
+        || nts_truncated_count > 0
+        || accounted != items.len();
 
-    let phase = if shutdown.load(Ordering::Relaxed) {
+    let phase = if interrupted {
         "interrupted"
     } else if nts_aborted {
         "partial_nts_circuit_breaker"
@@ -1143,10 +1375,12 @@ pub async fn run_target(
                 "skipped_source": skipped_source,
                 "unavailable": total_unavail,
                 "failed": failed_count,
+                "nts_truncated": nts_truncated_count,
+                "interrupted": interrupted,
                 "elapsed_sec": (dt * 10.0).round() / 10.0,
             }),
         )
-        .await;
+        .await?;
     println!(
         "[done] target={} manifest={}/{} reused={} nts_staging={} fetched_now={} nts_fetched={} unavail={} failed={} nts_aborted={} elapsed={:.1}s",
         spec.dir_name,
@@ -1163,14 +1397,16 @@ pub async fn run_target(
     );
     if is_incomplete {
         return Err(anyhow!(
-            "target {} incomplete: manifest={}/{} (skipped_source={}, unavailable={}, failed={}, nts_aborted={})",
+            "target {} incomplete: manifest={}/{} (skipped_source={}, unavailable={}, failed={}, nts_aborted={}, nts_truncated={}, interrupted={})",
             spec.dir_name,
             written,
             items.len(),
             skipped_source,
             total_unavail,
             failed_count,
-            nts_aborted
+            nts_aborted,
+            nts_truncated_count,
+            interrupted
         ));
     }
     Ok(())
@@ -1343,6 +1579,8 @@ async fn run_nts_batch(
                         serial: it.serial,
                         name: it.name,
                         reason,
+                        eff: it.eff.clone(),
+                        route: ROUTE_NTS,
                     };
                     if let Ok(line) = serde_json::to_string(&rec) {
                         let mut uf = unavail_file.lock().await;
@@ -1754,6 +1992,330 @@ mod tests {
         assert_eq!(parsed_b.id, "EFLAW_UPCOMING_001234_555_20270101");
 
         srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    async fn spawn_list_server(pages: Vec<String>) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}/DRF");
+        let pages = Arc::new(pages);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let pages = pages.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path_q = req
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("");
+                    let parsed = Url::parse(&format!("http://localhost{path_q}")).unwrap();
+                    let qp: HashMap<String, String> =
+                        parsed.query_pairs().into_owned().collect();
+                    let page: usize = qp
+                        .get("page")
+                        .and_then(|p| p.parse().ok())
+                        .unwrap_or(1);
+                    let body = pages.get(page.saturating_sub(1)).cloned().unwrap_or_else(|| {
+                        "<LawSearch><totalCnt>0</totalCnt></LawSearch>".to_string()
+                    });
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (base, handle)
+    }
+
+    fn law_item(serial: usize) -> String {
+        format!(
+            "<law><법령일련번호>{serial}</법령일련번호><법령ID>9{serial:05}</법령ID><법령명한글>법{serial}</법령명한글><법령구분명>법률</법령구분명><시행일자>20260101</시행일자></law>"
+        )
+    }
+
+    fn law_page(total: usize, serials: &[usize]) -> String {
+        let mut body = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><LawSearch><target>law</target><totalCnt>{total}</totalCnt>"
+        );
+        for s in serials {
+            body.push_str(&law_item(*s));
+        }
+        body.push_str("</LawSearch>");
+        body
+    }
+
+    fn fetch_cfg(base: String, snapshot: PathBuf) -> FetchConfig {
+        FetchConfig {
+            oc: "DUMMY".into(),
+            base_url: base,
+            snapshot,
+            reuse_from: None,
+            rps: 20.0,
+            workers: 2,
+            limit: 0,
+            list_only_override: false,
+            include_nts: false,
+            nts_rps: 5.0,
+            nts_workers: 1,
+            nts_max_consecutive_fails: 5,
+            nts_limit: 0,
+            nts_staging: None,
+            nts_endpoints: NtsEndpointConfig {
+                action_url: "http://127.0.0.1:1/unused".into(),
+                law_prec_url: "http://127.0.0.1:1/unused".into(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_distributed_duplicates_over_count_and_zero_total_pages() {
+        // 1) totalCnt=200, 1페이지 100건, 2페이지가 기존 99건 + 신규 1건 -> 99건이 조용히 빠지던 경계 (#767)
+        let p1: Vec<usize> = (1..=100).collect();
+        let mut p2: Vec<usize> = (2..=100).collect();
+        p2.push(101);
+        let (base, srv) = spawn_list_server(vec![law_page(200, &p1), law_page(200, &p2)]).await;
+        let tmp = std::env::temp_dir().join(format!("klaw_767_dup_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let cfg = fetch_cfg(base, tmp.join("snap"));
+        let client = Client::new();
+        let limiter = Arc::new(RateLimiter::new(20.0));
+        let status = Arc::new(StatusStore::new(&cfg.snapshot));
+        std::fs::create_dir_all(&cfg.snapshot).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let err = run_target(&client, &limiter, &status, &cfg, find_target("law").unwrap(), &shutdown)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("unique mismatch"),
+            "distributed duplicate must be rejected: {err}"
+        );
+        srv.abort();
+
+        // 2) totalCnt=0 인데 항목 3건 (#767)
+        let (base, srv) = spawn_list_server(vec![law_page(0, &[1, 2, 3])]).await;
+        let cfg = fetch_cfg(base, tmp.join("snap2"));
+        let status = Arc::new(StatusStore::new(&cfg.snapshot));
+        std::fs::create_dir_all(&cfg.snapshot).unwrap();
+        let err = run_target(&client, &limiter, &status, &cfg, find_target("law").unwrap(), &shutdown)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("expected 0"),
+            "totalCnt=0 with items must be rejected: {err}"
+        );
+        srv.abort();
+
+        // 3) totalCnt=2 인데 unique 4건 (#767)
+        let (base, srv) = spawn_list_server(vec![law_page(2, &[1, 2, 3, 4])]).await;
+        let cfg = fetch_cfg(base, tmp.join("snap3"));
+        let status = Arc::new(StatusStore::new(&cfg.snapshot));
+        std::fs::create_dir_all(&cfg.snapshot).unwrap();
+        let err = run_target(&client, &limiter, &status, &cfg, find_target("law").unwrap(), &shutdown)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("expected 2"),
+            "over-count must be rejected: {err}"
+        );
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_with_error_and_leaves_no_partial_catalog() {
+        let tmp = std::env::temp_dir().join(format!("klaw_767_shutdown_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let snap = tmp.join("snap");
+        std::fs::create_dir_all(snap.join("law/list")).unwrap();
+        std::fs::write(snap.join("law/list/page_00001.xml"), law_page(2, &[1, 2])).unwrap();
+
+        let cfg = fetch_cfg("http://127.0.0.1:1/unused".into(), snap.clone());
+        let client = Client::new();
+        let limiter = Arc::new(RateLimiter::new(20.0));
+        let status = Arc::new(StatusStore::new(&snap));
+        let shutdown = Arc::new(AtomicBool::new(true));
+
+        let err = run_target(&client, &limiter, &status, &cfg, find_target("law").unwrap(), &shutdown)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("interrupted"), "{err}");
+        assert!(
+            !snap.join("law/catalog.jsonl").exists(),
+            "partial catalog must not be written on shutdown"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn nts_limit_truncation_is_reported_incomplete() {
+        let (base, srv) = spawn_mock_nts_server(false).await;
+        let tmp = std::env::temp_dir().join(format!("klaw_767_ntslimit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let snap = tmp.join("snap");
+        std::fs::create_dir_all(snap.join("prec/list")).unwrap();
+        let prec_list = r#"<?xml version="1.0" encoding="UTF-8"?><PrecSearch><totalCnt>2</totalCnt><prec><판례일련번호>1001</판례일련번호><사건명>A</사건명><사건번호>1</사건번호><선고일자>20250101</선고일자><데이터출처명>국세법령정보시스템</데이터출처명><사건종류명>일반행정</사건종류명><사건종류코드>400107</사건종류코드></prec><prec><판례일련번호>1002</판례일련번호><사건명>B</사건명><사건번호>2</사건번호><선고일자>20250102</선고일자><데이터출처명>국세법령정보시스템</데이터출처명><사건종류명>일반행정</사건종류명><사건종류코드>400107</사건종류코드></prec></PrecSearch>"#;
+        std::fs::write(snap.join("prec/list/page_00001.xml"), prec_list).unwrap();
+
+        let mut cfg = fetch_cfg("http://127.0.0.1:1/unused".into(), snap.clone());
+        cfg.include_nts = true;
+        cfg.nts_limit = 1;
+        cfg.nts_endpoints = NtsEndpointConfig {
+            action_url: format!("{base}/action.do"),
+            law_prec_url: format!("{base}/precInfoP.do"),
+        };
+        let client = Client::new();
+        let limiter = Arc::new(RateLimiter::new(20.0));
+        let status = Arc::new(StatusStore::new(&snap));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let err = run_target(&client, &limiter, &status, &cfg, find_target("prec").unwrap(), &shutdown)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("nts_truncated=1"), "{err}");
+        let st: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(snap.join("status.json")).unwrap()).unwrap();
+        assert_eq!(st["prec"]["phase"], "incomplete");
+        assert_eq!(st["prec"]["nts_truncated"], 1);
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn unavailable_records_are_scoped_by_route_and_eff() {
+        let (base, srv) = spawn_mock_nts_server(false).await;
+        let tmp = std::env::temp_dir().join(format!("klaw_767_unavail_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let snap = tmp.join("snap");
+        std::fs::create_dir_all(snap.join("prec/list")).unwrap();
+        let prec_list = r#"<?xml version="1.0" encoding="UTF-8"?><PrecSearch><totalCnt>2</totalCnt><prec><판례일련번호>1001</판례일련번호><사건명>A</사건명><사건번호>1</사건번호><선고일자>20250101</선고일자><데이터출처명>국세법령정보시스템</데이터출처명><사건종류명>일반행정</사건종류명><사건종류코드>400107</사건종류코드></prec><prec><판례일련번호>1002</판례일련번호><사건명>B</사건명><사건번호>2</사건번호><선고일자>20250102</선고일자><데이터출처명>국세법령정보시스템</데이터출처명><사건종류명>일반행정</사건종류명><사건종류코드>400107</사건종류코드></prec></PrecSearch>"#;
+        std::fs::write(snap.join("prec/list/page_00001.xml"), prec_list).unwrap();
+        // 예전 실행이 남긴 unavailable 기록(라우팅 정보 없음 = 법령 API 경로). NTS 라우팅을 막지 않아야 한다 (#767).
+        std::fs::write(
+            snap.join("prec/unavailable.jsonl"),
+            "{\"serial\":\"1001\",\"name\":\"A\",\"reason\":\"old\"}\n{\"serial\":\"1002\",\"name\":\"B\",\"reason\":\"old\"}\n",
+        )
+        .unwrap();
+
+        let mut cfg = fetch_cfg("http://127.0.0.1:1/unused".into(), snap.clone());
+        cfg.include_nts = true;
+        cfg.nts_endpoints = NtsEndpointConfig {
+            action_url: format!("{base}/action.do"),
+            law_prec_url: format!("{base}/precInfoP.do"),
+        };
+        let client = Client::new();
+        let limiter = Arc::new(RateLimiter::new(20.0));
+        let status = Arc::new(StatusStore::new(&snap));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        run_target(&client, &limiter, &status, &cfg, find_target("prec").unwrap(), &shutdown)
+            .await
+            .unwrap();
+        let manifest = std::fs::read_to_string(snap.join("prec/manifest.jsonl")).unwrap();
+        assert_eq!(manifest.lines().count(), 2, "legacy unavailable must not block NTS route");
+        srv.abort();
+
+        // 라우팅이 같은 기록은 그대로 건너뛴다. 시행일이 다르면 다시 시도한다 (#767).
+        let tmp2 = std::env::temp_dir().join(format!("klaw_767_unavail2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp2);
+        let snap2 = tmp2.join("snap");
+        std::fs::create_dir_all(snap2.join("law/list")).unwrap();
+        std::fs::write(snap2.join("law/list/page_00001.xml"), law_page(2, &[1, 2])).unwrap();
+        std::fs::write(
+            snap2.join("law/unavailable.jsonl"),
+            "{\"serial\":\"1\",\"name\":\"법1\",\"reason\":\"old\",\"eff\":\"20260101\",\"route\":\"law\"}\n{\"serial\":\"2\",\"name\":\"법2\",\"reason\":\"old\",\"eff\":\"20200101\",\"route\":\"law\"}\n",
+        )
+        .unwrap();
+        let cfg2 = fetch_cfg("http://127.0.0.1:1/unused".into(), snap2.clone());
+        let status2 = Arc::new(StatusStore::new(&snap2));
+        let err = run_target(&client, &limiter, &status2, &cfg2, find_target("law").unwrap(), &shutdown)
+            .await
+            .unwrap_err();
+        let st: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(snap2.join("status.json")).unwrap())
+                .unwrap();
+        // 1번은 unavailable 로 건너뛰고, 2번은 시행일이 달라 다시 시도해 실패한다.
+        assert_eq!(st["law"]["unavailable"], 1, "{st}");
+        assert!(st["law"]["failed"].as_u64().unwrap_or(0) >= 1, "{st}");
+        assert!(err.to_string().contains("incomplete"), "{err}");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&tmp2);
+    }
+
+    #[tokio::test]
+    async fn status_store_rejects_corrupt_file_and_preserves_other_targets() {
+        let tmp = std::env::temp_dir().join(format!("klaw_767_status_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let status = StatusStore::new(&tmp);
+
+        std::fs::write(tmp.join("status.json"), b"not json at all").unwrap();
+        let err = status
+            .update("law", serde_json::json!({"phase": "done"}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("corrupt"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(tmp.join("status.json")).unwrap(),
+            "not json at all"
+        );
+
+        std::fs::write(tmp.join("status.json"), br#"{"admrul":{"phase":"done"}}"#).unwrap();
+        status
+            .update("law", serde_json::json!({"phase": "list"}))
+            .await
+            .unwrap();
+        let st: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(tmp.join("status.json")).unwrap()).unwrap();
+        assert_eq!(st["admrul"]["phase"], "done");
+        assert_eq!(st["law"]["phase"], "list");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn derived_catalog_rejects_empty_key_conflicting_eff_and_bad_utf8() {
+        let tmp = std::env::temp_dir().join(format!("klaw_767_derived_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        let ok = "{\"serial\":\"1\",\"law_id\":\"A1\",\"name\":\"가\",\"kind\":\"법률\",\"eff\":\"20260101\"}\n";
+        std::fs::write(tmp.join("src/catalog.jsonl"), ok).unwrap();
+        assert_eq!(
+            load_derived_items(&tmp, "src", KeyField::LawId, 0).unwrap().len(),
+            1
+        );
+
+        std::fs::write(
+            tmp.join("src/catalog.jsonl"),
+            "{\"serial\":\"1\",\"law_id\":\"\",\"name\":\"가\",\"kind\":\"\",\"eff\":\"\"}\n",
+        )
+        .unwrap();
+        assert!(load_derived_items(&tmp, "src", KeyField::LawId, 0).is_err());
+
+        std::fs::write(
+            tmp.join("src/catalog.jsonl"),
+            format!("{ok}{{\"serial\":\"2\",\"law_id\":\"A1\",\"name\":\"가\",\"kind\":\"법률\",\"eff\":\"20270101\"}}\n"),
+        )
+        .unwrap();
+        assert!(load_derived_items(&tmp, "src", KeyField::LawId, 0).is_err());
+
+        std::fs::write(tmp.join("src/catalog.jsonl"), b"{\"serial\":\"1\"}\n\xff\xfe\n").unwrap();
+        assert!(load_derived_items(&tmp, "src", KeyField::Serial, 0).is_err());
+
+        assert!(load_derived_items(&tmp, "missing", KeyField::Serial, 0).is_err());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

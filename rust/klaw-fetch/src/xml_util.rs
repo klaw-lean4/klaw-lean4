@@ -2,9 +2,10 @@ use crate::targets::{SerialSpec, TargetSpec};
 use anyhow::{anyhow, Result};
 use quick_xml::events::Event;
 use quick_xml::Reader;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 use url::Url;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -54,6 +55,44 @@ fn trim_xml_prefix(bytes: &[u8]) -> &[u8] {
     s
 }
 
+/// 속성 값의 엔티티를 해석하고 중복 속성을 거부한다 (#767). `quick-xml` 은 중복 속성을
+/// 이터레이터에서 오류로 돌려주는데, 검증기가 속성을 아예 읽지 않으면 그 오류가 버려진다.
+fn check_attributes(e: &quick_xml::events::BytesStart) -> std::result::Result<(), String> {
+    for attr in e.attributes() {
+        let attr = attr.map_err(|err| format!("XML attribute error: {err}"))?;
+        attr.unescape_value()
+            .map_err(|err| format!("XML attribute value decode error: {err}"))?;
+    }
+    Ok(())
+}
+
+/// 깊은 곳의 메시지를 오류로 판정할 때 쓰는 말. 인증·한도 실패를 확실히 가리키는 것만 둔다.
+fn strong_error_phrase(v: &str) -> Option<&'static str> {
+    for phrase in [
+        "사용자 정보 검증",
+        "등록되지 않은",
+        "허용되지 않",
+        "호출 한도",
+        "트래픽 초과",
+        "인증키",
+        "OPEN API",
+    ] {
+        if v.contains(phrase) {
+            return Some(phrase);
+        }
+    }
+    None
+}
+
+fn top_status_fields_join(fields: &[(String, String, usize)]) -> String {
+    fields
+        .iter()
+        .filter(|(_, _, depth)| *depth <= 3)
+        .map(|(_, v, _)| v.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Validates that `bytes` is well-formed XML, not an HTML error page, and checks
 /// for explicit law.go.kr "unavailable" payloads.
 pub fn validate_xml(bytes: &[u8]) -> XmlVerdict {
@@ -77,11 +116,15 @@ pub fn validate_xml(bytes: &[u8]) -> XmlVerdict {
     let mut root_text = String::new();
     let mut saw_elaw_section = false;
     let mut stack: Vec<(String, String)> = Vec::new();
-    let mut top_status_fields: Vec<(String, String)> = Vec::new();
+    // (태그, 값, 닫힌 깊이). 개수 상한을 두지 않아 뒤쪽 오류 메시지도 놓치지 않는다 (#767).
+    let mut status_fields: Vec<(String, String, usize)> = Vec::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
+                if let Err(msg) = check_attributes(&e) {
+                    return XmlVerdict::Invalid(msg);
+                }
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 let depth = stack.len();
                 if depth == 0 {
@@ -105,6 +148,9 @@ pub fn validate_xml(bytes: &[u8]) -> XmlVerdict {
                 stack.push((name, String::new()));
             }
             Ok(Event::Empty(e)) => {
+                if let Err(msg) = check_attributes(&e) {
+                    return XmlVerdict::Invalid(msg);
+                }
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 let depth = stack.len();
                 if depth == 0 {
@@ -128,10 +174,10 @@ pub fn validate_xml(bytes: &[u8]) -> XmlVerdict {
                     return XmlVerdict::Invalid("unexpected closing tag".to_string());
                 };
                 let closed_depth = stack.len();
-                if (1..=3).contains(&closed_depth) {
+                if closed_depth >= 1 {
                     let val = ttext.trim().to_string();
-                    if !val.is_empty() && top_status_fields.len() < 64 {
-                        top_status_fields.push((tname, val));
+                    if !val.is_empty() {
+                        status_fields.push((tname, val, closed_depth));
                     }
                 }
                 if closed_depth >= 1 {
@@ -141,7 +187,14 @@ pub fn validate_xml(bytes: &[u8]) -> XmlVerdict {
                 }
             }
             Ok(Event::Text(e)) => {
-                if let Ok(t) = e.unescape() {
+                // 엔티티 해석 실패(미정의 엔티티·비UTF-8)를 버리면 손상 본문이 통과한다 (#767).
+                let t = match e.unescape() {
+                    Ok(t) => t,
+                    Err(err) => {
+                        return XmlVerdict::Invalid(format!("XML text decode error: {err}"));
+                    }
+                };
+                {
                     if stack.is_empty() && !t.trim().is_empty() {
                         return XmlVerdict::Invalid("non-whitespace text outside XML root".to_string());
                     }
@@ -186,9 +239,9 @@ pub fn validate_xml(bytes: &[u8]) -> XmlVerdict {
         root_lc.as_str(),
         "error" | "openapierror" | "openapi_service_response" | "exception" | "serviceerror"
     ) {
-        let detail = top_status_fields
+        let detail = status_fields
             .iter()
-            .map(|(k, v)| format!("{k}={v}"))
+            .map(|(k, v, _)| format!("{k}={v}"))
             .collect::<Vec<_>>()
             .join("; ");
         let msg = if detail.is_empty() { root_text.trim().to_string() } else { detail };
@@ -200,11 +253,7 @@ pub fn validate_xml(bytes: &[u8]) -> XmlVerdict {
         let combined = if root_child_elements == 0 {
             root_text.trim().to_string()
         } else {
-            top_status_fields
-                .iter()
-                .map(|(_, v)| v.as_str())
-                .collect::<Vec<_>>()
-                .join(" ")
+            top_status_fields_join(&status_fields)
         };
         if combined.contains("없습니다") || combined.contains("존재하지 않") || combined.contains("데이터가 없") {
             return XmlVerdict::Unavailable(combined);
@@ -224,10 +273,12 @@ pub fn validate_xml(bytes: &[u8]) -> XmlVerdict {
         return XmlVerdict::Invalid(format!("empty XML root <{root}> without child elements"));
     }
 
-    for (k, v) in &top_status_fields {
+    for (k, v, depth) in &status_fields {
         let kl = k.to_ascii_lowercase();
         let vl = v.to_ascii_lowercase();
-        if matches!(kl.as_str(), "resultcode" | "returncode" | "returnreasoncode" | "errorcode" | "errcode")
+        // 오류 코드는 루트 근처(1~3단계)만 본다. 본문 내용이 우연히 같은 이름을 가질 수 있다.
+        if *depth <= 3
+            && matches!(kl.as_str(), "resultcode" | "returncode" | "returnreasoncode" | "errorcode" | "errcode")
             && !matches!(vl.as_str(), "0" | "00" | "200" | "ok" | "success" | "normal_service")
         {
             return XmlVerdict::ApiError(format!("API error code {k}={v}"));
@@ -236,25 +287,32 @@ pub fn validate_xml(bytes: &[u8]) -> XmlVerdict {
             kl.as_str(),
             "msg" | "message" | "resultmsg" | "errmsg" | "errormsg" | "returnauthmsg" | "authmsg" | "error" | "오류메시지"
         ) {
-            if v.contains("없습니다") || v.contains("존재하지 않") || v.contains("데이터가 없") {
-                return XmlVerdict::Unavailable(v.clone());
-            }
-            if v.contains("사용자 정보 검증")
-                || v.contains("인증")
-                || v.contains("권한")
-                || v.contains("등록되지 않은")
-                || v.contains("허용되지 않")
-                || v.contains("호출 한도")
-                || v.contains("트래픽")
-                || v.contains("오류")
-                || v.contains("실패")
-                || v.contains("잘못된")
-                || vl.contains("auth")
-                || vl.contains("invalid")
-                || vl.contains("denied")
-                || vl.contains("error")
-            {
-                return XmlVerdict::ApiError(format!("API error message {k}={v}"));
+            // 루트 바로 아래(1단계)의 메시지는 전체 판정을 적용한다.
+            if *depth == 1 {
+                if v.contains("없습니다") || v.contains("존재하지 않") || v.contains("데이터가 없") {
+                    return XmlVerdict::Unavailable(v.clone());
+                }
+                if v.contains("사용자 정보 검증")
+                    || v.contains("인증")
+                    || v.contains("권한")
+                    || v.contains("등록되지 않은")
+                    || v.contains("허용되지 않")
+                    || v.contains("호출 한도")
+                    || v.contains("트래픽")
+                    || v.contains("오류")
+                    || v.contains("실패")
+                    || v.contains("잘못된")
+                    || vl.contains("auth")
+                    || vl.contains("invalid")
+                    || vl.contains("denied")
+                    || vl.contains("error")
+                {
+                    return XmlVerdict::ApiError(format!("API error message {k}={v}"));
+                }
+            } else if let Some(phrase) = strong_error_phrase(v) {
+                // 깊은 곳의 메시지는 인증·한도 실패를 확실히 가리키는 말일 때만 오류로 본다.
+                // 본문 안의 `<msg>인증 정보 확인</msg>` 같은 정상 텍스트를 오판하지 않기 위해서다 (#767).
+                return XmlVerdict::ApiError(format!("API error message {k}={v} ({phrase})"));
             }
         }
     }
@@ -299,6 +357,40 @@ fn required_body_identity_tags(spec: &TargetSpec) -> &'static [&'static str] {
         "dlytrmRlt" => &["일상용어명"],
         _ => &[],
     }
+}
+
+fn body_kind_tags(spec: &TargetSpec) -> &'static [&'static str] {
+    match spec.dir_name {
+        "law" | "eflaw_current" | "eflaw_upcoming" | "eflaw_history" => &["법종구분", "법령구분명"],
+        "ordin" => &["자치법규종류"],
+        "admrul" => &["행정규칙종류"],
+        "prec" | "detc" | "decc" => &["사건번호"],
+        "expc" => &["안건번호"],
+        d if d.ends_with("CgmExpc") => &["안건번호"],
+        d if d.ends_with("SpecialDecc") => &["청구번호", "재결번호", "사건번호"],
+        _ => &[],
+    }
+}
+
+fn body_date_tags(spec: &TargetSpec) -> &'static [&'static str] {
+    match spec.dir_name {
+        "law" | "eflaw_current" | "eflaw_upcoming" | "eflaw_history" | "ordin" | "admrul" => {
+            &["시행일자"]
+        }
+        "prec" => &["선고일자"],
+        "detc" => &["종국일자"],
+        "expc" => &["해석일자", "회신일자"],
+        "decc" => &["의결일자"],
+        d if d.ends_with("CgmExpc") => &["해석일자", "회신일자"],
+        d if d.ends_with("SpecialDecc") => &["의결일자"],
+        _ => &[],
+    }
+}
+
+/// 본문에서 시행일자를 대조할 태그가 있는 타깃인지. 없으면 `eff` 가 바뀌어도 본문만으로는
+/// 변경을 알 수 없으므로 캐시를 믿지 않는다 (#767).
+pub fn body_has_date_tag(spec: &TargetSpec) -> bool {
+    !body_date_tags(spec).is_empty()
 }
 
 fn id_matches_item(got: &str, expected_serial: &str, item: &CatalogItem) -> bool {
@@ -525,7 +617,8 @@ pub fn validate_body_xml(
     if spec.dir_name != "lsDelegated" {
         for &stag in BODY_SERIAL_TAGS {
             if let Some(vals) = top_fields.get(stag).filter(|v| !v.is_empty()) {
-                if !vals.iter().any(|got| id_matches_item(got, expected_serial, item)) {
+                // 값 목록 중 하나만 맞아도 통과하면 주 일련번호가 틀려도 숨는다 (#767).
+                if !id_matches_item(&vals[0], expected_serial, item) {
                     return XmlVerdict::ApiError(format!(
                         "body serial mismatch on <{stag}>: expected '{expected_serial}', got '{}'",
                         vals[0]
@@ -545,11 +638,7 @@ pub fn validate_body_xml(
                     cite_ids.extend(vs.iter().map(String::as_str));
                 }
             }
-            if !cite_ids.is_empty()
-                && !cite_ids
-                    .iter()
-                    .any(|got| id_matches_item(got, expected_serial, item))
-            {
+            if !cite_ids.is_empty() && !id_matches_item(cite_ids[0], expected_serial, item) {
                 return XmlVerdict::ApiError(format!(
                     "body law_id mismatch on thdCmp_cite: expected '{}', got '{}'",
                     item.law_id, cite_ids[0]
@@ -558,7 +647,7 @@ pub fn validate_body_xml(
         } else {
             for &idtag in &["법령ID", "lsId", "행정규칙ID", "자치법규ID", "기준법령ID"] {
                 if let Some(vals) = top_fields.get(idtag).filter(|v| !v.is_empty()) {
-                    if !vals.iter().any(|got| id_matches_item(got, expected_serial, item)) {
+                    if !id_matches_item(&vals[0], expected_serial, item) {
                         return XmlVerdict::ApiError(format!(
                             "body law_id mismatch on <{idtag}>: expected '{}', got '{}'",
                             item.law_id, vals[0]
@@ -574,53 +663,35 @@ pub fn validate_body_xml(
         // 3. 종류(법종구분/행정규칙종류/자치법규종류/사건번호/안건번호) 대조
         let want_kind = norm_ws_stripped(&item.kind);
         if !want_kind.is_empty() {
-            let body_kind_tags: &[&str] = match spec.dir_name {
-                "law" | "eflaw_current" | "eflaw_upcoming" | "eflaw_history" => &["법종구분", "법령구분명"],
-                "ordin" => &["자치법규종류"],
-                "admrul" => &["행정규칙종류"],
-                "prec" | "detc" | "decc" => &["사건번호"],
-                "expc" => &["안건번호"],
-                d if d.ends_with("CgmExpc") => &["안건번호"],
-                d if d.ends_with("SpecialDecc") => &["청구번호", "재결번호", "사건번호"],
-                _ => &[],
-            };
-            let mut present_kinds = Vec::new();
-            for &kt in body_kind_tags {
-                if let Some(vals) = top_fields.get(kt) {
-                    for v in vals {
-                        let nv = norm_ws_stripped(v);
-                        if !nv.is_empty() {
-                            present_kinds.push((kt, nv));
-                        }
-                    }
+            let body_kind_tags: &[&str] = body_kind_tags(spec);
+            // 첫 번째 종류 값만 신뢰한다. 다른 값 하나가 우연히 맞아도 통과하지 않는다 (#767).
+            let present_kind = body_kind_tags.iter().find_map(|kt| {
+                top_fields.get(*kt).and_then(|vals| {
+                    vals.iter()
+                        .map(|v| norm_ws_stripped(v))
+                        .find(|nv| !nv.is_empty())
+                        .map(|nv| (*kt, nv))
+                })
+            });
+            if let Some((kt, got)) = present_kind {
+                if got != want_kind {
+                    return XmlVerdict::ApiError(format!(
+                        "body kind mismatch on <{kt}>: expected '{}', got '{got}'",
+                        item.kind
+                    ));
                 }
-            }
-            if !present_kinds.is_empty() && !present_kinds.iter().any(|(_, v)| v == &want_kind) {
-                let (kt, got) = &present_kinds[0];
-                return XmlVerdict::ApiError(format!(
-                    "body kind mismatch on <{kt}>: expected '{}', got '{got}'",
-                    item.kind
-                ));
             }
         }
 
         // 4. 시행일자 / 선고·종국·해석·의결일자 대조
         if let Some(want_ymd) = norm_ymd8(&item.eff) {
-            let body_date_tags: &[&str] = match spec.dir_name {
-                "law" | "eflaw_current" | "eflaw_upcoming" | "eflaw_history" | "ordin" | "admrul" => &["시행일자"],
-                "prec" => &["선고일자"],
-                "detc" => &["종국일자"],
-                "expc" => &["해석일자", "회신일자"],
-                "decc" => &["의결일자"],
-                d if d.ends_with("CgmExpc") => &["해석일자", "회신일자"],
-                d if d.ends_with("SpecialDecc") => &["의결일자"],
-                _ => &[],
-            };
+            let body_date_tags: &[&str] = body_date_tags(spec);
             for &dt in body_date_tags {
                 if let Some(vals) = top_fields.get(dt) {
                     let ymds: Vec<String> = vals.iter().filter_map(|s| norm_ymd8(s)).collect();
                     if !ymds.is_empty() {
-                        if !ymds.iter().any(|g| g == &want_ymd) {
+                        // 날짜 값 목록의 첫 값(주 값)만 대조한다 (#767).
+                        if ymds[0] != want_ymd {
                             return XmlVerdict::ApiError(format!(
                                 "body date mismatch on <{dt}>: expected '{want_ymd}', got '{}'",
                                 ymds[0]
@@ -670,27 +741,9 @@ fn first_nonempty(fields: &HashMap<String, String>, tags: &[&str]) -> String {
     String::new()
 }
 
-/// 본문 파일명(`<serial>.xml`)으로 안전하게 쓸 수 있는 단일 경로 컴포넌트인지 검사한다 (#635).
-pub fn is_safe_serial(s: &str) -> bool {
-    if s.is_empty() || s == "." || s == ".." || s.contains("..") {
-        return false;
-    }
-    if s.chars()
-        .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
-    {
-        return false;
-    }
-    let mut comps = Path::new(s).components();
-    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
-}
-
-/// `body_dir` 하위 `<serial>.xml` 경로를 안전하게 조립한다. 경로 탈출 시 오류를 반환한다 (#635).
-pub fn safe_body_path(body_dir: &Path, serial: &str) -> Result<PathBuf> {
-    if !is_safe_serial(serial) {
-        return Err(anyhow!("unsafe serial path component: '{serial}'"));
-    }
-    Ok(body_dir.join(format!("{serial}.xml")))
-}
+// 경로 조립은 fsutil 한 곳에서만 구현한다 (#767). 단독 NTS CLI 도 같은 검사를 쓴다.
+#[allow(unused_imports)]
+pub use crate::fsutil::{is_safe_serial, safe_body_path};
 
 fn sanitize_serial_part(s: &str) -> String {
     s.trim()
@@ -747,11 +800,21 @@ fn compute_serial_and_body_id(
     }
 }
 
+/// 목록 페이지의 머리 정보와 항목. 루트 태그·`<target>` 도 함께 돌려주어 타깃 대조에 쓴다 (#767).
+struct ListPage {
+    total_cnt: Option<usize>,
+    page_no: Option<usize>,
+    target: Option<String>,
+    root: String,
+    items: Vec<CatalogItem>,
+}
+
 /// Parses a single `lawSearch.do` list page XML into `(total_count, items)`.
 /// Uses streaming `quick-xml` events so raw XML bytes can be dropped immediately.
+#[allow(dead_code)]
 pub fn parse_list_page(bytes: &[u8], spec: &TargetSpec) -> Result<(Option<usize>, Vec<CatalogItem>)> {
-    let (total_cnt, _page_no, items) = parse_list_page_with_meta(bytes, spec)?;
-    Ok((total_cnt, items))
+    let page = parse_list_page_with_meta(bytes, spec)?;
+    Ok((page.total_cnt, page.items))
 }
 
 pub(crate) fn parse_list_page_checked(
@@ -759,14 +822,22 @@ pub(crate) fn parse_list_page_checked(
     spec: &TargetSpec,
     expected_page: usize,
 ) -> Result<(usize, Vec<CatalogItem>)> {
-    let (total_opt, page_opt, items) = parse_list_page_with_meta(bytes, spec)?;
-    let total_cnt = total_opt.ok_or_else(|| {
+    let page = parse_list_page_with_meta(bytes, spec)?;
+    // 본문 XML(예: `<PrecService>`)을 목록 페이지 자리에 놓으면 항목만 같아도 통과하던 경계 (#767).
+    if page.root.ends_with("Service") || page.root == "법령" {
+        return Err(anyhow!(
+            "{} list page {expected_page} looks like body XML <{}>, not a list page",
+            spec.dir_name,
+            page.root
+        ));
+    }
+    let total_cnt = page.total_cnt.ok_or_else(|| {
         anyhow!(
             "{} list page {expected_page} missing <totalCnt>/<검색결과개수>",
             spec.dir_name
         )
     })?;
-    if let Some(got_pg) = page_opt {
+    if let Some(got_pg) = page.page_no {
         if got_pg != expected_page {
             return Err(anyhow!(
                 "{} list page mismatch: requested page {expected_page}, got <page>{got_pg}</page>",
@@ -774,13 +845,20 @@ pub(crate) fn parse_list_page_checked(
             ));
         }
     }
-    Ok((total_cnt, items))
+    // 다른 타깃의 목록 페이지를 복사해 넣으면 `<target>` 이 어긋난다 (#767).
+    if let Some(tg) = page.target.as_deref() {
+        if !tg.eq_ignore_ascii_case(spec.api_target) {
+            return Err(anyhow!(
+                "{} list page {expected_page} target mismatch: expected '{}', got <target>{tg}</target>",
+                spec.dir_name,
+                spec.api_target
+            ));
+        }
+    }
+    Ok((total_cnt, page.items))
 }
 
-fn parse_list_page_with_meta(
-    bytes: &[u8],
-    spec: &TargetSpec,
-) -> Result<(Option<usize>, Option<usize>, Vec<CatalogItem>)> {
+fn parse_list_page_with_meta(bytes: &[u8], spec: &TargetSpec) -> Result<ListPage> {
     let trimmed = trim_xml_prefix(bytes);
     let mut reader = Reader::from_reader(trimmed);
     reader.config_mut().trim_text(false);
@@ -788,14 +866,20 @@ fn parse_list_page_with_meta(
     let mut buf = Vec::new();
     let mut total_cnt: Option<usize> = None;
     let mut page_no: Option<usize> = None;
+    let mut target: Option<String> = None;
+    let mut root = String::new();
     let mut items = Vec::new();
 
     let mut depth: usize = 0;
     let mut root_count: usize = 0;
     let mut in_total_tag = false;
     let mut total_text = String::new();
+    let mut total_seen = 0usize;
     let mut in_page_tag = false;
     let mut page_text = String::new();
+    let mut page_seen = 0usize;
+    let mut in_target_tag = false;
+    let mut target_text = String::new();
 
     let mut in_item = false;
     let mut item_depth: usize = 0;
@@ -812,13 +896,28 @@ fn parse_list_page_with_meta(
                     if root_count > 1 {
                         return Err(anyhow!("multiple XML root elements in {} list XML", spec.dir_name));
                     }
+                    root = tag.clone();
                 } else if depth == 1 && !in_item {
                     if tag == "totalCnt" || tag == "검색결과개수" {
+                        total_seen += 1;
+                        if total_seen > 1 {
+                            return Err(anyhow!(
+                                "duplicate <{tag}> in {} list XML",
+                                spec.dir_name
+                            ));
+                        }
                         in_total_tag = true;
                         total_text.clear();
                     } else if tag == "page" {
+                        page_seen += 1;
+                        if page_seen > 1 {
+                            return Err(anyhow!("duplicate <page> in {} list XML", spec.dir_name));
+                        }
                         in_page_tag = true;
                         page_text.clear();
+                    } else if tag == "target" {
+                        in_target_tag = true;
+                        target_text.clear();
                     } else if tag == spec.item_tag {
                         in_item = true;
                         item_depth = depth;
@@ -837,11 +936,19 @@ fn parse_list_page_with_meta(
                     if root_count > 1 {
                         return Err(anyhow!("multiple XML root elements in {} list XML", spec.dir_name));
                     }
+                    root = tag.clone();
                 }
                 if depth == 1 && !in_item && (tag == "totalCnt" || tag == "검색결과개수") {
                     return Err(anyhow!("empty <{tag}/> in {} list XML", spec.dir_name));
                 }
                 if in_item && depth == item_depth + 1 {
+                    if current_fields.get(tag.as_str()).is_some_and(|v| !v.is_empty()) {
+                        // 같은 필드가 두 번 나오면 어느 것이 참인지 알 수 없다 (#767).
+                        return Err(anyhow!(
+                            "duplicate <{tag}> in an item of {} list XML",
+                            spec.dir_name
+                        ));
+                    }
                     current_fields.entry(tag).or_default();
                 }
             }
@@ -851,6 +958,8 @@ fn parse_list_page_with_meta(
                     total_text.push_str(&text);
                 } else if in_page_tag && depth >= 2 {
                     page_text.push_str(&text);
+                } else if in_target_tag && depth >= 2 {
+                    target_text.push_str(&text);
                 } else if in_item && active_field.is_some() && depth >= item_depth + 2 {
                     active_text.push_str(&text);
                 }
@@ -861,6 +970,8 @@ fn parse_list_page_with_meta(
                     total_text.push_str(&text);
                 } else if in_page_tag && depth >= 2 {
                     page_text.push_str(&text);
+                } else if in_target_tag && depth >= 2 {
+                    target_text.push_str(&text);
                 } else if in_item && active_field.is_some() && depth >= item_depth + 2 {
                     active_text.push_str(&text);
                 }
@@ -892,9 +1003,26 @@ fn parse_list_page_with_meta(
                         page_no = Some(pg);
                     }
                     in_page_tag = false;
+                } else if in_target_tag && depth == 1 {
+                    let s = target_text.trim();
+                    if !s.is_empty() {
+                        target = Some(s.to_string());
+                    }
+                    in_target_tag = false;
                 } else if in_item && depth == item_depth + 1 {
                     if let Some(f) = active_field.take() {
-                        current_fields.insert(f, active_text.trim().to_string());
+                        let v = active_text.trim().to_string();
+                        if let Some(prev) = current_fields.get(f.as_str()) {
+                            if !prev.is_empty() && !v.is_empty() && prev != &v {
+                                // 같은 필드가 서로 다른 값으로 두 번 나오면 조용히 마지막 값을 쓰지 않는다 (#767).
+                                return Err(anyhow!(
+                                    "conflicting duplicate <{f}> in an item of {} list XML: '{}' vs '{v}'",
+                                    spec.dir_name,
+                                    prev
+                                ));
+                            }
+                        }
+                        current_fields.insert(f, v);
                     }
                 } else if in_item && depth == item_depth {
                     let (mut serial, body_id) =
@@ -902,13 +1030,21 @@ fn parse_list_page_with_meta(
                     if serial.is_empty() && spec.mode == crate::targets::TargetMode::ListOnly {
                         serial = sanitize_serial_part(&first_nonempty(&current_fields, spec.id_tags));
                     }
-                    if !serial.is_empty() {
-                        if !is_safe_serial(&serial) {
-                            return Err(anyhow!(
-                                "unsafe serial '{serial}' in {} list XML",
-                                spec.dir_name
-                            ));
-                        }
+                    if serial.is_empty() {
+                        // 일련번호가 빈 항목을 조용히 버리면 raw_total 에서도 빠져 대조를 통과한다 (#767).
+                        return Err(anyhow!(
+                            "{} list XML item without serial (tags: {:?})",
+                            spec.dir_name,
+                            current_fields.keys().collect::<Vec<_>>()
+                        ));
+                    }
+                    if !is_safe_serial(&serial) {
+                        return Err(anyhow!(
+                            "unsafe serial '{serial}' in {} list XML",
+                            spec.dir_name
+                        ));
+                    }
+                    {
                         let raw_id = first_nonempty(&current_fields, spec.id_tags);
                         let law_id = if raw_id.is_empty() { serial.clone() } else { raw_id };
                         let name = first_nonempty(&current_fields, spec.name_tags);
@@ -933,7 +1069,8 @@ fn parse_list_page_with_meta(
                             kind,
                             eff,
                             source,
-                            detail_link: opt_field(spec.detail_link_tag),
+                            // 링크에 든 인증키가 catalog 에 그대로 남지 않게 저장 전에 가린다 (#767).
+                            detail_link: opt_field(spec.detail_link_tag).map(|v| redact_oc(&v)),
                             org_name: opt_field(spec.org_name_tag),
                             org_code: opt_field(spec.org_code_tag),
                             evt_kind: opt_field(spec.evt_kind_tag),
@@ -953,7 +1090,13 @@ fn parse_list_page_with_meta(
     if depth != 0 {
         return Err(anyhow!("unclosed XML tag in list XML"));
     }
-    Ok((total_cnt, page_no, items))
+    Ok(ListPage {
+        total_cnt,
+        page_no,
+        target,
+        root,
+        items,
+    })
 }
 
 /// Filters duplicate serials preserving first-seen order.
@@ -969,40 +1112,26 @@ pub fn dedup_items(items: Vec<CatalogItem>) -> Vec<CatalogItem> {
     out
 }
 
-/// Redacts `OC=<value>` (case-insensitive) from URLs or error strings so API keys never leak to logs.
+/// Redacts the law.go.kr API key (OC) and URL userinfo from URLs or error strings so keys never
+/// leak to logs (#767). Covers `OC=`, `OC%3D`, `"OC":"…"`, `OC: …`, `[OC=…]`, and newline-preceded
+/// forms, all case-insensitively, plus `https://user:pass@host`.
 pub fn redact_oc(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let is_oc = i + 3 <= bytes.len()
-            && bytes[i].eq_ignore_ascii_case(&b'o')
-            && bytes[i + 1].eq_ignore_ascii_case(&b'c')
-            && bytes[i + 2] == b'='
-            && (i == 0
-                || matches!(
-                    bytes[i - 1],
-                    b'?' | b'&' | b';' | b' ' | b'\t' | b'"' | b'\'' | b'('
-                ));
-        if is_oc {
-            out.push_str(&s[i..i + 3]);
-            out.push_str("***");
-            i += 3;
-            while i < bytes.len()
-                && !matches!(
-                    bytes[i],
-                    b'&' | b'#' | b';' | b',' | b' ' | b'"' | b'\'' | b')' | b'\n' | b'\r'
-                )
-            {
-                i += 1;
-            }
-        } else {
-            let ch = s[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
+    static OC_RX: OnceLock<Regex> = OnceLock::new();
+    static USERINFO_RX: OnceLock<Regex> = OnceLock::new();
+    let oc_rx = OC_RX.get_or_init(|| {
+        Regex::new(
+            r#"(?i)\b(oc)(\s*(?:=|%3d|\\u003d)\s*|"\s*:\s*"|:\s*)[^&\s"'#;,)\]}>]+"#,
+        )
+        .expect("valid OC redaction pattern")
+    });
+    let userinfo_rx = USERINFO_RX
+        .get_or_init(|| Regex::new(r"(?i)(https?://)[^/\s@]+@").expect("valid userinfo pattern"));
+    let once = oc_rx
+        .replace_all(s, |caps: &regex::Captures| {
+            format!("{}{}***", &caps[1], &caps[2])
+        })
+        .into_owned();
+    userinfo_rx.replace_all(&once, "$1***@").into_owned()
 }
 
 #[cfg(test)]
@@ -1273,6 +1402,173 @@ mod tests {
     }
 
     #[test]
+    fn list_pages_are_checked_for_target_root_duplicates_and_empty_serials() {
+        let law_spec = find_target("law").unwrap();
+
+        // 1) 다른 타깃의 목록 페이지(<target>prec</target>)를 복사해 넣으면 거부 (#767)
+        let other_target = r#"<?xml version="1.0" encoding="UTF-8"?><PrecSearch><target>prec</target><totalCnt>1</totalCnt><law><법령일련번호>1</법령일련번호><법령ID>000001</법령ID><법령명한글>가법</법령명한글></law></PrecSearch>"#;
+        let err = parse_list_page_checked(other_target.as_bytes(), law_spec, 1).unwrap_err();
+        assert!(err.to_string().contains("target mismatch"), "{err}");
+
+        // 2) 본문 XML 을 목록 페이지 자리에 놓으면 거부 (#767)
+        let body_as_list = r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><판례정보일련번호>7001</판례정보일련번호><판례내용>본문</판례내용></PrecService>"#;
+        let err = parse_list_page_checked(body_as_list.as_bytes(), law_spec, 1).unwrap_err();
+        assert!(err.to_string().contains("looks like body XML"), "{err}");
+
+        // 3) <totalCnt> 가 두 번 나오면 어느 값이 참인지 알 수 없으므로 거부 (#767)
+        let dup_total = r#"<?xml version="1.0" encoding="UTF-8"?><LawSearch><totalCnt>1</totalCnt><totalCnt>2</totalCnt><law><법령일련번호>1</법령일련번호><법령ID>000001</법령ID></law></LawSearch>"#;
+        assert!(parse_list_page(dup_total.as_bytes(), law_spec).is_err());
+
+        // 4) 한 항목 안에서 같은 필드가 다른 값으로 두 번 나오면 거부 (#767)
+        let dup_field = r#"<?xml version="1.0" encoding="UTF-8"?><LawSearch><totalCnt>1</totalCnt><law><법령일련번호>1</법령일련번호><법령일련번호>2</법령일련번호><법령ID>000001</법령ID></law></LawSearch>"#;
+        let err = parse_list_page(dup_field.as_bytes(), law_spec).unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "{err}");
+
+        // 5) 일련번호가 빈 항목을 조용히 버리지 않는다 (#767)
+        let empty_serial = r#"<?xml version="1.0" encoding="UTF-8"?><LawSearch><totalCnt>1</totalCnt><law><법령ID>000001</법령ID><법령명한글>가법</법령명한글></law></LawSearch>"#;
+        let err = parse_list_page(empty_serial.as_bytes(), law_spec).unwrap_err();
+        assert!(err.to_string().contains("without serial"), "{err}");
+    }
+
+    #[test]
+    fn body_identity_uses_primary_value_only() {
+        let law_spec = find_target("law").unwrap();
+        let item = |serial: &str, kind: &str, eff: &str| CatalogItem {
+            serial: serial.to_string(),
+            body_id: None,
+            law_id: "001234".to_string(),
+            name: "시험법".to_string(),
+            kind: kind.to_string(),
+            eff: eff.to_string(),
+            source: None,
+            detail_link: None,
+            org_name: None,
+            org_code: None,
+            evt_kind: None,
+            evt_kind_code: None,
+        };
+
+        // 주 일련번호가 틀려도 뒤에 맞는 값이 섞이면 통과하던 경계 (#767)
+        let mixed_serial = r#"<?xml version="1.0" encoding="UTF-8"?><법령><기본정보><법령일련번호>999999</법령일련번호><법령일련번호>253527</법령일련번호><법령ID>001234</법령ID><법종구분>법률</법종구분><시행일자>20260101</시행일자></기본정보><조문><조문단위><조문번호>1</조문번호><조문내용>제1조 목적</조문내용></조문단위></조문></법령>"#;
+        assert!(
+            !matches!(
+                validate_body_xml(mixed_serial.as_bytes(), law_spec, &item("253527", "법률", "20260101"), "253527", true),
+                XmlVerdict::Valid
+            ),
+            "주 일련번호가 다르면 뒤에 맞는 값이 있어도 거부해야 함"
+        );
+
+        // 종류가 틀려도 다른 종류 값이 섞이면 통과하던 경계 (#767)
+        let mixed_kind = r#"<?xml version="1.0" encoding="UTF-8"?><법령><기본정보><법령일련번호>253527</법령일련번호><법령ID>001234</법령ID><법종구분>대통령령</법종구분><법종구분>법률</법종구분><시행일자>20260101</시행일자></기본정보><조문><조문단위><조문번호>1</조문번호><조문내용>제1조 목적</조문내용></조문단위></조문></법령>"#;
+        assert!(
+            !matches!(
+                validate_body_xml(mixed_kind.as_bytes(), law_spec, &item("253527", "법률", "20260101"), "253527", true),
+                XmlVerdict::Valid
+            ),
+            "주 종류 값이 다르면 뒤에 맞는 값이 있어도 거부해야 함"
+        );
+
+        // 날짜도 첫 값만 대조한다 (#767)
+        let mixed_date = r#"<?xml version="1.0" encoding="UTF-8"?><법령><기본정보><법령일련번호>253527</법령일련번호><법령ID>001234</법령ID><법종구분>법률</법종구분><시행일자>20250101</시행일자><시행일자>20260101</시행일자></기본정보><조문><조문단위><조문번호>1</조문번호><조문내용>제1조 목적</조문내용></조문단위></조문></법령>"#;
+        assert!(
+            !matches!(
+                validate_body_xml(mixed_date.as_bytes(), law_spec, &item("253527", "법률", "20260101"), "253527", true),
+                XmlVerdict::Valid
+            ),
+            "첫 시행일자가 다르면 거부해야 함"
+        );
+    }
+
+    #[test]
+    fn validate_xml_rejects_unescape_errors_and_duplicate_attributes() {
+        // 미정의 엔티티를 버리면 손상 본문이 통과한다 (#767)
+        let bad_entity = r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><판례정보일련번호>7001</판례정보일련번호><판례내용>손상 &undefined; 본문입니다 충분히 깁니다</판례내용></PrecService>"#;
+        assert!(
+            matches!(validate_xml(bad_entity.as_bytes()), XmlVerdict::Invalid(_)),
+            "미정의 엔티티는 Invalid 여야 함"
+        );
+
+        let bad_attr_entity = r#"<?xml version="1.0" encoding="UTF-8"?><PrecService id="&undefined;"><판례정보일련번호>7001</판례정보일련번호><판례내용>본문 텍스트가 충분히 깁니다</판례내용></PrecService>"#;
+        assert!(
+            matches!(validate_xml(bad_attr_entity.as_bytes()), XmlVerdict::Invalid(_)),
+            "속성 값의 미정의 엔티티도 Invalid 여야 함"
+        );
+
+        let dup_attr = r#"<?xml version="1.0" encoding="UTF-8"?><PrecService id="1" id="2"><판례정보일련번호>7001</판례정보일련번호><판례내용>본문 텍스트가 충분히 깁니다</판례내용></PrecService>"#;
+        assert!(
+            matches!(validate_xml(dup_attr.as_bytes()), XmlVerdict::Invalid(_)),
+            "중복 속성은 Invalid 여야 함"
+        );
+    }
+
+    #[test]
+    fn deep_body_message_text_is_not_an_error() {
+        let prec_spec = find_target("prec").unwrap();
+        let item = CatalogItem {
+            serial: "7001".to_string(),
+            body_id: None,
+            law_id: "7001".to_string(),
+            name: String::new(),
+            kind: String::new(),
+            eff: String::new(),
+            source: None,
+            detail_link: None,
+            org_name: None,
+            org_code: None,
+            evt_kind: None,
+            evt_kind_code: None,
+        };
+
+        // 본문 안의 <msg>인증…</msg> 같은 정상 텍스트를 오류로 오판하지 않는다 (#767)
+        let normal = r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><판례정보일련번호>7001</판례정보일련번호><판례내용><문단><하위><msg>인증 정보를 확인했습니다</msg></하위></문단></판례내용></PrecService>"#;
+        assert_eq!(
+            validate_body_xml(normal.as_bytes(), prec_spec, &item, "7001", false),
+            XmlVerdict::Valid
+        );
+
+        // 깊은 곳이라도 인증 실패를 확실히 가리키는 말은 오류로 잡는다 (#767)
+        let deep_error = r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><판례정보일련번호>7001</판례정보일련번호><판례내용><문단><하위><msg>사용자 정보 검증에 실패하였습니다</msg></하위></문단></판례내용></PrecService>"#;
+        assert!(
+            matches!(validate_xml(deep_error.as_bytes()), XmlVerdict::ApiError(_)),
+            "깊은 곳의 인증 실패는 ApiError 여야 함"
+        );
+    }
+
+    #[test]
+    fn redaction_covers_bracket_encoded_json_and_userinfo_forms() {
+        for raw in [
+            "[OC=secret_value_1]",
+            "OC%3Dsecret_value_2&type=XML",
+            r#"{"OC":"secret_value_3"}"#,
+            "OC: secret_value_4",
+            "line1\nOC=secret_value_5\ntarget=law",
+            "https://user:pw_secret@example.test/DRF/lawSearch.do",
+        ] {
+            let red = redact_oc(raw);
+            for leaked in [
+                "secret_value_1",
+                "secret_value_2",
+                "secret_value_3",
+                "secret_value_4",
+                "secret_value_5",
+                "pw_secret",
+            ] {
+                assert!(!red.contains(leaked), "'{raw}' redacted to '{red}' still leaks {leaked}");
+            }
+        }
+    }
+
+    #[test]
+    fn detail_link_is_redacted_when_parsed() {
+        let spec = find_target("ntsCgmExpc").unwrap();
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?><CgmExpc><totalCnt>1</totalCnt><cgmExpc><법령해석일련번호>2001</법령해석일련번호><안건명>C</안건명><안건번호>질의-1</안건번호><법령해석상세링크>https://taxlaw.nts.go.kr/qt/USEQTA002P.do?OC=list_secret&amp;ntstDcmId=010000000000053861</법령해석상세링크></cgmExpc></CgmExpc>"#;
+        let (_, items) = parse_list_page(xml.as_bytes(), spec).unwrap();
+        let link = items[0].detail_link.as_deref().unwrap_or_default();
+        assert!(!link.contains("list_secret"), "detail_link leaked OC: {link}");
+        assert!(link.contains("ntstDcmId=010000000000053861"));
+    }
+
+    #[test]
     fn rejects_multiple_xml_roots_and_path_traversal_serials() {
         // 1) 다중 루트 요소 및 루트 외 텍스트는 Invalid 로 거부되어야 함 (#635)
         let two_roots = br#"<?xml version="1.0" encoding="UTF-8"?><LawSearch><totalCnt>1</totalCnt></LawSearch><Extra><x>1</x></Extra>"#;
@@ -1293,7 +1589,7 @@ mod tests {
         assert!(!is_safe_serial("a/b"));
         assert!(!is_safe_serial(r"a\b"));
         assert!(is_safe_serial("253527_20270101"));
-        assert!(safe_body_path(Path::new("/tmp/body"), "../escape").is_err());
+        assert!(safe_body_path(std::path::Path::new("/tmp/body"), "../escape").is_err());
 
         let law_spec = find_target("law").unwrap();
         let traversal_list = r#"<?xml version="1.0" encoding="UTF-8"?><LawSearch><totalCnt>1</totalCnt><law><법령일련번호>../escape</법령일련번호><법령ID>001234</법령ID><법령명한글>시험법</법령명한글></law></LawSearch>"#;

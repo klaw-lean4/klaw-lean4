@@ -6,12 +6,14 @@
 //!   klaw-fetch-nts scrape 613735
 //!   klaw-fetch-nts scrape-cgm 010000000000053861
 
+mod fsutil;
 mod nts;
 mod rate;
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use chrono::Local;
 use clap::{Parser, Subcommand};
+use fsutil::{is_safe_serial, safe_body_path};
 use nts::{
     extract_dcm_id, is_valid_nts_xml, load_prec_evt_map_from_list_dir, make_nts_client,
     scrape_cgm_expc_one, scrape_prec_one, write_xml_atomic, CgmMeta, EvtInfo, NtsEndpointConfig,
@@ -99,6 +101,11 @@ fn log_line(msg: &str) {
     println!("{} {msg}", Local::now().format("%H:%M:%S"));
 }
 
+/// catalog 의 serial 을 staging 하위 파일 경로로 조립한다. `../../evil` 같은 값은 거부한다 (#767).
+fn staging_xml_path(staging: &Path, serial: &str) -> Result<PathBuf> {
+    safe_body_path(staging, serial)
+}
+
 #[derive(Clone)]
 struct CgmTargetItem {
     serial: String,
@@ -163,7 +170,13 @@ fn load_cgm_items(
         }) else {
             continue;
         };
-        let dst = staging.join(format!("{serial}.xml"));
+        if !is_safe_serial(&serial) {
+            return Err(anyhow!(
+                "unsafe serial '{serial}' in {}; refusing to write outside the staging directory",
+                catalog.display()
+            ));
+        }
+        let dst = staging_xml_path(staging, &serial)?;
         if is_valid_nts_xml(&dst, "CgmExpcService") {
             continue;
         }
@@ -218,9 +231,12 @@ async fn main() -> Result<()> {
                 serials
             };
             let limiter = RateLimiter::new(rps);
+            let mut ok_cnt = 0usize;
+            let mut failed = 0usize;
             for s in list {
                 match scrape_prec_one(&client, &cfg, &s, None, &limiter).await {
                     Ok(rec) => {
+                        ok_cnt += 1;
                         println!(
                             "== serial {} {} | content {} | gist {} | refs {}",
                             s,
@@ -232,10 +248,13 @@ async fn main() -> Result<()> {
                         let t: String = rec.title.chars().take(80).collect();
                         println!("   title: {t}");
                     }
-                    Err(e) => println!("== serial {s} ERROR {e}"),
+                    Err(e) => {
+                        failed += 1;
+                        eprintln!("== serial {s} ERROR {e}");
+                    }
                 }
             }
-            Ok(())
+            finish_scrape(ok_cnt, failed)
         }
         Cmd::ScrapeCgm {
             dcm_ids,
@@ -254,9 +273,12 @@ async fn main() -> Result<()> {
                 org_name,
                 ..Default::default()
             };
+            let mut ok_cnt = 0usize;
+            let mut failed = 0usize;
             for dcm_id in list {
                 match scrape_cgm_expc_one(&client, &cfg, &dcm_id, &dcm_id, &meta, &limiter).await {
                     Ok(rec) => {
+                        ok_cnt += 1;
                         println!(
                             "== dcm_id {} {} | reply {} | reason {} | gist {}",
                             dcm_id,
@@ -268,10 +290,13 @@ async fn main() -> Result<()> {
                         let t: String = rec.title.chars().take(80).collect();
                         println!("   title: {t}");
                     }
-                    Err(e) => println!("== dcm_id {dcm_id} ERROR {e}"),
+                    Err(e) => {
+                        failed += 1;
+                        eprintln!("== dcm_id {dcm_id} ERROR {e}");
+                    }
                 }
             }
-            Ok(())
+            finish_scrape(ok_cnt, failed)
         }
         Cmd::Batch {
             catalog,
@@ -340,7 +365,13 @@ async fn main() -> Result<()> {
                     }) else {
                         continue;
                     };
-                    let out = staging.join(format!("{s}.xml"));
+                    if !is_safe_serial(&s) {
+                        return Err(anyhow!(
+                            "unsafe serial '{s}' in {}; refusing to write outside the staging directory",
+                            catalog.display()
+                        ));
+                    }
+                    let out = staging_xml_path(&staging, &s)?;
                     if is_valid_nts_xml(&out, "PrecService") {
                         continue;
                     }
@@ -558,6 +589,15 @@ async fn main() -> Result<()> {
     }
 }
 
+/// 단건 수집 실패를 성공 종료(0)로 보고하지 않는다 (#767).
+fn finish_scrape(ok: usize, failed: usize) -> Result<()> {
+    log_line(&format!("DONE ok={ok} failed={failed}"));
+    if failed > 0 {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 fn finalize_batch_done(done_path: &Path, stopped: bool, failed: usize) -> Result<std::result::Result<(), i32>> {
     if stopped {
         return Ok(Err(2));
@@ -670,7 +710,10 @@ async fn run_prec_one_with_retry(
                     if rec.xml.is_empty() {
                         return ("EMPTY".into(), "missing xml".into());
                     }
-                    let out_path = staging.join(format!("{serial}.xml"));
+                    let out_path = match staging_xml_path(staging, serial) {
+                        Ok(p) => p,
+                        Err(e) => return ("WRITE_ERR".into(), e.to_string()),
+                    };
                     if let Err(e) = write_xml_atomic(&out_path, &rec.xml) {
                         return ("WRITE_ERR".into(), e.to_string().chars().take(200).collect());
                     }
@@ -729,7 +772,10 @@ async fn run_cgm_one_with_retry(
                     if rec.xml.is_empty() {
                         return ("EMPTY".into(), "missing xml".into());
                     }
-                    let out_path = staging.join(format!("{serial}.xml"));
+                    let out_path = match staging_xml_path(staging, serial) {
+                        Ok(p) => p,
+                        Err(e) => return ("WRITE_ERR".into(), e.to_string()),
+                    };
                     if let Err(e) = write_xml_atomic(&out_path, &rec.xml) {
                         return ("WRITE_ERR".into(), e.to_string().chars().take(200).collect());
                     }
