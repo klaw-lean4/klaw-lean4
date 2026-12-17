@@ -264,8 +264,9 @@ impl PgClient {
             }
         };
 
-        let collect_deadline =
-            deadline.map(|limit| limit.checked_add(COLLECT_GRACE).unwrap_or(limit));
+        // 자식이 종료한 시점 기준으로 짧은 수집 유예만 둔다. 손자 프로세스가
+        // 파이프를 붙잡고 있어도 남은 전체 타임아웃(또는 무기한)까지 끌지 않는다.
+        let collect_deadline = Instant::now().checked_add(COLLECT_GRACE);
         let mut read_errors: Vec<String> = Vec::new();
         let stdout = collect_output(&stdout_rx, collect_deadline, "stdout", &mut read_errors);
         let stderr = collect_output(&stderr_rx, collect_deadline, "stderr", &mut read_errors);
@@ -387,18 +388,16 @@ struct PsqlOutput {
 ///   뒤에 덧붙여 원래 사유를 가리지 않는다.
 /// - 성공했는데 stdin 쓰기가 실패했으면 SQL 이 온전히 닿지 않았을 수
 ///   있어 오류다.
-/// - stdout/stderr 의 비UTF-8 바이트는 손실 변환하지 않고 오류로 드러낸다
-///   (실패 시에는 종료 사유에 그 사실만 덧붙인다).
+/// - stdout 의 비UTF-8 바이트는 손실 변환하지 않고 오류로 드러낸다.
+/// - 성공 종료 시 stderr 에 비UTF-8 바이트가 섞여 있더라도 stdout 결과는
+///   유지하고, 경고만 손실 변환해 드러낸다(실패 시에는 종료 사유에 바이트 수만 덧붙인다).
 fn interpret_psql_output(out: PsqlOutput) -> Result<(String, Option<String>)> {
     let stderr_len = out.stderr.len();
-    let stderr_text = String::from_utf8(out.stderr).ok();
-    let stderr_trimmed = stderr_text
-        .as_deref()
-        .map(str::trim)
-        .filter(|text| !text.is_empty());
+    let stderr_utf8 = std::str::from_utf8(&out.stderr).ok();
+    let stderr_trimmed = stderr_utf8.map(str::trim).filter(|text| !text.is_empty());
 
     if !out.success {
-        let reason = match (stderr_trimmed, &stderr_text) {
+        let reason = match (stderr_trimmed, stderr_utf8) {
             (Some(text), _) => text.to_string(),
             (None, Some(_)) => "(stderr 없음)".to_string(),
             (None, None) => format!("[stderr {stderr_len}바이트가 UTF-8이 아님]"),
@@ -431,15 +430,158 @@ fn interpret_psql_output(out: PsqlOutput) -> Result<(String, Option<String>)> {
             e.as_bytes().len()
         )
     })?;
-    if stderr_text.is_none() {
-        bail!("psql stderr가 UTF-8이 아닙니다 ({stderr_len}바이트)");
-    }
-    Ok((stdout, stderr_trimmed.map(str::to_string)))
+    let warning = match stderr_utf8 {
+        Some(_) => stderr_trimmed.map(str::to_string),
+        None => {
+            let lossy = String::from_utf8_lossy(&out.stderr);
+            let trimmed = lossy.trim();
+            if trimmed.is_empty() {
+                Some(format!("[stderr {stderr_len}바이트가 UTF-8이 아님]"))
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+    };
+    Ok((stdout, warning))
 }
 
-/// 감싸기 전에 말미 세미콜론을 걷어낸다.
+fn parse_dollar_quote_tag(b: &[u8], start: usize) -> Option<usize> {
+    if b.get(start) != Some(&b'$') {
+        return None;
+    }
+    let mut j = start + 1;
+    while j < b.len() {
+        match b[j] {
+            b'$' => return Some(j),
+            c if c.is_ascii_alphabetic()
+                || c == b'_'
+                || (j > start + 1 && c.is_ascii_digit()) =>
+            {
+                j += 1;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// 감싸기 전에 말미 세미콜론을 걷어낸다. 세미콜론 뒤에 공백이나
+/// 줄 주석(`-- …`), 블록 주석(`/* … */`)이 붙어 있어도 세미콜론까지
+/// 함께 걷어내 서브쿼리 감싸기 문법 오류를 막는다 (#740).
 fn strip_trailing_semicolon(sql: &str) -> &str {
-    sql.trim_end().trim_end_matches(';').trim_end()
+    let b = sql.as_bytes();
+    let len = b.len();
+    let mut i = 0;
+    let mut last_non_semi_end: Option<usize> = None;
+    let mut has_trailing_semi = false;
+
+    while i < len {
+        match b[i] {
+            b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c => {
+                i += 1;
+            }
+            b'-' if i + 1 < len && b[i + 1] == b'-' => {
+                i += 2;
+                while i < len && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < len && b[i + 1] == b'*' => {
+                i += 2;
+                let mut depth = 1usize;
+                while i < len && depth > 0 {
+                    if i + 1 < len && b[i] == b'/' && b[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if i + 1 < len && b[i] == b'*' && b[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b';' => {
+                has_trailing_semi = true;
+                i += 1;
+            }
+            b'\'' => {
+                let escaped_str = i > 0
+                    && matches!(b[i - 1], b'e' | b'E')
+                    && (i == 1 || !(b[i - 2].is_ascii_alphanumeric() || b[i - 2] == b'_'));
+                i += 1;
+                while i < len {
+                    if escaped_str && b[i] == b'\\' && i + 1 < len {
+                        let next_len = sql[i + 1..].chars().next().map_or(1, char::len_utf8);
+                        i += 1 + next_len;
+                    } else if b[i] == b'\'' {
+                        i += 1;
+                        if i < len && b[i] == b'\'' {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                        i += ch_len;
+                    }
+                }
+                last_non_semi_end = Some(i);
+                has_trailing_semi = false;
+            }
+            b'"' => {
+                i += 1;
+                while i < len {
+                    if b[i] == b'"' {
+                        i += 1;
+                        if i < len && b[i] == b'"' {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                        i += ch_len;
+                    }
+                }
+                last_non_semi_end = Some(i);
+                has_trailing_semi = false;
+            }
+            b'$' => {
+                if let Some(tag_end) = parse_dollar_quote_tag(b, i) {
+                    let tag = &b[i..=tag_end];
+                    i = tag_end + 1;
+                    while i < len {
+                        if b[i..].starts_with(tag) {
+                            i += tag.len();
+                            break;
+                        }
+                        let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                        i += ch_len;
+                    }
+                } else {
+                    i += 1;
+                }
+                last_non_semi_end = Some(i);
+                has_trailing_semi = false;
+            }
+            _ => {
+                let ch_len = sql[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+                last_non_semi_end = Some(i);
+                has_trailing_semi = false;
+            }
+        }
+    }
+
+    let Some(end) = last_non_semi_end else {
+        return "";
+    };
+    if has_trailing_semi {
+        sql[..end].trim_end()
+    } else {
+        sql.trim_end()
+    }
 }
 
 /// 질의를 `json_agg` 서브쿼리로 감싼다. 닫는 괄호 앞 개행이 있어 말미
@@ -587,7 +729,16 @@ mod tests {
         assert!(wrapped.contains("-- 말미 주석\n) AS t;"), "{wrapped}");
         let wrapped = wrap_query_json("SELECT 1;").unwrap();
         assert!(wrapped.contains("(\nSELECT 1\n) AS t;"), "{wrapped}");
+        // 세미콜론 뒤에 줄 주석이나 블록 주석이 붙어 있어도 세미콜론을 걷어낸다.
+        let wrapped = wrap_query_json("SELECT 1; -- 말미 주석").unwrap();
+        assert!(wrapped.contains("(\nSELECT 1\n) AS t;"), "{wrapped}");
+        let wrapped = wrap_query_json("SELECT 1;\n/* 블록 주석 */").unwrap();
+        assert!(wrapped.contains("(\nSELECT 1\n) AS t;"), "{wrapped}");
+        let wrapped = wrap_query_json("SELECT '--'; -- 주석").unwrap();
+        assert!(wrapped.contains("(\nSELECT '--'\n) AS t;"), "{wrapped}");
         assert!(wrap_query_json("  ; ").is_err());
+        assert!(wrap_query_json("  ; -- 주석만 있음").is_err());
+        assert!(wrap_query_json("  -- 주석만 있음").is_err());
         let wrapped = wrap_query_scalar("SELECT count(*) FROM t").unwrap();
         assert!(wrapped.contains(") AS t(klaw_scalar);"), "{wrapped}");
     }
@@ -681,14 +832,23 @@ mod tests {
     }
 
     #[test]
-    fn interpret_rejects_non_utf8_without_lossy_conversion() {
+    fn interpret_rejects_non_utf8_stdout_and_surfaces_lossy_stderr_on_success() {
         assert!(
             interpret_psql_output(output(true, Some(0), vec![0xff], Vec::new(), None)).is_err()
         );
-        assert!(
-            interpret_psql_output(output(true, Some(0), b"out".to_vec(), vec![0xff], None))
-                .is_err()
-        );
+        let (stdout, warning) = interpret_psql_output(output(
+            true,
+            Some(0),
+            b"out".to_vec(),
+            b"WARN: \xff".to_vec(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(stdout, "out");
+        let warning = warning.expect("비UTF-8 stderr 경고는 유지되어야 함");
+        assert!(warning.contains("WARN:"), "{warning}");
+        assert!(warning.contains('\u{fffd}'), "{warning}");
+
         let err = interpret_psql_output(output(false, Some(1), Vec::new(), vec![0xff], None))
             .unwrap_err()
             .to_string();
@@ -744,5 +904,36 @@ mod tests {
             .to_string();
         assert!(err.contains("시간 상한"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_exit_caps_pipe_collect_grace_when_grandchild_holds_pipe() {
+        // 자식은 곧장 끝나고 손자가 stdout/stderr 파이프를 4초 붙잡는 경우:
+        // 남은 전체 타임아웃(30초)이나 무기한까지 기다리지 않고 COLLECT_GRACE 안에 끝나야 한다.
+        let pg = PgClient::new("", "sh -c 'sleep 4 & echo ok'");
+        let started = Instant::now();
+        let err = pg
+            .run_psql_with_timeout("SELECT 1", true, Some(Duration::from_secs(30)))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("출력 수집 실패"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "자식 종료 뒤 유예 상한을 넘김: {:?}",
+            started.elapsed()
+        );
+
+        let started_no_timeout = Instant::now();
+        let err = pg
+            .run_psql_with_timeout("SELECT 1", true, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("출력 수집 실패"), "{err}");
+        assert!(
+            started_no_timeout.elapsed() < Duration::from_secs(3),
+            "타임아웃 끔 상태에서도 무기한 대기하면 안 됨: {:?}",
+            started_no_timeout.elapsed()
+        );
     }
 }

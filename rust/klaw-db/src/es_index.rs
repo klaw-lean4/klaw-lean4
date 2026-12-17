@@ -377,12 +377,17 @@ pub fn article_row_to_es_doc(row: &Value, sync_seq: i64) -> Result<(String, Valu
     }
     let (paras, items) = extract_paras_and_items(&body)?;
     let mst = required_doc_str_field(row, "mst")?;
+    let law_id = required_doc_str_field(row, "law_id")?;
+    let kind = required_doc_str_field(row, "kind")?;
+    let level = required_doc_str_field(row, "level")?;
+    let law_name = required_doc_str_field(row, "law_name")?;
+    let effective = required_doc_str_field(row, "effective")?;
     let part = required_doc_str_field(row, "part")?;
     // keyword 필드 상한을 색인 전에 강제한다 (#695).
     check_keyword_field("mst", mst)?;
-    check_keyword_field("law_id", required_doc_str_field(row, "law_id")?)?;
-    check_keyword_field("kind", required_doc_str_field(row, "kind")?)?;
-    check_keyword_field("level", required_doc_str_field(row, "level")?)?;
+    check_keyword_field("law_id", law_id)?;
+    check_keyword_field("kind", kind)?;
+    check_keyword_field("level", level)?;
     check_keyword_field("part", part)?;
     check_keyword_field("jo_label", &jo_label)?;
     for item in &items {
@@ -392,19 +397,10 @@ pub fn article_row_to_es_doc(row: &Value, sync_seq: i64) -> Result<(String, Valu
     let valid_str = required_doc_str_field(row, "valid")?;
     let mut doc = serde_json::Map::new();
     doc.insert("mst".into(), json!(mst));
-    doc.insert(
-        "law_id".into(),
-        row.get("law_id").cloned().unwrap_or(json!("")),
-    );
-    doc.insert("kind".into(), row.get("kind").cloned().unwrap_or(json!("")));
-    doc.insert(
-        "level".into(),
-        row.get("level").cloned().unwrap_or(json!("")),
-    );
-    doc.insert(
-        "law_name".into(),
-        row.get("law_name").cloned().unwrap_or(json!("")),
-    );
+    doc.insert("law_id".into(), json!(law_id));
+    doc.insert("kind".into(), json!(kind));
+    doc.insert("level".into(), json!(level));
+    doc.insert("law_name".into(), json!(law_name));
     doc.insert("part".into(), json!(part));
     doc.insert("jo".into(), json!(jo));
     doc.insert("jo_br".into(), json!(jo_br));
@@ -412,10 +408,7 @@ pub fn article_row_to_es_doc(row: &Value, sync_seq: i64) -> Result<(String, Valu
     doc.insert("jo_label".into(), json!(jo_label));
     doc.insert("paras".into(), json!(paras));
     doc.insert("items".into(), json!(items));
-    doc.insert(
-        "effective".into(),
-        row.get("effective").cloned().unwrap_or(json!("")),
-    );
+    doc.insert("effective".into(), json!(effective));
     doc.insert("valid".into(), pg_daterange_to_es(valid_str)?);
     doc.insert("title".into(), json!(title));
     doc.insert("text".into(), json!(text));
@@ -1203,6 +1196,10 @@ mod tests {
             ("title", json!(3)),
             ("title", Value::Null),
             ("text", json!(["본문"])),
+            ("law_name", json!(123)),
+            ("law_name", Value::Null),
+            ("effective", json!(20250101)),
+            ("effective", Value::Null),
             ("valid", json!(20250101)),
             ("body", json!("{깨진 JSON")),
             ("body", json!([1, 2])),
@@ -1215,7 +1212,17 @@ mod tests {
                 "{field} 이상값을 통과시킴"
             );
         }
-        for field in ["jo", "jo_br", "ord", "title", "text", "body", "valid"] {
+        for field in [
+            "jo",
+            "jo_br",
+            "ord",
+            "title",
+            "text",
+            "law_name",
+            "effective",
+            "body",
+            "valid",
+        ] {
             let mut row = base_row();
             row.as_object_mut().unwrap().remove(field);
             assert!(

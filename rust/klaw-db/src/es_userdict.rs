@@ -88,7 +88,9 @@ fn level_allowed(allowed_levels: Option<&HashSet<String>>, kind: &str) -> bool {
         None => true,
         Some(allowed) => {
             let target = normalize_level(kind);
-            !target.is_empty() && allowed.iter().any(|a| normalize_level(a) == target)
+            !target.is_empty()
+                && (allowed.contains(&target)
+                    || allowed.iter().any(|a| normalize_level(a) == target))
         }
     }
 }
@@ -198,14 +200,11 @@ fn collect_xml_files(dir: &Path, exclude_list_dir: bool) -> Result<Vec<PathBuf>,
     let mut visited: HashSet<PathBuf> = HashSet::new();
     let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
     while let Some(current) = stack.pop() {
-        // 링크 순환으로 무한히 도는 것을 막는다.
+        // 링크 순환으로 무한히 돌거나 DAG 중복 경로를 이중 계수하는 것을 막는다.
         let canonical = fs::canonicalize(&current)
             .map_err(|e| format!("XML 디렉터리를 확인하지 못함: {}: {e}", current.display()))?;
         if !visited.insert(canonical) {
-            return Err(format!(
-                "XML 디렉터리가 순환하거나 중복됨: {}",
-                current.display()
-            ));
+            continue;
         }
         let rd = fs::read_dir(&current)
             .map_err(|e| format!("XML 디렉터리를 읽지 못함: {}: {e}", current.display()))?;
@@ -388,6 +387,27 @@ fn write_file_atomic(out: &Path, body: &str) -> std::io::Result<()> {
     result
 }
 
+/// 옵션 값을 꺼낸다. 값이 없거나 다음 토큰이 다른 옵션이면, 그 옵션을 값으로
+/// 흡수하지 않고 오류를 낸다 (#740).
+fn option_value(args: &[String], i: usize, opt: &str) -> Result<String, String> {
+    match args.get(i + 1) {
+        None => Err(format!("{opt} 값이 필요합니다")),
+        Some(v) if v.starts_with("--") => {
+            Err(format!("{opt} 값이 다음 옵션을 흡수할 수 없습니다: {v}"))
+        }
+        Some(v) => Ok(v.clone()),
+    }
+}
+
+/// 같은 옵션을 두 번 주면 뒤의 값이 앞의 값을 조용히 덮지 않도록 거부한다 (#740).
+fn claim_option(seen: &mut Vec<&'static str>, opt: &'static str) -> Result<(), String> {
+    if seen.contains(&opt) {
+        return Err(format!("{opt} 옵션이 중복됐습니다"));
+    }
+    seen.push(opt);
+    Ok(())
+}
+
 pub fn run(args: &[String]) -> i32 {
     let mut raw: Option<PathBuf> = None;
     let mut kinds = "law".to_string();
@@ -395,46 +415,59 @@ pub fn run(args: &[String]) -> i32 {
     let mut no_xml = false;
     let mut limit = 0usize;
     let mut out: Option<PathBuf> = None;
+    let mut seen: Vec<&'static str> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--raw" if i + 1 < args.len() => {
-                raw = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--kinds" if i + 1 < args.len() => {
-                kinds = args[i + 1].clone();
-                i += 2;
-            }
-            "--levels" if i + 1 < args.len() => {
-                levels = args[i + 1].clone();
-                i += 2;
-            }
-            "--no-xml" => {
-                no_xml = true;
-                i += 1;
-            }
-            "--limit" if i + 1 < args.len() => {
-                match super::parse_positive_usize("--limit", &args[i + 1]) {
-                    Ok(v) => limit = v,
-                    Err(e) => {
-                        eprintln!("es-userdict: {e}");
-                        return 2;
-                    }
-                }
-                i += 2;
-            }
-            "--out" if i + 1 < args.len() => {
-                out = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
             "-h" | "--help" => {
                 eprintln!("usage: klaw-db es-userdict --raw DIR --out FILE [--kinds law] [--levels ...] [--no-xml] [--limit N]");
                 return 0;
             }
+            "--no-xml" => {
+                if let Err(e) = claim_option(&mut seen, "--no-xml") {
+                    eprintln!("es-userdict: {e}");
+                    return 2;
+                }
+                no_xml = true;
+                i += 1;
+            }
             other => {
-                eprintln!("es-userdict: 알 수 없는 인자: {other}");
-                return 2;
+                let opt: &'static str = match other {
+                    "--raw" => "--raw",
+                    "--kinds" => "--kinds",
+                    "--levels" => "--levels",
+                    "--limit" => "--limit",
+                    "--out" => "--out",
+                    _ => {
+                        eprintln!("es-userdict: 알 수 없는 인자: {other}");
+                        return 2;
+                    }
+                };
+                if let Err(e) = claim_option(&mut seen, opt) {
+                    eprintln!("es-userdict: {e}");
+                    return 2;
+                }
+                let value = match option_value(args, i, opt) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("es-userdict: {e}");
+                        return 2;
+                    }
+                };
+                match opt {
+                    "--raw" => raw = Some(PathBuf::from(value)),
+                    "--kinds" => kinds = value,
+                    "--levels" => levels = value,
+                    "--limit" => match super::parse_positive_usize("--limit", &value) {
+                        Ok(v) => limit = v,
+                        Err(e) => {
+                            eprintln!("es-userdict: {e}");
+                            return 2;
+                        }
+                    },
+                    _ => out = Some(PathBuf::from(value)),
+                }
+                i += 2;
             }
         }
     }
@@ -988,6 +1021,68 @@ mod tests {
             out_s.clone(),
         ]);
         assert_ne!(rc, 0, "요청한 kind 의 입력이 없으면 오류로 보고해야 함");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn run_rejects_duplicate_and_absorbed_options() {
+        let tmp = test_dir("dup_and_absorb_opts");
+        let raw_s = tmp.to_string_lossy().into_owned();
+        let out_s = tmp.join("out.txt").to_string_lossy().into_owned();
+
+        // 중복 옵션 거부
+        let rc_dup = run(&[
+            "--raw".into(),
+            raw_s.clone(),
+            "--raw".into(),
+            raw_s.clone(),
+            "--out".into(),
+            out_s.clone(),
+        ]);
+        assert_eq!(rc_dup, 2);
+
+        let rc_dup_flag = run(&[
+            "--raw".into(),
+            raw_s.clone(),
+            "--no-xml".into(),
+            "--no-xml".into(),
+            "--out".into(),
+            out_s.clone(),
+        ]);
+        assert_eq!(rc_dup_flag, 2);
+
+        // 값 자리에 다음 옵션이 오면 흡수하지 않고 거부
+        let rc_absorb = run(&["--raw".into(), "--out".into(), out_s.clone()]);
+        assert_eq!(rc_absorb, 2);
+
+        let rc_missing_val = run(&["--raw".into(), raw_s, "--out".into()]);
+        assert_eq!(rc_missing_val, 2);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_xml_files_skips_dag_duplicate_and_cycle_symlinks() {
+        let tmp = test_dir("symlink_dag");
+        let real_sub = tmp.join("real");
+        fs::create_dir_all(&real_sub).unwrap();
+        fs::write(
+            real_sub.join("1.xml"),
+            law_xml("개인정보보호법", "법률", "제1조(목적) 이 법은 목적을 정한다."),
+        )
+        .unwrap();
+        // 같은 디렉터리를 가리키는 링크(DAG)와 상위 디렉터리를 가리키는 순환 링크
+        std::os::unix::fs::symlink(&real_sub, tmp.join("alias")).unwrap();
+        std::os::unix::fs::symlink(&tmp, real_sub.join("loop_back")).unwrap();
+
+        let (terms, stats) = extract_terms_from_xml_dir(&tmp, None, 0).unwrap();
+        assert_eq!(
+            stats.files_attempted, 1,
+            "DAG 중복·순환 링크를 건너뛰어 파일을 한 번만 읽어야 함"
+        );
+        assert_eq!(stats.files_failed, 0);
+        assert!(terms.contains("개인정보보호법"), "{terms:?}");
         let _ = fs::remove_dir_all(&tmp);
     }
 }
