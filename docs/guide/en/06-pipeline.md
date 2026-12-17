@@ -4,8 +4,8 @@ order: 6
 lang: en
 title: A Tour of the Pipeline
 summary: The pipeline from raw law.go.kr XML through Lean verification, including all-source XML audits, full snapshot builds, and targeted slices.
-updated: 2026-12-16
-basis_commit: 55930bd8ac31
+updated: 2026-12-18
+basis_commit: 2794f58cc2bb
 sources:
   - rust/klaw-build/src/main.rs
   - rust/klaw-emit/src/lib.rs
