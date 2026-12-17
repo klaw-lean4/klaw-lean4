@@ -501,6 +501,25 @@ pub fn try_flock_exclusive(file: &fs::File) -> bool {
     unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) == 0 }
 }
 
+/// 파일 잠금을 얻을 때까지 기다린다. 잠금은 `file` 을 닫을 때 풀린다.
+///
+/// 읽고 고쳐 쓰는 상태 파일을 여러 프로세스가 동시에 건드릴 때 쓴다. 잠금 없이
+/// 각자 읽은 사본을 쓰면 한쪽 갱신이 통째로 유실된다 (#805 리뷰).
+#[cfg(unix)]
+pub fn flock_exclusive(file: &fs::File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    const LOCK_EX: i32 = 2;
+    loop {
+        if unsafe { flock(file.as_raw_fd(), LOCK_EX) } == 0 {
+            return Ok(());
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
 #[cfg(unix)]
 pub fn page_size() -> u64 {
     // _SC_PAGESIZE = 30 on Linux

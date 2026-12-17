@@ -15,7 +15,8 @@ if [ "${1:-}" = "--uninstall" ]; then
   systemctl --user disable --now klaw-health.timer klaw-janitor.timer klaw-ir-report.timer klaw-status-check.timer klaw-status-daily.timer 2>/dev/null || true
   # 실행 중인 oneshot 은 바이너리를 지우기 전에 멈춘다. 정리·게시 도중에 지우면 자식 호출이
   # 실패하며 부분 완료로 끝난다(#805).
-  systemctl --user stop klaw-unit-failure@*.service 2>/dev/null || true
+  # 따옴표로 감싸 현재 디렉터리의 같은 이름 파일에 글롭이 풀리지 않게 한다(#805 리뷰).
+  systemctl --user stop 'klaw-unit-failure@*.service' 2>/dev/null || true
   systemctl --user stop klaw-health.service klaw-boot-report.service klaw-ir-report.service \
     klaw-janitor.service klaw-status-check.service klaw-status-daily.service 2>/dev/null || true
   rm -f "$UNITS"/klaw-ir-report.{service,timer} "$BIN/klaw-ir-report" "$BIN/klaw-tools" "$UNITS"/klaw-janitor.{service,timer} "$UNITS"/klaw-status-check.{service,timer} "$UNITS"/klaw-status-daily.{service,timer} \
@@ -118,18 +119,38 @@ systemctl --user enable klaw-rc.service
 systemctl --user enable klaw-boot-report.service
 # 설정이 비어 있으면 일부러 뜨지 않는 유닛이 있다(대상 없는 psi-guard, Discord 설정 없는 현황판).
 # set -e 로 설치가 중간에 멈추지 않게 하고, 무엇을 채워야 하는지 말한다.
-if ! systemctl --user enable --now klaw-psi-guard.service; then
-  echo "주의: klaw-psi-guard.service 가 뜨지 않았습니다. $CFG/psi-guard.env 의 PSI_ARGS(멈출 빌드·유닛)를 채운 뒤:"
-  echo "      systemctl --user restart klaw-psi-guard.service"
-fi
-if ! systemctl --user enable --now klaw-queue-board.service; then
-  echo "주의: klaw-queue-board.service 가 뜨지 않았습니다. Discord 설정(DISCORD_BOT_TOKEN·DCARD_DIR)을 확인하세요."
-fi
+# Type=simple 데몬은 enable --now 가 프로세스 시작 시점에 성공으로 돌아오므로, 대상이
+# 비어 곧바로 종료 코드 2 로 죽어도 성공으로 보인다. 잠시 뒤 살아 있는지 확인해
+# 안내 분기가 실제로 닿게 한다(#805 리뷰).
+start_daemon() {
+  unit="$1"; hint="$2"
+  if ! systemctl --user enable --now "$unit"; then
+    echo "주의: $unit 가 뜨지 않았습니다. $hint"
+    return
+  fi
+  sleep 1
+  if ! systemctl --user is-active --quiet "$unit"; then
+    echo "주의: $unit 가 떴다가 곧바로 끝났습니다. $hint"
+    echo "      systemctl --user status $unit"
+  fi
+}
+start_daemon klaw-psi-guard.service "$CFG/psi-guard.env 의 PSI_ARGS(멈출 빌드·유닛)를 채운 뒤 systemctl --user restart klaw-psi-guard.service"
+start_daemon klaw-queue-board.service "Discord 설정(DISCORD_BOT_TOKEN·DCARD_DIR)을 확인하세요."
 systemctl --user enable --now klaw-health.timer
 # 새 바이너리로 갈아 끼운다: 이미 돌고 있던 데몬은 enable --now 로는 다시 뜨지 않는다(#805).
-if systemctl --user try-restart klaw-psi-guard.service klaw-queue-board.service 2>/dev/null; then
-  echo "다시 띄움: klaw-psi-guard.service, klaw-queue-board.service (새 바이너리)"
-fi
+# try-restart 는 돌고 있지 않은 유닛에는 아무 일도 하지 않고 성공으로 끝나므로,
+# 실제로 다시 뜬 유닛과 실패·미기동을 구분해 말한다(#805 리뷰).
+for unit in klaw-psi-guard.service klaw-queue-board.service; do
+  if systemctl --user is-active --quiet "$unit"; then
+    if systemctl --user try-restart "$unit"; then
+      echo "다시 띄움: $unit (새 바이너리)"
+    else
+      echo "주의: $unit 를 다시 띄우지 못했습니다. systemctl --user status $unit" >&2
+    fi
+  else
+    echo "$unit 는 돌고 있지 않아 다시 띄우지 않았습니다(위 안내를 보세요)."
+  fi
+done
 if ! loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null | grep -qx yes; then
   echo "주의: linger 가 꺼져 있어 로그인 전에는 사용자 유닛이 뜨지 않습니다. 관리자가 한 번: sudo loginctl enable-linger $(id -un)"
 fi

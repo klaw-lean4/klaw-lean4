@@ -676,10 +676,16 @@ fn installer_restarts_daemons_and_stops_oneshots() {
     let ins = installer();
     // 새 바이너리를 설치하고 "설치 끝"을 봐도 옛 프로세스가 계속 돌면 안 된다.
     for n in ["klaw-psi-guard.service", "klaw-queue-board.service"] {
+        // 유닛 목록을 도는 for 문 + try-restart "$unit" 형태도 인정한다(#805 리뷰).
         let restarted = ins
             .install_part
             .lines()
-            .any(|l| (l.contains("try-restart") || l.contains("restart")) && l.contains(n));
+            .any(|l| (l.contains("try-restart") || l.contains("restart")) && l.contains(n))
+            || (ins.install_part.contains("try-restart \"$unit\"")
+                && ins
+                    .install_part
+                    .lines()
+                    .any(|l| l.contains("for unit in") && l.contains(n)));
         assert!(
             restarted,
             "install.sh 가 {n} 를 다시 띄우지 않는다 — 옛 프로세스가 계속 돈다 (#805-8)"
@@ -715,6 +721,21 @@ fn installer_restarts_daemons_and_stops_oneshots() {
     assert!(
         ins.install_part.contains("klaw-rc.service"),
         "install.sh 가 Remote Control 호스트의 설치 직후 상태를 말하지 않는다 (#805-8)"
+    );
+    // 글롭은 따옴표로 감싸 현재 디렉터리 파일에 풀리지 않아야 한다(#805 리뷰).
+    assert!(
+        ins.uninstall_part.contains("'klaw-unit-failure@*.service'"),
+        "--uninstall 의 글롭이 따옴표 없이 현재 디렉터리에 풀린다"
+    );
+    // Type=simple 데몬은 enable --now 성공 뒤 곧바로 죽을 수 있어 살아 있는지 확인해야 한다.
+    assert!(
+        ins.install_part.contains("is-active"),
+        "install.sh 가 데몬이 실제로 떠 있는지 확인하지 않아 안내 분기가 닿지 않는다"
+    );
+    // try-restart 실패를 삼키지 않고 말한다.
+    assert!(
+        ins.install_part.contains("다시 띄우지 못했습니다"),
+        "install.sh 가 try-restart 실패와 미기동을 구분하지 않는다"
     );
 }
 
@@ -845,6 +866,53 @@ fn psi_guard_release_from_config_releases_targets() {
 }
 
 #[test]
+fn psi_guard_release_with_broken_config_releases_read_targets() {
+    // 설정이 실행 중 깨져도 ExecStopPost 의 --release 는 읽힌 대상을 풀어야 한다.
+    // 다 읽지 못했으므로 종료 코드는 1 로 남긴다(#805 리뷰).
+    let fx = Fixture::new(
+        "release_broken",
+        "PSI_ARGS=--freeze \"app.slice/my build.service\" --frezze app.slice/build2.service",
+    );
+    fs::write(
+        fx.td.path().join("cg/app.slice/my build.service/cgroup.freeze"),
+        "1\n",
+    )
+    .unwrap();
+    let out = fx
+        .command()
+        .arg("--release")
+        .output()
+        .expect("run klaw-psi-guard --release with broken config");
+    assert_eq!(
+        fx.freeze_of("my build.service"),
+        "0",
+        "깨진 설정 때문에 읽힌 대상까지 풀지 못했다: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "설정을 다 읽지 못한 해제는 성공으로 끝나면 안 된다"
+    );
+
+    // 설정 파일이 지워졌어도 명령행 대상은 푼다.
+    let fx = Fixture::new("release_missing", "PSI_ARGS=");
+    fs::remove_file(fx.cfg()).unwrap();
+    fs::write(
+        fx.td.path().join("cg/app.slice/build2.service/cgroup.freeze"),
+        "1\n",
+    )
+    .unwrap();
+    let out = fx
+        .command()
+        .args(["--release", "--freeze", "app.slice/build2.service"])
+        .output()
+        .expect("run klaw-psi-guard --release with missing config");
+    assert_eq!(fx.freeze_of("build2.service"), "0");
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[test]
 fn psi_guard_pings_the_notify_socket() {
     let fx = Fixture::new("watchdog", "PSI_ARGS=--freeze app.slice/build2.service");
     let sock_path = fx.td.path().join("notify.sock");
@@ -953,4 +1021,35 @@ fn unit_failure_notifier_reports_what_it_knows() {
         .output()
         .expect("run klaw-unit-failure without args");
     assert_eq!(out.status.code(), Some(2), "유닛 이름이 없으면 2 로 거부해야 한다");
+}
+
+#[test]
+fn unit_failure_concurrent_units_keep_all_state() {
+    // 두 유닛이 동시에 실패해도 알림 시각이 서로를 덮어쓰지 않아야 한다(#805 리뷰).
+    let td = TempDir::new("notify_concurrent");
+    let home = td.path().join("home");
+    fs::create_dir_all(home.join(".config/klaw")).unwrap();
+    let bin = bin_path("klaw-unit-failure");
+    let units: Vec<String> = (0..8).map(|i| format!("klaw-test-{i}.service")).collect();
+    let mut children = Vec::new();
+    for u in &units {
+        let child = Command::new(&bin)
+            .arg(u)
+            .env("HOME", &home)
+            .env("KLAW_CMD_TIMEOUT_SEC", "4")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn klaw-unit-failure");
+        children.push(child);
+    }
+    for mut c in children {
+        let st = wait_bounded(&mut c, Duration::from_secs(20));
+        assert!(st.map(|s| s.success()).unwrap_or(false), "알림기가 실패했다");
+    }
+    let state = fs::read_to_string(home.join(".local/state/klaw/unit-failure.json"))
+        .expect("상태 파일이 없다");
+    for u in &units {
+        assert!(state.contains(u), "{u} 의 알림 시각이 유실됐다: {state}");
+    }
 }

@@ -1,5 +1,7 @@
 [Unit]
 Description=klaw: 상주 서비스와 Remote Control 점검, 내려간 것만 다시 띄움
+# 이상을 찾아 스스로 알리고 종료 코드 1 로 끝난 경우는 klaw-unit-failure 가 중복이라
+# 건너뛴다. 시간 초과·OOM 처럼 스스로 알리지 못하고 죽은 경우만 여기서 알린다(#805 리뷰).
 OnFailure=klaw-unit-failure@%n.service
 
 [Service]

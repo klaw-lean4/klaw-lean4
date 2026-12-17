@@ -10,8 +10,8 @@
 //! 그때도 표준 출력에는 매번 남긴다.
 
 use klaw_ops::{
-    home_dir, notify_discord, now_unix, one_line, parse_json, read_env_file, run_cmd, write_atomic,
-    JVal, RED,
+    flock_exclusive, home_dir, notify_discord, now_unix, one_line, parse_json, read_env_file,
+    run_cmd, write_atomic, JVal, RED,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -41,6 +41,47 @@ fn load_state() -> BTreeMap<String, JVal> {
         .and_then(|s| parse_json(&s))
         .and_then(|v| v.as_obj().cloned())
         .unwrap_or_default()
+}
+
+/// 상태 파일 옆 잠금 파일을 열고 배타 잠금을 얻는다. 돌려준 파일을 닫으면 풀린다.
+///
+/// 두 유닛이 동시에 실패하면 각자 읽은 상태 사본을 써서 한쪽 알림 시각이 유실되고,
+/// 유실된 쪽은 간격 제한 없이 다시 알린다. 확인·알림·기록을 한 구간으로 묶는다
+/// (#805 리뷰). 잠금을 얻지 못하면 그 사실을 알리고 잠금 없이 계속한다 — 알림 자체를
+/// 막는 것보다 중복 가능성이 낫다.
+fn lock_state() -> Option<fs::File> {
+    let path = state_path().with_extension("lock");
+    if let Some(parent) = path.parent() {
+        if let Err(e) = fs::create_dir_all(parent) {
+            eprintln!("klaw-unit-failure: 상태 폴더를 만들지 못했습니다: {e}");
+            return None;
+        }
+    }
+    match fs::OpenOptions::new().create(true).write(true).open(&path) {
+        Ok(f) => match flock_exclusive(&f) {
+            Ok(()) => Some(f),
+            Err(e) => {
+                eprintln!("klaw-unit-failure: 상태 파일 잠금을 얻지 못했습니다: {e}");
+                None
+            }
+        },
+        Err(e) => {
+            eprintln!("klaw-unit-failure: 상태 잠금 파일을 열지 못했습니다: {e}");
+            None
+        }
+    }
+}
+
+/// `klaw-health` 가 이상을 찾아 스스로 알리고 종료 코드 1 로 끝난 경우인가.
+///
+/// 그 경우 Discord 알림은 이미 나갔으므로 여기서 또 알리면 5분 타이머마다(간격
+/// 제한에 걸려 30분마다) 같은 내용이 겹친다. 반대로 시간 초과·OOM·신호처럼
+/// 스스로 알리지 못하고 죽은 경우는 여기서 알려야 하므로 제외하지 않는다
+/// (#805 리뷰).
+fn self_reported_health_failure(unit: &str, st: &BTreeMap<String, String>) -> bool {
+    unit == "klaw-health.service"
+        && st.get("Result").map(String::as_str) == Some("exit-code")
+        && st.get("ExecMainStatus").map(String::as_str) == Some("1")
 }
 
 fn load_config() -> BTreeMap<String, String> {
@@ -143,8 +184,10 @@ fn main() {
     };
 
     let mut lines: Vec<String> = vec![format!("유닛: {unit}")];
+    let mut self_reported = false;
     match unit_state(&unit) {
         Ok(st) => {
+            self_reported = self_reported_health_failure(&unit, &st);
             let get = |k: &str| st.get(k).cloned().unwrap_or_else(|| "?".to_string());
             lines.push(format!(
                 "결과: {} (종료 코드 {}, 재시작 {}회, 상태 {})",
@@ -164,7 +207,14 @@ fn main() {
     let title = format!("🔴 klaw 유닛 실패: {unit}");
     println!("{title}\n{}", lines.join("\n"));
 
+    if self_reported {
+        println!("(klaw-health 가 이미 스스로 알린 이상입니다 — Discord 알림은 건너뜁니다)");
+        return;
+    }
+
     let cfg = load_config();
+    // 확인·알림·기록 구간을 잠근다. 잠금은 이 함수가 끝날 때 파일이 닫히며 풀린다.
+    let _lock = lock_state();
     let now = now_unix() as i64;
     let mut st = load_state();
     let last = st.get(&unit).and_then(JVal::as_i64).unwrap_or(0);
@@ -186,5 +236,47 @@ fn main() {
         }
     } else {
         eprintln!("klaw-unit-failure: Discord 로 알리지 못했습니다(설정과 토큰을 보세요)");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(result: &str, status: &str) -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("Result".to_string(), result.to_string()),
+            ("ExecMainStatus".to_string(), status.to_string()),
+        ])
+    }
+
+    #[test]
+    fn health_self_reported_failure_is_not_notified_twice() {
+        // 이상을 찾아 스스로 알리고 1 로 끝난 경우만 겹친다.
+        assert!(self_reported_health_failure(
+            "klaw-health.service",
+            &state("exit-code", "1")
+        ));
+        // 스스로 알리지 못하고 죽은 경우(시간 초과·OOM·신호·다른 코드)는 알려야 한다.
+        assert!(!self_reported_health_failure(
+            "klaw-health.service",
+            &state("timeout", "1")
+        ));
+        assert!(!self_reported_health_failure(
+            "klaw-health.service",
+            &state("oom-kill", "1")
+        ));
+        assert!(!self_reported_health_failure(
+            "klaw-health.service",
+            &state("exit-code", "2")
+        ));
+        assert!(!self_reported_health_failure(
+            "klaw-janitor.service",
+            &state("exit-code", "1")
+        ));
+        assert!(!self_reported_health_failure(
+            "klaw-health.service",
+            &BTreeMap::new()
+        ));
     }
 }
