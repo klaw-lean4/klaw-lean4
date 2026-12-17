@@ -157,19 +157,52 @@ fn has_blocked_email(text: &str) -> bool {
     false
 }
 
+/// 실행 환경의 홈 폴더. 서버 고유 패턴 파일의 기본 위치를 정한다.
+///
+/// 단위 시험에서는 빈 경로를 돌려준다. 시험 결과가 시험을 돌리는 사람의 설정 파일에 따라
+/// 갈리지 않게 하기 위해서다 (#803). 패턴을 쓰는 시험은 `check_in` 에 홈이나 파일을 직접 넘긴다.
+fn env_home() -> PathBuf {
+    if cfg!(test) {
+        return PathBuf::new();
+    }
+    std::env::var("HOME").map(PathBuf::from).unwrap_or_default()
+}
+
+/// `KLAW_SENSITIVE_PATTERNS` 로 지정한 패턴 파일. 단위 시험에서는 읽지 않는다 (#803).
+fn env_patterns_path() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    match std::env::var("KLAW_SENSITIVE_PATTERNS") {
+        Ok(v) if !v.is_empty() => Some(PathBuf::from(v)),
+        _ => None,
+    }
+}
+
+/// 패턴 파일을 읽다 생긴 문제. `message` 는 훅이 차단 사유로 보여 주는 전체 문구이고
+/// (정규식 오류 문구에는 패턴 원문이 들어 있다), `loc` 은 파일 이름과 줄 번호만 담는다.
+struct PatternIssue {
+    loc: String,
+    message: String,
+}
+
 /// 서버 고유 패턴 목록을 읽는다 (#719).
 ///
 /// 설정하지 않은 기본 경로의 부재는 "미구성"으로 보되, 경로를 지정했거나 파일이 있는데
 /// 읽을 수 없으면, 또 정규식 한 줄이 깨졌으면 그 사실을 차단 사유로 돌려준다.
 fn local_patterns(explicit: Option<&Path>, home: &Path) -> (Vec<(String, Regex)>, Vec<String>) {
+    let (out, issues) = load_patterns(explicit, home);
+    (out, issues.into_iter().map(|i| i.message).collect())
+}
+
+/// 홈이 비어 있으면(단위 시험) 기본 경로를 보지 않는다. 상대 경로로 현재 폴더를 읽지 않기 위해서다.
+fn load_patterns(explicit: Option<&Path>, home: &Path) -> (Vec<(String, Regex)>, Vec<PatternIssue>) {
     let (path, configured) = match explicit {
         Some(p) => (p.to_path_buf(), true),
-        None => match std::env::var("KLAW_SENSITIVE_PATTERNS") {
-            Ok(v) if !v.is_empty() => (PathBuf::from(v), true),
-            _ => (
-                home.join(".config/klaw/sensitive-patterns.txt"),
-                false,
-            ),
+        None => match env_patterns_path() {
+            Some(p) => (p, true),
+            None if home.as_os_str().is_empty() => return (Vec::new(), Vec::new()),
+            None => (home.join(".config/klaw/sensitive-patterns.txt"), false),
         },
     };
     let fname = path
@@ -185,7 +218,10 @@ fn local_patterns(explicit: Option<&Path>, home: &Path) -> (Vec<(String, Regex)>
         Err(e) => {
             return (
                 Vec::new(),
-                vec![format!("서버 고유 패턴 목록({fname})을 읽을 수 없음 ({e})")],
+                vec![PatternIssue {
+                    loc: fname.clone(),
+                    message: format!("서버 고유 패턴 목록({fname})을 읽을 수 없음 ({e})"),
+                }],
             )
         }
     };
@@ -198,10 +234,10 @@ fn local_patterns(explicit: Option<&Path>, home: &Path) -> (Vec<(String, Regex)>
         }
         match Regex::new(&format!("(?i){line}")) {
             Ok(rx) => out.push((format!("서버 고유 글자({fname}:{})", idx + 1), rx)),
-            Err(e) => errs.push(format!(
-                "서버 고유 패턴 목록의 정규식 오류({fname}:{}, {e})",
-                idx + 1
-            )),
+            Err(e) => errs.push(PatternIssue {
+                loc: format!("{fname}:{}", idx + 1),
+                message: format!("서버 고유 패턴 목록의 정규식 오류({fname}:{}, {e})", idx + 1),
+            }),
         }
     }
     (out, errs)
@@ -598,10 +634,10 @@ fn collect_strings(v: &Value, out: &mut Vec<String>) {
 }
 
 pub fn check_texts(texts: &[String]) -> Vec<String> {
-    check_texts_with(texts, None)
+    check_texts_with(texts, &env_home(), None)
 }
 
-fn check_texts_with(texts: &[String], explicit_patterns: Option<&Path>) -> Vec<String> {
+fn check_texts_with(texts: &[String], home: &Path, explicit_patterns: Option<&Path>) -> Vec<String> {
     if texts.is_empty() {
         return Vec::new();
     }
@@ -622,8 +658,7 @@ fn check_texts_with(texts: &[String], explicit_patterns: Option<&Path>) -> Vec<S
     if texts.iter().any(|t| !t.is_empty() && has_blocked_email(t)) {
         hits.push("이메일 주소".to_string());
     }
-    let home = std::env::var("HOME").map(PathBuf::from).unwrap_or_default();
-    let (patterns, pattern_errs) = local_patterns(explicit_patterns, &home);
+    let (patterns, pattern_errs) = local_patterns(explicit_patterns, home);
     for err in pattern_errs {
         if !hits.contains(&err) {
             hits.push(err);
@@ -646,8 +681,7 @@ pub fn check_text(text: &str) -> Vec<String> {
 
 pub fn check(tool: &str, inp: &Value) -> Vec<String> {
     let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let home = std::env::var("HOME").map(PathBuf::from).unwrap_or_default();
-    check_in(tool, inp, &base, &home, None)
+    check_in(tool, inp, &base, &env_home(), None)
 }
 
 /// 기준 폴더·홈·패턴 파일을 직접 받는 검사 (#719 시험용).
@@ -671,7 +705,7 @@ pub fn check_in(
     } else {
         return Vec::new();
     };
-    let mut hits = check_texts_with(&texts, explicit_patterns);
+    let mut hits = check_texts_with(&texts, home, explicit_patterns);
     for h in extra_hits {
         if !hits.contains(&h) {
             hits.push(h);
@@ -681,6 +715,15 @@ pub fn check_in(
 }
 
 pub fn self_test() -> i32 {
+    // 자체 시험은 판정 규칙만 본다. 실행자의 서버 고유 패턴 파일은 `--check-patterns` 가 따로
+    // 검사하므로, 여기서는 빈 홈과 빈 패턴 파일로 격리한다 (#803).
+    let iso_home = std::env::temp_dir().join(format!("klaw-sg-selftest-{}", std::process::id()));
+    let _ = fs::create_dir_all(&iso_home);
+    let no_patterns = iso_home.join("empty-patterns.txt");
+    let _ = fs::write(&no_patterns, "");
+    let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let check = |tool: &str, inp: &Value| check_in(tool, inp, &base, &iso_home, Some(&no_patterns));
+
     let ghp = format!("gh issue comment 3 --body 'token ghp_{}'", "a".repeat(36));
     let cases: Vec<(&str, bool)> = vec![
         ("gh issue create --title t --body '빌드는 /data/workspace/x 에서'", true),
@@ -771,6 +814,7 @@ pub fn self_test() -> i32 {
         bad += 1;
         println!("FAIL: MCP github 도구 입력 키 미검사");
     }
+    let _ = fs::remove_dir_all(&iso_home);
 
     if bad == 0 {
         println!("self-test OK");
@@ -781,9 +825,33 @@ pub fn self_test() -> i32 {
     }
 }
 
+/// 실행자의 서버 고유 패턴 파일이 이 도구의 정규식(Rust `regex`)으로 모두 읽히는지 본다 (#803).
+///
+/// 파일이 없으면(미구성) 0, 모든 줄이 읽히면 0, 읽을 수 없거나 깨진 줄이 있으면 1.
+/// 깨진 줄이 있으면 훅이 공개 명령을 모두 막으므로, `scripts/check.sh` 는 이 결과를 경고로 보여 준다.
+/// 패턴 내용은 출력하지 않고 파일 이름과 줄 번호만 적는다.
+pub fn check_patterns() -> i32 {
+    check_patterns_in(None, &env_home(), &mut std::io::stdout())
+}
+
+fn check_patterns_in(explicit: Option<&Path>, home: &Path, out: &mut dyn std::io::Write) -> i32 {
+    let (patterns, issues) = load_patterns(explicit, home);
+    if issues.is_empty() {
+        let _ = writeln!(out, "서버 고유 패턴 {}줄을 읽었습니다", patterns.len());
+        return 0;
+    }
+    for i in &issues {
+        let _ = writeln!(out, "서버 고유 패턴 파일을 이 도구가 읽지 못함: {}", i.loc);
+    }
+    1
+}
+
 pub fn run(args: &[String]) -> i32 {
     if args.iter().any(|a| a == "--self-test") {
         return self_test();
+    }
+    if args.iter().any(|a| a == "--check-patterns") {
+        return check_patterns();
     }
     let mut input = String::new();
     if std::io::stdin().read_to_string(&mut input).is_err() {
@@ -1124,6 +1192,51 @@ mod tests {
             "sensitive -Fkey=val must be caught by content rule: {bad_hits:?}"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #803: 시험은 실제 홈의 서버 고유 패턴을 읽지 않고, check_in 은 넘겨받은 홈을 쓴다.
+    #[test]
+    fn home_patterns_follow_argument_803() {
+        let empty = PathBuf::new();
+        let (pats, issues) = load_patterns(None, &empty);
+        assert!(pats.is_empty() && issues.is_empty(), "빈 홈은 아무것도 읽지 않아야 함");
+
+        let home = temp_dir("803home");
+        fs::create_dir_all(home.join(".config/klaw")).unwrap();
+        fs::write(home.join(".config/klaw/sensitive-patterns.txt"), "# 주석\nzz-marker-803\n").unwrap();
+        let inp = serde_json::json!({ "command": "gh issue comment 1 --body 'zz-marker-803'" });
+        let hits = check_in("Bash", &inp, &home, &home, None);
+        assert!(
+            hits.iter().any(|h| h.contains("sensitive-patterns.txt:2")),
+            "넘겨받은 홈의 패턴으로 막아야 함: {hits:?}"
+        );
+        let clean = check_in("Bash", &inp, &home, &empty, None);
+        assert!(clean.is_empty(), "빈 홈에서는 서버 패턴이 없어야 함: {clean:?}");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// #803: --check-patterns 는 깨진 줄의 위치만 알리고 패턴 내용은 찍지 않는다.
+    #[test]
+    fn check_patterns_reports_location_only_803() {
+        let dir = temp_dir("803chk");
+        let ok = dir.join("ok.txt");
+        fs::write(&ok, "alpha\n\nbeta\n").unwrap();
+        let mut out = Vec::new();
+        assert_eq!(check_patterns_in(Some(&ok), &dir, &mut out), 0);
+        assert!(String::from_utf8(out).unwrap().contains("2줄"));
+
+        let bad = dir.join("bad.txt");
+        fs::write(&bad, "alpha\n(?<![x])secret-word-803@\n").unwrap();
+        let mut out = Vec::new();
+        assert_eq!(check_patterns_in(Some(&bad), &dir, &mut out), 1);
+        let msg = String::from_utf8(out).unwrap();
+        assert!(msg.contains("bad.txt:2"), "{msg}");
+        assert!(!msg.contains("secret-word-803"), "패턴 내용을 찍으면 안 됨: {msg}");
+
+        // 기본 경로에 파일이 없으면 미구성으로 보고 통과한다.
+        let mut out = Vec::new();
+        assert_eq!(check_patterns_in(None, &dir, &mut out), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 }

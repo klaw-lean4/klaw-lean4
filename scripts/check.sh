@@ -110,6 +110,8 @@ if command -v cargo >/dev/null 2>&1; then
   cargo test --manifest-path ops/remote/Cargo.toml -j "$check_jobs" || record_failure "Rust 원격 워커(klaw-remote) 단위 시험"
   bash ops/server/tests/test_copilot_runner.sh || record_failure "copilot-runner 셸 회귀 시험"
   rust/target/release/klaw-tools sensitive-guard --self-test || record_failure "klaw-tools sensitive-guard 자체 시험"
+  # 서버 고유 패턴 파일의 문법은 환경 설정이라 실패로 세지 않고 경고만 한다 (#803).
+  rust/target/release/klaw-tools sensitive-guard --check-patterns || echo "경고: 서버 고유 패턴 파일에 이 도구(Rust regex)가 읽지 못하는 줄이 있습니다 (#803)"
   rust/target/release/klaw-tools skill-check || record_failure "klaw-tools skill-check"
   sent_in="$tmp_root/sentences_in.jsonl"
   sent_out="$tmp_root/sentences.jsonl"
