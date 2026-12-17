@@ -75,6 +75,15 @@ pub fn gl<'a>(d: &'a Value, k: &str) -> R<Vec<&'a str>> {
     }
 }
 
+/// `d.get(k, [])` 목록 (없으면 빈 목록, 있는데 목록이 아니면 오류)
+pub fn ga<'a>(d: &'a Value, k: &str) -> R<&'a [Value]> {
+    match d.get(k) {
+        None => Ok(&[]),
+        Some(Value::Array(a)) => Ok(a),
+        Some(v) => Err(format!("TypeError: '{k}' expected list, got {v}")),
+    }
+}
+
 /// `d.get(k, [])` 를 값 그대로
 pub fn gv_list(d: &Value, k: &str) -> Value {
     d.get(k).cloned().unwrap_or(Value::Array(vec![]))

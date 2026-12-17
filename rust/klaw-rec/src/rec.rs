@@ -148,10 +148,9 @@ pub fn extract_ord_deleg_law(l: &Value) -> R<Vec<(String, i64, i64, Value)>> {
     let rx = ord_deleg_rx();
     let lid = py_str(req(l, "id")?);
     let mut out = Vec::new();
-    let Some(arts) = l.get("articles").and_then(|v| v.as_array()) else {
-        return Ok(out);
-    };
-    for art in arts {
+    // `articles` 가 없거나 빈 목록인 법령은 뽑을 조문이 없는 정상 입력이지만,
+    // 있는데 목록이 아니면 모양 오류라 빈 결과로 접지 않는다 (#774).
+    for art in ga(l, "articles")? {
         if truthy(art.get("deleted")) || truthy(art.get("future")) {
             continue;
         }
@@ -165,42 +164,38 @@ pub fn extract_ord_deleg_law(l: &Value) -> R<Vec<(String, i64, i64, Value)>> {
                 json!({"law": lid, "law_name": name, "level": lv, "art": code, "para": 0, "snippet": ord_snippet(t0)}),
             ));
         }
-        if let Some(paras) = art.get("paras").and_then(|v| v.as_array()) {
-            for p in paras {
-                if truthy(p.get("deleted")) {
-                    continue;
-                }
-                let mut hit: Option<&str> = None;
-                let pt = gs_or(p, "text")?;
-                if rx.is_match(pt).unwrap_or(false) {
-                    hit = Some(pt);
-                } else if let Some(items) = p.get("items").and_then(|v| v.as_array()) {
-                    'outer: for it in items {
-                        let itt = gs_or(it, "text")?;
-                        if rx.is_match(itt).unwrap_or(false) {
-                            hit = Some(itt);
+        for p in ga(art, "paras")? {
+            if truthy(p.get("deleted")) {
+                continue;
+            }
+            let mut hit: Option<&str> = None;
+            let pt = gs_or(p, "text")?;
+            if rx.is_match(pt).unwrap_or(false) {
+                hit = Some(pt);
+            } else {
+                'outer: for it in ga(p, "items")? {
+                    let itt = gs_or(it, "text")?;
+                    if rx.is_match(itt).unwrap_or(false) {
+                        hit = Some(itt);
+                        break 'outer;
+                    }
+                    for sub in ga(it, "subs")? {
+                        let st = gs_or(sub, "text")?;
+                        if rx.is_match(st).unwrap_or(false) {
+                            hit = Some(st);
                             break 'outer;
-                        }
-                        if let Some(subs) = it.get("subs").and_then(|v| v.as_array()) {
-                            for sub in subs {
-                                let st = gs_or(sub, "text")?;
-                                if rx.is_match(st).unwrap_or(false) {
-                                    hit = Some(st);
-                                    break 'outer;
-                                }
-                            }
                         }
                     }
                 }
-                if let Some(h) = hit {
-                    let pno = gi(p, "no")?;
-                    out.push((
-                        lid.clone(),
-                        code,
-                        pno,
-                        json!({"law": lid, "law_name": name, "level": lv, "art": code, "para": pno, "snippet": ord_snippet(h)}),
-                    ));
-                }
+            }
+            if let Some(h) = hit {
+                let pno = gi(p, "no")?;
+                out.push((
+                    lid.clone(),
+                    code,
+                    pno,
+                    json!({"law": lid, "law_name": name, "level": lv, "art": code, "para": pno, "snippet": ord_snippet(h)}),
+                ));
             }
         }
     }
@@ -1659,6 +1654,34 @@ mod tests {
             *a
         }).collect();
         assert_eq!(arts, vec![2000, 3000, 4000, 5000]);
+    }
+
+    #[test]
+    fn ord_deleg_rejects_non_list_articles_and_nested_lists() {
+        // #774: 목록이 아닌 `articles` 를 빈 결과로 접으면 위임 문구가 보고 없이 사라진다.
+        for bad in [
+            json!({"id": "000001", "name": "시험법", "kind": "법률", "articles": "not_a_list"}),
+            json!({"id": "000001", "name": "시험법", "kind": "법률", "articles": null}),
+            json!({"id": "000001", "name": "시험법", "kind": "법률",
+                   "articles": [{"code": 1000, "text": "", "paras": "not_a_list"}]}),
+            json!({"id": "000001", "name": "시험법", "kind": "법률",
+                   "articles": [{"code": 1000, "text": "",
+                                 "paras": [{"no": 1, "text": "", "items": "not_a_list"}]}]}),
+            json!({"id": "000001", "name": "시험법", "kind": "법률",
+                   "articles": [{"code": 1000, "text": "",
+                                 "paras": [{"no": 1, "text": "",
+                                            "items": [{"text": "", "subs": "not_a_list"}]}]}]}),
+        ] {
+            let err = extract_ord_deleg_law(&bad).unwrap_err();
+            assert!(err.contains("expected list"), "모양 오류가 오류로 나와야 함: {err}");
+        }
+        // `articles` 가 없거나 빈 목록인 법령은 뽑을 조문이 없는 정상 입력이다.
+        for ok in [
+            json!({"id": "000001", "name": "시험법", "kind": "법률"}),
+            json!({"id": "000001", "name": "시험법", "kind": "법률", "articles": []}),
+        ] {
+            assert!(extract_ord_deleg_law(&ok).unwrap().is_empty());
+        }
     }
 
     #[test]
