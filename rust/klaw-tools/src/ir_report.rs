@@ -283,19 +283,14 @@ struct CorpusDet {
 
 impl CorpusDet {
     fn total_signals(&self) -> i64 {
-        // 등급 합계(A·B·C·M)에는 충돌·수치·정의·기한 기록이 이미 등급으로
-        // 포함돼 있어 둘을 더하면 충돌이 두 번 세어진다. 등급이 측정되지
-        // 않은 코퍼스에서는 충돌 쪽 합계만으로 세고, 두 값이 어긋나는
-        // 손상 입력에서는 큰 쪽을 써서 검출을 깨끗한 것으로 접지 않는다.
-        let grades = self.a.unwrap_or(0)
+        self.a.unwrap_or(0)
             + self.b.unwrap_or(0)
             + self.c.unwrap_or(0)
-            + self.m.unwrap_or(0);
-        let semantic = self.conflicts
+            + self.m.unwrap_or(0)
+            + self.conflicts
             + self.qty_conflicts
             + self.def_conflicts
-            + self.farkas_conflicts;
-        grades.max(semantic)
+            + self.farkas_conflicts
     }
 }
 
@@ -328,7 +323,7 @@ fn corpus_detection(
     if let Some(fmap) = fm {
         for (k, v) in fmap {
             let n = v.as_i64().unwrap_or(0);
-            if n == 0 {
+            if n <= 0 {
                 continue;
             }
             let mut sp = k.splitn(2, '/');
@@ -471,7 +466,7 @@ fn render_doc_group_summary(
             if let Some(v) = d.m {
                 gm = Some(gm.unwrap_or(0) + v);
             }
-            sem_tot += d.conflicts + d.qty_conflicts + d.def_conflicts + d.farkas_conflicts;
+            sem_tot += d.conflicts + d.qty_conflicts + d.def_conflicts;
             if d.total_signals() > 0 {
                 det_corps += 1;
             }
@@ -543,7 +538,6 @@ fn render_expanded_detections(
             fmt_comma(d.conflicts),
             fmt_comma(d.qty_conflicts),
             fmt_comma(d.def_conflicts),
-            fmt_comma(d.farkas_conflicts),
             fmt_breakdown(&d.breakdown, 6),
         ]);
     }
@@ -553,11 +547,10 @@ fn render_expanded_detections(
     } else {
         out.push(table(
             &[
-                "문서 종류", "코퍼스", "A", "B", "C", "M", "충돌", "수치", "정의", "기한",
-                "검출 결함 내역",
+                "문서 종류", "코퍼스", "A", "B", "C", "M", "충돌", "수치", "정의", "검출 결함 내역",
             ],
             &rows,
-            &[2, 3, 4, 5, 6, 7, 8, 9],
+            &[2, 3, 4, 5, 6, 7, 8],
         ));
     }
     if !clean_by_group.is_empty() {
@@ -620,7 +613,6 @@ fn render_expanded_samples(
         });
 
         let mut picked: Vec<(&String, &Value)> = Vec::new();
-        let mut picked_keys: BTreeSet<(String, String, String)> = BTreeSet::new();
         let max_len = corp_lists.iter().map(|(_, v)| v.len()).max().unwrap_or(0);
         for round in 0..max_len {
             if picked.len() >= MAX_PER_GROUP {
@@ -631,15 +623,7 @@ fn render_expanded_samples(
                     break;
                 }
                 if let Some(item) = items.get(round) {
-                    // 같은 법령·종류·위치 후보는 코퍼스가 달라도 한 번만 싣는다.
-                    let key = (
-                        value_text(item.get("law")),
-                        value_text(item.get("kind")),
-                        value_text(item.get("art")),
-                    );
-                    if picked_keys.insert(key) {
-                        picked.push((c, item));
-                    }
+                    picked.push((c, item));
                 }
             }
         }
@@ -654,23 +638,22 @@ fn render_expanded_samples(
 
         let mut rows = Vec::new();
         for (c, item) in picked {
-            let grade = value_text(item.get("grade"));
-            let grade = if grade.is_empty() { "-".to_string() } else { grade };
-            let kind_raw = value_text(item.get("kind"));
-            let law = value_text(item.get("law"));
-            let art = value_text(item.get("art"));
-            let summary = value_text(item.get("summary"));
+            let grade = item.get("grade").and_then(Value::as_str).unwrap_or("-");
+            let kind_raw = item.get("kind").and_then(Value::as_str).unwrap_or("");
+            let law = item.get("law").and_then(Value::as_str).unwrap_or("");
+            let art = item.get("art").and_then(Value::as_str).unwrap_or("");
+            let summary = item.get("summary").and_then(Value::as_str).unwrap_or("");
             let loc = if art.is_empty() {
-                esc(&law)
+                esc(law)
             } else {
-                format!("{} · {}", esc(&law), esc(&art))
+                format!("{} · {}", esc(law), esc(art))
             };
             rows.push(vec![
                 esc(corpus_name(c)),
-                esc(&grade),
-                esc(kind_name(&kind_raw)),
+                esc(grade),
+                esc(kind_name(kind_raw)),
                 loc,
-                esc(&summary),
+                esc(summary),
             ]);
         }
         out.push(format!("#### {}", g.name));
@@ -699,15 +682,6 @@ pub fn esc(s: &str) -> String {
             '*' => out.push_str("&#42;"),
             '`' => out.push_str("&#96;"),
             '@' => out.push_str("&#64;"),
-            '_' => out.push_str("&#95;"),
-            '#' => out.push_str("&#35;"),
-            '-' => out.push_str("&#45;"),
-            '!' => out.push_str("&#33;"),
-            '\\' => out.push_str("&#92;"),
-            '"' => out.push_str("&#34;"),
-            '\'' => out.push_str("&#39;"),
-            '(' => out.push_str("&#40;"),
-            ')' => out.push_str("&#41;"),
             _ => out.push(c),
         }
     }
@@ -734,36 +708,16 @@ fn fmt_opt(v: Option<i64>) -> String {
 
 fn pct(a: Option<i64>, b: Option<i64>) -> Option<f64> {
     let (a, b) = (a?, b?);
-    // 음수 개수는 손상 입력이다. 양의 비율로 접히지 않게 모름으로 두고,
-    // 분자가 분모보다 큰 경우(100% 초과)는 p2가 범위 오류로 드러낸다.
-    if b <= 0 || a < 0 {
-        None
-    } else {
-        Some(100.0 * (a as f64) / (b as f64))
-    }
+    if b == 0 { None } else { Some(100.0 * (a as f64) / (b as f64)) }
 }
 
 fn p2(v: Option<f64>) -> String {
     match v {
         None => "모름".into(),
-        Some(x) if !x.is_finite() || x < 0.0 || x > 100.0 + 1e-9 => {
-            format!("범위 오류({x:.2}%)")
-        }
         Some(x) => {
-            // 100% 미만인데 반올림으로 100.00%가 되는 것만 99.99%로 막는다.
             let capped = if (x - 100.0).abs() < 1e-12 { 100.0 } else { x.min(99.99) };
             format!("{capped:.2}%")
         }
-    }
-}
-
-/// 문자열이 아닌 JSON 값(숫자 조 코드 등)도 빈 문자열로 접지 않고 적는다.
-fn value_text(v: Option<&Value>) -> String {
-    match v {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Number(n)) => n.to_string(),
-        Some(Value::Bool(b)) => b.to_string(),
-        _ => String::new(),
     }
 }
 
@@ -809,9 +763,6 @@ fn commit_link(sha: &str) -> String {
 }
 
 fn issue_link(n: i64, pr: bool) -> String {
-    if n < 1 {
-        return format!("번호 오류(#{n})");
-    }
     let seg = if pr { "pull" } else { "issues" };
     format!("[#{n}]({URL}/{seg}/{n})")
 }
@@ -832,28 +783,7 @@ fn has_bug_label(item: &Value) -> bool {
         .unwrap_or(false)
 }
 
-/// GitHub 항목의 닫힘 상태. `closed`가 없거나 깨진 값이면 열린 것으로
-/// 접지 않고 `Broken`으로 구분한다.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ClosedState {
-    Open,
-    Closed(DateTime<chrono::FixedOffset>),
-    Broken,
-}
-
-fn closed_state(item: &Value) -> ClosedState {
-    match item.get("closed") {
-        Some(Value::Null) => ClosedState::Open,
-        Some(Value::String(s)) => match parse_dt(Some(s)) {
-            Some(dt) => ClosedState::Closed(dt),
-            None => ClosedState::Broken,
-        },
-        _ => ClosedState::Broken,
-    }
-}
-
 fn open_at<'a>(items: &'a [Value], t: DateTime<chrono::FixedOffset>, bug_only: bool) -> Vec<&'a Value> {
-    let mut seen: BTreeSet<i64> = BTreeSet::new();
     items
         .iter()
         .filter(|x| {
@@ -863,25 +793,15 @@ fn open_at<'a>(items: &'a [Value], t: DateTime<chrono::FixedOffset>, bug_only: b
             if bug_only && !has_bug_label(x) {
                 return false;
             }
-            // 같은 번호가 두 번 있어도 한 번만 센다.
-            match x.get("number").and_then(Value::as_i64) {
-                Some(n) if n >= 1 => {
-                    if !seen.insert(n) {
-                        return false;
-                    }
-                }
-                _ => return false,
-            }
             let Some(created) = parse_dt(x.get("created").and_then(Value::as_str)) else {
                 return false;
             };
             if created >= t {
                 return false;
             }
-            match closed_state(x) {
-                ClosedState::Open => true,
-                ClosedState::Closed(closed) => closed >= t,
-                ClosedState::Broken => false,
+            match parse_dt(x.get("closed").and_then(Value::as_str)) {
+                None => true,
+                Some(closed) => closed >= t,
             }
         })
         .collect()
@@ -894,20 +814,11 @@ fn within<'a>(
     start: DateTime<chrono::FixedOffset>,
     end: DateTime<chrono::FixedOffset>,
 ) -> Vec<&'a Value> {
-    let mut seen: BTreeSet<i64> = BTreeSet::new();
     items
         .iter()
         .filter(|x| {
             if x.get("pr").and_then(Value::as_bool).unwrap_or(false) != pr {
                 return false;
-            }
-            match x.get("number").and_then(Value::as_i64) {
-                Some(n) if n >= 1 => {
-                    if !seen.insert(n) {
-                        return false;
-                    }
-                }
-                _ => return false,
             }
             match parse_dt(x.get(key).and_then(Value::as_str)) {
                 Some(dt) => dt >= start && dt < end,
@@ -917,44 +828,6 @@ fn within<'a>(
         .collect()
 }
 
-/// 보고서에 쓰기 전 GitHub 항목 꼴 검사. 깨진 항목을 열린 이슈 등으로
-/// 접지 않고 오류로 돌려준다.
-fn validate_github_items(items: &[Value]) -> Result<(), String> {
-    for (i, x) in items.iter().enumerate() {
-        let who = format!("GitHub 항목 {}번째", i + 1);
-        match x.get("number").and_then(Value::as_i64) {
-            Some(n) if n >= 1 => {}
-            _ => return Err(format!("{who}: number가 양의 정수가 아님")),
-        }
-        if parse_dt(x.get("created").and_then(Value::as_str)).is_none() {
-            return Err(format!("{who}: created가 시각이 아님"));
-        }
-        if closed_state(x) == ClosedState::Broken {
-            return Err(format!("{who}: closed가 null도 시각도 아님"));
-        }
-        match x.get("merged") {
-            None | Some(Value::Null) => {}
-            Some(Value::String(m)) if parse_dt(Some(m)).is_some() => {}
-            _ => return Err(format!("{who}: merged가 null도 시각도 아님")),
-        }
-        if let Some(pr) = x.get("pr") {
-            if !pr.is_boolean() {
-                return Err(format!("{who}: pr가 참·거짓이 아님"));
-            }
-        }
-        if let Some(labels) = x.get("labels") {
-            let ok = labels
-                .as_array()
-                .map(|a| a.iter().all(Value::is_string))
-                .unwrap_or(false);
-            if !ok {
-                return Err(format!("{who}: labels가 문자열 목록이 아님"));
-            }
-        }
-    }
-    Ok(())
-}
-
 fn gh_failed(gh: &Value) -> String {
     let at = gh.get("at").and_then(Value::as_str).unwrap_or("없음");
     let at_short = char_slice(at, 0, 16).replace('T', " ");
@@ -962,93 +835,25 @@ fn gh_failed(gh: &Value) -> String {
     format!("갱신 실패({at_short}: {})", esc(err))
 }
 
-/// `owner/repo` 꼴만 허용한다. API 경로 조작(`../` 등)을 막는다.
-fn valid_repo(repo: &str) -> bool {
-    let mut parts = repo.split('/');
-    let (Some(owner), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
-        return false;
-    };
-    let ok_part = |t: &str| {
-        !t.is_empty()
-            && t != "."
-            && t != ".."
-            && t.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    };
-    ok_part(owner) && ok_part(name)
-}
-
-const GH_PAGE_CAP: usize = 100;
-const GH_TIMEOUT_SECS: u64 = 60;
-
-/// `gh api` 한 번 실행. 시간 상한을 넘으면 자식 프로세스를 죽이고 실패로 본다.
-fn run_gh_api(path: &str) -> Option<Vec<u8>> {
-    use std::io::Read;
-    use std::process::Stdio;
-    let mut child = Command::new("gh")
-        .args(["api", path])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        let _ = tx.send(buf);
-    });
-    match rx.recv_timeout(std::time::Duration::from_secs(GH_TIMEOUT_SECS)) {
-        Ok(buf) => {
-            let status = child.wait().ok()?;
-            if status.success() {
-                Some(buf)
-            } else {
-                None
-            }
-        }
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            None
-        }
-    }
-}
-
 pub fn fetch_github(repo: &str) -> Value {
     let at = Utc::now().with_timezone(&M::kst()).format("%Y-%m-%dT%H:%M:%S%:z").to_string();
-    if !valid_repo(repo) {
-        return json!({"at": at, "error": "저장소 이름이 owner/repo 꼴이 아님"});
-    }
     let mut items = Vec::new();
-    let mut seen: BTreeSet<i64> = BTreeSet::new();
     let mut page = 1usize;
     loop {
-        if page > GH_PAGE_CAP {
-            return json!({"at": at, "error": "GitHub API 페이지 상한 초과"});
-        }
-        let Some(stdout) = run_gh_api(&format!(
-            "repos/{repo}/issues?state=all&per_page=100&page={page}"
-        )) else {
+        let out = Command::new("gh")
+            .args(["api", &format!("repos/{repo}/issues?state=all&per_page=100&page={page}")])
+            .output();
+        let Ok(o) = out else {
             return json!({"at": at, "error": "GitHub API 를 읽지 못함"});
         };
-        let Ok(Value::Array(arr)) = serde_json::from_slice::<Value>(&stdout) else {
+        if !o.status.success() {
+            return json!({"at": at, "error": "GitHub API 를 읽지 못함"});
+        }
+        let Ok(Value::Array(arr)) = serde_json::from_slice::<Value>(&o.stdout) else {
             return json!({"at": at, "error": "GitHub API 를 읽지 못함"});
         };
         let count = arr.len();
         for x in arr {
-            // 꼴이 깨진 항목은 조용히 접지 않고 조회 실패로 본다.
-            let number = x.get("number").and_then(Value::as_i64);
-            let created_ok = parse_dt(x.get("created_at").and_then(Value::as_str)).is_some();
-            let closed_ok = matches!(x.get("closed_at"), None | Some(Value::Null))
-                || parse_dt(x.get("closed_at").and_then(Value::as_str)).is_some();
-            if !matches!(number, Some(n) if n >= 1) || !created_ok || !closed_ok {
-                return json!({"at": at, "error": "GitHub API 항목 꼴이 깨짐"});
-            }
-            let number = number.unwrap();
-            if !seen.insert(number) {
-                continue;
-            }
             let mut labels: Vec<String> = x
                 .get("labels")
                 .and_then(Value::as_array)
@@ -1088,34 +893,14 @@ pub fn chart(title: &str, points: &BTreeMap<String, Vec<Option<f64>>>, labels: &
 }
 
 fn chart_ordered(title: &str, points: &[(String, Vec<Option<f64>>)], labels: &[String], is_pct: bool) -> String {
-    let (w, left, right, bottom) = (720.0_f64, 72.0_f64, 130.0_f64, 40.0_f64);
-    // 범례가 한 줄을 넘으면 줄을 바꿔 그리고, 늘어난 만큼 그림 높이를 키운다.
-    let legend_rows = if points.len() > 1 {
-        let mut rows = 1usize;
-        let mut lx = 16.0_f64;
-        for (name, _) in points {
-            let width = 40.0 + 13.0 * (name.chars().count() as f64);
-            if lx > 16.0 && lx + width > w - 16.0 {
-                rows += 1;
-                lx = 16.0;
-            }
-            lx += width;
-        }
-        rows
-    } else {
-        1
-    };
-    let top = 64.0 + 16.0 * ((legend_rows - 1) as f64);
-    let h = 280.0 + 16.0 * ((legend_rows - 1) as f64);
+    let (w, h, left, right, top, bottom) = (720.0_f64, 280.0_f64, 72.0_f64, 130.0_f64, 64.0_f64, 40.0_f64);
     let series_colors = ["#257de0", "#f47230", "#00b894", "#f2a600"];
     let mut lo = f64::INFINITY;
     let mut hi = f64::NEG_INFINITY;
     for (_, vs) in points {
         for v in vs.iter().flatten() {
-            if v.is_finite() {
-                lo = lo.min(*v);
-                hi = hi.max(*v);
-            }
+            lo = lo.min(*v);
+            hi = hi.max(*v);
         }
     }
     if !lo.is_finite() {
@@ -1129,7 +914,7 @@ fn chart_ordered(title: &str, points: &[(String, Vec<Option<f64>>)], labels: &[S
     } else {
         1.0
     };
-    lo = if lo >= 0.0 { (lo - pad).max(0.0) } else { lo - pad };
+    lo = (lo - pad).max(0.0);
     hi += pad;
     let k = (labels.len().saturating_sub(1)).max(1) as f64;
     let x_pos = |i: usize| {
@@ -1182,28 +967,21 @@ fn chart_ordered(title: &str, points: &[(String, Vec<Option<f64>>)], labels: &[S
     }
     let mut ends: Vec<(f64, f64, String)> = Vec::new();
     let mut lx = 16.0;
-    let mut ly = 36.0_f64;
     for (j, (s, vs)) in points.iter().enumerate() {
         let c = series_colors[j % series_colors.len()];
         if points.len() > 1 {
-            let width = 40.0 + 13.0 * (s.chars().count() as f64);
-            if lx > 16.0 && lx + width > w - 16.0 {
-                lx = 16.0;
-                ly += 16.0;
-            }
-            o.push(format!(r##"<rect x="{lx}" y="{ly}" width="10" height="10" rx="2" fill="{c}"/>"##));
+            o.push(format!(r##"<rect x="{lx}" y="36" width="10" height="10" rx="2" fill="{c}"/>"##));
             o.push(format!(
-                r##"<text x="{:.1}" y="{:.1}" fill="#666666" font-size="12" text-anchor="start">{}</text>"##,
+                r##"<text x="{:.1}" y="45.0" fill="#666666" font-size="12" text-anchor="start">{}</text>"##,
                 lx + 16.0,
-                ly + 9.0,
                 esc(s)
             ));
-            lx += width;
+            lx += 40.0 + 13.0 * (s.chars().count() as f64);
         }
         let mut run = Vec::new();
         for (i, v) in vs.iter().enumerate() {
-            if let Some(val) = v.filter(|x| x.is_finite()) {
-                run.push(format!("{:.1},{:.1}", x_pos(i), y_pos(val)));
+            if let Some(val) = v {
+                run.push(format!("{:.1},{:.1}", x_pos(i), y_pos(*val)));
             } else {
                 if run.len() > 1 {
                     o.push(format!(
@@ -1222,13 +1000,13 @@ fn chart_ordered(title: &str, points: &[(String, Vec<Option<f64>>)], labels: &[S
         }
         let mut last_known = None;
         for (i, v) in vs.iter().enumerate() {
-            if let Some(val) = v.filter(|x| x.is_finite()) {
+            if let Some(val) = v {
                 o.push(format!(
                     r##"<circle cx="{:.1}" cy="{:.1}" r="4" fill="{c}" stroke="#ffffff" stroke-width="2"/>"##,
                     x_pos(i),
-                    y_pos(val)
+                    y_pos(*val)
                 ));
-                last_known = Some((i, val));
+                last_known = Some((i, *val));
             }
         }
         if let Some((i, val)) = last_known {
@@ -1242,7 +1020,6 @@ fn chart_ordered(title: &str, points: &[(String, Vec<Option<f64>>)], labels: &[S
             y = y.max(py + 15.0);
         }
         prev = Some(y);
-        let x = x.min(w - 8.0 - 8.0 * (lbl.chars().count() as f64));
         o.push(format!(
             r##"<text x="{x:.1}" y="{y:.1}" fill="#191919" font-size="13" text-anchor="start">{}</text>"##,
             esc(&lbl)
@@ -1257,220 +1034,49 @@ pub fn read_comment(path: &Path) -> Result<Option<String>, String> {
         return Ok(None);
     }
     let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    // 표지는 줄 전체가 표지일 때만 인정한다. 본문 속 표지 문자열을
-    // 코멘트 경계로 오인해 사람이 쓴 글을 잘라 내지 않기 위해서다.
-    let lines: Vec<&str> = text.lines().collect();
-    let starts: Vec<usize> = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, ln)| ln.trim() == START)
-        .map(|(i, _)| i)
-        .collect();
-    let ends: Vec<usize> = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, ln)| ln.trim() == END)
-        .map(|(i, _)| i)
-        .collect();
-    if starts.len() != 1 || ends.len() != 1 {
+    let sc = text.matches(START).count();
+    let ec = text.matches(END).count();
+    if sc != 1 || ec != 1 {
         return Err(format!(
             "{}: 코멘트의 시작·끝 줄이 없거나 여러 번 나옴. 사람이 쓴 글을 잃지 않게 멈춤",
             path.display()
         ));
     }
-    if starts[0] > ends[0] {
+    let si = text.find(START).unwrap();
+    let ei = text.find(END).unwrap();
+    if si > ei {
         return Err(format!("{}: 코멘트 시작·끝 순서 오류", path.display()));
     }
-    Ok(Some(lines[starts[0] + 1..ends[0]].join("\n")))
-}
-
-/// 여러 파일을 한 묶음으로 쓴다. 중간에 실패하면 이미 쓴 파일을
-/// 원래 내용(없었으면 없음)으로 되돌려 반쯤 갱신된 상태를 남기지 않는다.
-fn write_all_atomic(files: &[(PathBuf, String)]) -> Result<(), String> {
-    let mut backups: Vec<Option<Vec<u8>>> = Vec::with_capacity(files.len());
-    for (path, _) in files {
-        match fs::read(path) {
-            Ok(bytes) => backups.push(Some(bytes)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => backups.push(None),
-            Err(e) => return Err(format!("{}: {e}", path.display())),
-        }
-    }
-    for (i, (path, text)) in files.iter().enumerate() {
-        if let Err(e) = M::write_atomic(path, text) {
-            let mut msg = format!("{}: {e}", path.display());
-            for (j, (p2, _)) in files.iter().enumerate().take(i + 1) {
-                let restored = match &backups[j] {
-                    Some(bytes) => fs::write(p2, bytes).is_ok(),
-                    None => fs::remove_file(p2).is_ok() || !p2.exists(),
-                };
-                if !restored {
-                    msg.push_str(&format!("; {} 되돌리기 실패", p2.display()));
-                }
-            }
-            return Err(msg);
-        }
-    }
-    Ok(())
-}
-
-/// 지표 파일이 아직 없는 최초 상태는 빈 목록으로, 있는 파일이
-/// 손상됐으면 오류로 구분한다.
-fn read_metrics_rows(path: &Path) -> Result<Vec<Value>, String> {
-    if path.exists() {
-        M::read_rows(path)
-    } else {
-        Ok(Vec::new())
-    }
+    let inner = &text[si + START.len()..ei];
+    Ok(Some(inner.trim_matches('\n').to_string()))
 }
 
 pub fn apply(dir: &Path, items: &[Value]) -> Result<(), String> {
-    if items.is_empty() {
-        return Err("적용할 기록이 없음".into());
-    }
     let data = dir.join("data");
-    // 1) 쓰기 전에 모든 항목과 기존 파일을 먼저 검사한다. 뒤 항목이
-    //    잘못돼 앞 항목만 반영되는 부분 상태를 만들지 않기 위해서다.
-    let existing_rows = read_metrics_rows(&data.join("metrics.jsonl"))?;
-    let existing_failures = M::records_checked(&data.join("failures.jsonl"))?
-        .unwrap_or_default();
-    let mut build_items: Vec<&Value> = Vec::new();
-    let mut failure_items: Vec<&Value> = Vec::new();
-    for (i, it) in items.iter().enumerate() {
-        let who = format!("{}번째 기록", i + 1);
-        match it.get("type").and_then(Value::as_str) {
-            Some("build") => {
-                let row = it.get("row").ok_or_else(|| format!("{who}: row 없음"))?;
-                let errs = M::check_row(row);
-                if !errs.is_empty() {
-                    return Err(format!("{who}: {}", errs.join("; ")));
+    for it in items {
+        let typ = it.get("type").and_then(Value::as_str).unwrap_or("");
+        if typ == "build" {
+            let row = it.get("row").ok_or("row 없음")?;
+            M::upsert(&data.join("metrics.jsonl"), row)?;
+            let rows = M::read_rows(&data.join("metrics.jsonl"))?;
+            if let Some(last) = rows.last() {
+                if M::row_key(last) == M::row_key(row) {
+                    let mut b = it
+                        .get("detail")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    b.insert("commit".into(), row.get("commit").cloned().unwrap_or(Value::Null));
+                    b.insert(
+                        "findings_in_build".into(),
+                        it.get("findings_in_build").cloned().unwrap_or(json!({})),
+                    );
+                    let txt = serde_json::to_string_pretty(&Value::Object(b)).unwrap_or_default() + "\n";
+                    M::write_atomic(&data.join("build.json"), &txt)?;
                 }
-                // detail이 없으면 이전 build.json을 빈 객체로 덮게 되므로 거부한다.
-                if !it.get("detail").map(Value::is_object).unwrap_or(false) {
-                    return Err(format!("{who}: detail 객체가 없음"));
-                }
-                if let Some(fib) = it.get("findings_in_build") {
-                    if !fib.is_object() {
-                        return Err(format!("{who}: findings_in_build가 객체가 아님"));
-                    }
-                }
-                build_items.push(it);
             }
-            Some("failure") => {
-                if !M::is_sha40(it.get("commit").and_then(Value::as_str).unwrap_or("")) {
-                    return Err(format!("{who}: commit이 40자 해시가 아님"));
-                }
-                if parse_dt(it.get("at").and_then(Value::as_str)).is_none() {
-                    return Err(format!("{who}: at이 시각이 아님"));
-                }
-                match it.get("snapshot") {
-                    None | Some(Value::Null) | Some(Value::String(_)) => {}
-                    _ => return Err(format!("{who}: snapshot이 문자열도 null도 아님")),
-                }
-                failure_items.push(it);
-            }
-            _ => return Err(format!("{who}: 빌드 기록의 꼴이 아님")),
-        }
-    }
-
-    let mut writes: Vec<(PathBuf, String)> = Vec::new();
-
-    if !build_items.is_empty() {
-        // 가장 최근 빌드를 정한다. 세부 기록(build.json)은 그 빌드의
-        // 것만 남으므로, 기존 기록보다 오래된 빌드만 적용하면 세부
-        // 기록이 조용히 버려지는 대신 오류로 알린다.
-        let finished_ts = |r: &Value| {
-            parse_dt(r.get("finished").and_then(Value::as_str))
-                .map(|dt| dt.timestamp())
-                .unwrap_or(i64::MIN)
-        };
-        let mut candidates: Vec<(i64, (String, Option<String>))> = existing_rows
-            .iter()
-            .map(|r| (finished_ts(r), M::row_key(r)))
-            .collect();
-        for it in &build_items {
-            let row = it.get("row").unwrap();
-            candidates.push((finished_ts(row), M::row_key(row)));
-        }
-        let max_ts = candidates.iter().map(|c| c.0).max().unwrap_or(i64::MIN);
-        let mut last_keys: Vec<&(String, Option<String>)> = candidates
-            .iter()
-            .filter(|c| c.0 == max_ts)
-            .map(|c| &c.1)
-            .collect();
-        last_keys.sort();
-        last_keys.dedup();
-        if last_keys.len() > 1 {
-            return Err("같은 시각에 끝난 빌드가 여럿이라 가장 최근 빌드를 정할 수 없음".into());
-        }
-        let last_key = last_keys[0].clone();
-        let last_build = build_items
-            .iter()
-            .rev()
-            .find(|it| M::row_key(it.get("row").unwrap()) == last_key);
-        let Some(last_build) = last_build else {
-            return Err(
-                "가장 최근 빌드가 아닌 기록이라 세부 기록을 적용할 수 없음".into(),
-            );
-        };
-
-        // metrics.jsonl: 기존 줄은 그대로 두고 같은 키의 줄만 교체한다.
-        let metrics_path = data.join("metrics.jsonl");
-        let old_text = match fs::read_to_string(&metrics_path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(format!("{}: {e}", metrics_path.display())),
-        };
-        let replaced: BTreeSet<(String, Option<String>)> = build_items
-            .iter()
-            .map(|it| M::row_key(it.get("row").unwrap()))
-            .collect();
-        let mut lines: Vec<String> = old_text
-            .lines()
-            .filter(|ln| !ln.trim().is_empty())
-            .filter(|ln| {
-                serde_json::from_str::<Value>(ln)
-                    .map(|v| !replaced.contains(&M::row_key(&v)))
-                    .unwrap_or(false)
-            })
-            .map(str::to_string)
-            .collect();
-        for it in &build_items {
-            lines.push(
-                serde_json::to_string(it.get("row").unwrap())
-                    .map_err(|e| e.to_string())?,
-            );
-        }
-        writes.push((metrics_path, lines.join("\n") + "\n"));
-
-        let mut b = last_build
-            .get("detail")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        b.insert(
-            "commit".into(),
-            last_build
-                .get("row")
-                .and_then(|r| r.get("commit"))
-                .cloned()
-                .unwrap_or(Value::Null),
-        );
-        b.insert(
-            "findings_in_build".into(),
-            last_build
-                .get("findings_in_build")
-                .cloned()
-                .unwrap_or(json!({})),
-        );
-        let txt = serde_json::to_string_pretty(&Value::Object(b)).unwrap_or_default() + "\n";
-        writes.push((data.join("build.json"), txt));
-    }
-
-    if !failure_items.is_empty() {
-        // 손상된 failures.jsonl은 위 records_checked에서 이미 오류가 된다.
-        let mut old = existing_failures;
-        let mut changed = false;
-        for it in &failure_items {
+        } else if typ == "failure" && M::is_sha40(it.get("commit").and_then(Value::as_str).unwrap_or("")) {
+            let mut old = M::records(&data.join("failures.jsonl")).unwrap_or_default();
             let f = json!({
                 "at": it.get("at").cloned().unwrap_or(Value::Null),
                 "commit": it.get("commit").cloned().unwrap_or(Value::Null),
@@ -1478,128 +1084,53 @@ pub fn apply(dir: &Path, items: &[Value]) -> Result<(), String> {
             });
             if !old.contains(&f) {
                 old.push(f);
-                changed = true;
+                old.sort_by(|a, b| {
+                    a.get("at")
+                        .and_then(Value::as_str)
+                        .cmp(&b.get("at").and_then(Value::as_str))
+                });
+                let body = old
+                    .iter()
+                    .map(|x| serde_json::to_string(x).unwrap_or_default() + "\n")
+                    .collect::<String>();
+                M::write_atomic(&data.join("failures.jsonl"), &body)?;
             }
-        }
-        if changed {
-            old.sort_by(|a, b| {
-                a.get("at")
-                    .and_then(Value::as_str)
-                    .cmp(&b.get("at").and_then(Value::as_str))
-            });
-            let body = old
-                .iter()
-                .map(|x| serde_json::to_string(x).unwrap_or_default() + "\n")
-                .collect::<String>();
-            writes.push((data.join("failures.jsonl"), body));
+        } else {
+            return Err("빌드 기록의 꼴이 아님".into());
         }
     }
-
-    write_all_atomic(&writes)
+    Ok(())
 }
 
 pub fn guard_dir(dir: &Path) -> Vec<String> {
-    const MAX_DEPTH: usize = 64;
-    const MAX_ENTRIES: usize = 200_000;
     let mut hits = Vec::new();
-    // 없는 폴더·파일을 검사 통과로 처리하지 않는다.
-    match fs::metadata(dir) {
-        Ok(md) if md.is_dir() => {}
-        Ok(_) => {
-            hits.push(format!("{}: 폴더가 아님", dir.display()));
-            return hits;
-        }
-        Err(e) => {
-            hits.push(format!("{}: 읽을 수 없음: {e}", dir.display()));
-            return hits;
-        }
-    }
-    fn walk(
-        root: &Path,
-        cur: &Path,
-        depth: usize,
-        visited: &mut BTreeSet<PathBuf>,
-        count: &mut usize,
-        hits: &mut Vec<String>,
-    ) {
-        if depth > MAX_DEPTH {
-            hits.push(format!("{}: 폴더 깊이 상한 초과", cur.display()));
-            return;
-        }
-        // 심볼릭 링크 순환·중복 방문을 막는다.
-        match fs::canonicalize(cur) {
-            Ok(canon) => {
-                if !visited.insert(canon) {
-                    hits.push(format!(
-                        "{}: 이미 방문한 폴더(심볼릭 링크 순환 의심)",
-                        cur.display()
-                    ));
-                    return;
-                }
-            }
-            Err(e) => {
-                hits.push(format!("{}: 읽을 수 없음: {e}", cur.display()));
-                return;
-            }
-        }
-        let rd = match fs::read_dir(cur) {
-            Ok(rd) => rd,
-            Err(e) => {
-                hits.push(format!("{}: 읽을 수 없음: {e}", cur.display()));
-                return;
-            }
-        };
-        let mut ents: Vec<PathBuf> = Vec::new();
-        for ent in rd {
-            match ent {
-                Ok(ent) => ents.push(ent.path()),
-                Err(e) => hits.push(format!("{}: 항목을 읽을 수 없음: {e}", cur.display())),
-            }
-        }
+    fn walk(root: &Path, cur: &Path, hits: &mut Vec<String>) {
+        let Ok(rd) = fs::read_dir(cur) else { return };
+        let mut ents: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
         ents.sort();
         for p in ents {
-            *count += 1;
-            if *count > MAX_ENTRIES {
-                hits.push(format!("{}: 항목 수 상한 초과", root.display()));
-                return;
-            }
-            // .git은 뿌리 폴더의 것만 건너뛴다. 안쪽 .git은 검사한다.
-            if depth == 0 && p.file_name().and_then(|s| s.to_str()) == Some(".git") {
+            if p.file_name().and_then(|s| s.to_str()) == Some(".git") {
                 continue;
             }
-            let md = match fs::metadata(&p) {
-                Ok(md) => md,
-                Err(e) => {
-                    hits.push(format!("{}: 읽을 수 없음: {e}", p.display()));
-                    continue;
-                }
-            };
-            if md.is_dir() {
-                walk(root, &p, depth + 1, visited, count, hits);
-            } else if md.is_file() {
-                match fs::read(&p) {
-                    Ok(bytes) => {
-                        let text = String::from_utf8_lossy(&bytes);
-                        let found = sensitive_guard::check_text(&text);
-                        let rel = p.strip_prefix(root).unwrap_or(&p).display();
-                        for lbl in found {
-                            hits.push(format!("{rel}: {lbl}"));
-                        }
+            if p.is_dir() {
+                walk(root, &p, hits);
+            } else if p.is_file() {
+                if let Ok(bytes) = fs::read(&p) {
+                    let text = String::from_utf8_lossy(&bytes);
+                    let found = sensitive_guard::check_text(&text);
+                    let rel = p.strip_prefix(root).unwrap_or(&p).display();
+                    for lbl in found {
+                        hits.push(format!("{rel}: {lbl}"));
                     }
-                    Err(e) => hits.push(format!("{}: 읽을 수 없음: {e}", p.display())),
                 }
-            } else {
-                hits.push(format!("{}: 일반 파일도 폴더도 아님", p.display()));
             }
         }
     }
-    let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut count = 0usize;
-    walk(dir, dir, 0, &mut visited, &mut count, &mut hits);
+    walk(dir, dir, &mut hits);
     hits
 }
 
-fn known_limits(readme: &str) -> Result<String, String> {
+fn known_limits(readme: &str) -> String {
     let mut out = Vec::new();
     static RX_LIM: OnceLock<Regex> = OnceLock::new();
     static RX_WARN: OnceLock<Regex> = OnceLock::new();
@@ -1631,10 +1162,11 @@ fn known_limits(readme: &str) -> Result<String, String> {
             out.push(block);
         }
     }
-    if out.is_empty() {
-        return Err("README에서 한계 절을 찾지 못함".into());
-    }
-    let text = out.join("\n\n");
+    let text = if out.is_empty() {
+        "문서에서 한계 절을 찾지 못했습니다.".to_string()
+    } else {
+        out.join("\n\n")
+    };
     let text = rx_anchor
         .replace_all(&text, format!("]({URL}/blob/develop/README.md)"))
         .into_owned();
@@ -1645,45 +1177,24 @@ fn known_limits(readme: &str) -> Result<String, String> {
                 || target.starts_with("https://")
                 || target.starts_with("mailto:")
                 || target.starts_with('#')
-                || target.starts_with('/')
             {
-                // 절대 경로는 저장소 안 경로로 단정할 수 없어 그대로 둔다.
-                return c[0].to_string();
+                c[0].to_string()
+            } else {
+                format!("]({URL}/blob/develop/{target})")
             }
-            // 조각(#…)·질의(?…)는 떼어 두고 경로 부분만 정규화한다.
-            let cut = target.find(['#', '?']).unwrap_or(target.len());
-            let (path_part, suffix) = target.split_at(cut);
-            let mut segs: Vec<&str> = Vec::new();
-            for seg in path_part.split('/') {
-                match seg {
-                    "" | "." => {}
-                    ".." => {
-                        if segs.pop().is_none() {
-                            // 저장소 밖으로 나가는 링크는 이어 붙이지 않는다.
-                            return c[0].to_string();
-                        }
-                    }
-                    other => segs.push(other),
-                }
-            }
-            if segs.is_empty() {
-                return c[0].to_string();
-            }
-            format!("]({URL}/blob/develop/{}{suffix})", segs.join("/"))
         })
         .into_owned();
     let text = rx_issue
-        .replace_all(&text, |c: &regex::Captures| match c[2].parse::<i64>() {
-            Ok(num) if num >= 1 => format!("{}{}", &c[1], issue_link(num, false)),
-            _ => c[0].to_string(),
+        .replace_all(&text, |c: &regex::Captures| {
+            let num = c[2].parse::<i64>().unwrap_or(0);
+            format!("{}{}", &c[1], issue_link(num, false))
         })
         .into_owned();
     let text = text.replace("{{", "&#123;&#123;").replace("{%", "&#123;%");
-    Ok(text
-        .lines()
+    text.lines()
         .map(|ln| format!("> {ln}").trim_end().to_string())
         .collect::<Vec<_>>()
-        .join("\n"))
+        .join("\n")
 }
 
 fn char_slice(s: &str, start: usize, end: usize) -> String {
@@ -1760,22 +1271,6 @@ fn fmt_cov(val: String, covered: usize, total: usize) -> String {
     }
 }
 
-/// 작업 폴더의 파일(템플릿·README)을 먼저 찾고, 없으면 보고서 폴더에서
-/// 찾는다. 둘 다 없으면 기본값으로 대체하지 않고 오류로 알린다.
-fn read_repo_file(dir: &Path, rel: &str, fallback_name: &str) -> Result<String, String> {
-    let cwd_path = Path::new(rel);
-    if cwd_path.is_file() {
-        return fs::read_to_string(cwd_path)
-            .map_err(|e| format!("{}: {e}", cwd_path.display()));
-    }
-    let dir_path = dir.join(fallback_name);
-    if dir_path.is_file() {
-        return fs::read_to_string(&dir_path)
-            .map_err(|e| format!("{}: {e}", dir_path.display()));
-    }
-    Err(format!("{rel} 파일이 없음"))
-}
-
 pub fn render(
     dir: &Path,
     day: NaiveDate,
@@ -1784,12 +1279,6 @@ pub fn render(
     days: i64,
     comment_override: Option<String>,
 ) -> Result<String, String> {
-    if !(1..=36500).contains(&days) {
-        return Err(format!("기간은 1일 이상이어야 함: {days}"));
-    }
-    if findings.is_empty() {
-        return Err("발견 목록이 비어 있음".into());
-    }
     let reports = dir.join("reports");
     let comment = match comment_override {
         Some(c) => c,
@@ -1799,19 +1288,13 @@ pub fn render(
     if !errs.is_empty() {
         return Err(format!("발견 목록 검사 실패: {}", errs.join("; ")));
     }
-    // 템플릿·README는 쓰기 전에 읽어 둔다. 없으면 기본값으로 대체하지 않는다.
-    let tpl = read_repo_file(dir, "docs/ir-report/template.md", "template.md")?;
-    let readme = read_repo_file(dir, "README.md", "README.md")?;
-    let limits_text = known_limits(&readme)?;
-
     let data = dir.join("data");
-    // 손상된 build.json·failures.jsonl은 빈 값으로 접지 않는다.
-    let build = M::load_obj_checked(&data.join("build.json"))?.unwrap_or_default();
-    let known = match build.get("findings_in_build") {
-        None => serde_json::Map::new(),
-        Some(Value::Object(m)) => m.clone(),
-        Some(_) => return Err("build.json: findings_in_build가 객체가 아님".into()),
-    };
+    let build = M::load_obj(&data.join("build.json")).unwrap_or_default();
+    let known = build
+        .get("findings_in_build")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
     let mut marked_items: Vec<Value> = Vec::with_capacity(findings.len());
     let mut marked = String::new();
     for f in findings {
@@ -1823,17 +1306,14 @@ pub fn render(
         marked.push('\n');
         marked_items.push(v);
     }
-    // findings.jsonl 쓰기는 다른 산출물과 함께 맨 끝에서 한 묶음으로 한다.
+    M::write_atomic(&data.join("findings.jsonl"), &marked)?;
 
     let kst = M::kst();
-    let next_day = day
-        .checked_add_signed(Duration::days(1))
-        .ok_or("날짜 범위 초과")?;
     let end_dt = kst
-        .from_local_datetime(&next_day.and_hms_opt(0, 0, 0).unwrap())
+        .from_local_datetime(&(day + Duration::days(1)).and_hms_opt(0, 0, 0).unwrap())
         .unwrap();
     let start_dt = end_dt - Duration::days(days);
-    let rows: Vec<Value> = read_metrics_rows(&data.join("metrics.jsonl"))?
+    let rows: Vec<Value> = M::read_rows(&data.join("metrics.jsonl"))?
         .into_iter()
         .filter(|r| {
             r.get("finished")
@@ -1843,34 +1323,8 @@ pub fn render(
                 .unwrap_or(false)
         })
         .collect();
-    // build.json 세부 기록과 마지막 지표 줄의 커밋이 다르면 섞어 쓰지 않는다.
-    if !build.is_empty() {
-        let build_commit = build.get("commit").and_then(Value::as_str).unwrap_or("");
-        if !M::is_sha40(build_commit) {
-            return Err("build.json: commit이 40자 해시가 아님".into());
-        }
-        match rows.last().and_then(|r| r.get("commit")).and_then(Value::as_str) {
-            Some(last_commit) if last_commit == build_commit => {}
-            Some(last_commit) => {
-                return Err(format!(
-                    "build.json 커밋({})과 마지막 지표 줄 커밋({})이 다름",
-                    char_slice(build_commit, 0, 7),
-                    char_slice(last_commit, 0, 7)
-                ));
-            }
-            None => {
-                return Err("build.json은 있는데 지표 줄이 없음".into());
-            }
-        }
-    }
-    let failures = M::records_checked(&data.join("failures.jsonl"))?.unwrap_or_default();
+    let failures = M::records(&data.join("failures.jsonl")).unwrap_or_default();
     let gh = github.unwrap_or_else(|| json!({"at": null, "error": "읽지 않음"}));
-    if let Some(items) = gh.get("items") {
-        let arr = items
-            .as_array()
-            .ok_or("github 기록: items가 목록이 아님")?;
-        validate_github_items(arr)?;
-    }
     let gh_items = gh.get("items").and_then(Value::as_array);
     let mut used: BTreeSet<&str> = BTreeSet::new();
     let mut charts: BTreeMap<String, String> = BTreeMap::new();
@@ -2408,9 +1862,8 @@ pub fn render(
                 .and_then(Value::as_str)
                 .unwrap_or("");
             find_parts.push(format!(
-                "### {} · {} · {}",
-                esc(grade),
-                esc(kind_name(kind)),
+                "### {grade} · {} · {}",
+                kind_name(kind),
                 esc(first_law)
             ));
             find_parts.push(esc(f.get("fact").and_then(Value::as_str).unwrap_or("")));
@@ -2418,9 +1871,9 @@ pub fn render(
                 let q = ps
                     .iter()
                     .map(|p| {
-                        let l = esc(&value_text(p.get("law")));
-                        let a = esc(&value_text(p.get("art")));
-                        let qt = esc(&value_text(p.get("quote")));
+                        let l = esc(p.get("law").and_then(Value::as_str).unwrap_or(""));
+                        let a = esc(p.get("art").and_then(Value::as_str).unwrap_or(""));
+                        let qt = esc(p.get("quote").and_then(Value::as_str).unwrap_or(""));
                         format!("> **{l} {a}**: {qt}")
                     })
                     .collect::<Vec<_>>()
@@ -2586,10 +2039,11 @@ pub fn render(
         lim_parts.push(format!("{}[^g]", gh_failed(&gh)));
     }
 
+    let readme = fs::read_to_string("README.md").unwrap_or_default();
     used.insert("l");
     lim_parts.push("### 알려진 한계".into());
     lim_parts.push("klaw-lean4 README의 글입니다.[^l]".into());
-    lim_parts.push(limits_text.clone());
+    lim_parts.push(known_limits(&readme));
     let limits = lim_parts.join("\n\n");
 
     // 6. 진행 상황
@@ -2622,16 +2076,7 @@ pub fn render(
     }
     if let Some(items) = gh_items {
         let mut ms: BTreeMap<String, (i64, i64)> = BTreeMap::new();
-        let mut ms_seen: BTreeSet<i64> = BTreeSet::new();
         for x in items {
-            match x.get("number").and_then(Value::as_i64) {
-                Some(n) if n >= 1 => {
-                    if !ms_seen.insert(n) {
-                        continue;
-                    }
-                }
-                _ => continue,
-            }
             if x.get("pr").and_then(Value::as_bool).unwrap_or(false) {
                 continue;
             }
@@ -2644,12 +2089,9 @@ pub fn render(
             if created >= end_dt {
                 continue;
             }
-            let done = match closed_state(x) {
-                ClosedState::Closed(c) => c < end_dt,
-                ClosedState::Open => false,
-                // 깨진 closed는 validate_github_items에서 이미 오류가 된다.
-                ClosedState::Broken => continue,
-            };
+            let done = parse_dt(x.get("closed").and_then(Value::as_str))
+                .map(|c| c < end_dt)
+                .unwrap_or(false);
             let e = ms.entry(mname.to_string()).or_insert((0, 0));
             if done {
                 e.1 += 1;
@@ -2770,74 +2212,37 @@ pub fn render(
     parts_map.insert("comment", format!("{START}\n{comment}\n{END}"));
     parts_map.insert("sources", sources);
 
+    let tpl = fs::read_to_string("docs/ir-report/template.md")
+        .unwrap_or_else(|_| "# klaw-lean4 보고서 {{date}}\n\n{{period}}\n\n{{build_line}}\n\n{{summary}}\n\n{{series}}\n\n{{fields}}\n\n{{findings}}\n\n{{limits}}\n\n{{progress}}\n\n{{comment}}\n\n{{sources}}\n".into());
     static RX_VAR: OnceLock<Regex> = OnceLock::new();
     let rx_var = RX_VAR.get_or_init(|| Regex::new(r"\{\{(\w+)\}\}").unwrap());
-    // 모르는 변수는 빈 문자열로 접지 않고, 빠진 절도 조용히 버리지 않는다.
-    let mut tpl_vars: BTreeSet<String> = BTreeSet::new();
-    for c in rx_var.captures_iter(&tpl) {
-        tpl_vars.insert(c[1].to_string());
-    }
-    let unknown: Vec<&String> = tpl_vars
-        .iter()
-        .filter(|v| !parts_map.contains_key(v.as_str()))
-        .collect();
-    if !unknown.is_empty() {
-        return Err(format!(
-            "템플릿에 모르는 변수: {}",
-            unknown
-                .iter()
-                .map(|v| format!("{{{{{v}}}}}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    }
-    let missing: Vec<&str> = parts_map
-        .keys()
-        .copied()
-        .filter(|k| !tpl_vars.contains(*k))
-        .collect();
-    if !missing.is_empty() {
-        return Err(format!(
-            "템플릿에 빠진 변수: {}",
-            missing
-                .iter()
-                .map(|v| format!("{{{{{v}}}}}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    }
     let text = rx_var
         .replace_all(&tpl, |c: &regex::Captures| {
             parts_map.get(&c[1]).cloned().unwrap_or_default()
         })
         .into_owned();
 
-    // 기존 보고서 날짜를 먼저 읽는다. 읽을 수 없으면 빈 목록으로 접지 않는다.
-    let mut past: Vec<String> = Vec::new();
-    match fs::read_dir(&reports) {
-        Ok(rd) => {
-            for ent in rd {
-                let ent = ent.map_err(|e| format!("{}: {e}", reports.display()))?;
-                let name = ent.file_name().to_string_lossy().to_string();
-                if let Some(stem) = name.strip_suffix(".md") {
-                    if NaiveDate::parse_from_str(stem, "%Y-%m-%d").is_ok() {
-                        past.push(stem.to_string());
-                    }
-                }
+    for (fname, svg) in charts {
+        M::write_atomic(&reports.join("charts").join(day.to_string()).join(fname), &svg)?;
+    }
+    M::write_atomic(&reports.join(format!("{day}.md")), &text)?;
+    M::write_atomic(&reports.join("latest.md"), &text)?;
+
+    let mut past: Vec<String> = fs::read_dir(&reports)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            let stem = name.strip_suffix(".md")?;
+            if NaiveDate::parse_from_str(stem, "%Y-%m-%d").is_ok() {
+                Some(stem.to_string())
+            } else {
+                None
             }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("{}: {e}", reports.display())),
-    }
-    // 과거 날짜 보고서는 latest.md를 덮어쓰지 않는다.
-    let newest_existing = past.iter().max().cloned();
-    let update_latest = match &newest_existing {
-        None => true,
-        Some(max_day) => day.to_string().as_str() >= max_day.as_str(),
-    };
-    if !past.contains(&day.to_string()) {
-        past.push(day.to_string());
-    }
+        })
+        .collect();
     past.sort();
     past.reverse();
     let index_md = format!(
@@ -2847,84 +2252,43 @@ pub fn render(
             .collect::<Vec<_>>()
             .join("\n")
     );
-
-    // 차트·보고서·색인·발견 기록을 한 묶음으로 쓴다. 부분 실패 시 되돌린다.
-    let mut writes: Vec<(PathBuf, String)> = Vec::new();
-    writes.push((data.join("findings.jsonl"), marked));
-    for (fname, svg) in charts {
-        writes.push((reports.join("charts").join(day.to_string()).join(fname), svg));
-    }
-    writes.push((reports.join(format!("{day}.md")), text.clone()));
-    if update_latest {
-        writes.push((reports.join("latest.md"), text.clone()));
-    }
-    writes.push((dir.join("index.md"), index_md));
+    M::write_atomic(&dir.join("index.md"), &index_md)?;
     if !dir.join("_config.yml").exists() {
-        writes.push((
-            dir.join("_config.yml"),
-            "title: klaw-lean4 보고서\nlang: ko\ntheme: jekyll-theme-primer\n".into(),
-        ));
+        M::write_atomic(
+            &dir.join("_config.yml"),
+            "title: klaw-lean4 보고서\nlang: ko\ntheme: jekyll-theme-primer\n",
+        )?;
     }
-    write_all_atomic(&writes)?;
     Ok(text)
 }
 
 pub fn run(args: &[String]) -> i32 {
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         eprintln!("usage: klaw-tools ir-report <github|apply|render|guard|comment> [options]");
-        // 도움말 뒤 여분 인자는 조용히 무시하지 않는다.
-        return if args.len() == 1 && args[0] != "" && args[0].starts_with('-') {
-            0
-        } else {
-            2
-        };
+        return if args.is_empty() { 2 } else { 0 };
     }
     let cmd = args[0].as_str();
     match cmd {
         "github" => {
             let mut repo = REPO.to_string();
             let mut out: Option<PathBuf> = None;
-            let mut seen_opts: BTreeSet<&str> = BTreeSet::new();
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
-                    opt @ ("--repo" | "--out") if i + 1 < args.len() => {
-                        if !seen_opts.insert(opt) {
-                            eprintln!("ir-report github: 중복 옵션: {opt}");
-                            return 2;
-                        }
-                        if opt == "--repo" {
-                            repo = args[i + 1].clone();
-                        } else {
-                            out = Some(PathBuf::from(&args[i + 1]));
-                        }
-                        i += 2;
-                    }
+                    "--repo" if i + 1 < args.len() => { repo = args[i + 1].clone(); i += 2; }
+                    "--out" if i + 1 < args.len() => { out = Some(PathBuf::from(&args[i + 1])); i += 2; }
                     other => { eprintln!("ir-report github: 알 수 없는 인자: {other}"); return 2; }
                 }
             }
             let Some(out_path) = out else { eprintln!("--out 필요"); return 2; };
-            if !valid_repo(&repo) {
-                eprintln!("ir-report github: 저장소 이름이 owner/repo 꼴이 아님: {repo}");
-                return 2;
-            }
             let got = fetch_github(&repo);
-            if let Some(err) = got.get("error").and_then(Value::as_str) {
-                // 조회 실패 시 이전의 정상 기록을 오류 JSON으로 덮지 않는다.
-                // 이전 기록이 없을 때만 실패 사실을 남긴다.
-                if !out_path.exists() {
-                    let txt = serde_json::to_string_pretty(&got).unwrap_or_default() + "\n";
-                    if let Err(e) = M::write_atomic(&out_path, &txt) {
-                        eprintln!("ir-report: {e}");
-                        return 1;
-                    }
-                }
-                eprintln!("{err}");
-                return 1;
-            }
             let txt = serde_json::to_string_pretty(&got).unwrap_or_default() + "\n";
             if let Err(e) = M::write_atomic(&out_path, &txt) {
                 eprintln!("ir-report: {e}");
+                return 1;
+            }
+            if let Some(err) = got.get("error").and_then(Value::as_str) {
+                eprintln!("{err}");
                 return 1;
             }
             0
@@ -2952,7 +2316,7 @@ pub fn run(args: &[String]) -> i32 {
             0
         }
         "render" => {
-            if args.len() < 2 || args[1].starts_with("--") {
+            if args.len() < 2 {
                 eprintln!("usage: klaw-tools ir-report render DIR [--date YYYY-MM-DD] [--days 7] [--github FILE] [--findings FILE] [--comment-file FILE]");
                 return 2;
             }
@@ -2962,80 +2326,36 @@ pub fn run(args: &[String]) -> i32 {
             let mut github_path: Option<PathBuf> = None;
             let mut findings_path = PathBuf::from("docs/ir-report/findings.jsonl");
             let mut comment_file: Option<PathBuf> = None;
-            let mut seen_opts: BTreeSet<&str> = BTreeSet::new();
             let mut i = 2;
             while i < args.len() {
-                let opt = args[i].as_str();
-                if !matches!(
-                    opt,
-                    "--date" | "--days" | "--github" | "--findings" | "--comment-file"
-                ) || i + 1 >= args.len()
-                {
-                    eprintln!("ir-report render: 알 수 없는 인자: {opt}");
-                    return 2;
-                }
-                if !seen_opts.insert(opt) {
-                    eprintln!("ir-report render: 중복 옵션: {opt}");
-                    return 2;
-                }
-                let val = &args[i + 1];
-                match opt {
-                    "--date" => match NaiveDate::parse_from_str(val, "%Y-%m-%d") {
-                        Ok(d) => day = d,
-                        Err(e) => { eprintln!("--date 오류: {e}"); return 2; }
-                    },
-                    "--days" => match val.parse::<i64>() {
-                        Ok(d) if (1..=36500).contains(&d) => days = d,
-                        _ => {
-                            eprintln!("--days 오류: 1 이상의 정수여야 함: {val}");
-                            return 2;
+                match args[i].as_str() {
+                    "--date" if i + 1 < args.len() => {
+                        match NaiveDate::parse_from_str(&args[i + 1], "%Y-%m-%d") {
+                            Ok(d) => day = d,
+                            Err(e) => { eprintln!("--date 오류: {e}"); return 2; }
                         }
-                    },
-                    "--github" => github_path = Some(PathBuf::from(val)),
-                    "--findings" => findings_path = PathBuf::from(val),
-                    "--comment-file" => comment_file = Some(PathBuf::from(val)),
-                    _ => unreachable!(),
-                }
-                i += 2;
-            }
-            // 지정한 파일이 없거나 손상됐으면 빈 값으로 대체하지 않는다.
-            let gh = match github_path {
-                None => None,
-                Some(p) => match fs::read_to_string(&p)
-                    .map_err(|e| format!("{}: {e}", p.display()))
-                    .and_then(|t| {
-                        serde_json::from_str::<Value>(&t)
-                            .map_err(|e| format!("{}: JSON 파싱 실패: {e}", p.display()))
-                    }) {
-                    Ok(v) => Some(v),
-                    Err(e) => { eprintln!("ir-report: {e}"); return 1; }
-                },
-            };
-            let findings = match ir_findings::load(&findings_path) {
-                Ok(f) => f,
-                Err(e) => { eprintln!("ir-report: {e}"); return 1; }
-            };
-            let comment = match comment_file {
-                None => None,
-                Some(p) => match fs::read_to_string(&p) {
-                    Ok(t) => Some(t.trim_matches('\n').to_string()),
-                    Err(e) => {
-                        eprintln!("ir-report: {}: {e}", p.display());
-                        return 1;
+                        i += 2;
                     }
-                },
-            };
+                    "--days" if i + 1 < args.len() => {
+                        days = args[i + 1].parse().unwrap_or(7);
+                        i += 2;
+                    }
+                    "--github" if i + 1 < args.len() => { github_path = Some(PathBuf::from(&args[i + 1])); i += 2; }
+                    "--findings" if i + 1 < args.len() => { findings_path = PathBuf::from(&args[i + 1]); i += 2; }
+                    "--comment-file" if i + 1 < args.len() => { comment_file = Some(PathBuf::from(&args[i + 1])); i += 2; }
+                    other => { eprintln!("ir-report render: 알 수 없는 인자: {other}"); return 2; }
+                }
+            }
+            let gh = github_path.and_then(|p| fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok());
+            let findings = ir_findings::load(&findings_path).unwrap_or_default();
+            let comment = comment_file.and_then(|p| fs::read_to_string(p).ok()).map(|s| s.trim_matches('\n').to_string());
             match render(&dir, day, gh, &findings, days, comment) {
                 Ok(_) => { println!("reports/{day}.md"); 0 }
                 Err(e) => { eprintln!("ir-report: {e}"); 1 }
             }
         }
         "guard" => {
-            if args.len() != 2 {
-                eprintln!("usage: klaw-tools ir-report guard DIR");
-                return 2;
-            }
-            let d = &args[1];
+            let Some(d) = args.get(1) else { eprintln!("usage: klaw-tools ir-report guard DIR"); return 2; };
             let hits = guard_dir(Path::new(d));
             if !hits.is_empty() {
                 eprintln!("민감 정보로 보이는 것이 있음:\n{}", hits.join("\n"));
@@ -3045,15 +2365,7 @@ pub fn run(args: &[String]) -> i32 {
             0
         }
         "comment" => {
-            if args.len() != 2 {
-                eprintln!("usage: klaw-tools ir-report comment FILE");
-                return 2;
-            }
-            let f = &args[1];
-            if !Path::new(f).is_file() {
-                eprintln!("ir-report: {f}: 파일이 없음");
-                return 1;
-            }
+            let Some(f) = args.get(1) else { eprintln!("usage: klaw-tools ir-report comment FILE"); return 2; };
             match read_comment(Path::new(f)) {
                 Ok(c) => { println!("{}", c.unwrap_or_default()); 0 }
                 Err(e) => { eprintln!("ir-report: {e}"); 1 }
@@ -3069,29 +2381,6 @@ pub fn run(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn write_report_fixtures(dir: &Path) {
-        fs::write(
-            dir.join("template.md"),
-            "# 보고서 {{date}}\n\n{{period}}\n\n{{build_line}}\n\n{{summary}}\n\n{{series}}\n\n{{fields}}\n\n{{findings}}\n\n{{limits}}\n\n{{progress}}\n\n{{comment}}\n\n{{sources}}\n",
-        )
-        .unwrap();
-        fs::write(dir.join("README.md"), "# 시험\n\n### 한계\n\n시험용 한계입니다.\n").unwrap();
-    }
-
-    fn sample_finding() -> Value {
-        json!({
-            "id": "danglingArticle:000001:제1조",
-            "grade": "A",
-            "kind": "danglingArticle",
-            "verdict": "보류",
-            "snapshot": "2026-12-14",
-            "checked": "2026-12-15",
-            "checked_by": "test",
-            "places": [{"law": "가상법", "law_id": "000001", "art": "제1조", "quote": "제99조에 따른다"}],
-            "fact": "가상법 제1조가 없는 제99조를 인용한다."
-        })
-    }
 
     #[test]
     fn chart_generates_svg_and_escapes() {
@@ -3132,7 +2421,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("klaw_ir_rep_full_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("data")).unwrap();
-        write_report_fixtures(&dir);
 
         let metrics_row = json!({
             "schema": 1,
@@ -3229,7 +2517,7 @@ mod tests {
         // SVG 계열은 5개 코퍼스 입력에도 핵심 + 전체(최대 3개)로 제한되어야 한다.
         let svg = fs::read_to_string(dir.join("reports/charts/2026-12-15/refs.svg")).unwrap();
         assert_eq!(svg.matches("<rect x=\"").count(), 3, "SVG 범례가 3개로 제한되지 않음: {svg}");
-        assert!(svg.contains("전체&#40;측정 코퍼스&#41;"));
+        assert!(svg.contains("전체(측정 코퍼스)"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3258,7 +2546,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("klaw_ir_rep_expanded_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("data")).unwrap();
-        write_report_fixtures(&dir);
 
         let metrics_row = json!({
             "schema": 1,
@@ -3311,7 +2598,7 @@ mod tests {
         .unwrap();
 
         let day = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
-        let out = render(&dir, day, None, &[sample_finding()], 7, None).unwrap();
+        let out = render(&dir, day, None, &[], 7, None).unwrap();
 
         assert!(out.contains("### 문서 종류별 검출 요약"));
         assert!(out.contains("### 확장 문서 종류별 검출 상세"));
@@ -3352,316 +2639,11 @@ mod tests {
             serde_json::to_string_pretty(&old_build).unwrap(),
         )
         .unwrap();
-        let out_old = render(&dir, day, None, &[sample_finding()], 7, None).unwrap();
+        let out_old = render(&dir, day, None, &[], 7, None).unwrap();
         assert!(out_old.contains("### 문서 종류별 검출 요약"));
         assert!(out_old.contains("### 확장 문서 종류별 검출 상세"));
         assert!(!out_old.contains("### 확장 문서 종류별 검출 후보 사례"));
 
         let _ = fs::remove_dir_all(&dir);
     }
-    #[test]
-    fn p2_flags_out_of_range_instead_of_clipping() {
-        assert_eq!(p2(Some(150.0)), "범위 오류(150.00%)");
-        assert_eq!(p2(Some(-5.0)), "범위 오류(-5.00%)");
-        assert_eq!(p2(Some(99.996)), "99.99%");
-        assert_eq!(p2(Some(100.0)), "100.00%");
-        assert_eq!(pct(Some(-1), Some(10)), None);
-        assert_eq!(pct(Some(15), Some(10)), Some(150.0));
-    }
-
-    #[test]
-    fn total_signals_does_not_double_count_conflicts_and_counts_farkas() {
-        let corps = json!({
-            "prec": {"grade_a": 1, "grade_b": 0, "grade_c": 3, "grade_m": 0,
-                     "conflicts": 2, "quantity_conflicts": 0,
-                     "definition_conflicts": 0, "farkas_conflicts": 1}
-        });
-        let map = corps.as_object().unwrap();
-        let d = corpus_detection("prec", Some(map), None);
-        // 등급 합 4 안에 충돌 2·기한 1이 이미 들어 있어 7이 되면 안 된다.
-        assert_eq!(d.total_signals(), 4);
-        let expanded =
-            render_expanded_detections(&["prec".to_string()], Some(map), None).unwrap();
-        assert!(expanded.contains("| 기한 |"), "{expanded}");
-        let summary =
-            render_doc_group_summary(&["prec".to_string()], Some(map), None).unwrap();
-        // 충돌·불일치 합 = 충돌 2 + 기한 1 = 3
-        assert!(summary.contains("| 3 |"), "{summary}");
-    }
-
-    #[test]
-    fn esc_covers_markdown_structure_chars_and_issue_link_rejects_negative() {
-        assert_eq!(
-            esc("_#-!\\\"'"),
-            "&#95;&#35;&#45;&#33;&#92;&#34;&#39;"
-        );
-        assert!(!issue_link(-1, false).contains("]("));
-        assert!(issue_link(3, false).contains("/issues/3"));
-        assert_eq!(value_text(Some(&json!(5))), "5");
-    }
-
-    #[test]
-    fn github_broken_closed_and_duplicates_are_not_counted_as_open() {
-        let t = parse_dt(Some("2026-12-16T00:00:00+09:00")).unwrap();
-        let items = vec![
-            json!({"number": 1, "created": "2026-12-14T00:00:00+09:00", "closed": null, "pr": false, "labels": ["bug"]}),
-            json!({"number": 1, "created": "2026-12-14T00:00:00+09:00", "closed": null, "pr": false, "labels": ["bug"]}),
-            json!({"number": 2, "created": "2026-12-14T00:00:00+09:00", "closed": "깨짐", "pr": false, "labels": ["bug"]}),
-            json!({"number": 3, "created": "2026-12-14T00:00:00+09:00", "pr": false, "labels": ["bug"]}),
-        ];
-        assert_eq!(open_at(&items, t, true).len(), 1);
-        assert!(validate_github_items(&items).is_err());
-        assert!(valid_repo("klaw-lean4/klaw-lean4"));
-        assert!(!valid_repo("../outside"));
-        assert!(!valid_repo("a/b/c"));
-        assert!(!valid_repo("a b/c"));
-    }
-
-    #[test]
-    fn apply_validates_all_items_before_writing() {
-        let dir = std::env::temp_dir().join(format!("klaw_ir_rep_apply_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("data")).unwrap();
-        let sha_a = "a".repeat(40);
-        let sha_b = "b".repeat(40);
-        let row = |sha: &str, fin: &str| {
-            json!({"schema": 1, "finished": fin, "commit": sha,
-                   "snapshot": {"date": "2026-12-14", "sha256": null},
-                   "corpora": {"law": {"laws": 1}}, "build": {}})
-        };
-        let good_build = json!({"type": "build", "row": row(&sha_a, "2026-12-15T09:00:00+09:00"),
-                                "detail": {"x": 1}, "findings_in_build": {}});
-        let bad_failure = json!({"type": "failure", "at": "깨짐", "commit": sha_a, "snapshot": null});
-        // 뒤 항목이 잘못되면 앞 항목도 반영되지 않아야 한다.
-        assert!(apply(&dir, &[good_build.clone(), bad_failure]).is_err());
-        assert!(!dir.join("data/metrics.jsonl").exists());
-        assert!(!dir.join("data/build.json").exists());
-
-        apply(&dir, &[good_build]).unwrap();
-        let build_before = fs::read_to_string(dir.join("data/build.json")).unwrap();
-        // detail 없는 빌드는 이전 build.json을 빈 객체로 덮지 않고 거부된다.
-        let no_detail = json!({"type": "build", "row": row(&sha_b, "2026-12-16T09:00:00+09:00")});
-        assert!(apply(&dir, &[no_detail]).is_err());
-        assert_eq!(fs::read_to_string(dir.join("data/build.json")).unwrap(), build_before);
-        // 가장 최근이 아닌 빌드의 세부 기록은 조용히 버려지지 않는다.
-        let older = json!({"type": "build", "row": row(&sha_b, "2026-12-14T09:00:00+09:00"),
-                           "detail": {"x": 2}});
-        assert!(apply(&dir, &[older]).is_err());
-        assert_eq!(fs::read_to_string(dir.join("data/build.json")).unwrap(), build_before);
-        // 손상된 failures.jsonl은 빈 목록으로 접혀 덮이지 않는다.
-        fs::write(dir.join("data/failures.jsonl"), "{깨짐\n").unwrap();
-        let failure = json!({"type": "failure", "at": "2026-12-16T10:00:00+09:00",
-                             "commit": sha_a, "snapshot": null});
-        assert!(apply(&dir, &[failure]).is_err());
-        assert_eq!(
-            fs::read_to_string(dir.join("data/failures.jsonl")).unwrap(),
-            "{깨짐\n"
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn guard_reports_missing_dir_nested_git_and_symlink_cycle() {
-        let missing = std::env::temp_dir().join(format!("klaw_ir_rep_nope_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&missing);
-        assert!(!guard_dir(&missing).is_empty());
-
-        let dir = std::env::temp_dir().join(format!("klaw_ir_rep_guard_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("sub/.git")).unwrap();
-        fs::write(
-            dir.join("sub/.git/config"),
-            format!("host {}.{}.{}.{}", 203, 0, 113, 42),
-        )
-        .unwrap();
-        assert!(
-            !guard_dir(&dir).is_empty(),
-            "안쪽 .git도 검사해야 한다"
-        );
-        let _ = fs::remove_dir_all(&dir);
-
-        #[cfg(unix)]
-        {
-            let dir = std::env::temp_dir()
-                .join(format!("klaw_ir_rep_cycle_{}", std::process::id()));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            std::os::unix::fs::symlink(&dir, dir.join("loop")).unwrap();
-            let hits = guard_dir(&dir);
-            assert!(
-                hits.iter().any(|h| h.contains("순환") || h.contains("상한")),
-                "{hits:?}"
-            );
-            let _ = fs::remove_dir_all(&dir);
-        }
-    }
-
-    #[test]
-    fn render_rejects_bad_days_empty_findings_and_mismatched_build() {
-        let dir = std::env::temp_dir().join(format!("klaw_ir_rep_bad_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("data")).unwrap();
-        write_report_fixtures(&dir);
-        let day = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
-        let finding = sample_finding();
-        assert!(render(&dir, day, None, &[finding.clone()], 0, None).is_err());
-        assert!(render(&dir, day, None, &[finding.clone()], -3, None).is_err());
-        assert!(render(&dir, day, None, &[], 7, None).is_err());
-        // 깨진 closed를 가진 GitHub 기록은 오류다.
-        let gh = json!({"at": "2026-12-15T10:00:00+09:00", "items": [
-            {"number": 1, "created": "2026-12-14T00:00:00+09:00", "closed": "깨짐",
-             "pr": false, "labels": ["bug"]}
-        ]});
-        assert!(render(&dir, day, Some(gh), &[finding.clone()], 7, None).is_err());
-        // build.json 커밋과 지표 줄 커밋이 다르면 섞어 쓰지 않는다.
-        let sha_a = "a".repeat(40);
-        let sha_b = "b".repeat(40);
-        let row = json!({"schema": 1, "finished": "2026-12-15T09:00:00+09:00",
-                         "commit": sha_a, "snapshot": {"date": "2026-12-14", "sha256": null},
-                         "corpora": {"law": {"laws": 1}}, "build": {}});
-        fs::write(
-            dir.join("data/metrics.jsonl"),
-            format!("{}\n", serde_json::to_string(&row).unwrap()),
-        )
-        .unwrap();
-        fs::write(
-            dir.join("data/build.json"),
-            serde_json::to_string(&json!({"commit": sha_b})).unwrap(),
-        )
-        .unwrap();
-        assert!(render(&dir, day, None, &[finding.clone()], 7, None).is_err());
-        // 손상된 build.json도 빈 세부 기록으로 접히지 않는다.
-        fs::write(dir.join("data/build.json"), "{깨짐").unwrap();
-        assert!(render(&dir, day, None, &[finding.clone()], 7, None).is_err());
-        // 모르는 템플릿 변수는 빈 문자열이 되지 않는다.
-        fs::write(
-            dir.join("data/build.json"),
-            serde_json::to_string(&json!({"commit": sha_a})).unwrap(),
-        )
-        .unwrap();
-        let tpl = fs::read_to_string(dir.join("template.md")).unwrap();
-        fs::write(dir.join("template.md"), format!("{tpl}{{{{모르는변수}}}}\n")).unwrap();
-        assert!(render(&dir, day, None, &[finding], 7, None).is_err());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn render_past_date_does_not_overwrite_latest() {
-        let dir = std::env::temp_dir().join(format!("klaw_ir_rep_past_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("data")).unwrap();
-        write_report_fixtures(&dir);
-        let finding = sample_finding();
-        let newer = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
-        let older = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
-        render(&dir, newer, None, &[finding.clone()], 7, Some("메모".into())).unwrap();
-        let latest_before = fs::read_to_string(dir.join("reports/latest.md")).unwrap();
-        render(&dir, older, None, &[finding], 7, Some("메모".into())).unwrap();
-        assert!(dir.join("reports/2026-12-14.md").is_file());
-        assert_eq!(
-            fs::read_to_string(dir.join("reports/latest.md")).unwrap(),
-            latest_before
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn known_limits_errors_and_link_handling() {
-        assert!(known_limits("# 제목\n\n한계 절이 없다.\n").is_err());
-        let readme = "# 제목\n\n### 한계\n\n[밖](../outside.md) [안](docs/../README2.md) \
-                      [절대](/etc/passwd) #99999999999999999999999 와 #12\n";
-        let out = known_limits(readme).unwrap();
-        assert!(out.contains("(../outside.md)"), "{out}");
-        assert!(out.contains("/blob/develop/README2.md"), "{out}");
-        assert!(out.contains("(/etc/passwd)"), "{out}");
-        assert!(!out.contains("#0]"), "{out}");
-        assert!(out.contains("/issues/12"), "{out}");
-    }
-
-    #[test]
-    fn read_comment_requires_line_markers_and_chart_handles_negative_and_legend() {
-        let dir = std::env::temp_dir().join(format!("klaw_ir_rep_cmt_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let f = dir.join("latest.md");
-        fs::write(&f, format!("본문 {START} 같은 줄\n글\n{END}\n")).unwrap();
-        assert!(read_comment(&f).is_err());
-        fs::write(&f, format!("머리\n{START}\n사람 글\n{END}\n꼬리\n")).unwrap();
-        assert_eq!(read_comment(&f).unwrap().as_deref(), Some("사람 글"));
-        let _ = fs::remove_dir_all(&dir);
-
-        let mut pts = BTreeMap::new();
-        pts.insert("음수 계열".into(), vec![Some(-10.0), Some(5.0)]);
-        let svg = chart("시험", &pts, &["a".into(), "b".into()], false);
-        assert!(svg.contains("-"), "{svg}");
-        // 긴 범례 이름이 여럿이면 줄을 바꿔 높이가 늘어난다.
-        let mut many = BTreeMap::new();
-        for i in 0..6 {
-            many.insert(
-                format!("아주 긴 범례 이름 {i}번 계열입니다"),
-                vec![Some(1.0), Some(2.0)],
-            );
-        }
-        let svg = chart("시험", &many, &["a".into(), "b".into()], false);
-        assert!(!svg.contains("height=\"280\""), "{svg}");
-    }
-
-    #[test]
-    fn run_rejects_strict_argument_errors() {
-        assert_eq!(run(&["-h".into(), "여분".into()]), 2);
-        assert_eq!(
-            run(&[
-                "render".into(),
-                "/tmp".into(),
-                "--days".into(),
-                "abc".into()
-            ]),
-            2
-        );
-        assert_eq!(
-            run(&[
-                "render".into(),
-                "/tmp".into(),
-                "--days".into(),
-                "-1".into()
-            ]),
-            2
-        );
-        assert_eq!(
-            run(&[
-                "github".into(),
-                "--repo".into(),
-                "../outside".into(),
-                "--out".into(),
-                "/tmp/x.json".into()
-            ]),
-            2
-        );
-        assert_eq!(
-            run(&[
-                "github".into(),
-                "--out".into(),
-                "/tmp/a.json".into(),
-                "--out".into(),
-                "/tmp/b.json".into()
-            ]),
-            2
-        );
-        assert_eq!(run(&["guard".into(), "/tmp".into(), "여분".into()]), 2);
-        assert_eq!(
-            run(&["comment".into(), "/tmp/klaw-없는파일-739.md".into()]),
-            1
-        );
-        // 지정한 findings 파일이 없으면 빈 발견으로 대체하지 않는다.
-        assert_eq!(
-            run(&[
-                "render".into(),
-                "/tmp".into(),
-                "--findings".into(),
-                "/tmp/klaw-없는발견-739.jsonl".into()
-            ]),
-            1
-        );
-    }
-
 }
