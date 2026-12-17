@@ -115,3 +115,33 @@ fn test_cli_run_exits_nonzero_on_law_error() {
     assert_eq!(rep_v["errors"], json!(1));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #816: 단독 `ord-deleg`·`run --ord-deleg-only` 도 법령 오류는 종료 코드 1 로 끝난다
+/// (사용법·입출력 오류의 2 와 구분). 성공한 법령의 행은 오류가 있어도 쓴다.
+#[test]
+fn issue_816_ord_deleg_standalone_exits_one_on_law_error() {
+    let bin = env!("CARGO_BIN_EXE_klaw-sem");
+    let d = tmp_dir("ord_standalone");
+    let laws = d.join("laws.jsonl");
+    let good = json!({"id": "GOOD1", "name": "정상법", "kind": "법률",
+        "articles": [{"code": 100, "text": "필요한 사항은 조례로 정한다.", "paras": []}]});
+    let bad = json!({"id": "BAD1", "name": "실패법", "kind": "법률", "articles": "not_a_list"});
+    std::fs::write(&laws, format!("{good}\n{bad}\n")).unwrap();
+    for (tag, args) in [
+        ("sub", vec!["ord-deleg", "--laws"]),
+        ("only", vec!["run", "--ord-deleg-only", "--laws"]),
+    ] {
+        let out = d.join(tag);
+        let status = std::process::Command::new(bin)
+            .args(&args)
+            .arg(&laws)
+            .arg("--out")
+            .arg(&out)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(1), "{tag}: 법령 오류는 종료 코드 1 이어야 함");
+        let body = std::fs::read_to_string(out.join("ordinance_delegations.jsonl")).unwrap();
+        assert!(body.contains("GOOD1"), "{tag}: 성공한 법령의 행은 써야 함: {body}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}

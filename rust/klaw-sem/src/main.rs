@@ -425,25 +425,24 @@ fn run_penalty(briefs: &[LawBrief], sem_dir: &Path, window: usize, rows_out: Opt
 }
 
 /// 조례 위임 추출. 법령별 추출 오류를 버리지 않는다 (#760).
-fn write_ord_deleg(laws_path: &str, out: &Path) -> Result<PathBuf, String> {
+/// 오류는 여기서 죽이지 않고 (법령 id, 메시지) 목록으로 돌려준다: `run` 본 처리가
+/// 같은 법령을 오류로 세어 보고서·옛 산출물 정리·종료 코드 1 계약을 지키게 하기
+/// 위해서다 (#816). 목록은 자르지 않는다(표본 절단은 찍을 때만 한다). 성공한
+/// 법령의 행은 오류가 있어도 쓴다. 입출력·주사 자체의 실패만 `Err` 다.
+fn write_ord_deleg(laws_path: &str, out: &Path) -> Result<(PathBuf, Vec<(String, String)>), String> {
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let mut ord_rows: Vec<(String, i64, i64, Value)> = Vec::new();
-    let mut errs: Vec<String> = vec![];
+    let mut errs: Vec<(String, String)> = vec![];
     let scan = for_each_law(laws_path, |l| {
         match klaw_rec::rec::extract_ord_deleg_law(&l) {
             Ok(mut rs) => ord_rows.append(&mut rs),
             Err(e) => {
-                if errs.len() < 10 {
-                    errs.push(format!("{}: {e}", klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null))));
-                }
+                errs.push((klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null)), e));
             }
         }
         true
     })?;
     scan.warn(laws_path);
-    if !errs.is_empty() {
-        return Err(format!("조례 위임 추출 실패: {}", errs.join("; ")));
-    }
     ord_rows.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     let ord_out = out.join("ordinance_delegations.jsonl");
     {
@@ -455,7 +454,20 @@ fn write_ord_deleg(laws_path: &str, out: &Path) -> Result<PathBuf, String> {
         }
         ow.flush().map_err(|e| e.to_string())?;
     }
-    Ok(ord_out)
+    Ok((ord_out, errs))
+}
+
+/// 단독 추출(`ord-deleg`·`--ord-deleg-only`)의 법령별 오류 종료.
+/// 법령 오류는 `run` 과 같은 종료 코드 1 로 끝내고, 사용법·입출력 오류의 2 와 가른다 (#816).
+fn exit_ord_deleg_errors(errs: &[(String, String)]) -> ! {
+    let sample: Vec<String> = errs.iter().take(10).map(|(lid, e)| format!("{lid}: {e}")).collect();
+    eprintln!(
+        "klaw-sem: 조례 위임 추출 실패 {}건 (표본 {}건): {}",
+        errs.len(),
+        sample.len(),
+        sample.join("; ")
+    );
+    std::process::exit(1)
 }
 
 /// 파일 하나(또는 디렉터리 전체)의 내용을 해시에 넣는다. 없는 경로는 이름만 넣되,
@@ -609,7 +621,10 @@ fn cmd_run(o: Opts) {
     let laws_path = o.get("laws").unwrap_or_else(|| die("--laws")).clone();
     let out = PathBuf::from(o.get("out").unwrap_or_else(|| die("--out")));
     if o.contains_key("ord-deleg-only") {
-        write_ord_deleg(&laws_path, &out).unwrap_or_else(|e| die(&e));
+        let (_, ord_errs) = write_ord_deleg(&laws_path, &out).unwrap_or_else(|e| die(&e));
+        if !ord_errs.is_empty() {
+            exit_ord_deleg_errors(&ord_errs);
+        }
         return;
     }
     validate_run(&o).unwrap_or_else(|e| die(&e));
@@ -654,7 +669,8 @@ fn cmd_run(o: Opts) {
     let mut rec_todo: HashSet<String> = HashSet::new();
     let mut rec_meta: HashMap<String, (klaw_rec::recpkl::P, klaw_rec::recpkl::P, klaw_rec::recpkl::P)> = HashMap::new(); // volatile 이 아닌 todo → (sha, csig, sig)
     let mut rec_drop: Vec<String> = Vec::new();
-    let ord_out = write_ord_deleg(&laws_path, &out).unwrap_or_else(|e| die(&e));
+    // 추출 오류는 여기서 죽이지 않는다: 아래 법령 오류 집계에 합쳐 보고서·정리·종료 코드 1 로 잇는다 (#816).
+    let (ord_out, ord_errs) = write_ord_deleg(&laws_path, &out).unwrap_or_else(|e| die(&e));
     let ord_csv = match o.get("ord-deleg") {
         Some(extra) if !extra.is_empty() => format!("{},{}", ord_out.display(), extra),
         _ => ord_out.display().to_string(),
@@ -797,6 +813,12 @@ fn cmd_run(o: Opts) {
     scan.warn(&laws_path);
     flush(&mut batch);
     drop(flush);
+    // 조례 위임 추출 오류를 법령 오류 집계에 합친다 (#816). 본 처리도 실패한 법령은
+    // 한 건으로만 세고, 추출만 실패한 법령도 오류로 남아 준용·penalty 건너뜀과
+    // 옛 산출물 정리, 보고서 계수, 종료 코드 1 이 함께 적용된다.
+    for (lid, e) in &ord_errs {
+        errors.entry(lid.clone()).or_insert_with(|| format!("조례 위임 추출 실패: {e}"));
+    }
     for (_, mut f) in files {
         f.flush().unwrap();
     }
@@ -951,7 +973,10 @@ fn main() {
             let o = opts_of(ORD_DELEG_OPTS);
             let laws_path = o.get("laws").unwrap_or_else(|| die("--laws"));
             let out = PathBuf::from(o.get("out").unwrap_or_else(|| die("--out")));
-            write_ord_deleg(laws_path, &out).unwrap_or_else(|e| die(&e));
+            let (_, ord_errs) = write_ord_deleg(laws_path, &out).unwrap_or_else(|e| die(&e));
+            if !ord_errs.is_empty() {
+                exit_ord_deleg_errors(&ord_errs);
+            }
         }
         "chains" => {
             let o = opts_of(chains_spec());
