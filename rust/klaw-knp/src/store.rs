@@ -14,20 +14,48 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const FLUSH_BATCH: usize = 512;
+/// 공유 캐시 파일의 전체 행 수 상한. 넘으면 옛 이름공간(다른 판·다른 모델)의 행부터 지우고,
+/// 그래도 넘으면 이 이름공간에서 열쇠가 작은 행부터 지운다. 캐시는 언제든 버릴 수 있는 값이다(#815).
+const MAX_ROWS: i64 = 400_000;
 
 fn sha16(parts: &[&str]) -> String {
+    let d = sha_full(parts);
+    d[..16].to_string()
+}
+
+/// 전체 SHA-256(hex). 파일 내용·값 지문에 쓴다. 앞 8바이트만 쓰면 서로 다른 내용이 같은 지문이
+/// 될 수 있어(생일 한계) 캐시 이름공간이 다른 모델을 같은 판으로 보게 된다(#815).
+fn sha_full(parts: &[&str]) -> String {
     let mut h = Sha256::new();
     for p in parts {
         h.update(p.as_bytes());
         h.update([0u8]);
     }
     let d = h.finalize();
-    let mut s = String::with_capacity(16);
-    for b in &d[..8] {
+    let mut s = String::with_capacity(64);
+    for b in d {
         use std::fmt::Write;
         let _ = write!(&mut s, "{b:02x}");
     }
     s
+}
+
+/// 캐시 값과 열쇠를 묶는 서명. 값만 보고 판단할 수 없는 것(다른 판·다른 도구가 쓴 값, 손상,
+/// 단위 종류나 경계가 어긋난 값)을 배제한다. 이 서명이 맞으면 이 소스(이름공간에 해시됨)가
+/// 그 열쇠로 쓴 값이므로, 단위 열과 본문의 대응은 이 판이 만들 때 이미 지켜졌다는 뜻이다.
+/// 서명이 없거나 다르면 캐시 없음으로 보고 다시 계산한다(#815).
+fn value_sig(ns: &str, k: &str, v: &str) -> String {
+    sha_full(&["kv1", ns, k, v])
+}
+
+/// 저장된 값의 서명을 검사한다. 값에서 `sig` 칸을 빼고 다시 적은 글자열로 서명을 계산해 견준다.
+/// 서명 칸은 언제나 마지막에 붙으므로(serde_json 의 순서 보존) 다시 적은 글자열이 저장할 때의
+/// 글자열과 같다.
+fn verify_sig(ns: &str, k: &str, raw: &str) -> bool {
+    let Ok(serde_json::Value::Object(mut m)) = serde_json::from_str(raw) else { return false };
+    let Some(serde_json::Value::String(sig)) = m.remove("sig") else { return false };
+    let Ok(unsigned) = serde_json::to_string(&serde_json::Value::Object(m)) else { return false };
+    value_sig(ns, k, &unsigned) == sig
 }
 
 /// 형태소 층·문법 층 이름공간.
@@ -56,8 +84,8 @@ fn hash_file_sha16(p: &Path) -> Option<String> {
         h.update(&buf[..n]);
     }
     let d = h.finalize();
-    let mut s = String::with_capacity(16);
-    for b in &d[..8] {
+    let mut s = String::with_capacity(64);
+    for b in d {
         use std::fmt::Write;
         let _ = write!(&mut s, "{b:02x}");
     }
@@ -73,7 +101,7 @@ fn collect_model_entries(
 ) {
     // 깊이 상한은 스택을 지키기 위한 안전장치일 뿐이다. 지문은 실제 폴더 깊이만큼 내려간다.
     // 상한에 걸리면 표식을 남겨, 다 보지 못한 지문이 깊은 파일까지 본 지문과 같아지지 않게 한다.
-    let rel = dir.strip_prefix(base).unwrap_or(dir).to_string_lossy().replace('\\', "/");
+    let rel = path_key(dir.strip_prefix(base).unwrap_or(dir));
     if depth > 256 {
         out.push((format!("{rel}/__depth_cap"), 0, 0, "depth_cap".to_string()));
         return;
@@ -108,9 +136,7 @@ fn collect_model_entries(
         let is_link = lm.file_type().is_symlink();
         let md = std::fs::metadata(&p); // 링크는 대상 메타데이터
         if is_link {
-            let target = std::fs::read_link(&p)
-                .map(|t| t.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_else(|_| "?".to_string());
+            let target = std::fs::read_link(&p).map(|t| path_key(&t)).unwrap_or_else(|_| "?".to_string());
             match &md {
                 Ok(emd) if emd.is_dir() => {
                     // 링크 디렉터리 이름만 기록하면 대상을 바꿔도 지문이 같다. 대상을 풀어 안까지 본다.
@@ -166,12 +192,35 @@ fn collect_model_entries(
 }
 
 fn e_ref_join(rel_dir: &str, p: &Path) -> String {
-    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let name = p.file_name().map(name_key).unwrap_or_default();
     if rel_dir.is_empty() {
         name
     } else {
         format!("{rel_dir}/{name}")
     }
+}
+
+/// 이름 하나를 지문에 넣을 수 있는 글자열로 바꾼다. 손실 변환(`to_string_lossy`)은 서로 다른
+/// 이름(비UTF-8 바이트, 역슬래시가 든 이름)을 같은 글자열로 만들고, 역슬래시를 `/` 로 바꾸면
+/// 이름 속 글자와 폴더 경계가 구분되지 않는다. 그래서 지문이 다른 모델을 같은 판으로 본다(#815).
+/// 안전한 ASCII 만 그대로 쓰고 나머지 바이트는 `%XX` 로 적어 경계를 확실히 한다.
+fn name_key(s: &std::ffi::OsStr) -> String {
+    let mut o = String::with_capacity(s.len());
+    for &b in s.as_encoded_bytes() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'/' => o.push(b as char),
+            _ => {
+                use std::fmt::Write;
+                let _ = write!(&mut o, "%{b:02x}");
+            }
+        }
+    }
+    o
+}
+
+fn path_key(p: &Path) -> String {
+    let parts: Vec<String> = p.components().map(|c| name_key(c.as_os_str())).collect();
+    parts.join("/")
 }
 
 fn file_mtime(md: &std::fs::Metadata) -> u128 {
@@ -216,41 +265,51 @@ pub fn namespaces(model_path: &str) -> (String, String) {
 
 /// 공유 캐시 경로. `KLAW_KNP_CACHE` 가 있으면 그것(빈값/off/0/none 이면 끔),
 /// 없으면 `XDG_CACHE_HOME` 또는 `$HOME/.cache` 아래 `klaw/knp.sqlite`.
+/// 환경변수 값은 UTF-8 이 아니어도 그대로 경로로 받는다(없는 것으로 보고 다른 곳에 쓰지 않는다).
 pub fn default_store_path() -> Option<PathBuf> {
-    default_store_path_for(
-        std::env::var("KLAW_KNP_CACHE").ok().as_deref(),
-        std::env::var("XDG_CACHE_HOME").ok().as_deref(),
-        std::env::var("HOME").ok().as_deref(),
-    )
+    if let Some(v) = std::env::var_os("KLAW_KNP_CACHE") {
+        if let Some(s) = v.to_str() {
+            let low = s.to_ascii_lowercase();
+            if matches!(low.as_str(), "" | "off" | "0" | "none") {
+                return None;
+            }
+            return Some(PathBuf::from(s));
+        }
+        return Some(PathBuf::from(v));
+    }
+    let xdg = std::env::var("XDG_CACHE_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    default_store_path_for(None, xdg.as_deref(), home.as_deref())
 }
 
-/// `default_store_path` 의 환경변수 없는 계산. 상대 `XDG_CACHE_HOME` 은 XDG 규격대로 무시한다.
+/// `default_store_path` 의 환경변수 없는 계산.
+/// - `KLAW_KNP_CACHE` 는 앞뒤 공백을 조용히 자르지 않는다. 자르면 사용자가 적은 경로와 다른 곳에
+///   캐시를 쓰거나 반대로 꺼진 줄 모르게 된다(#815).
+/// - 상대 경로 `XDG_CACHE_HOME` 은 XDG 규격대로 무시하고, 상대 경로 `HOME` 도 작업 디렉터리에 따라
+///   캐시 위치가 달라지지 않게 받지 않는다(#815).
 pub fn default_store_path_for(
     knp_cache: Option<&str>,
     xdg: Option<&str>,
     home: Option<&str>,
 ) -> Option<PathBuf> {
     if let Some(p) = knp_cache {
-        let trimmed = p.trim();
-        let low = trimmed.to_ascii_lowercase();
+        let low = p.to_ascii_lowercase();
         if matches!(low.as_str(), "" | "off" | "0" | "none") {
             return None;
         }
-        return Some(PathBuf::from(trimmed));
+        return Some(PathBuf::from(p));
     }
     if let Some(xdg) = xdg {
-        let trimmed = xdg.trim();
         // XDG 규격: 상대 경로는 무시한다. 그대로 쓰면 작업 디렉터리에 따라 캐시 위치가 달라진다.
-        if !trimmed.is_empty() && Path::new(trimmed).is_absolute() {
-            return Some(PathBuf::from(trimmed).join("klaw").join("knp.sqlite"));
+        if !xdg.is_empty() && Path::new(xdg).is_absolute() {
+            return Some(PathBuf::from(xdg).join("klaw").join("knp.sqlite"));
         }
     }
     let home = home?;
-    let trimmed = home.trim();
-    if trimmed.is_empty() {
+    if home.is_empty() || !Path::new(home).is_absolute() {
         return None;
     }
-    Some(PathBuf::from(trimmed).join(".cache").join("klaw").join("knp.sqlite"))
+    Some(PathBuf::from(home).join(".cache").join("klaw").join("knp.sqlite"))
 }
 
 pub struct Store {
@@ -283,7 +342,13 @@ impl Store {
         )
         .map_err(|e| e.to_string())?;
         let (ns_morph, ns_gram) = namespaces(model_path);
-        Ok(Store { conn, ns_morph, ns_gram, pending: Vec::new(), broken: None })
+        let mut st = Store { conn, ns_morph, ns_gram, pending: Vec::new(), broken: None };
+        // 옛 이름공간(다른 판·다른 모델)의 행이 영구히 남아 캐시 파일이 끝없이 자라고,
+        // 지울 길이 없었다. 파일이 상한을 넘으면 이 자리에서 줄인다(#815).
+        if let Err(e) = st.trim_rows() {
+            st.degrade(format!("캐시 정리 실패({e})"));
+        }
+        Ok(st)
     }
 
     pub fn open_default(model_path: &str) -> Option<Store> {
@@ -342,9 +407,33 @@ impl Store {
         }
     }
 
+    /// 저장한 값 그대로(서명 포함)를 돌려준다. 서명이 없거나 열쇠와 맞지 않으면(다른 판·다른 도구가
+    /// 쓴 값, 손상) 캐시 없음으로 본다. 이 판이 쓴 값만 믿기 위해서다(#815).
+    fn get_signed(&mut self, ns: &str, k: &str) -> Option<String> {
+        let raw = self.lookup_raw(ns, k)?;
+        if !verify_sig(ns, k, &raw) {
+            return None;
+        }
+        Some(raw)
+    }
+
+    /// 값을 서명과 함께 저장할 JSON 글자열로 만든다. 서명은 값(열쇠 차례를 지킨 글자열)에
+    /// 이름공간·열쇠를 이어 붙여 섞은 것이라, 값이나 열쇠가 바뀌면 맞지 않는다.
+    fn signed(ns: &str, k: &str, body: serde_json::Value) -> Option<String> {
+        let m = match body {
+            serde_json::Value::Object(m) => m,
+            _ => return None,
+        };
+        let unsigned = serde_json::to_string(&serde_json::Value::Object(m.clone())).ok()?;
+        let sig = value_sig(ns, k, &unsigned);
+        let mut m = m;
+        m.insert("sig".into(), serde_json::Value::String(sig));
+        serde_json::to_string(&serde_json::Value::Object(m)).ok()
+    }
+
     pub fn get_morph(&mut self, body: &str, n_refs: usize, pfx: &str) -> Option<Option<Vec<(K, String)>>> {
         let k = serde_json::to_string(&(body, n_refs, pfx)).ok()?;
-        let v = self.lookup_raw(&self.ns_morph.clone(), &k)?;
+        let v = self.get_signed(&self.ns_morph.clone(), &k)?;
         let val: serde_json::Value = serde_json::from_str(&v).ok()?;
         let u = val.get("u")?;
         if u.is_null() {
@@ -379,14 +468,14 @@ impl Store {
             return;
         }
         let Ok(k) = serde_json::to_string(&(body, n_refs, pfx)) else { return };
-        let val = match units {
+        let body_json = match units {
             None => serde_json::json!({"u": serde_json::Value::Null}),
             Some(us) => {
                 let pairs: Vec<[&str; 2]> = us.iter().map(|(kind, s)| [kind.as_str(), s.as_str()]).collect();
                 serde_json::json!({"u": pairs})
             }
         };
-        let Ok(v) = serde_json::to_string(&val) else { return };
+        let Some(v) = Self::signed(&self.ns_morph.clone(), &k, body_json) else { return };
         self.pending.push((self.ns_morph.clone(), k, v));
         if self.pending.len() >= FLUSH_BATCH {
             self.flush_or_degrade();
@@ -396,11 +485,16 @@ impl Store {
     pub fn get_gram(&mut self, units: &[(K, String)]) -> Option<Res> {
         let pairs: Vec<[&str; 2]> = units.iter().map(|(kind, s)| [kind.as_str(), s.as_str()]).collect();
         let k = serde_json::to_string(&pairs).ok()?;
-        let v = self.lookup_raw(&self.ns_gram.clone(), &k)?;
+        let v = self.get_signed(&self.ns_gram.clone(), &k)?;
         let val: serde_json::Value = serde_json::from_str(&v).ok()?;
         let res = Res::from_json(&val)?;
+        // 실패 결과는 단위 대조를 할 읽기가 없어 그대로 최종 결과가 된다. 이 층은 실패를 저장하지
+        // 않으므로 실패가 캐시에 있다는 것 자체가 다른 판·다른 도구의 값이다. 쓰지 않는다(#815).
+        if !res.ok {
+            return None;
+        }
         // 단위와 대응하지 않는 결과(다른 단위의 결과·무관한 명사구)는 무효로 본다.
-        if res.ok && !crate::np::readings_match_units(units, &res.readings) {
+        if !crate::np::readings_match_units(units, &res.readings) {
             return None;
         }
         Some(res)
@@ -410,9 +504,14 @@ impl Store {
         if self.broken.is_some() {
             return;
         }
+        // 실패 결과는 읽기가 없어 단위와 대조할 것이 없고, 다시 계산해도 같은 값이다(같은 단위 → 같은 결과).
+        // 넣지 않는다(#815).
+        if !res.ok {
+            return;
+        }
         let pairs: Vec<[&str; 2]> = units.iter().map(|(kind, s)| [kind.as_str(), s.as_str()]).collect();
         let Ok(k) = serde_json::to_string(&pairs) else { return };
-        let Ok(v) = serde_json::to_string(&res.to_json()) else { return };
+        let Some(v) = Self::signed(&self.ns_gram.clone(), &k, res.to_json()) else { return };
         self.pending.push((self.ns_gram.clone(), k, v));
         if self.pending.len() >= FLUSH_BATCH {
             self.flush_or_degrade();
@@ -435,19 +534,20 @@ impl Store {
         if self.pending.is_empty() {
             return Ok(0);
         }
-        let n = self.pending.len();
-        let r = self.flush_inner();
-        if r.is_err() {
-            self.pending.clear();
-        }
-        r.map(|_| n)
+        // 넣을 값을 먼저 떼어 낸다. 성공했는데도 `pending` 을 그대로 두면 상한(FLUSH_BATCH)에 닿은
+        // 뒤부터는 넣을 때마다 쌓인 전건을 다시 넣고 목록은 계속 자란다(입력 길이에 비례하는 메모리,
+        // 재삽입은 제곱). 실패해도 떼어 낸 값은 버려 상한을 넘겨 쌓이지 않는다(#815).
+        let batch = std::mem::take(&mut self.pending);
+        let n = batch.len();
+        self.flush_inner(&batch)?;
+        Ok(n)
     }
 
-    fn flush_inner(&mut self) -> Result<(), String> {
+    fn flush_inner(&mut self, batch: &[(String, String, String)]) -> Result<(), String> {
         self.conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| e.to_string())?;
         let res = (|| -> Result<(), rusqlite::Error> {
             let mut stmt = self.conn.prepare_cached("INSERT OR REPLACE INTO kv (ns, k, v) VALUES (?1, ?2, ?3)")?;
-            for (ns, k, v) in &self.pending {
+            for (ns, k, v) in batch {
                 stmt.execute(params![ns, k, v])?;
             }
             Ok(())
@@ -465,6 +565,61 @@ impl Store {
                 Err(e.to_string())
             }
         }
+    }
+
+    /// 캐시 파일의 행 수를 상한 아래로 줄인다. 다른 이름공간(옛 판·옛 모델)의 행부터 지우고,
+    /// 그래도 넘으면 이 이름공간에서 열쇠가 작은 행부터 지운다. 캐시는 언제든 버릴 수 있는 값이라
+    /// 무엇을 지워도 결과는 같고 다음 입력이 다시 채운다(#815).
+    fn trim_rows(&mut self) -> Result<(), String> {
+        self.trim_rows_to(MAX_ROWS)
+    }
+
+    /// 상한을 인자로 받는 `trim_rows`(시험에서 작은 상한으로 돌린다).
+    fn trim_rows_to(&mut self, max_rows: i64) -> Result<(), String> {
+        let count_all = |conn: &Connection| -> Result<i64, String> {
+            conn.query_row("SELECT COUNT(*) FROM kv", [], |r| r.get(0)).map_err(|e| e.to_string())
+        };
+        let total = count_all(&self.conn)?;
+        if total <= max_rows {
+            return Ok(());
+        }
+        let stale = self
+            .conn
+            .execute("DELETE FROM kv WHERE ns NOT IN (?1, ?2)", params![self.ns_morph, self.ns_gram])
+            .map_err(|e| e.to_string())?;
+        if stale > 0 {
+            eprintln!("[안내] 명사구 캐시에서 옛 이름공간 {stale}건을 지웠습니다(다른 판·다른 모델의 값)");
+        }
+        // 두 이름공간에 나뉘어 있어 각각은 상한 아래여도 합이 넘을 수 있다. 많은 쪽에서 열쇠가
+        // 작은 행부터 지운다(캐시는 언제든 버릴 수 있는 값이라 무엇을 지워도 결과는 같다).
+        loop {
+            let total = count_all(&self.conn)?;
+            if total <= max_rows {
+                break;
+            }
+            let mut best: Option<(String, i64)> = None;
+            for ns in [self.ns_morph.clone(), self.ns_gram.clone()] {
+                let n: i64 = self
+                    .conn
+                    .query_row("SELECT COUNT(*) FROM kv WHERE ns = ?1", params![ns], |r| r.get(0))
+                    .map_err(|e| e.to_string())?;
+                if best.as_ref().map(|(_, b)| n > *b).unwrap_or(true) {
+                    best = Some((ns, n));
+                }
+            }
+            let Some((ns, n)) = best else { break };
+            if n <= 0 {
+                break;
+            }
+            let del = (total - max_rows).min(n);
+            self.conn
+                .execute(
+                    "DELETE FROM kv WHERE ns = ?1 AND k IN (SELECT k FROM kv WHERE ns = ?1 ORDER BY k LIMIT ?2)",
+                    params![ns, del],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 }
 
@@ -801,6 +956,162 @@ mod fix755_tests {
         let (m1, _) = namespaces(base.to_str().unwrap());
         let (m2, _) = namespaces(base.to_str().unwrap());
         assert_eq!(m1, m2, "순환 링크에서 지문이 흔들립니다");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod fix815_tests {
+    use super::*;
+
+    fn tmpdir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("klaw_knp_815_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn failure_results_are_not_stored() {
+        let dir = tmpdir("nofail");
+        let db = dir.join("knp.sqlite");
+        let mut st = Store::open(&db, "test-model-815").unwrap();
+        let fail = Res { ok: false, why: Some("grammar"), readings: vec![], heads: vec![], truncated: false };
+        st.put_gram(&[(K::N, "승인".to_string())], &fail);
+        assert_eq!(st.pending_len(), 0, "실패 결과를 캐시에 넣었습니다");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signed_value_is_bound_to_its_key() {
+        let dir = tmpdir("sigkey");
+        let db = dir.join("knp.sqlite");
+        let units = Some(vec![(K::N, "승인".to_string())]);
+        {
+            let mut st = Store::open(&db, "test-model-815-sig").unwrap();
+            st.put_morph("승인", 0, "Qref", &units);
+            st.flush().unwrap();
+        }
+        // 다른 본문의 값 자리로 옮겨 본다(열쇠만 바뀐 캐시). 서명이 열쇠를 묶으므로 쓰지 않아야 한다.
+        {
+            let st = Store::open(&db, "test-model-815-sig").unwrap();
+            let k_other = serde_json::to_string(&("지명", 0usize, "Qref")).unwrap();
+            st.conn
+                .execute("UPDATE kv SET k = ?1 WHERE ns = ?2", params![k_other, st.ns_morph])
+                .unwrap();
+        }
+        let mut st = Store::open(&db, "test-model-815-sig").unwrap();
+        assert!(st.get_morph("지명", 0, "Qref").is_none(), "열쇠를 바꾼 값이 그대로 통과했습니다");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unsigned_values_are_rejected() {
+        let dir = tmpdir("nosig");
+        let db = dir.join("knp.sqlite");
+        let model = "test-model-815-nosig";
+        let (ns_m, _) = namespaces(model);
+        {
+            let st = Store::open(&db, model).unwrap();
+            let k = serde_json::to_string(&("승인", 0usize, "Qref")).unwrap();
+            st.conn
+                .execute(
+                    "INSERT INTO kv (ns, k, v) VALUES (?1, ?2, ?3)",
+                    params![ns_m, k, r#"{"u":[["N","승인"]]}"#],
+                )
+                .unwrap();
+        }
+        let mut st = Store::open(&db, model).unwrap();
+        assert!(st.get_morph("승인", 0, "Qref").is_none(), "서명이 없는 값이 그대로 통과했습니다");
+        assert!(!st.degraded(), "서명 불일치는 캐시를 끊는 오류가 아니다");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_namespaces_are_trimmed() {
+        let dir = tmpdir("trim");
+        let db = dir.join("knp.sqlite");
+        let model = "test-model-815-trim";
+        let (ns_m, ns_g) = namespaces(model);
+        {
+            let st = Store::open(&db, model).unwrap();
+            for i in 0..10 {
+                st.conn
+                    .execute(
+                        "INSERT INTO kv (ns, k, v) VALUES (?1, ?2, ?3)",
+                        params![format!("rmold{i}"), format!("k{i}"), "{}"],
+                    )
+                    .unwrap();
+            }
+            for i in 0..3 {
+                st.conn
+                    .execute(
+                        "INSERT INTO kv (ns, k, v) VALUES (?1, ?2, ?3)",
+                        params![ns_m, format!("k{i}"), "{}"],
+                    )
+                    .unwrap();
+                st.conn
+                    .execute(
+                        "INSERT INTO kv (ns, k, v) VALUES (?1, ?2, ?3)",
+                        params![ns_g, format!("g{i}"), "{}"],
+                    )
+                    .unwrap();
+            }
+        }
+        let mut st = Store::open(&db, model).unwrap();
+        st.trim_rows_to(5).unwrap();
+        let count = |st: &Store| -> i64 { st.conn.query_row("SELECT COUNT(*) FROM kv", [], |r| r.get(0)).unwrap() };
+        let oldest = |st: &Store| -> i64 {
+            st.conn
+                .query_row("SELECT COUNT(*) FROM kv WHERE ns NOT IN (?1, ?2)", params![ns_m, ns_g], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(oldest(&st), 0, "옛 이름공간의 행이 남았습니다");
+        assert!(count(&st) <= 5, "상한 아래로 줄이지 못했습니다: {}", count(&st));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_fingerprint_separates_names_that_lossy_conversion_merges() {
+        let dir = tmpdir("names");
+        let base = dir.join("model");
+        std::fs::create_dir_all(base.join("a")).unwrap();
+        std::fs::write(base.join("a").join("b"), b"A").unwrap();
+        let (m1, _) = namespaces(base.to_str().unwrap());
+
+        // `a\\b` 라는 이름의 파일은 손실 변환에서 `a/b` 로 적혀 `a/b` 폴더와 같은 지문이 되었다.
+        std::fs::remove_dir_all(base.join("a")).unwrap();
+        std::fs::write(base.join("a\\b"), b"A").unwrap();
+        let (m2, _) = namespaces(base.to_str().unwrap());
+        assert_ne!(m1, m2, "역슬래시가 든 이름과 폴더 경계가 같은 지문이 되었습니다");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_path_is_not_silently_trimmed() {
+        // 앞뒤 공백을 자르면 사용자가 적은 경로와 다른 곳에 쓴다(#815).
+        assert_eq!(
+            default_store_path_for(Some(" /abs/cache "), None, None),
+            Some(PathBuf::from(" /abs/cache "))
+        );
+        // 상대 경로 HOME 은 작업 디렉터리에 따라 캐시 위치가 달라진다.
+        assert_eq!(default_store_path_for(None, None, Some("rel/home")), None);
+        assert_eq!(
+            default_store_path_for(None, None, Some("/home/u")),
+            Some(PathBuf::from("/home/u/.cache/klaw/knp.sqlite"))
+        );
+    }
+
+    #[test]
+    fn flush_return_counts_only_new_keys() {
+        let dir = tmpdir("flushcount");
+        let db = dir.join("knp.sqlite");
+        let mut st = Store::open(&db, "test-model-815-flush").unwrap();
+        st.put_morph("가", 0, "Qref", &Some(vec![(K::N, "가".to_string())]));
+        st.put_morph("나", 0, "Qref", &Some(vec![(K::N, "나".to_string())]));
+        assert_eq!(st.flush().unwrap(), 2);
+        assert_eq!(st.pending_len(), 0);
+        assert_eq!(st.flush().unwrap(), 0, "저장한 것을 다시 세었습니다");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
