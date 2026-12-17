@@ -57,14 +57,38 @@ pub fn check_email(email: &str) -> Option<&'static str> {
     None
 }
 
-pub fn extract_co_authors(body: &str) -> Vec<String> {
-    let rx = Regex::new(r"(?im)^\s*Co-authored-by:\s*.*?<([^>\s]+)>").expect("valid co-author regex");
-    rx.captures_iter(body)
-        .filter_map(|c| c.get(1).map(|m| m.as_str().trim().to_string()))
-        .collect()
+pub fn check_committer_email(email: &str) -> Option<&'static str> {
+    let norm = email.trim().to_lowercase();
+    // GitHub 웹 머지·스쿼시 커밋의 기본 Committer 주소만 예외 허용
+    if norm == "noreply@github.com" {
+        return None;
+    }
+    check_email(email)
 }
 
-pub fn check_commit(commit: &str, author_email: &str, subject: &str, body: &str) -> Vec<Violation> {
+pub fn extract_co_authors(body: &str) -> Vec<String> {
+    let line_rx = Regex::new(r"(?im)^\s*Co-authored-by:\s*(.+)$").expect("valid co-author line regex");
+    let angle_rx = Regex::new(r"<([^>]*)>").expect("valid angle email regex");
+    let bare_rx = Regex::new(r"([^\s<>]+@[^\s<>]+)").expect("valid bare email regex");
+    let mut out = Vec::new();
+    for cap in line_rx.captures_iter(body) {
+        let rest = cap[1].trim();
+        if let Some(a) = angle_rx.captures(rest) {
+            out.push(a[1].trim().to_string());
+        } else if let Some(b) = bare_rx.captures(rest) {
+            out.push(b[1].trim().to_string());
+        }
+    }
+    out
+}
+
+pub fn check_commit_with_committer(
+    commit: &str,
+    author_email: &str,
+    committer_email: &str,
+    subject: &str,
+    body: &str,
+) -> Vec<Violation> {
     let mut out = Vec::new();
     if let Some(reason) = check_email(author_email) {
         out.push(Violation {
@@ -72,6 +96,15 @@ pub fn check_commit(commit: &str, author_email: &str, subject: &str, body: &str)
             subject: subject.to_string(),
             field: "Author",
             email: author_email.to_string(),
+            reason,
+        });
+    }
+    if let Some(reason) = check_committer_email(committer_email) {
+        out.push(Violation {
+            commit: commit.to_string(),
+            subject: subject.to_string(),
+            field: "Committer",
+            email: committer_email.to_string(),
             reason,
         });
     }
@@ -89,9 +122,16 @@ pub fn check_commit(commit: &str, author_email: &str, subject: &str, body: &str)
     out
 }
 
-fn iter_git_commits(rev_range: &str, cwd: Option<&str>) -> Result<Vec<(String, String, String, String)>, String> {
+pub fn check_commit(commit: &str, author_email: &str, subject: &str, body: &str) -> Vec<Violation> {
+    check_commit_with_committer(commit, author_email, "noreply@github.com", subject, body)
+}
+
+fn iter_git_commits(
+    rev_range: &str,
+    cwd: Option<&str>,
+) -> Result<Vec<(String, String, String, String, String)>, String> {
     let mut cmd = Command::new("git");
-    cmd.args(["log", "--format=%H%x1f%ae%x1f%s%x1f%B%x1e", rev_range]);
+    cmd.args(["log", "--format=%H%x1f%ae%x1f%ce%x1f%s%x1f%B%x1e", rev_range]);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -107,13 +147,23 @@ fn iter_git_commits(rev_range: &str, cwd: Option<&str>) -> Result<Vec<(String, S
         if rec.is_empty() {
             continue;
         }
-        let mut parts = rec.splitn(4, '\x1f');
-        let (Some(sha), Some(ae), Some(subj), Some(body)) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
+        let mut parts = rec.splitn(5, '\x1f');
+        let (Some(sha), Some(ae), Some(ce), Some(subj), Some(body)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
             continue;
         };
-        commits.push((sha.to_string(), ae.to_string(), subj.to_string(), body.to_string()));
+        commits.push((
+            sha.to_string(),
+            ae.to_string(),
+            ce.to_string(),
+            subj.to_string(),
+            body.to_string(),
+        ));
     }
     Ok(commits)
 }
@@ -161,8 +211,8 @@ pub fn run(args: &[String]) -> i32 {
     };
     let count = commits.len();
     let mut violations = Vec::new();
-    for (sha, ae, subj, body) in &commits {
-        violations.extend(check_commit(sha, ae, subj, body));
+    for (sha, ae, ce, subj, body) in &commits {
+        violations.extend(check_commit_with_committer(sha, ae, ce, subj, body));
     }
     if violations.is_empty() {
         println!("commit-authors OK ({count} commit(s) checked)");
@@ -212,5 +262,55 @@ mod tests {
         let v = check_commit("abcdef123456", "12345+user@users.noreply.github.com", "feat: test", body);
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].field, "Co-authored-by");
+
+        // 꺾쇠 안 공백 및 꺾쇠 없는 이메일 표기도 차단해야 한다 (#656).
+        let spaced = "feat: test\n\nCo-authored-by: Claude < noreply@anthropic.com >\nCo-authored-by: Bot codex@openai.com\n";
+        let v2 = check_commit("abcdef123456", "12345+user@users.noreply.github.com", "feat: test", spaced);
+        assert_eq!(v2.len(), 2, "{v2:?}");
+        assert_eq!(v2[0].email, "noreply@anthropic.com");
+        assert_eq!(v2[1].email, "codex@openai.com");
+    }
+
+    #[test]
+    fn checks_committer_email_while_allowing_github_web_merge_committer() {
+        let dir = std::env::temp_dir().join(format!("klaw_commit_authors_ce_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str], envs: &[(&str, &str)]| {
+            let mut cmd = Command::new("git");
+            cmd.args(args).current_dir(&dir);
+            for (k, v) in envs {
+                cmd.env(k, v);
+            }
+            let st = cmd.status().unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"], &[]);
+        std::fs::write(dir.join("a.txt"), "1\n").unwrap();
+        git(&["add", "."], &[]);
+        git(
+            &["commit", "-qm", "web merge style"],
+            &[
+                ("GIT_AUTHOR_NAME", "User"),
+                ("GIT_AUTHOR_EMAIL", "12345+user@users.noreply.github.com"),
+                ("GIT_COMMITTER_NAME", "GitHub"),
+                ("GIT_COMMITTER_EMAIL", "noreply@github.com"),
+            ],
+        );
+        let cwd = dir.to_string_lossy().into_owned();
+        assert_eq!(run(&["--range".into(), "HEAD".into(), "--cwd".into(), cwd.clone()]), 0);
+
+        std::fs::write(dir.join("a.txt"), "2\n").unwrap();
+        git(
+            &["commit", "-aqm", "bad committer"],
+            &[
+                ("GIT_AUTHOR_NAME", "User"),
+                ("GIT_AUTHOR_EMAIL", "12345+user@users.noreply.github.com"),
+                ("GIT_COMMITTER_NAME", "Agent"),
+                ("GIT_COMMITTER_EMAIL", "noreply@anthropic.com"),
+            ],
+        );
+        assert_eq!(run(&["--range".into(), "HEAD~1..HEAD".into(), "--cwd".into(), cwd]), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

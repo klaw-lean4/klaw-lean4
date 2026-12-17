@@ -833,6 +833,7 @@ fn check_pdf_manifest(root: &Path, guide: &Path, check_pdf: bool) -> Vec<String>
         }
     };
 
+    let mut seen_pdfs: HashMap<String, &str> = HashMap::new();
     for lang in LANGS {
         let Some(ent) = man.get(lang).filter(|v| v.is_object()) else {
             pdf_issues.push(format!(
@@ -846,10 +847,27 @@ fn check_pdf_manifest(root: &Path, guide: &Path, check_pdf: bool) -> Vec<String>
             ));
         }
         let default_name = format!("klaw-guide-{lang}.pdf");
-        let pdf_name = ent["pdf"].as_str().unwrap_or(&default_name);
+        let pdf_name = match ent.get("pdf") {
+            Some(v) => match v.as_str() {
+                Some(s) if !s.is_empty() => s,
+                _ => {
+                    pdf_issues.push(format!(
+                        "docs/guide/pdf/manifest.json 의 pdf 파일명이 올바르지 않음 ({lang})"
+                    ));
+                    continue;
+                }
+            },
+            None => &default_name,
+        };
         if !is_safe_pdf_filename(pdf_name) {
             pdf_issues.push(format!(
                 "docs/guide/pdf/manifest.json 의 pdf 파일명이 올바르지 않음 ({lang}: {pdf_name})"
+            ));
+            continue;
+        }
+        if let Some(prev_lang) = seen_pdfs.insert(pdf_name.to_string(), lang) {
+            pdf_issues.push(format!(
+                "docs/guide/pdf/manifest.json 의 pdf 파일명이 중복됨 ({prev_lang}, {lang}: {pdf_name})"
             ));
             continue;
         }
@@ -923,6 +941,15 @@ mod tests {
         fs::write(pdf_dir.join("manifest.json"), traversal_man.to_string()).unwrap();
         let trav_issues = check_pdf_manifest(&root, &guide, true);
         assert!(trav_issues.iter().any(|m| m.contains("파일명이 올바르지 않음")), "{trav_issues:?}");
+
+        // #630: ko/en 이 같은 PDF 파일명을 가리키면 거부
+        let dup_man = serde_json::json!({
+            "ko": { "pdf": "klaw-guide-en.pdf", "source_sha256": h_ko },
+            "en": { "pdf": "klaw-guide-en.pdf", "source_sha256": h_en }
+        });
+        fs::write(pdf_dir.join("manifest.json"), dup_man.to_string()).unwrap();
+        let dup_issues = check_pdf_manifest(&root, &guide, true);
+        assert!(dup_issues.iter().any(|m| m.contains("중복됨")), "{dup_issues:?}");
 
         // 손상된 manifest.json 을 조용히 통과시키지 않고 오류로 보고
         fs::write(pdf_dir.join("manifest.json"), "{broken json").unwrap();

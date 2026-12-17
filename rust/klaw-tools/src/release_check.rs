@@ -112,9 +112,66 @@ fn result_paths_changed(root: &Path, a: &str, b: &str) -> Result<Vec<String>, St
     let mut args = vec!["diff", "--name-only", a, b, "--"];
     args.extend_from_slice(RESULT_PATHS);
     let out = git_cmd(root, &args)?;
-    let mut files: Vec<String> = out.split_whitespace().map(String::from).collect();
+    let mut files: Vec<String> = out.lines().map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
     files.sort();
     Ok(files)
+}
+
+fn result_paths_changed_worktree(root: &Path, base: &str) -> Result<Vec<String>, String> {
+    let mut set = std::collections::BTreeSet::new();
+    let mut diff_args = vec!["diff", "--name-only", base, "--"];
+    diff_args.extend_from_slice(RESULT_PATHS);
+    let diff_out = git_cmd(root, &diff_args)?;
+    for line in diff_out.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        set.insert(line.to_string());
+    }
+    let mut untracked_args = vec!["ls-files", "--others", "--exclude-standard", "--"];
+    untracked_args.extend_from_slice(RESULT_PATHS);
+    let untracked_out = git_cmd(root, &untracked_args)?;
+    for line in untracked_out.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        set.insert(line.to_string());
+    }
+    Ok(set.into_iter().collect())
+}
+
+fn is_valid_iso_date(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    let (Ok(y), Ok(m), Ok(d)) = (
+        s[0..4].parse::<u32>(),
+        s[5..7].parse::<u32>(),
+        s[8..10].parse::<u32>(),
+    ) else {
+        return false;
+    };
+    let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+    let max_d = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if leap { 29 } else { 28 },
+        _ => return false,
+    };
+    (1..=max_d).contains(&d)
+}
+
+fn is_hex64_lower(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn fence_delim(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_start();
+    let ch = trimmed.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == ch).count();
+    if count >= 3 {
+        Some((ch, count))
+    } else {
+        None
+    }
 }
 
 fn required_bump(prev: Option<Semver>, changed: &[String]) -> &'static str {
@@ -164,7 +221,20 @@ fn changelog_sections(text: &str) -> Vec<Section> {
 
     let lines: Vec<&str> = text.lines().collect();
     let mut headers: Vec<(usize, String, Option<String>, Option<String>)> = Vec::new();
+    let mut in_fence: Option<(char, usize)> = None;
     for (i, ln) in lines.iter().enumerate() {
+        if let Some((fch, fcnt)) = in_fence {
+            if let Some((ch, cnt)) = fence_delim(ln) {
+                if ch == fch && cnt >= fcnt && ln.trim().chars().all(|c| c == ch) {
+                    in_fence = None;
+                }
+            }
+            continue;
+        }
+        if let Some(d) = fence_delim(ln) {
+            in_fence = Some(d);
+            continue;
+        }
         if let Some(c) = sec_re.captures(ln) {
             headers.push((
                 i,
@@ -244,7 +314,11 @@ fn run_check_impl(root: &Path, head: &str, allow_major: bool, worktree: bool) ->
         Err(e) => res.push((false, format!("지난 릴리스 태그 확인 실패: {e}"))),
         Ok(None) => res.push((true, "지난 릴리스 태그 없음: 첫 릴리스".into())),
         Ok(Some((prev_v, prev_name))) => {
-            let changed = match result_paths_changed(root, &prev_name, head) {
+            let changed = match if worktree {
+                result_paths_changed_worktree(root, &prev_name)
+            } else {
+                result_paths_changed(root, &prev_name, head)
+            } {
                 Ok(changed) => changed,
                 Err(e) => {
                     res.push((false, format!("결과 경로 변경 조회 실패: {e}")));
@@ -280,20 +354,20 @@ fn run_check_impl(root: &Path, head: &str, allow_major: bool, worktree: bool) ->
         ));
         return res;
     };
+    let dates_valid = sec.date.as_deref().is_some_and(is_valid_iso_date)
+        && sec.data.as_deref().is_some_and(is_valid_iso_date);
     res.push((
-        sec.date.is_some() && sec.data.is_some(),
+        dates_valid,
         format!(
-            "[{ver_text}] 절 제목에 릴리스 날짜와 데이터 날짜: {} · {}",
+            "[{ver_text}] 절 제목에 유효한 릴리스 날짜와 데이터 날짜: {} · {}",
             sec.date.as_deref().unwrap_or("None"),
             sec.data.as_deref().unwrap_or("None")
         ),
     ));
-    let build_marker = sec
-        .build
-        .as_deref()
-        .map(|s| format!("- 빌드 커밋: `{s}`"))
-        .unwrap_or_default();
-    let non_empty_body = !sec.body.replace(&build_marker, "").trim().is_empty();
+    let non_empty_body = sec.body.lines().any(|ln| {
+        let t = ln.trim();
+        !t.is_empty() && !t.starts_with("- 빌드 커밋:") && !t.starts_with("- 비교:")
+    });
     res.push((non_empty_body, format!("[{ver_text}] 절에 변경 내용이 있음")));
 
     let snap = show_file(root, rev, "README.md")
@@ -315,13 +389,21 @@ fn run_check_impl(root: &Path, head: &str, allow_major: bool, worktree: bool) ->
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
     {
         Some(v) if v.is_object() => {
-            let ok = v["date"].as_str() == Some(data_date)
-                && v["sha256"].as_str().map(|s| !s.is_empty()).unwrap_or(false);
+            let bodies = v.get("bodies").and_then(Value::as_u64).unwrap_or(0);
+            let targets_ok = v
+                .get("targets")
+                .and_then(Value::as_object)
+                .is_some_and(|m| !m.is_empty());
+            let sha_ok = v.get("sha256").and_then(Value::as_str).is_some_and(is_hex64_lower);
+            let ok = is_valid_iso_date(data_date)
+                && v.get("date").and_then(Value::as_str) == Some(data_date)
+                && sha_ok
+                && bodies > 0
+                && targets_ok;
             res.push((
                 ok,
                 format!(
-                    "스냅샷 목록 {snap_rel} 이 있고 날짜가 맞음 (본문 {}건)",
-                    v["bodies"].as_u64().unwrap_or(0)
+                    "스냅샷 목록 {snap_rel} 이 유효하고 날짜가 맞음 (본문 {bodies}건)"
                 ),
             ));
         }
@@ -350,7 +432,11 @@ fn run_check_impl(root: &Path, head: &str, allow_major: bool, worktree: bool) ->
     let anc = git_ok(root, &["merge-base", "--is-ancestor", sha, head]);
     let short = &sha[..sha.len().min(12)];
     res.push((anc, format!("빌드 커밋 {short} 이 릴리스 머리의 조상")));
-    let changed = match result_paths_changed(root, sha, head) {
+    let changed = match if worktree {
+        result_paths_changed_worktree(root, sha)
+    } else {
+        result_paths_changed(root, sha, head)
+    } {
         Ok(changed) => changed,
         Err(e) => {
             res.push((false, format!("결과 경로 변경 조회 실패: {e}")));
@@ -375,10 +461,9 @@ fn run_check_impl(root: &Path, head: &str, allow_major: bool, worktree: bool) ->
 
 fn prepare(root: &Path, ver: &str, data: &str, build: &str, date: &str) -> Result<(), String> {
     parse_version(ver)?;
-    let date_re = Regex::new(r"^\d{4}-\d{2}-\d{2}$").unwrap();
     for d in [data, date] {
-        if !date_re.is_match(d) {
-            return Err(format!("날짜 형식이 YYYY-MM-DD 가 아님: {d:?}"));
+        if !is_valid_iso_date(d) {
+            return Err(format!("유효한 YYYY-MM-DD 달력 날짜가 아님: {d:?}"));
         }
     }
     let full = git_cmd(root, &["rev-parse", "--verify", &format!("{build}^{{commit}}")])?
@@ -746,6 +831,82 @@ mod tests {
             previous_tag(&root, "side").unwrap(),
             Some(((0, 9, 0), "v0.9.0".into()))
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn worktree_code_diff_fenced_headers_empty_body_and_invalid_dates_fail() {
+        let root = std::env::temp_dir().join(format!("klaw_release_663_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("rust")).unwrap();
+        fs::create_dir_all(root.join("data/snapshots")).unwrap();
+        let run_git = |args: &[&str]| {
+            let st = Command::new("git").args(args).current_dir(&root).status().unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "test@example.invalid"]);
+        run_git(&["config", "user.name", "Test"]);
+        fs::write(root.join("rust/lib.rs"), "pub fn a() {}\n").unwrap();
+        fs::write(root.join("VERSION"), "0.1.0\n").unwrap();
+        fs::write(
+            root.join("README.md"),
+            "<!-- AUTO_CORPUS_REPORT_START -->\n입력 스냅샷: **2026-12-14**\n<!-- AUTO_CORPUS_REPORT_END -->\n",
+        )
+        .unwrap();
+        let valid_sha = "a".repeat(64);
+        fs::write(
+            root.join("data/snapshots/2026-12-14.json"),
+            format!("{{\"date\":\"2026-12-14\",\"bodies\":10,\"sha256\":\"{valid_sha}\",\"targets\":{{\"law\":{{}}}}}}"),
+        )
+        .unwrap();
+        fs::write(
+            root.join("CHANGELOG.md"),
+            "# Changelog\n\n## [Unreleased]\n\n- 문서 수정\n\n## [0.1.0] - 2026-12-14 · 데이터 2026-12-14\n\n- 첫 릴리스\n",
+        )
+        .unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-qm", "init"]);
+        run_git(&["tag", "v0.1.0"]);
+        let head_sha = git_cmd(&root, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+
+        // 1) 불가능한 날짜는 prepare 에서 거부돼야 한다.
+        assert!(prepare(&root, "0.1.1", "2026-99-99", &head_sha, "2026-12-15").is_err());
+        assert!(prepare(&root, "0.1.1", "2026-02-29", &head_sha, "2026-12-15").is_err());
+
+        // 정상 prepare 후 --worktree 통과 확인
+        prepare(&root, "0.1.1", "2026-12-14", &head_sha, "2026-12-15").unwrap();
+        let ok_res = run_check_impl(&root, "HEAD", false, true);
+        assert!(ok_res.iter().all(|(ok, _)| *ok), "{ok_res:?}");
+
+        // 2) 워킹트리에서 rust/lib.rs 수정 시 --worktree 가 변경을 탐지해 실패해야 한다.
+        fs::write(root.join("rust/lib.rs"), "pub fn a() { let _ = 1; }\n").unwrap();
+        let wt_res = run_check_impl(&root, "HEAD", false, true);
+        assert!(wt_res.iter().any(|(ok, m)| !ok && m.contains("필요 minor")), "{wt_res:?}");
+        assert!(wt_res.iter().any(|(ok, m)| !ok && m.contains("빌드 커밋과 릴리스 머리 사이")), "{wt_res:?}");
+        fs::write(root.join("rust/lib.rs"), "pub fn a() {}\n").unwrap();
+
+        // 3) 펜스 코드 블록 안의 ## [...] 헤더는 절 경계로 자르지 않는다.
+        let fenced_md = "# Changelog\n\n## [Unreleased]\n\n## [0.1.1] - 2026-12-15 · 데이터 2026-12-14\n\n```md\n## [0.0.0] - 2020-01-01\n```\n\n- 유지될 본문\n";
+        let secs = changelog_sections(fenced_md);
+        assert_eq!(secs.len(), 2, "{secs:?}");
+        assert!(secs[1].body.contains("유지될 본문"), "{:?}", secs[1].body);
+
+        // 4) - 빌드 커밋 / - 비교 줄만 남은 빈 절과 0건·불량 해시 스냅샷 거부
+        fs::write(
+            root.join("CHANGELOG.md"),
+            format!("# Changelog\n\n## [Unreleased]\n\n## [0.1.1] - 2026-12-15 · 데이터 2026-12-14\n\n- 빌드 커밋: `{head_sha}`\n- 비교: `v0.1.0...v0.1.1`\n"),
+        )
+        .unwrap();
+        fs::write(
+            root.join("data/snapshots/2026-12-14.json"),
+            r#"{"date":"2026-12-14","bodies":0,"sha256":"x"}"#,
+        )
+        .unwrap();
+        let bad_res = run_check_impl(&root, "HEAD", false, true);
+        assert!(bad_res.iter().any(|(ok, m)| !ok && m.contains("절에 변경 내용이 있음")), "{bad_res:?}");
+        assert!(bad_res.iter().any(|(ok, m)| !ok && m.contains("스냅샷 목록")), "{bad_res:?}");
+
         let _ = fs::remove_dir_all(&root);
     }
 }
