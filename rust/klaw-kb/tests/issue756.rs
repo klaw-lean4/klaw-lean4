@@ -518,6 +518,14 @@ fn json_envelope_arrays_per_item_status_and_normal_messages() {
     assert_eq!(page.total, 2, "배열 봉투 안의 총건수를 0으로 접으면 안 됨");
     assert_eq!(page.items.len(), 2);
 
+    // 총건수가 없는 응답은 0(모름)으로 두고 항목 수로 총건수를 지어내지 않는다.
+    let p = parse_lstrm_ai(r#"{"LsTrmSearch":{"법령용어":{"법령용어명":"분할"}}}"#).unwrap();
+    assert_eq!(
+        p.total, 0,
+        "총건수가 없으면 0으로 두어 페이지 종료를 원본 행 수로 판단한다"
+    );
+    assert_eq!(p.items.len(), 1);
+
     // 무관한 중첩 키만 있는 응답은 인식된 응답이 아니다.
     assert!(
         parse_lstrm_ai(r#"{"foo":{"totalCnt":0}}"#).is_err(),

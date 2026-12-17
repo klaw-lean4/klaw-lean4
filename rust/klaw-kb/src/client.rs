@@ -1175,9 +1175,6 @@ pub fn parse_lstrm_ai(body: &str) -> Result<PageOutcome<LegalTerm>, String> {
                 out.total
             ));
         }
-        if out.total == 0 {
-            out.total = out.items.len() as u64;
-        }
         return Ok(out);
     }
 
@@ -1258,9 +1255,6 @@ pub fn parse_lstrm_ai(body: &str) -> Result<PageOutcome<LegalTerm>, String> {
             out.total
         ));
     }
-    if out.total == 0 {
-        out.total = out.items.len() as u64;
-    }
     Ok(out)
 }
 
@@ -1297,9 +1291,6 @@ pub fn parse_dlytrm(body: &str) -> Result<PageOutcome<DailyTerm>, String> {
                 "dlytrm XML 건수 불일치: total={}, 파싱=0",
                 out.total
             ));
-        }
-        if out.total == 0 {
-            out.total = out.items.len() as u64;
         }
         return Ok(out);
     }
@@ -1353,9 +1344,6 @@ pub fn parse_dlytrm(body: &str) -> Result<PageOutcome<DailyTerm>, String> {
             "dlytrm JSON 건수 불일치: total={}, 파싱=0",
             out.total
         ));
-    }
-    if out.total == 0 {
-        out.total = out.items.len() as u64;
     }
     Ok(out)
 }
