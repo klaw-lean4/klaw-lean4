@@ -21,7 +21,7 @@ use std::sync::OnceLock;
 // ------------------------------------------------------------ 상수 (klawc.py 와 같은 이름)
 
 const CIRCLED: &str = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳㉑㉒㉓㉔㉕㉖㉗㉘㉙㉚㉛㉜㉝㉞㉟㊱㊲㊳㊴㊵㊶㊷㊸㊹㊺㊻㊼㊽㊾㊿";
-const GANADA: &str = "가나다라마바사아자차카타파하";
+const GANADA: &str = "가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허";
 const INFO_TAGS: &[&str] = &["기본정보", "자치법규기본정보", "행정규칙기본정보"];
 const ID_TAGS: &[&str] = &["법령ID", "자치법규ID", "행정규칙ID", "법령일련번호", "자치법규일련번호", "행정규칙일련번호"];
 const NAME_TAGS: &[&str] = &["법령명_한글", "법령명한글", "자치법규명", "행정규칙명", "법령명"];
@@ -85,6 +85,8 @@ struct Rx {
     para_item_head: Regex,
     art_text_head: Regex,
     item_no: Regex,
+    item_lead_no: Regex,
+    mok_lead_no: Regex,
     deleted: Regex,
     lead_circled: Regex,
     /// #318: `^\s*제\s*\d+\s*(편|장|절)(\s|\u3000|\u00a0|$|<)` — 장·절 표제 행
@@ -107,7 +109,10 @@ fn rx() -> &'static Rx {
             // (?m)(?=^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s*(?:\(|（|\s|$))
             art_split: mk(format!(r"(?m)\A{s}*제{s}*{d}+{s}*조(?:{s}*의{s}*{d}+)?{s}*(?:\(|（|{s}|$)")),
             art_citation_line: mk(format!(
-                r"\A{s}*제{s}*{d}+{s}*조(?:{s}*의{s}*{d}+)?{s}+(?:제{s}*{d}+{s}*(?:항|호)|(?:및|또는|과|와|내지|부터|까지)(?:{s}|$))"
+                // #629: `각 호·항·목`·`본문·단서·전단·후단·전문·후문·규정` 명사구가 이어지면 인용 행이다.
+                // #623: 조사(`의·에·을·…`)만 이어지는 행은 인용이 아니다 — `제2조 이 영은 …` 같은
+                //       제목 없는 조의 본문이 인용으로 오인되어 조 경계가 사라졌다.
+                r"\A{s}*제{s}*{d}+{s}*조(?:{s}*의{s}*{d}+)?{s}+(?:제{s}*{d}+{s}*(?:항|호)|각{s}*(?:호|항|목)|(?:본문|단서|전단|후단|전문|후문|규정)(?:에서|에는|에도|에만|의|에|을|를|은|는|이|가|과|와|및|또는)?(?:{s}|$)|(?:및|또는|과|와|내지|부터|까지)(?:{s}|$))"
             )),
             // (?m)(?=^\s*\d+(?:\s*의\s*\d+)?\.\s)
             item_split: mk(format!(r"\A{s}*{d}+(?:{s}*의{s}*{d}+)?\.{s}")),
@@ -118,21 +123,29 @@ fn rx() -> &'static Rx {
             art_text_head: mk(format!(r"\A제{s}*({d}+){s}*조(?:{s}*의{s}*({d}+))?{s}*(?:([\(（])[^\)）]*[\)）])?")),
             // \s*(\d+)(?:\s*의\s*(\d+))?
             item_no: mk(format!(r"\A{s}*({d}+)(?:{s}*의{s}*({d}+))?")),
+            // ^\s*\d+(?:의\d+)?\.\s*
+            item_lead_no: mk(format!(r"\A{s}*{d}+(?:의{d}+)?\.{s}*")),
+            // ^\s*[가..허]\.\s*  — #621: 가~하(14)·거~허(14) 28자 전 구간
+            mok_lead_no: mk(format!(r"\A{s}*[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]\.{s}*")),
             // ^\s*(제\d+조(의\d+)?\s*)?삭제\s*(<|〈|\[|$)   — 파이썬 $ 는 끝, 또는 끝의 줄바꿈 바로 앞
             deleted: mk(format!(r"\A{s}*(?:제{d}+조(?:의{d}+)?{s}*)?삭제{s}*(?:<|〈|\[|\n?\z)")),
             // ^[①-㊿]\s*
             lead_circled: mk(format!(r"\A[\x{{2460}}-\x{{32BF}}]{s}*")),
-            // #318: ^\s*제\s*\d+\s*(편|장|절)(\s|\u3000|\u00a0|$|<) — 파이썬 \s 는 SPACE 클래스와 동일
-            heading_line: mk(format!(r"\A{s}*제{s}*{d}+{s}*(편|장|절)({s}|$|<)")),
-            heading_any: mk(format!(r"(?m)^{s}*제{s}*{d}+{s}*(편|장|절)({s}|$|<)")),
-            // 제\s*\d+\s*(편|장|절)\s*내지\s*제\s*\d+\s*(편|장|절)
-            heading_ref_range: mk(format!(r"제{s}*{d}+{s}*(편|장|절){s}*내지{s}*제{s}*{d}+{s}*(편|장|절)")),
-            // #550, #578: 첫 단위(제N편/장/절) 뒤에 (및/과/와/또는/혹은) 병렬이나 다른 단위 참조가
-            // 이어지고 조사로 끝나면 표제가 아닌 본문 행이다.
-            // 예: '제2편 제1장의 …', '제2장 또는 제3장의 …', '제3장 제1절 및 제2절에서 …'
-            // 조사 뒤에는 공백이나 줄 끝이 와야 '제2장 에너지' 같은 표제를 본문으로 오인하지 않는다.
+            // #318, #629: 편·장·절·관 및 가지번호('제2장의2'), 연속 계층('제2장제1절') 표제 인식
+            heading_line: mk(format!(
+                r"\A{s}*제{s}*{d}+{s}*(?:편|장|절|관)(?:{s}*의{s}*{d}+)?(?:{s}*제{s}*{d}+{s}*(?:편|장|절|관)(?:{s}*의{s}*{d}+)?)*(?:{s}|$|<)"
+            )),
+            heading_any: mk(format!(
+                r"(?m)^{s}*제{s}*{d}+{s}*(?:편|장|절|관)(?:{s}*의{s}*{d}+)?(?:{s}*제{s}*{d}+{s}*(?:편|장|절|관)(?:{s}*의{s}*{d}+)?)*(?:{s}|$|<)"
+            )),
+            // 제\s*\d+\s*(편|장|절|관)(의\d+)?\s*(내지|부터)\s*제\s*\d+\s*(편|장|절|관)(의\d+)?
+            heading_ref_range: mk(format!(
+                r"제{s}*{d}+{s}*(?:편|장|절|관)(?:{s}*의{s}*{d}+)?{s}*(?:내지|부터){s}*제{s}*{d}+{s}*(?:편|장|절|관)(?:{s}*의{s}*{d}+)?"
+            )),
+            // #550, #578, #629: 첫 단위(제N편/장/절/관 + 가지번호) 뒤에 병렬·연속 단위나 조사,
+            // 또는 '외의/중/각 조·호/본문/단서/규정(조사·적용 등)' 명사구가 이어지면 표제가 아닌 본문 행이다.
             heading_ref_body: mk(format!(
-                r"\A{s}*제{s}*{d}+{s}*(?:편|장|절)(?:{s}*(?:(?:및|과|와|또는|혹은){s}*)?제{s}*{d}+{s}*(?:편|장|절))*{s}*(?:의|에서|에도|에는|에만|을|를|과|와|부터|까지|에)(?:{s}|$)"
+                r"\A{s}*제{s}*{d}+{s}*(?:편|장|절|관)(?:{s}*의{s}*{d}+)?(?:{s}*(?:(?:및|과|와|또는|혹은){s}*)?제{s}*{d}+{s}*(?:편|장|절|관)(?:{s}*의{s}*{d}+)?)*(?:{s}*(?:의|에서|에도|에는|에만|을|를|과|와|부터|까지|에)(?:{s}|$)|{s}+(?:외(?:의|에|에는|에도|에서)|중(?:에서|에는|에도|에)?|각{s}*(?:편|장|절|관|조|항|호|목)(?:에서|에는|에도|에만|의|에|을|를|은|는|이|가|과|와)?|(?:본문|단서|전단|후단|전문|후문)(?:에서|에는|에도|에만|의|에|을|를|은|는|이|가|과|와)?|규정(?:에서|에는|에도|에만|의|에|을|를|은|는|이|가|과|와|{s}+(?:적용|준용|위반|중)))(?:{s}|$))"
             )),
         }
     })
@@ -140,6 +153,22 @@ fn rx() -> &'static Rx {
 
 fn deleted(s: &str) -> bool {
     rx().deleted.is_match(s)
+}
+
+pub(crate) fn item_deleted(s: &str) -> bool {
+    let body = match rx().item_lead_no.find(s) {
+        Some(m) => &s[m.end()..],
+        None => s,
+    };
+    deleted(body)
+}
+
+pub(crate) fn sub_deleted(s: &str) -> bool {
+    let body = match rx().mok_lead_no.find(s) {
+        Some(m) => &s[m.end()..],
+        None => s,
+    };
+    deleted(body)
 }
 
 fn strip_lead_circled(s: &str) -> &str {
@@ -238,11 +267,13 @@ fn para_split(text: &str) -> Vec<&str> {
 pub struct Sub {
     pub no: Int,
     pub text: String,
+    pub deleted: bool,
 }
 pub struct Item {
     pub no: Int,
     pub text: String,
     pub subs: Vec<Sub>,
+    pub deleted: bool,
 }
 pub struct Para {
     pub no: Int,
@@ -353,7 +384,9 @@ fn para_from_text(no: Int, text: &str) -> R<Para> {
             Some(m) => artnum(m.get(1).unwrap().as_str(), m.get(2).map_or("", |g| g.as_str()))?,
             None => Int::Small(0),
         };
-        items.push(Item { no, text: strip(p).to_string(), subs: vec![] });
+        let itxt = strip(p).to_string();
+        let idel = item_deleted(&itxt);
+        items.push(Item { no, text: itxt, subs: vec![], deleted: idel });
     }
     Ok(Para { no, text: strip(head).to_string(), items, deleted: deleted(strip_lead_circled(head)) })
 }
@@ -401,7 +434,12 @@ fn articles_from_text(full: &str) -> R<Vec<Art>> {
                     None => break,
                 }
             }
-            s.ends_with("다.")
+            const PRED_TAILS: &[&str] = &[
+                "한다", "된다", "있다", "없다", "본다", "는다", "른다", "진다", "준다", "둔다",
+                "친다", "난다", "낸다", "온다", "간다", "든다", "같다", "다르다", "아니다",
+                "것이다", "바이다", "수이다", "뿐이다", "따름이다",
+            ];
+            s.ends_with("다.") || PRED_TAILS.iter().any(|t| s.ends_with(t))
         };
         owned = full
             .split('\n')
@@ -726,10 +764,15 @@ fn item_no(ho: El) -> R<Int> {
 fn items_of(parent: El) -> R<Vec<Item>> {
     let mut items = Vec::new();
     for ho in findall(parent, "호") {
-        let mut item = Item { no: item_no(ho)?, text: txt(ho, "호내용"), subs: vec![] };
+        let htext = txt(ho, "호내용");
+        let hdel = item_deleted(&htext);
+        let mut item = Item { no: item_no(ho)?, text: htext, subs: vec![], deleted: hdel };
         for mok in findall(ho, "목") {
             let mm = txt(mok, "목번호");
-            item.subs.push(Sub { no: Int::Small(parse_mok_no(&mm)), text: txt(mok, "목내용") });
+            let mtext = txt(mok, "목내용");
+            let mdel = sub_deleted(&mtext);
+            // 목번호는 숫자·괄호·원문자·빈 값까지 `parse_mok_no` 가 읽고(#632), 가~허 28자도 같은 표를 쓴다.
+            item.subs.push(Sub { no: Int::Small(parse_mok_no(&mm)), text: mtext, deleted: mdel });
         }
         items.push(item);
     }
@@ -1411,8 +1454,14 @@ fn write_item(out: &mut String, it: &Item) {
         let mut o = Obj::new(out);
         o.i("no", &s.no);
         o.s("text", &s.text);
+        if s.deleted {
+            o.b("deleted", true);
+        }
         o.end();
     });
+    if it.deleted {
+        o.b("deleted", true);
+    }
     o.end();
 }
 
@@ -2121,6 +2170,41 @@ mod json_tests {
     }
 
     #[test]
+    fn ganada_supports_28_moks_geo_through_heo() {
+        let xml = r#"<법령>
+            <기본정보>
+                <법령ID>006210</법령ID>
+                <법령명_한글>목확장시험법</법령명_한글>
+                <법종구분>법률</법종구분>
+                <시행일자>20260101</시행일자>
+            </기본정보>
+            <조문>
+                <조문단위>
+                    <조문번호>1</조문번호>
+                    <조문여부>조문</조문여부>
+                    <조문내용>제1조(목록)</조문내용>
+                    <항>
+                        <항번호>①</항번호>
+                        <항내용>① 다음 각 목과 같다.</항내용>
+                        <호>
+                            <호번호>1.</호번호>
+                            <호내용>1. 항목</호내용>
+                            <목><목번호>가.</목번호><목내용>가. 첫째</목내용></목>
+                            <목><목번호>하.</목번호><목내용>하. 열넷째</목내용></목>
+                            <목><목번호>거.</목번호><목내용>거. 열다섯째</목내용></목>
+                            <목><목번호>허.</목번호><목내용>허. 스물여덟째</목내용></목>
+                        </호>
+                    </항>
+                </조문단위>
+            </조문>
+        </법령>"#;
+        let law = super::parse_law_bytes("006210.xml", xml.as_bytes(), false, None, false).unwrap();
+        let subs = &law.articles[0].paras[0].items[0].subs;
+        let nos: Vec<super::Int> = subs.iter().map(|s| s.no.clone()).collect();
+        assert_eq!(nos, vec![super::Int::Small(1), super::Int::Small(14), super::Int::Small(15), super::Int::Small(28)]);
+    }
+
+    #[test]
     fn surface_forms_mok_numbers_fullwidth_title_and_missing_para_no_632() {
         // 1) 전각/중첩 괄호 조 제목과 공백 있는 가지호 번호(text 구조)
         let arts = super::articles_from_text(
@@ -2185,6 +2269,83 @@ mod json_tests {
                 super::Int::Small(3),
             ]
         );
+    }
+
+    #[test]
+    fn text_art_split_and_heading_boundaries_629() {
+        // 1) '제N조 각 호/본문/단서/규정' 인용 행을 별도 조로 오분리하면 안 된다
+        let text1 = concat!(
+            "제1조(목적) 다음 각 호의 사항을 정한다.\n",
+            "제5조 각 호의 어느 하나에 해당하는 경우\n",
+            "제5조 본문에 따라 신고한다.\n",
+            "제5조 규정에 따라 처리한다.\n",
+            "제2조(적용) 제1조에 따른다."
+        );
+        let arts1 = super::articles_from_text(text1).unwrap();
+        assert_eq!(arts1.len(), 2, "인용 행이 조로 오분리됨: {:?}", arts1.iter().map(|a| &a.code).collect::<Vec<_>>());
+        assert!(arts1[0].text.contains("제5조 각 호의"));
+        assert!(arts1[0].text.contains("제5조 본문에"));
+        assert!(arts1[0].text.contains("제5조 규정에"));
+
+        // 2) 명사구·마침표 없는 장·절 인용 보존 + 가지번호·관·복합 표제 제거
+        let text2 = concat!(
+            "제1장 총칙\n",
+            "제1조(범위) 다음 서류를 제출한다.\n",
+            "제2장 및 제3장 외의 규정에 따른 서류\n",
+            "제2장 규정 적용 대상\n",
+            "제2장 각 조의 적용\n",
+            "제2장 규정을 적용한다\n",
+            "제2장의2 조직\n",
+            "제1관 보칙\n",
+            "제2장제1절 운영\n",
+            "제2조(효력) 효력이 있다."
+        );
+        let arts2 = super::articles_from_text(text2).unwrap();
+        assert_eq!(arts2.len(), 2);
+        let body1 = &arts2[0].text;
+        assert!(body1.contains("제2장 및 제3장 외의 규정에 따른 서류"), "{body1}");
+        assert!(body1.contains("제2장 규정 적용 대상"), "{body1}");
+        assert!(body1.contains("제2장 각 조의 적용"), "{body1}");
+        assert!(body1.contains("제2장 규정을 적용한다"), "{body1}");
+        assert!(!body1.contains("제2장의2 조직"), "가지번호 장 표제가 제거되어야 함: {body1}");
+        assert!(!body1.contains("제1관 보칙"), "관 표제가 제거되어야 함: {body1}");
+        assert!(!body1.contains("제2장제1절 운영"), "연속 계층 표제가 제거되어야 함: {body1}");
+    }
+
+    #[test]
+    fn deleted_item_and_sub_flags_preserved_in_skeleton_633() {
+        let xml = r#"<법령>
+            <기본정보>
+                <법령ID>006330</법령ID>
+                <법령명_한글>삭제호목법</법령명_한글>
+                <법종구분>법률</법종구분>
+                <시행일자>20260101</시행일자>
+            </기본정보>
+            <조문>
+                <조문단위>
+                    <조문번호>1</조문번호>
+                    <조문여부>조문</조문여부>
+                    <조문내용>제1조(목록)</조문내용>
+                    <항>
+                        <항번호>①</항번호>
+                        <항내용>① 다음 각 호와 같다.</항내용>
+                        <호><호번호>1.</호번호><호내용>1. 삭제 &lt;2025. 1. 1.&gt;</호내용></호>
+                        <호>
+                            <호번호>2.</호번호>
+                            <호내용>2. 유효한 호</호내용>
+                            <목><목번호>가.</목번호><목내용>가. 삭제 &lt;2025. 1. 1.&gt;</목내용></목>
+                            <목><목번호>나.</목번호><목내용>나. 유효한 목</목내용></목>
+                        </호>
+                    </항>
+                </조문단위>
+            </조문>
+        </법령>"#;
+        let law = super::parse_law_bytes("006330.xml", xml.as_bytes(), true, None, false).unwrap();
+        let items = &law.articles[0].paras[0].items;
+        assert!(items[0].deleted, "삭제된 호의 deleted 플래그가 skeleton에서도 유지되어야 함");
+        assert!(!items[1].deleted);
+        assert!(items[1].subs[0].deleted, "삭제된 목의 deleted 플래그가 skeleton에서도 유지되어야 함");
+        assert!(!items[1].subs[1].deleted);
     }
 
     #[test]

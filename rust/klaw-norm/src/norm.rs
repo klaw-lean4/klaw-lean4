@@ -136,9 +136,14 @@ fn rel_prefix_matches_dst(prefix: &str, dst_norm: &str) -> bool {
     }
 }
 
+/// 법령명 비교용 정규화: 공백 제거 + 가운뎃점(`ㆍ`/`・`) → `·` 통일 (#633).
+fn norm_law_key(s: &str) -> String {
+    strip_all_ws(s).replace(['ㆍ', '・'], "·")
+}
+
 pub fn ref_points_to(refs: &[String], art: i128, dst_law_name: &str, same_law: bool) -> bool {
     let r = rx();
-    let dst_norm = strip_all_ws(dst_law_name);
+    let dst_norm = norm_law_key(dst_law_name);
     for t in refs {
         let t = py_strip(t);
         if same_law {
@@ -146,7 +151,7 @@ pub fn ref_points_to(refs: &[String], art: i128, dst_law_name: &str, same_law: b
                 continue;
             }
         } else if let Some(lm) = r.lawname.captures(t) {
-            if strip_all_ws(&lm[1]) != dst_norm {
+            if norm_law_key(&lm[1]) != dst_norm {
                 continue;
             }
         } else if let Some(rm) = r.rel_law_je.captures(t) {
@@ -165,12 +170,12 @@ pub fn ref_points_to(refs: &[String], art: i128, dst_law_name: &str, same_law: b
 
 pub fn cited_parent_arts(refs: &[String], law_name: &str) -> HashSet<i128> {
     let r = rx();
-    let name = strip_all_ws(law_name);
+    let name = norm_law_key(law_name);
     let mut out = HashSet::new();
     for t in refs {
         let t = py_strip(t);
         if let Some(lm) = r.lawname.captures(t) {
-            if strip_all_ws(&lm[1]) != name {
+            if norm_law_key(&lm[1]) != name {
                 continue;
             }
         } else if let Some(rm) = r.rel_law_je.captures(t) {
@@ -1082,5 +1087,17 @@ mod tests {
 
         b.overrides = vec!["전항에도 불구하고".into()];
         assert_eq!(resolved_detail(&a, &b).map(|r| r.kind), Some(ResolvedKind::Override { spec_is_a: false }));
+    }
+
+    #[test]
+    fn law_name_middle_dot_variants_match_in_ref_points_to_and_cited_parent_arts() {
+        // #633: 법령명의 가운뎃점 변이(ㆍ U+318D vs · U+00B7)가 서로 일치해야 한다
+        let refs = vec!["「초ㆍ중등교육법」 제10조".to_string()];
+        assert!(ref_points_to(&refs, 10000, "초·중등교육법", false));
+        assert!(cited_parent_arts(&refs, "초·중등교육법").contains(&10000));
+
+        let refs2 = vec!["「초·중등교육법」 제12조".to_string()];
+        assert!(ref_points_to(&refs2, 12000, "초ㆍ중등교육법", false));
+        assert!(cited_parent_arts(&refs2, "초ㆍ중등교육법").contains(&12000));
     }
 }

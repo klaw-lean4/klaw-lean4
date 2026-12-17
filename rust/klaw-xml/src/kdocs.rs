@@ -1075,14 +1075,17 @@ fn parse_trty_items(pchunk: &str, it_matches: &[regex::Captures<'_>], r: &Rx) ->
                     .split_whitespace()
                     .collect::<Vec<_>>()
                     .join(" ");
-                sbs.push(Sub { no: Int::Small((l + 1) as i64), text: stext });
+                let sdel = crate::sub_deleted(&stext);
+                sbs.push(Sub { no: Int::Small((l + 1) as i64), text: stext, deleted: sdel });
             }
             (ihead, sbs)
         };
+        let idel = crate::item_deleted(&itext);
         its.push(Item {
             no: Int::Small(((k + 1) as i64) * 1000),
             text: itext,
             subs,
+            deleted: idel,
         });
     }
     (head, its)

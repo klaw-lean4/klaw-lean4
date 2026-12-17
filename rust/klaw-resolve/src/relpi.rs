@@ -14,7 +14,7 @@
 
 use klaw_xml::py::{is_decimal, is_space};
 
-pub const GANADA: &str = "가나다라마바사아자차카타파하";
+pub const GANADA: &str = "가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허";
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Span(pub usize, pub usize);

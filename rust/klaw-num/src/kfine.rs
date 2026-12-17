@@ -1372,4 +1372,53 @@ mod tests {
         assert_eq!(recs[4]["para_fallback"], true, "해석 실패가 표지 없이 조 전체 상한으로 접힘");
         assert_eq!(recs[4]["row_caps"], serde_json::json!([1_000_000, 10_000_000]));
     }
+
+    #[test]
+    fn cited_law_expands_parallel_and_range_article_chains_633() {
+        // #633: 「법령명」 제10조 및 제11조 / 제10조부터 제12조까지 연쇄 인용의 과태료 상한이 모두 수집되어야 한다
+        let laws = [Law {
+            id: "L1".into(),
+            name: "시험법".into(),
+            kind: Some("법률".into()),
+            context: false,
+            articles: vec![
+                Article {
+                    code: 10000,
+                    title: "과태료".into(),
+                    text: Some("제10조(과태료) 100만원 이하의 과태료를 부과한다.".into()),
+                    ..Default::default()
+                },
+                Article {
+                    code: 11000,
+                    title: "과태료".into(),
+                    text: Some("제11조(과태료) 500만원 이하의 과태료를 부과한다.".into()),
+                    ..Default::default()
+                },
+                Article {
+                    code: 12000,
+                    title: "과태료".into(),
+                    text: Some("제12조(과태료) 1000만원 이하의 과태료를 부과한다.".into()),
+                    ..Default::default()
+                },
+            ],
+            annexes: vec![],
+            codes_sorted: vec![10000, 11000, 12000],
+        }];
+        let ctx = Ctx::new(&laws);
+        let mut memo = Memo::default();
+        let mut w = W { c: &ctx, m: &mut memo };
+        let caps_par = w.unit_caps("「시험법」 제10조 및 제11조에 따른 과태료", None, None, false);
+        assert!(caps_par.contains(&BigInt::from(1_000_000i64)), "제10조 상한 누락: {caps_par:?}");
+        assert!(caps_par.contains(&BigInt::from(5_000_000i64)), "병렬 제11조 상한 누락: {caps_par:?}");
+
+        let caps_rng = w.unit_caps("「시험법」 제10조부터 제12조까지에 따른 과태료", None, None, false);
+        assert!(caps_rng.contains(&BigInt::from(5_000_000i64)), "범위 중간 제11조 상한 누락: {caps_rng:?}");
+        assert!(caps_rng.contains(&BigInt::from(10_000_000i64)), "범위 끝 제12조 상한 누락: {caps_rng:?}");
+
+        let codes = w.fine_codes("「시험법」 제10조 및 제12조에 따른 과태료", None);
+        assert!(
+            codes.contains(&(0, 10000)) && codes.contains(&(0, 12000)),
+            "fine_codes 병렬 인용 누락: {codes:?}"
+        );
+    }
 }

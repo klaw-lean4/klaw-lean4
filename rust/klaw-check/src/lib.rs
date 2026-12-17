@@ -22,7 +22,10 @@ use std::sync::OnceLock;
 pub type R<T> = Result<T, String>;
 type Obj = Map<String, Value>;
 
-const GANADA: &[&str] = &["가", "나", "다", "라", "마", "바", "사", "아", "자", "차", "카", "타", "파", "하"];
+const GANADA: &[&str] = &[
+    "가", "나", "다", "라", "마", "바", "사", "아", "자", "차", "카", "타", "파", "하",
+    "거", "너", "더", "러", "머", "버", "서", "어", "저", "처", "커", "터", "퍼", "허",
+];
 
 // ------------------------------------------------------------ 정규식 (klawc.py 와 같은 이름)
 
@@ -39,9 +42,9 @@ macro_rules! re_static {
     };
 }
 
-re_static!(add_amend, r"((?:제\d+조(?:의\d+)?(?:제\d+항)?(?:제\d+호(?:의\d+)?)?(?:[가나다라마바사아자차카타파하]목)?\s*(?:(?:및|,|·|ㆍ|부터|까지|~|～)\s*)?)+)의\s*개정\s*규정");
+re_static!(add_amend, r"((?:제\d+조(?:의\d+)?(?:제\d+항)?(?:제\d+호(?:의\d+)?)?(?:[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]목)?\s*(?:(?:및|,|·|ㆍ|부터|까지|~|～)\s*)?)+)의\s*개정\s*규정");
 re_static!(add_eff, r"(\d{4}년\s*\d{1,2}월\s*\d{1,2}일|공포\s*후\s*\d+\s*(?:개월|년|일)[^,.]{0,15}날)부터\s*(?:시행|\z)");
-re_static!(add_art, r"제(\d+)조(?:의(\d+))?(?:제(\d+)항)?(?:제(\d+)호(?:의(\d+))?)?(?:([가나다라마바사아자차카타파하])목)?");
+re_static!(add_art, r"제(\d+)조(?:의(\d+))?(?:제(\d+)항)?(?:제(\d+)호(?:의(\d+))?)?(?:([가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허])목)?");
 re_static!(add_art_head_rx, r"제\d+조(?:의\d+)?\s*\(([^)]*)\)");
 // 부칙 조 경계 (#600): 문장·줄 첫머리의 제목 없는 조문과 새 부칙 머리.
 // 문장 중간의 조문 인용(`다만, 제99조의 개정규정은 ...`)은 첫머리가 아니라 경계가 아니고,
@@ -62,6 +65,7 @@ re_static!(detc_interim_stop, r"적용을\s*중지");
 re_static!(detc_interim_cont, r"계속\s*적용");
 re_static!(case_no_rx, r"\d{2,4}헌[가-힣]{1,2}\d+");
 re_static!(item_prefix_rx, r"^\s*\d+(?:의\d+)?\.\s*");
+re_static!(mok_prefix_rx, r"^\s*[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]\.\s*");
 re_static!(deleted_rx, r"^\s*(?:제\d+조(?:의\d+)?\s*)?삭제\s*(?:<[^>]*>|\[[^\]]*\]|\([^)]*\)|\s)*\z");
 
 fn frx(pat: &str) -> fancy_regex::Regex {
@@ -231,6 +235,8 @@ struct SubIn {
     no: Value,
     #[serde(default = "empty_str")]
     text: Value,
+    #[serde(default = "false_v")]
+    deleted: Value,
 }
 #[derive(Deserialize)]
 struct ItemIn {
@@ -239,6 +245,8 @@ struct ItemIn {
     text: Value,
     #[serde(default)]
     subs: Vec<SubIn>,
+    #[serde(default = "false_v")]
+    deleted: Value,
 }
 #[derive(Deserialize)]
 struct ParaIn {
@@ -330,9 +338,13 @@ impl Wrapped {
 
 // ------------------------------------------------------------ 압축한 법령
 
+pub struct Sub {
+    no: Code,
+    deleted: bool,
+}
 pub struct Item {
     no: Code,
-    subs: Vec<Code>,
+    subs: Vec<Sub>,
     deleted: bool,
 }
 pub struct Para {
@@ -483,13 +495,16 @@ pub fn compact_law(l: LawIn, date: &str, want_amend: bool) -> R<Law> {
         for p in &a.paras {
             let mut items = Vec::with_capacity(p.items.len());
             for it in &p.items {
-                let subs = it.subs.iter().map(|s| Code::from_value(&s.no)).collect::<R<Vec<_>>>()?;
-                let idel = if want_amend {
-                    let itxt = text_of(&it.text)?;
-                    deleted_rx().is_match(&item_prefix_rx().replace(itxt, ""))
-                } else {
-                    false
-                };
+                let mut subs = Vec::with_capacity(it.subs.len());
+                for sb in &it.subs {
+                    let stxt = text_of(&sb.text)?;
+                    let sdel = truthy(&sb.deleted)
+                        || (!stxt.is_empty() && deleted_rx().is_match(&mok_prefix_rx().replace(stxt, "")));
+                    subs.push(Sub { no: Code::from_value(&sb.no)?, deleted: sdel });
+                }
+                let itxt = text_of(&it.text)?;
+                let idel = truthy(&it.deleted)
+                    || (!itxt.is_empty() && deleted_rx().is_match(&item_prefix_rx().replace(itxt, "")));
                 items.push(Item { no: Code::from_value(&it.no)?, subs, deleted: idel });
             }
             paras.push(Para { no: Code::from_value(&p.no)?, deleted: truthy(&p.deleted), items });
@@ -966,13 +981,33 @@ fn art_matches(a: &Art, w: &Want) -> bool {
         }
     }
     let pool = || a.paras.iter().filter(|p| !p.deleted && (!w.para.nz() || p.no == w.para));
-    if w.item.nz() && !pool().any(|p| p.items.iter().any(|i| i.no == w.item)) {
+    if w.item.nz() && !pool().any(|p| p.items.iter().any(|i| !i.deleted && i.no == w.item)) {
         return false;
     }
-    if w.mok.nz() && w.item.nz() && !pool().any(|p| p.items.iter().filter(|i| i.no == w.item).any(|i| i.subs.contains(&w.mok))) {
+    if w.mok.nz()
+        && w.item.nz()
+        && !pool().any(|p| {
+            p.items
+                .iter()
+                .filter(|i| !i.deleted && i.no == w.item)
+                .any(|i| i.subs.iter().any(|s| !s.deleted && s.no == w.mok))
+        })
+    {
         return false;
     }
     true
+}
+
+fn mok_char(mok: &Code) -> R<&'static str> {
+    let mv = mok.small().unwrap_or(i64::MAX);
+    let n = GANADA.len() as i64;
+    if (1..=n).contains(&mv) {
+        Ok(GANADA[(mv - 1) as usize])
+    } else if (-(n - 1)..=0).contains(&mv) {
+        Ok(GANADA[(n + mv - 1) as usize]) // 파이썬 음수 첨자
+    } else {
+        Err(format!("IndexError: GANADA[{mok} - 1]"))
+    }
 }
 
 fn get<'a>(o: &'a Obj, k: &str) -> R<&'a Value> {
@@ -1356,28 +1391,62 @@ impl Checker {
                     Some(fault("A", "danglingPara", vec![], format!("{al}에는 제{para}항이 없다 (항 {mx}개)")))
                 } else if para.nz() && ps.iter().all(|p| p.deleted) {
                     Some(fault("A", "deletedPara", vec![], format!("{al} 제{para}항은 삭제되었다")))
-                } else if item.nz() && !ps_live.iter().any(|p| p.items.iter().any(|i| i.no == *item)) {
-                    Some(fault("A", "danglingItem", vec![], format!("{al}{at_para}에는 {}가 없다", itemlabel(item))))
-                } else if mok.nz()
-                    && (!item.nz()
-                        || !ps_live
+                } else if item.nz() {
+                    let matched_items: Vec<&Item> = ps_live
+                        .iter()
+                        .flat_map(|p| p.items.iter())
+                        .filter(|i| i.no == *item)
+                        .collect();
+                    if matched_items.is_empty() {
+                        Some(fault("A", "danglingItem", vec![], format!("{al}{at_para}에는 {}가 없다", itemlabel(item))))
+                    } else if matched_items.iter().all(|i| i.deleted) {
+                        Some(fault("A", "deletedItem", vec![], format!("{al}{at_para} {}는 삭제되었다", itemlabel(item))))
+                    } else if mok.nz() {
+                        let matched_subs: Vec<&Sub> = matched_items
                             .iter()
-                            .any(|p| p.items.iter().filter(|i| i.no == *item).any(|i| i.subs.contains(mok))))
-                {
-                    let mv = mok.small().unwrap_or(i64::MAX);
-                    let g = if (1..=14).contains(&mv) {
-                        GANADA[(mv - 1) as usize]
-                    } else if (-13..=0).contains(&mv) {
-                        GANADA[(14 + mv - 1) as usize] // 파이썬 음수 첨자
+                            .filter(|i| !i.deleted)
+                            .flat_map(|i| i.subs.iter())
+                            .filter(|s| s.no == *mok)
+                            .collect();
+                        if matched_subs.is_empty() {
+                            let g = mok_char(mok)?;
+                            Some(fault(
+                                "A",
+                                "danglingMok",
+                                vec![("dst_mok", mok.to_value())],
+                                format!("{al}{at_para} {}에는 {g}목이 없다", itemlabel(item)),
+                            ))
+                        } else if matched_subs.iter().all(|s| s.deleted) {
+                            let g = mok_char(mok)?;
+                            Some(fault(
+                                "A",
+                                "deletedMok",
+                                vec![("dst_mok", mok.to_value())],
+                                format!("{al}{at_para} {} {g}목은 삭제되었다", itemlabel(item)),
+                            ))
+                        } else {
+                            Some(fault(
+                                "M",
+                                "copySplit",
+                                vec![],
+                                format!("{al}의 같은 번호 사본이 여럿이고 항·호·목 조건을 한 사본이 모두 만족하지 않는다"),
+                            ))
+                        }
                     } else {
-                        return Err(format!("IndexError: GANADA[{mok} - 1]"));
-                    };
-                    let mid = if item.nz() { format!(" {}에는 ", itemlabel(item)) } else { "에는 호 없이 ".to_string() };
+                        Some(fault(
+                            "M",
+                            "copySplit",
+                            vec![],
+                            format!("{al}의 같은 번호 사본이 여럿이고 항·호·목 조건을 한 사본이 모두 만족하지 않는다"),
+                        ))
+                    }
+                } else if mok.nz() {
+                    let g = mok_char(mok)?;
                     Some(fault(
                         "A",
                         "danglingMok",
                         vec![("dst_mok", mok.to_value())],
-                        format!("{al}{at_para}{mid}{g}목이 없다"),
+                        format!("{al}{at_para}에는 호 없이 {g}목이 없다"),
                     ))
                 } else {
                     Some(fault(
@@ -2773,6 +2842,146 @@ mod tests {
         assert!(msgs.iter().any(|m| m.contains("제2조 제2항")), "{msgs:?}");
         assert!(msgs.iter().any(|m| m.contains("제7조")), "{msgs:?}");
     }
+
+    #[test]
+    fn check_ref_supports_geo_through_heo_mok_without_index_error() {
+        let mut arts = IndexMap::new();
+        arts.insert(
+            Code::S(1000),
+            vec![Art {
+                deleted: false,
+                aeff: "20260101".into(),
+                paras: vec![Para {
+                    no: Code::S(1),
+                    deleted: false,
+                    items: vec![Item {
+                        no: Code::S(1000),
+                        subs: vec![
+                            Sub { no: Code::S(1), deleted: false },
+                            Sub { no: Code::S(15), deleted: false },
+                        ], // 가, 거
+                        deleted: false,
+                    }],
+                }],
+                amend: String::new(),
+                body: String::new(),
+                note_detc_cases: vec![],
+            }],
+        );
+        let law = Law {
+            id: "L621".into(),
+            name: "목시험법".into(),
+            context: false,
+            leff: "20260101".into(),
+            have: HashSet::new(),
+            annex_unsure: false,
+            arts,
+            add: None,
+            signals: vec![],
+            periods: vec![],
+            expiries: vec![],
+            base_date: String::new(),
+            doc: None,
+            doc_date: String::new(),
+            reg_date: String::new(),
+            old_version: false,
+            eff_digits: "20260101".into(),
+        };
+        let ck = Checker::new(vec![law], "20260101".into());
+        let mk_ref = |mok: i64, q: &str| {
+            obj(vec![
+                ("src", s("L621")),
+                ("src_name", s("목시험법")),
+                ("src_art", Value::from(1000)),
+                ("src_para", Value::from(1)),
+                ("src_item", Value::from(0)),
+                ("dst", s("L621")),
+                ("dst_name", s("목시험법")),
+                ("dst_art", Value::from(1000)),
+                ("dst_para", Value::from(1)),
+                ("dst_item", Value::from(1000)),
+                ("dst_mok", Value::from(mok)),
+                ("quote", s(q)),
+            ])
+        };
+        let mut r_ok = mk_ref(15, "제1조제1항제1호거목");
+        let out_ok = ck.check_ref(&mut r_ok, false).unwrap();
+        assert!(out_ok.ok);
+        assert!(out_ok.fault.is_none());
+
+        let mut r_miss = mk_ref(28, "제1조제1항제1호허목");
+        let out_miss = ck.check_ref(&mut r_miss, false).unwrap();
+        assert!(!out_miss.ok);
+        let f = out_miss.fault.expect("expected danglingMok for 허목");
+        assert_eq!(f.get("kind").and_then(|v| v.as_str()), Some("danglingMok"));
+        assert!(f.get("msg").and_then(|v| v.as_str()).unwrap_or("").contains("허목"));
+    }
+
+    #[test]
+    fn check_ref_reports_deleted_item_and_deleted_mok_633() {
+        // #633: 삭제된 호·목 인용은 ok로 통과하지 않고 deletedItem / deletedMok 결함으로 보고되어야 한다
+        let law_in: LawIn = serde_json::from_value(serde_json::json!({
+            "id": "L633",
+            "name": "삭제호목시험법",
+            "effective": "20260101",
+            "articles": [{
+                "code": 1000,
+                "deleted": false,
+                "paras": [{
+                    "no": 1,
+                    "deleted": false,
+                    "items": [
+                        {
+                            "no": 1000,
+                            "text": "1. 삭제 <2025. 1. 1.>",
+                            "subs": []
+                        },
+                        {
+                            "no": 2000,
+                            "text": "2. 살아있는 호",
+                            "subs": [
+                                {"no": 1, "text": "가. 삭제 <2025. 1. 1.>"},
+                                {"no": 2, "text": "나. 살아있는 목"}
+                            ]
+                        }
+                    ]
+                }]
+            }]
+        })).unwrap();
+        let law = compact_law(law_in, "20260101", false).unwrap();
+        let ck = Checker::new(vec![law], "20260101".into());
+        let mk_ref = |item: i64, mok: i64, q: &str| {
+            obj(vec![
+                ("src", s("L633")),
+                ("src_name", s("삭제호목시험법")),
+                ("src_art", Value::from(1000)),
+                ("src_para", Value::from(1)),
+                ("src_item", Value::from(0)),
+                ("dst", s("L633")),
+                ("dst_name", s("삭제호목시험법")),
+                ("dst_art", Value::from(1000)),
+                ("dst_para", Value::from(1)),
+                ("dst_item", Value::from(item)),
+                ("dst_mok", Value::from(mok)),
+                ("quote", s(q)),
+            ])
+        };
+
+        let mut r_del_item = mk_ref(1000, 0, "제1조제1항제1호");
+        let o1 = ck.check_ref(&mut r_del_item, false).unwrap();
+        assert!(!o1.ok);
+        assert_eq!(o1.fault.as_ref().and_then(|f| f.get("kind")).and_then(|v| v.as_str()), Some("deletedItem"));
+
+        let mut r_del_mok = mk_ref(2000, 1, "제1조제1항제2호가목");
+        let o2 = ck.check_ref(&mut r_del_mok, false).unwrap();
+        assert!(!o2.ok);
+        assert_eq!(o2.fault.as_ref().and_then(|f| f.get("kind")).and_then(|v| v.as_str()), Some("deletedMok"));
+
+        let mut r_live_mok = mk_ref(2000, 2, "제1조제1항제2호나목");
+        let o3 = ck.check_ref(&mut r_live_mok, false).unwrap();
+        assert!(o3.ok && o3.fault.is_none());
+    }
+
 
     #[test]
     fn check_basis_date_wrapped_err_and_duplicate_law_dedup() {

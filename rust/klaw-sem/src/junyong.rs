@@ -117,6 +117,23 @@ fn ends_hangul(a: &str) -> bool {
 
 const BLOCK: &[char] = &['서', '원', '관', '소', '청', '실', '표', '권', '금', '비', '율'];
 
+/// 가운뎃점(`ㆍ` U+318D / `·` U+00B7)을 동치 비교하기 위한 정규화 (#633).
+fn norm_dot(c: char) -> char {
+    if c == 'ㆍ' { '·' } else { c }
+}
+
+/// `rest` 앞머리가 `pat`과 중점 변이를 무시하고 일치하면 `rest`에서 소비한 바이트 길이를 돌려준다.
+fn starts_with_dot_eq(rest: &str, pat: &str) -> Option<usize> {
+    let mut r_it = rest.char_indices();
+    for pc in pat.chars() {
+        let (_, rc) = r_it.next()?;
+        if norm_dot(rc) != norm_dot(pc) {
+            return None;
+        }
+    }
+    Some(r_it.next().map_or(rest.len(), |(i, _)| i))
+}
+
 struct Subst {
     /// (a, b, 뒤보기 금지 여부) — 길이 내림차순(같으면 처음 나온 순서)
     pairs: Vec<(String, String, bool)>,
@@ -129,7 +146,7 @@ impl Subst {
             for p in a {
                 let (x, y) = (p.get(0).and_then(|v| v.as_str()).unwrap_or(""), p.get(1).and_then(|v| v.as_str()).unwrap_or(""));
                 if !x.is_empty() {
-                    m.insert(x.to_string(), y.to_string());
+                    m.insert(x.replace('ㆍ', "·"), y.to_string());
                 }
             }
         }
@@ -138,7 +155,7 @@ impl Subst {
         Subst { pairs }
     }
 
-    /// `rx.sub(rep, x)` (대안 순서대로 시도하는 글자 그대로의 식)
+    /// `rx.sub(rep, x)` (대안 순서대로 시도하는 글자 그대로의 식; 중점 `ㆍ`/`·` 변이 동치)
     fn sub_str(&self, x: &str, tag: Option<&str>, audit: &mut Vec<Map<String, Value>>) -> String {
         if self.pairs.is_empty() {
             return x.to_string();
@@ -148,9 +165,9 @@ impl Subst {
         'outer: while pos < x.len() {
             let rest = &x[pos..];
             for (a, b, la) in &self.pairs {
-                if rest.starts_with(a.as_str()) {
+                if let Some(mlen) = starts_with_dot_eq(rest, a.as_str()) {
                     if *la {
-                        if let Some(c) = rest[a.len()..].chars().next() {
+                        if let Some(c) = rest[mlen..].chars().next() {
                             if BLOCK.contains(&c) {
                                 continue;
                             }
@@ -165,7 +182,7 @@ impl Subst {
                         audit.push(e);
                     }
                     out.push_str(b);
-                    pos += a.len();
+                    pos += mlen;
                     continue 'outer;
                 }
             }
@@ -192,6 +209,20 @@ pub struct JunyongEnv<'a> {
     pub chains: Option<&'a Map<String, Value>>,
     pub ord_deleg: Option<&'a std::sync::Arc<klaw_rec::rec::OrdDeleg>>,
     pub knp: Option<&'a KnpTable>,
+}
+
+fn canonical_subs_key(subs: Option<&Value>) -> String {
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(arr) = subs.and_then(|v| v.as_array()) {
+        for p in arr {
+            let x = p.get(0).and_then(|v| v.as_str()).unwrap_or("").replace('ㆍ', "·");
+            let y = p.get(1).and_then(|v| v.as_str()).unwrap_or("").replace('ㆍ', "·");
+            if !x.is_empty() {
+                map.insert(x, y);
+            }
+        }
+    }
+    serde_json::to_string(&map).unwrap_or_default()
 }
 
 /// 간선 목록 (정렬 순서). `byid` 는 문맥 전용이 아닌 법령 id 의 집합.
@@ -235,7 +266,7 @@ pub fn edges(junyong: &[Value], byid: &HashSet<String>) -> R<Vec<Value>> {
         let src_item = j.get("src_item").and_then(|v| v.as_i64()).unwrap_or(0);
         let dst_item = j.get("dst_item").and_then(|v| v.as_i64()).unwrap_or(0);
         let dst_mok = j.get("dst_mok").and_then(|v| v.as_i64()).unwrap_or(0);
-        let subs_key = serde_json::to_string(j.get("subs").unwrap_or(&Value::Null)).unwrap_or_default();
+        let subs_key = canonical_subs_key(j.get("subs"));
         edges.insert(
             EdgeKey {
                 src,
@@ -359,6 +390,13 @@ pub fn propagate(
             // src 단위로의 정규화는 아래 norm 단계에서 한 번만 한다.
             if src_item != 0 {
                 o.insert("item".into(), Value::from(src_item));
+            }
+            if (dst_item != 0 || dst_mok != 0)
+                && matches!(r.get("unit").and_then(|v| v.as_str()), Some("item" | "mok" | "subitem"))
+            {
+                o.insert("junyong_unit".into(), Value::Bool(true));
+                o.entry("sent".to_string()).or_insert_with(|| Value::from(0));
+                o.entry("role".to_string()).or_insert_with(|| Value::String("main".into()));
             }
             o.insert("ir".into(), Value::Array(irs));
             let t = sb.sub(r.get("text").unwrap_or(&Value::String(String::new())), Some("text"), &mut audit);
@@ -564,7 +602,15 @@ mod tests {
             "subs": [["위원장", "시장"]]
         });
         let env = JunyongEnv { out: &dir, style: Style::Std, chains: None, ord_deleg: None, knp: None };
-        let _moved = propagate(&[edge], &src_laws, &HashMap::new(), &env).unwrap();
+        let moved = propagate(&[edge], &src_laws, &HashMap::new(), &env).unwrap();
+        assert_eq!(moved, 1, "목 단위 준용 규범이 실제 샤드로 1건 전파되어야 한다 (#629)");
+        let shard_text: String = std::fs::read_dir(dir.join("shards"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+            .collect();
+        assert!(shard_text.contains("시장은 가목 금액을 지급하여야 한다"), "치환된 목 규범이 샤드에 기록되어야 한다 (#629): {shard_text}");
+        assert!(!shard_text.contains("나목"), "다른 목 규범이 섞이면 안 된다: {shard_text}");
         let audit_text = std::fs::read_to_string(dir.join("junyong_audit.jsonl")).unwrap();
         assert!(audit_text.contains("가목"), "{audit_text}");
         assert!(!audit_text.contains("나목"), "나목 행이 전파되면 안 된다 (#586): {audit_text}");
@@ -641,6 +687,51 @@ mod tests {
     }
 
     #[test]
+    fn select_edges_deduplicates_reordered_subs_and_propagates_item_unit() {
+        let j1 = json!({
+            "src": "L1", "src_art": 10000, "src_para": 1, "src_item": 0,
+            "dst": "L2", "dst_art": 3000, "dst_para": 1, "dst_item": 1000, "dst_mok": 0,
+            "subs": [["위원장", "시장"], ["법원", "위원회"]]
+        });
+        let j2 = json!({
+            "src": "L1", "src_art": 10000, "src_para": 1, "src_item": 0,
+            "dst": "L2", "dst_art": 3000, "dst_para": 1, "dst_item": 1000, "dst_mok": 0,
+            "subs": [["법원", "위원회"], ["위원장", "시장"]]
+        });
+        let byid: HashSet<String> = ["L1".to_string(), "L2".to_string()].into_iter().collect();
+        let selected = edges(&[j1, j2], &byid).unwrap();
+        assert_eq!(selected.len(), 1, "치환쌍 순서만 다른 준용 간선은 하나로 중복 제거되어야 한다 (#629)");
+
+        // 호(item) 단위 준용에서 sent/role 없는 analyze_item 행도 규범으로 전파되어야 한다
+        let dir = std::env::temp_dir().join(format!("klaw_junyong_item_629_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sem")).unwrap();
+        std::fs::create_dir_all(dir.join("shards")).unwrap();
+        std::fs::write(
+            dir.join("sem").join("L2.jsonl"),
+            format!(
+                "{{\"version\":\"v\",\"sha\":\"s\"}}\n{}\n",
+                json!({
+                    "ok": true, "law": "L2", "art": 3000, "para": 1, "item": 1000, "mok": 0,
+                    "unit": "item", "text": "위원장은 서류를 제출하여야 한다",
+                    "ir": [{"mod": "OBL", "subj": "위원장", "obj": "서류", "verb": "제출하여야 한다", "conds": [], "args": [], "excs": []}]
+                })
+            ),
+        )
+        .unwrap();
+        let src = json!({
+            "id": "L1", "name": "시험법", "kind": "법률", "org": "", "level": 1,
+            "articles": [{"code": 10000, "title": "", "text": "", "deleted": false,
+                "paras": [{"no": 1, "text": "준용한다", "items": [], "deleted": false}]}]
+        });
+        let src_laws: HashMap<String, Value> = [("L1".to_string(), src)].into_iter().collect();
+        let env = JunyongEnv { out: &dir, style: Style::Std, chains: None, ord_deleg: None, knp: None };
+        let moved = propagate(&selected, &src_laws, &HashMap::new(), &env).unwrap();
+        assert_eq!(moved, 1, "호 단위 준용 규범이 1건 전파되어야 한다 (#629)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn select_edges_preserves_distinct_items_and_subs_in_same_para() {
         let j1 = json!({
             "src": "L1", "src_art": 10000, "src_para": 1, "src_item": 1000,
@@ -657,5 +748,19 @@ mod tests {
         byid.insert("L2".to_string());
         let selected = edges(&[j1, j2], &byid).unwrap();
         assert_eq!(selected.len(), 2, "같은 조·항의 서로 다른 호(src_item)/치환(subs) 준용 간선이 모두 보존되어야 한다");
+    }
+
+    #[test]
+    fn subst_matches_middle_dot_variants_equivalently() {
+        // #633: 치환표의 'ㆍ'(U+318D)와 IR/본문의 '·'(U+00B7) 변이가 서로 매칭되어야 한다
+        let sub_a = Subst::new(&json!([["시ㆍ도지사", "시장ㆍ군수"]]));
+        let mut audit = vec![];
+        assert_eq!(sub_a.sub_str("시·도지사는 신고하여야 한다.", Some("text"), &mut audit), "시장ㆍ군수는 신고하여야 한다.");
+        assert_eq!(audit.len(), 1);
+
+        let sub_b = Subst::new(&json!([["시·도지사", "시장·군수"]]));
+        let mut audit2 = vec![];
+        assert_eq!(sub_b.sub_str("시ㆍ도지사는 신고하여야 한다.", Some("text"), &mut audit2), "시장·군수는 신고하여야 한다.");
+        assert_eq!(audit2.len(), 1);
     }
 }
