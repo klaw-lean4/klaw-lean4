@@ -1,7 +1,7 @@
 name: pages
 # 프로젝트 사이트(site/)를 Jekyll 로 빌드해 GitHub Pages 에 올린다 (#216).
 # - 배포는 main 에 push 될 때만(릴리스된 상태를 보여 줌). PR 과 develop 에서는 빌드만 해서 깨지지 않는지 본다.
-# - 결과 표·변경 기록은 빌드할 때 scripts/site_data.py 가 README·CHANGELOG 에서 뽑는다. 자동 빌드(#135)가
+# - 결과 표·변경 기록은 빌드할 때 `klaw-tools site-data` 가 README·CHANGELOG 에서 뽑는다. 자동 빌드(#135)가
 #   README 결과 블록을 고치면 다음 배포에 그대로 반영된다.
 # - GitHub-hosted runner 만 쓴다. 저장소 설정 → Pages → Source 가 "GitHub Actions" 여야 배포된다.
 on:
@@ -54,13 +54,20 @@ jobs:
         run: |
           set -eu
           for f in index.html en/index.html how-it-works/index.html results/index.html cases/index.html \
-                   releases/index.html install/index.html 404.html sitemap.xml robots.txt assets/img/og.png; do
+                   releases/index.html install/index.html 404.html sitemap.xml robots.txt \
+                   assets/img/og.png assets/img/logo.svg assets/img/banner-light.svg assets/img/banner-dark.svg; do
             test -s "_site/$f" || { echo "없음: $f"; exit 1; }
           done
           grep -q 'property="og:title"' _site/index.html
           grep -q 'hreflang="en"' _site/index.html
-          # 결과 표가 비지 않았는지(README 블록에서 뽑은 숫자가 들어갔는지)
+          # 결과 표·두 번째 원문 분류 표·유효 스냅샷 날짜가 빠지지 않았는지 확인 (#692)
           grep -q '<table' _site/results/index.html
+          grep -q '전체 원문 분류' _site/results/index.html
+          grep -Eq '20[0-9]{2}-[0-9]{2}-[0-9]{2}' _site/results/index.html
+          # 빈 버전·빈 스냅샷·빈 커밋 링크·빈 통계 합계가 없는지 확인 (#692)
+          ! grep -Eq '<code>v\??</code>|(스냅샷|data snapshot) <code>\??</code>|/commit/"' \
+            _site/index.html _site/en/index.html _site/results/index.html _site/releases/index.html
+          ! grep -Eq '<div class="stat"><b>\??</b>' _site/index.html _site/en/index.html
           ! grep -rl '{% raw %}\|{{ ' _site --include='*.html'
       - name: 산출물 올리기
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
