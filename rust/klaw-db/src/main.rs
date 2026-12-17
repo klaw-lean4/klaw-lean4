@@ -9,6 +9,18 @@ mod pg_client;
 
 use std::process::ExitCode;
 
+/// 숫자 CLI 인자를 엄격히 해석한다. 손상값은 기본값으로 대체하지 않고 사용 오류로 거부한다 (#637).
+pub fn parse_positive_usize(flag: &str, raw: &str) -> Result<usize, String> {
+    let trimmed = raw.trim();
+    let v: usize = trimmed
+        .parse()
+        .map_err(|_| format!("{flag}: 양의 정수가 아님: {raw:?}"))?;
+    if v == 0 {
+        return Err(format!("{flag}: 1 이상의 정수 필요"));
+    }
+    Ok(v)
+}
+
 fn usage() {
     eprintln!(
         "usage: klaw-db <command> [args...]\n\

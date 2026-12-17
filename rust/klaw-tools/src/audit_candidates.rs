@@ -4,12 +4,10 @@
 //!   klaw-tools audit-candidates --build DIR --snap DIR --out DIR [--limit N]
 
 use klaw_xml::{parse_law_xml, Art, Law};
-use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 const FILES: &[&str] = &[
     "conflicts.jsonl",
@@ -38,13 +36,8 @@ fn norm_text(s: &str) -> String {
 }
 
 fn mnorm(s: &str) -> String {
-    static RX_DQ: OnceLock<Regex> = OnceLock::new();
-    static RX_SQ: OnceLock<Regex> = OnceLock::new();
-    let n = norm_text(s);
-    let rx_dq = RX_DQ.get_or_init(|| Regex::new(r#""[^"]*""#).unwrap());
-    let rx_sq = RX_SQ.get_or_init(|| Regex::new(r"'[^']*'").unwrap());
-    let s1 = rx_dq.replace_all(&n, "''");
-    rx_sq.replace_all(&s1, "''").into_owned()
+    // 따옴표 안의 정의어·인용어를 삭제하지 않고 원문 그대로 정규화한다 (#664).
+    norm_text(s)
 }
 
 fn art_label(code: i64) -> String {
@@ -103,33 +96,60 @@ struct Catalog {
     by_name: HashMap<String, Vec<CatEntry>>,
 }
 
-fn load_catalog(snap: &Path) -> Catalog {
+fn load_catalog(snap: &Path) -> (Catalog, usize) {
     let mut by_id: HashMap<String, Vec<CatEntry>> = HashMap::new();
     let mut by_serial: HashMap<String, Vec<CatEntry>> = HashMap::new();
     let mut by_name: HashMap<String, Vec<CatEntry>> = HashMap::new();
-    for cat in ["law", "admrul", "ordin"] {
-        let p = snap.join(cat).join("catalog.jsonl");
+    let mut parse_errors = 0usize;
+
+    let mut cats: Vec<String> = Vec::new();
+    if let Ok(rd) = fs::read_dir(snap) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                if !name.starts_with('.') && !name.starts_with('_') && p.join("catalog.jsonl").is_file() {
+                    cats.push(name.to_string());
+                }
+            }
+        }
+    }
+    cats.sort();
+
+    for cat in cats {
+        let p = snap.join(&cat).join("catalog.jsonl");
         let Ok(txt) = fs::read_to_string(&p) else { continue };
-        for ln in txt.lines() {
+        for (idx, ln) in txt.lines().enumerate() {
             if ln.trim().is_empty() {
                 continue;
             }
-            let Ok(v) = serde_json::from_str::<Value>(ln) else { continue };
+            let v: Value = match serde_json::from_str(ln) {
+                Ok(v) => v,
+                Err(e) => {
+                    parse_errors += 1;
+                    if parse_errors <= 10 {
+                        eprintln!("audit-candidates: catalog JSONL 손상 ({}:{idx}): {e}", p.display());
+                    }
+                    continue;
+                }
+            };
             let serial = v.get("serial").map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| x.to_string())).unwrap_or_default();
             let law_id = v.get("law_id").map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| x.to_string())).unwrap_or_default();
             let name = v.get("name").and_then(Value::as_str).unwrap_or("").to_string();
             let entry = CatEntry {
                 law_id: law_id.clone(),
                 serial: serial.clone(),
-                cat: cat.to_string(),
-                path: snap.join(cat).join("body").join(format!("{serial}.xml")),
+                cat: cat.clone(),
+                path: snap.join(&cat).join("body").join(format!("{serial}.xml")),
             };
             by_id.entry(law_id).or_default().push(entry.clone());
             by_serial.entry(serial).or_default().push(entry.clone());
             by_name.entry(norm_text(&name)).or_default().push(entry);
         }
     }
-    Catalog { by_id, by_serial, by_name }
+    (Catalog { by_id, by_serial, by_name }, parse_errors)
 }
 
 fn val_str(v: &Value, k: &str) -> String {
@@ -198,6 +218,39 @@ fn find_article<'a>(law: &'a Law, code: i64) -> Option<&'a Art> {
     law.articles.iter().find(|a| int_to_i64(&a.code) == code)
 }
 
+fn non_slot_segments(cand: &str) -> Vec<String> {
+    let mut segs = Vec::new();
+    let mut buf = String::new();
+    let mut depth = 0usize;
+    for ch in cand.chars() {
+        match ch {
+            '⟨' => {
+                if depth == 0 {
+                    let s = mnorm(&buf);
+                    if !s.is_empty() {
+                        segs.push(s);
+                    }
+                    buf.clear();
+                }
+                depth += 1;
+            }
+            '⟩' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {
+                if depth == 0 {
+                    buf.push(ch);
+                }
+            }
+        }
+    }
+    let s = mnorm(&buf);
+    if !s.is_empty() {
+        segs.push(s);
+    }
+    segs
+}
+
 fn match_text(cand: &str, texts: &[(&'static str, String)]) -> (&'static str, f64, &'static str) {
     let c = mnorm(cand);
     if c.is_empty() {
@@ -208,14 +261,24 @@ fn match_text(cand: &str, texts: &[(&'static str, String)]) -> (&'static str, f6
             return ("exact", 1.0, tag);
         }
     }
+    // ⟨...⟩ 슬롯 포함 문장은 슬롯 내부 단어가 아닌 모든 비슬롯 조각이 순서대로 일치해야 한다 (#664).
     if cand.contains('⟨') || cand.contains('⟩') {
-        for seg in cand.split(['⟨', '⟩']).filter(|s| !s.trim().is_empty()) {
-            let s = mnorm(seg);
-            if !s.is_empty() {
-                for (tag, t) in texts {
-                    if t.contains(&s) {
-                        return ("exact", 1.0, tag);
+        let segs = non_slot_segments(cand);
+        let non_slot_chars: usize = segs.iter().map(|s| s.chars().count()).sum();
+        if !segs.is_empty() && non_slot_chars >= 4 {
+            for (tag, t) in texts {
+                let mut pos = 0usize;
+                let mut all_matched = true;
+                for seg in &segs {
+                    if let Some(rel) = t[pos..].find(seg.as_str()) {
+                        pos += rel + seg.len();
+                    } else {
+                        all_matched = false;
+                        break;
                     }
+                }
+                if all_matched {
+                    return ("exact", 1.0, tag);
                 }
             }
         }
@@ -355,7 +418,7 @@ pub fn run(args: &[String]) -> i32 {
             return 2;
         }
     }
-    let cat = load_catalog(&snap);
+    let (cat, mut parse_errors) = load_catalog(&snap);
     if cat.by_id.is_empty() && cat.by_serial.is_empty() && cat.by_name.is_empty() {
         eprintln!(
             "audit-candidates: --snap 에 catalog.jsonl 항목이 없음: {}",
@@ -381,18 +444,42 @@ pub fn run(args: &[String]) -> i32 {
     let mut rows = Vec::new();
 
     'outer: for fpath in files {
-        let rel = fpath.strip_prefix(&build).unwrap_or(&fpath).to_string_lossy().to_string();
-        let source = if rel.starts_with("ordin") { "ordin" } else { "law" }.to_string();
+        let rel_path = fpath.strip_prefix(&build).unwrap_or(&fpath);
+        let rel = rel_path.to_string_lossy().to_string();
+        let comps: Vec<&str> = rel_path
+            .components()
+            .filter_map(|c| c.as_os_str().to_str())
+            .collect();
+        let source = if comps.len() >= 2 {
+            comps[0].to_string()
+        } else {
+            "law".to_string()
+        };
         let base = fpath.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        let Ok(txt) = fs::read_to_string(&fpath) else { continue };
-        for ln in txt.lines() {
+        let txt = match fs::read_to_string(&fpath) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("audit-candidates: 입력 파일 읽기 실패 ({rel}): {e}");
+                return 1;
+            }
+        };
+        for (idx, ln) in txt.lines().enumerate() {
             if ln.trim().is_empty() {
                 continue;
             }
             if limit > 0 && rows.len() >= limit {
                 break 'outer;
             }
-            let Ok(d) = serde_json::from_str::<Value>(ln) else { continue };
+            let d: Value = match serde_json::from_str(ln) {
+                Ok(v) => v,
+                Err(e) => {
+                    parse_errors += 1;
+                    if parse_errors <= 10 {
+                        eprintln!("audit-candidates: 손상 JSONL ({rel}:{}): {e}", idx + 1);
+                    }
+                    continue;
+                }
+            };
             let v = match base {
                 "faults.jsonl" => verify_fault(&cat, &mut cache, &d),
                 "conflicts.jsonl" | "quantity_conflicts.jsonl" => {
@@ -430,7 +517,7 @@ pub fn run(args: &[String]) -> i32 {
         .iter()
         .map(|((s, g, k, st), n)| (format!("{s}|{g}|{k}|{st}"), *n))
         .collect();
-    let summary = json!({"total": rows.len(), "by_kind": by_kind});
+    let summary = json!({"total": rows.len(), "parse_errors": parse_errors, "by_kind": by_kind});
     if let Err(e) = fs::write(
         out_dir.join("audit_summary.json"),
         serde_json::to_string_pretty(&summary).unwrap_or_default() + "\n",
@@ -453,6 +540,10 @@ pub fn run(args: &[String]) -> i32 {
         eprintln!("audit-candidates: audit_report.md 쓰기 실패: {e}");
         return 1;
     }
+    if parse_errors > 0 {
+        eprintln!("audit-candidates: 손상 JSONL {parse_errors}건 감지");
+        return 1;
+    }
     println!("[audit] {}건 -> {}/audit_report.md", rows.len(), out_dir.display());
     0
 }
@@ -462,9 +553,69 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mnorm_strips_quotes_and_spaces() {
-        assert_eq!(mnorm(r#"제1조 "용어"란 테스트"#), "제1조''란테스트");
+    fn mnorm_preserves_quoted_terms_and_strips_spaces() {
+        assert_eq!(mnorm(r#"제1조 "용어"란 테스트"#), r#"제1조"용어"란테스트"#);
         assert_eq!(art_label(5002), "제5조의2");
+    }
+
+    #[test]
+    fn match_text_rejects_mismatched_quotes_and_slot_only_matches() {
+        let law_txt = mnorm(r#""개인정보"란 살아 있는 개인에 관한 정보를 말한다. 위원장은 이를 보호하여야 한다."#);
+        let texts = vec![("law", law_txt)];
+
+        // 따옴표 안의 정의어가 다르면 exact 로 일치하지 않아야 한다.
+        let (st_q, _, _) = match_text(r#""완전허위용어"란 살아 있는 개인에 관한 정보를 말한다."#, &texts);
+        assert_eq!(st_q, "missing");
+
+        // ⟨위원장⟩ 한 단어만 원문에 있고 비슬롯 문장이 완전히 다르면 missing 이어야 한다.
+        let (st_slot, _, _) = match_text("⟨위원장⟩ 원문에 전혀 없는 유령 제999조 처벌 조항", &texts);
+        assert_eq!(st_slot, "missing");
+
+        // 비슬롯 조각이 모두 순서대로 원문에 존재하면 exact 로 인정한다.
+        let (st_ok, _, _) = match_text("⟨위원장⟩은 이를 보호하여야 한다.", &texts);
+        assert_eq!(st_ok, "exact");
+    }
+
+    #[test]
+    fn loads_kdocs_catalogs_preserves_source_and_fails_on_malformed_jsonl() {
+        let root = std::env::temp_dir().join(format!("klaw_audit_664_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let snap = root.join("snap");
+        let build = root.join("build");
+        let out = root.join("out");
+        fs::create_dir_all(snap.join("prec/body")).unwrap();
+        fs::create_dir_all(build.join("prec")).unwrap();
+
+        fs::write(
+            snap.join("prec/catalog.jsonl"),
+            "{\"law_id\":\"900001\",\"serial\":\"900001\",\"name\":\"대법원판례1\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            snap.join("prec/body/900001.xml"),
+            "<법령><기본정보><법령ID>900001</법령ID><법령명_한글>대법원판례1</법령명_한글></기본정보><조문><조문단위><조문번호>1</조문번호><조문내용>제1조(주문) 제99조를 준용한다.</조문내용></조문단위></조문></법령>",
+        )
+        .unwrap();
+        fs::write(
+            build.join("prec/faults.jsonl"),
+            "{\"grade\":\"A\",\"kind\":\"danglingArticle\",\"law\":\"900001\",\"law_name\":\"대법원판례1\",\"art\":1000,\"dst\":\"900001\",\"dst_name\":\"대법원판례1\",\"dst_art\":99000,\"quote\":\"제99조를 준용한다.\"}\n",
+        )
+        .unwrap();
+
+        let args = vec![
+            "--build".into(), build.to_string_lossy().into_owned(),
+            "--snap".into(), snap.to_string_lossy().into_owned(),
+            "--out".into(), out.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(run(&args), 0);
+        let sum: Value = serde_json::from_str(&fs::read_to_string(out.join("audit_summary.json")).unwrap()).unwrap();
+        assert_eq!(sum["by_kind"]["prec|A|danglingArticle|confirmed"], 1, "{sum}");
+
+        // 손상 JSONL 파일은 exit 1 로 거부해야 한다.
+        fs::write(build.join("prec/faults.jsonl"), "{not-valid-json\n").unwrap();
+        assert_eq!(run(&args), 1);
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
