@@ -207,6 +207,27 @@ fn title_for(prev: &PrevBoot) -> String {
     }
 }
 
+fn format_pstore_summary(names: &[String], unread: usize) -> Vec<String> {
+    if names.is_empty() && unread == 0 {
+        return Vec::new();
+    }
+    let total = names.len();
+    let mut line = if total > 0 {
+        let shown: Vec<&str> = names.iter().take(PSTORE_MAX_NAMES).map(String::as_str).collect();
+        let mut s = format!("pstore 덤프 {total}건: {}", shown.join(", "));
+        if total > shown.len() {
+            s.push_str(&format!(" 외 {}건", total - shown.len()));
+        }
+        s
+    } else {
+        "pstore 덤프 0건".to_string()
+    };
+    if unread > 0 {
+        line.push_str(&format!(" (읽지 못한 항목 {unread}건)"));
+    }
+    vec![line]
+}
+
 /// pstore 덤프 파일 이름 목록. 이름 수와 길이에 상한을 둔다 (#733).
 fn pstore_summary(dir: &Path) -> Vec<String> {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -226,19 +247,7 @@ fn pstore_summary(dir: &Path) -> Vec<String> {
         }
     }
     names.sort();
-    if names.is_empty() && unread == 0 {
-        return Vec::new();
-    }
-    let total = names.len();
-    let shown: Vec<String> = names.iter().take(PSTORE_MAX_NAMES).cloned().collect();
-    let mut line = format!("pstore 덤프 {total}건: {}", shown.join(", "));
-    if total > shown.len() {
-        line.push_str(&format!(" 외 {}건", total - shown.len()));
-    }
-    if unread > 0 {
-        line.push_str(&format!(" (읽지 못한 항목 {unread}건)"));
-    }
-    vec![line]
+    format_pstore_summary(&names, unread)
 }
 
 fn boot_id() -> String {
@@ -362,5 +371,14 @@ mod tests {
         assert!(lines[0].contains("외 3건"), "{}", lines[0]);
         assert!(lines[0].chars().count() < 900, "{}", lines[0]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_pstore_summary_unread_only_omits_colon_733() {
+        assert!(format_pstore_summary(&[], 0).is_empty());
+        assert_eq!(
+            format_pstore_summary(&[], 2),
+            vec!["pstore 덤프 0건 (읽지 못한 항목 2건)".to_string()]
+        );
     }
 }

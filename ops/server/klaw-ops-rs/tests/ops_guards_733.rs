@@ -814,3 +814,59 @@ fn health_state_write_failure_is_surfaced_733() {
     assert_eq!(out.status.code(), Some(1), "상태 저장 실패는 정상 종료가 아니다");
     assert!(stderr.contains("상태"), "표준 오류에 이유를 남긴다: {stderr}");
 }
+
+#[test]
+fn health_type_query_failure_skips_restart_and_reports_error_733() {
+    let fx = Fixture::new("health-type-fail");
+    fx.write_mock_curl();
+    let log = fx.path().join("systemctl.log");
+    let mock_sc = fx.mock_bin().join("systemctl");
+    write_exec(
+        &mock_sc,
+        &format!(
+            r#"#!/usr/bin/env bash
+echo "$*" >> '{log}'
+if [ "${{2:-}}" = "show" ] && [ "${{5:-}}" = "Type" ]; then
+  if [ "${{3:-}}" = "klaw-bad-type.service" ]; then
+    exit 1
+  fi
+  echo 'simple'
+  exit 0
+fi
+if [ "${{2:-}}" = "is-active" ]; then
+  if [ "${{3:-}}" = "klaw-bad-type.service" ]; then
+    echo 'inactive'
+  else
+    echo 'active'
+  fi
+  exit 0
+fi
+exit 0
+"#,
+            log = log.display()
+        ),
+    );
+    fx.write_wants(&["klaw-bad-type.service", "klaw-ok.service"]);
+
+    let out = run_health(&fx, &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let sc_log = fx.systemctl_log();
+    assert_eq!(out.status.code(), Some(1), "Type 조회 실패는 오류로 끝난다: {stdout}");
+    assert!(
+        stdout.contains("klaw-bad-type.service: Type 을 읽지 못함"),
+        "점검 오류를 출력한다: {stdout}"
+    );
+    assert!(
+        !sc_log.contains(" start klaw-bad-type.service"),
+        "Type 조회에 실패한 유닛은 다시 시작하지 않는다: {sc_log}"
+    );
+    assert!(
+        !sc_log.contains(" is-active klaw-bad-type.service"),
+        "Type 조회에 실패한 유닛은 점검 목록에서 제외한다: {sc_log}"
+    );
+    let embeds = fx.embeds();
+    assert_eq!(embeds.len(), 1);
+    assert!(!embed_attr(&embeds[0], "title").contains("모두 떠 있음"));
+    assert_eq!(embed_color(&embeds[0]), YELLOW);
+    assert!(embed_desc(&embeds[0]).contains("점검 오류: klaw-bad-type.service: Type 을 읽지 못함"));
+}

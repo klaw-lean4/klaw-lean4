@@ -103,13 +103,19 @@ fn resident_units(skip: &BTreeSet<String>) -> Scan {
                     continue;
                 }
             }
-            Ok(o) => scan.errors.push(format!(
-                "{n}: Type 을 읽지 못함(exit {})",
-                o.status.code().unwrap_or(-1)
-            )),
+            Ok(o) => {
+                scan.errors.push(format!(
+                    "{n}: Type 을 읽지 못함(exit {})",
+                    o.status.code().unwrap_or(-1)
+                ));
+                continue;
+            }
             Err(e) => {
-                scan.errors
-                    .push(format!("{n}: systemctl 실행 실패: {}", one_line(&e.to_string(), DETAIL_CHARS)));
+                scan.errors.push(format!(
+                    "{n}: systemctl 실행 실패: {}",
+                    one_line(&e.to_string(), DETAIL_CHARS)
+                ));
+                continue;
             }
         }
         scan.units.push(n);
