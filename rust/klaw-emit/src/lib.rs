@@ -614,6 +614,8 @@ pub struct Stats {
 /// 법령 하나의 결과(입력 순서대로 모은다).
 struct LawOut {
     key: String,
+    id_str: String,
+    kind: String,
     is_ctx: bool,
     bucket: u64,
     /// 그때 이미 필요하다고 알면 조각을, 아니면 조 dict 를 들고 있다가 끝에 다시 본다
@@ -621,6 +623,52 @@ struct LawOut {
     pending: Option<V>,
     ref_bucket: u64,
     ref_chunk: Option<(String, Vec<String>)>,
+}
+
+fn emit_kind_priority(kind: &str) -> u8 {
+    match kind.trim() {
+        "헌법" | "법률" => 0,
+        "대통령령" | "총리령" | "부령" | "헌법기관 규칙" => 1,
+        _ => 2,
+    }
+}
+
+fn disambiguate_emit_id(raw_id: &str, kind: &str, used: &HashSet<String>) -> String {
+    let tk = kind.trim();
+    if tk.is_empty() {
+        let base = format!("{raw_id}_kempty");
+        if !used.contains(&base) {
+            return base;
+        }
+    } else {
+        let h = format!("{:x}", Sha256::digest(tk.as_bytes()));
+        for len in (8..=64).step_by(4) {
+            let cand = format!("{raw_id}_k{}", &h[..len]);
+            if !used.contains(&cand) {
+                return cand;
+            }
+        }
+    }
+    let mut n = 1usize;
+    loop {
+        let cand = format!("{raw_id}_k{n}");
+        if !used.contains(&cand) {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+fn rewrite_law_id(l: &mut V, new_id: &str) {
+    if let V::Dict(kv) = l {
+        for (k, v) in kv.iter_mut() {
+            if k == "id" {
+                *v = V::Str(new_id.to_string());
+                return;
+            }
+        }
+        kv.push(("id".to_string(), V::Str(new_id.to_string())));
+    }
 }
 
 /// 법령 키의 MD5 상위 64비트로 결정적 기본 버킷을 배정한다 (#549).
@@ -860,27 +908,32 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
     let empty_f: Vec<V> = Vec::new();
     let process = |win: &mut Vec<String>, needed: &mut HashSet<String>, outs: &mut Vec<LawOut>| -> R<()> {
         // 이 창에서 문맥 전용이 아닌 법령은 먼저 needed 에 넣을 수 없다(파싱 전) → 창 안에서는 파싱 뒤 판단
-        let parsed: Vec<R<(V, String, String, bool)>> = win
+        let parsed: Vec<R<(V, String, String, String, String, bool)>> = win
             .par_iter()
             .map(|line| {
                 let l = pyval::parse_json_skip(line, LAW_SKIP)?;
                 let id = l.at("id")?;
                 let key = id.key()?;
+                let id_str = id.to_py_str();
+                let kind = match l.get("kind") {
+                    Some(V::Str(s)) => s.trim().to_string(),
+                    _ => String::new(),
+                };
                 let num = numeric_of(id)?;
                 let ctx = l.get("context").map_or(false, |c| c.truthy());
-                Ok((l, key, num, ctx))
+                Ok((l, key, id_str, kind, num, ctx))
             })
             .collect();
-        let mut parsed: Vec<(V, String, String, bool)> = parsed.into_iter().collect::<R<_>>()?;
+        let mut parsed: Vec<(V, String, String, String, String, bool)> = parsed.into_iter().collect::<R<_>>()?;
         for p in &parsed {
-            if !p.3 {
+            if !p.5 {
                 needed.insert(p.1.clone());
             }
         }
         let needed_r: &HashSet<String> = needed;
         let res: Vec<R<LawOut>> = parsed
             .par_drain(..)
-            .map(|(l, key, num, is_ctx)| {
+            .map(|(l, key, id_str, kind, num, is_ctx)| {
                 let bucket = hash_bucket(&key, LAW_BUCKETS);
                 let ref_bucket = hash_bucket(&key, REF_BUCKETS);
                 let rs = by_src.get(&key).unwrap_or(&empty_r);
@@ -902,7 +955,7 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
                     None
                 };
                 let (chunk, pending) = if needed_r.contains(&key) { (Some(law_chunk(&l, &num)?), None) } else { (None, Some(strip_law(l, num))) };
-                Ok(LawOut { key, is_ctx, bucket, chunk, pending, ref_bucket, ref_chunk })
+                Ok(LawOut { key, id_str, kind, is_ctx, bucket, chunk, pending, ref_bucket, ref_chunk })
             })
             .collect();
         for r in res {
@@ -919,26 +972,127 @@ pub fn emit(laws: &Path, refs: &Path, faults: &Path, out: &Path, kernel_src: &Pa
         Ok(())
     })?;
     process(&mut win, &mut needed, &mut outs)?;
-    // 동일 법령 ID 중복 입력 정규화: 비문맥(!is_ctx) 우선, 같은 성격이면 후행 레코드 유지 (#535)
+    // 동일 (id, kind) 중복 입력 정규화: 비문맥(!is_ctx) 우선, 같은 성격이면 후행 레코드 유지 (#535, #631)
     let mut deduped: Vec<LawOut> = Vec::with_capacity(outs.len());
-    let mut seen_idx: HashMap<String, usize> = HashMap::with_capacity(outs.len());
+    let mut seen_pair: HashMap<(String, String), usize> = HashMap::with_capacity(outs.len());
     for o in outs {
-        if let Some(&idx) = seen_idx.get(&o.key) {
+        let pk = (o.key.clone(), o.kind.clone());
+        if let Some(&idx) = seen_pair.get(&pk) {
             if !o.is_ctx || deduped[idx].is_ctx {
                 deduped[idx] = o;
             }
         } else {
-            seen_idx.insert(o.key.clone(), deduped.len());
+            seen_pair.insert(pk, deduped.len());
             deduped.push(o);
         }
     }
+    // 서로 다른 법종(kind)이 같은 id 를 공유하는 경우 덮어쓰지 않고 #410 규칙으로 결정적 분리한다 (#631).
+    let mut kinds_by_key: BTreeMap<String, (String, BTreeSet<String>)> = BTreeMap::new();
+    for o in &deduped {
+        kinds_by_key
+            .entry(o.key.clone())
+            .or_insert_with(|| (o.id_str.clone(), BTreeSet::new()))
+            .1
+            .insert(o.kind.clone());
+    }
+    let mut used_ids: HashSet<String> = deduped.iter().map(|o| o.id_str.clone()).collect();
+    let mut remap: HashMap<(String, String), String> = HashMap::new();
+    for (raw_key, (raw_id_str, kinds)) in &kinds_by_key {
+        if kinds.len() <= 1 {
+            continue;
+        }
+        let min_p = kinds.iter().map(|k| emit_kind_priority(k)).min().unwrap_or(2);
+        let top: Vec<&String> = kinds.iter().filter(|k| emit_kind_priority(k) == min_p).collect();
+        let winner: Option<&str> = if min_p < 2 && top.len() == 1 {
+            Some(top[0].as_str())
+        } else {
+            None
+        };
+        for k in kinds {
+            if winner == Some(k.as_str()) {
+                continue;
+            }
+            let new_id = disambiguate_emit_id(raw_id_str, k, &used_ids);
+            used_ids.insert(new_id.clone());
+            remap.insert((raw_key.clone(), k.clone()), new_id);
+        }
+    }
+    if !remap.is_empty() {
+        // 충돌 분리된 레코드만 원본 laws.jsonl 에서 다시 읽어 새 id 로 Lean 정의를 재구성한다.
+        let mut raw_by_pair: HashMap<(String, String), (V, bool)> = HashMap::new();
+        for_lines(laws, |line| {
+            let l = pyval::parse_json_skip(&line, LAW_SKIP)?;
+            let key = l.at("id")?.key()?;
+            let kind = match l.get("kind") {
+                Some(V::Str(s)) => s.trim().to_string(),
+                _ => String::new(),
+            };
+            let pk = (key, kind);
+            if remap.contains_key(&pk) {
+                let is_ctx = l.get("context").map_or(false, |c| c.truthy());
+                if let Some((_, prev_ctx)) = raw_by_pair.get(&pk) {
+                    if !is_ctx || *prev_ctx {
+                        raw_by_pair.insert(pk, (l, is_ctx));
+                    }
+                } else {
+                    raw_by_pair.insert(pk, (l, is_ctx));
+                }
+            }
+            Ok(())
+        })?;
+        for o in &mut deduped {
+            let pk = (o.key.clone(), o.kind.clone());
+            if let Some(new_id) = remap.get(&pk) {
+                let (mut l, _) = raw_by_pair
+                    .remove(&pk)
+                    .ok_or_else(|| format!("충돌 분리 대상 법령을 다시 읽지 못함: {}:{}", pk.0, pk.1))?;
+                rewrite_law_id(&mut l, new_id);
+                let new_v = V::Str(new_id.clone());
+                let new_key = new_v.key()?;
+                let num = numeric_of(&new_v)?;
+                o.id_str = new_id.clone();
+                o.key = new_key;
+                o.bucket = hash_bucket(&o.key, LAW_BUCKETS);
+                o.ref_bucket = hash_bucket(&o.key, REF_BUCKETS);
+                if !o.is_ctx {
+                    needed.insert(o.key.clone());
+                }
+                let rs = by_src.get(&o.key).unwrap_or(&empty_r);
+                let fs = fault_by_src.get(&o.key).unwrap_or(&empty_f);
+                o.ref_chunk = if !rs.is_empty() || !fs.is_empty() {
+                    let mut deps = vec![o.key.clone()];
+                    for r in rs {
+                        deps.push(r.dst.key()?);
+                    }
+                    for f in fs {
+                        if let Some(d) = f.get("dst") {
+                            if d.truthy() {
+                                deps.push(d.key()?);
+                            }
+                        }
+                    }
+                    Some((ref_chunk(&l, rs, fs)?, deps))
+                } else {
+                    None
+                };
+                if needed.contains(&o.key) {
+                    o.chunk = Some(law_chunk(&l, &num)?);
+                    o.pending = None;
+                } else {
+                    o.chunk = None;
+                    o.pending = Some(strip_law(l, num));
+                }
+            }
+        }
+    }
+    let seen_keys: HashSet<&str> = deduped.iter().map(|o| o.key.as_str()).collect();
     for src in by_src.keys() {
-        if !seen_idx.contains_key(src) {
+        if !seen_keys.contains(src.as_str()) {
             return Err(format!("refs 의 원본 법령 정의가 laws 에 없음: {src}"));
         }
     }
     for src in fault_by_src.keys() {
-        if !seen_idx.contains_key(src) {
+        if !seen_keys.contains(src.as_str()) {
             return Err(format!("faults 의 원본 법령 정의가 laws 에 없음: {src}"));
         }
     }
@@ -1391,6 +1545,43 @@ mod tests {
         )
         .unwrap();
         assert!(emit(&laws_p, &refs_p, &faults_p, &out_dir, &kernel_src).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emit_separates_same_id_across_different_kinds_without_overwriting() {
+        let dir = std::env::temp_dir().join(format!("klaw_emit_631_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let laws_p = dir.join("laws.jsonl");
+        let refs_p = dir.join("refs.jsonl");
+        let faults_p = dir.join("faults.jsonl");
+        let out_dir = dir.join("out");
+        let kernel_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lean/KLawC");
+
+        fs::write(
+            &laws_p,
+            concat!(
+                "{\"id\":\"001234\",\"name\":\"갑법\",\"kind\":\"법률\",\"sha256\":\"1111222233334444\",\"effective\":\"20260101\",\"context\":false,\"articles\":[{\"code\":1000,\"deleted\":false,\"paras\":[]}],\"annexes\":[]}\n",
+                "{\"id\":\"001234\",\"name\":\"갑조례\",\"kind\":\"조례\",\"sha256\":\"5555666677778888\",\"effective\":\"20260101\",\"context\":false,\"articles\":[{\"code\":1000,\"deleted\":false,\"paras\":[]}],\"annexes\":[]}\n",
+            ),
+        )
+        .unwrap();
+        fs::write(&refs_p, "").unwrap();
+        fs::write(&faults_p, "").unwrap();
+
+        let st = emit(&laws_p, &refs_p, &faults_p, &out_dir, &kernel_src).unwrap();
+        assert_eq!(st.laws, 2, "법률과 조례가 같은 id 를 써도 둘 다 보존되어야 함 (#631)");
+        let laws_dir = out_dir.join("lean/KLawC/Laws");
+        let mut all_text = String::new();
+        for ent in fs::read_dir(&laws_dir).unwrap() {
+            let p = ent.unwrap().path();
+            if p.extension().and_then(|x| x.to_str()) == Some("lean") {
+                all_text.push_str(&fs::read_to_string(&p).unwrap());
+            }
+        }
+        assert!(all_text.contains("def L001234 :"), "우선순위 높은 법률은 L001234 유지");
+        assert!(all_text.contains("def L001234_k"), "조례는 해시 접미사로 분리 생성");
         let _ = fs::remove_dir_all(&dir);
     }
 }
