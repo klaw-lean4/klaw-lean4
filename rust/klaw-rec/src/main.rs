@@ -189,6 +189,36 @@ fn clean_shards(d: &Path) {
     }
 }
 
+/// 같은 파일을 가리키는가. 서로 다른 이름의 하드링크는 정규화한 경로가 달라도 같은
+/// 파일이므로, 둘 다 있으면 장치·inode 도 견준다. 아직 없는 경로는 부모를 정규화해
+/// 견준다(심볼릭 링크·`./` 표기 차이로 같은 산출물을 두 번 여는 것을 막는다).
+fn same_path(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            if x.dev() == y.dev() && x.ino() == y.ino() {
+                return true;
+            }
+        }
+    }
+    let norm = |p: &Path| -> PathBuf {
+        if let Ok(c) = std::fs::canonicalize(p) {
+            return c;
+        }
+        let parent = match p.parent() {
+            Some(x) if !x.as_os_str().is_empty() => x,
+            _ => Path::new("."),
+        };
+        let base = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        match p.file_name() {
+            Some(f) => base.join(f),
+            None => base,
+        }
+    };
+    norm(a) == norm(b)
+}
+
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let cfg = Config::parse(&argv).unwrap_or_else(|e| die(&e));
@@ -227,6 +257,30 @@ fn main() {
     // 산출 파일은 먼저 열어 두고(권한·경로 오류를 미리 본다) 자르기는 샤드 정리가 끝난 뒤에 한다.
     // 본 출력 뒤에 쓰는 `--knp-templates`·`--knp-collect` 도 마찬가지다: 처리 뒤에야 열면
     // 경로 오류가 이미 쓴 본 산출물과 함께 종료 코드 2 로 나간다(#751).
+    // 후행 산출물이 `--out`·입력 `--laws`·서로 같은 파일이면 뒤의 자르기가 앞의
+    // 산출물이나 입력을 덮어쓰고도 종료 코드 0 이 되므로, 열기 전에 거부한다(#751).
+    let mut outputs: Vec<(&str, &str)> = vec![];
+    if let Some(p) = cfg.out.as_deref().filter(|p| *p != "-") {
+        outputs.push(("out", p));
+    }
+    if knp.is_some() {
+        if let Some(p) = cfg.knp_templates.as_deref() {
+            outputs.push(("knp-templates", p));
+        }
+    }
+    if let Some(p) = cfg.knp_collect.as_deref() {
+        outputs.push(("knp-collect", p));
+    }
+    for (i, (what, p)) in outputs.iter().enumerate() {
+        if same_path(Path::new(p), Path::new(&cfg.laws)) {
+            die(&format!("{what} {p}: 입력 --laws 와 같은 파일입니다"));
+        }
+        for (other, q) in &outputs[..i] {
+            if same_path(Path::new(p), Path::new(q)) {
+                die(&format!("{what} {p}: --{other} 와 같은 파일입니다"));
+            }
+        }
+    }
     let open_out = |what: &str, p: &str| File::options().write(true).create(true).open(p).unwrap_or_else(|e| die(&format!("{what} {p}: {e}")));
     let templates_file = match (cfg.knp_templates.as_deref(), knp.as_ref()) {
         (Some(p), Some(_)) => Some(open_out("knp-templates", p)),
