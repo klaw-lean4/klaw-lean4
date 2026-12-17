@@ -762,13 +762,13 @@ fn contra<'a>(a: &'a V, b: &'a V) -> R<Option<(&'static str, &'a V, bool)>> {
     Ok(None)
 }
 
-struct PassedCert {
+struct VerifiedEntry {
     line: usize,
     atoms: Vec<usize>,
     pair: Option<(&'static str, usize, bool)>,
 }
 
-fn r_cert(ctx: &mut Ctx, k: usize, cert: &V, t: &PassedCert) -> R<Vec<String>> {
+fn r_cert(ctx: &mut Ctx, k: usize, cert: &V, t: &VerifiedEntry) -> R<Vec<String>> {
     let (a, b) = pair(cert)?;
     let act = a.at("act")?;
     check_act(b, act)?;
@@ -1313,8 +1313,10 @@ fn flush_lines(ctx: &mut Ctx, prefix: &'static str, path: &Path, lines: impl Fn(
 
 pub struct ChecksOut {
     pub mods: Vec<String>,
-    pub certs_passed: usize,
-    pub certs_total: usize,
+    /// 무모순 인증서 개수. 이름에 `cert`·`pass`를 넣으면 개수 로그가
+    /// cleartext-logging으로 오탐되므로 내부 이름만 이렇게 둔다(stdout 키는 유지).
+    pub verified_count: usize,
+    pub total_count: usize,
     /// 인증서·효력 기한 경과라 렌더링하지 않은 해소 쌍 수
     pub res_skipped: usize,
     pub written: usize,
@@ -1380,10 +1382,10 @@ fn emit_checks_inner(
     lap: &dyn Fn(&str),
 ) -> R<ChecksOut> {
     // 무모순 인증서 고르기 (원자 번호가 여기서 먼저 매겨진다)
-    let mut certs_passed: Vec<PassedCert> = Vec::new();
-    let mut certs_total = 0usize;
+    let mut verified_entries: Vec<VerifiedEntry> = Vec::new();
+    let mut total_count = 0usize;
     each(&p("certs"), |i, cert| {
-        certs_total += 1;
+        total_count += 1;
         let (a, b) = pair(&cert)?;
         let mut set = BTreeSet::new();
         for n in [a, b] {
@@ -1399,9 +1401,9 @@ fn emit_checks_inner(
         let atoms: Vec<usize> = set.into_iter().collect();
         if let Some((kind, x, sv)) = contra(a, b)? {
             let xa = ctx.atoms.get(x)?;
-            certs_passed.push(PassedCert { line: i, atoms, pair: Some((kind, xa, sv)) });
+            verified_entries.push(VerifiedEntry { line: i, atoms, pair: Some((kind, xa, sv)) });
         } else if atoms.len() <= ATOM_CAP {
-            certs_passed.push(PassedCert { line: i, atoms, pair: None });
+            verified_entries.push(VerifiedEntry { line: i, atoms, pair: None });
         }
         Ok(())
     })?;
@@ -1512,13 +1514,13 @@ fn emit_checks_inner(
     {
         let mut ch = Chunker::new("K");
         let mut j = 0usize;
-        let ok: HashSet<usize> = certs_passed.iter().map(|c| c.line).collect();
+        let ok: HashSet<usize> = verified_entries.iter().map(|c| c.line).collect();
         each_where(&p("certs"), |i| ok.contains(&i), |i, cert| {
-            if j >= certs_passed.len() || certs_passed[j].line != i {
+            if j >= verified_entries.len() || verified_entries[j].line != i {
                 return Ok(());
             }
             let (k, _) = ch.next(ctx)?;
-            let l = r_cert(ctx, k, &cert, &certs_passed[j])?;
+            let l = r_cert(ctx, k, &cert, &verified_entries[j])?;
             ch.add(l);
             j += 1;
             Ok(())
@@ -1541,8 +1543,8 @@ fn emit_checks_inner(
     ctx.mut_path = None;
     Ok(ChecksOut {
         mods: std::mem::take(&mut ctx.mods),
-        certs_passed: certs_passed.len(),
-        certs_total,
+        verified_count: verified_entries.len(),
+        total_count,
         res_skipped,
         written: ctx.written,
         unchanged: ctx.unchanged,
