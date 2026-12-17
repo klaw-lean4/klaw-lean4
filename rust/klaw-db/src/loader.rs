@@ -1157,6 +1157,7 @@ pub fn assign_valid_ranges(records: Vec<VersionRecord>) -> Result<Vec<VersionRec
             }
         }
         let effs: Vec<NaiveDate> = deduped.iter().map(|v| v.effective).collect();
+        let group_start = resolved.len();
         let mut idx = 0usize;
         while idx < deduped.len() {
             let next_eff = next_effs[idx];
@@ -1251,6 +1252,31 @@ pub fn assign_valid_ranges(records: Vec<VersionRecord>) -> Result<Vec<VersionRec
                 ));
             }
             idx += 1;
+        }
+        // 미래 조문만 있어 제외된 중간 판본이 구간 경계로 남으면 앞 판본이 그
+        // 시행일에서 닫혀 다음 판본까지 공백이 생긴다. 남은 판본끼리 구간을
+        // 다시 이어 제외된 판본의 시행일을 경계에서 지운다 (#745).
+        let group = &mut resolved[group_start..];
+        let retained_effs: Vec<NaiveDate> = group.iter().map(|v| v.effective).collect();
+        for (i, v) in group.iter_mut().enumerate() {
+            let next_retained = retained_effs.get(i + 1).copied();
+            v.valid = format_daterange(v.effective, next_retained);
+            for a in &mut v.articles {
+                if let Some((a_lo, a_hi)) = parse_generated_valid_range(&a.valid) {
+                    // 조문 상한은 원래 다음 판본 시행일이다. 그 판본이 제외돼
+                    // 상한이 다음 남은 판본보다 이르면(또는 남은 판본이 없으면)
+                    // 상한을 다음 남은 판본 시행일로 늘린다. 상한이 이미 다음
+                    // 남은 판본과 같거나 그 뒤인 조문(미래 조문 등)은 건드리지 않는다.
+                    let stale = match (a_hi, next_retained) {
+                        (Some(hi), Some(nr)) => hi < nr,
+                        (Some(_), None) => true,
+                        (None, _) => false,
+                    };
+                    if stale {
+                        a.valid = format_daterange(a_lo, next_retained);
+                    }
+                }
+            }
         }
     }
     // 접미사를 붙인 뒤에도 mst 가 법령을 가로질러 겹치면 적재 전에 보고한다 (#745).
@@ -2463,6 +2489,34 @@ mod tests {
         // 적재 SQL 도 이 판본이 싣지 않는 옛 미래 조문을 지우지 않는다
         let sql = build_load_sql(&resolved, eff, &["law".into()], "t", Some(1));
         assert!(sql.contains("(a.part = '본칙' AND a.jo = 3 AND a.jo_br = 0)"), "{sql}");
+
+        // 미래 조문만 있어 제외되는 중간 판본이 구간 경계로 남아 앞 판본과
+        // 다음 판본 사이에 공백을 만들지 않는다
+        let first = mk_version("law:100", eff, prom, "1", "법률", "첫판");
+        let mut middle = mk_version(
+            "law:200",
+            NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+            prom,
+            "2",
+            "법률",
+            "중간판",
+        );
+        middle.articles[0].effective = Some(NaiveDate::from_ymd_opt(2028, 1, 1).unwrap());
+        let last = mk_version(
+            "law:300",
+            NaiveDate::from_ymd_opt(2027, 1, 1).unwrap(),
+            prom,
+            "3",
+            "법률",
+            "막판",
+        );
+        let resolved = assign_valid_ranges(vec![first, middle, last]).unwrap();
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].mst, "law:100");
+        assert_eq!(resolved[0].valid, "[2025-01-01,2027-01-01)");
+        assert_eq!(resolved[0].articles[0].valid, "[2025-01-01,2027-01-01)");
+        assert_eq!(resolved[1].valid, "[2027-01-01,)");
+        validate_version_records(&resolved).unwrap();
 
         // 부칙내용 앞·중간·뒤 본문이 문서 순서대로 조립된다
         let mut seen = HashMap::new();
