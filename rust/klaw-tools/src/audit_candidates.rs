@@ -407,23 +407,28 @@ fn scope_texts(law: &Law, label: &str) -> Vec<(&'static str, String)> {
         }
         mnorm(&s)
     };
+    // 호 번호는 조문 코드처럼 본번호*1000+가지번호로 인코딩돼 있다(제1호 = 1000).
+    let item_matches = |i: &klaw_xml::Item, ino: i64| int_to_i64(&i.no) == ino * 1000;
     if let Some(pno) = para {
         if let Some(p) = a.paras.iter().find(|p| int_to_i64(&p.no) == pno) {
             out.push(("para", para_text(p)));
             if let Some(ino) = item {
-                if let Some(it) = p.items.iter().find(|i| int_to_i64(&i.no) == ino) {
+                if let Some(it) = p.items.iter().find(|i| item_matches(i, ino)) {
                     out.push(("item", item_text(it)));
                 }
             }
         }
     } else if let Some(ino) = item {
         for p in &a.paras {
-            if let Some(it) = p.items.iter().find(|i| int_to_i64(&i.no) == ino) {
+            if let Some(it) = p.items.iter().find(|i| item_matches(i, ino)) {
                 out.push(("item", item_text(it)));
                 break;
             }
         }
     }
+    // match_text 는 순서대로 대조해 첫 exact 의 태그를 보고하므로,
+    // 가장 구체적인 범위(item → para → article)부터 대조한다.
+    out.reverse();
     out
 }
 
@@ -1035,6 +1040,21 @@ mod tests {
         // 원문에 없는 조 라벨은 article_not_found 다.
         let bad_art = json!({"law_name": "시험법", "art": "제99조", "text": quote});
         assert_eq!(verify_side(&cat, &mut cache, &bad_art)["status"], "article_not_found");
+    }
+
+    #[test]
+    fn scope_reports_most_specific_match() {
+        // 항·호 안의 문장도 조 전체에 들어 있지만, 보고 범위는 가장 구체적인 쪽이어야 한다.
+        let (_, cat) = catalog_with("scopeorder", &[("000001", "1", "시험법")], LAW_A);
+        let mut cache = HashMap::new();
+        let item = json!({"law_name": "시험법", "art": "제2조 제2항 제1호", "text": "다른 법령에 따라 허가를 받은 자"});
+        let v = verify_side(&cat, &mut cache, &item);
+        assert_eq!(v["status"], "exact", "{v}");
+        assert_eq!(v["scope"], "item", "{v}");
+        let para = json!({"law_name": "시험법", "art": "제2조 제1항", "text": "신청의 절차는 대통령령으로 정하는 바에 따른다"});
+        let v = verify_side(&cat, &mut cache, &para);
+        assert_eq!(v["status"], "exact", "{v}");
+        assert_eq!(v["scope"], "para", "{v}");
     }
 
     #[test]

@@ -354,7 +354,7 @@ pub fn fault_keys(path: &Path) -> Result<Vec<String>, String> {
 pub fn new_faults(base: &[String], mutated: &[String]) -> usize {
     let mut left: BTreeMap<&str, usize> = BTreeMap::new();
     for k in base {
-        *left.entry(k.as_str()).or_insert(0) += 1;
+        *left.entry(k).or_insert(0) += 1;
     }
     let mut extra = 0usize;
     for k in mutated {
