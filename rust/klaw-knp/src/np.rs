@@ -725,30 +725,65 @@ pub fn flat(ir: &Ir) -> Ir {
         Ir::L(v) => Ir::L(v.iter().map(flat).collect()),
         Ir::S(_) => ir.clone(),
         Ir::D(m) => {
-            let d: Vec<(String, Ir)> = m.iter().map(|(k, v)| (k.clone(), flat(v))).collect();
-            let dd = Ir::D(d);
-            if !dd.has("conj") {
-                return dd;
+            // 재귀 결과는 소유한 값이므로 빌려서 다시 복제하지 않고 그대로 소비한다.
+            let fields: Vec<(String, Ir)> = m.iter().map(|(k, v)| (k.clone(), flat(v))).collect();
+            if !fields.iter().any(|(k, _)| k == "conj") {
+                return Ir::D(fields);
             }
             let mut items: Vec<Ir> = vec![];
             let mut ops: Vec<String> = vec![];
-            if let Some(Ir::L(xs)) = dd.get("items") {
-                for x in xs {
-                    let only = matches!(x, Ir::D(xm) if x.has("conj") && xm.iter().all(|(k, _)| k == "conj" || k == "items"));
-                    if only {
-                        if let Some(Ir::L(sub)) = x.get("items") {
-                            items.extend(sub.iter().cloned());
+            let mut extras: Vec<(String, Ir)> = vec![];
+            let mut seen_conj = false;
+            let mut seen_items = false;
+            let mut outer_op: Option<String> = None;
+            for (k, v) in fields {
+                match k.as_str() {
+                    "conj" if !seen_conj => {
+                        seen_conj = true;
+                        if let Ir::S(o) = v {
+                            outer_op = Some(o);
                         }
-                        if let Some(Ir::S(o)) = x.get("conj") {
-                            ops.push(o.clone());
-                        }
-                    } else {
-                        items.push(x.clone());
                     }
+                    "items" if !seen_items => {
+                        seen_items = true;
+                        if let Ir::L(xs) = v {
+                            for x in xs {
+                                let only = matches!(&x, Ir::D(xm) if x.has("conj") && xm.iter().all(|(k, _)| k == "conj" || k == "items"));
+                                if only {
+                                    let Ir::D(sub_fields) = x else { unreachable!() };
+                                    let mut sub_seen_conj = false;
+                                    let mut sub_seen_items = false;
+                                    for (sk, sv) in sub_fields {
+                                        match sk.as_str() {
+                                            "items" if !sub_seen_items => {
+                                                sub_seen_items = true;
+                                                if let Ir::L(sub) = sv {
+                                                    items.extend(sub);
+                                                }
+                                            }
+                                            "conj" if !sub_seen_conj => {
+                                                sub_seen_conj = true;
+                                                if let Ir::S(o) = sv {
+                                                    ops.push(o);
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                } else {
+                                    items.push(x);
+                                }
+                            }
+                        }
+                    }
+                    "conj" | "items" => {}
+                    _ => extras.push((k, v)),
                 }
             }
-            if let Some(Ir::S(o)) = dd.get("conj") {
-                ops.push(o.clone());
+            // 바깥 접속 표지는 안쪽 표지 뒤에 와야 마지막 표지로 남는다. 칸 차례와 무관하게
+            // 따로 떼어 둔 바깥 표지를 여기서 마지막에 붙인다.
+            if let Some(o) = outer_op {
+                ops.push(o);
             }
             let real: Vec<&String> = ops.iter().filter(|o| o.as_str() != ",").collect();
             let op = real.last().map(|s| s.to_string()).unwrap_or_else(|| ",".into());
@@ -756,13 +791,7 @@ pub fn flat(ir: &Ir) -> Ir {
             // `위원장의 (승인 및 지명)` 이 `승인 및 지명` 이 되어, 수식어 없는 다른 명사구로 변질되고
             // 그 읽기와 구분되지 않는다.
             let mut out: Vec<(String, Ir)> = vec![("conj".into(), Ir::S(op)), ("items".into(), Ir::L(items))];
-            if let Ir::D(fields) = &dd {
-                for (k, v) in fields {
-                    if k != "conj" && k != "items" {
-                        out.push((k.clone(), v.clone()));
-                    }
-                }
-            }
+            out.extend(extras);
             Ir::D(out)
         }
     }
@@ -900,16 +929,22 @@ fn collect_strings<'a>(x: &'a Ir, out: &mut Vec<&'a str>) {
 }
 
 /// 문법 층 캐시 값을 단위 열과 대조한다. 읽기의 문자열은 모두 단위 표기 중 하나이고,
-/// GEN·CJ 표지를 뺀 단위 표기는 모두 읽기에 나타나야 한다(한 나무가 모든 단위를 덮는다).
-/// GEN 표지는 IR 에 남지 않고(수식 대상만 남는다), CJ 표지는 `flat` 이 겹친 접속을 펴면서
-/// 마지막 표지만 남기므로 뺴고 본다.
+/// GEN 표지와 쉼표를 뺀 단위 표기는 모두 읽기에 나타나야 한다(한 나무가 모든 단위를 덮는다).
+/// GEN 표지는 IR 에 남지 않고(수식 대상만 남는다). CJ 표지는 `flat` 이 겹친 접속을 펴면서
+/// 마지막 표지만 남기므로, 쉼표가 아닌 마지막 CJ 표지(쉼표뿐이면 쉼표)만 요구한다.
+/// 쉼표까지 요구하면 `가, 나 및 다`의 정상 결과가 매번 무효가 되고, CJ 를 전부 빼면
+/// 접속 표지가 빠진 캐시 읽기도 통과한다.
 pub fn readings_match_units(units: &[(K, String)], readings: &[Ir]) -> bool {
     let unit_texts: Vec<&str> = units.iter().map(|(_, s)| s.as_str()).collect();
-    let required: Vec<&str> = units
+    let mut required: Vec<&str> = units
         .iter()
         .filter(|(k, _)| !matches!(k, K::Gen | K::Cj))
         .map(|(_, s)| s.as_str())
         .collect();
+    let cj: Vec<&str> = units.iter().filter(|(k, _)| matches!(k, K::Cj)).map(|(_, s)| s.as_str()).collect();
+    if let Some(last) = cj.iter().rev().find(|s| **s != ",").or_else(|| cj.last()) {
+        required.push(last);
+    }
     for r in readings {
         let mut ss: Vec<&str> = Vec::new();
         collect_strings(r, &mut ss);
@@ -1257,6 +1292,44 @@ mod tests {
         assert!(!readings_match_units(&units, &vec![d(vec![("head", Ir::S("지명".into()))])]));
         // 단위 표기가 결과에서 빠져도 무효 (GEN 은 남지 않으므로 제외)
         assert!(!readings_match_units(&units, &vec![d(vec![("head", Ir::S("위원장".into()))])]));
+
+        // 접속 표지가 빠진 읽기는 무효다. 쉼표는 `flat` 이 버리므로 요구하지 않는다.
+        let conj_units = vec![
+            (K::N, "가".to_string()),
+            (K::Cj, ",".to_string()),
+            (K::N, "나".to_string()),
+            (K::Cj, "및".to_string()),
+            (K::N, "다".to_string()),
+        ];
+        let with_op = vec![d(vec![
+            ("conj", Ir::S("및".into())),
+            (
+                "items",
+                Ir::L(vec![
+                    d(vec![("head", Ir::S("가".into()))]),
+                    d(vec![("head", Ir::S("나".into()))]),
+                    d(vec![("head", Ir::S("다".into()))]),
+                ]),
+            ),
+        ])];
+        assert!(readings_match_units(&conj_units, &with_op), "쉼표 없는 정상 읽기를 거부합니다");
+        let without_op = vec![d(vec![(
+            "items",
+            Ir::L(vec![
+                d(vec![("head", Ir::S("가".into()))]),
+                d(vec![("head", Ir::S("나".into()))]),
+                d(vec![("head", Ir::S("다".into()))]),
+            ]),
+        )])];
+        assert!(!readings_match_units(&conj_units, &without_op), "접속 표지가 빠진 읽기를 받아들입니다");
+
+        // 쉼표뿐인 접속은 쉼표가 표지로 남으므로 요구한다.
+        let comma_units = vec![(K::N, "가".to_string()), (K::Cj, ",".to_string()), (K::N, "나".to_string())];
+        let comma_without_op = vec![d(vec![(
+            "items",
+            Ir::L(vec![d(vec![("head", Ir::S("가".into()))]), d(vec![("head", Ir::S("나".into()))])]),
+        )])];
+        assert!(!readings_match_units(&comma_units, &comma_without_op), "쉼표 표지가 빠진 읽기를 받아들입니다");
     }
 
     #[test]
@@ -1279,6 +1352,7 @@ mod tests {
                 (K::N, "다".into()),
             ],
             vec![(K::Det, "그".into()), (K::N, "승인".into()), (K::Cj, "및".into()), (K::N, "지명".into())],
+            vec![(K::N, "가".into()), (K::Cj, ",".into()), (K::N, "나".into())],
             vec![
                 (K::N, "건축허가".into()),
                 (K::Case, "를".into()),

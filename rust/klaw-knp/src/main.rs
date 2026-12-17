@@ -100,7 +100,18 @@ fn parse_window(v: Option<&String>) -> Result<usize, String> {
 }
 
 /// 같은 파일을 가리키는가. 아직 없는 경로는 부모를 정규화해 견준다.
+/// 서로 다른 이름의 하드링크는 정규화한 경로가 달라도 같은 파일이므로, 둘 다 있으면
+/// 장치·inode 도 견준다. 한쪽을 출력으로 만들면 다른 쪽 입력이 절삭되기 때문이다.
 fn same_path(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            if x.dev() == y.dev() && x.ino() == y.ino() {
+                return true;
+            }
+        }
+    }
     if let (Ok(x), Ok(y)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         return x == y;
     }
@@ -209,6 +220,9 @@ fn main() {
     let mut n = 0usize;
     let mut lineno = 0usize;
     loop {
+        // 빈 줄은 위에서 거부하므로 배치 안 줄은 입력에서 연속한다. 병렬 처리 오류에
+        // 원래 줄 번호를 붙이려면 배치 첫 줄 번호를 기억해 둔다.
+        let batch_first = lineno + 1;
         let mut batch: Vec<String> = Vec::with_capacity(window.min(PREALLOC));
         for l in lines.by_ref() {
             lineno += 1;
@@ -238,9 +252,13 @@ fn main() {
         if cmd == "bodies" {
             let res: Vec<String> = batch
                 .par_iter()
-                .map(|l| {
-                    let (body, nrefs, pfx) = parse_body_line(l).unwrap_or_else(|e| die(&format!("bodies: {e}")));
-                    let r = klaw_knp::np::analyze_body(&an.kiwi, &body, nrefs, &pfx).unwrap_or_else(|e| die(&e));
+                .enumerate()
+                .map(|(i, l)| {
+                    let line = batch_first + i;
+                    let (body, nrefs, pfx) =
+                        parse_body_line(l).unwrap_or_else(|e| die(&format!("bodies 줄 {line}: {e}")));
+                    let r = klaw_knp::np::analyze_body(&an.kiwi, &body, nrefs, &pfx)
+                        .unwrap_or_else(|e| die(&format!("bodies 줄 {line}: {e}")));
                     serde_json::to_string(&r.to_json()).unwrap()
                 })
                 .collect();
@@ -348,6 +366,14 @@ mod tests {
 
         assert!(same_path(&a, &a));
         assert!(!same_path(&a, &b));
+        // 서로 다른 이름의 하드링크도 같은 파일이다
+        #[cfg(unix)]
+        {
+            let hard = dir.join("hard.jsonl");
+            std::fs::hard_link(&a, &hard).unwrap();
+            assert!(same_path(&a, &hard), "하드링크 입력·출력 충돌을 잡아야 함");
+            assert!(check_paths("table", &a, Some(&hard), None).is_err(), "--out 이 입력의 하드링크면 오류여야 함");
+        }
         // 아직 없는 경로도 같은 디렉터리 안의 같은 이름이면 같다
         assert!(same_path(&a, &dir.join("./a.jsonl")));
 
