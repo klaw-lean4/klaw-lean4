@@ -308,6 +308,7 @@ macro_rules! rx {
 // CITE: 파이썬의 두 뒤보기 `(?<![가-힣])` 는 뺐다. 그 갈래로 맞으면 바로 앞 글자를 보고, 한글이면 한 글자 뒤에서 다시 찾는다(cite_iter).
 rx!(cite_rx, r"(?:「(?P<law>[^」]{1,80})」\s*(?:\([^)]{0,80}\)\s*)?(?:중\s*)?|(?P<rel>같은\s?법\s?시행(?:령|규칙)|같은\s?법|이\s?(?:법|영|규칙|조례)|같은\s?영|같은\s?규칙|(?:법|영|규칙|조례))\s*(?:중\s*)?)?제(?P<a>\d+)조(?:의(?P<ab>\d+))?(?:\([^()]{1,40}\))?(?:\s*제(?P<p>\d+)항)?(?:\s*제(?P<i>\d+)호(?:의(?P<ib>\d+))?)?(?:\s*(?P<m>[가나다라마바사아자차카타파하])목)?");
 rx!(deleg_rx, r"(대통령령|총리령|[가-힣]+부령|부령|조례|규칙)(?:으로|로|이|가)\s*정(?:한다|하는|할|하여|하되)");
+rx!(self_deleg_prefix_rx, r"(?:^|[^가-힣])(?:이|본|같은)\s*$");
 rx!(junyong_obj_rx, r"^(?:\s|제\d+조(?:의\d+)?|제\d+항|제\d+호(?:의\d+)?|제\d+목|부터|까지|및|또는|와|과|ㆍ|·|,|각\s*호|의|규정|전단|후단|본문|단서|중|\([^()]*\)|「[^」]*」|같은\s*법|이\s*법)*(?:을|를)?\s*(?:각각\s*)?준용한다");
 rx!(sub_rx, r#"["“]([^"”]{1,30})["”](?:은|는)\s*["“]([^"”]{1,30})["”](?:으로|로)"#);
 rx!(jun_this_case_rx, r"^준용한다\.?\s*이\s*경우");
@@ -1505,8 +1506,12 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
         // 앞거르기: 결정례(CASE)는 위임 추출 대상이 아니며, DELEG 는 '정' 과 (령|조례|규칙) 이 있어야 맞는다
         let may_deleg = !is_case && text0.contains('정') && (text0.contains('령') || text0.contains("조례") || text0.contains("규칙"));
         for dm in deleg_rx().captures_iter(if may_deleg { text0 } else { "" }) {
-            let t0 = t0.get_or_init(|| T::new(text0));
             let g0 = dm.get(0).unwrap();
+            // '이 조례가 정하는 바', '이 규칙으로 정하는 바', '같은 조례가 정하는' 등 자기 지시 표현은 하위 위임이 아니다 (#631).
+            if self_deleg_prefix_rx().is_match(&text0[..g0.start()]) {
+                continue;
+            }
+            let t0 = t0.get_or_init(|| T::new(text0));
             let (s, e) = (t0.ci(g0.start()), t0.ci(g0.end()));
             deleg.push(Deleg { art: code.clone(), para: pno.clone(), to: dm[1].to_string(), quote: t.sl(s.saturating_sub(40), e + 10).to_string() });
         }
@@ -2053,5 +2058,31 @@ mod tests {
         let deleg_tos: Vec<&str> = sout.deleg.iter().map(|d| d.to.as_str()).collect();
         assert!(deleg_tos.contains(&"대통령령"), "대통령령이 정하는 누락 (#559): {deleg_tos:?}");
         assert!(deleg_tos.contains(&"조례"), "조례가 정하는 누락 (#559): {deleg_tos:?}");
+
+        // #631: '이 조례가 정하는 바', '이 규칙으로 정한다', '같은 조례가 정하는' 자기 지시는 위임으로 오추출하지 않는다.
+        let self_ord = Law {
+            id: "ORD631".into(),
+            name: "시험조례".into(),
+            doc: String::new(),
+            own_name: None,
+            org: String::new(),
+            context: false,
+            annex_known: false,
+            articles: vec![Art {
+                code: PInt::small(1000),
+                text: String::new(),
+                deleted: false,
+                paras: vec![Para {
+                    no: PInt::small(1),
+                    text: "이 조례가 정하는 바에 따르며, 같은 조례가 정하는 절차와 이 규칙으로 정하는 서식을 쓰되, 필요한 사항은 규칙으로 정한다.".into(),
+                    deleted: false,
+                    items: vec![],
+                }],
+                own_name: None,
+            }],
+        };
+        let oout = resolve_one(&self_ord, &ctx);
+        let o_tos: Vec<&str> = oout.deleg.iter().map(|d| d.to.as_str()).collect();
+        assert_eq!(o_tos, vec!["규칙"], "자기 지시 '이 조례/같은 조례/이 규칙'은 제외되고 실제 하위 위임 '규칙으로 정한다'만 남아야 함: {o_tos:?}");
     }
 }
