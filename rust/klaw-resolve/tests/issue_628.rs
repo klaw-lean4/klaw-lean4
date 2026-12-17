@@ -117,6 +117,11 @@ fn mok_parallel_and_mok_range_and_same_ho() {
     let moks: Vec<i64> = out.refs.iter().map(|r| r.dst_mok).collect();
     assert_eq!(moks, vec![1, 2, 3], "목 범위가 첫 목만 남음: {moks:?}");
     assert!(out.refs[1].extra.iter().any(|e| matches!(e, Extra::Range)));
+
+    // 앞선 목이 없는 `제1항 및 나목` 은 목 사슬이 아니므로 나목을 인용으로 만들지 않는다.
+    let l = law("T", "시험법", &["「갑법」 제1조제1항 및 나목의 토지에 따른다."]);
+    let out = resolve_one(&l, &ctx);
+    assert_eq!(targets(&out), vec![(Some("G"), 1000, 1, 0, 0)], "목 없는 앞 인용에 나목이 붙음: {:?}", targets(&out));
 }
 
 #[test]
@@ -129,6 +134,13 @@ fn alias_definition_this_article_and_compound_alias_keep_later_uses() {
     c.articles[0].own_name = Some("갑법".into());
     let out = resolve_one(&c, &ctx);
     assert_eq!(targets(&out), vec![(Some("G"), 5000, 0, 0, 0)], "이 조 약칭 정의 뒤 인용이 사라짐");
+
+    // `이하` 없이 `이 조에서는 "기준법"이라 한다` 만 쓴 경우에도 같은 약칭이 등록되어야 한다.
+    let mut c2 = law("T", "연계조문", &["이 조에서는 \"기준법\"이라 한다. 기준법 제5조에 따른다."]);
+    c2.own_name = Some("갑법".into());
+    c2.articles[0].own_name = Some("갑법".into());
+    let out2 = resolve_one(&c2, &ctx);
+    assert_eq!(targets(&out2), vec![(Some("G"), 5000, 0, 0, 0)], "`이 조에서는` 약칭 정의 뒤 인용이 사라짐");
 
     // `「갑법」(이하 이 조에서 "기준법"이라 한다)` — 외부 법령 약칭이 자기 법령으로 덮이면 안 됨.
     let l_ext = law(
@@ -149,6 +161,20 @@ fn alias_definition_this_article_and_compound_alias_keep_later_uses() {
     let dsts: Vec<Option<&str>> = out.refs.iter().map(|r| r.dst.as_deref()).collect();
     assert_eq!(dsts, vec![Some("G"), Some("E")], "복합 약칭 인용이 사라짐: {dsts:?}");
     assert!(out.refs.iter().all(|r| r.dst_art == 5000));
+
+    // 복합 약칭의 주 대상은 먼저 적힌 법령(갑법)이므로 뒤에 이어지는 인용도 그 법령으로 이어야 한다.
+    let l = law("T", "시험법", &["「갑법」 및 「을법」을 이하 \"양 법\"이라 한다. 양 법 제5조 및 제6조에 따른다."]);
+    let out = resolve_one(&l, &ctx);
+    assert_eq!(
+        targets(&out),
+        vec![
+            (Some("G"), 5000, 0, 0, 0),
+            (Some("E"), 5000, 0, 0, 0),
+            (Some("G"), 6000, 0, 0, 0),
+        ],
+        "복합 약칭의 주 대상이 먼저 적힌 법령이 아님: {:?}",
+        targets(&out)
+    );
 }
 
 #[test]
@@ -222,6 +248,13 @@ fn parenthetical_parallel_paragraphs_and_items_are_kept() {
     let l = law("T", "시험법", &["「갑법」 제5조(제1항(가목))에 따른다."]);
     let out = resolve_one(&l, &ctx);
     assert_eq!(targets(&out), vec![(Some("G"), 5000, 1, 0, 1), (Some("G"), 5000, 0, 0, 0)], "{:?}", targets(&out));
+
+    // 괄호 안의 `각목`·`(각)` 처럼 가나다 목 글자가 아닌 낱말은 목 토큰으로 세지 않는다(패닉 금지).
+    for text in ["「갑법」 제5조(제1항 각목)에 따른다.", "「갑법」 제5조(제1항(각))에 따른다."] {
+        let l = law("T", "시험법", &[text]);
+        let out = resolve_one(&l, &ctx);
+        assert_eq!(targets(&out), vec![(Some("G"), 5000, 0, 0, 0)], "{text}: {:?}", targets(&out));
+    }
 }
 
 #[test]
@@ -253,6 +286,19 @@ fn previous_and_this_article_relative_references_make_refs() {
     assert!(rel.contains(&(2000, 2, 1000)), "전호: {rel:?}");
     assert!(!rel.iter().any(|&(_, _, i)| i > 1000), "제1호의 전호·1000배수 오계산 금지: {rel:?}");
     assert!(rel.contains(&(2000, 0, 0)), "본조: {rel:?}");
+
+    // 가지번호 조문(`제2조의2`)의 `전조` 는 앞 번지수(제1조의2)가 아니라 같은 번지수의 본조(제2조)다.
+    let mut b = law("T", "시험법", &["전조에 따른다."]);
+    b.articles[0].code = p(2002);
+    let bout = resolve_one(&b, &ctx);
+    let brel: Vec<(i64, i64, i64)> = bout
+        .refs
+        .iter()
+        .filter(|r| has(r, &Extra::Relative))
+        .map(|r| (r.dst_art, r.dst_para, r.dst_item))
+        .collect();
+    assert!(brel.contains(&(2000, 0, 0)), "가지번호 조문의 전조: {brel:?}");
+    assert!(!brel.iter().any(|&(a, _, _)| a == 1002), "전조가 제1조의2로 계산됨: {brel:?}");
 }
 
 #[test]

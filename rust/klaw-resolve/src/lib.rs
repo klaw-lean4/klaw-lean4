@@ -369,7 +369,7 @@ rx!(alias_def_multi_rx, r#"「([^」]{1,80})」((?:\s*(?:,|·|ㆍ|및|또는|와
 // #628: `전항`·`전조`·`전호`·`본조` 단독 상대참조
 rx!(prev_ref_rx, r"전조|전항|전호|본조");
 // 괄호 안 병렬 항·호·목 (#628)
-rx!(paren_tok_rx, r"제\s*(?P<p>\d+)\s*항(?:\s*\(\s*(?P<pm>[가-하])\s*목?\s*\))?|제\s*(?P<i>\d+)\s*호(?:\s*의\s*(?P<ib>\d+))?|(?P<m>[가-하])목");
+rx!(paren_tok_rx, r"제\s*(?P<p>\d+)\s*항(?:\s*\(\s*(?P<pm>[가나다라마바사아자차카타파하])\s*목?\s*\))?|제\s*(?P<i>\d+)\s*호(?:\s*의\s*(?P<ib>\d+))?|(?P<m>[가나다라마바사아자차카타파하])목");
 rx!(sep_only_rx, r"[\s,·ㆍ]|및|또는|와|과|그리고");
 rx!(sep_head_rx, r"^(?:[\s,·ㆍ]|및|또는|와|과|그리고)*");
 // #628: `「X」`·`“X”`·`"X"` 로 감싼 법령명 (앞을 `“`/`"` 로 쓴 본문 통일용)
@@ -674,7 +674,8 @@ fn is_ext_law_before(t: &T, pos: usize) -> bool {
 }
 
 /// `bare_law_before(byname, text, pos, alias, dup, fold_id)`
-fn bare_law_before(ctx: &Ctx, t: &T, pos: usize, alias: &HashMap<String, String>, alias_alts: Option<&HashMap<String, Vec<String>>>) -> Vec<String> {
+/// 두 번째 값은 첫 원소가 주 대상인지 여부다(복합 약칭은 먼저 적힌 이름이 주 대상, #628).
+fn bare_law_before(ctx: &Ctx, t: &T, pos: usize, alias: &HashMap<String, String>, alias_alts: Option<&HashMap<String, Vec<String>>>) -> (Vec<String>, bool) {
     let mut scan_pos = pos;
     let alo = pos.saturating_sub(55);
     let awin = t.sl(alo, pos);
@@ -703,21 +704,22 @@ fn bare_law_before(ctx: &Ctx, t: &T, pos: usize, alias: &HashMap<String, String>
         let cand: String = words[words.len() - k..].concat();
         let inb = ctx.byname_id.contains_key(&cand) || ctx.fold_id.contains_key(&name_key(&cand));
         if inb && ends_any(&cand, LAW_SUF) {
-            return vec![cand];
+            return (vec![cand], false);
         }
         if let Some(a) = alias.get(&cand) {
             // 복합 약칭(`「A」 및 「B」를 이하 "양 법"`)이면 가리킬 수 있는 이름을 모두 낸다 (#628).
+            // 먼저 적힌 이름이 주 대상이고 나머지가 alts 다.
             let mut out = vec![a.clone()];
             if let Some(rest) = alias_alts.and_then(|m| m.get(&cand)) {
                 out.extend(rest.iter().cloned());
             }
-            return out;
+            return (out, true);
         }
         if adjacent && inb && ends_any(&cand, ADM_SUF) {
-            return if ctx.dup_names.contains(&cand) { vec![] } else { vec![cand] };
+            return (if ctx.dup_names.contains(&cand) { vec![] } else { vec![cand] }, false);
         }
     }
-    vec![]
+    (vec![], false)
 }
 
 /// `이 법`·`이 영`·`이 규칙`·`이 조례`·`같은 법` 등이 가리키는 법령 이름 (#628).
@@ -756,7 +758,7 @@ fn bare_law_names_before(
     pos: usize,
     alias: &HashMap<String, String>,
     alias_alts: Option<&HashMap<String, Vec<String>>>,
-) -> Vec<String> {
+) -> (Vec<String>, bool) {
     // 마지막 한글 덩어리가 `갑법ㆍ을법` 이고 각 조각이 법령명이면 그 둘이다.
     let lo = pos.saturating_sub(60);
     let win = t.sl(lo, pos);
@@ -772,7 +774,7 @@ fn bare_law_names_before(
                     }
                 }
                 if names.len() >= 2 {
-                    return names;
+                    return (names, false);
                 }
             }
         }
@@ -1229,35 +1231,39 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
     // 복합 약칭(`「A」 및 「B」를 이하 "양 법"이라 한다`)이 가리킬 수 있는 다른 이름
     let mut alias_alts: HashMap<Option<&str>, HashMap<String, Vec<String>>> = HashMap::new();
     for (idx, u) in law_units.iter().enumerate() {
-        if !u.3.contains("이하") {
+        // `이하 ...` 약칭과 `이 조에서는 "..."라 한다` 를 모은다. 뒤쪽은 `이하` 없이 쓰이기도 한다 (#628).
+        let has_iha = u.3.contains("이하");
+        if !has_iha && !u.3.contains("이 조") {
             continue;
         }
         let defs = alias_defs.entry(u.4).or_default();
         let mut defined_in_unit: HashSet<String> = HashSet::new();
-        for c in alias_def_rx().captures_iter(&u.3) {
-            let a = norm(&c[2]);
-            defined_in_unit.insert(a.clone());
-            defs.push((idx, a, norm(&c[1])));
+        if has_iha {
+            for c in alias_def_rx().captures_iter(&u.3) {
+                let a = norm(&c[2]);
+                defined_in_unit.insert(a.clone());
+                defs.push((idx, a, norm(&c[1])));
+            }
+            // `「A」 및 「B」를 이하 "X"라 한다` — 먼저 적힌 이름으로 잇고 나머지는 alts 로 남긴다.
+            for c in alias_def_multi_rx().captures_iter(&u.3) {
+                let mut names: Vec<String> = Vec::new();
+                names.push(norm(&c[1]));
+                for m in lawname_rx().captures_iter(&c[2]) {
+                    names.push(norm(&m[1]));
+                }
+                names.retain(|n| !n.is_empty());
+                if names.is_empty() {
+                    continue;
+                }
+                let a = norm(&c[3]);
+                defined_in_unit.insert(a.clone());
+                defs.push((idx, a.clone(), names[0].clone()));
+                if names.len() > 1 {
+                    alias_alts.entry(u.4).or_default().insert(a, names[1..].to_vec());
+                }
+            }
         }
-        // `「A」 및 「B」를 이하 "X"라 한다` — 먼저 적힌 이름으로 잇고 나머지는 alts 로 남긴다.
-        for c in alias_def_multi_rx().captures_iter(&u.3) {
-            let mut names: Vec<String> = Vec::new();
-            names.push(norm(&c[1]));
-            for m in lawname_rx().captures_iter(&c[2]) {
-                names.push(norm(&m[1]));
-            }
-            names.retain(|n| !n.is_empty());
-            if names.is_empty() {
-                continue;
-            }
-            let a = norm(&c[3]);
-            defined_in_unit.insert(a.clone());
-            defs.push((idx, a.clone(), names[0].clone()));
-            if names.len() > 1 {
-                alias_alts.entry(u.4).or_default().insert(a, names[1..].to_vec());
-            }
-        }
-        // `이하 이 조에서 "기준법"이라 한다` — 앞선 「외부법」 약칭이 아닐 때만 이 조가 속한 법령을 가리킨다.
+        // `이하 이 조에서 "기준법"이라 한다`·`이 조에서는 "기준법"이라 한다` — 앞선 「외부법」 약칭이 아닐 때만 이 조가 속한 법령을 가리킨다.
         for c in alias_def_this_rx().captures_iter(&u.3) {
             let a = norm(&c[1]);
             if defined_in_unit.contains(&a) {
@@ -1375,8 +1381,8 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
             // #628: `「A」 및 「B」 제5조`·`AㆍB 제5조` 는 둘 다 같은 조를 가리킨다. 마지막 이름을 주 대상으로 쓰고 앞의 이름들은 따로 낸다.
             // `법`·`영`·`규칙`·`조례` 한 낱말짜리 rel 뒤라도 약칭 정의가 있으면 그쪽을 먼저 본다(`양 법 제5조`).
             let generic_rel = rel.map_or(false, |r| matches!(norm(r).as_str(), "법" | "영" | "규칙" | "조례"));
-            let mut bare_names: Vec<String> = if has_lr && !generic_rel {
-                Vec::new()
+            let (mut bare_names, mut primary_first): (Vec<String>, bool) = if has_lr && !generic_rel {
+                (Vec::new(), false)
             } else {
                 bare_law_names_before(ctx, &t, m_start, alias, alias_alt)
             };
@@ -1384,11 +1390,22 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
             if bare_names.is_empty() && generic_rel {
                 if let Some(r) = rel {
                     let re = m_start + nchars(r);
-                    bare_names = bare_law_names_before(ctx, &t, re, alias, alias_alt);
+                    (bare_names, primary_first) = bare_law_names_before(ctx, &t, re, alias, alias_alt);
                 }
             }
-            let mut bare: Option<String> = bare_names.last().cloned();
-            let mut parallel: Vec<String> = if bare_names.len() > 1 { bare_names.drain(..bare_names.len() - 1).collect() } else { Vec::new() };
+            let mut bare: Option<String> = if primary_first { bare_names.first().cloned() } else { bare_names.last().cloned() };
+            let mut parallel: Vec<String> = if primary_first {
+                bare_names.iter().skip(1).cloned().collect()
+            } else if bare_names.len() > 1 {
+                bare_names.drain(..bare_names.len() - 1).collect()
+            } else {
+                Vec::new()
+            };
+            // 복합 약칭의 나머지 이름은 글자 순서대로 주 대상 뒤에 낸다(주 대상이 먼저 적힌 법령이다).
+            let mut parallel_after: Vec<String> = if primary_first { parallel.clone() } else { Vec::new() };
+            if primary_first {
+                parallel.clear();
+            }
             let mut rel_paren: Option<String> = None;
             let in_qparen = qparen_end.map_or(false, |q| m_start < q);
             qparen_end = None;
@@ -1399,6 +1416,7 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                 if pm_name.as_ref().map_or(false, |n| ctx.lookup_law_for(n, &l.org).is_some()) {
                     bare = pm_name;
                     parallel.clear();
+                    parallel_after.clear();
                     qparen_end = text[t.byte(m_end)..].find(')').map(|b| t.ci(t.byte(m_end) + b));
                 } else if bare.is_none() {
                     let w = t.sl(m_start.saturating_sub(REL_PAREN_WIN), m_start);
@@ -1576,6 +1594,12 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                 prev_end = None;
                 continue;
             };
+            // 복합 약칭에서 먼저 적힌 법령이 주 대상이면, 나머지 법령 인용은 글자 순서대로 그 뒤에 낸다.
+            for nm in parallel_after.drain(..) {
+                if nm != target {
+                    let _ = mk.mkref(code, pno, ino, &t, m_start, m_end, &nm, art, para, item, mok);
+                }
+            }
             let has_explicit_target = lawname.is_some() || truthy(&bare) || truthy(&rel_paren) || rel.is_some();
             let prev_is_explicit = prev_ref.is_some_and(|pr| mk.refs[pr].extra.iter().any(|e| matches!(e, Extra::Explicit)));
             if doc == "trty"
@@ -1839,6 +1863,10 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                         if !(gap.trim().is_empty() || list_gap_rx().is_match(&gap)) {
                             continue;
                         }
+                        if a.mok == 0 {
+                            // 목만 나열하는 사슬은 앞선 목이 있을 때만 잇는다 (`제1항 및 나목` 같은 오인 방지).
+                            continue;
+                        }
                         tgt = a.tgt.clone();
                         art = a.art;
                         para = a.para;
@@ -1882,7 +1910,12 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                     _ => {}
                 }
                 let (art, para, item) = match pm.as_str() {
-                    "전조" => (code.v - 1000, 0, 0),
+                    // 가지번호 조문(`제44조의2`)의 전조는 앞 번지수가 아니라 같은 번지수의 본조(`제44조`)다.
+                    "전조" => (
+                        if code.v % 1000 > 0 { code.v - (code.v % 1000) } else { code.v - 1000 },
+                        0,
+                        0,
+                    ),
                     "본조" => (code.v, 0, 0),
                     "전항" => {
                         if pno.v <= 1 {
