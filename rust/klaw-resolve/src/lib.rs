@@ -99,6 +99,8 @@ pub struct Law {
     pub context: bool,
     #[serde(default)]
     pub annex_known: bool,
+    #[serde(default)]
+    pub alias_text: String,
     pub articles: Vec<Art>,
 }
 
@@ -316,7 +318,7 @@ rx!(amend_text_rx, r"다음과\s*같이\s*개정한다|(?:을|를)\s*다음과\s
 rx!(amend_tail_rx, r"일부개정법률\s*\z|개정법률\s*\z");
 rx!(ext_law_rx, r"(?:(?:^|[^가-힣])[가-힣ㆍ·]{2,}(?:법|법률|령|규칙|규정|의정서|협약|협정|헌장|정관|세칙|지침|요령)|(?:^|[^가-힣])(?:학칙|강령))\s*\z");
 rx!(self_doc_tail_rx, r"(?:^|[^가-힣])(?:이|본)\s*(?:법|영|규칙|조례|요령|지침|규정|세칙|강령|학칙|협약|협정|조약|의정서|규약|헌장|약정)(?:의)?\s*\z");
-rx!(alias_paren_tail_rx, r"\s*\(\s*이하[^)]{0,40}\)\s*(?:중\s*)?\z");
+rx!(alias_paren_tail_rx, r"\s*[\(（]\s*이하[^)）]{0,60}[\)）]\s*(?:중\s*)?\z");
 rx!(frag_tok_rx, r"본문|단서|전단|후단|각\s?호\s?외의\s?부분|\s*\([^)]{0,80}\)");
 rx!(sent_da_split_rx, r"다\.\s");
 rx!(heading_rx, r"^\s*제\d+조(?:의\d+)?(?:\([^)]*\))?");
@@ -348,7 +350,11 @@ fn strip_rel_toks(s: &str) -> String {
     out
 }
 
-rx!(alias_def_rx, r#"「([^」]{1,80})」\s*(?:\([^)]{0,30}\)\s*)?\(\s*이하\s*["“]([^"”]{1,20})["”]\s*(?:이)?라\s?한다"#);
+rx!(
+    alias_clause_rx,
+    r#"[\(（]\s*이하(?:\s*(?:이\s*(?:조|항|장|절|관|편|법|영|규칙|조례))?에서(?:는)?)?\s*(?:["“'‘「『]([^"”'’」』\n]{1,20})["”'’」』]\s*(?:이)?라|([가-힣A-Za-z0-9ㆍ·]{1,20}?)(?:이라|라))\s*(?:한다|함)"#
+);
+rx!(alias_mid_paren_rx, r"(?:\([^)]{0,40}\)|（[^）]{0,40}）)\s*\z");
 rx!(addenda_before_rx, r"부칙\s*(?:\([^)]{0,40}\)\s*)?\z");
 rx!(list_gap_rx, r"^\s*(?:(?:및|또는|·|ㆍ|,|부터|까지|에서|내지|와|과|이나|나|그리고)\s*){0,6}\z");
 rx!(not_rel_before_rx, r"(?:같은\s?표|비고|전조|전항|전호|별표\s*\d+(?:의\d+)?|부칙|별지|별표|서식|법률|령|규칙|고시|훈령|예규|조례|공고|지침|규정|결정|사건|등록|허가|면허|번호)\s*\z");
@@ -578,6 +584,115 @@ fn is_ext_law_before(t: &T, pos: usize) -> bool {
         return false;
     }
     ext_law_rx().is_match(&win)
+}
+
+/// `(이하 …라 한다)` 바로 앞에서 대상 법령명을 추출한다 (#580, #632).
+fn extract_alias_target(before: &str, ctx: &Ctx) -> Option<String> {
+    let mut head = before.trim_end();
+    if let Some(m) = alias_mid_paren_rx().find(head) {
+        head = head[..m.start()].trim_end();
+    }
+    // 1) 낫표 법령명: 「법령명」 / ｢법령명｣
+    if let Some(close) = head.chars().next_back().filter(|&c| c == '」' || c == '｣') {
+        let open = if close == '」' { '「' } else { '｢' };
+        let inner = &head[..head.len() - close.len_utf8()];
+        if let Some(pos) = inner.rfind(open) {
+            let nm = &inner[pos + open.len_utf8()..];
+            let c = nm.chars().count();
+            if (1..=80).contains(&c) && !nm.contains(close) {
+                return Some(norm(nm));
+            }
+        }
+        return None;
+    }
+    // 2) 무괄호 법령명: 앞 60자 창에서 한글 어절 최장 일치
+    let win_start = head
+        .char_indices()
+        .rev()
+        .nth(59)
+        .map_or(0, |(i, _)| i);
+    let win = &head[win_start..];
+    let mut spans: Vec<(usize, usize, &str)> = Vec::new();
+    for mm in kor_word_rx().find_iter(win) {
+        let w = mm.as_str().trim_matches(|c| c == 'ㆍ' || c == '·');
+        if !w.is_empty() {
+            spans.push((mm.start(), mm.end(), w));
+        }
+    }
+    let last = *spans.last()?;
+    if !strip(&win[last.1..]).is_empty() {
+        return None;
+    }
+    let words: Vec<&str> = spans.iter().map(|s| s.2).collect();
+    for k in (1..=words.len().min(8)).rev() {
+        let cand: String = words[words.len() - k..].concat();
+        let inb = ctx.byname_id.contains_key(&cand) || ctx.fold_id.contains_key(&name_key(&cand));
+        if inb && (ends_any(&cand, LAW_SUF) || ends_any(&cand, ADM_SUF)) {
+            return Some(cand);
+        }
+    }
+    const FALLBACK_SUF: &[&str] = &[
+        "기본법", "특별법", "특별조치법", "시행령", "시행규칙", "법률", "법", "조례", "규칙", "규정", "헌법", "고시", "훈령", "예규", "지침",
+    ];
+    const STOP_WORDS: &[&str] = &[
+        "이", "그", "저", "같은", "당해", "해당", "다른", "타", "관련", "관계", "상위", "하위", "각", "및", "또는", "따라", "따른", "대한", "관한", "위한", "에서", "으로", "에게", "부터", "까지",
+    ];
+    const GENERIC_BARE: &[&str] = &[
+        "법", "법률", "영", "령", "규칙", "조례", "규정", "고시", "훈령", "예규", "지침",
+        "이법", "같은법", "이영", "같은영", "이규칙", "같은규칙", "이조례", "같은조례",
+    ];
+    let last_w = *words.last()?;
+    if !ends_any(last_w, FALLBACK_SUF) {
+        return None;
+    }
+    let mut start_idx = words.len() - 1;
+    for idx in (words.len().saturating_sub(4)..words.len() - 1).rev() {
+        let w = words[idx];
+        // 앞 어절과 바로 뒤 어절 사이에 공백 외 문장부호가 있으면 끊는다.
+        let gap = &win[spans[idx].1..spans[idx + 1].0];
+        if !strip(gap).is_empty() {
+            break;
+        }
+        if STOP_WORDS.contains(&w)
+            || w.ends_with(['은', '는', '이', '가', '을', '를', '의', '에', '와', '과', '로'])
+        {
+            break;
+        }
+        start_idx = idx;
+    }
+    let cand: String = words[start_idx..].concat();
+    if cand.chars().count() < 2 || GENERIC_BARE.contains(&cand.as_str()) {
+        return None;
+    }
+    Some(cand)
+}
+
+/// 본문에서 약칭 정의(`(이하 …라 한다)`)를 모두 수집한다 (#580, #632).
+fn collect_aliases(text: &str, ctx: &Ctx, out: &mut HashMap<String, String>) {
+    if !text.contains("이하") {
+        return;
+    }
+    for c in alias_clause_rx().captures_iter(text) {
+        let Some(m0) = c.get(0) else { continue };
+        let alias_raw = if let Some(g1) = c.get(1) {
+            g1.as_str()
+        } else if let Some(g2) = c.get(2) {
+            let s = g2.as_str();
+            if matches!(s, "같" | "생략" | "다음" | "이것" | "그것" | "본") {
+                continue;
+            }
+            s
+        } else {
+            continue;
+        };
+        let alias_key = norm(alias_raw);
+        if alias_key.is_empty() {
+            continue;
+        }
+        if let Some(target) = extract_alias_target(&text[..m0.start()], ctx) {
+            out.insert(alias_key, target);
+        }
+    }
 }
 
 /// `bare_law_before(byname, text, pos, alias, dup, fold_id)`
@@ -1036,12 +1151,14 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
     let law_units = units(l);
     let empty_alias: HashMap<String, String> = HashMap::new();
     let mut aliases_by_own: HashMap<Option<&str>, HashMap<String, String>> = HashMap::new();
+    if l.alias_text.contains("이하") {
+        let entry = aliases_by_own.entry(None).or_default();
+        collect_aliases(&l.alias_text, ctx, entry);
+    }
     for u in &law_units {
         if u.3.contains("이하") {
             let entry = aliases_by_own.entry(u.4).or_default();
-            for c in alias_def_rx().captures_iter(&u.3) {
-                entry.insert(norm(&c[2]), norm(&c[1]));
-            }
+            collect_aliases(&u.3, ctx, entry);
         }
     }
     let mut own_items: HashMap<(&PInt, &PInt), bool> = HashMap::new();
@@ -1202,10 +1319,13 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                     };
                     target = Some(le.clone());
                 } else {
-                    let mut tg = par.get(r.as_str()).cloned();
-                    if let Some(x) = &tg {
-                        if ctx.lookup_law_for(x, &l.org).is_none() || (r == "법" && !ends_any(x, LAW_ONLY_SUF)) {
-                            tg = None;
+                    let mut tg = alias.get(r.as_str()).cloned();
+                    if tg.is_none() {
+                        tg = par.get(r.as_str()).cloned();
+                        if let Some(x) = &tg {
+                            if ctx.lookup_law_for(x, &l.org).is_none() || (r == "법" && !ends_any(x, LAW_ONLY_SUF)) {
+                                tg = None;
+                            }
                         }
                     }
                     if tg.is_none() {
@@ -1717,6 +1837,7 @@ mod tests {
             org: String::new(),
             context: false,
             annex_known: false,
+            alias_text: String::new(),
             articles: vec![
                 Art {
                     code: PInt { v: 100_000_001, big: None },
@@ -1794,6 +1915,7 @@ mod tests {
             org: String::new(),
             context: false,
             annex_known: false,
+            alias_text: String::new(),
             articles: vec![
                 Art {
                     code: PInt { v: 100_000_001, big: None },
@@ -1859,6 +1981,7 @@ mod tests {
             org: String::new(),
             context: false,
             annex_known: false,
+            alias_text: String::new(),
             articles: vec![Art {
                 code: PInt::small(1000),
                 text: String::new(),
@@ -1889,6 +2012,7 @@ mod tests {
             org: String::new(),
             context: false,
             annex_known: false,
+            alias_text: String::new(),
             articles: vec![Art {
                 code: PInt::small(200_000_000),
                 text: String::new(),
@@ -1929,6 +2053,7 @@ mod tests {
             org: String::new(),
             context: false,
             annex_known: false,
+            alias_text: String::new(),
             articles: vec![Art {
                 code: PInt::small(600_000_001),
                 text: "[별표 1] 기준표(제8조 관련)".into(),
@@ -1995,6 +2120,7 @@ mod tests {
             org: String::new(),
             context: false,
             annex_known: false,
+            alias_text: String::new(),
             articles: vec![Art {
                 code: PInt::small(200_000_000),
                 text: String::new(),
@@ -2022,6 +2148,7 @@ mod tests {
             org: String::new(),
             context: false,
             annex_known: false,
+            alias_text: String::new(),
             articles: vec![Art {
                 code: PInt::small(1000),
                 text: String::new(),
@@ -2040,5 +2167,113 @@ mod tests {
         let deleg_tos: Vec<&str> = sout.deleg.iter().map(|d| d.to.as_str()).collect();
         assert!(deleg_tos.contains(&"대통령령"), "대통령령이 정하는 누락 (#559): {deleg_tos:?}");
         assert!(deleg_tos.contains(&"조례"), "조례가 정하는 누락 (#559): {deleg_tos:?}");
+    }
+
+    #[test]
+    fn resolve_case_explicit_law_decree_single_quote_and_expc_aliases_580() {
+        let mut ctx = Ctx::default();
+        ctx.add(&LawHead {
+            id: "L_ARCH".into(),
+            kind: "법률".into(),
+            name: "건축법".into(),
+            org: String::new(),
+            context: true,
+            articles: vec![
+                ArtHead { code: PInt::small(11000), deleted: false },
+                ArtHead { code: PInt::small(14000), deleted: false },
+            ],
+        });
+        ctx.add(&LawHead {
+            id: "D_ARCH".into(),
+            kind: "대통령령".into(),
+            name: "건축법 시행령".into(),
+            org: String::new(),
+            context: true,
+            articles: vec![
+                ArtHead { code: PInt::small(8000), deleted: false },
+                ArtHead { code: PInt::small(9000), deleted: false },
+            ],
+        });
+        ctx.finish();
+
+        // 1) (이하 "법"/"영"이라 한다) 후속 인용 해소 (#580)
+        let prec = Law {
+            id: "PREC580".into(),
+            name: "판례 580".into(),
+            doc: "prec".into(),
+            own_name: Some(String::new()),
+            org: String::new(),
+            context: false,
+            annex_known: false,
+            alias_text: String::new(),
+            articles: vec![Art {
+                code: PInt::small(200_000_000),
+                text: String::new(),
+                deleted: false,
+                paras: vec![
+                    Para {
+                        no: PInt::small(1),
+                        text: "「건축법」(이하 “법”이라 한다) 제11조에 따라 허가를 받고 법 제14조에 따라 신고하여야 한다.".into(),
+                        deleted: false,
+                        items: vec![],
+                    },
+                    Para {
+                        no: PInt::small(2),
+                        text: "「건축법 시행령」(이하 “영”이라 한다) 제8조에 따라 기준을 정하고 영 제9조에 따른다.".into(),
+                        deleted: false,
+                        items: vec![],
+                    },
+                    Para {
+                        no: PInt::small(3),
+                        text: "「건축법」(이하 ‘기준법’이라 한다) 제11조에 따르고 기준법 제14조를 적용한다.".into(),
+                        deleted: false,
+                        items: vec![],
+                    },
+                ],
+                own_name: None,
+            }],
+        };
+        let out = resolve_one(&prec, &ctx);
+        let pairs: Vec<(Option<&str>, i64)> = out.refs.iter().map(|r| (r.dst.as_deref(), r.dst_art)).collect();
+        assert_eq!(
+            pairs,
+            vec![
+                (Some("L_ARCH"), 11000),
+                (Some("L_ARCH"), 14000),
+                (Some("D_ARCH"), 8000),
+                (Some("D_ARCH"), 9000),
+                (Some("L_ARCH"), 11000),
+                (Some("L_ARCH"), 14000),
+            ],
+            "명시 약칭(법/영/홑따옴표) 후속 인용 누락 (#580)"
+        );
+
+        // 2) 해석례(expc) alias_text(질의요지)의 약칭이 회답 해소에 전달 (#580)
+        let expc = Law {
+            id: "EXPC580".into(),
+            name: "해석례 580".into(),
+            doc: "expc".into(),
+            own_name: Some(String::new()),
+            org: String::new(),
+            context: false,
+            annex_known: false,
+            alias_text: "「건축법」(이하 “기준법”이라 한다) 제11조와 관련하여 문의한다.".into(),
+            articles: vec![Art {
+                code: PInt::small(500_000_000),
+                text: String::new(),
+                deleted: false,
+                paras: vec![Para {
+                    no: PInt::small(1),
+                    text: "기준법 제14조에 따라 신고하여야 한다.".into(),
+                    deleted: false,
+                    items: vec![],
+                }],
+                own_name: None,
+            }],
+        };
+        let eout = resolve_one(&expc, &ctx);
+        assert_eq!(eout.refs.len(), 1);
+        assert_eq!(eout.refs[0].dst.as_deref(), Some("L_ARCH"));
+        assert_eq!(eout.refs[0].dst_art, 14000);
     }
 }

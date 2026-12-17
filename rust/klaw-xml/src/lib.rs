@@ -300,6 +300,7 @@ pub struct Law {
     pub fam: Option<String>,
     pub ratified: Option<String>,
     pub doc_stats: Option<BTreeMap<String, i64>>,
+    pub alias_text: Option<String>,
 }
 
 type R<T> = Result<T, String>;
@@ -1016,6 +1017,7 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
         fam: None,
         ratified: None,
         doc_stats: None,
+        alias_text: None,
     };
 
     let jm = find(root, "조문");
@@ -1761,6 +1763,11 @@ pub fn write_law(out: &mut String, l: &Law) {
             dso.n(k, *v);
         }
         dso.end();
+    }
+    if let Some(at) = &l.alias_text {
+        if !at.is_empty() {
+            o.s("alias_text", at);
+        }
     }
     o.end();
 }
