@@ -149,7 +149,13 @@ impl Kiwi {
             let res_length: FnResInt = sym(&l, b"kiwi_res_length\0")?;
             let res_close: FnResClose = sym(&l, b"kiwi_res_close\0")?;
             let close: FnClose = sym(&l, b"kiwi_close\0")?;
-            let mp = CString::new(model.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            let mp_bytes = std::os::unix::ffi::OsStrExt::as_bytes(model.as_os_str());
+            #[cfg(not(unix))]
+            let mp_lossy = model.to_string_lossy();
+            #[cfg(not(unix))]
+            let mp_bytes = mp_lossy.as_bytes();
+            let mp = CString::new(mp_bytes).map_err(|e| e.to_string())?;
             let h = init(mp.as_ptr(), 0, BUILD_DEFAULT, 0);
             if h.is_null() {
                 let e = error();
@@ -257,7 +263,7 @@ impl Kiwi {
                 let (p, l) = (p as usize, l as usize);
                 let max = cp_floor.len() - 1;
                 // 범위 밖 위치는 오류다. 예전에는 끝으로 clamp 해 길이 0 토큰을 만들었다.
-                if p > max || p + l > max {
+                if p > max || l > max - p {
                     (self.res_close)(res);
                     return Err(format!("kiwi_res_* 위치가 본문 범위 밖: start={p}, len={l}, 본문 UTF-16 길이={max}"));
                 }

@@ -403,12 +403,47 @@ pub fn units_from_body(kiwi: &Kiwi, body: &str, refs: &[String], pfx: &str) -> R
     Ok(units_from_tokens(&toks, blen, refs, pfx))
 }
 
+/// 단위 표기 대조와 토큰 덮음 검사가 보는 본문 글자.
+/// Rust 의 `char::is_alphanumeric()` 은 원문자 `①`·`②`(`No`)까지 숫자로 보지만,
+/// kiwi 는 `①`·`②` 와 로마 숫자 기호(`Ⅰ`·`Ⅱ`, U+2160..=U+2188)를 기호(`SW`)로 분류해
+/// 단위 열에서 버리므로 숫자는 `Nd`(`is_decimal`)만 본다.
+fn is_word_char(c: char) -> bool {
+    !is_space(c)
+        && ((c.is_alphabetic() && !('\u{2160}'..='\u{2188}').contains(&c))
+            || is_decimal(c)
+            || c == '·'
+            || c == 'ㆍ')
+}
+
+/// 받침 없는 한글 음절(LV, U+AC00..=U+D7A3) 뒤에 결합 종성 자모(U+11A8..=U+11C2, `ᆫ`·`ᆯ`·`ᆷ`·`ᆸ` 등)가
+/// 이어지면 완성형 음절(NFC)로 합쳐 붙인다. kiwi 가 `승인된`·`위원장임` 을 `승인`+`되`+`ᆫ`,
+/// `위원장`+`이`+`ᆷ` 으로 쪼개 주므로 그대로 이어 붙이면 비정규화 자모가 표기·핵심 명사에 남고
+/// 본문 NFC 글자열과 캐시 대조도 어긋난다(#815).
+fn push_composed(dst: &mut String, s: &str) {
+    for c in s.chars() {
+        let cu = c as u32;
+        if (0x11A8..=0x11C2).contains(&cu) {
+            if let Some(last) = dst.chars().next_back() {
+                let lu = last as u32;
+                if (0xAC00..=0xD7A3).contains(&lu) && (lu - 0xAC00) % 28 == 0 {
+                    if let Some(composed) = char::from_u32(lu + (cu - 0x11A7)) {
+                        dst.pop();
+                        dst.push(composed);
+                        continue;
+                    }
+                }
+            }
+        }
+        dst.push(c);
+    }
+}
+
 /// kiwi 토큰이 본문을 덮는지 본다. 겹침은 Z_CODA 처럼 받침을 가른 토큰이 같은 자리를 다시 쓰는
 /// 경우가 있어 허용하되, 시작 위치가 뒤로 가면(순서가 깨지면) 오류다. 본문의 글자 가운데 단위가
 /// 반드시 담아야 하는 글자가 어떤 토큰에도 덮이지 않으면 오류다(빠진 토큰이 조용히 단위 열에서
 /// 사라지는 경로, #815).
 ///
-/// 덮임을 요구하는 글자는 단위 표기 대조가 보는 글자와 같다(글자·숫자, `·`·`ㆍ`). 공백과 기호는
+/// 덮임을 요구하는 글자는 단위 표기 대조가 보는 글자와 같다(글자·십진 숫자, `·`·`ㆍ`). 공백과 기호는
 /// 단위 표기에서 빠지는 글자라, kiwi 가 토큰을 내지 않아도 잃는 것이 없다.
 fn check_token_layout(toks: &[(String, String, usize, usize)], body: &str) -> Result<(), String> {
     let cs: Vec<char> = body.chars().collect();
@@ -428,12 +463,11 @@ fn check_token_layout(toks: &[(String, String, usize, usize)], body: &str) -> Re
         if form.is_empty() {
             return Err(format!("kiwi 토큰의 표기가 비어 있습니다(시작 {start})"));
         }
-        for c in covered.iter_mut().take((*start + *len).min(blen)).skip(*start) {
+        for c in covered.iter_mut().take(start.saturating_add(*len).min(blen)).skip(*start) {
             *c = true;
         }
     }
-    let must_carry = |c: char| !is_space(c) && (c.is_alphanumeric() || c == '·' || c == 'ㆍ');
-    if let Some(i) = (0..blen).find(|&i| !covered[i] && must_carry(cs[i])) {
+    if let Some(i) = (0..blen).find(|&i| !covered[i] && is_word_char(cs[i])) {
         return Err(format!("kiwi 토큰이 본문 {i}번째 글자({:?})를 덮지 않습니다", cs[i]));
     }
     Ok(())
@@ -518,12 +552,14 @@ pub fn units_from_tokens(
         let prev = out.last().map(|x| x.0);
         if NOUN.contains(&tag) {
             if prev == Some(K::N) && !split {
-                out.last_mut().unwrap().1.push_str(form);
+                push_composed(&mut out.last_mut().unwrap().1, form);
             } else {
-                out.push((K::N, form.clone()));
+                let mut u = String::with_capacity(form.len());
+                push_composed(&mut u, form);
+                out.push((K::N, u));
             }
         } else if (form == "·" || form == "ㆍ") && prev == Some(K::N) && i + 1 < n_toks && NOUN.contains(&toks[i + 1].1.as_str()) {
-            out.last_mut().unwrap().1.push_str(form);
+            push_composed(&mut out.last_mut().unwrap().1, form);
         } else if tag == "JKG" {
             out.push((K::Gen, form.clone()));
         } else if tag == "JC" || tag == "CJ" || (tag == "MAG" && CONJ_WORDS.contains(&form.as_str())) || (tag == "SP" && form == ",") {
@@ -531,16 +567,18 @@ pub fn units_from_tokens(
         } else if ["XSV", "XSA", "VCP"].contains(&tag) && prev == Some(K::N) {
             let l = out.last_mut().unwrap();
             l.0 = K::V;
-            l.1.push_str(form);
+            push_composed(&mut l.1, form);
         } else if tag == "VX" && prev == Some(K::Cv) {
             let l = out.last_mut().unwrap();
             l.0 = K::V;
-            l.1.push_str(form);
+            push_composed(&mut l.1, form);
         } else if VERB.contains(&tag) {
             if prev == Some(K::V) {
-                out.last_mut().unwrap().1.push_str(form);
+                push_composed(&mut out.last_mut().unwrap().1, form);
             } else {
-                out.push((K::V, form.clone()));
+                let mut u = String::with_capacity(form.len());
+                push_composed(&mut u, form);
+                out.push((K::V, u));
             }
         } else if (tag == "ETM" || tag == "EC" || tag == "ETN") && prev == Some(K::V) {
             // 어미는 단위 종류만 바꾸지 않고 표기에 남긴다. 빼면 단위 표기에서 어미가 사라져
@@ -551,7 +589,7 @@ pub fn units_from_tokens(
                 "EC" => K::Cv,
                 _ => K::N,
             };
-            l.1.push_str(form);
+            push_composed(&mut l.1, form);
         } else if CASE.contains(&tag) {
             out.push((K::Case, form.clone()));
         } else if tag == "MAG" || tag == "MAJ" {
@@ -1002,7 +1040,7 @@ impl Res {
                     return None;
                 }
             }
-        } else if why.is_none() || !readings.is_empty() || !heads_out.is_empty() || truncated {
+        } else if why.is_none() || !readings.is_empty() || !heads_out.is_empty() || (truncated && why != Some("grammar")) {
             return None;
         }
         // `gram_only` 는 상한(`MAX_READINGS`)까지만 읽기를 남기고, 같은 읽기를 두 번 넣지 않는다.
@@ -1062,15 +1100,13 @@ fn collect_strings<'a>(x: &'a Ir, out: &mut Vec<&'a str>) {
 /// 마지막 표지만 남기므로, 쉼표가 아닌 마지막 CJ 표지(쉼표뿐이면 쉼표)만 요구한다.
 pub fn readings_match_units(units: &[(K, String)], readings: &[Ir]) -> bool {
     let unit_texts: Vec<&str> = units.iter().map(|(_, s)| s.as_str()).collect();
-    let mut required: Vec<&str> = units
+    let required: Vec<&str> = units
         .iter()
         .filter(|(k, _)| !matches!(k, K::Gen | K::Cj))
         .map(|(_, s)| s.as_str())
         .collect();
     let cj: Vec<&str> = units.iter().filter(|(k, _)| matches!(k, K::Cj)).map(|(_, s)| s.as_str()).collect();
-    if let Some(last) = cj.iter().rev().find(|s| **s != ",").or_else(|| cj.last()) {
-        required.push(last);
-    }
+    let non_comma_cj: Vec<&str> = cj.iter().copied().filter(|s| *s != ",").collect();
     for r in readings {
         let mut ss: Vec<&str> = Vec::new();
         collect_strings(r, &mut ss);
@@ -1085,6 +1121,19 @@ pub fn readings_match_units(units: &[(K, String)], readings: &[Ir]) -> bool {
                     pool.remove(i);
                 }
                 None => return false,
+            }
+        }
+        // 접속(CJ) 단위가 있으면 남은 표기 가운데 쉼표 아닌 접속 표지(쉼표뿐이면 쉼표)가 있어야 한다.
+        // `A 및 B 또는 C` 는 결합 방향에 따라 `및`·`또는` 어느 쪽이든 바깥 표지가 될 수 있으므로
+        // 마지막 표지 하나만 고정해 요구하지 않는다.
+        if !cj.is_empty() {
+            let has_cj = if non_comma_cj.is_empty() {
+                pool.contains(&",")
+            } else {
+                pool.iter().any(|s| non_comma_cj.contains(s))
+            };
+            if !has_cj {
+                return false;
             }
         }
     }
@@ -1119,24 +1168,28 @@ pub fn units_match_body(units: &[(K, String)], body: &str, n_refs: usize, pfx: &
             return false;
         }
     }
-    let keep = |c: char| !is_space(c) && (c.is_alphanumeric() || c == '·' || c == 'ㆍ');
     let cs: Vec<char> = body.chars().collect();
     let pfx_cs: Vec<char> = pfx.chars().collect();
-    let mut want = String::with_capacity(body.len());
+    let mut want_raw = String::with_capacity(body.len());
     let mut want_ph = vec![0usize; n_refs];
     let mut i = 0;
     while i < cs.len() {
         // 템플릿 자리표시자(`<pfx><a..j…>`)는 임의 글자열이라 건너뛴다.
+        // 뒤에 다른 영문·숫자(`Qrefapprove` 등)가 바로 이어지면 kiwi 의 한 SL 명사 토큰이지 자리표시자가 아니다.
         if !pfx_cs.is_empty() && cs[i..].starts_with(&pfx_cs) {
             let mut j = i + pfx_cs.len();
             while j < cs.len() && ('a'..='j').contains(&cs[j]) {
                 j += 1;
             }
-            if j > i + pfx_cs.len() {
+            if j > i + pfx_cs.len() && !(j < cs.len() && cs[j].is_ascii_alphanumeric()) {
                 // `Qrefa`→0, `Qrefb`→1, `Qrefab`→10 처럼 tag_of 가 숫자를 a..j 로 적는다
-                let idx: usize = cs[i + pfx_cs.len()..j]
-                    .iter()
-                    .fold(0usize, |acc, c| acc.saturating_mul(10).saturating_add((*c as u8 - b'a') as usize));
+                let mut idx = 0usize;
+                for c in &cs[i + pfx_cs.len()..j] {
+                    let Some(next) = idx.checked_mul(10).and_then(|x| x.checked_add((*c as u8 - b'a') as usize)) else {
+                        return false;
+                    };
+                    idx = next;
+                }
                 if idx >= n_refs {
                     return false;
                 }
@@ -1145,12 +1198,12 @@ pub fn units_match_body(units: &[(K, String)], body: &str, n_refs: usize, pfx: &
                 continue;
             }
         }
-        if keep(cs[i]) {
-            want.push(cs[i]);
-        }
+        let mut buf = [0u8; 4];
+        push_composed(&mut want_raw, cs[i].encode_utf8(&mut buf));
         i += 1;
     }
-    let mut got = String::new();
+    let want: String = want_raw.chars().filter(|c| is_word_char(*c)).collect();
+    let mut got_raw = String::new();
     let mut got_ph = vec![0usize; n_refs];
     for (_, s) in units {
         // 자리표시자는 앞 명사와 합쳐질 수 있다(`승인` + 인용 → `승인각 호`). 표기 부분만 빼고 본다.
@@ -1162,8 +1215,9 @@ pub fn units_match_body(units: &[(K, String)], body: &str, n_refs: usize, pfx: &
         for (i, c) in counts.iter().enumerate() {
             got_ph[i] += c;
         }
-        got.extend(text.chars().filter(|c| keep(*c)));
+        push_composed(&mut got_raw, &text);
     }
+    let got: String = got_raw.chars().filter(|c| is_word_char(*c)).collect();
     want == got && want_ph == got_ph
 }
 
@@ -1712,5 +1766,70 @@ mod fix815_tests {
         assert_eq!(np_key(&d3), "{a\\\\b=\\[a\\]}");
         // 이스케이프가 없는 값은 그대로다(기존 표와의 차이를 최소로 둔다).
         assert_eq!(np_key(&Ir::S("승인".into())), "승인");
+    }
+
+    #[test]
+    fn conjoining_jongseong_ending_composes_to_nfc_and_matches_body() {
+        // kiwi 는 `승인된`·`위원장임` 을 받침 없는 음절(`되`·`이`) + 결합 종성(`ᆫ` U+11AB, `ᆷ` U+11B7)으로 준다.
+        let toks = vec![
+            tok("승인", "NNG", 0, 2),
+            tok("되", "XSV", 2, 1),
+            tok("\u{11ab}", "ETM", 2, 1),
+            tok("사항", "NNG", 4, 2),
+        ];
+        let us = units_from_tokens(&toks, 6, &[], "Qref").unwrap();
+        assert_eq!(us, vec![(K::Vetm, "승인된".to_string()), (K::N, "사항".to_string())]);
+        assert!(units_match_body(&us, "승인된 사항", 0, "Qref"), "결합 종성이 든 정상 단위 열을 캐시 대조가 거부했습니다");
+
+        let etn = vec![tok("위원장", "NNG", 0, 3), tok("이", "VCP", 3, 1), tok("\u{11b7}", "ETN", 3, 1)];
+        let us_etn = units_from_tokens(&etn, 4, &[], "Qref").unwrap();
+        assert_eq!(us_etn, vec![(K::N, "위원장임".to_string())]);
+        assert!(units_match_body(&us_etn, "위원장임", 0, "Qref"));
+    }
+
+    #[test]
+    fn circled_and_roman_symbols_do_not_break_units_match_body() {
+        // 원문자 `①`·`②`(`No`)와 로마 숫자 `Ⅰ`(`Nl`)는 kiwi 가 `SW` 기호로 버리므로 대조에서도 빼야 한다.
+        let toks = vec![tok("①", "SW", 0, 1), tok("승인", "NNG", 2, 2)];
+        let us = units_from_tokens(&toks, 4, &[], "Qref").unwrap();
+        assert_eq!(us, vec![(K::N, "승인".to_string())]);
+        assert!(units_match_body(&us, "① 승인", 0, "Qref"));
+        assert!(units_match_body(&us, "Ⅰ 승인", 0, "Qref"));
+    }
+
+    #[test]
+    fn placeholder_prefix_glued_to_ascii_word_is_not_placeholder() {
+        let toks = vec![tok("Qrefapprove", "SL", 0, 11)];
+        let refs = vec!["\u{1}0\u{1}".to_string()];
+        let us = units_from_tokens(&toks, 11, &refs, "Qref").unwrap();
+        assert_eq!(us, vec![(K::N, "Qrefapprove".to_string())]);
+        assert!(units_match_body(&us, "Qrefapprove", 1, "Qref"));
+        assert!(!units_match_body(&[(K::N, "\u{1}0\u{1}pprove".to_string())], "Qrefapprove", 1, "Qref"));
+    }
+
+    #[test]
+    fn mixed_non_comma_conjunctions_pass_gram_cache_check() {
+        let units = vec![
+            (K::N, "승인".into()),
+            (K::Cj, "및".into()),
+            (K::N, "지명".into()),
+            (K::Cj, "또는".into()),
+            (K::N, "허가".into()),
+        ];
+        let res = gram_only(&units);
+        assert!(res.ok);
+        assert_eq!(res.readings.len(), 2);
+        assert!(readings_match_units(&units, &res.readings), "혼합 접속 정상 읽기를 문법 캐시 대조가 거부했습니다");
+    }
+
+    #[test]
+    fn truncated_grammar_failure_roundtrips_json() {
+        let us: Vec<(K, String)> = (0..(MAX_UNITS + 1)).map(|i| (K::N, format!("명{i}"))).collect();
+        let res = gram_only(&us);
+        assert!(!res.ok && res.truncated);
+        assert_eq!(Res::from_json(&res.to_json()), Some(res), "절단된 문법 실패 결과가 JSON 왕복에서 버려졌습니다");
+
+        let bad_morph = serde_json::json!({"ok": false, "why": "morph", "readings": [], "heads": [], "truncated": true});
+        assert!(Res::from_json(&bad_morph).is_none(), "형태소 실패는 truncated 일 수 없습니다");
     }
 }

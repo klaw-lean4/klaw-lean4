@@ -98,6 +98,9 @@ impl BoundedMemo {
     }
 
     fn insert(&mut self, k: TKey, v: Arc<Res>) -> Arc<Res> {
+        if self.cap == 0 {
+            return v;
+        }
         if let Some(&i) = self.map.get(&k) {
             self.touch(i);
             return self.node(i).val.clone();
@@ -155,6 +158,16 @@ impl Analyzer {
     /// 인자나 환경변수(KLAW_KIWI_LIB, KLAW_KIWI_MODEL)로 libkiwi 와 모델을 찾아 적재한다.
     /// 공유 SQLite 캐시(`KLAW_KNP_CACHE` 또는 `~/.cache/klaw/knp.sqlite`)도 함께 연다.
     pub fn load(lib: Option<&str>, model: Option<&str>) -> Result<Analyzer, String> {
+        if let Some(a) = lib {
+            if a.trim().is_empty() {
+                return Err("--kiwi-lib 값이 비어 있습니다: 지정하지 않으려면 플래그를 빼세요".into());
+            }
+        }
+        if let Some(a) = model {
+            if a.trim().is_empty() {
+                return Err("--kiwi-model 값이 비어 있습니다: 지정하지 않으려면 플래그를 빼세요".into());
+            }
+        }
         let m = kiwi::model_path(model).ok_or("Kiwi 모델 폴더가 없습니다 (--kiwi-model 또는 KLAW_KIWI_MODEL)")?;
         let l = kiwi::lib_path(lib);
         let st = store::Store::open_default(&m.to_string_lossy());
@@ -349,5 +362,11 @@ mod fix815_tests {
         let again = m.insert(key("가"), val());
         assert_eq!(m.len(), 1);
         assert!(Arc::ptr_eq(&a, &again), "같은 열쇠의 값을 새로 넣었습니다");
+    }
+
+    #[test]
+    fn load_rejects_explicit_empty_paths() {
+        assert!(Analyzer::load(Some(""), Some("/nonexistent")).is_err(), "빈 lib 인자는 폴백하면 안 됨");
+        assert!(Analyzer::load(None, Some("   ")).is_err(), "공백뿐인 model 인자는 폴백하면 안 됨");
     }
 }

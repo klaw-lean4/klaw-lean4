@@ -225,6 +225,9 @@ impl Sink {
                 Ok(Sink { w: Some(Box::new(BufWriter::new(std::io::stdout()))), tmp: None })
             }
             Some(x) => {
+                if x.is_dir() {
+                    return Err(format!("{label} {}: 디렉터리입니다", x.display()));
+                }
                 let tmp = tmp_path(x);
                 let f = File::create(&tmp).map_err(|e| format!("{label} {}: {e}", tmp.display()))?;
                 Ok(Sink { w: Some(Box::new(BufWriter::new(f))), tmp: Some((tmp, x.to_path_buf())) })
@@ -242,9 +245,10 @@ impl Sink {
         if let Some(mut w) = self.w.take() {
             w.flush().map_err(|e| e.to_string())?;
         }
-        if let Some((tmp, dst)) = self.tmp.take() {
-            std::fs::rename(&tmp, &dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+        if let Some((ref tmp, ref dst)) = self.tmp {
+            std::fs::rename(tmp, dst).map_err(|e| format!("{}: {e}", dst.display()))?;
         }
+        self.tmp = None;
         Ok(())
     }
 }
@@ -564,6 +568,20 @@ mod tests {
         s.write_line("새 줄").unwrap();
         s.commit().unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "새 줄\n");
+
+        // 디렉터리 대상은 열기 단계에서 거부하고, rename 이 실패해도 Drop 이 임시 파일을 지운다.
+        let sub = dir.join("as_dir");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(Sink::open(Some(&sub), "out").is_err(), "디렉터리 대상은 거부해야 합니다");
+
+        let p2 = dir.join("race_dir");
+        let mut s2 = Sink::open(Some(&p2), "out").unwrap();
+        s2.write_line("새 줄").unwrap();
+        std::fs::create_dir_all(&p2).unwrap();
+        let expected_tmp = tmp_path(&p2);
+        assert!(expected_tmp.exists());
+        assert!(s2.commit().is_err(), "대상 자리에 디렉터리가 생기면 commit 은 실패해야 합니다");
+        assert!(!expected_tmp.exists(), "commit 실패 뒤 임시 파일이 남으면 안 됩니다");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
