@@ -1,26 +1,65 @@
 #!/usr/bin/env bash
 # Lean 프로젝트 하나를 빌드하고 결과를 엄격하게 판정한다. check.sh 와 tests/test_check_gate.sh 가 함께 쓴다.
 #
-#   scripts/lake_gate.sh <프로젝트 디렉터리> <로그 파일> [감사 샤드 디렉터리] [--replay 루트모듈]
+#   scripts/lake_gate.sh <프로젝트 디렉터리> <로그 파일> [감사 샤드 디렉터리] [--replay <루트모듈>]
 #
 # 통과 조건(모두 채워야 0 으로 끝남):
 #   1. `lake build` 종료 코드 0, 로그에 "Build completed successfully"
 #   2. 로그에 `error:` 줄과 `declaration uses `sorry`` / `declaration uses 'sorry'` 가 없음
 #   3. 로그에 "axiom audit FAILED" 가 없고 "axiom audit ok" 가 하나 이상
-#   4. 샤드 디렉터리를 주면, 그 안의 샤드 파일마다 "axiom audit ok" 가 따로 찍혀야 함
+#   4. 샤드 디렉터리를 주면, 그 안의 샤드 파일마다(하위 버킷 디렉터리 포함) "axiom audit ok" 가 따로 찍혀야 함
 #      (샤드 하나가 실패해도 다른 샤드의 ok 때문에 통과하던 구멍을 막는다)
 #   5. --replay 를 주면 `lake env leanchecker <루트모듈> <그 아래 모든 모듈>` 로 이 프로젝트의 선언을 커널에 다시 넣는다.
 #      `--fresh` 는 쓰지 않는다(#96): `AuditCmd.lean` 이 `import Lean` 을 해서 `--fresh` 는 Lean 라이브러리 전체를
 #      Init 부터 다시 넣고 약 100초가 걸린다. 우리 모듈만 넣으면 수 초다. 툴체인의 Init·Lean `.olean` 은
 #      CI `kernel-replay` 작업이 PR 마다 `--fresh` 로 다시 확인한다. LAKE_GATE_FRESH=1 이면 여기서도 `--fresh` 를 쓴다.
 #      커널을 건너뛰고 들어간 선언(debug.skipKernelTC)은 빌드·공리 감사를 통과하지만 이 단계에서 거부된다(시험 kernel_skip_tc).
+#
+# 인자는 이름이 붙은 것(`--replay`, `--replay=<모듈>`)과 위치 인자(디렉터리·로그·샤드)를 가리지 않고 받는다.
+# 모르는 플래그, 값 없는 `--replay`, 네 번째 위치 인자는 침묵 무시하지 않고 즉시 exit 2 로 거부한다.
 # 실패 사유는 표준 출력에 "FAIL(...)" 로 적는다.
 set -uo pipefail
-dir=$1; log=$2; shards=${3:-}; replay=
-if [ "${4:-}" = "--replay" ]; then replay=${5:?루트 모듈 이름}; fi
+
+usage() {
+  echo "사용법: scripts/lake_gate.sh <프로젝트 디렉터리> <로그 파일> [감사 샤드 디렉터리] [--replay <루트모듈>]" >&2
+}
+die() { echo "$*" >&2; usage; exit 2; }
+
+dir=; log=; shards=; replay=; pos=()
+while [ "$#" -gt 0 ]; do
+  case $1 in
+    --replay)
+      [ "$#" -ge 2 ] || die "--replay 에 루트 모듈 이름이 없음"
+      [ -z "$replay" ] || die "--replay 가 두 번 주어짐"
+      replay=$2
+      [ -n "$replay" ] || die "--replay 에 루트 모듈 이름이 없음"
+      [[ "$replay" != -* ]] || die "--replay 에 루트 모듈 이름이 없음: $replay"
+      shift 2 ;;
+    --replay=*)
+      [ -z "$replay" ] || die "--replay 가 두 번 주어짐"
+      replay=${1#--replay=}
+      [ -n "$replay" ] || die "--replay= 에 루트 모듈 이름이 없음"
+      [[ "$replay" != -* ]] || die "--replay= 에 루트 모듈 이름이 없음: $replay"
+      shift ;;
+    --)
+      shift
+      while [ "$#" -gt 0 ]; do pos+=("$1"); shift; done ;;
+    -*)
+      die "알 수 없는 인자: $1" ;;
+    *)
+      pos+=("$1"); shift ;;
+  esac
+done
+[ "${#pos[@]}" -ge 2 ] || die "인자가 모자람 (프로젝트 디렉터리, 로그 파일)"
+[ "${#pos[@]}" -le 3 ] || die "위치 인자가 너무 많음: ${pos[*]:3} (샤드 디렉터리 뒤에는 --replay 만 온다)"
+dir=${pos[0]}; log=${pos[1]}; shards=${pos[2]:-}
+
 export PATH="$HOME/.elan/bin:$PATH"
 bad=0
 say() { echo "FAIL($dir): $*"; bad=1; }
+
+# 정규식 메타문자를 이스케이프하고, 경로 구분자 `/` 를 `/`·`\` 둘 다 받아들이게 만든다(Windows 로그 대비).
+path_re() { printf '%s' "$1" | sed 's/[][\\.^$*+?(){}|]/\\&/g; s#/#[/\\\\]#g'; }
 
 (cd "$dir" && lake build 2>&1) > "$log"
 rc=$?
@@ -33,32 +72,41 @@ grep -q "axiom audit ok" "$log" || say "공리 감사 ok 없음"
 
 if [ -n "$shards" ]; then
   n=0
-  shards_norm=${shards#./}
-  shards_norm=${shards_norm%/}
-  shards_esc=$(printf '%s' "$shards_norm" | sed 's/[][\.^$*+?(){}|]/\\&/g')
-  for f in "$dir/$shards"/*.lean; do
-    [ -e "$f" ] || continue
+  # `./KLawC/Shards` 나 `KLawC/Shards/` 로 줘도 로그의 상대 경로와 맞추어야 한다.
+  while [ "${shards#./}" != "$shards" ]; do shards=${shards#./}; done
+  while [ "$shards" != "${shards%/}" ] && [ -n "${shards%/}" ]; do shards=${shards%/}; done
+  # 깊이 1 글롭(`dir/shards/*.lean`)은 하위 버킷 디렉터리를 통째로 건너뛴다. find 로 모든 샤드를 대조한다.
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
     n=$((n + 1))
-    s=$(basename "$f")
-    s_esc=$(printf '%s' "$s" | sed 's/[][\.^$*+?(){}|]/\\&/g')
-    grep -E "(^|[[:space:]:/\\\\])${shards_esc}[/\\\\]${s_esc}:[0-9]+:[0-9]+: axiom audit ok(:|[[:space:]]|$)" "$log" > /dev/null \
-      || say "샤드 $s 의 감사 ok 없음"
-  done
+    # 로그에는 디렉터리 기준 상대 경로(`KLawC/Shards/b00/S0.lean`)가 찍힌다.
+    # 파일 이름만 대조하면 버킷이 다른 동명 샤드가 서로의 감사를 가린다(#544).
+    f_re=$(path_re "$f")
+    grep -E "(^|[[:space:]:])${f_re}:[0-9]+:[0-9]+: axiom audit ok(:|[[:space:]]|$)" "$log" > /dev/null \
+      || say "샤드 $f 의 감사 ok 없음"
+  done < <(cd "$dir" && find "$shards" -type f -name '*.lean' 2>/dev/null | LC_ALL=C sort)
   [ "$n" -gt 0 ] || say "샤드 파일이 없음 ($shards)"
 fi
 
 if [ -n "$replay" ]; then
-  if [ "${LAKE_GATE_FRESH:-0}" = 1 ]; then
-    replay_args=(--fresh "$replay")
-  else
-    # 루트 모듈과, 루트 이름 디렉터리 아래 모든 .lean 모듈(KLawC/Core/Arith.lean → KLawC.Core.Arith)
-    mapfile -t replay_mods < <(cd "$dir" && find "${replay//.//}" -name '*.lean' | sed 's/\.lean$//; s#/#.#g' | sort)
-    replay_args=("$replay" "${replay_mods[@]}")
-    [ "${#replay_mods[@]}" -gt 0 ] || say "replay 할 모듈이 없음 (${replay//.//}/)"
+  # 루트 모듈과, 루트 이름 디렉터리 아래 모든 .lean 모듈(KLawC/Core/Arith.lean → KLawC.Core.Arith)
+  mapfile -t replay_mods < <(cd "$dir" && find "${replay//.//}" -name '*.lean' 2>/dev/null | sed 's/\.lean$//; s#/#.#g' | LC_ALL=C sort)
+  [ "${#replay_mods[@]}" -gt 0 ] || say "replay 할 모듈이 없음 (${replay//.//}/)"
+  # 루트가 import 하지 않는 모듈(같은 이름 디렉터리에 있고 defaultTargets 로 함께 빌드되는 모듈)도
+  # 커널에 넣는다. `--fresh` 는 모듈 하나만 받으므로(툴체인 LeanChecker.lean 의 checkOlean 제약) 이 목록으로는
+  # `--fresh` 를 쓸 수 없다. 그래서 (a) 모든 모듈을 `leanchecker <모듈들>` 로 넣고, FRESH 모드에서만
+  # (b) 루트 모듈을 `--fresh` 로 툴체인까지 다시 넣는 두 번의 실행을 한다.
+  if [ "${#replay_mods[@]}" -gt 0 ]; then
+    replay_all=("$replay" "${replay_mods[@]}")
+    (cd "$dir" && lake env leanchecker "${replay_all[@]}" 2>&1) > "$log.replay"
+    rc=$?
+    [ "$rc" -eq 0 ] || { tail -5 "$log.replay"; say "leanchecker 모듈 ${#replay_all[@]}개 종료 코드 $rc"; }
   fi
-  (cd "$dir" && lake env leanchecker "${replay_args[@]}" 2>&1) > "$log.replay"
-  rc=$?
-  [ "$rc" -eq 0 ] || { tail -5 "$log.replay"; say "leanchecker ${replay_args[0]} … 종료 코드 $rc (모듈 ${#replay_args[@]}개)"; }
+  if [ "${LAKE_GATE_FRESH:-0}" = 1 ]; then
+    (cd "$dir" && lake env leanchecker --fresh "$replay" 2>&1) > "$log.replay.fresh"
+    rc=$?
+    [ "$rc" -eq 0 ] || { tail -5 "$log.replay.fresh"; say "leanchecker --fresh $replay 종료 코드 $rc"; }
+  fi
 fi
 
 if [ "$bad" -ne 0 ]; then

@@ -25,7 +25,10 @@ const URL_ALLOW: &[&str] = &[
 const DANGER: &[(&str, &str)] = &[
     ("내려받아 바로 실행", r"(?i)\b(curl|wget|iwr|Invoke-WebRequest)\b[^\n]*\|\s*(sudo\s+)?(ba|z|da)?sh\b"),
     ("원격 스크립트 실행", r"(?i)\b(bash|sh|zsh|python3?|node)\s+<\(\s*(curl|wget)\b"),
-    ("외부로 내려받기·보내기 명령", r#"(?i)\b(curl|wget)\s+(-[A-Za-z-]+\s+\S*\s*)*['"]?https?://"#),
+    (
+        "외부로 내려받기·보내기 명령",
+        r#"(?i)\b(curl|wget)\s+(?:(?:--?[A-Za-z0-9-]+(?:=(?:"[^"]*"|'[^']*'|\S+))?|"[^"]*"|'[^']*'|\S+)\s+)*['"]?https?://"#,
+    ),
     ("강제 재귀 삭제", r"(?i)\brm\s+-[a-zA-Z]*r[a-zA-Z]*f|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r|\brm\s+--recursive"),
     ("권한 상승", r"(?i)\bsudo\s+\S|\bchmod\s+(\+x|[0-7]*7[0-7]{2})\b|\bchown\s+root\b"),
     ("인코딩된 내용 실행", r#"(?i)base64\s+(-d|--decode)[^\n]*\|\s*(ba)?sh|\beval\s*\(?\s*['"$`]"#),
@@ -42,15 +45,36 @@ const HIDDEN_CHARS: &[char] = &[
 ];
 
 fn frontmatter(text: &str) -> &str {
-    if !text.starts_with("---") {
-        return "";
+    let key_re = Regex::new(r"^[A-Za-z_][A-Za-z0-9_-]*\s*:").expect("valid yaml key regex");
+    let mut offset = 0usize;
+    let mut first = true;
+    let mut body_start = 0usize;
+    for raw_line in text.split_inclusive('\n') {
+        let line = raw_line.trim_end_matches(&['\r', '\n'][..]);
+        if first {
+            if line != "---" {
+                return "";
+            }
+            first = false;
+            offset += raw_line.len();
+            body_start = offset;
+            continue;
+        }
+        if line == "---" {
+            return &text[body_start..offset];
+        }
+        // 닫는 --- 없이 Markdown 본문(제목·산문 등)이 시작되면 미종료 머리말로 간주해 거부한다 (#656).
+        let valid_yaml_line = line.is_empty()
+            || line.starts_with(' ')
+            || line.starts_with('\t')
+            || line.starts_with("- ")
+            || key_re.is_match(line);
+        if !valid_yaml_line {
+            return "";
+        }
+        offset += raw_line.len();
     }
-    let mut parts = text.splitn(3, "---");
-    let _ = parts.next();
-    match (parts.next(), parts.next()) {
-        (Some(mid), Some(_)) => mid,
-        _ => "",
-    }
+    ""
 }
 
 fn index_rows(readme: &Path) -> BTreeMap<String, String> {
@@ -68,7 +92,79 @@ fn index_rows(readme: &Path) -> BTreeMap<String, String> {
 
 fn is_vendored(row: &str) -> bool {
     let cells: Vec<&str> = row.split('|').map(str::trim).collect();
-    cells.len() > 2 && cells[1].contains("](https://")
+    cells.len() > 2 && (cells[1].contains("https://") || cells[1].contains("http://"))
+}
+
+/// THIRD_PARTY_NOTICES.md 안에서 특정 스킬 경로가 적힌 표 행(또는 해당 구역)에만
+/// 커밋 해시가 일치하는지 확인해 다른 스킬의 SHA 로 교차 통과하는 우회를 막는다 (#656).
+fn notices_skill_match(notices_text: &str, skill: &str, shas: &[&str]) -> (bool, bool) {
+    let needle = format!(".claude/skills/{skill}/");
+    let mut table_rows = Vec::new();
+    for ln in notices_text.lines() {
+        if ln.trim_start().starts_with('|') && ln.contains(&needle) {
+            table_rows.push(ln);
+        }
+    }
+    if !table_rows.is_empty() {
+        let joined = table_rows.join("\n");
+        let shas_ok = shas.iter().all(|s| joined.contains(s));
+        return (true, shas_ok);
+    }
+    // 표 형식이 아닌 섹션 형식이라면 해당 스킬을 다루는 단일 섹션 범위에서만 검사한다.
+    let mut sections: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ln in notices_text.lines() {
+        if ln.starts_with('#') && !cur.is_empty() {
+            sections.push(std::mem::take(&mut cur));
+        }
+        cur.push_str(ln);
+        cur.push('\n');
+    }
+    if !cur.is_empty() {
+        sections.push(cur);
+    }
+    let matched: Vec<&String> = sections
+        .iter()
+        .filter(|sec| sec.contains(&needle))
+        .collect();
+    if matched.is_empty() {
+        return (false, false);
+    }
+    let shas_ok = matched
+        .iter()
+        .any(|sec| shas.iter().all(|s| sec.contains(s)));
+    (true, shas_ok)
+}
+
+fn logical_lines(text: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut start_line = 0usize;
+    let mut buf = String::new();
+    for (idx, raw) in text.lines().enumerate() {
+        let lineno = idx + 1;
+        let line = raw.trim_end_matches('\r');
+        let trailing_bs = line.chars().rev().take_while(|&c| c == '\\').count();
+        let continued = trailing_bs % 2 == 1;
+        let piece = if continued {
+            &line[..line.len() - 1]
+        } else {
+            line
+        };
+        if buf.is_empty() {
+            start_line = lineno;
+            buf.push_str(piece);
+        } else {
+            buf.push(' ');
+            buf.push_str(piece.trim_start());
+        }
+        if !continued {
+            out.push((start_line, std::mem::take(&mut buf)));
+        }
+    }
+    if !buf.is_empty() {
+        out.push((start_line, buf));
+    }
+    out
 }
 
 fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -165,9 +261,10 @@ pub fn check(root: &Path) -> Vec<String> {
                 if !has_license {
                     errs.push(format!("{d}: 가져온 스킬인데 LICENSE 파일 없음"));
                 }
-                if !notices_text.contains(&format!(".claude/skills/{d}/")) {
+                let (found_in_notices, shas_match) = notices_skill_match(&notices_text, d, &shas);
+                if !found_in_notices {
                     errs.push(format!("{d}: THIRD_PARTY_NOTICES.md 에 없음"));
-                } else if !shas.is_empty() && !shas.iter().all(|s| notices_text.contains(s)) {
+                } else if !shas.is_empty() && !shas_match {
                     errs.push(format!("{d}: THIRD_PARTY_NOTICES.md 의 커밋이 목록 표와 다름"));
                 }
             }
@@ -240,14 +337,16 @@ fn scan_files(sk: &Path, root: &Path) -> Vec<String> {
         if text.starts_with("#!") {
             errs.push(format!("{rel}: #! 로 시작하는 실행 파일"));
         }
-        for (idx, line) in text.lines().enumerate() {
-            let lineno = idx + 1;
+        for (lineno, line) in logical_lines(&text) {
             for (name, rx) in &danger_re {
-                if rx.is_match(line) {
+                if rx.is_match(&line) {
                     let preview: String = line.trim().chars().take(120).collect();
                     errs.push(format!("{rel}:{lineno}: {name}: {preview}"));
                 }
             }
+        }
+        for (idx, line) in text.lines().enumerate() {
+            let lineno = idx + 1;
             for cap in url_re.captures_iter(line) {
                 let h = cap[1].to_lowercase();
                 let h = h.trim_end_matches(|c| matches!(c, '.' | ',' | ';' | ':'));
@@ -306,5 +405,58 @@ mod tests {
             .expect("repo root");
         let errs = check(root);
         assert!(errs.is_empty(), "unexpected skill errors: {errs:?}");
+    }
+
+    #[test]
+    fn catches_multiline_danger_quoted_curl_unclosed_frontmatter_and_cross_sha() {
+        let dir = std::env::temp_dir().join(format!("klaw_skill_656_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sk = dir.join(".claude/skills");
+        fs::create_dir_all(sk.join("alpha")).unwrap();
+        fs::create_dir_all(sk.join("beta")).unwrap();
+
+        let sha_a = "a".repeat(40);
+        let sha_b = "b".repeat(40);
+        // alpha 는 맨 URL 로 vendored 표기 + beta 의 커밋을 THIRD_PARTY_NOTICES 에 교차 기재
+        fs::write(
+            sk.join("README.md"),
+            format!(
+                "| 이름 | 언제 | 출처 | 고정한 커밋 | 라이선스 |\n|---|---|---|---|---|\n\
+                 | `alpha` | test | https://github.com/org/alpha | `{sha_a}` | MIT |\n\
+                 | `beta` | test | [org/beta](https://github.com/org/beta) | `{sha_b}` | MIT |\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("THIRD_PARTY_NOTICES.md"),
+            format!(
+                "| 경로 | 원본 | 판(커밋) | 라이선스 | 바꾼 것 |\n|---|---|---|---|---|\n\
+                 | `.claude/skills/alpha/` | https://github.com/org/alpha | `{sha_b}` | MIT | 없음 |\n\
+                 | `.claude/skills/beta/` | https://github.com/org/beta | `{sha_a}` `{sha_b}` | MIT | 없음 |\n"
+            ),
+        )
+        .unwrap();
+        fs::write(sk.join("alpha/LICENSE"), "MIT\n").unwrap();
+        fs::write(sk.join("beta/LICENSE"), "MIT\n").unwrap();
+
+        // alpha: 닫는 --- 없이 본문 중간 수평선 + 역슬래시 줄바꿈 rm -rf + 따옴표 공백 옵션 curl
+        fs::write(
+            sk.join("alpha/SKILL.md"),
+            "---\nname: alpha\ndescription: test\n\n# 본문\n\n---\n\n```sh\nrm \\\n  -rf /tmp/x\ncurl -H \"Accept: text/plain\" https://github.com/org/alpha\n```\n",
+        )
+        .unwrap();
+        fs::write(
+            sk.join("beta/SKILL.md"),
+            "---\nname: beta\ndescription: ok\n---\n\n본문\n",
+        )
+        .unwrap();
+
+        let errs = check(&dir);
+        assert!(errs.iter().any(|e| e.contains("alpha: 머리말 name")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("alpha: THIRD_PARTY_NOTICES.md 의 커밋이 목록 표와 다름")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("강제 재귀 삭제")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("외부로 내려받기·보내기 명령")), "{errs:?}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

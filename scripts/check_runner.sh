@@ -33,8 +33,12 @@ wait_checks() {
       [ ! -s "${pending_logs[$i]}" ] || cat "${pending_logs[$i]}"
       if [ "$rc" -eq 0 ]; then
         echo "PASS: ${pending_names[$i]} (${elapsed}s)"
+        rm -f "${pending_logs[$i]}" "${pending_statuses[$i]}"
       else
         record_failure "${pending_names[$i]} (exit $rc)"
+        if [ "${CHECK_KEEP_TMP:-0}" != "1" ]; then
+          rm -f "${pending_logs[$i]}" "${pending_statuses[$i]}"
+        fi
       fi
     done
   fi
@@ -46,12 +50,23 @@ wait_checks() {
 }
 
 queue_check() {
-  local name=$1 log status base_dir jobs
+  local name=${1:-} log status base_dir jobs
+  if [ "$#" -lt 2 ] || [ -z "$name" ]; then
+    record_failure "${name:-queue_check}: 실행할 명령이 없음"
+    return 1
+  fi
   shift
   base_dir=${tmp_root:-${TMPDIR:-/tmp}}
   jobs=${check_jobs:-2}
-  log="$base_dir/check-$$-$check_counter.log"
-  status="$base_dir/check-$$-$check_counter.status"
+  if ! [[ "$jobs" =~ ^[1-9][0-9]*$ ]]; then
+    record_failure "check_jobs 는 양의 정수여야 합니다 (현재: $jobs)"
+    jobs=1
+  fi
+  if ! log=$(mktemp "$base_dir/check-log.XXXXXX") || ! status=$(mktemp "$base_dir/check-status.XXXXXX"); then
+    rm -f "${log:-}" "${status:-}"
+    record_failure "$name: 임시 로그 파일 생성 실패"
+    return 1
+  fi
   check_counter=$((check_counter + 1))
   (
     local started=$SECONDS rc
@@ -65,4 +80,225 @@ queue_check() {
   pending_statuses+=("$status")
   pending_count=$((pending_count + 1))
   if [ "$pending_count" -ge "$jobs" ]; then wait_checks; fi
+}
+
+check_shell_syntax() {
+  local sh_files sh_file
+  if [ "$#" -eq 0 ]; then
+    record_failure "셸 구문 검사 대상 디렉터리가 없음"
+    return 1
+  fi
+  if ! sh_files=$(find "$@" -type f -name '*.sh' | sort); then
+    record_failure "셸 스크립트 목록 검색 실패"
+    return 1
+  fi
+  if [ -z "$sh_files" ]; then
+    record_failure "검사할 셸 스크립트가 없음"
+    return 1
+  fi
+  local had_err=0
+  while IFS= read -r sh_file; do
+    [ -n "$sh_file" ] || continue
+    if ! bash -n "$sh_file"; then
+      record_failure "셸 구문 오류: $sh_file"
+      had_err=1
+    fi
+  done <<< "$sh_files"
+  return "$had_err"
+}
+
+check_rust_banned_emit() {
+  local d hits_file rs_banned rc found
+  if [ "$#" -eq 0 ]; then
+    record_failure "Rust Lean 생성기 금지 토큰 검사 대상이 없음"
+    return 1
+  fi
+  for d in "$@"; do
+    if [ ! -d "$d" ]; then
+      record_failure "Rust Lean 생성기 금지 토큰 검사 대상 디렉터리 없음: $d"
+      return 1
+    fi
+  done
+  rs_banned='native_decide|\+native|\bsorry\b|\bsorryAx\b|\badmit\b|\baxiom\b|\bopaque\b|\bunsafe\b|implemented_by|@\[extern|debug\.skipKernelTC|ofReduceBool|\bLean\.trustCompiler\b'
+  hits_file=$(mktemp "${tmp_root:-${TMPDIR:-/tmp}}/rs-banned.XXXXXX") || {
+    record_failure "Rust Lean 생성기 금지 토큰 검사 임시 파일 생성 실패"
+    return 1
+  }
+  grep -rnP --include='*.rs' "$rs_banned" "$@" > "$hits_file"
+  rc=$?
+  if [ "$rc" -eq 1 ]; then
+    rm -f "$hits_file"
+    return 0
+  elif [ "$rc" -ne 0 ]; then
+    rm -f "$hits_file"
+    record_failure "Rust Lean 생성기 금지 토큰 검사 명령 오류 (exit $rc)"
+    return 1
+  fi
+  found=$(awk '
+    function trim_comment(s) {
+      sub(/\/\/.*$/, "", s)
+      sub(/[[:space:]]+$/, "", s)
+      return s
+    }
+    function check_hit(file, lno,    lines, n, line, i, cur, prev, hits_macro) {
+      n = 0
+      while ((getline line < file) > 0) {
+        lines[++n] = line
+      }
+      close(file)
+      if (lno < 1 || lno > n) return 0
+      cur = lines[lno]
+      if (cur ~ /^[[:space:]]*\/\//) return 0
+      if (cur ~ /(format!|writeln!|write!|push_str|concat!)/) {
+        printf "%s:%d:%s\n", file, lno, cur
+        return 1
+      }
+      for (i = lno - 1; i >= 1 && i >= lno - 25; i--) {
+        prev = lines[i]
+        if (prev ~ /^[[:space:]]*\/\//) continue
+        prev = trim_comment(prev)
+        if (prev == "") continue
+        if (prev ~ /;[[:space:]]*$/ || prev ~ /^[[:space:]]*\}[[:space:]]*$/ || prev ~ /^[[:space:]]*(pub[[:space:]]+)?fn[[:space:]]/) {
+          break
+        }
+        if (prev ~ /(format!|writeln!|write!|push_str|concat!)[[:space:]]*\(/) {
+          printf "%s:%d:%s\n", file, lno, cur
+          return 1
+        }
+      }
+      return 0
+    }
+    {
+      # 세 번째 인자를 받는 match() 는 gawk 확장이라 mawk·BSD awk 에서 문법 오류가 난다.
+      # "파일:줄:내용" 을 index/substr 로 나눠 POSIX awk 에서도 같은 결과가 나오게 한다.
+      rec = $0
+      c1 = index(rec, ":")
+      if (c1 == 0) next
+      fname = substr(rec, 1, c1 - 1)
+      tail = substr(rec, c1 + 1)
+      c2 = index(tail, ":")
+      if (c2 == 0) next
+      lstr = substr(tail, 1, c2 - 1)
+      if (lstr !~ /^[0-9]+$/) next
+      check_hit(fname, lstr + 0)
+    }
+  ' "$hits_file")
+  rc=$?
+  rm -f "$hits_file"
+  if [ "$rc" -ne 0 ]; then
+    record_failure "Rust Lean 생성기 금지 토큰 문맥 분석 오류 (exit $rc)"
+    return 1
+  fi
+  if [ -n "$found" ]; then
+    printf '%s\n' "$found"
+    record_failure "Rust Lean 생성기가 금지 토큰을 낼 수 있음"
+    return 1
+  fi
+  return 0
+}
+
+check_sentences_output() {
+  local sent_in=$1 sent_out=$2
+  if [ ! -f "$sent_in" ] || [ ! -f "$sent_out" ]; then
+    record_failure "tests/sentences.txt 입출력 파일 없음"
+    return 1
+  fi
+  if jq -s -e --slurpfile exp "$sent_in" '
+    ($exp | length) > 0 and
+    length == ($exp | length) and
+    (if any(.[]; has("id")) then
+      all(.[]; has("id")) and
+      ([.[].id] | sort) == ([$exp[].id] | sort) and
+      ([.[].id] | unique | length) == ($exp | length)
+    else true end) and
+    (if ($exp | map(.text) | unique | length) > 1 then
+      (unique | length) > 1
+    else true end) and
+    all(.[];
+      type == "object" and
+      (.err == null) and
+      (.out | type == "array" and length > 0) and
+      all(.out[]; (.fail == null) and (.ir | type == "array" and length > 0 and all(.[]; type == "object")))
+    )
+  ' "$sent_out" >/dev/null 2>&1; then
+    return 0
+  fi
+  jq -s --slurpfile exp "$sent_in" '{
+    expected_count: ($exp | length),
+    actual_count: length,
+    invalid_rows: [.[] | select(type != "object" or .err != null or (.out | type != "array" or length == 0) or any(.out[]; .fail != null or (.ir | type != "array" or length == 0 or any(.[]; type != "object"))))] | .[0:10]
+  }' "$sent_out" 2>/dev/null | head -30 || true
+  record_failure "tests/sentences.txt 문장 문법 회귀 (행 수·중복·전수 파싱 또는 IR 객체 타입 실패)"
+  return 1
+}
+
+check_incremental_equiv() {
+  local full_dir=$1 inc_dir=$2 work_tmp=$3
+  local had_err=0
+  mkdir -p "$work_tmp"
+  if [ ! -f "$full_dir/summary.json" ] || [ ! -f "$inc_dir/summary.json" ]; then
+    record_failure "확장 견본 전체 vs 증분 summary.json 파일 부재"
+    had_err=1
+  elif ! jq -S . "$full_dir/summary.json" > "$work_tmp/sum_full.json" \
+    || ! jq -S . "$inc_dir/summary.json" > "$work_tmp/sum_inc.json" \
+    || ! diff -u "$work_tmp/sum_full.json" "$work_tmp/sum_inc.json"; then
+    record_failure "확장 견본 전체 vs 증분 summary.json 동치"
+    had_err=1
+  fi
+  if [ ! -f "$full_dir/faults.jsonl" ] || [ ! -f "$inc_dir/faults.jsonl" ]; then
+    record_failure "확장 견본 전체 vs 증분 faults.jsonl 파일 부재"
+    had_err=1
+  elif ! LC_ALL=C sort "$full_dir/faults.jsonl" > "$work_tmp/faults_full.jsonl" \
+    || ! LC_ALL=C sort "$inc_dir/faults.jsonl" > "$work_tmp/faults_inc.jsonl" \
+    || ! diff -u "$work_tmp/faults_full.jsonl" "$work_tmp/faults_inc.jsonl"; then
+    record_failure "확장 견본 전체 vs 증분 faults.jsonl 동치"
+    had_err=1
+  fi
+  if [ ! -d "$full_dir/lean/KLawC" ] || [ ! -d "$inc_dir/lean/KLawC" ]; then
+    record_failure "확장 견본 전체 vs 증분 lean/KLawC 디렉터리 부재"
+    had_err=1
+  elif ! diff -ru "$full_dir/lean/KLawC" "$inc_dir/lean/KLawC"; then
+    record_failure "확장 견본 전체 vs 증분 lean/KLawC 동치"
+    had_err=1
+  fi
+  if [ ! -d "$full_dir/sem" ] || [ ! -d "$inc_dir/sem" ]; then
+    record_failure "확장 견본 전체 vs 증분 sem 디렉터리 부재"
+    had_err=1
+  elif ! diff -ru --exclude='_rec*' "$full_dir/sem" "$inc_dir/sem"; then
+    record_failure "확장 견본 전체 vs 증분 sem 동치"
+    had_err=1
+  fi
+  return "$had_err"
+}
+
+check_review_tags() {
+  local rc
+  if grep -rnP --include='*.lean' -e '(--|/-)\s*REVIEW(?!(:\s*#[1-9]\d*(?![0-9A-Za-z_])))' "$@"; then
+    record_failure "번호 없는 REVIEW 태그"
+    return 1
+  else
+    rc=$?
+    if [ "$rc" -ne 1 ]; then
+      record_failure "REVIEW 태그 검사 명령 오류 (exit $rc)"
+      return 1
+    fi
+  fi
+  return 0
+}
+
+check_axiom_audit_log() {
+  local log_file=$1 line rc
+  axiom_audit_line=""
+  if [ ! -r "$log_file" ]; then
+    record_failure "Lean 커널 공리 감사 로그 없음 ($log_file)"
+    return 1
+  fi
+  line=$(grep "axiom audit ok" "$log_file" | tail -1)
+  rc=${PIPESTATUS[0]}
+  if [ "$rc" -ne 0 ] || [ -z "$line" ]; then
+    record_failure "Lean 커널 공리 감사 줄 없음 ($log_file)"
+    return 1
+  fi
+  axiom_audit_line=$line
+  return 0
 }

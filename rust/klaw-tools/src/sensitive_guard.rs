@@ -17,8 +17,10 @@ const GENERIC_REGEX: &[(&str, &str)] = &[
     ("법령 API 인증키", r"[?&]OC=[A-Za-z0-9]{3,}"),
 ];
 
-const FILE_FLAGS: &[&str] = &["--body-file", "-F", "--file", "--input", "--notes-file"];
+const FILE_FLAGS: &[&str] = &["--body-file", "--file", "--input", "--notes-file"];
+const FIELD_FLAGS: &[&str] = &["-F", "-f", "--field", "--raw-field"];
 const PATH_ARG_AFTER: &[&str] = &["cd", "-C", "pushd"];
+const MAX_FILE_READ: u64 = 2_000_000;
 
 fn is_word_or_dot(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'.'
@@ -151,9 +153,12 @@ fn tokenize_shell(cmd: &str) -> Vec<String> {
     out
 }
 
-fn read_file_capped(path: &str) -> String {
+fn read_file_checked(path: &str) -> (Option<String>, Option<&'static str>) {
     if path.is_empty() || path == "-" {
-        return String::new();
+        return (None, None);
+    }
+    if path.starts_with("<(") {
+        return (None, Some("검사할 수 없는 본문 입력(프로세스 치환)"));
     }
     let expanded = if let Some(rest) = path.strip_prefix("~/") {
         let home = std::env::var("HOME").unwrap_or_default();
@@ -161,18 +166,35 @@ fn read_file_capped(path: &str) -> String {
     } else {
         PathBuf::from(path)
     };
-    let Ok(meta) = fs::metadata(&expanded) else {
-        return String::new();
-    };
-    if !meta.is_file() || meta.len() >= 2_000_000 {
-        return String::new();
+    if expanded == std::path::Path::new("/dev/null") {
+        return (None, None);
     }
-    fs::read(&expanded)
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
-        .unwrap_or_default()
+    let meta = match fs::metadata(&expanded) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, None),
+        Err(_) => return (None, Some("본문 파일 메타데이터 읽기 실패")),
+    };
+    if !meta.is_file() {
+        return (None, Some("검사할 수 없는 본문 파일(비정규 파일·파이프)"));
+    }
+    let oversized = meta.len() > MAX_FILE_READ;
+    let Ok(f) = fs::File::open(&expanded) else {
+        return (None, Some("본문 파일 읽기 실패"));
+    };
+    let mut buf = Vec::new();
+    if f.take(MAX_FILE_READ).read_to_end(&mut buf).is_err() {
+        return (None, Some("본문 파일 읽기 실패"));
+    }
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let extra = if oversized {
+        Some("검사 상한(2MB) 초과 본문 파일")
+    } else {
+        None
+    };
+    (Some(text), extra)
 }
 
-fn bash_texts(cmd: &str) -> Option<Vec<String>> {
+fn bash_texts(cmd: &str) -> Option<(Vec<String>, Vec<String>)> {
     let publish = Regex::new(
         r"\bgh\s+(?:-R\s+\S+\s+|--repo\s+\S+\s+)?(?:issue|pr|release|gist|discussion|label|repo\s+edit|api)\b|\bgit\s+(?:-C\s+\S+\s+)?(?:commit|tag|notes)\b",
     )
@@ -194,6 +216,13 @@ fn bash_texts(cmd: &str) -> Option<Vec<String>> {
         }
         if FILE_FLAGS.contains(&t) {
             if !nxt.is_empty() {
+                files.push(nxt.to_string());
+            }
+            i += 2;
+            continue;
+        }
+        if FIELD_FLAGS.contains(&t) {
+            if !nxt.is_empty() {
                 if let Some((k, v)) = nxt.split_once('=') {
                     if let Some(fp) = v.strip_prefix('@') {
                         files.push(fp.to_string());
@@ -201,16 +230,45 @@ fn bash_texts(cmd: &str) -> Option<Vec<String>> {
                     } else {
                         kept.push(nxt.to_string());
                     }
-                } else {
+                } else if t == "-F" {
                     files.push(nxt.to_string());
+                } else if let Some(fp) = nxt.strip_prefix('@') {
+                    files.push(fp.to_string());
+                } else {
+                    kept.push(nxt.to_string());
                 }
             }
             i += 2;
             continue;
         }
         if let Some((flag, val)) = t.split_once('=') {
-            if matches!(flag, "--body-file" | "--file" | "--input" | "--notes-file") {
+            if FILE_FLAGS.contains(&flag) {
                 files.push(val.to_string());
+                i += 1;
+                continue;
+            }
+            if FIELD_FLAGS.contains(&flag) {
+                if let Some((k, v)) = val.split_once('=') {
+                    if let Some(fp) = v.strip_prefix('@') {
+                        files.push(fp.to_string());
+                        kept.push(k.to_string());
+                    } else {
+                        kept.push(val.to_string());
+                    }
+                } else if let Some(fp) = val.strip_prefix('@') {
+                    files.push(fp.to_string());
+                } else if flag == "-F" {
+                    files.push(val.to_string());
+                } else {
+                    kept.push(t.to_string());
+                }
+                i += 1;
+                continue;
+            }
+        }
+        if let Some(rest) = t.strip_prefix("-F") {
+            if !rest.is_empty() {
+                files.push(rest.strip_prefix('@').unwrap_or(rest).to_string());
                 i += 1;
                 continue;
             }
@@ -219,10 +277,19 @@ fn bash_texts(cmd: &str) -> Option<Vec<String>> {
         i += 1;
     }
     let mut res = vec![kept.join(" ")];
+    let mut file_hits = Vec::new();
     for f in files {
-        res.push(read_file_capped(&f));
+        let (content, err_hit) = read_file_checked(&f);
+        if let Some(text) = content {
+            res.push(text);
+        }
+        if let Some(reason) = err_hit {
+            if !file_hits.iter().any(|h: &String| h == reason) {
+                file_hits.push(reason.to_string());
+            }
+        }
     }
-    Some(res)
+    Some((res, file_hits))
 }
 
 fn collect_strings(v: &Value, out: &mut Vec<String>) {
@@ -276,20 +343,26 @@ pub fn check_text(text: &str) -> Vec<String> {
 }
 
 pub fn check(tool: &str, inp: &Value) -> Vec<String> {
-    let texts = if tool == "Bash" {
+    let (texts, extra_hits) = if tool == "Bash" {
         let cmd = inp.get("command").and_then(Value::as_str).unwrap_or("");
         match bash_texts(cmd) {
-            Some(t) => t,
+            Some(pair) => pair,
             None => return Vec::new(),
         }
     } else if tool.to_lowercase().contains("github") {
         let mut out = Vec::new();
         collect_strings(inp, &mut out);
-        out
+        (out, Vec::new())
     } else {
         return Vec::new();
     };
-    check_texts(&texts)
+    let mut hits = check_texts(&texts);
+    for h in extra_hits {
+        if !hits.contains(&h) {
+            hits.push(h);
+        }
+    }
+    hits
 }
 
 pub fn self_test() -> i32 {
@@ -400,5 +473,53 @@ mod tests {
         assert!(!has_public_ipv4("host 172.16.5.1"));
         assert!(!has_public_ipv4("host 127.0.0.1"));
         assert!(!has_public_ipv4("Lean 4.35.0"));
+    }
+
+    #[test]
+    fn blocks_oversized_files_fifos_and_field_file_flags() {
+        let dir = std::env::temp_dir().join(format!("klaw_sg_656_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1) 2MB 초과 본문 파일: 첫 줄 토큰 탐지 및 상한 초과 fail-closed 차단
+        let big = dir.join("big.md");
+        let mut payload = format!("token ghp_{}\n", "a".repeat(36));
+        payload.push_str(&"x".repeat(2_010_000));
+        fs::write(&big, payload).unwrap();
+        let big_cmd = format!("gh issue create --title t --body-file {}", big.display());
+        let big_hits = check("Bash", &serde_json::json!({ "command": big_cmd }));
+        assert!(big_hits.iter().any(|h| h == "GitHub 토큰"), "{big_hits:?}");
+
+        let big_clean = dir.join("big_clean.md");
+        fs::write(&big_clean, "a".repeat(2_010_000)).unwrap();
+        let big_clean_cmd = format!("gh issue create --title t --body-file {}", big_clean.display());
+        assert!(!check("Bash", &serde_json::json!({ "command": big_clean_cmd })).is_empty());
+
+        // 2) --field / -f / -F= 파일 업로드 플래그 검사
+        let secret = dir.join("secret.txt");
+        fs::write(&secret, format!("ghp_{}", "b".repeat(36))).unwrap();
+        let sp = secret.display().to_string();
+        for cmd in [
+            format!("gh api graphql --field body=@{sp}"),
+            format!("gh api graphql --field=body=@{sp}"),
+            format!("gh api graphql -f body=@{sp}"),
+            format!("git commit -F={sp}"),
+        ] {
+            let hits = check("Bash", &serde_json::json!({ "command": cmd }));
+            assert!(!hits.is_empty(), "must block: {cmd}");
+        }
+
+        // 3) FIFO 등 비정규 파일은 fail-closed 차단
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("body.fifo");
+            let st = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap();
+            assert!(st.success());
+            let fifo_cmd = format!("gh issue create --title t --body-file {}", fifo.display());
+            let hits = check("Bash", &serde_json::json!({ "command": fifo_cmd }));
+            assert!(!hits.is_empty(), "FIFO body-file must be blocked");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
