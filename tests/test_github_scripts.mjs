@@ -7,9 +7,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
-const ROOT = path.resolve(import.meta.dirname, '..');
+// import.meta.dirname 은 Node 20.11+ 전용이라, 오래된 러너에서도 돌도록 URL 에서 푼다.
+const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const closeFixed = require(path.join(ROOT, '.github/scripts/close_fixed_issues.js'));
 const bridge = require(path.join(ROOT, '.github/scripts/discussions_bridge.js'));
 
@@ -91,6 +93,27 @@ test('close_fixed_issues.run: 한 이슈 실패 시 뒤 이슈 계속 처리 + �
   assert.deepEqual(closed, [{ issue_number: 11, state: 'closed' }]);
   assert.equal(comments[11].length, 1);
   assert.equal(core.logs.failed.length, 1);
+});
+
+test('close_fixed_issues.hasCloseComment: 다른 PR 번호의 옛 안내 댓글과 구분', async () => {
+  const makeGithub = (bodies) => ({
+    paginate: async (fn, params) => fn(params),
+    rest: { issues: { listComments: async () => bodies.map((b) => ({ body: b })) } },
+  });
+  const legacy = (n) => `PR #${n}이 \`develop\`에 머지되어 닫습니다 (abcdef1).\n\n<!-- close-fixed-issues -->`;
+
+  // PR #7 은 옛 형식의 PR #771 안내 댓글을 자기 댓글로 보지 않는다.
+  assert.equal(await closeFixed.hasCloseComment(makeGithub([legacy(771)]), 'o', 'r', 5, 7), false);
+  assert.equal(await closeFixed.hasCloseComment(makeGithub([legacy(7)]), 'o', 'r', 5, 7), true);
+  // 새 형식 마커는 PR 번호가 같을 때만 중복으로 본다.
+  assert.equal(
+    await closeFixed.hasCloseComment(makeGithub(['PR #70이 `develop`에 머지되어 닫습니다.\n\n<!-- close-fixed-issues:pr=70 -->']), 'o', 'r', 5, 7),
+    false,
+  );
+  assert.equal(
+    await closeFixed.hasCloseComment(makeGithub(['<!-- close-fixed-issues:pr=7 -->']), 'o', 'r', 5, 7),
+    true,
+  );
 });
 
 test('discussions_bridge: 본문 인용 표지는 무시하고 경계 단독 표지만 인식', () => {

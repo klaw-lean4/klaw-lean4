@@ -133,9 +133,12 @@ async function hasCloseComment(github, owner, repo, issueNumber, prNumber) {
     issue_number: issueNumber,
     per_page: 100,
   });
+  // 옛 형식(마커에 PR 번호가 없음)은 안내 문구의 `PR #<번호>`를 본다. `PR #7`이 `PR #77` 안에서
+  // 걸리지 않도록 번호 뒤에 숫자가 오지 않는지 확인한다.
+  const legacyRx = new RegExp(`PR #${Number(prNumber)}(?![0-9])`);
   return comments.some((c) => {
     const b = c.body || '';
-    return b.includes(marker) || (b.includes('<!-- close-fixed-issues -->') && b.includes(`PR #${prNumber}`));
+    return b.includes(marker) || (b.includes('<!-- close-fixed-issues -->') && legacyRx.test(b));
   });
 }
 
