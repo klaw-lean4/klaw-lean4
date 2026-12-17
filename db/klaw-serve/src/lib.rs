@@ -2012,6 +2012,289 @@ pub struct LawDerived {
     pub manifest_by_id: BTreeMap<String, LawManifestRow>,
     pub bare_to_law_id: BTreeMap<String, String>,
     pub law_search_index: Vec<LawSearchEntry>,
+    /// 검색 색인의 3-바이트 부분열 역색인(로드맵 S3-후속 2).
+    pub law_trigrams: LawSearchTrigramIndex,
+    /// 검색 색인의 종류별 항목 목록(로드맵 S3-후속 2).
+    pub law_kinds: LawKindIndex,
+}
+
+/// 법령 검색 색인의 3-바이트 트라이그램 역색인(로드맵 S3-후속 2).
+///
+/// `/v1/laws?q=` 는 색인 항목을 선형 스캔하며 네 필드(`name`·`law_id`·`level`·`kind`)에
+/// `contains` 를 걸었다. 매치가 상한(최대 200)보다 적은 질의는 끝까지 스캔해야 해서
+/// 200k 코퍼스에서 p95 가 30ms 대로 컸다.
+///
+/// 질의가 3바이트 이상이면 **가장 짧은 트라이그램 게시 목록**만 훑고 `contains` 로 확인한다.
+/// 질의가 부분열로 매칭되면 그 질의의 모든 트라이그램도 매칭된 항목에 존재하므로 결과 집합은
+/// 같고, 게시 목록이 항목 번호 오름차순이라 결과 **순서도** 종전 선형 스캔과 같다.
+/// 2바이트 이하 질의는 이 색인으로 좁힐 수 없어 종전 선형 스캔으로 되돌아간다.
+///
+/// 결정적이고 새 크레이트 의존성이 없다(정수 키 정렬만 쓴다).
+#[derive(Debug, Default)]
+pub struct LawSearchTrigramIndex {
+    /// 오름차순 트라이그램 키.
+    keys: Vec<u32>,
+    /// `keys.len() + 1` 개: 키 `i` 의 게시 시작(마지막 값은 `postings.len()`).
+    starts: Vec<u32>,
+    /// 트라이그램별 색인 항목 번호(각 목록은 오름차순).
+    postings: Vec<u32>,
+}
+
+/// 서로 다른 필드의 같은 트라이그램은 한 항목에 한 번만 센다(항목당 중복 제거).
+fn trigram_key(window: &[u8]) -> u32 {
+    ((window[0] as u32) << 16) | ((window[1] as u32) << 8) | window[2] as u32
+}
+
+impl LawSearchTrigramIndex {
+    fn build(entries: &[LawSearchEntry]) -> Self {
+        let mut pairs: Vec<(u32, u32)> = Vec::new();
+        let mut buf: Vec<u32> = Vec::new();
+        for (i, entry) in entries.iter().enumerate() {
+            buf.clear();
+            for field in [
+                &entry.name_lc,
+                &entry.law_id_lc,
+                &entry.level_lc,
+                &entry.kind_lc,
+            ] {
+                let bytes = field.as_bytes();
+                if bytes.len() < 3 {
+                    continue;
+                }
+                for window in bytes.windows(3) {
+                    buf.push(trigram_key(window));
+                }
+            }
+            buf.sort_unstable();
+            buf.dedup();
+            for &key in &buf {
+                pairs.push((key, i as u32));
+            }
+        }
+        pairs.sort_unstable();
+        let mut keys: Vec<u32> = Vec::new();
+        let mut starts: Vec<u32> = Vec::new();
+        let mut start = 0usize;
+        for j in 0..=pairs.len() {
+            if j == pairs.len() || (j > 0 && pairs[j].0 != pairs[j - 1].0) {
+                if j > start {
+                    keys.push(pairs[start].0);
+                    starts.push(start as u32);
+                }
+                start = j;
+            }
+        }
+        starts.push(pairs.len() as u32);
+        let postings: Vec<u32> = pairs.iter().map(|p| p.1).collect();
+        Self {
+            keys,
+            starts,
+            postings,
+        }
+    }
+
+    /// 한 트라이그램의 게시 목록(없으면 빈 슬라이스).
+    fn postings_for(&self, key: u32) -> &[u32] {
+        match self.keys.binary_search(&key) {
+            Ok(i) => &self.postings[self.starts[i] as usize..self.starts[i + 1] as usize],
+            Err(_) => &[],
+        }
+    }
+
+    /// 질의를 좁힐 게시 목록(가장 짧은 것). `None` 이면 이 색인으로 처리할 수 없는 질의다
+    /// (2바이트 이하). 트라이그램 하나라도 색인에 없으면 매치가 없으므로 빈 슬라이스다.
+    fn candidate_postings(&self, needle: &str) -> Option<&[u32]> {
+        let bytes = needle.as_bytes();
+        if bytes.len() < 3 {
+            return None;
+        }
+        let mut best: Option<&[u32]> = None;
+        for window in bytes.windows(3) {
+            let list = self.postings_for(trigram_key(window));
+            if list.is_empty() {
+                return Some(&[]);
+            }
+            if best.map_or(true, |b| list.len() < b.len()) {
+                best = Some(list);
+            }
+        }
+        best
+    }
+
+    /// 트라이그램 키 수와 게시 목록 길이 합(측정·지표용).
+    pub fn stats(&self) -> (usize, usize) {
+        (self.keys.len(), self.postings.len())
+    }
+}
+
+/// 종류(`kind_lc`)별 색인 항목 번호 목록.
+///
+/// 종류 값은 코퍼스 전체에서 몇 가지뿐이라 항목당 4바이트만 더 쓴다. 종류 필터가 있는 질의에서
+/// 트라이그램 후보보다 이 목록이 짧으면 이쪽을 훑어, 종류가 아예 없는 값이거나 질의가 짧은
+/// 경우에도 끝까지 스캔하지 않는다(결과·순서는 같다).
+#[derive(Debug, Default)]
+pub struct LawKindIndex {
+    kinds: Vec<String>,
+    starts: Vec<u32>,
+    postings: Vec<u32>,
+}
+
+impl LawKindIndex {
+    fn build(entries: &[LawSearchEntry]) -> Self {
+        let mut order: Vec<(String, u32)> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.kind_lc.clone(), i as u32))
+            .collect();
+        order.sort_unstable();
+        let mut kinds: Vec<String> = Vec::new();
+        let mut starts: Vec<u32> = Vec::new();
+        let postings: Vec<u32> = order.iter().map(|p| p.1).collect();
+        for j in 0..order.len() {
+            if j == 0 || order[j].0 != order[j - 1].0 {
+                kinds.push(order[j].0.clone());
+                starts.push(j as u32);
+            }
+        }
+        starts.push(order.len() as u32);
+        Self {
+            kinds,
+            starts,
+            postings,
+        }
+    }
+
+    fn postings_for(&self, kind_lc: &str) -> &[u32] {
+        if kind_lc.is_empty() {
+            return &[];
+        }
+        match self.kinds.binary_search_by(|k| k.as_str().cmp(kind_lc)) {
+            Ok(i) => &self.postings[self.starts[i] as usize..self.starts[i + 1] as usize],
+            Err(_) => &[],
+        }
+    }
+
+    fn stats(&self) -> (usize, usize) {
+        (self.kinds.len(), self.postings.len())
+    }
+}
+
+/// 한 색인 항목이 질의·종류 필터에 맞는지(선형 스캔과 역색인 경로가 같은 판정을 쓴다).
+#[inline]
+fn law_search_entry_matches(entry: &LawSearchEntry, needle: &str, kind_lc: &str) -> bool {
+    if !kind_lc.is_empty() && entry.kind_lc != kind_lc {
+        return false;
+    }
+    needle.is_empty()
+        || entry.name_lc.contains(needle)
+        || entry.law_id_lc.contains(needle)
+        || entry.level_lc.contains(needle)
+        || entry.kind_lc.contains(needle)
+}
+
+/// `/v1/laws` 검색 본체. 질의 정규화·종류 필터·상한 규칙은 종전과 같고 후보 고르는 방식만 다르다.
+///
+/// 질의가 3바이트 이상이고 역색인이 있으면 가장 짧은 게시 목록(항목 번호 오름차순)을 훑고,
+/// 그 외(빈 질의·2바이트 이하)에는 전 항목을 순서대로 본다. 두 경로 모두 같은
+/// [`law_search_entry_matches`] 판정을 쓰므로 결과·순서가 같다.
+fn search_law_entries<'a>(
+    entries: &'a [LawSearchEntry],
+    trigrams: &LawSearchTrigramIndex,
+    kinds: &LawKindIndex,
+    q: &str,
+    kind: &str,
+    limit: usize,
+) -> Vec<&'a LawVersion> {
+    let q_trim = q.trim();
+    let q_lc = if q_trim.is_empty() {
+        String::new()
+    } else {
+        q_trim.to_ascii_lowercase()
+    };
+    let kind_trim = kind.trim();
+    let kind_lc = if kind_trim.is_empty() || kind_trim.eq_ignore_ascii_case("all") {
+        String::new()
+    } else {
+        kind_trim.to_ascii_lowercase()
+    };
+
+    let cap = limit.clamp(1, 200);
+    let mut out: Vec<&LawVersion> = Vec::with_capacity(cap.min(entries.len()));
+    // 후보 목록은 둘 다 결과의 상위집합이고 오름차순이므로, 짧은 쪽을 훑고 같은
+    // 판정 함수로 확인하면 된다(어느 쪽을 훑어도 결과·순서가 같다).
+    let mut candidates: Option<&[u32]> = trigrams.candidate_postings(&q_lc);
+    if !kind_lc.is_empty() {
+        let kind_list = kinds.postings_for(&kind_lc);
+        candidates = Some(match candidates {
+            Some(q_list) if q_list.len() <= kind_list.len() => q_list,
+            _ => kind_list,
+        });
+    }
+    if let Some(candidates) = candidates {
+        for &i in candidates {
+            let Some(entry) = entries.get(i as usize) else {
+                continue;
+            };
+            if law_search_entry_matches(entry, &q_lc, &kind_lc) {
+                out.push(&entry.version);
+                if out.len() >= cap {
+                    break;
+                }
+            }
+        }
+        return out;
+    }
+    for entry in entries {
+        if law_search_entry_matches(entry, &q_lc, &kind_lc) {
+            out.push(&entry.version);
+            if out.len() >= cap {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// 종전 선형 스캔 구현(참조). 역색인 경로의 동치 시험 기준으로만 쓴다(로드맵 S3-후속 2).
+#[cfg(test)]
+fn search_law_entries_scan_reference<'a>(
+    entries: &'a [LawSearchEntry],
+    q: &str,
+    kind: &str,
+    limit: usize,
+) -> Vec<&'a LawVersion> {
+    let q_trim = q.trim();
+    let q_lc = if q_trim.is_empty() {
+        String::new()
+    } else {
+        q_trim.to_ascii_lowercase()
+    };
+    let kind_trim = kind.trim();
+    let kind_lc = if kind_trim.is_empty() || kind_trim.eq_ignore_ascii_case("all") {
+        String::new()
+    } else {
+        kind_trim.to_ascii_lowercase()
+    };
+    let cap = limit.clamp(1, 200);
+    let mut out: Vec<&LawVersion> = Vec::with_capacity(cap.min(entries.len()));
+    for entry in entries {
+        if !kind_lc.is_empty() && entry.kind_lc != kind_lc {
+            continue;
+        }
+        if !q_lc.is_empty()
+            && !entry.name_lc.contains(&q_lc)
+            && !entry.law_id_lc.contains(&q_lc)
+            && !entry.level_lc.contains(&q_lc)
+            && !entry.kind_lc.contains(&q_lc)
+        {
+            continue;
+        }
+        out.push(&entry.version);
+        if out.len() >= cap {
+            break;
+        }
+    }
+    out
 }
 
 /// 전량 상주 모드(`eager`)의 규범 묶음. 합계는 적재 때 한 번만 센다(메트릭 호출이
@@ -2942,42 +3225,18 @@ impl ServeState {
         ))
     }
 
-    /// 사전 정규화된 `law_search_index`를 스캔하므로 후보당 힙 할당 없이 `/v1/laws` 질의를 처리한다.
+    /// 사전 정규화된 `law_search_index`와 그 트라이그램 역색인을 쓴다(로드맵 S3-후속 2).
+    /// 역색인으로 좁힌 후보만 `contains` 로 확인하고, 2바이트 이하 질의는 종전 선형 스캔으로 처리한다.
     pub fn search_laws(&self, q: &str, kind: &str, limit: usize) -> Result<Vec<&LawVersion>, String> {
-        let law_search_index = self.law_search_index()?;
-        let q_trim = q.trim();
-        let q_lc = if q_trim.is_empty() {
-            String::new()
-        } else {
-            q_trim.to_ascii_lowercase()
-        };
-        let kind_trim = kind.trim();
-        let kind_lc = if kind_trim.is_empty() || kind_trim.eq_ignore_ascii_case("all") {
-            String::new()
-        } else {
-            kind_trim.to_ascii_lowercase()
-        };
-
-        let cap = limit.clamp(1, 200);
-        let mut out = Vec::with_capacity(cap.min(law_search_index.len()));
-        for entry in law_search_index {
-            if !kind_lc.is_empty() && entry.kind_lc != kind_lc {
-                continue;
-            }
-            if !q_lc.is_empty()
-                && !entry.name_lc.contains(&q_lc)
-                && !entry.law_id_lc.contains(&q_lc)
-                && !entry.level_lc.contains(&q_lc)
-                && !entry.kind_lc.contains(&q_lc)
-            {
-                continue;
-            }
-            out.push(&entry.version);
-            if out.len() >= cap {
-                break;
-            }
-        }
-        Ok(out)
+        let derived = self.law_derived()?;
+        Ok(search_law_entries(
+            &derived.law_search_index,
+            &derived.law_trigrams,
+            &derived.law_kinds,
+            q,
+            kind,
+            limit,
+        ))
     }
 
     fn plane1_law_version(&self, raw_id: &str) -> Result<Option<LawVersion>, String> {
@@ -3327,10 +3586,14 @@ fn build_law_derived(
         &bare_to_law_id,
         abrv_to_law_id,
     );
+    let law_trigrams = LawSearchTrigramIndex::build(&law_search_index);
+    let law_kinds = LawKindIndex::build(&law_search_index);
     Ok(LawDerived {
         manifest_by_id,
         bare_to_law_id,
         law_search_index,
+        law_trigrams,
+        law_kinds,
     })
 }
 
@@ -5655,6 +5918,183 @@ mod tests {
         assert_eq!(bodies[2], bodies[0], "owned/mmap 응답 본문 불일치");
     }
 
+    /// S3-후속 2 시험용 색인 항목. 한글·ASCII 대소문자·숫자·발음기호(2바이트)·짧은 필드를 섞어
+    /// 역색인 경로와 선형 스캔 경로의 모든 분기를 건드린다. `law_id` 오름차순이다.
+    fn mk_search_entry(law_id: &str, name: &str, kind: &str, level: &str) -> LawSearchEntry {
+        let version = LawVersion {
+            mst: format!("mst:{law_id}"),
+            law_id: law_id.into(),
+            kind: kind.into(),
+            level: level.into(),
+            name: name.into(),
+            promulgated: None,
+            effective: "2026-01-01".into(),
+            valid: "[2026-01-01,)".into(),
+        };
+        LawSearchEntry {
+            name_lc: version.name.to_ascii_lowercase(),
+            law_id_lc: version.law_id.to_ascii_lowercase(),
+            level_lc: version.level.to_ascii_lowercase(),
+            kind_lc: version.kind.to_ascii_lowercase(),
+            version,
+        }
+    }
+
+    fn search_fixture_entries() -> Vec<LawSearchEntry> {
+        let rows: [(&str, &str, &str, &str); 22] = [
+            ("law:000001", "개인정보 보호법", "법률", "법률"),
+            ("law:000002", "개인정보 보호법 시행령", "대통령령", "대통령령"),
+            ("law:000003", "개인정보 보호법 시행규칙", "총리령", "총리령·부령"),
+            ("law:000004", "민법", "법률", "법률"),
+            ("law:000005", "민사소송법", "법률", "법률"),
+            ("law:000006", "주민등록법", "법률", "법률"),
+            ("law:000007", "주민등록법 시행령", "대통령령", "대통령령"),
+            ("law:000008", "서울특별시 조례 제2020호", "조례", "조례"),
+            ("law:000009", "부산광역시 개인정보보호 조례", "조례", "조례"),
+            ("law:000010", "Alpha Privacy Act", "법률", "법률"),
+            ("law:000011", "alpha privacy act enforcement decree", "대통령령", "대통령령"),
+            ("law:000012", "데이터 산업진흥법", "법률", "법률"),
+            ("law:000013", "데이터 산업진흥법 시행령", "대통령령", "대통령령"),
+            ("law:000014", "Café 정보공개 규정", "행정규칙", "행정규칙"),
+            ("law:000015", "정보공개법", "법률", "법률"),
+            ("law:000016", "전자정부법", "법률", "법률"),
+            ("law:000017", "전자정부법 시행령", "대통령령", "대통령령"),
+            ("law:000018", "전자정부법 시행규칙", "총리령", "총리령·부령"),
+            ("law:000019", "지능정보화 기본법", "법률", "법률"),
+            ("law:000020", "개인정보 보호법 시행령 일부개정령", "대통령령", "대통령령"),
+            ("law:000021", "act", "법률", "법률"),
+            ("law:000022", "é", "법률", "법률"),
+        ];
+        rows.iter()
+            .map(|(id, name, kind, level)| mk_search_entry(id, name, kind, level))
+            .collect()
+    }
+
+    /// S3-후속 2 동치: 트라이그램 역색인 검색이 종전 선형 스캔과 결과·순서·상한까지 같다.
+    /// 질의(빈 질의·1/2바이트·3바이트·긴 질의·대소문자·공백·없는 트라이그램)·종류 필터·상한을
+    /// 전수 조합해 비교하고, 역색인 경로가 실제로 쓰이는지(조용한 폴백이 아닌지)도 본다.
+    #[test]
+    fn law_search_trigram_index_matches_scan_reference() {
+        let entries = search_fixture_entries();
+        let index = LawSearchTrigramIndex::build(&entries);
+        let kind_index = LawKindIndex::build(&entries);
+        let queries = [
+            "", "   ", "법", "법률", "법 률", "개인정보", "개인정보 보호", "보호법",
+            "시행령", "시행규칙", "민법", "주민등록", "조례", "데이터 산업", "전자정부",
+            "law", "LAW", "Law:000010", "000123", "0001", "1", "00", "mst:law:000002",
+            "alpha", "ALPHA PRIVACY", "privacy", "act", "café", "CAFÉ", "é", "정보공개",
+            "zzzz", "ㄱㄴ", " 제2020호 ", "\t\t",
+        ];
+        let kind_filters = ["", "all", "ALL", "법률", "대통령령", "조례", "행정규칙", "없는종류"];
+        let limits = [0usize, 1, 3, 20, 200, 10_000];
+        let mut compared = 0usize;
+        for q in queries {
+            for kind in kind_filters {
+                for limit in limits {
+                    let fast = search_law_entries(&entries, &index, &kind_index, q, kind, limit);
+                    let slow = search_law_entries_scan_reference(&entries, q, kind, limit);
+                    let fast_ids: Vec<&str> = fast.iter().map(|v| v.law_id.as_str()).collect();
+                    let slow_ids: Vec<&str> = slow.iter().map(|v| v.law_id.as_str()).collect();
+                    assert_eq!(
+                        fast_ids, slow_ids,
+                        "q={q:?} kind={kind:?} limit={limit} 결과 불일치"
+                    );
+                    compared += 1;
+                }
+            }
+        }
+        assert!(compared >= 1_600, "비교 횟수가 너무 적다: {compared}");
+
+        // 역색인이 실제로 후보를 줄이는지(조용한 폴백이 아닌지) 확인한다.
+        let (keys, postings) = index.stats();
+        assert!(keys > 100 && postings > entries.len(), "역색인이 비었다: keys={keys} postings={postings}");
+        let narrow = index
+            .candidate_postings("law:000010")
+            .expect("3바이트 이상 질의는 역색인 경로");
+        assert!(
+            narrow.len() < entries.len(),
+            "역색인이 후보를 좁히지 못했다: {} / {}",
+            narrow.len(),
+            entries.len()
+        );
+        // 2바이트 이하 질의와 빈 질의는 역색인으로 좁힐 수 없다(선형 스캔 경로).
+        assert!(index.candidate_postings("é").is_none());
+        assert!(index.candidate_postings("").is_none());
+        // 색인에 없는 트라이그램은 빈 목록이다(선형 스캔과 같은 빈 결과).
+        assert_eq!(index.candidate_postings("zzzz").map(|v| v.len()), Some(0));
+        // 상한은 1..=200 으로 고정된다.
+        assert_eq!(search_law_entries(&entries, &index, &kind_index, "", "", 0).len(), 1);
+        assert_eq!(
+            search_law_entries(&entries, &index, &kind_index, "", "", 10_000).len(),
+            entries.len()
+        );
+    }
+
+    /// S3-후속 2 동치(스토어·HTTP 경로): 합성 스토어를 세 백킹으로 띄워 `/v1/laws` 검색 본문이
+    /// 참조(선형 스캔) 직렬화와 바이트 단위로 같다.
+    #[test]
+    fn law_search_endpoint_matches_reference_across_backings() {
+        let root = std::env::temp_dir().join(format!("klaw_laws_search_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store_dir = root.join("store");
+        fs::create_dir_all(&store_dir).unwrap();
+        let build_out = root.join("build_out");
+        write_synthetic_build_out(&build_out, 300, 1_200, 0, 0x3c);
+        ingest_build_dir(&build_out, &store_dir, Some("2026-12-17")).unwrap();
+        let _ = fs::remove_dir_all(&build_out);
+        let _cleanup = TempCleanup(root);
+        let queries = [
+            "", "법", "법률", "합성법", "합성법 12", "law", "LAW", "law:000123", "000123",
+            "0001", "1", "9", "대통령령", "조례", "zzzz", "시행", "  합성법 7  ",
+        ];
+        let mut bodies: Vec<Vec<u8>> = Vec::new();
+        let mut compared = 0usize;
+        for mode in [
+            GraphBackingMode::Owned,
+            GraphBackingMode::View,
+            GraphBackingMode::Mmap,
+        ] {
+            let state = ServeState::load_with_options_and_backing(
+                &store_dir, None, None, None, false, None, Some(mode),
+            )
+            .unwrap();
+            let mut joined: Vec<u8> = Vec::new();
+            for q in queries {
+                for kind in ["", "법률", "대통령령", "all"] {
+                    for limit in ["1", "7", "50", "200"] {
+                        let target = format!(
+                            "/v1/laws?q={}&kind={}&limit={}",
+                            url_encode(q),
+                            url_encode(kind),
+                            limit
+                        );
+                        let resp = handle_request(&state, "GET", &target);
+                        assert_eq!(resp.status, 200, "{target}");
+                        let expected = serde_json::to_vec(&search_law_entries_scan_reference(
+                            state.law_search_index().unwrap(),
+                            q,
+                            kind,
+                            limit.parse::<usize>().unwrap(),
+                        ))
+                        .unwrap();
+                        assert_eq!(
+                            resp.body,
+                            expected,
+                            "{target} 본문이 참조 구현과 다름 ({})",
+                            state.graph.backing_detail()
+                        );
+                        joined.extend_from_slice(&resp.body);
+                        compared += 1;
+                    }
+                }
+            }
+            bodies.push(joined);
+        }
+        assert!(compared >= 700, "비교 횟수가 너무 적다: {compared}");
+        assert_eq!(bodies[1], bodies[0], "owned/view 검색 본문 불일치");
+        assert_eq!(bodies[2], bodies[0], "owned/mmap 검색 본문 불일치");
+    }
+
     fn env_usize(name: &str, default: usize) -> usize {
         std::env::var(name)
             .ok()
@@ -6299,6 +6739,188 @@ mod tests {
                 "body_bytes_min": sizes.iter().min().copied().unwrap_or(0),
             })
         );
+    }
+
+    /// S3-후속 2 측정: 트라이그램 역색인 구축 시간·크기와, 같은 스토어에서의 검색 지연을
+    /// 종전 선형 스캔과 나란히 잰다(결과 동일성도 함께 확인한다).
+    #[test]
+    #[ignore = "S3-후속 2 벤치: cargo test --release --manifest-path db/klaw-serve/Cargo.toml s3_f2_bench -- --ignored --nocapture"]
+    fn s3_f2_bench_law_search_index_and_latency() {
+        let Ok(dir) = std::env::var("KLAW_BENCH_STORE_DIR") else {
+            return;
+        };
+        let store = PathBuf::from(dir);
+        let started = Instant::now();
+        let state = ServeState::load_with_serve_options(
+            &store,
+            None,
+            None,
+            ServeLoadOptions {
+                graph_backing: Some(GraphBackingMode::Mmap),
+                verify_mode: Some(StoreVerifyMode::Fast),
+                norms_mode: Some(NormLoadMode::Lazy),
+                ..ServeLoadOptions::default()
+            },
+        )
+        .unwrap();
+        let load_us = started.elapsed().as_micros() as u64;
+        let rss_after_load = proc_rss_bytes();
+        let started = Instant::now();
+        let derived = state.law_derived().unwrap();
+        let derived_us = started.elapsed().as_micros() as u64;
+        let rss_after_derived = proc_rss_bytes();
+        // 구축 시간을 색인 항목에서 다시 재 본다(파생 전체 시간에서 이 몫을 본다).
+        let started = Instant::now();
+        let rebuilt = LawSearchTrigramIndex::build(&derived.law_search_index);
+        let trigram_build_us = started.elapsed().as_micros() as u64;
+        let (keys, postings) = rebuilt.stats();
+        drop(rebuilt);
+        let started = Instant::now();
+        let rebuilt_kinds = LawKindIndex::build(&derived.law_search_index);
+        let kind_build_us = started.elapsed().as_micros() as u64;
+        let (kind_values, kind_postings) = rebuilt_kinds.stats();
+        drop(rebuilt_kinds);
+        let rss_after_rebuild_drop = proc_rss_bytes();
+
+        let laws = state.graph.laws_len();
+        let mut cases: Vec<(String, String, usize)> = Vec::new();
+        for target in s3_query_targets(laws) {
+            if target.0 != "law_search" {
+                continue;
+            }
+            let query = target.1.split_once('?').map(|(_, q)| q).unwrap_or("");
+            let (mut q, mut kind, mut limit) = (String::new(), String::new(), 50usize);
+            for (k, v) in query.split('&').filter_map(|p| p.split_once('=')) {
+                let v = url_decode_for_bench(v);
+                match k {
+                    "q" => q = v,
+                    "kind" => kind = v,
+                    "limit" => limit = v.parse().unwrap_or(50),
+                    _ => {}
+                }
+            }
+            cases.push((q, kind, limit));
+        }
+        // 매치가 한 건뿐인 질의(종전에는 끝까지 스캔해야 했다).
+        cases.push(("000123".into(), String::new(), 20));
+
+        let mut new_us: Vec<u64> = Vec::new();
+        let mut scan_us: Vec<u64> = Vec::new();
+        let mut body_us: Vec<u64> = Vec::new();
+        let mut per_case: Vec<Vec<u64>> = vec![Vec::new(); cases.len()];
+        let hit_counts: Vec<usize> = cases
+            .iter()
+            .map(|(q, kind, limit)| state.search_laws(q, kind, *limit).unwrap().len())
+            .collect();
+        evict_store_file_cache(&store);
+        for round in 0..6 {
+            for (ci, (q, kind, limit)) in cases.iter().enumerate() {
+                let started = Instant::now();
+                let fast = state.search_laws(q, kind, *limit).unwrap();
+                let f = started.elapsed().as_micros() as u64;
+                let started = Instant::now();
+                let slow = search_law_entries_scan_reference(
+                    derived.law_search_index.as_slice(),
+                    q,
+                    kind,
+                    *limit,
+                );
+                let s = started.elapsed().as_micros() as u64;
+                let started = Instant::now();
+                let target = format!(
+                    "/v1/laws?q={}&kind={}&limit={}",
+                    url_encode(q),
+                    url_encode(kind),
+                    limit
+                );
+                let resp = handle_request(&state, "GET", &target);
+                let b = started.elapsed().as_micros() as u64;
+                assert_eq!(resp.status, 200, "{target}");
+                assert_eq!(
+                    resp.body,
+                    serde_json::to_vec(&slow).unwrap(),
+                    "{target} 본문이 선형 스캔과 다름"
+                );
+                if round > 0 {
+                    new_us.push(f);
+                    scan_us.push(s);
+                    body_us.push(b);
+                    per_case[ci].push(b);
+                }
+            }
+        }
+        println!(
+            "BENCH528 {}",
+            json!({
+                "bench": "serve_s3_followup_law_search_index",
+                "laws": laws,
+                "load_us": load_us,
+                "derived_us": derived_us,
+                "trigram_build_us": trigram_build_us,
+                "trigram_keys": keys,
+                "trigram_postings": postings,
+                "kind_build_us": kind_build_us,
+                "kind_values": kind_values,
+                "kind_postings": kind_postings,
+                "rss_after_load_bytes": rss_after_load,
+                "rss_after_derived_bytes": rss_after_derived,
+                "rss_after_rebuild_drop_bytes": rss_after_rebuild_drop,
+                "cases": cases.len(),
+                "rounds": 5,
+                "index_us": latency_summary(new_us),
+                "scan_reference_us": latency_summary(scan_us),
+                "endpoint_us": latency_summary(body_us),
+                "hits": hit_counts,
+                "per_case_p50_p95_us": cases
+                    .iter()
+                    .enumerate()
+                    .map(|(ci, (q, kind, limit))| json!({
+                        "q": q,
+                        "kind": kind,
+                        "limit": limit,
+                        "hits": hit_counts[ci],
+                        "p50_us": pctile(&{
+                            let mut v = per_case[ci].clone();
+                            v.sort_unstable();
+                            v
+                        }, 0.5),
+                        "max_us": per_case[ci].iter().max().copied().unwrap_or(0),
+                    }))
+                    .collect::<Vec<_>>(),
+            })
+        );
+    }
+
+    fn url_decode_for_bench(s: &str) -> String {
+        let bytes = s.as_bytes();
+        let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'%' if i + 2 < bytes.len() => {
+                    let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                    match u8::from_str_radix(hex, 16) {
+                        Ok(v) => {
+                            out.push(v);
+                            i += 3;
+                        }
+                        Err(_) => {
+                            out.push(bytes[i]);
+                            i += 1;
+                        }
+                    }
+                }
+                b'+' => {
+                    out.push(b' ');
+                    i += 1;
+                }
+                b => {
+                    out.push(b);
+                    i += 1;
+                }
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
     }
 
     fn fnv1a64(bytes: &[u8]) -> u64 {
