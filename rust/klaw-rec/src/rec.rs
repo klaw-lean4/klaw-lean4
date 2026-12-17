@@ -115,6 +115,7 @@ fn ord_deleg_rx() -> &'static fancy_regex::Regex {
     ORD_DELEG_RX.get_or_init(|| {
         // 표준 조례 위임 표현과 그 금지 문장을 가른다 (#587): '조례에서/조례로/조례가 … 정하는·정한·정할 수 있다·정한다'는
         // 위임이고, '조례로 정하여서는 아니 된다'·'조례로 정할 수 없다'·'조례로 정하지 못한다' 같은 금지는 위임이 아니다.
+        // `조례에서 정하는`(#579) 도 포함한다.
         fancy_regex::Regex::new(r"조례(?:에서는|에서|로|가|에)\s*(?:따로\s*)?정(?:한다|합니다|하도록|하는|한|하고|하며|하여야|할\s*수\s*있|하여(?!\s*서는))").unwrap()
     })
 }
@@ -272,14 +273,6 @@ pub fn law_ctx(l: &Value, chains: Option<&serde_json::Map<String, Value>>, ord_d
         }
     }
     let name = as_s(req(l, "name")?)?;
-    let mut fam = if truthy(l.get("fam")) {
-        py_str(req(l, "fam")?)
-    } else {
-        family_key(name)
-    };
-    if truthy(l.get("org")) && !fam.contains('@') {
-        fam = format!("{fam}@{}", as_s(req(l, "org")?)?);
-    }
     let kind = req(l, "kind")?;
     let level = l
         .get("level")
@@ -287,9 +280,85 @@ pub fn law_ctx(l: &Value, chains: Option<&serde_json::Map<String, Value>>, ord_d
         .unwrap_or_else(|| level_of(kind.as_str(), Some(name)));
     let id = py_str(req(l, "id")?);
     let chain = chains.and_then(|c| c.get(&id)).cloned().filter(|v| !v.is_null());
+    let mut fam = if truthy(l.get("fam")) {
+        py_str(req(l, "fam")?)
+    } else {
+        let base_fam = family_key(name);
+        if (2..=4).contains(&level) && base_fam == norm(name) {
+            infer_nonstandard_fam(arts, chain.as_ref()).unwrap_or(base_fam)
+        } else {
+            base_fam
+        }
+    };
+    if truthy(l.get("org")) && !fam.contains('@') {
+        fam = format!("{fam}@{}", as_s(req(l, "org")?)?);
+    }
     let expired = parse_expired(l.get("expired"));
     let od = if level >= 5 { ord_deleg.cloned() } else { None };
     Ok(Ctx { fam, level, skip_arts: skip, chain, expired, doc: doc_name, case_atom: None, fams: None, ord_deleg: od })
+}
+
+/// 비정형 하위법령(`공무원보수규정`, 고시 등)의 상위 모법 법령군을 위임 사슬 또는 제1조 유일 모법에서 추론한다 (#579).
+fn infer_nonstandard_fam(arts: &[Value], chain: Option<&Value>) -> Option<String> {
+    if let Some(Value::Array(arr)) = chain {
+        if arr.len() >= 2 {
+            for item in &arr[..arr.len() - 1] {
+                if let Some(s) = item.as_str() {
+                    let fk = family_key(s);
+                    if !fk.is_empty() && !fk.ends_with("헌법") {
+                        return Some(fk);
+                    }
+                }
+            }
+        }
+    }
+    static LAW_QUOTE_RX: std::sync::OnceLock<fancy_regex::Regex> = std::sync::OnceLock::new();
+    static LAW_ALIAS_RX: std::sync::OnceLock<fancy_regex::Regex> = std::sync::OnceLock::new();
+    let qrx = LAW_QUOTE_RX.get_or_init(|| fancy_regex::Regex::new(r"「([^」]{1,80})」").unwrap());
+    let arx = LAW_ALIAS_RX.get_or_init(|| {
+        fancy_regex::Regex::new(r#"「([^」]{1,80})」\s*[\(（]\s*이하(?:\s*이\s*(?:조|영|규칙|고시|훈령|예규|지침)?에서(?:는)?)?\s*["“'‘「『]?법["”'’」』]?(?:이)?라\s*(?:한다|함)"#).unwrap()
+    });
+    let mut cands: Vec<String> = Vec::new();
+    for a in arts {
+        if truthy(a.get("deleted")) {
+            continue;
+        }
+        let code = a.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
+        let mut body = a.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if let Some(ps) = a.get("paras").and_then(|v| v.as_array()) {
+            for p in ps {
+                if !truthy(p.get("deleted")) {
+                    if let Some(pt) = p.get("text").and_then(|v| v.as_str()) {
+                        body.push(' ');
+                        body.push_str(pt);
+                    }
+                }
+            }
+        }
+        if let Ok(Some(c)) = arx.captures(&body) {
+            if let Some(m) = c.get(1) {
+                let fk = family_key(m.as_str());
+                if (fk.ends_with("법") || fk.ends_with("법률")) && !fk.ends_with("헌법") {
+                    return Some(fk);
+                }
+            }
+        }
+        if code == 1000 {
+            for c in qrx.captures_iter(&body).flatten() {
+                if let Some(m) = c.get(1) {
+                    let fk = family_key(m.as_str());
+                    if (fk.ends_with("법") || fk.ends_with("법률")) && !fk.ends_with("헌법") && !cands.contains(&fk) {
+                        cands.push(fk);
+                    }
+                }
+            }
+        }
+    }
+    if cands.len() == 1 {
+        cands.into_iter().next()
+    } else {
+        None
+    }
 }
 
 /// 명사구 층(`knp.analyze`)의 결과 가운데 law_records 가 쓰는 것. keys 는 `sorted({np_key(x) for x in readings})`.
@@ -521,6 +590,20 @@ fn fold_items(res: Vec<Cow<'_, Value>>) -> R<Vec<Cow<'_, Value>>> {
             let rb = gi_or(it, "readings", 1)?;
             o.insert("readings".into(), json!(ra.max(rb)));
             o.insert("readings_truncated".into(), Value::Bool(truthy(r.get("readings_truncated")) || truthy(it.get("readings_truncated"))));
+            let it_excl = gl(it, "paren_excl")?;
+            if !it_excl.is_empty() {
+                let mut merged: Vec<Value> = match o.get("paren_excl") {
+                    Some(Value::Array(a)) => a.clone(),
+                    _ => vec![],
+                };
+                for e in it_excl {
+                    let v = s(&unref(e, &irefs));
+                    if !merged.contains(&v) {
+                        merged.push(v);
+                    }
+                }
+                o.insert("paren_excl".into(), Value::Array(merged));
+            }
             let t = format!("{} ⟨{}⟩", as_s(req(r, "text")?)?, as_s(req(it, "text")?)?);
             o.insert("text".into(), s(prefix(&t, 300)));
             extra.push(Cow::Owned(Value::Object(o)));
@@ -937,6 +1020,8 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
             let ts = strip(t);
             if x.basis_ref.is_match(ts) {
                 art_basis.insert(art);
+            }
+            if x.rel_basis_ref.is_match(ts) {
                 art_refs.entry(art).or_default().push(ts.to_string());
                 para_refs.entry((art, gi(r, "para")?)).or_default().push(ts.to_string());
             }
@@ -1085,7 +1170,8 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
                 continue;
             }
             let unit = as_s(req(r, "unit")?)?;
-            if unit == "item" || unit == "mok" || !truthy(ir.get("subj")) {
+            let allow_junyong_unit = truthy(r.get("junyong_unit"));
+            if (!allow_junyong_unit && (unit == "item" || unit == "mok" || unit == "subitem")) || !truthy(ir.get("subj")) {
                 continue;
             }
             let ir_subj = as_s(req(ir, "subj")?)?;
@@ -1138,9 +1224,19 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
             base.insert("fam".into(), s(fam));
             base.insert("art".into(), req(r, "art")?.clone());
             base.insert("para".into(), para_v.clone());
+            let sent_v = if allow_junyong_unit {
+                r.get("sent").cloned().unwrap_or(json!(0))
+            } else {
+                req(r, "sent")?.clone()
+            };
+            let role_v = if allow_junyong_unit {
+                r.get("role").cloned().unwrap_or_else(|| s("main"))
+            } else {
+                req(r, "role")?.clone()
+            };
             base.insert("item".into(), r.get("item").cloned().unwrap_or(json!(0)));
-            base.insert("sent".into(), req(r, "sent")?.clone());
-            base.insert("role".into(), req(r, "role")?.clone());
+            base.insert("sent".into(), sent_v);
+            base.insert("role".into(), role_v.clone());
             base.insert("subj".into(), s(&subj));
             base.insert("act".into(), s(&act));
             base.insert("obj_raw".into(), s(&obj_raw));
@@ -1162,7 +1258,7 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
                 base.insert("expired".into(), xp);
             }
             let case_conds: Vec<(String, bool)> = ctx.case_atom.iter().map(|a| (a.clone(), false)).collect();
-            let role = as_s(req(r, "role")?)?;
+            let role = as_s(&role_v)?;
             let conds_raw = gl(ir, "conds")?;
             if ri == 0 {
                 let defin = x.defin_qty.is_match(text) && !x.nondef_qty.is_match(text) && !truthy(ir.get("conds")) && role == "main";
@@ -1216,7 +1312,8 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
                     Some(v) => as_i(v)?,
                     None => gi_or(r, "item", 0)?,
                 };
-                exempt.get(&(art, as_i(para_v)?, oi, gi(r, "sent")?)).cloned().unwrap_or_default()
+                let sv = if allow_junyong_unit { gi_or(r, "sent", 0)? } else { gi(r, "sent")? };
+                exempt.get(&(art, as_i(para_v)?, oi, sv)).cloned().unwrap_or_default()
             } else {
                 vec![]
             };
@@ -1352,6 +1449,54 @@ mod tests {
         assert!(local_basis(&["「지방자치법 시행령」 제10조".into()], 5, "서울특별시종로구"));
         assert!(local_basis(&["「서울특별시 건축 조례」 제5조".into()], 6, "서울특별시"));
     }
+
+    #[test]
+    fn deleg_atoms_and_nonstandard_subordinate_fam_579() {
+        // 병렬·선택 위임, 에서 정하는, 별표 위임, 행정규칙 위임(고시/훈령/예규/지침), 정하여 고시하는
+        assert_eq!(
+            deleg_atoms(&["대통령령 또는 환경부령으로 정하는 기준"], &[]),
+            vec!["위임:대통령령", "위임:부령"]
+        );
+        assert_eq!(
+            deleg_atoms(&["대통령령 별표 1에서 정하는 범위와 훈령 및 고시에서 정하는 바"], &[]),
+            vec!["위임:고시", "위임:대통령령", "위임:훈령"]
+        );
+        assert_eq!(
+            deleg_atoms(&["환경부장관이 정하여 고시하는 기준"], &[]),
+            vec!["위임:고시"]
+        );
+        // 조례에서 정하는 위임 표현 인식
+        assert!(ord_deleg_rx().is_match("세부사항은 조례에서 정하는 바에 따른다.").unwrap());
+
+        // 비정형 하위법령(공무원보수규정): chain 우선(헌법 건너뜀), 없으면 제1조 유일 모법, 복수 모법은 비연결
+        let l_reg = serde_json::json!({
+            "id": "REG1",
+            "name": "공무원보수규정",
+            "kind": "대통령령",
+            "articles": [
+                {"code": 1000, "text": "이 영은 「국가공무원법」에서 위임된 사항을 규정한다.", "deleted": false, "paras": []}
+            ]
+        });
+        let mut chains = serde_json::Map::new();
+        chains.insert("REG1".into(), serde_json::json!(["대한민국헌법", "국가공무원법", "공무원보수규정"]));
+        let ctx_chain = law_ctx(&l_reg, Some(&chains), None).unwrap();
+        assert_eq!(ctx_chain.fam, "국가공무원법");
+
+        let ctx_art1 = law_ctx(&l_reg, None, None).unwrap();
+        assert_eq!(ctx_art1.fam, "국가공무원법");
+
+        let l_ambig = serde_json::json!({
+            "id": "REG2",
+            "name": "공무원수당등에관한규정",
+            "kind": "대통령령",
+            "articles": [
+                {"code": 1000, "text": "이 영은 「국가공무원법」과 「지방공무원법」에서 위임된 사항을 정한다.", "deleted": false, "paras": []}
+            ]
+        });
+        let ctx_ambig = law_ctx(&l_ambig, None, None).unwrap();
+        assert_eq!(ctx_ambig.fam, "공무원수당등에관한규정");
+    }
+
     #[test]
     fn local_basis_accepts_front_citation_surface_forms() {
         // #587: front 가 실제로 만드는 인용 표면형과 앞말이 붙은 꼴을 모두 근거로 받는다.
@@ -1692,6 +1837,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn fold_items_preserves_item_paren_excl_and_rel_refs_kept_in_para_refs() {
+        // #633: 호의 paren_excl이 접힌 규범 레코드에 전파되고, '같은 영 제3조' 등 상대 법령 인용이 para_refs/art_refs에 수록된다
+        let law = json!({"id": "000001", "name": "시험법 시행규칙", "level": 3, "articles": []});
+        let res = vec![
+            json!({
+                "ok": true, "art": 5000, "para": 1, "item": 0, "sent": 0, "role": "main",
+                "unit": "para",
+                "text": "시장은 같은 영 제3조에 따라 다음 각 호의 자에게 통보하여야 한다.",
+                "refs": ["같은 영 제3조"],
+                "ir": [{"mod": "OBL", "subj": "시장", "obj": "다음 각 호의 자", "verb": "통보하다", "conds": [], "args": []}],
+                "readings": 1
+            }),
+            json!({
+                "ok": true, "art": 5000, "para": 1, "item": 1000, "sent": 0, "role": "main",
+                "unit": "item",
+                "text": "신고인(⟦R0⟧에 해당하는 자는 제외한다)",
+                "refs": ["제2조"],
+                "paren_excl": ["⟦R0⟧에 해당하는 자는 제외한다"],
+                "ir": [{"mod": "ITEM", "np": "신고인"}],
+                "readings": 1
+            }),
+        ];
+        let ctx = Ctx {
+            fam: "시험법".into(),
+            level: 3,
+            skip_arts: HashSet::new(),
+            chain: None,
+            expired: vec![],
+            doc: "law".into(),
+            case_atom: None,
+            fams: None,
+            ord_deleg: None,
+        };
+        let recs = law_records(&law, &res, &ctx, None).unwrap();
+        let folded = recs.norms.iter().find(|n| n.get("item") == Some(&json!(1000))).expect("접힌 호 레코드 필요");
+        let pr = folded.get("para_refs").and_then(|v| v.as_array()).expect("para_refs 필요");
+        assert!(pr.iter().any(|v| v == &json!("같은 영 제3조")), "상대 법령 인용 누락: {pr:?}");
+        let ex = folded.get("excs").and_then(|v| v.as_array()).expect("excs 필요");
+        assert!(ex.iter().any(|v| v.as_str().is_some_and(|s| s.contains("제2조"))), "호 paren_excl 전파 누락: {ex:?}");
+    }
     #[test]
     fn issue_640_def_scope_isolation_and_inline_scope() {
         let law = json!({

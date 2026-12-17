@@ -24,9 +24,9 @@ fn rx() -> &'static Rx {
     static R_: OnceLock<Rx> = OnceLock::new();
     R_.get_or_init(|| Rx {
         viol: PyRe::new(r"⟦R(\d+)⟧(?:의\s*규정)?(?:을|를)\s*위반"),
-        // 공백 제거된 lab 앞에서 조·항·호 단위 하나를 소비 (최소 하나는 잡혀야 호출부에서 수락)
+        // 공백 제거된 lab 앞에서 조·항·호·목 단위 하나를 소비 (최소 하나는 잡혀야 호출부에서 수락)
         seg: PyRe::new(
-            r"^(?:제(\d+)조(?:의(\d+))?)?(?:제(\d+)항)?(?:제(\d+)호(?:의(\d+))?)?(?:(?:각호|각목)(?:외의부분)?)?(?:본문|단서|전단|후단|전문|후문)?",
+            r"^(?:제(\d+)조(?:의(\d+))?)?(?:제(\d+)항)?(?:제(\d+)호(?:의(\d+))?)?(?:([가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허])목)?(?:(?:각호|각목)(?:외의부분)?)?(?:본문|단서|전단|후단|전문|후문)?",
         ),
         conn: PyRe::new(r"^(?:(부터|~|～)|(또는|및|·|ㆍ|,|와|과))"),
         tail: PyRe::full(r"(?:의규정|규정)?"),
@@ -69,9 +69,28 @@ fn itemlabel(code: i64) -> String {
     }
 }
 
-/// 공백이 제거된 인용 라벨에서 같은 법 내 대상 `(조, 항, 호)` 목록을 엄격히 해석한다.
+/// 목 번호는 28자(가..하, 거..허) 표를 쓴다 (#621).
+const GANADA: [char; 28] = [
+    '가', '나', '다', '라', '마', '바', '사', '아', '자', '차', '카', '타', '파', '하',
+    '거', '너', '더', '러', '머', '버', '서', '어', '저', '처', '커', '터', '퍼', '허',
+];
+
+fn mok_no(s: &str) -> Option<i64> {
+    let ch = s.chars().next()?;
+    GANADA.iter().position(|&c| c == ch).map(|i| (i + 1) as i64)
+}
+
+fn moklabel(m: i64) -> String {
+    if (1..=GANADA.len() as i64).contains(&m) {
+        format!("{}목", GANADA[(m - 1) as usize])
+    } else {
+        format!("{m}목")
+    }
+}
+
+/// 공백이 제거된 인용 라벨에서 같은 법 내 대상 `(조, 항, 호, 목)` 목록을 엄격히 해석한다.
 /// 타법 인용·수식 꼬리(`에따른명령` 등)가 있으면 `None`(out_of_scope)을 돌려준다.
-fn parse_targets(lab: &str, r_art: i64, recs: &[Value], x: &Rx) -> Option<Vec<(Option<i64>, Option<i64>, Option<i64>)>> {
+fn parse_targets(lab: &str, r_art: i64, recs: &[Value], x: &Rx) -> Option<Vec<(Option<i64>, Option<i64>, Option<i64>, Option<i64>)>> {
     if lab.is_empty()
         || lab.contains('「')
         || lab.contains('」')
@@ -90,6 +109,7 @@ fn parse_targets(lab: &str, r_art: i64, recs: &[Value], x: &Rx) -> Option<Vec<(O
     let mut rest = lab;
     let mut cur_art: Option<Option<i64>> = None;
     let mut cur_para: Option<i64> = Some(0);
+    let mut cur_item: Option<i64> = Some(0);
     // klaw-resolve의 self_doc_tail_rx와 같은 자기 법령 지시어 집합(최장 일치 순: `이조례`/`이조약`이 `이조`보다 앞).
     const SELF_DOC_PREFIXES: &[&str] = &[
         "이시행규칙", "본시행규칙",
@@ -131,9 +151,9 @@ fn parse_targets(lab: &str, r_art: i64, recs: &[Value], x: &Rx) -> Option<Vec<(O
         cur_art = Some(Some(r_art));
     }
 
-    let mut out: Vec<(Option<i64>, Option<i64>, Option<i64>)> = Vec::new();
+    let mut out: Vec<(Option<i64>, Option<i64>, Option<i64>, Option<i64>)> = Vec::new();
     let mut is_range = false;
-    let mut prev: Option<(Option<i64>, Option<i64>, Option<i64>)> = None;
+    let mut prev: Option<(Option<i64>, Option<i64>, Option<i64>, Option<i64>)> = None;
 
     loop {
         let m = x.seg.captures(rest)?;
@@ -141,7 +161,8 @@ fn parse_targets(lab: &str, r_art: i64, recs: &[Value], x: &Rx) -> Option<Vec<(O
         let has_art = m.get(1).is_some();
         let has_para = m.get(3).is_some();
         let has_item = m.get(4).is_some();
-        if full.is_empty() || (!has_art && !has_para && !has_item) {
+        let has_mok = m.get(6).is_some();
+        if full.is_empty() || (!has_art && !has_para && !has_item && !has_mok) {
             return None;
         }
         if has_art {
@@ -153,13 +174,22 @@ fn parse_targets(lab: &str, r_art: i64, recs: &[Value], x: &Rx) -> Option<Vec<(O
             };
             cur_art = Some(ta);
             cur_para = Some(0);
+            cur_item = Some(0);
         } else if has_para {
             if cur_art.is_none() {
                 cur_art = Some(Some(r_art));
             }
-        } else if cur_art.is_none() {
-            // 조·항 문맥 없이 `제1호` 단독이면 범위 밖
-            return None;
+            cur_item = Some(0);
+        } else if has_item {
+            if cur_art.is_none() {
+                // 조·항 문맥 없이 `제1호` 단독이면 범위 밖
+                return None;
+            }
+        } else {
+            // 조·호 문맥 없이 `가목` 단독이면 범위 밖
+            if cur_art.is_none() || cur_item.unwrap_or(0) == 0 {
+                return None;
+            }
         }
         let tp = if has_para {
             let p = py_int_small(m.get(3).unwrap().as_str());
@@ -171,19 +201,28 @@ fn parse_targets(lab: &str, r_art: i64, recs: &[Value], x: &Rx) -> Option<Vec<(O
         let ti = if has_item {
             let n = py_int_small(m.get(4).unwrap().as_str());
             let b = m.get(5).map(|g| py_int_small(g.as_str())).unwrap_or(Some(0));
-            match (n, b) {
+            let i = match (n, b) {
                 (Some(n), Some(b)) => n.checked_mul(1000).and_then(|v| v.checked_add(b)),
                 _ => None,
-            }
+            };
+            cur_item = i;
+            i
+        } else if has_mok && !has_art && !has_para {
+            cur_item
+        } else {
+            Some(0)
+        };
+        let tm = if has_mok {
+            mok_no(m.get(6).unwrap().as_str())
         } else {
             Some(0)
         };
         let ta = cur_art.unwrap();
-        let cur = (ta, tp, ti);
+        let cur = (ta, tp, ti, tm);
 
         if is_range {
-            if let (Some((Some(a1), Some(p1), Some(i1))), (Some(a2), Some(p2), Some(i2))) = (prev, cur) {
-                if p1 == 0 && p2 == 0 && i1 == 0 && i2 == 0 && a2 > a1 {
+            if let (Some((Some(a1), Some(p1), Some(i1), Some(m1))), (Some(a2), Some(p2), Some(i2), Some(m2))) = (prev, cur) {
+                if p1 == 0 && p2 == 0 && i1 == 0 && i2 == 0 && m1 == 0 && m2 == 0 && a2 > a1 {
                     let mut mids: BTreeSet<i64> = recs
                         .iter()
                         .filter_map(|r| r.get("art").and_then(|v| v.as_i64()))
@@ -195,14 +234,16 @@ fn parse_targets(lab: &str, r_art: i64, recs: &[Value], x: &Rx) -> Option<Vec<(O
                         }
                     }
                     for c in mids {
-                        out.push((Some(c), Some(0), Some(0)));
+                        out.push((Some(c), Some(0), Some(0), Some(0)));
                     }
-                } else if a1 == a2 && i1 == 0 && i2 == 0 && p1 > 0 && p2 > p1 && p2 - p1 <= 100 {
+                } else if a1 == a2 && i1 == 0 && i2 == 0 && m1 == 0 && m2 == 0 && p1 > 0 && p2 > p1 && p2 - p1 <= 100 {
                     for p in (p1 + 1)..p2 {
-                        out.push((Some(a1), Some(p), Some(0)));
+                        out.push((Some(a1), Some(p), Some(0), Some(0)));
                     }
                 } else if a1 == a2
                     && p1 == p2
+                    && m1 == 0
+                    && m2 == 0
                     && i1 > 0
                     && i2 > i1
                     && i1 % 1000 == 0
@@ -210,7 +251,11 @@ fn parse_targets(lab: &str, r_art: i64, recs: &[Value], x: &Rx) -> Option<Vec<(O
                     && (i2 - i1) / 1000 <= 100
                 {
                     for n in (i1 / 1000 + 1)..(i2 / 1000) {
-                        out.push((Some(a1), Some(p1), Some(n * 1000)));
+                        out.push((Some(a1), Some(p1), Some(n * 1000), Some(0)));
+                    }
+                } else if a1 == a2 && p1 == p2 && i1 == i2 && i1 > 0 && m1 > 0 && m2 > m1 && m2 <= GANADA.len() as i64 {
+                    for m in (m1 + 1)..m2 {
+                        out.push((Some(a1), Some(p1), Some(i1), Some(m)));
                     }
                 }
             }
@@ -307,15 +352,16 @@ pub fn law_targets(sem_path: &Path, id: &Value, name: &Value) -> R<(Vec<Value>, 
                 st.incr("out_of_scope");
                 continue;
             };
-            for (ta, tp, ti) in targets {
-                // 64비트를 넘는 조·항·호 번호는 어느 줄과도 같지 않다 (파이썬도 tg 가 빈다)
-                let tg: Vec<&Value> = match (ta, tp, ti) {
-                    (Some(ta), Some(tp), Some(ti)) => recs
+            for (ta, tp, ti, tm) in targets {
+                // 64비트를 넘는 조·항·호·목 번호는 어느 줄과도 같지 않다 (파이썬도 tg 가 빈다)
+                let tg: Vec<&Value> = match (ta, tp, ti, tm) {
+                    (Some(ta), Some(tp), Some(ti), Some(tm)) => recs
                         .iter()
                         .filter(|x| {
                             x.get("art").and_then(|v| v.as_i64()) == Some(ta)
                                 && (tp == 0 || x.get("para").and_then(|v| v.as_i64()) == Some(tp))
                                 && (ti == 0 || x.get("item").and_then(|v| v.as_i64()) == Some(ti))
+                                && (tm == 0 || x.get("mok").and_then(|v| v.as_i64()) == Some(tm))
                         })
                         .collect(),
                     _ => vec![],
@@ -324,7 +370,7 @@ pub fn law_targets(sem_path: &Path, id: &Value, name: &Value) -> R<(Vec<Value>, 
                     st.incr("no_target");
                     continue;
                 }
-                let (ta, tp, ti) = (ta.unwrap(), tp.unwrap(), ti.unwrap());
+                let (ta, tp, ti, tm) = (ta.unwrap(), tp.unwrap(), ti.unwrap(), tm.unwrap());
                 if !tg.iter().all(|x| truthy(x.get("ok"))) {
                     st.incr("held_failed");
                     continue;
@@ -360,6 +406,9 @@ pub fn law_targets(sem_path: &Path, id: &Value, name: &Value) -> R<(Vec<Value>, 
                 if ti != 0 {
                     label.push_str(&itemlabel(ti));
                 }
+                if tm != 0 {
+                    label.push_str(&moklabel(tm));
+                }
                 let mods: Vec<String> = mods.into_iter().collect();
                 let quote: String = r.get("text").and_then(|v| v.as_str()).unwrap_or("").chars().take(160).collect();
                 let msg = format!("벌칙 조문이 인용한 {label}의 IR에 의무·금지 양상이 없다 (양상: {})", mods.join(", "));
@@ -375,6 +424,9 @@ pub fn law_targets(sem_path: &Path, id: &Value, name: &Value) -> R<(Vec<Value>, 
                 o.insert("target_para".into(), json!(tp));
                 if ti != 0 {
                     o.insert("target_item".into(), json!(ti));
+                }
+                if tm != 0 {
+                    o.insert("target_mok".into(), json!(tm));
                 }
                 o.insert("target_units".into(), json!(tg.len()));
                 o.insert("target_mods".into(), json!(mods));
@@ -492,6 +544,64 @@ mod tests {
             st.m.get(&json!("out_of_scope").to_string()).map_or(0, |v| v.1),
             3,
             "이 법 시행령/법/같은 영은 상위·타법이므로 out_of_scope 유지"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn penalty_targets_mok_and_28_char_mok_ranges_633() {
+        // #633: 목 단위 인용(`가목`·`거목` = 28자 표 15번째)과 목 범위(`가목부터 다목까지`)를 대상으로 잡는다.
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_sem_penalty_mok_633_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sem_p = dir.join("000003.jsonl");
+        let rows = [
+            json!({"art": 2000, "para": 1, "item": 1000, "mok": 1, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "가목 선언"}),
+            json!({"art": 2000, "para": 1, "item": 1000, "mok": 2, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "나목 선언"}),
+            json!({"art": 2000, "para": 1, "item": 1000, "mok": 3, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "다목 선언"}),
+            json!({"art": 2000, "para": 1, "item": 1000, "mok": 15, "ok": true, "mod": "PERM", "ir": [{"mod": "PERM"}], "text": "거목 허용"}),
+            json!({
+                "art": 20000, "para": 1, "item": 0, "ok": true, "mod": "PENALTY",
+                "refs": [
+                    "이 영 제2조제1항제1호가목",
+                    "이 영 제2조제1항제1호가목부터다목까지"
+                ],
+                "ir": [{
+                    "mod": "PENALTY",
+                    "subj": "⟦R0⟧를 위반한 자",
+                    "conds": ["⟦R1⟧를 위반한 경우"]
+                }],
+                "text": "이 영 제2조제1항제1호가목 또는 가목부터 다목까지를 위반한 자는 과태료에 처한다."
+            }),
+        ];
+        std::fs::write(&sem_p, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        let (out, _st) = law_targets(&sem_p, &json!("000003"), &json!("시험령")).unwrap();
+        let moks: BTreeSet<i64> = out.iter().filter_map(|v| v["target_mok"].as_i64()).collect();
+        assert_eq!(
+            moks.into_iter().collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "가목·나목·다목(범위 전개 포함) 검출: {out:?}"
+        );
+        assert!(out.iter().any(|o| o["msg"].as_str().unwrap_or("").contains("가목")), "목 라벨 누락: {out:?}");
+        // `거목`(28자 표 15번째)은 단독 지정으로도 해석되어야 한다.
+        let single = json!({
+            "art": 20000, "para": 1, "item": 0, "ok": true, "mod": "PENALTY",
+            "refs": ["이 영 제2조제1항제1호거목"],
+            "ir": [{"mod": "PENALTY", "subj": "⟦R0⟧를 위반한 자"}],
+            "text": "이 영 제2조제1항제1호거목을 위반한 자는 과태료에 처한다."
+        });
+        std::fs::write(&sem_p, format!("{single}\n") + &rows[..4].iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        let (out, _st) = law_targets(&sem_p, &json!("000003"), &json!("시험령")).unwrap();
+        assert_eq!(
+            out.iter().filter_map(|v| v["target_mok"].as_i64()).collect::<Vec<_>>(),
+            vec![15],
+            "거목(15) 누락: {out:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

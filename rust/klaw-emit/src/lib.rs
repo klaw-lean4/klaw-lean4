@@ -330,6 +330,9 @@ fn art_lit(a: &V) -> R<String> {
         }
         let pno = p.at("no")?;
         for i in p.at("items")?.as_list()? {
+            if deleted(i) {
+                continue;
+            }
             its.push((pno, i.at("no")?));
         }
     }
@@ -355,12 +358,18 @@ fn art_lit(a: &V) -> R<String> {
         }
         let pno = p.at("no")?;
         for i in p.at("items")?.as_list()? {
+            if deleted(i) {
+                continue;
+            }
             let ino = i.at("no")?;
             if !ino.truthy() {
                 continue;
             }
             if let Some(subs) = i.get("subs") {
                 for sb in subs.as_list()? {
+                    if deleted(sb) {
+                        continue;
+                    }
                     let sno = sb.at("no")?;
                     if sno.truthy() {
                         mks.push((pno, ino, sno));
@@ -539,7 +548,7 @@ fn ref_chunk(l: &V, rs: &[Ref], fs: &[V]) -> R<String> {
             "deletedArticle" => Some(format!("{d}.has {a} = true ∧ {d}.live {a} = false", d = d_, a = g("dst_art")?)),
             "danglingPara" => Some(format!("{d}.has {a} = true ∧ {d}.hasPara {a} {p} = false", d = d_, a = g("dst_art")?, p = g("dst_para")?)),
             "deletedPara" => Some(format!("{d}.hasPara {a} {p} = true ∧ {d}.livePara {a} {p} = false", d = d_, a = g("dst_art")?, p = g("dst_para")?)),
-            "danglingItem" => {
+            "danglingItem" | "deletedItem" => {
                 if t("dst_para")? {
                     Some(format!(
                         "{d}.livePara {a} {p} = true ∧ {d}.hasItem {a} {p} {i} = false",
@@ -552,7 +561,7 @@ fn ref_chunk(l: &V, rs: &[Ref], fs: &[V]) -> R<String> {
                     Some(format!("{d}.has {a} = true ∧ {d}.hasItemAny {a} {i} = false", d = d_, a = g("dst_art")?, i = g("dst_item")?))
                 }
             }
-            "danglingMok" => {
+            "danglingMok" | "deletedMok" => {
                 if !t("dst_item")? {
                     if t("dst_para")? {
                         Some(format!(

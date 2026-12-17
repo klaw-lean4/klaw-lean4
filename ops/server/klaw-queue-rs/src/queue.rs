@@ -19,16 +19,16 @@ use crate::logtail::{
 use crate::scheduler::{
     compute_memory_high, cpu_lease, estimate, evaluate_psi, fits_budget, floor_mem,
     is_exclusive_name, is_heavy_cmd, is_heavy_name, job_key, lease, next_slots_gradient,
-    parse_size, plan, safe_or_soft_overcommit, share, start_mem, GrantState, HistEntry, Job, Lane,
-    RunInfo, BLOCK_SEC, G, GRANT_SEC, KEEP_FREE, MIN_CPU, MIN_SAMPLES, RAISE_SEC, SLOT_SEC,
-    SLOT_START,
+    parse_size, plan, safe_or_soft_overcommit, sanitize_slots_state, share, start_mem,
+    ticket_rank, GrantState, HistEntry, Job, Lane, RunInfo, AGE_SEC_MAX, AGE_SEC_MIN, BLOCK_SEC,
+    G, GRANT_SEC, KEEP_FREE, M, MIN_CPU, MIN_SAMPLES, RAISE_SEC, SLOT_SEC,
 };
 use crate::sysfs::{
-    self, cgroup_set_freeze, cgroup_usage, clear_cloexec, cpu_count, current_pid, current_uid,
-    current_user, flock_blocking, meminfo, now_nanos, now_secs, page_size_bytes, proc_alive,
-    read_disk, read_loadavg, read_mem_telemetry, read_psi, read_vmstat_pswpin, received_signal,
-    set_cpu_io_weight, set_memory_high, systemctl_set_property, try_flock, user_systemd_available,
-    InotifyWatcher, LOCK_EX, LOCK_SH,
+    self, cgroup_set_freeze, cgroup_try_reclaim, cgroup_usage, clear_cloexec, cpu_count,
+    current_pid, current_uid, current_user, flock_blocking, meminfo, now_nanos, now_secs,
+    page_size_bytes, proc_alive, read_disk, read_loadavg, read_mem_telemetry, read_psi,
+    read_vmstat_pswpin, received_signal, set_cpu_io_weight, set_memory_high,
+    systemctl_set_property, try_flock, user_systemd_available, InotifyWatcher, LOCK_EX, LOCK_SH,
 };
 
 pub const SLICE: &str = "klawqueue.slice";
@@ -172,6 +172,7 @@ pub struct Queue {
     pub cap_cpu: f64,
     pub dynamic: bool,
     pub cap_mem: u64,
+    pub max_jobs: Option<usize>,
 }
 
 impl Queue {
@@ -184,18 +185,55 @@ impl Queue {
         if lock.is_empty() {
             return Err("klaw-queue: 잠금 파일이 정해지지 않음 (QUEUE_LOCK 또는 KLAW_BUILD_LOCK)".into());
         }
-        let age = conf
-            .get("QUEUE_AGE_SEC")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(3600);
-        let cap_cpu = conf
-            .get("QUEUE_CPUS")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or_else(cpu_count);
+        let age = match conf.get("QUEUE_AGE_SEC").map(|s| s.trim()) {
+            Some(s) if !s.is_empty() => {
+                let v: i64 = s
+                    .parse()
+                    .map_err(|_| format!("klaw-queue: 잘못된 QUEUE_AGE_SEC 값: {}", s))?;
+                if !(AGE_SEC_MIN..=AGE_SEC_MAX).contains(&v) {
+                    return Err(format!(
+                        "klaw-queue: QUEUE_AGE_SEC 은 {}..={} 범위여야 함: {}",
+                        AGE_SEC_MIN, AGE_SEC_MAX, s
+                    ));
+                }
+                v
+            }
+            _ => 3600,
+        };
+        let cap_cpu = match conf.get("QUEUE_CPUS").map(|s| s.trim()) {
+            Some(s) if !s.is_empty() => {
+                let v: f64 = s
+                    .parse()
+                    .map_err(|_| format!("klaw-queue: 잘못된 QUEUE_CPUS 값: {}", s))?;
+                if !v.is_finite() || v <= 0.0 {
+                    return Err(format!("klaw-queue: QUEUE_CPUS 는 0보다 커야 함: {}", s));
+                }
+                v
+            }
+            _ => cpu_count(),
+        };
+        let max_jobs = match conf.get("QUEUE_MAX_JOBS").map(|s| s.trim()) {
+            Some(s) if !s.is_empty() => {
+                let v: usize = s
+                    .parse()
+                    .map_err(|_| format!("klaw-queue: 잘못된 QUEUE_MAX_JOBS 값: {}", s))?;
+                Some(v)
+            }
+            _ => None,
+        };
         let dynamic = conf.get("QUEUE_DYNAMIC").map(|s| s != "0").unwrap_or(true);
         let default_budget = ((meminfo("MemTotal") as f64) * 0.78 / (G as f64)) as u64;
-        let cap_mem = match conf.get("QUEUE_BUDGET_MEM") {
-            Some(s) if !s.is_empty() => parse_size(s)?,
+        let cap_mem = match conf.get("QUEUE_BUDGET_MEM").map(|s| s.trim()) {
+            Some(s) if !s.is_empty() => {
+                let v = parse_size(s)?;
+                if v == 0 {
+                    return Err(format!(
+                        "klaw-queue: QUEUE_BUDGET_MEM 은 0보다 커야 함: {}",
+                        s
+                    ));
+                }
+                v
+            }
             _ => default_budget.max(1) * G,
         };
         let key_ttl = conf
@@ -216,6 +254,7 @@ impl Queue {
             cap_cpu,
             dynamic,
             cap_mem,
+            max_jobs,
         })
     }
 
@@ -345,9 +384,7 @@ impl Queue {
                     ("heavy", Value::Bool(true)),
                 ])
             };
-            let waited = (now - (ns as f64 / 1e9)).max(0.0);
-            let cls = prio - (waited / (3.0 * self.age as f64)) as i64;
-            let rank_primary = prio * self.age - ((now as i64) - (ns / 1_000_000_000) as i64);
+            let (cls, rank_primary) = ticket_rank(prio, self.age, now, ns);
             if let Some(m) = t.as_obj_mut() {
                 m.insert("id".into(), Value::Str(fname.into()));
                 m.insert("prio".into(), Value::Int(prio));
@@ -372,11 +409,12 @@ impl Queue {
         if !ts.iter().any(|t| t.get("id").and_then(|x| x.as_str()) == Some(name)) {
             let mut copy = me.clone();
             let prio = me.get("prio").and_then(|x| x.as_i64()).unwrap_or(5);
+            let (cls, rank_primary) = ticket_rank(prio, self.age, now_secs(), ns);
             if let Some(m) = copy.as_obj_mut() {
                 m.insert("id".into(), Value::Str(name.into()));
                 m.insert("ns".into(), Value::Str(ns.to_string()));
-                m.insert("cls".into(), Value::Int(prio));
-                m.insert("rank0".into(), Value::Int(prio * self.age));
+                m.insert("cls".into(), Value::Int(cls));
+                m.insert("rank0".into(), Value::Int(rank_primary));
             }
             ts.push(copy);
         }
@@ -557,10 +595,8 @@ impl Queue {
 
     pub fn slots(&self, running: Option<usize>, waiting: usize) -> (usize, bool, usize) {
         let top = self
-            .conf
-            .get("QUEUE_MAX_JOBS")
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(self.cap_cpu.max(1.0) as usize);
+            .max_jobs
+            .unwrap_or_else(|| self.cap_cpu.max(1.0) as usize);
         let f = PathBuf::from(format!("{}.slots", self.lock));
         let st = fs::read_to_string(&f)
             .ok()
@@ -570,33 +606,35 @@ impl Queue {
             .and_then(|v| v.get("fixed"))
             .and_then(|x| x.as_u64())
         {
-            return (fixed as usize, false, top);
+            let lim = if self.max_jobs.is_some() {
+                (fixed as usize).min(top)
+            } else {
+                fixed as usize
+            };
+            return (lim, false, top);
+        }
+        if top == 0 {
+            return (0, self.dynamic, 0);
         }
         if !self.dynamic {
             return (1_000_000, false, top);
         }
-        let mut n = st
-            .as_ref()
-            .and_then(|v| v.get("n"))
-            .and_then(|x| x.as_u64())
-            .map(|x| x as usize)
-            .unwrap_or_else(|| SLOT_START.min(top).max(1));
-        let at = st
-            .as_ref()
-            .and_then(|v| v.get("at"))
-            .and_then(|x| x.as_f64())
-            .unwrap_or(0.0);
-        let prev_psi = st
-            .as_ref()
-            .and_then(|v| v.get("prev_psi"))
-            .and_then(|x| x.as_f64())
-            .unwrap_or(0.0);
-        let prev_pswpin = st
-            .as_ref()
-            .and_then(|v| v.get("prev_pswpin"))
-            .and_then(|x| x.as_u64())
-            .unwrap_or(0);
         let now = now_secs();
+        let (mut n, at, prev_psi, prev_pswpin, _) = sanitize_slots_state(
+            st.as_ref()
+                .and_then(|v| v.get("n"))
+                .and_then(|x| x.as_u64())
+                .map(|x| x as usize),
+            st.as_ref().and_then(|v| v.get("at")).and_then(|x| x.as_f64()),
+            st.as_ref()
+                .and_then(|v| v.get("prev_psi"))
+                .and_then(|x| x.as_f64()),
+            st.as_ref()
+                .and_then(|v| v.get("prev_pswpin"))
+                .and_then(|x| x.as_u64()),
+            now,
+            top,
+        );
         if let Some(run_n) = running {
             if now - at >= SLOT_SEC {
                 let psi = read_psi();
@@ -659,9 +697,10 @@ impl Queue {
         let contended = self.pause.exists() || has_elastic || has_bypass || !self.tickets().is_empty();
 
         let start = info.get("start").and_then(|x| x.as_f64()).unwrap_or(now_secs());
+        let elapsed = (now_secs() - start).max(0.0);
         let start_mem_v = info.get("start_mem").and_then(|x| x.as_u64()).unwrap_or(0);
         let known = info.get("known").and_then(|x| x.as_bool()).unwrap_or(false);
-        let fl = floor_mem(start_mem_v, known, (now_secs() - start).max(0.0));
+        let fl = floor_mem(start_mem_v, known, elapsed);
         if let Some(m) = info.as_obj_mut() {
             m.insert("floor".into(), Value::Int(fl as i64));
         }
@@ -672,7 +711,8 @@ impl Queue {
         let psi = read_psi();
         let mem = read_mem_telemetry();
         let eff = evaluate_psi(&psi, &mem, 0.0);
-        let (new_res, new_claim, want) = lease(&me_ri, &others, contended, self.cap_mem, &eff);
+        let (new_res, new_claim, want) =
+            lease(&me_ri, &others, contended, self.cap_mem, &eff, elapsed);
         let start_cpu = info.get("start_cpu").and_then(|x| x.as_f64()).unwrap_or(1.0);
         let rate = info.get("rate").and_then(|x| x.as_f64());
         let new_cpu = cpu_lease(start_cpu, rate, contended);
@@ -1176,10 +1216,43 @@ impl Drop for PreemptGuard {
     }
 }
 
+/// 바이패스 선점 대상 선정과 부족분 추적.
+/// `cgroup.freeze` 만으로 익명 메모리가 회수되지 않으므로, 후보의 `used`/`res_mem` 을 가상 회수량으로 차감하지 않고
+/// 선점·회수 시도 뒤 실제 가용 메모리(`read_avail`)를 다시 읽어 남은 부족분을 계산한다 (#690).
+fn select_preempt_targets<M, F>(
+    candidates: &[RunInfo],
+    target_avail: u64,
+    mut read_avail: M,
+    mut freeze_and_reclaim: F,
+) -> (Vec<(u32, String)>, u64)
+where
+    M: FnMut() -> u64,
+    F: FnMut(&RunInfo, &str, u64) -> bool,
+{
+    let mut frozen = Vec::new();
+    let mut avail = read_avail();
+    if avail >= target_avail {
+        return (frozen, 0);
+    }
+    let mut deficit = target_avail.saturating_sub(avail);
+    for c in candidates {
+        if deficit == 0 {
+            break;
+        }
+        let scope = format!("klaw-queue-{}.scope", c.pid);
+        if freeze_and_reclaim(c, &scope, deficit) {
+            frozen.push((c.pid, scope));
+            avail = read_avail();
+            deficit = target_avail.saturating_sub(avail);
+        }
+    }
+    (frozen, deficit)
+}
+
 fn preempt_for_bypass(q: &Queue, need_mem: u64) -> PreemptGuard {
     let mut guard = PreemptGuard::none();
-    let avail = meminfo("MemAvailable");
-    if avail >= need_mem.saturating_add(KEEP_FREE) {
+    let target_avail = need_mem.saturating_add(KEEP_FREE);
+    if meminfo("MemAvailable") >= target_avail {
         return guard;
     }
     let me_user = current_user();
@@ -1194,21 +1267,30 @@ fn preempt_for_bypass(q: &Queue, need_mem: u64) -> PreemptGuard {
     };
     // Background 먼저, 그다음 prio가 낮은(숫자 큰) 순으로 선점
     candidates.sort_by(|a, b| b.lane.cmp(&a.lane).then_with(|| b.prio.cmp(&a.prio)));
-    let mut deficit = need_mem.saturating_add(KEEP_FREE).saturating_sub(avail);
-    for c in candidates {
-        if deficit == 0 {
-            break;
-        }
-        let scope = format!("klaw-queue-{}.scope", c.pid);
-        if cgroup_set_freeze(c.pid, &scope, true) {
+    let (frozen, remaining_deficit) = select_preempt_targets(
+        &candidates,
+        target_avail,
+        || meminfo("MemAvailable"),
+        |c, scope, deficit| {
+            if !cgroup_set_freeze(c.pid, scope, true) {
+                return false;
+            }
+            // 커널 cgroup v2 memory.reclaim 이 가능하면 파일 캐시 등 회수 가능 메모리를 먼저 회수 시도한다.
+            let _ = cgroup_try_reclaim(c.pid, scope, deficit);
             eprintln!(
                 "klaw-queue: [BYPASS] 메모리 확보를 위해 저우선순위 작업(pid {}, 레인 {})을 일시 선점함",
                 c.pid,
                 c.lane.as_str()
             );
-            guard.frozen.push((c.pid, scope));
-            deficit = deficit.saturating_sub(c.used.max(c.res_mem));
-        }
+            true
+        },
+    );
+    guard.frozen = frozen;
+    if remaining_deficit > 0 {
+        eprintln!(
+            "klaw-queue: [BYPASS] 경고: 선점 후에도 가용 메모리가 약 {}M 부족함 (cgroup.freeze 는 익명 메모리를 회수하지 않음)",
+            remaining_deficit.div_ceil(M)
+        );
     }
     guard
 }
@@ -1712,7 +1794,7 @@ pub fn acquire(q: &Queue, me: &Value, wait: bool, key_ttl: f64) -> AcquireResult
                             });
 
                         let (slot_n, _, _) = q.slots(Some(run.len()), waiting.len());
-                        let room = run.is_empty() || run.len() < slot_n;
+                        let room = slot_n > 0 && (run.is_empty() || run.len() < slot_n);
 
                         let run_ri: Vec<RunInfo> = run.iter().map(val_to_runinfo).collect();
                         let mut sim_ri = run_ri.clone();
@@ -2622,6 +2704,164 @@ mod tests {
         let entries = h.get("true").cloned().unwrap_or_default();
         assert_eq!(entries.len(), 1);
         assert!(!entries[0].measured, "measured=false 기록은 예측 표본과 구분되어야 함 (#658)");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn queue_new_rejects_invalid_age_budget_and_max_jobs() {
+        let base = std::env::temp_dir().join(format!("klaw_q_cfg_{}", std::process::id()));
+        let lock = base.join("queue.lock").to_string_lossy().into_owned();
+        let make = |k: &str, v: &str| {
+            let mut c = BTreeMap::new();
+            c.insert("QUEUE_LOCK".into(), lock.clone());
+            c.insert(k.into(), v.into());
+            Queue::new(c)
+        };
+        assert!(make("QUEUE_AGE_SEC", "0").is_err());
+        assert!(make("QUEUE_AGE_SEC", "-60").is_err());
+        assert!(make("QUEUE_AGE_SEC", "99999999999").is_err());
+        assert!(make("QUEUE_AGE_SEC", "abc").is_err());
+        assert!(make("QUEUE_AGE_SEC", "3600").is_ok());
+
+        assert!(make("QUEUE_BUDGET_MEM", "0").is_err());
+        assert!(make("QUEUE_BUDGET_MEM", "1e30").is_err());
+        assert!(make("QUEUE_BUDGET_MEM", "5i").is_err());
+        assert!(make("QUEUE_BUDGET_MEM", "2G").is_ok());
+
+        assert!(make("QUEUE_MAX_JOBS", "-1").is_err());
+        assert!(make("QUEUE_MAX_JOBS", "abc").is_err());
+        assert_eq!(make("QUEUE_MAX_JOBS", "0").unwrap().max_jobs, Some(0));
+    }
+
+    #[test]
+    fn select_preempt_targets_tracks_actual_avail_not_frozen_res() {
+        let make_cand = |pid: u32, used: u64, res: u64| RunInfo {
+            id: format!("c{}", pid),
+            pid,
+            start: 0.0,
+            mem: res,
+            res_mem: res,
+            res_cpu: 1.0,
+            used,
+            claim: Some(res),
+            min_mem: None,
+            start_mem: res,
+            start_cpu: 1.0,
+            known: true,
+            ask: 0,
+            cpu_limit: None,
+            rate: None,
+            growth_rate: 0.0,
+            high_throttled: false,
+            lane: Lane::Background,
+            prio: 10,
+            heavy: false,
+            serial_on_heavy: false,
+            exclusive: false,
+        };
+        let cands = vec![make_cand(101, 20 * G, 20 * G), make_cand(102, 20 * G, 20 * G)];
+
+        // 1) freeze 후에도 실제 가용 메모리가 늘지 않으면(익명 메모리 미회수) 첫 후보에서 멈추지 않고 다음 후보까지 선점하며 부족분을 그대로 보고한다 (#690).
+        let (frozen1, rem1) = select_preempt_targets(&cands, 12 * G, || 4 * G, |_, _, _| true);
+        assert_eq!(frozen1.len(), 2);
+        assert_eq!(rem1, 8 * G);
+
+        // 2) 첫 후보의 회수로 실제 가용 메모리가 목표에 도달하면 두 번째 후보는 건드리지 않는다.
+        let avail_now = std::cell::Cell::new(4 * G);
+        let (frozen2, rem2) = select_preempt_targets(
+            &cands,
+            12 * G,
+            || avail_now.get(),
+            |c, _, _| {
+                if c.pid == 101 {
+                    avail_now.set(14 * G);
+                }
+                true
+            },
+        );
+        assert_eq!(frozen2.len(), 1);
+        assert_eq!(frozen2[0].0, 101);
+        assert_eq!(rem2, 0);
+    }
+
+    #[test]
+    fn slots_enforces_zero_top_and_recovers_from_future_at() {
+        let base = std::env::temp_dir().join(format!("klaw_q_slots_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let lock = base.join("queue.lock").to_string_lossy().into_owned();
+
+        // 1) QUEUE_MAX_JOBS=0 은 슬롯 상한 0 을 그대로 준수한다.
+        let mut conf0 = BTreeMap::new();
+        conf0.insert("QUEUE_LOCK".into(), lock.clone());
+        conf0.insert("QUEUE_MAX_JOBS".into(), "0".into());
+        let q0 = Queue::new(conf0).unwrap();
+        q0.setup();
+        assert_eq!(q0.slots(Some(0), 2), (0, true, 0));
+
+        // 2) .slots 의 at 이 미래 시각으로 오염돼 있으면 즉시 재계산·갱신해 동결에서 복구한다 (#690).
+        let mut conf = BTreeMap::new();
+        conf.insert("QUEUE_LOCK".into(), lock.clone());
+        conf.insert("QUEUE_MAX_JOBS".into(), "4".into());
+        let q = Queue::new(conf).unwrap();
+        q.setup();
+        let future_at = now_secs() + 86_400.0;
+        q.put_slots(&obj(vec![
+            ("n", Value::Int(1)),
+            ("at", Value::Num(future_at)),
+            ("prev_psi", Value::Num(0.0)),
+            ("prev_pswpin", Value::Int(0)),
+        ]));
+        let (n, _, top) = q.slots(Some(0), 0);
+        assert_eq!(top, 4);
+        assert!((1..=4).contains(&n));
+        let updated = fs::read_to_string(format!("{}.slots", lock)).unwrap();
+        let parsed = json::parse(&updated).unwrap();
+        let new_at = parsed.get("at").and_then(|x| x.as_f64()).unwrap();
+        assert!(
+            new_at <= now_secs() + 1.0 && new_at < future_at,
+            "미래 at 이 현재 시각으로 복구되지 않음: new_at={}, future_at={}",
+            new_at,
+            future_at
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lease_of_releases_unknown_start_mem_after_warm_sec() {
+        let base = std::env::temp_dir().join(format!("klaw_q_lease_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mut conf = BTreeMap::new();
+        conf.insert(
+            "QUEUE_LOCK".into(),
+            base.join("queue.lock").to_string_lossy().into_owned(),
+        );
+        conf.insert("QUEUE_BUDGET_MEM".into(), "36G".into());
+        let q = Queue::new(conf).unwrap();
+        q.setup();
+        // pause 파일로 contended=true 상황을 만들어 lease 회수가 발동되게 한다.
+        fs::write(&q.pause, "test\n").unwrap();
+        let mut info = obj(vec![
+            ("id", Value::Str("j1".into())),
+            ("pid", Value::Int(current_pid() as i64)),
+            ("start", Value::Num(now_secs() - 120.0)),
+            ("mem", Value::Int((16 * G) as i64)),
+            ("res_mem", Value::Int((8 * G) as i64)),
+            ("start_mem", Value::Int((8 * G) as i64)),
+            ("claim", Value::Int((16 * G) as i64)),
+            ("used", Value::Int((512 * M) as i64)),
+            ("known", Value::Bool(false)),
+            ("start_cpu", Value::Num(2.0)),
+            ("res_cpu", Value::Num(2.0)),
+        ]);
+        q.lease_of(&mut info, 0.0, false);
+        assert_eq!(info.get("floor").and_then(|x| x.as_u64()), Some(0));
+        let new_res = info.get("res_mem").and_then(|x| x.as_u64()).unwrap();
+        assert!(
+            new_res < 4 * G,
+            "WARM_SEC 경과 후 미지 작업의 res_mem({}) 이 start_mem(8G) 아래로 줄어야 함 (#690)",
+            new_res
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }

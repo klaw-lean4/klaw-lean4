@@ -19,6 +19,8 @@ pub struct Rx {
     pub fault: PyRe,
     pub fault_prev_ok: PyRe,
     pub deleg: PyRe,
+    pub deleg_tok: PyRe,
+    pub deleg_notice: PyRe,
     // quantities
     pub ratio: PyRe,
     pub qty: PyRe,
@@ -62,6 +64,7 @@ pub struct Rx {
     pub def_inline_scope: PyRe,
     pub label_subj: PyRe,
     pub basis_ref: PyRe,
+    pub rel_basis_ref: PyRe,
     pub term_word: PyRe,
     pub def_qt: PyRe,
     pub def_body_strip: PyRe,
@@ -87,7 +90,10 @@ pub fn rx() -> &'static Rx {
         exc_tail: PyRe::new(r"(?:(?:은|는|을|를)?\s*(?:제외하고는|제외하고|제외하며|제외한다|제외한)|(?:하지|되지)?\s*(?:아니하고는|않고는|아니하고서는|아니면)|(?:외에는|외에도|외에))$"),
         fault: PyRe::new(r"(?<![가-힣0-9])(당사자\s*쌍방|쌍방|채권자|채무자)의\s*(?:귀)?책임\s*(?:이\s*)?(있는|없는)\s*사유(?:로\s*인하여|로)?\s*"),
         fault_prev_ok: PyRe::new(r"(?:[가이은는을를에도]|에서|으로|로|에게|하여|하고|하거나|하면|되어|된|한|,)$"),
-        deleg: PyRe::new(r"(?<![가-힣0-9])(대통령령|총리령|(?:[가-힣]{2,15})?부령)[ \t]*(?:으로|이|에서|에)[ \t]*정하는"),
+        // 병렬·선택 위임, 별표/별지 위임, 행정규칙 위임을 함께 본다 (#579, #587).
+        deleg: PyRe::new(r"(?<![가-힣0-9])((?:대통령령|총리령|[가-힣]*부령|고시|훈령|예규|지침)(?:[ \t]*(?:또는|및|이나|나|와|과|,|ㆍ|·)[ \t]*(?:대통령령|총리령|[가-힣]*부령|고시|훈령|예규|지침))*)(?:[ \t]*(?:별표[ \t]*\d+(?:[ \t]*의[ \t]*\d+)?|별지[ \t]*제[ \t]*\d+[ \t]*호(?:[ \t]*의[ \t]*\d+)?[ \t]*서식))?[ \t]*(?:으로|로|이|가|에서|에)[ \t]*정하는"),
+        deleg_tok: PyRe::new(r"대통령령|총리령|[가-힣]*부령|고시|훈령|예규|지침"),
+        deleg_notice: PyRe::new(r"(?:장관|처장|청장|위원장|위원회|원장|총장|도지사|시장|군수|구청장)(?:이|가)?[ \t]*정하여[ \t]*고시하는"),
         ratio: PyRe::new(r"(\d+)\s*분의\s*(\d+)\s*(이상|이하|미만|초과)?"),
         qty: PyRe::new(concat!(r"(\d+(?:,\d{3})*(?:\.\d+)?)", r"\s*(년|개월|월|주|일|시간|분|억\s*원|천만\s*원|백만\s*원|만\s*원|천\s*원|원|명|퍼센트|%)", r"\s*(이내|이상|이하|미만|초과|까지|전까지)?")),
         ratio2: PyRe::new(r"(\d+)\s*⁄\s*(\d+)\s*(이상|이하|미만|초과)?"),
@@ -145,11 +151,12 @@ pub fn rx() -> &'static Rx {
         def_inline_scope: PyRe::anchored(r"^\s*(?:\d+\.\s*)?(?:이|같은)\s*(법|영|규칙|조례|조|항|장|절)에서"),
         label_subj: PyRe::anchored(r"^(제\d+조(?:의\d+)?제\d+호)에따른(?:자|것|사람)$"),
         basis_ref: PyRe::anchored(r"^(?:「|법\s*제|영\s*제|같은\s?법)"),
+        rel_basis_ref: PyRe::anchored(r"^(?:「|(?:같은\s*)?(?:법|영|시행령|규칙|시행규칙|조례)\s*제|같은\s?(?:법|영|시행령|규칙|시행규칙|조례))"),
         term_word: PyRe::new(r"용어|정의|뜻"),
         def_qt: PyRe::anchored(r#"^\s*(?:\d+\.\s*)?(?:(?:이|같은)\s*(?:법|영|규칙|조례|편|장|절|관|조|항)(?:\s*(?:및|과|와)\s*(?:이|같은)?\s*(?:법|영|규칙|조례|편|장|절|관|조|항))?\s*에서\s*(?:사용하는\s*)?)?["“]([^"”]{1,60})["”]"#),
         def_body_strip: PyRe::new(r#"[\s"'“”]"#),
         def_multi: PyRe::new(r#"["“][^"”]{1,60}["”]\s*(?:\([^)]*\)\s*)?(?:이)?(?:란|라\s*함은)"#),
-        def_recite: PyRe::full(concat!(r"(?:「[^」]{1,80}」)?(?:같은법|이법|법|이영|영|이규칙|규칙)?(?:제\d+조(?:의\d+)?(?:제\d+항)?(?:제\d+호(?:의\d+)?)?(?:[가-하]목)?)+", r"(?:에따른|에서정한|에서정하는|의)(?P<t>.+)")),
+        def_recite: PyRe::full(concat!(r"(?:「[^」]{1,80}」)?(?:같은법|이법|법|이영|영|이규칙|규칙)?(?:제\d+조(?:의\d+)?(?:제\d+항)?(?:제\d+호(?:의\d+)?)?(?:[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]목)?)+", r"(?:에따른|에서정한|에서정하는|의)(?P<t>.+)")),
         next_items: PyRe::new(r"다음\s?각\s?(?:호|목)"),
         qqual_num: PyRe::new(r"\d[\d,.]*\s*[가-힣%]{0,2}"),
         qsubj_word: PyRe::new(r"위원|임기|정원|의장"),
@@ -277,13 +284,21 @@ pub fn deleg_atoms(args: &[&str], refs: &[&str]) -> Vec<String> {
     let mut out = vec![];
     for a in args {
         let t = unref(a, refs);
-        if !t.contains("정하는") {
-            continue; // 빠른 거르기: 식이 맞으려면 "정하는" 이 있어야 한다
+        if !t.contains("정하는") && !t.contains("고시하는") {
+            continue; // 빠른 거르기: 식이 맞으려면 "정하는" 또는 "고시하는" 이 있어야 한다 (#579)
         }
-        for m in rx().deleg.captures_all(&t) {
-            let g = m.get(1).unwrap().as_str();
-            let k = if g.ends_with("부령") { "부령" } else { g };
-            out.push(format!("위임:{k}"));
+        if t.contains("정하는") {
+            for m in rx().deleg.captures_all(&t) {
+                let chain = m.get(1).unwrap().as_str();
+                for tm in rx().deleg_tok.captures_all(chain) {
+                    let g = tm.get(0).unwrap().as_str();
+                    let k = if g.ends_with("부령") { "부령" } else { g };
+                    out.push(format!("위임:{k}"));
+                }
+            }
+        }
+        if t.contains("고시하는") && rx().deleg_notice.is_match(&t) {
+            out.push("위임:고시".to_string());
         }
     }
     sorted_set(out)

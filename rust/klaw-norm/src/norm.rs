@@ -136,9 +136,14 @@ fn rel_prefix_matches_dst(prefix: &str, dst_norm: &str) -> bool {
     }
 }
 
+/// 법령명 비교용 정규화: 공백 제거 + 가운뎃점(`ㆍ`/`・`) → `·` 통일 (#633).
+fn norm_law_key(s: &str) -> String {
+    strip_all_ws(s).replace(['ㆍ', '・'], "·")
+}
+
 pub fn ref_points_to(refs: &[String], art: i128, dst_law_name: &str, same_law: bool) -> bool {
     let r = rx();
-    let dst_norm = strip_all_ws(dst_law_name);
+    let dst_norm = norm_law_key(dst_law_name);
     for t in refs {
         let t = py_strip(t);
         if same_law {
@@ -146,7 +151,7 @@ pub fn ref_points_to(refs: &[String], art: i128, dst_law_name: &str, same_law: b
                 continue;
             }
         } else if let Some(lm) = r.lawname.captures(t) {
-            if strip_all_ws(&lm[1]) != dst_norm {
+            if norm_law_key(&lm[1]) != dst_norm {
                 continue;
             }
         } else if let Some(rm) = r.rel_law_je.captures(t) {
@@ -165,12 +170,12 @@ pub fn ref_points_to(refs: &[String], art: i128, dst_law_name: &str, same_law: b
 
 pub fn cited_parent_arts(refs: &[String], law_name: &str) -> HashSet<i128> {
     let r = rx();
-    let name = strip_all_ws(law_name);
+    let name = norm_law_key(law_name);
     let mut out = HashSet::new();
     for t in refs {
         let t = py_strip(t);
         if let Some(lm) = r.lawname.captures(t) {
-            if strip_all_ws(&lm[1]) != name {
+            if norm_law_key(&lm[1]) != name {
                 continue;
             }
         } else if let Some(rm) = r.rel_law_je.captures(t) {
@@ -374,6 +379,8 @@ fn deleg_level(k: &str) -> Option<i128> {
     match k {
         "대통령령" => Some(2),
         "총리령" | "부령" => Some(3),
+        "고시" | "훈령" | "예규" | "지침" => Some(4),
+        "조례" => Some(5),
         _ => None,
     }
 }
@@ -957,6 +964,37 @@ mod tests {
     }
 
     #[test]
+    fn deleg_level_resolves_admin_rules_and_ordinance_579() {
+        for (tag, lv) in [
+            ("위임:고시", 4i128),
+            ("위임:훈령", 4),
+            ("위임:예규", 4),
+            ("위임:지침", 4),
+            ("위임:조례", 5),
+        ] {
+            let mut upper = mk_norm("OBL", &[], &[]);
+            upper.law = "\"L1\"".into();
+            upper.law_name = "환경시험법".into();
+            upper.level = 1;
+            upper.fam = "환경시험법".into();
+            upper.art = 5000;
+            upper.deleg = vec![tag.into()];
+
+            let mut lower = mk_norm("PROH", &[], &[]);
+            lower.law = "\"A1\"".into();
+            lower.law_name = "환경시험법 세부기준 고시".into();
+            lower.level = lv;
+            lower.fam = "환경시험법".into();
+            lower.art = 3000;
+            lower.art_refs = vec!["법 제5조".into()];
+            lower.refs = vec!["법 제5조".into()];
+
+            let r = resolved_detail(&upper, &lower).expect("상위법 위임에 따른 하위법령/행정규칙 해소");
+            assert!(matches!(r.kind, ResolvedKind::Deleg { .. }), "tag={tag}");
+        }
+    }
+
+    #[test]
     fn multi_deleg_matches_second_element_and_appends_matched_atom() {
         let mut parent = mk_norm("PERM", &[], &[]);
         parent.law = "\"L1\"".into();
@@ -1049,5 +1087,17 @@ mod tests {
 
         b.overrides = vec!["전항에도 불구하고".into()];
         assert_eq!(resolved_detail(&a, &b).map(|r| r.kind), Some(ResolvedKind::Override { spec_is_a: false }));
+    }
+
+    #[test]
+    fn law_name_middle_dot_variants_match_in_ref_points_to_and_cited_parent_arts() {
+        // #633: 법령명의 가운뎃점 변이(ㆍ U+318D vs · U+00B7)가 서로 일치해야 한다
+        let refs = vec!["「초ㆍ중등교육법」 제10조".to_string()];
+        assert!(ref_points_to(&refs, 10000, "초·중등교육법", false));
+        assert!(cited_parent_arts(&refs, "초·중등교육법").contains(&10000));
+
+        let refs2 = vec!["「초·중등교육법」 제12조".to_string()];
+        assert!(ref_points_to(&refs2, 12000, "초ㆍ중등교육법", false));
+        assert!(cited_parent_arts(&refs2, "초ㆍ중등교육법").contains(&12000));
     }
 }

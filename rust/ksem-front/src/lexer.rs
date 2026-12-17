@@ -36,7 +36,7 @@ static ART_CITATION_HEAD: LazyLock<Regex> = LazyLock::new(|| {
     re(r"^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s+(?:제\s*\d+\s*(?:항|호)|(?:및|또는|과|와|내지|부터|까지)(?:\s|$))")
 });
 static PARA_NO: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*[①-⑳㉑-㉟㊱-㊿]\s*"));
-static MOK_NO: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*[가-하]\.\s*"));
+static MOK_NO: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]\.\s*"));
 
 fn skip_spaces(s: &str) -> &str {
     s.trim_start_matches(is_space)
@@ -81,7 +81,9 @@ fn strip_article_head(s: &str) -> Option<&str> {
     }
     let (open, close) = match s.chars().next()? {
         '(' => ('(', ')'),
+        '（' => ('（', '）'),
         '[' => ('[', ']'),
+        '［' => ('［', '］'),
         _ => return None,
     };
     let line_end = s.find('\n').unwrap_or(s.len());
@@ -90,14 +92,15 @@ fn strip_article_head(s: &str) -> Option<&str> {
     Some(skip_spaces(&s[end..]))
 }
 
-/// 선두 소수·날짜를 호 번호로 절삭하지 않는다 (#581).
+/// 선두 소수·날짜를 호 번호로 절삭하지 않는다 (#581, #632).
 fn strip_item_no(s: &str) -> &str {
     let t = skip_spaces(s);
     let Some((no, mut rest)) = take_digits(t) else {
         return s;
     };
-    if let Some(branch) = rest.strip_prefix('의') {
-        let Some((_, after_branch)) = take_digits(branch) else {
+    let rest_sp = skip_spaces(rest);
+    if let Some(branch) = rest_sp.strip_prefix('의') {
+        let Some((_, after_branch)) = take_digits(skip_spaces(branch)) else {
             return s;
         };
         rest = after_branch;
@@ -361,10 +364,10 @@ pub fn clauses_long(sent: &str) -> Vec<String> {
 // ================================================================ 3. lex-ref
 static CITE_RX: LazyLock<Regex> = LazyLock::new(|| re(concat!(
     r"(?:「(?P<law>[^」]{1,80})」\s*|(?<![가-힣])(?P<rel>같은\s?법|이\s?법|같은\s?영|같은\s?규칙|이\s?영|이\s?규칙|이\s?조례|법|영|규칙)\s*)?",
-    r"(?P<arts>제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?(?:\s*[가나다라마바사아자차카타파하]목)?(?:\s*(?:본문|단서|각\s?호\s?외의\s?부분|전단|후단))?",
-    r"(?:(?:\s*(?:및|또는|·|,|부터|까지|ㆍ)\s*)?제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?(?:\s*[가나다라마바사아자차카타파하]목)?(?:\s*(?:본문|단서|각\s?호\s?외의\s?부분|전단|후단))?)*)",
-    r"|(?:제\d+항(?:\s*제\d+호(?:의\d+)?)?(?:\s*[가나다라마바사아자차카타파하]목)?|제\d+호(?:의\d+)?(?:\s*[가나다라마바사아자차카타파하]목)?|(?<![가-힣])[가나다라마바사아자차카타파하]목(?=[에의을를은는부까및또\s·,]|$))",
-    r"(?:\s*(?:본문|단서|전단|후단))?(?:\s*(?:및|또는|·|,|부터|까지)\s*(?:제\d+항|제\d+호(?:의\d+)?|[가나다라마바사아자차카타파하]목))*",
+    r"(?P<arts>제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?(?:\s*[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]목)?(?:\s*(?:본문|단서|각\s?호\s?외의\s?부분|전단|후단))?",
+    r"(?:(?:\s*(?:및|또는|·|,|부터|까지|ㆍ)\s*)?제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?(?:\s*[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]목)?(?:\s*(?:본문|단서|각\s?호\s?외의\s?부분|전단|후단))?)*)",
+    r"|(?:제\d+항(?:\s*제\d+호(?:의\d+)?)?(?:\s*[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]목)?|제\d+호(?:의\d+)?(?:\s*[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]목)?|(?<![가-힣])[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]목(?=[에의을를은는부까및또\s·,]|$))",
+    r"(?:\s*(?:본문|단서|전단|후단))?(?:\s*(?:및|또는|·|,|부터|까지)\s*(?:제\d+항|제\d+호(?:의\d+)?|[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]목))*",
     r"|「[^」]{1,80}」")));
 static ALIAS_RX: LazyLock<Regex> =
     LazyLock::new(|| re(r#"\(\s*이하\s*(?:이\s*(?:조|항|장|절)에서\s*)?"?([^"()]{1,30})"?\s*(?:이)?라\s*한다\s*\)"#));
@@ -651,6 +654,16 @@ mod clean_tests {
         // 번호 묶음을 벗긴 뒤에도 소수·날짜는 호 번호로 절삭하지 않는다.
         assert_eq!(clean("가. 1.5배의 금액을 부과한다.", false), "1.5배의 금액을 부과한다.");
         assert_eq!(clean("가. 2026. 1. 1.부터 시행한다.", false), "2026. 1. 1.부터 시행한다.");
+    }
+
+    #[test]
+    fn clean_handles_fullwidth_heading_and_spaced_item_branch_632() {
+        assert_eq!(
+            clean("제 1 조（목적（세부）） 신고를 하여야 한다.", true),
+            "신고를 하여야 한다."
+        );
+        assert_eq!(clean("2 의 1. 신고를 하여야 한다.", false), "신고를 하여야 한다.");
+        assert_eq!(clean("2의 3. 신고를 하여야 한다.", false), "신고를 하여야 한다.");
     }
 }
 
