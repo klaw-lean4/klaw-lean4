@@ -173,9 +173,10 @@ fn redact_bearer(input: &str) -> String {
 }
 
 fn is_kv_boundary(b: u8) -> bool {
+    // 명령줄 `--oc=...` 처럼 하이픈이 앞에 오는 표기도 키의 시작으로 본다.
     matches!(
         b,
-        b'?' | b'&' | b' ' | b'\t' | b'"' | b'\'' | b'(' | b';'
+        b'?' | b'&' | b' ' | b'\t' | b'"' | b'\'' | b'(' | b';' | b'-'
     )
 }
 
@@ -906,6 +907,8 @@ mod tests {
             ("\"OC\": \"json_secret_value\"", "json_secret_value"),
             ("{'oc':'single_quoted_secret'}", "single_quoted_secret"),
             ("prefix oc=mixedCaseSecret suffix", "mixedCaseSecret"),
+            ("run --oc=cli_flag_secret --x", "cli_flag_secret"),
+            ("oc=\"quoted_cli_secret\"", "quoted_cli_secret"),
         ];
         for (line, needle) in cases {
             let got = sanitize_log_line(line, 180);
