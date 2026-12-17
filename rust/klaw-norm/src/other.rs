@@ -359,9 +359,11 @@ fn negative_cycle_active(n: usize, edges: &[(usize, usize, i128)], active: &[boo
     Some(cyc)
 }
 
-pub fn check_dl_shard<W: Write>(path: &str, out: &mut W) -> u64 {
+/// (방출 행 수, 탐색 상한에 닿아 절단된 그룹 수). 상한 도달은 패닉이 아니라 절단으로 표시한다.
+pub fn check_dl_shard<W: Write>(path: &str, out: &mut W) -> (u64, u64) {
     let g = Grouped::open(path, Kind::Dl);
     let mut n_out = 0;
+    let mut n_truncated = 0u64;
     for gi in 0..g.groups.len() {
         let ds = g.read(gi);
         let mut ev: HashMap<String, usize> = HashMap::new();
@@ -414,9 +416,14 @@ pub fn check_dl_shard<W: Write>(path: &str, out: &mut W) -> u64 {
         let mut seen_active: HashSet<Vec<bool>> = HashSet::new();
         let mut seen_cycles: HashSet<Vec<usize>> = HashSet::new();
         let mut rounds = 0usize;
+        let mut truncated = false;
         while let Some(active) = stack.pop() {
             rounds += 1;
-            assert!(rounds <= 8192, "기한 순환 탐색이 너무 많다");
+            if rounds > 8192 {
+                // 전수 탐색 상한 도달: 찾은 순환까지만 내고 절단을 통계에 표시한다
+                truncated = true;
+                break;
+            }
             if !seen_active.insert(active.clone()) {
                 continue;
             }
@@ -438,7 +445,6 @@ pub fn check_dl_shard<W: Write>(path: &str, out: &mut W) -> u64 {
             if cyc.iter().all(|&k| edge_ext[k]) {
                 continue;
             }
-            assert!(emitted_rows.len() < 128, "기한 순환이 너무 많다");
             let lam: Vec<i128> = (0..edges.len()).map(|k| cyc.contains(&k) as i128).collect();
             let comb_zero = (0..n).all(|j| lin.iter().zip(&lam).map(|((a, _), l)| l * a[j]).sum::<i128>() == 0);
             let rhs: i128 = lin.iter().zip(&lam).map(|((_, b), l)| l * b).sum();
@@ -505,7 +511,14 @@ pub fn check_dl_shard<W: Write>(path: &str, out: &mut W) -> u64 {
                 .raw("lam", &arr(used.iter().map(|_| "1")))
                 .raw("constraints", &cons)
                 .end();
+            if emitted_rows.len() >= 128 {
+                truncated = true;
+                break;
+            }
             emitted_rows.push((sort_key, o));
+        }
+        if truncated {
+            n_truncated += 1;
         }
         emitted_rows.sort_by(|a, b| a.0.cmp(&b.0));
         for (_, o) in emitted_rows {
@@ -513,7 +526,7 @@ pub fn check_dl_shard<W: Write>(path: &str, out: &mut W) -> u64 {
             n_out += 1;
         }
     }
-    n_out
+    (n_out, n_truncated)
 }
 
 #[cfg(test)]
@@ -713,8 +726,8 @@ mod tests {
 
         let mut buf_fwd = Vec::new();
         let mut buf_rev = Vec::new();
-        assert_eq!(check_dl_shard(&p_fwd.to_string_lossy(), &mut buf_fwd), 2);
-        assert_eq!(check_dl_shard(&p_rev.to_string_lossy(), &mut buf_rev), 2);
+        assert_eq!(check_dl_shard(&p_fwd.to_string_lossy(), &mut buf_fwd), (2, 0));
+        assert_eq!(check_dl_shard(&p_rev.to_string_lossy(), &mut buf_rev), (2, 0));
         assert_eq!(String::from_utf8(buf_fwd).unwrap(), String::from_utf8(buf_rev).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -58,19 +58,80 @@ fn run(shards: &Path, out: &Path, extra: &[&str]) -> Output {
 }
 
 #[test]
-fn empty_and_partial_shards_fail() {
+fn empty_shards_fail_but_missing_kinds_are_zero_records() {
     let root = tmpdir("empty");
     let shards = root.join("shards");
     fs::create_dir_all(&shards).unwrap();
     let out = root.join("out");
     let r = run(&shards, &out, &[]);
-    assert!(!r.status.success(), "빈 샤드는 성공하면 안 된다");
+    assert!(!r.status.success(), "샤드가 전혀 없으면 성공하면 안 된다");
     assert!(!out.join("check_stats.json").exists());
-    // 한 종류만 있어도 실패
+    // 생산자는 레코드가 있는 종류만 파일을 만든다. dl 등이 없는 견본 입력은 정상 경로이며
+    // 부재 종류는 통계에 남는다.
     fs::write(shards.join("norm-00.jsonl"), "").unwrap();
     let r = run(&shards, &out, &[]);
-    assert!(!r.status.success(), "일부 종류만 있으면 성공하면 안 된다");
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let stats: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(out.join("check_stats.json")).unwrap()).unwrap();
+    assert_eq!(stats["missing_shard_kinds"], serde_json::json!(["qty", "def", "dl"]));
+    assert_eq!(stats["farkas_conflicts"], 0);
+    assert!(out.join("farkas_conflicts.jsonl").exists());
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn overlapping_out_rejected_before_creation() {
+    let root = tmpdir("overlap");
+    let shards = root.join("shards");
+    write_shards(&shards, &[]);
+    // 입력 안의 새 하위 경로: 거부되면서 빈 디렉터리가 남으면 안 된다
+    let inside = shards.join("sub");
+    let r = run(&shards, &inside, &[]);
+    assert!(!r.status.success());
+    assert!(!inside.exists(), "거부 뒤 입력 안에 디렉터리가 남았다");
+    // 입력을 품는 상위 경로도 거부
+    let r = run(&shards, &root, &[]);
+    assert!(!r.status.success());
+    // 같은 경로도 거부
+    let r = run(&shards, &shards, &[]);
+    assert!(!r.status.success());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn probe_broken_input_exit2_and_closed_pipe_ok() {
+    use std::io::Write;
+    use std::process::Stdio;
+    for sub in ["probe-qty", "probe-ratio"] {
+        let mut child = Command::new(bin())
+            .arg(sub)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"not json\n").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{sub} 깨진 입력은 종료 코드 2");
+    }
+    // 닫힌 파이프: 읽는 쪽을 닫고 출력을 많이 만들면 패닉 없이 0 으로 끝난다
+    let mut child = Command::new(bin())
+        .arg("probe-qty")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let mut stdin = child.stdin.take().unwrap();
+    for _ in 0..5000 {
+        if stdin.write_all("\"3년 이내\"\n".as_bytes()).is_err() {
+            break;
+        }
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "닫힌 파이프에서 실패: {}", String::from_utf8_lossy(&out.stderr));
 }
 
 #[test]

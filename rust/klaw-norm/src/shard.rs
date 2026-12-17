@@ -122,11 +122,19 @@ impl Grouped {
     }
 
     fn check_unchanged(&self) {
-        // 스캔 뒤 파일이 바뀌면 오프셋이 어긋난 줄을 읽게 되므로 드러낸다 (#758)
-        if let Ok(md) = self.file.metadata() {
-            if md.len() != self.len || (self.modified.is_some() && md.modified().ok() != self.modified) {
-                panic!("샤드 파일이 스캔 뒤 바뀌었다");
-            }
+        // 스캔 뒤 파일이 바뀌면 오프셋이 어긋난 줄을 읽게 되므로 드러낸다 (#758).
+        // 메타데이터를 읽지 못하면 검사를 건너뛰지 않고 명시 오류로 끝낸다.
+        // 한계: 길이가 같고 수정 시각 해상도 안에서 바뀐 내용은 이 검사로 잡지 못한다.
+        let md = self
+            .file
+            .metadata()
+            .unwrap_or_else(|e| panic!("샤드 메타데이터를 읽지 못해 변경 검사를 할 수 없다: {e}"));
+        let modified = match (self.modified, md.modified()) {
+            (Some(_), Err(e)) => panic!("샤드 수정 시각을 읽지 못해 변경 검사를 할 수 없다: {e}"),
+            (_, m) => m.ok(),
+        };
+        if md.len() != self.len || (self.modified.is_some() && modified != self.modified) {
+            panic!("샤드 파일이 스캔 뒤 바뀌었다");
         }
     }
 

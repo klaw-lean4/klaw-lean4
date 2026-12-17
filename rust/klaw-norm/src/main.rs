@@ -76,12 +76,14 @@ enum T {
 struct TaskOut {
     stats: norm::Stats,
     n: u64,
+    dl_truncated: u64,
 }
 
 fn run_task(t: T, path: &Path, tmp: &Path, k: usize, full: bool) -> TaskOut {
     let p = path.to_str().unwrap_or_else(|| panic!("샤드 경로가 UTF-8 이 아니다: {}", path.display()));
     let f = |ext: &str| tmp.join(format!("{k:05}.{ext}"));
     let mut st = norm::Stats::default();
+    let mut dl_truncated = 0u64;
     let n = match t {
         T::Norm => {
             let mut o = norm::NormOut {
@@ -122,12 +124,13 @@ fn run_task(t: T, path: &Path, tmp: &Path, k: usize, full: bool) -> TaskOut {
         }
         T::Dl => {
             let mut w = bw(&f("o"));
-            let n = other::check_dl_shard(p, &mut w);
+            let (n, truncated) = other::check_dl_shard(p, &mut w);
+            dl_truncated = truncated;
             flush(&mut w, "farkas 임시 파일");
             n
         }
     };
-    TaskOut { stats: st, n }
+    TaskOut { stats: st, n, dl_truncated }
 }
 
 /// 임시 조각이 없으면 빠진 몫을 침묵 통과하지 않는다 (#758)
@@ -201,13 +204,23 @@ fn main() {
     if !sd_canon.is_dir() {
         panic!("샤드 경로가 디렉터리가 아니다: {}", sd.display());
     }
-    // 작업 목록을 먼저 확정한다. 종류마다 최소 하나가 없으면 빈 성공으로 끝내지 않는다 (#758).
+    // 겹침 검사는 출력 디렉터리를 만들기 전에 한다. 거부하면서 입력 안에 빈 디렉터리를 남기지 않는다.
+    // 아직 없는 경로는 존재하는 가장 긴 접두사를 정규화하고 나머지를 붙여 판정한다.
+    let od_resolved = resolve_lexical(&od);
+    if od_resolved == sd_canon || od_resolved.starts_with(&sd_canon) || sd_canon.starts_with(&od_resolved) {
+        panic!("--shards 와 --out 이 겹친다");
+    }
+    // 작업 목록을 먼저 확정한다. 생산자는 레코드가 있는 종류만 샤드 파일을 만들므로
+    // 종류 부재는 그 종류 레코드 0건인 정상 경로다(견본처럼 dl 이 없는 경우).
+    // 다만 네 종류가 모두 없으면 입력 자체가 없는 것이라 빈 성공으로 끝내지 않는다.
+    // 부재 종류는 통계 missing_shard_kinds 에 남겨 침묵 소실과 구분한다.
     let mut tasks: Vec<(T, PathBuf)> = Vec::new();
     let mut seen_files: HashSet<PathBuf> = HashSet::new();
+    let mut missing_kinds: Vec<&str> = Vec::new();
     for (t, pre) in [(T::Norm, "norm"), (T::Qty, "qty"), (T::Def, "def"), (T::Dl, "dl")] {
         let files = shard_files(&sd, pre);
         if files.is_empty() {
-            panic!("{pre} 샤드가 하나도 없다: {}", sd.display());
+            missing_kinds.push(pre);
         }
         for p in files {
             let canon = fs::canonicalize(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
@@ -217,9 +230,12 @@ fn main() {
             tasks.push((t, p));
         }
     }
+    if tasks.is_empty() {
+        panic!("샤드가 하나도 없다 (norm/qty/def/dl 모두 없음): {}", sd.display());
+    }
     fs::create_dir_all(&od).unwrap_or_else(|e| panic!("{}: {e}", od.display()));
     let od_canon = fs::canonicalize(&od).unwrap_or_else(|e| panic!("{}: {e}", od.display()));
-    // 입력과 출력이 겹치면 임시 디렉터리 정리가 입력을 지울 수 있다 (#758)
+    // 입력과 출력이 겹치면 임시 디렉터리 정리가 입력을 지울 수 있다 (#758). 생성 뒤에도 다시 본다.
     if od_canon == sd_canon || od_canon.starts_with(&sd_canon) || sd_canon.starts_with(&od_canon) {
         panic!("--shards 와 --out 이 겹친다");
     }
@@ -249,7 +265,7 @@ fn main() {
     });
 
     let mut st = norm::Stats::default();
-    let (mut nq, mut nd, mut nf) = (0u64, 0u64, 0u64);
+    let (mut nq, mut nd, mut nf, mut dl_truncated) = (0u64, 0u64, 0u64, 0u64);
     for ((t, _), r) in tasks.iter().zip(&results) {
         match t {
             T::Norm => {
@@ -266,7 +282,10 @@ fn main() {
             }
             T::Qty => nq += r.n,
             T::Def => nd += r.n,
-            T::Dl => nf += r.n,
+            T::Dl => {
+                nf += r.n;
+                dl_truncated += r.dl_truncated;
+            }
         }
     }
     let tf = |k: usize, ext: &str| tmp.join(format!("{k:05}.{ext}"));
@@ -370,21 +389,16 @@ fn main() {
         .n("capped_pairs", st.capped_pairs)
         .n("qual_order_ambiguous", st.amb)
         .n("max_group", st.max_group)
+        .raw(
+            "missing_shard_kinds",
+            &py::arr(missing_kinds.iter().map(|k| py::js(k))),
+        )
+        .n("dl_cycle_truncated_groups", dl_truncated)
         .end();
     {
         let mut w = bw(&stage.join("check_stats.json"));
         writeln!(w, "{stats}").unwrap();
         flush(&mut w, "check_stats.json");
-    }
-    // 교체: --full 이 아니면 옛 full 산출물을 지워 최신 결과로 오인되지 않게 한다 (#758)
-    if !full {
-        for name in ["conflicts.full.jsonl", "resolved.full.jsonl", "certs.jsonl"] {
-            match fs::remove_file(od.join(name)) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => panic!("옛 {name} 삭제 실패: {e}"),
-            }
-        }
     }
     let mut names: Vec<String> = fs::read_dir(&stage)
         .unwrap()
@@ -394,10 +408,126 @@ fn main() {
     // 통계는 마지막에 교체한다
     names.retain(|n| n != "check_stats.json");
     names.push("check_stats.json".into());
-    for name in &names {
-        fs::rename(stage.join(name), od.join(name)).unwrap_or_else(|e| panic!("{name} 교체 실패: {e}"));
+    // 교체 구간은 출력 디렉터리 자체를 잠가 동시 실행과 섞이지 않게 하고,
+    // 옛 산출물을 백업한 뒤 일괄 교체해 중간 실패 시 되돌린다.
+    // --full 이 아니면 옛 full 산출물도 같은 확정 구간에서 치워 최신 결과로 오인되지 않게 한다 (#758).
+    let stale: Vec<&str> = if full {
+        Vec::new()
+    } else {
+        vec!["conflicts.full.jsonl", "resolved.full.jsonl", "certs.jsonl"]
+    };
+    commit_all(&od, &stage, &tmp, &names, &stale);
+    if dl_truncated > 0 {
+        eprintln!("경고: 기한 순환 탐색 상한에 닿아 절단된 그룹 {dl_truncated}건 (check_stats.json 의 dl_cycle_truncated_groups)");
     }
     fs::remove_dir_all(&tmp).unwrap_or_else(|e| panic!("임시 디렉터리 정리 실패: {e}"));
+}
+
+/// 아직 없는 출력 경로를 판정용으로 정규화한다: 존재하는 가장 긴 접두사는 canonicalize 로
+/// 심볼릭 링크를 풀고, 나머지 구성 요소는 `.`/`..` 를 어휘적으로 접어 붙인다.
+fn resolve_lexical(p: &Path) -> PathBuf {
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|e| panic!("현재 디렉터리: {e}"))
+            .join(p)
+    };
+    let mut comps: Vec<std::ffi::OsString> = Vec::new();
+    for c in abs.components() {
+        use std::path::Component::*;
+        match c {
+            RootDir => {}
+            CurDir => {}
+            ParentDir => {
+                comps.pop();
+            }
+            Normal(s) => comps.push(s.to_os_string()),
+            Prefix(_) => {}
+        }
+    }
+    // 존재하는 가장 긴 접두사를 찾는다
+    for take in (0..=comps.len()).rev() {
+        let mut cand = PathBuf::from("/");
+        for c in &comps[..take] {
+            cand.push(c);
+        }
+        if let Ok(canon) = fs::canonicalize(&cand) {
+            let mut out = canon;
+            for c in &comps[take..] {
+                out.push(c);
+            }
+            return out;
+        }
+    }
+    let mut out = PathBuf::from("/");
+    for c in &comps {
+        out.push(c);
+    }
+    out
+}
+
+/// 출력 디렉터리 fd 에 배타 잠금을 건다(교체 구간 직렬화). 잠금 파일은 남기지 않는다.
+fn lock_dir(dir: &Path) -> File {
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    let f = File::open(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+    loop {
+        // LOCK_EX = 2
+        if unsafe { flock(f.as_raw_fd(), 2) } == 0 {
+            return f;
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            panic!("출력 디렉터리 잠금 실패 {}: {e}", dir.display());
+        }
+    }
+}
+
+/// staging 산출물을 옛 산출물 백업 후 일괄 교체한다. 중간 실패 시 놓인 새 파일을 지우고 백업을 되돌린다.
+/// stale 은 새 산출물 없이 치울 옛 파일 이름이다(백업 경유라 실패 시 함께 복원된다).
+fn commit_all(od: &Path, stage: &Path, tmp: &Path, names: &[String], stale: &[&str]) {
+    let _lock = lock_dir(od);
+    // 목적지가 디렉터리면 옮기기 전에 거부한다
+    for name in names.iter().map(|n| n.as_str()).chain(stale.iter().copied()) {
+        match fs::metadata(od.join(name)) {
+            Ok(md) if md.is_dir() => panic!("산출물 자리가 디렉터리다: {}", od.join(name).display()),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("{}: {e}", od.join(name).display()),
+        }
+    }
+    let backup = tmp.join("backup");
+    fs::create_dir(&backup).unwrap_or_else(|e| panic!("{}: {e}", backup.display()));
+    let mut backed: Vec<String> = Vec::new();
+    let mut placed: Vec<String> = Vec::new();
+    let rollback = |backed: &[String], placed: &[String]| {
+        for name in placed {
+            let _ = fs::remove_file(od.join(name));
+        }
+        for name in backed {
+            let _ = fs::rename(backup.join(name), od.join(name));
+        }
+    };
+    for name in names.iter().map(|n| n.clone()).chain(stale.iter().map(|n| n.to_string())) {
+        match fs::rename(od.join(&name), backup.join(&name)) {
+            Ok(()) => backed.push(name),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                rollback(&backed, &placed);
+                panic!("옛 {name} 백업 실패: {e}");
+            }
+        }
+    }
+    for name in names {
+        if let Err(e) = fs::rename(stage.join(name), od.join(name)) {
+            rollback(&backed, &placed);
+            panic!("{name} 교체 실패: {e}");
+        }
+        placed.push(name.clone());
+    }
 }
 
 fn probe_write(w: &mut impl Write, line: &str) {
