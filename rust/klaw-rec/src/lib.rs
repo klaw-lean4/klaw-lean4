@@ -55,7 +55,7 @@ impl LawOut {
 /// `recpkl::rec_path` 도 같은 판정을 쓴다(그쪽은 못 쓰는 id 를 sha256 이름으로 바꾼다).
 pub fn safe_law_id(id: &str) -> bool {
     !id.is_empty()
-        && id.chars().count() <= 120
+        && id.len() <= 120
         && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
         && !id.starts_with('.')
         && id != ".."
@@ -175,14 +175,13 @@ pub fn shard_lines(r: &Records) -> R<Vec<(&'static str, u32, Vec<u8>)>> {
 pub fn read_knp(path: &std::path::Path) -> R<KnpTable> {
     let f = std::fs::File::open(path).map_err(|e| format!("knp {}: {e}", path.display()))?;
     let mut t = std::collections::HashMap::new();
-    let where_ = |n: usize| format!("knp {}:{}", path.display(), n);
     for (n, l) in BufReader::new(f).lines().enumerate() {
-        let l = l.map_err(|e| where_(n + 1).clone() + ": " + &e.to_string())?;
+        let at = format!("knp {}:{}", path.display(), n + 1);
+        let l = l.map_err(|e| format!("{at}: {e}"))?;
         if l.trim().is_empty() {
             continue;
         }
-        let v: Value = serde_json::from_str(&l).map_err(|e| format!("{}: {e}", where_(n + 1)))?;
-        let at = where_(n + 1);
+        let v: Value = serde_json::from_str(&l).map_err(|e| format!("{at}: {e}"))?;
         let strs = |x: &Value, k: &str| -> R<Vec<String>> {
             x.as_array()
                 .ok_or_else(|| format!("{at}: {k} 가 목록이 아닙니다"))?
@@ -284,6 +283,8 @@ mod tests {
         for bad in ["", "../x", "a/b", "/abs", "..", ".hidden", "a b", "x\ny", "가나다"] {
             assert!(!safe_law_id(bad), "{bad}");
         }
+        assert!(safe_law_id(&"a".repeat(120)));
+        assert!(!safe_law_id(&"a".repeat(121)));
     }
 
     #[test]

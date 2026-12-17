@@ -251,3 +251,50 @@ fn unreadable_window_is_rejected_before_writing() {
     }
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn empty_laws_file_is_a_nonzero_exit() {
+    // 빈 파일·공백 줄만 있는 입력이 빈 산출물과 함께 성공 종료하던 자리(#751)
+    let d = tmp("empty_laws");
+    write_sem(&d, "L1", "abc", "v1");
+    for body in ["", "\n  \n\n"] {
+        let p = d.join("laws.jsonl");
+        std::fs::write(&p, body).unwrap();
+        let o = run(&d, &p, &[]);
+        assert_eq!(o.status.code(), Some(1), "body={body:?}: {}", stderr(&o));
+        assert!(lines(&o).is_empty());
+        assert!(stderr(&o).contains("laws=0"), "{}", stderr(&o));
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn trailing_output_paths_are_opened_before_writing() {
+    // `--knp-templates`·`--knp-collect` 경로 오류가 본 산출물을 쓴 뒤에야 드러나던 자리(#751):
+    // 처리 전에 열어 두므로 본 출력은 손대지 않은 채 종료 코드 2 다.
+    let d = tmp("trailing_out");
+    write_sem(&d, "L1", "abc", "v1");
+    let laws = write_laws(&d, &[law("L1")]);
+    let knp = d.join("knp.jsonl");
+    std::fs::write(&knp, b"").unwrap();
+    let out = d.join("recs.jsonl");
+    let bad = d.join("no-such-dir").join("x.jsonl");
+    for extra in [
+        vec!["--knp", knp.to_str().unwrap(), "--knp-templates", bad.to_str().unwrap()],
+        vec!["--knp-collect", bad.to_str().unwrap()],
+    ] {
+        std::fs::write(&out, b"{\"id\":\"OLD\"}\n").unwrap();
+        let mut args = vec!["--out", out.to_str().unwrap()];
+        args.extend(extra);
+        let o = run(&d, &laws, &args);
+        assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+        assert_eq!(std::fs::read(&out).unwrap(), b"{\"id\":\"OLD\"}\n");
+    }
+    // 쓸 수 있는 경로면 후행 산출물도 그대로 나온다(옛 내용은 잘린다)
+    let collect = d.join("collect.jsonl");
+    std::fs::write(&collect, b"STALE-STALE-STALE\n").unwrap();
+    let o = run(&d, &laws, &["--knp-collect", collect.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(!std::fs::read_to_string(&collect).unwrap().contains("STALE"));
+    let _ = std::fs::remove_dir_all(&d);
+}

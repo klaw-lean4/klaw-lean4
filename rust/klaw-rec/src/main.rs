@@ -224,10 +224,18 @@ fn main() {
         let _ = rec::KNP_COLLECT.set(Default::default());
     }
 
-    // out 파일은 먼저 열어 두고(권한·경로 오류를 미리 본다) 자르기는 샤드 정리가 끝난 뒤에 한다.
+    // 산출 파일은 먼저 열어 두고(권한·경로 오류를 미리 본다) 자르기는 샤드 정리가 끝난 뒤에 한다.
+    // 본 출력 뒤에 쓰는 `--knp-templates`·`--knp-collect` 도 마찬가지다: 처리 뒤에야 열면
+    // 경로 오류가 이미 쓴 본 산출물과 함께 종료 코드 2 로 나간다(#751).
+    let open_out = |what: &str, p: &str| File::options().write(true).create(true).open(p).unwrap_or_else(|e| die(&format!("{what} {p}: {e}")));
+    let templates_file = match (cfg.knp_templates.as_deref(), knp.as_ref()) {
+        (Some(p), Some(_)) => Some(open_out("knp-templates", p)),
+        _ => None,
+    };
+    let collect_file = cfg.knp_collect.as_deref().map(|p| open_out("knp-collect", p));
     let out_file = match cfg.out.as_deref() {
         None | Some("-") => None,
-        Some(p) => Some(File::options().write(true).create(true).open(p).unwrap_or_else(|e| die(&format!("out {p}: {e}")))),
+        Some(p) => Some(open_out("out", p)),
     };
     if let Some(d) = &cfg.shards {
         clean_shards(d);
@@ -287,11 +295,12 @@ fn main() {
             };
             // 중복 법령 id: 샤드에 두 번 들어가고 레코드 캐시는 같은 파일에 병렬로 쓴다(#742).
             let lid = text::py_str(law.get("id").unwrap_or(&Value::Null));
-            let dup = if seen.insert(lid.clone()) {
-                None
-            } else {
+            let dup = if seen.contains(&lid) {
                 n_dup += 1;
                 Some(format!("laws {}:{lineno}: 중복된 법령 id {lid:?}", cfg.laws))
+            } else {
+                seen.insert(lid);
+                None
             };
             batch.push((law, dup));
             if batch.len() >= window {
@@ -373,17 +382,17 @@ fn main() {
     if let Err(e) = out.flush() {
         die(&format!("out flush: {e}"));
     }
-    if let (Some(p), Some(k)) = (cfg.knp_templates.as_deref(), knp.as_ref()) {
-        k.write_templates(Path::new(p)).unwrap_or_else(|e| die(&format!("knp-templates: {e}")));
+    if let (Some(f), Some(k)) = (templates_file, knp.as_ref()) {
+        f.set_len(0).unwrap_or_else(|e| die(&format!("knp-templates: {e}")));
+        let mut w = BufWriter::new(f);
+        k.write_templates_to(&mut w).unwrap_or_else(|e| die(&format!("knp-templates: {e}")));
     }
-    if let Some(p) = &cfg.knp_collect {
+    if let Some(f) = collect_file {
         // 모은 주어 글을 정렬해 한 줄에 하나(JSON 문자열)씩
         let mut v: Vec<String> = rec::KNP_COLLECT.get().unwrap().lock().unwrap().drain().collect();
         v.sort();
-        let mut w = match File::create(p) {
-            Ok(f) => BufWriter::new(f),
-            Err(e) => die(&format!("knp-collect {p}: {e}")),
-        };
+        f.set_len(0).unwrap_or_else(|e| die(&format!("knp-collect: {e}")));
+        let mut w = BufWriter::new(f);
         for t in v {
             if let Err(e) = serde_json::to_writer(&mut w, &t) {
                 die(&format!("knp-collect write: {e}"));
@@ -403,7 +412,8 @@ fn main() {
         eprintln!("klaw-rec: laws={n_laws} errors={n_err} duplicates={n_dup} skipped={n_skip} (err={n_skip_err}, null={n_skip_null})");
     }
     // 산출물이 하나도 없는 실행은 성공이 아니다: 부르는 쪽이 종료 코드만 보고 빈 결과를 받지 않게 한다(#742).
-    if (n_laws > 0 && n_err == n_laws) || (n_laws == 0 && n_skip > 0) {
+    // 빈 파일·공백 줄만 있는 입력(`n_laws == 0`, 건너뛴 줄도 없음)도 마찬가지다(#751).
+    if n_laws == 0 || n_err == n_laws {
         eprintln!("klaw-rec: 쓸 수 있는 법령이 하나도 없습니다");
         std::process::exit(1);
     }
