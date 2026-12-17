@@ -80,6 +80,7 @@ target/release/klaw-check check --laws LAWS.jsonl --refs REFS.jsonl --deleg DELE
 - **타입**: 참거짓 칸(`context`·`deleted`·`annex_unsure`·`old_version`·`same_law`·`bare`·`explicit`·`proviso`)은 참거짓만,
   번호 칸(`src_art`·`dst_art`·`art`·`para`·`item` 등)은 0 이상 정수만 받습니다(외부 인용 `dst: null` 포함). `src` 및 별표·위임의 `to` 는 문자열,
   법령 `articles` 는 필수입니다. `addendum_date` 목록이나 큰 음수 번호처럼 옮기지 못하는 값은 패닉(101) 대신 명시 오류(2)입니다.
+  건너뛰는 행(대통령령 위임이 아닌 위임 행, 하위법령으로 위임된 별표 행)은 `to` 말고 다른 칸을 요구하지 않습니다.
 
 메모리: 법령은 한 줄씩 읽어 검사에 쓰는 뼈대(조·항·호·목 번호, 삭제 표시, 시행일, 별표 번호, 부칙에서 뽑은 조 번호)만
 남기고 본문은 버립니다. 인용·위임·별표 인용은 8192줄씩 읽어 rayon 으로 처리하고 바로 씁니다. 끝까지 들고 있는 것은

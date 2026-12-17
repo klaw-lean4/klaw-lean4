@@ -1559,6 +1559,12 @@ impl Checker {
     /// 없는 별표·별지 인용 (`annex_refs` 한 줄)
     pub fn annex_fault(&self, x: &Obj) -> R<Option<Obj>> {
         let to = opt_str(x, "to")?;
+        // 하위법령 별표·별지 위임(`to: "대통령령"` 등)은 자기 법령의 별표 누락 결함이 아니다 (#579).
+        // 비문자열 `to` 는 위에서 명시 오류로 거부해 거짓 결함으로 둔갑하지 않게 한다 (#766).
+        // 건너뛰는 행은 나머지 칸을 요구하지 않는다 — 생산자가 그 칸들을 채운다는 보장이 없다 (#766 리뷰).
+        if to.is_some_and(|s| !s.is_empty()) {
+            return Ok(None);
+        }
         let law = get_str(x, "law")?;
         let _ = get_str(x, "law_name")?;
         let _ = get_code(x, "art")?;
@@ -1567,11 +1573,6 @@ impl Checker {
         let kind = get_code(x, "kind")?;
         let annex = get_code(x, "annex")?;
         let _ = get_str(x, "quote")?;
-        // 하위법령 별표·별지 위임(`to: "대통령령"` 등)은 자기 법령의 별표 누락 결함이 아니다 (#579).
-        // 비문자열 `to` 는 위에서 명시 오류로 거부해 거짓 결함으로 둔갑하지 않게 한다 (#766).
-        if to.is_some_and(|s| !s.is_empty()) {
-            return Ok(None);
-        }
         let li = *self.byid.get(law).ok_or_else(|| format!("KeyError: {law}"))?;
         if self.laws[li].have.contains(&(kind.clone(), annex.clone())) {
             return Ok(None);
@@ -1939,14 +1940,15 @@ impl Checker {
     /// 위임 미이행 후보 (deleg 한 줄)
     pub fn deleg_fault(&self, d: &Obj, received: impl Fn(&str, &str, &Code) -> bool) -> R<Option<Obj>> {
         let to = get_str(d, "to")?;
+        // 대통령령 위임이 아닌 행은 건너뛰므로 나머지 칸을 요구하지 않는다 (#766 리뷰).
+        if to != "대통령령" {
+            return Ok(None);
+        }
         let law = get_str(d, "law")?;
         let law_name = get_str(d, "law_name")?;
         let art = get_code(d, "art")?;
         let _ = get_code(d, "para")?;
         let _ = get_str(d, "quote")?;
-        if to != "대통령령" {
-            return Ok(None);
-        }
         let key = norm(law_name) + "시행령";
         let Some(&di) = self.byname.get(&key) else { return Ok(None) };
         let dec = &self.laws[di];
@@ -3261,6 +3263,12 @@ mod tests {
         let mut sub_ref = mk_ref("ORD_SURE");
         sub_ref.insert("to".into(), s("대통령령"));
         assert!(ck.annex_fault(&sub_ref).unwrap().is_none());
+        // 건너뛰는 행은 나머지 칸이 없어도 오류가 아니다 (#766 리뷰).
+        let bare_sub = obj(vec![("to", s("대통령령"))]);
+        assert!(ck.annex_fault(&bare_sub).unwrap().is_none());
+        // 건너뛰지 않는 행은 칸 누락이 여전히 명시 오류다.
+        let bare = obj(vec![("to", s(""))]);
+        assert!(ck.annex_fault(&bare).is_err());
     }
 
     #[test]
@@ -3403,6 +3411,12 @@ mod tests {
         let fault = ck.deleg_fault(&d, |_, _, _| false).unwrap();
         assert!(fault.is_some(), "trailing context shadow must not suppress delegationUnreceived");
         assert_eq!(fault.unwrap().get("kind").and_then(|v| v.as_str()), Some("delegationUnreceived"));
+        // 대통령령 위임이 아닌 행은 나머지 칸이 없어도 건너뛴다 (#766 리뷰).
+        let skipped = obj(vec![("to", s("부령"))]);
+        assert!(ck.deleg_fault(&skipped, |_, _, _| false).unwrap().is_none());
+        // 대통령령 위임 행은 칸 누락이 여전히 명시 오류다.
+        let bare = obj(vec![("to", s("대통령령"))]);
+        assert!(ck.deleg_fault(&bare, |_, _, _| false).is_err());
     }
 
     #[test]
