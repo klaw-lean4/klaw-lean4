@@ -260,6 +260,7 @@ fn test_711_5_pack_respects_verify_limits_and_keeps_mode_and_empty_dirs() {
     fs::write(out.join("run.sh"), "#!/bin/sh\necho hi\n").unwrap();
     fs::set_permissions(out.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(out.join("data.json"), "{}").unwrap();
+    fs::set_permissions(out.join("data.json"), fs::Permissions::from_mode(0o644)).unwrap();
     let (data, sha) = pack_result_dir(&out).unwrap();
     let (verified, reason) = verify_archive_bytes(&data, &sha);
     assert!(verified, "pack 이 만든 아카이브가 자기 verify 를 통과하지 못함: {reason}");
@@ -388,4 +389,19 @@ fn test_711_4b_rsync_path_anchors_root_markers_and_cleans_nested_residue() {
     assert!(!dst.join("sub/.syncing").exists(), "중첩 잔류 마커가 남음 (#711-4)");
     assert!(!dst.join("stale.txt").exists(), "대상에만 있는 파일이 남음 (#711-4)");
     assert!(!is_syncing(&dst), "동기화 뒤 표식이 남음");
+}
+
+#[test]
+fn test_711_6b_verify_rejects_file_after_nested_file_without_explicit_dir() {
+    // 명시적 `a/` 디렉터리 항목 없이 파일 `a/b` 뒤에 파일 `a`가 오면 verify 단계에서 거부해야 한다.
+    let raw = tar_gz(&[("a/b", Some(b"child")), ("a", Some(b"parent-file"))]);
+    let sha = sha256_hex(&raw);
+    let (ok, reason) = verify_archive_bytes(&raw, &sha);
+    assert!(!ok, "a/b 뒤의 파일 a가 verify를 통과함: {reason}");
+    assert!(reason.contains("conflict"), "예상 외 거부 사유: {reason}");
+
+    let td = TempDir::new("6b");
+    let dst = td.path().join("out");
+    let err = expect_err(unpack_result_bytes(&raw, &dst), "a/b 뒤 파일 a 풀기");
+    assert!(err.contains("conflict"), "예상 외 풀기 거부 사유: {err}");
 }

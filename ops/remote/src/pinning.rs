@@ -367,8 +367,8 @@ pub fn sync_snapshot(src_dir: &Path, dst_dir: &Path, use_rsync: bool) -> (bool, 
         return (false, String::new(), String::new());
     }
     // 원본이 표현할 수 없는 트리(링크·FIFO·비UTF-8 이름)면 대상에 손대지 않고 실패한다 (#711).
-    // 여기서 만든 매니페스트는 폴백 복사에도 그대로 쓴다.
-    let Ok((src_m, _)) = snapshot_manifest(src_dir) else {
+    // 여기서 만든 매니페스트와 해시는 폴백 복사 및 최종 검증에 그대로 쓴다.
+    let Ok((src_m, src_hash)) = snapshot_manifest(src_dir) else {
         return (false, String::new(), String::new());
     };
     if fs::create_dir_all(dst_dir).is_err() {
@@ -427,11 +427,12 @@ pub fn sync_snapshot(src_dir: &Path, dst_dir: &Path, use_rsync: bool) -> (bool, 
         let Ok((dst_m, _)) = snapshot_manifest(dst_dir) else {
             return (false, String::new(), String::new());
         };
+        let mut created = Vec::new();
         for (rel, meta) in &src_m {
             if dst_m.get(rel) == Some(meta) {
                 continue;
             }
-            let mut created = Vec::new();
+            created.clear();
             if meta.kind == EntryKind::Dir {
                 if prepare_target(dst_dir, rel, true, true, &mut created).is_err() {
                     return (false, String::new(), String::new());
@@ -464,7 +465,7 @@ pub fn sync_snapshot(src_dir: &Path, dst_dir: &Path, use_rsync: bool) -> (bool, 
         }
     }
 
-    let (Ok((_, src_hash)), Ok((_, dst_hash))) = (snapshot_manifest(src_dir), snapshot_manifest(dst_dir)) else {
+    let Ok((_, dst_hash)) = snapshot_manifest(dst_dir) else {
         return (false, String::new(), String::new());
     };
     if src_hash == dst_hash {

@@ -132,7 +132,7 @@ pub fn pack_result_dir_with_limits(
     {
         let gz: GzEncoder<&mut Vec<u8>> = GzBuilder::new().mtime(0).write(&mut raw, Compression::default());
         let mut tar = tar::Builder::new(gz);
-        for ((p, kind), (_size, mode)) in items.iter().zip(sizes) {
+        for ((p, kind), (size, mode)) in items.iter().zip(sizes) {
             let rel = posix_rel(p.strip_prefix(src_dir).map_err(|e| e.to_string())?)?;
             let mut header = tar::Header::new_gnu();
             header.set_mtime(0);
@@ -148,12 +148,26 @@ pub fn pack_result_dir_with_limits(
                         .map_err(|e| e.to_string())?;
                 }
                 CollectedKind::File => {
-                    let data = fs::read(p).map_err(|e| format!("read {}: {e}", p.display()))?;
-                    header.set_size(data.len() as u64);
+                    let file = OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW)
+                        .open(p)
+                        .map_err(|e| format!("open {}: {e}", p.display()))?;
+                    let actual = file
+                        .metadata()
+                        .map_err(|e| format!("stat {}: {e}", p.display()))?
+                        .len();
+                    if actual != size {
+                        return Err(format!(
+                            "result file size changed during pack: {} ({size} -> {actual})",
+                            p.display()
+                        ));
+                    }
+                    header.set_size(size);
                     header.set_mode(if mode == 0 { 0o644 } else { mode });
                     header.set_entry_type(tar::EntryType::Regular);
                     header.set_cksum();
-                    tar.append_data(&mut header, &rel, Cursor::new(data)).map_err(|e| e.to_string())?;
+                    tar.append_data(&mut header, &rel, file).map_err(|e| e.to_string())?;
                 }
             }
         }
@@ -181,7 +195,7 @@ fn archive_key(p: &Path) -> Option<String> {
 ///
 /// - 조상이 파일 항목이면 그 아래에 쓸 수 없다(예: 파일 `a` 뒤의 `a/b`).
 /// - 파일 항목이 이미 지나간 자식이 있으면 그 자리를 덮을 수 없다(예: `a/b` 뒤의 파일 `a`).
-fn path_conflict(key: &str, is_dir: bool, files: &BTreeSet<String>, dirs: &BTreeSet<String>) -> Option<String> {
+fn path_conflict(key: &str, is_dir: bool, files: &BTreeSet<String>, seen: &BTreeSet<String>) -> Option<String> {
     let mut prefix = String::new();
     for part in key.split('/') {
         if !prefix.is_empty() {
@@ -194,7 +208,11 @@ fn path_conflict(key: &str, is_dir: bool, files: &BTreeSet<String>, dirs: &BTree
     }
     if !is_dir {
         let child_prefix = format!("{key}/");
-        if dirs.range(child_prefix.clone()..).next().is_some_and(|k| k.starts_with(&child_prefix)) {
+        if seen
+            .range::<str, _>((std::ops::Bound::Included(child_prefix.as_str()), std::ops::Bound::Unbounded))
+            .next()
+            .is_some_and(|k| k.starts_with(&child_prefix))
+        {
             return Some(format!("file/directory conflict at {key}"));
         }
     }
@@ -285,7 +303,6 @@ pub fn verify_archive_bytes_with_limits(
     let mut chunk = [0u8; 65536];
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut files: BTreeSet<String> = BTreeSet::new();
-    let mut dirs: BTreeSet<String> = BTreeSet::new();
     {
         let entries = match ar.entries() {
             Ok(e) => e,
@@ -312,16 +329,14 @@ pub fn verify_archive_bytes_with_limits(
                 let Some(key) = archive_key(&path) else {
                     return (false, format!("unsafe archive member: {}", path.display()));
                 };
+                let is_dir = et == tar::EntryType::Directory;
                 if !seen.insert(key.clone()) {
                     return (false, format!("duplicate archive member: {key}"));
                 }
-                let is_dir = et == tar::EntryType::Directory;
-                if let Some(reason) = path_conflict(&key, is_dir, &files, &dirs) {
+                if let Some(reason) = path_conflict(&key, is_dir, &files, &seen) {
                     return (false, reason);
                 }
-                if is_dir {
-                    dirs.insert(key);
-                } else {
+                if !is_dir {
                     files.insert(key);
                 }
             }
@@ -425,7 +440,6 @@ fn extract_into(
     let mut chunk = [0u8; 65536];
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut files: BTreeSet<String> = BTreeSet::new();
-    let mut dirs: BTreeSet<String> = BTreeSet::new();
     {
         for entry in ar.entries().map_err(|e| e.to_string())? {
             let mut entry = entry.map_err(|e| e.to_string())?;
@@ -467,11 +481,10 @@ fn extract_into(
             if !seen.insert(key.clone()) {
                 return Err(format!("duplicate archive member: {key}"));
             }
-            if let Some(reason) = path_conflict(&key, is_dir, &files, &dirs) {
+            if let Some(reason) = path_conflict(&key, is_dir, &files, &seen) {
                 return Err(reason);
             }
             if is_dir {
-                dirs.insert(key.clone());
                 let dir = prepare_target(dst_dir, &key, true, false, created)?;
                 let mode = entry.header().mode().unwrap_or(0) & 0o777;
                 if mode != 0 {
