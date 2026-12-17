@@ -356,25 +356,49 @@ fn check_modal(m: &str) {
     assert!(matches!(m, "OBL" | "PERM" | "PROH" | "NOPOWER"), "알 수 없는 mod: {m:?}");
 }
 
-/// expired 는 YYYY-MM-DD 실제 날짜여야 한다. 문자열 "false" 가 참으로 접히지 않게 한다 (#758).
+/// expired 는 생산자(klaw-rec `expiry_of`)가 내는 `[연, 월, 일]` 배열이 기본 표기이고,
+/// 문자열 `YYYY-MM-DD`·`YYYYMMDD` 도 받아 같은 날짜로 정규화한다. 실제 날짜가 아니거나
+/// 다른 꼴이면(문자열 "false" 포함) 참으로 접지 않고 드러낸다 (#758).
 fn check_expired(v: &Value) -> Option<String> {
+    fn real_date(y: i64, m: i64, day: i64) -> String {
+        let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+        let dim = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        assert!(
+            (1..=9999).contains(&y) && (1..=12).contains(&m) && day >= 1 && day <= dim[(m - 1) as usize],
+            "expired 가 실제 날짜가 아니다: [{y}, {m}, {day}]"
+        );
+        format!("{y:04}-{m:02}-{day:02}")
+    }
     match v.get("expired") {
         None | Some(Value::Null) => None,
-        Some(Value::String(d)) => {
-            let p: Vec<&str> = d.split('-').collect();
-            let ok = p.len() == 3
-                && p[0].len() == 4
-                && p[1].len() == 2
-                && p[2].len() == 2
-                && p.iter().all(|x| x.bytes().all(|b| b.is_ascii_digit()));
-            assert!(ok, "expired 가 YYYY-MM-DD 가 아니다: {d:?}");
-            let (y, m, day): (i64, u32, u32) = (p[0].parse().unwrap(), p[1].parse().unwrap(), p[2].parse().unwrap());
-            let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
-            let dim = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-            assert!((1..=12).contains(&m) && day >= 1 && day <= dim[(m - 1) as usize], "expired 가 실제 날짜가 아니다: {d:?}");
-            Some(dumps(&Value::String(d.clone())))
+        Some(Value::Array(a)) => {
+            let parts: Vec<i64> = a
+                .iter()
+                .map(|x| x.as_i64().unwrap_or_else(|| panic!("expired 배열 원소가 정수가 아니다: {x}")))
+                .collect();
+            assert_eq!(parts.len(), 3, "expired 배열 길이가 3 이 아니다: {a:?}");
+            Some(dumps(&Value::String(real_date(parts[0], parts[1], parts[2]))))
         }
-        Some(x) => panic!("expired 가 날짜 문자열이 아니다: {x}"),
+        Some(Value::String(d)) => {
+            let digits: Vec<&str> = if d.is_ascii() && d.len() == 10 && d.as_bytes()[4] == b'-' && d.as_bytes()[7] == b'-' {
+                d.split('-').collect()
+            } else if d.is_ascii() && d.len() == 8 {
+                vec![&d[0..4], &d[4..6], &d[6..8]]
+            } else {
+                panic!("expired 가 날짜 문자열이 아니다: {d:?}");
+            };
+            assert!(
+                digits.iter().all(|x| x.bytes().all(|b| b.is_ascii_digit())),
+                "expired 가 날짜 문자열이 아니다: {d:?}"
+            );
+            let (y, m, day): (i64, i64, i64) = (
+                digits[0].parse().unwrap(),
+                digits[1].parse().unwrap(),
+                digits[2].parse().unwrap(),
+            );
+            Some(dumps(&Value::String(real_date(y, m, day))))
+        }
+        Some(x) => panic!("expired 가 날짜가 아니다: {x}"),
     }
 }
 

@@ -58,14 +58,40 @@ fn run(shards: &Path, out: &Path, extra: &[&str]) -> Output {
 }
 
 #[test]
-fn empty_shards_fail_but_missing_kinds_are_zero_records() {
+fn empty_shards_and_missing_kinds_are_zero_records() {
     let root = tmpdir("empty");
     let shards = root.join("shards");
     fs::create_dir_all(&shards).unwrap();
     let out = root.join("out");
+    // 네 종류가 모두 없어도 레코드 0건인 견본(kind:id 충돌)이 있어 빈 산출물로
+    // 통과하되, 부재 종류를 통계에 남기고 경고를 찍어 침묵 성공과 구분한다.
     let r = run(&shards, &out, &[]);
-    assert!(!r.status.success(), "샤드가 전혀 없으면 성공하면 안 된다");
-    assert!(!out.join("check_stats.json").exists());
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    assert!(
+        String::from_utf8_lossy(&r.stderr).contains("샤드가 하나도 없다"),
+        "빈 샤드 경고가 없다: {}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    let stats: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(out.join("check_stats.json")).unwrap()).unwrap();
+    assert_eq!(
+        stats["missing_shard_kinds"],
+        serde_json::json!(["norm", "qty", "def", "dl"])
+    );
+    assert_eq!(stats["conflicts"], 0);
+    for name in [
+        "conflicts.jsonl",
+        "conflict_groups.jsonl",
+        "resolved.jsonl",
+        "quantity_conflicts.jsonl",
+        "definition_conflicts.jsonl",
+        "farkas_conflicts.jsonl",
+    ] {
+        assert_eq!(fs::read_to_string(out.join(name)).unwrap(), "", "{name}");
+    }
+    // 샤드 디렉터리 자체가 없으면 여전히 실패한다
+    let r = run(&root.join("no-such-shards"), &root.join("out2"), &[]);
+    assert!(!r.status.success(), "없는 샤드 디렉터리는 성공하면 안 된다");
     // 생산자는 레코드가 있는 종류만 파일을 만든다. dl 등이 없는 견본 입력은 정상 경로이며
     // 부재 종류는 통계에 남는다.
     fs::write(shards.join("norm-00.jsonl"), "").unwrap();
@@ -330,5 +356,65 @@ fn dl_cycles_sharing_an_edge_both_emitted() {
         2,
         "간선을 공유하는 순환 둘 다 나와야 한다: {rows}"
     );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn expired_array_and_string_forms_accepted_invalid_rejected() {
+    let root = tmpdir("expired");
+    let shards = root.join("shards");
+    let out = root.join("out");
+    // 생산자(klaw-rec expiry_of) 표기 [연, 월, 일] 배열과 문자열 표기 모두 받는다
+    for (i, exp) in [
+        serde_json::json!([2020, 12, 31]),
+        serde_json::json!("2020-12-31"),
+        serde_json::json!("20201231"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut a: serde_json::Value =
+            serde_json::from_str(&norm_rec("000001", "시험법", "OBL", 1, "허가", 1)).unwrap();
+        a["expired"] = exp.clone();
+        let b = norm_rec("000001", "시험법", "PROH", 2, "허가", 1);
+        write_shards(&shards, &[a.to_string(), b]);
+        let r = run(&shards, &out, &[]);
+        assert!(r.status.success(), "{i} {exp}: {}", String::from_utf8_lossy(&r.stderr));
+        let conf = fs::read_to_string(out.join("resolved.jsonl")).unwrap();
+        assert!(
+            conf.contains(r#""a_expires": "2020-12-31""#) || conf.contains(r#""b_expires": "2020-12-31""#),
+            "{i} {exp} 정규화된 기한이 해소 기록에 없다: {conf}"
+        );
+    }
+    // 실제 날짜가 아닌 배열·길이 어긋난 배열·정수 아닌 원소는 거부한다
+    for exp in [
+        serde_json::json!([2020, 2, 30]),
+        serde_json::json!([2020, 13, 1]),
+        serde_json::json!([2020, 12]),
+        serde_json::json!([2020, "12", 31]),
+        serde_json::json!("2020-02-30"),
+    ] {
+        let mut a: serde_json::Value =
+            serde_json::from_str(&norm_rec("000001", "시험법", "OBL", 1, "허가", 1)).unwrap();
+        a["expired"] = exp.clone();
+        write_shards(&shards, &[a.to_string()]);
+        assert!(!run(&shards, &out, &[]).status.success(), "{exp} 는 거부돼야 한다");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn overlapping_out_through_symlink_parent_rejected_before_creation() {
+    let root = tmpdir("overlap_link");
+    let shards = root.join("shards");
+    write_shards(&shards, &[]);
+    fs::create_dir_all(shards.join("inner")).unwrap();
+    // link -> shards/inner 이면 link/../out 의 실제 경로는 shards/out 이라 입력과 겹친다.
+    // 어휘적으로 접으면 root/out 으로 보여 사전 검사를 통과하고 입력 안에 빈 디렉터리가 남는다.
+    std::os::unix::fs::symlink(shards.join("inner"), root.join("link")).unwrap();
+    let r = run(&shards, &root.join("link").join("..").join("out"), &[]);
+    assert!(!r.status.success(), "링크 뒤 .. 겹침은 거부돼야 한다");
+    assert!(!shards.join("out").exists(), "거부 뒤 입력 안에 디렉터리가 남았다");
     let _ = fs::remove_dir_all(&root);
 }

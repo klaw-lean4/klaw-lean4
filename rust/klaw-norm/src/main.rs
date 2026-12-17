@@ -1,5 +1,8 @@
 //! klaw-norm: ksemcheck.run_checks + group_conflicts 를 Rust 로. 입력은 OUT/shards/{norm,qty,def,dl}-NN.jsonl,
 //! 출력은 stage_norm_checks 가 쓰는 *.jsonl 과 통계(check_stats.json).
+//! 지원 범위는 Unix 다(파일 잠금 flock·read_exact_at 사용). 비Unix 에서는 아래 compile_error 로 드러낸다.
+#[cfg(not(unix))]
+compile_error!("klaw-norm 은 Unix 전용이다 (flock·read_exact_at 사용)");
 mod difflib;
 mod group;
 mod norm;
@@ -212,8 +215,10 @@ fn main() {
     }
     // 작업 목록을 먼저 확정한다. 생산자는 레코드가 있는 종류만 샤드 파일을 만들므로
     // 종류 부재는 그 종류 레코드 0건인 정상 경로다(견본처럼 dl 이 없는 경우).
-    // 다만 네 종류가 모두 없으면 입력 자체가 없는 것이라 빈 성공으로 끝내지 않는다.
-    // 부재 종류는 통계 missing_shard_kinds 에 남겨 침묵 소실과 구분한다.
+    // 네 종류가 모두 없는 입력도 레코드 0건인 견본(kind:id 충돌 견본)이 실제로 있어
+    // 빈 산출물로 통과시킨다. 대신 부재 종류를 통계 missing_shard_kinds 에 남기고
+    // 경고를 찍어, 잘못 가리킨 빈 디렉터리와 침묵으로 구분한다. 샤드 디렉터리 자체가
+    // 없으면 위 canonicalize 에서 이미 실패한다.
     let mut tasks: Vec<(T, PathBuf)> = Vec::new();
     let mut seen_files: HashSet<PathBuf> = HashSet::new();
     let mut missing_kinds: Vec<&str> = Vec::new();
@@ -231,7 +236,7 @@ fn main() {
         }
     }
     if tasks.is_empty() {
-        panic!("샤드가 하나도 없다 (norm/qty/def/dl 모두 없음): {}", sd.display());
+        eprintln!("경고: 샤드가 하나도 없다 (norm/qty/def/dl 모두 없음, 레코드 0건으로 처리): {}", sd.display());
     }
     fs::create_dir_all(&od).unwrap_or_else(|e| panic!("{}: {e}", od.display()));
     let od_canon = fs::canonicalize(&od).unwrap_or_else(|e| panic!("{}: {e}", od.display()));
@@ -423,8 +428,12 @@ fn main() {
     fs::remove_dir_all(&tmp).unwrap_or_else(|e| panic!("임시 디렉터리 정리 실패: {e}"));
 }
 
-/// 아직 없는 출력 경로를 판정용으로 정규화한다: 존재하는 가장 긴 접두사는 canonicalize 로
-/// 심볼릭 링크를 풀고, 나머지 구성 요소는 `.`/`..` 를 어휘적으로 접어 붙인다.
+/// 아직 없는 출력 경로를 판정용으로 정규화한다: 구성 요소를 하나씩 붙이며 존재하는
+/// 접두사는 canonicalize 로 심볼릭 링크를 풀고, `..` 는 그렇게 풀린 실제 경로에서
+/// 한 단계 올라간다. 링크 뒤 `..` 를 어휘적으로 접으면 실제 해소 경로와 달라져
+/// 사전 검사가 어긋나므로(생성 뒤 재검사가 겹침은 막지만 입력 안에 빈 디렉터리가
+/// 남는다) 존재하는 구성 요소는 그때그때 푼다. 아직 없는 구성 요소는 링크일 수
+/// 없어 어휘적으로 접어도 실제 해소와 같다.
 fn resolve_lexical(p: &Path) -> PathBuf {
     let abs = if p.is_absolute() {
         p.to_path_buf()
@@ -433,36 +442,30 @@ fn resolve_lexical(p: &Path) -> PathBuf {
             .unwrap_or_else(|e| panic!("현재 디렉터리: {e}"))
             .join(p)
     };
-    let mut comps: Vec<std::ffi::OsString> = Vec::new();
+    let mut out = PathBuf::new();
     for c in abs.components() {
         use std::path::Component::*;
         match c {
-            RootDir => {}
+            RootDir => out.push("/"),
             CurDir => {}
             ParentDir => {
-                comps.pop();
+                out.pop();
             }
-            Normal(s) => comps.push(s.to_os_string()),
+            Normal(name) => {
+                out.push(name);
+                if fs::symlink_metadata(&out).is_ok() {
+                    if let Ok(canon) = fs::canonicalize(&out) {
+                        out = canon;
+                    }
+                    // 깨진 링크·파일 아래 경로는 canonicalize 가 실패한다. 어휘 경로를
+                    // 유지하면 겹침 판정은 보수적으로 되고, 실제 생성 단계에서 실패한다.
+                }
+            }
             Prefix(_) => {}
         }
     }
-    // 존재하는 가장 긴 접두사를 찾는다
-    for take in (0..=comps.len()).rev() {
-        let mut cand = PathBuf::from("/");
-        for c in &comps[..take] {
-            cand.push(c);
-        }
-        if let Ok(canon) = fs::canonicalize(&cand) {
-            let mut out = canon;
-            for c in &comps[take..] {
-                out.push(c);
-            }
-            return out;
-        }
-    }
-    let mut out = PathBuf::from("/");
-    for c in &comps {
-        out.push(c);
+    if out.as_os_str().is_empty() {
+        out.push("/");
     }
     out
 }
