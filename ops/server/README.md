@@ -5,14 +5,14 @@
 | 파일 | 하는 일 |
 |---|---|
 | `bin/klaw-rc-start` | Remote Control 호스트(`claude remote-control`)가 없으면 tmux 안에 띄웁니다. 이미 떠 있으면 아무것도 하지 않습니다. 끝나면 30초 뒤 다시 띄웁니다. |
-| `bin/klaw-health` | 5분마다 이 계정의 상주 서비스(`klaw-*`, enable 되고 oneshot 이 아닌 것)와 Remote Control 을 보고, 내려간 것만 다시 띄웁니다. 부팅 뒤 첫 점검은 Discord 에 한 번 알리고, 그 뒤에는 고친 것이 있을 때만 알립니다. |
+| `bin/klaw-health` | 5분마다 이 계정의 상주 서비스(`klaw-*`, enable 되고 oneshot 이 아닌 것)와 Remote Control 을 보고, 내려간 것만 다시 띄웁니다. 부팅 뒤 첫 점검은 Discord 에 한 번 알리고, 그 뒤에는 고친 것이 있을 때만 알립니다. 점검 목록을 읽지 못했거나 점검 대상이 0건이면 "모두 떠 있음"이 아니라 그 사실을 알리고, 5분(`KLAW_HEALTH_STARTING_GRACE_SEC`, 시험·디버깅용) 넘게 `activating`·`reloading` 에 머문 유닛은 멈춘 것으로 보고 다시 시작하며, Remote Control 점검 스크립트의 실행 실패·깨진 링크도 실패로 기록합니다. 이상이 있으면 `--dry-run` 도 종료 코드 `1` 로 끝납니다(#733). |
 | `bin/klaw-queue`, `klaw-queue-rs/` | 운영체제 전반의 동적 리소스 큐입니다(Rust 엔진 + Python 호환 래퍼, #241, #334). 다중 레인(`bypass`·`interactive`·`build`·`heavy`·`background`), DRF·EDF-SRPT·ILS/SA 백필링, EWMA 유휴 예약 회수, Gradient-AIMD 슬롯, 긴급 바이패스(`--bypass`, 저우선순위 cgroup 선점)를 지원하며 GitHub Actions(`server-check`, `corpus-build`)와 100% 호환됩니다. |
 | `bin/klaw-queue-board`, `systemd/klaw-queue-board.service` | OS·빌드 줄 관제 현황판. Discord 채널(`build-queue`)에 메시지 하나를 두고, `klaw-queue --status --json`의 OS 전반 텔레메트리(메모리·유휴 회수가능·코어 히트맵·Load Avg·PSI CPU/Mem/IO·디스크·자동 슬롯)와 레인별/바이패스(`⚡BYPASS`)/선점(`🧊`)·탄력(`🔄`) 실행 작업, 실행 중 빌드 로그(`📜 실행 중 빌드 로그`), GitHub Actions 단계 진행·최근 실패 오류 로그(`⚙️ GitHub Actions`), 대기열, 최근 완료(실패 시 마지막 로그 포함)를 5초마다 실시간 갱신합니다(#254, #263, #266, #334, #509, #516). |
 | `systemd/klaw-rc.service` | 부팅 때 `klaw-rc-start` 를 부릅니다. 멈춰도 tmux 는 끄지 않습니다(`KillMode=none`). |
 | `systemd/klaw-health.{service,timer}` | 부팅 2분 뒤와 5분마다 `klaw-health` 를 부릅니다. |
 | `bin/psi_guard.py` | 메모리 압력(PSI `/proc/pressure/memory`)과 가용 메모리로 ok/warn/crit 를 정합니다. warn 에서 지정한 이 계정의 빌드 cgroup 을 `cgroup.freeze` 로 멈추고, crit 에서 지정한 사용자 유닛(검색엔진 등)을 내립니다. 조용해지면 되돌립니다. 끝나거나 죽어도 멈춘 것을 풉니다. |
-| `bin/klaw-psi-notify` | `psi_guard` 상태를 Discord 에 고정한 메시지 하나로 계속 고칩니다. crit 에 들어갈 때만 새 메시지로 멘션하고 ok 로 돌아오면 그 메시지를 지웁니다. |
-| `bin/klaw-boot-report` | 부팅 때 한 번, 이전 부팅이 정상 종료였는지와 전역 OOM kill 수를 Discord 에 알립니다. |
+| `bin/klaw-psi-notify` | `psi_guard` 가 수준을 바꿀 때 표준 입력으로 받은 상태를 Discord 에 알립니다. `critical`·`warning` 같은 표기는 같은 수준으로 읽고, 알 수 없는 수준·빈 입력·깨진 JSON 은 정상 복귀로 흘리지 않고 경고로 알린 뒤 종료 코드 `2` 로 끝납니다. 넘어온 값은 한 줄로 정리해 넣고, PSI·가용 메모리가 범위를 벗어나면 그대로 쓰지 않습니다(#733). |
+| `bin/klaw-boot-report` | 부팅 때 한 번, 이전 부팅의 커널 오류와 pstore 덤프를 Discord 에 알립니다. `journalctl -b -1` 조회가 실패하면 "오류 없음"이 아니라 조회 실패로 알리고 종료 코드 `1` 로 끝나며, 저널에 이전 부팅이 없는 경우(첫 부팅·회전)는 따로 적습니다. `-p err..emerg` 로 가져온 줄은 키워드가 없어도 오류로 세고, 가장 최근 12줄을 싣습니다(#733). |
 | `systemd/klaw-psi-guard.service`, `systemd/klaw-boot-report.service` | 위 두 가지를 사용자 유닛으로 띄웁니다. 설정은 `~/.config/klaw/psi-guard.env`(`PSI_ARGS`, `MENTION`, `DCARD_DIR`, `CHANNEL`). |
 | `root/harden_runner.sh` | GitHub Actions self-hosted runner 서비스(`actions.runner.*.service`)에 메모리 상한(기본 8G, swap 0)과 권한 제한(`NoNewPrivileges`, `ProtectSystem=full` 등)을 drop-in 으로 덧붙입니다. runner 가 작업 중이면 다시 띄우지 않습니다. runner 계정이 관리자·docker 무리에 있으면 경고합니다(#161). |
 | `root/apply_oom_server.sh` | 서버 전역(root): 사용자별 `MemoryHigh` 36G·`MemoryMax` 40G, oomd 가 SSH 세션을 포함한 사용자 slice 와 swap 을 봄, softdog + `RuntimeWatchdogSec=60s`, 패닉·소프트 락업 10초 뒤 재부팅. 빌드가 돌거나 36G 넘게 쓰는 사용자가 있으면 멈춥니다. |
@@ -26,7 +26,7 @@
 
 ```bash
 RC_DIR=<Remote Control 폴더> ops/server/install.sh
-klaw-health --dry-run        # 무엇을 다시 띄울지 미리 보기
+klaw-health --dry-run        # 무엇을 다시 띄울지 미리 보기 (내려간 유닛 등 이상이 있으면 종료 코드 1)
 ```
 
 설정 파일은 `~/.config/klaw/` 에 있습니다.

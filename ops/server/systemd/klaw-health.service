@@ -5,3 +5,5 @@ Description=klaw: 상주 서비스와 Remote Control 점검, 내려간 것만 �
 Type=oneshot
 ExecStart=%h/.local/bin/klaw-health --quiet
 MemoryMax=128M
+# 점검에서 이상(내려간 유닛·점검 대상 0건·점검 목록 읽기 실패)을 찾으면 종료 코드 1 로 끝나
+# 유닛이 failed 로 남습니다. 매 실행 바뀌지 않는 실패는 여기서 확인합니다 (#733).

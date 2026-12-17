@@ -336,7 +336,8 @@ exit 0
         .env("PATH", &test_path)
         .output()
         .expect("run klaw-health --dry-run");
-    assert_eq!(dry.status.code(), Some(0));
+    // 내려간 유닛이 있으면 미리보기도 종료 코드로 알린다 (#733).
+    assert_eq!(dry.status.code(), Some(1));
     let calls = fs::read_to_string(&log_file).unwrap_or_default();
     assert!(
         !calls.contains("klaw-demo.service"),
