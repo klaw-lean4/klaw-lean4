@@ -35,6 +35,7 @@ pub const CORPUS_KEYS: &[&str] = &[
     "resolved",
     "quantity_conflicts",
     "definition_conflicts",
+    "farkas_conflicts",
     "audit_declarations",
     "audit_runs",
 ];
@@ -55,22 +56,44 @@ pub fn iso_date(text: &str) -> Option<String> {
     Some(format!("{}-{}-{}", &caps[1], &caps[2], &caps[3]))
 }
 
-pub fn load_obj(path: &Path) -> Option<Map<String, Value>> {
-    let text = fs::read_to_string(path).ok()?;
-    let v: Value = serde_json::from_str(&text).ok()?;
-    v.as_object().cloned()
+pub fn load_obj_checked(path: &Path) -> Result<Option<Map<String, Value>>, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: 읽기 실패: {e}", path.display())),
+    };
+    let v: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("{}: JSON 파싱 실패: {e}", path.display()))?;
+    v.as_object()
+        .cloned()
+        .map(Some)
+        .ok_or_else(|| format!("{}: JSON 객체가 아님", path.display()))
 }
 
-pub fn records(path: &Path) -> Option<Vec<Value>> {
-    let text = fs::read_to_string(path).ok()?;
+pub fn records_checked(path: &Path) -> Result<Option<Vec<Value>>, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: 읽기 실패: {e}", path.display())),
+    };
     let mut out = Vec::new();
-    for ln in text.lines() {
+    for (idx, ln) in text.lines().enumerate() {
         if ln.trim().is_empty() {
             continue;
         }
-        out.push(serde_json::from_str::<Value>(ln).ok()?);
+        let v = serde_json::from_str::<Value>(ln)
+            .map_err(|e| format!("{}:{}: JSONL 파싱 실패: {e}", path.display(), idx + 1))?;
+        out.push(v);
     }
-    Some(out)
+    Ok(Some(out))
+}
+
+pub fn load_obj(path: &Path) -> Option<Map<String, Value>> {
+    load_obj_checked(path).ok().flatten()
+}
+
+pub fn records(path: &Path) -> Option<Vec<Value>> {
+    records_checked(path).ok().flatten()
 }
 
 pub fn parts(out: &Path) -> BTreeMap<String, Vec<PathBuf>> {
@@ -185,13 +208,13 @@ fn audit_count(d: &Path) -> Option<i64> {
     None
 }
 
-fn one(d: &Path) -> Map<String, Value> {
+fn one(d: &Path) -> Result<Map<String, Value>, String> {
     let mut m: Map<String, Value> = CORPUS_KEYS
         .iter()
         .map(|k| ((*k).to_string(), Value::Null))
         .collect();
-    let s = load_obj(&d.join("summary.json"));
-    let c = load_obj(&d.join("coverage.json"));
+    let s = load_obj_checked(&d.join("summary.json"))?;
+    let c = load_obj_checked(&d.join("coverage.json"))?;
     if let Some(ref so) = s {
         for k in ["laws", "refs", "refs_ok", "roundtrip_checked", "roundtrip_ok"] {
             if let Some(v) = so.get(k).and_then(Value::as_i64) {
@@ -206,15 +229,16 @@ fn one(d: &Path) -> Map<String, Value> {
             }
         }
     }
-    let recs: HashMap<&str, Option<Vec<Value>>> = [
+    let mut recs: HashMap<&str, Option<Vec<Value>>> = HashMap::new();
+    for k in [
         "conflicts",
         "quantity_conflicts",
         "definition_conflicts",
+        "farkas_conflicts",
         "resolved",
-    ]
-    .into_iter()
-    .map(|k| (k, records(&d.join(format!("{k}.jsonl")))))
-    .collect();
+    ] {
+        recs.insert(k, records_checked(&d.join(format!("{k}.jsonl")))?);
+    }
     for (k, v) in &recs {
         if let Some(arr) = v {
             m.insert((*k).into(), json!(arr.len() as i64));
@@ -232,10 +256,19 @@ fn one(d: &Path) -> Map<String, Value> {
             }
         }
         if graded_ok {
-            for k in ["conflicts", "quantity_conflicts", "definition_conflicts"] {
+            for k in [
+                "conflicts",
+                "quantity_conflicts",
+                "definition_conflicts",
+                "farkas_conflicts",
+            ] {
                 if let Some(Some(arr)) = recs.get(k) {
                     for r in arr {
-                        if let Some(gr) = r.get("grade").and_then(Value::as_str) {
+                        let gr = r
+                            .get("grade")
+                            .and_then(Value::as_str)
+                            .unwrap_or(if k == "farkas_conflicts" { "C" } else { "" });
+                        if !gr.is_empty() {
                             *g.entry(gr.to_string()).or_insert(0) += 1;
                         }
                     }
@@ -257,7 +290,7 @@ fn one(d: &Path) -> Map<String, Value> {
         m.insert("audit_declarations".into(), json!(ad));
         m.insert("audit_runs".into(), json!(1));
     }
-    m
+    Ok(m)
 }
 
 fn merge(rows: &[Map<String, Value>]) -> Map<String, Value> {
@@ -326,8 +359,9 @@ fn source_rank(s: &str) -> u8 {
         "conflict" => 0,
         "quantity_conflict" => 1,
         "definition_conflict" => 2,
-        "fault" => 3,
-        _ => 4,
+        "farkas_conflict" => 3,
+        "fault" => 4,
+        _ => 5,
     }
 }
 
@@ -707,6 +741,57 @@ fn sample_from_definition(r: &Value) -> Option<SampleItem> {
     })
 }
 
+fn sample_from_farkas(r: &Value) -> Option<SampleItem> {
+    let grade = r.get("grade").and_then(Value::as_str).unwrap_or("C").to_string();
+    let kind = r
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("기한 모순")
+        .to_string();
+    let cons = r.get("constraints").and_then(Value::as_array)?;
+    let c0 = cons.first()?;
+    let l0 = side_law_name(c0);
+    let l1 = cons.get(1).map(side_law_name).unwrap_or_default();
+    let law = if l0.is_empty() {
+        clean_text(r.get("fam").and_then(Value::as_str).unwrap_or(""), 60)
+    } else if l1.is_empty() || l0 == l1 {
+        l0
+    } else {
+        format!("{l0} ↔ {l1}")
+    };
+    if law.is_empty() {
+        return None;
+    }
+    let a0 = format_art_loc(c0.get("art"), c0.get("para"), c0.get("item"));
+    let a1 = cons
+        .get(1)
+        .map(|v| format_art_loc(v.get("art"), v.get("para"), v.get("item")))
+        .unwrap_or_default();
+    let art = if a1.is_empty() || a0 == a1 {
+        a0
+    } else {
+        format!("{a0} ↔ {a1}")
+    };
+    let summary = clean_text(
+        &format!("기한 제약 {}건이 함께 성립할 수 없음", cons.len()),
+        120,
+    );
+    let quote = c0
+        .get("text")
+        .and_then(Value::as_str)
+        .map(|q| clean_text(q, 100))
+        .unwrap_or_default();
+    Some(SampleItem {
+        grade,
+        source: "farkas_conflict",
+        kind,
+        law,
+        art,
+        summary,
+        quote,
+    })
+}
+
 fn push_bucket_sample(
     buckets: &mut BTreeMap<(u8, u8, String), Vec<SampleItem>>,
     cand: SampleItem,
@@ -736,23 +821,28 @@ fn stream_jsonl_samples<F>(
     path: &Path,
     buckets: &mut BTreeMap<(u8, u8, String), Vec<SampleItem>>,
     mut convert: F,
-) where
+) -> Result<(), String>
+where
     F: FnMut(&Value) -> Option<SampleItem>,
 {
-    let Ok(file) = fs::File::open(path) else {
-        return;
+    let file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{}: 읽기 실패: {e}", path.display())),
     };
     let reader = BufReader::new(file);
-    for line in reader.lines().map_while(Result::ok) {
+    for (idx, line_res) in reader.lines().enumerate() {
+        let line = line_res.map_err(|e| format!("{}:{}: 읽기 실패: {e}", path.display(), idx + 1))?;
         if line.trim().is_empty() {
             continue;
         }
-        if let Ok(v) = serde_json::from_str::<Value>(&line) {
-            if let Some(item) = convert(&v) {
-                push_bucket_sample(buckets, item);
-            }
+        let v = serde_json::from_str::<Value>(&line)
+            .map_err(|e| format!("{}:{}: JSONL 파싱 실패: {e}", path.display(), idx + 1))?;
+        if let Some(item) = convert(&v) {
+            push_bucket_sample(buckets, item);
         }
     }
+    Ok(())
 }
 
 fn sanitize_sample(mut s: SampleItem) -> Option<SampleItem> {
@@ -766,24 +856,29 @@ fn sanitize_sample(mut s: SampleItem) -> Option<SampleItem> {
     Some(s)
 }
 
-fn collect_corpus_samples(dirs: &[PathBuf]) -> Vec<Value> {
+fn collect_corpus_samples(dirs: &[PathBuf]) -> Result<Vec<Value>, String> {
     let mut buckets: BTreeMap<(u8, u8, String), Vec<SampleItem>> = BTreeMap::new();
     for p in dirs {
-        stream_jsonl_samples(&p.join("faults.jsonl"), &mut buckets, sample_from_fault);
-        stream_jsonl_samples(&p.join("conflicts.jsonl"), &mut buckets, sample_from_conflict);
+        stream_jsonl_samples(&p.join("faults.jsonl"), &mut buckets, sample_from_fault)?;
+        stream_jsonl_samples(&p.join("conflicts.jsonl"), &mut buckets, sample_from_conflict)?;
         stream_jsonl_samples(
             &p.join("quantity_conflicts.jsonl"),
             &mut buckets,
             sample_from_quantity,
-        );
+        )?;
         stream_jsonl_samples(
             &p.join("definition_conflicts.jsonl"),
             &mut buckets,
             sample_from_definition,
-        );
+        )?;
+        stream_jsonl_samples(
+            &p.join("farkas_conflicts.jsonl"),
+            &mut buckets,
+            sample_from_farkas,
+        )?;
     }
     if buckets.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut out = Vec::with_capacity(MAX_SAMPLES_PER_CORPUS);
     for round in 0..SAMPLE_BUCKET_CAP {
@@ -801,10 +896,10 @@ fn collect_corpus_samples(dirs: &[PathBuf]) -> Vec<Value> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
-fn detail(corpora: &BTreeMap<String, Vec<PathBuf>>, out: &Path) -> Value {
+fn detail(corpora: &BTreeMap<String, Vec<PathBuf>>, out: &Path) -> Result<Value, String> {
     let mut d_levels = Map::new();
     let mut d_reasons = Map::new();
     let mut d_tails = Map::new();
@@ -818,7 +913,7 @@ fn detail(corpora: &BTreeMap<String, Vec<PathBuf>>, out: &Path) -> Value {
         let mut tails: HashMap<String, i64> = HashMap::new();
         let mut faults: BTreeMap<String, i64> = BTreeMap::new();
         for p in dirs {
-            if let Some(c) = load_obj(&p.join("coverage.json")) {
+            if let Some(c) = load_obj_checked(&p.join("coverage.json"))? {
                 if let Some(bl) = c.get("by_level").and_then(Value::as_object) {
                     for (lv, v) in bl {
                         let ok = v.get("ok").and_then(Value::as_i64).unwrap_or(0);
@@ -849,7 +944,7 @@ fn detail(corpora: &BTreeMap<String, Vec<PathBuf>>, out: &Path) -> Value {
                     }
                 }
             }
-            if let Some(s) = load_obj(&p.join("summary.json")) {
+            if let Some(s) = load_obj_checked(&p.join("summary.json"))? {
                 if let Some(fs_map) = s.get("faults").and_then(Value::as_object) {
                     for (k, v) in fs_map {
                         *faults.entry(k.clone()).or_insert(0) += v.as_i64().unwrap_or(0);
@@ -880,13 +975,13 @@ fn detail(corpora: &BTreeMap<String, Vec<PathBuf>>, out: &Path) -> Value {
             name.clone(),
             Value::Object(faults.into_iter().map(|(k, v)| (k, json!(v))).collect()),
         );
-        let samples = collect_corpus_samples(dirs);
+        let samples = collect_corpus_samples(dirs)?;
         if !samples.is_empty() {
             d_samples.insert(name.clone(), Value::Array(samples));
         }
     }
 
-    if let Some(sa) = load_obj(&out.join("source_audit.json")) {
+    if let Some(sa) = load_obj_checked(&out.join("source_audit.json"))? {
         if let Some(cats) = sa.get("categories").and_then(Value::as_object) {
             for (code, e) in cats {
                 let body = e.get("body").unwrap_or(&Value::Null);
@@ -902,14 +997,14 @@ fn detail(corpora: &BTreeMap<String, Vec<PathBuf>>, out: &Path) -> Value {
         }
     }
 
-    json!({
+    Ok(json!({
         "levels": d_levels,
         "fail_reason": d_reasons,
         "unknown_tails": d_tails,
         "faults": d_faults,
         "samples": d_samples,
         "sources": d_sources,
-    })
+    }))
 }
 
 fn snapshot_hash(snap: Option<&Path>) -> Option<String> {
@@ -1083,7 +1178,7 @@ pub fn collect(
     snap: Option<&Path>,
     peak: Option<i64>,
 ) -> Result<(Value, Value), String> {
-    let st = load_obj(&out.join("build_status.json")).unwrap_or_default();
+    let st = load_obj_checked(&out.join("build_status.json"))?.unwrap_or_default();
     if let Some(res) = st.get("result").and_then(Value::as_str) {
         if res != "ok" {
             return Err(format!("성공한 빌드가 아님: {res}"));
@@ -1103,12 +1198,16 @@ pub fn collect(
         let mut m = if name == "ordin" && want > dirs.len() {
             CORPUS_KEYS.iter().map(|k| ((*k).to_string(), Value::Null)).collect()
         } else {
-            let rows: Vec<Map<String, Value>> = dirs.iter().map(|d| one(d)).collect();
+            let mut rows = Vec::with_capacity(dirs.len());
+            for d in dirs {
+                rows.push(one(d)?);
+            }
             merge(&rows)
         };
-        // 샤드 병합 결과에 최상위 summary.json 이 있으면 병합본의 laws·roundtrip 지표를 우선 반영한다.
-        if dirs.len() > 1 {
-            if let Some(merged_s) = load_obj(&out.join(name).join("summary.json")) {
+        // 샤드 구조(단일 샤드 p00 포함)에 최상위 summary.json 이 있으면 병합본의 laws·roundtrip 지표를 우선 반영한다.
+        let is_sharded = dirs.iter().any(|d| d != &out.join(name));
+        if is_sharded {
+            if let Some(merged_s) = load_obj_checked(&out.join(name).join("summary.json"))? {
                 for &k in &["laws", "roundtrip_checked", "roundtrip_ok"] {
                     if let Some(v) = merged_s.get(k).and_then(Value::as_i64) {
                         m.insert(k.into(), json!(v));
@@ -1196,7 +1295,7 @@ pub fn collect(
     if !errs.is_empty() {
         return Err(format!("지표 줄이 스키마와 다름: {}", errs.join("; ")));
     }
-    Ok((row, detail(&corpora, out)))
+    Ok((row, detail(&corpora, out)?))
 }
 
 pub fn run(args: &[String]) -> i32 {
@@ -1228,6 +1327,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut snap: Option<PathBuf> = None;
     let mut peak: Option<i64> = None;
     let mut findings = PathBuf::from("docs/ir-report/findings.jsonl");
+    let mut findings_explicit = false;
     let mut snap_date = String::new();
 
     let mut i = 1;
@@ -1251,6 +1351,7 @@ pub fn run(args: &[String]) -> i32 {
             }
             "--findings" if i + 1 < args.len() => {
                 findings = PathBuf::from(&args[i + 1]);
+                findings_explicit = true;
                 i += 2;
             }
             "--snap-date" if i + 1 < args.len() => {
@@ -1288,8 +1389,24 @@ pub fn run(args: &[String]) -> i32 {
                 return 1;
             }
         };
-        let f_items = ir_findings::load(&findings).unwrap_or_default();
-        let fib = ir_findings::in_build(&f_items, &od);
+        let f_items = if findings_explicit || findings.exists() {
+            match ir_findings::load(&findings) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let fib = match ir_findings::in_build_checked(&f_items, &od) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        };
         let when = row.get("finished").and_then(Value::as_str).unwrap_or("").to_string();
         (
             json!({"type": "build", "row": row, "detail": det, "findings_in_build": fib}),
@@ -1356,7 +1473,7 @@ mod tests {
         let p = parts(&dir);
         let ord_dirs = p.get("ordin").expect("ordin shards detected");
         assert_eq!(ord_dirs.len(), 2);
-        let rows: Vec<_> = ord_dirs.iter().map(|d| one(d)).collect();
+        let rows: Vec<_> = ord_dirs.iter().map(|d| one(d).unwrap()).collect();
         let m = merge(&rows);
         assert_eq!(m["conflicts"], 2);
         assert_eq!(m["grade_b"], 1);
@@ -1436,7 +1553,7 @@ mod tests {
         )
         .unwrap();
 
-        let m = one(&dir);
+        let m = one(&dir).unwrap();
         assert_eq!(m["grade_a"], 3);
         assert_eq!(m["grade_m"], 2);
         assert!(m["grade_b"].is_null());
@@ -1480,8 +1597,8 @@ mod tests {
         fs::write(dir2.join("quantity_conflicts.jsonl"), q_lines.join("\n") + "\n").unwrap();
         fs::write(dir2.join("conflicts.jsonl"), c_lines.join("\n") + "\n").unwrap();
 
-        let s1 = collect_corpus_samples(&[dir1.clone()]);
-        let s2 = collect_corpus_samples(&[dir2.clone()]);
+        let s1 = collect_corpus_samples(&[dir1.clone()]).unwrap();
+        let s2 = collect_corpus_samples(&[dir2.clone()]).unwrap();
         assert_eq!(s1, s2, "입력 줄 순서에 무관하게 동일 샘플이 나와야 한다");
         assert_eq!(s1.len(), 5);
         // 등급 순서 A → B → C → M 유지 확인
@@ -1535,5 +1652,113 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn farkas_conflicts_included_in_metrics_samples_and_findings_619() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_farkas_619_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let law_dir = dir.join("law");
+        fs::create_dir_all(&law_dir).unwrap();
+        fs::write(
+            law_dir.join("summary.json"),
+            r#"{"laws":2,"refs":1,"refs_ok":1,"faults":{}}"#,
+        )
+        .unwrap();
+        fs::write(law_dir.join("conflicts.jsonl"), "").unwrap();
+        fs::write(law_dir.join("quantity_conflicts.jsonl"), "").unwrap();
+        fs::write(law_dir.join("definition_conflicts.jsonl"), "").unwrap();
+        fs::write(
+            law_dir.join("farkas_conflicts.jsonl"),
+            r#"{"grade":"C","kind":"기한 모순","fam":"가상법","lin":[1,1],"constraints":[{"law":"가상법","art":"제5조","w":10,"from":"신청","to":"결정","text":"10일 이내"},{"law":"가상법 시행령","art":"제3조","w":-15,"from":"결정","to":"신청","text":"15일 이후"}]}"#,
+        )
+        .unwrap();
+
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let (row, det) = collect(&dir, commit, None, None).unwrap();
+        assert_eq!(row["corpora"]["law"]["farkas_conflicts"], 1);
+        assert_eq!(row["corpora"]["law"]["grade_c"], 1);
+        let samps = det["samples"]["law"].as_array().expect("law samples");
+        assert!(
+            samps.iter().any(|s| s["source"] == "farkas_conflict" && s["kind"] == "기한 모순"),
+            "farkas_conflict 샘플이 포함되어야 함: {samps:?}"
+        );
+
+        let items = vec![json!({
+            "id": "F-farkas-1",
+            "kind": "기한 모순",
+            "places": [
+                {"law": "가상법", "art": "제5조"},
+                {"law": "가상법 시행령", "art": "제3조"}
+            ]
+        })];
+        let fib = ir_findings::in_build_checked(&items, &dir).unwrap();
+        assert_eq!(fib.get("F-farkas-1"), Some(&true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_jsonl_and_explicit_findings_fail_instead_of_silent_drop_619() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_corrupt_619_{}", std::process::id()));
+        let out_to = dir.join("pack_out");
+        let _ = fs::remove_dir_all(&dir);
+        let law_dir = dir.join("law");
+        fs::create_dir_all(&law_dir).unwrap();
+        fs::create_dir_all(&out_to).unwrap();
+        fs::write(law_dir.join("summary.json"), r#"{"laws":1,"refs":0,"refs_ok":0,"faults":{}}"#).unwrap();
+        fs::write(law_dir.join("conflicts.jsonl"), "{broken json\n").unwrap();
+        fs::write(law_dir.join("quantity_conflicts.jsonl"), "").unwrap();
+        fs::write(law_dir.join("definition_conflicts.jsonl"), "").unwrap();
+
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        assert!(collect(&dir, commit, None, None).is_err(), "손상된 conflicts.jsonl 은 오류여야 함");
+
+        // conflicts.jsonl 을 복구한 뒤 존재하지 않는 --findings 인자를 넘기면 pack 이 실패해야 함
+        fs::write(law_dir.join("conflicts.jsonl"), "").unwrap();
+        let rc = run(&[
+            "pack".into(),
+            dir.display().to_string(),
+            "--commit".into(),
+            commit.into(),
+            "--to".into(),
+            out_to.display().to_string(),
+            "--findings".into(),
+            dir.join("missing_findings.jsonl").display().to_string(),
+        ]);
+        assert_eq!(rc, 1, "누락된 --findings 는 비0 종료여야 함");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_shard_p00_inherits_top_level_summary_and_audit_619() {
+        let dir = std::env::temp_dir().join(format!("klaw_ir_p00_619_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("ordin/p00")).unwrap();
+        fs::write(
+            dir.join("ordin/summary.json"),
+            r#"{"laws":50,"roundtrip_checked":10,"roundtrip_ok":9,"shards":["p00"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ordin/lake.log"),
+            "info: axiom audit ok: 77 declarations\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ordin/p00/summary.json"),
+            r#"{"laws":12,"refs":5,"refs_ok":5,"faults":{}}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("ordin/p00/conflicts.jsonl"), "").unwrap();
+        fs::write(dir.join("ordin/p00/quantity_conflicts.jsonl"), "").unwrap();
+        fs::write(dir.join("ordin/p00/definition_conflicts.jsonl"), "").unwrap();
+
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let (row, _) = collect(&dir, commit, None, None).unwrap();
+        assert_eq!(row["corpora"]["ordin"]["laws"], 50);
+        assert_eq!(row["corpora"]["ordin"]["roundtrip_checked"], 10);
+        assert_eq!(row["corpora"]["ordin"]["roundtrip_ok"], 9);
+        assert_eq!(row["corpora"]["ordin"]["audit_declarations"], 77);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

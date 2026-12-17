@@ -87,10 +87,11 @@ fn walk_manifest(root: &Path, cur: &Path, out: &mut BTreeMap<String, FileEntry>)
 
 /// 스냅샷 디렉터리의 결정적 파일 매니페스트와 단일 해시를 계산한다(`.syncing` 제외).
 pub fn snapshot_manifest(snap_dir: &Path) -> Result<(BTreeMap<String, FileEntry>, String), String> {
-    let mut entries = BTreeMap::new();
-    if snap_dir.is_dir() {
-        walk_manifest(snap_dir, snap_dir, &mut entries)?;
+    if !snap_dir.is_dir() {
+        return Err(format!("snapshot directory not found: {}", snap_dir.display()));
     }
+    let mut entries = BTreeMap::new();
+    walk_manifest(snap_dir, snap_dir, &mut entries)?;
     let mut h = Sha256::new();
     for (rel, rec) in &entries {
         h.update(format!("{rel}\0{}\0{}\n", rec.size, rec.sha256).as_bytes());
@@ -114,20 +115,47 @@ fn cmd_stdout(prog: &str, args: &[&str]) -> String {
         .unwrap_or_else(|| "missing".into())
 }
 
-/// Rust·Lean 툴체인 버전과 핵심 매니페스트 파일 해시를 묶은 결정적 해시.
-pub fn toolchain_hash(repo_root: Option<&Path>) -> String {
+const TOOLCHAIN_INPUT_FILES: &[&str] = &[
+    "lean/lean-toolchain",
+    "rust/Cargo.toml",
+    "rust/Cargo.lock",
+    "rust/ksem-front/norm_rules.json",
+    "ops/remote/Cargo.toml",
+    "ops/remote/Cargo.lock",
+];
+
+/// Rust·Lean 툴체인 버전과 현재 저장소의 핵심 매니페스트 파일 해시를 묶은 결정적 해시.
+/// `repo_root`가 주어졌는데 디렉터리가 없거나 필수 파일이 누락·읽기 실패하면 오류를 반환한다 (#622).
+pub fn toolchain_hash_checked(repo_root: Option<&Path>) -> Result<String, String> {
     let mut parts = vec![
         format!("rustc={}", cmd_stdout("rustc", &["--version"])),
         format!("cargo={}", cmd_stdout("cargo", &["--version"])),
     ];
     if let Some(rr) = repo_root {
-        for rel in [
-            "lean/lean-toolchain",
-            "rust/Cargo.toml",
-            "rust/Cargo.lock",
-            "ksem/ksem.py",
-            "ksem/klawc.py",
-        ] {
+        if !rr.is_dir() {
+            return Err(format!("repo root not found: {}", rr.display()));
+        }
+        for rel in TOOLCHAIN_INPUT_FILES {
+            let p = rr.join(rel);
+            let h = sha256_file(&p)
+                .map_err(|e| format!("missing or unreadable toolchain input {}: {e}", p.display()))?;
+            parts.push(format!("file:{rel}={h}"));
+        }
+    }
+    Ok(sha256_hex(parts.join("\n").as_bytes()))
+}
+
+/// Rust·Lean 툴체인 버전과 핵심 매니페스트 파일 해시를 묶은 결정적 해시(호환 래퍼).
+pub fn toolchain_hash(repo_root: Option<&Path>) -> String {
+    if let Ok(h) = toolchain_hash_checked(repo_root) {
+        return h;
+    }
+    let mut parts = vec![
+        format!("rustc={}", cmd_stdout("rustc", &["--version"])),
+        format!("cargo={}", cmd_stdout("cargo", &["--version"])),
+    ];
+    if let Some(rr) = repo_root {
+        for rel in TOOLCHAIN_INPUT_FILES {
             let p = rr.join(rel);
             if let Ok(h) = sha256_file(&p) {
                 parts.push(format!("file:{rel}={h}"));

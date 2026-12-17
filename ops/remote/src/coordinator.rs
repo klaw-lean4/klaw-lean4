@@ -491,7 +491,7 @@ impl Coordinator {
                 return reject(&format!("pin_mismatch: {}", diffs.join(",")));
             }
             let res = self.store.put_result(&job.shard_id, data, expected_sha256, worker_alias);
-            if res.status == "rejected" {
+            if res.status == "rejected" || res.status == "io_error" {
                 return res;
             }
             if res.status == "determinism_failed" {

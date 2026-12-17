@@ -73,6 +73,17 @@ pub struct RemoteWorker {
     pub policy: AdmissionPolicy,
 }
 
+fn is_safe_shard_id(shard_id: &str) -> bool {
+    if shard_id.is_empty() {
+        return false;
+    }
+    let mut comps = Path::new(shard_id).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
 impl RemoteWorker {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -189,12 +200,25 @@ impl RemoteWorker {
             });
         };
 
-        let out_dir = work_dir.join(&job.shard_id);
+        if !is_safe_shard_id(&job.shard_id) {
+            let err = format!("unsafe shard_id: {}", job.shard_id);
+            let _ = coord.release_lease(&job.job_id, &self.alias, &lease.token, &err, now);
+            return Err(err);
+        }
+
+        // 매 실행마다 격리된 빈 임시 디렉터리를 사용해 과거 잔류 파일 혼입을 막는다 (#622).
+        static RUN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let run_seq = RUN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let out_dir = work_dir.join(format!("{}.run-{}-{}", job.shard_id, std::process::id(), run_seq));
+        if out_dir.exists() {
+            let _ = fs::remove_dir_all(&out_dir);
+        }
         let exec_res: Result<(Vec<u8>, String), String> = (|| {
             fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
             run_shard_fn(&job, &out_dir)?;
             pack_result_dir(&out_dir)
         })();
+        let _ = fs::remove_dir_all(&out_dir);
         let (data, sha) = match exec_res {
             Ok(pair) => pair,
             Err(e) => {
@@ -205,6 +229,17 @@ impl RemoteWorker {
         };
 
         match coord.submit_result(&job.job_id, &self.alias, &lease.token, &self.pin, &data, &sha, now) {
+            Ok(resp) if resp.status == "io_error" => {
+                self.buffer
+                    .enqueue(&job.job_id, &job.shard_id, &lease.token, self.pin.clone(), &data, &sha)?;
+                Ok(StepOutcome {
+                    status: "buffered".into(),
+                    reason: resp.reason,
+                    job_id: Some(job.job_id),
+                    buffered: self.buffer.count(),
+                    result: None,
+                })
+            }
             Ok(resp) => Ok(StepOutcome {
                 status: "submitted".into(),
                 reason: None,

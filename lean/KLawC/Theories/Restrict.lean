@@ -44,16 +44,19 @@ theorem unavoidable (Ra Rb : List Nat) (h : covers Ra Rb = true) :
 def inW (lo : Nat) (hi : Option Nat) (t : Nat) : Bool :=
   decide (lo ≤ t) && (match hi with | none => true | some h => decide (t ≤ h))
 
-/-- 구간 포함 `[la, ha] ⊆ [lb, hb]`. -/
-def subW (la : Nat) (ha : Option Nat) (lb : Nat) (hb : Option Nat) : Bool :=
-  decide (lb ≤ la) && (match hb, ha with
-    | none, _ => true
-    | some _, none => false
-    | some b, some a => decide (a ≤ b))
+/-- 구간 포함 `[la, ha] ⊆ [lb, hb]`. 빈 의무 구간(`ha = some a` 이고 `a < la`)은 공집합이므로 늘 포함된다 (#607). -/
+def subW (la : Nat) : Option Nat → Nat → Option Nat → Bool
+  | some a, lb, none => decide (a < la) || decide (lb ≤ la)
+  | some a, lb, some b => decide (a < la) || (decide (lb ≤ la) && decide (a ≤ b))
+  | none, lb, none => decide (lb ≤ la)
+  | none, _, some _ => false
 
 theorem window_unavoidable (la lb : Nat) (ha hb : Option Nat) (h : subW la ha lb hb = true) :
     ∀ t, inW la ha t = true → inW lb hb t = true := by
   intro t ht
   cases ha <;> cases hb <;> simp_all [inW, subW] <;> omega
+
+example : subW 10 (some 5) 20 (some 30) = true := by decide
+example : subW 10 (some 5) 20 (some 15) = true := by decide
 
 end KLawC.Restrict

@@ -33,24 +33,6 @@ fn rx() -> &'static Rx {
     })
 }
 
-const GANADA: [char; 28] = [
-    '가', '나', '다', '라', '마', '바', '사', '아', '자', '차', '카', '타', '파', '하',
-    '거', '너', '더', '러', '머', '버', '서', '어', '저', '처', '커', '터', '퍼', '허',
-];
-
-fn mok_no(s: &str) -> Option<i64> {
-    let ch = s.chars().next()?;
-    GANADA.iter().position(|&c| c == ch).map(|i| (i + 1) as i64)
-}
-
-fn moklabel(m: i64) -> String {
-    if (1..=GANADA.len() as i64).contains(&m) {
-        format!("{}목", GANADA[(m - 1) as usize])
-    } else {
-        format!("{m}목")
-    }
-}
-
 const PEN_MODS: [&str; 2] = ["PENALTY", "SANCTION"];
 const NONDUTY: [&str; 14] = [
     "DEF",
@@ -87,6 +69,25 @@ fn itemlabel(code: i64) -> String {
     }
 }
 
+/// 목 번호는 28자(가..하, 거..허) 표를 쓴다 (#621).
+const GANADA: [char; 28] = [
+    '가', '나', '다', '라', '마', '바', '사', '아', '자', '차', '카', '타', '파', '하',
+    '거', '너', '더', '러', '머', '버', '서', '어', '저', '처', '커', '터', '퍼', '허',
+];
+
+fn mok_no(s: &str) -> Option<i64> {
+    let ch = s.chars().next()?;
+    GANADA.iter().position(|&c| c == ch).map(|i| (i + 1) as i64)
+}
+
+fn moklabel(m: i64) -> String {
+    if (1..=GANADA.len() as i64).contains(&m) {
+        format!("{}목", GANADA[(m - 1) as usize])
+    } else {
+        format!("{m}목")
+    }
+}
+
 /// 공백이 제거된 인용 라벨에서 같은 법 내 대상 `(조, 항, 호, 목)` 목록을 엄격히 해석한다.
 /// 타법 인용·수식 꼬리(`에따른명령` 등)가 있으면 `None`(out_of_scope)을 돌려준다.
 fn parse_targets(lab: &str, r_art: i64, recs: &[Value], x: &Rx) -> Option<Vec<(Option<i64>, Option<i64>, Option<i64>, Option<i64>)>> {
@@ -109,10 +110,44 @@ fn parse_targets(lab: &str, r_art: i64, recs: &[Value], x: &Rx) -> Option<Vec<(O
     let mut cur_art: Option<Option<i64>> = None;
     let mut cur_para: Option<i64> = Some(0);
     let mut cur_item: Option<i64> = Some(0);
-    if let Some(s) = ["이법", "이영", "이규칙", "이조례"].iter().find_map(|p| rest.strip_prefix(p)) {
-        rest = s;
-    } else if let Some(s) = rest.strip_prefix("같은조") {
-        rest = s;
+    // klaw-resolve의 self_doc_tail_rx와 같은 자기 법령 지시어 집합(최장 일치 순: `이조례`/`이조약`이 `이조`보다 앞).
+    const SELF_DOC_PREFIXES: &[&str] = &[
+        "이시행규칙", "본시행규칙",
+        "이시행령", "본시행령",
+        "이의정서", "본의정서",
+        "이조례", "본조례",
+        "이조약", "본조약",
+        "이규칙", "본규칙",
+        "이규정", "본규정",
+        "이규약", "본규약",
+        "이지침", "본지침",
+        "이요령", "본요령",
+        "이세칙", "본세칙",
+        "이강령", "본강령",
+        "이학칙", "본학칙",
+        "이정관", "본정관",
+        "이훈령", "본훈령",
+        "이예규", "본예규",
+        "이고시", "본고시",
+        "이협약", "본협약",
+        "이협정", "본협정",
+        "이헌장", "본헌장",
+        "이약정", "본약정",
+        "이법", "본법",
+        "이영", "본영",
+    ];
+    for p in SELF_DOC_PREFIXES {
+        if let Some(s) = rest.strip_prefix(p) {
+            rest = s.strip_prefix('의').unwrap_or(s);
+            break;
+        }
+    }
+    if let Some(s) = rest
+        .strip_prefix("같은조")
+        .or_else(|| rest.strip_prefix("이조"))
+        .or_else(|| rest.strip_prefix("본조"))
+    {
+        rest = s.strip_prefix('의').unwrap_or(s);
         cur_art = Some(Some(r_art));
     }
 
@@ -462,10 +497,9 @@ mod tests {
     }
 
     #[test]
-    fn penalty_supports_self_prefixes_and_28_char_mok_targets() {
-        // #633: '이 영'·'이 규칙'·'이 조례' 자기 지시와 가~허목(28자) 및 목 범위 지원
+    fn penalty_recognizes_self_doc_prefixes_for_decree_rule_ordinance() {
         let dir = std::env::temp_dir().join(format!(
-            "klaw_sem_penalty_633_{}_{}",
+            "klaw_sem_penalty_601_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -475,27 +509,100 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let sem_p = dir.join("000002.jsonl");
         let rows = [
-            json!({"art": 2000, "para": 1, "item": 1000, "mok": 1, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "가목 선언"}),
-            json!({"art": 2000, "para": 1, "item": 1000, "mok": 15, "ok": true, "mod": "PERM", "ir": [{"mod": "PERM"}], "text": "거목 허용"}),
-            json!({"art": 3000, "para": 1, "item": 0, "mok": 0, "ok": true, "mod": "DEF", "ir": [{"mod": "DEF"}], "text": "정의 조문"}),
+            json!({"art": 2000, "para": 1, "item": 0, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "갑은 대상이다."}),
+            json!({"art": 3000, "para": 1, "item": 0, "ok": true, "mod": "PERM", "ir": [{"mod": "PERM"}], "text": "갑은 신청할 수 있다."}),
+            json!({"art": 4000, "para": 1, "item": 0, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "을은 회원이다."}),
+            json!({"art": 5000, "para": 1, "item": 0, "ok": true, "mod": "PERM", "ir": [{"mod": "PERM"}], "text": "병은 위탁할 수 있다."}),
             json!({
-                "art": 20000, "para": 1, "item": 0, "mok": 0, "ok": true, "mod": "PENALTY",
+                "art": 10000,
+                "para": 1,
+                "item": 0,
+                "ok": true,
+                "mod": "PENALTY",
                 "refs": [
-                    "이 영 제2조제1항제1호가목·거목",
-                    "이 조례 제3조"
+                    "이 영 제2조제1항",
+                    "이 규칙 제3조",
+                    "이 조례 제4조",
+                    "본 규정 제5조",
+                    "이 법 시행령 제2조",
+                    "법 제2조",
+                    "같은 영 제2조"
+                ],
+                "ir": [{
+                    "mod": "PENALTY",
+                    "subj": "⟦R0⟧를 위반하거나 ⟦R1⟧을 위반하거나 ⟦R2⟧를 위반하거나 ⟦R3⟧을 위반한 자",
+                    "conds": ["⟦R4⟧를 위반한 경우", "⟦R5⟧를 위반한 경우", "⟦R6⟧를 위반한 경우"]
+                }],
+                "text": "이 영 제2조제1항, 이 규칙 제3조, 이 조례 제4조, 본 규정 제5조를 위반한 자는 과태료에 처한다."
+            }),
+        ];
+        std::fs::write(&sem_p, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        let (out, st) = law_targets(&sem_p, &json!("000002"), &json!("시험시행령")).unwrap();
+        let target_arts: Vec<i64> = out.iter().filter_map(|v| v["target_art"].as_i64()).collect();
+        assert_eq!(target_arts, vec![2000, 3000, 4000, 5000], "이 영/이 규칙/이 조례/본 규정 모두 검출: {out:?}");
+        assert_eq!(
+            st.m.get(&json!("out_of_scope").to_string()).map_or(0, |v| v.1),
+            3,
+            "이 법 시행령/법/같은 영은 상위·타법이므로 out_of_scope 유지"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn penalty_targets_mok_and_28_char_mok_ranges_633() {
+        // #633: 목 단위 인용(`가목`·`거목` = 28자 표 15번째)과 목 범위(`가목부터 다목까지`)를 대상으로 잡는다.
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_sem_penalty_mok_633_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sem_p = dir.join("000003.jsonl");
+        let rows = [
+            json!({"art": 2000, "para": 1, "item": 1000, "mok": 1, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "가목 선언"}),
+            json!({"art": 2000, "para": 1, "item": 1000, "mok": 2, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "나목 선언"}),
+            json!({"art": 2000, "para": 1, "item": 1000, "mok": 3, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "다목 선언"}),
+            json!({"art": 2000, "para": 1, "item": 1000, "mok": 15, "ok": true, "mod": "PERM", "ir": [{"mod": "PERM"}], "text": "거목 허용"}),
+            json!({
+                "art": 20000, "para": 1, "item": 0, "ok": true, "mod": "PENALTY",
+                "refs": [
+                    "이 영 제2조제1항제1호가목",
+                    "이 영 제2조제1항제1호가목부터다목까지"
                 ],
                 "ir": [{
                     "mod": "PENALTY",
                     "subj": "⟦R0⟧를 위반한 자",
                     "conds": ["⟦R1⟧를 위반한 경우"]
                 }],
-                "text": "이 영 제2조제1항제1호가목·거목 또는 이 조례 제3조를 위반한 자는 과태료에 처한다."
+                "text": "이 영 제2조제1항제1호가목 또는 가목부터 다목까지를 위반한 자는 과태료에 처한다."
             }),
         ];
         std::fs::write(&sem_p, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
-        let (out, _st) = law_targets(&sem_p, &json!("000002"), &json!("시험령")).unwrap();
-        assert_eq!(out.len(), 3, "가목(1), 거목(15), 이 조례 제3조 모두 검출: {out:?}");
-        assert!(out.iter().any(|o| o.get("target_mok") == Some(&json!(15))), "거목(15) 누락: {out:?}");
+        let (out, _st) = law_targets(&sem_p, &json!("000003"), &json!("시험령")).unwrap();
+        let moks: BTreeSet<i64> = out.iter().filter_map(|v| v["target_mok"].as_i64()).collect();
+        assert_eq!(
+            moks.into_iter().collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "가목·나목·다목(범위 전개 포함) 검출: {out:?}"
+        );
+        assert!(out.iter().any(|o| o["msg"].as_str().unwrap_or("").contains("가목")), "목 라벨 누락: {out:?}");
+        // `거목`(28자 표 15번째)은 단독 지정으로도 해석되어야 한다.
+        let single = json!({
+            "art": 20000, "para": 1, "item": 0, "ok": true, "mod": "PENALTY",
+            "refs": ["이 영 제2조제1항제1호거목"],
+            "ir": [{"mod": "PENALTY", "subj": "⟦R0⟧를 위반한 자"}],
+            "text": "이 영 제2조제1항제1호거목을 위반한 자는 과태료에 처한다."
+        });
+        std::fs::write(&sem_p, format!("{single}\n") + &rows[..4].iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        let (out, _st) = law_targets(&sem_p, &json!("000003"), &json!("시험령")).unwrap();
+        assert_eq!(
+            out.iter().filter_map(|v| v["target_mok"].as_i64()).collect::<Vec<_>>(),
+            vec![15],
+            "거목(15) 누락: {out:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

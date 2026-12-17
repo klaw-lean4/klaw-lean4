@@ -113,7 +113,9 @@ static ORD_DELEG_RX: std::sync::OnceLock<fancy_regex::Regex> = std::sync::OnceLo
 
 fn ord_deleg_rx() -> &'static fancy_regex::Regex {
     ORD_DELEG_RX.get_or_init(|| {
-        fancy_regex::Regex::new(r"조례(?:로|가)\s*정하(?:는|ㄴ|여|도록|ㄹ|고)|조례로\s*정한다").unwrap()
+        // 표준 조례 위임 표현과 그 금지 문장을 가른다 (#587): '조례에서/조례로/조례가 … 정하는·정한·정할 수 있다·정한다'는
+        // 위임이고, '조례로 정하여서는 아니 된다'·'조례로 정할 수 없다'·'조례로 정하지 못한다' 같은 금지는 위임이 아니다.
+        fancy_regex::Regex::new(r"조례(?:에서는|에서|로|가|에)\s*(?:따로\s*)?정(?:한다|합니다|하도록|하는|한|하고|하며|하여야|할\s*수\s*있|하여(?!\s*서는))").unwrap()
     })
 }
 
@@ -650,7 +652,8 @@ fn local_addr(subj: &str) -> &'static str {
     if x.local_addr_ambig.is_match(&s) {
         return "other";
     }
-    if x.local_addr_official.is_match(&s) || x.local_addr_official_in.is_match(&s) {
+    // 민간 주체(민간업체·협회, 사업장·공장·주차장·전통시장 같은 사설 시설)는 행정 내부가 아니다 (#587).
+    if !x.local_addr_private.is_match(&s) && (x.local_addr_official.is_match(&s) || x.local_addr_official_in.is_match(&s)) {
         return "official";
     }
     if x.local_addr_benef.is_match(&s) || x.local_addr_benef_in.is_match(&s) {
@@ -710,19 +713,85 @@ fn local_law_name(n: &str, org: &str) -> bool {
     org_tokens(org).iter().any(|t| k.starts_with(t.as_str()))
 }
 
-/// 법령명 `n` 이 조례·규칙의 상위 법령 근거(헌법·법률·시행령·시행규칙, 규칙의 경우 조례)인지 판정한다 (#563).
-fn is_non_statutory_name(k: &str) -> bool {
+/// 자치법규명 `n` 이 자치단체명(행정구역명)으로 시작하는지 판정한다 (#605).
+/// 자치규칙의 제목은 자치단체명으로 시작하므로(`성남시 공유재산 관리 규칙`,
+/// `충청남도 사무위임 규칙`), 이런 제목의 `...규칙`은 국가 법령이 아니라 자치규칙이다.
+fn starts_with_local_gov_name(n: &str) -> bool {
+    const MUNI_SUFS: &[&str] = &["특별자치시", "특별자치도", "특별시", "광역시", "자치도"];
+    const AREA_SUFS: &[&str] = &[
+        "특별자치시", "특별자치도", "특별시", "광역시", "자치도", "도", "시", "군", "구",
+    ];
+    // 자치단체명 뒤에 기관 표지가 이어 붙는다: `경기도교육감 소속 … 인사규칙`,
+    // `서울특별시의회 회의 규칙`. 표지를 벗긴 뒤 행정구역명인지 본다 (#605).
+    const ORG_SUFS: &[&str] = &["교육감", "교육청", "의회", "위원회", "사무처", "본부", "청"];
+    // 행정구역 접미어로 끝나지만 행정구역명이 아닌 낱말(국가 부령 제목의 머리).
+    // `도시철도운전규칙`·`철도건설규칙`·`도시철도 운전규칙` 을 자치규칙으로 오인하지 않는다.
+    const NON_AREA: &[&str] = &[
+        "도시", "철도", "수도", "제도", "정도", "고도", "궤도", "유도", "각도", "태도",
+    ];
+    let is_non_area = |s: &str| NON_AREA.iter().any(|x| s.starts_with(x));
+    fn strip_org<'a>(s: &'a str) -> &'a str {
+        for suf in ORG_SUFS {
+            if let Some(t) = s.strip_suffix(suf) {
+                if !t.is_empty() {
+                    return t;
+                }
+            }
+        }
+        s
+    }
+    let toks: Vec<&str> = n.split_whitespace().collect();
+    let is_area = |s: &str| {
+        let s = strip_org(s);
+        s.chars().count() >= 2 && !is_non_area(s) && AREA_SUFS.iter().any(|x| s.ends_with(x))
+    };
+    if toks.len() >= 2 {
+        // 띄어 쓴 제목은 첫 낱말이 행정구역명인지만 본다.
+        // (`도로의 구조·시설 기준에 관한 규칙` 같은 국가 법령 제목을 자치규칙으로 오인하지 않도록)
+        return is_area(toks[0]);
+    }
+    // 붙여 쓴 제목은 행정구역명이 끝나는 자리에서 끊어 본다(`성남시공유재산관리규칙` → `성남시`).
+    let ns = toks.join("");
+    for (i, ch) in ns.char_indices() {
+        let head = &ns[..i + ch.len_utf8()];
+        if is_non_area(head) {
+            continue;
+        }
+        if MUNI_SUFS.iter().any(|s| head.ends_with(s)) {
+            return true;
+        }
+        // `도`·`시`·`군`·`구` 한 글자 접미어는 2~4글자 행정구역명일 때만 경계로 본다.
+        // (기초자치단체명은 모두 2~4글자다. `도로의구조…규칙` 같은 국가 법령 제목을 막는다.)
+        if (2..=4).contains(&head.chars().count()) && AREA_SUFS.iter().any(|s| head.ends_with(s)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 법령명 `n` 이 조례·규칙의 상위 법령 근거가 될 수 없는 자치규칙·행정규칙 이름인지 판정한다 (#563, #605).
+fn is_non_statutory_name(n: &str) -> bool {
     const NON_STAT: &[&str] = &[
         "훈령", "예규", "고시", "지침", "요령", "내규", "학칙", "정관",
         "조약", "협약", "협정", "의정서", "규약", "헌장", "약정", "선언", "결의",
     ];
+    let k: String = n.split_whitespace().collect();
     if NON_STAT.iter().any(|s| k.ends_with(s)) {
         return true;
     }
-    // 타 지자체 규칙(`부산광역시 ... 규칙` 등, `시행규칙`은 제외)도 상위 법령 근거로 보지 않는다.
-    if k.ends_with("규칙") && !k.ends_with("시행규칙") {
-        const MUNI: &[&str] = &["특별자치시", "특별자치도", "특별시", "광역시", "자치도"];
-        if MUNI.iter().any(|m| k.contains(m)) {
+    if k.ends_with("규칙") {
+        // 조례 시행규칙은 자치단체가 자기 조례를 시행하려고 만든 자치규칙이다.
+        if k.ends_with("조례시행규칙") {
+            return true;
+        }
+        // 국가 법령의 시행규칙(부령)은 법률유보 근거다.
+        // (`제주특별자치도 설치 및 … 특별법 시행규칙`처럼 제목이 행정구역명으로 시작해도 국가 법령이다.)
+        if k.ends_with("시행규칙") {
+            return false;
+        }
+        // 나머지 `...규칙` 가운데 자치단체명으로 시작하는 제목은 자치규칙이다
+        // (`경기도 … 규칙`, `성남시 … 규칙`, `양평군 … 규칙` 등. 5대 광역 외에도 모두 해당, #605).
+        if starts_with_local_gov_name(n) {
             return true;
         }
     }
@@ -738,7 +807,7 @@ fn local_basis(ref_texts: &[String], lv: i64, org: &str) -> bool {
                 return true;
             }
             let k: String = n.split_whitespace().collect();
-            if is_non_statutory_name(&k) {
+            if is_non_statutory_name(n) {
                 continue;
             }
             let local = local_law_name(n, org);
@@ -753,6 +822,34 @@ fn local_basis(ref_texts: &[String], lv: i64, org: &str) -> bool {
     false
 }
 
+/// front 단계가 `시행령 ⟦R0⟧에 따라`·`조례 ⟦R0⟧에 따라`처럼 앞말과 떼어 둔 인용을 되살린 문맥 문자열 (#587).
+fn unref_ctx(r: &Value, refs: &[&str]) -> R<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    let txt = unref(gs_or(r, "text")?, refs);
+    if !txt.is_empty() {
+        out.push(txt);
+    }
+    for ir in ir_list(r) {
+        for k in ["subj", "obj"] {
+            if let Some(v) = ir.get(k).and_then(|v| v.as_str()) {
+                let u = unref(v, refs);
+                if !u.is_empty() {
+                    out.push(u);
+                }
+            }
+        }
+        for k in ["args", "conds", "excs"] {
+            for v in gl(ir, k)? {
+                let u = unref(v, refs);
+                if !u.is_empty() {
+                    out.push(u);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn local_purpose_basis(res: &[Cow<'_, Value>], lv: i64, org: &str) -> R<bool> {
     for r in res {
         if gi_or(r, "art", 0)? == 1000 {
@@ -763,9 +860,11 @@ fn local_purpose_basis(res: &[Cow<'_, Value>], lv: i64, org: &str) -> R<bool> {
                     refs.push(format!("「{}」", &part[..end]));
                 }
             }
-            for t in gl(r, "refs")? {
+            let row_refs = gl(r, "refs")?;
+            for t in &row_refs {
                 refs.push(t.to_string());
             }
+            refs.extend(unref_ctx(r.as_ref(), &row_refs)?);
             if local_basis(&refs, lv, org) {
                 return Ok(true);
             }
@@ -827,6 +926,8 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
     let mut art_refs: HashMap<i64, Vec<String>> = HashMap::new();
     let mut para_refs: HashMap<(i64, i64), Vec<String>> = HashMap::new();
     let mut all_refs: HashMap<i64, Vec<String>> = HashMap::new();
+    // local_basis 에 넘길 문맥 포함 인용 문자열 (front 가 뗀 앞말을 되살림, #587)
+    let mut basis_refs: HashMap<i64, Vec<String>> = HashMap::new();
     for r in res0 {
         if truthy(r.get("ok")) && r.get("role").and_then(|v| v.as_str()) == Some("proviso") && truthy(r.get("ir")) && mod_of(&ir_list(r)[0]) == Some("EXEMPT") {
             let ir0 = &ir_list(r)[0];
@@ -843,8 +944,10 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
             }
         }
         let art = gi(r, "art")?;
-        for t in gl(r, "refs")? {
+        let row_refs = gl(r, "refs")?;
+        for &t in &row_refs {
             all_refs.entry(art).or_default().push(t.to_string());
+            basis_refs.entry(art).or_default().push(t.to_string());
             let ts = strip(t);
             if x.basis_ref.is_match(ts) {
                 art_basis.insert(art);
@@ -853,6 +956,10 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
                 art_refs.entry(art).or_default().push(ts.to_string());
                 para_refs.entry((art, gi(r, "para")?)).or_default().push(ts.to_string());
             }
+        }
+        let ctxs = unref_ctx(r, &row_refs)?;
+        if !ctxs.is_empty() {
+            basis_refs.entry(art).or_default().extend(ctxs);
         }
     }
     let mut art_body: HashMap<i64, Option<String>> = HashMap::new();
@@ -1152,7 +1259,12 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
             for c in &conds_raw {
                 conds.extend(cond_lits(&unref(c, &refs_r))?);
             }
-            let deleg = if POS.contains(&mds) { deleg_atoms(&args, &refs_r) } else { vec![] };
+            // 위임 표현은 인자뿐 아니라 주어·대상·조건 안에도 온다 (#587).
+            let mut deleg_src: Vec<&str> = vec![ir_subj, obj];
+            deleg_src.extend(args.iter().copied());
+            deleg_src.extend(conds_raw.iter().copied());
+            deleg_src.extend(excs.iter().copied());
+            let deleg = if POS.contains(&mds) { deleg_atoms(&deleg_src, &refs_r) } else { vec![] };
             let ar = sorted_set(art_refs.get(&art).cloned().unwrap_or_default());
             let pr = sorted_set(para_refs.get(&(art, as_i(para_v)?)).cloned().unwrap_or_default());
             for sv in &variants {
@@ -1181,7 +1293,7 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
             let doc = matches!(lv, 8..=12) || (!ctx.doc.is_empty() && !is_active_statute_doc(&ctx.doc));
             if ri == 0 && !doc && lv >= 5 && ["OBL", "PROH", "NOPOWER"].contains(&mds) && !ctx.skip_arts.contains(&art) {
                 let addr = local_addr(&subj);
-                let abasis = all_refs.get(&art).map_or(false, |rs| local_basis(rs, lv, org));
+                let abasis = basis_refs.get(&art).map_or(false, |rs| local_basis(rs, lv, org));
                 let purp = match purpose {
                     Some(b) => b,
                     None => {
@@ -1267,6 +1379,345 @@ mod tests {
         assert!(local_basis(&["「지방자치법」 제28조".into()], 5, "서울특별시종로구"));
         assert!(local_basis(&["「지방자치법 시행령」 제10조".into()], 5, "서울특별시종로구"));
         assert!(local_basis(&["「서울특별시 건축 조례」 제5조".into()], 6, "서울특별시"));
+    }
+    #[test]
+    fn local_basis_accepts_front_citation_surface_forms() {
+        // #587: front 가 실제로 만드는 인용 표면형과 앞말이 붙은 꼴을 모두 근거로 받는다.
+        let org = "서울특별시종로구";
+        for t in [
+            "시행령 제10조",
+            "같은 법 시행령 제10조",
+            "이 법 제11조",
+            "같은 영 제10조",
+            "이 영 제10조",
+            "시행규칙 제2조",
+            "시행령 제10조에 따라",
+            "같은 법 시행령 제10조에 따라",
+            "이 법 제11조에 따라",
+            "같은 영 제10조에 따라",
+            "이 영 제10조에 따라",
+            "시행 규칙 제2조에 따라",
+        ] {
+            assert!(local_basis(&[t.to_string()], 5, org), "조례 근거로 받아야 함: {t}");
+        }
+        // 조례 안의 내부 조 인용 및 단독 '규칙'/'이 규칙' 인용(하위 자치규칙·자체 규칙 참조)은 상위 국가 법령 근거가 아니다.
+        for t in ["제10조", "제10조에 따라", "규칙 제2조", "규칙에 따라", "이 규칙 제5조", "같은 규칙 제5조", "이 규칙에서 정하는 바에 따라"] {
+            assert!(!local_basis(&[t.to_string()], 5, org), "조례 상위 근거로 오인하면 안 됨: {t}");
+            assert!(!local_basis(&[t.to_string()], 6, "서울특별시"), "규칙 자체·단독 규칙 인용을 상위 근거로 오인하면 안 됨: {t}");
+        }
+        // 규칙은 조례 인용을 근거로 받는다(앞말이 붙은 꼴 포함). 조례에는 조례 인용이 근거가 아니다.
+        for t in ["조례 제5조", "이 조례 제5조", "같은 조례 제5조", "조례 제5조에 따라"] {
+            assert!(local_basis(&[t.to_string()], 6, "서울특별시"), "규칙의 조례 근거로 받아야 함: {t}");
+        }
+        assert!(!local_basis(&["조례 제5조".into()], 5, org));
+    }
+
+    #[test]
+    fn law_records_recovers_citation_context_for_local_basis() {
+        let law = ord_law();
+        let ctx = law_ctx(&law, None, None).unwrap();
+        // front: '시행령 제10조에 따라' -> refs ['제10조'], args ['시행령 ⟦R0⟧에 따라']
+        let rows = vec![ob_row(2000, 1, "주민", None, vec!["시행령 ⟦R0⟧에 따라"], vec![], vec!["제10조"])];
+        let recs = law_records(&law, &rows, &ctx, None).unwrap();
+        assert!(recs.typing.is_empty(), "시행령 근거 인용이 local_basis 에서 빠지면 typing 오탐");
+        // front: '시행규칙 제2조에 따라' -> refs ['규칙 제2조'], args ['시행 ⟦R0⟧에 따라'] -> unref 문맥 복원으로 근거 인정
+        let rows = vec![ob_row(2000, 1, "주민", None, vec!["시행 ⟦R0⟧에 따라"], vec![], vec!["규칙 제2조"])];
+        let recs = law_records(&law, &rows, &ctx, None).unwrap();
+        assert!(recs.typing.is_empty(), "시행규칙 문맥 복원 근거 인용이 local_basis 에서 빠지면 typing 오탐");
+        // 같은 조례 안의 내부 인용('제10조')만 있으면 국가 법령 근거가 아니다.
+        let rows = vec![ob_row(2000, 1, "주민", None, vec!["⟦R0⟧에 따라"], vec![], vec!["제10조"])];
+        let recs = law_records(&law, &rows, &ctx, None).unwrap();
+        assert_eq!(recs.typing.len(), 1, "근거 없는 조례 의무는 typing 후보여야 함");
+
+        // 규칙(6): front: '조례 제5조에 따라' -> refs ['제5조'], args ['조례 ⟦R0⟧에 따라']
+        let rule = json!({
+            "id": "RULE587",
+            "name": "가도 시험 규칙",
+            "kind": "C0002",
+            "org": "가도",
+            "articles": [{"code": 2000, "title": "", "text": "", "paras": []}]
+        });
+        let rctx = law_ctx(&rule, None, None).unwrap();
+        assert_eq!(rctx.level, 6);
+        let rows = vec![ob_row(2000, 1, "주민", None, vec!["조례 ⟦R0⟧에 따라"], vec![], vec!["제5조"])];
+        let recs = law_records(&rule, &rows, &rctx, None).unwrap();
+        assert!(recs.typing.is_empty(), "규칙의 조례 근거 인용이 local_basis 에서 빠지면 typing 오탐");
+        // 규칙(6)에서 '이 규칙 제5조'·'이 규칙에 따라' 같은 자체 인용은 상위 법령 근거가 아니다.
+        let rows = vec![ob_row(2000, 1, "주민", None, vec!["⟦R0⟧에 따라"], vec![], vec!["이 규칙 제5조"])];
+        let recs = law_records(&rule, &rows, &rctx, None).unwrap();
+        assert_eq!(recs.typing.len(), 1, "규칙 자체 인용('이 규칙 제5조')을 상위 근거로 오인해 typing 을 놓치면 안 됨");
+    }
+
+    #[test]
+    fn private_subjects_are_not_official_and_keep_typing_candidates() {
+        for (s, want) in [
+            ("사업장", "other"),
+            ("공장", "other"),
+            ("주차장", "other"),
+            ("전통시장", "other"),
+            ("협회에 소속된 회원", "benef"),
+            ("민간업체 직원", "other"),
+        ] {
+            assert_eq!(local_addr(s), want, "주소 분류: {s}");
+        }
+        for s in ["공무원", "시장", "군수", "위원회", "기관의 장", "지방자치단체 직원"] {
+            assert_eq!(local_addr(s), "official", "행정 내부 주어: {s}");
+        }
+        // 기관 이름 안에 민간 표지 낱말(`기업`·`회사`·`업체`)이 들어 있어도 행정 내부 주어는 official 이다.
+        for s in [
+            "중소기업청장",
+            "중소벤처기업부장관",
+            "기업도시지원센터",
+            "한국토지주택공사",
+        ] {
+            assert_eq!(local_addr(s), "official", "민간 표지 낱말이 기관 이름 안에 있는 주어: {s}");
+        }
+        assert_eq!(local_addr("주민"), "resident");
+        assert_eq!(local_addr("신청인"), "benef");
+
+        let law = ord_law();
+        let ctx = law_ctx(&law, None, None).unwrap();
+        for (s, want) in [
+            ("사업장", "other"),
+            ("공장", "other"),
+            ("주차장", "other"),
+            ("전통시장", "other"),
+            ("협회에 소속된 회원", "benef"),
+            ("민간업체 직원", "other"),
+        ] {
+            let rows = vec![ob_row(2000, 1, s, None, vec![], vec![], vec![])];
+            let recs = law_records(&law, &rows, &ctx, None).unwrap();
+            assert_eq!(recs.typing.len(), 1, "민간 주체의 무근거 조례 의무가 typing 에서 사라짐: {s}");
+            assert_eq!(recs.typing[0]["local"]["addr"], want, "typing local.addr: {s}");
+        }
+    }
+
+    #[test]
+    fn ord_deleg_collects_standard_forms_and_excludes_prohibitions() {
+        let rx = ord_deleg_rx();
+        for t in [
+            "조례에서 정하는 바에 따른다",
+            "조례로 정할 수 있다",
+            "조례로 정한 기준",
+            "조례로 정한다",
+            "조례가 정하는 바에 따른다",
+            "조례로 정하여야 한다",
+        ] {
+            assert!(rx.is_match(t).unwrap(), "조례 위임 표현을 놓침: {t}");
+        }
+        for t in [
+            "이 사항은 조례로 정하여서는 아니 된다",
+            "조례로 정할 수 없다",
+            "조례로 정하지 못한다",
+            "조례로 정하지 아니한다",
+        ] {
+            assert!(!rx.is_match(t).unwrap(), "조례 위임 금지 문장을 수집함: {t}");
+        }
+
+        let law = json!({
+            "id": "L587",
+            "name": "시험법",
+            "kind": "법률",
+            "articles": [
+                {"code": 1000, "text": "이 사항은 조례로 정하여서는 아니 된다.", "paras": []},
+                {"code": 2000, "text": "이 사항은 조례에서 정하는 바에 따른다.", "paras": []},
+                {"code": 3000, "text": "세부 기준은 조례로 정할 수 있다.", "paras": []},
+                {"code": 4000, "text": "조례로 정한 기준에 따라야 한다.", "paras": []},
+                {"code": 5000, "text": "세부 사항은 조례로 정한다.", "paras": []}
+            ]
+        });
+        let rows = extract_ord_deleg_law(&law).unwrap();
+        let arts: Vec<i64> = rows.iter().map(|(_, a, p, _)| {
+            assert_eq!(*p, 0);
+            *a
+        }).collect();
+        assert_eq!(arts, vec![2000, 3000, 4000, 5000]);
+    }
+
+    #[test]
+    fn deleg_atoms_detect_any_noun_after_delegation_verb() {
+        for (a, want) in [
+            ("대통령령으로 정하는 사항", vec!["위임:대통령령"]),
+            ("대통령령으로 정하는 금액의 범위에서", vec!["위임:대통령령"]),
+            ("대통령령으로 정하는 절차에 따라", vec!["위임:대통령령"]),
+            ("총리령으로 정하는 요건", vec!["위임:총리령"]),
+            ("행정안전부령으로 정하는 서식", vec!["위임:부령"]),
+            ("대통령령에서 정하는 바", vec!["위임:대통령령"]),
+            ("대통령령에 정하는 바에 따라", vec!["위임:대통령령"]),
+        ] {
+            assert_eq!(deleg_atoms(&[a], &[]), want, "위임 원자: {a}");
+        }
+    }
+
+    #[test]
+    fn law_records_collects_delegation_atoms_from_all_fields() {
+        let law = ord_law();
+        let ctx = law_ctx(&law, None, None).unwrap();
+        let rows = vec![
+            ob_row(2000, 1, "대통령령으로 정하는 사항", Some("위원회의 승인"), vec![], vec![], vec![]),
+            ob_row(2000, 2, "주민", None, vec!["대통령령으로 정하는 금액의 범위에서"], vec![], vec![]),
+            ob_row(2000, 3, "주민", None, vec!["대통령령으로 정하는 절차에 따라"], vec![], vec![]),
+            ob_row(2000, 4, "주민", Some("총리령으로 정하는 요건"), vec![], vec![], vec![]),
+            ob_row(2000, 5, "주민", Some("행정안전부령으로 정하는 서식"), vec![], vec![], vec![]),
+            ob_row(2000, 6, "주민", None, vec!["대통령령에 정하는 바에 따라"], vec![], vec![]),
+            ob_row(2000, 7, "주민", None, vec![], vec!["대통령령으로 정하는 경우"], vec![]),
+        ];
+        let recs = law_records(&law, &rows, &ctx, None).unwrap();
+        let want = [
+            vec!["위임:대통령령"],
+            vec!["위임:대통령령"],
+            vec!["위임:대통령령"],
+            vec!["위임:총리령"],
+            vec!["위임:부령"],
+            vec!["위임:대통령령"],
+            vec!["위임:대통령령"],
+        ];
+        assert_eq!(recs.norms.len(), rows.len(), "규범 수");
+        for (i, w) in want.iter().enumerate() {
+            let got: Vec<&str> = recs.norms[i]["deleg"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+            assert_eq!(&got, w, "row {i} deleg");
+        }
+    }
+
+    fn ord_law() -> Value {
+        json!({
+            "id": "ORD587",
+            "name": "가도 시험 조례",
+            "kind": "C0001",
+            "org": "가도",
+            "articles": [{"code": 2000, "title": "", "text": "", "paras": []}]
+        })
+    }
+
+    fn ob_row(art: i64, para: i64, subj: &str, obj: Option<&str>, args: Vec<&str>, conds: Vec<&str>, refs: Vec<&str>) -> Value {
+        json!({
+            "law": "ORD587",
+            "art": art,
+            "para": para,
+            "item": 0,
+            "mok": 0,
+            "sent": 1,
+            "unit": "para",
+            "role": "main",
+            "ok": true,
+            "text": "",
+            "refs": refs,
+            "readings": 1,
+            "ir": [{
+                "mod": "OBL",
+                "subj": subj,
+                "obj": obj,
+                "verb": "신고하",
+                "conds": conds,
+                "excs": [],
+                "args": args
+            }]
+        })
+    }
+
+
+    #[test]
+    fn local_basis_rejects_rules_of_non_metro_and_other_municipalities() {
+        // #605: 5대 광역 외 일반 도·시·군·구 자치규칙도 상위 법령 근거가 아니다.
+        assert!(!local_basis(&["「충청남도 사무위임 규칙」 제4조".into()], 5, "경기도 수원시"));
+        assert!(!local_basis(&["「성남시 공유재산 관리 규칙」 제3조".into()], 5, "경기도 수원시"));
+        assert!(!local_basis(&["「양평군 공유재산 관리 규칙」 제2조".into()], 5, "경기도 수원시"));
+        assert!(!local_basis(&["「경기도 사무위임 규칙」 제4조".into()], 5, "경기도 수원시"));
+        // 타 지자체 조례 시행규칙도 근거가 아니다(규칙·조례 양쪽).
+        assert!(!local_basis(&["「성남시 공유재산 관리 조례 시행규칙」 제3조".into()], 5, "경기도 수원시"));
+        assert!(!local_basis(&["「성남시 공유재산 관리 규칙」 제3조".into()], 6, "경기도 수원시"));
+
+        // 국가 법령의 규칙(부령·헌법기관 규칙)은 제목이 행정구역명처럼 보여도 계속 근거다.
+        assert!(local_basis(&["「건축법 시행규칙」 제5조".into()], 5, "경기도 수원시"));
+        assert!(local_basis(&["「부동산등기규칙」 제4조".into()], 5, "경기도 수원시"));
+        assert!(local_basis(
+            &["「건축물대장의 기재 및 관리 등에 관한 규칙」 제7조".into()],
+            5,
+            "경기도 수원시"
+        ));
+        assert!(local_basis(&["「도로의 구조·시설 기준에 관한 규칙」 제3조".into()], 5, "경기도 수원시"));
+        assert!(local_basis(
+            &["「제주특별자치도 설치 및 국제자유도시 조성을 위한 특별법 시행규칙」 제3조".into()],
+            5,
+            "경기도 수원시"
+        ));
+    }
+
+    #[test]
+    fn non_statutory_name_covers_municipal_rule_titles() {
+        // 자치단체명으로 시작하는 `...규칙`은 자치규칙이다.
+        assert!(is_non_statutory_name("충청남도 사무위임 규칙"));
+        assert!(is_non_statutory_name("성남시 공유재산 관리 규칙"));
+        assert!(is_non_statutory_name("성남시공유재산관리규칙"));
+        assert!(is_non_statutory_name("양평군 공유재산 관리 규칙"));
+        assert!(is_non_statutory_name("부산광역시 행정기구 규칙"));
+        assert!(is_non_statutory_name("경기도 수원시 공유재산 관리 규칙"));
+        assert!(is_non_statutory_name("서울특별시 건축 조례 시행규칙"));
+        // 국가 법령의 규칙과 행정규칙 밖 규칙은 근거가 될 수 있다.
+        assert!(!is_non_statutory_name("건축법 시행규칙"));
+        assert!(!is_non_statutory_name("부동산등기규칙"));
+        assert!(!is_non_statutory_name("건축물대장의 기재 및 관리 등에 관한 규칙"));
+        assert!(!is_non_statutory_name("도로의 구조·시설 기준에 관한 규칙"));
+        assert!(!is_non_statutory_name("지방자치법"));
+    }
+
+    /// #605 재검토: 행정구역 접미어로 끝나지만 행정구역명이 아닌 낱말로 시작하는 국가 부령은
+    /// 자치규칙으로 오인하지 않는다(수정 전에는 자치규칙으로 뒤집혔다).
+    #[test]
+    fn non_statutory_name_keeps_national_rules_that_look_like_place_names() {
+        for t in [
+            "도시철도운전규칙",
+            "도시철도건설규칙",
+            "철도건설규칙",
+            "도시철도 운전규칙",
+            "수도시설 규칙",
+        ] {
+            assert!(!is_non_statutory_name(t), "{t} 를 자치규칙으로 오인함");
+        }
+        assert!(local_basis(&["「도시철도운전규칙」 제3조".into()], 5, "경기도 수원시"));
+        assert!(local_basis(&["「철도건설규칙」 제3조".into()], 5, "경기도 수원시"));
+        // 붙여 쓴 자치규칙 판정은 그대로다.
+        assert!(is_non_statutory_name("성남시공유재산관리규칙"));
+        assert!(is_non_statutory_name("충청남도사무위임규칙"));
+    }
+
+    /// #605 재검토: 자치단체명 뒤에 기관 표지가 붙은 자치규칙도 근거로 인정하지 않는다.
+    #[test]
+    fn non_statutory_name_covers_org_prefixed_municipal_rules() {
+        for t in [
+            "경기도교육감 소속 지방공무원 인사규칙",
+            "서울특별시교육감 소속 지방공무원 정원 규칙",
+            "경기도의회 회의규칙",
+            "서울특별시의회 회의 규칙",
+            "경기도교육청 공무원 행동 규칙",
+        ] {
+            assert!(is_non_statutory_name(t), "{t} 를 국가 법령으로 남김");
+            assert!(!local_basis(&[format!("「{t}」 제3조")], 5, "경기도 수원시"), "{t} 를 근거로 인정함");
+        }
+        // 기관 표지가 붙어도 국가 법령은 그대로 근거다.
+        assert!(!is_non_statutory_name("대법원규칙"));
+        assert!(!is_non_statutory_name("국회규칙"));
+        assert!(!is_non_statutory_name("헌법재판소규칙"));
+        assert!(!is_non_statutory_name("중앙선거관리위원회규칙"));
+        assert!(!is_non_statutory_name("감사원규칙"));
+    }
+
+    /// #605 재검토(비차단): 기초지자체·특별자치시·붙여 쓴 조례 시행규칙 표본을 함께 고정한다.
+    #[test]
+    fn non_statutory_name_covers_basic_municipalities_and_compact_suffixes() {
+        for t in [
+            "종로구 공유재산 관리 규칙",
+            "세종특별자치시 공유재산 관리 규칙",
+            "서울특별시건축조례시행규칙",
+            "성남시공유재산관리조례시행규칙",
+            "제주특별자치도 공유재산 관리 규칙",
+        ] {
+            assert!(is_non_statutory_name(t), "{t} 를 국가 법령으로 남김");
+        }
+        // 국가 법령의 규칙은 계속 근거다.
+        for t in ["민사소송규칙", "부동산등기규칙", "건축법 시행규칙", "공직선거관리규칙"] {
+            assert!(!is_non_statutory_name(t), "{t} 를 자치규칙으로 오인함");
+        }
     }
 
     #[test]

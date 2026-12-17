@@ -276,7 +276,8 @@ struct CorpusDet {
     conflicts: i64,
     qty_conflicts: i64,
     def_conflicts: i64,
-    /// `(rank, label, count)` 목록 (구조 결함 + 충돌·수치·정의)
+    farkas_conflicts: i64,
+    /// `(rank, label, count)` 목록 (구조 결함 + 충돌·수치·정의·기한)
     breakdown: Vec<(u8, String, i64)>,
 }
 
@@ -289,6 +290,7 @@ impl CorpusDet {
             + self.conflicts
             + self.qty_conflicts
             + self.def_conflicts
+            + self.farkas_conflicts
     }
 }
 
@@ -359,6 +361,10 @@ fn corpus_detection(
         .and_then(|o| o.get("definition_conflicts"))
         .and_then(Value::as_i64)
         .unwrap_or(0);
+    let farkas_conflicts = m
+        .and_then(|o| o.get("farkas_conflicts"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
 
     if conflicts > 0 {
         breakdown.push((1, "규범 충돌".into(), conflicts));
@@ -368,6 +374,9 @@ fn corpus_detection(
     }
     if def_conflicts > 0 {
         breakdown.push((3, "정의 불일치".into(), def_conflicts));
+    }
+    if farkas_conflicts > 0 {
+        breakdown.push((4, "기한 모순".into(), farkas_conflicts));
     }
     breakdown.sort_by(|x, y| x.0.cmp(&y.0).then_with(|| y.2.cmp(&x.2)).then_with(|| x.1.cmp(&y.1)));
 
@@ -385,6 +394,7 @@ fn corpus_detection(
         conflicts,
         qty_conflicts,
         def_conflicts,
+        farkas_conflicts,
         breakdown,
     }
 }

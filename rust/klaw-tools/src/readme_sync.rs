@@ -69,6 +69,7 @@ pub struct CorpusMetrics {
     pub resolved: u64,
     pub quantity_conflicts: u64,
     pub definition_conflicts: u64,
+    pub farkas_conflicts: u64,
     pub typing_candidates: u64,
     pub audit_declarations: u64,
 }
@@ -243,6 +244,7 @@ pub fn load_corpus_metrics(out: &Path, name: &str) -> Option<CorpusMetrics> {
             combined.resolved += r.resolved;
             combined.quantity_conflicts += r.quantity_conflicts;
             combined.definition_conflicts += r.definition_conflicts;
+            combined.farkas_conflicts += r.farkas_conflicts;
             combined.typing_candidates += r.typing_candidates;
             combined.audit_declarations += r.audit_declarations;
         }
@@ -297,6 +299,7 @@ pub fn load_corpus_metrics(out: &Path, name: &str) -> Option<CorpusMetrics> {
         resolved: count_jsonl(&dir.join("resolved.jsonl")),
         quantity_conflicts: count_jsonl(&dir.join("quantity_conflicts.jsonl")),
         definition_conflicts: count_jsonl(&dir.join("definition_conflicts.jsonl")),
+        farkas_conflicts: count_jsonl(&dir.join("farkas_conflicts.jsonl")),
         typing_candidates: count_jsonl(&dir.join("typing.jsonl")),
         audit_declarations: audit_count(&dir),
     })
