@@ -170,16 +170,16 @@ pub fn run(args: &[String]) -> i32 {
             "--restored-dsn" if i + 1 < args.len() => { restored_dsn = args[i + 1].clone(); i += 2; }
             "--restored-psql" if i + 1 < args.len() => { restored_psql = args[i + 1].clone(); i += 2; }
             "--hash-sample" if i + 1 < args.len() => {
-                match parse_positive_usize("--hash-sample", &args[i + 1]) {
+                match super::parse_positive_usize("--hash-sample", &args[i + 1]) {
                     Ok(v) => hash_sample = v,
-                    Err(e) => { eprintln!("{e}"); return 2; }
+                    Err(e) => { eprintln!("backup-verify: {e}"); return 2; }
                 }
                 i += 2;
             }
             "--pit-sample" if i + 1 < args.len() => {
-                match parse_positive_usize("--pit-sample", &args[i + 1]) {
+                match super::parse_positive_usize("--pit-sample", &args[i + 1]) {
                     Ok(v) => pit_sample = v,
-                    Err(e) => { eprintln!("{e}"); return 2; }
+                    Err(e) => { eprintln!("backup-verify: {e}"); return 2; }
                 }
                 i += 2;
             }
@@ -207,11 +207,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_rejects_zero_or_invalid_sample_sizes() {
-        assert_eq!(run(&["--hash-sample".into(), "0".into()]), 2);
-        assert_eq!(run(&["--pit-sample".into(), "0".into()]), 2);
-        assert_eq!(run(&["--hash-sample".into(), "abc".into()]), 2);
-        assert_eq!(run(&["--pit-sample".into(), "-5".into()]), 2);
+    fn malformed_or_zero_sample_sizes_are_rejected() {
+        for flag in ["--hash-sample", "--pit-sample"] {
+            for bad in ["abc", "0", "-5", "2.5"] {
+                let rc = run(&[flag.into(), bad.into()]);
+                assert_eq!(rc, 2, "backup-verify {flag} {bad} 손상값은 거부해야 함");
+            }
+        }
     }
 
     #[test]

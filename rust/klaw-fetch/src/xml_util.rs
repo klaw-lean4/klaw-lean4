@@ -4,6 +4,7 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use url::Url;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -71,6 +72,7 @@ pub fn validate_xml(bytes: &[u8]) -> XmlVerdict {
 
     let mut buf = Vec::new();
     let mut root_tag: Option<String> = None;
+    let mut root_count: usize = 0;
     let mut root_child_elements: usize = 0;
     let mut root_text = String::new();
     let mut saw_elaw_section = false;
@@ -83,6 +85,13 @@ pub fn validate_xml(bytes: &[u8]) -> XmlVerdict {
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 let depth = stack.len();
                 if depth == 0 {
+                    root_count += 1;
+                    if root_count > 1 {
+                        return XmlVerdict::Invalid(format!(
+                            "multiple XML root elements (<{}> and <{name}>)",
+                            root_tag.as_deref().unwrap_or("")
+                        ));
+                    }
                     if name.eq_ignore_ascii_case("html") {
                         return XmlVerdict::HtmlError("received <html> root instead of API XML".to_string());
                     }
@@ -99,6 +108,13 @@ pub fn validate_xml(bytes: &[u8]) -> XmlVerdict {
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 let depth = stack.len();
                 if depth == 0 {
+                    root_count += 1;
+                    if root_count > 1 {
+                        return XmlVerdict::Invalid(format!(
+                            "multiple XML root elements (<{}> and <{name}/>)",
+                            root_tag.as_deref().unwrap_or("")
+                        ));
+                    }
                     if name.eq_ignore_ascii_case("html") {
                         return XmlVerdict::HtmlError("received <html> root instead of API XML".to_string());
                     }
@@ -126,6 +142,9 @@ pub fn validate_xml(bytes: &[u8]) -> XmlVerdict {
             }
             Ok(Event::Text(e)) => {
                 if let Ok(t) = e.unescape() {
+                    if stack.is_empty() && !t.trim().is_empty() {
+                        return XmlVerdict::Invalid("non-whitespace text outside XML root".to_string());
+                    }
                     if stack.len() == 1 && root_child_elements == 0 {
                         root_text.push_str(&t);
                     }
@@ -135,6 +154,9 @@ pub fn validate_xml(bytes: &[u8]) -> XmlVerdict {
                 }
             }
             Ok(Event::CData(e)) => {
+                if stack.is_empty() {
+                    return XmlVerdict::Invalid("CDATA outside XML root".to_string());
+                }
                 let s = String::from_utf8_lossy(e.as_ref());
                 if stack.len() == 1 && root_child_elements == 0 {
                     root_text.push_str(&s);
@@ -648,10 +670,32 @@ fn first_nonempty(fields: &HashMap<String, String>, tags: &[&str]) -> String {
     String::new()
 }
 
+/// 본문 파일명(`<serial>.xml`)으로 안전하게 쓸 수 있는 단일 경로 컴포넌트인지 검사한다 (#635).
+pub fn is_safe_serial(s: &str) -> bool {
+    if s.is_empty() || s == "." || s == ".." || s.contains("..") {
+        return false;
+    }
+    if s.chars()
+        .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        return false;
+    }
+    let mut comps = Path::new(s).components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
+
+/// `body_dir` 하위 `<serial>.xml` 경로를 안전하게 조립한다. 경로 탈출 시 오류를 반환한다 (#635).
+pub fn safe_body_path(body_dir: &Path, serial: &str) -> Result<PathBuf> {
+    if !is_safe_serial(serial) {
+        return Err(anyhow!("unsafe serial path component: '{serial}'"));
+    }
+    Ok(body_dir.join(format!("{serial}.xml")))
+}
+
 fn sanitize_serial_part(s: &str) -> String {
     s.trim()
         .chars()
-        .filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
         .collect()
 }
 
@@ -747,6 +791,7 @@ fn parse_list_page_with_meta(
     let mut items = Vec::new();
 
     let mut depth: usize = 0;
+    let mut root_count: usize = 0;
     let mut in_total_tag = false;
     let mut total_text = String::new();
     let mut in_page_tag = false;
@@ -762,7 +807,12 @@ fn parse_list_page_with_meta(
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                if depth == 1 && !in_item {
+                if depth == 0 {
+                    root_count += 1;
+                    if root_count > 1 {
+                        return Err(anyhow!("multiple XML root elements in {} list XML", spec.dir_name));
+                    }
+                } else if depth == 1 && !in_item {
                     if tag == "totalCnt" || tag == "검색결과개수" {
                         in_total_tag = true;
                         total_text.clear();
@@ -782,6 +832,12 @@ fn parse_list_page_with_meta(
             }
             Ok(Event::Empty(e)) => {
                 let tag = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                if depth == 0 {
+                    root_count += 1;
+                    if root_count > 1 {
+                        return Err(anyhow!("multiple XML root elements in {} list XML", spec.dir_name));
+                    }
+                }
                 if depth == 1 && !in_item && (tag == "totalCnt" || tag == "검색결과개수") {
                     return Err(anyhow!("empty <{tag}/> in {} list XML", spec.dir_name));
                 }
@@ -847,6 +903,12 @@ fn parse_list_page_with_meta(
                         serial = sanitize_serial_part(&first_nonempty(&current_fields, spec.id_tags));
                     }
                     if !serial.is_empty() {
+                        if !is_safe_serial(&serial) {
+                            return Err(anyhow!(
+                                "unsafe serial '{serial}' in {} list XML",
+                                spec.dir_name
+                            ));
+                        }
                         let raw_id = first_nonempty(&current_fields, spec.id_tags);
                         let law_id = if raw_id.is_empty() { serial.clone() } else { raw_id };
                         let name = first_nonempty(&current_fields, spec.name_tags);
@@ -1208,5 +1270,41 @@ mod tests {
         assert!(parse_list_page_checked(missing_total.as_bytes(), law_spec, 1).is_err());
         let wrong_page = r#"<?xml version="1.0" encoding="UTF-8"?><LawSearch><totalCnt>200</totalCnt><page>1</page><law><법령일련번호>1</법령일련번호></law></LawSearch>"#;
         assert!(parse_list_page_checked(wrong_page.as_bytes(), law_spec, 2).is_err());
+    }
+
+    #[test]
+    fn rejects_multiple_xml_roots_and_path_traversal_serials() {
+        // 1) 다중 루트 요소 및 루트 외 텍스트는 Invalid 로 거부되어야 함 (#635)
+        let two_roots = br#"<?xml version="1.0" encoding="UTF-8"?><LawSearch><totalCnt>1</totalCnt></LawSearch><Extra><x>1</x></Extra>"#;
+        assert!(
+            matches!(validate_xml(two_roots), XmlVerdict::Invalid(_)),
+            "루트가 두 개인 XML 은 Invalid 여야 함"
+        );
+        let stray_text = br#"<?xml version="1.0" encoding="UTF-8"?><LawSearch><totalCnt>1</totalCnt></LawSearch>stray"#;
+        assert!(
+            matches!(validate_xml(stray_text), XmlVerdict::Invalid(_)),
+            "루트 바깥 비공백 텍스트는 Invalid 여야 함"
+        );
+
+        // 2) ../ 포함 serial 은 is_safe_serial / safe_body_path / parse_list_page 모두 거부해야 함 (#635)
+        assert!(!is_safe_serial("../escape"));
+        assert!(!is_safe_serial(".."));
+        assert!(!is_safe_serial("."));
+        assert!(!is_safe_serial("a/b"));
+        assert!(!is_safe_serial(r"a\b"));
+        assert!(is_safe_serial("253527_20270101"));
+        assert!(safe_body_path(Path::new("/tmp/body"), "../escape").is_err());
+
+        let law_spec = find_target("law").unwrap();
+        let traversal_list = r#"<?xml version="1.0" encoding="UTF-8"?><LawSearch><totalCnt>1</totalCnt><law><법령일련번호>../escape</법령일련번호><법령ID>001234</법령ID><법령명한글>시험법</법령명한글></law></LawSearch>"#;
+        assert!(
+            parse_list_page(traversal_list.as_bytes(), law_spec).is_err(),
+            "../ 포함 목록 serial 은 거부되어야 함"
+        );
+        let multi_root_list = r#"<?xml version="1.0" encoding="UTF-8"?><LawSearch><totalCnt>1</totalCnt><law><법령일련번호>100</법령일련번호></law></LawSearch><Extra/>"#;
+        assert!(
+            parse_list_page(multi_root_list.as_bytes(), law_spec).is_err(),
+            "다중 루트 목록 XML 은 거부되어야 함"
+        );
     }
 }

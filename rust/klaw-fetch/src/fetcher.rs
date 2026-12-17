@@ -5,7 +5,8 @@ use crate::nts::{
 use crate::rate::RateLimiter;
 use crate::targets::{KeyField, NtsMode, TargetMode, TargetSpec};
 use crate::xml_util::{
-    parse_list_page_checked, redact_oc, validate_body_xml, validate_xml, CatalogItem, XmlVerdict,
+    is_safe_serial, parse_list_page_checked, redact_oc, safe_body_path, validate_body_xml,
+    validate_xml, CatalogItem, XmlVerdict,
 };
 use anyhow::{anyhow, Context, Result};
 use chrono::Local;
@@ -580,6 +581,13 @@ fn load_derived_items(
         if key.is_empty() || !seen.insert(key.clone()) {
             continue;
         }
+        if !is_safe_serial(&key) {
+            return Err(anyhow!(
+                "unsafe derived serial '{}' in {}",
+                key,
+                cat_path.display()
+            ));
+        }
         items.push(CatalogItem {
             serial: key.clone(),
             body_id: if matches!(key_field, KeyField::Serial) {
@@ -650,7 +658,7 @@ fn write_manifest(
         let file = std::fs::File::create(&part)?;
         let mut w = BufWriter::new(file);
         for it in items {
-            let dst = body_dir.join(format!("{}.xml", it.serial));
+            let dst = safe_body_path(body_dir, &it.serial)?;
             let exp_serial = resolve_body_param_value(spec, it);
             let check_meta = !is_nts_body_item(cfg, spec, it);
             let Some((bytes, sha256)) =
@@ -762,13 +770,13 @@ pub async fn run_target(
 
     let find_staged = |serial: &str| -> Option<PathBuf> {
         let root = cfg.nts_staging.as_ref()?;
-        let p1 = root.join(spec.dir_name).join("body").join(format!("{serial}.xml"));
+        let p1 = safe_body_path(&root.join(spec.dir_name).join("body"), serial).ok()?;
         if std::fs::metadata(&p1).map(|m| m.len() >= 200).unwrap_or(false)
             && is_valid_cached_xml(&p1)
         {
             return Some(p1);
         }
-        let p2 = root.join(format!("{serial}.xml"));
+        let p2 = safe_body_path(root, serial).ok()?;
         if std::fs::metadata(&p2).map(|m| m.len() >= 200).unwrap_or(false)
             && is_valid_cached_xml(&p2)
         {
@@ -778,7 +786,7 @@ pub async fn run_target(
     };
 
     for it in &items {
-        let dst = body_dir.join(format!("{}.xml", it.serial));
+        let dst = safe_body_path(&body_dir, &it.serial)?;
         let is_nts_prec_item = cfg.include_nts
             && matches!(spec.nts_mode, NtsMode::PrecFallback)
             && !spec.skip_sources.is_empty()
@@ -813,7 +821,7 @@ pub async fn run_target(
         if !it.eff.is_empty() {
             if let Some(pbd) = prev_body_dir.as_ref() {
                 if prev_eff_map.get(&it.serial) == Some(&it.eff) {
-                    let psrc = pbd.join(format!("{}.xml", it.serial));
+                    let psrc = safe_body_path(pbd, &it.serial)?;
                     if is_valid_cached_body_xml(&psrc, spec, it, exp_serial, check_meta)
                         && hardlink_or_copy(&psrc, &dst).is_ok()
                     {
@@ -823,12 +831,13 @@ pub async fn run_target(
                 }
                 let legacy_id = exp_serial;
                 if legacy_id != it.serial && prev_eff_map.get(legacy_id) == Some(&it.eff) {
-                    let psrc = pbd.join(format!("{legacy_id}.xml"));
-                    if is_valid_cached_body_xml(&psrc, spec, it, exp_serial, check_meta)
-                        && hardlink_or_copy(&psrc, &dst).is_ok()
-                    {
-                        reused_count += 1;
-                        continue;
+                    if let Ok(psrc) = safe_body_path(pbd, legacy_id) {
+                        if is_valid_cached_body_xml(&psrc, spec, it, exp_serial, check_meta)
+                            && hardlink_or_copy(&psrc, &dst).is_ok()
+                        {
+                            reused_count += 1;
+                            continue;
+                        }
                     }
                 }
             }
@@ -972,7 +981,18 @@ pub async fn run_target(
                                 return;
                             }
                         }
-                        let dst = body_dir.join(format!("{}.xml", it.serial));
+                        let dst = match safe_body_path(&body_dir, &it.serial) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                let mut f = failed_vec.lock().await;
+                                f.push(FailRecord {
+                                    serial: it.serial,
+                                    name: it.name,
+                                    error: e.to_string(),
+                                });
+                                return;
+                            }
+                        };
                         if let Err(e) = atomic_write(&dst, &data) {
                             let mut f = failed_vec.lock().await;
                             f.push(FailRecord {
@@ -1299,17 +1319,21 @@ async fn run_nts_batch(
             let d = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
             match outcome {
                 Some(Ok((st, payload))) if st == STATUS_OK => {
-                    let dst = body_dir.join(format!("{}.xml", it.serial));
-                    if let Err(e) = atomic_write(&dst, payload.as_bytes()) {
-                        let mut f = failed_vec.lock().await;
-                        f.push(FailRecord {
-                            serial: it.serial,
-                            name: it.name,
-                            error: e.to_string(),
-                        });
-                    } else {
-                        nts_fetched.fetch_add(1, Ordering::Relaxed);
-                        consec_fails.store(0, Ordering::Relaxed);
+                    match safe_body_path(&body_dir, &it.serial)
+                        .and_then(|dst| atomic_write(&dst, payload.as_bytes()))
+                    {
+                        Err(e) => {
+                            let mut f = failed_vec.lock().await;
+                            f.push(FailRecord {
+                                serial: it.serial,
+                                name: it.name,
+                                error: e.to_string(),
+                            });
+                        }
+                        Ok(()) => {
+                            nts_fetched.fetch_add(1, Ordering::Relaxed);
+                            consec_fails.store(0, Ordering::Relaxed);
+                        }
                     }
                 }
                 Some(Ok((_, reason))) => {
