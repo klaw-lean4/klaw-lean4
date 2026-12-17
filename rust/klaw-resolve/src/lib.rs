@@ -296,9 +296,18 @@ macro_rules! rx {
 
 // CITE: 파이썬의 두 뒤보기 `(?<![가-힣])` 는 뺐다. 그 갈래로 맞으면 바로 앞 글자를 보고, 한글이면 한 글자 뒤에서 다시 찾는다(cite_iter).
 // 가지번호·조문 제목 괄호·항·호·목은 공백·중첩/전각 괄호·경계 가드 처리를 위해 cite_iter 에서 이어 파싱한다 (#632).
-rx!(cite_rx, r"(?:「(?P<law>[^」]{1,80})」\s*(?:\([^)]{0,80}\)\s*)?(?:중\s*)?|(?P<rel>같은\s?법\s?시행(?:령|규칙)|같은\s?법|이\s?(?:법|영|규칙|조례)|같은\s?영|같은\s?규칙|(?:법|영|규칙|조례))\s*(?:중\s*)?)?제\s*(?P<a>\d+)\s*조");
+// 복합 상대 하위법령 인용(이 법 시행령·법 시행규칙·같은 영 시행규칙·*부령 등)도 rel 갈래에서 함께 잡는다 (#579).
+rx!(cite_rx, r"(?:「(?P<law>[^」]{1,80})」\s*(?:\([^)]{0,80}\)\s*)?(?:중\s*)?|(?P<rel>같은\s?법\s?시행(?:령|규칙)|이\s?법\s?시행(?:령|규칙)|법\s?시행(?:령|규칙)|같은\s?영\s?시행규칙|영\s?시행규칙|같은\s?법|이\s?(?:법|영|규칙|조례)|같은\s?영|같은\s?규칙|[가-힣]+부령|(?:법|영|규칙|조례))\s*(?:중\s*)?)?제\s*(?P<a>\d+)\s*조");
 rx!(art_cite_in_paren_rx, r"제\s*\d+\s*조");
-rx!(deleg_rx, r"(대통령령|총리령|[가-힣]+부령|부령|조례|규칙)(?:으로|로|이|가)\s*정(?:한다|하는|할|하여|하되)");
+rx!(
+    deleg_chain_rx,
+    r"((?:대통령령|총리령|[가-힣]*부령|조례|규칙|고시|훈령|예규|지침)(?:\s*(?:또는|및|이나|나|와|과|,|ㆍ|·)\s*(?:대통령령|총리령|[가-힣]*부령|조례|규칙|고시|훈령|예규|지침))*)(?:\s*(?:별표\s*\d+(?:\s*의\s*\d+)?|별지\s*제\s*\d+\s*호(?:\s*의\s*\d+)?\s*서식))?(?:으로|로|이|가|에서)\s*정(?:한다|하는|할|하여|하되|하고|하며|하도록)"
+);
+rx!(deleg_tok_rx, r"대통령령|총리령|[가-힣]*부령|조례|규칙|고시|훈령|예규|지침");
+rx!(
+    deleg_notice_rx,
+    r"(?:장관|처장|청장|위원장|위원회|원장|총장|도지사|시장|군수|구청장)(?:이|가)?\s*정하여\s*고시(?:한다|하는|할|하여|하되|하고|하며|하도록)"
+);
 rx!(junyong_obj_rx, r"^(?:\s|제\d+조(?:의\d+)?|제\d+항|제\d+호(?:의\d+)?|제\d+목|부터|까지|및|또는|와|과|ㆍ|·|,|각\s*호|의|규정|전단|후단|본문|단서|중|\([^()]*\)|「[^」]*」|같은\s*법|이\s*법)*(?:을|를)?\s*(?:각각\s*)?준용한다");
 rx!(sub_rx, r#"["“]([^"”]{1,30})["”](?:은|는)\s*["“]([^"”]{1,30})["”](?:으로|로)"#);
 rx!(jun_this_case_rx, r"^준용한다\.?\s*이\s*경우");
@@ -308,7 +317,7 @@ rx!(quoted_paren_rx, r"「([^」]{1,80})」\s*[（(]\s*\z");
 rx!(paren_arts_rx, r"^\s*제\d+조(?:의\d+)?(?:\s*(?:,|·|ㆍ|및|또는|그리고)\s*제\d+조(?:의\d+)?)*\s*(?:,|·|ㆍ|및|또는|그리고)?\s*\z");
 rx!(paren_in_cite_rx, r"」\s*\(([^()]{1,40})\)");
 rx!(paren_art_rx, r"제(\d+)조(?:의(\d+))?");
-rx!(rel_paren_rx, r"((?:같은\s?법\s?시행(?:령|규칙))|(?:같은\s?법)|(?:이\s?(?:법|영|규칙|조례))|(?:같은\s?영)|(?:같은\s?규칙))\s*[（(]\s*\z");
+rx!(rel_paren_rx, r"((?:같은\s?법\s?시행(?:령|규칙))|(?:이\s?법\s?시행(?:령|규칙))|(?:법\s?시행(?:령|규칙))|(?:같은\s?영\s?시행규칙)|(?:영\s?시행규칙)|(?:같은\s?법)|(?:이\s?(?:법|영|규칙|조례))|(?:같은\s?영)|(?:같은\s?규칙))\s*[（(]\s*\z");
 #[cfg(test)]
 rx!(quoted_rx, r#""[^"\n]{1,200}?"|“[^“”]{1,200}?”|‘[^‘’]{1,200}?’"#);
 #[cfg(test)]
@@ -373,6 +382,8 @@ rx!(garbled_branch_rx, r"의\s?\d+\z");
 rx!(annex_a_rx, r"별표\s*(\d+)(?:\s*의\s*(\d+))?");
 rx!(annex_b_rx, r"별지\s*제\s*(\d+)\s*호(?:\s*의\s*(\d+))?\s*서식");
 rx!(annex_other_rx, r"(?:법률|법|령|영|규칙|조례|규정|」)\s*\z");
+rx!(sub_annex_prefix_rx, r"(대통령령|총리령|[가-힣]*부령|조례|규칙)\s*\z");
+rx!(sub_annex_deleg_tail_rx, r"^\s*(?:으로|로|에서)\s*정(?:한다|하는|할|하여|하되|하고|하며|하도록)");
 rx!(annex_after_cite_rx, r"(?:법|영|령|규칙|조례)\s*제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호)?\s*(?:및|또는|,|·)?\s*\z");
 
 const QUOTED_PAREN_WIN: usize = 80 + 3 + 7;
@@ -553,7 +564,7 @@ fn parse_subs(seg: &str) -> Vec<[String; 2]> {
         .collect()
 }
 
-/// `parent_names(name)`
+/// `parent_names(name)` (#579: 복합 상대 하위법령 인용과 *부령 매핑 확장)
 fn parent_names(name: &str) -> HashMap<&'static str, String> {
     let n = norm(name);
     let mut out = HashMap::new();
@@ -562,15 +573,151 @@ fn parent_names(name: &str) -> HashMap<&'static str, String> {
         v[..v.len() - k].iter().collect()
     };
     if n.ends_with("시행령") {
-        out.insert("법", cut(3));
+        let base = cut(3);
+        let rule = base.clone() + "시행규칙";
+        out.insert("법", base);
+        out.insert("이법시행규칙", rule.clone());
+        out.insert("법시행규칙", rule.clone());
+        out.insert("영시행규칙", rule.clone());
+        out.insert("규칙", rule.clone());
+        out.insert("부령", rule);
     }
     if n.ends_with("조례시행규칙") {
         out.insert("조례", cut(4));
     } else if n.ends_with("시행규칙") {
-        out.insert("영", cut(4) + "시행령");
-        out.insert("법", cut(4));
+        let base = cut(4);
+        let dec = base.clone() + "시행령";
+        out.insert("영", dec.clone());
+        out.insert("이법시행령", dec.clone());
+        out.insert("법시행령", dec);
+        out.insert("법", base);
+    } else if (n.ends_with("법") || n.ends_with("법률")) && !n.ends_with("헌법") {
+        let dec = n.clone() + "시행령";
+        let rule = n.clone() + "시행규칙";
+        out.insert("이법시행령", dec.clone());
+        out.insert("법시행령", dec);
+        out.insert("이법시행규칙", rule.clone());
+        out.insert("법시행규칙", rule.clone());
+        out.insert("부령", rule);
     }
     out
+}
+
+/// 비정형 하위법령(`공무원보수규정`, `고시` 등)의 상위 모법을 명시 약칭 또는 제1조 유일 모법에서 추론한다 (#579).
+fn infer_nonstandard_parents(
+    l: &Law,
+    aliases: &HashMap<String, String>,
+    ctx: &Ctx,
+) -> HashMap<&'static str, String> {
+    let mut out = HashMap::new();
+    let own = norm(&l.name);
+    if own.ends_with("법") || own.ends_with("법률") || own.ends_with("헌법") || own.ends_with("조례") {
+        return out;
+    }
+    let mut base: Option<String> = aliases
+        .get("법")
+        .filter(|nm| ends_any(nm, LAW_ONLY_SUF))
+        .cloned();
+    if base.is_none() {
+        let mut cands: Vec<String> = Vec::new();
+        for a in &l.articles {
+            if a.deleted || a.code.v != 1000 {
+                continue;
+            }
+            let mut body = a.text.clone();
+            for p in &a.paras {
+                if !p.deleted {
+                    body.push(' ');
+                    body.push_str(&p.text);
+                }
+            }
+            for c in lawname_rx().captures_iter(&body) {
+                let nm = norm(&c[1]);
+                if ends_any(&nm, LAW_ONLY_SUF) && !nm.ends_with("헌법") && !cands.contains(&nm) {
+                    cands.push(nm);
+                }
+            }
+            if cands.is_empty() {
+                // 낫표가 없을 때는 ctx에 존재하는 bare 법령명을 제1조 본문에서 찾는다.
+                for mm in kor_word_rx().find_iter(&body) {
+                    let w = norm(mm.as_str());
+                    if w.chars().count() >= 3
+                        && ends_any(&w, LAW_ONLY_SUF)
+                        && !w.ends_with("헌법")
+                        && ctx.lookup_law_for(&w, &l.org).is_some()
+                        && !cands.contains(&w)
+                    {
+                        cands.push(w);
+                    }
+                }
+            }
+        }
+        // 복수 모법이 걸리면 고르지 않는다 (AGENTS.md 3절).
+        if cands.len() == 1 {
+            base = cands.into_iter().next();
+        }
+    }
+    if let Some(b) = base {
+        let dec = b.clone() + "시행령";
+        let rule = b.clone() + "시행규칙";
+        out.insert("법", b);
+        out.insert("이법시행령", dec.clone());
+        out.insert("법시행령", dec.clone());
+        out.insert("영", dec);
+        out.insert("이법시행규칙", rule.clone());
+        out.insert("법시행규칙", rule.clone());
+        out.insert("영시행규칙", rule.clone());
+        out.insert("규칙", rule.clone());
+        out.insert("부령", rule);
+    }
+    out
+}
+
+/// 본문에서 위임 표현(병렬/선택, `에서 정하는`, 별표/별지, 고시/훈령/예규/지침, `정하여 고시`)을 추출한다 (#579).
+fn extract_delegs<'a>(
+    text0: &'a str,
+    t: &T<'_>,
+    t0: &std::cell::OnceCell<T<'a>>,
+    code: &PInt,
+    pno: &PInt,
+    out: &mut Vec<Deleg>,
+) {
+    let t0_ref = t0.get_or_init(|| T::new(text0));
+    for dm in deleg_chain_rx().captures_iter(text0) {
+        let g0 = dm.get(0).unwrap();
+        let chain = dm.get(1).unwrap();
+        let (s, e) = (t0_ref.ci(g0.start()), t0_ref.ci(g0.end()));
+        let quote = t.sl(s.saturating_sub(40), e + 10).to_string();
+        for tok_m in deleg_tok_rx().find_iter(chain.as_str()) {
+            let tok = tok_m.as_str();
+            let abs_start = chain.start() + tok_m.start();
+            // 행정규칙(고시/훈령/예규/지침) 앞이 한글이면 복합어 오탐(`신고시` 등)으로 제외한다.
+            if matches!(tok, "고시" | "훈령" | "예규" | "지침") {
+                if let Some(prev) = text0[..abs_start].chars().next_back() {
+                    if is_hangul(prev) {
+                        continue;
+                    }
+                }
+            }
+            out.push(Deleg {
+                art: code.clone(),
+                para: pno.clone(),
+                to: tok.to_string(),
+                quote: quote.clone(),
+            });
+        }
+    }
+    if text0.contains("고시") {
+        for dm in deleg_notice_rx().find_iter(text0) {
+            let (s, e) = (t0_ref.ci(dm.start()), t0_ref.ci(dm.end()));
+            out.push(Deleg {
+                art: code.clone(),
+                para: pno.clone(),
+                to: "고시".to_string(),
+                quote: t.sl(s.saturating_sub(40), e + 10).to_string(),
+            });
+        }
+    }
 }
 
 fn ends_any(s: &str, sufs: &[&str]) -> bool {
@@ -1143,6 +1290,7 @@ pub struct Annex {
     pub kind: i64,
     pub annex: Int,
     pub quote: String,
+    pub to: Option<String>,
 }
 
 /// 법령 하나의 결과. junyong 은 refs 의 자리(파이썬에서는 같은 dict 객체).
@@ -1269,6 +1417,9 @@ pub fn write_annex(out: &mut String, lid: &str, lname: &str, a: &Annex) {
     out.push_str(", \"annex\": ");
     a.annex.write(out);
     kv_str(out, "quote", &a.quote);
+    if let Some(to) = &a.to {
+        kv_str(out, "to", to);
+    }
     out.push_str("}\n");
 }
 
@@ -1400,7 +1551,7 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
     let doc_override = l.own_name.is_some();
     let doc_own_src = l.own_name.as_deref().unwrap_or(&l.name);
     let doc_own = norm(doc_own_src);
-    let doc_par = parent_names(doc_own_src);
+    let mut doc_par = parent_names(doc_own_src);
     let own_treaty: String = if doc == "trty" {
         treaty_kind_rx()
             .find_iter(&l.name)
@@ -1434,6 +1585,10 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
             let entry = aliases_by_own.entry(u.4).or_default();
             collect_aliases(&u.3, ctx, entry);
         }
+    }
+    if doc_par.is_empty() && !is_case && !is_annex && !doc_override {
+        let doc_aliases = aliases_by_own.get(&None).unwrap_or(&empty_alias);
+        doc_par = infer_nonstandard_parents(l, doc_aliases, ctx);
     }
     let mut own_items: HashMap<(&PInt, &PInt), bool> = HashMap::new();
     for a in &l.articles {
@@ -1535,15 +1690,37 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                         let r65 = norm(&rm[1]);
                         if matches!(r65.as_str(), "이법" | "이영" | "이규칙" | "이조례") {
                             rel_paren = Some(own.clone());
-                        } else if last_explicit.is_some() && r65.starts_with("같은법시행") {
-                            rel_paren = Some(last_explicit.clone().unwrap() + &r65["같은법".len()..]);
-                            rel_paren_same = true;
+                        } else if r65 == "같은영시행규칙" {
+                            rel_paren = last_sub
+                                .get("영")
+                                .and_then(|v| v.strip_suffix("시행령").map(|b| format!("{b}시행규칙")))
+                                .or_else(|| {
+                                    par.get("영시행규칙")
+                                        .filter(|x| ctx.lookup_law_for(x, &l.org).is_some())
+                                        .cloned()
+                                });
+                            rel_paren_same = rel_paren.is_some();
+                        } else if r65.starts_with("같은법시행") {
+                            rel_paren = last_explicit
+                                .as_ref()
+                                .map(|le| le.clone() + &r65["같은법".len()..])
+                                .or_else(|| {
+                                    par.get(&r65["같은".len()..])
+                                        .filter(|x| ctx.lookup_law_for(x, &l.org).is_some())
+                                        .cloned()
+                                });
+                            rel_paren_same = rel_paren.is_some();
                         } else if (r65 == "같은영" || r65 == "같은규칙") && last_sub.get(&r65["같은".len()..]).map_or(false, |v| !v.is_empty()) {
                             rel_paren = Some(last_sub[&r65["같은".len()..]].clone());
                             rel_paren_same = true;
                         } else if last_explicit.is_some() && r65.starts_with("같은") {
                             rel_paren = last_explicit.clone();
                             rel_paren_same = true;
+                        } else if let Some(x) = par
+                            .get(r65.as_str())
+                            .filter(|x| ctx.lookup_law_for(x, &l.org).is_some())
+                        {
+                            rel_paren = Some(x.clone());
                         }
                     }
                 }
@@ -1577,15 +1754,51 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                 let r = norm(rel);
                 if matches!(r.as_str(), "이법" | "이영" | "이규칙" | "이조례") {
                     target = Some(own.clone());
+                } else if r == "같은영시행규칙" {
+                    let tg = last_sub
+                        .get("영")
+                        .and_then(|v| v.strip_suffix("시행령").map(|b| format!("{b}시행규칙")))
+                        .or_else(|| {
+                            par.get("영시행규칙")
+                                .filter(|x| ctx.lookup_law_for(x, &l.org).is_some())
+                                .cloned()
+                        });
+                    let Some(tg) = tg else {
+                        spans.push(none_span(m_start, m_end));
+                        prev_end = Some(m_end);
+                        prev_target = None;
+                        continue;
+                    };
+                    target = Some(tg);
                 } else if r.starts_with("같은법시행") {
-                    let Some(le) = &last_explicit else {
+                    let tg = last_explicit
+                        .as_ref()
+                        .map(|le| le.clone() + &r["같은법".len()..])
+                        .or_else(|| {
+                            par.get(&r["같은".len()..])
+                                .filter(|x| ctx.lookup_law_for(x, &l.org).is_some())
+                                .cloned()
+                        });
+                    let Some(tg) = tg else {
                         spans.push(none_span(m_start, m_end));
                         prev_end = None;
                         continue;
                     };
-                    target = Some(le.clone() + &r["같은법".len()..]);
+                    target = Some(tg);
                 } else if (r == "같은영" || r == "같은규칙") && last_sub.get(&r["같은".len()..]).map_or(false, |v| !v.is_empty()) {
                     target = Some(last_sub[&r["같은".len()..]].clone());
+                } else if r == "같은영" || r == "같은규칙" {
+                    let tg = par
+                        .get(&r["같은".len()..])
+                        .filter(|x| ctx.lookup_law_for(x, &l.org).is_some())
+                        .cloned()
+                        .or_else(|| last_explicit.clone());
+                    let Some(tg) = tg else {
+                        spans.push(none_span(m_start, m_end));
+                        prev_end = None;
+                        continue;
+                    };
+                    target = Some(tg);
                 } else if r.starts_with("같은") {
                     let Some(le) = &last_explicit else {
                         spans.push(none_span(m_start, m_end));
@@ -1594,9 +1807,13 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                     };
                     target = Some(le.clone());
                 } else {
+                    let par_key = if r.ends_with("부령") { "부령" } else { r.as_str() };
                     let mut tg = alias.get(r.as_str()).cloned();
+                    if tg.is_none() && r.ends_with("부령") && ctx.lookup_law_for(&r, &l.org).is_some() {
+                        tg = Some(r.clone());
+                    }
                     if tg.is_none() {
-                        tg = par.get(r.as_str()).cloned();
+                        tg = par.get(par_key).cloned();
                         if let Some(x) = &tg {
                             if ctx.lookup_law_for(x, &l.org).is_none() || (r == "법" && !ends_any(x, LAW_ONLY_SUF)) {
                                 tg = None;
@@ -1883,13 +2100,18 @@ pub fn resolve_one(l: &Law, ctx: &Ctx) -> LawOut {
                 unit: if m.p.is_some() && m.i.is_none() { b'p' } else { b'i' },
             });
         }
-        // 앞거르기: 결정례(CASE)는 위임 추출 대상이 아니며, DELEG 는 '정' 과 (령|조례|규칙) 이 있어야 맞는다
-        let may_deleg = !is_case && text0.contains('정') && (text0.contains('령') || text0.contains("조례") || text0.contains("규칙"));
-        for dm in deleg_rx().captures_iter(if may_deleg { text0 } else { "" }) {
-            let t0 = t0.get_or_init(|| T::new(text0));
-            let g0 = dm.get(0).unwrap();
-            let (s, e) = (t0.ci(g0.start()), t0.ci(g0.end()));
-            deleg.push(Deleg { art: code.clone(), para: pno.clone(), to: dm[1].to_string(), quote: t.sl(s.saturating_sub(40), e + 10).to_string() });
+        // 앞거르기: 결정례(CASE)는 위임 추출 대상이 아니며, '정' 과 대상 법령·행정규칙 표지가 있어야 맞는다 (#579)
+        let may_deleg = !is_case
+            && text0.contains('정')
+            && (text0.contains('령')
+                || text0.contains("조례")
+                || text0.contains("규칙")
+                || text0.contains("고시")
+                || text0.contains("훈령")
+                || text0.contains("예규")
+                || text0.contains("지침"));
+        if may_deleg {
+            extract_delegs(text0, &t, &t0, code, pno, &mut deleg);
         }
     }
     LawOut { refs: mk.refs, deleg, junyong }
@@ -1947,8 +2169,20 @@ pub fn annex_one(l: &Law) -> Result<Vec<Annex>, String> {
                 };
                 let tw = T::new(window);
                 let w12 = tw.sl(tw.n().saturating_sub(12), tw.n());
+                let mut sub_to: Option<String> = None;
                 if annex_other_rx().is_match(w12) || window.contains('」') || annex_after_cite_rx().is_match(window) {
-                    continue;
+                    // 하위법령 별표·별지 위임(`대통령령 별표 1에서 정하는 …`)은 타법 오탐으로 버리지 않고
+                    // 대상 법종(`to`)을 붙여 보존한다 (#579).
+                    if !window.contains('」') && !annex_after_cite_rx().is_match(window) {
+                        if let Some(sc) = sub_annex_prefix_rx().captures(window) {
+                            if sub_annex_deleg_tail_rx().is_match(t.sl(e, e + 24)) {
+                                sub_to = Some(sc[1].to_string());
+                            }
+                        }
+                    }
+                    if sub_to.is_none() {
+                        continue;
+                    }
                 }
                 let a = klaw_xml::py::py_int(&c[1])?;
                 let b = match c.get(2) {
@@ -1962,6 +2196,7 @@ pub fn annex_one(l: &Law) -> Result<Vec<Annex>, String> {
                     kind: kd,
                     annex: klaw_xml::py::mul1000_add(&a, &b),
                     quote: t.sl(s.saturating_sub(30), e + 30).to_string(),
+                    to: sub_to,
                 });
             }
         }
@@ -2693,5 +2928,199 @@ mod tests {
             .map(|r| (r.dst_art, r.dst_para, r.dst_item, r.dst_mok))
             .collect();
         assert_eq!(a2, vec![(2000, 2, 1002, 3)]);
+    }
+
+    #[test]
+    fn resolve_delegation_hierarchy_and_nonstandard_parents_579() {
+        let mut ctx = Ctx::default();
+        ctx.add(&LawHead {
+            id: "L_ENV".into(),
+            kind: "법률".into(),
+            name: "환경시험법".into(),
+            org: String::new(),
+            context: false,
+            articles: vec![
+                ArtHead { code: PInt::small(1000), deleted: false },
+                ArtHead { code: PInt::small(5000), deleted: false },
+            ],
+        });
+        ctx.add(&LawHead {
+            id: "D_ENV".into(),
+            kind: "대통령령".into(),
+            name: "환경시험법 시행령".into(),
+            org: String::new(),
+            context: false,
+            articles: vec![ArtHead { code: PInt::small(3000), deleted: false }],
+        });
+        ctx.add(&LawHead {
+            id: "R_ENV".into(),
+            kind: "부령".into(),
+            name: "환경시험법 시행규칙".into(),
+            org: String::new(),
+            context: false,
+            articles: vec![ArtHead { code: PInt::small(4000), deleted: false }],
+        });
+        ctx.add(&LawHead {
+            id: "L_CIV".into(),
+            kind: "법률".into(),
+            name: "국가공무원법".into(),
+            org: String::new(),
+            context: false,
+            articles: vec![ArtHead { code: PInt::small(46000), deleted: false }],
+        });
+        ctx.add(&LawHead {
+            id: "L_LOC".into(),
+            kind: "법률".into(),
+            name: "지방공무원법".into(),
+            org: String::new(),
+            context: false,
+            articles: vec![ArtHead { code: PInt::small(45000), deleted: false }],
+        });
+        ctx.finish();
+
+        // 1) 병렬/선택 위임, 에서 정하는, 별표 위임, 행정규칙 위임(고시/훈령/예규/지침, 정하여 고시), 복합 상대 인용, *부령
+        let law = Law {
+            id: "L_ENV".into(),
+            name: "환경시험법".into(),
+            doc: String::new(),
+            own_name: None,
+            org: String::new(),
+            context: false,
+            annex_known: true,
+            alias_text: String::new(),
+            articles: vec![Art {
+                code: PInt::small(5000),
+                text: String::new(),
+                deleted: false,
+                paras: vec![
+                    Para {
+                        no: PInt::small(1),
+                        text: "세부기준은 대통령령 또는 환경부령으로 정하고, 절차는 훈령 및 고시에서 정한다.".into(),
+                        deleted: false,
+                        items: vec![],
+                    },
+                    Para {
+                        no: PInt::small(2),
+                        text: "한도는 대통령령 별표 1에서 정하는 바에 따르고, 「건축법」 별표 2는 제외하며, 환경부장관이 정하여 고시한다. 신고시로 정하는 기간은 제외한다.".into(),
+                        deleted: false,
+                        items: vec![],
+                    },
+                    Para {
+                        no: PInt::small(3),
+                        text: "이 법 시행령 제3조, 법 시행규칙 제4조 및 환경부령 제4조를 적용한다.".into(),
+                        deleted: false,
+                        items: vec![],
+                    },
+                ],
+                own_name: None,
+            }],
+        };
+        let out = resolve_one(&law, &ctx);
+        let deleg_tos: Vec<&str> = out.deleg.iter().map(|d| d.to.as_str()).collect();
+        assert_eq!(
+            deleg_tos,
+            vec!["대통령령", "환경부령", "훈령", "고시", "대통령령", "고시"],
+            "병렬/행정규칙/별표/정하여고시 위임 추출 및 복합어 오탐 차단 (#579)"
+        );
+        let ref_targets: Vec<(Option<&str>, i64)> = out.refs.iter().map(|r| (r.dst.as_deref(), r.dst_art)).collect();
+        assert_eq!(
+            ref_targets,
+            vec![(Some("D_ENV"), 3000), (Some("R_ENV"), 4000), (Some("R_ENV"), 4000)],
+            "복합 상대 하위법령 인용 및 *부령 해소 (#579)"
+        );
+
+        // 하위법령 별표 위임은 to 를 붙여 보존하고 타법 별표는 계속 제외
+        let annexes = annex_one(&law).unwrap();
+        assert_eq!(annexes.len(), 1);
+        assert_eq!(annexes[0].to.as_deref(), Some("대통령령"));
+        assert_eq!(annexes[0].annex, Int::Small(1000));
+
+        // 2) 시행령에서 '영 시행규칙 제4조', '같은 영 시행규칙 제4조' 해소
+        let dec = Law {
+            id: "D_ENV".into(),
+            name: "환경시험법 시행령".into(),
+            doc: String::new(),
+            own_name: None,
+            org: String::new(),
+            context: false,
+            annex_known: false,
+            alias_text: String::new(),
+            articles: vec![Art {
+                code: PInt::small(3000),
+                text: String::new(),
+                deleted: false,
+                paras: vec![Para {
+                    no: PInt::small(1),
+                    text: "영 시행규칙 제4조 및 같은 영 시행규칙 제4조에 따른다.".into(),
+                    deleted: false,
+                    items: vec![],
+                }],
+                own_name: None,
+            }],
+        };
+        let dout = resolve_one(&dec, &ctx);
+        let dtargets: Vec<(Option<&str>, i64)> = dout.refs.iter().map(|r| (r.dst.as_deref(), r.dst_art)).collect();
+        assert_eq!(dtargets, vec![(Some("R_ENV"), 4000), (Some("R_ENV"), 4000)]);
+
+        // 3) 비정형 하위법령(공무원보수규정): 제1조 유일 모법이면 '법 제46조' 해소, 복수 모법이면 고르지 않음
+        let pay_reg = Law {
+            id: "D_PAY".into(),
+            name: "공무원보수규정".into(),
+            doc: String::new(),
+            own_name: None,
+            org: String::new(),
+            context: false,
+            annex_known: false,
+            alias_text: String::new(),
+            articles: vec![
+                Art {
+                    code: PInt::small(1000),
+                    text: "이 영은 「국가공무원법」에서 위임된 보수에 관한 사항을 규정한다.".into(),
+                    deleted: false,
+                    paras: vec![],
+                    own_name: None,
+                },
+                Art {
+                    code: PInt::small(2000),
+                    text: "법 제46조에 따라 보수를 지급한다.".into(),
+                    deleted: false,
+                    paras: vec![],
+                    own_name: None,
+                },
+            ],
+        };
+        let pout = resolve_one(&pay_reg, &ctx);
+        assert_eq!(pout.refs.len(), 1);
+        assert_eq!(pout.refs[0].dst.as_deref(), Some("L_CIV"));
+        assert_eq!(pout.refs[0].dst_art, 46000);
+
+        let ambig_reg = Law {
+            id: "D_AMB".into(),
+            name: "공무원수당등에관한규정".into(),
+            doc: String::new(),
+            own_name: None,
+            org: String::new(),
+            context: false,
+            annex_known: false,
+            alias_text: String::new(),
+            articles: vec![
+                Art {
+                    code: PInt::small(1000),
+                    text: "이 영은 「국가공무원법」 및 「지방공무원법」에서 위임된 사항을 정한다.".into(),
+                    deleted: false,
+                    paras: vec![],
+                    own_name: None,
+                },
+                Art {
+                    code: PInt::small(2000),
+                    text: "법 제46조에 따른다.".into(),
+                    deleted: false,
+                    paras: vec![],
+                    own_name: None,
+                },
+            ],
+        };
+        let aout = resolve_one(&ambig_reg, &ctx);
+        assert!(aout.refs.is_empty(), "복수 모법이면 임의로 한쪽을 고르지 않음 (#579)");
     }
 }
