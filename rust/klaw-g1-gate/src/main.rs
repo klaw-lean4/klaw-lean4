@@ -55,19 +55,29 @@ fn main() -> ExitCode {
                 }
             } else {
                 println!(
-                    "G1 GATE: passed={}/{} all_zero_diff={}",
-                    rep.passed_scenarios, rep.total_scenarios, rep.all_zero_diff
+                    "G1 GATE: passed={}/{} all_zero_diff={} overall_speedup={}.{:03}x (incr={}us clean={}us)",
+                    rep.passed_scenarios,
+                    rep.total_scenarios,
+                    rep.all_zero_diff,
+                    rep.overall_speedup_milli / 1000,
+                    rep.overall_speedup_milli % 1000,
+                    rep.total_incremental_elapsed_us,
+                    rep.total_clean_elapsed_us
                 );
                 for sc in &rep.scenarios {
                     println!(
-                        "  - [{}] {} (files={}, resolve_hits={}, check_hits={}, sem_hits={}, jy_hits={})",
+                        "  - [{}] {} (files={}, resolve_hits={}, check_hits={}, sem_hits={}, jy_hits={}, speedup={}.{:03}x incr={}us clean={}us)",
                         if sc.zero_diff { "OK" } else { "FAIL" },
                         sc.id,
                         sc.files_compared,
                         sc.cache_hits.resolve_hits,
                         sc.cache_hits.check_compact_hits,
                         sc.cache_hits.sem_law_hits,
-                        sc.cache_hits.junyong_edge_hits
+                        sc.cache_hits.junyong_edge_hits,
+                        sc.speedup_milli / 1000,
+                        sc.speedup_milli % 1000,
+                        sc.incremental_elapsed_us,
+                        sc.clean_elapsed_us
                     );
                 }
             }

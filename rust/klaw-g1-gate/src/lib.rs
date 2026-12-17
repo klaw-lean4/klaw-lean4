@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StageCacheCounters {
@@ -46,6 +47,18 @@ pub struct ScenarioVerdict {
     pub zero_diff: bool,
     pub first_mismatch: Option<String>,
     pub cache_hits: StageCacheCounters,
+    /// 캐시 예열 뒤 변이 스냅샷의 증분 실행 시간(마이크로초). 예열 시간은 포함하지 않는다.
+    /// 계측 필드가 없던 옛 리포트 JSON도 읽을 수 있게 기본값 0으로 둔다.
+    #[serde(default)]
+    pub incremental_elapsed_us: u64,
+    /// 같은 변이 스냅샷의 캐시 없는 클린 실행 시간(마이크로초).
+    #[serde(default)]
+    pub clean_elapsed_us: u64,
+    /// 증분 배수 × 1000 (`clean / incremental`, 1000 = 1.000배).
+    /// 합성 소형 코퍼스의 측정값이라 실코퍼스 게이트 기준(1법령 수정 10배 등)의
+    /// 통과 판정으로 쓰지 않는다. 판정은 실코퍼스 측정으로만 한다.
+    #[serde(default)]
+    pub speedup_milli: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +67,26 @@ pub struct G1SuiteReport {
     pub passed_scenarios: usize,
     pub all_zero_diff: bool,
     pub scenarios: Vec<ScenarioVerdict>,
+    /// 전 시나리오 증분 실행 시간 합(마이크로초). 옛 리포트 JSON 호환을 위해 기본값 0.
+    #[serde(default)]
+    pub total_incremental_elapsed_us: u64,
+    /// 전 시나리오 클린 실행 시간 합(마이크로초).
+    #[serde(default)]
+    pub total_clean_elapsed_us: u64,
+    /// 전체 증분 배수 × 1000. 시나리오별 배수의 평균이 아니라 시간 합끼리의 비율이다.
+    #[serde(default)]
+    pub overall_speedup_milli: u64,
+}
+
+/// 증분 배수 × 1000. 증분 시간이 0이면 나눌 수 없어 0으로 둔다(측정 경로는 최소 1µs로 고정).
+/// `u128` 중간 계산으로 `clean * 1000`이 `u64`를 넘겨도 먼저 잘리지 않게 하고,
+/// 최종 결과만 `u64::MAX`로 포화시킨다.
+pub fn speedup_milli(clean_elapsed_us: u64, incremental_elapsed_us: u64) -> u64 {
+    if incremental_elapsed_us == 0 {
+        return 0;
+    }
+    let milli = (clean_elapsed_us as u128 * 1000) / incremental_elapsed_us as u128;
+    milli.min(u64::MAX as u128) as u64
 }
 
 #[derive(Serialize, Deserialize)]
@@ -680,6 +713,21 @@ fn art(code: i64, title: &str, text: &str) -> Value {
     })
 }
 
+/// `run_pipeline_snapshot` 실행 시간(마이크로초, 최소 1)을 함께 돌려준다.
+fn timed_pipeline_snapshot(
+    laws: &[Value],
+    date: &str,
+    out_dir: &Path,
+    cache_dir: Option<&Path>,
+) -> Result<(BTreeMap<String, Vec<u8>>, StageCacheCounters, u64), String> {
+    let start = Instant::now();
+    let (map, hits) = run_pipeline_snapshot(laws, date, out_dir, cache_dir)?;
+    let elapsed_us = u64::try_from(start.elapsed().as_micros())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    Ok((map, hits, elapsed_us))
+}
+
 fn verify_scenario(
     work_root: &Path,
     id: &str,
@@ -699,12 +747,17 @@ fn verify_scenario(
     let _ = run_pipeline_snapshot(base_laws, base_date, &warm_out, Some(&cache_dir))?;
     let _ = fs::remove_dir_all(&warm_out);
 
-    // 2. 변이 스냅샷을 영속 캐시 위로 증분 실행
-    let (incr_map, hits) =
-        run_pipeline_snapshot(mutated_laws, mutated_date, &incr_out, Some(&cache_dir))?;
+    // 2. 변이 스냅샷을 영속 캐시 위로 증분 실행 (예열 시간은 배수에서 제외)
+    // 측정 한계: 예열 → 증분 → 클린 순서로 각 1회만 재는 단일 표본이라,
+    // 클린이 증분 직후의 페이지 캐시 이득을 볼 수 있고 표본 지터가 그대로
+    // 배수가 된다. 실코퍼스 게이트 판정에 쓰기 전에는 순서 교차·반복
+    // 측정의 중앙값으로 다시 재야 한다(반복 옵션은 이 계측기 범위 밖).
+    let (incr_map, hits, incremental_elapsed_us) =
+        timed_pipeline_snapshot(mutated_laws, mutated_date, &incr_out, Some(&cache_dir))?;
 
     // 3. 변이 스냅샷을 캐시 없는 클린 디렉터리에서 전수 실행
-    let (clean_map, _) = run_pipeline_snapshot(mutated_laws, mutated_date, &clean_out, None)?;
+    let (clean_map, _, clean_elapsed_us) =
+        timed_pipeline_snapshot(mutated_laws, mutated_date, &clean_out, None)?;
 
     let (zero_diff, first_mismatch, files_compared) = compare_artifact_maps(&clean_map, &incr_map);
     Ok(ScenarioVerdict {
@@ -714,6 +767,9 @@ fn verify_scenario(
         zero_diff,
         first_mismatch,
         cache_hits: hits,
+        incremental_elapsed_us,
+        clean_elapsed_us,
+        speedup_milli: speedup_milli(clean_elapsed_us, incremental_elapsed_us),
     })
 }
 
@@ -1023,12 +1079,17 @@ pub fn run_g1_suite(work_root: &Path) -> Result<G1SuiteReport, String> {
         let p00_v2 = vec![ord_a_v2.clone(), law_ctx.clone(), as_ctx(ord_b_v2.clone())];
         let p01_v2 = vec![ord_b_v2.clone(), law_ctx, as_ctx(ord_a_v2)];
 
-        let (inc0, h0) =
-            run_pipeline_snapshot(&p00_v2, "20260601", &sc_dir.join("i0"), Some(&p00_cache))?;
-        let (inc1, h1) =
-            run_pipeline_snapshot(&p01_v2, "20260601", &sc_dir.join("i1"), Some(&p01_cache))?;
-        let (cln0, _) = run_pipeline_snapshot(&p00_v2, "20260601", &sc_dir.join("c0"), None)?;
-        let (cln1, _) = run_pipeline_snapshot(&p01_v2, "20260601", &sc_dir.join("c1"), None)?;
+        let (inc0, h0, inc0_us) =
+            timed_pipeline_snapshot(&p00_v2, "20260601", &sc_dir.join("i0"), Some(&p00_cache))?;
+        let (inc1, h1, inc1_us) =
+            timed_pipeline_snapshot(&p01_v2, "20260601", &sc_dir.join("i1"), Some(&p01_cache))?;
+        let (cln0, _, cln0_us) =
+            timed_pipeline_snapshot(&p00_v2, "20260601", &sc_dir.join("c0"), None)?;
+        let (cln1, _, cln1_us) =
+            timed_pipeline_snapshot(&p01_v2, "20260601", &sc_dir.join("c1"), None)?;
+        // 다중 샤드는 샤드별 실행 시간의 합으로 배수를 낸다(순차 실행 기준).
+        let incremental_elapsed_us = inc0_us.saturating_add(inc1_us);
+        let clean_elapsed_us = cln0_us.saturating_add(cln1_us);
 
         let mut merged_inc = BTreeMap::new();
         let mut merged_cln = BTreeMap::new();
@@ -1057,15 +1118,32 @@ pub fn run_g1_suite(work_root: &Path) -> Result<G1SuiteReport, String> {
                 sem_law_hits: h0.sem_law_hits + h1.sem_law_hits,
                 junyong_edge_hits: h0.junyong_edge_hits + h1.junyong_edge_hits,
             },
+            incremental_elapsed_us,
+            clean_elapsed_us,
+            speedup_milli: speedup_milli(clean_elapsed_us, incremental_elapsed_us),
         });
     }
 
     let passed_scenarios = scenarios.iter().filter(|s| s.zero_diff).count();
     let all_zero_diff = passed_scenarios == scenarios.len();
+    let total_incremental_elapsed_us = scenarios
+        .iter()
+        .map(|s| s.incremental_elapsed_us)
+        .fold(0u64, u64::saturating_add);
+    let total_clean_elapsed_us = scenarios
+        .iter()
+        .map(|s| s.clean_elapsed_us)
+        .fold(0u64, u64::saturating_add);
     Ok(G1SuiteReport {
         total_scenarios: scenarios.len(),
         passed_scenarios,
         all_zero_diff,
+        overall_speedup_milli: speedup_milli(
+            total_clean_elapsed_us,
+            total_incremental_elapsed_us,
+        ),
+        total_incremental_elapsed_us,
+        total_clean_elapsed_us,
         scenarios,
     })
 }
@@ -1096,5 +1174,70 @@ mod tests {
         }
         assert!(total_cache_hits > 0, "expected incremental cache hits across G1 suite");
         assert!(rep.all_zero_diff);
+
+        // 증분 배수 리포트: 측정값이 있고 배수가 시간 비율과 일치해야 한다.
+        // 합성 소형 코퍼스라 배수 자체의 하한(1배 초과 등)은 단언하지 않는다.
+        let mut sum_incr = 0u64;
+        let mut sum_clean = 0u64;
+        for sc in &rep.scenarios {
+            assert!(sc.incremental_elapsed_us > 0, "{}", sc.id);
+            assert!(sc.clean_elapsed_us > 0, "{}", sc.id);
+            assert_eq!(
+                sc.speedup_milli,
+                speedup_milli(sc.clean_elapsed_us, sc.incremental_elapsed_us),
+                "{}",
+                sc.id
+            );
+            sum_incr += sc.incremental_elapsed_us;
+            sum_clean += sc.clean_elapsed_us;
+        }
+        assert_eq!(rep.total_incremental_elapsed_us, sum_incr);
+        assert_eq!(rep.total_clean_elapsed_us, sum_clean);
+        assert_eq!(
+            rep.overall_speedup_milli,
+            speedup_milli(sum_clean, sum_incr)
+        );
+    }
+
+    #[test]
+    fn speedup_milli_is_clean_over_incremental_times_1000() {
+        assert_eq!(speedup_milli(10_000, 1_000), 10_000); // 10.000배
+        assert_eq!(speedup_milli(1_000, 2_000), 500); // 증분이 더 느리면 1배 미만
+        assert_eq!(speedup_milli(1_000, 0), 0); // 0 나눗셈 방지
+        assert_eq!(speedup_milli(0, 1_000), 0);
+        assert_eq!(speedup_milli(u64::MAX, 1), u64::MAX); // 포화, 패닉 없음
+        // u128 중간 계산: 먼저 u64로 잘리면 u64::MAX / 2 가 되는 경계도 정확히 포화한다.
+        assert_eq!(speedup_milli(u64::MAX, 2), u64::MAX);
+        assert_eq!(speedup_milli(u64::MAX / 500, 2), u64::MAX - 115);
+    }
+
+    #[test]
+    fn old_report_json_without_timing_fields_deserializes() {
+        // 계측 필드 추가 전 리포트 JSON: 새 6개 필드가 없어도 기본값 0으로 읽힌다.
+        let old = r#"{
+            "total_scenarios": 1,
+            "passed_scenarios": 1,
+            "all_zero_diff": true,
+            "scenarios": [{
+                "id": "S1",
+                "description": "d",
+                "files_compared": 3,
+                "zero_diff": true,
+                "first_mismatch": null,
+                "cache_hits": {
+                    "resolve_hits": 0,
+                    "check_compact_hits": 0,
+                    "sem_law_hits": 0,
+                    "junyong_edge_hits": 0
+                }
+            }]
+        }"#;
+        let rep: G1SuiteReport = serde_json::from_str(old).expect("old report");
+        assert_eq!(rep.total_incremental_elapsed_us, 0);
+        assert_eq!(rep.total_clean_elapsed_us, 0);
+        assert_eq!(rep.overall_speedup_milli, 0);
+        assert_eq!(rep.scenarios[0].incremental_elapsed_us, 0);
+        assert_eq!(rep.scenarios[0].clean_elapsed_us, 0);
+        assert_eq!(rep.scenarios[0].speedup_milli, 0);
     }
 }
