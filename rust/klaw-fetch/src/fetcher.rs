@@ -6,8 +6,8 @@ use crate::fsutil::{atomic_write, hardlink_or_copy, safe_body_path};
 use crate::rate::RateLimiter;
 use crate::targets::{KeyField, NtsMode, TargetMode, TargetSpec};
 use crate::xml_util::{
-    body_has_date_tag, is_safe_serial, parse_list_page_checked, redact_oc, validate_body_xml,
-    validate_xml, CatalogItem, XmlVerdict,
+    is_safe_serial, parse_list_page_checked, redact_list_xml_bytes, redact_oc, validate_body_xml,
+    validate_body_xml_with_date_policy, validate_xml, CatalogItem, XmlVerdict,
 };
 use anyhow::{anyhow, Context, Result};
 use chrono::Local;
@@ -19,7 +19,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinSet;
 use url::Url;
@@ -147,23 +147,48 @@ fn is_valid_cached_xml(path: &Path) -> bool {
     }
 }
 
-/// 실행 시작 시각. 같은 실행 안에서 방금 쓴 목록 페이지와 지난 실행의 페이지를 가른다 (#767).
-static RUN_STARTED: OnceLock<SystemTime> = OnceLock::new();
-
-fn run_started() -> SystemTime {
-    *RUN_STARTED.get_or_init(SystemTime::now)
+/// `run_target` 종료 오류 분류. `main` 이 이미 기록된 `incomplete`/`interrupted` 상태를
+/// `phase: "error"` 로 덮어쓰거나 순수 SIGINT 중단을 종료 코드 1 로 바꾸지 않게 한다 (#767).
+#[derive(Debug)]
+pub struct TargetRunError {
+    pub message: String,
+    pub pure_interrupt: bool,
+    pub status_recorded: bool,
 }
 
-/// 실행 시작 시각을 지금으로 못박는다. 이번 실행에서 쓴 파일과 지난 실행의 파일을 가르는 기준 (#767).
+impl std::fmt::Display for TargetRunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for TargetRunError {}
+
+/// 이번 실행에서 목록 수집을 완료한 `list/` 디렉터리 집합. 리눅스 coarse mtime 지연이나
+/// 하드링크 mtime 보존 때문에 같은 실행의 목록을 놓치지 않도록 프로세스 안에서 직접 추적한다 (#767).
+static COMPLETED_LIST_DIRS: OnceLock<std::sync::Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+fn completed_list_dirs() -> &'static std::sync::Mutex<HashSet<PathBuf>> {
+    COMPLETED_LIST_DIRS.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+/// 새 실행이 시작될 때 이번 실행의 완료 목록 집합을 초기화한다 (#767).
 pub fn mark_run_started() {
-    let _ = RUN_STARTED.set(SystemTime::now());
+    if let Ok(mut set) = completed_list_dirs().lock() {
+        set.clear();
+    }
 }
 
-/// 파일이 이번 실행에서 쓰였는지(mtime 이 실행 시작 이후).
-fn written_this_run(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .map(|t| t >= run_started())
+fn mark_list_completed_this_run(list_dir: &Path) {
+    if let Ok(mut set) = completed_list_dirs().lock() {
+        set.insert(list_dir.to_path_buf());
+    }
+}
+
+fn completed_list_this_run(list_dir: &Path) -> bool {
+    completed_list_dirs()
+        .lock()
+        .map(|set| set.contains(list_dir))
         .unwrap_or(false)
 }
 
@@ -258,18 +283,24 @@ fn is_valid_cached_body_xml(
     item: &CatalogItem,
     expected_serial: &str,
     check_meta: bool,
+    eff_verified_by_catalog: bool,
 ) -> bool {
-    // 본문에 시행일자 태그가 없는 타깃은 `eff` 가 바뀌어도 예전 본문이 그대로 인정된다.
-    // 본문만으로 변경을 가릴 수 없으므로 캐시를 믿지 않고 다시 받는다 (#767).
-    if check_meta && !item.eff.is_empty() && !body_has_date_tag(spec) {
-        return false;
-    }
     if !is_valid_cached_file(path) {
         return false;
     }
+    // 카탈로그로 `eff` 불변이 확인되지 않았는데 `item.eff` 가 있으면, 본문 XML 안에 실제로
+    // 일치하는 날짜 태그가 있을 때만 캐시를 신뢰한다 (#767).
+    let require_xml_date = check_meta && !item.eff.is_empty() && !eff_verified_by_catalog;
     match std::fs::read(path) {
         Ok(data) => matches!(
-            validate_body_xml(&data, spec, item, expected_serial, check_meta),
+            validate_body_xml_with_date_policy(
+                &data,
+                spec,
+                item,
+                expected_serial,
+                check_meta,
+                require_xml_date,
+            ),
             XmlVerdict::Valid
         ),
         Err(_) => false,
@@ -393,6 +424,9 @@ async fn fetch_xml_url(
             }
             Err(e) => last_err = redact_oc(&e.to_string()),
         }
+        if shutdown.load(Ordering::Relaxed) {
+            return Err(FetchError::Fatal("shutdown requested".to_string()));
+        }
         if attempt + 1 < MAX_RETRIES {
             let backoff = retry_after
                 .unwrap_or_else(|| 2.0_f64.powi(attempt as i32) * 1.5)
@@ -489,11 +523,11 @@ async fn fetch_list_pages(
     shutdown: &Arc<AtomicBool>,
 ) -> Result<Vec<CatalogItem>> {
     std::fs::create_dir_all(list_dir)?;
-    // 이번 실행에서 원본 타깃의 목록을 방금 썼을 때만 현재 스냅샷의 목록을 재사용한다.
+    // 이번 실행에서 원본 타깃의 목록 수집을 방금 마쳤을 때만 현재 스냅샷의 목록을 재사용한다.
     // 그렇지 않으면 `--reuse-from` 스냅샷의 같은 타깃 목록을 쓰고, 그것도 없으면 새로 받는다 (#767).
     let reuse_list_dir = spec.reuse_list_from.and_then(|rl| {
         let current = cfg.snapshot.join(rl).join("list");
-        if written_this_run(&page_path(&current, 1)) {
+        if completed_list_this_run(&current) {
             return Some(current);
         }
         cfg.reuse_from
@@ -502,6 +536,25 @@ async fn fetch_list_pages(
             .filter(|d| d.is_dir())
     });
 
+    if shutdown.load(Ordering::Relaxed) {
+        let msg = format!("{} list collection interrupted before page 1", spec.dir_name);
+        let _ = status
+            .update(
+                spec.dir_name,
+                serde_json::json!({
+                    "phase": "interrupted",
+                    "interrupted": true,
+                    "error": &msg,
+                }),
+            )
+            .await;
+        return Err(anyhow::Error::new(TargetRunError {
+            message: msg,
+            pure_interrupt: true,
+            status_recorded: true,
+        }));
+    }
+
     // Page 1 first to discover totalCnt
     let (total_cnt, p1_items) =
         if let Some(b) = load_or_reuse_page(list_dir, reuse_list_dir.as_deref(), 1) {
@@ -509,23 +562,57 @@ async fn fetch_list_pages(
                 parsed
             } else {
                 let url = build_list_url(&cfg.base_url, spec, &cfg.oc, 1)?;
-                let data = fetch_xml_url(client, limiter, &url, shutdown)
-                    .await
-                    .map_err(|e| match e {
-                        FetchError::Unavailable(m) => anyhow!("list page 1 unavailable: {m}"),
-                        FetchError::Fatal(m) => anyhow!("list page 1 fatal: {m}"),
-                    })?;
+                let data = match fetch_xml_url(client, limiter, &url, shutdown).await {
+                    Ok(d) => redact_list_xml_bytes(&d),
+                    Err(_) if shutdown.load(Ordering::Relaxed) => {
+                        let msg = format!("{} list collection interrupted on page 1", spec.dir_name);
+                        let _ = status
+                            .update(
+                                spec.dir_name,
+                                serde_json::json!({
+                                    "phase": "interrupted",
+                                    "interrupted": true,
+                                    "error": &msg,
+                                }),
+                            )
+                            .await;
+                        return Err(anyhow::Error::new(TargetRunError {
+                            message: msg,
+                            pure_interrupt: true,
+                            status_recorded: true,
+                        }));
+                    }
+                    Err(FetchError::Unavailable(m)) => return Err(anyhow!("list page 1 unavailable: {m}")),
+                    Err(FetchError::Fatal(m)) => return Err(anyhow!("list page 1 fatal: {m}")),
+                };
                 atomic_write(&page_path(list_dir, 1), &data)?;
                 parse_list_page_checked(&data, spec, 1)?
             }
         } else {
             let url = build_list_url(&cfg.base_url, spec, &cfg.oc, 1)?;
-            let data = fetch_xml_url(client, limiter, &url, shutdown)
-                .await
-                .map_err(|e| match e {
-                    FetchError::Unavailable(m) => anyhow!("list page 1 unavailable: {m}"),
-                    FetchError::Fatal(m) => anyhow!("list page 1 fatal: {m}"),
-                })?;
+            let data = match fetch_xml_url(client, limiter, &url, shutdown).await {
+                Ok(d) => redact_list_xml_bytes(&d),
+                Err(_) if shutdown.load(Ordering::Relaxed) => {
+                    let msg = format!("{} list collection interrupted on page 1", spec.dir_name);
+                    let _ = status
+                        .update(
+                            spec.dir_name,
+                            serde_json::json!({
+                                "phase": "interrupted",
+                                "interrupted": true,
+                                "error": &msg,
+                            }),
+                        )
+                        .await;
+                    return Err(anyhow::Error::new(TargetRunError {
+                        message: msg,
+                        pure_interrupt: true,
+                        status_recorded: true,
+                    }));
+                }
+                Err(FetchError::Unavailable(m)) => return Err(anyhow!("list page 1 unavailable: {m}")),
+                Err(FetchError::Fatal(m)) => return Err(anyhow!("list page 1 fatal: {m}")),
+            };
             atomic_write(&page_path(list_dir, 1), &data)?;
             parse_list_page_checked(&data, spec, 1)?
         };
@@ -578,12 +665,14 @@ async fn fetch_list_pages(
             join_set.spawn(async move {
                 let _permit = permit;
                 if let Some(b) = load_or_reuse_page(&list_dir, reuse_list_dir.as_deref(), pg) {
-                    if let Ok((_, items)) = parse_list_page_checked(&b, spec, pg) {
-                        return Ok((pg, items, true));
+                    if let Ok((pg_total, items)) = parse_list_page_checked(&b, spec, pg) {
+                        if pg_total == total_cnt {
+                            return Ok((pg, items, true));
+                        }
                     }
                 }
                 let url = build_list_url(&base_url, spec, &oc, pg)?;
-                let data = fetch_xml_url(&client, &limiter, &url, &shutdown)
+                let raw_data = fetch_xml_url(&client, &limiter, &url, &shutdown)
                     .await
                     .map_err(|e| match e {
                         FetchError::Unavailable(m) => {
@@ -593,8 +682,15 @@ async fn fetch_list_pages(
                             anyhow!("{} list page {pg} fatal: {m}", spec.dir_name)
                         }
                     })?;
+                let data = redact_list_xml_bytes(&raw_data);
                 atomic_write(&page_path(&list_dir, pg), &data)?;
-                let (_, items) = parse_list_page_checked(&data, spec, pg)?;
+                let (pg_total, items) = parse_list_page_checked(&data, spec, pg)?;
+                if pg_total != total_cnt {
+                    return Err(anyhow!(
+                        "{} list page {pg} totalCnt mismatch with page 1: expected {total_cnt}, got {pg_total}",
+                        spec.dir_name
+                    ));
+                }
                 Ok((pg, items, false))
             });
         }
@@ -642,18 +738,62 @@ async fn fetch_list_pages(
             }
         }
         if let Some(e) = first_err {
+            if shutdown.load(Ordering::Relaxed) {
+                let msg = format!(
+                    "{} list collection interrupted ({} pages of {} before shutdown)",
+                    spec.dir_name,
+                    page_items_map.len(),
+                    pages
+                );
+                let _ = status
+                    .update(
+                        spec.dir_name,
+                        serde_json::json!({
+                            "phase": "interrupted",
+                            "total_cnt": total_cnt,
+                            "pages_done": page_items_map.len(),
+                            "pages_total": pages,
+                            "interrupted": true,
+                            "error": &msg,
+                        }),
+                    )
+                    .await;
+                return Err(anyhow::Error::new(TargetRunError {
+                    message: msg,
+                    pure_interrupt: true,
+                    status_recorded: true,
+                }));
+            }
             return Err(e);
         }
     }
 
     // 중단되면 부분 목록을 catalog 로 쓰지 않는다 (#767).
     if shutdown.load(Ordering::Relaxed) {
-        return Err(anyhow!(
+        let msg = format!(
             "{} list collection interrupted ({} pages of {} before shutdown)",
             spec.dir_name,
             page_items_map.len(),
             pages
-        ));
+        );
+        let _ = status
+            .update(
+                spec.dir_name,
+                serde_json::json!({
+                    "phase": "interrupted",
+                    "total_cnt": total_cnt,
+                    "pages_done": page_items_map.len(),
+                    "pages_total": pages,
+                    "interrupted": true,
+                    "error": &msg,
+                }),
+            )
+            .await;
+        return Err(anyhow::Error::new(TargetRunError {
+            message: msg,
+            pure_interrupt: true,
+            status_recorded: true,
+        }));
     }
 
     // Reassemble in deterministic page order and deduplicate by serial
@@ -670,16 +810,23 @@ async fn fetch_list_pages(
             let mut new_on_page = 0usize;
             for it in pg_items {
                 if let Some(prev) = seen.get(&it.serial) {
-                    // 같은 일련번호가 다른 이름·시행일·종류로 두 번 오면 어느 쪽이 참인지 알 수 없다 (#767).
-                    if prev.name != it.name || prev.eff != it.eff || prev.law_id != it.law_id {
+                    // 같은 일련번호가 다른 이름·시행일·종류·출처로 두 번 오면 어느 쪽이 참인지 알 수 없다 (#767).
+                    if prev.name != it.name
+                        || prev.eff != it.eff
+                        || prev.law_id != it.law_id
+                        || prev.kind != it.kind
+                        || prev.source != it.source
+                    {
                         return Err(anyhow!(
-                            "{} list has duplicate serial {} with different metadata (name '{}' vs '{}', eff '{}' vs '{}')",
+                            "{} list has duplicate serial {} with different metadata (name '{}' vs '{}', eff '{}' vs '{}', kind '{}' vs '{}')",
                             spec.dir_name,
                             it.serial,
                             prev.name,
                             it.name,
                             prev.eff,
-                            it.eff
+                            it.eff,
+                            prev.kind,
+                            it.kind
                         ));
                     }
                     continue;
@@ -738,6 +885,7 @@ async fn fetch_list_pages(
         items.len(),
         cached_pages.load(Ordering::Relaxed)
     );
+    mark_list_completed_this_run(list_dir);
     Ok(items)
 }
 
@@ -907,11 +1055,36 @@ pub async fn run_target(
     spec: &'static TargetSpec,
     shutdown: &Arc<AtomicBool>,
 ) -> Result<()> {
-    // 첫 타깃에서 실행 시작 시각을 잡아, 이번 실행에서 쓴 파일과 지난 파일을 가른다 (#767).
-    let _ = run_started();
     let out_dir = cfg.snapshot.join(spec.dir_name);
     let body_dir = out_dir.join("body");
     std::fs::create_dir_all(&out_dir)?;
+
+    if shutdown.load(Ordering::Relaxed) {
+        let msg = format!("target {} interrupted before start", spec.dir_name);
+        let _ = status
+            .update(
+                spec.dir_name,
+                serde_json::json!({
+                    "phase": "interrupted",
+                    "interrupted": true,
+                    "error": &msg,
+                }),
+            )
+            .await;
+        return Err(anyhow::Error::new(TargetRunError {
+            message: msg,
+            pure_interrupt: true,
+            status_recorded: true,
+        }));
+    }
+
+    // `write_catalog` 가 덮어쓰기 전에 기존 `catalog.jsonl` 의 `serial -> eff` 를 읽어 두어,
+    // 본문 날짜 태그가 없는 타깃도 `eff` 가 그대로면 이어받기를 유지하고 바뀌었으면 무효화한다 (#767).
+    let prior_snap_eff_map = if out_dir.join("catalog.jsonl").exists() {
+        load_prev_eff_map(&out_dir)?
+    } else {
+        HashMap::new()
+    };
 
     let mut items = match spec.mode {
         TargetMode::ListAndBody | TargetMode::ListOnly => {
@@ -1014,7 +1187,22 @@ pub async fn run_target(
                 .unwrap_or(false);
         let check_meta = !(is_nts_prec_item || is_nts_cgm);
         let exp_serial = resolve_body_param_value(spec, it);
-        if is_valid_cached_body_xml(&dst, spec, it, exp_serial, check_meta) {
+        let snap_eff_conflict = prior_snap_eff_map
+            .get(&it.serial)
+            .is_some_and(|prev_eff| prev_eff != &it.eff);
+        let snap_eff_verified = !check_meta
+            || it.eff.is_empty()
+            || prior_snap_eff_map.get(&it.serial) == Some(&it.eff);
+        if !snap_eff_conflict
+            && is_valid_cached_body_xml(
+                &dst,
+                spec,
+                it,
+                exp_serial,
+                check_meta,
+                snap_eff_verified,
+            )
+        {
             cached_count += 1;
             continue;
         }
@@ -1030,19 +1218,12 @@ pub async fn run_target(
                 }
             }
         }
-        // unavailable 기록은 라우팅(법령 API/NTS)과 시행일까지 맞아야 건너뛴다.
-        // `--include-nts`·`--nts-staging` 없이 실패한 항목이 나중 실행에서 영원히 막히지 않게 (#767).
-        let route = item_route(cfg, spec, it);
-        if unavailable_hit(&known_unavail, &it.serial, &it.eff, route) {
-            skipped_unavail += 1;
-            continue;
-        }
         // 변경 판정 근거(`eff`)가 비어 있으면(예: `lstrm`) 구 스냅샷을 재사용하지 않는다 (#588).
         if !it.eff.is_empty() {
             if let Some(pbd) = prev_body_dir.as_ref() {
                 if prev_eff_map.get(&it.serial) == Some(&it.eff) {
                     let psrc = safe_body_path(pbd, &it.serial)?;
-                    if is_valid_cached_body_xml(&psrc, spec, it, exp_serial, check_meta)
+                    if is_valid_cached_body_xml(&psrc, spec, it, exp_serial, check_meta, true)
                         && hardlink_or_copy(&psrc, &dst).is_ok()
                     {
                         reused_count += 1;
@@ -1052,7 +1233,7 @@ pub async fn run_target(
                 let legacy_id = exp_serial;
                 if legacy_id != it.serial && prev_eff_map.get(legacy_id) == Some(&it.eff) {
                     if let Ok(psrc) = safe_body_path(pbd, legacy_id) {
-                        if is_valid_cached_body_xml(&psrc, spec, it, exp_serial, check_meta)
+                        if is_valid_cached_body_xml(&psrc, spec, it, exp_serial, check_meta, true)
                             && hardlink_or_copy(&psrc, &dst).is_ok()
                         {
                             reused_count += 1;
@@ -1064,13 +1245,22 @@ pub async fn run_target(
         }
         if is_nts_prec_item || is_nts_cgm {
             if let Some(staged) = find_staged(&it.serial) {
-                if is_valid_cached_body_xml(&staged, spec, it, exp_serial, false)
+                if is_valid_cached_body_xml(&staged, spec, it, exp_serial, false, true)
                     && hardlink_or_copy(&staged, &dst).is_ok()
                 {
                     nts_reused_staging += 1;
                     continue;
                 }
             }
+        }
+        // unavailable 검사는 `--reuse-from`·`--nts-staging` 재사용 뒤에 두어,
+        // 나중에 스테이징 본문이나 모드 전환(`--include-nts`)·시행일 변경이 주어지면 복구되게 한다 (#767).
+        let route = item_route(cfg, spec, it);
+        if unavailable_hit(&known_unavail, &it.serial, &it.eff, route) {
+            skipped_unavail += 1;
+            continue;
+        }
+        if is_nts_prec_item || is_nts_cgm {
             nts_to_fetch.push(it.clone());
             continue;
         }
@@ -1360,27 +1550,40 @@ pub async fn run_target(
     } else {
         "done"
     };
-    status
-        .update(
+    let incomplete_msg = is_incomplete.then(|| {
+        format!(
+            "target {} incomplete: manifest={}/{} (skipped_source={}, unavailable={}, failed={}, nts_aborted={}, nts_truncated={}, interrupted={})",
             spec.dir_name,
-            serde_json::json!({
-                "phase": phase,
-                "total": items.len(),
-                "cached": written,
-                "reused_prev": reused_count,
-                "nts_reused_staging": nts_reused_staging,
-                "fetched_now": fetched_final,
-                "nts_fetched": nts_fetched_final,
-                "nts_aborted": nts_aborted,
-                "skipped_source": skipped_source,
-                "unavailable": total_unavail,
-                "failed": failed_count,
-                "nts_truncated": nts_truncated_count,
-                "interrupted": interrupted,
-                "elapsed_sec": (dt * 10.0).round() / 10.0,
-            }),
+            written,
+            items.len(),
+            skipped_source,
+            total_unavail,
+            failed_count,
+            nts_aborted,
+            nts_truncated_count,
+            interrupted
         )
-        .await?;
+    });
+    let mut status_payload = serde_json::json!({
+        "phase": phase,
+        "total": items.len(),
+        "cached": written,
+        "reused_prev": reused_count,
+        "nts_reused_staging": nts_reused_staging,
+        "fetched_now": fetched_final,
+        "nts_fetched": nts_fetched_final,
+        "nts_aborted": nts_aborted,
+        "skipped_source": skipped_source,
+        "unavailable": total_unavail,
+        "failed": failed_count,
+        "nts_truncated": nts_truncated_count,
+        "interrupted": interrupted,
+        "elapsed_sec": (dt * 10.0).round() / 10.0,
+    });
+    if let (Some(msg), Some(obj)) = (&incomplete_msg, status_payload.as_object_mut()) {
+        obj.insert("error".to_string(), serde_json::Value::String(msg.clone()));
+    }
+    status.update(spec.dir_name, status_payload).await?;
     println!(
         "[done] target={} manifest={}/{} reused={} nts_staging={} fetched_now={} nts_fetched={} unavail={} failed={} nts_aborted={} elapsed={:.1}s",
         spec.dir_name,
@@ -1395,19 +1598,14 @@ pub async fn run_target(
         nts_aborted,
         dt
     );
-    if is_incomplete {
-        return Err(anyhow!(
-            "target {} incomplete: manifest={}/{} (skipped_source={}, unavailable={}, failed={}, nts_aborted={}, nts_truncated={}, interrupted={})",
-            spec.dir_name,
-            written,
-            items.len(),
-            skipped_source,
-            total_unavail,
-            failed_count,
-            nts_aborted,
-            nts_truncated_count,
-            interrupted
-        ));
+    if let Some(msg) = incomplete_msg {
+        let pure_interrupt =
+            interrupted && failed_count == 0 && !nts_aborted && nts_truncated_count == 0;
+        return Err(anyhow::Error::new(TargetRunError {
+            message: msg,
+            pure_interrupt,
+            status_recorded: true,
+        }));
     }
     Ok(())
 }
@@ -2252,8 +2450,63 @@ mod tests {
         assert_eq!(st["law"]["unavailable"], 1, "{st}");
         assert!(st["law"]["failed"].as_u64().unwrap_or(0) >= 1, "{st}");
         assert!(err.to_string().contains("incomplete"), "{err}");
+
+        // 3) 이미 route="nts" 로 unavailable 에 들어간 항목도 나중에 --nts-staging 이 주어지면 복구되어야 한다 (#767).
+        let tmp3 = std::env::temp_dir().join(format!("klaw_767_unavail3_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp3);
+        let snap3 = tmp3.join("snap");
+        let staging3 = tmp3.join("staging");
+        std::fs::create_dir_all(snap3.join("prec/list")).unwrap();
+        std::fs::create_dir_all(staging3.join("prec/body")).unwrap();
+        let one_nts_prec = r#"<?xml version="1.0" encoding="UTF-8"?><PrecSearch><totalCnt>1</totalCnt><prec><판례일련번호>1001</판례일련번호><사건명>A</사건명><사건번호>1</사건번호><선고일자>20250101</선고일자><데이터출처명>국세법령정보시스템</데이터출처명></prec></PrecSearch>"#;
+        std::fs::write(snap3.join("prec/list/page_00001.xml"), one_nts_prec).unwrap();
+        std::fs::write(
+            snap3.join("prec/unavailable.jsonl"),
+            "{\"serial\":\"1001\",\"name\":\"A\",\"reason\":\"empty NTS content\",\"eff\":\"20250101\",\"route\":\"nts\"}\n",
+        )
+        .unwrap();
+        let staged_xml = r#"<?xml version="1.0" encoding="UTF-8"?><PrecService><판례정보일련번호>1001</판례정보일련번호><사건명><![CDATA[A]]></사건명><판례내용><![CDATA[스테이징으로 보충한 국세 판례 본문입니다. 200바이트 이상을 맞추기 위한 충분한 길이의 텍스트를 포함합니다. 012345678901234567890123456789]]></판례내용></PrecService>"#;
+        std::fs::write(staging3.join("prec/body/1001.xml"), staged_xml).unwrap();
+        let mut cfg3 = fetch_cfg("http://127.0.0.1:1/unused".into(), snap3.clone());
+        cfg3.include_nts = true;
+        cfg3.nts_staging = Some(staging3);
+        let status3 = Arc::new(StatusStore::new(&snap3));
+        run_target(&client, &limiter, &status3, &cfg3, find_target("prec").unwrap(), &shutdown)
+            .await
+            .unwrap();
+        let man3 = std::fs::read_to_string(snap3.join("prec/manifest.jsonl")).unwrap();
+        assert_eq!(man3.lines().count(), 1, "staged NTS XML must override prior nts unavailable");
+
+        // 4) 본문 날짜 태그가 없는 타깃(elaw)도 --reuse-from 과 같은 스냅샷 이어받기에서 eff 가 같으면 재사용하고 바뀌면 다시 받는다 (#767).
+        let tmp4 = std::env::temp_dir().join(format!("klaw_767_elaw_reuse_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp4);
+        let prev4 = tmp4.join("prev");
+        let snap4 = tmp4.join("snap");
+        std::fs::create_dir_all(prev4.join("elaw/body")).unwrap();
+        std::fs::create_dir_all(snap4.join("elaw/list")).unwrap();
+        let elaw_list = r#"<?xml version="1.0" encoding="UTF-8"?><LawSearch><target>elaw</target><totalCnt>1</totalCnt><law><법령일련번호>102331</법령일련번호><법령ID>003112</법령ID><법령명영문>TEST ACT</법령명영문><법령구분명>법률</법령구분명><시행일자>20260101</시행일자></law></LawSearch>"#;
+        std::fs::write(snap4.join("elaw/list/page_00001.xml"), elaw_list).unwrap();
+        std::fs::write(
+            prev4.join("elaw/catalog.jsonl"),
+            "{\"serial\":\"102331\",\"law_id\":\"003112\",\"name\":\"TEST ACT\",\"kind\":\"법률\",\"eff\":\"20260101\"}\n",
+        )
+        .unwrap();
+        let elaw_body = r#"<?xml version="1.0" encoding="utf-8"?><Law><InfSection><lsId>003112</lsId><lsNmEng>TEST ACT</lsNmEng></InfSection><JoSection><Jo No="1"><joCts>Article 1</joCts></Jo></JoSection></Law>"#;
+        std::fs::write(prev4.join("elaw/body/102331.xml"), elaw_body).unwrap();
+        let mut cfg4 = fetch_cfg("http://127.0.0.1:1/unused".into(), snap4.clone());
+        cfg4.reuse_from = Some(prev4);
+        let status4 = Arc::new(StatusStore::new(&snap4));
+        run_target(&client, &limiter, &status4, &cfg4, find_target("elaw").unwrap(), &shutdown)
+            .await
+            .unwrap();
+        let st4: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(snap4.join("status.json")).unwrap()).unwrap();
+        assert_eq!(st4["elaw"]["reused_prev"], 1, "{st4}");
+
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::remove_dir_all(&tmp2);
+        let _ = std::fs::remove_dir_all(&tmp3);
+        let _ = std::fs::remove_dir_all(&tmp4);
     }
 
     #[tokio::test]

@@ -8,7 +8,7 @@ mod xml_util;
 use anyhow::{anyhow, Context, Result};
 use chrono::Local;
 use clap::{Parser, ValueEnum};
-use fetcher::{run_target, FetchConfig, StatusStore};
+use fetcher::{run_target, FetchConfig, StatusStore, TargetRunError};
 use rate::RateLimiter;
 use reqwest::Client;
 use std::path::PathBuf;
@@ -187,7 +187,7 @@ fn order_targets(specs: Vec<&'static TargetSpec>) -> Vec<&'static TargetSpec> {
         while i < pending.len() {
             let dep = match pending[i].mode {
                 TargetMode::DerivedBody { source_dir, .. } => Some(source_dir),
-                _ => None,
+                _ => pending[i].reuse_list_from,
             };
             // 원본이 아직 대기 중이면(이번 실행에서 뒤에 있으면) 미룬다.
             if dep.is_some_and(|d| pending.iter().any(|s| s.dir_name == d)) {
@@ -401,18 +401,41 @@ async fn main() -> Result<()> {
             spec.api_target
         );
         if let Err(e) = run_target(&client, &limiter, &status, &cfg, spec, &shutdown).await {
-            target_errors += 1;
-            eprintln!("[ERROR] target={} failed: {}", spec.dir_name, e);
-            status
-                .update(
-                    spec.dir_name,
-                    serde_json::json!({
-                        "phase": "error",
-                        "error": e.to_string(),
-                    }),
-                )
-                .await
-                .unwrap_or_else(|err| eprintln!("[status] update failed: {err}"));
+            if let Some(te) = e.downcast_ref::<TargetRunError>() {
+                if te.pure_interrupt {
+                    eprintln!("[stop] target={} interrupted: {}", spec.dir_name, te.message);
+                } else {
+                    target_errors += 1;
+                    eprintln!("[ERROR] target={} failed: {}", spec.dir_name, te.message);
+                }
+                if !te.status_recorded {
+                    let phase = if te.pure_interrupt { "interrupted" } else { "error" };
+                    status
+                        .update(
+                            spec.dir_name,
+                            serde_json::json!({
+                                "phase": phase,
+                                "interrupted": te.pure_interrupt,
+                                "error": te.message,
+                            }),
+                        )
+                        .await
+                        .unwrap_or_else(|err| eprintln!("[status] update failed: {err}"));
+                }
+            } else {
+                target_errors += 1;
+                eprintln!("[ERROR] target={} failed: {}", spec.dir_name, e);
+                status
+                    .update(
+                        spec.dir_name,
+                        serde_json::json!({
+                            "phase": "error",
+                            "error": e.to_string(),
+                        }),
+                    )
+                    .await
+                    .unwrap_or_else(|err| eprintln!("[status] update failed: {err}"));
+            }
         }
     }
 
@@ -547,6 +570,18 @@ mod tests {
         let ordered = order_targets(select_targets(&cli).unwrap());
         let names: Vec<&str> = ordered.iter().map(|t| t.dir_name).collect();
         assert_eq!(names, vec!["law", "lsRlt"]);
+
+        // `reuse_list_from` 의존 타깃(`thdCmp_deleg` -> `thdCmp_cite`)도 원본 뒤로 정렬한다 (#767).
+        let cli = cli_from(&[
+            "klaw-fetch",
+            "--snapshot",
+            &snap,
+            "--targets",
+            "thdCmp_deleg,thdCmp_cite",
+        ]);
+        let ordered = order_targets(select_targets(&cli).unwrap());
+        let names: Vec<&str> = ordered.iter().map(|t| t.dir_name).collect();
+        assert_eq!(names, vec!["thdCmp_cite", "thdCmp_deleg"]);
 
         // 원본이 선택되지 않은 파생 타깃은 순서를 바꾸지 않는다.
         let cli = cli_from(&["klaw-fetch", "--snapshot", &snap, "--targets", "lsRlt"]);
