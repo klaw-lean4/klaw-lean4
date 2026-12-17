@@ -34,12 +34,11 @@ use crate::sysfs::{
 pub const SLICE: &str = "klawqueue.slice";
 
 pub fn load_conf() -> BTreeMap<String, String> {
-    let mut conf = BTreeMap::new();
-    for (k, v) in std::env::vars() {
-        if k.starts_with("QUEUE_") || k == "KLAW_BUILD_LOCK" {
-            conf.insert(k, v);
-        }
-    }
+    let env: Vec<(String, String)> = std::env::vars().collect();
+    load_conf_with(&env, &env_file_paths())
+}
+
+fn env_file_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Ok(exe) = std::env::current_exe().and_then(fs::canonicalize) {
         if let Some(dir) = exe.parent() {
@@ -51,27 +50,54 @@ pub fn load_conf() -> BTreeMap<String, String> {
         format!("{}/.config/klaw/queue.env", home)
     });
     paths.push(PathBuf::from(user_env));
+    paths
+}
 
+fn load_conf_with(env: &[(String, String)], paths: &[PathBuf]) -> BTreeMap<String, String> {
+    let mut conf = BTreeMap::new();
+    // 파일을 먼저 읽고 호출자가 지정한 프로세스 환경변수를 마지막에 덮어쓴다 (#658).
     for p in paths {
-        let Ok(text) = fs::read_to_string(&p) else {
+        let Ok(text) = fs::read_to_string(p) else {
             continue;
         };
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            // 주석(#) 이전까지 분리
-            let body = trimmed.split('#').next().unwrap_or("").trim();
-            for token in split_env_tokens(body) {
-                if let Some((k, v)) = token.split_once('=') {
-                    let clean_v = expand_env_vars(v.trim_matches(|c| c == '\'' || c == '"'));
-                    conf.insert(k.trim().to_string(), clean_v);
-                }
-            }
+        apply_env_text(&text, &mut conf);
+    }
+    for (k, v) in env {
+        if k.starts_with("QUEUE_") || k == "KLAW_BUILD_LOCK" {
+            conf.insert(k.clone(), v.clone());
         }
     }
     conf
+}
+
+fn apply_env_text(text: &str, conf: &mut BTreeMap<String, String>) {
+    for line in text.lines() {
+        let body = strip_env_comment(line).trim();
+        if body.is_empty() {
+            continue;
+        }
+        for token in split_env_tokens(body) {
+            if let Some((k, v)) = token.split_once('=') {
+                let clean_v = expand_env_vars(v.trim_matches(|c| c == '\'' || c == '"'));
+                conf.insert(k.trim().to_string(), clean_v);
+            }
+        }
+    }
+}
+
+/// 인용부호(`'`/`"`) 밖의 `#`부터 주석으로 본다 (#658).
+fn strip_env_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    for (i, ch) in line.char_indices() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if ch == '#' => return &line[..i],
+            None => {}
+        }
+    }
+    line
 }
 
 fn split_env_tokens(line: &str) -> Vec<String> {
@@ -369,11 +395,18 @@ impl Queue {
                 let Some(key) = v.get("key").and_then(|x| x.as_str()) else {
                     continue;
                 };
+                let cpu = v.get("cpu").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                // measured 표시가 없는 예전 기록은 rc==0 이면 cpu>0 이었으므로 그 값으로 판단한다 (#658).
+                let measured = v
+                    .get("measured")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(cpu > 0.0);
                 let entry = HistEntry {
                     dur: v.get("dur").and_then(|x| x.as_f64()).unwrap_or(0.0),
-                    cpu: v.get("cpu").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                    cpu,
                     anon: v.get("anon").and_then(|x| x.as_u64()).unwrap_or(0),
                     rc: v.get("rc").and_then(|x| x.as_i64()).unwrap_or(1) as i32,
+                    measured,
                 };
                 out.entry(key.to_string()).or_default().push(entry);
             }
@@ -1180,7 +1213,34 @@ fn preempt_for_bypass(q: &Queue, need_mem: u64) -> PreemptGuard {
     guard
 }
 
-pub fn acquire_bypass(q: &Queue, me: &Value) -> Result<(Option<File>, File, Value, PreemptGuard), i32> {
+pub enum BypassResult {
+    Acquired(Option<File>, File, Value, PreemptGuard),
+    DedupHit(Value),
+    DedupJoin(String),
+    NoRoom,
+    Error(i32),
+}
+
+/// 호출자가 큐 mutex 를 잡은 상태에서 바이패스의 `--key` 캐시·실행 중 합류를 확인한다 (#658).
+fn bypass_dedup_check(q: &Queue, dk: &str, wait: bool, key_ttl: f64) -> Option<BypassResult> {
+    if let Some(cached) = q.read_cached_key(dk, key_ttl) {
+        return Some(BypassResult::DedupHit(cached));
+    }
+    if let Some((state, existing_id)) = q.find_active_by_key(dk) {
+        eprintln!(
+            "klaw-queue: 같은 키 '{}' 가 이미 {} 상태({})여서 합류함",
+            dk, state, existing_id
+        );
+        return Some(if wait {
+            BypassResult::DedupJoin(dk.to_string())
+        } else {
+            BypassResult::NoRoom
+        });
+    }
+    None
+}
+
+pub fn acquire_bypass(q: &Queue, me: &Value, wait: bool, key_ttl: f64) -> BypassResult {
     q.setup();
     let ns = now_nanos();
     let id = format!("bypass.{}.{}", ns, current_pid());
@@ -1191,9 +1251,28 @@ pub fn acquire_bypass(q: &Queue, me: &Value) -> Result<(Option<File>, File, Valu
     );
     let req_mem = me.get("mem").and_then(|x| x.as_u64()).unwrap_or(4 * G);
     let req_cpu = me.get("cpu").and_then(|x| x.as_f64()).unwrap_or(2.0);
+    let dedup_key = me
+        .get("dedup_key")
+        .and_then(|x| x.as_str())
+        .map(String::from);
+
+    // --bypass 도 --key 캐시·실행 중 같은 키 합류 규칙을 따른다 (#658).
+    if let Some(ref dk) = dedup_key {
+        let _g = q.mutex();
+        if let Some(r) = bypass_dedup_check(q, dk, wait, key_ttl) {
+            return r;
+        }
+    }
+
     let preempt = preempt_for_bypass(q, req_mem);
 
     let _g = q.mutex();
+    // 첫 검사와 선점 사이에 같은 키가 시작·완료됐을 수 있어 실행 기록 전에 다시 확인한다.
+    if let Some(ref dk) = dedup_key {
+        if let Some(r) = bypass_dedup_check(q, dk, wait, key_ttl) {
+            return r;
+        }
+    }
     let lockf = OpenOptions::new()
         .create(true)
         .read(true)
@@ -1211,8 +1290,10 @@ pub fn acquire_bypass(q: &Queue, me: &Value) -> Result<(Option<File>, File, Valu
         m.insert("used".into(), Value::Int(0));
         m.insert("lane".into(), Value::Str("bypass".into()));
     }
-    let runf = write_locked(&q.rund.join(format!("{}.json", id)), &head, &info).map_err(|_| 1)?;
-    Ok((lockf, runf, info, preempt))
+    match write_locked(&q.rund.join(format!("{}.json", id)), &head, &info) {
+        Ok(runf) => BypassResult::Acquired(lockf, runf, info, preempt),
+        Err(_) => BypassResult::Error(1),
+    }
 }
 
 // ---------- 결과 저장 · 키 합치기 · 끝 대기 · 알림 (#243) ----------
@@ -1591,7 +1672,7 @@ pub fn acquire(q: &Queue, me: &Value, wait: bool, key_ttl: f64) -> AcquireResult
                             m.insert("res_cpu".into(), Value::Num(cpu));
                             m.insert("used".into(), Value::Int(0));
                             if q.dynamic && min_mem.is_none() && !exclusive {
-                                let ok_cnt = h.iter().filter(|x| x.rc == 0).count();
+                                let ok_cnt = h.iter().filter(|x| x.rc == 0 && x.measured).count();
                                 m.insert("claim".into(), Value::Int(claim as i64));
                                 m.insert("start_mem".into(), Value::Int(mem as i64));
                                 m.insert("start_cpu".into(), Value::Num(cpu));
@@ -2198,32 +2279,33 @@ pub fn execute(
         .unwrap_or_else(|| status.signal().map(|s| 128 + s).unwrap_or(1));
 
     let dur_wall = ((now_secs() - start_ts).max(0.0) * 10.0).round() / 10.0;
-    if cpu_total > 0.0 || rc != 0 {
-        let mut hist_pairs = vec![
-            ("key", Value::Str(job_key(&name))),
-            ("name", Value::Str(name)),
-            ("dur", Value::Num(dur_wall)),
-            ("cpu", Value::Num((cpu_total * 10.0).round() / 10.0)),
-            ("anon", Value::Int(peak as i64)),
-            ("rc", Value::Int(rc as i64)),
-            ("at", Value::Int(now_secs() as i64)),
-            ("lane", Value::Str(lane.as_str().into())),
-        ];
-        if rc != 0 {
-            if let Some(ref ll) = last_log {
-                hist_pairs.push(("last_log", Value::Str(ll.clone())));
-            }
-        }
-        let h = obj(hist_pairs);
-        let _g = q.mutex();
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&q.histf) {
-            let _ = writeln!(f, "{}", h.to_json_string());
+    // cgroup 표본이 없어 cpu_total 이 0.0 인 성공 작업도 완료 이력(.hist)과
+    // --status --json done 에 남긴다 (#658). 예측치는 measured 로 구분한다.
+    let measured = cpu_total > 0.0;
+    let mut hist_pairs = vec![
+        ("key", Value::Str(job_key(&name))),
+        ("name", Value::Str(name)),
+        ("dur", Value::Num(dur_wall)),
+        ("cpu", Value::Num((cpu_total * 10.0).round() / 10.0)),
+        ("anon", Value::Int(peak as i64)),
+        ("rc", Value::Int(rc as i64)),
+        ("at", Value::Int(now_secs() as i64)),
+        ("lane", Value::Str(lane.as_str().into())),
+        ("measured", Value::Bool(measured)),
+    ];
+    if rc != 0 {
+        if let Some(ref ll) = last_log {
+            hist_pairs.push(("last_log", Value::Str(ll.clone())));
         }
     }
+    let h = obj(hist_pairs);
 
     // 결과 파일 원자적 기록 (대기자·키 캐시 깨우기) 후 실행 파일 제거 (#243)
     {
         let _g = q.mutex();
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&q.histf) {
+            let _ = writeln!(f, "{}", h.to_json_string());
+        }
         q.write_done(&info, rc, dur_wall, last_log.as_deref());
         let _ = fs::remove_file(q.rund.join(format!("{}.json", id)));
     }
@@ -2392,6 +2474,154 @@ mod tests {
         ]);
         q.write_done(&info_fail, 1, 1.0, None);
         assert!(q.read_cached_key("k-fail", 60.0).is_none(), "실패(rc!=0) 작업은 dedup 캐시 히트 금지 (#540)");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn load_conf_lets_env_override_files_and_preserves_hash_in_quotes() {
+        let base = std::env::temp_dir().join(format!("klaw_q_conf_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let exe_env = base.join("exe.queue.env");
+        let user_env = base.join("user.queue.env");
+        fs::write(&exe_env, "QUEUE_LOCK=/exe/lock\nQUEUE_CPUS=1\n").unwrap();
+        fs::write(
+            &user_env,
+            "# 전체 주석\nQUEUE_LOCK=/file/lock\nQUEUE_NOTIFY_CMD=\"printf '#a #b' # not comment\" # real comment\nQUEUE_NOTIFY_WEBHOOK='http://127.0.0.1/hook#frag'\nQUEUE_MEM=8G\n",
+        )
+        .unwrap();
+        let env: Vec<(String, String)> = vec![
+            ("QUEUE_LOCK".into(), "/env/lock".into()),
+            ("QUEUE_CPUS".into(), "4".into()),
+            ("HOME".into(), "/should-not-leak".into()),
+        ];
+        let conf = load_conf_with(&env, &[exe_env, user_env]);
+        assert_eq!(
+            conf.get("QUEUE_LOCK").map(String::as_str),
+            Some("/env/lock"),
+            "프로세스 환경변수가 queue.env 보다 우선해야 함 (#658)"
+        );
+        assert_eq!(conf.get("QUEUE_CPUS").map(String::as_str), Some("4"));
+        assert_eq!(conf.get("QUEUE_MEM").map(String::as_str), Some("8G"));
+        assert_eq!(
+            conf.get("QUEUE_NOTIFY_CMD").map(String::as_str),
+            Some("printf '#a #b' # not comment"),
+            "따옴표 안 '#'은 주석이 아님 (#658)"
+        );
+        assert_eq!(
+            conf.get("QUEUE_NOTIFY_WEBHOOK").map(String::as_str),
+            Some("http://127.0.0.1/hook#frag"),
+            "홑따옴표 안 '#'도 보존해야 함 (#658)"
+        );
+        assert!(!conf.contains_key("HOME"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bypass_respects_cached_and_active_key() {
+        let base = std::env::temp_dir().join(format!("klaw_q_bypass_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mut conf = BTreeMap::new();
+        conf.insert(
+            "QUEUE_LOCK".into(),
+            base.join("queue.lock").to_string_lossy().into_owned(),
+        );
+        let q = Queue::new(conf).unwrap();
+        q.setup();
+
+        // 1) 유효 캐시가 있으면 --bypass 도 명령을 다시 실행하지 않고 캐시 결과를 돌려준다.
+        let done_info = obj(vec![
+            ("id", Value::Str("j-cached".into())),
+            ("name", Value::Str("bypass-cache".into())),
+            ("user", Value::Str("u".into())),
+            ("dedup_key", Value::Str("k-cached".into())),
+            ("start", Value::Num(now_secs())),
+        ]);
+        q.write_done(&done_info, 0, 1.0, None);
+        let me_cached = obj(vec![
+            ("user", Value::Str("u".into())),
+            ("name", Value::Str("bypass-cache".into())),
+            ("prio", Value::Int(0)),
+            ("mem", Value::Int(64 * 1024 * 1024)),
+            ("cpu", Value::Num(1.0)),
+            ("dedup_key", Value::Str("k-cached".into())),
+            ("lane", Value::Str("bypass".into())),
+        ]);
+        match acquire_bypass(&q, &me_cached, true, 300.0) {
+            BypassResult::DedupHit(v) => assert_eq!(v.get("rc").and_then(|x| x.as_i64()), Some(0)),
+            _ => panic!("--bypass 가 유효 캐시를 무시함 (#658)"),
+        }
+
+        // 2) 같은 키가 실행 중이면 합류하고 --no-wait 이면 75(NoRoom)로 끝난다.
+        let me_running = obj(vec![
+            ("id", Value::Str("running-id".into())),
+            ("name", Value::Str("bypass-running".into())),
+            ("user", Value::Str("u".into())),
+            ("pid", Value::Int(current_pid() as i64)),
+            ("prio", Value::Int(0)),
+            ("mem", Value::Int(64 * 1024 * 1024)),
+            ("cpu", Value::Num(1.0)),
+            ("dedup_key", Value::Str("k-running".into())),
+            ("lane", Value::Str("bypass".into())),
+        ]);
+        let _runf = write_locked(
+            &q.rund.join("running-active.json"),
+            "u bypass-running",
+            &me_running,
+        )
+        .unwrap();
+        let me_active = obj(vec![
+            ("user", Value::Str("u".into())),
+            ("name", Value::Str("bypass-join".into())),
+            ("prio", Value::Int(0)),
+            ("mem", Value::Int(64 * 1024 * 1024)),
+            ("cpu", Value::Num(1.0)),
+            ("dedup_key", Value::Str("k-running".into())),
+            ("lane", Value::Str("bypass".into())),
+        ]);
+        match acquire_bypass(&q, &me_active, true, 300.0) {
+            BypassResult::DedupJoin(k) => assert_eq!(k, "k-running"),
+            _ => panic!("--bypass 가 실행 중인 같은 키에 합류하지 않음 (#658)"),
+        }
+        match acquire_bypass(&q, &me_active, false, 300.0) {
+            BypassResult::NoRoom => {}
+            _ => panic!("--bypass --no-wait 가 실행 중인 같은 키를 기다림 (#658)"),
+        }
+        drop(_runf);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn recent_done_shows_unmeasured_success_and_history_marks_it() {
+        let base = std::env::temp_dir().join(format!("klaw_q_hist_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mut conf = BTreeMap::new();
+        conf.insert(
+            "QUEUE_LOCK".into(),
+            base.join("queue.lock").to_string_lossy().into_owned(),
+        );
+        let q = Queue::new(conf).unwrap();
+        q.setup();
+        let line = obj(vec![
+            ("key", Value::Str("true".into())),
+            ("name", Value::Str("hist-succ".into())),
+            ("dur", Value::Num(0.0)),
+            ("cpu", Value::Num(0.0)),
+            ("anon", Value::Int(0)),
+            ("rc", Value::Int(0)),
+            ("at", Value::Int(now_secs() as i64)),
+            ("lane", Value::Str("build".into())),
+            ("measured", Value::Bool(false)),
+        ])
+        .to_json_string();
+        fs::write(&q.histf, format!("{}\n", line)).unwrap();
+        let done = q.recent_done(6);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].get("rc").and_then(|x| x.as_i64()), Some(0));
+        let h = q.history();
+        let entries = h.get("true").cloned().unwrap_or_default();
+        assert_eq!(entries.len(), 1);
+        assert!(!entries[0].measured, "measured=false 기록은 예측 표본과 구분되어야 함 (#658)");
         let _ = fs::remove_dir_all(&base);
     }
 }

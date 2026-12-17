@@ -135,10 +135,15 @@ pub fn scrub(v: &Value) -> Value {
 }
 
 pub fn report(out: &Path) -> Result<String, String> {
+    if !out.is_dir() {
+        return Err(format!("빌드 출력 디렉터리가 없음: {}", out.display()));
+    }
     let mut lines = Vec::new();
     let st_path = out.join("build_status.json");
     let mut shards = 0usize;
+    let mut found_any = false;
     if st_path.is_file() {
+        found_any = true;
         let s = load_json(&st_path)?;
         let res = scrub(s.get("result").unwrap_or(&Value::String("?".into())));
         let res_str = res.as_str().map(String::from).unwrap_or_else(|| res.to_string());
@@ -154,17 +159,18 @@ pub fn report(out: &Path) -> Result<String, String> {
         }
         shards = s.get("ordin_shards").and_then(|v| v.as_array()).map_or(0, |a| a.len());
     }
-    let mut parts: Vec<&str> = vec!["law", "ordin"];
+    let mut parts: Vec<&str> = vec!["law", "admrul", "ordin"];
     parts.extend_from_slice(DOCS);
     for part in parts {
         let files = summaries(out, part);
-        if files.is_empty() && DOCS.contains(&part) {
+        if files.is_empty() && (DOCS.contains(&part) || part == "admrul") {
             continue;
         }
         if files.is_empty() {
             lines.push(format!("- {part}: 결과 없음"));
             continue;
         }
+        found_any = true;
         let mut rows = Vec::with_capacity(files.len());
         for f in &files {
             rows.push(load_json(f)?);
@@ -207,6 +213,9 @@ pub fn report(out: &Path) -> Result<String, String> {
         let f_str = faults.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(", ");
         lines.push(format!("- {part}{note}: 법령 {laws_n}, 인용 {refs_sum}, 진단 {f_str}"));
     }
+    if !found_any {
+        return Err(format!("요약할 빌드 결과가 없음: {}", out.display()));
+    }
     Ok(lines.join("\n"))
 }
 
@@ -219,7 +228,7 @@ pub fn export(out: &Path, dest: &Path) -> Result<(), String> {
     if st.is_file() {
         files.push(st);
     }
-    let mut parts: Vec<&str> = vec!["law", "ordin"];
+    let mut parts: Vec<&str> = vec!["law", "admrul", "ordin"];
     parts.extend_from_slice(DOCS);
     for part in parts {
         files.extend(summaries(out, part));
@@ -419,10 +428,27 @@ mod tests {
         let dest = root.join("dest");
         let _ = fs::remove_dir_all(&root);
         assert!(export(&root.join("missing"), &dest).is_err());
+        assert!(report(&root.join("missing")).is_err());
+        assert_eq!(run(&[root.join("missing").to_string_lossy().into_owned()]), 1);
         assert!(!dest.exists());
         fs::create_dir_all(root.join("empty")).unwrap();
         assert!(export(&root.join("empty"), &dest).is_err());
+        assert!(report(&root.join("empty")).is_err());
         assert!(!dest.exists());
+
+        // admrul 요약이 report 및 --export 양쪽에 포함돼야 한다 (#665).
+        let with_adm = root.join("with_admrul");
+        fs::create_dir_all(with_adm.join("admrul")).unwrap();
+        fs::write(
+            with_adm.join("admrul/summary.json"),
+            r#"{"laws":12,"refs":34,"faults":{"M":5}}"#,
+        )
+        .unwrap();
+        let rep = report(&with_adm).unwrap();
+        assert!(rep.contains("- admrul: 법령 12, 인용 34, 진단 M 5"), "{rep}");
+        export(&with_adm, &dest).unwrap();
+        assert!(dest.join("admrul/summary.json").is_file());
+
         let _ = fs::remove_dir_all(&root);
     }
 

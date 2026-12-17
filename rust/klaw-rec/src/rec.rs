@@ -892,15 +892,27 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
     }
     let res = fold_items(resolve_anaphora(res0)?)?;
     let mut art_scope: HashMap<i64, (String, i64)> = HashMap::new();
+    let mut para_scope: HashMap<(i64, i64), (String, i64)> = HashMap::new();
     for r in res.iter().map(|c| c.as_ref()) {
         let unit = as_s(req(r, "unit")?)?;
         let art = gi(r, "art")?;
         let text = gs(r, "text")?;
-        if (unit == "article" || unit == "para") && !art_scope.contains_key(&art) && x.term_word.is_match(text) {
+        if (unit == "article" || unit == "para") && x.term_word.is_match(text) {
             if let Some(ms) = x.scope.captures(text) {
                 let g = ms.get(1).unwrap().as_str().to_string();
-                let p = if g == "항" { gi(r, "para")? } else { 0 };
-                art_scope.insert(art, (g, p));
+                if g == "항" {
+                    // 항 한정 범위는 해당 (art, para)에만 묶고 조 전체(art_scope)로 확산시키지 않는다 (#640).
+                    if unit == "para" {
+                        let p = gi(r, "para")?;
+                        para_scope.entry((art, p)).or_insert((g, p));
+                    }
+                } else {
+                    if unit == "para" {
+                        let p = gi(r, "para")?;
+                        para_scope.entry((art, p)).or_insert((g.clone(), 0));
+                    }
+                    art_scope.entry(art).or_insert((g, 0));
+                }
             }
         }
     }
@@ -959,7 +971,19 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
                     }
                 }
                 let art = gi(r, "art")?;
-                let sc = art_scope.get(&art).cloned().unwrap_or(("법".into(), 0));
+                let p_no = gi_or(r, "para", 0)?;
+                // 우선순위: 정의 문장 선두 인라인 범위 > 같은 항 범위 > 같은 조 범위 > 기본("법") (#640).
+                let sc = if let Some(ms) = x.def_inline_scope.captures(text) {
+                    let g = ms.get(1).unwrap().as_str().to_string();
+                    let p = if g == "항" { p_no } else { 0 };
+                    (g, p)
+                } else if let Some(ps) = para_scope.get(&(art, p_no)) {
+                    ps.clone()
+                } else if let Some(as_) = art_scope.get(&art) {
+                    as_.clone()
+                } else {
+                    ("법".into(), 0)
+                };
                 let skey = if ["법", "영", "규칙", "조례"].contains(&sc.0.as_str()) {
                     String::new()
                 } else {
@@ -975,7 +999,6 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
                 }
                 if !body.is_empty() && !multi {
                     let mut o = Obj::new();
-                    let p_no = gi_or(r, "para", 0)?;
                     let i_no = gi_or(r, "item", 0)?;
                     if let Some(xp) = expiry_of(&ctx.expired, art, p_no, i_no) {
                         o.insert("expired".into(), json!(xp));
@@ -1498,4 +1521,115 @@ mod tests {
         })
     }
 
+
+    #[test]
+    fn issue_640_def_scope_isolation_and_inline_scope() {
+        let law = json!({
+            "id": "L1",
+            "name": "전력망법",
+            "kind": "법률",
+            "org": ""
+        });
+        let ctx = Ctx {
+            fam: "전력망".into(),
+            level: 1,
+            skip_arts: HashSet::new(),
+            chain: None,
+            expired: vec![],
+            doc: String::new(),
+            case_atom: None,
+            fams: None,
+            ord_deleg: None,
+        };
+        let res0 = vec![
+            // 제2조 ①항: "이 항에서 사용하는 용어의 뜻은 다음과 같다."
+            json!({
+                "ok": true, "art": 2000, "para": 1, "item": 0, "mok": 0,
+                "sent": 0, "clause": 0, "role": "main", "unit": "para",
+                "text": "이 항에서 사용하는 용어의 뜻은 다음과 같다.",
+                "refs": [], "ir": [{"mod": "ENUM"}]
+            }),
+            // 제2조 ①항 1호: "전용구역" (①항의 "항" 범위를 상속해야 함)
+            json!({
+                "ok": true, "art": 2000, "para": 1, "item": 1000, "mok": 0,
+                "sent": 0, "clause": 0, "role": "main", "unit": "item",
+                "text": "\"전용구역\"이란 제1항의 관할 구역을 말한다.",
+                "refs": ["제1항"],
+                "ir": [{"mod": "DEF", "term": "전용구역", "body": "⟦R0⟧의 관할 구역"}]
+            }),
+            // 제2조 ①항 2호: 다문장 호 정의 "단서시설" (①항의 "항" 범위를 상속해야 함)
+            json!({
+                "ok": true, "art": 2000, "para": 1, "item": 2000, "mok": 0,
+                "sent": 0, "clause": 0, "role": "main", "unit": "item",
+                "text": "\"단서시설\"이란 토지에 정착하는 영구 구조물을 말한다. 다만, 임시천막은 제외한다.",
+                "refs": [],
+                "ir": [{"mod": "DEF", "term": "단서시설", "body": "토지에 정착하는 영구 구조물"}]
+            }),
+            // 제2조 ②항: 인라인 "이 법에서" + 따옴표 정의 (①항의 "항" 범위가 누수되면 안 됨)
+            json!({
+                "ok": true, "art": 2000, "para": 2, "item": 0, "mok": 0,
+                "sent": 0, "clause": 0, "role": "main", "unit": "para",
+                "text": "이 법에서 \"전역용어\"란 국가 전력망 설비를 말한다.",
+                "refs": [],
+                "ir": [{"mod": "DEF", "term": "전역용어", "body": "국가 전력망 설비"}]
+            }),
+            // 제2조 ③항: 인라인 "이 법에서" + 무인용어 정의
+            json!({
+                "ok": true, "art": 2000, "para": 3, "item": 0, "mok": 0,
+                "sent": 0, "clause": 0, "role": "main", "unit": "para",
+                "text": "이 법에서 무인용어란 지역 배전망 설비를 말한다.",
+                "refs": [],
+                "ir": [{"mod": "DEF", "term": "무인용어", "body": "지역 배전망 설비"}]
+            }),
+            // 제2조 ④항: 본문 안에 "이 항에서"가 있으나 선두 범위 접두어가 아님 → 전역("법") 유지
+            json!({
+                "ok": true, "art": 2000, "para": 4, "item": 0, "mok": 0,
+                "sent": 0, "clause": 0, "role": "main", "unit": "para",
+                "text": "\"본문인용\"이란 이 항에서 규정하는 설비를 말한다.",
+                "refs": [],
+                "ir": [{"mod": "DEF", "term": "본문인용", "body": "이 항에서 규정하는 설비"}]
+            }),
+            // 제3조 ①항: 조 범위("이 조에서") 선언 + ②항에서 인라인 "이 법에서"로 상쇄
+            json!({
+                "ok": true, "art": 3000, "para": 1, "item": 0, "mok": 0,
+                "sent": 0, "clause": 0, "role": "main", "unit": "para",
+                "text": "이 조에서 사용하는 용어의 뜻은 다음과 같다.",
+                "refs": [], "ir": [{"mod": "ENUM"}]
+            }),
+            json!({
+                "ok": true, "art": 3000, "para": 1, "item": 1000, "mok": 0,
+                "sent": 0, "clause": 0, "role": "main", "unit": "item",
+                "text": "\"조전용\"이란 제3조의 시설을 말한다.",
+                "refs": ["제3조"],
+                "ir": [{"mod": "DEF", "term": "조전용", "body": "⟦R0⟧의 시설"}]
+            }),
+            json!({
+                "ok": true, "art": 3000, "para": 2, "item": 0, "mok": 0,
+                "sent": 0, "clause": 0, "role": "main", "unit": "para",
+                "text": "이 법에서 \"전역상쇄\"란 전국 설비를 말한다.",
+                "refs": [],
+                "ir": [{"mod": "DEF", "term": "전역상쇄", "body": "전국 설비"}]
+            }),
+        ];
+
+        let recs = law_records(&law, &res0, &ctx, None).expect("law_records");
+        let by_term: HashMap<String, (&str, &str)> = recs
+            .defs
+            .iter()
+            .map(|d| {
+                (
+                    d["term"].as_str().unwrap().to_string(),
+                    (d["scope"].as_str().unwrap(), d["scope_key"].as_str().unwrap()),
+                )
+            })
+            .collect();
+
+        assert_eq!(by_term.get("전용구역"), Some(&("항", "L1:2000:1")), "defs: {:?}", recs.defs);
+        assert_eq!(by_term.get("단서시설"), Some(&("항", "L1:2000:1")), "defs: {:?}", recs.defs);
+        assert_eq!(by_term.get("전역용어"), Some(&("법", "")), "defs: {:?}", recs.defs);
+        assert_eq!(by_term.get("무인용어"), Some(&("법", "")), "defs: {:?}", recs.defs);
+        assert_eq!(by_term.get("본문인용"), Some(&("법", "")), "defs: {:?}", recs.defs);
+        assert_eq!(by_term.get("조전용"), Some(&("조", "L1:3000:0")), "defs: {:?}", recs.defs);
+        assert_eq!(by_term.get("전역상쇄"), Some(&("법", "")), "defs: {:?}", recs.defs);
+    }
 }
