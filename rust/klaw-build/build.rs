@@ -34,7 +34,7 @@ fn collect_all(dir: &Path, out: &mut Vec<PathBuf>) {
     let mut ents: Vec<_> = rd.map(|e| e.expect("read_dir entry").path()).collect();
     ents.sort();
     for p in ents {
-        if p.file_name().and_then(|n| n.to_str()) == Some("target") {
+        if matches!(p.file_name().and_then(|n| n.to_str()), Some("target" | ".git")) {
             continue;
         }
         let ft = fs::symlink_metadata(&p).unwrap_or_else(|x| panic!("{}: {x}", p.display())).file_type();
@@ -90,10 +90,11 @@ fn main() {
     let parse_ver = hash_files(repo_root, &mut parse_files);
     println!("cargo:rustc-env=KLAW_PARSE_CACHE_VER={parse_ver}");
 
-    // 2. sem_base_ver: ksem-front + ksem-earley + 규칙 표(kb_term_rules.json, norm_rules.json)
+    // 2. sem_base_ver: ksem-front + ksem-earley + klaw-sem + 규칙 표(kb_term_rules.json, norm_rules.json)
     let mut sem_files = Vec::new();
     collect_crate(rust_root, "ksem-front", &mut sem_files);
     collect_crate(rust_root, "ksem-earley", &mut sem_files);
+    collect_crate(rust_root, "klaw-sem", &mut sem_files);
     for extra in [
         rust_root.join("ksem-front/data/kb_term_rules.json"),
         rust_root.join("ksem-front/norm_rules.json"),
@@ -131,7 +132,6 @@ fn main() {
         "klaw-tables",
         "klaw-num",
         "klaw-norm",
-        "klaw-sem",
         "klaw-audit",
         "klaw-build",
     ] {

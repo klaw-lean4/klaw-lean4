@@ -49,6 +49,14 @@ impl<R: Read> Rd<R> {
             _ => Ok(Some(b[0])),
         }
     }
+    fn checked_len(&mut self, width: usize) -> io::Result<usize> {
+        const MAX: u64 = 1 << 30;
+        let raw = self.le(width)?;
+        if raw > MAX {
+            return bad("length too large");
+        }
+        usize::try_from(raw).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "pickle: length too large"))
+    }
     fn n(&mut self, n: usize) -> io::Result<Vec<u8>> {
         // 길이 접두사를 믿고 선할당하지 않는다. 실제 바이트가 오는 만큼만 자란다 (#768).
         const MAX: usize = 1 << 30;
@@ -226,9 +234,13 @@ fn stream_inner(path: &str, refs: &HashSet<u64>, ver_ok: &dyn Fn(&str) -> bool,
                 st.push(Slot::Mark);
                 marks.push(st.len());
             }
-            b'0' => {
-                st.pop();
-            }
+            b'0' => match st.pop() {
+                Some(Slot::V(_)) => {}
+                Some(Slot::Mark) => {
+                    let _ = marks.pop();
+                }
+                _ => return bad("pop"),
+            },
             b'N' => st.push(Slot::V(PV::None)),
             0x88 => st.push(Slot::V(PV::Bool(true))),
             0x89 => st.push(Slot::V(PV::Bool(false))),
@@ -245,7 +257,7 @@ fn stream_inner(path: &str, refs: &HashSet<u64>, ver_ok: &dyn Fn(&str) -> bool,
                 st.push(Slot::V(PV::Int(x)))
             }
             0x8a | 0x8b => {
-                let n = if op == 0x8a { rd.le(1)? } else { rd.le(4)? } as usize;
+                let n = rd.checked_len(if op == 0x8a { 1 } else { 4 })?;
                 let b = rd.n(n)?;
                 st.push(Slot::V(long_from_bytes(b)))
             }
@@ -254,13 +266,13 @@ fn stream_inner(path: &str, refs: &HashSet<u64>, ver_ok: &dyn Fn(&str) -> bool,
                 st.push(Slot::V(PV::Float(f64::from_be_bytes(b.try_into().unwrap()))))
             }
             b'X' | 0x8c | 0x8d => {
-                let n = match op { b'X' => rd.le(4)?, 0x8c => rd.le(1)?, _ => rd.le(8)? } as usize;
+                let n = rd.checked_len(match op { b'X' => 4, 0x8c => 1, _ => 8 })?;
                 let b = rd.n(n)?;
                 let s = String::from_utf8(b).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "utf8"))?;
                 st.push(Slot::V(PV::Str(s)))
             }
             b'B' | b'C' | 0x8e => {
-                let n = match op { b'B' => rd.le(4)?, b'C' => rd.le(1)?, _ => rd.le(8)? } as usize;
+                let n = rd.checked_len(match op { b'B' => 4, b'C' => 1, _ => 8 })?;
                 let b = rd.n(n)?;
                 st.push(Slot::V(PV::Bytes(b)))
             }
@@ -339,10 +351,11 @@ fn stream_inner(path: &str, refs: &HashSet<u64>, ver_ok: &dyn Fn(&str) -> bool,
                     Some(Slot::Top) => {
                         let mut it = v.into_iter();
                         while let (Some(k), Some(x)) = (it.next(), it.next()) {
-                            if let PV::Str(ks) = &k {
-                                if !seen_keys.insert(ks.clone()) {
-                                    return bad("duplicate top-level key");
-                                }
+                            let PV::Str(ks) = &k else {
+                                return bad("non-str top-level key");
+                            };
+                            if !seen_keys.insert(ks.clone()) {
+                                return bad("duplicate top-level key");
                             }
                             f(k, x)?;
                         }
