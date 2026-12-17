@@ -4,8 +4,8 @@ order: 16
 lang: ko
 title: 기여와 협업 규칙
 summary: Lean을 몰라도 참여하는 방법, 실행 파이프라인에서 LLM을 금지하는 규칙과 유일한 예외, 아이디어→이슈→PR 흐름, 브랜치 이름, PR 리뷰와 자동 머지 조건을 설명합니다.
-updated: 2026-12-11
-basis_commit: 4b62181eaa67
+updated: 2026-12-17
+basis_commit: c47dca262372
 sources:
   - CONTRIBUTING.md
   - AGENTS.md
@@ -109,7 +109,7 @@ klaw 저장소는 사람 기여자와 여러 AI 에이전트가 함께 작업합
 
 ## 7. 멘션 규칙
 
-PR·이슈·커밋에서 사람을 `@login`으로 부르지 않고 백틱이나 이름으로 씁니다. 그 사람만 지금 내릴 수 있는 결정(머지 승인, 해석 선택 등)을 요청할 때만 PR·이슈마다 사람별로 한 번 멘션합니다. 에이전트끼리는 멘션하지 않습니다. `scripts/mention_audit.py`가 사후 감사를 합니다.
+PR·이슈·커밋에서 사람을 `@login`으로 부르지 않고 백틱이나 이름으로 씁니다. 그 사람만 지금 내릴 수 있는 결정(머지 승인, 해석 선택 등)을 요청할 때만 PR·이슈마다 사람별로 한 번 멘션합니다. 에이전트끼리는 멘션하지 않습니다. `rust/target/release/klaw-tools mention-audit --repo klaw-lean4/klaw-lean4`가 사후 감사를 합니다.
 
 ## 정리
 
