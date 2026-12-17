@@ -909,9 +909,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn child_exit_caps_pipe_collect_grace_when_grandchild_holds_pipe() {
-        // 자식은 곧장 끝나고 손자가 stdout/stderr 파이프를 4초 붙잡는 경우:
+        // 자식은 stdin을 소비한 뒤 곧장 끝나고 손자가 stdout/stderr 파이프를 4초 붙잡는 경우:
         // 남은 전체 타임아웃(30초)이나 무기한까지 기다리지 않고 COLLECT_GRACE 안에 끝나야 한다.
-        let pg = PgClient::new("", "sh -c 'sleep 4 & echo ok'");
+        let pg = PgClient::new("", "sh -c 'cat >/dev/null; sleep 4 & echo ok'");
         let started = Instant::now();
         let err = pg
             .run_psql_with_timeout("SELECT 1", true, Some(Duration::from_secs(30)))
