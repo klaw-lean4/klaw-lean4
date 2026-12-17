@@ -212,7 +212,7 @@ fn mixed_shape_inside_one_file_is_refused_with_the_file_and_line() {
     assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
     let err = stderr(&o);
     assert!(err.contains("mixed.jsonl:2:"), "{}", err);
-    assert!(err.contains("law 칸이 없습니다"), "{}", err);
+    assert!(err.contains("꼴이 섞인 입력"), "{}", err);
     assert!(!t.path("out/refs.jsonl").exists(), "산출물을 만들었다");
 }
 
@@ -308,4 +308,19 @@ fn bom_and_crlf_and_missing_final_newline_are_read() {
     let o = resolve(t.dir(), &[bom.to_str().unwrap()]);
     assert!(o.status.success(), "{}", stderr(&o));
     assert_eq!(read(&t.path("out/refs.jsonl")), want);
+}
+
+#[test]
+fn bare_law_line_with_law_and_err_fields_is_not_read_as_a_wrapper() {
+    // 원본 법령 줄에 `law`·`err` 칸이 함께 있어도 바깥 법령을 읽는다(래퍼로 오판해 버리지 않는다).
+    let t = Tmp::new("rawlawerr");
+    let body = format!(
+        "{{\"law\":null,\"err\":null,{}}}\n",
+        LAWS[0].trim_start_matches('{').trim_end_matches('}')
+    );
+    let input = t.write("raw.jsonl", &body);
+    let o = resolve(t.dir(), &[input.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(read(&t.path("out/refs.jsonl")).lines().count(), 1);
+    assert!(stderr(&o).contains("법령 1 (풀 대상 1)"), "{}", stderr(&o));
 }

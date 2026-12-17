@@ -12,7 +12,7 @@
 //! 병렬로 풀고 바로 내보낸다. 문맥은 모든 스레드가 참조로 함께 읽는다.
 //! 1차 읽기도 풀 스키마(`Law`)로 검사하므로, 스키마에 어긋난 줄은 산출물을 건드리기 전에 드러난다 (#762).
 //! 되감을 수 없는 입력(`/dev/stdin`·FIFO·프로세스 치환)은 한 번만 읽어 임시 파일로 옮긴 뒤 그 사본을 두 번 읽는다.
-//! 두 패스의 파일별 줄 수를 대조해, 읽는 사이에 바뀐 입력은 조용히 어긋나지 않고 오류로 멈춘다.
+//! 두 패스의 파일별 줄 수와 내용 해시를 대조해, 읽는 사이에 바뀐 입력은 조용히 어긋나지 않고 오류로 멈춘다.
 //!
 //! 출력: DIR/refs.jsonl, DIR/deleg.jsonl, DIR/junyong.jsonl (--annex 면 DIR/annex.jsonl).
 //! 각 파일의 줄 순서는 파이썬 resolve 가 돌려주는 목록의 순서와 같다(법령 순서대로 이어 붙임).
@@ -193,6 +193,9 @@ struct Envelope<'a> {
     law: Slot<'a>,
     #[serde(borrow, default)]
     err: Slot<'a>,
+    /// 원본 법령 dict 의 표지. 래퍼 줄의 바깥에는 이 칸이 없다.
+    #[serde(borrow, default)]
+    articles: Slot<'a>,
 }
 
 /// 한 줄에서 법령 JSON 조각을 고른다. `None` 은 "이 줄은 법령이 아니다"(오류 줄, `law: null`).
@@ -202,6 +205,10 @@ fn law_text<'a>(line: &'a str, wrapped: bool) -> Result<Option<&'a str>, String>
         return Ok(Some(line));
     }
     let env: Envelope<'a> = serde_json::from_str(line).map_err(|e| format!("래퍼 줄이 아닙니다: {}", e))?;
+    if !matches!(env.articles, Slot::Missing) {
+        // 바깥에 `articles` 가 있으면 원본 법령 줄이다. 래퍼로 읽으면 바깥 칸이 버려진다.
+        return Err("원본 법령 꼴 줄이 래퍼 파일에 섞였습니다(꼴이 섞인 입력)".to_string());
+    }
     match env.err {
         Slot::Missing | Slot::Null => {}
         Slot::Value(raw) => {
@@ -220,10 +227,12 @@ fn law_text<'a>(line: &'a str, wrapped: bool) -> Result<Option<&'a str>, String>
     }
 }
 
-/// 파일 꼴: 첫 줄에 `law`/`err` 칸이 있으면 `klaw-xml parse` 출력이다. 파일마다 따로 가린다 (#762).
+/// 파일 꼴: 첫 줄에 `law`/`err` 칸이 있고 바깥 `articles` 칸이 없으면 `klaw-xml parse` 출력이다.
+/// `law`·`err` 칸을 함께 가진 원본 법령 줄(`articles` 포함)은 원본 꼴로 읽어 바깥 칸을 버리지 않는다.
+/// 파일마다 따로 가린다 (#762).
 fn line_is_wrapped(line: &str) -> Result<bool, String> {
     let env: Envelope<'_> = serde_json::from_str(line).map_err(|e| format!("첫 줄이 JSON 오브젝트가 아닙니다: {}", e))?;
-    Ok(!matches!(env.err, Slot::Missing) || !matches!(env.law, Slot::Missing))
+    Ok(matches!(env.articles, Slot::Missing) && (!matches!(env.err, Slot::Missing) || !matches!(env.law, Slot::Missing)))
 }
 
 fn decode<L: DeserializeOwned>(raw: &str) -> Result<L, String> {
@@ -253,57 +262,102 @@ impl Drop for Inputs {
     }
 }
 
-fn unique_temp(prefix: &str) -> std::path::PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    std::env::temp_dir().join(format!("{}.{}.{}.jsonl", prefix, std::process::id(), nanos))
+/// 되감을 수 없는 입력 하나를 임시 사본으로 옮긴다. 이름이 겹치면 다른 이름으로 다시 시도하고,
+/// 남이 미리 만든 파일은 지우지 않는다(`create_new` + `O_NOFOLLOW`).
+fn spool_input(p: &Path) -> Result<PathBuf, Failure> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut src = std::fs::File::open(p).map_err(|e| fail(format!("{}: {}", p.display(), e)))?;
+    let mut last = String::new();
+    for attempt in 0..100u32 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = std::env::temp_dir().join(format!(
+            "klaw-resolve-input.{}.{}.{}.jsonl",
+            std::process::id(),
+            nanos,
+            attempt
+        ));
+        let mut dst = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last = e.to_string();
+                continue;
+            }
+            Err(e) => return Err(fail(format!("{}: {}", tmp.display(), e))),
+        };
+        return match std::io::copy(&mut src, &mut dst).and_then(|_| dst.flush()) {
+            Ok(_) => Ok(tmp),
+            Err(e) => {
+                // 우리가 만든 사본만 지운다.
+                drop(dst);
+                let _ = std::fs::remove_file(&tmp);
+                Err(fail(format!("{}: {}", p.display(), e)))
+            }
+        };
+    }
+    Err(fail(format!(
+        "{}: 임시 사본을 만들지 못했습니다 ({})",
+        p.display(),
+        last
+    )))
 }
 
 fn prepare_inputs(raw: &[PathBuf]) -> Result<Inputs, Failure> {
-    let mut paths = Vec::new();
-    let mut spools = Vec::new();
+    // 처음부터 정리 구조(`Inputs` 의 Drop)에 담는다: 중간 입력에서 실패해도 앞서 만든 사본이 남지 않는다.
+    let mut inputs = Inputs {
+        paths: Vec::new(),
+        spools: Vec::new(),
+    };
     for p in raw {
         let md = std::fs::metadata(p).map_err(|e| fail(format!("{}: {}", p.display(), e)))?;
         if md.is_dir() {
-            return Err(fail(format!("{}: 디렉터리입니다(입력은 파일이어야 합니다)", p.display())));
+            return Err(fail(format!(
+                "{}: 디렉터리입니다(입력은 파일이어야 합니다)",
+                p.display()
+            )));
         }
         if md.is_file() {
-            paths.push(p.clone());
+            inputs.paths.push(p.clone());
             continue;
         }
         // FIFO·장치 파일·`/dev/stdin`: 두 번 읽을 수 없으므로 한 번만 읽어 사본을 만든다.
-        let tmp = unique_temp("klaw-resolve-input");
-        let r = (|| -> std::io::Result<u64> {
-            let mut src = std::fs::File::open(p)?;
-            let mut dst = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-            std::io::copy(&mut src, &mut dst)
-        })();
-        match r {
-            Ok(_) => {}
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(fail(format!("{}: {}", p.display(), e)));
-            }
-        }
-        paths.push(tmp.clone());
-        spools.push(tmp);
+        let tmp = spool_input(p)?;
+        inputs.paths.push(tmp.clone());
+        inputs.spools.push(tmp);
     }
-    Ok(Inputs { paths, spools })
+    Ok(inputs)
 }
 
-/// 입력 줄을 창 단위로 읽어 f 에 넘긴다. 빈 줄은 건너뛰고, 파일마다 읽은 줄 수를 돌려준다.
+/// 파일 하나의 두 패스 대조값: 읽은 줄 수와 그 줄들의 내용 해시.
+/// 같은 줄 수로 내용만 바뀌어도 해시가 달라져 엇갈린 문맥·해석을 막는다.
+#[derive(Debug, PartialEq)]
+struct FileStat {
+    lines: usize,
+    hash: u64,
+}
+
+/// 입력 줄을 창 단위로 읽어 f 에 넘긴다. 빈 줄은 건너뛰고, 파일마다 줄 수·내용 해시를 돌려준다.
 /// 각 파일의 첫 줄에 붙은 UTF-8 BOM 은 떼어 낸다 (입력 생산자가 붙였을 때 JSON 해석이 깨지지 않게).
 fn for_windows(
     inputs: &[PathBuf],
     mut f: impl FnMut(&[Rec]) -> Result<(), Failure>,
-) -> Result<Vec<usize>, Failure> {
+) -> Result<Vec<FileStat>, Failure> {
+    use std::hash::Hasher;
     let mut win: Vec<Rec> = Vec::with_capacity(WINDOW);
-    let mut counts = vec![0usize; inputs.len()];
+    let mut stats: Vec<FileStat> = Vec::with_capacity(inputs.len());
     for (fi, p) in inputs.iter().enumerate() {
         let fh = std::fs::File::open(p).map_err(|e| fail(format!("{}: {}", p.display(), e)))?;
         let mut no = 0usize;
+        let mut lines = 0usize;
+        // 고정 키 해시라 두 패스에서 같은 내용이면 같은 값이 나온다.
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
         for line in BufReader::with_capacity(1 << 20, fh).lines() {
             let mut line = line.map_err(|e| fail(format!("{}:{}: {}", p.display(), no + 1, e)))?;
             no += 1;
@@ -315,18 +369,28 @@ fn for_windows(
             if line.trim().is_empty() {
                 continue;
             }
-            counts[fi] += 1;
-            win.push(Rec { file: fi, no, text: line });
+            lines += 1;
+            hasher.write(line.as_bytes());
+            hasher.write_u8(0xff);
+            win.push(Rec {
+                file: fi,
+                no,
+                text: line,
+            });
             if win.len() == WINDOW {
                 f(&win)?;
                 win.clear();
             }
         }
+        stats.push(FileStat {
+            lines,
+            hash: hasher.finish(),
+        });
     }
     if !win.is_empty() {
         f(&win)?;
     }
-    Ok(counts)
+    Ok(stats)
 }
 
 /// 파일마다 꼴을 첫 줄로 가린다. 줄이 없는 파일은 `None`.
@@ -359,6 +423,8 @@ fn file_shapes(paths: &[PathBuf]) -> Result<Vec<Option<bool>>, Failure> {
 struct OutFile {
     target: PathBuf,
     tmp: PathBuf,
+    /// 확정 중 옛 산출물을 잠시 옮겨 둔 자리. 롤백에 쓴다.
+    backup: Option<PathBuf>,
     w: Option<BufWriter<std::fs::File>>,
     committed: bool,
 }
@@ -384,6 +450,7 @@ impl OutFile {
                     return Ok(OutFile {
                         target,
                         tmp,
+                        backup: None,
                         w: Some(BufWriter::with_capacity(1 << 20, f)),
                         committed: false,
                     })
@@ -414,13 +481,128 @@ impl OutFile {
         w.flush().map_err(|e| fail(format!("{}: {}", self.target.display(), e)))
     }
 
-    fn commit(&mut self) -> Result<(), Failure> {
-        std::fs::rename(&self.tmp, &self.target).map_err(|e| {
-            let _ = std::fs::remove_file(&self.tmp);
-            fail(format!("{}: {}", self.target.display(), e))
-        })?;
-        self.committed = true;
+    /// 옛 산출물을 비어 있는 백업 이름으로 옮길 자리를 고른다.
+    fn backup_path(&self) -> Result<PathBuf, Failure> {
+        let dir = self.target.parent().unwrap_or(Path::new("."));
+        let name = self
+            .target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        for attempt in 0..100u32 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let p = dir.join(format!(
+                ".{}.bak-{}-{}-{}",
+                name,
+                std::process::id(),
+                nanos,
+                attempt
+            ));
+            if std::fs::symlink_metadata(&p).is_err() {
+                return Ok(p);
+            }
+        }
+        Err(fail(format!(
+            "{}: 백업 자리를 만들지 못했습니다",
+            self.target.display()
+        )))
+    }
+}
+
+/// 산출물 전부를 한 번에 확정한다. 옛 산출물을 먼저 백업으로 옮기고, 새 파일을 제자리로 옮기며,
+/// 중간에 실패하면 이미 놓인 새 파일을 지우고 백업을 되돌려 부분 반영을 남기지 않는다.
+/// 강제 종료·전원 중단처럼 롤백 자체가 돌지 못하는 경우까지 막지는 못한다(그때는 `.bak-` 파일이 남는다).
+fn commit_all(files: &mut [OutFile]) -> Result<(), Failure> {
+    // 옮기기 전에 전부 본다: 디렉터리 자리는 백업으로 옮겨 버리면 안 된다.
+    for f in files.iter() {
+        if std::fs::metadata(&f.target)
+            .map(|m| m.is_dir())
+            .unwrap_or(false)
+        {
+            return Err(fail(format!(
+                "{}: 출력 자리가 디렉터리입니다",
+                f.target.display()
+            )));
+        }
+    }
+    let rollback = |files: &mut [OutFile], placed: usize| -> Vec<String> {
+        let mut notes = Vec::new();
+        for f in files.iter_mut().take(placed) {
+            if let Err(e) = std::fs::remove_file(&f.target) {
+                notes.push(format!(
+                    "{}: 새 산출물 제거 실패: {}",
+                    f.target.display(),
+                    e
+                ));
+            }
+        }
+        for f in files.iter_mut() {
+            if let Some(bak) = f.backup.take() {
+                if let Err(e) = std::fs::rename(&bak, &f.target) {
+                    notes.push(format!(
+                        "{}: 이전 산출물 복원 실패: {}",
+                        f.target.display(),
+                        e
+                    ));
+                    f.backup = Some(bak);
+                }
+            }
+        }
+        notes
+    };
+    // 1) 옛 산출물을 백업으로 옮긴다.
+    for i in 0..files.len() {
+        if std::fs::symlink_metadata(&files[i].target).is_ok() {
+            let bak = match files[i].backup_path() {
+                Ok(b) => b,
+                Err(e) => {
+                    let notes = rollback(files, 0);
+                    return Err(fail(format!("{}{}", e.msg, rollback_note(&notes))));
+                }
+            };
+            if let Err(e) = std::fs::rename(&files[i].target, &bak) {
+                let msg = format!("{}: {}", files[i].target.display(), e);
+                let notes = rollback(files, 0);
+                return Err(fail(format!("{}{}", msg, rollback_note(&notes))));
+            }
+            files[i].backup = Some(bak);
+        }
+    }
+    // 2) 새 산출물을 제자리로 옮긴다.
+    for i in 0..files.len() {
+        if let Err(e) = std::fs::rename(&files[i].tmp, &files[i].target) {
+            let msg = format!("{}: {}", files[i].target.display(), e);
+            let notes = rollback(files, i);
+            return Err(fail(format!("{}{}", msg, rollback_note(&notes))));
+        }
+    }
+    for f in files.iter_mut() {
+        f.committed = true;
+    }
+    // 3) 백업을 지운다. 지우지 못하면 산출물은 이미 새것이므로 그 사실을 붙여 알린다.
+    let mut notes = Vec::new();
+    for f in files.iter_mut() {
+        if let Some(bak) = f.backup.take() {
+            if let Err(e) = std::fs::remove_file(&bak) {
+                notes.push(format!("{}: 백업 삭제 실패: {}", bak.display(), e));
+            }
+        }
+    }
+    if notes.is_empty() {
         Ok(())
+    } else {
+        Err(fail(format!("산출물은 교체됐으나 {}", notes.join("; "))))
+    }
+}
+
+fn rollback_note(notes: &[String]) -> String {
+    if notes.is_empty() {
+        " (이전 산출물로 되돌렸습니다)".to_string()
+    } else {
+        format!(" (되돌리기 실패: {})", notes.join("; "))
     }
 }
 
@@ -636,14 +818,15 @@ fn resolve_all(opts: Opts) -> Result<Stats, Failure> {
         Ok(())
     })?;
 
-    // 읽는 사이에 입력이 바뀌면 keep/active 인덱스가 어긋난다: 조용히 넘기지 않는다 (#762).
+    // 읽는 사이에 입력이 바뀌면 keep/active 인덱스가 어긋난다: 줄 수뿐 아니라 내용 해시까지 본다 (#762).
     for (fi, (a, b)) in counts.iter().zip(counts2.iter()).enumerate() {
         if a != b {
             return Err(fail(format!(
-                "{}: 읽는 사이에 줄 수가 바뀌었습니다({}줄 → {}줄). 입력을 다시 만들고 한 번에 넘기십시오",
+                "{}: 읽는 사이에 입력이 바뀌었습니다({}줄 → {}줄, 내용 해시 {}). 입력을 다시 만들고 한 번에 넘기십시오",
                 inputs.paths[fi].display(),
-                a,
-                b
+                a.lines,
+                b.lines,
+                if a.hash == b.hash { "같음" } else { "다름" }
             )));
         }
     }
@@ -651,9 +834,7 @@ fn resolve_all(opts: Opts) -> Result<Stats, Failure> {
     for f in files.iter_mut() {
         f.finish()?;
     }
-    for f in files.iter_mut() {
-        f.commit()?;
-    }
+    commit_all(&mut files)?;
 
     let nlaw = keep.iter().filter(|&&x| x).count();
     let nact = active.iter().filter(|&&x| x).count();
@@ -848,6 +1029,141 @@ mod tests {
         assert!(law_text(r#"{"law":{"id":"A"},"err":{"why":"x"}}"#, true).is_err());
         // 법령 dict 꼴은 그대로 쓴다.
         assert_eq!(law_text(r#"{"id":"A"}"#, false).unwrap(), Some(r#"{"id":"A"}"#));
+        // `law`·`err` 칸을 함께 가진 원본 법령 줄은 래퍼로 오판하지 않는다(바깥 칸이 버려지지 않는다).
+        let raw = r#"{"id":"A","name":"갑","law":null,"err":null,"articles":[]}"#;
+        assert!(!line_is_wrapped(raw).unwrap());
+        assert_eq!(law_text(raw, false).unwrap(), Some(raw));
+        // 반대로 래퍼 파일에 원본 줄이 섞이면 명시 오류다.
+        assert!(law_text(raw, true).unwrap_err().contains("꼴이 섞인"));
+    }
+
+    #[test]
+    fn two_pass_stat_sees_same_line_count_content_change() {
+        let dir =
+            std::env::temp_dir().join(format!("klaw_resolve_762_hash_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("laws.jsonl");
+        std::fs::write(&input, "{\"id\":\"A\"}\n{\"id\":\"B\"}\n").unwrap();
+        let a = for_windows(std::slice::from_ref(&input), |_| Ok(())).unwrap();
+        // 같은 줄 수로 내용만 바꾼다.
+        std::fs::write(&input, "{\"id\":\"A\"}\n{\"id\":\"C\"}\n").unwrap();
+        let b = for_windows(std::slice::from_ref(&input), |_| Ok(())).unwrap();
+        assert_eq!(a[0].lines, b[0].lines);
+        assert_ne!(a, b, "내용 해시가 달라야 한다");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spool_is_cleaned_up_when_a_later_input_fails() {
+        let dir =
+            std::env::temp_dir().join(format!("klaw_resolve_762_spool_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("in.fifo");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let prefix = format!("klaw-resolve-input.{}.", std::process::id());
+        let count_spools = || {
+            std::fs::read_dir(std::env::temp_dir())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+                .count()
+        };
+        let before = count_spools();
+        let writer = {
+            let fifo = fifo.clone();
+            std::thread::spawn(move || {
+                let mut w = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+                w.write_all(b"{\"id\":\"A\"}\n").unwrap();
+            })
+        };
+        // FIFO 사본을 만든 뒤 없는 파일에서 실패한다: 사본이 남으면 안 된다.
+        let e = match prepare_inputs(&[fifo, dir.join("missing.jsonl")]) { Ok(_) => panic!("실패해야 한다"), Err(e) => e };
+        writer.join().unwrap();
+        assert!(e.msg.contains("missing.jsonl"), "{}", e.msg);
+        assert_eq!(count_spools(), before, "임시 사본이 남았다");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_all_rolls_back_every_output_when_a_rename_fails() {
+        let dir =
+            std::env::temp_dir().join(format!("klaw_resolve_762_commit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("refs.jsonl"), "옛 refs\n").unwrap();
+        std::fs::write(dir.join("deleg.jsonl"), "옛 deleg\n").unwrap();
+        let mut files = vec![
+            OutFile::create(&dir, "refs.jsonl").unwrap(),
+            OutFile::create(&dir, "deleg.jsonl").unwrap(),
+        ];
+        files[0].write("새 refs\n".as_bytes()).unwrap();
+        files[1].write("새 deleg\n".as_bytes()).unwrap();
+        for f in files.iter_mut() {
+            f.finish().unwrap();
+        }
+        // 두 번째 임시 파일을 지워 확정 중간에 rename 이 실패하게 한다.
+        std::fs::remove_file(&files[1].tmp).unwrap();
+        let e = commit_all(&mut files).unwrap_err();
+        assert!(e.msg.contains("되돌렸습니다"), "{}", e.msg);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("refs.jsonl")).unwrap(),
+            "옛 refs\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("deleg.jsonl")).unwrap(),
+            "옛 deleg\n"
+        );
+        drop(files);
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp-") || n.contains(".bak-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "임시·백업 파일이 남았다: {:?}",
+            leftovers
+        );
+
+        // 성공하면 전부 새것으로 바뀌고 백업도 남지 않는다.
+        let mut files = vec![
+            OutFile::create(&dir, "refs.jsonl").unwrap(),
+            OutFile::create(&dir, "deleg.jsonl").unwrap(),
+        ];
+        files[0].write("새 refs\n".as_bytes()).unwrap();
+        files[1].write("새 deleg\n".as_bytes()).unwrap();
+        for f in files.iter_mut() {
+            f.finish().unwrap();
+        }
+        commit_all(&mut files).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("refs.jsonl")).unwrap(),
+            "새 refs\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("deleg.jsonl")).unwrap(),
+            "새 deleg\n"
+        );
+        drop(files);
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp-") || n.contains(".bak-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "임시·백업 파일이 남았다: {:?}",
+            leftovers
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
