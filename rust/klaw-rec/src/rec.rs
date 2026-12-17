@@ -113,7 +113,9 @@ static ORD_DELEG_RX: std::sync::OnceLock<fancy_regex::Regex> = std::sync::OnceLo
 
 fn ord_deleg_rx() -> &'static fancy_regex::Regex {
     ORD_DELEG_RX.get_or_init(|| {
-        fancy_regex::Regex::new(r"조례(?:로|가)\s*정하(?:는|ㄴ|여|도록|ㄹ|고)|조례로\s*정한다").unwrap()
+        // 표준 조례 위임 표현과 그 금지 문장을 가른다 (#587): '조례에서/조례로/조례가 … 정하는·정한·정할 수 있다·정한다'는
+        // 위임이고, '조례로 정하여서는 아니 된다'·'조례로 정할 수 없다'·'조례로 정하지 못한다' 같은 금지는 위임이 아니다.
+        fancy_regex::Regex::new(r"조례(?:에서는|에서|로|가|에)\s*(?:따로\s*)?정(?:한다|합니다|하도록|하는|한|하고|하며|하여야|할\s*수\s*있|하여(?!\s*서는))").unwrap()
     })
 }
 
@@ -636,7 +638,8 @@ fn local_addr(subj: &str) -> &'static str {
     if x.local_addr_ambig.is_match(&s) {
         return "other";
     }
-    if x.local_addr_official.is_match(&s) || x.local_addr_official_in.is_match(&s) {
+    // 민간 주체(민간업체·협회, 사업장·공장·주차장·전통시장 같은 사설 시설)는 행정 내부가 아니다 (#587).
+    if !x.local_addr_private.is_match(&s) && (x.local_addr_official.is_match(&s) || x.local_addr_official_in.is_match(&s)) {
         return "official";
     }
     if x.local_addr_benef.is_match(&s) || x.local_addr_benef_in.is_match(&s) {
@@ -805,6 +808,34 @@ fn local_basis(ref_texts: &[String], lv: i64, org: &str) -> bool {
     false
 }
 
+/// front 단계가 `시행령 ⟦R0⟧에 따라`·`조례 ⟦R0⟧에 따라`처럼 앞말과 떼어 둔 인용을 되살린 문맥 문자열 (#587).
+fn unref_ctx(r: &Value, refs: &[&str]) -> R<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    let txt = unref(gs_or(r, "text")?, refs);
+    if !txt.is_empty() {
+        out.push(txt);
+    }
+    for ir in ir_list(r) {
+        for k in ["subj", "obj"] {
+            if let Some(v) = ir.get(k).and_then(|v| v.as_str()) {
+                let u = unref(v, refs);
+                if !u.is_empty() {
+                    out.push(u);
+                }
+            }
+        }
+        for k in ["args", "conds", "excs"] {
+            for v in gl(ir, k)? {
+                let u = unref(v, refs);
+                if !u.is_empty() {
+                    out.push(u);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn local_purpose_basis(res: &[Cow<'_, Value>], lv: i64, org: &str) -> R<bool> {
     for r in res {
         if gi_or(r, "art", 0)? == 1000 {
@@ -815,9 +846,11 @@ fn local_purpose_basis(res: &[Cow<'_, Value>], lv: i64, org: &str) -> R<bool> {
                     refs.push(format!("「{}」", &part[..end]));
                 }
             }
-            for t in gl(r, "refs")? {
+            let row_refs = gl(r, "refs")?;
+            for t in &row_refs {
                 refs.push(t.to_string());
             }
+            refs.extend(unref_ctx(r.as_ref(), &row_refs)?);
             if local_basis(&refs, lv, org) {
                 return Ok(true);
             }
@@ -879,6 +912,8 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
     let mut art_refs: HashMap<i64, Vec<String>> = HashMap::new();
     let mut para_refs: HashMap<(i64, i64), Vec<String>> = HashMap::new();
     let mut all_refs: HashMap<i64, Vec<String>> = HashMap::new();
+    // local_basis 에 넘길 문맥 포함 인용 문자열 (front 가 뗀 앞말을 되살림, #587)
+    let mut basis_refs: HashMap<i64, Vec<String>> = HashMap::new();
     for r in res0 {
         if truthy(r.get("ok")) && r.get("role").and_then(|v| v.as_str()) == Some("proviso") && truthy(r.get("ir")) && mod_of(&ir_list(r)[0]) == Some("EXEMPT") {
             let ir0 = &ir_list(r)[0];
@@ -895,14 +930,20 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
             }
         }
         let art = gi(r, "art")?;
-        for t in gl(r, "refs")? {
+        let row_refs = gl(r, "refs")?;
+        for &t in &row_refs {
             all_refs.entry(art).or_default().push(t.to_string());
+            basis_refs.entry(art).or_default().push(t.to_string());
             let ts = strip(t);
             if x.basis_ref.is_match(ts) {
                 art_basis.insert(art);
                 art_refs.entry(art).or_default().push(ts.to_string());
                 para_refs.entry((art, gi(r, "para")?)).or_default().push(ts.to_string());
             }
+        }
+        let ctxs = unref_ctx(r, &row_refs)?;
+        if !ctxs.is_empty() {
+            basis_refs.entry(art).or_default().extend(ctxs);
         }
     }
     let mut art_body: HashMap<i64, Option<String>> = HashMap::new();
@@ -1190,7 +1231,12 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
             for c in &conds_raw {
                 conds.extend(cond_lits(&unref(c, &refs_r))?);
             }
-            let deleg = if POS.contains(&mds) { deleg_atoms(&args, &refs_r) } else { vec![] };
+            // 위임 표현은 인자뿐 아니라 주어·대상·조건 안에도 온다 (#587).
+            let mut deleg_src: Vec<&str> = vec![ir_subj, obj];
+            deleg_src.extend(args.iter().copied());
+            deleg_src.extend(conds_raw.iter().copied());
+            deleg_src.extend(excs.iter().copied());
+            let deleg = if POS.contains(&mds) { deleg_atoms(&deleg_src, &refs_r) } else { vec![] };
             let ar = sorted_set(art_refs.get(&art).cloned().unwrap_or_default());
             let pr = sorted_set(para_refs.get(&(art, as_i(para_v)?)).cloned().unwrap_or_default());
             for sv in &variants {
@@ -1219,7 +1265,7 @@ pub fn law_records(law: &Value, res0: &[Value], ctx: &Ctx, knp: Option<&KnpTable
             let doc = matches!(lv, 8..=12) || (!ctx.doc.is_empty() && !is_active_statute_doc(&ctx.doc));
             if ri == 0 && !doc && lv >= 5 && ["OBL", "PROH", "NOPOWER"].contains(&mds) && !ctx.skip_arts.contains(&art) {
                 let addr = local_addr(&subj);
-                let abasis = all_refs.get(&art).map_or(false, |rs| local_basis(rs, lv, org));
+                let abasis = basis_refs.get(&art).map_or(false, |rs| local_basis(rs, lv, org));
                 let purp = match purpose {
                     Some(b) => b,
                     None => {
@@ -1306,6 +1352,241 @@ mod tests {
         assert!(local_basis(&["「지방자치법 시행령」 제10조".into()], 5, "서울특별시종로구"));
         assert!(local_basis(&["「서울특별시 건축 조례」 제5조".into()], 6, "서울특별시"));
     }
+    #[test]
+    fn local_basis_accepts_front_citation_surface_forms() {
+        // #587: front 가 실제로 만드는 인용 표면형과 앞말이 붙은 꼴을 모두 근거로 받는다.
+        let org = "서울특별시종로구";
+        for t in [
+            "시행령 제10조",
+            "같은 법 시행령 제10조",
+            "이 법 제11조",
+            "같은 영 제10조",
+            "이 영 제10조",
+            "시행규칙 제2조",
+            "시행령 제10조에 따라",
+            "같은 법 시행령 제10조에 따라",
+            "이 법 제11조에 따라",
+            "같은 영 제10조에 따라",
+            "이 영 제10조에 따라",
+            "시행 규칙 제2조에 따라",
+        ] {
+            assert!(local_basis(&[t.to_string()], 5, org), "조례 근거로 받아야 함: {t}");
+        }
+        // 조례 안의 내부 조 인용 및 단독 '규칙'/'이 규칙' 인용(하위 자치규칙·자체 규칙 참조)은 상위 국가 법령 근거가 아니다.
+        for t in ["제10조", "제10조에 따라", "규칙 제2조", "규칙에 따라", "이 규칙 제5조", "같은 규칙 제5조", "이 규칙에서 정하는 바에 따라"] {
+            assert!(!local_basis(&[t.to_string()], 5, org), "조례 상위 근거로 오인하면 안 됨: {t}");
+            assert!(!local_basis(&[t.to_string()], 6, "서울특별시"), "규칙 자체·단독 규칙 인용을 상위 근거로 오인하면 안 됨: {t}");
+        }
+        // 규칙은 조례 인용을 근거로 받는다(앞말이 붙은 꼴 포함). 조례에는 조례 인용이 근거가 아니다.
+        for t in ["조례 제5조", "이 조례 제5조", "같은 조례 제5조", "조례 제5조에 따라"] {
+            assert!(local_basis(&[t.to_string()], 6, "서울특별시"), "규칙의 조례 근거로 받아야 함: {t}");
+        }
+        assert!(!local_basis(&["조례 제5조".into()], 5, org));
+    }
+
+    #[test]
+    fn law_records_recovers_citation_context_for_local_basis() {
+        let law = ord_law();
+        let ctx = law_ctx(&law, None, None).unwrap();
+        // front: '시행령 제10조에 따라' -> refs ['제10조'], args ['시행령 ⟦R0⟧에 따라']
+        let rows = vec![ob_row(2000, 1, "주민", None, vec!["시행령 ⟦R0⟧에 따라"], vec![], vec!["제10조"])];
+        let recs = law_records(&law, &rows, &ctx, None).unwrap();
+        assert!(recs.typing.is_empty(), "시행령 근거 인용이 local_basis 에서 빠지면 typing 오탐");
+        // front: '시행규칙 제2조에 따라' -> refs ['규칙 제2조'], args ['시행 ⟦R0⟧에 따라'] -> unref 문맥 복원으로 근거 인정
+        let rows = vec![ob_row(2000, 1, "주민", None, vec!["시행 ⟦R0⟧에 따라"], vec![], vec!["규칙 제2조"])];
+        let recs = law_records(&law, &rows, &ctx, None).unwrap();
+        assert!(recs.typing.is_empty(), "시행규칙 문맥 복원 근거 인용이 local_basis 에서 빠지면 typing 오탐");
+        // 같은 조례 안의 내부 인용('제10조')만 있으면 국가 법령 근거가 아니다.
+        let rows = vec![ob_row(2000, 1, "주민", None, vec!["⟦R0⟧에 따라"], vec![], vec!["제10조"])];
+        let recs = law_records(&law, &rows, &ctx, None).unwrap();
+        assert_eq!(recs.typing.len(), 1, "근거 없는 조례 의무는 typing 후보여야 함");
+
+        // 규칙(6): front: '조례 제5조에 따라' -> refs ['제5조'], args ['조례 ⟦R0⟧에 따라']
+        let rule = json!({
+            "id": "RULE587",
+            "name": "가도 시험 규칙",
+            "kind": "C0002",
+            "org": "가도",
+            "articles": [{"code": 2000, "title": "", "text": "", "paras": []}]
+        });
+        let rctx = law_ctx(&rule, None, None).unwrap();
+        assert_eq!(rctx.level, 6);
+        let rows = vec![ob_row(2000, 1, "주민", None, vec!["조례 ⟦R0⟧에 따라"], vec![], vec!["제5조"])];
+        let recs = law_records(&rule, &rows, &rctx, None).unwrap();
+        assert!(recs.typing.is_empty(), "규칙의 조례 근거 인용이 local_basis 에서 빠지면 typing 오탐");
+        // 규칙(6)에서 '이 규칙 제5조'·'이 규칙에 따라' 같은 자체 인용은 상위 법령 근거가 아니다.
+        let rows = vec![ob_row(2000, 1, "주민", None, vec!["⟦R0⟧에 따라"], vec![], vec!["이 규칙 제5조"])];
+        let recs = law_records(&rule, &rows, &rctx, None).unwrap();
+        assert_eq!(recs.typing.len(), 1, "규칙 자체 인용('이 규칙 제5조')을 상위 근거로 오인해 typing 을 놓치면 안 됨");
+    }
+
+    #[test]
+    fn private_subjects_are_not_official_and_keep_typing_candidates() {
+        for (s, want) in [
+            ("사업장", "other"),
+            ("공장", "other"),
+            ("주차장", "other"),
+            ("전통시장", "other"),
+            ("협회에 소속된 회원", "benef"),
+            ("민간업체 직원", "other"),
+        ] {
+            assert_eq!(local_addr(s), want, "주소 분류: {s}");
+        }
+        for s in ["공무원", "시장", "군수", "위원회", "기관의 장", "지방자치단체 직원"] {
+            assert_eq!(local_addr(s), "official", "행정 내부 주어: {s}");
+        }
+        // 기관 이름 안에 민간 표지 낱말(`기업`·`회사`·`업체`)이 들어 있어도 행정 내부 주어는 official 이다.
+        for s in [
+            "중소기업청장",
+            "중소벤처기업부장관",
+            "기업도시지원센터",
+            "한국토지주택공사",
+        ] {
+            assert_eq!(local_addr(s), "official", "민간 표지 낱말이 기관 이름 안에 있는 주어: {s}");
+        }
+        assert_eq!(local_addr("주민"), "resident");
+        assert_eq!(local_addr("신청인"), "benef");
+
+        let law = ord_law();
+        let ctx = law_ctx(&law, None, None).unwrap();
+        for (s, want) in [
+            ("사업장", "other"),
+            ("공장", "other"),
+            ("주차장", "other"),
+            ("전통시장", "other"),
+            ("협회에 소속된 회원", "benef"),
+            ("민간업체 직원", "other"),
+        ] {
+            let rows = vec![ob_row(2000, 1, s, None, vec![], vec![], vec![])];
+            let recs = law_records(&law, &rows, &ctx, None).unwrap();
+            assert_eq!(recs.typing.len(), 1, "민간 주체의 무근거 조례 의무가 typing 에서 사라짐: {s}");
+            assert_eq!(recs.typing[0]["local"]["addr"], want, "typing local.addr: {s}");
+        }
+    }
+
+    #[test]
+    fn ord_deleg_collects_standard_forms_and_excludes_prohibitions() {
+        let rx = ord_deleg_rx();
+        for t in [
+            "조례에서 정하는 바에 따른다",
+            "조례로 정할 수 있다",
+            "조례로 정한 기준",
+            "조례로 정한다",
+            "조례가 정하는 바에 따른다",
+            "조례로 정하여야 한다",
+        ] {
+            assert!(rx.is_match(t).unwrap(), "조례 위임 표현을 놓침: {t}");
+        }
+        for t in [
+            "이 사항은 조례로 정하여서는 아니 된다",
+            "조례로 정할 수 없다",
+            "조례로 정하지 못한다",
+            "조례로 정하지 아니한다",
+        ] {
+            assert!(!rx.is_match(t).unwrap(), "조례 위임 금지 문장을 수집함: {t}");
+        }
+
+        let law = json!({
+            "id": "L587",
+            "name": "시험법",
+            "kind": "법률",
+            "articles": [
+                {"code": 1000, "text": "이 사항은 조례로 정하여서는 아니 된다.", "paras": []},
+                {"code": 2000, "text": "이 사항은 조례에서 정하는 바에 따른다.", "paras": []},
+                {"code": 3000, "text": "세부 기준은 조례로 정할 수 있다.", "paras": []},
+                {"code": 4000, "text": "조례로 정한 기준에 따라야 한다.", "paras": []},
+                {"code": 5000, "text": "세부 사항은 조례로 정한다.", "paras": []}
+            ]
+        });
+        let rows = extract_ord_deleg_law(&law).unwrap();
+        let arts: Vec<i64> = rows.iter().map(|(_, a, p, _)| {
+            assert_eq!(*p, 0);
+            *a
+        }).collect();
+        assert_eq!(arts, vec![2000, 3000, 4000, 5000]);
+    }
+
+    #[test]
+    fn deleg_atoms_detect_any_noun_after_delegation_verb() {
+        for (a, want) in [
+            ("대통령령으로 정하는 사항", vec!["위임:대통령령"]),
+            ("대통령령으로 정하는 금액의 범위에서", vec!["위임:대통령령"]),
+            ("대통령령으로 정하는 절차에 따라", vec!["위임:대통령령"]),
+            ("총리령으로 정하는 요건", vec!["위임:총리령"]),
+            ("행정안전부령으로 정하는 서식", vec!["위임:부령"]),
+            ("대통령령에서 정하는 바", vec!["위임:대통령령"]),
+            ("대통령령에 정하는 바에 따라", vec!["위임:대통령령"]),
+        ] {
+            assert_eq!(deleg_atoms(&[a], &[]), want, "위임 원자: {a}");
+        }
+    }
+
+    #[test]
+    fn law_records_collects_delegation_atoms_from_all_fields() {
+        let law = ord_law();
+        let ctx = law_ctx(&law, None, None).unwrap();
+        let rows = vec![
+            ob_row(2000, 1, "대통령령으로 정하는 사항", Some("위원회의 승인"), vec![], vec![], vec![]),
+            ob_row(2000, 2, "주민", None, vec!["대통령령으로 정하는 금액의 범위에서"], vec![], vec![]),
+            ob_row(2000, 3, "주민", None, vec!["대통령령으로 정하는 절차에 따라"], vec![], vec![]),
+            ob_row(2000, 4, "주민", Some("총리령으로 정하는 요건"), vec![], vec![], vec![]),
+            ob_row(2000, 5, "주민", Some("행정안전부령으로 정하는 서식"), vec![], vec![], vec![]),
+            ob_row(2000, 6, "주민", None, vec!["대통령령에 정하는 바에 따라"], vec![], vec![]),
+            ob_row(2000, 7, "주민", None, vec![], vec!["대통령령으로 정하는 경우"], vec![]),
+        ];
+        let recs = law_records(&law, &rows, &ctx, None).unwrap();
+        let want = [
+            vec!["위임:대통령령"],
+            vec!["위임:대통령령"],
+            vec!["위임:대통령령"],
+            vec!["위임:총리령"],
+            vec!["위임:부령"],
+            vec!["위임:대통령령"],
+            vec!["위임:대통령령"],
+        ];
+        assert_eq!(recs.norms.len(), rows.len(), "규범 수");
+        for (i, w) in want.iter().enumerate() {
+            let got: Vec<&str> = recs.norms[i]["deleg"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+            assert_eq!(&got, w, "row {i} deleg");
+        }
+    }
+
+    fn ord_law() -> Value {
+        json!({
+            "id": "ORD587",
+            "name": "가도 시험 조례",
+            "kind": "C0001",
+            "org": "가도",
+            "articles": [{"code": 2000, "title": "", "text": "", "paras": []}]
+        })
+    }
+
+    fn ob_row(art: i64, para: i64, subj: &str, obj: Option<&str>, args: Vec<&str>, conds: Vec<&str>, refs: Vec<&str>) -> Value {
+        json!({
+            "law": "ORD587",
+            "art": art,
+            "para": para,
+            "item": 0,
+            "mok": 0,
+            "sent": 1,
+            "unit": "para",
+            "role": "main",
+            "ok": true,
+            "text": "",
+            "refs": refs,
+            "readings": 1,
+            "ir": [{
+                "mod": "OBL",
+                "subj": subj,
+                "obj": obj,
+                "verb": "신고하",
+                "conds": conds,
+                "excs": [],
+                "args": args
+            }]
+        })
+    }
+
 
     #[test]
     fn local_basis_rejects_rules_of_non_metro_and_other_municipalities() {
