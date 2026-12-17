@@ -77,6 +77,75 @@ run_meta do
     addDecl (.thmDecl { name := `gate_mut_skip, levelParams := [], type := ty, value := val })
 LEAN
 MUT
+# `--replay=<모듈>` 표기도 `--replay <모듈>` 과 같이 replay 를 걸어야 한다 (#655: 예전에는 침묵 무시했다)
+run kernel_skip_tc_replay_eq "$kernel" fail "" --replay=KLawC <<'MUT'
+cat >> KLawC/AuditCmd.lean <<'LEAN'
+
+open Lean in
+run_meta do
+  let ty := mkApp3 (mkConst ``Eq [1]) (mkConst ``Nat) (mkNatLit 1) (mkNatLit 2)
+  let val := mkApp2 (mkConst ``Eq.refl [1]) (mkConst ``Nat) (mkNatLit 1)
+  withOptions (fun o => o.setBool (`debug ++ `skipKernelTC) true) <|
+    addDecl (.thmDecl { name := `gate_mut_skip, levelParams := [], type := ty, value := val })
+LEAN
+MUT
+
+# 잘못된 인자는 빌드를 돌리기 전에 exit 2 로 거부해야 한다(예전에는 여분 인자를 침묵 무시했다, #655)
+argerr() {
+  local name=$1 want=$2; shift 2
+  local d="$tmp/argerr-no-such-dir"
+  bash "$gate" "$d" "$d.log" "$@" > "$d.out" 2>&1
+  local rc=$?
+  if [ "$rc" -ne 2 ]; then
+    echo "FAIL $name: 기대 exit 2, 실제 exit $rc"; sed 's/^/     /' "$d.out"; fail=1
+  elif ! grep -q "$want" "$d.out"; then
+    echo "FAIL $name: 사유에 '$want' 없음"; sed 's/^/     /' "$d.out"; fail=1
+  else
+    echo "ok   $name (exit 2) $want"
+  fi
+  rm -f "$d.log" "$d.out"
+}
+argerr argerr_unknown_flag "알 수 없는 인자" "" --replay KLawC --unknown-flag
+argerr argerr_missing_replay_value "루트 모듈 이름이 없음" "" --replay
+argerr argerr_empty_replay_value "루트 모듈 이름이 없음" "" --replay ""
+argerr argerr_extra_positional "위치 인자가 너무 많음" "" extra
+
+# LAKE_GATE_FRESH=1 에서도 루트 모듈이 import 하지 않는 모듈을 커널에 넣어야 한다 (#655-3)
+# 예전에는 `leanchecker --fresh KLawC` 만 돌려, 미임포트 모듈의 skipKernelTC 를 놓쳤다.
+fresh_case() {
+  local name=$1 want=$2 d="$tmp/$1"; shift 2
+  cp -a "$kernel" "$d"
+  (cd "$d" && bash -s)
+  # 루트가 import 하지 않는 모듈은 `lake build` 가 짓지 않는다. 올레인이 있는 "빌됐지만 미임포트" 상태를
+  # 만들어 둔여야 게이트가 그 모듈을 커널에 넣는지(올레인이 없어서가 아니라)를 시험할 수 있다.
+  if [ -f "$d/KLawC/GateMutFresh.lean" ]; then
+    if ! (cd "$d" && PATH="$HOME/.elan/bin:$PATH" lake build KLawC.GateMutFresh) > "$d.prebuild" 2>&1; then
+      echo "FAIL $name: 미임포트 모듈 빌드 실패"; tail -20 "$d.prebuild"; fail=1; rm -rf "$d"; return
+    fi
+  fi
+  if LAKE_GATE_FRESH=1 bash "$gate" "$d" "$d.log" "" --replay KLawC > "$d.out" 2>&1; then got=pass; else got=fail; fi
+  if [ "$got" = "$want" ]; then
+    echo "ok   $name ($got) $(grep -m1 -o 'FAIL([^)]*): .*' "$d.out" | sed 's/^FAIL([^)]*): //')"
+  else
+    echo "FAIL $name: 기대 $want, 실제 $got"; cat "$d.out"; fail=1
+  fi
+  rm -rf "$d"
+}
+# 대조군: 결함이 없으면 --fresh 실행도 통과해야 한다(`--fresh` 는 모듈 하나만 받으므로,
+# 게이트가 모듈 목록을 --fresh 쪽에 넘기면 leanchecker 가 거부해 여기서 fail 로 드러난다)
+fresh_case fresh_clean pass <<< ':'
+fresh_case fresh_skip_unimported fail <<'MUT'
+cat > KLawC/GateMutFresh.lean <<'LEAN'
+import Lean
+
+open Lean in
+run_meta do
+  let ty := mkApp3 (mkConst ``Eq [1]) (mkConst ``Nat) (mkNatLit 1) (mkNatLit 2)
+  let val := mkApp2 (mkConst ``Eq.refl [1]) (mkConst ``Nat) (mkNatLit 1)
+  withOptions (fun o => o.setBool (`debug ++ `skipKernelTC) true) <|
+    addDecl (.thmDecl { name := `gate_mut_fresh_skip, levelParams := [], type := ty, value := val })
+LEAN
+MUT
 
 # 생성 프로젝트(샤드별 감사)
 run gen_clean "$gen" pass KLawC/Shards <<< ':'
@@ -86,6 +155,20 @@ run gen_shard_type_error "$gen" fail KLawC/Shards <<< "sed -i 's/^#audit_axioms/
 run gen_shard_no_audit "$gen" fail KLawC/Shards <<< "sed -i '/^#audit_axioms/d' $shard"
 # 감사 줄 없는 빈 샤드를 하나 더 둠: 다른 샤드의 ok 로 가려지면 안 된다
 run gen_extra_shard "$gen" fail KLawC/Shards <<< "printf 'import KLawC.Core\n' > KLawC/Shards/S999.lean; sed -i '\$a import KLawC.Shards.S999' KLawC.lean"
+# 하위 버킷 디렉터리(b00/)의 샤드가 감사를 받지 않으면, 상위 Shards/*.lean 의 ok 로 가려지면 안 된다 (#655)
+# 루트가 import 하지 않는 모듈은 `lake build` 가 짓지 않으므로, "감사 줄이 없음"과 "짓지 않음"을 구분하려면
+# 루트가 그 모듈을 import 하게 해 빌드되게 둔다(생성기는 모든 샤드를 KLawC.lean 에서 import 한다).
+run gen_shard_nested_no_audit "$gen" fail KLawC/Shards <<'MUT'
+mkdir -p KLawC/Shards/b00
+printf 'import KLawC.AuditCmd\n' > KLawC/Shards/b00/S0.lean
+sed -i '$a import KLawC.Shards.b00.S0' KLawC.lean
+MUT
+# 대조군: 하위 버킷 샤드도 #audit_axioms 를 찍으면 통과한다
+run gen_shard_nested_clean "$gen" pass KLawC/Shards <<'MUT'
+mkdir -p KLawC/Shards/b00
+printf 'import KLawC.AuditCmd\n#audit_axioms\n' > KLawC/Shards/b00/S0.lean
+sed -i '$a import KLawC.Shards.b00.S0' KLawC.lean
+MUT
 # 접두 문자가 붙은 다른 샤드(XS000.lean)의 감사 ok 가 감사 없는 S000.lean 의 ok 로 부분일치 우회되면 안 된다 (#544)
 run gen_shard_partial_match_bypass "$gen" fail KLawC/Shards <<'MUT'
 cp KLawC/Shards/S000.lean KLawC/Shards/XS000.lean
