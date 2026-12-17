@@ -76,8 +76,9 @@ fn lock_state() -> Option<fs::File> {
 ///
 /// 그 경우 Discord 알림은 이미 나갔으므로 여기서 또 알리면 5분 타이머마다(간격
 /// 제한에 걸려 30분마다) 같은 내용이 겹친다. 반대로 시간 초과·OOM·신호처럼
-/// 스스로 알리지 못하고 죽은 경우는 여기서 알려야 하므로 제외하지 않는다
-/// (#805 리뷰).
+/// 스스로 알리지 못하고 죽은 경우와, 이상은 찾았지만 알림 전송에 실패해
+/// 종료 코드 2 로 끝난 경우는 여기서 알려야 하므로 제외하지 않는다
+/// (#805·#809 리뷰).
 fn self_reported_health_failure(unit: &str, st: &BTreeMap<String, String>) -> bool {
     unit == "klaw-health.service"
         && st.get("Result").map(String::as_str) == Some("exit-code")

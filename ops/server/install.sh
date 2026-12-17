@@ -122,8 +122,15 @@ systemctl --user enable klaw-boot-report.service
 # Type=simple 데몬은 enable --now 가 프로세스 시작 시점에 성공으로 돌아오므로, 대상이
 # 비어 곧바로 종료 코드 2 로 죽어도 성공으로 보인다. 잠시 뒤 살아 있는지 확인해
 # 안내 분기가 실제로 닿게 한다(#805 리뷰).
+# 시작 전에 이미 돌고 있던 데몬만 아래에서 새 바이너리로 다시 띄운다. 막 띄운
+# 데몬은 이미 새 바이너리라 try-restart 로 또 재시작하면 동결 해제·재동결만
+# 겹친다(#809 리뷰).
+WAS_ACTIVE=""
 start_daemon() {
   unit="$1"; hint="$2"
+  if systemctl --user is-active --quiet "$unit"; then
+    WAS_ACTIVE="$WAS_ACTIVE $unit"
+  fi
   if ! systemctl --user enable --now "$unit"; then
     echo "주의: $unit 가 뜨지 않았습니다. $hint"
     return
@@ -141,7 +148,13 @@ systemctl --user enable --now klaw-health.timer
 # try-restart 는 돌고 있지 않은 유닛에는 아무 일도 하지 않고 성공으로 끝나므로,
 # 실제로 다시 뜬 유닛과 실패·미기동을 구분해 말한다(#805 리뷰).
 for unit in klaw-psi-guard.service klaw-queue-board.service; do
-  if systemctl --user is-active --quiet "$unit"; then
+  case " $WAS_ACTIVE " in
+    *" $unit "*) was_active=1 ;;
+    *) was_active=0 ;;
+  esac
+  if systemctl --user is-active --quiet "$unit" && [ "$was_active" = 0 ]; then
+    echo "새로 띄움: $unit (이미 새 바이너리라 다시 띄우지 않음)"
+  elif systemctl --user is-active --quiet "$unit"; then
     if systemctl --user try-restart "$unit"; then
       echo "다시 띄움: $unit (새 바이너리)"
     else

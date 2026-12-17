@@ -339,6 +339,19 @@ impl Watch {
     }
 }
 
+/// 종료 코드 계약: 이상을 찾아 스스로 알렸으면 1(`klaw-unit-failure` 가 중복이라
+/// 건너뜀), 이상이 있는데 알림이 나가지 못했으면 2(핸들러가 대신 알림), 이상이
+/// 없으면 0. 상태 저장 실패만으로는 1 이다(#809 리뷰).
+fn exit_code(problems: bool, state_failed: bool, notify_failed: bool) -> i32 {
+    if problems && notify_failed {
+        2
+    } else if problems || state_failed {
+        1
+    } else {
+        0
+    }
+}
+
 fn report_title(first: bool, watch: Watch, ok: bool, fixed_empty: bool, starting_empty: bool) -> String {
     let phase = if first { "🩺 부팅 뒤 점검" } else { "🩺 자동 복구" };
     let tail = match watch {
@@ -499,6 +512,7 @@ fn main() {
         || !broken.is_empty()
         || scan_failed;
     let mut state_failed = false;
+    let mut notify_failed = false;
     if notify_needed {
         let ok = !problems;
         let title = report_title(first, watch, ok, fixed.is_empty(), starting.is_empty());
@@ -516,9 +530,11 @@ fn main() {
         for e in &scan.errors {
             lines.push(format!("점검 오류: {e}"));
         }
-        if notify_discord(&cfg, &title, if ok { GREEN } else { YELLOW }, &lines)
-            || !cfg.contains_key("DCARD_DIR")
-        {
+        let posted = notify_discord(&cfg, &title, if ok { GREEN } else { YELLOW }, &lines);
+        // 알림이 실제로 나가지 못하면(전송 실패든 이 설정에 Discord 가 없든)
+        // 스스로 알린 것이 아니므로 종료 코드 2 로 갈라 핸들러가 대신 알린다.
+        notify_failed = !posted;
+        if posted || !cfg.contains_key("DCARD_DIR") {
             st.insert("boot".to_string(), JVal::Str(bid));
             st.insert("watch".to_string(), JVal::Str(watch.as_str().to_string()));
             if let Err(e) = write_atomic(&state_path, &JVal::Obj(st).to_json()) {
@@ -530,7 +546,7 @@ fn main() {
             }
         }
     }
-    process::exit(if problems || state_failed { 1 } else { 0 });
+    process::exit(exit_code(problems, state_failed, notify_failed));
 }
 
 #[cfg(test)]
@@ -586,6 +602,20 @@ mod tests {
             report_title(false, Watch::Ok, true, true, true),
             "🩺 자동 복구: 이상 없음"
         );
+    }
+
+    #[test]
+    fn test_exit_code_distinguishes_unnotified_problems_809() {
+        // 이상 + 알림 성공(또는 알림 불필요) = 1: 핸들러가 중복이라 건너뛴다.
+        assert_eq!(exit_code(true, false, false), 1);
+        // 이상 + 알림 실패 = 2: 핸들러가 대신 알린다.
+        assert_eq!(exit_code(true, false, true), 2);
+        assert_eq!(exit_code(true, true, true), 2);
+        // 이상 없음: 알림(부팅 보고 등) 실패만으로는 실패로 치지 않는다.
+        assert_eq!(exit_code(false, false, true), 0);
+        assert_eq!(exit_code(false, false, false), 0);
+        // 상태 저장 실패는 기존대로 1.
+        assert_eq!(exit_code(false, true, false), 1);
     }
 
     #[test]

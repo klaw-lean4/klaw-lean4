@@ -737,6 +737,16 @@ fn installer_restarts_daemons_and_stops_oneshots() {
         ins.install_part.contains("다시 띄우지 못했습니다"),
         "install.sh 가 try-restart 실패와 미기동을 구분하지 않는다"
     );
+    // 막 띄운 데몬은 이미 새 바이너리라 try-restart 로 또 재시작하면 안 된다.
+    // 시작 전 활성 여부를 기록(WAS_ACTIVE)하고 새로 띄운 유닛은 건너뛴다(#809 리뷰).
+    assert!(
+        ins.install_part.contains("WAS_ACTIVE"),
+        "install.sh 가 시작 전 활성 여부를 기록하지 않아 신규 설치 시 데몬을 이중 재시작한다"
+    );
+    assert!(
+        ins.install_part.contains("이미 새 바이너리라 다시 띄우지 않음"),
+        "install.sh 가 새로 띄운 데몬의 try-restart 를 건너뛰지 않는다"
+    );
 }
 
 #[test]
