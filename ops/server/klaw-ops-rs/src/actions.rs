@@ -251,63 +251,98 @@ fn mask_path_prefix(input: &str, prefix: &str, replacement: &str) -> String {
     out
 }
 
+fn match_ascii_ci(bytes: &[u8], pos: usize, needle: &[u8]) -> bool {
+    pos + needle.len() <= bytes.len()
+        && bytes[pos..pos + needle.len()]
+            .iter()
+            .zip(needle.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+fn match_oc_key_len(bytes: &[u8], pos: usize) -> Option<usize> {
+    for key in [b"klaw_oc".as_slice(), b"law_oc".as_slice(), b"oc".as_slice()] {
+        if match_ascii_ci(bytes, pos, key) {
+            return Some(key.len());
+        }
+    }
+    None
+}
+
 fn mask_query_oc(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        // JSON 필드 형태 `"OC":"secret"` / `"oc": "secret"` 마스킹 (#540)
-        if bytes[i] == b'"'
-            && i + 4 <= bytes.len()
-            && bytes[i + 1].eq_ignore_ascii_case(&b'o')
-            && bytes[i + 2].eq_ignore_ascii_case(&b'c')
-            && bytes[i + 3] == b'"'
-        {
-            let mut j = i + 4;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b':' {
-                j += 1;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < bytes.len() && bytes[j] == b'"' {
-                    j += 1;
-                    out.push_str(&input[i..j]);
-                    out.push_str("[REDACTED]");
-                    while j < bytes.len() && bytes[j] != b'"' {
-                        if bytes[j] == b'\\' && j + 1 < bytes.len() {
-                            j += 2;
-                        } else {
+        // JSON 필드 형태 `"OC":"secret"` / `"KLAW_OC": "secret"` / `"LAW_OC": "secret"` 마스킹 (#540, #631)
+        if bytes[i] == b'"' {
+            if let Some(klen) = match_oc_key_len(bytes, i + 1) {
+                let close_q = i + 1 + klen;
+                if close_q < bytes.len() && bytes[close_q] == b'"' {
+                    let mut j = close_q + 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b':' {
+                        j += 1;
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                             j += 1;
                         }
+                        if j < bytes.len() && bytes[j] == b'"' {
+                            j += 1;
+                            out.push_str(&input[i..j]);
+                            out.push_str("[REDACTED]");
+                            while j < bytes.len() && bytes[j] != b'"' {
+                                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                                    j += 2;
+                                } else {
+                                    j += 1;
+                                }
+                            }
+                            i = j;
+                            continue;
+                        }
                     }
-                    i = j;
-                    continue;
                 }
             }
         }
-        // 쿼리·폼 본문·로그·공백 뒤 `OC=`/`oc=` 대소문자 무시 마스킹 (#540)
+        // 쿼리·폼 본문·환경변수·로그의 `OC=`/`LAW_OC=`/`KLAW_OC=` 대소문자 무시 마스킹 (#540, #631)
         let at_boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-        if at_boundary
-            && i + 3 <= bytes.len()
-            && bytes[i].eq_ignore_ascii_case(&b'o')
-            && bytes[i + 1].eq_ignore_ascii_case(&b'c')
-            && bytes[i + 2] == b'='
-        {
-            out.push_str(&input[i..i + 3]);
-            out.push_str("[REDACTED]");
-            i += 3;
-            while i < bytes.len()
-                && !matches!(
-                    bytes[i],
-                    b'&' | b'#' | b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b',' | b'}' | b']' | b')' | b';' | b'<' | b'>'
-                )
-            {
-                i += 1;
+        if at_boundary {
+            if let Some(klen) = match_oc_key_len(bytes, i) {
+                let eq_pos = i + klen;
+                if eq_pos < bytes.len() && bytes[eq_pos] == b'=' {
+                    out.push_str(&input[i..eq_pos + 1]);
+                    i = eq_pos + 1;
+                    if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                        let quote = bytes[i];
+                        out.push(quote as char);
+                        out.push_str("[REDACTED]");
+                        i += 1;
+                        while i < bytes.len() && bytes[i] != quote {
+                            if quote == b'"' && bytes[i] == b'\\' && i + 1 < bytes.len() {
+                                i += 2;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        if i < bytes.len() && bytes[i] == quote {
+                            out.push(quote as char);
+                            i += 1;
+                        }
+                    } else {
+                        out.push_str("[REDACTED]");
+                        while i < bytes.len()
+                            && !matches!(
+                                bytes[i],
+                                b'&' | b'#' | b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b',' | b'}' | b']' | b')' | b';' | b'<' | b'>'
+                            )
+                        {
+                            i += 1;
+                        }
+                    }
+                    continue;
+                }
             }
-            continue;
         }
         let ch = input[i..].chars().next().unwrap();
         out.push(ch);
@@ -838,22 +873,41 @@ pub fn url_encode_query_component(s: &str) -> String {
     out
 }
 
-/// 같은 워크플로·같은 브랜치에서 실패 실행보다 뒤(`(created_at, id)`가 더 큰)에 `success` 실행이 있으면 해소로 본다.
+/// 재실행(`run_attempt > 1`)은 최초 생성 시각(`created_at`)이 과거에 고정되므로
+/// `updated_at`을 기준 시각으로 쓰고, 1차 실행은 `created_at`을 쓴다 (#630).
+fn effective_run_time(run: &ActionRun) -> i64 {
+    if run.run_attempt > 1 {
+        run.updated_at.or(run.created_at).unwrap_or(0)
+    } else {
+        run.created_at.or(run.updated_at).unwrap_or(0)
+    }
+}
+
+/// 같은 워크플로·같은 브랜치에서 실패 실행보다 뒤에 `success` 실행이 있으면 해소로 본다.
+/// 재실행(`run_attempt > 1`)은 `updated_at` 기준으로 비교해 이전 성공에 가려지지 않게 한다 (#630).
 pub fn is_superseded_by_success(failed: &ActionRun, completed: &[ActionRun]) -> bool {
     if failed.head_branch.is_empty() {
         return false;
     }
-    let fail_key = (failed.created_at.unwrap_or(0), failed.id);
+    let fail_ts = effective_run_time(failed);
     completed.iter().any(|c| {
         let same_wf = if failed.workflow_id != 0 {
             c.workflow_id == failed.workflow_id
         } else {
             c.workflow_id == 0 && c.name == failed.name
         };
-        same_wf
-            && c.head_branch == failed.head_branch
-            && c.conclusion == "success"
-            && (c.created_at.unwrap_or(0), c.id) > fail_key
+        if !same_wf || c.head_branch != failed.head_branch || c.conclusion != "success" {
+            return false;
+        }
+        if c.id == failed.id {
+            return c.run_attempt > failed.run_attempt;
+        }
+        let c_ts = effective_run_time(c);
+        if failed.run_attempt > 1 || c.run_attempt > 1 {
+            c_ts > fail_ts
+        } else {
+            (c_ts, c.id) > (fail_ts, failed.id)
+        }
     })
 }
 
@@ -881,7 +935,11 @@ where
     F: FnMut(&ActionRun) -> bool,
 {
     candidates.sort_by(|a, b| {
-        (b.created_at.unwrap_or(0), b.id).cmp(&(a.created_at.unwrap_or(0), a.id))
+        (effective_run_time(b), b.id, b.run_attempt).cmp(&(
+            effective_run_time(a),
+            a.id,
+            a.run_attempt,
+        ))
     });
     let mut out = Vec::new();
     let mut seen_wf_branch: BTreeSet<(u64, String, String)> = BTreeSet::new();
@@ -917,7 +975,7 @@ pub struct ActionsTracker {
     failed_logs: BTreeMap<u64, Vec<String>>,
     failed_log_retries: BTreeMap<u64, u8>,
     completed_run_jobs: BTreeMap<(u64, u64), Vec<ActionJob>>,
-    resolved_failed_runs: BTreeSet<u64>,
+    resolved_failed_runs: BTreeSet<(u64, u64)>,
 }
 
 impl ActionsTracker {
@@ -1037,7 +1095,8 @@ impl ActionsTracker {
                     cutoff,
                     MAX_FAILED_RUNS,
                     |run| {
-                        if self.resolved_failed_runs.contains(&run.id) {
+                        let run_key = (run.id, run.run_attempt);
+                        if self.resolved_failed_runs.contains(&run_key) {
                             return true;
                         }
                         if run.workflow_id == 0 || run.head_branch.is_empty() {
@@ -1057,7 +1116,7 @@ impl ActionsTracker {
                             .map(|succ| is_superseded_by_success(run, succ))
                             .unwrap_or(false);
                         if resolved {
-                            self.resolved_failed_runs.insert(run.id);
+                            self.resolved_failed_runs.insert(run_key);
                             trim_set_oldest(
                                 &mut self.resolved_failed_runs,
                                 MAX_RESOLVED_CACHE_ENTRIES,
@@ -1159,10 +1218,17 @@ mod tests {
             redact_sensitive_log_line(&sample_secret),
             "err at <workspace> and ?OC=[REDACTED] token [REDACTED_GH_TOKEN]"
         );
-        // 대소문자 무시·경계 기반·JSON 필드 OC 마스킹 (#540)
+        // 대소문자 무시·경계 기반·JSON 필드 OC 마스킹 (#540, #631)
         assert_eq!(
             mask_query_oc("?oc=sec1&OC=sec2 OC=sec3 doc=keep {\"oc\": \"sec4\"}"),
             "?oc=[REDACTED]&OC=[REDACTED] OC=[REDACTED] doc=keep {\"oc\": \"[REDACTED]\"}"
+        );
+        // 환경변수 형태 KLAW_OC / LAW_OC (따옴표 포함) 및 JSON 키 마스킹 (#631)
+        assert_eq!(
+            mask_query_oc(
+                "KLAW_OC=secret1 LAW_OC=secret2 klaw_oc=\"sec 3\" law_oc='sec4' mylaw_oc=keep {\"KLAW_OC\": \"sec5\", \"LAW_OC\": \"sec6\"}"
+            ),
+            "KLAW_OC=[REDACTED] LAW_OC=[REDACTED] klaw_oc=\"[REDACTED]\" law_oc='[REDACTED]' mylaw_oc=keep {\"KLAW_OC\": \"[REDACTED]\", \"LAW_OC\": \"[REDACTED]\"}"
         );
         // UTF-16 서러게이트 페어 디코딩 (#540)
         assert_eq!(
@@ -1346,6 +1412,44 @@ mod tests {
         let slow_old_fail = make_run(200, 448226337, "guide-pdf", "dev/a", "failure", 1000, 2000);
         let fast_new_ok = make_run(205, 448226337, "guide-pdf", "dev/a", "success", 1100, 1500);
         assert!(is_superseded_by_success(&slow_old_fail, &[fast_new_ok]));
+
+        // 재실행(attempt 2) 실패는 created_at이 과거여도 updated_at이 더 늦으므로 이전 성공에 가려지지 않는다 (#630)
+        let mut rerun_fail = make_run(100, 448226337, "check", "develop", "failure", 1000, 3000);
+        rerun_fail.run_attempt = 2;
+        let earlier_ok = make_run(105, 448226337, "check", "develop", "success", 2000, 2100);
+        assert!(!is_superseded_by_success(&rerun_fail, &[earlier_ok.clone()]));
+
+        // 재실행 실패 이후에 새로 실행되어 성공한 건이라면 해소된다 (#630)
+        let later_ok = make_run(110, 448226337, "check", "develop", "success", 3100, 3200);
+        assert!(is_superseded_by_success(&rerun_fail, &[earlier_ok, later_ok]));
+
+        // 같은 run ID의 더 큰 attempt 성공만 해소로 인정한다
+        let mut same_id_attempt3_ok = make_run(100, 448226337, "check", "develop", "success", 1000, 3500);
+        same_id_attempt3_ok.run_attempt = 3;
+        assert!(is_superseded_by_success(&rerun_fail, &[same_id_attempt3_ok]));
+    }
+
+    #[test]
+    fn test_resolved_cache_separates_run_attempts() {
+        let mut tracker = ActionsTracker::new("o/r".into(), "gh".into(), 24);
+        tracker.resolved_failed_runs.insert((100, 1));
+        assert!(tracker.resolved_failed_runs.contains(&(100, 1)));
+        assert!(!tracker.resolved_failed_runs.contains(&(100, 2)));
+
+        // 동일 워크플로·브랜치에서 재실행 attempt 2 실패가 구 실패보다 최신으로 우선 보존된다 (#630)
+        let old_fail = make_run(105, 1, "check", "develop", "failure", 2000, 2050);
+        let mut rerun_fail = make_run(100, 1, "check", "develop", "failure", 1000, 3000);
+        rerun_fail.run_attempt = 2;
+        let got = filter_unresolved_failures(
+            vec![old_fail, rerun_fail],
+            &BTreeSet::new(),
+            500,
+            MAX_FAILED_RUNS,
+            |r| tracker.resolved_failed_runs.contains(&(r.id, r.run_attempt)),
+        );
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id, 100);
+        assert_eq!(got[0].run_attempt, 2);
     }
 
     #[test]
