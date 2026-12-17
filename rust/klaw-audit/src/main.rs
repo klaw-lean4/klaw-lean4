@@ -780,19 +780,23 @@ struct JsonlIds {
 }
 
 /// JSON 문자열 하나를 읽어 이스케이프를 푼 값을 돌려준다. `i`는 여는 따옴표 위치.
-fn read_json_string(b: &[u8], i: &mut usize) -> Option<String> {
+fn read_json_string(s: &str, i: &mut usize) -> Option<String> {
+    let b = s.as_bytes();
     if b.get(*i) != Some(&b'"') {
         return None;
     }
     *i += 1;
     let mut out = String::new();
+    let mut seg_start = *i;
     while *i < b.len() {
         match b[*i] {
             b'"' => {
+                out.push_str(&s[seg_start..*i]);
                 *i += 1;
                 return Some(out);
             }
             b'\\' => {
+                out.push_str(&s[seg_start..*i]);
                 *i += 1;
                 let e = *b.get(*i)?;
                 *i += 1;
@@ -820,23 +824,27 @@ fn read_json_string(b: &[u8], i: &mut usize) -> Option<String> {
                             if b.get(*i) == Some(&b'\\') && b.get(*i + 1) == Some(&b'u') {
                                 *i += 2;
                                 let lo = hex(b, i)?;
-                                let c = 0x10000 + ((hi - 0xD800) << 10) + lo.wrapping_sub(0xDC00);
+                                if !(0xDC00..0xE000).contains(&lo) {
+                                    return None;
+                                }
+                                let c = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
                                 out.push(char::from_u32(c)?);
                             } else {
                                 return None;
                             }
+                        } else if (0xDC00..0xE000).contains(&hi) {
+                            return None;
                         } else {
                             out.push(char::from_u32(hi)?);
                         }
                     }
                     _ => return None,
                 }
+                seg_start = *i;
             }
             _ => {
-                let rest = std::str::from_utf8(&b[*i..]).ok()?;
-                let c = rest.chars().next()?;
-                out.push(c);
-                *i += c.len_utf8();
+                // `"`와 `\`는 ASCII라 멀티바이트 UTF-8 내부에 나타나지 않으므로 경계가 유지된다.
+                *i += 1;
             }
         }
     }
@@ -863,7 +871,7 @@ fn record_id(line: &str) -> Option<String> {
         if b.get(i) == Some(&b'}') {
             break;
         }
-        let key = read_json_string(b, &mut i)?;
+        let key = read_json_string(line, &mut i)?;
         skip_ws(&mut i);
         if b.get(i) != Some(&b':') {
             return None;
@@ -871,7 +879,7 @@ fn record_id(line: &str) -> Option<String> {
         i += 1;
         skip_ws(&mut i);
         if (key == "serial" || key == "id") && b.get(i) == Some(&b'"') {
-            let v = read_json_string(b, &mut i)?;
+            let v = read_json_string(line, &mut i)?;
             if key == "serial" {
                 serial = Some(v);
             } else {
@@ -884,7 +892,7 @@ fn record_id(line: &str) -> Option<String> {
                 match b.get(i) {
                     None => return None,
                     Some(b'"') => {
-                        read_json_string(b, &mut i)?;
+                        read_json_string(line, &mut i)?;
                     }
                     Some(b'{') | Some(b'[') => {
                         depth += 1;
@@ -1222,16 +1230,24 @@ fn run_snapshot_audit(
     let mut structural_errors: Vec<String> = Vec::new();
     let mut seen_canonical: BTreeMap<PathBuf, String> = BTreeMap::new();
     let rd = std::fs::read_dir(snapshot).map_err(|e| (2, format!("{e}")))?;
+    let mut root_entries = Vec::new();
     for ent_res in rd {
         let e = ent_res.map_err(|er| (2, format!("{er}")))?;
         let os_name = e.file_name();
+        let p = e.path();
+        let ft = e.file_type();
+        let is_symlink = ft.as_ref().map(|f| f.is_symlink()).unwrap_or(false);
+        root_entries.push((is_symlink, os_name, p, ft));
+    }
+    // 실제 디렉터리가 심볼릭 링크보다 먼저 처리되고, 같은 종류 안에서는 이름순으로 결정적이어야 한다.
+    root_entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.as_bytes().cmp(b.1.as_bytes())));
+    for (_, os_name, p, ft_res) in root_entries {
         let Some(name_str) = os_name.to_str() else {
             return Err((
                 2,
-                format!("UTF-8 이 아닌 카테고리명: {}", e.path().display()),
+                format!("UTF-8 이 아닌 카테고리명: {}", p.display()),
             ));
         };
-        let p = e.path();
         if absolute_normalized(&p) == out_abs {
             continue; // 스냅샷 안 출력 디렉터리는 카테고리가 아니다
         }
@@ -1239,7 +1255,7 @@ fn run_snapshot_audit(
             structural_errors.push(format!("숨김 항목이 스냅샷 루트에 있음: {name_str}"));
             continue;
         }
-        match e.file_type() {
+        match ft_res {
             Ok(ft) if ft.is_symlink() && std::fs::metadata(&p).is_err() => {
                 structural_errors.push(format!("깨진 카테고리 심볼릭 링크: {name_str}"));
                 continue;
@@ -2031,11 +2047,14 @@ mod tests {
         std::fs::create_dir_all(snap.join(".hidden")).unwrap();
         assert_eq!(run_snapshot_audit(&snap, &out_dir, 1, &[], 64), Ok(1));
 
-        // 같은 디렉터리를 가리키는 카테고리 링크는 이중 계수하지 않음(구조 오류로 드러남)
+        // 같은 디렉터리를 가리키는 카테고리 링크는 이중 계수하지 않고, 이름순과 무관하게 실제 디렉터리를 유지함
         let snap = base.join("dup_cat");
         mk(&snap, "law", "{\"serial\":\"1\"}\n", &["1.xml"]);
-        symlink(snap.join("law"), snap.join("law2")).unwrap();
+        symlink(snap.join("law"), snap.join("a_law_alias")).unwrap();
         assert_eq!(run_snapshot_audit(&snap, &out_dir, 1, &[], 64), Ok(1));
+        let dup_text = std::fs::read_to_string(out_dir.join("source_audit.json")).unwrap();
+        assert!(dup_text.contains("\"law\":"), "{dup_text}");
+        assert!(!dup_text.contains("\"a_law_alias\":"), "{dup_text}");
 
         // FIFO인 .xml은 멈추지 않고 구조 오류
         let snap = base.join("fifo");
@@ -2107,5 +2126,17 @@ mod tests {
         assert!(text.contains("body/sub/"), "{text}");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn record_id_handles_multibyte_strings_and_surrogate_bounds() {
+        let long_title = "법령본문".repeat(4000);
+        let line = format!(r#"{{"title":"{long_title}","serial":"한글-\ud83d\ude00-01"}}"#);
+        assert_eq!(record_id(&line).as_deref(), Some("한글-😀-01"));
+
+        let bad_low = r#"{"serial":"\ud800\u0041"}"#;
+        assert_eq!(record_id(bad_low), None);
+        let lone_low = r#"{"serial":"\udc00"}"#;
+        assert_eq!(record_id(lone_low), None);
     }
 }
