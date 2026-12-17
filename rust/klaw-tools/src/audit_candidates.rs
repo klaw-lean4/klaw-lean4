@@ -364,7 +364,8 @@ fn find_article<'a>(law: &'a Law, code: i64) -> Option<&'a Art> {
 fn label_rx() -> &'static Regex {
     static ART_RX: OnceLock<Regex> = OnceLock::new();
     ART_RX.get_or_init(|| {
-        Regex::new(r"제?\s*(\d+)조(?:\s*의\s*(\d+))?(?:\s*제\s*(\d+)항)?(?:\s*제\s*(\d+)호)?").unwrap()
+        Regex::new(r"제?\s*(\d+)조(?:\s*의\s*(\d+))?(?:\s*제\s*(\d+)항)?(?:\s*제\s*(\d+)호(?:\s*의\s*(\d+))?)?")
+            .unwrap()
     })
 }
 
@@ -381,7 +382,17 @@ fn scope_texts(law: &Law, label: &str) -> Vec<(&'static str, String)> {
     let n: i64 = c[1].parse().unwrap_or(0);
     let b: i64 = c.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
     let para: Option<i64> = c.get(3).and_then(|m| m.as_str().parse().ok());
-    let item: Option<i64> = c.get(4).and_then(|m| m.as_str().parse().ok());
+    // 호 번호는 조문 코드처럼 본번호*1000+가지번호로 인코딩돼 있다(제1호 = 1000, 제1호의2 = 1002).
+    let item: Option<i64> = c
+        .get(4)
+        .and_then(|m| m.as_str().parse::<i64>().ok())
+        .and_then(|ino| {
+            let branch: i64 = match c.get(5) {
+                Some(m) => m.as_str().parse().ok()?,
+                None => 0,
+            };
+            ino.checked_mul(1000).and_then(|v| v.checked_add(branch))
+        });
     let code = n * 1000 + b;
     let Some(a) = find_article(law, code) else {
         return Vec::new();
@@ -407,20 +418,19 @@ fn scope_texts(law: &Law, label: &str) -> Vec<(&'static str, String)> {
         }
         mnorm(&s)
     };
-    // 호 번호는 조문 코드처럼 본번호*1000+가지번호로 인코딩돼 있다(제1호 = 1000).
-    let item_matches = |i: &klaw_xml::Item, ino: i64| int_to_i64(&i.no) == ino * 1000;
+    let item_matches = |i: &klaw_xml::Item, code: i64| int_to_i64(&i.no) == code;
     if let Some(pno) = para {
         if let Some(p) = a.paras.iter().find(|p| int_to_i64(&p.no) == pno) {
             out.push(("para", para_text(p)));
-            if let Some(ino) = item {
-                if let Some(it) = p.items.iter().find(|i| item_matches(i, ino)) {
+            if let Some(code) = item {
+                if let Some(it) = p.items.iter().find(|i| item_matches(i, code)) {
                     out.push(("item", item_text(it)));
                 }
             }
         }
-    } else if let Some(ino) = item {
+    } else if let Some(code) = item {
         for p in &a.paras {
-            if let Some(it) = p.items.iter().find(|i| item_matches(i, ino)) {
+            if let Some(it) = p.items.iter().find(|i| item_matches(i, code)) {
                 out.push(("item", item_text(it)));
                 break;
             }
@@ -1053,6 +1063,27 @@ mod tests {
         assert_eq!(v["scope"], "item", "{v}");
         let para = json!({"law_name": "시험법", "art": "제2조 제1항", "text": "신청의 절차는 대통령령으로 정하는 바에 따른다"});
         let v = verify_side(&cat, &mut cache, &para);
+        assert_eq!(v["status"], "exact", "{v}");
+        assert_eq!(v["scope"], "para", "{v}");
+        // 가지호 라벨은 본호가 아니라 가지호 자체와 대조해야 한다.
+        let body = LAW_A.replace(
+            "</호></항>",
+            "</호><호><호번호>1의2.</호번호><호내용>1의2. 가지호에만 있는 신청 자격</호내용></호></항>",
+        );
+        let (_, cat) = catalog_with("scopebranch", &[("000001", "1", "시험법")], &body);
+        let mut cache = HashMap::new();
+        let branch = json!({"law_name": "시험법", "art": "제2조 제2항 제1호의2", "text": "가지호에만 있는 신청 자격"});
+        let v = verify_side(&cat, &mut cache, &branch);
+        assert_eq!(v["status"], "exact", "{v}");
+        assert_eq!(v["scope"], "item", "{v}");
+        // 가지호 문장을 본호 라벨로 대조하면 호 범위가 아니라 항 범위로 보고돼야 한다.
+        let main = json!({"law_name": "시험법", "art": "제2조 제2항 제1호", "text": "가지호에만 있는 신청 자격"});
+        let v = verify_side(&cat, &mut cache, &main);
+        assert_eq!(v["status"], "exact", "{v}");
+        assert_eq!(v["scope"], "para", "{v}");
+        // 본호 문장을 가지호 라벨로 대조해도 마찬가지다.
+        let crossed = json!({"law_name": "시험법", "art": "제2조 제2항 제1호의2", "text": "다른 법령에 따라 허가를 받은 자"});
+        let v = verify_side(&cat, &mut cache, &crossed);
         assert_eq!(v["status"], "exact", "{v}");
         assert_eq!(v["scope"], "para", "{v}");
     }
