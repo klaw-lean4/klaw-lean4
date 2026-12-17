@@ -374,14 +374,28 @@ fn run_penalty(briefs: &[LawBrief], sem_dir: &Path, window: usize, rows_out: Opt
     }
     // 교체 도중 실패하면 이미 바꾼 산출물을 옛 내용으로 되돌리고 남은 임시 파일을 지운다:
     // 새 rows·옛 stats 조합과 임시 파일 잔류가 조용히 남지 않게 한다 (#760 리뷰).
-    let olds: Vec<Result<Option<Vec<u8>>, String>> = tmps
-        .iter()
-        .map(|(_, p)| match std::fs::read(p) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("{p} 옛 내용 읽기 실패: {e}")),
-        })
-        .collect();
+    // 옛 내용을 읽지 못하면 되돌릴 수 없는 덮어쓰기가 되므로 교체 전에 중단한다 (#760 리뷰).
+    let mut olds: Vec<Option<Vec<u8>>> = Vec::with_capacity(tmps.len());
+    for (_, p) in &tmps {
+        match std::fs::read(p) {
+            Ok(bytes) => olds.push(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => olds.push(None),
+            Err(e) => {
+                let mut notes: Vec<String> = vec![];
+                for (tmp, _) in &tmps {
+                    if let Err(e2) = std::fs::remove_file(tmp) {
+                        if e2.kind() != std::io::ErrorKind::NotFound {
+                            notes.push(format!("임시 파일 {} 삭제 실패: {e2}", tmp.display()));
+                        }
+                    }
+                }
+                if notes.is_empty() {
+                    return Err(format!("{p} 옛 내용 읽기 실패: {e}"));
+                }
+                return Err(format!("{p} 옛 내용 읽기 실패: {e}; {}", notes.join("; ")));
+            }
+        }
+    }
     for (i, (tmp, p)) in tmps.iter().enumerate() {
         if let Err(e) = std::fs::rename(tmp, p) {
             let mut notes: Vec<String> = vec![];
@@ -394,12 +408,8 @@ fn run_penalty(briefs: &[LawBrief], sem_dir: &Path, window: usize, rows_out: Opt
             }
             for ((_, p2), old) in tmps[..i].iter().zip(&olds[..i]).rev() {
                 let restored = match old {
-                    Ok(Some(bytes)) => std::fs::write(p2, bytes),
-                    Ok(None) => std::fs::remove_file(p2),
-                    Err(msg) => {
-                        notes.push(format!("{msg} (롤백 불가)"));
-                        continue;
-                    }
+                    Some(bytes) => std::fs::write(p2, bytes),
+                    None => std::fs::remove_file(p2),
                 };
                 if let Err(e2) = restored {
                     notes.push(format!("{p2} 롤백 실패: {e2}"));
