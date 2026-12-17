@@ -177,17 +177,13 @@ pub fn delegation_chains_with_report<I: IntoIterator<Item = (Option<String>, Opt
         chain.reverse();
         out.insert(v.clone(), Value::Array(chain));
     }
-    // 뿌리에서 닿지 않는 법령도 자기 이름 한 칸짜리 사슬로 남긴다(호출부가 누락과 구분할 수 있게, #760).
+    // 뿌리에서 닿지 않는 법령은 빈 사슬(`[]`)로 남긴다: 열쇠가 없으면 "그런 법령이 없음"과 구분되지 않는다.
+    // 이름을 넣지 않는 이유는 소비자(`klaw-rec law_ctx`)가 사슬의 존재로 `rooted` 를 세우기 때문이다(#760).
     for (id, _) in lv.iter() {
         if *id == root_s.as_str() || out.contains_key(*id) {
             continue;
         }
-        let name = match names.get(id) {
-            Some(Some(n)) => Value::String((*n).to_string()),
-            Some(None) => Value::Null,
-            None => Value::String((*id).to_string()),
-        };
-        out.insert((*id).to_string(), Value::Array(vec![name]));
+        out.insert((*id).to_string(), Value::Array(vec![]));
     }
     (out, report)
 }
@@ -293,11 +289,13 @@ mod tests {
     }
 
     /// #760: 도달할 수 없는 하위 법령은 결과에 아예 없어 호출부가 구분할 수 없었다.
+    /// 빈 사슬로 남기고, 소비자가 `rooted` 로 세우지 않도록 이름은 넣지 않는다.
     #[test]
-    fn issue_760_unreachable_law_still_reported() {
+    fn issue_760_unreachable_law_still_present_with_empty_chain() {
         let laws = vec![brief("L1", "테스트법", "법률"), brief("O9", "고아 조례", "조례")];
         let chains = delegation_chains(&laws, Vec::new());
-        assert_eq!(chains.get("O9"), Some(&serde_json::json!(["고아 조례"])), "도달 불가 법령 누락: {chains:?}");
+        assert_eq!(chains.get("O9"), Some(&serde_json::json!([])), "도달 불가 법령 누락: {chains:?}");
+        assert_eq!(chains.get("L1"), Some(&serde_json::json!(["테스트법"])));
     }
 
     /// #760: 모르는 src/dst 간선은 수준 비교를 통과하지 못해 보고 없이 사라졌다.
