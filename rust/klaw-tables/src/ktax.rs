@@ -572,7 +572,7 @@ pub fn check(rows: &[Row], step: bool) -> Vec<Fault> {
             });
             continue;
         }
-        if step {
+        if step || a.rate.is_some() || c.rate.is_some() {
             continue;
         }
         let b = &c.rg.lo;
@@ -886,7 +886,7 @@ pub fn read_items(items: &[Item]) -> Result<Option<(Vec<Row>, Vec<Failed>, bool)
         });
     }
     let only_step = kinds.iter().all(|&k| k == "const" || k == "rate" || k == "opaque");
-    if failed.is_empty() && (kinds.contains("rate") || kinds.contains("opaque")) && !only_step {
+    if (kinds.contains("rate") || kinds.contains("opaque")) && !only_step {
         failed.push(Failed { row: -1, reason: "mixedRate".into(), text: String::new() });
     }
     if rows.len() > 1 {
@@ -1184,6 +1184,34 @@ mod tests {
         assert_eq!(
             parse_formula("과세표준의 천분의 5", "세율", &BigInt::zero()).unwrap(),
             Ok((BigInt::zero(), BigInt::zero(), BigInt::from(1), BigInt::from(200)))
+        );
+    }
+
+    #[test]
+    fn partial_failed_table_still_sets_mixed_rate_and_avoids_false_bracket_jump_708() {
+        let items = vec![
+            Item { no: 1, text: "1. 과세표준이 1,000만원 이하인 경우: 100분의 10".into(), subs: vec![] },
+            Item {
+                no: 2,
+                text: "2. 과세표준이 1,000만원 초과 2,000만원 이하인 경우: 과세표준에 100분의 20을 곱한 금액에 50만원을 더한 금액".into(),
+                subs: vec![],
+            },
+            Item {
+                no: 3,
+                text: "3. 과세표준이 2,000만원 초과 3,000만원 이하인 경우: 다만, 100분의 30으로 한다".into(),
+                subs: vec![],
+            },
+        ];
+        let (rows, failed, step) = read_items(&items).unwrap().expect("table items");
+        assert!(!step);
+        assert_eq!(rows.len(), 2);
+        assert!(
+            failed.iter().any(|f| f.row == -1 && f.reason == "mixedRate"),
+            "부분 실패 표에서도 비율 행과 선형 행이 섞이면 mixedRate 가드가 서야 함: {failed:?}"
+        );
+        assert!(
+            check(&rows, step).is_empty(),
+            "비율 자리표시자 행에 대해 거짓 bracketJump가 방출되면 안 됨"
         );
     }
 }

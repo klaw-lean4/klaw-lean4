@@ -183,11 +183,23 @@ fn parse_amendments_detailed(text: &str) -> Result<Detail, ValueError> {
     let r = rxs();
     let (mut ops, mut unparsed, mut spans) = (Vec::new(), Vec::new(), Vec::new());
     let mut previous: Option<Pos> = None;
+    let mut pending_verbless: Vec<(usize, usize, Pos, Vec<(String, String)>)> = Vec::new();
     let mut cursor = 0usize;
     while let Some(m) = r.op.captures_at(text, cursor) {
         let m0 = m.get(0).unwrap();
+        if !pending_verbless.is_empty() && !text[cursor..m0.start()].trim().is_empty() {
+            for (p_start, p_end, _, _) in pending_verbless.drain(..) {
+                unparsed.push((p_start, "missing_verb"));
+                spans.push((p_start, p_end));
+            }
+        }
         let part = m.name("part").map_or("", |x| x.as_str());
-        let Some(position) = location(&m["loc"], part, previous.as_ref())? else {
+        let ctx_pos = pending_verbless.last().map(|x| &x.2).or(previous.as_ref());
+        let Some(position) = location(&m["loc"], part, ctx_pos)? else {
+            for (p_start, p_end, _, _) in pending_verbless.drain(..) {
+                unparsed.push((p_start, "missing_verb"));
+                spans.push((p_start, p_end));
+            }
             unparsed.push((m0.start(), "missing_context"));
             cursor = m0.end();
             continue;
@@ -223,8 +235,29 @@ fn parse_amendments_detailed(text: &str) -> Result<Detail, ValueError> {
             }
 
             if !saw_verb {
-                cursor = m0.end();
+                let continues_to_next_replace = need_comma_next
+                    && r.op.captures_at(text, chain_end).is_some_and(|nm| {
+                        let nm0 = nm.get(0).unwrap();
+                        nm.name("old").is_some() && text[chain_end..nm0.start()].trim().is_empty()
+                    });
+                if continues_to_next_replace {
+                    pending_verbless.push((m0.start(), chain_end, position, batch));
+                } else {
+                    for (p_start, p_end, _, _) in pending_verbless.drain(..) {
+                        unparsed.push((p_start, "missing_verb"));
+                        spans.push((p_start, p_end));
+                    }
+                    unparsed.push((m0.start(), "missing_verb"));
+                    spans.push((m0.start(), chain_end));
+                }
+                cursor = chain_end;
                 continue;
+            }
+            for (p_start, p_end, p_pos, p_batch) in pending_verbless.drain(..) {
+                for (old, new) in p_batch {
+                    ops.push(Op { position: p_pos.clone(), kind: "replace", old, new });
+                }
+                spans.push((p_start, p_end));
             }
             previous = Some(position.clone());
             for (old, new) in batch {
@@ -233,12 +266,20 @@ fn parse_amendments_detailed(text: &str) -> Result<Detail, ValueError> {
             spans.push((m0.start(), chain_end));
             cursor = chain_end;
         } else {
+            for (p_start, p_end, _, _) in pending_verbless.drain(..) {
+                unparsed.push((p_start, "missing_verb"));
+                spans.push((p_start, p_end));
+            }
             previous = Some(position.clone());
             let kind = if m.name("delete").is_some() { "delete" } else { "insert" };
             ops.push(Op { position, kind, old: String::new(), new: String::new() });
             spans.push((m0.start(), m0.end()));
             cursor = m0.end();
         }
+    }
+    for (p_start, p_end, _, _) in pending_verbless.drain(..) {
+        unparsed.push((p_start, "missing_verb"));
+        spans.push((p_start, p_end));
     }
     for m in r.quoted.find_iter(text) {
         if !spans.iter().any(|&(a, b)| a <= m.start() && m.end() <= b) {
@@ -752,6 +793,28 @@ mod tests {
         assert!(d3.unparsed.is_empty());
         assert_eq!(d3.ops[0].position.art, BigInt::from(4000));
         assert_eq!(d3.ops[1].position.art, BigInt::from(5000));
+
+        // 동사 없이 쉼표로 이어진 다중 위치 치환 연쇄도 앞 쌍을 소실하지 않고 모두 수집한다 (#708)
+        let d4 = parse_amendments_detailed(
+            r#"제4조 중 "100만원"을 "200만원"으로, 제5조 중 "300만원"을 "400만원"으로 한다."#,
+        )
+        .unwrap();
+        assert_eq!(d4.ops.len(), 2);
+        assert!(d4.unparsed.is_empty());
+        assert_eq!(d4.ops[0].position.art, BigInt::from(4000));
+        assert_eq!(d4.ops[0].old, "100만원");
+        assert_eq!(d4.ops[0].new, "200만원");
+        assert_eq!(d4.ops[1].position.art, BigInt::from(5000));
+        assert_eq!(d4.ops[1].old, "300만원");
+
+        // 종결 치환 동사 없이 끊긴 불완전 연쇄는 unparsed에 기록해 침묵 소실을 막는다 (#708)
+        let d5 = parse_amendments_detailed(
+            r#"제4조 중 "100만원"을 "200만원"으로, 제5조를 삭제한다."#,
+        )
+        .unwrap();
+        assert_eq!(d5.ops.len(), 1);
+        assert_eq!(d5.ops[0].kind, "delete");
+        assert_eq!(d5.unparsed, vec![(0, "missing_verb")]);
     }
 
     #[test]
