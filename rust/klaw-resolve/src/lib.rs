@@ -475,13 +475,15 @@ fn is_valid_bare_annex_tail(after: &str) -> bool {
             }
         }
     }
-    if trimmed.starts_with('.') {
-        return false;
+    if let Some(after_dot) = trimmed.strip_prefix('.') {
+        if after_dot.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            return false;
+        }
     }
     let Some(c0) = after.chars().next() else {
         return true;
     };
-    if is_space(c0) || matches!(c0, ',' | '·' | 'ㆍ' | ')' | '）' | ']' | '>' | '〉' | '~' | '∼' | '～') {
+    if is_space(c0) || matches!(c0, '.' | ',' | '·' | 'ㆍ' | ')' | '）' | ']' | '>' | '〉' | '~' | '∼' | '～') {
         return true;
     }
     if !is_hangul(c0) {
@@ -4308,6 +4310,12 @@ mod tests {
                         deleted: false,
                         items: vec![],
                     },
+                    Para {
+                        no: PInt::small(7),
+                        text: "그 기준은 별표 1 내지 3. 다만, 별표 1, 2.5는 소수이다.".into(),
+                        deleted: false,
+                        items: vec![],
+                    },
                 ],
                 own_name: None,
             }],
@@ -4352,6 +4360,13 @@ mod tests {
                 Int::Small(1000),
             ],
             "별표 1 내지 3 / 별표 1·2 전개 및 단위/명사 오탐 차단: {p5_annex:?}"
+        );
+
+        let p7_annex: Vec<Int> = annexes.iter().filter(|a| a.para.v == 7).map(|a| a.annex.clone()).collect();
+        assert_eq!(
+            p7_annex,
+            vec![Int::Small(1000), Int::Small(2000), Int::Small(3000), Int::Small(1000)],
+            "문장 끝 마침표 뒤 별표 범위 전개 및 소수점(2.5) 오탐 차단: {p7_annex:?}"
         );
     }
 }

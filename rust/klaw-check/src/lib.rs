@@ -2228,7 +2228,10 @@ fn parse_detc_subunits(seg_ms: &str, init_para: i64, init_item: &Code, require_s
                 }
             }
         }
-        out.push((next_para, next_item.clone(), next_mok));
+        let cand = (next_para, next_item.clone(), next_mok);
+        if out.last() != Some(&cand) {
+            out.push(cand);
+        }
         cur_para = next_para;
         cur_item = next_item;
         cur_mok = next_mok;
@@ -2373,13 +2376,27 @@ fn detc_targets(jumun: &str, ck: &Checker) -> R<Vec<(&'static str, Vec<DetcTarge
                             let phrases = detc_phrases(sent, &sb, &ms, &mb, u0, u1);
                             for (para, item, has_mok) in subs {
                                 last_art_ctx = Some((li, prev_code.clone(), prev_old, para, item.clone()));
+                                let partial = base_partial || has_mok;
+                                if has_mok
+                                    && targets.last().is_some_and(|t: &DetcTarget| {
+                                        t.law_idx == li
+                                            && t.code == *prev_code
+                                            && t.old == prev_old
+                                            && t.para == para
+                                            && t.item == item
+                                            && t.partial == partial
+                                            && t.phrases == phrases
+                                    })
+                                {
+                                    continue;
+                                }
                                 targets.push(DetcTarget {
                                     law_idx: li,
                                     code: prev_code.clone(),
                                     old: prev_old,
                                     para,
                                     item,
-                                    partial: base_partial || has_mok,
+                                    partial,
                                     phrases: phrases.clone(),
                                     unit: unit.clone(),
                                     deadline: deadline.clone(),
@@ -3623,7 +3640,8 @@ mod tests {
             "2. 같은 법률 제3조는 헌법에 위반된다.\n",
             "3. 시험법 제4조제1항제1호 및 제2호는 헌법에 위반된다.\n",
             "4. 시험법 제5조제1항부터 제3항까지는 헌법에 위반된다.\n",
-            "5. 시험법 제6조제1항제1호가목은 헌법에 위반된다."
+            "5. 시험법 제6조제1항제1호가목은 헌법에 위반된다.\n",
+            "6. 시험법 제6조제1항제2호가목 및 나목은 헌법에 위반된다."
         );
         let parsed = detc_targets(jumun, &ck).unwrap();
         let flat: Vec<(Code, i64, Code, bool)> = parsed
@@ -3642,6 +3660,7 @@ mod tests {
                 (Code::S(5000), 2, Code::S(0), false),
                 (Code::S(5000), 3, Code::S(0), false),
                 (Code::S(6000), 1, Code::S(1000), true),
+                (Code::S(6000), 1, Code::S(2000), true),
             ],
             "헌재결정 대상 집합 불일치 (#583): {flat:?}"
         );
