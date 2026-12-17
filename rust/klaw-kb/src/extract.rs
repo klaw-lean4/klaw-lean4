@@ -35,9 +35,14 @@ fn collect_sem_jsonl_files(build_dir: &Path) -> Result<Vec<PathBuf>, String> {
         return Err(format!("빌드 디렉터리가 없습니다: {}", build_dir.display()));
     }
     let mut files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut visited_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     let mut saw_sem_dir = false;
     let mut stack: Vec<(PathBuf, usize, bool)> = vec![(build_dir.to_path_buf(), 0, false)];
     while let Some((dir, depth, in_sem)) = stack.pop() {
+        let dir_canon = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if !visited_dirs.insert(dir_canon) {
+            continue;
+        }
         let here_is_sem = dir
             .file_name()
             .and_then(|s| s.to_str())
@@ -71,14 +76,14 @@ fn collect_sem_jsonl_files(build_dir: &Path) -> Result<Vec<PathBuf>, String> {
                 }
             };
             let p = ent.path();
-            let Ok(ft) = ent.file_type() else {
+            let Ok(meta) = fs::metadata(&p) else {
                 continue;
             };
-            if ft.is_dir() {
+            if meta.is_dir() {
                 if depth < MAX_SCAN_DEPTH {
                     stack.push((p, depth + 1, in_sem));
                 }
-            } else if ft.is_file() && in_sem && has_jsonl_ext(&p) {
+            } else if meta.is_file() && in_sem && has_jsonl_ext(&p) {
                 let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
                 files.insert(canon);
             }

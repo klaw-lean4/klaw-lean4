@@ -78,8 +78,10 @@ fn url_encode_form(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 3);
     for b in s.bytes() {
         match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => {
+                out.push(b as char);
+            }
             b' ' => out.push('+'),
-            b'*' | b'-' | b'.' | b'_' => out.push(b as char),
             _ => {
                 out.push('%');
                 out.push_str(&format!("{b:02X}"));
@@ -135,8 +137,10 @@ pub fn validate_base_url(url: &str) -> Result<(), String> {
         } else {
             host_port.split(':').next().unwrap_or(host_port)
         };
-        let loopback =
-            matches!(host, "localhost" | "127.0.0.1" | "::1") || host.starts_with("127.");
+        let loopback = host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
         if !loopback {
             return Err(format!(
                 "--base-url 의 http:// 는 인증키가 평문으로 나가지 않도록 루프백 호스트에만 허용합니다: {t}"
@@ -430,9 +434,13 @@ fn map_str(map: &BTreeMap<String, String>, keys: &[&str]) -> String {
 
 /// id 문자열의 선행 0 을 지워 같은 id 를 같게 만든다 (`00123` == `123`).
 fn normalize_id(s: &str) -> String {
-    let t = s.trim().trim_start_matches('0');
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let t = trimmed.trim_start_matches('0');
     if t.is_empty() {
-        String::new()
+        "0".to_string()
     } else {
         t.to_string()
     }
@@ -957,7 +965,11 @@ fn parse_xml_records(
                         out.items.push(rec);
                     }
                 } else if let Some(id) = item_depth {
-                    if depth == id + 1 {
+                    // Event::Empty 는 depth 를 올리지 않으므로 항목 직속 자식의 depth 는 id 이다.
+                    // 또한 대응하는 Event::End 가 없으므로 nested_skip 을 설정하지 않는다.
+                    if item_tags.contains(&name.as_str()) {
+                        out.skip("항목 안 중첩 항목");
+                    } else if depth == id {
                         let mut vals = BTreeMap::new();
                         collect_attrs(&e, &mut vals);
                         if let Some(rec) = cur_record.as_mut() {
@@ -965,9 +977,6 @@ fn parse_xml_records(
                                 insert_field(rec, &k, &v);
                             }
                         }
-                    } else if depth > id + 1 && item_tags.contains(&name.as_str()) {
-                        out.skip("항목 안 중첩 항목");
-                        nested_skip = Some(depth);
                     }
                 }
             }
@@ -1077,6 +1086,7 @@ fn parse_xml_records(
             && v != "0"
             && v != "00"
             && vl != "null"
+            && vl != "false"
         {
             return Err(format!("API XML 오류 응답 ({k}): {v}"));
         }
@@ -1715,7 +1725,13 @@ mod tests {
         let enc_upper = url_encode("ab cd/ef");
         let enc_lower = enc_upper.to_ascii_lowercase();
         let enc_form = url_encode_form("ab cd/ef");
-        for v in [enc_upper, enc_lower, enc_form] {
+        assert_eq!(enc_form, "ab+cd%2Fef");
+        for v in [
+            enc_upper,
+            enc_lower,
+            enc_form,
+            "ab+cd%2fef".to_string(),
+        ] {
             assert!(
                 !client.redact(&format!("x={v}")).contains(&v),
                 "인코딩 변형이 남음: {v}"
@@ -1733,6 +1749,9 @@ mod tests {
         assert!(validate_rps(DEFAULT_RPS).is_ok());
         assert!(validate_base_url("https://www.law.go.kr/DRF").is_ok());
         assert!(validate_base_url("http://127.0.0.1:8080/DRF").is_ok());
+        assert!(validate_base_url("http://localhost:8080/DRF").is_ok());
+        assert!(validate_base_url("http://[::1]:8080/DRF").is_ok());
+        assert!(validate_base_url("http://127.evil.com/DRF").is_err());
         assert!(validate_base_url("http://example.com/DRF").is_err());
         assert!(validate_base_url("https://x/DRF?OC=1").is_err());
         assert!(KbClient::new("https://x/DRF", "k".into(), 1e-300, 5).is_err());
@@ -1744,5 +1763,26 @@ mod tests {
         assert_eq!(extract_mst_id("https://x/?mst=123"), "123");
         assert_eq!(extract_mst_id("https://x/?XMST=123"), "");
         assert_eq!(extract_mst_id("https://x/?mst=00123"), "123");
+        assert_eq!(normalize_id("0"), "0");
+        assert_eq!(normalize_id("000"), "0");
+        assert_eq!(normalize_id("   "), "");
+    }
+
+    #[test]
+    fn xml_self_closing_nested_item_does_not_corrupt_outer_item_and_error_false_is_ok() {
+        let xml = r#"<LsTrmSearch>
+            <error>false</error>
+            <검색결과개수>1</검색결과개수>
+            <법령용어>
+                <법령용어명>주식분할</법령용어명>
+                <법령용어/>
+                <비고>유지</비고>
+            </법령용어>
+        </LsTrmSearch>"#;
+        let page = parse_lstrm_ai(xml).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].name, "주식분할");
+        assert_eq!(page.items[0].note, "유지");
+        assert_eq!(page.skipped.get("항목 안 중첩 항목"), Some(&1));
     }
 }

@@ -784,6 +784,20 @@ fn sem_scan_finds_deep_upper_extension_and_counts_symlink_once() {
             out[0].count, 1,
             "같은 파일을 두 경로로 세면 이득이 부풀려짐: {out:?}"
         );
+
+        // 심볼릭 링크만 있는 sem 디렉터리와 순환 링크도 안전하게 처리해야 한다.
+        let ext = root.join("external.jsonl");
+        write_shard(
+            &ext,
+            &[r#"{"ok":false,"text":"문장링크전용","law":"L","art":2,"unit":"item"}"#.to_string()],
+        );
+        let build3 = root.join("build3");
+        std::fs::create_dir_all(build3.join("sem")).unwrap();
+        std::os::unix::fs::symlink(&ext, build3.join("sem/only_link.jsonl")).unwrap();
+        std::os::unix::fs::symlink(&build3, build3.join("sem/cycle")).unwrap();
+        let out3 = extract_failures(&build3).unwrap();
+        assert_eq!(out3.len(), 1, "심볼릭 링크 파일만 있어도 찾아야 함: {out3:?}");
+        assert_eq!(out3[0].text, "문장링크전용");
     }
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -525,7 +525,7 @@ fn cmd_gate(opts: &BTreeMap<String, String>) -> Result<(), String> {
         writeln!(vf, "{line}").map_err(|e| format!("verdict 쓰기 실패: {e}"))?;
         if v.ok {
             accepted += 1;
-            total_gain += v.gain;
+            total_gain = total_gain.saturating_add(v.gain);
         } else if let Some(why) = &v.why {
             *reject_reasons.entry(why.clone()).or_insert(0) += 1;
         }

@@ -611,7 +611,7 @@ pub fn run_gate(
                                         bad_mod = true;
                                         break;
                                     }
-                                    gain += rec.count;
+                                    gain = gain.saturating_add(rec.count);
                                     pick_better_rescued_src(&mut rescued_src, rec);
                                     if examples.len() < 3 && !examples.contains(&rec.text) {
                                         examples.push(rec.text.clone());
@@ -785,7 +785,7 @@ pub fn run_gate(
                                     bad_mod = true;
                                     break;
                                 }
-                                gain += rec.count;
+                                gain = gain.saturating_add(rec.count);
                                 pick_better_rescued_src(&mut rescued_src, rec);
                                 if examples.len() < 3 && !examples.contains(&rec.text) {
                                     examples.push(rec.text.clone());
