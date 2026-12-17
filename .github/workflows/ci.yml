@@ -61,6 +61,8 @@ jobs:
           cargo build --manifest-path ops/server/klaw-queue-rs/Cargo.toml --release -j 2
           cargo test --manifest-path ops/server/klaw-ops-rs/Cargo.toml -j 2
           cargo build --manifest-path ops/server/klaw-ops-rs/Cargo.toml --release -j 2
+      - name: copilot-runner 셸 시험 (가짜 docker·curl)
+        run: bash ops/server/tests/test_copilot_runner.sh
   commit-authors:
     # PR 커밋의 Author·Co-authored-by 에 공용 에이전트 이메일·잘못된 noreply 가 들어가지 않게 막는다 (#319, #366)
     if: github.event_name == 'pull_request'
