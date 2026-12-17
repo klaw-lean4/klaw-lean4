@@ -671,6 +671,12 @@ fn cmd_run(o: Opts) {
     let mut rec_drop: Vec<String> = Vec::new();
     // 추출 오류는 여기서 죽이지 않는다: 아래 법령 오류 집계에 합쳐 보고서·정리·종료 코드 1 로 잇는다 (#816).
     let (ord_out, ord_errs) = write_ord_deleg(&laws_path, &out).unwrap_or_else(|e| die(&e));
+    let mut ord_err_map: IndexMap<String, String> = IndexMap::new();
+    for (lid, e) in ord_errs {
+        ord_err_map
+            .entry(lid)
+            .or_insert_with(|| format!("조례 위임 추출 실패: {e}"));
+    }
     let ord_csv = match o.get("ord-deleg") {
         Some(extra) if !extra.is_empty() => format!("{},{}", ord_out.display(), extra),
         _ => ord_out.display().to_string(),
@@ -700,6 +706,15 @@ fn cmd_run(o: Opts) {
             }
             let lid = klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null));
             all_ids.insert(lid.clone());
+            // 조례 위임 추출이 실패한 법령은 옛 레코드 캐시 히트로 빠지지 않게 재분석·정리 대상으로 둔다 (#816).
+            if ord_err_map.contains_key(&lid) {
+                if idx.map.contains_key(&lid) {
+                    rec_drop.push(lid.clone());
+                }
+                order.push(lid.clone());
+                rec_todo.insert(lid);
+                return true;
+            }
             let vol = sem::volatile(&l);
             let sha = klaw_rec::recpkl::P::from_json(l.get("sha256").unwrap_or(&Value::Null));
             // 문맥 서명을 만들 수 없는 법령은 다시 분석 대상으로 두고, 실제 오류는 아래 worker 가
@@ -771,11 +786,31 @@ fn cmd_run(o: Opts) {
     let mut typing_out: Option<BufWriter<File>> =
         o.get("typing").map(|p| BufWriter::new(File::create(p).unwrap_or_else(|e| die(&format!("{p}: {e}")))));
     let mut batch: Vec<Value> = Vec::with_capacity(batch_capacity(window));
-    let mut flush = |batch: &mut Vec<Value>| {
-        let res: Vec<WorkOut> = batch.par_iter().map(|l| sem::worker(l, &env)).collect();
+    let mut flush = |batch: &mut Vec<Value>, errors: &mut IndexMap<String, String>| {
+        let res: Vec<Option<WorkOut>> = batch
+            .par_iter()
+            .map(|l| {
+                let lid = klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null));
+                if ord_err_map.contains_key(&lid) {
+                    // 추출만 실패하고 문장 분석은 통과하는 법령이 `sem/<id>.jsonl`·`_rec/<id>.pkl` 캐시를 남기거나
+                    // 샤드·typing·통계에 섞이지 않도록 본 처리를 건너뛰고 옛 캐시를 지운다 (#816).
+                    if klaw_sem::check_law_id(&lid).is_ok() {
+                        let _ = std::fs::remove_file(sem_dir.join(format!("{lid}.jsonl")));
+                        let _ = std::fs::remove_file(klaw_rec::recpkl::rec_path(&rec_dir, &lid));
+                    }
+                    None
+                } else {
+                    Some(sem::worker(l, &env))
+                }
+            })
+            .collect();
         for (l, w) in batch.iter().zip(res) {
             n_laws += 1;
             let lid = klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null));
+            let Some(w) = w else {
+                errors.insert(lid.clone(), ord_err_map[&lid].clone());
+                continue;
+            };
             if let Some(e) = w.err {
                 errors.insert(lid, e);
                 continue;
@@ -801,23 +836,28 @@ fn cmd_run(o: Opts) {
         batch.clear();
     };
     let scan = for_each_law(&laws_path, |l| {
-        if !is_ctx(&l) {
+        if is_ctx(&l) {
+            // `--context` 전용 상위 법령도 조례 위임 추출 대상(#534)이므로 추출 실패를 법령 순서대로 남긴다 (#816).
+            let lid = klaw_rec::text::py_str(l.get("id").unwrap_or(&Value::Null));
+            if let Some(msg) = ord_err_map.get(&lid) {
+                if !batch.is_empty() {
+                    flush(&mut batch, &mut errors);
+                }
+                errors.insert(lid, msg.clone());
+            }
+        } else {
             batch.push(l);
             if batch.len() >= window {
-                flush(&mut batch);
+                flush(&mut batch, &mut errors);
             }
         }
         true
     })
     .unwrap_or_else(|e| die(&e));
     scan.warn(&laws_path);
-    flush(&mut batch);
-    drop(flush);
-    // 조례 위임 추출 오류를 법령 오류 집계에 합친다 (#816). 본 처리도 실패한 법령은
-    // 한 건으로만 세고, 추출만 실패한 법령도 오류로 남아 준용·penalty 건너뜀과
-    // 옛 산출물 정리, 보고서 계수, 종료 코드 1 이 함께 적용된다.
-    for (lid, e) in &ord_errs {
-        errors.entry(lid.clone()).or_insert_with(|| format!("조례 위임 추출 실패: {e}"));
+    flush(&mut batch, &mut errors);
+    for (lid, msg) in &ord_err_map {
+        errors.entry(lid.clone()).or_insert_with(|| msg.clone());
     }
     for (_, mut f) in files {
         f.flush().unwrap();
