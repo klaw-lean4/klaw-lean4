@@ -78,3 +78,13 @@ jobs:
         run: |
           cargo test --manifest-path rust/Cargo.toml -p klaw-tools commit_authors -j 2
           cargo run --manifest-path rust/Cargo.toml -p klaw-tools -- commit-authors --range "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+  github-scripts:
+    # .github/scripts 회귀 시험 (#686, #697)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test tests/test_github_scripts.mjs
