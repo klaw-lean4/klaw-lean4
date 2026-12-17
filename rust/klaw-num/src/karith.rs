@@ -51,23 +51,50 @@ fn small(t: &str) -> Result<Frac, ()> {
 }
 
 /// 쉼표는 세 자리 묶음 사이에만 온다(#754). `1,2,3`·`,만`·`1,` 같은 표기는 읽지 않는다.
+///
+/// 검사는 숫자 구간 단위로만 한다(#754 재리뷰). 예전에는 단위까지 붙은 전체
+/// 문자열을 쉼표로 쪼개 `1,000만원`·`1억2,000만원` 같은 정상 금액을 거부했다.
 pub(crate) fn uncomma(s: &str) -> Result<String, ()> {
-    let (int, frac) = match s.find('.') {
-        Some(i) => (&s[..i], &s[i..]),
-        None => (s, ""),
-    };
-    if !int.contains(',') {
-        return Ok(s.to_string());
+    let is_digit = |c: char| klaw_xml::py::decimal_value(c).is_some();
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if is_digit(c) || c == ',' {
+            // 숫자·쉼표 구간 하나를 통째로 검사한다. 구간 뒤의 단위·소수점은
+            // 쉼표 묶음 검사에 끼지 않는다.
+            let start = i;
+            while i < chars.len() && (is_digit(chars[i]) || chars[i] == ',') {
+                i += 1;
+            }
+            let run: String = chars[start..i].iter().collect();
+            if run.contains(',') {
+                let parts: Vec<&str> = run.split(',').collect();
+                let width = |p: &str| p.chars().count();
+                if !(1..=3).contains(&width(parts[0]))
+                    || parts[1..].iter().any(|p| width(p) != 3)
+                {
+                    return Err(());
+                }
+            }
+            out.extend(run.chars().filter(|&c| c != ','));
+            // 소수부에는 쉼표가 올 수 없다. 뒤따르는 쉼표는 다음 구간에서
+            // 빈 첫 묶음으로 걸린다.
+            if i < chars.len() && chars[i] == '.' {
+                out.push('.');
+                i += 1;
+                while i < chars.len() && is_digit(chars[i]) {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(c);
+            i += 1;
+        }
     }
-    let parts: Vec<&str> = int.split(',').collect();
-    let all_digits = |p: &str| !p.is_empty() && p.chars().all(|c| klaw_xml::py::decimal_value(c).is_some());
-    if !(1..=3).contains(&parts[0].chars().count()) || !all_digits(parts[0]) {
-        return Err(());
-    }
-    if parts[1..].iter().any(|p| p.chars().count() != 3 || !all_digits(p)) {
-        return Err(());
-    }
-    Ok(format!("{}{}", parts.concat(), frac))
+    Ok(out)
 }
 
 /// ktax.krw: 한국어 금액 → 원(정수). 정수가 아니거나 읽지 못하면 Err (ValueError)

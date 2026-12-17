@@ -181,11 +181,19 @@ fn main() {
                     }
                 }
             }
-            let mut f = std::io::BufWriter::new(std::fs::File::create(dir.join("caps.jsonl")).unwrap());
+            // caps.jsonl 도 임시 파일에 쓰고 교체한다(#754 재리뷰). 예전에는
+            // File::create 로 바로 열어, 쓰기 도중 실패하면 새 Caps.lean 과
+            // 불완전한 caps.jsonl 이 함께 남았다.
+            let mut caps_text = String::new();
             for p in &pairs {
-                writeln!(f, "{}", p.j.dump()).unwrap();
+                caps_text.push_str(&p.j.dump());
+                caps_text.push('\n');
             }
-            f.flush().unwrap();
+            let caps_path = dir.join("caps.jsonl");
+            kcap::write_if_changed(&caps_path, &caps_text).unwrap_or_else(|e| {
+                eprintln!("{}: {}", caps_path.display(), e);
+                std::process::exit(1);
+            });
             let summary = J::obj(vec![
                 ("pairs", J::i(pairs.len() as i64)),
                 ("violations", J::i(pairs.iter().filter(|p| !p.ok).count() as i64)),

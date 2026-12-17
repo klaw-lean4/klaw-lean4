@@ -114,7 +114,11 @@ impl Frac {
         }
         let mf = m.to_f64().unwrap();
         let v = mf * 2f64.powi(e as i32);
-        assert!(v.is_finite(), "범위 밖의 float");
+        // 가수가 53비트라 e 가 1023 이하라도 곱이 넘칠 수 있다(대략 e>971).
+        // 그 구간도 위와 같이 부호 있는 무한대로 포화한다(#754 재리뷰).
+        if !v.is_finite() {
+            return if neg { f64::NEG_INFINITY } else { f64::INFINITY };
+        }
         if neg {
             -v
         } else {

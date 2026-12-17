@@ -174,7 +174,7 @@ fn issue754_read_laws_rejects_duplicate_ids() {
 /// 2.1 깨진 쉼표·빈 머리 표기는 0 이 아니라 오류다.
 #[test]
 fn issue754_krw_rejects_broken_notation() {
-    for s in ["", " ", ",", ",만", "1,2,3", ",,"] {
+    for s in ["", " ", ",", ",만", "1,2,3", ",,", "12,34만", ",000만", "1,000,00만", "1,"] {
         assert!(karith::krw(s).is_err(), "깨진 금액 표기가 통과함: {s:?}");
     }
     for s in ["1십2십", "십십", "1천1천", "1백1천"] {
@@ -185,6 +185,12 @@ fn issue754_krw_rejects_broken_notation() {
     assert_eq!(karith::krw("만").unwrap(), bi(10_000));
     assert_eq!(karith::krw("12만").unwrap(), bi(120_000));
     assert_eq!(karith::krw("1억2천만").unwrap(), bi(120_000_000));
+    // 쉼표 뒤에 한글 단위가 붙은 정상 금액(#754 재리뷰 차단 2건).
+    assert_eq!(karith::krw("1,000만").unwrap(), bi(10_000_000));
+    assert_eq!(karith::krw("1억 2,000만").unwrap(), bi(120_000_000));
+    assert_eq!(kfine::won("1,000만"), bi(10_000_000));
+    assert_eq!(kfine::amounts("1,000만원 이하의 과태료를 부과한다.")[0].0, bi(10_000_000));
+    assert_eq!(kfine::amounts("1억 2,000만원 이하의 과태료를 부과한다.")[0].0, bi(120_000_000));
 }
 
 /// 2.1 유니코드 10진 숫자(전각)는 그대로 읽는다(회귀 방지).
@@ -684,6 +690,12 @@ fn issue754_frac_float_edges() {
         matches!(r, Err(_)) || r.unwrap().is_infinite(),
         "넘치는 비율이 유한값으로 바뀜"
     );
+    // 지수가 float 범위 안이어도 가수와의 곱이 넘치는 구간(#754 재리뷰 차단 1건).
+    let edge = Frac::new(num_traits::pow(bi(2), 1024usize), bi(1));
+    assert_eq!(edge.to_f64(), f64::INFINITY, "넘치는 비율이 패닉하거나 유한값이 됨");
+    let edge_neg = Frac::new(-num_traits::pow(bi(2), 1024usize), bi(1));
+    assert_eq!(edge_neg.to_f64(), f64::NEG_INFINITY, "음의 넘치는 비율이 패닉하거나 유한값이 됨");
+    assert!(Frac::new(num_traits::pow(bi(2), 1023usize), bi(1)).to_f64().is_finite());
     let r = catch_unwind(AssertUnwindSafe(|| Frac::from_f64(f64::INFINITY)));
     assert!(r.is_err(), "무한대가 거대한 유한 분수로 바뀜");
     let r = catch_unwind(AssertUnwindSafe(|| Frac::from_f64(f64::NAN)));
@@ -770,6 +782,41 @@ fn issue754_write_if_changed_does_not_follow_planted_symlink() {
     kcap::write_if_changed(&target, "새 내용\n").unwrap();
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "원본\n", "심은 링크를 따라 씀");
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "새 내용\n");
+}
+
+/// 6.4 파일 이름 없는 경로는 패닉이 아니라 오류다(#754 재리뷰 비차단 3건).
+#[test]
+fn issue754_write_if_changed_rejects_path_without_file_name() {
+    for p in ["..", "/", ""] {
+        assert!(
+            kcap::write_if_changed(std::path::Path::new(p), "새 내용\n").is_err(),
+            "파일 이름 없는 경로 {p:?} 를 받아들임"
+        );
+    }
+}
+
+/// 6.3 `caps.jsonl` 도 임시 파일 교체로 써서 미리 심은 링크를 따라가지 않는다
+/// (#754 재리뷰 비차단 4건).
+#[test]
+fn issue754_caps_jsonl_write_does_not_follow_planted_symlink() {
+    let d = tmpdir("capslink");
+    write(&d.join("laws.jsonl"), &sample_tax_like_laws());
+    let out = d.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let victim = d.join("victim.txt");
+    write(&victim, "원본\n");
+    std::os::unix::fs::symlink(&victim, out.join("caps.jsonl")).unwrap();
+    let o = run(
+        &["caps", "--laws", d.join("laws.jsonl").to_str().unwrap(), "--out", out.to_str().unwrap(), "--no-lean"],
+        "",
+    );
+    assert_eq!(o.code, Some(0), "{:?}", o.stderr);
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "원본\n", "심은 링크를 따라 씀");
+    assert!(
+        !std::fs::symlink_metadata(out.join("caps.jsonl")).unwrap().file_type().is_symlink(),
+        "caps.jsonl 이 링크로 남음"
+    );
+    assert!(!std::fs::read_to_string(out.join("caps.jsonl")).unwrap().is_empty());
 }
 
 /// 6.3 시험용: 짝이 하나 나오는 최소 법령 묶음

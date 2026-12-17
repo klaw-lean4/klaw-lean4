@@ -1147,6 +1147,10 @@ pub fn lean_text(pairs: &[Pair]) -> Option<String> {
 /// 이제 프로세스·호출마다 다른 이름을 `create_new` 로 열고, 파일을 동기화한 뒤 바꾼다.
 /// 읽기 실패(권한·비UTF-8)는 "내용이 같다"로 접지 않고 오류로 올린다.
 pub fn write_if_changed(path: &std::path::Path, text: &str) -> std::io::Result<bool> {
+    // 파일 이름 없는 경로(`..`·`/`·빈 경로)는 패닉이 아니라 오류로 돌려준다(#754 재리뷰).
+    let file_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "파일 이름이 없는 경로")
+    })?;
     match std::fs::read_to_string(path) {
         Ok(old) => {
             if old == text {
@@ -1163,7 +1167,7 @@ pub fn write_if_changed(path: &std::path::Path, text: &str) -> std::io::Result<b
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = path.with_file_name(format!(
         "{}.tmp.{}.{}",
-        path.file_name().unwrap().to_string_lossy(),
+        file_name.to_string_lossy(),
         std::process::id(),
         n
     ));
