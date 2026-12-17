@@ -1,5 +1,9 @@
 //! 오래된 빌드 출력 폴더를 찾아 보고하거나 지운다 (#150, #434).
 //! Python `ops/server/bin/klaw-janitor`의 삭제 안전 조건을 보존한 무의존성 Rust 구현.
+//!
+//! #735: 심볼릭 링크 별칭으로 쓰이는 폴더, 중첩 저장소·다른 계정 파일이 섞인 폴더를 지우지
+//! 않도록 판정을 고치고, 왜 건너뛰었는지·무엇을 다 적지 못했는지를 보고에 남긴다. 설정이
+//! 비었거나 읽지 못한 루트가 있으면 성공으로 끝나지 않는다.
 
 use klaw_ops::{home_dir, notify_discord, now_unix, read_env_file, GREEN, RED, YELLOW};
 use std::collections::{BTreeMap, BTreeSet};
@@ -65,6 +69,37 @@ fn expand_tilde(raw: &str) -> PathBuf {
         home_dir().join(rest)
     } else {
         PathBuf::from(raw)
+    }
+}
+
+/// 심볼릭 링크 별칭을 실제 경로와 견줄 수 있게 정규화한다(#735).
+///
+/// 경로가 아직 없어도(지워진 파일·아직 쓰이지 않은 하위 경로) 가장 가까운 있는 조상까지를
+/// 실제 경로로 바꾸고 나머지 조각을 붙인다. 그래야 별칭으로 열린 파일도 실제 폴더와 견줄 수 있다.
+fn canonical_or(p: &Path) -> PathBuf {
+    if let Ok(c) = fs::canonicalize(p) {
+        return c;
+    }
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = p.to_path_buf();
+    loop {
+        let Some(name) = cur.file_name().map(|n| n.to_os_string()) else {
+            return p.to_path_buf();
+        };
+        missing.push(name);
+        let Some(parent) = cur.parent().map(Path::to_path_buf) else {
+            return p.to_path_buf();
+        };
+        if let Ok(mut c) = fs::canonicalize(&parent) {
+            for part in missing.iter().rev() {
+                c.push(part);
+            }
+            return c;
+        }
+        if parent == cur {
+            return p.to_path_buf();
+        }
+        cur = parent;
     }
 }
 
@@ -180,8 +215,25 @@ pub fn fnmatch_glob(pat: &str, name: &str) -> bool {
     pi == toks.len()
 }
 
-fn matches_keep(name: &str, keep_patterns: &[String]) -> bool {
-    keep_patterns.iter().any(|pat| fnmatch_glob(pat, name))
+/// `KEEP` 패턴과 후보를 견준다. `/` 가 든 패턴은 이름이 아니라 경로 전체와 견주고,
+/// `~/…` 로 적은 패턴은 홈 경로와 견준다(#735: 경로 패턴이 조용히 무효였던 문제).
+fn matches_keep(path: &Path, name: &str, keep_patterns: &[String]) -> bool {
+    let full = path.to_string_lossy().to_string();
+    let home = home_dir().to_string_lossy().to_string();
+    let tilde_form = if full.starts_with(&home) {
+        full.replacen(&home, "~", 1)
+    } else {
+        full.clone()
+    };
+    keep_patterns.iter().any(|pat| {
+        if pat.contains('/') {
+            fnmatch_glob(pat, &full)
+                || fnmatch_glob(pat, &tilde_form)
+                || pat.trim_end_matches('/') == full
+        } else {
+            fnmatch_glob(pat, name)
+        }
+    })
 }
 
 fn insert_proc_link(out: &mut BTreeSet<PathBuf>, link: PathBuf) {
@@ -193,15 +245,18 @@ fn insert_proc_link(out: &mut BTreeSet<PathBuf>, link: PathBuf) {
             if let Some(stripped) = s.strip_suffix(" (deleted)") {
                 let sp = PathBuf::from(stripped);
                 if sp.is_absolute() {
-                    out.insert(sp);
+                    out.insert(canonical_or(&sp));
                 }
             }
         }
     }
-    out.insert(link);
+    out.insert(canonical_or(&link));
 }
 
 /// 지정한 `uid` 소유 프로세스의 현재 작업 디렉터리(`cwd`)와 열린 파일 기술자(`fd`) 경로 집합을 수집한다.
+///
+/// `uid` 가 0(root)이면 모든 계정의 프로세스를 본다. root 가 아니면 다른 계정의 `/proc/<pid>/fd`
+/// 를 읽을 수 없어 자기 계정 프로세스만 볼 수 있다(알려진 한계, #735).
 pub fn in_use_paths_for_uid(uid: u32) -> BTreeSet<PathBuf> {
     let mut out = BTreeSet::new();
     let proc_root = Path::new("/proc");
@@ -220,7 +275,7 @@ pub fn in_use_paths_for_uid(uid: u32) -> BTreeSet<PathBuf> {
         let Ok(pmeta) = fs::metadata(&pid_dir) else {
             continue;
         };
-        if meta_uid(&pmeta) != uid {
+        if uid != 0 && meta_uid(&pmeta) != uid {
             continue;
         }
         if let Ok(cwd) = fs::read_link(pid_dir.join("cwd")) {
@@ -247,32 +302,68 @@ fn has_git_marker(dir: &Path) -> bool {
     fs::symlink_metadata(dir.join(".git")).is_ok()
 }
 
+/// 사용 중인 경로와 후보를 견준다. 별칭(심볼릭 링크)으로 연 경로도 실제 경로로 바꿔 견준다(#735).
 fn is_dir_in_use(dir: &Path, used: &BTreeSet<PathBuf>) -> bool {
-    let real = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    used.iter().any(|u| u.starts_with(&real) || u.starts_with(dir))
+    let real = canonical_or(dir);
+    used.iter().any(|u| {
+        let uc = canonical_or(u);
+        uc.starts_with(&real) || u.starts_with(&real) || uc.starts_with(dir) || u.starts_with(dir)
+    })
+}
+
+/// 후보를 건너뛰는 이유. `Quiet` 은 흔하고 설명이 필요 없는 경우(파일·최근 변경 등)이고,
+/// `Report` 는 사람이 알아야 하는 안전 조건(중첩 저장소·다른 계정 소유·사용 중·읽지 못함)이다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Skip {
+    Quiet(String),
+    Report(String),
+}
+
+impl Skip {
+    fn reason(&self) -> &str {
+        match self {
+            Skip::Quiet(r) | Skip::Report(r) => r,
+        }
+    }
 }
 
 /// 심볼릭 링크를 따라가지 않고 하위 트리의 최근 변경 여부와 디스크 사용량을 함께 확인한다.
-/// 하위 항목 중 하나라도 `mtime >= cutoff`이거나 읽을 수 없는 항목이 있으면 `None`을 반환한다.
-fn scan_inactive_subtree(dir: &Path, cutoff: f64) -> Option<u64> {
-    let root_meta = fs::symlink_metadata(dir).ok()?;
+/// 하위 항목 중 하나라도 최근 변경·중첩 저장소·다른 계정 소유·읽기 실패면 이유를 돌려준다.
+fn scan_inactive_subtree(dir: &Path, cutoff: f64, expected_uid: u32) -> Result<u64, Skip> {
+    let root_meta =
+        fs::symlink_metadata(dir).map_err(|e| Skip::Quiet(format!("최상위를 읽지 못함: {e}")))?;
     if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
-        return None;
+        return Err(Skip::Quiet("디렉터리가 아님".to_string()));
     }
-    if meta_mtime(&root_meta)? >= cutoff {
-        return None;
+    if meta_mtime(&root_meta).unwrap_or(f64::MAX) >= cutoff {
+        return Err(Skip::Quiet("최근 변경".to_string()));
     }
 
     let mut total_bytes = 0u64;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(cur) = stack.pop() {
-        let rd = fs::read_dir(&cur).ok()?;
+        let rd = fs::read_dir(&cur)
+            .map_err(|e| Skip::Report(format!("읽지 못함: {}: {e}", cur.display())))?;
         for entry_res in rd {
-            let entry = entry_res.ok()?;
+            let entry = entry_res
+                .map_err(|e| Skip::Report(format!("읽지 못함: {}: {e}", cur.display())))?;
             let p = entry.path();
-            let meta = fs::symlink_metadata(&p).ok()?;
-            if meta_mtime(&meta)? >= cutoff {
-                return None;
+            let meta = fs::symlink_metadata(&p)
+                .map_err(|e| Skip::Report(format!("읽지 못함: {}: {e}", p.display())))?;
+            if meta_mtime(&meta).unwrap_or(f64::MAX) >= cutoff {
+                return Err(Skip::Quiet(format!("최근 변경: {}", p.display())));
+            }
+            // 하위 폴더의 저장소도 지우면 안 된다(#735: 최상위 `.git` 만 보던 문제).
+            if entry.file_name() == ".git" {
+                return Err(Skip::Report(format!("중첩 git 저장소: {}", p.display())));
+            }
+            // 다른 계정 파일이 섞인 폴더는 지우지 않는다.
+            if meta_uid(&meta) != expected_uid {
+                return Err(Skip::Report(format!(
+                    "다른 계정({}) 소유 항목: {}",
+                    meta_uid(&meta),
+                    p.display()
+                )));
             }
             if meta.file_type().is_symlink() {
                 total_bytes = total_bytes.saturating_add(meta_disk_bytes(&meta));
@@ -283,7 +374,7 @@ fn scan_inactive_subtree(dir: &Path, cutoff: f64) -> Option<u64> {
             }
         }
     }
-    Some(total_bytes)
+    Ok(total_bytes)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -298,31 +389,92 @@ fn evaluate_candidate(
     cutoff: f64,
     expected_uid: u32,
     used_paths: &BTreeSet<PathBuf>,
-) -> Option<Candidate> {
-    let name = path.file_name()?.to_str()?;
-    if matches_keep(name, keep_patterns) {
-        return None;
+) -> Result<Candidate, Skip> {
+    let Some(name_os) = path.file_name() else {
+        return Err(Skip::Quiet("이름이 없음".to_string()));
+    };
+    let Some(name) = name_os.to_str() else {
+        // 지우지 않되, 조용히 빠뜨리지도 않는다.
+        return Err(Skip::Report(format!("이름이 UTF-8 이 아님: {}", path.display())));
+    };
+    if matches_keep(path, name, keep_patterns) {
+        return Err(Skip::Quiet(format!("KEEP 패턴과 일치: {name}")));
     }
-    let meta = fs::symlink_metadata(path).ok()?;
+    let meta =
+        fs::symlink_metadata(path).map_err(|e| Skip::Quiet(format!("최상위를 읽지 못함: {e}")))?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
-        return None;
+        return Err(Skip::Quiet("디렉터리가 아님".to_string()));
     }
     if meta_uid(&meta) != expected_uid {
-        return None;
+        return Err(Skip::Quiet("다른 계정 소유".to_string()));
     }
     if has_git_marker(path) {
-        return None;
+        return Err(Skip::Report(format!("git 저장소: {}", path.display())));
     }
     if is_dir_in_use(path, used_paths) {
-        return None;
+        return Err(Skip::Report(format!("사용 중: {}", path.display())));
     }
-    let size = scan_inactive_subtree(path, cutoff)?;
-    Some(Candidate {
+    let size = scan_inactive_subtree(path, cutoff, expected_uid)?;
+    Ok(Candidate {
         path: path.to_path_buf(),
         size,
     })
 }
 
+/// 루트 하나를 읽지 못한 이유.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootError {
+    pub root: PathBuf,
+    pub reason: String,
+}
+
+#[derive(Debug, Default)]
+pub struct ScanReport {
+    pub candidates: Vec<Candidate>,
+    pub excluded: Vec<(PathBuf, String)>,
+    pub root_errors: Vec<RootError>,
+}
+
+pub fn scan_roots(
+    roots: &[PathBuf],
+    keep_patterns: &[String],
+    cutoff: f64,
+    expected_uid: u32,
+    used_paths: &BTreeSet<PathBuf>,
+) -> ScanReport {
+    let mut report = ScanReport::default();
+    let mut seen = BTreeSet::new();
+    for root in roots {
+        let rd = match fs::read_dir(root) {
+            Ok(rd) => rd,
+            Err(e) => {
+                report.root_errors.push(RootError {
+                    root: root.clone(),
+                    reason: e.to_string(),
+                });
+                continue;
+            }
+        };
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for path in entries {
+            match evaluate_candidate(&path, keep_patterns, cutoff, expected_uid, used_paths) {
+                Ok(cand) => {
+                    let dedup_key =
+                        fs::canonicalize(&cand.path).unwrap_or_else(|_| cand.path.clone());
+                    if seen.insert(dedup_key) {
+                        report.candidates.push(cand);
+                    }
+                }
+                Err(Skip::Quiet(_)) => {}
+                Err(Skip::Report(reason)) => report.excluded.push((path, reason)),
+            }
+        }
+    }
+    report
+}
+
+/// 시험과 호출부를 위해 후보만 돌려준다.
 pub fn collect_candidates(
     roots: &[PathBuf],
     keep_patterns: &[String],
@@ -330,30 +482,13 @@ pub fn collect_candidates(
     expected_uid: u32,
     used_paths: &BTreeSet<PathBuf>,
 ) -> Vec<Candidate> {
-    let mut out = Vec::new();
-    let mut seen = BTreeSet::new();
-    for root in roots {
-        let Ok(rd) = fs::read_dir(root) else {
-            continue;
-        };
-        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-        entries.sort();
-        for path in entries {
-            if let Some(cand) = evaluate_candidate(&path, keep_patterns, cutoff, expected_uid, used_paths) {
-                let dedup_key = fs::canonicalize(&cand.path).unwrap_or_else(|_| cand.path.clone());
-                if seen.insert(dedup_key) {
-                    out.push(cand);
-                }
-            }
-        }
-    }
-    out
+    scan_roots(roots, keep_patterns, cutoff, expected_uid, used_paths).candidates
 }
 
 #[derive(Debug, Default)]
 pub struct DeleteOutcome {
     pub removed: Vec<Candidate>,
-    pub skipped_changed: Vec<PathBuf>,
+    pub skipped_changed: Vec<(PathBuf, String)>,
     pub failed: Vec<(PathBuf, String)>,
 }
 
@@ -375,8 +510,16 @@ where
         before_each(&cand.path);
         let fresh_cutoff = now_unix() - keep_days * 86400.0;
         let fresh_used = refresh_used(expected_uid);
-        if evaluate_candidate(&cand.path, keep_patterns, fresh_cutoff, expected_uid, &fresh_used).is_none() {
-            outcome.skipped_changed.push(cand.path.clone());
+        if let Err(skip) = evaluate_candidate(
+            &cand.path,
+            keep_patterns,
+            fresh_cutoff,
+            expected_uid,
+            &fresh_used,
+        ) {
+            outcome
+                .skipped_changed
+                .push((cand.path.clone(), skip.reason().to_string()));
             continue;
         }
         match fs::remove_dir_all(&cand.path) {
@@ -387,19 +530,96 @@ where
     outcome
 }
 
+/// 쉼표 목록. `brackets` 면 `[...]` 안의 쉼표로 자르지 않는다(`KEEP` 의 문자 클래스, #735).
+pub fn split_csv(raw: &str, brackets: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0usize;
+    for c in raw.chars() {
+        if brackets {
+            if c == '[' {
+                depth += 1;
+            } else if c == ']' && depth > 0 {
+                depth -= 1;
+            }
+        }
+        if c == ',' && depth == 0 {
+            out.push(cur.trim().to_string());
+            cur.clear();
+            continue;
+        }
+        cur.push(c);
+    }
+    out.push(cur.trim().to_string());
+    out.into_iter().filter(|x| !x.is_empty()).collect()
+}
+
 fn parse_csv_list(cfg: &BTreeMap<String, String>, key: &str) -> Vec<String> {
     cfg.get(key)
-        .map(|s| {
-            s.split(',')
-                .map(|x| x.trim().to_string())
-                .filter(|x| !x.is_empty())
-                .collect()
-        })
+        .map(|s| split_csv(s, key == "KEEP"))
         .unwrap_or_default()
 }
 
 fn fmt_gb(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+}
+
+/// `DELETE` 값을 해석한다. `1`/`true`/`yes`/`on` 만 삭제를 켜고, 그 밖의 값은 설정 오류다(#735).
+pub fn parse_delete(raw: Option<&str>) -> Result<bool, String> {
+    let Some(raw) = raw.map(str::trim) else {
+        return Ok(false);
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "" | "0" | "false" | "no" | "off" => Ok(false),
+        "1" | "true" | "yes" | "on" => Ok(true),
+        other => Err(format!("DELETE 는 1 또는 0 이어야 합니다(받은 값: {other})")),
+    }
+}
+
+/// 삭제 결과의 제목·색·종료 코드. 하나도 지우지 못했는데 초록 성공으로 끝나지 않게 한다(#735).
+pub fn summarize_delete(
+    found: usize,
+    removed: usize,
+    removed_gb: f64,
+    failed: usize,
+    skipped: usize,
+) -> (String, u32, ExitCode) {
+    if failed > 0 {
+        return (
+            format!(
+                "🧹 빌드 출력 정리 일부 실패: 지움 {removed}개 ({removed_gb:.2} GB), 실패 {failed}개"
+            ),
+            RED,
+            ExitCode::FAILURE,
+        );
+    }
+    if removed == 0 {
+        return (
+            format!("🧹 지우지 못함: 후보 {found}개 모두 보류({skipped}개)"),
+            YELLOW,
+            ExitCode::FAILURE,
+        );
+    }
+    let skipped_note = if skipped == 0 {
+        String::new()
+    } else {
+        format!(", 보류 {skipped}개")
+    };
+    (
+        format!("🧹 빌드 출력 정리 완료: {removed}개 ({removed_gb:.2} GB{skipped_note})"),
+        GREEN,
+        ExitCode::SUCCESS,
+    )
+}
+
+/// 목록을 상한까지만 적고 남은 수를 밝힌다.
+fn push_capped(lines: &mut Vec<String>, items: &[String], cap: usize) {
+    for l in items.iter().take(cap) {
+        lines.push(l.clone());
+    }
+    if items.len() > cap {
+        lines.push(format!("- …외 {}개", items.len() - cap));
+    }
 }
 
 fn run_with_config(cfg: &BTreeMap<String, String>, dry: bool, quiet: bool) -> ExitCode {
@@ -411,32 +631,91 @@ fn run_with_config(cfg: &BTreeMap<String, String>, dry: bool, quiet: bool) -> Ex
             return ExitCode::from(2);
         }
     };
+    let delete_setting = match parse_delete(cfg.get("DELETE").map(String::as_str)) {
+        Ok(v) => v,
+        Err(msg) => {
+            eprintln!("klaw-janitor: 설정 오류: {msg} — 삭제도 보고도 하지 않습니다");
+            return ExitCode::from(2);
+        }
+    };
     let raw_roots = parse_csv_list(cfg, "ROOTS");
     if raw_roots.is_empty() {
-        return ExitCode::SUCCESS;
+        // 지울 곳을 모르는 채로 성공하면 타이머는 영원히 조용히 돈다(#735).
+        eprintln!(
+            "klaw-janitor: 설정 오류: ROOTS 가 비어 있습니다 — 볼 폴더를 janitor.env 에 적어 주세요"
+        );
+        return ExitCode::from(2);
     }
     let roots: Vec<PathBuf> = raw_roots.iter().map(|r| expand_tilde(r)).collect();
     let keep_patterns = parse_csv_list(cfg, "KEEP");
-    let do_delete = !dry && cfg.get("DELETE").map(String::as_str) == Some("1");
+    let do_delete = !dry && delete_setting;
 
     let uid = current_uid();
     let cutoff = now_unix() - keep_days * 86400.0;
     let used = in_use_paths_for_uid(uid);
-    let found = collect_candidates(&roots, &keep_patterns, cutoff, uid, &used);
+    let report = scan_roots(&roots, &keep_patterns, cutoff, uid, &used);
+    let found = report.candidates;
+
+    let mut extra: Vec<String> = Vec::new();
+    for re in &report.root_errors {
+        extra.push(format!(
+            "- 루트를 읽지 못함: `{}`: {}",
+            re.root.display(),
+            re.reason
+        ));
+    }
+    let excluded_lines: Vec<String> = report
+        .excluded
+        .iter()
+        .map(|(p, why)| format!("- 안전 조건으로 건너뜀({why}): `{}`", p.display()))
+        .collect();
+    push_capped(&mut extra, &excluded_lines, 5);
+
+    let code_for = |base: ExitCode| -> ExitCode {
+        if report.root_errors.is_empty() {
+            base
+        } else {
+            ExitCode::FAILURE
+        }
+    };
 
     if found.is_empty() {
-        println!("klaw-janitor: 정리 대상 없음");
-        return ExitCode::SUCCESS;
+        let lines = extra.clone();
+        let title = if report.root_errors.is_empty() {
+            "klaw-janitor: 정리 대상 없음".to_string()
+        } else {
+            format!(
+                "🧹 정리하지 못함: 루트 {}개를 읽지 못했습니다",
+                report.root_errors.len()
+            )
+        };
+        println!("{title}");
+        for l in &lines {
+            println!("{l}");
+        }
+        if !report.root_errors.is_empty() && !dry && !quiet {
+            notify_discord(cfg, &title, RED, &lines);
+        }
+        return code_for(ExitCode::SUCCESS);
     }
 
     let total_gb: f64 = found.iter().map(|c| fmt_gb(c.size)).sum();
     if !do_delete {
-        let lines: Vec<String> = found
+        let items: Vec<String> = found
             .iter()
-            .take(20)
             .map(|c| format!("- `{}` ({:.2} GB)", c.path.display(), fmt_gb(c.size)))
             .collect();
-        let title = format!("🧹 정리 후보 {}개 ({total_gb:.2} GB, DELETE=0)", found.len());
+        let mut lines: Vec<String> = Vec::new();
+        push_capped(&mut lines, &items, 20);
+        lines.extend(extra.clone());
+        let title = if delete_setting && dry {
+            format!(
+                "🧹 정리 후보 {}개 ({total_gb:.2} GB, DELETE=1, --dry-run)",
+                found.len()
+            )
+        } else {
+            format!("🧹 정리 후보 {}개 ({total_gb:.2} GB, DELETE=0)", found.len())
+        };
         println!("{title}");
         for l in &lines {
             println!("{l}");
@@ -444,7 +723,7 @@ fn run_with_config(cfg: &BTreeMap<String, String>, dry: bool, quiet: bool) -> Ex
         if !dry && !quiet {
             notify_discord(cfg, &title, YELLOW, &lines);
         }
-        return ExitCode::SUCCESS;
+        return code_for(ExitCode::SUCCESS);
     }
 
     let outcome = delete_candidates_safely(
@@ -456,44 +735,35 @@ fn run_with_config(cfg: &BTreeMap<String, String>, dry: bool, quiet: bool) -> Ex
         |_| {},
     );
     let removed_gb: f64 = outcome.removed.iter().map(|c| fmt_gb(c.size)).sum();
-    let mut lines: Vec<String> = outcome
+    let removed_items: Vec<String> = outcome
         .removed
         .iter()
-        .take(20)
         .map(|c| format!("- `{}` ({:.2} GB)", c.path.display(), fmt_gb(c.size)))
         .collect();
-    for p in outcome.skipped_changed.iter().take(5) {
-        lines.push(format!("- 보류(직전 변경 감지): `{}`", p.display()));
-    }
-    for (p, err) in outcome.failed.iter().take(10) {
-        lines.push(format!("- 실패: `{}`: {err}", p.display()));
-    }
+    let skipped_items: Vec<String> = outcome
+        .skipped_changed
+        .iter()
+        .map(|(p, why)| format!("- 보류({why}): `{}`", p.display()))
+        .collect();
+    let failed_items: Vec<String> = outcome
+        .failed
+        .iter()
+        .map(|(p, err)| format!("- 실패: `{}`: {err}", p.display()))
+        .collect();
 
-    let (title, color, code) = if outcome.failed.is_empty() {
-        let skipped_note = if outcome.skipped_changed.is_empty() {
-            String::new()
-        } else {
-            format!(", 보류 {}개", outcome.skipped_changed.len())
-        };
-        (
-            format!(
-                "🧹 빌드 출력 정리 완료: {}개 ({removed_gb:.2} GB{skipped_note})",
-                outcome.removed.len()
-            ),
-            GREEN,
-            ExitCode::SUCCESS,
-        )
-    } else {
-        (
-            format!(
-                "🧹 빌드 출력 정리 일부 실패: 지움 {}개 ({removed_gb:.2} GB), 실패 {}개",
-                outcome.removed.len(),
-                outcome.failed.len()
-            ),
-            RED,
-            ExitCode::FAILURE,
-        )
-    };
+    let mut lines: Vec<String> = Vec::new();
+    push_capped(&mut lines, &removed_items, 20);
+    push_capped(&mut lines, &skipped_items, 5);
+    push_capped(&mut lines, &failed_items, 10);
+    lines.extend(extra.clone());
+
+    let (title, color, code) = summarize_delete(
+        found.len(),
+        outcome.removed.len(),
+        removed_gb,
+        outcome.failed.len(),
+        outcome.skipped_changed.len(),
+    );
 
     println!("{title}");
     for l in &lines {
@@ -502,7 +772,7 @@ fn run_with_config(cfg: &BTreeMap<String, String>, dry: bool, quiet: bool) -> Ex
     if !dry && !quiet {
         notify_discord(cfg, &title, color, &lines);
     }
-    code
+    code_for(code)
 }
 
 pub const USAGE: &str = "쓰기: klaw-janitor [--dry-run] [--quiet] | --help";
@@ -644,6 +914,57 @@ mod tests {
         assert!(fnmatch_glob("unclosed[abc", "unclosed[abc"));
     }
 
+    #[test]
+    fn test_issue_735_keep_matches_paths_and_keeps_char_class_commas() {
+        // 문자 클래스 안의 쉼표로 목록을 자르면 `[0-9,]` 패턴이 깨진다.
+        assert_eq!(
+            split_csv("build-[0-9,]* ,gold-*", true),
+            vec!["build-[0-9,]*".to_string(), "gold-*".to_string()]
+        );
+        assert!(fnmatch_glob("build-[0-9,]*", "build-1,2"));
+        // 경로를 적은 패턴도 후보를 지킨다.
+        let home = home_dir();
+        let p = home.join("builds/keep-gold");
+        let keep = vec!["~/builds/keep-*".to_string()];
+        assert!(
+            matches_keep(&p, "keep-gold", &keep),
+            "경로 패턴 `~/builds/keep-*` 이 무효가 되면 안 된다"
+        );
+        let keep_abs = vec![format!("{}/builds/keep-*", home.display())];
+        assert!(matches_keep(&p, "keep-gold", &keep_abs));
+        // 이름 패턴은 예전처럼 이름만 견준다.
+        let keep_name = vec!["keep-*".to_string()];
+        assert!(matches_keep(&p, "keep-gold", &keep_name));
+        assert!(!matches_keep(&home.join("builds/other"), "other", &keep_name));
+    }
+
+    #[test]
+    fn test_issue_735_delete_value_is_strict() {
+        assert_eq!(parse_delete(None), Ok(false));
+        assert_eq!(parse_delete(Some("")), Ok(false));
+        assert_eq!(parse_delete(Some("0")), Ok(false));
+        assert_eq!(parse_delete(Some("1")), Ok(true));
+        assert_eq!(parse_delete(Some("true")), Ok(true));
+        assert_eq!(parse_delete(Some(" ON ")), Ok(true));
+        assert!(parse_delete(Some("yes please")).is_err());
+        assert!(parse_delete(Some("2")).is_err());
+    }
+
+    #[test]
+    fn test_issue_735_zero_removed_is_not_a_green_success() {
+        let (title, color, code) = summarize_delete(3, 0, 0.0, 0, 3);
+        assert_eq!(color, YELLOW, "하나도 못 지웠는데 초록이면 안 된다: {title}");
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(title.contains("지우지 못함"), "{title}");
+        let (title, color, code) = summarize_delete(2, 1, 1.5, 0, 1);
+        assert_eq!(color, GREEN);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(title.contains("보류 1개"));
+        let (_, color, code) = summarize_delete(2, 1, 1.5, 1, 0);
+        assert_eq!(color, RED);
+        assert_eq!(code, ExitCode::FAILURE);
+    }
+
     #[cfg(unix)]
     #[test]
     fn test_issue_434_five_folder_reproduction_and_extras() {
@@ -730,6 +1051,112 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn test_issue_735_alias_path_counts_as_in_use() {
+        let td = TempDir::new("alias735");
+        let real = td.path().join("real-out");
+        fs::create_dir_all(&real).unwrap();
+        let alias = td.path().join("alias-out");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        set_old_mtime(&real);
+
+        // 별칭으로 열린 파일이 있는 상황을 그대로 흉내 낸다.
+        let mut used = BTreeSet::new();
+        used.insert(alias.join("sub/held.log"));
+        assert!(
+            is_dir_in_use(&real, &used),
+            "별칭 경로로 쓰는 폴더를 사용 중으로 잡아야 한다"
+        );
+
+        // 후보에서도 빠져야 한다(지워지면 안 된다).
+        let cutoff = now_unix() - 7.0 * 86400.0;
+        let found = collect_candidates(
+            &[td.path().to_path_buf()],
+            &[],
+            cutoff,
+            current_uid(),
+            &used,
+        );
+        assert!(
+            !found.iter().any(|c| c.path == real),
+            "별칭으로 사용 중인 폴더가 후보에 올랐다"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_issue_735_nested_git_repo_is_reported_not_deleted() {
+        let td = TempDir::new("nested735");
+        let root = td.path().join("root");
+        let outer = root.join("old-with-repo");
+        let nested = outer.join("sub-proj");
+        fs::create_dir_all(nested.join(".git")).unwrap();
+        fs::write(nested.join("head.txt"), "x\n").unwrap();
+        set_old_mtime(&nested.join(".git"));
+        set_old_mtime(&nested.join("head.txt"));
+        set_old_mtime(&nested);
+        set_old_mtime(&outer);
+
+        let cutoff = now_unix() - 7.0 * 86400.0;
+        let report = scan_roots(&[root], &[], cutoff, current_uid(), &BTreeSet::new());
+        assert!(
+            report.candidates.is_empty(),
+            "중첩 저장소가 든 폴더를 후보로 올리면 지워진다: {:?}",
+            report.candidates
+        );
+        let reasons: Vec<String> = report.excluded.iter().map(|(_, r)| r.clone()).collect();
+        assert!(
+            reasons.iter().any(|r| r.contains("중첩 git 저장소")),
+            "건너뛴 이유가 보고에 남아야 한다: {reasons:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_issue_735_missing_roots_and_unreadable_root_are_not_success() {
+        let td = TempDir::new("roots735");
+        let mut cfg = BTreeMap::new();
+        cfg.insert("KEEP_DAYS".into(), "7".into());
+        assert_eq!(
+            run_with_config(&cfg, false, true),
+            ExitCode::from(2),
+            "ROOTS 가 없으면 성공으로 끝나면 안 된다"
+        );
+
+        let mut cfg2 = BTreeMap::new();
+        cfg2.insert("KEEP_DAYS".into(), "7".into());
+        cfg2.insert("ROOTS".into(), td.path().join("nope").display().to_string());
+        assert_eq!(
+            run_with_config(&cfg2, false, true),
+            ExitCode::FAILURE,
+            "읽지 못한 루트는 실패로 보고해야 한다"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_issue_735_delete_true_deletes_and_reports_candidates() {
+        let td = TempDir::new("delete735");
+        let root = td.path().join("root");
+        let old = root.join("old-out");
+        fs::create_dir_all(&old).unwrap();
+        set_old_mtime(&old);
+
+        let mut cfg = BTreeMap::new();
+        cfg.insert("ROOTS".into(), root.display().to_string());
+        cfg.insert("KEEP_DAYS".into(), "7".into());
+        cfg.insert("DELETE".into(), "true".into());
+        let code = run_with_config(&cfg, false, true);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(!old.exists(), "DELETE=true 는 삭제를 켜야 한다");
+
+        let mut bad = BTreeMap::new();
+        bad.insert("ROOTS".into(), root.display().to_string());
+        bad.insert("DELETE".into(), "maybe".into());
+        assert_eq!(run_with_config(&bad, false, true), ExitCode::from(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn test_owner_uid_filter() {
         let td = TempDir::new("uid434");
         let old_dir = td.path().join("other-owner");
@@ -784,7 +1211,8 @@ mod tests {
         assert_eq!(outcome.removed.len(), 1);
         assert!(outcome.removed[0].path.ends_with("safe-delete"));
         assert!(!safe_del.exists());
-        assert_eq!(outcome.skipped_changed, vec![race_mod.clone()]);
+        assert_eq!(outcome.skipped_changed.len(), 1);
+        assert_eq!(outcome.skipped_changed[0].0, race_mod);
         assert!(race_mod.join("late-output.txt").is_file());
         assert!(outcome.failed.is_empty());
     }

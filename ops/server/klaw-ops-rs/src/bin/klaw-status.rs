@@ -1,14 +1,22 @@
 //! 서버 상태: 디스크·메모리·swap 경고(--check, 2분마다)와 하루 한 줄 요약(--daily).
 //! Python `ops/server/bin/klaw-status`의 Rust 포팅.
+//!
+//! #735: 임계값·`HOLD_MIN` 이 `NaN` 이면 어떤 값도 넘지 못해 영원히 `ok` 가 되고, `df` 가 실패한
+//! 디스크는 조용히 측정에서 빠지며, `thaw` 실패는 `녹임: N개` 로 보고되고, `--check` 가 겹쳐 돌면
+//! 상태 파일을 서로 덮어쓴다. 여기서는 (1) 숫자가 아닌 설정은 종료 코드 2로 거부하고, (2) 읽지
+//! 못한 디스크·유닛 목록·알림·상태 쓰기는 종료 코드 1과 보고로 드러내며, (3) `--check` 는 잠금을
+//! 잡고, (4) 얼었는데 풀지 못한 유닛은 목록에 남겨 다음 실행이 다시 시도한다.
 
 use klaw_ops::{
-    home_dir, notify_discord, now_unix, page_size, parse_json, read_env_file, run_cmd,
-    run_cmd_stdout, write_atomic, JVal, GREEN, RED, YELLOW,
+    discord_configured, home_dir, notify_discord, now_unix, page_size, parse_json, read_env_file,
+    run_cmd, run_cmd_stdout, tail_chars, try_flock_exclusive, write_atomic, JVal, GREEN, RED,
+    YELLOW,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::fs::OpenOptions;
+use std::path::{Path, PathBuf};
 
 const ORDER: [&str; 4] = ["ok", "warn", "crit", "fatal"];
 
@@ -71,6 +79,68 @@ fn cfg_f64(cfg: &BTreeMap<String, String>, k: &str, default: f64) -> f64 {
     cfg.get(k).and_then(|s| s.parse().ok()).unwrap_or(default)
 }
 
+/// 숫자 설정 키의 허용 범위. `최소`·`최대` 는 포함이다.
+const NUMERIC_KEYS: &[(&str, f64, f64)] = &[
+    ("DISK_WARN", 0.0, 100.0),
+    ("DISK_CRIT", 0.0, 100.0),
+    ("MEM_WARN", 0.0, 100.0),
+    ("MEM_CRIT", 0.0, 100.0),
+    ("MEM_FATAL", 0.0, 100.0),
+    ("PSI_WARN", 0.0, 100.0),
+    ("PSI_CRIT", 0.0, 100.0),
+    ("PSI_FATAL", 0.0, 100.0),
+    ("PSI_GATE_PCT", 0.0, 100.0),
+    ("PSI_GATE_AVAIL_GB", 0.000_001, f64::MAX),
+    ("SWAPIN_WARN", 0.0, f64::MAX),
+    ("SWAPIN_CRIT", 0.0, f64::MAX),
+    ("HOLD_MIN", 0.0, f64::MAX),
+    ("NOTIFY_MIN", 0.0, f64::MAX),
+];
+
+/// 숫자 설정을 검사한다. 비어 있는 값은 '설정하지 않음'이지만, 적어 둔 값이 숫자가 아니거나
+/// `NaN`·`inf`·범위 밖이면 기본값으로 바꾸지 않고 설정 오류로 돌려준다(#735).
+pub fn validate_cfg(cfg: &BTreeMap<String, String>) -> Result<(), String> {
+    let mut problems: Vec<String> = Vec::new();
+    for (k, lo, hi) in NUMERIC_KEYS {
+        let Some(raw) = cfg.get(*k) else { continue };
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        match raw.parse::<f64>() {
+            Ok(v) if !v.is_finite() => {
+                problems.push(format!("{k} 값이 유한한 수가 아닙니다: {raw}"))
+            }
+            Ok(v) if v < *lo || v > *hi => {
+                problems.push(format!("{k} 값이 허용 범위({lo}~{hi}) 밖입니다: {raw}"))
+            }
+            Ok(_) => {}
+            Err(_) => problems.push(format!("{k} 값이 숫자가 아닙니다: {raw}")),
+        }
+    }
+    if let Err(e) = parse_flag(cfg.get("RELIEF").map(String::as_str)) {
+        problems.push(e);
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("; "))
+    }
+}
+
+/// `RELIEF` 같은 켜고 끄는 값을 읽는다. 키가 없으면 기본 켜짐이고, 알아볼 수 없는 값은
+/// 조용히 끄지 않고 설정 오류다(#735: `RELIEF=true` 가 완화 기능을 꺼 버리던 문제).
+pub fn parse_flag(raw: Option<&str>) -> Result<bool, String> {
+    let Some(raw) = raw.map(str::trim) else {
+        return Ok(true);
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "" | "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => Err(format!("RELIEF 는 1 또는 0 이어야 합니다(받은 값: {other})")),
+    }
+}
+
 fn mem_level(cfg: &BTreeMap<String, String>, m: &BTreeMap<String, u64>, relax: bool) -> &'static str {
     let total = *m.get("MemTotal").unwrap_or(&1).max(&1) as f64;
     let avail = *m.get("MemAvailable").unwrap_or(&0) as f64;
@@ -108,11 +178,60 @@ fn level(v: f64, warn: f64, crit: f64) -> &'static str {
     }
 }
 
-fn disk_used_pct(path: &str) -> Option<f64> {
-    let out = run_cmd_stdout("df", &["-P", "--output=pcent", path]);
-    out.lines()
+fn last_pct(text: &str) -> Option<f64> {
+    text.lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .and_then(|l| l.trim().trim_end_matches('%').parse::<f64>().ok())
+}
+
+/// `df --output=pcent` 출력에서 마지막 줄의 사용률(%)을 읽는다.
+pub fn parse_df_pcent(text: &str) -> Option<f64> {
+    last_pct(text)
+}
+
+/// `df -P` 출력의 다섯째 칸(`Capacity`)을 읽는다.
+pub fn parse_df_p(text: &str) -> Option<f64> {
+    text.lines()
+        .skip(1)
+        .filter(|l| !l.trim().is_empty())
         .last()
-        .and_then(|s| s.trim().trim_end_matches('%').parse::<f64>().ok())
+        .and_then(|l| l.split_whitespace().nth(4))
+        .and_then(|c| c.trim_end_matches('%').parse::<f64>().ok())
+}
+
+/// 디스크 사용률. `df` 가 실패하거나 출력을 읽지 못하면 이유를 돌려준다(#735: 조용히 빠지던 문제).
+///
+/// GNU `df` 는 `-P` 와 `--output` 을 함께 받지 않으므로 `--output=pcent` 로 부르고, 그 옵션을
+/// 모르는 `df`(busybox 등)면 `-P` 로 다시 부른다.
+pub fn disk_used_pct(path: &str) -> Result<f64, String> {
+    let out = run_cmd("df", &["--output=pcent", path])
+        .map_err(|e| format!("df 를 실행하지 못했습니다: {e}"))?;
+    if out.status.success() {
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        return last_pct(&text).ok_or_else(|| {
+            format!("df 출력에서 사용률을 읽지 못했습니다: {}", tail_chars(&text, 120))
+        });
+    }
+    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let unknown_option = err.contains("unrecognized option")
+        || err.contains("invalid option")
+        || err.contains("illegal option")
+        || err.contains("unknown option")
+        || err.contains("not supported");
+    if unknown_option {
+        let out2 = run_cmd("df", &["-P", path])
+            .map_err(|e| format!("df -P 를 실행하지 못했습니다: {e}"))?;
+        if !out2.status.success() {
+            let e2 = String::from_utf8_lossy(&out2.stderr).trim().to_string();
+            return Err(format!("df -P 실패: {}", tail_chars(&e2, 160)));
+        }
+        let text = String::from_utf8_lossy(&out2.stdout).to_string();
+        return parse_df_p(&text).ok_or_else(|| {
+            format!("df -P 출력에서 사용률을 읽지 못했습니다: {}", tail_chars(&text, 120))
+        });
+    }
+    Err(format!("df 실패: {}", tail_chars(&err, 160)))
 }
 
 fn vmstat_pswpin() -> u64 {
@@ -126,23 +245,50 @@ fn vmstat_pswpin() -> u64 {
     0
 }
 
+/// 측정값과 '읽지 못한 것' 목록.
+pub struct Measurement {
+    /// `디스크 /`, `메모리` 처럼 상태 저장 파일의 키가 되는 이름 → (값, 수준)
+    pub vals: BTreeMap<String, (f64, &'static str)>,
+    /// 설정에 있지만 값이 있어야 하는 키(측정에 실패해도 상태를 지우지 않기 위해).
+    pub expected: BTreeSet<String>,
+    pub errors: Vec<String>,
+    pub mem: BTreeMap<String, u64>,
+}
+
 fn measure(
     cfg: &BTreeMap<String, String>,
     st: &mut BTreeMap<String, JVal>,
     relax: &BTreeSet<&str>,
-) -> (BTreeMap<String, (f64, &'static str)>, BTreeMap<String, u64>) {
-    let mut out = BTreeMap::new();
+) -> Measurement {
+    let mut out = Measurement {
+        vals: BTreeMap::new(),
+        expected: BTreeSet::new(),
+        errors: Vec::new(),
+        mem: BTreeMap::new(),
+    };
     let disks = cfg.get("DISKS").map(String::as_str).unwrap_or("/,/data");
+    let mut any_disk = false;
     for d in disks.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(pct) = disk_used_pct(d) {
-            let lv = level(pct, cfg_f64(cfg, "DISK_WARN", 85.0), cfg_f64(cfg, "DISK_CRIT", 95.0));
-            out.insert(format!("disk {d}"), (pct.round(), lv));
+        any_disk = true;
+        let key = format!("disk {d}");
+        out.expected.insert(key.clone());
+        match disk_used_pct(d) {
+            Ok(pct) => {
+                let lv = level(pct, cfg_f64(cfg, "DISK_WARN", 85.0), cfg_f64(cfg, "DISK_CRIT", 95.0));
+                out.vals.insert(key, (pct.round(), lv));
+            }
+            Err(e) => out.errors.push(format!("{key}: {e}")),
         }
+    }
+    if !any_disk {
+        out.errors
+            .push("DISKS 가 비어 있어 디스크를 하나도 재지 못했습니다".to_string());
     }
     let m = meminfo();
     let total = *m.get("MemTotal").unwrap_or(&1).max(&1) as f64;
     let avail = 100.0 * (*m.get("MemAvailable").unwrap_or(&0) as f64) / total;
-    out.insert(
+    out.expected.insert("mem avail".to_string());
+    out.vals.insert(
         "mem avail".to_string(),
         (avail.round(), mem_level(cfg, &m, relax.contains("mem avail"))),
     );
@@ -155,6 +301,7 @@ fn measure(
         .and_then(JVal::as_u64)
         .unwrap_or(pswpin);
     if m.get("SwapTotal").copied().unwrap_or(0) > 0 && prev_t > 0.0 && now > prev_t {
+        out.expected.insert("swap in".to_string());
         let rate = (pswpin.saturating_sub(prev_in) as f64) * (page_size() as f64)
             / (1024.0 * 1024.0)
             / (now - prev_t);
@@ -164,13 +311,14 @@ fn measure(
             k * cfg_f64(cfg, "SWAPIN_WARN", 2.0),
             k * cfg_f64(cfg, "SWAPIN_CRIT", 20.0),
         );
-        out.insert("swap in".to_string(), ((rate * 10.0).round() / 10.0, lv));
+        out.vals.insert("swap in".to_string(), ((rate * 10.0).round() / 10.0, lv));
     }
     let mut vm = BTreeMap::new();
     vm.insert("pswpin".to_string(), JVal::Num(pswpin as f64));
     vm.insert("t".to_string(), JVal::Num(now));
     st.insert("_vm".to_string(), JVal::Obj(vm));
-    (out, m)
+    out.mem = m;
+    out
 }
 
 fn settle(
@@ -225,15 +373,32 @@ fn queue_status() -> String {
     if s.is_empty() { "?".to_string() } else { s }
 }
 
-fn failed_units() -> Vec<String> {
-    let out = run_cmd_stdout(
-        "systemctl",
-        &["--user", "list-units", "--failed", "--plain", "--no-legend", "klaw-*"],
-    );
-    out.lines()
+/// 실패한 `klaw-*` 유닛 목록 줄을 이름으로 바꾼다.
+pub fn parse_failed_units(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
         .filter_map(|l| l.split_whitespace().next())
         .map(String::from)
         .collect()
+}
+
+/// 실패한 `klaw-*` 유닛. `systemctl` 조회 자체가 실패하면 '없음'이 아니라 오류다(#735).
+fn failed_units() -> Result<Vec<String>, String> {
+    let out = run_cmd(
+        "systemctl",
+        &["--user", "list-units", "--failed", "--plain", "--no-legend", "klaw-*"],
+    )
+    .map_err(|e| format!("systemctl 을 실행하지 못했습니다: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let msg = if err.is_empty() {
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        } else {
+            err
+        };
+        return Err(format!("systemctl 조회 실패: {}", tail_chars(&msg, 200)));
+    }
+    Ok(parse_failed_units(&String::from_utf8_lossy(&out.stdout)))
 }
 
 fn uid_to_name_map() -> BTreeMap<u32, String> {
@@ -334,13 +499,22 @@ fn top_users(n: usize) -> Vec<String> {
         .collect()
 }
 
-fn prune_stale_keys(st: &mut BTreeMap<String, JVal>, vals: &BTreeMap<String, (f64, &'static str)>) {
+/// 설정에서 빠졌거나 이번에 재지 못한 키의 상태를 지운다.
+///
+/// 지금 설정에 있는데 측정에 실패한 키(디스크 조회 실패)는 지우지 않는다. 지우면 이전 `crit`
+/// 기록이 흔적 없이 사라진다(#735).
+fn prune_stale_keys(
+    st: &mut BTreeMap<String, JVal>,
+    vals: &BTreeMap<String, (f64, &'static str)>,
+    expected: &BTreeSet<String>,
+) {
     let stale: Vec<String> = st
         .keys()
         .filter(|k| {
             k.as_str() != "_vm"
                 && (k.starts_with("disk ") || k.starts_with("mem ") || k.starts_with("swap"))
                 && !vals.contains_key(k.trim_end_matches(|c| c == '@' || c == '?'))
+                && !expected.contains(k.trim_end_matches(|c| c == '@' || c == '?'))
         })
         .cloned()
         .collect();
@@ -361,14 +535,17 @@ fn our_queue_scopes() -> Vec<String> {
         .collect()
 }
 
+/// 얼린 유닛을 녹인다. 녹이지 못한 유닛은 목록에 남겨 다음 실행이 다시 시도한다(#735).
 fn relieve(
     cfg: &BTreeMap<String, String>,
+    relief_enabled: bool,
     vals: &BTreeMap<String, (f64, &'static str)>,
     st: &mut BTreeMap<String, JVal>,
-) -> Vec<String> {
+) -> (Vec<String>, bool) {
     let mut did = Vec::new();
-    if cfg.get("RELIEF").map(String::as_str).unwrap_or("1") != "1" {
-        return did;
+    let mut failed = false;
+    if !relief_enabled {
+        return (did, failed);
     }
     let mem_lv = rank(vals.get("mem avail").map(|x| x.1).unwrap_or("ok"));
     let mem_warn = mem_lv >= 1;
@@ -391,13 +568,20 @@ fn relieve(
                 .collect();
             if fs::write(&pause, format!("klaw-status: {}\n", reason.join(", "))).is_ok() {
                 did.push("빌드 줄: 새 일 받지 않음".to_string());
+            } else {
+                did.push("빌드 줄: 일시정지 파일을 쓰지 못함".to_string());
+                failed = true;
             }
         } else if !(mem_warn || swap_crit)
             && pause.exists()
             && fs::read_to_string(&pause).unwrap_or_default().starts_with("klaw-status")
         {
-            let _ = fs::remove_file(&pause);
-            did.push("빌드 줄: 다시 받음".to_string());
+            if fs::remove_file(&pause).is_ok() {
+                did.push("빌드 줄: 다시 받음".to_string());
+            } else {
+                did.push("빌드 줄: 일시정지 파일을 지우지 못함".to_string());
+                failed = true;
+            }
         }
     }
 
@@ -418,15 +602,41 @@ fn relieve(
             }
         }
     } else if !frozen.is_empty() {
-        let n = frozen.len();
-        for u in &frozen {
-            let _ = run_cmd("systemctl", &["--user", "thaw", u]);
+        let mut still: Vec<String> = Vec::new();
+        let mut thawed = 0usize;
+        for u in frozen {
+            match run_cmd("systemctl", &["--user", "thaw", &u]) {
+                Ok(o) if o.status.success() => {
+                    thawed += 1;
+                    did.push(format!("녹임: {u}"));
+                }
+                Ok(o) => {
+                    let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                    did.push(format!(
+                        "녹이지 못함: {u}{}",
+                        if err.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {}", tail_chars(&err, 160))
+                        }
+                    ));
+                    failed = true;
+                    still.push(u);
+                }
+                Err(e) => {
+                    did.push(format!("녹이지 못함: {u}: {e}"));
+                    failed = true;
+                    still.push(u);
+                }
+            }
         }
-        did.push(format!("녹임: {n}개"));
-        frozen.clear();
+        if thawed > 0 {
+            did.push(format!("녹임: {thawed}개"));
+        }
+        frozen = still;
     }
     st.insert("frozen".to_string(), JVal::Arr(frozen.into_iter().map(JVal::Str).collect()));
-    did
+    (did, failed)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -456,6 +666,25 @@ fn parse_mode(args: &[String]) -> Result<StatusMode, String> {
     }
 }
 
+/// 상태 파일을 읽는다. 파일이 없으면 빈 상태, 있는데 읽지 못하면 오류다(#735).
+fn load_state(path: &Path) -> Result<BTreeMap<String, JVal>, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => parse_json(&text)
+            .and_then(|v| v.as_obj().cloned())
+            .ok_or_else(|| format!("상태 파일을 읽지 못했습니다(JSON 아님): {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(format!("상태 파일을 읽지 못했습니다: {}: {e}", path.display())),
+    }
+}
+
+/// Discord 알림. 설정이 없으면 알림을 보내지 않은 것이지 실패가 아니다.
+fn notify(cfg: &BTreeMap<String, String>, title: &str, color: u32, lines: &[String]) -> bool {
+    if notify_discord(cfg, title, color, lines) {
+        return true;
+    }
+    !discord_configured(cfg)
+}
+
 fn main() {
     let cli_args: Vec<String> = env::args().skip(1).collect();
     let mode = match parse_mode(&cli_args) {
@@ -472,22 +701,64 @@ fn main() {
     let home = home_dir();
     let mut cfg = read_env_file(&home.join(".config/klaw/health.env"));
     cfg.extend(read_env_file(&home.join(".config/klaw/status.env")));
+    if let Err(msg) = validate_cfg(&cfg) {
+        eprintln!("klaw-status: 설정 오류: {msg} — 상태를 판정하지 않습니다");
+        std::process::exit(2);
+    }
+    let relief_enabled = parse_flag(cfg.get("RELIEF").map(String::as_str)).unwrap_or(true);
     let state_path = home.join(".local/state/klaw/status.json");
-    let mut st: BTreeMap<String, JVal> = fs::read_to_string(&state_path)
-        .ok()
-        .and_then(|s| parse_json(&s))
-        .and_then(|v| v.as_obj().cloned())
-        .unwrap_or_default();
+    let mut exit_code = 0;
+    let mut st: BTreeMap<String, JVal> = match load_state(&state_path) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("klaw-status: {e}");
+            if mode == StatusMode::Check {
+                // 얼린 유닛 목록을 잃은 채로 덮어쓰면 다시는 녹일 수 없다.
+                eprintln!("klaw-status: 상태 파일을 고치기 전에는 --check 를 돌리지 않습니다");
+                std::process::exit(1);
+            }
+            BTreeMap::new()
+        }
+    };
+
+    // `--check` 가 겹쳐 돌면 상태 파일을 서로 덮어쓰고 알림이 중복된다(#735).
+    let _lock = if mode == StatusMode::Check {
+        let lock_path = home.join(".local/state/klaw/status.lock");
+        if let Some(dir) = lock_path.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        match OpenOptions::new().create(true).read(true).write(true).open(&lock_path) {
+            Ok(f) => {
+                if !try_flock_exclusive(&f) {
+                    println!("klaw-status: 다른 상태 점검이 돌고 있음");
+                    return;
+                }
+                Some(f)
+            }
+            Err(e) => {
+                eprintln!("klaw-status: 잠금 파일을 열지 못했습니다: {}: {e}", lock_path.display());
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
 
     let now = now_unix();
     let relax_set: BTreeSet<&str> = ["mem avail", "swap in"].into_iter().collect();
     let mut st_clone = st.clone();
-    let (relaxed, _) = measure(&cfg, &mut st_clone, &relax_set);
-    let (raw, _) = measure(&cfg, &mut st, &BTreeSet::new());
+    let relaxed_m = measure(&cfg, &mut st_clone, &relax_set);
+    let measured = measure(&cfg, &mut st, &BTreeSet::new());
+    if !measured.errors.is_empty() {
+        for e in &measured.errors {
+            eprintln!("klaw-status: 측정 실패: {e}");
+        }
+        exit_code = 1;
+    }
     let vals = if mode == StatusMode::Check {
-        settle(&cfg, &raw, &relaxed, &mut st, now)
+        settle(&cfg, &measured.vals, &relaxed_m.vals, &mut st, now)
     } else {
-        raw
+        measured.vals.clone()
     };
 
     if mode == StatusMode::Check {
@@ -505,9 +776,18 @@ fn main() {
                 }
             }
         }
-        let did = relieve(&cfg, &vals, &mut st);
+        let (did, relief_failed) = relieve(&cfg, relief_enabled, &vals, &mut st);
+        if relief_failed {
+            exit_code = 1;
+        }
+        // Discord 를 쓰지 않는 곳에서도 무엇을 했고 무엇을 못 했는지 보이게 한다.
+        if !did.is_empty() {
+            println!("한 일: {}", did.join("; "));
+        }
         if !did.is_empty() && changed.is_empty() {
-            notify_discord(&cfg, "🛠️ 서버 자원 덜어 냄", YELLOW, &did);
+            if !notify(&cfg, "🛠️ 서버 자원 덜어 냄", YELLOW, &did) {
+                exit_code = 1;
+            }
         }
         if !changed.is_empty() {
             let worst = changed.iter().map(|c| c.2).max_by_key(|&lv| rank(lv)).unwrap_or("ok");
@@ -528,31 +808,63 @@ fn main() {
                 lines.push("메모리·swap 상위(다른 계정 것은 알리기만 함):".to_string());
                 lines.extend(top_users(5));
             }
-            if notify_discord(&cfg, title, color, &lines) || !cfg.contains_key("DCARD_DIR") {
+            if notify(&cfg, title, color, &lines) {
                 for (k, _, lv, _) in &changed {
                     st.insert(k.clone(), JVal::Str((*lv).to_string()));
                     st.insert(format!("{k}@"), JVal::Num(now));
                 }
+            } else {
+                exit_code = 1;
             }
         }
-        prune_stale_keys(&mut st, &vals);
+        prune_stale_keys(&mut st, &vals, &measured.expected);
     }
 
     let head = queue_status();
-    let fails = failed_units();
-    let metrics: Vec<String> = vals.iter().map(|(k, (v, _))| label(k, *v)).collect();
+    let (fails, fails_ok) = match failed_units() {
+        Ok(v) => (v, true),
+        Err(e) => {
+            eprintln!("klaw-status: {e}");
+            exit_code = 1;
+            (vec![format!("조회 실패({e})")], false)
+        }
+    };
+    let mut metrics: Vec<String> = vals.iter().map(|(k, (v, _))| label(k, *v)).collect();
+    for e in &measured.errors {
+        metrics.push(format!("측정 실패({e})"));
+    }
+    let fails_text = if !fails_ok {
+        fails.join(", ")
+    } else if fails.is_empty() {
+        "없음".to_string()
+    } else {
+        fails.join(", ")
+    };
     let line = format!(
-        "{} · 빌드 줄: {head} · 실패한 klaw 유닛: {}",
-        metrics.join(" · "),
-        if fails.is_empty() { "없음".to_string() } else { fails.join(", ") }
+        "{} · 빌드 줄: {head} · 실패한 klaw 유닛: {fails_text}",
+        metrics.join(" · ")
     );
     if mode == StatusMode::Daily {
         let bad = vals.values().any(|(_, lv)| *lv != "ok") || !fails.is_empty();
-        notify_discord(&cfg, "📋 서버 하루 요약", if bad { YELLOW } else { GREEN }, &[line.clone()]);
+        if !notify(
+            &cfg,
+            "📋 서버 하루 요약",
+            if bad { YELLOW } else { GREEN },
+            &[line.clone()],
+        ) {
+            eprintln!("klaw-status: 하루 요약을 Discord 에 보내지 못했습니다");
+            exit_code = 1;
+        }
     }
     println!("{line}");
     if mode == StatusMode::Check {
-        let _ = write_atomic(&state_path, &JVal::Obj(st).to_json());
+        if let Err(e) = write_atomic(&state_path, &JVal::Obj(st).to_json()) {
+            eprintln!("klaw-status: 상태 파일을 쓰지 못했습니다: {}: {e}", state_path.display());
+            exit_code = 1;
+        }
+    }
+    if exit_code != 0 {
+        std::process::exit(exit_code);
     }
 }
 
@@ -585,8 +897,9 @@ mod tests {
 
         let mut vals = BTreeMap::new();
         vals.insert("disk /".to_string(), (50.0, "ok"));
+        let expected: BTreeSet<String> = ["disk /".to_string()].into_iter().collect();
 
-        prune_stale_keys(&mut st, &vals);
+        prune_stale_keys(&mut st, &vals, &expected);
         assert!(st.contains_key("disk /"));
         assert!(st.contains_key("_vm"));
         assert!(st.contains_key("frozen"));
@@ -594,5 +907,105 @@ mod tests {
         assert!(!st.contains_key("disk /old@"));
         assert!(!st.contains_key("disk /old?"));
         assert!(!st.contains_key("swap in"));
+    }
+
+    #[test]
+    fn test_issue_735_prune_keeps_disk_that_failed_to_measure() {
+        // 설정에 있는데 이번에 재지 못한 디스크의 이전 기록은 지우지 않는다.
+        let mut st = BTreeMap::new();
+        st.insert("disk /data".to_string(), JVal::Str("crit".to_string()));
+        st.insert("disk /data@".to_string(), JVal::Num(10.0));
+        let vals = BTreeMap::new();
+        let expected: BTreeSet<String> = ["disk /data".to_string()].into_iter().collect();
+        prune_stale_keys(&mut st, &vals, &expected);
+        assert_eq!(
+            st.get("disk /data").and_then(JVal::as_str),
+            Some("crit"),
+            "측정 실패로 이전 crit 기록이 사라지면 경고가 흔적 없이 없어진다"
+        );
+    }
+
+    #[test]
+    fn test_issue_735_numeric_config_validation() {
+        let mut cfg = BTreeMap::new();
+        assert_eq!(validate_cfg(&cfg), Ok(()));
+        // 키가 없거나 비면 기본값을 쓴다.
+        cfg.insert("DISK_WARN".into(), "".into());
+        assert_eq!(validate_cfg(&cfg), Ok(()));
+        cfg.insert("DISK_WARN".into(), "80".into());
+        assert_eq!(validate_cfg(&cfg), Ok(()));
+        // NaN·inf·숫자 아님·범위 밖은 설정 오류다.
+        for bad in ["NaN", "inf", "-inf", "abc", "101", "-1"] {
+            cfg.insert("DISK_WARN".into(), bad.into());
+            assert!(validate_cfg(&cfg).is_err(), "DISK_WARN={bad} 는 거부해야 한다");
+        }
+        cfg.remove("DISK_WARN");
+        for key in ["MEM_FATAL", "HOLD_MIN", "PSI_GATE_AVAIL_GB", "SWAPIN_CRIT", "NOTIFY_MIN"] {
+            let mut c = BTreeMap::new();
+            c.insert(key.to_string(), "NaN".to_string());
+            assert!(validate_cfg(&c).is_err(), "{key}=NaN 은 거부해야 한다");
+        }
+        let mut c = BTreeMap::new();
+        c.insert("HOLD_MIN".to_string(), "0".to_string());
+        assert_eq!(validate_cfg(&c), Ok(()));
+    }
+
+    #[test]
+    fn test_issue_735_relief_flag_parsing() {
+        assert_eq!(parse_flag(None), Ok(true));
+        assert_eq!(parse_flag(Some("")), Ok(true));
+        assert_eq!(parse_flag(Some("1")), Ok(true));
+        assert_eq!(parse_flag(Some("true")), Ok(true));
+        assert_eq!(parse_flag(Some("OFF")), Ok(false));
+        assert!(parse_flag(Some("sometimes")).is_err());
+        let mut cfg = BTreeMap::new();
+        cfg.insert("RELIEF".into(), "true".into());
+        assert_eq!(validate_cfg(&cfg), Ok(()), "RELIEF=true 는 완화를 켠다");
+        cfg.insert("RELIEF".into(), "sometimes".into());
+        assert!(validate_cfg(&cfg).is_err());
+    }
+
+    #[test]
+    fn test_issue_735_df_parsing() {
+        assert_eq!(parse_df_pcent("Use%\n  1%\n"), Some(1.0));
+        assert_eq!(parse_df_pcent("Use%\n 83%\n\n"), Some(83.0));
+        assert_eq!(parse_df_pcent("Use%\n"), None);
+        assert_eq!(
+            parse_df_p("Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 100 80 20 80% /data\n"),
+            Some(80.0)
+        );
+        assert_eq!(parse_df_p("Filesystem 1024-blocks Used Available Capacity Mounted on\n"), None);
+    }
+
+    #[test]
+    fn test_issue_735_unmeasurable_disk_is_an_error_not_silence() {
+        let mut cfg = BTreeMap::new();
+        cfg.insert("DISKS".into(), "/definitely-not-here-735".into());
+        let mut st = BTreeMap::new();
+        let m = measure(&cfg, &mut st, &BTreeSet::new());
+        assert!(
+            !m.errors.is_empty(),
+            "없는 경로의 디스크는 조용히 빠지지 않고 오류로 남아야 한다"
+        );
+        assert!(m.vals.keys().all(|k| !k.starts_with("disk ")));
+        assert!(m.expected.contains("disk /definitely-not-here-735"));
+    }
+
+    #[test]
+    fn test_issue_735_empty_disks_is_an_error() {
+        let mut cfg = BTreeMap::new();
+        cfg.insert("DISKS".into(), " , ".into());
+        let mut st = BTreeMap::new();
+        let m = measure(&cfg, &mut st, &BTreeSet::new());
+        assert!(m.errors.iter().any(|e| e.contains("DISKS 가 비어")));
+    }
+
+    #[test]
+    fn test_issue_735_failed_units_parsing() {
+        assert_eq!(parse_failed_units(""), Vec::<String>::new());
+        assert_eq!(
+            parse_failed_units("klaw-a.service loaded failed failed\nklaw-b.service loaded failed failed\n"),
+            vec!["klaw-a.service".to_string(), "klaw-b.service".to_string()]
+        );
     }
 }

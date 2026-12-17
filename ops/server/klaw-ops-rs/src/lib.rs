@@ -207,6 +207,90 @@ pub(crate) fn wait_child_with_timeout(child: &mut Child, timeout: Duration) -> O
     }
 }
 
+/// 시간 상한을 건 외부 명령 실행 결과 (#735).
+#[derive(Debug, Clone)]
+pub struct LimitedOutput {
+    /// `None` 이면 상한을 넘겨 중단했다(`timed_out`).
+    pub status: Option<std::process::ExitStatus>,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+}
+
+/// 외부 명령을 `timeout` 안에서만 기다린다. 상한을 넘기면 프로세스를 죽이고 `timed_out` 으로 돌려준다.
+///
+/// 표준 출력·오류를 파이프로 읽는 스레드를 따로 두어, 출력이 파이프 버퍼를 넘겨도 멈추지 않는다
+/// (#735: 알림 명령·`git` 이 멈추면 감시기·보고서 생성 전체가 무기한 매달리던 문제).
+pub fn run_limited(
+    mut cmd: std::process::Command,
+    timeout: Duration,
+    stdin_bytes: Option<Vec<u8>>,
+) -> std::io::Result<LimitedOutput> {
+    cmd.stdin(if stdin_bytes.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+
+    let out_pipe = child.stdout.take();
+    let err_pipe = child.stderr.take();
+    // 파이프 읽기는 채널로 받는다. 상한을 넘겨 자식을 죽여도 손자 프로세스가 파이프를 쥐고 있으면
+    // `read_to_end` 가 끝나지 않을 수 있어, 일정 시간만 기다리고 포기한다.
+    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
+    if let Some(mut s) = out_pipe {
+        thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = Read::read_to_end(&mut s, &mut b);
+            let _ = out_tx.send(b);
+        });
+    }
+    let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
+    if let Some(mut s) = err_pipe {
+        thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = Read::read_to_end(&mut s, &mut b);
+            let _ = err_tx.send(b);
+        });
+    }
+    if let (Some(mut sink), Some(data)) = (child.stdin.take(), stdin_bytes) {
+        // 자식이 입력을 읽지 않고 멈춰도 여기서 막히지 않게 따로 쓴다.
+        let _ = thread::spawn(move || {
+            let _ = Write::write_all(&mut sink, &data);
+        });
+    }
+
+    let status = wait_child_with_timeout(&mut child, timeout);
+    let timed_out = status.is_none();
+    let wait = Duration::from_millis(500);
+    let stdout = out_rx
+        .recv_timeout(wait)
+        .map(|b| String::from_utf8_lossy(&b).to_string())
+        .unwrap_or_else(|_| String::from("[출력을 읽지 못했습니다]"));
+    let stderr = err_rx
+        .recv_timeout(wait)
+        .map(|b| String::from_utf8_lossy(&b).to_string())
+        .unwrap_or_default();
+    Ok(LimitedOutput {
+        status,
+        stdout,
+        stderr,
+        timed_out,
+    })
+}
+
+/// 오류 메시지의 마지막 `max_chars` 글자만 남긴다.
+pub fn tail_chars(s: &str, max_chars: usize) -> String {
+    let t = s.trim();
+    let n = t.chars().count();
+    if n <= max_chars {
+        return t.to_string();
+    }
+    t.chars().skip(n - max_chars).collect()
+}
+
 /// 고유 임시 파일(`create_new`), 심볼릭 링크 거부, 기존 권한 승계, `sync_all` 후 원자적 교체 (#702).
 pub fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
     let parent = match path.parent() {
@@ -890,6 +974,12 @@ impl DiscordClient {
         self.call("POST", &format!("/channels/{cid}/messages"), Some(&payload))?;
         Ok(())
     }
+}
+
+/// Discord 알림이 설정되어 있는가. `notify_discord` 의 `false` 가 '설정 없음'인지 '보내지 못함'인지
+/// 가라내는 데 쓴다(#735).
+pub fn discord_configured(cfg: &BTreeMap<String, String>) -> bool {
+    DiscordClient::from_cfg(cfg).is_some()
 }
 
 pub fn notify_discord(cfg: &BTreeMap<String, String>, title: &str, color: u32, lines: &[String]) -> bool {
