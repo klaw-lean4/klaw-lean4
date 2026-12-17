@@ -1,13 +1,19 @@
 //! 메모리 압력(PSI) 감시기 — OOM으로 서버가 먹통이 되기 전에 우리 계정의 빌드만 먼저 멈춘다 (#150).
 //! Python `ops/server/bin/psi_guard.py`의 Rust 포팅.
+//!
+//! #735: 표본을 읽지 못한 것을 `ok` 로 바꾸지 않고, 동결·유닛 중지·알림이 실패하면 상태·알림·
+//! 종료 코드에 남긴다. 알림 명령과 `systemctl` 에는 시간 상한을 걸고, 종료할 때는 동결을 풀고
+//! 내려 둔 유닛을 다시 띄운다.
 
-use klaw_ops::{install_stop_handlers, json_escape, now_unix, stop_requested};
+use klaw_ops::{
+    install_stop_handlers, json_escape, now_unix, run_limited, stop_requested, tail_chars,
+    write_atomic,
+};
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -45,26 +51,55 @@ impl Default for Thresholds {
     }
 }
 
-pub fn parse_pressure(text: &str) -> (f64, f64) {
-    let (mut some, mut full) = (0.0, 0.0);
-    for line in text.lines() {
+/// `/proc/pressure/memory` 의 `some`·`full` 두 줄에서 `avg10` 을 읽는다.
+///
+/// 읽지 못한 표본을 `(0.0, 0.0)` 으로 돌려주면, 가용 메모리가 게이트 아래여도 압력이 0 인
+/// 것처럼 보여 동결·유닛 중지가 일어나지 않는다(#735). 그래서 다음을 모두 오류로 본다.
+/// - 빈 파일·`some`/`full` 줄 누락·`avg10` 없는 줄
+/// - `NaN`·`inf`·음수·100 초과 (Rust 는 `NaN` 파싱에 성공하고 모든 비교가 거짓이다)
+/// - 같은 종류의 줄이 두 번 나오는 경우(어느 값이 참인지 알 수 없다)
+pub fn parse_pressure(text: &str) -> Result<(f64, f64), String> {
+    let (mut some, mut full) = (None, None);
+    for (idx, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
         let mut parts = line.split_whitespace();
         let Some(kind) = parts.next() else { continue };
-        for kv in parts {
-            if let Some((k, v)) = kv.split_once('=') {
-                if k == "avg10" {
-                    if let Ok(val) = v.parse::<f64>() {
-                        if kind == "some" {
-                            some = val;
-                        } else if kind == "full" {
-                            full = val;
-                        }
-                    }
-                }
-            }
+        if kind != "some" && kind != "full" {
+            return Err(format!(
+                "{}번째 줄의 종류를 알 수 없습니다: {}",
+                idx + 1,
+                tail_chars(line, 80)
+            ));
         }
+        let avg10 = parts
+            .filter_map(|kv| kv.split_once('='))
+            .find(|(k, _)| *k == "avg10")
+            .map(|(_, v)| v);
+        let Some(raw) = avg10 else {
+            return Err(format!("{kind} 줄에 avg10 이 없습니다: {}", tail_chars(line, 80)));
+        };
+        let val = raw
+            .parse::<f64>()
+            .map_err(|_| format!("{kind} avg10 값이 숫자가 아닙니다: {raw}"))?;
+        if !val.is_finite() {
+            return Err(format!("{kind} avg10 값이 유한한 수가 아닙니다: {raw}"));
+        }
+        if !(0.0..=100.0).contains(&val) {
+            return Err(format!("{kind} avg10 값이 0~100 밖입니다: {raw}"));
+        }
+        let slot = if kind == "some" { &mut some } else { &mut full };
+        if slot.is_some() {
+            return Err(format!("{kind} 줄이 두 번 나옵니다({}번째 줄)", idx + 1));
+        }
+        *slot = Some(val);
     }
-    (some, full)
+    match (some, full) {
+        (Some(s), Some(f)) => Ok((s, f)),
+        (None, _) => Err("압력 표본에 some 줄이 없습니다".to_string()),
+        (_, None) => Err("압력 표본에 full 줄이 없습니다".to_string()),
+    }
 }
 
 /// `MemAvailable:` 를 MB 로 읽는다. 항목이 없거나 값을 읽지 못하면 `None`(#657).
@@ -85,9 +120,15 @@ pub fn parse_meminfo(text: &str) -> Option<i64> {
 }
 
 pub fn read_sample(pressure: &Path, meminfo: &Path) -> std::io::Result<Sample> {
-    let (some, full) = parse_pressure(&fs::read_to_string(pressure)?);
-    let text = fs::read_to_string(meminfo)?;
-    let avail = parse_meminfo(&text).ok_or_else(|| {
+    let text = fs::read_to_string(pressure)?;
+    let (some, full) = parse_pressure(&text).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{}: {e}", pressure.display()),
+        )
+    })?;
+    let mem = fs::read_to_string(meminfo)?;
+    let avail = parse_meminfo(&mem).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
@@ -187,52 +228,89 @@ fn freeze_file(root: &Path, target: &str) -> PathBuf {
     }
 }
 
-fn set_freeze(root: &Path, target: &str, value: bool, dry: bool) -> bool {
+/// 동결 상태를 쓴다. 파일이 없거나 쓰지 못하면 이유를 돌려준다(#735: 조용한 재시도 금지).
+fn set_freeze(root: &Path, target: &str, value: bool, dry: bool) -> Result<(), String> {
     let f = freeze_file(root, target);
     if !f.exists() {
-        return false;
+        return Err(format!("cgroup 파일이 없습니다: {}", f.display()));
     }
     if dry {
-        return true;
+        return Ok(());
     }
-    fs::write(f, if value { "1" } else { "0" }).is_ok()
+    fs::write(&f, if value { "1" } else { "0" }).map_err(|e| format!("{}: {e}", f.display()))
 }
 
-fn user_unit(action: &str, unit: &str, dry: bool) -> bool {
+fn user_unit(action: &str, unit: &str, dry: bool, timeout: Duration) -> Result<(), String> {
     if dry {
-        return true;
+        return Ok(());
     }
-    Command::new("systemctl")
-        .args(["--user", action, unit])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    let mut cmd = Command::new("systemctl");
+    cmd.args(["--user", action, unit]);
+    let out = run_limited(cmd, timeout, None).map_err(|e| format!("systemctl 실행 실패: {e}"))?;
+    if out.timed_out {
+        return Err(format!(
+            "systemctl --user {action} {unit}: {:.0}초 안에 끝나지 않아 중단했습니다",
+            timeout.as_secs_f64()
+        ));
+    }
+    match out.status {
+        Some(st) if st.success() => Ok(()),
+        Some(st) => Err(format!(
+            "systemctl --user {action} {unit}: exit {:?}{}",
+            st.code(),
+            if out.stderr.trim().is_empty() {
+                String::new()
+            } else {
+                format!(": {}", tail_chars(&out.stderr, 200))
+            }
+        )),
+        None => Err(format!("systemctl --user {action} {unit}: 종료 상태를 알 수 없습니다")),
+    }
 }
 
+/// 상태 JSON. 유한하지 않은 수는 `null` 로 적어 유효하지 않은 JSON(`NaN`)을 만들지 않는다(#735).
 pub fn status_payload(
     level: &str,
     prev: &str,
-    s: Sample,
+    sample_kind: &str,
+    s: Option<Sample>,
     actions: &[String],
     frozen: &[String],
     stopped: &[String],
+    errors: &[String],
 ) -> String {
+    let num = |v: f64| -> String {
+        if v.is_finite() {
+            format!("{v:.2}")
+        } else {
+            "null".to_string()
+        }
+    };
     let fmt_arr = |v: &[String]| -> String {
         let items: Vec<String> = v.iter().map(|x| json_escape(x)).collect();
         format!("[{}]", items.join(","))
     };
     format!(
-        "{{\"level\":{},\"prev\":{},\"some_avg10\":{:.2},\"full_avg10\":{:.2},\"avail_mb\":{},\"actions\":{},\"frozen\":{},\"stopped\":{},\"ts\":{}}}",
+        "{{\"level\":{},\"prev\":{},\"sample\":{},\"some_avg10\":{},\"full_avg10\":{},\"avail_mb\":{},\"actions\":{},\"frozen\":{},\"stopped\":{},\"errors\":{},\"ts\":{}}}",
         json_escape(level),
         json_escape(prev),
-        s.some_avg10,
-        s.full_avg10,
-        s.avail_mb,
+        json_escape(sample_kind),
+        match s {
+            Some(v) => num(v.some_avg10),
+            None => "null".to_string(),
+        },
+        match s {
+            Some(v) => num(v.full_avg10),
+            None => "null".to_string(),
+        },
+        match s {
+            Some(v) => v.avail_mb.to_string(),
+            None => "null".to_string(),
+        },
         fmt_arr(actions),
         fmt_arr(frozen),
         fmt_arr(stopped),
+        fmt_arr(errors),
         now_unix() as i64
     )
 }
@@ -244,40 +322,32 @@ pub fn split_command(cmd: &str) -> Option<(String, Vec<String>)> {
     Some((prog.to_string(), parts.map(str::to_string).collect()))
 }
 
-fn fire_notify(cmd: &str, payload: &str, dry: bool) {
+/// 알림 명령에 상태를 넘긴다. 실패·시간 초과는 이유를 돌려준다(#735).
+fn fire_notify(cmd: &str, payload: &str, dry: bool, timeout: Duration) -> Result<(), String> {
     if dry || cmd.trim().is_empty() {
-        return;
+        return Ok(());
     }
-    // 인자가 붙은 `--notify-cmd` 도 실행하고, 실패는 조용히 삼키지 않고 표준 오류에 남긴다(#657).
     let Some((prog, argv)) = split_command(cmd) else {
-        return;
+        return Ok(());
     };
-    match Command::new(&prog)
-        .args(&argv)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(mut child) => {
-            if let Some(mut stdin) = child.stdin.take() {
-                if let Err(e) = stdin.write_all(payload.as_bytes()) {
-                    eprintln!("psi_guard: 알림 명령에 상태를 전달하지 못했습니다: {cmd}: {e}");
-                }
-            }
-            match child.wait() {
-                Ok(st) if !st.success() => {
-                    eprintln!("psi_guard: 알림 명령이 실패했습니다: {cmd} ({st})")
-                }
-                Ok(_) => {}
-                Err(e) => eprintln!("psi_guard: 알림 명령 종료를 기다리지 못했습니다: {cmd}: {e}"),
-            }
-        }
-        Err(e) => eprintln!("psi_guard: 알림 명령을 실행할 수 없습니다: {cmd}: {e}"),
+    let mut c = Command::new(&prog);
+    c.args(&argv);
+    let out = run_limited(c, timeout, Some(payload.as_bytes().to_vec()))
+        .map_err(|e| format!("알림 명령을 실행할 수 없습니다: {cmd}: {e}"))?;
+    if out.timed_out {
+        return Err(format!(
+            "알림 명령이 {:.0}초 안에 끝나지 않아 중단했습니다: {cmd}",
+            timeout.as_secs_f64()
+        ));
+    }
+    match out.status {
+        Some(st) if st.success() => Ok(()),
+        Some(st) => Err(format!("알림 명령이 실패했습니다: {cmd} ({st})")),
+        None => Err(format!("알림 명령의 종료 상태를 알 수 없습니다: {cmd}")),
     }
 }
 
-pub const USAGE: &str = "쓰기: klaw-psi-guard [--freeze <cgroup>]... [--stop <unit>]... [--interval 초] [--calm-secs 초] [--status <경로>] [--notify-cmd <명령>] [--pressure <경로>] [--meminfo <경로>] [--once] [--release] [--dry-run] | --help";
+pub const USAGE: &str = "쓰기: klaw-psi-guard [--freeze <cgroup>]... [--stop <unit>]... [--interval 초] [--calm-secs 초] [--action-timeout 초] [--status <경로>] [--notify-cmd <명령>] [--pressure <경로>] [--meminfo <경로>] [--once] [--release] [--dry-run] | --help";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
@@ -285,6 +355,7 @@ pub struct Config {
     pub stop_targets: Vec<String>,
     pub interval: f64,
     pub calm_secs: f64,
+    pub action_timeout: f64,
     pub status_file: String,
     pub notify_cmd: String,
     pub pressure: PathBuf,
@@ -301,6 +372,7 @@ impl Default for Config {
             stop_targets: Vec::new(),
             interval: 2.0,
             calm_secs: 60.0,
+            action_timeout: 10.0,
             status_file: String::new(),
             notify_cmd: String::new(),
             pressure: PathBuf::from("/proc/pressure/memory"),
@@ -362,6 +434,10 @@ pub fn parse_args(args: &[String]) -> Result<Config, ArgError> {
                 let raw = take_value(args, &mut i, "--calm-secs")?;
                 cfg.calm_secs = positive_secs("--calm-secs", &raw)?;
             }
+            "--action-timeout" => {
+                let raw = take_value(args, &mut i, "--action-timeout")?;
+                cfg.action_timeout = positive_secs("--action-timeout", &raw)?;
+            }
             "--status" => cfg.status_file = take_value(args, &mut i, "--status")?,
             "--notify-cmd" => cfg.notify_cmd = take_value(args, &mut i, "--notify-cmd")?,
             "--pressure" => cfg.pressure = PathBuf::from(take_value(args, &mut i, "--pressure")?),
@@ -395,6 +471,7 @@ fn main() {
         stop_targets,
         interval,
         calm_secs,
+        action_timeout,
         status_file,
         notify_cmd,
         pressure,
@@ -403,13 +480,22 @@ fn main() {
         release,
         dry_run,
     } = cfg;
+    let timeout = Duration::from_secs_f64(action_timeout.max(0.05));
 
     let root = cgroup_root();
     if release {
+        let mut failed = 0;
         for t in &freeze_targets {
-            if set_freeze(&root, t, false, dry_run) {
-                println!("psi_guard: {t} 풀림 (--release)");
+            match set_freeze(&root, t, false, dry_run) {
+                Ok(()) => println!("psi_guard: {t} 풀림 (--release)"),
+                Err(e) => {
+                    eprintln!("psi_guard: {t} 동결을 풀지 못했습니다: {e}");
+                    failed += 1;
+                }
             }
+        }
+        if failed > 0 {
+            std::process::exit(1);
         }
         return;
     }
@@ -420,12 +506,31 @@ fn main() {
     let mut calm_since: Option<f64> = None;
     let mut frozen: BTreeSet<String> = BTreeSet::new();
     let mut stopped: BTreeSet<String> = BTreeSet::new();
+    let mut last_errors: Vec<String> = Vec::new();
+    let mut exit_code = 0;
     let start = Instant::now();
 
-    // 시작 때 이전 실행이 남긴 멈춤을 먼저 푼다
+    // 시작 때 이전 실행이 남긴 멈춤을 먼저 푼다. 풀지 못한 대상은 `pending_thaw` 에 넣어
+    // 정상 수준 판정마다 다시 시도하고, 오류는 첫 판정의 오류 집합에 합쳐 알림이
+    // 나가게 한다(리뷰 지적: 상태 파일에만 남고 알림이 없던 문제).
+    let mut startup_errors: Vec<String> = Vec::new();
+    let mut pending_thaw: BTreeSet<String> = BTreeSet::new();
     for t in &freeze_targets {
-        set_freeze(&root, t, false, dry_run);
+        if let Err(e) = set_freeze(&root, t, false, dry_run) {
+            eprintln!("psi_guard: 시작하며 {t} 동결을 풀지 못했습니다: {e}");
+            startup_errors.push(format!("{t} 동결 해제 실패: {e}"));
+            pending_thaw.insert(t.clone());
+        }
     }
+    // 이전 실행이 남긴 `crit` 상태 파일이 그대로 남지 않게, 시작 상태를 먼저 적는다.
+    if !status_file.is_empty() && !dry_run {
+        let payload = status_payload("ok", "", "start", None, &[], &[], &[], &startup_errors);
+        if let Err(e) = write_atomic(Path::new(&status_file), &payload) {
+            eprintln!("psi_guard: 상태 파일을 쓰지 못했습니다: {status_file}: {e}");
+            exit_code = 1;
+        }
+    }
+    let mut first = true;
 
     while !stop_requested() {
         let now = start.elapsed().as_secs_f64();
@@ -434,49 +539,144 @@ fn main() {
                 let (nxt, new_calm) = next_level(level, s, &thresholds, calm_since, now, calm_secs);
                 calm_since = new_calm;
                 let mut actions: Vec<String> = Vec::new();
+                let mut errors: Vec<String> = Vec::new();
                 if nxt == "crit" {
                     for t in &freeze_targets {
-                        if !frozen.contains(t) && set_freeze(&root, t, true, dry_run) {
-                            frozen.insert(t.clone());
-                            actions.push(format!("{t} 멈춤"));
+                        if frozen.contains(t) {
+                            continue;
+                        }
+                        match set_freeze(&root, t, true, dry_run) {
+                            Ok(()) => {
+                                frozen.insert(t.clone());
+                                pending_thaw.remove(t);
+                                actions.push(format!("{t} 멈춤"));
+                            }
+                            Err(e) => errors.push(format!("{t} 동결 실패: {e}")),
                         }
                     }
                     for u in &stop_targets {
-                        if !stopped.contains(u) && user_unit("stop", u, dry_run) {
-                            stopped.insert(u.clone());
-                            actions.push(format!("{u} 내림"));
+                        if stopped.contains(u) {
+                            continue;
+                        }
+                        match user_unit("stop", u, dry_run, timeout) {
+                            Ok(()) => {
+                                stopped.insert(u.clone());
+                                actions.push(format!("{u} 내림"));
+                            }
+                            Err(e) => errors.push(format!("{u} 중지 실패: {e}")),
                         }
                     }
-                } else if nxt == "ok" && (!frozen.is_empty() || !stopped.is_empty()) {
-                    for t in frozen.iter().cloned().collect::<Vec<_>>() {
-                        if set_freeze(&root, &t, false, dry_run) {
-                            frozen.remove(&t);
-                            actions.push(format!("{t} 풀림"));
+                } else if nxt == "ok" {
+                    if !frozen.is_empty() {
+                        for t in frozen.iter().cloned().collect::<Vec<_>>() {
+                            match set_freeze(&root, &t, false, dry_run) {
+                                Ok(()) => {
+                                    frozen.remove(&t);
+                                    actions.push(format!("{t} 풀림"));
+                                }
+                                Err(e) => errors.push(format!("{t} 동결 해제 실패: {e}")),
+                            }
                         }
                     }
-                    for u in stopped.iter().cloned().collect::<Vec<_>>() {
-                        if user_unit("start", &u, dry_run) {
-                            stopped.remove(&u);
-                            actions.push(format!("{u} 다시 띄움"));
+                    if !stopped.is_empty() {
+                        for u in stopped.iter().cloned().collect::<Vec<_>>() {
+                            match user_unit("start", &u, dry_run, timeout) {
+                                Ok(()) => {
+                                    stopped.remove(&u);
+                                    actions.push(format!("{u} 다시 띄움"));
+                                }
+                                Err(e) => errors.push(format!("{u} 다시 띄우기 실패: {e}")),
+                            }
                         }
                     }
                 }
-                if nxt != level || !actions.is_empty() || once {
+                if nxt == "ok" {
+                    for t in pending_thaw.iter().cloned().collect::<Vec<_>>() {
+                        if frozen.contains(&t) {
+                            continue;
+                        }
+                        match set_freeze(&root, &t, false, dry_run) {
+                            Ok(()) => {
+                                pending_thaw.remove(&t);
+                                actions.push(format!("{t} 풀림"));
+                            }
+                            Err(e) => {
+                                let msg = format!("{t} 동결 해제 실패: {e}");
+                                if !errors.contains(&msg) {
+                                    errors.push(msg);
+                                }
+                            }
+                        }
+                    }
+                }
+                for e in startup_errors.drain(..) {
+                    if !errors.contains(&e) {
+                        errors.push(e);
+                    }
+                }
+                let errors_changed = errors != last_errors;
+                if first || nxt != level || !actions.is_empty() || errors_changed || once {
                     let fv: Vec<String> = frozen.iter().cloned().collect();
                     let sv: Vec<String> = stopped.iter().cloned().collect();
-                    let payload = status_payload(nxt, level, s, &actions, &fv, &sv);
+                    let payload =
+                        status_payload(nxt, level, "ok", Some(s), &actions, &fv, &sv, &errors);
                     println!("{payload}");
                     if !status_file.is_empty() && !dry_run {
-                        let _ = fs::write(&status_file, &payload);
+                        if let Err(e) = write_atomic(Path::new(&status_file), &payload) {
+                            eprintln!("psi_guard: 상태 파일을 쓰지 못했습니다: {status_file}: {e}");
+                            exit_code = 1;
+                        }
                     }
-                    if nxt != level {
-                        fire_notify(&notify_cmd, &payload, dry_run);
+                    if nxt != level || errors_changed {
+                        if let Err(e) = fire_notify(&notify_cmd, &payload, dry_run, timeout) {
+                            eprintln!("psi_guard: {e}");
+                            exit_code = 1;
+                        }
                     }
                     level = nxt;
+                    first = false;
                 }
+                for e in &errors {
+                    eprintln!("psi_guard: {e}");
+                }
+                last_errors = errors;
             }
             Err(e) => {
                 eprintln!("psi_guard: 표본 읽기 실패: {e}");
+                let msg = format!("표본 읽기 실패: {e}");
+                let mut cur_errors: Vec<String> = startup_errors.drain(..).collect();
+                if !cur_errors.contains(&msg) {
+                    cur_errors.push(msg.clone());
+                }
+                let errors_changed = cur_errors != last_errors;
+                if once || errors_changed {
+                    let fv: Vec<String> = frozen.iter().cloned().collect();
+                    let sv: Vec<String> = stopped.iter().cloned().collect();
+                    let payload = status_payload(
+                        level,
+                        level,
+                        "unreadable",
+                        None,
+                        &[],
+                        &fv,
+                        &sv,
+                        &cur_errors,
+                    );
+                    println!("{payload}");
+                    if !status_file.is_empty() && !dry_run {
+                        if let Err(e) = write_atomic(Path::new(&status_file), &payload) {
+                            eprintln!("psi_guard: 상태 파일을 쓰지 못했습니다: {status_file}: {e}");
+                            exit_code = 1;
+                        }
+                    }
+                    if errors_changed {
+                        if let Err(e) = fire_notify(&notify_cmd, &payload, dry_run, timeout) {
+                            eprintln!("psi_guard: {e}");
+                            exit_code = 1;
+                        }
+                    }
+                }
+                last_errors = cur_errors;
             }
         }
         if once {
@@ -492,21 +692,37 @@ fn main() {
         }
     }
 
-    // 종료 시 멈춘 cgroup을 모두 푼다
+    // 종료할 때 멈춘 cgroup 을 모두 풀고, 내려 둔 유닛을 다시 띄운다(#735).
     for t in &freeze_targets {
-        set_freeze(&root, t, false, dry_run);
+        if let Err(e) = set_freeze(&root, t, false, dry_run) {
+            eprintln!("psi_guard: 종료하며 {t} 동결을 풀지 못했습니다: {e}");
+            exit_code = 1;
+        }
+    }
+    for u in stopped.iter() {
+        match user_unit("start", u, dry_run, timeout) {
+            Ok(()) => println!("psi_guard: {u} 다시 띄움 (종료)"),
+            Err(e) => {
+                eprintln!("psi_guard: 종료하며 {u} 를 다시 띄우지 못했습니다: {e}");
+                exit_code = 1;
+            }
+        }
+    }
+    // 종료 코드는 종료 시점의 미해소 오류 기준이다: 한때 오류였다가 복구됐으면 0이다.
+    if exit_code != 0 || !last_errors.is_empty() {
+        std::process::exit(1);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use klaw_ops::parse_json;
+    use klaw_ops::{parse_json, JVal};
 
     #[test]
     fn test_parse_pressure_and_meminfo() {
         let p = "some avg10=12.50 avg60=3.00 avg300=1.00 total=22\nfull avg10=0.40 avg60=0.00 avg300=0.00 total=19\n";
-        assert_eq!(parse_pressure(p), (12.5, 0.4));
+        assert_eq!(parse_pressure(p), Ok((12.5, 0.4)));
         assert_eq!(
             parse_meminfo("MemTotal: 48000000 kB\nMemAvailable: 4194304 kB\n"),
             Some(4096)
@@ -515,6 +731,64 @@ mod tests {
         assert_eq!(parse_meminfo("MemTotal: 48000000 kB\nMemFree: 1000 kB\n"), None);
         assert_eq!(parse_meminfo("MemAvailable: abc kB\n"), None);
         assert_eq!(parse_meminfo(""), None);
+    }
+
+    #[test]
+    fn test_issue_735_parse_pressure_rejects_unreadable_samples() {
+        // 빈 파일·쓰레기·한 줄 누락은 (0.0, 0.0) 이 아니라 오류다.
+        for bad in [
+            "",
+            "\n\n",
+            "garbage\n",
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=1\n",
+            "full avg10=0.00 avg60=0.00 avg300=0.00 total=1\n",
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\ncpu avg10=1.00\n",
+            "some avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+            "some avg10=abc\nfull avg10=0.00\n",
+        ] {
+            assert!(parse_pressure(bad).is_err(), "읽지 못한 표본: {bad:?}");
+        }
+        // NaN·inf·음수·100 초과·중복 줄도 오류다.
+        for bad in [
+            "some avg10=NaN avg60=0 avg300=0\nfull avg10=0.00 avg60=0 avg300=0\n",
+            "some avg10=inf avg60=0 avg300=0\nfull avg10=0.00 avg60=0 avg300=0\n",
+            "some avg10=0.00 avg60=0 avg300=0\nfull avg10=-0.01 avg60=0 avg300=0\n",
+            "some avg10=100.01 avg60=0 avg300=0\nfull avg10=0.00 avg60=0 avg300=0\n",
+            "some avg10=1.00 avg60=0 avg300=0\nsome avg10=2.00 avg60=0 avg300=0\nfull avg10=0.00 avg60=0 avg300=0\n",
+        ] {
+            assert!(parse_pressure(bad).is_err(), "잘못된 값: {bad:?}");
+        }
+        assert_eq!(
+            parse_pressure("some avg10=0.00 avg60=0 avg300=0\nfull avg10=0.00 avg60=0 avg300=0\n"),
+            Ok((0.0, 0.0))
+        );
+    }
+
+    #[test]
+    fn test_issue_735_status_payload_keeps_json_valid_for_nan_and_unknown_sample() {
+        let nan = Sample { some_avg10: f64::NAN, full_avg10: f64::INFINITY, avail_mb: 10 };
+        let s = status_payload("warn", "ok", "ok", Some(nan), &[], &[], &[], &[]);
+        let v = parse_json(&s).expect("NaN 이 든 상태도 유효한 JSON 이어야 한다");
+        assert_eq!(v.get("some_avg10"), Some(&JVal::Null));
+        assert_eq!(v.get("full_avg10"), Some(&JVal::Null));
+
+        let u = status_payload(
+            "ok",
+            "ok",
+            "unreadable",
+            None,
+            &[],
+            &[],
+            &[],
+            &["표본 읽기 실패: x".to_string()],
+        );
+        let v = parse_json(&u).expect("valid json");
+        assert_eq!(v.get("sample").and_then(JVal::as_str), Some("unreadable"));
+        assert_eq!(v.get("avail_mb"), Some(&JVal::Null));
+        assert_eq!(
+            v.get("errors").and_then(JVal::as_arr).map(|a| a.len()),
+            Some(1)
+        );
     }
 
     #[test]
@@ -578,10 +852,7 @@ mod tests {
                 s.avail_mb,
                 raw_level(s, &Thresholds::default())
             ),
-            Err(e) => assert!(
-                !e.to_string().is_empty(),
-                "표본 오류에 이유가 있어야 한다"
-            ),
+            Err(e) => assert!(!e.to_string().is_empty(), "표본 오류에 이유가 있어야 한다"),
         }
     }
 
@@ -596,6 +867,7 @@ mod tests {
         assert!(matches!(parse_args(&a(&["--interval", "abc"])), Err(ArgError::Invalid(_))));
         assert!(matches!(parse_args(&a(&["--interval", "0"])), Err(ArgError::Invalid(_))));
         assert!(matches!(parse_args(&a(&["--calm-secs", "-5"])), Err(ArgError::Invalid(_))));
+        assert!(matches!(parse_args(&a(&["--action-timeout", "0"])), Err(ArgError::Invalid(_))));
         assert!(matches!(parse_args(&a(&["--freeze"])), Err(ArgError::Invalid(_))));
         assert!(matches!(parse_args(&a(&["--freeze", "--stop", "u"])), Err(ArgError::Invalid(_))));
         assert!(matches!(parse_args(&a(&["once"])), Err(ArgError::Invalid(_))));
@@ -611,6 +883,8 @@ mod tests {
             "2.5",
             "--calm-secs",
             "30",
+            "--action-timeout",
+            "1.5",
             "--once",
             "--dry-run",
             "--notify-cmd",
@@ -621,6 +895,7 @@ mod tests {
         assert_eq!(ok.stop_targets, vec!["search.service"]);
         assert_eq!(ok.interval, 2.5);
         assert_eq!(ok.calm_secs, 30.0);
+        assert_eq!(ok.action_timeout, 1.5);
         assert!(ok.once && ok.dry_run && !ok.release);
         assert_eq!(ok.notify_cmd, "/opt/bin/notify --tag x");
     }
@@ -642,7 +917,7 @@ mod tests {
     #[test]
     fn test_status_payload_json() {
         let warn = Sample { some_avg10: 12.0, full_avg10: 0.0, avail_mb: 12000 };
-        let s = status_payload("warn", "ok", warn, &["x 멈춤".into()], &["x".into()], &[]);
+        let s = status_payload("warn", "ok", "ok", Some(warn), &["x 멈춤".into()], &["x".into()], &[], &[]);
         let v = parse_json(&s).expect("valid json");
         assert_eq!(v.get("level").and_then(|x| x.as_str()), Some("warn"));
         assert_eq!(v.get("prev").and_then(|x| x.as_str()), Some("ok"));
