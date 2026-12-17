@@ -13,7 +13,7 @@ use num_traits::{One, Zero};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::OnceLock;
@@ -170,9 +170,12 @@ fn frac(den: &str, num: &str) -> Option<Q> {
     Some(n / q_int(d))
 }
 
-fn won(s: &str) -> Q {
+fn won(s: &str) -> Option<Q> {
     let clean: String = s.chars().filter(|&c| !is_space(c)).collect();
-    q_int(krw(&clean).unwrap_or_else(|_| BigInt::zero()))
+    if clean.is_empty() {
+        return None;
+    }
+    krw(&clean).ok().map(q_int)
 }
 
 fn sentences(text: &str) -> Vec<String> {
@@ -212,7 +215,7 @@ fn cap_of(s: &str) -> Option<CapSpec> {
         return Some((true, q_int(BigInt::from(k)), m.name("base").unwrap().as_str().trim().to_string()));
     }
     if let Some(m) = r_law_amt().captures(s) {
-        return Some((false, won(m.name("amt").unwrap().as_str()), String::new()));
+        return Some((false, won(m.name("amt").unwrap().as_str())?, String::new()));
     }
     if let Some(m) = r_law_base().captures(s) {
         return Some((true, Q::one(), m.name("base").unwrap().as_str().trim().to_string()));
@@ -355,9 +358,22 @@ fn basic_bounds(rows: &[String]) -> HashMap<(i64, i64), (Option<Q>, Option<Q>)> 
             continue;
         }
         let rate = mr.and_then(|m| frac(&m[1], &m[2]));
-        let amt = ma.map(|m| won(m.name("amt").unwrap().as_str()));
+        let amt = ma.and_then(|m| won(m.name("amt").unwrap().as_str()));
         for a in refs {
-            per.entry(a).or_insert_with(|| (rate.clone(), amt.clone()));
+            per.entry(a)
+                .and_modify(|(prev_r, prev_a): &mut (Option<Q>, Option<Q>)| {
+                    if let Some(ref r) = rate {
+                        if prev_r.as_ref().map_or(true, |p| r > p) {
+                            *prev_r = Some(r.clone());
+                        }
+                    }
+                    if let Some(ref am) = amt {
+                        if prev_a.as_ref().map_or(true, |p| am > p) {
+                            *prev_a = Some(am.clone());
+                        }
+                    }
+                })
+                .or_insert_with(|| (rate.clone(), amt.clone()));
         }
     }
     per
@@ -835,7 +851,7 @@ fn scan(laws: &[Law]) -> (Vec<ChainRec>, HashMap<String, usize>) {
                     .unwrap_or((None, None));
                 if rows.is_empty() && uniq_arts.len() == 1 {
                     prate = mr_g.as_ref().and_then(|m| frac(&m[1], &m[2]));
-                    pamt = ma_g.as_ref().map(|m| won(m.name("amt").unwrap().as_str()));
+                    pamt = ma_g.as_ref().and_then(|m| won(m.name("amt").unwrap().as_str()));
                 }
                 let dclamp = decree_clamp(&t, Some(&c.main));
                 let mut variants: Vec<(&str, Option<Q>, bool, bool, Q)> = vec![(
@@ -1039,12 +1055,16 @@ fn lean_item(it: &Item) -> String {
 }
 
 fn emit(chains: &[ChainRec], out: &Path) -> Vec<String> {
+    let spath = out.join("lean").join("KLawC").join("Surcharges.lean");
     let items: Vec<(usize, usize, &ReadingRec)> = chains
         .iter()
         .enumerate()
         .flat_map(|(k, c)| c.readings.iter().enumerate().map(move |(j, r)| (k, j, r)))
         .collect();
     if items.is_empty() {
+        if spath.exists() {
+            let _ = std::fs::remove_file(&spath);
+        }
         return vec![];
     }
     let mut lines: Vec<String> = vec![
@@ -1157,27 +1177,40 @@ pub fn main(args: &[String]) {
     }
     let laws_path = laws_path.expect("--laws 필요");
     let out = out.expect("--out 필요");
-    let raw = fs::read_to_string(&laws_path).unwrap_or_else(|e| {
-        eprintln!("--laws 읽기 실패: {e}");
+    std::fs::create_dir_all(&out).unwrap();
+    let laws = crate::law::read_laws_compact(&laws_path).unwrap_or_else(|e| {
+        eprintln!("{e}");
         std::process::exit(2);
     });
-    let mut laws = Vec::new();
-    for line in raw.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Some(l) = Law::from_line(line).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::exit(2);
-        }) {
-            laws.push(l);
-        }
-    }
     match run(&laws, &out, no_lean) {
         Ok(res) => println!("{}", res.dumps()),
         Err(e) => {
             eprintln!("{e}");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn won_returns_none_instead_of_zero_on_parse_failure() {
+        assert!(won("알수없는금액").is_none(), "파싱 실패 시 0원 침묵 폴백 금지 (#542)");
+        assert!(won("").is_none());
+        assert_eq!(won("1억"), Some(q_int(BigInt::from(100_000_000i64))));
+    }
+
+    #[test]
+    fn basic_bounds_takes_max_across_duplicate_article_rows() {
+        let rows = vec![
+            "위반1 | 법 제10조제1항 | 100분의 2를 곱한 금액의 범위에서, 1억원 이내에서".to_string(),
+            "위반2 | 법 제10조제1항 | 100분의 5를 곱한 금액의 범위에서, 3억원 이내에서".to_string(),
+        ];
+        let per = basic_bounds(&rows);
+        let (rate, amt) = per.get(&(10000, 1)).expect("제10조제1항 행");
+        assert_eq!(*rate, frac("100", "5"));
+        assert_eq!(*amt, won("3억"));
     }
 }

@@ -23,10 +23,10 @@ def Table.eval : List Row → Nat → Option (Nat × Nat)
   | [], _ => none
   | r :: rs, x => if contains r x then some (r.scaled x, r.den) else eval rs x
 
-/-- 두 선택적 유리수 값이 `outputScale` 배 관계다. -/
+/-- 두 선택적 유리수 값이 유효한 양의 분모를 가지고 `outputScale` 배 관계다 (#607). -/
 def related (outputScale : Nat) : Option (Nat × Nat) → Option (Nat × Nat) → Prop
   | none, none => True
-  | some n, some l => n.1 * l.2 = outputScale * l.1 * n.2
+  | some n, some l => 0 < n.2 ∧ 0 < l.2 ∧ n.1 * l.2 = outputScale * l.1 * n.2
   | _, _ => False
 
 instance (k : Nat) (n l : Option (Nat × Nat)) : Decidable (related k n l) := by
@@ -34,12 +34,14 @@ instance (k : Nat) (n l : Option (Nat × Nat)) : Decidable (related k n l) := by
 
 /-- 한 행의 R1 구조 대응. -/
 def RelR1 (n l : Row) : Prop :=
+  0 < n.den ∧ 0 < l.den ∧
   n.lo = l.lo ∧ n.hi = l.hi ∧ n.loIn = l.loIn ∧ n.hiIn = l.hiIn ∧
   n.base = 10 * l.base ∧ n.thr = l.thr ∧
   n.num * l.den = 10 * l.num * n.den
 
 /-- 한 행의 R2 구조 대응. -/
 def RelR2 (n l : Row) : Prop :=
+  0 < n.den ∧ 0 < l.den ∧
   n.lo = 10 * l.lo ∧ n.hi = l.hi.map (10 * ·) ∧ n.loIn = l.loIn ∧ n.hiIn = l.hiIn ∧
   n.base = 10 * l.base ∧ n.thr = 10 * l.thr ∧
   10 * n.num * l.den = 10 * l.num * n.den
@@ -64,13 +66,13 @@ def Table.correspondsR2 : List Row → List Row → Bool
 
 private theorem relR1_contains (n l : Row) (h : RelR1 n l) (x : Nat) :
     contains n x = contains l x := by
-  rcases h with ⟨hlo, hhi, hloIn, hhiIn, _⟩
+  rcases h with ⟨_, _, hlo, hhi, hloIn, hhiIn, _⟩
   simp only [contains]
   rw [hlo, hhi, hloIn, hhiIn]
 
 private theorem relR2_contains (n l : Row) (h : RelR2 n l) (x : Nat) :
     contains n (10 * x) = contains l x := by
-  rcases h with ⟨hlo, hhi, hloIn, hhiIn, hb, ht, hr⟩
+  rcases h with ⟨_, _, hlo, hhi, hloIn, hhiIn, hb, ht, hr⟩
   clear hb ht hr
   simp only [contains]
   rw [hlo, hhi, hloIn, hhiIn]
@@ -81,8 +83,9 @@ private theorem relR2_contains (n l : Row) (h : RelR2 n l) (x : Nat) :
 
 private theorem relR1_value (n l : Row) (h : RelR1 n l) (x : Nat) :
     related 10 (some (n.scaled x, n.den)) (some (l.scaled x, l.den)) := by
-  rcases h with ⟨_, _, _, _, hb, ht, hr⟩
-  simp only [related, Row.scaled]
+  rcases h with ⟨hnd, hld, _, _, _, _, hb, ht, hr⟩
+  refine ⟨hnd, hld, ?_⟩
+  simp only [Row.scaled]
   rw [hb, ht]
   calc
     (10 * l.base * n.den + (x - l.thr) * n.num) * l.den =
@@ -97,8 +100,9 @@ private theorem relR1_value (n l : Row) (h : RelR1 n l) (x : Nat) :
 
 private theorem relR2_value (n l : Row) (h : RelR2 n l) (x : Nat) :
     related 10 (some (n.scaled (10 * x), n.den)) (some (l.scaled x, l.den)) := by
-  rcases h with ⟨_, _, _, _, hb, ht, hr⟩
-  simp only [related, Row.scaled]
+  rcases h with ⟨hnd, hld, _, _, _, _, hb, ht, hr⟩
+  refine ⟨hnd, hld, ?_⟩
+  simp only [Row.scaled]
   rw [hb, ht]
   have hs : 10 * x - 10 * l.thr = 10 * (x - l.thr) := by omega
   rw [hs]
@@ -165,5 +169,10 @@ theorem counterexample_sound (national localTable : List Row) (inputScale output
     ¬ (∀ y, related outputScale (Table.eval national (inputScale * y)) (Table.eval localTable y)) := by
   intro hall
   exact h (hall x)
+
+-- 분모 0 행은 교차곱 0=0 으로 동치·대응을 통과하지 못한다 (#607).
+example : ¬ related 10 (some (5, 0)) (some (0, 0)) := by decide
+example : correspondsR1 ⟨0, none, 0, 0, 10, 0, true, false⟩ ⟨0, none, 0, 0, 1, 100, true, false⟩ = false := by decide
+example : correspondsR2 ⟨0, none, 0, 0, 10, 0, true, false⟩ ⟨0, none, 0, 0, 1, 100, true, false⟩ = false := by decide
 
 end KLawC.Equiv

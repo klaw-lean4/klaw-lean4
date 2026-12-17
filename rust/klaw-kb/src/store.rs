@@ -23,6 +23,15 @@ impl KbStore {
         })
     }
 
+    pub fn open_existing(root: &Path) -> Result<Self, String> {
+        if !root.is_dir() {
+            return Err(format!("캐시 디렉터리가 존재하지 않습니다: {}", root.display()));
+        }
+        Ok(Self {
+            root: root.to_path_buf(),
+        })
+    }
+
     pub fn path(&self, name: &str) -> PathBuf {
         self.root.join(name)
     }
@@ -33,8 +42,28 @@ impl KbStore {
         let Ok(f) = File::open(&p) else {
             return set;
         };
-        for line in BufReader::new(f).lines().map_while(Result::ok) {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+        let mut rd = BufReader::new(f);
+        let mut raw = Vec::new();
+        let mut bad = 0usize;
+        loop {
+            raw.clear();
+            match rd.read_until(b'\n', &mut raw) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(_) => {
+                    bad += 1;
+                    break;
+                }
+            }
+            let Ok(line) = std::str::from_utf8(&raw) else {
+                bad += 1;
+                continue;
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                bad += 1;
                 continue;
             };
             if let (Some(t), Some(q)) = (
@@ -43,6 +72,9 @@ impl KbStore {
             ) {
                 set.insert((t.to_string(), q.to_string()));
             }
+        }
+        if bad > 0 {
+            eprintln!("[klaw-kb] 경고: queries_done.jsonl 손상 줄 {bad}건 건너뜀");
         }
         set
     }
@@ -101,13 +133,35 @@ impl KbStore {
             return Vec::new();
         };
         let mut set = BTreeSet::new();
-        for line in BufReader::new(f).lines().map_while(Result::ok) {
+        let mut bad = 0usize;
+        let mut rd = BufReader::new(f);
+        let mut raw = Vec::new();
+        loop {
+            raw.clear();
+            match rd.read_until(b'\n', &mut raw) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(_) => {
+                    bad += 1;
+                    break;
+                }
+            }
+            let Ok(line) = std::str::from_utf8(&raw) else {
+                bad += 1;
+                continue;
+            };
             if line.trim().is_empty() {
                 continue;
             }
-            if let Ok(item) = serde_json::from_str::<T>(&line) {
-                set.insert(item);
+            match serde_json::from_str::<T>(line) {
+                Ok(item) => {
+                    set.insert(item);
+                }
+                Err(_) => bad += 1,
             }
+        }
+        if bad > 0 {
+            eprintln!("[klaw-kb] 경고: {} 손상 JSONL 줄 {}건 건너뜀", name, bad);
         }
         set.into_iter().collect()
     }

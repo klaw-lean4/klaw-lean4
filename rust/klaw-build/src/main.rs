@@ -883,6 +883,8 @@ fn skeleton(mut law: Value) -> Value {
     let o = law.as_object_mut().unwrap();
     o.insert("context".into(), Value::Bool(true));
     o.insert("addendum".into(), Value::String(String::new()));
+    o.insert("roundtrip_checked".into(), json!(0));
+    o.insert("roundtrip_ok".into(), json!(0));
     let annexes: Vec<Value> = o.get("annexes").and_then(|x| x.as_array()).cloned().unwrap_or_default().into_iter().map(|mut x| {
         if let Some(m) = x.as_object_mut() {
             m.insert("text".into(), Value::String(String::new()));
@@ -954,20 +956,27 @@ fn context_view(law: Value) -> Value {
 }
 
 /// --files-sha 대조표에서 이번 빌드의 원문 파일 해시만 고른다 (klawc._load_files_sha).
-/// state.json(files_sha256)과 {경로: sha256} 을 모두 받는다.
+/// state.json(files_sha256)과 {경로: sha256} 을 모두 받으며, 쉼표(,)로 구분된 복수 경로를 순서대로 병합한다 (#545).
 fn load_files_sha(path: &str, wanted: &[String]) -> Option<HashMap<String, String>> {
-    let raw = fs::read_to_string(path).ok()?;
-    let v: Value = serde_json::from_str(&raw).ok()?;
-    let data = match v.get("files_sha256") {
-        Some(Value::Object(m)) => m.clone(),
-        _ => v.as_object()?.clone(),
-    };
     let want: HashSet<&str> = wanted.iter().map(|x| x.as_str()).collect();
+    if want.is_empty() {
+        return None;
+    }
     let mut out = HashMap::new();
-    for (k, val) in data {
-        if let (true, Some(h)) = (want.contains(k.as_str()), val.as_str()) {
-            if h.len() == 64 {
-                out.insert(k, h.to_string());
+    for part in path.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let Ok(raw) = fs::read_to_string(part) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
+        let Some(data) = (match v.get("files_sha256") {
+            Some(Value::Object(m)) => Some(m),
+            _ => v.as_object(),
+        }) else {
+            continue;
+        };
+        for (k, val) in data {
+            if let (true, Some(h)) = (want.contains(k.as_str()), val.as_str()) {
+                if h.len() == 64 {
+                    out.entry(k.clone()).or_insert_with(|| h.to_string());
+                }
             }
         }
     }
@@ -1187,33 +1196,106 @@ impl Build {
     }
 }
 
-fn outputs_ready(out: &Path, no_sem: bool, no_lean: bool) -> bool {
-    let ex = |n: &str| out.join(n).exists();
-    if !(ex("summary.json") && ex("faults.jsonl")) {
+fn is_valid_summary_json(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
         return false;
-    }
-    for f in ["brackets.jsonl", "equiv.jsonl", "caps.jsonl", "surcharges.jsonl", "amend_impact.jsonl", "quorum.jsonl"] {
-        if !ex(f) {
+    };
+    let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    obj.get("laws").and_then(Value::as_i64).is_some()
+}
+
+fn is_valid_coverage_json(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    obj.get("parsed").and_then(Value::as_i64).is_some()
+        && (obj.get("units").and_then(Value::as_i64).is_some()
+            || obj.get("total").and_then(Value::as_i64).is_some())
+}
+
+fn is_valid_jsonl_file(path: &Path) -> bool {
+    let Ok(f) = File::open(path) else {
+        return false;
+    };
+    let rd = BufReader::with_capacity(64 * 1024, f);
+    for ln in rd.lines() {
+        let Ok(line) = ln else {
+            return false;
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        if !matches!(serde_json::from_str::<Value>(&line), Ok(Value::Object(_))) {
             return false;
         }
     }
+    true
+}
+
+fn outputs_ready(out: &Path, no_sem: bool, no_lean: bool, has_trty: bool) -> bool {
+    if !is_valid_summary_json(&out.join("summary.json")) {
+        return false;
+    }
+    if !is_valid_jsonl_file(&out.join("faults.jsonl")) {
+        return false;
+    }
+    for f in [
+        "brackets.jsonl",
+        "equiv.jsonl",
+        "caps.jsonl",
+        "surcharges.jsonl",
+        "amend_impact.jsonl",
+        "quorum.jsonl",
+        "deleg.jsonl",
+        "mirrors.jsonl",
+        "limitation.jsonl",
+        "hours.jsonl",
+        "expiry.jsonl",
+    ] {
+        if !is_valid_jsonl_file(&out.join(f)) {
+            return false;
+        }
+    }
+    if has_trty && !is_valid_jsonl_file(&out.join("treaty_cites.jsonl")) {
+        return false;
+    }
     if !no_sem {
-        for f in ["coverage.json", "conflicts.jsonl", "resolved.jsonl", "quantity_conflicts.jsonl", "definition_conflicts.jsonl",
-                  "typing.jsonl", "fines.jsonl", "farkas_conflicts.jsonl", "conflict_groups.jsonl"] {
-            if !ex(f) {
+        if !is_valid_coverage_json(&out.join("coverage.json")) {
+            return false;
+        }
+        for f in [
+            "conflicts.jsonl",
+            "resolved.jsonl",
+            "quantity_conflicts.jsonl",
+            "definition_conflicts.jsonl",
+            "typing.jsonl",
+            "fines.jsonl",
+            "farkas_conflicts.jsonl",
+            "conflict_groups.jsonl",
+            "penalty_targets.jsonl",
+        ] {
+            if !is_valid_jsonl_file(&out.join(f)) {
                 return false;
             }
         }
     }
-    if !no_lean && !out.join("lean").join("KLawC.lean").exists() {
-        return false;
+    if !no_lean {
+        let root_lean = out.join("lean").join("KLawC.lean");
+        if !root_lean.is_file() {
+            return false;
+        }
     }
     true
 }
 
 fn stage_prepare(b: &mut Build) -> R<bool> {
     fs::create_dir_all(&b.out).map_err(e("mkdir out"))?;
-    b.outputs_ok = outputs_ready(&b.out, b.a.no_sem, b.a.no_lean);
+    b.outputs_ok = outputs_ready(&b.out, b.a.no_sem, b.a.no_lean, !b.trty_dirs.is_empty());
     if b.np_layer == Some(false) {
         eprintln!("[주의] 명사구 층 꺼짐: libkiwi 또는 모델 경로가 없습니다 (KLAW_KIWI_LIB, KLAW_KIWI_MODEL). 명사구 층 없이 실행합니다.");
     }
@@ -1320,95 +1402,186 @@ fn stage_parse(b: &mut Build) -> R<bool> {
 
     // 1. 이전 캐시를 한 항목씩 읽어, 지금 파일과 해시가 같은 것만 꺼낸다
     let dbg = std::env::var("KLAW_BUILD_DEBUG").is_ok();
-    let refs = if pc_path.exists() {
-        match pickle::scan(&pc_s) {
-            Ok(r) => Some(r),
-            Err(x) => {
-                if dbg {
-                    eprintln!("[debug] parse cache scan: {x}");
-                }
-                None
-            }
-        }
-    } else {
-        None
-    };
-    if refs.is_some() && b.cur_fsha_pre.is_none() {
-        // 앞 조각이 계산해 둔 원문 해시를 그대로 쓴다 (#328): 다시 재지 않아도 캐시 열쇠를 맞출 수 있다
-        if let Some(fp) = &b.a.files_sha {
-            if let Some(m) = load_files_sha(fp, &all_files) {
-                println!("[1 parse] 원문 해시 재사용 {}/{} (--files-sha)", m.len(), all_files.len());
-                b.cur_fsha_pre = Some(m);
-            }
-        }
-        if b.cur_fsha_pre.is_none() {
-            b.cur_fsha_pre = sha256_many(&all_files, b.effective_jobs()).ok();
-        }
-    }
     let mut writer = if b.a.parse_cache_readonly {
         None
     } else {
         Some(pickle::Writer::create(&new_pc, &ver).map_err(e("parse cache"))?)
     };
-    if let (Some(refs), Some(fsha)) = (refs.as_ref(), b.cur_fsha_pre.as_ref()) {
-        let mut by_sha: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (i, f) in all_files.iter().enumerate() {
-            if let Some(h) = fsha.get(f) {
-                by_sha.entry(h.as_str()).or_default().push(i);
-            }
-        }
-        let r = pickle::stream_entries(&pc_s, refs, &|v| v == ver, &mut |k, v| {
-            let PV::Str(sha) = &k else { return Err(std::io::Error::other("key")) };
-            let PV::Tuple(t) = v else { return Err(std::io::Error::other("entry")) };
-            if t.len() != 3 {
-                return Err(std::io::Error::other("entry len"));
-            }
-            let mut any_miss = false;
-            if let Some(ids) = by_sha.get(sha.as_str()) {
-                for &i in ids {
-                    let f = &all_files[i];
-                    // 골격 전용 캐시 (#328): 문맥 요청만 골격을 재사용하고, 전체 요청은 항상 새로 읽는다.
-                    if i < raw_len || t[2] == PV::None {
-                        any_miss = true;
-                        continue;
-                    }
-                    let mut law = pv_to_json(&t[2])?;
-                    if let Some(o) = law.as_object_mut() {
-                        o.insert("file".into(), Value::String(basename(f)));
-                    }
-                    let (at, n) = hits.put(&std_line(&law)).map_err(std::io::Error::other)?;
-                    got[i] = Got::Law(0, at, n);
-                    n_hit += 1;
-                    used_fshas.insert(sha.clone());
+    if b.a.parse_cache_readonly {
+        // 읽기 전용 모드 (#545): 쉼표(,)로 구분된 복수 캐시 파일을 순서대로 조회한다.
+        // 문맥 요청(i >= raw_len)만 골격을 재사용하므로 주 입력(i < raw_len)은 사전 SHA256 을 생략하고,
+        // --files-sha 가 부분 매칭이면 누락된 문맥 파일만 sha256_many 로 보충 계산한다.
+        let ro_pcs: Vec<(String, _)> = pc_s
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter_map(|p_item| {
+                if !Path::new(p_item).exists() {
+                    return None;
                 }
-                let ent = PV::Tuple(t);
-                if any_miss {
-                    pending.insert(sha.clone(), ent);
-                } else if let Some(w) = writer.as_mut() {
-                    w.entry(&k, &ent)?;
+                match pickle::scan(p_item) {
+                    Ok(r) => Some((p_item.to_string(), r)),
+                    Err(x) => {
+                        if dbg {
+                            eprintln!("[debug] parse cache scan ({p_item}): {x}");
+                        }
+                        None
+                    }
                 }
-            } else if !b.a.parse_cache_readonly {
-                // 이번 빌드에 쓰이지 않는 옛 캐시 항목 제거 (#300 stale 정리와 동치)
-                dirty = true;
+            })
+            .collect();
+        let ctx_files = &all_files[raw_len..];
+        if !ro_pcs.is_empty() && !ctx_files.is_empty() {
+            if b.cur_fsha_pre.is_none() {
+                if let Some(fp) = &b.a.files_sha {
+                    if let Some(m) = load_files_sha(fp, ctx_files) {
+                        println!("[1 parse] 원문 해시 재사용 {}/{} (--files-sha)", m.len(), ctx_files.len());
+                        b.cur_fsha_pre = Some(m);
+                    }
+                }
             }
-            Ok(())
-        });
-        if dbg {
-            eprintln!("[debug] parse cache stream: {:?}", r.as_ref().map(|x| x.is_some()));
-        }
-        if !matches!(r, Ok(Some(_))) {
-            // 파이썬이 캐시를 읽지 못한 경우와 같게 빈 캐시로
-            got = vec![Got::None; all_files.len()];
-            pending.clear();
-            dirty = false;
-            n_hit = 0;
-            used_fshas.clear();
-            hits = Spool::new(tmp.join("hits.jsonl"))?;
-            writer = if b.a.parse_cache_readonly {
-                None
-            } else {
-                Some(pickle::Writer::create(&new_pc, &ver).map_err(e("parse cache"))?)
+            let missing_ctx: Vec<String> = match b.cur_fsha_pre.as_ref() {
+                Some(m) => ctx_files.iter().filter(|f| !m.contains_key(*f)).cloned().collect(),
+                None => ctx_files.to_vec(),
             };
+            if !missing_ctx.is_empty() {
+                if let Ok(extra) = sha256_many(&missing_ctx, b.effective_jobs()) {
+                    b.cur_fsha_pre.get_or_insert_with(HashMap::new).extend(extra);
+                }
+            }
+            if let Some(fsha) = b.cur_fsha_pre.as_ref() {
+                let mut by_sha: HashMap<&str, Vec<usize>> = HashMap::new();
+                for (offset, f) in ctx_files.iter().enumerate() {
+                    if let Some(h) = fsha.get(f) {
+                        by_sha.entry(h.as_str()).or_default().push(raw_len + offset);
+                    }
+                }
+                for (ro_pc, ro_refs) in &ro_pcs {
+                    if n_hit >= ctx_files.len() {
+                        break;
+                    }
+                    let r = pickle::stream_entries(ro_pc, ro_refs, &|v| v == ver, &mut |k, v| {
+                        let PV::Str(sha) = &k else { return Err(std::io::Error::other("key")) };
+                        let PV::Tuple(t) = v else { return Err(std::io::Error::other("entry")) };
+                        if t.len() != 3 {
+                            return Err(std::io::Error::other("entry len"));
+                        }
+                        if t[2] == PV::None {
+                            return Ok(());
+                        }
+                        if let Some(ids) = by_sha.get(sha.as_str()) {
+                            let mut cached_law: Option<Value> = None;
+                            for &i in ids {
+                                if !matches!(got[i], Got::None) {
+                                    continue;
+                                }
+                                let mut law = match &cached_law {
+                                    Some(v) => v.clone(),
+                                    None => {
+                                        let v = pv_to_json(&t[2])?;
+                                        cached_law = Some(v.clone());
+                                        v
+                                    }
+                                };
+                                if let Some(o) = law.as_object_mut() {
+                                    o.insert("file".into(), Value::String(basename(&all_files[i])));
+                                }
+                                let (at, n) = hits.put(&std_line(&law)).map_err(std::io::Error::other)?;
+                                got[i] = Got::Law(0, at, n);
+                                n_hit += 1;
+                                used_fshas.insert(sha.clone());
+                            }
+                        }
+                        Ok(())
+                    });
+                    if dbg {
+                        eprintln!("[debug] parse cache stream ({ro_pc}): {:?}", r.as_ref().map(|x| x.is_some()));
+                    }
+                }
+            }
+        }
+    } else {
+        let refs = if pc_path.exists() {
+            match pickle::scan(&pc_s) {
+                Ok(r) => Some(r),
+                Err(x) => {
+                    if dbg {
+                        eprintln!("[debug] parse cache scan: {x}");
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if refs.is_some() && b.cur_fsha_pre.is_none() {
+            // 앞 조각이 계산해 둔 원문 해시를 그대로 쓴다 (#328): 다시 재지 않아도 캐시 열쇠를 맞출 수 있다
+            if let Some(fp) = &b.a.files_sha {
+                if let Some(m) = load_files_sha(fp, &all_files) {
+                    println!("[1 parse] 원문 해시 재사용 {}/{} (--files-sha)", m.len(), all_files.len());
+                    b.cur_fsha_pre = Some(m);
+                }
+            }
+            if b.cur_fsha_pre.is_none() {
+                b.cur_fsha_pre = sha256_many(&all_files, b.effective_jobs()).ok();
+            }
+        }
+        if let (Some(refs), Some(fsha)) = (refs.as_ref(), b.cur_fsha_pre.as_ref()) {
+            let mut by_sha: HashMap<&str, Vec<usize>> = HashMap::new();
+            for (i, f) in all_files.iter().enumerate() {
+                if let Some(h) = fsha.get(f) {
+                    by_sha.entry(h.as_str()).or_default().push(i);
+                }
+            }
+            let r = pickle::stream_entries(&pc_s, refs, &|v| v == ver, &mut |k, v| {
+                let PV::Str(sha) = &k else { return Err(std::io::Error::other("key")) };
+                let PV::Tuple(t) = v else { return Err(std::io::Error::other("entry")) };
+                if t.len() != 3 {
+                    return Err(std::io::Error::other("entry len"));
+                }
+                let mut any_miss = false;
+                if let Some(ids) = by_sha.get(sha.as_str()) {
+                    for &i in ids {
+                        let f = &all_files[i];
+                        // 골격 전용 캐시 (#328): 문맥 요청만 골격을 재사용하고, 전체 요청은 항상 새로 읽는다.
+                        if i < raw_len || t[2] == PV::None {
+                            any_miss = true;
+                            continue;
+                        }
+                        let mut law = pv_to_json(&t[2])?;
+                        if let Some(o) = law.as_object_mut() {
+                            o.insert("file".into(), Value::String(basename(f)));
+                        }
+                        let (at, n) = hits.put(&std_line(&law)).map_err(std::io::Error::other)?;
+                        got[i] = Got::Law(0, at, n);
+                        n_hit += 1;
+                        used_fshas.insert(sha.clone());
+                    }
+                    let ent = PV::Tuple(t);
+                    if any_miss {
+                        pending.insert(sha.clone(), ent);
+                    } else if let Some(w) = writer.as_mut() {
+                        w.entry(&k, &ent)?;
+                    }
+                } else {
+                    // 이번 빌드에 쓰이지 않는 옛 캐시 항목 제거 (#300 stale 정리와 동치)
+                    dirty = true;
+                }
+                Ok(())
+            });
+            if dbg {
+                eprintln!("[debug] parse cache stream: {:?}", r.as_ref().map(|x| x.is_some()));
+            }
+            if !matches!(r, Ok(Some(_))) {
+                // 파이썬이 캐시를 읽지 못한 경우와 같게 빈 캐시로
+                got = vec![Got::None; all_files.len()];
+                pending.clear();
+                dirty = false;
+                n_hit = 0;
+                used_fshas.clear();
+                hits = Spool::new(tmp.join("hits.jsonl"))?;
+                writer = Some(pickle::Writer::create(&new_pc, &ver).map_err(e("parse cache"))?);
+            }
         }
     }
     hits.w.flush().map_err(e("hits"))?;
@@ -1505,6 +1678,12 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             #[serde(default)]
             id: Value,
             #[serde(default)]
+            doc: Option<String>,
+            #[serde(default)]
+            org: Option<String>,
+            #[serde(default)]
+            name: Option<String>,
+            #[serde(default)]
             kind: Option<String>,
             #[serde(default)]
             effective: Option<String>,
@@ -1519,7 +1698,15 @@ fn stage_parse(b: &mut Build) -> R<bool> {
             }
             let raw_id = id_str(&meta.id);
             let kind = meta.kind.as_deref().unwrap_or("").trim().to_string();
-            let dkey = dedup_key_parts(&raw_id, &kind);
+            let doc_k = meta.doc.as_deref().filter(|s| !s.is_empty()).unwrap_or(&b.a.doc);
+            let ekey = edition_dedup_key_parts(
+                &raw_id,
+                &kind,
+                doc_k,
+                meta.org.as_deref().unwrap_or(""),
+                meta.name.as_deref().unwrap_or(""),
+                i < raw_len,
+            );
             surviving_kinds.entry(raw_id).or_default().insert(kind);
             if b.a.latest_mst {
                 let prom = meta.eff_clause.and_then(|ec| ec.prom);
@@ -1530,10 +1717,10 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                     f,
                     &date,
                 );
-                match best_by_key.get(&dkey) {
+                match best_by_key.get(&ekey) {
                     Some((_, prev_rank)) if prev_rank >= &rank => {}
                     _ => {
-                        best_by_key.insert(dkey, (i, rank));
+                        best_by_key.insert(ekey, (i, rank));
                     }
                 }
             }
@@ -1580,19 +1767,20 @@ fn stage_parse(b: &mut Build) -> R<bool> {
         if truthy(Some(&idv)) {
             let raw_id = id_str(&idv);
             let dkey = dedup_key(&law);
-            if let Some((best_i, best_rank)) = best_by_key.get(&dkey) {
+            let ekey = edition_dedup_key(&law, &b.a.doc, i < raw_len);
+            if let Some((best_i, best_rank)) = best_by_key.get(&ekey) {
                 if *best_i != i {
                     let chosen = &all_files[*best_i];
                     let my_rank = edition_rank(&law, f, i < raw_len, &date);
                     if b.a.latest_mst && (&my_rank.2, &my_rank.3, my_rank.4) != (&best_rank.2, &best_rank.3, best_rank.4) {
-                        b.superseded.push(format!("{f}: {dkey} 구판 제외 (최신 판본 {chosen} 채택)"));
+                        b.superseded.push(format!("{f}: {ekey} 구판 제외 (최신 판본 {chosen} 채택)"));
                         if b.a.store.is_some() {
                             if let Some(mr) = slice::manifest_row_from_law(&law, f, b.a.ordin_shard.as_deref(), true) {
                                 b.manifest_rows.push(mr);
                             }
                         }
                     } else {
-                        b.dup.push(format!("{f}: 법령ID {dkey} 중복 ({chosen} 를 쓴다)"));
+                        b.dup.push(format!("{f}: 법령ID {ekey} 중복 ({chosen} 를 쓴다)"));
                     }
                     continue;
                 }
@@ -1697,9 +1885,9 @@ fn stage_parse(b: &mut Build) -> R<bool> {
                         }
                     }
                 }
+                b.roundtrip_checked += i64_of(law.get("roundtrip_checked"));
+                b.roundtrip_ok += i64_of(law.get("roundtrip_ok"));
             }
-            b.roundtrip_checked += i64_of(law.get("roundtrip_checked"));
-            b.roundtrip_ok += i64_of(law.get("roundtrip_ok"));
             let n_articles = law.get("articles").and_then(|x| x.as_array()).map_or(0, |x| x.len());
             if b.a.store.is_some() && !ctx {
                 if let Some(mr) = slice::manifest_row_from_law(&law, f, b.a.ordin_shard.as_deref(), false) {
@@ -1980,8 +2168,10 @@ fn stage_check(b: &mut Build) -> R<bool> {
         exp_buf.extend_from_slice(&std_line(row));
     }
     write_bytes(&p(b, "expiry.jsonl"), &exp_buf)?;
+    let ctx_laws = b.laws.iter().filter(|l| l.ctx).count();
     let mut summary = Map::new();
     summary.insert("laws".into(), json!(b.laws.len()));
+    summary.insert("context_laws".into(), json!(ctx_laws));
     summary.insert("parse_failed".into(), json!(b.bad.iter().take(200).collect::<Vec<_>>()));
     summary.insert("parse_failed_count".into(), json!(b.bad.len()));
     summary.insert("duplicate_skipped".into(), json!(b.dup.iter().take(200).collect::<Vec<_>>()));
@@ -2059,6 +2249,28 @@ fn push_mods(dst: &mut Vec<Value>, v: &Value) {
     }
 }
 
+/// `laws.jsonl` 입력 크기와 실시간 가용 메모리(`kmem::available_mem_bytes`)에 따른
+/// 서브프로세스 동시 실행 상한 (`1..=max_conc`, #576).
+/// `klaw-tables all` 과 `klaw-num` 이 문맥 골격 AST 를 경량화하더라도 수백 MiB ~ 수 GiB 입력에서는
+/// 여유 메모리가 빠듯할 때 두 프로세스의 힙 중첩을 막기 위해 순차(`1`)로 감속한다.
+fn tables_mem_concurrency_cap(
+    laws_bytes: u64,
+    avail_mem: Option<u64>,
+    max_conc: usize,
+) -> usize {
+    let mc = max_conc.max(1);
+    let Some(avail) = avail_mem else {
+        return mc;
+    };
+    if laws_bytes == 0 {
+        return mc;
+    }
+    const MIN_PROC_MEM: u64 = 256 * (1 << 20);
+    // 통합 패스에서도 비문맥 본문·별표·중간 산출물을 감안해 입력 크기의 4배(최소 256 MiB) 여유를 프로세스당 요구한다.
+    let est_per_proc = laws_bytes.saturating_mul(4).max(MIN_PROC_MEM);
+    ((avail / est_per_proc).min(mc as u64) as usize).max(1)
+}
+
 fn stage_tables_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
     if !b.a.no_lean {
         fs::create_dir_all(Path::new(&b.a.out).join("lean").join("KLawC")).map_err(e("mkdir KLawC"))?;
@@ -2068,8 +2280,14 @@ fn stage_tables_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
     let date_s = b.a.date.clone();
     let eff_date = if date_s.is_empty() { path_date(&b.a.raw) } else { date_s.clone() };
     let no_lean = b.a.no_lean;
+    let eff_jobs = b.effective_jobs();
     let has_grant = kmem::grant().is_some();
-    let (conc, per_jobs) = kmem::sub_parallel_budget(b.effective_jobs(), 8, has_grant);
+    let (base_conc, _) = kmem::sub_parallel_budget(eff_jobs, 2, has_grant);
+    let laws_bytes = fs::metadata(&laws_p).map(|m| m.len()).unwrap_or(0);
+    let conc = base_conc
+        .min(tables_mem_concurrency_cap(laws_bytes, kmem::available_mem_bytes(), base_conc))
+        .max(1);
+    let per_jobs = if has_grant { (eff_jobs / conc as i64).max(1) } else { eff_jobs.max(1) };
     let jobs_s = per_jobs.to_string();
     let tables_bin = b.env.bin("klaw-tables").to_string();
     let num_bin = b.env.bin("klaw-num").to_string();
@@ -2078,105 +2296,68 @@ fn stage_tables_inner(b: &Build) -> R<(Vec<Value>, Vec<String>)> {
     let files_body: String = b.all_files().into_iter().map(|f| format!("{f}\n")).collect();
     fs::write(&hours_files_p, files_body).map_err(e("write .hours_files.tmp"))?;
 
-    // 8개 독립 테이블 분석(run, caps, deleg, surch, limit, amend, quorum, hours).
-    // KLAW_GRANT 가 있으면 몫 예산(conc, per_jobs) 안에서 동시 실행 수와 작업자 수를 제한한다 (#362).
-    let run_task = |idx: usize| -> R<Value> {
-        match idx {
-            0 => {
-                let mut cmd = vec![tables_bin.as_str(), "run", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
-                if no_lean { cmd.push("--no-lean"); }
-                serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables"))
-            }
-            1 => {
-                let mut cmd = vec![num_bin.as_str(), "caps", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
-                if no_lean { cmd.push("--no-lean"); }
-                serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-num caps"))
-            }
-            2 => {
-                let mut cmd = vec![tables_bin.as_str(), "deleg", "--laws", &laws_p, "--out", &out_s, "--date", &date_s, "--jobs", &jobs_s];
-                if no_lean { cmd.push("--no-lean"); }
-                serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables deleg"))
-            }
-            3 => {
-                let mut cmd = vec![tables_bin.as_str(), "surch", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
-                if no_lean { cmd.push("--no-lean"); }
-                serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables surch"))
-            }
-            4 => {
-                let mut cmd = vec![tables_bin.as_str(), "limit", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
-                if no_lean { cmd.push("--no-lean"); }
-                serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables limit"))
-            }
-            5 => {
-                let mut cmd = vec![tables_bin.as_str(), "amend", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
-                if no_lean { cmd.push("--no-lean"); }
-                let am: Value = serde_json::from_str(run(&cmd)?.trim()).map_err(e("klaw-tables amend"))?;
-                Ok(json!({"n": am["ais"].clone(), "classifications": am["ast"]["classifications"].clone(), "mods": am["amods"].clone()}))
-            }
-            6 => {
-                let mut cmd = vec![tables_bin.as_str(), "quorum", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
-                if no_lean { cmd.push("--no-lean"); }
-                serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables quorum"))
-            }
-            7 => {
-                let mut cmd = vec![tables_bin.as_str(), "hours", "--laws", &laws_p, "--out", &out_s,
-                                   "--date", &eff_date, "--files-list", &hours_files_s, "--jobs", &jobs_s];
-                if no_lean { cmd.push("--no-lean"); }
-                serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables hours"))
-            }
-            _ => unreachable!(),
+    // 7개 klaw-tables 분석은 단일 스트리밍 패스(`klaw-tables all`)로 1회 파싱 실행하고,
+    // 여유 메모리가 충분할 때만 `klaw-num caps` 와 최대 2-way 로 병렬 실행한다 (#362, #576).
+    let run_all_tables = || -> R<Value> {
+        let mut cmd = vec![
+            tables_bin.as_str(),
+            "all",
+            "--laws",
+            &laws_p,
+            "--out",
+            &out_s,
+            "--date",
+            &date_s,
+            "--hours-date",
+            &eff_date,
+            "--files-list",
+            &hours_files_s,
+            "--jobs",
+            &jobs_s,
+        ];
+        if no_lean {
+            cmd.push("--no-lean");
         }
+        serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-tables all"))
     };
-    let mut results: Vec<Option<R<Value>>> = (0..8).map(|_| None).collect();
-    if conc <= 1 {
-        for i in 0..8 {
-            results[i] = Some(run_task(i));
+    let run_caps = || -> R<Value> {
+        let mut cmd = vec![num_bin.as_str(), "caps", "--laws", &laws_p, "--out", &out_s, "--jobs", &jobs_s];
+        if no_lean {
+            cmd.push("--no-lean");
         }
+        serde_json::from_str::<Value>(run(&cmd)?.trim()).map_err(e("klaw-num caps"))
+    };
+
+    let (r_all, r_caps): (R<Value>, R<Value>) = if conc <= 1 {
+        let ra = run_all_tables();
+        let rc = run_caps();
+        (ra, rc)
     } else {
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let out_m = std::sync::Mutex::new(results);
         std::thread::scope(|sc| {
-            let mut hs = Vec::with_capacity(conc);
-            for _ in 0..conc {
-                let next_r = &next;
-                let out_r = &out_m;
-                let run_r = &run_task;
-                hs.push(sc.spawn(move || loop {
-                    let i = next_r.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if i >= 8 {
-                        break;
-                    }
-                    let r = run_r(i);
-                    out_r.lock().unwrap()[i] = Some(r);
-                }));
-            }
-            for h in hs {
-                let _ = h.join();
-            }
-        });
-        results = out_m.into_inner().unwrap();
-    }
-    let mut it = results.into_iter().enumerate().map(|(i, o)| o.unwrap_or_else(|| Err(format!("klaw-tables task {i} panicked"))));
-    let (r_run, r_caps, r_deleg, r_surch, r_limit, r_amend, r_quorum, r_hours) = (
-        it.next().unwrap(),
-        it.next().unwrap(),
-        it.next().unwrap(),
-        it.next().unwrap(),
-        it.next().unwrap(),
-        it.next().unwrap(),
-        it.next().unwrap(),
-        it.next().unwrap(),
-    );
+            let h_all = sc.spawn(run_all_tables);
+            let h_caps = sc.spawn(run_caps);
+            (
+                h_all.join().unwrap_or_else(|_| Err("klaw-tables all panicked".into())),
+                h_caps.join().unwrap_or_else(|_| Err("klaw-num caps panicked".into())),
+            )
+        })
+    };
     let _ = fs::remove_file(&hours_files_p);
 
-    let sres = r_run?;
+    let all_res = r_all?;
     let c = r_caps?;
-    let deleg = r_deleg?;
-    let surch = r_surch?;
-    let limit = r_limit?;
-    let am = r_amend?;
-    let quorum = r_quorum?;
-    let hours = r_hours?;
+    let sres = &all_res["run"];
+    let deleg = &all_res["deleg"];
+    let surch = &all_res["surch"];
+    let limit = &all_res["limit"];
+    let am_raw = &all_res["amend"];
+    let am = json!({
+        "n": am_raw["ais"].clone(),
+        "classifications": am_raw["ast"]["classifications"].clone(),
+        "mods": am_raw["amods"].clone(),
+    });
+    let quorum = &all_res["quorum"];
+    let hours = &all_res["hours"];
 
     let mut mods = Vec::new();
     let mut logs = Vec::new();
@@ -2417,10 +2598,16 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
     let ps = |x: &Path| x.to_string_lossy().into_owned();
     let shards_s = ps(&p(b, "shards"));
     let nd_s = ps(&nd);
+    let eff_jobs = b.effective_jobs();
     let has_grant = kmem::grant().is_some();
-    let (conc, per_jobs) = kmem::sub_parallel_budget(b.effective_jobs(), 2, has_grant);
-    let jobs_s = per_jobs.to_string();
     let laws_p = b.laws_p();
+    let laws_bytes = fs::metadata(&laws_p).map(|m| m.len()).unwrap_or(0);
+    let (base_conc, _) = kmem::sub_parallel_budget(eff_jobs, 2, has_grant);
+    let conc = base_conc
+        .min(tables_mem_concurrency_cap(laws_bytes, kmem::available_mem_bytes(), base_conc))
+        .max(1);
+    let per_jobs = if has_grant { (eff_jobs / conc as i64).max(1) } else { eff_jobs.max(1) };
+    let jobs_s = per_jobs.to_string();
     let norm_bin = b.env.bin("klaw-norm").to_string();
     let num_bin = b.env.bin("klaw-num").to_string();
     let no_lean = b.a.no_lean;
@@ -2600,6 +2787,7 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
         o.insert("resolved".into(), st["resolved"].clone());
         o.insert("quantity_conflicts".into(), st["quantity_conflicts"].clone());
         o.insert("definition_conflicts".into(), st["definition_conflicts"].clone());
+        o.insert("farkas_conflicts".into(), st["farkas_conflicts"].clone());
         o.insert("typing_candidates".into(), json!(ntyping));
         o.insert("penalty_targets".into(), pst.clone());
         o.insert("group_size".into(), st["group_size"].clone());
@@ -2749,39 +2937,52 @@ const STAGES: [(&str, Stage); 12] = [
     ("state", stage_state),
 ];
 
-fn mem_available_mb() -> Option<u64> {
-    let txt = fs::read_to_string("/proc/meminfo").ok()?;
-    for ln in txt.lines() {
-        if let Some(rest) = ln.strip_prefix("MemAvailable:") {
-            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            return Some(kb / 1024);
+fn can_dag_parallel_with(
+    eff_jobs: i64,
+    grant_mem: Option<u64>,
+    avail_mem: Option<u64>,
+    laws_count: usize,
+    laws_bytes: u64,
+) -> bool {
+    if eff_jobs < 2 {
+        return false;
+    }
+    const G: u64 = 1 << 30;
+    const M: u64 = 1 << 20;
+    let scaled_req = laws_bytes.saturating_mul(8);
+    if let Some(gm) = grant_mem {
+        // 3-way DAG 병렬(emit+tables+sem)은 총 몫뿐 아니라 형제 태스크를 뺀 실시간 여유 메모리가 충분할 때만 켠다 (#362, #576).
+        if eff_jobs < 3 || gm < 24 * G {
+            return false;
+        }
+        if let Some(avail) = avail_mem {
+            if avail < (12 * G).max(scaled_req) {
+                return false;
+            }
         }
     }
-    None
+    if laws_count > 500 || laws_bytes >= 64 * M {
+        if let Some(avail) = avail_mem {
+            if avail < (1536 * M).max(scaled_req) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn can_dag_parallel(b: &Build) -> bool {
     if std::env::var("KLAW_DAG").as_deref() == Ok("0") {
         return false;
     }
-    let eff_jobs = b.effective_jobs();
-    if eff_jobs < 2 {
-        return false;
-    }
-    if let Some(g) = kmem::grant() {
-        // 3-way DAG 병렬(emit+tables+sem)은 동시 메모리 피크가 크므로 몫이 충분할 때만 켠다 (#362).
-        if eff_jobs < 3 || g.mem < 24 * (1 << 30) {
-            return false;
-        }
-    }
-    if b.laws.len() > 500 {
-        if let Some(avail) = mem_available_mb() {
-            if avail < 1536 {
-                return false;
-            }
-        }
-    }
-    true
+    let laws_bytes = fs::metadata(b.laws_p()).map(|m| m.len()).unwrap_or(0);
+    can_dag_parallel_with(
+        b.effective_jobs(),
+        kmem::grant().map(|g| g.mem),
+        kmem::available_mem_bytes(),
+        b.laws.len(),
+        laws_bytes,
+    )
 }
 
 /// `klawc.run_build`: 단계마다 걸린 시간과 메모리(kmem.snapshot + Sampler)를 적고, 단계가 시작하고 끝날 때마다
@@ -2926,6 +3127,23 @@ const BUILD_GIT_HEAD: &str = env!("KLAW_BUILD_GIT_HEAD");
 
 const DEFAULT_ORDIN_SHARD_MAX: usize = 45_000;
 
+/// 비법령(`kdocs`) 문서군별 `klaw-build full` 자동 샤딩 상한 (#549).
+/// - `ordin_shard_max == 0` 이면 샤딩 비활성(`0`).
+/// - 역대 연혁 전문을 중복 제거 없이 담는 `eflaw_history` 는 상한 `10,000`,
+///   장문 본문·별표 코퍼스(`ttSpecialDecc`, `ordinbyl`, `nlrc`, `prec`)는 상한 `15,000` 으로 세분화하되,
+///   사용자가 더 작은 `--ordin-shard-max` 를 지정한 경우 그 값을 존중한다.
+/// - 그 외 일반 `kdocs` 문서군은 소규모 `--ordin-shard-max` 에 과분할되지 않도록 하한 `25,000` 을 유지한다.
+fn doc_shard_max_for(kind: &str, ordin_shard_max: usize) -> usize {
+    if ordin_shard_max == 0 {
+        return 0;
+    }
+    match kind {
+        "eflaw_history" => ordin_shard_max.min(10_000),
+        "ttSpecialDecc" | "ordinbyl" | "nlrc" | "prec" => ordin_shard_max.min(15_000),
+        _ => ordin_shard_max.max(25_000),
+    }
+}
+
 fn extract_region(path: &str) -> String {
     let Ok(mut f) = File::open(path) else { return "_other".into() };
     let mut buf = vec![0u8; 4096];
@@ -2990,13 +3208,29 @@ fn pack_region_shards(files_with_region: Vec<(String, String)>, max_files: usize
 }
 
 fn link_shard_xml(src: &Path, dst: &Path) -> R<()> {
+    let abs_src = fs::canonicalize(src)
+        .or_else(|_| {
+            std::env::current_dir().map(|cwd| {
+                if src.is_absolute() {
+                    src.to_path_buf()
+                } else {
+                    cwd.join(src)
+                }
+            })
+        })
+        .map_err(e("resolve shard xml"))?;
+    if !abs_src.is_file() {
+        return Err(format!("shard source xml missing: {}", abs_src.display()));
+    }
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink(src, dst).map_err(e("symlink shard xml"))
+        std::os::unix::fs::symlink(&abs_src, dst).map_err(e("symlink shard xml"))
     }
     #[cfg(not(unix))]
     {
-        fs::hard_link(src, dst).or_else(|_| fs::copy(src, dst).map(|_| ())).map_err(e("link shard xml"))
+        fs::hard_link(&abs_src, dst)
+            .or_else(|_| fs::copy(&abs_src, dst).map(|_| ()))
+            .map_err(e("link shard xml"))
     }
 }
 
@@ -3065,6 +3299,39 @@ fn dedup_key(law: &Value) -> String {
     let id = id_str(&law["id"]);
     let kind = law.get("kind").and_then(|x| x.as_str()).unwrap_or("");
     dedup_key_parts(&id, kind)
+}
+
+/// `school`·`public`·`pi` 는 개정판마다 다른 `<행정규칙ID>`가 부여되므로 `(doc, norm(org), norm(name))` 기준으로 최신 발령본을 고른다 (#495).
+fn edition_dedup_key_parts(
+    raw_id: &str,
+    kind: &str,
+    doc: &str,
+    org: &str,
+    name: &str,
+    is_raw: bool,
+) -> String {
+    let trimmed_doc = doc.trim();
+    if is_raw && matches!(trimmed_doc, "school" | "public" | "pi") {
+        let o = klaw_xml::py::norm(org);
+        let n = klaw_xml::py::norm(name);
+        if !o.is_empty() && !n.is_empty() {
+            return format!("org_name:{trimmed_doc}:{o}:{n}");
+        }
+    }
+    dedup_key_parts(raw_id, kind)
+}
+
+fn edition_dedup_key(law: &Value, fallback_doc: &str, is_raw: bool) -> String {
+    let id = id_str(&law["id"]);
+    let kind = law.get("kind").and_then(|x| x.as_str()).unwrap_or("");
+    let doc = law
+        .get("doc")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_doc);
+    let org = law.get("org").and_then(|x| x.as_str()).unwrap_or("");
+    let name = law.get("name").and_then(|x| x.as_str()).unwrap_or("");
+    edition_dedup_key_parts(&id, kind, doc, org, name, is_raw)
 }
 
 /// 동일 `raw_id` 에 서로 다른 `kind` 가 충돌할 때 기본 `id` 유지 우선순위 (#410).
@@ -3168,6 +3435,7 @@ fn edition_rank_parts(
     let mst = Path::new(file)
         .file_stem()
         .and_then(|s| s.to_str())
+        .and_then(|s| s.split('_').next())
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
     (is_raw, in_effect, eff, prom_s, mst, file.to_string())
@@ -3242,8 +3510,8 @@ fn summary_articles_total(s: &Value) -> i64 {
 fn merge_summary_object(dst: &mut Map<String, Value>, src: &Map<String, Value>) {
     for (k, v) in src {
         match k.as_str() {
-            // 샤드마다 문맥 법령을 함께 세므로 laws 는 최대값을 유지해 N배 중복 집계를 막는다.
-            "laws" => {
+            // 샤드마다 문맥 법령을 함께 세므로 laws·context_laws 는 최대값을 유지해 N배 중복 집계를 막는다.
+            "laws" | "context_laws" => {
                 if let (Some(Value::Number(dn)), Value::Number(sn)) = (dst.get_mut(k), v) {
                     if let (Some(a), Some(b)) = (dn.as_i64(), sn.as_i64()) {
                         *dn = serde_json::Number::from(a.max(b));
@@ -3287,6 +3555,30 @@ fn merge_summary_object(dst: &mut Map<String, Value>, src: &Map<String, Value>) 
                     dst.insert(k.clone(), v.clone());
                 }
             }
+            "treaties" => {
+                if let (Some(Value::Object(dm)), Value::Object(sm)) = (dst.get_mut(k), v) {
+                    for (tk, tv) in sm {
+                        match (dm.get_mut(tk), tv) {
+                            (Some(Value::Number(dn)), Value::Number(sn)) => {
+                                if let (Some(a), Some(b)) = (dn.as_i64(), sn.as_i64()) {
+                                    let merged = if tk == "treaties" || tk == "treaties_with_articles" {
+                                        a.max(b)
+                                    } else {
+                                        a + b
+                                    };
+                                    *dn = serde_json::Number::from(merged);
+                                }
+                            }
+                            (None, _) => {
+                                dm.insert(tk.clone(), tv.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if !dst.contains_key(k) {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
             _ => match (dst.get_mut(k), v) {
                 (Some(Value::Number(dn)), Value::Number(sn)) => {
                     if let (Some(a), Some(b)) = (dn.as_i64(), sn.as_i64()) {
@@ -3309,7 +3601,40 @@ fn merge_summary_object(dst: &mut Map<String, Value>, src: &Map<String, Value>) 
     }
 }
 
+fn is_shard_dir_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() >= 3 && bytes[0] == b'p' && bytes[1..].iter().all(|b| b.is_ascii_digit())
+}
+
+/// 이번 실행에 포함되지 않은 구 `pNN` 샤드 디렉터리 및 비샤딩 전환 시 `_shards` 잔재를 정리한다 (#537, #599).
+fn prune_stale_shard_dirs(parent_out: &Path, keep_shards: &[String]) {
+    if keep_shards.is_empty() {
+        let _ = fs::remove_dir_all(parent_out.join("_shards"));
+    }
+    let keep: HashSet<&str> = keep_shards.iter().map(|s| s.as_str()).collect();
+    let Ok(rd) = fs::read_dir(parent_out) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let Some(name) = ent.file_name().to_str().map(|s| s.to_string()) else {
+            continue;
+        };
+        if is_shard_dir_name(&name) && !keep.contains(name.as_str()) {
+            let _ = fs::remove_dir_all(&p);
+        }
+    }
+}
+
 fn merge_ordin_summaries(ordin_out: &Path, shard_names: &[String]) -> R<()> {
+    merge_shard_summaries(ordin_out, shard_names, true)
+}
+
+fn merge_shard_summaries(ordin_out: &Path, shard_names: &[String], peer_shards_in_context: bool) -> R<()> {
+    prune_stale_shard_dirs(ordin_out, shard_names);
     let mut sum_merged: Option<Map<String, Value>> = None;
     let mut pf_unique: HashSet<String> = HashSet::new();
     let mut dup_unique: HashSet<String> = HashSet::new();
@@ -3317,9 +3642,24 @@ fn merge_ordin_summaries(ordin_out: &Path, shard_names: &[String]) -> R<()> {
     let mut pf_max_count: i64 = 0;
     let mut dup_max_count: i64 = 0;
     let mut sup_max_count: i64 = 0;
+    let mut max_ctx_laws: i64 = 0;
+    let mut saw_explicit_ctx_laws = false;
+    let mut saw_law_articles = false;
     for sh in shard_names {
         let p = ordin_out.join(sh).join("summary.json");
         let Ok(Value::Object(obj)) = read_json(&p) else { continue };
+        if let Some(cl) = obj.get("context_laws").and_then(|v| v.as_i64()) {
+            saw_explicit_ctx_laws = true;
+            max_ctx_laws = max_ctx_laws.max(cl.max(0));
+        }
+        if let Some(la) = obj.get("law_articles").and_then(|v| v.as_object()) {
+            saw_law_articles = true;
+            if !saw_explicit_ctx_laws {
+                if let Some(sh_laws) = obj.get("laws").and_then(|v| v.as_i64()) {
+                    max_ctx_laws = max_ctx_laws.max((sh_laws - la.len() as i64).max(0));
+                }
+            }
+        }
         if let Some(Value::Array(arr)) = obj.get("parse_failed") {
             for s in arr.iter().filter_map(|x| x.as_str()) {
                 pf_unique.insert(s.to_string());
@@ -3350,6 +3690,25 @@ fn merge_ordin_summaries(ordin_out: &Path, shard_names: &[String]) -> R<()> {
         }
     }
     if let Some(mut acc) = sum_merged {
+        let peer_in_ctx = peer_shards_in_context && !acc.contains_key("doc");
+        if saw_law_articles {
+            if let Some(la_total) = acc.get("law_articles").and_then(|v| v.as_object()).map(|m| m.len() as i64) {
+                if peer_in_ctx {
+                    // ordin 샤드는 타 샤드 자치법규를 --context로 받으므로 각 샤드의 laws가 이미
+                    // (전체 자치법규 + 외부 법령 문맥)이다. context_laws에서 타 샤드 몫을 빼 비샤드와 일치시킨다 (#670).
+                    let total_laws = acc.get("laws").and_then(|v| v.as_i64()).unwrap_or(0).max(la_total);
+                    acc.insert("laws".into(), json!(total_laws));
+                    if saw_explicit_ctx_laws {
+                        acc.insert("context_laws".into(), json!((total_laws - la_total).max(0)));
+                    }
+                } else if saw_explicit_ctx_laws || acc.contains_key("doc") {
+                    acc.insert("laws".into(), json!(la_total + max_ctx_laws));
+                    if saw_explicit_ctx_laws {
+                        acc.insert("context_laws".into(), json!(max_ctx_laws));
+                    }
+                }
+            }
+        }
         if acc.contains_key("parse_failed_count") || !pf_unique.is_empty() || pf_max_count > 0 {
             let pf_cnt = (pf_unique.len() as i64).max(pf_max_count);
             acc.insert("parse_failed_count".into(), json!(pf_cnt));
@@ -3424,6 +3783,105 @@ fn collect_lake_modules(lean_dir: &Path) -> (Vec<String>, Vec<String>) {
     }
     gen_mods.sort();
     (kernel_mods, gen_mods)
+}
+
+fn verify_lake_log_and_shards(lean_dir: &Path, log_bytes: &[u8]) -> Result<(), String> {
+    let log = String::from_utf8_lossy(log_bytes);
+    if !log.contains("Build completed successfully") {
+        return Err("빌드 완료 줄(Build completed successfully) 없음".into());
+    }
+    for line in log.lines() {
+        if line.starts_with("error") || line.contains(": error:") {
+            return Err(format!("오류 줄 검출: {line}"));
+        }
+        if line.contains("declaration uses 'sorry'") || line.contains("declaration uses `sorry`") {
+            return Err(format!("sorry 사용 검출: {line}"));
+        }
+    }
+    if log.contains("axiom audit FAILED") {
+        return Err("공리 감사 FAILED 검출".into());
+    }
+    if !log.contains("axiom audit ok") {
+        return Err("공리 감사 ok 없음".into());
+    }
+    let shards_dir = lean_dir.join("KLawC").join("Shards");
+    if shards_dir.is_dir() {
+        let mut shard_files: Vec<String> = fs::read_dir(&shards_dir)
+            .map_err(|e| format!("샤드 디렉터리 읽기 실패: {e}"))?
+            .flatten()
+            .filter_map(|ent| {
+                let p = ent.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("lean") {
+                    p.file_name().map(|n| n.to_string_lossy().into_owned())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        shard_files.sort();
+        if shard_files.is_empty() {
+            return Err("샤드 파일이 없음 (KLawC/Shards)".into());
+        }
+        for s in shard_files {
+            let needle_prefix = format!("Shards/{s}:");
+            let ok = log.lines().any(|raw_line| {
+                let norm = if raw_line.contains('\\') {
+                    std::borrow::Cow::Owned(raw_line.replace('\\', "/"))
+                } else {
+                    std::borrow::Cow::Borrowed(raw_line)
+                };
+                if let Some((before, rest)) = norm.split_once(&needle_prefix) {
+                    let boundary_ok = before.is_empty()
+                        || before.ends_with('/')
+                        || before.ends_with(' ')
+                        || before.ends_with(':');
+                    if boundary_ok {
+                        if let Some((coords, tail)) = rest.split_once(": axiom audit ok") {
+                            let mut parts = coords.split(':');
+                            let l_ok = parts
+                                .next()
+                                .is_some_and(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_digit()));
+                            let c_ok = parts
+                                .next()
+                                .is_some_and(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_digit()));
+                            return l_ok && c_ok && parts.next().is_none() && (tail.is_empty() || tail.starts_with(':'));
+                        }
+                    }
+                }
+                false
+            });
+            if !ok {
+                return Err(format!("샤드 {s} 의 공리 감사 ok 없음"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_replay_modules(lean_dir: &Path, root_mod: &str) -> Vec<String> {
+    let root_dir = lean_dir.join(root_mod.replace('.', "/"));
+    let mut mods = Vec::new();
+    if root_dir.is_dir() {
+        let mut stack = vec![root_dir];
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&d) else { continue };
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().and_then(|s| s.to_str()) == Some("lean") {
+                    if let Ok(rel) = p.strip_prefix(lean_dir) {
+                        let s = rel.to_string_lossy().replace('\\', "/");
+                        if let Some(stem) = s.strip_suffix(".lean") {
+                            mods.push(stem.replace('/', "."));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    mods.sort();
+    mods
 }
 
 fn collect_files_with_ext(root: &Path, base: &Path, ext: &str, out: &mut Vec<(String, PathBuf)>) {
@@ -3670,7 +4128,7 @@ fn filter_stale_lake_modules(
         .collect()
 }
 
-fn run_lake_batched(lean_dir: &Path, lake_batch: usize, per_jobs: i64) -> i32 {
+fn run_lake_batched(lean_dir: &Path, lake_batch: usize, per_jobs: i64, replay: bool) -> i32 {
     let _ = reclaim_gpu_before_lake(None);
     if !lean_dir.is_dir() {
         return 0;
@@ -3680,6 +4138,8 @@ fn run_lake_batched(lean_dir: &Path, lake_batch: usize, per_jobs: i64) -> i32 {
     let manifest_file = cache_dir.join("klaw_lake_manifest.sha256");
     let cached_log_file = cache_dir.join("klaw_lake_ok.log");
     let cache_enabled = std::env::var("KLAW_LAKE_CACHE").ok().as_deref() != Some("0");
+    let mut all_logs: Vec<u8> = Vec::new();
+    let mut cache_hit = false;
 
     if cache_enabled {
         if let (Some(cur_hash), Ok(saved_hash)) = (
@@ -3687,27 +4147,17 @@ fn run_lake_batched(lean_dir: &Path, lake_batch: usize, per_jobs: i64) -> i32 {
             fs::read_to_string(&manifest_file),
         ) {
             if cur_hash == saved_hash.trim() && cached_log_file.is_file() {
-                if let (Some(lp), Ok(bytes)) = (log_path.as_deref(), fs::read(&cached_log_file)) {
-                    let _ = write_bytes(lp, &bytes);
+                if let Ok(bytes) = fs::read(&cached_log_file) {
+                    all_logs = bytes;
+                    cache_hit = true;
                 }
-                return 0;
             }
         }
     }
 
     let lake_exe = std::env::var("LAKE").unwrap_or_else(|_| "lake".into());
     let lean_threads = per_jobs.max(1).to_string();
-    let run_lake = |args: &[String]| -> i32 {
-        Command::new(&lake_exe)
-            .args(args)
-            .env("KLAW_GPU", "off")
-            .env("LEAN_NUM_THREADS", &lean_threads)
-            .current_dir(lean_dir)
-            .status()
-            .map(|s| s.code().unwrap_or(1))
-            .unwrap_or(1)
-    };
-    let run_lake_logged = |args: &[String], log_path: Option<&Path>, cache_log: &Path| -> i32 {
+    let run_lake_logged = |args: &[String], log_path: Option<&Path>| -> (i32, Vec<u8>) {
         match Command::new(&lake_exe)
             .args(args)
             .env("KLAW_GPU", "off")
@@ -3724,58 +4174,100 @@ fn run_lake_batched(lean_dir: &Path, lake_batch: usize, per_jobs: i64) -> i32 {
                 if let Some(lp) = log_path {
                     let _ = write_bytes(lp, &combined);
                 }
-                let rc = out.status.code().unwrap_or(1);
-                if rc == 0 {
-                    let _ = fs::create_dir_all(cache_log.parent().unwrap_or(lean_dir));
-                    let _ = write_bytes(cache_log, &combined);
-                }
-                rc
+                (out.status.code().unwrap_or(1), combined)
             }
-            Err(_) => 1,
+            Err(_) => (1, Vec::new()),
         }
     };
-    let run_mods = |mods: &[String]| -> i32 {
-        if mods.is_empty() {
-            return 0;
+
+    if cache_hit {
+        // 캐시에 남은 ok 로그는 검증을 통과한 뒤에만 기록되므로 그대로 되살린다.
+        if let Some(lp) = log_path.as_deref() {
+            let _ = write_bytes(lp, &all_logs);
         }
-        if lake_batch == 0 {
-            let mut args = vec!["build".to_string()];
-            args.extend(mods.iter().cloned());
-            return run_lake(&args);
+    } else {
+        let mut run_mods = |mods: &[String]| -> i32 {
+            if mods.is_empty() {
+                return 0;
+            }
+            if lake_batch == 0 {
+                let mut args = vec!["build".to_string()];
+                args.extend(mods.iter().cloned());
+                let (rc, chunk) = run_lake_logged(&args, None);
+                all_logs.extend_from_slice(&chunk);
+                if rc != 0 {
+                    if let Some(lp) = log_path.as_deref() {
+                        let _ = write_bytes(lp, &all_logs);
+                    }
+                }
+                return rc;
+            }
+            let limit = (lake_batch as i64).min(per_jobs.max(1)).max(1);
+            let take = kmem::grant_jobs(limit).max(1) as usize;
+            for chunk in partition_lake_batches(mods, take) {
+                let mut args = vec!["build".to_string()];
+                args.extend(chunk);
+                let (rc, part) = run_lake_logged(&args, None);
+                all_logs.extend_from_slice(&part);
+                if rc != 0 {
+                    if let Some(lp) = log_path.as_deref() {
+                        let _ = write_bytes(lp, &all_logs);
+                    }
+                    return rc;
+                }
+            }
+            0
+        };
+        let (kernel_mods, gen_mods) = collect_lake_modules(lean_dir);
+        let rc = run_mods(&kernel_mods);
+        if rc != 0 {
+            return rc;
         }
-        let limit = (lake_batch as i64).min(per_jobs.max(1)).max(1);
-        let take = kmem::grant_jobs(limit).max(1) as usize;
-        for chunk in partition_lake_batches(mods, take) {
-            let mut args = vec!["build".to_string()];
-            args.extend(chunk);
-            let rc = run_lake(&args);
+        if lake_batch > 0 {
+            let km = max_kernel_olean_mtime(lean_dir, &kernel_mods);
+            let stale_gen = filter_stale_lake_modules(lean_dir, &gen_mods, km);
+            let rc = run_mods(&stale_gen);
             if rc != 0 {
                 return rc;
             }
         }
-        0
-    };
-    let (kernel_mods, gen_mods) = collect_lake_modules(lean_dir);
-    let rc = run_mods(&kernel_mods);
-    if rc != 0 {
-        return rc;
-    }
-    if lake_batch > 0 {
-        let km = max_kernel_olean_mtime(lean_dir, &kernel_mods);
-        let stale_gen = filter_stale_lake_modules(lean_dir, &gen_mods, km);
-        let rc = run_mods(&stale_gen);
-        if rc != 0 {
-            return rc;
+        let (final_rc, final_chunk) = run_lake_logged(&["build".to_string()], None);
+        all_logs.extend_from_slice(&final_chunk);
+        if let Some(lp) = log_path.as_deref() {
+            let _ = write_bytes(lp, &all_logs);
+        }
+        if final_rc != 0 {
+            return final_rc;
+        }
+        if let Err(reason) = verify_lake_log_and_shards(lean_dir, &all_logs) {
+            eprintln!("FAIL({}): {reason}", lean_dir.display());
+            return 1;
         }
     }
-    let final_rc = run_lake_logged(&["build".to_string()], log_path.as_deref(), &cached_log_file);
-    if final_rc == 0 && cache_enabled {
+
+    if replay {
+        let mods = collect_replay_modules(lean_dir, "KLawC");
+        if mods.is_empty() {
+            eprintln!("FAIL({}): replay 할 모듈이 없음 (KLawC/)", lean_dir.display());
+            return 1;
+        }
+        let mut args = vec!["env".to_string(), "leanchecker".to_string(), "KLawC".to_string()];
+        args.extend(mods);
+        let replay_log = lean_dir.parent().map(|p| p.join("lake.log.replay"));
+        let (rrc, _) = run_lake_logged(&args, replay_log.as_deref());
+        if rrc != 0 {
+            eprintln!("FAIL({}): leanchecker replay 실패 (종료 코드 {rrc})", lean_dir.display());
+            return 1;
+        }
+    }
+    if !cache_hit && cache_enabled {
         if let Some(post_hash) = compute_lean_manifest_hash(lean_dir) {
             let _ = fs::create_dir_all(&cache_dir);
             let _ = fs::write(&manifest_file, format!("{post_hash}\n"));
+            let _ = write_bytes(&cached_log_file, &all_logs);
         }
     }
-    final_rc
+    0
 }
 
 struct DagTask {
@@ -3808,11 +4300,47 @@ fn lake_concurrency_cap(conc_cap: usize) -> usize {
 
 fn effective_total_jobs(base_jobs: i64) -> i64 {
     let limit = if base_jobs > 0 { base_jobs } else { cpu_count() }.max(1);
-    kmem::grant_jobs(limit).max(1)
+    // run_dag 는 총 부여 몫을 동시 실행 태스크 수(planned)로 분배하고,
+    // 실시간 메모리 압박 감속은 각 자식 프로세스의 Build::effective_jobs() 가 맡는다 (#545).
+    kmem::grant_budget_jobs(limit).max(1)
 }
 
 const DEFAULT_HEAVY_CONCURRENCY: usize = 4;
 const HEAVY_TASK_MEM_BYTES: u64 = 8 * (1 << 30);
+const LAKE_CO_MEM_BYTES: u64 = 12 * (1 << 30);
+
+fn dag_mem_req(task_is_lake: bool, running_lake: usize, mem_cap: Option<u64>) -> u64 {
+    let base_req = if task_is_lake || running_lake > 0 {
+        LAKE_CO_MEM_BYTES
+    } else {
+        HEAVY_TASK_MEM_BYTES
+    };
+    match mem_cap {
+        Some(cap) if cap > 0 => base_req.min(cap / 2),
+        _ => base_req,
+    }
+}
+
+/// `run_dag` 의 실시간 메모리 백프레셔 판정 (#576, #630).
+/// - `running_heavy == 0 && running_lake == 0` 이면 교착 방지를 위해 항상 1개 태스크 진입을 허용한다.
+/// - 이미 heavy 또는 lake 태스크가 돌고 있을 때는 실시간 가용 메모리(`avail_mem`, 상위 cgroup·호스트 포함)가
+///   요구 여유분(`lake` 동반 시 12 GiB, 일반 heavy 8 GiB; 소형 cgroup 한도에서는 한도의 절반 상한) 이상일 때만 추가 진입시킨다.
+fn dag_mem_allows_more_heavy(
+    running_heavy: usize,
+    running_lake: usize,
+    task_is_lake: bool,
+    avail_mem: Option<u64>,
+    mem_cap: Option<u64>,
+) -> bool {
+    if running_heavy == 0 && running_lake == 0 {
+        return true;
+    }
+    let Some(avail) = avail_mem else {
+        return true;
+    };
+    let req = dag_mem_req(task_is_lake, running_lake, mem_cap);
+    avail >= req
+}
 
 fn heavy_concurrency_cap_with(
     total_jobs: usize,
@@ -3845,6 +4373,31 @@ fn heavy_concurrency_cap(total_jobs: usize, max_parallel: usize) -> usize {
 fn run_dag<F>(tasks: Vec<DagTask>, base_jobs: i64, max_parallel: usize, on_step_done: F) -> (Vec<Value>, i32)
 where
     F: Fn(&[Value]) + Send + Sync + 'static,
+{
+    run_dag_with(
+        tasks,
+        base_jobs,
+        max_parallel,
+        kmem::available_mem_bytes,
+        || kmem::grant().map(|g| g.mem).or_else(kmem::cgroup_limit),
+        std::time::Duration::from_secs(2),
+        on_step_done,
+    )
+}
+
+fn run_dag_with<F, MA, MC>(
+    tasks: Vec<DagTask>,
+    base_jobs: i64,
+    max_parallel: usize,
+    mem_avail_fn: MA,
+    mem_cap_fn: MC,
+    defer_wait: std::time::Duration,
+    on_step_done: F,
+) -> (Vec<Value>, i32)
+where
+    F: Fn(&[Value]) + Send + Sync + 'static,
+    MA: Fn() -> Option<u64>,
+    MC: Fn() -> Option<u64>,
 {
     if tasks.is_empty() {
         return (Vec::new(), 0);
@@ -3899,17 +4452,30 @@ where
                 let cur_total = effective_total_jobs(base_jobs);
                 let planned = (st.running_heavy + ready_heavy).min(conc_cap).max(1);
                 let per_jobs = (cur_total / planned as i64).max(1);
+                let dag_mem_cap = mem_cap_fn();
+                let mut avail_left = mem_avail_fn();
+                let pre_running_lake = st.running_lake;
+                let mut deferred_by_mem = false;
 
                 let mut next_pending = Vec::with_capacity(pending.len());
                 for (idx, t) in pending.drain(..) {
                     let deps_ok = t.deps.iter().all(|d| st.done.get(d).is_some_and(|(_, v)| v["rc"] == 0));
                     let gpu_lake_disjoint =
                         (!t.lake || st.running_gpu == 0) && (!t.uses_gpu || st.running_lake == 0);
-                    if deps_ok
-                        && gpu_lake_disjoint
-                        && (!t.heavy || st.running_heavy < conc_cap)
-                        && (!t.lake || st.running_lake < lake_cap)
-                    {
+                    let slot_ok = (!t.heavy || st.running_heavy < conc_cap) && (!t.lake || st.running_lake < lake_cap);
+                    let mem_gated = t.heavy || t.lake;
+                    let mem_ok = if !mem_gated {
+                        true
+                    } else if st.running_heavy == 0 && st.running_lake == 0 {
+                        true
+                    } else {
+                        // 이번 틱에 이미 투입된 lake 는 avail_left 에서 몫을 뺐으므로, 이전부터 실행 중이던 pre_running_lake 만 동반 가중에 반영한다 (#630).
+                        match avail_left {
+                            Some(avail) => avail >= dag_mem_req(t.lake, pre_running_lake, dag_mem_cap),
+                            None => true,
+                        }
+                    };
+                    if deps_ok && gpu_lake_disjoint && slot_ok && mem_ok {
                         st.running.insert(t.name.clone());
                         if t.heavy {
                             st.running_heavy += 1;
@@ -3922,8 +4488,15 @@ where
                             st.running_gpu += 1;
                             kmem::enter_gpu_staging();
                         }
+                        if mem_gated {
+                            let reserve = dag_mem_req(t.lake, 0, dag_mem_cap);
+                            avail_left = avail_left.map(|a| a.saturating_sub(reserve));
+                        }
                         to_spawn.push((idx, t, per_jobs));
                     } else {
+                        if deps_ok && slot_ok && !mem_ok {
+                            deferred_by_mem = true;
+                        }
                         next_pending.push((idx, t));
                     }
                 }
@@ -3938,7 +4511,12 @@ where
                     }
                     break;
                 }
-                st = cvar.wait(st).unwrap();
+                if deferred_by_mem {
+                    let (st_next, _) = cvar.wait_timeout(st, defer_wait).unwrap();
+                    st = st_next;
+                } else {
+                    st = cvar.wait(st).unwrap();
+                }
             }
             if to_spawn.is_empty() {
                 break;
@@ -4063,10 +4641,12 @@ fn run_full(argv: &[String]) -> i32 {
     };
     let mut jobs_n: i64 = 0;
     let mut lake = false;
+    let mut replay = false;
     let mut lake_batch: usize = 0;
     let mut ordin_shard_max: usize = DEFAULT_ORDIN_SHARD_MAX;
     let mut max_parallel: usize = 0;
     let mut detc = false;
+    let mut no_trty = false;
     let mut law_only = false;
     let mut no_docs = false;
     let mut no_bulk = false;
@@ -4088,6 +4668,8 @@ fn run_full(argv: &[String]) -> i32 {
                 }
             }
             "--lake" => lake = true,
+            "--replay" => replay = true,
+            "--no-trty" => no_trty = true,
             "--lake-batch" => {
                 i += 1;
                 if let Some(v) = argv.get(i) {
@@ -4151,7 +4733,7 @@ fn run_full(argv: &[String]) -> i32 {
         i += 1;
     }
     let (Some(snap), Some(out)) = (snap, out) else {
-        eprintln!("usage: klaw-build full --snap DIR --out DIR [--jobs N] [--lake] [--lake-batch N] [--ordin-shard-max N] [--max-parallel N] [--detc] [--law-only] [--no-docs] [--no-bulk] [--docs K1,K2] [--no-sem] [--no-lean] [--date YYYYMMDD]");
+        eprintln!("usage: klaw-build full --snap DIR --out DIR [--jobs N] [--lake] [--replay] [--lake-batch N] [--ordin-shard-max N] [--max-parallel N] [--detc] [--no-trty] [--law-only] [--no-docs] [--no-bulk] [--docs K1,K2] [--no-sem] [--no-lean] [--date YYYYMMDD]");
         return 2;
     };
     let snap_p = PathBuf::from(&snap);
@@ -4277,6 +4859,13 @@ fn run_full(argv: &[String]) -> i32 {
     let task_uses_gpu = gpu_mode.is_active() && !no_sem;
     let gpu_arg_s = gpu_mode.as_str().to_string();
     let gpu_law = gpu_arg_s.clone();
+    let trty_dir_opt = if !no_trty {
+        let p = snap_p.join("trty").join("body");
+        (p.is_dir() && has_xml_files(&p)).then(|| p.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+    let trty_for_law = trty_dir_opt.clone();
     tasks.push(DagTask {
         name: "law".into(),
         deps: vec![],
@@ -4309,6 +4898,9 @@ fn run_full(argv: &[String]) -> i32 {
             if let Some(d) = detc_dir_opt {
                 args.extend(["--detc".into(), d]);
             }
+            if let Some(t) = trty_for_law {
+                args.extend(["--trty".into(), t]);
+            }
             Command::new(&exe_c).args(&args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1)
         }),
     });
@@ -4320,11 +4912,14 @@ fn run_full(argv: &[String]) -> i32 {
             heavy: true,
             lake: true,
             uses_gpu: false,
-            run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs)),
+            run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs, replay)),
         });
     }
 
     // 2. ordin (자치법규: 단일 또는 지역 샤드 병렬)
+    let mut ordin_pc_for_docs: Option<PathBuf> = None;
+    let mut ordin_state_for_docs: Option<PathBuf> = None;
+    let mut ordin_dep_for_docs: Option<String> = None;
     if has_ordin {
         let ord_out = out_p.join("ordin");
         let ord_deleg_path = if !no_sem {
@@ -4348,12 +4943,23 @@ fn run_full(argv: &[String]) -> i32 {
             None
         };
         if shard_dirs.is_empty() {
+            ordin_dep_for_docs = Some("ordin".into());
+            ordin_state_for_docs = Some(ord_out.join("state.json"));
+            ordin_pc_for_docs = Some(if let Some(cd) = &cache_dir {
+                PathBuf::from(cd)
+                    .join("ordin")
+                    .join(format!("parse_v_{PARSE_CACHE_VER_BASE}.pkl"))
+            } else {
+                ord_out.join("_parse_cache.pkl")
+            });
             let exe_o = exe.clone();
             let ord_raw = ord_body.to_string_lossy().into_owned();
             let ctx0 = raw_dirs[0].clone();
+            prune_stale_shard_dirs(&ord_out, &[]);
             let ord_out_s = ord_out.to_string_lossy().into_owned();
             let date_o = date.clone();
             let ord_deleg_o = ord_deleg_path.clone();
+            let trty_for_ord = trty_dir_opt.clone();
             let ord_cache_dir = cache_dir
                 .as_ref()
                 .map(|d| PathBuf::from(d).join("ordin").to_string_lossy().into_owned());
@@ -4381,6 +4987,9 @@ fn run_full(argv: &[String]) -> i32 {
                     if let Some(od) = ord_deleg_o {
                         args.extend(["--ordinance-delegations".into(), od]);
                     }
+                    if let Some(t) = trty_for_ord {
+                        args.extend(["--trty".into(), t]);
+                    }
                     if !date_o.is_empty() {
                         args.extend(["--date".into(), date_o]);
                     }
@@ -4403,7 +5012,7 @@ fn run_full(argv: &[String]) -> i32 {
                     heavy: true,
                     lake: true,
                     uses_gpu: false,
-                    run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs)),
+                    run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs, replay)),
                 });
             }
         } else {
@@ -4417,6 +5026,9 @@ fn run_full(argv: &[String]) -> i32 {
                 ord_out.join("_parse_cache.pkl").to_string_lossy().into_owned()
             };
             let p00_state = ord_out.join("p00").join("state.json").to_string_lossy().into_owned();
+            ordin_pc_for_docs = Some(PathBuf::from(&pc_path));
+            ordin_state_for_docs = Some(PathBuf::from(&p00_state));
+            ordin_dep_for_docs = Some("ordin_p00".into());
             let mut shard_task_names = Vec::with_capacity(shard_dirs.len());
             for (idx, sdir) in shard_dirs.iter().enumerate() {
                 let sname = format!("p{idx:02}");
@@ -4436,6 +5048,7 @@ fn run_full(argv: &[String]) -> i32 {
                 let p00_c = p00_state.clone();
                 let date_s = date.clone();
                 let ord_deleg_s = ord_deleg_path.clone();
+                let trty_for_shard = trty_dir_opt.clone();
                 let shard_cache_dir = cache_dir.as_ref().map(|d| {
                     PathBuf::from(d)
                         .join("ordin")
@@ -4477,6 +5090,9 @@ fn run_full(argv: &[String]) -> i32 {
                         if let Some(od) = ord_deleg_s {
                             args.extend(["--ordinance-delegations".into(), od]);
                         }
+                        if let Some(t) = trty_for_shard {
+                            args.extend(["--trty".into(), t]);
+                        }
                         if let Some(cd) = shard_cache_dir {
                             args.extend(["--cache-dir".into(), cd]);
                         }
@@ -4503,7 +5119,7 @@ fn run_full(argv: &[String]) -> i32 {
                         heavy: true,
                         lake: true,
                         uses_gpu: false,
-                        run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs)),
+                        run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs, replay)),
                     });
                 }
             }
@@ -4526,10 +5142,20 @@ fn run_full(argv: &[String]) -> i32 {
         }
     }
 
-    // 3. 비법령·확장 문서 (90종 kdocs 전체, #258/#419/#459/#388)
+    // 3. 비법령·확장 문서 (90종 kdocs 전체, #258/#419/#459/#486/#388)
     let mut doc_store_subdirs: Vec<PathBuf> = Vec::new();
     if !law_only && !no_docs {
         let ctx_joined = raw_dirs.join(",");
+        let ctx_with_ordin = if !shard_dirs.is_empty() {
+            // ordin 이 샤딩된 경우 shard_dirs 경로를 그대로 넘겨 ordin/p00/state.json 키와 일치시킨다 (#545).
+            let mut parts = vec![ctx_joined.clone()];
+            parts.extend(shard_dirs.iter().map(|d| d.to_string_lossy().into_owned()));
+            parts.join(",")
+        } else if ord_body.is_dir() {
+            format!("{ctx_joined},{}", ord_body.to_string_lossy())
+        } else {
+            ctx_joined.clone()
+        };
         let law_pc = if let Some(cd) = &cache_dir {
             PathBuf::from(cd)
                 .join("law")
@@ -4558,83 +5184,258 @@ fn run_full(argv: &[String]) -> i32 {
                 }
             }
             let doc_out = out_p.join(kind);
-            let doc_out_s = doc_out.to_string_lossy().into_owned();
-            let exe_d = exe.clone();
-            let ctx_d = ctx_joined.clone();
-            let date_d = date.clone();
-            let kind_s = kind.to_string();
-            let doc_cache_dir = cache_dir
-                .as_ref()
-                .map(|d| PathBuf::from(d).join("docs").join(kind).to_string_lossy().into_owned());
-            let doc_store_dir = store_dir.as_ref().map(|d| {
-                let p = PathBuf::from(d).join("docs").join(kind);
-                doc_store_subdirs.push(p.clone());
-                p.to_string_lossy().into_owned()
-            });
             let gpu_doc = gpu_arg_s.clone();
             let task_no_sem = no_sem || is_list_fallback || klaw_xml::kdocs::default_no_sem(kind);
+            // 신규 스냅샷·보조 코퍼스·목록 폴백 코퍼스도 모두 Lean 검증·공리 감사에 참여시킨다 (#486).
             let task_no_lean = no_lean || is_list_fallback || klaw_xml::kdocs::default_no_lean(kind);
             let doc_uses_gpu = gpu_mode.is_active() && !task_no_sem;
             let needs_ctx = klaw_xml::kdocs::needs_law_context(kind);
+            let is_ordinbyl = kind == "ordinbyl" && ord_body.is_dir();
+            let ctx_for_kind = if is_ordinbyl { ctx_with_ordin.clone() } else { ctx_joined.clone() };
             let use_latest_mst = kind != "eflaw_history";
-            let pass_date = !date_d.is_empty() && kind != "eflaw_upcoming";
-            let deps = if needs_ctx { vec!["law".into()] } else { vec![] };
-            let law_pc_c = law_pc.clone();
-            let law_state_c = law_state.clone();
-            tasks.push(DagTask {
-                name: kind_s.clone(),
-                deps,
-                heavy: true,
-                lake: false,
-                uses_gpu: doc_uses_gpu,
-                run: Box::new(move |per_jobs| {
-                    let mut args: Vec<String> = vec![
-                        "all".into(),
-                        "--raw".into(), doc_raw,
-                        "--doc".into(), kind_s,
-                        "--out".into(), doc_out_s,
-                        "--jobs".into(), per_jobs.to_string(),
-                        "--gpu".into(), gpu_doc,
-                        "--incremental".into(),
-                    ];
-                    if needs_ctx {
-                        args.extend(["--context".into(), ctx_d]);
-                        if law_pc_c.is_file() && law_state_c.is_file() {
-                            args.extend([
-                                "--parse-cache".into(),
-                                law_pc_c.to_string_lossy().into_owned(),
-                                "--parse-cache-readonly".into(),
-                                "--files-sha".into(),
-                                law_state_c.to_string_lossy().into_owned(),
-                            ]);
+            let pass_date = !date.is_empty() && kind != "eflaw_upcoming";
+            let mut deps = if needs_ctx { vec!["law".into()] } else { vec![] };
+            if is_ordinbyl {
+                if let Some(od) = &ordin_dep_for_docs {
+                    deps.push(od.clone());
+                }
+            }
+            let (pc_for_kind, state_for_kind): (Vec<PathBuf>, Vec<PathBuf>) = if is_ordinbyl {
+                // ordinbyl 은 law/body + admrul/body + ordin 모두를 문맥으로 쓰므로 law 와 ordin 캐시·해시를 함께 전달한다 (#545).
+                let mut pcs = vec![law_pc.clone()];
+                let mut sts = vec![law_state.clone()];
+                if let Some(opc) = &ordin_pc_for_docs {
+                    pcs.push(opc.clone());
+                }
+                if let Some(ost) = &ordin_state_for_docs {
+                    sts.push(ost.clone());
+                }
+                (pcs, sts)
+            } else {
+                (vec![law_pc.clone()], vec![law_state.clone()])
+            };
+
+            // 초대형 비법령 코퍼스(eflaw_history, ttSpecialDecc, ordinbyl, nlrc, prec, lstrmRltJo 등)는
+            // 문서군별 상한(doc_shard_max_for)으로 자동 샤딩해 단일 태스크·Lean 빌드 메모리 폭주를 막고 summary.json 을 합친다 (#486, #549).
+            let doc_shard_max = doc_shard_max_for(kind, ordin_shard_max);
+            let mut doc_shard_dirs: Vec<PathBuf> = Vec::new();
+            let mut doc_shard_names: Vec<String> = Vec::new();
+            if doc_shard_max > 0 {
+                let dfiles = xml_files(&doc_raw);
+                if dfiles.len() > doc_shard_max {
+                    let bins: Vec<Vec<String>> = dfiles.chunks(doc_shard_max).map(|c| c.to_vec()).collect();
+                    if bins.len() > 1 {
+                        let shards_root = doc_out.join("_shards");
+                        match materialize_shard_dirs(&bins, &shards_root) {
+                            Ok(dirs) => {
+                                doc_shard_names = (0..dirs.len()).map(|i| format!("p{i:02}")).collect();
+                                doc_shard_dirs = dirs;
+                            }
+                            Err(msg) => {
+                                eprintln!("klaw-build full: {kind} 샤드 생성 실패: {msg}");
+                                return 1;
+                            }
                         }
                     }
-                    if use_latest_mst {
-                        args.push("--latest-mst".into());
-                    }
-                    if pass_date {
-                        args.extend(["--date".into(), date_d]);
-                    }
-                    if let Some(cd) = doc_cache_dir {
-                        args.extend(["--cache-dir".into(), cd]);
-                    }
-                    if let Some(sd) = doc_store_dir {
-                        args.extend(["--store".into(), sd]);
-                    }
-                    if task_no_sem { args.push("--no-sem".into()); }
-                    if task_no_lean { args.push("--no-lean".into()); }
-                    Command::new(&exe_d).args(&args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1)
-                }),
-            });
-            if lake && !task_no_lean {
-                let lean_dir = doc_out.join("lean");
+                }
+            }
+
+            if doc_shard_dirs.is_empty() {
+                prune_stale_shard_dirs(&doc_out, &[]);
+                let doc_out_s = doc_out.to_string_lossy().into_owned();
+                let exe_d = exe.clone();
+                let ctx_d = ctx_for_kind;
+                let date_d = date.clone();
+                let kind_s = kind.to_string();
+                let doc_cache_dir = cache_dir
+                    .as_ref()
+                    .map(|d| PathBuf::from(d).join("docs").join(kind).to_string_lossy().into_owned());
+                let doc_store_dir = store_dir.as_ref().map(|d| {
+                    let p = PathBuf::from(d).join("docs").join(kind);
+                    doc_store_subdirs.push(p.clone());
+                    p.to_string_lossy().into_owned()
+                });
+                let pc_c = pc_for_kind;
+                let state_c = state_for_kind;
                 tasks.push(DagTask {
-                    name: format!("lake_{kind}"),
-                    deps: vec![kind.to_string()],
+                    name: kind_s.clone(),
+                    deps,
                     heavy: true,
-                    lake: true,
+                    lake: false,
+                    uses_gpu: doc_uses_gpu,
+                    run: Box::new(move |per_jobs| {
+                        let mut args: Vec<String> = vec![
+                            "all".into(),
+                            "--raw".into(), doc_raw,
+                            "--doc".into(), kind_s,
+                            "--out".into(), doc_out_s,
+                            "--jobs".into(), per_jobs.to_string(),
+                            "--gpu".into(), gpu_doc,
+                            "--incremental".into(),
+                        ];
+                        if needs_ctx {
+                            args.extend(["--context".into(), ctx_d]);
+                            let pcs: Vec<String> = pc_c
+                                .iter()
+                                .filter(|p| p.is_file())
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .collect();
+                            if !pcs.is_empty() {
+                                args.extend([
+                                    "--parse-cache".into(),
+                                    pcs.join(","),
+                                    "--parse-cache-readonly".into(),
+                                ]);
+                                let sts: Vec<String> = state_c
+                                    .iter()
+                                    .filter(|p| p.is_file())
+                                    .map(|p| p.to_string_lossy().into_owned())
+                                    .collect();
+                                if !sts.is_empty() {
+                                    args.extend(["--files-sha".into(), sts.join(",")]);
+                                }
+                            }
+                        }
+                        if use_latest_mst {
+                            args.push("--latest-mst".into());
+                        }
+                        if pass_date {
+                            args.extend(["--date".into(), date_d]);
+                        }
+                        if let Some(cd) = doc_cache_dir {
+                            args.extend(["--cache-dir".into(), cd]);
+                        }
+                        if let Some(sd) = doc_store_dir {
+                            args.extend(["--store".into(), sd]);
+                        }
+                        if task_no_sem { args.push("--no-sem".into()); }
+                        if task_no_lean { args.push("--no-lean".into()); }
+                        Command::new(&exe_d).args(&args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1)
+                    }),
+                });
+                if lake && !task_no_lean {
+                    let lean_dir = doc_out.join("lean");
+                    tasks.push(DagTask {
+                        name: format!("lake_{kind}"),
+                        deps: vec![kind.to_string()],
+                        heavy: true,
+                        lake: true,
+                        uses_gpu: false,
+                        run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs, replay)),
+                    });
+                }
+            } else {
+                let mut shard_task_names = Vec::with_capacity(doc_shard_dirs.len());
+                for (idx, sdir) in doc_shard_dirs.iter().enumerate() {
+                    let sname = format!("p{idx:02}");
+                    let tname = format!("{kind}_{sname}");
+                    shard_task_names.push(tname.clone());
+                    let exe_d = exe.clone();
+                    let sraw = sdir.to_string_lossy().into_owned();
+                    let sout = doc_out.join(&sname).to_string_lossy().into_owned();
+                    let ctx_d = ctx_for_kind.clone();
+                    let date_d = date.clone();
+                    let kind_s = kind.to_string();
+                    let gpu_shard = gpu_doc.clone();
+                    let shard_cache_dir = cache_dir.as_ref().map(|d| {
+                        PathBuf::from(d)
+                            .join("docs")
+                            .join(kind)
+                            .join(&sname)
+                            .to_string_lossy()
+                            .into_owned()
+                    });
+                    let shard_store_dir = store_dir.as_ref().map(|d| {
+                        let p = PathBuf::from(d).join("docs").join(kind).join(&sname);
+                        doc_store_subdirs.push(p.clone());
+                        p.to_string_lossy().into_owned()
+                    });
+                    let pc_c = pc_for_kind.clone();
+                    let state_c = state_for_kind.clone();
+                    tasks.push(DagTask {
+                        name: tname.clone(),
+                        deps: deps.clone(),
+                        heavy: true,
+                        lake: false,
+                        uses_gpu: doc_uses_gpu,
+                        run: Box::new(move |per_jobs| {
+                            let mut args: Vec<String> = vec![
+                                "all".into(),
+                                "--raw".into(), sraw,
+                                "--doc".into(), kind_s,
+                                "--out".into(), sout,
+                                "--jobs".into(), per_jobs.to_string(),
+                                "--gpu".into(), gpu_shard,
+                                "--incremental".into(),
+                            ];
+                            if needs_ctx {
+                                args.extend(["--context".into(), ctx_d]);
+                                let pcs: Vec<String> = pc_c
+                                    .iter()
+                                    .filter(|p| p.is_file())
+                                    .map(|p| p.to_string_lossy().into_owned())
+                                    .collect();
+                                if !pcs.is_empty() {
+                                    args.extend([
+                                        "--parse-cache".into(),
+                                        pcs.join(","),
+                                        "--parse-cache-readonly".into(),
+                                    ]);
+                                    let sts: Vec<String> = state_c
+                                        .iter()
+                                        .filter(|p| p.is_file())
+                                        .map(|p| p.to_string_lossy().into_owned())
+                                        .collect();
+                                    if !sts.is_empty() {
+                                        args.extend(["--files-sha".into(), sts.join(",")]);
+                                    }
+                                }
+                            }
+                            if use_latest_mst {
+                                args.push("--latest-mst".into());
+                            }
+                            if pass_date {
+                                args.extend(["--date".into(), date_d]);
+                            }
+                            if let Some(cd) = shard_cache_dir {
+                                args.extend(["--cache-dir".into(), cd]);
+                            }
+                            if let Some(sd) = shard_store_dir {
+                                args.extend(["--store".into(), sd]);
+                            }
+                            if task_no_sem { args.push("--no-sem".into()); }
+                            if task_no_lean { args.push("--no-lean".into()); }
+                            Command::new(&exe_d).args(&args).status().map(|s| s.code().unwrap_or(1)).unwrap_or(1)
+                        }),
+                    });
+                    if lake && !task_no_lean {
+                        let lean_dir = doc_out.join(&sname).join("lean");
+                        tasks.push(DagTask {
+                            name: format!("lake_{kind}_{sname}"),
+                            deps: vec![tname],
+                            heavy: true,
+                            lake: true,
+                            uses_gpu: false,
+                            run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs, replay)),
+                        });
+                    }
+                }
+                let doc_out_m = doc_out.clone();
+                let snames_m = doc_shard_names;
+                let kind_m = kind.to_string();
+                tasks.push(DagTask {
+                    name: format!("{kind}_merge"),
+                    deps: shard_task_names,
+                    heavy: false,
+                    lake: false,
                     uses_gpu: false,
-                    run: Box::new(move |per_jobs| run_lake_batched(&lean_dir, lake_batch, per_jobs)),
+                    run: Box::new(move |_| match merge_shard_summaries(&doc_out_m, &snames_m, false) {
+                        Ok(()) => 0,
+                        Err(msg) => {
+                            eprintln!("klaw-build full: {kind_m}_merge 실패: {msg}");
+                            1
+                        }
+                    }),
                 });
             }
         }
@@ -4727,10 +5528,14 @@ fn has_xml_files(dir: &Path) -> bool {
 /// 스냅샷 안에서 `kind` 문서의 원문 경로와 목록 폴백 여부를 결정한다.
 fn resolve_doc_source(snap_p: &Path, raw_dirs: &[String], kind: &str) -> Option<(String, bool)> {
     if kind == "licbyl" {
-        return snap_p
-            .join("licbyl")
-            .is_dir()
-            .then(|| (raw_dirs[0].clone(), false));
+        if !snap_p.join("licbyl").is_dir() {
+            return None;
+        }
+        if has_xml_files(Path::new(&raw_dirs[0])) {
+            return Some((raw_dirs[0].clone(), false));
+        }
+        let list_d = snap_p.join("licbyl").join("list");
+        return has_xml_files(&list_d).then(|| (list_d.to_string_lossy().into_owned(), true));
     }
     if kind == "admbyl" {
         if !snap_p.join("admbyl").is_dir() {
@@ -5275,6 +6080,15 @@ mod tests {
             edition_rank(&old_law, "/a/200002.xml", true, "")
                 > edition_rank(&old_law, "/a/200001.xml", true, "")
         );
+
+        // school/public/pi: 서로 다른 행정규칙ID 여도 같은 (org, name)이면 한 키로 묶이고, 다른 기관이면 분리된다 (#495)
+        let s_old = json!({"id": "SCHOOL_101", "doc": "school", "org": "서울과학기술대학교", "name": "사무분장 규정", "kind": "학교규정", "effective": "20220301"});
+        let s_new = json!({"id": "SCHOOL_205", "doc": "school", "org": "서울과학기술대학교", "name": "사무분장규정", "kind": "학교규정", "effective": "20250301"});
+        let s_other_org = json!({"id": "SCHOOL_309", "doc": "school", "org": "전남대학교", "name": "사무분장 규정", "kind": "학교규정", "effective": "20240301"});
+        assert_eq!(edition_dedup_key(&s_old, "school", true), edition_dedup_key(&s_new, "school", true));
+        assert_ne!(edition_dedup_key(&s_old, "school", true), edition_dedup_key(&s_other_org, "school", true));
+        // 문맥(is_raw == false) 법령은 기존 (kind, id) 키를 유지한다
+        assert_eq!(edition_dedup_key(&old_law, "school", false), "법률:001234");
     }
 
     #[test]
@@ -5336,13 +6150,13 @@ mod tests {
     #[test]
     fn merge_ordin_summaries_sums_counts() {
         let dir = mk_temp_dir("merge_sum");
-        for (sh, lid, arts, refs, ok) in [("p00", "L1", 10, 5, 4), ("p01", "L2", 20, 7, 6)] {
+        for (sh, lid, arts, refs, ok, rt) in [("p00", "L1", 10, 5, 4, 4), ("p01", "L2", 20, 7, 6, 3)] {
             let sd = dir.join(sh);
             fs::create_dir_all(&sd).unwrap();
             fs::write(
                 sd.join("summary.json"),
                 format!(
-                    "{{\"laws\": 10, \"law_articles\": {{\"{lid}\": {arts}}}, \"refs\": {refs}, \"refs_ok\": {ok}, \"faults\": {{\"A/x\": 1}}}}"
+                    "{{\"laws\": 10, \"law_articles\": {{\"{lid}\": {arts}}}, \"roundtrip_checked\": {rt}, \"roundtrip_ok\": {rt}, \"refs\": {refs}, \"refs_ok\": {ok}, \"faults\": {{\"A/x\": 1}}}}"
                 ),
             )
             .unwrap();
@@ -5353,6 +6167,8 @@ mod tests {
         assert_eq!(s["laws"], 10);
         assert_eq!(s["law_articles"]["L1"], 10);
         assert_eq!(s["law_articles"]["L2"], 20);
+        assert_eq!(s["roundtrip_checked"], 7);
+        assert_eq!(s["roundtrip_ok"], 7);
         assert_eq!(s["refs"], 12);
         assert_eq!(s["refs_ok"], 10);
         assert_eq!(s["faults"]["A/x"], 2);
@@ -5854,6 +6670,68 @@ mod tests {
     }
 
     #[test]
+    fn verify_lake_log_and_shards_catches_missing_audit_and_backtick_sorry() {
+        let dir = std::env::temp_dir().join(format!("klaw_lake_gate_rs_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let shards = dir.join("KLawC").join("Shards");
+        fs::create_dir_all(&shards).unwrap();
+        fs::write(shards.join("S000.lean"), "import KLawC.Core\n#audit_axioms\n").unwrap();
+        fs::write(shards.join("S001.lean"), "import KLawC.Core\n#audit_axioms\n").unwrap();
+
+        let clean_log = b"info: KLawC/Shards/S000.lean:10:0: axiom audit ok: 120 declarations\n\
+                          info: KLawC/Shards/S001.lean:8:0: axiom audit ok: 95 declarations\n\
+                          Build completed successfully (42 jobs).\n";
+        assert!(verify_lake_log_and_shards(&dir, clean_log).is_ok());
+
+        // 샤드 하나라도 감사 ok 가 빠지면 실패해야 한다
+        let missing_shard_log = b"info: KLawC/Shards/S000.lean:10:0: axiom audit ok: 120 declarations\n\
+                                  Build completed successfully (42 jobs).\n";
+        assert!(
+            verify_lake_log_and_shards(&dir, missing_shard_log)
+                .unwrap_err()
+                .contains("S001.lean")
+        );
+
+        // Lean 4.35 백틱 `sorry` 경고가 있으면 실패해야 한다
+        let sorry_log = b"warning: KLawC/Checks/C0000.lean:4:2: declaration uses `sorry`\n\
+                          info: KLawC/Shards/S000.lean:10:0: axiom audit ok: 120 declarations\n\
+                          info: KLawC/Shards/S001.lean:8:0: axiom audit ok: 95 declarations\n\
+                          Build completed successfully (42 jobs).\n";
+        assert!(
+            verify_lake_log_and_shards(&dir, sorry_log)
+                .unwrap_err()
+                .contains("sorry")
+        );
+
+        // 다른 디렉터리의 동명 파일(예: Checks/S001.lean)이 Shards/S001.lean 감사를 위장하면 안 된다
+        let spoof_dir_log = b"info: KLawC/Shards/S000.lean:10:0: axiom audit ok: 120 declarations\n\
+                              info: KLawC/Checks/S001.lean:8:0: axiom audit ok: 95 declarations\n\
+                              Build completed successfully (42 jobs).\n";
+        assert!(
+            verify_lake_log_and_shards(&dir, spoof_dir_log)
+                .unwrap_err()
+                .contains("S001.lean")
+        );
+
+        // Windows 역슬래시 경로 및 배치 분할 빌드(앞 배치 감사 로그 + 마지막 0 jobs 빌드 완료)도 정상 통과해야 한다
+        let batched_win_log = b"info: KLawC\\Shards\\S000.lean:10:0: axiom audit ok: 120 declarations\n\
+                                Build completed successfully (20 jobs).\n\
+                                info: KLawC\\Shards\\S001.lean:8:0: axiom audit ok: 95 declarations\n\
+                                Build completed successfully (22 jobs).\n\
+                                Build completed successfully (0 jobs).\n";
+        assert!(verify_lake_log_and_shards(&dir, batched_win_log).is_ok());
+
+        // error: 줄이 있으면 실패해야 한다
+        let err_log = b"KLawC/Periods.lean:3:8: error: expected ':'\n\
+                        info: KLawC/Shards/S000.lean:10:0: axiom audit ok: 120 declarations\n\
+                        info: KLawC/Shards/S001.lean:8:0: axiom audit ok: 95 declarations\n\
+                        Build completed successfully (42 jobs).\n";
+        assert!(verify_lake_log_and_shards(&dir, err_log).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn partition_lake_batches_splits_and_preserves_order() {
         let mods: Vec<String> = (0..10).map(|i| format!("KLawC.Checks.T{i:02}")).collect();
         let batches = partition_lake_batches(&mods, 4);
@@ -5895,7 +6773,7 @@ mod tests {
 
         let prev_lake = std::env::var_os("LAKE");
         std::env::set_var("LAKE", &fake_lake);
-        let rc = run_lake_batched(&lean_dir, 4, 2);
+        let rc = run_lake_batched(&lean_dir, 4, 2, false);
         assert_eq!(rc, 0, "cache hit must skip fake_lake");
         assert!(!marker.exists(), "fake_lake should not be called on cache hit");
         assert_eq!(
@@ -5905,7 +6783,7 @@ mod tests {
 
         // Mutating .lean invalidates cache and triggers fake_lake (rc=42)
         fs::write(lean_dir.join("KLawC/Checks/T00.lean"), "theorem t0 : 2 = 2 := rfl\n").unwrap();
-        let rc_miss = run_lake_batched(&lean_dir, 4, 2);
+        let rc_miss = run_lake_batched(&lean_dir, 4, 2, false);
         assert_eq!(rc_miss, 42);
         assert!(marker.exists(), "fake_lake must be called on cache miss");
 
@@ -6018,5 +6896,501 @@ mod tests {
         let stale = filter_stale_lake_modules(&lean_dir, &mods, None);
         assert_eq!(stale, vec!["KLawC.Gen.B", "KLawC.Gen.C"]);
         let _ = fs::remove_dir_all(&lean_dir);
+    }
+
+    #[test]
+    fn merge_summary_object_keeps_treaty_catalog_max_and_sums_cites() {
+        let mut dst = serde_json::from_value::<Map<String, Value>>(json!({
+            "treaties": {"treaties": 3500, "treaties_with_articles": 2100, "cites": 4, "live": 3}
+        }))
+        .unwrap();
+        let src = serde_json::from_value::<Map<String, Value>>(json!({
+            "treaties": {"treaties": 3500, "treaties_with_articles": 2100, "cites": 6, "live": 5}
+        }))
+        .unwrap();
+        merge_summary_object(&mut dst, &src);
+        assert_eq!(dst["treaties"]["treaties"], json!(3500));
+        assert_eq!(dst["treaties"]["treaties_with_articles"], json!(2100));
+        assert_eq!(dst["treaties"]["cites"], json!(10));
+        assert_eq!(dst["treaties"]["live"], json!(8));
+    }
+
+    #[test]
+    fn outputs_ready_detects_missing_table_expiry_and_treaty_outputs() {
+        let dir = std::env::temp_dir().join(format!("klaw_outputs_ready_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let required = [
+            "summary.json",
+            "faults.jsonl",
+            "brackets.jsonl",
+            "equiv.jsonl",
+            "caps.jsonl",
+            "surcharges.jsonl",
+            "amend_impact.jsonl",
+            "quorum.jsonl",
+            "deleg.jsonl",
+            "mirrors.jsonl",
+            "limitation.jsonl",
+            "hours.jsonl",
+            "expiry.jsonl",
+        ];
+        for f in required {
+            let init = if f == "summary.json" { r#"{"laws":0}"# } else { "" };
+            fs::write(dir.join(f), init).unwrap();
+        }
+        assert!(outputs_ready(&dir, true, true, false));
+        assert!(!outputs_ready(&dir, true, true, true), "trty 활성 시 treaty_cites.jsonl 누락을 감지해야 함");
+        fs::write(dir.join("treaty_cites.jsonl"), "").unwrap();
+        assert!(outputs_ready(&dir, true, true, true));
+
+        // summary.json 손상·필수 키 누락({}) 및 JSONL 원시값(123) 감지 (#590)
+        fs::write(dir.join("summary.json"), "{corrupted").unwrap();
+        assert!(!outputs_ready(&dir, true, true, false), "손상된 summary.json 은 outputs_ready false 여야 함");
+        fs::write(dir.join("summary.json"), "{}").unwrap();
+        assert!(!outputs_ready(&dir, true, true, false), "필수 키(laws)가 없는 빈 객체 summary.json 은 거부되어야 함");
+        fs::write(dir.join("summary.json"), r#"{"laws":0}"#).unwrap();
+
+        fs::write(dir.join("faults.jsonl"), "123\n").unwrap();
+        assert!(!outputs_ready(&dir, true, true, false), "JSON 객체가 아닌 JSONL 줄은 거부되어야 함");
+        fs::write(dir.join("faults.jsonl"), "").unwrap();
+
+        // sem 활성 시 penalty_targets.jsonl 누락 및 coverage.json 손상·필수 키 누락 감지 (#590)
+        fs::write(dir.join("coverage.json"), "{}").unwrap();
+        for f in [
+            "conflicts.jsonl",
+            "resolved.jsonl",
+            "quantity_conflicts.jsonl",
+            "definition_conflicts.jsonl",
+            "typing.jsonl",
+            "fines.jsonl",
+            "farkas_conflicts.jsonl",
+            "conflict_groups.jsonl",
+            "penalty_targets.jsonl",
+        ] {
+            fs::write(dir.join(f), "").unwrap();
+        }
+        assert!(!outputs_ready(&dir, false, true, false), "필수 키(parsed/units)가 없는 빈 coverage.json 은 거부되어야 함");
+        fs::write(dir.join("coverage.json"), r#"{"units":0,"parsed":0}"#).unwrap();
+        assert!(outputs_ready(&dir, false, true, false));
+        fs::remove_file(dir.join("penalty_targets.jsonl")).unwrap();
+        assert!(!outputs_ready(&dir, false, true, false), "penalty_targets.jsonl 삭제 시 false 여야 함");
+
+        for missing in ["deleg.jsonl", "mirrors.jsonl", "limitation.jsonl", "hours.jsonl", "expiry.jsonl"] {
+            let p = dir.join(missing);
+            fs::remove_file(&p).unwrap();
+            assert!(!outputs_ready(&dir, true, true, false), "{missing} 삭제 시 outputs_ready 는 false 여야 함");
+            fs::write(&p, "").unwrap();
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relative_shard_materialization_and_doc_shard_laws_total_match_unsharded() {
+        let dir = mk_temp_dir("rel_shard_and_doc_laws");
+        let src_dir = dir.join("rel_src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let xml_a = src_dir.join("a.xml");
+        let xml_b = src_dir.join("b.xml");
+        fs::write(&xml_a, "<doc/>").unwrap();
+        fs::write(&xml_b, "<doc/>").unwrap();
+
+        let prev_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&dir).unwrap();
+        let shards_res = materialize_shard_dirs(
+            &[vec!["rel_src/a.xml".to_string()], vec!["rel_src/b.xml".to_string()]],
+            Path::new("out/ordin/_shards"),
+        );
+        std::env::set_current_dir(&prev_cwd).unwrap();
+        let sdirs = shards_res.unwrap();
+        assert_eq!(sdirs.len(), 2);
+        assert_eq!(xml_files(&dir.join("out/ordin/_shards/p00").to_string_lossy()).len(), 1);
+        assert_eq!(xml_files(&dir.join("out/ordin/_shards/p01").to_string_lossy()).len(), 1);
+
+        // 문서(kdocs) 비샤드 3건(또는 문맥 1 + 문서 3 = 4건)과 샤드 병합 laws 수가 정확히 일치해야 함 (#590)
+        let mdir = dir.join("doc_merge");
+        for (sh, docs) in [("p00", json!({"D1": 2, "D2": 1})), ("p01", json!({"D3": 3}))] {
+            fs::create_dir_all(mdir.join(sh)).unwrap();
+            let n_docs = docs.as_object().unwrap().len();
+            fs::write(
+                mdir.join(sh).join("summary.json"),
+                json!({"doc": "prec", "laws": n_docs + 5, "law_articles": docs}).to_string(),
+            )
+            .unwrap();
+        }
+        merge_ordin_summaries(&mdir, &["p00".into(), "p01".into()]).unwrap();
+        let merged = read_json(&mdir.join("summary.json")).unwrap();
+        assert_eq!(merged["laws"], 8);
+
+        // 자치법규(ordin) 샤드는 타 샤드 자치법규를 --context로 받으므로(p00: O3+법령6=ctx 7, p01: O1·O2+법령6=ctx 8)
+        // 병합 시 이중 계상 없이 비샤드와 동일한 laws(9)·context_laws(6)를 복원해야 함 (#670)
+        let odir = dir.join("ordin_merge");
+        for (sh, ords, peer_cnt) in [
+            ("p00", json!({"O1": 4, "O2": 2}), 1usize),
+            ("p01", json!({"O3": 5}), 2usize),
+        ] {
+            fs::create_dir_all(odir.join(sh)).unwrap();
+            let n_ords = ords.as_object().unwrap().len();
+            let ctx = 6 + peer_cnt;
+            fs::write(
+                odir.join(sh).join("summary.json"),
+                json!({"laws": n_ords + ctx, "context_laws": ctx, "law_articles": ords}).to_string(),
+            )
+            .unwrap();
+        }
+        merge_ordin_summaries(&odir, &["p00".into(), "p01".into()]).unwrap();
+        let omerged = read_json(&odir.join("summary.json")).unwrap();
+        assert_eq!(omerged["laws"], 9);
+        assert_eq!(omerged["context_laws"], 6);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skeleton_and_context_view_zero_roundtrip_counts() {
+        let full = json!({
+            "id": "001234",
+            "name": "시험법",
+            "addendum": "부칙 본문",
+            "addendum_date": "20250101",
+            "roundtrip_checked": 24,
+            "roundtrip_ok": 24,
+            "eff_clause": {"prom": [2025, 1, 1], "eff": [2025, 1, 1]},
+            "expiry": {"targets": [{"art": 1}], "skipped": []},
+            "annexes": [{"kind": 1, "code": 100, "title": "별표 1", "text": "내용"}],
+            "articles": [{"code": 1000, "title": "목적", "text": "제1조(목적) 과태료 100만원.", "paras": []}]
+        });
+        let sk = skeleton(full.clone());
+        assert_eq!(sk["context"], json!(true));
+        assert_eq!(sk["roundtrip_checked"], json!(0));
+        assert_eq!(sk["roundtrip_ok"], json!(0));
+
+        let cv = context_view(full);
+        assert_eq!(cv["context"], json!(true));
+        assert_eq!(cv["roundtrip_checked"], json!(0));
+        assert_eq!(cv["roundtrip_ok"], json!(0));
+        assert_eq!(cv["eff_clause"], Value::Null);
+    }
+
+    #[test]
+    fn load_files_sha_merges_multiple_comma_separated_files() {
+        let dir = std::env::temp_dir().join(format!("klaw_files_sha_merge_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let h1 = "1".repeat(64);
+        let h2 = "2".repeat(64);
+        let h3 = "3".repeat(64);
+        let h_dup = "9".repeat(64);
+        let s1 = dir.join("law_state.json");
+        let s2 = dir.join("ordin_state.json");
+        fs::write(
+            &s1,
+            serde_json::to_vec(&json!({
+                "files_sha256": {
+                    "/a/law.xml": h1,
+                    "/a/admrul.xml": h2
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &s2,
+            serde_json::to_vec(&json!({
+                "files_sha256": {
+                    "/a/law.xml": h_dup,
+                    "/b/ordin.xml": h3
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let wanted = vec![
+            "/a/law.xml".to_string(),
+            "/a/admrul.xml".to_string(),
+            "/b/ordin.xml".to_string(),
+            "/c/missing.xml".to_string(),
+        ];
+        let joined = format!("{},{}", s1.display(), s2.display());
+        let got = load_files_sha(&joined, &wanted).unwrap();
+        assert_eq!(got.len(), 3);
+        assert_eq!(got.get("/a/law.xml").map(String::as_str), Some(h1.as_str()));
+        assert_eq!(got.get("/a/admrul.xml").map(String::as_str), Some(h2.as_str()));
+        assert_eq!(got.get("/b/ordin.xml").map(String::as_str), Some(h3.as_str()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doc_shard_max_for_caps_heavy_corpora_and_respects_smaller_user_limit() {
+        assert_eq!(doc_shard_max_for("eflaw_history", 0), 0);
+        assert_eq!(doc_shard_max_for("ttSpecialDecc", 0), 0);
+        assert_eq!(doc_shard_max_for("lstrmRltJo", 0), 0);
+
+        assert_eq!(doc_shard_max_for("eflaw_history", DEFAULT_ORDIN_SHARD_MAX), 10_000);
+        for kind in ["ttSpecialDecc", "ordinbyl", "nlrc", "prec"] {
+            assert_eq!(doc_shard_max_for(kind, DEFAULT_ORDIN_SHARD_MAX), 15_000);
+        }
+        assert_eq!(doc_shard_max_for("lstrmRltJo", DEFAULT_ORDIN_SHARD_MAX), DEFAULT_ORDIN_SHARD_MAX);
+        assert_eq!(doc_shard_max_for("lstrmAI", 20_000), 25_000);
+
+        // 사용자가 더 작은 --ordin-shard-max 를 지정하면 중량 코퍼스도 그 상한을 존중한다
+        assert_eq!(doc_shard_max_for("eflaw_history", 4_000), 4_000);
+        assert_eq!(doc_shard_max_for("ttSpecialDecc", 12_000), 12_000);
+        assert_eq!(doc_shard_max_for("ordinbyl", 8_000), 8_000);
+        assert_eq!(doc_shard_max_for("nlrc", 8_000), 8_000);
+        assert_eq!(doc_shard_max_for("prec", 8_000), 8_000);
+    }
+
+    #[test]
+    fn tables_mem_concurrency_cap_and_can_dag_parallel_respect_live_headroom() {
+        const G: u64 = 1 << 30;
+        const M: u64 = 1 << 20;
+
+        // 대형 입력(1 GiB laws.jsonl → 4 GiB 요구)에서 잔여 여유가 5 GiB 뿐이면 동시 1개로 제한
+        assert_eq!(tables_mem_concurrency_cap(1024 * M, Some(5 * G), 2), 1);
+        // 잔여 여유가 12 GiB 이면 2-way(klaw-tables all + klaw-num caps) 허용
+        assert_eq!(tables_mem_concurrency_cap(1024 * M, Some(12 * G), 2), 2);
+        // 소형 입력(16 MiB → 최소 256 MiB 요구)은 1 GiB 여유에서도 2-way 유지
+        assert_eq!(tables_mem_concurrency_cap(16 * M, Some(1 * G), 2), 2);
+        assert_eq!(tables_mem_concurrency_cap(1024 * M, None, 2), 2);
+
+        // 총 grant 가 36 GiB 여도 이미 형제 태스크가 메모리를 써서 실시간 여유가 6 GiB 뿐이면 3-way(emit+tables+sem) 비활성화
+        assert!(!can_dag_parallel_with(4, Some(36 * G), Some(6 * G), 155_000, 700 * M));
+        // 실시간 여유가 20 GiB 이상이면 3-way 허용
+        assert!(can_dag_parallel_with(4, Some(36 * G), Some(20 * G), 155_000, 700 * M));
+    }
+
+    #[test]
+    fn dag_mem_allows_more_heavy_protects_lake_and_prevents_deadlock() {
+        const G: u64 = 1 << 30;
+
+        // 실행 중인 heavy 가 0개이면 교착 방지를 위해 잔여 메모리가 작아도 반드시 1개 진입 허용
+        assert!(dag_mem_allows_more_heavy(0, 0, false, Some(1 * G), Some(44 * G)));
+        assert!(dag_mem_allows_more_heavy(0, 0, true, Some(1 * G), Some(44 * G)));
+
+        // 일반 heavy 가 돌고 있을 때 잔여 < 8 GiB 이면 보류, >= 8 GiB 이면 허용
+        assert!(!dag_mem_allows_more_heavy(1, 0, false, Some(7 * G), Some(44 * G)));
+        assert!(dag_mem_allows_more_heavy(1, 0, false, Some(8 * G), Some(44 * G)));
+
+        // lake build 가 실행 중이거나 진입하려는 태스크가 lake 이면 12 GiB 이상 여유가 있을 때만 추가 진입 허용
+        assert!(!dag_mem_allows_more_heavy(1, 1, false, Some(10 * G), Some(44 * G)));
+        assert!(!dag_mem_allows_more_heavy(1, 0, true, Some(10 * G), Some(44 * G)));
+        assert!(dag_mem_allows_more_heavy(1, 1, false, Some(12 * G), Some(44 * G)));
+        assert!(dag_mem_allows_more_heavy(2, 0, false, None, None));
+
+        // 소형 예산(mem_cap < 16 GiB / < 24 GiB) 구간에서는 요구 여유분이 mem_cap / 2 로 낮아져 과도한 영구 보류를 막는다
+        assert!(!dag_mem_allows_more_heavy(1, 0, false, Some(4 * G), Some(10 * G)));
+        assert!(dag_mem_allows_more_heavy(1, 0, false, Some(5 * G), Some(10 * G)));
+        assert!(!dag_mem_allows_more_heavy(1, 1, false, Some(7 * G), Some(16 * G)));
+        assert!(dag_mem_allows_more_heavy(1, 1, false, Some(8 * G), Some(16 * G)));
+    }
+
+    #[test]
+    fn run_dag_defers_heavy_tasks_under_tight_memory_and_recovers_on_relief() {
+        const G: u64 = 1 << 30;
+
+        // 1) 여유 메모리가 4 GiB(첫 heavy 차감 뒤 0 GiB)로 묶여 있으면 max_parallel=3 이어도 heavy 3개가 직렬(동시 최대 1)로 실행되고 교착 없이 완주한다.
+        let active = Arc::new(Mutex::new(0usize));
+        let max_seen = Arc::new(Mutex::new(0usize));
+        let make = |name: &str| {
+            let a = Arc::clone(&active);
+            let m = Arc::clone(&max_seen);
+            DagTask {
+                name: name.into(),
+                deps: vec![],
+                heavy: true,
+                lake: false,
+                uses_gpu: false,
+                run: Box::new(move |_| {
+                    {
+                        let mut g = a.lock().unwrap();
+                        *g += 1;
+                        let mut mg = m.lock().unwrap();
+                        *mg = (*mg).max(*g);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    *a.lock().unwrap() -= 1;
+                    0
+                }),
+            }
+        };
+        let (steps, rc) = run_dag_with(
+            vec![make("h1"), make("h2"), make("h3")],
+            6,
+            3,
+            || Some(4 * G),
+            || Some(44 * G),
+            std::time::Duration::from_millis(10),
+            |_| {},
+        );
+        assert_eq!(rc, 0);
+        assert_eq!(steps.len(), 3);
+        assert_eq!(*max_seen.lock().unwrap(), 1);
+
+        // 2) 처음에는 여유 부족(4 GiB)으로 두 번째 heavy 가 보류되다가, 실행 도중 여유가 회복(20 GiB)되면 wait_timeout 재평가를 통해 동시 투입된다.
+        let avail = Arc::new(Mutex::new(4 * G));
+        let avail_probe = Arc::clone(&avail);
+        let avail_relief = Arc::clone(&avail);
+        let overlap = Arc::new(Mutex::new(0usize));
+        let active2 = Arc::new(Mutex::new(0usize));
+        let a_t1 = Arc::clone(&active2);
+        let o_t1 = Arc::clone(&overlap);
+        let a_t2 = Arc::clone(&active2);
+        let o_t2 = Arc::clone(&overlap);
+        let (tx_started, rx_started) = std::sync::mpsc::channel();
+        let (tx_joined, rx_joined) = std::sync::mpsc::channel();
+
+        let t1 = DagTask {
+            name: "first_heavy".into(),
+            deps: vec![],
+            heavy: true,
+            lake: false,
+            uses_gpu: false,
+            run: Box::new(move |_| {
+                {
+                    let mut g = a_t1.lock().unwrap();
+                    *g += 1;
+                    let mut og = o_t1.lock().unwrap();
+                    *og = (*og).max(*g);
+                }
+                let _ = tx_started.send(());
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                *avail_relief.lock().unwrap() = 20 * G;
+                let _ = rx_joined.recv_timeout(std::time::Duration::from_secs(2));
+                *a_t1.lock().unwrap() -= 1;
+                0
+            }),
+        };
+        let t2 = DagTask {
+            name: "second_heavy".into(),
+            deps: vec![],
+            heavy: true,
+            lake: false,
+            uses_gpu: false,
+            run: Box::new(move |_| {
+                let _ = rx_started.recv_timeout(std::time::Duration::from_secs(2));
+                {
+                    let mut g = a_t2.lock().unwrap();
+                    *g += 1;
+                    let mut og = o_t2.lock().unwrap();
+                    *og = (*og).max(*g);
+                }
+                let _ = tx_joined.send(());
+                *a_t2.lock().unwrap() -= 1;
+                0
+            }),
+        };
+        let (steps2, rc2) = run_dag_with(
+            vec![t1, t2],
+            4,
+            2,
+            move || Some(*avail_probe.lock().unwrap()),
+            || Some(44 * G),
+            std::time::Duration::from_millis(15),
+            |_| {},
+        );
+        assert_eq!(rc2, 0);
+        assert_eq!(steps2.len(), 2);
+        assert_eq!(*overlap.lock().unwrap(), 2);
+
+        // 3) #630: heavy=false, lake=true 태스크도 메모리 백프레셔를 우회하지 못한다.
+        assert!(!dag_mem_allows_more_heavy(0, 1, false, Some(10 * G), Some(44 * G)));
+        let active3 = Arc::new(Mutex::new(0usize));
+        let max3 = Arc::new(Mutex::new(0usize));
+        let mk_task = |name: &str, heavy: bool, lake: bool| {
+            let a = Arc::clone(&active3);
+            let m = Arc::clone(&max3);
+            DagTask {
+                name: name.into(),
+                deps: vec![],
+                heavy,
+                lake,
+                uses_gpu: false,
+                run: Box::new(move |_| {
+                    {
+                        let mut g = a.lock().unwrap();
+                        *g += 1;
+                        let mut mg = m.lock().unwrap();
+                        *mg = (*mg).max(*g);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    *a.lock().unwrap() -= 1;
+                    0
+                }),
+            }
+        };
+        let (steps3, rc3) = run_dag_with(
+            vec![mk_task("lake_only", false, true), mk_task("h_only", true, false)],
+            6,
+            2,
+            || Some(4 * G),
+            || Some(44 * G),
+            std::time::Duration::from_millis(10),
+            |_| {},
+        );
+        assert_eq!(rc3, 0);
+        assert_eq!(steps3.len(), 2);
+        assert_eq!(*max3.lock().unwrap(), 1, "lake(heavy=false) 와 heavy 는 4 GiB 에서 동시 실행되면 안 됨");
+
+        // 4) #630: 소형 cgroup(10 GiB, 가용 10 GiB)에서는 cap/2=5 GiB 기준으로 heavy 2개가 동시 진입할 수 있고,
+        //    20 GiB 가용에서 [lake, heavy] 순서도 [heavy, lake] 와 동일하게 동시 진입한다.
+        let run_pair_overlap = |tasks: Vec<(bool, bool)>, avail_v: u64, cap_v: Option<u64>| -> usize {
+            let act = Arc::new(Mutex::new(0usize));
+            let max = Arc::new(Mutex::new(0usize));
+            let mut dag_tasks = Vec::new();
+            for (i, (heavy, lake)) in tasks.into_iter().enumerate() {
+                let a = Arc::clone(&act);
+                let m = Arc::clone(&max);
+                dag_tasks.push(DagTask {
+                    name: format!("p{i}"),
+                    deps: vec![],
+                    heavy,
+                    lake,
+                    uses_gpu: false,
+                    run: Box::new(move |_| {
+                        {
+                            let mut g = a.lock().unwrap();
+                            *g += 1;
+                            let mut mg = m.lock().unwrap();
+                            *mg = (*mg).max(*g);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(30));
+                        *a.lock().unwrap() -= 1;
+                        0
+                    }),
+                });
+            }
+            let (_s, rc) = run_dag_with(
+                dag_tasks,
+                4,
+                2,
+                move || Some(avail_v),
+                move || cap_v,
+                std::time::Duration::from_millis(10),
+                |_| {},
+            );
+            assert_eq!(rc, 0);
+            let out = *max.lock().unwrap();
+            out
+        };
+        assert_eq!(run_pair_overlap(vec![(true, false), (true, false)], 10 * G, Some(10 * G)), 2);
+        assert_eq!(run_pair_overlap(vec![(true, true), (true, false)], 20 * G, None), 2);
+        assert_eq!(run_pair_overlap(vec![(true, false), (true, true)], 20 * G, None), 2);
+    }
+
+    #[test]
+    fn prune_stale_shard_dirs_cleans_pnn_and_shards_root_when_unsharded() {
+        let dir = std::env::temp_dir().join(format!("klaw_prune_599_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("p00")).unwrap();
+        fs::create_dir_all(dir.join("p01")).unwrap();
+        fs::create_dir_all(dir.join("_shards").join("p00")).unwrap();
+        fs::write(dir.join("summary.json"), b"{\"laws\":1}\n").unwrap();
+
+        prune_stale_shard_dirs(&dir, &[]);
+        assert!(!dir.join("p00").exists());
+        assert!(!dir.join("p01").exists());
+        assert!(!dir.join("_shards").exists());
+        assert!(dir.join("summary.json").is_file());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

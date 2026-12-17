@@ -2,39 +2,43 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::json::{self, obj, Value};
+use crate::logtail::{
+    read_tail_file, tail_file, write_tail_file, TailRing, DEFAULT_MAX_LINE_CHARS,
+    DEFAULT_TAIL_LINES,
+};
 use crate::scheduler::{
     compute_memory_high, cpu_lease, estimate, evaluate_psi, fits_budget, floor_mem,
     is_exclusive_name, is_heavy_cmd, is_heavy_name, job_key, lease, next_slots_gradient,
-    parse_size, plan, safe_or_soft_overcommit, share, start_mem, GrantState, HistEntry, Job, Lane,
-    RunInfo, BLOCK_SEC, G, GRANT_SEC, KEEP_FREE, MIN_CPU, MIN_SAMPLES, RAISE_SEC, SLOT_SEC,
-    SLOT_START,
+    parse_size, plan, safe_or_soft_overcommit, sanitize_slots_state, share, start_mem,
+    ticket_rank, GrantState, HistEntry, Job, Lane, RunInfo, AGE_SEC_MAX, AGE_SEC_MIN, BLOCK_SEC,
+    G, GRANT_SEC, KEEP_FREE, M, MIN_CPU, MIN_SAMPLES, RAISE_SEC, SLOT_SEC,
 };
 use crate::sysfs::{
-    self, cgroup_set_freeze, cgroup_usage, clear_cloexec, cpu_count, current_pid, current_uid,
-    current_user, flock_blocking, meminfo, now_nanos, now_secs, page_size_bytes, proc_alive,
-    read_disk, read_loadavg, read_mem_telemetry, read_psi, read_vmstat_pswpin, received_signal,
-    set_cpu_io_weight, set_memory_high, systemctl_set_property, try_flock, user_systemd_available,
-    InotifyWatcher, LOCK_EX, LOCK_SH,
+    self, cgroup_set_freeze, cgroup_try_reclaim, cgroup_usage, clear_cloexec, cpu_count,
+    current_pid, current_uid, current_user, flock_blocking, meminfo, now_nanos, now_secs,
+    page_size_bytes, proc_alive, read_disk, read_loadavg, read_mem_telemetry, read_psi,
+    read_vmstat_pswpin, received_signal, set_cpu_io_weight, set_memory_high,
+    systemctl_set_property, try_flock, user_systemd_available, InotifyWatcher, LOCK_EX, LOCK_SH,
 };
 
 pub const SLICE: &str = "klawqueue.slice";
 
 pub fn load_conf() -> BTreeMap<String, String> {
-    let mut conf = BTreeMap::new();
-    for (k, v) in std::env::vars() {
-        if k.starts_with("QUEUE_") || k == "KLAW_BUILD_LOCK" {
-            conf.insert(k, v);
-        }
-    }
+    let env: Vec<(String, String)> = std::env::vars().collect();
+    load_conf_with(&env, &env_file_paths())
+}
+
+fn env_file_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Ok(exe) = std::env::current_exe().and_then(fs::canonicalize) {
         if let Some(dir) = exe.parent() {
@@ -46,27 +50,54 @@ pub fn load_conf() -> BTreeMap<String, String> {
         format!("{}/.config/klaw/queue.env", home)
     });
     paths.push(PathBuf::from(user_env));
+    paths
+}
 
+fn load_conf_with(env: &[(String, String)], paths: &[PathBuf]) -> BTreeMap<String, String> {
+    let mut conf = BTreeMap::new();
+    // 파일을 먼저 읽고 호출자가 지정한 프로세스 환경변수를 마지막에 덮어쓴다 (#658).
     for p in paths {
-        let Ok(text) = fs::read_to_string(&p) else {
+        let Ok(text) = fs::read_to_string(p) else {
             continue;
         };
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            // 주석(#) 이전까지 분리
-            let body = trimmed.split('#').next().unwrap_or("").trim();
-            for token in split_env_tokens(body) {
-                if let Some((k, v)) = token.split_once('=') {
-                    let clean_v = expand_env_vars(v.trim_matches(|c| c == '\'' || c == '"'));
-                    conf.insert(k.trim().to_string(), clean_v);
-                }
-            }
+        apply_env_text(&text, &mut conf);
+    }
+    for (k, v) in env {
+        if k.starts_with("QUEUE_") || k == "KLAW_BUILD_LOCK" {
+            conf.insert(k.clone(), v.clone());
         }
     }
     conf
+}
+
+fn apply_env_text(text: &str, conf: &mut BTreeMap<String, String>) {
+    for line in text.lines() {
+        let body = strip_env_comment(line).trim();
+        if body.is_empty() {
+            continue;
+        }
+        for token in split_env_tokens(body) {
+            if let Some((k, v)) = token.split_once('=') {
+                let clean_v = expand_env_vars(v.trim_matches(|c| c == '\'' || c == '"'));
+                conf.insert(k.trim().to_string(), clean_v);
+            }
+        }
+    }
+}
+
+/// 인용부호(`'`/`"`) 밖의 `#`부터 주석으로 본다 (#658).
+fn strip_env_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    for (i, ch) in line.char_indices() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if ch == '#' => return &line[..i],
+            None => {}
+        }
+    }
+    line
 }
 
 fn split_env_tokens(line: &str) -> Vec<String> {
@@ -141,6 +172,7 @@ pub struct Queue {
     pub cap_cpu: f64,
     pub dynamic: bool,
     pub cap_mem: u64,
+    pub max_jobs: Option<usize>,
 }
 
 impl Queue {
@@ -153,18 +185,55 @@ impl Queue {
         if lock.is_empty() {
             return Err("klaw-queue: 잠금 파일이 정해지지 않음 (QUEUE_LOCK 또는 KLAW_BUILD_LOCK)".into());
         }
-        let age = conf
-            .get("QUEUE_AGE_SEC")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(3600);
-        let cap_cpu = conf
-            .get("QUEUE_CPUS")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or_else(cpu_count);
+        let age = match conf.get("QUEUE_AGE_SEC").map(|s| s.trim()) {
+            Some(s) if !s.is_empty() => {
+                let v: i64 = s
+                    .parse()
+                    .map_err(|_| format!("klaw-queue: 잘못된 QUEUE_AGE_SEC 값: {}", s))?;
+                if !(AGE_SEC_MIN..=AGE_SEC_MAX).contains(&v) {
+                    return Err(format!(
+                        "klaw-queue: QUEUE_AGE_SEC 은 {}..={} 범위여야 함: {}",
+                        AGE_SEC_MIN, AGE_SEC_MAX, s
+                    ));
+                }
+                v
+            }
+            _ => 3600,
+        };
+        let cap_cpu = match conf.get("QUEUE_CPUS").map(|s| s.trim()) {
+            Some(s) if !s.is_empty() => {
+                let v: f64 = s
+                    .parse()
+                    .map_err(|_| format!("klaw-queue: 잘못된 QUEUE_CPUS 값: {}", s))?;
+                if !v.is_finite() || v <= 0.0 {
+                    return Err(format!("klaw-queue: QUEUE_CPUS 는 0보다 커야 함: {}", s));
+                }
+                v
+            }
+            _ => cpu_count(),
+        };
+        let max_jobs = match conf.get("QUEUE_MAX_JOBS").map(|s| s.trim()) {
+            Some(s) if !s.is_empty() => {
+                let v: usize = s
+                    .parse()
+                    .map_err(|_| format!("klaw-queue: 잘못된 QUEUE_MAX_JOBS 값: {}", s))?;
+                Some(v)
+            }
+            _ => None,
+        };
         let dynamic = conf.get("QUEUE_DYNAMIC").map(|s| s != "0").unwrap_or(true);
         let default_budget = ((meminfo("MemTotal") as f64) * 0.78 / (G as f64)) as u64;
-        let cap_mem = match conf.get("QUEUE_BUDGET_MEM") {
-            Some(s) if !s.is_empty() => parse_size(s)?,
+        let cap_mem = match conf.get("QUEUE_BUDGET_MEM").map(|s| s.trim()) {
+            Some(s) if !s.is_empty() => {
+                let v = parse_size(s)?;
+                if v == 0 {
+                    return Err(format!(
+                        "klaw-queue: QUEUE_BUDGET_MEM 은 0보다 커야 함: {}",
+                        s
+                    ));
+                }
+                v
+            }
             _ => default_budget.max(1) * G,
         };
         let key_ttl = conf
@@ -185,6 +254,7 @@ impl Queue {
             cap_cpu,
             dynamic,
             cap_mem,
+            max_jobs,
         })
     }
 
@@ -211,6 +281,7 @@ impl Queue {
             let _ = fs::remove_file(path);
             if path.extension().and_then(|s| s.to_str()) == Some("json") {
                 let _ = fs::remove_file(path.with_extension("grant"));
+                let _ = fs::remove_file(path.with_extension("log"));
             }
             return None;
         }
@@ -313,9 +384,7 @@ impl Queue {
                     ("heavy", Value::Bool(true)),
                 ])
             };
-            let waited = (now - (ns as f64 / 1e9)).max(0.0);
-            let cls = prio - (waited / (3.0 * self.age as f64)) as i64;
-            let rank_primary = prio * self.age - ((now as i64) - (ns / 1_000_000_000) as i64);
+            let (cls, rank_primary) = ticket_rank(prio, self.age, now, ns);
             if let Some(m) = t.as_obj_mut() {
                 m.insert("id".into(), Value::Str(fname.into()));
                 m.insert("prio".into(), Value::Int(prio));
@@ -340,11 +409,12 @@ impl Queue {
         if !ts.iter().any(|t| t.get("id").and_then(|x| x.as_str()) == Some(name)) {
             let mut copy = me.clone();
             let prio = me.get("prio").and_then(|x| x.as_i64()).unwrap_or(5);
+            let (cls, rank_primary) = ticket_rank(prio, self.age, now_secs(), ns);
             if let Some(m) = copy.as_obj_mut() {
                 m.insert("id".into(), Value::Str(name.into()));
                 m.insert("ns".into(), Value::Str(ns.to_string()));
-                m.insert("cls".into(), Value::Int(prio));
-                m.insert("rank0".into(), Value::Int(prio * self.age));
+                m.insert("cls".into(), Value::Int(cls));
+                m.insert("rank0".into(), Value::Int(rank_primary));
             }
             ts.push(copy);
         }
@@ -363,11 +433,18 @@ impl Queue {
                 let Some(key) = v.get("key").and_then(|x| x.as_str()) else {
                     continue;
                 };
+                let cpu = v.get("cpu").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                // measured 표시가 없는 예전 기록은 rc==0 이면 cpu>0 이었으므로 그 값으로 판단한다 (#658).
+                let measured = v
+                    .get("measured")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(cpu > 0.0);
                 let entry = HistEntry {
                     dur: v.get("dur").and_then(|x| x.as_f64()).unwrap_or(0.0),
-                    cpu: v.get("cpu").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                    cpu,
                     anon: v.get("anon").and_then(|x| x.as_u64()).unwrap_or(0),
                     rc: v.get("rc").and_then(|x| x.as_i64()).unwrap_or(1) as i32,
+                    measured,
                 };
                 out.entry(key.to_string()).or_default().push(entry);
             }
@@ -518,10 +595,8 @@ impl Queue {
 
     pub fn slots(&self, running: Option<usize>, waiting: usize) -> (usize, bool, usize) {
         let top = self
-            .conf
-            .get("QUEUE_MAX_JOBS")
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(self.cap_cpu.max(1.0) as usize);
+            .max_jobs
+            .unwrap_or_else(|| self.cap_cpu.max(1.0) as usize);
         let f = PathBuf::from(format!("{}.slots", self.lock));
         let st = fs::read_to_string(&f)
             .ok()
@@ -531,33 +606,35 @@ impl Queue {
             .and_then(|v| v.get("fixed"))
             .and_then(|x| x.as_u64())
         {
-            return (fixed as usize, false, top);
+            let lim = if self.max_jobs.is_some() {
+                (fixed as usize).min(top)
+            } else {
+                fixed as usize
+            };
+            return (lim, false, top);
+        }
+        if top == 0 {
+            return (0, self.dynamic, 0);
         }
         if !self.dynamic {
             return (1_000_000, false, top);
         }
-        let mut n = st
-            .as_ref()
-            .and_then(|v| v.get("n"))
-            .and_then(|x| x.as_u64())
-            .map(|x| x as usize)
-            .unwrap_or_else(|| SLOT_START.min(top).max(1));
-        let at = st
-            .as_ref()
-            .and_then(|v| v.get("at"))
-            .and_then(|x| x.as_f64())
-            .unwrap_or(0.0);
-        let prev_psi = st
-            .as_ref()
-            .and_then(|v| v.get("prev_psi"))
-            .and_then(|x| x.as_f64())
-            .unwrap_or(0.0);
-        let prev_pswpin = st
-            .as_ref()
-            .and_then(|v| v.get("prev_pswpin"))
-            .and_then(|x| x.as_u64())
-            .unwrap_or(0);
         let now = now_secs();
+        let (mut n, at, prev_psi, prev_pswpin, _) = sanitize_slots_state(
+            st.as_ref()
+                .and_then(|v| v.get("n"))
+                .and_then(|x| x.as_u64())
+                .map(|x| x as usize),
+            st.as_ref().and_then(|v| v.get("at")).and_then(|x| x.as_f64()),
+            st.as_ref()
+                .and_then(|v| v.get("prev_psi"))
+                .and_then(|x| x.as_f64()),
+            st.as_ref()
+                .and_then(|v| v.get("prev_pswpin"))
+                .and_then(|x| x.as_u64()),
+            now,
+            top,
+        );
         if let Some(run_n) = running {
             if now - at >= SLOT_SEC {
                 let psi = read_psi();
@@ -620,9 +697,10 @@ impl Queue {
         let contended = self.pause.exists() || has_elastic || has_bypass || !self.tickets().is_empty();
 
         let start = info.get("start").and_then(|x| x.as_f64()).unwrap_or(now_secs());
+        let elapsed = (now_secs() - start).max(0.0);
         let start_mem_v = info.get("start_mem").and_then(|x| x.as_u64()).unwrap_or(0);
         let known = info.get("known").and_then(|x| x.as_bool()).unwrap_or(false);
-        let fl = floor_mem(start_mem_v, known, (now_secs() - start).max(0.0));
+        let fl = floor_mem(start_mem_v, known, elapsed);
         if let Some(m) = info.as_obj_mut() {
             m.insert("floor".into(), Value::Int(fl as i64));
         }
@@ -633,7 +711,8 @@ impl Queue {
         let psi = read_psi();
         let mem = read_mem_telemetry();
         let eff = evaluate_psi(&psi, &mem, 0.0);
-        let (new_res, new_claim, want) = lease(&me_ri, &others, contended, self.cap_mem, &eff);
+        let (new_res, new_claim, want) =
+            lease(&me_ri, &others, contended, self.cap_mem, &eff, elapsed);
         let start_cpu = info.get("start_cpu").and_then(|x| x.as_f64()).unwrap_or(1.0);
         let rate = info.get("rate").and_then(|x| x.as_f64());
         let new_cpu = cpu_lease(start_cpu, rate, contended);
@@ -885,6 +964,8 @@ pub fn print_status(q: &Queue, as_json: bool) -> i32 {
                 let slack = res_mem.saturating_sub(used.saturating_add(512 * 1024 * 1024));
                 reclaimable_mem = reclaimable_mem.saturating_add(slack);
                 let frozen = cg.as_ref().map(|u| u.frozen).unwrap_or(false);
+                let id_str = r.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                let log_tail = load_running_log_tail(q, id_str, r, DEFAULT_TAIL_LINES);
                 obj(vec![
                     ("id", r.get("id").cloned().unwrap_or(Value::Null)),
                     ("name", r.get("name").cloned().unwrap_or(Value::Str("?".into()))),
@@ -899,6 +980,11 @@ pub fn print_status(q: &Queue, as_json: bool) -> i32 {
                     ("claim", r.get("claim").cloned().unwrap_or(Value::Null)),
                     ("min_mem", r.get("min_mem").cloned().unwrap_or(Value::Null)),
                     ("frozen", Value::Bool(frozen)),
+                    ("log", r.get("log").cloned().unwrap_or(Value::Null)),
+                    (
+                        "log_tail",
+                        Value::Arr(log_tail.into_iter().map(Value::Str).collect()),
+                    ),
                 ])
             })
             .collect();
@@ -1038,6 +1124,10 @@ pub fn print_status(q: &Queue, as_json: bool) -> i32 {
             "사용 중: {}{} {} (pid {}, 레인 {}, {} {:.0}G·{:.1}코어{}, 사용 {:.1}G{})",
             badge, user, name, pid, lane, kind, res_mem, res_cpu, min_str, used, claim_str
         );
+        let id_str = r.get("id").and_then(|x| x.as_str()).unwrap_or("");
+        if let Some(last) = load_running_log_tail(q, id_str, r, 1).pop() {
+            println!("  최근 로그: {}", last);
+        }
     }
     if !run.is_empty() && (slot_auto || slot_n < 1_000_000) {
         println!(
@@ -1126,10 +1216,43 @@ impl Drop for PreemptGuard {
     }
 }
 
+/// 바이패스 선점 대상 선정과 부족분 추적.
+/// `cgroup.freeze` 만으로 익명 메모리가 회수되지 않으므로, 후보의 `used`/`res_mem` 을 가상 회수량으로 차감하지 않고
+/// 선점·회수 시도 뒤 실제 가용 메모리(`read_avail`)를 다시 읽어 남은 부족분을 계산한다 (#690).
+fn select_preempt_targets<M, F>(
+    candidates: &[RunInfo],
+    target_avail: u64,
+    mut read_avail: M,
+    mut freeze_and_reclaim: F,
+) -> (Vec<(u32, String)>, u64)
+where
+    M: FnMut() -> u64,
+    F: FnMut(&RunInfo, &str, u64) -> bool,
+{
+    let mut frozen = Vec::new();
+    let mut avail = read_avail();
+    if avail >= target_avail {
+        return (frozen, 0);
+    }
+    let mut deficit = target_avail.saturating_sub(avail);
+    for c in candidates {
+        if deficit == 0 {
+            break;
+        }
+        let scope = format!("klaw-queue-{}.scope", c.pid);
+        if freeze_and_reclaim(c, &scope, deficit) {
+            frozen.push((c.pid, scope));
+            avail = read_avail();
+            deficit = target_avail.saturating_sub(avail);
+        }
+    }
+    (frozen, deficit)
+}
+
 fn preempt_for_bypass(q: &Queue, need_mem: u64) -> PreemptGuard {
     let mut guard = PreemptGuard::none();
-    let avail = meminfo("MemAvailable");
-    if avail >= need_mem.saturating_add(KEEP_FREE) {
+    let target_avail = need_mem.saturating_add(KEEP_FREE);
+    if meminfo("MemAvailable") >= target_avail {
         return guard;
     }
     let me_user = current_user();
@@ -1144,26 +1267,62 @@ fn preempt_for_bypass(q: &Queue, need_mem: u64) -> PreemptGuard {
     };
     // Background 먼저, 그다음 prio가 낮은(숫자 큰) 순으로 선점
     candidates.sort_by(|a, b| b.lane.cmp(&a.lane).then_with(|| b.prio.cmp(&a.prio)));
-    let mut deficit = need_mem.saturating_add(KEEP_FREE).saturating_sub(avail);
-    for c in candidates {
-        if deficit == 0 {
-            break;
-        }
-        let scope = format!("klaw-queue-{}.scope", c.pid);
-        if cgroup_set_freeze(c.pid, &scope, true) {
+    let (frozen, remaining_deficit) = select_preempt_targets(
+        &candidates,
+        target_avail,
+        || meminfo("MemAvailable"),
+        |c, scope, deficit| {
+            if !cgroup_set_freeze(c.pid, scope, true) {
+                return false;
+            }
+            // 커널 cgroup v2 memory.reclaim 이 가능하면 파일 캐시 등 회수 가능 메모리를 먼저 회수 시도한다.
+            let _ = cgroup_try_reclaim(c.pid, scope, deficit);
             eprintln!(
                 "klaw-queue: [BYPASS] 메모리 확보를 위해 저우선순위 작업(pid {}, 레인 {})을 일시 선점함",
                 c.pid,
                 c.lane.as_str()
             );
-            guard.frozen.push((c.pid, scope));
-            deficit = deficit.saturating_sub(c.used.max(c.res_mem));
-        }
+            true
+        },
+    );
+    guard.frozen = frozen;
+    if remaining_deficit > 0 {
+        eprintln!(
+            "klaw-queue: [BYPASS] 경고: 선점 후에도 가용 메모리가 약 {}M 부족함 (cgroup.freeze 는 익명 메모리를 회수하지 않음)",
+            remaining_deficit.div_ceil(M)
+        );
     }
     guard
 }
 
-pub fn acquire_bypass(q: &Queue, me: &Value) -> Result<(Option<File>, File, Value, PreemptGuard), i32> {
+pub enum BypassResult {
+    Acquired(Option<File>, File, Value, PreemptGuard),
+    DedupHit(Value),
+    DedupJoin(String),
+    NoRoom,
+    Error(i32),
+}
+
+/// 호출자가 큐 mutex 를 잡은 상태에서 바이패스의 `--key` 캐시·실행 중 합류를 확인한다 (#658).
+fn bypass_dedup_check(q: &Queue, dk: &str, wait: bool, key_ttl: f64) -> Option<BypassResult> {
+    if let Some(cached) = q.read_cached_key(dk, key_ttl) {
+        return Some(BypassResult::DedupHit(cached));
+    }
+    if let Some((state, existing_id)) = q.find_active_by_key(dk) {
+        eprintln!(
+            "klaw-queue: 같은 키 '{}' 가 이미 {} 상태({})여서 합류함",
+            dk, state, existing_id
+        );
+        return Some(if wait {
+            BypassResult::DedupJoin(dk.to_string())
+        } else {
+            BypassResult::NoRoom
+        });
+    }
+    None
+}
+
+pub fn acquire_bypass(q: &Queue, me: &Value, wait: bool, key_ttl: f64) -> BypassResult {
     q.setup();
     let ns = now_nanos();
     let id = format!("bypass.{}.{}", ns, current_pid());
@@ -1174,9 +1333,28 @@ pub fn acquire_bypass(q: &Queue, me: &Value) -> Result<(Option<File>, File, Valu
     );
     let req_mem = me.get("mem").and_then(|x| x.as_u64()).unwrap_or(4 * G);
     let req_cpu = me.get("cpu").and_then(|x| x.as_f64()).unwrap_or(2.0);
+    let dedup_key = me
+        .get("dedup_key")
+        .and_then(|x| x.as_str())
+        .map(String::from);
+
+    // --bypass 도 --key 캐시·실행 중 같은 키 합류 규칙을 따른다 (#658).
+    if let Some(ref dk) = dedup_key {
+        let _g = q.mutex();
+        if let Some(r) = bypass_dedup_check(q, dk, wait, key_ttl) {
+            return r;
+        }
+    }
+
     let preempt = preempt_for_bypass(q, req_mem);
 
     let _g = q.mutex();
+    // 첫 검사와 선점 사이에 같은 키가 시작·완료됐을 수 있어 실행 기록 전에 다시 확인한다.
+    if let Some(ref dk) = dedup_key {
+        if let Some(r) = bypass_dedup_check(q, dk, wait, key_ttl) {
+            return r;
+        }
+    }
     let lockf = OpenOptions::new()
         .create(true)
         .read(true)
@@ -1194,8 +1372,10 @@ pub fn acquire_bypass(q: &Queue, me: &Value) -> Result<(Option<File>, File, Valu
         m.insert("used".into(), Value::Int(0));
         m.insert("lane".into(), Value::Str("bypass".into()));
     }
-    let runf = write_locked(&q.rund.join(format!("{}.json", id)), &head, &info).map_err(|_| 1)?;
-    Ok((lockf, runf, info, preempt))
+    match write_locked(&q.rund.join(format!("{}.json", id)), &head, &info) {
+        Ok(runf) => BypassResult::Acquired(lockf, runf, info, preempt),
+        Err(_) => BypassResult::Error(1),
+    }
 }
 
 // ---------- 결과 저장 · 키 합치기 · 끝 대기 · 알림 (#243) ----------
@@ -1212,13 +1392,20 @@ impl Queue {
     }
 
     pub fn read_cached_key(&self, key: &str, ttl: f64) -> Option<Value> {
+        // ttl <= 0.0 은 캐시 비활성화를 뜻하며, 성공(rc == 0)한 결과만 재사용한다 (#540).
+        if ttl <= 0.0 {
+            return None;
+        }
         let text = fs::read_to_string(self.dedup_key_file(key)).ok()?;
         let v = json::parse(&text).ok()?;
         if v.get("key").and_then(|x| x.as_str()) != Some(key) {
             return None;
         }
+        if v.get("rc").and_then(|x| x.as_i64()) != Some(0) {
+            return None;
+        }
         let fin = v.get("finished").and_then(|x| x.as_f64()).unwrap_or(0.0);
-        if ttl <= 0.0 || now_secs() - fin <= ttl {
+        if now_secs() - fin <= ttl {
             Some(v)
         } else {
             None
@@ -1266,7 +1453,7 @@ impl Queue {
         })
     }
 
-    pub fn write_done(&self, info: &Value, rc: i32, dur: f64) {
+    pub fn write_done(&self, info: &Value, rc: i32, dur: f64, last_log: Option<&str>) {
         let id = info.get("id").and_then(|x| x.as_str()).unwrap_or("");
         let name = info.get("name").and_then(|x| x.as_str()).unwrap_or("");
         let user = info.get("user").and_then(|x| x.as_str()).unwrap_or("");
@@ -1295,6 +1482,9 @@ impl Queue {
         }
         if let Some(lp) = log_path {
             pairs.push(("log", Value::Str(lp)));
+        }
+        if let Some(ll) = last_log.filter(|s| !s.is_empty()) {
+            pairs.push(("last_log", Value::Str(ll.into())));
         }
         let body = obj(pairs).to_json_string();
         let write_atomic = |dst: PathBuf| {
@@ -1564,7 +1754,7 @@ pub fn acquire(q: &Queue, me: &Value, wait: bool, key_ttl: f64) -> AcquireResult
                             m.insert("res_cpu".into(), Value::Num(cpu));
                             m.insert("used".into(), Value::Int(0));
                             if q.dynamic && min_mem.is_none() && !exclusive {
-                                let ok_cnt = h.iter().filter(|x| x.rc == 0).count();
+                                let ok_cnt = h.iter().filter(|x| x.rc == 0 && x.measured).count();
                                 m.insert("claim".into(), Value::Int(claim as i64));
                                 m.insert("start_mem".into(), Value::Int(mem as i64));
                                 m.insert("start_cpu".into(), Value::Num(cpu));
@@ -1604,7 +1794,7 @@ pub fn acquire(q: &Queue, me: &Value, wait: bool, key_ttl: f64) -> AcquireResult
                             });
 
                         let (slot_n, _, _) = q.slots(Some(run.len()), waiting.len());
-                        let room = run.is_empty() || run.len() < slot_n;
+                        let room = slot_n > 0 && (run.is_empty() || run.len() < slot_n);
 
                         let run_ri: Vec<RunInfo> = run.iter().map(val_to_runinfo).collect();
                         let mut sim_ri = run_ri.clone();
@@ -1722,8 +1912,66 @@ fn ensure_user_bus(xdg_runtime_dir: &str) -> Result<(), String> {
     ))
 }
 
+fn load_running_log_tail(q: &Queue, id: &str, r: &Value, max_lines: usize) -> Vec<String> {
+    if !id.is_empty() {
+        let lines = read_tail_file(&q.rund.join(format!("{}.log", id)), max_lines);
+        if !lines.is_empty() {
+            return lines;
+        }
+    }
+    if let Some(lp) = r.get("log").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+        return tail_file(Path::new(lp), max_lines, DEFAULT_MAX_LINE_CHARS);
+    }
+    Vec::new()
+}
+
+fn spawn_tee_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    is_stderr: bool,
+    ring: Arc<Mutex<TailRing>>,
+    done_state: Arc<(Mutex<usize>, Condvar)>,
+) {
+    thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        let mut forward = true;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Ok(mut g) = ring.lock() {
+                        g.push_bytes(is_stderr, &buf[..n]);
+                    }
+                    if forward {
+                        let res = if is_stderr {
+                            let mut err = io::stderr().lock();
+                            err.write_all(&buf[..n]).and_then(|_| err.flush())
+                        } else {
+                            let mut out = io::stdout().lock();
+                            out.write_all(&buf[..n]).and_then(|_| out.flush())
+                        };
+                        if let Err(e) = res {
+                            if e.kind() != ErrorKind::Interrupted {
+                                // 부모 스트림이 닫혀도(BrokenPipe 등) 자식 파이프는 끝까지 비워 블로킹/SIGPIPE를 막는다.
+                                forward = false;
+                            }
+                        }
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let (lock, cvar) = &*done_state;
+        if let Ok(mut rem) = lock.lock() {
+            *rem = rem.saturating_sub(1);
+            cvar.notify_all();
+        }
+    });
+}
+
 // ---------- 실행 루프 (cgroup v2 실시간 모니터링 + MLFQ + 동적 재분배) ----------
 
+#[allow(clippy::too_many_arguments)]
 pub fn execute(
     q: &Queue,
     lockf: Option<File>,
@@ -1733,6 +1981,7 @@ pub fn execute(
     mut preempt: PreemptGuard,
     notify: bool,
     notify_url: Option<&str>,
+    capture_log: bool,
 ) -> i32 {
     if std::env::var("XDG_RUNTIME_DIR").map(|s| s.is_empty()).unwrap_or(true) {
         std::env::set_var("XDG_RUNTIME_DIR", format!("/run/user/{}", current_uid()));
@@ -1750,6 +1999,18 @@ pub fn execute(
         .get("min_mem")
         .and_then(|x| x.as_u64())
         .map(|_| q.rund.join(format!("{}.grant", id)));
+    let log_tail_path = q.rund.join(format!("{}.log", id));
+    let ext_log_path = info
+        .get("log")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("KLAW_QUEUE_LOG")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        });
 
     let use_systemd = match ensure_user_bus(&xdg) {
         Ok(()) => user_systemd_available(),
@@ -1836,6 +2097,9 @@ pub fn execute(
     if let Some(ref gp) = grant_path {
         child_cmd.env("KLAW_GRANT", gp);
     }
+    if capture_log {
+        child_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    }
 
     let mut child = match child_cmd.spawn() {
         Ok(c) => c,
@@ -1843,12 +2107,33 @@ pub fn execute(
             eprintln!("klaw-queue: 실행 실패: {}", e);
             preempt.thaw_all();
             let _ = fs::remove_file(q.rund.join(format!("{}.json", id)));
+            let _ = fs::remove_file(&log_tail_path);
             if let Some(ref gp) = grant_path {
                 let _ = fs::remove_file(gp);
             }
             return 127;
         }
     };
+
+    let ring = Arc::new(Mutex::new(TailRing::new(
+        DEFAULT_TAIL_LINES,
+        DEFAULT_MAX_LINE_CHARS,
+    )));
+    let readers_done = Arc::new((Mutex::new(0usize), Condvar::new()));
+    if capture_log {
+        let out_pipe = child.stdout.take();
+        let err_pipe = child.stderr.take();
+        let n_readers = usize::from(out_pipe.is_some()) + usize::from(err_pipe.is_some());
+        if let Ok(mut rem) = readers_done.0.lock() {
+            *rem = n_readers;
+        }
+        if let Some(out) = out_pipe {
+            spawn_tee_reader(out, false, Arc::clone(&ring), Arc::clone(&readers_done));
+        }
+        if let Some(err) = err_pipe {
+            spawn_tee_reader(err, true, Arc::clone(&ring), Arc::clone(&readers_done));
+        }
+    }
 
     let child_pid = child.id();
     let head = format!("{} {}", user, name);
@@ -1874,6 +2159,8 @@ pub fn execute(
     let mut high: Option<u64> = None;
     let mut level: u32 = 0;
     let mut wrote = 0.0;
+    let mut last_log_flush = 0.0;
+    let mut last_ext_tail: Vec<String> = Vec::new();
     let mut marks: Vec<(f64, f64)> = vec![(start_ts, 0.0)];
     let mut prev_used: u64 = 0;
     let mut prev_sample_t = start_ts;
@@ -1894,20 +2181,59 @@ pub fn execute(
 
         if let Some(sig) = received_signal() {
             if sig != sysfs::SIGINT {
+                // 자식 프로세스가 상속한 flock FD 를 계속 점유하지 않도록 시그널 전달 후 종료를 회수한다 (#540).
+                let _ = sysfs::send_signal(child_pid, sig);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let mut exited = false;
+                while Instant::now() < deadline {
+                    if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                        exited = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                if !exited {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
                 if high.is_some() {
                     set_memory_high(&scope, None);
                 }
                 preempt.thaw_all();
                 let _ = fs::remove_file(q.rund.join(format!("{}.json", id)));
+                let _ = fs::remove_file(&log_tail_path);
                 if let Some(ref gp) = grant_path {
                     let _ = fs::remove_file(gp);
                 }
+                drop(runf);
+                drop(lockf);
                 return 128 + sig;
             }
         }
 
         thread::sleep(Duration::from_millis(500));
         let now = now_secs();
+
+        if now - last_log_flush >= 1.0 {
+            last_log_flush = now;
+            let (dirty_snap, saw_any) = match ring.lock() {
+                Ok(mut g) => (g.take_dirty_snapshot(), g.saw_any()),
+                Err(_) => (None, false),
+            };
+            if let Some(lines) = dirty_snap {
+                if !lines.is_empty() {
+                    write_tail_file(&log_tail_path, &lines, current_pid());
+                }
+            } else if !saw_any {
+                if let Some(ref lp) = ext_log_path {
+                    let lines = tail_file(lp, DEFAULT_TAIL_LINES, DEFAULT_MAX_LINE_CHARS);
+                    if !lines.is_empty() && lines != last_ext_tail {
+                        write_tail_file(&log_tail_path, &lines, current_pid());
+                        last_ext_tail = lines;
+                    }
+                }
+            }
+        }
 
         // MLFQ: Bypass 레인은 CPU/IO 가중치 하향 면제
         if lane != Lane::Bypass {
@@ -1999,34 +2325,73 @@ pub fn execute(
 
     preempt.thaw_all();
 
+    // 자식 종료 직후 남은 stdout/stderr 바이트가 모두 전달되도록 최대 500ms 대기
+    // (백그라운드 손자 프로세스가 FD 를 붙잡고 있어도 영구 블로킹되지 않도록 상한을 둔다)
+    if capture_log {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let (lock, cvar) = &*readers_done;
+        if let Ok(mut rem) = lock.lock() {
+            while *rem > 0 {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                match cvar.wait_timeout(rem, left) {
+                    Ok((g, _)) => rem = g,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    let final_tail = {
+        let captured = ring.lock().map(|g| g.snapshot()).unwrap_or_default();
+        if !captured.is_empty() {
+            captured
+        } else if let Some(ref lp) = ext_log_path {
+            tail_file(lp, DEFAULT_TAIL_LINES, DEFAULT_MAX_LINE_CHARS)
+        } else {
+            Vec::new()
+        }
+    };
+    let last_log = final_tail.last().cloned();
+
     let rc = status
         .code()
         .unwrap_or_else(|| status.signal().map(|s| 128 + s).unwrap_or(1));
 
     let dur_wall = ((now_secs() - start_ts).max(0.0) * 10.0).round() / 10.0;
-    if cpu_total > 0.0 {
-        let h = obj(vec![
-            ("key", Value::Str(job_key(&name))),
-            ("name", Value::Str(name)),
-            ("dur", Value::Num(dur_wall)),
-            ("cpu", Value::Num((cpu_total * 10.0).round() / 10.0)),
-            ("anon", Value::Int(peak as i64)),
-            ("rc", Value::Int(rc as i64)),
-            ("at", Value::Int(now_secs() as i64)),
-            ("lane", Value::Str(lane.as_str().into())),
-        ]);
-        let _g = q.mutex();
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&q.histf) {
-            let _ = writeln!(f, "{}", h.to_json_string());
+    // cgroup 표본이 없어 cpu_total 이 0.0 인 성공 작업도 완료 이력(.hist)과
+    // --status --json done 에 남긴다 (#658). 예측치는 measured 로 구분한다.
+    let measured = cpu_total > 0.0;
+    let mut hist_pairs = vec![
+        ("key", Value::Str(job_key(&name))),
+        ("name", Value::Str(name)),
+        ("dur", Value::Num(dur_wall)),
+        ("cpu", Value::Num((cpu_total * 10.0).round() / 10.0)),
+        ("anon", Value::Int(peak as i64)),
+        ("rc", Value::Int(rc as i64)),
+        ("at", Value::Int(now_secs() as i64)),
+        ("lane", Value::Str(lane.as_str().into())),
+        ("measured", Value::Bool(measured)),
+    ];
+    if rc != 0 {
+        if let Some(ref ll) = last_log {
+            hist_pairs.push(("last_log", Value::Str(ll.clone())));
         }
     }
+    let h = obj(hist_pairs);
 
     // 결과 파일 원자적 기록 (대기자·키 캐시 깨우기) 후 실행 파일 제거 (#243)
     {
         let _g = q.mutex();
-        q.write_done(&info, rc, dur_wall);
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&q.histf) {
+            let _ = writeln!(f, "{}", h.to_json_string());
+        }
+        q.write_done(&info, rc, dur_wall, last_log.as_deref());
         let _ = fs::remove_file(q.rund.join(format!("{}.json", id)));
     }
+    let _ = fs::remove_file(&log_tail_path);
     if let Some(ref gp) = grant_path {
         let _ = fs::remove_file(gp);
     }
@@ -2154,4 +2519,349 @@ pub fn run_rebalance(q: &Queue) -> i32 {
     }
     println!("동적 재조정 완료: {}개 작업 몫 갱신", adjusted);
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_cached_key_rejects_zero_ttl_and_failed_rc() {
+        let base = std::env::temp_dir().join(format!("klaw_q_cache_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mut conf = BTreeMap::new();
+        conf.insert("QUEUE_DIR".into(), base.to_string_lossy().into_owned());
+        conf.insert("QUEUE_LOCK".into(), base.join("queue.lock").to_string_lossy().into_owned());
+        let q = Queue::new(conf).unwrap();
+        q.setup();
+
+        let info_ok = obj(vec![
+            ("id", Value::Str("j-ok".into())),
+            ("name", Value::Str("build".into())),
+            ("user", Value::Str("u".into())),
+            ("dedup_key", Value::Str("k-ok".into())),
+            ("start", Value::Num(now_secs())),
+        ]);
+        q.write_done(&info_ok, 0, 1.0, None);
+        assert!(q.read_cached_key("k-ok", 0.0).is_none(), "ttl=0 은 캐시 미스여야 함 (#540)");
+        assert!(q.read_cached_key("k-ok", -1.0).is_none());
+        assert!(q.read_cached_key("k-ok", 60.0).is_some());
+
+        let info_fail = obj(vec![
+            ("id", Value::Str("j-fail".into())),
+            ("name", Value::Str("build".into())),
+            ("user", Value::Str("u".into())),
+            ("dedup_key", Value::Str("k-fail".into())),
+            ("start", Value::Num(now_secs())),
+        ]);
+        q.write_done(&info_fail, 1, 1.0, None);
+        assert!(q.read_cached_key("k-fail", 60.0).is_none(), "실패(rc!=0) 작업은 dedup 캐시 히트 금지 (#540)");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn load_conf_lets_env_override_files_and_preserves_hash_in_quotes() {
+        let base = std::env::temp_dir().join(format!("klaw_q_conf_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let exe_env = base.join("exe.queue.env");
+        let user_env = base.join("user.queue.env");
+        fs::write(&exe_env, "QUEUE_LOCK=/exe/lock\nQUEUE_CPUS=1\n").unwrap();
+        fs::write(
+            &user_env,
+            "# 전체 주석\nQUEUE_LOCK=/file/lock\nQUEUE_NOTIFY_CMD=\"printf '#a #b' # not comment\" # real comment\nQUEUE_NOTIFY_WEBHOOK='http://127.0.0.1/hook#frag'\nQUEUE_MEM=8G\n",
+        )
+        .unwrap();
+        let env: Vec<(String, String)> = vec![
+            ("QUEUE_LOCK".into(), "/env/lock".into()),
+            ("QUEUE_CPUS".into(), "4".into()),
+            ("HOME".into(), "/should-not-leak".into()),
+        ];
+        let conf = load_conf_with(&env, &[exe_env, user_env]);
+        assert_eq!(
+            conf.get("QUEUE_LOCK").map(String::as_str),
+            Some("/env/lock"),
+            "프로세스 환경변수가 queue.env 보다 우선해야 함 (#658)"
+        );
+        assert_eq!(conf.get("QUEUE_CPUS").map(String::as_str), Some("4"));
+        assert_eq!(conf.get("QUEUE_MEM").map(String::as_str), Some("8G"));
+        assert_eq!(
+            conf.get("QUEUE_NOTIFY_CMD").map(String::as_str),
+            Some("printf '#a #b' # not comment"),
+            "따옴표 안 '#'은 주석이 아님 (#658)"
+        );
+        assert_eq!(
+            conf.get("QUEUE_NOTIFY_WEBHOOK").map(String::as_str),
+            Some("http://127.0.0.1/hook#frag"),
+            "홑따옴표 안 '#'도 보존해야 함 (#658)"
+        );
+        assert!(!conf.contains_key("HOME"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bypass_respects_cached_and_active_key() {
+        let base = std::env::temp_dir().join(format!("klaw_q_bypass_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mut conf = BTreeMap::new();
+        conf.insert(
+            "QUEUE_LOCK".into(),
+            base.join("queue.lock").to_string_lossy().into_owned(),
+        );
+        let q = Queue::new(conf).unwrap();
+        q.setup();
+
+        // 1) 유효 캐시가 있으면 --bypass 도 명령을 다시 실행하지 않고 캐시 결과를 돌려준다.
+        let done_info = obj(vec![
+            ("id", Value::Str("j-cached".into())),
+            ("name", Value::Str("bypass-cache".into())),
+            ("user", Value::Str("u".into())),
+            ("dedup_key", Value::Str("k-cached".into())),
+            ("start", Value::Num(now_secs())),
+        ]);
+        q.write_done(&done_info, 0, 1.0, None);
+        let me_cached = obj(vec![
+            ("user", Value::Str("u".into())),
+            ("name", Value::Str("bypass-cache".into())),
+            ("prio", Value::Int(0)),
+            ("mem", Value::Int(64 * 1024 * 1024)),
+            ("cpu", Value::Num(1.0)),
+            ("dedup_key", Value::Str("k-cached".into())),
+            ("lane", Value::Str("bypass".into())),
+        ]);
+        match acquire_bypass(&q, &me_cached, true, 300.0) {
+            BypassResult::DedupHit(v) => assert_eq!(v.get("rc").and_then(|x| x.as_i64()), Some(0)),
+            _ => panic!("--bypass 가 유효 캐시를 무시함 (#658)"),
+        }
+
+        // 2) 같은 키가 실행 중이면 합류하고 --no-wait 이면 75(NoRoom)로 끝난다.
+        let me_running = obj(vec![
+            ("id", Value::Str("running-id".into())),
+            ("name", Value::Str("bypass-running".into())),
+            ("user", Value::Str("u".into())),
+            ("pid", Value::Int(current_pid() as i64)),
+            ("prio", Value::Int(0)),
+            ("mem", Value::Int(64 * 1024 * 1024)),
+            ("cpu", Value::Num(1.0)),
+            ("dedup_key", Value::Str("k-running".into())),
+            ("lane", Value::Str("bypass".into())),
+        ]);
+        let _runf = write_locked(
+            &q.rund.join("running-active.json"),
+            "u bypass-running",
+            &me_running,
+        )
+        .unwrap();
+        let me_active = obj(vec![
+            ("user", Value::Str("u".into())),
+            ("name", Value::Str("bypass-join".into())),
+            ("prio", Value::Int(0)),
+            ("mem", Value::Int(64 * 1024 * 1024)),
+            ("cpu", Value::Num(1.0)),
+            ("dedup_key", Value::Str("k-running".into())),
+            ("lane", Value::Str("bypass".into())),
+        ]);
+        match acquire_bypass(&q, &me_active, true, 300.0) {
+            BypassResult::DedupJoin(k) => assert_eq!(k, "k-running"),
+            _ => panic!("--bypass 가 실행 중인 같은 키에 합류하지 않음 (#658)"),
+        }
+        match acquire_bypass(&q, &me_active, false, 300.0) {
+            BypassResult::NoRoom => {}
+            _ => panic!("--bypass --no-wait 가 실행 중인 같은 키를 기다림 (#658)"),
+        }
+        drop(_runf);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn recent_done_shows_unmeasured_success_and_history_marks_it() {
+        let base = std::env::temp_dir().join(format!("klaw_q_hist_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mut conf = BTreeMap::new();
+        conf.insert(
+            "QUEUE_LOCK".into(),
+            base.join("queue.lock").to_string_lossy().into_owned(),
+        );
+        let q = Queue::new(conf).unwrap();
+        q.setup();
+        let line = obj(vec![
+            ("key", Value::Str("true".into())),
+            ("name", Value::Str("hist-succ".into())),
+            ("dur", Value::Num(0.0)),
+            ("cpu", Value::Num(0.0)),
+            ("anon", Value::Int(0)),
+            ("rc", Value::Int(0)),
+            ("at", Value::Int(now_secs() as i64)),
+            ("lane", Value::Str("build".into())),
+            ("measured", Value::Bool(false)),
+        ])
+        .to_json_string();
+        fs::write(&q.histf, format!("{}\n", line)).unwrap();
+        let done = q.recent_done(6);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].get("rc").and_then(|x| x.as_i64()), Some(0));
+        let h = q.history();
+        let entries = h.get("true").cloned().unwrap_or_default();
+        assert_eq!(entries.len(), 1);
+        assert!(!entries[0].measured, "measured=false 기록은 예측 표본과 구분되어야 함 (#658)");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn queue_new_rejects_invalid_age_budget_and_max_jobs() {
+        let base = std::env::temp_dir().join(format!("klaw_q_cfg_{}", std::process::id()));
+        let lock = base.join("queue.lock").to_string_lossy().into_owned();
+        let make = |k: &str, v: &str| {
+            let mut c = BTreeMap::new();
+            c.insert("QUEUE_LOCK".into(), lock.clone());
+            c.insert(k.into(), v.into());
+            Queue::new(c)
+        };
+        assert!(make("QUEUE_AGE_SEC", "0").is_err());
+        assert!(make("QUEUE_AGE_SEC", "-60").is_err());
+        assert!(make("QUEUE_AGE_SEC", "99999999999").is_err());
+        assert!(make("QUEUE_AGE_SEC", "abc").is_err());
+        assert!(make("QUEUE_AGE_SEC", "3600").is_ok());
+
+        assert!(make("QUEUE_BUDGET_MEM", "0").is_err());
+        assert!(make("QUEUE_BUDGET_MEM", "1e30").is_err());
+        assert!(make("QUEUE_BUDGET_MEM", "5i").is_err());
+        assert!(make("QUEUE_BUDGET_MEM", "2G").is_ok());
+
+        assert!(make("QUEUE_MAX_JOBS", "-1").is_err());
+        assert!(make("QUEUE_MAX_JOBS", "abc").is_err());
+        assert_eq!(make("QUEUE_MAX_JOBS", "0").unwrap().max_jobs, Some(0));
+    }
+
+    #[test]
+    fn select_preempt_targets_tracks_actual_avail_not_frozen_res() {
+        let make_cand = |pid: u32, used: u64, res: u64| RunInfo {
+            id: format!("c{}", pid),
+            pid,
+            start: 0.0,
+            mem: res,
+            res_mem: res,
+            res_cpu: 1.0,
+            used,
+            claim: Some(res),
+            min_mem: None,
+            start_mem: res,
+            start_cpu: 1.0,
+            known: true,
+            ask: 0,
+            cpu_limit: None,
+            rate: None,
+            growth_rate: 0.0,
+            high_throttled: false,
+            lane: Lane::Background,
+            prio: 10,
+            heavy: false,
+            serial_on_heavy: false,
+            exclusive: false,
+        };
+        let cands = vec![make_cand(101, 20 * G, 20 * G), make_cand(102, 20 * G, 20 * G)];
+
+        // 1) freeze 후에도 실제 가용 메모리가 늘지 않으면(익명 메모리 미회수) 첫 후보에서 멈추지 않고 다음 후보까지 선점하며 부족분을 그대로 보고한다 (#690).
+        let (frozen1, rem1) = select_preempt_targets(&cands, 12 * G, || 4 * G, |_, _, _| true);
+        assert_eq!(frozen1.len(), 2);
+        assert_eq!(rem1, 8 * G);
+
+        // 2) 첫 후보의 회수로 실제 가용 메모리가 목표에 도달하면 두 번째 후보는 건드리지 않는다.
+        let avail_now = std::cell::Cell::new(4 * G);
+        let (frozen2, rem2) = select_preempt_targets(
+            &cands,
+            12 * G,
+            || avail_now.get(),
+            |c, _, _| {
+                if c.pid == 101 {
+                    avail_now.set(14 * G);
+                }
+                true
+            },
+        );
+        assert_eq!(frozen2.len(), 1);
+        assert_eq!(frozen2[0].0, 101);
+        assert_eq!(rem2, 0);
+    }
+
+    #[test]
+    fn slots_enforces_zero_top_and_recovers_from_future_at() {
+        let base = std::env::temp_dir().join(format!("klaw_q_slots_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let lock = base.join("queue.lock").to_string_lossy().into_owned();
+
+        // 1) QUEUE_MAX_JOBS=0 은 슬롯 상한 0 을 그대로 준수한다.
+        let mut conf0 = BTreeMap::new();
+        conf0.insert("QUEUE_LOCK".into(), lock.clone());
+        conf0.insert("QUEUE_MAX_JOBS".into(), "0".into());
+        let q0 = Queue::new(conf0).unwrap();
+        q0.setup();
+        assert_eq!(q0.slots(Some(0), 2), (0, true, 0));
+
+        // 2) .slots 의 at 이 미래 시각으로 오염돼 있으면 즉시 재계산·갱신해 동결에서 복구한다 (#690).
+        let mut conf = BTreeMap::new();
+        conf.insert("QUEUE_LOCK".into(), lock.clone());
+        conf.insert("QUEUE_MAX_JOBS".into(), "4".into());
+        let q = Queue::new(conf).unwrap();
+        q.setup();
+        let future_at = now_secs() + 86_400.0;
+        q.put_slots(&obj(vec![
+            ("n", Value::Int(1)),
+            ("at", Value::Num(future_at)),
+            ("prev_psi", Value::Num(0.0)),
+            ("prev_pswpin", Value::Int(0)),
+        ]));
+        let (n, _, top) = q.slots(Some(0), 0);
+        assert_eq!(top, 4);
+        assert!((1..=4).contains(&n));
+        let updated = fs::read_to_string(format!("{}.slots", lock)).unwrap();
+        let parsed = json::parse(&updated).unwrap();
+        let new_at = parsed.get("at").and_then(|x| x.as_f64()).unwrap();
+        assert!(
+            new_at <= now_secs() + 1.0 && new_at < future_at,
+            "미래 at 이 현재 시각으로 복구되지 않음: new_at={}, future_at={}",
+            new_at,
+            future_at
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lease_of_releases_unknown_start_mem_after_warm_sec() {
+        let base = std::env::temp_dir().join(format!("klaw_q_lease_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mut conf = BTreeMap::new();
+        conf.insert(
+            "QUEUE_LOCK".into(),
+            base.join("queue.lock").to_string_lossy().into_owned(),
+        );
+        conf.insert("QUEUE_BUDGET_MEM".into(), "36G".into());
+        let q = Queue::new(conf).unwrap();
+        q.setup();
+        // pause 파일로 contended=true 상황을 만들어 lease 회수가 발동되게 한다.
+        fs::write(&q.pause, "test\n").unwrap();
+        let mut info = obj(vec![
+            ("id", Value::Str("j1".into())),
+            ("pid", Value::Int(current_pid() as i64)),
+            ("start", Value::Num(now_secs() - 120.0)),
+            ("mem", Value::Int((16 * G) as i64)),
+            ("res_mem", Value::Int((8 * G) as i64)),
+            ("start_mem", Value::Int((8 * G) as i64)),
+            ("claim", Value::Int((16 * G) as i64)),
+            ("used", Value::Int((512 * M) as i64)),
+            ("known", Value::Bool(false)),
+            ("start_cpu", Value::Num(2.0)),
+            ("res_cpu", Value::Num(2.0)),
+        ]);
+        q.lease_of(&mut info, 0.0, false);
+        assert_eq!(info.get("floor").and_then(|x| x.as_u64()), Some(0));
+        let new_res = info.get("res_mem").and_then(|x| x.as_u64()).unwrap();
+        assert!(
+            new_res < 4 * G,
+            "WARM_SEC 경과 후 미지 작업의 res_mem({}) 이 start_mem(8G) 아래로 줄어야 함 (#690)",
+            new_res
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
 }

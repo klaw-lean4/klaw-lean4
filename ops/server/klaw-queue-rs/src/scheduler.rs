@@ -25,6 +25,11 @@ pub const MIN_CPU: f64 = 1.0;
 pub const START_MEM: u64 = 4 * G;
 pub const WARM_SEC: f64 = 60.0;
 pub const HIGH_SLACK: u64 = G;
+pub const MAX_SIZE_BYTES: u64 = 1u64 << 50; // 1 PiB (< i64::MAX, f64 53비트 정확도 이내)
+pub const PRIO_MIN: i64 = -1000;
+pub const PRIO_MAX: i64 = 1000;
+pub const AGE_SEC_MIN: i64 = 1;
+pub const AGE_SEC_MAX: i64 = 86_400 * 365;
 pub const SLOT_START: usize = 4;
 pub const SLOT_SEC: f64 = 10.0;
 pub const BLOCK_SEC: f64 = 600.0;
@@ -122,6 +127,8 @@ pub struct HistEntry {
     pub cpu: f64,
     pub anon: u64,
     pub rc: i32,
+    /// cgroup 표본이 실제로 잡힌 실행인지 (#658). 표본 없는 0-CPU 성공 기록은 예측에서 뺀다.
+    pub measured: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -503,22 +510,143 @@ pub fn is_exclusive_name(name: &str) -> bool {
     name.contains("벤치") || low.contains("bench")
 }
 
-pub fn is_heavy_cmd(cmd: &[String]) -> bool {
-    for a in cmd {
-        if a == "kbuild"
-            || a == "kbuild.py"
-            || a.ends_with("/kbuild")
-            || a.ends_with("/kbuild.py")
-            || a.contains("kbuild.py")
-        {
-            return true;
+fn is_kbuild_token(tok: &str) -> bool {
+    let t = tok.trim_matches(|c| matches!(c, '"' | '\'' | ';' | '&' | '|'));
+    t == "kbuild"
+        || t == "kbuild.py"
+        || t.ends_with("/kbuild")
+        || t.ends_with("/kbuild.py")
+}
+
+fn is_python_exe(tok: &str) -> bool {
+    let base = tok.rsplit('/').next().unwrap_or(tok);
+    base == "python"
+        || base == "python3"
+        || base.starts_with("python3.")
+}
+
+fn is_shell_exe(tok: &str) -> bool {
+    let base = tok.rsplit('/').next().unwrap_or(tok);
+    matches!(base, "sh" | "bash" | "zsh" | "dash")
+}
+
+fn shell_snippet_runs_kbuild(script: &str) -> bool {
+    // 셸 구문 안의 각 명령 위치(문장 시작, &&/||/;/| 직후, env/python 다음)에 kbuild 가 오는 경우만 판정한다.
+    for seg in script.split([';', '|', '&', '\n']) {
+        let mut after_py = false;
+        for raw in seg.split_whitespace() {
+            let tok = raw.trim_matches(|c| matches!(c, '"' | '\''));
+            if tok.is_empty() {
+                continue;
+            }
+            if !after_py {
+                if tok.contains('=') && !tok.starts_with('-') && !tok.contains('/') {
+                    continue;
+                }
+                let base = tok.rsplit('/').next().unwrap_or(tok);
+                if matches!(base, "env" | "nice" | "ionice" | "time" | "timeout") {
+                    continue;
+                }
+                if is_kbuild_token(tok) {
+                    return true;
+                }
+                if is_python_exe(tok) {
+                    after_py = true;
+                    continue;
+                }
+                break;
+            } else {
+                if tok.starts_with('-') {
+                    continue;
+                }
+                if is_kbuild_token(tok) {
+                    return true;
+                }
+                break;
+            }
         }
     }
     false
 }
 
+pub fn is_heavy_cmd(cmd: &[String]) -> bool {
+    let mut i = 0;
+    // env / nice / ionice 같은 선행 래퍼와 VAR=VAL 을 건너뛴다.
+    while i < cmd.len() {
+        let tok = cmd[i].as_str();
+        if tok.contains('=') && !tok.starts_with('-') && !tok.contains('/') {
+            i += 1;
+            continue;
+        }
+        let base = tok.rsplit('/').next().unwrap_or(tok);
+        if base == "env" {
+            i += 1;
+            while i < cmd.len() && (cmd[i].starts_with('-') || cmd[i].contains('=')) {
+                i += 1;
+            }
+            continue;
+        }
+        if matches!(base, "nice" | "ionice") {
+            i += 1;
+            while i < cmd.len() && cmd[i].starts_with('-') {
+                let flag = cmd[i].as_str();
+                i += 1;
+                if matches!(flag, "-n" | "-c") && i < cmd.len() {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        break;
+    }
+    let Some(exe) = cmd.get(i).map(String::as_str) else {
+        return false;
+    };
+    if is_kbuild_token(exe) {
+        return true;
+    }
+    if is_python_exe(exe) {
+        let mut j = i + 1;
+        while j < cmd.len() {
+            let a = cmd[j].as_str();
+            if a == "-c" || a == "-m" {
+                return cmd.get(j + 1).map(|s| is_kbuild_token(s)).unwrap_or(false);
+            }
+            if a.starts_with('-') {
+                j += 1;
+                continue;
+            }
+            return is_kbuild_token(a);
+        }
+        return false;
+    }
+    if is_shell_exe(exe) {
+        let mut j = i + 1;
+        while j < cmd.len() {
+            let a = cmd[j].as_str();
+            if a == "-c" || a == "-lc" || a == "-ec" {
+                return cmd
+                    .get(j + 1)
+                    .map(|s| shell_snippet_runs_kbuild(s))
+                    .unwrap_or(false);
+            }
+            if a.starts_with('-') {
+                j += 1;
+                continue;
+            }
+            return is_kbuild_token(a);
+        }
+        return false;
+    }
+    false
+}
+
 pub fn job_key(name: &str) -> String {
-    if name.contains("check.sh") || name.starts_with("actions check") {
+    let first_tok = name.split_whitespace().next().unwrap_or("");
+    if first_tok == "check.sh"
+        || first_tok.ends_with("/check.sh")
+        || name.starts_with("actions check")
+    {
         return "check.sh".to_string();
     }
     let mut out = Vec::new();
@@ -533,13 +661,18 @@ pub fn job_key(name: &str) -> String {
         {
             continue;
         }
-        let cleaned: String = tok
+        // 순수 숫자 토큰이나 날짜/구분 숫자(예: 2026-12-17, 123)는 정규화하되,
+        // 영문/한글과 결합된 식별자 숫자(klaw2, klaw3, lean4)는 보존한다.
+        let is_pure_numeric_or_date = tok
             .chars()
-            .map(|c| if c.is_ascii_digit() { ' ' } else { c })
-            .collect();
-        for w in cleaned.split_whitespace() {
-            out.push(w.to_string());
+            .any(|c| c.is_ascii_digit())
+            && tok
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '-' | '_' | '.' | ':' | '/'));
+        if is_pure_numeric_or_date {
+            continue;
         }
+        out.push(tok.to_string());
     }
     let joined = out.join(" ");
     if joined.is_empty() {
@@ -560,7 +693,7 @@ pub fn estimate(
 ) -> (f64, u64, f64) {
     let ok: Vec<&HistEntry> = hist
         .iter()
-        .filter(|h| h.rc == 0)
+        .filter(|h| h.rc == 0 && h.measured)
         .rev()
         .take(10)
         .collect();
@@ -597,6 +730,7 @@ pub fn estimate(
         let max_anon = hist
             .iter()
             .rev()
+            .filter(|h| h.measured)
             .take(10)
             .map(|h| h.anon)
             .max()
@@ -618,7 +752,7 @@ pub fn start_mem(
     }
     let ok: Vec<u64> = hist
         .iter()
-        .filter(|h| h.rc == 0)
+        .filter(|h| h.rc == 0 && h.measured)
         .rev()
         .take(10)
         .map(|h| h.anon)
@@ -658,20 +792,22 @@ pub fn dynamic_headroom(used: u64, growth_rate: f64, high_throttled: bool, conte
 }
 
 /// 은행원 안전성 검사.
+/// 탄력 작업도 실제 점유량(`held()`)을 할당량으로 계상한다: anon 메모리는 `memory.high`만으로 즉시 회수되지 않으므로
+/// 최소값(`min_mem`)까지 즉시 축소된다고 가정할 수 없다 (#690).
 pub fn safe_banker(run: &[RunInfo], cap_mem: u64) -> bool {
     let mut jobs: Vec<(u64, u64)> = run
         .iter()
         .map(|r| {
+            let a = r.held();
             if let Some(m) = r.min_mem {
-                (m, m)
+                (a, m.max(a))
             } else {
-                let a = r.held();
                 let c = r.claim.unwrap_or(0).max(a);
                 (a, c)
             }
         })
         .collect();
-    let total_alloc: u64 = jobs.iter().map(|(a, _)| *a).sum();
+    let total_alloc: u64 = jobs.iter().fold(0u64, |acc, (a, _)| acc.saturating_add(*a));
     if total_alloc > cap_mem {
         return false;
     }
@@ -759,13 +895,14 @@ pub fn safe_or_soft_overcommit(run: &[RunInfo], cap_mem: u64, eff: &EffectivePsi
     if eff.mem_some10 >= 2.0 || eff.mem_full10 >= 0.5 || eff.io_thrashing {
         return false;
     }
-    let sum_held: u64 = run.iter().map(|r| r.held()).sum();
-    let sum_used: u64 = run.iter().map(|r| r.used).sum();
+    let sum_held: u64 = run.iter().fold(0u64, |acc, r| acc.saturating_add(r.held()));
+    let sum_used: u64 = run.iter().fold(0u64, |acc, r| acc.saturating_add(r.used));
     sum_held <= cap_mem && sum_used <= (cap_mem as f64 * 0.65) as u64
 }
 
 /// Gradient-AIMD 적응형 슬롯 제어기.
 /// 순수 디스크 IO(disk_io_busy)만으로는 슬롯을 반토막 내지 않고, 실질 메모리/스왑 압박일 때만 축소한다.
+/// 상한 `top` 이 0이면 항상 0을 반환하며, 모든 분기에서 반환값은 `top` 을 넘지 않는다 (#690).
 pub fn next_slots_gradient(
     n: usize,
     running: usize,
@@ -774,13 +911,20 @@ pub fn next_slots_gradient(
     prev_mem_psi: f64,
     top: usize,
 ) -> usize {
-    let mem_grad = eff.mem_some10 - prev_mem_psi;
+    if top == 0 {
+        return 0;
+    }
+    let mem_grad = if prev_mem_psi.is_finite() {
+        eff.mem_some10 - prev_mem_psi
+    } else {
+        0.0
+    };
     if eff.mem_some10 > 10.0
         || eff.mem_full10 > 2.0
         || eff.io_thrashing
         || (mem_grad > 5.0 && eff.mem_some10 > 4.0)
     {
-        return (n.min(running) / 2).max(1);
+        return (n.min(running) / 2).max(1).min(top);
     }
     if waiting > 0 && running >= n && eff.cpu_some10 < 80.0 {
         // 자원이 매우 여유롭고 대기열이 길면 +2 빠르게 확장
@@ -794,9 +938,67 @@ pub fn next_slots_gradient(
         } else {
             1
         };
-        return (n + step).min(top);
+        return n.saturating_add(step).min(top).max(1);
     }
     n.min(top).max(1)
+}
+
+/// 슬롯 상태 파일에서 읽은 값을 검증하고, 미래 시각·NaN·무한대·음수 등 비정상 상태면 초기화한다 (#690).
+/// 반환: `(n, at, prev_psi, prev_pswpin, reset)`.
+pub fn sanitize_slots_state(
+    n: Option<usize>,
+    at: Option<f64>,
+    prev_psi: Option<f64>,
+    prev_pswpin: Option<u64>,
+    now: f64,
+    top: usize,
+) -> (usize, f64, f64, u64, bool) {
+    let default_n = if top == 0 {
+        0
+    } else {
+        SLOT_START.min(top).max(1)
+    };
+    let at_val = at.unwrap_or(0.0);
+    let psi_val = prev_psi.unwrap_or(0.0);
+    let bad_state = !at_val.is_finite()
+        || at_val < 0.0
+        || at_val > now
+        || !psi_val.is_finite()
+        || psi_val < 0.0;
+    if bad_state {
+        return (default_n, 0.0, 0.0, 0, true);
+    }
+    let clamped_n = if top == 0 {
+        0
+    } else {
+        n.unwrap_or(default_n).min(top).max(1)
+    };
+    (
+        clamped_n,
+        at_val,
+        psi_val,
+        prev_pswpin.unwrap_or(0),
+        false,
+    )
+}
+
+/// 대기표 순위(cls, rank0) 계산. 극단 prio·age 에서도 오버플로 랩·0 나눗셈·역방향 에이징이 일어나지 않는다 (#690).
+pub fn ticket_rank(prio: i64, age: i64, now_sec: f64, ns: u128) -> (i64, i64) {
+    let safe_age = age.clamp(AGE_SEC_MIN, AGE_SEC_MAX);
+    let safe_prio = prio.clamp(PRIO_MIN, PRIO_MAX);
+    let ticket_sec = (ns as f64) / 1e9;
+    let waited = if now_sec.is_finite() && ticket_sec.is_finite() {
+        (now_sec - ticket_sec).max(0.0)
+    } else {
+        0.0
+    };
+    let age_steps = (waited / (3.0 * safe_age as f64)).min(i64::MAX as f64) as i64;
+    let cls = safe_prio.saturating_sub(age_steps);
+    let waited_sec = waited.min(i64::MAX as f64) as i64;
+    let rank_primary = safe_prio
+        .saturating_mul(safe_age)
+        .saturating_sub(waited_sec);
+    (cls, rank_primary)
 }
 
 pub fn cpu_lease(first: f64, rate: Option<f64>, contended: bool) -> f64 {
@@ -843,6 +1045,7 @@ pub fn lease(
     contended: bool,
     cap_mem: u64,
     eff: &EffectivePsi,
+    elapsed: f64,
 ) -> (u64, u64, u64) {
     let used = me.used;
     let mut now = me.res_mem;
@@ -851,10 +1054,12 @@ pub fn lease(
     if used.saturating_add(G / 2) > claim {
         claim = top;
     }
-    let fl = floor_mem(me.start_mem, me.known, 0.0).min(me.start_mem);
+    let fl = floor_mem(me.start_mem, me.known, elapsed.max(0.0)).min(me.start_mem);
     let head = dynamic_headroom(used, me.growth_rate, me.high_throttled, contended);
     let need = claim.min(fl.max(used.saturating_add(head)));
-    let others_held: u64 = others.iter().map(|r| r.held()).sum();
+    let others_held: u64 = others
+        .iter()
+        .fold(0u64, |acc, r| acc.saturating_add(r.held()));
     let room = cap_mem.saturating_sub(others_held);
 
     let goals: Vec<u64> = if contended {
@@ -893,10 +1098,7 @@ pub fn lease(
 }
 
 pub fn fits_budget(run: &[RunInfo], mem: u64, cpu: f64, cap_mem: u64, cap_cpu: f64) -> bool {
-    if !run.iter().any(|r| r.min_mem.is_some() || r.claim.is_some()) {
-        return true;
-    }
-    let sum_m: u64 = run.iter().map(|r| r.held()).sum();
+    let sum_m: u64 = run.iter().fold(0u64, |acc, r| acc.saturating_add(r.held()));
     let sum_c: f64 = run.iter().map(|r| r.res_cpu).sum();
     sum_m.saturating_add(mem) <= cap_mem && sum_c + cpu <= cap_cpu + 1e-9
 }
@@ -1019,28 +1221,57 @@ pub fn parse_size(s: &str) -> Result<u64, String> {
     if trimmed.is_empty() {
         return Err(format!("크기를 읽을 수 없음: {}", s));
     }
-    let trimmed_no_b = trimmed
+    let body = trimmed
         .strip_suffix('B')
         .or_else(|| trimmed.strip_suffix('b'))
         .unwrap_or(trimmed);
-    let trimmed_no_i = trimmed_no_b
-        .strip_suffix('i')
-        .or_else(|| trimmed_no_b.strip_suffix('I'))
-        .unwrap_or(trimmed_no_b);
-    let (num_str, mult): (&str, f64) = match trimmed_no_i.chars().last() {
-        Some('K') | Some('k') => (&trimmed_no_i[..trimmed_no_i.len() - 1], 1024.0),
-        Some('M') | Some('m') => (&trimmed_no_i[..trimmed_no_i.len() - 1], 1024.0_f64.powi(2)),
-        Some('G') | Some('g') => (&trimmed_no_i[..trimmed_no_i.len() - 1], 1024.0_f64.powi(3)),
-        Some('T') | Some('t') => (&trimmed_no_i[..trimmed_no_i.len() - 1], 1024.0_f64.powi(4)),
-        _ => (trimmed_no_i, 1.0),
+    let (body_no_i, has_iec_i) = match body.strip_suffix('i').or_else(|| body.strip_suffix('I')) {
+        Some(rest) => (rest, true),
+        None => (body, false),
     };
+    let (num_str, mult): (&str, f64) = match body_no_i.chars().last() {
+        Some('K') | Some('k') => (&body_no_i[..body_no_i.len() - 1], 1024.0),
+        Some('M') | Some('m') => (&body_no_i[..body_no_i.len() - 1], 1024.0_f64.powi(2)),
+        Some('G') | Some('g') => (&body_no_i[..body_no_i.len() - 1], 1024.0_f64.powi(3)),
+        Some('T') | Some('t') => (&body_no_i[..body_no_i.len() - 1], 1024.0_f64.powi(4)),
+        _ => {
+            if has_iec_i {
+                return Err(format!("크기를 읽을 수 없음: {}", s));
+            }
+            (body_no_i, 1.0)
+        }
+    };
+    // 십진 숫자(선택적 소수점 1개, 앞뒤 각 1자리 이상)만 허용한다. 지수 표기(1e3)와 부호(+/-)를 거부한다 (#690).
+    let valid_decimal = !num_str.is_empty() && {
+        let mut parts = num_str.split('.');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(int_p), None, None) => {
+                !int_p.is_empty() && int_p.bytes().all(|b| b.is_ascii_digit())
+            }
+            (Some(int_p), Some(frac_p), None) => {
+                !int_p.is_empty()
+                    && !frac_p.is_empty()
+                    && int_p.bytes().all(|b| b.is_ascii_digit())
+                    && frac_p.bytes().all(|b| b.is_ascii_digit())
+            }
+            _ => false,
+        }
+    };
+    if !valid_decimal {
+        return Err(format!("크기를 읽을 수 없음: {}", s));
+    }
     let val: f64 = num_str
         .parse()
         .map_err(|_| format!("크기를 읽을 수 없음: {}", s))?;
-    if val < 0.0 || !val.is_finite() {
-        return Err(format!("크기를 읽을 수 없음: {}", s));
+    let prod = val * mult;
+    if !prod.is_finite() || prod < 0.0 || prod > (MAX_SIZE_BYTES as f64) {
+        return Err(format!("크기가 상한(1PiB)을 넘거나 잘못됨: {}", s));
     }
-    Ok((val * mult) as u64)
+    let bytes = prod as u64;
+    if bytes > MAX_SIZE_BYTES {
+        return Err(format!("크기가 상한(1PiB)을 넘거나 잘못됨: {}", s));
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -1054,6 +1285,41 @@ mod tests {
         assert_eq!(parse_size("512M").unwrap(), G / 2);
         assert_eq!(parse_size("44GiB").unwrap(), 44 * G);
         assert!(parse_size("많이").is_err());
+    }
+
+    #[test]
+    fn test_estimate_and_start_mem_ignore_unmeasured_samples() {
+        // cgroup 표본이 없던 0-CPU 성공 기록은 예측 표본으로 세지 않는다 (#658).
+        let unmeasured: Vec<HistEntry> = (0..5)
+            .map(|_| HistEntry {
+                dur: 0.5,
+                cpu: 0.0,
+                anon: 0,
+                rc: 0,
+                measured: false,
+            })
+            .collect();
+        let (d, mem, cpu) = estimate("cargo build", 12 * G, None, false, false, None, &unmeasured);
+        assert_eq!(d, DEFAULT_DUR);
+        assert_eq!(mem, 12 * G, "미측정 표본이 예상 메모리를 줄이면 안 됨");
+        assert_eq!(cpu, DEFAULT_CPU);
+        assert_eq!(start_mem(None, false, &unmeasured, 12 * G), START_MEM);
+
+        let measured: Vec<HistEntry> = (0..3)
+            .map(|_| HistEntry {
+                dur: 100.0,
+                cpu: 200.0,
+                anon: 4 * G,
+                rc: 0,
+                measured: true,
+            })
+            .collect();
+        let (d2, mem2, cpu2) = estimate("cargo build", 12 * G, None, false, false, None, &measured);
+        assert_eq!(d2, 100.0);
+        assert_eq!(cpu2, 2.0);
+        assert_eq!(mem2, 7 * G);
+        let expected_sm = ((4 * G) as f64 * 1.1) as u64 + G / 2;
+        assert_eq!(start_mem(None, false, &measured, 12 * G), expected_sm);
     }
 
     #[test]
@@ -1259,5 +1525,188 @@ mod tests {
         bp.min_mem = None;
         let (m, c) = share(&me, &[bp], &[], 36 * G, 12.0, 20 * G);
         assert_eq!((m, c), (16 * G, MIN_CPU));
+    }
+
+    fn dummy_run(id: &str, mem: u64, res_mem: u64, used: u64) -> RunInfo {
+        RunInfo {
+            id: id.into(),
+            pid: 1,
+            start: 0.0,
+            mem,
+            res_mem,
+            res_cpu: 1.0,
+            used,
+            claim: Some(mem),
+            min_mem: None,
+            start_mem: res_mem,
+            start_cpu: 1.0,
+            known: true,
+            ask: 0,
+            cpu_limit: None,
+            rate: None,
+            growth_rate: 0.0,
+            high_throttled: false,
+            lane: Lane::Build,
+            prio: 5,
+            heavy: false,
+            serial_on_heavy: false,
+            exclusive: false,
+        }
+    }
+
+    #[test]
+    fn test_safe_banker_counts_elastic_held_and_blocks_overcommit() {
+        let mut elastic = dummy_run("el", 44 * G, 32 * G, 40 * G);
+        elastic.min_mem = Some(16 * G);
+        elastic.claim = None;
+        let newcomer = dummy_run("new", 16 * G, 16 * G, 0);
+        let calm_mem = MemTelemetry {
+            total: 46 * G,
+            available: 40 * G,
+            ..Default::default()
+        };
+        let calm = evaluate_psi(&PsiTelemetry::default(), &calm_mem, 0.0);
+
+        // 탄력 작업이 실제로 40G 점유 중이면 cap_mem=36G 에서 은행원·soft-overcommit 모두 거부해야 한다 (#690).
+        assert!(!safe_banker(&[elastic.clone(), newcomer.clone()], 36 * G));
+        assert!(!safe_or_soft_overcommit(&[elastic, newcomer.clone()], 36 * G, &calm));
+
+        // 탄력 작업이 실제로 최소 몫(16G) 수준으로 줄어든 경우에만 추가 16G 진입이 안전하다.
+        let mut shrunk = dummy_run("el2", 44 * G, 16 * G, 12 * G);
+        shrunk.min_mem = Some(16 * G);
+        shrunk.claim = None;
+        assert!(safe_banker(&[shrunk, newcomer], 36 * G));
+    }
+
+    #[test]
+    fn test_lease_uses_elapsed_time_for_unknown_floor() {
+        let mut me = dummy_run("u", 16 * G, 8 * G, 512 * M);
+        me.known = false;
+        me.start_mem = 8 * G;
+        me.claim = Some(16 * G);
+        let calm = evaluate_psi(&PsiTelemetry::default(), &MemTelemetry::default(), 0.0);
+
+        // 경과 0초에는 start_mem(8G) 바닥이 유지된다.
+        let (res0, _, need0) = lease(&me, &[], true, 36 * G, &calm, 0.0);
+        assert_eq!(res0, 8 * G);
+        assert_eq!(need0, 8 * G);
+
+        // WARM_SEC(60초) 이후에는 floor=0 이 반영되어 미사용 예약이 실제 사용량+헤드룸으로 회수된다 (#690).
+        let (res120, _, need120) = lease(&me, &[], true, 36 * G, &calm, 120.0);
+        assert!(need120 < 4 * G, "경과 후 need={} 가 start_mem 아래로 줄어야 함", need120);
+        assert!(res120 < 4 * G, "경과 후 res_mem={} 가 회수되어야 함", res120);
+    }
+
+    #[test]
+    fn test_parse_size_rejects_overflow_scientific_and_unitless_i() {
+        assert_eq!(parse_size("0").unwrap(), 0);
+        assert_eq!(parse_size("1024T").unwrap(), MAX_SIZE_BYTES);
+        for bad in [
+            "1e3",
+            "1E6",
+            "1e30",
+            "1e30G",
+            "999999999999999999999G",
+            "2000T",
+            "5i",
+            "5iB",
+            "-4G",
+            "+4G",
+            ".5G",
+            "5.G",
+            "NaN",
+            "inf",
+        ] {
+            assert!(
+                parse_size(bad).is_err(),
+                "parse_size({:?}) 는 거부되어야 함 (#690)",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn test_ticket_rank_handles_extreme_prio_and_age_without_wrap() {
+        let now = 1_700_000_000.0;
+        let ns = 1_700_000_000u128 * 1_000_000_000;
+        let (cls_hi, rank_hi) = ticket_rank(PRIO_MIN, 3600, now, ns);
+        let (cls_lo, rank_lo) = ticket_rank(PRIO_MAX, 3600, now, ns);
+        assert!(cls_hi < cls_lo);
+        assert!(rank_hi < rank_lo);
+
+        // 극단 입력도 패닉·오버플로 랩 없이 단조성을 유지한다 (#690).
+        let (_, r_min) = ticket_rank(i64::MIN, AGE_SEC_MAX, now, ns);
+        let (_, r_max) = ticket_rank(i64::MAX, AGE_SEC_MAX, now, ns);
+        assert!(r_min < r_max);
+        let (_, r_zero_age) = ticket_rank(5, 0, now + 100.0, ns);
+        let (_, r_neg_age) = ticket_rank(5, -3600, now + 100.0, ns);
+        assert_eq!(r_zero_age, r_neg_age);
+    }
+
+    #[test]
+    fn test_next_slots_gradient_and_sanitize_state_bounds() {
+        let low_mem = MemTelemetry {
+            total: 46 * G,
+            available: 8 * G,
+            ..Default::default()
+        };
+        let pressure = evaluate_psi(
+            &PsiTelemetry {
+                mem_some10: 25.0,
+                ..Default::default()
+            },
+            &low_mem,
+            0.0,
+        );
+        let calm = evaluate_psi(&PsiTelemetry::default(), &MemTelemetry::default(), 0.0);
+
+        // top == 0 이면 모든 분기에서 0 을 반환한다 (#690).
+        assert_eq!(next_slots_gradient(4, 2, 3, &pressure, 0.0, 0), 0);
+        assert_eq!(next_slots_gradient(0, 0, 3, &calm, 0.0, 0), 0);
+        assert_eq!(next_slots_gradient(2, 0, 0, &calm, 0.0, 0), 0);
+
+        // 미래 시각·NaN·음수 at 상태는 초기화되어야 한다 (#690).
+        let now = 1_700_000_000.0;
+        let (n1, at1, _, _, reset1) =
+            sanitize_slots_state(Some(4), Some(now + 3600.0), Some(0.0), Some(0), now, 8);
+        assert!(reset1);
+        assert_eq!(at1, 0.0);
+        assert_eq!(n1, SLOT_START);
+
+        let (_, at2, _, _, reset2) =
+            sanitize_slots_state(Some(4), Some(f64::NAN), Some(0.0), Some(0), now, 8);
+        assert!(reset2);
+        assert_eq!(at2, 0.0);
+
+        let (n3, _, _, _, _) =
+            sanitize_slots_state(Some(4), Some(now - 5.0), Some(0.0), Some(0), now, 0);
+        assert_eq!(n3, 0);
+    }
+
+    #[test]
+    fn test_fits_budget_checks_non_elastic_without_claim() {
+        let mut plain = dummy_run("plain", 30 * G, 30 * G, 28 * G);
+        plain.claim = None;
+        plain.min_mem = None;
+        assert!(!fits_budget(&[plain.clone()], 10 * G, 1.0, 36 * G, 12.0));
+        assert!(fits_budget(&[plain], 6 * G, 1.0, 36 * G, 12.0));
+    }
+
+    #[test]
+    fn test_is_heavy_cmd_and_job_key_avoid_false_collisions() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(is_heavy_cmd(&s(&["python3", "ksem/kbuild.py", "full"])));
+        assert!(is_heavy_cmd(&s(&["sh", "-c", "python3 ksem/kbuild.py full"])));
+        assert!(is_heavy_cmd(&s(&["env", "FOO=1", "/usr/local/bin/kbuild"])));
+        assert!(!is_heavy_cmd(&s(&["git", "diff", "ksem/kbuild.py"])));
+        assert!(!is_heavy_cmd(&s(&["echo", "kbuild.py"])));
+        assert!(!is_heavy_cmd(&s(&["sh", "-c", "echo kbuild.py"])));
+
+        assert_eq!(job_key("check.sh #123"), "check.sh");
+        assert_eq!(job_key("scripts/check.sh #45"), "check.sh");
+        assert_eq!(job_key("actions check pr-42"), "check.sh");
+        assert_ne!(job_key("review check.sh"), "check.sh");
+        assert_ne!(job_key("klaw2 검사"), job_key("klaw3 검사"));
+        assert_eq!(job_key("build 2026-12-17 #12"), "build");
     }
 }

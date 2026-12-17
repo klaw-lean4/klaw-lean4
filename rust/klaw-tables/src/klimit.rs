@@ -11,7 +11,7 @@ use regex::Regex;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -118,6 +118,7 @@ struct RxSet {
     atom_imp_hi: Regex,
     atom_imp_lo: Regex,
     atom_imp_bare: Regex,
+    atom_qs_range: Regex,
     atom_qs_hi: Regex,
     atom_qs_lo: Regex,
     atom_qs_bare: Regex,
@@ -128,8 +129,7 @@ struct RxSet {
     imp_conf: Regex,
     ovr_rx: Regex,
     ext_rx: Regex,
-    art_list: Regex,
-    para_list: Regex,
+    unit_tok: Regex,
     tgt_corp: Regex,
     tgt_law: Regex,
     tgt_same: Regex,
@@ -144,7 +144,7 @@ fn rxs() -> &'static RxSet {
         let yr = format!(r"(?:{num}\s*년(?:\s*{num}\s*개월)?|{num}\s*개월)");
         let amt = r"(?:\d[\d,]*\s*(?:조|억|천만|백만|십만|만|천|백)?\s*)+원";
         let term_kind = r"(?:유기\s*)?(?:징역|금고)(?:\s*(?:이나|또는|ㆍ|·)\s*(?:징역|금고))?";
-        let unit = r"제\d+조(?:의\d+)?(?:제\d+항)?|제\d+항";
+        let unit = r"제\d+조(?:의\d+)?(?:\s*제\d+항)?(?:\s*제\d+호(?:의\d+)?)?|제\d+항(?:\s*제\d+호(?:의\d+)?)?|제\d+호(?:의\d+)?";
         RxSet {
             paren: rx(r"\([^()]*\)"),
             tag: rx(r"<[^>]*>"),
@@ -160,7 +160,7 @@ fn rxs() -> &'static RxSet {
             item_lead: rx(r"^\s*\d+\.\s*"),
             art_head: rx(r"^\s*제\d+조(?:의\d+)?(?:\([^)]*\))?\s*"),
             sent_lead: rx(r"^\s*(?:[①-⑳]|\d+\.)\s*"),
-            pen_end: rx(r"(?:의\s*형)?에\s*처(?:한다|하고|하며|할\s*수|하여야|하되)"),
+            pen_end: rx(r"(?:(?:의\s*형)?(?:에\s*처|(?:에|으로|로)\s*처벌)|(?:을|를)\s*병과)(?:한다|하고|하며|할\s*수|하여야|하되)"),
             ref_pen: Lb::new(r"(?:제(\d+)항|전항)(?:에\s*규정하는\s*형|에\s*규정된\s*형|에서\s*정한\s*형|(?:의\s*형)?과\s*같은\s*형|의\s*형)?$")
                 .not_after(|c| c == '조' || c == '의'),
             not_pen: rx(r"과태료|감치|과징금|약식명령"),
@@ -177,6 +177,7 @@ fn rxs() -> &'static RxSet {
             atom_imp_hi: rx(&format!(r"^(?P<hi>{yr})\s*이하의\s*(?P<k>{term_kind})")),
             atom_imp_lo: rx(&format!(r"^(?P<lo>{yr})\s*이상의\s*(?P<k>{term_kind})")),
             atom_imp_bare: rx(&format!(r"^(?P<k>{term_kind})")),
+            atom_qs_range: rx(&format!(r"^(?P<lo>{yr})\s*이상\s*(?P<hi>{yr})\s*이하의\s*자격정지")),
             atom_qs_hi: rx(&format!(r"^(?P<hi>{yr})\s*이하의\s*자격정지")),
             atom_qs_lo: rx(&format!(r"^(?P<lo>{yr})\s*이상의\s*자격정지")),
             atom_qs_bare: rx(r"^자격정지"),
@@ -189,13 +190,12 @@ fn rxs() -> &'static RxSet {
                 r"(?P<tgt>[^.]{0,120}?)(?:에\s*대한|의)\s*공소시효(?:의\s*기간)?(?:은|는)\s*(?P<mid>[^.]{0,80}?)(?P<n>\d+)\s*(?P<u>년|개월)\s*(?:\([^)]*\))?\s*(?:으로\s*한다|로\s*한다|이\s*지나면\s*완성|이\s*지남으로써\s*완성|을\s*경과함으로써\s*완성)",
             ),
             ext_rx: rx(r"공소시효가\s*(\d+)\s*년\s*연장된다"),
-            art_list: rx(r"제(\d+)조(?:의(\d+))?(?:제(\d+)항)?"),
-            para_list: rx(r"제(\d+)항"),
+            unit_tok: rx(r"제(?P<a>\d+)조(?:의(?P<ab>\d+))?|제(?P<p>\d+)항|제(?P<i>\d+)호(?:의(?P<ib>\d+))?"),
             tgt_corp: rx(r"법인|개인에\s*대한"),
             tgt_law: rx(r"이\s*법에\s*규정(?:한|된)\s*죄"),
             tgt_same: rx(r"(?:^|\s)그\s*죄$"),
             tgt_unit: rx(&format!(
-                r"((?:{unit})(?:(?:\s*(?:부터|까지|와|과|및|또는|,|ㆍ)\s*)+(?:{unit}))*)\s*(?:까지)?\s*(?:에\s*규정된|에\s*따른|의\s*규정에\s*따른|의)\s*(?:죄|범칙행위)$"
+                r"((?:{unit})(?:(?:\s*(?:부터|까지|~|～|와|과|및|또는|,|ㆍ|·)\s*)+(?:{unit}))*)\s*(?:까지)?\s*(?:에\s*규정된|에\s*따른|의\s*규정에\s*따른|의)\s*(?:죄|범칙행위)$"
             )),
             tgt_pre_strip: rx(r"^.*?(?:처하고|하고|이며|이고),\s*"),
         }
@@ -301,10 +301,13 @@ fn parse_row_desc(desc: &str) -> Option<Vec<Group>> {
     Some(groups)
 }
 
-fn find_tables(laws: &[Law]) -> Vec<Table> {
+fn find_tables_in(laws: &[Law], allow_context: bool) -> Vec<Table> {
     let mut out = Vec::new();
     for l in laws {
-        if l.is_context() {
+        if !allow_context && l.is_context() {
+            continue;
+        }
+        if allow_context && !l.is_context() {
             continue;
         }
         for a in &l.articles {
@@ -347,6 +350,14 @@ fn find_tables(laws: &[Law]) -> Vec<Table> {
         }
     }
     out
+}
+
+fn find_tables(laws: &[Law]) -> Vec<Table> {
+    let out = find_tables_in(laws, false);
+    if !out.is_empty() {
+        return out;
+    }
+    find_tables_in(laws, true)
 }
 
 fn g_fits(dist: bool, g: &Group, k: &str, hi: i64) -> bool {
@@ -580,6 +591,9 @@ fn match_atom(s: &str) -> Option<(Atom, usize)> {
     if let Some(c) = r.atom_imp_bare.captures(s) {
         return Some((Atom::ImpBare { k: c.name("k").unwrap().as_str().to_string() }, c.get(0).unwrap().end()));
     }
+    if let Some(c) = r.atom_qs_range.captures(s) {
+        return Some((Atom::QsHi { hi: months(c.name("hi").unwrap().as_str()) }, c.get(0).unwrap().end()));
+    }
     if let Some(c) = r.atom_qs_hi.captures(s) {
         return Some((Atom::QsHi { hi: months(c.name("hi").unwrap().as_str()) }, c.get(0).unwrap().end()));
     }
@@ -729,6 +743,9 @@ fn penalty_units(l: &Law) -> Vec<(i64, i64, i64, String)> {
             out.push((a.code, p.no, 0, p.text.clone()));
             for it in &p.items {
                 out.push((a.code, p.no, it.no, it.text.clone()));
+                for sb in &it.subs {
+                    out.push((a.code, p.no, it.no, sb.text.clone()));
+                }
             }
         }
     }
@@ -790,7 +807,7 @@ fn scan_penalties(laws: &[Law], frame: &PenalFrame) -> (Vec<Crime>, Vec<(&'stati
         if l.is_context() || !(l.kind.is_empty() || l.kind == "법률") {
             continue;
         }
-        let mut by_para: HashMap<(i64, i64), usize> = HashMap::new();
+        let mut by_para: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
         let mut refs: Vec<(i64, i64, i64, i64, String)> = Vec::new();
         for (art, pno, ino, raw_text) in penalty_units(l) {
             let text = rxs().tag.replace_all(&raw_text, "");
@@ -808,6 +825,14 @@ fn scan_penalties(laws: &[Law], frame: &PenalFrame) -> (Vec<Crime>, Vec<(&'stati
                 let sent = strip_space(&rxs().sent_lead.replace(sent_raw, "")).to_string();
                 let tail40 = tail_chars(&sent, 40);
                 if rxs().not_pen.is_match(&tail40) {
+                    continue;
+                }
+                if m.as_str().contains("병과")
+                    && !sent.chars().any(|c| c.is_ascii_digit())
+                    && !sent.contains("자격정지")
+                    && !sent.contains("자격상실")
+                {
+                    // `징역과 벌금을 병과할 수 있다` 같은 수치 없는 일반 병과 허용 조항은 별도 범죄 법정형으로 잡지 않는다.
                     continue;
                 }
                 let sp_sent = strip_paren(&sent);
@@ -858,11 +883,11 @@ fn scan_penalties(laws: &[Law], frame: &PenalFrame) -> (Vec<Crime>, Vec<(&'stati
                     ref_para: None,
                     limit: None,
                 });
-                by_para.entry((art, pno)).or_insert(idx);
+                by_para.entry((art, pno)).or_default().push(idx);
             }
         }
         for (art, pno, ino, tp, sent) in refs {
-            let Some(&src_idx) = by_para.get(&(art, tp)) else {
+            let Some(src_idxs) = by_para.get(&(art, tp)) else {
                 add_fail("refMissing");
                 if fail_ex.len() < 200 {
                     fail_ex.push(PenaltyFail {
@@ -877,23 +902,32 @@ fn scan_penalties(laws: &[Law], frame: &PenalFrame) -> (Vec<Crime>, Vec<(&'stati
                 }
                 continue;
             };
-            let src_pens = crimes[src_idx].pens.clone();
-            let src_pens_b = crimes[src_idx].pens_b.clone();
-            let src_shared = crimes[src_idx].shared_term;
-            crimes.push(Crime {
-                law: l.id.clone(),
-                law_str: l.id_str(),
-                law_name: l.name.clone(),
-                art,
-                para: pno,
-                item: ino,
-                phrase: tail_chars(&sent, 60),
-                pens: src_pens,
-                pens_b: src_pens_b,
-                shared_term: src_shared,
-                ref_para: Some(tp),
-                limit: None,
-            });
+            // 같은 항에 호별 범죄가 여럿이면 고유한 형량 조합을 모두 상속한다 (#562).
+            let mut seen_sigs: Vec<(Vec<Pen>, Vec<Pen>, bool)> = Vec::new();
+            for &src_idx in src_idxs {
+                let src_pens = crimes[src_idx].pens.clone();
+                let src_pens_b = crimes[src_idx].pens_b.clone();
+                let src_shared = crimes[src_idx].shared_term;
+                let sig = (src_pens.clone(), src_pens_b.clone(), src_shared);
+                if seen_sigs.contains(&sig) {
+                    continue;
+                }
+                seen_sigs.push(sig);
+                crimes.push(Crime {
+                    law: l.id.clone(),
+                    law_str: l.id_str(),
+                    law_name: l.name.clone(),
+                    art,
+                    para: pno,
+                    item: ino,
+                    phrase: tail_chars(&sent, 60),
+                    pens: src_pens,
+                    pens_b: src_pens_b,
+                    shared_term: src_shared,
+                    ref_para: Some(tp),
+                    limit: None,
+                });
+            }
         }
     }
     let fails: Vec<(&'static str, i64)> = fails_order.into_iter().map(|k| (k, fails_map[k])).collect();
@@ -948,31 +982,109 @@ fn find_targets<'a>(tgt: &str, lid: &str, art: i64, pno: i64, by_law: &HashMap<S
         return ("unknown", Vec::new());
     };
     let seg = m.get(1).unwrap().as_str();
-    if !seg.contains('조') {
-        let mut nos: Vec<i64> = rxs().para_list.captures_iter(seg).map(|c| c.get(1).unwrap().as_str().parse().unwrap()).collect();
-        if tgt.contains("부터") && nos.len() == 2 {
-            nos = (nos[0]..=nos[1]).collect();
-        }
-        return ("paras", cs.iter().copied().filter(|c| c.art == art && nos.contains(&c.para)).collect());
-    }
-    let mut arts: Vec<(i64, i64)> = rxs()
-        .art_list
+    let toks: Vec<(usize, usize, regex::Captures<'_>)> = rxs()
+        .unit_tok
         .captures_iter(seg)
         .map(|c| {
-            let a: i64 = c.get(1).unwrap().as_str().parse().unwrap();
-            let b: i64 = c.get(2).map_or(0, |x| x.as_str().parse().unwrap());
-            let p: i64 = c.get(3).map_or(0, |x| x.as_str().parse().unwrap());
-            (a * 1000 + b, p)
+            let m0 = c.get(0).unwrap();
+            (m0.start(), m0.end(), c)
         })
         .collect();
-    if seg.contains("부터") && arts.len() >= 2 {
-        let (lo, hi) = (arts[0].0, arts[1].0);
-        let mut rng: Vec<(i64, i64)> = cs.iter().filter(|c| lo <= c.art && c.art <= hi).map(|c| (c.art, 0)).collect();
-        rng.extend_from_slice(&arts[2..]);
-        arts = rng;
+    if toks.is_empty() {
+        return ("unknown", Vec::new());
     }
-    let out = cs.iter().copied().filter(|c| arts.iter().any(|&(a, p)| c.art == a && (p == 0 || c.para == p))).collect();
-    ("arts", out)
+    let has_art = seg.contains('조');
+    let mut cur_art: i64 = if has_art { 0 } else { art };
+    let mut cur_para: i64 = if has_art || seg.contains('항') { 0 } else { pno };
+    // (art, para, item, range_from_prev)
+    let mut groups: Vec<(i64, i64, i64, bool)> = Vec::new();
+    let mut idx = 0usize;
+    let mut range_next = false;
+    while idx < toks.len() {
+        let mut g_art: Option<i64> = None;
+        let mut g_para: Option<i64> = None;
+        let mut g_item: Option<i64> = None;
+        let mut j = idx;
+        while j < toks.len() {
+            if j > idx {
+                let between = &seg[toks[j - 1].1..toks[j].0];
+                if !between.trim().is_empty() {
+                    break;
+                }
+            }
+            let c = &toks[j].2;
+            if let Some(ma) = c.name("a") {
+                let a: i64 = ma.as_str().parse().unwrap();
+                let ab: i64 = c.name("ab").map_or(0, |x| x.as_str().parse().unwrap());
+                g_art = Some(a * 1000 + ab);
+            } else if let Some(mp) = c.name("p") {
+                g_para = Some(mp.as_str().parse().unwrap());
+            } else if let Some(mi) = c.name("i") {
+                let ii: i64 = mi.as_str().parse().unwrap();
+                let ib: i64 = c.name("ib").map_or(0, |x| x.as_str().parse().unwrap());
+                g_item = Some(ii * 1000 + ib);
+            }
+            j += 1;
+        }
+        let a = match g_art {
+            Some(v) => {
+                cur_art = v;
+                cur_para = 0;
+                v
+            }
+            None => cur_art,
+        };
+        let p = match g_para {
+            Some(v) => {
+                cur_para = v;
+                v
+            }
+            None => if g_art.is_some() { 0 } else { cur_para },
+        };
+        let it = g_item.unwrap_or(0);
+        groups.push((a, p, it, range_next));
+        if j < toks.len() {
+            let between = &seg[toks[j - 1].1..toks[j].0];
+            range_next = between.contains("부터") || between.contains('~') || between.contains('～');
+        }
+        idx = j;
+    }
+
+    // `부터`/`~` 로 바로 이어진 인접 쌍만 범위 전개한다 (`제2조, 제5조부터 제7조까지` 오확장 방지, #562).
+    let mut specs: Vec<(i64, i64, i64)> = Vec::new();
+    for (k, &(a, p, it, is_range)) in groups.iter().enumerate() {
+        if is_range && k > 0 {
+            let (pa, pp, pit, _) = groups[k - 1];
+            if pp == 0 && p == 0 && pit == 0 && it == 0 && a >= pa {
+                for c in cs {
+                    if pa < c.art && c.art < a && !specs.contains(&(c.art, 0, 0)) {
+                        specs.push((c.art, 0, 0));
+                    }
+                }
+            } else if pa == a && pit == 0 && it == 0 && p > pp && p - pp <= 100 {
+                for mid in (pp + 1)..p {
+                    if !specs.contains(&(a, mid, 0)) {
+                        specs.push((a, mid, 0));
+                    }
+                }
+            } else if pa == a && pp == p && pit % 1000 == 0 && it % 1000 == 0 && it > pit && (it - pit) / 1000 <= 100 {
+                for mid in ((pit / 1000) + 1)..(it / 1000) {
+                    if !specs.contains(&(a, p, mid * 1000)) {
+                        specs.push((a, p, mid * 1000));
+                    }
+                }
+            }
+        }
+        if !specs.contains(&(a, p, it)) {
+            specs.push((a, p, it));
+        }
+    }
+    let out = cs
+        .iter()
+        .copied()
+        .filter(|c| specs.iter().any(|&(a, p, it)| c.art == a && (p == 0 || c.para == p) && (it == 0 || c.item == it)))
+        .collect();
+    (if has_art { "arts" } else { "paras" }, out)
 }
 
 #[derive(Clone, Debug)]
@@ -1109,8 +1221,12 @@ struct TableEquiv {
 }
 
 fn emit(tables: &mut [Table], crimes: &[Crime], out: &Path) -> (Vec<String>, Vec<TableEquiv>, usize) {
+    let lpath = out.join("lean").join("KLawC").join("Limitations.lean");
     let good_idx: Vec<usize> = tables.iter().enumerate().filter(|(_, t)| t.rows.is_some()).map(|(i, _)| i).collect();
     if good_idx.is_empty() {
+        if lpath.exists() {
+            let _ = std::fs::remove_file(&lpath);
+        }
         return (Vec::new(), Vec::new(), 0);
     }
     let mut lines: Vec<String> = vec![
@@ -1534,27 +1650,25 @@ pub fn main(args: &[String]) {
     let out = out.expect("--out");
     std::fs::create_dir_all(&out).unwrap();
 
-    let input: Box<dyn BufRead> = if laws_path == "-" {
-        Box::new(BufReader::new(std::io::stdin()))
-    } else {
-        Box::new(BufReader::with_capacity(1 << 20, File::open(&laws_path).expect("법령 JSONL 을 열지 못함")))
+    let laws = crate::law::read_laws_compact(&laws_path).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    });
+    let out_j = run(&laws, &out, no_lean);
+    let table_missing = match &out_j {
+        J::Obj(kv) => kv.iter().any(|(k, v)| *k == "table_missing" && matches!(v, J::Bool(true))),
+        _ => false,
     };
-    let mut laws: Vec<Law> = Vec::new();
-    for ln in input.lines() {
-        let ln = ln.expect("입력을 읽지 못함");
-        if ln.trim().is_empty() {
-            continue;
-        }
-        if let Some(l) = Law::from_line(&ln).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::exit(2);
-        }) {
-            laws.push(l);
-        }
+    println!("{}", out_j.dumps());
+    if table_missing {
+        eprintln!("공소시효 일반 표를 찾지 못했습니다 (limitationTableMissing)");
+        std::process::exit(1);
     }
+}
 
-    let mut tables = find_tables(&laws);
-    let frame = penal_frame(&laws);
+pub fn run(laws: &[Law], out: &Path, no_lean: bool) -> J {
+    let mut tables = find_tables(laws);
+    let frame = penal_frame(laws);
     let mut faults: Vec<J> = Vec::new();
     if let Some(ref ord) = frame.order {
         let want: Vec<String> = KERNEL_ORDER.iter().map(|s| s.to_string()).collect();
@@ -1572,21 +1686,17 @@ pub fn main(args: &[String]) {
             ]));
         }
     }
-    let (mut crimes, fails, fail_ex) = if !tables.is_empty() {
-        scan_penalties(&laws, &frame)
-    } else {
-        (Vec::new(), Vec::new(), Vec::new())
-    };
+    let (mut crimes, fails, fail_ex) = scan_penalties(laws, &frame);
     let (mods, eqs, _sigs_n) = if !no_lean && tables.iter().any(|t| t.rows.is_some()) {
-        emit(&mut tables, &crimes, &out)
+        emit(&mut tables, &crimes, out)
     } else {
         (Vec::new(), Vec::new(), 0)
     };
 
     let good_first = tables.iter().position(|t| t.rows.is_some());
+    let table_missing = good_first.is_none();
     let mut agg: BTreeMap<&'static str, i64> = BTreeMap::new();
-    let mut overrides: Vec<OverrideRow> = Vec::new();
-    if let Some(g0) = good_first {
+    let mut overrides: Vec<OverrideRow> = if let Some(g0) = good_first {
         let rows0 = tables[g0].rows.as_ref().unwrap().clone();
         let m = table_bound(&rows0);
         let rel_r1 = incl_rel(false, &rows0, m);
@@ -1616,9 +1726,23 @@ pub fn main(args: &[String]) {
             }
             c.limit = Some(CrimeLimit { r1a, r1a_lit, r1b, r1b_lit, r2a, r2a_lit, r2b, r2b_lit });
         }
-        overrides = scan_overrides(&laws, &crimes, |c| {
+        scan_overrides(laws, &crimes, |c| {
             heaviest(&c.pens).and_then(|(k, hi)| spec(&rel_r1, false, &rows0, k, hi))
-        });
+        })
+    } else {
+        scan_overrides(laws, &crimes, |_| None)
+    };
+    if table_missing {
+        faults.push(J::Obj(vec![
+            ("kind", J::s("limitationTableMissing")),
+            ("grade", J::s("M")),
+            ("tables", J::I(tables.len() as i64)),
+            ("crimes", J::I(crimes.len() as i64)),
+            ("overrides", J::I(overrides.len() as i64)),
+            ("msg", J::s("공소시효 일반 표를 찾지 못해 일반 공소시효 대조를 완료하지 못함")),
+        ]));
+    }
+    if good_first.is_some() {
         for o in &mut overrides {
             if o.ovr_kind == "period" && o.targets > 0 {
                 let g: Vec<i64> = o.general_r1a.iter().filter_map(|&(k, _)| k).collect();
@@ -1643,6 +1767,10 @@ pub fn main(args: &[String]) {
                 };
                 *agg.entry(key).or_default() += 1;
             }
+            *agg.entry("overrides").or_default() += 1;
+        }
+    } else {
+        for _ in &overrides {
             *agg.entry("overrides").or_default() += 1;
         }
     }
@@ -1720,11 +1848,166 @@ pub fn main(args: &[String]) {
         } else {
             String::new()
         },
-        if !faults.is_empty() { format!(", 커널 순서 어긋남 {}", faults.len()) } else { String::new() }
+        if !faults.is_empty() { format!(", 신호 {}", faults.len()) } else { String::new() }
     );
-    let out_j = J::Obj(vec![
+    J::Obj(vec![
         ("mods", J::Arr(mods.iter().map(|m| J::Str(m.clone())).collect())),
         ("line", J::Str(line)),
-    ]);
-    println!("{}", out_j.dumps());
+        ("table_missing", J::Bool(table_missing)),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_targets_expands_only_adjacent_range_and_scan_penalties_keeps_all_items() {
+        let mk_crime = |art: i64, para: i64, item: i64, months: i64| Crime {
+            law: Value::String("L1".into()),
+            law_str: "L1".into(),
+            law_name: "시험법".into(),
+            art,
+            para,
+            item,
+            phrase: String::new(),
+            pens: vec![("imprison", months)],
+            pens_b: vec![("imprison", months)],
+            shared_term: false,
+            ref_para: None,
+            limit: None,
+        };
+        let cs = vec![
+            mk_crime(2000, 1, 0, 12),
+            mk_crime(3000, 1, 0, 12),
+            mk_crime(5000, 1, 0, 12),
+            mk_crime(6000, 1, 0, 12),
+            mk_crime(7000, 1, 0, 12),
+        ];
+        let mut by_law: HashMap<String, Vec<&Crime>> = HashMap::new();
+        by_law.insert("L1".into(), cs.iter().collect());
+        let (kind, matched) = find_targets("제2조, 제5조부터 제7조까지의 죄", "L1", 10000, 1, &by_law);
+        assert_eq!(kind, "arts");
+        let matched_arts: Vec<i64> = matched.iter().map(|c| c.art).collect();
+        assert_eq!(
+            matched_arts,
+            vec![2000, 5000, 6000, 7000],
+            "제2조, 제5조부터 제7조까지에서 제3조가 오확장되거나 제7조가 탈락하면 안 됨 (#562)"
+        );
+
+        // 같은 항에 호별로 상이한 법정형이 있을 때 제2항 준용이 모든 호의 형량을 상속해야 함 (#562)
+        let law = Law::from_line(r#"{
+            "id": "L2",
+            "name": "형벌시험법",
+            "kind": "법률",
+            "context": false,
+            "articles": [{
+                "code": 10000,
+                "text": "",
+                "paras": [
+                    {
+                        "no": 1,
+                        "text": "다음 각 호의 자는 각 호의 구분에 따라 처벌한다.",
+                        "items": [
+                            {"no": 1000, "text": "1. 갑 행위를 한 자는 3년 이하의 징역에 처한다.", "subs": []},
+                            {"no": 2000, "text": "2. 을 행위를 한 자는 7년 이하의 징역에 처한다.", "subs": []}
+                        ]
+                    },
+                    {
+                        "no": 2,
+                        "text": "상습범은 제1항의 형에 처한다.",
+                        "items": []
+                    }
+                ]
+            }]
+        }"#).unwrap().unwrap();
+        let frame = PenalFrame { order: None, imp_max: Some(360), qs_max: Some(180), src_order: None };
+        let (crimes, _, _) = scan_penalties(&[law], &frame);
+        let inherited: Vec<i64> = crimes
+            .iter()
+            .filter(|c| c.para == 2 && c.ref_para == Some(1))
+            .map(|c| c.pens[0].1)
+            .collect();
+        assert_eq!(inherited, vec![36, 84], "제1항의 모든 호 법정형(3년·7년)이 제2항에 상속되어야 함 (#562)");
+    }
+
+    #[test]
+    fn klimit_handles_subs_pen_end_item_targets_and_missing_table() {
+        let law = Law::from_line(r#"{
+            "id": "L3",
+            "name": "형벌확장법",
+            "kind": "법률",
+            "context": false,
+            "articles": [
+                {
+                    "code": 5000,
+                    "text": "",
+                    "paras": [
+                        {
+                            "no": 1,
+                            "text": "다음 각 호의 어느 하나에 해당하는 자는 처벌한다.",
+                            "items": [
+                                {"no": 1000, "text": "1. 갑 행위를 한 자는 2년 이하의 징역으로 처벌한다.", "subs": [
+                                    {"no": 1, "text": "가. 특수 행위를 한 자는 5년 이하의 징역에 처한다."}
+                                ]},
+                                {"no": 1002, "text": "1의2. 병 행위를 한 자는 3년 이하의 징역에 처한다.", "subs": []},
+                                {"no": 2000, "text": "2. 을 행위를 한 자는 1년 이상 10년 이하의 자격정지를 병과할 수 있다.", "subs": []}
+                            ]
+                        },
+                        {
+                            "no": 2,
+                            "text": "정 행위를 한 자는 4년 이하의 징역에 처한다. 이 경우 징역과 벌금을 병과할 수 있다.",
+                            "items": []
+                        }
+                    ]
+                },
+                {
+                    "code": 10000,
+                    "text": "",
+                    "paras": [
+                        {
+                            "no": 1,
+                            "text": "제5조제1항제1호 및 제1호의2의 죄의 공소시효는 10년으로 한다.",
+                            "items": []
+                        },
+                        {
+                            "no": 2,
+                            "text": "제5조제1항 및 제2항에 따른 죄의 공소시효는 7년으로 한다.",
+                            "items": []
+                        }
+                    ]
+                }
+            ]
+        }"#).unwrap().unwrap();
+        let frame = PenalFrame { order: None, imp_max: Some(360), qs_max: Some(180), src_order: None };
+        let (crimes, _, _) = scan_penalties(&[law.clone()], &frame);
+        assert!(crimes.iter().any(|c| c.art == 5000 && c.para == 1 && c.item == 1000 && c.pens == vec![("imp", 24)]));
+        assert!(crimes.iter().any(|c| c.art == 5000 && c.para == 1 && c.item == 1000 && c.pens == vec![("imp", 60)]));
+        assert!(crimes.iter().any(|c| c.art == 5000 && c.para == 1 && c.item == 1002 && c.pens == vec![("imp", 36)]));
+        assert!(crimes.iter().any(|c| c.art == 5000 && c.para == 1 && c.item == 2000 && c.pens == vec![("qualSusp", 120)]));
+        assert_eq!(crimes.iter().filter(|c| c.art == 5000 && c.para == 2).count(), 1);
+
+        let mut by_law: HashMap<String, Vec<&Crime>> = HashMap::new();
+        by_law.insert("L3".into(), crimes.iter().collect());
+        let (k1, m1) = find_targets("제5조제1항제1호 및 제1호의2의 죄", "L3", 10000, 1, &by_law);
+        assert_eq!(k1, "arts");
+        assert_eq!(m1.len(), 3); // 1호 본문 + 가목 + 1호의2
+        assert!(m1.iter().all(|c| c.item == 1000 || c.item == 1002));
+        let (k2, m2) = find_targets("제5조제1항 및 제2항에 따른 죄", "L3", 10000, 2, &by_law);
+        assert_eq!(k2, "arts");
+        assert!(m2.iter().any(|c| c.para == 1));
+        assert!(m2.iter().any(|c| c.para == 2));
+
+        let dir = std::env::temp_dir().join(format!("klaw_klimit_missing_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let res = run(&[law], &dir, true);
+        let s = res.dumps();
+        assert!(s.contains(r#""table_missing": true"#), "got: {s}");
+        let jsonl = std::fs::read_to_string(dir.join("limitation.jsonl")).unwrap();
+        assert!(jsonl.contains(r#""kind": "limitationTableMissing""#), "got: {jsonl}");
+        assert!(jsonl.contains(r#""kind": "crime""#), "표가 없어도 범죄 스캔 결과는 남겨야 함");
+        assert!(jsonl.contains(r#""kind": "override""#), "표가 없어도 특례 스캔 결과는 남겨야 함");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

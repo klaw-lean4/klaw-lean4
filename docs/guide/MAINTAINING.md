@@ -25,14 +25,19 @@ keywords:
 - `updated`와 `basis_commit`은 **문장을 고친 날**이 아니라 **내용을 코드와 대조한 시점**입니다. 오탈자만 고쳤다면 바꾸지 않아도 됩니다.
 - `basis_commit`은 반드시 `develop`에 있는 커밋(`git merge-base HEAD origin/develop` 또는 `origin/develop`)을 적습니다. 작업 브랜치의 커밋을 적으면 squash 머지 뒤 `develop`의 조상이 아니게 됩니다.
 - `sources`는 ko·en 짝이 같아야 합니다. 장이 새 파일을 설명하게 되면 두 언어 모두에 넣습니다.
+- `sources`는 저장소 루트 기준으로 정규화된 상대 경로입니다. `./x`, `x//y`, `../x`, 절대 경로, 끝의 `/`, 같은 경로의 중복은 검사기가 거부합니다.
+- `updated`는 실제 달력 날짜여야 하고, `basis_commit`은 7~40자리 16진수 커밋 해시여야 합니다. `HEAD`나 브랜치·태그 이름은 쓸 수 없습니다.
+- `title`과 `summary`는 비어 있지 않은 값이어야 합니다. 머리말에 같은 칸을 두 번 쓰거나, 목록 칸이 아닌 칸 뒤에 `  - …` 항목을 쓰면 오류입니다.
+- 본문은 코드 블록 밖에서 `# 제목` 하나로 시작하고, 그 제목은 머리말 `title`과 같아야 합니다(코드 블록 안의 `# 주석`은 제목이 아닙니다).
+- 장 `id`와 `order`는 언어 안에서 유일해야 하고, 한 언어에 장이 하나도 없으면 실패합니다.
 
 ## 2. 코드를 바꾼 사람이 할 일
 
-1. `python3 scripts/guide_check.py --affected` 를 돌립니다. `origin/develop` 이후 바뀐 파일이 어느 장의 `sources`에 있는지 알려 줍니다. (기준을 바꾸려면 `--affected main`처럼 씁니다.)
+1. `rust/target/release/klaw-tools guide-check --affected` 를 돌립니다(커밋하지 않은 수정·스테이징·추적하지 않는 새 파일도 봅니다). `origin/develop` 이후 바뀐 파일이 어느 장의 `sources`에 있는지 알려 줍니다. (기준을 바꾸려면 `--affected main`처럼 씁니다.)
 2. 알려 준 장을 ko·en 모두 다시 읽고, 코드와 다른 곳을 고칩니다. 고칠 것이 없으면 그대로 두어도 되지만, 대조했다는 뜻으로 `updated`·`basis_commit`을 올립니다.
 3. `CHANGELOG.md` 맨 위 날짜 아래에 한 줄을 남깁니다: `- [장 id] 무엇을 왜 고쳤는지 (#이슈)`.
-4. `python3 scripts/guide_check.py --write` 로 색인과 차례를 다시 만듭니다.
-5. `python3 scripts/guide_check.py` 가 `ok`인지 확인합니다(기본 실행과 CI는 형식·짝·색인 오류만 실패로 치고, 신선도는 경고로 보여 줍니다; PDF 빌드 뒤 CI는 `--check-pdf`로 해시 일치까지 확인하며, 로컬에서 신선도 경고까지 실패로 보려면 `--strict`를 씁니다). PDF는 저장소에 커밋하지 않고(`.gitignore`), `.github/workflows/guide-pdf.yml`이 PR·머지 시 자동으로 빌드해 Actions 산출물로 올립니다. 로컬에서 직접 확인하려면 `python3 scripts/guide_build.py`를 돌립니다.
+4. `rust/target/release/klaw-tools guide-check --write` 로 색인과 차례를 다시 만듭니다.
+5. `rust/target/release/klaw-tools guide-check` 가 `ok`인지 확인합니다(기본 실행과 CI는 형식·짝·색인 오류만 실패로 치고, 신선도는 경고로 보여 줍니다; PDF 빌드 뒤 CI는 `--check-pdf`로 해시 일치까지 확인하며, 로컬에서 신선도 경고까지 실패로 보려면 `--strict`를 씁니다). PDF는 저장소에 커밋하지 않고(`.gitignore`), `.github/workflows/guide-pdf.yml`이 PR·머지 시 자동으로 빌드해 Actions 산출물로 올립니다. 로컬에서 직접 확인하려면 `rust/target/release/klaw-tools guide-build`를 돌립니다.
 
 ## 3. 새 장을 더할 때
 
@@ -61,7 +66,7 @@ keywords:
 ## 6. 에이전트를 위한 요약
 
 - 색인: `docs/guide/index.json` → `source_to_chapters["ksem/klawc.py"]` 처럼 찾습니다.
-- 검사: `python3 scripts/guide_check.py` (실패 = 형식·짝·색인 불일치, 경고 = 신선도·PDF).
+- 검사: `rust/target/release/klaw-tools guide-check` (실패 = 형식·짝·색인·차례 표지 불일치, 경고 = 신선도·PDF).
 - 해설서 갱신은 실행 파이프라인과 무관합니다. 해설서를 이유로 코드나 Lean을 바꾸지 않습니다.
 - 해설서 문장은 LLM이 초안을 써도 되지만, 수치·파일 경로·정리 이름은 반드시 저장소에서 다시 확인합니다.
 
@@ -70,6 +75,6 @@ keywords:
 ## English summary
 
 - Every chapter starts with the front matter above; it is the single source of truth for `index.json` and the table of contents.
-- After changing code, run `python3 scripts/guide_check.py --affected`, update the listed chapters in **both** languages, bump `updated`/`basis_commit`, add a line to `CHANGELOG.md`, run `--write`, and rebuild PDFs with `python3 scripts/guide_build.py` if you can.
+- After changing code, run `rust/target/release/klaw-tools guide-check --affected` (it also sees uncommitted, staged, and untracked files), update the listed chapters in **both** languages, bump `updated`/`basis_commit`, add a line to `CHANGELOG.md`, run `--write`, and rebuild PDFs with `rust/target/release/klaw-tools guide-build` if you can.
 - Follow the repository rules: factual, value-neutral statements only; official legal sources only; do not inflate grades.
 - Avoid GitHub-only markdown (alerts, `<details>`, mermaid) and `$` math, since the same sources are typeset to PDF.

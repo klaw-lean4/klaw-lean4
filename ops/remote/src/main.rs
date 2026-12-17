@@ -1,11 +1,41 @@
 //! `klaw-remote` CLI: 스냅샷 매니페스트·동기화, 결과 패키징·검증, 코디네이터 워커 요약 출력.
 
-use klaw_remote::cas::{pack_result_dir, verify_archive_bytes};
+use klaw_remote::cas::{MAX_ARCHIVE_COMPRESSED_BYTES, pack_result_dir, verify_archive_bytes};
 use klaw_remote::coordinator::{Coordinator, DEFAULT_LEASE_TTL, DEFAULT_OFFLINE_SEC};
-use klaw_remote::pinning::{snapshot_manifest, sync_snapshot, toolchain_hash};
+use klaw_remote::pinning::{snapshot_manifest, sync_snapshot, toolchain_hash_checked};
 use klaw_remote::serve_client::{parse_worker_connect_args, run_worker_connect};
 use std::path::Path;
 use std::process::ExitCode;
+
+/// 압축 상한보다 큰 파일은 읽기 전에 거부한다. 전부 메모리에 읽은 뒤 크기를 보면 상한이
+/// 메모리 보호로 동작하지 않는다 (#711).
+fn verify_file(path: &Path, expected_sha256: &str) -> ExitCode {
+    match std::fs::metadata(path) {
+        Ok(md) if md.len() > MAX_ARCHIVE_COMPRESSED_BYTES => {
+            let reason = format!(
+                "compressed archive exceeds size limit: {} > {MAX_ARCHIVE_COMPRESSED_BYTES}",
+                md.len()
+            );
+            println!("{}", serde_json::json!({"ok": false, "reason": reason}));
+            ExitCode::FAILURE
+        }
+        Ok(_) => match std::fs::read(path) {
+            Ok(data) => {
+                let (ok, reason) = verify_archive_bytes(&data, expected_sha256);
+                println!("{}", serde_json::json!({"ok": ok, "reason": reason}));
+                if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -20,10 +50,19 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Some("toolchain") => {
+        // 인자 수가 맞지 않으면 다른 명령처럼 사용법 오류로 끝난다 (#711).
+        Some("toolchain") if args.len() <= 2 => {
             let root = args.get(1).map(|s| Path::new(s.as_str()));
-            println!("{}", toolchain_hash(root));
-            ExitCode::SUCCESS
+            match toolchain_hash_checked(root) {
+                Ok(h) => {
+                    println!("{h}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         Some("sync") if args.len() == 3 => {
             let (ok, sh, dh) = sync_snapshot(Path::new(&args[1]), Path::new(&args[2]), true);
@@ -44,17 +83,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Some("verify") if args.len() == 3 => match std::fs::read(&args[1]) {
-            Ok(data) => {
-                let (ok, reason) = verify_archive_bytes(&data, &args[2]);
-                println!("{}", serde_json::json!({"ok": ok, "reason": reason}));
-                if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
-            }
-            Err(e) => {
-                eprintln!("error: {e}");
-                ExitCode::FAILURE
-            }
-        },
+        Some("verify") if args.len() == 3 => verify_file(Path::new(&args[1]), &args[2]),
         Some("workers") if args.len() == 2 => {
             match Coordinator::new(&args[1], DEFAULT_LEASE_TTL, DEFAULT_OFFLINE_SEC)
                 .and_then(|c| c.worker_summary(None))

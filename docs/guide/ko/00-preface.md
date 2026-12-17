@@ -4,8 +4,8 @@ order: 0
 lang: ko
 title: 읽기 전에
 summary: 이 해설서가 누구를 위한 것이고 어떤 순서로 읽으면 되는지, 표기 약속을 안내합니다.
-updated: 2026-12-10
-basis_commit: 949dafa07aee
+updated: 2026-12-17
+basis_commit: c47dca262372
 sources:
   - README.md
   - docs/guide/README.md
@@ -95,4 +95,4 @@ klaw-lean4(아래에서는 줄여서 **klaw**)는 대한민국 법령 원문을 
 - **기준 커밋**: 그때 대조한 코드의 git 커밋
 - **설명하는 소스**: 그 장이 설명하는 파일 목록
 
-기준 커밋 뒤에 설명하는 소스가 바뀌었다면 그 장은 낡았을 수 있습니다. `python3 scripts/guide_check.py`가 그런 장을 경고로 알려 줍니다.
+기준 커밋 뒤에 설명하는 소스가 바뀌었다면 그 장은 낡았을 수 있습니다. `rust/target/release/klaw-tools guide-check`가 그런 장을 경고로 알려 줍니다.

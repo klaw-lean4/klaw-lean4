@@ -4,8 +4,8 @@ order: 4
 lang: en
 title: Translating Legal Principles into Math
 summary: How klaw translates principles like lex superior, lex specialis, provisos, 'conforms to this Act', act restrictors, statutory reservation, open texture, and non-explosion into Lean theorems—and what remains as an explicit premise.
-updated: 2026-12-15
-basis_commit: fd5e02b54125
+updated: 2026-12-16
+basis_commit: 04dfd237a62a
 sources:
   - lean/KLawC/Theories/Specialis.lean
   - lean/KLawC/Theories/Fit.lean
@@ -51,16 +51,17 @@ Following the Catala legal programming language, klaw treats provisos ("Provided
 3. Same-article override marker
 4. "Conforms to this Act" (`fit_resolves`)
 5. Delegation scope ("within the scope prescribed by Presidential Decree" + lower-tier prohibition citing that article)
-6. Implicit *lex specialis* (same tier, one norm's condition set strictly contains the other's)
+6. Implicit *lex specialis* (same tier, one norm's condition and exception sets contain the other's with at least one extra condition or exception)
 
 Note: Cross-tier pairs are not resolved by implicit *lex specialis*; they remain candidates tagged with `scope` ("higher-law conflict").
 
 ## 4. *Lex Specialis* (`Theories/Specialis.lean`)
 
-When `g` (general) and `s` (special) are at the same tier with opposed modalities on the same act, and `subsumes g s = true` (every condition literal of `g` is in `s`), `Specialis.lean` proves three facts:
+When `g` (general) and `s` (special) are at the same tier with opposed modalities on the same act, and `subsumes g s = true` (every condition literal of `g` is in `s` and every exception atom of `g` is in `s`), `Specialis.lean` proves four facts:
 
 - `special_case`: whenever `s`'s conditions hold, `g`'s also hold.
-- `clash_without_priority`: without priority (and with no exceptions on `g`), every situation where `s` applies is a clash—priority is **necessary**.
+- `special_case_applies`: whenever `s` applies (all conditions hold and no exception holds), `g` also applies.
+- `clash_without_priority`: without priority (even when `g` has exceptions), every situation where `s` applies is a clash—priority is **necessary**.
 - `resolves`: if `g` yields to `s` (`yieldTo g s v`), `effClash g s v = false` for all `v`—priority is **sufficient**.
 
 That `g` yields to `s` (or that a textual marker grants priority) remains an explicit premise. In `docs/RIGOR.md` §12.5, introducing `Specialis` raised the share of Lean-closed resolutions on 4,506 statutes from 62% (614) to 100% (997).

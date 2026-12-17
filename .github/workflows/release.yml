@@ -10,8 +10,9 @@ on:
     branches: [main]
 permissions:
   contents: read
+# PR 검사는 ref별로 직렬화하고, main push 게시는 커밋 SHA별로 분리해 연속 릴리스가 중간 취소되지 않게 한다.
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: false
 jobs:
   gate:
@@ -94,34 +95,109 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: 버전과 태그
+      - name: 버전과 게시 상태 확인
         id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           git fetch --tags --force origin
           ver=$(tr -d '[:space:]' < VERSION)
           echo "version=$ver" >> "$GITHUB_OUTPUT"
-          if [ "$ver" = 0.0.0 ] || git rev-parse -q --verify "refs/tags/v$ver" >/dev/null; then
-            echo "new=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "new=true" >> "$GITHUB_OUTPUT"
+          if [ "$ver" = 0.0.0 ]; then
+            echo "need_tag=false" >> "$GITHUB_OUTPUT"
+            echo "need_release=false" >> "$GITHUB_OUTPUT"
+            echo "need_image=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+
+          has_tag=false
+          if git rev-parse -q --verify "refs/tags/v$ver" >/dev/null; then
+            has_tag=true
+          fi
+
+          has_release=false
+          if gh release view "v$ver" >/dev/null 2>&1; then
+            has_release=true
+          fi
+
+          img="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          has_image=false
+          if docker manifest inspect "$img:$ver" >/dev/null 2>&1; then
+            has_image=true
+          fi
+
+          echo "게시 상태(v$ver): tag=$has_tag release=$has_release image=$has_image"
+
+          if [ "$has_tag" = true ]; then
+            if [ "$has_release" = true ] && [ "$has_image" = true ]; then
+              echo "v$ver 태그·릴리스·이미지가 모두 이미 완료되어 건너뜁니다."
+              echo "need_tag=false" >> "$GITHUB_OUTPUT"
+              echo "need_release=false" >> "$GITHUB_OUTPUT"
+              echo "need_image=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            tag_commit=$(git rev-list -n 1 "refs/tags/v$ver")
+            head_commit=$(git rev-parse HEAD)
+            if [ "$tag_commit" != "$head_commit" ]; then
+              echo "오류: 태그 v$ver ($tag_commit) 와 HEAD ($head_commit) 가 다르고 릴리스($has_release) 또는 이미지($has_image)가 미완료 상태입니다."
+              exit 1
+            fi
+            echo "부분 완료 상태 감지(v$ver == HEAD): 누락된 게시 단계만 이어서 실행합니다."
+            echo "need_tag=false" >> "$GITHUB_OUTPUT"
+            echo "need_release=$([ "$has_release" = true ] && echo false || echo true)" >> "$GITHUB_OUTPUT"
+            echo "need_image=$([ "$has_image" = true ] && echo false || echo true)" >> "$GITHUB_OUTPUT"
+          else
+            if [ "$has_release" = true ]; then
+              echo "오류: 태그 v$ver 가 없는데 GitHub Release v$ver 가 이미 존재합니다."
+              exit 1
+            fi
+            echo "need_tag=true" >> "$GITHUB_OUTPUT"
+            echo "need_release=true" >> "$GITHUB_OUTPUT"
+            echo "need_image=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: klaw-tools 빌드
+        if: steps.v.outputs.need_tag == 'true' || steps.v.outputs.need_release == 'true'
+        run: cargo build --manifest-path rust/Cargo.toml --release -p klaw-tools
       - name: 릴리스 기준 다시 확인
-        if: steps.v.outputs.new == 'true'
+        if: steps.v.outputs.need_tag == 'true'
+        run: rust/target/release/klaw-tools release-check check --head HEAD
+      - name: 태그 생성과 푸시
+        if: steps.v.outputs.need_tag == 'true'
+        env:
+          VER: ${{ steps.v.outputs.version }}
         run: |
-          cargo build --manifest-path rust/Cargo.toml --release -p klaw-tools
-          rust/target/release/klaw-tools release-check check --head HEAD
-      - name: 태그와 GitHub Release
-        if: steps.v.outputs.new == 'true'
+          data=$(sed -n "s/^## \[$VER\] - .* · 데이터 \([0-9-]*\)$/\1/p" CHANGELOG.md)
+          test -n "$data" || { echo "CHANGELOG.md 에서 $VER 의 데이터 날짜를 찾지 못함"; exit 1; }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "v$VER" -m "v$VER · 데이터 $data"
+          git push origin "v$VER"
+      - name: GitHub Release 생성
+        if: steps.v.outputs.need_release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           VER: ${{ steps.v.outputs.version }}
         run: |
           rust/target/release/klaw-tools release-check notes "$VER" > notes.md
           data=$(sed -n "s/^## \[$VER\] - .* · 데이터 \([0-9-]*\)$/\1/p" CHANGELOG.md)
-          mkdir dist
+          test -n "$data" || { echo "CHANGELOG.md 에서 $VER 의 데이터 날짜를 찾지 못함"; exit 1; }
+          mkdir -p dist
           git archive --format=tar.gz --prefix="klaw-lean4-$VER/" -o "dist/klaw-lean4-$VER.tar.gz" HEAD
           cp "data/snapshots/$data.json" "dist/snapshot-$data.json"
-          (cd dist && sha256sum ./*.tar.gz ./*.json > SHA256SUMS)
+          has_files_asset=false
+          if [ -f "data/snapshots/snapshot-files-$data.jsonl.gz" ]; then
+            cp "data/snapshots/snapshot-files-$data.jsonl.gz" "dist/snapshot-files-$data.jsonl.gz"
+            has_files_asset=true
+          fi
+          (
+            cd dist
+            if [ "$has_files_asset" = true ]; then
+              sha256sum "./klaw-lean4-$VER.tar.gz" "./snapshot-$data.json" "./snapshot-files-$data.jsonl.gz" > SHA256SUMS
+            else
+              sha256sum "./klaw-lean4-$VER.tar.gz" "./snapshot-$data.json" > SHA256SUMS
+            fi
+          )
           {
             echo
             echo "### 설치 (리눅스)"
@@ -135,20 +211,24 @@ jobs:
             echo "### 법령 데이터"
             echo
             echo "릴리스에는 법령 원문이 없습니다. \`klaw-fetch\`로 직접 받고(law.go.kr Open API 인증키 필요),"
-            echo "\`snapshot-$data.json\`(과 파일별 목록 \`snapshot-files-$data.jsonl.gz\`)으로 같은 입력인지 확인합니다."
+            if [ "$has_files_asset" = true ]; then
+              echo "\`snapshot-$data.json\`과 파일별 목록 \`snapshot-files-$data.jsonl.gz\`로 같은 입력인지 확인합니다."
+            else
+              echo "\`snapshot-$data.json\`으로 같은 입력인지 확인합니다(파일별 목록 \`snapshot-files-$data.jsonl.gz\`가 별도 업로드된 경우 \`--files\` 옵션으로 함께 검증할 수 있습니다)."
+            fi
             echo
             echo '```bash'
             echo "bash scripts/fetch/fetch_all.sh --oc <인증키> snap/$data"
-            echo "rust/target/release/klaw-tools snapshot-manifest verify snap/$data snapshot-$data.json --files snapshot-files-$data.jsonl.gz"
+            if [ "$has_files_asset" = true ]; then
+              echo "rust/target/release/klaw-tools snapshot-manifest verify snap/$data snapshot-$data.json --files snapshot-files-$data.jsonl.gz"
+            else
+              echo "rust/target/release/klaw-tools snapshot-manifest verify snap/$data snapshot-$data.json"
+            fi
             echo '```'
           } >> notes.md
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "v$VER" -m "v$VER · 데이터 $data"
-          git push origin "v$VER"
           gh release create "v$VER" dist/* --title "v$VER · 데이터 $data" --notes-file notes.md --verify-tag
       - name: 컨테이너 이미지
-        if: steps.v.outputs.new == 'true'
+        if: steps.v.outputs.need_image == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           VER: ${{ steps.v.outputs.version }}

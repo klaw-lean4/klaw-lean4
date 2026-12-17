@@ -3,6 +3,21 @@
 새 기록은 맨 위에 씁니다. 형식: `- [장 id] 무엇을 왜 고쳤는지 (#이슈)`.
 Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
+## 2026-12-17
+
+- [읽기 전에·자주 묻는 질문·기여와 협업 규칙(한·영) / preface, faq, contributing] 해설서 검사·빌드가 `klaw-tools guide-check`·`guide-build` 로 옮겨진 뒤에도 남아 있던 삭제된 파이썬 스크립트(`scripts/guide_check.py`, `scripts/guide_build.py`, `scripts/mention_audit.py`) 안내를 실제 명령으로 바꿨습니다. 유지 절차를 그대로 따르면 첫 단계에서 막히던 곳입니다. (#712)
+- [preface, faq, contributing] Replaced references to the removed Python helper scripts (`scripts/guide_check.py`, `scripts/guide_build.py`, `scripts/mention_audit.py`) with the actual `klaw-tools guide-check`, `guide-build`, and `mention-audit` commands, so the maintenance procedure no longer stalls at step 1. (#712)
+
+- [기록만 / log only] `klaw-check` 부칙의 타법개정 조문 상태가 제목 없는 조문·새 부칙 머리에서 끝나고, 헌재 주문의 겹친 개정연혁 괄호와 항 번호 없는 조문의 호 단위 대상(`제2조 제1호`)을 제대로 다루게 고쳤습니다. 장 본문에 적힌 동작(타법개정 부칙 제외, 삭제된 항·호면 신호 없음)이 그대로 지켜지도록 만든 수정입니다. (#600)
+- [log only] Fixed `klaw-check` so the other-law amendment state in addenda ends at untitled articles and new addendum heads, and so Constitutional Court orders with nested amendment-history parentheses and item-level targets in unnumbered-paragraph articles (`Article 2 item 1`) are handled as documented. (#600)
+
+## 2026-12-16
+
+- [파이프라인·생성 Lean 코드(한·영) / pipeline, generated-lean] `klaw-emit`이 법령 키 MD5 상위 64비트 해시 기반 128버킷(`B000..B127`, `R000..R127`)과 2 MiB 바이트 상한 보조 분할(`_{part:02}`), 정밀 `Laws` 하위 모듈 `import`, 결정적 `lake-manifest.json` 기록을 수행하고, `klaw-build full`이 중량 본문 코퍼스별 샤드 상한(`eflaw_history` 10,000, `ttSpecialDecc`·`ordinbyl`·`nlrc`·`prec` 15,000)을 세분화하도록 갱신된 내용을 반영했습니다. (#549)
+- [pipeline, generated-lean] Documented `klaw-emit` 128 MD5-hash buckets (`B000..B127`, `R000..R127`) with 2 MiB auxiliary sub-module splitting (`_{part:02}`), exact `Laws` submodule imports, deterministic `lake-manifest.json` emission, and `klaw-build full` per-corpus shard caps (`eflaw_history` 10,000; `ttSpecialDecc`, `ordinbyl`, `nlrc`, `prec` 15,000). (#549)
+- [법 해석 원리·규범 충돌 검사·Lean 커널·생성 Lean 코드(한·영) / legal-reasoning, norm-checks, lean-kernel, generated-lean] `Theories/Specialis.lean`의 `subsumes`가 요건(`conds`)뿐 아니라 예외(`excs`) 부분집합 조건까지 검사하고 `special_case_applies` 및 `clash_without_priority`(`g.excs = []` 제약 제거)를 증명하도록 확장된 내용을 반영했습니다. (#499)
+- [legal-reasoning, norm-checks, lean-kernel, generated-lean] Documented that `Specialis.subsumes` now checks `excs` subset inclusion alongside `conds`, added `special_case_applies`, and generalized `clash_without_priority` without requiring `g.excs = []`. (#499)
+
 ## 2026-12-15
 
 - [파이프라인·규범 충돌 검사·Lean 커널·생성 코드·빠른 시작(한·영) / pipeline, norm checks, Lean kernel, generated Lean, quickstart] `klaw-build`의 `--cache-dir`·`--store`·`--gpu off|local|cuda|rocm|wgpu|remote|auto` 하이브리드 메모리 예산 스케줄러(호스트 스테이징 512 MiB 상한 및 `lake` 진입 전 명시 회수), 선형 Resolution 무모순 인증서(`ResolutionCert.lean`, 원자 64개 상한), `Refs` 정렬-병합 청크 묶음 정리 및 `T00..T63` 64-버킷 분할을 반영하고 관련 장들의 기준 커밋을 `fd5e02b54125`로 대조·갱신했습니다. (#388, #456)

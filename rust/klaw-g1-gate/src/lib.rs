@@ -555,6 +555,7 @@ pub fn run_pipeline_snapshot(
         out: &sem_work_root,
         style: Style::Orjson,
         chains: Some(&chains),
+        ord_deleg: None,
         knp: None,
         cache_dir: jy_cache.as_deref(),
         knp_sig: "none",

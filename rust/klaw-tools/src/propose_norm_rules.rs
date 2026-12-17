@@ -4,13 +4,14 @@
 //!   klaw-tools propose-norm-rules propose --build OUT/law --work DIR [--no-llm] [--limit N]
 //!   klaw-tools propose-norm-rules gate --build OUT/law --work DIR [--proposals FILE] [--min-gain 2] [--accept]
 
-use ksem_front::{analyze_item, analyze_text};
-use regex::Regex;
+use ksem_front::kterm::TermTable;
+use ksem_front::{
+    analyze_item, analyze_item_with_table, analyze_text, analyze_text_with_table, V,
+};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 const JOSA: &[&str] = &["을", "를"];
 
@@ -206,6 +207,26 @@ fn run_propose(build: &Path, work: &Path, min_noun: usize, limit: usize) -> i32 
     0
 }
 
+fn is_text_all_ok(out: &[V]) -> bool {
+    !out.is_empty() && out.iter().all(|v| matches!(v.get("ok"), Some(V::Bool(true))))
+}
+
+fn why_not_noun(noun: &str) -> Option<&'static str> {
+    let len = noun.chars().count();
+    if !(2..=15).contains(&len) || !noun.chars().all(|c| ('가'..='힣').contains(&c)) {
+        return Some("한글 2~15자 명사가 아님");
+    }
+    None
+}
+
+fn rec_parses_with_table(rec: &FailRec, table: &TermTable) -> bool {
+    if rec.unit == "item" || rec.unit == "mok" {
+        analyze_item_with_table(&rec.text, table).0
+    } else {
+        is_text_all_ok(&analyze_text_with_table(&rec.text, false, table))
+    }
+}
+
 fn run_gate(build: &Path, work: &Path, proposals_path: Option<&Path>, min_gain: usize) -> i32 {
     let pfile = proposals_path
         .map(PathBuf::from)
@@ -218,8 +239,7 @@ fn run_gate(build: &Path, work: &Path, proposals_path: Option<&Path>, min_gain: 
         Ok(f) => f,
         Err(e) => { eprintln!("[gate] {e}"); return 1; }
     };
-    static NEG_RX: OnceLock<Regex> = OnceLock::new();
-    let _neg = NEG_RX.get_or_init(|| Regex::new(r"없|아니|않|못|금지").unwrap());
+    let empty_table = TermTable::empty();
 
     let mut ok_cnt = 0usize;
     let mut total = 0usize;
@@ -232,9 +252,10 @@ fn run_gate(build: &Path, work: &Path, proposals_path: Option<&Path>, min_gain: 
         total += 1;
         let find = p.get("find").and_then(Value::as_str);
         let to = p.get("to").and_then(Value::as_str);
-        let mut why = match (find, to) {
-            (Some(f), Some(t)) => why_not_rule(f, t).map(str::to_string),
-            _ if p.get("noun").and_then(Value::as_str).is_some() => None,
+        let noun = p.get("noun").and_then(Value::as_str);
+        let mut why = match (find, to, noun) {
+            (Some(f), Some(t), _) => why_not_rule(f, t).map(str::to_string),
+            (None, None, Some(n)) => why_not_noun(n).map(str::to_string),
             _ => Some("규칙 형식 오류".into()),
         };
         let mut gain = 0usize;
@@ -245,12 +266,31 @@ fn run_gate(build: &Path, work: &Path, proposals_path: Option<&Path>, min_gain: 
                         continue;
                     }
                     let rewritten = rec.text.replace(f, t);
+                    if rewritten == rec.text {
+                        continue;
+                    }
                     let parsed_ok = if rec.unit == "item" || rec.unit == "mok" {
-                        analyze_item(&rewritten).0
+                        !analyze_item(&rec.text).0 && analyze_item(&rewritten).0
                     } else {
-                        !analyze_text(&rewritten, false).is_empty()
+                        !is_text_all_ok(&analyze_text(&rec.text, false))
+                            && is_text_all_ok(&analyze_text(&rewritten, false))
                     };
                     if parsed_ok {
+                        gain += rec.count;
+                    }
+                }
+                if gain < min_gain {
+                    why = Some(format!("새로 읽히는 문장이 {gain}개"));
+                }
+            } else if let Some(n) = noun {
+                let cand_table = TermTable::from_entries(vec![n.to_string()], vec![]);
+                for rec in &fails {
+                    if !rec.text.contains(n) {
+                        continue;
+                    }
+                    if !rec_parses_with_table(rec, &empty_table)
+                        && rec_parses_with_table(rec, &cand_table)
+                    {
                         gain += rec.count;
                     }
                 }
@@ -265,13 +305,21 @@ fn run_gate(build: &Path, work: &Path, proposals_path: Option<&Path>, min_gain: 
         }
         let rule_name = find
             .map(str::to_string)
-            .or_else(|| p.get("noun").and_then(Value::as_str).map(|n| format!("N:{n}")))
+            .or_else(|| noun.map(|n| format!("N:{n}")))
             .unwrap_or_default();
         out_lines.push(
             json!({"rule": rule_name, "to": to, "ok": accepted, "why": why, "gain": gain}).to_string(),
         );
     }
-    let _ = fs::write(work.join("verdict.jsonl"), out_lines.join("\n") + "\n");
+    let body = if out_lines.is_empty() {
+        String::new()
+    } else {
+        out_lines.join("\n") + "\n"
+    };
+    if let Err(e) = fs::write(work.join("verdict.jsonl"), body) {
+        eprintln!("[gate] verdict.jsonl 쓰기 실패: {e}");
+        return 1;
+    }
     println!("[gate] 안 {total}개, 받음 {ok_cnt}개");
     0
 }
@@ -326,5 +374,48 @@ mod tests {
         assert!(why_not_rule("할수 있다", "할 수 있다").is_none());
         assert!(why_not_rule("할수 있다", "할 수 없다").is_some());
         assert!(why_not_rule("같다", "같다").is_some());
+    }
+
+    #[test]
+    fn gate_measures_noun_gain_and_enforces_min_gain() {
+        let dir = std::env::temp_dir().join(format!("klaw-propose-gate-635-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let build = dir.join("build");
+        let work = dir.join("work");
+        fs::create_dir_all(build.join("sem")).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        fs::write(
+            work.join("failures.jsonl"),
+            concat!(
+                "{\"text\":\"적극 또는 소극의 요건\",\"count\":2,\"law\":\"000001\",\"art\":1000,\"unit\":\"item\"}\n",
+                "{\"text\":\"무관한 미파싱 문장\",\"count\":5,\"law\":\"000001\",\"art\":2000,\"unit\":\"para\"}\n"
+            ),
+        )
+        .unwrap();
+        let props = work.join("proposals.jsonl");
+        fs::write(
+            &props,
+            concat!(
+                "{\"noun\":\"없는명사\"}\n",
+                "{\"noun\":\"적극\"}\n"
+            ),
+        )
+        .unwrap();
+
+        let rc = run_gate(&build, &work, Some(&props), 2);
+        assert_eq!(rc, 0);
+        let lines: Vec<Value> = fs::read_to_string(work.join("verdict.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["rule"], "N:없는명사");
+        assert_eq!(lines[0]["ok"], false, "gain 0 명사안은 min_gain 2 에서 거부되어야 함");
+        assert_eq!(lines[0]["gain"], 0);
+        assert_eq!(lines[1]["rule"], "N:적극");
+        assert_eq!(lines[1]["ok"], true, "실제 2건 구제한 명사안은 채택되어야 함");
+        assert_eq!(lines[1]["gain"], 2);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

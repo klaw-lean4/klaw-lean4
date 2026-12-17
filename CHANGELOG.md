@@ -25,6 +25,7 @@
 - 법령 원문 수집기 `scripts/fetch/`와 스냅샷 목록 `scripts/snapshot_manifest.py`, `data/snapshots/`. 릴리스에는 원문 대신 목록이 들어감(#155).
 
 ### 바뀜
+- `lean/KLawC/Theories/Specialis.lean`의 `subsumes`가 요건(`conds`)뿐 아니라 예외(`excs`) 부분집합 조건까지 검사하고 `special_case_applies` 및 `clash_without_priority`(`g.excs = []` 제약 제거)를 증명하도록 확장(#499).
 - 규범 충돌 후보를 조문 쌍 단위로 묶어 보고(`conflict_groups.jsonl`).
 - 기여 규칙: 이슈 먼저, `dev/<카테고리>-<작업명>` 브랜치, 리뷰를 끝내는 조건, develop 자동 머지.
 

@@ -9,6 +9,7 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 use regex::Regex;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
@@ -228,6 +229,15 @@ fn iv_disj(i: (i64, Option<i64>), j: (i64, Option<i64>)) -> bool {
 
 fn scope_psub(s: &Scope, g: &Scope) -> bool {
     iv_sub(s.age, g.age) && g.atoms.iter().all(|x| s.atoms.contains(x))
+}
+
+/// Lean `KLawC.Hours.Scope.sub` 과 동일한 포함 판정: 적극 요건 + 제외 대상까지 모두 포함.
+fn scope_sub(s: &Scope, g: &Scope) -> bool {
+    scope_psub(s, g)
+        && g.ex_ages
+            .iter()
+            .all(|&e| s.ex_ages.contains(&e) || iv_disj(s.age, e))
+        && g.ex_atoms.iter().all(|x| s.ex_atoms.contains(x))
 }
 
 fn scope_disj(a: &Scope, b: &Scope) -> bool {
@@ -762,10 +772,127 @@ fn r_exp_ref() -> &'static Regex {
     R.get_or_init(|| rx(r"제(\d+)조(?:의(\d+))?(?:제(\d+)항)?|제(\d+)항"))
 }
 
-fn expiries(law: &Law, paths: &HashMap<String, String>) -> HashMap<(i64, i64), (String, String)> {
+fn xml_identity_score(bytes: &[u8], want_id: &str, want_name_norm: &str) -> u8 {
+    const ID_TAGS: &[&[u8]] = &[
+        "법령ID".as_bytes(),
+        "자치법규ID".as_bytes(),
+        "행정규칙ID".as_bytes(),
+        "법령일련번호".as_bytes(),
+        "자치법규일련번호".as_bytes(),
+        "행정규칙일련번호".as_bytes(),
+    ];
+    const NAME_TAGS: &[&[u8]] = &[
+        "법령명_한글".as_bytes(),
+        "법령명한글".as_bytes(),
+        "자치법규명".as_bytes(),
+        "행정규칙명".as_bytes(),
+        "법령명".as_bytes(),
+    ];
+    const STOP_TAGS: &[&[u8]] = &["조문".as_bytes(), "부칙".as_bytes()];
+
+    let mut reader = Reader::from_reader(bytes);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    let mut cur_kind: u8 = 0; // 1 = id, 2 = name
+    let mut xml_ids: Vec<String> = Vec::new();
+    let mut xml_names: Vec<String> = Vec::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let n = e.name();
+                if STOP_TAGS.contains(&n.as_ref()) {
+                    break;
+                } else if ID_TAGS.contains(&n.as_ref()) {
+                    cur_kind = 1;
+                } else if NAME_TAGS.contains(&n.as_ref()) {
+                    cur_kind = 2;
+                } else {
+                    cur_kind = 0;
+                }
+            }
+            Ok(Event::End(_)) => cur_kind = 0,
+            Ok(Event::Text(e)) if cur_kind != 0 => {
+                if let Ok(t) = e.unescape() {
+                    let s = t.trim();
+                    if !s.is_empty() {
+                        if cur_kind == 1 {
+                            xml_ids.push(s.to_string());
+                        } else {
+                            xml_names.push(norm(s));
+                        }
+                    }
+                }
+            }
+            Ok(Event::CData(e)) if cur_kind != 0 => {
+                if let Ok(t) = std::str::from_utf8(e.as_ref()) {
+                    let s = t.trim();
+                    if !s.is_empty() {
+                        if cur_kind == 1 {
+                            xml_ids.push(s.to_string());
+                        } else {
+                            xml_names.push(norm(s));
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    let id_ok = !want_id.is_empty()
+        && xml_ids.iter().any(|x| {
+            x == want_id
+                || want_id
+                    .strip_suffix(x.as_str())
+                    .map_or(false, |p| p.ends_with('_') || p.ends_with(':'))
+        });
+    let name_ok = !want_name_norm.is_empty() && xml_names.iter().any(|x| x == want_name_norm);
+    match (id_ok, name_ok) {
+        (true, true) => 3,
+        (true, false) => 2,
+        (false, true) => 1,
+        (false, false) => 0,
+    }
+}
+
+fn resolve_xml_bytes(law: &Law, paths: &HashMap<String, Vec<String>>) -> Option<Vec<u8>> {
+    let Some(cands) = paths.get(&law.file) else {
+        return fs::read(&law.file).ok();
+    };
+    if cands.is_empty() {
+        return fs::read(&law.file).ok();
+    }
+    if cands.len() == 1 {
+        return fs::read(&cands[0]).ok();
+    }
+    let want_sha = law.sha256.trim();
+    let want_id = law.id_str();
+    let want_name = norm(&law.name);
+    let mut best: Option<(u8, Vec<u8>)> = None;
+    for p in cands {
+        let Ok(bytes) = fs::read(p) else {
+            continue;
+        };
+        if !want_sha.is_empty() {
+            let digest = format!("{:x}", Sha256::digest(&bytes));
+            if digest.eq_ignore_ascii_case(want_sha) {
+                return Some(bytes);
+            }
+        }
+        let sc = xml_identity_score(&bytes, &want_id, &want_name);
+        if best.as_ref().map_or(true, |(prev_sc, _)| sc > *prev_sc) {
+            best = Some((sc, bytes));
+        }
+    }
+    best.map(|(_, b)| b)
+}
+
+fn expiries(law: &Law, paths: &HashMap<String, Vec<String>>) -> HashMap<(i64, i64), (String, String)> {
     let mut out = HashMap::new();
-    let path = paths.get(&law.file).map(|s| s.as_str()).unwrap_or(&law.file);
-    let Ok(bytes) = fs::read(path) else {
+    let Some(bytes) = resolve_xml_bytes(law, paths) else {
         return out;
     };
     let mut reader = Reader::from_reader(bytes.as_slice());
@@ -982,6 +1109,14 @@ fn level_of(kind: &str, name: &str) -> i64 {
     if r_code.is_match(kind) {
         return if kind == "C0001" { 5 } else { 6 };
     }
+    let kt = kind.trim();
+    if matches!(kt, "학칙" | "학교규정" | "학교규칙" | "규정" | "내규" | "세칙" | "요령")
+        || kt.starts_with("학교")
+        || kt.contains("공단")
+        || kt.contains("공공기관")
+    {
+        return 4;
+    }
     const LEVELS: &[(&str, i64)] = &[
         ("중앙선거관리위원회규칙", 3),
         ("헌법재판소규칙", 3),
@@ -1023,7 +1158,7 @@ fn level_of(kind: &str, name: &str) -> i64 {
     1
 }
 
-fn scan(laws: &[Law], date: &str, paths: &HashMap<String, String>) -> (Vec<Rec>, usize, Vec<FailRec>) {
+fn scan(laws: &[Law], date: &str, paths: &HashMap<String, Vec<String>>) -> (Vec<Rec>, usize, Vec<FailRec>) {
     let mut recs = Vec::new();
     let mut units_n = 0usize;
     let mut fails = Vec::new();
@@ -1104,10 +1239,17 @@ fn families(laws: &[Law], recs: &[Rec]) -> HashMap<String, String> {
     static R_QUOTE: OnceLock<Regex> = OnceLock::new();
     let r_quote = R_QUOTE.get_or_init(|| rx(r"「([^」]+)」"));
     let mut by_name: HashMap<String, String> = HashMap::new();
+    let mut by_name_non_ctx: HashSet<String> = HashSet::new();
     let mut parent: HashMap<String, String> = HashMap::new();
     for l in laws {
         let id = l.id_str();
-        by_name.insert(norm(&l.name), id.clone());
+        let k = norm(&l.name);
+        if !l.is_context() {
+            by_name_non_ctx.insert(k.clone());
+            by_name.insert(k, id.clone());
+        } else if !by_name_non_ctx.contains(&k) {
+            by_name.insert(k, id.clone());
+        }
         parent.insert(id.clone(), id);
     }
     fn find(parent: &mut HashMap<String, String>, mut x: String) -> String {
@@ -1459,7 +1601,7 @@ fn classify(
                     } else {
                         "open"
                     }
-                } else if scope_psub(c_scope, &a.scope) {
+                } else if scope_sub(c_scope, &a.scope) {
                     "specialis"
                 } else {
                     let has_anc = allows.iter().any(|x| {
@@ -1468,7 +1610,7 @@ fn classify(
                             && x.qty == a.qty
                             && x.chain.len() < a.chain.len()
                             && a.chain.starts_with(&x.chain)
-                            && scope_psub(c_scope, &x.scope)
+                            && scope_sub(c_scope, &x.scope)
                             && allow_limit(x).map_or(true, |xl| xl > cl)
                     });
                     if has_anc {
@@ -1679,7 +1821,11 @@ fn scope_lean(s: &Scope, atom_id: &BTreeMap<String, usize>) -> String {
 }
 
 fn emit(recs: &[Rec], allows: &[Allow], caps: &[usize], pairs: &[Pair], out: &Path) -> Result<Vec<String>, String> {
+    let hpath = out.join("lean").join("KLawC").join("HoursChecks.lean");
     if pairs.is_empty() {
+        if hpath.exists() {
+            let _ = fs::remove_file(&hpath);
+        }
         return Ok(vec![]);
     }
     let mut atom_set = BTreeSet::new();
@@ -1796,7 +1942,8 @@ fn emit(recs: &[Rec], allows: &[Allow], caps: &[usize], pairs: &[Pair], out: &Pa
             let h = p.hours.unwrap_or(0);
             lines.push(format!("theorem p{k}_clash : clashAt {a} {c} {wl} {h} = true := by decide"));
             if v == "specialis" {
-                lines.push(format!("theorem p{k}_psub : Scope.psub {c}.scope {a}.scope = true := by decide"));
+                lines.push(format!("theorem p{k}_sub : Scope.sub {c}.scope {a}.scope = true := by decide"));
+                lines.push(format!("theorem p{k}_psub : Scope.psub {c}.scope {a}.scope = true := psub_of_sub _ _ p{k}_sub"));
             }
             lines.push("".into());
         }
@@ -1807,10 +1954,10 @@ fn emit(recs: &[Rec], allows: &[Allow], caps: &[usize], pairs: &[Pair], out: &Pa
 }
 
 pub fn run(laws: &[Law], out: &Path, no_lean: bool, date: &str, files: &[String]) -> Result<J, String> {
-    let mut paths: HashMap<String, String> = HashMap::new();
+    let mut paths: HashMap<String, Vec<String>> = HashMap::new();
     for f in files {
         if let Some(bn) = Path::new(f).file_name().and_then(|s| s.to_str()) {
-            paths.insert(bn.to_string(), f.clone());
+            paths.entry(bn.to_string()).or_default().push(f.clone());
         }
     }
     let (recs, units_n, fails) = scan(laws, date, &paths);
@@ -1899,22 +2046,11 @@ pub fn main(args: &[String]) {
     }
     let laws_path = laws_path.expect("--laws 필요");
     let out = out.expect("--out 필요");
-    let raw = fs::read_to_string(&laws_path).unwrap_or_else(|e| {
-        eprintln!("--laws 읽기 실패: {e}");
+    std::fs::create_dir_all(&out).unwrap();
+    let laws = crate::law::read_laws_compact(&laws_path).unwrap_or_else(|e| {
+        eprintln!("{e}");
         std::process::exit(2);
     });
-    let mut laws = Vec::new();
-    for line in raw.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Some(l) = Law::from_line(line).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::exit(2);
-        }) {
-            laws.push(l);
-        }
-    }
     let mut files = Vec::new();
     if !files_list.is_empty() && Path::new(&files_list).exists() {
         if let Ok(s) = fs::read_to_string(&files_list) {
@@ -1931,5 +2067,111 @@ pub fn main(args: &[String]) {
             eprintln!("{e}");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn families_binds_decree_to_non_context_parent_despite_context_shadow() {
+        let act_raw = Law::from_line(
+            r#"{"id":"ACT_RAW","name":"근로시험법","kind":"법률","context":false,"articles":[]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        let dec_raw = Law::from_line(
+            r#"{"id":"DEC_RAW","name":"근로시험법 시행령","kind":"대통령령","context":false,"articles":[]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        let act_ctx = Law::from_line(
+            r#"{"id":"ACT_CTX","name":"근로시험법","kind":"법률","context":true,"articles":[]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        let fams = families(&[act_raw, dec_raw, act_ctx], &[]);
+        assert_eq!(fams.get("DEC_RAW"), fams.get("ACT_RAW"));
+        assert_ne!(fams.get("DEC_RAW"), fams.get("ACT_CTX"));
+    }
+
+    #[test]
+    fn run_disambiguates_duplicate_xml_basenames_across_directories_and_cleans_stale_lean() {
+        let dir = std::env::temp_dir().join(format!("klaw_khours_dup_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sub_a = dir.join("sub_a");
+        let sub_b = dir.join("sub_b");
+        let out = dir.join("out");
+        fs::create_dir_all(&sub_a).unwrap();
+        fs::create_dir_all(&sub_b).unwrap();
+        fs::create_dir_all(out.join("lean").join("KLawC")).unwrap();
+        let stale_lean = out.join("lean").join("KLawC").join("HoursChecks.lean");
+        fs::write(&stale_lean, "-- stale").unwrap();
+
+        let xml_a = r#"<?xml version="1.0" encoding="UTF-8"?>
+<법령>
+  <기본정보><법령ID>100001</법령ID><법령명_한글>근로기한법</법령명_한글><법종구분>법률</법종구분><시행일자>20200101</시행일자></기본정보>
+  <조문><조문단위><조문번호>2</조문번호><조문내용>제2조(근로시간) 1주 간의 근로시간은 휴게시간을 제외하고 40시간을 초과할 수 없다.</조문내용></조문단위></조문>
+  <부칙><부칙단위><부칙공포일>20190101</부칙공포일><부칙내용>제2조의 개정규정은 2020년 12월 31일까지 효력을 가진다.</부칙내용></부칙단위></부칙>
+</법령>"#;
+        let xml_b = r#"<?xml version="1.0" encoding="UTF-8"?>
+<법령>
+  <기본정보><법령ID>777777</법령ID><법령명_한글>무관한법</법령명_한글><법종구분>법률</법종구분><시행일자>20250101</시행일자></기본정보>
+  <조문><조문단위><조문번호>1</조문번호><조문내용>제1조(목적) 목적.</조문내용></조문단위></조문>
+</법령>"#;
+        let pa = sub_a.join("dup.xml");
+        let pb = sub_b.join("dup.xml");
+        fs::write(&pa, xml_a).unwrap();
+        fs::write(&pb, xml_b).unwrap();
+
+        let law_a = Law::from_line(
+            r#"{"id":"100001","name":"근로기한법","kind":"법률","file":"dup.xml","context":false,"articles":[{"code":2000,"text":"제2조(근로시간) 1주 간의 근로시간은 휴게시간을 제외하고 40시간을 초과할 수 없다.","paras":[]}]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        let law_b = Law::from_line(
+            r#"{"id":"777777","name":"무관한법","kind":"법률","file":"dup.xml","context":false,"articles":[{"code":1000,"text":"제1조(목적) 목적.","paras":[]}]}"#,
+        )
+        .unwrap()
+        .unwrap();
+
+        let files = vec![pa.to_string_lossy().into_owned(), pb.to_string_lossy().into_owned()];
+        run(&[law_a, law_b], &out, false, "20261209", &files).unwrap();
+        let hours_txt = fs::read_to_string(out.join("hours.jsonl")).unwrap();
+        assert!(
+            hours_txt.contains("\"expired\": \"20201231\""),
+            "동명 파일 충돌 시에도 대상 법령의 부칙 효력 기한(20201231)이 보존되어야 함: {hours_txt}"
+        );
+        assert!(!stale_lean.exists(), "짝이 0건일 때 기존 HoursChecks.lean 이 삭제되어야 함");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scope_sub_checks_excluded_ages_and_atoms() {
+        let g = Scope {
+            age: (0, None),
+            atoms: vec![],
+            ex_ages: vec![(0, Some(18))],
+            ex_atoms: vec!["임신".into()],
+        };
+        // 적극 요건은 같거나 좁아도 제외 조건을 지키지 않으면 `scope_sub` false
+        let s_missing_excl = Scope {
+            age: (15, None),
+            atoms: vec![],
+            ex_ages: vec![],
+            ex_atoms: vec![],
+        };
+        assert!(scope_psub(&s_missing_excl, &g));
+        assert!(!scope_sub(&s_missing_excl, &g));
+
+        // 18세 이상(0..18과 서로소)이고 임신 제외도 가지면 `scope_sub` true
+        let s_ok = Scope {
+            age: (18, None),
+            atoms: vec!["특수".into()],
+            ex_ages: vec![],
+            ex_atoms: vec!["임신".into()],
+        };
+        assert!(scope_sub(&s_ok, &g));
     }
 }

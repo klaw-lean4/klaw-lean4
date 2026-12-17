@@ -1,13 +1,18 @@
 //! klaw-ops 공용 유틸리티 (무의존성 순수 std Rust).
 //! env 설정 읽기, 최소 JSON 파서/직렬화, 시그널/flock 래퍼, Discord 알림(curl) 지원.
 
+pub mod actions;
+
 use std::collections::BTreeMap;
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const GREEN: u32 = 0x2EA043;
 pub const BLUE: u32 = 0x2F81F7;
@@ -15,6 +20,13 @@ pub const YELLOW: u32 = 0xD29922;
 pub const RED: u32 = 0xDA3633;
 pub const PURPLE: u32 = 0x8957E5;
 pub const GREY: u32 = 0x6E7781;
+
+const DISCORD_MAX_TITLE_CHARS: usize = 256;
+const DISCORD_MAX_DESC_CHARS: usize = 3500;
+const DISCORD_DEFAULT_TIMEOUT_MS: u64 = 25_000;
+const DISCORD_MAX_RESP_BYTES: usize = 4 * 1024 * 1024;
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub fn home_dir() -> PathBuf {
     env::var_os("HOME")
@@ -73,21 +85,88 @@ fn civil_from_days(z: i64) -> (i32, u32, u32) {
     (y as i32, m as u32, d as u32)
 }
 
-/// KEY=VAL 형식 설정 파일 파싱.
+fn strip_inline_env_comment(v: &str) -> String {
+    let bytes = v.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'#' && idx > 0 && bytes[idx - 1].is_ascii_whitespace() {
+            return v[..idx].trim_end().to_string();
+        }
+    }
+    v.to_string()
+}
+
+fn parse_env_value(raw_v: &str) -> String {
+    let v = raw_v.trim();
+    if v.len() >= 2 && (v.starts_with('"') || v.starts_with('\'')) {
+        let q = v.as_bytes()[0];
+        let bytes = v.as_bytes();
+        let mut idx = 1usize;
+        let mut close_idx = None;
+        while idx < bytes.len() {
+            if q == b'"' && bytes[idx] == b'\\' && idx + 1 < bytes.len() {
+                idx += 2;
+                continue;
+            }
+            if bytes[idx] == q {
+                close_idx = Some(idx);
+                break;
+            }
+            idx += 1;
+        }
+        if let Some(end) = close_idx {
+            let tail = v[end + 1..].trim();
+            if tail.is_empty() || tail.starts_with('#') {
+                let inner = &v[1..end];
+                if q == b'"' && inner.contains('\\') {
+                    let mut unescaped = String::with_capacity(inner.len());
+                    let mut chars = inner.chars();
+                    while let Some(c) = chars.next() {
+                        if c == '\\' {
+                            match chars.next() {
+                                Some('"') => unescaped.push('"'),
+                                Some('\\') => unescaped.push('\\'),
+                                Some(other) => {
+                                    unescaped.push('\\');
+                                    unescaped.push(other);
+                                }
+                                None => unescaped.push('\\'),
+                            }
+                        } else {
+                            unescaped.push(c);
+                        }
+                    }
+                    return unescaped;
+                }
+                return inner.to_string();
+            }
+        }
+    }
+    strip_inline_env_comment(v)
+}
+
+/// KEY=VAL 형식 설정 파일 파싱 (UTF-8 BOM, `export `, 짝 맞는 따옴표, 인라인 `#` 주석 처리, #702).
 pub fn read_env_file(path: &Path) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     let Ok(text) = fs::read_to_string(path) else {
         return out;
     };
-    for line in text.lines() {
-        let line = line.trim();
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    for raw_line in text.lines() {
+        let mut line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        if let Some(rest) = line.strip_prefix("export") {
+            if rest.starts_with(char::is_whitespace) {
+                line = rest.trim_start();
+            }
+        }
         if let Some((k, v)) = line.split_once('=') {
-            let k = k.trim().to_string();
-            let v = v.trim().trim_matches(|c| c == '\'' || c == '"').to_string();
-            out.insert(k, v);
+            let k = k.trim();
+            if k.is_empty() {
+                continue;
+            }
+            out.insert(k.to_string(), parse_env_value(v));
         }
     }
     out
@@ -106,13 +185,104 @@ pub fn run_cmd_stdout(prog: &str, args: &[&str]) -> String {
         .unwrap_or_default()
 }
 
-pub fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
-    if let Some(p) = path.parent() {
-        fs::create_dir_all(p)?;
+pub(crate) fn wait_child_with_timeout(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
     }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, content)?;
-    fs::rename(&tmp, path)
+}
+
+/// 고유 임시 파일(`create_new`), 심볼릭 링크 거부, 기존 권한 승계, `sync_all` 후 원자적 교체 (#702).
+pub fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(parent)?;
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "잘못된 대상 파일 경로"))?;
+
+    let existing_perms = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "심볼릭 링크 대상에는 write_atomic을 허용하지 않음",
+            ));
+        }
+        Ok(meta) if meta.is_file() => Some(meta.permissions()),
+        _ => None,
+    };
+
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+
+    let mut opened = None;
+    for _ in 0..8 {
+        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{fname}.tmp.{pid}.{seq}.{nanos}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                opened = Some((candidate, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp, mut file) = opened.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "임시 파일을 안전하게 생성하지 못함",
+        )
+    })?;
+
+    let write_res = (|| -> std::io::Result<()> {
+        if let Some(perms) = existing_perms {
+            file.set_permissions(perms)?;
+        }
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 /// SIGTERM / SIGINT 수신 플래그 (Linux).
@@ -206,7 +376,12 @@ impl JVal {
         self.as_f64().map(|n| n as i64)
     }
     pub fn as_u64(&self) -> Option<u64> {
-        self.as_f64().map(|n| if n < 0.0 { 0 } else { n as u64 })
+        let n = self.as_f64()?;
+        // 음수·소수·비유한·u64 범위 초과 숫자는 침묵 변환하지 않고 거부한다 (#702).
+        if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n >= 18446744073709551616.0 {
+            return None;
+        }
+        Some(n as u64)
     }
     pub fn as_bool(&self) -> Option<bool> {
         match self {
@@ -344,8 +519,31 @@ impl<'a> JsonParser<'a> {
                         let hex = std::str::from_utf8(self.bytes.get(self.pos..self.pos + 4)?).ok()?;
                         self.pos += 4;
                         let code = u32::from_str_radix(hex, 16).ok()?;
-                        if let Some(ch) = char::from_u32(code) {
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            // UTF-16 상위 서러게이트: 뒤따르는 \uDC00..\uDFFF 하위 서러게이트와 결합 (#540)
+                            if self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u") {
+                                if let Some(low_bytes) = self.bytes.get(self.pos + 2..self.pos + 6) {
+                                    if let Ok(low_hex) = std::str::from_utf8(low_bytes) {
+                                        if let Ok(low) = u32::from_str_radix(low_hex, 16) {
+                                            if (0xDC00..=0xDFFF).contains(&low) {
+                                                self.pos += 6;
+                                                let cp = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                                                if let Some(ch) = char::from_u32(cp) {
+                                                    out.push(ch);
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            out.push(char::REPLACEMENT_CHARACTER);
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            out.push(char::REPLACEMENT_CHARACTER);
+                        } else if let Some(ch) = char::from_u32(code) {
                             out.push(ch);
+                        } else {
+                            out.push(char::REPLACEMENT_CHARACTER);
                         }
                     }
                     _ => return None,
@@ -445,6 +643,27 @@ impl<'a> JsonParser<'a> {
     }
 }
 
+fn non_empty_trimmed(opt: Option<String>) -> Option<String> {
+    opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn curl_cfg_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Discord REST 호출 (봇 토큰 + 길드 ID: 환경변수 또는 ~/.config/klaw/discord.env).
 pub struct DiscordClient {
     pub token: String,
@@ -453,13 +672,11 @@ pub struct DiscordClient {
 
 impl DiscordClient {
     pub fn from_cfg(cfg: &BTreeMap<String, String>) -> Option<Self> {
-        let mut token = env::var("DISCORD_BOT_TOKEN")
-            .ok()
-            .or_else(|| cfg.get("DISCORD_BOT_TOKEN").cloned())
+        let mut token = non_empty_trimmed(env::var("DISCORD_BOT_TOKEN").ok())
+            .or_else(|| non_empty_trimmed(cfg.get("DISCORD_BOT_TOKEN").cloned()))
             .unwrap_or_default();
-        let mut guild = env::var("DISCORD_GUILD_ID")
-            .ok()
-            .or_else(|| cfg.get("DISCORD_GUILD_ID").cloned())
+        let mut guild = non_empty_trimmed(env::var("DISCORD_GUILD_ID").ok())
+            .or_else(|| non_empty_trimmed(cfg.get("DISCORD_GUILD_ID").cloned()))
             .unwrap_or_default();
         if token.is_empty() || guild.is_empty() {
             for p in [
@@ -469,13 +686,21 @@ impl DiscordClient {
             ] {
                 let m = read_env_file(&p);
                 if token.is_empty() {
-                    if let Some(t) = m.get("DISCORD_BOT_TOKEN").or_else(|| m.get("BOT_TOKEN")) {
-                        token = t.clone();
+                    if let Some(t) = non_empty_trimmed(
+                        m.get("DISCORD_BOT_TOKEN")
+                            .or_else(|| m.get("BOT_TOKEN"))
+                            .cloned(),
+                    ) {
+                        token = t;
                     }
                 }
                 if guild.is_empty() {
-                    if let Some(g) = m.get("DISCORD_GUILD_ID").or_else(|| m.get("GUILD")) {
-                        guild = g.clone();
+                    if let Some(g) = non_empty_trimmed(
+                        m.get("DISCORD_GUILD_ID")
+                            .or_else(|| m.get("GUILD"))
+                            .cloned(),
+                    ) {
+                        guild = g;
                     }
                 }
             }
@@ -488,15 +713,29 @@ impl DiscordClient {
 
     pub fn call(&self, method: &str, path: &str, body: Option<&str>) -> Result<JVal, String> {
         let url = format!("https://discord.com/api/v10{path}");
-        let mut cmd = Command::new("curl");
+        let curl_bin = non_empty_trimmed(env::var("KLAW_CURL_BIN").ok())
+            .unwrap_or_else(|| "curl".to_string());
+        let timeout_ms: u64 = env::var("KLAW_DISCORD_TIMEOUT_MS")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DISCORD_DEFAULT_TIMEOUT_MS);
+        let timeout = Duration::from_millis(timeout_ms);
+
+        // 인증 헤더는 프로세스 인자(ps/cmdline)에 노출하지 않고 `-K -` stdin 파이프로만 전달한다 (#702).
+        let mut cmd = Command::new(&curl_bin);
         cmd.args([
             "-sS",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "20",
             "-w",
             "\n%{http_code}",
             "-X",
             method,
-            "-H",
-            &format!("Authorization: Bot {}", self.token),
+            "-K",
+            "-",
             "-H",
             "Content-Type: application/json",
             "-H",
@@ -506,24 +745,88 @@ impl DiscordClient {
             cmd.args(["-d", b]);
         }
         cmd.arg(&url);
-        let out = cmd.output().map_err(|e| format!("curl 실행 실패: {e}"))?;
-        let text = String::from_utf8_lossy(&out.stdout);
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("curl 실행 실패: {e}"))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let cfg_line = format!(
+                "header = {}\n",
+                curl_cfg_escape(&format!("Authorization: Bot {}", self.token))
+            );
+            let _ = stdin.write_all(cfg_line.as_bytes());
+        }
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("curl stdout 파이프 생성 실패".to_string());
+        };
+        let stderr = child.stderr.take();
+
+        let (out_tx, out_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.take((DISCORD_MAX_RESP_BYTES + 1) as u64).read_to_end(&mut buf);
+            let _ = out_tx.send(buf);
+        });
+        let (err_tx, err_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(e) = stderr {
+                let _ = e.take(4096).read_to_end(&mut buf);
+            }
+            let _ = err_tx.send(buf);
+        });
+
+        let Some(st) = wait_child_with_timeout(&mut child, timeout) else {
+            return Err(format!("curl 시간 초과 ({timeout_ms}ms)"));
+        };
+        let out_bytes = out_rx
+            .recv_timeout(Duration::from_millis(200))
+            .map_err(|_| "curl 응답 읽기 시간 초과".to_string())?;
+        if out_bytes.len() > DISCORD_MAX_RESP_BYTES {
+            return Err("Discord 응답 크기 상한 초과".to_string());
+        }
+        let err_bytes = err_rx.recv_timeout(Duration::from_millis(100)).unwrap_or_default();
+        if !st.success() && out_bytes.is_empty() {
+            let err_snip: String = String::from_utf8_lossy(&err_bytes).trim().chars().take(200).collect();
+            return Err(format!("curl 종료 오류({st}): {err_snip}"));
+        }
+
+        let text = String::from_utf8_lossy(&out_bytes);
         let (resp, code_str) = text.rsplit_once('\n').unwrap_or((&text, "0"));
         let code: u16 = code_str.trim().parse().unwrap_or(0);
         if code >= 400 || code == 0 {
-            return Err(format!("HTTP {code}: {}", &resp[..resp.len().min(200)]));
+            let snip: String = resp.chars().take(200).collect();
+            return Err(format!("HTTP {code}: {snip}"));
         }
         if resp.trim().is_empty() {
             return Ok(JVal::Null);
         }
-        parse_json(resp).ok_or_else(|| format!("JSON 파싱 실패: {}", &resp[..resp.len().min(120)]))
+        parse_json(resp).ok_or_else(|| {
+            let snip: String = resp.chars().take(120).collect();
+            format!("JSON 파싱 실패: {snip}")
+        })
     }
 
     pub fn find_channel_id(&self, chan_name: &str) -> Result<String, String> {
-        if chan_name.chars().all(|c| c.is_ascii_digit()) && !chan_name.is_empty() {
+        let chan_name = chan_name.trim();
+        if chan_name.is_empty() {
+            return Err("채널 이름이 비어 있음".to_string());
+        }
+        if chan_name.chars().all(|c| c.is_ascii_digit()) {
             return Ok(chan_name.to_string());
         }
-        let chans = self.call("GET", &format!("/guilds/{}/channels", self.guild), None)?;
+        let guild = self.guild.trim();
+        if guild.is_empty() {
+            return Err(format!(
+                "DISCORD_GUILD_ID가 비어 있어 채널 '{chan_name}'을 조회할 수 없음"
+            ));
+        }
+        let chans = self.call("GET", &format!("/guilds/{guild}/channels"), None)?;
         if let Some(arr) = chans.as_arr() {
             for c in arr {
                 if c.get("type").and_then(JVal::as_i64) == Some(0)
@@ -540,11 +843,13 @@ impl DiscordClient {
 
     pub fn send_embed(&self, chan_name: &str, title: &str, color: u32, desc: &str) -> Result<(), String> {
         let cid = self.find_channel_id(chan_name)?;
+        let safe_title: String = title.chars().take(DISCORD_MAX_TITLE_CHARS).collect();
+        let safe_desc: String = desc.chars().take(DISCORD_MAX_DESC_CHARS).collect();
         let payload = format!(
             "{{\"embeds\":[{{\"title\":{},\"color\":{},\"description\":{}}}],\"allowed_mentions\":{{\"parse\":[]}}}}",
-            json_escape(title),
+            json_escape(&safe_title),
             color,
-            json_escape(&desc.chars().take(3500).collect::<String>())
+            json_escape(&safe_desc)
         );
         self.call("POST", &format!("/channels/{cid}/messages"), Some(&payload))?;
         Ok(())
@@ -563,5 +868,201 @@ pub fn notify_discord(cfg: &BTreeMap<String, String>, title: &str, color: u32, l
             eprintln!("klaw-ops: Discord 보고 실패: {e}");
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod lib_tests {
+    use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let p = env::temp_dir().join(format!("klaw-ops-lib-{tag}-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn test_read_env_file_bom_export_inline_comments_and_quotes_702() {
+        let dir = temp_test_dir("env");
+        let f = dir.join("sample.env");
+        fs::write(
+            &f,
+            "\u{feff}FIRST_KEY=first_val # 첫 줄 주석\n\
+             export EXPORTED_KEY=\"quoted # keep\" # 바깥 주석\n\
+             SINGLE_Q='single # keep' # 주석\n\
+             FRAGMENT=https://example.test/a#frag\n\
+             MISMATCH=\"abc'\n\
+             UNCLOSED=\"abc # comment\n",
+        )
+        .unwrap();
+        let m = read_env_file(&f);
+        assert_eq!(m.get("FIRST_KEY").map(String::as_str), Some("first_val"));
+        assert_eq!(m.get("EXPORTED_KEY").map(String::as_str), Some("quoted # keep"));
+        assert_eq!(m.get("SINGLE_Q").map(String::as_str), Some("single # keep"));
+        assert_eq!(
+            m.get("FRAGMENT").map(String::as_str),
+            Some("https://example.test/a#frag")
+        );
+        assert_eq!(m.get("MISMATCH").map(String::as_str), Some("\"abc'"));
+        assert_eq!(m.get("UNCLOSED").map(String::as_str), Some("\"abc"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_atomic_permissions_symlink_and_same_stem_702() {
+        let dir = temp_test_dir("atomic");
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, "untouched").unwrap();
+        // 기존 구현이 덮어쓰던 고정 `state.tmp` 심볼릭 링크를 미리 심어도 victim이 건드려지지 않는다.
+        symlink(&victim, dir.join("state.tmp")).unwrap();
+
+        let state_json = dir.join("state.json");
+        let state_txt = dir.join("state.txt");
+        fs::write(&state_json, "{\"v\":1}").unwrap();
+        fs::set_permissions(&state_json, fs::Permissions::from_mode(0o640)).unwrap();
+
+        write_atomic(&state_json, "{\"v\":2}").unwrap();
+        write_atomic(&state_txt, "plain").unwrap();
+
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+        assert_eq!(fs::read_to_string(&state_json).unwrap(), "{\"v\":2}");
+        assert_eq!(fs::read_to_string(&state_txt).unwrap(), "plain");
+        let mode = fs::metadata(&state_json).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+
+        // 대상 경로 자체가 심볼릭 링크면 거부한다.
+        let link_target = dir.join("link.json");
+        symlink(&victim, &link_target).unwrap();
+        assert!(write_atomic(&link_target, "bad").is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_as_u64_rejects_negative_fractional_and_overflow_702() {
+        assert_eq!(JVal::Num(0.0).as_u64(), Some(0));
+        assert_eq!(JVal::Num(49732576697.0).as_u64(), Some(49732576697));
+        assert_eq!(JVal::Num(-1.0).as_u64(), None);
+        assert_eq!(JVal::Num(-0.1).as_u64(), None);
+        assert_eq!(JVal::Num(12.5).as_u64(), None);
+        assert_eq!(JVal::Num(f64::NAN).as_u64(), None);
+        assert_eq!(JVal::Num(f64::INFINITY).as_u64(), None);
+        assert_eq!(JVal::Num(1e30).as_u64(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_discord_client_stdin_auth_timeout_title_cap_and_empty_env_702() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_test_dir("discord");
+        let home = dir.join("home");
+        let cfg_dir = home.join(".config/klaw");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(
+            cfg_dir.join("discord.env"),
+            "DISCORD_BOT_TOKEN=placeholder_tok_702\nDISCORD_GUILD_ID=\n",
+        )
+        .unwrap();
+
+        let prev_home = env::var_os("HOME");
+        let prev_tok = env::var_os("DISCORD_BOT_TOKEN");
+        let prev_guild = env::var_os("DISCORD_GUILD_ID");
+        let prev_curl = env::var_os("KLAW_CURL_BIN");
+        let prev_tmo = env::var_os("KLAW_DISCORD_TIMEOUT_MS");
+
+        env::set_var("HOME", &home);
+        // 빈 문자열 환경 변수는 설정 파일 폴백을 가로막지 않아야 한다.
+        env::set_var("DISCORD_BOT_TOKEN", "   ");
+        env::set_var("DISCORD_GUILD_ID", "");
+
+        let client = DiscordClient::from_cfg(&BTreeMap::new()).expect("fallback token");
+        assert_eq!(client.token, "placeholder_tok_702");
+        assert!(client.guild.is_empty());
+        // 빈 길드에서 비숫자 채널 이름은 HTTP 호출 전에 즉시 오류로 드러난다.
+        assert!(client.find_channel_id("builds").is_err());
+        assert_eq!(client.find_channel_id("1234567890").unwrap(), "1234567890");
+
+        // 가짜 curl 1: argv와 stdin을 기록하고 200 응답을 반환해 argv 토큰 미노출·제목 256자 제한을 검증한다.
+        let argv_log = dir.join("argv.txt");
+        let stdin_log = dir.join("stdin.txt");
+        let fake_ok = dir.join("fake-curl-ok.sh");
+        fs::write(
+            &fake_ok,
+            format!(
+                "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > '{}'\ncat > '{}'\nprintf '{{\"id\":\"99\"}}\\n200'\n",
+                argv_log.display(),
+                stdin_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_ok, fs::Permissions::from_mode(0o755)).unwrap();
+
+        env::set_var("KLAW_CURL_BIN", &fake_ok);
+        env::set_var("KLAW_DISCORD_TIMEOUT_MS", "2000");
+        let long_title = "가".repeat(300);
+        client
+            .send_embed("1234567890", &long_title, BLUE, "본문")
+            .expect("send_embed ok");
+        let argv_dump = fs::read_to_string(&argv_log).unwrap();
+        let stdin_dump = fs::read_to_string(&stdin_log).unwrap();
+        assert!(
+            !argv_dump.contains("placeholder_tok_702"),
+            "토큰이 프로세스 인자에 노출되면 안 됨: {argv_dump}"
+        );
+        assert!(stdin_dump.contains("Authorization: Bot placeholder_tok_702"));
+        let sent_json_line = argv_dump
+            .lines()
+            .find(|l| l.starts_with("{\"embeds\":"))
+            .expect("payload arg");
+        let parsed = parse_json(sent_json_line).expect("valid payload json");
+        let got_title = parsed
+            .get("embeds")
+            .and_then(JVal::as_arr)
+            .and_then(|a| a.first())
+            .and_then(|e| e.get("title"))
+            .and_then(JVal::as_str)
+            .unwrap();
+        assert_eq!(got_title.chars().count(), 256);
+
+        // 가짜 curl 2: 손자 프로세스가 파이프를 물고 멈춰도 시간 상한 안에 반환해야 한다.
+        let fake_hang = dir.join("fake-curl-hang.sh");
+        fs::write(&fake_hang, "#!/usr/bin/env bash\n(sleep 30) &\nsleep 30\n").unwrap();
+        fs::set_permissions(&fake_hang, fs::Permissions::from_mode(0o755)).unwrap();
+        env::set_var("KLAW_CURL_BIN", &fake_hang);
+        env::set_var("KLAW_DISCORD_TIMEOUT_MS", "150");
+        let t0 = Instant::now();
+        let err = client.call("GET", "/users/@me", None).unwrap_err();
+        assert!(err.contains("시간 초과"), "err={err}");
+        assert!(t0.elapsed() < Duration::from_secs(3));
+
+        match prev_home {
+            Some(v) => env::set_var("HOME", v),
+            None => env::remove_var("HOME"),
+        }
+        match prev_tok {
+            Some(v) => env::set_var("DISCORD_BOT_TOKEN", v),
+            None => env::remove_var("DISCORD_BOT_TOKEN"),
+        }
+        match prev_guild {
+            Some(v) => env::set_var("DISCORD_GUILD_ID", v),
+            None => env::remove_var("DISCORD_GUILD_ID"),
+        }
+        match prev_curl {
+            Some(v) => env::set_var("KLAW_CURL_BIN", v),
+            None => env::remove_var("KLAW_CURL_BIN"),
+        }
+        match prev_tmo {
+            Some(v) => env::set_var("KLAW_DISCORD_TIMEOUT_MS", v),
+            None => env::remove_var("KLAW_DISCORD_TIMEOUT_MS"),
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

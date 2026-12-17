@@ -4,11 +4,11 @@
 //!     [--date YYYYMMDD] [--detc DIR,DIR --snapshot YYYYMMDD] [--cache-dir DIR] --faults-out F [--refs-out F]
 //!     [--ok-out F] [--stats-out F] [--jobs N]
 
-use klaw_check::py::{digits_only, dumps, Code};
+use klaw_check::py::{dumps, Code};
 use klaw_check::serde_json::{self, Map, Value};
 use klaw_check::{
-    compact_law, detc_bytes_tracked, detc_file, glob_xml, jun_nodes, CachedLaw, Checker,
-    DetcWitness, Law, LawIn, Node, Wrapped,
+    compact_law, detc_bytes_tracked, detc_file, glob_xml, jun_nodes, parse_basis_date, CachedLaw,
+    Checker, DetcWitness, Law, LawIn, Node, Wrapped,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -251,7 +251,7 @@ fn main() {
 /// 11개 결함 출력 섹션 순서와 `deleg_fault` 시행령 역 1-hop(`received`), `junyong_idx` 순환 검사를
 /// 클린 실행과 **바이트 단위 0-Diff**로 유지한다 (`#388` Part 3 비국소 계약 3).
 pub fn run_check(a: &Args) -> CheckCacheStats {
-    let date = digits_only(&a.date);
+    let date = parse_basis_date(&a.date).unwrap_or_else(|e| die(e));
     let want_amend = !a.detc.is_empty();
     let mut cstats = CheckCacheStats::default();
 
@@ -304,7 +304,11 @@ pub fn run_check(a: &Args) -> CheckCacheStats {
                     return Ok((built, false, to_store));
                 }
                 let law: Option<LawIn> = if wrapped {
-                    serde_json::from_str::<Wrapped>(line).map_err(|e| e.to_string())?.law
+                    let w: Wrapped = serde_json::from_str(line).map_err(|e| e.to_string())?;
+                    if let Some(err_msg) = w.err_message() {
+                        return Err(format!("wrapped law error: {err_msg}"));
+                    }
+                    w.law
                 } else {
                     Some(serde_json::from_str::<LawIn>(line).map_err(|e| e.to_string())?)
                 };
@@ -330,8 +334,8 @@ pub fn run_check(a: &Args) -> CheckCacheStats {
             }
         }
     });
-    let nlaws = laws.len();
     let ck = Checker::new(laws, date);
+    let nlaws = ck.laws.len();
     let mut fo = create(&a.faults_out);
     let mut nfaults = 0usize;
 

@@ -4,8 +4,8 @@ order: 91
 lang: en
 title: Frequently Asked Questions
 summary: Answers to common questions on the runtime LLM ban, '0 Grade B contradictions', relationship to courts/lawyers, missing raw XMLs, grades, dual linkers, truncation, and contributing.
-updated: 2026-12-11
-basis_commit: 7aac3d8c4378
+updated: 2026-12-17
+basis_commit: c47dca262372
 sources:
   - README.md
   - docs/RIGOR.md
@@ -55,4 +55,4 @@ Yes. Reviewing `review`-labeled GitHub issues against `law.go.kr`, reporting fal
 
 ### Q9. How is this guide kept in sync with the code?
 
-`python3 scripts/guide_check.py --affected` compares changed source files since the requested base (default `origin/develop`) with each chapter's `sources` list. Separately, the normal check warns when a source changed after a chapter's `basis_commit`. After updating both language versions, use `--write` to regenerate the index/TOC and rebuild the PDFs. The normal check fails only for format/pair/index errors; `--check-pdf` verifies source hashes, while `--strict` also fails on freshness warnings (`docs/guide/MAINTAINING.md`).
+`rust/target/release/klaw-tools guide-check --affected` compares changed source files since the requested base (default `origin/develop`) with each chapter's `sources` list. Separately, the normal check warns when a source changed after a chapter's `basis_commit`. After updating both language versions, use `--write` to regenerate the index/TOC and rebuild the PDFs. The normal check fails only for format/pair/index errors; `--check-pdf` verifies source hashes, while `--strict` also fails on freshness warnings (`docs/guide/MAINTAINING.md`).

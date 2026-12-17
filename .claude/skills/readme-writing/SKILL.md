@@ -47,5 +47,5 @@ README는 저장소를 처음 연 사람이 30초 안에 "무엇을, 얼마나, 
 - [ ] `AUTO_CORPUS_REPORT`·`AUTO_BUILD_DATE` 표지와 그 안을 손으로 고치지 않았다(자동 빌드가 덮어씀).
 - [ ] 한국어판과 영어판의 절과 숫자가 같다.
 - [ ] 로컬 경로, 서버 주소, 사용자 이름이 없다.
-- [ ] `python3 scripts/guide_check.py --affected`로 해설서 영향 여부를 확인했다.
+- [ ] `rust/target/release/klaw-tools guide-check --affected`로 해설서 영향 여부를 확인했다.
 - [ ] 바뀐 링크가 모두 열린다.

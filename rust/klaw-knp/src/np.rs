@@ -128,6 +128,70 @@ fn py_strip(s: &str) -> &str {
     s.trim_matches(is_space)
 }
 
+fn is_ref_word_char(c: char) -> bool {
+    c.is_alphanumeric()
+        || ('가'..='힣').contains(&c)
+        || ('\u{3130}'..='\u{318F}').contains(&c)
+        || ('\u{3400}'..='\u{9FFF}').contains(&c)
+}
+
+fn has_valid_gak_left_boundary(cs: &[char], i: usize) -> bool {
+    if i == 0 || !is_ref_word_char(cs[i - 1]) {
+        return true;
+    }
+    // `제1항각호`, `제2조의3각호` 처럼 조·항 단위 인용 바로 뒤에 공백 없이 붙은 경우만 허용한다.
+    let prev = cs[i - 1];
+    if !matches!(prev, '조' | '항') && !is_decimal(prev) {
+        return false;
+    }
+    let mut p = i - 1;
+    if is_decimal(cs[p]) {
+        while p > 0 && is_decimal(cs[p - 1]) {
+            p -= 1;
+        }
+        if p >= 2 && cs[p - 1] == '의' && cs[p - 2] == '조' {
+            p -= 2;
+        } else {
+            return false;
+        }
+    } else if matches!(cs[p], '조' | '항') {
+        if p == 0 {
+            return false;
+        }
+        p -= 1;
+        if !is_decimal(cs[p]) {
+            return false;
+        }
+    }
+    while p > 0 && is_decimal(cs[p - 1]) {
+        p -= 1;
+    }
+    p > 0 && cs[p - 1] == '제'
+}
+
+fn has_valid_gak_right_boundary(cs: &[char], e: usize) -> bool {
+    let n = cs.len();
+    if e >= n || !is_ref_word_char(cs[e]) {
+        return true;
+    }
+    const JOSAS: &[&str] = &[
+        "에서부터", "으로부터", "에서는", "에서도", "에서만", "에게는", "에게는", "으로만",
+        "에서의", "으로의", "로부터", "에서", "에게", "에도", "에는", "에만", "으로", "로서",
+        "로써", "부터", "까지", "마다", "별로", "이나", "의", "에", "로", "와", "과", "은",
+        "는", "이", "가", "을", "를", "도", "만", "별", "나",
+    ];
+    let tail: String = cs[e..n.min(e + 6)].iter().collect();
+    for josa in JOSAS {
+        if tail.starts_with(josa) {
+            let jlen = josa.chars().count();
+            if e + jlen >= n || !is_ref_word_char(cs[e + jlen]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// REF_RX = ⟦R\d+⟧|다음\s*각\s*(?:호|목)|각\s*(?:호|목) 의 한 자리 맞춤 (가장 왼쪽, 먼저 적힌 갈래 우선).
 /// cs 는 문자 배열, i 에서 시작하는 맞춤의 끝(문자 위치)을 돌려준다.
 fn ref_match_at(cs: &[char], i: usize) -> Option<usize> {
@@ -142,6 +206,9 @@ fn ref_match_at(cs: &[char], i: usize) -> Option<usize> {
             return Some(j + 1);
         }
     }
+    if !has_valid_gak_left_boundary(cs, i) {
+        return None;
+    }
     let skip_ws = |mut j: usize| {
         while j < n && is_space(cs[j]) {
             j += 1;
@@ -152,7 +219,7 @@ fn ref_match_at(cs: &[char], i: usize) -> Option<usize> {
         // 각\s*(?:호|목)
         if j < n && cs[j] == '각' {
             let k = skip_ws(j + 1);
-            if k < n && (cs[k] == '호' || cs[k] == '목') {
+            if k < n && (cs[k] == '호' || cs[k] == '목') && has_valid_gak_right_boundary(cs, k + 1) {
                 return Some(k + 1);
             }
         }
@@ -674,10 +741,13 @@ impl Res {
 
     pub fn from_json(v: &serde_json::Value) -> Option<Res> {
         let ok = v.get("ok")?.as_bool()?;
-        let why = match v.get("why").and_then(|x| x.as_str()) {
-            Some("morph") => Some("morph"),
-            Some("grammar") => Some("grammar"),
-            _ => None,
+        let why = match v.get("why") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(x) => match x.as_str()? {
+                "morph" => Some("morph"),
+                "grammar" => Some("grammar"),
+                _ => return None,
+            },
         };
         let readings_a = v.get("readings")?.as_array()?;
         let mut readings = Vec::with_capacity(readings_a.len());
@@ -685,17 +755,34 @@ impl Res {
             readings.push(Ir::from_json(x)?);
         }
         let heads_a = v.get("heads")?.as_array()?;
-        let mut heads = Vec::with_capacity(heads_a.len());
+        let mut heads_out = Vec::with_capacity(heads_a.len());
         for h in heads_a {
             let ha = h.as_array()?;
             let mut row = Vec::with_capacity(ha.len());
             for s in ha {
-                row.push(s.as_str()?.to_string());
+                let hs = s.as_str()?;
+                if hs.is_empty() {
+                    return None;
+                }
+                row.push(hs.to_string());
             }
-            heads.push(row);
+            heads_out.push(row);
         }
         let truncated = v.get("truncated")?.as_bool()?;
-        Some(Res { ok, why, readings, heads, truncated })
+        if ok {
+            if why.is_some() || readings.is_empty() || heads_out.len() != readings.len() {
+                return None;
+            }
+            for (r, h) in readings.iter().zip(&heads_out) {
+                let expected = heads(r);
+                if expected.is_empty() || *h != expected {
+                    return None;
+                }
+            }
+        } else if why.is_none() || !readings.is_empty() || !heads_out.is_empty() || truncated {
+            return None;
+        }
+        Some(Res { ok, why, readings, heads: heads_out, truncated })
     }
 }
 

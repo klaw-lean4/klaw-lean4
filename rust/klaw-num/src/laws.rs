@@ -89,14 +89,30 @@ fn arr(v: Option<&Value>) -> &[Value] {
     }
 }
 
+fn para_array_has_text(ps: &[Value]) -> bool {
+    ps.iter().any(|p| {
+        p.get("text").and_then(|x| x.as_str()).is_some_and(|s| !s.is_empty())
+            || arr(p.get("items")).iter().any(|it| {
+                it.get("text").and_then(|x| x.as_str()).is_some_and(|s| !s.is_empty())
+                    || arr(it.get("subs"))
+                        .iter()
+                        .any(|s| s.get("text").and_then(|x| x.as_str()).is_some_and(|t| !t.is_empty()))
+            })
+    })
+}
+
 impl Law {
     pub fn from_value(v: &Value) -> Law {
         let id = match v.get("id") {
             Some(Value::String(s)) => s.clone(),
             other => panic!("id 가 문자열이 아니다: {:?}", other),
         };
+        let context = truthy(v.get("context"));
         let mut articles = Vec::new();
+        let mut codes_sorted = Vec::new();
         for a in arr(v.get("articles")) {
+            let code = i_of(a.get("code"), "조 번호");
+            codes_sorted.push(code);
             let fine_text = match a.get("fine_text") {
                 Some(Value::Object(ft)) if !ft.is_empty() => {
                     let all = s_of(ft.get("all"));
@@ -111,7 +127,28 @@ impl Law {
                 }
                 _ => None,
             };
-            let paras = arr(a.get("paras"))
+            let text = match a.get("text") {
+                Some(Value::String(s)) => Some(s.clone()),
+                _ => None,
+            };
+            let deleted = truthy(a.get("deleted"));
+            let raw_paras = arr(a.get("paras"));
+            // 문맥 골격(`context: true`)에서 조·항·호·목 본문이 모두 비어 있으면
+            // `codes_sorted` 와 `fine_text` 만 보존하고 빈 `Para`/`Item` 트리는 적재하지 않는다 (#576).
+            if context && text.as_deref().unwrap_or("").is_empty() && !para_array_has_text(raw_paras) {
+                if fine_text.is_some() {
+                    articles.push(Article {
+                        code,
+                        title: String::new(),
+                        text: Some(String::new()),
+                        deleted,
+                        paras: Vec::new(),
+                        fine_text,
+                    });
+                }
+                continue;
+            }
+            let paras = raw_paras
                 .iter()
                 .map(|p| Para {
                     no: i_of(p.get("no"), "항 번호"),
@@ -128,27 +165,28 @@ impl Law {
                 })
                 .collect();
             articles.push(Article {
-                code: i_of(a.get("code"), "조 번호"),
+                code,
                 title: s_of(a.get("title")),
-                text: match a.get("text") {
-                    Some(Value::String(s)) => Some(s.clone()),
-                    _ => None,
-                },
-                deleted: truthy(a.get("deleted")),
+                text,
+                deleted,
                 paras,
                 fine_text,
             });
         }
-        let annexes = arr(v.get("annexes"))
-            .iter()
-            .map(|x| Annex {
-                kind: i_of(x.get("kind"), "별표 구분"),
-                code: i_of(x.get("code"), "별표 번호"),
-                title: s_of(x.get("title")),
-                text: s_of(x.get("text")),
-            })
-            .collect();
-        let mut codes_sorted: Vec<i64> = articles.iter().map(|a: &Article| a.code).collect();
+        // `kcap` 은 별표를 읽지 않고 `kfine::law_fines` 는 `l.context` 이면 즉시 반환하므로 문맥 법령의 빈 별표는 생략한다 (#576).
+        let annexes = if context {
+            Vec::new()
+        } else {
+            arr(v.get("annexes"))
+                .iter()
+                .map(|x| Annex {
+                    kind: i_of(x.get("kind"), "별표 구분"),
+                    code: i_of(x.get("code"), "별표 번호"),
+                    title: s_of(x.get("title")),
+                    text: s_of(x.get("text")),
+                })
+                .collect()
+        };
         codes_sorted.sort();
         codes_sorted.dedup();
         Law {
@@ -158,7 +196,7 @@ impl Law {
                 Some(Value::String(s)) => Some(s.clone()),
                 _ => None,
             },
-            context: truthy(v.get("context")),
+            context,
             articles,
             annexes,
             codes_sorted,
@@ -214,8 +252,16 @@ re!(kind_code, r"C\d{4}");
 /// ksemcheck.level_of
 pub fn level_of(kind: Option<&str>, name: &str) -> i64 {
     let k = kind.unwrap_or("");
-    if kind_code().is_full(k) {
-        return if k == "C0001" { 5 } else { 6 };
+    let kt = k.trim();
+    if kind_code().is_full(kt) {
+        return if kt == "C0001" { 5 } else { 6 };
+    }
+    if matches!(kt, "학칙" | "학교규정" | "학교규칙" | "규정" | "내규" | "세칙" | "요령")
+        || kt.starts_with("학교")
+        || kt.contains("공단")
+        || kt.contains("공공기관")
+    {
+        return 4;
     }
     if let Some(kind) = kind {
         if let Some((_, v)) = LEVEL.iter().find(|(n, _)| *n == kind) {
@@ -243,3 +289,32 @@ pub fn level_of(kind: Option<&str>, name: &str) -> i64 {
 }
 
 pub fn _unused(_: &Re) {}
+
+#[cfg(test)]
+mod level_tests {
+    use super::level_of;
+
+    #[test]
+    fn school_and_public_rules_map_to_level_4() {
+        assert_eq!(level_of(Some("학교규정"), "학칙"), 4);
+        assert_eq!(level_of(Some("학교규칙"), "대학원 시행규칙"), 4);
+        assert_eq!(level_of(Some("공단규정"), "인사규정"), 4);
+        assert_eq!(level_of(Some("법률"), "민법"), 1);
+    }
+
+    #[test]
+    fn context_law_prunes_empty_paras_while_preserving_codes_and_fine_text() {
+        let raw: serde_json::Value = serde_json::from_str(
+            r#"{"id":"CTX1","name":"문맥시험법","kind":"법률","context":true,"annexes":[{"kind":1,"code":1000,"title":"","text":""}],"articles":[{"code":1000,"title":"목적","text":"","deleted":false,"paras":[{"no":1,"text":"","deleted":false,"items":[{"no":1000,"text":"","subs":[{"no":1,"text":""}]}]}]},{"code":20000,"title":"과태료","text":"","deleted":false,"paras":[{"no":1,"text":"","deleted":false,"items":[]}],"fine_text":{"all":"1천만원 이하의 과태료를 부과한다.","paras":[[1,"1천만원 이하의 과태료를 부과한다."]]}}]}"#,
+        )
+        .unwrap();
+        let law = super::Law::from_value(&raw);
+        assert!(law.context);
+        assert_eq!(law.codes_sorted, vec![1000, 20000]);
+        assert!(law.annexes.is_empty());
+        assert_eq!(law.articles.len(), 1);
+        assert_eq!(law.articles[0].code, 20000);
+        assert!(law.articles[0].paras.is_empty());
+        assert!(law.articles[0].fine_text.is_some());
+    }
+}

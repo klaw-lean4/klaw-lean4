@@ -3,8 +3,8 @@
   "chapters": [
     {
       "basis_commit": {
-        "en": "949dafa07aee",
-        "ko": "949dafa07aee"
+        "en": "c47dca262372",
+        "ko": "c47dca262372"
       },
       "files": {
         "en": "docs/guide/en/00-preface.md",
@@ -37,8 +37,8 @@
         "ko": "읽기 전에"
       },
       "updated": {
-        "en": "2026-12-10",
-        "ko": "2026-12-10"
+        "en": "2026-12-17",
+        "ko": "2026-12-17"
       }
     },
     {
@@ -188,8 +188,8 @@
     },
     {
       "basis_commit": {
-        "en": "fd5e02b54125",
-        "ko": "fd5e02b54125"
+        "en": "04dfd237a62a",
+        "ko": "04dfd237a62a"
       },
       "files": {
         "en": "docs/guide/en/04-legal-reasoning.md",
@@ -239,8 +239,8 @@
         "ko": "법 해석 원칙을 수학으로 옮기기"
       },
       "updated": {
-        "en": "2026-12-15",
-        "ko": "2026-12-15"
+        "en": "2026-12-16",
+        "ko": "2026-12-16"
       }
     },
     {
@@ -299,8 +299,8 @@
     },
     {
       "basis_commit": {
-        "en": "fd5e02b54125",
-        "ko": "fd5e02b54125"
+        "en": "55930bd8ac31",
+        "ko": "55930bd8ac31"
       },
       "files": {
         "en": "docs/guide/en/06-pipeline.md",
@@ -329,6 +329,7 @@
         "rust/klaw-build/README.md",
         "rust/klaw-build/src/conv.rs",
         "rust/klaw-build/src/main.rs",
+        "rust/klaw-emit/src/lib.rs",
         "rust/klaw-norm/src/main.rs",
         "rust/klaw-sem/src/main.rs",
         "rust/klaw-tables/src/kdeleg.rs",
@@ -343,8 +344,8 @@
         "ko": "파이프라인 한 바퀴"
       },
       "updated": {
-        "en": "2026-12-15",
-        "ko": "2026-12-15"
+        "en": "2026-12-16",
+        "ko": "2026-12-16"
       }
     },
     {
@@ -458,8 +459,8 @@
     },
     {
       "basis_commit": {
-        "en": "fd5e02b54125",
-        "ko": "fd5e02b54125"
+        "en": "04dfd237a62a",
+        "ko": "04dfd237a62a"
       },
       "files": {
         "en": "docs/guide/en/09-norm-checks.md",
@@ -506,8 +507,8 @@
         "ko": "규범 충돌 검사와 해소"
       },
       "updated": {
-        "en": "2026-12-15",
-        "ko": "2026-12-15"
+        "en": "2026-12-16",
+        "ko": "2026-12-16"
       }
     },
     {
@@ -571,8 +572,8 @@
     },
     {
       "basis_commit": {
-        "en": "fd5e02b54125",
-        "ko": "fd5e02b54125"
+        "en": "04dfd237a62a",
+        "ko": "04dfd237a62a"
       },
       "files": {
         "en": "docs/guide/en/11-lean-kernel.md",
@@ -633,14 +634,14 @@
         "ko": "Lean 커널 정리 해설"
       },
       "updated": {
-        "en": "2026-12-15",
-        "ko": "2026-12-15"
+        "en": "2026-12-16",
+        "ko": "2026-12-16"
       }
     },
     {
       "basis_commit": {
-        "en": "fd5e02b54125",
-        "ko": "fd5e02b54125"
+        "en": "55930bd8ac31",
+        "ko": "55930bd8ac31"
       },
       "files": {
         "en": "docs/guide/en/12-generated-lean.md",
@@ -669,13 +670,14 @@
       "sources": [
         "lean/KLawC/AuditCmd.lean",
         "rust/klaw-build/src/main.rs",
+        "rust/klaw-emit/src/lib.rs",
         "rust/klaw-norm/src/main.rs",
         "rust/klaw-num/src/kcap.rs",
         "rust/klaw-tables/src/ktax.rs",
         "tests/samples/sample_checks/README.md"
       ],
       "summary": {
-        "en": "Layout of the generated <out>/lean/KLawC/ project—24 Laws buckets, 12 Refs buckets, Checks prefixes, Brackets, Caps, 400-module Shards with #audit_axioms, and check_symbols.json.",
+        "en": "Layout of the generated <out>/lean/KLawC/ project—128 hash-partitioned Laws and Refs buckets with 2 MiB sub-splits, lake-manifest.json, Checks prefixes, Brackets, Caps, 400-module Shards with #audit_axioms, and check_symbols.json.",
         "ko": "klaw가 출력 디렉터리에 만드는 Lean 프로젝트(<out>/lean/KLawC/)의 폴더 구조, 버킷과 샤드, Checks 접두어, check_symbols.json, 공리 감사 방식을 설명합니다."
       },
       "title": {
@@ -683,8 +685,8 @@
         "ko": "생성되는 Lean 코드 읽는 법"
       },
       "updated": {
-        "en": "2026-12-15",
-        "ko": "2026-12-15"
+        "en": "2026-12-16",
+        "ko": "2026-12-16"
       }
     },
     {
@@ -841,7 +843,7 @@
     {
       "basis_commit": {
         "en": "4b62181eaa67",
-        "ko": "4b62181eaa67"
+        "ko": "c47dca262372"
       },
       "files": {
         "en": "docs/guide/en/16-contributing-and-workflow.md",
@@ -885,7 +887,7 @@
       },
       "updated": {
         "en": "2026-12-11",
-        "ko": "2026-12-11"
+        "ko": "2026-12-17"
       }
     },
     {
@@ -1033,8 +1035,8 @@
     },
     {
       "basis_commit": {
-        "en": "7aac3d8c4378",
-        "ko": "7aac3d8c4378"
+        "en": "c47dca262372",
+        "ko": "c47dca262372"
       },
       "files": {
         "en": "docs/guide/en/91-faq.md",
@@ -1070,8 +1072,8 @@
         "ko": "자주 묻는 질문"
       },
       "updated": {
-        "en": "2026-12-11",
-        "ko": "2026-12-11"
+        "en": "2026-12-17",
+        "ko": "2026-12-17"
       }
     }
   ],
@@ -1306,6 +1308,10 @@
       "compiler-techniques",
       "numeric-checks",
       "trust-and-limits"
+    ],
+    "rust/klaw-emit/src/lib.rs": [
+      "generated-lean",
+      "pipeline"
     ],
     "rust/klaw-knp/src/lib.rs": [
       "sentence-layer"

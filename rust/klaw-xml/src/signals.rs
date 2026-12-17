@@ -42,12 +42,12 @@ fn srx() -> &'static SRx {
         let ns = format!("[^{sb}]");
         let d = format!("[{}]", decimal_class());
         let mk = |p: String| Regex::new(&p).unwrap();
-        let u = format!("(?:제{d}+(?:조|항|호)(?:의{d}+)?|[가-하]목)");
+        let u = format!("(?:제{d}+(?:조|항|호)(?:의{d}+)?|[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허]목)");
         SRx {
             // _SIG_SEQ_RX
             seq: mk(format!("{u}{u}+")),
             // _SIG_UNIT_RX
-            unit: mk(format!("제{d}+(조|항|호)(?:의{d}+)?|[가-하](목)")),
+            unit: mk(format!("제{d}+(조|항|호)(?:의{d}+)?|[가나다라마바사아자차카타파하거너더러머버서어저처커터퍼허](목)")),
             // _SIG_SEQ_SKIP_RX: 별표\s*\S*\s*$|(?:…)\s*$ — search 의 참거짓만 쓰므로 파이썬 $(끝의 줄바꿈 앞)와
             // \z 는 같다(끝의 \s* 가 줄바꿈까지 먹을 수 있다)
             skip: mk(format!(r"별표{s}*{ns}*{s}*\z|(?:법령|법률|령|규칙|고시|훈령|예규|조례|공고){s}*\z")),

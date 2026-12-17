@@ -17,8 +17,15 @@ fn nums<T: std::str::FromStr>(it: std::str::SplitWhitespace) -> Result<Vec<T>, S
     it.map(|x| x.parse::<T>().map_err(|_| format!("수가 아님: {x}"))).collect()
 }
 
-fn opt(v: i64) -> Option<usize> {
-    if v < 0 { None } else { Some(v as usize) }
+fn opt_special(s: &str) -> Result<Option<usize>, String> {
+    let v: i64 = s.parse().map_err(|_| format!("수가 아님: {s}"))?;
+    if v == -1 {
+        Ok(None)
+    } else if v >= 0 {
+        usize::try_from(v).map(Some).map_err(|_| format!("범위 밖 기호 번호: {s}"))
+    } else {
+        Err(format!("특수 기호는 -1 또는 0 이상이어야 함: {s}"))
+    }
 }
 
 fn o(v: Option<usize>) -> String {
@@ -32,55 +39,103 @@ pub fn run(input: &str, limits: Limits) -> Result<String, String> {
 
 /// `cert` 이면 문장마다 인증서를 만들고 시험용 검사기로 확인한 줄(`C <항목 수> <근거 없음> <ok|bad@자리>`)을 덧붙입니다.
 pub fn run_with(input: &str, limits: Limits, cert: bool) -> Result<String, String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Phase {
+        Rules,
+        InSent(usize),
+        AfterSent,
+    }
+
     let mut lines = input.lines();
     let head = lines.next().ok_or("빈 입력")?;
     let mut w = head.split_whitespace();
     if w.next() != Some("G") {
         return Err("첫 줄은 G".into());
     }
-    let h: Vec<i64> = nums(w)?;
-    if h.len() != 5 {
+    let g_toks: Vec<&str> = w.collect();
+    if g_toks.len() != 5 {
         return Err("G 줄은 값 5개".into());
     }
+    let num_syms: usize = g_toks[0].parse().map_err(|_| format!("수가 아님(기호 수): {}", g_toks[0]))?;
+    let nonterm: u64 = g_toks[1].parse().map_err(|_| format!("유효하지 않은 비단말 마스크: {}", g_toks[1]))?;
+    let nullable: u64 = g_toks[2].parse().map_err(|_| format!("유효하지 않은 빈 규칙 마스크: {}", g_toks[2]))?;
+    let elems_sym = opt_special(g_toks[3])?;
+    let args_sym = opt_special(g_toks[4])?;
+
     let mut rules = Vec::new();
     let mut out = String::new();
     let mut g: Option<Grammar> = None;
-    let mut start = 0usize;
+    let mut phase = Phase::Rules;
     let mut lat: Vec<Vec<usize>> = Vec::new();
     for line in lines {
         let mut w = line.split_whitespace();
         match w.next() {
             Some("R") => {
+                if phase != Phase::Rules {
+                    return Err("S 뒤에는 R 줄을 둘 수 없음".into());
+                }
                 let v: Vec<u64> = nums(w)?;
                 if v.len() < 2 {
                     return Err("R 줄이 짧음".into());
                 }
-                rules.push(Rule { lhs: v[0] as usize, req: v[1], rhs: v[2..].iter().map(|&x| x as usize).collect() });
+                let lhs = usize::try_from(v[0]).map_err(|_| "R 좌변 범위 초과".to_string())?;
+                let mut rhs = Vec::with_capacity(v.len() - 2);
+                for &x in &v[2..] {
+                    rhs.push(usize::try_from(x).map_err(|_| "R 우변 범위 초과".to_string())?);
+                }
+                rules.push(Rule { lhs, req: v[1], rhs });
             }
             Some("S") => {
+                if matches!(phase, Phase::InSent(_)) {
+                    return Err("이전 문장 E 없이 S 중복".into());
+                }
+                let sv: Vec<usize> = nums(w)?;
+                if sv.len() != 1 {
+                    return Err("S 줄은 시작 기호 1개여야 함".into());
+                }
                 if g.is_none() {
                     g = Some(
-                        Grammar::new(h[0] as usize, h[1] as u64, h[2] as u64, std::mem::take(&mut rules),
-                                     opt(h[3]), opt(h[4]), limits)
-                            .map_err(|e| format!("문법 오류: {e:?}"))?,
+                        Grammar::new(
+                            num_syms,
+                            nonterm,
+                            nullable,
+                            std::mem::take(&mut rules),
+                            elems_sym,
+                            args_sym,
+                            limits,
+                        )
+                        .map_err(|e| format!("문법 오류: {e:?}"))?,
                     );
                 }
-                start = nums::<usize>(w)?.first().copied().ok_or("S 줄에 시작 기호가 없음")?;
                 lat.clear();
+                phase = Phase::InSent(sv[0]);
             }
-            Some("L") => lat.push(nums(w)?),
+            Some("L") => {
+                if !matches!(phase, Phase::InSent(_)) {
+                    return Err("열린 문장(S) 없이 L".into());
+                }
+                lat.push(nums(w)?);
+            }
             Some("E") => {
+                if w.next().is_some() {
+                    return Err("E 줄에 여분 토큰이 있음".into());
+                }
+                let Phase::InSent(start) = phase else {
+                    return Err("열린 문장(S) 없이 E".into());
+                };
+                phase = Phase::AfterSent;
+                let cur_lat = std::mem::take(&mut lat);
                 let gr = g.as_ref().ok_or("S 없이 E")?;
-                let c = recognize(gr, &lat, start).map_err(|e| format!("인식 오류: {e:?}"))?;
+                let c = recognize(gr, &cur_lat, start).map_err(|e| format!("인식 오류: {e:?}"))?;
                 if cert {
                     let (ct, missing) = crate::certificate(&c);
-                    let st = match crate::check_certificate(gr, &lat, &ct) {
+                    let st = match crate::check_certificate(gr, &cur_lat, &ct) {
                         Ok(()) => "ok".to_string(),
                         Err(i) => format!("bad@{i}"),
                     };
                     let pruned = crate::root_index(&c, &ct, start).map_or(0, |r| crate::prune_certificate(&ct, r).len());
-                    let full = crate::recognize_with(gr, &lat, start, false).map_err(|e| format!("{e:?}"))?;
-                    let cl = match crate::check_closed(gr, &lat, start, &full.items) {
+                    let full = crate::recognize_with(gr, &cur_lat, start, false).map_err(|e| format!("{e:?}"))?;
+                    let cl = match crate::check_closed(gr, &cur_lat, start, &full.items) {
                         Ok(()) => "closed".to_string(),
                         Err(e) => e.replace(' ', "_"),
                     };
@@ -89,13 +144,13 @@ pub fn run_with(input: &str, limits: Limits, cert: bool) -> Result<String, Strin
                         let sr = crate::sym_req(gr);
                         gr.rules.iter().all(|r| r.req == r.rhs.iter().fold(0u64, |a, &x| a | sr[x]))
                     };
-                    let pcl = crate::check_closed_with(gr, &lat, start, &c.items, true).is_ok();
+                    let pcl = crate::check_closed_with(gr, &cur_lat, start, &c.items, true).is_ok();
                     if let Ok(dir) = std::env::var("KSEM_CLOSED_LEAN_DIR") {
                         // 파서가 실제로 쓰는 차트(요구 마스크로 예측을 줄인 것)를 그대로 인증한다.
-                        crate::check_closed_with(gr, &lat, start, &c.items, true).map_err(|e| format!("줄인 차트 닫힘 실패: {e}"))?;
+                        crate::check_closed_with(gr, &cur_lat, start, &c.items, true).map_err(|e| format!("줄인 차트 닫힘 실패: {e}"))?;
                         let (ts, bs, ws) = crate::lean_closed_tables(gr, &c.items, c.n);
                         let (srs, rrs) = crate::lean_req(gr);
-                        let (gs, ls, _) = crate::lean_cert(gr, &lat, &[]);
+                        let (gs, ls, _) = crate::lean_cert(gr, &cur_lat, &[]);
                         let idx = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
                         let body = format!(
                             "import KLawC.Theories.EarleyCert\nopen KLawC.EarleyCert\nset_option maxRecDepth 1000000\n\n-- 항목 {}\ndef g : Gram := {gs}\ndef lat : Lat := {ls}\ndef T : Table := {ts}\ndef byLhs : List (List Nat) := {bs}\ndef W : Waits := {ws}\ndef symReq : List (List Nat) := {srs}\ndef ruleReq : List (List Nat) := {rrs}\n\nexample : reqOk g symReq ruleReq = true := by decide +kernel\nexample : closedT g lat {start} T byLhs W ruleReq = true := by decide +kernel\n",
@@ -107,10 +162,10 @@ pub fn run_with(input: &str, limits: Limits, cert: bool) -> Result<String, Strin
                     if let Ok(dir) = std::env::var("KSEM_CERT_LEAN_DIR") {
                         if let Some(r) = crate::root_index(&c, &ct, start) {
                             let pc = crate::prune_certificate(&ct, r);
-                            if crate::check_certificate(gr, &lat, &pc).is_err() {
+                            if crate::check_certificate(gr, &cur_lat, &pc).is_err() {
                                 return Err("줄인 인증서 검사 실패".into());
                             }
-                            let (gs, ls, cs) = crate::lean_cert(gr, &lat, &pc);
+                            let (gs, ls, cs) = crate::lean_cert(gr, &cur_lat, &pc);
                             let idx = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0);
                             let body = format!(
                                 "import KLawC.Theories.EarleyCert\nopen KLawC.EarleyCert\nset_option maxRecDepth 100000\n\ndef g : Gram := {gs}\ndef lat : Lat := {ls}\ndef cert : List Entry := {cs}\n\nexample : valid g lat cert = true := by decide +kernel\n"
@@ -150,5 +205,9 @@ pub fn run_with(input: &str, limits: Limits, cert: bool) -> Result<String, Strin
             None => {}
         }
     }
-    Ok(out)
+    match phase {
+        Phase::AfterSent => Ok(out),
+        Phase::InSent(_) => Err("문장 끝 E 누락".into()),
+        Phase::Rules => Err("문장(S..E)이 없음".into()),
+    }
 }

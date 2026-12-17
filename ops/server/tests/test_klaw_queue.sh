@@ -3,7 +3,15 @@
 # 실제 무거운 일은 돌리지 않는다: systemd-run 을 가짜로 바꾸고 sleep 만 돌린다.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
-Q="$HERE/../bin/klaw-queue"
+if [ -n "${KLAW_QUEUE:-}" ]; then
+  Q="$KLAW_QUEUE"
+elif [ -x "$HERE/../klaw-queue-rs/target/release/klaw-queue" ]; then
+  Q="$HERE/../klaw-queue-rs/target/release/klaw-queue"
+elif [ -x "$HERE/../klaw-queue-rs/target/debug/klaw-queue" ]; then
+  Q="$HERE/../klaw-queue-rs/target/debug/klaw-queue"
+else
+  Q="$HERE/../bin/klaw-queue"
+fi
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/bin"
 cat > "$T/bin/systemd-run" <<'SH2'
@@ -163,6 +171,71 @@ if "$Q" --help 2>&1 | grep -q -- --bypass; then
     "$Q" --mem 64M --cpu 1 --key "notify@1" --name "알림시험" --notify -- sh -c "exit 5" 2>/dev/null
   [ $? -eq 5 ] || bad "--notify 가 작업 종료 코드를 바꿈"
   [ "$(cat "$T/notify.txt")" = "알림시험|5|notify@1" ] || bad "--notify 내용 이상: $(cat "$T/notify.txt" 2>/dev/null)"
+  # #509: 실행 중 빌드 로그 캡처(log_tail), stdout/stderr 분리, 비밀 마스킹, 실패 last_log, --no-log-capture, --log 폴백
+  reset
+  "$Q" --mem 64M --cpu 1 --name "live-log-test" -- sh -c '
+    printf "\033[32m[1 parse]\033[0m step one\n"
+    printf "token %s%s\n" "ghp_" "0123456789abcdef0123456789" >&2
+    printf "[2 check] running\n"
+    sleep 3
+    printf "stdout-final\n"
+    printf "stderr-final\n" >&2
+  ' >"$T/cap.out" 2>"$T/cap.err" &
+  PL=$!
+  sleep 1.6
+  "$Q" --status --json > "$T/live.json"
+  python3 -I -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert len(d["running"]) == 1, d["running"]
+tail = d["running"][0].get("log_tail", [])
+joined = "\n".join(tail)
+assert "[1 parse] step one" in joined, tail
+assert "[2 check] running" in joined, tail
+assert "\x1b" not in joined, tail
+assert "0123456789abcdef" not in joined and "ghp_[REDACTED]" in joined, tail
+' "$T/live.json" || bad "실행 중 log_tail 검증 실패: $(cat "$T/live.json")"
+  "$Q" --status | grep -q "최근 로그:" || bad "텍스트 --status 에 최근 로그 없음: $("$Q" --status)"
+  wait $PL || bad "live-log-test 종료 코드 이상"
+  grep -q "stdout-final" "$T/cap.out" && ! grep -q "stderr-final" "$T/cap.out" || bad "stdout 분리 손상: $(cat "$T/cap.out")"
+  grep -q "stderr-final" "$T/cap.err" && ! grep -q "stdout-final" "$T/cap.err" || bad "stderr 분리 손상: $(cat "$T/cap.err")"
+  [ -z "$(ls "$T/lock.run"/*.log 2>/dev/null)" ] || bad "종료 뒤 .log 파일이 남음"
+  # 실패 작업은 done.last_log 에 마지막 줄을 남긴다
+  "$Q" --mem 64M --cpu 1 --name "fail-log-test" -- sh -c 'echo "fatal: compile error at line 7" >&2; exit 42' 2>/dev/null
+  [ $? -eq 42 ] || bad "fail-log-test 종료 코드 이상"
+  "$Q" --status --json | python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+f = [x for x in d["done"] if x["name"] == "fail-log-test"]
+assert f and f[0]["rc"] == 42 and "fatal: compile error at line 7" in f[0].get("last_log", ""), f
+' || bad "실패 작업 last_log 누락"
+  # --no-log-capture + --log 파일 폴백
+  reset
+  "$Q" --mem 64M --cpu 1 --no-log-capture --log "$T/ext.log" --name "fallback-log-test" -- sh -c '
+    printf "[file-step] written to log file\n" > "'"$T/ext.log"'"
+    sleep 2.5
+  ' 2>/dev/null &
+  PF=$!
+  sleep 1.2
+  "$Q" --status --json | python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+assert len(d["running"]) == 1, d["running"]
+tail = d["running"][0].get("log_tail", [])
+assert any("[file-step] written to log file" in x for x in tail), tail
+' || bad "--log 폴백 log_tail 검증 실패"
+  wait $PF || bad "fallback-log-test 종료 코드 이상"
+  # 부모 파이프 조기 종료(BrokenPipe) 시에도 자식 작업이 64KiB 파이프 버퍼에서 멈추거나 SIGPIPE로 죽지 않고 완주
+  reset
+  "$Q" --mem 64M --cpu 1 --name "broken-pipe-test" -- python3 -I -c '
+import sys, pathlib
+for i in range(2500):
+    sys.stdout.write(f"line-{i:04d}-" + ("x" * 70) + "\n")
+sys.stdout.flush()
+pathlib.Path(sys.argv[1]).write_text("completed\n", encoding="utf-8")
+' "$T/bp_done" 2>/dev/null | head -n 1 > "$T/bp_head"
+  [ "$(cat "$T/bp_done" 2>/dev/null)" = "completed" ] || bad "부모 BrokenPipe 시 자식 작업이 끝까지 돌지 못함"
+  [ -z "$(ls "$T/lock.run"/*.log 2>/dev/null)" ] || bad "BrokenPipe 시험 뒤 .log 파일이 남음"
 fi
 # user systemd bus 없음(linger 꺼짐 등): systemd-run 없이 직접 실행 폴백하고 종료 코드·정리 유지
 reset

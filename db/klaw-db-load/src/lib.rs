@@ -353,7 +353,26 @@ pub fn extract_version_record_bytes(
 ) -> Result<VersionRecord, String> {
     let (canon_kind, _) = canonical_db_kind_and_priority(kind);
     let path_str = xml_path.to_string_lossy();
-    let parsed: Law = parse_law_bytes(&path_str, &raw_xml, false, None, false)?;
+    // 기본 이름공간(`xmlns="…"`)이 붙은 원문은 `klaw-xml` 이 "no law metadata or articles" 로 거부한다.
+    // 수집 원문에 그런 파일이 섞여 있으므로, 그때는 파일 이름(stem)만 법령ID 로 둔 빈 골격으로 읽고
+    // 일련번호·공포일·법령명은 아래 `extract_xml_info_fields` 가 원문에서 직접 뽑는다 (#388).
+    let parsed: Law = match parse_law_bytes(&path_str, &raw_xml, false, None, false) {
+        Ok(l) => l,
+        Err(e) if e.contains("empty root XML") => {
+            let stem = xml_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("unknown");
+            let stub = format!(
+                "<법령><기본정보><법령ID>{stem}</법령ID></기본정보></법령>"
+            );
+            let mut l = parse_law_bytes(&path_str, stub.as_bytes(), false, None, false)?;
+            // 해시는 원문 기준으로 다시 계산한다.
+            l.sha256.clear();
+            l
+        }
+        Err(e) => return Err(e),
+    };
     if parsed.id.trim().is_empty() {
         return Err(format!("법령ID가 비어 있음: {}", xml_path.display()));
     }
