@@ -117,7 +117,7 @@ pub fn call(name: &str, a: &[J]) -> Result<J, String> {
                 .collect::<Result<_, _>>()?;
             karith::arith_of(s(a, 0)?, s(a, 1)?, &ar)
         }
-        "kfine.won" => J::Int(kfine::won(s(a, 0)?)),
+        "kfine.won" => J::Int(kfine::won_checked(s(a, 0)?).map_err(|e| e.to_string())?),
         "kfine.amounts" => J::Arr(
             kfine::amounts(s(a, 0)?)
                 .into_iter()
@@ -190,12 +190,12 @@ pub fn call(name: &str, a: &[J]) -> Result<J, String> {
             J::Arr(
                 r
                     .into_iter()
-                    .map(|(k, bs, t, pre)| {
+                    .map(|c| {
                         J::Arr(vec![
-                            J::s(k),
-                            J::Arr(bs.iter().map(|(u, st, q)| J::Arr(vec![J::Bool(*u), J::Bool(*st), frac(q)])).collect()),
-                            J::Str(t),
-                            J::Str(pre),
+                            J::s(c.kind),
+                            J::Arr(c.bounds.iter().map(|(u, st, q)| J::Arr(vec![J::Bool(*u), J::Bool(*st), frac(q)])).collect()),
+                            J::Str(c.ctext),
+                            J::Str(c.pre),
                         ])
                     })
                     .collect(),

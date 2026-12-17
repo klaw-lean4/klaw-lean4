@@ -7,6 +7,9 @@ use num_traits::{One, Signed, ToPrimitive, Zero};
 use std::cmp::Ordering;
 use std::sync::OnceLock;
 
+/// `Fraction("1e10000000")` 이 만들 수 있는 지수의 상한(#754). 십진 10만 자리는 넉넉하다.
+const MAX_EXP: usize = 100_000;
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Frac {
     pub n: BigInt,
@@ -101,9 +104,17 @@ impl Frac {
             m += 1;
         }
         let e = extra - k;
+        // 지수가 float 범위를 벗어나면 파이썬 float 과 같은 방향으로 포화한다(0 또는 무한대).
+        // 예전에는 `is_normal` 을 요구해 비정규(subnormal)·0 으로 떨어지는 작은 비율에서 멈췄다(#754).
+        if e > 1023 {
+            return if neg { f64::NEG_INFINITY } else { f64::INFINITY };
+        }
+        if e < -1200 {
+            return if neg { -0.0 } else { 0.0 };
+        }
         let mf = m.to_f64().unwrap();
         let v = mf * 2f64.powi(e as i32);
-        assert!(v.is_finite() && v.is_normal(), "범위 밖의 float");
+        assert!(v.is_finite(), "범위 밖의 float");
         if neg {
             -v
         } else {
@@ -111,6 +122,8 @@ impl Frac {
         }
     }
     pub fn from_f64(x: f64) -> Frac {
+        // 무한대·NaN 을 거대한 유한 분수로 바꾸면 그 값이 그대로 결과에 나간다(#754).
+        assert!(x.is_finite(), "유한한 수가 아니다: {}", x);
         if x == 0.0 {
             return Frac::zero();
         }
@@ -161,6 +174,10 @@ impl Frac {
                     _ => (false, ex),
                 };
                 let e = dec_int(body).to_usize()?;
+                // 지수에 상한이 없으면 `1e10000000` 이 기가바이트짜리 거듭제곱을 만든다(#754).
+                if e > MAX_EXP {
+                    return None;
+                }
                 let p = num_traits::pow(BigInt::from(10), e);
                 if neg {
                     den *= p;
