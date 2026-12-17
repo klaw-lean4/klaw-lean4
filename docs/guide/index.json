@@ -401,8 +401,8 @@
     },
     {
       "basis_commit": {
-        "en": "d1bdcaf",
-        "ko": "d1bdcaf"
+        "en": "6169bc8",
+        "ko": "6169bc8"
       },
       "files": {
         "en": "docs/guide/en/08-sentence-layer.md",
@@ -453,8 +453,8 @@
         "ko": "문장을 읽는 법"
       },
       "updated": {
-        "en": "2026-12-17",
-        "ko": "2026-12-17"
+        "en": "2026-12-18",
+        "ko": "2026-12-18"
       }
     },
     {
