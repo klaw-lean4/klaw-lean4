@@ -360,7 +360,20 @@ fn basic_bounds(rows: &[String]) -> HashMap<(i64, i64), (Option<Q>, Option<Q>)> 
         let rate = mr.and_then(|m| frac(&m[1], &m[2]));
         let amt = ma.and_then(|m| won(m.name("amt").unwrap().as_str()));
         for a in refs {
-            per.entry(a).or_insert_with(|| (rate.clone(), amt.clone()));
+            per.entry(a)
+                .and_modify(|(prev_r, prev_a): &mut (Option<Q>, Option<Q>)| {
+                    if let Some(ref r) = rate {
+                        if prev_r.as_ref().map_or(true, |p| r > p) {
+                            *prev_r = Some(r.clone());
+                        }
+                    }
+                    if let Some(ref am) = amt {
+                        if prev_a.as_ref().map_or(true, |p| am > p) {
+                            *prev_a = Some(am.clone());
+                        }
+                    }
+                })
+                .or_insert_with(|| (rate.clone(), amt.clone()));
         }
     }
     per
@@ -1187,5 +1200,17 @@ mod tests {
         assert!(won("알수없는금액").is_none(), "파싱 실패 시 0원 침묵 폴백 금지 (#542)");
         assert!(won("").is_none());
         assert_eq!(won("1억"), Some(q_int(BigInt::from(100_000_000i64))));
+    }
+
+    #[test]
+    fn basic_bounds_takes_max_across_duplicate_article_rows() {
+        let rows = vec![
+            "위반1 | 법 제10조제1항 | 100분의 2를 곱한 금액의 범위에서, 1억원 이내에서".to_string(),
+            "위반2 | 법 제10조제1항 | 100분의 5를 곱한 금액의 범위에서, 3억원 이내에서".to_string(),
+        ];
+        let per = basic_bounds(&rows);
+        let (rate, amt) = per.get(&(10000, 1)).expect("제10조제1항 행");
+        assert_eq!(*rate, frac("100", "5"));
+        assert_eq!(*amt, won("3억"));
     }
 }

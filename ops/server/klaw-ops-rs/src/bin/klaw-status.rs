@@ -429,7 +429,46 @@ fn relieve(
     did
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusMode {
+    Print,
+    Check,
+    Daily,
+    Help,
+}
+
+const STATUS_USAGE: &str = "사용법: klaw-status [--print|--check|--daily|--help]";
+
+fn parse_mode(args: &[String]) -> Result<StatusMode, String> {
+    match args {
+        [] => Ok(StatusMode::Print),
+        [a] => match a.as_str() {
+            "--print" => Ok(StatusMode::Print),
+            "--check" => Ok(StatusMode::Check),
+            "--daily" => Ok(StatusMode::Daily),
+            "-h" | "--help" => Ok(StatusMode::Help),
+            _ => Err(format!("klaw-status: 알 수 없는 인자: {a}\n{STATUS_USAGE}")),
+        },
+        _ => Err(format!(
+            "klaw-status: 지원하지 않는 인자 조합: {}\n{STATUS_USAGE}",
+            args.join(" ")
+        )),
+    }
+}
+
 fn main() {
+    let cli_args: Vec<String> = env::args().skip(1).collect();
+    let mode = match parse_mode(&cli_args) {
+        Ok(StatusMode::Help) => {
+            println!("{STATUS_USAGE}");
+            return;
+        }
+        Ok(m) => m,
+        Err(msg) => {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+    };
     let home = home_dir();
     let mut cfg = read_env_file(&home.join(".config/klaw/health.env"));
     cfg.extend(read_env_file(&home.join(".config/klaw/status.env")));
@@ -445,14 +484,13 @@ fn main() {
     let mut st_clone = st.clone();
     let (relaxed, _) = measure(&cfg, &mut st_clone, &relax_set);
     let (raw, _) = measure(&cfg, &mut st, &BTreeSet::new());
-    let mode = env::args().nth(1).unwrap_or_else(|| "--print".to_string());
-    let vals = if mode == "--check" {
+    let vals = if mode == StatusMode::Check {
         settle(&cfg, &raw, &relaxed, &mut st, now)
     } else {
         raw
     };
 
-    if mode == "--check" {
+    if mode == StatusMode::Check {
         let notify_min = 60.0 * cfg_f64(&cfg, "NOTIFY_MIN", 15.0);
         let mut changed = Vec::new();
         for (k, &(v, lv)) in &vals {
@@ -508,17 +546,31 @@ fn main() {
         metrics.join(" · "),
         if fails.is_empty() { "없음".to_string() } else { fails.join(", ") }
     );
-    if mode == "--daily" {
+    if mode == StatusMode::Daily {
         let bad = vals.values().any(|(_, lv)| *lv != "ok") || !fails.is_empty();
         notify_discord(&cfg, "📋 서버 하루 요약", if bad { YELLOW } else { GREEN }, &[line.clone()]);
     }
     println!("{line}");
-    let _ = write_atomic(&state_path, &JVal::Obj(st).to_json());
+    if mode == StatusMode::Check {
+        let _ = write_atomic(&state_path, &JVal::Obj(st).to_json());
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_mode() {
+        assert_eq!(parse_mode(&[]), Ok(StatusMode::Print));
+        assert_eq!(parse_mode(&["--print".into()]), Ok(StatusMode::Print));
+        assert_eq!(parse_mode(&["--check".into()]), Ok(StatusMode::Check));
+        assert_eq!(parse_mode(&["--daily".into()]), Ok(StatusMode::Daily));
+        assert_eq!(parse_mode(&["--help".into()]), Ok(StatusMode::Help));
+        assert_eq!(parse_mode(&["-h".into()]), Ok(StatusMode::Help));
+        assert!(parse_mode(&["--chek".into()]).is_err());
+        assert!(parse_mode(&["--check".into(), "--print".into()]).is_err());
+    }
 
     #[test]
     fn test_prune_stale_keys() {

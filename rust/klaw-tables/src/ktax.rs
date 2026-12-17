@@ -72,7 +72,7 @@ pub fn rxs() -> &'static Rx {
     R.get_or_init(|| Rx {
         money: Lb::new(&format!("({NUMK})원")).not_after(deny_num),
         bound: Lb::new(&format!(r"({NUMK})원\s*(이하|초과|이상|미만)")).not_after(deny_num),
-        rate: Lb::new(r"(\d[\d,]*\s*[천만]?)\s*분\s*의\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:퍼센트|%|％)").not_after(deny_num),
+        rate: Lb::new(r"(\d[\d,]*\s*[십백천만]?|[십백천만])\s*분\s*의\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:퍼센트|%|％)").not_after(deny_num),
         thresh: Lb::new(&format!(r"({NUMK})원\s*(?:을|를)?\s*초과\s*(?:하는\s*)?금액\s*의")).not_after(deny_num),
         base: rx(&format!(r"^\s*\(?\s*({NUMK})원\s*\+")),
         ws: rx(r"\s+"),
@@ -398,6 +398,7 @@ fn join<'a>(parts: impl Iterator<Item = &'a str>) -> String {
 
 #[derive(Clone, Debug)]
 pub struct Row {
+    pub orig_row: usize,
     pub rg: Range,
     pub lo_in: bool,
     pub hi_in: bool,
@@ -492,6 +493,7 @@ pub fn read_table(bx: &str) -> Result<Option<(String, Vec<Row>, Vec<Failed>)>, V
         match parse_formula(&last(row), &header, &rg.lo)? {
             Err(why) => failed.push(Failed { row: k as i64, reason: why.into(), text: last(row) }),
             Ok((base, thr, num, den)) => rows.push(Row {
+                orig_row: k,
                 lo_in: rg.lo_kind != "초과",
                 hi_in: rg.hi_kind == "이하",
                 rg: rg.clone(),
@@ -538,6 +540,10 @@ pub fn check(rows: &[Row], step: bool) -> Vec<Fault> {
     let mut faults = Vec::new();
     for k in 0..rows.len().saturating_sub(1) {
         let (a, c) = (&rows[k], &rows[k + 1]);
+        // 중간 행이 파싱 실패로 빠진 표에서는 원래 인접하던 유효 행 쌍만 비교한다.
+        if a.orig_row.abs_diff(c.orig_row) != 1 {
+            continue;
+        }
         if a.rg.hi.as_ref() != Some(&c.rg.lo) {
             faults.push(Fault {
                 kind: "bracketGap",
@@ -865,6 +871,7 @@ pub fn read_items(items: &[Item]) -> Result<Option<(Vec<Row>, Vec<Failed>, bool)
         let lo_in = rg.lo_kind != "초과";
         let hi_in = rg.hi_kind == "이하";
         rows.push(Row {
+            orig_row: k,
             rg,
             lo_in,
             hi_in,
@@ -927,7 +934,7 @@ pub fn scan_law(l: &Law) -> Result<Vec<Table>, ValueError> {
                 lead: ld.get_or_insert_with(|| lead(&text)).clone(),
                 faults: vec![],
             };
-            if !t.rows.is_empty() && t.failed.is_empty() {
+            if !t.rows.is_empty() && !t.failed.iter().any(|f| f.row < 0) {
                 t.faults = check(&t.rows, false);
                 for f in &mut t.faults {
                     f.grade = Some(grade(f.kind));
@@ -962,7 +969,7 @@ pub fn scan_law(l: &Law) -> Result<Vec<Table>, ValueError> {
                 lead: lead(src),
                 faults: vec![],
             };
-            if !t.rows.is_empty() && t.failed.is_empty() {
+            if !t.rows.is_empty() && !t.failed.iter().any(|f| f.row < 0) {
                 t.faults = check(&t.rows, t.step);
                 for f in &mut t.faults {
                     f.grade = Some(grade(f.kind));
@@ -1061,7 +1068,7 @@ pub fn lean_row(r: &Row) -> String {
 pub fn emit(tables: &[Table], out: &Path) -> Vec<String> {
     let mut by_law: BTreeMap<&str, Vec<&Table>> = BTreeMap::new();
     for t in tables {
-        if !t.rows.is_empty() && t.failed.is_empty() {
+        if !t.rows.is_empty() && (t.failed.is_empty() || !t.faults.is_empty()) {
             by_law.entry(t.law_id.as_str()).or_default().push(t);
         }
     }
@@ -1126,4 +1133,57 @@ pub fn emit(tables: &[Table], out: &Path) -> Vec<String> {
     let keep: HashSet<String> = mods.iter().map(|m| format!("{}.lean", m.rsplit('.').next().unwrap())).collect();
     prune_stale_lean(&out.join("lean/KLawC/Brackets"), &keep);
     mods
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(orig_row: usize, lo: i64, hi: Option<i64>, base: i64, thr: i64, num: i64, den: i64) -> Row {
+        Row {
+            orig_row,
+            rg: Range {
+                lo: BigInt::from(lo),
+                hi: hi.map(BigInt::from),
+                lo_kind: (if lo == 0 { "start" } else { "초과" }).to_string(),
+                hi_kind: (if hi.is_some() { "이하" } else { "open" }).to_string(),
+            },
+            lo_in: lo == 0,
+            hi_in: hi.is_some(),
+            base: BigInt::from(base),
+            thr: BigInt::from(thr),
+            num: BigInt::from(num),
+            den: BigInt::from(den),
+            item: None,
+            range_text: String::new(),
+            formula_text: String::new(),
+            rate: None,
+        }
+    }
+
+    #[test]
+    fn partial_failed_table_checks_only_originally_adjacent_rows() {
+        // 원 표의 1번 행이 파싱 실패로 빠져 0번과 2번 행이 남았고, 2번과 3번 행 사이에 경계 불일치가 있다.
+        let rows = vec![
+            row(0, 0, Some(100), 0, 0, 10, 100),
+            row(2, 200, Some(300), 30, 200, 20, 100),
+            row(3, 350, None, 50, 350, 30, 100),
+        ];
+        let faults = check(&rows, false);
+        assert_eq!(faults.len(), 1, "0-2 비인접 쌍은 오탐 없이 건너뛰고 2-3 인접 불일치만 탐지해야 함: {faults:?}");
+        assert_eq!(faults[0].kind, "bracketGap");
+        assert_eq!(faults[0].row, 1);
+    }
+
+    #[test]
+    fn korean_unit_denominator_rate_is_parsed() {
+        assert_eq!(
+            parse_formula("과세표준의 백분의 20", "세율", &BigInt::zero()).unwrap(),
+            Ok((BigInt::zero(), BigInt::zero(), BigInt::from(1), BigInt::from(5)))
+        );
+        assert_eq!(
+            parse_formula("과세표준의 천분의 5", "세율", &BigInt::zero()).unwrap(),
+            Ok((BigInt::zero(), BigInt::zero(), BigInt::from(1), BigInt::from(200)))
+        );
+    }
 }

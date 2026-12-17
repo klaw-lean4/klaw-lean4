@@ -48,6 +48,14 @@ phase_start "0. 셸 스크립트 구문 검사 (bash -n)"
 check_shell_syntax scripts tests || :
 phase_end
 
+phase_start "0b. .github/scripts 회귀 시험 (node --test)"
+if command -v node >/dev/null 2>&1; then
+  node --test tests/test_github_scripts.mjs || record_failure ".github/scripts 회귀 시험"
+else
+  echo "node 가 없어 .github/scripts 회귀 시험을 건너뜀 (CI 는 node 가 있는 러너에서 돈다)"
+fi
+phase_end
+
 phase_start "1. Lean 소스의 금지 토큰"
 banned='\bsorry\b|\badmit\b|native_decide|\+native|^\s*(@\[[^]]*\]\s*)?((private|protected|noncomputable)\s+)*axiom\b|implemented_by|@\[extern|\bunsafe\b|debug\.skipKernelTC|ofReduceBool|sorryAx|\bpartial\s+(def|instance|theorem|abbrev)\b|\bLean\.trustCompiler\b'
 if grep -rnP --include='*.lean' --exclude='AuditCmd.lean' "$banned" lean pilot; then

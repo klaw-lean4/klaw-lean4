@@ -2524,6 +2524,7 @@ fn stage_norm_checks(b: &mut Build) -> R<bool> {
         o.insert("resolved".into(), st["resolved"].clone());
         o.insert("quantity_conflicts".into(), st["quantity_conflicts"].clone());
         o.insert("definition_conflicts".into(), st["definition_conflicts"].clone());
+        o.insert("farkas_conflicts".into(), st["farkas_conflicts"].clone());
         o.insert("typing_candidates".into(), json!(ntyping));
         o.insert("penalty_targets".into(), pst.clone());
         o.insert("group_size".into(), st["group_size"].clone());

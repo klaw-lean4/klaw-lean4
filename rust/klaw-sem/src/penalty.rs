@@ -90,10 +90,44 @@ fn parse_targets(lab: &str, r_art: i64, recs: &[Value], x: &Rx) -> Option<Vec<(O
     let mut rest = lab;
     let mut cur_art: Option<Option<i64>> = None;
     let mut cur_para: Option<i64> = Some(0);
-    if let Some(s) = rest.strip_prefix("이법") {
-        rest = s;
-    } else if let Some(s) = rest.strip_prefix("같은조") {
-        rest = s;
+    // klaw-resolve의 self_doc_tail_rx와 같은 자기 법령 지시어 집합(최장 일치 순: `이조례`/`이조약`이 `이조`보다 앞).
+    const SELF_DOC_PREFIXES: &[&str] = &[
+        "이시행규칙", "본시행규칙",
+        "이시행령", "본시행령",
+        "이의정서", "본의정서",
+        "이조례", "본조례",
+        "이조약", "본조약",
+        "이규칙", "본규칙",
+        "이규정", "본규정",
+        "이규약", "본규약",
+        "이지침", "본지침",
+        "이요령", "본요령",
+        "이세칙", "본세칙",
+        "이강령", "본강령",
+        "이학칙", "본학칙",
+        "이정관", "본정관",
+        "이훈령", "본훈령",
+        "이예규", "본예규",
+        "이고시", "본고시",
+        "이협약", "본협약",
+        "이협정", "본협정",
+        "이헌장", "본헌장",
+        "이약정", "본약정",
+        "이법", "본법",
+        "이영", "본영",
+    ];
+    for p in SELF_DOC_PREFIXES {
+        if let Some(s) = rest.strip_prefix(p) {
+            rest = s.strip_prefix('의').unwrap_or(s);
+            break;
+        }
+    }
+    if let Some(s) = rest
+        .strip_prefix("같은조")
+        .or_else(|| rest.strip_prefix("이조"))
+        .or_else(|| rest.strip_prefix("본조"))
+    {
+        rest = s.strip_prefix('의').unwrap_or(s);
         cur_art = Some(Some(r_art));
     }
 
@@ -406,6 +440,58 @@ mod tests {
             st.m.get(&json!("has_duty_or_other").to_string()).map_or(0, |v| v.1),
             1,
             "제4조(OBL)는 의무 있음"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn penalty_recognizes_self_doc_prefixes_for_decree_rule_ordinance() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaw_sem_penalty_601_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sem_p = dir.join("000002.jsonl");
+        let rows = [
+            json!({"art": 2000, "para": 1, "item": 0, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "갑은 대상이다."}),
+            json!({"art": 3000, "para": 1, "item": 0, "ok": true, "mod": "PERM", "ir": [{"mod": "PERM"}], "text": "갑은 신청할 수 있다."}),
+            json!({"art": 4000, "para": 1, "item": 0, "ok": true, "mod": "DECL", "ir": [{"mod": "DECL"}], "text": "을은 회원이다."}),
+            json!({"art": 5000, "para": 1, "item": 0, "ok": true, "mod": "PERM", "ir": [{"mod": "PERM"}], "text": "병은 위탁할 수 있다."}),
+            json!({
+                "art": 10000,
+                "para": 1,
+                "item": 0,
+                "ok": true,
+                "mod": "PENALTY",
+                "refs": [
+                    "이 영 제2조제1항",
+                    "이 규칙 제3조",
+                    "이 조례 제4조",
+                    "본 규정 제5조",
+                    "이 법 시행령 제2조",
+                    "법 제2조",
+                    "같은 영 제2조"
+                ],
+                "ir": [{
+                    "mod": "PENALTY",
+                    "subj": "⟦R0⟧를 위반하거나 ⟦R1⟧을 위반하거나 ⟦R2⟧를 위반하거나 ⟦R3⟧을 위반한 자",
+                    "conds": ["⟦R4⟧를 위반한 경우", "⟦R5⟧를 위반한 경우", "⟦R6⟧를 위반한 경우"]
+                }],
+                "text": "이 영 제2조제1항, 이 규칙 제3조, 이 조례 제4조, 본 규정 제5조를 위반한 자는 과태료에 처한다."
+            }),
+        ];
+        std::fs::write(&sem_p, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        let (out, st) = law_targets(&sem_p, &json!("000002"), &json!("시험시행령")).unwrap();
+        let target_arts: Vec<i64> = out.iter().filter_map(|v| v["target_art"].as_i64()).collect();
+        assert_eq!(target_arts, vec![2000, 3000, 4000, 5000], "이 영/이 규칙/이 조례/본 규정 모두 검출: {out:?}");
+        assert_eq!(
+            st.m.get(&json!("out_of_scope").to_string()).map_or(0, |v| v.1),
+            3,
+            "이 법 시행령/법/같은 영은 상위·타법이므로 out_of_scope 유지"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
