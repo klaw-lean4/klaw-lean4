@@ -125,7 +125,7 @@ python3 rust/klaw-num/compare.py files --list L [--ctx C] [--tag T]    # XML 목
   표 단위 칸의 쉼표를 검사하고(`1,2,3` 거부), 표 금액은 문서 순서로 내며, 헤더가 열의 성격을 정하면 첫 열 휴리스틱보다 헤더를 먼저 믿습니다.
 - **법령 입력**: 문맥 법령이 중간에 끼어도 비문맥 같은 이름 중복을 알립니다. 래퍼의 `err` 는 null 또는 문자열만 받고 빈 문자열도 오류로 건너뜁니다.
   `law: null` 줄은 사유를 남기며, 빈 법령 입력은 `fines`·`caps` 모두 종료 코드 1 입니다. `Law::from_value` 는 없는 `name`·`articles`·`annexes`·빈 `id`·참거짓 `code`를 받지 않고,
-  같은 조 코드·항 번호·별표 번호 중복에서 멈춥니다. 삭제된 조의 코드는 `codes_sorted` 에 포함하지 않습니다.
+  실제 원문에 존재하는 같은 조 코드·항 번호·별표 번호 중복은 패닉하지 않고 표준오류에 경고한 뒤 `kfine`(`ambiguous`·`duplicate-target`·`annex-duplicate-number`)과 `kcap`(`ambiguousCap`·`assign:ambiguousCap`)에 모호성으로 남깁니다. 삭제된 조의 코드는 `codes_sorted` 에 포함하지 않습니다.
 - **`fine_text`**: 조 본문이 있어도 `fine_text` 를 함께 쓰고, 삭제된 항의 `fine_text.paras` 본문은 되살리지 않습니다(`Article.deleted_paras`).
 - **실행 경계**: `call` 은 함수마다 받는 인자 개수를 확인하고 형 오류(`kfine.local_fines` 제목, `kcap.caps_for` 인자, `level_of` 종류·이름, `exprs` 이유, `karith.show` null)를 오류로 돌려줍니다.
   빈 줄도 한 줄로 답하며, 표준출력의 마지막 flush 실패는 종료 코드 1 입니다. `caps --out` 이 입력 법령 파일과 겹치면 거절합니다.

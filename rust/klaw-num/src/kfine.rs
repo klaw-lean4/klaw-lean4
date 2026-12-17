@@ -1023,12 +1023,13 @@ struct AnnexCite {
     caps: Vec<BigInt>,
     art: i64,
     text: String,
+    dup: bool,
 }
 
 /// 법령마다의 기억(파이썬 `arts`): 결과가 순수 함수라 스레드마다 따로 둔다
 #[derive(Default)]
 pub struct Memo {
-    arts: HashMap<(usize, i64, Paras, bool), (Vec<BigInt>, bool)>,
+    arts: HashMap<(usize, i64, Paras, bool), (Vec<BigInt>, bool, bool)>,
     fa: HashMap<usize, std::sync::Arc<Vec<(i64, Vec<BigInt>, HashSet<i64>)>>>,
 }
 
@@ -1045,17 +1046,27 @@ impl<'c, 'a> W<'c, 'a> {
     fn art_caps(&mut self, li: usize, code: i64, paras: &Paras) -> Vec<BigInt> {
         self.art_caps_f(li, code, paras, false).0
     }
-    /// 두 번째 값은 “항 지정을 지키지 못하고 조 전체 상한으로 떨어졌다”는 표시다.
-    /// `malformed` 는 항 표기는 있었으나 범위를 전개하지 못한 경우로, 이것도 같은 표시를 남긴다.
-    fn art_caps_f(&mut self, li: usize, code: i64, paras: &Paras, malformed: bool) -> (Vec<BigInt>, bool) {
+    /// 두 번째 값은 “항 지정을 지키지 못하고 조 전체 상한으로 떨어졌다”는 표시이고,
+    /// 세 번째 값은 “인용 대상 조·항 번호가 법령 안에서 중복된다”는 표시다(#817).
+    fn art_caps_f(&mut self, li: usize, code: i64, paras: &Paras, malformed: bool) -> (Vec<BigInt>, bool, bool) {
         let key = (li, code, paras.clone(), malformed);
         if let Some(v) = self.m.arts.get(&key) {
             return v.clone();
         }
         let law = self.law(li);
         let mut got = Vec::new();
+        let mut live_arts = 0usize;
+        let mut live_para_hits = 0usize;
         for a in &law.articles {
             if a.code == code && !a.deleted {
+                live_arts += 1;
+                if let Some(ps) = paras {
+                    for &pno in ps {
+                        if a.paras.iter().filter(|p| p.no == pno && !p.deleted).count() > 1 {
+                            live_para_hits += 2;
+                        }
+                    }
+                }
                 let t = match paras {
                     None => article_text(a),
                     Some(ps) => paras_text(a, ps),
@@ -1063,9 +1074,22 @@ impl<'c, 'a> W<'c, 'a> {
                 got.extend(fine_caps(&t));
             }
         }
-        let whole = if !got.is_empty() || paras.is_none() { got.clone() } else { self.art_caps(li, code, &None) };
+        let dup_target = live_arts > 1
+            || law.dup_articles.contains(&code)
+            || live_para_hits > 1
+            || match paras {
+                None => law.dup_paras.iter().any(|&(ac, _)| ac == code),
+                Some(ps) => ps.iter().any(|&pno| law.dup_paras.contains(&(code, pno))),
+            };
+        let (whole, whole_dup) = if !got.is_empty() || paras.is_none() {
+            (got.clone(), dup_target)
+        } else {
+            let (w, _, wd) = self.art_caps_f(li, code, &None, false);
+            (w, dup_target || wd)
+        };
         let fell = malformed || (got.is_empty() && paras.is_some() && !whole.is_empty());
-        let r = (whole, fell);
+        let dup = !whole.is_empty() && whole_dup;
+        let r = (whole, fell, dup);
         self.m.arts.insert(key, r.clone());
         r
     }
@@ -1075,29 +1099,42 @@ impl<'c, 'a> W<'c, 'a> {
     fn usable(&self, tl: Option<usize>, ctx_ok: bool) -> Option<usize> {
         tl.filter(|&i| ctx_ok || !self.law(i).context)
     }
-    fn unit_caps(&mut self, text: &str, parent: Option<usize>, why: Option<&mut bool>, ctx_ok: bool) -> Vec<BigInt> {
+    fn unit_caps(
+        &mut self,
+        text: &str,
+        parent: Option<usize>,
+        why: Option<&mut bool>,
+        dup_out: Option<&mut bool>,
+        ctx_ok: bool,
+    ) -> Vec<BigInt> {
         let mut caps = Vec::new();
         let mut fb = false;
+        let mut dup = false;
         for m in cited_law().finditer(text) {
             if let Some(tl) = self.usable(self.lookup(m.gs(1)), ctx_ok) {
                 let codes = self.law(tl).codes_sorted.clone();
                 for (code, paras, bad) in chain_cites_at(text, code_of(m.gs(2), m.g(3)), m.end(), &codes) {
-                    let (c, f) = self.art_caps_f(tl, code, &paras, bad);
+                    let (c, f, d) = self.art_caps_f(tl, code, &paras, bad);
                     caps.extend(c);
                     fb |= f;
+                    dup |= d;
                 }
             }
         }
         if let Some(p) = self.usable(parent, ctx_ok) {
             let codes = self.law(p).codes_sorted.clone();
             for (code, paras, bad) in parent_cites_ex(text, &codes) {
-                let (c, f) = self.art_caps_f(p, code, &paras, bad);
+                let (c, f, d) = self.art_caps_f(p, code, &paras, bad);
                 caps.extend(c);
                 fb |= f;
+                dup |= d;
             }
         }
         if let Some(w) = why {
             *w |= fb;
+        }
+        if let Some(d) = dup_out {
+            *d |= dup;
         }
         caps
     }
@@ -1229,7 +1266,8 @@ fn local_records(
     if fines.is_empty() {
         return vec![];
     }
-    let cited = w.unit_caps(text, local.alias, None, true);
+    let mut cited_dup = false;
+    let cited = w.unit_caps(text, local.alias, None, Some(&mut cited_dup), true);
     let sub: Vec<&str> = ulist
         .iter()
         .filter(|(c, p, i, _)| *c == code && (if pno != 0 { *p == pno } else { true }) && (ino == 0 || *i == ino))
@@ -1289,7 +1327,7 @@ fn local_records(
             ("amount", J::Int(v)),
             ("cap", J::Int(cap)),
             ("src", J::s(src)),
-            ("ambiguous", J::Bool(n_unique(&cited) > 1)),
+            ("ambiguous", J::Bool(n_unique(&cited) > 1 || cited_dup)),
             ("text", J::s(crate::pyre::head(text, 200))),
             ("auths", sorted_unique_ints(&caps_only)),
             ("auth_srcs", J::Arr(srcs.into_iter().map(J::s).collect())),
@@ -1345,8 +1383,14 @@ pub fn law_fines(c: &Ctx, memo: &mut Memo, li: usize) -> Vec<J> {
                 continue;
             }
             seen_here.push(k);
-            let add = w.unit_caps(text, parent, None, true);
-            annex_ctx.entry(k).or_default().push(AnnexCite { caps: add, art: *code, text: text.clone() });
+            let mut add_dup = false;
+            let add = w.unit_caps(text, parent, None, Some(&mut add_dup), true);
+            annex_ctx.entry(k).or_default().push(AnnexCite {
+                caps: add,
+                art: *code,
+                text: text.clone(),
+                dup: add_dup,
+            });
         }
         if let Some(local) = &local {
             out.extend(local_records(&mut w, li, local, &ulist, *code, *pno, *ino, text));
@@ -1356,7 +1400,8 @@ pub fn law_fines(c: &Ctx, memo: &mut Memo, li: usize) -> Vec<J> {
         if fines.is_empty() {
             continue;
         }
-        let caps = w.unit_caps(text, parent, None, true);
+        let mut caps_dup = false;
+        let caps = w.unit_caps(text, parent, None, Some(&mut caps_dup), true);
         let (cap, src) = match pick(&caps, lv, text) {
             Some(x) => x,
             None => continue,
@@ -1371,7 +1416,7 @@ pub fn law_fines(c: &Ctx, memo: &mut Memo, li: usize) -> Vec<J> {
                 ("amount", J::Int(v)),
                 ("cap", J::Int(cap.clone())),
                 ("src", J::s(src)),
-                ("ambiguous", J::Bool(n_unique(&caps) > 1)),
+                ("ambiguous", J::Bool(n_unique(&caps) > 1 || caps_dup)),
                 ("text", J::s(crate::pyre::head(text, 200))),
             ]));
         }
@@ -1388,8 +1433,10 @@ pub fn law_fines(c: &Ctx, memo: &mut Memo, li: usize) -> Vec<J> {
         let dup_number = l.annexes.iter().filter(|x| x.kind == 1 && x.code == ax.code).count() > 1;
         let mut caps: Vec<BigInt> = Vec::new();
         let mut caps_differ = false;
+        let mut annex_cite_dup = false;
         for (i, c) in cites.iter().enumerate() {
             caps.extend(c.caps.iter().cloned());
+            annex_cite_dup |= c.dup;
             if i > 0 && c.caps != cites[0].caps {
                 caps_differ = true;
             }
@@ -1400,10 +1447,11 @@ pub fn law_fines(c: &Ctx, memo: &mut Memo, li: usize) -> Vec<J> {
         for (v, p) in table_fine_hits_b(t, &tl) {
             let mut row = row_text(&tl, p);
             let mut why = false;
+            let mut row_dup = false;
             // #817: 행이 인용한 상한을 찾지 못해 별표 전체 상한으로 떨어지면 그 사실을 표시한다.
             let cited_row = cited_parent().is_search(&row) || cited_law().is_search(&row);
             let mut rcaps = if cited_row {
-                w.unit_caps(&row, parent, Some(&mut why), true)
+                w.unit_caps(&row, parent, Some(&mut why), Some(&mut row_dup), true)
             } else {
                 vec![]
             };
@@ -1426,10 +1474,12 @@ pub fn law_fines(c: &Ctx, memo: &mut Memo, li: usize) -> Vec<J> {
                 }
                 if let Some(lj) = lj {
                     let mut why2 = false;
-                    let new = w.unit_caps(tl.lines[lj], parent, Some(&mut why2), true);
+                    let mut dup2 = false;
+                    let new = w.unit_caps(tl.lines[lj], parent, Some(&mut why2), Some(&mut dup2), true);
                     if !new.is_empty() {
                         rcaps = new;
                         why = why2;
+                        row_dup = dup2;
                         row = tl.lines[lj].to_string();
                         near = lj != li_;
                     }
@@ -1440,6 +1490,9 @@ pub fn law_fines(c: &Ctx, memo: &mut Memo, li: usize) -> Vec<J> {
                 let mut r = Vec::new();
                 if n_unique(&rcaps) > 1 {
                     r.push("caps-differ");
+                }
+                if row_dup {
+                    r.push("duplicate-target");
                 }
                 if near {
                     r.push("near-line");
@@ -1460,6 +1513,9 @@ pub fn law_fines(c: &Ctx, memo: &mut Memo, li: usize) -> Vec<J> {
                 let mut r = Vec::new();
                 if n_unique(&caps) > 1 {
                     r.push("caps-differ");
+                }
+                if annex_cite_dup {
+                    r.push("duplicate-target");
                 }
                 if caps_differ {
                     r.push("annex-caps-differ");
@@ -1708,6 +1764,7 @@ mod tests {
                 title: "과태료의 부과기준".into(),
                 text: "(단위: 만원)\n┃ 순번 ┃ 위반행위 ┃ 과태료 ┃\n┃ 1 ┃ 법 제10조제1항부터 제3항까지 위반 ┃ 500 ┃\n┃ 2 ┃ 법 제10조제3항부터 제1항까지 위반 ┃ 500 ┃\n".into(),
             }],
+            ..Default::default()
         };
 
         let raw_laws = [make_parent(false), make_decree()];
@@ -1769,15 +1826,16 @@ mod tests {
             ],
             annexes: vec![],
             codes_sorted: vec![10000, 11000, 12000],
+            ..Default::default()
         }];
         let ctx = Ctx::new(&laws);
         let mut memo = Memo::default();
         let mut w = W { c: &ctx, m: &mut memo };
-        let caps_par = w.unit_caps("「시험법」 제10조 및 제11조에 따른 과태료", None, None, false);
+        let caps_par = w.unit_caps("「시험법」 제10조 및 제11조에 따른 과태료", None, None, None, false);
         assert!(caps_par.contains(&BigInt::from(1_000_000i64)), "제10조 상한 누락: {caps_par:?}");
         assert!(caps_par.contains(&BigInt::from(5_000_000i64)), "병렬 제11조 상한 누락: {caps_par:?}");
 
-        let caps_rng = w.unit_caps("「시험법」 제10조부터 제12조까지에 따른 과태료", None, None, false);
+        let caps_rng = w.unit_caps("「시험법」 제10조부터 제12조까지에 따른 과태료", None, None, None, false);
         assert!(caps_rng.contains(&BigInt::from(5_000_000i64)), "범위 중간 제11조 상한 누락: {caps_rng:?}");
         assert!(caps_rng.contains(&BigInt::from(10_000_000i64)), "범위 끝 제12조 상한 누락: {caps_rng:?}");
 

@@ -903,6 +903,14 @@ pub fn scan_dec(laws: &[Law], by_name: &HashMap<String, usize>, di: usize, cache
     };
     let parent = &laws[pi];
     let punits = units(parent);
+    let parent_dup_loc = |la: i64, lp: i64| -> bool {
+        parent.dup_articles.contains(&la)
+            || if lp == 0 {
+                parent.dup_paras.iter().any(|&(ac, _)| ac == la)
+            } else {
+                parent.dup_paras.contains(&(la, lp))
+            }
+    };
     let dunits = units(dec);
     for (art, para, item, text) in &dunits {
         for (what, where_, vtext, bad) in definitions(text) {
@@ -934,7 +942,7 @@ pub fn scan_dec(laws: &[Law], by_name: &HashMap<String, usize>, di: usize, cache
                         }
                     }
                 }
-                if ic.len() == 1 {
+                if ic.len() == 1 && !parent_dup_loc(la, lp) {
                     pair_items(
                         ic.pop().unwrap(),
                         dec,
@@ -953,6 +961,10 @@ pub fn scan_dec(laws: &[Law], by_name: &HashMap<String, usize>, di: usize, cache
                     continue;
                 }
                 why.push(if ic.is_empty() { "noCap" } else { "ambiguousCap" }.into());
+                continue;
+            }
+            if parent_dup_loc(la, lp) {
+                why.push("ambiguousCap".into());
                 continue;
             }
             if cs.len() > 1 {
@@ -1033,6 +1045,20 @@ pub fn scan_dec(laws: &[Law], by_name: &HashMap<String, usize>, di: usize, cache
             if cs.is_empty() {
                 why.push("assign:noCap".into());
                 continue;
+            }
+            if parent_dup_loc(la, lp) {
+                why.push("assign:ambiguousCap".into());
+                continue;
+            }
+            if cs.len() > 1 {
+                // #817: 조 본문과 항 본문에 같은 한도가 겹쳐 두 번 잡힌 것은 같은 한도다.
+                let mut uniq: Vec<Cap> = Vec::new();
+                for c in cs {
+                    if !uniq.iter().any(|p| p.kind == c.kind && p.bounds == c.bounds && p.ctext == c.ctext) {
+                        uniq.push(c);
+                    }
+                }
+                cs = uniq;
             }
             if cs.len() > 1 {
                 why.push("assign:ambiguousCap".into());

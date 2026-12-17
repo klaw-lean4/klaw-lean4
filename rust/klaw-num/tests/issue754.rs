@@ -8,7 +8,7 @@ use klaw_num::json::J;
 use klaw_num::karith::{self, E, Tok};
 use klaw_num::kcap::{self, CapsCache};
 use klaw_num::kfine;
-use klaw_num::laws::{Annex, Article, Item, Law, Para};
+use klaw_num::laws::{Annex, Article, Law};
 use num_bigint::BigInt;
 use serde_json::json;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -353,6 +353,7 @@ fn fine_law(name: &str, kind: &str, articles: Vec<Article>) -> Law {
         articles,
         annexes: vec![],
         codes_sorted: codes,
+        ..Default::default()
     }
 }
 

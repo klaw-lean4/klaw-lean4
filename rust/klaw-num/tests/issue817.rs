@@ -70,6 +70,7 @@ fn fine_law(id: &str, name: &str, kind: &str, context: bool, articles: Vec<Artic
         articles,
         annexes: vec![],
         codes_sorted: codes,
+        ..Default::default()
     }
 }
 
@@ -351,23 +352,83 @@ fn issue817_law_from_value_requires_core_fields() {
     assert_eq!(laws::level_of(Some("법률"), "민법"), 1);
 }
 
-/// 4.4 같은 조 코드·항 번호·별표 번호 중복은 멈춘다. 삭제된 조의 코드는 `codes_sorted` 에 남지 않는다.
+/// 4.4 같은 조 코드·항 번호·별표 번호 중복은 실제 말뭉치에도 존재하므로 전체 실행을 패닉으로 멈추지 않고
+/// `dup_articles`·`dup_paras` 와 모호성 표지(`ambiguous`·`duplicate-target`·`annex-duplicate-number`·`ambiguousCap`)로 남긴다.
+/// 삭제된 조의 코드는 `codes_sorted` 에 남지 않는다.
 #[test]
 fn issue817_duplicate_codes_and_deleted_article_codes() {
-    let art = |code: i64, paras: Vec<serde_json::Value>| json!({"code": code, "deleted": false, "paras": paras, "text": ""});
-    let dup_art = json!({"id": "L", "name": "법", "articles": [art(10000, vec![]), art(10000, vec![])], "annexes": []});
-    assert!(catch_unwind(AssertUnwindSafe(|| Law::from_value(&dup_art))).is_err(), "중복 조 코드를 받음");
+    let dup_art_parent = Law::from_value(&json!({
+        "id": "P_DA", "name": "시험법", "kind": "법률", "context": false,
+        "articles": [
+            {"code": 10000, "title": "과태료", "deleted": false, "paras": [], "text": "제10조(과태료) 100만원 이하의 과태료를 부과한다."},
+            {"code": 10000, "title": "과태료", "deleted": false, "paras": [], "text": "제10조(과태료) 100만원 이하의 과태료를 부과한다."}
+        ],
+        "annexes": []
+    }));
+    assert!(dup_art_parent.dup_articles.contains(&10000), "중복 조 코드가 기록되지 않음");
+    let dec = Law::from_value(&json!({
+        "id": "D_DA", "name": "시험법 시행령", "kind": "대통령령", "context": false,
+        "articles": [
+            {"code": 3000, "title": "부과기준", "deleted": false, "paras": [], "text": "제3조(부과기준) 법 제10조에 따른 과태료는 200만원으로 하며 별표 1과 같다."}
+        ],
+        "annexes": [
+            {"kind": 1, "code": 1000, "title": "별표 1", "text": "(단위: 만원)\n│ 순번 │ 위반행위 │ 과태료 │\n│ 1 │ 법 제10조 위반 │ 150 │\n"},
+            {"kind": 1, "code": 1000, "title": "별표 1(후면)", "text": "(단위: 만원)\n│ 순번 │ 위반행위 │ 과태료 │\n│ 1 │ 기타 위반 │ 50 │\n"}
+        ]
+    }));
+    let laws = [dup_art_parent, dec];
+    let ctx = kfine::Ctx::new(&laws);
+    let mut memo = kfine::Memo::default();
+    let recs: Vec<serde_json::Value> =
+        kfine::law_fines(&ctx, &mut memo, 1).iter().map(|j| serde_json::from_str(&j.dump()).unwrap()).collect();
+    assert_eq!(recs.len(), 3, "{recs:?}");
+    // 같은 상한(100만원)이 두 벌 잡혀도 조 번호가 중복이면 침묵 병합 대신 ambiguous=true 로 표시한다.
+    assert_eq!(recs[0]["ambiguous"], json!(true), "중복 조 상한이 모호성 없이 합쳐짐: {:?}", recs[0]);
+    let r1_reasons: Vec<&str> = recs[1]["amb_reason"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    assert!(r1_reasons.contains(&"duplicate-target"), "{r1_reasons:?}");
+    assert!(r1_reasons.contains(&"annex-duplicate-number"), "{r1_reasons:?}");
 
-    let dup_para = json!({"id": "L", "name": "법", "articles": [
-        {"code": 10000, "deleted": false, "paras": [{"no": 1, "text": "a"}, {"no": 1, "text": "b"}], "text": ""}
-    ], "annexes": []});
-    assert!(catch_unwind(AssertUnwindSafe(|| Law::from_value(&dup_para))).is_err(), "중복 항 번호를 받음");
+    let dup_para_parent = Law::from_value(&json!({
+        "id": "P_DP", "name": "항중복법", "kind": "법률", "context": false,
+        "articles": [{
+            "code": 3000, "title": "한도", "deleted": false, "text": "제3조(한도)",
+            "paras": [
+                {"no": 1, "deleted": false, "items": [], "text": "① 요율은 100분의 30 이하의 범위에서 대통령령으로 정하는 비율로 한다."},
+                {"no": 1, "deleted": false, "items": [], "text": "① 요율은 100분의 30 이하의 범위에서 대통령령으로 정하는 비율로 한다."}
+            ]
+        }],
+        "annexes": []
+    }));
+    assert!(dup_para_parent.dup_paras.contains(&(3000, 1)), "중복 항 번호가 기록되지 않음");
+    let dup_para_dec = Law::from_value(&json!({
+        "id": "D_DP", "name": "항중복법 시행령", "kind": "대통령령", "context": false,
+        "articles": [{
+            "code": 2000, "title": "비율", "deleted": false, "paras": [],
+            "text": "제2조(비율) 법 제3조제1항에서 “대통령령으로 정하는 비율”이란 100분의 20을 말한다."
+        }],
+        "annexes": []
+    }));
+    let (pairs, why) = kcap::scan(&[dup_para_parent, dup_para_dec], 1).unwrap();
+    assert!(pairs.is_empty(), "중복 항 번호 한도를 조용히 짝지음: {}", pairs.len());
+    assert!(why.iter().any(|(k, n)| k == "ambiguousCap" && *n == 1), "{why:?}");
 
-    let dup_annex = json!({"id": "L", "name": "법", "articles": [], "annexes": [
-        {"kind": 1, "code": 1000, "title": "별표 1", "text": "a"},
-        {"kind": 1, "code": 1000, "title": "별표 1", "text": "b"}
-    ]});
-    assert!(catch_unwind(AssertUnwindSafe(|| Law::from_value(&dup_annex))).is_err(), "중복 별표 번호를 받음");
+    // 같은 항 번호 중 하나만 삭제된 경우(영덕군 조례 제8조 ①삭제 + ①현행) 현행 항이 삭제 항으로 지워지지 않는다.
+    let del_and_live_para = Law::from_value(&json!({
+        "id": "P_DL", "name": "삭제공존법", "kind": "법률", "context": true,
+        "articles": [{
+            "code": 8000, "title": "과태료", "deleted": false, "text": "",
+            "paras": [
+                {"no": 1, "text": "", "deleted": true, "items": []},
+                {"no": 1, "text": "", "deleted": false, "items": []}
+            ],
+            "fine_text": {
+                "all": "제8조(과태료) 삭제 300만원 이하의 과태료를 부과한다.",
+                "paras": [[1, "삭제"], [1, "300만원 이하의 과태료를 부과한다."]]
+            }
+        }],
+        "annexes": []
+    }));
+    assert!(del_and_live_para.articles[0].deleted_paras.is_empty(), "현행 사본이 있는 항 번호를 삭제로 지움");
 
     let l = Law::from_value(&json!({"id": "L", "name": "법", "articles": [
         {"code": 10000, "deleted": false, "text": "제10조(과태료) 100만원 이하의 과태료를 부과한다.", "paras": []},

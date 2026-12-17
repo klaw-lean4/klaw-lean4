@@ -59,8 +59,12 @@ pub struct Law {
     pub context: bool,
     pub articles: Vec<Article>,
     pub annexes: Vec<Annex>,
-    /// sorted({a["code"] for a in articles})
+    /// sorted({a["code"] for a in articles if not a["deleted"]})
     pub codes_sorted: Vec<i64>,
+    /// 같은 번호로 두 번 이상 나온 조 코드 (법령 전체 실행을 멈추지 않고 인용 모호성으로 남긴다, #817).
+    pub dup_articles: HashSet<i64>,
+    /// 같은 번호로 두 번 이상 나온 (조 코드, 항 번호) (#817).
+    pub dup_paras: HashSet<(i64, i64)>,
 }
 
 /// 문자열 칸. 없거나 null 이면 빈 문자열, 그 밖의 형이면 멈춘다(#754).
@@ -141,11 +145,14 @@ impl Law {
         let mut articles = Vec::new();
         let mut codes_sorted = Vec::new();
         let mut seen_codes: HashSet<i64> = HashSet::new();
+        let mut dup_articles: HashSet<i64> = HashSet::new();
+        let mut dup_paras: HashSet<(i64, i64)> = HashSet::new();
         for a in raw_articles {
             let code = i_of(a.get("code"), "조 번호");
-            // #817: 같은 조 코드가 두 번 나오면 상한이 한데 합쳐지므로 멈춘다.
-            if !seen_codes.insert(code) {
-                panic!("법령 {} 의 조 코드가 중복된다: {}", id, code);
+            // #817: 실제 원문(행정규칙·자치법규·시행일 다른 공존 조문)에도 같은 조 코드가 존재하므로
+            // 전체 빌드를 패닉으로 멈추지 않고 경고를 남기며 `dup_articles` 에 기록해 모호한 상한/한도로 처리한다.
+            if !seen_codes.insert(code) && dup_articles.insert(code) {
+                eprintln!("경고: 법령 {} ({:?}) 의 조 코드가 중복된다: {}", id, name, code);
             }
             let deleted = truthy(a.get("deleted"));
             // #817: 삭제된 조의 코드는 범위 전개에 쓰지 않는다.
@@ -173,20 +180,29 @@ impl Law {
                 Some(Value::String(s)) => Some(s.clone()),
                 Some(other) => panic!("조 text 이(가) 문자열이 아니다: {}", other),
             };
-            let deleted = truthy(a.get("deleted"));
             let raw_paras = arr(a.get("paras"), "조 paras");
-            // #817: 같은 항 번호가 두 번 나오면 본문이 합쳐지므로 멈추고, 삭제된 항 번호는 따로 남긴다.
-            let mut deleted_paras: Vec<i64> = Vec::new();
+            // #817: 실제 법령 XML 에도 원문자 중복으로 같은 항 번호가 있으므로 패닉 대신 경고하고
+            // `dup_paras` 에 기록하며, 삭제되지 않은 사본이 하나라도 있으면 삭제된 항으로 치지 않는다.
             let mut seen_paras: HashSet<i64> = HashSet::new();
+            let mut non_deleted_paras: HashSet<i64> = HashSet::new();
+            let mut cand_deleted_paras: Vec<i64> = Vec::new();
             for p in raw_paras {
                 let no = i_of(p.get("no"), "항 번호");
-                if !seen_paras.insert(no) {
-                    panic!("조 {} 의 항 번호가 중복된다: {}", code, no);
+                if !seen_paras.insert(no) && dup_paras.insert((code, no)) {
+                    eprintln!("경고: 법령 {} ({:?}) 조 {} 의 항 번호가 중복된다: {}", id, name, code, no);
                 }
                 if truthy(p.get("deleted")) {
-                    deleted_paras.push(no);
+                    if !cand_deleted_paras.contains(&no) {
+                        cand_deleted_paras.push(no);
+                    }
+                } else {
+                    non_deleted_paras.insert(no);
                 }
             }
+            let deleted_paras: Vec<i64> = cand_deleted_paras
+                .into_iter()
+                .filter(|no| !non_deleted_paras.contains(no))
+                .collect();
             // 문맥 골격(`context: true`)에서 조·항·호·목 본문이 모두 비어 있으면
             // `codes_sorted` 와 `fine_text` 만 보존하고 빈 `Para`/`Item` 트리는 적재하지 않는다 (#576).
             if context && text.as_deref().unwrap_or("").is_empty() && !para_array_has_text(raw_paras) {
@@ -241,14 +257,16 @@ impl Law {
             Vec::new()
         } else {
             let mut seen_annex: HashSet<(i64, i64)> = HashSet::new();
+            let mut warned_annex: HashSet<(i64, i64)> = HashSet::new();
             raw_annexes
                 .iter()
                 .map(|x| {
                     let kind = i_of(x.get("kind"), "별표 구분");
                     let code = i_of(x.get("code"), "별표 번호");
-                    // #817: 같은 번호의 별표가 두 번 나오면 어느 쪽 상한인지 정해지지 않으므로 멈춘다.
-                    if !seen_annex.insert((kind, code)) {
-                        panic!("법령 {} 의 별표 번호가 중복된다: kind {} code {}", id, kind, code);
+                    // #817: 실제 자치법규·행정규칙에는 같은 번호의 별표·별지 서식이 여럿 공존하므로 패닉하지 않고
+                    // 경고를 남기며, `kfine` 의 `annex-duplicate-number` 모호성 표지로 이어지게 한다.
+                    if !seen_annex.insert((kind, code)) && warned_annex.insert((kind, code)) {
+                        eprintln!("경고: 법령 {} ({:?}) 의 별표 번호가 중복된다: kind {} code {}", id, name, kind, code);
                     }
                     Annex {
                         kind,
@@ -259,6 +277,7 @@ impl Law {
                 })
                 .collect()
         };
+        // 모든 사본이 삭제된 조 번호만 제외하고, 현행 사본이 하나라도 있으면 `codes_sorted` 에 남긴다.
         codes_sorted.sort();
         codes_sorted.dedup();
         Law {
@@ -273,6 +292,8 @@ impl Law {
             articles,
             annexes,
             codes_sorted,
+            dup_articles,
+            dup_paras,
         }
     }
 }
