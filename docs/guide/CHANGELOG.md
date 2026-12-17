@@ -5,6 +5,9 @@ Newest first. Format: `- [chapter id] what changed and why (#issue)`.
 
 ## 2026-12-17
 
+- [읽기 전에·자주 묻는 질문·기여와 협업 규칙(한·영) / preface, faq, contributing] 해설서 검사·빌드가 `klaw-tools guide-check`·`guide-build` 로 옮겨진 뒤에도 남아 있던 삭제된 파이썬 스크립트(`scripts/guide_check.py`, `scripts/guide_build.py`, `scripts/mention_audit.py`) 안내를 실제 명령으로 바꿨습니다. 유지 절차를 그대로 따르면 첫 단계에서 막히던 곳입니다. (#712)
+- [preface, faq, contributing] Replaced references to the removed Python helper scripts (`scripts/guide_check.py`, `scripts/guide_build.py`, `scripts/mention_audit.py`) with the actual `klaw-tools guide-check`, `guide-build`, and `mention-audit` commands, so the maintenance procedure no longer stalls at step 1. (#712)
+
 - [기록만 / log only] `klaw-check` 부칙의 타법개정 조문 상태가 제목 없는 조문·새 부칙 머리에서 끝나고, 헌재 주문의 겹친 개정연혁 괄호와 항 번호 없는 조문의 호 단위 대상(`제2조 제1호`)을 제대로 다루게 고쳤습니다. 장 본문에 적힌 동작(타법개정 부칙 제외, 삭제된 항·호면 신호 없음)이 그대로 지켜지도록 만든 수정입니다. (#600)
 - [log only] Fixed `klaw-check` so the other-law amendment state in addenda ends at untitled articles and new addendum heads, and so Constitutional Court orders with nested amendment-history parentheses and item-level targets in unnumbered-paragraph articles (`Article 2 item 1`) are handled as documented. (#600)
 

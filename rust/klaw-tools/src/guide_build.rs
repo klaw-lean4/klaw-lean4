@@ -350,7 +350,13 @@ fn write_manifest_entry(
 
 fn build_one(root: &Path, lang: &str, fonts: &Fonts, out_dir: &Path, md_only: bool) -> i32 {
     // pandoc 실행 도중 원문이 바뀌어도 빌드한 입력 기준 해시만 manifest 에 기록되도록 읽기 전에 스냅샷한다 (#630).
-    let src_hash = source_hash(root, lang);
+    let src_hash = match source_hash(root, lang) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("FAIL: {e}");
+            return 1;
+        }
+    };
     let (chapters, errors) = load_chapters(root);
     let lang_errors: Vec<&String> = errors
         .iter()
@@ -366,7 +372,14 @@ fn build_one(root: &Path, lang: &str, fonts: &Fonts, out_dir: &Path, md_only: bo
     let basis = git(root, &["rev-parse", "--short=12", "HEAD"]).unwrap_or_else(|| "unknown".into());
     let built = today_iso();
     let md = assemble(root, lang, &chs);
-    if source_hash(root, lang) != src_hash {
+    let unchanged = match source_hash(root, lang) {
+        Ok(h) => h == src_hash,
+        Err(e) => {
+            eprintln!("FAIL: {e}");
+            return 1;
+        }
+    };
+    if !unchanged {
         eprintln!("빌드 입력을 읽는 동안 docs/guide/{lang}/ 원문이 변경되었습니다.");
         return 1;
     }

@@ -3,8 +3,8 @@
   "chapters": [
     {
       "basis_commit": {
-        "en": "949dafa07aee",
-        "ko": "949dafa07aee"
+        "en": "c47dca262372",
+        "ko": "c47dca262372"
       },
       "files": {
         "en": "docs/guide/en/00-preface.md",
@@ -37,8 +37,8 @@
         "ko": "읽기 전에"
       },
       "updated": {
-        "en": "2026-12-10",
-        "ko": "2026-12-10"
+        "en": "2026-12-17",
+        "ko": "2026-12-17"
       }
     },
     {
@@ -843,7 +843,7 @@
     {
       "basis_commit": {
         "en": "4b62181eaa67",
-        "ko": "4b62181eaa67"
+        "ko": "c47dca262372"
       },
       "files": {
         "en": "docs/guide/en/16-contributing-and-workflow.md",
@@ -887,7 +887,7 @@
       },
       "updated": {
         "en": "2026-12-11",
-        "ko": "2026-12-11"
+        "ko": "2026-12-17"
       }
     },
     {
@@ -1035,8 +1035,8 @@
     },
     {
       "basis_commit": {
-        "en": "7aac3d8c4378",
-        "ko": "7aac3d8c4378"
+        "en": "c47dca262372",
+        "ko": "c47dca262372"
       },
       "files": {
         "en": "docs/guide/en/91-faq.md",
@@ -1072,8 +1072,8 @@
         "ko": "자주 묻는 질문"
       },
       "updated": {
-        "en": "2026-12-11",
-        "ko": "2026-12-11"
+        "en": "2026-12-17",
+        "ko": "2026-12-17"
       }
     }
   ],
