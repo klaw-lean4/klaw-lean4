@@ -809,6 +809,7 @@ fn is_hidden_span(n: Node) -> bool {
 }
 
 fn collect_elem_text(n: Node, out: &mut String) {
+    // 깊은 중첩은 `check_depth` 가 먼저 거부하므로(roxmltree 해석기 자체가 재귀다) 이 재귀는 1024 겹을 넘지 않는다.
     for ch in n.children() {
         if ch.is_text() {
             if let Some(t) = ch.text() {
@@ -1660,10 +1661,12 @@ fn first_child_tag_text(parent: Node, tags: &[&str]) -> String {
     String::new()
 }
 
-fn parse_statute_doc(doc: &str, path: &str) -> Result<Option<Law>, String> {
-    let mut law = crate::parse_law_xml(path, false, None, false)?;
+fn parse_statute_doc(doc: &str, path: &str) -> Result<(Option<Law>, crate::Repairs), String> {
+    let parsed = crate::parse_law_xml_report(path, false, None, false)?;
+    let repairs = parsed.repairs;
+    let mut law = parsed.law;
     if law.id.is_empty() {
-        return Ok(None);
+        return Ok((None, repairs));
     }
     let stem = file_stem_str(path);
     let prefix = doc.to_ascii_uppercase();
@@ -1693,7 +1696,7 @@ fn parse_statute_doc(doc: &str, path: &str) -> Result<Option<Law>, String> {
     law.level = Some(lv);
     law.fam = Some(fk);
     law.doc_stats = Some(st);
-    Ok(Some(law))
+    Ok((Some(law), repairs))
 }
 
 fn parse_elaw(root: Node, path: &str, sha: String) -> Option<Law> {
@@ -2444,8 +2447,22 @@ fn parse_list_catalog(kind: &str, root: Node, path: &str, sha: String) -> Option
     Some(law)
 }
 
+/// roxmltree 는 재귀라 깊은 중첩에서 스택이 넘친다: 풀기 전에 깊이를 재어 명시 오류로 거부한다(#763).
+fn check_depth(xml: &str) -> Result<(), String> {
+    let d = crate::dom::nesting_depth(xml);
+    if d > crate::dom::MAX_DEPTH {
+        return Err(format!("XML 오류: document is nested too deeply (depth {d} > {})", crate::dom::MAX_DEPTH));
+    }
+    Ok(())
+}
+
 /// 비법령 XML 하나를 `Law` 레코드로 바꾼다. 해당 유형 문서가 아니거나 별표가 없으면 `Ok(None)`.
 pub fn parse_doc_xml(path: &str, doc: &str) -> Result<Option<Law>, String> {
+    Ok(parse_doc_xml_report(path, doc)?.0)
+}
+
+/// `parse_doc_xml` 과 같고, 손상 수리 사실을 함께 돌려준다(#763).
+pub fn parse_doc_xml_report(path: &str, doc: &str) -> Result<(Option<Law>, crate::Repairs), String> {
     let Some(cat) = category_of(doc) else {
         return Err(format!("알 수 없는 문서 유형: {doc}"));
     };
@@ -2454,19 +2471,27 @@ pub fn parse_doc_xml(path: &str, doc: &str) -> Result<Option<Law>, String> {
     }
     let raw = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let sha = hex_sha256(&raw);
-    let xml = match std::str::from_utf8(&raw) {
-        Ok(s) => s.to_string(),
-        Err(_) => {
-            let (cow, _, _) = encoding_rs::EUC_KR.decode(&raw);
-            cow.into_owned()
-        }
-    };
+    // 법령 경로와 같은 디코드 정책을 쓴다: 선언의 encoding 을 읽고, 실패는 오류로 낸다(#763).
+    let decoded = crate::decode(&raw).map_err(|e| format!("{path}: {e}"))?;
+    let xml = decoded.into_owned();
+    let mut repairs = crate::Repairs::default();
     let sanitized;
+    check_depth(&xml)?;
     let parsed = match Document::parse(&xml) {
         Ok(d) => d,
         Err(e) => {
-            sanitized = crate::sanitize_xml_lossy(&xml);
-            Document::parse(&sanitized).map_err(|_| format!("{path}: XML 오류: {e}"))?
+            let (fixed, r) = crate::sanitize_xml_lossy_report(&xml);
+            if r.is_empty() {
+                return Err(format!("{path}: XML 오류: {e}"));
+            }
+            sanitized = fixed;
+            match Document::parse(&sanitized) {
+                Ok(d) => {
+                    repairs = r;
+                    d
+                }
+                Err(_) => return Err(format!("{path}: XML 오류: {e}")),
+            }
         }
     };
     let root = parsed.root_element();
@@ -2484,7 +2509,7 @@ pub fn parse_doc_xml(path: &str, doc: &str) -> Result<Option<Law>, String> {
             DocCategory::Statute => unreachable!(),
         }
     };
-    Ok(res)
+    Ok((res, repairs))
 }
 
 #[cfg(test)]

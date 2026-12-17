@@ -193,6 +193,10 @@ impl<'a> Dom<'a> {
     /// `s` 는 디코드하고 줄끝을 정규화한 글 (`normalize_eol`).
     pub fn parse(s: &'a str, strict: bool) -> Result<Dom<'a>, String> {
         if strict || has_doctype(s) {
+            let d = nesting_depth(s);
+            if d > MAX_DEPTH {
+                return Err(format!("XMLSyntaxError: document is nested too deeply (depth {d} > {MAX_DEPTH})"));
+            }
             return Self::parse_rox(s);
         }
         Self::parse_quick(s)
@@ -237,10 +241,20 @@ impl<'a> Dom<'a> {
                 if a.value.contains(&b'<') {
                     return Err("XMLSyntaxError: Unescaped '<' not allowed in attributes values".into());
                 }
+                // 속성값도 본문과 같은 기준으로 본다: 정의되지 않은 엔티티와 비허용 문자 참조를 거부한다(#763).
+                let raw = std::str::from_utf8(&a.value).map_err(|x| err(&x))?;
+                let un = quick_xml::escape::unescape(raw).map_err(|x| err(&x))?;
+                if matches!(un, Cow::Owned(_)) && !un.chars().all(is_xml_char) {
+                    return Err("XMLSyntaxError: xmlParseCharRef: invalid xmlChar value".into());
+                }
                 let k = a.key.as_ref();
                 if k == b"xmlns" {
                     dflt = !a.value.is_empty();
                 } else if let Some(p) = k.strip_prefix(b"xmlns:") {
+                    // 접두어에 건 이름공간은 비울 수 없다(`xmlns:p=""`). 기본 이름공간(`xmlns=""`)만 끌 수 있다.
+                    if a.value.is_empty() {
+                        return Err("XMLSyntaxError: Empty XML namespace is not allowed".into());
+                    }
                     prefixes.push((depth, p.to_vec()));
                 }
             }
@@ -313,6 +327,7 @@ impl<'a> Dom<'a> {
         let opt = roxmltree::ParsingOptions { allow_dtd: true, nodes_limit: u32::MAX };
         let doc = roxmltree::Document::parse_with_options(s, opt).map_err(|e| format!("XMLSyntaxError: {}", e))?;
         let mut b = Builder::new();
+        // 깊은 중첩은 `MAX_DEPTH` 가 먼저 거부하므로(roxmltree 해석기 자체가 재귀다) 이 재귀는 1024 겹을 넘지 않는다.
         fn walk<'a>(b: &mut Builder<'a>, n: roxmltree::Node) -> Result<(), String> {
             for c in n.children() {
                 if c.is_element() {
@@ -356,12 +371,118 @@ fn bad_char(b: &[u8]) -> Option<u32> {
 }
 
 /// XML 1.0 Char
-fn is_xml_char(c: char) -> bool {
+pub(crate) fn is_xml_char(c: char) -> bool {
     matches!(c as u32, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF)
 }
 
+/// roxmltree 로 읽을 때 허용하는 가장 깊은 중첩. roxmltree 의 해석기가 재귀라, 이보다 깊으면
+/// 스택이 넘쳐 프로세스가 중단된다(3만 겹에서 확인). 그래서 풀기 전에 깊이를 재어 명시 오류로 거부한다(#763).
+pub(crate) const MAX_DEPTH: usize = 1024;
+
+/// 요소 중첩의 최대 깊이를 센다. 주석·CDATA·처리명령·DOCTYPE·속성값 안의 `<` 는 세지 않는다.
+pub(crate) fn nesting_depth(s: &str) -> usize {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut max = 0usize;
+    while i < b.len() {
+        if b[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let rest = &s[i..];
+        if rest.starts_with("<!--") {
+            i += rest[4..].find("-->").map_or(rest.len(), |p| 4 + p + 3);
+            continue;
+        }
+        if rest.starts_with("<![CDATA[") {
+            i += rest[9..].find("]]>").map_or(rest.len(), |p| 9 + p + 3);
+            continue;
+        }
+        if rest.starts_with("<?") {
+            i += rest[2..].find("?>").map_or(rest.len(), |p| 2 + p + 2);
+            continue;
+        }
+        if rest.starts_with("<!") {
+            // DOCTYPE (내부 부분집합의 `[...]` 포함)
+            let mut j = 2usize;
+            let mut bracket = false;
+            while j < rest.len() {
+                match rest.as_bytes()[j] {
+                    b'[' => bracket = true,
+                    b']' => bracket = false,
+                    b'>' if !bracket => break,
+                    _ => {}
+                }
+                j += 1;
+            }
+            i += (j + 1).min(rest.len());
+            continue;
+        }
+        // 시작·끝 태그: 따옴표 안의 `>` 는 태그 끝이 아니다
+        let mut j = 1usize;
+        let mut quote = 0u8;
+        let mut self_close = false;
+        while j < rest.len() {
+            let c = rest.as_bytes()[j];
+            if quote != 0 {
+                if c == quote {
+                    quote = 0;
+                }
+            } else if c == b'"' || c == b'\'' {
+                quote = c;
+            } else if c == b'>' {
+                self_close = rest.as_bytes()[j - 1] == b'/';
+                j += 1;
+                break;
+            }
+            j += 1;
+        }
+        let closing = rest.as_bytes().get(1) == Some(&b'/');
+        if closing {
+            depth = depth.saturating_sub(1);
+        } else if !self_close {
+            depth += 1;
+            if depth > max {
+                max = depth;
+            }
+        }
+        i += j.min(rest.len());
+    }
+    max
+}
+
+/// 루트 요소 앞자리의 **실제 DOCTYPE 선언**만 본다(#763).
+/// 주석·CDATA·처리명령·속성값 안의 같은 문자열은 세지 않는다. DOCTYPE 은 루트 앞에만 올 수 있으므로
+/// 루트 요소가 시작하는 자리에서 멈춘다.
 fn has_doctype(s: &str) -> bool {
-    s.contains("<!DOCTYPE")
+    let mut i = 0usize;
+    while i < s.len() {
+        let rest = &s[i..];
+        if rest.starts_with("<!--") {
+            match rest[4..].find("-->") {
+                Some(p) => i += 4 + p + 3,
+                None => return false,
+            }
+            continue;
+        }
+        if rest.starts_with("<?") {
+            match rest[2..].find("?>") {
+                Some(p) => i += 2 + p + 2,
+                None => return false,
+            }
+            continue;
+        }
+        if rest.starts_with("<!") {
+            return rest[2..].starts_with("DOCTYPE");
+        }
+        if rest.starts_with('<') {
+            // 루트 요소의 시작 태그: DOCTYPE 은 이미 지나갔다
+            return false;
+        }
+        i += rest.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+    }
+    false
 }
 
 /// 줄끝 정규화 (XML 1.0 2.11): \r\n 과 홀로 선 \r 을 \n 으로. 문자 참조 &#13; 는 이 뒤에 풀리므로 \r 로 남는다.

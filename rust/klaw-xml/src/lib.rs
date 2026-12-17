@@ -809,70 +809,379 @@ fn hex(bytes: &[u8]) -> String {
     s
 }
 
-/// 바이트 → 글. lxml 처럼 BOM 과 XML 선언의 encoding 을 따른다 (말뭉치는 모두 UTF-8).
-fn decode(raw: &[u8]) -> R<std::borrow::Cow<'_, str>> {
-    if let Some((enc, n)) = encoding_rs::Encoding::for_bom(raw) {
-        let (t, had_err) = enc.decode_without_bom_handling(&raw[n..]);
-        return if had_err { Err(format!("XMLSyntaxError: invalid {}", enc.name())) } else { Ok(t) };
+/// XML 선언(`<?xml … ?>`)의 의사 속성(pseudo-attribute). 문법(XML 1.0 2.8)에 맞게 읽고 검사한다(#763).
+#[derive(Default, Debug, PartialEq, Eq)]
+struct Decl {
+    version: String,
+    encoding: Option<String>,
+    standalone: Option<String>,
+}
+
+/// 선언을 문법대로 읽는다. 선언이 없으면 `None`. `encoding==="UTF-8"` 처럼 따옴표가 겹치거나
+/// 알 수 없는 속성·순서 위반이 있으면 오류다.
+fn parse_decl(text: &str) -> R<Option<Decl>> {
+    let Some(rest) = text.strip_prefix("<?xml") else {
+        return Ok(None);
+    };
+    if !rest.starts_with([' ', '\t', '\r', '\n']) {
+        return Ok(None); // `<?xml-stylesheet` 같은 처리명령
     }
-    let mut enc = encoding_rs::UTF_8;
-    if raw.starts_with(b"<?xml") {
-        let end = raw.iter().position(|&b| b == b'>').unwrap_or(raw.len());
-        let decl = String::from_utf8_lossy(&raw[..end]);
-        if let Some(i) = decl.find("encoding") {
-            let rest = decl[i + 8..].trim_start().trim_start_matches('=').trim_start();
-            let q = rest.chars().next().unwrap_or('"');
-            if let Some(label) = rest[q.len_utf8().min(rest.len())..].split(q).next() {
-                enc = encoding_rs::Encoding::for_label(label.trim().as_bytes())
-                    .ok_or_else(|| format!("LookupError: unknown encoding {}", label))?;
+    let mut s = rest;
+    let mut d = Decl::default();
+    let mut order: Vec<&str> = Vec::new();
+    loop {
+        s = s.trim_start_matches([' ', '\t', '\r', '\n']);
+        if s.starts_with("?>") {
+            break;
+        }
+        if s.is_empty() {
+            return Err("XMLSyntaxError: XML declaration not well-formed".into());
+        }
+        let name_end = s
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .unwrap_or(s.len());
+        let name = &s[..name_end];
+        if name.is_empty() {
+            return Err("XMLSyntaxError: XML declaration not well-formed".into());
+        }
+        s = s[name_end..].trim_start_matches([' ', '\t', '\r', '\n']);
+        let Some(r) = s.strip_prefix('=') else {
+            return Err(format!("XMLSyntaxError: XML declaration not well-formed: '{name}' needs '='"));
+        };
+        s = r.trim_start_matches([' ', '\t', '\r', '\n']);
+        let Some(quote) = s.chars().next().filter(|c| *c == '"' || *c == '\'') else {
+            return Err(format!("XMLSyntaxError: XML declaration not well-formed: value of '{name}' is not quoted"));
+        };
+        let after = &s[quote.len_utf8()..];
+        let Some(end) = after.find(quote) else {
+            return Err(format!("XMLSyntaxError: XML declaration not well-formed: value of '{name}' is not closed"));
+        };
+        let value = &after[..end];
+        s = &after[end + quote.len_utf8()..];
+        match name {
+            "version" => {
+                if !order.is_empty() {
+                    return Err("XMLSyntaxError: XML declaration not well-formed: 'version' must come first".into());
+                }
+                let num = value.strip_prefix("1.").unwrap_or("");
+                if num.is_empty() || !num.chars().all(|c| c.is_ascii_digit()) {
+                    return Err(format!("XMLSyntaxError: XML declaration not well-formed: unsupported version {value}"));
+                }
+                d.version = value.to_string();
+            }
+            "encoding" => {
+                if order.contains(&"standalone") {
+                    return Err("XMLSyntaxError: XML declaration not well-formed: 'encoding' must come before 'standalone'".into());
+                }
+                d.encoding = Some(value.to_string());
+            }
+            "standalone" => {
+                if value != "yes" && value != "no" {
+                    return Err(format!("XMLSyntaxError: XML declaration not well-formed: standalone is {value}"));
+                }
+                d.standalone = Some(value.to_string());
+            }
+            other => {
+                return Err(format!("XMLSyntaxError: XML declaration not well-formed: unknown attribute '{other}'"));
+            }
+        }
+        order.push(name);
+    }
+    if d.version.is_empty() {
+        return Err("XMLSyntaxError: XML declaration not well-formed: 'version' is missing".into());
+    }
+    Ok(Some(d))
+}
+
+/// XML 인코딩 이름(XML 1.0 4.3.3 EncName)만 정식 이름으로 바꾼다. WHATWG HTML 라벨 표는 쓰지 않는다.
+/// `utf8`·`latin1` 같은 HTML 라벨은 여기서 걸린다(#763).
+fn xml_encoding_name(label: &str) -> R<&'static str> {
+    let up = label.trim().to_ascii_uppercase();
+    Ok(match up.as_str() {
+        "UTF-8" => "UTF-8",
+        "UTF-16LE" => "UTF-16LE",
+        "UTF-16BE" => "UTF-16BE",
+        "ISO-8859-1" | "ISO8859-1" | "ISO_8859-1" => "ISO-8859-1",
+        "US-ASCII" | "ASCII" => "US-ASCII",
+        "EUC-KR" | "KS_C_5601-1987" | "KSC5601" | "CP949" | "MS949" | "UHC" => "EUC-KR",
+        "WINDOWS-1252" | "CP1252" => "WINDOWS-1252",
+        // `UTF-16` 은 BOM(또는 UTF-16 바이트 모양)이 정한다(아래에서 맞춘다).
+        "UTF-16" => "UTF-16",
+        _ => return Err(format!("XMLSyntaxError: unsupported encoding {label}")),
+    })
+}
+
+/// 정해진 이름으로 바이트를 푼다. 실패는 오류다(손실 디코드로 넘기지 않는다).
+fn decode_with(name: &str, raw: &[u8]) -> Result<String, String> {
+    if name == "UTF-8" {
+        return match std::str::from_utf8(raw) {
+            Ok(s) => Ok(s.to_string()),
+            Err(_) => Err("XMLSyntaxError: invalid UTF-8".to_string()),
+        };
+    }
+    if name == "US-ASCII" {
+        if let Some(b) = raw.iter().find(|&&b| b >= 0x80) {
+            return Err(format!("XMLSyntaxError: invalid US-ASCII byte 0x{b:02X}"));
+        }
+        // 모든 바이트가 7비트임을 확인했다
+        return Ok(String::from_utf8(raw.to_vec()).map_err(|_| "XMLSyntaxError: invalid US-ASCII".to_string())?);
+    }
+    if name == "ISO-8859-1" {
+        return Ok(encoding_rs::mem::decode_latin1(raw).into_owned());
+    }
+    let (t, had_err) = match name {
+        "WINDOWS-1252" => encoding_rs::WINDOWS_1252.decode_without_bom_handling(raw),
+        "EUC-KR" => encoding_rs::EUC_KR.decode_without_bom_handling(raw),
+        "UTF-16LE" => encoding_rs::UTF_16LE.decode_without_bom_handling(raw),
+        "UTF-16BE" => encoding_rs::UTF_16BE.decode_without_bom_handling(raw),
+        other => return Err(format!("XMLSyntaxError: unsupported encoding {other}")),
+    };
+    if had_err {
+        return Err(format!("XMLSyntaxError: invalid {name}"));
+    }
+    Ok(t.into_owned())
+}
+
+/// 본문 앞의 XML 선언(`<?xml … ?>`)을 ASCII 로 읽는다. UTF-8 로 풀리지 않으면 `None`.
+fn decl_head(body: &[u8]) -> Option<&str> {
+    if !body.starts_with(b"<?xml") {
+        return None;
+    }
+    let end = body.windows(2).position(|w| w == b"?>")?;
+    std::str::from_utf8(&body[..end + 2]).ok()
+}
+
+/// 바이트 → 글. BOM 과 XML 선언의 encoding 을 따르고, 둘이 어긋나면 진단한다(#763).
+/// BOM 이 없으면 첫 바이트 모양으로 UTF-16 을 알아본다(XML 1.0 부록 F).
+fn decode(raw: &[u8]) -> R<std::borrow::Cow<'_, str>> {
+    let (bom, bom_len) = match encoding_rs::Encoding::for_bom(raw) {
+        Some((e, n)) => (Some(e.name().to_string()), n),
+        None => (None, 0),
+    };
+    let body = &raw[bom_len..];
+    let from_bytes = if body.starts_with(b"\x3C\x00") {
+        Some("UTF-16LE")
+    } else if body.starts_with(b"\x00\x3C") {
+        Some("UTF-16BE")
+    } else {
+        None
+    };
+    let prov = match (&bom, from_bytes) {
+        (Some(b), Some(f)) if b.as_str() != f => {
+            return Err(format!("XMLSyntaxError: BOM says {b} but the bytes are {f}"));
+        }
+        (Some(b), _) => b.clone(),
+        (None, Some(f)) => f.to_string(),
+        (None, None) => "UTF-8".to_string(),
+    };
+    let utf16 = prov == "UTF-16LE" || prov == "UTF-16BE";
+    // 선언은 ASCII 이므로 본문을 풀기 전에 읽을 수 있다. UTF-16 은 풀고 나서 읽는다.
+    let decl = if utf16 {
+        None
+    } else {
+        match decl_head(body) {
+            Some(h) => parse_decl(h)?,
+            None => None,
+        }
+    };
+    let mut target = prov.clone();
+    if let Some(d) = &decl {
+        if let Some(label) = &d.encoding {
+            let want = xml_encoding_name(label)?;
+            let want = if want == "UTF-16" {
+                // `UTF-16` 은 BOM 이 정한다. BOM 도 UTF-16 바이트 모양도 없으면 UTF-8 로 읽을 수 없다.
+                match prov.as_str() {
+                    "UTF-16LE" | "UTF-16BE" => prov.as_str(),
+                    _ => return Err("XMLSyntaxError: encoding UTF-16 declared but the document is not UTF-16".into()),
+                }
+            } else {
+                want
+            };
+            if want != prov {
+                if bom.is_some() {
+                    return Err(format!("XMLSyntaxError: BOM says {prov} but the XML declaration says {label}"));
+                }
+                if from_bytes.is_some() {
+                    return Err(format!("XMLSyntaxError: the bytes are {prov} but the XML declaration says {label}"));
+                }
+                target = want.to_string();
             }
         }
     }
-    let (t, had_err) = enc.decode_without_bom_handling(raw);
-    if had_err {
-        return Err(format!("XMLSyntaxError: invalid {}", enc.name()));
+    let text = decode_with(&target, body)?;
+    if utf16 {
+        // 풀고 나서 선언을 읽어 BOM/바이트와 맞는지 본다.
+        if let Some(d) = parse_decl(&text)? {
+            if let Some(label) = d.encoding {
+                let want = xml_encoding_name(&label)?;
+                if want != "UTF-16" && want != prov {
+                    return Err(format!("XMLSyntaxError: the bytes are {prov} but the XML declaration says {label}"));
+                }
+            }
+        }
     }
-    Ok(t)
+    Ok(text.into())
+}
+
+/// 바이트 → 글. 문서 파서와 같은 정책(BOM·XML 선언의 encoding, 불일치 진단)으로 푼다(#763).
+pub fn decode_xml_bytes(raw: &[u8]) -> R<String> {
+    Ok(decode(raw)?.into_owned())
 }
 
 /// `parse_law_xml(path, is_ctx, part)`. 오류는 파이썬에서 예외가 나는 경우다.
 pub fn parse_law_xml(path: &str, is_ctx: bool, part: Option<(i64, i64)>, strict: bool) -> R<Law> {
+    Ok(parse_law_xml_report(path, is_ctx, part, strict)?.law)
+}
+
+/// 손상 수리(제어문자 제거, 맨 `&` 이스케이프)의 사실. 수리했는데 조용히 넘기지 않도록 레코드에 싣는다(#763).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Repairs {
+    /// XML 1.0 Char 가 아니어서 지운 글자 수
+    pub bad_chars: usize,
+    /// 이스케이프되지 않은 `&` 를 `&amp;` 로 바꾼 수
+    pub amps: usize,
+}
+
+impl Repairs {
+    pub fn is_empty(&self) -> bool {
+        self.bad_chars == 0 && self.amps == 0
+    }
+}
+
+/// 법령 한 건과, 그 파싱에서 실제로 일어난 수리.
+pub struct Parsed {
+    pub law: Law,
+    pub repairs: Repairs,
+}
+
+/// `parse_law_xml` 과 같고, 손상 수리 사실을 함께 돌려준다.
+pub fn parse_law_xml_report(path: &str, is_ctx: bool, part: Option<(i64, i64)>, strict: bool) -> R<Parsed> {
     let raw = std::fs::read(path).map_err(|e| format!("OSError: {}", e))?;
-    parse_law_bytes(path, &raw, is_ctx, part, strict)
+    parse_law_bytes_report(path, &raw, is_ctx, part, strict)
 }
 
 /// XML 1.0 비허용 제어문자(C0 등)를 제거하고 CDATA 밖의 이스케이프 안 된 `&` 를 `&amp;` 로 보정한다.
-/// 정상 XML 파싱이 실패했을 때만 폴백으로 사용한다.
+/// 정상 XML 파싱이 실패했을 때만 폴백으로 사용한다. 수리 사실은 [`sanitize_xml_lossy_report`] 로 받는다.
 pub fn sanitize_xml_lossy(xml: &str) -> String {
+    sanitize_xml_lossy_report(xml).0
+}
+
+/// [`sanitize_xml_lossy`] 와 같고, 무엇을 몇 개 고쳤는지 함께 돌려준다(#763).
+///
+/// 주석·CDATA·처리명령·속성값을 구분해 다룬다: CDATA 는 `<![CDATA[` 가 본문 자리에서 시작할 때만 열리고,
+/// 주석·처리명령·CDATA 안의 `&` 는 그 자리에서 이미 정당하므로 건드리지 않는다.
+pub fn sanitize_xml_lossy_report(xml: &str) -> (String, Repairs) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum M {
+        Text,
+        Comment,
+        Cdata,
+        Pi,
+        Tag,
+        Attr(char),
+    }
     let mut out = String::with_capacity(xml.len() + 32);
+    let mut rep = Repairs::default();
     let bytes = xml.as_bytes();
-    let mut i = 0;
+    let mut i = 0usize;
+    let mut m = M::Text;
     while i < xml.len() {
-        if xml[i..].starts_with("<![CDATA[") {
-            let end = xml[i + 9..].find("]]>").map(|p| i + 9 + p + 3).unwrap_or(xml.len());
-            for c in xml[i..end].chars() {
-                if !is_bad_xml_char(c) {
+        let rest = &xml[i..];
+        match m {
+            M::Text => {
+                if rest.starts_with("<!--") {
+                    out.push_str("<!--");
+                    i += 4;
+                    m = M::Comment;
+                } else if rest.starts_with("<![CDATA[") {
+                    out.push_str("<![CDATA[");
+                    i += 9;
+                    m = M::Cdata;
+                } else if rest.starts_with("<?") {
+                    out.push_str("<?");
+                    i += 2;
+                    m = M::Pi;
+                } else if rest.starts_with('<') {
+                    out.push('<');
+                    i += 1;
+                    m = M::Tag;
+                } else {
+                    let c = rest.chars().next().unwrap();
+                    if is_bad_xml_char(c) {
+                        rep.bad_chars += 1;
+                        i += c.len_utf8();
+                        continue;
+                    }
+                    if c == '&' && !is_valid_entity_at(&bytes[i..]) {
+                        rep.amps += 1;
+                        out.push_str("&amp;");
+                        i += 1;
+                        continue;
+                    }
                     out.push(c);
+                    i += c.len_utf8();
                 }
             }
-            i = end;
-            continue;
+            M::Comment | M::Cdata | M::Pi => {
+                let close = match m {
+                    M::Comment => "-->",
+                    M::Cdata => "]]>",
+                    _ => "?>",
+                };
+                if rest.starts_with(close) {
+                    out.push_str(close);
+                    i += close.len();
+                    m = M::Text;
+                } else {
+                    let c = rest.chars().next().unwrap();
+                    if is_bad_xml_char(c) {
+                        rep.bad_chars += 1;
+                    } else {
+                        out.push(c);
+                    }
+                    i += c.len_utf8();
+                }
+            }
+            M::Tag => {
+                let c = rest.chars().next().unwrap();
+                if c == '"' || c == '\'' {
+                    out.push(c);
+                    i += 1;
+                    m = M::Attr(c);
+                } else if c == '>' {
+                    out.push(c);
+                    i += 1;
+                    m = M::Text;
+                } else {
+                    if is_bad_xml_char(c) {
+                        rep.bad_chars += 1;
+                    } else {
+                        out.push(c);
+                    }
+                    i += c.len_utf8();
+                }
+            }
+            M::Attr(q) => {
+                let c = rest.chars().next().unwrap();
+                if c == q {
+                    out.push(c);
+                    i += 1;
+                    m = M::Tag;
+                } else if is_bad_xml_char(c) {
+                    rep.bad_chars += 1;
+                    i += c.len_utf8();
+                } else if c == '&' && !is_valid_entity_at(&bytes[i..]) {
+                    rep.amps += 1;
+                    out.push_str("&amp;");
+                    i += 1;
+                } else {
+                    out.push(c);
+                    i += c.len_utf8();
+                }
+            }
         }
-        let c = xml[i..].chars().next().unwrap();
-        let clen = c.len_utf8();
-        if is_bad_xml_char(c) {
-            i += clen;
-            continue;
-        }
-        if c == '&' && !is_valid_entity_at(&bytes[i..]) {
-            out.push_str("&amp;");
-            i += 1;
-            continue;
-        }
-        out.push(c);
-        i += clen;
     }
-    out
+    (out, rep)
 }
 
 fn is_bad_xml_char(c: char) -> bool {
@@ -880,6 +1189,7 @@ fn is_bad_xml_char(c: char) -> bool {
     (u < 0x20 && u != 0x09 && u != 0x0A && u != 0x0D) || u == 0xFFFE || u == 0xFFFF
 }
 
+/// `&` 자리의 엔티티·문자 참조가 유효한가. 문자 참조는 XML 1.0 Char 여야 한다(`&#0;`, `&#xD800;` 은 아니다).
 fn is_valid_entity_at(s: &[u8]) -> bool {
     // s[0] == b'&'
     let rest = &s[1..];
@@ -888,21 +1198,25 @@ fn is_valid_entity_at(s: &[u8]) -> bool {
             return true;
         }
     }
-    if rest.starts_with(b"#x") || rest.starts_with(b"#X") {
-        let mut j = 2;
-        while j < rest.len() && rest[j].is_ascii_hexdigit() && j < 10 {
-            j += 1;
-        }
-        return j > 2 && j < rest.len() && rest[j] == b';';
+    let (digits, radix) = if rest.starts_with(b"#x") || rest.starts_with(b"#X") {
+        (&rest[2..], 16u32)
+    } else if rest.starts_with(b"#") {
+        (&rest[1..], 10u32)
+    } else {
+        return false;
+    };
+    let mut j = 0usize;
+    while j < digits.len() && (digits[j] as char).is_digit(radix) {
+        j += 1;
     }
-    if rest.starts_with(b"#") {
-        let mut j = 1;
-        while j < rest.len() && rest[j].is_ascii_digit() && j < 10 {
-            j += 1;
-        }
-        return j > 1 && j < rest.len() && rest[j] == b';';
+    if j == 0 || j >= digits.len() || digits[j] != b';' {
+        return false;
     }
-    false
+    let text = std::str::from_utf8(&digits[..j]).unwrap_or("");
+    match u32::from_str_radix(text, radix).ok().and_then(char::from_u32) {
+        Some(c) => dom::is_xml_char(c),
+        None => false,
+    }
 }
 
 /// 자치법규 `<별표제목>` 에서 `(종류, 번호코드)` 목록을 뽑는다 (#252, #486).
@@ -1020,14 +1334,37 @@ pub fn parse_annex_title(title: &str) -> Vec<(i64, Int)> {
 
 /// `strict` 면 XML 을 roxmltree 로 읽는다(적격성 검사가 lxml 에 더 가깝고 느리다).
 pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, i64)>, strict: bool) -> R<Law> {
+    Ok(parse_law_bytes_report(path, raw, is_ctx, part, strict)?.law)
+}
+
+/// `parse_law_bytes` 와 같고, 손상 수리 사실을 함께 돌려준다.
+pub fn parse_law_bytes_report(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, i64)>, strict: bool) -> R<Parsed> {
+    // 샤드 지정 오류는 조문을 다 읽기 전에 알린다(#763).
+    if let Some((k, n)) = part {
+        if n <= 0 || k < 0 || k >= n {
+            return Err(format!("invalid --part {k}/{n}: expected 0 <= K < N and N > 0"));
+        }
+    }
     let decoded = decode(raw)?;
     let s = dom::normalize_eol(&decoded);
+    let mut repairs = Repairs::default();
     let sanitized;
     let doc = match Dom::parse(&s, strict) {
         Ok(d) => d,
         Err(e) if !strict => {
-            sanitized = sanitize_xml_lossy(&s);
-            Dom::parse(&sanitized, false).map_err(|_| e)?
+            let (fixed, r) = sanitize_xml_lossy_report(&s);
+            if r.is_empty() {
+                // 고칠 것이 없었으면 다시 읽을 필요가 없다: 원래 오류를 그대로 돌려준다
+                return Err(e);
+            }
+            sanitized = fixed;
+            match Dom::parse(&sanitized, false) {
+                Ok(d) => {
+                    repairs = r;
+                    d
+                }
+                Err(_) => return Err(e),
+            }
         }
         Err(e) => return Err(e),
     };
@@ -1231,11 +1568,6 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
         law.structure = "text";
     }
 
-    if let Some((k, n)) = part {
-        if n <= 0 || k < 0 || k >= n {
-            return Err(format!("invalid --part {k}/{n}: expected 0 <= K < N and N > 0"));
-        }
-    }
     let mut make_skel = is_ctx;
     let mut keep_mirror_body = false;
     if !make_skel {
@@ -1364,7 +1696,7 @@ pub fn parse_law_bytes(path: &str, raw: &[u8], is_ctx: bool, part: Option<(i64, 
             skeleton(&mut law);
         }
     }
-    Ok(law)
+    Ok(Parsed { law, repairs })
 }
 
 mod md5 {
