@@ -60,11 +60,16 @@ creds_stop() {
 
 paused() { [ -n "$PAUSE" ] && [ -e "$PAUSE" ]; }
 
-# 유휴 컨테이너를 멈춘다. 러너는 SIGTERM 에 정상 종료하므로 작업 중이면 그 작업이 끝난 뒤 끝난다.
+# 컨테이너에 정지 신호를 보낸다(docker stop 은 STOP_SEC 뒤 SIGKILL, run.sh 는 SIGINT 로 작업을 취소함).
 stop_container() {
   [ -n "$CONTAINER_PID" ] || return 0
   docker stop --time "$STOP_SEC" "$CONTAINER" >/dev/null 2>&1 || true
   return 0
+}
+
+# Runner.Worker 가 떠 있으면 이미 한 작업(--once)을 받아 실행 중이므로 유휴 상태가 아니다.
+container_busy() {
+  docker top "$CONTAINER" 2>/dev/null | grep -q 'Runner\.Worker'
 }
 
 cmd_build() {
@@ -120,13 +125,14 @@ cmd_register() {
 }
 
 run_container() {
-  local rc=0
+  local rc=0 busy=0
   # 이전에 남은 컨테이너를 먼저 지운다. 같은 등록 정체성이 둘 동시에 온라인이 되지 않게 한다 (#698).
   docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
   docker run --rm --name "$CONTAINER" "${LIMITS[@]}" -v "$CREDS:/creds:ro" "$IMAGE" &
   CONTAINER_PID=$!
   while kill -0 "$CONTAINER_PID" 2>/dev/null; do
-    if paused; then
+    if [ "$busy" -eq 0 ] && container_busy; then busy=1; fi
+    if paused && [ "$busy" -eq 0 ]; then
       say "일시정지 표시를 봤습니다($PAUSE): 유휴 컨테이너를 멈춰 다음 작업을 받지 않게 합니다"
       stop_container
       if wait "$CONTAINER_PID"; then rc=0; else rc=$?; fi

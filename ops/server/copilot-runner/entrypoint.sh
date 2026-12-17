@@ -30,13 +30,15 @@ install_creds() {
   chmod 600 "$RUNNER_HOME/.credentials" "$RUNNER_HOME/.credentials_rsaparams"
 }
 
-# 옛 버전 디렉터리는 최근 두 판만 남긴다(고친 시각 순). current 심볼릭 링크는 건드리지 않는다.
+# 옛 버전 디렉터리는 최근 두 판만 남긴다(고친 시각 순). current 심볼릭 링크와 그 대상은 건드리지 않는다.
 prune_versions() {
-  local d n=0
+  local d cur n=0
+  cur="$(readlink "$CREDS_DIR/current" 2>/dev/null || true)"
   while IFS= read -r d; do
     [ -d "$d" ] || continue
     if [ -L "${d%/}" ]; then continue; fi
     n=$((n + 1))
+    if [ "$(basename "${d%/}")" = "$cur" ]; then continue; fi
     [ "$n" -le 2 ] || rm -rf "$d"
   done <<< "$(ls -1dt "$CREDS_DIR"/*/ 2>/dev/null || true)"
 }

@@ -22,6 +22,7 @@ case "$sub" in
   build) printf '%s\n' "$*" > "$D/build.args"; [ -e "$D/build_fail" ] && exit 1; exit 0 ;;
   image) [ -e "$D/image_missing" ] && { echo "Error response from daemon: No such image" >&2; exit 1; }; exit 0 ;;
   inspect) exit 0 ;;
+  top) [ -e "$D/busy" ] && printf 'runner 100 1 0 00:00 ? 00:00:00 /home/runner/bin/Runner.Worker spawnclient\n'; exit 0 ;;
   rm) exit 0 ;;
   stop)
     printf 'x\n' >> "$D/stops"
@@ -233,6 +234,29 @@ for _ in $(seq 200); do [ "$(n_calls run)" -gt "$before" ] && break; sleep 0.1; 
 kill -TERM "$LOOP" 2>/dev/null
 wait "$LOOP" 2>/dev/null
 grep -q "일시정지 표시를 봤습니다" "$CASE/err" || bad "일시정지 처리 기록이 없음"
+
+# ---- loop: 이미 작업을 실행 중인 컨테이너(Runner.Worker)는 pause 가 생겨도 중간에 끊지 않고 끝난 뒤 멈춘다
+newcase l4b
+seed_creds "$CASE/creds" ok
+PAUSE_FILE="$CASE/queue.lock.pause"
+: > "$FAKE_DIR/busy"
+conf "CREDS=$CASE/creds" "IMAGE=img:test" "QUEUE_LOCK=$CASE/queue.lock" \
+     "COPILOT_POLL_SEC=0.1" "COPILOT_PAUSE_SEC=0.2" "COPILOT_RETRY_SEC=0.1" "COPILOT_MIN_SEC=0" "COPILOT_FAIL_MAX=3"
+HOME="$HOME_DIR" FAKE_DIR="$FAKE_DIR" FAKE_CREDS="" FAKE_RUN_SLEEP=1.2 \
+  "$R/ops/server/copilot-runner/runner.sh" loop > "$CASE/out" 2> "$CASE/err" &
+LOOP=$!
+for _ in $(seq 100); do [ -s "$FAKE_DIR/starts" ] && break; sleep 0.05; done
+[ -s "$FAKE_DIR/starts" ] || bad "진행 중 작업 pause 시험: 컨테이너가 뜨지 않음"
+sleep 0.25
+: > "$PAUSE_FILE"
+sleep 1.4
+[ ! -s "$FAKE_DIR/stops" ] || bad "실행 중인 작업(Runner.Worker)이 있는데 pause 가 docker stop 으로 끊음"
+[ "$(n_calls run)" = "1" ] || bad "일시정지 중인데 작업 종료 뒤 새 컨테이너를 띄움: $(n_calls run)"
+rm -f "$PAUSE_FILE" "$FAKE_DIR/busy"
+for _ in $(seq 100); do [ "$(n_calls run)" -ge 2 ] && break; sleep 0.05; done
+[ "$(n_calls run)" -ge 2 ] || bad "진행 중 작업 종료 및 일시정지 해제 뒤 다음 컨테이너를 띄우지 않음"
+kill -TERM "$LOOP" 2>/dev/null
+wait "$LOOP" 2>/dev/null
 
 # ---- loop: 같은 실패가 이어지면 무한 재시도 대신 비정상 종료로 드러난다
 newcase l5
