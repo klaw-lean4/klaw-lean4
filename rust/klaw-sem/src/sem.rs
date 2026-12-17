@@ -111,7 +111,7 @@ pub fn sem_law(law: &Value) -> R<Vec<Value>> {
     let id = key(law, "id")?;
     let zero = Value::from(0);
     for art in list_of(law, "articles")? {
-        if truthy(art.get("deleted")) || truthy(art.get("future")) {
+        if flag_on(art.get("deleted")) || flag_on(art.get("future")) {
             continue;
         }
         let a = key(art, "code")?;
@@ -122,7 +122,7 @@ pub fn sem_law(law: &Value) -> R<Vec<Value>> {
             }
         }
         for para in list_of(art, "paras")? {
-            if truthy(para.get("deleted")) {
+            if flag_on(para.get("deleted")) {
                 continue;
             }
             let pt = text_of(para)?;
@@ -136,7 +136,7 @@ pub fn sem_law(law: &Value) -> R<Vec<Value>> {
                 let itext = text_of(it)?;
                 let t = ksem_front::clean(itext, false);
                 // 삭제된 호는 그 목도 보내지 않는다(본문이 `삭제` 인 경우 포함, #760)
-                let ideleted = truthy(it.get("deleted")) || t == "삭제";
+                let ideleted = flag_on(it.get("deleted")) || t == "삭제";
                 if !ideleted && !t.is_empty() {
                     let (ok, mut r) = ksem_front::analyze_item(itext);
                     r.set("ok", V::Bool(ok));
@@ -154,7 +154,7 @@ pub fn sem_law(law: &Value) -> R<Vec<Value>> {
                 for sub in subs {
                     let stext = text_of(sub)?;
                     let t = ksem_front::clean(stext, false);
-                    if !truthy(sub.get("deleted")) && !t.is_empty() && t != "삭제" {
+                    if !flag_on(sub.get("deleted")) && !t.is_empty() && t != "삭제" {
                         let (ok, mut r) = ksem_front::analyze_item(stext);
                         r.set("ok", V::Bool(ok));
                         r.set("text", V::Str(t));
@@ -167,9 +167,18 @@ pub fn sem_law(law: &Value) -> R<Vec<Value>> {
     Ok(out)
 }
 
+/// 표지 칸(`deleted`·`future`·`expired` 등)의 참 판정. 생산자는 불리언이나 날짜 배열을 쓰므로
+/// `"false"` 문자열이 참으로 읽히면 삭제·만료가 뒤집힌다 (#760 리뷰).
+pub fn flag_on(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::String(s)) => !s.is_empty() && s != "false",
+        other => truthy(other),
+    }
+}
+
 /// `volatile = any(x.get("future") for x in law["articles"])`
 pub fn volatile(law: &Value) -> bool {
-    law.get("articles").and_then(|a| a.as_array()).map(|a| a.iter().any(|x| truthy(x.get("future")))).unwrap_or(false)
+    law.get("articles").and_then(|a| a.as_array()).map(|a| a.iter().any(|x| flag_on(x.get("future")))).unwrap_or(false)
 }
 
 /// 캐시 읽기. `Ok(None)` 은 파이썬의 `FileNotFoundError`/`ValueError`(다시 분석), `Err` 는 그 밖의 예외(법령 오류).
@@ -196,7 +205,7 @@ fn read_cache(path: &Path, law: &Value, version: &str, sig: &str) -> R<Option<Ve
         Value::Object(o) => o,
         _ => return Ok(None),
     };
-    if mo.get("_meta") != Some(&Value::Bool(true)) || truthy(mo.get("volatile")) {
+    if mo.get("_meta") != Some(&Value::Bool(true)) || flag_on(mo.get("volatile")) {
         return Ok(None);
     }
     let sha = key(law, "sha256")?;
@@ -206,7 +215,10 @@ fn read_cache(path: &Path, law: &Value, version: &str, sig: &str) -> R<Option<Ve
     {
         return Ok(None);
     }
-    let expect_rows = mo.get("rows").and_then(|v| v.as_u64());
+    // `rows` 가 없거나 정수가 아니면(구버전·손상 메타) 행 수 대조를 건너뛰지 않고 다시 분석한다 (#760 리뷰)
+    let Some(expect_rows) = mo.get("rows").and_then(|v| v.as_u64()) else {
+        return Ok(None);
+    };
     let mut res = vec![];
     let mut truncated = false;
     loop {
@@ -228,10 +240,8 @@ fn read_cache(path: &Path, law: &Value, version: &str, sig: &str) -> R<Option<Ve
     if truncated {
         return Ok(None);
     }
-    if let Some(n) = expect_rows {
-        if n != res.len() as u64 {
-            return Ok(None);
-        }
+    if expect_rows != res.len() as u64 {
+        return Ok(None);
     }
     Ok(Some(res))
 }
@@ -251,7 +261,7 @@ pub struct WorkOut {
 pub fn shard_lines(r: &klaw_rec::rec::Records, style: Style) -> R<(Vec<(&'static str, u32, Vec<u8>)>, [(&'static str, i64); 5])> {
     let g = |v: &Value, k: &str| -> R<String> { Ok(klaw_rec::text::py_str(key(v, k)?)) };
     // `expired: false`·`null` 은 만료가 아니다: 키의 존재가 아니라 참값으로 가른다 (#760)
-    let is_exp = |x: &Value| truthy(x.get("expired"));
+    let is_exp = |x: &Value| flag_on(x.get("expired"));
     let count_exp = |rows: &[Value]| rows.iter().filter(|x| is_exp(x)).count() as i64;
     let exp = [
         ("norm", count_exp(&r.norms)),
@@ -315,7 +325,7 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
                     let active_typing = recs
                         .typing
                         .into_iter()
-                        .filter(|t| !truthy(t.get("expired")))
+                        .filter(|t| !flag_on(t.get("expired")))
                         .collect();
                     return Ok(WorkOut {
                         st: Some(st),
@@ -410,7 +420,7 @@ fn work_inner(law: &Value, env: &Env) -> R<WorkOut> {
     let active_typing = recs
         .typing
         .into_iter()
-        .filter(|t| !truthy(t.get("expired")))
+        .filter(|t| !flag_on(t.get("expired")))
         .collect();
     Ok(WorkOut { st: Some(st), shard_lines: lines, typing: active_typing, expired: exp, cached, err: None })
 }
@@ -770,5 +780,46 @@ mod tests {
         assert_eq!(by_term.get("단서시설"), Some(&("항", "L640:2000:1")), "defs: {:?}", recs.defs);
         assert_eq!(by_term.get("전역용어"), Some(&("법", "")), "defs: {:?}", recs.defs);
         assert_eq!(by_term.get("무인용어"), Some(&("법", "")), "defs: {:?}", recs.defs);
+    }
+
+    /// #760 리뷰: 캐시 메타 `rows` 가 없거나 비정수면 행 수 대조를 건너뛰어 절단 캐시가 수용됐다.
+    #[test]
+    fn issue_760_cache_rows_must_be_integer() {
+        for rows in [json!("1"), json!(1.0), json!(-1), Value::Null] {
+            let d = tmp_dir("rows_bad");
+            let sem = d.join("sem");
+            let law = good_law();
+            let sig = law_input_sig(&law);
+            let mut meta = json!({"_meta": true, "sha256": "sha760", "version": "v1", "ast": sig});
+            if !rows.is_null() {
+                meta["rows"] = rows.clone();
+            }
+            let body = format!(
+                "{}\n{}\n",
+                meta,
+                json!({"law": "C760", "art": 1000, "para": 0, "item": 0, "mok": 0, "unit": "article", "ok": true, "readings": 1, "ir": []})
+            );
+            std::fs::write(sem.join("C760.jsonl"), body).unwrap();
+            let w = worker(&law, &env_of(&sem, "v1"));
+            assert!(w.err.is_none(), "rows={rows}: {:?}", w.err);
+            assert!(!w.cached, "rows={rows} 인 캐시를 히트로 치면 안 됨");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// #760 리뷰: `deleted: "false"`·`expired: "false"` 문자열이 참으로 읽혀 삭제·만료가 뒤집혔다.
+    #[test]
+    fn issue_760_string_false_flags_are_not_true() {
+        assert!(!flag_on(Some(&json!("false"))));
+        assert!(flag_on(Some(&json!(true))));
+        assert!(flag_on(Some(&json!([2020, 1, 1]))), "만료 날짜 배열은 참이어야 함");
+        let law = json!({
+            "id": "F760", "sha256": "x",
+            "articles": [{"code": 1000, "deleted": "false", "future": "false",
+                "text": "제1조(목적) 시장은 계획을 수립하여야 한다.", "paras": []}]
+        });
+        let rows = sem_law(&law).expect("sem_law");
+        assert!(!rows.is_empty(), "`deleted: \"false\"` 조문이 분석에서 빠지면 안 됨");
+        assert!(!volatile(&law));
     }
 }

@@ -354,3 +354,42 @@ fn test_worker_does_not_commit_poisoned_cache_and_heals_existing_poison() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+
+/// #760 리뷰: 옵션 서명이 읽을 수 없는 파일(깨진 링크)을 조용히 빼서 내용 교체가 반영되지 않았다.
+#[test]
+fn issue_760_option_signature_errors_on_unreadable_path() {
+    let d = tmp_dir("sig_err");
+    let model = d.join("model");
+    std::fs::create_dir_all(&model).unwrap();
+    std::os::unix::fs::symlink(d.join("없는파일"), model.join("broken")).unwrap();
+    let o = opts(
+        &args(&["--laws", "a", "--out", "o", "--version", "v", "--kiwi-model", &model.to_string_lossy()]),
+        run_spec(),
+    )
+    .unwrap();
+    assert!(rec_opt_sig(&o, "v").is_err(), "읽을 수 없는 모델 파일은 서명 오류여야 함");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// #760 리뷰: `run_penalty` 가 검증 전에 산출물을 절단해 중간 오류 시 부분 행이 남았다.
+#[test]
+fn issue_760_penalty_error_leaves_outputs_untouched() {
+    let d = tmp_dir("penalty_atomic");
+    let sem = d.join("sem");
+    std::fs::create_dir_all(&sem).unwrap();
+    // 첫 법령은 정상(빈 sem), 둘째 법령은 sem 파일이 없어 오류
+    std::fs::write(sem.join("L1.jsonl"), "").unwrap();
+    let rows_out = d.join("penalty.jsonl");
+    let stats_out = d.join("penalty-stats.json");
+    std::fs::write(&rows_out, "옛 행\n").unwrap();
+    std::fs::write(&stats_out, "{\"옛\":1}").unwrap();
+    let briefs = vec![
+        LawBrief { id: "L1".into(), name: None, kind: None, context: false },
+        LawBrief { id: "L2".into(), name: None, kind: None, context: false },
+    ];
+    let r = run_penalty(&briefs, &sem, 8, Some(&rows_out.to_string_lossy()), Some(&stats_out.to_string_lossy()));
+    assert!(r.is_err(), "sem 파일 없는 법령은 오류여야 함");
+    assert_eq!(std::fs::read_to_string(&rows_out).unwrap(), "옛 행\n", "오류 시 옛 산출물을 절단하면 안 됨");
+    assert_eq!(std::fs::read_to_string(&stats_out).unwrap(), "{\"옛\":1}");
+    let _ = std::fs::remove_dir_all(&d);
+}

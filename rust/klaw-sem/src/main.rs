@@ -317,10 +317,8 @@ fn init_pool(nthreads: usize) {
 
 /// 법령 순서대로 penalty_targets 를 돌려 (행, 집계) 를 쓴다
 fn run_penalty(briefs: &[LawBrief], sem_dir: &Path, window: usize, rows_out: Option<&str>, stats_out: Option<&str>) -> Result<(usize, Value), String> {
-    let mut out: Option<BufWriter<File>> = match rows_out {
-        Some(p) => Some(BufWriter::new(File::create(p).map_err(|e| format!("{p}: {e}"))?)),
-        None => None,
-    };
+    // 검증·계산이 끝나기 전에는 산출물을 건드리지 않는다: 중간 오류 시 부분 행·낡은 stats 조합이 남던 문제 (#760 리뷰)
+    let mut body: Vec<u8> = vec![];
     let mut st = Counter::default();
     let mut n = 0;
     let todo: Vec<&LawBrief> = briefs.iter().filter(|l| !l.context).collect();
@@ -340,18 +338,42 @@ fn run_penalty(briefs: &[LawBrief], sem_dir: &Path, window: usize, rows_out: Opt
             }
             for row in rows {
                 n += 1;
-                if let Some(f) = out.as_mut() {
-                    f.write_all(&pyjson::line(&row, Style::Std)).map_err(|e| e.to_string())?;
-                }
+                body.extend_from_slice(&pyjson::line(&row, Style::Std));
             }
         }
     }
-    if let Some(mut f) = out {
-        f.flush().map_err(|e| e.to_string())?;
-    }
     let stats = Value::Object(st.m.values().map(|(k, v)| (klaw_sem::total::key_str(k), json!(v))).collect());
-    if let Some(p) = stats_out {
-        write_file(p, pyjson::std_string(&stats).as_bytes());
+    // 두 산출물 모두 임시 파일에 다 쓴 뒤 이름을 바꾼다
+    let mut tmps: Vec<(PathBuf, &str)> = vec![];
+    let write_tmp = |path: &str, bytes: &[u8]| -> Result<PathBuf, String> {
+        let tmp = PathBuf::from(format!("{path}.tmp-{}", std::process::id()));
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("{}: {e}", tmp.display()))?;
+        let mut f = BufWriter::new(f);
+        f.write_all(bytes).map_err(|e| e.to_string())?;
+        f.flush().map_err(|e| e.to_string())?;
+        Ok(tmp)
+    };
+    let staged = (|| -> Result<(), String> {
+        if let Some(p) = rows_out {
+            tmps.push((write_tmp(p, &body)?, p));
+        }
+        if let Some(p) = stats_out {
+            tmps.push((write_tmp(p, pyjson::std_string(&stats).as_bytes())?, p));
+        }
+        Ok(())
+    })();
+    if let Err(e) = staged {
+        for (tmp, _) in &tmps {
+            let _ = std::fs::remove_file(tmp);
+        }
+        return Err(e);
+    }
+    for (tmp, p) in &tmps {
+        std::fs::rename(tmp, p).map_err(|e| format!("{p}: {e}"))?;
     }
     Ok((n, stats))
 }
@@ -390,40 +412,54 @@ fn write_ord_deleg(laws_path: &str, out: &Path) -> Result<PathBuf, String> {
     Ok(ord_out)
 }
 
-/// 파일 하나(또는 디렉터리 전체)의 내용을 해시에 넣는다. 없는 경로는 이름만 넣는다 (#760).
-fn hash_path_into(h: &mut Sha256, p: &str) {
+/// 파일 하나(또는 디렉터리 전체)의 내용을 해시에 넣는다. 없는 경로는 이름만 넣되,
+/// 있는 경로를 읽지 못하면 오류다: 읽기 실패를 빼면 내용 교체가 서명에 반영되지 않아
+/// 낡은 레코드 캐시를 재사용한다 (#760 리뷰).
+fn hash_path_into(h: &mut Sha256, p: &str) -> Result<(), String> {
     h.update(p.as_bytes());
-    match std::fs::metadata(p) {
-        Ok(m) if m.is_dir() => {
-            let mut files: Vec<PathBuf> = vec![];
-            let mut stack = vec![PathBuf::from(p)];
-            while let Some(d) = stack.pop() {
-                if let Ok(rd) = std::fs::read_dir(&d) {
-                    for e in rd.flatten() {
-                        let path = e.path();
-                        match e.file_type() {
-                            Ok(t) if t.is_dir() => stack.push(path),
-                            Ok(_) => files.push(path),
-                            Err(_) => {}
-                        }
-                    }
-                }
+    let md = match std::fs::metadata(p) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // 깨진 심볼릭 링크는 "없음"이 아니라 읽을 수 없는 입력이다
+            if std::fs::symlink_metadata(p).is_ok() {
+                return Err(format!("{p}: {e}"));
             }
-            files.sort();
-            for f in files {
-                h.update(f.to_string_lossy().as_bytes());
-                if let Ok(bytes) = std::fs::read(&f) {
-                    h.update(Sha256::digest(&bytes));
+            return Ok(());
+        }
+        Err(e) => return Err(format!("{p}: {e}")),
+    };
+    if md.is_dir() {
+        let mut files: Vec<PathBuf> = vec![];
+        let mut seen: std::collections::HashSet<PathBuf> = Default::default();
+        let mut stack = vec![PathBuf::from(p)];
+        while let Some(d) = stack.pop() {
+            let canon = std::fs::canonicalize(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+            if !seen.insert(canon) {
+                continue; // 링크 순환
+            }
+            let rd = std::fs::read_dir(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+            for e in rd {
+                let e = e.map_err(|e| format!("{}: {e}", d.display()))?;
+                let path = e.path();
+                let m = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                if m.is_dir() {
+                    stack.push(path);
+                } else {
+                    files.push(path);
                 }
             }
         }
-        Ok(_) => {
-            if let Ok(bytes) = std::fs::read(p) {
-                h.update(Sha256::digest(&bytes));
-            }
+        files.sort();
+        for f in files {
+            h.update(f.to_string_lossy().as_bytes());
+            let bytes = std::fs::read(&f).map_err(|e| format!("{}: {e}", f.display()))?;
+            h.update(Sha256::digest(&bytes));
         }
-        Err(_) => {}
+    } else {
+        let bytes = std::fs::read(p).map_err(|e| format!("{p}: {e}"))?;
+        h.update(Sha256::digest(&bytes));
     }
+    Ok(())
 }
 
 /// 레코드 캐시 옵션 서명. 경로 문자열만이 아니라 파일 내용까지 해시한다 (#760).
@@ -445,11 +481,11 @@ fn rec_opt_sig(o: &Opts, version: &str) -> Result<String, String> {
     }
     h.update(b"\nkiwi-model=");
     if let Some(p) = o.get("kiwi-model") {
-        hash_path_into(&mut h, p);
+        hash_path_into(&mut h, p)?;
     }
     h.update(b"\nkiwi-lib=");
     if let Some(p) = o.get("kiwi-lib") {
-        hash_path_into(&mut h, p);
+        hash_path_into(&mut h, p)?;
     }
     h.update(b"\nknp-collect=");
     h.update(if o.contains_key("knp-collect") { b"1" } else { b"0" });
@@ -457,7 +493,7 @@ fn rec_opt_sig(o: &Opts, version: &str) -> Result<String, String> {
     if let Some(extra) = o.get("ord-deleg") {
         for p in extra.split(',') {
             if !p.is_empty() {
-                hash_path_into(&mut h, p);
+                hash_path_into(&mut h, p)?;
             }
         }
     }

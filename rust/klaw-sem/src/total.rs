@@ -23,6 +23,8 @@ impl Counter {
     /// `Counter.update(pairs)`. 쌍은 `[열쇠, 수]` 두 원소여야 하고 수는 0 이상의 정수여야 한다:
     /// 여분 원소는 무시되고 음수는 합산되어 비율이 1을 넘거나 음수가 될 수 있었다 (#760).
     pub fn update(&mut self, pairs: &Value) -> R<()> {
+        // 전부 검증한 뒤에 반영한다: 중간 오류에서 앞부분만 더해지면 재시도가 이중 집계가 된다 (#760 리뷰)
+        let mut checked: Vec<(&Value, i64)> = vec![];
         for p in pairs.as_array().ok_or("counter is not a list")? {
             let a = p.as_array().ok_or_else(|| format!("counter 쌍이 목록이 아닙니다: {p}"))?;
             if a.len() != 2 {
@@ -32,7 +34,10 @@ impl Counter {
             if n < 0 {
                 return Err(format!("counter 수가 음수입니다: {p}"));
             }
-            self.add(&a[0], n);
+            checked.push((&a[0], n));
+        }
+        for (k, n) in checked {
+            self.add(k, n);
         }
         Ok(())
     }
@@ -59,7 +64,7 @@ pub fn key_str(v: &Value) -> String {
 
 const CKEYS: [&str; 8] = ["unit", "level", "mod", "rule", "fail", "tail", "at", "tags"];
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Total {
     pub c: [Counter; 8],
     pub ambiguous: i64,
@@ -76,8 +81,15 @@ impl Total {
     fn ci(&self, k: &str) -> &Counter {
         &self.c[CKEYS.iter().position(|x| *x == k).unwrap()]
     }
-    /// absorb 의 통계 부분
+    /// absorb 의 통계 부분. 복사본에 반영해 성공할 때만 바꾼다: 중간 오류의 부분 반영을 막는다 (#760 리뷰).
     pub fn absorb(&mut self, st: &Value) -> R<()> {
+        let mut tmp = self.clone();
+        tmp.absorb_inner(st)?;
+        *self = tmp;
+        Ok(())
+    }
+
+    fn absorb_inner(&mut self, st: &Value) -> R<()> {
         for (i, k) in CKEYS.iter().enumerate() {
             self.c[i].update(st.get(*k).ok_or("st key")?)?;
         }
@@ -85,7 +97,13 @@ impl Total {
         let gi = |k: &str| -> R<i64> {
             match st.get(k) {
                 None => Ok(0),
-                Some(v) => v.as_i64().ok_or_else(|| format!("st.{k} 는 정수여야 합니다: {v}")),
+                Some(v) => {
+                    let n = v.as_i64().ok_or_else(|| format!("st.{k} 는 정수여야 합니다: {v}"))?;
+                    if n < 0 {
+                        return Err(format!("st.{k} 는 음수일 수 없습니다: {v}"));
+                    }
+                    Ok(n)
+                }
             }
         };
         self.ambiguous += gi("ambiguous")?;
@@ -98,6 +116,9 @@ impl Total {
             Some(Value::Object(lr)) => {
                 for (k, v) in lr {
                     let n = v.as_i64().ok_or_else(|| format!("st.local_reserve.{k} 는 정수여야 합니다: {v}"))?;
+                    if n < 0 {
+                        return Err(format!("st.local_reserve.{k} 는 음수일 수 없습니다: {v}"));
+                    }
                     *self.local_reserve.entry(k.clone()).or_insert(0) += n;
                 }
             }
@@ -309,6 +330,32 @@ mod tests {
         let c2 = coverage(&t2, &IndexMap::new(), "v", false).unwrap();
         assert_eq!(c2["coverage_defined"], json!(true));
         assert_eq!(c2["coverage"], json!(1.0));
+    }
+
+
+    /// #760 리뷰: update·absorb 가 오류 전까지의 부분값을 반영하고 음수 집계를 허용했다.
+    #[test]
+    fn issue_760_update_and_absorb_are_atomic_and_reject_negatives() {
+        let mut c = Counter::default();
+        c.update(&json!([["a", 1]])).unwrap();
+        assert!(c.update(&json!([["b", 2], ["c", -1]])).is_err());
+        assert_eq!(c.m.len(), 1, "오류 시 앞부분만 반영되면 안 됨: {:?}", c.m);
+        let mut t = Total::default();
+        let base = json!({
+            "unit": [[["article", "ok"], 3]], "level": [], "mod": [], "rule": [], "fail": [], "tail": [], "at": [], "tags": [],
+            "ambiguous": 1, "trunc": 0, "unused_defs": 0, "use_before_def": 0, "qty_drop": 0,
+            "local_reserve": {"x": 2}, "examples": {}
+        });
+        t.absorb(&base).unwrap();
+        let mut bad = base.clone();
+        bad["ambiguous"] = json!(-5);
+        assert!(t.absorb(&bad).is_err(), "음수 집계는 오류여야 함");
+        assert_eq!(t.ambiguous, 1, "오류 시 부분 반영되면 안 됨");
+        assert_eq!(t.c[0].m.values().next().map(|(_, n)| *n), Some(3), "오류 시 counter 가 이중 집계되면 안 됨");
+        let mut bad2 = base.clone();
+        bad2["local_reserve"] = json!({"x": -1});
+        assert!(t.absorb(&bad2).is_err(), "음수 local_reserve 는 오류여야 함");
+        assert_eq!(t.local_reserve.get("x"), Some(&2));
     }
 
     #[test]

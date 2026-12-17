@@ -645,22 +645,58 @@ pub fn propagate_reported(
             n_moved += 1;
         }
     }
-    // 모든 간선이 끝난 뒤에 한 번에 쓴다: 도중에 오류가 나면 샤드에 아무것도 남지 않는다 (#760)
-    for (sk, body) in shard_buf {
-        let p = env.out.join("shards").join(format!("norm-{sk:02}.jsonl"));
-        let mut f = OpenOptions::new().create(true).append(true).open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-        f.write_all(&body).map_err(|e| e.to_string())?;
-        f.flush().map_err(|e| e.to_string())?;
-    }
+    // 모든 간선이 끝난 뒤에 한 번에 쓴다. 쓰기 도중 오류가 나면 이미 덧붙인 샤드를 원래 길이로
+    // 되돌리고 감사 기록도 건드리지 않는다: 부분 반영이 남으면 재실행에서 규범이 중복된다 (#760 리뷰).
     let audit_path = env.out.join("junyong_audit.jsonl");
-    if !audit.is_empty() {
-        let mut f = BufWriter::new(File::create(&audit_path).map_err(|e| e.to_string())?);
-        for e in audit {
-            f.write_all(&pyjson::line(&Value::Object(e), env.style)).map_err(|e| e.to_string())?;
+    let audit_body: Vec<u8> = audit.iter().flat_map(|e| pyjson::line(&Value::Object(e.clone()), env.style)).collect();
+    // 덧붙이기 전 길이(없던 파일은 None)를 기록해 롤백에 쓴다
+    let mut undo: Vec<(std::path::PathBuf, Option<u64>)> = vec![];
+    let write_all = |undo: &mut Vec<(std::path::PathBuf, Option<u64>)>| -> R<()> {
+        for (sk, body) in &shard_buf {
+            let p = env.out.join("shards").join(format!("norm-{sk:02}.jsonl"));
+            let prev = match std::fs::metadata(&p) {
+                Ok(m) => Some(m.len()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(format!("{}: {e}", p.display())),
+            };
+            undo.push((p.clone(), prev));
+            let mut f = OpenOptions::new().create(true).append(true).open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+            f.write_all(body).map_err(|e| e.to_string())?;
+            f.flush().map_err(|e| e.to_string())?;
         }
-        f.flush().map_err(|e| e.to_string())?;
-    } else if audit_path.exists() {
-        std::fs::remove_file(&audit_path).map_err(|e| e.to_string())?;
+        if !audit_body.is_empty() {
+            // 감사 기록은 임시 파일에 다 쓴 뒤 이름을 바꾼다
+            let tmp = env.out.join(format!("junyong_audit.jsonl.tmp-{}", std::process::id()));
+            let staged = (|| -> R<()> {
+                let f = OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+                let mut f = BufWriter::new(f);
+                f.write_all(&audit_body).map_err(|e| e.to_string())?;
+                f.flush().map_err(|e| e.to_string())?;
+                std::fs::rename(&tmp, &audit_path).map_err(|e| format!("{}: {e}", audit_path.display()))
+            })();
+            if staged.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            staged?;
+        } else if audit_path.exists() {
+            std::fs::remove_file(&audit_path).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    };
+    if let Err(e) = write_all(&mut undo) {
+        for (p, prev) in undo.iter().rev() {
+            match prev {
+                Some(len) => {
+                    if let Ok(f) = OpenOptions::new().write(true).open(p) {
+                        let _ = f.set_len(*len);
+                    }
+                }
+                None => {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        return Err(e);
     }
     report.moved = n_moved;
     Ok(report)
@@ -852,6 +888,27 @@ mod tests {
         assert!(!dir.join("junyong_audit.jsonl").exists(), "규범을 만들지 못한 간선의 치환은 감사 기록에 남기지 않아야 함");
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// #760 리뷰: 최종 쓰기(감사 기록)에서 실패하면 이미 덧붙인 샤드 규범이 남아 재실행에서 중복됐다.
+    #[test]
+    fn issue_760_final_write_failure_rolls_back_shards() {
+        let dir = std::env::temp_dir().join(format!("klaw_junyong_760_rollback_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sem")).unwrap();
+        std::fs::create_dir_all(dir.join("shards")).unwrap();
+        // 감사 기록 자리에 디렉터리를 놓아 이름 바꾸기를 실패시킨다
+        std::fs::create_dir_all(dir.join("junyong_audit.jsonl")).unwrap();
+        std::fs::write(dir.join("sem").join("L2.jsonl"), format!("{}\n", sem_row("para", "위원장은 지급하여야 한다"))).unwrap();
+        let src_laws: HashMap<String, Value> = [("L1".to_string(), src_law())].into_iter().collect();
+        let env = JunyongEnv { out: &dir, style: Style::Std, chains: None, ord_deleg: None, knp: None };
+        let r = propagate(&[edge(json!({}))], &src_laws, &HashMap::new(), &env);
+        assert!(r.is_err(), "감사 기록 쓰기 실패는 오류여야 함: {r:?}");
+        for e in std::fs::read_dir(dir.join("shards")).unwrap() {
+            let body = std::fs::read_to_string(e.unwrap().path()).unwrap();
+            assert!(body.is_empty(), "롤백되지 않은 샤드 규범이 남음: {body}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn subst_like_python() {
         let sb = Subst::new(&json!([["법원", "위원회"], ["법", "규칙"], ["", "x"], ["법", "영"]])).unwrap();
