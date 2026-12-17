@@ -14,7 +14,7 @@ pub fn table_counts(pg: &PgClient) -> Result<BTreeMap<String, i64>> {
     let mut out = BTreeMap::new();
     for t in TABLES {
         let v = pg
-            .query_scalar(&format!("SELECT count(*) FROM {t}"))?
+            .query_scalar(&format!("SELECT count(*) FROM public.{t}"))?
             .and_then(|x| x.as_i64())
             .unwrap_or(0);
         out.insert((*t).to_string(), v);
@@ -28,7 +28,7 @@ pub fn verify_raw_doc_hashes(pg: &PgClient, sample_size: usize) -> Result<Value>
     }
     let rows = pg.query_json(&format!(
         "SELECT hash, encode(sha256(xml), 'hex') AS computed \
-         FROM (SELECT hash, xml FROM raw_doc ORDER BY hash LIMIT {sample_size}) s"
+         FROM (SELECT hash, xml FROM public.raw_doc ORDER BY hash, kind LIMIT {sample_size}) s"
     ))?;
     let mut bad = Vec::new();
     for r in &rows {
@@ -55,7 +55,7 @@ pub fn point_in_time_digest(pg: &PgClient, sample_laws: usize) -> Result<BTreeMa
     }
     let targets = pg.query_json(&format!(
         "SELECT mst::text AS mst, law_id, to_char(effective, 'YYYY-MM-DD') AS eff \
-         FROM law_version \
+         FROM public.law_version \
          WHERE effective IS NOT NULL \
          ORDER BY md5(mst::text), law_id, effective, mst \
          LIMIT {sample_laws}"
@@ -66,7 +66,7 @@ pub fn point_in_time_digest(pg: &PgClient, sample_laws: usize) -> Result<BTreeMa
         let law_id = t.get("law_id").and_then(Value::as_str).unwrap_or("");
         let eff = t.get("eff").and_then(Value::as_str).unwrap_or("");
         let rows = pg.query_json(&format!(
-            "SELECT mst, part, jo, jo_br, ord, md5(text) AS text_md5 FROM article \
+            "SELECT mst, part, jo, jo_br, ord, md5(text) AS text_md5 FROM public.article \
              WHERE law_id = {} AND valid @> date {} ORDER BY mst, part, jo, jo_br, ord",
             sql_quote_str(law_id),
             sql_quote_str(eff)
