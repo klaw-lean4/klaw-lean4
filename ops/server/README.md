@@ -13,14 +13,15 @@
 | `bin/psi_guard.py` | 메모리 압력(PSI `/proc/pressure/memory`)과 가용 메모리로 ok/warn/crit 를 정합니다. warn 에서 지정한 이 계정의 빌드 cgroup 을 `cgroup.freeze` 로 멈추고, crit 에서 지정한 사용자 유닛(검색엔진 등)을 내립니다. 조용해지면 되돌립니다. 끝나거나 죽어도 멈춘 것을 풉니다. |
 | `bin/klaw-psi-notify` | `psi_guard` 가 수준을 바꿀 때 표준 입력으로 받은 상태를 Discord 에 알립니다. `critical`·`warning` 같은 표기는 같은 수준으로 읽고, 알 수 없는 수준·빈 입력·깨진 JSON 은 정상 복귀로 흘리지 않고 경고로 알린 뒤 종료 코드 `2` 로 끝납니다. 넘어온 값은 한 줄로 정리해 넣고, PSI·가용 메모리가 범위를 벗어나면 그대로 쓰지 않습니다(#733). |
 | `bin/klaw-boot-report` | 부팅 때 한 번, 이전 부팅의 커널 오류와 pstore 덤프를 Discord 에 알립니다. `journalctl -b -1` 조회가 실패하면 "오류 없음"이 아니라 조회 실패로 알리고 종료 코드 `1` 로 끝나며, 저널에 이전 부팅이 없는 경우(첫 부팅·회전)는 따로 적습니다. `-p err..emerg` 로 가져온 줄은 키워드가 없어도 오류로 세고, 가장 최근 12줄을 싣습니다(#733). |
-| `systemd/klaw-psi-guard.service`, `systemd/klaw-boot-report.service` | 위 두 가지를 사용자 유닛으로 띄웁니다. 설정은 `~/.config/klaw/psi-guard.env`(`PSI_ARGS`, `MENTION`, `DCARD_DIR`, `CHANNEL`). |
+| `systemd/klaw-psi-guard.service`, `systemd/klaw-boot-report.service` | 위 두 가지를 사용자 유닛으로 띄웁니다. 설정은 `~/.config/klaw/psi-guard.env`(`PSI_ARGS`, `MENTION`, `DCARD_DIR`, `CHANNEL`). `PSI_ARGS` 는 유닛이 아니라 감시기가 직접 읽으므로 공백이 든 cgroup·유닛 이름을 `--freeze "app.slice/my build.service"` 처럼 따옴표로 적을 수 있습니다(#805). |
 | `root/harden_runner.sh` | GitHub Actions self-hosted runner 서비스(`actions.runner.*.service`)에 메모리 상한(기본 8G, swap 0)과 권한 제한(`NoNewPrivileges`, `ProtectSystem=full` 등)을 drop-in 으로 덧붙입니다. runner 가 작업 중이면 다시 띄우지 않습니다. runner 계정이 관리자·docker 무리에 있으면 경고합니다(#161). |
 | `root/apply_oom_server.sh` | 서버 전역(root): 사용자별 `MemoryHigh` 36G·`MemoryMax` 40G, oomd 가 SSH 세션을 포함한 사용자 slice 와 swap 을 봄, softdog + `RuntimeWatchdogSec=60s`, 패닉·소프트 락업 10초 뒤 재부팅. 빌드가 돌거나 36G 넘게 쓰는 사용자가 있으면 멈춥니다. |
 | `bin/klaw-status` + `klaw-status-check.timer` | 2분마다 디스크·메모리·swap 을 보고, 수준이 바뀔 때만 Discord 에 알립니다. 메모리는 커널 워터마크처럼 세 단계(주의: 새 일 멈춤, 위험: 우리 빌드 얼림, 치명: 사람 알림)로, 남은 메모리와 PSI 중 나쁜 쪽을 씁니다(#271). swap 은 쓰인 양이 아니라 다시 읽는 속도로 보고, 진입·해제 기준을 달리하고 10분 머문 뒤에만 내려갑니다(#275). |
 | `klaw-status-daily.timer` | 매일 아침 9시(한국 시각) 한 줄 요약: 디스크, 메모리, swap, 빌드 줄(잡은 일과 기다리는 수), 실패한 `klaw-*` 유닛. |
 | `bin/klaw-janitor` + `klaw-janitor.timer` | 매일 새벽 4시 30분, 보관 기간(기본 7일) 동안 안 바뀐 이 계정의 빌드 출력 폴더를 찾아 알립니다. 기본은 보고만 하고, 설정에서 `DELETE=1` 로 켜야 지웁니다. git 저장소·워크트리, 프로세스가 쓰는 폴더, `KEEP` 이름은 건드리지 않습니다. |
-| `bin/klaw-ir-report` + `klaw-ir-report.timer` | 사람이 읽는 현황 보고서를 만들어 보고서 레포와 vault `Reports/`에 올립니다(#289). 새 빌드 기록이 들어왔을 때와 하루 한 번 돕니다. 설정은 아래 "IR 보고서" 절에 있습니다. |
-| `install.sh` | 위 파일을 이 계정에 설치하고 켭니다. `--uninstall` 로 되돌립니다. |
+| `bin/klaw-ir-report` + `klaw-ir-report.timer` | 사람이 읽는 현황 보고서를 만들어 보고서 레포와 vault `Reports/`에 올립니다(#289). 10분마다 새 빌드 기록이 있는지 보고, 하루 한 번은 반드시 만듭니다(벽시계 기준, 앞 실행이 아직 돌면 그 회차는 건너뜁니다). 설정은 아래 "IR 보고서" 절에 있습니다. |
+| `install.sh` | 위 파일을 이 계정에 설치하고 켭니다. 이미 도는 상주 데몬은 새 바이너리로 다시 띄우고(`try-restart`), `HOME` 이 계정 홈과 다르면 아무것도 설치하지 않고 멈춥니다. `--uninstall` 은 실행 중인 oneshot 을 멈춘 뒤 바이너리·유닛을 지웁니다. |
+| `systemd/klaw-unit-failure@.service` | `OnFailure=klaw-unit-failure@%n.service` 로 붙어, 실패한 유닛의 결과·최근 저널을 Discord 로 알립니다(#805). 같은 유닛은 30분에 한 번만 알립니다(`KLAW_UNIT_FAILURE_MIN_GAP_SEC`). |
 
 ## 설치
 
@@ -36,9 +37,30 @@ klaw-health --dry-run        # 무엇을 다시 띄울지 미리 보기 (내려�
 - `queue.env`: `QUEUE_LOCK`, `QUEUE_MEM`, `QUEUE_BUDGET_MEM`, `QUEUE_CPUS`, `QUEUE_LOG_CAPTURE`(기본 `1`, `0`이면 실시간 로그 캡처 끔)
 - `queue-board.env`: `DCARD_DIR`, `CHANNEL`, `REPO`(owner/repo 형식만 이슈 링크로 씀), `LOG_LINES`(작업당 표시 줄 수, 기본 `5`, `0`이면 로그 임베드 숨김, 최대 `50`), `LOG_WIDTH`(한 줄 최대 글자 수, 기본 `88`, `20`~`200`), `ACTIONS_LOGS`(GitHub Actions 현황·실패 로그 표시, 기본 `1`, `0`·`false`·`off`·`disabled`이면 끔. 해석할 수 없는 값은 경고 후 기본값), `ACTIONS_REPO`(조회할 `owner/repo`, 기본 `REPO`), `ACTIONS_POLL_SEC`(Actions 조회 간격 초, 기본 `30`, `15`~`3600`), `ACTIONS_FAIL_HOURS`(최근 실패 Actions 유지 시간, 기본 `6`, `0`이면 숨김), `GH_BIN`(`gh` 경로, 기본 `gh`). 상태는 `queue-board.json` 에 두고 고칠 때마다 `.bak` 사본을 함께 남깁니다(손상되면 사본으로 복구). `--print` 는 Discord 에 게시하지 않고 한 번만 렌더링하며, 스냅샷을 얻지 못하면 종료 코드 `1` 로 끝납니다.
 - `status.env`: `DISKS`, `DISK_WARN`/`DISK_CRIT`(%), `MEM_WARN`/`MEM_CRIT`(남은 %), `SWAP_WARN`/`SWAP_CRIT`(%)
+- `psi-guard.env`: `PSI_ARGS`(`--freeze "<cgroup>"`, `--stop <unit>`; 감시기가 직접 읽어 따옴표를 지킵니다), `MENTION`, `DCARD_DIR`, `CHANNEL`. 대상이 하나도 없으면 유닛은 `active` 로 뜨지 않고 종료 코드 `2` 로 끝납니다(알림만 원하면 `--allow-no-targets`).
 - `janitor.env`: `ROOTS`(쉼표), `KEEP_DAYS`, `KEEP`(fnmatch, 쉼표), `DELETE`
 
 로그인하지 않아도 부팅 때 사용자 유닛이 뜨려면 그 계정의 linger 가 켜져 있어야 합니다(`loginctl show-user <계정> -p Linger`). 꺼져 있으면 관리자가 한 번 `loginctl enable-linger` 를 합니다.
+
+설치 스크립트는 `HOME` 과 계정 홈(`%h`)이 다르면 아무것도 설치하지 않고 종료 코드 `1` 로 멈춥니다. 유닛은 `%h/.local/bin` 을 보므로, 둘이 다른 채로 설치하면 "설치 끝" 만 남고 유닛은 빈 경로를 가리킵니다(#805).
+
+### 유닛의 시간 상한·watchdog·실패 알림 (#805)
+
+유닛 하나가 멈추거나 실패할 때 그것이 침묵으로 지나가지 않게, 모든 정의가 다음을 지킵니다.
+
+| 무엇 | 왜 | 유닛에서 보이는 곳 |
+|---|---|---|
+| `TimeoutStartSec` | oneshot 은 기본 시작 상한이 없어, `git fetch`·`systemctl` 하나가 매달리면 유닛이 영원히 `activating` 에 남습니다 | oneshot 전부 |
+| `Restart=on-failure` + `StartLimit*` | 부팅 보고는 한 번 실패하면 그 부팅의 보고가 사라지고, 상주 데몬은 즉시 죽는 상태에서 영원히 재시작하며 저널만 채웁니다 | `klaw-boot-report`(재시도 3회/5분), `klaw-psi-guard`(3회/2분), `klaw-queue-board`(4회/3분) |
+| `WatchdogSec` + `NotifyAccess=main` | 프로세스가 살아 있는 채 루프가 멈추면 `active` 로 보여 아무도 모릅니다. 감시기·현황판은 매 루프(기다리는 동안에도 10초마다) `WATCHDOG=1` 을 보냅니다 | `klaw-psi-guard`(60초), `klaw-queue-board`(240초) |
+| `AccuracySec` | 기본 정확도 1분은 2분 주기의 절반입니다 | 모든 타이머(2·5·10분 주기는 10~15초) |
+| `MemoryHigh`·`MemorySwapMax=0` | `MemoryMax` 만 있으면 상한에 닿은 프로세스가 죽는 대신 swap 으로 밀려 계속 돕니다 | `MemoryMax` 를 쓰는 모든 유닛 |
+| `OnFailure=klaw-unit-failure@%n.service` | 타이머 oneshot 이 실패해도 하루 요약 전까지 아무 알림이 없었습니다 | 실패 알림 유닛을 뺀 모든 서비스 |
+
+- `Restart=` 재시작도 `StartLimitIntervalSec`·`StartLimitBurst` 에 걸립니다. 상한에 닿은 유닛은 `failed` 로 남고, `klaw-health` 가 5분마다 `reset-failed` 뒤 다시 띄웁니다. 그래서 재시작 폭주 대신 5분 간격 재시도가 됩니다.
+- `klaw-ir-report.timer` 는 `OnCalendar=*:0/10`(벽시계 10분)입니다. 앞 실행이 아직 돌고 있으면 systemd 는 그 회차를 다시 띄우지 않고 그대로 둡니다.
+- 실패 알림은 같은 유닛을 30분에 한 번만 Discord 로 보냅니다(`KLAW_UNIT_FAILURE_MIN_GAP_SEC`). 표준 출력에는 매번 남습니다.
+- `klaw-janitor`·`klaw-ir-report`·`klaw-status-*` 같은 oneshot 은 자기 주기 안에 끝나도록 `TimeoutStartSec` 을 주기보다 짧게 두었습니다(2분 주기 → 90초, 5분 주기 → 4분).
 
 ## 빌드 줄 (`klaw-queue`)
 

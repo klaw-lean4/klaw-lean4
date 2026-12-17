@@ -1,5 +1,6 @@
 [Unit]
 Description=klaw: 오래된 빌드 출력 정리 (기본은 보고만)
+OnFailure=klaw-unit-failure@%n.service
 
 [Service]
 Type=oneshot
@@ -7,3 +8,7 @@ Nice=19
 IOSchedulingClass=idle
 ExecStart=%h/.local/bin/klaw-janitor
 MemoryMax=256M
+MemoryHigh=192M
+MemorySwapMax=0
+TimeoutStartSec=15min
+TimeoutStopSec=30s

@@ -1,7 +1,16 @@
 [Unit]
 Description=klaw: 디스크·메모리·swap 경고 (수준이 바뀔 때만 Discord)
+OnFailure=klaw-unit-failure@%n.service
 
 [Service]
 Type=oneshot
+# klaw-queue·systemctl·df 를 맨 이름으로 부른다. 사용자 매니저 기본 PATH 에는 ~/.local/bin 이
+# 없어 빌드 줄이 조용히 '?' 가 된다 (#805).
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=%h/.local/bin/klaw-status --check
 MemoryMax=64M
+MemoryHigh=48M
+MemorySwapMax=0
+# 타이머 주기(2분)보다 짧게 자른다 (#805).
+TimeoutStartSec=90s
+TimeoutStopSec=20s

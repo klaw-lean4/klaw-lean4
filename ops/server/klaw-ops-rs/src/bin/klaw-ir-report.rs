@@ -3,15 +3,28 @@
 
 use klaw_ops::{
     home_dir, kst_date_hms, kst_iso8601, now_unix, now_unix_secs, parse_json, read_env_file,
-    try_flock_exclusive, write_atomic, JVal,
+    run_cmd_timeout, try_flock_exclusive, write_atomic, JVal,
 };
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::process::{self, Command};
+use std::process;
+use std::time::Duration;
 
 const RETRY_SECS: f64 = 3600.0;
+/// 자식 프로세스(klaw-tools·git)를 기다리는 상한(초). 네트워크가 끊긴 `git fetch`·`git clone`
+/// 하나에 oneshot 유닛이 영원히 `activating` 에 남았다 (#805). `KLAW_IR_REPORT_CMD_TIMEOUT_SEC` 로 바꾼다.
+const CMD_TIMEOUT_DEFAULT_SECS: u64 = 600;
+
+fn cmd_timeout() -> Duration {
+    let secs = env::var("KLAW_IR_REPORT_CMD_TIMEOUT_SEC")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(CMD_TIMEOUT_DEFAULT_SECS);
+    Duration::from_secs(secs)
+}
 
 struct Publisher {
     cfg: BTreeMap<String, String>,
@@ -44,18 +57,14 @@ impl Publisher {
         cwd: Option<&Path>,
         what: &str,
     ) -> Result<String, String> {
-        let mut cmd = Command::new(prog);
-        cmd.args(args).env("GIT_TERMINAL_PROMPT", "0");
-        if let Some(dir) = cwd {
-            cmd.current_dir(dir);
-        }
+        let mut extra: Vec<(&str, &str)> = vec![("GIT_TERMINAL_PROMPT", "0")];
+        let ssh;
         if let Some(key) = self.cfg.get("SSH_KEY").filter(|s| !s.is_empty()) {
-            cmd.env(
-                "GIT_SSH_COMMAND",
-                format!("ssh -i '{key}' -o IdentitiesOnly=yes -o BatchMode=yes"),
-            );
+            ssh = format!("ssh -i '{key}' -o IdentitiesOnly=yes -o BatchMode=yes");
+            extra.push(("GIT_SSH_COMMAND", ssh.as_str()));
         }
-        let out = cmd.output().map_err(|e| format!("{what}: {e}"))?;
+        let out = run_cmd_timeout(prog, args, cmd_timeout(), cwd, &extra)
+            .map_err(|e| format!("{what}: {e}"))?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
             let msg = if err.trim().is_empty() {

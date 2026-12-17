@@ -1,8 +1,17 @@
 [Unit]
 Description=klaw: IR 보고서 만들기와 게시 (새 빌드 기록이 있거나 하루 한 번)
+OnFailure=klaw-unit-failure@%n.service
 
 [Service]
 Type=oneshot
 Nice=10
 ExecStart=%h/.local/bin/klaw-ir-report --tick
+# 자식(klaw-tools·git)까지 같은 cgroup 이라 상한에 닿으면 게시 도중 전체가 죽는다.
+# swap 으로 밀리지 않게 막고, 상한에 가까워지면 먼저 느려지게 한다 (#805).
 MemoryMax=512M
+MemoryHigh=384M
+MemorySwapMax=0
+# git clone·fetch 가 네트워크를 기다리며 멈출 수 있다. 벽시계 타이머(10분)는 실행이 길어도
+# 밀리지 않으므로, 상한은 '멈춤'만 자르는 값으로 넉넉히 둔다 (#805).
+TimeoutStartSec=30min
+TimeoutStopSec=1min

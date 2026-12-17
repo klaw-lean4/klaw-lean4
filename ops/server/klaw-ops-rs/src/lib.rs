@@ -172,14 +172,107 @@ pub fn read_env_file(path: &Path) -> BTreeMap<String, String> {
     out
 }
 
+/// 자식 프로세스 출력을 기다리는 기본 상한(초). `KLAW_CMD_TIMEOUT_SEC` 로 바꾼다.
+///
+/// `Command::output()` 은 시간 상한이 없어, 네트워크가 끊긴 `git fetch`·느린 `systemctl` 하나에
+/// oneshot 유닛이 영원히 `activating` 에 남았다 (#805). 유닛의 `TimeoutStartSec` 이 마지막
+/// 그물이지만, 프로그램도 스스로 끊어야 실패 이유가 남는다.
+const CMD_TIMEOUT_DEFAULT_SECS: u64 = 120;
+
+fn cmd_timeout() -> Duration {
+    let secs = env::var("KLAW_CMD_TIMEOUT_SEC")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(CMD_TIMEOUT_DEFAULT_SECS);
+    Duration::from_secs(secs)
+}
+
+/// 출력을 모으면서 `timeout` 안에 끝나지 않으면 자식을 죽이고 `TimedOut` 으로 끝난다.
+///
+/// 파이프를 물린 손자 프로세스가 남아 있어도 매달리지 않도록 `try_wait` 로 직접 기다린다.
+pub fn run_cmd_timeout(
+    prog: &str,
+    args: &[&str],
+    timeout: Duration,
+    cwd: Option<&Path>,
+    extra_env: &[(&str, &str)],
+) -> std::io::Result<Output> {
+    let mut cmd = Command::new(prog);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (tx, rx) = mpsc::channel();
+    let mut readers = 0;
+    if let Some(mut out) = stdout {
+        let tx = tx.clone();
+        readers += 1;
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.read_to_end(&mut buf);
+            let _ = tx.send((0usize, buf));
+        });
+    }
+    if let Some(mut err) = stderr {
+        let tx = tx.clone();
+        readers += 1;
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.read_to_end(&mut buf);
+            let _ = tx.send((1usize, buf));
+        });
+    }
+    drop(tx);
+
+    let Some(status) = wait_child_with_timeout(&mut child, timeout) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("{prog} 가 {}초 안에 끝나지 않아 멈췄습니다", timeout.as_secs()),
+        ));
+    };
+    let mut out_buf = Vec::new();
+    let mut err_buf = Vec::new();
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while readers > 0 && Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok((0, buf)) => {
+                out_buf = buf;
+                readers -= 1;
+            }
+            Ok((_, buf)) => {
+                err_buf = buf;
+                readers -= 1;
+            }
+            Err(_) => {
+                if readers == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(Output {
+        status,
+        stdout: out_buf,
+        stderr: err_buf,
+    })
+}
+
 pub fn run_cmd(prog: &str, args: &[&str]) -> std::io::Result<Output> {
-    Command::new(prog).args(args).output()
+    run_cmd_timeout(prog, args, cmd_timeout(), None, &[])
 }
 
 pub fn run_cmd_stdout(prog: &str, args: &[&str]) -> String {
-    Command::new(prog)
-        .args(args)
-        .output()
+    run_cmd(prog, args)
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default()
@@ -312,6 +405,49 @@ pub fn install_stop_handlers() {
 
 pub fn stop_requested() -> bool {
     STOP_FLAG.load(Ordering::SeqCst)
+}
+
+/// `$NOTIFY_SOCKET` 로 상태 문자열을 보낸다(sd_notify(3) 의 최소판).
+///
+/// systemd 는 `WatchdogSec=` 를 켜면 이 신호가 끊길 때 프로세스를 "살아 있는 채 멈춘 것"으로
+/// 보고 다시 띄운다(#805). 소켓이 없거나(손으로 실행) 보내지 못하면 조용히 `false` 다.
+#[cfg(target_os = "linux")]
+pub fn sd_notify(state: &str) -> bool {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+
+    let Some(path) = env::var_os("NOTIFY_SOCKET") else {
+        return false;
+    };
+    let raw = path.to_string_lossy().to_string();
+    if raw.is_empty() {
+        return false;
+    }
+    let Ok(sock) = UnixDatagram::unbound() else {
+        return false;
+    };
+    // 추상 소켓은 앞의 '@' 대신 NUL 로 시작하는 주소다.
+    let addr = match raw.strip_prefix('@') {
+        Some(name) => match SocketAddr::from_abstract_name(name.as_bytes()) {
+            Ok(a) => a,
+            Err(_) => return false,
+        },
+        None => match SocketAddr::from_pathname(&raw) {
+            Ok(a) => a,
+            Err(_) => return false,
+        },
+    };
+    sock.connect_addr(&addr).is_ok() && sock.send(state.as_bytes()).is_ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn sd_notify(_state: &str) -> bool {
+    false
+}
+
+/// systemd watchdog 에 "살아 있다"를 알린다. `WatchdogSec` 를 켜지 않은 실행에서는 무해하다.
+pub fn watchdog_ping() -> bool {
+    sd_notify("WATCHDOG=1")
 }
 
 #[cfg(unix)]
@@ -922,6 +1058,47 @@ mod lib_tests {
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn test_run_cmd_timeout_cuts_a_hung_child_805() {
+        // `Command::output()` 는 상한이 없어 oneshot 유닛이 영원히 activating 에 남았다 (#805).
+        let t0 = Instant::now();
+        let err = run_cmd_timeout("sleep", &["30"], Duration::from_millis(120), None, &[])
+            .expect_err("상한을 넘으면 오류여야 한다");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(t0.elapsed() < Duration::from_secs(5), "상한이 듣지 않았다");
+
+        let out = run_cmd_timeout("echo", &["hello"], Duration::from_secs(5), None, &[])
+            .expect("짧은 명령은 그대로 끝난다");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_sd_notify_sends_watchdog_to_notify_socket_805() {
+        use std::os::unix::net::UnixDatagram;
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_test_dir("notify");
+        let sock_path = dir.join("notify.sock");
+        let sock = UnixDatagram::bind(&sock_path).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        let prev = env::var_os("NOTIFY_SOCKET");
+        env::set_var("NOTIFY_SOCKET", &sock_path);
+        assert!(watchdog_ping(), "소켓이 있는데 보내지 못했다");
+        let mut buf = [0u8; 64];
+        let n = sock.recv(&mut buf).expect("watchdog 신호");
+        assert_eq!(&buf[..n], b"WATCHDOG=1");
+
+        env::remove_var("NOTIFY_SOCKET");
+        assert!(!watchdog_ping(), "소켓이 없으면 조용히 false 여야 한다");
+        match prev {
+            Some(v) => env::set_var("NOTIFY_SOCKET", v),
+            None => env::remove_var("NOTIFY_SOCKET"),
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -40,6 +40,10 @@ path = "src/bin/klaw-status.rs"
 name = "klaw-queue-board"
 path = "src/bin/klaw-queue-board.rs"
 
+[[bin]]
+name = "klaw-unit-failure"
+path = "src/bin/klaw-unit-failure.rs"
+
 [profile.release]
 opt-level = 3
 lto = true
